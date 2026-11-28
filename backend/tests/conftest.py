@@ -8,7 +8,8 @@ Strategie:
 - Alembic-Migration einmal pro Session.
 - Pro Test eine eigene AsyncEngine und AsyncSession in aeusserer Transaktion
   mit SAVEPOINT-Rollback.
-- User werden pro Test in Keycloak angelegt, Token via Direct-Grant geholt,
+- User werden pro Test in Keycloak angelegt, Token per Authorization-Code-
+  Flow (wie die SPA, traegt auth_time; tests/kc_browser_login.py) geholt,
   am Test-Ende geloescht.
 
 Function-scope fuer Engine vermeidet asyncio-Loop-Konflikte zwischen
@@ -311,10 +312,20 @@ async def client(db_session: AsyncSession):
 VALID_PW = "supersicheresPasswort1"
 
 
+def _browser_tokens(keycloak_url: str, email: str, password: str) -> dict:
+    """Token wie im echten Browser-Login. Direct-Grant (ROPC) liefert kein
+    auth_time, das DELETE /me fuer die Re-Authentifizierung braucht."""
+    from tests.kc_browser_login import browser_login_tokens
+
+    return browser_login_tokens(
+        keycloak_url, REALM_NAME, FRONTEND_CLIENT_ID, email, password
+    )
+
+
 @pytest.fixture
-def make_keycloak_user(keycloak_admin: KeycloakAdmin, keycloak_oid: KeycloakOpenID):
-    """Fabrik: legt einen User im lumen-Realm an, holt einen Token via
-    Direct-Grant und liefert ein Test-User-Dict im selben Shape wie zuvor.
+def make_keycloak_user(keycloak_admin: KeycloakAdmin, keycloak_url: str):
+    """Fabrik: legt einen User im lumen-Realm an, holt einen Token per
+    Code-Flow und liefert ein Test-User-Dict im selben Shape wie zuvor.
     Cleanup nach dem Test."""
     created_ids: list[str] = []
 
@@ -335,7 +346,7 @@ def make_keycloak_user(keycloak_admin: KeycloakAdmin, keycloak_oid: KeycloakOpen
             exist_ok=False,
         )
         created_ids.append(user_id)
-        token_response = keycloak_oid.token(username=email, password=password)
+        token_response = _browser_tokens(keycloak_url, email, password)
         access = token_response["access_token"]
         refresh = token_response["refresh_token"]
         return {
@@ -390,9 +401,7 @@ async def user_c(make_keycloak_user, client) -> dict:
 
 
 @pytest.fixture
-def assign_admin_role(
-    keycloak_admin: KeycloakAdmin, keycloak_oid: KeycloakOpenID
-):
+def assign_admin_role(keycloak_admin: KeycloakAdmin, keycloak_url: str):
     """Hilfs-Funktion: assigned dem User die `admin`-Realm-Role und gibt
     einen frischen Token zurueck. Wir holen einen NEUEN Token nach der
     Role-Assignment, weil bestehende Tokens die alte Rolle-Liste behalten."""
@@ -402,9 +411,7 @@ def assign_admin_role(
         admin_role = keycloak_admin.get_realm_role("admin")
         keycloak_admin.assign_realm_roles(user_id=sub, roles=[admin_role])
         # Frischer Token mit Roles-Claim
-        token_response = keycloak_oid.token(
-            username=info["email"], password=password
-        )
+        token_response = _browser_tokens(keycloak_url, info["email"], password)
         info["tokens"] = {
             "access_token": token_response["access_token"],
             "refresh_token": token_response["refresh_token"],
