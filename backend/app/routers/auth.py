@@ -7,14 +7,24 @@ import logging
 from datetime import date, datetime, timedelta, timezone
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import delete, desc, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.auth import current_user, current_user_allow_disabled, hash_sub
+from app.auth import (
+    REAUTH_MAX_AGE_SECONDS,
+    current_user,
+    current_user_allow_disabled,
+    current_user_and_claims_allow_disabled,
+    has_recent_authentication,
+    hash_sub,
+)
 from app.config import settings
 from app.database import get_db
 from app import keycloak_admin
@@ -99,14 +109,56 @@ async def list_published_presets(
 
 # ----- DSGVO Art. 17 (Loeschung) -----
 
-@router.delete("/me", status_code=status.HTTP_204_NO_CONTENT)
+REAUTH_REQUIRED_CODE = "reauth_required"
+_REAUTH_DETAIL = "Bitte melde dich erneut an, um dein Konto zu löschen."
+# RFC 9470 (Step-up): Header-Werte muessen latin-1 sein -> ASCII-Text.
+_REAUTH_WWW_AUTHENTICATE = (
+    'Bearer error="insufficient_user_authentication", '
+    'error_description="Recent authentication required", '
+    f'max_age="{REAUTH_MAX_AGE_SECONDS}"'
+)
+
+
+@router.delete(
+    "/me", status_code=status.HTTP_204_NO_CONTENT, response_model=None
+)
+# Eigenes, enges Limit: irreversible Aktion. Reicht fuer den 401-Reauth-
+# Umweg plus Wiederholungen nach Fehlern.
+@limiter.limit("5/hour")
 async def delete_me(
+    request: Request,
     # Auch gesperrte Accounts duerfen ihre Daten loeschen (Art. 17).
-    user: User = Depends(current_user_allow_disabled),
+    resolved: tuple[User, dict[str, Any]] = Depends(
+        current_user_and_claims_allow_disabled
+    ),
     db: AsyncSession = Depends(get_db),
     storage: StorageService = Depends(get_storage),
+) -> Response | None:
+    """Loescht alle Daten des aktuellen Users.
+
+    0. Re-Authentifizierung: die letzte interaktive Anmeldung (auth_time)
+       muss juenger als REAUTH_MAX_AGE_SECONDS sein, sonst 401 mit
+       ``code: "reauth_required"`` — ein liegengebliebener oder geklauter
+       Token allein reicht nicht fuer die irreversible Loeschung. Die SPA
+       meldet dann per prompt=login neu an und setzt die Loeschung fort.
+
+    Danach _delete_account (Schritte 1-3).
+    """
+    user, claims = resolved
+    if not has_recent_authentication(claims):
+        return JSONResponse(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            content={"detail": _REAUTH_DETAIL, "code": REAUTH_REQUIRED_CODE},
+            headers={"WWW-Authenticate": _REAUTH_WWW_AUTHENTICATE},
+        )
+    await _delete_account(user, db, storage)
+    return None
+
+
+async def _delete_account(
+    user: User, db: AsyncSession, storage: StorageService
 ) -> None:
-    """Loescht alle Daten des aktuellen Users:
+    """Loescht alle Daten des Users:
 
     1. DB zuerst, in EINER Transaktion: User (Cascade presets/images/
        image_edits; feedback/preset_reports werden per SET NULL
