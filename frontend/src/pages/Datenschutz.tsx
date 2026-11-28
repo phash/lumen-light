@@ -15,7 +15,7 @@ export default function Datenschutz() {
   return (
     <section data-testid="page-datenschutz" className="px-8 py-12 max-w-3xl mx-auto text-stone-300">
       <h1 className="text-3xl text-stone-100">Datenschutz</h1>
-      <p className="mt-2 text-stone-400 text-sm">Stand: 2026-11-11</p>
+      <p className="mt-2 text-stone-400 text-sm">Stand: 2026-11-28</p>
 
       <h2 className="mt-8 text-xl text-stone-200 italic">1. Verantwortlicher</h2>
       <p className="mt-3">
@@ -125,19 +125,16 @@ export default function Datenschutz() {
         Bilder selbst werden ausschließlich auf diesem VPS gespeichert.
       </p>
       <p className="mt-3">
-        <span className="text-stone-200">Drittlandtransfer:</span> Wenn du
-        die optionale Smart-Preset-Erkennung aktivierst (Account › Smart
-        Suggestion, deaktiviert per default), lädt dein Browser einmalig
-        ein Modell von Google&apos;s/Kaggle&apos;s TensorFlow-Hosting
-        (<code className="text-stone-400">storage.googleapis.com</code>,{" "}
-        <code className="text-stone-400">tfhub.dev</code>,{" "}
-        <code className="text-stone-400">www.kaggle.com</code> — alle USA, je
-        nach TF.js-Routing). Dabei wird deine IP-Adresse + User-Agent an
-        Google/Kaggle übermittelt — Drittlandtransfer im Sinne von Art. 44 DSGVO.
-        Rechtsgrundlage: Art. 6 Abs. 1 lit. a + Art. 49 Abs. 1 lit. a
-        (ausdrückliche Einwilligung). Die eigentliche Bilderkennung
-        läuft danach lokal in deinem Browser; deine Bilder verlassen
-        deinen Rechner nicht. Zurückziehen jederzeit über den Toggle.
+        <span className="text-stone-200">Gesichtserkennung (optional):</span>{" "}
+        Wenn du die optionale Smart-Preset-Erkennung aktivierst (Account ›
+        Smart Suggestion, deaktiviert per default), lädt dein Browser einmalig
+        ein Erkennungsmodell (MediaPipe Face Detection). Das Modell wird von
+        Lumen selbst ausgeliefert, also vom selben deutschen VPS — es findet
+        kein Abruf bei Google, Kaggle oder anderen Drittanbietern statt.
+        Die eigentliche Bilderkennung läuft lokal in deinem Browser; deine
+        Bilder verlassen deinen Rechner dafür nicht. Rechtsgrundlage:
+        Art. 6 Abs. 1 lit. a DSGVO (Einwilligung über den Toggle), jederzeit
+        über denselben Toggle widerrufbar.
       </p>
       <p className="mt-3">
         Zur anonymen Reichweitenmessung nutzen wir Matomo (siehe 4b) —
@@ -175,7 +172,12 @@ export default function Datenschutz() {
       <p className="mt-3">
         Wir betreiben eine selbst-gehostete Matomo-Instanz
         (<code className="text-stone-400">musikersuche.org/matomo</code>) zur
-        anonymen Reichweitenmessung. Matomo läuft{" "}
+        anonymen Reichweitenmessung. Das Mess-Script wird von Lumen selbst
+        ausgeliefert; dein Browser sendet nur die Besuchsmeldung an die
+        Matomo-Instanz. Gemessen werden nur die öffentlichen Seiten
+        (Startseite, Marketplace, Impressum, Datenschutz usw.) — in
+        Bibliothek, Editor, Account und Admin wird Matomo nicht geladen.
+        Matomo läuft{" "}
         <span className="text-stone-200">cookieless</span> (es werden keine
         Cookies gesetzt) und ist so konfiguriert, dass es den{" "}
         <span className="text-stone-200">Do-Not-Track</span>-Header
@@ -222,11 +224,13 @@ export default function Datenschutz() {
       <p className="mt-3">
         <span className="text-stone-200">Sicherungskopien:</span> Datenbank
         und Bilder werden täglich verschlüsselt (AES-256) gesichert. Die
-        Sicherungen werden auf dem VPS nach 14 Tagen und auf dem externen
-        Backup-Speicher nach 30 Tagen automatisch gelöscht. Gelöschte Daten
-        können daher noch bis zu 30 Tage in diesen Sicherungen enthalten
-        sein; sie werden nur zur Wiederherstellung nach einem Ausfall
-        verwendet.
+        Sicherungen liegen derzeit nur auf dem VPS und werden dort nach 14
+        Tagen automatisch gelöscht. Eine zusätzliche verschlüsselte Kopie
+        bei einem getrennten Speicheranbieter ist geplant; sobald sie
+        eingerichtet ist, ergänzen wir hier Anbieter und Löschfrist.
+        Gelöschte Daten können daher noch bis zu 14 Tage in diesen
+        Sicherungen enthalten sein; sie werden nur zur Wiederherstellung
+        nach einem Ausfall verwendet.
       </p>
 
       <h2 className="mt-8 text-xl text-stone-200 italic">6. Deine Rechte</h2>
