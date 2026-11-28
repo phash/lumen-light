@@ -1,33 +1,33 @@
-# security_headers — versionierte Referenz des global in
-# /opt/caddyserver/Caddyfile definierten Snippets, das lumen.caddyfile via
-# `import security_headers` einbindet.
+# security_headers — Soll-Stand der Security-Header fuer Lumen und
+# Referenz fuer das gleichnamige globale Snippet in /opt/caddyserver/Caddyfile.
 #
-# Zweck: der Prod-Header-Satz (HSTS, Permissions-Policy, ...) war bisher nur
-# auf dem Server vorhanden und damit nicht reviewbar. Diese Datei haelt den
-# erwarteten Inhalt fest. WICHTIG: Sie wird NICHT automatisch importiert —
-# sie muss mit dem Snippet im globalen Caddyfile uebereinstimmen. Bei
-# Aenderungen beide Stellen synchron halten (oder dieses File per
-# `import infra/caddy/security_headers.snippet.caddy` direkt einbinden, dann
-# das globale Duplikat entfernen).
+# Seit dem Security-Audit 2026-11 importiert lumen.caddyfile das globale
+# Snippet NICHT mehr: es war unbemerkt abgedriftet (Live: X-Frame-Options
+# SAMEORIGIN statt DENY, geolocation=(self) statt ()). lumen.caddyfile setzt
+# die Header selbst, zwischen denselben BEGIN/END-Markern wie hier. Beide
+# Bloecke muessen textgleich sein (ohne Kommentare/Einrueckung):
+#   - frontend/tests/caddy-config.test.ts prueft das im CI,
+#   - infra/caddy/check-live-headers.sh <url> vergleicht mit dem Live-Server.
+# Ein Datei-Import (`import infra/caddy/...`) geht nicht: deploy.sh fuegt nur
+# den Inhalt von lumen.caddyfile in den einzeln gemounteten Cluster-Caddyfile
+# ein, der Pfad existiert im Caddy-Container nicht.
+#
+# Wer das globale Snippet fuer andere Sites des Clusters angleichen will, kann
+# den Block unten 1:1 uebernehmen.
 #
 # Hinweis: Die strikte Content-Security-Policy wird NICHT hier, sondern
 # pro App-Antwort in lumen.caddyfile gesetzt (sie gilt bewusst nicht fuer
 # die /auth-Keycloak-Seiten).
 
 (security_headers) {
+    # BEGIN security_headers
     header {
-        # HSTS inkl. Subdomains + Preload (2 Jahre).
         Strict-Transport-Security "max-age=63072000; includeSubDomains; preload"
-        # MIME-Sniffing unterbinden.
         X-Content-Type-Options "nosniff"
-        # Clickjacking-Schutz (redundant zu CSP frame-ancestors 'none',
-        # aber fuer aeltere Clients ohne CSP-Support).
         X-Frame-Options "DENY"
-        # Referrer minimieren.
         Referrer-Policy "strict-origin-when-cross-origin"
-        # Sensible Browser-Features per Default verbieten.
         Permissions-Policy "camera=(), microphone=(), geolocation=(), interest-cohort=()"
-        # Server-Banner entfernen.
         -Server
     }
+    # END security_headers
 }
