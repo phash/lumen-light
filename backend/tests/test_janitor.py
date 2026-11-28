@@ -220,32 +220,13 @@ async def test_sweep_loescht_alte_staging_reste_bestaetigter_bilder(
     pending = await _make_pending(db_session, user, age=timedelta(minutes=1))
     pending_staging = storage.staging_key_for(pending.bucket_key)
 
-    # "now" in der Zukunft -> beide Objekte gelten als alt.
-    later = datetime.now(timezone.utc) + timedelta(hours=2)
-    result = await sweep_stale_staging(db_session, storage, now=later)
+    result = await sweep_stale_staging(db_session, storage)
 
     assert result.deleted == 1
     with pytest.raises(ObjectNotFound):
         storage.head(leftover)
     # Staging eines noch offenen Uploads bleibt (prune_pending_uploads zustaendig).
     assert storage.head(pending_staging) > 0
-
-
-@pytest.mark.asyncio
-async def test_sweep_laesst_frische_staging_objekte_stehen(
-    db_session, client, user_a
-):
-    from app.janitor import sweep_stale_staging
-
-    user = await _user_record(db_session, client, user_a["headers"])
-    storage = get_storage()
-    key = storage.make_staging_key(user.id, _uuid())
-    storage._client.put_object(Bucket=storage.bucket, Key=key, Body=b"x")
-
-    result = await sweep_stale_staging(db_session, storage)
-
-    assert result.deleted == 0
-    assert storage.head(key) > 0
 
 
 @pytest.mark.asyncio

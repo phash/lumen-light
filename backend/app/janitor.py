@@ -1,7 +1,6 @@
 """Janitor — periodische Cleanup-Tasks fuer haengengebliebene Uploads.
 
-Pre-Signed-URLs haben keine Content-Length-Range-Constraint, also kann
-ein Browser einen `init_upload` aufrufen und den `confirm` nie senden.
+Ein Browser kann einen `init_upload` aufrufen und den `confirm` nie senden.
 Die DB-Row und ein potentiell schon hochgeladenes S3-Object bleiben
 dann zurueck (Bucket-Bloat). Dieser Janitor raeumt sie ab einem
 Schwellenalter weg: Policy-Gueltigkeit (presigned_url_expires_in) plus
@@ -16,9 +15,12 @@ Geraeumt werden zwei Zustaende:
 
 Zusaetzlich (Security-Review 2026-10):
 - `sweep_stale_staging()`: Staging-Objekte (<uid>/staging/<id>, Ziel der
-  Pre-Signed PUTs) aelter als die URL-Gueltigkeit. Nach confirm wird Staging
-  sofort geloescht; ein erneuter PUT mit der alten URL hinterlaesst aber
-  einen Rest, den niemand mehr liest.
+  Pre-Signed POSTs) ohne offenen Upload — seit dem Security-Audit 2026-11
+  (B-4) sofort, ohne Mindestalter. Nach confirm wird Staging sofort
+  geloescht; ein erneuter POST mit der alten Policy hinterlaesst aber einen
+  Rest, den niemand mehr liest.
+- `sweep_orphan_derivatives()` (Security-Audit 2026-11): unreferenzierte
+  Vorschaubilder/Marketplace-Vorschauen aelter als ORPHAN_MIN_AGE.
 - `retry_storage_purges()`: Prefix-Purges aus DELETE /me (Tabelle
   storage_purges). Jede Loeschung merkt ihren Prefix vor; faellig erst ab
   not_before (nach Ablauf der Upload-Policy), damit spaete Staging-Uploads
@@ -74,6 +76,7 @@ __all__ = [
     "prune_retention",
     "retry_keycloak_deletions",
     "retry_storage_purges",
+    "sweep_orphan_derivatives",
     "sweep_stale_staging",
 ]
 
@@ -200,46 +203,121 @@ class StagingSweepResult:
 async def sweep_stale_staging(
     db: AsyncSession,
     storage: StorageService,
-    *,
-    max_age: timedelta | None = None,
-    now: datetime | None = None,
 ) -> StagingSweepResult:
-    """Loescht Staging-Objekte aelter als max_age (Default: pending_ttl()).
-    Staging-Objekte noch offener (pending) Uploads bleiben unberuehrt — die
-    raeumt prune_pending_uploads.
+    """Loescht Staging-Objekte, zu denen kein offener (pending) Upload
+    gehoert — sofort, ohne Mindestalter (Security-Audit 2026-11, B-4):
+    bestaetigte oder abgelehnte Uploads lesen ihr Staging nie wieder, ein
+    spaeter POST mit der alten Policy waere sonst unbezahlter Speicher.
+    Staging offener Uploads raeumt prune_pending_uploads.
+
+    Reihenfolge: erst listen, dann die Rows dazu lesen. Ein Objekt kann es
+    nur zu einer bereits committeten Row geben (init committet vor der
+    Policy-Ausgabe) — ein frischer Upload kann so nicht faelschlich als
+    verwaist gelten.
 
     Pro User ein list_objects_v2 auf <uid>/staging/ statt eines Scans ueber
     den ganzen Bucket (originals bleiben aussen vor)."""
-    if max_age is None:
-        max_age = pending_ttl()
-    threshold = (now or datetime.now(timezone.utc)) - max_age
-
     user_ids = (await db.execute(select(User.id))).scalars().all()
-    pending_keys = {
-        storage.staging_key_for(k)
-        for k in (
-            await db.execute(
-                select(Image.bucket_key).where(Image.upload_state == "pending")
-            )
-        ).scalars().all()
-    }
 
     deleted = 0
     errors = 0
     for uid in user_ids:
         try:
             objects = storage.list_objects(f"{uid}/staging/")
-            stale = [
-                o.key
-                for o in objects
-                if o.last_modified < threshold and o.key not in pending_keys
-            ]
+            if not objects:
+                continue
+            keys = [o.key for o in objects]
+            pending_keys = {
+                storage.staging_key_for(k)
+                for k in (
+                    await db.execute(
+                        select(Image.bucket_key).where(
+                            Image.user_id == uid,
+                            Image.upload_state == "pending",
+                            Image.bucket_key.in_(
+                                [k.replace("/staging/", "/originals/", 1) for k in keys]
+                            ),
+                        )
+                    )
+                ).scalars().all()
+            }
+            stale = [k for k in keys if k not in pending_keys]
             if stale:
                 storage.delete_many(stale)
                 deleted += len(stale)
         except Exception:  # noqa: BLE001 — best effort, naechster Lauf
             errors += 1
     return StagingSweepResult(deleted=deleted, errors=errors)
+
+
+# Mindestalter verwaister Derivate: Vorschaubild-Upload und Marketplace-
+# Vorschau schreiben S3 VOR dem Commit; so lange kann ein Objekt legitim
+# unreferenziert sein.
+ORPHAN_MIN_AGE = timedelta(hours=1)
+
+
+@dataclass
+class OrphanSweepResult:
+    deleted: int
+    errors: int
+
+
+async def sweep_orphan_derivatives(
+    db: AsyncSession,
+    storage: StorageService,
+    *,
+    min_age: timedelta = ORPHAN_MIN_AGE,
+    now: datetime | None = None,
+) -> OrphanSweepResult:
+    """Loescht Vorschaubilder (<uid>/thumbs/) und Marketplace-Vorschauen
+    (<uid>/previews/), die keine Row mehr referenziert und die aelter als
+    min_age sind (Security-Audit 2026-11): Reste aus Races zwischen
+    DELETE /images und Thumbnail-/Vorschau-Erzeugung oder aus fehlgeschla-
+    genen Best-effort-Deletes."""
+    threshold = (now or datetime.now(timezone.utc)) - min_age
+    user_ids = (await db.execute(select(User.id))).scalars().all()
+
+    deleted = 0
+    errors = 0
+    for uid in user_ids:
+        try:
+            candidates = [
+                o
+                for prefix in (f"{uid}/thumbs/", f"{uid}/previews/")
+                for o in storage.list_objects(prefix)
+            ]
+            old = [o.key for o in candidates if o.last_modified < threshold]
+            if not old:
+                continue
+            # Referenzen erst NACH dem Listen lesen (siehe sweep_stale_staging).
+            referenced: set[str] = set()
+            for thumb, preview in (
+                await db.execute(
+                    select(Image.thumb_key, Image.preview_key).where(
+                        Image.user_id == uid
+                    )
+                )
+            ).all():
+                referenced.update(k for k in (thumb, preview) if k)
+            referenced.update(
+                k
+                for k in (
+                    await db.execute(
+                        select(Preset.preview_key).where(
+                            Preset.user_id == uid, Preset.preview_key.is_not(None)
+                        )
+                    )
+                ).scalars().all()
+                if k
+            )
+            orphans = [k for k in old if k not in referenced]
+            if orphans:
+                storage.delete_many(orphans)
+                deleted += len(orphans)
+        except Exception as exc:  # noqa: BLE001 — best effort, naechster Lauf
+            logger.warning("Janitor: Derivate von %s nicht geprueft: %s", uid, exc)
+            errors += 1
+    return OrphanSweepResult(deleted=deleted, errors=errors)
 
 
 @dataclass

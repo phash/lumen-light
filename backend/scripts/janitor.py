@@ -31,6 +31,7 @@ from app.janitor import (
     prune_retention,
     retry_keycloak_deletions,
     retry_storage_purges,
+    sweep_orphan_derivatives,
     sweep_stale_staging,
 )
 from app.storage import StorageService, get_storage
@@ -52,6 +53,10 @@ def _steps(ttl_minutes: int) -> list[tuple[str, Step]]:
     async def staging(db: AsyncSession, storage: StorageService) -> dict[str, Any]:
         r = await sweep_stale_staging(db, storage)
         return {"stagingDeleted": r.deleted, "stagingErrors": r.errors}
+
+    async def orphans(db: AsyncSession, storage: StorageService) -> dict[str, Any]:
+        r = await sweep_orphan_derivatives(db, storage)
+        return {"orphansDeleted": r.deleted, "orphanErrors": r.errors}
 
     async def purges(db: AsyncSession, storage: StorageService) -> dict[str, Any]:
         r = await retry_storage_purges(db, storage)
@@ -82,6 +87,7 @@ def _steps(ttl_minutes: int) -> list[tuple[str, Step]]:
     return [
         ("pending", pending),
         ("staging", staging),
+        ("orphans", orphans),
         ("purges", purges),
         ("retention", retention),
         ("keycloak", keycloak),
