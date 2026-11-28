@@ -60,7 +60,12 @@ const KEYBOARD_PAN_STEP = 40;
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-export type AutosaveStatus = "idle" | "saving" | "saved" | "error" | "failed";
+export type AutosaveStatus = "idle" | "saving" | "saved" | "error" | "failed" | "conflict";
+
+/** 409 beim Speichern: ein anderer Tab, ein anderes Geraet oder
+ *  Batch-Apply hat den Stand inzwischen geaendert (Security-Audit 2026-11). */
+export const AUTOSAVE_CONFLICT_MESSAGE =
+  "Dieses Bild wurde inzwischen an anderer Stelle geändert – der neuere Stand wurde geladen.";
 
 /** Debounce des Autosaves: ein Slider-Drag erzeugt genau einen PUT. */
 export const AUTOSAVE_DEBOUNCE_MS = 1200;
@@ -90,6 +95,19 @@ export function isPermanentSaveError(err: unknown): boolean {
   );
 }
 
+/** Gespeicherten Stand (Wireformat) in den Editor-Store uebernehmen. */
+function applyStoredEdit(edit: ImageEditState): void {
+  useEditorStore.getState().applyEditState({
+    adjustments: edit.adjustments,
+    masks: wireToMasks(edit.masks),
+    cropRect: edit.crop ?? defaultCropRect(),
+    straightenAngle: edit.straightenAngle,
+    lensCorrection: edit.lensCorrection ?? defaultLensCorrection(),
+    lensProfileId: edit.lensProfileId,
+    manualLensOverride: edit.manualLensOverride,
+  });
+}
+
 /**
  * C1: debounced Autosave des Bearbeitungsstands. Haelt den letzten
  * ungespeicherten Stand in einem Ref, damit er beim Unmount, bei pagehide
@@ -100,6 +118,9 @@ export function isPermanentSaveError(err: unknown): boolean {
  * - Transiente Fehler werden mit Backoff wiederholt, der Status bleibt
  *   dabei "error" (keine wiederholte Screenreader-Ansage).
  * - Permanente 4xx (ausser 408/429) -> "failed" mit Grund, kein Retry.
+ * - 409 (Revision veraltet) -> "conflict", ausstehender Stand verworfen,
+ *   onConflict laedt den neueren Stand. Der Hinweis bleibt auch ueber den
+ *   ersten Save danach stehen (das ist der neu geladene Stand selbst).
  * - visibilitychange=hidden verwirft den Stand erst nach Erfolg;
  *   pagehide/Unmount/Bildwechsel senden ein letztes Mal und verwerfen.
  *
@@ -113,14 +134,21 @@ export function useEditAutosave(
   /** H2a: nach jedem erfolgreichen (nicht-keepalive) Save — Ausloeser fuer
    *  das gedrosselte Vorschaubild. */
   onSaved?: (id: string) => void,
+  /** 409: Stand wurde anderswo geaendert -> neueren Stand laden. */
+  onConflict?: (id: string) => void,
 ): { status: AutosaveStatus; reason: string | null; flush: () => void } {
   const [view, setView] = useState<AutosaveView>({ id: null, status: "idle", reason: null });
   const apiRef = useRef(api);
   const onSavedRef = useRef(onSaved);
+  const onConflictRef = useRef(onConflict);
   useLayoutEffect(() => {
     apiRef.current = api;
     onSavedRef.current = onSaved;
+    onConflictRef.current = onConflict;
   });
+  // Bild, dessen naechster erfolgreicher Save den Konflikt-Hinweis noch
+  // stehen laesst (Echo des neu geladenen Stands).
+  const conflictEchoRef = useRef<string | null>(null);
   const pendingRef = useRef<PendingSave | null>(null);
   const inFlightRef = useRef<PendingSave | null>(null);
   const timerRef = useRef<number | null>(null);
@@ -153,7 +181,8 @@ export function useEditAutosave(
       // A5: im Fehlerzustand bleibt der Status stehen, bis ein Save klappt.
       if (mountedRef.current) {
         setView((v) =>
-          v.id === entry.id && (v.status === "error" || v.status === "failed")
+          v.id === entry.id &&
+          (v.status === "error" || v.status === "failed" || v.status === "conflict")
             ? v
             : { id: entry.id, status: "saving", reason: null },
         );
@@ -168,13 +197,28 @@ export function useEditAutosave(
           if (pendingRef.current === entry) pendingRef.current = null;
           if (!mountedRef.current) return;
           onSavedRef.current?.(entry.id);
-          const done = pendingRef.current === null;
-          setView({ id: entry.id, status: done ? "saved" : "saving", reason: null });
+          if (conflictEchoRef.current === entry.id) {
+            // Erster Save nach dem Konflikt: Hinweis bleibt sichtbar.
+            conflictEchoRef.current = null;
+          } else {
+            const done = pendingRef.current === null;
+            setView({ id: entry.id, status: done ? "saved" : "saving", reason: null });
+          }
           sendNext();
         })
         .catch((err: unknown) => {
           inFlightRef.current = null;
           if (!mountedRef.current) return;
+          if (err instanceof ApiError && err.status === 409) {
+            // Revision veraltet: auch ein inzwischen neuerer lokaler Stand
+            // basiert auf dem alten — verwerfen, neueren Stand laden lassen.
+            if (pendingRef.current?.id === entry.id) pendingRef.current = null;
+            clearTimer();
+            conflictEchoRef.current = entry.id;
+            setView({ id: entry.id, status: "conflict", reason: AUTOSAVE_CONFLICT_MESSAGE });
+            onConflictRef.current?.(entry.id);
+            return;
+          }
           // A2: Stand wurde ersetzt (neuere Aenderung oder anderes Bild) ->
           // kein Fehler fuer den aktuellen Stand, ggf. neuesten senden.
           if (pendingRef.current !== entry) {
@@ -288,12 +332,15 @@ export function AutosaveIndicator({
   readonly reason?: string | null;
 }) {
   const failed = status === "error" || status === "failed";
+  const conflict = status === "conflict";
   const text =
     status === "failed"
       ? `Nicht gespeichert – ${reason ?? "Server hat den Stand abgelehnt"}`
       : status === "error"
         ? "Nicht gespeichert – erneuter Versuch …"
-        : "";
+        : conflict
+          ? AUTOSAVE_CONFLICT_MESSAGE
+          : "";
   return (
     <div
       role="status"
@@ -301,10 +348,12 @@ export function AutosaveIndicator({
       className={
         failed
           ? "absolute left-2 sm:left-6 z-20 max-w-[calc(100%-1rem)] px-3 py-1.5 text-xs bg-red-950/90 border border-red-700 text-red-100 pointer-events-none"
-          : "sr-only"
+          : conflict
+            ? "absolute left-2 sm:left-6 z-20 max-w-[calc(100%-1rem)] px-3 py-1.5 text-xs bg-amber-950/90 border border-amber-700 text-amber-100 pointer-events-none"
+            : "sr-only"
       }
       style={
-        failed
+        failed || conflict
           ? { bottom: "calc(var(--editor-toolbar-clearance, 4.5rem) + 0.5rem)" }
           : undefined
       }
@@ -530,7 +579,29 @@ export default function Editor() {
   );
   const flushThumbnail = thumbnails.flushCurrent;
   const markThumbnailDirty = thumbnails.markDirty;
-  const autosave = useEditAutosave(api, storedImageId, editState, thumbnails.notifySaved);
+  // Security-Audit 2026-11: 409 beim Autosave -> neueren Server-Stand laden
+  // (anderer Tab/Geraet oder Batch-Apply). Nur fuer das noch offene Bild.
+  const reloadEditAfterConflict = useCallback(
+    (id: string) => {
+      const gen = loadGenRef.current;
+      void api
+        .getImageEdit(id)
+        .then((edit) => {
+          if (gen !== loadGenRef.current || !edit) return;
+          applyStoredEdit(edit);
+        })
+        // Fehlschlag: Revision bleibt alt, der naechste Save meldet erneut 409.
+        .catch(() => undefined);
+    },
+    [api],
+  );
+  const autosave = useEditAutosave(
+    api,
+    storedImageId,
+    editState,
+    thumbnails.notifySaved,
+    reloadEditAfterConflict,
+  );
   const flushAutosave = autosave.flush;
 
   /** Startet einen neuen Ladevorgang: neue Generation, ausstehenden
@@ -1177,17 +1248,7 @@ export default function Editor() {
         // null = frischer Start: Store ist seit beginLoad bereits zurueckgesetzt.
         const edit = await api.getImageEdit(id);
         if (!isCurrent()) return;
-        if (edit) {
-          useEditorStore.getState().applyEditState({
-            adjustments: edit.adjustments,
-            masks: wireToMasks(edit.masks),
-            cropRect: edit.crop ?? defaultCropRect(),
-            straightenAngle: edit.straightenAngle,
-            lensCorrection: edit.lensCorrection ?? defaultLensCorrection(),
-            lensProfileId: edit.lensProfileId,
-            manualLensOverride: edit.manualLensOverride,
-          });
-        }
+        if (edit) applyStoredEdit(edit);
         setStoredImageId(id);
         // Beim Verlassen in jedem Fall ein Vorschaubild hochladen — auch
         // ohne Aenderung (RAW-/TIFF-Bestand hat sonst keins).

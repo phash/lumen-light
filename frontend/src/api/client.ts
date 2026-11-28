@@ -265,6 +265,12 @@ export interface ImageEditState {
   manualLensOverride: boolean;
 }
 
+/** GET /images/{id}/edit: gespeicherter Stand plus Revision (optimistisches
+ *  Locking, Security-Audit 2026-11). */
+export interface StoredImageEdit extends ImageEditState {
+  revision: number;
+}
+
 export type GetUserFn = () => OidcUser | null | undefined;
 
 export type ImageStateFilter = "ready" | "pending" | "all";
@@ -359,9 +365,13 @@ export interface ApiClient {
   confirmUpload(id: string): Promise<Image>;
   getImageUrl(id: string): Promise<ImageUrl>;
   deleteImage(id: string): Promise<void>;
-  /** Gespeicherten Bearbeitungsstand laden; null wenn keiner existiert (404). */
-  getImageEdit(id: string): Promise<ImageEditState | null>;
-  /** Bearbeitungsstand speichern (Upsert) — debounced Autosave aus dem Editor.
+  /** Gespeicherten Bearbeitungsstand laden; null wenn keiner existiert (404).
+   *  Merkt sich die Revision fuer den naechsten putImageEdit. */
+  getImageEdit(id: string): Promise<StoredImageEdit | null>;
+  /** Bearbeitungsstand speichern — debounced Autosave aus dem Editor.
+   *  Schickt die zuletzt bekannte Revision mit (0 = noch kein Stand); hat
+   *  jemand anderes inzwischen gespeichert, kommt ApiError 409 und der
+   *  Aufrufer laedt per getImageEdit neu.
    *  `keepalive` laesst den Request das Entladen der Seite ueberleben
    *  (Flush bei pagehide/Unmount). */
   putImageEdit(
@@ -479,6 +489,11 @@ const IMAGE_PAGE_LIMIT = 500;
 export function createApiClient(options: ApiClientOptions): ApiClient {
   const fetchImpl = options.fetch ?? fetch;
   const base = options.baseUrl.replace(/\/$/, "");
+  // Edit-Revisionen pro Bild (Security-Audit 2026-11): zuletzt bestaetigte
+  // Revision und Anzahl laufender PUTs. Ein Flush (keepalive) waehrend eines
+  // laufenden Saves rechnet mit dessen Erfolg, statt sicher 409 zu bekommen.
+  const editRevisions = new Map<string, number>();
+  const editPutsInFlight = new Map<string, number>();
 
   async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     const headers = new Headers(init.headers);
@@ -580,19 +595,42 @@ export function createApiClient(options: ApiClientOptions): ApiClient {
       request<void>(`/images/${encodeURIComponent(id)}`, { method: "DELETE" }),
     getImageEdit: async (id) => {
       try {
-        return await request<ImageEditState>(`/images/${encodeURIComponent(id)}/edit`);
+        const edit = await request<StoredImageEdit>(`/images/${encodeURIComponent(id)}/edit`);
+        editRevisions.set(id, edit.revision);
+        return edit;
       } catch (err) {
         // 404 = noch kein gespeicherter Stand -> Editor startet frisch.
-        if (err instanceof ApiError && err.status === 404) return null;
+        if (err instanceof ApiError && err.status === 404) {
+          editRevisions.set(id, 0);
+          return null;
+        }
         throw err;
       }
     },
-    putImageEdit: (id, state, opts) =>
-      request<void>(`/images/${encodeURIComponent(id)}/edit`, {
-        method: "PUT",
-        body: JSON.stringify(state),
-        ...(opts?.keepalive ? { keepalive: true } : {}),
-      }),
+    putImageEdit: async (id, state, opts) => {
+      const inFlight = editPutsInFlight.get(id) ?? 0;
+      const revision = (editRevisions.get(id) ?? 0) + inFlight;
+      editPutsInFlight.set(id, inFlight + 1);
+      try {
+        // undefined: alter Server (204 ohne Body) — dann bleibt die Revision.
+        const saved = await request<{ revision: number } | undefined>(
+          `/images/${encodeURIComponent(id)}/edit?revision=${revision}`,
+          {
+            method: "PUT",
+            body: JSON.stringify(state),
+            ...(opts?.keepalive ? { keepalive: true } : {}),
+          },
+        );
+        // Antworten koennen sich ueberholen: nie auf eine aeltere zurueck.
+        if (saved && saved.revision > (editRevisions.get(id) ?? 0)) {
+          editRevisions.set(id, saved.revision);
+        }
+      } finally {
+        const left = (editPutsInFlight.get(id) ?? 1) - 1;
+        if (left > 0) editPutsInFlight.set(id, left);
+        else editPutsInFlight.delete(id);
+      }
+    },
     putImageThumbnail: (id, jpeg) => {
       const form = new FormData();
       form.append("file", jpeg, "thumbnail.jpg");

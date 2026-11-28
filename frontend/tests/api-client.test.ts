@@ -145,7 +145,7 @@ describe("createApiClient", () => {
       manualLensOverride: false,
     });
     expect(calls).toHaveLength(1);
-    expect(calls[0]!.url).toBe("http://api.test/api/v1/images/img-1/edit");
+    expect(calls[0]!.url).toBe("http://api.test/api/v1/images/img-1/edit?revision=0");
     expect(calls[0]!.init.method).toBe("PUT");
   });
   it("fasst 422-detail-Array zu lesbarer Meldung zusammen", async () => {
