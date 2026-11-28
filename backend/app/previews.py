@@ -15,7 +15,9 @@ Der Marketplace signiert ausschliesslich preview_key, nie Originale.
 
 Security-Audit 2026-11 (B-1): Pillow dekodiert nie im API-Prozess, sondern
 in einem kurzlebigen Subprozess (app/image_decode.py) mit rlimit und leerer
-Umgebung; JPEGs ausser SOF0/1/2 werden vorher abgelehnt.
+Umgebung; JPEGs ausser SOF0/1/2 werden vorher abgelehnt. Runde 3: der
+Subprozess laeuft in eigener Prozessgruppe (killpg im finally) und meldet
+per Statusbyte, ob die Netz-Isolation greift (einmalige Warnung sonst).
 """
 from __future__ import annotations
 
@@ -23,6 +25,7 @@ import json
 import logging
 import os
 import selectors
+import signal
 import subprocess
 import sys
 import threading
@@ -135,6 +138,44 @@ class _OutputTooLarge(Exception):
     pass
 
 
+class _IsolationState:
+    """Netz-Isolation des Dekodierers (Security-Audit 2026-11, Runde 3):
+    das erste Statusbyte eines Workers wird gemerkt; fehlt die Isolation,
+    gibt es GENAU EINE Warnung pro API-Prozess (nicht pro Dekodierung)."""
+
+    def __init__(self) -> None:
+        self.isolated: bool | None = None
+        self._lock = threading.Lock()
+
+    def report(self, isolated: bool) -> None:
+        with self._lock:
+            if self.isolated is not None:
+                return
+            self.isolated = isolated
+        if not isolated:
+            logger.warning(
+                "Dekodierer ohne Netz-Isolation (unshare nicht erlaubt): "
+                "rlimits und leere Umgebung greifen weiter, ein Decoder-Exploit "
+                "erreicht aber das interne Netz."
+            )
+
+
+_isolation_state = _IsolationState()
+_STATUS_BYTES = {
+    image_decode.STATUS_ISOLATED: True,
+    image_decode.STATUS_NOT_ISOLATED: False,
+}
+
+
+def _kill_group(proc: subprocess.Popen) -> None:
+    """SIGKILL an die ganze Prozessgruppe des Kinds (start_new_session):
+    trifft auch Enkel, die das Kind trotz RLIMIT_NPROC gestartet hat."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
 def _feed_stdin(pipe, payload: bytes) -> None:  # noqa: ANN001
     """Schreibt den Auftrag in einem eigenen Thread (kein Deadlock, wenn das
     Kind gleichzeitig Ausgabe schreibt oder stdin nicht liest)."""
@@ -212,6 +253,8 @@ def _run_decoder(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env={},
+            # Eigene Sitzung/Prozessgruppe -> killpg im finally erwischt alles.
+            start_new_session=True,
         )
     except OSError as exc:
         # Prozessstart scheitert (z.B. EAGAIN/ENOMEM): Serverlast, nicht die Quelle.
@@ -232,13 +275,17 @@ def _run_decoder(
             logger.warning("Dekodierer-Ausgabe ueber dem Limit, Prozess gekillt")
             raise PreviewError("Dekodierer-Ausgabe zu gross.") from exc
     finally:
-        if proc.poll() is None:
-            proc.kill()
+        # Immer die ganze Gruppe killen, auch nach normalem Exit (Reste).
+        _kill_group(proc)
         proc.wait()
         for pipe in (proc.stdout, proc.stderr):
             if pipe is not None:
                 pipe.close()
         writer.join(timeout=5)
+    # Erstes stdout-Byte = Isolationsstatus des Workers.
+    status = _STATUS_BYTES.get(out[0]) if out else None
+    if status is not None:
+        _isolation_state.report(status)
     stderr = err.decode("utf-8", "replace")[-500:]
     if returncode == image_decode.EXIT_REJECTED:
         raise PreviewError(stderr or "Quelle abgelehnt.")
@@ -249,8 +296,10 @@ def _run_decoder(
             raise PreviewError(f"Dekodierung abgebrochen (Signal {-returncode}).")
         logger.warning("Dekodierer Exit %d: %s", returncode, stderr)
         raise PreviewError(f"Dekodierung abgebrochen (Exit {returncode}).")
+    if status is None:
+        raise PreviewError("Dekodierer-Ausgabe unvollstaendig.")
     blobs: list[bytes] = []
-    pos = 0
+    pos = 1
     while pos < len(out):
         if pos + 4 > len(out):
             raise PreviewError("Dekodierer-Ausgabe unvollstaendig.")
