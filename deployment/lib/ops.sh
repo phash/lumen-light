@@ -6,6 +6,9 @@
 #   alert_reset KEY                 Drossel fuer KEY zuruecksetzen (Problem weg)
 #   cron_ensure MARKER ZEILE        Crontab-Eintrag idempotent setzen
 #   cron_has MUSTER                 gibt es einen Crontab-Eintrag mit MUSTER?
+#   cron_has_system MUSTER          ... in /etc/cron.d bzw. /etc/crontab?
+#   cron_remove MARKER              markierte Zeilen aus der User-Crontab
+#   janitor_probe LOGDATEI          Janitor-Probelauf (deploy.sh)
 #   resolve_backup_dir [ENV-WERT]   BACKUP_DIR bestimmen (siehe unten)
 #   kc_* (Keycloak, brauchen das Array KCADM = kcadm-Aufruf im Container)
 #
@@ -114,13 +117,72 @@ cron_has() {
 # Nur System-Crontabs: lesbare Dateien in /etc/cron.d (LUMEN_CRON_D_DIR) und
 # /etc/crontab (LUMEN_SYSTEM_CRONTAB). Die root-Crontab (crontab -l als root)
 # ist fuer den Deploy-User nicht lesbar -> Runbook, Abschnitt Janitor.
+# Wie cron selbst zaehlen in cron.d nur Dateinamen aus [A-Za-z0-9_-]
+# (lumen.bak, lumen~, lumen.dpkg-old laufen nie). Die Zeile muss MUSTER und
+# REPO_DIR (Default /opt/lumen) als Pfad enthalten — ein Eintrag fuer ein
+# anderes Checkout (/opt/lumen-alt, /srv/lumen) zaehlt nicht.
 cron_has_system() {
-  local f
+  local f line
   for f in "${LUMEN_CRON_D_DIR:-/etc/cron.d}"/* "${LUMEN_SYSTEM_CRONTAB:-/etc/crontab}"; do
     [ -f "$f" ] && [ -r "$f" ] || continue
-    grep -v '^[[:space:]]*#' -- "$f" 2>/dev/null | grep -qF -- "$1" && return 0
+    if [ "$f" != "${LUMEN_SYSTEM_CRONTAB:-/etc/crontab}" ]; then
+      [[ "${f##*/}" =~ ^[A-Za-z0-9_-]+$ ]] || continue
+    fi
+    while IFS= read -r line; do
+      _cron_line_has_repo "$line" && return 0
+    done < <(grep -v '^[[:space:]]*#' -- "$f" 2>/dev/null | grep -F -- "$1")
   done
   return 1
+}
+
+# Enthaelt ZEILE ${REPO_DIR} als ganzen Pfad (danach Ende, /, Leerzeichen
+# oder Shell-Trenner)?
+_cron_line_has_repo() {
+  local rest="$1" repo="${REPO_DIR:-/opt/lumen}" after
+  repo="${repo%/}"
+  [ -n "$repo" ] || return 1
+  while [[ "$rest" == *"$repo"* ]]; do
+    after="${rest#*"$repo"}"
+    case "${after:0:1}" in
+      ""|/|" "|$'\t'|";"|"&"|"|"|")"|"'"|'"') return 0 ;;
+    esac
+    rest="$after"
+  done
+  return 1
+}
+
+# Alle Zeilen mit MARKER aus der User-Crontab entfernen (z. B. wenn der Job
+# in einer System-Crontab steht -> sonst laeuft er doppelt). Kein Treffer
+# bzw. kein crontab-Binary = nichts zu tun (Exit 0). crontab -l/-schreiben
+# scheitert = Exit 1, Crontab bleibt unveraendert.
+cron_remove() {
+  local marker="$1" cur new
+  command -v crontab >/dev/null 2>&1 || return 0
+  cur="$(_crontab_list)" || return 1
+  printf '%s\n' "$cur" | grep -qF -- "$marker" || return 0
+  new="$(printf '%s\n' "$cur" | grep -vF -- "$marker" || true)"
+  printf '%s' "${new:+$new$'\n'}" | crontab - \
+    || { echo "FEHLER: crontab schreiben fehlgeschlagen" >&2; return 1; }
+  if crontab -l 2>/dev/null | grep -qF -- "$marker"; then
+    echo "FEHLER: Crontab-Eintrag '$marker' nach dem Entfernen noch vorhanden" >&2; return 1
+  fi
+  echo "   Crontab: Eintrag '$marker' entfernt"
+}
+
+# Probelauf des Janitors nach dem Deploy (Ausgabe nach LOGDATEI). Laeuft
+# gerade ein Janitor (Cron), wartet janitor.sh bis JANITOR_LOCK_WAIT
+# (Default 300 s) auf den Lock; Exit 75 = weiterhin gehalten (Shell-Lock
+# oder Postgres-Advisory-Lock) -> uebersprungen, kein Fehler. Bricht den
+# Deploy nie ab (Exit 0); JANITOR_SCRIPT ueberschreibbar (Tests).
+janitor_probe() {
+  local log="$1" rc=0
+  JANITOR_LOCK_WAIT="${JANITOR_LOCK_WAIT:-300}" bash "${JANITOR_SCRIPT:-deployment/janitor.sh}" >>"$log" 2>&1 || rc=$?
+  case "$rc" in
+    0)  echo "   Janitor-Probelauf OK ($log)" ;;
+    75) echo "   Janitor-Probelauf uebersprungen (Lock) — ein anderer Janitor laeuft noch, $log pruefen" ;;
+    *)  echo "   WARN: Janitor-Probelauf fehlgeschlagen (rc=$rc) — $log pruefen" ;;
+  esac
+  return 0
 }
 
 # BACKUP_DIR: expliziter Wert (Aufrufer-Env oder .env) > /opt/lumen/backups
@@ -226,31 +288,128 @@ else:
 PY
 }
 
-# Admins (Realm-Rolle admin, direkt zugewiesen) ohne OTP-Credential bekommen
-# die Required Action CONFIGURE_TOTP. Ab der Einrichtung verlangt der
-# Default-Browser-Flow (Conditional OTP, "user configured") das OTP bei jedem
-# Login. Bestehende Required Actions bleiben erhalten. Fail-closed: jeder
-# Fehler (kcadm, JSON, ungueltige ID) = Exit != 0. Die Shell sieht nur
-# gepruefte IDs, nie Usernamen.
-kc_require_admin_otp() {
-  local realm="${1:-lumen}" list ids uid user creds msg upd rc=0
-  # Keycloak liefert ohne max hoechstens 100 Eintraege.
-  list="$("${KCADM[@]}" get roles/admin/users -r "$realm" -q first=0 -q max=1000 --fields id </dev/null)" \
-    || { echo "FEHLER: Admins (Realm-Rolle admin) nicht abrufbar" >&2; return 1; }
-  ids="$(printf '%s' "$list" | python3 -c '
-import json, re, sys
-try:
-    users = json.load(sys.stdin)
-except ValueError as exc:
-    sys.exit("FEHLER: Admin-Liste ist kein JSON: %s" % exc)
-if not isinstance(users, list):
-    sys.exit("FEHLER: Admin-Liste erwartet")
-for u in users:
-    uid = u.get("id") if isinstance(u, dict) else None
-    if not isinstance(uid, str) or not re.fullmatch(r"[A-Za-z0-9-]{1,64}", uid):
-        sys.exit("FEHLER: ungueltige User-ID in der Admin-Liste: %r" % (uid,))
+# Effektive Admins des Realms (stdout: gepruefte User-IDs, eine pro Zeile,
+# sortiert, ohne Dubletten). Wie Keycloak die Rolle ins Token schreibt:
+#   - Rollen R = admin + alle Composite-Rollen (Realm- und Client-Rollen,
+#     transitiv), die admin enthalten
+#   - User mit direkter Zuweisung einer Rolle aus R
+#   - Mitglieder von Gruppen mit einer Rolle aus R, rekursiv inkl. aller
+#     Untergruppen (Untergruppen erben die Rollen der Eltern)
+# Die Aufloesung laeuft komplett in Python (kcadm per subprocess, Argumente
+# als Liste, kein Shell-Parsing). Fail-closed (Exit != 0, FEHLER auf stderr):
+# kcadm-Fehler, kein JSON, keine Liste, ungueltige ID oder Rollenname, Rolle
+# admin fehlt, oder eine Liste hat >= KC_PAGE_MAX (1000) Eintraege (koennte
+# abgeschnitten sein).
+kc_effective_admin_ids() {
+  python3 - "${1:-lumen}" "${KCADM[@]}" <<'PY'
+import json, os, re, subprocess, sys
+
+realm, kcadm = sys.argv[1], sys.argv[2:]
+MAX = int(os.environ.get("KC_PAGE_MAX") or 1000)
+ID = re.compile(r"[A-Za-z0-9-]{1,64}")
+ROLE_NAME = re.compile(r"[A-Za-z0-9_.:@-]{1,255}")
+
+
+def fail(msg):
+    sys.exit("FEHLER: Admin-Aufloesung: " + msg)
+
+
+def get(path):
+    args = kcadm + ["get", path, "-r", realm, "-q", "first=0", "-q", "max=%d" % MAX]
+    try:
+        p = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
+    except (OSError, subprocess.SubprocessError) as exc:
+        fail("kcadm get %s: %s" % (path, exc))
+    if p.returncode != 0:
+        err = p.stderr.decode("utf-8", "replace").strip().replace("\n", " ")[:300]
+        fail("kcadm get %s fehlgeschlagen (rc=%d): %s" % (path, p.returncode, err))
+    try:
+        data = json.loads(p.stdout)
+    except ValueError as exc:
+        fail("kcadm get %s: kein JSON: %s" % (path, exc))
+    if not isinstance(data, list):
+        fail("kcadm get %s: Liste erwartet" % path)
+    if len(data) >= MAX:
+        fail("kcadm get %s: %d Eintraege = Seitenlimit, Liste evtl. abgeschnitten" % (path, len(data)))
+    return data
+
+
+def ident(obj, what):
+    v = obj.get("id") if isinstance(obj, dict) else None
+    if not isinstance(v, str) or not ID.fullmatch(v):
+        fail("ungueltige ID (%s): %r" % (what, v))
+    return v
+
+
+roles = {}       # Rollen-ID -> Pfad-Praefix fuer users/groups
+names = {}       # Rollen-ID -> Anzeigename
+composites = []  # IDs der Composite-Rollen
+for r in get("roles"):
+    rid = ident(r, "Realm-Rolle")
+    roles[rid] = ("roles", r.get("name"))
+    names[rid] = str(r.get("name"))
+    if r.get("composite"):
+        composites.append(rid)
+admin = [rid for rid, (_, n) in roles.items() if n == "admin"]
+if len(admin) != 1:
+    fail("Realm-Rolle admin fehlt")
+for c in get("clients"):
+    cid = ident(c, "Client")
+    for r in get("clients/%s/roles" % cid):
+        rid = ident(r, "Client-Rolle")
+        roles[rid] = ("clients/%s/roles" % cid, r.get("name"))
+        names[rid] = "%s/%s" % (c.get("clientId") or cid, r.get("name"))
+        if r.get("composite"):
+            composites.append(rid)
+children = {rid: {ident(x, "Composite-Bestandteil") for x in get("roles-by-id/%s/composites" % rid)}
+            for rid in composites}
+
+# Transitive Huelle: jede Composite-Rolle, die eine Rolle aus R enthaelt.
+eff = set(admin)
+changed = True
+while changed:
+    changed = False
+    for parent, kids in children.items():
+        if parent not in eff and kids & eff:
+            eff.add(parent)
+            changed = True
+
+users, groups = set(), set()
+for rid in sorted(eff):
+    prefix, name = roles[rid]
+    if not isinstance(name, str) or not ROLE_NAME.fullmatch(name):
+        fail("Rollenname nicht verwendbar: %r" % (name,))
+    base = "%s/%s" % (prefix, name)
+    users |= {ident(u, "User") for u in get(base + "/users")}
+    groups |= {ident(g, "Gruppe") for g in get(base + "/groups")}
+
+seen, stack = set(), sorted(groups)
+while stack:
+    gid = stack.pop()
+    if gid in seen:
+        continue
+    seen.add(gid)
+    users |= {ident(u, "User") for u in get("groups/%s/members" % gid)}
+    stack.extend(ident(g, "Untergruppe") for g in get("groups/%s/children" % gid))
+
+print("   Admin-Aufloesung: Rollen %s, %d Gruppe(n), %d User"
+      % (", ".join(sorted(names[r] for r in eff)), len(seen), len(users)), file=sys.stderr)
+for uid in sorted(users):
     print(uid)
-')" || return 1
+PY
+}
+
+# Effektive Admins (kc_effective_admin_ids: direkt, ueber Gruppen und
+# Composite-Rollen) ohne OTP-Credential bekommen die Required Action
+# CONFIGURE_TOTP. Ab der Einrichtung verlangt der Default-Browser-Flow
+# (Conditional OTP, "user configured") das OTP bei jedem Login. Bestehende
+# Required Actions bleiben erhalten. Fail-closed: jeder Fehler (Aufloesung,
+# kcadm, JSON, ungueltige ID, Update) = Exit != 0 mit FEHLER. Die Shell sieht
+# nur gepruefte IDs, nie Usernamen.
+kc_require_admin_otp() {
+  local realm="${1:-lumen}" ids uid user creds msg upd rc=0
+  ids="$(kc_effective_admin_ids "$realm")" \
+    || { echo "FEHLER: Admins (Realm-Rolle admin, effektiv) nicht aufloesbar" >&2; return 1; }
   upd="$(mktemp)" || return 1
   while IFS= read -r uid; do
     [ -n "$uid" ] || continue

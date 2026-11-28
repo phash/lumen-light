@@ -102,12 +102,19 @@ nginx_ci() {
     bash "$ROOT/frontend/scripts/nginx-smoke.sh"
 }
 
+# Ops-Tests (deploy.sh-Helfer, Janitor-/Backup-Wrapper, Keycloak-Realm gegen
+# echtes KC, DB-Rollen). Docker-Tests ueberspringen sich ohne Docker selbst.
+ops_ci() {
+    bash "$ROOT/deployment/tests/run.sh"
+}
+
 gate desktop desktop_ci
 gate frontend frontend_ci
 gate backend backend_ci
 gate audit audit_ci
 gate shellcheck shellcheck_ci
 gate nginx nginx_ci
+gate ops ops_ci
 
 if [ "${#FAILED[@]}" -gt 0 ]; then
     echo "CI rot: ${FAILED[*]}"

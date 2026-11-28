@@ -456,19 +456,28 @@ echo "==> [6d/8] Betrieb: Cron-Jobs (Janitor, Backup) sicherstellen"
 # Janitor alle 5 min (Audit B-5): Upload-Cleanup, Purge-/KC-Loesch-Retry,
 # Aufbewahrungsfristen. Eintrag mit Marker, idempotent; Alarm per ALERT_CMD
 # macht deployment/janitor.sh selbst. Steht der Janitor schon in einer
-# System-Crontab (/etc/cron.d, /etc/crontab), keinen zweiten Eintrag anlegen
-# (der Lock in janitor.sh verhindert Parallel-Laeufe ohnehin). Die
+# System-Crontab (/etc/cron.d mit cron-tauglichem Dateinamen, /etc/crontab;
+# Zeile mit ${REPO_DIR}), keinen zweiten Eintrag anlegen und eine frueher
+# von deploy.sh gesetzte, markierte User-Zeile entfernen (die Locks in
+# janitor.sh/scripts.janitor verhindern Parallel-Laeufe ohnehin). Die
 # root-Crontab ist nicht lesbar -> Runbook, Abschnitt Janitor.
 if cron_has_system "deployment/janitor.sh"; then
   echo "   System-Crontab: Janitor-Eintrag vorhanden — keine User-Crontab-Zeile"
+  cron_remove "# lumen:janitor" \
+    || echo "   WARN: markierte User-Crontab-Zeile '# lumen:janitor' nicht entfernbar — Janitor steht doppelt in Cron (crontab -e)"
 else
   cron_ensure "# lumen:janitor" \
     "*/5 * * * * cd ${REPO_DIR} && bash deployment/janitor.sh >> ${REPO_DIR}/janitor.log 2>&1 # lumen:janitor" \
     || { alert "Deploy: Janitor-Cron nicht einrichtbar"; exit 1; }
 fi
-# Backup: bestehende (auch unmarkierte, auch in /etc/cron.d) Eintraege
-# bleiben, sonst taeglich 02:45.
-if cron_has "deployment/backup.sh"; then
+# Backup: steht es in einer System-Crontab, markierte User-Zeile entfernen
+# (sonst zwei Backups pro Nacht); bestehende (auch unmarkierte) Eintraege
+# in der User-Crontab bleiben, sonst taeglich 02:45.
+if cron_has_system "deployment/backup.sh"; then
+  echo "   System-Crontab: Backup-Eintrag vorhanden — keine User-Crontab-Zeile"
+  cron_remove "# lumen:backup" \
+    || echo "   WARN: markierte User-Crontab-Zeile '# lumen:backup' nicht entfernbar — Backup steht doppelt in Cron (crontab -e)"
+elif cron_has "deployment/backup.sh"; then
   echo "   Crontab: Backup-Eintrag vorhanden"
 else
   cron_ensure "# lumen:backup" \
@@ -476,11 +485,9 @@ else
     || { alert "Deploy: Backup-Cron nicht einrichtbar"; exit 1; }
 fi
 # Einmal sofort laufen lassen: prueft Janitor + DB-Rechte der neuen Rollen.
-if bash deployment/janitor.sh >> "${REPO_DIR}/janitor.log" 2>&1; then
-  echo "   Janitor-Probelauf OK (${REPO_DIR}/janitor.log)"
-else
-  echo "   WARN: Janitor-Probelauf fehlgeschlagen — ${REPO_DIR}/janitor.log pruefen"
-fi
+# Laeuft gerade der Cron-Janitor, wartet der Probelauf bis JANITOR_LOCK_WAIT
+# (300 s) auf den Lock; danach "uebersprungen (Lock)" statt Fehler.
+janitor_probe "${REPO_DIR}/janitor.log"
 if [ -z "${ALERT_CMD:-}" ]; then
   echo "   WARN: ALERT_CMD leer — Janitor-/Backup-Fehler alarmieren niemanden (Runbook, Abschnitt Alarm)"
 fi

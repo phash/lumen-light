@@ -342,10 +342,15 @@ Web-Origins und Attribute (Merge, nichts anderes wird geloescht).
 - **Refresh-Token-Rotation:** `revokeRefreshToken=true`, `refreshTokenMaxReuse=0`
   — jeder Refresh-Token ist einmal gueltig; wird ein schon benutzter Token
   erneut vorgelegt, beendet Keycloak die Session.
-  UX-Folge: Tabs teilen sich den Refresh-Token (oidc-client-ts, gleicher
-  Storage). Erneuern zwei Tabs (duplizierter Tab, zwei Fenster nach dem
-  Aufwachen) fast gleichzeitig, legt der zweite einen schon verbrauchten
-  Token vor -> `invalid_grant`, Session weg, beide Tabs muessen neu anmelden.
+  UX-Folge: oidc-client-ts speichert den User in `sessionStorage`, also pro
+  Tab. Zwei Faelle teilen trotzdem einen Refresh-Token-Strang:
+  (1) ein **duplizierter Tab** kopiert den `sessionStorage` samt
+  Refresh-Token; (2) ein **neuer Tab/Fenster in derselben SSO-Session**
+  meldet sich ohne Passwort an und landet in derselben Keycloak-Client-
+  Session (`lumen-frontend`) — Keycloak fuehrt den "aktuellen" Refresh-Token
+  pro Client-Session, der neue Tab macht den des alten zum verbrauchten.
+  Erneuert danach der andere Tab, legt er einen schon verbrauchten Token vor
+  -> `invalid_grant`, Session weg, alle Tabs muessen neu anmelden.
   Erwartetes Verhalten, kein Fehler im Backend. Haeufen sich solche
   Meldungen, `refreshTokenMaxReuse=1` erwaegen (ein Wiederholungsversuch,
   schwaechere Diebstahl-Erkennung) statt die Rotation abzuschalten.
@@ -380,14 +385,18 @@ Web-Origins und Attribute (Merge, nichts anderes wird geloescht).
 - **Post-Deploy-Check (Schritt 6c):** kein aktiver, nicht-bearer-only Client
   im Realm `lumen` darf `directAccessGrantsEnabled=true` haben, sonst bricht
   `deploy.sh` ab (`kc_assert_no_ropc`).
-- **OTP fuer Admins:** Nutzer mit der Realm-Rolle `admin` (direkt zugewiesen)
-  ohne OTP-Credential bekommen die Required Action `CONFIGURE_TOTP`
-  (`kc_require_admin_otp`). Beim naechsten Login richten sie die
-  Authenticator-App ein; ab dann verlangt der Default-Browser-Flow
-  („Browser - Conditional 2FA", Bedingung „user configured") das OTP bei
-  jedem Login. Grenzen: Rolle ueber Gruppen wird nicht erkannt; entfernt ein
-  Admin sein OTP in der Account-Konsole, setzt erst der naechste Deploy die
-  Pflicht wieder. Abschalten: `KC_ADMIN_REQUIRE_OTP=0` in `.env`. Vor dem
+- **OTP fuer Admins:** alle **effektiven** Admins ohne OTP-Credential bekommen
+  die Required Action `CONFIGURE_TOTP` (`kc_require_admin_otp`). Effektiv
+  (`kc_effective_admin_ids`, wie Keycloak die Rolle ins Token schreibt):
+  direkt zugewiesene Realm-Rolle `admin`; Mitglieder von Gruppen mit `admin`
+  inkl. aller Untergruppen (rekursiv); Composite-Rollen (Realm- und
+  Client-Rollen, transitiv), die `admin` enthalten, samt ihren Haltern und
+  Gruppen. Beim naechsten Login richten sie die Authenticator-App ein; ab
+  dann verlangt der Default-Browser-Flow („Browser - Conditional 2FA",
+  Bedingung „user configured") das OTP bei jedem Login. Grenzen: entfernt ein
+  Admin sein OTP in der Account-Konsole oder kommt ein Admin zwischen zwei
+  Deploys dazu, setzt erst der naechste Deploy die Pflicht. Rollennamen auf
+  dem Admin-Pfad muessen aus `[A-Za-z0-9_.:@-]` bestehen (sonst Abbruch). Abschalten: `KC_ADMIN_REQUIRE_OTP=0` in `.env`. Vor dem
   ersten Deploy damit: Authenticator-App bereithalten.
 - **kcadm-Logout:** `deploy.sh` beendet am Ende (auch bei Abbruch) die
   Master-Session serverseitig (OIDC-Logout mit dem gespeicherten
@@ -396,11 +405,15 @@ Web-Origins und Attribute (Merge, nichts anderes wird geloescht).
   `WARN: ... nicht serverseitig beendet`, laeuft die Session ueber die
   Idle-Zeit des Master-Realms aus; sofort beenden: KC-Admin-Konsole (Tunnel,
   siehe oben) -> Realm master -> Sessions -> Sign out.
-- **OTP-Pruefung fail-closed:** `kc_require_admin_otp` bricht den Deploy ab,
-  wenn Admin-Liste, User oder Credentials nicht lesbar sind oder das Setzen
-  von `CONFIGURE_TOTP` scheitert (die Pruefung laeuft komplett in Python, die
-  Shell sieht nur gepruefte User-IDs). Die Admin-Liste kommt aus
-  `roles/admin/users` (abgefragt mit `max=1000`, Keycloak-Default waere 100).
+- **OTP-Pruefung fail-closed:** `kc_require_admin_otp` bricht den Deploy mit
+  `FEHLER` ab, wenn die Aufloesung scheitert (Rollen, Clients, Composites,
+  Rollen-User/-Gruppen, Gruppenmitglieder oder Untergruppen nicht lesbar,
+  Rolle `admin` fehlt, ungueltige ID), User oder Credentials nicht lesbar
+  sind oder das Setzen von `CONFIGURE_TOTP` scheitert (Aufloesung und
+  Pruefung laufen komplett in Python, die Shell sieht nur gepruefte
+  User-IDs). Alle Listen werden mit `max=1000` abgefragt (Keycloak-Default
+  waere 100); hat eine Liste genau 1000 Eintraege, koennte sie abgeschnitten
+  sein -> ebenfalls Abbruch.
 - **Registrierung** bleibt offen (Produktentscheidung, siehe
   `docs/security/2026-11-28-security-audit.md`, Massnahme 14). Bremsen heute:
   `verifyEmail`, Brute-Force-Schutz, keine Offline-Tokens.
@@ -421,7 +434,11 @@ Caddy-Containers) einengen:
 
 ```bash
 docker network inspect caddy-proxy --format '{{range .IPAM.Config}}{{.Subnet}}{{end}}'
-docker inspect caddy-proxy --format '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}'
+# IP des Caddy-Containers IM caddy-proxy-Netz (der Container haengt in
+# mehreren Netzen; docker inspect ueber alle Netze waere mehrdeutig).
+# Ausgabe mit Praefix, z. B. 172.20.0.5/16 -> "set_real_ip_from 172.20.0.5;"
+docker network inspect caddy-proxy \
+  --format '{{range .Containers}}{{if eq .Name "caddy-proxy"}}{{.IPv4Address}}{{end}}{{end}}'
 # in frontend/nginx.conf die drei set_real_ip_from-Zeilen durch genau eine
 # ersetzen, z. B. "set_real_ip_from 172.20.0.0/16;", committen, deployen.
 # Pruefen: Rate-Limit-Logs/KC-Events zeigen echte Client-IPs, nicht die
@@ -511,19 +528,39 @@ in der Crontab, legt er ebenfalls einen an (taeglich 02:45, Marker
 `# lumen:backup`); ein bestehender, unmarkierter Eintrag bleibt.
 Eintraege in System-Crontabs (lesbare Dateien in `/etc/cron.d/`,
 `/etc/crontab`) zaehlen mit: steht Janitor oder Backup dort, legt `deploy.sh`
-keinen zweiten Eintrag in der User-Crontab an. **Die root-Crontab
+keinen zweiten Eintrag in der User-Crontab an und entfernt eine frueher
+gesetzte, markierte User-Zeile (`# lumen:janitor` bzw. `# lumen:backup`;
+scheitert das, `WARN` — dann von Hand per `crontab -e`). Gezaehlt werden
+nur Zeilen, die `/opt/lumen` (`REPO_DIR`) als Pfad enthalten, und in
+`/etc/cron.d/` nur Dateinamen aus `[A-Za-z0-9_-]` — cron selbst ignoriert
+`lumen.bak`, `lumen~`, `*.dpkg-old`, also zaehlen sie auch hier nicht.
+**Die root-Crontab
 (`sudo crontab -l -u root`) kann der Deploy-User nicht lesen** — einmalig
 von Hand pruefen und doppelte Lumen-Eintraege dort entfernen. Scheitert
 `crontab -l` mit etwas anderem als „no crontab for <user>" (Rechte, Spool
 kaputt), bricht `deploy.sh` mit `FEHLER` ab, statt die Crontab zu
 ueberschreiben.
 
-Parallel-Laeufe verhindert ein Lock (`flock -n` auf
-`deployment/.state/janitor.lock`): laeuft noch ein Janitor, wird der neue
-Lauf mit `WARN: Janitor laeuft noch` uebersprungen (Exit 0). `docker exec`
-laeuft unter `timeout 270` (unter dem 5-min-Intervall,
-`JANITOR_TIMEOUT` ueberschreibt); ein Abbruch ergibt `rc=124` und alarmiert
-wie jeder Fehler.
+Parallel-Laeufe verhindern zwei Locks: `flock -n` auf
+`deployment/.state/janitor.lock` (Host) und ein Postgres-Advisory-Lock in
+`scripts.janitor` (`pg_try_advisory_lock`, auch ueber Hosts hinweg und fuer
+einen Lauf, der nach dem Host-Timeout im Container weiterlaeuft). Ist einer
+gehalten, wird der Lauf mit `WARN: Janitor laeuft noch` bzw.
+`WARN: Janitor uebersprungen (DB-Lock gehalten)` uebersprungen: **Exit 75**,
+kein Alarm. Der Probelauf in `deploy.sh` wartet bis `JANITOR_LOCK_WAIT`
+(Default 300 s) auf den Host-Lock und meldet sonst
+`Janitor-Probelauf uebersprungen (Lock)` (kein Fehler). Timeouts:
+im Container `timeout -k 10 250 python -m scripts.janitor`
+(`JANITOR_INNER_TIMEOUT`), auf dem Host `timeout -k 20 270` um `docker exec`
+als Rueckfallnetz (`JANITOR_TIMEOUT`), beide unter dem 5-min-Intervall; ein
+Abbruch ergibt `rc=124` und alarmiert wie jeder Fehler.
+
+Ist das Zustandsverzeichnis (`deployment/.state/`, `LUMEN_STATE_DIR`) nicht
+anleg-/beschreibbar (Rechte, Platte voll), laeuft der Janitor ohne Host-Lock
+weiter (den Schutz uebernimmt der Advisory-Lock) und alarmiert bei **jedem**
+Lauf ungedrosselt (`Janitor: Zustandsverzeichnis ...`), weil auch die
+Alarm-Drossel dort liegt. Beheben: `ls -ld /opt/lumen/deployment/.state`,
+Besitzer = Deploy-User, `chmod 700`.
 
 `deployment/janitor.sh` schreibt pro Lauf eine Zeile
 `<ISO-Zeit> rc=<exit> <JSON-Statistik>` und alarmiert (siehe „Alarm"):
@@ -543,12 +580,14 @@ Der `keycloakGivenUp`-Alarm geht NUR ueber `ALERT_CMD` raus — ohne
 `ALERT_CMD` steht er nur in `janitor.log`, und ein DSGVO-Loeschauftrag
 bleibt unbemerkt in Keycloak liegen. Deshalb `ALERT_CMD` setzen (siehe
 „Alarm") und nach dem Einrichten einmal pruefen:
-`grep -c 'keycloakGivenUp=' /opt/lumen/janitor.log` bzw. Testalarm.
+`grep -c 'keycloakGivenUp=' /opt/lumen/janitor.log` bzw. Testalarm (siehe
+„Alarm").
 
 Pruefen: `crontab -l | grep lumen:`, `tail /opt/lumen/janitor.log`. Das Log
 waechst um ~100 KB/Woche; bei Bedarf per logrotate kuerzen. Der
 Drossel-Zustand liegt in `deployment/.state/` (gitignored).
-Tests: `bash deployment/tests/test-janitor.sh`, `bash deployment/tests/test-ops.sh`.
+Tests: `bash deployment/tests/test-janitor.sh`, `bash deployment/tests/test-ops.sh`
+(alle Ops-Tests: `bash deployment/tests/run.sh`, Gate `ops` in `ci.sh`).
 
 ## Alarm (`ALERT_CMD`)
 
@@ -566,7 +605,20 @@ ALERT_CMD='curl -fsS -m 20 -H "Title: Lumen" --data-binary @- https://ntfy.sh/lu
 ALERT_CMD='mail -s "Lumen-Alarm" ops@mr-development.de'
 ```
 
-Test: `. deployment/lib/env.sh; . deployment/lib/ops.sh; load_dotenv deployment/.env; alert "Testalarm"`.
+Testalarm (auf dem VPS als Deploy-User; laedt `.env` wie die Skripte, in
+einer eigenen bash, damit nichts in der eigenen Shell haengen bleibt):
+
+```bash
+cd /opt/lumen && bash -c '. deployment/lib/env.sh && . deployment/lib/ops.sh \
+  && load_dotenv deployment/.env \
+  && { [ -n "${ALERT_CMD:-}" ] || { echo "ALERT_CMD leer"; exit 1; }; } \
+  && alert "Testalarm $(date -Iseconds)"'
+```
+
+Erwartet: `ALERT: Testalarm ...` auf stderr und die Nachricht im Ziel (ntfy,
+Mail). Steht zusaetzlich `WARN: ALERT_CMD fehlgeschlagen` da, ist der Befehl
+kaputt (Netz, Topic, MTA) — `ALERT_CMD` von Hand mit
+`echo test | sh -c "$ALERT_CMD"` pruefen.
 
 ## Backup
 

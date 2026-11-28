@@ -80,6 +80,46 @@ ra() { "${KCADM[@]}" get users -r lumen -q "username=$1" --fields requiredAction
 eq "Admin bekommt CONFIGURE_TOTP (bestehende Actions bleiben, keine Dublette)" "$(ra chef@test.invalid)" "CONFIGURE_TOTP,VERIFY_EMAIL"
 eq "Normaler Nutzer bleibt ohne OTP-Pflicht" "$(ra nutzer@test.invalid)" ""
 eq "Admin ohne Required Actions bekommt genau CONFIGURE_TOTP" "$(ra chef2@test.invalid)" "CONFIGURE_TOTP"
+
+# --- Effektive Admins: Gruppe (inkl. Untergruppe), Composite-Rollen ---
+mkuser() { "${KCADM[@]}" create users -r lumen -s "username=$1" -s "email=$1" -s enabled=true -i </dev/null | tr -d '\r'; }
+join() { "${KCADM[@]}" update "users/$1/groups/$2" -r lumen -s realm=lumen -s "userId=$1" -s "groupId=$2" -n </dev/null >/dev/null; }
+U_GRP="$(mkuser gruppe@test.invalid)"; U_SUB="$(mkuser untergruppe@test.invalid)"
+U_COMP="$(mkuser composite@test.invalid)"; U_CGRP="$(mkuser compgruppe@test.invalid)"
+U_CLI="$(mkuser clientrolle@test.invalid)"; U_NO="$(mkuser keinadmin@test.invalid)"
+G_OPS="$("${KCADM[@]}" create groups -r lumen -s name=ops -i </dev/null | tr -d '\r')"
+G_SUB="$("${KCADM[@]}" create "groups/$G_OPS/children" -r lumen -s name=nacht -i </dev/null | tr -d '\r')"
+"${KCADM[@]}" add-roles -r lumen --gid "$G_OPS" --rolename admin </dev/null >/dev/null
+join "$U_GRP" "$G_OPS"; join "$U_SUB" "$G_SUB"
+# Realm-Composite superadmin enthaelt admin; Gruppe leitung hat superadmin.
+"${KCADM[@]}" create roles -r lumen -s name=superadmin </dev/null >/dev/null
+"${KCADM[@]}" add-roles -r lumen --rname superadmin --rolename admin </dev/null >/dev/null
+"${KCADM[@]}" add-roles -r lumen --uusername composite@test.invalid --rolename superadmin </dev/null >/dev/null
+G_LEIT="$("${KCADM[@]}" create groups -r lumen -s name=leitung -i </dev/null | tr -d '\r')"
+"${KCADM[@]}" add-roles -r lumen --gid "$G_LEIT" --rolename superadmin </dev/null >/dev/null
+join "$U_CGRP" "$G_LEIT"
+# Client-Rolle (Composite) im Client lumen-frontend, enthaelt superadmin.
+FCID="$(kc_client_uuid lumen lumen-frontend)"
+"${KCADM[@]}" create "clients/$FCID/roles" -r lumen -s name=betrieb </dev/null >/dev/null
+CROLE="$("${KCADM[@]}" get "clients/$FCID/roles/betrieb" -r lumen --fields id --format csv --noquotes </dev/null | tr -d '\r')"
+"${KCADM[@]}" add-roles -r lumen --rid "$CROLE" --rolename superadmin </dev/null >/dev/null
+"${KCADM[@]}" add-roles -r lumen --uusername clientrolle@test.invalid --cclientid lumen-frontend --rolename betrieb </dev/null >/dev/null
+# Gruppe ohne admin: Mitglied bleibt aussen vor.
+G_NO="$("${KCADM[@]}" create groups -r lumen -s name=fotografen -i </dev/null | tr -d '\r')"
+join "$U_NO" "$G_NO"
+EFF="$(kc_effective_admin_ids lumen 2>/dev/null || echo FEHLER)"
+has() { if printf '%s\n' "$EFF" | grep -qx -- "$1"; then echo ja; else echo nein; fi; }
+eq "effektiv: Gruppenmitglied" "$(has "$U_GRP")" ja
+eq "effektiv: Untergruppen-Mitglied" "$(has "$U_SUB")" ja
+eq "effektiv: Halter der Composite-Rolle" "$(has "$U_COMP")" ja
+eq "effektiv: Gruppe mit Composite-Rolle" "$(has "$U_CGRP")" ja
+eq "effektiv: Client-Composite-Rolle" "$(has "$U_CLI")" ja
+eq "effektiv: Gruppe ohne admin nicht" "$(has "$U_NO")" nein
+kc_require_admin_otp lumen >/dev/null
+for u in gruppe untergruppe composite compgruppe clientrolle; do
+  eq "OTP-Pflicht: $u" "$(ra "$u@test.invalid")" "CONFIGURE_TOTP"
+done
+eq "OTP-Pflicht: keinadmin bleibt frei" "$(ra keinadmin@test.invalid)" ""
 # Browser-Flow verlangt OTP, sobald konfiguriert: Default-Flow (KC 26.8)
 # "Browser - Conditional 2FA" mit "user configured"; OTP ist dort die einzige
 # aktive Alternative (WebAuthn/Recovery-Codes DISABLED) und damit Pflicht.
