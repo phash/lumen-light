@@ -257,6 +257,33 @@ fn check_caps(m: &Manifest, e: &mut Vec<ManifestError>) {
             }
         }
     }
+    // Native Pakete: Panels, Befehle und Rechenrollen ja; Workflow-Haken nur in S2.
+    if m.tier == Tier::Native {
+        let wasm_only = [
+            ("library-action", c.library_action.is_empty()),
+            ("import-hook", c.import_hook.is_empty()),
+            ("export-hook", c.export_hook.is_empty()),
+            ("event", c.event.is_empty()),
+        ];
+        for (contribution, empty) in wasm_only {
+            if !empty {
+                e.push(ManifestError::ContributionNotForTier {
+                    contribution,
+                    tier: m.tier,
+                });
+            }
+        }
+        // Native Befehle wirken nur auf die eigenen Params des offenen Bildes.
+        if c.command.iter().any(|x| {
+            x.context
+                .is_some_and(|k| k != crate::model::CommandContext::Editor)
+        }) {
+            e.push(ManifestError::ContributionNotForTier {
+                contribution: "command context",
+                tier: m.tier,
+            });
+        }
+    }
     // Tastenkuerzel sind nur Vorschlaege (standardmaessig aus) und brauchen kein Recht;
     // Untermenues unterhalb "Plugins -> Name" brauchen `ui.menu`.
     let submenu = c.command.iter().any(|x| !x.menu.is_empty());

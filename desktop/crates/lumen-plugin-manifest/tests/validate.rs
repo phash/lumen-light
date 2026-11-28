@@ -511,3 +511,59 @@ fn nan_und_unendlich_werden_abgelehnt() {
         );
     }
 }
+
+#[test]
+fn native_pakete_duerfen_panels_menues_und_kuerzel() {
+    let src = lumen_plugin_manifest::spec_toml_block(common::SPEC, common::FIRST)
+        .replace("tier    = \"shader\"", "tier    = \"native\"")
+        .replace(
+            "# nativ (tier = \"native\"): native = ",
+            "native = ",
+        )
+        .replace(
+            "\"ui.panel\"      = [\"main\"]",
+            "\"ui.panel\" = [\"main\"]\n\"ui.menu\" = [\"Werkzeuge\"]\n\"ui.shortcut\" = [\"mrd.guided-denoise.reset\"]",
+        )
+        .replace(
+            "[files]",
+            &format!(
+                "[files]\n\"lib/linux-x86_64/libx.so\" = \"{h}\"\n\"lib/windows-x86_64/x.dll\" = \"{h}\"\n#",
+                h = "0".repeat(64)
+            ),
+        )
+        .replace("menu    = []", "menu    = [{ en = \"Tools\" }]");
+    let m = parse_manifest(src.as_bytes()).unwrap();
+    assert_eq!(m.tier, lumen_plugin_manifest::Tier::Native);
+    assert_eq!(validate(&m, Origin::Dev), Ok(()));
+}
+
+#[test]
+fn native_pakete_ohne_bibliotheks_und_ereignis_beitraege() {
+    let src = lumen_plugin_manifest::spec_toml_block(common::SPEC, common::FIRST)
+        .replace("tier    = \"shader\"", "tier    = \"native\"")
+        .replace("# nativ (tier = \"native\"): native = ", "native = ")
+        .replace(
+            "[files]",
+            &format!(
+                "[files]\n\"lib/linux-x86_64/libx.so\" = \"{h}\"\n\"lib/windows-x86_64/x.dll\" = \"{h}\"\n#",
+                h = "0".repeat(64)
+            ),
+        )
+        + "\n[[contributes.library-action]]\ncommand = \"mrd.guided-denoise.reset\"\n\
+           \n[[contributes.event]]\nnames = [\"imported\"]\n";
+    let m = parse_manifest(
+        src.replace("context = \"editor\"", "context = \"both\"")
+            .as_bytes(),
+    )
+    .unwrap();
+    let e = errs(&m, Origin::Dev);
+    for c in ["library-action", "event", "command context"] {
+        assert!(
+            e.iter().any(|x| matches!(
+                x,
+                ManifestError::ContributionNotForTier { contribution, tier: lumen_plugin_manifest::Tier::Native } if *contribution == c
+            )),
+            "{c}: {e:?}"
+        );
+    }
+}

@@ -178,7 +178,7 @@ darktable, Lightroom SDK, Photoshop UXP/C++, GIMP 3, Blender, Figma, Obsidian).
 | **S0 Daten** | Presets, YAML-Profile, Plugin-Parameter | nirgends | nichts | Marketplace, Datei | an | ✓ |
 | **S1 Shader** | Manifest + WGSL-Funktionen + Parameter | GPU, im Frame des Hosts, vom Host umhüllt | Pixel-Mathematik auf Host-Texturen | Marketplace (automatische Prüfung + Gegensignatur), Datei | an nach Installations-Zustimmung | ✓ |
 | **S2 Sandbox** | WASM-Komponente (`wasm32-wasip2`), optional mit S1-Passes | wasmtime im Prozess, Worker-Pool | nur die gewährten Rechte (Tabelle unten) | Marketplace (automatische Prüfung + Gegensignatur), Datei | an nach Installations-Zustimmung | ✓ |
-| **S3 Nativ** | C-ABI-Bibliothek, optional mit S1-Passes | `lumen-plugin-runner`, ein Prozess je Plugin, OS-Zaun | volle CPU-Geschwindigkeit (AVX2, Threads, OpenMP), Decoder, CPU-Schritte, Encoder | **nur Datei** | **global aus**; Schalter „Native Plugins erlauben“ + Zustimmung je Plugin; unter Windows nicht verfügbar bis AppContainer | zurückgestellt |
+| **S3 Nativ** | C-ABI-Bibliothek, optional mit S1-Passes | `lumen-plugin-runner`, ein Prozess je Plugin, OS-Zaun | volle CPU-Geschwindigkeit (AVX2, Threads, OpenMP), Decoder, CPU-Schritte, Encoder, Panels und Befehle (deklarativ) | **nur Datei** | **global aus**; Schalter „Native Plugins erlauben“ + Zustimmung je Plugin; unter Windows nicht verfügbar bis AppContainer | zurückgestellt |
 | **S4 Entwickler** | dieselbe Bibliothek im Lumen-Prozess | Lumen-Prozess | alles, was der Nutzer darf | **nie** verteilt, keine Datei-Installation; nur mit lokalem Dev-Schlüssel signiert | nur mit `--dev-plugins <dir>` beim Start (Abschnitt „Dev-Ladeweg“) | ✓ (Linux und Windows) |
 
 Ein Paket kann Stufen mischen (z. B. S1-Vorschau-Pass + S2-„Backen“ in voller Auflösung).
@@ -233,7 +233,7 @@ durch Zustimmung gewährt.
 | `log` | – | alle | immer gelinkt, 100 Zeilen/s, 64-KiB-Ring | implizit |
 | `storage.private` | Quote MiB (max. 256) | S2 | WASI-Preopen `/data` = `~/.local/share/lumen/plugin-data/<id>/wasm/` (Windows `%LOCALAPPDATA%\Lumen\plugin-data\<id>\wasm\`), Quote vom Host | implizit, angezeigt |
 | `settings` | – | S2 | `lumen:plugin/settings`, KV im Katalog, Namensraum je Plugin | implizit |
-| `ui.panel`, `ui.menu`, `ui.shortcut` | Panel-IDs, Menüpfade | S1 (Auto-Panel), S2 | Beiträge aus dem Manifest, Host zeichnet | angezeigt |
+| `ui.panel`, `ui.menu`, `ui.shortcut` | Panel-IDs, Menüpfade | S1 (Auto-Panel), S2, S3/S4 | Beiträge aus dem Manifest, Host zeichnet | angezeigt |
 | `image.process` | `gpu-pass`, `cpu-op` | S1, S2, S3/S4 | Eintrag in PassGraph bzw. CPU-Op-Registry | angezeigt |
 | `raw.decode` | `magic`, `ext`, `role = fallback\|primary` | S2, S3/S4 | Decoder-Registry; `primary` nur für die angegebenen Magics; Ausleitungs-Regel | **ausdrücklich**: „kann bestimmen, wie deine RAWs aussehen, und sieht die ganze Datei inklusive Ort, Seriennummer und Besitzername“ |
 | `metadata` | Schlüssel | S2, S3/S4 | eigene Welt ohne Ausleitungsweg; Werte ≤ 4 KiB, ≤ 64 Schlüssel | angezeigt |
@@ -648,7 +648,7 @@ für Bilder, `Write`/`byte-sink`/`emit_bytes` für Bytes).
 | CPU-Schritt | `plan(p) -> TilePlan`, `process_tile(src, dst, tile, p, cx)` | `cpu-op.plan/process-tile` | `LumenCpuOpVtableV1` |
 | Encoder | `encode(rows, icc, exif, opts, out, cx)`; Optionen aus Manifest-`params` | `encoder.encode` | `LumenEncoderVtableV1` |
 | Param-Migration | `migrate(from_v, params) -> params` | `params-migrate.migrate` | `LumenPluginDescV1.migrate` |
-| Befehle/Panels/Hooks | `LibraryAction`, `ImportHook` (`on_candidates`, `on_imported`), `ExportHook`, Ereignisse, `Widget` | `workflow-plugin` (`on-import-candidates`, `on-imported`, `widget` mit `log`/`style`/`collapsible`/`collapsed`, Texte als `localized`) | – (nativ nicht vorgesehen) |
+| Befehle/Panels/Hooks | `LibraryAction`, `ImportHook` (`on_candidates`, `on_imported`), `ExportHook`, Ereignisse, `Widget` | `workflow-plugin` (`on-import-candidates`, `on-imported`, `widget` mit `log`/`style`/`collapsible`/`collapsed`, Texte als `localized`) | `LumenUiVtableV1` (`describe`, `run_command`); Bibliotheks-Aktionen, Import-/Export-Haken und Ereignisse nativ nicht vorgesehen |
 
 Abgleich der Einzelheiten (normativ, gilt vor dem Einfrieren der ABI in N11c):
 
@@ -677,6 +677,46 @@ R, G, B (G = 1). `iso`/`exposure` dürfen `null` sein.
 `params` im Edit-State, z. B. `{ "strength": 35, "radius": 3, "chroma-only": false }`;
 `color` als `[r, g, b]`, `curve` als `[[x, y], …]`, `choice` als Choice-ID-String.
 `LUMEN_BYTES_META_JSON`: Liste `[["x.foo", "wert"], …]`.
+
+`LUMEN_BYTES_NODES_JSON` (Ausgabe von `describe`): Liste von Knoten
+`{ "parent": <u32|null>, "w": <widget>, "visible": <bool>, "enabled": <bool> }` (Schlüssel
+wie WIT `ui-types.node`; das Rust-Feld `widget` heißt im JSON `w`). `<widget>` ist ein
+Objekt mit genau einem Schlüssel, dem Variantennamen in kebab-case. Der Wert folgt der
+WIT-Nutzlast, nicht den Rust-Strukturen; `localized` ist `{ "en": …, "de": … }` (`de`
+optional):
+
+| Variante | JSON |
+|---|---|
+| `slider` | `{ "slider": { "param": "strength", "log": false } }` |
+| `stepper`, `checkbox`, `color`, `curve` | `{ "checkbox": "chroma-only" }` (Param-ID als String) |
+| `choice` | `{ "choice": { "param": "mode", "style": "combo" } }` (`combo`\|`segmented`) |
+| `button` | `{ "button": { "label": { "en": "Reset" }, "command": "mrd.x.reset" } }` |
+| `label` | `{ "label": { "en": "Hint" } }` |
+| `separator` | `{ "separator": null }` |
+| `section` | `{ "section": { "title": { "en": "Advanced" }, "collapsible": true, "collapsed": true } }` |
+
+Es gelten dieselben Grenzen wie bei S2 (≤ 64 Knoten, Labels ≤ 64 Zeichen, nur deklarierte
+Param- und Befehls-IDs) und „latest wins“ mit höchstens einem laufenden Aufruf je Panel.
+Frist: S3 wie jeder Runner-Aufruf (S2-Frist × 4 = 200 ms, dann Runner-Neustart). In S4 ist
+ein Aufruf im Prozess nicht unterbrechbar: Der Host wartet off-thread, verwirft Antworten
+nach 50 ms, und ein hängender Aufruf blockiert nur dieses Panel (Abzeichen „Plugin reagiert
+nicht“). Ein Fehler oder eine Zeitüberschreitung lässt den alten Baum stehen.
+
+`run_command` läuft off-thread, nur nach Nutzeraktion (Menü, Kürzel, Panel-Knopf), mit den
+Job-Regeln (Fortschritt nach 2 s, Abbrechen). Native Befehle gibt es nur im Editor
+(`context` fehlt oder `"editor"`; der Validator lehnt `library`/`both` ab). Der Host bindet
+den Aufruf an Bild-ID und Edit-Generation beim Auslösen. Das Plugin sieht nur die eigenen
+Params dieses Bildes und darf nur diese ersetzen (`PARAMS_JSON`, ein Undo-Schritt). Die
+Ausgabe durchläuft dieselbe Prüfung wie `edit-own.set`: nur deklarierte Schlüssel, richtiger
+Typ, Floats auf `step` quantisiert, Kurven ≤ 16 Punkte, danach die Klemmstelle. So wird der
+Edit auch für nativen Code kein verdeckter Kanal. Hat sich die Edit-Generation inzwischen
+geändert (anderes Bild, neuer Reglerwert), verwirft der Host das Ergebnis und meldet es.
+Weitere Wirkung hat ein nativer Befehl nicht; ein eigenes Recht braucht er daher nicht.
+
+Ist `ui` oder `run_command` `NULL`, zeigt der Host die Befehle des Pakets ausgegraut mit
+Hinweis „Plugin liefert diesen Befehl nicht“; Knöpfe im Panel ebenso. Ist `describe` `NULL`,
+gilt das Auto-Panel aus `params` + `layout`. `notify-on-change` wird bei nativen Paketen
+ignoriert.
 
 ### 1. Befehle und Menüs (app)
 
@@ -747,7 +787,8 @@ pub struct Node { pub parent: Option<u32>, pub widget: Widget, pub visible: bool
   vom Host gezeichneten Rahmen „Plugin X fragt“.
 - Max. 64 Knoten je Panel, Labels max. 64 Zeichen, Panel-Kopf zeigt immer Plugin-Name +
   Stufen-Abzeichen (nicht überschreibbar).
-- S1-Panels entstehen automatisch aus `params` + `layout`. S2 darf zusätzlich
+- S1- und native Panels entstehen automatisch aus `params` + `layout`. S2 und native
+  Pakete (S3/S4, über `LumenUiVtableV1.describe`) dürfen zusätzlich
   `describe(panel, params) -> list<node>` exportieren (Sichtbarkeit/Aktivierung dynamisch).
   Aufruf off-thread mit 50 ms Deadline, **höchstens ein laufender Aufruf je Panel**; neuere
   Param-Stände ersetzen wartende (latest wins). Während eines Zieh-Vorgangs wird nur
@@ -1270,7 +1311,8 @@ typedef uint64_t lumen_file;              /* Lese-Handle auf ein Original, vom H
 #define LUMEN_BYTES_RAW_META_JSON 2u      /* decode; JSON-Schema normativ (Erweiterungspunkte), ≤ 64 KiB */
 #define LUMEN_BYTES_META_JSON     3u      /* read_meta; [[key, value], …] */
 #define LUMEN_BYTES_ENCODED       4u      /* encode; Strom, beliebig oft */
-#define LUMEN_BYTES_PARAMS_JSON   5u      /* migrate; JSON-Objekt wie Edit-State params */
+#define LUMEN_BYTES_PARAMS_JSON   5u      /* migrate, run_command; JSON-Objekt wie Edit-State params */
+#define LUMEN_BYTES_NODES_JSON    6u      /* describe; Liste von Knoten wie WIT ui-types.node, ≤ 64 */
 
 typedef struct { const void *ptr; uint32_t width, height, stride_bytes, format; } LumenImageView; /* geliehen, je Aufruf */
 typedef struct { void *ptr;       uint32_t width, height, stride_bytes, format; } LumenImageMut;
@@ -1328,6 +1370,14 @@ typedef struct LumenEncoderVtableV1 {
                          const LumenParamV1 *opts, size_t n);              /* read_rows + emit_bytes(ENCODED) */
 } LumenEncoderVtableV1;
 
+typedef struct LumenUiVtableV1 {          /* Panels und Befehle aus dem Manifest; der Host zeichnet */
+  uint32_t struct_size;
+  lumen_status (*describe)(lumen_call call, const char *panel_id,
+                           const LumenParamV1 *p, size_t n);               /* emit_bytes(NODES_JSON); NULL = Auto-Panel */
+  lumen_status (*run_command)(lumen_call call, const char *command_id,
+                              const LumenParamV1 *p, size_t n);            /* optional emit_bytes(PARAMS_JSON): neue eigene Params des offenen Bildes */
+} LumenUiVtableV1;
+
 typedef struct LumenPluginDescV1 {
   uint32_t magic; uint16_t abi_major, abi_minor; uint32_t struct_size;
   const char *id, *version;               /* müssen dem Manifest entsprechen */
@@ -1337,6 +1387,7 @@ typedef struct LumenPluginDescV1 {
   const LumenCpuOpVtableV1    *cpu_op;
   const LumenEncoderVtableV1  *encoder;
   lumen_status (*migrate)(lumen_call call, uint32_t from_v, const uint8_t *params_json, size_t len); /* emit_bytes(PARAMS_JSON) */
+  const LumenUiVtableV1       *ui;        /* NULL = nur Auto-Panels aus dem Manifest */
 } LumenPluginDescV1;
 
 /* das einzige exportierte Symbol */
@@ -2319,7 +2370,7 @@ Danach, nach der Parität (Entscheidung Manuel 6), in dieser Reihenfolge:
 |---|---|---|
 | **N11a** Shader-Plugins (S1) | `.lumenplugin`-Datei-Installation, Pfad-/Zip-Regeln, Zustimmungsdatei; WGSL-Validator (Stub-Prelude) + Kostenregel, Prelude-Codegen inkl. Kurven-LUT, Auto-Panels, dynamisches Budget + `Reduced`/`OnRelease`, Probezeit-Journal, Pass-Cache + Kachel-LRU (1:1), Export-Ablauf mit Plugins, Inspektor, CLI `new/check/expand/test/dev/pack/sign` für S1; Beispiel 1 `guided-denoise` messen und abnehmen | 2,5 Wo |
 | **N11b** WASM (S2) + Marketplace S1/S2 | wasmtime-Host, Welten, Basis-WASI + Import-Golden, Rechte-Broker, Nutzeraktions-Token, Netz-Filter, `.cwasm`-Cache, Kachel-Parallelität aus `CpuBudget`, Workflow-Hooks, lokale Katalog-Tabellen, Rust-SDK (wasm); LibRaw → wasip2 messen; Server: additive Migration, Upload/Download/Liste/Meldung, Prüf-Container, Publisher-Signatur + Gegensignatur, Downgrade-Schutz | 3,5 Wo |
-| **N11c** Nativ S4 + C-ABI | C-ABI 1.0 einfrieren (Header, cbindgen-Gate), Rust-SDK (native), S4-Lader mit Dev-Ladeweg (`[files]`, `[dev]`-Signatur, Ordnerbeobachtung) und Startdialog (Linux + Windows); Datei-Installation lehnt native Pakete ab; Beispiel 2 `libraw-runner`; Ausgabevertrag-Konformanztest | 1,5 Wo |
+| **N11c** Nativ S4 + C-ABI | C-ABI 1.0 einfrieren (Header inkl. `LumenUiVtableV1`, cbindgen-Gate), Rust-SDK (native), S4-Lader mit Dev-Ladeweg (`[files]`, `[dev]`-Signatur, Ordnerbeobachtung) und Startdialog (Linux + Windows); Datei-Installation lehnt native Pakete ab; Beispiel 2 `libraw-runner`; Ausgabevertrag-Konformanztest | 1,5 Wo |
 | später: Community | Schlüsselkette (Sperr-Schlüssel, Rotation), TOFU, signierter Index, Sperrliste, Staging im Client | 1 Wo, wenn der erste fremde Autor kommt |
 | später: S3 Linux | Runner mit Landlock/seccomp/cgroup, anonyme Kanäle, Ring, FenceReport, Fluchttests | 2 Wo, wenn ein echter nativer Kandidat existiert |
 | später: S3 Windows | AppContainer-Spike, ACLs, Ring im Container, Fluchttest über `tb-win`; erst danach freigeschaltet | 1–2 Wo |
@@ -2446,6 +2497,10 @@ Alle Empfehlungen angenommen:
    reicht es nicht, laufen Plugin-Passes nur beim Loslassen des Reglers. Hintergrundarbeit
    (Export, Vorschaubilder) darf Regler nie unter 60 Hz drücken → GPU-Scheduler und globales
    `CpuBudget` (OpenMP, Vorschaubilder, WASM-Pools).
+8. **Oberfläche für alle Stufen (Nachtrag 2026-11-28).** Plugins dürfen UI-Elemente
+   erzeugen, auch native (S3/S4): `ui.panel`, `ui.menu`, `ui.shortcut`, Panels und Befehle.
+   Die Oberfläche bleibt deklarativ und vom Host gezeichnet (kein `egui::Ui`); native
+   Pakete bekommen dafür `LumenUiVtableV1` (`describe`, `run_command`).
 
 ## Entscheidungen des Builders (zum Gegenlesen)
 
