@@ -15,7 +15,12 @@ export const UNTRACKED_PREFIXES: readonly string[] = [
   "/callback",
 ];
 
-/** true, wenn der Pfad eine der Routen oder ein Unterpfad davon ist. */
+/**
+ * true, wenn der Pfad eine der Routen oder ein Unterpfad davon ist.
+ * Vergleich ohne Gross-/Kleinschreibung (/Library, /EDITOR) — der Router
+ * matcht case-insensitiv, die Praefixe sind klein geschrieben.
+ */
 export function isUntrackedPath(pathname: string): boolean {
-  return UNTRACKED_PREFIXES.some((p) => pathname === p || pathname.startsWith(p + "/"));
+  const lower = pathname.toLowerCase();
+  return UNTRACKED_PREFIXES.some((p) => lower === p || lower.startsWith(p + "/"));
 }

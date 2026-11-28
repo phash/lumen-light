@@ -15,8 +15,11 @@
   // Synchron halten mit src/analytics/trackedPaths.ts (Sync-Test).
   var UNTRACKED = ["/editor", "/library", "/account", "/admin", "/callback"];
   var path = window.location.pathname;
+  // Vergleich ohne Gross-/Kleinschreibung: /Library oder /EDITOR sind
+  // dieselben App-Routen (der Router matcht case-insensitiv).
+  var lower = window.location.pathname.toLowerCase();
   for (var i = 0; i < UNTRACKED.length; i++) {
-    if (path === UNTRACKED[i] || path.indexOf(UNTRACKED[i] + "/") === 0) return;
+    if (lower === UNTRACKED[i] || lower.indexOf(UNTRACKED[i] + "/") === 0) return;
   }
 
   var _paq = (window._paq = window._paq || []);

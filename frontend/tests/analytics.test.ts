@@ -52,7 +52,17 @@ afterEach(() => {
 });
 
 describe("analytics.js (Matomo-Loader)", () => {
-  it.each(["/editor", "/library", "/library/", "/account", "/admin", "/callback"])(
+  it.each([
+    "/editor",
+    "/library",
+    "/library/",
+    "/account",
+    "/admin",
+    "/callback",
+    "/Library",
+    "/EDITOR",
+    "/Admin/feedback",
+  ])(
     "laedt auf der App-Route %s keinen Tracker",
     (path) => {
       runAnalyticsAt(path);
@@ -121,6 +131,13 @@ describe("isUntrackedPath", () => {
     expect(isUntrackedPath("/library")).toBe(true);
     expect(isUntrackedPath("/admin/feedback")).toBe(true);
     expect(isUntrackedPath("/editor")).toBe(true);
+  });
+
+  it("prueft Gross-/Kleinschreibung unabhaengig", () => {
+    expect(isUntrackedPath("/Library")).toBe(true);
+    expect(isUntrackedPath("/EDITOR")).toBe(true);
+    expect(isUntrackedPath("/Admin/Feedback")).toBe(true);
+    expect(isUntrackedPath("/Marketplace")).toBe(false);
   });
 
   it("laesst oeffentliche Seiten und Praefix-Aehnliche durch", () => {
