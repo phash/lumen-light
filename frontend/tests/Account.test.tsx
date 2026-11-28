@@ -275,6 +275,91 @@ describe("Account", () => {
     await waitFor(() => expect(signoutRedirect).toHaveBeenCalled());
   });
 
+  it("Konto loeschen: reauth_required leitet zur erneuten Anmeldung weiter", async () => {
+    const api = makeFakeApi();
+    api.deleteMe.mockRejectedValue(
+      new ApiError(401, "Bitte melde dich erneut an.", "reauth_required"),
+    );
+    const signinRedirect = vi.fn().mockResolvedValue(undefined);
+    const signoutRedirect = vi.fn().mockResolvedValue(undefined);
+    vi.spyOn(useApiModule, "useApi").mockReturnValue(api);
+    renderWithAuth(<Account />, {
+      auth: makeFakeAuth({
+        isAuthenticated: true,
+        user: makeFakeUser(),
+        signinRedirect,
+        signoutRedirect,
+      }),
+      wrapper: (c) => <MemoryRouter>{c}</MemoryRouter>,
+    });
+    await userEvent.click(await screen.findByTestId("account-delete-trigger"));
+    await userEvent.click(screen.getByTestId("account-delete-confirm"));
+    await waitFor(() =>
+      expect(signinRedirect).toHaveBeenCalledWith({
+        prompt: "login",
+        max_age: 0,
+        state: { returnTo: "/account", resume: "delete-account" },
+      }),
+    );
+    expect(api.deleteMe).toHaveBeenCalledTimes(1);
+    expect(signoutRedirect).not.toHaveBeenCalled();
+  });
+
+  it("Konto loeschen wird nach der Re-Anmeldung automatisch fortgesetzt", async () => {
+    const api = makeFakeApi();
+    api.deleteMe.mockResolvedValue(undefined);
+    vi.spyOn(clearCachesModule, "clearOfflineCaches").mockResolvedValue(undefined);
+    const signoutRedirect = vi.fn().mockResolvedValue(undefined);
+    vi.spyOn(useApiModule, "useApi").mockReturnValue(api);
+    renderWithAuth(<Account />, {
+      auth: makeFakeAuth({
+        isAuthenticated: true,
+        user: makeFakeUser(),
+        signoutRedirect,
+      }),
+      wrapper: (c) => (
+        <MemoryRouter
+          initialEntries={[{ pathname: "/account", state: { resume: "delete-account" } }]}
+        >
+          {c}
+        </MemoryRouter>
+      ),
+    });
+    await waitFor(() => expect(api.deleteMe).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(signoutRedirect).toHaveBeenCalled());
+  });
+
+  it("zweites reauth_required nach der Re-Anmeldung zeigt Fehler statt Schleife", async () => {
+    const api = makeFakeApi();
+    api.deleteMe.mockRejectedValue(
+      new ApiError(401, "Bitte melde dich erneut an.", "reauth_required"),
+    );
+    const signinRedirect = vi.fn().mockResolvedValue(undefined);
+    vi.spyOn(useApiModule, "useApi").mockReturnValue(api);
+    renderWithAuth(<Account />, {
+      auth: makeFakeAuth({ isAuthenticated: true, user: makeFakeUser(), signinRedirect }),
+      wrapper: (c) => (
+        <MemoryRouter
+          initialEntries={[{ pathname: "/account", state: { resume: "delete-account" } }]}
+        >
+          {c}
+        </MemoryRouter>
+      ),
+    });
+    expect(await screen.findByTestId("account-error")).toHaveTextContent(
+      "Erneute Anmeldung",
+    );
+    expect(signinRedirect).not.toHaveBeenCalled();
+    expect(api.deleteMe).toHaveBeenCalledTimes(1);
+  });
+
+  it("ohne Fortsetzungs-Hinweis wird beim Laden nichts geloescht", async () => {
+    const api = makeFakeApi();
+    render(api);
+    await screen.findByTestId("account-delete-trigger");
+    expect(api.deleteMe).not.toHaveBeenCalled();
+  });
+
   it("Abbrechen der Loesch-Bestaetigung gibt den Fokus an den Ausloeser zurueck", async () => {
     const api = makeFakeApi();
     render(api);

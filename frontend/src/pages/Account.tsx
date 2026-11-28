@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useAuth } from "react-oidc-context";
+import { useLocation, useNavigate } from "react-router-dom";
 
 import { useApi } from "../api/use-api";
 import {
@@ -9,6 +10,12 @@ import {
   type User,
 } from "../api/client";
 import { clearOfflineCaches } from "../auth/clearCaches";
+import {
+  REAUTH_REQUIRED_CODE,
+  RESUME_DELETE_ACCOUNT,
+  reauthSigninArgs,
+  type ResumeLocationState,
+} from "../auth/reauth";
 import AutoFocusButton from "../components/AutoFocusButton";
 import {
   isFaceDetectionConsented,
@@ -44,10 +51,19 @@ export default function Account() {
   const api = useApi();
   const requestFocus = useFocusRequest();
   const auth = useAuth();
+  const location = useLocation();
+  const navigate = useNavigate();
+  // Nach der Re-Anmeldung (Callback) steht im Router-State, dass die
+  // Kontoloeschung fortgesetzt werden soll. Einmalig beim Mount gelesen.
+  const [resumeDelete] = useState(
+    () =>
+      (location.state as ResumeLocationState | null)?.resume === RESUME_DELETE_ACCOUNT,
+  );
+  const resumedRef = useRef(false);
   const [me, setMe] = useState<User | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [busy, setBusy] = useState(resumeDelete);
+  const [confirmDelete, setConfirmDelete] = useState(resumeDelete);
   const [profileDraft, setProfileDraft] = useState<{ handle: string; bio: string }>(
     { handle: "", bio: "" },
   );
@@ -182,19 +198,57 @@ export default function Account() {
     }
   };
 
-  const onDelete = async () => {
+  // Alle setState-Aufrufe erst nach einem await: runDelete laeuft auch aus
+  // dem Fortsetzungs-Effekt (react-hooks/set-state-in-effect).
+  const runDelete = useCallback(
+    async (afterReauth: boolean) => {
+      try {
+        await api.deleteMe();
+        await clearOfflineCaches();
+        // Logout, damit das Token weg ist und der naechste Login JIT-frisch ist.
+        await auth.signoutRedirect();
+      } catch (err) {
+        if (
+          err instanceof ApiError &&
+          err.status === 401 &&
+          err.code === REAUTH_REQUIRED_CODE
+        ) {
+          if (!afterReauth) {
+            // Frische Anmeldung erzwingen, danach geht es hier weiter.
+            await auth.signinRedirect(
+              reauthSigninArgs("/account", RESUME_DELETE_ACCOUNT),
+            );
+            return;
+          }
+          // Keine Schleife: schon frisch angemeldet und trotzdem abgelehnt.
+          setBusy(false);
+          setError(
+            "Erneute Anmeldung hat nicht gereicht — bitte melde dich ab, wieder an und versuche es noch einmal.",
+          );
+          return;
+        }
+        setBusy(false);
+        setError(err instanceof Error ? err.message : "Löschen fehlgeschlagen");
+      }
+    },
+    [api, auth],
+  );
+
+  const onDelete = () => {
     setBusy(true);
     setError(null);
-    try {
-      await api.deleteMe();
-      await clearOfflineCaches();
-      // Logout, damit das Token weg ist und der naechste Login JIT-frisch ist.
-      await auth.signoutRedirect();
-    } catch (err) {
-      setBusy(false);
-      setError(err instanceof Error ? err.message : "Löschen fehlgeschlagen");
-    }
+    void runDelete(false);
   };
+
+  // Rueckkehr von der Re-Anmeldung: Loeschung einmalig fortsetzen und den
+  // Hinweis aus dem History-State entfernen (kein erneutes Loeschen per
+  // Reload/Zurueck).
+  useEffect(() => {
+    if (!resumeDelete || resumedRef.current) return;
+    resumedRef.current = true;
+    void navigate(location.pathname, { replace: true, state: null });
+    void runDelete(true);
+  }, [resumeDelete, runDelete, navigate, location.pathname]);
 
   return (
     <section data-testid="page-account" className="p-8 max-w-2xl">
@@ -424,7 +478,8 @@ export default function Account() {
           <h2 className="text-stone-300 italic">Account löschen</h2>
           <p className="mt-1 text-sm text-stone-400">
             Entfernt alle deine Presets, Bilder und Metadaten dauerhaft.
-            Dein Login-Account wird dabei ebenfalls gelöscht.
+            Dein Login-Account wird dabei ebenfalls gelöscht. Zur Sicherheit
+            fragt Lumen vorher noch einmal nach deinem Passwort.
           </p>
           {!confirmDelete ? (
             <button
@@ -443,7 +498,7 @@ export default function Account() {
               <div className="flex gap-2">
                 <AutoFocusButton
                   data-testid="account-delete-confirm"
-                  onClick={() => void onDelete()}
+                  onClick={onDelete}
                   disabled={busy}
                   className="px-4 py-2 text-xs uppercase tracking-[0.2em] bg-red-500/20 border border-red-500 text-red-300 hover:bg-red-500/30 disabled:opacity-40"
                 >
