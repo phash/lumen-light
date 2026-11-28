@@ -1,6 +1,8 @@
 import { useEffect, useRef } from "react";
 import { useLocation } from "react-router-dom";
 
+import { isUntrackedPath } from "./trackedPaths";
+
 declare global {
   interface Window {
     _paq?: unknown[][];
@@ -14,6 +16,8 @@ declare global {
  * analytics.js; hier wird nur pro Routenwechsel ein trackPageView gepusht.
  * Nur der Pfad wird gemeldet — Query-Parameter (z.B. ?image=<id>) tragen
  * private Ressourcen-IDs und gehoeren nicht in Third-Party-Logs.
+ * App-Routen (Editor, Bibliothek, Account, Admin, Callback) werden nie
+ * gemeldet, auch nicht per SPA-Wechsel von einer oeffentlichen Seite aus.
  */
 export default function MatomoRouteTracker(): null {
   const location = useLocation();
@@ -25,7 +29,7 @@ export default function MatomoRouteTracker(): null {
       return;
     }
     const paq = window._paq;
-    if (!paq) return;
+    if (!paq || isUntrackedPath(location.pathname)) return;
     paq.push(["setCustomUrl", window.location.origin + location.pathname]);
     paq.push(["setDocumentTitle", document.title]);
     paq.push(["trackPageView"]);

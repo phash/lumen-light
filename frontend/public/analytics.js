@@ -3,7 +3,20 @@
 // noetig) + Do-Not-Track respektiert. IP-Anonymisierung passiert serverseitig
 // in der Matomo-Instanz. Als eigene Datei (statt Inline-Script), damit die
 // strikte CSP ohne 'unsafe-inline' auskommt (script-src 'self').
+//
+// Security-Audit 2026-11 (B-2): der Tracker-Code kommt als gepinnte Kopie von
+// der EIGENEN Origin (public/vendor/, mit SRI) — ein kompromittiertes Matomo
+// kann so kein JS mehr in Lumen ausfuehren. Nur der Tracking-Endpunkt
+// matomo.php liegt noch bei Matomo (CSP connect-src/img-src). Auf angemeldeten
+// App-Routen wird der Tracker gar nicht geladen.
 (function () {
+  // Synchron halten mit src/analytics/trackedPaths.ts (Sync-Test).
+  var UNTRACKED = ["/editor", "/library", "/account", "/admin", "/callback"];
+  var path = window.location.pathname;
+  for (var i = 0; i < UNTRACKED.length; i++) {
+    if (path === UNTRACKED[i] || path.indexOf(UNTRACKED[i] + "/") === 0) return;
+  }
+
   var _paq = (window._paq = window._paq || []);
   _paq.push(["disableCookies"]); // keine Cookies -> kein Consent erforderlich
   // Keine Browser-Feature-Erkennung (Plugins, Bildschirmaufloesung, ...):
@@ -11,21 +24,19 @@
   _paq.push(["disableBrowserFeatureDetection"]);
   _paq.push(["setDoNotTrack", true]); // DNT-Header respektieren
   _paq.push(["enableLinkTracking"]);
-  // Auf der OIDC-Callback-Route NICHT tracken: die URL traegt ?code/&state
-  // (Auth-Parameter), die nicht in den Matomo-Logs landen sollen. SPA-
-  // Navigationen werden separat ueber MatomoRouteTracker erfasst.
-  if (window.location.pathname.indexOf("/callback") !== 0) {
-    // Nur Pfad melden: Query (z.B. ?image=<id>) traegt private IDs.
-    _paq.push(["setCustomUrl", window.location.origin + window.location.pathname]);
-    _paq.push(["trackPageView"]);
-  }
-  var u = "//musikersuche.org/matomo/";
-  _paq.push(["setTrackerUrl", u + "matomo.php"]);
+  // Nur Pfad melden: Query (z.B. ?image=<id>) traegt private IDs.
+  _paq.push(["setCustomUrl", window.location.origin + path]);
+  _paq.push(["trackPageView"]);
+  _paq.push(["setTrackerUrl", "https://musikersuche.org/matomo/matomo.php"]);
   _paq.push(["setSiteId", "8"]);
   var d = document,
     g = d.createElement("script"),
     s = d.getElementsByTagName("script")[0];
   g.async = true;
-  g.src = u + "matomo.js";
+  g.src = "/vendor/matomo-20260602-643dc951.js";
+  g.setAttribute(
+    "integrity",
+    "sha384-gTM28LMdm2A0MFaxt7grqpYb6PBAYm/2ZEBBgl3Ygy732XCvoOoJkd/AJCZI5cPa",
+  );
   s.parentNode.insertBefore(g, s);
 })();
