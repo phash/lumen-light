@@ -31,6 +31,10 @@ from app.storage import StorageService, get_storage
 # bestehende Clients ohne limit weiterhin alle Presets bekommen.
 LIST_LIMIT_DEFAULT = 500
 LIST_LIMIT_MAX = 500
+# Obergrenze fuer offset (Audit 2026-11-28): ohne Grenze laeuft z.B. 10^19
+# in einen int64-Ueberlauf in asyncpg -> unbehandelter 500. Weit ueber dem
+# Preset-Kontingent (bestehende Clients blaettern ins Leere: 200 + []).
+LIST_OFFSET_MAX = 100_000
 
 
 _NAME_TAKEN_DETAIL = "Preset-Name bereits vergeben."
@@ -147,7 +151,7 @@ async def list_presets(
     ),
     sort: str = Query(default="name"),
     limit: int = Query(default=LIST_LIMIT_DEFAULT, ge=1, le=LIST_LIMIT_MAX),
-    offset: int = Query(default=0, ge=0),
+    offset: int = Query(default=0, ge=0, le=LIST_OFFSET_MAX),
     user: User = Depends(current_user),
     db: AsyncSession = Depends(get_db),
 ) -> list[PresetOut]:
@@ -243,16 +247,8 @@ async def update_preset(
     await _validate_preview_image(
         db, user, payload.preview_image_id, public=payload.visibility == "public"
     )
-    # L9: Namenskonflikt VOR dem Vorschau-Build erkennen.
-    if payload.name != p.name:
-        await _ensure_name_free(db, user, payload.name, exclude_id=p.id)
-    p.name = payload.name
-    p.adjustments = payload.adjustments.model_dump()
-    p.masks = [m.model_dump() for m in payload.masks]
-    p.geometry = payload.geometry.model_dump() if payload.geometry else None
-    # published_at: null -> NOW beim erstmaligen Veroeffentlichen,
-    # sonst beibehalten. Bei privat: zuruecksetzen, damit Public-Listen
-    # konsistent bleiben.
+    # Moderations-Pruefungen vor jeder Aenderung am Objekt (nichts halb
+    # Gesetztes in der Session).
     was_public = p.visibility == "public"
     # Auto-Hide-Block: ein Preset, das schon ueber dem Schwellenwert
     # gemeldet wurde, kann nicht einfach wieder live geschaltet werden,
@@ -270,8 +266,21 @@ async def update_preset(
                 " Selfhost-Betreiber kontaktieren."
             ),
         )
-    if payload.visibility == "public" and not was_public:
+    # B-3 (Audit 2026-11-28): die Publish-Sperre gilt fuer JEDES Ergebnis
+    # "public", nicht nur fuer den Uebergang privat -> public. Sonst
+    # behaelt ein gesperrter Creator Name, Text und Vorschaubild seiner
+    # uebrigen oeffentlichen Presets in der Hand und zieht beanstandeten
+    # Inhalt einfach um. Waehrend der Sperre bleibt nur das Zurueckziehen
+    # auf "private" erlaubt.
+    if payload.visibility == "public":
         await _ensure_may_publish(db, user)
+    # L9: Namenskonflikt VOR dem Vorschau-Build erkennen.
+    if payload.name != p.name:
+        await _ensure_name_free(db, user, payload.name, exclude_id=p.id)
+    p.name = payload.name
+    p.adjustments = payload.adjustments.model_dump()
+    p.masks = [m.model_dump() for m in payload.masks]
+    p.geometry = payload.geometry.model_dump() if payload.geometry else None
     # Vorschau neu erzeugen, wenn erstmals veroeffentlicht oder das
     # Vorschaubild gewechselt wurde.
     regenerate = (not was_public) or p.preview_image_id != payload.preview_image_id
@@ -279,6 +288,9 @@ async def update_preset(
     p.genre = payload.genre
     p.description = payload.description
     p.preview_image_id = payload.preview_image_id
+    # published_at: null -> NOW beim erstmaligen Veroeffentlichen,
+    # sonst beibehalten. Bei privat: zuruecksetzen, damit Public-Listen
+    # konsistent bleiben.
     if payload.visibility == "public":
         if not was_public or p.published_at is None:
             p.published_at = datetime.now(timezone.utc)
