@@ -12,21 +12,29 @@ erzeugt der Server beim Veroeffentlichen ein eigenes JPEG:
   2026-11 r2), Key in presets.preview_key.
 
 Der Marketplace signiert ausschliesslich preview_key, nie Originale.
+
+Security-Audit 2026-11 (B-1): Pillow dekodiert nie im API-Prozess, sondern
+in einem kurzlebigen Subprozess (app/image_decode.py) mit rlimit und leerer
+Umgebung; JPEGs ausser SOF0/1/2 werden vorher abgelehnt.
 """
 from __future__ import annotations
 
-import io
+import json
 import logging
+import subprocess
+import sys
 import threading
+from pathlib import Path
 from uuid import UUID
 
 from fastapi import HTTPException, status
 from fastapi.concurrency import run_in_threadpool
 from limits import parse as parse_limit
-from PIL import Image as PILImage, ImageOps, UnidentifiedImageError
+from PIL import Image as PILImage
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app import image_decode
 from app.models import Image, Preset
 from app.storage import ObjectNotFound, StorageService
 
@@ -38,10 +46,10 @@ PREVIEW_QUALITY = 85
 # Dekompressionsbomben-Schutz: Pixelzahl wird VOR dem Dekodieren aus dem
 # Header gelesen. 100 MP deckt aktuelle Vollformat-/Mittelformat-JPEGs ab.
 MAX_SOURCE_PIXELS = 100_000_000
-# Prozessweite Pillow-Grenze (L6): statt warnings.catch_warnings (nicht
-# thread-sicher, der Build laeuft im Threadpool) einmal beim Import setzen.
-# Pillow wirft ab 2x dieser Grenze DecompressionBombError; dazwischen greift
-# die eigene Pruefung in render_preview.
+# Prozessweite Pillow-Grenze (L6) fuer evtl. Pillow-Nutzung im API-Prozess;
+# der Dekodier-Subprozess setzt sie pro Auftrag selbst (maxPixels). Pillow
+# wirft ab 2x dieser Grenze DecompressionBombError; dazwischen greift die
+# eigene Pruefung in image_decode.decode_clean.
 PILImage.MAX_IMAGE_PIXELS = MAX_SOURCE_PIXELS
 # Obergrenze der Quelldatei, die in den API-Speicher geladen wird (M1).
 # Handy-/Kamera-JPEGs liegen deutlich darunter.
@@ -68,7 +76,8 @@ RATE_PREVIEW_DETAIL = (
 
 
 class PreviewError(ValueError):
-    """Quelle ist kein verarbeitbares JPEG (kaputt, zu gross, Bombe)."""
+    """Quelle ist kein verarbeitbares Bild (kaputt, zu gross, Bombe,
+    unerlaubter JPEG-Frame-Typ, Absturz/Limit im Dekodier-Subprozess)."""
 
 
 class PreviewBusy(RuntimeError):
@@ -89,78 +98,98 @@ def check_preview_build_rate(user_id: UUID) -> None:
         )
 
 
-def _to_rgb(img: PILImage.Image) -> PILImage.Image:
-    """Beliebigen Pillow-Modus nach RGB. Transparenz wird auf Weiss gelegt
-    (sonst werden transparente PNG-Bereiche schwarz), 16-Bit-Graustufen
-    (PNG/TIFF) werden auf 8 Bit skaliert statt abgeschnitten."""
-    if img.mode in ("RGBA", "LA", "PA") or (
-        img.mode == "P" and "transparency" in img.info
-    ):
-        rgba = img.convert("RGBA")
-        bg = PILImage.new("RGB", rgba.size, (255, 255, 255))
-        bg.paste(rgba, mask=rgba.getchannel("A"))
-        return bg
-    if img.mode.startswith("I;16") or img.mode == "I":
-        return img.convert("I").point(lambda v: v / 256).convert("L").convert("RGB")
-    return img.convert("RGB")
+# ---------- Dekodieren im Subprozess (Security-Audit 2026-11, B-1) ----------
+
+# Adressraum-Grenze des Dekodier-Subprozesses (RLIMIT_AS). Reicht fuer eine
+# 100-MP-Quelle ohne DCT-Skalierung (PNG/TIFF: RGBA + RGB-Kopie ~ 700 MB)
+# plus Interpreter; ein Speicher-DoS endet am Limit statt im API-Prozess.
+DECODE_MEMORY_LIMIT_BYTES = 1536 * 1024 * 1024
+# CPU-Zeit (RLIMIT_CPU) und Wanduhr-Grenze pro Dekodierung.
+DECODE_CPU_SECONDS = 20
+DECODE_TIMEOUT_SECONDS = 30.0
+_WORKER_SCRIPT = Path(image_decode.__file__).resolve()
 
 
-def _decode_clean(
+def _worker_command() -> list[str]:
+    """-I: isoliert (kein CWD/PYTHONPATH/User-Site im sys.path). Das Skript
+    importiert nur Pillow, nichts aus app.*."""
+    return [sys.executable, "-I", str(_WORKER_SCRIPT)]
+
+
+def _run_decoder(
     data: bytes,
+    mode: str,
     formats: tuple[str, ...],
     max_edge: int,
-    max_pixels: int | None = None,
-) -> PILImage.Image:
-    """Gemeinsamer, abgesicherter Dekodierpfad fuer Marketplace-Vorschau
-    (M3) und Bild-Vorschaubilder (H2a): nur die angegebenen Pillow-Opener,
-    Pixel-Grenze VOR dem Dekodieren, Orientierung anwenden, auf max_edge
-    verkleinern, frisches RGB-Bild ohne info-Dict. Wirft PreviewError."""
-    accepted = set(formats)
-    if "JPEG" in accepted:
-        accepted.add("MPO")
+    max_pixels: int,
+    small_edge: int = 0,
+) -> list[bytes]:
+    """Startet image_decode als kurzlebigen Subprozess (leere Umgebung, also
+    keine Secrets) und liefert die erzeugten JPEGs. Absturz (Signal),
+    Speicher-/Zeitueberschreitung und abgelehnte Quellen -> PreviewError.
+    Blockierend -> nur im Threadpool bzw. unter dem Build-Semaphore."""
+    header = json.dumps(
+        {
+            "mode": mode,
+            "formats": list(formats),
+            "maxEdge": max_edge,
+            "maxPixels": max_pixels,
+            "smallEdge": small_edge,
+            "memoryLimit": DECODE_MEMORY_LIMIT_BYTES,
+            "cpuSeconds": DECODE_CPU_SECONDS,
+        }
+    ).encode()
     try:
-        # formats: nur explizit erlaubte Opener (L7) — kein Plugin-Zoo fuer
-        # Angreifer-Bytes. Der JPEG-Opener liefert fuer Mehrbild-JPEGs (MPO,
-        # z.B. iPhone) ein MpoImageFile; Frame 0 ist das Hauptbild.
-        with PILImage.open(io.BytesIO(data), formats=list(formats)) as src:
-            if src.format not in accepted:
-                raise PreviewError("Quelle hat ein nicht erlaubtes Format.")
-            # None = Modul-Grenze zur Laufzeit lesen (Tests patchen sie).
-            limit = MAX_SOURCE_PIXELS if max_pixels is None else max_pixels
-            width, height = src.size
-            if width <= 0 or height <= 0 or width * height > limit:
-                raise PreviewError("Quelle hat unzulaessige Abmessungen.")
-            # draft(): JPEG direkt in reduzierter Aufloesung dekodieren
-            # (DCT-Skalierung) — spart Speicher bei grossen Quellen. Fuer
-            # andere Formate ein No-op.
-            src.draft("RGB", (max_edge, max_edge))
-            img = ImageOps.exif_transpose(src)
-            img = _to_rgb(img)
-            img.thumbnail((max_edge, max_edge), PILImage.Resampling.LANCZOS)
-            # Frisches Bild aus den reinen Pixeln: kein info-Dict (EXIF,
-            # ICC, XMP, Kommentare) wandert in die Ausgabe.
-            return PILImage.frombytes("RGB", img.size, img.tobytes())
-    except PreviewError:
-        raise
-    except (
-        UnidentifiedImageError,
-        PILImage.DecompressionBombError,
-        OSError,
-        ValueError,
-        SyntaxError,
-    ) as exc:
-        raise PreviewError(str(exc)) from exc
-
-
-def _encode_jpeg(img: PILImage.Image) -> bytes:
-    out = io.BytesIO()
-    img.save(out, "JPEG", quality=PREVIEW_QUALITY, optimize=True)
-    return out.getvalue()
+        proc = subprocess.run(
+            _worker_command(),
+            input=header + b"\n" + data,
+            capture_output=True,
+            timeout=DECODE_TIMEOUT_SECONDS,
+            env={},
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        logger.warning("Dekodierer nach %ss abgebrochen", DECODE_TIMEOUT_SECONDS)
+        raise PreviewError("Dekodierung dauerte zu lange.") from exc
+    except OSError as exc:
+        # Prozessstart scheitert (z.B. EAGAIN/ENOMEM): Serverlast, nicht die Quelle.
+        logger.error("Dekodierer konnte nicht starten: %s", exc)
+        raise PreviewBusy("Dekodierer nicht startbar.") from exc
+    stderr = proc.stderr.decode("utf-8", "replace")[-500:]
+    if proc.returncode == image_decode.EXIT_REJECTED:
+        raise PreviewError(stderr or "Quelle abgelehnt.")
+    if proc.returncode != 0:
+        if proc.returncode < 0:
+            # Signal (SIGSEGV, SIGKILL durch RLIMIT_CPU ...): auffaellig, loggen.
+            logger.warning(
+                "Dekodierer durch Signal %d beendet: %s", -proc.returncode, stderr
+            )
+            raise PreviewError(f"Dekodierung abgebrochen (Signal {-proc.returncode}).")
+        logger.warning("Dekodierer Exit %d: %s", proc.returncode, stderr)
+        raise PreviewError(f"Dekodierung abgebrochen (Exit {proc.returncode}).")
+    out = proc.stdout
+    blobs: list[bytes] = []
+    pos = 0
+    while pos < len(out):
+        if pos + 4 > len(out):
+            raise PreviewError("Dekodierer-Ausgabe unvollstaendig.")
+        size = int.from_bytes(out[pos:pos + 4], "big")
+        pos += 4
+        blob = out[pos:pos + size]
+        if len(blob) != size or not blob.startswith(b"\xff\xd8\xff"):
+            raise PreviewError("Dekodierer-Ausgabe unvollstaendig.")
+        blobs.append(blob)
+        pos += size
+    expected = 1 if mode == "preview" else 2
+    if len(blobs) != expected:
+        raise PreviewError("Dekodierer-Ausgabe unvollstaendig.")
+    return blobs
 
 
 def render_preview(data: bytes) -> bytes:
     """JPEG-Bytes -> verkleinertes, metadatenfreies JPEG. Wirft PreviewError."""
-    return _encode_jpeg(_decode_clean(data, ("JPEG",), PREVIEW_MAX_EDGE))
+    # Modul-Grenze zur Laufzeit lesen (Tests patchen sie).
+    return _run_decoder(data, "preview", ("JPEG",), PREVIEW_MAX_EDGE, MAX_SOURCE_PIXELS)[0]
 
 
 def _acquire_build_slot() -> None:
@@ -209,12 +238,12 @@ def render_thumbnails(
     max_pixels: int = THUMB_UPLOAD_MAX_PIXELS,
 ) -> tuple[bytes, bytes]:
     """Bild-Bytes -> (400-px-JPEG, 1600-px-JPEG), beide ohne Metadaten.
-    Einmal dekodieren, die kleine Groesse aus der grossen ableiten. Kleine
-    Quellen werden nicht hochskaliert. Wirft PreviewError."""
-    large = _decode_clean(data, formats, THUMB_PREVIEW_EDGE, max_pixels)
-    small = large.copy()
-    small.thumbnail((THUMB_EDGE, THUMB_EDGE), PILImage.Resampling.LANCZOS)
-    return _encode_jpeg(small), _encode_jpeg(large)
+    Einmal dekodieren (im Subprozess), die kleine Groesse aus der grossen
+    ableiten. Kleine Quellen werden nicht hochskaliert. Wirft PreviewError."""
+    small, large = _run_decoder(
+        data, "thumbs", formats, THUMB_PREVIEW_EDGE, max_pixels, THUMB_EDGE
+    )
+    return small, large
 
 
 def build_thumbnails(
