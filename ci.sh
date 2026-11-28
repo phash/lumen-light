@@ -53,9 +53,37 @@ backend_ci() {
         TESTCONTAINERS_RYUK_DISABLED=true .venv/bin/pytest -q --cov=app --cov-report=term-missing
 }
 
+# Abhaengigkeits-Audit (Security-Audit 2026-11, B-1): rot bei bekannten
+# Schwachstellen in Laufzeit-Abhaengigkeiten.
+# - Backend: pip-audit (Version gepinnt in backend/requirements-audit.txt,
+#   eigene venv ausserhalb des Repos) gegen backend/requirements.txt.
+#   Ausnahmen: ID in backend/pip-audit-ignore.txt (mit Begruendung).
+# - Frontend: pnpm audit --prod --audit-level=high. Ausnahmen ueber
+#   "pnpm": {"auditConfig": {"ignoreGhsas": ["GHSA-..."]}} in
+#   frontend/package.json (mit Begruendung im PR).
+audit_ci() {
+    local venv="${XDG_CACHE_HOME:-$HOME/.cache}/lumen-ci/pip-audit-venv"
+    if [ ! -x "$venv/bin/pip-audit" ]; then
+        python3 -m venv "$venv" || return 1
+    fi
+    "$venv/bin/pip" install -q -r "$ROOT/backend/requirements-audit.txt" || return 1
+    local ignore=() id rest
+    if [ -f "$ROOT/backend/pip-audit-ignore.txt" ]; then
+        while read -r id rest; do
+            case "$id" in '' | '#'*) continue ;; esac
+            ignore+=(--ignore-vuln "$id")
+        done <"$ROOT/backend/pip-audit-ignore.txt"
+    fi
+    "$venv/bin/pip-audit" --progress-spinner off -r "$ROOT/backend/requirements.txt" \
+        "${ignore[@]}" || return 1
+    cd "$ROOT/frontend" || return 1
+    pnpm audit --prod --audit-level=high
+}
+
 gate desktop desktop_ci
 gate frontend frontend_ci
 gate backend backend_ci
+gate audit audit_ci
 
 if [ "${#FAILED[@]}" -gt 0 ]; then
     echo "CI rot: ${FAILED[*]}"

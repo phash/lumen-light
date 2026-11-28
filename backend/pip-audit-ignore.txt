@@ -1,0 +1,5 @@
+# Bewusst akzeptierte Advisories fuer das pip-audit-Gate in ci.sh.
+# Eine ID pro Zeile (PYSEC-…, GHSA-…, CVE-…), danach Begruendung und
+# Ablaufdatum, z.B.:
+#   PYSEC-2026-0000  nicht erreichbar (Feature aus), bis 2027-01-31 pruefen
+# Leere Zeilen und Zeilen mit '#' werden ignoriert.
