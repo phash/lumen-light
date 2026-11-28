@@ -7,6 +7,7 @@ from fastapi import (
     APIRouter,
     Depends,
     File,
+    Header,
     HTTPException,
     Query,
     Request,
@@ -15,7 +16,7 @@ from fastapi import (
     status,
 )
 from fastapi.concurrency import run_in_threadpool
-from sqlalchemy import delete as sa_delete, func, or_, select
+from sqlalchemy import delete as sa_delete, func, or_, select, update as sa_update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -35,6 +36,8 @@ from app.rate_limit import limiter
 from app.schemas import (
     ALLOWED_IMAGE_CONTENT_TYPES,
     ColorLabelFilter,
+    ImageEditOut,
+    ImageEditSavedOut,
     ImageEditState,
     ImageFlag,
     ImageInitIn,
@@ -554,15 +557,47 @@ async def _load_owned_image(db: AsyncSession, user: User, image_id: UUID) -> Ima
     return image
 
 
-@router.get("/{image_id}/edit", response_model=ImageEditState)
+def _etag(revision: int) -> str:
+    return f'"{revision}"'
+
+
+def _expected_revision(revision: int | None, if_match: str | None) -> int:
+    """Erwartete Revision aus ?revision= (Browser, ohne CORS-Preflight-
+    Header) oder If-Match ("3", W/"3"). Fehlt beides -> 428: ohne Angabe
+    waere es wieder „last write wins". 0 = es gibt noch keinen Stand."""
+    if revision is not None:
+        return revision
+    if if_match is None:
+        raise HTTPException(
+            status_code=status.HTTP_428_PRECONDITION_REQUIRED,
+            detail=(
+                "Revision fehlt — bitte die Seite neu laden, damit der "
+                "Bearbeitungsstand sicher gespeichert werden kann."
+            ),
+        )
+    tag = if_match.strip()
+    if tag.startswith("W/"):
+        tag = tag[2:]
+    tag = tag.strip('"')
+    if not tag.isdigit() or len(tag) > 12:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="If-Match muss eine Revision sein, z.B. \"3\".",
+        )
+    return int(tag)
+
+
+@router.get("/{image_id}/edit", response_model=ImageEditOut)
 async def get_image_edit(
     image_id: UUID,
+    response: Response,
     user: User = Depends(current_user),
     db: AsyncSession = Depends(get_db),
-) -> ImageEditState:
-    """Liefert den gespeicherten Bearbeitungsstand (C1, Multi-Device-Resume).
-    404, wenn das Bild fremd/unbekannt ist ODER noch kein Stand gespeichert
-    wurde — das Frontend startet dann mit den frischen Pixeln."""
+) -> ImageEditOut:
+    """Liefert den gespeicherten Bearbeitungsstand (C1, Multi-Device-Resume)
+    samt Revision (Body + ETag). 404, wenn das Bild fremd/unbekannt ist
+    ODER noch kein Stand gespeichert wurde — das Frontend startet dann mit
+    den frischen Pixeln (Revision 0)."""
     await _load_owned_image(db, user, image_id)
     edit = (
         await db.execute(
@@ -573,35 +608,68 @@ async def get_image_edit(
         raise HTTPException(
             status_code=404, detail="Kein gespeicherter Bearbeitungsstand."
         )
-    return ImageEditState.model_validate(edit.state)
+    response.headers["ETag"] = _etag(edit.revision)
+    state = ImageEditState.model_validate(edit.state).model_dump()
+    return ImageEditOut.model_validate({**state, "revision": edit.revision})
 
 
-@router.put("/{image_id}/edit", status_code=status.HTTP_204_NO_CONTENT)
+@router.put("/{image_id}/edit", response_model=ImageEditSavedOut)
 @limiter.limit("120/minute")
 async def put_image_edit(
     request: Request,
+    response: Response,
     image_id: UUID,
     payload: ImageEditState,
+    revision: int | None = Query(default=None, ge=0, le=2**31 - 1),
+    if_match: str | None = Header(default=None),
     user: User = Depends(current_user),
     db: AsyncSession = Depends(get_db),
-) -> None:
-    """Speichert/aktualisiert den Bearbeitungsstand (debounced Autosave aus
-    dem Editor). Upsert auf image_id. 120/min deckt aktives Editieren ab."""
+) -> ImageEditSavedOut:
+    """Speichert den Bearbeitungsstand (debounced Autosave aus dem Editor)
+    mit optimistischem Locking (Security-Audit 2026-11): nur wenn die
+    gespeicherte Revision der erwarteten entspricht (0 = noch keiner), sonst
+    409 mit der aktuellen Revision im ETag. 120/min deckt aktives Editieren
+    ab."""
     await _load_owned_image(db, user, image_id)
+    expected = _expected_revision(revision, if_match)
     # model_dump() liefert dank serialize_by_alias=True camelCase — direkt
     # so im JSONB ablegen, sodass GET es 1:1 zurueckgeben kann.
     state = payload.model_dump()
-    # Atomarer Upsert: zwei parallele Autosaves (zwei Tabs/Geraete) liefen
-    # beim frueheren SELECT-then-INSERT beide in den INSERT -> PK-Konflikt 500.
-    await db.execute(
-        pg_insert(ImageEdit)
-        .values(image_id=image_id, state=state)
-        .on_conflict_do_update(
-            index_elements=[ImageEdit.image_id],
-            set_={"state": state, "updated_at": func.now()},
+    # Beide Varianten sind atomar (kein SELECT-then-WRITE): zwei parallele
+    # Saves mit derselben Revision -> genau einer gewinnt, der andere 409.
+    if expected == 0:
+        stmt = (
+            pg_insert(ImageEdit)
+            .values(image_id=image_id, state=state, revision=1)
+            .on_conflict_do_nothing(index_elements=[ImageEdit.image_id])
+            .returning(ImageEdit.revision)
         )
-    )
+    else:
+        stmt = (
+            sa_update(ImageEdit)
+            .where(ImageEdit.image_id == image_id, ImageEdit.revision == expected)
+            .values(state=state, revision=expected + 1, updated_at=func.now())
+            .returning(ImageEdit.revision)
+            .execution_options(synchronize_session=False)
+        )
+    new_revision = (await db.execute(stmt)).scalar_one_or_none()
+    if new_revision is None:
+        current = (
+            await db.execute(
+                select(ImageEdit.revision).where(ImageEdit.image_id == image_id)
+            )
+        ).scalar_one_or_none()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "Der Bearbeitungsstand wurde inzwischen an anderer Stelle "
+                "geändert."
+            ),
+            headers={"ETag": _etag(current or 0)},
+        )
     await db.commit()
+    response.headers["ETag"] = _etag(new_revision)
+    return ImageEditSavedOut(revision=new_revision)
 
 
 _JPEG_MAGIC = b"\xff\xd8\xff"

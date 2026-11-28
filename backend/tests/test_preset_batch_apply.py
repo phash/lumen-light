@@ -66,11 +66,11 @@ async def test_batch_apply_merges_keeps_untoggled_existing(client, user_a):
     img = await _make_ready_image(client, user_a["headers"])
     # Bild hat schon einen Edit-State mit temperature=0.7
     pre = await client.put(
-        f"/api/v1/images/{img}/edit",
+        f"/api/v1/images/{img}/edit?revision=0",
         headers=user_a["headers"],
         json={"adjustments": {**ZERO_ADJ, "temperature": 0.7}, "masks": []},
     )
-    assert pre.status_code == 204
+    assert pre.status_code == 200
     preset_id = await _create_preset(
         client, user_a["headers"], "Nur-Ton", adjustments={"contrast": 0.4, "temperature": -0.4},
     )
@@ -115,7 +115,7 @@ async def test_batch_apply_crop_group_no_geometry_clears_existing_crop(client, u
     img = await _make_ready_image(client, user_a["headers"])
     # Bild bekommt vorher einen Crop-State
     await client.put(
-        f"/api/v1/images/{img}/edit",
+        f"/api/v1/images/{img}/edit?revision=0",
         headers=user_a["headers"],
         json={"adjustments": ZERO_ADJ, "masks": [],
               "crop": {"x0": 0.1, "y0": 0.1, "x1": 0.9, "y1": 0.9},

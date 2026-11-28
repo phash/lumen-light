@@ -16,6 +16,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     func,
+    literal_column,
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID as PG_UUID
@@ -186,6 +187,15 @@ class ImageEdit(Base):
         primary_key=True,
     )
     state: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    # Optimistisches Locking (Security-Audit 2026-11): beginnt bei 1, jede
+    # Aenderung zaehlt hoch — PUT setzt sie explizit (mit erwarteter
+    # Revision im WHERE), ORM-Updates (Batch-Apply) per onupdate.
+    revision: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        server_default=text("1"),
+        onupdate=literal_column("image_edits.revision") + 1,
+    )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),

@@ -32,8 +32,10 @@ async def _preset(client, headers, name: str, **extra) -> str:
 async def test_batch_apply_mit_fremdem_preset_gibt_404_ohne_mutation(client, user_a, user_b):
     b_img = await upload_image(client, user_b["headers"])
     state = {"adjustments": {**ZERO_ADJ, "exposure": 0.3}}
-    put = await client.put(f"/api/v1/images/{b_img}/edit", headers=user_b["headers"], json=state)
-    assert put.status_code == 204
+    put = await client.put(
+        f"/api/v1/images/{b_img}/edit?revision=0", headers=user_b["headers"], json=state
+    )
+    assert put.status_code == 200
     a_preset = await _preset(client, user_a["headers"], "Fremd", adjustments={**ZERO_ADJ, "contrast": 0.9})
 
     r = await client.post(
@@ -185,7 +187,9 @@ async def test_gesperrter_user_kann_nicht_schreiben(client, user_a, user_b, db_s
 
     h = user_b["headers"]
     r1 = await client.post("/api/v1/presets", headers=h, json={"name": "X", "adjustments": ZERO_ADJ})
-    r2 = await client.put(f"/api/v1/images/{b_img}/edit", headers=h, json={"adjustments": ZERO_ADJ})
+    r2 = await client.put(
+        f"/api/v1/images/{b_img}/edit?revision=0", headers=h, json={"adjustments": ZERO_ADJ}
+    )
     r3 = await client.post(
         "/api/v1/images", headers=h,
         json={"filename": "x.jpg", "contentType": "image/jpeg", "sizeBytes": 10},
@@ -195,14 +199,14 @@ async def test_gesperrter_user_kann_nicht_schreiben(client, user_a, user_b, db_s
 
 
 async def test_put_image_edit_upsert_ist_idempotent(client, user_a):
-    """L1: Upsert per INSERT ... ON CONFLICT — zweimal hintereinander ohne
-    Fehler, der zweite Stand gewinnt."""
+    """L1: Upsert — zweimal hintereinander ohne Fehler, der zweite Stand
+    gewinnt (seit dem Security-Audit 2026-11 mit fortlaufender Revision)."""
     image_id = await upload_image(client, user_a["headers"], data=make_jpeg())
-    for exp in (0.1, 0.7):
+    for rev, exp in enumerate((0.1, 0.7)):
         r = await client.put(
-            f"/api/v1/images/{image_id}/edit", headers=user_a["headers"],
+            f"/api/v1/images/{image_id}/edit?revision={rev}", headers=user_a["headers"],
             json={"adjustments": {**ZERO_ADJ, "exposure": exp}},
         )
-        assert r.status_code == 204
+        assert r.status_code == 200
     got = await client.get(f"/api/v1/images/{image_id}/edit", headers=user_a["headers"])
     assert got.json()["adjustments"]["exposure"] == pytest.approx(0.7)

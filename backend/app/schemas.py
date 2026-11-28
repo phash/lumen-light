@@ -548,7 +548,20 @@ class ImageEditState(BaseModel):
         return self
 
 
+class ImageEditOut(ImageEditState):
+    """GET /images/{id}/edit: Stand plus Revision fuer optimistisches
+    Locking (Security-Audit 2026-11)."""
+    revision: int
+
+
+class ImageEditSavedOut(BaseModel):
+    """PUT /images/{id}/edit: neue Revision nach dem Speichern."""
+    model_config = CAMEL_OUT_CONFIG
+    revision: int
+
+
 # ----- Admin -----
+
 
 class AdminReportOut(BaseModel):
     """Einzelne Meldung ohne Reporter-Identitaet (Datenminimierung)."""

@@ -203,11 +203,11 @@ async def test_marketplace_apply_liefert_null_fuer_preset_ohne_version(
 async def test_edit_state_roundtrip_mit_version_2(client, user_a):
     image_id = await _make_ready_image(client, user_a["headers"])
     put = await client.put(
-        f"/api/v1/images/{image_id}/edit",
+        f"/api/v1/images/{image_id}/edit?revision=0",
         headers=user_a["headers"],
         json={"adjustments": {"exposure": 0.3, "processVersion": 2}},
     )
-    assert put.status_code == 204, put.text
+    assert put.status_code == 200, put.text
     got = await client.get(f"/api/v1/images/{image_id}/edit", headers=user_a["headers"])
     assert got.json()["adjustments"]["processVersion"] == 2
 
@@ -215,7 +215,7 @@ async def test_edit_state_roundtrip_mit_version_2(client, user_a):
 async def test_edit_state_ohne_feld_ergibt_version_1(client, user_a):
     image_id = await _make_ready_image(client, user_a["headers"])
     await client.put(
-        f"/api/v1/images/{image_id}/edit",
+        f"/api/v1/images/{image_id}/edit?revision=0",
         headers=user_a["headers"],
         json={"adjustments": {"exposure": 0.3}},
     )
@@ -226,7 +226,7 @@ async def test_edit_state_ohne_feld_ergibt_version_1(client, user_a):
 async def test_edit_state_altbestand_ohne_feld_in_db_liest_als_1(client, user_a, db_session):
     image_id = await _make_ready_image(client, user_a["headers"])
     await client.put(
-        f"/api/v1/images/{image_id}/edit",
+        f"/api/v1/images/{image_id}/edit?revision=0",
         headers=user_a["headers"],
         json={"adjustments": {"exposure": 0.3, "processVersion": 2}},
     )
@@ -245,7 +245,7 @@ async def test_edit_state_altbestand_ohne_feld_in_db_liest_als_1(client, user_a,
 async def test_edit_state_mit_version_3_ergibt_422(client, user_a):
     image_id = await _make_ready_image(client, user_a["headers"])
     put = await client.put(
-        f"/api/v1/images/{image_id}/edit",
+        f"/api/v1/images/{image_id}/edit?revision=0",
         headers=user_a["headers"],
         json={"adjustments": {"processVersion": 3}},
     )
@@ -256,9 +256,9 @@ async def test_edit_state_mit_version_3_ergibt_422(client, user_a):
 
 async def _put_edit(client, headers, image_id: str, adjustments: dict) -> None:
     put = await client.put(
-        f"/api/v1/images/{image_id}/edit", headers=headers, json={"adjustments": adjustments}
+        f"/api/v1/images/{image_id}/edit?revision=0", headers=headers, json={"adjustments": adjustments}
     )
-    assert put.status_code == 204, put.text
+    assert put.status_code == 200, put.text
 
 
 _preset_counter = iter(range(1_000_000))
