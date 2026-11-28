@@ -3,12 +3,13 @@
  *
  * Lazy-Initialisierung: TF.js + Mediapipe-Runtime werden erst beim
  * ersten `getFaceDetector()`-Call geladen (dynamic import). Das hält
- * den Initial-Bundle klein; Modell-Weights kommen vom CDN beim
- * naechsten Aufruf.
+ * den Initial-Bundle klein. Das Modell (model.json + Weights) liegt
+ * selbst gehostet unter public/models/ (Security-Audit 2026-11) — kein
+ * Fetch zu tfhub.dev/kaggle/googleapis, die CSP braucht nur 'self'.
  *
  * DSGVO: `detectFacesSafe` prueft den Consent-Toggle aus
- * `consent.ts` — ohne Einwilligung kein CDN-Fetch (Drittlandtransfer
- * an Google US) und keine Detection.
+ * `consent.ts` — ohne Einwilligung kein Modell-Download und keine
+ * Detection.
  *
  * Tests umgehen die Lazy-Loading-Maschinerie ueber `setFaceDetector`
  * — eine Stub-Implementation mit deterministischen Detection-Daten
@@ -27,6 +28,9 @@ export interface FaceDetector {
   detect(input: HTMLCanvasElement | HTMLImageElement | ImageBitmap): Promise<DetectedFace[]>;
   dispose(): void;
 }
+
+/** Selbst gehostetes MediaPipe-Short-Range-Modell (public/models/, siehe SOURCE.txt). */
+export const FACE_MODEL_URL = "/models/face_detection_short/1/model.json";
 
 let cached: FaceDetector | null = null;
 let loading: Promise<FaceDetector> | null = null;
@@ -51,13 +55,14 @@ export async function getFaceDetector(): Promise<FaceDetector> {
     const facedetect = await import("@tensorflow-models/face-detection");
     const SupportedModels = facedetect.SupportedModels;
     // TF.js-Runtime statt Mediapipe — Mediapipe-Package ist UMD-only und
-    // bricht beim ESM-Bundling unter Rolldown/Vite. TF.js-Runtime laedt
-    // die gleichen Modell-Weights via tfhub und braucht kein extra Import.
+    // bricht beim ESM-Bundling unter Rolldown/Vite. Ohne detectorModelUrl
+    // wuerde TF.js die Weights von tfhub.dev holen (-> kaggle -> googleapis).
     const model = await facedetect.createDetector(
       SupportedModels.MediaPipeFaceDetector,
       {
         runtime: "tfjs",
         modelType: "short",
+        detectorModelUrl: FACE_MODEL_URL,
         maxFaces: 5,
       },
     );
@@ -95,7 +100,7 @@ export async function getFaceDetector(): Promise<FaceDetector> {
 }
 
 /** Best-Effort Detection: liefert leere Liste bei jedem Fehler.
- *  Beachtet den Consent-Toggle — ohne Einwilligung kein CDN-Fetch
+ *  Beachtet den Consent-Toggle — ohne Einwilligung kein Modell-Download
  *  und keine Detection. */
 export async function detectFacesSafe(
   canvas: HTMLCanvasElement,

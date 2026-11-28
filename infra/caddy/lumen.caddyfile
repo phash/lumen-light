@@ -15,11 +15,28 @@
 
 lumen.mr-development.de {
     encode gzip zstd
-    # security_headers (HSTS-preload, X-Content-Type-Options, Referrer-Policy,
-    # Permissions-Policy, ...) ist global in /opt/caddyserver/Caddyfile
-    # definiert. Reviewbare Referenz: infra/caddy/security_headers.snippet.caddy
-    # (synchron halten).
-    import security_headers
+    # Security-Header direkt im Lumen-Block statt `import security_headers`:
+    # das globale Snippet im Cluster-Caddyfile war unbemerkt abgedriftet
+    # (X-Frame-Options SAMEORIGIN, geolocation=(self); Security-Audit 2026-11).
+    # deploy.sh fuegt nur diese Datei in den Cluster-Caddyfile ein, ein
+    # Datei-Import waere im Caddy-Container nicht aufloesbar. Der Block
+    # zwischen den Markern muss textgleich mit
+    # infra/caddy/security_headers.snippet.caddy sein (Sync-Test
+    # frontend/tests/caddy-config.test.ts, Live-Pruefung
+    # infra/caddy/check-live-headers.sh).
+    # Wegen `-Server` arbeitet der header-Block verzoegert (deferred) und
+    # gilt auch fuer /auth: Keycloaks eigenes X-Frame-Options wird zu DENY;
+    # moderne Browser werten ohnehin Keycloaks CSP frame-ancestors 'self'.
+    # BEGIN security_headers
+    header {
+        Strict-Transport-Security "max-age=63072000; includeSubDomains; preload"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "strict-origin-when-cross-origin"
+        Permissions-Policy "camera=(), microphone=(), geolocation=(), interest-cohort=()"
+        -Server
+    }
+    # END security_headers
 
     # API -> FastAPI. JSON-Bodies sind klein (Presets/Edit-State/Feedback),
     # Bild-Pixel laufen ueber /lumen-images -> Body-Limit gegen Memory-DoS.
@@ -87,25 +104,22 @@ lumen.mr-development.de {
 
     # SPA (nginx) — strikte CSP NUR fuer die App-Antworten (nicht /auth).
     # Nur Caddy setzt sie (Browser kommen nie direkt an nginx).
-    # - Matomo (musikersuche.org): script-src NUR die exakte Datei
-    #   /matomo/matomo.js, connect-src NUR der Tracker-Endpunkt
-    #   /matomo/matomo.php (sendBeacon/XHR), img-src nur /matomo/ (Pixel-
-    #   Fallback). Keine SRI moeglich: matomo.js aendert sich mit jedem
-    #   Matomo-Update der Fremdinstanz (Hash-Bruch = stilles Tracking-Aus).
-    # - Face-Detection (opt-in, faceDetector.ts): TF.js laedt das Modell
-    #   (model.json + Weights) von tfhub.dev/mediapipe/tfjs-model/
-    #   face_detection/short/1/ -> 30x-Redirect zu www.kaggle.com -> zu
-    #   storage.googleapis.com. Der Erst-Request ist auf den exakten Modell-
-    #   Pfad begrenzt; fuer Redirect-Ziele ignoriert CSP den Pfad (CSP3
-    #   §6.7.2.8), daher dort nur Host-Quellen. SRI gibt es fuer fetch()
-    #   nicht — saubere Loesung waere das Modell selbst unter /models/ zu
-    #   hosten (Backlog), dann entfallen alle drei Hosts.
+    # - script-src nur 'self': der Matomo-Tracker liegt als gepinnte Kopie
+    #   mit SRI unter /vendor/ (Security-Audit 2026-11, B-2). Bei Matomo
+    #   bleibt nur der Tracking-Endpunkt matomo.php (connect-src fuer
+    #   sendBeacon/XHR, img-src fuer den Pixel-Fallback).
+    # - Face-Detection (opt-in, faceDetector.ts): das Modell (model.json +
+    #   Weights) liegt selbst unter /models/ -> 'self', keine Google-/Kaggle-
+    #   Hosts mehr im connect-src.
     # - 'wasm-unsafe-eval' ist fuer den libraw-wasm-RAW-Decoder noetig
     #   (WebAssembly.instantiate) und erlaubt KEIN JS-eval. Kein
     #   'unsafe-inline'/'unsafe-eval' im script-src.
+    # - style-src 'unsafe-inline' bleibt: React-`style`-Attribute (Masken-
+    #   Overlays, Slider, Histogramm, Tour-Spotlight) setzen Inline-Styles,
+    #   die sich weder per Nonce noch per Hash freigeben lassen.
     handle {
         header {
-            Content-Security-Policy "default-src 'self'; img-src 'self' blob: data: https://musikersuche.org/matomo/; media-src 'self' blob:; connect-src 'self' https://musikersuche.org/matomo/matomo.php https://tfhub.dev/mediapipe/tfjs-model/face_detection/short/1/ https://www.kaggle.com https://storage.googleapis.com; script-src 'self' 'wasm-unsafe-eval' https://musikersuche.org/matomo/matomo.js; style-src 'self' 'unsafe-inline'; font-src 'self' data:; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+            Content-Security-Policy "default-src 'self'; img-src 'self' blob: data: https://musikersuche.org/matomo/matomo.php; media-src 'self' blob:; connect-src 'self' https://musikersuche.org/matomo/matomo.php; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; worker-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
         }
         reverse_proxy lumen-web:8080
     }

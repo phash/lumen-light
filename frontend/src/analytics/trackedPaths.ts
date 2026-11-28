@@ -1,0 +1,21 @@
+/**
+ * Routen, auf denen KEIN Tracking laeuft (Security-Audit 2026-11, B-2):
+ * angemeldete App-Bereiche (Tokens im sessionStorage) und der OIDC-Callback
+ * (URL traegt ?code/&state). public/analytics.js laedt dort den Tracker gar
+ * nicht erst, MatomoRouteTracker meldet SPA-Wechsel dorthin nicht.
+ * public/analytics.js ist ein klassisches Script und kann nicht importieren —
+ * die Liste steht dort als `UNTRACKED = [...]` ein zweites Mal
+ * (Sync-Test: tests/analytics.test.ts).
+ */
+export const UNTRACKED_PREFIXES: readonly string[] = [
+  "/editor",
+  "/library",
+  "/account",
+  "/admin",
+  "/callback",
+];
+
+/** true, wenn der Pfad eine der Routen oder ein Unterpfad davon ist. */
+export function isUntrackedPath(pathname: string): boolean {
+  return UNTRACKED_PREFIXES.some((p) => pathname === p || pathname.startsWith(p + "/"));
+}

@@ -1,0 +1,21 @@
+MediaPipe Face Detection (short range), TF.js-Graph-Modell
+=========================================================
+
+Quelle:    https://tfhub.dev/mediapipe/tfjs-model/face_detection/short/1
+           (Weiterleitung auf Kaggle: models/mediapipe/face-detection,
+           Variante tfjs/short/1)
+           Default-Modell von @tensorflow-models/face-detection 1.x
+           (runtime "tfjs", modelType "short")
+Abgerufen: 2026-11-28
+Lizenz:    Apache License 2.0 (MediaPipe-Modelle, Kaggle-Model-Card
+           mediapipe/face-detection; Volltext
+           https://www.apache.org/licenses/LICENSE-2.0)
+
+Dateien (unveraendert):
+  model.json            75722 Bytes  sha256 c131145fade749f714d39811f282e973760a69cb9e1a9c22f91e132bd8dcd396
+  group1-shard1of1.bin 201268 Bytes  sha256 e9b69ee1c1f8cd33c58120bcd75bf8c56bfba20c880f447e9d293ec102059d4b
+
+Warum selbst gehostet: Security-Audit 2026-11 — ohne tfhub.dev/kaggle.com/
+storage.googleapis.com in der CSP (connect-src) und ohne Drittlandtransfer
+beim Laden des Modells. Eingebunden in src/editor/faceDetector.ts
+(FACE_MODEL_URL).
