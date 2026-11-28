@@ -4,6 +4,11 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import Callback from "../src/auth/Callback";
 import {
+  clearSigninCallbackProcessed,
+  oidcConfig,
+  wasSigninCallbackProcessed,
+} from "../src/auth/config";
+import {
   REAUTH_MAX_AGE_MS,
   REAUTH_STORAGE_KEY,
   RESUME_DELETE_ACCOUNT,
@@ -106,14 +111,45 @@ describe("Callback nach Re-Auth", () => {
   afterEach(() => {
     window.history.replaceState({}, "", originalUrl);
     clearPendingReauth();
+    clearSigninCallbackProcessed();
   });
 
-  function withAuthParams() {
+  /** Echter Code-Tausch: der AuthProvider ruft onSigninCallback, das die
+   *  Auth-Parameter per replaceState aus der URL raeumt. */
+  async function withAuthParams() {
     window.history.replaceState({}, "", "/callback?code=abc&state=xyz");
+    await oidcConfig.onSigninCallback?.(undefined);
   }
 
+  it("onSigninCallback merkt den Code-Tausch und raeumt die URL", async () => {
+    expect(wasSigninCallbackProcessed()).toBe(false);
+    await withAuthParams();
+    expect(wasSigninCallbackProcessed()).toBe(true);
+    expect(window.location.search).toBe("");
+  });
+
+  it("Auth-Parameter in der URL ohne verarbeiteten Callback geben keine Fortsetzung", async () => {
+    window.history.replaceState({}, "", "/callback?code=abc&state=xyz");
+    renderCallback({ returnTo: "/account", resume: RESUME_DELETE_ACCOUNT, nonce: "n-1" });
+    expect(await screen.findByTestId("probe")).toHaveTextContent("/editor|-|-");
+  });
+
+  it("der Merker gilt nur fuer einen Callback", async () => {
+    await withAuthParams();
+    const first = renderCallback({
+      returnTo: "/account",
+      resume: RESUME_DELETE_ACCOUNT,
+      nonce: "n-1",
+    });
+    expect(await screen.findByTestId("probe")).toHaveTextContent("/account|delete-account|n-1");
+    first.unmount();
+    expect(wasSigninCallbackProcessed()).toBe(false);
+    renderCallback({ returnTo: "/account", resume: RESUME_DELETE_ACCOUNT, nonce: "n-1" });
+    expect(await screen.findByTestId("probe")).toHaveTextContent("/editor|-|-");
+  });
+
   it("kehrt mit Fortsetzungs-Hinweis und Nonce zum gemerkten Ziel zurueck", async () => {
-    withAuthParams();
+    await withAuthParams();
     renderCallback({ returnTo: "/account", resume: RESUME_DELETE_ACCOUNT, nonce: "n-1" });
     expect(await screen.findByTestId("probe")).toHaveTextContent(
       "/account|delete-account|n-1",
@@ -129,13 +165,13 @@ describe("Callback nach Re-Auth", () => {
   });
 
   it("ohne gemerktes Ziel geht es wie bisher in den Editor", async () => {
-    withAuthParams();
+    await withAuthParams();
     renderCallback(undefined);
     expect(await screen.findByTestId("probe")).toHaveTextContent("/editor|-|-");
   });
 
   it("externes Ziel wird ignoriert", async () => {
-    withAuthParams();
+    await withAuthParams();
     renderCallback({ returnTo: "//evil.example", resume: RESUME_DELETE_ACCOUNT, nonce: "n" });
     expect(await screen.findByTestId("probe")).toHaveTextContent("/editor|-|-");
   });
