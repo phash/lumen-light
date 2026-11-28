@@ -3,12 +3,16 @@
 # src/editor/lensProfile.ts `../../../infra/lensfun/profiles.json` importiert.
 # frontend/ und infra/ muessen daher als Geschwister im Image liegen.
 # -> compose: build.context = .. , build.dockerfile = frontend/Dockerfile
-FROM node:22-alpine AS build
+# Basis-Images per Tag UND Digest gepinnt (Audit 2026-11-28, A08).
+# Aktualisieren: docker buildx imagetools inspect <image>:<tag> \
+#   --format '{{json .Manifest.Digest}}'  -> Tag + Digest gemeinsam ersetzen.
+FROM node:22.23.5-alpine@sha256:1314fb30ec37592d5845e5a160d522c0e680972aa534549940b8d73bde88481a AS build
 WORKDIR /app/frontend
 
 # Projekt nutzt pnpm (pnpm-lock.yaml ist Single Source of Truth, npm-Lockfile
-# wurde entfernt). pnpm 9 passt zur Lockfile-Version 9.0 + zur CI.
-RUN npm install -g pnpm@9
+# wurde entfernt). pnpm 9 passt zur Lockfile-Version 9.0; exakte Version
+# gepinnt (npm view pnpm@9 version).
+RUN npm install -g pnpm@9.15.9
 COPY frontend/package.json frontend/pnpm-lock.yaml ./
 RUN pnpm install --frozen-lockfile
 
@@ -35,7 +39,9 @@ RUN pnpm build
 # Run-Stage: nginx-unprivileged (Review L8) — Master + Worker laufen als
 # uid 101, Listen-Port 8080 (kein Port < 1024 -> keine Capabilities noetig,
 # compose: cap_drop ALL ohne cap_add). Caddy routet auf lumen-web:8080.
-FROM nginxinc/nginx-unprivileged:1.30.6-alpine
+# read_only-Rootfs in Prod: nginx-unprivileged schreibt PID + Temp-Dateien
+# nach /tmp (compose: tmpfs).
+FROM nginxinc/nginx-unprivileged:1.30.6-alpine@sha256:f5116ed4606f3eb015dd4a8e28cb9b351476dc0ad4bc6e9f93b19cec130cdf03
 
 COPY --from=build /app/frontend/dist /usr/share/nginx/html
 COPY frontend/nginx.conf /etc/nginx/conf.d/default.conf

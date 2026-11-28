@@ -24,9 +24,11 @@ playwright-report/
 # Production-Config (wird auf dem VPS abgelegt, nie ins Repo)
 deployment/config.prod.js
 
-# Environments
+# Environments (auch Kopien wie .env.bak-*, .env.prod) — Vorlagen bleiben.
 .env
-.env.local
+.env.*
+!.env.example
+*.local
 backend/.env
 
 # Deployment
@@ -57,5 +59,11 @@ package-lock.json
 .coverage
 backend/.coverage
 
-# Prod-Host: Backup-Passphrase (nie committen)
+# Prod-Host: Backup-Passphrase, Backups, Sicherungskopien, Alarm-Zustand (nie committen)
 deployment/.backup-passphrase
+deployment/.backup-pubkey.asc
+*.bak
+*.bak.*
+*.bak-*
+backups/
+deployment/.state/
