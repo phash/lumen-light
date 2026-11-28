@@ -21,9 +21,12 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import selectors
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from uuid import UUID
 
@@ -100,20 +103,77 @@ def check_preview_build_rate(user_id: UUID) -> None:
 
 # ---------- Dekodieren im Subprozess (Security-Audit 2026-11, B-1) ----------
 
-# Adressraum-Grenze des Dekodier-Subprozesses (RLIMIT_AS). Reicht fuer eine
-# 100-MP-Quelle ohne DCT-Skalierung (PNG/TIFF: RGBA + RGB-Kopie ~ 700 MB)
-# plus Interpreter; ein Speicher-DoS endet am Limit statt im API-Prozess.
-DECODE_MEMORY_LIMIT_BYTES = 1536 * 1024 * 1024
+# Adressraum-Grenze des Dekodier-Subprozesses (RLIMIT_AS). API-Pfade
+# (Marketplace-Vorschau, Browser-Upload) dekodieren nur JPEG, das per
+# draft() direkt verkleinert dekodiert wird -> 768 MB reichen und begrenzen
+# 4 API-Worker x 2 Slots auf ~6 GB im schlimmsten Fall.
+DECODE_MEMORY_LIMIT_BYTES = 768 * 1024 * 1024
+# Backfill-Skript (PNG/TIFF bis 100 MP ohne DCT-Skalierung: RGBA + RGB-Kopie
+# ~ 700 MB plus Interpreter) laeuft als Einzelprozess mit mehr Spielraum.
+BACKFILL_DECODE_MEMORY_LIMIT_BYTES = 1536 * 1024 * 1024
 # CPU-Zeit (RLIMIT_CPU) und Wanduhr-Grenze pro Dekodierung.
 DECODE_CPU_SECONDS = 20
 DECODE_TIMEOUT_SECONDS = 30.0
+# Harte Obergrenzen fuer das, was der API-Prozess vom Subprozess puffert:
+# zwei JPEGs mit max. 1600 px langer Kante (q85, selbst bei Rauschen
+# < 5 MB) — 16 MB lassen Luft. stderr enthaelt nur den Ablehnungsgrund.
+# Bei Ueberschreitung wird das Kind gekillt (PreviewError).
+DECODE_MAX_OUTPUT_BYTES = 16 * 1024 * 1024
+DECODE_STDERR_MAX_BYTES = 4096
+_READ_CHUNK = 64 * 1024
 _WORKER_SCRIPT = Path(image_decode.__file__).resolve()
 
 
 def _worker_command() -> list[str]:
     """-I: isoliert (kein CWD/PYTHONPATH/User-Site im sys.path). Das Skript
-    importiert nur Pillow, nichts aus app.*."""
+    importiert nur Pillow, nichts aus app.*. Netz-Isolation macht das
+    Skript selbst (image_decode._isolate_network, best effort)."""
     return [sys.executable, "-I", str(_WORKER_SCRIPT)]
+
+
+class _OutputTooLarge(Exception):
+    pass
+
+
+def _feed_stdin(pipe, payload: bytes) -> None:  # noqa: ANN001
+    """Schreibt den Auftrag in einem eigenen Thread (kein Deadlock, wenn das
+    Kind gleichzeitig Ausgabe schreibt oder stdin nicht liest)."""
+    try:
+        pipe.write(payload)
+    except (OSError, ValueError):
+        pass
+    finally:
+        try:
+            pipe.close()
+        except OSError:
+            pass
+
+
+def _collect(proc: subprocess.Popen, deadline: float) -> tuple[bytes, bytes]:
+    """Liest stdout/stderr des Kinds bis EOF mit harten Obergrenzen. Wirft
+    subprocess.TimeoutExpired bzw. _OutputTooLarge (das Kind laeuft dann
+    noch, der Caller killt es)."""
+    assert proc.stdout is not None and proc.stderr is not None
+    out_fd, err_fd = proc.stdout.fileno(), proc.stderr.fileno()
+    caps = {out_fd: DECODE_MAX_OUTPUT_BYTES, err_fd: DECODE_STDERR_MAX_BYTES}
+    bufs: dict[int, bytearray] = {out_fd: bytearray(), err_fd: bytearray()}
+    with selectors.DefaultSelector() as sel:
+        for fd in caps:
+            sel.register(fd, selectors.EVENT_READ)
+        while sel.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(proc.args, DECODE_TIMEOUT_SECONDS)
+            for key, _ in sel.select(remaining):
+                fd = key.fd
+                chunk = os.read(fd, _READ_CHUNK)
+                if not chunk:
+                    sel.unregister(fd)
+                    continue
+                if len(bufs[fd]) + len(chunk) > caps[fd]:
+                    raise _OutputTooLarge()
+                bufs[fd] += chunk
+    return bytes(bufs[out_fd]), bytes(bufs[err_fd])
 
 
 def _run_decoder(
@@ -123,11 +183,14 @@ def _run_decoder(
     max_edge: int,
     max_pixels: int,
     small_edge: int = 0,
+    memory_limit: int | None = None,
 ) -> list[bytes]:
     """Startet image_decode als kurzlebigen Subprozess (leere Umgebung, also
     keine Secrets) und liefert die erzeugten JPEGs. Absturz (Signal),
-    Speicher-/Zeitueberschreitung und abgelehnte Quellen -> PreviewError.
-    Blockierend -> nur im Threadpool bzw. unter dem Build-Semaphore."""
+    Speicher-/Zeitueberschreitung, zu viel Ausgabe und abgelehnte Quellen
+    -> PreviewError. memory_limit None = DECODE_MEMORY_LIMIT_BYTES (zur
+    Laufzeit gelesen). Blockierend -> nur im Threadpool bzw. unter dem
+    Build-Semaphore."""
     header = json.dumps(
         {
             "mode": mode,
@@ -135,39 +198,57 @@ def _run_decoder(
             "maxEdge": max_edge,
             "maxPixels": max_pixels,
             "smallEdge": small_edge,
-            "memoryLimit": DECODE_MEMORY_LIMIT_BYTES,
+            "memoryLimit": (
+                DECODE_MEMORY_LIMIT_BYTES if memory_limit is None else memory_limit
+            ),
             "cpuSeconds": DECODE_CPU_SECONDS,
         }
     ).encode()
+    deadline = time.monotonic() + DECODE_TIMEOUT_SECONDS
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             _worker_command(),
-            input=header + b"\n" + data,
-            capture_output=True,
-            timeout=DECODE_TIMEOUT_SECONDS,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             env={},
-            check=False,
         )
-    except subprocess.TimeoutExpired as exc:
-        logger.warning("Dekodierer nach %ss abgebrochen", DECODE_TIMEOUT_SECONDS)
-        raise PreviewError("Dekodierung dauerte zu lange.") from exc
     except OSError as exc:
         # Prozessstart scheitert (z.B. EAGAIN/ENOMEM): Serverlast, nicht die Quelle.
         logger.error("Dekodierer konnte nicht starten: %s", exc)
         raise PreviewBusy("Dekodierer nicht startbar.") from exc
-    stderr = proc.stderr.decode("utf-8", "replace")[-500:]
-    if proc.returncode == image_decode.EXIT_REJECTED:
+    writer = threading.Thread(
+        target=_feed_stdin, args=(proc.stdin, header + b"\n" + data), daemon=True
+    )
+    try:
+        writer.start()
+        try:
+            out, err = _collect(proc, deadline)
+            returncode = proc.wait(timeout=max(0.1, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired as exc:
+            logger.warning("Dekodierer nach %ss abgebrochen", DECODE_TIMEOUT_SECONDS)
+            raise PreviewError("Dekodierung dauerte zu lange.") from exc
+        except _OutputTooLarge as exc:
+            logger.warning("Dekodierer-Ausgabe ueber dem Limit, Prozess gekillt")
+            raise PreviewError("Dekodierer-Ausgabe zu gross.") from exc
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                pipe.close()
+        writer.join(timeout=5)
+    stderr = err.decode("utf-8", "replace")[-500:]
+    if returncode == image_decode.EXIT_REJECTED:
         raise PreviewError(stderr or "Quelle abgelehnt.")
-    if proc.returncode != 0:
-        if proc.returncode < 0:
+    if returncode != 0:
+        if returncode < 0:
             # Signal (SIGSEGV, SIGKILL durch RLIMIT_CPU ...): auffaellig, loggen.
-            logger.warning(
-                "Dekodierer durch Signal %d beendet: %s", -proc.returncode, stderr
-            )
-            raise PreviewError(f"Dekodierung abgebrochen (Signal {-proc.returncode}).")
-        logger.warning("Dekodierer Exit %d: %s", proc.returncode, stderr)
-        raise PreviewError(f"Dekodierung abgebrochen (Exit {proc.returncode}).")
-    out = proc.stdout
+            logger.warning("Dekodierer durch Signal %d beendet: %s", -returncode, stderr)
+            raise PreviewError(f"Dekodierung abgebrochen (Signal {-returncode}).")
+        logger.warning("Dekodierer Exit %d: %s", returncode, stderr)
+        raise PreviewError(f"Dekodierung abgebrochen (Exit {returncode}).")
     blobs: list[bytes] = []
     pos = 0
     while pos < len(out):
@@ -229,6 +310,12 @@ THUMB_UPLOAD_FORMATS: tuple[str, ...] = ("JPEG",)
 # Pixel-Grenze fuer den Browser-Upload VOR dem Dekodieren. Der Client
 # liefert hoechstens 1600 px lange Kante; 2048x2048 laesst Luft.
 THUMB_UPLOAD_MAX_PIXELS = 2048 * 2048
+# Backfill (bestehende Originale): auch PNG und TIFF, weil der Upload diese
+# Typen annimmt und sie sonst nie ein Vorschaubild bekaemen. TIFF bleibt
+# bewusst drin (Security-Audit 2026-11, Runde 2): der libtiff-Pfad ist
+# abgesichert durch image_decode.check_tiff_compression (nur keine/LZW/
+# Deflate/PackBits, kein JPEG-in-TIFF, kein BigTIFF) und laeuft wie alles
+# im Subprozess mit rlimits, leerer Umgebung und Ausgabe-Limit.
 THUMB_BACKFILL_FORMATS: tuple[str, ...] = ("JPEG", "PNG", "TIFF")
 
 
@@ -236,12 +323,15 @@ def render_thumbnails(
     data: bytes,
     formats: tuple[str, ...] = THUMB_UPLOAD_FORMATS,
     max_pixels: int = THUMB_UPLOAD_MAX_PIXELS,
+    memory_limit: int | None = None,
 ) -> tuple[bytes, bytes]:
     """Bild-Bytes -> (400-px-JPEG, 1600-px-JPEG), beide ohne Metadaten.
     Einmal dekodieren (im Subprozess), die kleine Groesse aus der grossen
-    ableiten. Kleine Quellen werden nicht hochskaliert. Wirft PreviewError."""
+    ableiten. Kleine Quellen werden nicht hochskaliert. memory_limit None =
+    API-Limit DECODE_MEMORY_LIMIT_BYTES. Wirft PreviewError."""
     small, large = _run_decoder(
-        data, "thumbs", formats, THUMB_PREVIEW_EDGE, max_pixels, THUMB_EDGE
+        data, "thumbs", formats, THUMB_PREVIEW_EDGE, max_pixels, THUMB_EDGE,
+        memory_limit,
     )
     return small, large
 
@@ -263,7 +353,8 @@ def build_thumbnails_from_storage(
     source_key: str,
     formats: tuple[str, ...] = THUMB_BACKFILL_FORMATS,
 ) -> tuple[bytes, bytes]:
-    """Backfill: Original laden (max. MAX_SOURCE_BYTES) und rendern. Der
+    """Backfill: Original laden (max. MAX_SOURCE_BYTES) und rendern, mit
+    BACKFILL_DECODE_MEMORY_LIMIT_BYTES (nur scripts.backfill_thumbnails). Der
     Semaphore deckt Download UND Dekodieren ab. Blockierend -> Threadpool.
     Wirft PreviewError (zu gross/kaputt), ObjectNotFound, PreviewBusy."""
     _acquire_build_slot()
@@ -272,7 +363,9 @@ def build_thumbnails_from_storage(
             data = storage.get_bytes(source_key, MAX_SOURCE_BYTES)
         except ValueError as exc:
             raise PreviewError(str(exc)) from exc
-        return render_thumbnails(data, formats, MAX_SOURCE_PIXELS)
+        return render_thumbnails(
+            data, formats, MAX_SOURCE_PIXELS, BACKFILL_DECODE_MEMORY_LIMIT_BYTES
+        )
     finally:
         _BUILD_SEMAPHORE.release()
 
