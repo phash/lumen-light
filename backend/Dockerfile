@@ -1,4 +1,10 @@
-FROM python:3.12-slim AS base
+# Basis-Image per Tag UND Digest gepinnt (Audit 2026-11-28, A08): ein
+# Re-Build zieht exakt dieses Image, nicht still ein neues "3.12-slim".
+# Aktualisieren (Security-Patches, z. B. monatlich oder per Dependabot):
+#   docker buildx imagetools inspect python:3.12.<x>-slim --format '{{json .Manifest.Digest}}'
+# und Tag + Digest hier gemeinsam ersetzen. Gleiches Muster in
+# frontend/Dockerfile und deployment/docker-compose.prod.yml.
+FROM python:3.12.16-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS base
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -38,5 +44,8 @@ HEALTHCHECK --interval=30s --timeout=3s --start-period=15s --retries=3 \
 # Client seine IP per X-Forwarded-For faelschen.
 ENV FORWARDED_ALLOW_IPS=127.0.0.1
 
-# Migrations beim Start, dann uvicorn auf Port 4100 (passt zum Cluster-Plan).
-CMD ["sh", "-c", "alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port 4100 --workers 4 --proxy-headers --forwarded-allow-ips \"$FORWARDED_ALLOW_IPS\""]
+# Migrationen beim Start (Default, Dev/Einzelbetrieb), dann uvicorn auf Port
+# 4100. Prod setzt LUMEN_MIGRATE_ON_START=0: dort migriert deploy.sh vorher
+# als Schema-Owner lumen_migrator, die Laufzeit-Rolle lumen_app hat kein DDL.
+ENV LUMEN_MIGRATE_ON_START=1
+CMD ["sh", "-c", "if [ \"$LUMEN_MIGRATE_ON_START\" = 1 ]; then alembic upgrade head || exit 1; fi; exec uvicorn app.main:app --host 0.0.0.0 --port 4100 --workers 4 --proxy-headers --forwarded-allow-ips \"$FORWARDED_ALLOW_IPS\""]

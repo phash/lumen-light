@@ -1,16 +1,27 @@
 #!/usr/bin/env bash
-# Least-Privilege-DB-Rollen (Review M1): API und Keycloak arbeiten NICHT mehr
-# als Postgres-Superuser (POSTGRES_USER), sondern als
-#   lumen_app — Owner der App-DB ($POSTGRES_DB) und aller Objekte darin
-#   keycloak  — Owner der DB 'keycloak' und aller Objekte darin
+# Least-Privilege-DB-Rollen (Review M1, Audit 2026-11-28): API und Keycloak
+# arbeiten NICHT als Postgres-Superuser (POSTGRES_USER), sondern als
+#   lumen_migrator — Owner der App-DB ($POSTGRES_DB) und aller Objekte darin;
+#                    fuehrt die Alembic-Migrationen aus (deploy.sh, DDL)
+#   lumen_app      — Laufzeit-Rolle der API: NUR DML (SELECT/INSERT/UPDATE/
+#                    DELETE, Sequenzen), kein CREATE/ALTER/DROP/TRUNCATE,
+#                    alembic_version nur lesend. Neue Objekte des Migrators
+#                    bekommt sie per ALTER DEFAULT PRIVILEGES.
+#   keycloak       — Owner der DB 'keycloak' und aller Objekte darin
 # POSTGRES_USER bleibt nur fuer Init/Admin/Backup (pg_dump).
+#
+# Migration Bestand (bis 2026-11 war lumen_app Owner): derselbe Lauf stellt
+# DB + alle Objekte auf lumen_migrator um und setzt die Grants. Danach kann
+# ein ALTES API-Image (migriert beim Start als lumen_app) keine neuen
+# Migrationen mehr anwenden — Rollback siehe Runbook.
 #
 # Zwei Aufrufwege, EIN Code (idempotent, beliebig oft ausfuehrbar):
 #   1. Neuinstallation: docker-entrypoint-initdb.d fuehrt das Script nach
-#      01-keycloak-db.sql aus (Passwoerter aus der lumen-db-Container-Env).
+#      01-keycloak-db.sql aus (Passwoerter aus der lumen-db-Container-Env;
+#      fehlt eines, wird uebersprungen — deploy.sh holt es direkt danach nach).
 #   2. Bestehende Prod: deployment/deploy.sh pipet es per
 #        docker exec -i -e LUMEN_DB_APP_PASSWORD -e KEYCLOAK_DB_PASSWORD \
-#          lumen-db bash -s < deployment/initdb/02-app-roles.sh
+#          -e LUMEN_DB_MIGRATOR_PASSWORD lumen-db bash -s < deployment/initdb/02-app-roles.sh
 #      BEVOR api/keycloak mit den neuen Credentials starten.
 #
 # Was passiert: Rollen anlegen (falls fehlend), Passwort + Attribute setzen
@@ -27,12 +38,13 @@
 lumen_db_roles() {
   local su="${POSTGRES_USER:?POSTGRES_USER fehlt}"
   local appdb="${POSTGRES_DB:-$su}"
-  if [ -z "${LUMEN_DB_APP_PASSWORD:-}" ] || [ -z "${KEYCLOAK_DB_PASSWORD:-}" ]; then
-    echo "lumen-db-roles: LUMEN_DB_APP_PASSWORD/KEYCLOAK_DB_PASSWORD leer — uebersprungen (deploy.sh holt das nach)"
+  if [ -z "${LUMEN_DB_APP_PASSWORD:-}" ] || [ -z "${KEYCLOAK_DB_PASSWORD:-}" ] \
+     || [ -z "${LUMEN_DB_MIGRATOR_PASSWORD:-}" ]; then
+    echo "lumen-db-roles: LUMEN_DB_APP_PASSWORD/KEYCLOAK_DB_PASSWORD/LUMEN_DB_MIGRATOR_PASSWORD leer — uebersprungen (deploy.sh holt das nach)"
     return 0
   fi
   case "$su" in
-    lumen_app|keycloak)
+    lumen_app|keycloak|lumen_migrator)
       echo "lumen-db-roles: FEHLER — POSTGRES_USER darf nicht '$su' heissen" >&2
       return 1 ;;
   esac
@@ -46,22 +58,29 @@ lumen_db_roles() {
   "${psql[@]}" --dbname postgres -v appdb="$appdb" <<'SQL' || return 1
 \getenv app_pw LUMEN_DB_APP_PASSWORD
 \getenv kc_pw KEYCLOAK_DB_PASSWORD
+\getenv mig_pw LUMEN_DB_MIGRATOR_PASSWORD
 SELECT 'CREATE ROLE lumen_app' WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'lumen_app')\gexec
 SELECT 'CREATE ROLE keycloak' WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'keycloak')\gexec
+SELECT 'CREATE ROLE lumen_migrator' WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'lumen_migrator')\gexec
 -- Passwort kommt aus der Env (psql-Variable), per format(%L) sicher gequotet.
 SELECT format('ALTER ROLE %I WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD %L', 'lumen_app', :'app_pw')\gexec
 SELECT format('ALTER ROLE %I WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD %L', 'keycloak', :'kc_pw')\gexec
+SELECT format('ALTER ROLE %I WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD %L', 'lumen_migrator', :'mig_pw')\gexec
 SELECT 'CREATE DATABASE keycloak' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'keycloak')\gexec
-ALTER DATABASE :"appdb" OWNER TO lumen_app;
+ALTER DATABASE :"appdb" OWNER TO lumen_migrator;
 ALTER DATABASE keycloak OWNER TO keycloak;
 REVOKE CONNECT, TEMPORARY ON DATABASE :"appdb" FROM PUBLIC;
 REVOKE CONNECT, TEMPORARY ON DATABASE keycloak FROM PUBLIC;
+-- lumen_app war bis 2026-11 DB-Owner: explizite Rechte zuruecksetzen, dann
+-- nur CONNECT (kein CREATE = keine Schemas, kein TEMP).
+REVOKE ALL ON DATABASE :"appdb" FROM lumen_app;
+GRANT CONNECT ON DATABASE :"appdb" TO lumen_app;
 SQL
 
   # 2) Objekt-Ownership je DB. Ziel-Rolle per Session-GUC in den DO-Block
   #    (psql-Variablen werden in $$-Strings nicht ersetzt).
   local db target
-  for pair in "$appdb:lumen_app" "keycloak:keycloak"; do
+  for pair in "$appdb:lumen_migrator" "keycloak:keycloak"; do
     db="${pair%%:*}"; target="${pair##*:}"
     "${psql[@]}" --dbname "$db" -v target="$target" <<'SQL' || return 1
 SELECT set_config('lumen.target', :'target', false) \g /dev/null
@@ -131,7 +150,33 @@ END
 $$;
 SQL
   done
-  echo "lumen-db-roles: lumen_app -> ${appdb}, keycloak -> keycloak (Owner + Objekte) ok"
+
+  # 3) Laufzeit-Rolle lumen_app in der App-DB: nur DML. REVOKE ALL vorweg
+  #    raeumt Alt-Rechte (TRUNCATE/REFERENCES/TRIGGER, CREATE im Schema) ab.
+  "${psql[@]}" --dbname "$appdb" <<'SQL' || return 1
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+REVOKE ALL ON SCHEMA public FROM lumen_app;
+GRANT USAGE ON SCHEMA public TO lumen_app;
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM lumen_app;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM lumen_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO lumen_app;
+GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA public TO lumen_app;
+GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO lumen_app;
+-- Kuenftige Objekte aus Migrationen (Owner lumen_migrator).
+ALTER DEFAULT PRIVILEGES FOR ROLE lumen_migrator IN SCHEMA public
+  GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO lumen_app;
+ALTER DEFAULT PRIVILEGES FOR ROLE lumen_migrator IN SCHEMA public
+  GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO lumen_app;
+-- Migrationsstand nur lesbar (die API prueft ihn ggf., schreibt ihn nie).
+DO $$
+BEGIN
+  IF to_regclass('public.alembic_version') IS NOT NULL THEN
+    REVOKE INSERT, UPDATE, DELETE ON public.alembic_version FROM lumen_app;
+  END IF;
+END
+$$;
+SQL
+  echo "lumen-db-roles: lumen_migrator -> ${appdb} (Owner), lumen_app (nur DML), keycloak -> keycloak ok"
 }
 
 lumen_db_roles

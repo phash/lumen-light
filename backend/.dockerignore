@@ -3,3 +3,11 @@
 *.pyc
 .pytest_cache
 .coverage
+# Secrets/Host-Dateien nie ins API-Image (COPY . .).
+.env
+.env.*
+*.local
+*.bak
+*.bak.*
+*.bak-*
+tests

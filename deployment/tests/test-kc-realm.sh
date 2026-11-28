@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# Tests fuer die Keycloak-Haertung: infra/keycloak/lumen-realm.prod.json wird
+# in ein echtes Keycloak (gleiche Version wie Prod) importiert, danach laufen
+# die kcadm-Funktionen aus deployment/lib/ops.sh dagegen (wie deploy.sh
+# Schritt 6): kein Client mit ROPC, admin-cli-Haertung bei Drift,
+# OTP-Pflicht fuer Admins, kcadm-Logout.
+#   bash deployment/tests/test-kc-realm.sh      (braucht Docker, ~1-2 min)
+set -euo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(cd "$HERE/../.." && pwd)"
+IMAGE="${KC_TEST_IMAGE:-quay.io/keycloak/keycloak:26.8.1}"
+docker info >/dev/null 2>&1 || { echo "skip docker nicht verfuegbar"; exit 0; }
+cd "$ROOT"
+# shellcheck source=../lib/ops.sh
+. deployment/lib/ops.sh
+FAIL=0
+eq() { if [ "$2" == "$3" ]; then echo "ok   $1"; else echo "FAIL $1: erwartet [$3], bekommen [$2]"; FAIL=1; fi; }
+KC="lumen-test-kc-$$"
+trap 'docker rm -f "$KC" >/dev/null 2>&1 || true' EXIT
+
+docker run -d --name "$KC" -e KC_BOOTSTRAP_ADMIN_USERNAME=admin -e KC_BOOTSTRAP_ADMIN_PASSWORD=admin \
+  -e KC_HTTP_RELATIVE_PATH=/auth \
+  -v "$ROOT/infra/keycloak/lumen-realm.prod.json:/opt/keycloak/data/import/lumen-realm.json:ro" \
+  "$IMAGE" start-dev --import-realm >/dev/null
+
+KCADM=(docker exec -i "$KC" /opt/keycloak/bin/kcadm.sh)
+KC_CONTAINER="$KC"
+login() {
+  docker exec -e KC_CLI_PASSWORD=admin "$KC" /opt/keycloak/bin/kcadm.sh config credentials \
+    --server http://localhost:8080/auth --realm master --user admin >/dev/null 2>&1
+}
+for _ in $(seq 1 90); do login && break; sleep 2; done
+login || { echo "FAIL Keycloak nicht bereit"; docker logs "$KC" | tail -30; exit 1; }
+echo "ok   Keycloak mit Prod-Realm gestartet"
+
+# --- Realm-Werte aus der Prod-JSON sind angekommen (Import akzeptiert sie) ---
+REALM="$("${KCADM[@]}" get realms/lumen </dev/null)"
+val() { printf '%s' "$REALM" | python3 -c "import json,sys;print(json.dumps(json.load(sys.stdin).get('$1')))"; }
+eq "revokeRefreshToken" "$(val revokeRefreshToken)" true
+eq "refreshTokenMaxReuse" "$(val refreshTokenMaxReuse)" 0
+eq "failureFactor" "$(val failureFactor)" 8
+eq "registrationAllowed bleibt an (Produktentscheidung)" "$(val registrationAllowed)" true
+POL="$(val passwordPolicy)"
+case "$POL" in *"maxLength(128)"*) echo "ok   passwordPolicy maxLength(128)";; *) echo "FAIL passwordPolicy ohne maxLength: $POL"; FAIL=1;; esac
+case "$POL" in *"notEmail"*) echo "ok   passwordPolicy notEmail";; *) echo "FAIL passwordPolicy ohne notEmail: $POL"; FAIL=1;; esac
+
+# --- Frisch importiert: kein Client erlaubt ROPC (auch nicht admin-cli) ---
+if kc_assert_no_ropc lumen >/dev/null 2>&1; then echo "ok   Import: kein Client mit ROPC"
+else echo "FAIL Import: Client mit ROPC"; kc_assert_no_ropc lumen || true; FAIL=1; fi
+
+# --- Drift wie im heutigen Prod (admin-cli mit ROPC): Check schlaegt an,
+# kc_harden_admin_cli behebt es ---
+ACLI="$("${KCADM[@]}" get clients -r lumen -q clientId=admin-cli --fields id --format csv --noquotes </dev/null | tr -d '\r')"
+"${KCADM[@]}" update "clients/$ACLI" -r lumen -s directAccessGrantsEnabled=true </dev/null
+if kc_assert_no_ropc lumen >/dev/null 2>&1; then echo "FAIL Drift: Check haette anschlagen muessen"; FAIL=1
+else echo "ok   Drift: Check schlaegt an"; fi
+kc_harden_admin_cli lumen >/dev/null
+if kc_assert_no_ropc lumen >/dev/null 2>&1; then echo "ok   nach kc_harden_admin_cli kein ROPC"
+else echo "FAIL nach kc_harden_admin_cli weiter ROPC"; FAIL=1; fi
+# Echter Token-Request: admin-cli lehnt den Password-Grant jetzt ab.
+CODE="$(docker exec "$KC" bash -c 'exec 3<>/dev/tcp/127.0.0.1/8080; body="grant_type=password&client_id=admin-cli&username=x&password=y";
+  printf "POST /auth/realms/lumen/protocol/openid-connect/token HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: ${#body}\r\nConnection: close\r\n\r\n%s" "$body" >&3; cat <&3' \
+  | grep -o '"error":"[a-z_]*"' | head -1)"
+eq "ROPC mit admin-cli -> unauthorized_client" "$CODE" '"error":"unauthorized_client"'
+
+# --- OTP-Pflicht fuer Realm-Rolle admin ---
+"${KCADM[@]}" create users -r lumen -s username=chef@test.invalid -s email=chef@test.invalid \
+  -s enabled=true -s 'requiredActions=["VERIFY_EMAIL"]' </dev/null >/dev/null 2>&1
+"${KCADM[@]}" create users -r lumen -s username=nutzer@test.invalid -s email=nutzer@test.invalid \
+  -s enabled=true </dev/null >/dev/null 2>&1
+"${KCADM[@]}" add-roles -r lumen --uusername chef@test.invalid --rolename admin </dev/null
+kc_require_admin_otp lumen >/dev/null
+kc_require_admin_otp lumen >/dev/null
+ra() { "${KCADM[@]}" get users -r lumen -q "username=$1" --fields requiredActions </dev/null \
+  | python3 -c 'import json,sys;print(",".join(sorted(json.load(sys.stdin)[0].get("requiredActions",[]))))'; }
+eq "Admin bekommt CONFIGURE_TOTP (bestehende Actions bleiben, keine Dublette)" "$(ra chef@test.invalid)" "CONFIGURE_TOTP,VERIFY_EMAIL"
+eq "Normaler Nutzer bleibt ohne OTP-Pflicht" "$(ra nutzer@test.invalid)" ""
+# Browser-Flow verlangt OTP, sobald konfiguriert: Default-Flow (KC 26.8)
+# "Browser - Conditional 2FA" mit "user configured"; OTP ist dort die einzige
+# aktive Alternative (WebAuthn/Recovery-Codes DISABLED) und damit Pflicht.
+FLOW="$("${KCADM[@]}" get authentication/flows/browser/executions -r lumen </dev/null)"
+HAS_OTP="$(printf '%s' "$FLOW" | python3 -c '
+import json, sys
+e = json.load(sys.stdin)
+cond = any(x.get("providerId") == "conditional-user-configured" and x.get("level") == 2 for x in e)
+otp = any(x.get("providerId") == "auth-otp-form" and x.get("requirement") in ("REQUIRED", "ALTERNATIVE") for x in e)
+print(cond and otp)')"
+eq "Browser-Flow hat Conditional OTP" "$HAS_OTP" True
+[ "$HAS_OTP" = True ] || printf '%s' "$FLOW" | python3 -c 'import json,sys;[print("     ", x.get("level"), x.get("providerId") or x.get("displayName"), x.get("requirement")) for x in json.load(sys.stdin)]'
+
+# --- kcadm-Logout: danach keine gespeicherte Master-Session mehr ---
+kc_logout >/dev/null
+if "${KCADM[@]}" get realms/lumen </dev/null >/dev/null 2>&1; then echo "FAIL kcadm nach Logout noch angemeldet"; FAIL=1
+else echo "ok   kcadm nach Logout abgemeldet"; fi
+
+[ "$FAIL" = 0 ] && echo "ALLE TESTS OK" || { echo "TESTS FEHLGESCHLAGEN"; exit 1; }

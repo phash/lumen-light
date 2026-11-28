@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+# Smoke-Test fuer deployment/docker-compose.prod.yml (ohne Keycloak/Caddy):
+# baut API + Web, faehrt db/redis/garage/api/web mit read_only-Rootfs hoch und
+# spielt den deploy.sh-Ablauf nach: Rollen-Script, Migration als
+# lumen_migrator per `compose run`, Start der API ohne Migration
+# (LUMEN_MIGRATE_ON_START=0), dann Health, read_only, DB-Rechte, Janitor und
+# Bucket-Export. Eigener Projektname + Containernamen, raeumt sich selbst ab
+# (down -v nur fuer dieses Smoke-Projekt).
+#   bash deployment/tests/smoke-prod-compose.sh   (testbox, ~5-10 min)
+set -euo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(cd "$HERE/../.." && pwd)"
+docker info >/dev/null 2>&1 || { echo "skip docker nicht verfuegbar"; exit 0; }
+FAIL=0
+ok() { echo "ok   $1"; }
+bad() { echo "FAIL $1"; FAIL=1; }
+P="lumen-smoke-$$"
+T="$(mktemp -d)"
+NET_CREATED=0
+cleanup() {
+  docker compose -p "$P" -f "$ROOT/deployment/docker-compose.prod.yml" -f "$T/override.yml" \
+    --env-file "$T/.env" down -v --rmi local --remove-orphans >/dev/null 2>&1 || true
+  if [ "$NET_CREATED" = 1 ]; then docker network rm caddy-proxy >/dev/null 2>&1 || true; fi
+  rm -rf "$T"
+}
+trap cleanup EXIT
+
+hex() { openssl rand -hex "$1"; }
+cat > "$T/.env" <<EOF
+POSTGRES_USER=lumen
+POSTGRES_PASSWORD=$(hex 16)
+POSTGRES_DB=lumen
+LUMEN_DB_APP_PASSWORD=$(hex 16)
+LUMEN_DB_MIGRATOR_PASSWORD=$(hex 16)
+KEYCLOAK_DB_PASSWORD=$(hex 16)
+KC_HOSTNAME=http://localhost/auth
+KEYCLOAK_ISSUER=http://localhost/auth/realms/lumen
+KEYCLOAK_AUDIENCE=lumen-api
+GARAGE_RPC_SECRET=$(hex 32)
+GARAGE_ADMIN_TOKEN=$(hex 32)
+GARAGE_S3_ENDPOINT=http://lumen-garage:3900
+GARAGE_S3_PUBLIC_ENDPOINT=http://localhost
+GARAGE_S3_REGION=garage
+GARAGE_S3_BUCKET=lumen-images
+GARAGE_S3_ACCESS_KEY_ID=GK$(hex 12)
+GARAGE_S3_SECRET_ACCESS_KEY=$(hex 32)
+CORS_ORIGIN=http://localhost
+EOF
+chmod 600 "$T/.env"
+# shellcheck source=../lib/env.sh
+. "$ROOT/deployment/lib/env.sh"
+load_dotenv "$T/.env"
+echo 'window.__APP_CONFIG__ = {};' > "$T/config.js"
+# Eigene Containernamen (Prod-Namen koennten auf dem Host belegt sein) und
+# config.js aus dem Temp-Verzeichnis.
+python3 - "$T/override.yml" "$P" "$T/config.js" <<'PY'
+import sys
+path, p, cfg = sys.argv[1:4]
+svcs = ["lumen-db", "lumen-redis", "lumen-keycloak", "lumen-garage", "lumen-api", "lumen-web"]
+out = ["services:"]
+for s in svcs:
+    out.append(f"  {s}:")
+    out.append(f"    container_name: {p}-{s}")
+    if s == "lumen-web":
+        out.append("    volumes:")
+        out.append(f"      - {cfg}:/usr/share/nginx/html/config.js:ro")
+open(path, "w").write("\n".join(out) + "\n")
+PY
+C=(docker compose -p "$P" -f "$ROOT/deployment/docker-compose.prod.yml" -f "$T/override.yml" --env-file "$T/.env")
+
+if ! docker network inspect caddy-proxy >/dev/null 2>&1; then
+  docker network create caddy-proxy >/dev/null; NET_CREATED=1
+fi
+
+"${C[@]}" config -q && ok "compose config gueltig" || bad "compose config"
+# Jeder Service ausser Keycloak hat read_only.
+RO="$("${C[@]}" config --format json | python3 -c '
+import json, sys
+s = json.load(sys.stdin)["services"]
+print(",".join(sorted(k for k, v in s.items() if not v.get("read_only"))))')"
+[ "$RO" = "lumen-keycloak" ] && ok "read_only ueberall ausser Keycloak" || bad "read_only fehlt bei: $RO"
+DIG="$("${C[@]}" config --format json | python3 -c '
+import json, sys
+s = json.load(sys.stdin)["services"]
+print(",".join(sorted(k for k, v in s.items() if "image" in v and "build" not in v and "@sha256:" not in v["image"])))')"
+[ -z "$DIG" ] && ok "alle Service-Images per Digest gepinnt" || bad "ohne Digest: $DIG"
+
+echo "--- build (api, web)"
+"${C[@]}" build lumen-api lumen-web >"$T/build.log" 2>&1 || { tail -40 "$T/build.log"; bad "build"; exit 1; }
+ok "build api + web"
+
+echo "--- db + Rollen + Migration als lumen_migrator"
+"${C[@]}" up -d --wait --wait-timeout 120 lumen-db
+roles() {
+  "${C[@]}" exec -T -e LUMEN_DB_APP_PASSWORD -e KEYCLOAK_DB_PASSWORD -e LUMEN_DB_MIGRATOR_PASSWORD \
+    lumen-db bash -euo pipefail -s < "$ROOT/deployment/initdb/02-app-roles.sh"
+}
+roles >/dev/null && ok "Rollen-Script"
+export MIGRATION_DATABASE_URL="postgresql+asyncpg://lumen_migrator:${LUMEN_DB_MIGRATOR_PASSWORD}@lumen-db:5432/${POSTGRES_DB}"
+if "${C[@]}" run --rm --no-deps -T -e MIGRATION_DATABASE_URL lumen-api alembic upgrade head >"$T/mig.log" 2>&1; then
+  ok "alembic upgrade head als lumen_migrator (compose run, read_only)"
+else
+  tail -30 "$T/mig.log"; bad "Migration"
+fi
+unset MIGRATION_DATABASE_URL
+roles >/dev/null
+# Gegenprobe: als lumen_app (DATABASE_URL) scheitert eine Migration am DDL-Verbot.
+psql_app() {
+  "${C[@]}" exec -T -e PGPASSWORD="$LUMEN_DB_APP_PASSWORD" lumen-db \
+    psql -X -q -v ON_ERROR_STOP=1 -h 127.0.0.1 -U lumen_app -d lumen -tAc "$1" 2>&1
+}
+psql_app "SELECT count(*) FROM users" >/dev/null && ok "lumen_app liest users" || bad "lumen_app SELECT"
+if psql_app "CREATE TABLE smoke (id int)" >/dev/null; then bad "lumen_app darf CREATE TABLE"; else ok "lumen_app ohne DDL"; fi
+
+echo "--- redis, garage, api, web"
+"${C[@]}" up -d lumen-redis lumen-garage lumen-garage-init lumen-api lumen-web >"$T/up.log" 2>&1 \
+  || { tail -30 "$T/up.log"; bad "up"; }
+healthy() {
+  local s
+  for _ in $(seq 1 60); do
+    s="$(docker inspect -f '{{.State.Health.Status}}' "$P-$1" 2>/dev/null || echo none)"
+    [ "$s" = healthy ] && return 0
+    sleep 3
+  done
+  docker logs --tail 30 "$P-$1" 2>&1; return 1
+}
+healthy lumen-api && ok "lumen-api healthy (read_only, ohne Start-Migration)" || bad "lumen-api nicht healthy"
+healthy lumen-web && ok "lumen-web healthy (read_only)" || bad "lumen-web nicht healthy"
+"${C[@]}" logs lumen-api 2>&1 | grep -q "Running upgrade" && bad "lumen-api migriert beim Start" \
+  || ok "lumen-api migriert nicht beim Start"
+
+EX=("${C[@]}" exec -T)
+"${EX[@]}" lumen-api curl -fsS http://lumen-web:8080/ >/dev/null && ok "web liefert / aus" || bad "web /"
+"${EX[@]}" lumen-api curl -fsS http://lumen-web:8080/api/v1/health >/dev/null \
+  && ok "web -> api Proxy (/api/v1/health)" || bad "web -> api"
+"${EX[@]}" lumen-api sh -c 'touch /app/x' 2>/dev/null && bad "api: /app beschreibbar" || ok "api: Root-FS read-only"
+"${EX[@]}" lumen-api sh -c 'touch /tmp/x' && ok "api: /tmp beschreibbar" || bad "api: /tmp"
+"${EX[@]}" lumen-web sh -c 'touch /usr/share/nginx/html/x' 2>/dev/null && bad "web: html beschreibbar" || ok "web: Root-FS read-only"
+"${EX[@]}" lumen-db sh -c 'touch /x' 2>/dev/null && bad "db: Root-FS beschreibbar" || ok "db: Root-FS read-only"
+
+echo "--- Janitor + Bucket-Export (wie Cron/backup.sh, als lumen_app)"
+if "${EX[@]}" lumen-api python -m scripts.janitor >"$T/janitor.json" 2>"$T/janitor.err"; then
+  ok "Janitor laeuft als lumen_app: $(head -c 200 "$T/janitor.json")"
+else
+  bad "Janitor: $(cat "$T/janitor.json" "$T/janitor.err" | tail -5)"
+fi
+if "${EX[@]}" lumen-api python -m scripts.s3_archive export | gzip > "$T/bucket.tar.gz"; then
+  ok "Bucket-Export ($(wc -c < "$T/bucket.tar.gz") Bytes)"
+else
+  bad "Bucket-Export"
+fi
+
+[ "$FAIL" = 0 ] && echo "ALLE TESTS OK" || { echo "TESTS FEHLGESCHLAGEN"; exit 1; }

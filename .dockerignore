@@ -24,3 +24,15 @@ docs
 diagramme
 *.log
 Bildschirmfoto*.png
+# Secrets/Host-Dateien nie in den Build-Context (lumen-web baut aus dem
+# Repo-Root): .env*, Backups, Sicherungskopien, lokale Overrides. deployment/
+# braucht der Web-Build nicht (config.prod.js kommt per Volume).
+**/.env
+**/.env.*
+!**/.env.example
+**/*.local
+**/*.bak
+**/*.bak.*
+**/*.bak-*
+**/backups
+deployment

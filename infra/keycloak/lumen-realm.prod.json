@@ -26,13 +26,13 @@
   "waitIncrementSeconds": 120,
   "quickLoginCheckMilliSeconds": 2000,
   "maxDeltaTimeSeconds": 43200,
-  "failureFactor": 3,
+  "failureFactor": 8,
   "accessTokenLifespan": 900,
   "ssoSessionMaxLifespan": 2592000,
   "ssoSessionIdleTimeout": 1800,
-  "revokeRefreshToken": false,
+  "revokeRefreshToken": true,
   "refreshTokenMaxReuse": 0,
-  "passwordPolicy": "length(12) and digits(1) and notUsername(undefined) and notEmail(undefined) and passwordHistory(3)",
+  "passwordPolicy": "length(12) and maxLength(128) and digits(1) and notUsername(undefined) and notEmail(undefined) and passwordHistory(3)",
   "clients": [
     {
       "clientId": "lumen-frontend",
@@ -67,6 +67,18 @@
           }
         }
       ]
+    },
+    {
+      "clientId": "admin-cli",
+      "name": "${client_admin-cli}",
+      "description": "Von Keycloak in jedem Realm angelegt. Im App-Realm ohne Password-Grant (ROPC); kcadm meldet sich gegen master an. deploy.sh erzwingt die Werte.",
+      "enabled": true,
+      "publicClient": true,
+      "standardFlowEnabled": false,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": false,
+      "protocol": "openid-connect"
     },
     {
       "clientId": "lumen-admin",
