@@ -13,7 +13,9 @@ import { clearOfflineCaches } from "../auth/clearCaches";
 import {
   REAUTH_REQUIRED_CODE,
   RESUME_DELETE_ACCOUNT,
-  reauthSigninArgs,
+  beginReauth,
+  clearPendingReauth,
+  verifyPendingReauth,
   type ResumeLocationState,
 } from "../auth/reauth";
 import AutoFocusButton from "../components/AutoFocusButton";
@@ -54,16 +56,37 @@ export default function Account() {
   const location = useLocation();
   const navigate = useNavigate();
   // Nach der Re-Anmeldung (Callback) steht im Router-State, dass die
-  // Kontoloeschung fortgesetzt werden soll. Einmalig beim Mount gelesen.
-  const [resumeDelete] = useState(
-    () =>
-      (location.state as ResumeLocationState | null)?.resume === RESUME_DELETE_ACCOUNT,
-  );
+  // Kontoloeschung fortgesetzt werden soll. Einmalig beim Mount gelesen und
+  // gegen die Vormerkung aus sessionStorage geprueft (gleicher User, Nonce,
+  // < 10 min). Ergebnis: null = keine Fortsetzung angefragt.
+  const [resumeCheck] = useState<"ok" | "rejected" | null>(() => {
+    const st = location.state as ResumeLocationState | null;
+    if (st?.resume !== RESUME_DELETE_ACCOUNT) return null;
+    return verifyPendingReauth({
+      sub: auth.user?.profile.sub,
+      nonce: st.nonce,
+      resume: RESUME_DELETE_ACCOUNT,
+    })
+      ? "ok"
+      : "rejected";
+  });
   const resumedRef = useRef(false);
+  // Frisch angemeldet und Vormerkung bestaetigt: der naechste Klick auf
+  // „Ja, alles löschen" loescht ohne weitere Re-Anmeldung.
+  const [reauthed, setReauthed] = useState(resumeCheck === "ok");
   const [me, setMe] = useState<User | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(resumeDelete);
-  const [confirmDelete, setConfirmDelete] = useState(resumeDelete);
+  const [error, setError] = useState<string | null>(() =>
+    resumeCheck === "rejected"
+      ? "Die erneute Anmeldung konnte nicht bestätigt werden. Dein Konto wurde nicht gelöscht – starte die Löschung bitte noch einmal."
+      : null,
+  );
+  const [deleteNotice, setDeleteNotice] = useState<string | null>(() =>
+    resumeCheck === "ok"
+      ? "Anmeldung bestätigt. Bitte bestätige die Löschung jetzt noch einmal."
+      : null,
+  );
+  const [busy, setBusy] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(resumeCheck === "ok");
   const [profileDraft, setProfileDraft] = useState<{ handle: string; bio: string }>(
     { handle: "", bio: "" },
   );
@@ -198,8 +221,6 @@ export default function Account() {
     }
   };
 
-  // Alle setState-Aufrufe erst nach einem await: runDelete laeuft auch aus
-  // dem Fortsetzungs-Effekt (react-hooks/set-state-in-effect).
   const runDelete = useCallback(
     async (afterReauth: boolean) => {
       try {
@@ -213,14 +234,16 @@ export default function Account() {
           err.status === 401 &&
           err.code === REAUTH_REQUIRED_CODE
         ) {
-          if (!afterReauth) {
+          const sub = auth.user?.profile.sub;
+          if (!afterReauth && sub) {
             // Frische Anmeldung erzwingen, danach geht es hier weiter.
             await auth.signinRedirect(
-              reauthSigninArgs("/account", RESUME_DELETE_ACCOUNT),
+              beginReauth(sub, "/account", RESUME_DELETE_ACCOUNT),
             );
             return;
           }
           // Keine Schleife: schon frisch angemeldet und trotzdem abgelehnt.
+          setReauthed(false);
           setBusy(false);
           setError(
             "Erneute Anmeldung hat nicht gereicht — bitte melde dich ab, wieder an und versuche es noch einmal.",
@@ -237,18 +260,19 @@ export default function Account() {
   const onDelete = () => {
     setBusy(true);
     setError(null);
-    void runDelete(false);
+    setDeleteNotice(null);
+    void runDelete(reauthed);
   };
 
-  // Rueckkehr von der Re-Anmeldung: Loeschung einmalig fortsetzen und den
-  // Hinweis aus dem History-State entfernen (kein erneutes Loeschen per
-  // Reload/Zurueck).
+  // Rueckkehr von der Re-Anmeldung: Vormerkung sofort verbrauchen (one-shot,
+  // auch wenn die Pruefung fehlschlug) und den Hinweis aus dem History-State
+  // entfernen. Geloescht wird erst nach der erneuten Bestaetigung.
   useEffect(() => {
-    if (!resumeDelete || resumedRef.current) return;
+    if (resumeCheck === null || resumedRef.current) return;
     resumedRef.current = true;
+    clearPendingReauth();
     void navigate(location.pathname, { replace: true, state: null });
-    void runDelete(true);
-  }, [resumeDelete, runDelete, navigate, location.pathname]);
+  }, [resumeCheck, navigate, location.pathname]);
 
   return (
     <section data-testid="page-account" className="p-8 max-w-2xl">
@@ -271,15 +295,14 @@ export default function Account() {
           <p className="mt-1 text-sm text-stone-400">
             Beim Laden eines Bildes versucht Lumen, ein passendes Preset-
             Genre vorzuschlagen (Portrait, Landschaft, Sport …). Für die
-            Portrait-Erkennung wird einmalig pro Browser-Profil ein
-            Modell von Google&apos;s TensorFlow-CDN geladen — dabei werden
-            deine IP-Adresse und User-Agent an Google in den USA
-            übermittelt. Die eigentliche Erkennung läuft danach lokal
-            in deinem Browser; Bilder verlassen deinen Rechner nicht.
+            Portrait-Erkennung lädt dein Browser einmalig ein
+            Erkennungsmodell direkt vom Lumen-Server — es werden dabei
+            keine Daten an Dritte übermittelt. Die Erkennung selbst läuft
+            lokal in deinem Browser; Bilder verlassen deinen Rechner nicht.
             <span className="block mt-2 text-stone-300">
-              Default ist deaktiviert. Mit dem Toggle gibst du
-              ausdrückliche Einwilligung im Sinne von Art. 49 Abs. 1
-              lit. a DSGVO.
+              Standardmäßig ist die Funktion deaktiviert. Mit dem Schalter
+              aktivierst du sie; du kannst sie hier jederzeit wieder
+              abschalten.
             </span>
           </p>
           <label className="mt-3 flex items-center gap-2 text-sm text-stone-300 cursor-pointer">
@@ -492,6 +515,15 @@ export default function Account() {
             </button>
           ) : (
             <div className="mt-3 space-y-2">
+              {deleteNotice && (
+                <p
+                  data-testid="account-delete-notice"
+                  role="status"
+                  className="text-sm text-amber-200"
+                >
+                  {deleteNotice}
+                </p>
+              )}
               <p className="text-sm text-red-400">
                 Wirklich alle Daten löschen? Das lässt sich nicht rückgängig machen.
               </p>
@@ -509,6 +541,8 @@ export default function Account() {
                   data-testid="account-delete-cancel"
                   onClick={() => {
                     setConfirmDelete(false);
+                    setDeleteNotice(null);
+                    setReauthed(false);
                     requestFocus("account-delete-trigger");
                   }}
                   className="px-4 py-2 text-xs uppercase tracking-[0.2em] text-stone-400 hover:text-stone-200"

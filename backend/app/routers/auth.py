@@ -27,6 +27,7 @@ from app.auth import (
 )
 from app.config import settings
 from app.database import get_db
+from app.moderation import may_publish
 from app import keycloak_admin
 from app.janitor import keycloak_retry_delay
 from app.keycloak_admin import attempt_delete_user as kc_attempt_delete
@@ -79,6 +80,22 @@ async def update_profile(
     # (= oeffentlicher Marketplace-Creator-Name). exclude_unset trennt
     # "nicht gesendet" sauber von "explizit auf null gesetzt".
     data = payload.model_dump(exclude_unset=True)
+    # Runde 2: waehrend der Publish-Sperre (Meldungen/Auto-Hide) sind Handle
+    # und Bio oeffentlich sichtbar und damit Spam-Flaeche. Leeren und
+    # unveraendert Mitschicken bleiben erlaubt, Neues nicht.
+    changes_public_text = any(
+        data[field] is not None and data[field] != getattr(user, field)
+        for field in ("handle", "bio")
+        if field in data
+    )
+    if changes_public_text and not await may_publish(db, user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "Eines deiner Presets wurde wegen Meldungen zurückgezogen — "
+                "bis zur Klärung kannst du dein Profil nicht ändern."
+            ),
+        )
     if "handle" in data:
         user.handle = data["handle"]
     if "bio" in data:

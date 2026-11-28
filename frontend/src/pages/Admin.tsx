@@ -8,7 +8,7 @@
  * Keine Re-Auth in dieser Page — Schutz erfolgt ueber `RequireAdmin`
  * (Frontend) und `current_admin` (Backend); Layered defense.
  */
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { useApi } from "../api/use-api";
 import AutoFocusButton from "../components/AutoFocusButton";
@@ -26,6 +26,13 @@ type Tab = "users" | "feedback" | "reports";
 
 /** Seitengroesse der Admin-Listen (Backend-Default, max 500). */
 export const ADMIN_PAGE_SIZE = 100;
+
+/** Haengt eine Seite an und verwirft Eintraege, die schon da sind (Offset-
+ *  Paging verschiebt sich, wenn zwischen zwei Seiten Eintraege dazukommen). */
+export function appendUnique<T extends { id: string }>(prev: readonly T[], next: readonly T[]): T[] {
+  const seen = new Set(prev.map((x) => x.id));
+  return [...prev, ...next.filter((x) => !seen.has(x.id))];
+}
 
 const TABS: ReadonlyArray<{ id: Tab; label: string }> = [
   { id: "users", label: "Nutzer" },
@@ -190,19 +197,28 @@ function UsersTab({ onChange }: { onChange: () => void }) {
   // Sperren ist zweistufig (Fehlklick-Schutz), Entsperren einstufig.
   const [confirmId, setConfirmId] = useState<string | null>(null);
 
+  // Generation: jeder Neustart (offset 0) macht aeltere, noch laufende
+  // Seiten-Antworten ungueltig — sie werden verworfen statt angehaengt.
+  const generation = useRef(0);
+
   // offset 0 ersetzt die Liste, sonst wird die naechste Seite angehaengt.
   const loadPage = useCallback(
     (offset: number) => {
+      if (offset === 0) generation.current += 1;
+      const gen = generation.current;
       api
         .adminListUsers({ limit: ADMIN_PAGE_SIZE, offset })
         .then((page) => {
-          setUsers((prev) => (offset === 0 ? page.items : [...prev, ...page.items]));
+          if (gen !== generation.current) return;
+          setUsers((prev) => (offset === 0 ? page.items : appendUnique(prev, page.items)));
           setTotal(page.total);
         })
-        .catch((e: unknown) =>
-          setErr(e instanceof Error ? e.message : "Laden fehlgeschlagen"),
-        )
+        .catch((e: unknown) => {
+          if (gen !== generation.current) return;
+          setErr(e instanceof Error ? e.message : "Laden fehlgeschlagen");
+        })
         .finally(() => {
+          if (gen !== generation.current) return;
           setLoaded(true);
           setLoadingMore(false);
         });
@@ -436,19 +452,28 @@ function FeedbackTab({ onChange }: { onChange: () => void }) {
   const [err, setErr] = useState<string | null>(null);
   const [editingNotes, setEditingNotes] = useState<Record<string, string>>({});
 
+  // Generation wie im Nutzer-Tab: ein Filterwechsel (offset 0) verwirft
+  // noch laufende Seiten des alten Filters.
+  const generation = useRef(0);
+
   // offset 0 ersetzt die Liste (auch beim Filterwechsel), sonst anhaengen.
   const loadPage = useCallback(
     (offset: number) => {
+      if (offset === 0) generation.current += 1;
+      const gen = generation.current;
       api
         .adminListFeedback(filter || undefined, { limit: ADMIN_PAGE_SIZE, offset })
         .then((page) => {
-          setItems((prev) => (offset === 0 ? page.items : [...prev, ...page.items]));
+          if (gen !== generation.current) return;
+          setItems((prev) => (offset === 0 ? page.items : appendUnique(prev, page.items)));
           setTotal(page.total);
         })
-        .catch((e: unknown) =>
-          setErr(e instanceof Error ? e.message : "Laden fehlgeschlagen"),
-        )
+        .catch((e: unknown) => {
+          if (gen !== generation.current) return;
+          setErr(e instanceof Error ? e.message : "Laden fehlgeschlagen");
+        })
         .finally(() => {
+          if (gen !== generation.current) return;
           setLoaded(true);
           setLoadingMore(false);
         });

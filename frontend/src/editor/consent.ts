@@ -2,9 +2,11 @@
  * Consent-Toggles fuer optionale Features mit Datenschutz-Implikation.
  *
  * Aktuell:
- *   - faceDetection: TF.js-Modell wird vom Google-CDN geladen ->
- *     Drittlandtransfer (USA), DSGVO Art. 49 Abs. 1 lit. a setzt
- *     ausdrueckliche Einwilligung voraus. Default `false`.
+ *   - faceDetection: Opt-in fuer die Portrait-Erkennung. Das TF.js-Modell
+ *     liegt seit dem Security-Audit 2026-11 selbst gehostet unter
+ *     public/models/ (siehe faceDetector.ts) — kein Drittanbieter-Abruf,
+ *     keine Uebermittlung an Dritte. Der Schalter bleibt, weil das Modell
+ *     gross ist und Bildinhalte analysiert werden. Default `false`.
  *
  * Persistenz: localStorage. Modul-Level-Cache haelt den Wert
  * synchron, damit `isFaceDetectionConsented()` deterministisch ist

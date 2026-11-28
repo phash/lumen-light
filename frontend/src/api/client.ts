@@ -506,10 +506,53 @@ export function createApiClient(options: ApiClientOptions): ApiClient {
   const fetchImpl = options.fetch ?? fetch;
   const base = options.baseUrl.replace(/\/$/, "");
   // Edit-Revisionen pro Bild (Security-Audit 2026-11): zuletzt bestaetigte
-  // Revision und Anzahl laufender PUTs. Ein Flush (keepalive) waehrend eines
-  // laufenden Saves rechnet mit dessen Erfolg, statt sicher 409 zu bekommen.
+  // Revision und die laufenden PUTs (Promise -> Erfolg ja/nein). Ein Flush
+  // (keepalive) waehrend eines laufenden Saves rechnet mit dessen Erfolg,
+  // statt sicher 409 zu bekommen; scheitert der laufende Save doch, wird der
+  // Flush nach seinem 409 genau einmal mit der bestaetigten Revision wiederholt.
   const editRevisions = new Map<string, number>();
-  const editPutsInFlight = new Map<string, number>();
+  const editPutsPending = new Map<string, Set<Promise<boolean>>>();
+
+  function sendImageEdit(
+    id: string,
+    state: ImageEditState,
+    keepalive: boolean,
+  ): Promise<void> {
+    const pending = editPutsPending.get(id) ?? new Set<Promise<boolean>>();
+    editPutsPending.set(id, pending);
+    const revision = (editRevisions.get(id) ?? 0) + pending.size;
+    const put = (async () => {
+      // undefined: alter Server (204 ohne Body) — dann bleibt die Revision.
+      const saved = await request<{ revision: number } | undefined>(
+        `/images/${encodeURIComponent(id)}/edit?revision=${revision}`,
+        {
+          method: "PUT",
+          body: JSON.stringify(state),
+          ...(keepalive ? { keepalive: true } : {}),
+        },
+      );
+      // Antworten koennen sich ueberholen: nie auf eine aeltere zurueck.
+      if (saved && saved.revision > (editRevisions.get(id) ?? 0)) {
+        editRevisions.set(id, saved.revision);
+      }
+    })();
+    // Vor dem await des Aufrufers registriert: der Eintrag ist weg, bevor
+    // ein direkt folgender PUT seine Revision berechnet.
+    const entry: { tracked?: Promise<boolean> } = {};
+    const done = (ok: boolean) => {
+      if (entry.tracked) pending.delete(entry.tracked);
+      if (pending.size === 0 && editPutsPending.get(id) === pending) {
+        editPutsPending.delete(id);
+      }
+      return ok;
+    };
+    entry.tracked = put.then(
+      () => done(true),
+      () => done(false),
+    );
+    pending.add(entry.tracked);
+    return put;
+  }
 
   async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     const res = await send(path, init);
@@ -646,27 +689,21 @@ export function createApiClient(options: ApiClientOptions): ApiClient {
       }
     },
     putImageEdit: async (id, state, opts) => {
-      const inFlight = editPutsInFlight.get(id) ?? 0;
-      const revision = (editRevisions.get(id) ?? 0) + inFlight;
-      editPutsInFlight.set(id, inFlight + 1);
+      const keepalive = opts?.keepalive ?? false;
+      // Laufende PUTs, auf deren Erfolg dieser hier seine Revision setzt.
+      const before = [...(editPutsPending.get(id) ?? [])];
       try {
-        // undefined: alter Server (204 ohne Body) — dann bleibt die Revision.
-        const saved = await request<{ revision: number } | undefined>(
-          `/images/${encodeURIComponent(id)}/edit?revision=${revision}`,
-          {
-            method: "PUT",
-            body: JSON.stringify(state),
-            ...(opts?.keepalive ? { keepalive: true } : {}),
-          },
-        );
-        // Antworten koennen sich ueberholen: nie auf eine aeltere zurueck.
-        if (saved && saved.revision > (editRevisions.get(id) ?? 0)) {
-          editRevisions.set(id, saved.revision);
+        await sendImageEdit(id, state, keepalive);
+      } catch (err) {
+        if (!(err instanceof ApiError && err.status === 409) || before.length === 0) {
+          throw err;
         }
-      } finally {
-        const left = (editPutsInFlight.get(id) ?? 1) - 1;
-        if (left > 0) editPutsInFlight.set(id, left);
-        else editPutsInFlight.delete(id);
+        // 409 nur wegen der falschen Wette? Dann ist einer der vorigen PUTs
+        // gescheitert — einmal mit der bestaetigten Revision wiederholen.
+        // Sonst ist es ein echter Konflikt (anderes Geraet/Tab).
+        const outcomes = await Promise.all(before);
+        if (outcomes.every(Boolean)) throw err;
+        await sendImageEdit(id, state, keepalive);
       }
     },
     putImageThumbnail: (id, jpeg) => {

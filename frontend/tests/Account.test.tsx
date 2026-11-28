@@ -1,7 +1,7 @@
 import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
-import { describe, expect, it, vi, type Mock } from "vitest";
+import { beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 
 import * as useApiModule from "../src/api/use-api";
 import {
@@ -17,6 +17,13 @@ import {
   getSingleKeyShortcutsEnabled,
   setSingleKeyShortcutsEnabled,
 } from "../src/editor/shortcutPrefs";
+import {
+  REAUTH_MAX_AGE_MS,
+  REAUTH_STORAGE_KEY,
+  RESUME_DELETE_ACCOUNT,
+  beginReauth,
+  clearPendingReauth,
+} from "../src/auth/reauth";
 import { makeFakeAuth, makeFakeUser, renderWithAuth } from "./test-utils";
 
 interface FakeApi extends ApiClient {
@@ -104,7 +111,45 @@ function render(api: FakeApi) {
   });
 }
 
+/** Vormerkung wie vor dem Redirect anlegen, liefert die Nonce. */
+function pendingNonce(sub: string): string {
+  return (beginReauth(sub, "/account", RESUME_DELETE_ACCOUNT).state as { nonce: string })
+    .nonce;
+}
+
+/** Account wie nach der Rueckkehr vom Callback rendern. */
+function renderResumed(
+  api: FakeApi,
+  nonce: string,
+  user: ReturnType<typeof makeFakeUser>,
+  authOverrides: Parameters<typeof makeFakeAuth>[0] = {},
+) {
+  vi.spyOn(useApiModule, "useApi").mockReturnValue(api);
+  return renderWithAuth(<Account />, {
+    auth: makeFakeAuth({ isAuthenticated: true, user, ...authOverrides }),
+    wrapper: (c) => (
+      <MemoryRouter
+        initialEntries={[
+          { pathname: "/account", state: { resume: RESUME_DELETE_ACCOUNT, nonce } },
+        ]}
+      >
+        {c}
+      </MemoryRouter>
+    ),
+  });
+}
+
 describe("Account", () => {
+  beforeEach(() => clearPendingReauth());
+
+  it("Einwilligungstext nennt den eigenen Server statt Google", () => {
+    render(makeFakeApi());
+    const section = screen.getByTestId("account-smart-suggestion");
+    expect(section).toHaveTextContent("vom Lumen-Server");
+    expect(section).toHaveTextContent("keine Daten an Dritte übermittelt");
+    expect(section).not.toHaveTextContent(/Google|TensorFlow-CDN|USA|Art\. 49/);
+  });
+
   it("Toggle schaltet Einzeltasten-Kuerzel ab und wieder an", async () => {
     setSingleKeyShortcutsEnabled(true);
     render(makeFakeApi());
@@ -298,35 +343,99 @@ describe("Account", () => {
       expect(signinRedirect).toHaveBeenCalledWith({
         prompt: "login",
         max_age: 0,
-        state: { returnTo: "/account", resume: "delete-account" },
+        state: {
+          returnTo: "/account",
+          resume: "delete-account",
+          nonce: expect.stringMatching(/^[0-9a-f]{32}$/) as unknown,
+        },
       }),
     );
     expect(api.deleteMe).toHaveBeenCalledTimes(1);
     expect(signoutRedirect).not.toHaveBeenCalled();
+    // Vormerkung haelt den erwarteten User fest.
+    const stored = JSON.parse(window.sessionStorage.getItem(REAUTH_STORAGE_KEY) ?? "{}") as {
+      sub?: string;
+    };
+    expect(stored.sub).toBe("test-sub");
   });
 
-  it("Konto loeschen wird nach der Re-Anmeldung automatisch fortgesetzt", async () => {
+  it("nach der Re-Anmeldung wird erst nach erneuter Bestaetigung geloescht", async () => {
     const api = makeFakeApi();
     api.deleteMe.mockResolvedValue(undefined);
     vi.spyOn(clearCachesModule, "clearOfflineCaches").mockResolvedValue(undefined);
     const signoutRedirect = vi.fn().mockResolvedValue(undefined);
-    vi.spyOn(useApiModule, "useApi").mockReturnValue(api);
-    renderWithAuth(<Account />, {
-      auth: makeFakeAuth({
-        isAuthenticated: true,
-        user: makeFakeUser(),
-        signoutRedirect,
-      }),
-      wrapper: (c) => (
-        <MemoryRouter
-          initialEntries={[{ pathname: "/account", state: { resume: "delete-account" } }]}
-        >
-          {c}
-        </MemoryRouter>
-      ),
+    const signinRedirect = vi.fn().mockResolvedValue(undefined);
+    renderResumed(api, pendingNonce("test-sub"), makeFakeUser(), {
+      signoutRedirect,
+      signinRedirect,
     });
+    expect(await screen.findByTestId("account-delete-notice")).toHaveTextContent(
+      "Anmeldung bestätigt",
+    );
+    // Kein automatisches Loeschen.
+    await screen.findByTestId("account-delete-confirm");
+    expect(api.deleteMe).not.toHaveBeenCalled();
+    // Vormerkung ist verbraucht.
+    expect(window.sessionStorage.getItem(REAUTH_STORAGE_KEY)).toBeNull();
+
+    await userEvent.click(screen.getByTestId("account-delete-confirm"));
     await waitFor(() => expect(api.deleteMe).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(signoutRedirect).toHaveBeenCalled());
+    expect(signinRedirect).not.toHaveBeenCalled();
+  });
+
+  it("anderer User nach der Re-Anmeldung: keine Fortsetzung, kein Loeschen", async () => {
+    const api = makeFakeApi();
+    api.deleteMe.mockResolvedValue(undefined);
+    const other = makeFakeUser({
+      profile: {
+        sub: "anderer-sub",
+        email: "x@example.com",
+      } as ReturnType<typeof makeFakeUser>["profile"],
+    });
+    renderResumed(api, pendingNonce("test-sub"), other);
+    expect(await screen.findByTestId("account-error")).toHaveTextContent(
+      "nicht bestätigt",
+    );
+    expect(screen.queryByTestId("account-delete-confirm")).not.toBeInTheDocument();
+    expect(screen.getByTestId("account-delete-trigger")).toBeInTheDocument();
+    expect(api.deleteMe).not.toHaveBeenCalled();
+    expect(window.sessionStorage.getItem(REAUTH_STORAGE_KEY)).toBeNull();
+  });
+
+  it("Replay des Fortsetzungs-Hinweises loescht nichts", async () => {
+    const api = makeFakeApi();
+    api.deleteMe.mockResolvedValue(undefined);
+    const nonce = pendingNonce("test-sub");
+    // Erster Durchlauf verbraucht die Vormerkung.
+    const first = renderResumed(api, nonce, makeFakeUser());
+    await screen.findByTestId("account-delete-notice");
+    first.unmount();
+    // Gleicher Router-State noch einmal (Zurueck/Reload/abgefangener state).
+    renderResumed(api, nonce, makeFakeUser());
+    expect(await screen.findByTestId("account-error")).toHaveTextContent(
+      "nicht bestätigt",
+    );
+    expect(screen.queryByTestId("account-delete-confirm")).not.toBeInTheDocument();
+    expect(api.deleteMe).not.toHaveBeenCalled();
+  });
+
+  it("falsche Nonce oder abgelaufene Vormerkung: kein Loeschen", async () => {
+    const api = makeFakeApi();
+    pendingNonce("test-sub");
+    const view = renderResumed(api, "gefaelschte-nonce", makeFakeUser());
+    expect(await screen.findByTestId("account-error")).toHaveTextContent("nicht bestätigt");
+    view.unmount();
+
+    const old = beginReauth(
+      "test-sub",
+      "/account",
+      RESUME_DELETE_ACCOUNT,
+      Date.now() - REAUTH_MAX_AGE_MS - 1,
+    );
+    renderResumed(api, (old.state as { nonce: string }).nonce, makeFakeUser());
+    expect(await screen.findByTestId("account-error")).toHaveTextContent("nicht bestätigt");
+    expect(api.deleteMe).not.toHaveBeenCalled();
   });
 
   it("zweites reauth_required nach der Re-Anmeldung zeigt Fehler statt Schleife", async () => {
@@ -335,17 +444,8 @@ describe("Account", () => {
       new ApiError(401, "Bitte melde dich erneut an.", "reauth_required"),
     );
     const signinRedirect = vi.fn().mockResolvedValue(undefined);
-    vi.spyOn(useApiModule, "useApi").mockReturnValue(api);
-    renderWithAuth(<Account />, {
-      auth: makeFakeAuth({ isAuthenticated: true, user: makeFakeUser(), signinRedirect }),
-      wrapper: (c) => (
-        <MemoryRouter
-          initialEntries={[{ pathname: "/account", state: { resume: "delete-account" } }]}
-        >
-          {c}
-        </MemoryRouter>
-      ),
-    });
+    renderResumed(api, pendingNonce("test-sub"), makeFakeUser(), { signinRedirect });
+    await userEvent.click(await screen.findByTestId("account-delete-confirm"));
     expect(await screen.findByTestId("account-error")).toHaveTextContent(
       "Erneute Anmeldung",
     );
