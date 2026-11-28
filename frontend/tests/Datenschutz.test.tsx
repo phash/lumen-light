@@ -34,4 +34,13 @@ describe("Datenschutz", () => {
     const text = pageText();
     expect(text).toMatch(/Bibliothek, Editor, Account und Admin/);
   });
+
+  it("nennt genau, was im App-Bereich nicht erfasst wird", () => {
+    const text = pageText();
+    // Nach einem SPA-Wechsel ist Matomo geladen, aber stumm — "nicht
+    // geladen" allein waere ungenau.
+    expect(text).not.toMatch(/Admin wird Matomo nicht geladen/);
+    expect(text).toMatch(/weder Seitenaufrufe noch Link-Klicks/);
+    expect(text).toMatch(/Klicks auf externe Links und Downloads/);
+  });
 });

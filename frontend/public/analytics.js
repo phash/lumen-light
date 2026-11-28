@@ -8,7 +8,9 @@
 // der EIGENEN Origin (public/vendor/, mit SRI) — ein kompromittiertes Matomo
 // kann so kein JS mehr in Lumen ausfuehren. Nur der Tracking-Endpunkt
 // matomo.php liegt noch bei Matomo (CSP connect-src/img-src). Auf angemeldeten
-// App-Routen wird der Tracker gar nicht geladen.
+// App-Routen wird der Tracker gar nicht geladen; nach einem SPA-Wechsel
+// dorthin schaltet ihn src/analytics/MatomoRouteTracker.tsx stumm (kein
+// Pageview, kein Link-Tracking).
 (function () {
   // Synchron halten mit src/analytics/trackedPaths.ts (Sync-Test).
   var UNTRACKED = ["/editor", "/library", "/account", "/admin", "/callback"];
