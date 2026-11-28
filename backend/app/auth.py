@@ -497,6 +497,13 @@ _DELETION_PENDING_DETAIL = (
     "bitte melde dich später erneut an."
 )
 
+# Runde 2: der Janitor hat aufgegeben (attempts >= Maximum) — Warten hilft
+# dann nicht mehr, der User braucht einen anderen Hinweis.
+_DELETION_GIVEN_UP_DETAIL = (
+    "Die Löschung deines Kontos konnte nicht automatisch abgeschlossen "
+    "werden — bitte kontaktiere den Support."
+)
+
 
 async def _settle_pending_keycloak_deletion(db: AsyncSession, sub: str) -> None:
     """B-7 (Audit 2026-11-28): vor dem Neu-Provisionieren eine noch offene
@@ -527,9 +534,13 @@ async def _settle_pending_keycloak_deletion(db: AsyncSession, sub: str) -> None:
     if pending is None:
         return
     if keycloak_admin.is_configured():
+        # Lokaler Import wie oben: janitor zieht Storage/boto3 nach.
+        from app.janitor import KEYCLOAK_DELETE_MAX_ATTEMPTS
+
+        given_up = pending.attempts >= KEYCLOAK_DELETE_MAX_ATTEMPTS
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail=_DELETION_PENDING_DETAIL,
+            detail=_DELETION_GIVEN_UP_DETAIL if given_up else _DELETION_PENDING_DETAIL,
         )
     await db.delete(pending)
 
