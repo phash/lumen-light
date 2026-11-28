@@ -256,17 +256,27 @@ export function useEditAutosave(
   }, [send]);
 
   /** Letzte Chance (pagehide, Unmount, Bildwechsel): keepalive senden und
-   *  den Stand verwerfen — danach kann niemand mehr wiederholen. */
-  const flush = useCallback(() => {
-    const entry = pendingRef.current;
-    if (!entry) return;
-    clearTimer();
-    pendingRef.current = null;
-    // keepalive: Request ueberlebt das Entladen der Seite.
-    void apiRef.current
-      .putImageEdit(entry.id, entry.state, { keepalive: true })
-      .catch(() => undefined);
-  }, [clearTimer]);
+   *  den Stand verwerfen — danach kann niemand mehr wiederholen.
+   *  `unloading` (nur pagehide): der Client wartet nicht auf einen
+   *  laufenden Save, sondern sendet sofort mit der bestaetigten Revision. */
+  const flushWith = useCallback(
+    (unloading: boolean) => {
+      const entry = pendingRef.current;
+      if (!entry) return;
+      clearTimer();
+      pendingRef.current = null;
+      // keepalive: Request ueberlebt das Entladen der Seite.
+      void apiRef.current
+        .putImageEdit(
+          entry.id,
+          entry.state,
+          unloading ? { keepalive: true, unloading: true } : { keepalive: true },
+        )
+        .catch(() => undefined);
+    },
+    [clearTimer],
+  );
+  const flush = useCallback(() => flushWith(false), [flushWith]);
 
   /** A1: Tab im Hintergrund — Seite lebt evtl. weiter. Stand bleibt
    *  ausstehend, bis der Request klappt; Fehler -> normaler Retry. */
@@ -297,7 +307,7 @@ export function useEditAutosave(
 
   useEffect(() => {
     mountedRef.current = true;
-    const onPageHide = () => flush();
+    const onPageHide = () => flushWith(true);
     const onVisibility = () => {
       if (document.visibilityState === "hidden") flushSoft();
     };
@@ -309,7 +319,7 @@ export function useEditAutosave(
       mountedRef.current = false;
       flush();
     };
-  }, [flush, flushSoft]);
+  }, [flush, flushSoft, flushWith]);
 
   const current = view.id !== null && view.id === imageId;
   return {
