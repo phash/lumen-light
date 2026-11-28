@@ -1,10 +1,10 @@
 """Admin-Router (kleiner MVP).
 
 Endpunkte:
-- GET    /admin/users              — Liste mit Aggregaten
+- GET    /admin/users              — Liste mit Aggregaten (paginiert)
 - PATCH  /admin/users/{id}         — is_disabled toggle
 - GET    /admin/stats              — globale Counts
-- GET    /admin/feedback           — Feedback-Inbox
+- GET    /admin/feedback           — Feedback-Inbox (paginiert)
 - PATCH  /admin/feedback/{id}      — Status / Notiz aendern
 - GET    /admin/presets/reported   — gemeldete/auto-versteckte Presets
 - POST   /admin/presets/{id}/clear-reports — Meldungen verwerfen (Restore)
@@ -19,7 +19,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy import delete, desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -44,8 +44,21 @@ from app.schemas import (
 router = APIRouter()
 
 
+# Pagination der Admin-Listen (Audit 2026-11-28): Gesamtzahl im Header
+# X-Total-Count, Response bleibt eine Liste. offset begrenzt, sonst laeuft
+# ein riesiger Wert in einen int64-Ueberlauf (500).
+ADMIN_LIST_LIMIT_DEFAULT = 100
+ADMIN_LIST_LIMIT_MAX = 500
+ADMIN_LIST_OFFSET_MAX = 100_000
+
+
 @router.get("/users", response_model=list[AdminUserOut])
 async def list_users(
+    response: Response,
+    limit: int = Query(
+        default=ADMIN_LIST_LIMIT_DEFAULT, ge=1, le=ADMIN_LIST_LIMIT_MAX
+    ),
+    offset: int = Query(default=0, ge=0, le=ADMIN_LIST_OFFSET_MAX),
     _admin: User = Depends(current_admin),
     db: AsyncSession = Depends(get_db),
 ) -> list[AdminUserOut]:
@@ -80,6 +93,8 @@ async def list_users(
         .scalar_subquery()
     )
 
+    total = (await db.execute(select(func.count(User.id)))).scalar_one()
+    response.headers["X-Total-Count"] = str(total)
     rows = (
         await db.execute(
             select(
@@ -88,7 +103,11 @@ async def list_users(
                 published_count.label("published_count"),
                 image_count.label("image_count"),
                 feedback_count.label("feedback_count"),
-            ).order_by(desc(User.created_at))
+            )
+            # User.id als Tiebreaker: stabile Reihenfolge ueber Seiten.
+            .order_by(desc(User.created_at), User.id)
+            .offset(offset)
+            .limit(limit)
         )
     ).all()
 
@@ -242,18 +261,33 @@ def _feedback_to_out(fb: Feedback, email: str | None) -> FeedbackOut:
 
 @router.get("/feedback", response_model=list[FeedbackOut])
 async def list_feedback(
+    response: Response,
     status_filter: str | None = None,
+    limit: int = Query(
+        default=ADMIN_LIST_LIMIT_DEFAULT, ge=1, le=ADMIN_LIST_LIMIT_MAX
+    ),
+    offset: int = Query(default=0, ge=0, le=ADMIN_LIST_OFFSET_MAX),
     _admin: User = Depends(current_admin),
     db: AsyncSession = Depends(get_db),
 ) -> list[FeedbackOut]:
-    stmt = select(Feedback, User.email).join(
-        User, Feedback.user_id == User.id, isouter=True
-    )
+    cond = []
     if status_filter:
         if status_filter not in ("new", "triaged", "closed"):
             raise HTTPException(status_code=422, detail="Unbekannter Status.")
-        stmt = stmt.where(Feedback.status == status_filter)
-    stmt = stmt.order_by(desc(Feedback.created_at))
+        cond.append(Feedback.status == status_filter)
+    total = (
+        await db.execute(select(func.count(Feedback.id)).where(*cond))
+    ).scalar_one()
+    response.headers["X-Total-Count"] = str(total)
+    stmt = (
+        select(Feedback, User.email)
+        .join(User, Feedback.user_id == User.id, isouter=True)
+        .where(*cond)
+        # Feedback.id als Tiebreaker: stabile Reihenfolge ueber Seiten.
+        .order_by(desc(Feedback.created_at), Feedback.id)
+        .offset(offset)
+        .limit(limit)
+    )
     rows = (await db.execute(stmt)).all()
     return [_feedback_to_out(fb, email) for fb, email in rows]
 
