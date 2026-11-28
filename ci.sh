@@ -80,10 +80,34 @@ audit_ci() {
     pnpm audit --prod --audit-level=high
 }
 
+# Shell-Skripte (Security-Audit 2026-11): shellcheck im gepinnten Image ueber
+# Deploy-/Ops-Skripte, ci.sh und frontend/scripts. Severity "warning" (Info/
+# Style bleiben Hinweise); Ausnahmen inline per "# shellcheck disable=SCxxxx"
+# mit Begruendung.
+SHELLCHECK_IMAGE="koalaman/shellcheck:v0.10.0@sha256:2097951f02e735b613f4a34de20c40f937a6c8f18ecb170612c88c34517221fb"
+shellcheck_ci() {
+    local files=()
+    mapfile -t files < <(cd "$ROOT" && {
+        find deployment -name '*.sh' -type f
+        echo ci.sh
+        find frontend/scripts -maxdepth 1 -name '*.sh' -type f
+    } | sort)
+    [ "${#files[@]}" -gt 0 ] || return 1
+    docker run --rm --network none -v "$ROOT:/mnt:ro" -w /mnt "$SHELLCHECK_IMAGE" \
+        --severity=warning --external-sources "${files[@]}"
+}
+
+# nginx-Konfiguration des Web-Containers von aussen pruefen (braucht Docker).
+nginx_ci() {
+    bash "$ROOT/frontend/scripts/nginx-smoke.sh"
+}
+
 gate desktop desktop_ci
 gate frontend frontend_ci
 gate backend backend_ci
 gate audit audit_ci
+gate shellcheck shellcheck_ci
+gate nginx nginx_ci
 
 if [ "${#FAILED[@]}" -gt 0 ]; then
     echo "CI rot: ${FAILED[*]}"

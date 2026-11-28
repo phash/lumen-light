@@ -66,7 +66,9 @@ cron_ensure() {
     || { echo "FEHLER: cron_ensure: Zeile enthaelt den Marker '$marker' nicht" >&2; return 1; }
   command -v crontab >/dev/null 2>&1 \
     || { echo "FEHLER: crontab nicht installiert (Paket cron)" >&2; return 1; }
-  cur="$(crontab -l 2>/dev/null)" || cur=""
+  # Nur "no crontab for <user>" heisst leer; jeder andere Fehler (Rechte, Spool
+  # kaputt) bricht ab, sonst wuerde die bestehende Crontab ueberschrieben.
+  cur="$(_crontab_list)" || return 1
   if [ -n "$cur" ]; then
     new="$(printf '%s\n' "$cur" | grep -vF -- "$marker" || true)"
     new="${new:+$new$'\n'}$line"
@@ -83,9 +85,42 @@ cron_ensure() {
     || { echo "FEHLER: Crontab-Eintrag '$marker' nach dem Schreiben nicht genau einmal vorhanden" >&2; return 1; }
 }
 
+# stdout: Crontab des Users; "no crontab for" = leer (Exit 0), jeder andere
+# Fehler von crontab -l = Exit 1 mit FEHLER-Meldung auf stderr.
+_crontab_list() {
+  local err out rc=0
+  err="$(mktemp)" || return 1
+  out="$(LC_ALL=C crontab -l 2>"$err")" || rc=$?
+  if [ "$rc" != 0 ]; then
+    if grep -q 'no crontab for' "$err"; then
+      rc=0; out=""
+    else
+      echo "FEHLER: crontab -l fehlgeschlagen (rc=$rc): $(head -c 300 "$err" | tr '\n' ' ')" >&2
+    fi
+  fi
+  rm -f -- "$err"
+  [ "$rc" = 0 ] || return "$rc"
+  printf '%s' "$out"
+}
+
+# Aktive (nicht auskommentierte) Zeile mit MUSTER in der User-Crontab oder in
+# System-Crontabs (cron_has_system).
 cron_has() {
+  cron_has_system "$1" && return 0
   command -v crontab >/dev/null 2>&1 || return 1
-  crontab -l 2>/dev/null | grep -v '^[[:space:]]*#' | grep -qF -- "$1"
+  _crontab_list 2>/dev/null | grep -v '^[[:space:]]*#' | grep -qF -- "$1"
+}
+
+# Nur System-Crontabs: lesbare Dateien in /etc/cron.d (LUMEN_CRON_D_DIR) und
+# /etc/crontab (LUMEN_SYSTEM_CRONTAB). Die root-Crontab (crontab -l als root)
+# ist fuer den Deploy-User nicht lesbar -> Runbook, Abschnitt Janitor.
+cron_has_system() {
+  local f
+  for f in "${LUMEN_CRON_D_DIR:-/etc/cron.d}"/* "${LUMEN_SYSTEM_CRONTAB:-/etc/crontab}"; do
+    [ -f "$f" ] && [ -r "$f" ] || continue
+    grep -v '^[[:space:]]*#' -- "$f" 2>/dev/null | grep -qF -- "$1" && return 0
+  done
+  return 1
 }
 
 # BACKUP_DIR: expliziter Wert (Aufrufer-Env oder .env) > /opt/lumen/backups
@@ -154,37 +189,138 @@ kc_assert_no_ropc() {
     | kc_check_no_ropc
 }
 
+# Reine Pruefung fuer einen Admin, komplett in Python (keine Wort-Trennung von
+# Usernamen oder Actions in der Shell):
+#   kc_admin_otp_update UID UPDATE_DATEI
+#   Eingang: KC_USER_JSON (kcadm get users/UID), KC_CREDS_JSON
+#            (kcadm get users/UID/credentials)
+#   Ausgang: Statuszeile auf stdout; braucht der Admin CONFIGURE_TOTP, steht
+#            das Merge-JSON {"requiredActions": [...]} in UPDATE_DATEI (sonst
+#            bleibt sie leer). Kaputtes JSON / fremde ID = Exit != 0.
+kc_admin_otp_update() {
+  python3 - "$1" "$2" <<'PY'
+import json, os, sys
+uid, out = sys.argv[1], sys.argv[2]
+open(out, "w").close()
+try:
+    user = json.loads(os.environ.get("KC_USER_JSON", ""))
+    creds = json.loads(os.environ.get("KC_CREDS_JSON", ""))
+except ValueError as exc:
+    sys.exit("FEHLER: Keycloak-Antwort fuer User %s ist kein JSON: %s" % (uid, exc))
+if not isinstance(user, dict) or user.get("id") != uid:
+    sys.exit("FEHLER: Keycloak-User %s: Antwort passt nicht zur ID" % uid)
+if not isinstance(creds, list):
+    sys.exit("FEHLER: Keycloak-User %s: Credentials sind keine Liste" % uid)
+name = user.get("username") or uid
+actions = user.get("requiredActions") or []
+if not isinstance(actions, list) or not all(isinstance(a, str) for a in actions):
+    sys.exit("FEHLER: Keycloak-User %s: requiredActions unerwartet" % uid)
+if any(isinstance(c, dict) and c.get("type") == "otp" for c in creds):
+    print("   Admin %s: OTP eingerichtet" % name)
+elif "CONFIGURE_TOTP" in actions:
+    print("   Admin %s: OTP-Einrichtung ausstehend" % name)
+else:
+    with open(out, "w") as f:
+        f.write(json.dumps({"requiredActions": actions + ["CONFIGURE_TOTP"]}))
+    print("   Admin %s: OTP-Einrichtung beim naechsten Login erzwungen" % name)
+PY
+}
+
 # Admins (Realm-Rolle admin, direkt zugewiesen) ohne OTP-Credential bekommen
 # die Required Action CONFIGURE_TOTP. Ab der Einrichtung verlangt der
 # Default-Browser-Flow (Conditional OTP, "user configured") das OTP bei jedem
-# Login. Bestehende Required Actions bleiben erhalten.
+# Login. Bestehende Required Actions bleiben erhalten. Fail-closed: jeder
+# Fehler (kcadm, JSON, ungueltige ID) = Exit != 0. Die Shell sieht nur
+# gepruefte IDs, nie Usernamen.
 kc_require_admin_otp() {
-  local realm="${1:-lumen}" uid
-  "${KCADM[@]}" get roles/admin/users -r "$realm" --fields id,username,requiredActions </dev/null \
-    | python3 -c '
-import json, sys
-for u in json.load(sys.stdin):
-    print(u["id"], ",".join(u.get("requiredActions") or []), u.get("username", "?"))
-' | while read -r uid actions name; do
-    if "${KCADM[@]}" get "users/$uid/credentials" -r "$realm" </dev/null \
-        | python3 -c 'import json,sys; sys.exit(0 if any(c.get("type") == "otp" for c in json.load(sys.stdin)) else 1)'; then
-      echo "   Admin $name: OTP eingerichtet"
-      continue
+  local realm="${1:-lumen}" list ids uid user creds msg upd rc=0
+  # Keycloak liefert ohne max hoechstens 100 Eintraege.
+  list="$("${KCADM[@]}" get roles/admin/users -r "$realm" -q first=0 -q max=1000 --fields id </dev/null)" \
+    || { echo "FEHLER: Admins (Realm-Rolle admin) nicht abrufbar" >&2; return 1; }
+  ids="$(printf '%s' "$list" | python3 -c '
+import json, re, sys
+try:
+    users = json.load(sys.stdin)
+except ValueError as exc:
+    sys.exit("FEHLER: Admin-Liste ist kein JSON: %s" % exc)
+if not isinstance(users, list):
+    sys.exit("FEHLER: Admin-Liste erwartet")
+for u in users:
+    uid = u.get("id") if isinstance(u, dict) else None
+    if not isinstance(uid, str) or not re.fullmatch(r"[A-Za-z0-9-]{1,64}", uid):
+        sys.exit("FEHLER: ungueltige User-ID in der Admin-Liste: %r" % (uid,))
+    print(uid)
+')" || return 1
+  upd="$(mktemp)" || return 1
+  while IFS= read -r uid; do
+    [ -n "$uid" ] || continue
+    if ! user="$("${KCADM[@]}" get "users/$uid" -r "$realm" </dev/null)" \
+        || ! creds="$("${KCADM[@]}" get "users/$uid/credentials" -r "$realm" </dev/null)"; then
+      echo "FEHLER: Keycloak-User $uid nicht abrufbar" >&2; rc=1; break
     fi
-    case ",$actions," in *,CONFIGURE_TOTP,*) echo "   Admin $name: OTP-Einrichtung ausstehend"; continue ;; esac
-    ACTIONS="$actions" python3 -c '
-import json, os
-a = [x for x in os.environ["ACTIONS"].split(",") if x]
-print(json.dumps({"requiredActions": a + ["CONFIGURE_TOTP"]}))' \
-      | "${KCADM[@]}" update "users/$uid" -r "$realm" --merge -f -
-    echo "   Admin $name: OTP-Einrichtung beim naechsten Login erzwungen"
-  done
+    msg="$(KC_USER_JSON="$user" KC_CREDS_JSON="$creds" kc_admin_otp_update "$uid" "$upd")" \
+      || { rc=1; break; }
+    if [ -s "$upd" ]; then
+      "${KCADM[@]}" update "users/$uid" -r "$realm" --merge -f - <"$upd" \
+        || { echo "FEHLER: CONFIGURE_TOTP fuer User $uid nicht gesetzt" >&2; rc=1; break; }
+    fi
+    printf '%s\n' "$msg"
+  done <<<"$ids"
+  rm -f -- "$upd"
+  return "$rc"
 }
 
 # kcadm speichert Token + Refresh-Token der Master-Session im Container
-# ($HOME/.keycloak/kcadm.config). Nach dem Deploy entfernen.
+# ($HOME/.keycloak/kcadm.config). kc_logout beendet die Session zuerst
+# serverseitig (OIDC-Logout-Endpoint mit dem gespeicherten Refresh-Token,
+# im Container per bash /dev/tcp, Token nur ueber stdin) und loescht danach
+# die Datei. Scheitert der Logout, laeuft die Session ueber die Idle-Zeit des
+# Master-Realms aus (WARN); die Datei wird trotzdem geloescht.
 kc_logout() {
-  docker exec "${KC_CONTAINER:-lumen-keycloak}" sh -c 'rm -f "$HOME/.keycloak/kcadm.config"' 2>/dev/null \
-    && echo "   kcadm-Session im Container entfernt" \
-    || echo "   WARN: kcadm-Session konnte nicht entfernt werden"
+  local c="${KC_CONTAINER:-lumen-keycloak}" req="" port path body code=""
+  # shellcheck disable=SC2016 # $HOME wird im Container expandiert
+  req="$(docker exec "$c" sh -c 'cat "$HOME/.keycloak/kcadm.config"' 2>/dev/null | python3 -c '
+import json, sys, urllib.parse
+try:
+    cfg = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+for server, realms in (cfg.get("endpoints") or {}).items():
+    u = urllib.parse.urlsplit(server)
+    if u.scheme != "http" or u.hostname not in ("localhost", "127.0.0.1"):
+        continue
+    for realm, data in (realms or {}).items():
+        rt = (data or {}).get("refreshToken")
+        if not rt:
+            continue
+        form = {"client_id": data.get("clientId") or "admin-cli", "refresh_token": rt}
+        if data.get("secret"):
+            form["client_secret"] = data["secret"]
+        print(u.port or 80)
+        print("%s/realms/%s/protocol/openid-connect/logout" % (
+            u.path.rstrip("/"), urllib.parse.quote(realm, safe="")))
+        print(urllib.parse.urlencode(form))
+        sys.exit(0)
+sys.exit(1)
+' 2>/dev/null)" || req=""
+  if [ -n "$req" ]; then
+    { IFS= read -r port; IFS= read -r path; IFS= read -r body; } <<<"$req"
+    # shellcheck disable=SC2016 # $1/$2/$body werden im Container expandiert
+    code="$(printf '%s' "$body" | docker exec -i "$c" bash -c '
+body="$(cat)"; exec 3<>"/dev/tcp/127.0.0.1/$1" || exit 1
+printf "POST %s HTTP/1.1\r\nHost: localhost:%s\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: %s\r\nConnection: close\r\n\r\n%s" \
+  "$2" "$1" "${#body}" "$body" >&3
+IFS=" " read -r _ status _ <&3; printf "%s" "$status"' _ "$port" "$path" 2>/dev/null | tr -dc '0-9')" || code=""
+  fi
+  case "$code" in
+    200|204) echo "   kcadm-Master-Session serverseitig beendet" ;;
+    *) echo "   WARN: kcadm-Master-Session nicht serverseitig beendet (HTTP ${code:-?}) — laeuft ueber die Idle-Zeit aus" ;;
+  esac
+  # shellcheck disable=SC2016 # $HOME wird im Container expandiert
+  if docker exec "$c" sh -c 'rm -f "$HOME/.keycloak/kcadm.config"' 2>/dev/null; then
+    echo "   kcadm-Session im Container entfernt"
+  else
+    echo "   WARN: kcadm-Session konnte nicht entfernt werden"
+  fi
 }
+

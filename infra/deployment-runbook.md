@@ -342,6 +342,32 @@ Web-Origins und Attribute (Merge, nichts anderes wird geloescht).
 - **Refresh-Token-Rotation:** `revokeRefreshToken=true`, `refreshTokenMaxReuse=0`
   — jeder Refresh-Token ist einmal gueltig; wird ein schon benutzter Token
   erneut vorgelegt, beendet Keycloak die Session.
+  UX-Folge: Tabs teilen sich den Refresh-Token (oidc-client-ts, gleicher
+  Storage). Erneuern zwei Tabs (duplizierter Tab, zwei Fenster nach dem
+  Aufwachen) fast gleichzeitig, legt der zweite einen schon verbrauchten
+  Token vor -> `invalid_grant`, Session weg, beide Tabs muessen neu anmelden.
+  Erwartetes Verhalten, kein Fehler im Backend. Haeufen sich solche
+  Meldungen, `refreshTokenMaxReuse=1` erwaegen (ein Wiederholungsversuch,
+  schwaechere Diebstahl-Erkennung) statt die Rotation abzuschalten.
+- **Vor dem Deploy der Re-Authentifizierung (DELETE /me, `auth_time`):**
+  pruefen, dass Access-Tokens des Prod-Realms den Claim `auth_time`
+  tragen (Client-Scope `basic` mit Mapper „auth_time", Default-Scope von
+  `lumen-frontend`). Fehlt er, lehnt die API jedes DELETE /me mit 401
+  `reauth_required` ab (fail closed, Nutzer kommen nicht mehr zur Loeschung):
+
+  ```bash
+  # VPS, nach kcadm-Login (siehe Schritt 6 in deploy.sh)
+  docker exec lumen-keycloak /opt/keycloak/bin/kcadm.sh get client-scopes -r lumen \
+    --fields name,protocolMappers | grep -A3 '"auth_time"'
+  CID=$(docker exec lumen-keycloak /opt/keycloak/bin/kcadm.sh get clients -r lumen \
+    -q clientId=lumen-frontend --fields id --format csv --noquotes)
+  docker exec lumen-keycloak /opt/keycloak/bin/kcadm.sh get "clients/$CID/default-client-scopes" -r lumen \
+    --fields name   # muss "basic" enthalten
+  ```
+
+  Gegenprobe im Browser: nach dem Login den Access-Token (Devtools,
+  Session-Storage `oidc.user:*`) lokal dekodieren (`cut -d. -f2 | base64 -d`,
+  nicht auf Web-Dekodierern einfuegen) — `auth_time` muss drinstehen.
 - **Brute-Force:** `failureFactor=8` (vorher 3 — gezielte Aussperrung bekannter
   Konten war zu leicht), Wartezeit steigt weiter um 120 s bis max. 30 min.
 - **Password-Policy:** zusaetzlich `maxLength(128)`; `notEmail`/`notUsername`
@@ -363,8 +389,18 @@ Web-Origins und Attribute (Merge, nichts anderes wird geloescht).
   Admin sein OTP in der Account-Konsole, setzt erst der naechste Deploy die
   Pflicht wieder. Abschalten: `KC_ADMIN_REQUIRE_OTP=0` in `.env`. Vor dem
   ersten Deploy damit: Authenticator-App bereithalten.
-- **kcadm-Logout:** `deploy.sh` loescht am Ende (auch bei Abbruch) die
-  gespeicherte Master-Session `$HOME/.keycloak/kcadm.config` im Container.
+- **kcadm-Logout:** `deploy.sh` beendet am Ende (auch bei Abbruch) die
+  Master-Session serverseitig (OIDC-Logout mit dem gespeicherten
+  Refresh-Token, `kc_logout`) und loescht danach
+  `$HOME/.keycloak/kcadm.config` im Container. Meldet der Logout
+  `WARN: ... nicht serverseitig beendet`, laeuft die Session ueber die
+  Idle-Zeit des Master-Realms aus; sofort beenden: KC-Admin-Konsole (Tunnel,
+  siehe oben) -> Realm master -> Sessions -> Sign out.
+- **OTP-Pruefung fail-closed:** `kc_require_admin_otp` bricht den Deploy ab,
+  wenn Admin-Liste, User oder Credentials nicht lesbar sind oder das Setzen
+  von `CONFIGURE_TOTP` scheitert (die Pruefung laeuft komplett in Python, die
+  Shell sieht nur gepruefte User-IDs). Die Admin-Liste kommt aus
+  `roles/admin/users` (abgefragt mit `max=1000`, Keycloak-Default waere 100).
 - **Registrierung** bleibt offen (Produktentscheidung, siehe
   `docs/security/2026-11-28-security-audit.md`, Massnahme 14). Bremsen heute:
   `verifyEmail`, Brute-Force-Schutz, keine Offline-Tokens.
@@ -375,6 +411,58 @@ in ein echtes Keycloak 26.8.1 und prueft die kcadm-Funktionen, auf testbox).
 **lumen-web:** `nginxinc/nginx-unprivileged` (uid 101, Port **8080**, keine
 Capabilities). Caddy routet auf `lumen-web:8080`. `lumen-db`/`lumen-redis`
 laufen mit `cap_drop: ALL` + minimalem `cap_add` und `no-new-privileges`.
+
+**Client-IP (`set_real_ip_from`) einengen:** `frontend/nginx.conf` vertraut
+`X-Forwarded-For` aus allen privaten Netzen (172.16/12, 192.168/16, 10/8).
+Jeder andere Container im cluster-geteilten `caddy-proxy`-Netz kann damit
+eine Client-IP vorgeben (Rate-Limit-Schluessel, KC-Brute-Force-Zaehler).
+In Prod auf das Subnetz des `caddy-proxy`-Netzes (oder die feste IP des
+Caddy-Containers) einengen:
+
+```bash
+docker network inspect caddy-proxy --format '{{range .IPAM.Config}}{{.Subnet}}{{end}}'
+docker inspect caddy-proxy --format '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}'
+# in frontend/nginx.conf die drei set_real_ip_from-Zeilen durch genau eine
+# ersetzen, z. B. "set_real_ip_from 172.20.0.0/16;", committen, deployen.
+# Pruefen: Rate-Limit-Logs/KC-Events zeigen echte Client-IPs, nicht die
+# Caddy-IP; ein mitgeschicktes X-Forwarded-For: 6.6.6.6 taucht nicht auf.
+```
+
+Die feste Caddy-IP haelt nur, wenn sie im Netz reserviert ist
+(`ipv4_address` im Caddy-Compose) — sonst das Subnetz nehmen. Vor der
+Aenderung `frontend/scripts/nginx-smoke.sh` laufen lassen (auch Gate in
+`ci.sh`).
+
+**Header live pruefen (nach jedem Deploy, der Caddy oder nginx betrifft):**
+
+```bash
+curl -sSI https://lumen.mr-development.de/ | grep -iE \
+  'strict-transport-security|content-security-policy|x-content-type-options|referrer-policy|permissions-policy|x-frame-options|^server'
+# erwartet: HSTS (preload), CSP, nosniff, Referrer-Policy, Permissions-Policy;
+# Server ohne Versionsnummer
+curl -s -o /dev/null -w '%{http_code}\n' https://lumen.mr-development.de/docs   # 404
+curl -sSI https://lumen.mr-development.de/api/v1/health | grep -i '^server'      # ohne Version
+```
+
+Alternativ extern mit securityheaders.com / Mozilla Observatory (nur die
+oeffentliche URL, keine Tokens).
+
+**Garage-Bucket-Quota (Audit B-4, harte Obergrenze):** die App-Kontingente
+(10 GiB pro Nutzer) zaehlen nur bestaetigte Bilder; eine Bucket-Quota
+deckelt zusaetzlich alles, was am Kontingent vorbei in den Bucket kommt.
+Garage-Image hat keine Shell, der Binary-Pfad ist `/garage`:
+
+```bash
+docker exec lumen-garage /garage bucket info lumen-images        # aktuelle Groesse/Objekte
+docker exec lumen-garage /garage bucket set-quotas lumen-images \
+  --max-size 500GiB --max-objects 2000000                          # Werte an Platte anpassen
+docker exec lumen-garage /garage bucket info lumen-images        # Quota pruefen
+# aufheben: --max-size none --max-objects none
+```
+
+Groesse so waehlen, dass Platte (`df -h` auf dem Volume) plus Backups
+darunter bleiben; bei Erreichen lehnt Garage weitere Uploads ab (Nutzer
+sehen einen Upload-Fehler) — dann Platte/Quota erhoehen.
 
 **read_only-Rootfs (2026-11-28):** alle Container ausser `lumen-keycloak`
 laufen mit `read_only: true`; beschreibbar sind nur die Volumes und kleine
@@ -421,6 +509,21 @@ und laesst den Janitor einmal sofort laufen (Probelauf, prueft auch die
 DB-Rechte von `lumen_app`). Fehlt ein Backup-Eintrag (`deployment/backup.sh`)
 in der Crontab, legt er ebenfalls einen an (taeglich 02:45, Marker
 `# lumen:backup`); ein bestehender, unmarkierter Eintrag bleibt.
+Eintraege in System-Crontabs (lesbare Dateien in `/etc/cron.d/`,
+`/etc/crontab`) zaehlen mit: steht Janitor oder Backup dort, legt `deploy.sh`
+keinen zweiten Eintrag in der User-Crontab an. **Die root-Crontab
+(`sudo crontab -l -u root`) kann der Deploy-User nicht lesen** — einmalig
+von Hand pruefen und doppelte Lumen-Eintraege dort entfernen. Scheitert
+`crontab -l` mit etwas anderem als „no crontab for <user>" (Rechte, Spool
+kaputt), bricht `deploy.sh` mit `FEHLER` ab, statt die Crontab zu
+ueberschreiben.
+
+Parallel-Laeufe verhindert ein Lock (`flock -n` auf
+`deployment/.state/janitor.lock`): laeuft noch ein Janitor, wird der neue
+Lauf mit `WARN: Janitor laeuft noch` uebersprungen (Exit 0). `docker exec`
+laeuft unter `timeout 270` (unter dem 5-min-Intervall,
+`JANITOR_TIMEOUT` ueberschreibt); ein Abbruch ergibt `rc=124` und alarmiert
+wie jeder Fehler.
 
 `deployment/janitor.sh` schreibt pro Lauf eine Zeile
 `<ISO-Zeit> rc=<exit> <JSON-Statistik>` und alarmiert (siehe „Alarm"):
@@ -435,6 +538,12 @@ docker exec lumen-db psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
 # Ursache beheben (meist Secret von lumen-admin rotiert -> deploy.sh), KC-User
 # per kcadm loeschen, Zeile entfernen.
 ```
+
+Der `keycloakGivenUp`-Alarm geht NUR ueber `ALERT_CMD` raus — ohne
+`ALERT_CMD` steht er nur in `janitor.log`, und ein DSGVO-Loeschauftrag
+bleibt unbemerkt in Keycloak liegen. Deshalb `ALERT_CMD` setzen (siehe
+„Alarm") und nach dem Einrichten einmal pruefen:
+`grep -c 'keycloakGivenUp=' /opt/lumen/janitor.log` bzw. Testalarm.
 
 Pruefen: `crontab -l | grep lumen:`, `tail /opt/lumen/janitor.log`. Das Log
 waechst um ~100 KB/Woche; bei Bedarf per logrotate kuerzen. Der
