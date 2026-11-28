@@ -175,8 +175,12 @@ export default function Datenschutz() {
         anonymen Reichweitenmessung. Das Mess-Script wird von Lumen selbst
         ausgeliefert; dein Browser sendet nur die Besuchsmeldung an die
         Matomo-Instanz. Gemessen werden nur die öffentlichen Seiten
-        (Startseite, Marketplace, Impressum, Datenschutz usw.) — in
-        Bibliothek, Editor, Account und Admin wird Matomo nicht geladen.
+        (Startseite, Marketplace, Impressum, Datenschutz usw.): dort zählt
+        Matomo Seitenaufrufe sowie Klicks auf externe Links und Downloads. In
+        Bibliothek, Editor, Account und Admin werden weder Seitenaufrufe noch
+        Link-Klicks erfasst — rufst du diese Bereiche direkt auf, wird Matomo
+        gar nicht erst geladen; kommst du von einer öffentlichen Seite, bleibt
+        das bereits geladene Mess-Script dort stumm und sendet nichts.
         Matomo läuft{" "}
         <span className="text-stone-200">cookieless</span> (es werden keine
         Cookies gesetzt) und ist so konfiguriert, dass es den{" "}

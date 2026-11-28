@@ -10,6 +10,8 @@
 #   - Server-Header/Fehlerseite ohne Versionsnummer
 #   - X-Forwarded-For: Upstream sieht genau EINE Client-IP
 #   - Pre-Signed-Signaturen (Query) landen nicht im Access-Log
+#   - ... und auch nicht im Error-Log (/lumen-images: error_log crit,
+#     statisch in der Konfig und zur Laufzeit per 403/413 geprueft)
 #   - S3-Pfad nur GET/POST
 # Braucht Docker. Aufruf aus beliebigem Verzeichnis:
 #   frontend/scripts/nginx-smoke.sh
@@ -54,6 +56,24 @@ starts() { [[ "$1" == "$2"* ]]; }
 has() { grep -q -- "$2" <<<"$1"; }
 lacks() { ! grep -q -- "$2" <<<"$1"; }
 
+# Statische Konfig-Pruefung: jeder /lumen-images-Block setzt error_log auf
+# crit. Fehlermeldungen (403 limit_except, 502 Upstream) zitieren sonst die
+# komplette Request-Zeile samt Pre-Signed-Signatur im Error-Log.
+lumen_images_blocks() {
+  awk '
+    /^[[:space:]]*location[^{]*\/lumen-images/ { inblk = 1; depth = 0; n++; ok[n] = 0 }
+    inblk {
+      if ($0 ~ /^[[:space:]]*error_log[[:space:]].*[[:space:]]crit;/) ok[n] = 1
+      depth += gsub(/[{]/, "{"); depth -= gsub(/[}]/, "}")
+      if (depth == 0 && $0 ~ /}/) inblk = 0
+    }
+    END { bad = 0; for (i = 1; i <= n; i++) if (!ok[i]) bad++; print n " " bad }
+  ' "$frontend/nginx.conf"
+}
+read -r blocks bad <<<"$(lumen_images_blocks)"
+check "nginx.conf: $blocks /lumen-images-Bloecke gefunden" eq "$blocks" "2"
+check "nginx.conf: jeder /lumen-images-Block hat error_log crit ($bad ohne)" eq "$bad" "0"
+
 echo "==> nginx -t ($image)"
 docker run --rm -v "$frontend/nginx.conf:/etc/nginx/conf.d/default.conf:ro" "$image" nginx -t
 
@@ -80,8 +100,11 @@ check "/lumen-images -> Garage (body: $body)" starts "$body" "upstream=3900"
 body="$(curl -s "$base/lumen-images/u/x.jpg?X-Amz-Signature=GEHEIMSIGNATUR")"
 check "/lumen-images/... -> Garage (body: $body)" starts "$body" "upstream=3900"
 
-code="$(curl -s -o /dev/null -w '%{http_code}' -X PUT "$base/lumen-images/u/x.jpg")"
+code="$(curl -s -o /dev/null -w '%{http_code}' -X PUT "$base/lumen-images/u/x.jpg?X-Amz-Signature=GEHEIMPUT")"
 check "PUT /lumen-images/... -> 403 (code: $code)" eq "$code" "403"
+
+code="$(curl -s -o /dev/null -w '%{http_code}' -X PUT "$base/lumen-images?X-Amz-Signature=GEHEIMPUTBUCKET")"
+check "PUT /lumen-images -> 403 (code: $code)" eq "$code" "403"
 
 loc="$(curl -s -o /dev/null -w '%header{location}' "$base/api")"
 check "/api -> relativer Redirect auf /api/ (Location: $loc)" eq "$loc" "/api/"
@@ -98,10 +121,24 @@ check "API sieht genau eine Client-IP (body: $body)" eq "$body" "upstream=4100 x
 body="$(curl -s -H 'X-Forwarded-For: 6.6.6.6, 198.51.100.9' "$base/auth/realms/lumen")"
 check "Keycloak sieht genau eine Client-IP (body: $body)" eq "$body" "upstream=8080 xff=198.51.100.9"
 
+# Zu grosser Body -> 413; nginx schreibt "client intended to send too large
+# body ... request: ..." auf Level error ins Error-Log. Unter /lumen-images
+# darf die Signatur dort nicht auftauchen; /api/ dient als Gegenprobe, dass
+# das Error-Log solche Zeilen ueberhaupt schreibt (sonst waere die Pruefung
+# wertlos).
+too_big() { curl -s -o /dev/null -w '%{http_code}' -X POST -H "Content-Length: $2" --data-binary '' "$1"; }
+code="$(too_big "$base/lumen-images/u/x.jpg?X-Amz-Signature=GEHEIMGROSS" 300000000)"
+check "/lumen-images mit zu grossem Body -> 413 (code: $code)" eq "$code" "413"
+code="$(too_big "$base/api/v1/ping?gegenprobe=APIKONTROLLE" 3000000)"
+check "/api mit zu grossem Body -> 413 (code: $code)" eq "$code" "413"
+
 sleep 0.3
 logs="$(docker logs "$id-web" 2>&1)"
 check "Access-Log ohne Query-Signatur" lacks "$logs" GEHEIMSIGNATUR
 check "Access-Log enthaelt den Pfad" has "$logs" "/lumen-images/u/x.jpg"
+check "Error-Log ohne Signatur aus 403 (limit_except)" lacks "$logs" GEHEIMPUT
+check "Error-Log ohne Signatur aus 413 (Body-Limit)" lacks "$logs" GEHEIMGROSS
+check "Gegenprobe: Error-Log protokolliert 413 unter /api" has "$logs" APIKONTROLLE
 
 if [ "$fail" -ne 0 ]; then
   echo "--- nginx-Log ---"; echo "$logs" | tail -n 30
