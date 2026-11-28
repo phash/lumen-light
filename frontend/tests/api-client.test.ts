@@ -355,3 +355,56 @@ describe("H2b Bewertung und Filter", () => {
     });
   });
 });
+
+describe("Audit 2026-11-28: Admin-Pagination und Re-Auth-Code", () => {
+  function pagedFetch(body: unknown, total: string | null) {
+    const calls: string[] = [];
+    const fetchImpl: typeof fetch = (input) => {
+      calls.push(urlString(input));
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (total !== null) headers["X-Total-Count"] = total;
+      return Promise.resolve(new Response(JSON.stringify(body), { status: 200, headers }));
+    };
+    return { fetchImpl, calls };
+  }
+
+  function client(fetchImpl: typeof fetch) {
+    return createApiClient({ baseUrl: "http://api.test", getUser: () => null, fetch: fetchImpl });
+  }
+
+  it("adminListUsers schickt limit/offset und liest X-Total-Count", async () => {
+    const { fetchImpl, calls } = pagedFetch([{ id: "u-1" }], "250");
+    const page = await client(fetchImpl).adminListUsers({ limit: 100, offset: 200 });
+    expect(calls[0]).toBe("http://api.test/admin/users?limit=100&offset=200");
+    expect(page.total).toBe(250);
+    expect(page.items).toHaveLength(1);
+  });
+
+  it("adminListFeedback kombiniert Statusfilter und Seite", async () => {
+    const { fetchImpl, calls } = pagedFetch([], "0");
+    const page = await client(fetchImpl).adminListFeedback("new", { limit: 50, offset: 50 });
+    expect(calls[0]).toBe(
+      "http://api.test/admin/feedback?status_filter=new&limit=50&offset=50",
+    );
+    expect(page).toEqual({ items: [], total: 0 });
+  });
+
+  it("fehlender X-Total-Count faellt auf offset plus Seitenlaenge zurueck", async () => {
+    const { fetchImpl } = pagedFetch([{ id: "a" }, { id: "b" }], null);
+    const page = await client(fetchImpl).adminListUsers({ offset: 10 });
+    expect(page.total).toBe(12);
+  });
+
+  it("deleteMe reicht code reauth_required als ApiError.code durch", async () => {
+    const { fetchImpl } = makeFetchMock(401, {
+      detail: "Bitte melde dich erneut an, um dein Konto zu löschen.",
+      code: "reauth_required",
+    });
+    const err = await client(fetchImpl)
+      .deleteMe()
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    expect((err as ApiError).status).toBe(401);
+    expect((err as ApiError).code).toBe("reauth_required");
+  });
+});

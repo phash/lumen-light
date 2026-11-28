@@ -387,10 +387,14 @@ export interface ApiClient {
   submitFeedback(payload: FeedbackPayload): Promise<{ id: string | null }>;
 
   // Admin
-  adminListUsers(): Promise<AdminUser[]>;
+  /** Eine Seite der Nutzerliste; `total` aus X-Total-Count. */
+  adminListUsers(page?: PageQuery): Promise<Paged<AdminUser>>;
   adminPatchUser(id: string, isDisabled: boolean): Promise<AdminUser>;
   adminStats(): Promise<AdminStats>;
-  adminListFeedback(status?: AdminFeedbackStatus): Promise<AdminFeedback[]>;
+  adminListFeedback(
+    status?: AdminFeedbackStatus,
+    page?: PageQuery,
+  ): Promise<Paged<AdminFeedback>>;
   adminPatchFeedback(id: string, payload: AdminFeedbackPatch): Promise<AdminFeedback>;
   adminListReportedPresets(): Promise<AdminReportedPreset[]>;
   adminClearPresetReports(id: string): Promise<Preset>;
@@ -406,6 +410,18 @@ export interface FeedbackPayload {
   /** Honeypot — UI laesst leer, Bots fuellen. Wird vom Backend silent
    *  verworfen, falls nicht-leer. */
   website?: string;
+}
+
+/** Seitenauswahl fuer paginierte Listen (Backend: limit/offset). */
+export interface PageQuery {
+  limit?: number;
+  offset?: number;
+}
+
+/** Eine Seite plus Gesamtzahl (Header X-Total-Count). */
+export interface Paged<T> {
+  items: T[];
+  total: number;
 }
 
 export interface AdminUser {
@@ -481,6 +497,31 @@ export function createApiClient(options: ApiClientOptions): ApiClient {
   const base = options.baseUrl.replace(/\/$/, "");
 
   async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+    const res = await send(path, init);
+    if (res.status === 204) {
+      return undefined as T;
+    }
+    return (await res.json()) as T;
+  }
+
+  /** GET einer paginierten Liste: Seite + Gesamtzahl aus X-Total-Count.
+   *  Fehlt der Header, ist die Seite die letzte (offset + Laenge). */
+  async function requestPage<T>(
+    path: string,
+    params: URLSearchParams,
+    page: PageQuery,
+  ): Promise<Paged<T>> {
+    if (page.limit !== undefined) params.set("limit", String(page.limit));
+    if (page.offset !== undefined) params.set("offset", String(page.offset));
+    const qs = params.toString();
+    const res = await send(`${path}${qs ? `?${qs}` : ""}`);
+    const items = (await res.json()) as T[];
+    const header = Number.parseInt(res.headers.get("X-Total-Count") ?? "", 10);
+    const total = Number.isFinite(header) ? header : (page.offset ?? 0) + items.length;
+    return { items, total };
+  }
+
+  async function send(path: string, init: RequestInit = {}): Promise<Response> {
     const headers = new Headers(init.headers);
     const user = options.getUser();
     if (user?.access_token) {
@@ -514,10 +555,7 @@ export function createApiClient(options: ApiClientOptions): ApiClient {
         typeof body.code === "string" ? body.code : undefined,
       );
     }
-    if (res.status === 204) {
-      return undefined as T;
-    }
-    return (await res.json()) as T;
+    return res;
   }
 
   return {
@@ -642,16 +680,18 @@ export function createApiClient(options: ApiClientOptions): ApiClient {
         body: JSON.stringify(payload),
       }),
 
-    adminListUsers: () => request<AdminUser[]>("/admin/users"),
+    adminListUsers: (page = {}) =>
+      requestPage<AdminUser>("/admin/users", new URLSearchParams(), page),
     adminPatchUser: (id, isDisabled) =>
       request<AdminUser>(`/admin/users/${encodeURIComponent(id)}`, {
         method: "PATCH",
         body: JSON.stringify({ isDisabled }),
       }),
     adminStats: () => request<AdminStats>("/admin/stats"),
-    adminListFeedback: (status) => {
-      const qs = status ? `?status_filter=${status}` : "";
-      return request<AdminFeedback[]>(`/admin/feedback${qs}`);
+    adminListFeedback: (status, page = {}) => {
+      const p = new URLSearchParams();
+      if (status) p.set("status_filter", status);
+      return requestPage<AdminFeedback>("/admin/feedback", p, page);
     },
     adminPatchFeedback: (id, payload) =>
       request<AdminFeedback>(`/admin/feedback/${encodeURIComponent(id)}`, {

@@ -24,6 +24,9 @@ import type {
 
 type Tab = "users" | "feedback" | "reports";
 
+/** Seitengroesse der Admin-Listen (Backend-Default, max 500). */
+export const ADMIN_PAGE_SIZE = 100;
+
 const TABS: ReadonlyArray<{ id: Tab; label: string }> = [
   { id: "users", label: "Nutzer" },
   { id: "feedback", label: "Feedback" },
@@ -179,23 +182,41 @@ function UsersTab({ onChange }: { onChange: () => void }) {
   const api = useApi();
   const requestFocus = useFocusRequest();
   const [users, setUsers] = useState<AdminUser[]>([]);
+  const [total, setTotal] = useState(0);
   const [loaded, setLoaded] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
   // Sperren ist zweistufig (Fehlklick-Schutz), Entsperren einstufig.
   const [confirmId, setConfirmId] = useState<string | null>(null);
 
-  const load = useCallback(() => {
-    api
-      .adminListUsers()
-      .then(setUsers)
-      .catch((e: unknown) =>
-        setErr(e instanceof Error ? e.message : "Laden fehlgeschlagen"),
-      )
-      .finally(() => setLoaded(true));
-  }, [api]);
+  // offset 0 ersetzt die Liste, sonst wird die naechste Seite angehaengt.
+  const loadPage = useCallback(
+    (offset: number) => {
+      api
+        .adminListUsers({ limit: ADMIN_PAGE_SIZE, offset })
+        .then((page) => {
+          setUsers((prev) => (offset === 0 ? page.items : [...prev, ...page.items]));
+          setTotal(page.total);
+        })
+        .catch((e: unknown) =>
+          setErr(e instanceof Error ? e.message : "Laden fehlgeschlagen"),
+        )
+        .finally(() => {
+          setLoaded(true);
+          setLoadingMore(false);
+        });
+    },
+    [api],
+  );
 
-  useEffect(load, [load]);
+  useEffect(() => loadPage(0), [loadPage]);
+
+  const onLoadMore = () => {
+    setLoadingMore(true);
+    setErr(null);
+    loadPage(users.length);
+  };
 
   const onToggle = async (u: AdminUser) => {
     if (busy === u.id) return;
@@ -355,6 +376,51 @@ function UsersTab({ onChange }: { onChange: () => void }) {
           </tbody>
         </table>
       </div>
+      {loaded && users.length > 0 && (
+        <LoadMore
+          testIdPrefix="admin-users"
+          shown={users.length}
+          total={total}
+          loading={loadingMore}
+          onLoadMore={onLoadMore}
+        />
+      )}
+    </div>
+  );
+}
+
+/** Zaehler „x von y" plus „Weitere laden", solange Eintraege fehlen. */
+function LoadMore({
+  testIdPrefix,
+  shown,
+  total,
+  loading,
+  onLoadMore,
+}: {
+  testIdPrefix: string;
+  shown: number;
+  total: number;
+  loading: boolean;
+  onLoadMore: () => void;
+}) {
+  return (
+    <div className="mt-3 flex items-center gap-3 text-xs text-stone-400">
+      <span data-testid={`${testIdPrefix}-count`} aria-live="polite">
+        {shown} von {total}
+      </span>
+      {shown < total && (
+        <button
+          type="button"
+          onClick={() => {
+            if (!loading) onLoadMore();
+          }}
+          aria-disabled={loading}
+          data-testid={`${testIdPrefix}-more`}
+          className="px-2 py-1 uppercase tracking-[0.2em] border border-stone-700 text-stone-300 hover:border-amber-300/50 aria-disabled:opacity-50"
+        >
+          {loading ? "Lädt …" : "Weitere laden"}
+        </button>
+      )}
     </div>
   );
 }
@@ -362,23 +428,41 @@ function UsersTab({ onChange }: { onChange: () => void }) {
 function FeedbackTab({ onChange }: { onChange: () => void }) {
   const api = useApi();
   const [items, setItems] = useState<AdminFeedback[]>([]);
+  const [total, setTotal] = useState(0);
   const [loaded, setLoaded] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [filter, setFilter] = useState<AdminFeedbackStatus | "">("");
   const [busy, setBusy] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [editingNotes, setEditingNotes] = useState<Record<string, string>>({});
 
-  const load = useCallback(() => {
-    api
-      .adminListFeedback(filter || undefined)
-      .then(setItems)
-      .catch((e: unknown) =>
-        setErr(e instanceof Error ? e.message : "Laden fehlgeschlagen"),
-      )
-      .finally(() => setLoaded(true));
-  }, [api, filter]);
+  // offset 0 ersetzt die Liste (auch beim Filterwechsel), sonst anhaengen.
+  const loadPage = useCallback(
+    (offset: number) => {
+      api
+        .adminListFeedback(filter || undefined, { limit: ADMIN_PAGE_SIZE, offset })
+        .then((page) => {
+          setItems((prev) => (offset === 0 ? page.items : [...prev, ...page.items]));
+          setTotal(page.total);
+        })
+        .catch((e: unknown) =>
+          setErr(e instanceof Error ? e.message : "Laden fehlgeschlagen"),
+        )
+        .finally(() => {
+          setLoaded(true);
+          setLoadingMore(false);
+        });
+    },
+    [api, filter],
+  );
 
-  useEffect(load, [load]);
+  useEffect(() => loadPage(0), [loadPage]);
+
+  const onLoadMore = () => {
+    setLoadingMore(true);
+    setErr(null);
+    loadPage(items.length);
+  };
 
   const setStatus = async (id: string, status: AdminFeedbackStatus) => {
     setBusy(id);
@@ -572,6 +656,15 @@ function FeedbackTab({ onChange }: { onChange: () => void }) {
             );
           })}
         </ul>
+      )}
+      {loaded && items.length > 0 && (
+        <LoadMore
+          testIdPrefix="admin-feedback"
+          shown={items.length}
+          total={total}
+          loading={loadingMore}
+          onLoadMore={onLoadMore}
+        />
       )}
     </div>
   );
