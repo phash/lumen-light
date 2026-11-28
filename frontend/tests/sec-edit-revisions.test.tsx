@@ -99,6 +99,53 @@ describe("ApiClient Edit-Revision", () => {
     expect(seededCalls[2]?.url).toBe("http://x/images/img-1/edit?revision=5");
   });
 
+  it("laufender PUT scheitert: Flush mit 409 wird einmal mit bestaetigter Revision wiederholt", async () => {
+    const { client, calls } = queuedFetch([
+      [200, { ...editState(0), revision: 4 }],
+      [500, { detail: "kaputt" }],
+      [409, { detail: "geändert" }],
+      [200, { revision: 5 }],
+    ]);
+    await client.getImageEdit("img-1");
+    const first = client.putImageEdit("img-1", editState(0.1));
+    const flush = client.putImageEdit("img-1", editState(0.2), { keepalive: true });
+    await expect(first).rejects.toMatchObject({ status: 500 });
+    await expect(flush).resolves.toBeUndefined();
+    expect(calls.map((c) => c.url)).toEqual([
+      "http://x/images/img-1/edit",
+      "http://x/images/img-1/edit?revision=4",
+      "http://x/images/img-1/edit?revision=5",
+      "http://x/images/img-1/edit?revision=4",
+    ]);
+    expect(calls[3]?.init.keepalive).toBe(true);
+    expect(calls[3]?.init.body).toBe(JSON.stringify(editState(0.2)));
+    // Naechster Save baut auf der neuen Revision auf.
+    await expect(client.putImageEdit("img-1", editState(0.3))).rejects.toBeInstanceOf(ApiError);
+    expect(calls[4]?.url).toBe("http://x/images/img-1/edit?revision=5");
+  });
+
+  it("laufender PUT klappt: 409 des Flush ist ein echter Konflikt, keine Wiederholung", async () => {
+    const { client, calls } = queuedFetch([
+      [200, { ...editState(0), revision: 4 }],
+      [200, { revision: 5 }],
+      [409, { detail: "geändert" }],
+    ]);
+    await client.getImageEdit("img-1");
+    const first = client.putImageEdit("img-1", editState(0.1));
+    const flush = client.putImageEdit("img-1", editState(0.2), { keepalive: true });
+    await first;
+    await expect(flush).rejects.toMatchObject({ status: 409 });
+    expect(calls).toHaveLength(3);
+  });
+
+  it("409 ohne laufenden PUT wird nicht wiederholt", async () => {
+    const { client, calls } = queuedFetch([[409, { detail: "geändert" }]]);
+    await expect(client.putImageEdit("img-1", editState(0.1))).rejects.toMatchObject({
+      status: 409,
+    });
+    expect(calls).toHaveLength(1);
+  });
+
   it("409 kommt als ApiError mit Status 409 an", async () => {
     const { client } = queuedFetch([[409, { detail: "geändert" }]]);
     await expect(client.putImageEdit("img-1", editState(0.1))).rejects.toMatchObject({
