@@ -73,4 +73,35 @@ else echo "ok   fehlender Container -> Exit != 0"; fi
 eq "fehlender Container innerhalb der Drossel -> kein neuer Alarm" "$(alerts)" 4
 eq "Log-Zeile hat Zeitstempel und rc" "$(tail -1 "$T/janitor.log" | grep -cE '^[0-9]{4}-[0-9]{2}-[0-9]{2}T.* rc=1 ')" 1
 
+# --- Lock: laeuft schon ein Janitor (Lock gehalten), wird uebersprungen ---
+# Zustandsverzeichnis wie in Prod: $REPO_DIR/deployment/.state
+LOCK="$T/repo/deployment/.state/janitor.lock"
+mkdir -p "$(dirname "$LOCK")"
+: > "$T/docker.argv"
+exec 9>"$LOCK"
+flock -n 9
+if run "$OK_JSON" 0; then echo "ok   Lock gehalten -> Exit 0 (uebersprungen)"; else echo "FAIL Lock gehalten -> Exit != 0"; FAIL=1; fi
+eq "Lock gehalten: docker nicht aufgerufen" "$(grep -c . "$T/docker.argv" || true)" 0
+eq "Lock gehalten: Warnung im Log" "$(tail -1 "$T/janitor.log" | grep -c 'WARN: Janitor laeuft noch')" 1
+exec 9>&-
+run "$OK_JSON" 0 || true
+eq "Lock frei: docker aufgerufen" "$(grep -c . "$T/docker.argv" || true)" 1
+
+# --- Timeout: haengendes docker exec wird abgebrochen und zaehlt als Fehler ---
+cat > "$T/bin/docker" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$T/docker.argv"
+sleep 20
+EOF
+chmod +x "$T/bin/docker"
+rm -f "$T/repo/deployment/.state/alert-janitor-failed"
+START=$(date +%s)
+if JANITOR_TIMEOUT=1 run "" 0; then echo "FAIL Timeout haette Exit != 0 liefern muessen"; FAIL=1
+else echo "ok   Timeout -> Exit != 0"; fi
+DUR=$(( $(date +%s) - START ))
+if [ "$DUR" -lt 10 ]; then echo "ok   Timeout bricht ab (${DUR}s)"; else echo "FAIL Timeout greift nicht (${DUR}s)"; FAIL=1; fi
+eq "Timeout -> Alarm" "$(alerts)" 5
+eq "Timeout: Log rc=124" "$(tail -1 "$T/janitor.log" | grep -c ' rc=124 ')" 1
+eq "Standard-Timeout 270 s im Skript" "$(grep -c 'JANITOR_TIMEOUT:-270' "$ROOT/deployment/janitor.sh")" 1
+
 [ "$FAIL" = 0 ] && echo "ALLE TESTS OK" || { echo "TESTS FEHLGESCHLAGEN"; exit 1; }

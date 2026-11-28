@@ -24,6 +24,7 @@ docker run -d --name "$KC" -e KC_BOOTSTRAP_ADMIN_USERNAME=admin -e KC_BOOTSTRAP_
   "$IMAGE" start-dev --import-realm >/dev/null
 
 KCADM=(docker exec -i "$KC" /opt/keycloak/bin/kcadm.sh)
+# shellcheck disable=SC2034 # von lib/ops.sh (kc_logout) genutzt
 KC_CONTAINER="$KC"
 login() {
   docker exec -e KC_CLI_PASSWORD=admin "$KC" /opt/keycloak/bin/kcadm.sh config credentials \
@@ -68,13 +69,17 @@ eq "ROPC mit admin-cli -> unauthorized_client" "$CODE" '"error":"unauthorized_cl
   -s enabled=true -s 'requiredActions=["VERIFY_EMAIL"]' </dev/null >/dev/null 2>&1
 "${KCADM[@]}" create users -r lumen -s username=nutzer@test.invalid -s email=nutzer@test.invalid \
   -s enabled=true </dev/null >/dev/null 2>&1
+"${KCADM[@]}" create users -r lumen -s username=chef2@test.invalid -s email=chef2@test.invalid \
+  -s enabled=true </dev/null >/dev/null 2>&1
 "${KCADM[@]}" add-roles -r lumen --uusername chef@test.invalid --rolename admin </dev/null
+"${KCADM[@]}" add-roles -r lumen --uusername chef2@test.invalid --rolename admin </dev/null
 kc_require_admin_otp lumen >/dev/null
 kc_require_admin_otp lumen >/dev/null
 ra() { "${KCADM[@]}" get users -r lumen -q "username=$1" --fields requiredActions </dev/null \
   | python3 -c 'import json,sys;print(",".join(sorted(json.load(sys.stdin)[0].get("requiredActions",[]))))'; }
 eq "Admin bekommt CONFIGURE_TOTP (bestehende Actions bleiben, keine Dublette)" "$(ra chef@test.invalid)" "CONFIGURE_TOTP,VERIFY_EMAIL"
 eq "Normaler Nutzer bleibt ohne OTP-Pflicht" "$(ra nutzer@test.invalid)" ""
+eq "Admin ohne Required Actions bekommt genau CONFIGURE_TOTP" "$(ra chef2@test.invalid)" "CONFIGURE_TOTP"
 # Browser-Flow verlangt OTP, sobald konfiguriert: Default-Flow (KC 26.8)
 # "Browser - Conditional 2FA" mit "user configured"; OTP ist dort die einzige
 # aktive Alternative (WebAuthn/Recovery-Codes DISABLED) und damit Pflicht.
@@ -88,8 +93,25 @@ print(cond and otp)')"
 eq "Browser-Flow hat Conditional OTP" "$HAS_OTP" True
 [ "$HAS_OTP" = True ] || printf '%s' "$FLOW" | python3 -c 'import json,sys;[print("     ", x.get("level"), x.get("providerId") or x.get("displayName"), x.get("requirement")) for x in json.load(sys.stdin)]'
 
-# --- kcadm-Logout: danach keine gespeicherte Master-Session mehr ---
-kc_logout >/dev/null
+# --- kcadm-Logout: Master-Session serverseitig beendet + Datei weg ---
+RT="$(docker exec "$KC" sh -c 'cat "$HOME/.keycloak/kcadm.config"' | python3 -c '
+import json, sys
+c = json.load(sys.stdin)
+print(next(iter(next(iter(c["endpoints"].values())).values()))["refreshToken"])')"
+# Refresh-Grant (admin-cli, public) mit dem gespeicherten Token; Body per stdin.
+refresh_error() {
+  printf 'grant_type=refresh_token&client_id=admin-cli&refresh_token=%s' "$1" \
+    | docker exec -i "$KC" bash -c 'body="$(cat)"; exec 3<>/dev/tcp/127.0.0.1/8080
+  printf "POST /auth/realms/master/protocol/openid-connect/token HTTP/1.1\r\nHost: localhost:8080\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: ${#body}\r\nConnection: close\r\n\r\n%s" "$body" >&3; cat <&3' \
+    | tee -a "$KC_HTTP_LOG" | grep -o '"error":"[a-z_]*"\|"access_token"' | head -1
+}
+KC_HTTP_LOG="$(mktemp)"
+eq "vor Logout: Refresh-Token gueltig" "$(refresh_error "$RT")" '"access_token"'
+LOGOUT_OUT="$(kc_logout)"
+eq "kc_logout meldet serverseitigen Logout" "$(printf '%s\n' "$LOGOUT_OUT" | grep -c 'serverseitig beendet')" 1
+eq "nach Logout: Refresh-Token ungueltig" "$(refresh_error "$RT")" '"error":"invalid_grant"'
+[ "$FAIL" = 0 ] || grep -o '"error_description":"[^"]*"' "$KC_HTTP_LOG" | sed 's/^/     /'
+rm -f "$KC_HTTP_LOG"
 if "${KCADM[@]}" get realms/lumen </dev/null >/dev/null 2>&1; then echo "FAIL kcadm nach Logout noch angemeldet"; FAIL=1
 else echo "ok   kcadm nach Logout abgemeldet"; fi
 

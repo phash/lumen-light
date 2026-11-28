@@ -8,7 +8,11 @@
 # Ausgabe: eine Zeile pro Lauf "<ISO-Zeit> rc=<exit> <JSON-Statistik>".
 # Alarm (ALERT_CMD aus deployment/.env, siehe lib/ops.sh):
 #   - Exit != 0 (Schritt fehlgeschlagen, Container weg): hoechstens 1x pro
-#     Stunde; ein erfolgreicher Lauf setzt die Drossel zurueck.
+#     Stunde; ein erfolgreicher Lauf setzt die Drossel zurueck. Haengt
+#     docker exec laenger als JANITOR_TIMEOUT (270 s), bricht timeout ab
+#     (rc=124) — zaehlt als Fehler.
+#   - Laeuft noch ein Janitor (flock auf deployment/.state/janitor.lock),
+#     wird der Lauf mit WARN uebersprungen (Exit 0).
 #   - keycloakGivenUp > 0 (KC-Loeschung endgueltig aufgegeben -> Handarbeit):
 #     einmal pro neuem Wert, sonst einmal am Tag.
 # Exit-Code = Exit-Code des Janitors.
@@ -26,9 +30,25 @@ if [ -f deployment/.env ]; then
     || echo "WARN: deployment/.env nicht lesbar — Alarm ohne ALERT_CMD"
 fi
 
+# Nie zwei Laeufe gleichzeitig (Cron alle 5 min, Probelauf in deploy.sh):
+# Lock im Zustandsverzeichnis; ist er gehalten, wird der Lauf uebersprungen.
+STATE_DIR="$(lumen_state_dir)"
+mkdir -p "$STATE_DIR" && chmod 700 "$STATE_DIR"
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"$STATE_DIR/janitor.lock" || { echo "FEHLER: Lock-Datei $STATE_DIR/janitor.lock nicht anlegbar"; exit 1; }
+  if ! flock -n 9; then
+    echo "$(date -Iseconds) WARN: Janitor laeuft noch (Lock $STATE_DIR/janitor.lock gehalten) — Lauf uebersprungen"
+    exit 0
+  fi
+else
+  echo "WARN: flock fehlt (Paket util-linux) — Janitor laeuft ohne Lock" >&2
+fi
+
 OUT_FILE="$(mktemp)"; ERR_FILE="$(mktemp)"
 trap 'rm -f "$OUT_FILE" "$ERR_FILE"' EXIT
-docker exec lumen-api python -m scripts.janitor >"$OUT_FILE" 2>"$ERR_FILE"
+# Timeout unter dem Cron-Intervall (5 min); Abbruch = rc 124 (bzw. 137 nach
+# KILL) und damit Alarm wie jeder andere Fehler.
+timeout -k 20 "${JANITOR_TIMEOUT:-270}" docker exec lumen-api python -m scripts.janitor >"$OUT_FILE" 2>"$ERR_FILE" 9>&-
 RC=$?
 OUT="$(tr '\n' ' ' < "$OUT_FILE")"
 ERR="$(tail -c 2000 "$ERR_FILE" | tr '\n' ' ')"

@@ -435,7 +435,7 @@ kc_assert_no_ropc lumen || exit 1
 # Realm-Rolle admin: OTP-Einrichtung beim naechsten Login erzwingen (danach
 # verlangt der Default-Browser-Flow das OTP). KC_ADMIN_REQUIRE_OTP=0 schaltet ab.
 if [ "${KC_ADMIN_REQUIRE_OTP:-1}" = 1 ]; then
-  kc_require_admin_otp lumen
+  kc_require_admin_otp lumen || { echo "FEHLER: OTP-Pflicht fuer Admins nicht durchsetzbar"; exit 1; }
 else
   echo "   WARN: KC_ADMIN_REQUIRE_OTP=0 — Admins ohne OTP-Pflicht"
 fi
@@ -455,11 +455,19 @@ KC_LOGGED_IN=0
 echo "==> [6d/8] Betrieb: Cron-Jobs (Janitor, Backup) sicherstellen"
 # Janitor alle 5 min (Audit B-5): Upload-Cleanup, Purge-/KC-Loesch-Retry,
 # Aufbewahrungsfristen. Eintrag mit Marker, idempotent; Alarm per ALERT_CMD
-# macht deployment/janitor.sh selbst.
-cron_ensure "# lumen:janitor" \
-  "*/5 * * * * cd ${REPO_DIR} && bash deployment/janitor.sh >> ${REPO_DIR}/janitor.log 2>&1 # lumen:janitor" \
-  || { alert "Deploy: Janitor-Cron nicht einrichtbar"; exit 1; }
-# Backup: bestehende (auch unmarkierte) Eintraege bleiben, sonst taeglich 02:45.
+# macht deployment/janitor.sh selbst. Steht der Janitor schon in einer
+# System-Crontab (/etc/cron.d, /etc/crontab), keinen zweiten Eintrag anlegen
+# (der Lock in janitor.sh verhindert Parallel-Laeufe ohnehin). Die
+# root-Crontab ist nicht lesbar -> Runbook, Abschnitt Janitor.
+if cron_has_system "deployment/janitor.sh"; then
+  echo "   System-Crontab: Janitor-Eintrag vorhanden — keine User-Crontab-Zeile"
+else
+  cron_ensure "# lumen:janitor" \
+    "*/5 * * * * cd ${REPO_DIR} && bash deployment/janitor.sh >> ${REPO_DIR}/janitor.log 2>&1 # lumen:janitor" \
+    || { alert "Deploy: Janitor-Cron nicht einrichtbar"; exit 1; }
+fi
+# Backup: bestehende (auch unmarkierte, auch in /etc/cron.d) Eintraege
+# bleiben, sonst taeglich 02:45.
 if cron_has "deployment/backup.sh"; then
   echo "   Crontab: Backup-Eintrag vorhanden"
 else
