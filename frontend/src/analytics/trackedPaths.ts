@@ -19,8 +19,17 @@ export const UNTRACKED_PREFIXES: readonly string[] = [
  * true, wenn der Pfad eine der Routen oder ein Unterpfad davon ist.
  * Vergleich ohne Gross-/Kleinschreibung (/Library, /EDITOR) — der Router
  * matcht case-insensitiv, die Praefixe sind klein geschrieben.
+ * Vorher wird die Prozent-Kodierung aufgeloest (/%6Cibrary = /library, der
+ * Router dekodiert ebenfalls); kaputte Kodierung (/%E0%A4%A) faellt auf den
+ * Rohpfad zurueck statt zu werfen.
  */
 export function isUntrackedPath(pathname: string): boolean {
-  const lower = pathname.toLowerCase();
+  let decoded = pathname;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    // URIError: Rohpfad vergleichen
+  }
+  const lower = decoded.toLowerCase();
   return UNTRACKED_PREFIXES.some((p) => lower === p || lower.startsWith(p + "/"));
 }

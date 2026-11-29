@@ -62,6 +62,8 @@ describe("analytics.js (Matomo-Loader)", () => {
     "/Library",
     "/EDITOR",
     "/Admin/feedback",
+    "/%6Cibrary",
+    "/%65ditor/abc",
   ])(
     "laedt auf der App-Route %s keinen Tracker",
     (path) => {
@@ -70,6 +72,11 @@ describe("analytics.js (Matomo-Loader)", () => {
       expect(paqCommands()).not.toContain("trackPageView");
     },
   );
+
+  it("wirft bei kaputter Prozent-Kodierung nicht und trackt den Rohpfad", () => {
+    expect(() => runAnalyticsAt("/%E0%A4%A")).not.toThrow();
+    expect(paqCommands()).toContain("trackPageView");
+  });
 
   it("laedt auf oeffentlichen Seiten die selbst gehostete Kopie", () => {
     runAnalyticsAt("/datenschutz");
@@ -144,5 +151,17 @@ describe("isUntrackedPath", () => {
     expect(isUntrackedPath("/")).toBe(false);
     expect(isUntrackedPath("/marketplace")).toBe(false);
     expect(isUntrackedPath("/libraryX")).toBe(false);
+  });
+
+  it("dekodiert Prozent-Kodierung vor dem Vergleich", () => {
+    expect(isUntrackedPath("/%6Cibrary")).toBe(true);
+    expect(isUntrackedPath("/%65ditor/abc")).toBe(true);
+    expect(isUntrackedPath("/%4Cibrary")).toBe(true);
+  });
+
+  it("wirft bei kaputter Prozent-Kodierung nicht", () => {
+    expect(() => isUntrackedPath("/%E0%A4%A")).not.toThrow();
+    expect(isUntrackedPath("/%E0%A4%A")).toBe(false);
+    expect(isUntrackedPath("/library/%E0%A4%A")).toBe(true);
   });
 });
