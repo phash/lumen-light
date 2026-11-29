@@ -29,6 +29,7 @@ import {
   type MaskInstance,
   type RadialMaskInstance,
 } from "../editor/mask";
+import { peekPendingPreset, takePendingPreset } from "../editor/pendingPreset";
 import PresetDialog from "../editor/PresetDialog";
 import ShortcutCheatsheet from "../editor/ShortcutCheatsheet";
 import { CURRENT_PROCESS_VERSION } from "../editor/adjustments";
@@ -614,6 +615,21 @@ export default function Editor() {
   );
   const flushAutosave = autosave.flush;
 
+  // Marketplace-„Anwenden": vorgemerktes Preset (editor/pendingPreset.ts)
+  // kommt nach dem naechsten erfolgreichen Load einmalig obendrauf — nach
+  // dem gespeicherten Stand, damit der Autosave es fuer dieses Bild sichert.
+  const [pendingPresetName, setPendingPresetName] = useState<string | null>(
+    () => peekPendingPreset()?.name ?? null,
+  );
+  const applyPendingPreset = useCallback(() => {
+    const preset = takePendingPreset();
+    if (!preset) return;
+    const store = useEditorStore.getState();
+    store.applyAdjustments(preset.adjustments);
+    store.applyMasks(preset.masks);
+    setPendingPresetName(null);
+  }, []);
+
   /** Startet einen neuen Ladevorgang: neue Generation, ausstehenden
    *  Autosave des alten Bildes sichern, Autosave-Ziel loesen, Store und
    *  UI-Zustand komplett zuruecksetzen (H3: Bild B erbt nichts von A). */
@@ -744,9 +760,10 @@ export default function Editor() {
         },
         { replace: true },
       );
-      await loadIntoCanvas(file, gen);
+      const loaded = await loadIntoCanvas(file, gen);
+      if (loaded && gen === loadGenRef.current) applyPendingPreset();
     },
-    [beginLoad, loadIntoCanvas, setSearchParams],
+    [applyPendingPreset, beginLoad, loadIntoCanvas, setSearchParams],
   );
 
   const onPick = (event: React.ChangeEvent<HTMLInputElement>) => {
@@ -1259,6 +1276,7 @@ export default function Editor() {
         const edit = await api.getImageEdit(id);
         if (!isCurrent()) return;
         if (edit) applyStoredEdit(edit);
+        applyPendingPreset();
         setStoredImageId(id);
         // Beim Verlassen in jedem Fall ein Vorschaubild hochladen — auch
         // ohne Aenderung (RAW-/TIFF-Bestand hat sonst keins).
@@ -1272,7 +1290,7 @@ export default function Editor() {
         if (isCurrent()) setLibraryLoading(false);
       }
     },
-    [api, beginLoad, loadIntoCanvas, markThumbnailDirty],
+    [api, applyPendingPreset, beginLoad, loadIntoCanvas, markThumbnailDirty],
   );
 
   // Ref-Guard laedt jedes Bild nur einmal. Ohne ?image wird der Guard
@@ -1389,6 +1407,15 @@ export default function Editor() {
               <line x1="12" y1="3" x2="12" y2="15" />
             </svg>
             <span className="text-xl">Bild hierhin ziehen</span>
+            {pendingPresetName && (
+              <p
+                data-testid="editor-pending-preset"
+                role="status"
+                className="text-sm text-amber-200"
+              >
+                Preset „{pendingPresetName}“ wird auf das nächste geöffnete Bild angewendet.
+              </p>
+            )}
             <div className="flex gap-3 pointer-events-auto">
               <button
                 type="button"
@@ -1466,6 +1493,7 @@ export default function Editor() {
             onShowHelp={() => setHelpOpen(true)}
             onShowPresets={() => setPresetDialogOpen(true)}
             onExport={triggerExport}
+            marketplaceReturnImageId={storedImageId}
           />
         )}
         </div>
