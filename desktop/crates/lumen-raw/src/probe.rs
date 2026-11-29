@@ -70,3 +70,14 @@ pub fn detect_format(head: &[u8], ext: &str) -> Option<SourceFormat> {
     }
     None
 }
+
+/// Verfeinert ein Ergebnis von `detect_format` am Inhalt: ein `Tiff`, dessen
+/// IFD0 `DNGVersion` (0xC612) traegt, ist ein DNG (eine umbenannte DNG darf nie
+/// beim `image`-Crate landen, das still die kleine IFD0-Vorschau dekodieren
+/// wuerde). Alle anderen Werte bleiben unveraendert.
+pub fn refine_format(f: SourceFormat, src: &crate::RawSource) -> SourceFormat {
+    match f {
+        SourceFormat::Tiff if crate::tiff::is_dng(src.bytes()) => SourceFormat::Raw(RawFormat::Dng),
+        other => other,
+    }
+}

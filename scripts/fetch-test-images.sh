@@ -20,6 +20,24 @@ if [[ ! -f "$MANIFEST" ]]; then
     echo "FEHLER: Manifest nicht gefunden: $MANIFEST" >&2
     exit 1
 fi
+# Entscheidung F4: Auf testbox ist raw-samples ein Symlink auf die USB-Platte
+# (/srv/tbdata, `nofail` gemountet). Fehlt die Platte, darf der Download nicht
+# still auf die Systemplatte gehen.
+if [[ -L "$TARGET" ]]; then
+    REAL="$(readlink -m "$TARGET")"
+    case "$REAL" in
+        /srv/tbdata/*)
+            if ! mountpoint -q /srv/tbdata; then
+                echo "FEHLER: /srv/tbdata nicht gemountet (Korpus-Ziel $REAL)" >&2
+                exit 1
+            fi
+            ;;
+    esac
+    if [[ ! -d "$REAL" ]]; then
+        echo "FEHLER: Korpus-Ziel $REAL fehlt ($TARGET ist ein toter Symlink)" >&2
+        exit 1
+    fi
+fi
 mkdir -p "$TARGET"
 
 # Pfade per argv, nicht in den Python-Quelltext interpoliert.
