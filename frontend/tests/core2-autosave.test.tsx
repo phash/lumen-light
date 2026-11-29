@@ -152,6 +152,25 @@ describe("useEditAutosave Robustheit", () => {
     expect(text).not.toMatch(/erneuter Versuch/);
   });
 
+  it("401 ist kein Endzustand: Stand bleibt ausstehend und wird erneut gesendet", async () => {
+    const putImageEdit = vi
+      .fn<Put>()
+      .mockRejectedValueOnce(new ApiError(401, "Nicht angemeldet"))
+      .mockResolvedValue(undefined);
+    const st = editState(0.1);
+    const { result } = renderHook(() => useEditAutosave({ putImageEdit }, "img-1", st));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1200);
+    });
+    expect(result.current.status).toBe("error");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(putImageEdit).toHaveBeenCalledTimes(2);
+    expect(putImageEdit).toHaveBeenLastCalledWith("img-1", st);
+    expect(result.current.status).toBe("saved");
+  });
+
   it("408 und 429 werden wiederholt", async () => {
     for (const code of [408, 429]) {
       const putImageEdit = vi

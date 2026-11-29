@@ -501,6 +501,9 @@ export interface ApiClientOptions {
   baseUrl: string;
   getUser: GetUserFn;
   fetch?: typeof fetch;
+  /** 401 (ausser `reauth_required`): Token still erneuern. Liefert den
+   *  erneuerten User (dann genau ein Wiederholungsversuch) oder null. */
+  onUnauthorized?: () => Promise<OidcUser | null | undefined>;
 }
 
 /** Seitengroesse fuer GET /images (= Backend-Maximum). */
@@ -645,9 +648,26 @@ export function createApiClient(options: ApiClientOptions): ApiClient {
     return { items, total };
   }
 
-  async function send(path: string, init: RequestInit = {}): Promise<Response> {
+  // Laufender stiller Renew: parallele 401er teilen sich einen Versuch.
+  let renewing: Promise<OidcUser | null | undefined> | null = null;
+  function renewOnce(): Promise<OidcUser | null | undefined> {
+    const hook = options.onUnauthorized;
+    if (!hook) return Promise.resolve(null);
+    renewing ??= hook()
+      .catch(() => null)
+      .finally(() => {
+        renewing = null;
+      });
+    return renewing;
+  }
+
+  async function send(
+    path: string,
+    init: RequestInit = {},
+    renewedUser?: OidcUser,
+  ): Promise<Response> {
     const headers = new Headers(init.headers);
-    const user = options.getUser();
+    const user = renewedUser ?? options.getUser();
     if (user?.access_token) {
       headers.set("Authorization", `Bearer ${user.access_token}`);
     }
@@ -673,6 +693,17 @@ export function createApiClient(options: ApiClientOptions): ApiClient {
       const raw: unknown = await res.json().catch(() => null);
       const body =
         raw && typeof raw === "object" ? (raw as { detail?: unknown; code?: unknown }) : {};
+      // Abgelaufenes Token (z. B. stiller Renew verpasst): einmal erneuern und
+      // wiederholen. reauth_required braucht eine echte Anmeldung (DELETE /me).
+      if (
+        res.status === 401 &&
+        renewedUser === undefined &&
+        body.code !== "reauth_required" &&
+        options.onUnauthorized
+      ) {
+        const renewed = await renewOnce();
+        if (renewed?.access_token) return send(path, init, renewed);
+      }
       throw new ApiError(
         res.status,
         formatErrorDetail(body.detail) ?? fallback,
