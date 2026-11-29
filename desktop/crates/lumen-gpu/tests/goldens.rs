@@ -1,15 +1,50 @@
-//! WGSL-Port gegen die Goldens aus dem WebGL-Renderer (Task 1).
+//! WGSL-Port gegen die Goldens aus dem WebGL-Renderer.
 //!
-//! Je Fixture-Ordner unter `tests-fixtures/goldens/` und je Set mit
-//! `spike: true`: `source.rgb16` hochladen, entwickeln, gegen `<set>.png`
-//! vergleichen. Fehlende PNGs (Ruling R7) werden uebersprungen.
+//! Welche Paare (Fixture, Set) es gibt, sagt Ruling R7: alle Sets fuer
+//! `R7_VOLL`, fuer die uebrigen Fixtures nur `R7_BASIS`. Ob ein Set laeuft,
+//! folgt aus seinen Adjustments (`pending_stages`), nicht aus dem
+//! `spike`-Flag; `UMSETZBAR_N2` haelt die erwartete Liste explizit fest
+//! (Ruling 3), damit ein falsches `pending_stages` das Gate nicht still
+//! verkleinert.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use lumen_gpu::{Developer, Gpu, SourceTexture, ToneParams};
+use lumen_core::adjustments::Adjustments;
+use lumen_gpu::{DevelopParams, Developer, Gpu, SourceTexture, pending_stages};
 use lumen_raw::Rgb16Image;
 use serde_json::Value;
+
+/// R7: Fixtures mit allen Sets.
+const R7_VOLL: [&str; 2] = ["Nikon_D7100", "Nikon_1_S2_portrait"];
+/// R7: Sets fuer alle uebrigen Fixtures.
+const R7_BASIS: [&str; 3] = ["neutral-pv2", "neutral-pv1", "combo-pv2"];
+
+/// Ruling 3: die Sets, die N2 umsetzt (15 Spike-Sets + Dynamik, Saettigung, HSL).
+const UMSETZBAR_N2: [&str; 18] = [
+    "neutral-pv2",
+    "neutral-pv1",
+    "exposure-p2",
+    "exposure-m2",
+    "contrast-p100",
+    "contrast-m100",
+    "highlights-m100",
+    "shadows-p100",
+    "whites-p100",
+    "blacks-m100",
+    "temperature-p100",
+    "temperature-m100",
+    "tint-p100",
+    "combo-pv2",
+    "combo-pv1",
+    "vibrance-p100",
+    "saturation-m100",
+    "hsl-mix",
+];
+
+/// Nur bis Task 9: Sets, deren Stufe (7/7b) das WGSL noch nicht hat, obwohl
+/// sie zu N2 gehoeren. Task 9 leert die Liste.
+const NOCH_NICHT_IM_SHADER: [&str; 3] = ["vibrance-p100", "saturation-m100", "hsl-mix"];
 
 /// Toleranz laut Spike-Vorgabe: max. Kanalabweichung in 8-bit-Stufen.
 const MAX_ABWEICHUNG: u8 = 2;
@@ -233,6 +268,142 @@ fn delta_e2000_referenzwerte_sharma() {
     }
 }
 
+/// Ein Eintrag aus `sets.json`.
+struct GoldenSet {
+    id: String,
+    adjustments: Adjustments,
+}
+
+fn golden_root() -> PathBuf {
+    repo_root().join("tests-fixtures/goldens")
+}
+
+/// `sets.json` -> typisierte Adjustments (serde, `deny_unknown_fields`).
+fn load_sets(root: &Path) -> Vec<GoldenSet> {
+    let sets: Value = serde_json::from_slice(&fs::read(root.join("sets.json")).unwrap()).unwrap();
+    sets.as_array()
+        .expect("sets.json ist kein Array")
+        .iter()
+        .map(|s| {
+            let id = s["id"].as_str().expect("Set ohne id").to_owned();
+            let adjustments = serde_json::from_value(s["adjustments"].clone())
+                .unwrap_or_else(|e| panic!("{id}: Adjustments ungueltig: {e}"));
+            GoldenSet { id, adjustments }
+        })
+        .collect()
+}
+
+/// Fixture-Ordner mit `source.rgb16`, sortiert.
+fn fixture_dirs(root: &Path) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = fs::read_dir(root)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.join("source.rgb16").is_file())
+        .collect();
+    dirs.sort();
+    dirs
+}
+
+fn fixture_name(dir: &Path) -> String {
+    dir.file_name().unwrap().to_string_lossy().into_owned()
+}
+
+/// Sets, die R7 fuer dieses Fixture verlangt.
+fn r7_sets<'a>(fixture: &str, sets: &'a [GoldenSet]) -> Vec<&'a GoldenSet> {
+    sets.iter()
+        .filter(|s| R7_VOLL.contains(&fixture) || R7_BASIS.contains(&s.id.as_str()))
+        .collect()
+}
+
+/// `Ok` = das WGSL kann das Set; `Err` = Grund fuer den SKIP.
+fn umsetzbar(set: &GoldenSet) -> Result<(), String> {
+    let pending = pending_stages(&set.adjustments);
+    if !pending.is_empty() {
+        let gruende: Vec<String> = pending
+            .iter()
+            .map(|p| format!("{} ({})", p.label(), p.milestone()))
+            .collect();
+        return Err(gruende.join(", "));
+    }
+    if NOCH_NICHT_IM_SHADER.contains(&set.id.as_str()) {
+        return Err("Dynamik/Saettigung/HSL (Task 9)".to_owned());
+    }
+    Ok(())
+}
+
+/// Erwartete Vergleiche: umsetzbare Sets x R7_VOLL + umsetzbare R7_BASIS-Sets
+/// x uebrige Fixtures.
+fn erwartete_vergleiche(sets: &[GoldenSet], fixtures: usize) -> usize {
+    let alle = sets.iter().filter(|s| umsetzbar(s).is_ok()).count();
+    let basis = sets
+        .iter()
+        .filter(|s| R7_BASIS.contains(&s.id.as_str()) && umsetzbar(s).is_ok())
+        .count();
+    alle * R7_VOLL.len() + basis * (fixtures - R7_VOLL.len())
+}
+
+fn umsetzbare_ids(sets: &[GoldenSet]) -> Vec<String> {
+    let mut ids: Vec<String> = sets
+        .iter()
+        .filter(|s| umsetzbar(s).is_ok())
+        .map(|s| s.id.clone())
+        .collect();
+    ids.sort();
+    ids
+}
+
+#[test]
+fn erwartete_anzahl_aus_r7() {
+    let root = golden_root();
+    let sets = load_sets(&root);
+    let dirs = fixture_dirs(&root);
+    assert_eq!(sets.len(), 23, "sets.json");
+    assert_eq!(dirs.len(), 8, "Golden-Fixtures");
+    for f in R7_VOLL {
+        assert!(
+            dirs.iter().any(|d| fixture_name(d) == f),
+            "R7-Fixture {f} fehlt"
+        );
+    }
+    for b in R7_BASIS {
+        let set = sets.iter().find(|s| s.id == b).expect("R7_BASIS-Set fehlt");
+        assert!(umsetzbar(set).is_ok(), "R7_BASIS-Set {b} nicht umsetzbar");
+    }
+    let paare: usize = dirs
+        .iter()
+        .map(|d| r7_sets(&fixture_name(d), &sets).len())
+        .sum();
+    assert_eq!(paare, 2 * 23 + 6 * 3, "alle R7-Paare");
+    let erwartet = erwartete_vergleiche(&sets, dirs.len());
+    let umsetzbar_paare: usize = dirs
+        .iter()
+        .map(|d| {
+            r7_sets(&fixture_name(d), &sets)
+                .into_iter()
+                .filter(|s| umsetzbar(s).is_ok())
+                .count()
+        })
+        .sum();
+    assert_eq!(erwartet, umsetzbar_paare, "Formel gegen Aufzaehlung");
+    eprintln!("R7-Paare {paare}, davon umsetzbar {erwartet}");
+}
+
+#[test]
+fn umsetzbare_ids_explizit() {
+    let sets = load_sets(&golden_root());
+    let mut erwartet: Vec<String> = UMSETZBAR_N2
+        .iter()
+        .filter(|id| !NOCH_NICHT_IM_SHADER.contains(id))
+        .map(|id| (*id).to_owned())
+        .collect();
+    erwartet.sort();
+    assert_eq!(umsetzbare_ids(&sets), erwartet);
+    // Jede ID der Listen existiert in sets.json.
+    for id in UMSETZBAR_N2.iter().chain(NOCH_NICHT_IM_SHADER.iter()) {
+        assert!(sets.iter().any(|s| s.id == *id), "{id} fehlt in sets.json");
+    }
+}
+
 struct Ergebnis {
     fixture: String,
     set: String,
@@ -242,17 +413,41 @@ struct Ergebnis {
     over: usize,
 }
 
+/// Vergleicht ein Render mit dem Golden (RGBA8, gleiche Groesse).
+fn vergleiche(fixture: &str, set: &str, out: &[u8], golden: &[u8]) -> Ergebnis {
+    assert_eq!(out.len(), golden.len(), "{fixture}/{set}: Laenge");
+    let mut max = 0u8;
+    let mut over = 0usize;
+    let mut sum_de = 0.0;
+    let mut max_de: f64 = 0.0;
+    for (o, g) in out.as_chunks::<4>().0.iter().zip(golden.as_chunks::<4>().0) {
+        let d = (0..3).map(|c| o[c].abs_diff(g[c])).max().unwrap();
+        max = max.max(d);
+        if d > MAX_ABWEICHUNG {
+            over += 1;
+        }
+        let de = delta_e2000(
+            srgb8_to_lab([o[0], o[1], o[2]]),
+            srgb8_to_lab([g[0], g[1], g[2]]),
+        );
+        sum_de += de;
+        max_de = max_de.max(de);
+    }
+    Ergebnis {
+        fixture: fixture.to_owned(),
+        set: set.to_owned(),
+        max,
+        mean_de: sum_de / (out.len() / 4) as f64,
+        max_de,
+        over,
+    }
+}
+
 #[test]
-fn spike_sets_treffen_goldens() {
-    let root = repo_root().join("tests-fixtures/goldens");
-    let sets: Value = serde_json::from_slice(&fs::read(root.join("sets.json")).unwrap()).unwrap();
-    let spike_sets: Vec<&Value> = sets
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|s| s["spike"].as_bool() == Some(true))
-        .collect();
-    assert!(!spike_sets.is_empty(), "keine Spike-Sets in sets.json");
+fn umsetzbare_sets_treffen_goldens() {
+    let root = golden_root();
+    let sets = load_sets(&root);
+    let require = lumen_raw::testutil::require_fixtures();
 
     let de_modus = de_modus_aus(std::env::var("LUMEN_DE_MODE").ok().as_deref());
     let de_grenze = de_grenze_aus(std::env::var("LUMEN_DE_MAX").ok().as_deref());
@@ -260,20 +455,23 @@ fn spike_sets_treffen_goldens() {
 
     let gpu = Gpu::headless().expect("GPU fuer den Test noetig");
     eprintln!(
-        "Adapter: {} ({:?}, Treiber {} {})",
+        "Adapter: {} ({:?}, {:?}, Treiber {} {})",
         gpu.adapter_info.name,
+        gpu.adapter_info.device_type,
         gpu.adapter_info.backend,
         gpu.adapter_info.driver,
         gpu.adapter_info.driver_info
     );
+    if let Ok(want) = std::env::var("LUMEN_EXPECT_ADAPTER") {
+        assert!(
+            gpu.adapter_info.name.contains(&want),
+            "Adapter {:?} enthaelt nicht {want:?}",
+            gpu.adapter_info.name
+        );
+    }
     let dev = Developer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm);
 
-    let mut dirs: Vec<PathBuf> = fs::read_dir(&root)
-        .unwrap()
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.join("source.rgb16").is_file())
-        .collect();
-    dirs.sort();
+    let dirs = fixture_dirs(&root);
     assert!(
         !dirs.is_empty(),
         "keine Golden-Fixtures unter {}",
@@ -281,52 +479,42 @@ fn spike_sets_treffen_goldens() {
     );
 
     let mut results = Vec::new();
+    let mut stufe_fehlt = 0usize;
+    let mut png_fehlt = Vec::new();
     let mut portrait_checked = false;
     for dir in &dirs {
-        let fixture = dir.file_name().unwrap().to_string_lossy().into_owned();
-        let img = read_source(dir);
-        let src = SourceTexture::upload(&gpu, &img).expect("Upload");
-        for set in &spike_sets {
-            let id = set["id"].as_str().unwrap();
-            let png_path = dir.join(format!("{id}.png"));
-            if !png_path.is_file() {
+        let fixture = fixture_name(dir);
+        let mut src_cache: Option<(Rgb16Image, SourceTexture)> = None;
+        for set in r7_sets(&fixture, &sets) {
+            if let Err(grund) = umsetzbar(set) {
+                eprintln!("SKIP {fixture}/{}: {grund}", set.id);
+                stufe_fehlt += 1;
                 continue;
             }
-            let (gw, gh, golden) = read_png(&png_path);
-            assert_eq!((gw, gh), (img.width, img.height), "{fixture}/{id}: Groesse");
-            let params = ToneParams::from_adjustments_json(&set["adjustments"]);
-            let out = dev.render_to_rgba8(&gpu, &src, &params);
-            assert_eq!(out.len(), golden.len());
-
-            let mut max = 0u8;
-            let mut over = 0usize;
-            let mut sum_de = 0.0;
-            let mut max_de: f64 = 0.0;
-            for (o, g) in out.as_chunks::<4>().0.iter().zip(golden.as_chunks::<4>().0) {
-                let d = (0..3).map(|c| o[c].abs_diff(g[c])).max().unwrap();
-                max = max.max(d);
-                if d > MAX_ABWEICHUNG {
-                    over += 1;
-                }
-                let de = delta_e2000(
-                    srgb8_to_lab([o[0], o[1], o[2]]),
-                    srgb8_to_lab([g[0], g[1], g[2]]),
-                );
-                sum_de += de;
-                max_de = max_de.max(de);
+            let png_path = dir.join(format!("{}.png", set.id));
+            if !png_path.is_file() {
+                eprintln!("SKIP {fixture}/{}: PNG fehlt", set.id);
+                png_fehlt.push(format!("{fixture}/{}", set.id));
+                continue;
             }
-            let mean_de = sum_de / (out.len() / 4) as f64;
+            let (img, src) = src_cache.get_or_insert_with(|| {
+                let img = read_source(dir);
+                let src = SourceTexture::upload(&gpu, &img).expect("Upload");
+                (img, src)
+            });
+            let (gw, gh, golden) = read_png(&png_path);
+            assert_eq!(
+                (gw, gh),
+                (img.width, img.height),
+                "{fixture}/{}: Groesse",
+                set.id
+            );
+            let params = DevelopParams::from_adjustments(&set.adjustments);
+            let out = dev.render_to_rgba8(&gpu, src, &params);
             if img.height > img.width {
                 portrait_checked = true;
             }
-            results.push(Ergebnis {
-                fixture: fixture.clone(),
-                set: id.to_owned(),
-                max,
-                mean_de,
-                max_de,
-                over,
-            });
+            results.push(vergleiche(&fixture, &set.id, &out, &golden));
         }
     }
 
@@ -350,13 +538,39 @@ fn spike_sets_treffen_goldens() {
             }
         );
     }
-    assert!(portrait_checked, "kein Hochformat-Fixture geprueft");
-    // CI-Pflicht: 8 Fixtures x 6 Spike-Sets = 48 Vergleiche (Spike-Ergebnis S4).
-    assert!(
-        results.len() >= 48 || !lumen_raw::testutil::require_fixtures(),
-        "LUMEN_REQUIRE_FIXTURES: nur {} Vergleiche, erwartet >= 48",
-        results.len()
+    let max_de_pixel = results.iter().map(|r| r.max_de).fold(0.0, f64::max);
+    eprintln!(
+        "geprueft {}, Stufe fehlt {stufe_fehlt}, PNG fehlt {}, max dE pixel {max_de_pixel:.3}",
+        results.len(),
+        png_fehlt.len()
     );
+    if require {
+        assert!(
+            png_fehlt.is_empty(),
+            "LUMEN_REQUIRE_FIXTURES: {} Golden-PNGs fehlen: {}",
+            png_fehlt.len(),
+            png_fehlt.join(", ")
+        );
+        assert_eq!(
+            results.len(),
+            erwartete_vergleiche(&sets, dirs.len()),
+            "LUMEN_REQUIRE_FIXTURES: Anzahl Vergleiche"
+        );
+        let ids: Vec<String> = results
+            .iter()
+            .map(|r| r.set.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let mut erwartet: Vec<String> = UMSETZBAR_N2
+            .iter()
+            .filter(|id| !NOCH_NICHT_IM_SHADER.contains(id))
+            .map(|id| (*id).to_owned())
+            .collect();
+        erwartet.sort();
+        assert_eq!(ids, erwartet, "gepruefte Set-IDs gegen UMSETZBAR_N2");
+        assert!(portrait_checked, "kein Hochformat-Fixture geprueft");
+    }
     let failed: Vec<String> = results
         .iter()
         .filter(|r| r.max > MAX_ABWEICHUNG)

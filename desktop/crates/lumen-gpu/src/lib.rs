@@ -1,8 +1,8 @@
 //! GPU-Entwicklung fuer Lumen Desktop ueber wgpu.
 //!
-//! WGSL-Port der Ton-Stufe aus `frontend/src/editor/shaders.ts`
-//! (Weissabgleich, Belichtung, Prozessversion 1 und 2). Die uebrigen
-//! Stufen (HSL, Kurve, Masken, Linse, Detail) folgen in N2.
+//! WGSL-Port des Fragment-Shaders aus `frontend/src/editor/shaders.ts`.
+//! Eingang ist `lumen_core::adjustments::Adjustments` ueber `DevelopParams`;
+//! welche Stufen das WGSL noch nicht kann, sagt `pending_stages`.
 
 mod device;
 mod error;
@@ -13,5 +13,5 @@ pub mod shader;
 
 pub use device::{Gpu, SourceTexture};
 pub use error::GpuError;
-pub use params::ToneParams;
+pub use params::{DevelopParams, PendingStage, Uniforms, pending_stages};
 pub use pipeline::Developer;

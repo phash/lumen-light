@@ -24,9 +24,17 @@ struct Params {
   blacks: f32,
   temperature: f32,
   tint: f32,
+  // Dynamik, Saettigung, HSL: im Puffer, vom Koerper erst ab Task 9 gelesen.
+  vibrance: f32,
+  saturation: f32,
   process_version: u32,
   _pad0: u32,
   target_size: vec2<f32>,
+  _pad1: vec2<f32>,
+  // 8 Kanaele je Achse (Reihenfolge HslChannel::ALL), Kanal i = [i / 4][i % 4].
+  hsl_hue: array<vec4<f32>, 2>,
+  hsl_sat: array<vec4<f32>, 2>,
+  hsl_lum: array<vec4<f32>, 2>,
 }
 
 @group(0) @binding(0) var<uniform> u: Params;

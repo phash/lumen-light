@@ -10,7 +10,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::time::Instant;
 
-use lumen_gpu::{Developer, Gpu, SourceTexture, ToneParams};
+use lumen_core::adjustments::Adjustments;
+use lumen_gpu::{DevelopParams, Developer, Gpu, SourceTexture};
 use lumen_raw::{
     DecodeMode, DecoderRegistry, EmbeddedPreview, RawSource, Rgb16Image, box_downscale, decode,
     decode_preview_rgba8, embedded_preview_path,
@@ -223,12 +224,12 @@ fn bench_frame(src_img: &Rgb16Image) -> Result<Value, String> {
     let view = target.create_view(&wgpu::TextureViewDescriptor::default());
     let mut times = Vec::with_capacity(FRAME_RENDERS);
     for i in 0..FRAME_WARMUP + FRAME_RENDERS {
-        let p = ToneParams {
-            exposure: (i % 41) as f32 / 10.0 - 2.0,
-            ..ToneParams::default()
-        };
+        let p = DevelopParams::from_adjustments(&Adjustments {
+            exposure: (i % 41) as f64 / 10.0 - 2.0,
+            ..Adjustments::new_image()
+        });
         let t = Instant::now();
-        dev.render(&gpu, &src, &p, &view, (proxy.width, proxy.height));
+        dev.render(&gpu, &src, &p, &view, [proxy.width, proxy.height]);
         gpu.device
             .poll(wgpu::PollType::wait_indefinitely())
             .map_err(|e| e.to_string())?;

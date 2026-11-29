@@ -1,72 +1,34 @@
-//! Regler der Ton-Stufe und ihr Uniform-Puffer.
+//! Entwicklungs-Parameter aus `lumen_core::Adjustments` und ihr Uniform-Puffer.
+//!
+//! Einziger Eingangsvertrag ist das typisierte `Adjustments` (Ruling 6).
+//! JSON wird mit serde gelesen (`deny_unknown_fields`), nie von Hand.
 
 use bytemuck::{Pod, Zeroable};
-use serde_json::Value;
+use lumen_core::adjustments::{Adjustments, HslAxis, normalize_process_version};
 
-/// Regler, die die Ton-Stufe des Shaders lesen (Spike-Umfang).
-///
-/// Uebrige Regler (Dynamik, Saettigung, Detail, HSL, Kurve, Masken, Linse)
-/// bleiben im Spike unberuecksichtigt (N2).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ToneParams {
-    pub process_version: u32,
-    pub exposure: f32,
-    pub contrast: f32,
-    pub highlights: f32,
-    pub shadows: f32,
-    pub whites: f32,
-    pub blacks: f32,
-    pub temperature: f32,
-    pub tint: f32,
+/// Parameter eines Render-Durchlaufs. Die Prozessversion ist normalisiert
+/// (fehlend = PV1 wie `normalizeProcessVersion` im Edit-State).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DevelopParams {
+    pub adjustments: Adjustments,
 }
 
-impl Default for ToneParams {
-    /// Neutrale Regler mit Prozessversion 2 (wie `defaultAdjustments()`).
-    fn default() -> Self {
-        Self {
-            process_version: 2,
-            exposure: 0.0,
-            contrast: 0.0,
-            highlights: 0.0,
-            shadows: 0.0,
-            whites: 0.0,
-            blacks: 0.0,
-            temperature: 0.0,
-            tint: 0.0,
-        }
+impl DevelopParams {
+    /// Kopiert die Regler; `process_version` danach immer `Some`.
+    pub fn from_adjustments(a: &Adjustments) -> DevelopParams {
+        let mut adjustments = a.clone();
+        adjustments.process_version = Some(normalize_process_version(a.process_version));
+        DevelopParams { adjustments }
     }
 }
 
-impl ToneParams {
-    /// Liest die Regler aus einem Adjustments-Objekt (camelCase wie im
-    /// Wireformat). Fehlende Regler gelten als 0. Prozessversion wie
-    /// `normalizeProcessVersion`: nur exakt 2 ergibt 2, sonst 1.
-    pub fn from_adjustments_json(v: &Value) -> Self {
-        let num = |key: &str| v.get(key).and_then(Value::as_f64).unwrap_or(0.0) as f32;
-        let process_version = match v.get("processVersion").and_then(Value::as_f64) {
-            Some(2.0) => 2,
-            _ => 1,
-        };
-        Self {
-            process_version,
-            exposure: num("exposure"),
-            contrast: num("contrast"),
-            highlights: num("highlights"),
-            shadows: num("shadows"),
-            whites: num("whites"),
-            blacks: num("blacks"),
-            temperature: num("temperature"),
-            tint: num("tint"),
-        }
-    }
-}
-
-/// Uniform-Puffer fuer `develop.wgsl` (`struct Params`). Layout nach den
-/// WGSL-Uniform-Regeln (std140-kompatibel): Skalare 4-Byte-ausgerichtet,
-/// `vec2<f32>` 8-Byte-ausgerichtet, Gesamtgroesse Vielfaches von 16.
+/// Uniform-Puffer fuer `develop.wgsl` (`struct Params`), 160 Byte. Layout
+/// nach den WGSL-Uniform-Regeln: Skalare 4-Byte-, `vec2<f32>` 8-Byte-,
+/// `array<vec4<f32>, 2>` 16-Byte-ausgerichtet. Der Test
+/// `uniform_layout_wie_wgsl` vergleicht jeden Offset per naga mit dem Shader.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
-pub(crate) struct Uniforms {
+pub struct Uniforms {
     pub exposure: f32,
     pub contrast: f32,
     pub highlights: f32,
@@ -75,103 +37,337 @@ pub(crate) struct Uniforms {
     pub blacks: f32,
     pub temperature: f32,
     pub tint: f32,
+    pub vibrance: f32,
+    pub saturation: f32,
     pub process_version: u32,
     pub _pad0: u32,
     /// Zielgroesse in Pixeln: uv = Fragment-Position / target_size.
     pub target_size: [f32; 2],
+    pub _pad1: [f32; 2],
+    /// HSL-Regler je Achse, Kanal i in `[i / 4][i % 4]` (`HslChannel::ALL`).
+    pub hsl_hue: [[f32; 4]; 2],
+    pub hsl_sat: [[f32; 4]; 2],
+    pub hsl_lum: [[f32; 4]; 2],
+}
+
+/// 8 Kanaele einer HSL-Achse als zwei vec4 (Reihenfolge `HslChannel::ALL`).
+fn axis_vec4(axis: &HslAxis) -> [[f32; 4]; 2] {
+    let v = axis.to_array();
+    let mut out = [[0.0; 4]; 2];
+    for (i, x) in v.iter().enumerate() {
+        out[i / 4][i % 4] = *x as f32;
+    }
+    out
 }
 
 impl Uniforms {
-    pub(crate) fn new(p: &ToneParams, size: (u32, u32)) -> Self {
-        Self {
-            exposure: p.exposure,
-            contrast: p.contrast,
-            highlights: p.highlights,
-            shadows: p.shadows,
-            whites: p.whites,
-            blacks: p.blacks,
-            temperature: p.temperature,
-            tint: p.tint,
-            process_version: p.process_version,
+    /// f64 -> f32; `hsl: None` -> alle HSL-Felder 0 (wie WebGL bei null).
+    pub fn new(p: &DevelopParams, target_size: [u32; 2]) -> Uniforms {
+        let a = &p.adjustments;
+        let (hsl_hue, hsl_sat, hsl_lum) = match &a.hsl {
+            Some(h) => (
+                axis_vec4(&h.hue),
+                axis_vec4(&h.saturation),
+                axis_vec4(&h.luminance),
+            ),
+            None => ([[0.0; 4]; 2], [[0.0; 4]; 2], [[0.0; 4]; 2]),
+        };
+        Uniforms {
+            exposure: a.exposure as f32,
+            contrast: a.contrast as f32,
+            highlights: a.highlights as f32,
+            shadows: a.shadows as f32,
+            whites: a.whites as f32,
+            blacks: a.blacks as f32,
+            temperature: a.temperature as f32,
+            tint: a.tint as f32,
+            vibrance: a.vibrance as f32,
+            saturation: a.saturation as f32,
+            process_version: u32::from(u8::from(normalize_process_version(a.process_version))),
             _pad0: 0,
-            target_size: [size.0 as f32, size.1 as f32],
+            target_size: [target_size[0] as f32, target_size[1] as f32],
+            _pad1: [0.0; 2],
+            hsl_hue,
+            hsl_sat,
+            hsl_lum,
         }
     }
+}
+
+/// Stufen des WebGL-Shaders, die das WGSL noch nicht kann.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PendingStage {
+    ToneCurve,
+    HighlightRecovery,
+    Sharpening,
+    LocalContrast,
+    NoiseReduction,
+}
+
+impl PendingStage {
+    /// Meilenstein, in dem die Stufe kommt (Spec-Tabelle, Ruling 3).
+    pub fn milestone(self) -> &'static str {
+        match self {
+            PendingStage::ToneCurve => "N3",
+            PendingStage::HighlightRecovery
+            | PendingStage::Sharpening
+            | PendingStage::LocalContrast
+            | PendingStage::NoiseReduction => "N5",
+        }
+    }
+
+    /// Deutsche Bezeichnung fuer SKIP-Meldungen.
+    pub fn label(self) -> &'static str {
+        match self {
+            PendingStage::ToneCurve => "Tonkurve",
+            PendingStage::HighlightRecovery => "Lichter-Rettung",
+            PendingStage::Sharpening => "Schaerfen",
+            PendingStage::LocalContrast => "Lokaler Kontrast",
+            PendingStage::NoiseReduction => "Rauschminderung",
+        }
+    }
+}
+
+/// Schwelle, ab der `shaders.ts` eine Detail-Stufe ausfuehrt (`> 0.001`).
+const STAGE_THRESHOLD: f64 = 0.001;
+
+/// Stufen, die `a` im WebGL aktiviert, die das WGSL aber noch nicht hat.
+/// Leer = das WGSL rendert `a` wie der WebGL-Renderer.
+///
+/// `ToneCurve` schon bei `Some`, auch fuer die Identitaetskurve: `webgl.ts:736`
+/// schaltet die LUT mit `toneCurve === null ? 0 : 1` ein, und die R8-LUT
+/// quantisiert. Die Schwellen der uebrigen Stufen wie im GLSL.
+pub fn pending_stages(a: &Adjustments) -> Vec<PendingStage> {
+    let mut out = Vec::new();
+    if a.tone_curve.is_some() {
+        out.push(PendingStage::ToneCurve);
+    }
+    if a.highlight_recovery > STAGE_THRESHOLD {
+        out.push(PendingStage::HighlightRecovery);
+    }
+    if a.sharpness > STAGE_THRESHOLD {
+        out.push(PendingStage::Sharpening);
+    }
+    if a.local_contrast.abs() > STAGE_THRESHOLD {
+        out.push(PendingStage::LocalContrast);
+    }
+    if a.noise_reduction > STAGE_THRESHOLD {
+        out.push(PendingStage::NoiseReduction);
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lumen_core::adjustments::{
+        Adjustments, HslAdjustments, HslChannel, ProcessVersion, ToneCurve, ToneCurvePoint,
+    };
     use std::mem::{offset_of, size_of};
 
-    #[test]
-    fn uniform_offsets_folgen_std140() {
-        // Erwartete Offsets: 8 Skalare a 4 Byte, dann u32, Padding, vec2 auf 8.
-        assert_eq!(offset_of!(Uniforms, exposure), 0);
-        assert_eq!(offset_of!(Uniforms, contrast), 4);
-        assert_eq!(offset_of!(Uniforms, highlights), 8);
-        assert_eq!(offset_of!(Uniforms, shadows), 12);
-        assert_eq!(offset_of!(Uniforms, whites), 16);
-        assert_eq!(offset_of!(Uniforms, blacks), 20);
-        assert_eq!(offset_of!(Uniforms, temperature), 24);
-        assert_eq!(offset_of!(Uniforms, tint), 28);
-        assert_eq!(offset_of!(Uniforms, process_version), 32);
-        assert_eq!(offset_of!(Uniforms, target_size), 40);
-        assert_eq!(offset_of!(Uniforms, target_size) % 8, 0);
-        assert_eq!(size_of::<Uniforms>(), 48);
-        assert_eq!(size_of::<Uniforms>() % 16, 0);
+    /// Rust-Offsets je WGSL-Mitgliedsname (snake_case wie im Shader).
+    fn rust_offsets() -> Vec<(&'static str, usize)> {
+        vec![
+            ("exposure", offset_of!(Uniforms, exposure)),
+            ("contrast", offset_of!(Uniforms, contrast)),
+            ("highlights", offset_of!(Uniforms, highlights)),
+            ("shadows", offset_of!(Uniforms, shadows)),
+            ("whites", offset_of!(Uniforms, whites)),
+            ("blacks", offset_of!(Uniforms, blacks)),
+            ("temperature", offset_of!(Uniforms, temperature)),
+            ("tint", offset_of!(Uniforms, tint)),
+            ("vibrance", offset_of!(Uniforms, vibrance)),
+            ("saturation", offset_of!(Uniforms, saturation)),
+            ("process_version", offset_of!(Uniforms, process_version)),
+            ("_pad0", offset_of!(Uniforms, _pad0)),
+            ("target_size", offset_of!(Uniforms, target_size)),
+            ("_pad1", offset_of!(Uniforms, _pad1)),
+            ("hsl_hue", offset_of!(Uniforms, hsl_hue)),
+            ("hsl_sat", offset_of!(Uniforms, hsl_sat)),
+            ("hsl_lum", offset_of!(Uniforms, hsl_lum)),
+        ]
     }
 
     #[test]
-    fn uniform_layout_passt_zum_wgsl_struct() {
-        // Offsets per naga-freier Reflexion: Feldreihenfolge im WGSL-Text.
-        let src = include_str!("shaders/develop.wgsl");
-        let start = src.find("struct Params {").expect("struct Params fehlt");
-        let body = &src[start..src[start..].find('}').unwrap() + start];
-        let fields: Vec<&str> = body
-            .lines()
-            .skip(1)
-            .filter_map(|l| l.trim().split(':').next())
-            .filter(|n| !n.is_empty() && !n.starts_with("//"))
+    fn uniform_layout_wie_wgsl() {
+        let src = crate::shader::develop_wgsl();
+        let module = naga::front::wgsl::parse_str(&src)
+            .unwrap_or_else(|e| panic!("WGSL nicht lesbar:\n{}", e.emit_to_string(&src)));
+        let globals: Vec<_> = module
+            .global_variables
+            .iter()
+            .filter(|(_, g)| g.space == naga::AddressSpace::Uniform)
             .collect();
+        assert_eq!(globals.len(), 1, "genau ein Uniform-Puffer erwartet");
+        let ty = &module.types[globals[0].1.ty];
+        let naga::TypeInner::Struct { members, span } = &ty.inner else {
+            panic!("Uniform ist kein Struct: {:?}", ty.inner);
+        };
+        let wgsl: Vec<(String, usize)> = members
+            .iter()
+            .map(|m| (m.name.clone().unwrap_or_default(), m.offset as usize))
+            .collect();
+        let rust: Vec<(String, usize)> = rust_offsets()
+            .into_iter()
+            .map(|(n, o)| (n.to_owned(), o))
+            .collect();
+        assert_eq!(wgsl, rust);
+        assert_eq!(*span as usize, size_of::<Uniforms>());
+        assert_eq!(size_of::<Uniforms>(), 160);
+    }
+
+    #[test]
+    fn hsl_null_ist_null() {
+        let a = Adjustments::new_image();
+        let u = Uniforms::new(&DevelopParams::from_adjustments(&a), [10, 20]);
+        assert_eq!(u.hsl_hue, [[0.0; 4]; 2]);
+        assert_eq!(u.hsl_sat, [[0.0; 4]; 2]);
+        assert_eq!(u.hsl_lum, [[0.0; 4]; 2]);
+        assert_eq!(u.target_size, [10.0, 20.0]);
+        assert_eq!(u.process_version, 2);
+    }
+
+    #[test]
+    fn hsl_reihenfolge() {
+        let mut hsl = HslAdjustments::default();
+        hsl.hue.set(HslChannel::Red, 0.1);
+        hsl.hue.set(HslChannel::Magenta, 0.8);
+        hsl.saturation.set(HslChannel::Green, -0.5);
+        hsl.luminance.set(HslChannel::Aqua, 0.25);
+        let a = Adjustments {
+            hsl: Some(hsl),
+            ..Adjustments::new_image()
+        };
+        let u = Uniforms::new(&DevelopParams::from_adjustments(&a), [1, 1]);
+        assert_eq!(u.hsl_hue[0][0], 0.1);
+        assert_eq!(u.hsl_hue[1][3], 0.8);
+        assert_eq!(u.hsl_sat[0][3], -0.5);
+        assert_eq!(u.hsl_lum[1][0], 0.25);
+        // Reihenfolge = HslChannel::ALL (Index i -> [i / 4][i % 4]).
+        for (i, c) in HslChannel::ALL.iter().enumerate() {
+            assert_eq!(c.index(), i);
+        }
         assert_eq!(
-            fields,
+            HslChannel::ALL[0..4],
             [
-                "exposure",
-                "contrast",
-                "highlights",
-                "shadows",
-                "whites",
-                "blacks",
-                "temperature",
-                "tint",
-                "process_version",
-                "_pad0",
-                "target_size"
+                HslChannel::Red,
+                HslChannel::Orange,
+                HslChannel::Yellow,
+                HslChannel::Green
             ]
         );
     }
 
     #[test]
-    fn adjustments_json_wird_gelesen() {
-        let v = serde_json::json!({
-            "exposure": 0.7, "contrast": 0.3, "highlights": -0.6, "shadows": 0.4,
-            "whites": 0, "blacks": 0, "temperature": 0.2, "tint": -0.1,
-            "processVersion": 2, "hsl": null, "toneCurve": null
-        });
-        let p = ToneParams::from_adjustments_json(&v);
-        assert_eq!(p.process_version, 2);
-        assert_eq!(p.exposure, 0.7);
-        assert_eq!(p.highlights, -0.6);
-        assert_eq!(p.tint, -0.1);
+    fn regler_landen_im_puffer() {
+        let a = Adjustments {
+            exposure: 0.7,
+            contrast: 0.3,
+            highlights: -0.6,
+            shadows: 0.4,
+            whites: 0.1,
+            blacks: -0.2,
+            temperature: 0.2,
+            tint: -0.1,
+            vibrance: 0.5,
+            saturation: -0.25,
+            ..Adjustments::new_image()
+        };
+        let u = Uniforms::new(&DevelopParams::from_adjustments(&a), [3, 4]);
+        assert_eq!(
+            [
+                u.exposure,
+                u.contrast,
+                u.highlights,
+                u.shadows,
+                u.whites,
+                u.blacks,
+                u.temperature,
+                u.tint,
+                u.vibrance,
+                u.saturation
+            ],
+            [0.7, 0.3, -0.6, 0.4, 0.1, -0.2, 0.2, -0.1, 0.5, -0.25]
+        );
+    }
+
+    fn mit(f: impl FnOnce(&mut Adjustments)) -> Adjustments {
+        let mut a = Adjustments::new_image();
+        f(&mut a);
+        a
     }
 
     #[test]
-    fn fehlende_prozessversion_ist_eins() {
-        let p = ToneParams::from_adjustments_json(&serde_json::json!({ "processVersion": null }));
-        assert_eq!(p.process_version, 1);
-        assert_eq!(p.exposure, 0.0);
-        let p = ToneParams::from_adjustments_json(&serde_json::json!({}));
-        assert_eq!(p.process_version, 1);
+    fn ausstehende_stufen() {
+        assert!(pending_stages(&Adjustments::new_image()).is_empty());
+        assert_eq!(
+            pending_stages(&mit(|a| a.sharpness = 0.002)),
+            [PendingStage::Sharpening]
+        );
+        assert_eq!(
+            pending_stages(&mit(|a| a.local_contrast = -0.002)),
+            [PendingStage::LocalContrast]
+        );
+        assert!(pending_stages(&mit(|a| a.sharpness = 0.001)).is_empty());
+        assert!(pending_stages(&mit(|a| a.local_contrast = -0.001)).is_empty());
+        assert!(pending_stages(&mit(|a| a.noise_reduction = 0.001)).is_empty());
+        assert!(pending_stages(&mit(|a| a.highlight_recovery = 0.001)).is_empty());
+        assert_eq!(
+            pending_stages(&mit(|a| a.noise_reduction = 0.5)),
+            [PendingStage::NoiseReduction]
+        );
+        assert_eq!(
+            pending_stages(&mit(|a| a.highlight_recovery = 1.0)),
+            [PendingStage::HighlightRecovery]
+        );
+        let s_kurve = ToneCurve {
+            points: [(0.0, 0.0), (0.25, 0.18), (0.75, 0.85), (1.0, 1.0)]
+                .into_iter()
+                .map(|(x, y)| ToneCurvePoint { x, y })
+                .collect(),
+        };
+        assert_eq!(
+            pending_stages(&mit(|a| a.tone_curve = Some(s_kurve))),
+            [PendingStage::ToneCurve]
+        );
+        // Auch die Identitaetskurve schaltet im WebGL die R8-LUT ein (webgl.ts:736).
+        assert_eq!(
+            pending_stages(&mit(|a| a.tone_curve = Some(ToneCurve::identity()))),
+            [PendingStage::ToneCurve]
+        );
+        // Dynamik, Saettigung und HSL gehoeren zu N2 und sind nie ausstehend.
+        assert!(
+            pending_stages(&mit(|a| {
+                a.vibrance = 1.0;
+                a.saturation = -1.0;
+                a.hsl = Some(HslAdjustments::default());
+            }))
+            .is_empty()
+        );
+        assert_eq!(PendingStage::ToneCurve.milestone(), "N3");
+        assert_eq!(PendingStage::Sharpening.milestone(), "N5");
+    }
+
+    #[test]
+    fn prozessversion_als_float_abgelehnt() {
+        let float = serde_json::from_value::<Adjustments>(serde_json::json!({
+            "processVersion": 2.0
+        }));
+        assert!(float.is_err(), "2.0 darf nicht als PV2 gelten: {float:?}");
+        let a: Adjustments =
+            serde_json::from_value(serde_json::json!({ "processVersion": 2 })).unwrap();
+        let p = DevelopParams::from_adjustments(&a);
+        assert_eq!(p.adjustments.process_version, Some(ProcessVersion::V2));
+        assert_eq!(Uniforms::new(&p, [1, 1]).process_version, 2);
+        // Fehlend oder null = vor H1 bearbeitet = PV1.
+        for v in [
+            serde_json::json!({}),
+            serde_json::json!({ "processVersion": null }),
+        ] {
+            let a: Adjustments = serde_json::from_value(v).unwrap();
+            let p = DevelopParams::from_adjustments(&a);
+            assert_eq!(p.adjustments.process_version, Some(ProcessVersion::V1));
+            assert_eq!(Uniforms::new(&p, [1, 1]).process_version, 1);
+        }
     }
 }

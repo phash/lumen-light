@@ -10,6 +10,7 @@ description = "Spike N0: egui-UI-Prototyp (Raster + Editor), Wegwerf"
 [workspace]
 
 [dependencies]
+lumen-core = { path = "../../crates/lumen-core" }
 lumen-raw = { path = "../../crates/lumen-raw" }
 lumen-gpu = { path = "../../crates/lumen-gpu" }
 wgpu = "=30.0.2"

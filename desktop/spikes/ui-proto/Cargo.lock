@@ -1704,7 +1704,6 @@ dependencies = [
  "lumen-core",
  "lumen-raw",
  "pollster",
- "serde_json",
  "thiserror 2.0.21",
  "wgpu",
 ]
@@ -3146,6 +3145,7 @@ name = "ui-proto"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "lumen-core",
  "lumen-gpu",
  "lumen-raw",
  "png",

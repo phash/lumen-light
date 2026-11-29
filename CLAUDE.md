@@ -168,7 +168,10 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   (Playwright/SwiftShader, deterministisch) schreibt `tests-fixtures/goldens/<fixture>/{source.rgb16,
   source.json,<set>.png}` + `sets.json`. Ruling R7: alle 23 Sets nur fuer Nikon_D7100 und
   Nikon_1_S2_portrait, sonst nur neutral-pv2/neutral-pv1/combo-pv2. Toleranz max 2/255.
-  Fehlende PNGs ueberspringt `lumen-gpu/tests/goldens.rs`.
+  `lumen-gpu/tests/goldens.rs` waehlt die Sets nach Stufen: `pending_stages(adjustments)` nicht leer
+  -> gezaehlter SKIP mit Meilenstein; die erwarteten IDs stehen zusaetzlich explizit in `UMSETZBAR_N2`
+  (neue Stufe = Liste von Hand erweitern). Fehlende PNGs sind mit `LUMEN_REQUIRE_FIXTURES=1` FAIL,
+  sonst gezaehlter SKIP. Eingang ist nur `lumen_core::Adjustments` (`DevelopParams`), kein JSON.
 - **`LUMEN_REPO_ROOT`** ueberschreibt die Repo-Wurzel fuer Fixtures/Goldens (Binaries ausserhalb des
   Repos, z. B. auf CachyTop oder in der Windows-VM).
 - **Windows-Check**: rsync, dann auf testbox `desktop/scripts/build-windows.sh` (cargo-xwin, clang-cl),

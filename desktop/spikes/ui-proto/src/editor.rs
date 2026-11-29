@@ -7,7 +7,8 @@ use eframe::egui::{
     Vec2, pos2, vec2,
 };
 use eframe::egui_wgpu;
-use lumen_gpu::{Developer, Gpu, SourceTexture, ToneParams};
+use lumen_core::adjustments::Adjustments;
+use lumen_gpu::{DevelopParams, Developer, Gpu, SourceTexture};
 
 use crate::Decoded;
 
@@ -141,10 +142,10 @@ impl Editor {
         }
     }
 
-    pub fn tone(&self) -> ToneParams {
-        let v = &self.values;
-        ToneParams {
-            process_version: 2,
+    /// Die 10 Regler als Adjustments (PV2 wie `defaultAdjustments()`).
+    pub fn tone(&self) -> DevelopParams {
+        let v = self.values.map(f64::from);
+        DevelopParams::from_adjustments(&Adjustments {
             exposure: v[0],
             contrast: v[1],
             highlights: v[2],
@@ -153,7 +154,10 @@ impl Editor {
             blacks: v[5],
             temperature: v[6],
             tint: v[7],
-        }
+            vibrance: v[8],
+            saturation: v[9],
+            ..Adjustments::new_image()
+        })
     }
 
     /// Rendert neu, falls ein Regler sich geaendert hat.
@@ -162,7 +166,7 @@ impl Editor {
             return;
         }
         if let (Some(src), Some(t)) = (&self.src, &self.target) {
-            self.developer.render(gpu, src, &self.tone(), &t.view, t.size);
+            self.developer.render(gpu, src, &self.tone(), &t.view, [t.size.0, t.size.1]);
             self.last_submit = Some(Instant::now());
             self.renders += 1;
             self.dirty = false;

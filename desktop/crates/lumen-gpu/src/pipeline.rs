@@ -1,14 +1,15 @@
 //! Render-Pipeline fuer `develop.wgsl`.
 
+use lumen_core::adjustments::Adjustments;
 use wgpu::util::DeviceExt;
 
 use crate::device::{Gpu, SourceTexture};
-use crate::params::{ToneParams, Uniforms};
+use crate::params::{DevelopParams, Uniforms};
 use crate::shader::develop_wgsl;
 
 const READBACK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
-/// Entwickelt eine Quelltextur mit den Ton-Reglern in ein Ziel.
+/// Entwickelt eine Quelltextur mit `DevelopParams` in ein Ziel.
 ///
 /// Der Shader schreibt sRGB-kodierte Werte (wie WebGL in den RGBA8-
 /// Drawingbuffer). Ziel-Formate mit `*Srgb` wuerden ein zweites Mal kodieren.
@@ -108,7 +109,10 @@ impl Developer {
         });
         let uniforms = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("develop-uniforms"),
-            contents: bytemuck::bytes_of(&Uniforms::new(&ToneParams::default(), (1, 1))),
+            contents: bytemuck::bytes_of(&Uniforms::new(
+                &DevelopParams::from_adjustments(&Adjustments::new_image()),
+                [1, 1],
+            )),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         Developer {
@@ -125,9 +129,9 @@ impl Developer {
         &self,
         gpu: &Gpu,
         src: &SourceTexture,
-        p: &ToneParams,
+        p: &DevelopParams,
         target: &wgpu::TextureView,
-        size: (u32, u32),
+        size: [u32; 2],
     ) {
         let mut encoder = gpu
             .device
@@ -139,7 +143,7 @@ impl Developer {
     }
 
     /// Rendert in Quellgroesse und liest RGBA8 zurueck (Zeilen von oben).
-    pub fn render_to_rgba8(&self, gpu: &Gpu, src: &SourceTexture, p: &ToneParams) -> Vec<u8> {
+    pub fn render_to_rgba8(&self, gpu: &Gpu, src: &SourceTexture, p: &DevelopParams) -> Vec<u8> {
         let (w, h) = (src.width, src.height);
         let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("develop-readback-target"),
@@ -171,7 +175,7 @@ impl Developer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("develop-readback"),
             });
-        self.encode(gpu, pipeline, &mut encoder, src, p, &view, (w, h));
+        self.encode(gpu, pipeline, &mut encoder, src, p, &view, [w, h]);
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &target,
@@ -221,9 +225,9 @@ impl Developer {
         pipeline: &wgpu::RenderPipeline,
         encoder: &mut wgpu::CommandEncoder,
         src: &SourceTexture,
-        p: &ToneParams,
+        p: &DevelopParams,
         target: &wgpu::TextureView,
-        size: (u32, u32),
+        size: [u32; 2],
     ) {
         gpu.queue.write_buffer(
             &self.uniforms,
