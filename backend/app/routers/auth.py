@@ -69,6 +69,14 @@ async def get_profile(user: User = Depends(current_user)) -> ProfileOut:
     return ProfileOut.model_validate(user)
 
 
+def _normalize_profile_text(value: str | None) -> str | None:
+    """Profiltext vergleichbar machen: Rand-Leerzeichen weg, leer -> None."""
+    if value is None:
+        return None
+    stripped = value.strip()
+    return stripped or None
+
+
 @router.patch("/me/profile", response_model=ProfileOut)
 async def update_profile(
     payload: ProfileIn,
@@ -79,12 +87,18 @@ async def update_profile(
     # loescht ein PATCH, der z.B. nur bio schickt, stillschweigend den handle
     # (= oeffentlicher Marketplace-Creator-Name). exclude_unset trennt
     # "nicht gesendet" sauber von "explizit auf null gesetzt".
-    data = payload.model_dump(exclude_unset=True)
+    # Runde 3: vor dem Vergleich normalisieren (strip, leer -> None), damit
+    # bio "" als Leeren zaehlt und Rand-Leerzeichen keine Aenderung sind.
+    data = {
+        field: _normalize_profile_text(value)
+        for field, value in payload.model_dump(exclude_unset=True).items()
+    }
     # Runde 2: waehrend der Publish-Sperre (Meldungen/Auto-Hide) sind Handle
     # und Bio oeffentlich sichtbar und damit Spam-Flaeche. Leeren und
     # unveraendert Mitschicken bleiben erlaubt, Neues nicht.
     changes_public_text = any(
-        data[field] is not None and data[field] != getattr(user, field)
+        data[field] is not None
+        and data[field] != _normalize_profile_text(getattr(user, field))
         for field in ("handle", "bio")
         if field in data
     )

@@ -85,59 +85,6 @@ describe("ApiClient Edit-Revision", () => {
     expect(calls[2]?.url).toBe("http://x/images/img-1/edit?revision=0");
   });
 
-  it("laufender PUT: ein zweiter (keepalive-Flush) nutzt die erwartete Folgerevision", async () => {
-    const { client: seeded, calls: seededCalls } = queuedFetch([
-      [200, { ...editState(0), revision: 4 }],
-      [200, { revision: 5 }],
-      [200, { revision: 6 }],
-    ]);
-    await seeded.getImageEdit("img-1");
-    const first = seeded.putImageEdit("img-1", editState(0.1));
-    const second = seeded.putImageEdit("img-1", editState(0.2), { keepalive: true });
-    await Promise.all([first, second]);
-    expect(seededCalls[1]?.url).toBe("http://x/images/img-1/edit?revision=4");
-    expect(seededCalls[2]?.url).toBe("http://x/images/img-1/edit?revision=5");
-  });
-
-  it("laufender PUT scheitert: Flush mit 409 wird einmal mit bestaetigter Revision wiederholt", async () => {
-    const { client, calls } = queuedFetch([
-      [200, { ...editState(0), revision: 4 }],
-      [500, { detail: "kaputt" }],
-      [409, { detail: "geändert" }],
-      [200, { revision: 5 }],
-    ]);
-    await client.getImageEdit("img-1");
-    const first = client.putImageEdit("img-1", editState(0.1));
-    const flush = client.putImageEdit("img-1", editState(0.2), { keepalive: true });
-    await expect(first).rejects.toMatchObject({ status: 500 });
-    await expect(flush).resolves.toBeUndefined();
-    expect(calls.map((c) => c.url)).toEqual([
-      "http://x/images/img-1/edit",
-      "http://x/images/img-1/edit?revision=4",
-      "http://x/images/img-1/edit?revision=5",
-      "http://x/images/img-1/edit?revision=4",
-    ]);
-    expect(calls[3]?.init.keepalive).toBe(true);
-    expect(calls[3]?.init.body).toBe(JSON.stringify(editState(0.2)));
-    // Naechster Save baut auf der neuen Revision auf.
-    await expect(client.putImageEdit("img-1", editState(0.3))).rejects.toBeInstanceOf(ApiError);
-    expect(calls[4]?.url).toBe("http://x/images/img-1/edit?revision=5");
-  });
-
-  it("laufender PUT klappt: 409 des Flush ist ein echter Konflikt, keine Wiederholung", async () => {
-    const { client, calls } = queuedFetch([
-      [200, { ...editState(0), revision: 4 }],
-      [200, { revision: 5 }],
-      [409, { detail: "geändert" }],
-    ]);
-    await client.getImageEdit("img-1");
-    const first = client.putImageEdit("img-1", editState(0.1));
-    const flush = client.putImageEdit("img-1", editState(0.2), { keepalive: true });
-    await first;
-    await expect(flush).rejects.toMatchObject({ status: 409 });
-    expect(calls).toHaveLength(3);
-  });
-
   it("409 ohne laufenden PUT wird nicht wiederholt", async () => {
     const { client, calls } = queuedFetch([[409, { detail: "geändert" }]]);
     await expect(client.putImageEdit("img-1", editState(0.1))).rejects.toMatchObject({
@@ -151,6 +98,169 @@ describe("ApiClient Edit-Revision", () => {
     await expect(client.putImageEdit("img-1", editState(0.1))).rejects.toMatchObject({
       status: 409,
     });
+  });
+});
+
+/** fetch-Mock, dessen Antworten der Test einzeln freigibt. */
+function deferredFetch() {
+  const calls: Array<Call & { respond: (status: number, body: unknown) => void }> = [];
+  const fetchImpl: typeof fetch = (input, init) =>
+    new Promise<Response>((resolve) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      calls.push({
+        url,
+        init: init ?? {},
+        respond: (status, body) =>
+          resolve(
+            new Response(status === 204 ? null : JSON.stringify(body), {
+              status,
+              headers: { "Content-Type": "application/json" },
+            }),
+          ),
+      });
+    });
+  const client = createApiClient({ baseUrl: "http://x", getUser: () => null, fetch: fetchImpl });
+  return { client, calls };
+}
+
+type DeferredCalls = ReturnType<typeof deferredFetch>["calls"];
+
+/** Mikrotasks abarbeiten lassen (Promise-Ketten im Client). */
+async function settle() {
+  for (let i = 0; i < 20; i++) await Promise.resolve();
+}
+
+function call(calls: DeferredCalls, i: number) {
+  const c = calls[i];
+  if (!c) throw new Error(`Request ${i} fehlt`);
+  return c;
+}
+
+async function loadedAt(revision: number) {
+  const fx = deferredFetch();
+  const load = fx.client.getImageEdit("img-1");
+  await settle();
+  call(fx.calls, 0).respond(200, { ...editState(0), revision });
+  await load;
+  return fx;
+}
+
+describe("ApiClient Edit-Saves in Kette", () => {
+  it("zweiter PUT wartet auf den laufenden und nutzt dessen Revision", async () => {
+    const { client, calls } = await loadedAt(4);
+    const first = client.putImageEdit("img-1", editState(0.1));
+    const flush = client.putImageEdit("img-1", editState(0.2), { keepalive: true });
+    await settle();
+    // Flush geht erst nach der Antwort des ersten raus.
+    expect(calls).toHaveLength(2);
+    expect(call(calls, 1).url).toBe("http://x/images/img-1/edit?revision=4");
+    call(calls, 1).respond(200, { revision: 5 });
+    await first;
+    await settle();
+    expect(calls).toHaveLength(3);
+    expect(call(calls, 2).url).toBe("http://x/images/img-1/edit?revision=5");
+    expect(call(calls, 2).init.keepalive).toBe(true);
+    call(calls, 2).respond(200, { revision: 6 });
+    await flush;
+  });
+
+  it("Geraet X speichert dazwischen: der Folge-PUT bekommt 409 statt X zu ueberschreiben", async () => {
+    const { client, calls } = await loadedAt(4);
+    const first = client.putImageEdit("img-1", editState(0.1));
+    const flush = client.putImageEdit("img-1", editState(0.2), { keepalive: true });
+    await settle();
+    // Geraet X hat inzwischen Revision 5 geschrieben. Ein paralleles Laden
+    // (Bild erneut geoeffnet) liefert X' Revision, bevor der PUT antwortet ...
+    const reload = client.getImageEdit("img-1");
+    await settle();
+    call(calls, 2).respond(200, { ...editState(0.9), revision: 5 });
+    await reload;
+    // ... dann scheitert der erste PUT mit 409.
+    call(calls, 1).respond(409, { detail: "geändert" });
+    await expect(first).rejects.toMatchObject({ status: 409 });
+    await settle();
+    // Der Flush basiert auf Revision 4 und darf X' Revision nicht nutzen.
+    const puts = calls.filter((c) => c.init.method === "PUT");
+    expect(puts).toHaveLength(2);
+    expect(puts[1]?.url).toBe("http://x/images/img-1/edit?revision=4");
+    // Ein Save auf dem neu geladenen Stand wartet auf den Flush ...
+    const next = client.putImageEdit("img-1", editState(0.9));
+    await settle();
+    expect(calls.filter((c) => c.init.method === "PUT")).toHaveLength(2);
+    puts[1]?.respond(409, { detail: "geändert" });
+    await expect(flush).rejects.toMatchObject({ status: 409 });
+    await settle();
+    // ... und nutzt dann X' Revision aus dem Neuladen.
+    const last = calls[calls.length - 1];
+    expect(last?.url).toBe("http://x/images/img-1/edit?revision=5");
+    last?.respond(200, { revision: 6 });
+    await next;
+  });
+
+  it("laufender PUT scheitert ohne Konflikt: Folge-PUT nutzt die bestaetigte Revision", async () => {
+    const { client, calls } = await loadedAt(4);
+    const first = client.putImageEdit("img-1", editState(0.1));
+    const flush = client.putImageEdit("img-1", editState(0.2), { keepalive: true });
+    await settle();
+    call(calls, 1).respond(500, { detail: "kaputt" });
+    await expect(first).rejects.toMatchObject({ status: 500 });
+    await settle();
+    expect(call(calls, 2).url).toBe("http://x/images/img-1/edit?revision=4");
+    call(calls, 2).respond(200, { revision: 5 });
+    await expect(flush).resolves.toBeUndefined();
+    expect(calls).toHaveLength(3);
+  });
+
+  it("pagehide mit laufendem PUT: Flush sofort mit bestaetigter Revision, 409 wird hingenommen", async () => {
+    const { client, calls } = await loadedAt(4);
+    const first = client.putImageEdit("img-1", editState(0.1));
+    const flush = client.putImageEdit("img-1", editState(0.2), {
+      keepalive: true,
+      unloading: true,
+    });
+    await settle();
+    // Nicht warten — die Seite ist gleich weg. Nie eine Revision raten.
+    expect(calls).toHaveLength(3);
+    expect(call(calls, 2).url).toBe("http://x/images/img-1/edit?revision=4");
+    expect(call(calls, 2).init.keepalive).toBe(true);
+    call(calls, 1).respond(200, { revision: 5 });
+    await first;
+    call(calls, 2).respond(409, { detail: "geändert" });
+    await expect(flush).rejects.toMatchObject({ status: 409 });
+    expect(calls).toHaveLength(3);
+  });
+
+  it("nach pagehide-Flush wartet ein spaeterer PUT auf beide", async () => {
+    const { client, calls } = await loadedAt(4);
+    const first = client.putImageEdit("img-1", editState(0.1));
+    const flush = client.putImageEdit("img-1", editState(0.2), {
+      keepalive: true,
+      unloading: true,
+    });
+    const later = client.putImageEdit("img-1", editState(0.3));
+    await settle();
+    expect(calls).toHaveLength(3);
+    call(calls, 1).respond(500, { detail: "kaputt" });
+    await expect(first).rejects.toMatchObject({ status: 500 });
+    await settle();
+    expect(calls).toHaveLength(3);
+    call(calls, 2).respond(200, { revision: 5 });
+    await flush;
+    await settle();
+    expect(call(calls, 3).url).toBe("http://x/images/img-1/edit?revision=5");
+    call(calls, 3).respond(200, { revision: 6 });
+    await later;
+  });
+
+  it("pagehide ohne laufenden PUT sendet mit der bestaetigten Revision", async () => {
+    const { client, calls } = queuedFetch([
+      [200, { ...editState(0), revision: 4 }],
+      [200, { revision: 5 }],
+    ]);
+    await client.getImageEdit("img-1");
+    await client.putImageEdit("img-1", editState(0.2), { keepalive: true, unloading: true });
+    expect(calls[1]?.url).toBe("http://x/images/img-1/edit?revision=4");
   });
 });
 
@@ -217,5 +327,25 @@ describe("useEditAutosave Konflikt", () => {
     expect(screen.getByTestId("autosave-status")).toHaveTextContent(
       "an anderer Stelle geändert – der neuere Stand wurde geladen",
     );
+  });
+});
+
+describe("useEditAutosave pagehide", () => {
+  it("pagehide schickt den Flush als unloading, Unmount nicht", () => {
+    const putImageEdit = vi.fn(() => Promise.resolve());
+    const { rerender, unmount } = renderHook(
+      ({ st }: { st: ImageEditState }) => useEditAutosave({ putImageEdit }, "img-1", st),
+      { initialProps: { st: editState(0.1) } },
+    );
+    act(() => {
+      window.dispatchEvent(new Event("pagehide"));
+    });
+    expect(putImageEdit).toHaveBeenLastCalledWith("img-1", editState(0.1), {
+      keepalive: true,
+      unloading: true,
+    });
+    rerender({ st: editState(0.2) });
+    unmount();
+    expect(putImageEdit).toHaveBeenLastCalledWith("img-1", editState(0.2), { keepalive: true });
   });
 });

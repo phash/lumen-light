@@ -139,9 +139,9 @@ Selfhost-Server. Sie werden niemals an Dritte weitergegeben.
 Unter **Account**:
 
 - **Smart-Preset-Vorschlag** mit Gesichtserkennung — opt-in. Aktivierst
-  du den Toggle, laed dein Browser einmalig ein TF.js-Modell von
-  Googles CDN (Drittlandtransfer USA). Die eigentliche Erkennung laeuft
-  lokal; Bilder verlassen deinen Rechner nicht.
+  du den Toggle, lädt dein Browser einmalig ein TF.js-Modell vom
+  Lumen-Server — an Dritte geht dabei nichts. Die eigentliche Erkennung
+  läuft lokal; Bilder verlassen deinen Rechner nicht.
 - **Profil** — Handle und Bio, die im Marketplace neben deinen
   veroeffentlichten Presets erscheinen. E-Mail bleibt immer privat.
 - **Daten exportieren** — JSON-Export aller Daten (Profil, Presets,

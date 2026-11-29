@@ -81,7 +81,10 @@ describe("useEditAutosave", () => {
       window.dispatchEvent(new Event("pagehide"));
     });
     expect(putImageEdit).toHaveBeenCalledTimes(1);
-    expect(putImageEdit).toHaveBeenLastCalledWith("img-1", editState(0.1), { keepalive: true });
+    expect(putImageEdit).toHaveBeenLastCalledWith("img-1", editState(0.1), {
+      keepalive: true,
+      unloading: true,
+    });
 
     rerender({ id: "img-1", state: editState(0.2) });
     const spy = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
