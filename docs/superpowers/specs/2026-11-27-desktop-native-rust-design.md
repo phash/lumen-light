@@ -165,6 +165,16 @@ TS-Code:
 - `processVersion`-Semantik bleibt exakt: Edit ohne Version = 1, Preset
   ohne Version (`null`) lässt die Version des Bildes stehen, neue Bilder = 2.
 
+> **Nachtrag N1 (2026-11-29):** Die Datendateien bleiben in N1 an ihrem
+> heutigen Ort (`backend/schemas/`, `infra/lensfun/`) und wandern erst mit
+> der Abschaltung des Web-Editors (N9) nach `schemas/`, weil Backend
+> (`profile_groups.py`) und Web-Prod-Build (`frontend/Dockerfile`,
+> `.dockerignore`) sie bis dahin lesen (Plan N1, Builder-Ruling 1). N1
+> enthält keinen Editor-Store (kommt mit der Editor-UI in N3, N1 portiert
+> nur `history` und `ImageEditState::normalized()`) und keinen
+> Lighttable-Reducer `library_keys` mit Flächen (kommt mit N7, N1 portiert
+> `library_key_action`, `meta`, `next_grid_index`, `zoom`, `filter`).
+
 ### lumen-raw
 
 - **LibRaw 0.22 per FFI**, vendored und statisch gebaut (`cc` + `bindgen`).

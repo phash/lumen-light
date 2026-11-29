@@ -133,18 +133,33 @@ gesetzt — pytest läuft sonst gegen 429er.
 
 Native App in `desktop/` (Cargo-Workspace, Rust 1.100.0 via `rust-toolchain.toml`, Versionen `=x.y.z`
 gepinnt). Crates: `libraw-sys` (LibRaw 0.22.3 statisch, LGPL-2.1 oder CDDL), `lumen-raw` (Decode in Stufen,
-`box_downscale`), `lumen-gpu` (wgpu 30, WGSL-Port aus `shaders.ts`), `tools/bench` (`lumen-bench`).
+`box_downscale`), `lumen-gpu` (wgpu 30, WGSL-Port aus `shaders.ts`), `lumen-core` (reine Editor- und
+Bibliothekslogik aus `frontend/src/{editor,library}`, kein I/O, kein GPU), `tools/bench` (`lumen-bench`).
 `spikes/ui-proto` = egui-Wegwerf-Prototyp, eigener Workspace, nicht in `make ci`.
 Decode-/Golden-Tests SKIPpen ohne `tests-fixtures/raw-samples`; `ci.sh` holt den Korpus
 (`scripts/fetch-test-images.sh`) und setzt `LUMEN_REQUIRE_FIXTURES=1` (dann Pflicht, `checked > 0`).
-**Gotcha:** Es gibt keinen Konstanten-Sync-Test WGSL <-> `tonemap.ts`; Drift faellt erst bei
-Golden-Neugenerierung auf.
+Konstanten-Sync WGSL <-> `tonemap.ts` laeuft ueber `lumen-core`: `tests/wgsl_sync.rs` vergleicht die
+`TM_*`-Konstanten im WGSL bitgenau mit `lumen_core::tonemap`, die ihrerseits per Vektoren gegen TS geprueft sind.
 Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Ergebnis
 `docs/superpowers/specs/2026-11-27-n0-spike-results.md`.
 
 - **LibRaw ist Submodule**: nach Clone `git submodule update --init`, sonst bricht `build.rs` ab.
   bindgen braucht libclang samt Resource-Headern (Ubuntu: `libclang-common-21-dev`).
-- **CI**: `make -C desktop ci` (fmt --check, clippy -D warnings, test). Root-`ci.sh` = Desktop +
+- **`lumen-core` (N1)**: ein Modul pro TS-Modul; der TS-Code ist das Orakel. `frontend/scripts/vectors/<modul>.ts`
+  ruft die echten TS-Funktionen auf und schreibt `desktop/crates/lumen-core/tests/fixtures/<modul>.json`
+  (`cd frontend && pnpm vectors`, vitest-Runner `vitest.vectors.config.ts`); `LUMEN_VECTORS_CHECK=1 pnpm vectors`
+  vergleicht nur und scheitert bei Drift (laeuft in `ci.sh`, Toleranz 1e-14 relativ wegen libm-ulp zwischen
+  Node-Builds; PNG-Beilagen pixelgenau). Je Modul ein Rust-Test `tests/<modul>.rs`, `NaN`/`Infinity`/`-0`
+  als Strings (`common::num`). TS-Logik aendern = Vektoren neu schreiben (auf testbox, sonst libm-Drift) +
+  Rust nachziehen. Fixture-Budget 2 MiB als Test (`tests/fixture_budget.rs`, aktuell fast voll: neue Vektoren
+  erst andere Fixtures verkleinern). JS-Zahlensemantik nur ueber `lumen_core::js` (`max`/`min`/`round`/
+  `to_fixed`/`fmt_number`), nie `f64::max`. `profile_yaml.rust-out.json` per `LUMEN_BLESS=1 cargo test -p
+  lumen-core --test profile_yaml`. Datenquellen per `include_str!` von ihrem heutigen Ort (Builder-Ruling 1):
+  `backend/schemas/edit-groups.json`, `backend/schemas/adjustments.schema.json` (Schema-Sync-Test),
+  `infra/lensfun/profiles.json` — sie wandern erst mit der Web-Abschaltung (N9) nach `schemas/`.
+  Kein Editor-Store und kein Lighttable-Reducer in N1 (kommen mit N3 bzw. N7). Plan + Rulings:
+  `docs/superpowers/plans/2026-11-28-n1-lumen-core.md`, Bestandsaufnahme `...-n1-core-inventory.md`.
+- **CI**: `make -C desktop ci` (fmt --check, clippy -D warnings, test, deny). Root-`ci.sh` = Desktop +
   Frontend + Backend-Gates (Pruefschritt fuer tb-ci). Nur auf testbox ueber tb-run:
   `ssh testbox "tb-run 'lumen:ci (cachytop)' -- bash -lc 'cd ~/work/lumen && ./ci.sh'"` (vorher rsync).
 - **Goldens** = Look-Referenz aus dem WebGL-Renderer: `frontend/golden/` + `cd frontend && pnpm golden`
@@ -437,7 +452,7 @@ GitHub Actions sind abgeschaltet. E2E nicht in der Pipeline (Stack-Compose dauer
 
 ## Aktueller Stand
 
-- **Phase N (Desktop, Rust)**: N0-Spike fertig (S1 gruen mit offenem Handtest, S2/S4/S5 gruen, S3 gelb: voller Decode Z6III 1,76 s > 1,5 s), Go/No-Go liegt bei Manuel. Branch `feat/desktop-native`.
+- **Phase N (Desktop, Rust)**: N1 `lumen-core` fertig (2026-11-29, Referenzvektoren gruen). N0-Spike fertig (S1 gruen mit offenem Handtest, S2/S4/S5 gruen, S3 gelb: voller Decode Z6III 1,76 s > 1,5 s), Go/No-Go liegt bei Manuel. Branch `feat/desktop-native`.
 - **Phase H**: H1 Prozessversion 2, H1b 16-bit-RAW/Half-Float-Textur und H2 Lighttable komplett (H2a Vorschaubilder, H2b Raster/Sterne/Labels/Filter, H2c Lupe/Vergleich/Einzeltasten, H2d Zoom 1:1/Listen-Tasten/„Ohne Label"/Filter in der URL).
 - **Phase E komplett**: HSL (E1), Tonkurve (E2), Sharpening + Noise (E3), Face-Detection (E4, opt-in), Auto-Straighten (E5).
 - **Phase F1 komplett**: Preset-Marketplace mit Backend (Migration 005, 7 Endpunkte, Auto-Hide), Frontend (Marketplace-Page, Detail-Modal, PresetDialog-Publish-Toggle, Account-Profil + veroeffentlichte Presets).
