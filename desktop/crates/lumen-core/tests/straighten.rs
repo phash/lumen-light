@@ -20,7 +20,7 @@ fn fx() -> Fixture {
 
 /// PNG-Beilage -> RGBA8 (Exporter schreibt nur RGBA8).
 fn read_png(name: &str) -> (u32, u32, Vec<u8>) {
-    let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+    let path = common::fixture_path(name).display().to_string();
     let file = std::fs::File::open(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
     let mut reader = png::Decoder::new(std::io::BufReader::new(file))
         .read_info()

@@ -243,6 +243,72 @@ TS-Code:
 - Export: dieselben Passes in Kacheln auf voller Auflösung, Readback in
   16 bit, dann `lumen-export`.
 
+> **Nachtrag N2 (2026-11-29, Abschluss lumen-raw + lumen-gpu).** Plan
+> `docs/superpowers/plans/2026-11-29-n2-raw-gpu.md`, Messwerte und Rulings
+> im Ledger `...-n2-ledger.md`. Die Builder-Rulings, die diese Spec
+> konkretisieren:
+>
+> **10 Grundregler (Ruling 1, F5):** Belichtung, Kontrast, Lichter, Tiefen,
+> Weiß, Schwarz, Temperatur, Tönung, Dynamik, Sättigung — die Gruppen
+> „Licht“ und „Farbe“ ohne Lichterrettung (die kommt mit N5).
+>
+> **HSL-Mischer in N2 (Ruling 2, F5):** Stufe 7 (Dynamik/Sättigung) und 7b
+> (HSL-Mischer) sind im GLSL ein Block, der jedes Pixel rgb→hsl→rgb rechnet.
+> Beide sind portiert; die Tonkurve (7c, zweite Textur) bleibt N3. Damit
+> sind 18 Golden-Sets umsetzbar: 2 × 18 + 6 × 3 = 54 Vergleiche, grün auf
+> anv, llvmpipe, radv und (Task 14) DX12-WARP. Die übrigen 5 Sets sind
+> gezählte SKIPs mit Meilenstein, abgeleitet aus `pending_stages`.
+>
+> **Konstanten per Codegen (Ruling 5):** `lumen-gpu` hängt an `lumen-core`;
+> `develop_wgsl()` = generiertes Prelude (`const NAME: f32 = …;` aus der
+> Codegen-Tabelle) + `develop.wgsl`, das diese Konstanten nicht selbst
+> deklariert. Der Text-Sync-Test `wgsl_sync.rs` ist weg. Die Kette ist
+> core → WGSL per Codegen und TS → core per N1-Vektoren; die HSL-Gains sind
+> TS-seitig über das Golden `hsl-mix` gedeckt, `LOCAL_CONTRAST_GAIN` erst
+> mit der Stufe in N5. Der PV1-Block ist als insta-Snapshot eingefroren.
+>
+> **Proxy (Ruling 7, ersetzt durch F3):** Der Proxy kommt aus dem vollen
+> Decode (`box_downscale(voll, proxy_long_edge(Anzeige, DPR))`, max. 2560)
+> und wird nie gegen den vollen Decode getauscht, weil Schärfen,
+> Rauschminderung und lokaler Kontrast in Texeln rechnen. Neuaufbau bei
+> Größen- oder DPR-Wechsel ist Sache der App (N3).
+>
+> **Was N2 nicht baut (Ruling 9):** Nachbarbilder vorab dekodieren und
+> 1:1-Ausschnitt kommen mit der Lupe (N7), Kachel-Export mit N8. N2 liefert
+> die Grundlage: `open_staged` mit Abbruch und `Developer::render` in jede
+> Zielgröße.
+>
+> **Metadaten (Ruling 11, F6):** LibRaw für RAW, kamadak-exif für
+> JPEG/TIFF; `RawMeta` hat typisierte Felder (Objektiv, Aufnahmezeit,
+> EXIF-Orientierung, Kompression). Der Schlüssel-Wert-Trait
+> `MetadataReader` der Plugin-Spec kommt mit dem Katalog in N6.
+>
+> **Benchmark-Gate (Ruling 12):** `lumen-bench --gate testbox|reference`
+> statt `criterion` (kein Pass/Fail, keine GPU-Zeitstempel). testbox
+> 300 / 2 000 / 3 000 ms und `core_p95` < 8 ms hart; reference (CachyTop)
+> die Spec-Werte 150 / 1 000 / 1 500 / 8 ms, „Ziel < 0,5 s“ als Warnung.
+> `core_p95` wird nur auf Hardware-Adaptern gewertet (WARP/lavapipe: SKIP).
+> Decode-Grenzen über den Median aus 5 Läufen, ein Fehlschlag wird einmal
+> wiederholt.
+>
+> **Antworten Manuel (2026-11-29):** F0 N0 ist Go. F1 ΔE2000 < 1 gilt pro
+> Bild (Mittelwert); der Pixel-Modus (`LUMEN_DE_MODE=pixel`) existiert und
+> berichtet, schlägt aber CI nicht fehl. F2 Fuji X-Trans voller Decode
+> ≈ 2,6 s ist eine bekannte v1-Einschränkung (das 1,5-s-Ziel gilt für den
+> Z6III). F2b Voller Decode Z6III ≥ 1,5 s wird mit Zahlen festgehalten,
+> nie durch schlechteres Demosaic erkauft (gemessen: 1,12–1,16 s auf der
+> 680M, grün). F3 Qualität vor Tempo: Proxy aus dem vollen Decode (siehe
+> lumen-raw). F4 Korpus auf testbox unter `/srv/tbdata`, Skript und Tests
+> scheitern klar, wenn die Platte fehlt. F5 bestätigt (siehe oben). F6
+> `MetadataReader` in N6. F7 mmap nur für Kopf und Vorschau, Decode auf
+> einer Kopie.
+>
+> **Noch offen bei Manuel:** F8 „bearbeitbar“ 1,13–1,18 s auf der 680M
+> (Grenze 1 s, Reference-Gate rot); F9 Zeitstempel im laufenden
+> eframe-Fenster nicht gesehen (weiter mit N3); F10 `core_p95` 9,2 ms auf
+> der UHD 630 auf dem echten Z6III-Proxy (Grenze 8 ms, testbox-Gate rot;
+> Drag-Proxy ist für N3 vorgemerkt, Ruling 8).
+
 ### lumen-catalog
 
 - **Ein zentraler Katalog** wie bei Lightroom Classic:

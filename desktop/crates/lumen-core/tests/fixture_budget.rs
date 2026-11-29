@@ -2,6 +2,8 @@
 //! hoechstens 2 MiB. Schlaegt fehl, sobald ein neuer Vektorsatz das Budget
 //! sprengt, statt erst beim manuellen `du -sh` in Task 15.
 
+mod common;
+
 const BUDGET_BYTES: u64 = 2 * 1024 * 1024;
 
 fn groesse(dir: &std::path::Path) -> u64 {
@@ -20,7 +22,7 @@ fn groesse(dir: &std::path::Path) -> u64 {
 
 #[test]
 fn fixtures_im_budget() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let dir = common::fixture_path("");
     let sum = groesse(&dir);
     assert!(
         sum <= BUDGET_BYTES,

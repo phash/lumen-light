@@ -2,8 +2,29 @@
 //! Jede Integrationstest-Datei bindet ihn mit `mod common;` ein; nicht jede nutzt alles.
 #![allow(dead_code)]
 
+use std::path::PathBuf;
+
 use serde::Deserialize;
 use serde_json::Value;
+
+/// Repo-Wurzel zur Laufzeit: `LUMEN_REPO_ROOT` gewinnt (Testbinary auf einem
+/// anderen Rechner, z. B. Windows-VM), sonst der Compile-Zeit-Pfad. Gleiche
+/// Regel wie `lumen_raw::testutil::repo_path` und die lumen-gpu-Goldens.
+pub fn repo_root() -> PathBuf {
+    match std::env::var_os("LUMEN_REPO_ROOT") {
+        Some(p) => PathBuf::from(p),
+        None => PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.."),
+    }
+}
+
+/// Datei unter `desktop/crates/lumen-core/tests/fixtures/` (Laufzeit-Pfad).
+/// `include_str!`-Fixtures (Makro `fixture!`) sind ins Binary eingebettet und
+/// brauchen das nicht.
+pub fn fixture_path(name: &str) -> PathBuf {
+    repo_root()
+        .join("desktop/crates/lumen-core/tests/fixtures")
+        .join(name)
+}
 
 #[derive(Debug, Deserialize)]
 pub struct Fixture {
@@ -38,12 +59,9 @@ macro_rules! fixture {
 
 /// Laedt `tests/fixtures/<module>.json` zur Laufzeit.
 pub fn load(module: &str) -> Fixture {
-    let path = format!(
-        "{}/tests/fixtures/{module}.json",
-        env!("CARGO_MANIFEST_DIR")
-    );
+    let path = fixture_path(&format!("{module}.json"));
     let text = std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("Fixture {path} nicht lesbar: {e}"));
+        .unwrap_or_else(|e| panic!("Fixture {} nicht lesbar: {e}", path.display()));
     parse(module, &text)
 }
 

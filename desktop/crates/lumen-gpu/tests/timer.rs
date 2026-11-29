@@ -158,9 +158,17 @@ fn zeitstempel_wenn_verfuegbar() {
         "core_p95 {p95:.3} ms auf {} ({:?}), {w}x{h}",
         gpu.adapter_info.name, gpu.adapter_info.device_type
     );
+    // Plausibilitaetsgrenze: Hardware < 100 ms; ein Software-Adapter (WARP,
+    // llvmpipe) hat auch Zeitstempel, rechnet aber auf der CPU (WARP in der
+    // Windows-VM: ~0,8 s pro Frame). Gewertet wird core_p95 dort ohnehin nicht.
+    let grenze = if gpu.adapter_info.device_type == wgpu::DeviceType::Cpu {
+        10_000.0
+    } else {
+        100.0
+    };
     assert!(
-        p95 > 0.0 && p95 < 100.0,
-        "core_p95 {p95} ms ausserhalb (0, 100)"
+        p95 > 0.0 && p95 < grenze,
+        "core_p95 {p95} ms ausserhalb (0, {grenze})"
     );
 }
 

@@ -29,8 +29,8 @@ fn fx() -> Fixture {
 const BEILAGE_SEITE: u64 = 80;
 
 fn sidecar(name: &str) -> Vec<u8> {
-    let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
-    std::fs::read(&path).unwrap_or_else(|e| panic!("Beilage {path} nicht lesbar: {e}"))
+    let path = common::fixture_path(name);
+    std::fs::read(&path).unwrap_or_else(|e| panic!("Beilage {} nicht lesbar: {e}", path.display()))
 }
 
 /// Pixel eines Falls: base64 (`data`) oder Beilage (`sidecar`).

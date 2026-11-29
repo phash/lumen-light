@@ -60,11 +60,9 @@ fn zielgroesse_rundet_wie_harness() {
 /// lumen-core-Fixtures, ein gemeinsames Budget).
 #[test]
 fn verkleinerung_bitgleich_wie_ts() {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../lumen-core/tests/fixtures/raw_pixels.json"
-    );
-    let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let path =
+        lumen_raw::testutil::repo_path("desktop/crates/lumen-core/tests/fixtures/raw_pixels.json");
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     let f: serde_json::Value = serde_json::from_str(&text).expect("JSON");
     assert_eq!(f["generator"], "frontend/scripts/vectors");
     let u16s = |v: &serde_json::Value| -> Vec<u16> {

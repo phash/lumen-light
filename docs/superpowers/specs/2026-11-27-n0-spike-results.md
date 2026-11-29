@@ -373,7 +373,8 @@ Geprueft in den Quellen `egui-wgpu-0.37.0/src/setup.rs`, `src/lib.rs`, `src/wini
   Frame-Callbacks, siehe CLAUDE.md egui-Gotchas). Nachholen, wenn Manuel am Rechner ist:
   `ui-proto --bench <out.json> tests-fixtures/raw-samples/Nikon_Z6III_lossless.NEF`, im JSON
   `timestamps: true` und `core_p95_ms` (nicht null) pruefen. **Stand: offen (F9), der
-  eframe-Zeitstempelpfad gilt bis dahin als nicht verifiziert.** Offen bis Task 14, sonst N3.
+  eframe-Zeitstempelpfad gilt bis dahin als nicht verifiziert.** Stand Task 14 (2026-11-29): nicht
+  nachgeholt, weiter mit N3 (erste echte eframe-App, N2-Ledger „Deferred minors“).
 - **Device lost:** egui-wgpu 0.37 setzt **keinen** Device-lost-Callback und baut weder Geraet
   noch Renderer neu. `RenderState` entsteht einmal beim Start; der einzige
   Wiederherstellungsweg betrifft die Surface (`on_surface_status`: `Outdated` -> Reconfigure,

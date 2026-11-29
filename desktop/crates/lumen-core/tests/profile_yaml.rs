@@ -347,10 +347,9 @@ fn rust_ausgabe_aktuell() {
         "profiles": profiles,
     });
     let text = format!("{}\n", serde_json::to_string_pretty(&doc).expect("JSON"));
-    let path = format!(
-        "{}/tests/fixtures/profile_yaml.rust-out.json",
-        env!("CARGO_MANIFEST_DIR")
-    );
+    let path = common::fixture_path("profile_yaml.rust-out.json")
+        .display()
+        .to_string();
     if std::env::var("LUMEN_BLESS").as_deref() == Ok("1") {
         std::fs::write(&path, &text).expect("schreiben");
         return;
