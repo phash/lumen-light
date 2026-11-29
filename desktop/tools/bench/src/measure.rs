@@ -264,7 +264,6 @@ pub fn frame_adjustments() -> Result<Adjustments, String> {
 pub struct FrameMeasure {
     pub json: Value,
     pub core_p95_ms: Option<f64>,
-    pub timestamps: bool,
 }
 
 /// GPU-Zeit des Develop-Passes auf `proxy`: `core_p95` aus `GpuTimer`
@@ -339,7 +338,6 @@ pub fn bench_frame(gpu: &Gpu, proxy: &Rgb16Image) -> Result<FrameMeasure, String
             "adapter": adapter_json(gpu),
         }),
         core_p95_ms,
-        timestamps: timer.is_some(),
     })
 }
 

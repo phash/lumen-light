@@ -18,7 +18,10 @@ mod measure;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use gate::{AdapterSummary, BenchResult, GateProfile, GateReport, check_gate, only_decode_failed};
+use gate::{
+    AdapterSummary, BenchResult, GateProfile, GateReport, check_gate, device_timestamps,
+    only_decode_failed,
+};
 use lumen_gpu::Gpu;
 use lumen_raw::DecoderRegistry;
 use measure::{FileMeasure, FrameMeasure, bench_frame, bench_preview, guarded, measure_file};
@@ -108,14 +111,21 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, String> {
     Ok(a)
 }
 
-/// Messergebnis fuer das Gate aus Datei- und Frame-Messung.
-fn bench_result(file: &FileMeasure, frame: Option<&FrameMeasure>, gpu: &Gpu) -> BenchResult {
+/// Messergebnis fuer das Gate aus Datei- und Frame-Messung. `timestamps`
+/// kommt vom Geraet: eine gescheiterte Frame-Messung darf `core_p95` nicht
+/// in ein SKIP verwandeln.
+fn bench_result(
+    file: &FileMeasure,
+    frame: &Result<FrameMeasure, String>,
+    gpu: &Gpu,
+) -> BenchResult {
     BenchResult {
         preview_ms: file.preview_ms,
         editable_ms: file.editable_ms,
         full_ms: file.full_ms,
-        core_p95_ms: frame.and_then(|f| f.core_p95_ms),
-        timestamps: frame.is_some_and(|f| f.timestamps),
+        core_p95_ms: frame.as_ref().ok().and_then(|f| f.core_p95_ms),
+        timestamps: device_timestamps(gpu.device.features()),
+        frame_error: frame.as_ref().err().cloned(),
         adapter: AdapterSummary {
             name: gpu.adapter_info.name.clone(),
             device_type: gpu.adapter_info.device_type,
@@ -129,22 +139,17 @@ fn measure_with_frame(
     runs: usize,
     gpu: Option<&Gpu>,
     registry: &Arc<DecoderRegistry>,
-) -> (FileMeasure, Option<FrameMeasure>, Value) {
+) -> (FileMeasure, Result<FrameMeasure, String>, Value) {
     eprintln!("[bench] {path}");
     let file = measure_file(path, runs, gpu, registry);
-    let (frame, frame_json) = match (gpu, &file.proxy) {
-        (Some(gpu), Some(proxy)) => match guarded(|| bench_frame(gpu, proxy)) {
-            Ok(f) => {
-                let j = f.json.clone();
-                (Some(f), j)
-            }
-            Err(e) => (None, json!({ "error": e })),
-        },
-        (None, _) => (None, json!({ "error": "kein GPU-Adapter" })),
-        (_, None) => (
-            None,
-            json!({ "error": "kein Proxy fuer die Frame-Messung" }),
-        ),
+    let frame = match (gpu, &file.proxy) {
+        (Some(gpu), Some(proxy)) => guarded(|| bench_frame(gpu, proxy)),
+        (None, _) => Err("kein GPU-Adapter".to_string()),
+        (_, None) => Err("kein Proxy fuer die Frame-Messung".to_string()),
+    };
+    let frame_json = match &frame {
+        Ok(f) => f.json.clone(),
+        Err(e) => json!({ "error": e }),
     };
     (file, frame, frame_json)
 }
@@ -180,7 +185,7 @@ fn run_gate(args: &Args, profile: GateProfile) -> ExitCode {
     );
     let registry = Arc::new(DecoderRegistry::with_builtin());
     let (mut file, frame, frame_json) = measure_with_frame(path, args.runs, Some(&gpu), &registry);
-    let mut result = bench_result(&file, frame.as_ref(), &gpu);
+    let mut result = bench_result(&file, &frame, &gpu);
     let mut report = check_gate(&result, &limits);
     let mut first = None;
     if only_decode_failed(&report, &result, &limits) {
@@ -191,7 +196,7 @@ fn run_gate(args: &Args, profile: GateProfile) -> ExitCode {
         );
         first = Some((file.json.clone(), report_json(&report)));
         file = measure_file(path, args.runs, Some(&gpu), &registry);
-        result = bench_result(&file, frame.as_ref(), &gpu);
+        result = bench_result(&file, &frame, &gpu);
         report = check_gate(&result, &limits);
     }
     print_report(profile, &report);

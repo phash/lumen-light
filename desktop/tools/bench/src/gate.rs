@@ -81,9 +81,17 @@ pub struct BenchResult {
     pub editable_ms: Option<f64>,
     pub full_ms: Option<f64>,
     pub core_p95_ms: Option<f64>,
-    /// Geraet hat `TIMESTAMP_QUERY` (sonst gibt es kein `core_p95`).
+    /// Geraet hat `TIMESTAMP_QUERY` (sonst gibt es kein `core_p95`); kommt
+    /// vom Geraet (`device_timestamps`), nicht aus der Frame-Messung.
     pub timestamps: bool,
+    /// Grund, wenn die Frame-Messung (`bench_frame`) gescheitert ist.
+    pub frame_error: Option<String>,
     pub adapter: AdapterSummary,
+}
+
+/// `true`, wenn das Geraet mit `TIMESTAMP_QUERY` angelegt wurde.
+pub fn device_timestamps(features: wgpu::Features) -> bool {
+    features.contains(wgpu::Features::TIMESTAMP_QUERY)
 }
 
 /// Ergebnis des Gates, je Eintrag eine deutsche Zeile; `failures` leer = bestanden.
@@ -153,14 +161,18 @@ pub fn check_gate(result: &BenchResult, limits: &GateLimits) -> GateReport {
     }
     match core_skip(result) {
         Some(skip) => r.skips.push(skip.to_string()),
-        None => stufe(
-            &mut r.failures,
-            "core_p95",
-            result.core_p95_ms,
-            limits.core_p95_ms,
-        ),
+        None => core_stufe(&mut r.failures, result, limits),
     }
     r
+}
+
+/// `core_p95` auf Hardware mit Zeitstempeln: eine gescheiterte
+/// Frame-Messung ist ein Fehler mit ihrem Grund, kein SKIP.
+fn core_stufe(failures: &mut Vec<String>, result: &BenchResult, limits: &GateLimits) {
+    match &result.frame_error {
+        Some(e) => failures.push(format!("FEHLER core_p95 fehlt (Frame-Messung: {e})")),
+        None => stufe(failures, "core_p95", result.core_p95_ms, limits.core_p95_ms),
+    }
 }
 
 /// `true`, wenn das Gate rot ist und nur Decode-Ziele verfehlt sind (dann
@@ -173,12 +185,7 @@ pub fn only_decode_failed(report: &GateReport, result: &BenchResult, limits: &Ga
     }
     let mut core = Vec::new();
     if core_skip(result).is_none() {
-        stufe(
-            &mut core,
-            "core_p95",
-            result.core_p95_ms,
-            limits.core_p95_ms,
-        );
+        core_stufe(&mut core, result, limits);
     }
     core.is_empty()
 }
@@ -194,6 +201,7 @@ mod tests {
             full_ms: Some(full),
             core_p95_ms: Some(core),
             timestamps: true,
+            frame_error: None,
             adapter: AdapterSummary {
                 name: "AMD Radeon 680M (RADV REMBRANDT)".to_string(),
                 device_type: wgpu::DeviceType::IntegratedGpu,
@@ -292,6 +300,38 @@ mod tests {
             &kein_core,
             &GateProfile::Testbox.limits()
         ));
+    }
+
+    #[test]
+    fn fehlgeschlagene_frame_messung_ist_fehler() {
+        // Hardware mit Zeitstempeln, aber bench_frame scheitert: kein SKIP,
+        // genau ein core_p95-Fehler mit dem Grund, keine Wiederholung.
+        let l = GateProfile::Testbox.limits();
+        let mut e = ergebnis(182.0, 1650.0, 1620.0, 0.0);
+        e.core_p95_ms = None;
+        e.frame_error = Some("pending_stages nicht leer".to_string());
+        let r = check_gate(&e, &l);
+        assert!(r.skips.is_empty(), "{:?}", r.skips);
+        assert_eq!(r.failures.len(), 1, "{:?}", r.failures);
+        assert_eq!(
+            r.failures[0],
+            "FEHLER core_p95 fehlt (Frame-Messung: pending_stages nicht leer)"
+        );
+        assert!(!only_decode_failed(&r, &e, &l));
+        // Software-Adapter bleibt SKIP, auch wenn die Frame-Messung scheitert.
+        e.adapter.device_type = wgpu::DeviceType::Cpu;
+        let r = check_gate(&e, &l);
+        assert!(r.failures.is_empty(), "{:?}", r.failures);
+        assert_eq!(
+            r.skips,
+            vec!["SKIP core_p95 (Software-Adapter)".to_string()]
+        );
+    }
+
+    #[test]
+    fn zeitstempel_kommen_vom_geraet() {
+        assert!(device_timestamps(wgpu::Features::TIMESTAMP_QUERY));
+        assert!(!device_timestamps(wgpu::Features::empty()));
     }
 
     #[test]
