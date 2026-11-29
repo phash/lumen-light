@@ -1,5 +1,5 @@
 //! Oeffnen in drei Stufen (`open_staged`): Reihenfolge, Abbruch, Zeiten,
-//! gemeinsames Entpacken fuer Half und Full (Ruling 17), Proxy-Groesse.
+//! Proxy aus dem vollen Decode (Entscheidung F3), Proxy-Groesse.
 
 #[path = "common/tiff_builder.rs"]
 mod tiff_builder;
@@ -92,13 +92,7 @@ fn abweichung(a: &Rgb16Image, b: &Rgb16Image) -> (f64, f64) {
 
 /// Bit-gleich, sonst innerhalb der `source_parity`-Grenzen, aber nur, wenn
 /// schon zwei einfache Decodes derselben Stufe voneinander abweichen.
-fn gleich_oder_toleranz(
-    was: &str,
-    ist: &Rgb16Image,
-    soll: &Rgb16Image,
-    pfad: &Path,
-    m: DecodeMode,
-) {
+fn gleich_oder_toleranz(was: &str, ist: &Rgb16Image, soll: &Rgb16Image, pfad: &Path) {
     assert_eq!(
         (ist.width, ist.height),
         (soll.width, soll.height),
@@ -108,12 +102,7 @@ fn gleich_oder_toleranz(
         eprintln!("{was}: bit-gleich");
         return;
     }
-    let (zweit, _) = decode(pfad, m).expect("zweiter Decode");
-    let zweit = if m == DecodeMode::Half {
-        box_downscale(&zweit, soll.width.max(soll.height))
-    } else {
-        zweit
-    };
+    let (zweit, _) = decode(pfad, DecodeMode::Full).expect("zweiter Decode");
     assert_ne!(
         zweit.data, soll.data,
         "{was}: weicht ab, obwohl zwei einfache Decodes bit-gleich sind"
@@ -322,28 +311,9 @@ fn korpus_dekodierbar() -> Vec<String> {
         .collect()
 }
 
-/// Was eine Datei fuer LibRaw ist (vor `set_half_size`).
-struct Masse {
-    /// Bayer mit ungerader Kante: der Half-Lauf rundet (`open.cpp:1366-1373`).
-    rundet: bool,
-    xtrans: bool,
-}
-
-/// Ruling 17 fuer eine Datei: Full nach Half auf demselben Handle ==
-/// frischer `decode(_, Full)`, Editable == `box_downscale(decode(_, Half))`.
-fn half_dann_full_wie_frisch(name: &str, path: &Path) -> Masse {
-    let (w, h, filters) = lumen_raw::__libraw_sizes(path).expect("LibRaw oeffnet");
-    let rundet = filters >= 1000 && (w % 2 == 1 || h % 2 == 1);
-    let xtrans = filters == 9;
-    eprintln!(
-        "{name}: rawdata.sizes {w}x{h}, filters {filters:#x}{}{}",
-        if rundet {
-            ", Half rundet auf gerade Masse"
-        } else {
-            ""
-        },
-        if xtrans { ", X-Trans" } else { "" }
-    );
+/// F3 fuer eine Datei: Full == frischer `decode(_, Full)`, Editable ==
+/// `box_downscale(Full, 2560)` bit-gleich (dieselben Pixel).
+fn proxy_aus_vollem(name: &str, path: &Path) -> (Rgb16Image, Rgb16Image) {
     let open = open_staged(path.to_owned(), OpenOptions::default(), registry());
     let mut editable = None;
     let mut full = None;
@@ -358,48 +328,35 @@ fn half_dann_full_wie_frisch(name: &str, path: &Path) -> Masse {
     let proxy = editable.unwrap_or_else(|| panic!("{name}: kein Editable"));
     let image = full.unwrap_or_else(|| panic!("{name}: kein Full"));
     let (voll, _) = decode(path, DecodeMode::Full).expect("voller Decode");
-    gleich_oder_toleranz(
-        &format!("{name} Full"),
-        &image,
-        &voll,
-        path,
-        DecodeMode::Full,
+    gleich_oder_toleranz(&format!("{name} Full"), &image, &voll, path);
+    assert_eq!(
+        proxy,
+        box_downscale(&image, PROXY_MAX_LONG_EDGE),
+        "{name}: Editable ist nicht der verkleinerte volle Decode"
     );
-    let (halb, _) = decode(path, DecodeMode::Half).expect("Half-Decode");
-    let halb = box_downscale(&halb, PROXY_MAX_LONG_EDGE);
-    gleich_oder_toleranz(
-        &format!("{name} Editable"),
-        &proxy,
-        &halb,
-        path,
-        DecodeMode::Half,
+    eprintln!(
+        "{name}: Proxy {}x{} aus Full {}x{}",
+        proxy.width, proxy.height, image.width, image.height
     );
-    Masse { rundet, xtrans }
+    (proxy, image)
 }
 
-/// Ruling 17 fuer den ganzen Korpus, auch X-Trans (filters 9, ohne Rundung).
-/// Kein Korpus-Sensor hat ungerade Masse; das deckt
-/// `half_rundet_ungerade_bayer_masse` ab.
+/// F3 fuer den ganzen dekodierbaren Korpus, auch X-Trans.
 #[test]
-fn voll_aus_gleichem_entpacken() {
+fn proxy_aus_vollem_decode() {
     let namen = korpus_dekodierbar();
     assert_eq!(namen.len(), KORPUS_DEKODIERBAR, "Manifest: {namen:?}");
-    let (mut checked, mut ungerade, mut xtrans) = (0, 0, 0);
+    let mut checked = 0;
     for name in &namen {
         let Some(path) = fixture_oder_skip(name) else {
             continue;
         };
-        let m = half_dann_full_wie_frisch(name, &path);
-        ungerade += usize::from(m.rundet);
-        xtrans += usize::from(m.xtrans);
+        proxy_aus_vollem(name, &path);
         checked += 1;
     }
-    eprintln!(
-        "Ruling 17: {checked} Dateien, {ungerade} mit ungeraden Bayer-Massen, {xtrans} X-Trans"
-    );
+    eprintln!("F3: {checked} Dateien");
     if testutil::require_fixtures() {
         assert_eq!(checked, KORPUS_DEKODIERBAR, "geprueft");
-        assert_eq!(xtrans, 1, "X-Trans (Fujifilm_X-Pro1.RAF) nicht geprueft");
     }
 }
 
@@ -473,26 +430,23 @@ fn bayer_dng(breite: u16, hoehe: u16) -> Vec<u8> {
     )
 }
 
-/// Einziger eigener Code im Pfad von Ruling 17: `Handle::set_half_size`
-/// rundet ungerade Bayer-Masse nur fuer den Half-Lauf und nimmt das fuer
-/// Full zurueck. Kein Korpus-Sensor ist ungerade, daher ein synthetisches DNG
-/// mit beiden Kanten ungerade.
+/// Bayer-Sensor mit ungeraden Kanten: der Proxy behaelt die Masse des
+/// vollen Decodes (301x201), nicht die auf gerade Werte gerundeten des
+/// `half_size`-Decodes (150x100).
 #[test]
-fn half_rundet_ungerade_bayer_masse() {
+fn ungerade_bayer_masse_im_proxy() {
     let path = temp_pfad("ungerade.dng");
     std::fs::write(&path, bayer_dng(301, 201)).expect("Temp-Datei");
-    let m = half_dann_full_wie_frisch("ungerade.dng", &path);
+    let (proxy, image) = proxy_aus_vollem("ungerade.dng", &path);
     let (halb, _) = decode(&path, DecodeMode::Half).expect("Half");
-    let (voll, _) = decode(&path, DecodeMode::Full).expect("Full");
     std::fs::remove_file(&path).ok();
-    assert!(m.rundet, "Rundungszweig lief nicht");
-    eprintln!(
-        "ungerade.dng: Half {}x{}, Full {}x{}",
-        halb.width, halb.height, voll.width, voll.height
+    assert_eq!((image.width, image.height), (301, 201), "Full");
+    assert_eq!((proxy.width, proxy.height), (301, 201), "Proxy");
+    assert_eq!(
+        (halb.width, halb.height),
+        (150, 100),
+        "Half (nur Vergleich)"
     );
-    // Frischer Decode: Half aus den gerundeten Massen, Full ungerundet.
-    assert_eq!((halb.width, halb.height), (150, 100), "Half");
-    assert_eq!((voll.width, voll.height), (301, 201), "Full");
 }
 
 #[test]
@@ -511,7 +465,8 @@ fn zeiten_ab_dateioeffnung() {
         z[0], z[1], z[2]
     );
     assert!(z[0] > 0.0);
-    assert!(z[0] < z[1] && z[1] < z[2], "{z:?}");
+    // F3: Editable und Full kommen aus demselben Decode, kurz nacheinander.
+    assert!(z[0] < z[1] && z[1] <= z[2], "{z:?}");
     assert!(z[2] <= gesamt, "{z:?} > {gesamt}");
 }
 
@@ -629,8 +584,10 @@ impl Decoder for FremdRaw {
     }
 }
 
+/// F3: auch ein fremder RAW-Decoder wird nur einmal voll gerufen; der Proxy
+/// ist dessen volles Bild (kleiner als 2560, also unveraendert).
 #[test]
-fn fremder_raw_decoder_zweimal() {
+fn fremder_raw_decoder_einmal_voll() {
     let aufrufe = Arc::new(Mutex::new(Vec::new()));
     let mut reg = DecoderRegistry::with_builtin();
     reg.register(
@@ -652,10 +609,7 @@ fn fremder_raw_decoder_zweimal() {
     else {
         unreachable!()
     };
-    assert_eq!((proxy.width, proxy.height), (50, 25));
-    assert_eq!((image.width, image.height), (100, 50));
-    assert_eq!(
-        *aufrufe.lock().expect("lock"),
-        [DecodeMode::Half, DecodeMode::Full]
-    );
+    assert_eq!((proxy.width, proxy.height), (100, 50));
+    assert_eq!(proxy, image);
+    assert_eq!(*aufrufe.lock().expect("lock"), [DecodeMode::Full]);
 }

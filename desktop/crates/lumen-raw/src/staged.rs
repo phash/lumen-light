@@ -1,6 +1,12 @@
 //! Oeffnen in drei Stufen auf einem eigenen Worker-Thread: eingebettete
-//! Vorschau, bearbeitbarer Proxy (`half_size`), voller Decode im Hintergrund.
-//! Ereignisse kommen ueber einen Kanal; nichts haengt an `ui()`.
+//! Vorschau, bearbeitbarer Proxy, volles Bild. Ereignisse kommen ueber einen
+//! Kanal; nichts haengt an `ui()`.
+//!
+//! Entscheidung F3 (Task 8): der Proxy kommt aus dem vollen Decode, nicht
+//! aus `half_size`. Der `half_size`-Proxy verfehlt die Golden-Toleranz
+//! (Binning statt AHD an Kanten, andere Auto-Helligkeit; Zahlen im
+//! N2-Ledger). Qualitaet geht vor Tempo: `Editable` kommt damit erst nach
+//! dem vollen Decode, `Full` direkt danach.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,7 +28,8 @@ pub struct OpenOptions {
     /// Lange Kante des Proxys (`proxy_long_edge(anzeige, dpr)`), auch
     /// Mindestgroesse der eingebetteten Vorschau (Ruling 16).
     pub proxy_long_edge: u32,
-    /// Nach dem Proxy auch voll dekodieren (1:1, Export).
+    /// Nach dem Proxy auch das volle Bild senden (1:1, Export). Dekodiert
+    /// wird ohnehin voll (F3); `false` spart nur das Halten des Bildes.
     pub full: bool,
     /// Hoechstens so viele OpenMP-Threads fuer den Decode, `None` = alle.
     pub max_threads: Option<u32>,
@@ -178,11 +185,11 @@ impl Drop for StagedOpen {
 }
 
 /// Oeffnet `path` in Stufen auf dem Thread `lumen-open`: Vorschau (nur RAW,
-/// falls vorhanden), Editable (`Half` -> `box_downscale` auf
-/// `opts.proxy_long_edge`), Full (falls `opts.full`). Eine fehlende oder
-/// kaputte Vorschau ist kein Fehler. Ein Fehler beim Oeffnen oder Decode
-/// kommt als `Failed` und beendet die Folge. Nicht-RAW-Quellen haben keine
-/// Vorschau-Stufe; Full sind dort dieselben Pixel wie der Decode des Proxys.
+/// falls vorhanden), Editable (`Full` -> `box_downscale` auf
+/// `opts.proxy_long_edge`, F3), Full (falls `opts.full`, dieselben Pixel wie
+/// die Quelle des Proxys). Eine fehlende oder kaputte Vorschau ist kein
+/// Fehler. Ein Fehler beim Oeffnen oder Decode kommt als `Failed` und
+/// beendet die Folge. Nicht-RAW-Quellen haben keine Vorschau-Stufe.
 pub fn open_staged(path: PathBuf, opts: OpenOptions, registry: Arc<DecoderRegistry>) -> StagedOpen {
     let start = Instant::now();
     let (tx, rx) = sync_channel(KANAL_PLAETZE);
@@ -264,11 +271,11 @@ impl Job {
         if DecoderRegistry::is_raw(&src) {
             self.raw(&src, opts, registry, &cx);
         } else {
-            self.bild(&src, opts, registry, &cx);
+            self.voll(&src, opts, registry, &cx);
         }
     }
 
-    /// RAW: Vorschau aus dem mmap, dann Half und Full aus einem `unpack`.
+    /// RAW: Vorschau aus dem mmap, dann ein voller Decode fuer Proxy und Full.
     fn raw(&self, src: &RawSource, opts: OpenOptions, registry: &DecoderRegistry, cx: &TaskCx) {
         // Eine fehlende oder kaputte Vorschau ist kein Fehler.
         if let Ok(Some(p)) = registry.embedded_preview(src, opts.proxy_long_edge)
@@ -288,35 +295,12 @@ impl Job {
         if self.cancelled() {
             return;
         }
-        let res = registry.decode_half_then_full(src, cx, |halb, meta| {
-            if self.cancelled() {
-                return false;
-            }
-            let proxy = box_downscale(&halb, opts.proxy_long_edge);
-            drop(halb);
-            let ereignis = StageEvent::Editable {
-                proxy,
-                meta,
-                elapsed_ms: self.ms(),
-            };
-            self.senden(ereignis) && opts.full
-        });
-        match res {
-            Ok((image, meta)) => {
-                let ereignis = StageEvent::Full {
-                    image,
-                    meta,
-                    elapsed_ms: self.ms(),
-                };
-                self.senden(ereignis);
-            }
-            // Ohne `full` endet die Folge nach Editable mit Cancelled.
-            Err(e) => self.fehler(e),
-        }
+        self.voll(src, opts, registry, cx);
     }
 
-    /// JPEG/PNG/TIFF: ein Decode, Proxy daraus, Full = dieselben Pixel.
-    fn bild(&self, src: &RawSource, opts: OpenOptions, registry: &DecoderRegistry, cx: &TaskCx) {
+    /// Ein voller Decode, Proxy daraus, Full = dieselben Pixel (RAW wie
+    /// JPEG/PNG/TIFF).
+    fn voll(&self, src: &RawSource, opts: OpenOptions, registry: &DecoderRegistry, cx: &TaskCx) {
         let (image, meta) = match registry.decode(src, DecodeMode::Full, cx) {
             Ok(a) => a,
             Err(e) => return self.fehler(e),

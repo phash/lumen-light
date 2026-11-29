@@ -176,8 +176,6 @@ fn weiter_versuchen(e: &RawError) -> bool {
 struct Eintrag {
     decoder: Arc<dyn Decoder>,
     priority: i32,
-    /// Der eingebaute LibRaw-Decoder: kann Half und Full aus einem `unpack`.
-    libraw: bool,
 }
 
 /// Geordnete Decoder: Primary nach Prioritaet (hoeher zuerst), dann Fallback
@@ -217,7 +215,6 @@ impl DecoderRegistry {
         r.decoders.push(Eintrag {
             decoder: Arc::new(LibRawDecoder),
             priority: 0,
-            libraw: true,
         });
         r.register(Arc::new(ImageDecoder), 0);
         r
@@ -227,7 +224,6 @@ impl DecoderRegistry {
         self.decoders.push(Eintrag {
             decoder: d,
             priority,
-            libraw: false,
         });
     }
 
@@ -299,59 +295,6 @@ impl DecoderRegistry {
                 Ok(antwort) => return Ok(antwort),
                 Err(e) if weiter_versuchen(&e) => letzter = Some(e),
                 Err(e) => return Err(e),
-            }
-        }
-        Err(letzter.unwrap_or_else(|| kein_decoder(src)))
-    }
-
-    /// Half, dann Full (Ruling 17): der eingebaute LibRaw-Decoder nutzt ein
-    /// `unpack` fuer beide, andere Decoder dekodieren zweimal. `on_half`
-    /// bekommt das gepruefte Half-Bild; `false` haelt vor Full an (Ergebnis
-    /// `Err(Cancelled)`). Der naechste Kandidat kommt nur, solange noch kein
-    /// Half-Bild geliefert wurde und der Fehler `Unsupported` ist.
-    pub(crate) fn decode_half_then_full(
-        &self,
-        src: &RawSource,
-        cx: &TaskCx,
-        on_half: impl FnOnce(Rgb16Image, RawMeta) -> bool,
-    ) -> Result<(Rgb16Image, RawMeta), RawError> {
-        let mut on_half = Some(on_half);
-        let mut letzter: Option<RawError> = None;
-        for e in self.kandidaten(src) {
-            if cx.is_cancelled() {
-                return Err(RawError::Cancelled);
-            }
-            let mut geliefert = false;
-            let mut pruef_fehler: Option<RawError> = None;
-            let mut weiter = |img: Rgb16Image, meta: RawMeta| -> bool {
-                geliefert = true;
-                if let Err(err) = check_answer(&img, &meta) {
-                    pruef_fehler = Some(err);
-                    return false;
-                }
-                on_half.take().is_some_and(|f| f(img, meta))
-            };
-            let res = if e.libraw {
-                LibRawDecoder.decode_half_then_full(src, cx, weiter)
-            } else {
-                einmal(e.decoder.as_ref(), src, DecodeMode::Half, cx).and_then(|(img, meta)| {
-                    if weiter(img, meta) {
-                        einmal(e.decoder.as_ref(), src, DecodeMode::Full, cx)
-                    } else {
-                        Err(RawError::Cancelled)
-                    }
-                })
-            };
-            if let Some(err) = pruef_fehler {
-                return Err(err);
-            }
-            match res {
-                Ok((img, meta)) => {
-                    check_answer(&img, &meta)?;
-                    return Ok((img, meta));
-                }
-                Err(err) if !geliefert && weiter_versuchen(&err) => letzter = Some(err),
-                Err(err) => return Err(err),
             }
         }
         Err(letzter.unwrap_or_else(|| kein_decoder(src)))
