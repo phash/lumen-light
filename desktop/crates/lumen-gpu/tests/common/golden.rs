@@ -77,7 +77,16 @@ pub fn golden_root() -> PathBuf {
 }
 
 /// GPU fuer einen Test; druckt den Adapter und prueft `LUMEN_EXPECT_ADAPTER`.
-pub fn gpu_fuer_test() -> Gpu {
+///
+/// Ein Geraet je Testprozess (OnceLock): mehrere Testthreads, die
+/// gleichzeitig `Gpu::headless()` aufrufen, liessen Mesa anv unter tb-ci
+/// sporadisch mit SIGSEGV abstuerzen (histogram.rs, 2026-11-29).
+pub fn gpu_fuer_test() -> &'static Gpu {
+    static GPU: std::sync::OnceLock<Gpu> = std::sync::OnceLock::new();
+    GPU.get_or_init(gpu_neu)
+}
+
+fn gpu_neu() -> Gpu {
     let gpu = Gpu::headless().expect("GPU fuer den Test noetig");
     eprintln!(
         "Adapter: {} ({:?}, {:?}, Treiber {} {})",

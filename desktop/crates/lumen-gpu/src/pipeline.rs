@@ -7,7 +7,7 @@ use wgpu::util::DeviceExt;
 
 use crate::device::{Gpu, SourceTexture};
 use crate::error::GpuError;
-use crate::params::{DevelopParams, Uniforms};
+use crate::params::{DevelopParams, HslLut, Uniforms};
 use crate::shader::develop_wgsl;
 use crate::timer::GpuTimer;
 
@@ -24,6 +24,8 @@ pub struct Developer {
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     uniforms: wgpu::Buffer,
+    /// HSL-Mischer-Tabelle (`HslLut`, Binding 3).
+    hsl_lut: wgpu::Buffer,
 }
 
 impl Developer {
@@ -74,6 +76,18 @@ impl Developer {
                     binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(
+                            std::mem::size_of::<HslLut>() as u64
+                        ),
+                    },
                     count: None,
                 },
             ],
@@ -134,12 +148,19 @@ impl Developer {
             )),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
+        let hsl_lut = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("develop-hsl-lut"),
+            size: std::mem::size_of::<HslLut>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         Developer {
             pipeline,
             readback_pipeline,
             layout,
             sampler,
             uniforms,
+            hsl_lut,
         }
     }
 
@@ -325,10 +346,13 @@ impl Developer {
         size: [u32; 2],
         timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) {
+        let uniforms = Uniforms::new(p, size);
+        gpu.queue
+            .write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&uniforms));
         gpu.queue.write_buffer(
-            &self.uniforms,
+            &self.hsl_lut,
             0,
-            bytemuck::bytes_of(&Uniforms::new(p, size)),
+            bytemuck::bytes_of(&HslLut::new(&uniforms)),
         );
         let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("develop-bg"),
@@ -345,6 +369,10 @@ impl Developer {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: self.hsl_lut.as_entire_binding(),
                 },
             ],
         });

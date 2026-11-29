@@ -69,12 +69,12 @@ fn max_abweichung(a: &[u8], b: &[u8]) -> u8 {
 #[test]
 fn rundreise_neutral_fast_identisch() {
     let gpu = gpu_fuer_test();
-    let mit = Developer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm);
-    let ohne = Developer::__with_overrides(&gpu, &[("HSL_STAGE", 0.0)]);
+    let mit = Developer::new(gpu, wgpu::TextureFormat::Rgba8Unorm);
+    let ohne = Developer::__with_overrides(gpu, &[("HSL_STAGE", 0.0)]);
     let neutral = Adjustments::new_image();
     for (name, img) in [("grau", graurampe()), ("farbe", farbrampe())] {
-        let a = rendere(&gpu, &mit, &img, &neutral);
-        let b = rendere(&gpu, &ohne, &img, &neutral);
+        let a = rendere(gpu, &mit, &img, &neutral);
+        let b = rendere(gpu, &ohne, &img, &neutral);
         let d = max_abweichung(&a, &b);
         eprintln!("{name}: max Abweichung Rundreise {d}/255");
         assert!(d <= 1, "{name}: Rundreise weicht um {d}/255 ab");
@@ -84,12 +84,12 @@ fn rundreise_neutral_fast_identisch() {
 #[test]
 fn saettigung_minus_eins_ist_grau() {
     let gpu = gpu_fuer_test();
-    let dev = Developer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm);
+    let dev = Developer::new(gpu, wgpu::TextureFormat::Rgba8Unorm);
     let a = Adjustments {
         saturation: -1.0,
         ..Adjustments::new_image()
     };
-    let out = rendere(&gpu, &dev, &farbrampe(), &a);
+    let out = rendere(gpu, &dev, &farbrampe(), &a);
     let mut max_spreizung = 0u8;
     for (x, px) in out.as_chunks::<4>().0.iter().enumerate() {
         let hi = px[0].max(px[1]).max(px[2]);

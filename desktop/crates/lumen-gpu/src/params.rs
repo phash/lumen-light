@@ -4,7 +4,7 @@
 //! JSON wird mit serde gelesen (`deny_unknown_fields`), nie von Hand.
 
 use bytemuck::{Pod, Zeroable};
-use lumen_core::adjustments::{Adjustments, HslAxis, normalize_process_version};
+use lumen_core::adjustments::{Adjustments, HSL_SIGMA, HslAxis, normalize_process_version};
 
 /// Parameter eines Render-Durchlaufs. Die Prozessversion ist normalisiert
 /// (fehlend = PV1 wie `normalizeProcessVersion` im Edit-State).
@@ -91,6 +91,50 @@ impl Uniforms {
             hsl_sat,
             hsl_lum,
         }
+    }
+}
+
+/// Eintraege der HSL-Mischer-Tabelle ueber den Farbtonkreis (F10).
+pub const HSL_LUT_SIZE: usize = 512;
+
+/// Center-Hues der 8 Kanaele (Reihenfolge `HslChannel::ALL`), wie die
+/// Literale in `shaders.ts`.
+pub const HSL_CENTERS: [f32; 8] = [0.0, 0.0833, 0.1667, 0.3333, 0.5, 0.6667, 0.75, 0.8333];
+
+/// Tabelle des HSL-Mischers fuer `develop.wgsl` (Binding 3): Eintrag `i`
+/// gilt fuer Farbton `i / HSL_LUT_SIZE` und haelt die gewichteten Anteile
+/// `(d_hue, d_sat, d_lum) / w_sum` sowie 1.0, wenn `w_sum > 1e-4` (sonst 0).
+/// Ersetzt 8 Gauss-Gewichte pro Pixel (UHD 630: 2,6 ms je Frame).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct HslLut {
+    pub e: [[f32; 4]; HSL_LUT_SIZE],
+}
+
+impl HslLut {
+    /// Gleiche Formel wie die Schleife in `shaders.ts`, in f32.
+    pub fn new(u: &Uniforms) -> HslLut {
+        let inv_s2 = 1.0 / (HSL_SIGMA as f32 * HSL_SIGMA as f32);
+        let mut e = [[0.0f32; 4]; HSL_LUT_SIZE];
+        for (n, eintrag) in e.iter_mut().enumerate() {
+            let h = n as f32 / HSL_LUT_SIZE as f32;
+            let mut acc = [0.0f32; 4];
+            for (i, c) in HSL_CENTERS.iter().enumerate() {
+                let mut dx = (h - c).abs();
+                dx = dx.min(1.0 - dx);
+                let w = (-(dx * dx) * inv_s2).exp();
+                acc[0] += w * u.hsl_hue[i >> 2][i & 3];
+                acc[1] += w * u.hsl_sat[i >> 2][i & 3];
+                acc[2] += w * u.hsl_lum[i >> 2][i & 3];
+                acc[3] += w;
+            }
+            *eintrag = if acc[3] > 1e-4 {
+                [acc[0] / acc[3], acc[1] / acc[3], acc[2] / acc[3], 1.0]
+            } else {
+                [0.0; 4]
+            };
+        }
+        HslLut { e }
     }
 }
 
@@ -196,9 +240,12 @@ mod tests {
         let globals: Vec<_> = module
             .global_variables
             .iter()
-            .filter(|(_, g)| g.space == naga::AddressSpace::Uniform)
+            .filter(|(_, g)| {
+                g.space == naga::AddressSpace::Uniform
+                    && g.binding.as_ref().is_some_and(|b| b.binding == 0)
+            })
             .collect();
-        assert_eq!(globals.len(), 1, "genau ein Uniform-Puffer erwartet");
+        assert_eq!(globals.len(), 1, "genau ein Params-Puffer erwartet");
         let ty = &module.types[globals[0].1.ty];
         let naga::TypeInner::Struct { members, span } = &ty.inner else {
             panic!("Uniform ist kein Struct: {:?}", ty.inner);
@@ -369,5 +416,73 @@ mod tests {
             assert_eq!(p.adjustments.process_version, Some(ProcessVersion::V1));
             assert_eq!(Uniforms::new(&p, [1, 1]).process_version, 1);
         }
+    }
+    /// Direkte Formel des HSL-Mischers (wie die Schleife in shaders.ts), f32.
+    fn mischer_direkt(u: &Uniforms, h: f32) -> Option<[f32; 3]> {
+        let mut acc = [0.0f32; 4];
+        for (i, c) in HSL_CENTERS.iter().enumerate() {
+            let mut dx = (h - c).abs();
+            dx = dx.min(1.0 - dx);
+            let w = (-(dx * dx) / (HSL_SIGMA as f32 * HSL_SIGMA as f32)).exp();
+            acc[0] += w * u.hsl_hue[i >> 2][i & 3];
+            acc[1] += w * u.hsl_sat[i >> 2][i & 3];
+            acc[2] += w * u.hsl_lum[i >> 2][i & 3];
+            acc[3] += w;
+        }
+        (acc[3] > 1e-4).then(|| [acc[0] / acc[3], acc[1] / acc[3], acc[2] / acc[3]])
+    }
+
+    /// Lineare Interpolation wie in develop.wgsl (`hsl_mix`).
+    fn lut_lesen(l: &HslLut, h: f32) -> [f32; 4] {
+        let x = h * HSL_LUT_SIZE as f32;
+        let i0 = (x.floor() as usize) % HSL_LUT_SIZE;
+        let i1 = (i0 + 1) % HSL_LUT_SIZE;
+        let f = x - x.floor();
+        let mut out = [0.0; 4];
+        for (k, o) in out.iter_mut().enumerate() {
+            *o = l.e[i0][k] + (l.e[i1][k] - l.e[i0][k]) * f;
+        }
+        out
+    }
+
+    #[test]
+    fn hsl_lut_trifft_direkte_formel() {
+        // F10: der Shader liest die Mischer-Anteile aus einer Tabelle statt
+        // 8 Gauss-Gewichte pro Pixel zu rechnen. Abweichung << 1/255.
+        let mut hsl = HslAdjustments::default();
+        hsl.hue.set(HslChannel::Red, 1.0);
+        hsl.hue.set(HslChannel::Blue, -1.0);
+        hsl.saturation.set(HslChannel::Green, -1.0);
+        hsl.saturation.set(HslChannel::Orange, 0.7);
+        hsl.luminance.set(HslChannel::Aqua, 1.0);
+        hsl.luminance.set(HslChannel::Magenta, -0.6);
+        let a = Adjustments {
+            hsl: Some(hsl),
+            ..Adjustments::new_image()
+        };
+        let u = Uniforms::new(&DevelopParams::from_adjustments(&a), [1, 1]);
+        let lut = HslLut::new(&u);
+        let mut max_fehler = 0.0f32;
+        for n in 0..=4096u32 {
+            let h = n as f32 / 4096.0;
+            let direkt = mischer_direkt(&u, h).expect("w_sum > 1e-4 auf dem ganzen Kreis");
+            let t = lut_lesen(&lut, h);
+            assert_eq!(t[3], 1.0, "Gewicht gueltig bei h = {h}");
+            for k in 0..3 {
+                max_fehler = max_fehler.max((t[k] - direkt[k]).abs());
+            }
+        }
+        assert!(max_fehler < 2e-3, "max. Abweichung {max_fehler}");
+    }
+
+    #[test]
+    fn hsl_lut_null_ohne_hsl() {
+        let u = Uniforms::new(
+            &DevelopParams::from_adjustments(&Adjustments::new_image()),
+            [1, 1],
+        );
+        let lut = HslLut::new(&u);
+        assert!(lut.e.iter().all(|e| e[..3] == [0.0; 3] && e[3] == 1.0));
+        assert_eq!(size_of::<HslLut>(), HSL_LUT_SIZE * 16);
     }
 }
