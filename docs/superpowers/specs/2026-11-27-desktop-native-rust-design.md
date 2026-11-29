@@ -58,6 +58,15 @@ für ein Z6III-NEF.
 | Erstimport 5 000 RAWs (Vorschaubilder) | Hintergrund, Raster sofort bedienbar, ≤ 3 min |
 | Export Z6III (24 MP) als JPEG | < 3 s |
 
+> **Nachtrag N2 (2026-11-29, Entscheidung F3):** „bearbeitbar“ heißt ab N2
+> nicht mehr `half_size`. Der `half_size`-Proxy verfehlt die Golden-Toleranz
+> (Plan-N2-Ledger, Task 8), daher kommt der Proxy aus dem vollen Decode
+> (`box_downscale` auf die Proxy-Kante); Stufe 2 und Stufe 3 entstehen aus
+> einem Decode. Gemessen auf CachyTop: bearbeitbar = voll ≈ 1,08–1,09 s. Das
+> verfehlt die Grenze < 1 s; ob das als bekannte v1-Einschränkung gilt oder
+> der Decode schneller werden muss (ohne Qualitätsverlust), ist offen
+> (Plan N2, F8). Die Grenze bleibt bis dahin < 1 s.
+
 Wenn ein Ziel verfehlt wird, ist das ein Fehler, kein Detail.
 
 ## Nicht-Ziele (v1)
@@ -187,6 +196,14 @@ TS-Code:
      ist ohnehin verkleinert; Look-Gleichheit wird gegen den vollen Decode
      gemessen, der Proxy darf nur innerhalb der Golden-Toleranz abweichen.
   3. Voller Decode im Hintergrund für 1:1-Zoom und Export.
+
+> **Nachtrag N2 (2026-11-29, Entscheidung F3):** Stufe 2 ist kein
+> `half_size`-Decode mehr. Stufe 2 = voller Decode, dann `box_downscale` auf
+> die Proxy-Kante; Stufe 3 liefert dieselben Pixel ohne zweiten Decode
+> (`open_staged`). Grund: der `half_size`-Proxy weicht bis 84/255 bzw.
+> mittleres ΔE2000 bis 6,4 vom vollen Decode ab (2×2-Binning statt AHD,
+> andere Auto-Helligkeit), Messung im Plan-N2-Ledger, Task 8. Der Proxy wird
+> weiterhin nie gegen den vollen Decode getauscht.
 - Magic-Byte-Erkennung aus `raw.ts` portiert. JPEG/PNG/TIFF als normale
   Quellen über das `image`-Crate.
 - EXIF (Kamera, Objektiv, Brennweite, Orientierung, Aufnahmedatum) über
