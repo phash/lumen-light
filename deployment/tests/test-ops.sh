@@ -321,6 +321,77 @@ fails "kaputtes JSON"
 kc_put roles/admin/users '{"id":"a-1"}'
 fails "Objekt statt Liste"
 
+# Client-Rolle admin des EIGENEN API-Clients (clientId == KEYCLOAK_AUDIENCE,
+# Default lumen-api) zaehlt wie im Backend (_has_admin_role): direkt, ueber
+# Gruppen (rekursiv) und ueber Composites. admin an fremden Clients nicht.
+kc_aud() { # Realm-admin ohne Halter + Client lumen-api und fremde Clients mit admin
+  kc_base
+  kc_put roles '[{"id":"r-admin","name":"admin","composite":false},
+   {"id":"r-chef","name":"chef","composite":true}]'
+  kc_put roles-by-id/r-chef/composites '[{"id":"cr-api-admin","name":"admin"}]'
+  kc_put roles/chef/users '[{"id":"a-23"}]'
+  kc_put roles/chef/groups '[]'
+  kc_put clients '[{"id":"c-api","clientId":"lumen-api"},{"id":"c-fremd","clientId":"werkzeug"},
+   {"id":"c-eigen","clientId":"meine-api"}]'
+  kc_put clients/c-api/roles '[{"id":"cr-api-admin","name":"admin","composite":false},
+   {"id":"cr-api-betrieb","name":"betrieb","composite":true}]'
+  kc_put roles-by-id/cr-api-betrieb/composites '[{"id":"cr-api-admin","name":"admin"}]'
+  kc_put clients/c-fremd/roles '[{"id":"cr-fremd-admin","name":"admin","composite":false}]'
+  kc_put clients/c-eigen/roles '[{"id":"cr-eigen-admin","name":"admin","composite":false}]'
+  kc_put clients/c-api/roles/admin/users '[{"id":"a-20"}]'
+  kc_put clients/c-api/roles/admin/groups '[{"id":"g-20"}]'
+  kc_put groups/g-20/members '[{"id":"a-21"}]'
+  kc_put groups/g-20/children '[{"id":"g-21"}]'
+  kc_put groups/g-21/members '[{"id":"a-25"}]'
+  kc_put groups/g-21/children '[]'
+  kc_put clients/c-api/roles/betrieb/users '[{"id":"a-22"}]'
+  kc_put clients/c-api/roles/betrieb/groups '[]'
+  kc_put clients/c-fremd/roles/admin/users '[{"id":"a-24"}]'
+  kc_put clients/c-fremd/roles/admin/groups '[]'
+  kc_put clients/c-eigen/roles/admin/users '[{"id":"a-26"}]'
+  kc_put clients/c-eigen/roles/admin/groups '[]'
+}
+eff_aud() { kc_effective_admin_ids lumen "$1" 2>/dev/null | tr '\n' ' ' | sed 's/ $//'; }
+kc_aud
+eq "Audience-Client: direkt, Gruppe rekursiv, Client- und Realm-Composite (Default lumen-api)" \
+  "$(eff_ids)" "a-20 a-21 a-22 a-23 a-25"
+eq "Audience-Client: Default explizit uebergeben" "$(eff_aud lumen-api)" "a-20 a-21 a-22 a-23 a-25"
+eq "Audience-Client: admin am fremden Client nicht abgefragt" "$(grep -c 'clients/c-fremd/roles/admin' "$T/kc.calls" || true)" 0
+eq "Audience-Client per Argument (meine-api)" "$(eff_aud meine-api)" "a-26"
+for u in a-20 a-21 a-22 a-23 a-25; do kc_user "$u" "{\"id\":\"$u\",\"username\":\"$u\"}" '[]'; done
+RC=0; kc_require_admin_otp lumen lumen-api >/dev/null 2>&1 || RC=$?
+eq "Audience-Client: rc 0" "$RC" 0
+eq "Audience-Client-Admin (direkt) bekommt CONFIGURE_TOTP" "$(updated a-20)" '{"requiredActions": ["CONFIGURE_TOTP"]}'
+eq "Audience-Client-Admin (Untergruppe) bekommt CONFIGURE_TOTP" "$(updated a-25)" '{"requiredActions": ["CONFIGURE_TOTP"]}'
+eq "admin am fremden Client ohne OTP-Pflicht" "$(updated a-24)" "-"
+# Audience-Client fehlt: Seed entfaellt, Realm-Rolle admin wirkt weiter.
+RC=0; OUT="$(kc_effective_admin_ids lumen gibt-es-nicht 2>/dev/null)" || RC=$?
+eq "Audience-Client fehlt: rc 0, nur Realm-Admins (keine)" "$RC:$OUT" "0:"
+# Audience-Client ohne Rolle admin: ebenfalls kein Seed, kein Fehler.
+kc_aud
+kc_put clients/c-api/roles '[{"id":"cr-api-x","name":"x","composite":false}]'
+kc_put roles-by-id/r-chef/composites '[{"id":"cr-api-x","name":"x"}]'
+RC=0; OUT="$(kc_effective_admin_ids lumen lumen-api 2>/dev/null)" || RC=$?
+eq "Audience-Client ohne admin-Rolle: rc 0, keine Admins" "$RC:$OUT" "0:"
+# Fail-closed auch fuer den Audience-Seed.
+fails_aud() { # BESCHREIBUNG [ENV=WERT ...]
+  local name="$1" rc=0; shift
+  env "$@" bash -c '. "$1/../lib/ops.sh"; KCADM=("$2"); kc_require_admin_otp lumen lumen-api' _ "$HERE" "$T/bin/fake-kcadm" \
+    >"$T/fc.out" 2>"$T/fc.err" || rc=$?
+  if [ "$rc" != 0 ] && grep -q 'FEHLER' "$T/fc.err"; then echo "ok   fail-closed: $name"
+  else echo "FAIL fail-closed: $name (rc=$rc)"; sed 's/^/     /' "$T/fc.err"; FAIL=1; fi
+}
+kc_aud
+for u in a-20 a-21 a-22 a-23 a-25; do kc_user "$u" "{\"id\":\"$u\",\"username\":\"$u\"}" '[]'; done
+fails_aud "Audience-Client-admin-Halter nicht abrufbar" FAKE_KC_FAIL='clients/c-api/roles/admin/users'
+fails_aud "Audience-Client-admin-Gruppen nicht abrufbar" FAKE_KC_FAIL='clients/c-api/roles/admin/groups'
+fails_aud "Audience-Client-Rollen nicht abrufbar" FAKE_KC_FAIL='clients/c-api/roles'
+fails_aud "Client-Liste nicht abrufbar" FAKE_KC_FAIL='clients'
+fails_aud "Untergruppe des Audience-Admins nicht abrufbar" FAKE_KC_FAIL='groups/g-21/members'
+kc_put clients '[{"id":"c-api","clientId":"lumen-api"},{"id":"c-api2","clientId":"lumen-api"}]'
+kc_put clients/c-api2/roles '[{"id":"cr-api2-admin","name":"admin","composite":false}]'
+fails_aud "Audience-Client doppelt"
+
 # Keine Admins: rc 0, nichts geaendert.
 kc_base
 RC=0; kc_require_admin_otp lumen >/dev/null 2>&1 || RC=$?

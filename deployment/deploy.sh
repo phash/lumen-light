@@ -432,10 +432,12 @@ echo "==> [6c/8] Keycloak-Pruefungen: kein ROPC im Realm, OTP fuer Admins"
 # Kein aktiver Client im Realm lumen darf den Password-Grant erlauben
 # (Credential-Stuffing ohne Login-Formular, MFA-Umgehung). Abweichung = Abbruch.
 kc_assert_no_ropc lumen || exit 1
-# Realm-Rolle admin: OTP-Einrichtung beim naechsten Login erzwingen (danach
-# verlangt der Default-Browser-Flow das OTP). KC_ADMIN_REQUIRE_OTP=0 schaltet ab.
+# Effektive Admins (Realm-Rolle admin + Client-Rolle admin des Clients
+# KEYCLOAK_AUDIENCE, wie das Backend): OTP-Einrichtung beim naechsten Login
+# erzwingen (danach verlangt der Default-Browser-Flow das OTP).
+# KC_ADMIN_REQUIRE_OTP=0 schaltet ab.
 if [ "${KC_ADMIN_REQUIRE_OTP:-1}" = 1 ]; then
-  kc_require_admin_otp lumen || { echo "FEHLER: OTP-Pflicht fuer Admins nicht durchsetzbar"; exit 1; }
+  kc_require_admin_otp lumen "${KEYCLOAK_AUDIENCE:-lumen-api}" || { echo "FEHLER: OTP-Pflicht fuer Admins nicht durchsetzbar"; exit 1; }
 else
   echo "   WARN: KC_ADMIN_REQUIRE_OTP=0 — Admins ohne OTP-Pflicht"
 fi

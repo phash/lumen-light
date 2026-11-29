@@ -289,22 +289,29 @@ PY
 }
 
 # Effektive Admins des Realms (stdout: gepruefte User-IDs, eine pro Zeile,
-# sortiert, ohne Dubletten). Wie Keycloak die Rolle ins Token schreibt:
-#   - Rollen R = admin + alle Composite-Rollen (Realm- und Client-Rollen,
-#     transitiv), die admin enthalten
+# sortiert, ohne Dubletten).
+#   kc_effective_admin_ids [REALM] [AUDIENCE]   (Defaults lumen, lumen-api)
+# Wie das Backend (_has_admin_role in backend/app/auth.py) Admin erkennt und
+# Keycloak die Rollen ins Token schreibt:
+#   - Saat = Realm-Rolle admin + Client-Rolle admin des EIGENEN API-Clients
+#     (clientId == AUDIENCE = KEYCLOAK_AUDIENCE). Gibt es diesen Client oder
+#     seine Rolle admin nicht, entfaellt diese Saat (Hinweis auf stderr).
+#     admin-Rollen anderer Clients zaehlen nicht (wie im Backend).
+#   - Rollen R = Saat + alle Composite-Rollen (Realm- und Client-Rollen,
+#     transitiv), die eine Rolle aus R enthalten
 #   - User mit direkter Zuweisung einer Rolle aus R
 #   - Mitglieder von Gruppen mit einer Rolle aus R, rekursiv inkl. aller
 #     Untergruppen (Untergruppen erben die Rollen der Eltern)
 # Die Aufloesung laeuft komplett in Python (kcadm per subprocess, Argumente
 # als Liste, kein Shell-Parsing). Fail-closed (Exit != 0, FEHLER auf stderr):
 # kcadm-Fehler, kein JSON, keine Liste, ungueltige ID oder Rollenname, Rolle
-# admin fehlt, oder eine Liste hat >= KC_PAGE_MAX (1000) Eintraege (koennte
-# abgeschnitten sein).
+# admin fehlt, AUDIENCE-Client mehrfach vorhanden, oder eine Liste hat
+# >= KC_PAGE_MAX (1000) Eintraege (koennte abgeschnitten sein).
 kc_effective_admin_ids() {
-  python3 - "${1:-lumen}" "${KCADM[@]}" <<'PY'
+  python3 - "${1:-lumen}" "${2:-lumen-api}" "${KCADM[@]}" <<'PY'
 import json, os, re, subprocess, sys
 
-realm, kcadm = sys.argv[1], sys.argv[2:]
+realm, audience, kcadm = sys.argv[1], sys.argv[2], sys.argv[3:]
 MAX = int(os.environ.get("KC_PAGE_MAX") or 1000)
 ID = re.compile(r"[A-Za-z0-9-]{1,64}")
 ROLE_NAME = re.compile(r"[A-Za-z0-9_.:@-]{1,255}")
@@ -353,14 +360,27 @@ for r in get("roles"):
 admin = [rid for rid, (_, n) in roles.items() if n == "admin"]
 if len(admin) != 1:
     fail("Realm-Rolle admin fehlt")
+aud_clients = 0
 for c in get("clients"):
     cid = ident(c, "Client")
+    own = isinstance(c, dict) and c.get("clientId") == audience
+    aud_clients += own
     for r in get("clients/%s/roles" % cid):
         rid = ident(r, "Client-Rolle")
         roles[rid] = ("clients/%s/roles" % cid, r.get("name"))
         names[rid] = "%s/%s" % (c.get("clientId") or cid, r.get("name"))
         if r.get("composite"):
             composites.append(rid)
+        if own and r.get("name") == "admin":
+            admin.append(rid)
+if aud_clients > 1:
+    fail("Client %r (KEYCLOAK_AUDIENCE) %d-mal vorhanden" % (audience, aud_clients))
+if aud_clients == 0:
+    print("   Admin-Aufloesung: Client %r (KEYCLOAK_AUDIENCE) fehlt, nur Realm-Rolle admin" % audience,
+          file=sys.stderr)
+elif len(admin) == 1:
+    print("   Admin-Aufloesung: Client %r ohne Rolle admin, nur Realm-Rolle admin" % audience,
+          file=sys.stderr)
 children = {rid: {ident(x, "Composite-Bestandteil") for x in get("roles-by-id/%s/composites" % rid)}
             for rid in composites}
 
@@ -399,16 +419,16 @@ for uid in sorted(users):
 PY
 }
 
-# Effektive Admins (kc_effective_admin_ids: direkt, ueber Gruppen und
-# Composite-Rollen) ohne OTP-Credential bekommen die Required Action
+# Effektive Admins (kc_effective_admin_ids: Realm-Rolle admin und Client-Rolle
+# admin des AUDIENCE-Clients, direkt, ueber Gruppen und Composite-Rollen) ohne OTP-Credential bekommen die Required Action
 # CONFIGURE_TOTP. Ab der Einrichtung verlangt der Default-Browser-Flow
 # (Conditional OTP, "user configured") das OTP bei jedem Login. Bestehende
 # Required Actions bleiben erhalten. Fail-closed: jeder Fehler (Aufloesung,
 # kcadm, JSON, ungueltige ID, Update) = Exit != 0 mit FEHLER. Die Shell sieht
 # nur gepruefte IDs, nie Usernamen.
-kc_require_admin_otp() {
-  local realm="${1:-lumen}" ids uid user creds msg upd rc=0
-  ids="$(kc_effective_admin_ids "$realm")" \
+kc_require_admin_otp() { # [REALM] [AUDIENCE]
+  local realm="${1:-lumen}" audience="${2:-lumen-api}" ids uid user creds msg upd rc=0
+  ids="$(kc_effective_admin_ids "$realm" "$audience")" \
     || { echo "FEHLER: Admins (Realm-Rolle admin, effektiv) nicht aufloesbar" >&2; return 1; }
   upd="$(mktemp)" || return 1
   while IFS= read -r uid; do
