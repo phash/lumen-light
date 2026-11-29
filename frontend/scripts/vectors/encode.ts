@@ -3,6 +3,7 @@
 // LUMEN_VECTORS_CHECK=1 wird nur verglichen und bei Abweichung geworfen.
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { crc32, deflateSync, inflateSync } from "node:zlib";
 
 export type Case = { fn: string; name: string; input: unknown; output: unknown };
 
@@ -112,13 +113,21 @@ export function writeFixture(module: string, cases: Case[]): void {
 
 // Binaere Beilage (z. B. RGBA8-Puffer ueber 64x64, Builder-Ruling 13) neben den
 // Fixtures. Nur ganze Bytes, daher exakter Vergleich im Pruefmodus.
-export function writeSidecar(file: string, bytes: Uint8Array): void {
+function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  return a.length === b.length && a.every((x, i) => x === b[i]);
+}
+
+// `equal` vergleicht die bestehende Datei mit der neuen (Default: Byte fuer Byte).
+export function writeSidecar(
+  file: string,
+  bytes: Uint8Array,
+  equal: (current: Uint8Array, next: Uint8Array) => boolean = bytesEqual,
+): void {
   if (bytes.length === 0) throw new Error(`Beilage leer: ${file}`);
   const dir = fixtureDir();
   const path = `${dir}${file}`;
   const current = existsSync(path) ? new Uint8Array(readFileSync(path)) : null;
-  const same =
-    current !== null && current.length === bytes.length && current.every((b, i) => b === bytes[i]);
+  const same = current !== null && equal(current, bytes);
   if (process.env.LUMEN_VECTORS_CHECK === "1") {
     if (!same) throw new Error(`Beilage veraltet: ${file}`);
     return;
@@ -126,4 +135,99 @@ export function writeSidecar(file: string, bytes: Uint8Array): void {
   if (same) return;
   mkdirSync(dir, { recursive: true });
   writeFileSync(path, bytes);
+}
+
+// --- PNG-Beilagen (Ruling 13b) ---
+// Verlustfreies RGBA8-PNG, nur Filter 0, ein IDAT. Gross genug fuer 256x256,
+// klein genug fuer das Fixture-Budget (synthetische Bilder komprimieren gut).
+
+export type RgbaImage = { width: number; height: number; data: Uint8Array };
+
+const PNG_SIGNATURE = Uint8Array.of(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a);
+
+function pngChunk(type: string, body: Uint8Array): Uint8Array {
+  const out = new Uint8Array(12 + body.length);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, body.length);
+  for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+  out.set(body, 8);
+  view.setUint32(8 + body.length, crc32(out.subarray(4, 8 + body.length)));
+  return out;
+}
+
+export function encodePng(img: RgbaImage): Uint8Array {
+  const { width, height, data } = img;
+  if (data.length !== width * height * 4) throw new Error("PNG: Puffer passt nicht zur Groesse");
+  const ihdr = new Uint8Array(13);
+  const hv = new DataView(ihdr.buffer);
+  hv.setUint32(0, width);
+  hv.setUint32(4, height);
+  ihdr.set([8, 6, 0, 0, 0], 8); // 8 bit, RGBA, deflate, Filter-Methode 0, ohne Interlace
+  const stride = width * 4;
+  const raw = new Uint8Array((stride + 1) * height);
+  for (let y = 0; y < height; y++) {
+    raw[y * (stride + 1)] = 0; // Filter 0 (None)
+    raw.set(data.subarray(y * stride, (y + 1) * stride), y * (stride + 1) + 1);
+  }
+  const idat = new Uint8Array(deflateSync(raw, { level: 9 }));
+  const parts = [PNG_SIGNATURE, pngChunk("IHDR", ihdr), pngChunk("IDAT", idat), pngChunk("IEND", new Uint8Array(0))];
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.length;
+  }
+  return out;
+}
+
+// Gegenstueck nur fuer PNGs aus encodePng (RGBA8, Filter 0).
+export function decodeOwnPng(bytes: Uint8Array): RgbaImage {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (!bytesEqual(bytes.subarray(0, 8), PNG_SIGNATURE)) throw new Error("PNG: Signatur fehlt");
+  let off = 8;
+  let width = 0;
+  let height = 0;
+  const idat: Uint8Array[] = [];
+  while (off + 8 <= bytes.length) {
+    const len = view.getUint32(off);
+    const type = String.fromCharCode(...bytes.subarray(off + 4, off + 8));
+    const body = bytes.subarray(off + 8, off + 8 + len);
+    if (type === "IHDR") {
+      width = view.getUint32(off + 8);
+      height = view.getUint32(off + 12);
+      if (!bytesEqual(body.subarray(8, 13), Uint8Array.of(8, 6, 0, 0, 0))) throw new Error("PNG: Format nicht RGBA8");
+    } else if (type === "IDAT") {
+      idat.push(body);
+    } else if (type === "IEND") {
+      break;
+    }
+    off += 12 + len;
+  }
+  const all = new Uint8Array(idat.reduce((n, p) => n + p.length, 0));
+  let o = 0;
+  for (const p of idat) {
+    all.set(p, o);
+    o += p.length;
+  }
+  const raw = new Uint8Array(inflateSync(all));
+  const stride = width * 4;
+  if (raw.length !== (stride + 1) * height) throw new Error("PNG: Datenlaenge falsch");
+  const data = new Uint8Array(stride * height);
+  for (let y = 0; y < height; y++) {
+    if (raw[y * (stride + 1)] !== 0) throw new Error("PNG: nur Filter 0 erwartet");
+    data.set(raw.subarray(y * (stride + 1) + 1, (y + 1) * (stride + 1)), y * stride);
+  }
+  return { width, height, data };
+}
+
+// zlib-Builds (Node-eigen, System-zlib, zlib-ng) komprimieren verschieden: PNGs
+// gelten als gleich, wenn Groesse und Pixel gleich sind.
+export function pngPixelsEqual(a: Uint8Array, b: Uint8Array): boolean {
+  try {
+    const x = decodeOwnPng(a);
+    const y = decodeOwnPng(b);
+    return x.width === y.width && x.height === y.height && bytesEqual(x.data, y.data);
+  } catch {
+    return false;
+  }
 }

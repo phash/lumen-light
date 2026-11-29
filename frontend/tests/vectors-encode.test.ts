@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { encodeFixture, fixturesEquivalent } from "../scripts/vectors/encode";
+import { decodeOwnPng, encodeFixture, encodePng, fixturesEquivalent, pngPixelsEqual } from "../scripts/vectors/encode";
 
 const cases = (x: number) => [{ fn: "f", name: "n", input: { a: 1 }, output: [x, "NaN"] }];
 
@@ -43,5 +43,19 @@ describe("Referenzvektor-Vergleich", () => {
         typeof v === "number" && Number.isNaN(v) ? "NaN" : Object.is(v, -0) ? "-0" : v,
       )),
     );
+  });
+
+  it("PNG-Beilage: Rundreise ueber decodeOwnPng, Vergleich ueber Pixel", () => {
+    const data = Uint8Array.from({ length: 3 * 2 * 4 }, (_, i) => (i * 37) & 255);
+    const png = encodePng({ width: 3, height: 2, data });
+    const back = decodeOwnPng(png);
+    expect([back.width, back.height]).toEqual([3, 2]);
+    expect(Array.from(back.data)).toEqual(Array.from(data));
+    const other = Uint8Array.from(data);
+    other[5] = (other[5] ?? 0) ^ 1;
+    expect(pngPixelsEqual(png, encodePng({ width: 3, height: 2, data }))).toBe(true);
+    expect(pngPixelsEqual(png, encodePng({ width: 3, height: 2, data: other }))).toBe(false);
+    expect(pngPixelsEqual(png, encodePng({ width: 2, height: 3, data }))).toBe(false);
+    expect(pngPixelsEqual(png, Uint8Array.of(1, 2, 3))).toBe(false);
   });
 });
