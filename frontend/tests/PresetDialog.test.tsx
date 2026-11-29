@@ -22,6 +22,7 @@ interface FakeApi extends ApiClient {
   updatePreset: Mock;
   deletePreset: Mock;
   listImages: Mock;
+  getImageUrl: Mock;
 }
 
 function makeFakeApi(presets: Preset[] = []): FakeApi {
