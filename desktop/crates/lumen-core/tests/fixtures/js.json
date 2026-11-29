@@ -1,0 +1,812 @@
+{
+  "generator": "frontend/scripts/vectors",
+  "module": "js",
+  "cases": [
+    {
+      "fn": "Math.max",
+      "name": "max(NaN, 1)",
+      "input": {
+        "a": "NaN",
+        "b": 1
+      },
+      "output": "NaN"
+    },
+    {
+      "fn": "Math.min",
+      "name": "min(NaN, 1)",
+      "input": {
+        "a": "NaN",
+        "b": 1
+      },
+      "output": "NaN"
+    },
+    {
+      "fn": "Math.max",
+      "name": "max(1, NaN)",
+      "input": {
+        "a": 1,
+        "b": "NaN"
+      },
+      "output": "NaN"
+    },
+    {
+      "fn": "Math.min",
+      "name": "min(1, NaN)",
+      "input": {
+        "a": 1,
+        "b": "NaN"
+      },
+      "output": "NaN"
+    },
+    {
+      "fn": "Math.max",
+      "name": "max(NaN, NaN)",
+      "input": {
+        "a": "NaN",
+        "b": "NaN"
+      },
+      "output": "NaN"
+    },
+    {
+      "fn": "Math.min",
+      "name": "min(NaN, NaN)",
+      "input": {
+        "a": "NaN",
+        "b": "NaN"
+      },
+      "output": "NaN"
+    },
+    {
+      "fn": "Math.max",
+      "name": "max(Infinity, NaN)",
+      "input": {
+        "a": "Infinity",
+        "b": "NaN"
+      },
+      "output": "NaN"
+    },
+    {
+      "fn": "Math.min",
+      "name": "min(Infinity, NaN)",
+      "input": {
+        "a": "Infinity",
+        "b": "NaN"
+      },
+      "output": "NaN"
+    },
+    {
+      "fn": "Math.max",
+      "name": "max(0, -0)",
+      "input": {
+        "a": 0,
+        "b": "-0"
+      },
+      "output": 0
+    },
+    {
+      "fn": "Math.min",
+      "name": "min(0, -0)",
+      "input": {
+        "a": 0,
+        "b": "-0"
+      },
+      "output": "-0"
+    },
+    {
+      "fn": "Math.max",
+      "name": "max(-0, 0)",
+      "input": {
+        "a": "-0",
+        "b": 0
+      },
+      "output": 0
+    },
+    {
+      "fn": "Math.min",
+      "name": "min(-0, 0)",
+      "input": {
+        "a": "-0",
+        "b": 0
+      },
+      "output": "-0"
+    },
+    {
+      "fn": "Math.max",
+      "name": "max(-0, -0)",
+      "input": {
+        "a": "-0",
+        "b": "-0"
+      },
+      "output": "-0"
+    },
+    {
+      "fn": "Math.min",
+      "name": "min(-0, -0)",
+      "input": {
+        "a": "-0",
+        "b": "-0"
+      },
+      "output": "-0"
+    },
+    {
+      "fn": "Math.max",
+      "name": "max(0, 0)",
+      "input": {
+        "a": 0,
+        "b": 0
+      },
+      "output": 0
+    },
+    {
+      "fn": "Math.min",
+      "name": "min(0, 0)",
+      "input": {
+        "a": 0,
+        "b": 0
+      },
+      "output": 0
+    },
+    {
+      "fn": "Math.max",
+      "name": "max(Infinity, -Infinity)",
+      "input": {
+        "a": "Infinity",
+        "b": "-Infinity"
+      },
+      "output": "Infinity"
+    },
+    {
+      "fn": "Math.min",
+      "name": "min(Infinity, -Infinity)",
+      "input": {
+        "a": "Infinity",
+        "b": "-Infinity"
+      },
+      "output": "-Infinity"
+    },
+    {
+      "fn": "Math.max",
+      "name": "max(-Infinity, 1)",
+      "input": {
+        "a": "-Infinity",
+        "b": 1
+      },
+      "output": 1
+    },
+    {
+      "fn": "Math.min",
+      "name": "min(-Infinity, 1)",
+      "input": {
+        "a": "-Infinity",
+        "b": 1
+      },
+      "output": "-Infinity"
+    },
+    {
+      "fn": "Math.max",
+      "name": "max(1, 2)",
+      "input": {
+        "a": 1,
+        "b": 2
+      },
+      "output": 2
+    },
+    {
+      "fn": "Math.min",
+      "name": "min(1, 2)",
+      "input": {
+        "a": 1,
+        "b": 2
+      },
+      "output": 1
+    },
+    {
+      "fn": "Math.max",
+      "name": "max(-3, -2.5)",
+      "input": {
+        "a": -3,
+        "b": -2.5
+      },
+      "output": -2.5
+    },
+    {
+      "fn": "Math.min",
+      "name": "min(-3, -2.5)",
+      "input": {
+        "a": -3,
+        "b": -2.5
+      },
+      "output": -3
+    },
+    {
+      "fn": "Math.max",
+      "name": "max(0.1, 0.30000000000000004)",
+      "input": {
+        "a": 0.1,
+        "b": 0.30000000000000004
+      },
+      "output": 0.30000000000000004
+    },
+    {
+      "fn": "Math.min",
+      "name": "min(0.1, 0.30000000000000004)",
+      "input": {
+        "a": 0.1,
+        "b": 0.30000000000000004
+      },
+      "output": 0.1
+    },
+    {
+      "fn": "Math.round",
+      "name": "round(-50.5)",
+      "input": {
+        "x": -50.5
+      },
+      "output": -50
+    },
+    {
+      "fn": "Math.round",
+      "name": "round(-0.5)",
+      "input": {
+        "x": -0.5
+      },
+      "output": "-0"
+    },
+    {
+      "fn": "Math.round",
+      "name": "round(-0.5000000000000001)",
+      "input": {
+        "x": -0.5000000000000001
+      },
+      "output": -1
+    },
+    {
+      "fn": "Math.round",
+      "name": "round(-0.4)",
+      "input": {
+        "x": -0.4
+      },
+      "output": "-0"
+    },
+    {
+      "fn": "Math.round",
+      "name": "round(-0)",
+      "input": {
+        "x": "-0"
+      },
+      "output": "-0"
+    },
+    {
+      "fn": "Math.round",
+      "name": "round(0)",
+      "input": {
+        "x": 0
+      },
+      "output": 0
+    },
+    {
+      "fn": "Math.round",
+      "name": "round(0.4)",
+      "input": {
+        "x": 0.4
+      },
+      "output": 0
+    },
+    {
+      "fn": "Math.round",
+      "name": "round(0.49999999999999994)",
+      "input": {
+        "x": 0.49999999999999994
+      },
+      "output": 0
+    },
+    {
+      "fn": "Math.round",
+      "name": "round(0.5)",
+      "input": {
+        "x": 0.5
+      },
+      "output": 1
+    },
+    {
+      "fn": "Math.round",
+      "name": "round(1.5)",
+      "input": {
+        "x": 1.5
+      },
+      "output": 2
+    },
+    {
+      "fn": "Math.round",
+      "name": "round(2.5)",
+      "input": {
+        "x": 2.5
+      },
+      "output": 3
+    },
+    {
+      "fn": "Math.round",
+      "name": "round(-2.5)",
+      "input": {
+        "x": -2.5
+      },
+      "output": -2
+    },
+    {
+      "fn": "Math.round",
+      "name": "round(-1.5)",
+      "input": {
+        "x": -1.5
+      },
+      "output": -1
+    },
+    {
+      "fn": "Math.round",
+      "name": "round(28.999999999999996)",
+      "input": {
+        "x": 28.999999999999996
+      },
+      "output": 29
+    },
+    {
+      "fn": "Math.round",
+      "name": "round(1e+21)",
+      "input": {
+        "x": 1e+21
+      },
+      "output": 1e+21
+    },
+    {
+      "fn": "Math.round",
+      "name": "round(-1e+21)",
+      "input": {
+        "x": -1e+21
+      },
+      "output": -1e+21
+    },
+    {
+      "fn": "Math.round",
+      "name": "round(4503599627370495.5)",
+      "input": {
+        "x": 4503599627370495.5
+      },
+      "output": 4503599627370496
+    },
+    {
+      "fn": "Math.round",
+      "name": "round(9007199254740994)",
+      "input": {
+        "x": 9007199254740994
+      },
+      "output": 9007199254740994
+    },
+    {
+      "fn": "Math.round",
+      "name": "round(NaN)",
+      "input": {
+        "x": "NaN"
+      },
+      "output": "NaN"
+    },
+    {
+      "fn": "Math.round",
+      "name": "round(Infinity)",
+      "input": {
+        "x": "Infinity"
+      },
+      "output": "Infinity"
+    },
+    {
+      "fn": "Math.round",
+      "name": "round(-Infinity)",
+      "input": {
+        "x": "-Infinity"
+      },
+      "output": "-Infinity"
+    },
+    {
+      "fn": "toFixed",
+      "name": "0.125.toFixed(2)",
+      "input": {
+        "x": 0.125,
+        "digits": 2
+      },
+      "output": "0.13"
+    },
+    {
+      "fn": "toFixed",
+      "name": "-0.125.toFixed(2)",
+      "input": {
+        "x": -0.125,
+        "digits": 2
+      },
+      "output": "-0.13"
+    },
+    {
+      "fn": "toFixed",
+      "name": "1.005.toFixed(2)",
+      "input": {
+        "x": 1.005,
+        "digits": 2
+      },
+      "output": "1.00"
+    },
+    {
+      "fn": "toFixed",
+      "name": "-0.toFixed(2)",
+      "input": {
+        "x": "-0",
+        "digits": 2
+      },
+      "output": "0.00"
+    },
+    {
+      "fn": "toFixed",
+      "name": "0.toFixed(2)",
+      "input": {
+        "x": 0,
+        "digits": 2
+      },
+      "output": "0.00"
+    },
+    {
+      "fn": "toFixed",
+      "name": "-0.001.toFixed(2)",
+      "input": {
+        "x": -0.001,
+        "digits": 2
+      },
+      "output": "-0.00"
+    },
+    {
+      "fn": "toFixed",
+      "name": "0.001.toFixed(2)",
+      "input": {
+        "x": 0.001,
+        "digits": 2
+      },
+      "output": "0.00"
+    },
+    {
+      "fn": "toFixed",
+      "name": "0.005.toFixed(2)",
+      "input": {
+        "x": 0.005,
+        "digits": 2
+      },
+      "output": "0.01"
+    },
+    {
+      "fn": "toFixed",
+      "name": "0.015.toFixed(2)",
+      "input": {
+        "x": 0.015,
+        "digits": 2
+      },
+      "output": "0.01"
+    },
+    {
+      "fn": "toFixed",
+      "name": "1e+21.toFixed(2)",
+      "input": {
+        "x": 1e+21,
+        "digits": 2
+      },
+      "output": "1e+21"
+    },
+    {
+      "fn": "toFixed",
+      "name": "-1e+21.toFixed(2)",
+      "input": {
+        "x": -1e+21,
+        "digits": 2
+      },
+      "output": "-1e+21"
+    },
+    {
+      "fn": "toFixed",
+      "name": "100000000000000000000.toFixed(2)",
+      "input": {
+        "x": 100000000000000000000,
+        "digits": 2
+      },
+      "output": "100000000000000000000.00"
+    },
+    {
+      "fn": "toFixed",
+      "name": "999.995.toFixed(2)",
+      "input": {
+        "x": 999.995,
+        "digits": 2
+      },
+      "output": "1000.00"
+    },
+    {
+      "fn": "toFixed",
+      "name": "-2.5.toFixed(2)",
+      "input": {
+        "x": -2.5,
+        "digits": 2
+      },
+      "output": "-2.50"
+    },
+    {
+      "fn": "toFixed",
+      "name": "123.456.toFixed(2)",
+      "input": {
+        "x": 123.456,
+        "digits": 2
+      },
+      "output": "123.46"
+    },
+    {
+      "fn": "toFixed",
+      "name": "0.30000000000000004.toFixed(2)",
+      "input": {
+        "x": 0.30000000000000004,
+        "digits": 2
+      },
+      "output": "0.30"
+    },
+    {
+      "fn": "toFixed",
+      "name": "5e-324.toFixed(2)",
+      "input": {
+        "x": 5e-324,
+        "digits": 2
+      },
+      "output": "0.00"
+    },
+    {
+      "fn": "toFixed",
+      "name": "NaN.toFixed(2)",
+      "input": {
+        "x": "NaN",
+        "digits": 2
+      },
+      "output": "NaN"
+    },
+    {
+      "fn": "toFixed",
+      "name": "Infinity.toFixed(2)",
+      "input": {
+        "x": "Infinity",
+        "digits": 2
+      },
+      "output": "Infinity"
+    },
+    {
+      "fn": "toFixed",
+      "name": "-Infinity.toFixed(2)",
+      "input": {
+        "x": "-Infinity",
+        "digits": 2
+      },
+      "output": "-Infinity"
+    },
+    {
+      "fn": "toFixed",
+      "name": "0.5.toFixed(0)",
+      "input": {
+        "x": 0.5,
+        "digits": 0
+      },
+      "output": "1"
+    },
+    {
+      "fn": "toFixed",
+      "name": "1.5.toFixed(0)",
+      "input": {
+        "x": 1.5,
+        "digits": 0
+      },
+      "output": "2"
+    },
+    {
+      "fn": "toFixed",
+      "name": "2.5.toFixed(0)",
+      "input": {
+        "x": 2.5,
+        "digits": 0
+      },
+      "output": "3"
+    },
+    {
+      "fn": "toFixed",
+      "name": "-0.5.toFixed(0)",
+      "input": {
+        "x": -0.5,
+        "digits": 0
+      },
+      "output": "-1"
+    },
+    {
+      "fn": "toFixed",
+      "name": "1.45.toFixed(1)",
+      "input": {
+        "x": 1.45,
+        "digits": 1
+      },
+      "output": "1.4"
+    },
+    {
+      "fn": "toFixed",
+      "name": "0.1.toFixed(20)",
+      "input": {
+        "x": 0.1,
+        "digits": 20
+      },
+      "output": "0.10000000000000000555"
+    },
+    {
+      "fn": "toFixed",
+      "name": "123.456.toFixed(5)",
+      "input": {
+        "x": 123.456,
+        "digits": 5
+      },
+      "output": "123.45600"
+    },
+    {
+      "fn": "toFixed",
+      "name": "1e-10.toFixed(3)",
+      "input": {
+        "x": 1e-10,
+        "digits": 3
+      },
+      "output": "0.000"
+    },
+    {
+      "fn": "String",
+      "name": "String(-0)",
+      "input": {
+        "x": "-0"
+      },
+      "output": "0"
+    },
+    {
+      "fn": "String",
+      "name": "String(0)",
+      "input": {
+        "x": 0
+      },
+      "output": "0"
+    },
+    {
+      "fn": "String",
+      "name": "String(0.30000000000000004)",
+      "input": {
+        "x": 0.30000000000000004
+      },
+      "output": "0.30000000000000004"
+    },
+    {
+      "fn": "String",
+      "name": "String(1e+21)",
+      "input": {
+        "x": 1e+21
+      },
+      "output": "1e+21"
+    },
+    {
+      "fn": "String",
+      "name": "String(1e-7)",
+      "input": {
+        "x": 1e-7
+      },
+      "output": "1e-7"
+    },
+    {
+      "fn": "String",
+      "name": "String(123456789012345680000)",
+      "input": {
+        "x": 123456789012345680000
+      },
+      "output": "123456789012345680000"
+    },
+    {
+      "fn": "String",
+      "name": "String(0.000001)",
+      "input": {
+        "x": 0.000001
+      },
+      "output": "0.000001"
+    },
+    {
+      "fn": "String",
+      "name": "String(0.000001234)",
+      "input": {
+        "x": 0.000001234
+      },
+      "output": "0.000001234"
+    },
+    {
+      "fn": "String",
+      "name": "String(1.5)",
+      "input": {
+        "x": 1.5
+      },
+      "output": "1.5"
+    },
+    {
+      "fn": "String",
+      "name": "String(-1.5e-10)",
+      "input": {
+        "x": -1.5e-10
+      },
+      "output": "-1.5e-10"
+    },
+    {
+      "fn": "String",
+      "name": "String(100)",
+      "input": {
+        "x": 100
+      },
+      "output": "100"
+    },
+    {
+      "fn": "String",
+      "name": "String(5e-324)",
+      "input": {
+        "x": 5e-324
+      },
+      "output": "5e-324"
+    },
+    {
+      "fn": "String",
+      "name": "String(1.7976931348623157e+308)",
+      "input": {
+        "x": 1.7976931348623157e+308
+      },
+      "output": "1.7976931348623157e+308"
+    },
+    {
+      "fn": "String",
+      "name": "String(1e+300)",
+      "input": {
+        "x": 1e+300
+      },
+      "output": "1e+300"
+    },
+    {
+      "fn": "String",
+      "name": "String(-1e+21)",
+      "input": {
+        "x": -1e+21
+      },
+      "output": "-1e+21"
+    },
+    {
+      "fn": "String",
+      "name": "String(12345.678)",
+      "input": {
+        "x": 12345.678
+      },
+      "output": "12345.678"
+    },
+    {
+      "fn": "String",
+      "name": "String(NaN)",
+      "input": {
+        "x": "NaN"
+      },
+      "output": "NaN"
+    },
+    {
+      "fn": "String",
+      "name": "String(Infinity)",
+      "input": {
+        "x": "Infinity"
+      },
+      "output": "Infinity"
+    },
+    {
+      "fn": "String",
+      "name": "String(-Infinity)",
+      "input": {
+        "x": "-Infinity"
+      },
+      "output": "-Infinity"
+    }
+  ]
+}

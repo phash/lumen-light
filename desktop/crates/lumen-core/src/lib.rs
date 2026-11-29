@@ -1,0 +1,8 @@
+//! lumen-core: reine Editor- und Bibliothekslogik der Web-Oberflaeche als Rust
+//! (kein I/O, keine GPU). Der TS-Code in `frontend/src` ist das Orakel; die
+//! Referenzvektoren in `tests/fixtures` stammen aus `frontend/scripts/vectors`.
+
+// JS-Zahlensemantik (Math.max/min/round, toFixed, String). Crate-intern gedacht,
+// nur fuer die Integrationstests sichtbar.
+#[doc(hidden)]
+pub mod js;

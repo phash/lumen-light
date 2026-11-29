@@ -14,7 +14,8 @@
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
     "test:e2e": "playwright test",
-    "golden": "playwright test -c playwright.golden.config.ts"
+    "golden": "playwright test -c playwright.golden.config.ts",
+    "vectors": "vitest run -c vitest.vectors.config.ts"
   },
   "dependencies": {
     "@mediapipe/face_detection": "^0.4.1646425229",

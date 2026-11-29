@@ -36,6 +36,7 @@ frontend_ci() {
     pnpm install --frozen-lockfile &&
         pnpm lint &&
         pnpm exec tsc -b --noEmit &&
+        LUMEN_VECTORS_CHECK=1 pnpm vectors &&
         pnpm run test:coverage &&
         VITE_KEYCLOAK_AUTHORITY=http://placeholder \
             VITE_KEYCLOAK_CLIENT_ID=placeholder \
