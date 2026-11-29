@@ -1,0 +1,579 @@
+{
+  "generator": "frontend/scripts/vectors",
+  "module": "suggest",
+  "cases": [
+    {
+      "fn": "suggestGenre",
+      "name": "neutral",
+      "input": {
+        "focalLens": [null, "NaN", "-Infinity", "-0", 0, 14, 18, 24, 30, 30.0001, 31, 49, 49.9999, 50, 85, 135, 135.5, 136, 199, 199.9999, 200, 300, 400, "Infinity"],
+        "meanR": 0.5,
+        "meanG": 0.5,
+        "meanB": 0.5,
+        "p500": 0.5
+      },
+      "output": [null, null, "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", null, null, null, null, null, null, null, null, null, null, null, "Sport", "Sport", "Sport", "Sport"]
+    },
+    {
+      "fn": "suggestGenre",
+      "name": "gruen_tiere",
+      "input": {
+        "focalLens": [null, "NaN", "-Infinity", "-0", 0, 14, 18, 24, 30, 30.0001, 31, 49, 49.9999, 50, 85, 135, 135.5, 136, 199, 199.9999, 200, 300, 400, "Infinity"],
+        "meanR": 0.4,
+        "meanG": 0.55,
+        "meanB": 0.4,
+        "p500": 0.5
+      },
+      "output": ["Natur", "Natur", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Natur", "Natur", "Natur", "Natur", "Natur", "Natur", "Natur", "Natur", "Natur", "Natur", "Natur", "Tiere", "Tiere", "Tiere", "Tiere"]
+    },
+    {
+      "fn": "suggestGenre",
+      "name": "blaugrau_stadt",
+      "input": {
+        "focalLens": [null, "NaN", "-Infinity", "-0", 0, 14, 18, 24, 30, 30.0001, 31, 49, 49.9999, 50, 85, 135, 135.5, 136, 199, 199.9999, 200, 300, 400, "Infinity"],
+        "meanR": 0.45,
+        "meanG": 0.5,
+        "meanB": 0.55,
+        "p500": 0.5
+      },
+      "output": [null, null, "Stadt", "Stadt", "Stadt", "Stadt", "Stadt", "Stadt", "Stadt", null, null, null, null, null, null, null, null, null, null, null, "Sport", "Sport", "Sport", "Sport"]
+    },
+    {
+      "fn": "suggestGenre",
+      "name": "warm_landschaft",
+      "input": {
+        "focalLens": [null, "NaN", "-Infinity", "-0", 0, 14, 18, 24, 30, 30.0001, 31, 49, 49.9999, 50, 85, 135, 135.5, 136, 199, 199.9999, 200, 300, 400, "Infinity"],
+        "meanR": 0.5,
+        "meanG": 0.6,
+        "meanB": 0.45,
+        "p500": 0.5
+      },
+      "output": ["Natur", "Natur", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Natur", "Natur", "Natur", "Natur", "Natur", "Natur", "Natur", "Natur", "Natur", "Natur", "Natur", "Tiere", "Tiere", "Tiere", "Tiere"]
+    },
+    {
+      "fn": "suggestGenre",
+      "name": "haut_portrait",
+      "input": {
+        "focalLens": [null, "NaN", "-Infinity", "-0", 0, 14, 18, 24, 30, 30.0001, 31, 49, 49.9999, 50, 85, 135, 135.5, 136, 199, 199.9999, 200, 300, 400, "Infinity"],
+        "meanR": 0.6,
+        "meanG": 0.55,
+        "meanB": 0.5,
+        "p500": 0.55
+      },
+      "output": [null, null, "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", null, null, null, null, "Portrait", "Portrait", "Portrait", null, null, null, null, "Sport", "Sport", "Sport", "Sport"]
+    },
+    {
+      "fn": "suggestGenre",
+      "name": "gruen_natur",
+      "input": {
+        "focalLens": [null, "NaN", "-Infinity", "-0", 0, 14, 18, 24, 30, 30.0001, 31, 49, 49.9999, 50, 85, 135, 135.5, 136, 199, 199.9999, 200, 300, 400, "Infinity"],
+        "meanR": 0.4,
+        "meanG": 0.55,
+        "meanB": 0.4,
+        "p500": 0.45
+      },
+      "output": ["Natur", "Natur", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Natur", "Natur", "Natur", "Natur", "Natur", "Natur", "Natur", "Natur", "Natur", "Natur", "Natur", "Tiere", "Tiere", "Tiere", "Tiere"]
+    },
+    {
+      "fn": "suggestGenre",
+      "name": "tiere_gb_gleitkomma",
+      "input": {
+        "focalLens": [null, "NaN", "-Infinity", "-0", 0, 14, 18, 24, 30, 30.0001, 31, 49, 49.9999, 50, 85, 135, 135.5, 136, 199, 199.9999, 200, 300, 400, "Infinity"],
+        "meanR": 0.4,
+        "meanG": 0.55,
+        "meanB": 0.5,
+        "p500": 0.5
+      },
+      "output": [null, null, "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", null, null, null, null, null, null, null, null, null, null, null, "Tiere", "Tiere", "Tiere", "Tiere"]
+    },
+    {
+      "fn": "suggestGenre",
+      "name": "tiere_gb_knapp_drueber",
+      "input": {
+        "focalLens": [null, "NaN", "-Infinity", "-0", 0, 14, 18, 24, 30, 30.0001, 31, 49, 49.9999, 50, 85, 135, 135.5, 136, 199, 199.9999, 200, 300, 400, "Infinity"],
+        "meanR": 0.4,
+        "meanG": 0.550000001,
+        "meanB": 0.5,
+        "p500": 0.5
+      },
+      "output": [null, null, "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", null, null, null, null, null, null, null, null, null, null, null, "Tiere", "Tiere", "Tiere", "Tiere"]
+    },
+    {
+      "fn": "suggestGenre",
+      "name": "tiere_gb_knapp_drunter",
+      "input": {
+        "focalLens": [null, "NaN", "-Infinity", "-0", 0, 14, 18, 24, 30, 30.0001, 31, 49, 49.9999, 50, 85, 135, 135.5, 136, 199, 199.9999, 200, 300, 400, "Infinity"],
+        "meanR": 0.4,
+        "meanG": 0.5499999990000001,
+        "meanB": 0.5,
+        "p500": 0.5
+      },
+      "output": [null, null, "Stadt", "Stadt", "Stadt", "Stadt", "Stadt", "Stadt", "Stadt", null, null, null, null, null, null, null, null, null, null, null, "Sport", "Sport", "Sport", "Sport"]
+    },
+    {
+      "fn": "suggestGenre",
+      "name": "tiere_g_gleich_r",
+      "input": {
+        "focalLens": [null, "NaN", "-Infinity", "-0", 0, 14, 18, 24, 30, 30.0001, 31, 49, 49.9999, 50, 85, 135, 135.5, 136, 199, 199.9999, 200, 300, 400, "Infinity"],
+        "meanR": 0.55,
+        "meanG": 0.55,
+        "meanB": 0.4,
+        "p500": 0.5
+      },
+      "output": [null, null, "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", null, null, null, null, null, null, null, null, null, null, null, "Sport", "Sport", "Sport", "Sport"]
+    },
+    {
+      "fn": "suggestGenre",
+      "name": "stadt_br_gleitkomma",
+      "input": {
+        "focalLens": [null, "NaN", "-Infinity", "-0", 0, 14, 18, 24, 30, 30.0001, 31, 49, 49.9999, 50, 85, 135, 135.5, 136, 199, 199.9999, 200, 300, 400, "Infinity"],
+        "meanR": 0.5,
+        "meanG": 0.52,
+        "meanB": 0.55,
+        "p500": 0.5
+      },
+      "output": [null, null, "Stadt", "Stadt", "Stadt", "Stadt", "Stadt", "Stadt", "Stadt", null, null, null, null, null, null, null, null, null, null, null, "Sport", "Sport", "Sport", "Sport"]
+    },
+    {
+      "fn": "suggestGenre",
+      "name": "stadt_br_knapp_drunter",
+      "input": {
+        "focalLens": [null, "NaN", "-Infinity", "-0", 0, 14, 18, 24, 30, 30.0001, 31, 49, 49.9999, 50, 85, 135, 135.5, 136, 199, 199.9999, 200, 300, 400, "Infinity"],
+        "meanR": 0.5,
+        "meanG": 0.52,
+        "meanB": 0.5499999990000001,
+        "p500": 0.5
+      },
+      "output": [null, null, "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", null, null, null, null, null, null, null, null, null, null, null, "Sport", "Sport", "Sport", "Sport"]
+    },
+    {
+      "fn": "suggestGenre",
+      "name": "stadt_sat_knapp_drunter",
+      "input": {
+        "focalLens": [null, "NaN", "-Infinity", "-0", 0, 14, 18, 24, 30, 30.0001, 31, 49, 49.9999, 50, 85, 135, 135.5, 136, 199, 199.9999, 200, 300, 400, "Infinity"],
+        "meanR": 0.4,
+        "meanG": 0.45,
+        "meanB": 0.5499999990000001,
+        "p500": 0.5
+      },
+      "output": [null, null, "Stadt", "Stadt", "Stadt", "Stadt", "Stadt", "Stadt", "Stadt", null, null, null, null, null, null, null, null, null, null, null, "Sport", "Sport", "Sport", "Sport"]
+    },
+    {
+      "fn": "suggestGenre",
+      "name": "stadt_sat_knapp_drueber",
+      "input": {
+        "focalLens": [null, "NaN", "-Infinity", "-0", 0, 14, 18, 24, 30, 30.0001, 31, 49, 49.9999, 50, 85, 135, 135.5, 136, 199, 199.9999, 200, 300, 400, "Infinity"],
+        "meanR": 0.4,
+        "meanG": 0.45,
+        "meanB": 0.550000001,
+        "p500": 0.5
+      },
+      "output": [null, null, "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", null, null, null, null, null, null, null, null, null, null, null, "Sport", "Sport", "Sport", "Sport"]
+    },
+    {
+      "fn": "suggestGenre",
+      "name": "stadt_sat_gleitkomma",
+      "input": {
+        "focalLens": [null, "NaN", "-Infinity", "-0", 0, 14, 18, 24, 30, 30.0001, 31, 49, 49.9999, 50, 85, 135, 135.5, 136, 199, 199.9999, 200, 300, 400, "Infinity"],
+        "meanR": 0.4,
+        "meanG": 0.45,
+        "meanB": 0.55,
+        "p500": 0.5
+      },
+      "output": [null, null, "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", null, null, null, null, null, null, null, null, null, null, null, "Sport", "Sport", "Sport", "Sport"]
+    },
+    {
+      "fn": "suggestGenre",
+      "name": "portrait_p500_035",
+      "input": {
+        "focalLens": [null, "NaN", "-Infinity", "-0", 0, 14, 18, 24, 30, 30.0001, 31, 49, 49.9999, 50, 85, 135, 135.5, 136, 199, 199.9999, 200, 300, 400, "Infinity"],
+        "meanR": 0.6,
+        "meanG": 0.55,
+        "meanB": 0.5,
+        "p500": 0.35
+      },
+      "output": [null, null, "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", null, null, null, null, null, null, null, null, null, null, null, "Sport", "Sport", "Sport", "Sport"]
+    },
+    {
+      "fn": "suggestGenre",
+      "name": "portrait_p500_knapp_drueber_035",
+      "input": {
+        "focalLens": [null, "NaN", "-Infinity", "-0", 0, 14, 18, 24, 30, 30.0001, 31, 49, 49.9999, 50, 85, 135, 135.5, 136, 199, 199.9999, 200, 300, 400, "Infinity"],
+        "meanR": 0.6,
+        "meanG": 0.55,
+        "meanB": 0.5,
+        "p500": 0.3500001
+      },
+      "output": [null, null, "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", null, null, null, null, "Portrait", "Portrait", "Portrait", null, null, null, null, "Sport", "Sport", "Sport", "Sport"]
+    },
+    {
+      "fn": "suggestGenre",
+      "name": "portrait_p500_knapp_drunter_07",
+      "input": {
+        "focalLens": [null, "NaN", "-Infinity", "-0", 0, 14, 18, 24, 30, 30.0001, 31, 49, 49.9999, 50, 85, 135, 135.5, 136, 199, 199.9999, 200, 300, 400, "Infinity"],
+        "meanR": 0.6,
+        "meanG": 0.55,
+        "meanB": 0.5,
+        "p500": 0.6999999
+      },
+      "output": [null, null, "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", null, null, null, null, "Portrait", "Portrait", "Portrait", null, null, null, null, "Sport", "Sport", "Sport", "Sport"]
+    },
+    {
+      "fn": "suggestGenre",
+      "name": "portrait_p500_07",
+      "input": {
+        "focalLens": [null, "NaN", "-Infinity", "-0", 0, 14, 18, 24, 30, 30.0001, 31, 49, 49.9999, 50, 85, 135, 135.5, 136, 199, 199.9999, 200, 300, 400, "Infinity"],
+        "meanR": 0.6,
+        "meanG": 0.55,
+        "meanB": 0.5,
+        "p500": 0.7
+      },
+      "output": [null, null, "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", null, null, null, null, null, null, null, null, null, null, null, "Sport", "Sport", "Sport", "Sport"]
+    },
+    {
+      "fn": "suggestGenre",
+      "name": "portrait_rb_knapp_drueber",
+      "input": {
+        "focalLens": [null, "NaN", "-Infinity", "-0", 0, 14, 18, 24, 30, 30.0001, 31, 49, 49.9999, 50, 85, 135, 135.5, 136, 199, 199.9999, 200, 300, 400, "Infinity"],
+        "meanR": 0.6,
+        "meanG": 0.55,
+        "meanB": 0.569999999,
+        "p500": 0.5
+      },
+      "output": [null, null, "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", null, null, null, null, "Portrait", "Portrait", "Portrait", null, null, null, null, "Sport", "Sport", "Sport", "Sport"]
+    },
+    {
+      "fn": "suggestGenre",
+      "name": "portrait_rb_knapp_drunter",
+      "input": {
+        "focalLens": [null, "NaN", "-Infinity", "-0", 0, 14, 18, 24, 30, 30.0001, 31, 49, 49.9999, 50, 85, 135, 135.5, 136, 199, 199.9999, 200, 300, 400, "Infinity"],
+        "meanR": 0.6,
+        "meanG": 0.55,
+        "meanB": 0.5700000009999999,
+        "p500": 0.5
+      },
+      "output": [null, null, "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", null, null, null, null, null, null, null, null, null, null, null, "Sport", "Sport", "Sport", "Sport"]
+    },
+    {
+      "fn": "suggestGenre",
+      "name": "portrait_r_gleich_g",
+      "input": {
+        "focalLens": [null, "NaN", "-Infinity", "-0", 0, 14, 18, 24, 30, 30.0001, 31, 49, 49.9999, 50, 85, 135, 135.5, 136, 199, 199.9999, 200, 300, 400, "Infinity"],
+        "meanR": 0.6,
+        "meanG": 0.6,
+        "meanB": 0.5,
+        "p500": 0.5
+      },
+      "output": [null, null, "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", null, null, null, null, null, null, null, null, null, null, null, "Sport", "Sport", "Sport", "Sport"]
+    },
+    {
+      "fn": "suggestGenre",
+      "name": "natur_r_max_knapp_drueber",
+      "input": {
+        "focalLens": [null, "NaN", "-Infinity", "-0", 0, 14, 18, 24, 30, 30.0001, 31, 49, 49.9999, 50, 85, 135, 135.5, 136, 199, 199.9999, 200, 300, 400, "Infinity"],
+        "meanR": 0.45,
+        "meanG": 0.530000001,
+        "meanB": 0.4,
+        "p500": 0.5
+      },
+      "output": ["Natur", "Natur", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Natur", "Natur", "Natur", "Natur", "Natur", "Natur", "Natur", "Natur", "Natur", "Natur", "Natur", "Tiere", "Tiere", "Tiere", "Tiere"]
+    },
+    {
+      "fn": "suggestGenre",
+      "name": "natur_r_max_knapp_drunter",
+      "input": {
+        "focalLens": [null, "NaN", "-Infinity", "-0", 0, 14, 18, 24, 30, 30.0001, 31, 49, 49.9999, 50, 85, 135, 135.5, 136, 199, 199.9999, 200, 300, 400, "Infinity"],
+        "meanR": 0.45,
+        "meanG": 0.529999999,
+        "meanB": 0.4,
+        "p500": 0.5
+      },
+      "output": [null, null, "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", null, null, null, null, null, null, null, null, null, null, null, "Tiere", "Tiere", "Tiere", "Tiere"]
+    },
+    {
+      "fn": "suggestGenre",
+      "name": "natur_b_max_knapp_drueber",
+      "input": {
+        "focalLens": [null, "NaN", "-Infinity", "-0", 0, 14, 18, 24, 30, 30.0001, 31, 49, 49.9999, 50, 85, 135, 135.5, 136, 199, 199.9999, 200, 300, 400, "Infinity"],
+        "meanR": 0.4,
+        "meanG": 0.530000001,
+        "meanB": 0.45,
+        "p500": 0.5
+      },
+      "output": ["Natur", "Natur", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Natur", "Natur", "Natur", "Natur", "Natur", "Natur", "Natur", "Natur", "Natur", "Natur", "Natur", "Tiere", "Tiere", "Tiere", "Tiere"]
+    },
+    {
+      "fn": "suggestGenre",
+      "name": "natur_b_max_knapp_drunter",
+      "input": {
+        "focalLens": [null, "NaN", "-Infinity", "-0", 0, 14, 18, 24, 30, 30.0001, 31, 49, 49.9999, 50, 85, 135, 135.5, 136, 199, 199.9999, 200, 300, 400, "Infinity"],
+        "meanR": 0.4,
+        "meanG": 0.529999999,
+        "meanB": 0.45,
+        "p500": 0.5
+      },
+      "output": [null, null, "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", null, null, null, null, null, null, null, null, null, null, null, "Tiere", "Tiere", "Tiere", "Tiere"]
+    },
+    {
+      "fn": "suggestGenre",
+      "name": "portrait_faellt_zu_natur",
+      "input": {
+        "focalLens": [null, "NaN", "-Infinity", "-0", 0, 14, 18, 24, 30, 30.0001, 31, 49, 49.9999, 50, 85, 135, 135.5, 136, 199, 199.9999, 200, 300, 400, "Infinity"],
+        "meanR": 0.4,
+        "meanG": 0.6,
+        "meanB": 0.3,
+        "p500": 0.5
+      },
+      "output": ["Natur", "Natur", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Natur", "Natur", "Natur", "Natur", "Natur", "Natur", "Natur", "Natur", "Natur", "Natur", "Natur", "Tiere", "Tiere", "Tiere", "Tiere"]
+    },
+    {
+      "fn": "suggestGenre",
+      "name": "mittel_nan_r",
+      "input": {
+        "focalLens": [null, "NaN", "-Infinity", "-0", 0, 14, 18, 24, 30, 30.0001, 31, 49, 49.9999, 50, 85, 135, 135.5, 136, 199, 199.9999, 200, 300, 400, "Infinity"],
+        "meanR": "NaN",
+        "meanG": 0.6,
+        "meanB": 0.3,
+        "p500": 0.5
+      },
+      "output": [null, null, "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", null, null, null, null, null, null, null, null, null, null, null, "Sport", "Sport", "Sport", "Sport"]
+    },
+    {
+      "fn": "suggestGenre",
+      "name": "mittel_nan_b",
+      "input": {
+        "focalLens": [null, "NaN", "-Infinity", "-0", 0, 14, 18, 24, 30, 30.0001, 31, 49, 49.9999, 50, 85, 135, 135.5, 136, 199, 199.9999, 200, 300, 400, "Infinity"],
+        "meanR": 0.3,
+        "meanG": 0.5,
+        "meanB": "NaN",
+        "p500": 0.5
+      },
+      "output": [null, null, "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", null, null, null, null, null, null, null, null, null, null, null, "Sport", "Sport", "Sport", "Sport"]
+    },
+    {
+      "fn": "suggestGenre",
+      "name": "mittel_nan_g",
+      "input": {
+        "focalLens": [null, "NaN", "-Infinity", "-0", 0, 14, 18, 24, 30, 30.0001, 31, 49, 49.9999, 50, 85, 135, 135.5, 136, 199, 199.9999, 200, 300, 400, "Infinity"],
+        "meanR": 0.6,
+        "meanG": "NaN",
+        "meanB": 0.3,
+        "p500": 0.5
+      },
+      "output": [null, null, "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", null, null, null, null, null, null, null, null, null, null, null, "Sport", "Sport", "Sport", "Sport"]
+    },
+    {
+      "fn": "suggestGenre",
+      "name": "stadt_sat_nan",
+      "input": {
+        "focalLens": [null, "NaN", "-Infinity", "-0", 0, 14, 18, 24, 30, 30.0001, 31, 49, 49.9999, 50, 85, 135, 135.5, 136, 199, 199.9999, 200, 300, 400, "Infinity"],
+        "meanR": 0.45,
+        "meanG": "NaN",
+        "meanB": 0.55,
+        "p500": 0.5
+      },
+      "output": [null, null, "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", null, null, null, null, null, null, null, null, null, null, null, "Sport", "Sport", "Sport", "Sport"]
+    },
+    {
+      "fn": "suggestGenre",
+      "name": "p500_nan",
+      "input": {
+        "focalLens": [null, "NaN", "-Infinity", "-0", 0, 14, 18, 24, 30, 30.0001, 31, 49, 49.9999, 50, 85, 135, 135.5, 136, 199, 199.9999, 200, 300, 400, "Infinity"],
+        "meanR": 0.6,
+        "meanG": 0.55,
+        "meanB": 0.5,
+        "p500": "NaN"
+      },
+      "output": [null, null, "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", null, null, null, null, null, null, null, null, null, null, null, "Sport", "Sport", "Sport", "Sport"]
+    },
+    {
+      "fn": "suggestGenre",
+      "name": "mittel_unendlich_g",
+      "input": {
+        "focalLens": [null, "NaN", "-Infinity", "-0", 0, 14, 18, 24, 30, 30.0001, 31, 49, 49.9999, 50, 85, 135, 135.5, 136, 199, 199.9999, 200, 300, 400, "Infinity"],
+        "meanR": 0.4,
+        "meanG": "Infinity",
+        "meanB": 0.4,
+        "p500": 0.5
+      },
+      "output": ["Natur", "Natur", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Natur", "Natur", "Natur", "Natur", "Natur", "Natur", "Natur", "Natur", "Natur", "Natur", "Natur", "Tiere", "Tiere", "Tiere", "Tiere"]
+    },
+    {
+      "fn": "suggestGenre",
+      "name": "mittel_minus_unendlich_r",
+      "input": {
+        "focalLens": [null, "NaN", "-Infinity", "-0", 0, 14, 18, 24, 30, 30.0001, 31, 49, 49.9999, 50, 85, 135, 135.5, 136, 199, 199.9999, 200, 300, 400, "Infinity"],
+        "meanR": "-Infinity",
+        "meanG": 0.5,
+        "meanB": 0.6,
+        "p500": 0.5
+      },
+      "output": [null, null, "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", null, null, null, null, null, null, null, null, null, null, null, "Sport", "Sport", "Sport", "Sport"]
+    },
+    {
+      "fn": "suggestGenre",
+      "name": "schwarz",
+      "input": {
+        "focalLens": [null, "NaN", "-Infinity", "-0", 0, 14, 18, 24, 30, 30.0001, 31, 49, 49.9999, 50, 85, 135, 135.5, 136, 199, 199.9999, 200, 300, 400, "Infinity"],
+        "meanR": 0,
+        "meanG": 0,
+        "meanB": 0,
+        "p500": 0
+      },
+      "output": [null, null, "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", null, null, null, null, null, null, null, null, null, null, null, "Sport", "Sport", "Sport", "Sport"]
+    },
+    {
+      "fn": "suggestGenre",
+      "name": "weiss",
+      "input": {
+        "focalLens": [null, "NaN", "-Infinity", "-0", 0, 14, 18, 24, 30, 30.0001, 31, 49, 49.9999, 50, 85, 135, 135.5, 136, 199, 199.9999, 200, 300, 400, "Infinity"],
+        "meanR": 1,
+        "meanG": 1,
+        "meanB": 1,
+        "p500": 1
+      },
+      "output": [null, null, "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", "Landschaft", null, null, null, null, null, null, null, null, null, null, null, "Sport", "Sport", "Sport", "Sport"]
+    },
+    {
+      "fn": "genreLabel",
+      "name": "portrait",
+      "input": {
+        "value": "portrait"
+      },
+      "output": "Portrait"
+    },
+    {
+      "fn": "genreLabel",
+      "name": "landscape",
+      "input": {
+        "value": "landscape"
+      },
+      "output": "Landschaft"
+    },
+    {
+      "fn": "genreLabel",
+      "name": "city",
+      "input": {
+        "value": "city"
+      },
+      "output": "Stadt"
+    },
+    {
+      "fn": "genreLabel",
+      "name": "nature",
+      "input": {
+        "value": "nature"
+      },
+      "output": "Natur"
+    },
+    {
+      "fn": "genreLabel",
+      "name": "animals",
+      "input": {
+        "value": "animals"
+      },
+      "output": "Tiere"
+    },
+    {
+      "fn": "genreLabel",
+      "name": "sports",
+      "input": {
+        "value": "sports"
+      },
+      "output": "Sport"
+    },
+    {
+      "fn": "genreLabel",
+      "name": "blackandwhite",
+      "input": {
+        "value": "blackandwhite"
+      },
+      "output": "Schwarzweiß"
+    },
+    {
+      "fn": "genreLabel",
+      "name": "other",
+      "input": {
+        "value": "other"
+      },
+      "output": "Sonstiges"
+    },
+    {
+      "fn": "genreLabel",
+      "name": "unbekannt",
+      "input": {
+        "value": "macro"
+      },
+      "output": "macro"
+    },
+    {
+      "fn": "genreLabel",
+      "name": "gross_geschrieben",
+      "input": {
+        "value": "Portrait"
+      },
+      "output": "Portrait"
+    },
+    {
+      "fn": "genreLabel",
+      "name": "versal",
+      "input": {
+        "value": "PORTRAIT"
+      },
+      "output": "PORTRAIT"
+    },
+    {
+      "fn": "genreLabel",
+      "name": "mit_leerzeichen",
+      "input": {
+        "value": " portrait"
+      },
+      "output": " portrait"
+    },
+    {
+      "fn": "genreLabel",
+      "name": "umlaut",
+      "input": {
+        "value": "schwarzweiß"
+      },
+      "output": "schwarzweiß"
+    },
+    {
+      "fn": "genreLabel",
+      "name": "leer",
+      "input": {
+        "value": ""
+      },
+      "output": ""
+    },
+    {
+      "fn": "genreLabel",
+      "name": "null",
+      "input": {
+        "value": null
+      },
+      "output": ""
+    },
+    {
+      "fn": "genreLabel",
+      "name": "undefined",
+      "input": {},
+      "output": ""
+    },
+    {
+      "fn": "genreTable",
+      "name": "ALL_GENRES und GENRE_LABEL",
+      "input": null,
+      "output": [
+        ["portrait", "Portrait"],
+        ["landscape", "Landschaft"],
+        ["city", "Stadt"],
+        ["nature", "Natur"],
+        ["animals", "Tiere"],
+        ["sports", "Sport"],
+        ["blackandwhite", "Schwarzweiß"],
+        ["other", "Sonstiges"]
+      ]
+    }
+  ]
+}
