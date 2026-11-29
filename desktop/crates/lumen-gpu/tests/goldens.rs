@@ -215,7 +215,7 @@ fn umsetzbare_sets_treffen_goldens() {
     let (de_modus, de_grenze) = de_aus_env();
 
     let gpu = gpu_fuer_test();
-    let dev = Developer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm);
+    let dev = Developer::new(gpu, wgpu::TextureFormat::Rgba8Unorm);
 
     let dirs = fixture_dirs(&root);
     assert!(
@@ -245,7 +245,7 @@ fn umsetzbare_sets_treffen_goldens() {
             }
             let (img, src) = src_cache.get_or_insert_with(|| {
                 let img = read_source(dir);
-                let src = SourceTexture::upload(&gpu, &img).expect("Upload");
+                let src = SourceTexture::upload(gpu, &img).expect("Upload");
                 (img, src)
             });
             let (gw, gh, golden) = read_png(&png_path);
@@ -256,7 +256,7 @@ fn umsetzbare_sets_treffen_goldens() {
                 set.id
             );
             let params = DevelopParams::from_adjustments(&set.adjustments);
-            let out = dev.render_to_rgba8(&gpu, src, &params).expect("Rendern");
+            let out = dev.render_to_rgba8(gpu, src, &params).expect("Rendern");
             if img.height > img.width {
                 portrait_checked = true;
             }

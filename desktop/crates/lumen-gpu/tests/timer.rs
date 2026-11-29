@@ -117,7 +117,7 @@ fn fenster_30_und_invalidate() {
 
     // Derselbe Vertrag am GpuTimer, falls der Adapter Zeitstempel kann.
     let gpu = gpu_fuer_test();
-    match GpuTimer::new(&gpu) {
+    match GpuTimer::new(gpu) {
         Some(mut t) => {
             pruefe_fenster(&mut t, GpuTimer::record, GpuTimer::core_p95);
             t.invalidate();
@@ -130,7 +130,7 @@ fn fenster_30_und_invalidate() {
 #[test]
 fn zeitstempel_wenn_verfuegbar() {
     let gpu = gpu_fuer_test();
-    let Some(mut timer) = GpuTimer::new(&gpu) else {
+    let Some(mut timer) = GpuTimer::new(gpu) else {
         eprintln!(
             "SKIP zeitstempel_wenn_verfuegbar: {} ohne TIMESTAMP_QUERY",
             gpu.adapter_info.name
@@ -138,14 +138,14 @@ fn zeitstempel_wenn_verfuegbar() {
         return;
     };
     let (w, h) = (2560, 1706);
-    let dev = Developer::new(&gpu, FORMAT);
-    let src = SourceTexture::upload(&gpu, &verlauf(w, h)).expect("Upload");
-    let tex = ziel(&gpu, w, h);
+    let dev = Developer::new(gpu, FORMAT);
+    let src = SourceTexture::upload(gpu, &verlauf(w, h)).expect("Upload");
+    let tex = ziel(gpu, w, h);
     let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
     let p = alle_stufen();
     let mut gemessen = 0;
     for _ in 0..40 {
-        dev.render_timed(&gpu, &src, &p, &view, [w, h], &mut timer)
+        dev.render_timed(gpu, &src, &p, &view, [w, h], &mut timer)
             .expect("render_timed");
         gpu.device
             .poll(wgpu::PollType::wait_indefinitely())
@@ -175,7 +175,7 @@ fn zeitstempel_wenn_verfuegbar() {
 #[test]
 fn ring_blockiert_nie() {
     let gpu = gpu_fuer_test();
-    let Some(mut timer) = GpuTimer::new(&gpu) else {
+    let Some(mut timer) = GpuTimer::new(gpu) else {
         eprintln!(
             "SKIP ring_blockiert_nie: {} ohne TIMESTAMP_QUERY",
             gpu.adapter_info.name
@@ -183,16 +183,16 @@ fn ring_blockiert_nie() {
         return;
     };
     let (w, h) = (640, 427);
-    let dev = Developer::new(&gpu, FORMAT);
-    let src = SourceTexture::upload(&gpu, &verlauf(w, h)).expect("Upload");
-    let tex = ziel(&gpu, w, h);
+    let dev = Developer::new(gpu, FORMAT);
+    let src = SourceTexture::upload(gpu, &verlauf(w, h)).expect("Upload");
+    let tex = ziel(gpu, w, h);
     let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
     let p = alle_stufen();
 
     let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
     let t0 = Instant::now();
     for _ in 0..5 {
-        dev.render_timed(&gpu, &src, &p, &view, [w, h], &mut timer)
+        dev.render_timed(gpu, &src, &p, &view, [w, h], &mut timer)
             .expect("render_timed");
     }
     let dauer = t0.elapsed();
@@ -212,7 +212,7 @@ fn ring_blockiert_nie() {
         "Ring hat 3 Plaetze, der Rest laeuft ungemessen"
     );
     // Danach sind alle Plaetze wieder frei.
-    dev.render_timed(&gpu, &src, &p, &view, [w, h], &mut timer)
+    dev.render_timed(gpu, &src, &p, &view, [w, h], &mut timer)
         .expect("render_timed");
     gpu.device
         .poll(wgpu::PollType::wait_indefinitely())
@@ -223,17 +223,17 @@ fn ring_blockiert_nie() {
 #[test]
 fn invalidate_verwirft_laufende_messungen() {
     let gpu = gpu_fuer_test();
-    let Some(mut timer) = GpuTimer::new(&gpu) else {
+    let Some(mut timer) = GpuTimer::new(gpu) else {
         eprintln!("SKIP invalidate_verwirft_laufende_messungen: ohne TIMESTAMP_QUERY");
         return;
     };
     let (w, h) = (256, 171);
-    let dev = Developer::new(&gpu, FORMAT);
-    let src = SourceTexture::upload(&gpu, &verlauf(w, h)).expect("Upload");
-    let tex = ziel(&gpu, w, h);
+    let dev = Developer::new(gpu, FORMAT);
+    let src = SourceTexture::upload(gpu, &verlauf(w, h)).expect("Upload");
+    let tex = ziel(gpu, w, h);
     let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
     let p = alle_stufen();
-    dev.render_timed(&gpu, &src, &p, &view, [w, h], &mut timer)
+    dev.render_timed(gpu, &src, &p, &view, [w, h], &mut timer)
         .expect("render_timed");
     // Wechsel (z. B. Proxygroesse) waehrend die Messung unterwegs ist.
     timer.invalidate();

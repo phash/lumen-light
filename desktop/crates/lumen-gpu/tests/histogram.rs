@@ -86,9 +86,9 @@ fn pruefe_wie_core(fixture: &str, set_id: &str) {
         .unwrap_or_else(|| panic!("{set_id} fehlt in sets.json"));
     let img = read_source(&root.join(fixture));
     let gpu = gpu_fuer_test();
-    let dev = Developer::new(&gpu, FORMAT);
-    let pass = HistogramPass::new(&gpu);
-    let (hist, rgba) = histogramm_von(&gpu, &dev, &pass, &img, &set.adjustments);
+    let dev = Developer::new(gpu, FORMAT);
+    let pass = HistogramPass::new(gpu);
+    let (hist, rgba) = histogramm_von(gpu, &dev, &pass, &img, &set.adjustments);
 
     let ist = hist.to_bins(HISTOGRAM_BIN_COUNT);
     let soll = compute_histogram(&rgba, HISTOGRAM_BIN_COUNT).expect("Orakel");
@@ -143,10 +143,10 @@ fn verlauf(w: u32, h: u32) -> Rgb16Image {
 #[test]
 fn summe_gleich_pixelzahl() {
     let gpu = gpu_fuer_test();
-    let dev = Developer::new(&gpu, FORMAT);
-    let pass = HistogramPass::new(&gpu);
+    let dev = Developer::new(gpu, FORMAT);
+    let pass = HistogramPass::new(gpu);
     let img = verlauf(300, 170);
-    let (hist, _) = histogramm_von(&gpu, &dev, &pass, &img, &Adjustments::new_image());
+    let (hist, _) = histogramm_von(gpu, &dev, &pass, &img, &Adjustments::new_image());
     let n = 300 * 170;
     for (name, kanal) in [
         ("r", &hist.r),
@@ -157,15 +157,15 @@ fn summe_gleich_pixelzahl() {
         assert_eq!(kanal.iter().sum::<u32>(), n, "Summe {name}");
     }
     // Zweiter Lauf auf demselben Pass: der Puffer wird vorher geleert.
-    let (wieder, _) = histogramm_von(&gpu, &dev, &pass, &img, &Adjustments::new_image());
+    let (wieder, _) = histogramm_von(gpu, &dev, &pass, &img, &Adjustments::new_image());
     assert_eq!(wieder, hist, "zweiter Lauf zaehlt nicht weiter");
 }
 
 #[test]
 fn graubild_luma_gleich_rot() {
     let gpu = gpu_fuer_test();
-    let dev = Developer::new(&gpu, FORMAT);
-    let pass = HistogramPass::new(&gpu);
+    let dev = Developer::new(gpu, FORMAT);
+    let pass = HistogramPass::new(gpu);
     let (w, h) = (256u32, 4u32);
     let data = (0..h)
         .flat_map(|_| {
@@ -180,7 +180,7 @@ fn graubild_luma_gleich_rot() {
         height: h,
         data,
     };
-    let (hist, rgba) = histogramm_von(&gpu, &dev, &pass, &img, &Adjustments::new_image());
+    let (hist, rgba) = histogramm_von(gpu, &dev, &pass, &img, &Adjustments::new_image());
     assert!(
         rgba.as_chunks::<4>()
             .0
@@ -198,26 +198,25 @@ fn puffer_ist_4_kib() {
     assert_eq!(GPU_HISTOGRAM_BINS, 256);
     assert_eq!(GPU_HISTOGRAM_BYTES, 4096);
     let gpu = gpu_fuer_test();
-    let pass = HistogramPass::new(&gpu);
+    let pass = HistogramPass::new(gpu);
     assert_eq!(pass.readback_bytes(), 4096);
 }
 
 #[test]
 fn zweite_anfrage_waehrend_offen() {
     let gpu = gpu_fuer_test();
-    let dev = Developer::new(&gpu, FORMAT);
-    let pass = HistogramPass::new(&gpu);
+    let dev = Developer::new(gpu, FORMAT);
+    let pass = HistogramPass::new(gpu);
     let img = verlauf(64, 48);
-    let src = SourceTexture::upload(&gpu, &img).expect("Upload");
-    let tex = ausgabe(&gpu, 64, 48, nutzbar());
+    let src = SourceTexture::upload(gpu, &img).expect("Upload");
+    let tex = ausgabe(gpu, 64, 48, nutzbar());
     let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
     let p = DevelopParams::from_adjustments(&Adjustments::new_image());
 
     let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
-    dev.render(&gpu, &src, &p, &view, [64, 48])
-        .expect("Rendern");
-    pass.request(&gpu, &tex).expect("erste Anfrage");
-    pass.request(&gpu, &tex)
+    dev.render(gpu, &src, &p, &view, [64, 48]).expect("Rendern");
+    pass.request(gpu, &tex).expect("erste Anfrage");
+    pass.request(gpu, &tex)
         .expect("zweite Anfrage wird ignoriert");
     assert!(pass.is_pending());
     gpu.device
@@ -235,11 +234,11 @@ fn zweite_anfrage_waehrend_offen() {
 #[test]
 fn falsche_textur_gibt_fehler() {
     let gpu = gpu_fuer_test();
-    let pass = HistogramPass::new(&gpu);
+    let pass = HistogramPass::new(gpu);
     // Ohne TEXTURE_BINDING.
-    let ohne = ausgabe(&gpu, 8, 8, wgpu::TextureUsages::RENDER_ATTACHMENT);
+    let ohne = ausgabe(gpu, 8, 8, wgpu::TextureUsages::RENDER_ATTACHMENT);
     assert!(matches!(
-        pass.request(&gpu, &ohne),
+        pass.request(gpu, &ohne),
         Err(GpuError::BadTexture(_))
     ));
     // Falsches Format.
@@ -257,7 +256,7 @@ fn falsche_textur_gibt_fehler() {
         usage: wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     });
-    match pass.request(&gpu, &rgba16) {
+    match pass.request(gpu, &rgba16) {
         Err(GpuError::BadTexture(text)) => assert!(text.contains("Rgba8Unorm"), "{text}"),
         other => panic!("BadTexture erwartet, war {other:?}"),
     }

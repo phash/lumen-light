@@ -122,7 +122,7 @@ fn gleiche_groesse(was: &str, ist: &Rgb16Image, soll: &Rgb16Image) {
 fn proxy_wie_voll_in_proxy_groesse() {
     let sets = sets_fuer_test();
     let gpu = gpu_fuer_test();
-    let dev = Developer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm);
+    let dev = Developer::new(gpu, wgpu::TextureFormat::Rgba8Unorm);
     let mut results = Vec::new();
 
     for (fixture, datei) in FIXTURES {
@@ -138,8 +138,8 @@ fn proxy_wie_voll_in_proxy_groesse() {
             p.width, p.height, full.width, full.height
         );
         for set in &sets {
-            let aus_proxy = rendere(&gpu, &dev, &p, set);
-            let aus_full = rendere(&gpu, &dev, &soll, set);
+            let aus_proxy = rendere(gpu, &dev, &p, set);
+            let aus_full = rendere(gpu, &dev, &soll, set);
             results.push(vergleiche(fixture, &set.id, &aus_proxy, &aus_full));
         }
     }
@@ -150,7 +150,7 @@ fn proxy_wie_voll_in_proxy_groesse() {
 fn proxy_im_golden_rahmen() {
     let sets = sets_fuer_test();
     let gpu = gpu_fuer_test();
-    let dev = Developer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm);
+    let dev = Developer::new(gpu, wgpu::TextureFormat::Rgba8Unorm);
     let root = golden_root();
     let mut results = Vec::new();
 
@@ -172,7 +172,7 @@ fn proxy_im_golden_rahmen() {
         for set in &sets {
             let (pw, ph, png) = read_png(&dir.join(format!("{}.png", set.id)));
             assert_eq!((pw, ph), (gw, gh), "{fixture}/{}: PNG-Groesse", set.id);
-            let out = rendere(&gpu, &dev, &p, set);
+            let out = rendere(gpu, &dev, &p, set);
             results.push(vergleiche(fixture, &set.id, &out, &png));
         }
     }
@@ -188,7 +188,7 @@ fn proxy_im_golden_rahmen() {
 fn messung_half_size_proxy() {
     let sets = sets_fuer_test();
     let gpu = gpu_fuer_test();
-    let dev = Developer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm);
+    let dev = Developer::new(gpu, wgpu::TextureFormat::Rgba8Unorm);
     let root = golden_root();
     let (mut gegen_full, mut gegen_golden) = (Vec::new(), Vec::new());
 
@@ -210,11 +210,11 @@ fn messung_half_size_proxy() {
         let (gw, gh) = source_size(&dir);
         let half_g = box_downscale(&half, gw.max(gh));
         for set in &sets {
-            let a = rendere(&gpu, &dev, &half_p, set);
-            let b = rendere(&gpu, &dev, &full_p, set);
+            let a = rendere(gpu, &dev, &half_p, set);
+            let b = rendere(gpu, &dev, &full_p, set);
             gegen_full.push(vergleiche(fixture, &set.id, &a, &b));
             let (_, _, png) = read_png(&dir.join(format!("{}.png", set.id)));
-            let c = rendere(&gpu, &dev, &half_g, set);
+            let c = rendere(gpu, &dev, &half_g, set);
             gegen_golden.push(vergleiche(fixture, &set.id, &c, &png));
         }
     }
