@@ -108,3 +108,20 @@ pub fn assert_close(actual: f64, expected: f64, eps: f64, ctx: &str) {
         "{ctx}: erwartet {expected:?}, bekommen {actual:?} (Toleranz {tol:e})"
     );
 }
+
+/// Semantischer JSON-Vergleich: Zahlen ueber f64 (TS schreibt 0, serde 0.0),
+/// Objekte ohne Ruecksicht auf die Schluesselreihenfolge.
+pub fn json_eq(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => x.as_f64() == y.as_f64(),
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(p, q)| json_eq(p, q))
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .all(|(k, v)| y.get(k).is_some_and(|w| json_eq(v, w)))
+        }
+        _ => a == b,
+    }
+}
