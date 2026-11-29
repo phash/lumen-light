@@ -339,3 +339,51 @@ describe("Bibliothek: Upload mehrerer Dateien", () => {
     );
   });
 });
+
+describe("Bibliothek: Upload-Warteschlange liest aktuelle Einstellungen", () => {
+  function file(name: string): File {
+    return new File([new Uint8Array([0xff, 0xd8, 0xff])], name, { type: "image/jpeg" });
+  }
+
+  it("Neuladen nach Upload nutzt den waehrend der Warteschlange gewaehlten Filter", async () => {
+    vi.spyOn(thumbnailModule, "thumbnailFromFile").mockResolvedValue(null);
+    const first = deferred<Image>();
+    vi.spyOn(uploadModule, "uploadImage")
+      .mockReturnValueOnce(first.promise)
+      .mockResolvedValueOnce({ ...IMG_A, id: "n2" });
+    const api = makeFakeLibraryApi([IMG_A]);
+    renderLibraryAt(api);
+    await screen.findByTestId("image-tile-i-a");
+    fireEvent.drop(screen.getByTestId("upload-dropzone"), {
+      dataTransfer: { files: [file("1.jpg"), file("2.jpg")] },
+    });
+    await userEvent.selectOptions(screen.getByTestId("filter-sort"), "name_asc");
+    await settle(() => first.resolve({ ...IMG_A, id: "n1" }));
+    await waitFor(() => expect(screen.queryByTestId("upload-pending")).not.toBeInTheDocument());
+    const calls = api.listImages.mock.calls as [string, { sort?: string }][];
+    const last = calls[calls.length - 1];
+    expect(last?.[1].sort).toBe("name_asc");
+  });
+
+  it("EXIF-Schalter waehrend der Warteschlange gilt fuer noch wartende Dateien", async () => {
+    vi.spyOn(thumbnailModule, "thumbnailFromFile").mockResolvedValue(null);
+    const first = deferred<Image>();
+    const spy = vi
+      .spyOn(uploadModule, "uploadImage")
+      .mockReturnValueOnce(first.promise)
+      .mockResolvedValueOnce({ ...IMG_A, id: "n2" });
+    const api = makeFakeLibraryApi([IMG_A]);
+    renderLibraryAt(api);
+    await screen.findByTestId("image-tile-i-a");
+    await userEvent.click(screen.getByTestId("upload-strip-exif"));
+    fireEvent.drop(screen.getByTestId("upload-dropzone"), {
+      dataTransfer: { files: [file("1.jpg"), file("2.jpg")] },
+    });
+    await waitFor(() => expect(spy).toHaveBeenCalledTimes(1));
+    expect(spy.mock.calls[0]?.[2]).toEqual({ stripExif: false });
+    await userEvent.click(screen.getByTestId("upload-strip-exif"));
+    await settle(() => first.resolve({ ...IMG_A, id: "n1" }));
+    await waitFor(() => expect(spy).toHaveBeenCalledTimes(2));
+    expect(spy.mock.calls[1]?.[2]).toEqual({ stripExif: true });
+  });
+});

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 
 import { useApi } from "../api/use-api";
@@ -199,8 +199,18 @@ export default function Library() {
     );
   };
 
+  // Die Warteschlange laeuft ueber mehrere Renders: Filter (refresh) und
+  // EXIF-Schalter muessen pro Datei aktuell gelesen werden, nicht aus dem
+  // Render, in dem die Schleife gestartet wurde.
+  const refreshRef = useRef(refresh);
+  const stripExifRef = useRef(stripExif);
+  useLayoutEffect(() => {
+    refreshRef.current = refresh;
+    stripExifRef.current = stripExif;
+  });
+
   const uploadOne = async (file: File): Promise<Image> => {
-    const uploaded = await uploadImage(api, file, { stripExif });
+    const uploaded = await uploadImage(api, file, { stripExif: stripExifRef.current });
     // H2a: Vorschaubild best effort — ein Fehler hier laesst den Upload
     // gelingen, die Zeile zeigt dann den Platzhalter.
     try {
@@ -227,7 +237,7 @@ export default function Library() {
       try {
         const uploaded = await uploadOne(file);
         uploadedIds.push(uploaded.id);
-        list = await refresh();
+        list = await refreshRef.current();
       } catch (err) {
         const reason = err instanceof Error ? err.message : "Upload fehlgeschlagen";
         failures.push({ name: file.name, reason });
@@ -620,9 +630,11 @@ export default function Library() {
         <BatchApplyModal
           imageIds={selectedIds}
           onClose={() => setBatchOpen(false)}
-          onApplied={(applied, total, appliedIds) => {
+          onApplied={(applied, total, appliedIds, remainingIds) => {
             setToast(`${applied} von ${total} angewendet`);
-            setSelected(new Set());
+            // Teilerfolg: der Rest bleibt ausgewaehlt, der offene Dialog
+            // versucht beim naechsten „Anwenden" genau ihn erneut.
+            setSelected(new Set(remainingIds));
             // Vorschauen zeigen noch den alten Look (nur der Editor rendert
             // sie neu) -> markieren und Liste neu laden.
             const ids = new Set(appliedIds);

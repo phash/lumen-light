@@ -11,8 +11,16 @@ interface Props {
   readonly imageIds: ReadonlyArray<string>;
   readonly onClose: () => void;
   /** `appliedIds` = Bilder, deren Bearbeitungsstand jetzt das Preset traegt
-   *  (bei Teilerfolg nur die erfolgreichen Teile). */
-  readonly onApplied: (applied: number, total: number, appliedIds: string[]) => void;
+   *  (bei Teilerfolg nur die erfolgreichen Teile); `remainingIds` = Bilder
+   *  der fehlgeschlagenen Teile (leer bei vollem Erfolg). Bei Teilerfolg
+   *  bleibt der Dialog offen — der Aufrufer soll den Rest als neue Auswahl
+   *  hereingeben, damit „Anwenden" genau ihn erneut versucht. */
+  readonly onApplied: (
+    applied: number,
+    total: number,
+    appliedIds: string[],
+    remainingIds: string[],
+  ) => void;
 }
 
 export default function BatchApplyModal({ imageIds, onClose, onApplied }: Props) {
@@ -72,13 +80,19 @@ export default function BatchApplyModal({ imageIds, onClose, onApplied }: Props)
         appliedIds.push(...part);
       }
       if (!mountedRef.current) return;
-      onApplied(applied, imageIds.length, appliedIds);
+      onApplied(applied, imageIds.length, appliedIds, []);
       onClose();
     } catch (err) {
       if (!mountedRef.current) return;
       const reason = err instanceof Error ? err.message : "Anwenden fehlgeschlagen";
       if (appliedIds.length > 0) {
-        onApplied(applied, imageIds.length, appliedIds);
+        const done = new Set(appliedIds);
+        onApplied(
+          applied,
+          imageIds.length,
+          appliedIds,
+          imageIds.filter((id) => !done.has(id)),
+        );
         setError(`${applied} von ${imageIds.length} angewendet – Rest fehlgeschlagen: ${reason}`);
       } else {
         setError(reason);
@@ -137,7 +151,7 @@ export default function BatchApplyModal({ imageIds, onClose, onApplied }: Props)
             type="button"
             data-testid="batch-apply-confirm"
             onClick={() => void onApply()}
-            disabled={busy || !selectedId || enabled.size === 0}
+            disabled={busy || !selectedId || enabled.size === 0 || imageIds.length === 0}
             className="px-3 py-1 text-[10px] uppercase tracking-[0.2em] bg-amber-200/20 border border-amber-300 text-amber-200 hover:bg-amber-200/30 disabled:opacity-40"
           >
             Anwenden
