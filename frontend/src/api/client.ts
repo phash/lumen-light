@@ -709,15 +709,18 @@ export function createApiClient(options: ApiClientOptions): ApiClient {
       // Backend paginiert (max 500 pro Seite) -> alle Seiten einsammeln.
       // Filter/Sortierung gehen an jede Seite (sonst mischt Seite 2 fremde
       // Treffer ein); die Sortierung ist serverseitig per id stabil.
-      const all: Image[] = [];
+      // Offset-Seiten verschieben sich, wenn zwischen zwei Seiten ein Bild
+      // dazukommt (anderer Tab/Geraet) -> doppelte IDs verwerfen, die erste
+      // Fundstelle gewinnt. Ausgelassene Bilder zeigt das naechste Laden.
+      const all = new Map<string, Image>();
       for (let offset = 0; ; offset += IMAGE_PAGE_LIMIT) {
         const p = imageListParams(query);
         p.set("state", state);
         p.set("limit", String(IMAGE_PAGE_LIMIT));
         p.set("offset", String(offset));
         const page = await request<Image[]>(`/images?${p.toString()}`);
-        all.push(...page);
-        if (page.length < IMAGE_PAGE_LIMIT) return all;
+        for (const img of page) if (!all.has(img.id)) all.set(img.id, img);
+        if (page.length < IMAGE_PAGE_LIMIT) return [...all.values()];
       }
     },
     updateImage: (id, patch) =>

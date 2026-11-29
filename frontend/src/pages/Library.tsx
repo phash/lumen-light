@@ -3,9 +3,8 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 
 import { useApi } from "../api/use-api";
 import type { Image, ImageMetaPatch } from "../api/client";
-import { uploadImage } from "../api/upload";
+import { UPLOAD_PICKER_ACCEPT, uploadImage } from "../api/upload";
 import ShortcutCheatsheet from "../editor/ShortcutCheatsheet";
-import { FILE_PICKER_ACCEPT } from "../editor/raw";
 import { getSingleKeyShortcutsEnabled } from "../editor/shortcutPrefs";
 import { thumbnailFromFile } from "../editor/thumbnail";
 import { TITLE_SUFFIX, usePageMeta } from "../hooks/usePageMeta";
@@ -23,12 +22,21 @@ import { filterFromParams, filterToParams } from "../library/filterUrl";
 import Loupe from "../library/Loupe";
 import { ColorLabelPicker, FlagButtons, StarRating } from "../library/MetaControls";
 import { isShortcutBlocked, libraryKeyAction } from "../library/libraryKeys";
-import { announcePatch, metaOf, type ImageMeta } from "../library/meta";
+import { IMAGE_META_BATCH_MAX, announcePatch, chunked } from "../library/meta";
+import { createMetaSync, type MetaSender } from "../library/metaSync";
+import { markThumbsStale, pruneStaleThumbs } from "../library/staleThumbs";
+import { subscribeThumbnailUpdated } from "../library/thumbnailEvents";
 import { getLibraryView, setLibraryView, type LibraryView } from "../library/viewPrefs";
 import BatchApplyModal from "./BatchApplyModal";
 
-function withMeta(image: Image, meta: Partial<ImageMeta>): Image {
-  return { ...image, ...meta };
+/** Fortschritt der Upload-Warteschlange (`done` von `total`). */
+interface UploadProgress {
+  readonly done: number;
+  readonly total: number;
+}
+
+function uploadPendingText(p: UploadProgress): string {
+  return p.total > 1 ? `Wird hochgeladen … (${p.done + 1} von ${p.total})` : "Wird hochgeladen …";
 }
 
 export default function Library() {
@@ -40,7 +48,11 @@ export default function Library() {
   // Erst nach dem ersten Laden zwischen "leer" und "laedt" unterscheiden.
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [uploading, setUploading] = useState(false);
+  // Upload-Warteschlange: mehrere Dateien nacheinander, auch nachgereichte.
+  const [uploadProgress, setUploadProgress] = useState<UploadProgress | null>(null);
+  const [uploadNotice, setUploadNotice] = useState<string | null>(null);
+  const uploadQueue = useRef<File[]>([]);
+  const uploadRunning = useRef(false);
   const [stripExif, setStripExif] = useState(true);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [batchOpen, setBatchOpen] = useState(false);
@@ -75,12 +87,12 @@ export default function Library() {
 
   // Nur die juengste Liste gewinnt (schnelles Umschalten der Filter).
   const loadSeq = useRef(0);
-  // Optimistische Updates: letzter vom Server bestaetigter Stand pro Bild
-  // (Ziel eines Rollbacks) und die juengste laufende Aenderung pro Bild —
-  // aeltere Antworten/Fehler duerfen eine neuere Aenderung nicht ueberschreiben.
-  const confirmedMeta = useRef(new Map<string, ImageMeta>());
-  const latestChange = useRef(new Map<string, number>());
-  const changeSeq = useRef(0);
+  // Optimistische Meta-Aenderungen: pro Bild eingereiht, pro Feld die
+  // juengste Eingabe (Details in library/metaSync.ts).
+  const [metaSync] = useState(() => createMetaSync(setImages));
+  // Frische Vorschaubilder aus dem Editor (Meldung kann vor der Liste kommen).
+  const freshThumbs = useRef(new Map<string, { image: Image; seq: number }>());
+  const thumbSeq = useRef(0);
 
   const announce = (text: string) => setAnnouncement((a) => ({ text, n: a.n + 1 }));
 
@@ -94,12 +106,25 @@ export default function Library() {
     });
   };
 
-  const refresh = useCallback(async () => {
+  /** Liste laden; liefert die Liste (null bei Fehler/ueberholt). */
+  const refresh = useCallback(async (): Promise<Image[] | null> => {
     const seq = ++loadSeq.current;
+    const metaToken = metaSync.listToken();
+    const thumbToken = thumbSeq.current;
     try {
-      const list = await api.listImages("ready", toListQuery(filter));
-      if (seq !== loadSeq.current) return;
-      for (const img of list) confirmedMeta.current.set(img.id, metaOf(img));
+      const raw = await api.listImages("ready", toListQuery(filter));
+      if (seq !== loadSeq.current) return null;
+      // Waehrend des Ladens gemeldete Vorschaubilder sind neuer als die Liste.
+      const fresh = freshThumbs.current;
+      const withThumbs = raw.map((img) => {
+        const f = fresh.get(img.id);
+        return f && f.seq > thumbToken
+          ? { ...img, thumbUrl: f.image.thumbUrl, previewUrl: f.image.previewUrl }
+          : img;
+      });
+      for (const [id, f] of fresh) if (f.seq <= thumbToken) fresh.delete(id);
+      const list = metaSync.reconcile(withThumbs, metaToken);
+      pruneStaleThumbs(list);
       setImages(list);
       // Auswahl bleibt eine Teilmenge des Sichtbaren: Batch-Aktionen sollen
       // keine weggefilterten Bilder treffen.
@@ -110,19 +135,36 @@ export default function Library() {
       });
       setError(null);
       setLoadFailed(false);
+      return list;
     } catch (err) {
-      if (seq !== loadSeq.current) return;
+      if (seq !== loadSeq.current) return null;
       setError(err instanceof Error ? err.message : "Liste laden fehlgeschlagen");
       setLoadFailed(true);
+      return null;
     } finally {
       if (seq === loadSeq.current) setLoaded(true);
     }
-  }, [api, filter]);
+  }, [api, filter, metaSync]);
+
+  // Vorschau-Upload aus dem Editor beendet -> Kachel sofort tauschen.
+  useEffect(
+    () =>
+      subscribeThumbnailUpdated((image) => {
+        freshThumbs.current.set(image.id, { image, seq: ++thumbSeq.current });
+        pruneStaleThumbs([image]);
+        setImages((prev) =>
+          prev.map((img) =>
+            img.id === image.id
+              ? { ...img, thumbUrl: image.thumbUrl, previewUrl: image.previewUrl }
+              : img,
+          ),
+        );
+      }),
+    [],
+  );
 
   useEffect(() => {
-    // Daten beim Mount und bei Filterwechsel laden — set-state-in-effect
-    // ist hier explizit beabsichtigt (Datenfetch).
-    // eslint-disable-next-line react-hooks/set-state-in-effect
+    // Daten beim Mount und bei Filterwechsel laden.
     void refresh();
   }, [refresh]);
 
@@ -131,65 +173,97 @@ export default function Library() {
     setView(next);
   };
 
-  /** H2b: Bewertung/Label/Markierung optimistisch setzen; bei Fehler auf
-   *  den letzten bestaetigten Stand zurueck. Bilder, die nach der Aenderung
-   *  nicht mehr zum Filter passen, bleiben bis zum naechsten Laden sichtbar
-   *  (kein Wegspringen unter dem Cursor). */
+  /** H2b: Bewertung/Label/Markierung optimistisch setzen; bei Fehler die
+   *  betroffenen Felder auf den letzten bestaetigten Stand zurueck. Bilder,
+   *  die nach der Aenderung nicht mehr zum Filter passen, bleiben bis zum
+   *  naechsten Laden sichtbar (kein Wegspringen unter dem Cursor). Mehr als
+   *  500 Bilder gehen in Teilen raus (Backend-Grenze). */
   const changeMeta = async (ids: readonly string[], patch: ImageMetaPatch) => {
     if (ids.length === 0) return;
-    const seq = ++changeSeq.current;
-    const idSet = new Set(ids);
-    for (const id of ids) latestChange.current.set(id, seq);
-    const isLatest = (id: string) => latestChange.current.get(id) === seq;
     setError(null);
-    setImages((prev) => prev.map((img) => (idSet.has(img.id) ? withMeta(img, patch) : img)));
     announce(announcePatch(patch, ids.length));
-    try {
-      const [first] = ids;
-      const updated =
-        ids.length === 1 && first !== undefined
-          ? [await api.updateImage(first, patch)]
-          : await api.updateImages(ids, patch);
-      const byId = new Map(updated.map((u) => [u.id, metaOf(u)]));
-      for (const [id, meta] of byId) confirmedMeta.current.set(id, meta);
-      setImages((prev) =>
-        prev.map((img) => {
-          const meta = byId.get(img.id);
-          return meta && isLatest(img.id) ? withMeta(img, meta) : img;
-        }),
-      );
-    } catch (err) {
-      setImages((prev) =>
-        prev.map((img) => {
-          const old = confirmedMeta.current.get(img.id);
-          return idSet.has(img.id) && old && isLatest(img.id) ? withMeta(img, old) : img;
-        }),
-      );
+    const single = ids.length === 1;
+    const send: MetaSender = async (part, p) => {
+      const [first] = part;
+      return single && first !== undefined
+        ? [await api.updateImage(first, p)]
+        : api.updateImages(part, p);
+    };
+    const onFailed = (err: unknown) => {
       const reason = err instanceof Error ? err.message : "Unbekannter Fehler";
       setError(`Änderung nicht gespeichert: ${reason}`);
       announce("Änderung nicht gespeichert");
+    };
+    await Promise.all(
+      chunked(ids, IMAGE_META_BATCH_MAX).map((part) => metaSync.change(part, patch, send, onFailed)),
+    );
+  };
+
+  const uploadOne = async (file: File): Promise<Image> => {
+    const uploaded = await uploadImage(api, file, { stripExif });
+    // H2a: Vorschaubild best effort — ein Fehler hier laesst den Upload
+    // gelingen, die Zeile zeigt dann den Platzhalter.
+    try {
+      const thumb = await thumbnailFromFile(file);
+      if (thumb) await api.putImageThumbnail(uploaded.id, thumb);
+    } catch {
+      // Platzhalter bis zum ersten Oeffnen im Editor.
+    }
+    return uploaded;
+  };
+
+  /** Warteschlange abarbeiten: eine Datei nach der anderen; Fehler einzelner
+   *  Dateien werden gesammelt und am Ende gemeldet. */
+  const runUploads = async () => {
+    uploadRunning.current = true;
+    setError(null);
+    setUploadNotice(null);
+    const failures: { name: string; reason: string }[] = [];
+    const uploadedIds: string[] = [];
+    let attempted = 0;
+    let list: Image[] | null = null;
+    for (let file = uploadQueue.current.shift(); file; file = uploadQueue.current.shift()) {
+      attempted += 1;
+      try {
+        const uploaded = await uploadOne(file);
+        uploadedIds.push(uploaded.id);
+        list = await refresh();
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : "Upload fehlgeschlagen";
+        failures.push({ name: file.name, reason });
+      }
+      setUploadProgress((p) => (p ? { ...p, done: p.done + 1 } : p));
+    }
+    uploadRunning.current = false;
+    setUploadProgress(null);
+    // Nach dem letzten refresh() setzen — der loescht sonst die Meldung.
+    const [onlyFailure] = failures;
+    if (attempted === 1 && onlyFailure) setError(onlyFailure.reason);
+    else if (failures.length > 0) {
+      setError(
+        `${failures.length} von ${attempted} Uploads fehlgeschlagen – ${failures
+          .map((f) => `${f.name}: ${f.reason}`)
+          .join("; ")}`,
+      );
+    }
+    if (list) {
+      const visible = new Set(list.map((i) => i.id));
+      const hidden = uploadedIds.filter((id) => !visible.has(id)).length;
+      if (hidden > 0) {
+        setUploadNotice(
+          hidden === 1
+            ? "1 hochgeladenes Bild ist durch den Filter ausgeblendet."
+            : `${hidden} hochgeladene Bilder sind durch den Filter ausgeblendet.`,
+        );
+      }
     }
   };
 
-  const onFile = async (file: File) => {
-    setUploading(true);
-    setError(null);
-    try {
-      const uploaded = await uploadImage(api, file, { stripExif });
-      // H2a: Vorschaubild best effort — ein Fehler hier laesst den Upload
-      // gelingen, die Zeile zeigt dann den Platzhalter.
-      try {
-        const thumb = await thumbnailFromFile(file);
-        if (thumb) await api.putImageThumbnail(uploaded.id, thumb);
-      } catch {
-        // Platzhalter bis zum ersten Oeffnen im Editor.
-      }
-      await refresh();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Upload fehlgeschlagen");
-    } finally {
-      setUploading(false);
-    }
+  const enqueueUploads = (files: readonly File[]) => {
+    if (files.length === 0) return;
+    uploadQueue.current.push(...files);
+    setUploadProgress((p) => ({ done: p?.done ?? 0, total: (p?.total ?? 0) + files.length }));
+    if (!uploadRunning.current) void runUploads();
   };
 
   const onDelete = async (id: string) => {
@@ -276,13 +350,11 @@ export default function Library() {
 
   const onDrop = (event: React.DragEvent<HTMLDivElement>) => {
     event.preventDefault();
-    const file = event.dataTransfer.files[0];
-    if (file) void onFile(file);
+    enqueueUploads([...event.dataTransfer.files]);
   };
 
   const onPick = (event: React.ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    if (file) void onFile(file);
+    enqueueUploads([...(event.target.files ?? [])]);
     event.target.value = "";
   };
 
@@ -338,14 +410,15 @@ export default function Library() {
         className="mt-6 border border-dashed border-stone-700 p-6 text-stone-500 sm:p-8"
         data-testid="upload-dropzone"
       >
-        <p>Bild hierhin ziehen oder</p>
+        <p>Bilder hierhin ziehen oder</p>
         {/* sr-only statt hidden: Input bleibt per Tab erreichbar, der
             Fokus-Ring wird ueber focus-within am Label sichtbar. */}
         <label className="mt-2 inline-block cursor-pointer text-amber-200 hover:underline focus-within:outline focus-within:outline-2 focus-within:outline-amber-300">
           Datei wählen
           <input
             type="file"
-            accept={FILE_PICKER_ACCEPT}
+            accept={UPLOAD_PICKER_ACCEPT}
+            multiple
             className="sr-only"
             onChange={onPick}
             data-testid="upload-input"
@@ -361,9 +434,14 @@ export default function Library() {
           />
           EXIF/GPS aus JPEG entfernen (RAW behält Metadaten)
         </label>
-        {uploading && (
+        {uploadProgress && (
           <p data-testid="upload-pending" role="status" className="mt-2 text-amber-200/80">
-            Wird hochgeladen …
+            {uploadPendingText(uploadProgress)}
+          </p>
+        )}
+        {uploadNotice && !uploadProgress && (
+          <p data-testid="upload-hidden-notice" role="status" className="mt-2 text-stone-300">
+            {uploadNotice}
           </p>
         )}
       </div>
@@ -542,9 +620,14 @@ export default function Library() {
         <BatchApplyModal
           imageIds={selectedIds}
           onClose={() => setBatchOpen(false)}
-          onApplied={(applied, total) => {
+          onApplied={(applied, total, appliedIds) => {
             setToast(`${applied} von ${total} angewendet`);
             setSelected(new Set());
+            // Vorschauen zeigen noch den alten Look (nur der Editor rendert
+            // sie neu) -> markieren und Liste neu laden.
+            const ids = new Set(appliedIds);
+            markThumbsStale(images.filter((i) => ids.has(i.id)));
+            void refresh();
           }}
         />
       )}

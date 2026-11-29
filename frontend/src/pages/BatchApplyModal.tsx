@@ -5,11 +5,14 @@ import { useApi } from "../api/use-api";
 import Modal from "../components/Modal";
 import StepCheckboxes from "../editor/StepCheckboxes";
 import { defaultEnabledGroups } from "../editor/profileGroups";
+import { PRESET_APPLY_BATCH_MAX, chunked } from "../library/meta";
 
 interface Props {
   readonly imageIds: ReadonlyArray<string>;
   readonly onClose: () => void;
-  readonly onApplied: (applied: number, total: number) => void;
+  /** `appliedIds` = Bilder, deren Bearbeitungsstand jetzt das Preset traegt
+   *  (bei Teilerfolg nur die erfolgreichen Teile). */
+  readonly onApplied: (applied: number, total: number, appliedIds: string[]) => void;
 }
 
 export default function BatchApplyModal({ imageIds, onClose, onApplied }: Props) {
@@ -56,17 +59,30 @@ export default function BatchApplyModal({ imageIds, onClose, onApplied }: Props)
     if (!selectedId) return;
     setBusy(true);
     setError(null);
+    // Backend nimmt max. 200 Bilder pro Aufruf (all-or-nothing je Teil).
+    let applied = 0;
+    const appliedIds: string[] = [];
     try {
-      const res = await api.applyPresetBatch(selectedId, {
-        imageIds: [...imageIds],
-        groups: [...enabled],
-      });
+      for (const part of chunked(imageIds, PRESET_APPLY_BATCH_MAX)) {
+        const res = await api.applyPresetBatch(selectedId, {
+          imageIds: part,
+          groups: [...enabled],
+        });
+        applied += res.applied;
+        appliedIds.push(...part);
+      }
       if (!mountedRef.current) return;
-      onApplied(res.applied, res.total);
+      onApplied(applied, imageIds.length, appliedIds);
       onClose();
     } catch (err) {
       if (!mountedRef.current) return;
-      setError(err instanceof Error ? err.message : "Anwenden fehlgeschlagen");
+      const reason = err instanceof Error ? err.message : "Anwenden fehlgeschlagen";
+      if (appliedIds.length > 0) {
+        onApplied(applied, imageIds.length, appliedIds);
+        setError(`${applied} von ${imageIds.length} angewendet – Rest fehlgeschlagen: ${reason}`);
+      } else {
+        setError(reason);
+      }
     } finally {
       if (mountedRef.current) setBusy(false);
     }

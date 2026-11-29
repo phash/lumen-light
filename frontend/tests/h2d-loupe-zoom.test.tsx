@@ -99,7 +99,10 @@ describe("H2d Lupe 1:1", () => {
       expect(screen.getByTestId("loupe-zoom-image")).toHaveAttribute("src", ORIGINAL_URL),
     );
     expect(screen.queryByTestId("loupe-zoom-loading")).not.toBeInTheDocument();
-    expect(screen.queryByTestId("loupe-zoom-hint")).not.toBeInTheDocument();
+    // Das Original kennt weder Bearbeitung noch Beschnitt -> ehrlicher Hinweis.
+    expect(screen.getByTestId("loupe-zoom-hint")).toHaveTextContent(
+      "1:1 des Originals – ohne Bearbeitung und Beschnitt",
+    );
     expect(announced()).toBe("Zoom 1:1");
 
     await userEvent.keyboard("z");

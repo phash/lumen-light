@@ -14,6 +14,7 @@ import { useRef, useState, type KeyboardEvent } from "react";
 import type { Image, ImageMetaPatch } from "../api/client";
 import ImageActions from "./ImageActions";
 import ImageThumb from "./ImageThumb";
+import { StaleBadge } from "./staleThumbs";
 import { ColorLabelPicker, FlagButtons, StarRating } from "./MetaControls";
 import { imageAriaLabel, isGridKey, metaOf, nextGridIndex } from "./meta";
 
@@ -131,6 +132,7 @@ export default function LibraryList({
                   <div className="text-xs text-stone-400">
                     {formatSize(img.sizeBytes)} · {img.contentType}
                   </div>
+                  <StaleBadge image={img} testId={`image-stale-${img.id}`} className="mt-1 inline-block" />
                 </div>
               </div>
               <div className="flex items-center">

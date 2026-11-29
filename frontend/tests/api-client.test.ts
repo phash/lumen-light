@@ -277,6 +277,37 @@ describe("listImages Paginierung", () => {
   });
 });
 
+describe("listImages Paginierung bei verschobenen Seiten", () => {
+  it("Duplikate durch einen Einschub zwischen zwei Seiten werden entfernt", async () => {
+    const fetchImpl: typeof fetch = (input) => {
+      const url = new URL(urlString(input));
+      const offset = Number(url.searchParams.get("offset"));
+      // Seite 2 ist um eins verschoben: ihr erstes Bild = letztes von Seite 1.
+      const page =
+        offset === 0
+          ? Array.from({ length: 500 }, (_, i) => ({ id: `img-${i}` }))
+          : [{ id: "img-499" }, { id: "img-500" }];
+      return Promise.resolve(
+        new Response(JSON.stringify(page), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+    };
+    const client = createApiClient({
+      baseUrl: "http://api.test/api/v1",
+      getUser: () => null,
+      fetch: fetchImpl,
+    });
+    const images = await client.listImages("ready");
+    const ids = images.map((i) => i.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(ids).toHaveLength(501);
+    expect(ids[499]).toBe("img-499");
+    expect(ids[500]).toBe("img-500");
+  });
+});
+
 describe("H2b Bewertung und Filter", () => {
   function pagedFetch(total: number, urls: string[]): typeof fetch {
     return (input) => {
