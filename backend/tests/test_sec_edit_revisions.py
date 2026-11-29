@@ -6,6 +6,8 @@ veralteter Tab ueberschreibt so weder ein zweites Geraet noch Batch-Apply.
 """
 from __future__ import annotations
 
+import pytest
+
 from tests.images import upload_image
 from tests.test_review_preview import ZERO_ADJ
 
@@ -118,6 +120,139 @@ async def test_batch_apply_zaehlt_revision_hoch(client, user_a):
     assert got_fresh.json()["revision"] == 1
     stale = await client.put(_edit_url(image_id, 1), headers=user_a["headers"], json=STATE_B)
     assert stale.status_code == 409
+
+
+async def _rev_preset(client, user) -> str:
+    preset = await client.post(
+        "/api/v1/presets",
+        headers=user["headers"],
+        json={"name": "Race", "adjustments": {**ZERO_ADJ, "exposure": 0.5}},
+    )
+    assert preset.status_code == 201, preset.text
+    return preset.json()["id"]
+
+
+def _hook_after_read(monkeypatch, action):
+    """Fuehrt `action` genau einmal direkt nach dem Lesen der Edit-Staende im
+    Batch-Apply aus — simuliert einen parallelen Request, der zwischen Lesen
+    und Commit des Batches committet."""
+    import app.routers.presets as presets_router
+
+    original = presets_router._load_existing_edits
+    fired = {"done": False}
+
+    async def _wrapped(db, image_ids):
+        result = await original(db, image_ids)
+        if not fired["done"]:
+            fired["done"] = True
+            await action()
+        return result
+
+    monkeypatch.setattr(presets_router, "_load_existing_edits", _wrapped)
+
+
+async def test_batch_apply_ueberschreibt_parallelen_put_nicht(
+    client, user_a, monkeypatch
+):
+    """Lost Update: ein PUT, der nach dem Lesen des Batches committet, darf
+    vom Batch nicht mit dem alten Stand ueberschrieben werden — der Batch
+    antwortet 409, der PUT-Stand bleibt."""
+    image_id = await upload_image(client, user_a["headers"])
+    await client.put(_edit_url(image_id, 0), headers=user_a["headers"], json=STATE_A)
+    preset_id = await _rev_preset(client, user_a)
+
+    async def _parallel_put() -> None:
+        r = await client.put(
+            _edit_url(image_id, 1),
+            headers=user_a["headers"],
+            json={**STATE_A, "straightenAngle": 0.5},
+        )
+        assert r.status_code == 200, r.text
+
+    _hook_after_read(monkeypatch, _parallel_put)
+    applied = await client.post(
+        f"/api/v1/presets/{preset_id}/apply",
+        headers=user_a["headers"],
+        json={"imageIds": [image_id], "groups": ["tone"]},
+    )
+    assert applied.status_code == 409, applied.text
+    got = await client.get(_edit_url(image_id), headers=user_a["headers"])
+    assert got.json()["revision"] == 2
+    assert got.json()["straightenAngle"] == 0.5
+
+
+async def test_batch_apply_gegen_put_revision_0_gibt_kein_500(
+    client, user_a, monkeypatch
+):
+    """Bild ohne Stand: ein paralleler Erst-PUT (revision=0) gewinnt, der
+    Batch antwortet 409 statt 500 und ueberschreibt nichts."""
+    image_id = await upload_image(client, user_a["headers"])
+    preset_id = await _rev_preset(client, user_a)
+
+    async def _first_put() -> None:
+        r = await client.put(
+            _edit_url(image_id, 0),
+            headers=user_a["headers"],
+            json={**STATE_A, "straightenAngle": 0.5},
+        )
+        assert r.status_code == 200, r.text
+
+    _hook_after_read(monkeypatch, _first_put)
+    applied = await client.post(
+        f"/api/v1/presets/{preset_id}/apply",
+        headers=user_a["headers"],
+        json={"imageIds": [image_id], "groups": ["tone"]},
+    )
+    assert applied.status_code == 409, applied.text
+    got = await client.get(_edit_url(image_id), headers=user_a["headers"])
+    assert got.json()["revision"] == 1
+    assert got.json()["straightenAngle"] == 0.5
+
+
+async def test_batch_apply_ziel_geloescht_gibt_409(
+    client, user_a, monkeypatch, db_session
+):
+    """Zielbild wird zwischen Ownership-Check und Commit geloescht -> 409,
+    kein image_edits-Eintrag."""
+    from uuid import UUID
+
+    from sqlalchemy import delete, select
+
+    from app.models import Image, ImageEdit
+
+    image_id = await upload_image(client, user_a["headers"])
+    preset_id = await _rev_preset(client, user_a)
+
+    async def _delete_image() -> None:
+        await db_session.execute(delete(Image).where(Image.id == UUID(image_id)))
+        await db_session.commit()
+
+    _hook_after_read(monkeypatch, _delete_image)
+    applied = await client.post(
+        f"/api/v1/presets/{preset_id}/apply",
+        headers=user_a["headers"],
+        json={"imageIds": [image_id], "groups": ["tone"]},
+    )
+    assert applied.status_code == 409, applied.text
+    rows = (
+        await db_session.execute(
+            select(ImageEdit).where(ImageEdit.image_id == UUID(image_id))
+        )
+    ).scalars().all()
+    assert rows == []
+
+
+@pytest.mark.parametrize("tag", ['"99999999999"', '"²"', '"2147483648"'])
+async def test_if_match_ausserhalb_int4_oder_unicode_ziffer_gibt_400(
+    client, user_a, tag
+):
+    image_id = await upload_image(client, user_a["headers"])
+    r = await client.put(
+        _edit_url(image_id),
+        headers={**user_a["headers"], "If-Match": tag.encode("latin-1")},
+        json=STATE_A,
+    )
+    assert r.status_code == 400, r.text
 
 
 async def test_fremdes_bild_bleibt_404_auch_mit_revision(client, user_a, user_b):

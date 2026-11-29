@@ -22,15 +22,9 @@ _KNOWN_LEGACY = {
 
 
 def _is_known(entry: tuple) -> bool:
-    kind, obj = entry[0], entry[1]
+    obj = entry[1]
     name = getattr(obj, "name", None)
-    if name in _KNOWN_LEGACY:
-        return True
-    # users.email-Unique (Migration 001) ist im Modell nicht gespiegelt.
-    if kind == "remove_constraint" and getattr(obj, "table", None) is not None:
-        cols = [c.name for c in getattr(obj, "columns", [])]
-        return obj.table.name == "users" and cols == ["email"]
-    return False
+    return name in _KNOWN_LEGACY
 
 
 async def test_migrationen_entsprechen_den_modellen(engine):

@@ -132,6 +132,51 @@ async def test_clear_reports_behaelt_sperre_bei_weiterem_versteckten_preset(
     assert (await _user_row(db_session, user_a)).publish_blocked_until is not None
 
 
+async def test_clear_reports_fremden_presets_hebt_sperre_eines_geloeschten_nicht_auf(
+    client, user_a, reporters, admin_user, db_session
+):
+    """P1 auto-versteckt (berechtigt), Creator loescht P1. Eine verworfene
+    Einzelmeldung auf dem oeffentlichen P2 darf die Sperre aus P1 nicht
+    aufheben."""
+    p1, _ = await _publish(client, user_a, "Geloescht-P1")
+    p2, image_id = await _publish(client, user_a, "Gemeldet-P2")
+    await _auto_hide(client, p1, reporters)
+    d = await client.delete(f"/api/v1/presets/{p1}", headers=user_a["headers"])
+    assert d.status_code == 204
+    await _auto_hide(client, p2, reporters[:1])
+    c = await client.post(
+        f"/api/v1/admin/presets/{p2}/clear-reports", headers=admin_user["headers"]
+    )
+    assert c.status_code == 200, c.text
+
+    until = (await _user_row(db_session, user_a)).publish_blocked_until
+    assert until is not None and until > datetime.now(timezone.utc)
+    r = await client.put(
+        f"/api/v1/presets/{p2}", headers=user_a["headers"], json=_preset_body("Gemeldet-P2", image_id)
+    )
+    assert r.status_code == 403, r.text
+
+
+async def test_clear_reports_anderen_versteckten_presets_laesst_sperre_des_geloeschten(
+    client, user_a, reporters, admin_user, db_session
+):
+    """P1 und P2 auto-versteckt, P1 geloescht (nicht mehr pruefbar). Das
+    Verwerfen der Meldungen von P2 hebt nur den Anteil von P2 auf — die
+    Sperre aus P1 bleibt bestehen."""
+    p1, _ = await _publish(client, user_a, "Doppel-P1")
+    p2, _ = await _publish(client, user_a, "Doppel-P2")
+    await _auto_hide(client, p1, reporters)
+    await _auto_hide(client, p2, reporters)
+    d = await client.delete(f"/api/v1/presets/{p1}", headers=user_a["headers"])
+    assert d.status_code == 204
+    c = await client.post(
+        f"/api/v1/admin/presets/{p2}/clear-reports", headers=admin_user["headers"]
+    )
+    assert c.status_code == 200, c.text
+    until = (await _user_row(db_session, user_a)).publish_blocked_until
+    assert until is not None and until > datetime.now(timezone.utc)
+
+
 async def test_clear_reports_entfernt_restliche_vorschau(
     client, user_a, admin_user, db_session
 ):

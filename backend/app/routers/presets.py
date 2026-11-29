@@ -4,14 +4,20 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import ValidationError as PydanticValidationError
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update as sa_update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import current_user
 from app.config import settings
 from app.database import get_db
-from app.moderation import REPORT_AUTOHIDE_THRESHOLD, may_publish
+from app.moderation import (
+    REPORT_AUTOHIDE_THRESHOLD,
+    is_auto_hidden,
+    may_publish,
+    pin_publish_block,
+)
 from app.models import Image, ImageEdit, Preset, User
 from app.previews import delete_preview_object, sync_preset_preview
 from app.profile_groups import merge_edit_state
@@ -329,9 +335,32 @@ async def delete_preset(
     if p is None:
         raise HTTPException(status_code=404, detail="Preset nicht gefunden.")
     preview_key = p.preview_key
+    if is_auto_hidden(p):
+        # Mit dem Preset verschwinden seine Meldungen — ein Admin kann sie
+        # nicht mehr verwerfen, also darf auch kein clear-reports eines
+        # anderen Presets die bis jetzt geltende Sperre aufheben (L3).
+        await pin_publish_block(db, user.id)
     await db.delete(p)
     await db.commit()
     await delete_preview_object(storage, preview_key)
+
+
+async def _load_existing_edits(
+    db: AsyncSession, image_ids: list[UUID]
+) -> dict[UUID, ImageEdit]:
+    """Gespeicherte Edit-Staende der Zielbilder, gesperrt bis zum Commit:
+    ein paralleler PUT /edit wartet und bekommt danach 409 (Revision
+    weitergezaehlt), statt zwischen Lesen und Schreiben dazwischenzufunken.
+    Feste Reihenfolge -> zwei parallele Batches verklemmen sich nicht."""
+    rows = (
+        await db.execute(
+            select(ImageEdit)
+            .where(ImageEdit.image_id.in_(image_ids))
+            .order_by(ImageEdit.image_id)
+            .with_for_update()
+        )
+    ).scalars().all()
+    return {e.image_id: e for e in rows}
 
 
 @router.post("/{preset_id}/apply", response_model=BatchApplyOut)
@@ -372,14 +401,10 @@ async def apply_preset_batch(
             detail="Mindestens ein Bild ist fremd, unbekannt oder nicht ready.",
         )
 
-    existing_edits = {
-        e.image_id: e
-        for e in (
-            await db.execute(
-                select(ImageEdit).where(ImageEdit.image_id.in_(image_ids))
-            )
-        ).scalars().all()
-    }
+    existing_edits = await _load_existing_edits(db, image_ids)
+    # Gelesene Revisionen festhalten: geschrieben wird nur, wenn sie beim
+    # Schreiben noch stimmen (optimistisches Locking wie PUT /edit).
+    read_revisions = {i: e.revision for i, e in existing_edits.items()}
     # Bild ohne gespeicherten Stand = frisch -> aktuelle Prozessversion 2
     # (wie defaultAdjustments() im Editor). Der Pydantic-Default 1 gilt nur
     # fuer gespeicherte Daten ohne Feld.
@@ -387,6 +412,7 @@ async def apply_preset_batch(
         adjustments=Adjustments(processVersion=2)
     ).model_dump()
 
+    results: list[tuple[UUID, dict]] = []
     for image_id in image_ids:
         edit = existing_edits.get(image_id)
         base_state = edit.state if edit is not None else default_state
@@ -412,20 +438,49 @@ async def apply_preset_batch(
                 status_code=400,
                 detail=f"Preset-Daten ungueltig fuer Bild {image_id}: {exc.error_count()} Fehler.",
             ) from exc
-        if edit is None:
-            db.add(ImageEdit(image_id=image_id, state=validated))
-        else:
-            edit.state = validated
+        results.append((image_id, validated))
 
+    conflict = False
     try:
-        await db.commit()
-    except IntegrityError as exc:
-        # Race: ein Zielbild wurde zwischen Ownership-Check und Commit
+        for image_id, validated in results:
+            expected = read_revisions.get(image_id)
+            if expected is None:
+                # Paralleler Erst-PUT (revision=0) hat inzwischen angelegt ->
+                # nichts eingefuegt -> Konflikt.
+                stmt = (
+                    pg_insert(ImageEdit)
+                    .values(image_id=image_id, state=validated, revision=1)
+                    .on_conflict_do_nothing(index_elements=[ImageEdit.image_id])
+                    .returning(ImageEdit.revision)
+                )
+            else:
+                # Nur wenn seit dem Lesen niemand gespeichert hat — sonst
+                # wuerde der Merge auf dem alten Stand den neueren PUT
+                # (inkl. nicht angehakter Gruppen) still ueberschreiben.
+                stmt = (
+                    sa_update(ImageEdit)
+                    .where(
+                        ImageEdit.image_id == image_id,
+                        ImageEdit.revision == expected,
+                    )
+                    .values(state=validated, revision=expected + 1, updated_at=func.now())
+                    .returning(ImageEdit.revision)
+                    .execution_options(synchronize_session=False)
+                )
+            if (await db.execute(stmt)).scalar_one_or_none() is None:
+                conflict = True
+                break
+        if not conflict:
+            await db.commit()
+    except IntegrityError:
+        # Race: ein Zielbild wurde zwischen Ownership-Check und Schreiben
         # geloescht (FK auf image_edits.image_id) -> sauberes 409 statt 500.
+        conflict = True
+    if conflict:
         await db.rollback()
         raise HTTPException(
             status_code=409,
-            detail="Ein Zielbild wurde waehrend des Anwendens geaendert oder geloescht.",
-        ) from exc
+            detail="Ein Zielbild wurde während des Anwendens geändert oder gelöscht.",
+        )
     # applied == total by design (all-or-nothing). applied laesst Spielraum fuer kuenftigen partial-apply.
     return BatchApplyOut(applied=len(image_ids), total=len(image_ids))

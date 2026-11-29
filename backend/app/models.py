@@ -30,6 +30,9 @@ class User(Base):
 
     id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
     keycloak_sub: Mapped[str] = mapped_column(String(255), unique=True, nullable=False, index=True)
+    # Nur Anzeige-Spiegel des KC-Claims (Identitaet = keycloak_sub), bewusst
+    # NICHT unique (Migration 016): eine wiederverwendete Adresse darf weder
+    # JIT-Provisioning noch den Spiegel mit 500 blockieren.
     email: Mapped[str] = mapped_column(String(255), nullable=False)
     handle: Mapped[str | None] = mapped_column(String(40), unique=True, nullable=True)
     bio: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -43,6 +46,13 @@ class User(Base):
     # Preset per Auto-Hide zurueckgezogen wurde; Admin-clear-reports hebt sie
     # auf. Solange in der Zukunft -> kein Publish.
     publish_blocked_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    # Untergrenze der Sperre (Migration 016): loescht der Creator ein noch
+    # auto-verstecktes Preset, kann kein Admin dessen Meldungen mehr
+    # verwerfen — der bis dahin geltende Sperrzeitpunkt bleibt dann auch
+    # nach clear-reports anderer Presets bestehen.
+    publish_block_floor: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
 
@@ -188,8 +198,8 @@ class ImageEdit(Base):
     )
     state: Mapped[dict] = mapped_column(JSONB, nullable=False)
     # Optimistisches Locking (Security-Audit 2026-11): beginnt bei 1, jede
-    # Aenderung zaehlt hoch — PUT setzt sie explizit (mit erwarteter
-    # Revision im WHERE), ORM-Updates (Batch-Apply) per onupdate.
+    # Aenderung zaehlt hoch — PUT und Batch-Apply setzen sie explizit (mit
+    # erwarteter Revision im WHERE), sonstige ORM-Updates per onupdate.
     revision: Mapped[int] = mapped_column(
         Integer,
         nullable=False,
