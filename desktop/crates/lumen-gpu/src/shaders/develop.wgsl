@@ -9,6 +9,11 @@
 //
 // Der Shader schreibt sRGB-kodierte Werte in ein Unorm-Ziel (kein *Srgb-
 // Format), wie WebGL in den RGBA8-Drawingbuffer.
+//
+// Konstanten aus lumen-core (TM_*, TEMP_GAIN, TINT_GAIN, HSL_*, Masken-
+// Limits, Linsen-Gains) deklariert diese Datei NICHT selbst: die Pipeline
+// nutzt lumen_gpu::shader::develop_wgsl() = generiertes Prelude + diese
+// Datei. Allein ist sie daher kein gueltiges Modul.
 
 struct Params {
   exposure: f32,
@@ -86,24 +91,8 @@ fn tone_process_v1(lin: vec3<f32>, eff_contrast: f32) -> vec3<f32> {
 }
 
 // ----- Prozessversion 2: szenenbezogene Tonabbildung (toneProcessV2). -----
-// Konstanten = TONEMAP_GLSL_CONSTANTS in frontend/src/editor/tonemap.ts.
-const TM_PIVOT: f32 = 0.18;
-const TM_EPS: f32 = 0.00001;
-const TM_KNEE: f32 = 0.955;
-const TM_TAIL: f32 = 0.3;
-const TM_PTW_EV: f32 = 5.0;
-const TM_SHADOWS_GAIN: f32 = 2.5;
-const TM_SHADOWS_LO: f32 = -3.0;
-const TM_SHADOWS_HI: f32 = 0.5;
-const TM_HIGHLIGHTS_GAIN: f32 = 1.5;
-const TM_HIGHLIGHTS_LO: f32 = -0.5;
-const TM_HIGHLIGHTS_HI: f32 = 2.5;
-const TM_BLACKS_GAIN: f32 = 2.0;
-const TM_BLACKS_LO: f32 = -4.5;
-const TM_BLACKS_HI: f32 = -1.5;
-const TM_WHITES_GAIN: f32 = 1.0;
-const TM_WHITES_LO: f32 = 1.0;
-const TM_WHITES_HI: f32 = 3.0;
+// Konstanten TM_* = TONEMAP_GLSL_CONSTANTS in frontend/src/editor/tonemap.ts;
+// sie stehen im generierten Prelude (lumen_core::tonemap, shader.rs).
 
 // Log-Belichtung relativ zu Mittelgrau.
 fn tm_ev(lin: vec3<f32>) -> f32 {
@@ -169,8 +158,8 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
   var lin = srgb_to_linear(src.rgb);
 
   // 2. Weissabgleich (in linear): Temperatur shiftet R/B, Tint shiftet G vs M
-  let temp_k = eff_temperature * 0.4;
-  let tint_k = u.tint * 0.3;
+  let temp_k = eff_temperature * TEMP_GAIN;
+  let tint_k = u.tint * TINT_GAIN;
   lin.r *= 1.0 + temp_k;
   lin.b *= 1.0 - temp_k;
   lin.g *= 1.0 + tint_k;

@@ -26,6 +26,10 @@ serde_json = { version = "=1.0.154", features = ["float_roundtrip"] }
 cc = { version = "=1.12.0", features = ["parallel"] }
 bindgen = "=0.73.2"
 wgpu = "=30.0.2"
+# WGSL-Validierung in Tests: genau die naga-Version aus wgpu (Ruling 13).
+naga = { version = "=30.0.2", features = ["wgsl-in"] }
+# Snapshot-Tests (PV1-Block, Spec).
+insta = { version = "=1.49.0", default-features = false }
 bytemuck = { version = "=1.25.2", features = ["derive"] }
 pollster = "=1.0.3"
 png = "=0.18.1"

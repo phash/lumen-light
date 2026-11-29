@@ -1,0 +1,104 @@
+//! WGSL-Quelle des Entwicklungs-Shaders mit Konstanten aus lumen-core.
+//!
+//! Spec (Codegen): Masken-Limits, HSL-Gains, Tonemap-Pivot/Knee/Tail,
+//! `DISTORTION_GAIN`, `VIGNETTE_GAIN` leben einmal in Rust und werden in das
+//! WGSL eingesetzt. `develop.wgsl` deklariert keine dieser Konstanten selbst;
+//! `wgsl_prelude()` schreibt sie als `const NAME: f32 = <literal>;` davor.
+
+use lumen_core::adjustments::{
+    HSL_HUE_GAIN, HSL_LUM_GAIN, HSL_SIGMA, HslChannel, LOCAL_CONTRAST_GAIN,
+};
+use lumen_core::lens::{DISTORTION_GAIN, TCA_GAIN, VIGNETTE_GAIN};
+use lumen_core::mask::{MAX_LINEAR_MASKS, MAX_RADIAL_MASKS};
+use lumen_core::tonemap::{TEMP_GAIN, TINT_GAIN, TONEMAP_SHADER_CONSTANTS};
+
+/// WGSL-Koerper ohne Prelude.
+const DEVELOP_BODY: &str = include_str!("shaders/develop.wgsl");
+
+/// Eine Konstante des Prelude: Name und Wert aus lumen-core.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum WgslConst {
+    /// `const NAME: f32 = <literal>;` — der f64-Wert wird als f32 geschrieben.
+    F32(&'static str, f64),
+    /// `const NAME: u32 = <n>u;`
+    U32(&'static str, u32),
+}
+
+fn u32_of(n: usize, name: &str) -> u32 {
+    u32::try_from(n).unwrap_or_else(|_| panic!("{name} = {n} passt nicht in u32"))
+}
+
+/// Alle Konstanten, die der Shader aus lumen-core bekommt (29 Eintraege).
+pub fn codegen_table() -> Vec<WgslConst> {
+    let mut t: Vec<WgslConst> = TONEMAP_SHADER_CONSTANTS
+        .iter()
+        .map(|&(name, v)| WgslConst::F32(name, v))
+        .collect();
+    t.extend([
+        WgslConst::F32("TEMP_GAIN", TEMP_GAIN),
+        WgslConst::F32("TINT_GAIN", TINT_GAIN),
+        WgslConst::U32(
+            "HSL_CHANNELS",
+            u32_of(HslChannel::ALL.len(), "HSL_CHANNELS"),
+        ),
+        WgslConst::F32("HSL_SIGMA", HSL_SIGMA),
+        WgslConst::F32("HSL_HUE_GAIN", HSL_HUE_GAIN),
+        WgslConst::F32("HSL_LUM_GAIN", HSL_LUM_GAIN),
+        WgslConst::F32("LOCAL_CONTRAST_GAIN", LOCAL_CONTRAST_GAIN),
+        WgslConst::U32(
+            "MAX_LINEAR_MASKS",
+            u32_of(MAX_LINEAR_MASKS, "MAX_LINEAR_MASKS"),
+        ),
+        WgslConst::U32(
+            "MAX_RADIAL_MASKS",
+            u32_of(MAX_RADIAL_MASKS, "MAX_RADIAL_MASKS"),
+        ),
+        WgslConst::F32("DISTORTION_GAIN", DISTORTION_GAIN),
+        WgslConst::F32("VIGNETTE_GAIN", VIGNETTE_GAIN),
+        WgslConst::F32("TCA_GAIN", TCA_GAIN),
+    ]);
+    t
+}
+
+/// WGSL-Literal fuer `x as f32`: kuerzeste Darstellung, die beim Lesen
+/// denselben f32 ergibt, immer mit `.` oder `e`, damit WGSL sie als
+/// Gleitkommazahl liest (`5` waere ein abstraktes Integer-Literal).
+///
+/// Panikt bei nicht endlichen Werten: WGSL hat keine Literale dafuer.
+pub fn f32_literal(x: f64) -> String {
+    let f = x as f32;
+    assert!(
+        f.is_finite(),
+        "Shader-Konstante {x} ist als f32 nicht endlich"
+    );
+    // Display von f32 ist die kuerzeste Rundreise-Darstellung, ohne Exponent.
+    let s = format!("{f}");
+    if s.contains(['.', 'e']) {
+        s
+    } else {
+        format!("{s}.0")
+    }
+}
+
+/// Prelude mit einer Zeile `const NAME: <typ> = <literal>;` pro Konstante.
+pub fn wgsl_prelude() -> String {
+    let mut s = String::from(
+        "// Generiert von lumen_gpu::shader::wgsl_prelude() aus lumen-core. Nicht von Hand aendern.\n",
+    );
+    for c in codegen_table() {
+        let line = match c {
+            WgslConst::F32(name, x) => format!("const {name}: f32 = {};\n", f32_literal(x)),
+            WgslConst::U32(name, n) => format!("const {name}: u32 = {n}u;\n"),
+        };
+        s.push_str(&line);
+    }
+    s.push('\n');
+    s
+}
+
+/// Vollstaendiges WGSL-Modul: Prelude, danach `develop.wgsl` unveraendert.
+pub fn develop_wgsl() -> String {
+    let mut s = wgsl_prelude();
+    s.push_str(DEVELOP_BODY);
+    s
+}

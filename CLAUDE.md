@@ -138,8 +138,10 @@ Bibliothekslogik aus `frontend/src/{editor,library}`, kein I/O, kein GPU), `tool
 `spikes/ui-proto` = egui-Wegwerf-Prototyp, eigener Workspace, nicht in `make ci`.
 Decode-/Golden-Tests SKIPpen ohne `tests-fixtures/raw-samples`; `ci.sh` holt den Korpus
 (`scripts/fetch-test-images.sh`) und setzt `LUMEN_REQUIRE_FIXTURES=1` (dann Pflicht, `checked > 0`).
-Konstanten-Sync WGSL <-> `tonemap.ts` laeuft ueber `lumen-core`: `tests/wgsl_sync.rs` vergleicht die
-`TM_*`-Konstanten im WGSL bitgenau mit `lumen_core::tonemap`, die ihrerseits per Vektoren gegen TS geprueft sind.
+Shader-Konstanten (TM_*, TEMP/TINT_GAIN, HSL_*, Masken-Limits, Linsen-Gains) kommen per Codegen aus `lumen-core`:
+`lumen_gpu::shader::develop_wgsl()` = generiertes Prelude + `develop.wgsl` (deklariert sie nicht selbst, allein kein
+gueltiges Modul). Test `lumen-gpu/tests/wgsl_codegen.rs`; PV1-Block als insta-Snapshot
+(`tests/snapshots/`, neu annehmen mit `INSTA_UPDATE=always`). lumen-core ist per Vektoren gegen TS geprueft.
 Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Ergebnis
 `docs/superpowers/specs/2026-11-27-n0-spike-results.md`.
 

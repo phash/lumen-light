@@ -4,8 +4,8 @@ use wgpu::util::DeviceExt;
 
 use crate::device::{Gpu, SourceTexture};
 use crate::params::{ToneParams, Uniforms};
+use crate::shader::develop_wgsl;
 
-const SHADER: &str = include_str!("shaders/develop.wgsl");
 const READBACK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 /// Entwickelt eine Quelltextur mit den Ton-Reglern in ein Ziel.
@@ -26,7 +26,7 @@ impl Developer {
         let device = &gpu.device;
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("develop.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+            source: wgpu::ShaderSource::Wgsl(develop_wgsl().into()),
         });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("develop-bgl"),

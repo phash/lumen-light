@@ -1,0 +1,227 @@
+//! Konstanten-Codegen lumen-core -> WGSL (Builder-Ruling 5).
+//!
+//! Ersetzt den frueheren Textabgleich `lumen-core/tests/wgsl_sync.rs`: die
+//! Shader-Konstanten leben nur noch in lumen-core, `shader::wgsl_prelude()`
+//! schreibt sie vor `develop.wgsl`. Hier wird geprueft, dass jede Konstante
+//! genau einmal im Prelude steht, mit dem f32-Wert aus lumen-core, und dass
+//! der WGSL-Koerper keine davon selbst deklariert.
+
+use lumen_gpu::shader::{WgslConst, codegen_table, develop_wgsl, f32_literal, wgsl_prelude};
+
+/// Der WGSL-Koerper, so wie er im Repo steht (ohne Prelude).
+const BODY: &str = include_str!("../src/shaders/develop.wgsl");
+
+/// WGSL ohne `//`-Kommentare.
+fn ohne_kommentare(src: &str) -> String {
+    src.lines()
+        .map(|l| l.split("//").next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn name_of(c: &WgslConst) -> &'static str {
+    match *c {
+        WgslConst::F32(n, _) | WgslConst::U32(n, _) => n,
+    }
+}
+
+/// Ganzes Wort `name` im Code (nicht als Teil eines laengeren Bezeichners).
+fn contains_word(code: &str, name: &str) -> bool {
+    code.match_indices(name).any(|(i, _)| {
+        let before = code[..i].chars().next_back();
+        let after = code[i + name.len()..].chars().next();
+        let ident = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+        !ident(before) && !ident(after)
+    })
+}
+
+/// Rechte Seite von `const NAME: <typ> = <literal>;` (genau eine Zeile).
+fn prelude_literal<'a>(prelude: &'a str, name: &str, typ: &str) -> &'a str {
+    let prefix = format!("const {name}:");
+    let hits: Vec<&str> = prelude
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with(&prefix))
+        .collect();
+    assert_eq!(
+        hits.len(),
+        1,
+        "{name}: {} Deklarationen im Prelude",
+        hits.len()
+    );
+    let line = hits[0];
+    let rest = line[prefix.len()..].trim_start();
+    let rest = rest
+        .strip_prefix(typ)
+        .unwrap_or_else(|| panic!("{name}: Typ {typ} erwartet in {line:?}"));
+    let lit = rest
+        .trim_start()
+        .strip_prefix('=')
+        .and_then(|r| r.trim().strip_suffix(';'))
+        .unwrap_or_else(|| panic!("{name}: Form `= <literal>;` erwartet in {line:?}"));
+    lit.trim()
+}
+
+#[test]
+fn prelude_hat_alle_konstanten() {
+    let prelude = wgsl_prelude();
+    let table = codegen_table();
+    assert_eq!(table.len(), 29, "Eintraege in der Codegen-Tabelle");
+    for c in &table {
+        match *c {
+            WgslConst::F32(name, x) => {
+                let lit = prelude_literal(&prelude, name, "f32");
+                assert!(
+                    lit.contains('.') || lit.contains('e'),
+                    "{name}: {lit:?} waere in WGSL kein f32-Literal"
+                );
+                let back: f32 = lit
+                    .parse()
+                    .unwrap_or_else(|e| panic!("{name}: {lit:?} nicht lesbar: {e}"));
+                assert_eq!(
+                    back.to_bits(),
+                    (x as f32).to_bits(),
+                    "{name}: Prelude {back} != core {x} als f32"
+                );
+            }
+            WgslConst::U32(name, n) => {
+                let lit = prelude_literal(&prelude, name, "u32");
+                let digits = lit
+                    .strip_suffix('u')
+                    .unwrap_or_else(|| panic!("{name}: {lit:?} ohne u-Suffix"));
+                assert_eq!(digits.parse::<u32>().ok(), Some(n), "{name}: {lit:?}");
+            }
+        }
+    }
+    // Keine doppelten Namen in der Tabelle selbst.
+    let mut names: Vec<&str> = table.iter().map(name_of).collect();
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(names.len(), 29, "doppelte Namen in der Codegen-Tabelle");
+}
+
+#[test]
+fn koerper_ohne_eigene_konstanten() {
+    let code = ohne_kommentare(BODY);
+    for c in codegen_table() {
+        let name = name_of(&c);
+        for kw in ["const", "override", "var<private>", "let"] {
+            for line in code.lines().map(str::trim) {
+                if let Some(rest) = line.strip_prefix(kw) {
+                    let ident = rest
+                        .trim_start()
+                        .split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+                        .next()
+                        .unwrap_or("");
+                    assert_ne!(
+                        ident, name,
+                        "develop.wgsl deklariert {name} selbst: {line:?}"
+                    );
+                }
+            }
+        }
+    }
+    let zeile = |prefix: &str| -> String {
+        let hits: Vec<&str> = code
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with(prefix))
+            .collect();
+        assert_eq!(hits.len(), 1, "{prefix:?}: {} Zeilen", hits.len());
+        hits[0].to_string()
+    };
+    let temp = zeile("let temp_k =");
+    assert!(contains_word(&temp, "TEMP_GAIN"), "{temp:?} ohne TEMP_GAIN");
+    let tint = zeile("let tint_k =");
+    assert!(contains_word(&tint, "TINT_GAIN"), "{tint:?} ohne TINT_GAIN");
+    // Das Modul beginnt mit dem Prelude, danach kommt der Koerper unveraendert.
+    let full = develop_wgsl();
+    assert!(full.starts_with(&wgsl_prelude()));
+    assert!(full.ends_with(BODY));
+}
+
+#[test]
+fn literal_format() {
+    assert_eq!(f32_literal(5.0), "5.0");
+    let eps = f32_literal(0.00001);
+    assert!(eps == "0.00001" || eps == "1e-5", "{eps}");
+    assert_eq!(f32_literal(-4.5), "-4.5");
+    assert_eq!(f32_literal(0.18), "0.18");
+    assert_eq!(f32_literal(-3.0), "-3.0");
+    assert_eq!(f32_literal(0.0), "0.0");
+    // Kuerzeste Darstellung des f32, nicht des f64.
+    assert_eq!(f32_literal(0.1), "0.1");
+    assert_eq!(f32_literal(1.0 / 3.0), "0.33333334");
+}
+
+#[test]
+#[should_panic(expected = "endlich")]
+fn literal_lehnt_nan_ab() {
+    let _ = f32_literal(f64::NAN);
+}
+
+#[test]
+fn modul_validiert() {
+    let src = develop_wgsl();
+    let module = naga::front::wgsl::parse_str(&src)
+        .unwrap_or_else(|e| panic!("WGSL nicht lesbar:\n{}", e.emit_to_string(&src)));
+    naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::default(),
+    )
+    .validate(&module)
+    .unwrap_or_else(|e| panic!("WGSL ungueltig:\n{}", e.emit_to_string(&src)));
+    // Jede Tabellenkonstante ist im Modul als Konstante sichtbar.
+    for c in codegen_table() {
+        let name = name_of(&c);
+        assert!(
+            module
+                .constants
+                .iter()
+                .any(|(_, k)| k.name.as_deref() == Some(name)),
+            "{name} fehlt im naga-Modul"
+        );
+    }
+}
+
+/// Text von `fn tone_process_v1` bis zur schliessenden Klammer am Zeilenanfang.
+fn pv1_funktion(src: &str) -> &str {
+    let start = src
+        .find("fn tone_process_v1(")
+        .expect("fn tone_process_v1 fehlt");
+    let end = src[start..]
+        .find("\n}")
+        .map(|i| start + i + 2)
+        .expect("Ende von tone_process_v1 fehlt");
+    &src[start..end]
+}
+
+#[test]
+fn pv1_block_eingefroren() {
+    let full = develop_wgsl();
+    let pv1 = pv1_funktion(&full);
+    let code = ohne_kommentare(pv1);
+    let prelude = wgsl_prelude();
+    let genutzt: Vec<&str> = codegen_table()
+        .iter()
+        .map(name_of)
+        .filter(|n| contains_word(&code, n))
+        .map(|n| {
+            prelude
+                .lines()
+                .find(|l| l.trim().starts_with(&format!("const {n}:")))
+                .unwrap_or_else(|| panic!("{n} fehlt im Prelude"))
+        })
+        .collect();
+    let mut text = String::from("// Prelude-Zeilen, die tone_process_v1 nutzt:\n");
+    if genutzt.is_empty() {
+        text.push_str("// (keine)\n");
+    }
+    for l in genutzt {
+        text.push_str(l);
+        text.push('\n');
+    }
+    text.push_str(pv1);
+    text.push('\n');
+    insta::assert_snapshot!("pv1_block", text);
+}

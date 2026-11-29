@@ -5,7 +5,8 @@
 //!
 //! Alles in f64 wie die JS-Zahlen: lumen-core ist das Orakel fuer den
 //! f32-Shader (`lumen-gpu/src/shaders/develop.wgsl`), keine bitgenaue Kopie
-//! der GPU. `tests/wgsl_sync.rs` prueft die Konstanten gegen das WGSL.
+//! der GPU. Die Konstanten setzt `lumen_gpu::shader` per Codegen in das WGSL
+//! ein (`lumen-gpu/tests/wgsl_codegen.rs`).
 //!
 //! NaN-Semantik wie JS (Builder-Ruling 2): `js::max`/`js::min` statt
 //! `f64::max`/`f64::min`. `Math.pow` wird zu `powf`; Basis 1 mit unendlichem

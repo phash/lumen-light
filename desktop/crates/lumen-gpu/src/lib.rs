@@ -9,6 +9,7 @@ mod error;
 mod half;
 mod params;
 mod pipeline;
+pub mod shader;
 
 pub use device::{Gpu, SourceTexture};
 pub use error::GpuError;
