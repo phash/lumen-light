@@ -15,6 +15,8 @@ use crate::RawError;
 /// Ebenso das Abbruch-Flag aus `set_cancel`.
 pub(crate) struct Handle<'a> {
     ptr: NonNull<sys::libraw_data_t>,
+    /// Masse in `rawdata.sizes` vor dem Runden in `set_half_size`.
+    saved_sizes: Option<(u16, u16)>,
     _buf: PhantomData<&'a [u8]>,
 }
 
@@ -51,6 +53,7 @@ impl<'a> Handle<'a> {
         let ptr = NonNull::new(raw).ok_or(RawError::OutOfMemory)?;
         let handle = Handle {
             ptr,
+            saved_sizes: None,
             _buf: PhantomData,
         };
         {
@@ -89,6 +92,37 @@ impl<'a> Handle<'a> {
         // SAFETY: gueltiges Handle nach unpack.
         let code = unsafe { sys::libraw_dcraw_process(self.ptr.as_ptr()) };
         self.check(code, "dcraw_process")
+    }
+
+    /// Stellt `half_size` fuer das naechste `dcraw_process` um, nach `unpack`
+    /// auf einem ohne `half_size` geoeffneten Handle (Ruling 17).
+    ///
+    /// `dcraw_process` beginnt mit `raw2image_ex` -> `raw2image_start`
+    /// (`src/preprocessing/raw2image.cpp:18-57`): Farbe, Masse und interne
+    /// Parameter kommen aus den Kopien in `rawdata`, `shrink` wird aus
+    /// `params.half_size` neu berechnet, `imgdata.image` neu belegt. Ein
+    /// zweiter Lauf startet also wieder von den entpackten Rohdaten.
+    /// Einzige Stelle, an der `half_size` beim Oeffnen mehr bewirkt:
+    /// `src/utils/open.cpp:1366-1373` rundet bei Bayer-Daten (`filters >=
+    /// 1000`) Breite und Hoehe auf gerade Werte, und `unpack`
+    /// (`src/decoders/unpack.cpp:506`) sichert diese Masse in `rawdata.sizes`.
+    /// Das wird hier fuer den Half-Lauf nachgebildet und fuer den vollen
+    /// Lauf wieder zurueckgenommen, damit beide Laeufe einem frischen Decode
+    /// der jeweiligen Stufe entsprechen.
+    pub(crate) fn set_half_size(&mut self, half: bool) {
+        // SAFETY: ptr ist gueltig und exklusiv (&mut self); kein LibRaw-Aufruf laeuft.
+        let d = unsafe { &mut *self.ptr.as_ptr() };
+        if let Some((w, h)) = self.saved_sizes.take() {
+            d.rawdata.sizes.width = w;
+            d.rawdata.sizes.height = h;
+        }
+        d.params.half_size = c_int::from(half);
+        if half && d.rawdata.iparams.filters >= 1000 {
+            let s = &mut d.rawdata.sizes;
+            self.saved_sizes = Some((s.width, s.height));
+            s.width &= 65534;
+            s.height &= 65534;
+        }
     }
 
     pub(crate) fn make_mem_image(&mut self) -> Result<MemImage, RawError> {
@@ -337,6 +371,7 @@ mod tests {
         let raw = unsafe { sys::libraw_init(0) };
         let handle = Handle {
             ptr: NonNull::new(raw).expect("libraw_init"),
+            saved_sizes: None,
             _buf: PhantomData,
         };
         let _ = handle.error_for(sys::LIBRAW_SUCCESS, "test");

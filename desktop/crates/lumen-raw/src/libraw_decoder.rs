@@ -2,13 +2,13 @@
 
 use libraw_sys as sys;
 
-use crate::decoder::{Claim, Decoder, ImageSink, PixelFormat, TaskCx};
+use crate::decoder::{Claim, Decoder, ImageSink, PixelFormat, TaskCx, VecSink};
 use crate::handle::Handle;
 use crate::meta::{flip_to_exif, wall_clock_from_mktime};
 use crate::threads::with_thread_cap;
 use crate::{
-    DecodeMode, RawCompression, RawError, RawMeta, RawSource, SourceFormat, detect_format,
-    jpeg_previews, nikon_compression, pick_preview, tiff,
+    DecodeMode, RawCompression, RawError, RawMeta, RawSource, Rgb16Image, SourceFormat,
+    detect_format, jpeg_previews, nikon_compression, pick_preview, tiff,
 };
 
 /// LibRaw mit den Einstellungen von `RAW_DECODE_SETTINGS` (Kamera-WB, sRGB,
@@ -80,6 +80,26 @@ impl Decoder for LibRawDecoder {
     }
 }
 
+impl LibRawDecoder {
+    /// Half, dann Full aus einem `unpack` (Ruling 17). `on_half` bekommt das
+    /// Half-Bild; `false` haelt vor dem vollen Decode an (Ergebnis dann
+    /// `Err(Cancelled)`). Liest die eigene Kopie der Datei (Ruling 18).
+    pub(crate) fn decode_half_then_full(
+        &self,
+        src: &RawSource,
+        cx: &TaskCx,
+        on_half: impl FnOnce(Rgb16Image, RawMeta) -> bool,
+    ) -> Result<(Rgb16Image, RawMeta), RawError> {
+        if cx.is_cancelled() {
+            return Err(RawError::Cancelled);
+        }
+        let bytes = src.read_all()?;
+        with_thread_cap(cx.max_threads, || {
+            half_then_full_libraw(&bytes, cx, on_half).map_err(|e| he_statt(e, &bytes))
+        })
+    }
+}
+
 /// LibRaw-Fehler bei Nikon HE/HE★ -> `UnsupportedCompression` mit der
 /// festen Meldung. Abbruch und Speichermangel bleiben, wie sie sind.
 fn he_statt(e: RawError, bytes: &[u8]) -> RawError {
@@ -119,6 +139,60 @@ fn decode_libraw(
     handle.set_cancel(&cx.cancel);
     handle.unpack()?;
     handle.dcraw_process()?;
+    ausgeben(&mut handle, bytes, out)
+}
+
+/// Half und Full auf einem Handle mit einem `unpack` (Ruling 17): geoeffnet
+/// ohne `half_size`, dann `dcraw_process` mit `half_size = 1`, Bild
+/// herauskopieren, `on_half`, dann `half_size = 0` und `dcraw_process`
+/// noch einmal (`Handle::set_half_size` belegt, warum das geht).
+fn half_then_full_libraw(
+    bytes: &[u8],
+    cx: &TaskCx,
+    on_half: impl FnOnce(Rgb16Image, RawMeta) -> bool,
+) -> Result<(Rgb16Image, RawMeta), RawError> {
+    let abbruch = || {
+        if cx.is_cancelled() {
+            Err(RawError::Cancelled)
+        } else {
+            Ok(())
+        }
+    };
+    let mut handle = Handle::open(bytes, false)?;
+    handle.set_cancel(&cx.cancel);
+    abbruch()?;
+    handle.unpack()?;
+    abbruch()?;
+    handle.set_half_size(true);
+    handle.dcraw_process()?;
+    let mut sink = VecSink::new();
+    let meta = ausgeben(&mut handle, bytes, &mut sink)?;
+    let halb = sink.into_image().ok_or_else(kein_bild)?;
+    if !on_half(halb, meta) {
+        return Err(RawError::Cancelled);
+    }
+    abbruch()?;
+    handle.set_half_size(false);
+    handle.dcraw_process()?;
+    let mut sink = VecSink::new();
+    let meta = ausgeben(&mut handle, bytes, &mut sink)?;
+    let voll = sink.into_image().ok_or_else(kein_bild)?;
+    Ok((voll, meta))
+}
+
+fn kein_bild() -> RawError {
+    RawError::Corrupt {
+        code: sys::LIBRAW_UNSPECIFIED_ERROR,
+        detail: "LibRaw lieferte kein Bild".to_owned(),
+    }
+}
+
+/// `dcraw_make_mem_image` nach `dcraw_process`, 16 bit RGB in den Puffer.
+fn ausgeben(
+    handle: &mut Handle<'_>,
+    bytes: &[u8],
+    out: &mut dyn ImageSink,
+) -> Result<RawMeta, RawError> {
     let mem = handle.make_mem_image()?;
 
     if mem.kind() != sys::LIBRAW_IMAGE_BITMAP || mem.colors() != 3 || mem.bits() != 16 {
@@ -156,7 +230,8 @@ fn decode_libraw(
     for (z, c) in ziel.iter_mut().zip(pairs) {
         *z = u16::from_ne_bytes(*c);
     }
-    Ok(meta_aus(&handle, bytes))
+    drop(mem);
+    Ok(meta_aus(handle, bytes))
 }
 
 fn meta_aus(handle: &Handle<'_>, bytes: &[u8]) -> RawMeta {
@@ -187,7 +262,6 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
-    use crate::decoder::VecSink;
     use crate::testutil;
 
     /// Abbruch waehrend des Decodes ueber den LibRaw-Callback: das Flag wird

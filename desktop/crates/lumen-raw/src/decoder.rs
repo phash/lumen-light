@@ -176,6 +176,8 @@ fn weiter_versuchen(e: &RawError) -> bool {
 struct Eintrag {
     decoder: Arc<dyn Decoder>,
     priority: i32,
+    /// Der eingebaute LibRaw-Decoder: kann Half und Full aus einem `unpack`.
+    libraw: bool,
 }
 
 /// Geordnete Decoder: Primary nach Prioritaet (hoeher zuerst), dann Fallback
@@ -212,7 +214,11 @@ impl DecoderRegistry {
         let mut r = DecoderRegistry {
             decoders: Vec::new(),
         };
-        r.register(Arc::new(LibRawDecoder), 0);
+        r.decoders.push(Eintrag {
+            decoder: Arc::new(LibRawDecoder),
+            priority: 0,
+            libraw: true,
+        });
         r.register(Arc::new(ImageDecoder), 0);
         r
     }
@@ -221,7 +227,13 @@ impl DecoderRegistry {
         self.decoders.push(Eintrag {
             decoder: d,
             priority,
+            libraw: false,
         });
+    }
+
+    /// `true`, wenn die Quelle nach Magic-Bytes und Inhalt ein RAW ist.
+    pub(crate) fn is_raw(src: &RawSource) -> bool {
+        matches!(Self::probe_args(src).1, Some(SourceFormat::Raw(_)))
     }
 
     /// `(head, ext)` fuer `probe`: das Format kommt immer aus
@@ -240,10 +252,10 @@ impl DecoderRegistry {
     }
 
     /// Kandidaten in Aufrufreihenfolge.
-    fn kandidaten(&self, src: &RawSource) -> Vec<&Arc<dyn Decoder>> {
+    fn kandidaten(&self, src: &RawSource) -> Vec<&Eintrag> {
         let (ext, _) = Self::probe_args(src);
         let head = src.head();
-        let mut liste: Vec<(u8, i32, usize, &Arc<dyn Decoder>)> = self
+        let mut liste: Vec<(u8, i32, usize, &Eintrag)> = self
             .decoders
             .iter()
             .enumerate()
@@ -253,7 +265,7 @@ impl DecoderRegistry {
                     Claim::Fallback => 1,
                     Claim::No => return None,
                 };
-                Some((rang, e.priority, i, &e.decoder))
+                Some((rang, e.priority, i, e))
             })
             .collect();
         liste.sort_by_key(|(rang, prio, i, _)| (*rang, std::cmp::Reverse(*prio), *i));
@@ -265,7 +277,7 @@ impl DecoderRegistry {
     pub fn __candidates(&self, src: &RawSource) -> Vec<String> {
         self.kandidaten(src)
             .into_iter()
-            .map(|d| d.id().to_owned())
+            .map(|e| e.decoder.id().to_owned())
             .collect()
     }
 
@@ -279,26 +291,70 @@ impl DecoderRegistry {
         cx: &TaskCx,
     ) -> Result<(Rgb16Image, RawMeta), RawError> {
         let mut letzter: Option<RawError> = None;
-        for d in self.kandidaten(src) {
+        for e in self.kandidaten(src) {
             if cx.is_cancelled() {
                 return Err(RawError::Cancelled);
             }
-            let mut sink = VecSink::new();
-            match d.decode(src, mode, cx, &mut sink) {
-                Ok(meta) => {
-                    let img = sink
-                        .into_image()
-                        .ok_or_else(|| corrupt(format!("Decoder {} lieferte kein Bild", d.id())))?;
-                    check_answer(&img, &meta)?;
-                    return Ok((img, meta));
-                }
+            match einmal(e.decoder.as_ref(), src, mode, cx) {
+                Ok(antwort) => return Ok(antwort),
                 Err(e) if weiter_versuchen(&e) => letzter = Some(e),
                 Err(e) => return Err(e),
             }
         }
-        Err(letzter.unwrap_or_else(|| RawError::Unsupported {
-            detail: format!("kein Decoder fuer {}", src.name()),
-        }))
+        Err(letzter.unwrap_or_else(|| kein_decoder(src)))
+    }
+
+    /// Half, dann Full (Ruling 17): der eingebaute LibRaw-Decoder nutzt ein
+    /// `unpack` fuer beide, andere Decoder dekodieren zweimal. `on_half`
+    /// bekommt das gepruefte Half-Bild; `false` haelt vor Full an (Ergebnis
+    /// `Err(Cancelled)`). Der naechste Kandidat kommt nur, solange noch kein
+    /// Half-Bild geliefert wurde und der Fehler `Unsupported` ist.
+    pub(crate) fn decode_half_then_full(
+        &self,
+        src: &RawSource,
+        cx: &TaskCx,
+        on_half: impl FnOnce(Rgb16Image, RawMeta) -> bool,
+    ) -> Result<(Rgb16Image, RawMeta), RawError> {
+        let mut on_half = Some(on_half);
+        let mut letzter: Option<RawError> = None;
+        for e in self.kandidaten(src) {
+            if cx.is_cancelled() {
+                return Err(RawError::Cancelled);
+            }
+            let mut geliefert = false;
+            let mut pruef_fehler: Option<RawError> = None;
+            let mut weiter = |img: Rgb16Image, meta: RawMeta| -> bool {
+                geliefert = true;
+                if let Err(err) = check_answer(&img, &meta) {
+                    pruef_fehler = Some(err);
+                    return false;
+                }
+                on_half.take().is_some_and(|f| f(img, meta))
+            };
+            let res = if e.libraw {
+                LibRawDecoder.decode_half_then_full(src, cx, weiter)
+            } else {
+                einmal(e.decoder.as_ref(), src, DecodeMode::Half, cx).and_then(|(img, meta)| {
+                    if weiter(img, meta) {
+                        einmal(e.decoder.as_ref(), src, DecodeMode::Full, cx)
+                    } else {
+                        Err(RawError::Cancelled)
+                    }
+                })
+            };
+            if let Some(err) = pruef_fehler {
+                return Err(err);
+            }
+            match res {
+                Ok((img, meta)) => {
+                    check_answer(&img, &meta)?;
+                    return Ok((img, meta));
+                }
+                Err(err) if !geliefert && weiter_versuchen(&err) => letzter = Some(err),
+                Err(err) => return Err(err),
+            }
+        }
+        Err(letzter.unwrap_or_else(|| kein_decoder(src)))
     }
 
     /// Eingebettete Vorschau vom ersten Kandidaten, der eine liefert. Masse
@@ -309,8 +365,8 @@ impl DecoderRegistry {
         src: &RawSource,
         min_long_edge: u32,
     ) -> Result<Option<EmbeddedPreview>, RawError> {
-        for d in self.kandidaten(src) {
-            let jpeg = match d.embedded_preview(src, min_long_edge) {
+        for e in self.kandidaten(src) {
+            let jpeg = match e.decoder.embedded_preview(src, min_long_edge) {
                 Ok(Some(j)) => j,
                 Ok(None) => continue,
                 Err(e) if weiter_versuchen(&e) => continue,
@@ -333,6 +389,28 @@ impl DecoderRegistry {
             }));
         }
         Ok(None)
+    }
+}
+
+/// Ein Decode mit einem Decoder in einen `VecSink`, Antwort geprueft.
+fn einmal(
+    d: &dyn Decoder,
+    src: &RawSource,
+    mode: DecodeMode,
+    cx: &TaskCx,
+) -> Result<(Rgb16Image, RawMeta), RawError> {
+    let mut sink = VecSink::new();
+    let meta = d.decode(src, mode, cx, &mut sink)?;
+    let img = sink
+        .into_image()
+        .ok_or_else(|| corrupt(format!("Decoder {} lieferte kein Bild", d.id())))?;
+    check_answer(&img, &meta)?;
+    Ok((img, meta))
+}
+
+fn kein_decoder(src: &RawSource) -> RawError {
+    RawError::Unsupported {
+        detail: format!("kein Decoder fuer {}", src.name()),
     }
 }
 

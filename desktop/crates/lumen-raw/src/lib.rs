@@ -1,6 +1,7 @@
 //! RAW-Decode fuer Lumen Desktop ueber LibRaw.
 //!
-//! Stufen: eingebettete JPEG-Vorschau, `half_size`-Decode, voller Decode.
+//! Stufen: eingebettete JPEG-Vorschau, `half_size`-Decode, voller Decode;
+//! `open_staged` liefert sie nacheinander von einem Worker-Thread.
 //! Decode-Einstellungen entsprechen `RAW_DECODE_SETTINGS` im Web-Editor.
 //! Eingang ist die `DecoderRegistry` (LibRaw fuer RAW, `image` fuer
 //! JPEG/PNG/TIFF), Antworten prueft der Host (`check_answer`).
@@ -15,7 +16,9 @@ mod image_decoder;
 mod libraw_decoder;
 mod meta;
 mod probe;
+mod proxy;
 mod source;
+mod staged;
 pub mod testutil;
 mod threads;
 mod thumb;
@@ -35,7 +38,9 @@ pub use image_decoder::ImageDecoder;
 pub use libraw_decoder::LibRawDecoder;
 pub use meta::RawMeta;
 pub use probe::{RawFormat, SourceFormat, detect_format, refine_format};
+pub use proxy::{PROXY_MAX_LONG_EDGE, proxy_long_edge};
 pub use source::RawSource;
+pub use staged::{OpenOptions, StageEvent, StagedOpen, open_staged};
 #[doc(hidden)]
 pub use threads::__with_thread_cap;
 pub use threads::decode_threads;
