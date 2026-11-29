@@ -1,0 +1,35 @@
+import { describe, expect, it } from "vitest";
+
+import { encodeFixture, fixturesEquivalent } from "../scripts/vectors/encode";
+
+const cases = (x: number) => [{ fn: "f", name: "n", input: { a: 1 }, output: [x, "NaN"] }];
+
+describe("Referenzvektor-Vergleich", () => {
+  it("identische Fixtures sind gleichwertig", () => {
+    const t = encodeFixture("m", cases(0.5));
+    expect(fixturesEquivalent(t, t)).toBe(true);
+  });
+
+  it("1-ulp-Abweichung aus libm (Node-Build) gilt nicht als Drift", () => {
+    // Echter Fall: Math.pow/Math.log2 auf CachyOS-Node vs. Ubuntu-Node (tonemap, kontrast_minus05)
+    const a = encodeFixture("m", cases(0.012296561451068527));
+    const b = encodeFixture("m", cases(0.012296561451068522));
+    expect(a).not.toBe(b);
+    expect(fixturesEquivalent(a, b)).toBe(true);
+  });
+
+  it("echte Wertaenderung ist Drift", () => {
+    const a = encodeFixture("m", cases(0.0122965614));
+    const b = encodeFixture("m", cases(0.0122965615));
+    expect(fixturesEquivalent(a, b)).toBe(false);
+  });
+
+  it("Struktur, Strings und Sonderwerte muessen exakt passen", () => {
+    const base = encodeFixture("m", cases(0.5));
+    expect(fixturesEquivalent(base, encodeFixture("m2", cases(0.5)))).toBe(false);
+    expect(fixturesEquivalent(base, encodeFixture("m", cases(Number.NaN)))).toBe(false);
+    expect(fixturesEquivalent(base, encodeFixture("m", [...cases(0.5), ...cases(0.5)]))).toBe(false);
+    expect(fixturesEquivalent(encodeFixture("m", cases(0)), encodeFixture("m", cases(-0)))).toBe(false);
+    expect(fixturesEquivalent(encodeFixture("m", cases(0)), encodeFixture("m", cases(1e-300)))).toBe(false);
+  });
+});

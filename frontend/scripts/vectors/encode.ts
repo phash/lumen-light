@@ -6,9 +6,11 @@ import { fileURLToPath } from "node:url";
 
 export type Case = { fn: string; name: string; input: unknown; output: unknown };
 
-const FIXTURE_DIR = fileURLToPath(
-  new URL("../../../desktop/crates/lumen-core/tests/fixtures/", import.meta.url),
-);
+// Erst beim Schreiben aufloesen: unter jsdom (Unit-Test) ist import.meta.url
+// keine file:-URL.
+function fixtureDir(): string {
+  return fileURLToPath(new URL("../../../desktop/crates/lumen-core/tests/fixtures/", import.meta.url));
+}
 
 // JSON kennt weder NaN/Infinity noch -0: diese Werte werden zu Strings.
 export function encodeNum(x: number): number | string {
@@ -33,15 +35,54 @@ export function encodeFixture(module: string, cases: Case[]): string {
   return `${JSON.stringify({ generator: "frontend/scripts/vectors", module, cases }, replacer, 2)}\n`;
 }
 
+// Math.pow/Math.log2 runden je nach Node-Build (libm) im letzten Bit
+// verschieden (CachyOS- vs. Ubuntu-Node, gleiche Version). Zahlen gelten
+// daher bis auf diese relative Toleranz als gleich; Struktur, Strings und
+// Sonderwerte ("NaN", "-0", ...) muessen exakt passen. Die Rust-Tests pruefen
+// mit 1e-9, echte Aenderungen liegen weit darueber.
+const NUM_REL_TOL = 1e-14;
+
+function numbersClose(a: number, b: number): boolean {
+  if (a === b) return true;
+  return Math.abs(a - b) <= NUM_REL_TOL * Math.max(Math.abs(a), Math.abs(b));
+}
+
+function deepClose(a: unknown, b: unknown): boolean {
+  if (typeof a === "number" && typeof b === "number") return numbersClose(a, b);
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    return a.every((x, i) => deepClose(x, b[i]));
+  }
+  if (a !== null && b !== null && typeof a === "object" && typeof b === "object") {
+    const ra = a as Record<string, unknown>;
+    const rb = b as Record<string, unknown>;
+    const ka = Object.keys(ra);
+    const kb = Object.keys(rb);
+    if (ka.length !== kb.length || ka.some((k, i) => k !== kb[i])) return false;
+    return ka.every((k) => deepClose(ra[k], rb[k]));
+  }
+  return a === b;
+}
+
+export function fixturesEquivalent(a: string, b: string): boolean {
+  if (a === b) return true;
+  return deepClose(JSON.parse(a), JSON.parse(b));
+}
+
 export function writeFixture(module: string, cases: Case[]): void {
   if (cases.length === 0) throw new Error(`Referenzvektoren leer: ${module}`);
   const text = encodeFixture(module, cases);
-  const path = `${FIXTURE_DIR}${module}.json`;
+  const dir = fixtureDir();
+  const path = `${dir}${module}.json`;
+  const current = existsSync(path) ? readFileSync(path, "utf8") : null;
+  const same = current !== null && fixturesEquivalent(current, text);
   if (process.env.LUMEN_VECTORS_CHECK === "1") {
-    const current = existsSync(path) ? readFileSync(path, "utf8") : null;
-    if (current !== text) throw new Error(`Referenzvektoren veraltet: ${module}`);
+    if (!same) throw new Error(`Referenzvektoren veraltet: ${module}`);
     return;
   }
-  mkdirSync(FIXTURE_DIR, { recursive: true });
+  // Gleichwertige Datei stehen lassen, sonst kippt jeder Lauf auf einem
+  // anderen Rechner das letzte Bit im Commit hin und her.
+  if (same) return;
+  mkdirSync(dir, { recursive: true });
   writeFileSync(path, text);
 }
