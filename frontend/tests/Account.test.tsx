@@ -1,6 +1,6 @@
 import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 
 import * as useApiModule from "../src/api/use-api";
@@ -24,6 +24,7 @@ import {
   beginReauth,
   clearPendingReauth,
 } from "../src/auth/reauth";
+import { getOnboardingState, markOnboardingDismissed } from "../src/onboarding/state";
 import { makeFakeAuth, makeFakeUser, renderWithAuth } from "./test-utils";
 
 interface FakeApi extends ApiClient {
@@ -321,6 +322,26 @@ describe("Account", () => {
     );
   });
 
+  it("Tour starten setzt das Onboarding zurueck und wechselt in den Editor", async () => {
+    markOnboardingDismissed();
+    const api = makeFakeApi();
+    vi.spyOn(useApiModule, "useApi").mockReturnValue(api);
+    renderWithAuth(
+      <Routes>
+        <Route path="/account" element={<Account />} />
+        <Route path="/editor" element={<div data-testid="editor-probe">editor</div>} />
+      </Routes>,
+      {
+        auth: makeFakeAuth({ isAuthenticated: true, user: makeFakeUser() }),
+        wrapper: (c) => <MemoryRouter initialEntries={["/account"]}>{c}</MemoryRouter>,
+      },
+    );
+    await userEvent.click(await screen.findByTestId("account-tour-restart"));
+    expect(await screen.findByTestId("editor-probe")).toBeInTheDocument();
+    expect(getOnboardingState()).toBe("none");
+    expect(screen.queryByTestId("onboarding-modal")).not.toBeInTheDocument();
+  });
+
   it("zeigt Genre-Label statt Slug bei veroeffentlichten Presets", async () => {
     const api = makeFakeApi();
     api.listPublishedPresets.mockResolvedValue([
@@ -486,6 +507,51 @@ describe("Account", () => {
     );
     expect(signinRedirect).not.toHaveBeenCalled();
     expect(api.deleteMe).toHaveBeenCalledTimes(1);
+  });
+
+  it("reauth_required mit veralteter Anmeldung startet erneut die Re-Anmeldung", async () => {
+    const api = makeFakeApi();
+    api.deleteMe.mockRejectedValue(
+      new ApiError(401, "Bitte melde dich erneut an.", "reauth_required"),
+    );
+    const signinRedirect = vi.fn().mockResolvedValue(undefined);
+    // Re-Anmeldung liegt laenger als die Backend-Grenze (300 s) zurueck.
+    const stale = makeFakeUser({
+      profile: {
+        sub: "test-sub",
+        email: "test@example.com",
+        auth_time: Math.floor(Date.now() / 1000) - 400,
+      } as ReturnType<typeof makeFakeUser>["profile"],
+    });
+    renderResumed(api, pendingNonce("test-sub"), stale, { signinRedirect });
+    await userEvent.click(await screen.findByTestId("account-delete-confirm"));
+    await waitFor(() =>
+      expect(signinRedirect).toHaveBeenCalledWith(
+        expect.objectContaining({ prompt: "login", max_age: 0 }),
+      ),
+    );
+    expect(screen.queryByText(/Erneute Anmeldung hat nicht gereicht/)).not.toBeInTheDocument();
+  });
+
+  it("reauth_required trotz frischer Anmeldung bleibt beim Fehler", async () => {
+    const api = makeFakeApi();
+    api.deleteMe.mockRejectedValue(
+      new ApiError(401, "Bitte melde dich erneut an.", "reauth_required"),
+    );
+    const signinRedirect = vi.fn().mockResolvedValue(undefined);
+    const fresh = makeFakeUser({
+      profile: {
+        sub: "test-sub",
+        email: "test@example.com",
+        auth_time: Math.floor(Date.now() / 1000) - 10,
+      } as ReturnType<typeof makeFakeUser>["profile"],
+    });
+    renderResumed(api, pendingNonce("test-sub"), fresh, { signinRedirect });
+    await userEvent.click(await screen.findByTestId("account-delete-confirm"));
+    expect(await screen.findByTestId("account-error")).toHaveTextContent(
+      "Erneute Anmeldung",
+    );
+    expect(signinRedirect).not.toHaveBeenCalled();
   });
 
   it("ohne Fortsetzungs-Hinweis wird beim Laden nichts geloescht", async () => {

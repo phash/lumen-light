@@ -83,9 +83,12 @@ function LocationProbe() {
   const location = useLocation();
   const state = location.state as { resume?: string; nonce?: string } | null;
   return (
-    <div data-testid="probe">
-      {location.pathname}|{state?.resume ?? "-"}|{state?.nonce ?? "-"}
-    </div>
+    <>
+      <div data-testid="probe">
+        {location.pathname}|{state?.resume ?? "-"}|{state?.nonce ?? "-"}
+      </div>
+      <div data-testid="search">{location.search}</div>
+    </>
   );
 }
 
@@ -167,6 +170,24 @@ describe("Callback nach Re-Auth", () => {
   it("ohne gemerktes Ziel geht es wie bisher in den Editor", async () => {
     await withAuthParams();
     renderCallback(undefined);
+    expect(await screen.findByTestId("probe")).toHaveTextContent("/editor|-|-");
+  });
+
+  it("normale Anmeldung kehrt zum gemerkten Deep-Link zurueck", async () => {
+    await withAuthParams();
+    renderCallback({ returnTo: "/library?minRating=4" });
+    expect(await screen.findByTestId("probe")).toHaveTextContent("/library|-|-");
+    expect(screen.getByTestId("search")).toHaveTextContent("?minRating=4");
+  });
+
+  it("Deep-Link mit externem Ziel faellt auf den Editor zurueck", async () => {
+    await withAuthParams();
+    renderCallback({ returnTo: "//evil.example/x" });
+    expect(await screen.findByTestId("probe")).toHaveTextContent("/editor|-|-");
+  });
+
+  it("Deep-Link ohne frischen Code-Tausch wird nicht verwendet", async () => {
+    renderCallback({ returnTo: "/library" });
     expect(await screen.findByTestId("probe")).toHaveTextContent("/editor|-|-");
   });
 

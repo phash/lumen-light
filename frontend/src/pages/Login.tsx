@@ -2,10 +2,18 @@ import { useEffect } from "react";
 import { useAuth } from "react-oidc-context";
 import { useLocation, useNavigate } from "react-router-dom";
 
+import { type LoginReturnState, safeInternalPath } from "../auth/reauth";
 import { TITLE_SUFFIX, usePageMeta } from "../hooks/usePageMeta";
 
 interface LocationState {
-  from?: { pathname: string };
+  from?: { pathname?: string; search?: string; hash?: string };
+}
+
+/** Ziel aus RequireAuth/RequireAdmin/Marketplace inkl. Suchparametern. */
+function fromTarget(state: LocationState | null): string | null {
+  const from = state?.from;
+  if (!from?.pathname) return null;
+  return safeInternalPath(`${from.pathname}${from.search ?? ""}${from.hash ?? ""}`);
 }
 
 export default function Login() {
@@ -17,13 +25,16 @@ export default function Login() {
 
   useEffect(() => {
     if (auth.isAuthenticated) {
-      const target = fromState?.from?.pathname ?? "/editor";
-      void navigate(target, { replace: true });
+      void navigate(fromTarget(fromState) ?? "/editor", { replace: true });
     }
   }, [auth.isAuthenticated, fromState, navigate]);
 
   const onLogin = () => {
-    void auth.signinRedirect();
+    // Deep-Link ueber den Keycloak-Umweg retten: Callback.tsx liest ihn
+    // aus user.state und navigiert dorthin statt immer in den Editor.
+    const returnTo = fromTarget(fromState);
+    const state: LoginReturnState | undefined = returnTo ? { returnTo } : undefined;
+    void auth.signinRedirect(state ? { state } : undefined);
   };
 
   return (
