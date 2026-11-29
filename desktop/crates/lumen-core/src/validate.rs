@@ -25,6 +25,13 @@ pub enum ValidationError {
     ToneCurvePointCount(usize),
     #[error("Tonkurve-Punkte müssen nach x sortiert sein.")]
     ToneCurveUnsorted,
+    // Pydantic `max_length` bei Texten, gezaehlt in Zeichen.
+    #[error("{field}: Text ist zu lang ({len} Zeichen, erlaubt sind höchstens {max}).")]
+    TooLong {
+        field: String,
+        len: usize,
+        max: usize,
+    },
     // `kind`: `None` = alle Masken zusammen (Listenlaenge), sonst die Art.
     #[error("Zu viele Masken{}: {got}, erlaubt sind höchstens {max}.", kind_suffix(*.kind))]
     TooManyMasks {

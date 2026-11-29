@@ -14,8 +14,11 @@ pub struct LensCorrection {
     pub distortion: f64,
     pub vignette: f64,
     /// Transversale chromatische Aberration, Rot-Kanal (Gruen ist Referenz).
+    /// `tca_r` nimmt Pydantic (`populate_by_name`) beim Lesen auch an.
+    #[serde(alias = "tca_r")]
     pub tca_r: f64,
     /// Transversale chromatische Aberration, Blau-Kanal.
+    #[serde(alias = "tca_b")]
     pub tca_b: f64,
 }
 
