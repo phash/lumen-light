@@ -295,6 +295,20 @@ fn antwort_ueber_16384_abgelehnt() {
         other => panic!("erwartet TooLarge, bekommen {other:?}"),
     }
 
+    // Echtes Panorama-PNG ueber den image-Decoder: TooLarge, nicht Corrupt.
+    let panorama =
+        GrayImage::from_raw(MAX_EDGE + 1, 1, vec![0; (MAX_EDGE + 1) as usize]).expect("panorama");
+    let png = jpeg_patch::kodiert(&DynamicImage::ImageLuma8(panorama), ImageFormat::Png);
+    let reg = DecoderRegistry::with_builtin();
+    match reg.decode(
+        &RawSource::from_bytes("panorama.png", png),
+        DecodeMode::Full,
+        &TaskCx::default(),
+    ) {
+        Err(RawError::TooLarge { width, height }) => assert_eq!((width, height), (16385, 1)),
+        other => panic!("Panorama-PNG: erwartet TooLarge, bekommen {other:?}"),
+    }
+
     let (leer, _) = Testdecoder::neu("leer", Claim::Primary, Antwort::OhneBild);
     let mut reg = DecoderRegistry::with_builtin();
     reg.register(leer, 10);

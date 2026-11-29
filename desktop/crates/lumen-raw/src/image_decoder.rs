@@ -107,10 +107,11 @@ impl Decoder for ImageDecoder {
         }
 
         let mut reader = image::ImageReader::with_format(Cursor::new(&bytes[..]), format);
+        // Keine max_image_width/height: image prueft sie schon in
+        // into_decoder und meldet DimensionError (= Corrupt). Die eigene
+        // Kantenpruefung unten liefert TooLarge mit den echten Massen.
         let mut limits = image::Limits::default();
-        limits.max_image_width = Some(MAX_EDGE);
-        limits.max_image_height = Some(MAX_EDGE);
-        // 16384^2 * RGBA16 passt; groesser verhindern die Kantengrenzen.
+        // 16384^2 * RGBA16 passt; groesser verhindert die Kantenpruefung.
         limits.max_alloc = Some(u64::from(MAX_EDGE) * u64::from(MAX_EDGE) * 8 + (64 << 20));
         reader.limits(limits);
         let mut decoder = reader.into_decoder().map_err(bildfehler)?;
