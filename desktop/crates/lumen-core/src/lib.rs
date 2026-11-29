@@ -8,6 +8,8 @@
 pub mod js;
 
 pub mod adjustments;
+pub mod lens;
+pub mod lens_profile;
 pub mod mask;
 pub mod mask_serializer;
 pub mod overlay_keys;
