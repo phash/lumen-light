@@ -128,6 +128,8 @@ test.describe("Onboarding", () => {
       // Account oeffnen, Tour erneut starten
       await page.goto("/account");
       await page.getByTestId("account-tour-restart").click();
+      // Die Tour laeuft im Editor (dort gibt es ihre Ziele).
+      await expect(page).toHaveURL(/\/editor$/);
       await expect(page.getByTestId("onboarding-modal")).toBeVisible();
       await expect(page.getByTestId("onboarding-modal")).toContainText(
         "Willkommen",

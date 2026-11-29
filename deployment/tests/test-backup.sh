@@ -32,11 +32,25 @@ case "\$*" in
   "exec lumen-db pg_dump -U lumen lumen")    [ "\${FAKE_DB_FAIL:-0}" = 1 ] && exit 1; echo "-- dump lumen" ;;
   "exec lumen-db pg_dump -U lumen keycloak") echo "-- dump keycloak" ;;
   "exec lumen-api python -m scripts.s3_archive export")
-     [ "\${FAKE_BUCKET_FAIL:-0}" = 1 ] && { echo "S3 kaputt" >&2; exit 1; }; echo "bucket-daten" ;;
+     [ "\${FAKE_BUCKET_FAIL:-0}" = 1 ] && { echo "S3 kaputt" >&2; exit 1; }; echo "bucket-daten"
+     echo "s3_archive export: 7 Objekte, 0 Staging uebersprungen, \${FAKE_VANISHED:-0} verschwunden, Bucket lumen-images, 0.1s" >&2 ;;
   *) echo "fake docker: unerwartet: \$*" >&2; exit 2 ;;
 esac
 EOF
 chmod +x "$T/bin/docker"
+# Fake-df: FAKE_DF_AVAIL_KB gesetzt -> so viel frei (POSIX-Format, KiB),
+# sonst das echte df.
+REAL_DF="$(command -v df)"
+cat > "$T/bin/df" <<EOF
+#!/usr/bin/env bash
+if [ -n "\${FAKE_DF_AVAIL_KB:-}" ]; then
+  echo "Filesystem 1024-blocks Used Available Capacity Mounted on"
+  echo "fake 100000000 99000000 \$FAKE_DF_AVAIL_KB 99% /"
+  exit 0
+fi
+exec "$REAL_DF" "\$@"
+EOF
+chmod +x "$T/bin/df"
 
 write_env() { # weitere KEY=WERT-Zeilen als Argumente
   {
@@ -130,7 +144,7 @@ eq "DB-Ausfall: KC-DB trotzdem gesichert" "$(count 'keycloak-db-*')" 1
 
 # ===== 6) Retention: juenger als RETENTION_DAYS bleibt immer =====
 reset_dir
-write_env "BACKUP_PASSPHRASE_FILE=$T/passphrase" "BACKUP_REMOTE=$T/remote"
+write_env "BACKUP_PASSPHRASE_FILE=$T/passphrase" "BACKUP_REMOTE=$T/remote" "BACKUP_BUCKET_KEEP=0"
 seed bucket .tar.gz.gpg 1 2 3 4 5 20
 seed bucket-minio-migration .tar.gz.gpg 3
 run_backup || { echo "FAIL Retention-Lauf: Exit != 0"; cat "$T/out"; FAIL=1; }
@@ -154,5 +168,75 @@ write_env "BACKUP_GPG_RECIPIENT_FILE=$T/backup.pub.asc" "BACKUP_REMOTE=$T/remote
 run_backup || { echo "FAIL privater Schluessel: Exit != 0"; cat "$T/out"; FAIL=1; }
 eq "privater Schluessel auf dem Host: WARN" "$(grep -c 'WARN: privater Schluessel' "$T/out")" 1
 eq "privater Schluessel auf dem Host: Alarm" "$(grep -c 'privater Schluessel' "$T/alerts")" 1
+
+# ===== 9) Zu wenig Platz fuer den Bucket-Export: Bucket-Klasse faellt aus,
+# DB-Dumps laufen trotzdem, keine halbe Bucket-Datei, Alarm, Exit 1 =====
+reset_dir
+write_env "BACKUP_PASSPHRASE_FILE=$T/passphrase" "BACKUP_REMOTE=$T/remote" "BACKUP_FREE_MARGIN_MB=0"
+OLD_TS="$(date -d '-2 days' +%Y%m%d-%H%M%S)"
+head -c 2097152 /dev/zero > "$BK/bucket-$OLD_TS.tar.gz.gpg"   # 2 MiB letztes Archiv
+touch -d '-2 days' "$BK/bucket-$OLD_TS.tar.gz.gpg"
+if FAKE_DF_AVAIL_KB=1024 run_backup; then echo "FAIL Platzmangel: Exit 0"; FAIL=1
+else echo "ok   Platzmangel -> Exit != 0"; fi
+eq "Platzmangel: kein neues Bucket-Archiv" "$(find "$BK" -maxdepth 1 -name "bucket-$(date +%Y%m%d)-*" | wc -l | tr -d ' ')" 0
+eq "Platzmangel: altes Bucket-Archiv bleibt" "$(count 'bucket-*')" 1
+eq "Platzmangel: lumen-db-Dump trotzdem da" "$(count 'lumen-db-*')" 1
+eq "Platzmangel: keycloak-db-Dump trotzdem da" "$(count 'keycloak-db-*')" 1
+eq "Platzmangel: Alarm nennt den Platz" "$(grep -c 'Platz' "$T/alerts" || true)" 1
+eq "Platzmangel: Bucket als fehlgeschlagen gemeldet" "$(grep -c 'fehlgeschlagen: bucket' "$T/alerts" || true)" 1
+# Gegenprobe: genug Platz -> Export laeuft.
+reset_dir
+write_env "BACKUP_PASSPHRASE_FILE=$T/passphrase" "BACKUP_REMOTE=$T/remote" "BACKUP_FREE_MARGIN_MB=0"
+head -c 2097152 /dev/zero > "$BK/bucket-$OLD_TS.tar.gz.gpg"
+touch -d '-2 days' "$BK/bucket-$OLD_TS.tar.gz.gpg"
+if FAKE_DF_AVAIL_KB=100000000 run_backup; then echo "ok   genug Platz -> Exit 0"; else echo "FAIL genug Platz: Exit != 0"; cat "$T/out"; FAIL=1; fi
+eq "genug Platz: neues Bucket-Archiv" "$(find "$BK" -maxdepth 1 -name "bucket-$(date +%Y%m%d)-*" | wc -l | tr -d ' ')" 1
+eq "genug Platz: kein Alarm" "$(alerts)" 0
+
+# ===== 10) Bucket-Archive: hoechstens BACKUP_BUCKET_KEEP behalten (Default 3) =====
+reset_dir
+write_env "BACKUP_PASSPHRASE_FILE=$T/passphrase" "BACKUP_REMOTE=$T/remote"
+seed bucket .tar.gz.gpg 1 2 3 4
+seed lumen-db .sql.gz.gpg 1 2 3 4
+run_backup || { echo "FAIL Bucket-Obergrenze: Exit != 0"; cat "$T/out"; FAIL=1; }
+eq "Bucket-Obergrenze Default: 3 neueste bleiben" "$(count 'bucket-2*')" 3
+eq "Bucket-Obergrenze gilt nicht fuer DB-Dumps" "$(count 'lumen-db-*')" 5
+reset_dir
+write_env "BACKUP_PASSPHRASE_FILE=$T/passphrase" "BACKUP_REMOTE=$T/remote" "BACKUP_BUCKET_KEEP=1"
+seed bucket .tar.gz.gpg 1 2
+run_backup || { echo "FAIL BACKUP_BUCKET_KEEP=1: Exit != 0"; cat "$T/out"; FAIL=1; }
+eq "BACKUP_BUCKET_KEEP=1: nur das heutige bleibt" "$(count 'bucket-2*')" 1
+eq "BACKUP_BUCKET_KEEP=1: das heutige ist es" "$(find "$BK" -maxdepth 1 -name "bucket-$(date +%Y%m%d)-*" | wc -l | tr -d ' ')" 1
+
+# ===== 11) BACKUP_SKIP_BUCKET=1 (Vor-Deploy-Backup): nur DB-Dumps, Exit 0 =====
+reset_dir
+write_env "BACKUP_PASSPHRASE_FILE=$T/passphrase" "BACKUP_REMOTE=$T/remote"
+seed bucket .tar.gz.gpg 20 25 30 40
+if BACKUP_SKIP_BUCKET=1 run_backup; then echo "ok   ohne Bucket: Exit 0"; else echo "FAIL ohne Bucket: Exit != 0"; cat "$T/out"; FAIL=1; fi
+eq "ohne Bucket: kein neues Bucket-Archiv" "$(find "$BK" -maxdepth 1 -name "bucket-$(date +%Y%m%d)-*" | wc -l | tr -d ' ')" 0
+eq "ohne Bucket: alte Bucket-Archive unangetastet" "$(count 'bucket-*')" 4
+eq "ohne Bucket: DB-Dumps da" "$(count 'lumen-db-*')" 1
+eq "ohne Bucket: kein Alarm" "$(alerts)" 0
+eq "deploy.sh: Vor-Deploy-Backup ohne Bucket" \
+  "$(grep -c 'BACKUP_SKIP_BUCKET=1 bash deployment/backup.sh' "$ROOT/deployment/deploy.sh" || true)" 1
+
+# ===== 12) Verschwundene Objekte im Bucket-Export: Alarm, Backup bleibt ok =====
+reset_dir
+write_env "BACKUP_PASSPHRASE_FILE=$T/passphrase" "BACKUP_REMOTE=$T/remote"
+if FAKE_VANISHED=2 run_backup; then echo "ok   verschwundene Objekte: Exit 0"; else echo "FAIL verschwundene Objekte: Exit != 0"; cat "$T/out"; FAIL=1; fi
+eq "verschwundene Objekte: Alarm" "$(grep -c '2 Objekte.*verschwunden' "$T/alerts" || true)" 1
+eq "verschwundene Objekte: Statistik im Log" "$(grep -c '2 verschwunden' "$T/out" || true)" 1
+
+# ===== 13) Ohne REPO_DIR (Cron): Skript nimmt sein eigenes Checkout =====
+reset_dir
+write_env "BACKUP_PASSPHRASE_FILE=$T/passphrase" "BACKUP_REMOTE=$T/remote"
+cp "$ROOT/deployment/backup.sh" "$T/repo/deployment/backup.sh"
+rc=0
+( cd / && env -u REPO_DIR BACKUP_DIR="$BK" GNUPGHOME="$T/gnupg-host" PATH="$T/bin:$PATH" \
+    bash "$T/repo/deployment/backup.sh" > "$T/out" 2>&1 ) || rc=$?
+eq "ohne REPO_DIR: Exit 0" "$rc" 0
+[ "$rc" = 0 ] || cat "$T/out"
+eq "ohne REPO_DIR: 3 Archive" "$(count '*.gpg')" 3
+rm -f "$T/repo/deployment/backup.sh"
 
 [ "$FAIL" = 0 ] && echo "ALLE TESTS OK" || { echo "TESTS FEHLGESCHLAGEN"; exit 1; }

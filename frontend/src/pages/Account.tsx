@@ -15,6 +15,7 @@ import {
   RESUME_DELETE_ACCOUNT,
   beginReauth,
   clearPendingReauth,
+  isAuthTimeStale,
   verifyPendingReauth,
   type ResumeLocationState,
 } from "../auth/reauth";
@@ -30,12 +31,7 @@ import {
 } from "../editor/shortcutPrefs";
 import { TITLE_SUFFIX, usePageMeta } from "../hooks/usePageMeta";
 import { useFocusRequest } from "../hooks/useFocusRequest";
-import OnboardingTour from "../onboarding/OnboardingTour";
-import {
-  getOnboardingState,
-  resetOnboarding,
-  type OnboardingState,
-} from "../onboarding/state";
+import { getOnboardingState, resetOnboarding } from "../onboarding/state";
 
 // Backend-Regel fuer Handles (siehe schemas.py): 3–40 Zeichen, a-z 0-9 -.
 const HANDLE_RE = /^[a-z0-9-]{3,40}$/;
@@ -101,10 +97,7 @@ export default function Account() {
   const [faceConsent, setFaceConsent] = useState<boolean>(() =>
     isFaceDetectionConsented(),
   );
-  const [onboardingState, setOnboardingState] = useState<OnboardingState>(
-    () => getOnboardingState(),
-  );
-  const [tourOpen, setTourOpen] = useState(false);
+  const [onboardingState] = useState(() => getOnboardingState());
   const [singleKeyShortcuts, setSingleKeyShortcuts] = useState<boolean>(() =>
     getSingleKeyShortcutsEnabled(),
   );
@@ -178,9 +171,10 @@ export default function Account() {
   };
 
   const onUnpublish = async (presetId: string, name: string) => {
-    // Loaded preset zurueckziehen via PUT mit visibility=private. Wir
-    // muessen Adjustments + Masks mitschicken, also brauchen wir den
-    // vollen Preset; published-list hat ihn schon.
+    // Zurueckziehen via PUT mit visibility=private. PUT ersetzt das ganze
+    // Preset: alle Felder mitschicken (published-list hat den vollen
+    // Preset), sonst gehen Geometrie, Genre, Beschreibung und
+    // Vorschaubild still verloren.
     const p = published.find((x) => x.id === presetId);
     if (!p) return;
     try {
@@ -188,6 +182,10 @@ export default function Account() {
         name: p.name,
         adjustments: p.adjustments,
         masks: p.masks,
+        geometry: p.geometry ?? null,
+        genre: p.genre,
+        description: p.description,
+        previewImageId: p.previewImageId,
         visibility: "private",
       });
       setPublished((list) => list.filter((x) => x.id !== presetId));
@@ -235,7 +233,10 @@ export default function Account() {
           err.code === REAUTH_REQUIRED_CODE
         ) {
           const sub = auth.user?.profile.sub;
-          if (!afterReauth && sub) {
+          // Nach der Re-Anmeldung zu lange gewartet (Backend akzeptiert
+          // auth_time nur 300 s): einfach erneut anmelden statt Sackgasse.
+          const stale = isAuthTimeStale(auth.user?.profile.auth_time);
+          if ((!afterReauth || stale) && sub) {
             // Frische Anmeldung erzwingen, danach geht es hier weiter.
             await auth.signinRedirect(
               beginReauth(sub, "/account", RESUME_DELETE_ACCOUNT),
@@ -332,9 +333,11 @@ export default function Account() {
             type="button"
             data-testid="account-tour-restart"
             onClick={() => {
+              // Die Tour zeigt Editor-Werkzeuge (Beispielbild, Histogramm)
+              // und haengt auf dieser Seite ab Schritt 2. Der Editor startet
+              // sie bei Zustand "none" von selbst.
               resetOnboarding();
-              setOnboardingState("none");
-              setTourOpen(true);
+              void navigate("/editor");
             }}
             className="mt-3 px-4 py-1.5 text-xs uppercase tracking-[0.2em] border border-amber-300/40 text-amber-200 hover:border-amber-300"
           >
@@ -555,14 +558,6 @@ export default function Account() {
         </section>
       </div>
 
-      {tourOpen && (
-        <OnboardingTour
-          onClose={() => {
-            setTourOpen(false);
-            setOnboardingState(getOnboardingState());
-          }}
-        />
-      )}
     </section>
   );
 }

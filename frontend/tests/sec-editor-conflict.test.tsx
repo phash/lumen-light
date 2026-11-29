@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import { forwardRef, useImperativeHandle } from "react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -66,7 +66,7 @@ const fakeApi = {
 vi.mock("../src/api/use-api", () => ({ useApi: () => fakeApi }));
 
 // Import nach den Mocks.
-const { default: Editor } = await import("../src/pages/Editor");
+const { AUTOSAVE_DEBOUNCE_MS, default: Editor } = await import("../src/pages/Editor");
 
 // --- Helpers ---------------------------------------------------------------
 
@@ -124,7 +124,35 @@ afterEach(() => {
 
 // Security-Audit 2026-11: 409 beim Autosave laedt den neueren Server-Stand.
 describe("Editor Edit-Konflikt", () => {
-  it("409 beim Autosave laedt den neueren Stand und zeigt den Hinweis", async () => {
+  it("Oeffnen ohne Aenderung sendet keinen PUT, eine echte Aenderung genau einen", async () => {
+    fakeApi.getImageEdit.mockResolvedValueOnce({ ...editOf(0.2), revision: 4 });
+    renderEditor(`/editor?image=${IMAGE_ID}`);
+    await waitFor(() => expect(useEditorStore.getState().adjustments.exposure).toBe(0.2));
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, AUTOSAVE_DEBOUNCE_MS + 300));
+    });
+    expect(fakeApi.putImageEdit).not.toHaveBeenCalled();
+    act(() => {
+      useEditorStore.getState().setAdjustment("exposure", 0.5);
+    });
+    await waitFor(() => expect(fakeApi.putImageEdit).toHaveBeenCalledTimes(1), {
+      timeout: 4000,
+    });
+    expect(fakeApi.putImageEdit.mock.calls[0]![1]).toMatchObject({
+      adjustments: { exposure: 0.5 },
+    });
+  });
+
+  it("frisches Bild ohne gespeicherten Stand wird beim Oeffnen nicht gespeichert", async () => {
+    renderEditor(`/editor?image=${IMAGE_ID}`);
+    await waitFor(() => expect(screen.getByTestId("editor-bypass")).toBeInTheDocument());
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, AUTOSAVE_DEBOUNCE_MS + 300));
+    });
+    expect(fakeApi.putImageEdit).not.toHaveBeenCalled();
+  });
+
+  it("409 nach echter Aenderung laedt den neueren Stand, zeigt den Hinweis und schickt kein Echo", async () => {
     fakeApi.getImageEdit
       .mockResolvedValueOnce({ ...editOf(0.2), revision: 1 })
       .mockResolvedValueOnce({ ...editOf(0.8), revision: 3 });
@@ -133,6 +161,9 @@ describe("Editor Edit-Konflikt", () => {
       .mockResolvedValue(undefined);
     renderEditor(`/editor?image=${IMAGE_ID}`);
     await waitFor(() => expect(useEditorStore.getState().adjustments.exposure).toBe(0.2));
+    act(() => {
+      useEditorStore.getState().setAdjustment("exposure", 0.4);
+    });
     await waitFor(() => expect(fakeApi.getImageEdit).toHaveBeenCalledTimes(2), {
       timeout: 4000,
     });
@@ -140,5 +171,9 @@ describe("Editor Edit-Konflikt", () => {
     expect(screen.getByTestId("autosave-status")).toHaveTextContent(
       "der neuere Stand wurde geladen",
     );
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, AUTOSAVE_DEBOUNCE_MS + 300));
+    });
+    expect(fakeApi.putImageEdit).toHaveBeenCalledTimes(1);
   });
 });

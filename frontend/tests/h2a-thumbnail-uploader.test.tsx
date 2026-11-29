@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Image, ImageEditState } from "../src/api/client";
 import { useThumbnailUploader } from "../src/editor/useThumbnailUploader";
+import { subscribeThumbnailUpdated } from "../src/library/thumbnailEvents";
 import { useEditAutosave } from "../src/pages/Editor";
 
 type PutThumb = (id: string, jpeg: Blob) => Promise<Image>;
@@ -61,6 +62,19 @@ describe("useThumbnailUploader", () => {
     hook.unmount();
     await advance(0);
     expect(putImageThumbnail).toHaveBeenCalledTimes(1);
+  });
+
+  it("Flush beim Verlassen meldet das neue Vorschaubild an die Bibliothek", async () => {
+    const { hook, putImageThumbnail, advance } = setup();
+    const fresh = { id: "img-1", thumbUrl: "https://s3.test/neu-400.jpg" } as Image;
+    putImageThumbnail.mockResolvedValue(fresh);
+    const seen: Image[] = [];
+    const unsubscribe = subscribeThumbnailUpdated((img) => seen.push(img));
+    act(() => hook.result.current.markDirty("img-1"));
+    hook.unmount();
+    await advance(0);
+    expect(seen).toEqual([fresh]);
+    unsubscribe();
   });
 
   it("ohne Aenderung kein Upload beim Verlassen", async () => {

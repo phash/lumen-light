@@ -17,8 +17,9 @@ export interface ExportOptions {
   readonly format: ExportFormat;
   /** 0..1 fuer JPEG/WebP, fuer PNG ignoriert. Default 0.92. */
   readonly quality?: number;
-  /** Ziel-Breite. Wenn nicht gesetzt, wird die Canvas-Breite verwendet.
-   *  Hoehe wird proportional skaliert. */
+  /** Ziel-Breite. Wenn nicht gesetzt (oder groesser als die Canvas), wird
+   *  die Canvas-Breite verwendet — es wird nie hochskaliert. Hoehe wird
+   *  proportional skaliert. */
   readonly width?: number;
 }
 
@@ -51,7 +52,8 @@ export async function exportCanvas(
   }
 
   let source: HTMLCanvasElement = canvas;
-  if (options.width !== undefined && options.width !== canvas.width) {
+  // Nur verkleinern: Hochrechnen erzeugt eine weiche Datei ohne Mehrwert.
+  if (options.width !== undefined && options.width < canvas.width) {
     const scale = options.width / canvas.width;
     const off = document.createElement("canvas");
     off.width = options.width;

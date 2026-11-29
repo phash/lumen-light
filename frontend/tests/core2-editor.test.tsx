@@ -5,6 +5,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ImageEditState } from "../src/api/client";
 import type { CanvasHandle } from "../src/editor/Canvas";
+import {
+  clearPendingPreset,
+  peekPendingPreset,
+  setPendingPreset,
+} from "../src/editor/pendingPreset";
 import { useEditorStore } from "../src/editor/store";
 
 // --- Mocks -----------------------------------------------------------------
@@ -317,5 +322,67 @@ describe("Editor Grafikkontext", () => {
       canvasState.props?.onRecovered?.();
     });
     expect(screen.getByTestId("editor-error")).toHaveTextContent("Anderer Fehler");
+  });
+});
+
+// Review 2026-11 (fe-editor-3): ein fehlgeschlagener Load darf das alte Bild
+// nicht unter neuem Namen bearbeitbar/exportierbar lassen.
+describe("Editor fehlgeschlagener Load", () => {
+  it("kaputte Datei nach geladenem Bild: Fehler, keine Toolbar, kein Export", async () => {
+    renderEditor();
+    await openLocalImage();
+    canvasState.loadFile = () => Promise.reject(new Error("Datei kaputt"));
+    await act(async () => {
+      dropFile("kaputt.jpg");
+      await Promise.resolve();
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("editor-error")).toHaveTextContent("Datei kaputt"),
+    );
+    expect(screen.queryByTestId("editor-bypass")).toBeNull();
+    expect(screen.queryByTestId("editor-export")).toBeNull();
+    // Altes Bild ist nicht mehr sichtbar.
+    expect(screen.getByTestId("editor-canvas").parentElement?.className).toContain("invisible");
+  });
+});
+
+// Review 2026-11 (fe-editor-4): "Original" ist die Breite nach dem Zuschnitt.
+describe("Editor Export-Breite", () => {
+  it("Original-Breite im Export-Dialog beruecksichtigt den Zuschnitt", async () => {
+    canvasState.loadFile = () => Promise.resolve({ width: 4000, height: 2000 });
+    renderEditor();
+    await openLocalImage();
+    act(() => {
+      useEditorStore.getState().setCropRect({ x0: 0, y0: 0, x1: 0.5, y1: 1 });
+    });
+    fireEvent.click(screen.getByTestId("editor-export"));
+    expect(screen.getByTestId("export-width")).toHaveTextContent("Original (2000px)");
+  });
+});
+
+describe("Marketplace-Preset fuer das naechste Bild", () => {
+  afterEach(() => clearPendingPreset());
+
+  it("vorgemerktes Preset ueberlebt beginLoad und landet im Autosave des Bibliotheksbildes", async () => {
+    setPendingPreset({ name: "Warm", adjustments: { exposure: 0.7 }, masks: [] });
+    fakeApi.getImageEdit.mockResolvedValue(editOf(0.2));
+    renderEditor(`/editor?image=${IMAGE_ID}`);
+    await waitFor(() => expect(useEditorStore.getState().adjustments.exposure).toBe(0.7));
+    await waitFor(() => expect(fakeApi.putImageEdit).toHaveBeenCalled(), { timeout: 3000 });
+    const lastCall = fakeApi.putImageEdit.mock.calls.at(-1) as [string, ImageEditState];
+    expect(lastCall[0]).toBe(IMAGE_ID);
+    expect(lastCall[1].adjustments.exposure).toBe(0.7);
+    // Einmalig: ist verbraucht.
+    expect(peekPendingPreset()).toBeNull();
+  });
+
+  it("vorgemerktes Preset wird auf eine lokal geoeffnete Datei angewendet", async () => {
+    setPendingPreset({ name: "Warm", adjustments: { exposure: 0.7 }, masks: [] });
+    renderEditor();
+    expect(screen.getByTestId("editor-pending-preset")).toHaveTextContent("Warm");
+    await openLocalImage();
+    await waitFor(() => expect(useEditorStore.getState().adjustments.exposure).toBe(0.7));
+    expect(peekPendingPreset()).toBeNull();
+    expect(screen.queryByTestId("editor-pending-preset")).toBeNull();
   });
 });

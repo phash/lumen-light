@@ -1,7 +1,15 @@
 import { describe, expect, it, vi, type Mock } from "vitest";
 
 import type { ApiClient, Image, ImageInit } from "../src/api/client";
-import { uploadImage } from "../src/api/upload";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+
+import {
+  UPLOAD_ALLOWED_TYPES,
+  UPLOAD_PICKER_ACCEPT,
+  uploadContentType,
+  uploadImage,
+} from "../src/api/upload";
 
 interface FakeApi extends ApiClient {
   initUpload: Mock;
@@ -123,5 +131,66 @@ describe("uploadImage", () => {
       uploadImage(api, fakeFile, { fetch: fetchMock as unknown as typeof fetch }),
     ).rejects.toThrow("sizeBytes ueber Maximum");
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+const TIFF_HEADER = new Uint8Array([0x49, 0x49, 0x2a, 0x00, 8, 0, 0, 0]);
+
+function okInit(api: FakeApi) {
+  api.initUpload.mockResolvedValue({
+    id: "img-1",
+    uploadUrl: "u",
+    uploadFields: {},
+    expiresIn: 900,
+  } satisfies ImageInit);
+  api.confirmUpload.mockResolvedValue({ id: "img-1" });
+}
+
+describe("Upload-Content-Type", () => {
+  it("RAW ohne Browser-MIME schickt Content-Type aus der Endung", async () => {
+    const api = makeFakeApi();
+    okInit(api);
+    const fetchMock = vi.fn(() => Promise.resolve(new Response(null, { status: 200 })));
+    const raw = new File([TIFF_HEADER], "a.NEF", { type: "" });
+    await uploadImage(api, raw, { fetch: fetchMock as unknown as typeof fetch });
+    expect(api.initUpload).toHaveBeenCalledWith("a.NEF", "image/x-nikon-nef", TIFF_HEADER.length);
+  });
+
+  it("unbekannter Browser-MIME faellt auf die Endung zurueck", () => {
+    expect(uploadContentType(new File([], "x.cr3", { type: "application/octet-stream" }))).toBe(
+      "image/x-canon-cr3",
+    );
+    expect(uploadContentType(new File([], "x.dng", { type: "image/x-adobe-dng" }))).toBe(
+      "image/x-adobe-dng",
+    );
+    expect(uploadContentType(new File([], "x.TIF", { type: "" }))).toBe("image/tiff");
+  });
+
+  it("nicht unterstuetzte Formate werden vor dem Init abgelehnt", async () => {
+    const api = makeFakeApi();
+    const orf = new File([TIFF_HEADER], "b.orf", { type: "image/x-olympus-orf" });
+    expect(uploadContentType(orf)).toBeNull();
+    await expect(uploadImage(api, orf, { fetch: vi.fn() })).rejects.toThrow(
+      /wird im Cloud-Speicher nicht unterstützt/,
+    );
+    expect(api.initUpload).not.toHaveBeenCalled();
+  });
+
+  it("Datei-Auswahl und Backend-Allowlist sind synchron", () => {
+    const schemas = readFileSync(resolve(process.cwd(), "../backend/app/schemas.py"), "utf8");
+    const block = /ALLOWED_IMAGE_CONTENT_TYPES = \(([^)]*)\)/.exec(schemas)?.[1] ?? "";
+    const backend = new Set([...block.matchAll(/"([^"]+)"/g)].map((m) => m[1]));
+    expect(backend.size).toBeGreaterThan(5);
+    expect(new Set(UPLOAD_ALLOWED_TYPES)).toEqual(backend);
+    // Jede angebotene Endung muss auf einen erlaubten Typ abbilden.
+    const accept = UPLOAD_PICKER_ACCEPT.split(",");
+    expect(accept).not.toContain("image/*");
+    for (const entry of accept) {
+      if (entry.startsWith(".")) {
+        expect(uploadContentType(new File([], `x${entry}`, { type: "" }))).not.toBeNull();
+      } else {
+        expect(backend.has(entry)).toBe(true);
+      }
+    }
   });
 });

@@ -3,8 +3,9 @@
  *
  * Liste oeffentlicher Presets mit Genre-Filter, Suche, Sort, Pagination.
  * Karten-Klick oeffnet Detail-Modal mit Anwenden / Zu-Presets-Kopieren /
- * Melden. Anwenden ueberschreibt den Editor-State; Routing landet im
- * Editor.
+ * Melden. Anwenden merkt das Preset fuer das naechste Bild vor
+ * (editor/pendingPreset.ts) und kehrt in den Editor zurueck — zum Bild,
+ * von dem der Editor-Link kam, sonst in den leeren Editor.
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useAuth } from "react-oidc-context";
@@ -23,15 +24,29 @@ import { useFocusRequest } from "../hooks/useFocusRequest";
 import { usePageMeta } from "../hooks/usePageMeta";
 import { CONTENT } from "../i18n/content";
 import { wireToMasks } from "../editor/maskSerializer";
+import { setPendingPreset } from "../editor/pendingPreset";
 import { useEditorStore } from "../editor/store";
 
 import { ALL_GENRES, GENRE_LABEL } from "../editor/genreLabel";
 import MarketplaceIntro from "./MarketplaceIntro";
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Bibliotheksbild aus dem Router-State des Editor-Links (nur UUIDs). */
+function readReturnImageId(state: unknown): string | null {
+  if (!state || typeof state !== "object") return null;
+  const { returnImageId } = state as Record<string, unknown>;
+  return typeof returnImageId === "string" && UUID_RE.test(returnImageId)
+    ? returnImageId
+    : null;
+}
+
 export default function Marketplace() {
   usePageMeta(CONTENT.de.marketplace.title);
   const api = useApi();
   const navigate = useNavigate();
+  const location = useLocation();
+  const returnImageId = readReturnImageId(location.state);
   const [genre, setGenre] = useState<PresetGenre | "">("");
   const [q, setQ] = useState("");
   const [debouncedQ, setDebouncedQ] = useState("");
@@ -283,8 +298,13 @@ export default function Marketplace() {
         <DetailModal
           detail={selected}
           onClose={() => setSelected(null)}
+          returnImageId={returnImageId}
           onApplied={() => {
-            void navigate("/editor");
+            void navigate(
+              returnImageId
+                ? `/editor?image=${encodeURIComponent(returnImageId)}`
+                : "/editor",
+            );
           }}
         />
       )}
@@ -299,10 +319,13 @@ function DetailModal({
   detail,
   onClose,
   onApplied,
+  returnImageId,
 }: {
   detail: MarketplaceDetail;
   onClose: () => void;
   onApplied: () => void;
+  /** Bild, auf das das Preset nach dem Zurueckkehren angewendet wird. */
+  returnImageId: string | null;
 }) {
     const api = useApi();
     const auth = useAuth();
@@ -314,8 +337,6 @@ function DetailModal({
     // Inline-Rueckfrage statt window.confirm, wenn die aktuelle
     // Bearbeitung ueberschrieben wuerde.
     const [confirmOverwrite, setConfirmOverwrite] = useState(false);
-    const applyAdjustments = useEditorStore((s) => s.applyAdjustments);
-    const applyMasks = useEditorStore((s) => s.applyMasks);
     const requestFocus = useFocusRequest();
 
     // Browsen ist oeffentlich; Aktionen brauchen ein Konto. Anonyme User
@@ -329,17 +350,19 @@ function DetailModal({
 
     const onApply = async (force = false) => {
       if (requireLogin()) return;
-      // Schutz vor unbeabsichtigtem Verlust: wenn der User aktuell
-      // an einem Bild arbeitet, vor dem Ueberschreiben nachfragen.
+      // Schutz vor unbeabsichtigtem Verlust: kehrt "Anwenden" zu einem
+      // bearbeiteten Bild zurueck (Editor-Link), vor dem Ueberschreiben
+      // nachfragen. Der Store haelt dann noch dessen Stand.
       const current = useEditorStore.getState();
       const dirty =
-        current.masks.length > 0 ||
+        returnImageId !== null &&
+        (current.masks.length > 0 ||
         Object.entries(current.adjustments).some(([k, v]) => {
           if (k === "hsl" || k === "toneCurve") return v !== null;
           // Prozessversion ist kein Regler, sondern Pipeline-Wahl.
           if (k === "processVersion") return false;
           return typeof v === "number" && Math.abs(v) > 1e-4;
-        });
+        }));
       if (dirty && !force) {
         setConfirmOverwrite(true);
         return;
@@ -348,8 +371,12 @@ function DetailModal({
       setBusy("apply");
       try {
         const res = await api.applyMarketplacePreset(detail.id);
-        applyAdjustments(res.adjustments);
-        applyMasks(wireToMasks(res.masks));
+        // Nicht direkt in den Store: der naechste Bild-Load setzt ihn zurueck.
+        setPendingPreset({
+          name: detail.name,
+          adjustments: res.adjustments,
+          masks: wireToMasks(res.masks),
+        });
         onApplied();
       } catch (err) {
         setFeedback(err instanceof Error ? err.message : "Anwenden fehlgeschlagen");

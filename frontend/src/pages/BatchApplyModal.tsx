@@ -5,11 +5,22 @@ import { useApi } from "../api/use-api";
 import Modal from "../components/Modal";
 import StepCheckboxes from "../editor/StepCheckboxes";
 import { defaultEnabledGroups } from "../editor/profileGroups";
+import { PRESET_APPLY_BATCH_MAX, chunked } from "../library/meta";
 
 interface Props {
   readonly imageIds: ReadonlyArray<string>;
   readonly onClose: () => void;
-  readonly onApplied: (applied: number, total: number) => void;
+  /** `appliedIds` = Bilder, deren Bearbeitungsstand jetzt das Preset traegt
+   *  (bei Teilerfolg nur die erfolgreichen Teile); `remainingIds` = Bilder
+   *  der fehlgeschlagenen Teile (leer bei vollem Erfolg). Bei Teilerfolg
+   *  bleibt der Dialog offen — der Aufrufer soll den Rest als neue Auswahl
+   *  hereingeben, damit „Anwenden" genau ihn erneut versucht. */
+  readonly onApplied: (
+    applied: number,
+    total: number,
+    appliedIds: string[],
+    remainingIds: string[],
+  ) => void;
 }
 
 export default function BatchApplyModal({ imageIds, onClose, onApplied }: Props) {
@@ -56,17 +67,36 @@ export default function BatchApplyModal({ imageIds, onClose, onApplied }: Props)
     if (!selectedId) return;
     setBusy(true);
     setError(null);
+    // Backend nimmt max. 200 Bilder pro Aufruf (all-or-nothing je Teil).
+    let applied = 0;
+    const appliedIds: string[] = [];
     try {
-      const res = await api.applyPresetBatch(selectedId, {
-        imageIds: [...imageIds],
-        groups: [...enabled],
-      });
+      for (const part of chunked(imageIds, PRESET_APPLY_BATCH_MAX)) {
+        const res = await api.applyPresetBatch(selectedId, {
+          imageIds: part,
+          groups: [...enabled],
+        });
+        applied += res.applied;
+        appliedIds.push(...part);
+      }
       if (!mountedRef.current) return;
-      onApplied(res.applied, res.total);
+      onApplied(applied, imageIds.length, appliedIds, []);
       onClose();
     } catch (err) {
       if (!mountedRef.current) return;
-      setError(err instanceof Error ? err.message : "Anwenden fehlgeschlagen");
+      const reason = err instanceof Error ? err.message : "Anwenden fehlgeschlagen";
+      if (appliedIds.length > 0) {
+        const done = new Set(appliedIds);
+        onApplied(
+          applied,
+          imageIds.length,
+          appliedIds,
+          imageIds.filter((id) => !done.has(id)),
+        );
+        setError(`${applied} von ${imageIds.length} angewendet – Rest fehlgeschlagen: ${reason}`);
+      } else {
+        setError(reason);
+      }
     } finally {
       if (mountedRef.current) setBusy(false);
     }
@@ -121,7 +151,7 @@ export default function BatchApplyModal({ imageIds, onClose, onApplied }: Props)
             type="button"
             data-testid="batch-apply-confirm"
             onClick={() => void onApply()}
-            disabled={busy || !selectedId || enabled.size === 0}
+            disabled={busy || !selectedId || enabled.size === 0 || imageIds.length === 0}
             className="px-3 py-1 text-[10px] uppercase tracking-[0.2em] bg-amber-200/20 border border-amber-300 text-amber-200 hover:bg-amber-200/30 disabled:opacity-40"
           >
             Anwenden

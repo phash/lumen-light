@@ -5,6 +5,7 @@ import userEvent from "@testing-library/user-event";
 
 import Library from "../src/pages/Library";
 import ShortcutCheatsheet from "../src/editor/ShortcutCheatsheet";
+import Loupe from "../src/library/Loupe";
 import * as useApiModule from "../src/api/use-api";
 import type { ApiClient, Image } from "../src/api/client";
 import { setSingleKeyShortcutsEnabled } from "../src/editor/shortcutPrefs";
@@ -425,5 +426,28 @@ describe("H2c Cheatsheet", () => {
     const headings = within(sheet).getAllByRole("heading", { level: 3 }).map((h) => h.textContent);
     expect(headings[0]).toBe("Bibliothek");
     expect(within(sheet).getByText("Label Rot / Gelb / Grün / Blau")).toBeInTheDocument();
+  });
+});
+
+describe("Lupe: aktuelles Bild faellt aus der Liste", () => {
+  it("springt zum Nachbarn statt zum ersten Bild und sagt es an", () => {
+    const IMG_D: Image = { ...IMG_A, id: "i-d", originalFilename: "d.jpg" };
+    const announce = vi.fn();
+    const props = {
+      startId: "i-c",
+      onClose: vi.fn(),
+      onMetaChange: vi.fn(),
+      onOpenEditor: vi.fn(),
+      announce,
+      loadOriginalUrl: vi.fn(),
+    };
+    const view = render(<Loupe images={[IMG_A, IMG_B, IMG_C, IMG_D]} {...props} />);
+    expect(screen.getByTestId("loupe-position")).toHaveTextContent("3 / 4");
+    view.rerender(<Loupe images={[IMG_A, IMG_B, IMG_D]} {...props} />);
+    expect(screen.getByTestId("loupe-position")).toHaveTextContent("3 / 3");
+    expect(screen.getByRole("heading", { name: /d\.jpg/ })).toBeInTheDocument();
+    expect(announce).toHaveBeenLastCalledWith(
+      "Bild nicht mehr in der Liste – jetzt: d.jpg, Bild 3 von 3",
+    );
   });
 });

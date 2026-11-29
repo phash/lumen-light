@@ -118,9 +118,14 @@ EOF
 
 ```bash
 cd /opt/lumen
-docker compose -f deployment/docker-compose.prod.yml build --no-cache
-docker compose -f deployment/docker-compose.prod.yml up -d
+docker compose -p lumen -f deployment/docker-compose.prod.yml --env-file deployment/.env build --no-cache
+docker compose -p lumen -f deployment/docker-compose.prod.yml --env-file deployment/.env up -d
 ```
+
+Projektname immer `lumen` (wie `deploy.sh`; die Compose-Datei setzt ihn
+zusaetzlich per `name: lumen`). Ohne ihn hiesse das Projekt `deployment`:
+`up -d` scheitert am Namenskonflikt mit `lumen-db`, und wer die Container
+wegraeumt, bekommt leere `deployment_*`-Volumes (leere App- und Keycloak-DB).
 
 Seit 2026-11-28 migriert `lumen-api` in Prod NICHT mehr beim Start
 (`LUMEN_MIGRATE_ON_START=0`): `deploy.sh` fuehrt `alembic upgrade head` vorher
@@ -143,9 +148,16 @@ haengen — sonst ist die Netztrennung aufgehoben.
 ## 8. Caddyfile ergänzen
 
 `/opt/caddyserver/Caddyfile` um den Block aus `infra/caddy/lumen.caddyfile` ergänzen.
+Normalerweise macht das `deploy.sh` (`swap_caddy_block` in
+`deployment/lib/ops.sh`): der Inhalt steht zwischen `# --- Lumen BEGIN ---`
+und `# --- Lumen END ---` und wird bei jedem Deploy genau dort ersetzt
+(idempotent, fremde Sites bleiben; Altformat ohne Marker wird einmal
+bereinigt; die 5 neuesten `Caddyfile.bak.<ts>` bleiben). Von Hand dieselben
+Marker setzen:
 
 ```bash
-cat /opt/lumen/infra/caddy/lumen.caddyfile >> /opt/caddyserver/Caddyfile
+{ printf '\n# --- Lumen BEGIN ---\n'; cat /opt/lumen/infra/caddy/lumen.caddyfile; printf '# --- Lumen END ---\n'; } \
+  >> /opt/caddyserver/Caddyfile
 docker exec caddy caddy reload --config /etc/caddy/Caddyfile
 ```
 
@@ -629,7 +641,23 @@ rsync offsite. Jede Klasse laeuft fuer sich: faellt eine aus, laufen die
 anderen trotzdem und gehen offsite, das Script endet aber mit Exit 1 und
 alarmiert (`ALERT_CMD`). Abgebrochene Laeufe hinterlassen keine
 Klartext-Teildateien. `deploy.sh` ruft es vor jedem Upgrade auf (mit
-`BACKUP_DIR`).
+`BACKUP_DIR` und `BACKUP_SKIP_BUCKET=1`: nur die DB-Dumps, die KC- und
+Schema-Upgrades absichern; den Bucket sichert der naechtliche Lauf).
+
+**Platz (Review 2026-11):** jedes Bucket-Archiv ist eine volle Kopie aller
+Bilder auf derselben Platte wie DB und Garage. Vor dem Bucket-Export prueft
+`backup.sh` per `df`, ob Platz fuer das letzte Bucket-Archiv (x2 mit
+Verschluesselung, +10 %) plus `BACKUP_FREE_MARGIN_MB` (Default 2048) frei ist.
+Sonst faellt nur die Klasse `bucket` aus (Alarm „zu wenig Platz", Exit 1),
+die DB-Dumps laufen weiter. Lokal bleiben hoechstens `BACKUP_BUCKET_KEEP`
+(Default 3, `0` = ohne Obergrenze) Bucket-Archive; offsite gelten 30 Tage.
+Faustregel Platte: Bucket x (`BACKUP_BUCKET_KEEP` + 2) + DB + Reserve.
+
+**Verschwundene Objekte:** Objekte, die waehrend des Exports geloescht werden
+(Janitor, DELETE /images, DELETE /me), fehlen im Bucket-Archiv, ihre Zeilen
+stehen aber im davor gezogenen DB-Dump. `backup.sh` alarmiert bei
+„N verschwunden" > 0; nach einem Restore zeigt der Abgleich unter
+„Restore in Prod" die betroffenen Keys.
 
 **`BACKUP_DIR`:** aus `.env`, sonst `/opt/lumen/backups` (falls vorhanden —
 heutiges Prod), sonst `/opt/backups/lumen`. Empfehlung: in `.env` explizit
@@ -774,6 +802,21 @@ docker exec -i -e LUMEN_DB_APP_PASSWORD -e KEYCLOAK_DB_PASSWORD -e LUMEN_DB_MIGR
 gpg -d bucket-$TS.tar.gz.gpg | ssh musikersuche@musikersuche.org \
   'gunzip | docker exec -i lumen-api python -m scripts.s3_archive import'
 
+# VPS: Abgleich DB <-> Bucket — Keys aus der DB, die im Bucket fehlen
+# (z. B. waehrend des Exports geloescht). Leere Ausgabe = alles da.
+docker exec lumen-db psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "
+  SELECT bucket_key FROM images WHERE upload_state = 'ready'
+  UNION SELECT thumb_key FROM images WHERE thumb_key IS NOT NULL
+  UNION SELECT preview_key FROM images WHERE preview_key IS NOT NULL
+  UNION SELECT preview_key FROM presets WHERE preview_key IS NOT NULL" \
+  | LC_ALL=C sort -u > /tmp/lumen-db-keys
+docker exec lumen-api python -m scripts.s3_archive manifest | cut -f1 | LC_ALL=C sort -u > /tmp/lumen-bucket-keys
+LC_ALL=C comm -23 /tmp/lumen-db-keys /tmp/lumen-bucket-keys    # fehlende Objekte
+rm -f /tmp/lumen-db-keys /tmp/lumen-bucket-keys
+# Fehlende Originale: Bild ist nicht mehr nutzbar -> Zeile loeschen (Nutzer
+# hatte es meist ohnehin geloescht); fehlende thumb/preview-Keys auf NULL
+# setzen (Vorschau entsteht neu: backfill_thumbnails bzw. beim Oeffnen).
+
 # VPS: normaler Deploy (Realm-Haertung, Crons, Smoke)
 SKIP_PULL=1 SKIP_BACKUP=1 bash deployment/deploy.sh
 ```
@@ -786,21 +829,42 @@ Tests: `bash deployment/tests/test-backup.sh` (Fake-docker, echtes gpg/rsync).
 
 ## Rollback
 
-Bei kaputtem Deploy:
+Bei kaputtem Deploy. Reihenfolge wichtig: das Schema zuerst mit dem NOCH
+aktuellen `lumen-api`-Image zurueckdrehen. Nur dieses Image kennt die neueren
+Revisionen; nach `git checkout` + Build bricht `alembic downgrade` mit
+„Can't locate revision" ab, und `build --no-cache` hat das neue Image dann
+schon ersetzt. Ziel ist der Alembic-Head des guten Commits (Dateiname =
+Revision-ID, `deployment/tests/test-runbook.sh` prueft das). Migriert wird
+als Schema-Owner `lumen_migrator` (`lumen_app` darf kein DDL):
+
 ```bash
 cd /opt/lumen
-git checkout <last-known-good-commit>
-docker compose -f deployment/docker-compose.prod.yml build --no-cache
-docker compose -f deployment/docker-compose.prod.yml up -d
+GOOD=<last-known-good-commit>
+C=(docker compose -p lumen -f deployment/docker-compose.prod.yml --env-file deployment/.env)
+. deployment/lib/env.sh && load_dotenv deployment/.env
+
+# 1) Ziel-Revision = juengste Migration im guten Commit
+TARGET_REV="$(git ls-tree --name-only "$GOOD" backend/alembic/versions/ \
+  | sed -n 's#^.*/\([0-9][0-9][0-9]_[A-Za-z0-9_]*\)\.py$#\1#p' | LC_ALL=C sort | tail -n 1)"
+echo "Ziel-Revision: $TARGET_REV"
+"${C[@]}" run --rm --no-deps -T lumen-api alembic current   # Ist-Stand
+
+# 2) Downgrade mit dem aktuellen Image (nur wenn der Ist-Stand neuer ist)
+export MIGRATION_DATABASE_URL="postgresql+asyncpg://lumen_migrator:${LUMEN_DB_MIGRATOR_PASSWORD}@lumen-db:5432/${POSTGRES_DB}"
+"${C[@]}" run --rm --no-deps -T -e MIGRATION_DATABASE_URL lumen-api alembic downgrade "$TARGET_REV"
+unset MIGRATION_DATABASE_URL
+
+# 3) Erst jetzt alten Stand auschecken, bauen, starten
+git checkout "$GOOD"
+"${C[@]}" build --no-cache
+"${C[@]}" up -d
+"${C[@]}" run --rm --no-deps -T lumen-api alembic current   # = TARGET_REV
 ```
 
-Bei Datenbank-Schema-Problem (als Schema-Owner, `lumen_app` darf kein DDL):
-```bash
-. deployment/lib/env.sh && load_dotenv deployment/.env
-export MIGRATION_DATABASE_URL="postgresql+asyncpg://lumen_migrator:${LUMEN_DB_MIGRATOR_PASSWORD}@lumen-db:5432/${POSTGRES_DB}"
-docker compose -p lumen -f deployment/docker-compose.prod.yml --env-file deployment/.env \
-  run --rm --no-deps -T -e MIGRATION_DATABASE_URL lumen-api alembic downgrade -1
-```
+Ohne Schema-Aenderung zwischen gutem und kaputtem Commit entfaellt Schritt 2
+(`alembic current` zeigt schon `TARGET_REV`). Downgrades verwerfen Spalten
+bzw. Tabellen der neueren Migrationen samt Daten — vorher pruefen, ob das
+Vor-Deploy-Backup (`lumen-db-<ts>`) da ist.
 
 ## Häufige Stolpersteine
 
@@ -814,4 +878,4 @@ docker compose -p lumen -f deployment/docker-compose.prod.yml --env-file deploym
 | Login redirected, aber `/auth/me` ist 401 | Issuer-Mismatch zwischen `KEYCLOAK_ISSUER` und Token-`iss`-Claim | `.env`-Wert auf den exakt selben URL setzen, der im Token steht |
 | Pre-Signed-URL 403 beim Browser-PUT | CORS auf dem Garage-Bucket fehlt | `garage bucket cors-set lumen-images <CORS-Konfig>` |
 | Image-Confirm gibt 409 | Object liegt nicht im Bucket | Upload-PUT prüfen — Browser-Console öffnen |
-| `alembic upgrade head` hängt | DB-Healthcheck nicht durch | Postgres-Logs prüfen, ggf. `docker compose down` und wieder hoch |
+| `alembic upgrade head` hängt | DB-Healthcheck nicht durch | Postgres-Logs prüfen, ggf. `docker compose -p lumen -f deployment/docker-compose.prod.yml --env-file deployment/.env down` (ohne `-v`) und wieder hoch |

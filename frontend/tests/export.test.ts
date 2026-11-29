@@ -108,4 +108,19 @@ describe("exportCanvas", () => {
     expect(drawnSource).toBe(canvas);
     spy.mockRestore();
   });
+
+  it("vergroessert nie: Ziel-Breite ueber der Quelle exportiert in Quellgroesse", async () => {
+    const canvas = makeFakeCanvas({ width: 1000, height: 500 });
+    const spy = vi.spyOn(document, "createElement");
+    let exported: unknown = null;
+    const orig = canvas.toBlob.bind(canvas);
+    canvas.toBlob = (cb, type, q) => {
+      exported = canvas;
+      orig(cb, type, q);
+    };
+    await exportCanvas(canvas, { format: "jpeg", width: 2048 });
+    expect(spy).not.toHaveBeenCalledWith("canvas");
+    expect(exported).toBe(canvas);
+    spy.mockRestore();
+  });
 });

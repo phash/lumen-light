@@ -254,3 +254,54 @@ async def test_backfill_erzeugt_fehlende_vorschauen(client, user_a, db_session):
     preset = await _preset_row(db_session, preset_id)
     assert preset.preview_key is not None
     assert get_storage().head(preset.preview_key) > 0
+
+
+async def test_loeschen_waehrend_veroeffentlichen_hinterlaesst_keine_vorschau(
+    client, user_a, db_session, monkeypatch
+):
+    """Race: das Vorschaubild wird geloescht, waehrend der Vorschau-Build
+    fuer das Veroeffentlichen laeuft. Danach darf keine oeffentliche
+    Vorschau des geloeschten Motivs bestehen."""
+    from sqlalchemy import delete
+
+    import app.previews as previews
+    from app.models import Image
+
+    image_id = await upload_image(client, user_a["headers"])
+    r = await client.post(
+        "/api/v1/presets",
+        headers=user_a["headers"],
+        json=_preset_body("Race-Privat", image_id, visibility="private"),
+    )
+    assert r.status_code == 201, r.text
+    preset_id = r.json()["id"]
+    assert (await _preset_row(db_session, preset_id)).preview_key is None
+
+    built: list[str] = []
+    original = previews.run_in_threadpool
+
+    async def _wrapped(fn, *args, **kwargs):
+        result = await original(fn, *args, **kwargs)
+        if getattr(fn, "__name__", "") == "_build_preview" and not built:
+            built.append(args[2])
+            # Paralleles DELETE /images/{id} committet waehrend des Builds.
+            await db_session.execute(delete(Image).where(Image.id == UUID(image_id)))
+            await db_session.commit()
+        return result
+
+    monkeypatch.setattr(previews, "run_in_threadpool", _wrapped)
+    put = await client.put(
+        f"/api/v1/presets/{preset_id}",
+        headers=user_a["headers"],
+        json=_preset_body("Race-Privat", image_id),
+    )
+    assert put.status_code in (200, 400, 404), put.text
+    assert built, "Vorschau-Build wurde nicht ausgeloest"
+
+    preset = await _preset_row(db_session, preset_id)
+    assert preset.preview_key is None
+    with pytest.raises(ObjectNotFound):
+        get_storage().head(built[0])
+    detail = await client.get(f"/api/v1/marketplace/presets/{preset_id}")
+    if detail.status_code == 200:
+        assert detail.json()["previewUrl"] is None

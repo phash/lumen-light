@@ -33,6 +33,13 @@
 # Volumes + kleine tmpfs beschreibbar. Keycloak bleibt beschreibbar: `start`
 # ohne `--optimized` baut beim Start nach /opt/keycloak/lib/quarkus (dafuer
 # braeuchte es ein eigenes, vorgebautes KC-Image).
+
+# Projektname fest "lumen" (Volumes lumen_lumen-db-data usw.), auch ohne -p
+# bzw. COMPOSE_PROJECT_NAME: sonst leitet compose "deployment" aus dem
+# Verzeichnis ab -> Namenskonflikt mit den festen container_name und, beim
+# Umgehen, leere deployment_*-Volumes (leere App- und Keycloak-DB).
+name: lumen
+
 x-hardening: &hardening
   security_opt:
     - no-new-privileges:true

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { ApiError, createApiClient } from "../src/api/client";
 import type { User as OidcUser } from "oidc-client-ts";
@@ -277,6 +277,37 @@ describe("listImages Paginierung", () => {
   });
 });
 
+describe("listImages Paginierung bei verschobenen Seiten", () => {
+  it("Duplikate durch einen Einschub zwischen zwei Seiten werden entfernt", async () => {
+    const fetchImpl: typeof fetch = (input) => {
+      const url = new URL(urlString(input));
+      const offset = Number(url.searchParams.get("offset"));
+      // Seite 2 ist um eins verschoben: ihr erstes Bild = letztes von Seite 1.
+      const page =
+        offset === 0
+          ? Array.from({ length: 500 }, (_, i) => ({ id: `img-${i}` }))
+          : [{ id: "img-499" }, { id: "img-500" }];
+      return Promise.resolve(
+        new Response(JSON.stringify(page), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+    };
+    const client = createApiClient({
+      baseUrl: "http://api.test/api/v1",
+      getUser: () => null,
+      fetch: fetchImpl,
+    });
+    const images = await client.listImages("ready");
+    const ids = images.map((i) => i.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(ids).toHaveLength(501);
+    expect(ids[499]).toBe("img-499");
+    expect(ids[500]).toBe("img-500");
+  });
+});
+
 describe("H2b Bewertung und Filter", () => {
   function pagedFetch(total: number, urls: string[]): typeof fetch {
     return (input) => {
@@ -406,5 +437,106 @@ describe("Audit 2026-11-28: Admin-Pagination und Re-Auth-Code", () => {
     expect(err).toBeInstanceOf(ApiError);
     expect((err as ApiError).status).toBe(401);
     expect((err as ApiError).code).toBe("reauth_required");
+  });
+
+  it("401 ruft onUnauthorized genau einmal und wiederholt mit dem neuen Token", async () => {
+    const calls: Array<{ url: string; init: RequestInit }> = [];
+    const statuses = [401, 401, 200];
+    const fetchImpl: typeof fetch = (input, init) => {
+      calls.push({ url: urlString(input), init: init ?? {} });
+      const status = statuses.shift() ?? 500;
+      return Promise.resolve(
+        new Response(JSON.stringify(status === 200 ? [] : { detail: "abgelaufen" }), {
+          status,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+    };
+    const onUnauthorized = vi.fn(() =>
+      Promise.resolve({ access_token: "neu" } as unknown as OidcUser),
+    );
+    const api = createApiClient({
+      baseUrl: "http://api.test/api/v1",
+      getUser: () => ({ access_token: "alt" }) as unknown as OidcUser,
+      fetch: fetchImpl,
+      onUnauthorized,
+    });
+    // Zweiter 401 nach dem Renew: kein weiterer Versuch, Fehler kommt an.
+    await expect(api.listPresets()).rejects.toMatchObject({ status: 401 });
+    expect(onUnauthorized).toHaveBeenCalledTimes(1);
+    expect(calls).toHaveLength(2);
+    expect(new Headers(calls[1]!.init.headers).get("Authorization")).toBe("Bearer neu");
+    // Naechster Request: wieder normal (Fetch 3 liefert 200).
+    await expect(api.listPresets()).resolves.toEqual([]);
+  });
+
+  it("401 ohne erneuerten User wird nicht wiederholt", async () => {
+    const { fetchImpl, calls } = makeFetchMock(401, { detail: "abgelaufen" });
+    const onUnauthorized = vi.fn(() => Promise.resolve(null));
+    const api = createApiClient({
+      baseUrl: "http://api.test/api/v1",
+      getUser: () => null,
+      fetch: fetchImpl,
+      onUnauthorized,
+    });
+    await expect(api.listPresets()).rejects.toMatchObject({ status: 401 });
+    expect(onUnauthorized).toHaveBeenCalledTimes(1);
+    expect(calls).toHaveLength(1);
+  });
+
+  it("401 reauth_required loest keinen stillen Renew aus", async () => {
+    const { fetchImpl, calls } = makeFetchMock(401, {
+      detail: "Bitte melde dich erneut an.",
+      code: "reauth_required",
+    });
+    const onUnauthorized = vi.fn(() => Promise.resolve(null));
+    const api = createApiClient({
+      baseUrl: "http://api.test/api/v1",
+      getUser: () => null,
+      fetch: fetchImpl,
+      onUnauthorized,
+    });
+    await expect(api.deleteMe()).rejects.toMatchObject({ code: "reauth_required" });
+    expect(onUnauthorized).not.toHaveBeenCalled();
+    expect(calls).toHaveLength(1);
+  });
+  it("gescheiterter Renew: kein neuer Versuch fuer dasselbe Token, Code session_expired", async () => {
+    const { fetchImpl, calls } = makeFetchMock(401, { detail: "abgelaufen" });
+    const onUnauthorized = vi.fn(() => Promise.resolve(null));
+    let token = "alt";
+    const api = createApiClient({
+      baseUrl: "http://api.test/api/v1",
+      getUser: () => ({ access_token: token }) as unknown as OidcUser,
+      fetch: fetchImpl,
+      onUnauthorized,
+    });
+    await expect(api.listPresets()).rejects.toMatchObject({
+      status: 401,
+      code: "session_expired",
+    });
+    await expect(api.listPresets()).rejects.toMatchObject({
+      status: 401,
+      code: "session_expired",
+    });
+    expect(onUnauthorized).toHaveBeenCalledTimes(1);
+    expect(calls).toHaveLength(2);
+    // Neues Token (z. B. Neuanmeldung in anderem Tab): Renew wieder erlaubt.
+    token = "neu";
+    await expect(api.listPresets()).rejects.toMatchObject({ status: 401 });
+    expect(onUnauthorized).toHaveBeenCalledTimes(2);
+  });
+
+  it("geworfener Renew zaehlt als gescheitert", async () => {
+    const { fetchImpl } = makeFetchMock(401, { detail: "abgelaufen" });
+    const onUnauthorized = vi.fn(() => Promise.reject(new Error("login_required")));
+    const api = createApiClient({
+      baseUrl: "http://api.test/api/v1",
+      getUser: () => ({ access_token: "alt" }) as unknown as OidcUser,
+      fetch: fetchImpl,
+      onUnauthorized,
+    });
+    await expect(api.listPresets()).rejects.toMatchObject({ code: "session_expired" });
+    await expect(api.listPresets()).rejects.toMatchObject({ code: "session_expired" });
+    expect(onUnauthorized).toHaveBeenCalledTimes(1);
   });
 });

@@ -457,4 +457,31 @@ eq "Probe wartet per Default 300 s auf den Lock" "$(tail -1 "$T/probe.env")" "wa
 JANITOR_LOCK_WAIT=5 probe 0 >/dev/null
 eq "JANITOR_LOCK_WAIT ueberschreibbar" "$(tail -1 "$T/probe.env")" "wait=5"
 
+# --- janitor_probe laeuft ohne geerbtes REPO_DIR (wie Cron) ---
+# shellcheck disable=SC2016 # ${REPO_DIR-unset} expandiert erst im Fake
+printf '#!/usr/bin/env bash\necho "repo=${REPO_DIR-unset}" >> "%s"\n' "$T/probe.repo" > "$T/fake-janitor.sh"
+REPO_DIR=/irgendwo JANITOR_SCRIPT="$T/fake-janitor.sh" janitor_probe "$T/probe.log" >/dev/null
+eq "janitor_probe: kein geerbtes REPO_DIR" "$(tail -1 "$T/probe.repo")" "repo=unset"
+
+# --- Cron-Zeilen (lumen_cron_line) wie deploy.sh, ausgefuehrt wie cron:
+# leere Umgebung, nur PATH. Das Checkout liegt NICHT unter /opt/lumen. ---
+eq "Cron-Zeile Janitor (Format unveraendert)" "$(lumen_cron_line janitor /opt/lumen)" "$LINE"
+eq "Cron-Zeile Backup" "$(lumen_cron_line backup /opt/lumen)" \
+  "45 2 * * * cd /opt/lumen && bash deployment/backup.sh >> /opt/lumen/backup.log 2>&1 # lumen:backup"
+CR="$T/srv/lumen"
+mkdir -p "$CR/deployment" "$T/cronbin"
+ln -s "$HERE/../lib" "$CR/deployment/lib"
+cp "$HERE/../janitor.sh" "$CR/deployment/janitor.sh"
+cat > "$T/cronbin/docker" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$T/cron-docker.argv"
+echo '{"ttlMinutes": 15, "keycloakGivenUp": 0, "errors": {}}'
+EOF
+chmod +x "$T/cronbin/docker"
+CRON_LINE="$(lumen_cron_line janitor "$CR")"
+CRON_CMD="${CRON_LINE#\*/5 \* \* \* \* }"
+env -i PATH="$T/cronbin:/usr/local/bin:/usr/bin:/bin" HOME="$T" sh -c "$CRON_CMD" || true
+eq "Cron-Janitor laeuft im eigenen Checkout (rc=0 im Log)" "$(grep -c ' rc=0 ' "$CR/janitor.log" 2>/dev/null || true)" 1
+eq "Cron-Janitor ruft docker exec" "$(grep -c 'scripts.janitor' "$T/cron-docker.argv" 2>/dev/null || true)" 1
+
 [ "$FAIL" = 0 ] && echo "ALLE TESTS OK" || { echo "TESTS FEHLGESCHLAGEN"; exit 1; }

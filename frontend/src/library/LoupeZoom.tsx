@@ -5,8 +5,8 @@
  * Scrollbalken; Ziehen verschiebt ihn, ein Klick ohne Ziehen verlaesst den
  * Zoom (`onExit`). JPEG/PNG: erst die Vorschau (sofort da), das Original
  * laedt im Hintergrund (verstecktes <img>) und ersetzt sie dann an derselben
- * Stelle. RAW/TIFF: die Vorschau in 1:1 plus Hinweis, das Original sieht nur
- * der Editor. Der Aufrufer setzt `key` auf die Bild-ID.
+ * Stelle, mit Hinweis „ohne Bearbeitung". RAW/TIFF: die Vorschau in 1:1 plus
+ * Hinweis, das Original sieht nur der Editor. Der Aufrufer setzt `key` auf die Bild-ID.
  */
 import { useEffect, useRef, useState, type PointerEvent } from "react";
 
@@ -92,11 +92,17 @@ export default function LoupeZoom({
   const showOriginal = original.ready && original.url !== null;
   const src = showOriginal ? original.url : preview;
   const loading = wantsOriginal && !original.failed && !original.ready;
+  // Das Original ist unbearbeitet und unbeschnitten (die Vorschau zeigt die
+  // Bearbeitung) — ehrlich sagen, sonst wirkt der Zoom wie ein Verlust.
+  // Den Ankerpunkt durch den Beschnitt umrechnen geht erst, wenn die Liste
+  // Beschnitt/Bearbeitung mitliefert.
   const hint = !wantsOriginal
     ? previewHint(image)
     : original.failed
       ? "Original nicht verfügbar – 1:1 der Vorschau"
-      : null;
+      : showOriginal
+        ? "1:1 des Originals – ohne Bearbeitung und Beschnitt"
+        : null;
 
   /** Ankerpunkt mittig zeigen (nach jedem Laden einer Quelle). */
   const recenter = () => {

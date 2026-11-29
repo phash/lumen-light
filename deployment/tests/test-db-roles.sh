@@ -12,7 +12,8 @@ docker info >/dev/null 2>&1 || { echo "skip docker nicht verfuegbar"; exit 0; }
 FAIL=0
 eq() { if [ "$2" == "$3" ]; then echo "ok   $1"; else echo "FAIL $1: erwartet [$3], bekommen [$2]"; FAIL=1; fi; }
 PG="lumen-test-roles-$$"; PG2="lumen-test-roles-init-$$"; PG3="lumen-test-roles-skip-$$"
-trap 'docker rm -f "$PG" "$PG2" "$PG3" >/dev/null 2>&1 || true' EXIT
+T_ERR="$(mktemp)"
+trap 'docker rm -f "$PG" "$PG2" "$PG3" >/dev/null 2>&1 || true; rm -f "$T_ERR"' EXIT
 
 wait_pg() {
   for _ in $(seq 1 60); do
@@ -118,6 +119,27 @@ denied_as "keycloak: App-DB" "$PG" keycloak kcpw lumen "SELECT 1"
 run_roles "$PG" >/dev/null
 ok_as "dritter Lauf: app weiterhin DML auf neuer Tabelle" "$PG" lumen_app apppw lumen "SELECT count(*) FROM neu"
 denied_as "dritter Lauf: app weiterhin ohne DDL" "$PG" lumen_app apppw lumen "CREATE TABLE y (id int)"
+
+# ===== D) Laufende API waehrend des Rollen-Scripts (deploy.sh ruft es 2x pro
+# Deploy, die alte API bedient noch): lumen_app sieht nie eine Rechte-Luecke.
+# Eine Sitzung feuert ununterbrochen SELECTs (Tabellen-/Schema-Rechte), eine
+# Schleife baut laufend neue Verbindungen auf (CONNECT auf der DB). =====
+: > "$T_ERR"
+yes 'SELECT 1 FROM users LIMIT 1;' | docker exec -i -e PGPASSWORD=apppw "$PG" \
+    psql -X -q -h 127.0.0.1 -U lumen_app -d lumen -o /dev/null 2>>"$T_ERR" &
+LOAD_PID=$!
+docker exec -d -e PGPASSWORD=apppw "$PG" sh -c \
+  'while [ ! -e /tmp/stop-conn ]; do psql -X -q -h 127.0.0.1 -U lumen_app -d lumen -tAc "SELECT 1 FROM users LIMIT 1" >/dev/null 2>>/tmp/conn.err; done'
+sleep 1
+for _ in $(seq 1 20); do run_roles "$PG" >/dev/null; done
+docker exec "$PG" touch /tmp/stop-conn
+kill "$LOAD_PID" 2>/dev/null || true
+wait "$LOAD_PID" 2>/dev/null || true
+sleep 1
+docker exec "$PG" sh -c 'cat /tmp/conn.err 2>/dev/null' >> "$T_ERR" || true
+eq "Rollen-Script 20x unter Last: keine permission-denied-Fehler fuer lumen_app" \
+  "$(grep -c 'permission denied' "$T_ERR" || true)" 0
+grep -m 3 'permission denied' "$T_ERR" || true
 
 # ===== B) Neuinstallation ueber docker-entrypoint-initdb.d =====
 docker run -d --name "$PG2" -e POSTGRES_USER=lumen -e POSTGRES_PASSWORD=su -e POSTGRES_DB=lumen \

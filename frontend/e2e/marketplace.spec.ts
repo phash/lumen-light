@@ -98,6 +98,13 @@ test.describe("Marketplace", () => {
       // 6) Apply triggert applyAdjustments + Navigation zurueck zu /editor
       await page.getByTestId("marketplace-apply").click();
       await expect(page).toHaveURL(/\/editor$/, { timeout: 5_000 });
+
+      // 7) Das Preset ist vorgemerkt und landet auf dem naechsten Bild
+      //    (der Load setzt den Store zurueck — frueher war es dann weg).
+      await expect(page.getByTestId("editor-pending-preset")).toBeVisible();
+      await page.getByTestId("editor-load-sample").click();
+      await expect(page.getByTestId("editor-bypass")).toBeVisible({ timeout: 10_000 });
+      await expect(page.getByTestId("slider-exposure-value")).toHaveText(/\+0\.70/);
     } finally {
       if (consumer) await cleanupUser(consumer);
       await cleanupUser(creator);

@@ -519,6 +519,33 @@ async def sync_preset_preview(
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=BUSY_PREVIEW_DETAIL
         ) from exc
+    # Race mit DELETE /images: waehrend des (sekundenlangen) Builds kann die
+    # Quelle geloescht worden sein. Erst JETZT unter Lesesperre bis zum
+    # Commit des Callers nachpruefen (nicht ueber den ganzen Build halten,
+    # das blockierte Thumbnail-Commits und Deletes): ein spaeteres DELETE
+    # wartet so auf unseren Commit und raeumt dann den neuen preview_key mit.
+    still_ready = (
+        await db.execute(
+            select(Image.id)
+            .where(
+                Image.id == img.id,
+                Image.user_id == preset.user_id,
+                Image.upload_state == "ready",
+            )
+            .with_for_update(read=True)
+        )
+    ).scalar_one_or_none()
+    if still_ready is None:
+        logger.info("Vorschaubild fuer Preset %s waehrend des Builds weg", preset.id)
+        await delete_preview_object(storage, key)
+        gone = (
+            await db.execute(select(Image.id).where(Image.id == img.id))
+        ).scalar_one_or_none() is None
+        if gone:
+            # FK hat preview_image_id in der DB schon geleert — ORM-Stand
+            # angleichen, damit der Commit keinen toten Verweis schreibt.
+            preset.preview_image_id = None
+        return clear_preview(preset)
     old = preset.preview_key
     preset.preview_key = key
     return old

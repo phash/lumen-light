@@ -69,12 +69,16 @@ SELECT format('ALTER ROLE %I WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NORE
 SELECT 'CREATE DATABASE keycloak' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'keycloak')\gexec
 ALTER DATABASE :"appdb" OWNER TO lumen_migrator;
 ALTER DATABASE keycloak OWNER TO keycloak;
+-- Laeuft auch bei laufender API (deploy.sh): CONNECT fuer lumen_app ZUERST
+-- geben und nie entziehen — dieser Teil laeuft wegen CREATE DATABASE ohne
+-- Transaktion, ein REVOKE ALL + GRANT CONNECT liesse eine Luecke, in der
+-- neue API-Verbindungen scheitern.
+GRANT CONNECT ON DATABASE :"appdb" TO lumen_app;
 REVOKE CONNECT, TEMPORARY ON DATABASE :"appdb" FROM PUBLIC;
 REVOKE CONNECT, TEMPORARY ON DATABASE keycloak FROM PUBLIC;
--- lumen_app war bis 2026-11 DB-Owner: explizite Rechte zuruecksetzen, dann
--- nur CONNECT (kein CREATE = keine Schemas, kein TEMP).
-REVOKE ALL ON DATABASE :"appdb" FROM lumen_app;
-GRANT CONNECT ON DATABASE :"appdb" TO lumen_app;
+-- lumen_app war bis 2026-11 DB-Owner: explizite Rechte bis auf CONNECT
+-- zuruecksetzen (kein CREATE = keine Schemas, kein TEMP).
+REVOKE CREATE, TEMPORARY ON DATABASE :"appdb" FROM lumen_app;
 SQL
 
   # 2) Objekt-Ownership je DB. Ziel-Rolle per Session-GUC in den DO-Block
@@ -153,7 +157,10 @@ SQL
 
   # 3) Laufzeit-Rolle lumen_app in der App-DB: nur DML. REVOKE ALL vorweg
   #    raeumt Alt-Rechte (TRUNCATE/REFERENCES/TRIGGER, CREATE im Schema) ab.
-  "${psql[@]}" --dbname "$appdb" <<'SQL' || return 1
+  #    In EINER Transaktion: die laufende API (deploy.sh ruft das Script bei
+  #    laufendem Stack) sieht nur den Stand davor oder danach, nie die Luecke
+  #    zwischen REVOKE und GRANT ("permission denied for table ...").
+  "${psql[@]}" --single-transaction --dbname "$appdb" <<'SQL' || return 1
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 REVOKE ALL ON SCHEMA public FROM lumen_app;
 GRANT USAGE ON SCHEMA public TO lumen_app;
