@@ -6,7 +6,7 @@
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 FAILED=()
-TESTS=(test-env.sh test-ops.sh test-janitor.sh test-backup.sh test-db-roles.sh test-kc-realm.sh)
+TESTS=(test-env.sh test-ops.sh test-caddy-swap.sh test-runbook.sh test-janitor.sh test-backup.sh test-db-roles.sh test-kc-realm.sh)
 [ "${LUMEN_OPS_SMOKE:-0}" = 1 ] && TESTS+=(smoke-prod-compose.sh)
 for t in "${TESTS[@]}"; do
   echo "=== $t"

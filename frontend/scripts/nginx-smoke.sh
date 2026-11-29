@@ -13,6 +13,8 @@
 #   - ... und auch nicht im Error-Log (/lumen-images: error_log crit,
 #     statisch in der Konfig und zur Laufzeit per 403/413 geprueft)
 #   - S3-Pfad nur GET/POST
+#   - prerenderte HTML-Seiten (/marketplace, /datenschutz) mit no-cache,
+#     /assets/ weiter immutable (nach Deploy kein Verweis auf alte Hashes)
 # Braucht Docker. Aufruf aus beliebigem Verzeichnis:
 #   frontend/scripts/nginx-smoke.sh
 set -euo pipefail
@@ -33,6 +35,10 @@ trap cleanup EXIT
 
 mkdir -p "$work/html"
 echo "SPA-INDEX" > "$work/html/index.html"
+echo "<html>MARKETPLACE</html>" > "$work/html/marketplace.html"
+echo "<html>DATENSCHUTZ</html>" > "$work/html/datenschutz.html"
+mkdir -p "$work/html/assets"
+echo "console.log(1)" > "$work/html/assets/index-abc123.js"
 cat > "$work/stub.conf" <<'EOF'
 server {
     listen 4100;
@@ -108,6 +114,21 @@ check "PUT /lumen-images -> 403 (code: $code)" eq "$code" "403"
 
 loc="$(curl -s -o /dev/null -w '%header{location}' "$base/api")"
 check "/api -> relativer Redirect auf /api/ (Location: $loc)" eq "$loc" "/api/"
+
+# Alle Cache-Control-Header (expires + add_header ergeben zwei), kommagetrennt.
+cc() { curl -s -o /dev/null -D - "$base$1" | tr -d '\r' | sed -n 's/^[Cc]ache-[Cc]ontrol: //p' | paste -sd ',' -; }
+body="$(curl -s "$base/marketplace")"
+check "/marketplace -> prerenderte Seite (body: $body)" eq "$body" "<html>MARKETPLACE</html>"
+for page in /marketplace /datenschutz; do
+  c="$(cc "$page")"
+  check "$page: Cache-Control no-cache (Cache-Control: $c)" has "$c" "no-cache"
+done
+c="$(cc /assets/index-abc123.js)"
+check "/assets/: Cache-Control immutable (Cache-Control: $c)" has "$c" "immutable"
+c="$(cc /assets/index-abc123.js)"
+check "/assets/: kein no-cache (Cache-Control: $c)" lacks "$c" "no-cache"
+c="$(cc /)"
+check "/ (index.html): no-cache (Cache-Control: $c)" has "$c" "no-cache"
 
 server="$(curl -s -o /dev/null -w '%header{server}' "$base/")"
 check "Server-Header ohne Version (Server: $server)" eq "$server" "nginx"

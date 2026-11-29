@@ -25,7 +25,8 @@
 set -uo pipefail
 
 EX_SKIPPED=75
-REPO_DIR="${REPO_DIR:-/opt/lumen}"
+# Ohne REPO_DIR (Cron) das eigene Checkout, nicht fest /opt/lumen.
+REPO_DIR="${REPO_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 cd "$REPO_DIR" || { echo "FEHLER: $REPO_DIR fehlt"; exit 1; }
 # shellcheck source=lib/env.sh
 . deployment/lib/env.sh
