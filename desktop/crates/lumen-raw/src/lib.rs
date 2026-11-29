@@ -1,19 +1,52 @@
 //! RAW-Decode fuer Lumen Desktop ueber LibRaw.
 //!
-//! Stufen: eingebettete JPEG-Vorschau, `half_size`-Decode, voller Decode.
+//! Decode als `half_size` oder voll. `open_staged` liefert von einem
+//! Worker-Thread nacheinander die eingebettete JPEG-Vorschau, den Proxy
+//! (aus dem vollen Decode, Entscheidung F3) und das volle Bild.
 //! Decode-Einstellungen entsprechen `RAW_DECODE_SETTINGS` im Web-Editor.
+//! Eingang ist die `DecoderRegistry` (LibRaw fuer RAW, `image` fuer
+//! JPEG/PNG/TIFF), Antworten prueft der Host (`check_answer`).
 
+mod compression;
 mod decode;
+mod decoder;
 mod downscale;
 mod error;
 mod handle;
+mod image_decoder;
+mod libraw_decoder;
+mod meta;
+mod probe;
+mod proxy;
+mod source;
+mod staged;
 pub mod testutil;
+mod threads;
 mod thumb;
+mod tiff;
 
+#[doc(hidden)]
+pub use compression::__nikon_compression_fundstelle;
+pub use compression::{RawCompression, nikon_compression};
 pub use decode::{decode, decode_bytes};
+pub use decoder::{
+    Claim, Decoder, DecoderRegistry, ImageSink, MAX_EDGE, MAX_IMAGE_PIXELS, MAX_META_BYTES,
+    PixelFormat, TaskCx, VecSink, check_answer, decode_preview_rgba8,
+};
 pub use downscale::box_downscale;
-pub use error::RawError;
-pub use thumb::embedded_preview;
+pub use error::{HE_UNSUPPORTED_MESSAGE, RawError};
+pub use image_decoder::ImageDecoder;
+pub use libraw_decoder::LibRawDecoder;
+pub use meta::RawMeta;
+pub use probe::{RawFormat, SourceFormat, detect_format, refine_format};
+pub use proxy::{PROXY_MAX_LONG_EDGE, proxy_long_edge};
+pub use source::RawSource;
+pub use staged::{OpenOptions, StageEvent, StagedOpen, open_staged};
+#[doc(hidden)]
+pub use threads::__with_thread_cap;
+pub use threads::decode_threads;
+pub use thumb::{embedded_preview, embedded_preview_path};
+pub use tiff::{JpegPreview, is_dng, jpeg_previews, largest_jpeg_preview, pick_preview};
 
 /// 16-bit-RGB-Bild, `width * height * 3` Werte (RGB verschachtelt, kein Alpha).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,16 +54,6 @@ pub struct Rgb16Image {
     pub width: u32,
     pub height: u32,
     pub data: Vec<u16>,
-}
-
-/// Metadaten aus dem RAW.
-#[derive(Debug, Clone, PartialEq)]
-pub struct RawMeta {
-    pub make: String,
-    pub model: String,
-    pub focal_len: Option<f32>,
-    /// `true`, wenn LibRaw das Bild gemaess EXIF-Orientierung gedreht/gespiegelt hat.
-    pub orientation_applied: bool,
 }
 
 /// Decode-Stufe.
@@ -42,10 +65,13 @@ pub enum DecodeMode {
     Full,
 }
 
-/// Eingebettete JPEG-Vorschau aus dem RAW.
+/// Eingebettete JPEG-Vorschau aus dem RAW. Masse aus dem SOF des JPEG (wie
+/// gespeichert, vor der Drehung), `orientation` = EXIF-Orientierung 1..8 des
+/// RAW, die `decode_preview_rgba8` anwendet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmbeddedPreview {
     pub width: u32,
     pub height: u32,
+    pub orientation: u8,
     pub jpeg: Vec<u8>,
 }

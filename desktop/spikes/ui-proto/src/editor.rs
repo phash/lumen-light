@@ -7,7 +7,8 @@ use eframe::egui::{
     Vec2, pos2, vec2,
 };
 use eframe::egui_wgpu;
-use lumen_gpu::{Developer, Gpu, SourceTexture, ToneParams};
+use lumen_core::adjustments::Adjustments;
+use lumen_gpu::{DevelopParams, Developer, Gpu, GpuTimer, SourceTexture};
 
 use crate::Decoded;
 
@@ -75,6 +76,8 @@ enum Handle {
 pub struct Editor {
     pub values: [f32; 10],
     pub developer: Developer,
+    /// GPU-Zeit des Develop-Passes; `None` ohne `TIMESTAMP_QUERY`.
+    pub timer: Option<GpuTimer>,
     src: Option<SourceTexture>,
     target: Option<DevTarget>,
     dirty: bool,
@@ -100,6 +103,7 @@ impl Editor {
         Editor {
             values: [0.0; 10],
             developer: Developer::new(gpu, wgpu::TextureFormat::Rgba8Unorm),
+            timer: GpuTimer::new(gpu),
             src: None,
             target: None,
             dirty: false,
@@ -141,10 +145,10 @@ impl Editor {
         }
     }
 
-    pub fn tone(&self) -> ToneParams {
-        let v = &self.values;
-        ToneParams {
-            process_version: 2,
+    /// Die 10 Regler als Adjustments (PV2 wie `defaultAdjustments()`).
+    pub fn tone(&self) -> DevelopParams {
+        let v = self.values.map(f64::from);
+        DevelopParams::from_adjustments(&Adjustments {
             exposure: v[0],
             contrast: v[1],
             highlights: v[2],
@@ -153,7 +157,10 @@ impl Editor {
             blacks: v[5],
             temperature: v[6],
             tint: v[7],
-        }
+            vibrance: v[8],
+            saturation: v[9],
+            ..Adjustments::new_image()
+        })
     }
 
     /// Rendert neu, falls ein Regler sich geaendert hat.
@@ -162,11 +169,33 @@ impl Editor {
             return;
         }
         if let (Some(src), Some(t)) = (&self.src, &self.target) {
-            self.developer.render(gpu, src, &self.tone(), &t.view, t.size);
-            self.last_submit = Some(Instant::now());
-            self.renders += 1;
+            let tone = self.tone();
+            let size = [t.size.0, t.size.1];
+            let res = match self.timer.as_mut() {
+                Some(timer) => self.developer.render_timed(gpu, src, &tone, &t.view, size, timer),
+                None => self.developer.render(gpu, src, &tone, &t.view, size),
+            };
+            match res {
+                Ok(()) => {
+                    self.last_submit = Some(Instant::now());
+                    self.renders += 1;
+                }
+                Err(e) => self.status = format!("GPU-Fehler: {e}"),
+            }
             self.dirty = false;
         }
+    }
+
+    /// Holt fertige Zeitstempel ab (nach `device.poll(Poll)`, einmal pro Frame).
+    pub fn poll_timer(&mut self) {
+        if let Some(t) = self.timer.as_mut() {
+            t.poll_results();
+        }
+    }
+
+    /// `core_p95` in ms fuer Statuszeile und Bench-JSON.
+    pub fn core_p95(&self) -> Option<f64> {
+        self.timer.as_ref().and_then(GpuTimer::core_p95)
     }
 
     pub fn mark_dirty(&mut self) {

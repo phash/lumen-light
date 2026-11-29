@@ -36,6 +36,10 @@ fn nativer_decode_trifft_libraw_wasm_quelle() {
 
     for sample in manifest["samples"].as_array().expect("samples") {
         let name = sample["filename"].as_str().expect("filename");
+        if sample["decodable"].as_bool() == Some(false) {
+            eprintln!("SKIP {name}: decodable=false");
+            continue;
+        }
         let stem = name.rsplit_once('.').map_or(name, |(s, _)| s);
         let dir = goldens.join(stem);
         let source = dir.join("source.rgb16");

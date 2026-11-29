@@ -1,9 +1,18 @@
 //! GPU-Geraet und Quelltextur.
 
+use std::sync::{Arc, Mutex, PoisonError};
+
 use lumen_raw::Rgb16Image;
 
 use crate::error::GpuError;
 use crate::half::{HALF_ONE, unorm16_half_lut};
+
+/// Features fuer `GpuTimer`, angefordert, soweit der Adapter sie hat.
+/// `TIMESTAMP_QUERY` reicht fuer Zeitstempel am Pass-Anfang und -Ende;
+/// `TIMESTAMP_QUERY_INSIDE_ENCODERS` erlaubt spaeter Stempel zwischen Passes.
+/// Wer ein eigenes Geraet anlegt (eframe), fordert dieselben an.
+pub const TIMER_FEATURES: wgpu::Features =
+    wgpu::Features::TIMESTAMP_QUERY.union(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
 
 /// Geraet, Queue und die Eckdaten des gewaehlten Adapters.
 pub struct Gpu {
@@ -11,6 +20,8 @@ pub struct Gpu {
     pub queue: wgpu::Queue,
     pub adapter_info: wgpu::AdapterInfo,
     pub limits: wgpu::Limits,
+    /// Grund des Geraeteverlusts, gesetzt vom Device-lost-Callback.
+    lost: Arc<Mutex<Option<String>>>,
 }
 
 impl Gpu {
@@ -38,6 +49,7 @@ impl Gpu {
         .map_err(|_| GpuError::NoAdapter)?;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("lumen-gpu"),
+            required_features: adapter.features() & TIMER_FEATURES,
             required_limits: adapter.limits(),
             ..Default::default()
         }))
@@ -46,13 +58,49 @@ impl Gpu {
     }
 
     /// Aus einem bestehenden Geraet (z. B. von egui-wgpu).
+    ///
+    /// Setzt den Device-lost-Callback des Geraets (ein vorher gesetzter wird
+    /// ersetzt, wgpu kennt nur einen).
     pub fn from_parts(device: wgpu::Device, queue: wgpu::Queue, adapter: &wgpu::Adapter) -> Gpu {
         let limits = device.limits();
+        let lost = Arc::new(Mutex::new(None));
+        let slot = Arc::clone(&lost);
+        device.set_device_lost_callback(move |reason, message| {
+            let grund = if message.is_empty() {
+                format!("{reason:?}")
+            } else {
+                format!("{reason:?}: {message}")
+            };
+            *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(grund);
+        });
         Gpu {
             device,
             queue,
             adapter_info: adapter.get_info(),
             limits,
+            lost,
+        }
+    }
+
+    /// Ob wgpu den Verlust des Geraets gemeldet hat. Der Callback kommt
+    /// erst bei einem `poll`/`submit` nach dem Verlust an.
+    pub fn is_lost(&self) -> bool {
+        self.lost_reason().is_some()
+    }
+
+    /// Grund des Geraeteverlusts (`Unknown: <Treibertext>`, `Destroyed`).
+    pub fn lost_reason(&self) -> Option<String> {
+        self.lost
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// `Err(DeviceLost)`, falls das Geraet verloren ist.
+    pub(crate) fn check_lost(&self) -> Result<(), GpuError> {
+        match self.lost_reason() {
+            Some(grund) => Err(GpuError::DeviceLost(grund)),
+            None => Ok(()),
         }
     }
 }
@@ -67,7 +115,14 @@ pub struct SourceTexture {
 
 impl SourceTexture {
     /// Rechnet unorm16 auf der CPU in Half um und laedt die Textur hoch.
+    ///
+    /// Reihenfolge der Pruefungen: Geraet verloren, leeres Bild, Texturlimit,
+    /// Datenlaenge.
     pub fn upload(gpu: &Gpu, img: &Rgb16Image) -> Result<SourceTexture, GpuError> {
+        gpu.check_lost()?;
+        if img.width == 0 || img.height == 0 {
+            return Err(GpuError::EmptyImage);
+        }
         let max = gpu.limits.max_texture_dimension_2d;
         if img.width > max || img.height > max {
             return Err(GpuError::TextureTooLarge {
@@ -76,13 +131,15 @@ impl SourceTexture {
                 max,
             });
         }
-        assert!(img.width > 0 && img.height > 0, "Rgb16Image: leeres Bild");
         let (w, h) = (img.width as usize, img.height as usize);
-        assert_eq!(
-            img.data.len(),
-            w * h * 3,
-            "Rgb16Image: Datenlaenge passt nicht"
-        );
+        // Beide Kanten liegen hier unter dem Texturlimit, das Produkt passt.
+        let expected = w * h * 3;
+        if img.data.len() != expected {
+            return Err(GpuError::BadLength {
+                expected,
+                got: img.data.len(),
+            });
+        }
         let lut = unorm16_half_lut();
         let mut rgba = Vec::with_capacity(w * h * 4);
         for px in img.data.as_chunks::<3>().0 {

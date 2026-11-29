@@ -1,12 +1,18 @@
 //! Korpus: alle Fixtures aus `tests-fixtures/manifest.json` dekodieren.
 
-use lumen_raw::{DecodeMode, decode, embedded_preview, testutil};
+use lumen_raw::{DecodeMode, decode, embedded_preview_path, testutil};
 
 fn manifest_samples() -> Vec<serde_json::Value> {
     let path = testutil::repo_path("tests-fixtures/manifest.json");
     let text = std::fs::read_to_string(path).expect("manifest.json lesbar");
     let json: serde_json::Value = serde_json::from_str(&text).expect("manifest.json gueltig");
     json["samples"].as_array().expect("samples-Array").clone()
+}
+
+/// `decodable: false` im Manifest (Nikon HE/HE★): LibRaw kann die Datei nicht
+/// dekodieren, der HE-Pfad hat eigene Tests (`tests/compression.rs`).
+fn decodable(sample: &serde_json::Value) -> bool {
+    sample["decodable"].as_bool().unwrap_or(true)
 }
 
 fn field<'a>(sample: &'a serde_json::Value, key: &str) -> &'a str {
@@ -20,6 +26,10 @@ fn jedes_fixture_dekodiert_mit_hersteller_und_modell() {
     let mut checked = 0;
     for sample in manifest_samples() {
         let name = field(&sample, "filename");
+        if !decodable(&sample) {
+            eprintln!("SKIP {name}: decodable=false");
+            continue;
+        }
         let Some(path) = testutil::fixture(name) else {
             continue;
         };
@@ -102,7 +112,7 @@ fn eingebettete_vorschau_ist_jpeg() {
             continue;
         };
         checked += 1;
-        let preview = embedded_preview(&path)
+        let preview = embedded_preview_path(&path)
             .unwrap_or_else(|e| panic!("{name}: {e}"))
             .unwrap_or_else(|| panic!("{name}: keine JPEG-Vorschau"));
         assert!(

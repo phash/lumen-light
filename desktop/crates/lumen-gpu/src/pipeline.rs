@@ -1,14 +1,19 @@
 //! Render-Pipeline fuer `develop.wgsl`.
 
+use std::sync::mpsc;
+
+use lumen_core::adjustments::Adjustments;
 use wgpu::util::DeviceExt;
 
 use crate::device::{Gpu, SourceTexture};
-use crate::params::{ToneParams, Uniforms};
+use crate::error::GpuError;
+use crate::params::{DevelopParams, Uniforms};
+use crate::shader::develop_wgsl;
+use crate::timer::GpuTimer;
 
-const SHADER: &str = include_str!("shaders/develop.wgsl");
 const READBACK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
-/// Entwickelt eine Quelltextur mit den Ton-Reglern in ein Ziel.
+/// Entwickelt eine Quelltextur mit `DevelopParams` in ein Ziel.
 ///
 /// Der Shader schreibt sRGB-kodierte Werte (wie WebGL in den RGBA8-
 /// Drawingbuffer). Ziel-Formate mit `*Srgb` wuerden ein zweites Mal kodieren.
@@ -23,10 +28,22 @@ pub struct Developer {
 
 impl Developer {
     pub fn new(gpu: &Gpu, out_format: wgpu::TextureFormat) -> Developer {
+        Self::build(gpu, out_format, &[])
+    }
+
+    /// Nur fuer Tests: Pipeline mit gesetzten WGSL-`override`-Konstanten
+    /// (z. B. `("HSL_STAGE", 0.0)` schaltet Stufe 7/7b ab). Ausgabeformat
+    /// `Rgba8Unorm`. Produktionscode setzt nie eine Override-Konstante.
+    #[doc(hidden)]
+    pub fn __with_overrides(gpu: &Gpu, constants: &[(&str, f64)]) -> Developer {
+        Self::build(gpu, READBACK_FORMAT, constants)
+    }
+
+    fn build(gpu: &Gpu, out_format: wgpu::TextureFormat, constants: &[(&str, f64)]) -> Developer {
         let device = &gpu.device;
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("develop.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+            source: wgpu::ShaderSource::Wgsl(develop_wgsl().into()),
         });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("develop-bgl"),
@@ -82,7 +99,10 @@ impl Developer {
                 fragment: Some(wgpu::FragmentState {
                     module: &module,
                     entry_point: Some("fs_main"),
-                    compilation_options: Default::default(),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants,
+                        ..Default::default()
+                    },
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
                         blend: None,
@@ -108,7 +128,10 @@ impl Developer {
         });
         let uniforms = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("develop-uniforms"),
-            contents: bytemuck::bytes_of(&Uniforms::new(&ToneParams::default(), (1, 1))),
+            contents: bytemuck::bytes_of(&Uniforms::new(
+                &DevelopParams::from_adjustments(&Adjustments::new_image()),
+                [1, 1],
+            )),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         Developer {
@@ -121,25 +144,89 @@ impl Developer {
     }
 
     /// Rendert in `target` (Format = `out_format` aus `new`), Groesse `size`.
+    ///
+    /// Wartet nicht auf die GPU. Ein Verlust des Geraets waehrend dieses
+    /// Aufrufs faellt erst beim naechsten `render*`/`upload` auf.
     pub fn render(
         &self,
         gpu: &Gpu,
         src: &SourceTexture,
-        p: &ToneParams,
+        p: &DevelopParams,
         target: &wgpu::TextureView,
-        size: (u32, u32),
-    ) {
+        size: [u32; 2],
+    ) -> Result<(), GpuError> {
+        gpu.check_lost()?;
         let mut encoder = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("develop"),
             });
-        self.encode(gpu, &self.pipeline, &mut encoder, src, p, target, size);
+        self.encode(
+            gpu,
+            &self.pipeline,
+            &mut encoder,
+            src,
+            p,
+            target,
+            size,
+            None,
+        );
         gpu.queue.submit([encoder.finish()]);
+        Ok(())
+    }
+
+    /// Wie `render`, misst aber Anfang und Ende des Develop-Passes mit
+    /// Zeitstempeln im naechsten freien Platz von `timer`. Sind alle Plaetze
+    /// unterwegs, wird ungemessen gerendert; es wird nie gewartet. Das
+    /// Ergebnis holt `GpuTimer::poll_results` nach einem `device.poll` ab.
+    pub fn render_timed(
+        &self,
+        gpu: &Gpu,
+        src: &SourceTexture,
+        p: &DevelopParams,
+        target: &wgpu::TextureView,
+        size: [u32; 2],
+        timer: &mut GpuTimer,
+    ) -> Result<(), GpuError> {
+        gpu.check_lost()?;
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("develop-timed"),
+            });
+        let platz = timer.freier_platz();
+        let writes = platz.map(|i| timer.timestamp_writes(i));
+        self.encode(
+            gpu,
+            &self.pipeline,
+            &mut encoder,
+            src,
+            p,
+            target,
+            size,
+            writes,
+        );
+        if let Some(i) = platz {
+            timer.resolve(i, &mut encoder);
+        }
+        gpu.queue.submit([encoder.finish()]);
+        if let Some(i) = platz {
+            timer.submitted(i);
+        }
+        Ok(())
     }
 
     /// Rendert in Quellgroesse und liest RGBA8 zurueck (Zeilen von oben).
-    pub fn render_to_rgba8(&self, gpu: &Gpu, src: &SourceTexture, p: &ToneParams) -> Vec<u8> {
+    ///
+    /// Fehler beim Abbilden oder Warten werden `Readback`, ausser das Geraet
+    /// ist inzwischen verloren (`DeviceLost`).
+    pub fn render_to_rgba8(
+        &self,
+        gpu: &Gpu,
+        src: &SourceTexture,
+        p: &DevelopParams,
+    ) -> Result<Vec<u8>, GpuError> {
+        gpu.check_lost()?;
         let (w, h) = (src.width, src.height);
         let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("develop-readback-target"),
@@ -152,7 +239,10 @@ impl Developer {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: READBACK_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            // TEXTURE_BINDING: das Histogramm darf jede Ausgabe lesen.
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
         let view = target.create_view(&wgpu::TextureViewDescriptor::default());
@@ -171,7 +261,7 @@ impl Developer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("develop-readback"),
             });
-        self.encode(gpu, pipeline, &mut encoder, src, p, &view, (w, h));
+        self.encode(gpu, pipeline, &mut encoder, src, p, &view, [w, h], None);
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &target,
@@ -195,15 +285,24 @@ impl Developer {
         );
         gpu.queue.submit([encoder.finish()]);
         let slice = buffer.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |r| {
-            r.expect("Readback-Puffer nicht abbildbar");
+        let (tx, rx) = mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            // Der Empfaenger lebt bis nach dem Poll; ein Fehler hier waere egal.
+            let _ = tx.send(r);
         });
+        // Bevorzugt DeviceLost, wenn der Callback den Verlust inzwischen meldet.
+        let fehler = |text: String| gpu.check_lost().err().unwrap_or(GpuError::Readback(text));
         gpu.device
             .poll(wgpu::PollType::wait_indefinitely())
-            .expect("GPU-Poll fehlgeschlagen");
+            .map_err(|e| fehler(format!("Warten auf die GPU: {e}")))?;
+        match rx.try_recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(fehler(format!("Puffer nicht abbildbar: {e}"))),
+            Err(_) => return Err(fehler("Puffer wurde nicht abgebildet".into())),
+        }
         let mapped = slice
             .get_mapped_range()
-            .expect("Readback-Puffer nicht lesbar");
+            .map_err(|e| fehler(format!("Puffer nicht lesbar: {e}")))?;
         let mut out = Vec::with_capacity((row * h) as usize);
         for y in 0..h as usize {
             let start = y * padded as usize;
@@ -211,7 +310,7 @@ impl Developer {
         }
         drop(mapped);
         buffer.unmap();
-        out
+        Ok(out)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -221,9 +320,10 @@ impl Developer {
         pipeline: &wgpu::RenderPipeline,
         encoder: &mut wgpu::CommandEncoder,
         src: &SourceTexture,
-        p: &ToneParams,
+        p: &DevelopParams,
         target: &wgpu::TextureView,
-        size: (u32, u32),
+        size: [u32; 2],
+        timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) {
         gpu.queue.write_buffer(
             &self.uniforms,
@@ -260,7 +360,7 @@ impl Developer {
                 },
             })],
             depth_stencil_attachment: None,
-            timestamp_writes: None,
+            timestamp_writes,
             occlusion_query_set: None,
             multiview_mask: None,
         });

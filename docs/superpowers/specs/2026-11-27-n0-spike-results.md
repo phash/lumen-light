@@ -106,7 +106,7 @@ rot nennen, obwohl kein Pixel um mehr als eine 8-bit-Stufe abweicht.
 
 ## S3 · LibRaw nativ
 
-LibRaw 0.22.3 (Submodule, CDDL), statisch per `cc`, ohne zlib/libjpeg/LCMS.
+LibRaw 0.22.3 (Submodule, LGPL-2.1), statisch per `cc`, ohne zlib/libjpeg/LCMS.
 Einstellungen wie `RAW_DECODE_SETTINGS`. libraw-wasm im Web ist 0.22.1.
 
 **Parität zu libraw-wasm** (`box_downscale(decode(Full), 512)` gegen `source.rgb16` der Goldens):
@@ -243,9 +243,9 @@ Luft bis 8 ms.
 3. **Z6III-Dateien**: Bestätigen, dass `_DSC8548/8549` verlustfrei sind, und
    je ein HE- und HE★-NEF liefern. Bis dahin ist S3 für HE/HE★ offen.
 4. **Fuji/X-Trans** als bekannte Einschränkung (8,7 s voll) akzeptieren?
-5. **CI (Ruling R5)**: `ci.sh` liegt im Repo-Root. Branch pushen und
+5. **CI (Ruling R5)** — erledigt: PR #66, tb-ci gruen: `ci.sh` liegt im Repo-Root. Branch pushen und
    `tb-ci add phash/lumen-light` erst nach Manuels Freigabe.
-6. **Lizenz LibRaw (bis N10 entscheiden)**: CDDL-1.0 oder LGPL-2.1 für das statisch
+6. **Lizenz LibRaw — entschieden 2026-11-27: LGPL-2.1.** Urspruengliche Frage: CDDL-1.0 oder LGPL-2.1 für das statisch
    gelinkte LibRaw in einem AGPL-3.0-Binary? Laut FSF ist die CDDL GPL-inkompatibel;
    `libraw-sys` deklariert deshalb `LGPL-2.1-only OR CDDL-1.0`, der Rest des Workspace
    `AGPL-3.0-or-later`.
@@ -325,3 +325,61 @@ Thread-Konkurrenz mit Thumbnail-Workern.
 `LUMEN_DE_MODE=mean` (Default, Mittel pro Bild+Set), `pixel` (jedes Pixel), `off` (nur
 ausgeben); `LUMEN_DE_MAX` setzt die Grenze (Default 1,0). Stand: `mean` gruen,
 `pixel` rot (26 von 48 Sets, Einzelpixel bis 1,25, alle Mittel <= 0,08).
+
+### Nachtrag: OpenMP unter Windows
+
+clang-cl `/openmp`, gelinkt gegen die LLVM-`libomp.dll` (Apache-2.0, conda-forge
+`llvm-openmp` 23.1.6) statt Microsofts `libomp140.x86_64.dll` (nur Debug-Redist, nicht
+weitergebbar). `LUMEN_OPENMP=1 LUMEN_LIBOMP_DIR=<…/Library/lib> desktop/scripts/build-windows.sh`
+legt `libomp.dll` neben die exe. Win11-VM (testbox, DX12/WARP): alle 8 Testbinaries gruen,
+voller Decode D7100 5 414 -> 1 809 ms, A7M3 2 482 -> 1 893 ms (VM, nur relativ aussagekraeftig).
+
+### Nachtrag: Z6III HE/HE★
+
+raw.pixls.us hat CC0-Samples (IDs 7811 HE, 7815 HE★, 7819 lossless). LibRaw 0.22.3
+dekodiert HE/HE★ **nicht** (`Unsupported file format`), nur die eingebettete Vorschau.
+Lossless: half 416 ms, voll 810 ms (680M, OpenMP).
+Entscheidung Manuel 2026-11-28: Er fotografiert verlustfrei komprimiert (`NEFCompression=3`,
+Makernote-Tag 0x51) und bleibt dabei. HE/HE★ ist kein Ziel fuer v1; Kandidat fuer ein
+spaeteres Decoder-Plugin.
+
+## Nachtrag 2026-11-29: eframe 0.37: Features und Device lost
+
+Geprueft in den Quellen `egui-wgpu-0.37.0/src/setup.rs`, `src/lib.rs`, `src/winit.rs` und
+`eframe-0.37.0/src/native/wgpu_integration.rs` (N2, Task 12).
+
+- **Features/Limits anfordern:** `NativeOptions::wgpu_options` (`egui_wgpu::WgpuConfiguration`)
+  -> `wgpu_setup: WgpuSetup::CreateNew(WgpuSetupCreateNew)` -> Feld
+  `device_descriptor: Arc<dyn Fn(&wgpu::Adapter) -> wgpu::DeviceDescriptor<'static> + Send + Sync>`.
+  eframe ruft es in `RenderState::create` mit dem gewaehlten Adapter auf
+  (`adapter.request_device(&(*device_descriptor)(&adapter))`) und fuellt danach nur noch den
+  Display-Handle ein (`init_run_state`). Der egui-Default fordert **keine** Features und nur
+  `Limits::default()` mit `max_texture_dimension_2d = 8192` an (GL: WebGL2-Limits) — fuer den
+  vollen Decode (Z6III 6048×4032 passt, 45-MP-Sensoren mit 8256 px nicht) und fuer Zeitstempel
+  zu wenig. `spikes/ui-proto` setzt deshalb wie `Gpu::headless`
+  `required_features = adapter.features() & lumen_gpu::TIMER_FEATURES` und
+  `required_limits = adapter.limits()`. Ergebnis auf CachyTop (680M, radv): Geraet mit
+  `TIMESTAMP_QUERY`, max. Textur 16384, Surface `Rgba8Unorm`.
+- **Zeitstempel:** Der Develop-Pass laeuft in einem eigenen Encoder auf dem eframe-Geraet
+  (`Developer::render_timed`), nicht im egui-Render-Pass; egui selbst schreibt keine
+  Zeitstempel (`timestamp_writes: None` in `winit.rs`). `GpuTimer` braucht nur
+  `TIMESTAMP_QUERY` am Pass-Anfang/-Ende, `TIMESTAMP_QUERY_INSIDE_ENCODERS` wird mit angefordert,
+  aber nicht genutzt. Die App ruft pro Frame `device.poll(Poll)` + `GpuTimer::poll_results`
+  (ui-proto: Anfang von `ui()`, Statuszeile „GPU p95 … ms“, Bench-JSON `core_p95_ms`).
+  Headless gemessen (Test `zeitstempel_wenn_verfuegbar`, 2560×1706, alle N2-Stufen an):
+  680M 1,28 ms, UHD 630 7,5–7,8 ms, llvmpipe 33 ms. **Nicht gesehen:** Zeitstempel im
+  laufenden eframe-Fenster. Der Lauf am 2026-11-29 kam nicht ueber den ersten Frame
+  (`[diag] ui=1`), weil der Bildschirm aus und gesperrt war (DPMS off, KWin schickt keine
+  Frame-Callbacks, siehe CLAUDE.md egui-Gotchas). Nachholen, wenn Manuel am Rechner ist:
+  `ui-proto --bench <out.json> tests-fixtures/raw-samples/Nikon_Z6III_lossless.NEF`, im JSON
+  `timestamps: true` und `core_p95_ms` (nicht null) pruefen. **Stand: offen (F9), der
+  eframe-Zeitstempelpfad gilt bis dahin als nicht verifiziert.** Stand Task 14 (2026-11-29): nicht
+  nachgeholt, weiter mit N3 (erste echte eframe-App, N2-Ledger „Deferred minors“).
+- **Device lost:** egui-wgpu 0.37 setzt **keinen** Device-lost-Callback und baut weder Geraet
+  noch Renderer neu. `RenderState` entsteht einmal beim Start; der einzige
+  Wiederherstellungsweg betrifft die Surface (`on_surface_status`: `Outdated` -> Reconfigure,
+  `Lost` -> `RecreateSurface`, `Occluded` -> SkipFrame). Ein verlorenes Geraet bleibt verloren;
+  `lumen_gpu::Gpu::from_parts` haengt den einzigen Callback an (wgpu kennt nur einen, egui
+  belegt ihn nicht) und meldet `GpuError::DeviceLost`. Folge fuer N3: kein Wiederaufbau ohne
+  Neustart — Zustand sichern (Edit-State ist ohnehin gespeichert) und kontrolliert neu starten,
+  wie die Plugin-Spec es vorsieht.

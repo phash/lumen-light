@@ -18,6 +18,6 @@
     "noEmit": true,
     "types": ["vite/client", "vitest/globals", "@testing-library/jest-dom", "node"]
   },
-  "include": ["src", "tests", "golden"],
+  "include": ["src", "tests", "golden", "scripts"],
   "exclude": ["dist", "node_modules"]
 }

@@ -72,6 +72,35 @@
       "format": "nef",
       "expectedMake": "Nikon",
       "expectedModelContains": "S2"
+    },
+    {
+      "filename": "Nikon_Z6III_HE.NEF",
+      "url": "https://raw.pixls.us/getfile.php/7811/nice/Nikon_Z6III_HE.NEF",
+      "approxSizeMb": 13,
+      "sha256": "9ae7346adb3b16f011d1d3c11b4c7ae2ab0231c64111dff3fad8e28dd55353c8",
+      "format": "nef",
+      "expectedMake": "Nikon",
+      "expectedModelContains": "6_3",
+      "decodable": false
+    },
+    {
+      "filename": "Nikon_Z6III_HEstar.NEF",
+      "url": "https://raw.pixls.us/getfile.php/7815/nice/Nikon_Z6III_HEstar.NEF",
+      "approxSizeMb": 19,
+      "sha256": "10eea35531eb5427c171ab5158d064b79844a9fe039f8ca971b20c4f3be36cfd",
+      "format": "nef",
+      "expectedMake": "Nikon",
+      "expectedModelContains": "6_3",
+      "decodable": false
+    },
+    {
+      "filename": "Nikon_Z6III_lossless.NEF",
+      "url": "https://raw.pixls.us/getfile.php/7819/nice/Nikon_Z6III_lossless.NEF",
+      "approxSizeMb": 33,
+      "sha256": "17180e80555c149c5954a8a2f09459ede593b49731f1941f7094be105f3520e2",
+      "format": "nef",
+      "expectedMake": "Nikon",
+      "expectedModelContains": "6_3"
     }
   ]
 }

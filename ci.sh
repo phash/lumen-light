@@ -27,8 +27,19 @@ desktop_ci() {
         git -C "$ROOT" submodule update --init || return 1
     fi
     # Decode-Tests duerfen in CI nicht still SKIPpen: Korpus holen (idempotent), Pflicht setzen.
+    # Entscheidung F4: auf testbox liegt der Korpus auf /srv/tbdata, nie auf der Systemplatte
+    # (tb-ci-Checkouts verlieren raw-samples bei jedem `git clean -x`; das Skript legt den Symlink an).
+    bash "$ROOT/scripts/tests/test-fetch-test-images.sh" || return 1
+    if [ "$(hostname)" = testbox ] && [ -z "${LUMEN_CORPUS_DIR:-}" ]; then
+        export LUMEN_CORPUS_DIR=/srv/tbdata/archive/work/lumen-raw-samples
+    fi
     bash "$ROOT/scripts/fetch-test-images.sh" || return 1
-    LUMEN_REQUIRE_FIXTURES=1 make -C "$ROOT/desktop" ci
+    LUMEN_REQUIRE_FIXTURES=1 make -C "$ROOT/desktop" ci || return 1
+    # Leistungs-Gate (Ruling 12, Profil testbox = UHD 630); fehlt die Datei, ist das Gate rot.
+    if [ "$(hostname)" = testbox ]; then
+        (cd "$ROOT/desktop" && LUMEN_REQUIRE_FIXTURES=1 cargo run --release -p lumen-bench -- \
+            --gate testbox --runs 5 ../tests-fixtures/raw-samples/Nikon_Z6III_lossless.NEF) || return 1
+    fi
 }
 
 frontend_ci() {
@@ -36,6 +47,7 @@ frontend_ci() {
     pnpm install --frozen-lockfile &&
         pnpm lint &&
         pnpm exec tsc -b --noEmit &&
+        LUMEN_VECTORS_CHECK=1 pnpm vectors &&
         pnpm run test:coverage &&
         VITE_KEYCLOAK_AUTHORITY=http://placeholder \
             VITE_KEYCLOAK_CLIENT_ID=placeholder \

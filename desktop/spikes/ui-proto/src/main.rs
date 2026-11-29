@@ -99,8 +99,12 @@ impl App {
             .expect("eframe ohne wgpu-Renderer");
         let gpu = lumen_gpu::Gpu::from_parts(rs.device.clone(), rs.queue.clone(), &rs.adapter);
         eprintln!(
-            "Adapter: {} ({:?}), Surface-Format {:?}",
-            gpu.adapter_info.name, gpu.adapter_info.backend, rs.target_format
+            "Adapter: {} ({:?}), Surface-Format {:?}, Zeitstempel {}, max. Textur {}",
+            gpu.adapter_info.name,
+            gpu.adapter_info.backend,
+            rs.target_format,
+            rs.device.features().contains(wgpu::Features::TIMESTAMP_QUERY),
+            gpu.limits.max_texture_dimension_2d
         );
 
         // Decode im Hintergrund, damit das Fenster sofort steht.
@@ -188,6 +192,9 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.ui_calls += 1;
         let ctx = ui.ctx().clone();
+        // Zeitstempel des letzten Develop-Passes abholen (nie blockierend).
+        let _ = self.gpu.device.poll(wgpu::PollType::Poll);
+        self.editor.poll_timer();
         if let Some(rx) = &self.decoded
             && let Ok(msg) = rx.try_recv()
         {
@@ -222,7 +229,10 @@ impl eframe::App for App {
                         grid::TILE_COUNT,
                         self.grid.focus + 1
                     ),
-                    View::Editor => self.editor.status.clone(),
+                    View::Editor => match self.editor.core_p95() {
+                        Some(ms) => format!("{} · GPU p95 {ms:.2} ms", self.editor.status),
+                        None => self.editor.status.clone(),
+                    },
                     View::ColorCheck => "Farbprüfung gegen Golden (1:1)".into(),
                 });
             });
@@ -303,6 +313,17 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     options.wgpu_options.surface = surface;
+    // Wie `Gpu::headless`: Zeitstempel-Features, soweit der Adapter sie hat,
+    // und die vollen Adapter-Limits (egui-Default: WebGPU-Limits mit 8192er
+    // Texturen). eframe setzt danach nur noch den Display-Handle ein.
+    if let egui_wgpu::WgpuSetup::CreateNew(create_new) = &mut options.wgpu_options.wgpu_setup {
+        create_new.device_descriptor = std::sync::Arc::new(|adapter| wgpu::DeviceDescriptor {
+            label: Some("lumen-ui-proto"),
+            required_features: adapter.features() & lumen_gpu::TIMER_FEATURES,
+            required_limits: adapter.limits(),
+            ..Default::default()
+        });
+    }
     eframe::run_native(
         "lumen-ui-proto",
         options,

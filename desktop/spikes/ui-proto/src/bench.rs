@@ -20,7 +20,8 @@ use std::time::Instant;
 
 use eframe::egui::{self, Color32, Pos2, Rect, pos2, vec2};
 use eframe::egui_wgpu;
-use lumen_gpu::{Gpu, SourceTexture, ToneParams};
+use lumen_core::adjustments::Adjustments;
+use lumen_gpu::{DevelopParams, Gpu, SourceTexture};
 use serde_json::{Value, json};
 
 use crate::editor::{DevTarget, Editor, slider_rows};
@@ -384,11 +385,16 @@ impl Bench {
                 .as_array()
                 .and_then(|a| a.iter().find(|s| s["id"] == "neutral-pv2"))
                 .ok_or("neutral-pv2 fehlt")?;
-            let params = ToneParams::from_adjustments_json(&set["adjustments"]);
+            let adj: Adjustments =
+                serde_json::from_value(set["adjustments"].clone()).map_err(|e| e.to_string())?;
+            let params = DevelopParams::from_adjustments(&adj);
             let src = SourceTexture::upload(gpu, &img).map_err(|e| e.to_string())?;
             // Nearest: jedes Bildschirm-Pixel trifft genau ein Texel.
             let t = DevTarget::new(gpu, rs, (w, h), wgpu::FilterMode::Nearest);
-            editor.developer.render(gpu, &src, &params, &t.view, (w, h));
+            editor
+                .developer
+                .render(gpu, &src, &params, &t.view, [w, h])
+                .map_err(|e| e.to_string())?;
             self.golden_target = Some(t);
             Ok(())
         })();
@@ -493,6 +499,8 @@ impl Bench {
             "decode": editor.decode_info.as_ref().map(|(d, s, size, cam)| json!({
                 "half_decode_ms": d, "downscale_2560_ms": s, "proxy_size": [size.0, size.1], "camera": cam
             })),
+            "core_p95_ms": editor.core_p95(),
+            "timestamps": editor.timer.is_some(),
             "slider_to_present_ms": summary(&self.lat_total),
             "slider_to_submit_ms": summary(&self.lat_submit),
             "slider_frames_without_change": self.slider_misses,

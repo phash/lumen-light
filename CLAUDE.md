@@ -133,34 +133,96 @@ gesetzt — pytest läuft sonst gegen 429er.
 
 Native App in `desktop/` (Cargo-Workspace, Rust 1.100.0 via `rust-toolchain.toml`, Versionen `=x.y.z`
 gepinnt). Crates: `libraw-sys` (LibRaw 0.22.3 statisch, LGPL-2.1 oder CDDL), `lumen-raw` (Decode in Stufen,
-`box_downscale`), `lumen-gpu` (wgpu 30, WGSL-Port aus `shaders.ts`), `tools/bench` (`lumen-bench`).
+`box_downscale`), `lumen-gpu` (wgpu 30, WGSL-Port aus `shaders.ts`), `lumen-core` (reine Editor- und
+Bibliothekslogik aus `frontend/src/{editor,library}`, kein I/O, kein GPU), `tools/bench` (`lumen-bench`).
 `spikes/ui-proto` = egui-Wegwerf-Prototyp, eigener Workspace, nicht in `make ci`.
 Decode-/Golden-Tests SKIPpen ohne `tests-fixtures/raw-samples`; `ci.sh` holt den Korpus
-(`scripts/fetch-test-images.sh`) und setzt `LUMEN_REQUIRE_FIXTURES=1` (dann Pflicht, `checked > 0`).
-**Gotcha:** Es gibt keinen Konstanten-Sync-Test WGSL <-> `tonemap.ts`; Drift faellt erst bei
-Golden-Neugenerierung auf.
+(`scripts/fetch-test-images.sh`) und setzt `LUMEN_REQUIRE_FIXTURES=1` (dann Pflicht; jeder Korpus-Test
+prueft die exakte Anzahl gepruefter Dateien, nicht nur `checked > 0`).
+Plan + Ledger N2: `docs/superpowers/plans/2026-11-29-n2-raw-gpu.md`, `...-n2-ledger.md`.
+Shader-Konstanten (TM_*, TEMP/TINT_GAIN, HSL_*, Masken-Limits, Linsen-Gains) kommen per Codegen aus `lumen-core`:
+`lumen_gpu::shader::develop_wgsl()` = generiertes Prelude + `develop.wgsl` (deklariert sie nicht selbst, allein kein
+gueltiges Modul). Test `lumen-gpu/tests/wgsl_codegen.rs`; PV1-Block als insta-Snapshot
+(`tests/snapshots/`, neu annehmen mit `INSTA_UPDATE=always`). lumen-core ist per Vektoren gegen TS geprueft.
 Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Ergebnis
 `docs/superpowers/specs/2026-11-27-n0-spike-results.md`.
 
 - **LibRaw ist Submodule**: nach Clone `git submodule update --init`, sonst bricht `build.rs` ab.
   bindgen braucht libclang samt Resource-Headern (Ubuntu: `libclang-common-21-dev`).
-- **CI**: `make -C desktop ci` (fmt --check, clippy -D warnings, test). Root-`ci.sh` = Desktop +
+- **OpenMP ist Standard** (N2, Ruling 10): keine Cargo-Features, `LUMEN_OPENMP` (unset/1 = an, 0 = aus,
+  sonst Build-Fehler) in `libraw-sys/build.rs`. Linux linkt System-`libgomp`. **Windows (MSVC) braucht
+  `LUMEN_LIBOMP_DIR`** = Ordner mit LLVM-`libomp.lib` (`libomp.dll` in `../bin`, wird mit ausgeliefert;
+  testbox: conda `llvm-openmp` unter `~/work/libomp-win/dl/x/Library/lib`), sonst bricht der Build ab
+  statt still `libomp140` zu linken. Thread-Deckel pro Decode: `TaskCx::max_threads`.
+- **`lumen-raw` (N2)**: `RawSource` (mmap nur fuer Kopf + eingebettete Vorschau, Decode auf einer Kopie
+  `read_all()`, kein SIGBUS bei gezogener SD-Karte, F7), Format per Magic Bytes + TIFF-Inhalt
+  (`refine_format`, Endung zaehlt nicht). `DecoderRegistry::with_builtin()` = LibRaw + `image`-Crate
+  (JPEG/PNG/TIFF, EXIF-Orientierung angewandt); jede Decoder-Antwort geht durch `check_answer`
+  (Masse, max. 16384², Orientierung). `open_staged(src, cfg)` liefert auf eigenem Worker-Thread
+  `StageEvent::Preview` (kleinste ausreichende eingebettete JPEG-Vorschau) → `Editable` (Proxy =
+  `box_downscale(voller Decode, proxy_long_edge(display, dpr))`, F3) → `Full` (gleiche Pixel), `cancel()`
+  bzw. Drop beendet ohne weitere Stufe. Nikon HE/HE★ = `UnsupportedCompression` mit festem deutschem
+  Text, eigener Makernote-Leser (`tiff.rs`). Metadaten: `RawMeta` (LibRaw) bzw. kamadak-exif;
+  `MetadataReader`-Trait erst N6 (F6).
+- **Korpus auf testbox = `/srv/tbdata/archive/work/lumen-raw-samples`** (F4, USB-Platte `nofail`):
+  `tests-fixtures/raw-samples` ist dort ein Symlink, `ci.sh` setzt auf testbox `LUMEN_CORPUS_DIR`, das
+  Fetch-Skript bricht ab, wenn `/srv/tbdata` nicht gemountet ist. **Jeder rsync nach testbox mit
+  `--exclude tests-fixtures/raw-samples`** (und `--exclude desktop/.win-test/share`), sonst ersetzt
+  `--delete` den Symlink durch die lokale Kopie.
+- **`lumen-core` (N1)**: ein Modul pro TS-Modul; der TS-Code ist das Orakel. `frontend/scripts/vectors/<modul>.ts`
+  ruft die echten TS-Funktionen auf und schreibt `desktop/crates/lumen-core/tests/fixtures/<modul>.json`
+  (`cd frontend && pnpm vectors`, vitest-Runner `vitest.vectors.config.ts`); `LUMEN_VECTORS_CHECK=1 pnpm vectors`
+  vergleicht nur und scheitert bei Drift (laeuft in `ci.sh`, Toleranz 1e-14 relativ wegen libm-ulp zwischen
+  Node-Builds; PNG-Beilagen pixelgenau). Je Modul ein Rust-Test `tests/<modul>.rs`, `NaN`/`Infinity`/`-0`
+  als Strings (`common::num`). TS-Logik aendern = Vektoren neu schreiben (auf testbox, sonst libm-Drift) +
+  Rust nachziehen. Fixture-Budget 2 MiB als Test (`tests/fixture_budget.rs`, aktuell fast voll: neue Vektoren
+  erst andere Fixtures verkleinern). JS-Zahlensemantik nur ueber `lumen_core::js` (`max`/`min`/`round`/
+  `to_fixed`/`fmt_number`), nie `f64::max`. `profile_yaml.rust-out.json` per `LUMEN_BLESS=1 cargo test -p
+  lumen-core --test profile_yaml`. Datenquellen per `include_str!` von ihrem heutigen Ort (Builder-Ruling 1):
+  `backend/schemas/edit-groups.json`, `backend/schemas/adjustments.schema.json` (Schema-Sync-Test),
+  `infra/lensfun/profiles.json` — sie wandern erst mit der Web-Abschaltung (N9) nach `schemas/`.
+  Kein Editor-Store und kein Lighttable-Reducer in N1 (kommen mit N3 bzw. N7). Plan + Rulings:
+  `docs/superpowers/plans/2026-11-28-n1-lumen-core.md`, Bestandsaufnahme `...-n1-core-inventory.md`.
+- **CI**: `make -C desktop ci` (fmt --check, clippy -D warnings, test, deny). Root-`ci.sh` = Desktop +
   Frontend + Backend-Gates (Pruefschritt fuer tb-ci). Nur auf testbox ueber tb-run:
   `ssh testbox "tb-run 'lumen:ci (cachytop)' -- bash -lc 'cd ~/work/lumen && ./ci.sh'"` (vorher rsync).
 - **Goldens** = Look-Referenz aus dem WebGL-Renderer: `frontend/golden/` + `cd frontend && pnpm golden`
   (Playwright/SwiftShader, deterministisch) schreibt `tests-fixtures/goldens/<fixture>/{source.rgb16,
   source.json,<set>.png}` + `sets.json`. Ruling R7: alle 23 Sets nur fuer Nikon_D7100 und
   Nikon_1_S2_portrait, sonst nur neutral-pv2/neutral-pv1/combo-pv2. Toleranz max 2/255.
-  Fehlende PNGs ueberspringt `lumen-gpu/tests/goldens.rs`.
+  `lumen-gpu/tests/goldens.rs` waehlt die Sets nach Stufen: `pending_stages(adjustments)` nicht leer
+  -> gezaehlter SKIP mit Meilenstein; die erwarteten IDs stehen zusaetzlich explizit in `UMSETZBAR_N2`
+  (neue Stufe = Liste von Hand erweitern). N2: 18 Sets = **54 Vergleiche** (`GEPRUEFT_N2`), 5 Sets
+  SKIP (Tonkurve N3, Schaerfe/Rauschen/lokaler Kontrast/Lichterrettung N5). Fehlende PNGs sind mit
+  `LUMEN_REQUIRE_FIXTURES=1` FAIL, sonst gezaehlter SKIP. Eingang ist nur `lumen_core::Adjustments`
+  (`DevelopParams`), kein JSON. ΔE-Modus `LUMEN_DE_MODE=mean|pixel|off` (Default mean = Gate, pixel nur
+  berichtet, F1). `proxy_parity.rs` prueft den `open_staged`-Proxy gegen die Goldens.
+- **Benchmark-Gate**: `lumen-bench --gate testbox|reference --runs 5 <Z6III.NEF>` (Exit 1 bei verfehltem
+  Ziel; testbox 300/2000/3000 ms + `core_p95` < 8 ms, reference 150/1000/1500/8). `ci.sh` ruft es auf
+  testbox nach `make -C desktop ci`. Stand N2: testbox rot auf `core_p95` 9,2 ms (F10), reference rot auf
+  bearbeitbar ~1,13 s (F8) — beides offen bei Manuel, Grenzen nicht lockern.
 - **`LUMEN_REPO_ROOT`** ueberschreibt die Repo-Wurzel fuer Fixtures/Goldens (Binaries ausserhalb des
-  Repos, z. B. auf CachyTop oder in der Windows-VM).
-- **Windows-Check**: rsync, dann auf testbox `desktop/scripts/build-windows.sh` (cargo-xwin, clang-cl),
-  dann `ssh testbox "tb-win run lumen ~/work/lumen/desktop/.win-test --until install-result.txt --timeout 30"`.
+  Repos, z. B. auf CachyTop oder in der Windows-VM). Gilt in allen drei Crates: `lumen_raw::testutil::
+  repo_path`, lumen-gpu `tests/common/golden.rs`, lumen-core `tests/common/mod.rs` (`repo_root()`,
+  `fixture_path()`). Laufzeit-Pfade nie direkt aus `env!("CARGO_MANIFEST_DIR")` bauen; `include_str!`
+  (eingebettet) ist davon nicht betroffen.
+- **Windows-Check**: rsync, dann auf testbox `LUMEN_LIBOMP_DIR=... desktop/scripts/build-windows.sh`
+  (cargo-xwin, clang-cl; baut Testbinaries von lumen-raw, lumen-gpu, lumen-core + `lumen-bench`, kopiert
+  ganzen Korpus laut Manifest, Goldens, lumen-core-Beilagen, insta-Snapshots nach `share/repo/`), dann
+  `ssh testbox "tb-win run lumen ~/work/lumen/desktop/.win-test --until install-result.txt --timeout 30"`.
+  `install.bat` setzt `LUMEN_REPO_ROOT`, `LUMEN_REQUIRE_FIXTURES=1`, `INSTA_WORKSPACE_ROOT=repo\desktop`,
+  `INSTA_UPDATE=no`; FAILED bei Binary mit 0 Tests, fehlendem Golden-Ordner, fehlender Bench-JSON.
   Reihenfolge wichtig: `rsync --delete` leert `.win-test/share/` (Inhalt entsteht nur auf testbox).
-  VM hat keine GPU -> DX12-WARP, nur Funktion.
+  VM hat keine GPU -> DX12-WARP, nur Funktion (`SKIP core_p95 (Software-Adapter)`).
 - **testbox-Voraussetzungen**: `libclang-common-21-dev`, `clang-21`/`lld-21`/`llvm-21`, `cargo-xwin`,
   Target `x86_64-pc-windows-msvc`, User in `render`/`video` (sonst faellt wgpu still auf lavapipe
   zurueck), pnpm in `~/.local/bin`.
+- **Plugin-Crates** (`lumen-plugin-manifest`, `lumen-plugin-api`, MIT OR Apache-2.0, ohne Host): Sync-Tests
+  lesen Codeblöcke direkt aus `docs/superpowers/specs/2026-11-28-plugin-system-design.md` (Beispiel-Manifest,
+  `SIGNATURES`, WIT). Spec-Beispiel ändern bricht Tests: Spec, Code und `wit/since_v0.1.0/lumen-plugin.wit`
+  zusammen ändern. Manifest-Schema `schemas/lumen-plugin.schema.json` per
+  `LUMEN_BLESS=1 cargo test -p lumen-plugin-manifest --test schema`. `make -C desktop deny` = cargo-deny
+  (Lizenzen inkl. `AdditionRef-Lumen-Plugin-Exception`), auf testbox installiert.
 - **Unter Windows sind bindgen-C-Enums `i32`** (Linux `u32`) -> bindgen-Typalias nutzen, nicht `u32`.
 - **egui-Gotchas**: KWin schickt bei Bildschirm aus/DPMS keine Frame-Callbacks -> eframe ruft `ui()`
   nicht mehr auf; Hintergrundarbeit nie an `ui()` haengen. Entwicklungs-Ausgabe als `Rgba8Unorm`
@@ -455,7 +517,7 @@ GitHub Actions sind abgeschaltet. E2E nicht in der Pipeline (Stack-Compose dauer
 
 ## Aktueller Stand
 
-- **Phase N (Desktop, Rust)**: N0-Spike fertig (S1 gruen mit offenem Handtest, S2/S4/S5 gruen, S3 gelb: voller Decode Z6III 1,76 s > 1,5 s), Go/No-Go liegt bei Manuel. Branch `feat/desktop-native`.
+- **Phase N (Desktop, Rust)**: N2 `lumen-raw` + `lumen-gpu` Umsetzung fertig 2026-11-29, Abnahme offen (Benchmark-Gate rot, `ci.sh` rot auf desktop; Goldens 54/54 gruen inkl. Windows-WARP; offen bei Manuel: F8 bearbeitbar > 1 s, F10 `core_p95` UHD 630 > 8 ms, F9 eframe-Zeitstempel -> N3). N1 `lumen-core` fertig (2026-11-29, Referenzvektoren gruen). N0-Spike fertig (S1 gruen mit offenem Handtest, S2/S4/S5 gruen, S3 gelb: voller Decode Z6III 1,76 s > 1,5 s), Go/No-Go liegt bei Manuel. Branch `feat/desktop-native`.
 - **Phase H**: H1 Prozessversion 2, H1b 16-bit-RAW/Half-Float-Textur und H2 Lighttable komplett (H2a Vorschaubilder, H2b Raster/Sterne/Labels/Filter, H2c Lupe/Vergleich/Einzeltasten, H2d Zoom 1:1/Listen-Tasten/„Ohne Label"/Filter in der URL).
 - **Phase E komplett**: HSL (E1), Tonkurve (E2), Sharpening + Noise (E3), Face-Detection (E4, opt-in), Auto-Straighten (E5).
 - **Phase F1 komplett**: Preset-Marketplace mit Backend (Migration 005, 7 Endpunkte, Auto-Hide), Frontend (Marketplace-Page, Detail-Modal, PresetDialog-Publish-Toggle, Account-Profil + veroeffentlichte Presets).

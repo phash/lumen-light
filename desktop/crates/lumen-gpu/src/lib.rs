@@ -1,16 +1,23 @@
 //! GPU-Entwicklung fuer Lumen Desktop ueber wgpu.
 //!
-//! WGSL-Port der Ton-Stufe aus `frontend/src/editor/shaders.ts`
-//! (Weissabgleich, Belichtung, Prozessversion 1 und 2). Die uebrigen
-//! Stufen (HSL, Kurve, Masken, Linse, Detail) folgen in N2.
+//! WGSL-Port des Fragment-Shaders aus `frontend/src/editor/shaders.ts`.
+//! Eingang ist `lumen_core::adjustments::Adjustments` ueber `DevelopParams`;
+//! welche Stufen das WGSL noch nicht kann, sagt `pending_stages`.
+//! `HistogramPass` zaehlt die Ausgabetextur per Compute-Shader,
+//! `GpuTimer` misst die GPU-Zeit des Develop-Passes (`core_p95`).
 
 mod device;
 mod error;
 mod half;
+mod histogram;
 mod params;
 mod pipeline;
+pub mod shader;
+mod timer;
 
-pub use device::{Gpu, SourceTexture};
+pub use device::{Gpu, SourceTexture, TIMER_FEATURES};
 pub use error::GpuError;
-pub use params::ToneParams;
+pub use histogram::{GPU_HISTOGRAM_BINS, GPU_HISTOGRAM_BYTES, GpuHistogram, HistogramPass};
+pub use params::{DevelopParams, PendingStage, Uniforms, pending_stages};
 pub use pipeline::Developer;
+pub use timer::{CORE_WINDOW, CoreWindow, GpuTimer, p95_nearest_rank};

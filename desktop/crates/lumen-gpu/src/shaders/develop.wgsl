@@ -1,14 +1,19 @@
 // WGSL-Port des Fragment-Shaders aus frontend/src/editor/shaders.ts (GLSL ES 3.00).
 //
-// Spike-Umfang: genau der Pfad, den die Ton-Grundregler durchlaufen —
-// Quelle lesen -> Weissabgleich -> Belichtung -> toneProcessV1 bzw.
-// toneProcessV2 -> sRGB-Ausgabe. Reihenfolge, Klemmungen und Konstanten
-// 1:1 wie im GLSL. Ausgelassene Stufen sind mit "N2:" markiert; mit ihren
+// N2-Umfang: Quelle lesen -> Weissabgleich -> Belichtung -> toneProcessV1
+// bzw. toneProcessV2 -> Saettigung/Dynamik/HSL-Mischer (7/7b) -> sRGB-
+// Ausgabe. Reihenfolge, Klemmungen und Konstanten 1:1 wie im GLSL.
+// Ausgelassene Stufen sind mit "N<Meilenstein>:" markiert; mit ihren
 // Neutralwerten (bypass=false, Linse 0, keine Masken, hsl null, toneCurve
 // null, uvTransform Identitaet) sind sie im GLSL ohne Wirkung.
 //
 // Der Shader schreibt sRGB-kodierte Werte in ein Unorm-Ziel (kein *Srgb-
 // Format), wie WebGL in den RGBA8-Drawingbuffer.
+//
+// Konstanten aus lumen-core (TM_*, TEMP_GAIN, TINT_GAIN, HSL_*, Masken-
+// Limits, Linsen-Gains) deklariert diese Datei NICHT selbst: die Pipeline
+// nutzt lumen_gpu::shader::develop_wgsl() = generiertes Prelude + diese
+// Datei. Allein ist sie daher kein gueltiges Modul.
 
 struct Params {
   exposure: f32,
@@ -19,10 +24,22 @@ struct Params {
   blacks: f32,
   temperature: f32,
   tint: f32,
+  // Dynamik, Saettigung, HSL-Mischer (Stufe 7/7b).
+  vibrance: f32,
+  saturation: f32,
   process_version: u32,
   _pad0: u32,
   target_size: vec2<f32>,
+  _pad1: vec2<f32>,
+  // 8 Kanaele je Achse (Reihenfolge HslChannel::ALL), Kanal i = [i / 4][i % 4].
+  hsl_hue: array<vec4<f32>, 2>,
+  hsl_sat: array<vec4<f32>, 2>,
+  hsl_lum: array<vec4<f32>, 2>,
 }
+
+// Test-Schalter fuer Stufe 7/7b (Developer::__with_overrides). Produktion
+// setzt ihn nie; false gibt es nur im Rundreise-Test.
+override HSL_STAGE: bool = true;
 
 @group(0) @binding(0) var<uniform> u: Params;
 @group(0) @binding(1) var src_tex: texture_2d<f32>;
@@ -62,6 +79,68 @@ fn luminance(c: vec3<f32>) -> f32 {
   return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
 }
 
+// GLSL mod(x, y) = x - y * floor(x / y). WGSL `%` auf f32 schneidet dagegen
+// ab (Vorzeichen des Dividenden) und wird in dieser Datei nie benutzt.
+fn glsl_mod(x: f32, y: f32) -> f32 {
+  return x - y * floor(x / y);
+}
+
+// rgbToHsl aus shaders.ts: h, s, l in 0..1; Grau (d <= 1e-6) hat h = s = 0.
+fn rgb_to_hsl(c: vec3<f32>) -> vec3<f32> {
+  let mx = max(c.r, max(c.g, c.b));
+  let mn = min(c.r, min(c.g, c.b));
+  let l = (mx + mn) * 0.5;
+  var h = 0.0;
+  var s = 0.0;
+  let d = mx - mn;
+  if (d > 1e-6) {
+    s = select(d / (mx + mn), d / (2.0 - mx - mn), l > 0.5);
+    if (mx == c.r) {
+      h = (c.g - c.b) / d + select(0.0, 6.0, c.g < c.b);
+    } else if (mx == c.g) {
+      h = (c.b - c.r) / d + 2.0;
+    } else {
+      h = (c.r - c.g) / d + 4.0;
+    }
+    h /= 6.0;
+  }
+  return vec3<f32>(h, s, l);
+}
+
+// h2r aus shaders.ts: t wird einmal um 1 verschoben, nicht per mod.
+fn h2r(p: f32, q: f32, t_in: f32) -> f32 {
+  var t = t_in;
+  if (t < 0.0) {
+    t += 1.0;
+  }
+  if (t > 1.0) {
+    t -= 1.0;
+  }
+  if (t < 1.0 / 6.0) {
+    return p + (q - p) * 6.0 * t;
+  }
+  if (t < 0.5) {
+    return q;
+  }
+  if (t < 2.0 / 3.0) {
+    return p + (q - p) * (2.0 / 3.0 - t) * 6.0;
+  }
+  return p;
+}
+
+// hslToRgb aus shaders.ts.
+fn hsl_to_rgb(hsl: vec3<f32>) -> vec3<f32> {
+  let h = hsl.x;
+  let s = hsl.y;
+  let l = hsl.z;
+  if (s < 1e-6) {
+    return vec3<f32>(l);
+  }
+  let q = select(l + s - l * s, l * (1.0 + s), l < 0.5);
+  let p = 2.0 * l - q;
+  return vec3<f32>(h2r(p, q, h + 1.0 / 3.0), h2r(p, q, h), h2r(p, q, h - 1.0 / 3.0));
+}
+
 // ----- Prozessversion 1: Tonwertarbeit im Display-Raum (toneProcessV1). -----
 fn tone_process_v1(lin: vec3<f32>, eff_contrast: f32) -> vec3<f32> {
   // 4. Linear -> sRGB fuer perzeptive Tonwertarbeit
@@ -86,24 +165,8 @@ fn tone_process_v1(lin: vec3<f32>, eff_contrast: f32) -> vec3<f32> {
 }
 
 // ----- Prozessversion 2: szenenbezogene Tonabbildung (toneProcessV2). -----
-// Konstanten = TONEMAP_GLSL_CONSTANTS in frontend/src/editor/tonemap.ts.
-const TM_PIVOT: f32 = 0.18;
-const TM_EPS: f32 = 0.00001;
-const TM_KNEE: f32 = 0.955;
-const TM_TAIL: f32 = 0.3;
-const TM_PTW_EV: f32 = 5.0;
-const TM_SHADOWS_GAIN: f32 = 2.5;
-const TM_SHADOWS_LO: f32 = -3.0;
-const TM_SHADOWS_HI: f32 = 0.5;
-const TM_HIGHLIGHTS_GAIN: f32 = 1.5;
-const TM_HIGHLIGHTS_LO: f32 = -0.5;
-const TM_HIGHLIGHTS_HI: f32 = 2.5;
-const TM_BLACKS_GAIN: f32 = 2.0;
-const TM_BLACKS_LO: f32 = -4.5;
-const TM_BLACKS_HI: f32 = -1.5;
-const TM_WHITES_GAIN: f32 = 1.0;
-const TM_WHITES_LO: f32 = 1.0;
-const TM_WHITES_HI: f32 = 3.0;
+// Konstanten TM_* = TONEMAP_GLSL_CONSTANTS in frontend/src/editor/tonemap.ts;
+// sie stehen im generierten Prelude (lumen_core::tonemap, shader.rs).
 
 // Log-Belichtung relativ zu Mittelgrau.
 fn tm_ev(lin: vec3<f32>) -> f32 {
@@ -169,8 +232,8 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
   var lin = srgb_to_linear(src.rgb);
 
   // 2. Weissabgleich (in linear): Temperatur shiftet R/B, Tint shiftet G vs M
-  let temp_k = eff_temperature * 0.4;
-  let tint_k = u.tint * 0.3;
+  let temp_k = eff_temperature * TEMP_GAIN;
+  let tint_k = u.tint * TINT_GAIN;
   lin.r *= 1.0 + temp_k;
   lin.b *= 1.0 - temp_k;
   lin.g *= 1.0 + tint_k;
@@ -189,9 +252,47 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     c = tone_process_v1(lin, eff_contrast);
   }
 
-  // N2: 7. Saettigung/Dynamik (HSL-Rundreise, bei 0 ohne Wirkung auf [0,1]).
-  // N2: 7b. HSL-Mischer, 7c. Tonkurve, 7c2. Highlight-Recovery,
-  // N2: 7d. Sharpening, 7e. Local Contrast.
+  // N4: eff_saturation bekommt die Masken-Anteile.
+  let eff_saturation = u.saturation;
+
+  // 7. Saettigung & Dynamik in HSL. Die Rundreise laeuft fuer jedes Pixel,
+  // auch bei neutralen Reglern (wie im GLSL); HSL_STAGE = false nur im Test.
+  if (HSL_STAGE) {
+    var hsl = rgb_to_hsl(c);
+    let vib_boost = u.vibrance * (1.0 - hsl.y) * (1.0 - hsl.y);
+    hsl.y = clamp(hsl.y + vib_boost, 0.0, 1.0);
+    hsl.y = clamp(hsl.y * (1.0 + eff_saturation), 0.0, 1.0);
+
+    // 7b. HSL-Mischer: pro Farbtonbereich Hue/Saturation/Luminance shiften.
+    // Gauss-Gewichte um die 8 Center-Hues (Reihenfolge HslChannel::ALL).
+    var w_sum = 0.0;
+    var d_hue = 0.0;
+    var d_sat = 0.0;
+    var d_lum = 0.0;
+    var centers = array<f32, HSL_CHANNELS>(
+      0.0, 0.0833, 0.1667, 0.3333, 0.5, 0.6667, 0.75, 0.8333
+    );
+    for (var i = 0u; i < HSL_CHANNELS; i++) {
+      var dx = abs(hsl.x - centers[i]);
+      dx = min(dx, 1.0 - dx);
+      let w = exp(-(dx * dx) / (HSL_SIGMA * HSL_SIGMA));
+      // Kanal i liegt in [i / 4][i & 3] (zwei vec4 je Achse).
+      let k = i >> 2u;
+      let j = i & 3u;
+      d_hue += w * u.hsl_hue[k][j];
+      d_sat += w * u.hsl_sat[k][j];
+      d_lum += w * u.hsl_lum[k][j];
+      w_sum += w;
+    }
+    if (w_sum > 1e-4) {
+      hsl.x = glsl_mod(hsl.x + d_hue / w_sum * HSL_HUE_GAIN + 1.0, 1.0);
+      hsl.y = clamp(hsl.y * (1.0 + d_sat / w_sum), 0.0, 1.0);
+      hsl.z = clamp(hsl.z + d_lum / w_sum * HSL_LUM_GAIN, 0.0, 1.0);
+    }
+    c = hsl_to_rgb(hsl);
+  }
+  // N3: 7c. Tonkurve.
+  // N5: 7c2. Highlight-Recovery, 7d. Sharpening, 7e. Local Contrast.
 
   // 8. Vignette: mit u_lensVignette = 0 bleibt nur die Klemmung.
   // N2: u_lensVignette.

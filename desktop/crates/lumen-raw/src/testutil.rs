@@ -14,9 +14,17 @@ pub fn repo_path(rel: &str) -> PathBuf {
 
 /// RAW-Fixture aus `tests-fixtures/raw-samples/`; `None` mit SKIP-Meldung, wenn sie fehlt.
 pub fn fixture(name: &str) -> Option<PathBuf> {
-    let path = repo_path("tests-fixtures/raw-samples").join(name);
+    let dir = repo_path("tests-fixtures/raw-samples");
+    let path = dir.join(name);
     if path.is_file() {
         Some(path)
+    } else if dir.is_symlink() && !dir.exists() {
+        // Entscheidung F4: Korpus auf testbox liegt auf /srv/tbdata (nofail).
+        eprintln!(
+            "SKIP {name}: {} ist ein toter Symlink (USB-Platte /srv/tbdata nicht gemountet?)",
+            dir.display()
+        );
+        None
     } else {
         eprintln!(
             "SKIP {name}: Fixture fehlt unter {} (scripts/fetch-test-images.sh)",
