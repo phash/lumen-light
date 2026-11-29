@@ -180,7 +180,7 @@ services:
   # Konfig-Datei im Repo enthaelt keine.
   lumen-garage:
     <<: *hardening
-    image: dxflrs/garage:v1.3.1@sha256:58e68794286868230708803e50495bfe7d1d1c7b696e0c2dee99b03c524fc960
+    image: dxflrs/garage:v2.6.0@sha256:4b5a318fc9fe2fbec5d3af590eeafe05d83492e6411266fa0b9e215c20264013
     container_name: lumen-garage
     restart: unless-stopped
     command: ["/garage", "-c", "/etc/garage.toml", "server"]
