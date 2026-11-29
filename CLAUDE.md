@@ -493,7 +493,7 @@ GitHub Actions sind abgeschaltet. E2E nicht in der Pipeline (Stack-Compose dauer
 
 ## Aktueller Stand
 
-- **Phase N (Desktop, Rust)**: N2 `lumen-raw` + `lumen-gpu` fertig (2026-11-29, Goldens 54/54 gruen inkl. Windows-WARP; Benchmark-Gate rot, offen bei Manuel: F8 bearbeitbar > 1 s, F10 `core_p95` UHD 630 > 8 ms, F9 eframe-Zeitstempel -> N3). N1 `lumen-core` fertig (2026-11-29, Referenzvektoren gruen). N0-Spike fertig (S1 gruen mit offenem Handtest, S2/S4/S5 gruen, S3 gelb: voller Decode Z6III 1,76 s > 1,5 s), Go/No-Go liegt bei Manuel. Branch `feat/desktop-native`.
+- **Phase N (Desktop, Rust)**: N2 `lumen-raw` + `lumen-gpu` Umsetzung fertig 2026-11-29, Abnahme offen (Benchmark-Gate rot, `ci.sh` rot auf desktop; Goldens 54/54 gruen inkl. Windows-WARP; offen bei Manuel: F8 bearbeitbar > 1 s, F10 `core_p95` UHD 630 > 8 ms, F9 eframe-Zeitstempel -> N3). N1 `lumen-core` fertig (2026-11-29, Referenzvektoren gruen). N0-Spike fertig (S1 gruen mit offenem Handtest, S2/S4/S5 gruen, S3 gelb: voller Decode Z6III 1,76 s > 1,5 s), Go/No-Go liegt bei Manuel. Branch `feat/desktop-native`.
 - **Phase H**: H1 Prozessversion 2, H1b 16-bit-RAW/Half-Float-Textur und H2 Lighttable komplett (H2a Vorschaubilder, H2b Raster/Sterne/Labels/Filter, H2c Lupe/Vergleich/Einzeltasten, H2d Zoom 1:1/Listen-Tasten/„Ohne Label"/Filter in der URL).
 - **Phase E komplett**: HSL (E1), Tonkurve (E2), Sharpening + Noise (E3), Face-Detection (E4, opt-in), Auto-Straighten (E5).
 - **Phase F1 komplett**: Preset-Marketplace mit Backend (Migration 005, 7 Endpunkte, Auto-Hide), Frontend (Marketplace-Page, Detail-Modal, PresetDialog-Publish-Toggle, Account-Profil + veroeffentlichte Presets).
