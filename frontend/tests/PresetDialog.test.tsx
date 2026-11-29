@@ -373,6 +373,87 @@ describe("PresetDialog", () => {
     );
   });
 
+  it("Ueberschreiben eines oeffentlichen Presets ohne Vorschaubild schickt nichts und bietet privat an", async () => {
+    const api = makeFakeApi([
+      makePreset({
+        id: "a",
+        name: "Public Look",
+        visibility: "public",
+        genre: "portrait",
+        description: "Hauttoene weicher und waermer.",
+        previewImageId: null,
+        publishedAt: "2026-04-28T00:00:00Z",
+      }),
+    ]);
+    api.updatePreset = vi.fn().mockResolvedValue(makePreset({ id: "a" }));
+    renderDialog(api, { loadedPresetId: "a" });
+    await waitFor(() => screen.getByTestId("preset-item-a"));
+    await userEvent.click(screen.getByTestId("preset-update"));
+
+    expect(api.updatePreset).not.toHaveBeenCalled();
+    expect(screen.getByTestId("preset-error")).toHaveTextContent(/Vorschaubild fehlt/);
+    await userEvent.click(screen.getByTestId("preset-update-private"));
+    expect(api.updatePreset).toHaveBeenCalledWith(
+      "a",
+      expect.objectContaining({
+        name: "Public Look",
+        visibility: "private",
+        genre: "portrait",
+        description: "Hauttoene weicher und waermer.",
+        previewImageId: null,
+      }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByTestId("preset-update-private")).not.toBeInTheDocument(),
+    );
+  });
+
+  it.each([
+    [403, "Eines deiner Presets wurde wegen Meldungen zurückgezogen"],
+    [400, "Vorschaubild für öffentliche Presets muss ein JPEG sein."],
+    [422, "Public Preset benoetigt: previewImageId"],
+  ])(
+    "Ueberschreiben eines oeffentlichen Presets mit %i zeigt Hinweis und bietet privat an",
+    async (status, detail) => {
+      const api = makeFakeApi([
+        makePreset({
+          id: "a",
+          name: "Public Look",
+          visibility: "public",
+          genre: "portrait",
+          description: "Hauttoene weicher und waermer.",
+          previewImageId: "img-7",
+        }),
+      ]);
+      api.updatePreset = vi
+        .fn()
+        .mockRejectedValueOnce(new ApiError(status, detail))
+        .mockResolvedValueOnce(makePreset({ id: "a" }));
+      renderDialog(api, { loadedPresetId: "a" });
+      await waitFor(() => screen.getByTestId("preset-item-a"));
+      await userEvent.click(screen.getByTestId("preset-update"));
+
+      const err = await screen.findByTestId("preset-error");
+      expect(err).toHaveTextContent(detail);
+      expect(err).toHaveTextContent(/zurückziehen/);
+      await userEvent.click(screen.getByTestId("preset-update-private"));
+      expect(api.updatePreset).toHaveBeenLastCalledWith(
+        "a",
+        expect.objectContaining({ visibility: "private", previewImageId: "img-7" }),
+      );
+    },
+  );
+
+  it("Fehler beim Ueberschreiben eines privaten Presets bietet keinen Privat-Rueckfall an", async () => {
+    const api = makeFakeApi([makePreset({ id: "a", name: "Privat" })]);
+    api.updatePreset = vi.fn().mockRejectedValue(new ApiError(400, "kaputt"));
+    renderDialog(api, { loadedPresetId: "a" });
+    await waitFor(() => screen.getByTestId("preset-item-a"));
+    await userEvent.click(screen.getByTestId("preset-update"));
+    await screen.findByTestId("preset-error");
+    expect(screen.queryByTestId("preset-update-private")).not.toBeInTheDocument();
+  });
+
   it("Aktualisieren-Button fehlt ohne loadedPresetId", async () => {
     renderDialog(makeFakeApi([makePreset({ id: "a" })]));
     await waitFor(() => screen.getByTestId("preset-item-a"));

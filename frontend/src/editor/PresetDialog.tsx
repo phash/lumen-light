@@ -146,6 +146,13 @@ export default function PresetDialog({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Rueckfall beim Ueberschreiben eines oeffentlichen Presets, das so
+  // nicht mehr oeffentlich gespeichert werden kann. Haengt an Preset und
+  // Fehlermeldung: jede andere Aktion ersetzt/loescht den Fehler und
+  // blendet das Angebot damit aus.
+  const [privateOffer, setPrivateOffer] = useState<
+    { presetId: string; message: string } | null
+  >(null);
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
   const [publish, setPublish] = useState<PublishState>(emptyPublishState());
@@ -389,11 +396,23 @@ export default function PresetDialog({
     }
   };
 
-  const onUpdate = async () => {
+  const onUpdate = async (asPrivate = false) => {
     if (loadedPresetId === null) return;
     const current = presets.find((p) => p.id === loadedPresetId);
     if (!current) return;
+    const isPublic = current.visibility === "public" && !asPrivate;
     setError(null);
+    setPrivateOffer(null);
+    // Vorschaubild geloescht (FK SET NULL): das Backend lehnt ein
+    // oeffentliches Preset ohne Vorschau mit 422 ab. Gar nicht erst
+    // senden, sondern direkt das private Ueberschreiben anbieten.
+    if (isPublic && current.previewImageId === null) {
+      const message =
+        "Vorschaubild fehlt – das öffentliche Preset kann so nicht überschrieben werden. Erst im Marketplace zurückziehen oder als privat überschreiben.";
+      setError(message);
+      setPrivateOffer({ presetId: current.id, message });
+      return;
+    }
     setBusy(true);
     try {
       // PUT ersetzt das ganze Preset: Status und Marketplace-Felder
@@ -404,7 +423,7 @@ export default function PresetDialog({
         adjustments,
         masks: masksToWire(masks),
         geometry: currentGeometry(),
-        visibility: current.visibility,
+        visibility: asPrivate ? "private" : current.visibility,
         genre: current.genre,
         description: current.description,
         previewImageId: current.previewImageId,
@@ -413,7 +432,21 @@ export default function PresetDialog({
       await refresh();
     } catch (err) {
       if (!mountedRef.current) return;
-      setError(err instanceof Error ? err.message : "Aktualisieren fehlgeschlagen");
+      const message = err instanceof Error ? err.message : "Aktualisieren fehlgeschlagen";
+      // Oeffentliches Ergebnis abgelehnt (Publish-Sperre 403, Vorschau
+      // kein JPEG 400, Pflichtfeld fehlt 422): Grund nennen und den Weg
+      // ueber privat anbieten, statt nur die rohe Meldung zu zeigen.
+      if (
+        isPublic &&
+        err instanceof ApiError &&
+        (err.status === 400 || err.status === 403 || err.status === 422)
+      ) {
+        const hint = `${message} Erst im Marketplace zurückziehen oder als privat überschreiben.`;
+        setError(hint);
+        setPrivateOffer({ presetId: current.id, message: hint });
+      } else {
+        setError(message);
+      }
     } finally {
       if (mountedRef.current) setBusy(false);
     }
@@ -574,6 +607,21 @@ export default function PresetDialog({
               className="w-full py-1.5 text-[10px] uppercase tracking-[0.2em] text-amber-200 border border-amber-300/40 hover:border-amber-300 disabled:opacity-40"
             >
               {`„${loadedPreset.name}“ überschreiben`}
+            </button>
+          )}
+
+          {loadedPreset &&
+            privateOffer !== null &&
+            privateOffer.presetId === loadedPreset.id &&
+            privateOffer.message === error && (
+            <button
+              type="button"
+              data-testid="preset-update-private"
+              onClick={() => void onUpdate(true)}
+              disabled={busy}
+              className="w-full py-1.5 text-[10px] uppercase tracking-[0.2em] text-stone-300 border border-stone-600 hover:border-stone-400 disabled:opacity-40"
+            >
+              Als privat überschreiben (aus dem Marketplace entfernen)
             </button>
           )}
 
