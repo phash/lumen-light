@@ -30,11 +30,11 @@ async def test_delete_me_entfernt_alle_rows_und_anonymisiert(
 
     image_id = await upload_image(client, user_a["headers"])
     edit = await client.put(
-        f"/api/v1/images/{image_id}/edit",
+        f"/api/v1/images/{image_id}/edit?revision=0",
         headers=user_a["headers"],
         json={"adjustments": ZERO_ADJ},
     )
-    assert edit.status_code == 204, edit.text
+    assert edit.status_code == 200, edit.text
     pub = await client.post(
         "/api/v1/presets", headers=user_a["headers"],
         json={

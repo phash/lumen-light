@@ -32,9 +32,9 @@ async def test_put_then_get_round_trips_edit_state(client, user_a):
         "manualLensOverride": True,
     }
     put = await client.put(
-        f"/api/v1/images/{image_id}/edit", headers=user_a["headers"], json=state
+        f"/api/v1/images/{image_id}/edit?revision=0", headers=user_a["headers"], json=state
     )
-    assert put.status_code == 204, put.text
+    assert put.status_code == 200, put.text
 
     got = await client.get(
         f"/api/v1/images/{image_id}/edit", headers=user_a["headers"]
@@ -54,12 +54,12 @@ async def test_put_then_get_round_trips_edit_state(client, user_a):
 async def test_put_is_upsert(client, user_a):
     image_id = await _upload(client, user_a["headers"])
     await client.put(
-        f"/api/v1/images/{image_id}/edit",
+        f"/api/v1/images/{image_id}/edit?revision=0",
         headers=user_a["headers"],
         json={"adjustments": {"exposure": 0.1}},
     )
     await client.put(
-        f"/api/v1/images/{image_id}/edit",
+        f"/api/v1/images/{image_id}/edit?revision=1",
         headers=user_a["headers"],
         json={"adjustments": {"exposure": 0.9}},
     )
@@ -80,7 +80,7 @@ async def test_get_without_saved_edit_returns_404(client, user_a):
 async def test_user_b_cannot_read_or_write_user_a_edit(client, user_a, user_b):
     image_id = await _upload(client, user_a["headers"])
     await client.put(
-        f"/api/v1/images/{image_id}/edit",
+        f"/api/v1/images/{image_id}/edit?revision=0",
         headers=user_a["headers"],
         json={"adjustments": {"exposure": 0.3}},
     )
@@ -91,7 +91,7 @@ async def test_user_b_cannot_read_or_write_user_a_edit(client, user_a, user_b):
     assert get_b.status_code == 404
     # Fremder Schreibzugriff -> 404
     put_b = await client.put(
-        f"/api/v1/images/{image_id}/edit",
+        f"/api/v1/images/{image_id}/edit?revision=1",
         headers=user_b["headers"],
         json={"adjustments": {"exposure": 0.9}},
     )

@@ -173,3 +173,77 @@ async def test_abgelaufene_sperre_blockiert_solange_preset_versteckt_ist(
         json=_preset_body("Neuer-Versuch", image_id),
     )
     assert r.status_code == 403, r.text
+
+
+# ---------- Audit 2026-11-28 B-3: Sperre gilt auch fuer bereits ----------
+# ---------- oeffentliche Presets                                 ----------
+
+
+async def test_gesperrter_creator_kann_anderes_oeffentliches_preset_nicht_aendern(
+    client, user_a, reporters, db_session
+):
+    """Regressionstest B-3: Auto-Hide von P1, dann PUT auf das weiterhin
+    oeffentliche P2 mit neuem Namen/Text/Vorschaubild muss 403 liefern und
+    darf nichts aendern."""
+    p1, _ = await _publish(client, user_a, "B3-P1")
+    p2, _ = await _publish(client, user_a, "B3-P2")
+    await _auto_hide(client, p1, reporters)
+    before = await _preset_row(db_session, p2)
+    old_description = before.description
+    old_preview_image = before.preview_image_id
+    old_key = before.preview_key
+    new_image = await upload_image(client, user_a["headers"])
+
+    body = _preset_body("B3-P2 NEU", new_image)
+    body["description"] = "Umgezogener beanstandeter Inhalt."
+    r = await client.put(f"/api/v1/presets/{p2}", headers=user_a["headers"], json=body)
+    assert r.status_code == 403, r.text
+
+    after = await _preset_row(db_session, p2)
+    assert after.name == "B3-P2"
+    assert after.description == old_description
+    assert after.preview_image_id == old_preview_image
+    assert after.preview_key == old_key
+
+
+async def test_gesperrter_creator_kann_oeffentliches_preset_nicht_unveraendert_speichern(
+    client, user_a, reporters
+):
+    """Auch ohne Vorschau-Wechsel (kein regenerate) bleibt ein Speichern als
+    public gesperrt: waehrend der Sperre ist nur das Zurueckziehen erlaubt."""
+    p1, _ = await _publish(client, user_a, "B3-Same-P1")
+    p2, image_id = await _publish(client, user_a, "B3-Same-P2")
+    await _auto_hide(client, p1, reporters)
+    body = _preset_body("B3-Same-P2", image_id)
+    body["description"] = "Nur der Text ist neu."
+    r = await client.put(f"/api/v1/presets/{p2}", headers=user_a["headers"], json=body)
+    assert r.status_code == 403, r.text
+
+
+async def test_gesperrter_creator_darf_oeffentliches_preset_zurueckziehen(
+    client, user_a, reporters, db_session
+):
+    p1, _ = await _publish(client, user_a, "B3-Priv-P1")
+    p2, _ = await _publish(client, user_a, "B3-Priv-P2")
+    await _auto_hide(client, p1, reporters)
+    r = await client.put(
+        f"/api/v1/presets/{p2}",
+        headers=user_a["headers"],
+        json=_preset_body("B3-Priv-P2", None, visibility="private"),
+    )
+    assert r.status_code == 200, r.text
+    row = await _preset_row(db_session, p2)
+    assert row.visibility == "private"
+    assert row.published_at is None
+
+
+async def test_ungesperrter_creator_kann_oeffentliches_preset_weiter_aendern(
+    client, user_a, db_session
+):
+    """Gegenprobe: ohne Sperre bleibt das Bearbeiten oeffentlicher Presets
+    erlaubt."""
+    p2, image_id = await _publish(client, user_a, "B3-Frei")
+    body = _preset_body("B3-Frei NEU", image_id)
+    r = await client.put(f"/api/v1/presets/{p2}", headers=user_a["headers"], json=body)
+    assert r.status_code == 200, r.text
+    assert (await _preset_row(db_session, p2)).name == "B3-Frei NEU"

@@ -12,21 +12,36 @@ erzeugt der Server beim Veroeffentlichen ein eigenes JPEG:
   2026-11 r2), Key in presets.preview_key.
 
 Der Marketplace signiert ausschliesslich preview_key, nie Originale.
+
+Security-Audit 2026-11 (B-1): Pillow dekodiert nie im API-Prozess, sondern
+in einem kurzlebigen Subprozess (app/image_decode.py) mit rlimit und leerer
+Umgebung; JPEGs ausser SOF0/1/2 werden vorher abgelehnt. Runde 3: der
+Subprozess laeuft in eigener Prozessgruppe (killpg im finally, Runde 4: vor
+dem Reap des Leaders, waitid WNOWAIT) und meldet
+per Statusbyte, ob die Netz-Isolation greift (einmalige Warnung sonst).
 """
 from __future__ import annotations
 
-import io
+import json
 import logging
+import os
+import selectors
+import signal
+import subprocess
+import sys
 import threading
+import time
+from pathlib import Path
 from uuid import UUID
 
 from fastapi import HTTPException, status
 from fastapi.concurrency import run_in_threadpool
 from limits import parse as parse_limit
-from PIL import Image as PILImage, ImageOps, UnidentifiedImageError
+from PIL import Image as PILImage
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app import image_decode
 from app.models import Image, Preset
 from app.storage import ObjectNotFound, StorageService
 
@@ -38,10 +53,10 @@ PREVIEW_QUALITY = 85
 # Dekompressionsbomben-Schutz: Pixelzahl wird VOR dem Dekodieren aus dem
 # Header gelesen. 100 MP deckt aktuelle Vollformat-/Mittelformat-JPEGs ab.
 MAX_SOURCE_PIXELS = 100_000_000
-# Prozessweite Pillow-Grenze (L6): statt warnings.catch_warnings (nicht
-# thread-sicher, der Build laeuft im Threadpool) einmal beim Import setzen.
-# Pillow wirft ab 2x dieser Grenze DecompressionBombError; dazwischen greift
-# die eigene Pruefung in render_preview.
+# Prozessweite Pillow-Grenze (L6) fuer evtl. Pillow-Nutzung im API-Prozess;
+# der Dekodier-Subprozess setzt sie pro Auftrag selbst (maxPixels). Pillow
+# wirft ab 2x dieser Grenze DecompressionBombError; dazwischen greift die
+# eigene Pruefung in image_decode.decode_clean.
 PILImage.MAX_IMAGE_PIXELS = MAX_SOURCE_PIXELS
 # Obergrenze der Quelldatei, die in den API-Speicher geladen wird (M1).
 # Handy-/Kamera-JPEGs liegen deutlich darunter.
@@ -68,7 +83,8 @@ RATE_PREVIEW_DETAIL = (
 
 
 class PreviewError(ValueError):
-    """Quelle ist kein verarbeitbares JPEG (kaputt, zu gross, Bombe)."""
+    """Quelle ist kein verarbeitbares Bild (kaputt, zu gross, Bombe,
+    unerlaubter JPEG-Frame-Typ, Absturz/Limit im Dekodier-Subprozess)."""
 
 
 class PreviewBusy(RuntimeError):
@@ -89,78 +105,246 @@ def check_preview_build_rate(user_id: UUID) -> None:
         )
 
 
-def _to_rgb(img: PILImage.Image) -> PILImage.Image:
-    """Beliebigen Pillow-Modus nach RGB. Transparenz wird auf Weiss gelegt
-    (sonst werden transparente PNG-Bereiche schwarz), 16-Bit-Graustufen
-    (PNG/TIFF) werden auf 8 Bit skaliert statt abgeschnitten."""
-    if img.mode in ("RGBA", "LA", "PA") or (
-        img.mode == "P" and "transparency" in img.info
-    ):
-        rgba = img.convert("RGBA")
-        bg = PILImage.new("RGB", rgba.size, (255, 255, 255))
-        bg.paste(rgba, mask=rgba.getchannel("A"))
-        return bg
-    if img.mode.startswith("I;16") or img.mode == "I":
-        return img.convert("I").point(lambda v: v / 256).convert("L").convert("RGB")
-    return img.convert("RGB")
+# ---------- Dekodieren im Subprozess (Security-Audit 2026-11, B-1) ----------
+
+# Adressraum-Grenze des Dekodier-Subprozesses (RLIMIT_AS). API-Pfade
+# (Marketplace-Vorschau, Browser-Upload) dekodieren nur JPEG, das per
+# draft() direkt verkleinert dekodiert wird -> 768 MB reichen und begrenzen
+# 4 API-Worker x 2 Slots auf ~6 GB im schlimmsten Fall.
+DECODE_MEMORY_LIMIT_BYTES = 768 * 1024 * 1024
+# Backfill-Skript (PNG/TIFF bis 100 MP ohne DCT-Skalierung: RGBA + RGB-Kopie
+# ~ 700 MB plus Interpreter) laeuft als Einzelprozess mit mehr Spielraum.
+BACKFILL_DECODE_MEMORY_LIMIT_BYTES = 1536 * 1024 * 1024
+# CPU-Zeit (RLIMIT_CPU) und Wanduhr-Grenze pro Dekodierung.
+DECODE_CPU_SECONDS = 20
+DECODE_TIMEOUT_SECONDS = 30.0
+# Harte Obergrenzen fuer das, was der API-Prozess vom Subprozess puffert:
+# zwei JPEGs mit max. 1600 px langer Kante (q85, selbst bei Rauschen
+# < 5 MB) — 16 MB lassen Luft. stderr enthaelt nur den Ablehnungsgrund.
+# Bei Ueberschreitung wird das Kind gekillt (PreviewError).
+DECODE_MAX_OUTPUT_BYTES = 16 * 1024 * 1024
+DECODE_STDERR_MAX_BYTES = 4096
+_READ_CHUNK = 64 * 1024
+_WORKER_SCRIPT = Path(image_decode.__file__).resolve()
 
 
-def _decode_clean(
+def _worker_command() -> list[str]:
+    """-I: isoliert (kein CWD/PYTHONPATH/User-Site im sys.path). Das Skript
+    importiert nur Pillow, nichts aus app.*. Netz-Isolation macht das
+    Skript selbst (image_decode._isolate_network, best effort)."""
+    return [sys.executable, "-I", str(_WORKER_SCRIPT)]
+
+
+class _OutputTooLarge(Exception):
+    pass
+
+
+class _IsolationState:
+    """Netz-Isolation des Dekodierers (Security-Audit 2026-11, Runde 3):
+    das erste Statusbyte eines Workers wird gemerkt; fehlt die Isolation,
+    gibt es GENAU EINE Warnung pro API-Prozess (nicht pro Dekodierung)."""
+
+    def __init__(self) -> None:
+        self.isolated: bool | None = None
+        self._lock = threading.Lock()
+
+    def report(self, isolated: bool) -> None:
+        with self._lock:
+            if self.isolated is not None:
+                return
+            self.isolated = isolated
+        if not isolated:
+            logger.warning(
+                "Dekodierer ohne Netz-Isolation (unshare nicht erlaubt): "
+                "rlimits und leere Umgebung greifen weiter, ein Decoder-Exploit "
+                "erreicht aber das interne Netz."
+            )
+
+
+_isolation_state = _IsolationState()
+_STATUS_BYTES = {
+    image_decode.STATUS_ISOLATED: True,
+    image_decode.STATUS_NOT_ISOLATED: False,
+}
+
+
+_EXIT_POLL_SECONDS = 0.005
+
+
+def _kill_group(proc: subprocess.Popen) -> None:
+    """SIGKILL an die ganze Prozessgruppe des Kinds (start_new_session):
+    trifft auch Enkel, die das Kind trotz RLIMIT_NPROC gestartet hat.
+
+    Runde 4: nur solange der Leader NICHT geerntet ist. Ein Zombie haelt PID
+    und PGID fest; nach dem Reap kann die PID neu vergeben sein und killpg
+    traefe eine fremde Prozessgruppe."""
+    if proc.returncode is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def _wait_exited_unreaped(proc: subprocess.Popen, deadline: float) -> None:
+    """Wartet bis der Leader beendet ist, ohne ihn zu ernten
+    (waitid WNOWAIT): die PID bleibt reserviert, killpg danach ist sicher.
+    Wirft subprocess.TimeoutExpired nach der Deadline."""
+    while True:
+        info = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        if info is not None and info.si_pid == proc.pid:
+            return
+        if time.monotonic() >= deadline:
+            raise subprocess.TimeoutExpired(proc.args, DECODE_TIMEOUT_SECONDS)
+        time.sleep(_EXIT_POLL_SECONDS)
+
+
+def _feed_stdin(pipe, payload: bytes) -> None:  # noqa: ANN001
+    """Schreibt den Auftrag in einem eigenen Thread (kein Deadlock, wenn das
+    Kind gleichzeitig Ausgabe schreibt oder stdin nicht liest)."""
+    try:
+        pipe.write(payload)
+    except (OSError, ValueError):
+        pass
+    finally:
+        try:
+            pipe.close()
+        except OSError:
+            pass
+
+
+def _collect(proc: subprocess.Popen, deadline: float) -> tuple[bytes, bytes]:
+    """Liest stdout/stderr des Kinds bis EOF mit harten Obergrenzen. Wirft
+    subprocess.TimeoutExpired bzw. _OutputTooLarge (das Kind laeuft dann
+    noch, der Caller killt es)."""
+    assert proc.stdout is not None and proc.stderr is not None
+    out_fd, err_fd = proc.stdout.fileno(), proc.stderr.fileno()
+    caps = {out_fd: DECODE_MAX_OUTPUT_BYTES, err_fd: DECODE_STDERR_MAX_BYTES}
+    bufs: dict[int, bytearray] = {out_fd: bytearray(), err_fd: bytearray()}
+    with selectors.DefaultSelector() as sel:
+        for fd in caps:
+            sel.register(fd, selectors.EVENT_READ)
+        while sel.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(proc.args, DECODE_TIMEOUT_SECONDS)
+            for key, _ in sel.select(remaining):
+                fd = key.fd
+                chunk = os.read(fd, _READ_CHUNK)
+                if not chunk:
+                    sel.unregister(fd)
+                    continue
+                if len(bufs[fd]) + len(chunk) > caps[fd]:
+                    raise _OutputTooLarge()
+                bufs[fd] += chunk
+    return bytes(bufs[out_fd]), bytes(bufs[err_fd])
+
+
+def _run_decoder(
     data: bytes,
+    mode: str,
     formats: tuple[str, ...],
     max_edge: int,
-    max_pixels: int | None = None,
-) -> PILImage.Image:
-    """Gemeinsamer, abgesicherter Dekodierpfad fuer Marketplace-Vorschau
-    (M3) und Bild-Vorschaubilder (H2a): nur die angegebenen Pillow-Opener,
-    Pixel-Grenze VOR dem Dekodieren, Orientierung anwenden, auf max_edge
-    verkleinern, frisches RGB-Bild ohne info-Dict. Wirft PreviewError."""
-    accepted = set(formats)
-    if "JPEG" in accepted:
-        accepted.add("MPO")
+    max_pixels: int,
+    small_edge: int = 0,
+    memory_limit: int | None = None,
+) -> list[bytes]:
+    """Startet image_decode als kurzlebigen Subprozess (leere Umgebung, also
+    keine Secrets) und liefert die erzeugten JPEGs. Absturz (Signal),
+    Speicher-/Zeitueberschreitung, zu viel Ausgabe und abgelehnte Quellen
+    -> PreviewError. memory_limit None = DECODE_MEMORY_LIMIT_BYTES (zur
+    Laufzeit gelesen). Blockierend -> nur im Threadpool bzw. unter dem
+    Build-Semaphore."""
+    header = json.dumps(
+        {
+            "mode": mode,
+            "formats": list(formats),
+            "maxEdge": max_edge,
+            "maxPixels": max_pixels,
+            "smallEdge": small_edge,
+            "memoryLimit": (
+                DECODE_MEMORY_LIMIT_BYTES if memory_limit is None else memory_limit
+            ),
+            "cpuSeconds": DECODE_CPU_SECONDS,
+        }
+    ).encode()
+    deadline = time.monotonic() + DECODE_TIMEOUT_SECONDS
     try:
-        # formats: nur explizit erlaubte Opener (L7) — kein Plugin-Zoo fuer
-        # Angreifer-Bytes. Der JPEG-Opener liefert fuer Mehrbild-JPEGs (MPO,
-        # z.B. iPhone) ein MpoImageFile; Frame 0 ist das Hauptbild.
-        with PILImage.open(io.BytesIO(data), formats=list(formats)) as src:
-            if src.format not in accepted:
-                raise PreviewError("Quelle hat ein nicht erlaubtes Format.")
-            # None = Modul-Grenze zur Laufzeit lesen (Tests patchen sie).
-            limit = MAX_SOURCE_PIXELS if max_pixels is None else max_pixels
-            width, height = src.size
-            if width <= 0 or height <= 0 or width * height > limit:
-                raise PreviewError("Quelle hat unzulaessige Abmessungen.")
-            # draft(): JPEG direkt in reduzierter Aufloesung dekodieren
-            # (DCT-Skalierung) — spart Speicher bei grossen Quellen. Fuer
-            # andere Formate ein No-op.
-            src.draft("RGB", (max_edge, max_edge))
-            img = ImageOps.exif_transpose(src)
-            img = _to_rgb(img)
-            img.thumbnail((max_edge, max_edge), PILImage.Resampling.LANCZOS)
-            # Frisches Bild aus den reinen Pixeln: kein info-Dict (EXIF,
-            # ICC, XMP, Kommentare) wandert in die Ausgabe.
-            return PILImage.frombytes("RGB", img.size, img.tobytes())
-    except PreviewError:
-        raise
-    except (
-        UnidentifiedImageError,
-        PILImage.DecompressionBombError,
-        OSError,
-        ValueError,
-        SyntaxError,
-    ) as exc:
-        raise PreviewError(str(exc)) from exc
-
-
-def _encode_jpeg(img: PILImage.Image) -> bytes:
-    out = io.BytesIO()
-    img.save(out, "JPEG", quality=PREVIEW_QUALITY, optimize=True)
-    return out.getvalue()
+        proc = subprocess.Popen(
+            _worker_command(),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env={},
+            # Eigene Sitzung/Prozessgruppe -> killpg im finally erwischt alles.
+            start_new_session=True,
+        )
+    except OSError as exc:
+        # Prozessstart scheitert (z.B. EAGAIN/ENOMEM): Serverlast, nicht die Quelle.
+        logger.error("Dekodierer konnte nicht starten: %s", exc)
+        raise PreviewBusy("Dekodierer nicht startbar.") from exc
+    writer = threading.Thread(
+        target=_feed_stdin, args=(proc.stdin, header + b"\n" + data), daemon=True
+    )
+    try:
+        writer.start()
+        try:
+            out, err = _collect(proc, deadline)
+            # Nicht ernten (kein proc.wait): erst killpg im finally, dann Reap.
+            _wait_exited_unreaped(proc, deadline + 0.1)
+        except subprocess.TimeoutExpired as exc:
+            logger.warning("Dekodierer nach %ss abgebrochen", DECODE_TIMEOUT_SECONDS)
+            raise PreviewError("Dekodierung dauerte zu lange.") from exc
+        except _OutputTooLarge as exc:
+            logger.warning("Dekodierer-Ausgabe ueber dem Limit, Prozess gekillt")
+            raise PreviewError("Dekodierer-Ausgabe zu gross.") from exc
+    finally:
+        # Immer die ganze Gruppe killen, auch nach normalem Exit (Reste) --
+        # VOR dem Reap, solange der Leader-Zombie die PGID festhaelt.
+        _kill_group(proc)
+        returncode = proc.wait()
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                pipe.close()
+        writer.join(timeout=5)
+    # Erstes stdout-Byte = Isolationsstatus des Workers.
+    status = _STATUS_BYTES.get(out[0]) if out else None
+    if status is not None:
+        _isolation_state.report(status)
+    stderr = err.decode("utf-8", "replace")[-500:]
+    if returncode == image_decode.EXIT_REJECTED:
+        raise PreviewError(stderr or "Quelle abgelehnt.")
+    if returncode != 0:
+        if returncode < 0:
+            # Signal (SIGSEGV, SIGKILL durch RLIMIT_CPU ...): auffaellig, loggen.
+            logger.warning("Dekodierer durch Signal %d beendet: %s", -returncode, stderr)
+            raise PreviewError(f"Dekodierung abgebrochen (Signal {-returncode}).")
+        logger.warning("Dekodierer Exit %d: %s", returncode, stderr)
+        raise PreviewError(f"Dekodierung abgebrochen (Exit {returncode}).")
+    if status is None:
+        raise PreviewError("Dekodierer-Ausgabe unvollstaendig.")
+    blobs: list[bytes] = []
+    pos = 1
+    while pos < len(out):
+        if pos + 4 > len(out):
+            raise PreviewError("Dekodierer-Ausgabe unvollstaendig.")
+        size = int.from_bytes(out[pos:pos + 4], "big")
+        pos += 4
+        blob = out[pos:pos + size]
+        if len(blob) != size or not blob.startswith(b"\xff\xd8\xff"):
+            raise PreviewError("Dekodierer-Ausgabe unvollstaendig.")
+        blobs.append(blob)
+        pos += size
+    expected = 1 if mode == "preview" else 2
+    if len(blobs) != expected:
+        raise PreviewError("Dekodierer-Ausgabe unvollstaendig.")
+    return blobs
 
 
 def render_preview(data: bytes) -> bytes:
     """JPEG-Bytes -> verkleinertes, metadatenfreies JPEG. Wirft PreviewError."""
-    return _encode_jpeg(_decode_clean(data, ("JPEG",), PREVIEW_MAX_EDGE))
+    # Modul-Grenze zur Laufzeit lesen (Tests patchen sie).
+    return _run_decoder(data, "preview", ("JPEG",), PREVIEW_MAX_EDGE, MAX_SOURCE_PIXELS)[0]
 
 
 def _acquire_build_slot() -> None:
@@ -200,6 +384,12 @@ THUMB_UPLOAD_FORMATS: tuple[str, ...] = ("JPEG",)
 # Pixel-Grenze fuer den Browser-Upload VOR dem Dekodieren. Der Client
 # liefert hoechstens 1600 px lange Kante; 2048x2048 laesst Luft.
 THUMB_UPLOAD_MAX_PIXELS = 2048 * 2048
+# Backfill (bestehende Originale): auch PNG und TIFF, weil der Upload diese
+# Typen annimmt und sie sonst nie ein Vorschaubild bekaemen. TIFF bleibt
+# bewusst drin (Security-Audit 2026-11, Runde 2): der libtiff-Pfad ist
+# abgesichert durch image_decode.check_tiff_compression (nur keine/LZW/
+# Deflate/PackBits, kein JPEG-in-TIFF, kein BigTIFF) und laeuft wie alles
+# im Subprozess mit rlimits, leerer Umgebung und Ausgabe-Limit.
 THUMB_BACKFILL_FORMATS: tuple[str, ...] = ("JPEG", "PNG", "TIFF")
 
 
@@ -207,14 +397,17 @@ def render_thumbnails(
     data: bytes,
     formats: tuple[str, ...] = THUMB_UPLOAD_FORMATS,
     max_pixels: int = THUMB_UPLOAD_MAX_PIXELS,
+    memory_limit: int | None = None,
 ) -> tuple[bytes, bytes]:
     """Bild-Bytes -> (400-px-JPEG, 1600-px-JPEG), beide ohne Metadaten.
-    Einmal dekodieren, die kleine Groesse aus der grossen ableiten. Kleine
-    Quellen werden nicht hochskaliert. Wirft PreviewError."""
-    large = _decode_clean(data, formats, THUMB_PREVIEW_EDGE, max_pixels)
-    small = large.copy()
-    small.thumbnail((THUMB_EDGE, THUMB_EDGE), PILImage.Resampling.LANCZOS)
-    return _encode_jpeg(small), _encode_jpeg(large)
+    Einmal dekodieren (im Subprozess), die kleine Groesse aus der grossen
+    ableiten. Kleine Quellen werden nicht hochskaliert. memory_limit None =
+    API-Limit DECODE_MEMORY_LIMIT_BYTES. Wirft PreviewError."""
+    small, large = _run_decoder(
+        data, "thumbs", formats, THUMB_PREVIEW_EDGE, max_pixels, THUMB_EDGE,
+        memory_limit,
+    )
+    return small, large
 
 
 def build_thumbnails(
@@ -234,7 +427,8 @@ def build_thumbnails_from_storage(
     source_key: str,
     formats: tuple[str, ...] = THUMB_BACKFILL_FORMATS,
 ) -> tuple[bytes, bytes]:
-    """Backfill: Original laden (max. MAX_SOURCE_BYTES) und rendern. Der
+    """Backfill: Original laden (max. MAX_SOURCE_BYTES) und rendern, mit
+    BACKFILL_DECODE_MEMORY_LIMIT_BYTES (nur scripts.backfill_thumbnails). Der
     Semaphore deckt Download UND Dekodieren ab. Blockierend -> Threadpool.
     Wirft PreviewError (zu gross/kaputt), ObjectNotFound, PreviewBusy."""
     _acquire_build_slot()
@@ -243,7 +437,9 @@ def build_thumbnails_from_storage(
             data = storage.get_bytes(source_key, MAX_SOURCE_BYTES)
         except ValueError as exc:
             raise PreviewError(str(exc)) from exc
-        return render_thumbnails(data, formats, MAX_SOURCE_PIXELS)
+        return render_thumbnails(
+            data, formats, MAX_SOURCE_PIXELS, BACKFILL_DECODE_MEMORY_LIMIT_BYTES
+        )
     finally:
         _BUILD_SEMAPHORE.release()
 

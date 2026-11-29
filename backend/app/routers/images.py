@@ -7,6 +7,7 @@ from fastapi import (
     APIRouter,
     Depends,
     File,
+    Header,
     HTTPException,
     Query,
     Request,
@@ -15,7 +16,7 @@ from fastapi import (
     status,
 )
 from fastapi.concurrency import run_in_threadpool
-from sqlalchemy import func, or_, select
+from sqlalchemy import delete as sa_delete, func, or_, select, update as sa_update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -35,6 +36,8 @@ from app.rate_limit import limiter
 from app.schemas import (
     ALLOWED_IMAGE_CONTENT_TYPES,
     ColorLabelFilter,
+    ImageEditOut,
+    ImageEditSavedOut,
     ImageEditState,
     ImageFlag,
     ImageInitIn,
@@ -44,7 +47,7 @@ from app.schemas import (
     ImageOut,
     ImageUrlOut,
 )
-from app.storage import ObjectNotFound, StorageService, get_storage
+from app.storage import ObjectNotFound, StorageService, get_storage, min_upload_size
 
 
 router = APIRouter()
@@ -92,6 +95,10 @@ def magic_matches(content_type: str, header: bytes) -> bool:
 # offset nachladen.
 LIST_LIMIT_DEFAULT = 200
 LIST_LIMIT_MAX = 500
+# Obergrenze fuer offset (Security-Audit 2026-11): 10^19 lief sonst als
+# int64-Ueberlauf in ein unbehandeltes 500. Gleicher Wert wie
+# MAX_CURSOR_OFFSET im Marketplace; 5000 Bilder pro User passen locker.
+LIST_OFFSET_MAX = 10_000
 
 
 # Sortierungen fuer GET /images. Image.id haengt der Router immer als
@@ -141,6 +148,30 @@ async def _delete_thumb_objects(storage: StorageService, *keys: str | None) -> N
     mit dem Prefix-Purge aus DELETE /me)."""
     for key in keys:
         await delete_preview_object(storage, key)
+
+
+async def _delete_staging(storage: StorageService, staging_key: str) -> None:
+    """Best-effort: Staging-Objekt loeschen (idempotent)."""
+    try:
+        await run_in_threadpool(storage.delete, staging_key)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _too_small(size: int, announced: int | None) -> bool:
+    """B-4: deutlich kleiner als angekuendigt? Ohne Ankuendigung (Alt-Rows)
+    keine Pruefung."""
+    return announced is not None and size < min_upload_size(announced)
+
+
+def _too_small_error(size: int, announced: int | None) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail=(
+            f"Hochgeladenes Objekt ({size} Bytes) ist deutlich kleiner als "
+            f"angekündigt ({announced} Bytes) — Upload abgelehnt."
+        ),
+    )
 
 
 async def _discard_pending(
@@ -287,12 +318,23 @@ async def confirm_upload(
         raise HTTPException(status_code=404, detail="Image nicht gefunden.")
     _ensure_owns_key(image, user)
 
-    # Bereits bestaetigt -> idempotent zurueckgeben, ohne erneute S3-Roundtrips
-    # (HEAD + Magic-Byte-Read) und ohne confirmed_at zu ueberschreiben.
-    if image.upload_state == "ready":
-        return image_out(image, storage)
-
     staging_key = storage.staging_key_for(image.bucket_key)
+
+    # Bereits bestaetigt -> idempotent zurueckgeben, ohne erneute Pruefung
+    # und ohne confirmed_at zu ueberschreiben. Ein spaeter Upload mit der
+    # noch gueltigen Policy (B-4) wird dabei gleich mit weggeraeumt.
+    if image.upload_state == "ready":
+        await _delete_staging(storage, staging_key)
+        return image_out(image, storage)
+    # Nur pending ist bestaetigbar (Security-Audit 2026-11): eine 'failed'-
+    # Row (abgebrochenes DELETE) wuerde sonst ohne Kontingentpruefung wieder
+    # ready.
+    if image.upload_state != "pending":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Upload ist nicht mehr offen — bitte erneut hochladen.",
+        )
+    announced = image.size_bytes
     not_found = HTTPException(
         status_code=409,
         detail="Object liegt nicht im Bucket — Upload wiederholen.",
@@ -318,6 +360,9 @@ async def confirm_upload(
     if staged_size > settings.max_image_size_bytes:
         await _discard_pending(db, storage, image)
         raise _too_large(staged_size)
+    if _too_small(staged_size, announced):
+        await _discard_pending(db, storage, image)
+        raise _too_small_error(staged_size, announced)
 
     # Serverseitige Kopie Staging -> final. Die verbindlichen Pruefungen
     # laufen danach am FINALEN Objekt: der Client koennte das Staging-Objekt
@@ -331,6 +376,9 @@ async def confirm_upload(
     if size > settings.max_image_size_bytes:
         await _discard_pending(db, storage, image)
         raise _too_large(size)
+    if _too_small(size, announced):
+        await _discard_pending(db, storage, image)
+        raise _too_small_error(size, announced)
 
     # Content-Type-Enforcement: die Upload-Policy bindet nur den Header,
     # nicht den Payload. Fuer ALLE erlaubten Typen (inkl. RAW) pruefen wir
@@ -358,12 +406,10 @@ async def confirm_upload(
     await db.refresh(image)
 
     # Staging-Objekt best-effort wegraeumen. Bleibt es (S3-Glitch oder
-    # erneuter PUT mit der alten URL), raeumt der Janitor es nach Ablauf der
-    # URL-Gueltigkeit ab (sweep_stale_staging) — gelesen wird es nie wieder.
-    try:
-        await run_in_threadpool(storage.delete, staging_key)
-    except Exception:  # noqa: BLE001
-        pass
+    # erneuter POST mit der alten Policy), raeumt es der naechste Janitor-
+    # Lauf (sweep_stale_staging: Staging ohne offene Row sofort) — gelesen
+    # wird es nie wieder.
+    await _delete_staging(storage, staging_key)
     return image_out(image, storage)
 
 
@@ -373,7 +419,7 @@ async def list_images(
     state: str = Query(default="ready", pattern="^(ready|pending|all)$"),
     sort: str = Query(default="created_desc"),
     limit: int = Query(default=LIST_LIMIT_DEFAULT, ge=1, le=LIST_LIMIT_MAX),
-    offset: int = Query(default=0, ge=0),
+    offset: int = Query(default=0, ge=0, le=LIST_OFFSET_MAX),
     # H2b-Filter (camelCase wie das restliche Wireformat).
     min_rating: int | None = Query(default=None, ge=0, le=5, alias="minRating"),
     color_label: list[ColorLabelFilter] | None = Query(default=None, alias="colorLabel"),
@@ -511,15 +557,47 @@ async def _load_owned_image(db: AsyncSession, user: User, image_id: UUID) -> Ima
     return image
 
 
-@router.get("/{image_id}/edit", response_model=ImageEditState)
+def _etag(revision: int) -> str:
+    return f'"{revision}"'
+
+
+def _expected_revision(revision: int | None, if_match: str | None) -> int:
+    """Erwartete Revision aus ?revision= (Browser, ohne CORS-Preflight-
+    Header) oder If-Match ("3", W/"3"). Fehlt beides -> 428: ohne Angabe
+    waere es wieder „last write wins". 0 = es gibt noch keinen Stand."""
+    if revision is not None:
+        return revision
+    if if_match is None:
+        raise HTTPException(
+            status_code=status.HTTP_428_PRECONDITION_REQUIRED,
+            detail=(
+                "Revision fehlt — bitte die Seite neu laden, damit der "
+                "Bearbeitungsstand sicher gespeichert werden kann."
+            ),
+        )
+    tag = if_match.strip()
+    if tag.startswith("W/"):
+        tag = tag[2:]
+    tag = tag.strip('"')
+    if not tag.isdigit() or len(tag) > 12:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="If-Match muss eine Revision sein, z.B. \"3\".",
+        )
+    return int(tag)
+
+
+@router.get("/{image_id}/edit", response_model=ImageEditOut)
 async def get_image_edit(
     image_id: UUID,
+    response: Response,
     user: User = Depends(current_user),
     db: AsyncSession = Depends(get_db),
-) -> ImageEditState:
-    """Liefert den gespeicherten Bearbeitungsstand (C1, Multi-Device-Resume).
-    404, wenn das Bild fremd/unbekannt ist ODER noch kein Stand gespeichert
-    wurde — das Frontend startet dann mit den frischen Pixeln."""
+) -> ImageEditOut:
+    """Liefert den gespeicherten Bearbeitungsstand (C1, Multi-Device-Resume)
+    samt Revision (Body + ETag). 404, wenn das Bild fremd/unbekannt ist
+    ODER noch kein Stand gespeichert wurde — das Frontend startet dann mit
+    den frischen Pixeln (Revision 0)."""
     await _load_owned_image(db, user, image_id)
     edit = (
         await db.execute(
@@ -530,35 +608,68 @@ async def get_image_edit(
         raise HTTPException(
             status_code=404, detail="Kein gespeicherter Bearbeitungsstand."
         )
-    return ImageEditState.model_validate(edit.state)
+    response.headers["ETag"] = _etag(edit.revision)
+    state = ImageEditState.model_validate(edit.state).model_dump()
+    return ImageEditOut.model_validate({**state, "revision": edit.revision})
 
 
-@router.put("/{image_id}/edit", status_code=status.HTTP_204_NO_CONTENT)
+@router.put("/{image_id}/edit", response_model=ImageEditSavedOut)
 @limiter.limit("120/minute")
 async def put_image_edit(
     request: Request,
+    response: Response,
     image_id: UUID,
     payload: ImageEditState,
+    revision: int | None = Query(default=None, ge=0, le=2**31 - 1),
+    if_match: str | None = Header(default=None),
     user: User = Depends(current_user),
     db: AsyncSession = Depends(get_db),
-) -> None:
-    """Speichert/aktualisiert den Bearbeitungsstand (debounced Autosave aus
-    dem Editor). Upsert auf image_id. 120/min deckt aktives Editieren ab."""
+) -> ImageEditSavedOut:
+    """Speichert den Bearbeitungsstand (debounced Autosave aus dem Editor)
+    mit optimistischem Locking (Security-Audit 2026-11): nur wenn die
+    gespeicherte Revision der erwarteten entspricht (0 = noch keiner), sonst
+    409 mit der aktuellen Revision im ETag. 120/min deckt aktives Editieren
+    ab."""
     await _load_owned_image(db, user, image_id)
+    expected = _expected_revision(revision, if_match)
     # model_dump() liefert dank serialize_by_alias=True camelCase — direkt
     # so im JSONB ablegen, sodass GET es 1:1 zurueckgeben kann.
     state = payload.model_dump()
-    # Atomarer Upsert: zwei parallele Autosaves (zwei Tabs/Geraete) liefen
-    # beim frueheren SELECT-then-INSERT beide in den INSERT -> PK-Konflikt 500.
-    await db.execute(
-        pg_insert(ImageEdit)
-        .values(image_id=image_id, state=state)
-        .on_conflict_do_update(
-            index_elements=[ImageEdit.image_id],
-            set_={"state": state, "updated_at": func.now()},
+    # Beide Varianten sind atomar (kein SELECT-then-WRITE): zwei parallele
+    # Saves mit derselben Revision -> genau einer gewinnt, der andere 409.
+    if expected == 0:
+        stmt = (
+            pg_insert(ImageEdit)
+            .values(image_id=image_id, state=state, revision=1)
+            .on_conflict_do_nothing(index_elements=[ImageEdit.image_id])
+            .returning(ImageEdit.revision)
         )
-    )
+    else:
+        stmt = (
+            sa_update(ImageEdit)
+            .where(ImageEdit.image_id == image_id, ImageEdit.revision == expected)
+            .values(state=state, revision=expected + 1, updated_at=func.now())
+            .returning(ImageEdit.revision)
+            .execution_options(synchronize_session=False)
+        )
+    new_revision = (await db.execute(stmt)).scalar_one_or_none()
+    if new_revision is None:
+        current = (
+            await db.execute(
+                select(ImageEdit.revision).where(ImageEdit.image_id == image_id)
+            )
+        ).scalar_one_or_none()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "Der Bearbeitungsstand wurde inzwischen an anderer Stelle "
+                "geändert."
+            ),
+            headers={"ETag": _etag(current or 0)},
+        )
     await db.commit()
+    response.headers["ETag"] = _etag(new_revision)
+    return ImageEditSavedOut(revision=new_revision)
 
 
 _JPEG_MAGIC = b"\xff\xd8\xff"
@@ -636,7 +747,13 @@ async def put_image_thumbnail(
     locked = (
         await db.execute(
             select(Image)
-            .where(Image.id == image_id, Image.user_id == user.id)
+            .where(
+                Image.id == image_id,
+                Image.user_id == user.id,
+                # Parallel geloescht (Soft-State 'failed'): keinen neuen Satz
+                # an eine sterbende Row haengen.
+                Image.upload_state == "ready",
+            )
             .with_for_update()
             .execution_options(populate_existing=True)
         )
@@ -667,8 +784,12 @@ async def delete_image(
     db: AsyncSession = Depends(get_db),
     storage: StorageService = Depends(get_storage),
 ) -> None:
+    # Row sperren (Security-Audit 2026-11): serialisiert parallele DELETEs,
+    # confirm und den Thumbnail-Commit desselben Bildes.
     result = await db.execute(
-        select(Image).where(Image.id == image_id, Image.user_id == user.id)
+        select(Image)
+        .where(Image.id == image_id, Image.user_id == user.id)
+        .with_for_update()
     )
     image = result.scalar_one_or_none()
     if image is None:
@@ -678,8 +799,8 @@ async def delete_image(
     # Vom Bild abgeleitete Marketplace-Vorschauen VOR dem S3-Delete des
     # Originals entkoppeln — der User erwartet, dass das Motiv nach dem
     # Loeschen nirgends mehr auftaucht, auch wenn das Original-Delete
-    # scheitert (Row bleibt dann als 'failed' stehen, die Vorschau nicht).
-    # (presets.preview_image_id wird per FK ON DELETE SET NULL geleert.)
+    # scheitert. (presets.preview_image_id wird per FK ON DELETE SET NULL
+    # geleert.)
     derived = (
         await db.execute(
             select(Preset).where(
@@ -690,37 +811,39 @@ async def delete_image(
     stale_preview_keys = [p.preview_key for p in derived if p.preview_key]
     for p in derived:
         p.preview_key = None
-    # H2a: Vorschaubilder des Bildes verschwinden in beiden Pfaden (Erfolg
-    # und 'failed') — nach dem Commit, best effort.
+    # H2a: Vorschaubilder des Bildes verschwinden in jedem Fall.
     thumb_keys = (image.thumb_key, image.preview_key)
     image.thumb_key = None
     image.preview_key = None
 
+    # Soft-State zuerst committen, DANN S3 loeschen: scheitert spaeter das
+    # S3-Delete oder der finale Commit, bleibt eine 'failed'-Row (nicht in
+    # der Bibliothek, nicht bestaetigbar), die der Janitor samt Objekten
+    # wegraeumt (prune_pending_uploads) — nie eine 'ready'-Row ohne Original.
+    image.upload_state = "failed"
+    await db.commit()
+    for key in stale_preview_keys:
+        await delete_preview_object(storage, key)
+    await _delete_thumb_objects(storage, *thumb_keys)
+
     try:
         await run_in_threadpool(storage.delete, image.bucket_key)
-        # Staging-Rest (z.B. erneuter PUT mit der alten Upload-URL) mit weg.
+        # Staging-Rest (z.B. spaeter POST mit der alten Policy) mit weg.
         await run_in_threadpool(
             storage.delete, storage.staging_key_for(image.bucket_key)
         )
     except Exception as exc:
-        # S3-Fehler: DB-Row als 'failed' markieren statt sie zu loeschen —
-        # sonst entstuende ein verwaistes S3-Object ohne DB-Referenz, das nie
-        # wieder aufgeraeumt wird. Der Janitor sammelt 'failed'-Rows aelter als
-        # TTL nachtraeglich ein. Kontrolliertes 502 (statt nacktem 500), damit
-        # der Client einen Retry-Hinweis bekommt; erneute DELETE-Calls
-        # funktionieren idempotent.
-        image.upload_state = "failed"
-        await db.commit()
-        for key in stale_preview_keys:
-            await delete_preview_object(storage, key)
-        await _delete_thumb_objects(storage, *thumb_keys)
+        # Kontrolliertes 502 (statt nacktem 500), damit der Client einen
+        # Retry-Hinweis bekommt; erneute DELETE-Calls funktionieren
+        # idempotent, sonst raeumt der Janitor die 'failed'-Row ab.
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="Speicher-Backend nicht erreichbar — bitte erneut versuchen.",
         ) from exc
 
-    await db.delete(image)
+    await db.execute(
+        sa_delete(Image)
+        .where(Image.id == image.id, Image.upload_state == "failed")
+        .execution_options(synchronize_session="fetch")
+    )
     await db.commit()
-    for key in stale_preview_keys:
-        await delete_preview_object(storage, key)
-    await _delete_thumb_objects(storage, *thumb_keys)

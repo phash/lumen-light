@@ -21,6 +21,18 @@
 # Gemeinsame Container-Haertung: keine Privilege-Escalation via setuid,
 # json-file-Logrotation. Ressourcen-Limits pro Service (shared VPS: ein
 # Ausreisser darf nicht den ganzen Host in den OOM treiben).
+#
+# Images: per Tag UND Digest gepinnt (Audit 2026-11-28, A08) — `pull`/`build
+# --pull` in deploy.sh holt exakt diese Images, kein stiller Tag-Wechsel.
+# Aktualisieren: docker buildx imagetools inspect <image>:<tag> \
+#   --format '{{json .Manifest.Digest}}'  -> Tag + Digest gemeinsam ersetzen
+# (Dependabot "docker-compose" kann das ebenfalls). Basis-Images der Builds
+# stehen in backend/Dockerfile und frontend/Dockerfile.
+#
+# read_only: Root-FS aller Container ausser Keycloak schreibgeschuetzt, nur
+# Volumes + kleine tmpfs beschreibbar. Keycloak bleibt beschreibbar: `start`
+# ohne `--optimized` baut beim Start nach /opt/keycloak/lib/quarkus (dafuer
+# braeuchte es ein eigenes, vorgebautes KC-Image).
 x-hardening: &hardening
   security_opt:
     - no-new-privileges:true
@@ -33,7 +45,7 @@ x-hardening: &hardening
 services:
   lumen-db:
     <<: *hardening
-    image: postgres:16.15-alpine
+    image: postgres:16.15-alpine@sha256:aa6cb33cf4c19c765cefcf48d96176258800870a9a1e930ad126200f9d825139
     container_name: lumen-db
     restart: unless-stopped
     environment:
@@ -51,6 +63,10 @@ services:
       # Erst-Init: 01 legt die 'keycloak'-DB an, 02 die Rollen lumen_app /
       # keycloak samt Ownership.
       - ./initdb:/docker-entrypoint-initdb.d:ro
+    read_only: true
+    tmpfs:
+      - /var/run/postgresql:size=1m
+      - /tmp:size=16m
     # Entrypoint laeuft als root (chown/chmod auf PGDATA, dann su-exec auf
     # postgres) -> genau diese Capabilities, sonst keine.
     cap_drop:
@@ -80,12 +96,15 @@ services:
   # Counter (Re-Filling per regulaerem Traffic).
   lumen-redis:
     <<: *hardening
-    image: redis:7.4.11-alpine
+    image: redis:7.4.11-alpine@sha256:d9436322172a5b482c187bf1f363d3c4fea086fcca6b9c8a94de8f0f39ed3193
     container_name: lumen-redis
     restart: unless-stopped
     command: ["redis-server", "--save", "60", "1000", "--appendonly", "no"]
     volumes:
       - lumen-redis-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m
     # Entrypoint: chown auf /data (nur falls noetig) + su-exec auf redis.
     cap_drop:
       - ALL
@@ -110,7 +129,7 @@ services:
     <<: *hardening
     # 26.1 bekommt keine Security-Fixes mehr; KC migriert das DB-Schema beim
     # Start automatisch (vorher Backup ziehen, siehe deployment/backup.sh).
-    image: quay.io/keycloak/keycloak:26.8.1
+    image: quay.io/keycloak/keycloak:26.8.1@sha256:3f3c5f8e03c614774b4bd9173b88391fefa4153bfc010d8012d59ad825377332
     container_name: lumen-keycloak
     restart: unless-stopped
     command: ["start", "--import-realm"]
@@ -154,7 +173,7 @@ services:
   # Konfig-Datei im Repo enthaelt keine.
   lumen-garage:
     <<: *hardening
-    image: dxflrs/garage:v1.3.1
+    image: dxflrs/garage:v1.3.1@sha256:58e68794286868230708803e50495bfe7d1d1c7b696e0c2dee99b03c524fc960
     container_name: lumen-garage
     restart: unless-stopped
     command: ["/garage", "-c", "/etc/garage.toml", "server"]
@@ -165,6 +184,9 @@ services:
       - ../infra/garage/garage.prod.toml:/etc/garage.toml:ro
       - lumen-garage-meta:/var/lib/garage/meta
       - lumen-garage-data:/var/lib/garage/data
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m
     networks:
       - lumen-internal
     cap_drop:
@@ -177,7 +199,7 @@ services:
   # diesen Bucket, kein owner), Bucket. Stdlib-only Script aus dem Backend.
   lumen-garage-init:
     <<: *hardening
-    image: python:3.12-alpine
+    image: python:3.12.16-alpine@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89
     depends_on:
       - lumen-garage
     command: ["python", "/garage_init.py"]
@@ -189,6 +211,7 @@ services:
       GARAGE_S3_SECRET_ACCESS_KEY: ${GARAGE_S3_SECRET_ACCESS_KEY}
     volumes:
       - ../backend/scripts/garage_init.py:/garage_init.py:ro
+    read_only: true
     networks:
       - lumen-internal
     user: "65534:65534"
@@ -204,10 +227,12 @@ services:
     container_name: lumen-api
     restart: unless-stopped
     environment:
-      # Least-Privilege-Rolle lumen_app (Owner der App-DB, kein Superuser);
-      # Alembic laeuft beim Start ebenfalls als lumen_app (Review M1).
+      # Laufzeit-Rolle lumen_app: nur DML, kein DDL (Audit 2026-11-28).
+      # Migrationen laufen NICHT beim Start, sondern vorher per deploy.sh
+      # als Schema-Owner lumen_migrator (compose run ... alembic upgrade head).
       # Passwort hex (openssl rand -hex), sonst URL-Encoding noetig.
       DATABASE_URL: "postgresql+asyncpg://lumen_app:${LUMEN_DB_APP_PASSWORD:?LUMEN_DB_APP_PASSWORD fehlt}@lumen-db:5432/${POSTGRES_DB}"
+      LUMEN_MIGRATE_ON_START: "0"
       KEYCLOAK_ISSUER: ${KEYCLOAK_ISSUER}
       KEYCLOAK_AUDIENCE: ${KEYCLOAK_AUDIENCE}
       JWK_CACHE_SECONDS: ${JWK_CACHE_SECONDS:-600}
@@ -247,6 +272,11 @@ services:
         condition: service_completed_successfully
     networks:
       - lumen-internal
+    # Python schreibt keinen Bytecode (PYTHONDONTWRITEBYTECODE); Multipart-
+    # Uploads (Thumbnails, max 1 MiB) spoolen nach /tmp.
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
     cap_drop:
       - ALL
     mem_limit: 2g
@@ -265,6 +295,11 @@ services:
       # Frontend Run-Time-Config — wird vom VPS-Host bereitgestellt,
       # ueberschreibt das Default config.js im Image.
       - ./config.prod.js:/usr/share/nginx/html/config.js:ro
+    # nginx-unprivileged: PID + client_body/proxy-Temp unter /tmp. Grosse
+    # S3-Uploads laufen ungepuffert durch (proxy_request_buffering off).
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
     # caddy-proxy: einziger Eingang von Caddy. lumen-internal: Upstreams
     # API/Keycloak/Garage (siehe frontend/nginx.conf).
     networks:

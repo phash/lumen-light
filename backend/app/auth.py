@@ -25,7 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.database import get_db
-from app.models import AccountTombstone, Preset, User
+from app.models import AccountTombstone, KeycloakDeletion, Preset, User
 
 
 logger = logging.getLogger(__name__)
@@ -492,6 +492,59 @@ async def _reject_if_tombstoned(db: AsyncSession, sub: str, iat: Any) -> bool:
     return tomb.banned
 
 
+_DELETION_PENDING_DETAIL = (
+    "Die Löschung deines Kontos wird noch abgeschlossen — "
+    "bitte melde dich später erneut an."
+)
+
+# Runde 2: der Janitor hat aufgegeben (attempts >= Maximum) — Warten hilft
+# dann nicht mehr, der User braucht einen anderen Hinweis.
+_DELETION_GIVEN_UP_DETAIL = (
+    "Die Löschung deines Kontos konnte nicht automatisch abgeschlossen "
+    "werden — bitte kontaktiere den Support."
+)
+
+
+async def _settle_pending_keycloak_deletion(db: AsyncSession, sub: str) -> None:
+    """B-7 (Audit 2026-11-28): vor dem Neu-Provisionieren eine noch offene
+    KC-Loeschung aus DELETE /me (keycloak_deletions) aufloesen.
+
+    - Service-Account konfiguriert: die Loeschung WIRD nachgeholt (Janitor
+      mit Backoff). Neu provisionieren ist dann verboten (403), sonst
+      loescht der Janitor spaeter das KC-Konto eines wieder aktiven Users
+      und seine neuen Daten verwaisen (nicht mehr exportier-/loeschbar).
+      Die Loeschabsicht (Art. 17) gewinnt; nach erfolgreicher KC-Loeschung
+      kann sich der User neu registrieren (neuer sub).
+    - Nicht konfiguriert: die Loeschung kann nie laufen, der KC-Account
+      bleibt ohnehin bestehen. Ein erneuter Login (Token NACH der Loeschung
+      ausgestellt, siehe _reject_if_tombstoned) provisioniert frisch und
+      storniert die Vormerkung in derselben Transaktion — sonst traefe sie
+      das aktive Konto, sobald die Credentials spaeter gesetzt werden.
+
+    Kein Abgleich der KC-User-ID noetig: sub IST die KC-User-ID, und ein
+    gueltiger Token nach deleted_at beweist, dass genau dieses KC-Konto
+    noch existiert und aktiv ist."""
+    from app import keycloak_admin
+
+    pending = (
+        await db.execute(
+            select(KeycloakDeletion).where(KeycloakDeletion.keycloak_sub == sub)
+        )
+    ).scalar_one_or_none()
+    if pending is None:
+        return
+    if keycloak_admin.is_configured():
+        # Lokaler Import wie oben: janitor zieht Storage/boto3 nach.
+        from app.janitor import KEYCLOAK_DELETE_MAX_ATTEMPTS
+
+        given_up = pending.attempts >= KEYCLOAK_DELETE_MAX_ATTEMPTS
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=_DELETION_GIVEN_UP_DETAIL if given_up else _DELETION_PENDING_DETAIL,
+        )
+    await db.delete(pending)
+
+
 async def _get_or_create_user(
     db: AsyncSession, sub: str, email: str, iat: Any = None
 ) -> User:
@@ -499,6 +552,7 @@ async def _get_or_create_user(
     user = result.scalar_one_or_none()
     if user is None:
         banned = await _reject_if_tombstoned(db, sub, iat)
+        await _settle_pending_keycloak_deletion(db, sub)
         user = User(keycloak_sub=sub, email=email, is_disabled=banned)
         db.add(user)
         try:
@@ -604,6 +658,41 @@ async def current_user_allow_disabled(
     darf seine Daten weiterhin exportieren und loeschen (Art. 15/17/20)."""
     user, _ = await _resolve_user(creds, db)
     return user
+
+
+# Re-Authentifizierung fuer DELETE /me: die letzte interaktive Anmeldung
+# (OIDC-Claim auth_time) darf hoechstens so alt sein. Die SPA erzwingt sie
+# per signinRedirect({prompt: "login", max_age: 0}).
+REAUTH_MAX_AGE_SECONDS = 300
+# Toleranz gegen Clock-Skew KC <-> API (wie leeway beim JWT-Decode).
+_AUTH_TIME_SKEW_SECONDS = 30
+
+
+def has_recent_authentication(
+    payload: dict[str, Any],
+    *,
+    max_age: int = REAUTH_MAX_AGE_SECONDS,
+    now: float | None = None,
+) -> bool:
+    """True, wenn auth_time vorhanden und nicht aelter als max_age ist.
+    Fehlt der Claim (z.B. Direct-Grant-Token) oder liegt er in der Zukunft,
+    gilt die Anmeldung als nicht frisch (fail closed)."""
+    auth_time = payload.get("auth_time")
+    if isinstance(auth_time, bool) or not isinstance(auth_time, (int, float)):
+        return False
+    current = time.time() if now is None else now
+    if auth_time > current + _AUTH_TIME_SKEW_SECONDS:
+        return False
+    return current - auth_time <= max_age
+
+
+async def current_user_and_claims_allow_disabled(
+    creds: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    db: AsyncSession = Depends(get_db),
+) -> tuple[User, dict[str, Any]]:
+    """Wie current_user_allow_disabled, liefert zusaetzlich die verifizierten
+    Token-Claims (DELETE /me prueft damit auth_time)."""
+    return await _resolve_user(creds, db)
 
 
 async def current_admin(

@@ -44,7 +44,7 @@ function makeFakeApi(): FakeApi {
       feedbackOpenCount: 0,
       reportOpenCount: 3,
     }),
-    adminListUsers: vi.fn().mockResolvedValue([]),
+    adminListUsers: vi.fn().mockResolvedValue({ items: [], total: 0 }),
     adminListReportedPresets: vi.fn().mockResolvedValue([reported]),
     adminClearPresetReports: vi.fn().mockResolvedValue({}),
     adminPatchUser: vi.fn().mockResolvedValue({ id: "u-9", isDisabled: true }),
@@ -137,7 +137,7 @@ describe("Admin Fokus und Bestaetigungen", () => {
 
   it("Nutzer sperren: Tabelle hat Caption, Region und benannte Buttons", async () => {
     const api = makeFakeApi();
-    api.adminListUsers.mockResolvedValue([USER]);
+    api.adminListUsers.mockResolvedValue({ items: [USER], total: 1 });
     api.adminPatchUser.mockResolvedValue({ ...USER, isDisabled: true });
     render(api);
     const toggle = await screen.findByTestId("admin-user-toggle-u-1");

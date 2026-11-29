@@ -1,0 +1,2 @@
+# Werkzeug fuer das Abhaengigkeits-Audit in ci.sh (eigene venv, nicht im App-Image).
+pip-audit==2.10.1

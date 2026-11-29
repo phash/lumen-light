@@ -12,6 +12,13 @@ der JSON-Statistik und fuehrt zu Exit-Code 1 (Cron-Alerting). Reine
 S3-Fehler innerhalb eines Schritts sind best effort (Zaehler, Exit 0) —
 der naechste Lauf versucht es wieder. TTL_MINUTES wird auf mindestens
 Policy-Gueltigkeit + Puffer angehoben.
+
+Parallel-Laeufe (Cron + Probelauf in deploy.sh, zweiter Host, haengender
+Lauf nach Host-Timeout) verhindert ein Postgres-Advisory-Lock auf
+Session-Ebene (pg_try_advisory_lock). Ist er gehalten, endet das Skript
+ohne Arbeit mit Exit 75 (EX_TEMPFAIL) und {"skipped": "lock"};
+deployment/janitor.sh wertet das als "uebersprungen" (kein Alarm). Der Lock
+endet spaetestens mit der Verbindung (Prozess-Ende, Timeout-Kill).
 """
 from __future__ import annotations
 
@@ -22,7 +29,8 @@ from collections.abc import Awaitable, Callable
 from datetime import timedelta
 from typing import Any
 
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from app.database import AsyncSessionLocal, engine
 from app.janitor import (
@@ -31,9 +39,16 @@ from app.janitor import (
     prune_retention,
     retry_keycloak_deletions,
     retry_storage_purges,
+    sweep_orphan_derivatives,
     sweep_stale_staging,
 )
 from app.storage import StorageService, get_storage
+
+
+# Fester Schluessel fuer pg_try_advisory_lock (bigint), nur vom Janitor genutzt.
+JANITOR_LOCK_KEY = 0x4C756D656E4A6E  # "LumenJn"
+# Exit-Code "uebersprungen, Lock gehalten" (sysexits EX_TEMPFAIL).
+EX_SKIPPED = 75
 
 
 Step = Callable[[AsyncSession, StorageService], Awaitable[dict[str, Any] | None]]
@@ -52,6 +67,10 @@ def _steps(ttl_minutes: int) -> list[tuple[str, Step]]:
     async def staging(db: AsyncSession, storage: StorageService) -> dict[str, Any]:
         r = await sweep_stale_staging(db, storage)
         return {"stagingDeleted": r.deleted, "stagingErrors": r.errors}
+
+    async def orphans(db: AsyncSession, storage: StorageService) -> dict[str, Any]:
+        r = await sweep_orphan_derivatives(db, storage)
+        return {"orphansDeleted": r.deleted, "orphanErrors": r.errors}
 
     async def purges(db: AsyncSession, storage: StorageService) -> dict[str, Any]:
         r = await retry_storage_purges(db, storage)
@@ -82,6 +101,7 @@ def _steps(ttl_minutes: int) -> list[tuple[str, Step]]:
     return [
         ("pending", pending),
         ("staging", staging),
+        ("orphans", orphans),
         ("purges", purges),
         ("retention", retention),
         ("keycloak", keycloak),
@@ -110,9 +130,36 @@ async def _run(ttl_minutes: int) -> int:
     return 1 if errors else 0
 
 
+async def _run_locked(ttl_minutes: int, eng: AsyncEngine | None = None) -> int:
+    """_run unter dem Advisory-Lock; gehaltener Lock = EX_SKIPPED ohne Arbeit.
+
+    Eigene Verbindung fuer den Lock, die Schritte nutzen ihre Sessions aus
+    dem Pool. Nach dem Lock-Erwerb wird committet: der Lock ist
+    session-level und ueberlebt das Transaktionsende, die Verbindung haengt
+    aber nicht "idle in transaction".
+    """
+    async with (eng or engine).connect() as conn:
+        got = (
+            await conn.execute(
+                text("SELECT pg_try_advisory_lock(:k)"), {"k": JANITOR_LOCK_KEY}
+            )
+        ).scalar_one()
+        await conn.commit()
+        if not got:
+            print(json.dumps({"ttlMinutes": ttl_minutes, "skipped": "lock", "errors": {}}))
+            return EX_SKIPPED
+        try:
+            return await _run(ttl_minutes)
+        finally:
+            await conn.execute(
+                text("SELECT pg_advisory_unlock(:k)"), {"k": JANITOR_LOCK_KEY}
+            )
+            await conn.commit()
+
+
 async def _main(ttl_minutes: int) -> int:
     try:
-        return await _run(ttl_minutes)
+        return await _run_locked(ttl_minutes)
     finally:
         await engine.dispose()
 

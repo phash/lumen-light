@@ -35,6 +35,25 @@ class StoredObject:
 # S3 DeleteObjects akzeptiert max. 1000 Keys pro Request.
 _DELETE_BATCH = 1000
 
+# Upload-Policies (Security-Audit 2026-11, B-4): kurz gueltig, damit eine
+# nach confirm/Reject weiterverwendete Policy nur ein kleines Zeitfenster
+# hat. GET-URLs behalten presigned_url_expires_in.
+UPLOAD_POLICY_MAX_SECONDS = 300
+# Erlaubte Unterschreitung der angekuendigten Groesse (Policy-Minimum und
+# confirm-Pruefung). Der Browser kuendigt die exakte Dateigroesse an; ohne
+# Minimum liesse sich ein winziges Objekt bestaetigen (Reservierung frei)
+# und die Policy danach fuer einen grossen, nicht gezaehlten Upload nutzen.
+UPLOAD_SIZE_TOLERANCE_BYTES = 64 * 1024
+
+
+def upload_policy_expires_in(settings: Settings) -> int:
+    return min(settings.presigned_url_expires_in, UPLOAD_POLICY_MAX_SECONDS)
+
+
+def min_upload_size(announced: int) -> int:
+    """Kleinste Objektgroesse, die zu einer Ankuendigung passt (>= 1)."""
+    return max(1, announced - UPLOAD_SIZE_TOLERANCE_BYTES)
+
 
 class StorageService:
     def __init__(self, settings: Settings) -> None:
@@ -107,19 +126,22 @@ class StorageService:
         """Pre-Signed POST (Browser-Form-Upload). Anders als ein Pre-Signed PUT
         traegt die signierte Policy ein content-length-range — S3 lehnt
         groessere Bodies ab, bevor sie im Bucket landen. Key und Content-Type
-        sind ebenfalls an die Policy gebunden (kein Umschreiben im Formular)."""
+        sind ebenfalls an die Policy gebunden (kein Umschreiben im Formular).
+        Minimum = angekuendigte Groesse minus Toleranz, Gueltigkeit hoechstens
+        UPLOAD_POLICY_MAX_SECONDS (B-4)."""
+        expires_in = upload_policy_expires_in(self._settings)
         post = self._presign_client.generate_presigned_post(
             Bucket=self.bucket,
             Key=key,
             Fields={"Content-Type": content_type},
             Conditions=[
-                ["content-length-range", 1, max_size],
+                ["content-length-range", min_upload_size(max_size), max_size],
                 {"Content-Type": content_type},
             ],
-            ExpiresIn=self._settings.presigned_url_expires_in,
+            ExpiresIn=expires_in,
         )
         fields = {k: str(v) for k, v in post["fields"].items()}
-        return post["url"], fields, self._settings.presigned_url_expires_in
+        return post["url"], fields, expires_in
 
     def make_preview_key(self, user_id: UUID, preset_id: UUID) -> str:
         """<user_id>/previews/<preset_id>-<version>.jpg — serverseitig

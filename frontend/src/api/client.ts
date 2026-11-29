@@ -265,6 +265,12 @@ export interface ImageEditState {
   manualLensOverride: boolean;
 }
 
+/** GET /images/{id}/edit: gespeicherter Stand plus Revision (optimistisches
+ *  Locking, Security-Audit 2026-11). */
+export interface StoredImageEdit extends ImageEditState {
+  revision: number;
+}
+
 export type GetUserFn = () => OidcUser | null | undefined;
 
 export type ImageStateFilter = "ready" | "pending" | "all";
@@ -359,15 +365,23 @@ export interface ApiClient {
   confirmUpload(id: string): Promise<Image>;
   getImageUrl(id: string): Promise<ImageUrl>;
   deleteImage(id: string): Promise<void>;
-  /** Gespeicherten Bearbeitungsstand laden; null wenn keiner existiert (404). */
-  getImageEdit(id: string): Promise<ImageEditState | null>;
-  /** Bearbeitungsstand speichern (Upsert) — debounced Autosave aus dem Editor.
+  /** Gespeicherten Bearbeitungsstand laden; null wenn keiner existiert (404).
+   *  Merkt sich die Revision fuer den naechsten putImageEdit. */
+  getImageEdit(id: string): Promise<StoredImageEdit | null>;
+  /** Bearbeitungsstand speichern — debounced Autosave aus dem Editor.
+   *  Schickt die zuletzt bekannte Revision mit (0 = noch kein Stand); hat
+   *  jemand anderes inzwischen gespeichert, kommt ApiError 409 und der
+   *  Aufrufer laedt per getImageEdit neu.
+   *  Saves pro Bild laufen nacheinander: ein neuer PUT wartet auf den
+   *  laufenden und nutzt dessen Revision (nie geraten).
    *  `keepalive` laesst den Request das Entladen der Seite ueberleben
-   *  (Flush bei pagehide/Unmount). */
+   *  (Flush bei Unmount/Bildwechsel). `unloading` (pagehide): sofort mit
+   *  der zuletzt bestaetigten Revision senden statt zu warten; ein 409 ist
+   *  dann hingenommen, der naechste Load zeigt den Server-Stand. */
   putImageEdit(
     id: string,
     state: ImageEditState,
-    options?: { keepalive?: boolean },
+    options?: { keepalive?: boolean; unloading?: boolean },
   ): Promise<void>;
   /** H2a: Vorschaubild (JPEG, max. 1 MB) hochladen; der Server kodiert es
    *  neu (400/1600 px) und ersetzt den bisherigen Satz. */
@@ -387,10 +401,14 @@ export interface ApiClient {
   submitFeedback(payload: FeedbackPayload): Promise<{ id: string | null }>;
 
   // Admin
-  adminListUsers(): Promise<AdminUser[]>;
+  /** Eine Seite der Nutzerliste; `total` aus X-Total-Count. */
+  adminListUsers(page?: PageQuery): Promise<Paged<AdminUser>>;
   adminPatchUser(id: string, isDisabled: boolean): Promise<AdminUser>;
   adminStats(): Promise<AdminStats>;
-  adminListFeedback(status?: AdminFeedbackStatus): Promise<AdminFeedback[]>;
+  adminListFeedback(
+    status?: AdminFeedbackStatus,
+    page?: PageQuery,
+  ): Promise<Paged<AdminFeedback>>;
   adminPatchFeedback(id: string, payload: AdminFeedbackPatch): Promise<AdminFeedback>;
   adminListReportedPresets(): Promise<AdminReportedPreset[]>;
   adminClearPresetReports(id: string): Promise<Preset>;
@@ -406,6 +424,18 @@ export interface FeedbackPayload {
   /** Honeypot — UI laesst leer, Bots fuellen. Wird vom Backend silent
    *  verworfen, falls nicht-leer. */
   website?: string;
+}
+
+/** Seitenauswahl fuer paginierte Listen (Backend: limit/offset). */
+export interface PageQuery {
+  limit?: number;
+  offset?: number;
+}
+
+/** Eine Seite plus Gesamtzahl (Header X-Total-Count). */
+export interface Paged<T> {
+  items: T[];
+  total: number;
 }
 
 export interface AdminUser {
@@ -479,8 +509,143 @@ const IMAGE_PAGE_LIMIT = 500;
 export function createApiClient(options: ApiClientOptions): ApiClient {
   const fetchImpl = options.fetch ?? fetch;
   const base = options.baseUrl.replace(/\/$/, "");
+  // Edit-Revisionen pro Bild (Security-Audit 2026-11, Runde 3): zuletzt
+  // bestaetigte Revision und die Kette der laufenden PUTs. Revisionen werden
+  // nie geraten: ein neuer PUT wartet auf den laufenden und nimmt dessen
+  // zurueckgegebene Revision; scheitert der, nimmt er dieselbe Revision wie
+  // der gescheiterte (bei 409 also sicher wieder 409 — ein dazwischen
+  // speicherndes Geraet X wird nie still ueberschrieben).
+  const editRevisions = new Map<string, number>();
+  // Ende der Kette pro Bild: liefert die Revision fuer den naechsten PUT.
+  const editChains = new Map<string, Promise<number>>();
+  // Lade-Generation pro Bild: jedes Laden zaehlt hoch. Ein PUT, der vor dem
+  // Laden eingereiht wurde, darf die bestaetigte Revision danach nicht mehr
+  // anheben (sein Stand ist nicht der geladene).
+  const editLoadGen = new Map<string, number>();
+
+  /** Ein PUT mit fester Revision. Liefert die neue Revision (alter Server
+   *  ohne Body: die gesendete). */
+  async function sendImageEdit(
+    id: string,
+    state: ImageEditState,
+    revision: number,
+    keepalive: boolean,
+    loadGen: number,
+  ): Promise<number> {
+    // undefined: alter Server (204 ohne Body) — dann bleibt die Revision.
+    const saved = await request<{ revision: number } | undefined>(
+      `/images/${encodeURIComponent(id)}/edit?revision=${revision}`,
+      {
+        method: "PUT",
+        body: JSON.stringify(state),
+        ...(keepalive ? { keepalive: true } : {}),
+      },
+    );
+    if (!saved) return revision;
+    // Antworten koennen sich ueberholen: nie auf eine aeltere zurueck. Nach
+    // einem Laden zaehlt nur noch die geladene Revision.
+    if (
+      loadGen === (editLoadGen.get(id) ?? 0) &&
+      saved.revision > (editRevisions.get(id) ?? 0)
+    ) {
+      editRevisions.set(id, saved.revision);
+    }
+    return saved.revision;
+  }
+
+  /** Haengt `tail` als neues Kettenende an und raeumt es danach weg. */
+  function setEditChain(id: string, tail: Promise<number>): void {
+    editChains.set(id, tail);
+    void tail.then(() => {
+      if (editChains.get(id) === tail) editChains.delete(id);
+    });
+  }
+
+  /** Nach einem Laden: PUTs, die danach kommen, bauen GENAU auf dem
+   *  geladenen Stand auf. Schon eingereihte PUTs behalten ihre Basis (sie
+   *  enthalten den alten Stand), spaetere warten auf sie und senden dann die
+   *  geladene Revision. Landet ein eingereihter PUT erst nach dem Laden, ist
+   *  sein Stand nicht im Editor: der naechste Save bekommt 409, statt ihn
+   *  still zu ueberschreiben. War er schon vor dem Laden fertig, enthaelt
+   *  die geladene Revision ihn ohnehin. */
+  function rebaseEditRevision(id: string, loaded: number): void {
+    editLoadGen.set(id, (editLoadGen.get(id) ?? 0) + 1);
+    editRevisions.set(id, loaded);
+    const prev = editChains.get(id);
+    if (prev) setEditChain(id, prev.then(() => loaded));
+  }
+
+  function putImageEditChained(
+    id: string,
+    state: ImageEditState,
+    opts: { keepalive?: boolean; unloading?: boolean } | undefined,
+  ): Promise<void> {
+    const keepalive = opts?.keepalive ?? false;
+    const prev = editChains.get(id);
+    const confirmed = editRevisions.get(id) ?? 0;
+    const loadGen = editLoadGen.get(id) ?? 0;
+    // Ausgang eines PUT fuer die Kette: neue Revision oder null (gescheitert).
+    const outcome = (put: Promise<number>) =>
+      put.then(
+        (rev) => rev,
+        () => null,
+      );
+    if (opts?.unloading) {
+      // pagehide: warten geht nicht mehr, die Seite ist gleich weg. Sofort
+      // mit der zuletzt BESTAETIGTEN Revision senden; hat ein laufender Save
+      // inzwischen geklappt, kommt 409 und der Server behaelt den neueren
+      // Stand — der naechste Load zeigt ihn (Konflikt statt Raten).
+      const put = sendImageEdit(id, state, confirmed, keepalive, loadGen);
+      // Lebt die Seite doch weiter (bfcache), warten spaetere PUTs auf beide.
+      setEditChain(
+        id,
+        Promise.all([prev ?? Promise.resolve(confirmed), outcome(put)]).then(
+          ([prevRev, own]) => (own === null ? prevRev : Math.max(own, prevRev)),
+        ),
+      );
+      return put.then(() => undefined);
+    }
+    // Sonst: auf den laufenden PUT warten und dessen Revision nehmen (bei
+    // dessen Scheitern dieselbe Revision, die er selbst geschickt hat).
+    // Ohne laufenden PUT sofort (synchron) senden, damit die Reihenfolge
+    // der Requests der Aufrufreihenfolge entspricht.
+    const base = prev ?? Promise.resolve(confirmed);
+    const put = prev
+      ? prev.then((revision) => sendImageEdit(id, state, revision, keepalive, loadGen))
+      : sendImageEdit(id, state, confirmed, keepalive, loadGen);
+    setEditChain(
+      id,
+      Promise.all([base, outcome(put)]).then(([baseRev, own]) => own ?? baseRev),
+    );
+    return put.then(() => undefined);
+  }
 
   async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+    const res = await send(path, init);
+    if (res.status === 204) {
+      return undefined as T;
+    }
+    return (await res.json()) as T;
+  }
+
+  /** GET einer paginierten Liste: Seite + Gesamtzahl aus X-Total-Count.
+   *  Fehlt der Header, ist die Seite die letzte (offset + Laenge). */
+  async function requestPage<T>(
+    path: string,
+    params: URLSearchParams,
+    page: PageQuery,
+  ): Promise<Paged<T>> {
+    if (page.limit !== undefined) params.set("limit", String(page.limit));
+    if (page.offset !== undefined) params.set("offset", String(page.offset));
+    const qs = params.toString();
+    const res = await send(`${path}${qs ? `?${qs}` : ""}`);
+    const items = (await res.json()) as T[];
+    const header = Number.parseInt(res.headers.get("X-Total-Count") ?? "", 10);
+    const total = Number.isFinite(header) ? header : (page.offset ?? 0) + items.length;
+    return { items, total };
+  }
+
+  async function send(path: string, init: RequestInit = {}): Promise<Response> {
     const headers = new Headers(init.headers);
     const user = options.getUser();
     if (user?.access_token) {
@@ -514,10 +679,7 @@ export function createApiClient(options: ApiClientOptions): ApiClient {
         typeof body.code === "string" ? body.code : undefined,
       );
     }
-    if (res.status === 204) {
-      return undefined as T;
-    }
-    return (await res.json()) as T;
+    return res;
   }
 
   return {
@@ -580,19 +742,19 @@ export function createApiClient(options: ApiClientOptions): ApiClient {
       request<void>(`/images/${encodeURIComponent(id)}`, { method: "DELETE" }),
     getImageEdit: async (id) => {
       try {
-        return await request<ImageEditState>(`/images/${encodeURIComponent(id)}/edit`);
+        const edit = await request<StoredImageEdit>(`/images/${encodeURIComponent(id)}/edit`);
+        rebaseEditRevision(id, edit.revision);
+        return edit;
       } catch (err) {
         // 404 = noch kein gespeicherter Stand -> Editor startet frisch.
-        if (err instanceof ApiError && err.status === 404) return null;
+        if (err instanceof ApiError && err.status === 404) {
+          rebaseEditRevision(id, 0);
+          return null;
+        }
         throw err;
       }
     },
-    putImageEdit: (id, state, opts) =>
-      request<void>(`/images/${encodeURIComponent(id)}/edit`, {
-        method: "PUT",
-        body: JSON.stringify(state),
-        ...(opts?.keepalive ? { keepalive: true } : {}),
-      }),
+    putImageEdit: (id, state, opts) => putImageEditChained(id, state, opts),
     putImageThumbnail: (id, jpeg) => {
       const form = new FormData();
       form.append("file", jpeg, "thumbnail.jpg");
@@ -642,16 +804,18 @@ export function createApiClient(options: ApiClientOptions): ApiClient {
         body: JSON.stringify(payload),
       }),
 
-    adminListUsers: () => request<AdminUser[]>("/admin/users"),
+    adminListUsers: (page = {}) =>
+      requestPage<AdminUser>("/admin/users", new URLSearchParams(), page),
     adminPatchUser: (id, isDisabled) =>
       request<AdminUser>(`/admin/users/${encodeURIComponent(id)}`, {
         method: "PATCH",
         body: JSON.stringify({ isDisabled }),
       }),
     adminStats: () => request<AdminStats>("/admin/stats"),
-    adminListFeedback: (status) => {
-      const qs = status ? `?status_filter=${status}` : "";
-      return request<AdminFeedback[]>(`/admin/feedback${qs}`);
+    adminListFeedback: (status, page = {}) => {
+      const p = new URLSearchParams();
+      if (status) p.set("status_filter", status);
+      return requestPage<AdminFeedback>("/admin/feedback", p, page);
     },
     adminPatchFeedback: (id, payload) =>
       request<AdminFeedback>(`/admin/feedback/${encodeURIComponent(id)}`, {

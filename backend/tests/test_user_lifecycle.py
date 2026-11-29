@@ -240,11 +240,11 @@ async def test_export_me_includes_feedback_edit_state_and_geometry(client, user_
 
     # Editor-Bearbeitungsstand speichern.
     put = await client.put(
-        f"/api/v1/images/{image_id}/edit",
+        f"/api/v1/images/{image_id}/edit?revision=0",
         headers=user_a["headers"],
         json={"adjustments": {"exposure": 0.42}, "straightenAngle": 0.05},
     )
-    assert put.status_code == 204, put.text
+    assert put.status_code == 200, put.text
 
     # Preset MIT Geometrie anlegen.
     preset = await client.post(

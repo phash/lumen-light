@@ -1,5 +1,11 @@
-"""Alembic environment configuration (async)."""
+"""Alembic environment configuration (async).
+
+DB-URL: MIGRATION_DATABASE_URL (Rolle lumen_migrator = Schema-Owner, setzt
+deploy.sh fuer den Migrationslauf), sonst settings.database_url (Dev, Tests).
+Die Laufzeit-Rolle lumen_app hat in Prod nur DML-Rechte.
+"""
 import asyncio
+import os
 from logging.config import fileConfig
 
 from alembic import context
@@ -13,17 +19,21 @@ from app import models  # noqa: F401  (Modelle laden, damit metadata sie kennt)
 
 
 config = context.config
-config.set_main_option("sqlalchemy.url", settings.database_url)
+database_url = os.environ.get("MIGRATION_DATABASE_URL") or settings.database_url
+# ConfigParser-Interpolation: % in Passwoertern verdoppeln.
+config.set_main_option("sqlalchemy.url", database_url.replace("%", "%%"))
 
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+    # Bestehende Logger (app.*) nicht abschalten, wenn Alembic im selben
+    # Prozess laeuft (Tests, eingebettete Migration).
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 target_metadata = Base.metadata
 
 
 def run_migrations_offline() -> None:
     context.configure(
-        url=settings.database_url,
+        url=database_url,
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
