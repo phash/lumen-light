@@ -8,6 +8,8 @@
 pub mod js;
 
 pub mod adjustments;
+pub mod auto_adjust;
+pub mod histogram;
 pub mod lens;
 pub mod lens_profile;
 pub mod mask;

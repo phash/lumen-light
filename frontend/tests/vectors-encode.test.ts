@@ -32,4 +32,16 @@ describe("Referenzvektor-Vergleich", () => {
     expect(fixturesEquivalent(encodeFixture("m", cases(0)), encodeFixture("m", cases(-0)))).toBe(false);
     expect(fixturesEquivalent(encodeFixture("m", cases(0)), encodeFixture("m", cases(1e-300)))).toBe(false);
   });
+
+  it("Zahlen-Arrays stehen in einer Zeile, Ergebnis bleibt gleichwertiges JSON", () => {
+    const c = [{ fn: "f", name: "n", input: { xs: [1, -0, NaN], o: {}, l: [] }, output: [[1, 2], { a: null }] }];
+    const text = encodeFixture("m", c);
+    expect(text).toContain('"xs": [1, "-0", "NaN"]');
+    expect(text).toContain("[1, 2]");
+    expect(JSON.parse(text)).toEqual(
+      JSON.parse(JSON.stringify({ generator: "frontend/scripts/vectors", module: "m", cases: c }, (_k, v: unknown) =>
+        typeof v === "number" && Number.isNaN(v) ? "NaN" : Object.is(v, -0) ? "-0" : v,
+      )),
+    );
+  });
 });

@@ -31,8 +31,31 @@ function replacer(_key: string, value: unknown): unknown {
   return value;
 }
 
+// Wie JSON.stringify(_, _, 2), aber Arrays nur aus Zahlen/Strings/null/bool
+// in einer Zeile: haelt das Fixture-Budget (Builder-Ruling 13) ein, ohne das
+// Format fuer den Rust-Leser zu aendern.
+function pretty(v: unknown, indent: string): string {
+  if (v === null || typeof v !== "object") return JSON.stringify(v);
+  const inner = `${indent}  `;
+  if (Array.isArray(v)) {
+    if (v.length === 0) return "[]";
+    if (v.every((x) => x === null || typeof x !== "object")) {
+      return `[${v.map((x) => JSON.stringify(x)).join(", ")}]`;
+    }
+    return `[\n${v.map((x) => inner + pretty(x, inner)).join(",\n")}\n${indent}]`;
+  }
+  const entries = Object.entries(v as Record<string, unknown>);
+  if (entries.length === 0) return "{}";
+  const body = entries.map(([k, x]) => `${inner}${JSON.stringify(k)}: ${pretty(x, inner)}`);
+  return `{\n${body.join(",\n")}\n${indent}}`;
+}
+
 export function encodeFixture(module: string, cases: Case[]): string {
-  return `${JSON.stringify({ generator: "frontend/scripts/vectors", module, cases }, replacer, 2)}\n`;
+  // Erst ueber JSON.stringify normalisieren (Replacer, undefined weg, toJSON).
+  const plain: unknown = JSON.parse(
+    JSON.stringify({ generator: "frontend/scripts/vectors", module, cases }, replacer),
+  );
+  return `${pretty(plain, "")}\n`;
 }
 
 // Math.pow/Math.log2 runden je nach Node-Build (libm) im letzten Bit
@@ -85,4 +108,22 @@ export function writeFixture(module: string, cases: Case[]): void {
   if (same) return;
   mkdirSync(dir, { recursive: true });
   writeFileSync(path, text);
+}
+
+// Binaere Beilage (z. B. RGBA8-Puffer ueber 64x64, Builder-Ruling 13) neben den
+// Fixtures. Nur ganze Bytes, daher exakter Vergleich im Pruefmodus.
+export function writeSidecar(file: string, bytes: Uint8Array): void {
+  if (bytes.length === 0) throw new Error(`Beilage leer: ${file}`);
+  const dir = fixtureDir();
+  const path = `${dir}${file}`;
+  const current = existsSync(path) ? new Uint8Array(readFileSync(path)) : null;
+  const same =
+    current !== null && current.length === bytes.length && current.every((b, i) => b === bytes[i]);
+  if (process.env.LUMEN_VECTORS_CHECK === "1") {
+    if (!same) throw new Error(`Beilage veraltet: ${file}`);
+    return;
+  }
+  if (same) return;
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(path, bytes);
 }

@@ -2,9 +2,10 @@
 // Aufruf: pnpm vectors (schreiben) bzw. LUMEN_VECTORS_CHECK=1 pnpm vectors (Drift-Pruefung).
 import { expect, test } from "vitest";
 
-import { type Case, writeFixture } from "./encode";
+import { type Case, writeFixture, writeSidecar } from "./encode";
 
-type VectorModule = { cases: () => Case[] };
+// sidecars(): optionale Binaer-Beilagen, geschrieben als <module>-<name>.rgba.
+type VectorModule = { cases: () => Case[]; sidecars?: () => Record<string, Uint8Array> };
 
 const modules = import.meta.glob<VectorModule>(["./*.ts", "!./run.vectors.ts", "!./encode.ts"], {
   eager: true,
@@ -16,5 +17,8 @@ test("Referenzvektoren", () => {
   for (const [path, mod] of entries) {
     const module = path.replace(/^\.\//, "").replace(/\.ts$/, "");
     writeFixture(module, mod.cases());
+    for (const [name, bytes] of Object.entries(mod.sidecars?.() ?? {})) {
+      writeSidecar(`${module}-${name}.rgba`, bytes);
+    }
   }
 });
