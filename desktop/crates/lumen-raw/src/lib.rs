@@ -2,12 +2,18 @@
 //!
 //! Stufen: eingebettete JPEG-Vorschau, `half_size`-Decode, voller Decode.
 //! Decode-Einstellungen entsprechen `RAW_DECODE_SETTINGS` im Web-Editor.
+//! Eingang ist die `DecoderRegistry` (LibRaw fuer RAW, `image` fuer
+//! JPEG/PNG/TIFF), Antworten prueft der Host (`check_answer`).
 
 mod compression;
 mod decode;
+mod decoder;
 mod downscale;
 mod error;
 mod handle;
+mod image_decoder;
+mod libraw_decoder;
+mod meta;
 mod probe;
 mod source;
 pub mod testutil;
@@ -19,8 +25,15 @@ mod tiff;
 pub use compression::__nikon_compression_fundstelle;
 pub use compression::{RawCompression, nikon_compression};
 pub use decode::{decode, decode_bytes};
+pub use decoder::{
+    Claim, Decoder, DecoderRegistry, ImageSink, MAX_EDGE, MAX_META_BYTES, PixelFormat, TaskCx,
+    VecSink, check_answer, decode_preview_rgba8,
+};
 pub use downscale::box_downscale;
-pub use error::RawError;
+pub use error::{HE_UNSUPPORTED_MESSAGE, RawError};
+pub use image_decoder::ImageDecoder;
+pub use libraw_decoder::LibRawDecoder;
+pub use meta::RawMeta;
 pub use probe::{RawFormat, SourceFormat, detect_format, refine_format};
 pub use source::RawSource;
 #[doc(hidden)]
@@ -37,16 +50,6 @@ pub struct Rgb16Image {
     pub data: Vec<u16>,
 }
 
-/// Metadaten aus dem RAW.
-#[derive(Debug, Clone, PartialEq)]
-pub struct RawMeta {
-    pub make: String,
-    pub model: String,
-    pub focal_len: Option<f32>,
-    /// `true`, wenn LibRaw das Bild gemaess EXIF-Orientierung gedreht/gespiegelt hat.
-    pub orientation_applied: bool,
-}
-
 /// Decode-Stufe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecodeMode {
@@ -56,10 +59,13 @@ pub enum DecodeMode {
     Full,
 }
 
-/// Eingebettete JPEG-Vorschau aus dem RAW.
+/// Eingebettete JPEG-Vorschau aus dem RAW. Masse aus dem SOF des JPEG (wie
+/// gespeichert, vor der Drehung), `orientation` = EXIF-Orientierung 1..8 des
+/// RAW, die `decode_preview_rgba8` anwendet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmbeddedPreview {
     pub width: u32,
     pub height: u32,
+    pub orientation: u8,
     pub jpeg: Vec<u8>,
 }

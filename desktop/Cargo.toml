@@ -18,6 +18,10 @@ lumen-core = { path = "crates/lumen-core" }
 thiserror = "=2.0.21"
 libc = "=0.2.191"
 memmap2 = "=0.9.12"
+# Nicht-RAW-Quellen (Ruling 13/15): nur jpeg/png/tiff.
+image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png", "tiff"] }
+# EXIF fuer JPEG/TIFF/PNG (Ruling 11).
+kamadak-exif = "=0.6.2"
 serde_json = { version = "=1.0.154", features = ["float_roundtrip"] }
 cc = { version = "=1.12.0", features = ["parallel"] }
 bindgen = "=0.73.2"

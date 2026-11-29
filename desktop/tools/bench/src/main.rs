@@ -1,18 +1,28 @@
 //! Bench-Binary: Decode-Zeiten je Datei und GPU-Frame-Zeit auf dem Proxy.
 //!
-//! Aufruf: `lumen-bench [--runs N] [--out bench.json] <dateien...>`
+//! Aufruf: `lumen-bench [--runs N] [--out bench.json] [--preview-only] <dateien...>`
+//!
+//! `--preview-only` misst nur Stufe 1 (Ruling 16): Quelle oeffnen und die
+//! eingebettete Vorschau waehlen (`embedded_preview(_, 2560 | 1600 | groesste)`),
+//! dann `decode_preview_rgba8`, je Median aus `PREVIEW_RUNS` Laeufen.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::time::Instant;
 
 use lumen_gpu::{Developer, Gpu, SourceTexture, ToneParams};
-use lumen_raw::{DecodeMode, Rgb16Image, box_downscale, decode, embedded_preview_path};
+use lumen_raw::{
+    DecodeMode, DecoderRegistry, EmbeddedPreview, RawSource, Rgb16Image, box_downscale, decode,
+    decode_preview_rgba8, embedded_preview_path,
+};
 use serde_json::{Value, json};
 
 const PROXY_LONG_EDGE: u32 = 2560;
 const FRAME_RENDERS: usize = 200;
 const FRAME_WARMUP: usize = 5;
+const PREVIEW_RUNS: usize = 10;
+/// Mindestkanten der Vorschau-Messung; `u32::MAX` = groesste Vorschau.
+const PREVIEW_EDGES: [u32; 3] = [2560, 1600, u32::MAX];
 
 /// Median (bei gerader Anzahl Mittel der beiden mittleren Werte).
 fn median(v: &[f64]) -> f64 {
@@ -142,6 +152,52 @@ fn bench_file(path: &str, runs: usize) -> FileResult {
     }
 }
 
+/// Oeffnen + Vorschau waehlen und kopieren (Stufe 1 ohne Dekodieren).
+fn extract_preview(path: &str, min_long_edge: u32) -> Result<EmbeddedPreview, String> {
+    let src = RawSource::open(Path::new(path)).map_err(|e| e.to_string())?;
+    DecoderRegistry::with_builtin()
+        .embedded_preview(&src, min_long_edge)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "keine Vorschau".to_string())
+}
+
+/// Stufe 1 je Mindestkante: Extraktion, Dekodieren zu RGBA8 und beides zusammen.
+fn bench_preview(path: &str) -> Value {
+    let name = Path::new(path)
+        .file_name()
+        .map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned());
+    let mut out = Vec::new();
+    for min in PREVIEW_EDGES {
+        let edge = if min == u32::MAX {
+            json!("groesste")
+        } else {
+            json!(min)
+        };
+        let r = (|| -> Result<Value, String> {
+            let (extract, p) = time_runs(PREVIEW_RUNS, || extract_preview(path, min))?;
+            let (dec, (w, h, _)) = time_runs(PREVIEW_RUNS, || {
+                decode_preview_rgba8(&p).map_err(|e| e.to_string())
+            })?;
+            let (total, _) = time_runs(PREVIEW_RUNS, || {
+                let p = extract_preview(path, min)?;
+                decode_preview_rgba8(&p).map_err(|e| e.to_string())
+            })?;
+            Ok(json!({
+                "min_long_edge": edge,
+                "jpeg": [p.width, p.height],
+                "orientation": p.orientation,
+                "rgba": [w, h],
+                "jpeg_bytes": p.jpeg.len(),
+                "extract_ms": round2(extract),
+                "decode_ms": round2(dec),
+                "total_ms": round2(total),
+            }))
+        })();
+        out.push(r.unwrap_or_else(|e| json!({ "min_long_edge": edge, "error": e })));
+    }
+    json!({ "name": name, "runs": PREVIEW_RUNS, "previews": out })
+}
+
 /// Frame-Messung: Wandzeit je Render inkl. `poll(Wait)` (Timestamp-Query ist
 /// ueber die oeffentliche API von lumen-gpu nicht erreichbar, siehe `method`).
 fn bench_frame(src_img: &Rgb16Image) -> Result<Value, String> {
@@ -220,6 +276,7 @@ fn host_json() -> Value {
 struct Args {
     runs: usize,
     out: Option<String>,
+    preview_only: bool,
     files: Vec<String>,
 }
 
@@ -227,6 +284,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut a = Args {
         runs: 5,
         out: None,
+        preview_only: false,
         files: Vec::new(),
     };
     let mut it = args;
@@ -240,6 +298,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, String> {
                     .ok_or("--runs braucht eine Zahl > 0")?;
             }
             "--out" => a.out = Some(it.next().ok_or("--out braucht einen Pfad")?),
+            "--preview-only" => a.preview_only = true,
             s if s.starts_with("--") => return Err(format!("unbekannte Option {s}")),
             _ => a.files.push(arg),
         }
@@ -251,7 +310,9 @@ fn main() -> std::process::ExitCode {
     let args = match parse_args(std::env::args().skip(1)) {
         Ok(a) if !a.files.is_empty() => a,
         Ok(_) => {
-            eprintln!("Aufruf: lumen-bench [--runs N] [--out bench.json] <dateien...>");
+            eprintln!(
+                "Aufruf: lumen-bench [--runs N] [--out bench.json] [--preview-only] <dateien...>"
+            );
             return std::process::ExitCode::from(2);
         }
         Err(e) => {
@@ -259,6 +320,18 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::from(2);
         }
     };
+    if args.preview_only {
+        let files: Vec<Value> = args
+            .files
+            .iter()
+            .map(|p| {
+                eprintln!("[bench] Vorschau {p}");
+                bench_preview(p)
+            })
+            .collect();
+        let out = json!({ "host": host_json(), "preview_only": true, "files": files });
+        return write_out(&args, &out);
+    }
     let mut files = Vec::new();
     let mut biggest: Option<Rgb16Image> = None;
     for path in &args.files {
@@ -284,7 +357,12 @@ fn main() -> std::process::ExitCode {
         "files": files,
         "frame": frame,
     });
-    let text = serde_json::to_string_pretty(&out).unwrap_or_default();
+    write_out(&args, &out)
+}
+
+/// Schreibt das Ergebnis nach `--out` oder auf stdout.
+fn write_out(args: &Args, out: &Value) -> std::process::ExitCode {
+    let text = serde_json::to_string_pretty(out).unwrap_or_default();
     match &args.out {
         Some(p) => {
             if let Err(e) = std::fs::write(p, &text) {
@@ -339,6 +417,9 @@ mod tests {
             (a.runs, a.out.as_deref(), a.files.len()),
             (3, Some("x.json"), 2)
         );
+        assert!(!a.preview_only);
+        let p = parse_args(["--preview-only", "a"].into_iter().map(String::from)).unwrap();
+        assert!(p.preview_only);
         assert!(parse_args(["--runs", "0"].into_iter().map(String::from)).is_err());
         assert!(parse_args(["--wat"].into_iter().map(String::from)).is_err());
     }

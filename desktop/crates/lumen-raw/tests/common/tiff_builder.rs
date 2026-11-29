@@ -24,6 +24,8 @@ pub enum Wert {
     Long(u32),
     /// UNDEFINED, inline bis 4 Bytes, sonst ueber Offset.
     Undef(Vec<u8>),
+    /// ASCII; der Schreiber haengt das abschliessende NUL an.
+    Ascii(String),
     /// LONG-Offset auf ein Kind-IFD (ExifIFD 0x8769, Nikon PreviewIFD 0x11).
     Ifd(Ifd),
     /// LONG-Liste von Offsets auf Kind-IFDs (SubIFDs 0x14A).
@@ -128,6 +130,12 @@ impl Schreiber {
                 Wert::Undef(daten) => {
                     let w = self.undef_wert(daten);
                     eintrag(self, tag, 7, daten.len() as u32, w);
+                }
+                Wert::Ascii(text) => {
+                    let mut daten = text.as_bytes().to_vec();
+                    daten.push(0);
+                    let w = self.undef_wert(&daten);
+                    eintrag(self, tag, 2, daten.len() as u32, w);
                 }
                 Wert::Ifd(kind) => {
                     let off = self.ifd(kind);

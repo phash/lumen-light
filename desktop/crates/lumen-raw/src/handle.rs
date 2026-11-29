@@ -2,8 +2,9 @@
 
 use std::ffi::CStr;
 use std::marker::PhantomData;
-use std::os::raw::{c_char, c_int};
+use std::os::raw::{c_char, c_int, c_void};
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use libraw_sys as sys;
 
@@ -11,9 +12,25 @@ use crate::RawError;
 
 /// Geoeffnetes LibRaw-Handle. Leiht sich den Eingabepuffer fuer `'a`:
 /// `libraw_open_buffer` kopiert nicht, der Puffer muss leben bis `Drop`.
+/// Ebenso das Abbruch-Flag aus `set_cancel`.
 pub(crate) struct Handle<'a> {
     ptr: NonNull<sys::libraw_data_t>,
     _buf: PhantomData<&'a [u8]>,
+}
+
+/// LibRaw-Fortschritts-Callback: ungleich 0 bricht den laufenden Schritt ab
+/// (LibRaw meldet dann `LIBRAW_CANCELLED_BY_CALLBACK`). LibRaw ruft ihn nur
+/// ausserhalb paralleler OpenMP-Regionen bzw. nur aus Thread 0 auf (AHD).
+unsafe extern "C" fn progress_cb(
+    data: *mut c_void,
+    _stage: sys::LibRaw_progress,
+    _iteration: c_int,
+    _expected: c_int,
+) -> c_int {
+    // SAFETY: data ist der Zeiger aus `set_cancel`; das AtomicBool lebt laut
+    // Lebensdauer 'a mindestens so lange wie das Handle.
+    let flag = unsafe { &*data.cast_const().cast::<AtomicBool>() };
+    c_int::from(flag.load(Ordering::Relaxed))
 }
 
 /// Ergebnis von `dcraw_make_mem_*`, freigegeben in `Drop`.
@@ -53,6 +70,13 @@ impl<'a> Handle<'a> {
         };
         handle.check(code, "open_buffer")?;
         Ok(handle)
+    }
+
+    /// Haengt `flag` als Abbruch-Signal an LibRaws Fortschritts-Callback.
+    pub(crate) fn set_cancel(&mut self, flag: &'a AtomicBool) {
+        let data = std::ptr::from_ref(flag).cast_mut().cast::<c_void>();
+        // SAFETY: gueltiges Handle; flag lebt laut 'a bis nach Drop.
+        unsafe { sys::libraw_set_progress_handler(self.ptr.as_ptr(), Some(progress_cb), data) };
     }
 
     pub(crate) fn unpack(&mut self) -> Result<(), RawError> {
@@ -111,14 +135,30 @@ impl<'a> Handle<'a> {
         (f.is_finite() && f > 0.0).then_some(f)
     }
 
+    /// Objektiv: EXIF `LensModel` (`lens.Lens`), sonst der Name aus der Makernote.
+    pub(crate) fn lens(&self) -> Option<String> {
+        let l = &self.data().lens;
+        [
+            c_chars_to_string(&l.Lens),
+            c_chars_to_string(&l.makernotes.Lens),
+        ]
+        .into_iter()
+        .find(|s| !s.is_empty())
+    }
+
+    /// `other.timestamp` (von LibRaw per `mktime` gebaut, lokale Zeit).
+    pub(crate) fn timestamp(&self) -> libc::time_t {
+        self.data().other.timestamp
+    }
+
+    /// Nikon `NEFCompression` aus der Makernote (0 = nicht gesetzt).
+    pub(crate) fn nef_compression(&self) -> u16 {
+        self.data().makernotes.nikon.NEFCompression
+    }
+
     /// LibRaw-Flip-Code (0 = keine Drehung/Spiegelung).
     pub(crate) fn flip(&self) -> i32 {
         self.data().sizes.flip
-    }
-
-    pub(crate) fn thumb_size(&self) -> (u32, u32) {
-        let t = &self.data().thumbnail;
-        (u32::from(t.twidth), u32::from(t.theight))
     }
 
     fn mem_result(
@@ -167,6 +207,7 @@ impl<'a> Handle<'a> {
                 RawError::Unsupported { detail }
             }
             sys::LIBRAW_UNSUFFICIENT_MEMORY => RawError::OutOfMemory,
+            sys::LIBRAW_CANCELLED_BY_CALLBACK => RawError::Cancelled,
             _ => RawError::Corrupt { code, detail },
         }
     }

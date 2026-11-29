@@ -21,6 +21,7 @@ pub(crate) const TAG_SUB_IFDS: u16 = 0x014A;
 pub(crate) const TAG_EXIF_IFD: u16 = 0x8769;
 pub(crate) const TAG_MAKERNOTE: u16 = 0x927C;
 pub(crate) const TAG_DNG_VERSION: u16 = 0xC612;
+pub(crate) const TAG_ORIENTATION: u16 = 0x0112;
 /// Nikon-Makernote: Offset des PreviewIFD.
 pub(crate) const TAG_NIKON_PREVIEW_IFD: u16 = 0x0011;
 
@@ -232,7 +233,13 @@ pub struct JpegPreview {
 }
 
 /// Breite und Hoehe aus dem ersten SOF-Segment vor dem ersten Scan.
-fn jpeg_masse(jpeg: &[u8]) -> Option<(u32, u32)> {
+pub(crate) fn jpeg_masse(jpeg: &[u8]) -> Option<(u32, u32)> {
+    jpeg_sof(jpeg).map(|(w, h, _)| (w, h))
+}
+
+/// Breite, Hoehe und Komponentenzahl (0, wenn abgeschnitten) aus dem ersten
+/// SOF-Segment vor dem ersten Scan.
+pub(crate) fn jpeg_sof(jpeg: &[u8]) -> Option<(u32, u32, u8)> {
     if !jpeg.starts_with(&[0xFF, 0xD8]) {
         return None;
     }
@@ -259,10 +266,13 @@ fn jpeg_masse(jpeg: &[u8]) -> Option<(u32, u32)> {
                 if matches!(marker, 0xC0..=0xCF) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
                     let h = u16::from_be_bytes([*jpeg.get(i + 5)?, *jpeg.get(i + 6)?]);
                     let w = u16::from_be_bytes([*jpeg.get(i + 7)?, *jpeg.get(i + 8)?]);
+                    // Fehlt das Byte (abgeschnitten), 0: die Masse bleiben lesbar,
+                    // der Decoder lehnt 0 Komponenten ab.
+                    let komponenten = jpeg.get(i + 9).copied().unwrap_or(0);
                     if w == 0 || h == 0 {
                         return None;
                     }
-                    return Some((u32::from(w), u32::from(h)));
+                    return Some((u32::from(w), u32::from(h), komponenten));
                 }
                 i = i.checked_add(2 + laenge)?;
             }
@@ -354,6 +364,14 @@ pub fn is_dng(bytes: &[u8]) -> bool {
     ifd0(bytes, &mut besuch).is_some_and(|(_, e, _)| finde(&e, TAG_DNG_VERSION).is_some())
 }
 
+/// EXIF-Orientierung (Tag 0x0112) aus IFD0, nur Werte 1..8.
+pub(crate) fn ifd0_orientation(bytes: &[u8]) -> Option<u8> {
+    let mut besuch = Besuch::default();
+    let (t, e, _) = ifd0(bytes, &mut besuch)?;
+    let o = t.zahl(finde(&e, TAG_ORIENTATION)?)?;
+    u8::try_from(o).ok().filter(|o| (1..=8).contains(o))
+}
+
 /// Nikon-Makernote der Datei (ueber IFD0 -> ExifIFD -> 0x927C).
 pub(crate) fn nikon_makernote_der_datei(bytes: &[u8]) -> Option<(Tiff<'_>, Vec<Eintrag>)> {
     let mut besuch = Besuch::default();
@@ -370,6 +388,29 @@ mod tests {
         let mut j = vec![0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x04, 0, 0, 0xFF, 0xFF];
         j.extend_from_slice(&[0xFF, 0xC2, 0x00, 0x11, 8, 0x01, 0x00, 0x02, 0x00]);
         assert_eq!(jpeg_masse(&j), Some((512, 256)));
+    }
+
+    #[test]
+    fn sof_mit_komponenten() {
+        let j = [
+            0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x14, 8, 0x00, 0x02, 0x00, 0x03, 4, 1, 0x11, 0, 2, 0x11,
+            0, 3, 0x11, 0, 4, 0x11, 0,
+        ];
+        assert_eq!(jpeg_sof(&j), Some((3, 2, 4)));
+        assert_eq!(jpeg_masse(&j), Some((3, 2)));
+    }
+
+    #[test]
+    fn orientierung_aus_ifd0() {
+        let mut t = b"II*\0\x08\0\0\0".to_vec();
+        // 1 Eintrag: 0x0112 SHORT 1 = 6, Folge-IFD 0.
+        t.extend_from_slice(&[
+            1, 0, 0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]);
+        assert_eq!(ifd0_orientation(&t), Some(6));
+        t[18] = 9;
+        assert_eq!(ifd0_orientation(&t), None);
+        assert_eq!(ifd0_orientation(b"kein tiff"), None);
     }
 
     #[test]

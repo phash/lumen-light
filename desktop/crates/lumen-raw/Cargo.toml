@@ -11,6 +11,8 @@ libraw-sys.workspace = true
 thiserror.workspace = true
 libc.workspace = true
 memmap2.workspace = true
+image.workspace = true
+kamadak-exif.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

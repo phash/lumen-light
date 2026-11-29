@@ -1,6 +1,9 @@
 //! Fehlerpfade: kaputte, leere und fremde Dateien liefern `RawError`, kein Absturz.
 
-use lumen_raw::{DecodeMode, RawError, decode, decode_bytes, testutil};
+use lumen_raw::{
+    DecodeMode, DecoderRegistry, HE_UNSUPPORTED_MESSAGE, RawError, RawSource, TaskCx, decode,
+    decode_bytes, testutil,
+};
 
 #[test]
 fn leere_datei_gibt_fehler() {
@@ -21,37 +24,49 @@ fn abgeschnittene_datei_gibt_fehler_ohne_absturz() {
         }
         other => panic!("erwartet Corrupt|Unsupported, bekommen {other:?}"),
     }
+    // Mit Namen erkennt die Registry das NEF und LibRaw bekommt die Datei.
+    let src = RawSource::from_bytes("Nikon_D7100.NEF", cut.to_vec());
+    match DecoderRegistry::with_builtin().decode(&src, DecodeMode::Full, &TaskCx::default()) {
+        Err(e @ (RawError::Corrupt { .. } | RawError::Unsupported { .. })) => {
+            eprintln!("abgeschnitten (LibRaw): {e}");
+        }
+        other => panic!("erwartet Corrupt|Unsupported, bekommen {other:?}"),
+    }
 }
 
 #[test]
-fn jpeg_ist_kein_raw() {
+fn jpeg_geht_an_image() {
+    // Seit Task 4 (N2) dekodiert `decode` auch JPEG/PNG/TIFF ueber die Registry.
     let path = testutil::repo_path("tests-fixtures/test-samples/gradient.jpg");
-    match decode(&path, DecodeMode::Full) {
-        Err(RawError::Unsupported { detail }) => {
-            assert!(!detail.is_empty());
-            eprintln!("JPEG: {detail}");
-        }
+    let (img, meta) = decode(&path, DecodeMode::Full).expect("JPEG dekodiert");
+    assert!(img.width > 0 && img.height > 0);
+    assert_eq!(img.data.len(), img.width as usize * img.height as usize * 3);
+    assert!(meta.orientation_applied);
+}
+
+#[test]
+fn fremde_datei_gibt_unsupported() {
+    match decode_bytes(b"kein Bild, nur Text", DecodeMode::Full) {
+        Err(RawError::Unsupported { detail }) => assert!(!detail.is_empty()),
         other => panic!("erwartet Unsupported, bekommen {other:?}"),
     }
 }
 
 #[test]
 fn z6iii_he_klar_gemeldet() {
-    // Es gibt kein oeffentliches HE-NEF im Korpus: Pfad per LUMEN_HE_NEF angeben,
-    // sonst SKIP.
-    let Some(path) = std::env::var_os("LUMEN_HE_NEF").map(std::path::PathBuf::from) else {
-        eprintln!("SKIP z6iii_he: LUMEN_HE_NEF nicht gesetzt");
+    // Korpus-Datei, sonst Pfad per LUMEN_HE_NEF.
+    let path = std::env::var_os("LUMEN_HE_NEF")
+        .map(std::path::PathBuf::from)
+        .or_else(|| testutil::fixture("Nikon_Z6III_HE.NEF"));
+    let Some(path) = path else {
+        assert!(!testutil::require_fixtures(), "Nikon_Z6III_HE.NEF fehlt");
         return;
     };
     match decode(&path, DecodeMode::Full) {
-        Ok((img, meta)) => eprintln!(
-            "Z6III HE: dekodiert {}x{} ({} {})",
-            img.width, img.height, meta.make, meta.model
-        ),
-        Err(RawError::Unsupported { detail }) => {
-            assert!(!detail.is_empty(), "Unsupported ohne Detail");
-            eprintln!("Z6III HE: nicht unterstuetzt: {detail}");
+        Err(e @ RawError::UnsupportedCompression(c)) => {
+            assert!(c.is_high_efficiency(), "{c:?}");
+            assert_eq!(e.to_string(), HE_UNSUPPORTED_MESSAGE);
         }
-        Err(other) => panic!("erwartet Ok oder Unsupported, bekommen {other:?}"),
+        other => panic!("erwartet UnsupportedCompression, bekommen {other:?}"),
     }
 }
