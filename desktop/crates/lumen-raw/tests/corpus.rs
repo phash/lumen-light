@@ -1,6 +1,6 @@
 //! Korpus: alle Fixtures aus `tests-fixtures/manifest.json` dekodieren.
 
-use lumen_raw::{DecodeMode, decode, embedded_preview, testutil};
+use lumen_raw::{DecodeMode, decode, embedded_preview_path, testutil};
 
 fn manifest_samples() -> Vec<serde_json::Value> {
     let path = testutil::repo_path("tests-fixtures/manifest.json");
@@ -102,7 +102,7 @@ fn eingebettete_vorschau_ist_jpeg() {
             continue;
         };
         checked += 1;
-        let preview = embedded_preview(&path)
+        let preview = embedded_preview_path(&path)
             .unwrap_or_else(|e| panic!("{name}: {e}"))
             .unwrap_or_else(|| panic!("{name}: keine JPEG-Vorschau"));
         assert!(

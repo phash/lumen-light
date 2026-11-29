@@ -7,7 +7,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use lumen_gpu::{Developer, Gpu, SourceTexture, ToneParams};
-use lumen_raw::{DecodeMode, Rgb16Image, box_downscale, decode, embedded_preview};
+use lumen_raw::{DecodeMode, Rgb16Image, box_downscale, decode, embedded_preview_path};
 use serde_json::{Value, json};
 
 const PROXY_LONG_EDGE: u32 = 2560;
@@ -114,7 +114,7 @@ fn bench_file(path: &str, runs: usize) -> FileResult {
     let mut half_img = None;
 
     match time_runs(runs, || {
-        embedded_preview(Path::new(path)).map_err(|e| e.to_string())
+        embedded_preview_path(Path::new(path)).map_err(|e| e.to_string())
     }) {
         Ok((t, _)) => stages[0] = Some(t),
         Err(e) => errors.push(format!("preview: {e}")),

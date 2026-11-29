@@ -7,6 +7,8 @@ mod decode;
 mod downscale;
 mod error;
 mod handle;
+mod probe;
+mod source;
 pub mod testutil;
 mod threads;
 mod thumb;
@@ -14,10 +16,12 @@ mod thumb;
 pub use decode::{decode, decode_bytes};
 pub use downscale::box_downscale;
 pub use error::RawError;
+pub use probe::{RawFormat, SourceFormat, detect_format};
+pub use source::RawSource;
 #[doc(hidden)]
 pub use threads::__with_thread_cap;
 pub use threads::decode_threads;
-pub use thumb::embedded_preview;
+pub use thumb::{embedded_preview, embedded_preview_path};
 
 /// 16-bit-RGB-Bild, `width * height * 3` Werte (RGB verschachtelt, kein Alpha).
 #[derive(Debug, Clone, PartialEq, Eq)]

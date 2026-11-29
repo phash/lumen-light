@@ -5,13 +5,12 @@ use std::path::Path;
 use libraw_sys as sys;
 
 use crate::handle::Handle;
-use crate::{EmbeddedPreview, RawError};
+use crate::{EmbeddedPreview, RawError, RawSource};
 
-/// Liest die eingebettete JPEG-Vorschau. `None` bei fehlender oder
-/// Bitmap-Vorschau.
-pub fn embedded_preview(path: &Path) -> Result<Option<EmbeddedPreview>, RawError> {
-    let bytes = std::fs::read(path)?;
-    let mut handle = Handle::open(&bytes, false)?;
+/// Liest die eingebettete JPEG-Vorschau aus dem mmap der Quelle (kurzer,
+/// begrenzter Zugriff, Ruling 18). `None` bei fehlender oder Bitmap-Vorschau.
+pub fn embedded_preview(src: &RawSource) -> Result<Option<EmbeddedPreview>, RawError> {
+    let mut handle = Handle::open(src.bytes(), false)?;
     if !handle.unpack_thumb()? {
         return Ok(None);
     }
@@ -27,4 +26,9 @@ pub fn embedded_preview(path: &Path) -> Result<Option<EmbeddedPreview>, RawError
         height,
         jpeg: mem.bytes().to_vec(),
     }))
+}
+
+/// Duenne Huelle fuer Aufrufer mit Pfad (Bench): oeffnet die Quelle und liest die Vorschau.
+pub fn embedded_preview_path(path: &Path) -> Result<Option<EmbeddedPreview>, RawError> {
+    embedded_preview(&RawSource::open(path)?)
 }
