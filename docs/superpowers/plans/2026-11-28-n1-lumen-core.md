@@ -320,6 +320,6 @@ Tolerances (`common::assert_close`): integer and string outputs exact; f64 from 
 **Files:** Modify `CLAUDE.md` (desktop section: `lumen-core`, `pnpm vectors`, check mode, include paths and ruling 1), `docs/06-roadmap.md` (N1 ✓ with date), `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md` (note under „lumen-core“: data files move only with N9, see ruling 1; no store and no lighttable reducer in N1).
 
 - [ ] **Step 1: Update the docs** as listed under Files.
-- [ ] **Step 2: Run the full CI on testbox:** rsync, then `ssh testbox "tb-run 'lumen:ci (cachytop)' -- bash -lc 'cd ~/work/lumen && ./ci.sh'"`. Expected: desktop, frontend (incl. `LUMEN_VECTORS_CHECK=1 pnpm vectors`) and backend green, `bans ok, licenses ok`.
+- [ ] **Step 2: Run the full CI on testbox:** rsync, then `ssh testbox "tb-run 'lumen-n1:ci (cachytop)' -- bash -lc 'cd ~/work/lumen-n1 && ./ci.sh'"` (rsync-Ziel `testbox:work/lumen-n1/`; `~/work/lumen` auf testbox ist ein anderer Branch). Expected: desktop, frontend (incl. `LUMEN_VECTORS_CHECK=1 pnpm vectors`) and backend green, `bans ok, licenses ok`.
 - [ ] **Step 3: Check the fixture budget:** `du -sh desktop/crates/lumen-core/tests/fixtures` and `cargo test -p lumen-core --test fixture_budget`. Expected: ≤ 2 MiB (ruling 13b).
 - [ ] **Step 4: Commit** `docs(core): N1 lumen-core abgeschlossen`

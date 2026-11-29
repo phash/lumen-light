@@ -109,7 +109,7 @@ Spec: `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`. Der Web
 | M | Inhalt | Schätzung | Status |
 |---|---|---|---|
 | N0 | Spike mit Go/No-Go, Golden-Generator, Workspace, `make ci` | 1 Wo | ✓ fertig, Entscheidung offen: S1 grün (Handtest offen), S2/S4/S5 grün, S3 gelb (voller Decode Z6III 1,76 s statt < 1,5 s; Vorschlag OpenMP). Ergebnis: `docs/superpowers/specs/2026-11-27-n0-spike-results.md` |
-| N1 | `lumen-core`: reine Module portiert, Referenzvektoren grün | 1,5 Wo | ✓ fertig 2026-11-29: alle reinen Editor- und Bibliotheksmodule, Vektoren aus dem TS-Code (`pnpm vectors`, Check-Modus in `ci.sh`), WGSL-Konstanten-Sync, Fixture-Budget 2 MiB als Test. Plan: `docs/superpowers/plans/2026-11-28-n1-lumen-core.md` |
+| N1 | `lumen-core`: reine Module portiert, Referenzvektoren grün | 1,5 Wo | ✓ fertig 2026-11-29: alle reinen Editor- und Bibliotheksmodule, Vektoren aus dem TS-Code (`pnpm vectors`, Check-Modus in `ci.sh`), WGSL-Konstanten-Sync, Fixture-Budget 2 MiB als Test. Voller `ci.sh`-Lauf auf testbox 2026-11-29 04:38 gruen (desktop inkl. `bans ok, licenses ok`, frontend inkl. `LUMEN_VECTORS_CHECK=1 pnpm vectors`, backend 530 Tests). Plan: `docs/superpowers/plans/2026-11-28-n1-lumen-core.md` |
 | N2 | `lumen-raw` + `lumen-gpu`: Decode in drei Stufen, Proxy, PV1/PV2, 10 Grundregler, Histogramm, Goldens grün | 2 Wo | offen |
 | N3 | Editor-UI: Sidebar, HSL, Kurven-Editor, Undo/Redo, Bypass, Vergleichs-Split, Auto-Ton/WB, WB-Pipette | 2 Wo | offen |
 | N4 | Geometrie und Masken: Crop, Begradigen, Auto-Straighten, Linse/TCA/Vignette, 4+4 Masken mit Overlays | 2 Wo | offen |
