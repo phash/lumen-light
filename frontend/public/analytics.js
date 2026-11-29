@@ -15,9 +15,17 @@
   // Synchron halten mit src/analytics/trackedPaths.ts (Sync-Test).
   var UNTRACKED = ["/editor", "/library", "/account", "/admin", "/callback"];
   var path = window.location.pathname;
+  // Prozent-Kodierung aufloesen (/%6Cibrary = /library, der Router dekodiert
+  // ebenfalls); kaputte Kodierung (/%E0%A4%A) -> Rohpfad statt Exception.
+  var decoded = path;
+  try {
+    decoded = decodeURIComponent(path);
+  } catch (e) {
+    // URIError: Rohpfad vergleichen
+  }
   // Vergleich ohne Gross-/Kleinschreibung: /Library oder /EDITOR sind
   // dieselben App-Routen (der Router matcht case-insensitiv).
-  var lower = window.location.pathname.toLowerCase();
+  var lower = decoded.toLowerCase();
   for (var i = 0; i < UNTRACKED.length; i++) {
     if (lower === UNTRACKED[i] || lower.indexOf(UNTRACKED[i] + "/") === 0) return;
   }
