@@ -4,9 +4,8 @@
  * folgt in Iteration 7.
  */
 import type { AuthProviderProps } from "react-oidc-context";
-import { WebStorageStateStore } from "oidc-client-ts";
 
-import { RUNTIME_CONFIG } from "../runtime-config";
+import { getUserManager } from "./userManager";
 
 // Security-Audit 2026-11, Runde 3: merkt sich, dass der AuthProvider gerade
 // echte Auth-Parameter (?code/state) eingetauscht hat. Gesetzt direkt vor dem
@@ -27,15 +26,9 @@ export function clearSigninCallbackProcessed(): void {
 }
 
 export const oidcConfig: AuthProviderProps = {
-  authority: RUNTIME_CONFIG.KEYCLOAK_AUTHORITY,
-  client_id: RUNTIME_CONFIG.KEYCLOAK_CLIENT_ID,
-  redirect_uri: `${window.location.origin}/callback`,
-  post_logout_redirect_uri: window.location.origin,
-  response_type: "code",
-  scope: "openid profile email",
-  // sessionStorage statt localStorage: Refresh-Token ist nur fuer den
-  // aktuellen Tab gueltig — minimiert Token-Leak-Window beim Browser-Crash.
-  userStore: new WebStorageStateStore({ store: window.sessionStorage }),
+  // Gemeinsame Instanz mit dem ApiClient (stiller Renew bei 401, siehe
+  // userManager.ts); Einstellungen inkl. sessionStorage-Store liegen dort.
+  userManager: getUserManager(),
   // Nach erfolgreichem Code-Tausch History-State aufraeumen, kein /callback
   // im Browser-URL stehenlassen.
   onSigninCallback: () => {
