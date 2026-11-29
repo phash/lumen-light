@@ -107,7 +107,21 @@ CROLE="$("${KCADM[@]}" get "clients/$FCID/roles/betrieb" -r lumen --fields id --
 # Gruppe ohne admin: Mitglied bleibt aussen vor.
 G_NO="$("${KCADM[@]}" create groups -r lumen -s name=fotografen -i </dev/null | tr -d '\r')"
 join "$U_NO" "$G_NO"
-EFF="$(kc_effective_admin_ids lumen 2>/dev/null || echo FEHLER)"
+# Client-Rolle admin des API-Clients (clientId == KEYCLOAK_AUDIENCE) zaehlt
+# wie im Backend; admin an einem fremden Client nicht.
+U_AUD="$(mkuser apiadmin@test.invalid)"; U_AUDG="$(mkuser apigruppe@test.invalid)"
+U_FREMD="$(mkuser fremdadmin@test.invalid)"
+ACID="$("${KCADM[@]}" create clients -r lumen -s clientId=lumen-api -s bearerOnly=true \
+  -s directAccessGrantsEnabled=false -i </dev/null | tr -d '\r')"
+"${KCADM[@]}" create "clients/$ACID/roles" -r lumen -s name=admin </dev/null >/dev/null
+"${KCADM[@]}" add-roles -r lumen --uusername apiadmin@test.invalid --cclientid lumen-api --rolename admin </dev/null >/dev/null
+G_API="$("${KCADM[@]}" create groups -r lumen -s name=api-betrieb -i </dev/null | tr -d '\r')"
+G_APISUB="$("${KCADM[@]}" create "groups/$G_API/children" -r lumen -s name=api-nacht -i </dev/null | tr -d '\r')"
+"${KCADM[@]}" add-roles -r lumen --gid "$G_API" --cclientid lumen-api --rolename admin </dev/null >/dev/null
+join "$U_AUDG" "$G_APISUB"
+"${KCADM[@]}" create "clients/$FCID/roles" -r lumen -s name=admin </dev/null >/dev/null
+"${KCADM[@]}" add-roles -r lumen --uusername fremdadmin@test.invalid --cclientid lumen-frontend --rolename admin </dev/null >/dev/null
+EFF="$(kc_effective_admin_ids lumen lumen-api 2>/dev/null || echo FEHLER)"
 has() { if printf '%s\n' "$EFF" | grep -qx -- "$1"; then echo ja; else echo nein; fi; }
 eq "effektiv: Gruppenmitglied" "$(has "$U_GRP")" ja
 eq "effektiv: Untergruppen-Mitglied" "$(has "$U_SUB")" ja
@@ -115,11 +129,15 @@ eq "effektiv: Halter der Composite-Rolle" "$(has "$U_COMP")" ja
 eq "effektiv: Gruppe mit Composite-Rolle" "$(has "$U_CGRP")" ja
 eq "effektiv: Client-Composite-Rolle" "$(has "$U_CLI")" ja
 eq "effektiv: Gruppe ohne admin nicht" "$(has "$U_NO")" nein
-kc_require_admin_otp lumen >/dev/null
-for u in gruppe untergruppe composite compgruppe clientrolle; do
+eq "effektiv: Client-Rolle admin von lumen-api" "$(has "$U_AUD")" ja
+eq "effektiv: Untergruppe mit Client-Rolle admin von lumen-api" "$(has "$U_AUDG")" ja
+eq "effektiv: admin am fremden Client nicht" "$(has "$U_FREMD")" nein
+kc_require_admin_otp lumen lumen-api >/dev/null
+for u in gruppe untergruppe composite compgruppe clientrolle apiadmin apigruppe; do
   eq "OTP-Pflicht: $u" "$(ra "$u@test.invalid")" "CONFIGURE_TOTP"
 done
 eq "OTP-Pflicht: keinadmin bleibt frei" "$(ra keinadmin@test.invalid)" ""
+eq "OTP-Pflicht: fremdadmin bleibt frei" "$(ra fremdadmin@test.invalid)" ""
 # Browser-Flow verlangt OTP, sobald konfiguriert: Default-Flow (KC 26.8)
 # "Browser - Conditional 2FA" mit "user configured"; OTP ist dort die einzige
 # aktive Alternative (WebAuthn/Recovery-Codes DISABLED) und damit Pflicht.
