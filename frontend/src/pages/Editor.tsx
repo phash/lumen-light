@@ -4,7 +4,12 @@ import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import OnboardingTour from "../onboarding/OnboardingTour";
 import { getOnboardingState } from "../onboarding/state";
 
-import { ApiError, type ApiClient, type ImageEditState } from "../api/client";
+import {
+  ApiError,
+  SESSION_EXPIRED_CODE,
+  type ApiClient,
+  type ImageEditState,
+} from "../api/client";
 import { useApi } from "../api/use-api";
 import Modal from "../components/Modal";
 import { CONTEXT_LOST_MESSAGE, type CanvasHandle, type FullResExport } from "../editor/Canvas";
@@ -60,7 +65,19 @@ const KEYBOARD_PAN_STEP = 40;
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-export type AutosaveStatus = "idle" | "saving" | "saved" | "error" | "failed" | "conflict";
+export type AutosaveStatus =
+  | "idle"
+  | "saving"
+  | "saved"
+  | "error"
+  | "expired"
+  | "failed"
+  | "conflict";
+
+/** 401 nach gescheitertem stillem Renew: Stand bleibt ausstehend, der Retry
+ *  klappt erst nach einer Neuanmeldung (z. B. in einem anderen Tab). */
+export const AUTOSAVE_EXPIRED_MESSAGE =
+  "Nicht gespeichert – Sitzung abgelaufen, bitte neu anmelden.";
 
 /** 409 beim Speichern: ein anderer Tab, ein anderes Geraet oder
  *  Batch-Apply hat den Stand inzwischen geaendert (Security-Audit 2026-11). */
@@ -151,7 +168,10 @@ function applyStoredEdit(edit: ImageEditState): void {
  *   ausstehende Stand raus (keine Out-of-Order-Saves).
  * - Transiente Fehler werden mit Backoff wiederholt, der Status bleibt
  *   dabei "error" (keine wiederholte Screenreader-Ansage).
- * - Permanente 4xx (ausser 408/429) -> "failed" mit Grund, kein Retry.
+ * - 401 nach gescheitertem Renew (`session_expired`) -> "expired" mit
+ *   Hinweis zur Neuanmeldung; Stand bleibt ausstehend, Retry wie oben (der
+ *   Client versucht fuer dasselbe Token keinen weiteren Renew).
+ * - Permanente 4xx (ausser 401/408/429) -> "failed" mit Grund, kein Retry.
  * - 409 (Revision veraltet) -> "conflict", ausstehender Stand verworfen,
  *   onConflict laedt den neueren Stand. Der Hinweis bleibt bis zum naechsten
  *   erfolgreichen Save einer echten Aenderung stehen.
@@ -225,7 +245,10 @@ export function useEditAutosave(
       if (mountedRef.current) {
         setView((v) =>
           v.id === entry.id &&
-          (v.status === "error" || v.status === "failed" || v.status === "conflict")
+          (v.status === "error" ||
+            v.status === "expired" ||
+            v.status === "failed" ||
+            v.status === "conflict")
             ? v
             : { id: entry.id, status: "saving", reason: null },
         );
@@ -273,10 +296,10 @@ export function useEditAutosave(
             });
             return;
           }
+          const status: AutosaveStatus =
+            err instanceof ApiError && err.code === SESSION_EXPIRED_CODE ? "expired" : "error";
           setView((v) =>
-            v.id === entry.id && v.status === "error"
-              ? v
-              : { id: entry.id, status: "error", reason: null },
+            v.id === entry.id && v.status === status ? v : { id: entry.id, status, reason: null },
           );
           const idx = Math.min(attemptRef.current, AUTOSAVE_RETRY_MS.length - 1);
           attemptRef.current += 1;
@@ -396,16 +419,18 @@ export function AutosaveIndicator({
   readonly status: AutosaveStatus;
   readonly reason?: string | null;
 }) {
-  const failed = status === "error" || status === "failed";
+  const failed = status === "error" || status === "expired" || status === "failed";
   const conflict = status === "conflict";
   const text =
     status === "failed"
       ? `Nicht gespeichert – ${reason ?? "Server hat den Stand abgelehnt"}`
       : status === "error"
         ? "Nicht gespeichert – erneuter Versuch …"
-        : conflict
-          ? AUTOSAVE_CONFLICT_MESSAGE
-          : "";
+        : status === "expired"
+          ? AUTOSAVE_EXPIRED_MESSAGE
+          : conflict
+            ? AUTOSAVE_CONFLICT_MESSAGE
+            : "";
   return (
     <div
       role="status"

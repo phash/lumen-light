@@ -20,6 +20,7 @@ const authState: { current: FakeAuth } = {
 vi.mock("react-oidc-context", () => ({ useAuth: () => authState.current }));
 
 const { useApi } = await import("../src/api/use-api");
+const { getUserManager } = await import("../src/auth/userManager");
 
 function userOf(sub: string, token: string): OidcUser {
   return { access_token: token, profile: { sub } } as unknown as OidcUser;
@@ -69,6 +70,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
@@ -111,14 +113,20 @@ describe("useApi", () => {
       [200, []],
     ]);
     const renewed = userOf("u1", "t-neu");
-    const signinSilent = vi.fn(() => {
-      authState.current = { ...authState.current, user: renewed };
-      return Promise.resolve(renewed);
-    });
-    authState.current = { ...authState.current, signinSilent };
+    // Renew direkt am UserManager, NICHT ueber die Kontext-Methode (die setzt
+    // isLoading und RequireAuth unmountet die Seite).
+    const contextSilent = vi.fn(() => Promise.resolve(null));
+    authState.current = { ...authState.current, signinSilent: contextSilent };
+    const signinSilent = vi
+      .spyOn(getUserManager(), "signinSilent")
+      .mockImplementation(() => {
+        authState.current = { ...authState.current, user: renewed };
+        return Promise.resolve(renewed);
+      });
     const { result } = renderHook(() => useApi());
     await expect(result.current.listPresets()).resolves.toEqual([]);
     expect(signinSilent).toHaveBeenCalledTimes(1);
+    expect(contextSilent).not.toHaveBeenCalled();
     expect(calls).toHaveLength(2);
     expect(new Headers(calls[1]!.init.headers).get("Authorization")).toBe("Bearer t-neu");
   });

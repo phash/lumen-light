@@ -1,6 +1,7 @@
 import { useLayoutEffect, useMemo, useState } from "react";
 import { type AuthContextProps, useAuth } from "react-oidc-context";
 
+import { getUserManager } from "../auth/userManager";
 import { RUNTIME_CONFIG } from "../runtime-config";
 import { createApiClient, type ApiClient } from "./client";
 
@@ -42,8 +43,10 @@ export function useApi(): ApiClient {
         getUser: () => box.get().user,
         // Abgelaufenes Token (verpasster Renew, Laptop im Ruhezustand): einmal
         // still erneuern; scheitert das, kommt der 401 beim Aufrufer an.
+        // Direkt am UserManager, nicht ueber den Kontext: dessen signinSilent
+        // setzt isLoading und RequireAuth wuerde die Seite unmounten.
         onUnauthorized: async () => {
-          const renewed = await box.get().signinSilent();
+          const renewed = await getUserManager().signinSilent();
           // Nur fuer denselben Benutzer wiederholen.
           return renewed && renewed.profile.sub === sub ? renewed : null;
         },

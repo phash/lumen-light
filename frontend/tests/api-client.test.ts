@@ -469,4 +469,43 @@ describe("Audit 2026-11-28: Admin-Pagination und Re-Auth-Code", () => {
     expect(onUnauthorized).not.toHaveBeenCalled();
     expect(calls).toHaveLength(1);
   });
+  it("gescheiterter Renew: kein neuer Versuch fuer dasselbe Token, Code session_expired", async () => {
+    const { fetchImpl, calls } = makeFetchMock(401, { detail: "abgelaufen" });
+    const onUnauthorized = vi.fn(() => Promise.resolve(null));
+    let token = "alt";
+    const api = createApiClient({
+      baseUrl: "http://api.test/api/v1",
+      getUser: () => ({ access_token: token }) as unknown as OidcUser,
+      fetch: fetchImpl,
+      onUnauthorized,
+    });
+    await expect(api.listPresets()).rejects.toMatchObject({
+      status: 401,
+      code: "session_expired",
+    });
+    await expect(api.listPresets()).rejects.toMatchObject({
+      status: 401,
+      code: "session_expired",
+    });
+    expect(onUnauthorized).toHaveBeenCalledTimes(1);
+    expect(calls).toHaveLength(2);
+    // Neues Token (z. B. Neuanmeldung in anderem Tab): Renew wieder erlaubt.
+    token = "neu";
+    await expect(api.listPresets()).rejects.toMatchObject({ status: 401 });
+    expect(onUnauthorized).toHaveBeenCalledTimes(2);
+  });
+
+  it("geworfener Renew zaehlt als gescheitert", async () => {
+    const { fetchImpl } = makeFetchMock(401, { detail: "abgelaufen" });
+    const onUnauthorized = vi.fn(() => Promise.reject(new Error("login_required")));
+    const api = createApiClient({
+      baseUrl: "http://api.test/api/v1",
+      getUser: () => ({ access_token: "alt" }) as unknown as OidcUser,
+      fetch: fetchImpl,
+      onUnauthorized,
+    });
+    await expect(api.listPresets()).rejects.toMatchObject({ code: "session_expired" });
+    await expect(api.listPresets()).rejects.toMatchObject({ code: "session_expired" });
+    expect(onUnauthorized).toHaveBeenCalledTimes(1);
+  });
 });

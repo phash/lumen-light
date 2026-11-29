@@ -497,6 +497,10 @@ export interface AdminFeedbackPatch {
   adminNotes?: string | null;
 }
 
+/** ApiError.code bei 401, wenn der stille Renew gescheitert ist: die Sitzung
+ *  ist abgelaufen, nur eine Neuanmeldung hilft. */
+export const SESSION_EXPIRED_CODE = "session_expired";
+
 export interface ApiClientOptions {
   baseUrl: string;
   getUser: GetUserFn;
@@ -650,6 +654,11 @@ export function createApiClient(options: ApiClientOptions): ApiClient {
 
   // Laufender stiller Renew: parallele 401er teilen sich einen Versuch.
   let renewing: Promise<OidcUser | null | undefined> | null = null;
+  // Token, fuer das ein Renew gescheitert ist (Sitzung abgelaufen). Solange
+  // getUser() dasselbe Token liefert, kein weiterer Renew-Versuch — sonst
+  // loeste jeder Autosave-Retry einen kompletten Refresh/iframe-Versuch aus.
+  // Ein neues Token (USER_LOADED, z. B. Neuanmeldung) hebt die Sperre auf.
+  let expiredToken: string | null = null;
   function renewOnce(): Promise<OidcUser | null | undefined> {
     const hook = options.onUnauthorized;
     if (!hook) return Promise.resolve(null);
@@ -695,20 +704,22 @@ export function createApiClient(options: ApiClientOptions): ApiClient {
         raw && typeof raw === "object" ? (raw as { detail?: unknown; code?: unknown }) : {};
       // Abgelaufenes Token (z. B. stiller Renew verpasst): einmal erneuern und
       // wiederholen. reauth_required braucht eine echte Anmeldung (DELETE /me).
+      let code = typeof body.code === "string" ? body.code : undefined;
       if (
         res.status === 401 &&
         renewedUser === undefined &&
         body.code !== "reauth_required" &&
         options.onUnauthorized
       ) {
-        const renewed = await renewOnce();
-        if (renewed?.access_token) return send(path, init, renewed);
+        const sentToken = user?.access_token ?? "";
+        if (expiredToken !== sentToken) {
+          const renewed = await renewOnce();
+          if (renewed?.access_token) return send(path, init, renewed);
+          expiredToken = sentToken;
+        }
+        code = SESSION_EXPIRED_CODE;
       }
-      throw new ApiError(
-        res.status,
-        formatErrorDetail(body.detail) ?? fallback,
-        typeof body.code === "string" ? body.code : undefined,
-      );
+      throw new ApiError(res.status, formatErrorDetail(body.detail) ?? fallback, code);
     }
     return res;
   }
