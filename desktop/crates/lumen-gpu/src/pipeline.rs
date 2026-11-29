@@ -24,6 +24,18 @@ pub struct Developer {
 
 impl Developer {
     pub fn new(gpu: &Gpu, out_format: wgpu::TextureFormat) -> Developer {
+        Self::build(gpu, out_format, &[])
+    }
+
+    /// Nur fuer Tests: Pipeline mit gesetzten WGSL-`override`-Konstanten
+    /// (z. B. `("HSL_STAGE", 0.0)` schaltet Stufe 7/7b ab). Ausgabeformat
+    /// `Rgba8Unorm`. Produktionscode setzt nie eine Override-Konstante.
+    #[doc(hidden)]
+    pub fn __with_overrides(gpu: &Gpu, constants: &[(&str, f64)]) -> Developer {
+        Self::build(gpu, READBACK_FORMAT, constants)
+    }
+
+    fn build(gpu: &Gpu, out_format: wgpu::TextureFormat, constants: &[(&str, f64)]) -> Developer {
         let device = &gpu.device;
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("develop.wgsl"),
@@ -83,7 +95,10 @@ impl Developer {
                 fragment: Some(wgpu::FragmentState {
                     module: &module,
                     entry_point: Some("fs_main"),
-                    compilation_options: Default::default(),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants,
+                        ..Default::default()
+                    },
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
                         blend: None,

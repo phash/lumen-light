@@ -130,6 +130,26 @@ fn koerper_ohne_eigene_konstanten() {
         assert_eq!(hits.len(), 1, "{prefix:?}: {} Zeilen", hits.len());
         hits[0].to_string()
     };
+    // WGSL `%` auf f32 schneidet ab (Vorzeichen des Dividenden), GLSL `mod`
+    // rundet ab: jedes `mod` wird `glsl_mod`, nie `%` (Task 9).
+    for (nr, line) in code.lines().enumerate() {
+        assert!(
+            !line.contains('%'),
+            "develop.wgsl Zeile {}: `%` statt glsl_mod: {line:?}",
+            nr + 1
+        );
+    }
+    // Einzige eigene Pipeline-Konstante: der Test-Schalter fuer Stufe 7/7b.
+    let overrides: Vec<&str> = code
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("override"))
+        .collect();
+    assert_eq!(
+        overrides,
+        ["override HSL_STAGE: bool = true;"],
+        "override-Deklarationen im Koerper"
+    );
     let temp = zeile("let temp_k =");
     assert!(contains_word(&temp, "TEMP_GAIN"), "{temp:?} ohne TEMP_GAIN");
     let tint = zeile("let tint_k =");

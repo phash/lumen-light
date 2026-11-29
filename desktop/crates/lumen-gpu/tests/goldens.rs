@@ -48,9 +48,12 @@ const UMSETZBAR_N2: [&str; 18] = [
     "hsl-mix",
 ];
 
-/// Nur bis Task 9: Sets, deren Stufe (7/7b) das WGSL noch nicht hat, obwohl
-/// sie zu N2 gehoeren. Task 9 leert die Liste.
-const NOCH_NICHT_IM_SHADER: [&str; 3] = ["vibrance-p100", "saturation-m100", "hsl-mix"];
+/// Sets, deren Stufe das WGSL noch nicht hat, obwohl sie zum Meilenstein
+/// gehoeren. Seit Task 9 (Stufe 7/7b im WGSL) leer.
+const NOCH_NICHT_IM_SHADER: [&str; 0] = [];
+
+/// Ende-von-N2-Pruefung neben der Formel: 18 Sets x 2 + 3 Basis-Sets x 6.
+const GEPRUEFT_N2: usize = 54;
 
 #[test]
 fn de_modus_wird_aus_env_wert_gelesen() {
@@ -204,6 +207,7 @@ fn erwartete_anzahl_aus_r7() {
         })
         .sum();
     assert_eq!(erwartet, umsetzbar_paare, "Formel gegen Aufzaehlung");
+    assert_eq!(erwartet, GEPRUEFT_N2, "Ende N2: Formel");
     eprintln!("R7-Paare {paare}, davon umsetzbar {erwartet}");
 }
 
@@ -313,6 +317,7 @@ fn umsetzbare_sets_treffen_goldens() {
             .collect();
         erwartet.sort();
         assert_eq!(ids, erwartet, "gepruefte Set-IDs gegen UMSETZBAR_N2");
+        assert_eq!(results.len(), GEPRUEFT_N2, "Ende N2: Anzahl Vergleiche");
         assert!(portrait_checked, "kein Hochformat-Fixture geprueft");
     }
     pruefe_gates(&results, de_modus, de_grenze);
