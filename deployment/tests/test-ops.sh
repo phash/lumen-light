@@ -173,34 +173,217 @@ if otp u7 'kaputt' '[]' >/dev/null 2>&1; then echo "FAIL kaputtes User-JSON"; FA
 if otp u8 '{"id":"u8","username":"f"}' '{"type":"otp"}' >/dev/null 2>&1; then echo "FAIL Credentials keine Liste"; FAIL=1
 else echo "ok   Credentials keine Liste -> Abbruch"; fi
 
-# --- kc_require_admin_otp gegen Fake-kcadm (Ablauf, Leerzeichen, Fehler) ---
+# --- kc_require_admin_otp / kc_effective_admin_ids gegen Fake-kcadm ---
+# Fake: "get PFAD" liefert $T/kc/<PFAD mit / -> _>.json; fehlt die Datei
+# (unbekannter Endpunkt) oder passt PFAD auf FAKE_KC_FAIL (case-Muster),
+# endet er mit Exit 1. "update users/ID" schreibt $T/kc/update-ID.json
+# (FAKE_KC_FAIL_UPDATE=1 -> Exit 1). Jeder Aufruf landet in $T/kc.calls.
 cat > "$T/bin/fake-kcadm" <<EOF
 #!/usr/bin/env bash
 d="$T/kc"
-case "\$1 \$2" in
-  "get roles/admin/users") [ -n "\${FAKE_KC_FAIL_LIST:-}" ] && exit 1; cat "\$d/admins.json" ;;
-  "get users/"*/credentials) id="\${2#users/}"; id="\${id%/credentials}"; cat "\$d/creds-\$id.json" ;;
-  "get users/"*) cat "\$d/user-\${2#users/}.json" ;;
-  "update users/"*) cat > "\$d/update-\${2#users/}.json" ;;
+printf '%s\n' "\$*" >> "$T/kc.calls"
+case "\$1" in
+  get)
+    # shellcheck disable=SC2254 # Muster aus der Umgebung
+    case "\$2" in \${FAKE_KC_FAIL:-//nie//}) echo "fake kcadm: \$2 kaputt" >&2; exit 1 ;; esac
+    f="\$d/\$(printf '%s' "\$2" | tr '/' '_').json"
+    [ -f "\$f" ] || { echo "fake kcadm: 404 \$2" >&2; exit 1; }
+    cat "\$f" ;;
+  update)
+    [ -n "\${FAKE_KC_FAIL_UPDATE:-}" ] && { echo "fake kcadm: update kaputt" >&2; exit 1; }
+    cat > "\$d/update-\${2#users/}.json" ;;
   *) echo "fake kcadm: \$*" >&2; exit 2 ;;
 esac
 EOF
 chmod +x "$T/bin/fake-kcadm"
-mkdir -p "$T/kc"
-echo '[{"id":"a-1","username":"Max Mustermann"},{"id":"a-2","username":"ok"}]' > "$T/kc/admins.json"
-echo '{"id":"a-1","username":"Max Mustermann"}' > "$T/kc/user-a-1.json"; echo '[]' > "$T/kc/creds-a-1.json"
-echo '{"id":"a-2","username":"ok","requiredActions":["VERIFY_EMAIL"]}' > "$T/kc/user-a-2.json"
-echo '[{"type":"otp"}]' > "$T/kc/creds-a-2.json"
 # shellcheck disable=SC2034 # von lib/ops.sh (kc_*) genutzt
 KCADM=("$T/bin/fake-kcadm")
-OUT="$(kc_require_admin_otp lumen 2>&1 || echo "rc!=0")"
-eq "Fake-KC: Admin mit Leerzeichen bekommt CONFIGURE_TOTP" "$(cat "$T/kc/update-a-1.json" 2>/dev/null || true)" '{"requiredActions": ["CONFIGURE_TOTP"]}'
-eq "Fake-KC: Admin mit OTP ohne Update" "$(if [ -e "$T/kc/update-a-2.json" ]; then echo da; else echo -; fi)" "-"
+kc_put() { printf '%s\n' "$2" > "$T/kc/$(printf '%s' "$1" | tr '/' '_').json"; }
+kc_user() { # ID USER_JSON CREDS_JSON
+  kc_put "users/$1" "$2"; kc_put "users/$1/credentials" "$3"
+}
+kc_base() { # Realm mit Rolle admin (ohne Composites/Gruppen/Clients)
+  rm -rf "$T/kc"; mkdir -p "$T/kc"; : > "$T/kc.calls"
+  kc_put roles '[{"id":"r-admin","name":"admin","composite":false},{"id":"r-user","name":"user","composite":false}]'
+  kc_put clients '[]'
+  kc_put roles/admin/users '[]'
+  kc_put roles/admin/groups '[]'
+}
+updated() { if [ -e "$T/kc/update-$1.json" ]; then cat "$T/kc/update-$1.json"; else echo -; fi; }
+eff_ids() { kc_effective_admin_ids lumen 2>/dev/null | tr '\n' ' ' | sed 's/ $//'; }
+
+# Direkt zugewiesene Admins (Leerzeichen im Namen, OTP vorhanden).
+kc_base
+kc_put roles/admin/users '[{"id":"a-1","username":"Max Mustermann"},{"id":"a-2","username":"ok"}]'
+kc_user a-1 '{"id":"a-1","username":"Max Mustermann"}' '[]'
+kc_user a-2 '{"id":"a-2","username":"ok","requiredActions":["VERIFY_EMAIL"]}' '[{"type":"otp"}]'
+RC=0; OUT="$(kc_require_admin_otp lumen 2>&1)" || RC=$?
+eq "Fake-KC: Erfolg -> rc 0" "$RC" 0
+eq "Fake-KC: Admin mit Leerzeichen bekommt CONFIGURE_TOTP" "$(updated a-1)" '{"requiredActions": ["CONFIGURE_TOTP"]}'
+eq "Fake-KC: Admin mit OTP ohne Update" "$(updated a-2)" "-"
 eq "Fake-KC: Meldung voller Name" "$(printf '%s\n' "$OUT" | grep -c 'Admin Max Mustermann: OTP-Einrichtung beim naechsten Login erzwungen' || true)" 1
-if FAKE_KC_FAIL_LIST=1 kc_require_admin_otp lumen >/dev/null 2>&1; then echo "FAIL Fehler beim Admin-Listen haette abbrechen muessen"; FAIL=1
-else echo "ok   Fehler beim Admin-Listen -> Exit != 0"; fi
-echo '[{"id":"a 1; rm","username":"x"}]' > "$T/kc/admins.json"
-if kc_require_admin_otp lumen >/dev/null 2>&1; then echo "FAIL ungueltige User-ID haette abbrechen muessen"; FAIL=1
-else echo "ok   ungueltige User-ID -> Exit != 0"; fi
+eq "Fake-KC: Listen mit Seitenlimit abgefragt" "$(grep -c -- 'get roles/admin/users -r lumen -q first=0 -q max=1000' "$T/kc.calls" || true)" 1
+
+# Gruppen: Rolle admin an Gruppe g-1, Mitglieder rekursiv inkl. Untergruppen.
+kc_base
+kc_put roles/admin/groups '[{"id":"g-1","name":"ops"}]'
+kc_put groups/g-1/members '[{"id":"a-3"}]'
+kc_put groups/g-1/children '[{"id":"g-2","name":"nacht"}]'
+kc_put groups/g-2/members '[{"id":"a-4"},{"id":"a-3"}]'
+kc_put groups/g-2/children '[{"id":"g-3","name":"tief"}]'
+kc_put groups/g-3/members '[{"id":"a-8"}]'
+kc_put groups/g-3/children '[]'
+eq "Gruppe: Mitglieder inkl. Untergruppen (rekursiv, ohne Dublette)" "$(eff_ids)" "a-3 a-4 a-8"
+kc_user a-3 '{"id":"a-3","username":"gruppe"}' '[]'
+kc_user a-4 '{"id":"a-4","username":"untergruppe"}' '[]'
+kc_user a-8 '{"id":"a-8","username":"tief"}' '[{"type":"otp"}]'
+RC=0; kc_require_admin_otp lumen >/dev/null 2>&1 || RC=$?
+eq "Gruppe: rc 0" "$RC" 0
+eq "Gruppen-Admin bekommt CONFIGURE_TOTP" "$(updated a-3)" '{"requiredActions": ["CONFIGURE_TOTP"]}'
+eq "Untergruppen-Admin bekommt CONFIGURE_TOTP" "$(updated a-4)" '{"requiredActions": ["CONFIGURE_TOTP"]}'
+
+# Composite-Rollen: superadmin (Realm) enthaelt admin, mega enthaelt superadmin,
+# Client-Rolle ops (Client c-1) enthaelt superadmin; Halter und Gruppen dieser
+# Rollen sind Admins. Composite ohne admin (default-roles) bleibt aussen vor.
+kc_base
+kc_put roles '[{"id":"r-admin","name":"admin","composite":false},
+ {"id":"r-super","name":"superadmin","composite":true},
+ {"id":"r-mega","name":"mega","composite":true},
+ {"id":"r-def","name":"default-roles-lumen","composite":true},
+ {"id":"r-user","name":"user","composite":false}]'
+kc_put roles-by-id/r-super/composites '[{"id":"r-admin","name":"admin"}]'
+kc_put roles-by-id/r-mega/composites '[{"id":"r-super","name":"superadmin"}]'
+kc_put roles-by-id/r-def/composites '[{"id":"r-user","name":"user"},{"id":"cr-2","name":"view-profile"}]'
+kc_put clients '[{"id":"c-1","clientId":"werkzeug"},{"id":"c-2","clientId":"account"}]'
+kc_put clients/c-1/roles '[{"id":"cr-1","name":"ops","composite":true}]'
+kc_put roles-by-id/cr-1/composites '[{"id":"r-super","name":"superadmin"}]'
+kc_put clients/c-2/roles '[{"id":"cr-2","name":"view-profile","composite":false}]'
+kc_put roles/superadmin/users '[{"id":"a-5"}]'
+kc_put roles/superadmin/groups '[]'
+kc_put roles/mega/users '[]'
+kc_put roles/mega/groups '[{"id":"g-9"}]'
+kc_put groups/g-9/members '[{"id":"a-9"}]'
+kc_put groups/g-9/children '[]'
+kc_put clients/c-1/roles/ops/users '[{"id":"a-6"}]'
+kc_put clients/c-1/roles/ops/groups '[{"id":"g-3"}]'
+kc_put groups/g-3/members '[{"id":"a-7"}]'
+kc_put groups/g-3/children '[]'
+eq "Composite: Halter + Gruppen aller Rollen, die admin enthalten" "$(eff_ids)" "a-5 a-6 a-7 a-9"
+eq "Composite ohne admin: Halter nicht abgefragt" "$(grep -c 'default-roles-lumen' "$T/kc.calls" || true)" 0
+for u in a-5 a-6 a-7 a-9; do kc_user "$u" "{\"id\":\"$u\",\"username\":\"$u\"}" '[]'; done
+RC=0; kc_require_admin_otp lumen >/dev/null 2>&1 || RC=$?
+eq "Composite: rc 0" "$RC" 0
+eq "Composite-Halter bekommt CONFIGURE_TOTP" "$(updated a-5)" '{"requiredActions": ["CONFIGURE_TOTP"]}'
+eq "Client-Composite-Gruppe bekommt CONFIGURE_TOTP" "$(updated a-7)" '{"requiredActions": ["CONFIGURE_TOTP"]}'
+
+# Fail-closed: jeder Fehler bricht ab (rc != 0, FEHLER auf stderr).
+fails() { # BESCHREIBUNG [ENV=WERT ...]
+  local name="$1" rc=0; shift
+  env "$@" bash -c '. "$1/../lib/ops.sh"; KCADM=("$2"); kc_require_admin_otp lumen' _ "$HERE" "$T/bin/fake-kcadm" \
+    >"$T/fc.out" 2>"$T/fc.err" || rc=$?
+  if [ "$rc" != 0 ] && grep -q 'FEHLER' "$T/fc.err"; then echo "ok   fail-closed: $name"
+  else echo "FAIL fail-closed: $name (rc=$rc)"; sed 's/^/     /' "$T/fc.err"; FAIL=1; fi
+}
+fails "Rollen-Liste nicht abrufbar" FAKE_KC_FAIL=roles
+fails "Gruppen der Rolle nicht abrufbar" FAKE_KC_FAIL=roles/superadmin/groups
+fails "Composites nicht abrufbar" FAKE_KC_FAIL='roles-by-id/r-mega/composites'
+fails "Client-Rollen nicht abrufbar" FAKE_KC_FAIL='clients/c-1/roles'
+fails "Untergruppen nicht abrufbar" FAKE_KC_FAIL='groups/g-9/children'
+fails "Gruppenmitglieder nicht abrufbar" FAKE_KC_FAIL='groups/g-3/members'
+fails "User nicht abrufbar" FAKE_KC_FAIL='users/a-6'
+fails "Credentials nicht abrufbar" FAKE_KC_FAIL='users/a-6/credentials'
+fails "CONFIGURE_TOTP nicht setzbar" FAKE_KC_FAIL_UPDATE=1
+# Liste mit genau max Eintraegen kann abgeschnitten sein -> Abbruch.
+fails "Rollen-Liste mit genau Seitenlimit" KC_PAGE_MAX=5
+kc_put roles/superadmin/users '[{"id":"a-5"},{"id":"a-6"},{"id":"a-7"},{"id":"a-9"},{"id":"a-10"},{"id":"a-11"}]'
+fails "User-Liste mit genau Seitenlimit" KC_PAGE_MAX=6
+kc_put roles/superadmin/users '[{"id":"a-5"}]'
+RC=0; KC_PAGE_MAX=6 kc_require_admin_otp lumen >/dev/null 2>&1 || RC=$?
+eq "alle Listen unter dem Seitenlimit -> rc 0" "$RC" 0
+
+kc_base
+kc_put roles '[{"id":"r-user","name":"user","composite":false}]'
+fails "Realm-Rolle admin fehlt"
+kc_base
+fails "Admin-Liste nicht abrufbar" FAKE_KC_FAIL=roles/admin/users
+kc_put roles/admin/users '[{"id":"a 1; rm","username":"x"}]'
+fails "ungueltige User-ID"
+kc_base
+kc_put roles/admin/groups '[{"id":"../users"}]'
+fails "ungueltige Gruppen-ID"
+kc_base
+kc_put roles '[{"id":"r-admin","name":"admin"},{"id":"r-x","name":"boese rolle/x","composite":true}]'
+kc_put roles-by-id/r-x/composites '[{"id":"r-admin"}]'
+fails "Rollenname mit Sonderzeichen"
+kc_base
+kc_put roles/admin/users 'kein json'
+fails "kaputtes JSON"
+kc_put roles/admin/users '{"id":"a-1"}'
+fails "Objekt statt Liste"
+
+# Keine Admins: rc 0, nichts geaendert.
+kc_base
+RC=0; kc_require_admin_otp lumen >/dev/null 2>&1 || RC=$?
+eq "keine Admins -> rc 0" "$RC" 0
+
+# --- cron_has_system: nur cron-taugliche Dateinamen, REPO_DIR in der Zeile ---
+mkdir -p "$T/cron2.d"
+export LUMEN_CRON_D_DIR="$T/cron2.d" LUMEN_SYSTEM_CRONTAB="$T/etc-crontab2"
+printf '%s\n' "*/5 * * * * root cd /opt/lumen && bash deployment/janitor.sh" > "$T/cron2.d/lumen.bak"
+if cron_has_system "deployment/janitor.sh"; then echo "FAIL lumen.bak zaehlt nicht"; FAIL=1; else echo "ok   lumen.bak zaehlt nicht"; fi
+mv "$T/cron2.d/lumen.bak" "$T/cron2.d/lumen~"
+if cron_has_system "deployment/janitor.sh"; then echo "FAIL lumen~ zaehlt nicht"; FAIL=1; else echo "ok   lumen~ zaehlt nicht"; fi
+rm -f "$T/cron2.d/lumen~"
+printf '%s\n' "*/5 * * * * root cd /opt/lumen-alt && bash deployment/janitor.sh" > "$T/cron2.d/lumen_alt"
+if cron_has_system "deployment/janitor.sh"; then echo "FAIL anderes Repo zaehlt nicht"; FAIL=1; else echo "ok   anderes Repo (/opt/lumen-alt) zaehlt nicht"; fi
+printf '%s\n' "*/5 * * * * root bash deployment/janitor.sh" > "$T/cron2.d/lumen_alt"
+if cron_has_system "deployment/janitor.sh"; then echo "FAIL Zeile ohne REPO_DIR zaehlt nicht"; FAIL=1; else echo "ok   Zeile ohne REPO_DIR zaehlt nicht"; fi
+printf '%s\n' "*/5 * * * * root cd /srv/lumen && bash deployment/janitor.sh" > "$T/cron2.d/lumen-janitor"
+if cron_has_system "deployment/janitor.sh"; then echo "FAIL fremdes REPO_DIR"; FAIL=1; else echo "ok   Default-REPO_DIR /opt/lumen passt nicht auf /srv/lumen"; fi
+if REPO_DIR=/srv/lumen cron_has_system "deployment/janitor.sh"; then echo "ok   REPO_DIR=/srv/lumen findet Eintrag in lumen-janitor"
+else echo "FAIL REPO_DIR=/srv/lumen"; FAIL=1; fi
+printf '%s\n' "*/5 * * * * root /opt/lumen/deployment/janitor.sh" > "$T/cron2.d/lumen-janitor"
+if cron_has_system "deployment/janitor.sh"; then echo "ok   absoluter Pfad mit REPO_DIR zaehlt"; else echo "FAIL absoluter Pfad"; FAIL=1; fi
+unset LUMEN_CRON_D_DIR LUMEN_SYSTEM_CRONTAB
+
+# --- cron_remove: markierte User-Zeile entfernen (System-Crontab hat den Job) ---
+cat > "$T/crontab.txt" <<EOF
+0 1 * * * /usr/local/bin/andere-sache
+*/5 * * * * cd /opt/lumen && bash deployment/janitor.sh $MARK
+45 2 * * * cd /opt/lumen && bash deployment/backup.sh # lumen:backup
+EOF
+rm -f "$T/crontab.writes"
+RC=0; cron_remove "$MARK" >/dev/null || RC=$?
+eq "cron_remove: rc 0" "$RC" 0
+eq "cron_remove: Janitor-Zeile weg" "$(grep -cF -- "$MARK" "$T/crontab.txt" || true)" 0
+eq "cron_remove: fremde Zeilen bleiben" "$(grep -c -e andere-sache -e 'lumen:backup' "$T/crontab.txt")" 2
+cron_remove "# lumen:backup" >/dev/null
+eq "cron_remove: Backup-Marker weg" "$(grep -c 'lumen:backup' "$T/crontab.txt" || true)" 0
+eq "cron_remove: zwei Schreibvorgaenge" "$(wc -l < "$T/crontab.writes" | tr -d ' ')" 2
+cron_remove "$MARK" >/dev/null
+eq "cron_remove ohne Treffer schreibt nicht" "$(wc -l < "$T/crontab.writes" | tr -d ' ')" 2
+printf '%s\n' "*/5 * * * * x $MARK" > "$T/crontab.txt"
+cron_remove "$MARK" >/dev/null
+eq "cron_remove: letzte Zeile -> leere Crontab" "$(grep -c . "$T/crontab.txt" || true)" 0
+printf '%s\n' "*/5 * * * * x $MARK" > "$T/crontab.txt"
+if FAKE_CRONTAB_FAIL=1 cron_remove "$MARK" >/dev/null 2>"$T/rm.err"; then echo "FAIL cron_remove mit kaputtem crontab -l"; FAIL=1
+else echo "ok   cron_remove: crontab -l kaputt -> rc != 0"; fi
+eq "cron_remove: Crontab unveraendert bei Fehler" "$(grep -cF -- "$MARK" "$T/crontab.txt")" 1
+if PATH="$T/nocron" cron_remove "$MARK" >/dev/null 2>&1; then echo "ok   cron_remove ohne crontab-Binary -> nichts zu tun"
+else echo "FAIL cron_remove ohne crontab-Binary"; FAIL=1; fi
+
+# --- janitor_probe: Probelauf in deploy.sh, Exit 75 = uebersprungen (Lock) ---
+probe() { # RC -> Ausgabe von janitor_probe; merkt sich JANITOR_LOCK_WAIT
+  # shellcheck disable=SC2016 # ${JANITOR_LOCK_WAIT} expandiert erst im Fake
+  printf '#!/usr/bin/env bash\necho "wait=${JANITOR_LOCK_WAIT:-}" >> "%s"\nexit %s\n' "$T/probe.env" "$1" > "$T/fake-janitor.sh"
+  JANITOR_SCRIPT="$T/fake-janitor.sh" janitor_probe "$T/probe.log"
+}
+eq "Probe rc 0 -> OK" "$(probe 0 | grep -c 'Janitor-Probelauf OK' || true)" 1
+eq "Probe rc 75 -> uebersprungen (Lock)" "$(probe 75 | grep -c 'Probelauf uebersprungen (Lock)' || true)" 1
+eq "Probe rc 75 -> kein WARN" "$(probe 75 | grep -c 'WARN' || true)" 0
+eq "Probe rc 1 -> WARN mit rc" "$(probe 1 | grep -c 'WARN: Janitor-Probelauf fehlgeschlagen (rc=1)' || true)" 1
+eq "Probe wartet per Default 300 s auf den Lock" "$(tail -1 "$T/probe.env")" "wait=300"
+JANITOR_LOCK_WAIT=5 probe 0 >/dev/null
+eq "JANITOR_LOCK_WAIT ueberschreibbar" "$(tail -1 "$T/probe.env")" "wait=5"
 
 [ "$FAIL" = 0 ] && echo "ALLE TESTS OK" || { echo "TESTS FEHLGESCHLAGEN"; exit 1; }
