@@ -8,7 +8,7 @@ use eframe::egui::{
 };
 use eframe::egui_wgpu;
 use lumen_core::adjustments::Adjustments;
-use lumen_gpu::{DevelopParams, Developer, Gpu, SourceTexture};
+use lumen_gpu::{DevelopParams, Developer, Gpu, GpuTimer, SourceTexture};
 
 use crate::Decoded;
 
@@ -76,6 +76,8 @@ enum Handle {
 pub struct Editor {
     pub values: [f32; 10],
     pub developer: Developer,
+    /// GPU-Zeit des Develop-Passes; `None` ohne `TIMESTAMP_QUERY`.
+    pub timer: Option<GpuTimer>,
     src: Option<SourceTexture>,
     target: Option<DevTarget>,
     dirty: bool,
@@ -101,6 +103,7 @@ impl Editor {
         Editor {
             values: [0.0; 10],
             developer: Developer::new(gpu, wgpu::TextureFormat::Rgba8Unorm),
+            timer: GpuTimer::new(gpu),
             src: None,
             target: None,
             dirty: false,
@@ -166,7 +169,13 @@ impl Editor {
             return;
         }
         if let (Some(src), Some(t)) = (&self.src, &self.target) {
-            match self.developer.render(gpu, src, &self.tone(), &t.view, [t.size.0, t.size.1]) {
+            let tone = self.tone();
+            let size = [t.size.0, t.size.1];
+            let res = match self.timer.as_mut() {
+                Some(timer) => self.developer.render_timed(gpu, src, &tone, &t.view, size, timer),
+                None => self.developer.render(gpu, src, &tone, &t.view, size),
+            };
+            match res {
                 Ok(()) => {
                     self.last_submit = Some(Instant::now());
                     self.renders += 1;
@@ -175,6 +184,18 @@ impl Editor {
             }
             self.dirty = false;
         }
+    }
+
+    /// Holt fertige Zeitstempel ab (nach `device.poll(Poll)`, einmal pro Frame).
+    pub fn poll_timer(&mut self) {
+        if let Some(t) = self.timer.as_mut() {
+            t.poll_results();
+        }
+    }
+
+    /// `core_p95` in ms fuer Statuszeile und Bench-JSON.
+    pub fn core_p95(&self) -> Option<f64> {
+        self.timer.as_ref().and_then(GpuTimer::core_p95)
     }
 
     pub fn mark_dirty(&mut self) {

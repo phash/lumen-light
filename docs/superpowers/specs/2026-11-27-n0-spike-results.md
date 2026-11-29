@@ -342,3 +342,42 @@ Lossless: half 416 ms, voll 810 ms (680M, OpenMP).
 Entscheidung Manuel 2026-11-28: Er fotografiert verlustfrei komprimiert (`NEFCompression=3`,
 Makernote-Tag 0x51) und bleibt dabei. HE/HE★ ist kein Ziel fuer v1; Kandidat fuer ein
 spaeteres Decoder-Plugin.
+
+## Nachtrag 2026-11-29: eframe 0.37: Features und Device lost
+
+Geprueft in den Quellen `egui-wgpu-0.37.0/src/setup.rs`, `src/lib.rs`, `src/winit.rs` und
+`eframe-0.37.0/src/native/wgpu_integration.rs` (N2, Task 12).
+
+- **Features/Limits anfordern:** `NativeOptions::wgpu_options` (`egui_wgpu::WgpuConfiguration`)
+  -> `wgpu_setup: WgpuSetup::CreateNew(WgpuSetupCreateNew)` -> Feld
+  `device_descriptor: Arc<dyn Fn(&wgpu::Adapter) -> wgpu::DeviceDescriptor<'static> + Send + Sync>`.
+  eframe ruft es in `RenderState::create` mit dem gewaehlten Adapter auf
+  (`adapter.request_device(&(*device_descriptor)(&adapter))`) und fuellt danach nur noch den
+  Display-Handle ein (`init_run_state`). Der egui-Default fordert **keine** Features und nur
+  `Limits::default()` mit `max_texture_dimension_2d = 8192` an (GL: WebGL2-Limits) — fuer den
+  vollen Decode (Z6III 6048×4032 passt, 45-MP-Sensoren mit 8256 px nicht) und fuer Zeitstempel
+  zu wenig. `spikes/ui-proto` setzt deshalb wie `Gpu::headless`
+  `required_features = adapter.features() & lumen_gpu::TIMER_FEATURES` und
+  `required_limits = adapter.limits()`. Ergebnis auf CachyTop (680M, radv): Geraet mit
+  `TIMESTAMP_QUERY`, max. Textur 16384, Surface `Rgba8Unorm`.
+- **Zeitstempel:** Der Develop-Pass laeuft in einem eigenen Encoder auf dem eframe-Geraet
+  (`Developer::render_timed`), nicht im egui-Render-Pass; egui selbst schreibt keine
+  Zeitstempel (`timestamp_writes: None` in `winit.rs`). `GpuTimer` braucht nur
+  `TIMESTAMP_QUERY` am Pass-Anfang/-Ende, `TIMESTAMP_QUERY_INSIDE_ENCODERS` wird mit angefordert,
+  aber nicht genutzt. Die App ruft pro Frame `device.poll(Poll)` + `GpuTimer::poll_results`
+  (ui-proto: Anfang von `ui()`, Statuszeile „GPU p95 … ms“, Bench-JSON `core_p95_ms`).
+  Headless gemessen (Test `zeitstempel_wenn_verfuegbar`, 2560×1706, alle N2-Stufen an):
+  680M 1,28 ms, UHD 630 7,5–7,8 ms, llvmpipe 33 ms. **Nicht gesehen:** Zeitstempel im
+  laufenden eframe-Fenster. Der Lauf am 2026-11-29 kam nicht ueber den ersten Frame
+  (`[diag] ui=1`), weil der Bildschirm aus und gesperrt war (DPMS off, KWin schickt keine
+  Frame-Callbacks, siehe CLAUDE.md egui-Gotchas). Nachholen, wenn Manuel am Rechner ist:
+  `ui-proto --bench <out.json> tests-fixtures/raw-samples/Nikon_Z6III_lossless.NEF`, im JSON
+  `timestamps: true` und `core_p95_ms` pruefen.
+- **Device lost:** egui-wgpu 0.37 setzt **keinen** Device-lost-Callback und baut weder Geraet
+  noch Renderer neu. `RenderState` entsteht einmal beim Start; der einzige
+  Wiederherstellungsweg betrifft die Surface (`on_surface_status`: `Outdated` -> Reconfigure,
+  `Lost` -> `RecreateSurface`, `Occluded` -> SkipFrame). Ein verlorenes Geraet bleibt verloren;
+  `lumen_gpu::Gpu::from_parts` haengt den einzigen Callback an (wgpu kennt nur einen, egui
+  belegt ihn nicht) und meldet `GpuError::DeviceLost`. Folge fuer N3: kein Wiederaufbau ohne
+  Neustart — Zustand sichern (Edit-State ist ohnehin gespeichert) und kontrolliert neu starten,
+  wie die Plugin-Spec es vorsieht.

@@ -499,6 +499,8 @@ impl Bench {
             "decode": editor.decode_info.as_ref().map(|(d, s, size, cam)| json!({
                 "half_decode_ms": d, "downscale_2560_ms": s, "proxy_size": [size.0, size.1], "camera": cam
             })),
+            "core_p95_ms": editor.core_p95(),
+            "timestamps": editor.timer.is_some(),
             "slider_to_present_ms": summary(&self.lat_total),
             "slider_to_submit_ms": summary(&self.lat_submit),
             "slider_frames_without_change": self.slider_misses,

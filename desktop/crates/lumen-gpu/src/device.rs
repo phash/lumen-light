@@ -7,6 +7,13 @@ use lumen_raw::Rgb16Image;
 use crate::error::GpuError;
 use crate::half::{HALF_ONE, unorm16_half_lut};
 
+/// Features fuer `GpuTimer`, angefordert, soweit der Adapter sie hat.
+/// `TIMESTAMP_QUERY` reicht fuer Zeitstempel am Pass-Anfang und -Ende;
+/// `TIMESTAMP_QUERY_INSIDE_ENCODERS` erlaubt spaeter Stempel zwischen Passes.
+/// Wer ein eigenes Geraet anlegt (eframe), fordert dieselben an.
+pub const TIMER_FEATURES: wgpu::Features =
+    wgpu::Features::TIMESTAMP_QUERY.union(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
+
 /// Geraet, Queue und die Eckdaten des gewaehlten Adapters.
 pub struct Gpu {
     pub device: wgpu::Device,
@@ -42,6 +49,7 @@ impl Gpu {
         .map_err(|_| GpuError::NoAdapter)?;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("lumen-gpu"),
+            required_features: adapter.features() & TIMER_FEATURES,
             required_limits: adapter.limits(),
             ..Default::default()
         }))

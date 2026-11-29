@@ -9,6 +9,7 @@ use crate::device::{Gpu, SourceTexture};
 use crate::error::GpuError;
 use crate::params::{DevelopParams, Uniforms};
 use crate::shader::develop_wgsl;
+use crate::timer::GpuTimer;
 
 const READBACK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
@@ -160,8 +161,58 @@ impl Developer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("develop"),
             });
-        self.encode(gpu, &self.pipeline, &mut encoder, src, p, target, size);
+        self.encode(
+            gpu,
+            &self.pipeline,
+            &mut encoder,
+            src,
+            p,
+            target,
+            size,
+            None,
+        );
         gpu.queue.submit([encoder.finish()]);
+        Ok(())
+    }
+
+    /// Wie `render`, misst aber Anfang und Ende des Develop-Passes mit
+    /// Zeitstempeln im naechsten freien Platz von `timer`. Sind alle Plaetze
+    /// unterwegs, wird ungemessen gerendert; es wird nie gewartet. Das
+    /// Ergebnis holt `GpuTimer::poll_results` nach einem `device.poll` ab.
+    pub fn render_timed(
+        &self,
+        gpu: &Gpu,
+        src: &SourceTexture,
+        p: &DevelopParams,
+        target: &wgpu::TextureView,
+        size: [u32; 2],
+        timer: &mut GpuTimer,
+    ) -> Result<(), GpuError> {
+        gpu.check_lost()?;
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("develop-timed"),
+            });
+        let platz = timer.freier_platz();
+        let writes = platz.map(|i| timer.timestamp_writes(i));
+        self.encode(
+            gpu,
+            &self.pipeline,
+            &mut encoder,
+            src,
+            p,
+            target,
+            size,
+            writes,
+        );
+        if let Some(i) = platz {
+            timer.resolve(i, &mut encoder);
+        }
+        gpu.queue.submit([encoder.finish()]);
+        if let Some(i) = platz {
+            timer.submitted(i);
+        }
         Ok(())
     }
 
@@ -210,7 +261,7 @@ impl Developer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("develop-readback"),
             });
-        self.encode(gpu, pipeline, &mut encoder, src, p, &view, [w, h]);
+        self.encode(gpu, pipeline, &mut encoder, src, p, &view, [w, h], None);
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &target,
@@ -272,6 +323,7 @@ impl Developer {
         p: &DevelopParams,
         target: &wgpu::TextureView,
         size: [u32; 2],
+        timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) {
         gpu.queue.write_buffer(
             &self.uniforms,
@@ -308,7 +360,7 @@ impl Developer {
                 },
             })],
             depth_stencil_attachment: None,
-            timestamp_writes: None,
+            timestamp_writes,
             occlusion_query_set: None,
             multiview_mask: None,
         });
