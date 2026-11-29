@@ -320,6 +320,19 @@ TS-Code:
   heruntergeladene, Herkunft), `thumbs` (Cache-Schlüssel).
 - Import: Ordner wählen (rekursiv), Dateien werden nur referenziert, nie
   kopiert oder verändert.
+- **Kamera-Import** (Entscheidung Manuel 2026-11-29, N6): zusätzlich zum
+  Referenz-Import ein Kopier-Import von der Speicherkarte. Lumen kopiert die
+  Dateien in einen Zielordner und nimmt sie danach in den Katalog auf.
+  - Zuerst Kartenleser: ein eingehängtes Volume mit `DCIM/` wird erkannt
+    (Linux: Wechseldatenträger unter `/run/media/<user>/`, Windows:
+    Laufwerk mit `DCIM\`). PTP/MTP über USB-Kabel kommt später.
+  - Zielordner nach Aufnahmedatum (EXIF, sonst mtime), z. B.
+    `Fotos/2026/2026-11-29/`; Wurzel `Fotos/` einstellbar.
+  - Duplikate werden beim erneuten Import derselben Karte übersprungen
+    (Dateiname + Größe + Inhalts-Hash gegen Katalog und Zielordner).
+  - Lumen löscht und verändert nie etwas auf der Karte. Kopieren erst in
+    eine temporäre Datei im Zielordner, dann umbenennen; erst eine
+    vollständige Kopie kommt in den Katalog.
 - `notify`-Watcher plus Abgleich beim Fokus: neue Dateien erscheinen,
   gelöschte werden als „fehlt“ markiert, verschobene per Inhalts-Hash
   wiedergefunden.
@@ -484,7 +497,7 @@ Jeder Meilenstein bekommt eine eigene Spec und ist einzeln mergebar.
 | N3 | Editor-UI: Sidebar, HSL, Kurven-Editor, Undo/Redo, Bypass, Vergleichs-Split, Auto-Ton/WB, WB-Pipette | 2 Wo |
 | N4 | Geometrie und Masken: Crop, Begradigen, Auto-Straighten, Linse/TCA/Vignette, 4+4 Masken mit Overlays | 2 Wo |
 | N5 | Lichterrettung, lokaler Kontrast, Schärfen, Rauschminderung mit Pass-Cache | 1,5 Wo |
-| N6 | `lumen-catalog`: Import, Watcher, Thumbnail-Cache, Raster und Liste, Meta, Filter/Sortierung | 2 Wo |
+| N6 | `lumen-catalog`: Import (Referenz + Kamera-Import von der Karte), Watcher, Thumbnail-Cache, Raster und Liste, Meta, Filter/Sortierung | 2 Wo |
 | N7 | Lupe, Vergleich, 1:1-Zoom, Tasten, lokale Presets + 20 Defaults, YAML, Batch-Apply | 1,5 Wo |
 | N8 | `lumen-export`: JPEG/PNG/TIFF16, ICC, Stapel | 1 Wo |
 | N9 | `lumen-net` + Server-Umbau (Migration 015, Download, PKCE, Feedback, Meta) | 2 Wo, Backend parallel |
