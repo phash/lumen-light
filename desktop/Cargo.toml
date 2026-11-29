@@ -16,6 +16,7 @@ lumen-gpu = { path = "crates/lumen-gpu" }
 lumen-plugin-manifest = { path = "crates/lumen-plugin-manifest" }
 lumen-core = { path = "crates/lumen-core" }
 thiserror = "=2.0.21"
+libc = "=0.2.191"
 serde_json = { version = "=1.0.154", features = ["float_roundtrip"] }
 cc = { version = "=1.12.0", features = ["parallel"] }
 bindgen = "=0.73.2"

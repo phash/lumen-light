@@ -8,11 +8,15 @@ mod downscale;
 mod error;
 mod handle;
 pub mod testutil;
+mod threads;
 mod thumb;
 
 pub use decode::{decode, decode_bytes};
 pub use downscale::box_downscale;
 pub use error::RawError;
+#[doc(hidden)]
+pub use threads::__with_thread_cap;
+pub use threads::decode_threads;
 pub use thumb::embedded_preview;
 
 /// 16-bit-RGB-Bild, `width * height * 3` Werte (RGB verschachtelt, kein Alpha).

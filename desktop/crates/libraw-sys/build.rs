@@ -132,12 +132,28 @@ fn build_libraw(vendor: &Path) {
             .flag_if_supported("/EHsc");
     }
 
-    // Feature `openmp`: LibRaw parallelisiert dann AHD/X-Trans-Demosaic und einige
-    // Decoder. `_OPENMP` schaltet in `libraw_types.h` LIBRAW_USE_OPENMP ein.
-    let openmp = env::var_os("CARGO_FEATURE_OPENMP").is_some();
+    // OpenMP (Ruling 10): standardmaessig an, `LUMEN_OPENMP=0` schaltet ab.
+    // LibRaw parallelisiert dann AHD/X-Trans-Demosaic und einige Decoder;
+    // `_OPENMP` schaltet in `libraw_types.h` LIBRAW_USE_OPENMP ein. Ueber die
+    // Umgebung statt ueber ein Cargo-Feature, weil ein Default-Feature von den
+    // Blatt-Crates nicht abschaltbar waere.
+    println!("cargo:rerun-if-env-changed=LUMEN_OPENMP");
+    println!("cargo:rerun-if-env-changed=LUMEN_LIBOMP_DIR");
+    println!("cargo:rustc-check-cfg=cfg(lumen_openmp)");
+    let openmp = openmp_enabled(env::var("LUMEN_OPENMP").ok().as_deref());
+    // Unter MSVC nur mit LLVM-libomp: ohne LUMEN_LIBOMP_DIR griffe libomp.lib aus
+    // der MSVC-CRT, die auf libomp140.x86_64.dll zeigt (nur Debug-Redist, nicht
+    // weitergebbar). Deshalb lieber hart abbrechen als still falsch linken.
+    let libomp_dir = env::var_os("LUMEN_LIBOMP_DIR");
+    if openmp && target_env == "msvc" && libomp_dir.is_none() {
+        panic!(
+            "LUMEN_LIBOMP_DIR fehlt: OpenMP unter Windows braucht die LLVM-libomp (siehe desktop/scripts/build-windows.sh) – oder LUMEN_OPENMP=0"
+        );
+    }
     if openmp {
+        println!("cargo:rustc-cfg=lumen_openmp");
         if target_env == "msvc" {
-            // clang-cl: LLVM-OpenMP, Importbibliothek libomp.lib aus der MSVC-CRT.
+            // clang-cl: LLVM-OpenMP.
             build.flag("/openmp");
         } else {
             build.flag("-fopenmp");
@@ -148,27 +164,20 @@ fn build_libraw(vendor: &Path) {
 
     if openmp {
         if target_env == "msvc" {
-            // Ohne LUMEN_LIBOMP_DIR greift libomp.lib aus der MSVC-CRT, die auf
-            // libomp140.x86_64.dll zeigt (nur Debug-Redist, nicht weitergebbar).
-            // Mit LUMEN_LIBOMP_DIR (LLVM-libomp, Apache-2.0, z. B. conda-forge
-            // llvm-openmp) zeigt sie auf libomp.dll, die neben der exe liegen muss.
-            println!("cargo:rerun-if-env-changed=LUMEN_LIBOMP_DIR");
-            if let Some(dir) = env::var_os("LUMEN_LIBOMP_DIR") {
-                // Unter eigenem Namen linken: sonst gewinnt die gleichnamige
-                // libomp.lib aus dem LIB-Pfad von cargo-xwin.
-                let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
-                fs::copy(
-                    Path::new(&dir).join("libomp.lib"),
-                    out.join("lumen_libomp.lib"),
-                )
-                .expect("libomp.lib in LUMEN_LIBOMP_DIR fehlt");
-                println!("cargo:rustc-link-search=native={}", out.display());
-                println!("cargo:rustc-link-lib=lumen_libomp");
-            } else {
-                println!("cargo:rustc-link-lib=libomp");
-            }
+            let dir = libomp_dir.expect("oben geprueft");
+            // LLVM-libomp (Apache-2.0, z. B. conda-forge llvm-openmp); libomp.dll
+            // muss neben der exe liegen. Unter eigenem Namen linken: sonst gewinnt
+            // die gleichnamige libomp.lib aus dem LIB-Pfad von cargo-xwin.
+            let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+            fs::copy(
+                Path::new(&dir).join("libomp.lib"),
+                out.join("lumen_libomp.lib"),
+            )
+            .expect("libomp.lib in LUMEN_LIBOMP_DIR fehlt");
+            println!("cargo:rustc-link-search=native={}", out.display());
+            println!("cargo:rustc-link-lib=lumen_libomp");
         } else {
-            // GCC-Laufzeit; mit clang waere es libomp.
+            // GCC-Laufzeit, dynamisch (Runtime-Library-Exception); mit clang waere es libomp.
             println!("cargo:rustc-link-lib=gomp");
         }
     }
@@ -176,6 +185,15 @@ fn build_libraw(vendor: &Path) {
     if target_os == "windows" {
         // LibRaw nutzt htonl/ntohl aus Winsock.
         println!("cargo:rustc-link-lib=ws2_32");
+    }
+}
+
+/// `LUMEN_OPENMP`: nicht gesetzt oder `1` = an, `0` = aus, alles andere ist ein Tippfehler.
+fn openmp_enabled(value: Option<&str>) -> bool {
+    match value.map(str::trim) {
+        None | Some("") | Some("1") => true,
+        Some("0") => false,
+        Some(other) => panic!("LUMEN_OPENMP={other:?} ungueltig: erlaubt sind 0 oder 1"),
     }
 }
 

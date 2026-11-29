@@ -775,6 +775,7 @@ dependencies = [
 name = "lumen-raw"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "libraw-sys",
  "serde_json",
  "thiserror",

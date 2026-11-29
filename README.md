@@ -67,7 +67,7 @@ git submodule update --init          # LibRaw-Quellen
 
 cd desktop
 cargo build --release
-cargo build --release -p lumen-bench --features openmp   # LibRaw parallel (Linux)
+LUMEN_OPENMP=0 cargo build --release   # ohne OpenMP (Standard: LibRaw parallel, linkt libgomp)
 
 # Prototyp starten (Wegwerf-UI aus Spike N0), aus der Repo-Wurzel
 cd .. && cargo run --release --manifest-path desktop/spikes/ui-proto/Cargo.toml -- \

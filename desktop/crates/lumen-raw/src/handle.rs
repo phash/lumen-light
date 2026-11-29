@@ -136,7 +136,11 @@ impl<'a> Handle<'a> {
                 } else {
                     code
                 };
-                self.error_for(code, step)
+                match map_mem_image_error(code) {
+                    RawError::OutOfMemory => RawError::OutOfMemory,
+                    // Sonst mit Schritt und Kamera im Text.
+                    _ => self.error_for(code, step),
+                }
             })
     }
 
@@ -151,9 +155,10 @@ impl<'a> Handle<'a> {
 
     /// Bildet einen LibRaw-Fehlercode (!= SUCCESS) auf `RawError` ab.
     fn error_for(&self, code: c_int, step: &str) -> RawError {
+        debug_assert_ne!(code, sys::LIBRAW_SUCCESS, "error_for ohne Fehler ({step})");
         let camera = format!("{} {}", self.make(), self.model());
         let camera = camera.trim();
-        let mut detail = format!("{step}: {}", strerror(code));
+        let mut detail = format!("{step}: {}", describe_code(code));
         if !camera.is_empty() {
             detail.push_str(&format!(" ({camera})"));
         }
@@ -222,6 +227,30 @@ impl Drop for MemImage {
     }
 }
 
+/// Bildet den Fehlercode von `dcraw_make_mem_image`/`_thumb` ab. LibRaw meldet
+/// dort fehlgeschlagenes `malloc` als errno `ENOMEM` (positiv), nicht als
+/// `LIBRAW_UNSUFFICIENT_MEMORY`.
+pub(crate) fn map_mem_image_error(errc: c_int) -> RawError {
+    if errc == libc::ENOMEM || errc == sys::LIBRAW_UNSUFFICIENT_MEMORY {
+        RawError::OutOfMemory
+    } else {
+        RawError::Corrupt {
+            code: errc,
+            detail: format!("dcraw_make_mem_image: {}", describe_code(errc)),
+        }
+    }
+}
+
+/// Text zu einem Code: positive Werte sind errno (aus `mem_image.cpp`),
+/// negative LibRaw-Codes.
+fn describe_code(code: c_int) -> String {
+    if code > 0 {
+        std::io::Error::from_raw_os_error(code).to_string()
+    } else {
+        strerror(code)
+    }
+}
+
 fn strerror(code: c_int) -> String {
     // SAFETY: libraw_strerror liefert immer einen statischen, nullterminierten String.
     let msg = unsafe { sys::libraw_strerror(code) };
@@ -241,4 +270,34 @@ fn c_chars_to_string(chars: &[c_char]) -> String {
         .map(|c| *c as u8)
         .collect();
     String::from_utf8_lossy(&bytes).trim().to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enomem_wird_out_of_memory() {
+        assert!(matches!(
+            map_mem_image_error(libc::ENOMEM),
+            RawError::OutOfMemory
+        ));
+        assert!(matches!(
+            map_mem_image_error(libc::EINVAL),
+            RawError::Corrupt { code, .. } if code == libc::EINVAL
+        ));
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, should_panic)]
+    fn fehler_fuer_erfolg_ist_bug() {
+        // Ein Handle braucht keine Datei: libraw_init allein reicht fuer error_for.
+        // SAFETY: libraw_init allokiert ein neues Handle; Drop gibt es frei.
+        let raw = unsafe { sys::libraw_init(0) };
+        let handle = Handle {
+            ptr: NonNull::new(raw).expect("libraw_init"),
+            _buf: PhantomData,
+        };
+        let _ = handle.error_for(sys::LIBRAW_SUCCESS, "test");
+    }
 }
