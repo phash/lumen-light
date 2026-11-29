@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use image::{DynamicImage, GrayImage, ImageBuffer, ImageFormat, Rgb, RgbImage, RgbaImage};
 use lumen_raw::{
     Claim, DecodeMode, Decoder, DecoderRegistry, HE_UNSUPPORTED_MESSAGE, ImageSink, LibRawDecoder,
-    MAX_EDGE, MAX_IMAGE_PIXELS, PixelFormat, RawCompression, RawError, RawMeta, RawSource, Rgb16Image, TaskCx,
-    check_answer, decode_preview_rgba8, jpeg_previews, pick_preview, testutil,
+    MAX_EDGE, MAX_IMAGE_PIXELS, PixelFormat, RawCompression, RawError, RawMeta, RawSource,
+    Rgb16Image, TaskCx, check_answer, decode_preview_rgba8, jpeg_previews, pick_preview, testutil,
 };
 use tiff_builder::{Ifd, Wert, tiff};
 
@@ -363,7 +363,11 @@ fn crc32(daten: &[u8]) -> u32 {
     for &b in daten {
         c ^= u32::from(b);
         for _ in 0..8 {
-            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+            c = if c & 1 != 0 {
+                0xEDB8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
         }
     }
     !c

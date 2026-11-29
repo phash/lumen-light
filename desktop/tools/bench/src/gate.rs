@@ -296,7 +296,10 @@ mod tests {
             assert!(r.skips.is_empty(), "{:?}", r.skips);
             assert_eq!(
                 r.failures,
-                vec!["FEHLER core_p95 fehlt (Software-Adapter, --allow-software nicht gesetzt)".to_string()]
+                vec![
+                    "FEHLER core_p95 fehlt (Software-Adapter, --allow-software nicht gesetzt)"
+                        .to_string()
+                ]
             );
             assert!(!only_decode_failed(&r, &cpu, &l));
             let mut ohne = ergebnis(100.0, 400.0, 1200.0, 0.0);
@@ -306,7 +309,10 @@ mod tests {
             assert!(r.skips.is_empty(), "{:?}", r.skips);
             assert_eq!(
                 r.failures,
-                vec!["FEHLER core_p95 fehlt (keine Zeitstempel, --allow-software nicht gesetzt)".to_string()]
+                vec![
+                    "FEHLER core_p95 fehlt (keine Zeitstempel, --allow-software nicht gesetzt)"
+                        .to_string()
+                ]
             );
         }
     }

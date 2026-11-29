@@ -22,8 +22,8 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use gate::{
-    AdapterSummary, BenchResult, GateLimits, GateProfile, GateReport, check_gate, device_timestamps,
-    only_decode_failed,
+    AdapterSummary, BenchResult, GateLimits, GateProfile, GateReport, check_gate,
+    device_timestamps, only_decode_failed,
 };
 use lumen_gpu::Gpu;
 use lumen_raw::DecoderRegistry;
