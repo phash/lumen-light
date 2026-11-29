@@ -270,7 +270,14 @@ fn ty(e: &Expr, params: &BTreeMap<String, ParamDecl>, ctx: ExprContext) -> Resul
         Expr::Num(_) => Ty::Num,
         Expr::Bool(_) => Ty::Bool,
         Expr::Str(s) => Ty::StrLit(s.clone()),
+        // Host-Namen gehen vor Params, genau wie in `value()`; so koennen
+        // Typpruefung und Auswertung nie auseinanderlaufen.
         Expr::Ident(i) => match (i.as_str(), params.get(i)) {
+            ("selection" | "editor" | "library", _) if ctx == ExprContext::SkipWhen => {
+                return Err(ExprError::NotAllowed(i.clone()));
+            }
+            ("selection", _) => Ty::Num,
+            ("editor" | "library", _) => Ty::Bool,
             (_, Some(p)) => match p.kind {
                 ParamKind::Float | ParamKind::Int => Ty::Num,
                 ParamKind::Bool => Ty::Bool,
@@ -281,11 +288,6 @@ fn ty(e: &Expr, params: &BTreeMap<String, ParamDecl>, ctx: ExprContext) -> Resul
                     return Err(tyerr("Kurven-Params sind in Ausdrücken nicht erlaubt"));
                 }
             },
-            ("selection" | "editor" | "library", None) if ctx == ExprContext::SkipWhen => {
-                return Err(ExprError::NotAllowed(i.clone()));
-            }
-            ("selection", None) => Ty::Num,
-            ("editor" | "library", None) => Ty::Bool,
             _ => return Err(ExprError::UnknownIdent(i.clone())),
         },
         Expr::Cmp(op, a, b) => {

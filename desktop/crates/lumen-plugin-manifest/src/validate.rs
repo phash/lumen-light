@@ -2,13 +2,14 @@
 
 use std::collections::BTreeSet;
 
-use crate::ManifestError;
 use crate::caps::tiers_for;
 use crate::expr::{ExprContext, parse_expr, typecheck};
-use crate::ids::{RESERVED_PREFIXES, is_param_id, is_plugin_id, prefix};
+use crate::ids::{RESERVED_PREFIXES, is_param_id, is_plugin_id, is_reserved_param_id, prefix};
+use crate::license::{is_https_source, is_osi_expression};
 use crate::model::*;
 use crate::paths::{PathRejection, check_package_path, check_path_set};
 use crate::text::{check_text, confusable_with_reserved};
+use crate::{ManifestError, SUPPORTED_SCHEMA};
 
 /// Woher ein Manifest kommt; bestimmt, ob reservierte Praefixe erlaubt sind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,12 +32,19 @@ const EXFIL_CAPS: &[&str] = &["net", "clipboard.write"];
 
 pub fn validate(m: &Manifest, origin: Origin) -> Result<(), Vec<ManifestError>> {
     let mut e = Vec::new();
+    if m.schema != SUPPORTED_SCHEMA {
+        // Fremdes Schema: Felder koennten anderes bedeuten, nichts weiter deuten.
+        return Err(vec![ManifestError::UnsupportedSchema(m.schema)]);
+    }
     check_identity(m, origin, &mut e);
+    check_origin_rules(m, origin, &mut e);
     check_texts(m, &mut e);
     check_files(m, &mut e);
     check_caps(m, &mut e);
     check_params(m, &mut e);
     check_contributes(m, &mut e);
+    check_passes(m, &mut e);
+    check_refs(m, &mut e);
     if e.is_empty() { Ok(()) } else { Err(e) }
 }
 
@@ -52,6 +60,29 @@ fn check_identity(m: &Manifest, origin: Origin, e: &mut Vec<ManifestError>) {
     };
     if RESERVED_PREFIXES.contains(&p) && !allowed {
         e.push(ManifestError::ReservedPrefix(p.to_string()));
+    }
+}
+
+/// Regeln je Herkunft: experimentelle APIs nur im Dev-Modus; der Marketplace
+/// verlangt OSI-Lizenz und Quell-URL.
+fn check_origin_rules(m: &Manifest, origin: Origin, e: &mut Vec<ManifestError>) {
+    if origin != Origin::Dev {
+        for api in &m.api_experimental {
+            e.push(ManifestError::ExperimentalApiOutsideDev(api.clone()));
+        }
+    }
+    if !matches!(origin, Origin::Marketplace { .. }) {
+        return;
+    }
+    match &m.license {
+        None => e.push(ManifestError::MarketplaceMissing("license")),
+        Some(l) if !is_osi_expression(l) => e.push(ManifestError::NotOsiLicense(l.clone())),
+        Some(_) => {}
+    }
+    match &m.source {
+        None => e.push(ManifestError::MarketplaceMissing("source")),
+        Some(s) if !is_https_source(s) => e.push(ManifestError::BadSourceUrl(s.clone())),
+        Some(_) => {}
     }
 }
 
@@ -376,9 +407,43 @@ fn in_range(v: f64, min: Option<Number>, max: Option<Number>) -> bool {
     min.is_none_or(|n| v >= n.as_f64()) && max.is_none_or(|n| v <= n.as_f64())
 }
 
+/// Kurvenpunkte: endlich, in [0, 1], x streng steigend, 2 bis `points-max` (16) Punkte.
+fn curve_ok(pts: &[[f64; 2]], points_max: Option<u32>) -> bool {
+    let max = points_max.unwrap_or(MAX_CURVE_POINTS) as usize;
+    (2..=max).contains(&pts.len())
+        && pts
+            .iter()
+            .flatten()
+            .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+        && pts.windows(2).all(|w| w[0][0] < w[1][0])
+}
+
+/// Spec (GPU-Pass-API): je Plugin hoechstens 32 Params ...
+pub const MAX_PARAMS: usize = 32;
+/// ... davon hoechstens 4 `curve`-Params.
+pub const MAX_CURVE_PARAMS: usize = 4;
+/// Hoechste Punktzahl einer Kurve.
+pub const MAX_CURVE_POINTS: u32 = 16;
+
 fn check_params(m: &Manifest, e: &mut Vec<ManifestError>) {
+    if m.params.len() > MAX_PARAMS {
+        e.push(ManifestError::LimitExceeded(format!(
+            "{} Params, erlaubt sind {MAX_PARAMS}",
+            m.params.len()
+        )));
+    }
+    let curves = m
+        .params
+        .values()
+        .filter(|p| p.kind == ParamKind::Curve)
+        .count();
+    if curves > MAX_CURVE_PARAMS {
+        e.push(ManifestError::LimitExceeded(format!(
+            "{curves} curve-Params, erlaubt sind {MAX_CURVE_PARAMS}"
+        )));
+    }
     for (id, p) in &m.params {
-        if !is_param_id(id) {
+        if !is_param_id(id) || is_reserved_param_id(id) {
             e.push(ManifestError::InvalidParamId(id.clone()));
         }
         let default_num = match &p.default {
@@ -397,15 +462,16 @@ fn check_params(m: &Manifest, e: &mut Vec<ManifestError>) {
         }
         ok &= match (&p.kind, &p.default) {
             (_, None) => true,
-            (ParamKind::Float | ParamKind::Int, Some(ParamValue::Number(n))) => {
+            (ParamKind::Int, Some(ParamValue::Number(n @ Number::Int(_)))) => {
                 in_range(n.as_f64(), p.min, p.max)
             }
+            (ParamKind::Float, Some(ParamValue::Number(n))) => in_range(n.as_f64(), p.min, p.max),
             (ParamKind::Int, _) | (ParamKind::Float, _) => false,
             (ParamKind::Bool, Some(ParamValue::Bool(_))) => true,
             (ParamKind::Choice, Some(ParamValue::Choice(c))) => {
                 p.choices.iter().flatten().any(|x| &x.id == c)
             }
-            (ParamKind::Curve, Some(ParamValue::Points(pts))) => pts.len() <= 16,
+            (ParamKind::Curve, Some(ParamValue::Points(pts))) => curve_ok(pts, p.points_max),
             _ => false,
         };
         if p.kind == ParamKind::Int {
@@ -415,10 +481,19 @@ fn check_params(m: &Manifest, e: &mut Vec<ManifestError>) {
                 .all(|n| matches!(n, Number::Int(_)));
         }
         if p.kind == ParamKind::Curve {
-            ok &= p.points_max.is_none_or(|n| (2..=16).contains(&n));
+            ok &= p
+                .points_max
+                .is_none_or(|n| (2..=MAX_CURVE_POINTS).contains(&n));
         }
         if p.kind == ParamKind::Choice {
-            ok &= p.choices.as_ref().is_some_and(|c| !c.is_empty());
+            // IDs werden WGSL-Konstanten (`MODE_FAST = 0u`) und Vergleichswerte.
+            let mut seen = BTreeSet::new();
+            ok &= p.choices.as_ref().is_some_and(|c| {
+                !c.is_empty()
+                    && c.iter().all(|x| {
+                        is_param_id(&x.id) && !is_reserved_param_id(&x.id) && seen.insert(&x.id)
+                    })
+            });
         }
         if p.loop_bound == Some(true) {
             ok &= p.kind == ParamKind::Int && p.max.is_some();
@@ -549,6 +624,166 @@ fn check_limits(m: &Manifest, e: &mut Vec<ManifestError>) {
     for md in &m.contributes.metadata {
         if md.keys.is_empty() || !md.keys.iter().all(|k| k.len() > 2 && k.starts_with("x.")) {
             lim("metadata.keys: Präfix `x.`".into());
+        }
+    }
+}
+
+/// Ketten-Regeln der GPU-Pass-API: Eingaenge, Zwischenbilder, Massstab, Entry.
+fn check_passes(m: &Manifest, e: &mut Vec<ManifestError>) {
+    let mut names = BTreeSet::new();
+    for chain in &m.contributes.gpu_chain {
+        let mut saved: BTreeSet<&str> = BTreeSet::new();
+        for pass in &chain.pass {
+            let mut bad = |why: &'static str| {
+                e.push(ManifestError::BadPass {
+                    pass: pass.name.clone(),
+                    why,
+                })
+            };
+            // Pass-Namen gelten pluginweit (Cache-Schluessel, Meldungen).
+            if !names.insert(pass.name.as_str()) {
+                bad("Name doppelt");
+            }
+            if !(1..=MAX_PASS_INPUTS).contains(&pass.inputs.len()) {
+                bad("1 bis 4 Eingänge erwartet");
+            }
+            for input in &pass.inputs {
+                let ok = match input.strip_prefix("saved:") {
+                    Some(n) => saved.contains(n),
+                    None => input == "hooked" || input == "original",
+                };
+                if !ok {
+                    bad(
+                        "Eingang ist weder `hooked`, `original` noch ein vorher gespeichertes `saved:<name>`",
+                    );
+                }
+            }
+            if let Some(s) = &pass.save_as
+                && !(is_param_id(s) && saved.insert(s.as_str()))
+            {
+                bad("`save-as` ungültig oder doppelt");
+            }
+            if pass
+                .scale
+                .is_some_and(|s| !ALLOWED_PASS_SCALES.contains(&s))
+            {
+                bad("`scale` muss 0.5 oder 1.0 sein");
+            }
+            let entry = match pass.kind {
+                PassKind::Fragment => "lumen_pixel",
+                PassKind::Compute => "lumen_tile",
+            };
+            if pass.entry != entry {
+                bad("`entry` passt nicht zu `kind` (fragment: lumen_pixel, compute: lumen_tile)");
+            }
+        }
+    }
+}
+
+/// Hoechstzahl der Eingaenge eines Passes.
+pub const MAX_PASS_INPUTS: usize = 4;
+/// Erlaubte Massstaebe (Spec nennt nur 0.5 fuer Pyramiden; Erweitern geht additiv).
+pub const ALLOWED_PASS_SCALES: &[f64] = &[0.5, 1.0];
+
+fn dup_ids<'a>(
+    kind: &'static str,
+    ids: impl Iterator<Item = &'a str>,
+    e: &mut Vec<ManifestError>,
+) -> BTreeSet<&'a str> {
+    let mut seen = BTreeSet::new();
+    let mut reported = BTreeSet::new();
+    for id in ids {
+        if !seen.insert(id) && reported.insert(id) {
+            e.push(ManifestError::DuplicateId {
+                kind,
+                id: id.to_string(),
+            });
+        }
+    }
+    seen
+}
+
+/// Querverweise: Aktivierung, Bibliotheks-Aktionen, eindeutige IDs, Migration.
+fn check_refs(m: &Manifest, e: &mut Vec<ManifestError>) {
+    let c = &m.contributes;
+    let panels = dup_ids("Panel", c.panel.iter().map(|p| p.id.as_str()), e);
+    let commands = dup_ids("Befehls", c.command.iter().map(|x| x.id.as_str()), e);
+    dup_ids("cpu-op", c.cpu_op.iter().map(|x| x.id.as_str()), e);
+    dup_ids("Encoder", c.encoder.iter().map(|x| x.id.as_str()), e);
+    let events: BTreeSet<&str> = c
+        .event
+        .iter()
+        .flat_map(|x| x.names.iter().map(String::as_str))
+        .collect();
+
+    if let Some(act) = &m.activation {
+        let has_export = !c.export_hook.is_empty()
+            || !c.encoder.is_empty()
+            || c.cpu_op.iter().any(|x| x.slot == CpuSlot::ExportPreEncode);
+        for on in &act.on {
+            let ok = match on.split_once(':') {
+                Some(("panel", id)) => panels.contains(id),
+                Some(("command", id)) => commands.contains(id),
+                Some(("event", name)) => events.contains(name),
+                Some(_) => false,
+                None => match on.as_str() {
+                    "decoder" => !c.decoder.is_empty(),
+                    "import" => !c.import_hook.is_empty(),
+                    "export" => has_export,
+                    _ => false,
+                },
+            };
+            if !ok {
+                e.push(ManifestError::BadActivation(on.clone()));
+            }
+        }
+    }
+
+    for la in &c.library_action {
+        if !commands.contains(la.command.as_str()) {
+            e.push(ManifestError::UnknownCommandRef(la.command.clone()));
+        }
+        if la.selection.is_some_and(|s| s.min < 1 || s.min > s.max) {
+            e.push(ManifestError::LimitExceeded(
+                "library-action.selection: 1 <= min <= max".into(),
+            ));
+        }
+    }
+
+    check_migrate(m, e);
+}
+
+/// `[[migrate]]`: `rename` bildet alte Namen (frei, aber gueltige IDs) auf
+/// deklarierte Params ab; `scale` nennt Params nach dem Umbenennen.
+fn check_migrate(m: &Manifest, e: &mut Vec<ManifestError>) {
+    if m.migrate.is_empty() {
+        return;
+    }
+    let mut bad = |from: u32, why: &'static str| e.push(ManifestError::BadMigrate { from, why });
+    let Some(es) = &m.edit_state else {
+        bad(m.migrate[0].from, "braucht `[edit-state] param-version`");
+        return;
+    };
+    let mut froms = BTreeSet::new();
+    for mg in &m.migrate {
+        if mg.from >= es.param_version {
+            bad(mg.from, "`from` muss kleiner als `param-version` sein");
+        }
+        if !froms.insert(mg.from) {
+            bad(mg.from, "`from` doppelt");
+        }
+        if !mg
+            .rename
+            .iter()
+            .all(|(old, new)| is_param_id(old) && m.params.contains_key(new))
+        {
+            bad(mg.from, "`rename` muss auf deklarierte Params zeigen");
+        }
+        if !mg.scale.keys().all(|k| m.params.contains_key(k)) {
+            bad(mg.from, "`scale` nennt einen nicht deklarierten Param");
+        }
+        if !mg.scale.values().all(|f| f.is_finite() && *f != 0.0) {
+            bad(mg.from, "`scale`-Faktor muss endlich und ungleich 0 sein");
         }
     }
 }

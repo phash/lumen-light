@@ -67,4 +67,37 @@ pub enum ManifestError {
     LimitExceeded(String),
     #[error("Ausdruck in `{field}`: {err}")]
     Expr { field: &'static str, err: ExprError },
+    #[error("{}", schema_message(*.0))]
+    UnsupportedSchema(u32),
+    #[error("experimentelle API `{0}` ist nur im Dev-Modus erlaubt")]
+    ExperimentalApiOutsideDev(String),
+    #[error("`{0}` ist im Marketplace Pflicht")]
+    MarketplaceMissing(&'static str),
+    #[error("Lizenz `{0}` ist keine OSI-Lizenz (SPDX-ID, z. B. `MIT` oder `MIT OR Apache-2.0`)")]
+    NotOsiLicense(String),
+    #[error("Quell-URL `{0}` ungültig (erwartet https://…)")]
+    BadSourceUrl(String),
+    #[error("Pass `{pass}`: {why}")]
+    BadPass { pass: String, why: &'static str },
+    #[error("Aktivierung `{0}` verweist auf keinen eigenen Beitrag")]
+    BadActivation(String),
+    #[error("Befehl `{0}` ist nicht deklariert")]
+    UnknownCommandRef(String),
+    #[error("{kind}-ID `{id}` ist doppelt")]
+    DuplicateId { kind: &'static str, id: String },
+    #[error("Migration von Version {from}: {why}")]
+    BadMigrate { from: u32, why: &'static str },
+}
+
+/// Manifest-Schema, das diese App liest.
+pub const SUPPORTED_SCHEMA: u32 = 1;
+
+fn schema_message(n: u32) -> String {
+    if n > SUPPORTED_SCHEMA {
+        format!(
+            "Plugin benötigt eine neuere Lumen-Version (Manifest-Schema {n}, diese Version kennt {SUPPORTED_SCHEMA})"
+        )
+    } else {
+        format!("Manifest-Schema {n} ungültig (erwartet {SUPPORTED_SCHEMA})")
+    }
 }

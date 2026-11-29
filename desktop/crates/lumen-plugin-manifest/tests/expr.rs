@@ -115,3 +115,18 @@ fn validator_prueft_ausdruecke() {
         "{e:?}"
     );
 }
+
+#[test]
+fn typpruefung_und_auswertung_einig_bei_host_namen() {
+    // Host-Namen gehen vor Params, wie in eval(); ein Param `editor` kaeme ohnehin
+    // nicht durch validate().
+    let mut params = example().params;
+    let p = params["strength"].clone();
+    params.insert("editor".into(), p);
+    let e = parse_expr("editor > 0.5").unwrap();
+    assert!(typecheck(&e, &params, ExprContext::EnabledWhen).is_err());
+    let e = parse_expr("editor").unwrap();
+    assert!(typecheck(&e, &params, ExprContext::EnabledWhen).is_ok());
+    let none = |_: &str| Some(Value::Num(1.0));
+    assert!(eval(&e, &env(&none)));
+}

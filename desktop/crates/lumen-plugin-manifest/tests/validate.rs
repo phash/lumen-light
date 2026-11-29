@@ -567,3 +567,451 @@ fn native_pakete_ohne_bibliotheks_und_ereignis_beitraege() {
         );
     }
 }
+
+// ---------- Review 2026-11-29 ----------
+
+const ALLE_HERKUENFTE: [Origin; 3] = [
+    Origin::Dev,
+    Origin::File {
+        builtin_signed: true,
+    },
+    Origin::Marketplace {
+        builtin_signed: true,
+    },
+];
+
+#[test]
+fn schema_2_wird_abgelehnt() {
+    for n in [0u32, 2, 7] {
+        let mut m = example();
+        m.schema = n;
+        for o in ALLE_HERKUENFTE {
+            assert!(
+                errs(&m, o).contains(&ManifestError::UnsupportedSchema(n)),
+                "{n} {o:?}"
+            );
+        }
+    }
+    assert!(
+        ManifestError::UnsupportedSchema(2)
+            .to_string()
+            .contains("neuere Lumen-Version")
+    );
+    // Neues Schema mit neuen Feldern: klare Meldung statt Toml-Fehler.
+    let src = format!(
+        "zukunft = 1\n{}",
+        lumen_plugin_manifest::spec_toml_block(common::SPEC, common::FIRST)
+            .replace("schema  = 1", "schema  = 2")
+    );
+    assert_eq!(
+        parse_manifest(src.as_bytes()),
+        Err(ManifestError::UnsupportedSchema(2))
+    );
+}
+
+#[test]
+fn experimentell_nur_im_dev_modus() {
+    let mut m = example();
+    m.api_experimental = vec!["gpu.compute".into()];
+    assert_eq!(validate(&m, Origin::Dev), Ok(()));
+    for o in [
+        Origin::File {
+            builtin_signed: true,
+        },
+        Origin::File {
+            builtin_signed: false,
+        },
+        Origin::Marketplace {
+            builtin_signed: true,
+        },
+    ] {
+        assert!(
+            errs(&m, o).contains(&ManifestError::ExperimentalApiOutsideDev(
+                "gpu.compute".into()
+            )),
+            "{o:?}"
+        );
+    }
+}
+
+#[test]
+fn marketplace_braucht_lizenz_und_quelle() {
+    let mp = Origin::Marketplace {
+        builtin_signed: true,
+    };
+    assert_eq!(validate(&example(), mp), Ok(()));
+
+    let mut m = example();
+    m.license = None;
+    m.source = None;
+    let e = errs(&m, mp);
+    assert!(
+        e.contains(&ManifestError::MarketplaceMissing("license")),
+        "{e:?}"
+    );
+    assert!(
+        e.contains(&ManifestError::MarketplaceMissing("source")),
+        "{e:?}"
+    );
+    // Datei-Installation darf geschlossen sein.
+    assert_eq!(validate(&m, Origin::Dev), Ok(()));
+    assert_eq!(
+        validate(
+            &m,
+            Origin::File {
+                builtin_signed: true
+            }
+        ),
+        Ok(())
+    );
+
+    for bad in [
+        "LicenseRef-Proprietary",
+        "Proprietary",
+        "MIT OR LicenseRef-x",
+        "CC-BY-NC-4.0",
+        "",
+        "MIT WITH Foo",
+        "mit",
+        "MIT OR",
+    ] {
+        let mut m = example();
+        m.license = Some(bad.into());
+        assert!(
+            errs(&m, mp).contains(&ManifestError::NotOsiLicense(bad.into())),
+            "{bad:?}"
+        );
+    }
+    for good in [
+        "MIT",
+        "Apache-2.0",
+        "MIT OR Apache-2.0",
+        "GPL-3.0-or-later",
+        "MPL-2.0",
+        "BSD-3-Clause AND Zlib",
+    ] {
+        let mut m = example();
+        m.license = Some(good.into());
+        assert_eq!(validate(&m, mp), Ok(()), "{good}");
+    }
+    for bad in [
+        "http://codeberg.org/mrd/x",
+        "codeberg.org/mrd/x",
+        "https://",
+        "https:///x",
+        "https://user@codeberg.org/x",
+        "https://co deberg.org/x",
+        "javascript:alert(1)",
+    ] {
+        let mut m = example();
+        m.source = Some(bad.into());
+        assert!(
+            errs(&m, mp).contains(&ManifestError::BadSourceUrl(bad.into())),
+            "{bad:?}"
+        );
+    }
+    let mut m = example();
+    m.source = Some("https://github.com/mrd/guided-denoise".into());
+    assert_eq!(validate(&m, mp), Ok(()));
+}
+
+fn curve_param(
+    default: Option<Vec<[f64; 2]>>,
+    points_max: Option<u32>,
+) -> lumen_plugin_manifest::ParamDecl {
+    let mut p = example().params["chroma-only"].clone();
+    p.kind = lumen_plugin_manifest::ParamKind::Curve;
+    p.default = default.map(lumen_plugin_manifest::ParamValue::Points);
+    p.points_max = points_max;
+    p
+}
+
+fn choice_param(ids: &[&str]) -> lumen_plugin_manifest::ParamDecl {
+    let mut p = example().params["chroma-only"].clone();
+    p.kind = lumen_plugin_manifest::ParamKind::Choice;
+    p.choices = Some(
+        ids.iter()
+            .map(|id| lumen_plugin_manifest::Choice {
+                id: (*id).into(),
+                label: lumen_plugin_manifest::LocalizedStr {
+                    en: (*id).into(),
+                    de: None,
+                },
+            })
+            .collect(),
+    );
+    p.default = ids
+        .first()
+        .map(|id| lumen_plugin_manifest::ParamValue::Choice((*id).into()));
+    p
+}
+
+#[test]
+fn param_standardwerte_und_anzahl() {
+    use lumen_plugin_manifest::{Number, ParamValue};
+    let range = |m: &lumen_plugin_manifest::Manifest, id: &str| {
+        errs(m, Origin::Dev).contains(&ManifestError::ParamRange(id.into()))
+    };
+
+    let mut m = example();
+    m.params.get_mut("radius").unwrap().default = Some(ParamValue::Number(Number::Float(2.5)));
+    assert!(range(&m, "radius"), "int-Standardwert 2.5");
+
+    for (pts, max) in [
+        (vec![[f64::NAN, 0.0], [1.0, 1.0]], None),
+        (vec![[0.0, 0.0], [1.0, f64::INFINITY]], None),
+        (vec![[2.0, -5.0], [1.0, 1.0]], None),
+        (vec![[0.5, 0.0], [0.2, 1.0]], None),
+        (vec![[0.5, 0.0], [0.5, 1.0]], None),
+        (vec![[0.0, 0.0]], None),
+        (vec![[0.0, 0.0], [0.5, 0.5], [1.0, 1.0]], Some(2)),
+    ] {
+        let mut m = example();
+        m.params
+            .insert("chroma-only".into(), curve_param(Some(pts.clone()), max));
+        assert!(range(&m, "chroma-only"), "{pts:?} {max:?}");
+    }
+    let mut m = example();
+    m.params.insert(
+        "chroma-only".into(),
+        curve_param(Some(vec![[0.0, 0.0], [0.5, 0.6], [1.0, 1.0]]), Some(3)),
+    );
+    assert_eq!(validate(&m, Origin::Dev), Ok(()));
+
+    for ids in [&["fast", "fast"][..], &["fast mode"][..], &["Fast"][..]] {
+        let mut m = example();
+        m.params.insert("chroma-only".into(), choice_param(ids));
+        assert!(range(&m, "chroma-only"), "{ids:?}");
+    }
+    let mut m = example();
+    m.params
+        .insert("chroma-only".into(), choice_param(&["fast", "slow-hq"]));
+    assert_eq!(validate(&m, Origin::Dev), Ok(()));
+
+    // Je Plugin hoechstens 32 Params ...
+    let mut m = example();
+    let p = m.params["strength"].clone();
+    for i in 0..30 {
+        m.params.insert(format!("p{i}"), p.clone());
+    }
+    assert_eq!(m.params.len(), 33);
+    assert!(
+        errs(&m, Origin::Dev)
+            .iter()
+            .any(|x| matches!(x, ManifestError::LimitExceeded(_))),
+        "33 Params"
+    );
+    m.params.remove("p0");
+    assert_eq!(validate(&m, Origin::Dev), Ok(()), "32 Params");
+    // ... und hoechstens 4 curve-Params.
+    let mut m = example();
+    for i in 0..5 {
+        m.params.insert(format!("c{i}"), curve_param(None, None));
+    }
+    assert!(
+        errs(&m, Origin::Dev)
+            .iter()
+            .any(|x| matches!(x, ManifestError::LimitExceeded(_))),
+        "5 curve-Params"
+    );
+    m.params.remove("c0");
+    assert_eq!(validate(&m, Origin::Dev), Ok(()), "4 curve-Params");
+}
+
+#[test]
+fn reservierte_param_ids() {
+    for id in [
+        "editor",
+        "selection",
+        "library",
+        "true",
+        "false",
+        "loop",
+        "let",
+        "fn",
+        "var",
+        "pass",
+        "demote-to-helper",
+        "static-cast",
+    ] {
+        let mut m = example();
+        let p = m.params["strength"].clone();
+        m.params.insert(id.into(), p);
+        assert!(
+            errs(&m, Origin::Dev).contains(&ManifestError::InvalidParamId(id.into())),
+            "{id}"
+        );
+    }
+    let mut m = example();
+    let p = m.params["strength"].clone();
+    m.params.insert("editor-mix".into(), p);
+    assert_eq!(validate(&m, Origin::Dev), Ok(()));
+}
+
+#[test]
+fn gpu_kette_eingaenge_und_massstab() {
+    use lumen_plugin_manifest::{Manifest, PassKind};
+    assert_eq!(validate(&example(), Origin::Dev), Ok(()));
+    let bad = |what: &str, f: &dyn Fn(&mut Manifest)| {
+        let mut m = example();
+        f(&mut m);
+        let e = errs(&m, Origin::Dev);
+        assert!(
+            e.iter().any(|x| matches!(x, ManifestError::BadPass { .. })),
+            "{what}: {e:?}"
+        );
+    };
+    bad("5 Eingaenge", &|m| {
+        m.contributes.gpu_chain[0].pass[1].inputs = vec!["hooked".into(); 5]
+    });
+    bad("kein Eingang", &|m| {
+        m.contributes.gpu_chain[0].pass[0].inputs = vec![]
+    });
+    bad("saved vor save-as", &|m| {
+        m.contributes.gpu_chain[0].pass[0].inputs = vec!["saved:h".into()]
+    });
+    bad("unbekanntes saved", &|m| {
+        m.contributes.gpu_chain[0].pass[1].inputs = vec!["saved:x".into()]
+    });
+    bad("unbekannte Quelle", &|m| {
+        m.contributes.gpu_chain[0].pass[1].inputs = vec!["x".into()]
+    });
+    for s in [0.0, -0.5, f64::NAN, f64::INFINITY, 2.0, 1e9, 0.3] {
+        bad(&format!("scale {s}"), &|m| {
+            m.contributes.gpu_chain[0].pass[0].scale = Some(s)
+        });
+    }
+    bad("entry main", &|m| {
+        m.contributes.gpu_chain[0].pass[0].entry = "main".into()
+    });
+    bad("compute mit lumen_pixel", &|m| {
+        m.contributes.gpu_chain[0].pass[0].kind = PassKind::Compute
+    });
+    bad("save-as doppelt", &|m| {
+        m.contributes.gpu_chain[0].pass[1].save_as = Some("h".into())
+    });
+    bad("Pass-Name doppelt", &|m| {
+        m.contributes.gpu_chain[0].pass[1].name = "denoise-h".into()
+    });
+
+    let mut m = example();
+    m.contributes.gpu_chain[0].pass[0].scale = Some(0.5);
+    m.contributes.gpu_chain[0].pass[1].inputs =
+        vec!["saved:h".into(), "hooked".into(), "original".into()];
+    m.contributes.gpu_chain[0].pass[1].kind = PassKind::Compute;
+    m.contributes.gpu_chain[0].pass[1].entry = "lumen_tile".into();
+    m.contributes.gpu_chain[0].pass[1].scale = Some(1.0);
+    assert_eq!(validate(&m, Origin::Dev), Ok(()));
+}
+
+fn only(m: &lumen_plugin_manifest::Manifest) -> ManifestError {
+    let e = errs(m, Origin::Dev);
+    assert_eq!(e.len(), 1, "genau ein Fehler erwartet: {e:?}");
+    e.into_iter().next().unwrap()
+}
+
+#[test]
+fn verweise_muessen_aufloesen() {
+    // Aktivierung nennt nur eigene Beitraege.
+    for bad in [
+        "panel:ghost",
+        "command:other.plugin.x",
+        "command:mrd.guided-denoise.nope",
+        "bogus",
+        "event:imported",
+        "decoder",
+        "import",
+        "export",
+    ] {
+        let mut m = example();
+        m.activation.as_mut().unwrap().on.push(bad.into());
+        assert_eq!(only(&m), ManifestError::BadActivation(bad.into()), "{bad}");
+    }
+
+    // Doppelte Panel- und Befehls-IDs.
+    let mut m = example();
+    let p = m.contributes.panel[0].clone();
+    m.contributes.panel.push(p);
+    assert!(matches!(only(&m), ManifestError::DuplicateId { id, .. } if id == "main"));
+    let mut m = example();
+    let c = m.contributes.command[0].clone();
+    m.contributes.command.push(c);
+    assert!(matches!(
+        only(&m),
+        ManifestError::DuplicateId { id, .. } if id == "mrd.guided-denoise.reset"
+    ));
+
+    // Bibliotheks-Aktion zeigt auf einen eigenen Befehl, Auswahl 1 <= min <= max.
+    let ok = wasm_with(
+        "\n[[contributes.library-action]]\ncommand = \"mrd.guided-denoise.reset\"\nselection = { min = 1, max = 10 }\n\n[[contributes.event]]\nnames = [\"export-done\"]\n",
+    );
+    let ok = {
+        let mut ok = ok;
+        ok.activation = Some(lumen_plugin_manifest::Activation {
+            on: vec!["panel:main".into(), "event:export-done".into()],
+        });
+        ok
+    };
+    assert_eq!(validate(&ok, Origin::Dev), Ok(()));
+    let m = wasm_with("\n[[contributes.library-action]]\ncommand = \"foo\"\n");
+    assert_eq!(only(&m), ManifestError::UnknownCommandRef("foo".into()));
+    for sel in ["{ min = 10, max = 1 }", "{ min = 0, max = 5 }"] {
+        let m = wasm_with(&format!(
+            "\n[[contributes.library-action]]\ncommand = \"mrd.guided-denoise.reset\"\nselection = {sel}\n"
+        ));
+        assert!(matches!(only(&m), ManifestError::LimitExceeded(_)), "{sel}");
+    }
+
+    // Migration: nur zu deklarierten Params, endliche Faktoren, from < param-version.
+    let mig = |f: &dyn Fn(&mut lumen_plugin_manifest::Manifest)| {
+        let mut m = example();
+        f(&mut m);
+        only(&m)
+    };
+    for (what, e) in [
+        (
+            "scale NaN",
+            mig(&|m| {
+                m.migrate[0].scale.insert("strength".into(), f64::NAN);
+            }),
+        ),
+        (
+            "scale 0",
+            mig(&|m| {
+                m.migrate[0].scale.insert("strength".into(), 0.0);
+            }),
+        ),
+        (
+            "scale unbekannt",
+            mig(&|m| {
+                m.migrate[0].scale.insert("ghost".into(), 2.0);
+            }),
+        ),
+        ("from >= param-version", mig(&|m| m.migrate[0].from = 2)),
+        (
+            "from doppelt",
+            mig(&|m| {
+                let x = m.migrate[0].clone();
+                m.migrate.push(x);
+            }),
+        ),
+        (
+            "rename auf unbekannt",
+            mig(&|m| {
+                m.migrate[0].rename.insert("alt".into(), "ghost".into());
+            }),
+        ),
+        (
+            "rename-Schluessel ungueltig",
+            mig(&|m| {
+                m.migrate[0].rename.insert("Alt".into(), "radius".into());
+            }),
+        ),
+        ("ohne edit-state", mig(&|m| m.edit_state = None)),
+    ] {
+        assert!(
+            matches!(e, ManifestError::BadMigrate { .. }),
+            "{what}: {e:?}"
+        );
+    }
+}
