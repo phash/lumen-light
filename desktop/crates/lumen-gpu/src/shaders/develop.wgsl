@@ -42,6 +42,13 @@ struct Params {
 override HSL_STAGE: bool = true;
 
 @group(0) @binding(0) var<uniform> u: Params;
+
+// HSL-Mischer-Tabelle (F10, `HslLut` in params.rs): Eintrag i gilt fuer
+// Farbton i / 512, xyz = (d_hue, d_sat, d_lum) / w_sum, w = 1 wenn w_sum > 1e-4.
+struct HslLut {
+  e: array<vec4<f32>, 512>,
+}
+@group(0) @binding(3) var<uniform> hsl_lut: HslLut;
 @group(0) @binding(1) var src_tex: texture_2d<f32>;
 @group(0) @binding(2) var src_sampler: sampler;
 
@@ -205,7 +212,8 @@ fn tone_process_v2(lin_in: vec3<f32>, eff_contrast: f32) -> vec3<f32> {
   var c = linear_to_srgb(lin * (f_n / n));
   // Path to white: ab Sensor-Weiss Richtung Weiss entsaettigen.
   let d = ss(0.0, TM_PTW_EV, log2(n));
-  let white = linear_to_srgb(vec3<f32>(f_n)).r;
+  // Skalar statt vec3 (F10): nur ein pow statt drei, gleiche Formel.
+  let white = select(f_n * 12.92, 1.055 * pow(f_n, 1.0 / 2.4) - 0.055, f_n >= 0.0031308);
   c = mix(c, vec3<f32>(white), d);
   return clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
 }
@@ -265,29 +273,17 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 
     // 7b. HSL-Mischer: pro Farbtonbereich Hue/Saturation/Luminance shiften.
     // Gauss-Gewichte um die 8 Center-Hues (Reihenfolge HslChannel::ALL).
-    var w_sum = 0.0;
-    var d_hue = 0.0;
-    var d_sat = 0.0;
-    var d_lum = 0.0;
-    var centers = array<f32, HSL_CHANNELS>(
-      0.0, 0.0833, 0.1667, 0.3333, 0.5, 0.6667, 0.75, 0.8333
-    );
-    for (var i = 0u; i < HSL_CHANNELS; i++) {
-      var dx = abs(hsl.x - centers[i]);
-      dx = min(dx, 1.0 - dx);
-      let w = exp(-(dx * dx) / (HSL_SIGMA * HSL_SIGMA));
-      // Kanal i liegt in [i / 4][i & 3] (zwei vec4 je Achse).
-      let k = i >> 2u;
-      let j = i & 3u;
-      d_hue += w * u.hsl_hue[k][j];
-      d_sat += w * u.hsl_sat[k][j];
-      d_lum += w * u.hsl_lum[k][j];
-      w_sum += w;
-    }
-    if (w_sum > 1e-4) {
-      hsl.x = glsl_mod(hsl.x + d_hue / w_sum * HSL_HUE_GAIN + 1.0, 1.0);
-      hsl.y = clamp(hsl.y * (1.0 + d_sat / w_sum), 0.0, 1.0);
-      hsl.z = clamp(hsl.z + d_lum / w_sum * HSL_LUM_GAIN, 0.0, 1.0);
+    // Die Gauss-Gewichte um die 8 Center-Hues stehen vorberechnet in
+    // hsl_lut (F10); linear interpoliert, Kreis schliesst sich bei 1.
+    let x = hsl.x * 512.0;
+    let x0 = floor(x);
+    let f = x - x0;
+    let i0 = u32(x0) & 511u;
+    let m = mix(hsl_lut.e[i0], hsl_lut.e[(i0 + 1u) & 511u], f);
+    if (m.w > 0.5) {
+      hsl.x = glsl_mod(hsl.x + m.x * HSL_HUE_GAIN + 1.0, 1.0);
+      hsl.y = clamp(hsl.y * (1.0 + m.y), 0.0, 1.0);
+      hsl.z = clamp(hsl.z + m.z * HSL_LUM_GAIN, 0.0, 1.0);
     }
     c = hsl_to_rgb(hsl);
   }

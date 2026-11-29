@@ -18,6 +18,8 @@ mod timer;
 pub use device::{Gpu, SourceTexture, TIMER_FEATURES};
 pub use error::GpuError;
 pub use histogram::{GPU_HISTOGRAM_BINS, GPU_HISTOGRAM_BYTES, GpuHistogram, HistogramPass};
-pub use params::{DevelopParams, PendingStage, Uniforms, pending_stages};
+pub use params::{
+    DevelopParams, HSL_CENTERS, HSL_LUT_SIZE, HslLut, PendingStage, Uniforms, pending_stages,
+};
 pub use pipeline::Developer;
 pub use timer::{CORE_WINDOW, CoreWindow, GpuTimer, p95_nearest_rank};
