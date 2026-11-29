@@ -10,4 +10,6 @@ pub mod js;
 pub mod adjustments;
 pub mod mask;
 pub mod mask_serializer;
+pub mod overlay_keys;
+pub mod transform;
 pub mod validate;
