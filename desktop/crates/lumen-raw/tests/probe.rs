@@ -111,7 +111,8 @@ fn quelle_leer_und_klein() {
     assert!(src.head().is_empty());
     assert_eq!(src.ext(), "nef");
     assert_eq!(src.read_all().expect("Kopie").len(), 0);
-    std::fs::remove_file(&path).ok();
+    drop(src);
+    std::fs::remove_file(&path).expect("Temp-Datei loeschen");
 
     let path = temp_datei("klein.JPG");
     std::fs::write(&path, [0xFF, 0xD8, 0xFF, 0xE0, 1, 2]).expect("Temp-Datei");
@@ -124,7 +125,9 @@ fn quelle_leer_und_klein() {
         detect_format(src.head(), &src.ext()),
         Some(SourceFormat::Jpeg)
     );
-    std::fs::remove_file(&path).ok();
+    // Windows: eine gemappte Datei laesst sich nicht loeschen, erst das mmap freigeben.
+    drop(src);
+    std::fs::remove_file(&path).expect("Temp-Datei loeschen");
 }
 
 #[test]
@@ -150,19 +153,31 @@ fn kopie_ueberlebt_kuerzen() {
     std::fs::write(&path, &inhalt).expect("Temp-Datei");
     let src = RawSource::open(&path).expect("oeffnen");
     let kopie = src.read_all().expect("Kopie");
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&path)
-        .expect("zum Kuerzen oeffnen")
-        .set_len(0)
-        .expect("kuerzen");
+    let kuerzen = || {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .and_then(|f| f.set_len(0))
+    };
+    // Unix: Kuerzen bei bestehendem mmap geht (dort droht SIGBUS beim Lesen).
+    #[cfg(unix)]
+    kuerzen().expect("kuerzen");
+    // Windows: das OS verweigert das Kuerzen einer gemappten Datei
+    // (ERROR_USER_MAPPED_FILE), der SIGBUS-Fall kann dort nicht eintreten.
+    #[cfg(windows)]
+    assert!(
+        kuerzen().is_err(),
+        "Windows sollte das Kuerzen einer gemappten Datei verweigern"
+    );
     assert_eq!(kopie.len(), 64 * 1024);
     assert_eq!(&kopie[..], &inhalt[..]);
     // Zweiter Aufruf liefert die zwischengespeicherte Kopie, liest die Datei nicht neu.
     let nochmal = src.read_all().expect("Kopie aus Cache");
     assert_eq!(nochmal.len(), 64 * 1024);
     drop(src);
-    std::fs::remove_file(&path).ok();
+    #[cfg(windows)]
+    kuerzen().expect("kuerzen nach Freigabe des mmap");
+    std::fs::remove_file(&path).expect("Temp-Datei loeschen");
 }
 
 fn erwartetes_format(name: &str) -> SourceFormat {
