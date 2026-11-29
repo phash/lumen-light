@@ -92,7 +92,7 @@ gesetzt — pytest läuft sonst gegen 429er.
 | `backend/app/auth.py` | JWT-Verify (PyJWT, RS256-Whitelist), JIT-User-Provisioning + 20 Default-Presets (4 Looks + 6 Genre + 10 Motiv: Macro/Astro/Food/Hochzeit/Innen/Konzert/Strand/Schnee/Herbst/Architektur). `current_admin`-Dep prueft Realm-Role `admin`. |
 | `backend/app/schemas.py` | Adjustments, Mask-Discriminated-Union (`MAX_LINEAR_MASKS=4`, `MAX_RADIAL_MASKS=4`), `extra="forbid"`. `CAMEL_BASE_CONFIG`/`CAMEL_OUT_CONFIG` mit `serialize_by_alias=True` → Wire-Keys camelCase, Eingang akzeptiert beide via `populate_by_name=True`. |
 | `backend/app/rate_limit.py` | slowapi-Limiter (SHA-256-Token-Hash-Key, IP-Fallback). `LUMEN_RATELIMIT_STORAGE` ueber env auf Redis-URI fuer Multi-Worker-Setups |
-| `backend/alembic/versions/` | 001_initial → 002_keycloak → 003_images → 004_preset_masks → 005_marketplace → 006_preset_reports_set_null → 007_admin_feedback → 008_image_edits (C1: `image_edits`-Tabelle, Edit-State pro Bild als JSONB) → 009_preset_geometry (nullable `geometry` JSONB auf `presets`) → 010_purges_tombstones (`storage_purges`: Janitor-Retry fehlgeschlagener S3-Prefix-Purges aus DELETE /me; `account_tombstones`: SHA-256(sub)+deleted_at gegen JIT-Wiederbelebung) → 011_review_2026_11 (`presets.preview_key`, `preset_applies` fuer Apply-Dedupe pro User/Tag, `storage_purges.not_before`) → 012_review_2026_11_r2 (`keycloak_deletions`-Retry-Tabelle, `users.publish_blocked_until`, Index `preset_applies(preset_id)`) → 013_h2a_thumbnails (`images.thumb_key`/`images.preview_key`, nullable) → 014_h2b_ratings (`images.rating` 0..5, `images.color_label` red/yellow/green/blue/purple\|NULL, `images.flag` none/pick/reject, Index `(user_id, rating)`) |
+| `backend/alembic/versions/` | 001_initial → 002_keycloak → 003_images → 004_preset_masks → 005_marketplace → 006_preset_reports_set_null → 007_admin_feedback → 008_image_edits (C1: `image_edits`-Tabelle, Edit-State pro Bild als JSONB) → 009_preset_geometry (nullable `geometry` JSONB auf `presets`) → 010_purges_tombstones (`storage_purges`: Janitor-Retry fehlgeschlagener S3-Prefix-Purges aus DELETE /me; `account_tombstones`: SHA-256(sub)+deleted_at gegen JIT-Wiederbelebung) → 011_review_2026_11 (`presets.preview_key`, `preset_applies` fuer Apply-Dedupe pro User/Tag, `storage_purges.not_before`) → 012_review_2026_11_r2 (`keycloak_deletions`-Retry-Tabelle, `users.publish_blocked_until`, Index `preset_applies(preset_id)`) → 013_h2a_thumbnails (`images.thumb_key`/`images.preview_key`, nullable) → 014_h2b_ratings (`images.rating` 0..5, `images.color_label` red/yellow/green/blue/purple\|NULL, `images.flag` none/pick/reject, Index `(user_id, rating)`) → 015_edit_revisions (`image_edits.revision`) |
 | `backend/schemas/edit-groups.json` | Single Source fuer das Gruppen->Feld-Mapping (8 Gruppen: tone/color/hsl/curve/detail/masks/crop/lens). Backend liest zur Laufzeit, Frontend importiert beim Build (Vite-Repo-Root-Context). |
 | `backend/app/profile_groups.py` | Laedt die JSON, stellt `GROUPS`, `KNOWN_GROUP_KEYS`, `merge_edit_state(...)` bereit. Batch-Apply-Endpoint nutzt `merge_edit_state` fuer nicht-destruktiven Merge. |
 | `frontend/src/editor/profileGroups.ts` | Importiert `backend/schemas/edit-groups.json`, exportiert `GROUPS`, `defaultEnabledGroups()`, `mergeGroups(base, profile, enabled)`. Gleicher Repo-Root-Build-Context wie `lensProfile.ts`. |
@@ -335,6 +335,30 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
 - **Preview-Builds** gedrosselt: max 2 parallel pro Prozess, 25 MB Quelle, 10/min pro User; versionierte Keys `{uid}/previews/{preset_id}-{hex}.jpg`.
 - **Bild-Vorschaubilder (H2a)**: Browser rendert (Library-Upload bzw. Editor via `Canvas.renderThumbnail`, gedrosselt in `useThumbnailUploader`), Server re-encodet in `PUT /images/{id}/thumbnail` (Multipart, max 1 MB = unter dem globalen 1-MiB-Body-Limit, 30/min) — bewusste Ausnahme von „Pixel nicht durch FastAPI". Dekodieren laeuft ueber `previews._decode_clean` und teilt `_BUILD_SEMAPHORE` mit der Marketplace-Vorschau. Keys `{uid}/thumbs/{id}-{hex}-{400|1600}.jpg`; `ImageOut.thumbUrl/previewUrl` werden pro Liste signiert (eigener SigV4-GET-Presigner `app/s3_presign.py`, ~15 µs/URL statt ~0.2 ms mit boto3, byte-identisch per Test; ab 100 Bildern im Threadpool). Braucht `python-multipart`. FormData-Bodies im `request()` des ApiClient bekommen KEINEN JSON-Content-Type.
 - **Web-Container unprivilegiert**: `nginx-unprivileged` auf Port 8080.
+- **Sicherheits-Audit 2026-11** (`docs/security/2026-11-28-security-audit.md`, Umsetzung + Prod-Runbook
+  `docs/security/2026-11-29-security-fixes-runbook.md`):
+  - **Bild-Dekodierung nur im Subprozess** (`backend/app/image_decode.py`, aufgerufen aus `previews.py`):
+    leere Umgebung, RLIMIT_AS 768 MB (API) bzw. 1,5 GiB (Backfill), CPU 20 s, NPROC 0, eigene
+    Prozessgruppe (killpg vor dem Reap), stdout max 16 MB / stderr 4 KB. Protokoll: erstes stdout-Byte
+    = Netz-Isolationsstatus, dann JPEGs mit Laenge. Fake-Worker in Tests muessen das Statusbyte
+    schreiben. Vorfilter: JPEG nur SOF0/1/2 und nur APPn/DQT/DHT/DAC/DRI/COM vor SOF; TIFF nur
+    none/LZW/Deflate/PackBits, max 64 IFDs / 4096 Eintraege, kein BigTIFF; MPO ueber eigenen MP-Index.
+    `_isolate_network()` nie im pytest-Prozess aufrufen (netns bricht testcontainers).
+  - **Edit-Revisionen** (Migration 015): `GET /images/{id}/edit` liefert `revision`; `PUT` braucht
+    `?revision=N` (0 = neu) oder `If-Match`, 409 bei Konflikt, 428 ohne. Der Client verkettet Saves
+    und raet nie Revisionen (`client.ts`). Backend-Tests mit PUT /edit brauchen `?revision=`.
+  - **Uploads**: Policy max 300 s, `content-length-range` ab angekuendigt − 64 KiB; `confirm` nur fuer
+    `pending`; Staging ohne pending-Row loescht der Janitor sofort, Derivate ohne Referenz nach 1 h.
+  - **DELETE /me** braucht frische Anmeldung (`auth_time` ≤ `REAUTH_MAX_AGE_SECONDS`, sonst 401
+    `reauth_required`); das Frontend loggt neu ein und prueft sub + Einmal-Nonce vor dem Loeschen.
+    Backend-Tests holen Tokens per Auth-Code-Flow (`tests/kc_browser_login.py`), nicht per ROPC.
+  - **DB-Rollen**: `lumen_migrator` besitzt das Schema (Alembic in `deploy.sh`), `lumen_app` nur DML.
+  - **Janitor** laeuft per Cron (`deploy.sh` installiert idempotent, `deployment/janitor.sh` mit flock,
+    Timeout, Alarm ueber `ALERT_CMD`). Ops-Tests: `bash deployment/tests/run.sh`.
+  - **Matomo** liegt gepinnt unter `frontend/public/vendor/`, nicht auf App-Routen (`trackedPaths.ts`).
+  - **ci.sh-Gates** zusaetzlich: `audit` (pip-audit, `pnpm audit --prod`; Ausnahmen in
+    `backend/pip-audit-ignore.txt` bzw. `pnpm.auditConfig`), `shellcheck` (Docker-Image
+    `koalaman/shellcheck:v0.10.0`), `nginx` (`frontend/scripts/nginx-smoke.sh`), `ops`.
 - **libraw-wasm liest nur camelCase-Optionen** (`outputBps`, `useCameraWb`,
   `noAutoBright`, `autoBrightThr`): snake_case wird still ignoriert (bis H1b
   lief deshalb alles mit Tageslicht-WB). Optionen stehen zentral in
