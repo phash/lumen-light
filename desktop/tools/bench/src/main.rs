@@ -1,274 +1,63 @@
-//! Bench-Binary: Decode-Zeiten je Datei und GPU-Frame-Zeit auf dem Proxy.
+//! Bench-Binary: Decode-Stufen ueber `open_staged` und GPU-Zeit des
+//! Develop-Passes auf dem Proxy der Datei; optional als Leistungs-Gate.
 //!
-//! Aufruf: `lumen-bench [--runs N] [--out bench.json] [--preview-only] <dateien...>`
+//! Aufruf: `lumen-bench [--runs N] [--out bench.json] [--gate reference|testbox]
+//! [--preview-only] <dateien...>`
+//!
+//! `--gate <profil>` (Ruling 12) braucht genau eine Datei und endet mit
+//! Exit 1, wenn ein Ziel verfehlt ist. Sind nur Decode-Ziele verfehlt, wird
+//! einmal mit `--runs` frischen Laeufen wiederholt.
 //!
 //! `--preview-only` misst nur Stufe 1 (Ruling 16): Quelle oeffnen und die
 //! eingebettete Vorschau waehlen (`embedded_preview(_, 2560 | 1600 | groesste)`),
-//! dann `decode_preview_rgba8`, je Median aus `PREVIEW_RUNS` Laeufen.
+//! dann `decode_preview_rgba8`, je Median aus 10 Laeufen.
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::Path;
-use std::time::Instant;
+mod gate;
+mod measure;
 
-use lumen_core::adjustments::Adjustments;
-use lumen_gpu::{DevelopParams, Developer, Gpu, SourceTexture};
-use lumen_raw::{
-    DecodeMode, DecoderRegistry, EmbeddedPreview, RawSource, Rgb16Image, box_downscale, decode,
-    decode_preview_rgba8, embedded_preview_path,
-};
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use gate::{AdapterSummary, BenchResult, GateProfile, GateReport, check_gate, only_decode_failed};
+use lumen_gpu::Gpu;
+use lumen_raw::DecoderRegistry;
+use measure::{FileMeasure, FrameMeasure, bench_frame, bench_preview, guarded, measure_file};
 use serde_json::{Value, json};
 
-const PROXY_LONG_EDGE: u32 = 2560;
-const FRAME_RENDERS: usize = 200;
-const FRAME_WARMUP: usize = 5;
-const PREVIEW_RUNS: usize = 10;
-/// Mindestkanten der Vorschau-Messung; `u32::MAX` = groesste Vorschau.
-const PREVIEW_EDGES: [u32; 3] = [2560, 1600, u32::MAX];
+const USAGE: &str = "Aufruf: lumen-bench [--runs N] [--out bench.json] [--gate reference|testbox] [--preview-only] <dateien...>";
 
-/// Median (bei gerader Anzahl Mittel der beiden mittleren Werte).
-fn median(v: &[f64]) -> f64 {
-    percentile(v, 50.0)
-}
-
-/// Perzentil nach naechstem Rang (Nearest-Rank); leere Eingabe ergibt 0.
-fn percentile(v: &[f64], p: f64) -> f64 {
-    if v.is_empty() {
-        return 0.0;
-    }
-    let mut s = v.to_vec();
-    s.sort_by(f64::total_cmp);
-    if (p - 50.0).abs() < f64::EPSILON && s.len().is_multiple_of(2) {
-        let i = s.len() / 2;
-        return (s[i - 1] + s[i]) / 2.0;
-    }
-    let rank = ((p / 100.0) * s.len() as f64).ceil() as usize;
-    s[rank.clamp(1, s.len()) - 1]
-}
-
-fn ms(t: Instant) -> f64 {
-    t.elapsed().as_secs_f64() * 1000.0
-}
-
-fn round2(x: f64) -> f64 {
-    (x * 100.0).round() / 100.0
-}
-
-/// JSON-Eintrag einer Datei; `error` nur bei Fehlern.
-fn file_json(
-    name: &str,
-    bytes: u64,
-    megapixels: f64,
-    stages: [Option<f64>; 3],
-    errors: &[String],
-) -> Value {
-    let mut o = json!({
-        "name": name,
-        "bytes": bytes,
-        "megapixels": round2(megapixels),
-        "preview_ms": stages[0].map(round2),
-        "half_ms": stages[1].map(round2),
-        "full_ms": stages[2].map(round2),
-    });
-    if !errors.is_empty() {
-        o["error"] = json!(errors.join("; "));
-    }
-    o
-}
-
-/// Fuehrt `f` aus, faengt Panics ab und liefert Fehler als Text.
-fn guarded<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-    catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| Err("Panic".to_string()))
-}
-
-/// Misst `runs` Laeufe von `f`, liefert Median in ms und das letzte Ergebnis.
-fn time_runs<T>(runs: usize, mut f: impl FnMut() -> Result<T, String>) -> Result<(f64, T), String> {
-    let mut times = Vec::with_capacity(runs);
-    let mut last = None;
-    for _ in 0..runs {
-        let t = Instant::now();
-        let r = guarded(&mut f)?;
-        times.push(ms(t));
-        last = Some(r);
-    }
-    last.map(|r| (median(&times), r))
-        .ok_or_else(|| "runs=0".to_string())
-}
-
-struct FileResult {
-    json: Value,
-    /// Half-Bild fuer die Frame-Messung (nur wenn Decode klappte).
-    half: Option<Rgb16Image>,
-}
-
-fn bench_file(path: &str, runs: usize) -> FileResult {
-    let name = Path::new(path)
-        .file_name()
-        .map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned());
-    // Einmal lesen: Page-Cache warm wie beim echten Blaettern.
-    let bytes = match std::fs::read(path) {
-        Ok(b) => b.len() as u64,
-        Err(e) => {
-            let msg = if e.kind() == std::io::ErrorKind::NotFound {
-                "fehlt".to_string()
-            } else {
-                e.to_string()
-            };
-            return FileResult {
-                json: file_json(&name, 0, 0.0, [None; 3], &[msg]),
-                half: None,
-            };
-        }
-    };
-    let mut errors = Vec::new();
-    let mut stages = [None; 3];
-    let mut mp = 0.0;
-    let mut half_img = None;
-
-    match time_runs(runs, || {
-        embedded_preview_path(Path::new(path)).map_err(|e| e.to_string())
-    }) {
-        Ok((t, _)) => stages[0] = Some(t),
-        Err(e) => errors.push(format!("preview: {e}")),
-    }
-    for (slot, mode, label) in [(1, DecodeMode::Half, "half"), (2, DecodeMode::Full, "full")] {
-        match time_runs(runs, || {
-            decode(Path::new(path), mode)
-                .map(|(img, _)| img)
-                .map_err(|e| e.to_string())
-        }) {
-            Ok((t, img)) => {
-                stages[slot] = Some(t);
-                if mode == DecodeMode::Full {
-                    mp = f64::from(img.width) * f64::from(img.height) / 1e6;
-                } else {
-                    half_img = Some(img);
-                }
-            }
-            Err(e) => errors.push(format!("{label}: {e}")),
-        }
-    }
-    FileResult {
-        json: file_json(&name, bytes, mp, stages, &errors),
-        half: half_img,
-    }
-}
-
-/// Oeffnen + Vorschau waehlen und kopieren (Stufe 1 ohne Dekodieren).
-fn extract_preview(path: &str, min_long_edge: u32) -> Result<EmbeddedPreview, String> {
-    let src = RawSource::open(Path::new(path)).map_err(|e| e.to_string())?;
-    DecoderRegistry::with_builtin()
-        .embedded_preview(&src, min_long_edge)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "keine Vorschau".to_string())
-}
-
-/// Stufe 1 je Mindestkante: Extraktion, Dekodieren zu RGBA8 und beides zusammen.
-fn bench_preview(path: &str) -> Value {
-    let name = Path::new(path)
-        .file_name()
-        .map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned());
-    let mut out = Vec::new();
-    for min in PREVIEW_EDGES {
-        let edge = if min == u32::MAX {
-            json!("groesste")
-        } else {
-            json!(min)
-        };
-        let r = (|| -> Result<Value, String> {
-            let (extract, p) = time_runs(PREVIEW_RUNS, || extract_preview(path, min))?;
-            let (dec, (w, h, _)) = time_runs(PREVIEW_RUNS, || {
-                decode_preview_rgba8(&p).map_err(|e| e.to_string())
-            })?;
-            let (total, _) = time_runs(PREVIEW_RUNS, || {
-                let p = extract_preview(path, min)?;
-                decode_preview_rgba8(&p).map_err(|e| e.to_string())
-            })?;
-            Ok(json!({
-                "min_long_edge": edge,
-                "jpeg": [p.width, p.height],
-                "orientation": p.orientation,
-                "rgba": [w, h],
-                "jpeg_bytes": p.jpeg.len(),
-                "extract_ms": round2(extract),
-                "decode_ms": round2(dec),
-                "total_ms": round2(total),
-            }))
-        })();
-        out.push(r.unwrap_or_else(|e| json!({ "min_long_edge": edge, "error": e })));
-    }
-    json!({ "name": name, "runs": PREVIEW_RUNS, "previews": out })
-}
-
-/// Frame-Messung: Wandzeit je Render inkl. `poll(Wait)` (Timestamp-Query ist
-/// ueber die oeffentliche API von lumen-gpu nicht erreichbar, siehe `method`).
-fn bench_frame(src_img: &Rgb16Image) -> Result<Value, String> {
-    let proxy = box_downscale(src_img, PROXY_LONG_EDGE);
-    let gpu = Gpu::headless().map_err(|e| e.to_string())?;
-    let src = SourceTexture::upload(&gpu, &proxy).map_err(|e| e.to_string())?;
-    let format = wgpu::TextureFormat::Rgba8Unorm;
-    let dev = Developer::new(&gpu, format);
-    let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("bench-target"),
-        size: wgpu::Extent3d {
-            width: proxy.width,
-            height: proxy.height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        view_formats: &[],
-    });
-    let view = target.create_view(&wgpu::TextureViewDescriptor::default());
-    let mut times = Vec::with_capacity(FRAME_RENDERS);
-    for i in 0..FRAME_WARMUP + FRAME_RENDERS {
-        let p = DevelopParams::from_adjustments(&Adjustments {
-            exposure: (i % 41) as f64 / 10.0 - 2.0,
-            ..Adjustments::new_image()
-        });
-        let t = Instant::now();
-        dev.render(&gpu, &src, &p, &view, [proxy.width, proxy.height])
-            .map_err(|e| e.to_string())?;
-        gpu.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|e| e.to_string())?;
-        if i >= FRAME_WARMUP {
-            times.push(ms(t));
-        }
-    }
-    Ok(json!({
-        "proxy": [proxy.width, proxy.height],
-        "renders": FRAME_RENDERS,
-        "gpu_ms_p50": round2(median(&times)),
-        "gpu_ms_p95": round2(percentile(&times, 95.0)),
-        "method": "wandzeit: render + submit + device.poll(Wait); kein TIMESTAMP_QUERY (Developer::render kapselt den Encoder, Geraet ohne Feature)",
-        "adapter": adapter_json(&gpu),
-    }))
-}
-
-fn adapter_json(gpu: &Gpu) -> Value {
-    let i = &gpu.adapter_info;
-    json!({
-        "name": i.name,
-        "backend": format!("{:?}", i.backend),
-        "device_type": format!("{:?}", i.device_type),
-        "driver": i.driver,
-        "driver_info": i.driver_info,
-    })
-}
-
-fn host_json() -> Value {
-    let read = |p: &str| std::fs::read_to_string(p).unwrap_or_default();
-    let cpu = read("/proc/cpuinfo")
+/// Host-Felder aus `/proc` (Linux) bzw. der Umgebung (Windows:
+/// `COMPUTERNAME`, `PROCESSOR_IDENTIFIER`).
+fn host_fields(
+    proc_hostname: &str,
+    cpuinfo: &str,
+    env: impl Fn(&str) -> Option<String>,
+) -> (String, String) {
+    let nicht_leer = |s: String| (!s.is_empty()).then_some(s);
+    let hostname = nicht_leer(proc_hostname.trim().to_string())
+        .or_else(|| env("COMPUTERNAME"))
+        .or_else(|| env("HOSTNAME"))
+        .unwrap_or_default();
+    let cpu = cpuinfo
         .lines()
         .find(|l| l.starts_with("model name"))
         .and_then(|l| l.split_once(':'))
         .map(|(_, v)| v.trim().to_string())
+        .and_then(nicht_leer)
+        .or_else(|| env("PROCESSOR_IDENTIFIER"))
         .unwrap_or_default();
+    (hostname, cpu)
+}
+
+fn host_json() -> Value {
+    let read = |p: &str| std::fs::read_to_string(p).unwrap_or_default();
+    let (hostname, cpu) = host_fields(
+        &read("/proc/sys/kernel/hostname"),
+        &read("/proc/cpuinfo"),
+        |k| std::env::var(k).ok().filter(|v| !v.is_empty()),
+    );
     json!({
-        "hostname": read("/proc/sys/kernel/hostname").trim(),
+        "hostname": hostname,
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
         "cpu": cpu,
@@ -279,6 +68,7 @@ struct Args {
     runs: usize,
     out: Option<String>,
     preview_only: bool,
+    gate: Option<GateProfile>,
     files: Vec<String>,
 }
 
@@ -287,6 +77,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, String> {
         runs: 5,
         out: None,
         preview_only: false,
+        gate: None,
         files: Vec::new(),
     };
     let mut it = args;
@@ -300,28 +91,164 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, String> {
                     .ok_or("--runs braucht eine Zahl > 0")?;
             }
             "--out" => a.out = Some(it.next().ok_or("--out braucht einen Pfad")?),
+            "--gate" => {
+                let p = it
+                    .next()
+                    .ok_or("--gate braucht ein Profil (reference, testbox)")?;
+                a.gate = Some(GateProfile::parse(&p)?);
+            }
             "--preview-only" => a.preview_only = true,
             s if s.starts_with("--") => return Err(format!("unbekannte Option {s}")),
             _ => a.files.push(arg),
         }
     }
+    if a.gate.is_some() && (a.files.len() != 1 || a.preview_only) {
+        return Err("--gate braucht genau eine Datei und kein --preview-only".to_string());
+    }
     Ok(a)
 }
 
-fn main() -> std::process::ExitCode {
+/// Messergebnis fuer das Gate aus Datei- und Frame-Messung.
+fn bench_result(file: &FileMeasure, frame: Option<&FrameMeasure>, gpu: &Gpu) -> BenchResult {
+    BenchResult {
+        preview_ms: file.preview_ms,
+        editable_ms: file.editable_ms,
+        full_ms: file.full_ms,
+        core_p95_ms: frame.and_then(|f| f.core_p95_ms),
+        timestamps: frame.is_some_and(|f| f.timestamps),
+        adapter: AdapterSummary {
+            name: gpu.adapter_info.name.clone(),
+            device_type: gpu.adapter_info.device_type,
+        },
+    }
+}
+
+/// Datei messen, dann die Frame-Messung auf ihrem eigenen Proxy.
+fn measure_with_frame(
+    path: &str,
+    runs: usize,
+    gpu: Option<&Gpu>,
+    registry: &Arc<DecoderRegistry>,
+) -> (FileMeasure, Option<FrameMeasure>, Value) {
+    eprintln!("[bench] {path}");
+    let file = measure_file(path, runs, gpu, registry);
+    let (frame, frame_json) = match (gpu, &file.proxy) {
+        (Some(gpu), Some(proxy)) => match guarded(|| bench_frame(gpu, proxy)) {
+            Ok(f) => {
+                let j = f.json.clone();
+                (Some(f), j)
+            }
+            Err(e) => (None, json!({ "error": e })),
+        },
+        (None, _) => (None, json!({ "error": "kein GPU-Adapter" })),
+        (_, None) => (
+            None,
+            json!({ "error": "kein Proxy fuer die Frame-Messung" }),
+        ),
+    };
+    (file, frame, frame_json)
+}
+
+fn report_json(r: &GateReport) -> Value {
+    json!({ "failures": r.failures, "warnings": r.warnings, "skips": r.skips })
+}
+
+fn print_report(profile: GateProfile, r: &GateReport) {
+    for l in r.failures.iter().chain(&r.warnings).chain(&r.skips) {
+        eprintln!("[gate {profile}] {l}");
+    }
+    if r.failures.is_empty() {
+        eprintln!("[gate {profile}] bestanden");
+    }
+}
+
+/// `--gate`: messen, pruefen, bei reinen Decode-Fehlern einmal wiederholen.
+fn run_gate(args: &Args, profile: GateProfile) -> ExitCode {
+    let path = &args.files[0];
+    let limits = profile.limits();
+    let gpu = match Gpu::headless() {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("[gate {profile}] FEHLER kein GPU-Gerät: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let i = &gpu.adapter_info;
+    eprintln!(
+        "[gate {profile}] Adapter {} ({:?}, {:?})",
+        i.name, i.backend, i.device_type
+    );
+    let registry = Arc::new(DecoderRegistry::with_builtin());
+    let (mut file, frame, frame_json) = measure_with_frame(path, args.runs, Some(&gpu), &registry);
+    let mut result = bench_result(&file, frame.as_ref(), &gpu);
+    let mut report = check_gate(&result, &limits);
+    let mut first = None;
+    if only_decode_failed(&report, &result, &limits) {
+        print_report(profile, &report);
+        eprintln!(
+            "[gate {profile}] nur Decode-Ziele verfehlt, Wiederholung mit {} frischen Läufen",
+            args.runs
+        );
+        first = Some((file.json.clone(), report_json(&report)));
+        file = measure_file(path, args.runs, Some(&gpu), &registry);
+        result = bench_result(&file, frame.as_ref(), &gpu);
+        report = check_gate(&result, &limits);
+    }
+    print_report(profile, &report);
+    let l = limits;
+    let mut gate = json!({
+        "profile": profile.name(),
+        "limits": {
+            "preview_ms": l.preview_ms,
+            "editable_ms": l.editable_ms,
+            "editable_target_ms": l.editable_target_ms(),
+            "full_ms": l.full_ms,
+            "core_p95_ms": l.core_p95_ms,
+        },
+        "passed": report.failures.is_empty(),
+        "retried": first.is_some(),
+    });
+    if let (Some(o), Value::Object(r)) = (gate.as_object_mut(), report_json(&report)) {
+        o.extend(r);
+    }
+    if let Some((file_json, rep)) = first {
+        gate["first_attempt"] = json!({ "file": file_json, "report": rep });
+    }
+    let out = json!({
+        "host": host_json(),
+        "adapter": measure::adapter_json(&gpu),
+        "runs": args.runs,
+        "preview_ms": result.preview_ms.map(measure::round2),
+        "editable_ms": result.editable_ms.map(measure::round2),
+        "full_ms": result.full_ms.map(measure::round2),
+        "core_p95_ms": result.core_p95_ms.map(measure::round2),
+        "files": [file.json],
+        "frame": frame_json,
+        "gate": gate,
+    });
+    let written = write_out(args, &out);
+    if report.failures.is_empty() {
+        written
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn main() -> ExitCode {
     let args = match parse_args(std::env::args().skip(1)) {
         Ok(a) if !a.files.is_empty() => a,
         Ok(_) => {
-            eprintln!(
-                "Aufruf: lumen-bench [--runs N] [--out bench.json] [--preview-only] <dateien...>"
-            );
-            return std::process::ExitCode::from(2);
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
         }
         Err(e) => {
-            eprintln!("Fehler: {e}");
-            return std::process::ExitCode::from(2);
+            eprintln!("Fehler: {e}\n{USAGE}");
+            return ExitCode::from(2);
         }
     };
+    if let Some(profile) = args.gate {
+        return run_gate(&args, profile);
+    }
     if args.preview_only {
         let files: Vec<Value> = args
             .files
@@ -334,78 +261,46 @@ fn main() -> std::process::ExitCode {
         let out = json!({ "host": host_json(), "preview_only": true, "files": files });
         return write_out(&args, &out);
     }
-    let mut files = Vec::new();
-    let mut biggest: Option<Rgb16Image> = None;
-    for path in &args.files {
-        eprintln!("[bench] {path}");
-        let r = bench_file(path, args.runs);
-        files.push(r.json);
-        if let Some(h) = r.half {
-            let px = |i: &Rgb16Image| u64::from(i.width) * u64::from(i.height);
-            if biggest.as_ref().is_none_or(|b| px(&h) > px(b)) {
-                biggest = Some(h);
-            }
-        }
+    let gpu = Gpu::headless();
+    if let Err(e) = &gpu {
+        eprintln!("[bench] kein GPU-Gerät ({e}): ohne Proxy-Upload und Frame-Messung");
     }
-    let frame = match &biggest {
-        Some(img) => guarded(|| bench_frame(img)).unwrap_or_else(|e| json!({ "error": e })),
-        None => json!({ "error": "kein dekodiertes Bild fuer die Frame-Messung" }),
-    };
-    let adapter = frame.get("adapter").cloned().unwrap_or(Value::Null);
+    let gpu = gpu.ok();
+    let registry = Arc::new(DecoderRegistry::with_builtin());
+    let mut files = Vec::new();
+    for path in &args.files {
+        let (mut file, _, frame_json) =
+            measure_with_frame(path, args.runs, gpu.as_ref(), &registry);
+        file.json["frame"] = frame_json;
+        files.push(file.json);
+    }
     let out = json!({
         "host": host_json(),
-        "adapter": adapter,
+        "adapter": gpu.as_ref().map_or(Value::Null, measure::adapter_json),
         "runs": args.runs,
         "files": files,
-        "frame": frame,
     });
     write_out(&args, &out)
 }
 
 /// Schreibt das Ergebnis nach `--out` oder auf stdout.
-fn write_out(args: &Args, out: &Value) -> std::process::ExitCode {
+fn write_out(args: &Args, out: &Value) -> ExitCode {
     let text = serde_json::to_string_pretty(out).unwrap_or_default();
     match &args.out {
         Some(p) => {
             if let Err(e) = std::fs::write(p, &text) {
                 eprintln!("Schreiben nach {p} fehlgeschlagen: {e}");
-                return std::process::ExitCode::FAILURE;
+                return ExitCode::FAILURE;
             }
         }
         None => println!("{text}"),
     }
-    std::process::ExitCode::SUCCESS
+    ExitCode::SUCCESS
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn median_ungerade_und_gerade() {
-        assert_eq!(median(&[3.0, 1.0, 2.0]), 2.0);
-        assert_eq!(median(&[4.0, 1.0, 2.0, 3.0]), 2.5);
-        assert_eq!(median(&[]), 0.0);
-    }
-
-    #[test]
-    fn perzentil_nearest_rank() {
-        let v: Vec<f64> = (1..=100).map(f64::from).collect();
-        assert_eq!(percentile(&v, 95.0), 95.0);
-        assert_eq!(percentile(&v, 100.0), 100.0);
-        assert_eq!(percentile(&[7.0], 95.0), 7.0);
-    }
-
-    #[test]
-    fn datei_json_form_mit_und_ohne_fehler() {
-        let ok = file_json("a.nef", 10, 24.123, [Some(1.0), Some(2.0), Some(3.0)], &[]);
-        assert_eq!(ok["megapixels"], 24.12);
-        assert_eq!(ok["full_ms"], 3.0);
-        assert!(ok.get("error").is_none());
-        let bad = file_json("z.nef", 0, 0.0, [None; 3], &["fehlt".to_string()]);
-        assert_eq!(bad["error"], "fehlt");
-        assert!(bad["half_ms"].is_null());
-    }
 
     #[test]
     fn argumente_werden_geparst() {
@@ -427,9 +322,65 @@ mod tests {
     }
 
     #[test]
-    fn fehlende_datei_meldet_fehlt() {
-        let r = bench_file("/nicht/da/Nikon_Z6III_HE.NEF", 1);
-        assert_eq!(r.json["error"], "fehlt");
-        assert!(r.half.is_none());
+    fn cli_gate_flag() {
+        let a = parse_args(
+            ["--gate", "testbox", "--runs", "5", "x.nef"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(a.gate, Some(gate::GateProfile::Testbox));
+        let r = parse_args(
+            ["--gate", "reference", "x.nef"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(r.gate, Some(gate::GateProfile::Reference));
+        let e = parse_args(["--gate", "foo", "x.nef"].into_iter().map(String::from))
+            .err()
+            .unwrap();
+        assert!(e.contains("reference") && e.contains("testbox"), "{e}");
+        assert!(parse_args(["--gate"].into_iter().map(String::from)).is_err());
+        let ohne = parse_args(["x.nef"].into_iter().map(String::from)).unwrap();
+        assert_eq!(ohne.gate, None);
+    }
+
+    #[test]
+    fn gate_braucht_genau_eine_datei() {
+        let zwei = parse_args(
+            ["--gate", "testbox", "a", "b"]
+                .into_iter()
+                .map(String::from),
+        );
+        assert!(zwei.err().unwrap().contains("genau eine Datei"));
+        let vorschau = parse_args(
+            ["--gate", "testbox", "--preview-only", "a"]
+                .into_iter()
+                .map(String::from),
+        );
+        assert!(vorschau.is_err());
+    }
+
+    #[test]
+    fn host_unter_linux_und_windows() {
+        let linux = host_fields(
+            "testbox\n",
+            "processor : 0\nmodel name\t: Intel(R) Core(TM) i5-9400\n",
+            |_| None,
+        );
+        assert_eq!(
+            linux,
+            (
+                "testbox".to_string(),
+                "Intel(R) Core(TM) i5-9400".to_string()
+            )
+        );
+        let win = host_fields("", "", |k| match k {
+            "COMPUTERNAME" => Some("WIN-VM".to_string()),
+            "PROCESSOR_IDENTIFIER" => Some("Intel64 Family 6".to_string()),
+            _ => None,
+        });
+        assert_eq!(win, ("WIN-VM".to_string(), "Intel64 Family 6".to_string()));
     }
 }

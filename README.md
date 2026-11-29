@@ -91,7 +91,11 @@ make -C desktop ci                   # fmt, clippy -D warnings, Tests
 - **Fixtures Pflicht:** mit `LUMEN_REQUIRE_FIXTURES=1` schlagen Tests fehl statt zu überspringen.
 - **Plugin-Manifest-Schema** neu erzeugen: `LUMEN_BLESS=1 cargo test -p lumen-plugin-manifest --test schema`
   (schreibt `schemas/lumen-plugin.schema.json`, CI vergleicht).
-- **Benchmark:** `lumen-bench --runs 5 --out bench.json <RAW-Dateien>`.
+- **Benchmark:** `lumen-bench --runs 5 --out bench.json <RAW-Dateien>` (Stufen über `open_staged`,
+  `core_p95` per Zeitstempel). **Leistungs-Gate:** `lumen-bench --gate reference|testbox --runs 5
+  <eine Datei>` endet mit Exit 1, wenn Vorschau, bearbeitbar, voll oder `core_p95` die Grenze
+  verfehlt (`reference` = CachyTop 150 / 1000 / 1500 / 8 ms, `testbox` = 300 / 2000 / 3000 / 8 ms);
+  `ci.sh` ruft es auf testbox mit `Nikon_Z6III_lossless.NEF` auf.
 
 ## Aufbau
 

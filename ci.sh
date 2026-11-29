@@ -34,7 +34,12 @@ desktop_ci() {
         export LUMEN_CORPUS_DIR=/srv/tbdata/archive/work/lumen-raw-samples
     fi
     bash "$ROOT/scripts/fetch-test-images.sh" || return 1
-    LUMEN_REQUIRE_FIXTURES=1 make -C "$ROOT/desktop" ci
+    LUMEN_REQUIRE_FIXTURES=1 make -C "$ROOT/desktop" ci || return 1
+    # Leistungs-Gate (Ruling 12, Profil testbox = UHD 630); fehlt die Datei, ist das Gate rot.
+    if [ "$(hostname)" = testbox ]; then
+        (cd "$ROOT/desktop" && LUMEN_REQUIRE_FIXTURES=1 cargo run --release -p lumen-bench -- \
+            --gate testbox --runs 5 ../tests-fixtures/raw-samples/Nikon_Z6III_lossless.NEF) || return 1
+    fi
 }
 
 frontend_ci() {
