@@ -150,9 +150,11 @@ export default function PresetDialog({
   const [busy, setBusy] = useState(false);
   const [publish, setPublish] = useState<PublishState>(emptyPublishState());
   const [images, setImages] = useState<Image[]>([]);
+  // Oeffentliche Vorschaubilder muessen JPEG sein (Backend
+  // _validate_preview_image) — andere Bilder gar nicht erst anbieten.
+  const previewCandidates = images.filter((img) => img.contentType === "image/jpeg");
   // Pre-Signed-Download-URLs pro Bild — N+1 calls, akzeptabel fuer
   // <50 Bilder pro User. Empty-Map bis lazy-loaded.
-  const [imageThumbs, setImageThumbs] = useState<Record<string, string>>({});
 
   const adjustments = useEditorStore((s) => s.adjustments);
   const masks = useEditorStore((s) => s.masks);
@@ -204,28 +206,17 @@ export default function PresetDialog({
 
   // Bilder lazy laden — erst wenn der User Veroeffentlichen aktiviert,
   // damit der Listing-Endpoint nicht jedes Mal beim Open getroffen wird.
-  // Anschliessend pro Bild eine Preview-URL holen (5-min TTL).
+  // Die Liste bringt signierte Vorschaubild-URLs (thumbUrl) schon mit —
+  // kein getImageUrl pro Bild (Rate-Limit, RAW-Originale als <img>).
   useEffect(() => {
     if (!publish.enabled) return;
     if (images.length > 0) return;
     let cancelled = false;
     void api
       .listImages("ready")
-      .then(async (list) => {
+      .then((list) => {
         if (cancelled || !mountedRef.current) return;
         setImages(list);
-        const thumbs: Record<string, string> = {};
-        await Promise.all(
-          list.map(async (img) => {
-            try {
-              const u = await api.getImageUrl(img.id);
-              thumbs[img.id] = u.url;
-            } catch {
-              /* Skip — Bild ohne Thumb wird im Grid als grauer Block gerendert. */
-            }
-          }),
-        );
-        if (!cancelled && mountedRef.current) setImageThumbs(thumbs);
       })
       .catch(() => {
         /* Liste leer lassen — Picker zeigt dann „keine Bilder". */
@@ -405,11 +396,18 @@ export default function PresetDialog({
     setError(null);
     setBusy(true);
     try {
+      // PUT ersetzt das ganze Preset: Status und Marketplace-Felder
+      // mitschicken, sonst wird ein veroeffentlichtes Preset still
+      // privat und verliert Genre, Beschreibung und Vorschau.
       await api.updatePreset(loadedPresetId, {
         name: current.name,
         adjustments,
         masks: masksToWire(masks),
         geometry: currentGeometry(),
+        visibility: current.visibility,
+        genre: current.genre,
+        description: current.description,
+        previewImageId: current.previewImageId,
       });
       if (!mountedRef.current) return;
       await refresh();
@@ -657,15 +655,23 @@ export default function PresetDialog({
                   <p className="text-[11px] text-stone-400">
                     Erst ein Bild in der Bibliothek hochladen.
                   </p>
+                ) : previewCandidates.length === 0 ? (
+                  <p
+                    data-testid="preset-publish-no-jpeg"
+                    className="text-[11px] text-stone-400"
+                  >
+                    Keine JPEGs vorhanden — das Vorschaubild eines öffentlichen
+                    Presets muss ein JPEG sein.
+                  </p>
                 ) : (
                   <>
                     <p className="text-[11px] text-stone-400 mb-1">
-                      Vorschaubild wählen ({images.length} verfügbar)
+                      Vorschaubild wählen ({previewCandidates.length} verfügbar)
                     </p>
                     <div className="grid grid-cols-4 gap-1.5 max-h-32 overflow-y-auto">
-                      {images.map((img) => {
+                      {previewCandidates.map((img) => {
                         const isSelected = publish.previewImageId === img.id;
-                        const thumb = imageThumbs[img.id];
+                        const thumb = img.thumbUrl ?? img.previewUrl ?? null;
                         return (
                           <button
                             key={img.id}

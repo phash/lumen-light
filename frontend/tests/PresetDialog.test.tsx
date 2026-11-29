@@ -325,6 +325,53 @@ describe("PresetDialog", () => {
     );
   });
 
+  it("Ueberschreiben eines veroeffentlichten Presets behaelt visibility/genre/description/previewImageId", async () => {
+    const api = makeFakeApi([
+      makePreset({
+        id: "a",
+        name: "Public Look",
+        visibility: "public",
+        genre: "portrait",
+        description: "Hauttoene weicher und waermer.",
+        previewImageId: "img-7",
+        publishedAt: "2026-04-28T00:00:00Z",
+      }),
+    ]);
+    api.updatePreset = vi.fn().mockResolvedValue(makePreset({ id: "a" }));
+    renderDialog(api, { loadedPresetId: "a" });
+    await waitFor(() => screen.getByTestId("preset-item-a"));
+    await userEvent.click(screen.getByTestId("preset-update"));
+    expect(api.updatePreset).toHaveBeenCalledWith(
+      "a",
+      expect.objectContaining({
+        name: "Public Look",
+        visibility: "public",
+        genre: "portrait",
+        description: "Hauttoene weicher und waermer.",
+        previewImageId: "img-7",
+      }),
+    );
+  });
+
+  it("Ueberschreiben eines privaten Presets behaelt Genre und Beschreibung", async () => {
+    const api = makeFakeApi([
+      makePreset({ id: "a", name: "Privat", genre: "landscape", description: "Notiz" }),
+    ]);
+    api.updatePreset = vi.fn().mockResolvedValue(makePreset({ id: "a" }));
+    renderDialog(api, { loadedPresetId: "a" });
+    await waitFor(() => screen.getByTestId("preset-item-a"));
+    await userEvent.click(screen.getByTestId("preset-update"));
+    expect(api.updatePreset).toHaveBeenCalledWith(
+      "a",
+      expect.objectContaining({
+        visibility: "private",
+        genre: "landscape",
+        description: "Notiz",
+        previewImageId: null,
+      }),
+    );
+  });
+
   it("Aktualisieren-Button fehlt ohne loadedPresetId", async () => {
     renderDialog(makeFakeApi([makePreset({ id: "a" })]));
     await waitFor(() => screen.getByTestId("preset-item-a"));
@@ -474,6 +521,59 @@ describe("PresetDialog", () => {
       expect(screen.getByTestId("preset-error").textContent).toContain("Genre"),
     );
     expect(api.createPreset).not.toHaveBeenCalled();
+  });
+
+  it("Vorschaubild-Auswahl zeigt nur JPEGs und nutzt thumbUrl", async () => {
+    const api = makeFakeApi([]);
+    api.listImages = vi.fn().mockResolvedValue([
+      {
+        id: "img-jpg",
+        originalFilename: "cover.jpg",
+        contentType: "image/jpeg",
+        sizeBytes: 100,
+        uploadState: "ready" as const,
+        createdAt: "x",
+        confirmedAt: "x",
+        thumbUrl: "http://s3/thumb-jpg.jpg",
+      },
+      {
+        id: "img-nef",
+        originalFilename: "raw.nef",
+        contentType: "image/x-nikon-nef",
+        sizeBytes: 100,
+        uploadState: "ready" as const,
+        createdAt: "x",
+        confirmedAt: "x",
+        thumbUrl: "http://s3/thumb-nef.jpg",
+      },
+    ]);
+    renderDialog(api);
+    await waitFor(() => expect(api.listPresets).toHaveBeenCalled());
+    await userEvent.click(screen.getByTestId("preset-publish-toggle"));
+    const btn = await screen.findByTestId("preset-publish-preview-img-jpg");
+    expect(btn.querySelector("img")?.getAttribute("src")).toBe("http://s3/thumb-jpg.jpg");
+    expect(screen.queryByTestId("preset-publish-preview-img-nef")).not.toBeInTheDocument();
+    expect(api.getImageUrl).not.toHaveBeenCalled();
+  });
+
+  it("Vorschaubild-Auswahl ohne JPEG zeigt Hinweis", async () => {
+    const api = makeFakeApi([]);
+    api.listImages = vi.fn().mockResolvedValue([
+      {
+        id: "img-nef",
+        originalFilename: "raw.nef",
+        contentType: "image/x-nikon-nef",
+        sizeBytes: 100,
+        uploadState: "ready" as const,
+        createdAt: "x",
+        confirmedAt: "x",
+      },
+    ]);
+    renderDialog(api);
+    await waitFor(() => expect(api.listPresets).toHaveBeenCalled());
+    await userEvent.click(screen.getByTestId("preset-publish-toggle"));
+    expect(await screen.findByTestId("preset-publish-no-jpeg")).toBeInTheDocument();
+    expect(screen.queryByTestId("preset-publish-preview-img-nef")).not.toBeInTheDocument();
   });
 
   it("Publish mit allen Pflichtfeldern sendet visibility=public + Felder", async () => {

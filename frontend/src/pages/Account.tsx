@@ -178,9 +178,10 @@ export default function Account() {
   };
 
   const onUnpublish = async (presetId: string, name: string) => {
-    // Loaded preset zurueckziehen via PUT mit visibility=private. Wir
-    // muessen Adjustments + Masks mitschicken, also brauchen wir den
-    // vollen Preset; published-list hat ihn schon.
+    // Zurueckziehen via PUT mit visibility=private. PUT ersetzt das ganze
+    // Preset: alle Felder mitschicken (published-list hat den vollen
+    // Preset), sonst gehen Geometrie, Genre, Beschreibung und
+    // Vorschaubild still verloren.
     const p = published.find((x) => x.id === presetId);
     if (!p) return;
     try {
@@ -188,6 +189,10 @@ export default function Account() {
         name: p.name,
         adjustments: p.adjustments,
         masks: p.masks,
+        geometry: p.geometry ?? null,
+        genre: p.genre,
+        description: p.description,
+        previewImageId: p.previewImageId,
         visibility: "private",
       });
       setPublished((list) => list.filter((x) => x.id !== presetId));

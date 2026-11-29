@@ -286,6 +286,41 @@ describe("Account", () => {
     );
   });
 
+  it("Zurueckziehen behaelt Geometrie, Genre, Beschreibung und Vorschaubild", async () => {
+    const api = makeFakeApi();
+    const geometry = {
+      crop: { x: 0.1, y: 0.1, w: 0.8, h: 0.8, aspect: "free" as const },
+      straightenAngle: 0.1,
+      lensCorrection: { distortion: 0.2, vignette: 0.1, tcaRed: 0, tcaBlue: 0 },
+      lensProfileId: null,
+      manualLensOverride: true,
+    };
+    const preset = makePreset({
+      id: "a",
+      name: "Look A",
+      geometry: geometry as unknown as Preset["geometry"],
+      genre: "landscape",
+      description: "Weite Landschaften",
+      previewImageId: "img-9",
+    });
+    api.listPublishedPresets.mockResolvedValue([preset]);
+    api.updatePreset.mockResolvedValue(preset);
+    render(api);
+    await userEvent.click(await screen.findByTestId("account-unpublish-a"));
+    await waitFor(() =>
+      expect(api.updatePreset).toHaveBeenCalledWith("a", {
+        name: "Look A",
+        adjustments: preset.adjustments,
+        masks: preset.masks,
+        geometry: preset.geometry,
+        genre: "landscape",
+        description: "Weite Landschaften",
+        previewImageId: "img-9",
+        visibility: "private",
+      }),
+    );
+  });
+
   it("zeigt Genre-Label statt Slug bei veroeffentlichten Presets", async () => {
     const api = makeFakeApi();
     api.listPublishedPresets.mockResolvedValue([
