@@ -44,6 +44,8 @@ interface Props {
   readonly onShowHelp: () => void;
   readonly onShowPresets: () => void;
   readonly onExport: () => void;
+  /** Bibliotheksbild, zu dem der Marketplace nach „Anwenden" zurueckkehrt. */
+  readonly marketplaceReturnImageId?: string | null;
 }
 
 export default function EditorToolbar({
@@ -72,6 +74,7 @@ export default function EditorToolbar({
   onShowHelp,
   onShowPresets,
   onExport,
+  marketplaceReturnImageId = null,
 }: Props) {
   const mod = modKeyLabel();
   // Bypass per Tastatur: Space/Enter gedrueckt halten zeigt das Original.
@@ -251,6 +254,8 @@ export default function EditorToolbar({
         </button>
         <Link
           to="/marketplace"
+          // Marketplace-„Anwenden" kehrt zu diesem Bild zurueck.
+          state={marketplaceReturnImageId ? { returnImageId: marketplaceReturnImageId } : undefined}
           data-testid="editor-marketplace-link"
           className="px-3 py-1.5 text-[10px] uppercase tracking-[0.2em] bg-stone-900/80 backdrop-blur border border-stone-700 hover:border-amber-300/40 text-stone-300"
           title="Community-Presets durchstöbern"

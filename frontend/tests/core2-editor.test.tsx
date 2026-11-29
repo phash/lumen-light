@@ -5,6 +5,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ImageEditState } from "../src/api/client";
 import type { CanvasHandle } from "../src/editor/Canvas";
+import {
+  clearPendingPreset,
+  peekPendingPreset,
+  setPendingPreset,
+} from "../src/editor/pendingPreset";
 import { useEditorStore } from "../src/editor/store";
 
 // --- Mocks -----------------------------------------------------------------
@@ -352,5 +357,32 @@ describe("Editor Export-Breite", () => {
     });
     fireEvent.click(screen.getByTestId("editor-export"));
     expect(screen.getByTestId("export-width")).toHaveTextContent("Original (2000px)");
+  });
+});
+
+describe("Marketplace-Preset fuer das naechste Bild", () => {
+  afterEach(() => clearPendingPreset());
+
+  it("vorgemerktes Preset ueberlebt beginLoad und landet im Autosave des Bibliotheksbildes", async () => {
+    setPendingPreset({ name: "Warm", adjustments: { exposure: 0.7 }, masks: [] });
+    fakeApi.getImageEdit.mockResolvedValue(editOf(0.2));
+    renderEditor(`/editor?image=${IMAGE_ID}`);
+    await waitFor(() => expect(useEditorStore.getState().adjustments.exposure).toBe(0.7));
+    await waitFor(() => expect(fakeApi.putImageEdit).toHaveBeenCalled(), { timeout: 3000 });
+    const lastCall = fakeApi.putImageEdit.mock.calls.at(-1) as [string, ImageEditState];
+    expect(lastCall[0]).toBe(IMAGE_ID);
+    expect(lastCall[1].adjustments.exposure).toBe(0.7);
+    // Einmalig: ist verbraucht.
+    expect(peekPendingPreset()).toBeNull();
+  });
+
+  it("vorgemerktes Preset wird auf eine lokal geoeffnete Datei angewendet", async () => {
+    setPendingPreset({ name: "Warm", adjustments: { exposure: 0.7 }, masks: [] });
+    renderEditor();
+    expect(screen.getByTestId("editor-pending-preset")).toHaveTextContent("Warm");
+    await openLocalImage();
+    await waitFor(() => expect(useEditorStore.getState().adjustments.exposure).toBe(0.7));
+    expect(peekPendingPreset()).toBeNull();
+    expect(screen.queryByTestId("editor-pending-preset")).toBeNull();
   });
 });

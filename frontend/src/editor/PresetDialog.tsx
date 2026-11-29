@@ -146,13 +146,22 @@ export default function PresetDialog({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Rueckfall beim Ueberschreiben eines oeffentlichen Presets, das so
+  // nicht mehr oeffentlich gespeichert werden kann. Haengt an Preset und
+  // Fehlermeldung: jede andere Aktion ersetzt/loescht den Fehler und
+  // blendet das Angebot damit aus.
+  const [privateOffer, setPrivateOffer] = useState<
+    { presetId: string; message: string } | null
+  >(null);
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
   const [publish, setPublish] = useState<PublishState>(emptyPublishState());
   const [images, setImages] = useState<Image[]>([]);
+  // Oeffentliche Vorschaubilder muessen JPEG sein (Backend
+  // _validate_preview_image) — andere Bilder gar nicht erst anbieten.
+  const previewCandidates = images.filter((img) => img.contentType === "image/jpeg");
   // Pre-Signed-Download-URLs pro Bild — N+1 calls, akzeptabel fuer
   // <50 Bilder pro User. Empty-Map bis lazy-loaded.
-  const [imageThumbs, setImageThumbs] = useState<Record<string, string>>({});
 
   const adjustments = useEditorStore((s) => s.adjustments);
   const masks = useEditorStore((s) => s.masks);
@@ -204,28 +213,17 @@ export default function PresetDialog({
 
   // Bilder lazy laden — erst wenn der User Veroeffentlichen aktiviert,
   // damit der Listing-Endpoint nicht jedes Mal beim Open getroffen wird.
-  // Anschliessend pro Bild eine Preview-URL holen (5-min TTL).
+  // Die Liste bringt signierte Vorschaubild-URLs (thumbUrl) schon mit —
+  // kein getImageUrl pro Bild (Rate-Limit, RAW-Originale als <img>).
   useEffect(() => {
     if (!publish.enabled) return;
     if (images.length > 0) return;
     let cancelled = false;
     void api
       .listImages("ready")
-      .then(async (list) => {
+      .then((list) => {
         if (cancelled || !mountedRef.current) return;
         setImages(list);
-        const thumbs: Record<string, string> = {};
-        await Promise.all(
-          list.map(async (img) => {
-            try {
-              const u = await api.getImageUrl(img.id);
-              thumbs[img.id] = u.url;
-            } catch {
-              /* Skip — Bild ohne Thumb wird im Grid als grauer Block gerendert. */
-            }
-          }),
-        );
-        if (!cancelled && mountedRef.current) setImageThumbs(thumbs);
       })
       .catch(() => {
         /* Liste leer lassen — Picker zeigt dann „keine Bilder". */
@@ -398,24 +396,57 @@ export default function PresetDialog({
     }
   };
 
-  const onUpdate = async () => {
+  const onUpdate = async (asPrivate = false) => {
     if (loadedPresetId === null) return;
     const current = presets.find((p) => p.id === loadedPresetId);
     if (!current) return;
+    const isPublic = current.visibility === "public" && !asPrivate;
     setError(null);
+    setPrivateOffer(null);
+    // Vorschaubild geloescht (FK SET NULL): das Backend lehnt ein
+    // oeffentliches Preset ohne Vorschau mit 422 ab. Gar nicht erst
+    // senden, sondern direkt das private Ueberschreiben anbieten.
+    if (isPublic && current.previewImageId === null) {
+      const message =
+        "Vorschaubild fehlt – das öffentliche Preset kann so nicht überschrieben werden. Erst im Marketplace zurückziehen oder als privat überschreiben.";
+      setError(message);
+      setPrivateOffer({ presetId: current.id, message });
+      return;
+    }
     setBusy(true);
     try {
+      // PUT ersetzt das ganze Preset: Status und Marketplace-Felder
+      // mitschicken, sonst wird ein veroeffentlichtes Preset still
+      // privat und verliert Genre, Beschreibung und Vorschau.
       await api.updatePreset(loadedPresetId, {
         name: current.name,
         adjustments,
         masks: masksToWire(masks),
         geometry: currentGeometry(),
+        visibility: asPrivate ? "private" : current.visibility,
+        genre: current.genre,
+        description: current.description,
+        previewImageId: current.previewImageId,
       });
       if (!mountedRef.current) return;
       await refresh();
     } catch (err) {
       if (!mountedRef.current) return;
-      setError(err instanceof Error ? err.message : "Aktualisieren fehlgeschlagen");
+      const message = err instanceof Error ? err.message : "Aktualisieren fehlgeschlagen";
+      // Oeffentliches Ergebnis abgelehnt (Publish-Sperre 403, Vorschau
+      // kein JPEG 400, Pflichtfeld fehlt 422): Grund nennen und den Weg
+      // ueber privat anbieten, statt nur die rohe Meldung zu zeigen.
+      if (
+        isPublic &&
+        err instanceof ApiError &&
+        (err.status === 400 || err.status === 403 || err.status === 422)
+      ) {
+        const hint = `${message} Erst im Marketplace zurückziehen oder als privat überschreiben.`;
+        setError(hint);
+        setPrivateOffer({ presetId: current.id, message: hint });
+      } else {
+        setError(message);
+      }
     } finally {
       if (mountedRef.current) setBusy(false);
     }
@@ -579,6 +610,21 @@ export default function PresetDialog({
             </button>
           )}
 
+          {loadedPreset &&
+            privateOffer !== null &&
+            privateOffer.presetId === loadedPreset.id &&
+            privateOffer.message === error && (
+            <button
+              type="button"
+              data-testid="preset-update-private"
+              onClick={() => void onUpdate(true)}
+              disabled={busy}
+              className="w-full py-1.5 text-[10px] uppercase tracking-[0.2em] text-stone-300 border border-stone-600 hover:border-stone-400 disabled:opacity-40"
+            >
+              Als privat überschreiben (aus dem Marketplace entfernen)
+            </button>
+          )}
+
           <label className="flex items-center gap-2 text-xs text-stone-300 cursor-pointer">
             <input
               type="checkbox"
@@ -657,15 +703,23 @@ export default function PresetDialog({
                   <p className="text-[11px] text-stone-400">
                     Erst ein Bild in der Bibliothek hochladen.
                   </p>
+                ) : previewCandidates.length === 0 ? (
+                  <p
+                    data-testid="preset-publish-no-jpeg"
+                    className="text-[11px] text-stone-400"
+                  >
+                    Keine JPEGs vorhanden — das Vorschaubild eines öffentlichen
+                    Presets muss ein JPEG sein.
+                  </p>
                 ) : (
                   <>
                     <p className="text-[11px] text-stone-400 mb-1">
-                      Vorschaubild wählen ({images.length} verfügbar)
+                      Vorschaubild wählen ({previewCandidates.length} verfügbar)
                     </p>
                     <div className="grid grid-cols-4 gap-1.5 max-h-32 overflow-y-auto">
-                      {images.map((img) => {
+                      {previewCandidates.map((img) => {
                         const isSelected = publish.previewImageId === img.id;
-                        const thumb = imageThumbs[img.id];
+                        const thumb = img.thumbUrl ?? img.previewUrl ?? null;
                         return (
                           <button
                             key={img.id}

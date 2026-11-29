@@ -5,6 +5,7 @@ import { useNavigate } from "react-router-dom";
 import { clearSigninCallbackProcessed, wasSigninCallbackProcessed } from "./config";
 import {
   clearPendingReauth,
+  readLoginReturnTo,
   readReauthState,
   type ResumeLocationState,
 } from "./reauth";
@@ -45,7 +46,11 @@ export default function Callback() {
       }
       // Kein frischer Code-Tausch: eine evtl. offene Vormerkung verwerfen.
       if (reauth) clearPendingReauth();
-      void navigate("/editor", { replace: true });
+      // Normale Anmeldung: zurueck zum Deep-Link, von dem Login kam
+      // (Login.tsx gibt ihn im OIDC-state mit). Nur nach frischem
+      // Code-Tausch — sonst ist user.state ein Rest aus dem User-Store.
+      const returnTo = fresh && !reauth ? readLoginReturnTo(auth.user?.state) : null;
+      void navigate(returnTo ?? "/editor", { replace: true });
     } else if (!auth.isLoading && auth.error) {
       void navigate("/login", { replace: true });
     }

@@ -1,6 +1,6 @@
 import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { describe, expect, it, vi, type Mock } from "vitest";
 
 import * as useApiModule from "../src/api/use-api";
@@ -11,6 +11,8 @@ import type {
   MarketplaceListItem,
 } from "../src/api/client";
 import { defaultAdjustments } from "../src/editor/adjustments";
+import { clearPendingPreset, peekPendingPreset } from "../src/editor/pendingPreset";
+import { useEditorStore } from "../src/editor/store";
 import Marketplace from "../src/pages/Marketplace";
 import { makeFakeAuth, makeFakeUser, renderWithAuth } from "./test-utils";
 
@@ -84,6 +86,15 @@ function makeDetail(overrides: Partial<MarketplaceDetail> = {}): MarketplaceDeta
     creatorBio: null,
     ...overrides,
   };
+}
+
+function EditorProbe() {
+  const location = useLocation();
+  return (
+    <div data-testid="editor-probe">
+      {location.pathname}|{location.search}
+    </div>
+  );
 }
 
 function render(api: FakeApi) {
@@ -191,6 +202,77 @@ describe("Marketplace", () => {
     await waitFor(() =>
       expect(api.applyMarketplacePreset).toHaveBeenCalledWith("p-x"),
     );
+  });
+
+  it("Anwenden merkt das Preset fuer das naechste Bild vor statt den Store zu ueberschreiben", async () => {
+    clearPendingPreset();
+    useEditorStore.getState().resetForNewImage();
+    const api = makeFakeApi();
+    api.listMarketplacePresets.mockResolvedValue({
+      items: [makeItem({ id: "p-x" })],
+      nextCursor: null,
+    });
+    api.getMarketplacePreset.mockResolvedValue(makeDetail({ id: "p-x", name: "Warm" }));
+    api.applyMarketplacePreset.mockResolvedValue({
+      adjustments: { ...defaultAdjustments(), exposure: 0.7 },
+      masks: [],
+    });
+    vi.spyOn(useApiModule, "useApi").mockReturnValue(api);
+    renderWithAuth(
+      <Routes>
+        <Route path="/marketplace" element={<Marketplace />} />
+        <Route path="/editor" element={<EditorProbe />} />
+      </Routes>,
+      {
+        auth: makeFakeAuth({ isAuthenticated: true, user: makeFakeUser() }),
+        wrapper: (c) => <MemoryRouter initialEntries={["/marketplace"]}>{c}</MemoryRouter>,
+      },
+    );
+    await userEvent.click(await screen.findByTestId("marketplace-card-p-x"));
+    await userEvent.click(await screen.findByTestId("marketplace-apply"));
+    expect(await screen.findByTestId("editor-probe")).toHaveTextContent("/editor|");
+    expect(peekPendingPreset()?.adjustments.exposure).toBe(0.7);
+    expect(peekPendingPreset()?.name).toBe("Warm");
+    clearPendingPreset();
+  });
+
+  it("Anwenden kehrt zum Bild zurueck, von dem der Editor kam", async () => {
+    clearPendingPreset();
+    useEditorStore.getState().resetForNewImage();
+    const imageId = "11111111-2222-3333-4444-555555555555";
+    const api = makeFakeApi();
+    api.listMarketplacePresets.mockResolvedValue({
+      items: [makeItem({ id: "p-x" })],
+      nextCursor: null,
+    });
+    api.getMarketplacePreset.mockResolvedValue(makeDetail({ id: "p-x" }));
+    api.applyMarketplacePreset.mockResolvedValue({
+      adjustments: { ...defaultAdjustments(), exposure: 0.7 },
+      masks: [],
+    });
+    vi.spyOn(useApiModule, "useApi").mockReturnValue(api);
+    renderWithAuth(
+      <Routes>
+        <Route path="/marketplace" element={<Marketplace />} />
+        <Route path="/editor" element={<EditorProbe />} />
+      </Routes>,
+      {
+        auth: makeFakeAuth({ isAuthenticated: true, user: makeFakeUser() }),
+        wrapper: (c) => (
+          <MemoryRouter
+            initialEntries={[{ pathname: "/marketplace", state: { returnImageId: imageId } }]}
+          >
+            {c}
+          </MemoryRouter>
+        ),
+      },
+    );
+    await userEvent.click(await screen.findByTestId("marketplace-card-p-x"));
+    await userEvent.click(await screen.findByTestId("marketplace-apply"));
+    expect(await screen.findByTestId("editor-probe")).toHaveTextContent(
+      `/editor|?image=${imageId}`,
+    );
+    clearPendingPreset();
   });
 
   it("Fork ruft API + zeigt Feedback", async () => {

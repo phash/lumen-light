@@ -19,6 +19,8 @@ export const REAUTH_REQUIRED_CODE = "reauth_required";
 export const RESUME_DELETE_ACCOUNT = "delete-account";
 export const REAUTH_STORAGE_KEY = "lumen.reauth.v1";
 export const REAUTH_MAX_AGE_MS = 10 * 60 * 1000;
+/** Backend-Grenze fuer auth_time bei DELETE /me (REAUTH_MAX_AGE_SECONDS). */
+export const REAUTH_BACKEND_MAX_AGE_S = 300;
 
 export interface ReauthState {
   returnTo: string;
@@ -114,14 +116,44 @@ export function verifyPendingReauth(
   return age >= 0 && age < REAUTH_MAX_AGE_MS;
 }
 
+/** Nur interne Pfade (kein Open-Redirect): "/..." aber nicht "//..." oder "/\\...". */
+export function safeInternalPath(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  if (!value.startsWith("/") || value.startsWith("//") || value.startsWith("/\\")) {
+    return null;
+  }
+  return value;
+}
+
 /** Liest den mitgereisten state; nur interne Pfade (kein Open-Redirect). */
 export function readReauthState(state: unknown): ReauthState | null {
   if (!state || typeof state !== "object") return null;
   const { returnTo, resume, nonce } = state as Record<string, unknown>;
   if (typeof returnTo !== "string" || typeof resume !== "string") return null;
   if (typeof nonce !== "string" || nonce === "") return null;
-  if (!returnTo.startsWith("/") || returnTo.startsWith("//")) return null;
+  if (safeInternalPath(returnTo) === null) return null;
   return { returnTo, resume, nonce };
+}
+
+/** OIDC-state einer normalen Anmeldung: Ruecksprung zum Deep-Link. */
+export interface LoginReturnState {
+  returnTo: string;
+}
+
+/** Ruecksprung einer normalen Anmeldung lesen (nur interne Pfade). */
+export function readLoginReturnTo(state: unknown): string | null {
+  if (!state || typeof state !== "object") return null;
+  return safeInternalPath((state as Record<string, unknown>).returnTo);
+}
+
+/**
+ * Ist die Anmeldung fuer DELETE /me zu alt? `auth_time` in Sekunden aus
+ * dem ID-Token-Profil. Fehlt sie, gilt die Anmeldung nicht als veraltet
+ * (sonst droht eine Re-Anmelde-Schleife).
+ */
+export function isAuthTimeStale(authTime: unknown, now: number = Date.now()): boolean {
+  if (typeof authTime !== "number") return false;
+  return now / 1000 - authTime >= REAUTH_BACKEND_MAX_AGE_S;
 }
 
 /** Router-State fuer die Zielseite nach der Re-Anmeldung. */
