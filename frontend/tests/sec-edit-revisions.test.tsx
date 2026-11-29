@@ -253,6 +253,68 @@ describe("ApiClient Edit-Saves in Kette", () => {
     await later;
   });
 
+  it("PUT landet nach dem Laden: der naechste Save sendet die geladene Revision und bekommt 409", async () => {
+    const { client, calls } = await loadedAt(4);
+    const first = client.putImageEdit("img-1", editState(0.1));
+    await settle();
+    expect(call(calls, 1).url).toBe("http://x/images/img-1/edit?revision=4");
+    // Neu laden, waehrend P1 laeuft: der Server antwortet noch mit 4 ...
+    const reload = client.getImageEdit("img-1");
+    await settle();
+    call(calls, 2).respond(200, { ...editState(0), revision: 4 });
+    await reload;
+    // ... danach landet P1 mit Revision 5 (Stand ist nicht im Editor).
+    call(calls, 1).respond(200, { revision: 5 });
+    await first;
+    await settle();
+    // Der naechste Save baut auf dem geladenen Stand 4 auf -> 409 statt
+    // P1 still zu ueberschreiben.
+    const next = client.putImageEdit("img-1", editState(0.9));
+    await settle();
+    expect(call(calls, 3).url).toBe("http://x/images/img-1/edit?revision=4");
+    call(calls, 3).respond(409, { detail: "geändert" });
+    await expect(next).rejects.toMatchObject({ status: 409 });
+  });
+
+  it("PUT landet nach dem Laden: pagehide-Flush sendet die geladene Revision", async () => {
+    const { client, calls } = await loadedAt(4);
+    const first = client.putImageEdit("img-1", editState(0.1));
+    await settle();
+    const reload = client.getImageEdit("img-1");
+    await settle();
+    call(calls, 2).respond(200, { ...editState(0), revision: 4 });
+    await reload;
+    call(calls, 1).respond(200, { revision: 5 });
+    await first;
+    await settle();
+    const flush = client.putImageEdit("img-1", editState(0.9), {
+      keepalive: true,
+      unloading: true,
+    });
+    await settle();
+    expect(call(calls, 3).url).toBe("http://x/images/img-1/edit?revision=4");
+    call(calls, 3).respond(409, { detail: "geändert" });
+    await expect(flush).rejects.toMatchObject({ status: 409 });
+  });
+
+  it("PUT fertig vor dem Laden: der naechste Save nutzt die geladene Revision", async () => {
+    const { client, calls } = await loadedAt(4);
+    const first = client.putImageEdit("img-1", editState(0.1));
+    await settle();
+    call(calls, 1).respond(200, { revision: 5 });
+    await first;
+    await settle();
+    const reload = client.getImageEdit("img-1");
+    await settle();
+    call(calls, 2).respond(200, { ...editState(0.1), revision: 5 });
+    await reload;
+    const next = client.putImageEdit("img-1", editState(0.9));
+    await settle();
+    expect(call(calls, 3).url).toBe("http://x/images/img-1/edit?revision=5");
+    call(calls, 3).respond(200, { revision: 6 });
+    await next;
+  });
+
   it("pagehide ohne laufenden PUT sendet mit der bestaetigten Revision", async () => {
     const { client, calls } = queuedFetch([
       [200, { ...editState(0), revision: 4 }],
