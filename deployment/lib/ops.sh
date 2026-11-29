@@ -8,7 +8,9 @@
 #   cron_has MUSTER                 gibt es einen Crontab-Eintrag mit MUSTER?
 #   cron_has_system MUSTER          ... in /etc/cron.d bzw. /etc/crontab?
 #   cron_remove MARKER              markierte Zeilen aus der User-Crontab
+#   lumen_cron_line JOB REPO_DIR    Cron-Zeile fuer janitor|backup (deploy.sh)
 #   janitor_probe LOGDATEI          Janitor-Probelauf (deploy.sh)
+#   swap_caddy_block                Lumen-Block im Cluster-Caddyfile ersetzen (deploy.sh)
 #   resolve_backup_dir [ENV-WERT]   BACKUP_DIR bestimmen (siehe unten)
 #   kc_* (Keycloak, brauchen das Array KCADM = kcadm-Aufruf im Container)
 #
@@ -169,20 +171,118 @@ cron_remove() {
   echo "   Crontab: Eintrag '$marker' entfernt"
 }
 
+# Cron-Zeile mit Marker, wie deploy.sh sie eintraegt. janitor.sh/backup.sh
+# finden ihr Checkout selbst (Skript-Verzeichnis), das `cd` setzt nur das
+# Arbeitsverzeichnis und den Log-Pfad.
+lumen_cron_line() { # janitor|backup REPO_DIR
+  local repo="${2%/}"
+  case "$1" in
+    janitor) printf '%s' "*/5 * * * * cd ${repo} && bash deployment/janitor.sh >> ${repo}/janitor.log 2>&1 # lumen:janitor" ;;
+    backup)  printf '%s' "45 2 * * * cd ${repo} && bash deployment/backup.sh >> ${repo}/backup.log 2>&1 # lumen:backup" ;;
+    *) echo "FEHLER: lumen_cron_line: unbekannter Job '$1'" >&2; return 1 ;;
+  esac
+}
+
 # Probelauf des Janitors nach dem Deploy (Ausgabe nach LOGDATEI). Laeuft
 # gerade ein Janitor (Cron), wartet janitor.sh bis JANITOR_LOCK_WAIT
 # (Default 300 s) auf den Lock; Exit 75 = weiterhin gehalten (Shell-Lock
 # oder Postgres-Advisory-Lock) -> uebersprungen, kein Fehler. Bricht den
-# Deploy nie ab (Exit 0); JANITOR_SCRIPT ueberschreibbar (Tests).
+# Deploy nie ab (Exit 0); JANITOR_SCRIPT ueberschreibbar (Tests). Ohne
+# geerbtes REPO_DIR, damit der Probelauf die Cron-Umgebung nachstellt.
 janitor_probe() {
   local log="$1" rc=0
-  JANITOR_LOCK_WAIT="${JANITOR_LOCK_WAIT:-300}" bash "${JANITOR_SCRIPT:-deployment/janitor.sh}" >>"$log" 2>&1 || rc=$?
+  env -u REPO_DIR JANITOR_LOCK_WAIT="${JANITOR_LOCK_WAIT:-300}" \
+    bash "${JANITOR_SCRIPT:-deployment/janitor.sh}" >>"$log" 2>&1 || rc=$?
   case "$rc" in
     0)  echo "   Janitor-Probelauf OK ($log)" ;;
     75) echo "   Janitor-Probelauf uebersprungen (Lock) — ein anderer Janitor laeuft noch, $log pruefen" ;;
     *)  echo "   WARN: Janitor-Probelauf fehlgeschlagen (rc=$rc) — $log pruefen" ;;
   esac
   return 0
+}
+
+# Caddy-Block ersetzen (deploy.sh, Schritt 5). Neue Datei erst als Kopie
+# bauen und mit dem Cluster-Caddy-Image validieren — eine kaputte Live-Datei
+# wuerde beim naechsten Caddy-Restart (Reboot, Deploy eines anderen Projekts)
+# ALLE Sites des VPS mitreissen. Danach per `cat >` IN PLACE schreiben: der
+# Caddyfile ist als Einzeldatei gemountet, ein `mv` (neue Inode) saehe der
+# Container nicht.
+# Der eingefuegte Inhalt (infra/caddy/lumen.caddyfile, ueberschreibbar per
+# CADDY_BLOCK_FILE) steht zwischen "# --- Lumen BEGIN ---" und
+# "# --- Lumen END ---" und wird genau dort ersetzt -> idempotent, auch mit
+# mehreren Top-Level-Bloecken. Altformat (bis 2026-11, nur "# --- Lumen ---"):
+# Domain-Block, Marker und alle aufgelaufenen Kopien des Kopfkommentars
+# ("# Lumen · light ..." bis zur ersten Nicht-Kommentarzeile) einmalig
+# entfernen, neuer Block ans Ende. Von den Sicherungen ${CADDYFILE}.bak.<ts>
+# bleiben die CADDY_BAK_KEEP (Default 5) neuesten.
+swap_caddy_block() {
+  local new="${CADDYFILE}.lumen-new"
+  cp "$CADDYFILE" "${CADDYFILE}.bak.$(date +%Y%m%d-%H%M%S)"
+  _caddy_prune_bak
+  if ! python3 - "$CADDYFILE" "$DOMAIN" "${CADDY_BLOCK_FILE:-infra/caddy/lumen.caddyfile}" "$new" <<'PY'
+import sys
+caddyfile, domain, blockfile, target = sys.argv[1:5]
+BEGIN, END, OLD = "# --- Lumen BEGIN ---", "# --- Lumen END ---", "# --- Lumen ---"
+lines = open(caddyfile, encoding="utf-8").read().splitlines(keepends=True)
+block = open(blockfile, encoding="utf-8").read().rstrip("\n") + "\n"
+insert = BEGIN + "\n" + block + END + "\n"
+marks = [i for i, l in enumerate(lines) if l.strip() in (BEGIN, END)]
+kinds = [lines[i].strip() for i in marks]
+if marks:
+    if kinds != [BEGIN, END]:
+        sys.exit("FEHLER: Caddyfile: Lumen-Marker kaputt (%s) — von Hand reparieren" % ", ".join(kinds))
+    b, e = marks
+    text = "".join(lines[:b]) + insert + "".join(lines[e + 1:])
+else:
+    out, i, n = [], 0, len(lines)
+    while i < n:
+        s = lines[i]
+        if s.startswith(domain + " {"):
+            depth = s.count("{") - s.count("}"); i += 1
+            while i < n and depth > 0:
+                depth += lines[i].count("{") - lines[i].count("}"); i += 1
+            continue  # ganzen Block ueberspringen
+        if s.strip() == OLD:
+            i += 1
+            continue
+        if s.startswith("# Lumen · light"):
+            # Kopfkommentar einer Alt-Einfuegung bis zur ersten Nicht-Kommentarzeile
+            while i < n and lines[i].startswith("#"):
+                i += 1
+            continue
+        out.append(s); i += 1
+    rest = "".join(out).rstrip()
+    text = (rest + "\n\n" if rest else "") + insert
+open(target, "w", encoding="utf-8").write(text)
+PY
+  then
+    rm -f -- "$new"
+    echo "FEHLER: neuer Caddyfile nicht erzeugbar — Live-Datei unveraendert"; return 1
+  fi
+  local image env_args=()
+  image="$(docker inspect -f '{{.Config.Image}}' "$CADDY_CONTAINER")"
+  [ -f "$CADDY_ENV" ] && env_args=(--env-file "$CADDY_ENV")
+  if ! docker run --rm "${env_args[@]}" -v "$new:/etc/caddy/Caddyfile:ro" "$image" \
+       caddy validate --config /etc/caddy/Caddyfile >/dev/null; then
+    echo "FEHLER: neuer Caddyfile ungueltig — Live-Datei unveraendert ($new)"; return 1
+  fi
+  cat "$new" > "$CADDYFILE"; rm -f "$new"
+  # Der Cluster-Caddy hat `admin off` -> `caddy reload` (Admin-API) geht NICHT.
+  # Konfig wird per Container-Restart geladen (kurzer Blip fuer alle Sites).
+  docker restart "$CADDY_CONTAINER" >/dev/null
+  echo "   Lumen-Block ersetzt, validiert, Caddy neu gestartet."
+}
+
+# Nur die CADDY_BAK_KEEP neuesten ${CADDYFILE}.bak.YYYYMMDD-HHMMSS behalten
+# (der Zeitstempel im Namen sortiert chronologisch).
+_caddy_prune_bak() {
+  local keep="${CADDY_BAK_KEEP:-5}" f i=0
+  [[ "$keep" =~ ^[1-9][0-9]*$ ]] || keep=5
+  while IFS= read -r f; do
+    i=$((i + 1))
+    [ "$i" -le "$keep" ] || rm -f -- "$f"
+  done < <(find "$(dirname "$CADDYFILE")" -maxdepth 1 -type f -regextype posix-extended \
+             -regex ".*/$(basename "$CADDYFILE")\\.bak\\.[0-9]{8}-[0-9]{6}" | LC_ALL=C sort -r)
 }
 
 # BACKUP_DIR: expliziter Wert (Aufrufer-Env oder .env) > /opt/lumen/backups

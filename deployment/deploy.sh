@@ -40,43 +40,7 @@ deploy_cleanup() {
 }
 trap deploy_cleanup EXIT
 
-# Caddy-Block ersetzen. Neue Datei erst als Kopie bauen und mit dem
-# Cluster-Caddy-Image validieren — eine kaputte Live-Datei wuerde beim
-# naechsten Caddy-Restart (Reboot, Deploy eines anderen Projekts) ALLE Sites
-# des VPS mitreissen. Danach per `cat >` IN PLACE schreiben: der Caddyfile ist
-# als Einzeldatei gemountet, ein `mv` (neue Inode) saehe der Container nicht.
-swap_caddy_block() {
-  local new="${CADDYFILE}.lumen-new"
-  cp "$CADDYFILE" "${CADDYFILE}.bak.$(date +%Y%m%d-%H%M%S)"
-  python3 - "$CADDYFILE" "$DOMAIN" infra/caddy/lumen.caddyfile "$new" <<'PY'
-import sys
-caddyfile, domain, blockfile, target = sys.argv[1:5]
-lines = open(caddyfile).read().splitlines(keepends=True)
-out, i, n = [], 0, len(lines)
-while i < n:
-    if lines[i].startswith(domain + " {"):
-        depth = lines[i].count("{") - lines[i].count("}"); i += 1
-        while i < n and depth > 0:
-            depth += lines[i].count("{") - lines[i].count("}"); i += 1
-        continue  # ganzen Block ueberspringen
-    out.append(lines[i]); i += 1
-out = [l for l in out if not l.strip().startswith("# --- Lumen")]
-text = "".join(out).rstrip() + "\n\n# --- Lumen ---\n" + open(blockfile).read()
-open(target, "w").write(text)
-PY
-  local image env_args=()
-  image="$(docker inspect -f '{{.Config.Image}}' "$CADDY_CONTAINER")"
-  [ -f "$CADDY_ENV" ] && env_args=(--env-file "$CADDY_ENV")
-  if ! docker run --rm "${env_args[@]}" -v "$new:/etc/caddy/Caddyfile:ro" "$image" \
-       caddy validate --config /etc/caddy/Caddyfile >/dev/null; then
-    echo "FEHLER: neuer Caddyfile ungueltig — Live-Datei unveraendert ($new)"; return 1
-  fi
-  cat "$new" > "$CADDYFILE"; rm -f "$new"
-  # Der Cluster-Caddy hat `admin off` -> `caddy reload` (Admin-API) geht NICHT.
-  # Konfig wird per Container-Restart geladen (kurzer Blip fuer alle Sites).
-  docker restart "$CADDY_CONTAINER" >/dev/null
-  echo "   Lumen-Block ersetzt, validiert, Caddy neu gestartet."
-}
+# swap_caddy_block: deployment/lib/ops.sh (Test: deployment/tests/test-caddy-swap.sh).
 
 
 # deployment/.env idempotent pflegen: NAME=WERT setzen und in die laufende
@@ -189,8 +153,11 @@ docker network inspect caddy-proxy >/dev/null 2>&1 || docker network create cadd
 echo "==> [4/8] Backup + Pull + Build (--no-cache, Cluster-Konvention) + Start"
 # Vor Image-Upgrades (Keycloak migriert sein DB-Schema beim Start) Backup
 # ziehen — nur wenn der Stack schon laeuft (Erst-Deploy hat nichts zu sichern).
+# Nur die DB-Dumps: die schuetzen KC- und Schema-Upgrades; eine volle
+# Bucket-Kopie pro Deploy wuerde die Platte fuellen (der naechtliche Lauf
+# sichert den Bucket).
 if [ "${SKIP_BACKUP:-0}" != "1" ] && docker ps --format '{{.Names}}' | grep -qx lumen-db; then
-  bash deployment/backup.sh
+  BACKUP_SKIP_BUCKET=1 bash deployment/backup.sh
 fi
 # Garage-Key-Format pruefen, bevor irgendetwas neu startet (sonst scheitert
 # lumen-garage-init und die API startet nicht).
@@ -469,7 +436,7 @@ if cron_has_system "deployment/janitor.sh"; then
     || echo "   WARN: markierte User-Crontab-Zeile '# lumen:janitor' nicht entfernbar — Janitor steht doppelt in Cron (crontab -e)"
 else
   cron_ensure "# lumen:janitor" \
-    "*/5 * * * * cd ${REPO_DIR} && bash deployment/janitor.sh >> ${REPO_DIR}/janitor.log 2>&1 # lumen:janitor" \
+    "$(lumen_cron_line janitor "$REPO_DIR")" \
     || { alert "Deploy: Janitor-Cron nicht einrichtbar"; exit 1; }
 fi
 # Backup: steht es in einer System-Crontab, markierte User-Zeile entfernen
@@ -483,7 +450,7 @@ elif cron_has "deployment/backup.sh"; then
   echo "   Crontab: Backup-Eintrag vorhanden"
 else
   cron_ensure "# lumen:backup" \
-    "45 2 * * * cd ${REPO_DIR} && bash deployment/backup.sh >> ${REPO_DIR}/backup.log 2>&1 # lumen:backup" \
+    "$(lumen_cron_line backup "$REPO_DIR")" \
     || { alert "Deploy: Backup-Cron nicht einrichtbar"; exit 1; }
 fi
 # Einmal sofort laufen lassen: prueft Janitor + DB-Rechte der neuen Rollen.

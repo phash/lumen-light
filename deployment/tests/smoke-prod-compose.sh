@@ -4,7 +4,9 @@
 # spielt den deploy.sh-Ablauf nach: Rollen-Script, Migration als
 # lumen_migrator per `compose run`, Start der API ohne Migration
 # (LUMEN_MIGRATE_ON_START=0), dann Health, read_only, DB-Rechte, Janitor und
-# Bucket-Export. Eigener Projektname + Containernamen, raeumt sich selbst ab
+# Bucket-Export, danach Restore-Rundlauf wie im Runbook (Dump, leere DBs,
+# Rollen, Restore, Rollen, API als lumen_app) und Abgleich DB <-> Bucket.
+# Eigener Projektname + Containernamen, raeumt sich selbst ab
 # (down -v nur fuer dieses Smoke-Projekt).
 #   bash deployment/tests/smoke-prod-compose.sh   (testbox, ~5-10 min)
 set -euo pipefail
@@ -149,5 +151,60 @@ if "${EX[@]}" lumen-api python -m scripts.s3_archive export | gzip > "$T/bucket.
 else
   bad "Bucket-Export"
 fi
+
+echo "--- Restore-Rundlauf (Runbook \"Restore in Prod\": Dump -> leere DBs -> Rollen -> psql ON_ERROR_STOP -> Rollen)"
+# Testdaten als Laufzeit-Rolle: ein User, ein Bild, dessen Original NICHT im
+# Bucket liegt (wie ein waehrend des Exports geloeschtes Objekt).
+psql_app "INSERT INTO users (id, keycloak_sub, email) VALUES (gen_random_uuid(), 'smoke-restore', 'restore@example.org')" >/dev/null \
+  || bad "Testdaten: users"
+USER_ID="$(psql_app "SELECT id FROM users WHERE keycloak_sub = 'smoke-restore'")"
+MISSING_KEY="$USER_ID/originals/fehlt-im-bucket"
+psql_app "INSERT INTO images (id, user_id, bucket_key, original_filename, content_type, upload_state)
+          VALUES (gen_random_uuid(), '$USER_ID', '$MISSING_KEY', 'x.jpg', 'image/jpeg', 'ready')" >/dev/null \
+  || bad "Testdaten: images"
+psql_su() { "${C[@]}" exec -T lumen-db psql -X -q -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" "$@"; }
+counts() { psql_su -d "$POSTGRES_DB" -tAc "SELECT (SELECT count(*) FROM users) || '/' || (SELECT count(*) FROM images) || '/' || (SELECT version_num FROM alembic_version)"; }
+PRE="$(counts)"
+"${C[@]}" exec -T lumen-db pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB" > "$T/lumen-db.sql"
+"${C[@]}" exec -T lumen-db pg_dump -U "$POSTGRES_USER" keycloak > "$T/keycloak-db.sql"
+[ -s "$T/lumen-db.sql" ] && ok "pg_dump lumen + keycloak" || bad "pg_dump"
+"${C[@]}" stop lumen-web lumen-api >/dev/null 2>&1
+psql_su -d postgres \
+  -c "DROP DATABASE \"$POSTGRES_DB\" WITH (FORCE)" -c "CREATE DATABASE \"$POSTGRES_DB\"" \
+  -c 'DROP DATABASE keycloak WITH (FORCE)' -c 'CREATE DATABASE keycloak' >/dev/null \
+  && ok "DBs geleert" || bad "DROP/CREATE DATABASE"
+roles >/dev/null && ok "Rollen-Script auf leeren DBs" || bad "Rollen-Script vor Restore"
+if psql_su -d "$POSTGRES_DB" < "$T/lumen-db.sql" >"$T/restore.log" 2>&1 \
+   && psql_su -d keycloak < "$T/keycloak-db.sql" >>"$T/restore.log" 2>&1; then
+  ok "Restore mit ON_ERROR_STOP=1"
+else
+  tail -20 "$T/restore.log"; bad "Restore"
+fi
+roles >/dev/null && ok "Rollen-Script nach Restore" || bad "Rollen-Script nach Restore"
+eq_ok() { if [ "$2" = "$3" ]; then ok "$1 ($2)"; else bad "$1: erwartet [$3], bekommen [$2]"; fi; }
+eq_ok "Restore: users/images/alembic wie vor dem Dump" "$(counts)" "$PRE"
+"${C[@]}" up -d lumen-api lumen-web >"$T/up2.log" 2>&1 || { tail -20 "$T/up2.log"; bad "up nach Restore"; }
+healthy lumen-api && ok "lumen-api healthy nach Restore" || bad "lumen-api nach Restore"
+healthy lumen-web && ok "lumen-web healthy nach Restore" || bad "lumen-web nach Restore"
+"${EX[@]}" lumen-api curl -fsS http://lumen-web:8080/api/v1/health >/dev/null \
+  && ok "nach Restore: /api/v1/health" || bad "nach Restore: health"
+psql_app "UPDATE images SET rating = 3 WHERE user_id = '$USER_ID'" >/dev/null \
+  && ok "nach Restore: lumen_app schreibt (UPDATE images)" || bad "nach Restore: UPDATE als lumen_app"
+psql_app "INSERT INTO image_edits (image_id, state) SELECT id, '{}'::jsonb FROM images WHERE user_id = '$USER_ID'" >/dev/null \
+  && ok "nach Restore: lumen_app schreibt (INSERT image_edits)" || bad "nach Restore: INSERT als lumen_app"
+if psql_app "CREATE TABLE smoke2 (id int)" >/dev/null; then bad "nach Restore: lumen_app darf DDL"; else ok "nach Restore: lumen_app ohne DDL"; fi
+CUR="$("${EX[@]}" lumen-api alembic current 2>/dev/null | tail -n 1 || true)"
+HEAD="$("${EX[@]}" lumen-api alembic heads 2>/dev/null | tail -n 1 || true)"
+if [ -n "$CUR" ]; then eq_ok "nach Restore: alembic current = head" "$CUR" "$HEAD"; else bad "nach Restore: alembic current leer"; fi
+
+echo "--- Abgleich DB <-> Bucket (Runbook \"Restore in Prod\")"
+psql_su -d "$POSTGRES_DB" -tAc "
+  SELECT bucket_key FROM images WHERE upload_state = 'ready'
+  UNION SELECT thumb_key FROM images WHERE thumb_key IS NOT NULL
+  UNION SELECT preview_key FROM images WHERE preview_key IS NOT NULL
+  UNION SELECT preview_key FROM presets WHERE preview_key IS NOT NULL" \
+  | LC_ALL=C sort -u > "$T/db-keys"
+"${EX[@]}" lumen-api python -m scripts.s3_archive manifest | cut -f1 | LC_ALL=C sort -u > "$T/bucket-keys"
+eq_ok "Abgleich meldet genau den fehlenden Key" "$(LC_ALL=C comm -23 "$T/db-keys" "$T/bucket-keys")" "$MISSING_KEY"
 
 [ "$FAIL" = 0 ] && echo "ALLE TESTS OK" || { echo "TESTS FEHLGESCHLAGEN"; exit 1; }
