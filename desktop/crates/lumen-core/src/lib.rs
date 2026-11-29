@@ -13,5 +13,6 @@ pub mod lens_profile;
 pub mod mask;
 pub mod mask_serializer;
 pub mod overlay_keys;
+pub mod tone_curve;
 pub mod transform;
 pub mod validate;

@@ -14,9 +14,10 @@ function clamp01(v: number): number {
 
 /**
  * Berechnet die Tangenten m_i nach Fritsch-Carlson — monotone, kein
- * Overshoot zwischen Punkten gleicher Richtung.
+ * Overshoot zwischen Punkten gleicher Richtung. Exportiert nur fuer die
+ * Referenzvektoren (scripts/vectors/tone_curve.ts).
  */
-function tangents(points: ReadonlyArray<ToneCurvePoint>): Float64Array {
+export function tangents(points: ReadonlyArray<ToneCurvePoint>): Float64Array {
   const n = points.length;
   const m = new Float64Array(n);
   if (n < 2) return m;
