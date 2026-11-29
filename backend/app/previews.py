@@ -16,7 +16,8 @@ Der Marketplace signiert ausschliesslich preview_key, nie Originale.
 Security-Audit 2026-11 (B-1): Pillow dekodiert nie im API-Prozess, sondern
 in einem kurzlebigen Subprozess (app/image_decode.py) mit rlimit und leerer
 Umgebung; JPEGs ausser SOF0/1/2 werden vorher abgelehnt. Runde 3: der
-Subprozess laeuft in eigener Prozessgruppe (killpg im finally) und meldet
+Subprozess laeuft in eigener Prozessgruppe (killpg im finally, Runde 4: vor
+dem Reap des Leaders, waitid WNOWAIT) und meldet
 per Statusbyte, ob die Netz-Isolation greift (einmalige Warnung sonst).
 """
 from __future__ import annotations
@@ -167,13 +168,35 @@ _STATUS_BYTES = {
 }
 
 
+_EXIT_POLL_SECONDS = 0.005
+
+
 def _kill_group(proc: subprocess.Popen) -> None:
     """SIGKILL an die ganze Prozessgruppe des Kinds (start_new_session):
-    trifft auch Enkel, die das Kind trotz RLIMIT_NPROC gestartet hat."""
+    trifft auch Enkel, die das Kind trotz RLIMIT_NPROC gestartet hat.
+
+    Runde 4: nur solange der Leader NICHT geerntet ist. Ein Zombie haelt PID
+    und PGID fest; nach dem Reap kann die PID neu vergeben sein und killpg
+    traefe eine fremde Prozessgruppe."""
+    if proc.returncode is not None:
+        return
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
         pass
+
+
+def _wait_exited_unreaped(proc: subprocess.Popen, deadline: float) -> None:
+    """Wartet bis der Leader beendet ist, ohne ihn zu ernten
+    (waitid WNOWAIT): die PID bleibt reserviert, killpg danach ist sicher.
+    Wirft subprocess.TimeoutExpired nach der Deadline."""
+    while True:
+        info = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        if info is not None and info.si_pid == proc.pid:
+            return
+        if time.monotonic() >= deadline:
+            raise subprocess.TimeoutExpired(proc.args, DECODE_TIMEOUT_SECONDS)
+        time.sleep(_EXIT_POLL_SECONDS)
 
 
 def _feed_stdin(pipe, payload: bytes) -> None:  # noqa: ANN001
@@ -267,7 +290,8 @@ def _run_decoder(
         writer.start()
         try:
             out, err = _collect(proc, deadline)
-            returncode = proc.wait(timeout=max(0.1, deadline - time.monotonic()))
+            # Nicht ernten (kein proc.wait): erst killpg im finally, dann Reap.
+            _wait_exited_unreaped(proc, deadline + 0.1)
         except subprocess.TimeoutExpired as exc:
             logger.warning("Dekodierer nach %ss abgebrochen", DECODE_TIMEOUT_SECONDS)
             raise PreviewError("Dekodierung dauerte zu lange.") from exc
@@ -275,9 +299,10 @@ def _run_decoder(
             logger.warning("Dekodierer-Ausgabe ueber dem Limit, Prozess gekillt")
             raise PreviewError("Dekodierer-Ausgabe zu gross.") from exc
     finally:
-        # Immer die ganze Gruppe killen, auch nach normalem Exit (Reste).
+        # Immer die ganze Gruppe killen, auch nach normalem Exit (Reste) --
+        # VOR dem Reap, solange der Leader-Zombie die PGID festhaelt.
         _kill_group(proc)
-        proc.wait()
+        returncode = proc.wait()
         for pipe in (proc.stdout, proc.stderr):
             if pipe is not None:
                 pipe.close()
