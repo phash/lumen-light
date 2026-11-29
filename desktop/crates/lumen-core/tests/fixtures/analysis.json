@@ -153,6 +153,8 @@
       "name": "bild_verlauf",
       "input": {
         "sidecar": "analysis-verlauf.rgba",
+        "width": 80,
+        "height": 80,
         "binCount": 64
       },
       "output": {
@@ -167,6 +169,8 @@
       "name": "bild_dunkel",
       "input": {
         "sidecar": "analysis-dunkel.rgba",
+        "width": 80,
+        "height": 80,
         "binCount": 64
       },
       "output": {
@@ -181,6 +185,8 @@
       "name": "bild_hell",
       "input": {
         "sidecar": "analysis-hell.rgba",
+        "width": 80,
+        "height": 80,
         "binCount": 64
       },
       "output": {
@@ -195,6 +201,8 @@
       "name": "bild_flau",
       "input": {
         "sidecar": "analysis-flau.rgba",
+        "width": 80,
+        "height": 80,
         "binCount": 64
       },
       "output": {
@@ -209,6 +217,8 @@
       "name": "bild_farbstich",
       "input": {
         "sidecar": "analysis-farbstich.rgba",
+        "width": 80,
+        "height": 80,
         "binCount": 64
       },
       "output": {
@@ -223,6 +233,8 @@
       "name": "bild_rauschen",
       "input": {
         "sidecar": "analysis-rauschen.rgba",
+        "width": 80,
+        "height": 80,
         "binCount": 64
       },
       "output": {
@@ -510,7 +522,9 @@
       "fn": "analyzePixels",
       "name": "bild_verlauf",
       "input": {
-        "sidecar": "analysis-verlauf.rgba"
+        "sidecar": "analysis-verlauf.rgba",
+        "width": 80,
+        "height": 80
       },
       "output": {
         "p005": 0.06666666666666667,
@@ -528,7 +542,9 @@
       "fn": "analyzePixels",
       "name": "bild_dunkel",
       "input": {
-        "sidecar": "analysis-dunkel.rgba"
+        "sidecar": "analysis-dunkel.rgba",
+        "width": 80,
+        "height": 80
       },
       "output": {
         "p005": 0.0196078431372549,
@@ -546,7 +562,9 @@
       "fn": "analyzePixels",
       "name": "bild_hell",
       "input": {
-        "sidecar": "analysis-hell.rgba"
+        "sidecar": "analysis-hell.rgba",
+        "width": 80,
+        "height": 80
       },
       "output": {
         "p005": 0.3803921568627451,
@@ -564,7 +582,9 @@
       "fn": "analyzePixels",
       "name": "bild_flau",
       "input": {
-        "sidecar": "analysis-flau.rgba"
+        "sidecar": "analysis-flau.rgba",
+        "width": 80,
+        "height": 80
       },
       "output": {
         "p005": 0.33725490196078434,
@@ -582,7 +602,9 @@
       "fn": "analyzePixels",
       "name": "bild_farbstich",
       "input": {
-        "sidecar": "analysis-farbstich.rgba"
+        "sidecar": "analysis-farbstich.rgba",
+        "width": 80,
+        "height": 80
       },
       "output": {
         "p005": 0.11764705882352941,
@@ -600,7 +622,9 @@
       "fn": "analyzePixels",
       "name": "bild_rauschen",
       "input": {
-        "sidecar": "analysis-rauschen.rgba"
+        "sidecar": "analysis-rauschen.rgba",
+        "width": 80,
+        "height": 80
       },
       "output": {
         "p005": 0.06666666666666667,

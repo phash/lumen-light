@@ -14,6 +14,9 @@ import { NEUTRAL_TONE_PARAMS, type Rgb, linearToSrgb, srgbToLinear, toneStage } 
 import { decodePng } from "../../tests/pngFixture";
 import type { Case } from "./encode";
 
+// Bewusst 80 statt ANALYSIS_SIZE (200, privat in autoAdjust.ts): sechs
+// 200x200-Beilagen waeren ~960 KB und sprengen das Fixture-Budget von 2 MB
+// (Plan, Ruling 13a). analyzePixels haengt nicht von der Bildgroesse ab.
 const SIDE = 80;
 
 function b64(bytes: Uint8Array): string {
@@ -337,7 +340,7 @@ export function cases(): Case[] {
     out.push({
       fn: "computeHistogram",
       name: `bild_${name}`,
-      input: { sidecar: sidecarName(name), binCount: HISTOGRAM_BIN_COUNT },
+      input: { sidecar: sidecarName(name), width: SIDE, height: SIDE, binCount: HISTOGRAM_BIN_COUNT },
       output: bins(computeHistogram(data)),
     });
   }
@@ -366,7 +369,7 @@ export function cases(): Case[] {
     out.push({
       fn: "analyzePixels",
       name: `bild_${name}`,
-      input: { sidecar: sidecarName(name) },
+      input: { sidecar: sidecarName(name), width: SIDE, height: SIDE },
       output: analyzePixels(data),
     });
   }

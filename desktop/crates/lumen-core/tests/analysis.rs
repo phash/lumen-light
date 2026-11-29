@@ -23,6 +23,11 @@ fn fx() -> Fixture {
     fixture!("analysis")
 }
 
+/// Kantenlaenge der Analyse-Beilagen. Bewusst 80 statt `ANALYSIS_SIZE` (200):
+/// sechs 200x200-Beilagen haetten das Fixture-Budget gesprengt (Plan, Ruling 13a).
+/// `analyze_pixels` haengt nicht von der Bildgroesse ab.
+const BEILAGE_SEITE: u64 = 80;
+
 fn sidecar(name: &str) -> Vec<u8> {
     let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
     std::fs::read(&path).unwrap_or_else(|e| panic!("Beilage {path} nicht lesbar: {e}"))
@@ -450,4 +455,24 @@ fn statistik_serde_wie_ts() {
     };
     let v = serde_json::to_value(t).unwrap();
     assert!(v.get("contrast").is_none(), "{v}");
+}
+
+#[test]
+fn beilagen_groesse_wie_angegeben() {
+    let f = fx();
+    let mut n = 0;
+    for c in f.cases.iter().filter(|c| c.input.get("sidecar").is_some()) {
+        let w = c.input["width"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("{}: width fehlt", c.name));
+        let h = c.input["height"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("{}: height fehlt", c.name));
+        assert_eq!((w, h), (BEILAGE_SEITE, BEILAGE_SEITE), "{}", c.name);
+        let data = pixels(&c.input);
+        assert_eq!(data.len() as u64, w * h * 4, "{}: Beilagenlaenge", c.name);
+        n += 1;
+    }
+    // 6 Bilder je computeHistogram und analyzePixels.
+    assert_eq!(n, 12);
 }

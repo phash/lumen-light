@@ -37,6 +37,8 @@
 11. **`suggest_preset::Genre` = the German preset names** (`Portrait`, `Landschaft`, …). The app matches against `preset.name`; this is not `PresetGenre`.
 12. **Exporter under vitest** (no tsx/vite-node in the repo): `frontend/vitest.vectors.config.ts`, `pnpm vectors` writes, `LUMEN_VECTORS_CHECK=1 pnpm vectors` compares with the committed fixtures and fails on drift. `ci.sh` runs the check mode in the frontend gate.
 13. **Fixture budget ≤ 2 MB in total.** Pixel buffers up to 64×64 go into the JSON as base64. Larger analysis inputs (200×200, 256×256) go as `.rgba` sidecars (raw RGBA8). Never regenerate synthetic images in Rust.
+    - **13a (Task 8, recorded in the Task 8 review):** the 6 analysis sidecars are **80×80**, not 200×200 (`SIDE = 80` in `scripts/vectors/analysis.ts`, 25 600 bytes each). Why: at Task 8 the fixtures already held ~1.8 MB, and 6 × 160 000 bytes would have broken the budget. `analyzePixels` does not depend on the image size (`ANALYSIS_SIZE = 200` only sets the canvas downscale in the DOM wrapper), so 80×80 exercises the same code paths, including the 6.25 % blown rows of the trim case. The sidecar cases carry `width`/`height`; `tests/analysis.rs` `beilagen_groesse_wie_angegeben` pins 80×80 and the byte length. Cost if wrong: an effect that only shows at 200×200 (none known: quantiles walk a 256-bin histogram, means are plain sums) would go untested; switching back means `SIDE = 200` plus ~800 KB more fixtures.
+    - **13b (budget for Task 9+):** the budget stays at 2 MiB and is now a test: `tests/fixture_budget.rs` `fixtures_im_budget` fails above 2 097 152 bytes. After Task 8 the fixtures hold ~1.85 MB, so about **250 KB are left for Tasks 9–14**. Task 9 cannot use raw sidecars: `analyzeStraightenAngle` needs exactly 256×256 (shorter buffers return `null`), and 8 × 262 144 bytes are 2 MiB on their own. Task 9 therefore writes its sidecars as **PNG (RGBA8, lossless)**: the TS exporter encodes them with `node:zlib` `deflateSync` + `crc32` (IHDR/IDAT/IEND, filter 0), the Rust test decodes them with `png =0.18.1`, which is already in `[workspace.dependencies]` (add it to `lumen-core` `[dev-dependencies]` only). Synthetic horizons compress to a few KB each. Tasks 10–14 are JSON-only and small. If the budget test still fails, shrink the largest JSON fixtures first (`transform.json` 382 KB, `tone_curve.json` 317 KB, `tonemap.json` 253 KB: fewer grid samples per case, same `fn` coverage) instead of raising the budget; raising it needs Manuel.
 
 ## Review Focus
 
@@ -202,7 +204,7 @@ Tolerances (`common::assert_close`): integer and string outputs exact; f64 from 
 - Produces: `HISTOGRAM_BIN_COUNT = 64`, `struct HistogramBins { r, g, b: Vec<u32>, max: u32 }`, `enum HistogramError { InvalidBinCount(usize), NotRgba { len: usize } }`, `fn compute_histogram(&[u8], bin_count: usize) -> Result<HistogramBins, HistogramError>`.
 - Produces: `ANALYSIS_SIZE = 200`, `struct HistogramStats { p005, p500, p995, mean_r, mean_g, mean_b, trimmed_mean_r, trimmed_mean_g, trimmed_mean_b }`, `fn analyze_pixels(&[u8]) -> Option<HistogramStats>` (`None` for length 0 or not a multiple of 4), `struct AutoTone { exposure, whites, blacks, contrast: Option<f64> }` with `apply_to(&mut Adjustments)`, `fn compute_auto_tone(&HistogramStats, &Adjustments) -> AutoTone`, `struct AutoWb { temperature, tint }` with `apply_to`, `fn compute_auto_wb(&HistogramStats, &Adjustments) -> AutoWb`, `fn wb_from_pixel(rgb: [u8; 3], current: &Adjustments) -> AutoWb` (pipette: adds to the current value and clamps, like Editor.tsx).
 
-- [ ] **Step 1: Vectors**: histograms of 4 synthetic 64×64 images (base64); `analyzePixels` + `computeAutoTone` + `computeAutoWb` on 6 images of 200×200 (sidecars: dark, bright, low contrast, colour cast, gradient from `tests-fixtures/test-samples/gradient.png` decoded in TS, noise); the pipette formula as a TS copy of the Editor.tsx lines, documented in the vector file as an oracle copy (no module exists), × 8 pixels; the 8 Auto-Ton acceptance cases from `tonemap.test.ts` as stats → adjustments.
+- [ ] **Step 1: Vectors**: histograms of 4 synthetic 64×64 images (base64); `analyzePixels` + `computeAutoTone` + `computeAutoWb` on 6 images of 80×80 (ruling 13a; sidecars: dark, bright, low contrast, colour cast, gradient from `tests-fixtures/test-samples/gradient.png` decoded in TS, noise); the pipette formula as a TS copy of the Editor.tsx lines, documented in the vector file as an oracle copy (no module exists), × 8 pixels; the 8 Auto-Ton acceptance cases from `tonemap.test.ts` as stats → adjustments.
 - [ ] **Step 2: Failing tests** `histogramm_wie_ts`, `statistik_wie_ts`, `auto_ton_wie_ts`, `auto_wb_wie_ts`, `pipette_wie_ts`, `leere_und_schiefe_puffer` (length 0, 5, 1×1: `analyze_pixels` → `None` or stats like TS for 1×1; `compute_histogram(&[1,2,3], 64)` → `Err(NotRgba{len:3})`; `bin_count` 0 and 257 → `Err(InvalidBinCount)`; no panic).
 - [ ] **Step 3: Run `cargo test -p lumen-core --test analysis`.** Expected: FAIL.
 - [ ] **Step 4: Implement** (division order like TS: `sum / n / 255`).
@@ -213,12 +215,12 @@ Tolerances (`common::assert_close`): integer and string outputs exact; f64 from 
 
 **Inventory:** `autoStraighten.ts` and analysis risks 50–54.
 
-**Files:** Create `src/auto_straighten.rs`, `scripts/vectors/straighten.ts`, `tests/straighten.rs`, sidecars `tests/fixtures/straighten-*.rgba`.
+**Files:** Create `src/auto_straighten.rs`, `scripts/vectors/straighten.ts`, `tests/straighten.rs`, sidecars `tests/fixtures/straighten-*.png` (ruling 13b). Modify `crates/lumen-core/Cargo.toml` (`png.workspace = true` under `[dev-dependencies]`).
 
 **Interfaces:**
 - Produces: `ANALYSIS_SIZE = 256`, `MAX_TILT_DEG = 10.0`, `BIN_DEG = 0.5`, `BIN_COUNT = 40`, `MIN_APPLY_CONFIDENCE = 0.15`, `struct StraightenResult { angle_rad, confidence, edge_pixels: u32 }`, `fn analyze_straighten_angle(&[u8]) -> Option<StraightenResult>`.
 
-- [ ] **Step 1: Vectors**: 8 synthetic 256×256 images (horizon at −8°, −2°, 0°, +0.25°, +3°, +9.9°, no edges, two competing horizons with equal weight).
+- [ ] **Step 1: Vectors**: 8 synthetic 256×256 images as PNG sidecars `straighten-*.png` (ruling 13b; horizon at −8°, −2°, 0°, +0.25°, +3°, +9.9°, no edges, two competing horizons with equal weight).
 - [ ] **Step 2: Failing tests** `winkel_wie_ts` (angle 1e-9, `edge_pixels` and peak bin exact; if `atan2` moves a sample across a bin edge, assert the same peak bin and `edge_pixels` within ±2, and log it), `gleichstand_niedrigster_bin`, `ohne_kanten_none`.
 - [ ] **Step 3: Run `cargo test -p lumen-core --test straighten`.** Expected: FAIL.
 - [ ] **Step 4: Implement** (luminance and bins `f32`, sums `f64`, loop y outer x inner, explicit loop for the peak: the lowest index wins).
@@ -319,5 +321,5 @@ Tolerances (`common::assert_close`): integer and string outputs exact; f64 from 
 
 - [ ] **Step 1: Update the docs** as listed under Files.
 - [ ] **Step 2: Run the full CI on testbox:** rsync, then `ssh testbox "tb-run 'lumen:ci (cachytop)' -- bash -lc 'cd ~/work/lumen && ./ci.sh'"`. Expected: desktop, frontend (incl. `LUMEN_VECTORS_CHECK=1 pnpm vectors`) and backend green, `bans ok, licenses ok`.
-- [ ] **Step 3: Check the fixture budget:** `du -sh desktop/crates/lumen-core/tests/fixtures`. Expected: ≤ 2 MB.
+- [ ] **Step 3: Check the fixture budget:** `du -sh desktop/crates/lumen-core/tests/fixtures` and `cargo test -p lumen-core --test fixture_budget`. Expected: ≤ 2 MiB (ruling 13b).
 - [ ] **Step 4: Commit** `docs(core): N1 lumen-core abgeschlossen`
