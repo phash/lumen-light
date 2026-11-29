@@ -8,7 +8,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
-from sqlalchemy import func, select, update
+from sqlalchemy import and_, case, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -71,14 +71,53 @@ async def may_publish(db: AsyncSession, user: User) -> bool:
     return not await has_auto_hidden_preset(db, user.id)
 
 
+def is_auto_hidden(preset: Preset) -> bool:
+    """Preset ist wegen Meldungen versteckt (Moderation steht aus)."""
+    return (
+        preset.visibility != "public"
+        and preset.report_count >= REPORT_AUTOHIDE_THRESHOLD
+    )
+
+
+async def pin_publish_block(db: AsyncSession, user_id: UUID) -> None:
+    """Vor dem Loeschen eines auto-versteckten Presets: dessen Meldungen
+    kann kein Admin mehr verwerfen, also wird die laufende Sperre zur
+    Untergrenze (publish_block_floor), die clear-reports anderer Presets
+    nicht unterschreitet."""
+    await db.execute(
+        update(User)
+        .where(User.id == user_id, User.publish_blocked_until.is_not(None))
+        .values(
+            publish_block_floor=func.greatest(
+                func.coalesce(User.publish_block_floor, User.publish_blocked_until),
+                User.publish_blocked_until,
+            )
+        )
+        .execution_options(synchronize_session=False)
+    )
+
+
 async def release_publish_block(db: AsyncSession, user_id: UUID) -> None:
     """Sperre aufheben (Admin hat Meldungen verworfen) — aber nur, wenn
-    kein weiteres eigenes Preset mehr auto-versteckt ist."""
+    kein weiteres eigenes Preset mehr auto-versteckt ist, und nie unter die
+    Untergrenze aus geloeschten auto-versteckten Presets (noch in der
+    Zukunft -> Sperre laeuft bis dahin weiter)."""
     if await has_auto_hidden_preset(db, user_id):
         return
+    now = datetime.now(timezone.utc)
+    floor_active = and_(
+        User.publish_block_floor.is_not(None), User.publish_block_floor > now
+    )
     await db.execute(
         update(User)
         .where(User.id == user_id)
-        .values(publish_blocked_until=None)
+        .values(
+            publish_blocked_until=case(
+                (floor_active, User.publish_block_floor), else_=None
+            ),
+            publish_block_floor=case(
+                (floor_active, User.publish_block_floor), else_=None
+            ),
+        )
         .execution_options(synchronize_session=False)
     )

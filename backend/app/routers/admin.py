@@ -25,7 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import current_admin
 from app.database import get_db
-from app.moderation import release_publish_block
+from app.moderation import is_auto_hidden, release_publish_block
 from app.models import Feedback, Image, Preset, PresetReport, User
 from app.previews import clear_preview, delete_preview_object
 from app.storage import StorageService, get_storage
@@ -381,9 +381,11 @@ async def clear_preset_reports(
     """Meldungen eines (faelschlich) gemeldeten Presets verwerfen und
     report_count auf 0 setzen. Das Preset bleibt privat; der Creator kann
     es danach selbst wieder veroeffentlichen (die Republish-Sperre in
-    PUT /presets greift nur ab REPORT_AUTOHIDE_THRESHOLD Meldungen). Die
-    Publish-Sperre des Creators wird aufgehoben, sofern kein weiteres
-    seiner Presets auto-versteckt ist. Eine Rest-Vorschau eines privaten
+    PUT /presets greift nur ab REPORT_AUTOHIDE_THRESHOLD Meldungen). War
+    das Preset auto-versteckt, wird die Publish-Sperre des Creators
+    aufgehoben, sofern kein weiteres seiner Presets auto-versteckt ist —
+    hoechstens bis zur Untergrenze aus geloeschten auto-versteckten Presets
+    (publish_block_floor). Eine Rest-Vorschau eines privaten
     Presets (Altbestand) wird entfernt."""
     preset = (
         await db.execute(
@@ -392,12 +394,17 @@ async def clear_preset_reports(
     ).scalar_one_or_none()
     if preset is None:
         raise HTTPException(status_code=404, detail="Preset nicht gefunden.")
+    # Nur ein Freispruch fuer GENAU das Preset, das die Sperre ausgeloest
+    # hat, hebt sie auf — eine verworfene Einzelmeldung auf einem anderen
+    # (oeffentlichen) Preset nicht.
+    was_auto_hidden = is_auto_hidden(preset)
     await db.execute(delete(PresetReport).where(PresetReport.preset_id == preset.id))
     preset.report_count = 0
     # Nicht-oeffentlich -> Rest-Vorschau leeren (Objekt nach Commit weg).
     stale_preview = clear_preview(preset) if preset.visibility != "public" else None
     await db.flush()
-    await release_publish_block(db, preset.user_id)
+    if was_auto_hidden:
+        await release_publish_block(db, preset.user_id)
     await db.commit()
     await delete_preview_object(storage, stale_preview)
     await db.refresh(preset)

@@ -557,6 +557,11 @@ async def _load_owned_image(db: AsyncSession, user: User, image_id: UUID) -> Ima
     return image
 
 
+# Hoechste erwartete Revision: image_edits.revision ist int4 und der PUT
+# schreibt expected + 1 — groessere Werte waeren sonst ein asyncpg-500.
+MAX_EXPECTED_REVISION = 2**31 - 2
+
+
 def _etag(revision: int) -> str:
     return f'"{revision}"'
 
@@ -579,7 +584,13 @@ def _expected_revision(revision: int | None, if_match: str | None) -> int:
     if tag.startswith("W/"):
         tag = tag[2:]
     tag = tag.strip('"')
-    if not tag.isdigit() or len(tag) > 12:
+    # isascii: str.isdigit() akzeptiert auch z.B. "²" (latin-1 im Header),
+    # das int() dann mit ValueError ablehnt.
+    if (
+        not (tag.isascii() and tag.isdigit())
+        or len(tag) > 10
+        or int(tag) > MAX_EXPECTED_REVISION
+    ):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="If-Match muss eine Revision sein, z.B. \"3\".",
@@ -620,7 +631,7 @@ async def put_image_edit(
     response: Response,
     image_id: UUID,
     payload: ImageEditState,
-    revision: int | None = Query(default=None, ge=0, le=2**31 - 1),
+    revision: int | None = Query(default=None, ge=0, le=MAX_EXPECTED_REVISION),
     if_match: str | None = Header(default=None),
     user: User = Depends(current_user),
     db: AsyncSession = Depends(get_db),

@@ -92,3 +92,49 @@ async def test_email_change_in_token_is_reflected(client, make_keycloak_user, ke
     r2 = await client.get("/api/v1/auth/me", headers=new_headers)
     assert r2.status_code == 200
     assert r2.json()["email"] == new_email
+
+
+async def test_wiederverwendete_email_eines_alten_users_gibt_kein_500(
+    client, make_keycloak_user, db_session
+):
+    """users.email ist nur ein Anzeige-Spiegel (Identitaet = keycloak_sub):
+    eine Lumen-Row mit derselben Email, aber anderem sub (z.B. KC-Account in
+    der Admin-Konsole geloescht und neu registriert) darf den JIT-Anlauf des
+    neuen Accounts nicht dauerhaft mit 500 blockieren."""
+    from app.models import User
+
+    email = f"reuse-{secrets.token_hex(4)}@example.com"
+    db_session.add(User(keycloak_sub=f"stale-{secrets.token_hex(8)}", email=email))
+    await db_session.commit()
+
+    info = make_keycloak_user(email)
+    r = await client.get("/api/v1/auth/me", headers=info["headers"])
+    assert r.status_code == 200, r.text
+    assert r.json()["email"] == email
+
+
+async def test_email_spiegel_auf_noch_belegte_adresse_gibt_kein_500(db_session):
+    """User A wechselt in KC auf eine Adresse, die im Lumen-Spiegel noch bei
+    User B steht (B war seit seinem Wechsel nicht online): der Spiegel von A
+    folgt, B bleibt unveraendert."""
+    from app.auth import _get_or_create_user
+    from app.models import User
+
+    a = User(
+        keycloak_sub=f"a-{secrets.token_hex(8)}",
+        email=f"a-{secrets.token_hex(4)}@example.com",
+    )
+    b_email = f"b-{secrets.token_hex(4)}@example.com"
+    b = User(keycloak_sub=f"b-{secrets.token_hex(8)}", email=b_email)
+    db_session.add_all([a, b])
+    await db_session.commit()
+    a_id, a_sub, b_id = a.id, a.keycloak_sub, b.id
+
+    user = await _get_or_create_user(db_session, sub=a_sub, email=b_email)
+    assert user.id == a_id
+    assert user.email == b_email
+    db_session.expire_all()
+    b_row = (
+        await db_session.execute(select(User).where(User.id == b_id))
+    ).scalar_one()
+    assert b_row.email == b_email
