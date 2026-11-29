@@ -319,3 +319,38 @@ describe("Editor Grafikkontext", () => {
     expect(screen.getByTestId("editor-error")).toHaveTextContent("Anderer Fehler");
   });
 });
+
+// Review 2026-11 (fe-editor-3): ein fehlgeschlagener Load darf das alte Bild
+// nicht unter neuem Namen bearbeitbar/exportierbar lassen.
+describe("Editor fehlgeschlagener Load", () => {
+  it("kaputte Datei nach geladenem Bild: Fehler, keine Toolbar, kein Export", async () => {
+    renderEditor();
+    await openLocalImage();
+    canvasState.loadFile = () => Promise.reject(new Error("Datei kaputt"));
+    await act(async () => {
+      dropFile("kaputt.jpg");
+      await Promise.resolve();
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("editor-error")).toHaveTextContent("Datei kaputt"),
+    );
+    expect(screen.queryByTestId("editor-bypass")).toBeNull();
+    expect(screen.queryByTestId("editor-export")).toBeNull();
+    // Altes Bild ist nicht mehr sichtbar.
+    expect(screen.getByTestId("editor-canvas").parentElement?.className).toContain("invisible");
+  });
+});
+
+// Review 2026-11 (fe-editor-4): "Original" ist die Breite nach dem Zuschnitt.
+describe("Editor Export-Breite", () => {
+  it("Original-Breite im Export-Dialog beruecksichtigt den Zuschnitt", async () => {
+    canvasState.loadFile = () => Promise.resolve({ width: 4000, height: 2000 });
+    renderEditor();
+    await openLocalImage();
+    act(() => {
+      useEditorStore.getState().setCropRect({ x0: 0, y0: 0, x1: 0.5, y1: 1 });
+    });
+    fireEvent.click(screen.getByTestId("editor-export"));
+    expect(screen.getByTestId("export-width")).toHaveTextContent("Original (2000px)");
+  });
+});

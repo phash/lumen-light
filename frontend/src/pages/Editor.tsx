@@ -40,7 +40,7 @@ import { FILE_PICKER_ACCEPT, decodeRaw, isRawFile, rgbToImageBitmap } from "../e
 import { chooseRawBitDepth } from "../editor/rawPixels";
 import { type Genre, suggestGenre } from "../editor/suggestPreset";
 import { selectedMask, useEditorStore } from "../editor/store";
-import { type AspectRatio, defaultCropRect } from "../editor/transform";
+import { type AspectRatio, cropOutputSize, defaultCropRect } from "../editor/transform";
 import { useKeyboardShortcuts } from "../editor/useKeyboardShortcuts";
 import { useThumbnailUploader } from "../editor/useThumbnailUploader";
 import { TITLE_SUFFIX, usePageMeta } from "../hooks/usePageMeta";
@@ -84,15 +84,49 @@ interface AutosaveView {
   readonly reason: string | null;
 }
 
-/** 4xx ausser 408/429 ist permanent: ein Retry wuerde nur dasselbe liefern. */
+/** 4xx ausser 401/408/429 ist permanent: ein Retry wuerde nur dasselbe
+ *  liefern. 401 (abgelaufene Sitzung) ist transient: der Client erneuert das
+ *  Token still, sonst klappt der Retry nach einer Neuanmeldung in einem
+ *  anderen Tab — der Stand darf dabei nicht verworfen werden. */
 export function isPermanentSaveError(err: unknown): boolean {
   return (
     err instanceof ApiError &&
     err.status >= 400 &&
     err.status < 500 &&
+    err.status !== 401 &&
     err.status !== 408 &&
     err.status !== 429
   );
+}
+
+/** Stabile Vergleichsform eines Edit-Stands (Basis-Vergleich im Autosave). */
+function editKey(state: ImageEditState): string {
+  return JSON.stringify(state);
+}
+
+type EditFields = Pick<
+  ReturnType<typeof useEditorStore.getState>,
+  | "adjustments"
+  | "masks"
+  | "cropRect"
+  | "straightenAngle"
+  | "lensCorrection"
+  | "lensProfileId"
+  | "manualLensOverride"
+>;
+
+/** Store-Felder -> Wireformat. Einzige Stelle, damit der Basis-Vergleich
+ *  im Autosave (JSON) fuer Render-Stand und Store-Stand gleich ausfaellt. */
+function toEditState(f: EditFields): ImageEditState {
+  return {
+    adjustments: f.adjustments,
+    masks: masksToWire(f.masks),
+    crop: f.cropRect,
+    straightenAngle: f.straightenAngle,
+    lensCorrection: f.lensCorrection,
+    lensProfileId: f.lensProfileId,
+    manualLensOverride: f.manualLensOverride,
+  };
 }
 
 /** Gespeicherten Stand (Wireformat) in den Editor-Store uebernehmen. */
@@ -119,8 +153,13 @@ function applyStoredEdit(edit: ImageEditState): void {
  *   dabei "error" (keine wiederholte Screenreader-Ansage).
  * - Permanente 4xx (ausser 408/429) -> "failed" mit Grund, kein Retry.
  * - 409 (Revision veraltet) -> "conflict", ausstehender Stand verworfen,
- *   onConflict laedt den neueren Stand. Der Hinweis bleibt auch ueber den
- *   ersten Save danach stehen (das ist der neu geladene Stand selbst).
+ *   onConflict laedt den neueren Stand. Der Hinweis bleibt bis zum naechsten
+ *   erfolgreichen Save einer echten Aenderung stehen.
+ * - Basis: `markBaseline(id, state)` meldet den Stand, der auf dem Server
+ *   liegt (gerade geladen). Ein Stand gleich der Basis wird nicht gesendet
+ *   (kein Echo-PUT beim Oeffnen, der die Revision hochzaehlt und andere
+ *   Geraete in einen falschen 409 schickt). Jeder erfolgreiche Save wird
+ *   zur neuen Basis.
  * - visibilitychange=hidden verwirft den Stand erst nach Erfolg;
  *   pagehide/Unmount/Bildwechsel senden ein letztes Mal und verwerfen.
  *
@@ -136,7 +175,12 @@ export function useEditAutosave(
   onSaved?: (id: string) => void,
   /** 409: Stand wurde anderswo geaendert -> neueren Stand laden. */
   onConflict?: (id: string) => void,
-): { status: AutosaveStatus; reason: string | null; flush: () => void } {
+): {
+  status: AutosaveStatus;
+  reason: string | null;
+  flush: () => void;
+  markBaseline: (id: string, state: ImageEditState) => void;
+} {
   const [view, setView] = useState<AutosaveView>({ id: null, status: "idle", reason: null });
   const apiRef = useRef(api);
   const onSavedRef = useRef(onSaved);
@@ -146,9 +190,8 @@ export function useEditAutosave(
     onSavedRef.current = onSaved;
     onConflictRef.current = onConflict;
   });
-  // Bild, dessen naechster erfolgreicher Save den Konflikt-Hinweis noch
-  // stehen laesst (Echo des neu geladenen Stands).
-  const conflictEchoRef = useRef<string | null>(null);
+  // Stand, der auf dem Server liegt (geladen oder zuletzt gespeichert).
+  const baselineRef = useRef<{ id: string; key: string } | null>(null);
   const pendingRef = useRef<PendingSave | null>(null);
   const inFlightRef = useRef<PendingSave | null>(null);
   const timerRef = useRef<number | null>(null);
@@ -195,15 +238,11 @@ export function useEditAutosave(
           inFlightRef.current = null;
           attemptRef.current = 0;
           if (pendingRef.current === entry) pendingRef.current = null;
+          baselineRef.current = { id: entry.id, key: editKey(entry.state) };
           if (!mountedRef.current) return;
           onSavedRef.current?.(entry.id);
-          if (conflictEchoRef.current === entry.id) {
-            // Erster Save nach dem Konflikt: Hinweis bleibt sichtbar.
-            conflictEchoRef.current = null;
-          } else {
-            const done = pendingRef.current === null;
-            setView({ id: entry.id, status: done ? "saved" : "saving", reason: null });
-          }
+          const done = pendingRef.current === null;
+          setView({ id: entry.id, status: done ? "saved" : "saving", reason: null });
           sendNext();
         })
         .catch((err: unknown) => {
@@ -214,7 +253,6 @@ export function useEditAutosave(
             // basiert auf dem alten — verwerfen, neueren Stand laden lassen.
             if (pendingRef.current?.id === entry.id) pendingRef.current = null;
             clearTimer();
-            conflictEchoRef.current = entry.id;
             setView({ id: entry.id, status: "conflict", reason: AUTOSAVE_CONFLICT_MESSAGE });
             onConflictRef.current?.(entry.id);
             return;
@@ -289,8 +327,24 @@ export function useEditAutosave(
     send(entry, true);
   }, [clearTimer, send]);
 
+  const markBaseline = useCallback((id: string, base: ImageEditState) => {
+    baselineRef.current = { id, key: editKey(base) };
+  }, []);
+
   useEffect(() => {
     if (!imageId || !state) {
+      pendingRef.current = null;
+      clearTimer();
+      return;
+    }
+    const base = baselineRef.current;
+    if (
+      base?.id === imageId &&
+      base.key === editKey(state) &&
+      inFlightRef.current === null
+    ) {
+      // Stand liegt schon so auf dem Server (z. B. gerade geladen oder
+      // Aenderung zurueckgenommen) -> nichts senden, ausstehenden verwerfen.
       pendingRef.current = null;
       clearTimer();
       return;
@@ -326,6 +380,7 @@ export function useEditAutosave(
     status: current ? view.status : "idle",
     reason: current ? view.reason : null,
     flush,
+    markBaseline,
   };
 }
 
@@ -559,15 +614,15 @@ export default function Editor() {
   const editState = useMemo<ImageEditState | null>(
     () =>
       hasImage
-        ? {
+        ? toEditState({
             adjustments,
-            masks: masksToWire(masks),
-            crop: cropRect,
+            masks,
+            cropRect,
             straightenAngle,
             lensCorrection,
             lensProfileId,
             manualLensOverride,
-          }
+          })
         : null,
     [
       hasImage,
@@ -589,6 +644,15 @@ export default function Editor() {
   );
   const flushThumbnail = thumbnails.flushCurrent;
   const markThumbnailDirty = thumbnails.markDirty;
+  // Basis-Meldung an den Autosave (Hook steht erst weiter unten).
+  const markBaselineRef = useRef<(id: string, state: ImageEditState) => void>(
+    () => undefined,
+  );
+  /** Gespeicherten Stand anwenden und als Server-Basis melden (kein Echo-PUT). */
+  const applyServerEdit = useCallback((id: string, edit: ImageEditState | null) => {
+    if (edit) applyStoredEdit(edit);
+    markBaselineRef.current(id, toEditState(useEditorStore.getState()));
+  }, []);
   // Security-Audit 2026-11: 409 beim Autosave -> neueren Server-Stand laden
   // (anderer Tab/Geraet oder Batch-Apply). Nur fuer das noch offene Bild.
   const reloadEditAfterConflict = useCallback(
@@ -598,12 +662,12 @@ export default function Editor() {
         .getImageEdit(id)
         .then((edit) => {
           if (gen !== loadGenRef.current || !edit) return;
-          applyStoredEdit(edit);
+          applyServerEdit(id, edit);
         })
         // Fehlschlag: Revision bleibt alt, der naechste Save meldet erneut 409.
         .catch(() => undefined);
     },
-    [api],
+    [api, applyServerEdit],
   );
   const autosave = useEditAutosave(
     api,
@@ -613,6 +677,10 @@ export default function Editor() {
     reloadEditAfterConflict,
   );
   const flushAutosave = autosave.flush;
+  const markBaseline = autosave.markBaseline;
+  useLayoutEffect(() => {
+    markBaselineRef.current = markBaseline;
+  }, [markBaseline]);
 
   /** Startet einen neuen Ladevorgang: neue Generation, ausstehenden
    *  Autosave des alten Bildes sichern, Autosave-Ziel loesen, Store und
@@ -638,6 +706,10 @@ export default function Editor() {
       setSuggestedGenre(null);
       setSuggestionDismissed(false);
       setCompareSnapshot(null);
+      // Bis der neue Load klappt, gibt es kein bearbeitbares Bild: ein
+      // fehlgeschlagener Load darf das alte Bild nicht unter neuem Namen
+      // bearbeit-/exportierbar lassen (loadIntoCanvas setzt es wieder).
+      setHasImage(false);
       // E1: ein abgeloester Bibliotheks-Load setzt das Flag nicht mehr zurueck.
       setLibraryLoading(false);
       return gen;
@@ -1256,9 +1328,11 @@ export default function Editor() {
         if (!loaded || !isCurrent()) return;
         // Gespeicherten Stand wiederherstellen (Multi-Device-Resume); 404 -> null.
         // null = frischer Start: Store ist seit beginLoad bereits zurueckgesetzt.
+        // Der geladene (bzw. frische) Stand ist die Basis: Oeffnen allein
+        // speichert nichts.
         const edit = await api.getImageEdit(id);
         if (!isCurrent()) return;
-        if (edit) applyStoredEdit(edit);
+        applyServerEdit(id, edit);
         setStoredImageId(id);
         // Beim Verlassen in jedem Fall ein Vorschaubild hochladen — auch
         // ohne Aenderung (RAW-/TIFF-Bestand hat sonst keins).
@@ -1272,7 +1346,7 @@ export default function Editor() {
         if (isCurrent()) setLibraryLoading(false);
       }
     },
-    [api, beginLoad, loadIntoCanvas, markThumbnailDirty],
+    [api, applyServerEdit, beginLoad, loadIntoCanvas, markThumbnailDirty],
   );
 
   // Ref-Guard laedt jedes Bild nur einmal. Ohne ?image wird der Guard
@@ -1483,7 +1557,12 @@ export default function Editor() {
 
         {exportOpen && (
           <ExportDialog
-            canvasWidth={imageDims?.width ?? canvasElement?.width ?? 0}
+            canvasWidth={
+              // Native Ausgabe = Quelle × Zuschnitt (wie exportFullResCanvas).
+              imageDims
+                ? cropOutputSize(imageDims.width, imageDims.height, cropRect).width
+                : (canvasElement?.width ?? 0)
+            }
             format={exportFormat}
             onFormatChange={setExportFormat}
             quality={exportQuality}

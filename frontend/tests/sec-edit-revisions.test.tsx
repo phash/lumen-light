@@ -355,7 +355,7 @@ describe("useEditAutosave Konflikt", () => {
     expect(putImageEdit).toHaveBeenCalledTimes(1);
   });
 
-  it("Konflikt-Hinweis bleibt beim Speichern des neu geladenen Stands stehen", async () => {
+  it("Konflikt-Hinweis bleibt stehen, der neu geladene Stand wird nicht zurueckgeschickt", async () => {
     const putImageEdit = vi
       .fn<(id: string, s: ImageEditState) => Promise<void>>()
       .mockRejectedValueOnce(new ApiError(409, "geändert"))
@@ -369,19 +369,60 @@ describe("useEditAutosave Konflikt", () => {
       await vi.advanceTimersByTimeAsync(1200);
     });
     expect(result.current.status).toBe("conflict");
-    // Editor wendet den Server-Stand an -> neuer Autosave mit diesem Stand.
+    // Editor wendet den Server-Stand an und markiert ihn als Basis -> kein Echo-PUT.
+    act(() => {
+      result.current.markBaseline("img-1", editState(0.9));
+    });
     rerender({ st: editState(0.9) });
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(1200);
+      await vi.advanceTimersByTimeAsync(5000);
     });
-    expect(putImageEdit).toHaveBeenCalledTimes(2);
+    expect(putImageEdit).toHaveBeenCalledTimes(1);
     expect(result.current.status).toBe("conflict");
     // Naechste echte Aenderung -> normaler Status.
     rerender({ st: editState(1.0) });
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1200);
     });
+    expect(putImageEdit).toHaveBeenCalledTimes(2);
     expect(result.current.status).toBe("saved");
+  });
+
+  it("Stand gleich der Basis wird nicht gespeichert, Rueckkehr zur Basis verwirft den Save", async () => {
+    const putImageEdit = vi
+      .fn<(id: string, s: ImageEditState) => Promise<void>>()
+      .mockResolvedValue(undefined);
+    const { result, rerender } = renderHook(
+      ({ id, st }: { id: string | null; st: ImageEditState }) =>
+        useEditAutosave({ putImageEdit }, id, st),
+      { initialProps: { id: null as string | null, st: editState(0.2) } },
+    );
+    act(() => {
+      result.current.markBaseline("img-1", editState(0.2));
+    });
+    rerender({ id: "img-1", st: editState(0.2) });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(putImageEdit).not.toHaveBeenCalled();
+    // Aenderung und vor dem Debounce zurueck -> nichts senden.
+    rerender({ id: "img-1", st: editState(0.4) });
+    rerender({ id: "img-1", st: editState(0.2) });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(putImageEdit).not.toHaveBeenCalled();
+    // Echte Aenderung -> genau ein PUT, danach ist sie die Basis.
+    rerender({ id: "img-1", st: editState(0.5) });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1200);
+    });
+    expect(putImageEdit).toHaveBeenCalledTimes(1);
+    rerender({ id: "img-1", st: editState(0.5) });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(putImageEdit).toHaveBeenCalledTimes(1);
   });
 
   it("Indikator zeigt den Konflikt-Hinweis auf Deutsch", () => {

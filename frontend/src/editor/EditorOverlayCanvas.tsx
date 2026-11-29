@@ -119,7 +119,12 @@ export default function EditorOverlayCanvas({
   };
 
   return (
-    <div className="relative max-w-full max-h-full" style={wrapperStyle}>
+    // Ohne geladenes Bild (auch nach fehlgeschlagenem Load) bleibt das
+    // Canvas gemountet, zeigt aber kein altes Bild mehr.
+    <div
+      className={`relative max-w-full max-h-full${hasImage ? "" : " invisible"}`}
+      style={wrapperStyle}
+    >
       <Canvas
         ref={canvasHandleRef}
         onTick={onTick}
