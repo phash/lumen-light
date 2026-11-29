@@ -13,6 +13,7 @@ pub mod auto_straighten;
 pub mod edit_state;
 pub mod genre_label;
 pub mod histogram;
+pub mod history;
 pub mod lens;
 pub mod lens_profile;
 pub mod mask;
