@@ -518,6 +518,10 @@ export function createApiClient(options: ApiClientOptions): ApiClient {
   const editRevisions = new Map<string, number>();
   // Ende der Kette pro Bild: liefert die Revision fuer den naechsten PUT.
   const editChains = new Map<string, Promise<number>>();
+  // Lade-Generation pro Bild: jedes Laden zaehlt hoch. Ein PUT, der vor dem
+  // Laden eingereiht wurde, darf die bestaetigte Revision danach nicht mehr
+  // anheben (sein Stand ist nicht der geladene).
+  const editLoadGen = new Map<string, number>();
 
   /** Ein PUT mit fester Revision. Liefert die neue Revision (alter Server
    *  ohne Body: die gesendete). */
@@ -526,6 +530,7 @@ export function createApiClient(options: ApiClientOptions): ApiClient {
     state: ImageEditState,
     revision: number,
     keepalive: boolean,
+    loadGen: number,
   ): Promise<number> {
     // undefined: alter Server (204 ohne Body) — dann bleibt die Revision.
     const saved = await request<{ revision: number } | undefined>(
@@ -537,8 +542,12 @@ export function createApiClient(options: ApiClientOptions): ApiClient {
       },
     );
     if (!saved) return revision;
-    // Antworten koennen sich ueberholen: nie auf eine aeltere zurueck.
-    if (saved.revision > (editRevisions.get(id) ?? 0)) {
+    // Antworten koennen sich ueberholen: nie auf eine aeltere zurueck. Nach
+    // einem Laden zaehlt nur noch die geladene Revision.
+    if (
+      loadGen === (editLoadGen.get(id) ?? 0) &&
+      saved.revision > (editRevisions.get(id) ?? 0)
+    ) {
       editRevisions.set(id, saved.revision);
     }
     return saved.revision;
@@ -552,14 +561,18 @@ export function createApiClient(options: ApiClientOptions): ApiClient {
     });
   }
 
-  /** Nach einem Laden: PUTs, die danach kommen, bauen auf dem geladenen
-   *  Stand auf. Schon eingereihte PUTs behalten ihre Basis (sie enthalten
-   *  den alten Stand), spaetere warten auf sie und nehmen dann die hoehere
-   *  aus geladener und zuletzt erfolgreicher Revision. */
+  /** Nach einem Laden: PUTs, die danach kommen, bauen GENAU auf dem
+   *  geladenen Stand auf. Schon eingereihte PUTs behalten ihre Basis (sie
+   *  enthalten den alten Stand), spaetere warten auf sie und senden dann die
+   *  geladene Revision. Landet ein eingereihter PUT erst nach dem Laden, ist
+   *  sein Stand nicht im Editor: der naechste Save bekommt 409, statt ihn
+   *  still zu ueberschreiben. War er schon vor dem Laden fertig, enthaelt
+   *  die geladene Revision ihn ohnehin. */
   function rebaseEditRevision(id: string, loaded: number): void {
+    editLoadGen.set(id, (editLoadGen.get(id) ?? 0) + 1);
     editRevisions.set(id, loaded);
     const prev = editChains.get(id);
-    if (prev) setEditChain(id, prev.then((rev) => Math.max(rev, loaded)));
+    if (prev) setEditChain(id, prev.then(() => loaded));
   }
 
   function putImageEditChained(
@@ -570,6 +583,7 @@ export function createApiClient(options: ApiClientOptions): ApiClient {
     const keepalive = opts?.keepalive ?? false;
     const prev = editChains.get(id);
     const confirmed = editRevisions.get(id) ?? 0;
+    const loadGen = editLoadGen.get(id) ?? 0;
     // Ausgang eines PUT fuer die Kette: neue Revision oder null (gescheitert).
     const outcome = (put: Promise<number>) =>
       put.then(
@@ -581,7 +595,7 @@ export function createApiClient(options: ApiClientOptions): ApiClient {
       // mit der zuletzt BESTAETIGTEN Revision senden; hat ein laufender Save
       // inzwischen geklappt, kommt 409 und der Server behaelt den neueren
       // Stand — der naechste Load zeigt ihn (Konflikt statt Raten).
-      const put = sendImageEdit(id, state, confirmed, keepalive);
+      const put = sendImageEdit(id, state, confirmed, keepalive, loadGen);
       // Lebt die Seite doch weiter (bfcache), warten spaetere PUTs auf beide.
       setEditChain(
         id,
@@ -597,8 +611,8 @@ export function createApiClient(options: ApiClientOptions): ApiClient {
     // der Requests der Aufrufreihenfolge entspricht.
     const base = prev ?? Promise.resolve(confirmed);
     const put = prev
-      ? prev.then((revision) => sendImageEdit(id, state, revision, keepalive))
-      : sendImageEdit(id, state, confirmed, keepalive);
+      ? prev.then((revision) => sendImageEdit(id, state, revision, keepalive, loadGen))
+      : sendImageEdit(id, state, confirmed, keepalive, loadGen);
     setEditChain(
       id,
       Promise.all([base, outcome(put)]).then(([baseRev, own]) => own ?? baseRev),
