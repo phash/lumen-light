@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use lumen_core::adjustments::Adjustments;
 use lumen_gpu::Gpu;
+use lumen_raw::Rgb16Image;
 use serde_json::Value;
 
 /// Toleranz laut Spike-Vorgabe: max. Kanalabweichung in 8-bit-Stufen.
@@ -124,6 +125,28 @@ pub fn source_size(dir: &Path) -> (u32, u32) {
         meta["width"].as_u64().unwrap() as u32,
         meta["height"].as_u64().unwrap() as u32,
     )
+}
+
+/// `<fixture>/source.rgb16` (u16 little endian, RGB) als `Rgb16Image`.
+pub fn read_source(dir: &Path) -> Rgb16Image {
+    let (width, height) = source_size(dir);
+    let bytes = fs::read(dir.join("source.rgb16")).unwrap();
+    assert_eq!(
+        bytes.len(),
+        width as usize * height as usize * 6,
+        "source.rgb16 Groesse"
+    );
+    let data = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| u16::from_le_bytes(*b))
+        .collect();
+    Rgb16Image {
+        width,
+        height,
+        data,
+    }
 }
 
 /// PNG -> RGBA8 (Golden-PNGs sind RGBA8; RGB wird mit Alpha 255 ergaenzt).

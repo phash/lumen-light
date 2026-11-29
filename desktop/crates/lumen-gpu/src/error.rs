@@ -19,4 +19,6 @@ pub enum GpuError {
     Readback(String),
     #[error("Die Verbindung zur GPU ist verloren gegangen: {0}")]
     DeviceLost(String),
+    #[error("Textur ist für das Histogramm nicht geeignet: {0}")]
+    BadTexture(String),
 }

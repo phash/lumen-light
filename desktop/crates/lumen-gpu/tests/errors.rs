@@ -121,6 +121,10 @@ fn fehlertexte_deutsch() {
             GpuError::DeviceLost("x".into()),
             "Die Verbindung zur GPU ist verloren gegangen: x",
         ),
+        (
+            GpuError::BadTexture("x".into()),
+            "Textur ist für das Histogramm nicht geeignet: x",
+        ),
     ];
     for (err, text) in cases {
         assert_eq!(err.to_string(), text, "{err:?}");

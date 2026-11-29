@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use golden::{
     DeModus, GoldenSet, de_aus_env, de_grenze_aus, de_modus_aus, de_verletzt, delta_e2000,
     drucke_tabelle, golden_root, gpu_fuer_test, load_sets, max_de_pixel, pruefe_gates, read_png,
-    source_size, vergleiche,
+    read_source, vergleiche,
 };
 use lumen_gpu::{DevelopParams, Developer, SourceTexture, pending_stages};
 use lumen_raw::Rgb16Image;
@@ -73,27 +73,6 @@ fn de_grenze_greift_je_nach_modus() {
     assert!(!de_verletzt(DeModus::Pixel, 1.5, 0.08, 1.25));
     assert!(de_verletzt(DeModus::Mittel, 1.0, 1.0, 1.0));
     assert!(!de_verletzt(DeModus::Aus, 1.0, 9.0, 9.0));
-}
-
-fn read_source(dir: &Path) -> Rgb16Image {
-    let (width, height) = source_size(dir);
-    let bytes = fs::read(dir.join("source.rgb16")).unwrap();
-    assert_eq!(
-        bytes.len(),
-        width as usize * height as usize * 6,
-        "source.rgb16 Groesse"
-    );
-    let data = bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|b| u16::from_le_bytes(*b))
-        .collect();
-    Rgb16Image {
-        width,
-        height,
-        data,
-    }
 }
 
 #[test]
