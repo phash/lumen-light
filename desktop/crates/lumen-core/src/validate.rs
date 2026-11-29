@@ -32,6 +32,10 @@ pub enum ValidationError {
         len: usize,
         max: usize,
     },
+    // Form-Fehler beim Lesen einer Datei (falscher Typ, unbekanntes oder
+    // fehlendes Feld); `message` ist ein fertiger deutscher Satz.
+    #[error("{field}: {message}")]
+    Format { field: String, message: String },
     // `kind`: `None` = alle Masken zusammen (Listenlaenge), sonst die Art.
     #[error("Zu viele Masken{}: {got}, erlaubt sind höchstens {max}.", kind_suffix(*.kind))]
     TooManyMasks {

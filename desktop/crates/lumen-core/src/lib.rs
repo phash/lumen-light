@@ -19,6 +19,7 @@ pub mod mask;
 pub mod mask_serializer;
 pub mod overlay_keys;
 pub mod profile_groups;
+pub mod profile_yaml;
 pub mod suggest_preset;
 pub mod tone_curve;
 pub mod tonemap;
