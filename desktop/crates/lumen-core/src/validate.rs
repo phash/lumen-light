@@ -4,6 +4,8 @@
 
 use thiserror::Error;
 
+use crate::mask::MaskKind;
+
 pub trait Validate {
     fn validate(&self) -> Result<(), ValidationError>;
 }
@@ -23,16 +25,16 @@ pub enum ValidationError {
     ToneCurvePointCount(usize),
     #[error("Tonkurve-Punkte müssen nach x sortiert sein.")]
     ToneCurveUnsorted,
-    // `kind` wird in Task 3 zu `Option<MaskKind>`; `None` = alle Masken zusammen.
+    // `kind`: `None` = alle Masken zusammen (Listenlaenge), sonst die Art.
     #[error("Zu viele Masken{}: {got}, erlaubt sind höchstens {max}.", kind_suffix(*.kind))]
     TooManyMasks {
-        kind: Option<&'static str>,
+        kind: Option<MaskKind>,
         got: usize,
         max: usize,
     },
 }
 
-fn kind_suffix(kind: Option<&'static str>) -> String {
+fn kind_suffix(kind: Option<MaskKind>) -> String {
     kind.map(|k| format!(" ({k})")).unwrap_or_default()
 }
 

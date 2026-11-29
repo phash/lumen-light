@@ -10,6 +10,7 @@ use lumen_core::adjustments::{
     explicit_process_version_json, format_adjustment_value, is_at_default, is_hsl_neutral,
     is_tone_curve_identity, normalize_process_version, normalize_process_version_json,
 };
+use lumen_core::mask::MaskKind;
 use lumen_core::validate::{Validate, ValidationError};
 use serde_json::{Value, json};
 
@@ -457,7 +458,7 @@ fn fehlertexte_deutsch() {
     );
     assert_eq!(
         ValidationError::TooManyMasks {
-            kind: Some("linear"),
+            kind: Some(MaskKind::Linear),
             got: 5,
             max: 4
         }
