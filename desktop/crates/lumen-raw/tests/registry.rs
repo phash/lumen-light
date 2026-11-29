@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use image::{DynamicImage, GrayImage, ImageBuffer, ImageFormat, Rgb, RgbImage, RgbaImage};
 use lumen_raw::{
     Claim, DecodeMode, Decoder, DecoderRegistry, HE_UNSUPPORTED_MESSAGE, ImageSink, LibRawDecoder,
-    MAX_EDGE, PixelFormat, RawCompression, RawError, RawMeta, RawSource, Rgb16Image, TaskCx,
+    MAX_EDGE, MAX_IMAGE_PIXELS, PixelFormat, RawCompression, RawError, RawMeta, RawSource, Rgb16Image, TaskCx,
     check_answer, decode_preview_rgba8, jpeg_previews, pick_preview, testutil,
 };
 use tiff_builder::{Ifd, Wert, tiff};
@@ -355,6 +355,44 @@ fn antwort_ueber_16384_abgelehnt() {
         check_answer(&bild(1, 1, 3), &kaputt),
         Err(RawError::Corrupt { .. })
     ));
+}
+
+/// CRC-32 (PNG) fuer gepatchte Chunks.
+fn crc32(daten: &[u8]) -> u32 {
+    let mut c = 0xFFFF_FFFFu32;
+    for &b in daten {
+        c ^= u32::from(b);
+        for _ in 0..8 {
+            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+        }
+    }
+    !c
+}
+
+#[test]
+fn bilddatei_ueber_pixelgrenze_abgelehnt() {
+    // Sicherheits-Review N2: Kanten unter MAX_EDGE, aber 12000 x 12000 =
+    // 144 MP liegt ueber MAX_IMAGE_PIXELS. Nur der IHDR wird gepatcht, die
+    // Ablehnung muss vor dem Dekodieren kommen (keine 864-MB-Puffer).
+    assert!(12_000 <= MAX_EDGE);
+    assert!(12_000u64 * 12_000 > MAX_IMAGE_PIXELS);
+    let klein = GrayImage::from_raw(1, 1, vec![0]).expect("1x1");
+    let mut png = jpeg_patch::kodiert(&DynamicImage::ImageLuma8(klein), ImageFormat::Png);
+    // Signatur 8, Laenge 4, "IHDR" 4, dann Breite/Hoehe; CRC nach 13 Bytes.
+    assert_eq!(&png[12..16], b"IHDR");
+    png[16..20].copy_from_slice(&12_000u32.to_be_bytes());
+    png[20..24].copy_from_slice(&12_000u32.to_be_bytes());
+    let crc = crc32(&png[12..29]);
+    png[29..33].copy_from_slice(&crc.to_be_bytes());
+    let reg = DecoderRegistry::with_builtin();
+    match reg.decode(
+        &RawSource::from_bytes("riesig.png", png),
+        DecodeMode::Full,
+        &TaskCx::default(),
+    ) {
+        Err(RawError::TooLarge { width, height }) => assert_eq!((width, height), (12_000, 12_000)),
+        other => panic!("erwartet TooLarge, bekommen {other:?}"),
+    }
 }
 
 #[test]

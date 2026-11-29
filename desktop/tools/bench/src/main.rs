@@ -2,7 +2,10 @@
 //! Develop-Passes auf dem Proxy der Datei; optional als Leistungs-Gate.
 //!
 //! Aufruf: `lumen-bench [--runs N] [--out bench.json] [--gate reference|testbox]
-//! [--preview-only] <dateien...>`
+//! [--allow-software] [--preview-only] <dateien...>`
+//!
+//! `--allow-software` laesst `core_p95` auf Software-Adaptern (WARP, lavapipe)
+//! oder ohne Zeitstempel als SKIP durch; ohne den Schalter ist das ein Fehler.
 //!
 //! `--gate <profil>` (Ruling 12) braucht genau eine Datei und endet mit
 //! Exit 1, wenn ein Ziel verfehlt ist. Sind nur Decode-Ziele verfehlt, wird
@@ -19,7 +22,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use gate::{
-    AdapterSummary, BenchResult, GateProfile, GateReport, check_gate, device_timestamps,
+    AdapterSummary, BenchResult, GateLimits, GateProfile, GateReport, check_gate, device_timestamps,
     only_decode_failed,
 };
 use lumen_gpu::Gpu;
@@ -27,7 +30,7 @@ use lumen_raw::DecoderRegistry;
 use measure::{FileMeasure, FrameMeasure, bench_frame, bench_preview, guarded, measure_file};
 use serde_json::{Value, json};
 
-const USAGE: &str = "Aufruf: lumen-bench [--runs N] [--out bench.json] [--gate reference|testbox] [--preview-only] <dateien...>";
+const USAGE: &str = "Aufruf: lumen-bench [--runs N] [--out bench.json] [--gate reference|testbox] [--allow-software] [--preview-only] <dateien...>";
 
 /// Host-Felder aus `/proc` (Linux) bzw. der Umgebung (Windows:
 /// `COMPUTERNAME`, `PROCESSOR_IDENTIFIER`).
@@ -72,6 +75,7 @@ struct Args {
     out: Option<String>,
     preview_only: bool,
     gate: Option<GateProfile>,
+    allow_software: bool,
     files: Vec<String>,
 }
 
@@ -81,6 +85,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, String> {
         out: None,
         preview_only: false,
         gate: None,
+        allow_software: false,
         files: Vec::new(),
     };
     let mut it = args;
@@ -101,6 +106,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, String> {
                 a.gate = Some(GateProfile::parse(&p)?);
             }
             "--preview-only" => a.preview_only = true,
+            "--allow-software" => a.allow_software = true,
             s if s.starts_with("--") => return Err(format!("unbekannte Option {s}")),
             _ => a.files.push(arg),
         }
@@ -170,7 +176,10 @@ fn print_report(profile: GateProfile, r: &GateReport) {
 /// `--gate`: messen, pruefen, bei reinen Decode-Fehlern einmal wiederholen.
 fn run_gate(args: &Args, profile: GateProfile) -> ExitCode {
     let path = &args.files[0];
-    let limits = profile.limits();
+    let limits = GateLimits {
+        allow_software: args.allow_software,
+        ..profile.limits()
+    };
     let gpu = match Gpu::headless() {
         Ok(g) => g,
         Err(e) => {

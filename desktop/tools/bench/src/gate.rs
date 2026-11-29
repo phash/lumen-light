@@ -18,6 +18,10 @@ pub struct GateLimits {
     pub editable_ms: f64,
     pub full_ms: f64,
     pub core_p95_ms: f64,
+    /// `--allow-software`: Software-Adapter oder Geraet ohne Zeitstempel
+    /// ueberspringt `core_p95` (nur WARP in der Windows-VM). Ohne Freigabe
+    /// ist ein fehlendes `core_p95` ein Fehler (Final-Review N2).
+    pub allow_software: bool,
 }
 
 impl GateProfile {
@@ -30,12 +34,14 @@ impl GateProfile {
                 editable_ms: 1000.0,
                 full_ms: 1500.0,
                 core_p95_ms: 8.0,
+                allow_software: false,
             },
             GateProfile::Testbox => GateLimits {
                 preview_ms: 300.0,
                 editable_ms: 2000.0,
                 full_ms: 3000.0,
                 core_p95_ms: 8.0,
+                allow_software: false,
             },
         }
     }
@@ -121,15 +127,34 @@ fn stufe(failures: &mut Vec<String>, name: &str, wert: Option<f64>, grenze: f64)
     }
 }
 
-/// `core_p95` zaehlt nur auf Hardware mit Zeitstempeln (Plugin-Spec: WARP
-/// und lavapipe nur fuer Funktion).
-fn core_skip(result: &BenchResult) -> Option<&'static str> {
+/// Grund, warum `core_p95` nicht messbar ist (Software-Adapter, keine
+/// Zeitstempel), sonst `None`.
+fn core_unmessbar(result: &BenchResult) -> Option<&'static str> {
     if result.adapter.device_type == wgpu::DeviceType::Cpu {
-        Some("SKIP core_p95 (Software-Adapter)")
+        Some("Software-Adapter")
     } else if !result.timestamps {
-        Some("SKIP core_p95 (keine Zeitstempel)")
+        Some("keine Zeitstempel")
     } else {
         None
+    }
+}
+
+/// `core_p95` zaehlt nur auf Hardware mit Zeitstempeln (Plugin-Spec: WARP
+/// und lavapipe nur fuer Funktion). SKIP nur mit `allow_software`.
+fn core_skip(result: &BenchResult, limits: &GateLimits) -> Option<String> {
+    core_unmessbar(result)
+        .filter(|_| limits.allow_software)
+        .map(|grund| format!("SKIP core_p95 ({grund})"))
+}
+
+/// `core_p95` pruefen: unmessbar ohne Freigabe, gescheiterte Frame-Messung
+/// oder verfehlte Grenze sind Fehler.
+fn core_pruefen(failures: &mut Vec<String>, result: &BenchResult, limits: &GateLimits) {
+    match core_unmessbar(result) {
+        Some(grund) => failures.push(format!(
+            "FEHLER core_p95 fehlt ({grund}, --allow-software nicht gesetzt)"
+        )),
+        None => core_stufe(failures, result, limits),
     }
 }
 
@@ -159,9 +184,9 @@ pub fn check_gate(result: &BenchResult, limits: &GateLimits) -> GateReport {
             "WARNUNG bearbeitbar {ms:.1} ms > Ziel {ziel:.0} ms"
         ));
     }
-    match core_skip(result) {
-        Some(skip) => r.skips.push(skip.to_string()),
-        None => core_stufe(&mut r.failures, result, limits),
+    match core_skip(result, limits) {
+        Some(skip) => r.skips.push(skip),
+        None => core_pruefen(&mut r.failures, result, limits),
     }
     r
 }
@@ -184,8 +209,8 @@ pub fn only_decode_failed(report: &GateReport, result: &BenchResult, limits: &Ga
         return false;
     }
     let mut core = Vec::new();
-    if core_skip(result).is_none() {
-        core_stufe(&mut core, result, limits);
+    if core_skip(result, limits).is_none() {
+        core_pruefen(&mut core, result, limits);
     }
     core.is_empty()
 }
@@ -259,10 +284,42 @@ mod tests {
     }
 
     #[test]
+    fn software_adapter_ohne_freigabe_ist_fehler() {
+        // Final-Review N2: ohne --allow-software darf das harte core_p95-Ziel
+        // nie still gruen werden (lavapipe-Rueckfall, GL ohne Zeitstempel).
+        for profil in [GateProfile::Testbox, GateProfile::Reference] {
+            let l = profil.limits();
+            assert!(!l.allow_software);
+            let mut cpu = ergebnis(100.0, 400.0, 1200.0, 40.0);
+            cpu.adapter.device_type = wgpu::DeviceType::Cpu;
+            let r = check_gate(&cpu, &l);
+            assert!(r.skips.is_empty(), "{:?}", r.skips);
+            assert_eq!(
+                r.failures,
+                vec!["FEHLER core_p95 fehlt (Software-Adapter, --allow-software nicht gesetzt)".to_string()]
+            );
+            assert!(!only_decode_failed(&r, &cpu, &l));
+            let mut ohne = ergebnis(100.0, 400.0, 1200.0, 0.0);
+            ohne.core_p95_ms = None;
+            ohne.timestamps = false;
+            let r = check_gate(&ohne, &l);
+            assert!(r.skips.is_empty(), "{:?}", r.skips);
+            assert_eq!(
+                r.failures,
+                vec!["FEHLER core_p95 fehlt (keine Zeitstempel, --allow-software nicht gesetzt)".to_string()]
+            );
+        }
+    }
+
+    #[test]
     fn software_adapter_ueberspringt_core() {
         let mut e = ergebnis(100.0, 400.0, 1200.0, 40.0);
         e.adapter.device_type = wgpu::DeviceType::Cpu;
-        let r = check_gate(&e, &GateProfile::Reference.limits());
+        let frei = GateLimits {
+            allow_software: true,
+            ..GateProfile::Reference.limits()
+        };
+        let r = check_gate(&e, &frei);
         assert!(r.failures.is_empty(), "{:?}", r.failures);
         assert_eq!(
             r.skips,
@@ -272,7 +329,7 @@ mod tests {
         let mut ohne = ergebnis(100.0, 400.0, 1200.0, 0.0);
         ohne.core_p95_ms = None;
         ohne.timestamps = false;
-        let r = check_gate(&ohne, &GateProfile::Reference.limits());
+        let r = check_gate(&ohne, &frei);
         assert!(r.failures.is_empty(), "{:?}", r.failures);
         assert_eq!(
             r.skips,
@@ -318,8 +375,13 @@ mod tests {
             "FEHLER core_p95 fehlt (Frame-Messung: pending_stages nicht leer)"
         );
         assert!(!only_decode_failed(&r, &e, &l));
-        // Software-Adapter bleibt SKIP, auch wenn die Frame-Messung scheitert.
+        // Software-Adapter mit Freigabe bleibt SKIP, auch wenn die
+        // Frame-Messung scheitert.
         e.adapter.device_type = wgpu::DeviceType::Cpu;
+        let l = GateLimits {
+            allow_software: true,
+            ..l
+        };
         let r = check_gate(&e, &l);
         assert!(r.failures.is_empty(), "{:?}", r.failures);
         assert_eq!(
@@ -365,6 +427,7 @@ mod tests {
                 editable_ms: 1000.0,
                 full_ms: 1500.0,
                 core_p95_ms: 8.0,
+                allow_software: false,
             }
         );
         assert_eq!(
@@ -374,6 +437,7 @@ mod tests {
                 editable_ms: 2000.0,
                 full_ms: 3000.0,
                 core_p95_ms: 8.0,
+                allow_software: false,
             }
         );
     }

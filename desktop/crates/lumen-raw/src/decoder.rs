@@ -14,6 +14,10 @@ use crate::{
 
 /// Hoechstens so viele Pixel je Kante darf eine Decoder-Antwort haben.
 pub const MAX_EDGE: u32 = 16384;
+/// Hoechstens so viele Pixel darf eine Bilddatei (JPEG/PNG/TIFF) haben.
+/// Sicherheits-Review N2: eine Datei nahe MAX_EDGE^2 braeuchte mehrere GiB
+/// (dekodiertes Bild + RGB16 + Ausgabe). 100 MP = 600 MB als RGB16.
+pub const MAX_IMAGE_PIXELS: u64 = 100_000_000;
 /// Hoechstens so viele Bytes Text (Hersteller, Modell, Objektiv) in `RawMeta`.
 pub const MAX_META_BYTES: usize = 65536;
 

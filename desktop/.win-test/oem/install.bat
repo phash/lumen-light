@@ -128,7 +128,7 @@ if not "!RC!"=="0" set FAILED=1
 rem Gate auf WARP nur zur Information, Ruling 12: Software-Adapter gibt
 rem SKIP core_p95, Decode-Zeiten in der VM sind kein Ziel. Exit wird nicht gewertet.
 echo --- lumen-bench --gate testbox, nur Information >> %LOG%
-%WORK%\bin\lumen-bench.exe --gate testbox --runs 3 --out %WORK%\bench-windows-gate.json Nikon_Z6III_lossless.NEF >> %LOG% 2>&1
+%WORK%\bin\lumen-bench.exe --gate testbox --allow-software --runs 3 --out %WORK%\bench-windows-gate.json Nikon_Z6III_lossless.NEF >> %LOG% 2>&1
 echo EXIT lumen-bench-gate !ERRORLEVEL! nicht gewertet >> %LOG%
 popd
 :bench_done

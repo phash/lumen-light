@@ -9,7 +9,7 @@ use std::io::Cursor;
 
 use image::ImageDecoder as _;
 
-use crate::decoder::{Claim, Decoder, ImageSink, MAX_EDGE, PixelFormat, TaskCx};
+use crate::decoder::{Claim, Decoder, ImageSink, MAX_EDGE, MAX_IMAGE_PIXELS, PixelFormat, TaskCx};
 use crate::meta::exif_meta;
 use crate::{DecodeMode, RawError, RawMeta, RawSource, SourceFormat, detect_format, tiff};
 
@@ -111,12 +111,13 @@ impl Decoder for ImageDecoder {
         // into_decoder und meldet DimensionError (= Corrupt). Die eigene
         // Kantenpruefung unten liefert TooLarge mit den echten Massen.
         let mut limits = image::Limits::default();
-        // 16384^2 * RGBA16 passt; groesser verhindert die Kantenpruefung.
-        limits.max_alloc = Some(u64::from(MAX_EDGE) * u64::from(MAX_EDGE) * 8 + (64 << 20));
+        // MAX_IMAGE_PIXELS * RGBA16 passt; groesser verhindert die
+        // Pixelpruefung unten schon vor dem Dekodieren.
+        limits.max_alloc = Some(MAX_IMAGE_PIXELS * 8 + (64 << 20));
         reader.limits(limits);
         let mut decoder = reader.into_decoder().map_err(bildfehler)?;
         let (w, h) = decoder.dimensions();
-        if w > MAX_EDGE || h > MAX_EDGE {
+        if w > MAX_EDGE || h > MAX_EDGE || u64::from(w) * u64::from(h) > MAX_IMAGE_PIXELS {
             return Err(RawError::TooLarge {
                 width: w,
                 height: h,
@@ -130,7 +131,9 @@ impl Decoder for ImageDecoder {
             return Err(RawError::Cancelled);
         }
         img.apply_orientation(orientation);
-        let rgb = img.to_rgb16();
+        // into_rgb16 verbraucht img: das dekodierte Bild ist frei, bevor
+        // der Ausgabepuffer angelegt wird (Spitze = RGB16 + Ausgabe).
+        let rgb = img.into_rgb16();
         let ziel = out.alloc(rgb.width(), rgb.height(), PixelFormat::Rgb16)?;
         let quelle = rgb.as_raw();
         if ziel.len() != quelle.len() {

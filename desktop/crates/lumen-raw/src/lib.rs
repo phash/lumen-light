@@ -30,7 +30,7 @@ pub use compression::__nikon_compression_fundstelle;
 pub use compression::{RawCompression, nikon_compression};
 pub use decode::{decode, decode_bytes};
 pub use decoder::{
-    Claim, Decoder, DecoderRegistry, ImageSink, MAX_EDGE, MAX_META_BYTES, PixelFormat, TaskCx,
+    Claim, Decoder, DecoderRegistry, ImageSink, MAX_EDGE, MAX_IMAGE_PIXELS, MAX_META_BYTES, PixelFormat, TaskCx,
     VecSink, check_answer, decode_preview_rgba8,
 };
 pub use downscale::box_downscale;
