@@ -378,8 +378,8 @@ fn bilddatei_ueber_pixelgrenze_abgelehnt() {
     // Sicherheits-Review N2: Kanten unter MAX_EDGE, aber 12000 x 12000 =
     // 144 MP liegt ueber MAX_IMAGE_PIXELS. Nur der IHDR wird gepatcht, die
     // Ablehnung muss vor dem Dekodieren kommen (keine 864-MB-Puffer).
-    assert!(12_000 <= MAX_EDGE);
-    assert!(12_000u64 * 12_000 > MAX_IMAGE_PIXELS);
+    const _: () = assert!(12_000 <= MAX_EDGE);
+    const _: () = assert!(12_000u64 * 12_000 > MAX_IMAGE_PIXELS);
     let klein = GrayImage::from_raw(1, 1, vec![0]).expect("1x1");
     let mut png = jpeg_patch::kodiert(&DynamicImage::ImageLuma8(klein), ImageFormat::Png);
     // Signatur 8, Laenge 4, "IHDR" 4, dann Breite/Hoehe; CRC nach 13 Bytes.
