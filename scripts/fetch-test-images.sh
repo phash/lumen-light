@@ -20,23 +20,65 @@ if [[ ! -f "$MANIFEST" ]]; then
     echo "FEHLER: Manifest nicht gefunden: $MANIFEST" >&2
     exit 1
 fi
-# Entscheidung F4: Auf testbox ist raw-samples ein Symlink auf die USB-Platte
-# (/srv/tbdata, `nofail` gemountet). Fehlt die Platte, darf der Download nicht
-# still auf die Systemplatte gehen.
+# Entscheidung F4: Auf testbox liegt der Korpus auf der USB-Platte (/srv/tbdata,
+# `nofail` gemountet), nie auf der Systemplatte. Fehlt die Platte, bricht das
+# Skript ab statt still auf die Systemplatte zu laden.
+#   LUMEN_CORPUS_DIR  Korpus-Verzeichnis; raw-samples wird zum Symlink darauf
+#                     (ci.sh setzt es auf testbox, tb-ci-Checkouts haben sonst
+#                     nach `git clean -x` ein frisches raw-samples).
+#   LUMEN_TBDATA      Wurzel der Datenplatte (Default /srv/tbdata, fuer Tests).
+#   LUMEN_FETCH_HOSTNAME  ersetzt `hostname` (fuer Tests).
+TBDATA="$(readlink -m "${LUMEN_TBDATA:-/srv/tbdata}")"
+HOST="${LUMEN_FETCH_HOSTNAME:-$(hostname)}"
+under_tbdata() { [[ "$1" == "$TBDATA"/* ]]; }
+require_mounted() {
+    if ! mountpoint -q "$TBDATA"; then
+        echo "FEHLER: $TBDATA nicht gemountet (Korpus-Ziel $1)" >&2
+        exit 1
+    fi
+}
+
+if [[ -n "${LUMEN_CORPUS_DIR:-}" ]]; then
+    CORPUS="$(readlink -m "$LUMEN_CORPUS_DIR")"
+    if [[ "$HOST" == testbox ]] && ! under_tbdata "$CORPUS"; then
+        echo "FEHLER: LUMEN_CORPUS_DIR=$CORPUS liegt nicht unter $TBDATA (Entscheidung F4)" >&2
+        exit 1
+    fi
+    if [[ -L "$TARGET" ]]; then
+        if [[ "$(readlink -m "$TARGET")" != "$CORPUS" ]]; then
+            echo "FEHLER: $TARGET zeigt auf $(readlink -m "$TARGET"), erwartet LUMEN_CORPUS_DIR=$CORPUS" >&2
+            exit 1
+        fi
+    elif [[ -e "$TARGET" ]]; then
+        echo "FEHLER: $TARGET ist ein Verzeichnis auf der Systemplatte, erwartet Symlink auf $CORPUS." >&2
+        echo "        Inhalt nach $CORPUS verschieben und $TARGET entfernen." >&2
+        exit 1
+    fi
+    under_tbdata "$CORPUS" && require_mounted "$CORPUS"
+    mkdir -p "$CORPUS"
+    [[ -L "$TARGET" ]] || ln -s "$CORPUS" "$TARGET"
+fi
+
 if [[ -L "$TARGET" ]]; then
     REAL="$(readlink -m "$TARGET")"
-    case "$REAL" in
-        /srv/tbdata/*)
-            if ! mountpoint -q /srv/tbdata; then
-                echo "FEHLER: /srv/tbdata nicht gemountet (Korpus-Ziel $REAL)" >&2
-                exit 1
-            fi
-            ;;
-    esac
+    under_tbdata "$REAL" && require_mounted "$REAL"
     if [[ ! -d "$REAL" ]]; then
         echo "FEHLER: Korpus-Ziel $REAL fehlt ($TARGET ist ein toter Symlink)" >&2
         exit 1
     fi
+    if [[ "$HOST" == testbox ]] && ! under_tbdata "$REAL"; then
+        echo "FEHLER: $TARGET zeigt auf $REAL, nicht unter $TBDATA (Entscheidung F4)" >&2
+        exit 1
+    fi
+elif [[ "$HOST" == testbox ]]; then
+    if [[ -e "$TARGET" ]]; then
+        echo "FEHLER: $TARGET ist ein Verzeichnis auf der Systemplatte (testbox, Entscheidung F4)." >&2
+    else
+        echo "FEHLER: kein Korpus-Ziel auf testbox (Entscheidung F4)." >&2
+    fi
+    echo "        LUMEN_CORPUS_DIR=$TBDATA/archive/work/lumen-raw-samples setzen (ci.sh tut das)" >&2
+    echo "        oder $TARGET als Symlink dorthin anlegen." >&2
+    exit 1
 fi
 mkdir -p "$TARGET"
 

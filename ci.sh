@@ -27,6 +27,12 @@ desktop_ci() {
         git -C "$ROOT" submodule update --init || return 1
     fi
     # Decode-Tests duerfen in CI nicht still SKIPpen: Korpus holen (idempotent), Pflicht setzen.
+    # Entscheidung F4: auf testbox liegt der Korpus auf /srv/tbdata, nie auf der Systemplatte
+    # (tb-ci-Checkouts verlieren raw-samples bei jedem `git clean -x`; das Skript legt den Symlink an).
+    bash "$ROOT/scripts/tests/test-fetch-test-images.sh" || return 1
+    if [ "$(hostname)" = testbox ] && [ -z "${LUMEN_CORPUS_DIR:-}" ]; then
+        export LUMEN_CORPUS_DIR=/srv/tbdata/archive/work/lumen-raw-samples
+    fi
     bash "$ROOT/scripts/fetch-test-images.sh" || return 1
     LUMEN_REQUIRE_FIXTURES=1 make -C "$ROOT/desktop" ci
 }
