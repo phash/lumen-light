@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
 
-import { decodeOwnPng, encodeFixture, encodePng, fixturesEquivalent, pngPixelsEqual } from "../scripts/vectors/encode";
+import {
+  decodeOwnPng,
+  encodeFixture,
+  encodePng,
+  fixturesEquivalent,
+  pngPixelsEqual,
+  relayoutFixture,
+} from "../scripts/vectors/encode";
 
 const cases = (x: number) => [{ fn: "f", name: "n", input: { a: 1 }, output: [x, "NaN"] }];
 
@@ -33,16 +40,29 @@ describe("Referenzvektor-Vergleich", () => {
     expect(fixturesEquivalent(encodeFixture("m", cases(0)), encodeFixture("m", cases(1e-300)))).toBe(false);
   });
 
-  it("Zahlen-Arrays stehen in einer Zeile, Ergebnis bleibt gleichwertiges JSON", () => {
-    const c = [{ fn: "f", name: "n", input: { xs: [1, -0, NaN], o: {}, l: [] }, output: [[1, 2], { a: null }] }];
+  it("ein Fall pro Zeile, kompakt, Ergebnis bleibt gleichwertiges JSON", () => {
+    const c = [
+      { fn: "f", name: "n", input: { xs: [1, -0, NaN], o: {}, l: [] }, output: [[1, 2], { a: null }] },
+      { fn: "g", name: "m", input: {}, output: 1 },
+    ];
     const text = encodeFixture("m", c);
-    expect(text).toContain('"xs": [1, "-0", "NaN"]');
-    expect(text).toContain("[1, 2]");
+    const lines = text.split("\n");
+    expect(lines[0]).toBe("{");
+    expect(lines).toContain('    {"fn":"f","name":"n","input":{"xs":[1,"-0","NaN"],"o":{},"l":[]},"output":[[1,2],{"a":null}]},');
+    expect(lines).toContain('    {"fn":"g","name":"m","input":{},"output":1}');
+    expect(text.endsWith("  ]\n}\n")).toBe(true);
     expect(JSON.parse(text)).toEqual(
       JSON.parse(JSON.stringify({ generator: "frontend/scripts/vectors", module: "m", cases: c }, (_k, v: unknown) =>
         typeof v === "number" && Number.isNaN(v) ? "NaN" : Object.is(v, -0) ? "-0" : v,
       )),
     );
+  });
+
+  it("Umformatieren behaelt die Zahlen der bestehenden Datei bitgenau", () => {
+    const alt = `{\n  "generator": "frontend/scripts/vectors",\n  "module": "m",\n  "cases": [\n    {\n      "fn": "f",\n      "name": "n",\n      "input": {\n        "a": 1\n      },\n      "output": [0.012296561451068527, "NaN"]\n    }\n  ]\n}\n`;
+    const neu = relayoutFixture(alt);
+    expect(neu).toBe(encodeFixture("m", cases(0.012296561451068527)));
+    expect(neu).not.toBe(alt);
   });
 
   it("PNG-Beilage: Rundreise ueber decodeOwnPng, Vergleich ueber Pixel", () => {
