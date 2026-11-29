@@ -16,6 +16,7 @@ pub mod histogram;
 pub mod history;
 pub mod lens;
 pub mod lens_profile;
+pub mod library;
 pub mod mask;
 pub mod mask_serializer;
 pub mod overlay_keys;
