@@ -92,7 +92,7 @@ describe("BatchApplyModal", () => {
     expect(payload.groups).toContain("tone");
     expect(payload.groups).not.toContain("crop");
     expect(payload.groups).not.toContain("lens");
-    expect(onApplied).toHaveBeenCalledWith(2, 2);
+    expect(onApplied).toHaveBeenCalledWith(2, 2, ["img-1", "img-2"], []);
     expect(onClose).toHaveBeenCalled();
   });
 
@@ -111,5 +111,53 @@ describe("BatchApplyModal", () => {
     expect(err.textContent).not.toBe("");
     expect(onApplied).not.toHaveBeenCalled();
     expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("mehr als 200 Bilder gehen in Teilen raus und werden summiert", async () => {
+    const ids = Array.from({ length: 250 }, (_, i) => `img-${i}`);
+    const api: FakeApi = {
+      listPresets: vi.fn().mockResolvedValue([makePreset()]),
+      applyPresetBatch: vi.fn((_id: string, p: { imageIds: string[] }) =>
+        Promise.resolve({ applied: p.imageIds.length, total: p.imageIds.length }),
+      ),
+    };
+    const { onApplied, onClose } = renderModal(api, ids);
+    await pickPreset();
+    await userEvent.click(screen.getByTestId("batch-apply-confirm"));
+    await waitFor(() => expect(onApplied).toHaveBeenCalledTimes(1));
+    const sizes = api.applyPresetBatch.mock.calls.map(
+      (c) => (c[1] as { imageIds: string[] }).imageIds.length,
+    );
+    expect(sizes).toEqual([200, 50]);
+    expect(onApplied).toHaveBeenCalledWith(250, 250, ids, []);
+    expect(onClose).toHaveBeenCalled();
+  });
+
+  it("Fehler im zweiten Teil meldet den angewendeten Teil und bleibt offen", async () => {
+    const ids = Array.from({ length: 201 }, (_, i) => `img-${i}`);
+    const api: FakeApi = {
+      listPresets: vi.fn().mockResolvedValue([makePreset()]),
+      applyPresetBatch: vi
+        .fn()
+        .mockResolvedValueOnce({ applied: 200, total: 200 })
+        .mockRejectedValueOnce(new Error("Rate-Limit")),
+    };
+    const { onApplied, onClose } = renderModal(api, ids);
+    await pickPreset();
+    await userEvent.click(screen.getByTestId("batch-apply-confirm"));
+    const alert = await screen.findByTestId("batch-error");
+    expect(alert).toHaveTextContent("200 von 201 angewendet – Rest fehlgeschlagen: Rate-Limit");
+    expect(onApplied).toHaveBeenCalledWith(200, 201, ids.slice(0, 200), ids.slice(200));
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("ohne Bilder bleibt Anwenden gesperrt", async () => {
+    const api: FakeApi = {
+      listPresets: vi.fn().mockResolvedValue([makePreset()]),
+      applyPresetBatch: vi.fn(),
+    };
+    renderModal(api, []);
+    await pickPreset();
+    expect(screen.getByTestId("batch-apply-confirm")).toBeDisabled();
   });
 });

@@ -16,6 +16,7 @@ import { useRef, useState, type KeyboardEvent } from "react";
 import type { Image, ImageMetaPatch } from "../api/client";
 import ImageActions from "./ImageActions";
 import ImageThumb from "./ImageThumb";
+import { StaleBadge } from "./staleThumbs";
 import { ColorLabelPicker, FlagButtons, StarRating } from "./MetaControls";
 import { colorLabelDef, imageAriaLabel, isGridKey, metaOf, nextGridIndex } from "./meta";
 
@@ -132,6 +133,11 @@ export default function LibraryGrid({
                   contentType={img.contentType}
                   variant="tile"
                   dimmed={meta.flag === "reject"}
+                />
+                <StaleBadge
+                  image={img}
+                  testId={`image-stale-${img.id}`}
+                  className="pointer-events-none absolute bottom-1 left-1"
                 />
                 <label className="absolute left-0 top-0 flex h-9 w-9 cursor-pointer items-center justify-center">
                   <input

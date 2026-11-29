@@ -31,6 +31,7 @@ import LoupeZoom from "./LoupeZoom";
 import { ColorLabelPicker, FlagButtons, StarRating } from "./MetaControls";
 import PreviewImage, { previewSrc } from "./PreviewImage";
 import { isShortcutBlocked, libraryKeyAction } from "./libraryKeys";
+import { StaleBadge } from "./staleThumbs";
 import { announcePatch, metaOf } from "./meta";
 import { getLoupeAutoAdvance, setLoupeAutoAdvance } from "./viewPrefs";
 import { CENTER_ANCHOR, anchorFromPoint, type ZoomAnchor } from "./zoom";
@@ -88,13 +89,34 @@ export default function Loupe({
   // Geholte Original-URLs (Zoom aus/an ohne neuen Request).
   const [originalUrls] = useState(() => new Map<string, string>());
 
+  // Letzte bekannte Position: faellt das Bild aus der Liste (Neuladen mit
+  // Filter), bleibt die Lupe an derselben Stelle statt auf Bild 1 zu springen.
+  const [lastIndex, setLastIndex] = useState(() =>
+    Math.max(0, images.findIndex((i) => i.id === startId)),
+  );
+
   const found = images.findIndex((i) => i.id === currentId);
-  const index = found >= 0 ? found : 0;
+  if (found >= 0 && found !== lastIndex) setLastIndex(found);
+  const index = found >= 0 ? found : Math.min(lastIndex, Math.max(0, images.length - 1));
   const image = images[index];
   const count = images.length;
   const prev = images[index - 1];
   const next = images[index + 1];
   usePreload([prev ? previewSrc(prev) : null, next ? previewSrc(next) : null]);
+
+  const lostId = found < 0 && image ? image.id : null;
+  const lostName = image?.originalFilename ?? "";
+  useEffect(() => {
+    if (lostId === null) return;
+    // Nachbar uebernehmen und ansagen — die naechste Taste trifft sonst ein
+    // Bild, das der Nutzer nicht erwartet.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setCurrentId(lostId);
+    setZoom(null);
+    announce(
+      `Bild nicht mehr in der Liste – jetzt: ${lostName}, Bild ${positionText(index, count).replace(" / ", " von ")}`,
+    );
+  }, [lostId, lostName, index, count, announce]);
 
   if (!image) return null;
   const meta = metaOf(image);
@@ -216,6 +238,7 @@ export default function Loupe({
             <span className="sr-only">Lupe: </span>
             {image.originalFilename}
           </h2>
+          <StaleBadge image={image} testId="loupe-stale" className="shrink-0" />
           <span data-testid="loupe-position" className="shrink-0 font-mono text-xs text-stone-400">
             {positionText(index, count)}
           </span>

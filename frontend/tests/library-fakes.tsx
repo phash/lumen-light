@@ -16,6 +16,8 @@ export interface FakeLibraryApi extends ApiClient {
   getImageUrl: Mock;
   updateImage: Mock;
   updateImages: Mock;
+  listPresets: Mock;
+  applyPresetBatch: Mock;
 }
 
 export function makeFakeLibraryApi(images: Image[] = []): FakeLibraryApi {

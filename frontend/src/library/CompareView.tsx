@@ -9,6 +9,7 @@ import type { Image, ImageMetaPatch } from "../api/client";
 import Modal from "../components/Modal";
 import { ColorLabelPicker, FlagButtons, StarRating } from "./MetaControls";
 import PreviewImage, { previewSrc } from "./PreviewImage";
+import { StaleBadge } from "./staleThumbs";
 import { metaOf } from "./meta";
 
 export interface CompareViewProps {
@@ -37,8 +38,9 @@ function Pane({
       aria-label={image.originalFilename}
       className="flex min-h-0 min-w-0 flex-col border border-stone-800"
     >
-      <div className="flex min-h-0 flex-1 items-center justify-center bg-black/40 p-2">
+      <div className="relative flex min-h-0 flex-1 items-center justify-center bg-black/40 p-2">
         <PreviewImage key={previewSrc(image) ?? image.id} image={image} testId={tid} />
+        <StaleBadge image={image} testId={`${tid}-stale`} className="absolute left-2 top-2" />
       </div>
       <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-stone-800 px-3 py-2 text-sm">
         <span className="w-full truncate text-stone-200 sm:w-auto sm:flex-1" title={image.originalFilename}>

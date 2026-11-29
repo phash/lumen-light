@@ -127,3 +127,15 @@ export function nextGridIndex(
       return count - 1;
   }
 }
+
+/** Backend-Grenze fuer PATCH /images (`IMAGE_META_BATCH_MAX` in schemas.py). */
+export const IMAGE_META_BATCH_MAX = 500;
+/** Backend-Grenze fuer POST /presets/{id}/apply (`BatchApplyIn.image_ids`). */
+export const PRESET_APPLY_BATCH_MAX = 200;
+
+/** Teilt eine Liste in Stuecke von hoechstens `size` Eintraegen. */
+export function chunked<T>(items: readonly T[], size: number): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
+  return out;
+}

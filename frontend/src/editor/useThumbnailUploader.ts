@@ -1,6 +1,7 @@
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
 
 import type { ApiClient } from "../api/client";
+import { emitThumbnailUpdated } from "../library/thumbnailEvents";
 import {
   type SchedulerOptions,
   createThumbnailScheduler,
@@ -50,6 +51,10 @@ export function useThumbnailUploader(
       if (!canvas) return;
       void encodeThumbnail(canvas)
         .then((blob) => (blob ? api.putImageThumbnail(id, blob) : undefined))
+        // Bibliothek tauscht die Kachel, auch wenn sie schon geladen hat.
+        .then((image) => {
+          if (image) emitThumbnailUpdated(image);
+        })
         .catch(() => undefined);
     });
   });
