@@ -119,7 +119,8 @@ describe("MatomoRouteTracker", () => {
 });
 
 // Integration mit der echten, vendorten Matomo-Kopie: Link-Klicks im
-// App-Bereich duerfen keine Anfrage an matomo.php ausloesen.
+// App-Bereich duerfen keine Anfrage an matomo.php ausloesen (weder Link-
+// noch Pageview-, Ping- oder sonstige Anfragen).
 describe("MatomoRouteTracker mit vendortem Matomo", () => {
   const vendorDir = resolve(process.cwd(), "public", "vendor");
   const vendorFile = readdirSync(vendorDir).find((f) => /^matomo-.*\.js$/.test(f)) ?? "";
@@ -172,8 +173,12 @@ describe("MatomoRouteTracker mit vendortem Matomo", () => {
       const nav = renderWithNav("/");
       expect(clickAndCount()).toBe(1);
 
+      // Im App-Bereich geht gar nichts mehr raus: keine Anfrage jeder Art.
+      const beforeApp = sent.length;
       nav("/library");
       expect(clickAndCount()).toBe(1);
+      vi.advanceTimersByTime(60_000);
+      expect(sent.length).toBe(beforeApp);
 
       nav("/marketplace");
       expect(clickAndCount()).toBe(2);
