@@ -1,6 +1,9 @@
 //! Oeffnen in drei Stufen (`open_staged`): Reihenfolge, Abbruch, Zeiten,
 //! gemeinsames Entpacken fuer Half und Full (Ruling 17), Proxy-Groesse.
 
+#[path = "common/tiff_builder.rs"]
+mod tiff_builder;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -13,6 +16,7 @@ use lumen_raw::{
     PixelFormat, RawCompression, RawError, RawMeta, RawSource, Rgb16Image, StageEvent, StagedOpen,
     TaskCx, box_downscale, decode, open_staged, proxy_long_edge, testutil,
 };
+use tiff_builder::{Ifd, Wert, tiff};
 
 /// Wartezeit pro Stufe (voller Decode auf testbox unter Last).
 const STUFE_MAX: Duration = Duration::from_secs(120);
@@ -301,23 +305,194 @@ fn abbruch_durch_drop() {
     assert!(latenz <= ABBRUCH_MAX, "Latenz {latenz:?}");
 }
 
+/// Dekodierbare Eintraege im Korpus (`decodable` fehlt = true): 8 Kameras
+/// plus Z6III verlustfrei; HE/HE★ zaehlen nicht.
+const KORPUS_DEKODIERBAR: usize = 9;
+
+fn korpus_dekodierbar() -> Vec<String> {
+    let text = std::fs::read_to_string(testutil::repo_path("tests-fixtures/manifest.json"))
+        .expect("manifest.json lesbar");
+    let json: serde_json::Value = serde_json::from_str(&text).expect("manifest.json gueltig");
+    json["samples"]
+        .as_array()
+        .expect("samples-Array")
+        .iter()
+        .filter(|s| s["decodable"].as_bool().unwrap_or(true))
+        .map(|s| s["filename"].as_str().expect("filename").to_owned())
+        .collect()
+}
+
+/// Was eine Datei fuer LibRaw ist (vor `set_half_size`).
+struct Masse {
+    /// Bayer mit ungerader Kante: der Half-Lauf rundet (`open.cpp:1366-1373`).
+    rundet: bool,
+    xtrans: bool,
+}
+
+/// Ruling 17 fuer eine Datei: Full nach Half auf demselben Handle ==
+/// frischer `decode(_, Full)`, Editable == `box_downscale(decode(_, Half))`.
+fn half_dann_full_wie_frisch(name: &str, path: &Path) -> Masse {
+    let (w, h, filters) = lumen_raw::__libraw_sizes(path).expect("LibRaw oeffnet");
+    let rundet = filters >= 1000 && (w % 2 == 1 || h % 2 == 1);
+    let xtrans = filters == 9;
+    eprintln!(
+        "{name}: rawdata.sizes {w}x{h}, filters {filters:#x}{}{}",
+        if rundet {
+            ", Half rundet auf gerade Masse"
+        } else {
+            ""
+        },
+        if xtrans { ", X-Trans" } else { "" }
+    );
+    let open = open_staged(path.to_owned(), OpenOptions::default(), registry());
+    let mut editable = None;
+    let mut full = None;
+    for e in alle(&open) {
+        match e {
+            StageEvent::Preview { .. } => {}
+            StageEvent::Editable { proxy, .. } => editable = Some(proxy),
+            StageEvent::Full { image, .. } => full = Some(image),
+            StageEvent::Failed(err) => panic!("{name}: {err}"),
+        }
+    }
+    let proxy = editable.unwrap_or_else(|| panic!("{name}: kein Editable"));
+    let image = full.unwrap_or_else(|| panic!("{name}: kein Full"));
+    let (voll, _) = decode(path, DecodeMode::Full).expect("voller Decode");
+    gleich_oder_toleranz(
+        &format!("{name} Full"),
+        &image,
+        &voll,
+        path,
+        DecodeMode::Full,
+    );
+    let (halb, _) = decode(path, DecodeMode::Half).expect("Half-Decode");
+    let halb = box_downscale(&halb, PROXY_MAX_LONG_EDGE);
+    gleich_oder_toleranz(
+        &format!("{name} Editable"),
+        &proxy,
+        &halb,
+        path,
+        DecodeMode::Half,
+    );
+    Masse { rundet, xtrans }
+}
+
+/// Ruling 17 fuer den ganzen Korpus, auch X-Trans (filters 9, ohne Rundung).
+/// Kein Korpus-Sensor hat ungerade Masse; das deckt
+/// `half_rundet_ungerade_bayer_masse` ab.
 #[test]
 fn voll_aus_gleichem_entpacken() {
-    let Some(path) = fixture_oder_skip("Nikon_D7100.NEF") else {
-        return;
-    };
-    let open = open_staged(path.clone(), OpenOptions::default(), registry());
-    let ev = alle(&open);
-    assert_eq!(arten(&ev), ["Preview", "Editable", "Full"]);
-    let (StageEvent::Editable { proxy, .. }, StageEvent::Full { image, .. }) = (&ev[1], &ev[2])
-    else {
-        unreachable!()
-    };
-    let (voll, _) = decode(&path, DecodeMode::Full).expect("voller Decode");
-    gleich_oder_toleranz("Full", image, &voll, &path, DecodeMode::Full);
-    let (halb, _) = decode(&path, DecodeMode::Half).expect("Half-Decode");
-    let halb = box_downscale(&halb, 2560);
-    gleich_oder_toleranz("Editable", proxy, &halb, &path, DecodeMode::Half);
+    let namen = korpus_dekodierbar();
+    assert_eq!(namen.len(), KORPUS_DEKODIERBAR, "Manifest: {namen:?}");
+    let (mut checked, mut ungerade, mut xtrans) = (0, 0, 0);
+    for name in &namen {
+        let Some(path) = fixture_oder_skip(name) else {
+            continue;
+        };
+        let m = half_dann_full_wie_frisch(name, &path);
+        ungerade += usize::from(m.rundet);
+        xtrans += usize::from(m.xtrans);
+        checked += 1;
+    }
+    eprintln!(
+        "Ruling 17: {checked} Dateien, {ungerade} mit ungeraden Bayer-Massen, {xtrans} X-Trans"
+    );
+    if testutil::require_fixtures() {
+        assert_eq!(checked, KORPUS_DEKODIERBAR, "geprueft");
+        assert_eq!(xtrans, 1, "X-Trans (Fujifilm_X-Pro1.RAF) nicht geprueft");
+    }
+}
+
+/// Unkomprimiertes 16-bit-Bayer-DNG (RGGB) mit `breite` x `hoehe`, Inhalt
+/// ein deterministisches Muster mit Kanten (Demosaic hat zu tun).
+fn bayer_dng(breite: u16, hoehe: u16) -> Vec<u8> {
+    let (w, h) = (u32::from(breite), u32::from(hoehe));
+    let mut pixel = Vec::with_capacity((w * h * 2) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let kante = if (x / 17 + y / 13) % 2 == 0 {
+                9000
+            } else {
+                2000
+            };
+            let farbe = [1500, 0, 0, 2500][((y % 2) * 2 + x % 2) as usize];
+            let v = (kante + farbe + (x * 31 + y * 57) % 4000) as u16;
+            pixel.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let bytes = pixel.len() as u32;
+    let short2 = |a: u16, b: u16| [a.to_le_bytes(), b.to_le_bytes()].concat();
+    tiff(
+        true,
+        &Ifd::neu(vec![
+            (0xFE, Wert::Long(0)),
+            (0x100, Wert::Long(w)),
+            (0x101, Wert::Long(h)),
+            (0x102, Wert::Short(16)),
+            (0x103, Wert::Short(1)),
+            (0x106, Wert::Short(32803)),
+            (0x10F, Wert::Ascii("Lumen".to_owned())),
+            (0x110, Wert::Ascii("Synthetisch".to_owned())),
+            (
+                0x111,
+                Wert::Roh {
+                    typ: 4,
+                    count: 1,
+                    daten: pixel,
+                },
+            ),
+            (0x115, Wert::Short(1)),
+            (0x116, Wert::Long(h)),
+            (0x117, Wert::Long(bytes)),
+            (0x11C, Wert::Short(1)),
+            (
+                0x828D,
+                Wert::Roh {
+                    typ: 3,
+                    count: 2,
+                    daten: short2(2, 2),
+                },
+            ),
+            (
+                0x828E,
+                Wert::Roh {
+                    typ: 1,
+                    count: 4,
+                    daten: vec![0, 1, 1, 2],
+                },
+            ),
+            (
+                0xC612,
+                Wert::Roh {
+                    typ: 1,
+                    count: 4,
+                    daten: vec![1, 4, 0, 0],
+                },
+            ),
+        ]),
+    )
+}
+
+/// Einziger eigener Code im Pfad von Ruling 17: `Handle::set_half_size`
+/// rundet ungerade Bayer-Masse nur fuer den Half-Lauf und nimmt das fuer
+/// Full zurueck. Kein Korpus-Sensor ist ungerade, daher ein synthetisches DNG
+/// mit beiden Kanten ungerade.
+#[test]
+fn half_rundet_ungerade_bayer_masse() {
+    let path = temp_pfad("ungerade.dng");
+    std::fs::write(&path, bayer_dng(301, 201)).expect("Temp-Datei");
+    let m = half_dann_full_wie_frisch("ungerade.dng", &path);
+    let (halb, _) = decode(&path, DecodeMode::Half).expect("Half");
+    let (voll, _) = decode(&path, DecodeMode::Full).expect("Full");
+    std::fs::remove_file(&path).ok();
+    assert!(m.rundet, "Rundungszweig lief nicht");
+    eprintln!(
+        "ungerade.dng: Half {}x{}, Full {}x{}",
+        halb.width, halb.height, voll.width, voll.height
+    );
+    // Frischer Decode: Half aus den gerundeten Massen, Full ungerundet.
+    assert_eq!((halb.width, halb.height), (150, 100), "Half");
+    assert_eq!((voll.width, voll.height), (301, 201), "Full");
 }
 
 #[test]

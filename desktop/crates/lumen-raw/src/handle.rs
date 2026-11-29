@@ -190,6 +190,12 @@ impl<'a> Handle<'a> {
         self.data().makernotes.nikon.NEFCompression
     }
 
+    /// `(sizes.width, sizes.height, idata.filters)` im aktuellen Zustand.
+    pub(crate) fn sizes_and_filters(&self) -> (u16, u16, u32) {
+        let d = self.data();
+        (d.sizes.width, d.sizes.height, d.idata.filters)
+    }
+
     /// LibRaw-Flip-Code (0 = keine Drehung/Spiegelung).
     pub(crate) fn flip(&self) -> i32 {
         self.data().sizes.flip

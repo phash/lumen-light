@@ -35,6 +35,8 @@ pub use decoder::{
 pub use downscale::box_downscale;
 pub use error::{HE_UNSUPPORTED_MESSAGE, RawError};
 pub use image_decoder::ImageDecoder;
+#[doc(hidden)]
+pub use libraw_decoder::__libraw_sizes;
 pub use libraw_decoder::LibRawDecoder;
 pub use meta::RawMeta;
 pub use probe::{RawFormat, SourceFormat, detect_format, refine_format};

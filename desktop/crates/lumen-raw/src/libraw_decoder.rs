@@ -100,6 +100,17 @@ impl LibRawDecoder {
     }
 }
 
+/// Masse und CFA-Muster nach `libraw_open_buffer` ohne `half_size`:
+/// `(sizes.width, sizes.height, idata.filters)`. Nur fuer Tests: zeigt, ob
+/// die Rundung in `Handle::set_half_size` (ungerade Bayer-Kante) greift.
+#[doc(hidden)]
+pub fn __libraw_sizes(path: &std::path::Path) -> Result<(u16, u16, u32), RawError> {
+    let src = RawSource::open(path)?;
+    let bytes = src.read_all()?;
+    let handle = Handle::open(&bytes, false)?;
+    Ok(handle.sizes_and_filters())
+}
+
 /// LibRaw-Fehler bei Nikon HE/HE★ -> `UnsupportedCompression` mit der
 /// festen Meldung. Abbruch und Speichermangel bleiben, wie sie sind.
 fn he_statt(e: RawError, bytes: &[u8]) -> RawError {

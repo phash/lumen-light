@@ -35,6 +35,13 @@ pub enum Wert {
     Jpeg(Vec<u8>),
     /// Nikon-Makernote (UNDEFINED) mit eingebettetem TIFF.
     NikonMakernote { le: bool, ifd: Ifd },
+    /// Beliebiger Typ: `daten` schon in der Bytefolge des TIFF, inline bis
+    /// 4 Bytes, sonst ueber Offset (z. B. SHORT-Listen, Bilddaten-Strip).
+    Roh {
+        typ: u16,
+        count: u32,
+        daten: Vec<u8>,
+    },
 }
 
 impl Ifd {
@@ -160,6 +167,10 @@ impl Schreiber {
                     eintrag(self, tag, 4, 1, w);
                     let l = self.u32(daten.len() as u32);
                     eintrag(self, tag + 1, 4, 1, l);
+                }
+                Wert::Roh { typ, count, daten } => {
+                    let w = self.undef_wert(daten);
+                    eintrag(self, tag, *typ, *count, w);
                 }
                 Wert::NikonMakernote { le, ifd } => {
                     let mut daten = b"Nikon\0\x02\x10\0\0".to_vec();
