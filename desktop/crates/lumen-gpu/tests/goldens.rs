@@ -277,7 +277,7 @@ fn umsetzbare_sets_treffen_goldens() {
                 set.id
             );
             let params = DevelopParams::from_adjustments(&set.adjustments);
-            let out = dev.render_to_rgba8(&gpu, src, &params);
+            let out = dev.render_to_rgba8(&gpu, src, &params).expect("Rendern");
             if img.height > img.width {
                 portrait_checked = true;
             }

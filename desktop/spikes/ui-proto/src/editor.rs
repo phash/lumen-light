@@ -166,9 +166,13 @@ impl Editor {
             return;
         }
         if let (Some(src), Some(t)) = (&self.src, &self.target) {
-            self.developer.render(gpu, src, &self.tone(), &t.view, [t.size.0, t.size.1]);
-            self.last_submit = Some(Instant::now());
-            self.renders += 1;
+            match self.developer.render(gpu, src, &self.tone(), &t.view, [t.size.0, t.size.1]) {
+                Ok(()) => {
+                    self.last_submit = Some(Instant::now());
+                    self.renders += 1;
+                }
+                Err(e) => self.status = format!("GPU-Fehler: {e}"),
+            }
             self.dirty = false;
         }
     }

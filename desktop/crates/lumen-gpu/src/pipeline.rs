@@ -1,9 +1,12 @@
 //! Render-Pipeline fuer `develop.wgsl`.
 
+use std::sync::mpsc;
+
 use lumen_core::adjustments::Adjustments;
 use wgpu::util::DeviceExt;
 
 use crate::device::{Gpu, SourceTexture};
+use crate::error::GpuError;
 use crate::params::{DevelopParams, Uniforms};
 use crate::shader::develop_wgsl;
 
@@ -140,6 +143,9 @@ impl Developer {
     }
 
     /// Rendert in `target` (Format = `out_format` aus `new`), Groesse `size`.
+    ///
+    /// Wartet nicht auf die GPU. Ein Verlust des Geraets waehrend dieses
+    /// Aufrufs faellt erst beim naechsten `render*`/`upload` auf.
     pub fn render(
         &self,
         gpu: &Gpu,
@@ -147,7 +153,8 @@ impl Developer {
         p: &DevelopParams,
         target: &wgpu::TextureView,
         size: [u32; 2],
-    ) {
+    ) -> Result<(), GpuError> {
+        gpu.check_lost()?;
         let mut encoder = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -155,10 +162,20 @@ impl Developer {
             });
         self.encode(gpu, &self.pipeline, &mut encoder, src, p, target, size);
         gpu.queue.submit([encoder.finish()]);
+        Ok(())
     }
 
     /// Rendert in Quellgroesse und liest RGBA8 zurueck (Zeilen von oben).
-    pub fn render_to_rgba8(&self, gpu: &Gpu, src: &SourceTexture, p: &DevelopParams) -> Vec<u8> {
+    ///
+    /// Fehler beim Abbilden oder Warten werden `Readback`, ausser das Geraet
+    /// ist inzwischen verloren (`DeviceLost`).
+    pub fn render_to_rgba8(
+        &self,
+        gpu: &Gpu,
+        src: &SourceTexture,
+        p: &DevelopParams,
+    ) -> Result<Vec<u8>, GpuError> {
+        gpu.check_lost()?;
         let (w, h) = (src.width, src.height);
         let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("develop-readback-target"),
@@ -214,15 +231,24 @@ impl Developer {
         );
         gpu.queue.submit([encoder.finish()]);
         let slice = buffer.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |r| {
-            r.expect("Readback-Puffer nicht abbildbar");
+        let (tx, rx) = mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            // Der Empfaenger lebt bis nach dem Poll; ein Fehler hier waere egal.
+            let _ = tx.send(r);
         });
+        // Bevorzugt DeviceLost, wenn der Callback den Verlust inzwischen meldet.
+        let fehler = |text: String| gpu.check_lost().err().unwrap_or(GpuError::Readback(text));
         gpu.device
             .poll(wgpu::PollType::wait_indefinitely())
-            .expect("GPU-Poll fehlgeschlagen");
+            .map_err(|e| fehler(format!("Warten auf die GPU: {e}")))?;
+        match rx.try_recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(fehler(format!("Puffer nicht abbildbar: {e}"))),
+            Err(_) => return Err(fehler("Puffer wurde nicht abgebildet".into())),
+        }
         let mapped = slice
             .get_mapped_range()
-            .expect("Readback-Puffer nicht lesbar");
+            .map_err(|e| fehler(format!("Puffer nicht lesbar: {e}")))?;
         let mut out = Vec::with_capacity((row * h) as usize);
         for y in 0..h as usize {
             let start = y * padded as usize;
@@ -230,7 +256,7 @@ impl Developer {
         }
         drop(mapped);
         buffer.unmap();
-        out
+        Ok(out)
     }
 
     #[allow(clippy::too_many_arguments)]

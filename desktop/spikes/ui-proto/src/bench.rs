@@ -391,7 +391,10 @@ impl Bench {
             let src = SourceTexture::upload(gpu, &img).map_err(|e| e.to_string())?;
             // Nearest: jedes Bildschirm-Pixel trifft genau ein Texel.
             let t = DevTarget::new(gpu, rs, (w, h), wgpu::FilterMode::Nearest);
-            editor.developer.render(gpu, &src, &params, &t.view, [w, h]);
+            editor
+                .developer
+                .render(gpu, &src, &params, &t.view, [w, h])
+                .map_err(|e| e.to_string())?;
             self.golden_target = Some(t);
             Ok(())
         })();

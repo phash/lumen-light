@@ -54,6 +54,7 @@ fn farbrampe() -> Rgb16Image {
 fn rendere(gpu: &Gpu, dev: &Developer, img: &Rgb16Image, a: &Adjustments) -> Vec<u8> {
     let src = SourceTexture::upload(gpu, img).expect("Upload");
     dev.render_to_rgba8(gpu, &src, &DevelopParams::from_adjustments(a))
+        .expect("Rendern")
 }
 
 fn max_abweichung(a: &[u8], b: &[u8]) -> u8 {

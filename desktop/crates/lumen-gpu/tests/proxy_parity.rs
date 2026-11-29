@@ -81,6 +81,7 @@ fn rendere(gpu: &Gpu, dev: &Developer, img: &Rgb16Image, set: &GoldenSet) -> Vec
         &src,
         &DevelopParams::from_adjustments(&set.adjustments),
     )
+    .expect("Rendern")
 }
 
 /// Tabelle, Zusammenfassung; mit `gates` Anzahl und Toleranz pruefen.

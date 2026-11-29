@@ -1,14 +1,22 @@
-//! Fehlertyp fuer GPU-Initialisierung und Upload.
+//! Fehlertyp fuer GPU-Initialisierung, Upload, Rendern und Readback.
 
 use thiserror::Error;
 
-/// Fehler beim Anlegen des GPU-Geraets oder beim Hochladen der Quelle.
+/// Fehler der GPU-Schicht. Die Texte sind fuer die Anzeige gedacht.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum GpuError {
-    #[error("Kein passender GPU-Adapter gefunden (Vulkan/DX12/GL-Treiber pruefen)")]
+    #[error("Kein passender GPU-Adapter gefunden (Vulkan-, DX12- oder GL-Treiber prüfen).")]
     NoAdapter,
-    #[error("GPU-Geraet konnte nicht angelegt werden: {0}")]
+    #[error("GPU-Gerät konnte nicht angelegt werden: {0}")]
     RequestDevice(String),
-    #[error("Bild {width}x{height} ist groesser als das Texturlimit der GPU ({max} px)")]
+    #[error("Bild {width}×{height} ist größer als das Texturlimit der GPU ({max} px).")]
     TextureTooLarge { width: u32, height: u32, max: u32 },
+    #[error("Das Bild hat keine Pixel (Breite oder Höhe 0).")]
+    EmptyImage,
+    #[error("Bilddaten passen nicht zur Größe: {expected} Werte erwartet, {got} erhalten.")]
+    BadLength { expected: usize, got: usize },
+    #[error("Ergebnis konnte nicht von der GPU gelesen werden: {0}")]
+    Readback(String),
+    #[error("Die Verbindung zur GPU ist verloren gegangen: {0}")]
+    DeviceLost(String),
 }

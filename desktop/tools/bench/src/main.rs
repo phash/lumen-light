@@ -229,7 +229,8 @@ fn bench_frame(src_img: &Rgb16Image) -> Result<Value, String> {
             ..Adjustments::new_image()
         });
         let t = Instant::now();
-        dev.render(&gpu, &src, &p, &view, [proxy.width, proxy.height]);
+        dev.render(&gpu, &src, &p, &view, [proxy.width, proxy.height])
+            .map_err(|e| e.to_string())?;
         gpu.device
             .poll(wgpu::PollType::wait_indefinitely())
             .map_err(|e| e.to_string())?;
