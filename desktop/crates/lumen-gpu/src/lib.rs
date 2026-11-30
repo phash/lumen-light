@@ -2,7 +2,8 @@
 //!
 //! WGSL-Port des Fragment-Shaders aus `frontend/src/editor/shaders.ts`.
 //! Eingang ist `lumen_core::adjustments::Adjustments` ueber `DevelopParams`;
-//! welche Stufen das WGSL noch nicht kann, sagt `pending_stages`.
+//! welche Stufen das WGSL noch nicht kann, sagt `pending_stages` (seit N3
+//! nur noch die N5-Stufen; die Tonkurve ist Stufe 7c ueber eine LUT-Textur).
 //! `HistogramPass` zaehlt die Ausgabetextur per Compute-Shader,
 //! `GpuTimer` misst die GPU-Zeit des Develop-Passes (`core_p95`).
 

@@ -1,8 +1,9 @@
 //! Render-Pipeline fuer `develop.wgsl`.
 
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
 
 use lumen_core::adjustments::Adjustments;
+use lumen_core::tone_curve::{TONE_CURVE_LUT_SIZE, compute_tone_curve_lut};
 use wgpu::util::DeviceExt;
 
 use crate::device::{Gpu, SourceTexture};
@@ -12,6 +13,17 @@ use crate::shader::develop_wgsl;
 use crate::timer::GpuTimer;
 
 const READBACK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+/// Identitaets-LUT (Eintrag i = i), wie die WebGL-Textur beim Anlegen.
+fn identity_lut() -> [u8; TONE_CURVE_LUT_SIZE] {
+    std::array::from_fn(|i| i as u8)
+}
+
+/// Zuletzt hochgeladene Tonkurven-LUT und Zahl der Uploads seit `new`.
+struct LutState {
+    last: [u8; TONE_CURVE_LUT_SIZE],
+    uploads: u64,
+}
 
 /// Entwickelt eine Quelltextur mit `DevelopParams` in ein Ziel.
 ///
@@ -26,6 +38,13 @@ pub struct Developer {
     uniforms: wgpu::Buffer,
     /// HSL-Mischer-Tabelle (`HslLut`, Binding 3).
     hsl_lut: wgpu::Buffer,
+    /// Tonkurven-LUT 256x1 `R8Unorm` (Binding 4). Kein Sampler: der Shader
+    /// liest per `textureLoad` und interpoliert selbst (LINEAR, CLAMP_TO_EDGE).
+    curve_lut: wgpu::Texture,
+    curve_view: wgpu::TextureView,
+    /// Inhalt von `curve_lut`; hochgeladen wird nur bei Aenderung (wie
+    /// `webgl.ts:uploadToneCurveLut`). Mutex, damit `render*` `&self` bleibt.
+    curve_state: Mutex<LutState>,
 }
 
 impl Developer {
@@ -87,6 +106,16 @@ impl Developer {
                         min_binding_size: wgpu::BufferSize::new(
                             std::mem::size_of::<HslLut>() as u64
                         ),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
                     },
                     count: None,
                 },
@@ -154,6 +183,27 @@ impl Developer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        // Wie die WebGL-LUT: R8, beim Anlegen Identitaet.
+        let curve_lut = device.create_texture_with_data(
+            &gpu.queue,
+            &wgpu::TextureDescriptor {
+                label: Some("develop-curve-lut"),
+                size: wgpu::Extent3d {
+                    width: TONE_CURVE_LUT_SIZE as u32,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            &identity_lut(),
+        );
+        let curve_view = curve_lut.create_view(&wgpu::TextureViewDescriptor::default());
         Developer {
             pipeline,
             readback_pipeline,
@@ -161,7 +211,61 @@ impl Developer {
             sampler,
             uniforms,
             hsl_lut,
+            curve_lut,
+            curve_view,
+            curve_state: Mutex::new(LutState {
+                last: identity_lut(),
+                uploads: 0,
+            }),
         }
+    }
+
+    /// Nur fuer Tests: wie oft die Tonkurven-LUT seit `new` hochgeladen wurde.
+    #[doc(hidden)]
+    pub fn __lut_uploads(&self) -> u64 {
+        self.lut_state().uploads
+    }
+
+    fn lut_state(&self) -> std::sync::MutexGuard<'_, LutState> {
+        // Ein Panik-Abbruch waehrend eines Uploads hinterlaesst einen
+        // gueltigen Zustand (nur Kopie + Zaehler), daher Vergiftung ignorieren.
+        self.curve_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Laedt die LUT fuer `a` hoch, wenn sie sich von der letzten
+    /// unterscheidet. Ohne Kurve gilt die Identitaet.
+    fn upload_curve_lut(&self, gpu: &Gpu, a: &Adjustments) {
+        let lut = match &a.tone_curve {
+            Some(k) => compute_tone_curve_lut(k),
+            None => identity_lut(),
+        };
+        let mut state = self.lut_state();
+        if state.last == lut {
+            return;
+        }
+        gpu.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.curve_lut,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &lut,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(TONE_CURVE_LUT_SIZE as u32),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: TONE_CURVE_LUT_SIZE as u32,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        state.last = lut;
+        state.uploads += 1;
     }
 
     /// Rendert in `target` (Format = `out_format` aus `new`), Groesse `size`.
@@ -354,6 +458,7 @@ impl Developer {
             0,
             bytemuck::bytes_of(&HslLut::new(&uniforms)),
         );
+        self.upload_curve_lut(gpu, &p.adjustments);
         let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("develop-bg"),
             layout: &self.layout,
@@ -373,6 +478,10 @@ impl Developer {
                 wgpu::BindGroupEntry {
                     binding: 3,
                     resource: self.hsl_lut.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&self.curve_view),
                 },
             ],
         });

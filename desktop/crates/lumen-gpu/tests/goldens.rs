@@ -3,7 +3,7 @@
 //! Welche Paare (Fixture, Set) es gibt, sagt Ruling R7: alle Sets fuer
 //! `R7_VOLL`, fuer die uebrigen Fixtures nur `R7_BASIS`. Ob ein Set laeuft,
 //! folgt aus seinen Adjustments (`pending_stages`), nicht aus dem
-//! `spike`-Flag; `UMSETZBAR_N2` haelt die erwartete Liste explizit fest
+//! `spike`-Flag; `UMSETZBAR_N3` haelt die erwartete Liste explizit fest
 //! (Ruling 3), damit ein falsches `pending_stages` das Gate nicht still
 //! verkleinert.
 
@@ -26,8 +26,9 @@ const R7_VOLL: [&str; 2] = ["Nikon_D7100", "Nikon_1_S2_portrait"];
 /// R7: Sets fuer alle uebrigen Fixtures.
 const R7_BASIS: [&str; 3] = ["neutral-pv2", "neutral-pv1", "combo-pv2"];
 
-/// Ruling 3: die Sets, die N2 umsetzt (15 Spike-Sets + Dynamik, Saettigung, HSL).
-const UMSETZBAR_N2: [&str; 18] = [
+/// Die Sets, die das WGSL nach N3 umsetzt: N2 (15 Spike-Sets + Dynamik,
+/// Saettigung, HSL; Ruling 3) plus die Tonkurve (Stufe 7c).
+const UMSETZBAR_N3: [&str; 19] = [
     "neutral-pv2",
     "neutral-pv1",
     "exposure-p2",
@@ -46,14 +47,15 @@ const UMSETZBAR_N2: [&str; 18] = [
     "vibrance-p100",
     "saturation-m100",
     "hsl-mix",
+    "curve-s",
 ];
 
 /// Sets, deren Stufe das WGSL noch nicht hat, obwohl sie zum Meilenstein
 /// gehoeren. Seit Task 9 (Stufe 7/7b im WGSL) leer.
 const NOCH_NICHT_IM_SHADER: [&str; 0] = [];
 
-/// Ende-von-N2-Pruefung neben der Formel: 18 Sets x 2 + 3 Basis-Sets x 6.
-const GEPRUEFT_N2: usize = 54;
+/// Ende-von-N3-Pruefung neben der Formel: 19 Sets x 2 + 3 Basis-Sets x 6.
+const GEPRUEFT_N3: usize = 56;
 
 #[test]
 fn de_modus_wird_aus_env_wert_gelesen() {
@@ -186,14 +188,14 @@ fn erwartete_anzahl_aus_r7() {
         })
         .sum();
     assert_eq!(erwartet, umsetzbar_paare, "Formel gegen Aufzaehlung");
-    assert_eq!(erwartet, GEPRUEFT_N2, "Ende N2: Formel");
+    assert_eq!(erwartet, GEPRUEFT_N3, "Ende N3: Formel");
     eprintln!("R7-Paare {paare}, davon umsetzbar {erwartet}");
 }
 
 #[test]
 fn umsetzbare_ids_explizit() {
     let sets = load_sets(&golden_root());
-    let mut erwartet: Vec<String> = UMSETZBAR_N2
+    let mut erwartet: Vec<String> = UMSETZBAR_N3
         .iter()
         .filter(|id| !NOCH_NICHT_IM_SHADER.contains(id))
         .map(|id| (*id).to_owned())
@@ -201,7 +203,7 @@ fn umsetzbare_ids_explizit() {
     erwartet.sort();
     assert_eq!(umsetzbare_ids(&sets), erwartet);
     // Jede ID der Listen existiert in sets.json.
-    for id in UMSETZBAR_N2.iter().chain(NOCH_NICHT_IM_SHADER.iter()) {
+    for id in UMSETZBAR_N3.iter().chain(NOCH_NICHT_IM_SHADER.iter()) {
         assert!(sets.iter().any(|s| s.id == *id), "{id} fehlt in sets.json");
     }
 }
@@ -289,14 +291,14 @@ fn umsetzbare_sets_treffen_goldens() {
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
-        let mut erwartet: Vec<String> = UMSETZBAR_N2
+        let mut erwartet: Vec<String> = UMSETZBAR_N3
             .iter()
             .filter(|id| !NOCH_NICHT_IM_SHADER.contains(id))
             .map(|id| (*id).to_owned())
             .collect();
         erwartet.sort();
-        assert_eq!(ids, erwartet, "gepruefte Set-IDs gegen UMSETZBAR_N2");
-        assert_eq!(results.len(), GEPRUEFT_N2, "Ende N2: Anzahl Vergleiche");
+        assert_eq!(ids, erwartet, "gepruefte Set-IDs gegen UMSETZBAR_N3");
+        assert_eq!(results.len(), 56, "Ende N3: Anzahl Vergleiche");
         assert!(portrait_checked, "kein Hochformat-Fixture geprueft");
     }
     pruefe_gates(&results, de_modus, de_grenze);

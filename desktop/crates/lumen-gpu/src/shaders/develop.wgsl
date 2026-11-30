@@ -1,11 +1,11 @@
 // WGSL-Port des Fragment-Shaders aus frontend/src/editor/shaders.ts (GLSL ES 3.00).
 //
-// N2-Umfang: Quelle lesen -> Weissabgleich -> Belichtung -> toneProcessV1
-// bzw. toneProcessV2 -> Saettigung/Dynamik/HSL-Mischer (7/7b) -> sRGB-
-// Ausgabe. Reihenfolge, Klemmungen und Konstanten 1:1 wie im GLSL.
+// Umfang (N3): Quelle lesen -> Weissabgleich -> Belichtung -> toneProcessV1
+// bzw. toneProcessV2 -> Saettigung/Dynamik/HSL-Mischer (7/7b) -> Tonkurve
+// (7c) -> sRGB-Ausgabe. Reihenfolge, Klemmungen und Konstanten 1:1 wie im GLSL.
 // Ausgelassene Stufen sind mit "N<Meilenstein>:" markiert; mit ihren
-// Neutralwerten (bypass=false, Linse 0, keine Masken, hsl null, toneCurve
-// null, uvTransform Identitaet) sind sie im GLSL ohne Wirkung.
+// Neutralwerten (bypass=false, Linse 0, keine Masken, uvTransform
+// Identitaet) sind sie im GLSL ohne Wirkung.
 //
 // Der Shader schreibt sRGB-kodierte Werte in ein Unorm-Ziel (kein *Srgb-
 // Format), wie WebGL in den RGBA8-Drawingbuffer.
@@ -28,7 +28,8 @@ struct Params {
   vibrance: f32,
   saturation: f32,
   process_version: u32,
-  _pad0: u32,
+  // 1 = Stufe 7c aktiv (toneCurve gesetzt, auch Identitaet).
+  tone_curve_active: u32,
   target_size: vec2<f32>,
   _pad1: vec2<f32>,
   // 8 Kanaele je Achse (Reihenfolge HslChannel::ALL), Kanal i = [i / 4][i % 4].
@@ -51,6 +52,10 @@ struct HslLut {
 @group(0) @binding(3) var<uniform> hsl_lut: HslLut;
 @group(0) @binding(1) var src_tex: texture_2d<f32>;
 @group(0) @binding(2) var src_sampler: sampler;
+// Tonkurven-LUT 256x1 R8Unorm (lumen_core::tone_curve::compute_tone_curve_lut),
+// in Stufe 7c per textureLoad gelesen und in f32 interpoliert. Ohne Kurve:
+// Identitaet.
+@group(0) @binding(4) var curve_lut: texture_2d<f32>;
 
 // Fullscreen-Triangle: (-1,-1), (3,-1), (-1,3).
 @vertex
@@ -287,7 +292,22 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     }
     c = hsl_to_rgb(hsl);
   }
-  // N3: 7c. Tonkurve.
+  // 7c. Tonkurve (Luminanz). Die LUT rechnet lumen-core (monotone Hermite).
+  // Gelesen wird wie texture(u_toneCurveLut, vec2(L, 0.5)) mit LINEAR und
+  // CLAMP_TO_EDGE (GLES-Formel), aber in f32 per textureLoad: llvmpipe
+  // filtert R8 sonst auf 1/255 gerundet, und newL / L verstaerkt das in
+  // dunklen Pixeln.
+  if (u.tone_curve_active == 1u) {
+    let curve_l = luminance(c);
+    let curve_x = curve_l * 256.0 - 0.5;
+    let curve_i = floor(curve_x);
+    let curve_a = textureLoad(curve_lut, vec2<u32>(u32(clamp(curve_i, 0.0, 255.0)), 0u), 0).r;
+    let curve_b = textureLoad(curve_lut, vec2<u32>(u32(clamp(curve_i + 1.0, 0.0, 255.0)), 0u), 0).r;
+    let curve_new_l = mix(curve_a, curve_b, curve_x - curve_i);
+    if (curve_l > 1e-4) {
+      c = clamp(c * curve_new_l / curve_l, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+  }
   // N5: 7c2. Highlight-Recovery, 7d. Sharpening, 7e. Local Contrast.
 
   // 8. Vignette: mit u_lensVignette = 0 bleibt nur die Klemmung.

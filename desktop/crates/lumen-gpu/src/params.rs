@@ -40,7 +40,9 @@ pub struct Uniforms {
     pub vibrance: f32,
     pub saturation: f32,
     pub process_version: u32,
-    pub _pad0: u32,
+    /// 1 = Stufe 7c (Tonkurve) aktiv, sobald `tone_curve` gesetzt ist, auch
+    /// fuer die Identitaetskurve (`webgl.ts:736`); 0 bei `None`.
+    pub tone_curve_active: u32,
     /// Zielgroesse in Pixeln: uv = Fragment-Position / target_size.
     pub target_size: [f32; 2],
     pub _pad1: [f32; 2],
@@ -84,7 +86,7 @@ impl Uniforms {
             vibrance: a.vibrance as f32,
             saturation: a.saturation as f32,
             process_version: u32::from(u8::from(normalize_process_version(a.process_version))),
-            _pad0: 0,
+            tone_curve_active: u32::from(a.tone_curve.is_some()),
             target_size: [target_size[0] as f32, target_size[1] as f32],
             _pad1: [0.0; 2],
             hsl_hue,
@@ -141,7 +143,6 @@ impl HslLut {
 /// Stufen des WebGL-Shaders, die das WGSL noch nicht kann.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PendingStage {
-    ToneCurve,
     HighlightRecovery,
     Sharpening,
     LocalContrast,
@@ -152,7 +153,6 @@ impl PendingStage {
     /// Meilenstein, in dem die Stufe kommt (Spec-Tabelle, Ruling 3).
     pub fn milestone(self) -> &'static str {
         match self {
-            PendingStage::ToneCurve => "N3",
             PendingStage::HighlightRecovery
             | PendingStage::Sharpening
             | PendingStage::LocalContrast
@@ -163,7 +163,6 @@ impl PendingStage {
     /// Deutsche Bezeichnung fuer SKIP-Meldungen.
     pub fn label(self) -> &'static str {
         match self {
-            PendingStage::ToneCurve => "Tonkurve",
             PendingStage::HighlightRecovery => "Lichter-Rettung",
             PendingStage::Sharpening => "Schaerfen",
             PendingStage::LocalContrast => "Lokaler Kontrast",
@@ -178,14 +177,10 @@ const STAGE_THRESHOLD: f64 = 0.001;
 /// Stufen, die `a` im WebGL aktiviert, die das WGSL aber noch nicht hat.
 /// Leer = das WGSL rendert `a` wie der WebGL-Renderer.
 ///
-/// `ToneCurve` schon bei `Some`, auch fuer die Identitaetskurve: `webgl.ts:736`
-/// schaltet die LUT mit `toneCurve === null ? 0 : 1` ein, und die R8-LUT
-/// quantisiert. Die Schwellen der uebrigen Stufen wie im GLSL.
+/// Die Tonkurve (Stufe 7c) kann das WGSL seit N3 und ist nie ausstehend.
+/// Die Schwellen der uebrigen Stufen wie im GLSL.
 pub fn pending_stages(a: &Adjustments) -> Vec<PendingStage> {
     let mut out = Vec::new();
-    if a.tone_curve.is_some() {
-        out.push(PendingStage::ToneCurve);
-    }
     if a.highlight_recovery > STAGE_THRESHOLD {
         out.push(PendingStage::HighlightRecovery);
     }
@@ -223,7 +218,7 @@ mod tests {
             ("vibrance", offset_of!(Uniforms, vibrance)),
             ("saturation", offset_of!(Uniforms, saturation)),
             ("process_version", offset_of!(Uniforms, process_version)),
-            ("_pad0", offset_of!(Uniforms, _pad0)),
+            ("tone_curve_active", offset_of!(Uniforms, tone_curve_active)),
             ("target_size", offset_of!(Uniforms, target_size)),
             ("_pad1", offset_of!(Uniforms, _pad1)),
             ("hsl_hue", offset_of!(Uniforms, hsl_hue)),
@@ -261,6 +256,45 @@ mod tests {
         assert_eq!(wgsl, rust);
         assert_eq!(*span as usize, size_of::<Uniforms>());
         assert_eq!(size_of::<Uniforms>(), 160);
+        assert_eq!(offset_of!(Uniforms, tone_curve_active), 44);
+    }
+
+    fn s_kurve() -> ToneCurve {
+        ToneCurve {
+            points: [(0.0, 0.0), (0.25, 0.18), (0.75, 0.85), (1.0, 1.0)]
+                .into_iter()
+                .map(|(x, y)| ToneCurvePoint { x, y })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn kurve_aktiv_auch_bei_identitaet() {
+        // Wie webgl.ts:736: aktiv bei jeder Kurve, auch der Identitaet.
+        let aktiv = |kurve: Option<ToneCurve>| {
+            let a = Adjustments {
+                tone_curve: kurve,
+                ..Adjustments::new_image()
+            };
+            Uniforms::new(&DevelopParams::from_adjustments(&a), [1, 1]).tone_curve_active
+        };
+        assert_eq!(aktiv(None), 0);
+        assert_eq!(aktiv(Some(ToneCurve::identity())), 1);
+        assert_eq!(aktiv(Some(s_kurve())), 1);
+    }
+
+    #[test]
+    fn ausstehende_stufen_ohne_kurve() {
+        // Seit N3 (Stufe 7c im WGSL) meldet pending_stages die Kurve nie.
+        assert!(pending_stages(&mit(|a| a.tone_curve = Some(s_kurve()))).is_empty());
+        assert!(pending_stages(&mit(|a| a.tone_curve = Some(ToneCurve::identity()))).is_empty());
+        assert_eq!(
+            pending_stages(&mit(|a| {
+                a.tone_curve = Some(s_kurve());
+                a.sharpness = 0.5;
+            })),
+            [PendingStage::Sharpening]
+        );
     }
 
     #[test]
@@ -367,21 +401,6 @@ mod tests {
             pending_stages(&mit(|a| a.highlight_recovery = 1.0)),
             [PendingStage::HighlightRecovery]
         );
-        let s_kurve = ToneCurve {
-            points: [(0.0, 0.0), (0.25, 0.18), (0.75, 0.85), (1.0, 1.0)]
-                .into_iter()
-                .map(|(x, y)| ToneCurvePoint { x, y })
-                .collect(),
-        };
-        assert_eq!(
-            pending_stages(&mit(|a| a.tone_curve = Some(s_kurve))),
-            [PendingStage::ToneCurve]
-        );
-        // Auch die Identitaetskurve schaltet im WebGL die R8-LUT ein (webgl.ts:736).
-        assert_eq!(
-            pending_stages(&mit(|a| a.tone_curve = Some(ToneCurve::identity()))),
-            [PendingStage::ToneCurve]
-        );
         // Dynamik, Saettigung und HSL gehoeren zu N2 und sind nie ausstehend.
         assert!(
             pending_stages(&mit(|a| {
@@ -391,7 +410,6 @@ mod tests {
             }))
             .is_empty()
         );
-        assert_eq!(PendingStage::ToneCurve.milestone(), "N3");
         assert_eq!(PendingStage::Sharpening.milestone(), "N5");
     }
 
