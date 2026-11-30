@@ -1,0 +1,117 @@
+//! Stabile Test-IDs (Spec „Barrierefreiheit“, Manuel R6): exakt die Namen der
+//! Web-`data-testid`, gesetzt als AccessKit `author_id` (`a11y::set_test_id`).
+//! IDs ohne Web-Gegenstueck haben neue Namen im selben Stil.
+
+use lumen_core::adjustments::{AdjustmentKey, HslAxisKind, HslChannel};
+
+/// Legt die statischen IDs an und sammelt sie in `all_static()`.
+macro_rules! test_ids {
+    ($($(#[$m:meta])* $name:ident = $value:literal;)*) => {
+        $($(#[$m])* pub const $name: &str = $value;)*
+
+        /// Alle statischen IDs (ohne die erzeugten je Regler/Kanal/Punkt).
+        pub fn all_static() -> &'static [&'static str] {
+            &[$($name),*]
+        }
+    };
+}
+
+test_ids! {
+    /// Viewport (`Canvas.tsx:444`).
+    EDITOR_CANVAS = "editor-canvas";
+
+    // Werkzeugleiste (`EditorToolbar.tsx:98-238`).
+    EDITOR_BYPASS = "editor-bypass";
+    EDITOR_AUTO_TONE = "editor-auto-tone";
+    EDITOR_AUTO_WB = "editor-auto-wb";
+    EDITOR_COMPARE_TOGGLE = "editor-compare-toggle";
+    EDITOR_WB_PICKER = "editor-wb-picker";
+    EDITOR_RESET_VIEW = "editor-reset-view";
+    EDITOR_UNDO = "editor-undo";
+    EDITOR_REDO = "editor-redo";
+    EDITOR_HELP = "editor-help";
+
+    // Sektionskoepfe (`EditorSidebar.tsx:227`, `:323`, `:336`).
+    SECTION_LIGHT_TOGGLE = "editor-section-licht-toggle";
+    SECTION_COLOR_TOGGLE = "editor-section-farbe-toggle";
+    SECTION_HSL_TOGGLE = "editor-section-hsl-toggle";
+    SECTION_CURVE_TOGGLE = "editor-section-tone-curve-toggle";
+
+    // HSL (`HslPanel.tsx`).
+    HSL_PANEL = "hsl-panel";
+    HSL_RESET = "hsl-reset";
+
+    // Tonkurve (`ToneCurvePanel.tsx`).
+    TONE_CURVE_PANEL = "tone-curve-panel";
+    /// Kurvenflaeche.
+    TONE_CURVE_SVG = "tone-curve-svg";
+    TONE_CURVE_ADD_POINT = "tone-curve-add-point";
+    TONE_CURVE_RESET = "tone-curve-reset";
+
+    // Seitenleiste.
+    EDITOR_RESET_ALL = "editor-reset-all";
+    PROCESS_VERSION_NOTICE = "process-version-notice";
+    PROCESS_VERSION_UPGRADE = "process-version-upgrade";
+    HISTOGRAM = "histogram";
+
+    // Vergleich (`CompareSplitOverlay.tsx`).
+    COMPARE_OVERLAY = "compare-overlay";
+    COMPARE_BAR = "compare-bar";
+
+    // Banner (`EditorBanners.tsx`) und Speicherstatus (`Editor.tsx:438`).
+    EDITOR_ERROR = "editor-error";
+    EDITOR_ERROR_DISMISS = "editor-error-dismiss";
+    EDITOR_DECODING = "editor-decoding";
+    EDITOR_CAMERA_INFO = "editor-camera-info";
+    AUTOSAVE_STATUS = "autosave-status";
+
+    // Ohne Web-Gegenstueck (Entscheidung des Builders).
+    EDITOR_HE_NOTICE = "editor-he-notice";
+    EDITOR_PENDING_STAGES = "editor-pending-stages";
+    EDITOR_SIDECAR_NOTICE = "editor-sidecar-notice";
+    EDITOR_RESTART_NOTICE = "editor-restart-notice";
+    EDITOR_SOFTWARE_NOTICE = "editor-software-notice";
+    /// Knopf „Datei öffnen …“ im Leerzustand.
+    EDITOR_OPEN_FILE = "editor-open-file";
+    EDITOR_FOLDER_POSITION = "editor-folder-position";
+    MENU_FILE = "editor-menu-datei";
+    MENU_EDIT = "editor-menu-bearbeiten";
+    MENU_VIEW = "editor-menu-ansicht";
+    MENU_PLUGINS = "editor-menu-plugins";
+    MENU_HELP = "editor-menu-hilfe";
+}
+
+/// Regler (`Slider.tsx:125`): `slider-<key>` mit dem Wire-Namen.
+pub fn slider(key: AdjustmentKey) -> String {
+    format!("slider-{}", key.wire_name())
+}
+
+/// Wertanzeige des Reglers (`Slider.tsx:134`).
+pub fn slider_value(key: AdjustmentKey) -> String {
+    format!("slider-{}-value", key.wire_name())
+}
+
+/// Griff des Reglers (`Slider.tsx:169`).
+pub fn slider_thumb(key: AdjustmentKey) -> String {
+    format!("slider-{}-thumb", key.wire_name())
+}
+
+/// Achs-Umschalter (`HslPanel.tsx:78`).
+pub fn hsl_axis(axis: HslAxisKind) -> String {
+    format!("hsl-axis-{}", axis.wire_name())
+}
+
+/// Zeile eines Kanals (`HslPanel.tsx:103`).
+pub fn hsl_row(axis: HslAxisKind, channel: HslChannel) -> String {
+    format!("hsl-row-{}-{}", axis.wire_name(), channel.wire_name())
+}
+
+/// Regler eines Kanals (`HslPanel.tsx:119`).
+pub fn hsl_slider(axis: HslAxisKind, channel: HslChannel) -> String {
+    format!("hsl-slider-{}-{}", axis.wire_name(), channel.wire_name())
+}
+
+/// Kurvenpunkt mit Index (`ToneCurvePanel.tsx:291`).
+pub fn tone_curve_point(index: usize) -> String {
+    format!("tone-curve-point-{index}")
+}

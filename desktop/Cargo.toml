@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
-# Ruling R2: crates/* und tools/*. spikes/* bleiben draussen.
-members = ["crates/*", "tools/*"]
+# Ruling R2: crates/* und tools/*, ab N3 app/*. spikes/* bleiben draussen.
+members = ["crates/*", "tools/*", "app/*"]
 exclude = ["spikes"]
 
 [workspace.package]
@@ -47,6 +47,19 @@ schemars = "=1.2.3"
 # Nur unter Windows (app_dirs: SHGetKnownFolderPath, CoTaskMemFree).
 windows-sys = { version = "=0.61.2", features = ["Win32_UI_Shell", "Win32_System_Com", "Win32_Foundation"] }
 serde-saphyr = { version = "=2.1.1", default-features = false, features = ["serialize", "deserialize"] }
+# N3 Editor-App (Spec „Rahmenbedingungen“): eframe nur mit wgpu, wayland, x11,
+# accesskit; ohne default_fonts, clipboard, persistence, links, system_fonts.
+# eframe und wgpu werden nur gemeinsam angehoben (egui-wgpu 0.37.0 haengt an
+# wgpu 30.0.2).
+eframe = { version = "=0.37.0", default-features = false, features = ["wgpu", "wayland", "x11", "accesskit"] }
+egui = { version = "=0.37.0", default-features = false }
+egui-wgpu = { version = "=0.37.0", default-features = false }
+# rfd kommt mit seinem ersten Nutzer (Task 13, Ruling Task 11) als
+# `rfd = "=0.17.2"` dazu: Standard-Features xdg-portal und wayland; nie gtk3.
+# Direkt nur fuer den GNOME-Fensterrahmen ohne Schrift-Abhaengigkeit.
+winit = { version = "=0.30.13", default-features = false, features = ["wayland-csd-adwaita-notitle"] }
+# Test: Harness::new_eframe braucht das Feature eframe; ohne wgpu/snapshot.
+egui_kittest = { version = "=0.37.0", features = ["eframe"] }
 
 # Abhaengigkeiten auch im Debug-Profil optimiert bauen (Decode-Tests sonst traege).
 [profile.dev.package."*"]
