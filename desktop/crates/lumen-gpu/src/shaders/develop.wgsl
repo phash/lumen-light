@@ -54,9 +54,10 @@ struct HslLut {
 @group(0) @binding(3) var<uniform> hsl_lut: HslLut;
 @group(0) @binding(1) var src_tex: texture_2d<f32>;
 @group(0) @binding(2) var src_sampler: sampler;
-// Tonkurven-LUT 256x1 R8Unorm (lumen_core::tone_curve::compute_tone_curve_lut),
-// in Stufe 7c per textureLoad gelesen und in f32 interpoliert. Ohne Kurve:
-// Identitaet.
+// Tonkurven-LUT (lumen_core::tone_curve::compute_tone_curve_lut) gepackt als
+// 257x1 Rg8Unorm: Texel k = (lut[clamp(k-1)], lut[clamp(k)]), siehe
+// pipeline.rs packed_curve_lut. Stufe 7c liest per textureLoad und
+// interpoliert in f32. Ohne Kurve: Identitaet.
 @group(0) @binding(4) var curve_lut: texture_2d<f32>;
 
 // Fullscreen-Triangle: (-1,-1), (3,-1), (-1,3).
@@ -121,38 +122,21 @@ fn rgb_to_hsl(c: vec3<f32>) -> vec3<f32> {
   return vec3<f32>(h, s, l);
 }
 
-// h2r aus shaders.ts: t wird einmal um 1 verschoben, nicht per mod.
-fn h2r(p: f32, q: f32, t_in: f32) -> f32 {
-  var t = t_in;
-  if (t < 0.0) {
-    t += 1.0;
-  }
-  if (t > 1.0) {
-    t -= 1.0;
-  }
-  if (t < 1.0 / 6.0) {
-    return p + (q - p) * 6.0 * t;
-  }
-  if (t < 0.5) {
-    return q;
-  }
-  if (t < 2.0 / 3.0) {
-    return p + (q - p) * (2.0 / 3.0 - t) * 6.0;
-  }
-  return p;
-}
-
-// hslToRgb aus shaders.ts.
+// hslToRgb aus shaders.ts, die drei h2r als ein vec3 ohne Verzweigung
+// (Task 9, UHD 630): t einmal um 1 verschoben wie in h2r, dann
+// p + (q - p) * clamp(min(6t, 4 - 6t), 0, 1) = die vier Abschnitte von h2r
+// (6t bis 1/6, q bis 1/2, 6 (2/3 - t) bis 2/3, sonst p).
 fn hsl_to_rgb(hsl: vec3<f32>) -> vec3<f32> {
   let h = hsl.x;
   let s = hsl.y;
   let l = hsl.z;
-  if (s < 1e-6) {
-    return vec3<f32>(l);
-  }
   let q = select(l + s - l * s, l * (1.0 + s), l < 0.5);
   let p = 2.0 * l - q;
-  return vec3<f32>(h2r(p, q, h + 1.0 / 3.0), h2r(p, q, h), h2r(p, q, h - 1.0 / 3.0));
+  var t = vec3<f32>(h + 1.0 / 3.0, h, h - 1.0 / 3.0);
+  t = select(t, t + 1.0, t < vec3<f32>(0.0));
+  t = select(t, t - 1.0, t > vec3<f32>(1.0));
+  let k = clamp(min(6.0 * t, 4.0 - 6.0 * t), vec3<f32>(0.0), vec3<f32>(1.0));
+  return select(p + (q - p) * k, vec3<f32>(l), s < 1e-6);
 }
 
 // ----- Prozessversion 1: Tonwertarbeit im Display-Raum (toneProcessV1). -----
@@ -182,9 +166,11 @@ fn tone_process_v1(lin: vec3<f32>, eff_contrast: f32) -> vec3<f32> {
 // Konstanten TM_* = TONEMAP_GLSL_CONSTANTS in frontend/src/editor/tonemap.ts;
 // sie stehen im generierten Prelude (lumen_core::tonemap, shader.rs).
 
-// Log-Belichtung relativ zu Mittelgrau.
-fn tm_ev(lin: vec3<f32>) -> f32 {
-  return log2(max(luminance(lin), TM_EPS) / TM_PIVOT);
+// Log-Belichtung relativ zu Mittelgrau ohne die TM_EPS-Klemme:
+// tm_ev = max(tm_log_y, log2(TM_EPS / TM_PIVOT)), weil log2 monoton ist. 1e-30 haelt
+// log2 bei Y = 0 endlich.
+fn tm_log_y(lin: vec3<f32>) -> f32 {
+  return log2(max(luminance(lin), 1e-30) / TM_PIVOT);
 }
 
 // Schulter: Identitaet bis zum Knie, danach C1-stetiger Potenz-Auslauf gegen 1.
@@ -198,17 +184,22 @@ fn tm_shoulder(x: f32) -> f32 {
 
 fn tone_process_v2(lin_in: vec3<f32>, eff_contrast: f32) -> vec3<f32> {
   var lin = lin_in;
+  // tm_ev(Y) = log2(max(Y, TM_EPS) / TM_PIVOT) als max(log_y, ev_min).
+  let log_y = tm_log_y(lin);
+  let ev_min = log2(TM_EPS / TM_PIVOT);
+  let ev = max(log_y, ev_min);
   // Tonbereiche als Belichtungs-Gains im Log-Raum (ein Faktor fuer alle Kanaele).
-  let ev = tm_ev(lin);
   let tone_ev =
       u.shadows * TM_SHADOWS_GAIN * (1.0 - ss(TM_SHADOWS_LO, TM_SHADOWS_HI, ev))
     + u.highlights * TM_HIGHLIGHTS_GAIN * ss(TM_HIGHLIGHTS_LO, TM_HIGHLIGHTS_HI, ev)
     + u.blacks * TM_BLACKS_GAIN * (1.0 - ss(TM_BLACKS_LO, TM_BLACKS_HI, ev))
     + u.whites * TM_WHITES_GAIN * ss(TM_WHITES_LO, TM_WHITES_HI, ev);
-  lin *= exp2(tone_ev);
-
-  // Kontrast im Log-Raum um Mittelgrau, keine harte Begrenzung.
-  lin *= exp2(tm_ev(lin) * eff_contrast);
+  // Kontrast im Log-Raum um Mittelgrau, keine harte Begrenzung. Die
+  // Luminanz nach dem Ton-Gain ist Y * 2^tone_ev, ihr tm_ev also
+  // max(log_y + tone_ev, ev_min): kein zweites log2, und beide Gains in
+  // einem exp2 (Task 9, UHD 630; gleich bis auf Rundung).
+  let contrast_ev = max(log_y + tone_ev, ev_min);
+  lin *= exp2(tone_ev + contrast_ev * eff_contrast);
 
   // Display-Transform: Schulter auf max(r,g,b), als Verhaeltnis angewandt.
   let n = max(lin.r, max(lin.g, lin.b));
@@ -217,11 +208,15 @@ fn tone_process_v2(lin_in: vec3<f32>, eff_contrast: f32) -> vec3<f32> {
   }
   let f_n = tm_shoulder(n);
   var c = linear_to_srgb(lin * (f_n / n));
-  // Path to white: ab Sensor-Weiss Richtung Weiss entsaettigen.
-  let d = ss(0.0, TM_PTW_EV, log2(n));
-  // Skalar statt vec3 (F10): nur ein pow statt drei, gleiche Formel.
-  let white = select(f_n * 12.92, 1.055 * pow(f_n, 1.0 / 2.4) - 0.055, f_n >= 0.0031308);
-  c = mix(c, vec3<f32>(white), d);
+  // Path to white: ab Sensor-Weiss Richtung Weiss entsaettigen. Bei n <= 1
+  // ist log2(n) <= 0, also d = 0 und mix(c, white, 0) = c: der Zweig
+  // spart log2, pow und mix (Task 9, UHD 630), Ergebnis gleich.
+  if (n > 1.0) {
+    let d = ss(0.0, TM_PTW_EV, log2(n));
+    // Skalar statt vec3 (F10): nur ein pow statt drei, gleiche Formel.
+    let white = select(f_n * 12.92, 1.055 * pow(f_n, 1.0 / 2.4) - 0.055, f_n >= 0.0031308);
+    c = mix(c, vec3<f32>(white), d);
+  }
   return clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
@@ -256,11 +251,10 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
   // 2. Weissabgleich (in linear): Temperatur shiftet R/B, Tint shiftet G vs M
   let temp_k = eff_temperature * TEMP_GAIN;
   let tint_k = u.tint * TINT_GAIN;
-  lin.r *= 1.0 + temp_k;
-  lin.b *= 1.0 - temp_k;
-  lin.g *= 1.0 + tint_k;
-  lin.r *= 1.0 - tint_k * 0.5;
-  lin.b *= 1.0 - tint_k * 0.5;
+  // Ein vec3-Gain aus Uniforms statt fuenf Einzelmultiplikationen je Pixel
+  // (Task 9, UHD 630; gleich bis auf Rundung).
+  let tint_rb = 1.0 - tint_k * 0.5;
+  lin *= vec3<f32>((1.0 + temp_k) * tint_rb, 1.0 + tint_k, (1.0 - temp_k) * tint_rb);
 
   // 3. Belichtung (linear)
   lin *= pow(2.0, eff_exposure);
@@ -305,14 +299,14 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
   // Gelesen wird wie texture(u_toneCurveLut, vec2(L, 0.5)) mit LINEAR und
   // CLAMP_TO_EDGE (GLES-Formel), aber in f32 per textureLoad: llvmpipe
   // filtert R8 sonst auf 1/255 gerundet, und newL / L verstaerkt das in
-  // dunklen Pixeln.
+  // dunklen Pixeln. Ein Load an floor(x) + 1 liefert beide Nachbarn
+  // (r = lut[clamp(floor(x))], g = lut[clamp(floor(x) + 1)]).
   if (u.tone_curve_active == 1u) {
     let curve_l = luminance(c);
     let curve_x = curve_l * 256.0 - 0.5;
     let curve_i = floor(curve_x);
-    let curve_a = textureLoad(curve_lut, vec2<u32>(u32(clamp(curve_i, 0.0, 255.0)), 0u), 0).r;
-    let curve_b = textureLoad(curve_lut, vec2<u32>(u32(clamp(curve_i + 1.0, 0.0, 255.0)), 0u), 0).r;
-    let curve_new_l = mix(curve_a, curve_b, curve_x - curve_i);
+    let curve_ab = textureLoad(curve_lut, vec2<u32>(u32(clamp(curve_i + 1.0, 0.0, 256.0)), 0u), 0);
+    let curve_new_l = mix(curve_ab.r, curve_ab.g, curve_x - curve_i);
     if (curve_l > 1e-4) {
       c = clamp(c * curve_new_l / curve_l, vec3<f32>(0.0), vec3<f32>(1.0));
     }

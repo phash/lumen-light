@@ -396,6 +396,13 @@ Proxy: der Sampler hat keine Mipmaps und würde aliasen).
   0,003 auf anv). Mit f32-Interpolation: lavapipe 1/255 und ΔE 0,0000, anv
   unverändert. Kosten: zwei Texel-Loads statt eines gefilterten Samples, nur bei
   gesetzter Kurve.
+  *Nachtrag N3-Plan (Task 9, Manuel kann überstimmen):* mit Kurve im Frame-Set riss
+  `core_p95` auf der UHD 630 die 8 ms (8,3 ms). Die LUT liegt deshalb gepackt als
+  257×1 **`Rg8Unorm`** vor, Texel k = `(lut[clamp(k−1)], lut[clamp(k)])`; ein
+  `textureLoad` an `clamp(floor(x) + 1, 0, 256)` liefert `a` (r) und `b` (g), gleiche
+  Werte wie die zwei Loads oben, weiter in f32 interpoliert, weiter ohne Sampler.
+  Zusammen mit vier rundungsgleichen Umformungen an anderen Stufen (Ledger N3, Task 9)
+  liegt `core_p95` mit Kurve bei 7,4–7,9 ms.
 - LUT-Upload nur bei geänderter LUT (Vergleich des 256-Byte-Arrays, wie
   `uploadToneCurveLut`).
 - `pending_stages` meldet `ToneCurve` nicht mehr; `PendingStage::ToneCurve`

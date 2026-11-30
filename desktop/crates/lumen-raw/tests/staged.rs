@@ -15,9 +15,10 @@ use std::time::{Duration, Instant};
 
 use image::{ImageFormat, Rgb, RgbImage};
 use lumen_raw::{
-    Claim, DecodeMode, Decoder, DecoderRegistry, ImageSink, OpenOptions, PROXY_MAX_LONG_EDGE,
-    PixelFormat, RawCompression, RawError, RawMeta, RawSource, Rgb16Image, StageEvent, StagedOpen,
-    TaskCx, box_downscale, decode, open_staged, proxy_long_edge, testutil,
+    Claim, DRAG_PROXY_MIN_EDGE, DecodeMode, Decoder, DecoderRegistry, ImageSink, OpenOptions,
+    PROXY_MAX_LONG_EDGE, PixelFormat, RawCompression, RawError, RawMeta, RawSource, Rgb16Image,
+    StageEvent, StagedOpen, TaskCx, box_downscale, decode, drag_proxy_long_edge, open_staged,
+    proxy_long_edge, testutil,
 };
 use tiff_builder::{Ifd, Wert, tiff};
 use wecker::{Wecker, bis_ende, bis_ende_mit};
@@ -133,6 +134,19 @@ fn proxy_kante() {
     assert_eq!(proxy_long_edge(1000, f32::NAN), 1);
     assert_eq!(proxy_long_edge(1000, -2.0), 1);
     assert_eq!(proxy_long_edge(1000, f32::INFINITY), 2560);
+    // Drag-Proxy (Ruling 4): halbe Kante, mindestens 960, nie groesser als der Proxy.
+    assert_eq!(DRAG_PROXY_MIN_EDGE, 960);
+    for (proxy, drag) in [
+        (2560, 1280),
+        (1600, 960),
+        (1920, 960),
+        (2000, 1000),
+        (960, 960),
+        (700, 700),
+        (1, 1),
+    ] {
+        assert_eq!(drag_proxy_long_edge(proxy), drag, "Proxy {proxy}");
+    }
     let d = OpenOptions::default();
     assert_eq!(
         (d.proxy_long_edge, d.full, d.max_threads),

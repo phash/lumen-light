@@ -40,7 +40,7 @@ pub use image_decoder::ImageDecoder;
 pub use libraw_decoder::LibRawDecoder;
 pub use meta::RawMeta;
 pub use probe::{RawFormat, SourceFormat, detect_format, refine_format};
-pub use proxy::{PROXY_MAX_LONG_EDGE, proxy_long_edge};
+pub use proxy::{DRAG_PROXY_MIN_EDGE, PROXY_MAX_LONG_EDGE, drag_proxy_long_edge, proxy_long_edge};
 pub use source::RawSource;
 #[doc(hidden)]
 pub use staged::__open_staged_source;

@@ -9,6 +9,7 @@
 //! `ReadbackPass` liest Ausgabe oder ein Texel asynchron zurueck (Auto-Ton/WB,
 //! Pipette). `DevelopParams::bypass` zeigt das Original (Ausgabe = Quelle).
 
+pub mod adapter;
 mod device;
 mod error;
 mod half;
@@ -19,6 +20,7 @@ mod readback;
 pub mod shader;
 mod timer;
 
+pub use adapter::{AdapterSummary, is_software_adapter};
 pub use device::{Gpu, SourceTexture, TIMER_FEATURES};
 pub use error::GpuError;
 pub use histogram::{GPU_HISTOGRAM_BINS, GPU_HISTOGRAM_BYTES, GpuHistogram, HistogramPass};
