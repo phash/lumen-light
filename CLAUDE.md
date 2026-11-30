@@ -168,7 +168,8 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   `tests-fixtures/raw-samples` ist dort ein Symlink, `ci.sh` setzt auf testbox `LUMEN_CORPUS_DIR`, das
   Fetch-Skript bricht ab, wenn `/srv/tbdata` nicht gemountet ist. **Jeder rsync nach testbox mit
   `--exclude tests-fixtures/raw-samples`** (und `--exclude desktop/.win-test/share`), sonst ersetzt
-  `--delete` den Symlink durch die lokale Kopie.
+  `--delete` den Symlink durch die lokale Kopie. `~/work/lumen/tests-fixtures/raw-samples` auf testbox ist ein
+  echtes Verzeichnis mit fremden Dateien (nicht loeschen) — fuer Laeufe `~/work/lumen-n1` nehmen (dort Symlink).
 - **`lumen-core` (N1)**: ein Modul pro TS-Modul; der TS-Code ist das Orakel. `frontend/scripts/vectors/<modul>.ts`
   ruft die echten TS-Funktionen auf und schreibt `desktop/crates/lumen-core/tests/fixtures/<modul>.json`
   (`cd frontend && pnpm vectors`, vitest-Runner `vitest.vectors.config.ts`); `LUMEN_VECTORS_CHECK=1 pnpm vectors`
@@ -197,11 +198,17 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   `LUMEN_REQUIRE_FIXTURES=1` FAIL, sonst gezaehlter SKIP. Eingang ist nur `lumen_core::Adjustments`
   (`DevelopParams`), kein JSON. ΔE-Modus `LUMEN_DE_MODE=mean|pixel|off` (Default mean = Gate, pixel nur
   berichtet, F1). `proxy_parity.rs` prueft den `open_staged`-Proxy gegen die Goldens.
+- **GPU-Tests teilen ein Geraet**: `tests/common/golden.rs::gpu_fuer_test()` liefert `&'static Gpu` (OnceLock);
+  mehrere `Gpu::headless()` parallel liessen Mesa anv sporadisch mit SIGSEGV abstuerzen. Nur `errors.rs`
+  (Device-lost) baut eigene Geraete.
 - **Benchmark-Gate**: `lumen-bench --gate testbox|reference --runs 5 <Z6III.NEF>` (Exit 1 bei verfehltem
   Ziel; testbox 300/2000/3000 ms + `core_p95` < 8 ms, reference 150/1000/1500/8). `ci.sh` ruft es auf
   testbox nach `make -C desktop ci`. Stand: testbox gruen (`core_p95` 7,4 ms, F10 per `HslLut` geloest:
   HSL-Mischer als 512er-Tabelle, Uniform-Binding 3), reference rot auf bearbeitbar ~1,13 s (F8, offen bei
   Manuel). Grenzen nicht lockern. `--allow-software` nur fuer WARP (Windows-VM).
+  `bearbeitbar` auf testbox ~1650 ms allein, bis ~2050 ms wenn parallel ein anderes Projekt in tb-run laeuft
+  (Grenze 2000) — bei rotem Gate erst `tb-status` pruefen. Software-Adapter/keine Zeitstempel = FEHLER.
+  Shader-Profil: Stufen in `develop.wgsl` per sed abschalten, je Variante `lumen-bench --gate testbox --runs 1`.
 - **`LUMEN_REPO_ROOT`** ueberschreibt die Repo-Wurzel fuer Fixtures/Goldens (Binaries ausserhalb des
   Repos, z. B. auf CachyTop oder in der Windows-VM). Gilt in allen drei Crates: `lumen_raw::testutil::
   repo_path`, lumen-gpu `tests/common/golden.rs`, lumen-core `tests/common/mod.rs` (`repo_root()`,
@@ -217,7 +224,9 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   VM hat keine GPU -> DX12-WARP, nur Funktion (`SKIP core_p95 (Software-Adapter)`).
 - **testbox-Voraussetzungen**: `libclang-common-21-dev`, `clang-21`/`lld-21`/`llvm-21`, `cargo-xwin`,
   Target `x86_64-pc-windows-msvc`, User in `render`/`video` (sonst faellt wgpu still auf lavapipe
-  zurueck), pnpm in `~/.local/bin`.
+  zurueck), pnpm in `~/.local/bin`. Nach `usermod` erbt der laufende tb-ci-Dienst die Gruppen nicht:
+  `grep Groups /proc/$(systemctl --user show -p MainPID --value tb-ci)/status` muss 44 und 991 zeigen,
+  sonst bei leerer testbox `sudo systemd-run --on-active=2 systemctl restart user@1000.service`.
 - **Plugin-Crates** (`lumen-plugin-manifest`, `lumen-plugin-api`, MIT OR Apache-2.0, ohne Host): Sync-Tests
   lesen Codeblöcke direkt aus `docs/superpowers/specs/2026-11-28-plugin-system-design.md` (Beispiel-Manifest,
   `SIGNATURES`, WIT). Spec-Beispiel ändern bricht Tests: Spec, Code und `wit/since_v0.1.0/lumen-plugin.wit`
@@ -481,6 +490,11 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
 - **Commit-Style**: Conventional `feat()`/`fix()`/`refactor()`/`docs()`/`chore()`. Co-Author-Trailer für Claude-Sessions.
 - **Reviews**: Code/Security/DSGVO/UX-Reviews dispatched parallel via Agent-Tool, Findings in einem zentralen Plan zusammengeführt.
 - **Vor Push** an Production-Stack: `pnpm build && pnpm lint && pnpm test && pnpm exec tsc -b --noEmit` und `pytest -q` müssen grün.
+- **Gestapelte PRs + Squash**: nach Squash des unteren PRs den oberen per `git merge origin/main` nachziehen
+  und mit `git diff <alter-HEAD> HEAD` pruefen (muss leer sein). `-X ours` hat sonst schon entfernten Code
+  doppelt wieder eingefuegt.
+- **`git add -A` erfasst `.pindex/`**, solange die `.gitignore`-Zeile nicht committet ist; rsync mit `--exclude .pindex`.
+- **GitGuardian** meldet die Wegwerf-Passwoerter in `deployment/tests/test-db-roles.sh` (False Positive).
 - **Repo-Setup**: `gh repo create lumen-light --private --source . --push --description "..."` macht Init+Push in einem Schritt.
 
 ### Lokales Stack-Hochfahren
@@ -543,3 +557,27 @@ Genuin offen:
 - **Pre-Signed-POST mit Content-Length-Range** ✓ (2026-10, siehe Gotchas).
 - **Admin-Moderation gemeldeter Presets** ✓ — Tab „Meldungen" in `/admin`.
 - **Backup verschluesselt + Offsite** ✓ — `backup.sh` mit gpg + `BACKUP_REMOTE` (Ziel-Host noch einzurichten).
+
+<!-- pindex:start -->
+## PindeX – Codebase Navigation
+
+Dieses Projekt ist mit PindeX indexiert.
+
+**PFLICHT-WORKFLOW** – bei jeder Codebase-Aufgabe:
+1. **Unbekannte Datei?** → `mcp__pindex__get_file_summary` ZUERST, dann ggf. `get_context`
+2. **Symbol suchen?** → `mcp__pindex__search_symbols`
+3. **Abhängigkeiten?** → `mcp__pindex__get_dependencies`
+4. **Wo wird etwas verwendet?** → `mcp__pindex__find_usages`
+5. **Wie hängen A und B zusammen?** → `mcp__pindex__get_call_path`
+6. **Projekt-Überblick?** → `mcp__pindex__get_project_overview`
+
+**VERBOTEN** (solange PindeX verfügbar):
+- `Read` auf Quellcode-Dateien ohne vorherigen `get_file_summary`-Aufruf
+- `Glob`/`Grep` zur Symbol-Suche statt `search_symbols`
+
+**Kontext auslagern:**
+- Wichtige Entscheidungen / Muster → `mcp__pindex__save_context` speichern
+- Zu Sessionbeginn → `mcp__pindex__search_docs` für gespeicherten Kontext
+
+**Fallback:** Liefert ein PindeX-Tool kein Ergebnis oder einen Fehler → `Read`/`Grep` als Fallback.
+<!-- pindex:end -->

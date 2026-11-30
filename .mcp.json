@@ -1,0 +1,19 @@
+{
+  "mcpServers": {
+    "pindex": {
+      "command": "/usr/bin/node",
+      "args": [
+        "/home/manuel/.npm-global/lib/node_modules/pindex/dist/index.js"
+      ],
+      "env": {
+        "AUTO_REINDEX": "true",
+        "GENERATE_SUMMARIES": "false",
+        "MONITORING_AUTO_OPEN": "false",
+        "BASELINE_MODE": "false",
+        "PROJECT_ROOT": "/home/manuel/claude/lumen",
+        "INDEX_PATH": "/home/manuel/claude/lumen/.pindex/index.db",
+        "MONITORING_PORT": "9728"
+      }
+    }
+  }
+}

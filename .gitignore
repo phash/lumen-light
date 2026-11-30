@@ -67,3 +67,8 @@ deployment/.backup-pubkey.asc
 *.bak-*
 backups/
 deployment/.state/
+
+# PindeX index data
+.pindex/
+# Claude Code local settings (PindeX hook with absolute paths)
+.claude/settings.local.json
