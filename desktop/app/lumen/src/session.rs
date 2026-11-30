@@ -51,6 +51,8 @@ pub struct Session {
     pub stage: Stage,
     pub file_size: Option<u64>,
     pub fingerprint: Option<Fingerprint>,
+    /// Worker und `lumen-hash` sind zu Ende (`LoaderEvent::Finished`).
+    pub finished: bool,
     /// Ergebnis der Suche nach der Begleitdatei, sobald `lumen-io` fertig ist.
     pub sidecar: Option<Loaded>,
     pub meta: Option<RawMeta>,
@@ -75,6 +77,7 @@ impl Session {
             stage: Stage::Opening,
             file_size: None,
             fingerprint: None,
+            finished: false,
             sidecar: None,
             meta: None,
             decoded: false,
@@ -156,10 +159,24 @@ impl Banner {
     }
 }
 
-/// Befehle der Banner-Knoepfe. Ausgefuehrt werden sie ab Task 15.
+/// Befehle der Banner-Knoepfe der Begleitdatei (laufen ueber den
+/// Befehlsbus, `CommandBus::builtin`).
 pub mod banner_cmd {
     /// „Trotzdem anwenden“ (anderes Bild).
     pub const SIDECAR_APPLY_ANYWAY: &str = "builtin.sidecar.apply_anyway";
+    /// „Trotzdem behalten“ (fremder Fingerabdruck nach eigener Aenderung).
+    pub const SIDECAR_KEEP_ANYWAY: &str = "builtin.sidecar.keep_anyway";
+    /// „Verwerfen“ (ebenda).
+    pub const SIDECAR_DISCARD: &str = "builtin.sidecar.discard";
+    /// „Fremde Version übernehmen“ (Konflikt, eigener Stand gewann).
+    pub const SIDECAR_TAKE_FOREIGN: &str = "builtin.sidecar.take_foreign";
+    /// Alle, in Reihenfolge der Registrierung.
+    pub const ALL: [&str; 4] = [
+        SIDECAR_APPLY_ANYWAY,
+        SIDECAR_KEEP_ANYWAY,
+        SIDECAR_DISCARD,
+        SIDECAR_TAKE_FOREIGN,
+    ];
 }
 
 /// Text mit angehaengten technischen Details.

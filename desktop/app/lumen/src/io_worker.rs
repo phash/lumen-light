@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-use lumen_sidecar::{DiskState, Loaded, SidecarFile, SidecarStore, WriteError, Written};
+use lumen_sidecar::{DiskState, Loaded, Location, SidecarFile, SidecarStore, WriteError, Written};
 
 use crate::folder::{FolderList, list_folder};
 
@@ -27,7 +27,8 @@ pub enum IoJob {
     /// Begleitdatei des Fotos suchen und lesen.
     Load { generation: u64, photo: PathBuf },
     /// Begleitdatei schreiben (Task 15). `backup_first`: die vorhandene
-    /// Begleitdatei daneben vorher nach `.bak` umbenennen.
+    /// Begleitdatei vorher nach `.bak` umbenennen (daneben und eine eigene
+    /// im Ausweichordner).
     Write {
         photo: PathBuf,
         file: SidecarFile,
@@ -35,8 +36,9 @@ pub enum IoJob {
         backup_first: bool,
         ticket: u64,
     },
-    /// Aktueller Stand der Begleitdatei (Fokus-Rueckkehr, Task 15).
-    DiskState(PathBuf),
+    /// Begleitdatei erneut lesen (Fokus-Rueckkehr, Spec „Konflikt“): wie
+    /// `Load`, aber ohne Generation; die App vergleicht den Plattenstand.
+    Recheck(PathBuf),
 }
 
 /// Ergebnis eines Auftrags.
@@ -57,9 +59,9 @@ pub enum IoResult {
         photo: PathBuf,
         result: Result<Written, WriteError>,
     },
-    DiskState {
+    Rechecked {
         photo: PathBuf,
-        state: Option<DiskState>,
+        loaded: Loaded,
     },
 }
 
@@ -75,6 +77,24 @@ fn sichern(sidecar: &Path, store: &SidecarStore) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         r => r,
     }
+}
+
+/// Vor dem ersten Schreiben („anderes Bild“, „Trotzdem behalten“): die
+/// Datei daneben und eine eigene Ausweichdatei nach `.bak`. Danach findet
+/// `load` nichts mehr, das Schreiben ist also kein Konflikt.
+fn alte_sichern(photo: &Path, store: &SidecarStore, data_dir: Option<&Path>) -> io::Result<()> {
+    sichern(&lumen_sidecar::beside_path(photo), store)?;
+    // `load` meldet eine Ausweichdatei nur, wenn sie diesem Foto gehoert.
+    let ausweich = match lumen_sidecar::load(photo, data_dir) {
+        Loaded::Ok { at, .. } | Loaded::Newer { at, .. } | Loaded::Corrupt { at, .. } => {
+            at == Location::Fallback
+        }
+        Loaded::Missing | Loaded::Unreadable { .. } => false,
+    };
+    if let (true, Some(d), Ok(c)) = (ausweich, data_dir, std::fs::canonicalize(photo)) {
+        sichern(&lumen_sidecar::fallback_path(&c, d), store)?;
+    }
+    Ok(())
 }
 
 fn ausfuehren(job: IoJob, store: &mut SidecarStore, data_dir: Option<&Path>) -> IoResult {
@@ -99,7 +119,7 @@ fn ausfuehren(job: IoJob, store: &mut SidecarStore, data_dir: Option<&Path>) -> 
             ticket,
         } => {
             let gesichert = if backup_first {
-                sichern(&lumen_sidecar::beside_path(&photo), store)
+                alte_sichern(&photo, store, data_dir)
             } else {
                 Ok(())
             };
@@ -113,9 +133,9 @@ fn ausfuehren(job: IoJob, store: &mut SidecarStore, data_dir: Option<&Path>) -> 
                 result,
             }
         }
-        IoJob::DiskState(photo) => {
-            let state = store.disk_state(&photo);
-            IoResult::DiskState { photo, state }
+        IoJob::Recheck(photo) => {
+            let loaded = lumen_sidecar::load(&photo, data_dir);
+            IoResult::Rechecked { photo, loaded }
         }
     }
 }

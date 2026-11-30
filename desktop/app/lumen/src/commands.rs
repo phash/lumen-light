@@ -19,6 +19,7 @@ use lumen_plugin_manifest::ParamDecl;
 use lumen_plugin_manifest::expr::{EvalEnv, Expr, ExprContext, eval, parse_expr, typecheck};
 
 use crate::keymap::Keymap;
+use crate::session::banner_cmd;
 use crate::strings;
 
 /// Wo ein Befehl gilt.
@@ -96,7 +97,7 @@ impl CommandBus {
     pub fn builtin() -> Self {
         use CommandContext::{Editor, Global};
         // (id, Titel, Menue, Kontext, braucht Bild, braucht bearbeitbares Bild)
-        let tabelle: [Zeile; 24] = [
+        let tabelle: [Zeile; 28] = [
             (
                 cmd::FILE_OPEN,
                 strings::MENU_FILE_OPEN,
@@ -278,6 +279,39 @@ impl CommandBus {
             (
                 cmd::EDIT_UPGRADE_PROCESS_VERSION,
                 strings::CMD_UPGRADE_PROCESS_VERSION,
+                None,
+                Editor,
+                true,
+                true,
+            ),
+            // Knoepfe im Begleitdatei-Banner (Task 15).
+            (
+                banner_cmd::SIDECAR_APPLY_ANYWAY,
+                strings::SIDECAR_APPLY_ANYWAY,
+                None,
+                Editor,
+                true,
+                true,
+            ),
+            (
+                banner_cmd::SIDECAR_KEEP_ANYWAY,
+                strings::SIDECAR_KEEP_ANYWAY,
+                None,
+                Editor,
+                true,
+                true,
+            ),
+            (
+                banner_cmd::SIDECAR_DISCARD,
+                strings::SIDECAR_DISCARD,
+                None,
+                Editor,
+                true,
+                true,
+            ),
+            (
+                banner_cmd::SIDECAR_TAKE_FOREIGN,
+                strings::SIDECAR_TAKE_FOREIGN,
                 None,
                 Editor,
                 true,

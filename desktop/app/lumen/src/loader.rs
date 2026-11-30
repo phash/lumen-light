@@ -56,6 +56,12 @@ pub enum LoaderEvent<P> {
     PanicEnd {
         generation: u64,
     },
+    /// Worker und `lumen-hash` sind zu Ende (auch abgebrochen); danach kommt
+    /// fuer diese Generation weder Groesse noch Fingerabdruck (Autosave:
+    /// fehlt er, wird nicht geschrieben).
+    Finished {
+        generation: u64,
+    },
     Prepared {
         generation: u64,
         kind: PreparedKind,
@@ -371,6 +377,9 @@ impl<P: PreparedValue + Send + 'static> Loader<P> {
                             generation: slot.generation,
                         });
                     }
+                    out.push(LoaderEvent::Finished {
+                        generation: slot.generation,
+                    });
                     return true;
                 }
                 StagePoll::Event(e) => {

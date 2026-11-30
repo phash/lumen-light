@@ -2,23 +2,34 @@
 //! blaettern (Spec „Ablauf je Bild“, „Bildwechsel“, „Ordner blättern“).
 //!
 //! `logic()` ruft nur `tick_logic` (Ruling 16): Kanaele leeren, Verlauf
-//! ticken, bei `dirty` rendern, Renderer pollen, Fristen bestellen. `ui()`
-//! zeichnet nur und gibt Klicks als Befehls-ID an den Befehlsbus.
+//! ticken, Autosave-Auftraege schicken, bei `dirty` rendern, Renderer
+//! pollen, Fristen bestellen. `ui()` zeichnet nur und gibt Klicks als
+//! Befehls-ID an den Befehlsbus.
+//!
+//! Autosave (Task 15, Spec „Begleitdatei `.lumen`“): jede Bearbeitung setzt
+//! `edited`; `note_edit` reicht den Stand an die `AutosaveQueue`, die die
+//! Auftraege fuer `lumen-io` erzeugt. Fokusverlust schreibt sofort,
+//! Fokus-Rueckkehr liest die Begleitdatei neu (Konflikt).
 
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use egui::{Color32, RichText};
 use lumen_core::adjustments::AdjustmentKey;
+use lumen_core::edit_state::ImageEditState;
 use lumen_core::editor::keys::cmd;
 use lumen_core::editor::{AdjustmentsInput, EditorState};
 use lumen_core::history::Millis as CoreMillis;
 use lumen_gpu::DevelopParams;
 use lumen_raw::{DecoderRegistry, OpenOptions, RawError, proxy_long_edge};
-use lumen_sidecar::Loaded;
+use lumen_sidecar::{Fingerprint, Loaded, SidecarFile, rfc3339_utc_millis};
 
+use crate::autosave::{
+    AutosaveQueue, Block, FingerprintOutcome, LoadInfo, WRITER, WriteOrder, WriteOutcome,
+};
 use crate::clock::{Clock, FakeClock, Millis};
 use crate::commands::{CommandBus, CommandEnv};
 use crate::events::{AppEvent, EventBus};
@@ -153,6 +164,16 @@ pub struct LumenApp<R: Renderer> {
     /// Renderer haelt noch das alte Bild (abgedunkelt bis zur ersten Stufe).
     renderer_stale: bool,
     dirty: bool,
+    /// Seit dem letzten `note_edit` bearbeitet (Autosave).
+    edited: bool,
+    autosave: AutosaveQueue,
+    /// Generationen abgebrochener Bilder, deren Autosave auf den
+    /// Fingerabdruck wartet (Spec „Bildwechsel vor dem Hash“).
+    hash_wait: Vec<(u64, PathBuf)>,
+    /// Stand der Begleitdatei fuer „Trotzdem anwenden“ (anderes Bild).
+    sidecar_offer: Option<ImageEditState>,
+    /// Fremder Stand fuer „Fremde Version übernehmen“ (bis zum Bildwechsel).
+    foreign: Option<ImageEditState>,
     compare: bool,
     title: String,
     restart_spawner: Option<Box<dyn RestartSpawner>>,
@@ -186,6 +207,17 @@ fn viewport_of(ctx: &egui::Context) -> ([u32; 2], f32) {
         }
     });
     (groesse, ctx.pixels_per_point())
+}
+
+/// Banner „anderes Bild“ mit „Trotzdem anwenden“.
+fn other_image_banner() -> Banner {
+    let mut b = Banner::new(BannerKind::Sidecar, strings::SIDECAR_OTHER_IMAGE, true);
+    b.actions.push(BannerAction {
+        label: strings::SIDECAR_APPLY_ANYWAY,
+        command: banner_cmd::SIDECAR_APPLY_ANYWAY,
+        test_id: ids::SIDECAR_APPLY_ANYWAY,
+    });
+    b
 }
 
 fn banner_test_id(k: BannerKind) -> &'static str {
@@ -247,6 +279,11 @@ impl<R: Renderer> LumenApp<R> {
             rebuild: RebuildTimer::new(),
             renderer_stale: false,
             dirty: false,
+            edited: false,
+            autosave: AutosaveQueue::new(),
+            hash_wait: Vec::new(),
+            sidecar_offer: None,
+            foreign: None,
             compare: false,
             title: strings::APP_NAME.to_owned(),
             restart_spawner: deps.restart_spawner,
@@ -300,6 +337,10 @@ impl<R: Renderer> LumenApp<R> {
             cmd::NAV_PREV => self.navigate(NavDir::Prev, false),
             cmd::NAV_NEXT => self.navigate(NavDir::Next, false),
             cmd::VIEW_COMPARE => self.set_compare(!self.compare),
+            banner_cmd::SIDECAR_APPLY_ANYWAY => self.sidecar_apply_anyway(),
+            banner_cmd::SIDECAR_KEEP_ANYWAY => self.sidecar_keep_anyway(),
+            banner_cmd::SIDECAR_DISCARD => self.sidecar_discard(),
+            banner_cmd::SIDECAR_TAKE_FOREIGN => self.sidecar_take_foreign(),
             _ => {}
         }
         Some(c)
@@ -356,6 +397,11 @@ impl<R: Renderer> LumenApp<R> {
 
     pub fn compare(&self) -> bool {
         self.compare
+    }
+
+    /// Autosave aller Bilder (Speicherstatus, Tests).
+    pub fn autosave(&self) -> &AutosaveQueue {
+        &self.autosave
     }
 
     pub fn has_restart_spawner(&self) -> bool {
@@ -423,6 +469,7 @@ impl<R: Renderer> LumenApp<R> {
         let now = self.clock.now();
         self.state.set_adjustment(key, v, CoreMillis(now));
         self.dirty = true;
+        self.edited = true;
         self.interaction(now);
     }
 
@@ -438,6 +485,7 @@ impl<R: Renderer> LumenApp<R> {
         let now = self.clock.now();
         self.state.apply_adjustments(input, CoreMillis(now));
         self.dirty = true;
+        self.edited = true;
     }
 
     pub fn reset_all(&mut self) {
@@ -447,6 +495,7 @@ impl<R: Renderer> LumenApp<R> {
         let now = self.clock.now();
         self.state.reset_all(CoreMillis(now));
         self.dirty = true;
+        self.edited = true;
     }
 
     pub fn undo(&mut self) {
@@ -456,6 +505,7 @@ impl<R: Renderer> LumenApp<R> {
         let now = self.clock.now();
         if self.state.undo(CoreMillis(now)) {
             self.dirty = true;
+            self.edited = true;
         }
         self.interaction(now);
     }
@@ -467,6 +517,7 @@ impl<R: Renderer> LumenApp<R> {
         let now = self.clock.now();
         if self.state.redo(CoreMillis(now)) {
             self.dirty = true;
+            self.edited = true;
         }
         self.interaction(now);
     }
@@ -498,9 +549,24 @@ impl<R: Renderer> LumenApp<R> {
     }
 
     fn open_with(&mut self, path: PathBuf, origin: OpenOrigin) {
-        // Bildwechsel 1: offener Schub wird ein Schritt. Schritt 2
-        // (Schreibauftrag) kommt mit dem Autosave (Task 15).
+        // Bildwechsel 1: offener Schub wird ein Schritt. 2: weicht der Stand
+        // ab, sofort ein Schreibauftrag, und zwar vor dem Lesen des neuen
+        // Bildes (`lumen-io` ist geordnet, Review Focus 3).
+        let now = self.clock.now();
         self.state.flush();
+        self.note_edit(now);
+        if let Some(s) = &self.session
+            && s.fingerprint.is_none()
+            && !s.finished
+            && self.autosave.get(&s.path).is_some()
+        {
+            self.hash_wait.push((s.generation, s.path.clone()));
+        }
+        if let Some(o) = self.autosave.switch_to(path.clone(), now) {
+            self.send_write(o);
+        }
+        self.sidecar_offer = None;
+        self.foreign = None;
         self.generation += 1;
         let generation = self.generation;
         self.state.reset_for_new_image();
@@ -589,11 +655,13 @@ impl<R: Renderer> LumenApp<R> {
         if self.state.tick(CoreMillis(now)) {
             self.events.emit(AppEvent::EditChanged);
         }
+        self.note_edit(now);
         if let Err(e) = self.settings_writer.tick() {
             eprintln!("{}{e}", strings::SETTINGS_WRITE_FAILED_PREFIX);
         }
+        self.on_focus_events(ctx, now);
         while let Some(r) = self.io.try_recv() {
-            self.on_io(r);
+            self.on_io(r, now);
         }
         for e in self.loader.poll() {
             self.on_loader(e);
@@ -613,6 +681,10 @@ impl<R: Renderer> LumenApp<R> {
                 self.open_with(p, OpenOrigin::Nav);
             }
         }
+        self.note_edit(now);
+        for o in self.autosave.due(now) {
+            self.send_write(o);
+        }
         self.check_rebuild(ctx, now);
         self.render();
         self.renderer.poll();
@@ -620,7 +692,7 @@ impl<R: Renderer> LumenApp<R> {
         self.schedule(ctx, now);
     }
 
-    fn on_io(&mut self, r: IoResult) {
+    fn on_io(&mut self, r: IoResult, now: Millis) {
         match r {
             IoResult::List { dir, result } => self.on_list(dir, result),
             IoResult::Loaded {
@@ -632,8 +704,12 @@ impl<R: Renderer> LumenApp<R> {
                     s.sidecar = Some(loaded);
                 }
             }
-            // Schreiben und Plattenstand gehoeren zum Autosave (Task 15).
-            IoResult::Written { .. } | IoResult::DiskState { .. } => {}
+            IoResult::Written { ticket, result, .. } => {
+                if let Some((photo, outcome)) = self.autosave.on_write_result(ticket, result, now) {
+                    self.on_write_outcome(&photo, outcome);
+                }
+            }
+            IoResult::Rechecked { photo, loaded } => self.on_recheck(&photo, loaded, now),
         }
     }
 
@@ -720,11 +796,8 @@ impl<R: Renderer> LumenApp<R> {
             LoaderEvent::Fingerprint {
                 generation,
                 fingerprint,
-            } => {
-                if let Some(s) = self.current(generation) {
-                    s.fingerprint = Some(fingerprint);
-                }
-            }
+            } => self.on_fingerprint(generation, fingerprint),
+            LoaderEvent::Finished { generation } => self.on_finished(generation),
             LoaderEvent::Failed { generation, error } => self.on_failed(generation, &error),
             LoaderEvent::PanicEnd { generation } => {
                 if self.current(generation).is_some() {
@@ -822,19 +895,24 @@ impl<R: Renderer> LumenApp<R> {
         let path = s.path.clone();
         let file_size = s.file_size;
         let name = s.file_name();
+        let (fingerprint, finished) = (s.fingerprint, s.finished);
+        let info = s
+            .sidecar
+            .as_ref()
+            .map(|l| LoadInfo::of(l, file_size))
+            .unwrap_or(LoadInfo {
+                kind: crate::autosave::LoadKind::Missing,
+                disk: None,
+                size: file_size,
+            });
         let mut banner = None;
         match &s.sidecar {
             Some(Loaded::Ok { file, .. }) if Some(file.image.size) == file_size => {
                 self.state.apply_edit_state(file.edit_state.clone());
             }
-            Some(Loaded::Ok { .. }) => {
-                let mut b = Banner::new(BannerKind::Sidecar, strings::SIDECAR_OTHER_IMAGE, true);
-                b.actions.push(BannerAction {
-                    label: strings::SIDECAR_APPLY_ANYWAY,
-                    command: banner_cmd::SIDECAR_APPLY_ANYWAY,
-                    test_id: ids::SIDECAR_APPLY_ANYWAY,
-                });
-                banner = Some(b);
+            Some(Loaded::Ok { file, .. }) => {
+                self.sidecar_offer = Some(file.edit_state.clone());
+                banner = Some(other_image_banner());
             }
             Some(Loaded::Newer { .. }) => {
                 banner = Some(Banner::new(
@@ -863,6 +941,14 @@ impl<R: Renderer> LumenApp<R> {
             }
             Some(Loaded::Missing) | None => {}
         }
+        // Ein noch nicht geschriebener Stand dieses Bildes (erneut geoeffnet)
+        // gilt vor dem gelesenen.
+        if let Some(eigen) = self
+            .autosave
+            .loaded(&path, info, &self.state.to_edit_state())
+        {
+            self.state.apply_edit_state(eigen);
+        }
         self.remove_banner(BannerKind::Decoding);
         if let Some(b) = banner {
             self.set_banner(b);
@@ -872,6 +958,318 @@ impl<R: Renderer> LumenApp<R> {
         }
         self.dirty = true;
         self.events.emit(AppEvent::ImageOpened(path));
+        if let Some(fp) = fingerprint {
+            self.check_fingerprint(fp);
+        } else if finished && let Some(e) = self.autosave.open_entry() {
+            e.on_hash_missing();
+        }
+    }
+
+    // ----- Autosave -----
+
+    /// Reicht einen geaenderten Stand an den Autosave des offenen Bildes.
+    fn note_edit(&mut self, now: Millis) {
+        if !std::mem::take(&mut self.edited) || !self.editable() {
+            return;
+        }
+        let s = self.state.to_edit_state();
+        if let Some(e) = self.autosave.open_entry() {
+            e.on_change(&s, now);
+        }
+    }
+
+    /// Auftrag an `lumen-io`; `savedAt` = jetzt (beim Einreihen).
+    fn send_write(&self, o: WriteOrder) {
+        let file = SidecarFile {
+            writer: WRITER.to_owned(),
+            saved_at: rfc3339_utc_millis(SystemTime::now()),
+            image: o.image,
+            edit_state: o.edit_state,
+        };
+        self.io.send(IoJob::Write {
+            photo: o.photo,
+            file,
+            expected: o.expected,
+            backup_first: o.backup_first,
+            ticket: o.ticket,
+        });
+    }
+
+    /// Alle offenen Auftraege sofort (Beenden, Grafikfehler); offene Fragen
+    /// gelten als „Trotzdem behalten“. Liefert die Zahl der Auftraege.
+    pub fn write_all_now(&mut self) -> usize {
+        let now = self.clock.now();
+        self.state.flush();
+        self.note_edit(now);
+        let orders = self.autosave.on_quit(now);
+        let n = orders.len();
+        for o in orders {
+            self.send_write(o);
+        }
+        n
+    }
+
+    fn on_focus_events(&mut self, ctx: &egui::Context, now: Millis) {
+        let wechsel: Vec<bool> = ctx.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::WindowFocused(f) => Some(*f),
+                    _ => None,
+                })
+                .collect()
+        });
+        for fokus in wechsel {
+            if fokus {
+                // Spec „Konflikt“: beim Zurueckkehren des Fokus pruefen.
+                if self.editable()
+                    && let Some(s) = &self.session
+                {
+                    self.io.send(IoJob::Recheck(s.path.clone()));
+                }
+            } else {
+                self.state.flush();
+                self.autosave.on_focus_lost(now);
+            }
+        }
+    }
+
+    fn on_fingerprint(&mut self, generation: u64, fp: Fingerprint) {
+        if let Some(i) = self.hash_wait.iter().position(|(g, _)| *g == generation) {
+            let (_, photo) = self.hash_wait.swap_remove(i);
+            if let Some(e) = self.autosave.entry(&photo) {
+                let geaendert = e.unsaved();
+                e.on_fingerprint(fp, geaendert);
+            }
+            return;
+        }
+        let Some(s) = self.current(generation) else {
+            return;
+        };
+        s.fingerprint = Some(fp);
+        if s.stage == Stage::Editable {
+            self.check_fingerprint(fp);
+        }
+    }
+
+    fn on_finished(&mut self, generation: u64) {
+        if let Some(i) = self.hash_wait.iter().position(|(g, _)| *g == generation) {
+            let (_, photo) = self.hash_wait.swap_remove(i);
+            if let Some(e) = self.autosave.entry(&photo) {
+                e.on_hash_missing();
+            }
+            return;
+        }
+        let Some(s) = self.current(generation) else {
+            return;
+        };
+        s.finished = true;
+        if s.stage == Stage::Editable
+            && s.fingerprint.is_none()
+            && let Some(e) = self.autosave.open_entry()
+        {
+            e.on_hash_missing();
+        }
+    }
+
+    /// Fingerabdruck des offenen Bildes gegen den der Begleitdatei (Spec
+    /// „Fingerabdruck später prüfen“).
+    fn check_fingerprint(&mut self, fp: Fingerprint) {
+        let Some(e) = self.autosave.open_entry() else {
+            return;
+        };
+        let geaendert = e.unsaved();
+        match e.on_fingerprint(fp, geaendert) {
+            FingerprintOutcome::Match => {}
+            FingerprintOutcome::ForeignUnchanged => {
+                // Wie „anderes Bild“: Standard, Verlauf leer.
+                self.sidecar_offer = self.loaded_sidecar_state();
+                self.state
+                    .apply_edit_state(EditorState::new().to_edit_state());
+                let s = self.state.to_edit_state();
+                if let Some(e) = self.autosave.open_entry() {
+                    e.set_baseline(&s);
+                }
+                self.dirty = true;
+                self.refresh_pending_banner();
+                self.set_banner(other_image_banner());
+            }
+            FingerprintOutcome::ForeignChanged => {
+                let mut b = Banner::new(
+                    BannerKind::Sidecar,
+                    strings::SIDECAR_MAYBE_OTHER_FILE,
+                    false,
+                );
+                b.actions.push(BannerAction {
+                    label: strings::SIDECAR_KEEP_ANYWAY,
+                    command: banner_cmd::SIDECAR_KEEP_ANYWAY,
+                    test_id: ids::SIDECAR_KEEP_ANYWAY,
+                });
+                b.actions.push(BannerAction {
+                    label: strings::SIDECAR_DISCARD,
+                    command: banner_cmd::SIDECAR_DISCARD,
+                    test_id: ids::SIDECAR_DISCARD,
+                });
+                self.set_banner(b);
+            }
+        }
+    }
+
+    /// Stand der gelesenen Begleitdatei des offenen Bildes, falls gueltig.
+    fn loaded_sidecar_state(&self) -> Option<ImageEditState> {
+        match self.session.as_ref()?.sidecar.as_ref()? {
+            Loaded::Ok { file, .. } => Some(file.edit_state.clone()),
+            _ => None,
+        }
+    }
+
+    fn refresh_pending_banner(&mut self) {
+        match pending_banner(&self.state) {
+            Some(b) => self.set_banner(b),
+            None => self.remove_banner(BannerKind::PendingStages),
+        }
+    }
+
+    fn is_open(&self, photo: &Path) -> bool {
+        self.editable() && self.session.as_ref().is_some_and(|s| s.path == photo)
+    }
+
+    fn on_write_outcome(&mut self, photo: &Path, outcome: WriteOutcome) {
+        if !self.is_open(photo) {
+            // Fehler alter Bilder meldet nur der Speicherstatus.
+            return;
+        }
+        match outcome {
+            WriteOutcome::Saved | WriteOutcome::Failed => {}
+            WriteOutcome::Conflict { foreign: Some(f) } => {
+                // Spec „Konflikt“: eigener Stand wird geschrieben, der fremde
+                // bleibt bis zum Bildwechsel uebernehmbar.
+                self.foreign = Some(f);
+                let mut b = Banner::new(BannerKind::Sidecar, strings::SIDECAR_CHANGED_KEPT, true);
+                b.actions.push(BannerAction {
+                    label: strings::SIDECAR_TAKE_FOREIGN,
+                    command: banner_cmd::SIDECAR_TAKE_FOREIGN,
+                    test_id: ids::SIDECAR_TAKE_FOREIGN,
+                });
+                self.set_banner(b);
+            }
+            WriteOutcome::Conflict { foreign: None } => {}
+            WriteOutcome::Blocked(b) => self.blocked_banner(b),
+        }
+    }
+
+    fn blocked_banner(&mut self, b: Block) {
+        let text = match b {
+            Block::Newer => strings::SIDECAR_NEWER,
+            Block::Unreadable => strings::SIDECAR_UNREADABLE,
+            Block::AwaitingFingerprint | Block::AwaitingAnswer => return,
+        };
+        self.set_banner(Banner::new(BannerKind::Sidecar, text, false));
+    }
+
+    /// Begleitdatei nach Fokus-Rueckkehr neu gelesen (Spec „Konflikt“).
+    fn on_recheck(&mut self, photo: &Path, loaded: Loaded, now: Millis) {
+        if !self.is_open(photo) {
+            return;
+        }
+        let Some(e) = self.autosave.open_entry() else {
+            return;
+        };
+        let erwartet = e.expected();
+        match loaded {
+            // Geloescht ist kein Konflikt; beim naechsten Schreiben neu.
+            Loaded::Missing => {}
+            Loaded::Ok { file, disk, .. } => {
+                if Some(disk) == erwartet {
+                    return;
+                }
+                if e.unsaved() {
+                    // Eigene Aenderung offen: sofort schreiben, der Store
+                    // meldet den Konflikt, der eigene Stand gewinnt.
+                    e.on_focus_lost(now);
+                    return;
+                }
+                e.set_expected(Some(disk));
+                self.state
+                    .apply_external_edit(file.edit_state, CoreMillis(now));
+                let s = self.state.to_edit_state();
+                if let Some(e) = self.autosave.open_entry() {
+                    e.set_baseline(&s);
+                }
+                self.dirty = true;
+                self.refresh_pending_banner();
+                self.set_banner(Banner::new(
+                    BannerKind::Sidecar,
+                    strings::SIDECAR_CHANGED_RELOADED,
+                    true,
+                ));
+            }
+            Loaded::Newer { disk, .. } => {
+                if Some(disk) != erwartet {
+                    e.set_blocked(Block::Newer);
+                    self.blocked_banner(Block::Newer);
+                }
+            }
+            Loaded::Unreadable { .. } => {
+                e.set_blocked(Block::Unreadable);
+                self.blocked_banner(Block::Unreadable);
+            }
+            // Wird vor dem naechsten Schreiben gesichert (Store).
+            Loaded::Corrupt { .. } => {}
+        }
+    }
+
+    // ----- Knoepfe im Begleitdatei-Banner -----
+
+    fn sidecar_apply_anyway(&mut self) {
+        let now = self.clock.now();
+        self.note_edit(now);
+        let Some(s) = self.sidecar_offer.take() else {
+            return;
+        };
+        self.state.apply_external_edit(s, CoreMillis(now));
+        self.dirty = true;
+        self.edited = true;
+        self.remove_banner(BannerKind::Sidecar);
+        self.refresh_pending_banner();
+    }
+
+    fn sidecar_keep_anyway(&mut self) {
+        let now = self.clock.now();
+        self.note_edit(now);
+        if let Some(e) = self.autosave.open_entry() {
+            e.answer_keep(now);
+        }
+        self.remove_banner(BannerKind::Sidecar);
+    }
+
+    /// „Verwerfen“: Standard als ein Undo-Schritt, danach „anderes Bild“.
+    fn sidecar_discard(&mut self) {
+        let now = self.clock.now();
+        self.note_edit(now);
+        self.state
+            .apply_external_edit(EditorState::new().to_edit_state(), CoreMillis(now));
+        let s = self.state.to_edit_state();
+        if let Some(e) = self.autosave.open_entry() {
+            e.answer_discard(&s);
+        }
+        self.dirty = true;
+        self.sidecar_offer = self.loaded_sidecar_state();
+        self.refresh_pending_banner();
+        self.set_banner(other_image_banner());
+    }
+
+    fn sidecar_take_foreign(&mut self) {
+        let now = self.clock.now();
+        self.note_edit(now);
+        let Some(f) = self.foreign.take() else {
+            return;
+        };
+        self.state.apply_external_edit(f, CoreMillis(now));
+        self.dirty = true;
+        self.edited = true;
+        self.remove_banner(BannerKind::Sidecar);
+        self.refresh_pending_banner();
     }
 
     /// Proxy-Neuaufbau bei Groessen- oder DPR-Wechsel (Review Focus 1).
@@ -952,6 +1350,7 @@ impl<R: Renderer> LumenApp<R> {
         let mut fristen = vec![
             self.state.next_deadline().map(|m| m.0),
             self.folder.open_due,
+            self.autosave.next_deadline(),
         ];
         if self.session.is_some() {
             fristen.push(self.rebuild.next_deadline());

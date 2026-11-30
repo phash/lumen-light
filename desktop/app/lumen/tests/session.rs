@@ -1053,7 +1053,15 @@ fn ausstehende_stufen_banner() {
         image: lumen_sidecar::ImageRef::for_photo(
             &foto,
             size,
-            lumen_sidecar::Fingerprint([7; 32]),
+            // Echter Fingerabdruck: ein fremder setzte den Stand ab Task 15
+            // auf Standard zurueck, sobald der Hash da ist.
+            lumen_sidecar::Fingerprint(
+                sha2::Digest::finalize(sha2::Digest::chain_update(
+                    <sha2::Sha256 as sha2::Digest>::new(),
+                    std::fs::read(&foto).unwrap(),
+                ))
+                .into(),
+            ),
             None,
         ),
         edit_state: edit,

@@ -71,6 +71,12 @@ test_ids! {
     EDITOR_SIDECAR_NOTICE = "editor-sidecar-notice";
     /// Knopf „Trotzdem anwenden“ im Begleitdatei-Banner.
     SIDECAR_APPLY_ANYWAY = "editor-sidecar-apply-anyway";
+    /// Knopf „Trotzdem behalten“.
+    SIDECAR_KEEP_ANYWAY = "editor-sidecar-keep-anyway";
+    /// Knopf „Verwerfen“.
+    SIDECAR_DISCARD = "editor-sidecar-discard";
+    /// Knopf „Fremde Version übernehmen“.
+    SIDECAR_TAKE_FOREIGN = "editor-sidecar-take-foreign";
     EDITOR_RESTART_NOTICE = "editor-restart-notice";
     EDITOR_SOFTWARE_NOTICE = "editor-software-notice";
     /// Knopf „Datei öffnen …“ im Leerzustand.

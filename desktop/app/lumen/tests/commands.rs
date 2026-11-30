@@ -4,6 +4,7 @@ mod common;
 
 use egui_kittest::kittest::{NodeT, Queryable, by};
 use lumen::commands::{Command, CommandBus, CommandContext, CommandEnv, CommandSource};
+use lumen::session::banner_cmd;
 use lumen::strings;
 use lumen::ui::{self, HistoryAvail, Menu, MenuModel};
 use lumen_core::editor::keys::cmd;
@@ -61,14 +62,15 @@ fn plugin_befehl(id: &'static str) -> Command {
 fn alle_builtins_registriert() {
     let bus = CommandBus::builtin();
     let ids: Vec<&str> = bus.commands().iter().map(|c| c.id).collect();
-    for id in ALLE {
+    let alle: Vec<&str> = ALLE.iter().chain(banner_cmd::ALL.iter()).copied().collect();
+    for id in alle.iter().copied() {
         assert_eq!(
             ids.iter().filter(|i| **i == id).count(),
             1,
             "{id} nicht genau einmal registriert"
         );
     }
-    assert_eq!(ids.len(), ALLE.len(), "unbekannte Befehle: {ids:?}");
+    assert_eq!(ids.len(), alle.len(), "unbekannte Befehle: {ids:?}");
     for c in bus.commands() {
         assert_eq!(c.source, CommandSource::Builtin, "{}", c.id);
         assert!(c.id.starts_with("builtin."), "{}", c.id);
