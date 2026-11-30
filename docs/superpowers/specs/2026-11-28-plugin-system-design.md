@@ -124,7 +124,7 @@ Die Anti-Ziele aus DS gelten unverändert und schließen Plugins ein:
 - Ein Entwickler (Manuel), der auch Hauptnutzer ist. Prüfaufwand für fremden Code muss
   klein bleiben; automatische Prüfungen tragen die Last.
 - Der Web-Editor fällt weg. Der FastAPI-Server bleibt (Marketplace, Teilen, Admin,
-  Feedback) und ist für Downloads anonym erreichbar. **Migration 015** (N9, laut DS
+  Feedback) und ist für Downloads anonym erreichbar. **Migration 017** (N9, laut DS
   vorgezogen) bekommt nur `PresetIn.plugins`/`requiresPlugins` (Formatstabilität der
   Presets). Plugin-Tabellen kommen in einer späteren, rein additiven Migration in N11.
 - Tests und schwere Builds auf testbox über `tb-run`, CI über `tb-ci`, Windows über `tb-win`
@@ -1928,7 +1928,7 @@ StepCheckboxes, Batch-Apply und `merge_edit_state`.
 `requires: [{ id, minVersion }]`. Ein Test in N1 stellt sicher, dass der Rust-Port von
 `parseProfileYaml` unbekannte Blöcke toleriert.
 
-### Server-Presets (N9, Migration 015)
+### Server-Presets (N9, Migration 017)
 
 - `PresetIn.plugins: dict[PluginId, PluginParamsIn] | None`. `extra="forbid"` bleibt auf
   allen Modellen. `PluginId` per Regex `^[a-z0-9-]{2,32}\.[a-z0-9-]{2,48}$`,
@@ -1961,7 +1961,7 @@ Nur S1/S2-Pakete (Entscheidung Manuel 4). Native Pakete lehnt der Server ab.
 
 ### Server (v1, N11b)
 
-- Tabellen in einer **additiven Migration in N11** (Nummer beim Bau; 015 bleibt bei den
+- Tabellen in einer **additiven Migration in N11** (Nummer beim Bau; 017 bleibt bei den
   Preset-Feldern): `plugin_listings(id, publisher_user_id, name, tier, status, hidden,
   reports_count, created_at)`, `plugin_versions(plugin_id, semver, api, tier, sha256, size,
   manifest_bytes, signatures, artifact_path, published_at, revoked_at)`,
@@ -2360,7 +2360,7 @@ eingebauten Funktionen und sind Voraussetzung für das dynamische Plugin-Budget.
 | **N6** lumen-catalog | Import-, Metadaten- und Aktions-Hooks als interne Registries (gebündelte Import-Kandidaten); Job-System mit Fortschritt/Abbruch; Spalte Kompression; **GPU-Scheduler** (Vorschaubilder sind die erste Hintergrundlast) und **`CpuBudget`** |
 | **N7** Lupe/1:1 | 1:1-Ansicht rendert über eine Kachel-Schnittstelle, in die N11a die Plugin-Kachel-LRU einhängt |
 | **N8** lumen-export | `Encoder`-Trait + Registry (Optionen als `params`); Export-Ablauf Quelle → Kern gekachelt → `output` je Kachel (Hooks leer) über den GPU-Scheduler; `on-export-done`-Stelle; Ortsdaten-Schalter „Ort mitschreiben“ |
-| **N9** Server | Migration 015: nur `PresetIn.plugins` und `PresetOut.requiresPlugins` |
+| **N9** Server | Migration 017: nur `PresetIn.plugins` und `PresetOut.requiresPlugins` |
 | **N10** Paketierung | Root-Public-Key einkompiliert, Zertifikat des Gegensignatur-Schlüssels als Vorbelegung; `--safe-mode` + Crash-Loop-Schutz; Windows `/DEPENDENTLOADFLAG:0xA00` + `SetDefaultDllDirectories`/`SetDllDirectoryW("")` beim Start |
 | **Aufgabe L** (sofort, unabhängig) | AGPL-§7-Plugin-Ausnahme ins Repo: Text als `LICENSE`-Zusatz, SPDX in `desktop/Cargo.toml` auf `AGPL-3.0-or-later WITH AdditionRef-Lumen-Plugin-Exception`, `LICENSES/AdditionRef-Lumen-Plugin-Exception.txt`, `CONTRIBUTING.md` mit DCO und Ausnahme-Hinweis. Abnahme: `cargo deny check licenses` auf testbox grün; lehnt die gepinnte cargo-deny-/`spdx`-Version `AdditionRef-` ab, Rückfall auf `license = "AGPL-3.0-or-later"` + Klartext-Hinweis auf die Ausnahme in `LICENSE` (nicht `license-file`, das verlöre die SPDX-Prüfung) |
 
@@ -2526,7 +2526,7 @@ Diese Punkte hat Manuel nicht einzeln entschieden. Sie sind mein Vorschlag:
    sonst erster Schlüssel je Konto. Auch bei der Datei-Installation erzwungen; Befehls-IDs
    mit Präfix `<plugin-id>.`; gleiche ID mit anderem Herausgeber ersetzt nie still.
 6. **Plugin-Tabellen erst in einer späteren additiven Migration** (Server in N11b, lokaler
-   Katalog in N11b); 015 bekommt nur `PresetIn.plugins`/`requiresPlugins`.
+   Katalog in N11b); 017 bekommt nur `PresetIn.plugins`/`requiresPlugins`.
 7. **v1-GPU-Hooks nur `source` und `output`**, Kern-Shader und Goldens bleiben unberührt;
    `source` sRGB-kodiert, Linearisierung über Prelude-Helfer. Kein Fusing in v1.
 8. **Pass ist rein**: kein `frame`-Zähler in der Prelude; `texel_scale` normativ, Radien in

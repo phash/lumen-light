@@ -66,6 +66,14 @@ für ein Z6III-NEF.
 > verfehlt die Grenze < 1 s; ob das als bekannte v1-Einschränkung gilt oder
 > der Decode schneller werden muss (ohne Qualitätsverlust), ist offen
 > (Plan N2, F8). Die Grenze bleibt bis dahin < 1 s.
+>
+> **Nachtrag N3 (2026-11-30, F8 entschieden):** Manuel nimmt F8 an. Die
+> bearbeitbare Stufe mit ~1,15 s auf der Referenz (680M) ist eine bekannte
+> v1-Einschränkung. Das Reference-Gate setzt „bearbeitbar“ auf 1 250 ms
+> (`tools/bench/src/gate.rs`), „Ziel < 0,5 s“ bleibt Warnung (eigener Wert
+> `editable_target_ms` je Profil, nicht mehr Grenze/2); testbox bleibt
+> bei 2 000 ms, alle anderen Grenzen bleiben. Details in
+> `2026-11-30-n3-editor-ui-design.md`.
 
 Wenn ein Ziel verfehlt wird, ist das ein Fehler, kein Detail.
 
@@ -444,7 +452,7 @@ Desktop-Produkt steht (nach etwa 8 Wochen, siehe Meilensteine). Es gibt
 keinen Parallelbetrieb bis zur Parität. Deshalb reicht eine einzige
 destruktive Migration; vorher Presets als YAML sichern.
 
-**Migration `015_desktop_split`**: Tabellen `images`, `image_edits`,
+**Migration `017_desktop_split`** (015 und 016 sind schon vergeben): Tabellen `images`, `image_edits`,
 `storage_purges` weg; `presets.preview_image_id` weg; private Presets weg;
 `visibility` → `status` (`public`/`hidden`/`withdrawn`); `preset_downloads`
 und `preset_previews` neu; Feedback-Spalten. Datenmigration nicht umkehrbar.
@@ -500,13 +508,13 @@ Jeder Meilenstein bekommt eine eigene Spec und ist einzeln mergebar.
 | N6 | `lumen-catalog`: Import (Referenz + Kamera-Import von der Karte), Watcher, Thumbnail-Cache, Raster und Liste, Meta, Filter/Sortierung | 2 Wo |
 | N7 | Lupe, Vergleich, 1:1-Zoom, Tasten, lokale Presets + 20 Defaults, YAML, Batch-Apply | 1,5 Wo |
 | N8 | `lumen-export`: JPEG/PNG/TIFF16, ICC, Stapel | 1 Wo |
-| N9 | `lumen-net` + Server-Umbau (Migration 015, Download, PKCE, Feedback, Meta) | 2 Wo, Backend parallel |
+| N9 | `lumen-net` + Server-Umbau (Migration 017, Download, PKCE, Feedback, Meta) | 2 Wo, Backend parallel |
 | N10 | Paketierung Linux/Windows, Download-Seite, Onboarding | 1,5 Wo |
 
 Summe etwa 18 Wochen bis Parität, eher 20–22. Ein erstes nutzbares
 Produkt (Ordner öffnen, Raster, Grundregler, Export) entsteht nach N0–N2,
 einer reduzierten N6 und N8, also nach etwa 8 Wochen. **Danach wird der
-Web-Editor abgeschaltet**; der Server-Teil von N9 (Migration 015, Download,
+Web-Editor abgeschaltet**; der Server-Teil von N9 (Migration 017, Download,
 Teilen, Feedback) wird dafür vorgezogen und parallel zu N2–N6 gebaut.
 
 ### N0 · Spike (Go/No-Go)
@@ -534,6 +542,12 @@ Diese Punkte hat Manuel nicht entschieden. Sie sind mein Vorschlag:
 2. **LibRaw statt rawler** als Standard-Decoder, wegen gleichem Look.
 3. **Ein zentraler Katalog** statt Katalog pro Ordner.
 4. **Keine XMP-Sidecars in v1**. Bewertungen und Edits nur im Katalog.
+   > **Nachtrag N3 (2026-11-30, Manuel):** Für Edits gilt das nicht mehr ganz.
+   > N3 führt die Begleitdatei `<datei>.lumen` neben dem Foto ein (offenes
+   > JSON-Format, Edit-State plus Inhalts-Fingerabdruck, siehe
+   > `2026-11-30-n3-editor-ui-design.md`, Abschnitt „Begleitdatei `.lumen`“).
+   > N6 importiert vorhandene `.lumen`-Dateien in den Katalog und schreibt sie
+   > weiter. XMP bleibt v1-frei für Edits; XMP für Bewertungen/Labels ist N6.
 5. **Keine Gesichtserkennung in v1**. Das TF.js-Modell kam bisher aus dem
    Netz (widerspricht „keine Cloud“). Später mit `ort`/`tract` und
    gebündeltem Modell.
