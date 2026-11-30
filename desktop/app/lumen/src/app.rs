@@ -16,7 +16,7 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use lumen_core::adjustments::{
     AdjustmentKey, HslAxisKind, HslChannel, ProcessVersion, ToneCurve, format_adjustment_value,
@@ -34,10 +34,10 @@ use lumen_core::histogram::HistogramBins;
 use lumen_core::history::Millis as CoreMillis;
 use lumen_gpu::{DevelopParams, ReadbackData};
 use lumen_raw::{DecoderRegistry, OpenOptions, RawError, proxy_long_edge};
-use lumen_sidecar::{Fingerprint, Loaded, SidecarFile, rfc3339_utc_millis};
+use lumen_sidecar::{Fingerprint, Loaded, SidecarStore};
 
 use crate::autosave::{
-    AutosaveQueue, Block, FingerprintOutcome, LoadInfo, SaveStatus, WRITER, WriteOrder,
+    AutosaveQueue, Block, FingerprintOutcome, LoadInfo, QuitProgress, SaveStatus, WriteOrder,
     WriteOutcome,
 };
 use crate::builtin_panels::{
@@ -46,10 +46,15 @@ use crate::builtin_panels::{
 };
 use crate::clock::{Clock, FakeClock, Millis};
 use crate::commands::{CommandBus, CommandEnv};
+use crate::diag::DiagRun;
 use crate::events::{AppEvent, EventBus};
 use crate::folder::{FolderList, NavDir, is_raw_ext};
 use crate::input::{self, AppFlags};
 use crate::io_worker::{IoJob, IoResult, IoWorker, Waker};
+use crate::lifecycle::{
+    LostPage, QUIT_WAIT_MS, QuitFlow, RestartDecision, decide, restart_env, unix_ms,
+    write_pending_sync,
+};
 use crate::loader::{Loader, LoaderEvent};
 use crate::open_ui::{dialog_start_dir, drop_hint_visible, first_openable};
 use crate::render::{PreparedKind, ReadbackRequest, RenderError, Renderer, Target};
@@ -60,8 +65,8 @@ use crate::session::{
 use crate::settings::{Settings, SettingsWriter};
 use crate::ui::panels::{Choice, CurveHost, CurveOps, Gesture, PanelHost, ParamView};
 use crate::ui::viewport::{self, ViewUi, ViewportInput};
-use crate::ui::{self, about, banners, help, histogram, ids, sidebar, slider, toolbar};
-use crate::{START_WINDOW_SIZE, cli, strings, theme};
+use crate::ui::{self, about, banners, help, histogram, ids, quit, sidebar, slider, toolbar};
+use crate::{START_WINDOW_SIZE, cli, device, strings, theme};
 
 /// Wofuer ein Readback von `out_full` laeuft (Spec „Auto-Ton und Auto-WB“,
 /// „WB-Pipette“).
@@ -75,7 +80,8 @@ pub enum ReadbackPurpose {
 /// Verzoegerung beim Blaettern mit gehaltener Taste.
 pub const HELD_NAV_DELAY_MS: Millis = 150;
 
-/// Startet die App nach einem Grafikfehler neu (echt: Task 20).
+/// Startet die App nach einem Grafikfehler neu (echt:
+/// `lifecycle::ProcessSpawner`).
 pub trait RestartSpawner {
     fn spawn(&self, args: &[OsString], env: &[(String, String)]) -> io::Result<()>;
 }
@@ -90,8 +96,9 @@ pub trait FileDialogPort: Send + Sync {
     fn pick(&self, start: Option<PathBuf>) -> Result<Option<PathBuf>, DialogMissing>;
 }
 
-/// Alles, was die App von aussen bekommt. Die letzten vier Felder sind
-/// Testhaken (`None` = echtes Verhalten).
+/// Alles, was die App von aussen bekommt. `proxy_edge_override` und
+/// `open_tweak` sind Testhaken (`None` = echtes Verhalten);
+/// `restart_spawner: None` = kein Neustart moeglich (Fehlerseite).
 pub struct AppDeps<R> {
     pub renderer: R,
     pub clock: Arc<dyn Clock>,
@@ -106,6 +113,13 @@ pub struct AppDeps<R> {
     pub open_tweak: Option<fn(&mut OpenOptions)>,
     pub restart_spawner: Option<Box<dyn RestartSpawner>>,
     pub file_dialog: Option<Box<dyn FileDialogPort>>,
+    /// Zahl der Neustarts nach Grafikfehlern (`LUMEN_RESTARTS`), `None` =
+    /// normaler Start.
+    pub restarted: Option<u32>,
+    /// Zeitpunkt des letzten Neustarts in Unix-ms (`LUMEN_RESTART_AT`).
+    pub restart_at: Option<u64>,
+    /// `LUMEN_DIAG=frames`.
+    pub diag: Option<crate::diag::DiagMode>,
 }
 
 impl<R> AppDeps<R> {
@@ -122,6 +136,9 @@ impl<R> AppDeps<R> {
             open_tweak: None,
             restart_spawner: None,
             file_dialog: None,
+            restarted: None,
+            restart_at: None,
+            diag: None,
         }
     }
 }
@@ -256,6 +273,19 @@ pub struct LumenApp<R: Renderer> {
     /// Der Blaetter-Befehl kommt von einer gehaltenen Taste (verzoegert
     /// oeffnen, `HELD_NAV_DELAY_MS`).
     nav_held: bool,
+    /// Datenordner (synchrones Schreiben in `on_exit`).
+    data_dir: Option<PathBuf>,
+    /// Beenden (Fenster schliessen oder Menue).
+    quit: QuitFlow,
+    /// Nach einem Grafikfehler: Seite statt Editor, keine GPU-Arbeit mehr.
+    lost: Option<LostPage>,
+    restarted: Option<u32>,
+    restart_at: Option<u64>,
+    /// `LUMEN_DIAG=frames`.
+    diag: Option<DiagRun>,
+    /// `logic()`-Zeit des laufenden Mess-Frames (ohne Render-Submit), `ui()`
+    /// kommt dazu.
+    diag_logic: Option<Duration>,
 }
 
 /// Schriften, Thema und egui-Optionen (Spec „Zoom und Schwenken“: kein
@@ -312,7 +342,7 @@ impl<R: Renderer> LumenApp<R> {
             Arc::clone(&waker),
             deps.open_tweak,
         );
-        let io = match IoWorker::new(deps.data_dir, Arc::clone(&waker)) {
+        let io = match IoWorker::new(deps.data_dir.clone(), Arc::clone(&waker)) {
             Ok(w) => w,
             // Ohne Thread laesst sich nichts lesen oder schreiben; ein
             // Fortfahren ohne Begleitdateien waere stiller Datenverlust.
@@ -375,7 +405,32 @@ impl<R: Renderer> LumenApp<R> {
             help_open: false,
             about_open: false,
             nav_held: false,
+            data_dir: deps.data_dir.clone(),
+            quit: QuitFlow::default(),
+            lost: None,
+            restarted: deps.restarted,
+            restart_at: deps.restart_at,
+            diag: deps.diag.map(DiagRun::new),
+            diag_logic: None,
         };
+        if deps.restarted.is_some() {
+            app.set_banner(Banner::new(
+                BannerKind::Restart,
+                strings::RESTART_NOTICE,
+                true,
+            ));
+        }
+        // Software-Rasterer: trotzdem starten, Banner und stderr (Spec
+        // „Fehlerbehandlung“).
+        let adapter = app.renderer.adapter();
+        if let Some(zeile) = device::software_stderr(&adapter) {
+            eprintln!("{zeile}");
+            app.set_banner(Banner::new(
+                BannerKind::Software,
+                strings::SOFTWARE_NOTICE,
+                true,
+            ));
+        }
         if let Some(p) = deps.start.paths.into_iter().next() {
             app.start_probe = Some(p.clone());
             app.io.send(IoJob::List(p));
@@ -420,6 +475,7 @@ impl<R: Renderer> LumenApp<R> {
         self.dispatch_log.push(c);
         match c {
             cmd::FILE_OPEN => self.start_dialog(),
+            cmd::FILE_QUIT => self.begin_quit(),
             cmd::EDIT_UNDO => self.undo(),
             cmd::EDIT_REDO => self.redo(),
             cmd::EDIT_RESET_ALL => self.reset_all(),
@@ -430,7 +486,9 @@ impl<R: Renderer> LumenApp<R> {
             // Esc-Reihenfolge (Popup schliesst egui selbst): Dialog, dann
             // Pipette; der Vergleich bleibt.
             cmd::ESCAPE => {
-                if self.modal_open() {
+                if self.quit.dialog().is_some() {
+                    self.quit.cancel();
+                } else if self.modal_open() {
                     self.help_open = false;
                     self.about_open = false;
                 } else {
@@ -471,7 +529,7 @@ impl<R: Renderer> LumenApp<R> {
 
     /// Ein modaler Dialog ist offen (Sperrregel 2, Esc-Stufe 2).
     pub fn modal_open(&self) -> bool {
-        self.help_open || self.about_open
+        self.help_open || self.about_open || self.quit.dialog().is_some()
     }
 
     pub fn help_open(&self) -> bool {
@@ -480,6 +538,22 @@ impl<R: Renderer> LumenApp<R> {
 
     pub fn about_open(&self) -> bool {
         self.about_open
+    }
+
+    /// Dateiname im Dialog „konnte nicht gespeichert werden“, solange er
+    /// offen ist.
+    pub fn quit_dialog(&self) -> Option<&str> {
+        self.quit.dialog()
+    }
+
+    /// Seite nach einem Grafikfehler, solange sie steht.
+    pub fn lost_page(&self) -> Option<&LostPage> {
+        self.lost.as_ref()
+    }
+
+    /// Diagnose-Lauf (`LUMEN_DIAG=frames`).
+    pub fn diag(&self) -> Option<&DiagRun> {
+        self.diag.as_ref()
     }
 
     /// Zustand fuer die Tasten-Sperrlogik (Fokus und Popups aus dem vorigen
@@ -979,6 +1053,9 @@ impl<R: Renderer> LumenApp<R> {
         // ab, sofort ein Schreibauftrag, und zwar vor dem Lesen des neuen
         // Bildes (`lumen-io` ist geordnet, Review Focus 3).
         let now = self.clock.now();
+        if let Some(d) = self.diag.as_mut() {
+            d.on_open(now);
+        }
         self.state.flush();
         self.note_edit(now);
         if let Some(s) = &self.session
@@ -1086,7 +1163,23 @@ impl<R: Renderer> LumenApp<R> {
     /// Logik eines Frames (Ruling 16): Kanaele leeren, Verlauf ticken,
     /// rendern, Fristen bestellen.
     pub fn tick_logic(&mut self, ctx: &egui::Context) {
+        let start = Instant::now();
         let now = self.clock.now();
+        // Spec „Device lost“: in jedem `logic()` pruefen.
+        if self.lost.is_none()
+            && let Some(grund) = self.renderer.lost()
+        {
+            self.on_device_lost(ctx, &grund);
+        }
+        self.on_close_request(ctx, now);
+        if self.lost.is_some() {
+            // Keine GPU-Arbeit mehr; Schliessen geht weiter.
+            while let Some(r) = self.io.try_recv() {
+                self.on_io(r, now);
+            }
+            self.poll_quit(ctx, now);
+            return;
+        }
         if self.state.tick(CoreMillis(now)) {
             self.events.emit(AppEvent::EditChanged);
         }
@@ -1120,17 +1213,229 @@ impl<R: Renderer> LumenApp<R> {
                 self.open_with(p, OpenOrigin::Nav);
             }
         }
+        let mess_frame = self.diag_frame();
         self.note_edit(now);
         for o in self.autosave.due(now) {
             self.send_write(o);
         }
         self.check_rebuild(ctx, now);
+        let vor_render = Instant::now();
         self.render();
+        let render_zeit = vor_render.elapsed();
         self.start_readback();
         self.renderer.poll();
         self.take_gpu_results(now);
+        self.diag_finish();
+        self.poll_quit(ctx, now);
         self.update_title(ctx);
         self.schedule(ctx, now);
+        if mess_frame {
+            // `ui_cpu` ohne Render-Submit; `ui()` kommt dazu.
+            self.diag_logic = Some(start.elapsed().saturating_sub(render_zeit));
+            ctx.request_repaint();
+        }
+    }
+
+    // ----- Beenden und Grafikfehler -----
+
+    /// Fenster-Schliessen (Titelleiste, Alt+F4): aufhalten und das Beenden
+    /// starten, ausser es ist schon freigegeben oder die Fehlerseite steht.
+    fn on_close_request(&mut self, ctx: &egui::Context, now: Millis) {
+        if !ctx.input(|i| i.viewport().close_requested()) || !self.quit.hold_close() {
+            return;
+        }
+        // Fehlerseite: alles ist schon geschrieben, das Fenster schliesst.
+        if self.lost.is_some() {
+            self.quit.close_now();
+            return;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        self.begin_quit_at(now);
+    }
+
+    /// Beenden starten (Menue „Beenden“, Fenster-Schliessen): Verlauf
+    /// abschliessen, alle offenen Auftraege an `lumen-io`, Einstellungen
+    /// sofort schreiben. Geschlossen wird in `poll_quit`.
+    fn begin_quit(&mut self) {
+        let now = self.clock.now();
+        self.begin_quit_at(now);
+    }
+
+    fn begin_quit_at(&mut self, now: Millis) {
+        if !self.quit.start(now) {
+            return;
+        }
+        self.help_open = false;
+        self.about_open = false;
+        self.write_all_now();
+        if let Err(e) = self.settings_writer.flush_now() {
+            eprintln!("{}{e}", strings::SETTINGS_WRITE_FAILED_PREFIX);
+        }
+    }
+
+    /// Stand des Beendens pruefen; fertig = `Close`.
+    fn poll_quit(&mut self, ctx: &egui::Context, now: Millis) {
+        if self.quit.deadline().is_none() {
+            return;
+        }
+        let progress = self.autosave.quit_progress();
+        if self.quit.poll(&progress, now) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    /// Grafikfehler (Spec „Device lost“): Begleitdateien blockierend
+    /// schreiben (hoechstens 3 s), dann neu starten (hoechstens einmal je
+    /// 60 s) oder die Fehlerseite zeigen.
+    fn on_device_lost(&mut self, ctx: &egui::Context, grund: &str) {
+        eprintln!(
+            "{}{}{grund}{}",
+            strings::DEVICE_LOST_RESTARTING,
+            strings::DETAILS_PREFIX,
+            strings::DETAILS_SUFFIX
+        );
+        let jetzt = unix_ms(SystemTime::now());
+        let entscheidung = decide(self.restarted, self.restart_at, jetzt);
+        self.help_open = false;
+        self.about_open = false;
+        self.write_blocking(Duration::from_millis(QUIT_WAIT_MS));
+        if let Err(e) = self.settings_writer.flush_now() {
+            eprintln!("{}{e}", strings::SETTINGS_WRITE_FAILED_PREFIX);
+        }
+        self.lost = Some(match entscheidung {
+            RestartDecision::ErrorPage => LostPage::GaveUp(grund.to_owned()),
+            RestartDecision::Restart { n } => {
+                let args: Vec<OsString> = self
+                    .session
+                    .iter()
+                    .map(|s| s.path.clone().into_os_string())
+                    .collect();
+                match &self.restart_spawner {
+                    Some(sp) => match sp.spawn(&args, &restart_env(n, jetzt)) {
+                        Ok(()) => LostPage::Restarting,
+                        Err(e) => LostPage::NoRestart(format!("{grund}; {e}")),
+                    },
+                    None => LostPage::NoRestart(grund.to_owned()),
+                }
+            }
+        });
+        if let Some(p) = &self.lost
+            && *p != LostPage::Restarting
+        {
+            eprintln!("{}", p.text());
+        }
+        if self.lost == Some(LostPage::Restarting) {
+            // Alles geschrieben: ohne Rueckfrage schliessen.
+            self.quit.close_now();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    /// Alle offenen Auftraege ueber `lumen-io` schreiben und blockierend
+    /// auf die Ergebnisse warten (hoechstens `limit`; auch auf ausstehende
+    /// Fingerabdruecke). Andere Ladeereignisse werden verworfen: danach
+    /// wird nur noch beendet.
+    fn write_blocking(&mut self, limit: Duration) {
+        let bis = Instant::now() + limit;
+        self.write_all_now();
+        loop {
+            let now = self.clock.now();
+            for e in self.loader.poll() {
+                if matches!(
+                    e,
+                    LoaderEvent::FileSize { .. }
+                        | LoaderEvent::Fingerprint { .. }
+                        | LoaderEvent::Finished { .. }
+                ) {
+                    self.on_loader(e);
+                }
+            }
+            for o in self.autosave.due(now) {
+                self.send_write(o);
+            }
+            if !matches!(self.autosave.quit_progress(), QuitProgress::Waiting { .. }) {
+                return;
+            }
+            let rest = bis.saturating_duration_since(Instant::now());
+            if rest.is_zero() {
+                return;
+            }
+            if let Some(r) = self.io.recv_timeout(rest.min(Duration::from_millis(10))) {
+                self.on_io(r, now);
+            }
+        }
+    }
+
+    /// Letztes Netz beim Ende des Prozesses (`App::on_exit`): auf laufende
+    /// Auftraege warten (hoechstens 3 s), was dann noch offen ist synchron
+    /// schreiben, Einstellungen ebenso. Liefert die Fehler.
+    pub fn exit_sync(&mut self) -> Vec<io::Error> {
+        self.write_blocking(Duration::from_millis(QUIT_WAIT_MS));
+        let now = self.clock.now();
+        let rest = if self.diag.is_some() {
+            Vec::new()
+        } else {
+            self.autosave.on_quit(now)
+        };
+        let mut store = SidecarStore::new(self.data_dir.clone());
+        write_pending_sync(rest, &mut store, &mut self.settings_writer)
+    }
+
+    // ----- Diagnose (`LUMEN_DIAG=frames`) -----
+
+    /// Naechster Mess-Frame (vor dem Rendern): Frame-Set, Belichtung,
+    /// Drag. `true`, wenn dieser `logic()` ein Mess-Frame ist.
+    fn diag_frame(&mut self) -> bool {
+        if !self.render_ready() || *self.quit.phase() != crate::lifecycle::QuitPhase::Idle {
+            return false;
+        }
+        let Some(d) = self.diag.as_mut() else {
+            return false;
+        };
+        if d.finished() {
+            return false;
+        }
+        let schritt = match d.next_frame() {
+            Ok(Some(s)) => s,
+            Ok(None) => return false,
+            Err(e) => {
+                eprintln!("LUMEN_DIAG: {e}");
+                return false;
+            }
+        };
+        if schritt.apply_set
+            && let Some(set) = d.frame_set().cloned()
+        {
+            self.apply_adjustments(&AdjustmentsInput::from(&set));
+        }
+        self.set_adjustment(AdjustmentKey::Exposure, schritt.exposure);
+        self.set_drag(schritt.drag);
+        self.dirty = true;
+        true
+    }
+
+    /// Nach dem letzten Mess-Frame (oder wenn das Bild nicht bearbeitbar
+    /// wird): `lumen-diag.json` schreiben, Befunde auf stderr, beenden.
+    fn diag_finish(&mut self) {
+        let stage = self.stage();
+        let Some(d) = self.diag.as_mut() else {
+            return;
+        };
+        let gescheitert = matches!(stage, Stage::Failed | Stage::He);
+        if d.finished() || !(d.frames_done() || gescheitert) {
+            return;
+        }
+        let j = d.finish(self.renderer.timings(), &self.renderer.adapter());
+        let ziel = d.mode.out.clone();
+        match crate::diag::write_json(&ziel, &j) {
+            Ok(()) => eprintln!("LUMEN_DIAG: {}", ziel.display()),
+            Err(e) => eprintln!("LUMEN_DIAG: {}: {e}", ziel.display()),
+        }
+        for f in crate::diag::check(&j) {
+            eprintln!("LUMEN_DIAG: {f}");
+        }
+        self.set_drag(false);
+        self.begin_quit();
     }
 
     fn on_io(&mut self, r: IoResult, now: Millis) {
@@ -1340,6 +1645,9 @@ impl<R: Renderer> LumenApp<R> {
         }
         s.stage = Stage::Editable;
         let path = s.path.clone();
+        if let Some(d) = self.diag.as_mut() {
+            d.on_editable(self.clock.now());
+        }
         self.remember_folder();
         let Some(s) = self.session.as_mut() else {
             return;
@@ -1420,7 +1728,8 @@ impl<R: Renderer> LumenApp<R> {
 
     /// Reicht einen geaenderten Stand an den Autosave des offenen Bildes.
     fn note_edit(&mut self, now: Millis) {
-        if !std::mem::take(&mut self.edited) || !self.editable() {
+        // Die Diagnose bearbeitet kuenstlich und schreibt nie.
+        if !std::mem::take(&mut self.edited) || !self.editable() || self.diag.is_some() {
             return;
         }
         let s = self.state.to_edit_state();
@@ -1431,12 +1740,7 @@ impl<R: Renderer> LumenApp<R> {
 
     /// Auftrag an `lumen-io`; `savedAt` = jetzt (beim Einreihen).
     fn send_write(&self, o: WriteOrder) {
-        let file = SidecarFile {
-            writer: WRITER.to_owned(),
-            saved_at: rfc3339_utc_millis(SystemTime::now()),
-            image: o.image,
-            edit_state: o.edit_state,
-        };
+        let file = o.to_file();
         self.io.send(IoJob::Write {
             photo: o.photo,
             file,
@@ -1924,6 +2228,7 @@ impl<R: Renderer> LumenApp<R> {
             self.state.next_deadline().map(|m| m.0),
             self.folder.open_due,
             self.autosave.next_deadline(),
+            self.quit.deadline(),
         ];
         if self.session.is_some() {
             fristen.push(self.rebuild.next_deadline());
@@ -2259,6 +2564,31 @@ impl<R: Renderer> eframe::App for LumenApp<R> {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let start = Instant::now();
+        self.draw(ui);
+        if let Some(l) = self.diag_logic.take()
+            && let Some(d) = self.diag.as_mut()
+        {
+            d.record_cpu(l + start.elapsed());
+        }
+    }
+
+    fn on_exit(&mut self) {
+        for e in self.exit_sync() {
+            eprintln!("{e}");
+        }
+    }
+}
+
+impl<R: Renderer> LumenApp<R> {
+    /// Zeichnet einen Frame (`ui()`).
+    fn draw(&mut self, ui: &mut egui::Ui) {
+        // Nach einem Grafikfehler nur die Seite (keine Texturen des
+        // verlorenen Geraets).
+        if let Some(p) = &self.lost {
+            ui::lost_page(ui, &p.text());
+            return;
+        }
         let modell = self.menu_model();
         let menu = egui::Panel::top("lumen-menu")
             .show(ui, |ui| ui::menu_bar(ui, &modell))
@@ -2309,6 +2639,7 @@ impl<R: Renderer> eframe::App for LumenApp<R> {
                 (leer, banner_aus, leiste_aus, ansicht)
             })
             .inner;
+        let gezeigt = ansicht.is_some();
         self.image_rect = ansicht.and_then(|a| a.image_rect);
         if let Some(a) = ansicht {
             let now = self.clock.now();
@@ -2337,10 +2668,31 @@ impl<R: Renderer> eframe::App for LumenApp<R> {
             .or(banner_aus.command)
             .or(leiste_aus.and_then(|l| l.command))
             .or(leer.then_some(cmd::FILE_OPEN));
-        if let Some(c) = befehl.and_then(|c| self.dispatch(c))
-            && c == cmd::FILE_QUIT
+        if let Some(c) = befehl {
+            self.dispatch(c);
+        }
+        if let Some(name) = self.quit.dialog().map(str::to_owned) {
+            match quit::show(ui.ctx(), &name) {
+                quit::Answer::QuitAnyway => {
+                    self.quit.close_now();
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                quit::Answer::Cancel => self.quit.cancel(),
+                quit::Answer::None => {}
+            }
+        }
+        // Beenden laeuft: `logic()` muss die Ergebnisse abholen.
+        if self.quit.deadline().is_some() {
+            ui.ctx().request_repaint();
+        }
+        if let Some(d) = self.diag.as_mut()
+            && gezeigt
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.preview_installed || s.proxy_installed)
         {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            d.on_painted(self.clock.now());
         }
         if let Some(id) = seite.toggled {
             self.toggle_section(&id);
@@ -2366,12 +2718,6 @@ impl<R: Renderer> eframe::App for LumenApp<R> {
         // Aenderung aus `ui()` rendert `logic()` im naechsten Frame.
         if self.readback_wanted.is_some() || (self.dirty && self.render_ready()) {
             ui.ctx().request_repaint();
-        }
-    }
-
-    fn on_exit(&mut self) {
-        if let Err(e) = self.settings_writer.flush_now() {
-            eprintln!("{}{e}", strings::SETTINGS_WRITE_FAILED_PREFIX);
         }
     }
 }

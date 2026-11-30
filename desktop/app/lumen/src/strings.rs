@@ -235,6 +235,8 @@ ui_strings! {
     ERR_FILE_GONE_PREFIX = "Datei nicht mehr vorhanden: ";
     ERR_DIALOG_MISSING = "Dateiauswahl ist nicht verfügbar (XDG-Desktop-Portal fehlt). Bild per Kommandozeile öffnen: lumen DATEI";
     DEVICE_LOST_RESTARTING = "Grafikfehler – Lumen startet neu …";
+    /// Fehlerseite, wenn der Neustart nicht moeglich war, danach die Ursache.
+    DEVICE_LOST_NO_RESTART_PREFIX = "Lumen konnte nach einem Grafikfehler nicht neu starten. Ursache: ";
     /// Fehlerseite nach dem zweiten Neustart in 60 s, danach die Ursache.
     DEVICE_LOST_GIVE_UP_PREFIX = "Lumen ist nach einem Grafikfehler schon einmal neu gestartet und startet nicht erneut. Ursache: ";
     /// stderr bei defekter settings.toml, danach die Ursache.
@@ -253,6 +255,8 @@ ui_strings! {
     QUIT_FAILED_SUFFIX = " konnte nicht gespeichert werden.";
     QUIT_ANYWAY = "Trotzdem beenden";
     QUIT_CANCEL = "Abbrechen";
+    /// Titel des Dialogs (AccessKit-Label).
+    QUIT_DIALOG_TITLE = "Beenden";
 
     // ----- Viewport -----
     /// AccessKit-Label der Bildflaeche (`editor-canvas`).

@@ -17,7 +17,7 @@ use egui_kittest::kittest::NodeT;
 use lumen::app::{AppDeps, LumenApp};
 use lumen::builtin_panels::panel_id;
 use lumen::clock::FakeClock;
-use lumen::render::FakeRenderer;
+use lumen::render::{FakeHandle, FakeRenderer};
 use lumen::session::{BannerKind, Stage};
 use lumen::ui::{Menu, ids};
 use lumen_core::adjustments::AdjustmentKey;
@@ -95,8 +95,9 @@ const DIALOGE: &[&str] = &[
     ids::ABOUT_DIALOG,
     ids::ABOUT_CLOSE,
 ];
-/// Kommen mit Task 20 (Neustart-Hinweis, Software-Adapter).
-const OFFEN_BIS_TASK_20: &[&str] = &["editor-restart-notice", "editor-software-notice"];
+const NEUSTART: &[&str] = &[ids::EDITOR_RESTART_NOTICE];
+const SOFTWARE: &[&str] = &[ids::EDITOR_SOFTWARE_NOTICE];
+const BEENDEN: &[&str] = &[ids::QUIT_DIALOG, ids::QUIT_ANYWAY, ids::QUIT_CANCEL];
 
 #[test]
 fn ids_vollstaendig_abgedeckt() {
@@ -113,7 +114,9 @@ fn ids_vollstaendig_abgedeckt() {
         KAMERA,
         SPEICHERSTATUS,
         DIALOGE,
-        OFFEN_BIS_TASK_20,
+        NEUSTART,
+        SOFTWARE,
+        BEENDEN,
     ] {
         for id in liste {
             assert!(abgedeckt.insert(id), "{id} doppelt in den Szenarien");
@@ -208,17 +211,17 @@ struct T {
     uhr: Arc<FakeClock>,
 }
 
-fn app_mit(f: impl FnOnce(&mut AppDeps<FakeRenderer>)) -> T {
+fn app_mit(f: impl FnOnce(&mut AppDeps<FakeRenderer>, &FakeHandle)) -> T {
     let uhr = Arc::new(FakeClock::new(1_000));
     let u = uhr.clone();
     let h = Harness::builder()
         .with_size(vec2(1420.0, 1400.0))
         .with_step_dt(1.0 / 60.0)
         .build_eframe(|cc| {
-            let (r, _handle) = FakeRenderer::new(&cc.egui_ctx);
+            let (r, handle) = FakeRenderer::new(&cc.egui_ctx);
             let mut deps = AppDeps::test(r, u);
             deps.registry = registry();
-            f(&mut deps);
+            f(&mut deps, &handle);
             LumenApp::new(cc, deps)
         });
     let mut t = T { h, uhr };
@@ -227,7 +230,7 @@ fn app_mit(f: impl FnOnce(&mut AppDeps<FakeRenderer>)) -> T {
 }
 
 fn app() -> T {
-    app_mit(|_| {})
+    app_mit(|_, _| {})
 }
 
 impl T {
@@ -503,7 +506,7 @@ fn ids_begleitdatei() {
     let foto = d.join("a.jpg");
     let size = std::fs::metadata(&foto).unwrap().len();
     begleitdatei(&foto, size, Fingerprint([7; 32]), stand(|_| {}));
-    let mut t = app_mit(|deps| deps.open_tweak = Some(hash_500));
+    let mut t = app_mit(|deps, _| deps.open_tweak = Some(hash_500));
     t.app().open(foto.clone());
     t.warte_offen(&foto);
     t.app().set_adjustment(AdjustmentKey::Exposure, 0.4);
@@ -639,4 +642,45 @@ fn ids_dialoge() {
     for id in DIALOGE {
         assert!(id.starts_with("shortcut-") || id.starts_with("about-"));
     }
+}
+
+#[test]
+fn ids_neustart() {
+    let mut t = app_mit(|deps, _| deps.restarted = Some(1));
+    t.step();
+    t.pruefe(NEUSTART);
+}
+
+#[test]
+fn ids_software() {
+    let mut t = app_mit(|_, h| {
+        h.set_adapter(lumen_gpu::AdapterSummary {
+            name: "Microsoft Basic Render Driver".into(),
+            device_type: wgpu::DeviceType::Cpu,
+            backend: wgpu::Backend::Dx12,
+            software: true,
+        })
+    });
+    t.step();
+    t.pruefe(SOFTWARE);
+}
+
+#[test]
+fn ids_beenden() {
+    let d = ordner("beenden", &["a.jpg"]);
+    let mut t = app();
+    t.app().open(d.join("a.jpg"));
+    t.warte_offen(&d.join("a.jpg"));
+    t.warte("Fingerabdruck und Ende", |a| {
+        a.session()
+            .is_some_and(|s| s.fingerprint.is_some() && s.finished)
+    });
+    t.app().set_adjustment(AdjustmentKey::Exposure, 0.5);
+    t.step();
+    // Ordner weg: das Schreiben beim Beenden scheitert.
+    std::fs::remove_dir_all(d.path()).unwrap();
+    t.app().dispatch(cmd::FILE_QUIT).unwrap();
+    t.warte("Dialog", |a| a.quit_dialog().is_some());
+    t.step();
+    t.pruefe(BEENDEN);
 }

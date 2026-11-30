@@ -104,6 +104,24 @@ fn alte_sichern(photo: &Path, store: &SidecarStore, data_dir: Option<&Path>) -> 
     Ok(())
 }
 
+/// Ein Schreibauftrag (auf `lumen-io`, beim Beenden auch synchron aus
+/// `lifecycle::write_pending_sync`): `backup_first` sichert vorher die alte
+/// Datei, dann `SidecarStore::write`.
+#[allow(clippy::result_large_err)]
+pub fn write_sidecar(
+    photo: &Path,
+    file: &SidecarFile,
+    expected: Option<DiskState>,
+    backup_first: bool,
+    store: &mut SidecarStore,
+) -> Result<Written, WriteError> {
+    if backup_first {
+        let data_dir = store.data_dir().map(Path::to_path_buf);
+        alte_sichern(photo, store, data_dir.as_deref())?;
+    }
+    store.write(photo, file, expected.as_ref())
+}
+
 fn ausfuehren(job: IoJob, store: &mut SidecarStore, data_dir: Option<&Path>) -> IoResult {
     match job {
         IoJob::List(dir) => {
@@ -125,15 +143,7 @@ fn ausfuehren(job: IoJob, store: &mut SidecarStore, data_dir: Option<&Path>) -> 
             backup_first,
             ticket,
         } => {
-            let gesichert = if backup_first {
-                alte_sichern(&photo, store, data_dir)
-            } else {
-                Ok(())
-            };
-            let result = match gesichert {
-                Ok(()) => store.write(&photo, &file, expected.as_ref()),
-                Err(e) => Err(WriteError::Io(e)),
-            };
+            let result = write_sidecar(&photo, &file, expected, backup_first, store);
             IoResult::Written {
                 ticket,
                 photo,
@@ -176,5 +186,11 @@ impl IoWorker {
     /// Naechstes Ergebnis, falls da.
     pub fn try_recv(&self) -> Option<IoResult> {
         self.rx.try_recv().ok()
+    }
+
+    /// Naechstes Ergebnis, hoechstens `d` blockierend gewartet (Beenden,
+    /// Grafikfehler).
+    pub fn recv_timeout(&self, d: std::time::Duration) -> Option<IoResult> {
+        self.rx.recv_timeout(d).ok()
     }
 }

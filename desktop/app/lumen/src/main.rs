@@ -2,7 +2,7 @@
 
 use std::process::ExitCode;
 
-use lumen::{cli, device, strings};
+use lumen::{cli, device, lifecycle, strings};
 
 fn main() -> ExitCode {
     let args = match cli::parse(std::env::args_os().skip(1)) {
@@ -24,7 +24,9 @@ fn main() -> ExitCode {
     if let Some(w) = cli::warn_extra(&args) {
         eprintln!("{w}");
     }
-    match lumen::run(args) {
+    // LUMEN_RESTARTS / LUMEN_RESTART_AT (Neustart nach Grafikfehler) und
+    // LUMEN_DIAG=frames.
+    match lumen::run(args, lifecycle::StartEnv::from_env()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) if device::is_no_adapter(&e) => {
             // Immer stderr: rfd zeigt ohne gtk3 unter Linux nur per zenity.

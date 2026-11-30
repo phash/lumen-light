@@ -101,6 +101,12 @@ test_ids! {
     ABOUT_DIALOG = "about-dialog";
     /// Knopf „Schließen“ im Dialog „Über Lumen“.
     ABOUT_CLOSE = "about-close";
+    /// Dialog „Bearbeitung von … konnte nicht gespeichert werden.“ beim Beenden.
+    QUIT_DIALOG = "quit-dialog";
+    /// Knopf „Trotzdem beenden“.
+    QUIT_ANYWAY = "quit-anyway";
+    /// Knopf „Abbrechen“.
+    QUIT_CANCEL = "quit-cancel";
 }
 
 /// Regler (`Slider.tsx:125`): `slider-<key>` mit dem Wire-Namen.

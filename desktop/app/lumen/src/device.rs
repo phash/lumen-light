@@ -80,6 +80,13 @@ pub fn no_adapter_exit(err: &str) -> (String, i32) {
     )
 }
 
+/// stderr-Zeile bei einem Software-Rasterer (`AdapterSummary::software`,
+/// Spec „Software- oder GL-Adapter“), sonst `None`.
+pub fn software_stderr(a: &lumen_gpu::AdapterSummary) -> Option<String> {
+    a.software
+        .then(|| format!("{}{}", strings::SOFTWARE_ADAPTER_PREFIX, a.name))
+}
+
 /// Ob ein Fehler von `run_native` „keine passende Grafikkarte“ bedeutet.
 pub fn is_no_adapter(e: &eframe::Error) -> bool {
     matches!(
@@ -120,6 +127,22 @@ mod tests {
         assert_eq!(setup.instance_descriptor.backends, BACKENDS);
         assert!(!BACKENDS.contains(wgpu::Backends::GL));
         assert_eq!(o.viewport.min_inner_size, Some(egui::vec2(960.0, 600.0)));
+    }
+
+    #[test]
+    fn software_adapter_zeile() {
+        let mut a = lumen_gpu::AdapterSummary {
+            name: "llvmpipe".into(),
+            device_type: wgpu::DeviceType::Cpu,
+            backend: wgpu::Backend::Vulkan,
+            software: true,
+        };
+        assert_eq!(
+            software_stderr(&a),
+            Some(format!("{}llvmpipe", strings::SOFTWARE_ADAPTER_PREFIX))
+        );
+        a.software = false;
+        assert_eq!(software_stderr(&a), None);
     }
 
     #[test]

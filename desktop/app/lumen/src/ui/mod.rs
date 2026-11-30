@@ -14,6 +14,7 @@ pub mod histogram;
 pub mod ids;
 pub mod menubar;
 pub mod panels;
+pub mod quit;
 pub mod sidebar;
 pub mod slider;
 pub mod toolbar;
@@ -83,6 +84,21 @@ pub fn empty_state(ui: &mut Ui, drop_hint: bool) -> bool {
     );
     ui.allocate_rect(rect, Sense::hover());
     geklickt
+}
+
+/// Seite nach einem Grafikfehler (Spec „Device lost“): nur der Text,
+/// mittig, statt des Editors (keine Texturen des verlorenen Geraets).
+pub fn lost_page(ui: &mut Ui, text: &str) {
+    egui::CentralPanel::default()
+        .frame(egui::Frame::NONE.fill(theme::STONE_950))
+        .show(ui, |ui| {
+            ui.with_layout(
+                Layout::centered_and_justified(egui::Direction::TopDown),
+                |ui| {
+                    ui.label(RichText::new(text).color(theme::STONE_200));
+                },
+            );
+        });
 }
 
 /// Hervorhebung beim Ziehen von Dateien ueber das Fenster (Spec „Öffnen“):

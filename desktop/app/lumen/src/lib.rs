@@ -11,7 +11,8 @@
 //! `LumenSlider`, HSL und Histogramm (`builtin_panels`, `ui::sidebar`,
 //! `ui::panels`, `ui::slider`, `ui::histogram`), Tastenkuerzel vor egui
 //! (`input`, `raw_input_hook`) mit Hilfe- und Ueber-Dialog (`ui::help`,
-//! `ui::about`).
+//! `ui::about`), Beenden mit Speichern, Neustart nach Grafikfehler und
+//! `LUMEN_DIAG=frames` (`lifecycle`, `diag`, `ui::quit`).
 
 pub mod app;
 pub mod autosave;
@@ -20,12 +21,14 @@ pub mod cli;
 pub mod clock;
 pub mod commands;
 pub mod device;
+pub mod diag;
 pub mod events;
 pub mod folder;
 pub mod fonts;
 pub mod input;
 pub mod io_worker;
 pub mod keymap;
+pub mod lifecycle;
 pub mod loader;
 pub mod open_ui;
 pub mod render;
@@ -55,8 +58,9 @@ pub fn renderer_from(cc: &eframe::CreationContext<'_>) -> Option<render::WgpuRen
     ))
 }
 
-/// Oeffnet das Fenster und laeuft bis zum Schliessen.
-pub fn run(args: cli::Args) -> eframe::Result {
+/// Oeffnet das Fenster und laeuft bis zum Schliessen. `env` = Neustart-
+/// und Diagnosewerte aus der Umgebung (`lifecycle::StartEnv::from_env`).
+pub fn run(args: cli::Args, env: lifecycle::StartEnv) -> eframe::Result {
     eframe::run_native(
         strings::APP_NAME,
         device::native_options(),
@@ -73,8 +77,11 @@ pub fn run(args: cli::Args) -> eframe::Result {
                 start: args,
                 proxy_edge_override: None,
                 open_tweak: None,
-                restart_spawner: None,
+                restart_spawner: Some(Box::new(lifecycle::ProcessSpawner)),
                 file_dialog: Some(Box::new(open_ui::RfdDialog::new(cc))),
+                restarted: env.restarted,
+                restart_at: env.restart_at,
+                diag: env.diag,
             };
             Ok(Box::new(LumenApp::new(cc, deps)))
         }),

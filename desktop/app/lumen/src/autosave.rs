@@ -21,9 +21,12 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
 
 use lumen_core::edit_state::ImageEditState;
-use lumen_sidecar::{DiskState, Fingerprint, ImageRef, Loaded, WriteError, Written};
+use lumen_sidecar::{
+    DiskState, Fingerprint, ImageRef, Loaded, SidecarFile, WriteError, Written, rfc3339_utc_millis,
+};
 
 use crate::clock::Millis;
 
@@ -136,6 +139,18 @@ pub struct WriteOrder {
     pub backup_first: bool,
 }
 
+impl WriteOrder {
+    /// Inhalt der Begleitdatei; `savedAt` = jetzt (beim Einreihen).
+    pub fn to_file(&self) -> SidecarFile {
+        SidecarFile {
+            writer: WRITER.to_owned(),
+            saved_at: rfc3339_utc_millis(SystemTime::now()),
+            image: self.image.clone(),
+            edit_state: self.edit_state.clone(),
+        }
+    }
+}
+
 /// Was ein Schreibergebnis fuer die App bedeutet. `Conflict` ist gross,
 /// entsteht aber hoechstens einmal je Schreibversuch (wie `Loaded`).
 #[allow(clippy::large_enum_variant)]
@@ -152,6 +167,18 @@ pub enum WriteOutcome {
     },
     /// Die Datei ist jetzt neuer bzw. nicht lesbar: nie mehr schreiben.
     Blocked(Block),
+}
+
+/// Stand der Schreibauftraege beim Beenden (`AutosaveQueue::quit_progress`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QuitProgress {
+    /// Nichts mehr offen (geschrieben, nichts zu schreiben oder nie zu
+    /// schreiben).
+    Done,
+    /// Ein Auftrag laeuft oder wartet (Fingerabdruck, noch nicht geschickt).
+    Waiting { file_name: String },
+    /// Ein Auftrag ist gescheitert; benannt nach der Datei des neuesten.
+    Failed { file_name: String },
 }
 
 /// Speicherstatus (Spec „Speicherstatus“, nur bei Fehler sichtbar).
@@ -410,12 +437,37 @@ impl Autosave {
         }
     }
 
-    /// Beenden: wie Bildwechsel.
+    /// Beenden: wie Bildwechsel; eine geplante Wiederholung laeuft sofort.
     pub fn on_quit(&mut self, now: Millis) -> Vec<WriteOrder> {
+        if self.in_flight.is_none() && !self.never() {
+            self.retry_at = None;
+        }
         let open = self.open;
         let r = self.on_switch_away(now);
         self.open = open;
         r.into_iter().collect()
+    }
+
+    /// Stand fuer das Beenden: laufender oder noch nicht geschickter
+    /// Auftrag (auch ohne Fingerabdruck) = warten; gescheitert = Fehler;
+    /// sonst fertig (auch „nie schreiben“).
+    pub fn quit_progress(&self) -> QuitProgress {
+        if self.in_flight.is_some() {
+            return QuitProgress::Waiting {
+                file_name: self.file_name.clone(),
+            };
+        }
+        if self.failed.is_some() {
+            return QuitProgress::Failed {
+                file_name: self.file_name.clone(),
+            };
+        }
+        if self.unsaved() && self.blocked.is_none() {
+            return QuitProgress::Waiting {
+                file_name: self.file_name.clone(),
+            };
+        }
+        QuitProgress::Done
     }
 
     /// Frist, ab der `due` einen Auftrag liefert.
@@ -660,6 +712,25 @@ impl AutosaveQueue {
             .collect();
         v.sort_by_key(|o| o.ticket);
         v
+    }
+
+    /// Stand aller Bilder fuer das Beenden: ein Fehler (der neueste) geht
+    /// vor, dann Warten, sonst fertig.
+    pub fn quit_progress(&self) -> QuitProgress {
+        if let SaveStatus::Failed { file_name } = self.status() {
+            // Ein Bild mit laufendem Auftrag kann noch gelingen.
+            if !self.entries.values().any(|e| e.in_flight.is_some()) {
+                return QuitProgress::Failed { file_name };
+            }
+        }
+        self.entries
+            .values()
+            .map(Autosave::quit_progress)
+            .find(|p| *p != QuitProgress::Done)
+            .map_or(QuitProgress::Done, |p| match p {
+                QuitProgress::Failed { file_name } => QuitProgress::Waiting { file_name },
+                p => p,
+            })
     }
 
     /// Neuester Fehler aller Bilder, benannt nach dessen Datei.

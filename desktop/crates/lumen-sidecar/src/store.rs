@@ -189,6 +189,11 @@ impl SidecarStore {
         }
     }
 
+    /// Datenordner, mit dem der Store angelegt wurde.
+    pub fn data_dir(&self) -> Option<&Path> {
+        self.data_dir.as_deref()
+    }
+
     /// Testnaht: das naechste `rename` eines Schreibvorgangs scheitert mit
     /// `e` (z. B. Sperre durch Virenscanner unter Windows).
     #[doc(hidden)]
