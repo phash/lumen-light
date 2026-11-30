@@ -4,9 +4,15 @@
 //!
 //! - `state`: `EditorState` und `HistorySnapshot` (Felder, Verlauf, Wire-Form).
 //! - `actions`: die Store-Aktionen als `impl EditorState` plus `AdjustmentsInput`.
+//! - `view`: Zoom/Schwenk, Einpassen, Bildschirm -> UV, Vergleichs-Split.
+//! - `slider_keys`: Tastenschritte und Zeiger-Abbildung der Regler.
+//! - `curve_keys`: Tastenschritte der Kurvenpunkte, `largest_gap_midpoint`.
 
 mod actions;
+pub mod curve_keys;
+pub mod slider_keys;
 mod state;
+pub mod view;
 
 pub use actions::AdjustmentsInput;
 pub use state::{EditorState, HistorySnapshot};

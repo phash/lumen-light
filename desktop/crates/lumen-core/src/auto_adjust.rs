@@ -249,3 +249,122 @@ pub fn wb_from_pixel(rgb: [u8; 3], current: &Adjustments) -> AutoWb {
         tint: clamp_adjustment(AdjustmentKey::Tint, current.tint + d_tint),
     }
 }
+
+/// Beitraege der Quellpixel einer Achse zu einem Zielpixel: Startindex und
+/// Gewichte (ueberdeckte Flaeche, Summe = Quellpixel je Zielpixel).
+fn coverage(src: u32, dst: u32) -> Vec<(usize, Vec<f64>)> {
+    let scale = f64::from(src) / f64::from(dst);
+    (0..dst)
+        .map(|o| {
+            let lo = f64::from(o) * scale;
+            let hi = f64::from(o + 1) * scale;
+            let first = lo.floor() as u32;
+            let end = (hi.ceil() as u32).min(src);
+            let weights = (first..end)
+                .map(|s| hi.min(f64::from(s + 1)) - lo.max(f64::from(s)))
+                .collect();
+            (first as usize, weights)
+        })
+        .collect()
+}
+
+/// Flaechenmittel auf `out_w` x `out_h` fuer die Auto-Ton/WB-Analyse: das Web
+/// staucht das Canvas per `drawImage` ohne Seitenverhaeltnis auf 200x200
+/// (`autoAdjust.ts:14`, `readDownscaled` :38-51). Jedes Zielpixel ist der nach
+/// ueberdeckter Flaeche gewichtete Mittelwert seiner Quellpixel (Box-Filter,
+/// beim Vergroessern das eine ueberdeckte Pixel), gerundet; Alpha immer 255.
+/// Ungueltige Eingabe (Puffer kleiner als `w*h*4`, eine Groesse 0) gibt einen
+/// leeren Vektor (`analyze_pixels` daraus = `None`).
+pub fn area_average_rgba(rgba: &[u8], w: u32, h: u32, out_w: u32, out_h: u32) -> Vec<u8> {
+    let needed = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|n| n.checked_mul(4));
+    if w == 0 || h == 0 || out_w == 0 || out_h == 0 || needed.is_none_or(|n| rgba.len() < n) {
+        return Vec::new();
+    }
+    let cols = coverage(w, out_w);
+    let rows = coverage(h, out_h);
+    let row_bytes = w as usize * 4;
+    let mut out = Vec::with_capacity(out_w as usize * out_h as usize * 4);
+    let mut acc = vec![[0f64; 3]; out_w as usize];
+    for (y0, wy) in &rows {
+        acc.iter_mut().for_each(|a| *a = [0.0; 3]);
+        let mut area_y = 0.0;
+        for (dy, &fy) in wy.iter().enumerate() {
+            area_y += fy;
+            let row = &rgba[(y0 + dy) * row_bytes..][..row_bytes];
+            for ((x0, wx), a) in cols.iter().zip(acc.iter_mut()) {
+                for (dx, &fx) in wx.iter().enumerate() {
+                    let p = &row[(x0 + dx) * 4..][..3];
+                    let f = fy * fx;
+                    a[0] += f * f64::from(p[0]);
+                    a[1] += f * f64::from(p[1]);
+                    a[2] += f * f64::from(p[2]);
+                }
+            }
+        }
+        for ((_, wx), a) in cols.iter().zip(&acc) {
+            let area = area_y * wx.iter().sum::<f64>();
+            for c in a {
+                out.push((c / area).round().clamp(0.0, 255.0) as u8);
+            }
+            out.push(255);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flaechenmittel_200x200() {
+        // 4x2, linke Haelfte schwarz, rechte weiss (Alpha bewusst nicht 255).
+        let mut src = Vec::new();
+        for _y in 0..2 {
+            for x in 0..4 {
+                let v = if x < 2 { 0 } else { 255 };
+                src.extend_from_slice(&[v, v, v, 7]);
+            }
+        }
+        assert_eq!(
+            area_average_rgba(&src, 4, 2, 2, 1),
+            vec![0, 0, 0, 255, 255, 255, 255, 255]
+        );
+        // Gestaucht wie drawImage: Seitenverhaeltnis faellt weg.
+        let gross = vec![128u8; 1000 * 500 * 4];
+        let out = area_average_rgba(&gross, 1000, 500, ANALYSIS_SIZE, ANALYSIS_SIZE);
+        assert_eq!(out.len(), 160_000);
+        assert!(
+            out.as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| *p == [128, 128, 128, 255])
+        );
+    }
+
+    #[test]
+    fn flaechenmittel_bruchteile() {
+        // 3 Quellspalten auf 2 Ziele: Ziel 0 = 1 * a + 0.5 * b, Ziel 1 = 0.5 * b + 1 * c.
+        let src = [0, 0, 0, 255, 90, 90, 90, 255, 180, 180, 180, 255];
+        let out = area_average_rgba(&src, 3, 1, 2, 1);
+        // (0 + 45) / 1.5 = 30; (45 + 180) / 1.5 = 150.
+        assert_eq!(out, vec![30, 30, 30, 255, 150, 150, 150, 255]);
+        // Vergroessern: jedes Ziel deckt einen Bruchteil eines Quellpixels.
+        let out = area_average_rgba(&[10, 20, 30, 0], 1, 1, 3, 2);
+        assert!(
+            out.as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| *p == [10, 20, 30, 255])
+        );
+    }
+
+    #[test]
+    fn flaechenmittel_ungueltig_leer() {
+        assert!(area_average_rgba(&[0; 8], 4, 2, 2, 1).is_empty());
+        assert!(area_average_rgba(&[], 0, 0, 2, 1).is_empty());
+        assert!(area_average_rgba(&[0; 16], 2, 2, 0, 5).is_empty());
+    }
+}
