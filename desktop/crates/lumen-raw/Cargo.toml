@@ -13,6 +13,7 @@ libc.workspace = true
 memmap2.workspace = true
 image.workspace = true
 kamadak-exif.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

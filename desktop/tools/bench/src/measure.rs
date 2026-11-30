@@ -106,6 +106,8 @@ pub fn run_times(
                 image, elapsed_ms, ..
             } => full = Some((elapsed_ms, (image.width, image.height))),
             StageEvent::Failed(e) => return Err(format!("Decode: {e}")),
+            // `recv_timeout` liefert sie nicht; Bench misst sie nicht.
+            StageEvent::FileSize(_) | StageEvent::Fingerprint(_) => {}
         }
     }
     let (editable_ms, proxy) = editable.ok_or("Stufe bearbeitbar fehlt")?;
@@ -153,6 +155,7 @@ fn staged_run(
         proxy_long_edge: PROXY_LONG_EDGE,
         full: true,
         max_threads: None,
+        ..OpenOptions::default()
     };
     let open = open_staged(PathBuf::from(path), opts, Arc::clone(registry));
     run_times(Stufen(open), |p| upload_ms(gpu, p))

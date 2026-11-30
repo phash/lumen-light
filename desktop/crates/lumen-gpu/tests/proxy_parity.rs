@@ -58,6 +58,7 @@ fn proxy(path: &Path, kante: u32) -> Rgb16Image {
         proxy_long_edge: kante,
         full: false,
         max_threads: None,
+        ..OpenOptions::default()
     };
     let open = open_staged(
         path.to_owned(),
@@ -68,7 +69,10 @@ fn proxy(path: &Path, kante: u32) -> Rgb16Image {
         match e {
             StageEvent::Editable { proxy, .. } => return proxy,
             StageEvent::Failed(err) => panic!("{}: {err}", path.display()),
-            StageEvent::Preview { .. } | StageEvent::Full { .. } => {}
+            StageEvent::Preview { .. }
+            | StageEvent::Full { .. }
+            | StageEvent::FileSize(_)
+            | StageEvent::Fingerprint(_) => {}
         }
     }
     panic!("{}: kein Editable", path.display());

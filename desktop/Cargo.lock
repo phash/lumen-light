@@ -855,6 +855,7 @@ dependencies = [
  "libraw-sys",
  "memmap2",
  "serde_json",
+ "sha2",
  "thiserror",
 ]
 

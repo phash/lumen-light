@@ -3,10 +3,13 @@
 
 #[path = "common/tiff_builder.rs"]
 mod tiff_builder;
+#[path = "common/wecker.rs"]
+mod wecker;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -17,6 +20,7 @@ use lumen_raw::{
     TaskCx, box_downscale, decode, open_staged, proxy_long_edge, testutil,
 };
 use tiff_builder::{Ifd, Wert, tiff};
+use wecker::{Wecker, bis_ende, bis_ende_mit};
 
 /// Wartezeit pro Stufe (voller Decode auf testbox unter Last).
 const STUFE_MAX: Duration = Duration::from_secs(120);
@@ -48,6 +52,8 @@ fn art(e: &StageEvent) -> &'static str {
         StageEvent::Editable { .. } => "Editable",
         StageEvent::Full { .. } => "Full",
         StageEvent::Failed(_) => "Failed",
+        StageEvent::FileSize(_) => "FileSize",
+        StageEvent::Fingerprint(_) => "Fingerprint",
     }
 }
 
@@ -56,7 +62,7 @@ fn elapsed(e: &StageEvent) -> Option<f64> {
         StageEvent::Preview { elapsed_ms, .. }
         | StageEvent::Editable { elapsed_ms, .. }
         | StageEvent::Full { elapsed_ms, .. } => Some(*elapsed_ms),
-        StageEvent::Failed(_) => None,
+        StageEvent::Failed(_) | StageEvent::FileSize(_) | StageEvent::Fingerprint(_) => None,
     }
 }
 
@@ -166,6 +172,9 @@ fn stufen_in_reihenfolge() {
                 assert!(meta.model.contains("D7100"), "{}", meta.model);
             }
             StageEvent::Failed(e) => panic!("Fehler: {e}"),
+            StageEvent::FileSize(_) | StageEvent::Fingerprint(_) => {
+                unreachable!("recv_timeout ueberspringt Groesse und Hash")
+            }
         }
     }
     assert!(open.__worker_finished());
@@ -319,7 +328,7 @@ fn proxy_aus_vollem(name: &str, path: &Path) -> (Rgb16Image, Rgb16Image) {
     let mut full = None;
     for e in alle(&open) {
         match e {
-            StageEvent::Preview { .. } => {}
+            StageEvent::Preview { .. } | StageEvent::FileSize(_) | StageEvent::Fingerprint(_) => {}
             StageEvent::Editable { proxy, .. } => editable = Some(proxy),
             StageEvent::Full { image, .. } => full = Some(image),
             StageEvent::Failed(err) => panic!("{name}: {err}"),
@@ -612,4 +621,236 @@ fn fremder_raw_decoder_einmal_voll() {
     assert_eq!((proxy.width, proxy.height), (100, 50));
     assert_eq!(proxy, image);
     assert_eq!(*aufrufe.lock().expect("lock"), [DecodeMode::Full]);
+}
+
+/// Temp-JPEG mit `image`, gross genug, dass Hash und Decode messbar dauern.
+fn temp_jpeg(name: &str) -> PathBuf {
+    let img = RgbImage::from_fn(640, 480, |x, y| {
+        Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+    });
+    let path = temp_pfad(name);
+    img.save_with_format(&path, ImageFormat::Jpeg)
+        .expect("JPEG schreiben");
+    path
+}
+
+/// Optionen mit Weckruf, Fingerabdruck und Hash-Verzoegerung.
+fn mit_hash(w: &Wecker, delay: Duration) -> OpenOptions {
+    OpenOptions {
+        notify: Some(w.notify()),
+        fingerprint: true,
+        __hash_delay: delay,
+        ..OpenOptions::default()
+    }
+}
+
+fn index(v: &[StageEvent], was: &str) -> Option<usize> {
+    v.iter().position(|e| art(e) == was)
+}
+
+#[test]
+fn notify_je_ereignis_und_ende() {
+    let Some(path) = fixture_oder_skip("Nikon_D7100.NEF") else {
+        return;
+    };
+    let w = Wecker::default();
+    let opts = OpenOptions {
+        notify: Some(w.notify()),
+        ..OpenOptions::default()
+    };
+    let open = open_staged(path, opts, registry());
+    let ev = bis_ende(&open, &w, STUFE_MAX);
+    assert_eq!(
+        arten(&ev),
+        ["Preview", "FileSize", "Editable", "Full"],
+        "ohne Fingerabdruck"
+    );
+    // Je gesendetem Ereignis ein Weckruf, dazu einer beim Ende des Workers.
+    assert!(
+        w.anzahl() > ev.len(),
+        "{} Weckrufe fuer {} Ereignisse",
+        w.anzahl(),
+        ev.len()
+    );
+    assert!(open.is_finished());
+}
+
+/// RAW-Decoder, der beim Decode in Panik geraet.
+struct PanikRaw;
+
+impl Decoder for PanikRaw {
+    fn id(&self) -> &str {
+        "panik"
+    }
+
+    fn probe(&self, _head: &[u8], _ext: &str) -> Claim {
+        Claim::Primary
+    }
+
+    fn embedded_preview(
+        &self,
+        _src: &RawSource,
+        _min_long_edge: u32,
+    ) -> Result<Option<Vec<u8>>, RawError> {
+        Ok(None)
+    }
+
+    fn decode(
+        &self,
+        _src: &RawSource,
+        _mode: DecodeMode,
+        _cx: &TaskCx,
+        _out: &mut dyn ImageSink,
+    ) -> Result<RawMeta, RawError> {
+        panic!("absichtliche Panik im Test-Decoder");
+    }
+}
+
+#[test]
+fn notify_auch_nach_panik() {
+    let mut reg = DecoderRegistry::with_builtin();
+    reg.register(Arc::new(PanikRaw), 10);
+    let path = temp_pfad("panik.nef");
+    let mut kopf = b"II*\0\x08\0\0\0".to_vec();
+    kopf.resize(256, 0);
+    std::fs::write(&path, &kopf).expect("Temp-Datei");
+    let w = Wecker::default();
+    let opts = OpenOptions {
+        notify: Some(w.notify()),
+        ..OpenOptions::default()
+    };
+    let open = open_staged(path.clone(), opts, Arc::new(reg));
+    let ev = bis_ende(&open, &w, STUFE_MAX);
+    std::fs::remove_file(&path).ok();
+    assert!(index(&ev, "Failed").is_none(), "{:?}", arten(&ev));
+    assert!(index(&ev, "Editable").is_none(), "{:?}", arten(&ev));
+    assert!(w.anzahl() >= 1, "kein Weckruf nach Panik");
+    assert!(open.is_finished());
+}
+
+#[test]
+fn finished_erst_nach_hash() {
+    let path = temp_jpeg("hash-spaet.jpg");
+    let w = Wecker::default();
+    let open = open_staged(
+        path.clone(),
+        mit_hash(&w, Duration::from_millis(200)),
+        registry(),
+    );
+    let ev = bis_ende(&open, &w, STUFE_MAX);
+    std::fs::remove_file(&path).ok();
+    let a = arten(&ev);
+    let fp = index(&ev, "Fingerprint").unwrap_or_else(|| panic!("kein Fingerprint: {a:?}"));
+    let ed = index(&ev, "Editable").unwrap_or_else(|| panic!("kein Editable: {a:?}"));
+    assert!(ed < fp, "Editable vor dem verzoegerten Hash: {a:?}");
+    assert_eq!(index(&ev, "FileSize"), Some(0), "{a:?}");
+    assert!(open.is_finished());
+}
+
+#[test]
+fn abbruch_laesst_hash_fertig_rechnen() {
+    let path = temp_jpeg("hash-abbruch.jpg");
+    let soll: [u8; 32] = {
+        use sha2::Digest;
+        sha2::Sha256::digest(std::fs::read(&path).expect("lesbar")).into()
+    };
+    let w = Wecker::default();
+    let open = open_staged(
+        path.clone(),
+        mit_hash(&w, Duration::from_millis(200)),
+        registry(),
+    );
+    let mut abgebrochen = false;
+    let ev = bis_ende_mit(&open, &w, STUFE_MAX, |e| {
+        if matches!(e, StageEvent::FileSize(_)) {
+            open.cancel();
+            abgebrochen = true;
+        }
+    });
+    std::fs::remove_file(&path).ok();
+    assert!(abgebrochen, "kein FileSize: {:?}", arten(&ev));
+    assert_eq!(arten(&ev), ["FileSize", "Fingerprint"]);
+    assert!(
+        matches!(ev[1], StageEvent::Fingerprint(h) if h == soll),
+        "{:?}",
+        ev[1]
+    );
+    assert!(open.is_finished());
+    assert!(open.try_next().is_none());
+}
+
+#[test]
+fn is_finished_oeffentlich() {
+    let path = temp_jpeg("hash-ende.jpg");
+    let w = Wecker::default();
+    let open = open_staged(
+        path.clone(),
+        mit_hash(&w, Duration::from_millis(200)),
+        registry(),
+    );
+    // Der Hash wartet 200 ms: so frueh kann nichts zu Ende sein.
+    assert!(!open.is_finished());
+    let ev = bis_ende_mit(&open, &w, STUFE_MAX, |_| {});
+    std::fs::remove_file(&path).ok();
+    assert!(index(&ev, "Fingerprint").is_some(), "{:?}", arten(&ev));
+    assert!(open.is_finished());
+    assert!(open.__worker_finished(), "Alias");
+}
+
+#[test]
+fn try_next_ueberspringt_groesse_und_hash() {
+    let Some(path) = fixture_oder_skip("Nikon_D7100.NEF") else {
+        return;
+    };
+    let w = Wecker::default();
+    let opts = mit_hash(&w, Duration::ZERO);
+    // a) try_next bis zum Ende.
+    let open = open_staged(path.clone(), opts.clone(), registry());
+    let t0 = Instant::now();
+    let mut ueber_try = Vec::new();
+    loop {
+        if let Some(e) = open.try_next() {
+            ueber_try.push(e);
+        } else if open.is_finished() {
+            ueber_try.extend(open.try_next());
+            break;
+        } else {
+            assert!(t0.elapsed() < STUFE_MAX, "kein Ende");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    assert_eq!(arten(&ueber_try), ["Preview", "Editable", "Full"]);
+    // b) recv_timeout bis der Kanal zu ist.
+    let open = open_staged(path.clone(), opts.clone(), registry());
+    assert_eq!(arten(&alle(&open)), ["Preview", "Editable", "Full"]);
+    // c) poll liefert Groesse und Hash dazu.
+    let w = Wecker::default();
+    let open = open_staged(path, mit_hash(&w, Duration::ZERO), registry());
+    let ev = bis_ende(&open, &w, STUFE_MAX);
+    let mut a = arten(&ev);
+    a.sort_unstable();
+    assert_eq!(
+        a,
+        ["Editable", "FileSize", "Fingerprint", "Full", "Preview"],
+        "{:?}",
+        arten(&ev)
+    );
+}
+
+#[test]
+fn weckruf_zaehlt_atomar() {
+    // Weckruf ist `Send + Sync` und laesst sich aus fremden Threads rufen.
+    let n = Arc::new(AtomicUsize::new(0));
+    let m = Arc::clone(&n);
+    let opts = OpenOptions {
+        notify: Some(Arc::new(move || {
+            m.fetch_add(1, Ordering::Relaxed);
+        })),
+        ..OpenOptions::default()
+    };
+    let kopie = opts.clone();
+    let f = kopie.notify.expect("notify");
+    std::thread::spawn(move || f()).join().expect("Thread");
+    assert_eq!(n.load(Ordering::Relaxed), 1);
+    assert!(format!("{opts:?}").contains("notify"), "{opts:?}");
 }
