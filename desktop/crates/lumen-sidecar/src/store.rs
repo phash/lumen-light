@@ -1,16 +1,24 @@
 //! Suchen, Lesen und Schreiben der Begleitdatei eines Fotos (Spec „Name und
 //! Ort“, „Lesen, Pruefen, Ausnahmen“, „Konflikt“).
 //!
-//! - Suche: zuerst neben dem Foto, dann im Ausweichordner; beide `Ok` ->
-//!   neueres `savedAt`, Gleichstand -> daneben (Plan-Ruling 10). Eine
-//!   Ausweichdatei zaehlt nur, wenn ihr `image.path` der kanonische Pfad des
-//!   Fotos ist; sonst gilt sie als nicht vorhanden und wird nie geloescht.
-//! - Schreiben: neben das Foto; scheitert das mit einem Schreibschutz-Fehler,
-//!   still in den Ausweichordner (gemerkt je Ordner fuer die Lebenszeit des
-//!   Stores). Nach erfolgreichem Schreiben daneben wird die eigene
-//!   Ausweichdatei geloescht.
+//! - Suche: zuerst neben dem Foto, dann im Ausweichordner. Gibt es beide:
+//!   `Newer`/`Unreadable` auf einer Seite gewinnt (sperrt das Schreiben,
+//!   daneben zuerst); beide `Ok` -> neueres `savedAt`, Gleichstand -> daneben
+//!   (Plan-Ruling 10); eine gueltige Datei schlaegt eine `Corrupt`; beide
+//!   `Corrupt` -> daneben. Eine Ausweichdatei zaehlt nur, wenn ihr
+//!   `image.path` der kanonische Pfad des Fotos ist; sonst gilt sie als nicht
+//!   vorhanden und wird nie geloescht.
+//! - Schreiben: neben das Foto; scheitert schon das Anlegen oder Schreiben
+//!   der Temp-Datei mit einem Schreibschutz-Fehler, still in den
+//!   Ausweichordner (gemerkt je Ordner fuer die Lebenszeit des Stores). Ein
+//!   gescheitertes Umbenennen (Sperre unter Windows) ist ein `Io`-Fehler zum
+//!   Wiederholen. Ein `Corrupt`-Ziel wird vor dem Ersetzen nach `.bak`
+//!   gesichert. Nach erfolgreichem Schreiben daneben wird die eigene
+//!   Ausweichdatei geloescht, aber nur wenn sie gueltig (`Ok`) ist.
 //! - Konflikt: vor dem Umbenennen wird der aktuelle Stand (wie `load` ihn
-//!   findet) mit dem erwarteten verglichen.
+//!   findet, also die Datei, die die App verfolgt, nicht unbedingt das
+//!   Schreibziel) mit dem erwarteten verglichen. `Newer` und `Unreadable`
+//!   sind immer ein Konflikt.
 
 use std::collections::HashSet;
 use std::io::{self, Read};
@@ -19,7 +27,7 @@ use std::time::{Duration, SystemTime};
 
 use sha2::{Digest, Sha256};
 
-use crate::atomic::{is_readonly_error, write_atomic};
+use crate::atomic::{Step, is_readonly_error, write_atomic_steps};
 use crate::errors::WriteError;
 use crate::format::{SidecarFile, to_bytes};
 use crate::locate::{EXT, FALLBACK_SUBDIR, beside_path, fallback_name, fallback_path, path_text};
@@ -167,6 +175,7 @@ fn is_own_temp(name: &str) -> bool {
 pub struct SidecarStore {
     data_dir: Option<PathBuf>,
     readonly_dirs: HashSet<PathBuf>,
+    rename_fault: Option<io::Error>,
 }
 
 impl SidecarStore {
@@ -176,7 +185,15 @@ impl SidecarStore {
         Self {
             data_dir,
             readonly_dirs: HashSet::new(),
+            rename_fault: None,
         }
+    }
+
+    /// Testnaht: das naechste `rename` eines Schreibvorgangs scheitert mit
+    /// `e` (z. B. Sperre durch Virenscanner unter Windows).
+    #[doc(hidden)]
+    pub fn fail_next_rename(&mut self, e: io::Error) {
+        self.rename_fault = Some(e);
     }
 
     /// Schreibt `file` fuer `photo`. `expected` = zuletzt gelesener oder
@@ -215,10 +232,10 @@ impl SidecarStore {
                     self.remove_own_fallback(&canonical);
                     return Ok(w);
                 }
-                Err(WriteError::Io(e)) if is_readonly_error(&e) => {
+                Err(Attempt::NotWritable(_)) => {
                     self.readonly_dirs.insert(folder);
                 }
-                Err(e) => return Err(e),
+                Err(Attempt::Failed(e)) => return Err(e),
             }
         }
 
@@ -245,14 +262,17 @@ impl SidecarStore {
             expected,
             Location::Fallback,
         )
+        .map_err(|a| match a {
+            Attempt::Failed(e) => e,
+            // Auch der Ausweichordner nicht beschreibbar: echter Fehler.
+            Attempt::NotWritable(e) => WriteError::Io(e),
+        })
     }
 
     /// Benennt eine Begleitdatei nach `<name>.bak` um (ersetzt ein aelteres
     /// `.bak`).
     pub fn backup(&self, sidecar: &Path) -> io::Result<()> {
-        let mut bak = sidecar.as_os_str().to_os_string();
-        bak.push(".bak");
-        std::fs::rename(sidecar, PathBuf::from(bak))
+        std::fs::rename(sidecar, bak_path(sidecar))
     }
 
     /// Aktueller Stand der Begleitdatei des Fotos (fuer die Pruefung bei
@@ -263,24 +283,34 @@ impl SidecarStore {
 
     #[allow(clippy::result_large_err)]
     fn try_write(
-        &self,
+        &mut self,
         photo: &Path,
         canonical: &Path,
         target: &Path,
         file: &SidecarFile,
         expected: Option<&DiskState>,
         at: Location,
-    ) -> Result<Written, WriteError> {
+    ) -> Result<Written, Attempt> {
         let bytes = to_bytes(file);
         let mut conflict = None;
-        let res = write_atomic(target, &bytes, |_| {
-            let current = load_inner(photo, Some(canonical), self.data_dir.as_deref());
-            if is_conflict(&current, expected) {
-                conflict = Some(current);
-                return Err(io::Error::other("Konflikt"));
-            }
-            Ok(())
-        });
+        let data_dir = self.data_dir.as_deref();
+        let fault = self.rename_fault.take();
+        let res = write_atomic_steps(
+            target,
+            &bytes,
+            |_| {
+                let current = load_inner(photo, Some(canonical), data_dir);
+                if is_conflict(&current, expected) {
+                    conflict = Some(current);
+                    return Err(io::Error::other("Konflikt"));
+                }
+                backup_if_corrupt(target)
+            },
+            |from, to| match fault {
+                Some(e) => Err(e),
+                None => std::fs::rename(from, to),
+            },
+        );
         match res {
             Ok(()) => {
                 let mtime = std::fs::metadata(target).and_then(|m| m.modified()).ok();
@@ -289,10 +319,13 @@ impl SidecarStore {
                     disk: DiskState::of(&bytes, mtime),
                 })
             }
-            Err(e) => match conflict {
-                Some(current) => Err(WriteError::Conflict { current }),
-                None => Err(WriteError::Io(e)),
-            },
+            Err(e) => Err(match conflict {
+                Some(current) => Attempt::Failed(WriteError::Conflict { current }),
+                None if e.step == Step::Temp && is_readonly_error(&e.error) => {
+                    Attempt::NotWritable(e.error)
+                }
+                None => Attempt::Failed(WriteError::Io(e.error)),
+            }),
         }
     }
 
@@ -303,6 +336,7 @@ impl SidecarStore {
         let p = fallback_path(canonical, data);
         if let Some(Ok(raw)) = read_file(&p)
             && owner(&raw.bytes, &path_text(canonical)) == Owner::Ours
+            && matches!(classify(raw, Location::Fallback), Loaded::Ok { .. })
         {
             // Fehler egal: beim naechsten Lesen gewinnt die neuere Datei
             // daneben.
@@ -311,14 +345,47 @@ impl SidecarStore {
     }
 }
 
+/// Ausgang eines Schreibversuchs an einem Ort.
+#[allow(clippy::large_enum_variant)]
+enum Attempt {
+    /// Temp-Datei nicht anlegbar/schreibbar wegen Schreibschutz: ausweichen.
+    NotWritable(io::Error),
+    Failed(WriteError),
+}
+
 /// Konflikt = aktueller Stand weicht vom erwarteten ab. Fehlende Datei ist
-/// keiner, eine nicht lesbare immer einer (nie ueberschreiben).
+/// keiner; eine nicht lesbare oder aus einer neueren Version immer einer
+/// (nie ueberschreiben).
 fn is_conflict(current: &Loaded, expected: Option<&DiskState>) -> bool {
     match current {
         Loaded::Missing => false,
-        Loaded::Unreadable { .. } => true,
+        Loaded::Unreadable { .. } | Loaded::Newer { .. } => true,
         other => other.disk() != expected,
     }
+}
+
+/// Ein kaputtes Ziel wird nie ohne Sicherung ersetzt (Spec „defekt: vor dem
+/// ersten Schreiben nach `.bak`“), auch wenn `load` die andere Datei gewaehlt
+/// hat. Hat die App schon gesichert, fehlt das Ziel und es passiert nichts.
+fn backup_if_corrupt(target: &Path) -> io::Result<()> {
+    match read_file(target) {
+        Some(Ok(raw)) => {
+            if matches!(classify(raw, Location::Beside), Loaded::Corrupt { .. }) {
+                std::fs::rename(target, bak_path(target))?;
+            }
+            Ok(())
+        }
+        // Fehlt: nichts zu sichern. Nicht lesbar: hat `is_conflict` schon
+        // abgefangen, falls es die verfolgte Datei ist; sonst nie ersetzen.
+        None => Ok(()),
+        Some(Err(e)) => Err(e),
+    }
+}
+
+fn bak_path(sidecar: &Path) -> PathBuf {
+    let mut bak = sidecar.as_os_str().to_os_string();
+    bak.push(".bak");
+    PathBuf::from(bak)
 }
 
 struct RawFile {
@@ -400,14 +467,28 @@ fn load_inner(photo: &Path, canonical: Option<&Path>, data_dir: Option<&Path>) -
         (None, None) => Loaded::Missing,
         (Some(b), None) => b,
         (None, Some(f)) => f,
-        (Some(b), Some(f)) => {
-            if let (Loaded::Ok { file: bf, .. }, Loaded::Ok { file: ff, .. }) = (&b, &f)
-                && parse_rfc3339_millis(&ff.saved_at) > parse_rfc3339_millis(&bf.saved_at)
-            {
-                f
+        (Some(b), Some(f)) => choose(b, f),
+    }
+}
+
+/// Beide Dateien da: welche gilt (Modulkommentar).
+fn choose(beside: Loaded, fallback: Loaded) -> Loaded {
+    let blocks = |l: &Loaded| matches!(l, Loaded::Newer { .. } | Loaded::Unreadable { .. });
+    if blocks(&beside) {
+        return beside;
+    }
+    if blocks(&fallback) {
+        return fallback;
+    }
+    match (&beside, &fallback) {
+        (Loaded::Ok { file: bf, .. }, Loaded::Ok { file: ff, .. }) => {
+            if parse_rfc3339_millis(&ff.saved_at) > parse_rfc3339_millis(&bf.saved_at) {
+                fallback
             } else {
-                b
+                beside
             }
         }
+        (Loaded::Corrupt { .. }, Loaded::Ok { .. }) => fallback,
+        _ => beside,
     }
 }

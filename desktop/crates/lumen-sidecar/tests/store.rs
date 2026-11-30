@@ -350,3 +350,243 @@ fn bilddatei_bleibt_unberuehrt() {
         meta.modified().unwrap()
     );
 }
+
+/// Ausweichdatei des Fotos mit verbogenem JSON (`lumenSidecar` gesetzt oder
+/// entfernt) direkt in den Ausweichordner legen.
+fn ausweich_roh(data: &std::path::Path, photo: &std::path::Path, version: Option<u64>) -> PathBuf {
+    let c = std::fs::canonicalize(photo).unwrap();
+    let mut v: serde_json::Value = serde_json::from_slice(&lumen_sidecar::to_bytes(&datei(
+        "2026-11-30T14:03:12.345Z",
+        0.8,
+        Some(c.to_string_lossy().into_owned()),
+    )))
+    .unwrap();
+    match version {
+        Some(n) => v["lumenSidecar"] = serde_json::json!(n),
+        None => {
+            v.as_object_mut().unwrap().remove("lumenSidecar");
+        }
+    }
+    let p = lumen_sidecar::fallback_path(&c, data);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(&p, common::bytes(&v)).unwrap();
+    p
+}
+
+#[test]
+fn neuere_ausweichdatei_nie_ueberschrieben() {
+    let dir = TempDir::new("store-neuer-fb");
+    let data = dir.join("data");
+    let photo = foto(&dir, "DSC_0001.NEF");
+    let mut store = SidecarStore::new(Some(data.clone()));
+    let w = store
+        .write(&photo, &datei("2026-11-30T14:03:12.345Z", 0.1, None), None)
+        .unwrap();
+    let fb = ausweich_roh(&data, &photo, Some(2));
+    let fb_bytes = std::fs::read(&fb).unwrap();
+    let neuer_disk = match load(&photo, Some(&data)) {
+        Loaded::Newer { at, disk } => {
+            assert_eq!(at, Location::Fallback);
+            disk
+        }
+        other => panic!("{other:?}"),
+    };
+    // Weder mit dem alten Stand daneben noch mit dem Stand der neueren Datei
+    // als Erwartung wird geschrieben oder geloescht.
+    for expected in [w.disk, neuer_disk] {
+        let r = store.write(
+            &photo,
+            &datei("2026-11-30T14:04:00.000Z", 0.2, None),
+            Some(&expected),
+        );
+        assert!(
+            matches!(
+                r,
+                Err(WriteError::Conflict {
+                    current: Loaded::Newer {
+                        at: Location::Fallback,
+                        ..
+                    }
+                })
+            ),
+            "{r:?}"
+        );
+        assert_eq!(std::fs::read(&fb).unwrap(), fb_bytes);
+    }
+}
+
+#[test]
+fn defekte_ausweichdatei_nie_geloescht() {
+    let dir = TempDir::new("store-defekt-fb");
+    let data = dir.join("data");
+    let photo = foto(&dir, "DSC_0001.NEF");
+    let mut store = SidecarStore::new(Some(data.clone()));
+    let w = store
+        .write(&photo, &datei("2026-11-30T14:03:12.345Z", 0.1, None), None)
+        .unwrap();
+    let fb = ausweich_roh(&data, &photo, None);
+    let fb_bytes = std::fs::read(&fb).unwrap();
+    assert!(matches!(
+        load(&photo, Some(&data)),
+        Loaded::Ok {
+            at: Location::Beside,
+            ..
+        }
+    ));
+    let w2 = store
+        .write(
+            &photo,
+            &datei("2026-11-30T14:04:00.000Z", 0.2, None),
+            Some(&w.disk),
+        )
+        .unwrap();
+    assert_eq!(w2.at, Location::Beside);
+    assert_eq!(std::fs::read(&fb).unwrap(), fb_bytes);
+}
+
+#[test]
+fn defekt_daneben_gueltige_ausweichdatei_gewinnt_und_bak() {
+    let dir = TempDir::new("store-defekt-neben");
+    let data = dir.join("data");
+    let photo = foto(&dir, "DSC_0001.NEF");
+    let neben = beside_path(&photo);
+    std::fs::write(&neben, b"kein JSON").unwrap();
+    let fb = ausweich_roh(&data, &photo, Some(1));
+    let fb_disk = match load(&photo, Some(&data)) {
+        Loaded::Ok { at, disk, file } => {
+            assert_eq!(at, Location::Fallback);
+            assert_eq!(file.edit_state.adjustments.exposure, 0.8);
+            disk
+        }
+        other => panic!("{other:?}"),
+    };
+    let mut store = SidecarStore::new(Some(data.clone()));
+    let w = store
+        .write(
+            &photo,
+            &datei("2026-11-30T14:04:00.000Z", 0.2, None),
+            Some(&fb_disk),
+        )
+        .unwrap();
+    assert_eq!(w.at, Location::Beside);
+    // Die kaputte Datei daneben wird nie ohne Sicherung ersetzt.
+    assert_eq!(
+        std::fs::read(dir.join("DSC_0001.NEF.lumen.bak")).unwrap(),
+        b"kein JSON"
+    );
+    assert!(!fb.exists());
+    assert!(matches!(
+        load(&photo, Some(&data)),
+        Loaded::Ok {
+            at: Location::Beside,
+            ..
+        }
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn schreibgeschuetzt_defekt_daneben_kein_konfliktkreis() {
+    if root_skip("schreibgeschuetzt_defekt_daneben_kein_konfliktkreis") {
+        return;
+    }
+    let dir = TempDir::new("store-ro-defekt");
+    std::fs::create_dir(dir.join("karte")).unwrap();
+    let photo = dir.join("karte/DSC_0001.NEF");
+    std::fs::write(&photo, b"kein echtes RAW").unwrap();
+    let neben = beside_path(&photo);
+    std::fs::write(&neben, b"kein JSON").unwrap();
+    common::chmod(&dir.join("karte"), 0o555);
+    let data = dir.join("data");
+
+    let defekt = match load(&photo, Some(&data)) {
+        Loaded::Corrupt { at, disk, .. } => {
+            assert_eq!(at, Location::Beside);
+            disk
+        }
+        other => panic!("{other:?}"),
+    };
+    let mut store = SidecarStore::new(Some(data.clone()));
+    // Sicherung scheitert im schreibgeschuetzten Ordner.
+    assert!(store.backup(&neben).is_err());
+    let w = store
+        .write(
+            &photo,
+            &datei("2026-11-30T14:04:00.000Z", 0.2, None),
+            Some(&defekt),
+        )
+        .unwrap();
+    assert_eq!(w.at, Location::Fallback);
+    match load(&photo, Some(&data)) {
+        Loaded::Ok { at, disk, file } => {
+            assert_eq!(at, Location::Fallback);
+            assert_eq!(disk, w.disk);
+            assert_eq!(file.edit_state.adjustments.exposure, 0.2);
+        }
+        other => panic!("{other:?}"),
+    }
+    let w2 = store
+        .write(
+            &photo,
+            &datei("2026-11-30T14:05:00.000Z", 0.3, None),
+            Some(&w.disk),
+        )
+        .unwrap();
+    assert_eq!(w2.at, Location::Fallback);
+    // Neue Sitzung (neuer Store) ebenso.
+    let w3 = SidecarStore::new(Some(data.clone()))
+        .write(
+            &photo,
+            &datei("2026-11-30T14:06:00.000Z", 0.4, None),
+            Some(&w2.disk),
+        )
+        .unwrap();
+    assert_eq!(w3.at, Location::Fallback);
+    assert_eq!(std::fs::read(&neben).unwrap(), b"kein JSON");
+    common::chmod(&dir.join("karte"), 0o755);
+}
+
+#[cfg(windows)]
+#[test]
+fn schreibgeschuetzt_defekt_daneben_kein_konfliktkreis() {
+    eprintln!("SKIP schreibgeschuetzt_defekt_daneben_kein_konfliktkreis (Windows)");
+}
+
+#[test]
+fn gesperrtes_umbenennen_ist_io_fehler() {
+    let dir = TempDir::new("store-rename-gesperrt");
+    let data = dir.join("data");
+    let photo = foto(&dir, "DSC_0001.NEF");
+    let mut store = SidecarStore::new(Some(data.clone()));
+    let w = store
+        .write(&photo, &datei("2026-11-30T14:03:12.345Z", 0.1, None), None)
+        .unwrap();
+    let vorher = inventory(dir.path());
+
+    // Virenscanner/Sync-Dienst haelt das Ziel offen: Windows meldet
+    // ERROR_ACCESS_DENIED beim Umbenennen.
+    store.fail_next_rename(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+    let r = store.write(
+        &photo,
+        &datei("2026-11-30T14:04:00.000Z", 0.2, None),
+        Some(&w.disk),
+    );
+    match r {
+        Err(WriteError::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied),
+        other => panic!("{other:?}"),
+    }
+    // Nichts ausgewichen, keine Temp-Datei liegen geblieben.
+    assert!(!data.exists());
+    assert_eq!(inventory(dir.path()), vorher);
+
+    // Wiederholung landet wieder daneben (Ordner nicht als schreibgeschuetzt
+    // gemerkt).
+    let w2 = store
+        .write(
+            &photo,
+            &datei("2026-11-30T14:04:00.000Z", 0.2, None),
+            Some(&w.disk),
+        )
+        .unwrap();
+    assert_eq!(w2.at, Location::Beside);
+}
