@@ -336,6 +336,11 @@ impl<R: Renderer> LumenApp<R> {
         self.loader.busy_slots()
     }
 
+    /// Generation der wartenden Ladung (Test, Spec „Bildwechsel“ 4).
+    pub fn loader_waiting(&self) -> Option<u64> {
+        self.loader.waiting_generation()
+    }
+
     /// Zaehlt jede Ladung (Bildgeneration).
     pub fn generation(&self) -> u64 {
         self.generation
@@ -499,6 +504,8 @@ impl<R: Renderer> LumenApp<R> {
         self.generation += 1;
         let generation = self.generation;
         self.state.reset_for_new_image();
+        // Ansicht zuruecksetzen (Spec „Ablauf je Bild“ 2): Vergleich endet.
+        self.compare = false;
         self.dirty = false;
         self.banners.retain(|b| !b.kind.per_image());
         let text = if is_raw_ext(&path) {

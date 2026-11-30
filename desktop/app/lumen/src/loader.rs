@@ -213,6 +213,11 @@ impl<P: PreparedValue + Send + 'static> Loader<P> {
         (self.active.is_some(), self.draining.is_some())
     }
 
+    /// Generation der wartenden Ladung (beide Plaetze belegt), fuer Tests.
+    pub fn waiting_generation(&self) -> Option<u64> {
+        self.waiting.as_ref().map(|w| w.generation)
+    }
+
     /// Generation, fuer die gerade geladen wird.
     pub fn generation(&self) -> u64 {
         self.current.load(Ordering::Acquire)

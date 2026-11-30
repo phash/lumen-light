@@ -58,9 +58,18 @@ fn tor_warten(id: u8, cx: &TaskCx) {
     }
 }
 
-/// Gleichzeitig laufende Decodes im Modus `S` (und der Hoechstwert).
-static DECODES: AtomicUsize = AtomicUsize::new(0);
-static DECODES_MAX: AtomicUsize = AtomicUsize::new(0);
+/// Eintritte in `decode` im Modus `H` (nur `hoechstens_zwei_decodes`).
+static DECODE_EINTRITTE: AtomicUsize = AtomicUsize::new(0);
+
+/// Tor fuer Modus `H`: wartet, ohne auf `cancel()` zu achten (ein Decoder,
+/// der den Abbruch ignoriert, haelt seinen Platz bis zum Ende).
+fn tor_warten_hart(id: u8) {
+    let (m, c) = tore();
+    let mut g = m.lock().unwrap();
+    while !g.get(&id).copied().unwrap_or(false) {
+        g = c.wait_timeout(g, Duration::from_millis(20)).unwrap().0;
+    }
+}
 
 fn vorschau_jpeg() -> Vec<u8> {
     static J: OnceLock<Vec<u8>> = OnceLock::new();
@@ -110,24 +119,12 @@ impl Decoder for TestDecoder {
         out: &mut dyn ImageSink,
     ) -> Result<RawMeta, RawError> {
         let (modus, _, tor) = Self::modus(src);
-        /// Zaehlt laufende Decodes im Modus `S` (nur `hoechstens_zwei_decodes`).
-        struct Zaehler;
-        impl Drop for Zaehler {
-            fn drop(&mut self) {
-                DECODES.fetch_sub(1, Ordering::SeqCst);
-            }
-        }
         match modus {
             b'P' => panic!("Test-Decoder: Panik wie bestellt"),
             b'G' => tor_warten(tor, cx),
-            b'S' => {
-                let n = DECODES.fetch_add(1, Ordering::SeqCst) + 1;
-                DECODES_MAX.fetch_max(n, Ordering::SeqCst);
-                let _z = Zaehler;
-                let bis = Instant::now() + Duration::from_millis(80);
-                while Instant::now() < bis && !cx.is_cancelled() {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
+            b'H' => {
+                DECODE_EINTRITTE.fetch_add(1, Ordering::SeqCst);
+                tor_warten_hart(tor);
             }
             _ => {}
         }
@@ -153,7 +150,7 @@ fn registry() -> Arc<DecoderRegistry> {
 }
 
 /// „RAW“-Datei fuer den Test-Decoder: Modus (`N` normal, `G` Tor, `P` Panik,
-/// `S` langsam), Vorschau (`V` ja, `-` nein), Tor-Nummer.
+/// `H` Tor ohne Abbruch), Vorschau (`V` ja, `-` nein), Tor-Nummer.
 fn test_raw(path: &Path, modus: u8, vorschau: bool, tor: u8) {
     let mut b = b"II*\0".to_vec();
     b.extend_from_slice(KENNUNG);
@@ -347,38 +344,58 @@ fn generation_verwirft_alte_ereignisse() {
     assert_eq!(t.proxy_installs(), 1, "nur der Proxy von b");
 }
 
-fn hash_300(o: &mut OpenOptions) {
-    o.__hash_delay = Duration::from_millis(300);
-}
-
+/// Spec „Bildwechsel“ 4, Ruling 2: hoechstens ein aktiver und ein
+/// auslaufender Decode; ein drittes Oeffnen wartet, es zaehlt nur das
+/// zuletzt gewuenschte. Der Decoder ignoriert `cancel()`, haelt seinen Platz
+/// also bis zum Tor: ein Loader ohne Platzgrenze traete hier in jeden
+/// Decode ein.
 #[test]
 fn hoechstens_zwei_decodes() {
+    const TOR: u8 = 11;
     let d = TempDir::new("sitzung-zwei-decodes");
     let pfade: Vec<PathBuf> = (0..10)
         .map(|i| {
             let p = d.join(format!("t{i}.NEF"));
-            test_raw(&p, b'S', false, 0);
+            test_raw(&p, b'H', false, TOR);
             p
         })
         .collect();
-    let mut t = app_mit(|deps| deps.open_tweak = Some(hash_300));
-    DECODES_MAX.store(0, Ordering::SeqCst);
-    for p in &pfade {
+    let mut t = app();
+    DECODE_EINTRITTE.store(0, Ordering::SeqCst);
+    let eintritte = || DECODE_EINTRITTE.load(Ordering::SeqCst);
+    // Die ersten beiden belegen beide Plaetze; warten, bis ihr Decode
+    // wirklich laeuft (ein vor `decode` abgebrochenes Oeffnen traete nie ein).
+    for (i, p) in pfade.iter().take(2).enumerate() {
         t.app().open(p.clone());
-        t.step();
-        let (aktiv, auslaufend) = t.h.state().loader_slots();
-        assert!(aktiv || !auslaufend, "auslaufend ohne aktiv");
+        t.warte("Decode laeuft", Duration::from_secs(30), |_| {
+            eintritte() == i + 1
+        });
     }
+    assert_eq!(t.h.state().loader_slots(), (true, true));
+    for p in &pfade[2..] {
+        t.app().open(p.clone());
+        for _ in 0..5 {
+            t.step();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            eintritte(),
+            2,
+            "drittes Oeffnen lief trotz belegter Plaetze"
+        );
+        assert_eq!(t.h.state().loader_slots(), (true, true));
+        assert_eq!(
+            t.h.state().loader_waiting(),
+            Some(t.h.state().generation()),
+            "wartend ist nicht die neueste Ladung"
+        );
+    }
+    tor_oeffnen(TOR);
     t.warte("letztes Bild", Duration::from_secs(60), |a| {
-        let s = a.loader_slots();
-        assert!(s.0 || !s.1);
         a.stage() == Stage::Editable && a.session().unwrap().path == pfade[9]
     });
-    assert!(
-        DECODES_MAX.load(Ordering::SeqCst) <= 2,
-        "{} Decodes gleichzeitig",
-        DECODES_MAX.load(Ordering::SeqCst)
-    );
+    assert_eq!(t.h.state().loader_waiting(), None);
+    assert_eq!(eintritte(), 3, "Decodes insgesamt");
 }
 
 #[test]
@@ -955,6 +972,40 @@ fn vorher_nach_neuaufbau_neu_gerendert() {
     let vorher: Vec<_> = neu.iter().filter(|c| c.target == Target::Before).collect();
     assert_eq!(vorher.len(), 1);
     assert!(vorher[0].params.bypass);
+}
+
+/// Spec „Ansichtszustand“: Vergleich endet beim Bildwechsel (wie
+/// `setCompareSnapshot(null)` im Web-Editor); das neue Bild rendert ohne
+/// Vorher-Durchgang.
+#[test]
+fn vergleich_endet_beim_bildwechsel() {
+    let d = ordner("sitzung-vergleich-wechsel", &["a.jpg", "b.jpg"]);
+    let mut t = app();
+    t.app().open(d.join("a.jpg"));
+    t.warte_stufe(Stage::Editable);
+    t.app().set_compare(true);
+    t.step();
+    assert!(t.h.state().compare());
+    let n0 = t.fake.calls().len();
+    t.app().open(d.join("b.jpg"));
+    assert!(
+        !t.h.state().compare(),
+        "Vergleich bleibt nach Bildwechsel an"
+    );
+    t.warte("b offen", Duration::from_secs(60), |a| {
+        a.stage() == Stage::Editable && a.session().unwrap().path.ends_with("b.jpg")
+    });
+    let bis = Instant::now() + Duration::from_secs(30);
+    while t.fake.calls().len() == n0 && Instant::now() < bis {
+        t.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let neu: Vec<_> = t.fake.calls()[n0..].to_vec();
+    assert!(!neu.is_empty(), "b nie gerendert");
+    assert!(
+        neu.iter().all(|c| c.target != Target::Before),
+        "Vorher-Durchgang fuer b: {neu:?}"
+    );
 }
 
 #[test]
