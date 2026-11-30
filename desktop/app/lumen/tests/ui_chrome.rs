@@ -19,7 +19,7 @@ use egui_kittest::kittest::{NodeT, Queryable, by};
 use egui_kittest::{Harness, Node};
 use lumen::app::{AppDeps, DialogMissing, FileDialogPort, LumenApp};
 use lumen::clock::FakeClock;
-use lumen::render::FakeRenderer;
+use lumen::render::{FakeHandle, FakeRenderer};
 use lumen::session::{BannerKind, Stage};
 use lumen::settings::Settings;
 use lumen::strings;
@@ -157,21 +157,28 @@ impl FileDialogPort for FakeDialog {
 struct T {
     h: Harness<'static, App>,
     uhr: Arc<FakeClock>,
+    fake: FakeHandle,
 }
 
 fn app_mit(f: impl FnOnce(&mut AppDeps<FakeRenderer>)) -> T {
     let uhr = Arc::new(FakeClock::new(1_000));
     let u = uhr.clone();
+    let mut fake = None;
     let h = Harness::builder()
         .with_size(vec2(1100.0, 760.0))
         .build_eframe(|cc| {
-            let (r, _handle) = FakeRenderer::new(&cc.egui_ctx);
+            let (r, handle) = FakeRenderer::new(&cc.egui_ctx);
+            fake = Some(handle);
             let mut deps = AppDeps::test(r, u);
             deps.registry = registry();
             f(&mut deps);
             LumenApp::new(cc, deps)
         });
-    let mut t = T { h, uhr };
+    let mut t = T {
+        h,
+        uhr,
+        fake: fake.unwrap(),
+    };
     t.h.step();
     t
 }
@@ -463,6 +470,103 @@ fn keine_crop_masken_export_knoepfe() {
             query_by_test_id(&t.h, id).is_none(),
             "{id} darf es nicht geben"
         );
+    }
+}
+
+/// Begleitdatei mit Schaerfe 0.5 neben `foto`: das Bild oeffnet mit dem
+/// Banner „ausstehende Stufen“.
+fn begleitdatei_mit_schaerfe(foto: &Path) {
+    let size = std::fs::metadata(foto).unwrap().len();
+    let mut adj = serde_json::to_value(lumen_core::adjustments::Adjustments::new_image()).unwrap();
+    adj["sharpness"] = serde_json::json!(0.5);
+    let edit: lumen_core::edit_state::ImageEditState =
+        serde_json::from_value(serde_json::json!({ "adjustments": adj })).unwrap();
+    let file = lumen_sidecar::SidecarFile {
+        writer: "Lumen Test".into(),
+        saved_at: "2026-11-30T10:00:00.000Z".into(),
+        image: lumen_sidecar::ImageRef::for_photo(
+            foto,
+            size,
+            lumen_sidecar::Fingerprint(
+                sha2::Digest::finalize(sha2::Digest::chain_update(
+                    <sha2::Sha256 as sha2::Digest>::new(),
+                    std::fs::read(foto).unwrap(),
+                ))
+                .into(),
+            ),
+            None,
+        ),
+        edit_state: edit,
+    };
+    std::fs::write(
+        lumen_sidecar::beside_path(foto),
+        lumen_sidecar::to_bytes(&file),
+    )
+    .unwrap();
+}
+
+/// Rand und Luecken der Knopfgruppen und Banner gehoeren nicht dem
+/// Viewport darunter (Spec „WB-Pipette“: nicht auf Werkzeugleiste oder
+/// Banner): kein Pipetten-Klick, kein Schwenk.
+#[test]
+fn leiste_und_banner_schlucken_zeiger() {
+    let d = ordner("chrome-schlucken", &["a.jpg"]);
+    let foto = d.join("a.jpg");
+    begleitdatei_mit_schaerfe(&foto);
+    let mut t = app();
+    t.app().open(foto.clone());
+    t.warte_offen(&foto);
+    t.warte("Banner", |a| a.banner(BannerKind::PendingStages).is_some());
+    t.ruhe();
+    let bild = t.h.state().image_rect().expect("kein Bildrechteck");
+
+    // Luecke zwischen Rueckgaengig und Wiederholen (Gruppenhintergrund).
+    let undo = by_test_id(&t.h, ids::EDITOR_UNDO).rect();
+    let redo = by_test_id(&t.h, ids::EDITOR_REDO).rect();
+    assert!(
+        undo.right() < redo.left(),
+        "keine Luecke: {undo:?} {redo:?}"
+    );
+    let luecke = Pos2::new((undo.right() + redo.left()) / 2.0, undo.center().y);
+    // Polster links neben dem Bannertext.
+    let text = by_test_id(&t.h, ids::EDITOR_PENDING_STAGES).rect();
+    let polster = Pos2::new(text.left() - 4.0, text.center().y);
+    for p in [luecke, polster] {
+        assert!(
+            bild.contains(p),
+            "Punkt {p:?} nicht ueber dem Bild {bild:?}"
+        );
+    }
+
+    // Pipette an: Klicks treffen nichts im Bild.
+    t.app().dispatch(cmd::VIEW_WB_PICKER).unwrap();
+    t.step();
+    let p0 = t.h.state().state().past_len();
+    for p in [luecke, polster] {
+        t.klick(p);
+        t.ruhe();
+        assert!(t.h.state().view_ui().wb_picker, "Pipette aus nach {p:?}");
+        assert!(
+            t.fake.readback_requests().is_empty(),
+            "Pipette las bei {p:?}"
+        );
+    }
+    assert_eq!(t.h.state().state().past_len(), p0);
+
+    // Pipette aus: Ziehen vom Rand schwenkt nicht.
+    t.app().dispatch(cmd::VIEW_WB_PICKER).unwrap();
+    t.step();
+    assert!(!t.h.state().view_ui().wb_picker);
+    let vorher = t.h.state().view_ui().view;
+    for p in [luecke, polster] {
+        t.zeiger(p);
+        t.knopf(p, true);
+        for k in 1..=5 {
+            t.zeiger(p + vec2(20.0 * k as f32, 12.0 * k as f32));
+        }
+        t.knopf(p + vec2(100.0, 60.0), false);
+        t.ruhe();
+        assert_eq!(t.h.state().view_ui().view, vorher, "geschwenkt von {p:?}");
     }
 }
 

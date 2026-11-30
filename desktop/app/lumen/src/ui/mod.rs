@@ -20,6 +20,20 @@ use crate::{strings, theme};
 /// Leerzustand (Spec „Layout“): gestrichelte Flaeche, Ablege-Hinweis (nur mit
 /// Drag & Drop), Knopf „Datei öffnen …“ und der Kommandozeilen-Hinweis.
 /// Liefert `true`, wenn der Knopf geklickt wurde.
+/// Zeichnet `add` in einen Bereich, der Klicks und Ziehen selbst nimmt:
+/// Rand, Polster und Luecken einer Overlay-Flaeche (Knopfgruppe, Banner)
+/// fallen nicht auf den Viewport darunter durch (Web: `pointer-events-auto`
+/// mit Hintergrund; Spec „WB-Pipette“: nicht auf Werkzeugleiste oder Banner).
+/// Der Bereich liegt unter seinen eigenen Knoepfen (egui registriert ihn vor
+/// ihnen) und ist kein Tab-Halt.
+pub fn pointer_shield<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.scope_builder(
+        egui::UiBuilder::new().sense(Sense::CLICK | Sense::DRAG),
+        add,
+    )
+    .inner
+}
+
 pub fn empty_state(ui: &mut Ui, drop_hint: bool) -> bool {
     let rect = ui.available_rect_before_wrap().shrink(32.0);
     let flaeche = egui::Rect::from_center_size(

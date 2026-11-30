@@ -76,6 +76,10 @@ fn text_node(ui: &mut Ui, text: RichText, test_id: &str, live: Live) {
 }
 
 fn one(ui: &mut Ui, b: &Banner, out: &mut BannerOutput) {
+    super::pointer_shield(ui, |ui| one_frame(ui, b, out));
+}
+
+fn one_frame(ui: &mut Ui, b: &Banner, out: &mut BannerOutput) {
     let fehler = is_error(b.kind);
     let (fill, rand, farbe) = if fehler {
         (
@@ -199,21 +203,23 @@ pub fn show(ui: &mut Ui, area: Rect, v: &BannerView<'_>) -> BannerOutput {
                 .max_rect(feld)
                 .layout(Layout::bottom_up(Align::Min)),
         );
-        Frame::new()
-            .fill(theme::STONE_900.gamma_multiply(0.9))
-            .stroke(Stroke::new(1.0, theme::RED_500))
-            .corner_radius(4)
-            .inner_margin(Margin::symmetric(10, 4))
-            .show(&mut status, |ui| {
-                text_node(
-                    ui,
-                    RichText::new(strings::AUTOSAVE_FAILED)
-                        .small()
-                        .color(theme::RED_300),
-                    ids::AUTOSAVE_STATUS,
-                    Live::Polite,
-                );
-            });
+        super::pointer_shield(&mut status, |ui| {
+            Frame::new()
+                .fill(theme::STONE_900.gamma_multiply(0.9))
+                .stroke(Stroke::new(1.0, theme::RED_500))
+                .corner_radius(4)
+                .inner_margin(Margin::symmetric(10, 4))
+                .show(ui, |ui| {
+                    text_node(
+                        ui,
+                        RichText::new(strings::AUTOSAVE_FAILED)
+                            .small()
+                            .color(theme::RED_300),
+                        ids::AUTOSAVE_STATUS,
+                        Live::Polite,
+                    );
+                });
+        });
     }
     out
 }

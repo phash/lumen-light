@@ -320,6 +320,10 @@ fn button(ui: &mut Ui, k: &ToolButton) -> (bool, bool) {
 
 /// Eine Knopfgruppe mit Hintergrund (Web `bg-stone-900/80 border-stone-700`).
 fn group(ui: &mut Ui, knoepfe: &[ToolButton], out: &mut ToolbarOutput) {
+    super::pointer_shield(ui, |ui| group_frame(ui, knoepfe, out));
+}
+
+fn group_frame(ui: &mut Ui, knoepfe: &[ToolButton], out: &mut ToolbarOutput) {
     Frame::new()
         .fill(theme::STONE_900.gamma_multiply(0.85))
         .stroke(Stroke::new(1.0, theme::STONE_700))
