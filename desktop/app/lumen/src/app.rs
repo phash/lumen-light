@@ -1537,7 +1537,11 @@ impl<R: Renderer> LumenApp<R> {
     fn take_gpu_results(&mut self, now: Millis) {
         if let Some(h) = self.renderer.take_histogram() {
             self.histogram = Some(h);
-            self.histogram_wait = false;
+        }
+        // Weiter warten, solange ein Lauf oder ein Nachlauf (neuere Anfrage
+        // hinter dem abgeholten Lauf) offen ist: die letzte gewinnt.
+        if self.histogram_wait {
+            self.histogram_wait = self.renderer.histogram_pending();
         }
         if let Some(r) = self.renderer.take_readback() {
             self.on_readback(r, now);

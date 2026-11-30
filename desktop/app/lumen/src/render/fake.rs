@@ -49,6 +49,11 @@ struct Zustand {
     readbacks: VecDeque<Result<ReadbackData, RenderError>>,
     histograms: VecDeque<HistogramBins>,
     prepare_errors: VecDeque<RenderError>,
+    /// Ein Histogramm-Lauf ist unterwegs.
+    histogramm_offen: bool,
+    /// Anfrage waehrend eines Laufs: wird nach dessen Abholung neu gestellt
+    /// (wie `WgpuRenderer`).
+    histogramm_nachlauf: bool,
     lost: Option<String>,
     adapter: Option<AdapterSummary>,
     timings: FrameTimings,
@@ -74,6 +79,12 @@ impl FakeHandle {
 
     pub fn histogram_requests(&self) -> Vec<Target> {
         self.z().histogram_requests.clone()
+    }
+
+    /// Histogramm-Lauf oder Nachlauf offen (wie `Renderer::histogram_pending`).
+    pub fn histogram_pending(&self) -> bool {
+        let z = self.z();
+        z.histogramm_offen || z.histogramm_nachlauf
     }
 
     pub fn readback_requests(&self) -> Vec<(Target, ReadbackRequest)> {
@@ -126,7 +137,6 @@ pub struct FakeRenderer {
     proxy: Option<FakePrepared>,
     preview: Option<FakePrepared>,
     readback_offen: bool,
-    histogramm_offen: bool,
 }
 
 impl FakeRenderer {
@@ -152,7 +162,6 @@ impl FakeRenderer {
                 proxy: None,
                 preview: None,
                 readback_offen: false,
-                histogramm_offen: false,
             },
             handle,
         )
@@ -217,7 +226,9 @@ impl Renderer for FakeRenderer {
         self.preview = None;
         // Offene Anfragen gehoeren zum alten Bild (wie `WgpuRenderer`).
         self.readback_offen = false;
-        self.histogramm_offen = false;
+        let mut z = self.handle.z();
+        z.histogramm_offen = false;
+        z.histogramm_nachlauf = false;
     }
 
     fn render(&mut self, t: Target, p: &DevelopParams) -> Result<(), RenderError> {
@@ -242,19 +253,30 @@ impl Renderer for FakeRenderer {
     }
 
     fn request_histogram(&mut self, t: Target) {
-        self.handle.z().histogram_requests.push(t);
-        self.histogramm_offen = true;
+        let mut z = self.handle.z();
+        z.histogram_requests.push(t);
+        if z.histogramm_offen {
+            z.histogramm_nachlauf = true;
+        } else {
+            z.histogramm_offen = true;
+        }
     }
 
     fn take_histogram(&mut self) -> Option<HistogramBins> {
-        if !self.histogramm_offen {
+        let mut z = self.handle.z();
+        if !z.histogramm_offen {
             return None;
         }
-        let h = self.handle.z().histograms.pop_front();
+        let h = z.histograms.pop_front();
         if h.is_some() {
-            self.histogramm_offen = false;
+            // Der wartende Nachlauf startet jetzt.
+            z.histogramm_offen = std::mem::take(&mut z.histogramm_nachlauf);
         }
         h
+    }
+
+    fn histogram_pending(&self) -> bool {
+        self.handle.histogram_pending()
     }
 
     fn request_readback(&mut self, t: Target, r: ReadbackRequest) -> bool {
@@ -369,8 +391,26 @@ mod tests {
             max: 3,
         };
         h.script_histogram(bins.clone());
-        assert_eq!(r.take_histogram(), Some(bins));
+        assert_eq!(r.take_histogram(), Some(bins.clone()));
         assert_eq!(h.histogram_requests(), vec![Target::Before]);
+
+        // Anfrage waehrend eines Laufs: nach Abholung neu gestellt.
+        let zweite = HistogramBins {
+            r: vec![4],
+            g: vec![5],
+            b: vec![6],
+            max: 6,
+        };
+        r.request_histogram(Target::Drag);
+        r.request_histogram(Target::Full);
+        h.script_histogram(bins.clone());
+        h.script_histogram(zweite.clone());
+        assert!(r.histogram_pending());
+        assert_eq!(r.take_histogram(), Some(bins));
+        assert!(r.histogram_pending(), "Nachlauf laeuft");
+        assert_eq!(r.take_histogram(), Some(zweite));
+        assert!(!r.histogram_pending());
+        assert_eq!(r.take_histogram(), None);
 
         h.set_lost("weg".into());
         assert_eq!(r.lost(), Some("weg".into()));

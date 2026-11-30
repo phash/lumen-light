@@ -720,6 +720,64 @@ fn histogramm_ziel() {
     eprintln!("histogramm_ziel: HE geprueft {checked}");
 }
 
+fn bins(k: u32) -> lumen_core::histogram::HistogramBins {
+    lumen_core::histogram::HistogramBins {
+        r: vec![k],
+        g: vec![k],
+        b: vec![k],
+        max: k,
+    }
+}
+
+/// Review 16a: zwei Renders in aufeinanderfolgenden Frames (Regler los:
+/// Drag, dann Full). Die Full-Anfrage wartet hinter dem Drag-Lauf; nach
+/// dessen Abholung muss die App weiter Frames bestellen, bis das
+/// Histogramm des Full-Renders da ist – ohne anderen Weckruf.
+#[test]
+fn histogramm_letzte_gewinnt_ohne_weckruf() {
+    let (mut t, _d) = bearbeitbar("vp-histogramm-letzte");
+    // Offene Laeufe der ersten Renders abholen.
+    let mut k = 1;
+    while t.fake.histogram_pending() {
+        t.fake.script_histogram(bins(k));
+        t.step();
+        k += 1;
+        assert!(k < 20, "Histogramm-Laeufe enden nicht");
+    }
+    t.app().set_drag(true);
+    t.app().set_adjustment(AdjustmentKey::Exposure, 0.3);
+    t.step();
+    t.app().set_drag(false);
+    t.step();
+    let n = t.fake.histogram_requests().len();
+    assert_eq!(
+        t.fake.histogram_requests()[n - 2..],
+        [Target::Drag, Target::Full]
+    );
+    t.fake.script_histogram(bins(100));
+    t.fake.script_histogram(bins(200));
+
+    // Ereignisschleife nachstellen: ein Frame nur auf sofortigen Wunsch.
+    let ctx = t.h.ctx.clone();
+    let wuensche: Arc<Mutex<Vec<Duration>>> = Arc::default();
+    let w = wuensche.clone();
+    ctx.set_repaint_observer(move |i| w.lock().unwrap().push(i.delay));
+    for runde in 0.. {
+        assert!(runde < 10, "App bestellt endlos Frames");
+        wuensche.lock().unwrap().clear();
+        t.app().tick_logic(&ctx);
+        if !wuensche.lock().unwrap().contains(&Duration::ZERO) {
+            break;
+        }
+    }
+    assert_eq!(
+        t.app().histogram(),
+        Some(&bins(200)),
+        "Histogramm des letzten Renders fehlt"
+    );
+    assert!(!t.fake.histogram_pending());
+}
+
 // ----- Bildwechsel -----
 
 #[test]

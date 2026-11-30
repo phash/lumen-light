@@ -188,6 +188,10 @@ pub trait Renderer: 'static {
     fn request_histogram(&mut self, t: Target);
     /// 64 Klassen je Kanal, sobald ein Lauf fertig ist.
     fn take_histogram(&mut self) -> Option<HistogramBins>;
+    /// Ein Lauf ist unterwegs oder eine Anfrage wartet auf dessen Ende (nach
+    /// `take_histogram` neu gestellt): die App braucht weitere Frames, bis
+    /// das Ergebnis der letzten Anfrage da ist.
+    fn histogram_pending(&self) -> bool;
     /// `false`, wenn ein Readback offen ist. Ein Fehler beim Anfragen gibt
     /// `true` und kommt beim naechsten `take_readback` als `Some(Err)`.
     fn request_readback(&mut self, t: Target, r: ReadbackRequest) -> bool;
@@ -592,6 +596,10 @@ impl Renderer for WgpuRenderer {
             return None;
         }
         h.map(|h| h.to_bins(HISTOGRAM_BIN_COUNT))
+    }
+
+    fn histogram_pending(&self) -> bool {
+        self.histogram.is_pending() || self.histogramm_nachlauf.is_some()
     }
 
     fn request_readback(&mut self, t: Target, r: ReadbackRequest) -> bool {
