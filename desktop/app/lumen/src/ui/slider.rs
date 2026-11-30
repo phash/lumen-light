@@ -141,6 +141,7 @@ fn row(ui: &mut Ui, a: &SliderArgs<'_>, swatch: Rgb) -> SliderOutput {
     ui.horizontal(|ui| {
         if let Some(t) = &a.ids.row {
             a11y::set_test_id(ui.ctx(), ui.unique_id(), t);
+            a11y::set_group(ui.ctx(), ui.unique_id(), &view.label);
         }
         let blass = if ui.is_enabled() && view.enabled {
             1.0
@@ -246,6 +247,7 @@ fn track(ui: &mut Ui, a: &SliderArgs<'_>, rect: Rect) -> SliderOutput {
         // verbraucht (keine globalen Kuerzel, kein Blaettern).
         let mut v = view.value;
         if r.has_focus() {
+            crate::input::note_slider_focus(ui.ctx(), a.id);
             ui.memory_mut(|m| {
                 m.set_focus_lock_filter(
                     a.id,
@@ -378,8 +380,11 @@ fn track(ui: &mut Ui, a: &SliderArgs<'_>, rect: Rect) -> SliderOutput {
     if let Some(t) = &a.ids.thumb {
         let griff_rect = Rect::from_center_size(griff, vec2(THUMB_RADIUS, THUMB_RADIUS) * 2.0);
         let g = ui.interact(griff_rect, a.id.with("thumb"), Sense::hover());
-        ui.ctx()
-            .accesskit_node_builder(g.id, |n| n.set_role(Role::GenericContainer));
+        let name = view.label.to_string();
+        ui.ctx().accesskit_node_builder(g.id, |n| {
+            n.set_role(Role::GenericContainer);
+            n.set_label(name);
+        });
         a11y::set_test_id(ui.ctx(), g.id, t);
     }
     if let Some(t) = &view.tooltip {

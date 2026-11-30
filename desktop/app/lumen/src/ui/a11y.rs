@@ -10,3 +10,11 @@ pub fn set_test_id(ctx: &egui::Context, id: egui::Id, test_id: &str) {
 pub fn set_live(ctx: &egui::Context, id: egui::Id, live: egui::accesskit::Live) {
     ctx.accesskit_node_builder(id, |node| node.set_live(live));
 }
+
+/// Macht den Bereich `id` zur benannten Gruppe (Sektionsinhalt).
+pub fn set_group(ctx: &egui::Context, id: egui::Id, label: &str) {
+    ctx.accesskit_node_builder(id, |node| {
+        node.set_role(egui::accesskit::Role::Group);
+        node.set_label(label.to_owned());
+    });
+}

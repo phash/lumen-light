@@ -48,6 +48,7 @@ use crate::clock::{Clock, FakeClock, Millis};
 use crate::commands::{CommandBus, CommandEnv};
 use crate::events::{AppEvent, EventBus};
 use crate::folder::{FolderList, NavDir, is_raw_ext};
+use crate::input::{self, AppFlags};
 use crate::io_worker::{IoJob, IoResult, IoWorker, Waker};
 use crate::loader::{Loader, LoaderEvent};
 use crate::open_ui::{dialog_start_dir, drop_hint_visible, first_openable};
@@ -59,7 +60,7 @@ use crate::session::{
 use crate::settings::{Settings, SettingsWriter};
 use crate::ui::panels::{Choice, CurveHost, CurveOps, Gesture, PanelHost, ParamView};
 use crate::ui::viewport::{self, ViewUi, ViewportInput};
-use crate::ui::{self, banners, histogram, ids, sidebar, slider, toolbar};
+use crate::ui::{self, about, banners, help, histogram, ids, sidebar, slider, toolbar};
 use crate::{START_WINDOW_SIZE, cli, strings, theme};
 
 /// Wofuer ein Readback von `out_full` laeuft (Spec „Auto-Ton und Auto-WB“,
@@ -248,6 +249,13 @@ pub struct LumenApp<R: Renderer> {
     /// Kopie der Tonkurve fuer den Kurveneditor dieses Frames (die
     /// Aenderungen leihen den Editor-Zustand, die Anzeige diese Kopie).
     curve_view: Option<ToneCurve>,
+    /// Hilfe-Dialog „Tastenkürzel“ offen.
+    help_open: bool,
+    /// Dialog „Über Lumen“ offen.
+    about_open: bool,
+    /// Der Blaetter-Befehl kommt von einer gehaltenen Taste (verzoegert
+    /// oeffnen, `HELD_NAV_DELAY_MS`).
+    nav_held: bool,
 }
 
 /// Schriften, Thema und egui-Optionen (Spec „Zoom und Schwenken“: kein
@@ -364,6 +372,9 @@ impl<R: Renderer> LumenApp<R> {
             panels: PanelCache::new(),
             params: ParamValues::new(),
             curve_view: None,
+            help_open: false,
+            about_open: false,
+            nav_held: false,
         };
         if let Some(p) = deps.start.paths.into_iter().next() {
             app.start_probe = Some(p.clone());
@@ -412,11 +423,28 @@ impl<R: Renderer> LumenApp<R> {
             cmd::EDIT_UNDO => self.undo(),
             cmd::EDIT_REDO => self.redo(),
             cmd::EDIT_RESET_ALL => self.reset_all(),
-            cmd::NAV_PREV => self.navigate(NavDir::Prev, false),
-            cmd::NAV_NEXT => self.navigate(NavDir::Next, false),
+            cmd::NAV_PREV => self.navigate(NavDir::Prev, self.nav_held),
+            cmd::NAV_NEXT => self.navigate(NavDir::Next, self.nav_held),
             cmd::VIEW_COMPARE => self.set_compare(!self.view_ui.compare),
             cmd::VIEW_WB_PICKER => self.view_ui.wb_picker = !self.view_ui.wb_picker,
-            cmd::ESCAPE => self.view_ui.wb_picker = false,
+            // Esc-Reihenfolge (Popup schliesst egui selbst): Dialog, dann
+            // Pipette; der Vergleich bleibt.
+            cmd::ESCAPE => {
+                if self.modal_open() {
+                    self.help_open = false;
+                    self.about_open = false;
+                } else {
+                    self.view_ui.wb_picker = false;
+                }
+            }
+            cmd::HELP_SHORTCUTS => {
+                self.about_open = false;
+                self.help_open = true;
+            }
+            cmd::HELP_ABOUT => {
+                self.help_open = false;
+                self.about_open = true;
+            }
             cmd::EDIT_AUTO_TONE => self.request_auto(ReadbackPurpose::AutoTone),
             cmd::EDIT_AUTO_WB => self.request_auto(ReadbackPurpose::AutoWb),
             cmd::EDIT_UPGRADE_PROCESS_VERSION => self.set_process_version(ProcessVersion::V2),
@@ -437,6 +465,50 @@ impl<R: Renderer> LumenApp<R> {
             _ => {}
         }
         Some(c)
+    }
+
+    // ----- Tasten -----
+
+    /// Ein modaler Dialog ist offen (Sperrregel 2, Esc-Stufe 2).
+    pub fn modal_open(&self) -> bool {
+        self.help_open || self.about_open
+    }
+
+    pub fn help_open(&self) -> bool {
+        self.help_open
+    }
+
+    pub fn about_open(&self) -> bool {
+        self.about_open
+    }
+
+    /// Zustand fuer die Tasten-Sperrlogik (Fokus und Popups aus dem vorigen
+    /// Frame).
+    pub fn app_flags(&self, ctx: &egui::Context) -> AppFlags {
+        let env = self.command_env();
+        AppFlags {
+            modal_open: self.modal_open(),
+            popup_open: egui::Popup::is_any_open(ctx),
+            picker_active: self.view_ui.wb_picker,
+            compare: self.view_ui.compare,
+            has_image: env.selection > 0,
+            editable: env.editable,
+            viewport_focused: ctx.memory(|m| m.focused()) == Some(viewport::id()),
+            single_keys_enabled: self.settings.single_key_shortcuts,
+        }
+    }
+
+    /// Tasten vor egui (`raw_input_hook`, Spec „Fokus und Pfeiltasten in
+    /// egui“): Befehle ueber den Bus ausloesen, Blaettern und Esc-Stufen aus
+    /// der Eingabe nehmen.
+    pub fn handle_raw_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        let flags = self.app_flags(ctx);
+        let kc = input::context_from(ctx, &flags);
+        for k in input::preprocess_keys(raw, &kc, flags.picker_active) {
+            self.nav_held = k.repeat;
+            self.dispatch(k.command);
+            self.nav_held = false;
+        }
     }
 
     // ----- Testzugriffe -----
@@ -2178,6 +2250,10 @@ impl CurveOps for AppCurveOps<'_> {
 }
 
 impl<R: Renderer> eframe::App for LumenApp<R> {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        self.handle_raw_input(ctx, raw_input);
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.tick_logic(ctx);
     }
@@ -2188,6 +2264,16 @@ impl<R: Renderer> eframe::App for LumenApp<R> {
             .show(ui, |ui| ui::menu_bar(ui, &modell))
             .inner;
         let eingabe = self.viewport_input();
+        // Tab-Reihenfolge: Viewport vor der Seitenleiste (angemeldet im
+        // Platz des zentralen Bereichs).
+        let flaeche_vp = eingabe.is_some().then(|| {
+            let rest = ui.available_rect_before_wrap();
+            let zentral = egui::Rect::from_min_max(
+                rest.min,
+                egui::pos2(rest.max.x - sidebar::WIDTH, rest.max.y),
+            );
+            viewport::register(ui, zentral)
+        });
         // Werkzeugleiste nur mit Bild (Spec „Werkzeugleiste“).
         let leiste = eingabe.is_some().then(|| self.toolbar_model());
         let position = self.position_text();
@@ -2198,9 +2284,11 @@ impl<R: Renderer> eframe::App for LumenApp<R> {
             .frame(egui::Frame::NONE.fill(theme::STONE_950))
             .show(ui, |ui| {
                 let flaeche = ui.available_rect_before_wrap();
-                let (ansicht, leer) = match &eingabe {
-                    Some(e) => (Some(viewport::show(ui, &mut self.view_ui, e)), false),
-                    None => (None, ui::empty_state(ui, self.drop_hint)),
+                let (ansicht, leer) = match (&eingabe, &flaeche_vp) {
+                    (Some(e), Some(r)) => {
+                        (Some(viewport::show(ui, &mut self.view_ui, e, r)), false)
+                    }
+                    _ => (None, ui::empty_state(ui, self.drop_hint)),
                 };
                 // Ueber dem Bild (spaeter gezeichnet = ihre Knoepfe bekommen
                 // den Klick vor dem Viewport).
@@ -2256,6 +2344,18 @@ impl<R: Renderer> eframe::App for LumenApp<R> {
         }
         if let Some(id) = seite.toggled {
             self.toggle_section(&id);
+        }
+        if self.help_open {
+            let h = help::show(ui.ctx(), &self.commands, self.settings.single_key_shortcuts);
+            if let Some(an) = h.single_keys {
+                self.update_settings(|s| s.single_key_shortcuts = an);
+            }
+            if h.close {
+                self.help_open = false;
+            }
+        }
+        if self.about_open && about::show(ui.ctx()) {
+            self.about_open = false;
         }
         // Ein Regler verschwand mitten im Ziehen (Sektion zu, Bildwechsel):
         // Drag-Proxy aus.

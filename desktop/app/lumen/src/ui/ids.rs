@@ -89,6 +89,18 @@ test_ids! {
     MENU_VIEW = "editor-menu-ansicht";
     MENU_PLUGINS = "editor-menu-plugins";
     MENU_HELP = "editor-menu-hilfe";
+
+    // Dialoge (`ShortcutCheatsheet.tsx:100`, `:109`; Schalter und „Über
+    // Lumen“ ohne Web-Gegenstueck).
+    /// Hilfe-Dialog „Tastenkürzel“.
+    HELP_DIALOG = "shortcut-cheatsheet";
+    /// Knopf „Schließen“ im Hilfe-Dialog.
+    HELP_CLOSE = "shortcut-close";
+    /// Schalter „Einzeltasten-Kürzel aktiv“.
+    HELP_SINGLE_KEYS = "shortcut-single-keys";
+    ABOUT_DIALOG = "about-dialog";
+    /// Knopf „Schließen“ im Dialog „Über Lumen“.
+    ABOUT_CLOSE = "about-close";
 }
 
 /// Regler (`Slider.tsx:125`): `slider-<key>` mit dem Wire-Namen.

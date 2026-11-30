@@ -4,7 +4,7 @@
 //! Trennbalken mit Griff als fokussierbarer Slider (AccessKit wie
 //! `CompareSplitOverlay.tsx:107-122`).
 
-use egui::accesskit::Orientation;
+use egui::accesskit::{Orientation, Role};
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, EventFilter, FontId, Id, Key, Rect, Sense, Stroke,
     StrokeKind, TextureId, Ui, WidgetInfo, pos2, vec2,
@@ -65,6 +65,7 @@ pub fn show(
         Id::unique("lumen-compare-overlay"),
         Sense::hover(),
     );
+    overlay.widget_info(|| egui::WidgetInfo::labeled(Role::Group, true, strings::TOOLBAR_COMPARE));
     a11y::set_test_id(ui.ctx(), overlay.id, ids::COMPARE_OVERLAY);
 
     // Balken zuerst bedienen, gezeichnet wird mit dem neuen Wert.
@@ -84,6 +85,7 @@ pub fn show(
     }
     if r.has_focus() {
         out.bar_focused = true;
+        crate::input::note_slider_focus(ui.ctx(), id);
         // Pfeile bewegen den Balken, nicht den Fokus.
         ui.memory_mut(|m| {
             m.set_focus_lock_filter(

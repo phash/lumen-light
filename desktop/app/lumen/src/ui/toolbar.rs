@@ -313,9 +313,39 @@ fn button(ui: &mut Ui, k: &ToolButton) -> (bool, bool) {
     a11y::set_test_id(ui.ctx(), r.id, k.test_id);
     let gehalten = k.hold
         && k.enabled
-        && ((r.is_pointer_button_down_on() && r.contains_pointer())
-            || (r.has_focus() && ui.input(|i| i.key_down(Key::Space) || i.key_down(Key::Enter))));
+        && ((r.is_pointer_button_down_on() && r.contains_pointer()) || key_hold(ui, &r));
     (r.clicked() && !k.hold, gehalten)
+}
+
+/// Halten per Tastatur (`EditorToolbar.tsx:80-106`): Leertaste/Enter
+/// gedrueckt (ohne Wiederholung) bei Fokus haelt; Loslassen, Fokusverlust
+/// des Knopfes oder des Fensters (egui leert dann `keys_down`) loest.
+fn key_hold(ui: &Ui, r: &egui::Response) -> bool {
+    let merker = r.id.with("lumen-key-hold");
+    let mut halten = ui.data(|d| d.get_temp::<bool>(merker)).unwrap_or(false);
+    if r.has_focus() {
+        let druck = ui.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Key {
+                        key: Key::Space | Key::Enter,
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    }
+                )
+            })
+        });
+        halten |= druck;
+        if !ui.input(|i| i.key_down(Key::Space) || i.key_down(Key::Enter)) {
+            halten = false;
+        }
+    } else {
+        halten = false;
+    }
+    ui.data_mut(|d| d.insert_temp(merker, halten));
+    halten
 }
 
 /// Eine Knopfgruppe mit Hintergrund (Web `bg-stone-900/80 border-stone-700`).

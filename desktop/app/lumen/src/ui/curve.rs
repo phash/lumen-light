@@ -332,6 +332,7 @@ impl CurveEditor {
             self.actions(ui, work, host, out);
             return;
         };
+        crate::input::note_slider_focus(ui.ctx(), self.point_id(i));
         ui.memory_mut(|m| {
             m.set_focus_lock_filter(
                 self.point_id(i),

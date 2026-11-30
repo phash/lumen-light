@@ -9,7 +9,9 @@
 //! und Oeffnen per Dialog und Ablegen (`ui::toolbar`, `ui::banners`,
 //! `ui::menubar`, `open_ui`), Seitenleiste aus `PanelDesc` mit
 //! `LumenSlider`, HSL und Histogramm (`builtin_panels`, `ui::sidebar`,
-//! `ui::panels`, `ui::slider`, `ui::histogram`).
+//! `ui::panels`, `ui::slider`, `ui::histogram`), Tastenkuerzel vor egui
+//! (`input`, `raw_input_hook`) mit Hilfe- und Ueber-Dialog (`ui::help`,
+//! `ui::about`).
 
 pub mod app;
 pub mod autosave;
@@ -21,6 +23,7 @@ pub mod device;
 pub mod events;
 pub mod folder;
 pub mod fonts;
+pub mod input;
 pub mod io_worker;
 pub mod keymap;
 pub mod loader;

@@ -4,7 +4,7 @@
 //! Pipetten-Klick. Zoom und Schwenk aendern nur die Zeichen-Transformation,
 //! nie `dirty` (kein GPU-Render).
 
-use egui::{Color32, CursorIcon, Event, PointerButton, Rect, Sense, TextureId, Ui, Vec2, pos2};
+use egui::{Color32, CursorIcon, Event, Id, PointerButton, Rect, Sense, TextureId, Ui, Vec2, pos2};
 use lumen_core::editor::view::{self, View};
 
 use super::{a11y, compare, ids};
@@ -84,11 +84,42 @@ fn from_core(r: view::Rect) -> Rect {
     )
 }
 
-/// Zeichnet den Viewport in den ganzen verfuegbaren Platz.
-pub fn show(ui: &mut Ui, vu: &mut ViewUi, input: &ViewportInput) -> ViewportOutput {
-    let rect = ui.available_rect_before_wrap();
-    let resp = ui.allocate_rect(rect, Sense::click_and_drag());
+/// Feste Widget-ID des Viewports (Fokus, Schwenken, Pipette).
+pub fn id() -> Id {
+    Id::unique("lumen-viewport")
+}
+
+/// Meldet den Viewport an, bevor die Seitenleiste gezeichnet wird (Spec
+/// „Fokus-Reihenfolge: Menüleiste, Viewport, Seitenleiste,
+/// Werkzeugleiste“): egui ordnet Tab nach der Reihenfolge der Anmeldung, die
+/// Seitenleiste muss aber vor dem zentralen Bereich stehen. `rect` ist der
+/// Platz des zentralen Bereichs (rechts ohne Seitenleiste). Es gibt genau
+/// diese eine Anmeldung: ein zweites `interact` mit derselben ID ohne
+/// `FOCUSABLE` nimmt egui den Fokus wieder weg (`ignore_focus`), eines mit
+/// `FOCUSABLE` reicht Tab sofort weiter.
+pub fn register(ui: &mut Ui, rect: Rect) -> egui::Response {
+    let resp = ui.interact(rect, id(), Sense::click_and_drag());
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::accesskit::Role::Image,
+            true,
+            crate::strings::VIEWPORT_LABEL,
+        )
+    });
     a11y::set_test_id(ui.ctx(), resp.id, ids::EDITOR_CANVAS);
+    resp
+}
+
+/// Zeichnet den Viewport in den ganzen verfuegbaren Platz; `resp` ist die
+/// Anmeldung aus `register` (Klick, Ziehen, Fokus).
+pub fn show(
+    ui: &mut Ui,
+    vu: &mut ViewUi,
+    input: &ViewportInput,
+    resp: &egui::Response,
+) -> ViewportOutput {
+    let rect = ui.available_rect_before_wrap();
+    ui.allocate_rect(rect, Sense::hover());
     let mut out = ViewportOutput::default();
     let vp = to_core(rect);
     let mitte = rect.center();

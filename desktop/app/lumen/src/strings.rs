@@ -254,6 +254,10 @@ ui_strings! {
     QUIT_ANYWAY = "Trotzdem beenden";
     QUIT_CANCEL = "Abbrechen";
 
+    // ----- Viewport -----
+    /// AccessKit-Label der Bildflaeche (`editor-canvas`).
+    VIEWPORT_LABEL = "Bildfläche";
+
     // ----- Hilfe-Dialog -----
     HELP_TITLE = "Tastenkürzel";
     HELP_COL_KEYS = "Taste";
@@ -266,6 +270,8 @@ ui_strings! {
     // ----- Ueber Lumen -----
     ABOUT_TITLE = "Über Lumen";
     ABOUT_TAGLINE = "RAW-Entwickler für Linux und Windows";
+    /// „Version 0.1.0“, danach die Version aus Cargo.toml.
+    ABOUT_VERSION_PREFIX = "Version ";
     ABOUT_LICENSE = "Lizenz: AGPL-3.0-or-later mit Lumen-Plugin-Ausnahme";
     ABOUT_LIBRAW = "RAW-Dekodierung: LibRaw (LGPL-2.1)";
     ABOUT_FONTS = "Schriften: Noto Sans, Noto Sans Mono, Noto Sans Symbols und Noto Sans Symbols 2 \

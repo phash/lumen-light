@@ -74,6 +74,11 @@ pub fn show(ui: &mut Ui, view: &SidebarView<'_>, host: &mut dyn PanelHost) -> Si
                             .add_enabled_ui(view.enabled, |ui| {
                                 if let Some(t) = ids::panel_container(&desc.id) {
                                     a11y::set_test_id(ui.ctx(), ui.unique_id(), t);
+                                    a11y::set_group(
+                                        ui.ctx(),
+                                        ui.unique_id(),
+                                        localized(&desc.title),
+                                    );
                                 }
                                 ui.add_space(4.0);
                                 let o = DeclarativePanel::show(ui, desc, host);
