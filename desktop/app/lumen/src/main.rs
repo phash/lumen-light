@@ -2,7 +2,7 @@
 
 use std::process::ExitCode;
 
-use lumen::{cli, strings};
+use lumen::{cli, device, strings};
 
 fn main() -> ExitCode {
     let args = match cli::parse(std::env::args_os().skip(1)) {
@@ -26,6 +26,18 @@ fn main() -> ExitCode {
     }
     match lumen::run(args) {
         Ok(()) => ExitCode::SUCCESS,
+        Err(e) if device::is_no_adapter(&e) => {
+            // Immer stderr: rfd zeigt ohne gtk3 unter Linux nur per zenity.
+            let (text, code) = device::no_adapter_exit(&e.to_string());
+            eprintln!("{text}");
+            let _ = rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Error)
+                .set_title(strings::APP_NAME)
+                .set_description(text)
+                .set_buttons(rfd::MessageButtons::Ok)
+                .show();
+            ExitCode::from(code as u8)
+        }
         Err(e) => {
             eprintln!("{e}");
             ExitCode::FAILURE

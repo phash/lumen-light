@@ -26,9 +26,14 @@ lumen-raw.workspace = true
 lumen-sidecar.workspace = true
 # enabled_when-Ausdruecke des Befehlsbusses.
 lumen-plugin-manifest.workspace = true
-# Ruling Task 11: rfd (Task 13), lumen-gpu (Task 13) und lumen-plugin-api
-# (Task 17) kommen mit ihrem ersten Nutzer dazu;
-# cargo 1.100 warnt sonst `unused dependency` in jedem Build.
+# Renderer (Task 13): Developer, Histogramm, Readback, Timer.
+lumen-gpu.workspace = true
+# Meldung ohne Grafikkarte (Task 13), Dateidialog (Task 16b).
+rfd.workspace = true
+# Fehlerbereiche der Uploads synchron abholen.
+pollster.workspace = true
+# Ruling Task 11: lumen-plugin-api (Task 17) kommt mit seinem ersten Nutzer
+# dazu; cargo 1.100 warnt sonst `unused dependency` in jedem Build.
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true

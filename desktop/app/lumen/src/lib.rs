@@ -1,16 +1,18 @@
 //! Lumen Desktop: Editor-App (N3, Spec `2026-11-30-n3-editor-ui-design.md`).
 //!
 //! `lib.rs` traegt alle Module, `main.rs` ist duenn (Ruling 11), damit
-//! `tests/` die App ueber kittest steuern koennen. Stand Task 12: Geruest mit
-//! Schriften, Thema, Menueleiste, Leerzustand, Befehlsbus, Einstellungen und
-//! Ereignissen; GPU-Anbindung (Task 13) und Sitzung (Task 14) folgen.
+//! `tests/` die App ueber kittest steuern koennen. Stand Task 13: Geruest mit
+//! Schriften, Thema, Menueleiste, Leerzustand, Befehlsbus, Einstellungen,
+//! Ereignissen, Geraete-Setup und Renderer; die Sitzung (Task 14) folgt.
 
 pub mod cli;
 pub mod clock;
 pub mod commands;
+pub mod device;
 pub mod events;
 pub mod fonts;
 pub mod keymap;
+pub mod render;
 pub mod settings;
 pub mod strings;
 pub mod theme;
@@ -40,6 +42,9 @@ pub struct LumenApp {
     pub settings_writer: settings::SettingsWriter,
     pub events: events::EventBus,
     pub clock: Arc<dyn clock::Clock>,
+    /// GPU-Renderer auf dem Geraet von eframe; `None` in kittest-Tests.
+    /// Task 14 macht daraus `LumenApp<R: Renderer>`.
+    pub renderer: Option<render::WgpuRenderer>,
 }
 
 impl LumenApp {
@@ -56,6 +61,7 @@ impl LumenApp {
             settings_writer: settings::SettingsWriter::new(None, clock.clone()),
             events: events::EventBus::new(),
             clock,
+            renderer: None,
         }
     }
 
@@ -160,6 +166,17 @@ fn drop_hint_from(cc: &eframe::CreationContext<'_>) -> bool {
     )
 }
 
+/// Renderer aus dem wgpu-Zustand von eframe (`Gpu::from_parts`, egui-Renderer
+/// geteilt). `None`, wenn eframe ohne wgpu laeuft.
+pub fn renderer_from(cc: &eframe::CreationContext<'_>) -> Option<render::WgpuRenderer> {
+    let rs = cc.wgpu_render_state.as_ref()?;
+    let gpu = lumen_gpu::Gpu::from_parts(rs.device.clone(), rs.queue.clone(), &rs.adapter);
+    Some(render::WgpuRenderer::new(
+        Arc::new(gpu),
+        Arc::clone(&rs.renderer),
+    ))
+}
+
 /// Oeffnet das Fenster und laeuft bis zum Schliessen.
 pub fn run(args: cli::Args) -> eframe::Result {
     let pfad = settings::Settings::default_path();
@@ -167,23 +184,17 @@ pub fn run(args: cli::Args) -> eframe::Result {
     if let Some(w) = warnung {
         eprintln!("{w}");
     }
-    let viewport = egui::ViewportBuilder::default()
-        .with_title(strings::APP_NAME)
-        .with_app_id("lumen")
-        .with_inner_size(START_WINDOW_SIZE)
-        .with_min_inner_size(MIN_WINDOW_SIZE);
-    let options = eframe::NativeOptions {
-        viewport,
-        dithering: false,
-        ..Default::default()
-    };
     eframe::run_native(
         strings::APP_NAME,
-        options,
+        device::native_options(),
         Box::new(move |cc| {
+            let Some(renderer) = renderer_from(cc) else {
+                return Err(device::NO_RENDER_STATE.into());
+            };
             let drop_hint = drop_hint_from(cc);
             let mut app = LumenApp::new(&cc.egui_ctx, args, drop_hint);
             app.set_settings(geladen, pfad);
+            app.renderer = Some(renderer);
             Ok(Box::new(app))
         }),
     )
