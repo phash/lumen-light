@@ -129,8 +129,18 @@ impl fmt::Display for RenderError {
 impl std::error::Error for RenderError {}
 
 impl From<GpuError> for RenderError {
+    /// `TextureTooLarge` bekommt den Text aus `strings` (Spec
+    /// „Fehlerbehandlung“), Masse als Details; sonst der Text von `lumen-gpu`.
     fn from(e: GpuError) -> Self {
-        RenderError(e.to_string())
+        match e {
+            GpuError::TextureTooLarge { width, height, max } => RenderError(format!(
+                "{}{}{width}x{height}, max {max}{}",
+                strings::ERR_TEXTURE_TOO_LARGE,
+                strings::DETAILS_PREFIX,
+                strings::DETAILS_SUFFIX
+            )),
+            e => RenderError(e.to_string()),
+        }
     }
 }
 

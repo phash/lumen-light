@@ -1,0 +1,418 @@
+//! Laden in Stufen (Spec „Ablauf je Bild“, „Bildwechsel“ 3–4, Ruling 2).
+//!
+//! Der `Loader` besitzt das aktive `StagedOpen`, einen Platz fuer ein
+//! abgebrochenes, noch auslaufendes Oeffnen (`draining`) und den langlebigen
+//! Thread `lumen-prepare`, der Vorschau und Proxy hochlaedt (bzw. den Proxy
+//! aus dem behaltenen Vollbild neu baut). Alles ist nach Generation markiert;
+//! Ergebnisse alter Generationen fallen weg, nur Groesse und Fingerabdruck
+//! kommen auch fuer alte Generationen durch (Autosave, Task 15).
+//!
+//! Hoechstens ein aktiver und ein auslaufender Decode: sind beide belegt,
+//! wartet die neue Ladung; es zaehlt nur die zuletzt gewuenschte.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+
+use lumen_raw::{
+    DecoderRegistry, OpenOptions, RawError, RawMeta, Rgb16Image, StageEvent, StagePoll, StagedOpen,
+    box_downscale, drag_proxy_long_edge, open_staged,
+};
+
+use crate::io_worker::Waker;
+use crate::render::{PrepareJob, PreparedKind, PreparedValue, Preparer, RenderError};
+
+/// Ereignis des Loaders fuer die App.
+#[derive(Debug)]
+pub enum LoaderEvent<P> {
+    /// Eingebettete Vorschau ist dekodiert (das Hochladen folgt als `Prepared`).
+    Preview {
+        generation: u64,
+    },
+    /// Proxy ist dekodiert; `size` = Proxy-Groesse.
+    Editable {
+        generation: u64,
+        meta: RawMeta,
+        size: [u32; 2],
+    },
+    /// Vollbild behalten (Neuaufbau moeglich).
+    Full {
+        generation: u64,
+    },
+    FileSize {
+        generation: u64,
+        size: u64,
+    },
+    Fingerprint {
+        generation: u64,
+        fingerprint: lumen_sidecar::Fingerprint,
+    },
+    Failed {
+        generation: u64,
+        error: RawError,
+    },
+    /// Worker endete ohne Endereignis (Panik).
+    PanicEnd {
+        generation: u64,
+    },
+    Prepared {
+        generation: u64,
+        kind: PreparedKind,
+        value: P,
+    },
+    PrepareFailed {
+        generation: u64,
+        error: RenderError,
+    },
+}
+
+/// Auftrag an `lumen-prepare`.
+enum Auftrag {
+    Job(PrepareJob),
+    /// Proxy aus dem Vollbild neu bauen (`box_downscale` laeuft hier, nicht
+    /// auf dem UI-Thread).
+    Neuaufbau {
+        generation: u64,
+        full: Arc<Rgb16Image>,
+        edge: u32,
+    },
+}
+
+impl Auftrag {
+    fn generation(&self) -> u64 {
+        match self {
+            Auftrag::Job(j) => j.generation(),
+            Auftrag::Neuaufbau { generation, .. } => *generation,
+        }
+    }
+}
+
+type Ergebnis<P> = (u64, PreparedKind, Result<P, RenderError>);
+
+/// Ein laufendes Oeffnen.
+struct Slot {
+    generation: u64,
+    open: StagedOpen,
+    /// `Full` oder `Failed` gesehen.
+    ended: bool,
+    /// Abgebrochen (neues Bild gewuenscht): nur noch Groesse und
+    /// Fingerabdruck, kein `PanicEnd`.
+    cancelled: bool,
+}
+
+/// Wartende Ladung.
+struct Wunsch {
+    path: PathBuf,
+    generation: u64,
+    proxy_edge: u32,
+}
+
+pub struct Loader<P: Send + 'static> {
+    registry: Arc<DecoderRegistry>,
+    waker: Waker,
+    open_tweak: Option<fn(&mut OpenOptions)>,
+    active: Option<Slot>,
+    draining: Option<Slot>,
+    waiting: Option<Wunsch>,
+    current: Arc<AtomicU64>,
+    prepare_tx: Sender<Auftrag>,
+    prepare_rx: Receiver<Ergebnis<P>>,
+    full: Option<(u64, Arc<Rgb16Image>)>,
+    pending_rebuild: Option<(u64, u32)>,
+}
+
+impl<P: PreparedValue + Send + 'static> Loader<P> {
+    /// Startet `lumen-prepare` mit `preparer` (aus `Renderer::preparer`).
+    /// `open_tweak` ist ein Testhaken fuer die `OpenOptions`.
+    pub fn new(
+        preparer: Preparer<P>,
+        registry: Arc<DecoderRegistry>,
+        waker: Waker,
+        open_tweak: Option<fn(&mut OpenOptions)>,
+    ) -> Self {
+        let (prepare_tx, jobs) = channel::<Auftrag>();
+        let (results, prepare_rx) = channel::<Ergebnis<P>>();
+        let current = Arc::new(AtomicU64::new(0));
+        let aktuell = Arc::clone(&current);
+        let wecken = Arc::clone(&waker);
+        let gestartet = std::thread::Builder::new()
+            .name("lumen-prepare".to_owned())
+            .spawn(move || {
+                for a in jobs {
+                    let generation = a.generation();
+                    // Veraltete Auftraege gar nicht erst hochladen.
+                    if generation != aktuell.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    let (kind, r) = match a {
+                        Auftrag::Job(j) => (j.kind(), preparer(j)),
+                        Auftrag::Neuaufbau {
+                            generation,
+                            full,
+                            edge,
+                        } => {
+                            let proxy = box_downscale(&full, edge);
+                            drop(full);
+                            let drag_edge = drag_proxy_long_edge(proxy.width.max(proxy.height));
+                            let job = PrepareJob::Proxy {
+                                generation,
+                                proxy,
+                                drag_edge,
+                            };
+                            (PreparedKind::Proxy, preparer(job))
+                        }
+                    };
+                    if results.send((generation, kind, r)).is_err() {
+                        break;
+                    }
+                    wecken();
+                }
+            });
+        if let Err(e) = gestartet {
+            // Ohne Thread kommt nie ein Upload; das meldet jeder Auftrag als
+            // Fehler (siehe `prepare`).
+            eprintln!("lumen-prepare: {e}");
+        }
+        Loader {
+            registry,
+            waker,
+            open_tweak,
+            active: None,
+            draining: None,
+            waiting: None,
+            current,
+            prepare_tx,
+            prepare_rx,
+            full: None,
+            pending_rebuild: None,
+        }
+    }
+
+    /// Neues Bild laden. Das bisherige aktive Oeffnen wird abgebrochen und
+    /// laeuft aus; sind beide Plaetze belegt, wartet die Ladung (nur die
+    /// neueste).
+    pub fn request(&mut self, path: PathBuf, generation: u64, proxy_edge: u32) {
+        self.current.store(generation, Ordering::Release);
+        self.full = None;
+        self.pending_rebuild = None;
+        if let Some(a) = self.active.as_mut() {
+            a.open.cancel();
+            a.cancelled = true;
+        }
+        self.waiting = Some(Wunsch {
+            path,
+            generation,
+            proxy_edge,
+        });
+        self.pump();
+    }
+
+    /// `(aktiv, auslaufend)` belegt.
+    pub fn busy_slots(&self) -> (bool, bool) {
+        (self.active.is_some(), self.draining.is_some())
+    }
+
+    /// Generation, fuer die gerade geladen wird.
+    pub fn generation(&self) -> u64 {
+        self.current.load(Ordering::Acquire)
+    }
+
+    /// Vollbild der Generation ist da.
+    pub fn full_available(&self, generation: u64) -> bool {
+        self.full.as_ref().is_some_and(|(g, _)| *g == generation)
+    }
+
+    /// Proxy mit langer Kante `edge` aus dem Vollbild neu bauen. `false`,
+    /// solange `Full` fehlt; der Wunsch bleibt dann stehen und laeuft bei
+    /// `Full` (ein spaeterer Wunsch ersetzt ihn).
+    pub fn rebuild(&mut self, generation: u64, edge: u32) -> bool {
+        if generation != self.generation() {
+            return false;
+        }
+        match &self.full {
+            Some((g, full)) if *g == generation => {
+                let a = Auftrag::Neuaufbau {
+                    generation,
+                    full: Arc::clone(full),
+                    edge,
+                };
+                self.pending_rebuild = None;
+                let _ = self.prepare_tx.send(a);
+                true
+            }
+            _ => {
+                self.pending_rebuild = Some((generation, edge));
+                false
+            }
+        }
+    }
+
+    /// Belegt freie Plaetze mit der wartenden Ladung.
+    fn pump(&mut self) {
+        if self.waiting.is_none() {
+            return;
+        }
+        if self.active.is_some() && self.draining.is_none() {
+            self.draining = self.active.take();
+        }
+        if self.active.is_some() {
+            return;
+        }
+        let Some(w) = self.waiting.take() else {
+            return;
+        };
+        let mut opts = OpenOptions {
+            proxy_long_edge: w.proxy_edge.max(1),
+            full: true,
+            max_threads: None,
+            notify: Some(Arc::clone(&self.waker)),
+            fingerprint: true,
+            ..OpenOptions::default()
+        };
+        if let Some(t) = self.open_tweak {
+            t(&mut opts);
+        }
+        let open = open_staged(w.path, opts, Arc::clone(&self.registry));
+        self.active = Some(Slot {
+            generation: w.generation,
+            open,
+            ended: false,
+            cancelled: false,
+        });
+    }
+
+    fn prepare(&self, job: PrepareJob, out: &mut Vec<LoaderEvent<P>>) {
+        let generation = job.generation();
+        if self.prepare_tx.send(Auftrag::Job(job)).is_err() {
+            out.push(LoaderEvent::PrepareFailed {
+                generation,
+                error: RenderError::gpu("lumen-prepare"),
+            });
+        }
+    }
+
+    /// Ein Ereignis eines Platzes; `live = false` (abgebrochen): nur Groesse
+    /// und Fingerabdruck.
+    fn slot_event(
+        &mut self,
+        generation: u64,
+        live: bool,
+        e: StageEvent,
+        out: &mut Vec<LoaderEvent<P>>,
+    ) {
+        match e {
+            StageEvent::FileSize(size) => out.push(LoaderEvent::FileSize { generation, size }),
+            StageEvent::Fingerprint(h) => out.push(LoaderEvent::Fingerprint {
+                generation,
+                fingerprint: lumen_sidecar::Fingerprint(h),
+            }),
+            _ if !live => {}
+            StageEvent::Preview {
+                width,
+                height,
+                rgba,
+                ..
+            } => {
+                out.push(LoaderEvent::Preview { generation });
+                self.prepare(
+                    PrepareJob::Preview {
+                        generation,
+                        width,
+                        height,
+                        rgba,
+                    },
+                    out,
+                );
+            }
+            StageEvent::Editable { proxy, meta, .. } => {
+                let size = [proxy.width, proxy.height];
+                out.push(LoaderEvent::Editable {
+                    generation,
+                    meta,
+                    size,
+                });
+                let drag_edge = drag_proxy_long_edge(proxy.width.max(proxy.height));
+                self.prepare(
+                    PrepareJob::Proxy {
+                        generation,
+                        proxy,
+                        drag_edge,
+                    },
+                    out,
+                );
+            }
+            StageEvent::Full { image, .. } => {
+                self.full = Some((generation, Arc::new(image)));
+                out.push(LoaderEvent::Full { generation });
+                if let Some((g, edge)) = self.pending_rebuild
+                    && g == generation
+                {
+                    self.rebuild(g, edge);
+                }
+            }
+            StageEvent::Failed(error) => out.push(LoaderEvent::Failed { generation, error }),
+        }
+    }
+
+    /// Pollt einen Platz bis `Pending`; `true` = beendet (Platz frei).
+    fn drain_slot(&mut self, slot: &mut Slot, out: &mut Vec<LoaderEvent<P>>) -> bool {
+        loop {
+            match slot.open.poll() {
+                StagePoll::Pending => return false,
+                StagePoll::Finished => {
+                    if !slot.ended && !slot.cancelled {
+                        out.push(LoaderEvent::PanicEnd {
+                            generation: slot.generation,
+                        });
+                    }
+                    return true;
+                }
+                StagePoll::Event(e) => {
+                    if matches!(e, StageEvent::Full { .. } | StageEvent::Failed(_)) {
+                        slot.ended = true;
+                    }
+                    let live = !slot.cancelled;
+                    self.slot_event(slot.generation, live, e, out);
+                }
+            }
+        }
+    }
+
+    /// Holt alle Ereignisse ab (Oeffnen und Hochladen).
+    pub fn poll(&mut self) -> Vec<LoaderEvent<P>> {
+        let mut out = Vec::new();
+        if let Some(mut s) = self.draining.take()
+            && !self.drain_slot(&mut s, &mut out)
+        {
+            self.draining = Some(s);
+        }
+        if let Some(mut s) = self.active.take()
+            && !self.drain_slot(&mut s, &mut out)
+        {
+            self.active = Some(s);
+        }
+        self.pump();
+        // Ein gerade gestartetes Oeffnen kann schon etwas haben.
+        if let Some(mut s) = self.active.take()
+            && !self.drain_slot(&mut s, &mut out)
+        {
+            self.active = Some(s);
+        }
+        let aktuell = self.generation();
+        while let Ok((generation, kind, r)) = self.prepare_rx.try_recv() {
+            if generation != aktuell {
+                continue;
+            }
+            out.push(match r {
+                Ok(value) => LoaderEvent::Prepared {
+                    generation,
+                    kind,
+                    value,
+                },
+                Err(error) => LoaderEvent::PrepareFailed { generation, error },
+            });
+        }
+        out
+    }
+}

@@ -69,6 +69,8 @@ test_ids! {
     EDITOR_HE_NOTICE = "editor-he-notice";
     EDITOR_PENDING_STAGES = "editor-pending-stages";
     EDITOR_SIDECAR_NOTICE = "editor-sidecar-notice";
+    /// Knopf „Trotzdem anwenden“ im Begleitdatei-Banner.
+    SIDECAR_APPLY_ANYWAY = "editor-sidecar-apply-anyway";
     EDITOR_RESTART_NOTICE = "editor-restart-notice";
     EDITOR_SOFTWARE_NOTICE = "editor-software-notice";
     /// Knopf „Datei öffnen …“ im Leerzustand.

@@ -8,8 +8,9 @@ use std::time::Duration;
 
 use common::TempDir;
 use lumen::clock::{Clock, FakeClock};
+use lumen::render::FakeRenderer;
 use lumen::settings::{Settings, SettingsWriter};
-use lumen::{LumenApp, cli, strings};
+use lumen::{AppDeps, LumenApp, strings};
 
 #[test]
 fn standardwerte() {
@@ -163,13 +164,17 @@ fn ohne_pfad_nur_im_speicher() {
 fn app_bestellt_frame_zum_schreiben() {
     let dir = TempDir::new("settings-app-weckt");
     let p = dir.join("settings.toml");
-    let ctx = egui::Context::default();
+    let uhr = Arc::new(FakeClock::new(10_000));
+    let u = uhr.clone();
+    let mut h = egui_kittest::Harness::new_eframe(|cc| {
+        let (r, _) = FakeRenderer::new(&cc.egui_ctx);
+        LumenApp::new(cc, AppDeps::test(r, u))
+    });
+    let ctx = h.ctx.clone();
     let wuensche: Arc<Mutex<Vec<Duration>>> = Arc::default();
     let w = wuensche.clone();
     ctx.set_repaint_observer(move |i| w.lock().unwrap().push(i.delay));
-    let uhr = Arc::new(FakeClock::new(10_000));
-    let mut app = LumenApp::new(&ctx, cli::Args::default(), false);
-    app.clock = uhr.clone();
+    let app = h.state_mut();
     app.set_settings(Settings::default(), Some(p.clone()));
     app.update_settings(|s| s.set_section("builtin.hsl", true));
     assert!(app.settings.section_open("builtin.hsl"));
