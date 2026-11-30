@@ -4,8 +4,8 @@
 // bzw. toneProcessV2 -> Saettigung/Dynamik/HSL-Mischer (7/7b) -> Tonkurve
 // (7c) -> sRGB-Ausgabe. Reihenfolge, Klemmungen und Konstanten 1:1 wie im GLSL.
 // Ausgelassene Stufen sind mit "N<Meilenstein>:" markiert; mit ihren
-// Neutralwerten (bypass=false, Linse 0, keine Masken, uvTransform
-// Identitaet) sind sie im GLSL ohne Wirkung.
+// Neutralwerten (Linse 0, keine Masken, uvTransform Identitaet) sind sie im
+// GLSL ohne Wirkung. Bypass (u.bypass) gibt die Quelle zurueck.
 //
 // Der Shader schreibt sRGB-kodierte Werte in ein Unorm-Ziel (kein *Srgb-
 // Format), wie WebGL in den RGBA8-Drawingbuffer.
@@ -31,7 +31,9 @@ struct Params {
   // 1 = Stufe 7c aktiv (toneCurve gesetzt, auch Identitaet).
   tone_curve_active: u32,
   target_size: vec2<f32>,
-  _pad1: vec2<f32>,
+  // 1 = Original anzeigen: Ausgabe = Quelle (shaders.ts:283).
+  bypass: u32,
+  _pad1b: u32,
   // 8 Kanaele je Achse (Reihenfolge HslChannel::ALL), Kanal i = [i / 4][i % 4].
   hsl_hue: array<vec4<f32>, 2>,
   hsl_sat: array<vec4<f32>, 2>,
@@ -235,7 +237,14 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
   let src_uv = dc + 0.5;
   let src = textureSampleLevel(src_tex, src_sampler, src_uv, 0.0);
 
-  // N2: Noise-Reduction (3x3 bilateral), Bypass.
+  // N5: Noise-Reduction (3x3 bilateral).
+
+  // Bypass an der GLSL-Stelle (nach Linse, TCA, Rauschminderung): ohne
+  // Ton, Farbe, HSL, Kurve und Masken. Uniformer Zweig.
+  if (u.bypass == 1u) {
+    return src;
+  }
+
   // N2: lineare/radiale Masken — eff* = globale Regler.
   let eff_exposure = u.exposure;
   let eff_contrast = u.contrast;

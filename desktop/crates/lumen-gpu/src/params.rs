@@ -11,14 +11,25 @@ use lumen_core::adjustments::{Adjustments, HSL_SIGMA, HslAxis, normalize_process
 #[derive(Debug, Clone, PartialEq)]
 pub struct DevelopParams {
     pub adjustments: Adjustments,
+    /// Original anzeigen: der Shader gibt die Quelle zurueck (`shaders.ts:283`),
+    /// Regler, HSL und Kurve wirken nicht. Nicht im Verlauf (Store `set_bypass`).
+    pub bypass: bool,
 }
 
 impl DevelopParams {
-    /// Kopiert die Regler; `process_version` danach immer `Some`.
+    /// Kopiert die Regler; `process_version` danach immer `Some`, `bypass` aus.
     pub fn from_adjustments(a: &Adjustments) -> DevelopParams {
         let mut adjustments = a.clone();
         adjustments.process_version = Some(normalize_process_version(a.process_version));
-        DevelopParams { adjustments }
+        DevelopParams {
+            adjustments,
+            bypass: false,
+        }
+    }
+
+    /// Gleiche Regler mit gesetztem Bypass-Flag.
+    pub fn with_bypass(self, b: bool) -> Self {
+        DevelopParams { bypass: b, ..self }
     }
 }
 
@@ -45,7 +56,9 @@ pub struct Uniforms {
     pub tone_curve_active: u32,
     /// Zielgroesse in Pixeln: uv = Fragment-Position / target_size.
     pub target_size: [f32; 2],
-    pub _pad1: [f32; 2],
+    /// 1 = Bypass (`DevelopParams::bypass`): Ausgabe = Quelle.
+    pub bypass: u32,
+    pub _pad1b: u32,
     /// HSL-Regler je Achse, Kanal i in `[i / 4][i % 4]` (`HslChannel::ALL`).
     pub hsl_hue: [[f32; 4]; 2],
     pub hsl_sat: [[f32; 4]; 2],
@@ -88,7 +101,8 @@ impl Uniforms {
             process_version: u32::from(u8::from(normalize_process_version(a.process_version))),
             tone_curve_active: u32::from(a.tone_curve.is_some()),
             target_size: [target_size[0] as f32, target_size[1] as f32],
-            _pad1: [0.0; 2],
+            bypass: u32::from(p.bypass),
+            _pad1b: 0,
             hsl_hue,
             hsl_sat,
             hsl_lum,
@@ -220,7 +234,8 @@ mod tests {
             ("process_version", offset_of!(Uniforms, process_version)),
             ("tone_curve_active", offset_of!(Uniforms, tone_curve_active)),
             ("target_size", offset_of!(Uniforms, target_size)),
-            ("_pad1", offset_of!(Uniforms, _pad1)),
+            ("bypass", offset_of!(Uniforms, bypass)),
+            ("_pad1b", offset_of!(Uniforms, _pad1b)),
             ("hsl_hue", offset_of!(Uniforms, hsl_hue)),
             ("hsl_sat", offset_of!(Uniforms, hsl_sat)),
             ("hsl_lum", offset_of!(Uniforms, hsl_lum)),
@@ -257,6 +272,7 @@ mod tests {
         assert_eq!(*span as usize, size_of::<Uniforms>());
         assert_eq!(size_of::<Uniforms>(), 160);
         assert_eq!(offset_of!(Uniforms, tone_curve_active), 44);
+        assert_eq!(offset_of!(Uniforms, bypass), 56);
     }
 
     fn s_kurve() -> ToneCurve {

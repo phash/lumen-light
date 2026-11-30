@@ -5,7 +5,9 @@
 //! welche Stufen das WGSL noch nicht kann, sagt `pending_stages` (seit N3
 //! nur noch die N5-Stufen; die Tonkurve ist Stufe 7c ueber eine LUT-Textur).
 //! `HistogramPass` zaehlt die Ausgabetextur per Compute-Shader,
-//! `GpuTimer` misst die GPU-Zeit des Develop-Passes (`core_p95`).
+//! `GpuTimer` misst die GPU-Zeit des Develop-Passes (`core_p95`),
+//! `ReadbackPass` liest Ausgabe oder ein Texel asynchron zurueck (Auto-Ton/WB,
+//! Pipette). `DevelopParams::bypass` zeigt das Original (Ausgabe = Quelle).
 
 mod device;
 mod error;
@@ -13,6 +15,7 @@ mod half;
 mod histogram;
 mod params;
 mod pipeline;
+mod readback;
 pub mod shader;
 mod timer;
 
@@ -23,4 +26,5 @@ pub use params::{
     DevelopParams, HSL_CENTERS, HSL_LUT_SIZE, HslLut, PendingStage, Uniforms, pending_stages,
 };
 pub use pipeline::Developer;
+pub use readback::{ReadbackData, ReadbackPass};
 pub use timer::{CORE_WINDOW, CoreWindow, GpuTimer, p95_nearest_rank};
