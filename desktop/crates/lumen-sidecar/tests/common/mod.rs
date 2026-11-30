@@ -78,3 +78,96 @@ pub fn beispiel_json() -> serde_json::Value {
 pub fn bytes(v: &serde_json::Value) -> Vec<u8> {
     serde_json::to_vec(v).unwrap()
 }
+
+/// Temp-Ordner unter `std::env::temp_dir()` mit PID und Testname. Wird beim
+/// Anlegen geleert und beim Drop entfernt (Rechte vorher zurueckgesetzt, damit
+/// `chmod 0555`/`0000` aus Rechte-Tests das Aufraeumen nicht blockiert).
+pub struct TempDir(pub PathBuf);
+
+impl TempDir {
+    pub fn new(name: &str) -> Self {
+        let p = std::env::temp_dir().join(format!("lumen-sidecar-{}-{name}", std::process::id()));
+        if p.exists() {
+            freigeben(&p);
+            std::fs::remove_dir_all(&p).unwrap();
+        }
+        std::fs::create_dir_all(&p).unwrap();
+        Self(p)
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+
+    pub fn join(&self, s: impl AsRef<std::path::Path>) -> PathBuf {
+        self.0.join(s)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        freigeben(&self.0);
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Setzt rekursiv Ordner auf 0755 und Dateien auf 0644 (nur Unix).
+fn freigeben(p: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let Ok(meta) = std::fs::symlink_metadata(p) else {
+            return;
+        };
+        if meta.is_dir() {
+            let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755));
+            if let Ok(rd) = std::fs::read_dir(p) {
+                for e in rd.flatten() {
+                    freigeben(&e.path());
+                }
+            }
+        } else if meta.is_file() {
+            let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o644));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = p;
+}
+
+/// Bestand eines Ordners (nicht rekursiv): Name -> Inhalt.
+pub fn inventory(dir: &std::path::Path) -> std::collections::BTreeMap<std::ffi::OsString, Vec<u8>> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            let bytes = if e.file_type().unwrap().is_file() {
+                std::fs::read(e.path()).unwrap()
+            } else {
+                Vec::new()
+            };
+            (e.file_name(), bytes)
+        })
+        .collect()
+}
+
+/// Laeuft der Test als root? Dann greifen Dateirechte nicht (SKIP).
+#[cfg(unix)]
+pub fn ist_root() -> bool {
+    // SAFETY: geteuid hat keine Vorbedingungen.
+    unsafe { libc::geteuid() == 0 }
+}
+
+#[cfg(unix)]
+pub fn chmod(p: &std::path::Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// Beispiel-Begleitdatei mit eigenem `savedAt` und Belichtung.
+pub fn datei(saved_at: &str, exposure: f64, path: Option<String>) -> SidecarFile {
+    let mut f = beispiel();
+    f.saved_at = saved_at.to_owned();
+    f.edit_state.adjustments.exposure = exposure;
+    f.image.path = path;
+    f
+}

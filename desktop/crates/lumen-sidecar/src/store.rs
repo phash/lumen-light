@@ -1,0 +1,413 @@
+//! Suchen, Lesen und Schreiben der Begleitdatei eines Fotos (Spec „Name und
+//! Ort“, „Lesen, Pruefen, Ausnahmen“, „Konflikt“).
+//!
+//! - Suche: zuerst neben dem Foto, dann im Ausweichordner; beide `Ok` ->
+//!   neueres `savedAt`, Gleichstand -> daneben (Plan-Ruling 10). Eine
+//!   Ausweichdatei zaehlt nur, wenn ihr `image.path` der kanonische Pfad des
+//!   Fotos ist; sonst gilt sie als nicht vorhanden und wird nie geloescht.
+//! - Schreiben: neben das Foto; scheitert das mit einem Schreibschutz-Fehler,
+//!   still in den Ausweichordner (gemerkt je Ordner fuer die Lebenszeit des
+//!   Stores). Nach erfolgreichem Schreiben daneben wird die eigene
+//!   Ausweichdatei geloescht.
+//! - Konflikt: vor dem Umbenennen wird der aktuelle Stand (wie `load` ihn
+//!   findet) mit dem erwarteten verglichen.
+
+use std::collections::HashSet;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use sha2::{Digest, Sha256};
+
+use crate::atomic::{is_readonly_error, write_atomic};
+use crate::errors::WriteError;
+use crate::format::{SidecarFile, to_bytes};
+use crate::locate::{EXT, FALLBACK_SUBDIR, beside_path, fallback_name, fallback_path, path_text};
+use crate::read::{Parsed, parse};
+use crate::time::parse_rfc3339_millis;
+
+/// Eigene Temp-Dateien, die aelter sind, gelten als liegen geblieben.
+const TEMP_MAX_AGE: Duration = Duration::from_secs(10 * 60);
+
+/// Stand einer Begleitdatei auf der Platte (zuletzt gelesen oder
+/// geschrieben). Gleich = unveraendert.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiskState {
+    pub len: u64,
+    pub mtime: Option<SystemTime>,
+    pub sha256: [u8; 32],
+}
+
+impl DiskState {
+    fn of(bytes: &[u8], mtime: Option<SystemTime>) -> Self {
+        Self {
+            len: bytes.len() as u64,
+            mtime,
+            sha256: Sha256::digest(bytes).into(),
+        }
+    }
+}
+
+/// Wo eine Begleitdatei liegt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Location {
+    /// `<foto>.lumen` neben dem Foto.
+    Beside,
+    /// `data_dir/sidecars/<hash>.lumen`.
+    Fallback,
+}
+
+/// Ergebnis von `load`. `Ok` ist gross, entsteht aber einmal je Lesen und
+/// wird sofort ausgepackt (wie `Parsed`).
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug)]
+pub enum Loaded {
+    /// Keine (eigene) Begleitdatei.
+    Missing,
+    /// Gelesen und geprueft.
+    Ok {
+        file: SidecarFile,
+        at: Location,
+        disk: DiskState,
+    },
+    /// Aus einer neueren Lumen-Version: nie ueberschreiben.
+    Newer { at: Location, disk: DiskState },
+    /// Kaputt: vor dem ersten Schreiben nach `.bak` sichern.
+    Corrupt {
+        at: Location,
+        disk: DiskState,
+        reason: String,
+    },
+    /// E/A-Fehler beim Lesen: nie ueberschreiben.
+    Unreadable { at: Location, error: io::Error },
+}
+
+impl Loaded {
+    fn disk(&self) -> Option<&DiskState> {
+        match self {
+            Loaded::Ok { disk, .. } | Loaded::Newer { disk, .. } | Loaded::Corrupt { disk, .. } => {
+                Some(disk)
+            }
+            Loaded::Missing | Loaded::Unreadable { .. } => None,
+        }
+    }
+}
+
+/// Erfolgreich geschrieben.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Written {
+    pub at: Location,
+    pub disk: DiskState,
+}
+
+/// Sucht die Begleitdatei eines Fotos (daneben, dann im Ausweichordner unter
+/// `data_dir`).
+pub fn load(photo: &Path, data_dir: Option<&Path>) -> Loaded {
+    let canonical = std::fs::canonicalize(photo).ok();
+    load_inner(photo, canonical.as_deref(), data_dir)
+}
+
+/// Legt `data_dir/sidecars` bei Bedarf an (Linux 0700, auch fuer neu
+/// angelegte Elternordner) und liefert den Pfad.
+pub fn ensure_fallback_dir(data_dir: &Path) -> io::Result<PathBuf> {
+    let dir = data_dir.join(FALLBACK_SUBDIR);
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        b.mode(0o700);
+    }
+    b.create(&dir)?;
+    Ok(dir)
+}
+
+/// Loescht in `dir` eigene Temp-Dateien (`.*.lumen.<pid>.<zaehler>.tmp`),
+/// die aelter als 10 Minuten sind. Andere Dateien bleiben. Liefert die Zahl
+/// der geloeschten Dateien.
+pub fn cleanup_temp(dir: &Path, now: SystemTime) -> usize {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for e in rd.flatten() {
+        if !e.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        if !is_own_temp(&e.file_name().to_string_lossy()) {
+            continue;
+        }
+        let old = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age > TEMP_MAX_AGE);
+        if old && std::fs::remove_file(e.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// `.<stamm>.lumen.<ziffern>.<ziffern>.tmp`
+fn is_own_temp(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix('.').and_then(|r| r.strip_suffix(".tmp")) else {
+        return false;
+    };
+    let digits =
+        |s: Option<&str>| s.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()));
+    let mut it = rest.rsplitn(3, '.');
+    let (counter, pid, stem) = (it.next(), it.next(), it.next());
+    digits(counter) && digits(pid) && stem.is_some_and(|s| s.len() > EXT.len() && s.ends_with(EXT))
+}
+
+/// Schreibt Begleitdateien und merkt sich schreibgeschuetzte Ordner.
+#[derive(Debug, Default)]
+pub struct SidecarStore {
+    data_dir: Option<PathBuf>,
+    readonly_dirs: HashSet<PathBuf>,
+}
+
+impl SidecarStore {
+    /// `data_dir`: Datenordner der App (`app_dirs::data_dir()`); `None` =
+    /// kein Ausweichen moeglich.
+    pub fn new(data_dir: Option<PathBuf>) -> Self {
+        Self {
+            data_dir,
+            readonly_dirs: HashSet::new(),
+        }
+    }
+
+    /// Schreibt `file` fuer `photo`. `expected` = zuletzt gelesener oder
+    /// geschriebener Stand (`None`: es gab keine Datei). Weicht der aktuelle
+    /// Stand ab, wird nichts geschrieben (`Conflict`); eine fehlende Datei
+    /// ist kein Konflikt. `image.path` setzt der Store je Ort (daneben
+    /// keiner, im Ausweichordner der kanonische Pfad).
+    // Grosser Err (`Conflict` traegt `Loaded`): ein Aufruf je Autosave,
+    // Interface laut Plan Task 3.
+    #[allow(clippy::result_large_err)]
+    pub fn write(
+        &mut self,
+        photo: &Path,
+        file: &SidecarFile,
+        expected: Option<&DiskState>,
+    ) -> Result<Written, WriteError> {
+        let canonical = std::fs::canonicalize(photo)?;
+        let folder = canonical
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        let mut file = file.clone();
+
+        if !self.readonly_dirs.contains(&folder) {
+            file.image.path = None;
+            let target = beside_path(photo);
+            match self.try_write(
+                photo,
+                &canonical,
+                &target,
+                &file,
+                expected,
+                Location::Beside,
+            ) {
+                Ok(w) => {
+                    self.remove_own_fallback(&canonical);
+                    return Ok(w);
+                }
+                Err(WriteError::Io(e)) if is_readonly_error(&e) => {
+                    self.readonly_dirs.insert(folder);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        let data = self.data_dir.as_deref().ok_or(WriteError::NoFallbackDir)?;
+        let dir = ensure_fallback_dir(data)?;
+        let target = dir.join(fallback_name(&canonical));
+        let canonical_text = path_text(&canonical);
+        if let Some(Ok(raw)) = read_file(&target)
+            && owner(&raw.bytes, &canonical_text) == Owner::Foreign
+        {
+            // Ruling 10: eine Ausweichdatei eines anderen Fotos wird nie
+            // ueberschrieben (praktisch nur bei Hash-Kollision oder Kopie).
+            return Err(WriteError::Io(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "Ausweichdatei gehoert zu einem anderen Foto",
+            )));
+        }
+        file.image.path = Some(canonical_text);
+        self.try_write(
+            photo,
+            &canonical,
+            &target,
+            &file,
+            expected,
+            Location::Fallback,
+        )
+    }
+
+    /// Benennt eine Begleitdatei nach `<name>.bak` um (ersetzt ein aelteres
+    /// `.bak`).
+    pub fn backup(&self, sidecar: &Path) -> io::Result<()> {
+        let mut bak = sidecar.as_os_str().to_os_string();
+        bak.push(".bak");
+        std::fs::rename(sidecar, PathBuf::from(bak))
+    }
+
+    /// Aktueller Stand der Begleitdatei des Fotos (fuer die Pruefung bei
+    /// Fokus-Rueckkehr); `None`, wenn keine da oder nicht lesbar.
+    pub fn disk_state(&self, photo: &Path) -> Option<DiskState> {
+        load(photo, self.data_dir.as_deref()).disk().copied()
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn try_write(
+        &self,
+        photo: &Path,
+        canonical: &Path,
+        target: &Path,
+        file: &SidecarFile,
+        expected: Option<&DiskState>,
+        at: Location,
+    ) -> Result<Written, WriteError> {
+        let bytes = to_bytes(file);
+        let mut conflict = None;
+        let res = write_atomic(target, &bytes, |_| {
+            let current = load_inner(photo, Some(canonical), self.data_dir.as_deref());
+            if is_conflict(&current, expected) {
+                conflict = Some(current);
+                return Err(io::Error::other("Konflikt"));
+            }
+            Ok(())
+        });
+        match res {
+            Ok(()) => {
+                let mtime = std::fs::metadata(target).and_then(|m| m.modified()).ok();
+                Ok(Written {
+                    at,
+                    disk: DiskState::of(&bytes, mtime),
+                })
+            }
+            Err(e) => match conflict {
+                Some(current) => Err(WriteError::Conflict { current }),
+                None => Err(WriteError::Io(e)),
+            },
+        }
+    }
+
+    fn remove_own_fallback(&self, canonical: &Path) {
+        let Some(data) = self.data_dir.as_deref() else {
+            return;
+        };
+        let p = fallback_path(canonical, data);
+        if let Some(Ok(raw)) = read_file(&p)
+            && owner(&raw.bytes, &path_text(canonical)) == Owner::Ours
+        {
+            // Fehler egal: beim naechsten Lesen gewinnt die neuere Datei
+            // daneben.
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
+/// Konflikt = aktueller Stand weicht vom erwarteten ab. Fehlende Datei ist
+/// keiner, eine nicht lesbare immer einer (nie ueberschreiben).
+fn is_conflict(current: &Loaded, expected: Option<&DiskState>) -> bool {
+    match current {
+        Loaded::Missing => false,
+        Loaded::Unreadable { .. } => true,
+        other => other.disk() != expected,
+    }
+}
+
+struct RawFile {
+    bytes: Vec<u8>,
+    disk: DiskState,
+}
+
+/// `None` = Datei fehlt.
+fn read_file(p: &Path) -> Option<io::Result<RawFile>> {
+    let mut f = match std::fs::File::open(p) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        Err(e) => return Some(Err(e)),
+    };
+    let res = (|| {
+        let mtime = f.metadata()?.modified().ok();
+        let mut bytes = Vec::new();
+        f.read_to_end(&mut bytes)?;
+        let disk = DiskState::of(&bytes, mtime);
+        Ok(RawFile { bytes, disk })
+    })();
+    Some(res)
+}
+
+fn classify(raw: RawFile, at: Location) -> Loaded {
+    let disk = raw.disk;
+    match parse(&raw.bytes) {
+        Parsed::Ok(file) => Loaded::Ok { file, at, disk },
+        Parsed::Newer => Loaded::Newer { at, disk },
+        Parsed::Corrupt(reason) => Loaded::Corrupt { at, disk, reason },
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Owner {
+    /// `image.path` = kanonischer Pfad des Fotos.
+    Ours,
+    /// `image.path` nennt ein anderes Foto.
+    Foreign,
+    /// Kein lesbarer Pfad (kein JSON, Feld fehlt).
+    Unknown,
+}
+
+fn owner(bytes: &[u8], canonical_text: &str) -> Owner {
+    let v: serde_json::Value = match serde_json::from_slice(bytes) {
+        Ok(v) => v,
+        Err(_) => return Owner::Unknown,
+    };
+    match v.pointer("/image/path").and_then(serde_json::Value::as_str) {
+        Some(p) if p == canonical_text => Owner::Ours,
+        Some(_) => Owner::Foreign,
+        None => Owner::Unknown,
+    }
+}
+
+fn load_inner(photo: &Path, canonical: Option<&Path>, data_dir: Option<&Path>) -> Loaded {
+    let beside = read_file(&beside_path(photo)).map(|r| match r {
+        Ok(raw) => classify(raw, Location::Beside),
+        Err(error) => Loaded::Unreadable {
+            at: Location::Beside,
+            error,
+        },
+    });
+    let fallback = match (canonical, data_dir) {
+        (Some(c), Some(d)) => match read_file(&fallback_path(c, d)) {
+            Some(Ok(raw)) if owner(&raw.bytes, &path_text(c)) == Owner::Ours => {
+                Some(classify(raw, Location::Fallback))
+            }
+            // Fremde oder pfadlose Ausweichdatei: gilt als nicht vorhanden.
+            Some(Ok(_)) | None => None,
+            Some(Err(error)) => Some(Loaded::Unreadable {
+                at: Location::Fallback,
+                error,
+            }),
+        },
+        _ => None,
+    };
+    match (beside, fallback) {
+        (None, None) => Loaded::Missing,
+        (Some(b), None) => b,
+        (None, Some(f)) => f,
+        (Some(b), Some(f)) => {
+            if let (Loaded::Ok { file: bf, .. }, Loaded::Ok { file: ff, .. }) = (&b, &f)
+                && parse_rfc3339_millis(&ff.saved_at) > parse_rfc3339_millis(&bf.saved_at)
+            {
+                f
+            } else {
+                b
+            }
+        }
+    }
+}
