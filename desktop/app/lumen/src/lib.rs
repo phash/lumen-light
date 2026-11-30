@@ -1,17 +1,23 @@
 //! Lumen Desktop: Editor-App (N3, Spec `2026-11-30-n3-editor-ui-design.md`).
 //!
 //! `lib.rs` traegt alle Module, `main.rs` ist duenn (Ruling 11), damit
-//! `tests/` die App ueber kittest steuern koennen. Stand Task 11: Geruest mit
-//! Schriften, Thema, Menueleiste und Leerzustand; Befehlsbus (Task 12),
-//! GPU-Anbindung (Task 13) und Sitzung (Task 14) folgen.
+//! `tests/` die App ueber kittest steuern koennen. Stand Task 12: Geruest mit
+//! Schriften, Thema, Menueleiste, Leerzustand, Befehlsbus, Einstellungen und
+//! Ereignissen; GPU-Anbindung (Task 13) und Sitzung (Task 14) folgen.
 
 pub mod cli;
+pub mod clock;
+pub mod commands;
+pub mod events;
 pub mod fonts;
+pub mod keymap;
+pub mod settings;
 pub mod strings;
 pub mod theme;
 pub mod ui;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use wgpu::rwh::{HasWindowHandle, RawWindowHandle};
 
@@ -27,23 +33,65 @@ pub struct LumenApp {
     /// Ablege-Hinweis im Leerzustand (Drag & Drop geht unter Wayland nicht,
     /// Spec „Drag & Drop unter Wayland“, Entscheidung (a)).
     pub drop_hint: bool,
-    /// Letzter Befehl aus Menue oder Leerzustand (Befehlsbus ab Task 12).
+    /// Letzter ueber den Befehlsbus ausgeloeste Befehl (Menue, Leerzustand).
     pub last_command: Option<&'static str>,
+    pub commands: commands::CommandBus,
+    pub settings: settings::Settings,
+    pub settings_writer: settings::SettingsWriter,
+    pub events: events::EventBus,
+    pub clock: Arc<dyn clock::Clock>,
 }
 
 impl LumenApp {
     /// Richtet Schriften, Thema und Optionen auf dem Kontext ein.
     pub fn new(ctx: &egui::Context, args: cli::Args, drop_hint: bool) -> Self {
         setup_context(ctx);
+        let clock: Arc<dyn clock::Clock> = Arc::new(clock::SystemClock::new());
         LumenApp {
             initial_path: args.paths.into_iter().next(),
             drop_hint,
             last_command: None,
+            commands: commands::CommandBus::builtin(),
+            settings: settings::Settings::default(),
+            settings_writer: settings::SettingsWriter::new(None, clock.clone()),
+            events: events::EventBus::new(),
+            clock,
         }
     }
 
-    /// Logik eines Frames (Ruling 16: `logic()` delegiert hierher). Noch leer.
-    pub fn tick_logic(&mut self, _ctx: &egui::Context) {}
+    /// Uebernimmt geladene Einstellungen; `path` = Ziel fuers Schreiben
+    /// (`None` = nur im Speicher).
+    pub fn set_settings(&mut self, s: settings::Settings, path: Option<PathBuf>) {
+        self.settings = s;
+        self.settings_writer = settings::SettingsWriter::new(path, self.clock.clone());
+    }
+
+    /// Zustand fuer die Freischaltung der Befehle. Bis Task 14 ist kein Bild
+    /// offen.
+    pub fn command_env(&self) -> commands::CommandEnv {
+        commands::CommandEnv {
+            editor: true,
+            library: false,
+            selection: 0,
+            editable: false,
+        }
+    }
+
+    /// Loest einen Befehl ueber den Bus aus; `None`, wenn er gesperrt ist.
+    pub fn dispatch(&mut self, id: &str) -> Option<&'static str> {
+        let env = self.command_env();
+        let c = self.commands.dispatch(id, &env)?;
+        self.last_command = Some(c);
+        Some(c)
+    }
+
+    /// Logik eines Frames (Ruling 16: `logic()` delegiert hierher):
+    /// entprelltes Schreiben der Einstellungen.
+    pub fn tick_logic(&mut self, _ctx: &egui::Context) {
+        if let Err(e) = self.settings_writer.tick() {
+            eprintln!("{}{e}", strings::SETTINGS_WRITE_FAILED_PREFIX);
+        }
+    }
 
     fn menu_env(&self) -> ui::MenuEnv {
         ui::MenuEnv::default()
@@ -73,11 +121,16 @@ impl eframe::App for LumenApp {
             .show(ui, |ui| ui::empty_state(ui, self.drop_hint))
             .inner;
         let befehl = menu.or(leer.then_some(lumen_core::editor::keys::cmd::FILE_OPEN));
-        if let Some(c) = befehl {
-            self.last_command = Some(c);
-            if c == lumen_core::editor::keys::cmd::FILE_QUIT {
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-            }
+        if let Some(c) = befehl.and_then(|c| self.dispatch(c))
+            && c == lumen_core::editor::keys::cmd::FILE_QUIT
+        {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    fn on_exit(&mut self) {
+        if let Err(e) = self.settings_writer.flush_now() {
+            eprintln!("{}{e}", strings::SETTINGS_WRITE_FAILED_PREFIX);
         }
     }
 }
@@ -92,6 +145,11 @@ fn drop_hint_from(cc: &eframe::CreationContext<'_>) -> bool {
 
 /// Oeffnet das Fenster und laeuft bis zum Schliessen.
 pub fn run(args: cli::Args) -> eframe::Result {
+    let pfad = settings::Settings::default_path();
+    let (geladen, warnung) = settings::Settings::load(pfad.as_deref());
+    if let Some(w) = warnung {
+        eprintln!("{w}");
+    }
     let viewport = egui::ViewportBuilder::default()
         .with_title(strings::APP_NAME)
         .with_app_id("lumen")
@@ -107,7 +165,9 @@ pub fn run(args: cli::Args) -> eframe::Result {
         options,
         Box::new(move |cc| {
             let drop_hint = drop_hint_from(cc);
-            Ok(Box::new(LumenApp::new(&cc.egui_ctx, args, drop_hint)))
+            let mut app = LumenApp::new(&cc.egui_ctx, args, drop_hint);
+            app.set_settings(geladen, pfad);
+            Ok(Box::new(app))
         }),
     )
 }

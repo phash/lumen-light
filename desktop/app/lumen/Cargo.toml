@@ -22,9 +22,12 @@ egui-wgpu.workspace = true
 wgpu.workspace = true
 lumen-core.workspace = true
 lumen-raw.workspace = true
-# Ruling Task 11: rfd (Task 13), lumen-gpu (Task 13), lumen-sidecar (Task 12),
-# lumen-plugin-manifest (Task 12) und lumen-plugin-api (Task 17) kommen mit
-# ihrem ersten Nutzer dazu;
+# settings.toml: app_dirs + write_atomic (Ruling 12).
+lumen-sidecar.workspace = true
+# enabled_when-Ausdruecke des Befehlsbusses.
+lumen-plugin-manifest.workspace = true
+# Ruling Task 11: rfd (Task 13), lumen-gpu (Task 13) und lumen-plugin-api
+# (Task 17) kommen mit ihrem ersten Nutzer dazu;
 # cargo 1.100 warnt sonst `unused dependency` in jedem Build.
 serde.workspace = true
 serde_json.workspace = true

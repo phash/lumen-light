@@ -33,3 +33,30 @@ pub fn by_test_id<'t, S>(harness: &'t Harness<'_, S>, id: &'t str) -> Node<'t> {
 pub fn query_by_test_id<'t, S>(harness: &'t Harness<'_, S>, id: &'t str) -> Option<Node<'t>> {
     harness.query(by().predicate(move |n| n.author_id() == Some(id)))
 }
+
+/// Temp-Ordner unter `std::env::temp_dir()` mit PID und Testname; beim
+/// Anlegen geleert, beim Drop entfernt.
+pub struct TempDir(pub PathBuf);
+
+impl TempDir {
+    pub fn new(name: &str) -> Self {
+        let p = std::env::temp_dir().join(format!("lumen-app-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        Self(p)
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+
+    pub fn join(&self, s: impl AsRef<std::path::Path>) -> PathBuf {
+        self.0.join(s)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}

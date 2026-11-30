@@ -1,0 +1,238 @@
+//! Befehlsbus (Spec „Plugin-Nahtstellen“, Plan Task 12).
+
+use lumen::commands::{Command, CommandBus, CommandContext, CommandEnv, CommandSource};
+use lumen::strings;
+use lumen_core::editor::keys::cmd;
+
+/// Alle `cmd`-Konstanten (lumen-core, Builder-Ruling 6).
+const ALLE: [&str; 24] = [
+    cmd::ESCAPE,
+    cmd::EDIT_RESET_ALL,
+    cmd::VIEW_BYPASS_ON,
+    cmd::VIEW_BYPASS_OFF,
+    cmd::FILE_OPEN,
+    cmd::EDIT_UNDO,
+    cmd::EDIT_REDO,
+    cmd::HELP_SHORTCUTS,
+    cmd::VIEW_ZOOM_IN,
+    cmd::VIEW_ZOOM_OUT,
+    cmd::VIEW_RESET,
+    cmd::NAV_PREV,
+    cmd::NAV_NEXT,
+    cmd::VIEW_PAN_LEFT,
+    cmd::VIEW_PAN_RIGHT,
+    cmd::VIEW_PAN_UP,
+    cmd::VIEW_PAN_DOWN,
+    cmd::VIEW_COMPARE,
+    cmd::VIEW_WB_PICKER,
+    cmd::EDIT_AUTO_TONE,
+    cmd::EDIT_AUTO_WB,
+    cmd::EDIT_UPGRADE_PROCESS_VERSION,
+    cmd::FILE_QUIT,
+    cmd::HELP_ABOUT,
+];
+
+fn env(selection: u32, editable: bool) -> CommandEnv {
+    CommandEnv {
+        editor: true,
+        library: false,
+        selection,
+        editable,
+    }
+}
+
+fn plugin_befehl(id: &'static str) -> Command {
+    Command {
+        id,
+        title: "Foo",
+        menu_path: None,
+        context: CommandContext::Editor,
+        enabled_when: None,
+        needs_editable: false,
+        source: CommandSource::Plugin("x".into()),
+    }
+}
+
+#[test]
+fn alle_builtins_registriert() {
+    let bus = CommandBus::builtin();
+    let ids: Vec<&str> = bus.commands().iter().map(|c| c.id).collect();
+    for id in ALLE {
+        assert_eq!(
+            ids.iter().filter(|i| **i == id).count(),
+            1,
+            "{id} nicht genau einmal registriert"
+        );
+    }
+    assert_eq!(ids.len(), ALLE.len(), "unbekannte Befehle: {ids:?}");
+    for c in bus.commands() {
+        assert_eq!(c.source, CommandSource::Builtin, "{}", c.id);
+        assert!(c.id.starts_with("builtin."), "{}", c.id);
+        assert!(!c.title.is_empty(), "{} ohne Titel", c.id);
+        assert!(
+            strings::all().contains(&c.title),
+            "{} Titel nicht aus strings.rs",
+            c.id
+        );
+    }
+}
+
+#[test]
+fn doppelte_id_abgelehnt() {
+    let mut bus = CommandBus::builtin();
+    let mut doppelt = plugin_befehl(cmd::EDIT_UNDO);
+    doppelt.source = CommandSource::Builtin;
+    let e = bus.register(doppelt).unwrap_err();
+    assert!(e.contains(cmd::EDIT_UNDO), "{e}");
+    assert!(bus.register(plugin_befehl("x.foo")).is_ok());
+    assert!(bus.register(plugin_befehl("x.foo")).is_err());
+    // Praefix = Plugin-ID (Plugin-Spec „Befehle und Menüs“); builtin.* nur eingebaut.
+    assert!(bus.register(plugin_befehl("y.foo")).is_err());
+    assert!(bus.register(plugin_befehl("builtin.edit.boese")).is_err());
+}
+
+#[test]
+fn enabled_when_wertet_selection() {
+    let mut bus = CommandBus::builtin();
+    assert!(!bus.is_enabled(cmd::EDIT_RESET_ALL, &env(0, true)));
+    assert_eq!(bus.dispatch(cmd::EDIT_RESET_ALL, &env(0, true)), None);
+    assert!(bus.is_enabled(cmd::EDIT_RESET_ALL, &env(1, true)));
+    assert_eq!(
+        bus.dispatch(cmd::EDIT_RESET_ALL, &env(1, true)),
+        Some(cmd::EDIT_RESET_ALL)
+    );
+    // Unbekannte ID: nie aktiv.
+    assert!(!bus.is_enabled("builtin.gibtsnicht", &env(1, true)));
+    assert_eq!(bus.dispatch("builtin.gibtsnicht", &env(1, true)), None);
+    // Plugin-Ausdruck mit editor/library.
+    let mut c = plugin_befehl("x.bib");
+    c.enabled_when = Some(lumen_plugin_manifest::expr::parse_expr("library").unwrap());
+    bus.register(c).unwrap();
+    assert!(!bus.is_enabled("x.bib", &env(1, true)));
+    // Kontext Editor braucht die Editor-Ansicht.
+    let ohne_editor = CommandEnv {
+        editor: false,
+        ..env(1, true)
+    };
+    assert!(!bus.is_enabled(cmd::VIEW_ZOOM_IN, &ohne_editor));
+    assert!(bus.is_enabled(cmd::FILE_OPEN, &ohne_editor));
+}
+
+#[test]
+fn he_bild_bearbeiten_aus_zoom_an() {
+    let bus = CommandBus::builtin();
+    let he = env(1, false);
+    for id in [
+        cmd::EDIT_RESET_ALL,
+        cmd::EDIT_UNDO,
+        cmd::EDIT_REDO,
+        cmd::EDIT_AUTO_TONE,
+        cmd::EDIT_AUTO_WB,
+        cmd::EDIT_UPGRADE_PROCESS_VERSION,
+        cmd::VIEW_BYPASS_ON,
+        cmd::VIEW_COMPARE,
+        cmd::VIEW_WB_PICKER,
+    ] {
+        assert!(!bus.is_enabled(id, &he), "{id} bei HE aktiv");
+    }
+    for id in [
+        cmd::VIEW_ZOOM_IN,
+        cmd::VIEW_ZOOM_OUT,
+        cmd::VIEW_RESET,
+        cmd::VIEW_PAN_LEFT,
+        cmd::NAV_NEXT,
+        cmd::FILE_OPEN,
+        cmd::VIEW_BYPASS_OFF,
+    ] {
+        assert!(bus.is_enabled(id, &he), "{id} bei HE aus");
+    }
+}
+
+#[test]
+fn globale_befehle_ohne_bild() {
+    let bus = CommandBus::builtin();
+    let leer = env(0, false);
+    for id in [
+        cmd::FILE_OPEN,
+        cmd::FILE_QUIT,
+        cmd::HELP_SHORTCUTS,
+        cmd::HELP_ABOUT,
+        cmd::ESCAPE,
+        cmd::VIEW_BYPASS_OFF,
+    ] {
+        assert!(bus.is_enabled(id, &leer), "{id} ohne Bild aus");
+    }
+    for id in [
+        cmd::FILE_OPEN,
+        cmd::FILE_QUIT,
+        cmd::HELP_SHORTCUTS,
+        cmd::HELP_ABOUT,
+    ] {
+        assert_eq!(bus.get(id).unwrap().context, CommandContext::Global, "{id}");
+    }
+    for id in [
+        cmd::VIEW_ZOOM_IN,
+        cmd::VIEW_RESET,
+        cmd::NAV_PREV,
+        cmd::EDIT_UNDO,
+    ] {
+        assert!(!bus.is_enabled(id, &leer), "{id} ohne Bild aktiv");
+    }
+}
+
+#[test]
+fn menue_pfade() {
+    let bus = CommandBus::builtin();
+    let menu = |m: &str| bus.menu(m).iter().map(|c| c.id).collect::<Vec<_>>();
+    assert_eq!(menu(strings::MENU_FILE), [cmd::FILE_OPEN, cmd::FILE_QUIT]);
+    assert_eq!(
+        menu(strings::MENU_EDIT),
+        [cmd::EDIT_UNDO, cmd::EDIT_REDO, cmd::EDIT_RESET_ALL]
+    );
+    assert_eq!(
+        menu(strings::MENU_VIEW),
+        [cmd::VIEW_RESET, cmd::VIEW_COMPARE]
+    );
+    assert!(menu(strings::MENU_PLUGINS).is_empty());
+    assert_eq!(
+        menu(strings::MENU_HELP),
+        [cmd::HELP_SHORTCUTS, cmd::HELP_ABOUT]
+    );
+    // Menueeintraege zeigen ihren Titel (Spec „Layout“).
+    let titel = |id: &str| bus.get(id).unwrap().title;
+    assert_eq!(titel(cmd::FILE_OPEN), strings::MENU_FILE_OPEN);
+    assert_eq!(titel(cmd::FILE_QUIT), strings::MENU_FILE_QUIT);
+    assert_eq!(titel(cmd::EDIT_UNDO), strings::MENU_EDIT_UNDO);
+    assert_eq!(titel(cmd::EDIT_REDO), strings::MENU_EDIT_REDO);
+    assert_eq!(titel(cmd::EDIT_RESET_ALL), strings::MENU_EDIT_RESET_ALL);
+    assert_eq!(titel(cmd::VIEW_RESET), strings::MENU_VIEW_RESET);
+    assert_eq!(titel(cmd::VIEW_COMPARE), strings::MENU_VIEW_COMPARE);
+    assert_eq!(titel(cmd::HELP_SHORTCUTS), strings::MENU_HELP_SHORTCUTS);
+    assert_eq!(titel(cmd::HELP_ABOUT), strings::MENU_HELP_ABOUT);
+    // Kein anderer eingebauter Befehl steht in einem Menue.
+    let im_menue = bus
+        .commands()
+        .iter()
+        .filter(|c| c.menu_path.is_some())
+        .count();
+    assert_eq!(im_menue, 9);
+}
+
+#[test]
+fn kuerzel_im_menue() {
+    let bus = CommandBus::builtin();
+    assert_eq!(
+        bus.shortcut_label(cmd::EDIT_UNDO).as_deref(),
+        Some("Strg+Z")
+    );
+    assert_eq!(
+        bus.shortcut_label(cmd::EDIT_REDO).as_deref(),
+        Some("Strg+Umschalt+Z oder Strg+Y")
+    );
+    assert_eq!(
+        bus.shortcut_label(cmd::FILE_OPEN).as_deref(),
+        Some("Strg+O")
+    );
+    assert_eq!(bus.shortcut_label(cmd::FILE_QUIT), None);
+    assert_eq!(bus.shortcut_label(cmd::HELP_ABOUT), None);
+}

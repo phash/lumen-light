@@ -1,0 +1,405 @@
+//! Befehlsbus (Spec „Plugin-Nahtstellen“, Plugin-Spec „Befehle und Menüs“).
+//!
+//! Jede Aktion aus Werkzeugleiste, Menue, Tasten und Bannern laeuft als
+//! Befehls-ID ueber `CommandBus::dispatch`; die App matcht auf die
+//! zurueckgegebene ID. Die eingebauten IDs stehen in
+//! `lumen_core::editor::keys::cmd` (Builder-Ruling 6).
+//!
+//! Freischaltung (`is_enabled`), in dieser Reihenfolge:
+//! 1. Kontext `Editor` braucht die Editor-Ansicht (`CommandEnv::editor`).
+//! 2. `needs_editable` (nur eingebaute Befehle, Ruling 14) braucht ein
+//!    bearbeitbares Bild; bei HE ist `selection = 1`, aber `editable = false`.
+//! 3. `enabled_when` ueber den Ausdrucks-Auswerter aus
+//!    `lumen-plugin-manifest` mit `editor`, `library`, `selection`.
+
+use std::collections::BTreeMap;
+
+use lumen_core::editor::keys::cmd;
+use lumen_plugin_manifest::ParamDecl;
+use lumen_plugin_manifest::expr::{EvalEnv, Expr, ExprContext, eval, parse_expr, typecheck};
+
+use crate::keymap::Keymap;
+use crate::strings;
+
+/// Wo ein Befehl gilt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandContext {
+    /// Datei, Hilfe, Beenden: auch ohne Bild.
+    Global,
+    /// Braucht die Editor-Ansicht.
+    Editor,
+}
+
+/// Herkunft eines Befehls.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommandSource {
+    Builtin,
+    /// Plugin-ID; die Befehls-ID muss mit `<plugin-id>.` beginnen.
+    Plugin(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct Command {
+    pub id: &'static str,
+    /// Titel, auch der Text des Menueeintrags.
+    pub title: &'static str,
+    /// Menue der Menueleiste (`strings::MENU_*`), `None` = in keinem Menue.
+    pub menu_path: Option<&'static str>,
+    pub context: CommandContext,
+    pub enabled_when: Option<Expr>,
+    /// Nur eingebaut (Ruling 14), fuer Plugin-Ausdruecke unsichtbar.
+    pub needs_editable: bool,
+    pub source: CommandSource,
+}
+
+/// Zustand, gegen den Befehle freigeschaltet werden. N3: `editor = true`,
+/// `library = false`, `selection` = 1 solange ein Bild offen ist (auch HE).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommandEnv {
+    pub editor: bool,
+    pub library: bool,
+    pub selection: u32,
+    /// Nur fuer `needs_editable`, nicht Teil von `EvalEnv`.
+    pub editable: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct CommandBus {
+    commands: Vec<Command>,
+    keymap: Keymap,
+}
+
+/// Zeile der eingebauten Befehlstabelle: (id, Titel, Menue, Kontext,
+/// braucht Bild, braucht bearbeitbares Bild).
+type Zeile = (
+    &'static str,
+    &'static str,
+    Option<&'static str>,
+    CommandContext,
+    bool,
+    bool,
+);
+
+/// Bedingung „Bild offen“ der eingebauten Befehle.
+const MIT_BILD: &str = "selection > 0";
+
+impl CommandBus {
+    /// Leerer Bus mit der eingebauten Tastenbelegung.
+    pub fn new() -> Self {
+        CommandBus {
+            commands: Vec::new(),
+            keymap: Keymap::builtin(),
+        }
+    }
+
+    /// Alle eingebauten Befehle. Die Reihenfolge ist die der Menues.
+    pub fn builtin() -> Self {
+        use CommandContext::{Editor, Global};
+        // (id, Titel, Menue, Kontext, braucht Bild, braucht bearbeitbares Bild)
+        let tabelle: [Zeile; 24] = [
+            (
+                cmd::FILE_OPEN,
+                strings::MENU_FILE_OPEN,
+                Some(strings::MENU_FILE),
+                Global,
+                false,
+                false,
+            ),
+            (
+                cmd::FILE_QUIT,
+                strings::MENU_FILE_QUIT,
+                Some(strings::MENU_FILE),
+                Global,
+                false,
+                false,
+            ),
+            (
+                cmd::EDIT_UNDO,
+                strings::MENU_EDIT_UNDO,
+                Some(strings::MENU_EDIT),
+                Editor,
+                true,
+                true,
+            ),
+            (
+                cmd::EDIT_REDO,
+                strings::MENU_EDIT_REDO,
+                Some(strings::MENU_EDIT),
+                Editor,
+                true,
+                true,
+            ),
+            (
+                cmd::EDIT_RESET_ALL,
+                strings::MENU_EDIT_RESET_ALL,
+                Some(strings::MENU_EDIT),
+                Editor,
+                true,
+                true,
+            ),
+            (
+                cmd::VIEW_RESET,
+                strings::MENU_VIEW_RESET,
+                Some(strings::MENU_VIEW),
+                Editor,
+                true,
+                false,
+            ),
+            (
+                cmd::VIEW_COMPARE,
+                strings::MENU_VIEW_COMPARE,
+                Some(strings::MENU_VIEW),
+                Editor,
+                true,
+                true,
+            ),
+            (
+                cmd::HELP_SHORTCUTS,
+                strings::MENU_HELP_SHORTCUTS,
+                Some(strings::MENU_HELP),
+                Global,
+                false,
+                false,
+            ),
+            (
+                cmd::HELP_ABOUT,
+                strings::MENU_HELP_ABOUT,
+                Some(strings::MENU_HELP),
+                Global,
+                false,
+                false,
+            ),
+            (cmd::ESCAPE, strings::CMD_ESCAPE, None, Global, false, false),
+            (
+                cmd::VIEW_BYPASS_ON,
+                strings::CMD_BYPASS_ON,
+                None,
+                Editor,
+                true,
+                true,
+            ),
+            // Loslassen ist nie gesperrt (Spec-Tabelle), sonst haengt der Bypass.
+            (
+                cmd::VIEW_BYPASS_OFF,
+                strings::CMD_BYPASS_OFF,
+                None,
+                Global,
+                false,
+                false,
+            ),
+            (
+                cmd::VIEW_ZOOM_IN,
+                strings::CMD_ZOOM_IN,
+                None,
+                Editor,
+                true,
+                false,
+            ),
+            (
+                cmd::VIEW_ZOOM_OUT,
+                strings::CMD_ZOOM_OUT,
+                None,
+                Editor,
+                true,
+                false,
+            ),
+            (
+                cmd::NAV_PREV,
+                strings::CMD_NAV_PREV,
+                None,
+                Editor,
+                true,
+                false,
+            ),
+            (
+                cmd::NAV_NEXT,
+                strings::CMD_NAV_NEXT,
+                None,
+                Editor,
+                true,
+                false,
+            ),
+            (
+                cmd::VIEW_PAN_LEFT,
+                strings::CMD_PAN_LEFT,
+                None,
+                Editor,
+                true,
+                false,
+            ),
+            (
+                cmd::VIEW_PAN_RIGHT,
+                strings::CMD_PAN_RIGHT,
+                None,
+                Editor,
+                true,
+                false,
+            ),
+            (
+                cmd::VIEW_PAN_UP,
+                strings::CMD_PAN_UP,
+                None,
+                Editor,
+                true,
+                false,
+            ),
+            (
+                cmd::VIEW_PAN_DOWN,
+                strings::CMD_PAN_DOWN,
+                None,
+                Editor,
+                true,
+                false,
+            ),
+            (
+                cmd::VIEW_WB_PICKER,
+                strings::CMD_WB_PICKER,
+                None,
+                Editor,
+                true,
+                true,
+            ),
+            (
+                cmd::EDIT_AUTO_TONE,
+                strings::CMD_AUTO_TONE,
+                None,
+                Editor,
+                true,
+                true,
+            ),
+            (
+                cmd::EDIT_AUTO_WB,
+                strings::CMD_AUTO_WB,
+                None,
+                Editor,
+                true,
+                true,
+            ),
+            (
+                cmd::EDIT_UPGRADE_PROCESS_VERSION,
+                strings::CMD_UPGRADE_PROCESS_VERSION,
+                None,
+                Editor,
+                true,
+                true,
+            ),
+        ];
+        let mit_bild = parse_expr(MIT_BILD).expect("eingebauter Ausdruck");
+        let mut bus = CommandBus::new();
+        for (id, title, menu_path, context, bild, bearbeitbar) in tabelle {
+            bus.register(Command {
+                id,
+                title,
+                menu_path,
+                context,
+                enabled_when: bild.then(|| mit_bild.clone()),
+                needs_editable: bearbeitbar,
+                source: CommandSource::Builtin,
+            })
+            .expect("eingebaute Befehle sind eindeutig");
+        }
+        bus
+    }
+
+    /// Registriert einen Befehl. Fehler bei doppelter ID, bei einer ID, die
+    /// nicht zur Quelle passt (`builtin.` nur eingebaut, Plugins nur mit
+    /// eigenem Praefix), und bei einem Ausdruck, der nicht typprueft.
+    pub fn register(&mut self, c: Command) -> Result<(), String> {
+        if self.get(c.id).is_some() {
+            return Err(format!("{}{}", strings::CMD_DUPLICATE_PREFIX, c.id));
+        }
+        let praefix_ok = match &c.source {
+            CommandSource::Builtin => c.id.starts_with("builtin."),
+            CommandSource::Plugin(p) => {
+                !c.id.starts_with("builtin.")
+                    && c.id
+                        .strip_prefix(p.as_str())
+                        .is_some_and(|rest| rest.len() > 1 && rest.starts_with('.'))
+            }
+        };
+        if !praefix_ok {
+            return Err(format!("{}{}", strings::CMD_FOREIGN_ID_PREFIX, c.id));
+        }
+        // Eingebaute Befehle haben keine Params; Plugin-Ausdruecke prueft der
+        // Manifest-Validator gegen die Params des Plugins.
+        if c.source == CommandSource::Builtin
+            && let Some(e) = &c.enabled_when
+        {
+            let keine: BTreeMap<String, ParamDecl> = BTreeMap::new();
+            typecheck(e, &keine, ExprContext::EnabledWhen)
+                .map_err(|err| format!("{}{} ({err})", strings::CMD_BAD_EXPR_PREFIX, c.id))?;
+        }
+        self.commands.push(c);
+        Ok(())
+    }
+
+    pub fn get(&self, id: &str) -> Option<&Command> {
+        self.commands.iter().find(|c| c.id == id)
+    }
+
+    /// Alle Befehle in Registrierungsreihenfolge.
+    pub fn commands(&self) -> &[Command] {
+        &self.commands
+    }
+
+    /// Eintraege eines Menues (`strings::MENU_*`) in Reihenfolge.
+    pub fn menu(&self, menu: &str) -> Vec<&Command> {
+        self.commands
+            .iter()
+            .filter(|c| c.menu_path == Some(menu))
+            .collect()
+    }
+
+    pub fn is_enabled(&self, id: &str, env: &CommandEnv) -> bool {
+        let Some(c) = self.get(id) else {
+            return false;
+        };
+        if c.context == CommandContext::Editor && !env.editor {
+            return false;
+        }
+        if c.source == CommandSource::Builtin && c.needs_editable && !env.editable {
+            return false;
+        }
+        match &c.enabled_when {
+            None => true,
+            Some(e) => eval(
+                e,
+                &EvalEnv {
+                    params: &|_| None,
+                    selection: env.selection,
+                    editor: env.editor,
+                    library: env.library,
+                },
+            ),
+        }
+    }
+
+    /// Loest einen Befehl aus: liefert seine ID, wenn er freigeschaltet ist,
+    /// sonst `None` (dann passiert nichts).
+    pub fn dispatch(&mut self, id: &str, env: &CommandEnv) -> Option<&'static str> {
+        if self.is_enabled(id, env) {
+            self.get(id).map(|c| c.id)
+        } else {
+            None
+        }
+    }
+
+    /// Kuerzel fuer den Menueeintrag („Strg+Z“), aus der Keymap.
+    pub fn shortcut_label(&self, id: &str) -> Option<String> {
+        self.keymap.label(id)
+    }
+
+    pub fn keymap(&self) -> &Keymap {
+        &self.keymap
+    }
+
+    pub fn keymap_mut(&mut self) -> &mut Keymap {
+        &mut self.keymap
+    }
+}
+
+impl Default for CommandBus {
+    fn default() -> Self {
+        Self::new()
+    }
+}

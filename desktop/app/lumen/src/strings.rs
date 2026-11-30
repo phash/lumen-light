@@ -70,30 +70,26 @@ ui_strings! {
     MENU_HELP_ABOUT = "Über Lumen";
 
     // ----- Befehlstitel (Befehlsbus, Hilfe-Dialog) -----
+    // Befehle mit Menueeintrag tragen dessen Text (MENU_*) als Titel.
     CMD_ESCAPE = "Schließen";
-    CMD_RESET_ALL = "Alles zurücksetzen";
     CMD_BYPASS_ON = "Original anzeigen";
     CMD_BYPASS_OFF = "Original ausblenden";
-    CMD_FILE_OPEN = "Öffnen …";
-    CMD_UNDO = "Rückgängig";
-    CMD_REDO = "Wiederherstellen";
-    CMD_HELP_SHORTCUTS = "Tastenkürzel anzeigen";
     CMD_ZOOM_IN = "Vergrößern";
     CMD_ZOOM_OUT = "Verkleinern";
-    CMD_VIEW_RESET = "Ansicht zurücksetzen";
     CMD_NAV_PREV = "Vorheriges Bild";
     CMD_NAV_NEXT = "Nächstes Bild";
     CMD_PAN_LEFT = "Nach links schwenken";
     CMD_PAN_RIGHT = "Nach rechts schwenken";
     CMD_PAN_UP = "Nach oben schwenken";
     CMD_PAN_DOWN = "Nach unten schwenken";
-    CMD_COMPARE = "Vorher/Nachher";
     CMD_WB_PICKER = "WB-Pipette";
     CMD_AUTO_TONE = "Auto-Ton";
     CMD_AUTO_WB = "Auto-WB";
     CMD_UPGRADE_PROCESS_VERSION = "Auf Version 2 aktualisieren";
-    CMD_QUIT = "Beenden";
-    CMD_ABOUT = "Über Lumen";
+    /// Fehler beim Registrieren (Log, kein Dialog), danach die Befehls-ID.
+    CMD_DUPLICATE_PREFIX = "Befehls-ID ist schon registriert: ";
+    CMD_FOREIGN_ID_PREFIX = "Befehls-ID passt nicht zur Herkunft: ";
+    CMD_BAD_EXPR_PREFIX = "Ungültige Bedingung enabled_when bei ";
 
     // ----- Werkzeugleiste -----
     TOOLBAR_BYPASS = "Original";
@@ -238,6 +234,8 @@ ui_strings! {
     DEVICE_LOST_GIVE_UP_PREFIX = "Lumen ist nach einem Grafikfehler schon einmal neu gestartet und startet nicht erneut. Ursache: ";
     /// stderr bei defekter settings.toml, danach die Ursache.
     SETTINGS_DEFECT_PREFIX = "Einstellungen sind beschädigt und werden beim nächsten Speichern ersetzt: ";
+    /// stderr, wenn settings.toml nicht geschrieben werden kann, danach die Ursache.
+    SETTINGS_WRITE_FAILED_PREFIX = "Einstellungen konnten nicht gespeichert werden: ";
 
     // ----- Dateidialog -----
     DIALOG_TITLE = "Bild öffnen";
