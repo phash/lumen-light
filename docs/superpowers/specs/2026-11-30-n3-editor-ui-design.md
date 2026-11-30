@@ -1537,9 +1537,10 @@ Geht an Manuel (blockiert N3 nicht): Drag & Drop unter Wayland (eigener
 Abschnitt unten); additives WIT-Feld `swatch` für die HSL-Farbpunkte; jede
 neue Lizenz außerhalb der Liste.
 
-## Offen für Manuel: Drag & Drop unter Wayland
+## Drag & Drop unter Wayland (entschieden)
 
-> **Platzhalter, Entscheidung steht aus.** winit 0.30.13 liefert unter Wayland
+> **Manuel 2026-11-30: (a).** Nativ Wayland ohne Drag & Drop; (c) beim nächsten winit-Sprung erneut prüfen.
+> Ursprüngliche Abwägung: winit 0.30.13 liefert unter Wayland
 > keine Drag-&-Drop-Ereignisse (nur X11, Windows, macOS). Optionen:
 >
 > - **(a)** Nativ Wayland **ohne** Drag & Drop. Öffnen nur per Dateidialog und
@@ -1555,7 +1556,7 @@ neue Lizenz außerhalb der Liste.
 >   unter Wayland kann, oder Drag & Drop über das XDG-Portal nachrüsten.
 >
 > **Empfehlung des Builders: (a)** für jetzt; (c) wird beim nächsten
-> winit-Sprung erneut geprüft. Bis Manuel entscheidet, baut N3 (a). Unter X11
+> winit-Sprung erneut geprüft. Unter X11
 > und Windows ist Drag & Drop Pflicht.
 
 ## Entscheidungen Manuel
