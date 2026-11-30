@@ -14,6 +14,7 @@ use crate::mask::{
 use crate::validate::{Validate, ValidationError, check_range};
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 pub enum PresetMask {
     Linear {

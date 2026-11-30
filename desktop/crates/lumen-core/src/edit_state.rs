@@ -31,6 +31,7 @@ pub const MAX_LENS_PROFILE_ID_CHARS: usize = 80;
 /// snake_case-Attribute von Pydantic (`straighten_angle` usw.) werden wie dort
 /// (`populate_by_name`) auch beim Lesen angenommen.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ImageEditState {
     pub adjustments: Adjustments,

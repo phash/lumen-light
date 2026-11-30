@@ -11,6 +11,11 @@ serde.workspace = true
 serde_json.workspace = true
 serde-saphyr.workspace = true
 thiserror.workspace = true
+# Nur fuer lumen-sidecar (JSON-Schema der Begleitdatei); App und lumen-gpu bauen ohne.
+schemars = { workspace = true, optional = true }
+
+[features]
+schema = ["dep:schemars"]
 
 [dev-dependencies]
 base64.workspace = true

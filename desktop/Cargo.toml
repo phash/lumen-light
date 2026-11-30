@@ -15,6 +15,7 @@ lumen-raw = { path = "crates/lumen-raw" }
 lumen-gpu = { path = "crates/lumen-gpu" }
 lumen-plugin-manifest = { path = "crates/lumen-plugin-manifest" }
 lumen-core = { path = "crates/lumen-core" }
+lumen-sidecar = { path = "crates/lumen-sidecar" }
 thiserror = "=2.0.21"
 libc = "=0.2.191"
 memmap2 = "=0.9.12"
@@ -42,6 +43,8 @@ ed25519-dalek = "=3.0.0"
 base64 = "=0.23.1"
 wit-parser = "=0.263.0"
 schemars = { version = "=1.2.3", features = ["semver1"] }
+# Nur unter Windows (app_dirs: SHGetKnownFolderPath, CoTaskMemFree).
+windows-sys = { version = "=0.61.2", features = ["Win32_UI_Shell", "Win32_System_Com", "Win32_Foundation"] }
 serde-saphyr = { version = "=2.1.1", default-features = false, features = ["serialize", "deserialize"] }
 
 # Abhaengigkeiten auch im Debug-Profil optimiert bauen (Decode-Tests sonst traege).

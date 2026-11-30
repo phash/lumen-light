@@ -1029,7 +1029,8 @@ dieser Reihenfolge. Zahlen über `serde_json` mit `float_roundtrip`.
 | `editState` | Objekt | **genau das heutige Edit-State-Format**: `ImageEditState` aus `lumen_core::edit_state` (= Pydantic `ImageEditState`, `GET /images/{id}/edit` ohne `revision`), camelCase, Masken als `PresetMask` (`type: linear/radial`, `mask`, `localAdj`) |
 
 - Ein JSON-Schema wird aus den serde-Typen per `schemars` erzeugt:
-  `desktop/schemas/lumen-sidecar.schema.json`, neu schreiben mit
+  `schemas/lumen-sidecar.schema.json` (Repo-Wurzel, neben
+  `lumen-plugin.schema.json`; Builder-Ruling 1 des N3-Plans), neu schreiben mit
   `LUMEN_BLESS=1 cargo test -p lumen-sidecar --test schema` (Muster wie
   `lumen-plugin-manifest`). Diese Spec und das Schema sind die offene
   Formatbeschreibung. `lumen-core` hat heute keine `schemars`-Abhängigkeit
