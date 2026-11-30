@@ -1863,6 +1863,7 @@ dependencies = [
  "libc",
  "lumen-core",
  "lumen-gpu",
+ "lumen-plugin-api",
  "lumen-plugin-manifest",
  "lumen-raw",
  "lumen-sidecar",
