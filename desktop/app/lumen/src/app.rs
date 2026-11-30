@@ -1037,6 +1037,12 @@ impl<R: Renderer> LumenApp<R> {
     fn on_fingerprint(&mut self, generation: u64, fp: Fingerprint) {
         if let Some(i) = self.hash_wait.iter().position(|(g, _)| *g == generation) {
             let (_, photo) = self.hash_wait.swap_remove(i);
+            // Dasselbe Bild ist wieder offen: dessen eigene Ladung liefert
+            // den Fingerabdruck und laeuft ueber `check_fingerprint` (Banner).
+            // Hier verbraucht, bliebe eine Frage ohne Banner offen.
+            if self.reopened(&photo) {
+                return;
+            }
             if let Some(e) = self.autosave.entry(&photo) {
                 let geaendert = e.unsaved();
                 e.on_fingerprint(fp, geaendert);
@@ -1055,6 +1061,10 @@ impl<R: Renderer> LumenApp<R> {
     fn on_finished(&mut self, generation: u64) {
         if let Some(i) = self.hash_wait.iter().position(|(g, _)| *g == generation) {
             let (_, photo) = self.hash_wait.swap_remove(i);
+            // Wie `on_fingerprint`: die neue Ladung entscheidet.
+            if self.reopened(&photo) {
+                return;
+            }
             if let Some(e) = self.autosave.entry(&photo) {
                 e.on_hash_missing();
             }
@@ -1070,6 +1080,12 @@ impl<R: Renderer> LumenApp<R> {
         {
             e.on_hash_missing();
         }
+    }
+
+    /// `photo` (aus `hash_wait`, also eine alte Ladung) ist wieder das
+    /// offene Bild.
+    fn reopened(&self, photo: &Path) -> bool {
+        self.session.as_ref().is_some_and(|s| s.path == photo)
     }
 
     /// Fingerabdruck des offenen Bildes gegen den der Begleitdatei (Spec

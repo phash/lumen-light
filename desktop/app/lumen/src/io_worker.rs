@@ -82,8 +82,15 @@ fn sichern(sidecar: &Path, store: &SidecarStore) -> io::Result<()> {
 /// Vor dem ersten Schreiben („anderes Bild“, „Trotzdem behalten“): die
 /// Datei daneben und eine eigene Ausweichdatei nach `.bak`. Danach findet
 /// `load` nichts mehr, das Schreiben ist also kein Konflikt.
+///
+/// Ist der Ordner des Fotos schreibgeschuetzt, scheitert das Umbenennen
+/// daneben; dann bleibt die Datei dort unberuehrt (das „alte behalten“ ist
+/// damit erfuellt) und `store.write` weicht in den Ausweichordner aus.
 fn alte_sichern(photo: &Path, store: &SidecarStore, data_dir: Option<&Path>) -> io::Result<()> {
-    sichern(&lumen_sidecar::beside_path(photo), store)?;
+    match sichern(&lumen_sidecar::beside_path(photo), store) {
+        Err(e) if lumen_sidecar::is_readonly_error(&e) => {}
+        r => r?,
+    }
     // `load` meldet eine Ausweichdatei nur, wenn sie diesem Foto gehoert.
     let ausweich = match lumen_sidecar::load(photo, data_dir) {
         Loaded::Ok { at, .. } | Loaded::Newer { at, .. } | Loaded::Corrupt { at, .. } => {

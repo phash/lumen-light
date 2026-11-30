@@ -584,3 +584,112 @@ fn schreibgeschuetzt_landet_im_ausweichordner() {
 fn schreibgeschuetzt_landet_im_ausweichordner() {
     eprintln!("SKIP schreibgeschuetzt_landet_im_ausweichordner (Windows)");
 }
+
+/// Review Task 15: dasselbe Bild erneut geoeffnet, bevor der Hash der ersten
+/// Ladung da ist; Begleitdatei mit fremdem Fingerabdruck und eigene
+/// Aenderung. Der Fingerabdruck der ersten Ladung darf die Frage nicht
+/// still verbrauchen: das Banner erscheint mit dem der zweiten.
+#[test]
+fn wiederoeffnen_fremder_fingerabdruck_fragt() {
+    let d = ordner("wiederoeffnen-fremd", &["A.jpg"]);
+    let a = d.join("A.jpg");
+    let size = std::fs::metadata(&a).unwrap().len();
+    let alt = begleitdatei(&a, size, Fingerprint([7; 32]), stand(0.2, |_| {}));
+    let mut t = app_mit(|deps| deps.open_tweak = Some(hash_500));
+    t.app().open(a.clone());
+    t.warte_offen(&a);
+    assert!(t.h.state().session().unwrap().fingerprint.is_none());
+    t.app().set_adjustment(AdjustmentKey::Exposure, 0.4);
+    t.step();
+    let g = t.h.state().generation();
+    t.app().open(a.clone());
+    t.warte_offen(&a);
+    assert_eq!(t.h.state().generation(), g + 1);
+    assert!(
+        t.h.state().session().unwrap().fingerprint.is_none(),
+        "Hash der zweiten Ladung zu frueh"
+    );
+    assert_eq!(t.exposure(), 0.4, "eigener Stand bleibt");
+    t.warte_fingerabdruck();
+    t.step();
+    assert_eq!(
+        t.banner_text(BannerKind::Sidecar).as_deref(),
+        Some(strings::SIDECAR_MAYBE_OTHER_FILE),
+        "Frage sichtbar"
+    );
+    // Bis zur Antwort nichts geschrieben; „Trotzdem behalten“ schreibt.
+    t.uhr.advance(5_000);
+    t.step();
+    assert_eq!(std::fs::read(beside_path(&a)).unwrap(), alt);
+    t.klick(ids::SIDECAR_KEEP_ANYWAY);
+    t.speichern(&a);
+    assert_eq!(std::fs::read(bak(&a)).unwrap(), alt);
+    assert_eq!(belichtung_in(&beside_path(&a)), 0.4);
+}
+
+/// Review Task 15: schreibgeschuetzter Ordner mit einer Begleitdatei
+/// „anderes Bild“. Die Sicherung nach `.bak` scheitert am Schreibschutz;
+/// geschrieben wird trotzdem, und zwar in den Ausweichordner. Die Datei
+/// daneben bleibt unberuehrt.
+#[cfg(unix)]
+#[test]
+fn schreibgeschuetzt_mit_anderem_bild_weicht_aus() {
+    if ist_root() {
+        eprintln!("SKIP schreibgeschuetzt_mit_anderem_bild_weicht_aus (root)");
+        return;
+    }
+    let d = ordner("schreibgeschuetzt-anderes", &["A.jpg"]);
+    let daten = TempDir::new("autosave-schreibgeschuetzt-anderes-daten");
+    let a = d.join("A.jpg");
+    let size = std::fs::metadata(&a).unwrap().len();
+    // Alt genug, damit die neue Ausweichdatei beim Lesen gewinnt.
+    let file = SidecarFile {
+        writer: "Lumen Test".into(),
+        saved_at: "2020-01-01T00:00:00.000Z".into(),
+        image: ImageRef::for_photo(&a, size + 1, fingerabdruck(&a), None),
+        edit_state: stand(0.2, |_| {}),
+    };
+    let alt = to_bytes(&file);
+    std::fs::write(beside_path(&a), &alt).unwrap();
+    chmod(d.path(), 0o555);
+    let dd = daten.path().to_path_buf();
+    let mut t = app_mit(move |deps| deps.data_dir = Some(dd));
+    t.app().open(a.clone());
+    t.warte_offen(&a);
+    let banner = t.banner_text(BannerKind::Sidecar);
+    t.warte_fingerabdruck();
+    t.app().set_adjustment(AdjustmentKey::Exposure, 0.5);
+    t.step();
+    // Ohne Panik warten: der Ordner muss vor jedem Assert wieder frei sein.
+    t.uhr.advance(1_300);
+    let bis = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < bis
+        && t.h
+            .state()
+            .autosave()
+            .get(&a)
+            .is_some_and(|e| e.has_pending_work())
+    {
+        t.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let status = t.h.state().autosave().status();
+    let daneben = std::fs::read(beside_path(&a)).unwrap();
+    let bak_da = bak(&a).exists();
+    let ausweich: Vec<_> = std::fs::read_dir(daten.join("sidecars"))
+        .map(|r| r.map(|e| e.unwrap().path()).collect())
+        .unwrap_or_default();
+    chmod(d.path(), 0o755);
+    assert_eq!(banner.as_deref(), Some(strings::SIDECAR_OTHER_IMAGE));
+    assert_eq!(status, lumen::autosave::SaveStatus::Idle, "gespeichert");
+    assert_eq!(daneben, alt, "Datei daneben unberuehrt");
+    assert!(!bak_da, "keine Sicherung moeglich");
+    assert_eq!(ausweich.len(), 1, "eine Datei im Ausweichordner");
+    assert_eq!(belichtung_in(&ausweich[0]), 0.5);
+}
+
+#[cfg(not(unix))]
+#[test]
+fn schreibgeschuetzt_mit_anderem_bild_weicht_aus() {
+    eprintln!("SKIP schreibgeschuetzt_mit_anderem_bild_weicht_aus (Windows)");
+}
