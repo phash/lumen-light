@@ -159,7 +159,12 @@ pub trait Renderer: 'static {
     /// Tauscht Vorschau bzw. Proxy samt Zielen ein; ein Proxy leert die
     /// Messfenster (`GpuTimer::invalidate`).
     fn install(&mut self, p: Self::Prepared);
-    /// Vergisst Vorschau, Proxy und Ziele (Bildwechsel, Fehler).
+    /// Vergisst Vorschau, Proxy und Ziele (Bildwechsel, Fehler). Ein offenes
+    /// Histogramm, sein Nachlauf und ein offener Readback (auch ein
+    /// Anfragefehler) gehoeren zum alten Bild und werden verworfen:
+    /// `take_*` liefert sie nie, der Aufrufer vergisst seine offene Anfrage
+    /// selbst. Jeder Bildwechsel geht ueber `clear`; `install` eines Proxys
+    /// allein (Neuaufbau desselben Bildes) verwirft nichts.
     fn clear(&mut self);
     /// Rendert in `t`. `Drag` ohne eigene Textur rendert `Full` und misst im
     /// Drag-Fenster; `Before` rendert immer mit Bypass.
@@ -280,6 +285,10 @@ pub struct WgpuRenderer {
     histogramm_nachlauf: Option<Target>,
     /// Fehler beim Anfragen eines Readbacks, abzuholen per `take_readback`.
     readback_fehler: Option<RenderError>,
+    /// Der offene Readback gehoert zu einem Bild vor `clear` (verwerfen).
+    readback_verwerfen: bool,
+    /// Dasselbe fuer das offene Histogramm.
+    histogramm_verwerfen: bool,
     /// Unbehandelte wgpu-Fehler (`device::install_error_hook`).
     unbehandelt: Arc<Mutex<Option<String>>>,
 }
@@ -316,6 +325,8 @@ impl WgpuRenderer {
             preview: None,
             histogramm_nachlauf: None,
             readback_fehler: None,
+            readback_verwerfen: false,
+            histogramm_verwerfen: false,
             unbehandelt,
         }
     }
@@ -332,6 +343,14 @@ impl WgpuRenderer {
             wgpu::FilterMode::Linear,
             self.ids[id],
         );
+    }
+
+    /// Holt einen fertigen, verworfenen Readback ab und gibt den Pass frei.
+    fn alten_readback_abraeumen(&mut self) {
+        if self.readback_verwerfen {
+            let _ = self.readback.try_take();
+            self.readback_verwerfen = self.readback.is_pending();
+        }
     }
 
     fn timer_leeren(&mut self) {
@@ -487,6 +506,9 @@ impl Renderer for WgpuRenderer {
         self.proxy = None;
         self.preview = None;
         self.histogramm_nachlauf = None;
+        self.histogramm_verwerfen = self.histogram.is_pending();
+        self.readback_fehler = None;
+        self.readback_verwerfen = self.readback.is_pending();
         self.timer_leeren();
     }
 
@@ -549,15 +571,21 @@ impl Renderer for WgpuRenderer {
 
     fn take_histogram(&mut self) -> Option<HistogramBins> {
         let h = self.histogram.try_take();
-        if !self.histogram.is_pending()
-            && let Some(t) = self.histogramm_nachlauf.take()
-        {
-            self.request_histogram(t);
+        let veraltet = self.histogramm_verwerfen;
+        if !self.histogram.is_pending() {
+            self.histogramm_verwerfen = false;
+            if let Some(t) = self.histogramm_nachlauf.take() {
+                self.request_histogram(t);
+            }
+        }
+        if veraltet {
+            return None;
         }
         h.map(|h| h.to_bins(HISTOGRAM_BIN_COUNT))
     }
 
     fn request_readback(&mut self, t: Target, r: ReadbackRequest) -> bool {
+        self.alten_readback_abraeumen();
         if self.readback_fehler.is_some() || self.readback.is_pending() {
             return false;
         }
@@ -581,6 +609,10 @@ impl Renderer for WgpuRenderer {
     fn take_readback(&mut self) -> Option<Result<ReadbackData, RenderError>> {
         if let Some(e) = self.readback_fehler.take() {
             return Some(Err(e));
+        }
+        self.alten_readback_abraeumen();
+        if self.readback_verwerfen {
+            return None;
         }
         self.readback
             .try_take()

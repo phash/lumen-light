@@ -316,13 +316,99 @@ fn vorher_ist_bypass() {
     };
     let mut r = renderer();
     installiere_proxy(&mut r, img.clone(), 512);
-    let p = DevelopParams::from_adjustments(&set("combo-pv2")).with_bypass(true);
+    // Ohne Bypass uebergeben: `Before` muss ihn selbst setzen.
+    let p = DevelopParams::from_adjustments(&set("combo-pv2"));
+    assert!(!p.bypass);
+    r.render(Target::Full, &p).expect("Voll");
     r.render(Target::Before, &p).expect("Vorher");
-    let out = lies(&mut r, Target::Before);
+    let out_before = lies(&mut r, Target::Before);
+    let mit_bypass = referenz(&img, &p.clone().with_bypass(true));
+    let ohne_bypass = referenz(&img, &p);
+    assert!(mit_bypass != ohne_bypass, "combo-pv2 aendert das Bild");
+    assert!(out_before.rgba == mit_bypass, "Vorher weicht vom Bypass ab");
+    let out_full = lies(&mut r, Target::Full);
     assert!(
-        out.rgba == referenz(&img, &p),
-        "Vorher weicht vom Bypass ab"
+        out_full.rgba == ohne_bypass,
+        "Vorher ueberschreibt out_full nicht"
     );
+    kein_fehler(&r);
+}
+
+#[test]
+fn clear_verwirft_offenen_readback() {
+    let _sperre = exklusiv();
+    let mut r = renderer();
+    let p = DevelopParams::from_adjustments(&Adjustments::new_image());
+    let warte_gpu = |r: &mut WgpuRenderer| {
+        let _ = gpu().device.poll(wgpu::PollType::wait_indefinitely());
+        r.poll();
+    };
+
+    // Altes Bild: Readback offen, dann Bildwechsel.
+    installiere_proxy(&mut r, verlauf(64, 32), 64);
+    r.render(Target::Full, &p).unwrap();
+    assert!(r.request_readback(Target::Full, ReadbackRequest::Whole));
+    r.clear();
+    installiere_proxy(&mut r, verlauf(40, 20), 40);
+    r.render(Target::Full, &p).unwrap();
+    for _ in 0..5 {
+        warte_gpu(&mut r);
+        assert!(
+            r.take_readback().is_none(),
+            "Readback des alten Bildes wird verworfen"
+        );
+    }
+    let neu = lies(&mut r, Target::Full);
+    assert_eq!([neu.width, neu.height], [40, 20]);
+
+    // Eine neue Anfrage wird angenommen, ohne das alte Ergebnis abzuholen.
+    assert!(r.request_readback(Target::Full, ReadbackRequest::Whole));
+    r.clear();
+    installiere_proxy(&mut r, verlauf(24, 12), 24);
+    r.render(Target::Full, &p).unwrap();
+    warte_gpu(&mut r);
+    let neu = lies(&mut r, Target::Full);
+    assert_eq!([neu.width, neu.height], [24, 12]);
+
+    // Ein Anfragefehler vor dem Bildwechsel kommt danach nicht mehr.
+    r.clear();
+    assert!(
+        r.request_readback(Target::Full, ReadbackRequest::Whole),
+        "ohne Proxy: Fehler beim Abholen"
+    );
+    r.clear();
+    installiere_proxy(&mut r, verlauf(24, 12), 24);
+    assert!(r.take_readback().is_none(), "Anfragefehler verworfen");
+    assert!(r.request_readback(Target::Full, ReadbackRequest::Whole));
+    let _ = warte(&mut r, |r| r.take_readback()).expect("Readback");
+    kein_fehler(&r);
+}
+
+#[test]
+fn clear_verwirft_offenes_histogramm() {
+    let _sperre = exklusiv();
+    let mut r = renderer();
+    let p = DevelopParams::from_adjustments(&Adjustments::new_image());
+    installiere_proxy(&mut r, verlauf(320, 200), 320);
+    r.render(Target::Full, &p).unwrap();
+    r.request_histogram(Target::Full);
+    r.request_histogram(Target::Full);
+    r.clear();
+    let img = verlauf(200, 320);
+    installiere_proxy(&mut r, img.clone(), 320);
+    r.render(Target::Full, &p).unwrap();
+    for _ in 0..5 {
+        let _ = gpu().device.poll(wgpu::PollType::wait_indefinitely());
+        r.poll();
+        assert_eq!(
+            r.take_histogram(),
+            None,
+            "Histogramm und Nachlauf des alten Bildes verworfen"
+        );
+    }
+    r.request_histogram(Target::Full);
+    let h = warte(&mut r, |r| r.take_histogram());
+    assert_eq!(h, compute_histogram(&referenz(&img, &p), 64).unwrap());
     kein_fehler(&r);
 }
 

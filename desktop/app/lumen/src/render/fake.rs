@@ -215,6 +215,9 @@ impl Renderer for FakeRenderer {
     fn clear(&mut self) {
         self.proxy = None;
         self.preview = None;
+        // Offene Anfragen gehoeren zum alten Bild (wie `WgpuRenderer`).
+        self.readback_offen = false;
+        self.histogramm_offen = false;
     }
 
     fn render(&mut self, t: Target, p: &DevelopParams) -> Result<(), RenderError> {
@@ -371,5 +374,26 @@ mod tests {
 
         h.set_lost("weg".into());
         assert_eq!(r.lost(), Some("weg".into()));
+    }
+
+    #[test]
+    fn attrappe_clear_verwirft_offenes() {
+        let ctx = egui::Context::default();
+        let (mut r, h) = FakeRenderer::new(&ctx);
+        assert!(r.request_readback(Target::Full, ReadbackRequest::Whole));
+        r.request_histogram(Target::Full);
+        r.clear();
+        h.script_histogram(HistogramBins {
+            r: vec![1],
+            g: vec![1],
+            b: vec![1],
+            max: 1,
+        });
+        assert_eq!(r.take_histogram(), None, "Histogramm des alten Bildes weg");
+        assert_eq!(r.take_readback(), None, "Readback des alten Bildes weg");
+        assert!(
+            r.request_readback(Target::Full, ReadbackRequest::Texel([0, 0])),
+            "neue Anfrage frei"
+        );
     }
 }
