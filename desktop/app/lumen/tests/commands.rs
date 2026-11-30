@@ -3,6 +3,7 @@
 mod common;
 
 use egui_kittest::kittest::{NodeT, Queryable, by};
+use lumen::builtin_panels::panel_cmd;
 use lumen::commands::{Command, CommandBus, CommandContext, CommandEnv, CommandSource};
 use lumen::session::banner_cmd;
 use lumen::strings;
@@ -62,7 +63,12 @@ fn plugin_befehl(id: &'static str) -> Command {
 fn alle_builtins_registriert() {
     let bus = CommandBus::builtin();
     let ids: Vec<&str> = bus.commands().iter().map(|c| c.id).collect();
-    let alle: Vec<&str> = ALLE.iter().chain(banner_cmd::ALL.iter()).copied().collect();
+    let alle: Vec<&str> = ALLE
+        .iter()
+        .chain(banner_cmd::ALL.iter())
+        .chain(panel_cmd::ALL.iter())
+        .copied()
+        .collect();
     for id in alle.iter().copied() {
         assert_eq!(
             ids.iter().filter(|i| **i == id).count(),

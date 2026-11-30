@@ -100,8 +100,11 @@ fn one_frame(ui: &mut Ui, b: &Banner, out: &mut BannerOutput) {
         .corner_radius(4)
         .inner_margin(Margin::symmetric(12, 6))
         .show(ui, |ui| {
-            ui.set_max_width(MAX_WIDTH);
-            ui.horizontal(|ui| {
+            // Nie breiter als der Viewport (Mindestfenster mit Seitenleiste:
+            // 640 px); passen die Knoepfe nicht neben den Text, brechen sie
+            // in die naechste Zeile um.
+            ui.set_max_width(MAX_WIDTH.min(ui.available_width()));
+            ui.horizontal_wrapped(|ui| {
                 if b.kind == BannerKind::Decoding {
                     ui.add(Spinner::new().size(14.0).color(theme::AMBER));
                 }

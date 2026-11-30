@@ -124,6 +124,11 @@ ui_strings! {
     NOT_EDITABLE = "Dieses Bild kann nicht bearbeitet werden.";
     HISTOGRAM_LABEL = "RGB-Histogramm";
 
+    // ----- Stufen-Abzeichen (Plugin-Spec „Abzeichen“) -----
+    BADGE_SANDBOX = "Sandbox";
+    BADGE_NATIVE = "Nativ";
+    BADGE_DEVELOPER = "Entwickler";
+
     // ----- Farben (HSL) -----
     HSL_AXIS_HUE = "Farbton";
     HSL_AXIS_SATURATION = "Sättigung";

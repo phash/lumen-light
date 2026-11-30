@@ -165,7 +165,8 @@ fn app_mit(f: impl FnOnce(&mut AppDeps<FakeRenderer>)) -> T {
     let u = uhr.clone();
     let mut fake = None;
     let h = Harness::builder()
-        .with_size(vec2(1100.0, 760.0))
+        // Viewport 1100 px breit neben der Seitenleiste (320 px).
+        .with_size(vec2(1420.0, 760.0))
         .build_eframe(|cc| {
             let (r, handle) = FakeRenderer::new(&cc.egui_ctx);
             fake = Some(handle);

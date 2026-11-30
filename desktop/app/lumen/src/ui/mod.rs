@@ -4,10 +4,15 @@
 //! ihm (`MenuModel`).
 
 pub mod a11y;
+pub mod badge;
 pub mod banners;
 pub mod compare;
+pub mod histogram;
 pub mod ids;
 pub mod menubar;
+pub mod panels;
+pub mod sidebar;
+pub mod slider;
 pub mod toolbar;
 pub mod viewport;
 

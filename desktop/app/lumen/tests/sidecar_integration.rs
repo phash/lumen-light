@@ -36,7 +36,7 @@ fn app_mit(f: impl FnOnce(&mut AppDeps<FakeRenderer>)) -> T {
     let uhr = Arc::new(FakeClock::new(1_000));
     let u = uhr.clone();
     let h = Harness::builder()
-        .with_size(egui::vec2(900.0, 600.0))
+        .with_size(egui::vec2(960.0, 600.0))
         .build_eframe(|cc| {
             let (r, _handle) = FakeRenderer::new(&cc.egui_ctx);
             let mut deps = AppDeps::test(r, u);

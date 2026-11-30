@@ -32,8 +32,8 @@ lumen-gpu.workspace = true
 rfd.workspace = true
 # Fehlerbereiche der Uploads synchron abholen.
 pollster.workspace = true
-# Ruling Task 11: lumen-plugin-api (Task 17) kommt mit seinem ersten Nutzer
-# dazu; cargo 1.100 warnt sonst `unused dependency` in jedem Build.
+# Seitenleiste aus `PanelDesc` (Task 17).
+lumen-plugin-api.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true

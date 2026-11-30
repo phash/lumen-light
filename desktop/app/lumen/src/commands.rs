@@ -18,6 +18,7 @@ use lumen_core::editor::keys::cmd;
 use lumen_plugin_manifest::ParamDecl;
 use lumen_plugin_manifest::expr::{EvalEnv, Expr, ExprContext, eval, parse_expr, typecheck};
 
+use crate::builtin_panels::panel_cmd;
 use crate::keymap::Keymap;
 use crate::session::banner_cmd;
 use crate::strings;
@@ -97,7 +98,7 @@ impl CommandBus {
     pub fn builtin() -> Self {
         use CommandContext::{Editor, Global};
         // (id, Titel, Menue, Kontext, braucht Bild, braucht bearbeitbares Bild)
-        let tabelle: [Zeile; 28] = [
+        let tabelle: [Zeile; 29] = [
             (
                 cmd::FILE_OPEN,
                 strings::MENU_FILE_OPEN,
@@ -279,6 +280,15 @@ impl CommandBus {
             (
                 cmd::EDIT_UPGRADE_PROCESS_VERSION,
                 strings::CMD_UPGRADE_PROCESS_VERSION,
+                None,
+                Editor,
+                true,
+                true,
+            ),
+            // Knoepfe der Seitenleiste ohne Tastenkuerzel (Task 17).
+            (
+                panel_cmd::RESET_HSL,
+                strings::HSL_RESET,
                 None,
                 Editor,
                 true,

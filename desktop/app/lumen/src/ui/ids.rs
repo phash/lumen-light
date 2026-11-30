@@ -125,3 +125,72 @@ pub fn hsl_slider(axis: HslAxisKind, channel: HslChannel) -> String {
 pub fn tone_curve_point(index: usize) -> String {
     format!("tone-curve-point-{index}")
 }
+
+/// Test-IDs eines Reglers aus seiner Param-ID: Regler (`slider-<key>` bzw.
+/// `hsl-slider-<achse>-<kanal>`), Wertanzeige, Griff, HSL-Zeile. Plugin-
+/// Params haben keine.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ParamIds {
+    pub slider: Option<String>,
+    pub value: Option<String>,
+    pub thumb: Option<String>,
+    pub row: Option<String>,
+}
+
+pub fn param_ids(param: &str) -> ParamIds {
+    if let Some(k) = AdjustmentKey::from_wire(param) {
+        return ParamIds {
+            slider: Some(slider(k)),
+            value: Some(slider_value(k)),
+            thumb: Some(slider_thumb(k)),
+            row: None,
+        };
+    }
+    if let Some((a, c)) = crate::builtin_panels::parse_hsl_param(param) {
+        return ParamIds {
+            slider: Some(hsl_slider(a, c)),
+            row: Some(hsl_row(a, c)),
+            ..Default::default()
+        };
+    }
+    ParamIds::default()
+}
+
+/// Knopf eines eingebauten Befehls in der Seitenleiste.
+pub fn command_test_id(command: &str) -> Option<&'static str> {
+    use crate::builtin_panels::panel_cmd;
+    use lumen_core::editor::keys::cmd;
+    match command {
+        cmd::EDIT_UPGRADE_PROCESS_VERSION => Some(PROCESS_VERSION_UPGRADE),
+        cmd::EDIT_RESET_ALL => Some(EDITOR_RESET_ALL),
+        panel_cmd::RESET_HSL => Some(HSL_RESET),
+        _ => None,
+    }
+}
+
+/// Hinweistext eines eingebauten Panels (Licht: PV1-Hinweis).
+pub fn label_test_id(panel_id: &str) -> Option<&'static str> {
+    (panel_id == crate::builtin_panels::panel_id::LIGHT).then_some(PROCESS_VERSION_NOTICE)
+}
+
+/// Kopfzeile einer eingebauten Sektion (`EditorSidebar.tsx:227`, `:323`, `:336`).
+pub fn section_toggle(panel_id: &str) -> Option<&'static str> {
+    use crate::builtin_panels::panel_id as p;
+    match panel_id {
+        p::LIGHT => Some(SECTION_LIGHT_TOGGLE),
+        p::COLOR => Some(SECTION_COLOR_TOGGLE),
+        p::HSL => Some(SECTION_HSL_TOGGLE),
+        p::CURVE => Some(SECTION_CURVE_TOGGLE),
+        _ => None,
+    }
+}
+
+/// Inhalt einer eingebauten Sektion (`hsl-panel`, `tone-curve-panel`).
+pub fn panel_container(panel_id: &str) -> Option<&'static str> {
+    use crate::builtin_panels::panel_id as p;
+    match panel_id {
+        p::HSL => Some(HSL_PANEL),
+        p::CURVE => Some(TONE_CURVE_PANEL),
+        _ => None,
+    }
+}

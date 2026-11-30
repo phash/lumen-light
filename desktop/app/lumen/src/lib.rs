@@ -7,10 +7,13 @@
 //! Viewport mit Zoom/Schwenk, Vergleich, Pipette und Auto-Ton/WB
 //! (`ui::viewport`, `ui::compare`), Werkzeugleiste, Banner, Menueleiste
 //! und Oeffnen per Dialog und Ablegen (`ui::toolbar`, `ui::banners`,
-//! `ui::menubar`, `open_ui`).
+//! `ui::menubar`, `open_ui`), Seitenleiste aus `PanelDesc` mit
+//! `LumenSlider`, HSL und Histogramm (`builtin_panels`, `ui::sidebar`,
+//! `ui::panels`, `ui::slider`, `ui::histogram`).
 
 pub mod app;
 pub mod autosave;
+pub mod builtin_panels;
 pub mod cli;
 pub mod clock;
 pub mod commands;

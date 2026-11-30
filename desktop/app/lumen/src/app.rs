@@ -11,19 +11,23 @@
 //! Auftraege fuer `lumen-io` erzeugt. Fokusverlust schreibt sofort,
 //! Fokus-Rueckkehr liest die Begleitdatei neu (Konflikt).
 
+use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::time::SystemTime;
 
-use lumen_core::adjustments::AdjustmentKey;
+use lumen_core::adjustments::{
+    AdjustmentKey, HslAxisKind, HslChannel, ProcessVersion, format_adjustment_value,
+};
 use lumen_core::auto_adjust::{
     ANALYSIS_SIZE, analyze_pixels, area_average_rgba, compute_auto_tone, compute_auto_wb,
     wb_from_pixel,
 };
 use lumen_core::edit_state::ImageEditState;
 use lumen_core::editor::keys::cmd;
+use lumen_core::editor::slider_keys::SliderSpec;
 use lumen_core::editor::view::{PAN_STEP_PX, View, uv_to_texel};
 use lumen_core::editor::{AdjustmentsInput, EditorState};
 use lumen_core::histogram::HistogramBins;
@@ -35,6 +39,10 @@ use lumen_sidecar::{Fingerprint, Loaded, SidecarFile, rfc3339_utc_millis};
 use crate::autosave::{
     AutosaveQueue, Block, FingerprintOutcome, LoadInfo, SaveStatus, WRITER, WriteOrder,
     WriteOutcome,
+};
+use crate::builtin_panels::{
+    PanelCache, ParamValues, axis_value, hsl_axis_label, hsl_channel_label, panel_cmd, panel_id,
+    param, parse_hsl_param,
 };
 use crate::clock::{Clock, FakeClock, Millis};
 use crate::commands::{CommandBus, CommandEnv};
@@ -49,8 +57,9 @@ use crate::session::{
     pending_banner, proxy_rebuild_needed, raw_error_text,
 };
 use crate::settings::{Settings, SettingsWriter};
+use crate::ui::panels::{Choice, CurveHost, Gesture, PanelHost, ParamView};
 use crate::ui::viewport::{self, ViewUi, ViewportInput};
-use crate::ui::{self, banners, ids, toolbar};
+use crate::ui::{self, banners, histogram, ids, sidebar, slider, toolbar};
 use crate::{START_WINDOW_SIZE, cli, strings, theme};
 
 /// Wofuer ein Readback von `out_full` laeuft (Spec „Auto-Ton und Auto-WB“,
@@ -231,6 +240,11 @@ pub struct LumenApp<R: Renderer> {
     bypass_button: bool,
     /// Ausgeloeste Befehle in Reihenfolge (Tests, Diagnose).
     dispatch_log: Vec<&'static str>,
+    /// Beschreibungen der Seitenleisten-Panels (`describe` nur bei
+    /// Aenderung eines `describe_affects`-Params).
+    panels: PanelCache,
+    /// Param-Werte der Panels inkl. UI-Params (`builtin.hsl.axis`).
+    params: ParamValues,
 }
 
 /// Schriften, Thema und egui-Optionen (Spec „Zoom und Schwenken“: kein
@@ -344,6 +358,8 @@ impl<R: Renderer> LumenApp<R> {
             drop_pass: None,
             bypass_button: false,
             dispatch_log: Vec::new(),
+            panels: PanelCache::new(),
+            params: ParamValues::new(),
         };
         if let Some(p) = deps.start.paths.into_iter().next() {
             app.start_probe = Some(p.clone());
@@ -399,6 +415,8 @@ impl<R: Renderer> LumenApp<R> {
             cmd::ESCAPE => self.view_ui.wb_picker = false,
             cmd::EDIT_AUTO_TONE => self.request_auto(ReadbackPurpose::AutoTone),
             cmd::EDIT_AUTO_WB => self.request_auto(ReadbackPurpose::AutoWb),
+            cmd::EDIT_UPGRADE_PROCESS_VERSION => self.set_process_version(ProcessVersion::V2),
+            panel_cmd::RESET_HSL => self.reset_hsl(),
             cmd::VIEW_BYPASS_ON => self.set_bypass(true),
             cmd::VIEW_BYPASS_OFF => self.set_bypass(false),
             cmd::VIEW_ZOOM_IN => self.change_view(|v| v.key_zoom(true)),
@@ -600,6 +618,40 @@ impl<R: Renderer> LumenApp<R> {
         self.edited = true;
     }
 
+    /// Ein HSL-Regler (`set_hsl_channel`).
+    pub fn set_hsl_channel(&mut self, axis: HslAxisKind, ch: HslChannel, v: f64) {
+        if !self.editable() {
+            return;
+        }
+        let now = self.clock.now();
+        self.state.set_hsl_channel(axis, ch, v, CoreMillis(now));
+        self.dirty = true;
+        self.edited = true;
+        self.interaction(now);
+    }
+
+    /// „HSL zurücksetzen“.
+    pub fn reset_hsl(&mut self) {
+        if !self.editable() {
+            return;
+        }
+        let now = self.clock.now();
+        self.state.reset_hsl(CoreMillis(now));
+        self.dirty = true;
+        self.edited = true;
+    }
+
+    /// „Auf Version 2 aktualisieren“ (gleiche Version: nichts, kein Schritt).
+    pub fn set_process_version(&mut self, v: ProcessVersion) {
+        if !self.editable() {
+            return;
+        }
+        let now = self.clock.now();
+        self.state.set_process_version(v, CoreMillis(now));
+        self.dirty = true;
+        self.edited = true;
+    }
+
     pub fn reset_all(&mut self) {
         if !self.editable() {
             return;
@@ -662,6 +714,32 @@ impl<R: Renderer> LumenApp<R> {
         if self.drag != on {
             self.drag = on;
             self.dirty = true;
+        }
+    }
+
+    /// Laeuft ein Zeiger-Ziehen (Drag-Proxy an)?
+    pub fn drag_active(&self) -> bool {
+        self.drag
+    }
+
+    /// Beschreibungen der Seitenleiste (Test, Diagnose).
+    pub fn panel_cache(&self) -> &PanelCache {
+        &self.panels
+    }
+
+    /// Param-Werte der Panels.
+    pub fn params(&self) -> &ParamValues {
+        &self.params
+    }
+
+    /// Sektion auf- oder zuklappen (gespeichert in `settings.toml`); die
+    /// HSL-Achse faellt beim Wiederoeffnen auf „Farbton“ zurueck.
+    pub fn toggle_section(&mut self, id: &str) {
+        let open = !self.settings.section_open(id);
+        self.update_settings(|s| s.set_section(id, open));
+        if open && id == panel_id::HSL {
+            self.params
+                .set(param::HSL_AXIS, axis_value(HslAxisKind::Hue));
         }
     }
 
@@ -1841,6 +1919,45 @@ impl<R: Renderer> LumenApp<R> {
         })
     }
 
+    /// Seitenleiste rechts: Histogramm (nur bei bearbeitbarem Bild), dann
+    /// die Sektionen aus `PanelDesc` mit der App als `PanelHost`.
+    fn sidebar(&mut self, ui: &mut egui::Ui) -> sidebar::SidebarOutput {
+        self.params.sync_from_state(&self.state);
+        let mut cache = std::mem::take(&mut self.panels);
+        cache.update(&self.params, &self.state);
+        let open: Vec<bool> = cache
+            .descs()
+            .map(|d| self.settings.section_open(&d.id))
+            .collect();
+        let stage = self.stage();
+        let out = egui::Panel::right("lumen-sidebar")
+            .exact_size(sidebar::WIDTH)
+            .resizable(false)
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::STONE_900)
+                    .inner_margin(egui::Margin::same(sidebar::MARGIN)),
+            )
+            .show(ui, |ui| {
+                // Vorschau und HE: Flaeche bleibt leer.
+                let bins = self.histogram.as_ref().filter(|_| stage == Stage::Editable);
+                histogram::show(ui, bins);
+                sidebar::show(
+                    ui,
+                    &sidebar::SidebarView {
+                        panels: &cache,
+                        open: &open,
+                        he: stage == Stage::He,
+                        enabled: stage == Stage::Editable,
+                    },
+                    self,
+                )
+            })
+            .inner;
+        self.panels = cache;
+        out
+    }
+
     /// Werkzeugleiste aus Befehlsbus, Verlauf und Ansicht.
     fn toolbar_model(&self) -> toolbar::ToolbarModel {
         toolbar::ToolbarModel::new(
@@ -1854,6 +1971,102 @@ impl<R: Renderer> LumenApp<R> {
             self.auto_busy(),
             self.state.bypass,
         )
+    }
+}
+
+/// Die App ist Wirt der Seitenleisten-Panels: Werte aus dem Editor-Zustand,
+/// Aenderungen ueber dieselben Aktionen wie Menue und Tasten.
+impl<R: Renderer> PanelHost for LumenApp<R> {
+    fn value(&self, p: &str) -> ParamView {
+        let enabled = self.editable();
+        if let Some(k) = AdjustmentKey::from_wire(p) {
+            let d = k.definition();
+            let v = self.state.adjustments.get(k);
+            return ParamView {
+                value: v,
+                spec: SliderSpec::from(d),
+                default: d.default,
+                enabled,
+                value_text: format_adjustment_value(k, v),
+                choices: None,
+                label: Cow::Borrowed(d.label),
+                tooltip: Some(Cow::Borrowed(d.tooltip)),
+            };
+        }
+        if let Some((a, c)) = parse_hsl_param(p) {
+            let v = self
+                .state
+                .adjustments
+                .hsl
+                .as_ref()
+                .map_or(0.0, |h| h.axis(a).get(c));
+            return ParamView {
+                value: v,
+                spec: SliderSpec::HSL,
+                default: SliderSpec::HSL.default,
+                enabled,
+                value_text: slider::signed_percent(v),
+                choices: None,
+                label: Cow::Borrowed(hsl_channel_label(c)),
+                tooltip: None,
+            };
+        }
+        if p == param::HSL_AXIS {
+            let v = self.params.get(p).unwrap_or(0.0);
+            let a = crate::builtin_panels::axis_from_value(v);
+            return ParamView {
+                value: axis_value(a),
+                spec: SliderSpec {
+                    min: 0.0,
+                    max: 2.0,
+                    step: 1.0,
+                    default: 0.0,
+                },
+                default: 0.0,
+                enabled,
+                value_text: String::new(),
+                choices: Some(
+                    HslAxisKind::ALL
+                        .iter()
+                        .map(|&x| Choice {
+                            value: axis_value(x),
+                            label: hsl_axis_label(x),
+                            test_id: ids::hsl_axis(x),
+                        })
+                        .collect(),
+                ),
+                label: Cow::Borrowed(hsl_axis_label(a)),
+                tooltip: None,
+            };
+        }
+        ParamView::unknown()
+    }
+
+    fn set(&mut self, p: &str, v: f64, gesture: Gesture) {
+        match gesture {
+            Gesture::Release => {
+                self.set_drag(false);
+                return;
+            }
+            Gesture::Drag => self.set_drag(true),
+            Gesture::Press | Gesture::DoubleClick | Gesture::Key => {}
+        }
+        if let Some(k) = AdjustmentKey::from_wire(p) {
+            self.set_adjustment(k, v);
+        } else if let Some((a, c)) = parse_hsl_param(p) {
+            self.set_hsl_channel(a, c, v);
+        } else if p == param::HSL_AXIS && self.editable() {
+            self.params.set(p, v);
+        }
+    }
+
+    fn run(&mut self, command: &str) {
+        self.dispatch(command);
+    }
+
+    /// Task 18 verbindet den Kurveneditor.
+    fn curve(&mut self) -> Option<CurveHost<'_>> {
+        None
     }
 }
 
@@ -1873,6 +2086,7 @@ impl<R: Renderer> eframe::App for LumenApp<R> {
         let position = self.position_text();
         let gespeichert_nicht = matches!(self.autosave.status(), SaveStatus::Failed { .. });
         let ziehen = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
+        let seite = self.sidebar(ui);
         let (leer, banner_aus, leiste_aus, ansicht) = egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(theme::STONE_950))
             .show(ui, |ui| {
@@ -1933,8 +2147,17 @@ impl<R: Renderer> eframe::App for LumenApp<R> {
         {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        // Bestellter Readback: `logic()` stellt ihn im naechsten Frame.
-        if self.readback_wanted.is_some() {
+        if let Some(id) = seite.toggled {
+            self.toggle_section(&id);
+        }
+        // Ein Regler verschwand mitten im Ziehen (Sektion zu, Bildwechsel):
+        // Drag-Proxy aus.
+        if self.drag && !seite.panel.drag_active {
+            self.set_drag(false);
+        }
+        // Bestellter Readback: `logic()` stellt ihn im naechsten Frame; eine
+        // Aenderung aus `ui()` rendert `logic()` im naechsten Frame.
+        if self.readback_wanted.is_some() || (self.dirty && self.render_ready()) {
             ui.ctx().request_repaint();
         }
     }

@@ -1,0 +1,372 @@
+//! `DeclarativePanel`: zeichnet ein `PanelDesc` (Plugin-Spec „Panels mit
+//! Reglern“, Spec „Plugin-Nahtstellen“). Eingebaute Sektionen und spaeter
+//! Plugin-Panels laufen durch denselben Code; Werte, Aenderungen und Befehle
+//! gehen ueber den `PanelHost`.
+//!
+//! N3 kennt die Widgets der eingebauten Sektionen: `Section`, `Slider`,
+//! `Button`, `Label`, `Choice{Segmented}`, `Separator`; `Curve` zeichnet
+//! Task 18. Alle anderen sind nur hinter einem `debug_assert` gesperrt und
+//! werden als nichts gezeichnet.
+
+use std::borrow::Cow;
+
+use egui::accesskit::Role;
+use egui::{Id, Response, RichText, Sense, Ui, vec2};
+use lumen_core::adjustments::ToneCurve;
+use lumen_core::editor::slider_keys::SliderSpec;
+use lumen_plugin_api::LocalizedStr;
+use lumen_plugin_api::ui::{ChoiceStyle, Node, PanelDesc, Widget};
+
+use super::slider::{LumenSlider, SliderArgs};
+use super::{a11y, ids};
+use crate::theme;
+
+/// Art einer Aenderung (Spec „Aktionen wie im Web“): `Drag`/`Release`
+/// steuern den Drag-Proxy; `Press`, `Drag` und `DoubleClick` rufen `set`
+/// auch mit unveraendertem Wert (jede nimmt den Snapshot wie im Web).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gesture {
+    Press,
+    Drag,
+    /// Zeiger losgelassen: nur Drag-Proxy aus, der Wert bleibt.
+    Release,
+    DoubleClick,
+    Key,
+}
+
+/// Eine Option eines `Choice`-Widgets.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Choice {
+    pub value: f64,
+    pub label: &'static str,
+    pub test_id: String,
+}
+
+/// Was ein Param zum Zeichnen braucht.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParamView {
+    pub value: f64,
+    pub spec: SliderSpec,
+    pub default: f64,
+    pub enabled: bool,
+    /// Formatierter Wert (Anzeige und AccessKit-Wertetext).
+    pub value_text: String,
+    /// Optionen eines `Choice`-Params.
+    pub choices: Option<Vec<Choice>>,
+    /// Beschriftung (Reglername, AccessKit-Label).
+    pub label: Cow<'static, str>,
+    pub tooltip: Option<Cow<'static, str>>,
+}
+
+impl ParamView {
+    /// Unbekannter Param: deaktiviert, ohne Beschriftung.
+    pub fn unknown() -> Self {
+        ParamView {
+            value: 0.0,
+            spec: SliderSpec::HSL,
+            default: 0.0,
+            enabled: false,
+            value_text: String::new(),
+            choices: None,
+            label: Cow::Borrowed(""),
+            tooltip: None,
+        }
+    }
+
+    /// Weicht der Wert vom Standard ab (`is_at_default`, 1e-4)?
+    pub fn changed(&self) -> bool {
+        (self.value - self.default).abs() >= 1e-4
+    }
+}
+
+/// Aenderungen an einer Kurve (Task 18 zeichnet den Editor).
+pub trait CurveOps {
+    fn set_point(&mut self, i: usize, x: f64, y: f64, g: Gesture);
+    fn add_point(&mut self, x: f64, y: f64) -> Option<usize>;
+    fn remove_point(&mut self, i: usize);
+    fn reset(&mut self);
+}
+
+/// Kurve plus ihre Aenderungen fuer das `Curve`-Widget.
+pub struct CurveHost<'a> {
+    pub curve: Option<&'a ToneCurve>,
+    pub enabled: bool,
+    ops: &'a mut dyn CurveOps,
+}
+
+impl<'a> CurveHost<'a> {
+    pub fn new(curve: Option<&'a ToneCurve>, enabled: bool, ops: &'a mut dyn CurveOps) -> Self {
+        Self {
+            curve,
+            enabled,
+            ops,
+        }
+    }
+
+    pub fn ops(&mut self) -> &mut dyn CurveOps {
+        self.ops
+    }
+}
+
+/// Wirt eines Panels: liefert Werte, nimmt Aenderungen, fuehrt Befehle aus
+/// (`run` geht ueber `CommandBus::dispatch`).
+pub trait PanelHost {
+    fn value(&self, param: &str) -> ParamView;
+    fn set(&mut self, param: &str, v: f64, gesture: Gesture);
+    fn run(&mut self, command: &str);
+    fn curve(&mut self) -> Option<CurveHost<'_>>;
+}
+
+/// Ergebnis eines Panels in diesem Frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PanelOutput {
+    /// Ein Wert wurde gesetzt (ohne `Release`).
+    pub changed: bool,
+    /// Ein Regler wird gerade gezogen.
+    pub drag_active: bool,
+    /// Ein Regler hat den Tastaturfokus verloren.
+    pub focus_lost: bool,
+}
+
+impl PanelOutput {
+    pub fn merge(&mut self, o: PanelOutput) {
+        self.changed |= o.changed;
+        self.drag_active |= o.drag_active;
+        self.focus_lost |= o.focus_lost;
+    }
+}
+
+/// Angezeigter Text (deutsch, sonst englisch).
+pub fn localized(l: &LocalizedStr) -> &str {
+    l.de.as_deref().unwrap_or(&l.en)
+}
+
+/// Kopfzeile einer Sektion: Titel und Dreieck, ganze Breite klickbar,
+/// fokussierbar. AccessKit: Knopf mit `expanded`.
+pub fn section_header(
+    ui: &mut Ui,
+    id: Id,
+    title: &str,
+    open: bool,
+    test_id: Option<&str>,
+) -> Response {
+    let hoehe = 28.0;
+    // Feste Id statt der Position: Fokus bleibt, wenn Sektionen darueber
+    // auf- oder zugehen.
+    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), hoehe));
+    let r = ui.interact(rect, id, Sense::click());
+    let farbe = if ui.is_enabled() {
+        theme::STONE_200
+    } else {
+        theme::STONE_500
+    };
+    let p = ui.painter();
+    if r.hovered() {
+        p.rect_filled(rect, 2, theme::STONE_800);
+    }
+    // Dreieck: offen nach unten, zu nach rechts.
+    let c = egui::pos2(rect.left() + 8.0, rect.center().y);
+    let pts = if open {
+        vec![
+            c + vec2(-4.0, -2.0),
+            c + vec2(4.0, -2.0),
+            c + vec2(0.0, 3.0),
+        ]
+    } else {
+        vec![
+            c + vec2(-2.0, -4.0),
+            c + vec2(3.0, 0.0),
+            c + vec2(-2.0, 4.0),
+        ]
+    };
+    p.add(egui::Shape::convex_polygon(pts, farbe, egui::Stroke::NONE));
+    let galley = ui.painter().layout_no_wrap(
+        title.to_uppercase(),
+        egui::FontId::proportional(11.0),
+        farbe,
+    );
+    ui.painter().galley(
+        egui::pos2(rect.left() + 20.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        farbe,
+    );
+    if r.has_focus() {
+        ui.painter()
+            .rect_stroke(rect, 2, theme::focus_ring(), egui::StrokeKind::Inside);
+    }
+    let enabled = ui.is_enabled();
+    r.widget_info(|| egui::WidgetInfo::labeled(Role::Button, enabled, title));
+    ui.ctx()
+        .accesskit_node_builder(r.id, |n| n.set_expanded(open));
+    if let Some(t) = test_id {
+        a11y::set_test_id(ui.ctx(), r.id, t);
+    }
+    r
+}
+
+/// Zeichnet `PanelDesc`-Knoten (ohne Panel-Titel; den zeichnet die
+/// Seitenleiste als Sektionskopf).
+pub struct DeclarativePanel;
+
+impl DeclarativePanel {
+    pub fn show(ui: &mut Ui, desc: &PanelDesc, host: &mut dyn PanelHost) -> PanelOutput {
+        let mut out = PanelOutput::default();
+        children(ui, desc, host, None, &mut out);
+        out
+    }
+}
+
+/// Zeichnet die Kinder von `parent` (Wurzelknoten bei `None`) in Reihenfolge.
+fn children(
+    ui: &mut Ui,
+    desc: &PanelDesc,
+    host: &mut dyn PanelHost,
+    parent: Option<u32>,
+    out: &mut PanelOutput,
+) {
+    for (i, n) in desc.nodes.iter().enumerate() {
+        if n.parent != parent || !n.visible {
+            continue;
+        }
+        ui.add_enabled_ui(n.enabled, |ui| node(ui, desc, host, i, n, out));
+    }
+}
+
+fn node(
+    ui: &mut Ui,
+    desc: &PanelDesc,
+    host: &mut dyn PanelHost,
+    i: usize,
+    n: &Node,
+    out: &mut PanelOutput,
+) {
+    match &n.widget {
+        Widget::Slider { param, swatch, .. } => {
+            let view = host.value(param);
+            let pids = ids::param_ids(param);
+            let r = LumenSlider::show(
+                ui,
+                &SliderArgs {
+                    id: Id::unique(("lumen-param", param.as_str())),
+                    view: &view,
+                    swatch: *swatch,
+                    ids: &pids,
+                },
+            );
+            for (v, g) in r.gestures {
+                host.set(param, v, g);
+                out.changed |= g != Gesture::Release;
+            }
+            out.drag_active |= r.dragging;
+            out.focus_lost |= r.lost_focus;
+        }
+        Widget::Button { label, command } => {
+            let knopf = ui.add_sized(
+                vec2(ui.available_width(), 24.0),
+                egui::Button::new(RichText::new(localized(label)).size(11.0)),
+            );
+            if let Some(t) = ids::command_test_id(command) {
+                a11y::set_test_id(ui.ctx(), knopf.id, t);
+            }
+            if knopf.clicked() {
+                host.run(command);
+            }
+        }
+        Widget::Label { text } => {
+            let l = ui.add(
+                egui::Label::new(
+                    RichText::new(localized(text))
+                        .color(theme::AMBER)
+                        .size(11.0),
+                )
+                .wrap(),
+            );
+            if let Some(t) = ids::label_test_id(&desc.id) {
+                a11y::set_test_id(ui.ctx(), l.id, t);
+            }
+        }
+        Widget::Choice {
+            param,
+            style: ChoiceStyle::Segmented,
+        } => segmented(ui, param, host, out),
+        Widget::Separator => {
+            ui.separator();
+        }
+        Widget::Section {
+            title,
+            collapsible,
+            collapsed,
+        } => {
+            let id = Id::unique(("lumen-panel-section", desc.id.as_str(), i));
+            let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(!*collapsed);
+            if *collapsible {
+                if section_header(ui, id, localized(title), open, None).clicked() {
+                    open = !open;
+                    ui.data_mut(|d| d.insert_temp(id, open));
+                }
+            } else {
+                open = true;
+                ui.label(RichText::new(localized(title).to_uppercase()).size(11.0));
+            }
+            if open {
+                ui.indent(id, |ui| children(ui, desc, host, Some(i as u32), out));
+            }
+        }
+        // Task 18 zeichnet den Kurveneditor.
+        Widget::Curve { .. } => {}
+        Widget::Choice {
+            style: ChoiceStyle::Combo,
+            ..
+        }
+        | Widget::Stepper { .. }
+        | Widget::Checkbox { .. }
+        | Widget::Color { .. } => {
+            // Eingebaute Panels nutzen sie nie; Plugin-Panels (N11) zeichnen
+            // sie bis dahin als nichts.
+            debug_assert!(
+                !desc.id.starts_with("builtin."),
+                "widget {} kommt mit den Plugins",
+                n.widget.kind()
+            );
+        }
+    }
+}
+
+/// Segmentierter Umschalter (HSL-Achse): gleich breite Knoepfe, der
+/// gewaehlte bernsteinfarben; AccessKit `Tab` mit `selected`.
+fn segmented(ui: &mut Ui, param: &str, host: &mut dyn PanelHost, out: &mut PanelOutput) {
+    let view = host.value(param);
+    let Some(choices) = view.choices.as_ref().filter(|c| !c.is_empty()) else {
+        return;
+    };
+    let abstand = 4.0;
+    let breite =
+        (ui.available_width() - abstand * (choices.len() - 1) as f32) / choices.len() as f32;
+    let mut gewaehlt = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = abstand;
+        for c in choices {
+            let an = c.value == view.value;
+            let text = RichText::new(c.label.to_uppercase())
+                .size(10.0)
+                .color(if an { theme::AMBER } else { theme::STONE_400 });
+            let mut b = egui::Button::new(text).selected(an);
+            if an {
+                b = b.fill(theme::AMBER.gamma_multiply(0.12));
+            }
+            let r = ui.add_enabled(view.enabled, b.min_size(vec2(breite, 22.0)));
+            let enabled = view.enabled;
+            r.widget_info(|| egui::WidgetInfo::labeled(Role::Tab, enabled, c.label));
+            ui.ctx()
+                .accesskit_node_builder(r.id, |n| n.set_selected(an));
+            a11y::set_test_id(ui.ctx(), r.id, &c.test_id);
+            if r.clicked() {
+                gewaehlt = Some(c.value);
+            }
+        }
+    });
+    if let Some(v) = gewaehlt {
+        host.set(param, v, Gesture::Press);
+        out.changed = true;
+    }
+}
