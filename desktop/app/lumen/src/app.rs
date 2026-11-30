@@ -17,13 +17,19 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use egui::{Color32, RichText};
+use egui::RichText;
 use lumen_core::adjustments::AdjustmentKey;
+use lumen_core::auto_adjust::{
+    ANALYSIS_SIZE, analyze_pixels, area_average_rgba, compute_auto_tone, compute_auto_wb,
+    wb_from_pixel,
+};
 use lumen_core::edit_state::ImageEditState;
 use lumen_core::editor::keys::cmd;
+use lumen_core::editor::view::{PAN_STEP_PX, View, uv_to_texel};
 use lumen_core::editor::{AdjustmentsInput, EditorState};
+use lumen_core::histogram::HistogramBins;
 use lumen_core::history::Millis as CoreMillis;
-use lumen_gpu::DevelopParams;
+use lumen_gpu::{DevelopParams, ReadbackData};
 use lumen_raw::{DecoderRegistry, OpenOptions, RawError, proxy_long_edge};
 use lumen_sidecar::{Fingerprint, Loaded, SidecarFile, rfc3339_utc_millis};
 
@@ -36,14 +42,24 @@ use crate::events::{AppEvent, EventBus};
 use crate::folder::{FolderList, NavDir, is_raw_ext};
 use crate::io_worker::{IoJob, IoResult, IoWorker, Waker};
 use crate::loader::{Loader, LoaderEvent};
-use crate::render::{PreparedKind, Renderer, Target};
+use crate::render::{PreparedKind, ReadbackRequest, RenderError, Renderer, Target};
 use crate::session::{
     Banner, BannerAction, BannerKind, OpenOrigin, RebuildTimer, Session, Stage, banner_cmd,
     pending_banner, proxy_rebuild_needed, raw_error_text,
 };
 use crate::settings::{Settings, SettingsWriter};
+use crate::ui::viewport::{self, ViewUi, ViewportInput};
 use crate::ui::{self, ids};
 use crate::{START_WINDOW_SIZE, cli, strings, theme};
+
+/// Wofuer ein Readback von `out_full` laeuft (Spec „Auto-Ton und Auto-WB“,
+/// „WB-Pipette“).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadbackPurpose {
+    AutoTone,
+    AutoWb,
+    Picker,
+}
 
 /// Verzoegerung beim Blaettern mit gehaltener Taste.
 pub const HELD_NAV_DELAY_MS: Millis = 150;
@@ -174,7 +190,22 @@ pub struct LumenApp<R: Renderer> {
     sidecar_offer: Option<ImageEditState>,
     /// Fremder Stand fuer „Fremde Version übernehmen“ (bis zum Bildwechsel).
     foreign: Option<ImageEditState>,
-    compare: bool,
+    /// Zoom, Schwenk, Vergleich, Pipette (Spec „Ansichtszustand“).
+    view_ui: ViewUi,
+    /// Zuletzt gezeichnetes Bildrechteck (logische Pixel).
+    image_rect: Option<egui::Rect>,
+    /// Ein Zeiger-Ziehen an einem Bearbeitungs-Widget laeuft (Drag-Proxy).
+    drag: bool,
+    /// `out_before` braucht einen Bypass-Render (Vergleich an, Proxy neu).
+    before_dirty: bool,
+    /// Gewuenschter Readback, gestellt im naechsten `logic()`.
+    readback_wanted: Option<(ReadbackPurpose, ReadbackRequest)>,
+    /// Readback unterwegs.
+    readback_pending: Option<ReadbackPurpose>,
+    /// Letztes Histogramm des angezeigten Ziels.
+    histogram: Option<HistogramBins>,
+    /// Histogramm angefragt, noch nicht abgeholt.
+    histogram_wait: bool,
     title: String,
     restart_spawner: Option<Box<dyn RestartSpawner>>,
     file_dialog: Option<Box<dyn FileDialogPort>>,
@@ -284,7 +315,14 @@ impl<R: Renderer> LumenApp<R> {
             hash_wait: Vec::new(),
             sidecar_offer: None,
             foreign: None,
-            compare: false,
+            view_ui: ViewUi::default(),
+            image_rect: None,
+            drag: false,
+            before_dirty: false,
+            readback_wanted: None,
+            readback_pending: None,
+            histogram: None,
+            histogram_wait: false,
             title: strings::APP_NAME.to_owned(),
             restart_spawner: deps.restart_spawner,
             file_dialog: deps.file_dialog,
@@ -336,7 +374,20 @@ impl<R: Renderer> LumenApp<R> {
             cmd::EDIT_RESET_ALL => self.reset_all(),
             cmd::NAV_PREV => self.navigate(NavDir::Prev, false),
             cmd::NAV_NEXT => self.navigate(NavDir::Next, false),
-            cmd::VIEW_COMPARE => self.set_compare(!self.compare),
+            cmd::VIEW_COMPARE => self.set_compare(!self.view_ui.compare),
+            cmd::VIEW_WB_PICKER => self.view_ui.wb_picker = !self.view_ui.wb_picker,
+            cmd::ESCAPE => self.view_ui.wb_picker = false,
+            cmd::EDIT_AUTO_TONE => self.request_auto(ReadbackPurpose::AutoTone),
+            cmd::EDIT_AUTO_WB => self.request_auto(ReadbackPurpose::AutoWb),
+            cmd::VIEW_BYPASS_ON => self.set_bypass(true),
+            cmd::VIEW_BYPASS_OFF => self.set_bypass(false),
+            cmd::VIEW_ZOOM_IN => self.change_view(|v| v.key_zoom(true)),
+            cmd::VIEW_ZOOM_OUT => self.change_view(|v| v.key_zoom(false)),
+            cmd::VIEW_RESET => self.change_view(|_| View::default()),
+            cmd::VIEW_PAN_LEFT => self.change_view(|v| v.pan_by([-PAN_STEP_PX, 0.0])),
+            cmd::VIEW_PAN_RIGHT => self.change_view(|v| v.pan_by([PAN_STEP_PX, 0.0])),
+            cmd::VIEW_PAN_UP => self.change_view(|v| v.pan_by([0.0, -PAN_STEP_PX])),
+            cmd::VIEW_PAN_DOWN => self.change_view(|v| v.pan_by([0.0, PAN_STEP_PX])),
             banner_cmd::SIDECAR_APPLY_ANYWAY => self.sidecar_apply_anyway(),
             banner_cmd::SIDECAR_KEEP_ANYWAY => self.sidecar_keep_anyway(),
             banner_cmd::SIDECAR_DISCARD => self.sidecar_discard(),
@@ -396,7 +447,33 @@ impl<R: Renderer> LumenApp<R> {
     }
 
     pub fn compare(&self) -> bool {
-        self.compare
+        self.view_ui.compare
+    }
+
+    /// Ansichtszustand (Zoom, Schwenk, Vergleich, Pipette).
+    pub fn view_ui(&self) -> &ViewUi {
+        &self.view_ui
+    }
+
+    /// Ansichtszustand zum Aendern (Tests; Zoom/Schwenk rendern nie).
+    pub fn view_ui_mut(&mut self) -> &mut ViewUi {
+        &mut self.view_ui
+    }
+
+    /// Zuletzt gezeichnetes Bildrechteck, `None` ohne Bild.
+    pub fn image_rect(&self) -> Option<egui::Rect> {
+        self.image_rect
+    }
+
+    /// Ein Auto-Ton/WB- oder Pipetten-Readback ist bestellt oder unterwegs
+    /// (Auto-Knoepfe aus, Spec „Auto-Ton und Auto-WB“).
+    pub fn auto_busy(&self) -> bool {
+        self.readback_wanted.is_some() || self.readback_pending.is_some()
+    }
+
+    /// Letztes Histogramm des angezeigten Ziels.
+    pub fn histogram(&self) -> Option<&HistogramBins> {
+        self.histogram.as_ref()
     }
 
     /// Autosave aller Bilder (Speicherstatus, Tests).
@@ -463,10 +540,15 @@ impl<R: Renderer> LumenApp<R> {
     }
 
     pub fn set_adjustment(&mut self, key: AdjustmentKey, v: f64) {
+        let now = self.clock.now();
+        self.set_adjustment_at(key, v, now);
+    }
+
+    /// `set_adjustment` mit festem `now` (Pipette: zwei Regler, ein Schritt).
+    fn set_adjustment_at(&mut self, key: AdjustmentKey, v: f64, now: Millis) {
         if !self.editable() {
             return;
         }
-        let now = self.clock.now();
         self.state.set_adjustment(key, v, CoreMillis(now));
         self.dirty = true;
         self.edited = true;
@@ -522,12 +604,66 @@ impl<R: Renderer> LumenApp<R> {
         self.interaction(now);
     }
 
-    /// Vergleichsansicht ein/aus (Bedienung ab Task 16a).
+    /// Vergleichsansicht ein/aus. Einschalten nur mit bearbeitbarem Bild,
+    /// dann `split_x = 0,5` und ein Bypass-Render in `out_before`.
     pub fn set_compare(&mut self, on: bool) {
-        if self.compare != on {
-            self.compare = on;
+        if self.view_ui.compare == on || (on && !self.editable()) {
+            return;
+        }
+        self.view_ui.compare = on;
+        if on {
+            self.view_ui.split_x = 0.5;
+            self.before_dirty = true;
             self.dirty = true;
         }
+    }
+
+    /// Bypass halten bzw. loslassen (nicht im Verlauf).
+    pub fn set_bypass(&mut self, on: bool) {
+        if self.state.bypass != on {
+            self.state.set_bypass(on);
+            self.dirty = true;
+        }
+    }
+
+    /// Zeiger-Ziehen an Regler oder Kurvenpunkt beginnt/endet: rendert in
+    /// den Drag-Proxy bzw. danach wieder in den vollen Proxy.
+    pub fn set_drag(&mut self, on: bool) {
+        if self.drag != on {
+            self.drag = on;
+            self.dirty = true;
+        }
+    }
+
+    /// Zoom/Schwenk per Befehl: nur Anzeige, kein Render.
+    fn change_view(&mut self, f: impl FnOnce(View) -> View) {
+        let neu = f(self.view_ui.view);
+        if neu != self.view_ui.view {
+            self.view_ui.view = neu;
+            let now = self.clock.now();
+            self.interaction(now);
+        }
+    }
+
+    /// Auto-Ton/WB bestellen; laeuft schon ein Readback, zaehlt der Klick
+    /// nicht.
+    fn request_auto(&mut self, p: ReadbackPurpose) {
+        if self.auto_busy() || !self.editable() {
+            return;
+        }
+        self.readback_wanted = Some((p, ReadbackRequest::Whole));
+    }
+
+    /// Pipetten-Klick bei Bild-UV `uv`: Texel von `out_full` lesen.
+    fn pick_at(&mut self, uv: [f64; 2]) {
+        if self.auto_busy() || !self.editable() {
+            return;
+        }
+        let Some((_, groesse)) = self.renderer.texture(Target::Full) else {
+            return;
+        };
+        let texel = uv_to_texel(uv, groesse);
+        self.readback_wanted = Some((ReadbackPurpose::Picker, ReadbackRequest::Texel(texel)));
     }
 
     // ----- Oeffnen und Blaettern -----
@@ -570,8 +706,17 @@ impl<R: Renderer> LumenApp<R> {
         self.generation += 1;
         let generation = self.generation;
         self.state.reset_for_new_image();
-        // Ansicht zuruecksetzen (Spec „Ablauf je Bild“ 2): Vergleich endet.
-        self.compare = false;
+        // Ansicht zuruecksetzen (Spec „Ablauf je Bild“ 2): Zoom, Pipette und
+        // Vergleich, `split_x` bleibt. Offene Readbacks gehoeren zum alten
+        // Bild (`Renderer::clear` verwirft sie auf seiner Seite).
+        self.view_ui.reset_for_new_image();
+        self.readback_wanted = None;
+        self.readback_pending = None;
+        self.histogram = None;
+        self.histogram_wait = false;
+        self.drag = false;
+        self.before_dirty = false;
+        self.image_rect = None;
         self.dirty = false;
         self.banners.retain(|b| !b.kind.per_image());
         let text = if is_raw_ext(&path) {
@@ -687,7 +832,9 @@ impl<R: Renderer> LumenApp<R> {
         }
         self.check_rebuild(ctx, now);
         self.render();
+        self.start_readback();
         self.renderer.poll();
+        self.take_gpu_results(now);
         self.update_title(ctx);
         self.schedule(ctx, now);
     }
@@ -826,7 +973,9 @@ impl<R: Renderer> LumenApp<R> {
                     }
                 }
                 if kind == PreparedKind::Proxy {
+                    // Neuer Proxy: auch die Vorher-Seite neu (Spec „Vergleich“).
                     self.dirty = true;
+                    self.before_dirty = true;
                 }
             }
             LoaderEvent::PrepareFailed { generation, error } => {
@@ -1028,6 +1177,8 @@ impl<R: Renderer> LumenApp<R> {
                     self.io.send(IoJob::Recheck(s.path.clone()));
                 }
             } else {
+                // Fokusverlust: Bypass los (Spec „Bypass“), sofort schreiben.
+                self.set_bypass(false);
                 self.state.flush();
                 self.autosave.on_focus_lost(now);
             }
@@ -1317,28 +1468,128 @@ impl<R: Renderer> LumenApp<R> {
         self.loader.rebuild(generation, edge);
     }
 
+    /// Bearbeitbar und Proxy im Renderer: es darf gerendert werden.
+    fn render_ready(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|s| s.stage == Stage::Editable && s.proxy_installed)
+    }
+
     /// Rendert bei `dirty` (Spec „Gerendert wird nur bei `dirty`“).
     fn render(&mut self) {
-        if !self.dirty {
-            return;
-        }
-        let bereit = self
-            .session
-            .as_ref()
-            .is_some_and(|s| s.stage == Stage::Editable && s.proxy_installed);
-        if !bereit {
+        if !self.dirty || !self.render_ready() {
             return;
         }
         self.dirty = false;
         let p =
             DevelopParams::from_adjustments(&self.state.adjustments).with_bypass(self.state.bypass);
-        let mut fehler = self.renderer.render(Target::Full, &p).err();
-        if self.compare {
+        // Beim Ziehen der Drag-Proxy (ohne eigene Textur misst der Renderer
+        // `out_full` im Drag-Fenster), sonst der volle Proxy.
+        let ziel = if self.drag {
+            Target::Drag
+        } else {
+            Target::Full
+        };
+        let mut fehler = self.renderer.render(ziel, &p).err();
+        if fehler.is_none() {
+            // Histogramm des angezeigten Ziels (bei Bypass dessen Ausgabe).
+            self.renderer.request_histogram(ziel);
+            self.histogram_wait = true;
+        }
+        if self.view_ui.compare && self.before_dirty {
+            self.before_dirty = false;
             let vorher = p.with_bypass(true);
             fehler = fehler.or(self.renderer.render(Target::Before, &vorher).err());
         }
         if let Some(e) = fehler {
             self.set_banner(Banner::error(e.0));
+        }
+    }
+
+    /// Stellt einen bestellten Readback von `out_full`. Ist Bypass gehalten
+    /// oder laeuft ein Ziehen, rendert sie vorher `out_full` normal (ohne
+    /// Bypass, voller Proxy) und laesst danach die gehaltene Ansicht neu
+    /// rendern.
+    fn start_readback(&mut self) {
+        if self.readback_pending.is_some() {
+            return;
+        }
+        let Some((zweck, anfrage)) = self.readback_wanted.take() else {
+            return;
+        };
+        if !self.render_ready() {
+            return;
+        }
+        if self.state.bypass || self.drag {
+            let p = DevelopParams::from_adjustments(&self.state.adjustments);
+            if let Err(e) = self.renderer.render(Target::Full, &p) {
+                self.set_banner(Banner::error(e.0));
+                return;
+            }
+            self.dirty = true;
+        }
+        if self.renderer.request_readback(Target::Full, anfrage) {
+            self.readback_pending = Some(zweck);
+        }
+    }
+
+    /// Histogramm und Readback abholen.
+    fn take_gpu_results(&mut self, now: Millis) {
+        if let Some(h) = self.renderer.take_histogram() {
+            self.histogram = Some(h);
+            self.histogram_wait = false;
+        }
+        if let Some(r) = self.renderer.take_readback() {
+            self.on_readback(r, now);
+        }
+    }
+
+    fn on_readback(&mut self, r: Result<ReadbackData, RenderError>, now: Millis) {
+        let Some(zweck) = self.readback_pending.take() else {
+            return;
+        };
+        if zweck == ReadbackPurpose::Picker {
+            // Spec „WB-Pipette“: danach aus, auch nach einem Lesefehler.
+            self.view_ui.wb_picker = false;
+        }
+        let daten = match r {
+            Ok(d) => d,
+            Err(e) => {
+                self.set_banner(Banner::error(e.0));
+                return;
+            }
+        };
+        let aktuell = self.state.adjustments.clone();
+        match zweck {
+            ReadbackPurpose::Picker => {
+                let Some(&[r, g, b, _]) = daten.rgba.first_chunk::<4>() else {
+                    return;
+                };
+                let wb = wb_from_pixel([r, g, b], &aktuell);
+                self.set_adjustment_at(AdjustmentKey::Temperature, wb.temperature, now);
+                self.set_adjustment_at(AdjustmentKey::Tint, wb.tint, now);
+            }
+            ReadbackPurpose::AutoTone | ReadbackPurpose::AutoWb => {
+                let klein = area_average_rgba(
+                    &daten.rgba,
+                    daten.width,
+                    daten.height,
+                    ANALYSIS_SIZE,
+                    ANALYSIS_SIZE,
+                );
+                // Kein Ergebnis: nichts aendern, kein Verlaufsschritt.
+                let Some(stats) = analyze_pixels(&klein) else {
+                    return;
+                };
+                let mut neu = aktuell.clone();
+                if zweck == ReadbackPurpose::AutoTone {
+                    compute_auto_tone(&stats, &aktuell).apply_to(&mut neu);
+                } else {
+                    compute_auto_wb(&stats, &aktuell).apply_to(&mut neu);
+                }
+                // Voller Stand plus Delta: HSL, Kurve und PV bleiben.
+                self.apply_adjustments(&AdjustmentsInput::from(&neu));
+            }
         }
     }
 
@@ -1370,6 +1621,14 @@ impl<R: Renderer> LumenApp<R> {
         ];
         if self.session.is_some() {
             fristen.push(self.rebuild.next_deadline());
+        }
+        // Offene GPU-Ergebnisse und ein Nach-Render (gehaltener Bypass nach
+        // einem Readback) brauchen den naechsten Frame.
+        if (self.dirty && self.render_ready())
+            || self.readback_pending.is_some()
+            || self.histogram_wait
+        {
+            ctx.request_repaint();
         }
         let naechste = fristen.into_iter().flatten().min();
         if let Some(t) = naechste {
@@ -1429,37 +1688,82 @@ impl<R: Renderer> LumenApp<R> {
         (schliessen, befehl)
     }
 
-    /// Bild in der Mitte: Proxy-Render, sonst Vorschau, sonst das alte Bild
-    /// abgedunkelt; `false` ohne etwas zum Zeigen.
-    fn draw_image(&self, ui: &mut egui::Ui) -> bool {
+    /// Was der Viewport zeigt: Proxy-Render (beim Ziehen der Drag-Render),
+    /// sonst Vorschau, sonst das alte Bild abgedunkelt; `None` ohne etwas
+    /// zum Zeigen.
+    fn viewport_input(&self) -> Option<ViewportInput> {
         let stage = self.stage();
-        let textur = match stage {
-            Stage::Editable => self.renderer.texture(Target::Full),
-            _ if self.renderer_stale => self
-                .renderer
-                .texture(Target::Full)
-                .or_else(|| self.renderer.preview_texture()),
-            _ => self.renderer.preview_texture(),
+        let full = self.renderer.texture(Target::Full);
+        let (after, layout_size) = match stage {
+            Stage::Editable => {
+                let f = full?;
+                let a = if self.drag {
+                    self.renderer.texture(Target::Drag).unwrap_or(f)
+                } else {
+                    f
+                };
+                (a, f.1)
+            }
+            _ if self.renderer_stale => {
+                let t = full.or_else(|| self.renderer.preview_texture())?;
+                (t, t.1)
+            }
+            _ => {
+                let t = self.renderer.preview_texture()?;
+                (t, t.1)
+            }
         };
-        let Some((id, [w, h])) = textur else {
-            return false;
-        };
-        let dunkel = self.renderer_stale || stage == Stage::Failed;
-        let bild = egui::Image::new(egui::load::SizedTexture::new(
-            id,
-            egui::vec2(w as f32, h as f32),
-        ))
-        .shrink_to_fit()
-        .tint(if dunkel {
-            Color32::from_gray(110)
-        } else {
-            Color32::WHITE
-        });
-        ui.centered_and_justified(|ui| {
-            let r = ui.add(bild);
-            ui::a11y::set_test_id(ui.ctx(), r.id, ids::EDITOR_CANVAS);
-        });
-        true
+        let before = (self.view_ui.compare && stage == Stage::Editable)
+            .then(|| self.renderer.texture(Target::Before).map(|t| t.0))
+            .flatten();
+        Some(ViewportInput {
+            after,
+            layout_size,
+            before,
+            dimmed: self.renderer_stale || stage == Stage::Failed,
+        })
+    }
+
+    /// Ansichtswerkzeuge (Auto-Ton, Auto-WB, Vergleich, Pipette); alle
+    /// ueber den Befehlsbus. Die volle Werkzeugleiste kommt mit Task 16b.
+    fn tool_buttons(&self) -> Vec<ui::ToolButton> {
+        let env = self.command_env();
+        let an = |c: &str| self.commands.is_enabled(c, &env);
+        let frei = !self.auto_busy();
+        vec![
+            ui::ToolButton {
+                command: cmd::EDIT_AUTO_TONE,
+                label: strings::TOOLBAR_AUTO_TONE,
+                tooltip: strings::TOOLBAR_AUTO_TONE_TOOLTIP,
+                test_id: ids::EDITOR_AUTO_TONE,
+                enabled: an(cmd::EDIT_AUTO_TONE) && frei,
+                selected: false,
+            },
+            ui::ToolButton {
+                command: cmd::EDIT_AUTO_WB,
+                label: strings::TOOLBAR_AUTO_WB,
+                tooltip: strings::TOOLBAR_AUTO_WB_TOOLTIP,
+                test_id: ids::EDITOR_AUTO_WB,
+                enabled: an(cmd::EDIT_AUTO_WB) && frei,
+                selected: false,
+            },
+            ui::ToolButton {
+                command: cmd::VIEW_COMPARE,
+                label: strings::TOOLBAR_COMPARE,
+                tooltip: strings::TOOLBAR_COMPARE_TOOLTIP,
+                test_id: ids::EDITOR_COMPARE_TOGGLE,
+                enabled: an(cmd::VIEW_COMPARE),
+                selected: self.view_ui.compare,
+            },
+            ui::ToolButton {
+                command: cmd::VIEW_WB_PICKER,
+                label: strings::TOOLBAR_WB_PICKER,
+                tooltip: strings::TOOLBAR_WB_PICKER_TOOLTIP,
+                test_id: ids::EDITOR_WB_PICKER,
+                enabled: an(cmd::VIEW_WB_PICKER),
+                selected: self.view_ui.wb_picker,
+            },
+        ]
     }
 }
 
@@ -1474,32 +1778,64 @@ impl<R: Renderer> eframe::App for LumenApp<R> {
             .show(ui, |ui| ui::menu_bar(ui, &modell))
             .inner;
         let position = self.position_text();
-        if !position.is_empty() {
+        let mut werkzeug = None;
+        if !position.is_empty() || self.session.is_some() {
+            let knoepfe = self.tool_buttons();
             egui::Panel::bottom("lumen-status").show(ui, |ui| {
-                let r = ui.label(RichText::new(&position).color(theme::STONE_400));
-                ui::a11y::set_test_id(ui.ctx(), r.id, ids::EDITOR_FOLDER_POSITION);
+                if self.session.is_some() {
+                    werkzeug = ui::tool_row(ui, &knoepfe);
+                }
+                if !position.is_empty() {
+                    let r = ui.label(RichText::new(&position).color(theme::STONE_400));
+                    ui::a11y::set_test_id(ui.ctx(), r.id, ids::EDITOR_FOLDER_POSITION);
+                }
             });
         }
-        let (leer, schliessen, banner_befehl) = egui::CentralPanel::default()
+        let eingabe = self.viewport_input();
+        let (leer, schliessen, banner_befehl, ansicht) = egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(theme::STONE_950))
             .show(ui, |ui| {
-                let (s, b) = self.draw_banners(ui);
-                let leer = if self.draw_image(ui) {
-                    false
-                } else {
-                    ui::empty_state(ui, self.drop_hint)
+                let flaeche = ui.available_rect_before_wrap();
+                let (ansicht, leer) = match &eingabe {
+                    Some(e) => (Some(viewport::show(ui, &mut self.view_ui, e)), false),
+                    None => (None, ui::empty_state(ui, self.drop_hint)),
                 };
-                (leer, s, b)
+                // Banner liegen oben ueber dem Bild (spaeter gezeichnet =
+                // ihre Knoepfe bekommen den Klick vor dem Viewport).
+                let mut oben = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(flaeche.shrink(8.0))
+                        .layout(egui::Layout::top_down(egui::Align::Center)),
+                );
+                let (s, b) = self.draw_banners(&mut oben);
+                (leer, s, b, ansicht)
             })
             .inner;
+        self.image_rect = ansicht.and_then(|a| a.image_rect);
+        if let Some(a) = ansicht {
+            let now = self.clock.now();
+            for _ in 0..a.interactions {
+                self.interaction(now);
+            }
+            if let Some(uv) = a.picked {
+                self.pick_at(uv);
+            }
+        }
         if let Some(k) = schliessen {
             self.dismiss_banner(k);
         }
-        let befehl = menu.or(banner_befehl).or(leer.then_some(cmd::FILE_OPEN));
+        let befehl = menu
+            .or(banner_befehl)
+            .or(werkzeug)
+            .or(leer.then_some(cmd::FILE_OPEN));
         if let Some(c) = befehl.and_then(|c| self.dispatch(c))
             && c == cmd::FILE_QUIT
         {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        // Bestellter Readback: `logic()` stellt ihn im naechsten Frame.
+        if self.readback_wanted.is_some() {
+            ui.ctx().request_repaint();
         }
     }
 

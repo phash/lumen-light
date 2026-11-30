@@ -5,6 +5,8 @@ use std::path::PathBuf;
 
 use egui_kittest::kittest::{Queryable, by};
 use egui_kittest::{Harness, Node};
+use lumen::LumenApp;
+use lumen::render::FakeRenderer;
 
 /// Repo-Wurzel fuer Laufzeit-Pfade: `LUMEN_REPO_ROOT`, sonst relativ zum
 /// Crate (wie lumen-core `tests/common::repo_root`).
@@ -32,6 +34,22 @@ pub fn by_test_id<'t, S>(harness: &'t Harness<'_, S>, id: &'t str) -> Node<'t> {
 /// Wie `by_test_id`, aber `None`, wenn es den Knoten nicht gibt.
 pub fn query_by_test_id<'t, S>(harness: &'t Harness<'_, S>, id: &'t str) -> Option<Node<'t>> {
     harness.query(by().predicate(move |n| n.author_id() == Some(id)))
+}
+
+/// Ein Frame mit Eingabe (Ruling 16): `f` legt Ereignisse in die Eingabe
+/// des Harness, dann laeuft `raw_input_hook` der App darauf (kittest ruft
+/// ihn nicht, nur eframe), dann `step()`.
+pub fn step_with_hook(
+    h: &mut Harness<'_, LumenApp<FakeRenderer>>,
+    f: impl FnOnce(&mut egui::RawInput),
+) {
+    use eframe::App as _;
+    f(h.input_mut());
+    let mut raw = std::mem::take(h.input_mut());
+    let ctx = h.ctx.clone();
+    h.state_mut().raw_input_hook(&ctx, &mut raw);
+    *h.input_mut() = raw;
+    h.step();
 }
 
 /// Temp-Ordner unter `std::env::temp_dir()` mit PID und Testname; beim

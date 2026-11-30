@@ -4,7 +4,9 @@
 //! ihm (`MenuModel`).
 
 pub mod a11y;
+pub mod compare;
 pub mod ids;
+pub mod viewport;
 
 use egui::{Align, Button, Layout, RichText, Sense, Shape, Stroke, Ui, vec2};
 use lumen_core::editor::keys::cmd;
@@ -206,4 +208,35 @@ pub fn empty_state(ui: &mut Ui, drop_hint: bool) -> bool {
     );
     ui.allocate_rect(rect, Sense::hover());
     geklickt
+}
+
+/// Ein Werkzeugknopf (Befehl, Texte, Test-ID, Zustand).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ToolButton {
+    pub command: &'static str,
+    pub label: &'static str,
+    pub tooltip: &'static str,
+    pub test_id: &'static str,
+    pub enabled: bool,
+    /// Umschalter ist an (Vergleich, Pipette).
+    pub selected: bool,
+}
+
+/// Knopfreihe; liefert den Befehl des geklickten Knopfes. Vorlaeufig bis
+/// zur Werkzeugleiste (Task 16b, `ui/toolbar.rs`).
+pub fn tool_row(ui: &mut Ui, knoepfe: &[ToolButton]) -> Option<&'static str> {
+    ui.horizontal(|ui| {
+        let mut out = None;
+        for k in knoepfe {
+            let r = ui
+                .add_enabled(k.enabled, Button::new(k.label).selected(k.selected))
+                .on_hover_text(k.tooltip);
+            a11y::set_test_id(ui.ctx(), r.id, k.test_id);
+            if r.clicked() {
+                out = Some(k.command);
+            }
+        }
+        out
+    })
+    .inner
 }

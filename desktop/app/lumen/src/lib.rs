@@ -1,10 +1,11 @@
 //! Lumen Desktop: Editor-App (N3, Spec `2026-11-30-n3-editor-ui-design.md`).
 //!
 //! `lib.rs` traegt alle Module, `main.rs` ist duenn (Ruling 11), damit
-//! `tests/` die App ueber kittest steuern koennen. Stand Task 15: App mit
+//! `tests/` die App ueber kittest steuern koennen. Stand Task 16a: App mit
 //! Bildsitzung, Laden in Stufen, Ordner blaettern (`app::LumenApp<R>`)
-//! hinter dem Renderer-Trait und Autosave in die Begleitdatei
-//! (`autosave`).
+//! hinter dem Renderer-Trait, Autosave in die Begleitdatei (`autosave`),
+//! Viewport mit Zoom/Schwenk, Vergleich, Pipette und Auto-Ton/WB
+//! (`ui::viewport`, `ui::compare`).
 
 pub mod app;
 pub mod autosave;
