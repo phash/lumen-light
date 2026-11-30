@@ -827,6 +827,8 @@ name = "lumen-plugin-api"
 version = "0.1.0"
 dependencies = [
  "lumen-plugin-manifest",
+ "schemars",
+ "serde",
  "wit-parser",
 ]
 
@@ -836,6 +838,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "ed25519-dalek",
+ "lumen-plugin-api",
  "schemars",
  "semver",
  "serde",

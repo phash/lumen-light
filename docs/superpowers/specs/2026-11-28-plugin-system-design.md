@@ -766,7 +766,7 @@ gezeichnet. Was die eingebauten brauchen (Kurve, HSL-Tabs), bekommen Plugins auc
 
 ```rust
 pub enum Widget {
-    Slider { param: ParamId, log: bool },
+    Slider { param: ParamId, log: bool, swatch: Option<Rgb> },   // Farbpunkt #rrggbb (HSL)
     Stepper { param: ParamId },
     Checkbox { param: ParamId },
     Choice { param: ParamId, style: ChoiceStyle },   // Combo | Segmented
@@ -1128,7 +1128,7 @@ interface http {                                  // nur mit `net`
 interface ui-types {                              // = Rust Widget/Node
   use types.{localized};
   enum choice-style { combo, segmented }
-  record slider-w { param: string, log: bool }
+  record slider-w { param: string, log: bool, swatch: option<string> }   // swatch = #rrggbb
   record choice-w { param: string, style: choice-style }
   record button-w { label: localized, command: string }
   record section-w { title: localized, collapsible: bool, collapsed: bool }

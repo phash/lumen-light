@@ -6,6 +6,10 @@ license = "MIT OR Apache-2.0"
 publish.workspace = true
 description = "WIT-Paket lumen:plugin (Plugin-Schnittstelle, ohne Host)"
 
+[dependencies]
+serde.workspace = true
+schemars.workspace = true
+
 [dev-dependencies]
 wit-parser.workspace = true
 lumen-plugin-manifest.workspace = true

@@ -119,7 +119,7 @@ interface http {                                  // nur mit `net`
 interface ui-types {                              // = Rust Widget/Node
   use types.{localized};
   enum choice-style { combo, segmented }
-  record slider-w { param: string, log: bool }
+  record slider-w { param: string, log: bool, swatch: option<string> }   // swatch = #rrggbb
   record choice-w { param: string, style: choice-style }
   record button-w { label: localized, command: string }
   record section-w { title: localized, collapsible: bool, collapsed: bool }
