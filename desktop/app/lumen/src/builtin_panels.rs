@@ -239,11 +239,11 @@ fn text(s: &str) -> LocalizedStr {
     }
 }
 
-fn node(widget: Widget, visible: bool) -> Node {
+fn node(widget: Widget) -> Node {
     Node {
         parent: None,
         widget,
-        visible,
+        visible: true,
         enabled: true,
     }
 }
@@ -266,37 +266,27 @@ fn panel(id: &str, title: &str, after: Option<&str>, nodes: Vec<Node>) -> PanelD
     }
 }
 
-/// Licht: PV1-Hinweis mit Knopf (sichtbar genau bei `processVersion == 1`,
+/// Licht: PV1-Hinweis mit Knopf (vorhanden genau bei `processVersion == 1`,
 /// wie `EditorSidebar.tsx:229`), dann sechs Regler.
 fn describe_light(p: &ParamValues, _s: &EditorState) -> PanelDesc {
-    let pv1 = p.get(param::PROCESS_VERSION) == Some(1.0);
-    let mut nodes = vec![
-        node(
-            Widget::Label {
-                text: text(strings::PV1_NOTICE),
-            },
-            pv1,
-        ),
-        node(
-            Widget::Button {
-                label: text(strings::PV1_UPGRADE),
-                command: cmd::EDIT_UPGRADE_PROCESS_VERSION.to_owned(),
-            },
-            pv1,
-        ),
-    ];
-    nodes.extend(
-        LIGHT_KEYS
-            .iter()
-            .map(|k| node(slider(k.wire_name(), None), true)),
-    );
+    let mut nodes = Vec::new();
+    if p.get(param::PROCESS_VERSION) == Some(1.0) {
+        nodes.push(node(Widget::Label {
+            text: text(strings::PV1_NOTICE),
+        }));
+        nodes.push(node(Widget::Button {
+            label: text(strings::PV1_UPGRADE),
+            command: cmd::EDIT_UPGRADE_PROCESS_VERSION.to_owned(),
+        }));
+    }
+    nodes.extend(LIGHT_KEYS.iter().map(|k| node(slider(k.wire_name(), None))));
     panel(panel_id::LIGHT, strings::SECTION_LIGHT, None, nodes)
 }
 
 fn describe_color(_p: &ParamValues, _s: &EditorState) -> PanelDesc {
     let nodes = COLOR_KEYS
         .iter()
-        .map(|k| node(slider(k.wire_name(), None), true))
+        .map(|k| node(slider(k.wire_name(), None)))
         .collect();
     panel(
         panel_id::COLOR,
@@ -306,32 +296,23 @@ fn describe_color(_p: &ParamValues, _s: &EditorState) -> PanelDesc {
     )
 }
 
-/// Farben (HSL): Achs-Umschalter, je Achse acht Regler (nur die der
-/// gewaehlten sichtbar), Knopf „HSL zurücksetzen“.
+/// Farben (HSL): Achs-Umschalter, die acht Regler der gewaehlten Achse,
+/// Knopf „HSL zurücksetzen“.
 fn describe_hsl(p: &ParamValues, _s: &EditorState) -> PanelDesc {
     let achse = axis_from_value(p.get(param::HSL_AXIS).unwrap_or(0.0));
-    let mut nodes = vec![node(
-        Widget::Choice {
-            param: param::HSL_AXIS.to_owned(),
-            style: ChoiceStyle::Segmented,
-        },
-        true,
-    )];
-    for a in HslAxisKind::ALL {
-        for c in HslChannel::ALL {
-            nodes.push(node(
-                slider(hsl_param(a, c), Some(HSL_SWATCH[c.index()])),
-                a == achse,
-            ));
-        }
-    }
-    nodes.push(node(
-        Widget::Button {
-            label: text(strings::HSL_RESET),
-            command: panel_cmd::RESET_HSL.to_owned(),
-        },
-        true,
-    ));
+    let mut nodes = vec![node(Widget::Choice {
+        param: param::HSL_AXIS.to_owned(),
+        style: ChoiceStyle::Segmented,
+    })];
+    nodes.extend(
+        HslChannel::ALL
+            .iter()
+            .map(|c| node(slider(hsl_param(achse, *c), Some(HSL_SWATCH[c.index()])))),
+    );
+    nodes.push(node(Widget::Button {
+        label: text(strings::HSL_RESET),
+        command: panel_cmd::RESET_HSL.to_owned(),
+    }));
     panel(
         panel_id::HSL,
         strings::SECTION_HSL,
@@ -341,12 +322,9 @@ fn describe_hsl(p: &ParamValues, _s: &EditorState) -> PanelDesc {
 }
 
 fn describe_curve(_p: &ParamValues, _s: &EditorState) -> PanelDesc {
-    let nodes = vec![node(
-        Widget::Curve {
-            param: param::TONE_CURVE.to_owned(),
-        },
-        true,
-    )];
+    let nodes = vec![node(Widget::Curve {
+        param: param::TONE_CURVE.to_owned(),
+    })];
     panel(
         panel_id::CURVE,
         strings::SECTION_CURVE,
@@ -446,10 +424,12 @@ mod tests {
         p
     }
 
-    fn sichtbare_regler(d: &PanelDesc) -> Vec<String> {
+    /// Alle Regler-Knoten, auch unsichtbare: was `describe` nicht liefert,
+    /// gibt es nicht.
+    fn regler(d: &PanelDesc) -> Vec<String> {
+        assert!(d.nodes.iter().all(|n| n.visible), "{}", d.id);
         d.nodes
             .iter()
-            .filter(|n| n.visible)
             .filter_map(|n| match &n.widget {
                 Widget::Slider { param, .. } => Some(param.clone()),
                 _ => None,
@@ -503,11 +483,11 @@ mod tests {
             }
         }
         assert_eq!(
-            sichtbare_regler(&beschreibe(panel_id::LIGHT, &p)),
+            regler(&beschreibe(panel_id::LIGHT, &p)),
             LIGHT_KEYS.map(|k| k.wire_name().to_owned())
         );
         assert_eq!(
-            sichtbare_regler(&beschreibe(panel_id::COLOR, &p)),
+            regler(&beschreibe(panel_id::COLOR, &p)),
             COLOR_KEYS.map(|k| k.wire_name().to_owned())
         );
     }
@@ -517,19 +497,12 @@ mod tests {
         let mut p = params(&EditorState::new());
         p.set(param::HSL_AXIS, axis_value(HslAxisKind::Saturation));
         let d = beschreibe(panel_id::HSL, &p);
-        let sichtbar = sichtbare_regler(&d);
         let erwartet: Vec<String> = HslChannel::ALL
             .iter()
             .map(|c| format!("hsl.saturation.{}", c.wire_name()))
             .collect();
-        assert_eq!(sichtbar, erwartet);
-        // Alle 24 Regler sind Knoten, sichtbar nur die der Achse.
-        let alle = d
-            .nodes
-            .iter()
-            .filter(|n| matches!(n.widget, Widget::Slider { .. }))
-            .count();
-        assert_eq!(alle, 24);
+        // Nur die acht Regler der Achse sind Knoten, die anderen Achsen fehlen.
+        assert_eq!(regler(&d), erwartet);
         // Jeder HSL-Regler traegt seinen Farbpunkt.
         for n in &d.nodes {
             if let Widget::Slider { param, swatch, .. } = &n.widget {
@@ -539,11 +512,7 @@ mod tests {
         }
         // Ohne Param: Farbton.
         let d = beschreibe(panel_id::HSL, &params(&EditorState::new()));
-        assert!(
-            sichtbare_regler(&d)
-                .iter()
-                .all(|r| r.starts_with("hsl.hue."))
-        );
+        assert!(regler(&d).iter().all(|r| r.starts_with("hsl.hue.")));
         assert!(matches!(
             d.nodes[0].widget,
             Widget::Choice {
@@ -584,7 +553,7 @@ mod tests {
         assert_eq!(cache.describe_calls(panel_id::COLOR), 1);
         assert_eq!(cache.describe_calls(panel_id::CURVE), 1);
         assert!(
-            sichtbare_regler(cache.get(panel_id::HSL).unwrap())
+            regler(cache.get(panel_id::HSL).unwrap())
                 .iter()
                 .all(|r| r.starts_with("hsl.luminance."))
         );
@@ -592,13 +561,13 @@ mod tests {
 
     #[test]
     fn pv1_hinweis_nur_bei_pv1() {
+        // Alle Knoten, auch unsichtbare: ohne PV1 gibt es Hinweis und Knopf nicht.
         let sichtbar = |pv: Option<ProcessVersion>| {
             let mut s = EditorState::new();
             s.adjustments.process_version = pv;
             let d = beschreibe(panel_id::LIGHT, &params(&s));
             d.nodes
                 .iter()
-                .filter(|n| n.visible)
                 .filter_map(|n| match &n.widget {
                     Widget::Label { text } => Some(text.en.clone()),
                     Widget::Button { command, .. } => Some(command.clone()),
