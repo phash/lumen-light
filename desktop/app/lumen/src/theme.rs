@@ -14,6 +14,10 @@ pub const STONE_700: Color32 = Color32::from_rgb(0x44, 0x40, 0x3c);
 pub const STONE_500: Color32 = Color32::from_rgb(0x78, 0x71, 0x6c);
 pub const STONE_400: Color32 = Color32::from_rgb(0xa8, 0xa2, 0x9e);
 pub const STONE_200: Color32 = Color32::from_rgb(0xe7, 0xe5, 0xe4);
+/// Fehler-Banner (Web `bg-red-950/80`, `border-red-500/60`, `text-red-300`).
+pub const RED_950: Color32 = Color32::from_rgb(0x45, 0x0a, 0x0a);
+pub const RED_500: Color32 = Color32::from_rgb(0xef, 0x44, 0x44);
+pub const RED_300: Color32 = Color32::from_rgb(0xfc, 0xa5, 0xa5);
 /// Akzent fuer „nicht auf Standard“ und Fuellungen (Web `amber-500`).
 pub const AMBER: Color32 = Color32::from_rgb(0xf5, 0x9e, 0x0b);
 

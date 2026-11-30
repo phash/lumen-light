@@ -82,6 +82,8 @@ test_ids! {
     /// Knopf „Datei öffnen …“ im Leerzustand.
     EDITOR_OPEN_FILE = "editor-open-file";
     EDITOR_FOLDER_POSITION = "editor-folder-position";
+    /// Hervorhebung des Viewports beim Ziehen von Dateien (Spec „Öffnen“).
+    EDITOR_DROP_ZONE = "editor-drop-zone";
     MENU_FILE = "editor-menu-datei";
     MENU_EDIT = "editor-menu-bearbeiten";
     MENU_VIEW = "editor-menu-ansicht";

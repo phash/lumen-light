@@ -5,7 +5,9 @@
 //! Bildsitzung, Laden in Stufen, Ordner blaettern (`app::LumenApp<R>`)
 //! hinter dem Renderer-Trait, Autosave in die Begleitdatei (`autosave`),
 //! Viewport mit Zoom/Schwenk, Vergleich, Pipette und Auto-Ton/WB
-//! (`ui::viewport`, `ui::compare`).
+//! (`ui::viewport`, `ui::compare`), Werkzeugleiste, Banner, Menueleiste
+//! und Oeffnen per Dialog und Ablegen (`ui::toolbar`, `ui::banners`,
+//! `ui::menubar`, `open_ui`).
 
 pub mod app;
 pub mod autosave;
@@ -19,6 +21,7 @@ pub mod fonts;
 pub mod io_worker;
 pub mod keymap;
 pub mod loader;
+pub mod open_ui;
 pub mod render;
 pub mod session;
 pub mod settings;
@@ -65,7 +68,7 @@ pub fn run(args: cli::Args) -> eframe::Result {
                 proxy_edge_override: None,
                 open_tweak: None,
                 restart_spawner: None,
-                file_dialog: None,
+                file_dialog: Some(Box::new(open_ui::RfdDialog::new(cc))),
             };
             Ok(Box::new(LumenApp::new(cc, deps)))
         }),

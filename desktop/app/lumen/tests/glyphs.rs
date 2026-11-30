@@ -6,6 +6,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use egui::{Context, FontFamily, FontId, MissingGlyphPolicy, RawInput};
 use lumen::commands::{CommandBus, CommandEnv};
+use lumen::session::{Banner, BannerAction, BannerKind, banner_cmd};
 use lumen::ui::ids;
 use lumen::{fonts, strings, ui};
 use lumen_core::adjustments::ADJUSTMENTS;
@@ -87,7 +88,8 @@ fn alle_ui_texte_haben_glyphen() {
 }
 
 /// Ein Durchlauf mit den egui-Widgets, die die App nutzt, plus Menueleiste,
-/// allen Menueinhalten und dem Leerzustand.
+/// allen Menueinhalten, dem Leerzustand, der Werkzeugleiste, allen Bannern
+/// (mit Spinner, Knopf und ✕) und der Ablage-Hervorhebung.
 fn widgets_zeichnen(ui: &mut egui::Ui) {
     egui::CollapsingHeader::new(strings::SECTION_LIGHT)
         .default_open(true)
@@ -130,6 +132,58 @@ fn widgets_zeichnen(ui: &mut egui::Ui) {
     }
     let _ = ui::empty_state(ui, true);
     let _ = ui::empty_state(ui, false);
+    let flaeche = ui.max_rect();
+    for an in [false, true] {
+        let leiste = ui::toolbar::ToolbarModel::new(
+            &bus,
+            &env,
+            verlauf,
+            &ui::viewport::ViewUi::default(),
+            an,
+            an,
+        );
+        let _ = ui::toolbar::show(ui, flaeche, &leiste);
+    }
+    let arten = [
+        BannerKind::Error,
+        BannerKind::Decoding,
+        BannerKind::CameraInfo,
+        BannerKind::He,
+        BannerKind::PendingStages,
+        BannerKind::Sidecar,
+        BannerKind::Restart,
+        BannerKind::Software,
+        BannerKind::DialogMissing,
+    ];
+    let banner: Vec<Banner> = arten
+        .iter()
+        .map(|k| {
+            let mut b = Banner::new(*k, strings::SIDECAR_OTHER_IMAGE, true);
+            b.actions.push(BannerAction {
+                label: strings::SIDECAR_APPLY_ANYWAY,
+                command: banner_cmd::SIDECAR_APPLY_ANYWAY,
+                test_id: ids::SIDECAR_APPLY_ANYWAY,
+            });
+            b
+        })
+        .collect();
+    let position = format!(
+        "{}{}{}",
+        strings::EMPTY_CLI_HINT,
+        strings::POSITION_SEPARATOR,
+        strings::POSITION_UNKNOWN
+    );
+    let _ = ui::banners::show(
+        ui,
+        flaeche,
+        &ui::banners::BannerView {
+            banners: &banner,
+            save_failed: true,
+            position: &position,
+            toolbar: true,
+        },
+    );
+    ui::drop_zone(ui, flaeche);
 }
 
 #[test]

@@ -14,10 +14,9 @@
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::SystemTime;
 
-use egui::RichText;
 use lumen_core::adjustments::AdjustmentKey;
 use lumen_core::auto_adjust::{
     ANALYSIS_SIZE, analyze_pixels, area_average_rgba, compute_auto_tone, compute_auto_wb,
@@ -34,7 +33,8 @@ use lumen_raw::{DecoderRegistry, OpenOptions, RawError, proxy_long_edge};
 use lumen_sidecar::{Fingerprint, Loaded, SidecarFile, rfc3339_utc_millis};
 
 use crate::autosave::{
-    AutosaveQueue, Block, FingerprintOutcome, LoadInfo, WRITER, WriteOrder, WriteOutcome,
+    AutosaveQueue, Block, FingerprintOutcome, LoadInfo, SaveStatus, WRITER, WriteOrder,
+    WriteOutcome,
 };
 use crate::clock::{Clock, FakeClock, Millis};
 use crate::commands::{CommandBus, CommandEnv};
@@ -42,6 +42,7 @@ use crate::events::{AppEvent, EventBus};
 use crate::folder::{FolderList, NavDir, is_raw_ext};
 use crate::io_worker::{IoJob, IoResult, IoWorker, Waker};
 use crate::loader::{Loader, LoaderEvent};
+use crate::open_ui::{dialog_start_dir, drop_hint_visible, first_openable};
 use crate::render::{PreparedKind, ReadbackRequest, RenderError, Renderer, Target};
 use crate::session::{
     Banner, BannerAction, BannerKind, OpenOrigin, RebuildTimer, Session, Stage, banner_cmd,
@@ -49,7 +50,7 @@ use crate::session::{
 };
 use crate::settings::{Settings, SettingsWriter};
 use crate::ui::viewport::{self, ViewUi, ViewportInput};
-use crate::ui::{self, ids};
+use crate::ui::{self, banners, ids, toolbar};
 use crate::{START_WINDOW_SIZE, cli, strings, theme};
 
 /// Wofuer ein Readback von `out_full` laeuft (Spec „Auto-Ton und Auto-WB“,
@@ -73,8 +74,9 @@ pub trait RestartSpawner {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DialogMissing;
 
-/// Dateidialog (echt: `RfdDialog`, Task 16b).
-pub trait FileDialogPort {
+/// Dateidialog (echt: `open_ui::RfdDialog`). `pick` laeuft auf einem
+/// kurzlebigen Thread (`lumen-dialog`), nie auf dem UI-Thread.
+pub trait FileDialogPort: Send + Sync {
     fn pick(&self, start: Option<PathBuf>) -> Result<Option<PathBuf>, DialogMissing>;
 }
 
@@ -112,6 +114,12 @@ impl<R> AppDeps<R> {
             file_dialog: None,
         }
     }
+}
+
+/// Ergebnis eines Dialog- oder Ablege-Threads.
+enum OpenUiResult {
+    Dialog(Result<Option<PathBuf>, DialogMissing>),
+    Drop(Option<PathBuf>),
 }
 
 /// Ordner des offenen Bildes und Position darin.
@@ -208,7 +216,21 @@ pub struct LumenApp<R: Renderer> {
     histogram_wait: bool,
     title: String,
     restart_spawner: Option<Box<dyn RestartSpawner>>,
-    file_dialog: Option<Box<dyn FileDialogPort>>,
+    file_dialog: Option<Arc<dyn FileDialogPort>>,
+    /// Weckt den UI-Thread (Worker, Dialog, Ablegen).
+    waker: Waker,
+    /// Ergebnisse der Dialog- und Ablege-Threads.
+    open_tx: mpsc::Sender<OpenUiResult>,
+    open_rx: mpsc::Receiver<OpenUiResult>,
+    /// Ein Dateidialog ist offen (ein zweiter wird nicht gestartet).
+    dialog_open: bool,
+    /// Pass, dessen abgelegte Dateien schon verarbeitet sind (verdeckt ruft
+    /// eframe `logic()` mit der Eingabe des letzten Passes erneut).
+    drop_pass: Option<u64>,
+    /// Der Bypass-Knopf der Werkzeugleiste wird gehalten.
+    bypass_button: bool,
+    /// Ausgeloeste Befehle in Reihenfolge (Tests, Diagnose).
+    dispatch_log: Vec<&'static str>,
 }
 
 /// Schriften, Thema und egui-Optionen (Spec „Zoom und Schwenken“: kein
@@ -222,10 +244,11 @@ pub fn setup_context(ctx: &egui::Context) {
 /// Drag & Drop ist nur ohne nativen Wayland-Backend moeglich (winit 0.30.13).
 fn drop_hint_from(cc: &eframe::CreationContext<'_>) -> bool {
     use wgpu::rwh::{HasWindowHandle, RawWindowHandle};
-    !matches!(
+    let wayland = matches!(
         cc.window_handle().map(|h| h.as_raw()),
         Ok(RawWindowHandle::Wayland(_))
-    )
+    );
+    drop_hint_visible(std::env::var_os("WAYLAND_DISPLAY").as_deref(), wayland)
 }
 
 fn viewport_of(ctx: &egui::Context) -> ([u32; 2], f32) {
@@ -251,19 +274,6 @@ fn other_image_banner() -> Banner {
     b
 }
 
-fn banner_test_id(k: BannerKind) -> &'static str {
-    match k {
-        BannerKind::Error | BannerKind::DialogMissing => ids::EDITOR_ERROR,
-        BannerKind::Decoding => ids::EDITOR_DECODING,
-        BannerKind::CameraInfo => ids::EDITOR_CAMERA_INFO,
-        BannerKind::He => ids::EDITOR_HE_NOTICE,
-        BannerKind::PendingStages => ids::EDITOR_PENDING_STAGES,
-        BannerKind::Sidecar => ids::EDITOR_SIDECAR_NOTICE,
-        BannerKind::Restart => ids::EDITOR_RESTART_NOTICE,
-        BannerKind::Software => ids::EDITOR_SOFTWARE_NOTICE,
-    }
-}
-
 impl<R: Renderer> LumenApp<R> {
     pub fn new(cc: &eframe::CreationContext<'_>, deps: AppDeps<R>) -> Self {
         let ctx = cc.egui_ctx.clone();
@@ -277,7 +287,7 @@ impl<R: Renderer> LumenApp<R> {
             Arc::clone(&waker),
             deps.open_tweak,
         );
-        let io = match IoWorker::new(deps.data_dir, waker) {
+        let io = match IoWorker::new(deps.data_dir, Arc::clone(&waker)) {
             Ok(w) => w,
             // Ohne Thread laesst sich nichts lesen oder schreiben; ein
             // Fortfahren ohne Begleitdateien waere stiller Datenverlust.
@@ -288,6 +298,7 @@ impl<R: Renderer> LumenApp<R> {
             eprintln!("{w}");
         }
         let (vp, dpr) = viewport_of(&ctx);
+        let (open_tx, open_rx) = mpsc::channel();
         let mut app = LumenApp {
             drop_hint,
             last_command: None,
@@ -325,7 +336,14 @@ impl<R: Renderer> LumenApp<R> {
             histogram_wait: false,
             title: strings::APP_NAME.to_owned(),
             restart_spawner: deps.restart_spawner,
-            file_dialog: deps.file_dialog,
+            file_dialog: deps.file_dialog.map(Arc::from),
+            waker,
+            open_tx,
+            open_rx,
+            dialog_open: false,
+            drop_pass: None,
+            bypass_button: false,
+            dispatch_log: Vec::new(),
         };
         if let Some(p) = deps.start.paths.into_iter().next() {
             app.start_probe = Some(p.clone());
@@ -368,7 +386,9 @@ impl<R: Renderer> LumenApp<R> {
         let env = self.command_env();
         let c = self.commands.dispatch(id, &env)?;
         self.last_command = Some(c);
+        self.dispatch_log.push(c);
         match c {
+            cmd::FILE_OPEN => self.start_dialog(),
             cmd::EDIT_UNDO => self.undo(),
             cmd::EDIT_REDO => self.redo(),
             cmd::EDIT_RESET_ALL => self.reset_all(),
@@ -398,6 +418,16 @@ impl<R: Renderer> LumenApp<R> {
     }
 
     // ----- Testzugriffe -----
+
+    /// Ausgeloeste Befehle in Reihenfolge.
+    pub fn dispatch_log(&self) -> &[&'static str] {
+        &self.dispatch_log
+    }
+
+    /// Aktueller Fenstertitel („DSC_0001.NEF – Lumen“, ohne Bild „Lumen“).
+    pub fn window_title(&self) -> &str {
+        &self.title
+    }
 
     pub fn state(&self) -> &EditorState {
         &self.state
@@ -666,6 +696,112 @@ impl<R: Renderer> LumenApp<R> {
         self.readback_wanted = Some((ReadbackPurpose::Picker, ReadbackRequest::Texel(texel)));
     }
 
+    // ----- Oeffnen per Dialog und Ablegen -----
+
+    /// Merkt den Ordner des offenen Bildes als zuletzt genutzten (Dialog-
+    /// Startordner), sobald das Bild wirklich etwas zeigt.
+    fn remember_folder(&mut self) {
+        let Some(dir) = self
+            .session
+            .as_ref()
+            .and_then(|s| s.path.parent())
+            .filter(|d| !d.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+        else {
+            return;
+        };
+        if self.settings.last_folder.as_deref() != Some(dir.as_path()) {
+            self.update_settings(|s| s.set_last_folder(&dir));
+        }
+    }
+
+    /// Startet einen kurzlebigen Thread; sein Ergebnis holt `tick_logic`.
+    fn spawn_open_ui(&self, name: &str, f: impl FnOnce() -> OpenUiResult + Send + 'static) -> bool {
+        let tx = self.open_tx.clone();
+        let wecker = Arc::clone(&self.waker);
+        std::thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(move || {
+                let _ = tx.send(f());
+                wecker();
+            })
+            .is_ok()
+    }
+
+    /// Dateidialog (Strg+O, Menue, Knopf im Leerzustand) auf einem eigenen
+    /// Thread; laeuft schon einer, zaehlt der Aufruf nicht.
+    fn start_dialog(&mut self) {
+        if self.dialog_open {
+            return;
+        }
+        let start = dialog_start_dir(
+            &self.settings,
+            self.session.as_ref().map(|s| s.path.as_path()),
+        );
+        let gestartet = match self.file_dialog.clone() {
+            Some(d) => {
+                // Eine Panik im Dialog-Backend darf `dialog_open` nicht fuer
+                // immer setzen: sie zaehlt wie „kein Dialog verfuegbar“.
+                self.spawn_open_ui("lumen-dialog", move || {
+                    let r =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| d.pick(start)));
+                    OpenUiResult::Dialog(r.unwrap_or(Err(DialogMissing)))
+                })
+            }
+            None => false,
+        };
+        if gestartet {
+            self.dialog_open = true;
+        } else {
+            self.dialog_missing();
+        }
+    }
+
+    fn dialog_missing(&mut self) {
+        self.set_banner(Banner::new(
+            BannerKind::DialogMissing,
+            strings::ERR_DIALOG_MISSING,
+            true,
+        ));
+    }
+
+    /// Abgelegte Dateien dieses Passes (einmal je Pass): das erste oeffenbare
+    /// Ziel wird auf einem eigenen Thread bestimmt (ein Ordner wird gelesen).
+    fn take_dropped(&mut self, ctx: &egui::Context) {
+        let pass = ctx.cumulative_pass_nr();
+        if self.drop_pass == Some(pass) {
+            return;
+        }
+        self.drop_pass = Some(pass);
+        let pfade: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect()
+        });
+        if !pfade.is_empty() {
+            self.spawn_open_ui("lumen-drop", move || {
+                OpenUiResult::Drop(first_openable(&pfade))
+            });
+        }
+    }
+
+    fn on_open_ui(&mut self, r: OpenUiResult) {
+        match r {
+            OpenUiResult::Dialog(r) => {
+                self.dialog_open = false;
+                match r {
+                    Ok(Some(p)) => self.open(p),
+                    Ok(None) => {}
+                    Err(DialogMissing) => self.dialog_missing(),
+                }
+            }
+            OpenUiResult::Drop(Some(p)) => self.open(p),
+            OpenUiResult::Drop(None) => {}
+        }
+    }
+
     // ----- Oeffnen und Blaettern -----
 
     /// Lange Kante des Proxys fuer die aktuelle Fenstergroesse.
@@ -805,6 +941,10 @@ impl<R: Renderer> LumenApp<R> {
             eprintln!("{}{e}", strings::SETTINGS_WRITE_FAILED_PREFIX);
         }
         self.on_focus_events(ctx, now);
+        self.take_dropped(ctx);
+        while let Ok(r) = self.open_rx.try_recv() {
+            self.on_open_ui(r);
+        }
         while let Some(r) = self.io.try_recv() {
             self.on_io(r, now);
         }
@@ -972,6 +1112,9 @@ impl<R: Renderer> LumenApp<R> {
                         PreparedKind::Proxy => s.proxy_installed = true,
                     }
                 }
+                if kind == PreparedKind::Preview {
+                    self.remember_folder();
+                }
                 if kind == PreparedKind::Proxy {
                     // Neuer Proxy: auch die Vorher-Seite neu (Spec „Vergleich“).
                     self.dirty = true;
@@ -1001,6 +1144,7 @@ impl<R: Renderer> LumenApp<R> {
             && c.is_high_efficiency()
         {
             s.stage = Stage::He;
+            self.remember_folder();
             self.clear_stale();
             self.remove_banner(BannerKind::Decoding);
             self.set_banner(Banner::new(BannerKind::He, strings::HE_NOTICE, false));
@@ -1042,6 +1186,10 @@ impl<R: Renderer> LumenApp<R> {
         }
         s.stage = Stage::Editable;
         let path = s.path.clone();
+        self.remember_folder();
+        let Some(s) = self.session.as_mut() else {
+            return;
+        };
         let file_size = s.file_size;
         let name = s.file_name();
         let (fingerprint, finished) = (s.fingerprint, s.finished);
@@ -1644,7 +1792,7 @@ impl<R: Renderer> LumenApp<R> {
     }
 
     /// Menueleiste aus dem Befehlsbus.
-    fn menu_model(&self) -> ui::MenuModel {
+    pub fn menu_model(&self) -> ui::MenuModel {
         ui::MenuModel::new(
             &self.commands,
             &self.command_env(),
@@ -1656,41 +1804,6 @@ impl<R: Renderer> LumenApp<R> {
     }
 
     // ----- Zeichnen -----
-
-    fn draw_banners(&self, ui: &mut egui::Ui) -> (Option<BannerKind>, Option<&'static str>) {
-        let mut schliessen = None;
-        let mut befehl = None;
-        for b in &self.banners {
-            ui.horizontal(|ui| {
-                let farbe = if b.kind == BannerKind::Error {
-                    theme::STONE_200
-                } else {
-                    theme::STONE_400
-                };
-                let r = ui.label(RichText::new(&b.text).color(farbe));
-                ui::a11y::set_test_id(ui.ctx(), r.id, banner_test_id(b.kind));
-                for a in &b.actions {
-                    let k = ui.button(a.label);
-                    ui::a11y::set_test_id(ui.ctx(), k.id, a.test_id);
-                    if k.clicked() {
-                        befehl = Some(a.command);
-                    }
-                }
-                if b.closable {
-                    let k = ui
-                        .button(strings::BANNER_DISMISS)
-                        .on_hover_text(strings::BANNER_DISMISS_LABEL);
-                    if b.kind == BannerKind::Error {
-                        ui::a11y::set_test_id(ui.ctx(), k.id, ids::EDITOR_ERROR_DISMISS);
-                    }
-                    if k.clicked() {
-                        schliessen = Some(b.kind);
-                    }
-                }
-            });
-        }
-        (schliessen, befehl)
-    }
 
     /// Was der Viewport zeigt: Proxy-Render (beim Ziehen der Drag-Render),
     /// sonst Vorschau, sonst das alte Bild abgedunkelt; `None` ohne etwas
@@ -1728,46 +1841,19 @@ impl<R: Renderer> LumenApp<R> {
         })
     }
 
-    /// Ansichtswerkzeuge (Auto-Ton, Auto-WB, Vergleich, Pipette); alle
-    /// ueber den Befehlsbus. Die volle Werkzeugleiste kommt mit Task 16b.
-    fn tool_buttons(&self) -> Vec<ui::ToolButton> {
-        let env = self.command_env();
-        let an = |c: &str| self.commands.is_enabled(c, &env);
-        let frei = !self.auto_busy();
-        vec![
-            ui::ToolButton {
-                command: cmd::EDIT_AUTO_TONE,
-                label: strings::TOOLBAR_AUTO_TONE,
-                tooltip: strings::TOOLBAR_AUTO_TONE_TOOLTIP,
-                test_id: ids::EDITOR_AUTO_TONE,
-                enabled: an(cmd::EDIT_AUTO_TONE) && frei,
-                selected: false,
+    /// Werkzeugleiste aus Befehlsbus, Verlauf und Ansicht.
+    fn toolbar_model(&self) -> toolbar::ToolbarModel {
+        toolbar::ToolbarModel::new(
+            &self.commands,
+            &self.command_env(),
+            ui::HistoryAvail {
+                can_undo: self.state.can_undo(),
+                can_redo: self.state.can_redo(),
             },
-            ui::ToolButton {
-                command: cmd::EDIT_AUTO_WB,
-                label: strings::TOOLBAR_AUTO_WB,
-                tooltip: strings::TOOLBAR_AUTO_WB_TOOLTIP,
-                test_id: ids::EDITOR_AUTO_WB,
-                enabled: an(cmd::EDIT_AUTO_WB) && frei,
-                selected: false,
-            },
-            ui::ToolButton {
-                command: cmd::VIEW_COMPARE,
-                label: strings::TOOLBAR_COMPARE,
-                tooltip: strings::TOOLBAR_COMPARE_TOOLTIP,
-                test_id: ids::EDITOR_COMPARE_TOGGLE,
-                enabled: an(cmd::VIEW_COMPARE),
-                selected: self.view_ui.compare,
-            },
-            ui::ToolButton {
-                command: cmd::VIEW_WB_PICKER,
-                label: strings::TOOLBAR_WB_PICKER,
-                tooltip: strings::TOOLBAR_WB_PICKER_TOOLTIP,
-                test_id: ids::EDITOR_WB_PICKER,
-                enabled: an(cmd::VIEW_WB_PICKER),
-                selected: self.view_ui.wb_picker,
-            },
-        ]
+            &self.view_ui,
+            self.auto_busy(),
+            self.state.bypass,
+        )
     }
 }
 
@@ -1781,22 +1867,13 @@ impl<R: Renderer> eframe::App for LumenApp<R> {
         let menu = egui::Panel::top("lumen-menu")
             .show(ui, |ui| ui::menu_bar(ui, &modell))
             .inner;
-        let position = self.position_text();
-        let mut werkzeug = None;
-        if !position.is_empty() || self.session.is_some() {
-            let knoepfe = self.tool_buttons();
-            egui::Panel::bottom("lumen-status").show(ui, |ui| {
-                if self.session.is_some() {
-                    werkzeug = ui::tool_row(ui, &knoepfe);
-                }
-                if !position.is_empty() {
-                    let r = ui.label(RichText::new(&position).color(theme::STONE_400));
-                    ui::a11y::set_test_id(ui.ctx(), r.id, ids::EDITOR_FOLDER_POSITION);
-                }
-            });
-        }
         let eingabe = self.viewport_input();
-        let (leer, schliessen, banner_befehl, ansicht) = egui::CentralPanel::default()
+        // Werkzeugleiste nur mit Bild (Spec „Werkzeugleiste“).
+        let leiste = eingabe.is_some().then(|| self.toolbar_model());
+        let position = self.position_text();
+        let gespeichert_nicht = matches!(self.autosave.status(), SaveStatus::Failed { .. });
+        let ziehen = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
+        let (leer, banner_aus, leiste_aus, ansicht) = egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(theme::STONE_950))
             .show(ui, |ui| {
                 let flaeche = ui.available_rect_before_wrap();
@@ -1804,15 +1881,23 @@ impl<R: Renderer> eframe::App for LumenApp<R> {
                     Some(e) => (Some(viewport::show(ui, &mut self.view_ui, e)), false),
                     None => (None, ui::empty_state(ui, self.drop_hint)),
                 };
-                // Banner liegen oben ueber dem Bild (spaeter gezeichnet =
-                // ihre Knoepfe bekommen den Klick vor dem Viewport).
-                let mut oben = ui.new_child(
-                    egui::UiBuilder::new()
-                        .max_rect(flaeche.shrink(8.0))
-                        .layout(egui::Layout::top_down(egui::Align::Center)),
+                // Ueber dem Bild (spaeter gezeichnet = ihre Knoepfe bekommen
+                // den Klick vor dem Viewport).
+                let leiste_aus = leiste.as_ref().map(|m| toolbar::show(ui, flaeche, m));
+                let banner_aus = banners::show(
+                    ui,
+                    flaeche,
+                    &banners::BannerView {
+                        banners: &self.banners,
+                        save_failed: gespeichert_nicht,
+                        position: &position,
+                        toolbar: leiste.is_some(),
+                    },
                 );
-                let (s, b) = self.draw_banners(&mut oben);
-                (leer, s, b, ansicht)
+                if ziehen {
+                    ui::drop_zone(ui, flaeche);
+                }
+                (leer, banner_aus, leiste_aus, ansicht)
             })
             .inner;
         self.image_rect = ansicht.and_then(|a| a.image_rect);
@@ -1825,12 +1910,23 @@ impl<R: Renderer> eframe::App for LumenApp<R> {
                 self.pick_at(uv);
             }
         }
-        if let Some(k) = schliessen {
+        if let Some(k) = banner_aus.dismiss {
             self.dismiss_banner(k);
         }
+        // Bypass-Knopf: an beim Halten, aus beim Loslassen (Loslassen ist
+        // nie gesperrt).
+        let halten = leiste_aus.is_some_and(|l| l.bypass_hold);
+        if halten != self.bypass_button {
+            self.bypass_button = halten;
+            self.dispatch(if halten {
+                cmd::VIEW_BYPASS_ON
+            } else {
+                cmd::VIEW_BYPASS_OFF
+            });
+        }
         let befehl = menu
-            .or(banner_befehl)
-            .or(werkzeug)
+            .or(banner_aus.command)
+            .or(leiste_aus.and_then(|l| l.command))
             .or(leer.then_some(cmd::FILE_OPEN));
         if let Some(c) = befehl.and_then(|c| self.dispatch(c))
             && c == cmd::FILE_QUIT

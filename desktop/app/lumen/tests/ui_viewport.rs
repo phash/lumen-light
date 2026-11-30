@@ -649,6 +649,10 @@ fn balken_mit_pfeilen() {
     t.step();
     by_test_id(&t.h, ids::COMPARE_BAR).focus();
     t.step();
+    // egui setzt den Fokus-Filter (Pfeile bleiben beim Balken) erst ab dem
+    // zweiten Frame mit Fokus; davor wandert ein Pfeil zum naechsten Widget
+    // rechts (seit Task 16b die Werkzeugleiste).
+    t.step();
     assert!(by_test_id(&t.h, ids::COMPARE_BAR).is_focused());
     t.taste(egui::Key::ArrowRight, Modifiers::NONE);
     assert!((t.h.state().view_ui().split_x - 0.51).abs() < 1e-12);
