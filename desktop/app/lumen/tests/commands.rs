@@ -1,7 +1,11 @@
 //! Befehlsbus (Spec „Plugin-Nahtstellen“, Plan Task 12).
 
+mod common;
+
+use egui_kittest::kittest::{NodeT, Queryable, by};
 use lumen::commands::{Command, CommandBus, CommandContext, CommandEnv, CommandSource};
 use lumen::strings;
+use lumen::ui::{self, HistoryAvail, Menu, MenuModel};
 use lumen_core::editor::keys::cmd;
 
 /// Alle `cmd`-Konstanten (lumen-core, Builder-Ruling 6).
@@ -235,4 +239,74 @@ fn kuerzel_im_menue() {
     );
     assert_eq!(bus.shortcut_label(cmd::FILE_QUIT), None);
     assert_eq!(bus.shortcut_label(cmd::HELP_ABOUT), None);
+}
+
+/// Review Task 12: die Menueleiste kommt aus dem Bus (Eintraege, Titel,
+/// Reihenfolge, Kuerzel, Freischaltung), nicht aus einer zweiten Liste. Der
+/// Verlauf (Rueckgaengig/Wiederherstellen moeglich) kommt nur obendrauf.
+#[test]
+fn menue_folgt_dem_bus() {
+    let bus = CommandBus::builtin();
+    let beide = HistoryAvail {
+        can_undo: true,
+        can_redo: true,
+    };
+    let faelle = [
+        (env(0, false), beide),
+        // HE: Bild offen, nicht bearbeitbar; Verlauf allein schaltet nichts frei.
+        (env(1, false), beide),
+        (
+            env(1, true),
+            HistoryAvail {
+                can_undo: true,
+                can_redo: false,
+            },
+        ),
+        (env(1, true), HistoryAvail::default()),
+    ];
+    for (e, verlauf) in faelle {
+        let modell = MenuModel::new(&bus, &e, verlauf);
+        let mut erwartet = Vec::new();
+        for m in Menu::ALL {
+            let ids: Vec<&str> = modell.entries(m).iter().map(|x| x.id).collect();
+            let vom_bus: Vec<&str> = bus.menu(m.label()).iter().map(|c| c.id).collect();
+            assert_eq!(ids, vom_bus, "{m:?}");
+            for x in modell.entries(m) {
+                let c = bus.get(x.id).unwrap();
+                assert_eq!(x.title, c.title, "{}", x.id);
+                assert_eq!(x.shortcut, bus.shortcut_label(x.id), "{}", x.id);
+                let verlauf_ok = match x.id {
+                    cmd::EDIT_UNDO => verlauf.can_undo,
+                    cmd::EDIT_REDO => verlauf.can_redo,
+                    _ => true,
+                };
+                assert_eq!(
+                    x.enabled,
+                    bus.is_enabled(x.id, &e) && verlauf_ok,
+                    "{} bei {e:?}/{verlauf:?}",
+                    x.id
+                );
+                erwartet.push((x.title, x.enabled));
+            }
+        }
+        assert_eq!(erwartet.len(), 9);
+        // Gezeichnet: genau diese Eintraege mit dieser Freischaltung.
+        let mut harness = common::harness_ui(|ui| {
+            for m in Menu::ALL {
+                let _ = ui::menu_items(ui, m, &modell);
+            }
+        });
+        harness.run();
+        for (titel, an) in erwartet {
+            let knoten = harness
+                .get(by().predicate(move |n| n.label().is_some_and(|l| l.starts_with(titel))));
+            assert_eq!(
+                !knoten.accesskit_node().is_disabled(),
+                an,
+                "{titel} bei {e:?}/{verlauf:?}"
+            );
+        }
+        let leer = harness.get(by().label(strings::MENU_PLUGINS_NONE));
+        assert!(leer.accesskit_node().is_disabled());
+    }
 }

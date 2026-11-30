@@ -85,16 +85,33 @@ impl LumenApp {
         Some(c)
     }
 
+    /// Aendert die Einstellungen und merkt sie zum entprellten Schreiben vor
+    /// (Sektion auf/zu, Einzeltasten, letzter Ordner).
+    pub fn update_settings(&mut self, f: impl FnOnce(&mut settings::Settings)) {
+        f(&mut self.settings);
+        self.settings_writer.changed(&self.settings);
+    }
+
     /// Logik eines Frames (Ruling 16: `logic()` delegiert hierher):
-    /// entprelltes Schreiben der Einstellungen.
-    pub fn tick_logic(&mut self, _ctx: &egui::Context) {
+    /// entprelltes Schreiben der Einstellungen. Wartet danach noch ein Stand,
+    /// bestellt sie einen Frame zum Faelligkeitszeitpunkt; ohne ihn liefe
+    /// `logic()` erst bei der naechsten Eingabe wieder.
+    pub fn tick_logic(&mut self, ctx: &egui::Context) {
         if let Err(e) = self.settings_writer.tick() {
             eprintln!("{}{e}", strings::SETTINGS_WRITE_FAILED_PREFIX);
         }
+        if let Some(rest) = self.settings_writer.due_in() {
+            ctx.request_repaint_after(rest);
+        }
     }
 
-    fn menu_env(&self) -> ui::MenuEnv {
-        ui::MenuEnv::default()
+    /// Menueleiste aus dem Befehlsbus. Bis Task 14 gibt es keinen Verlauf.
+    fn menu_model(&self) -> ui::MenuModel {
+        ui::MenuModel::new(
+            &self.commands,
+            &self.command_env(),
+            ui::HistoryAvail::default(),
+        )
     }
 }
 
@@ -112,9 +129,9 @@ impl eframe::App for LumenApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let env = self.menu_env();
+        let modell = self.menu_model();
         let menu = egui::Panel::top("lumen-menu")
-            .show(ui, |ui| ui::menu_bar(ui, &env))
+            .show(ui, |ui| ui::menu_bar(ui, &modell))
             .inner;
         let leer = egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(theme::STONE_950))

@@ -5,6 +5,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use egui::{Context, FontFamily, FontId, MissingGlyphPolicy, RawInput};
+use lumen::commands::{CommandBus, CommandEnv};
 use lumen::ui::ids;
 use lumen::{fonts, strings, ui};
 use lumen_core::adjustments::ADJUSTMENTS;
@@ -111,10 +112,21 @@ fn widgets_zeichnen(ui: &mut egui::Ui) {
     ui.checkbox(&mut an, strings::HELP_SINGLE_KEYS);
     let mut aus = false;
     ui.checkbox(&mut aus, strings::HELP_SINGLE_KEYS);
-    let env = ui::MenuEnv::default();
-    let _ = ui::menu_bar(ui, &env);
+    let bus = CommandBus::builtin();
+    let env = CommandEnv {
+        editor: true,
+        library: false,
+        selection: 1,
+        editable: true,
+    };
+    let verlauf = ui::HistoryAvail {
+        can_undo: true,
+        can_redo: true,
+    };
+    let modell = ui::MenuModel::new(&bus, &env, verlauf);
+    let _ = ui::menu_bar(ui, &modell);
     for m in ui::Menu::ALL {
-        let _ = ui::menu_items(ui, m, &env);
+        let _ = ui::menu_items(ui, m, &modell);
     }
     let _ = ui::empty_state(ui, true);
     let _ = ui::empty_state(ui, false);

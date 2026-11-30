@@ -1,13 +1,15 @@
 //! Zeichnen der Oberflaeche. `ui()` zeichnet nur, Arbeit stoesst es nicht an
 //! (Spec „Nichts hängt an `ui()`“): Klicks kommen als Befehls-ID zurueck und
-//! laufen ueber den Befehlsbus (Task 12).
+//! laufen ueber den Befehlsbus (Task 12), auch die Menueleiste entsteht aus
+//! ihm (`MenuModel`).
 
 pub mod a11y;
 pub mod ids;
 
 use egui::{Align, Button, Layout, RichText, Sense, Shape, Stroke, Ui, vec2};
-use lumen_core::editor::keys::{cmd, shortcut_table};
+use lumen_core::editor::keys::cmd;
 
+use crate::commands::{CommandBus, CommandEnv};
 use crate::{strings, theme};
 
 /// Die fuenf Menues der Menueleiste (Spec „Layout“).
@@ -50,107 +52,108 @@ impl Menu {
     }
 }
 
-/// Was die Menueleiste zum Freischalten der Eintraege wissen muss.
+/// Was nur der Verlauf weiss: ob Rueckgaengig/Wiederherstellen gerade etwas
+/// tun. Kommt zur Freischaltung des Befehlsbusses hinzu, ersetzt sie nie.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct MenuEnv {
-    pub has_image: bool,
-    pub editable: bool,
+pub struct HistoryAvail {
     pub can_undo: bool,
     pub can_redo: bool,
 }
 
-/// Kuerzel eines Befehls aus der Tastenbelegung (Ruling 15), z. B. „Strg+Z“.
-pub fn shortcut_label(command: &str) -> Option<String> {
-    shortcut_table()
-        .into_iter()
-        .find(|r| r.command == command)
-        .map(|r| r.keys)
+/// Ein Menueeintrag, wie er gezeichnet wird.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MenuEntry {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub shortcut: Option<String>,
+    pub enabled: bool,
+    pub separator_before: bool,
 }
 
-/// Ein Menueintrag mit Kuerzel; liefert die Befehls-ID beim Klick.
-fn entry(ui: &mut Ui, text: &str, command: &'static str, enabled: bool) -> Option<&'static str> {
-    let mut b = Button::new(text);
-    if let Some(k) = shortcut_label(command) {
-        b = b.shortcut_text(k);
+/// Vor diesen Eintraegen steht eine Trennlinie (nur Optik).
+const SEPARATOR_BEFORE: [&str; 2] = [cmd::FILE_QUIT, cmd::EDIT_RESET_ALL];
+
+/// Menueleiste aus dem Befehlsbus (Spec „Plugin-Nahtstellen“): Eintraege,
+/// Titel und Reihenfolge aus `CommandBus::menu`, Kuerzel aus
+/// `CommandBus::shortcut_label`, Freischaltung aus `CommandBus::is_enabled`
+/// plus Verlauf. Es gibt keine zweite Liste der Menueeintraege.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MenuModel {
+    menus: [Vec<MenuEntry>; 5],
+}
+
+impl MenuModel {
+    pub fn new(bus: &CommandBus, env: &CommandEnv, history: HistoryAvail) -> Self {
+        let menus = Menu::ALL.map(|m| {
+            bus.menu(m.label())
+                .into_iter()
+                .map(|c| {
+                    let verlauf = match c.id {
+                        cmd::EDIT_UNDO => history.can_undo,
+                        cmd::EDIT_REDO => history.can_redo,
+                        _ => true,
+                    };
+                    MenuEntry {
+                        id: c.id,
+                        title: c.title,
+                        shortcut: bus.shortcut_label(c.id),
+                        enabled: verlauf && bus.is_enabled(c.id, env),
+                        separator_before: SEPARATOR_BEFORE.contains(&c.id),
+                    }
+                })
+                .collect()
+        });
+        MenuModel { menus }
     }
-    let clicked = ui.add_enabled(enabled, b).clicked();
+
+    /// Eintraege eines Menues in Reihenfolge.
+    pub fn entries(&self, menu: Menu) -> &[MenuEntry] {
+        let i = Menu::ALL.iter().position(|m| *m == menu).unwrap_or(0);
+        &self.menus[i]
+    }
+}
+
+/// Ein Menueeintrag mit Kuerzel; liefert die Befehls-ID beim Klick.
+fn entry(ui: &mut Ui, e: &MenuEntry) -> Option<&'static str> {
+    let mut b = Button::new(e.title);
+    if let Some(k) = &e.shortcut {
+        b = b.shortcut_text(k.as_str());
+    }
+    let clicked = ui.add_enabled(e.enabled, b).clicked();
     if clicked {
         ui.close();
-        Some(command)
+        Some(e.id)
     } else {
         None
     }
 }
 
-/// Inhalt eines Menues; liefert die Befehls-ID des geklickten Eintrags.
-pub fn menu_items(ui: &mut Ui, menu: Menu, env: &MenuEnv) -> Option<&'static str> {
+/// Inhalt eines Menues; liefert die Befehls-ID des geklickten Eintrags. Ein
+/// leeres Menue (N3: Plugins) zeigt den deaktivierten Hinweis.
+pub fn menu_items(ui: &mut Ui, menu: Menu, model: &MenuModel) -> Option<&'static str> {
+    let eintraege = model.entries(menu);
+    if eintraege.is_empty() {
+        ui.add_enabled(false, Button::new(strings::MENU_PLUGINS_NONE));
+        return None;
+    }
     let mut out = None;
-    let mut add = |r: Option<&'static str>| out = out.or(r);
-    match menu {
-        Menu::File => {
-            add(entry(ui, strings::MENU_FILE_OPEN, cmd::FILE_OPEN, true));
+    for e in eintraege {
+        if e.separator_before {
             ui.separator();
-            add(entry(ui, strings::MENU_FILE_QUIT, cmd::FILE_QUIT, true));
         }
-        Menu::Edit => {
-            add(entry(
-                ui,
-                strings::MENU_EDIT_UNDO,
-                cmd::EDIT_UNDO,
-                env.can_undo,
-            ));
-            add(entry(
-                ui,
-                strings::MENU_EDIT_REDO,
-                cmd::EDIT_REDO,
-                env.can_redo,
-            ));
-            ui.separator();
-            add(entry(
-                ui,
-                strings::MENU_EDIT_RESET_ALL,
-                cmd::EDIT_RESET_ALL,
-                env.editable,
-            ));
-        }
-        Menu::View => {
-            add(entry(
-                ui,
-                strings::MENU_VIEW_RESET,
-                cmd::VIEW_RESET,
-                env.has_image,
-            ));
-            add(entry(
-                ui,
-                strings::MENU_VIEW_COMPARE,
-                cmd::VIEW_COMPARE,
-                env.editable,
-            ));
-        }
-        Menu::Plugins => {
-            ui.add_enabled(false, Button::new(strings::MENU_PLUGINS_NONE));
-        }
-        Menu::Help => {
-            add(entry(
-                ui,
-                strings::MENU_HELP_SHORTCUTS,
-                cmd::HELP_SHORTCUTS,
-                true,
-            ));
-            add(entry(ui, strings::MENU_HELP_ABOUT, cmd::HELP_ABOUT, true));
-        }
+        out = out.or(entry(ui, e));
     }
     out
 }
 
 /// Menueleiste mit allen fuenf Menues; liefert die Befehls-ID des geklickten
 /// Eintrags.
-pub fn menu_bar(ui: &mut Ui, env: &MenuEnv) -> Option<&'static str> {
+pub fn menu_bar(ui: &mut Ui, model: &MenuModel) -> Option<&'static str> {
     egui::MenuBar::new()
         .ui(ui, |ui| {
             let mut out = None;
             for m in Menu::ALL {
-                let r = ui.menu_button(m.label(), |ui| menu_items(ui, m, env));
+                let r = ui.menu_button(m.label(), |ui| menu_items(ui, m, model));
                 a11y::set_test_id(ui.ctx(), r.response.id, m.test_id());
                 out = out.or(r.inner.flatten());
             }

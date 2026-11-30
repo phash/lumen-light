@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::clock::{Clock, Millis};
 use crate::strings;
@@ -214,6 +215,17 @@ impl SettingsWriter {
         lumen_sidecar::write_atomic(path, text.as_bytes(), |_| Ok(()))?;
         self.writes += 1;
         Ok(())
+    }
+
+    /// Restzeit bis zum entprellten Schreiben (`Duration::ZERO`, wenn
+    /// faellig), `None` ohne offenen Stand. Die App bestellt damit einen
+    /// Frame (egui zeichnet nur auf Anlass, sonst bliebe der Stand bis zur
+    /// naechsten Eingabe liegen).
+    pub fn due_in(&self) -> Option<Duration> {
+        self.pending.as_ref()?;
+        Some(Duration::from_millis(
+            self.due.saturating_sub(self.clock.now()),
+        ))
     }
 
     /// Ein Stand wartet aufs Schreiben.

@@ -3,12 +3,13 @@
 mod common;
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use common::TempDir;
 use lumen::clock::{Clock, FakeClock};
 use lumen::settings::{Settings, SettingsWriter};
-use lumen::strings;
+use lumen::{LumenApp, cli, strings};
 
 #[test]
 fn standardwerte() {
@@ -153,4 +154,48 @@ fn ohne_pfad_nur_im_speicher() {
     w.flush_now().unwrap();
     assert_eq!(w.writes(), 0);
     assert!(!w.pending());
+}
+
+/// App-Verdrahtung (Review Task 12): egui zeichnet nur auf Anlass. Nach der
+/// letzten Aenderung muss `tick_logic` selbst einen Frame zum Faelligkeits-
+/// zeitpunkt bestellen, sonst wird erst bei der naechsten Eingabe geschrieben.
+#[test]
+fn app_bestellt_frame_zum_schreiben() {
+    let dir = TempDir::new("settings-app-weckt");
+    let p = dir.join("settings.toml");
+    let ctx = egui::Context::default();
+    let wuensche: Arc<Mutex<Vec<Duration>>> = Arc::default();
+    let w = wuensche.clone();
+    ctx.set_repaint_observer(move |i| w.lock().unwrap().push(i.delay));
+    let uhr = Arc::new(FakeClock::new(10_000));
+    let mut app = LumenApp::new(&ctx, cli::Args::default(), false);
+    app.clock = uhr.clone();
+    app.set_settings(Settings::default(), Some(p.clone()));
+    app.update_settings(|s| s.set_section("builtin.hsl", true));
+    assert!(app.settings.section_open("builtin.hsl"));
+
+    let mut schritt = |vor: u64| {
+        uhr.advance(vor);
+        wuensche.lock().unwrap().clear();
+        app.tick_logic(&ctx);
+        std::mem::take(&mut *wuensche.lock().unwrap())
+    };
+    let w0 = schritt(0);
+    assert!(!p.exists(), "zu frueh geschrieben");
+    assert!(
+        w0.contains(&Duration::from_millis(1_000)),
+        "kein Frame zum Schreiben bestellt: {w0:?}"
+    );
+    let w1 = schritt(400);
+    assert!(!p.exists());
+    assert!(
+        w1.contains(&Duration::from_millis(600)),
+        "Restzeit nicht bestellt: {w1:?}"
+    );
+    let w2 = schritt(600);
+    assert!(p.exists(), "nach 1000 ms nicht geschrieben");
+    assert!(w2.is_empty(), "nach dem Schreiben weiter geweckt: {w2:?}");
+    assert!(Settings::load(Some(&p)).0.section_open("builtin.hsl"));
+    // Ohne Aenderung bestellt tick_logic nichts.
+    assert!(schritt(5_000).is_empty());
 }
