@@ -19,7 +19,7 @@ use std::sync::{Arc, mpsc};
 use std::time::SystemTime;
 
 use lumen_core::adjustments::{
-    AdjustmentKey, HslAxisKind, HslChannel, ProcessVersion, format_adjustment_value,
+    AdjustmentKey, HslAxisKind, HslChannel, ProcessVersion, ToneCurve, format_adjustment_value,
 };
 use lumen_core::auto_adjust::{
     ANALYSIS_SIZE, analyze_pixels, area_average_rgba, compute_auto_tone, compute_auto_wb,
@@ -57,7 +57,7 @@ use crate::session::{
     pending_banner, proxy_rebuild_needed, raw_error_text,
 };
 use crate::settings::{Settings, SettingsWriter};
-use crate::ui::panels::{Choice, CurveHost, Gesture, PanelHost, ParamView};
+use crate::ui::panels::{Choice, CurveHost, CurveOps, Gesture, PanelHost, ParamView};
 use crate::ui::viewport::{self, ViewUi, ViewportInput};
 use crate::ui::{self, banners, histogram, ids, sidebar, slider, toolbar};
 use crate::{START_WINDOW_SIZE, cli, strings, theme};
@@ -245,6 +245,9 @@ pub struct LumenApp<R: Renderer> {
     panels: PanelCache,
     /// Param-Werte der Panels inkl. UI-Params (`builtin.hsl.axis`).
     params: ParamValues,
+    /// Kopie der Tonkurve fuer den Kurveneditor dieses Frames (die
+    /// Aenderungen leihen den Editor-Zustand, die Anzeige diese Kopie).
+    curve_view: Option<ToneCurve>,
 }
 
 /// Schriften, Thema und egui-Optionen (Spec „Zoom und Schwenken“: kein
@@ -360,6 +363,7 @@ impl<R: Renderer> LumenApp<R> {
             dispatch_log: Vec::new(),
             panels: PanelCache::new(),
             params: ParamValues::new(),
+            curve_view: None,
         };
         if let Some(p) = deps.start.paths.into_iter().next() {
             app.start_probe = Some(p.clone());
@@ -2064,9 +2068,112 @@ impl<R: Renderer> PanelHost for LumenApp<R> {
         self.dispatch(command);
     }
 
-    /// Task 18 verbindet den Kurveneditor.
+    /// Kurveneditor: Anzeige aus einer Kopie der Kurve, Aenderungen ueber
+    /// dieselben Aktionen wie im Web (`set_tone_curve_point` …).
     fn curve(&mut self) -> Option<CurveHost<'_>> {
-        None
+        let editable = self.editable();
+        let clock = Arc::clone(&self.clock);
+        self.curve_view = self.state.adjustments.tone_curve.clone();
+        let LumenApp {
+            state,
+            dirty,
+            edited,
+            drag,
+            events,
+            curve_view,
+            ..
+        } = self;
+        Some(CurveHost::with_ops(
+            curve_view.as_ref(),
+            editable,
+            AppCurveOps {
+                state,
+                dirty,
+                edited,
+                drag,
+                events,
+                clock,
+                editable,
+            },
+        ))
+    }
+}
+
+/// Aenderungen des Kurveneditors auf den Editor-Zustand (wie
+/// `set_adjustment`: bearbeitbar pruefen, Aktion, `dirty`, `edited`,
+/// Interaktion; Ziehen schaltet den Drag-Proxy).
+struct AppCurveOps<'a> {
+    state: &'a mut EditorState,
+    dirty: &'a mut bool,
+    edited: &'a mut bool,
+    drag: &'a mut bool,
+    events: &'a mut EventBus,
+    clock: Arc<dyn Clock>,
+    editable: bool,
+}
+
+impl AppCurveOps<'_> {
+    fn set_drag(&mut self, on: bool) {
+        if *self.drag != on {
+            *self.drag = on;
+            *self.dirty = true;
+        }
+    }
+
+    /// Nach einer Aktion: neu rendern, Autosave, Interaktion.
+    fn changed(&mut self, now: Millis) {
+        *self.dirty = true;
+        *self.edited = true;
+        self.events.emit(AppEvent::Interaction(now));
+    }
+}
+
+impl CurveOps for AppCurveOps<'_> {
+    fn set_point(&mut self, i: usize, x: f64, y: f64, g: Gesture) {
+        if !self.editable {
+            return;
+        }
+        match g {
+            Gesture::Release => {
+                self.set_drag(false);
+                return;
+            }
+            Gesture::Drag => self.set_drag(true),
+            Gesture::Press | Gesture::DoubleClick | Gesture::Key => {}
+        }
+        let now = self.clock.now();
+        self.state.set_tone_curve_point(i, x, y, CoreMillis(now));
+        self.changed(now);
+    }
+
+    fn add_point(&mut self, x: f64, y: f64) -> Option<usize> {
+        if !self.editable {
+            return None;
+        }
+        let now = self.clock.now();
+        let i = self.state.add_tone_curve_point(x, y, CoreMillis(now));
+        if i.is_some() {
+            self.changed(now);
+        }
+        i
+    }
+
+    fn remove_point(&mut self, i: usize) {
+        if !self.editable {
+            return;
+        }
+        let now = self.clock.now();
+        self.state.remove_tone_curve_point(i, CoreMillis(now));
+        self.changed(now);
+    }
+
+    fn reset(&mut self) {
+        if !self.editable {
+            return;
+        }
+        let now = self.clock.now();
+        self.state.reset_tone_curve(CoreMillis(now));
+        self.changed(now);
     }
 }
 

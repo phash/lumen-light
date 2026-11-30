@@ -4,19 +4,20 @@
 //! gehen ueber den `PanelHost`.
 //!
 //! N3 kennt die Widgets der eingebauten Sektionen: `Section`, `Slider`,
-//! `Button`, `Label`, `Choice{Segmented}`, `Separator`; `Curve` zeichnet
-//! Task 18. Alle anderen sind nur hinter einem `debug_assert` gesperrt und
+//! `Button`, `Label`, `Choice{Segmented}`, `Separator` und `Curve` (der
+//! Kurveneditor aus `curve.rs`). Alle anderen sind nur hinter einem `debug_assert` gesperrt und
 //! werden als nichts gezeichnet.
 
 use std::borrow::Cow;
 
 use egui::accesskit::Role;
 use egui::{Id, Response, RichText, Sense, Ui, vec2};
-use lumen_core::adjustments::ToneCurve;
+use lumen_core::adjustments::{TONE_CURVE_MAX_POINTS, ToneCurve};
 use lumen_core::editor::slider_keys::SliderSpec;
 use lumen_plugin_api::LocalizedStr;
 use lumen_plugin_api::ui::{ChoiceStyle, Node, PanelDesc, Widget};
 
+use super::curve::{CurveEditor, PLUGIN_MAX_POINTS};
 use super::slider::{LumenSlider, SliderArgs};
 use super::{a11y, ids};
 use crate::theme;
@@ -79,7 +80,9 @@ impl ParamView {
     }
 }
 
-/// Aenderungen an einer Kurve (Task 18 zeichnet den Editor).
+/// Aenderungen an einer Kurve (`CurveEditor`). `set_point` mit
+/// `Gesture::Release` beendet nur das Ziehen (Drag-Proxy aus), der Punkt
+/// bleibt.
 pub trait CurveOps {
     fn set_point(&mut self, i: usize, x: f64, y: f64, g: Gesture);
     fn add_point(&mut self, x: f64, y: f64) -> Option<usize>;
@@ -87,24 +90,45 @@ pub trait CurveOps {
     fn reset(&mut self);
 }
 
+impl<T: CurveOps + ?Sized> CurveOps for &mut T {
+    fn set_point(&mut self, i: usize, x: f64, y: f64, g: Gesture) {
+        (**self).set_point(i, x, y, g);
+    }
+    fn add_point(&mut self, x: f64, y: f64) -> Option<usize> {
+        (**self).add_point(x, y)
+    }
+    fn remove_point(&mut self, i: usize) {
+        (**self).remove_point(i);
+    }
+    fn reset(&mut self) {
+        (**self).reset();
+    }
+}
+
 /// Kurve plus ihre Aenderungen fuer das `Curve`-Widget.
 pub struct CurveHost<'a> {
     pub curve: Option<&'a ToneCurve>,
     pub enabled: bool,
-    ops: &'a mut dyn CurveOps,
+    ops: Box<dyn CurveOps + 'a>,
 }
 
 impl<'a> CurveHost<'a> {
     pub fn new(curve: Option<&'a ToneCurve>, enabled: bool, ops: &'a mut dyn CurveOps) -> Self {
+        Self::with_ops(curve, enabled, ops)
+    }
+
+    /// Wie `new`, aber die Aenderungen gehoeren dem Wirt (ein Wirt, der die
+    /// Kurve aus einem Feld und die Aenderungen aus anderen Feldern leiht).
+    pub fn with_ops(curve: Option<&'a ToneCurve>, enabled: bool, ops: impl CurveOps + 'a) -> Self {
         Self {
             curve,
             enabled,
-            ops,
+            ops: Box::new(ops),
         }
     }
 
     pub fn ops(&mut self) -> &mut dyn CurveOps {
-        self.ops
+        self.ops.as_mut()
     }
 }
 
@@ -122,9 +146,9 @@ pub trait PanelHost {
 pub struct PanelOutput {
     /// Ein Wert wurde gesetzt (ohne `Release`).
     pub changed: bool,
-    /// Ein Regler wird gerade gezogen.
+    /// Ein Regler oder Kurvenpunkt wird gerade gezogen.
     pub drag_active: bool,
-    /// Ein Regler hat den Tastaturfokus verloren.
+    /// Ein Regler oder Kurvenpunkt hat den Tastaturfokus verloren.
     pub focus_lost: bool,
 }
 
@@ -312,8 +336,22 @@ fn node(
                 ui.indent(id, |ui| children(ui, desc, host, Some(i as u32), out));
             }
         }
-        // Task 18 zeichnet den Kurveneditor.
-        Widget::Curve { .. } => {}
+        Widget::Curve { param } => {
+            if let Some(mut ch) = host.curve() {
+                // Eingebaute Kurve 8 Punkte, Plugin-Kurven bis 16 (PS:774).
+                let max_points = if desc.id.starts_with("builtin.") {
+                    TONE_CURVE_MAX_POINTS
+                } else {
+                    PLUGIN_MAX_POINTS
+                };
+                let editor = CurveEditor {
+                    max_points,
+                    id: Id::unique(("lumen-curve", desc.id.as_str(), param.as_str())),
+                };
+                let curve = ch.curve;
+                out.merge(editor.show(ui, curve, &mut ch));
+            }
+        }
         Widget::Choice {
             style: ChoiceStyle::Combo,
             ..

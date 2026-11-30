@@ -20,6 +20,14 @@ pub const RED_500: Color32 = Color32::from_rgb(0xef, 0x44, 0x44);
 pub const RED_300: Color32 = Color32::from_rgb(0xfc, 0xa5, 0xa5);
 /// Akzent fuer „nicht auf Standard“ und Fuellungen (Web `amber-500`).
 pub const AMBER: Color32 = Color32::from_rgb(0xf5, 0x9e, 0x0b);
+/// Tonkurve wie im Web (`ToneCurvePanel.tsx`): Gitter `#3f3f46`, Diagonale
+/// `#52525b`, Kurve und Punkte `#fcd34d`, gezogener Punkt `#fde68a`, Rand
+/// `#451a03`.
+pub const CURVE_GRID: Color32 = Color32::from_rgb(0x3f, 0x3f, 0x46);
+pub const CURVE_DIAGONAL: Color32 = Color32::from_rgb(0x52, 0x52, 0x5b);
+pub const CURVE_LINE: Color32 = Color32::from_rgb(0xfc, 0xd3, 0x4d);
+pub const CURVE_POINT_ACTIVE: Color32 = Color32::from_rgb(0xfd, 0xe6, 0x8a);
+pub const CURVE_POINT_EDGE: Color32 = Color32::from_rgb(0x45, 0x1a, 0x03);
 
 /// Breite des Fokusrings in logischen Pixeln.
 pub const FOCUS_RING_WIDTH: f32 = 2.0;
