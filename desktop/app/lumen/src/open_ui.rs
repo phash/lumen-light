@@ -45,23 +45,125 @@ pub fn dialog_start_dir(settings: &Settings, current: Option<&Path>) -> Option<P
 }
 
 /// Gibt es einen Weg fuer den Dialog? Unter Linux braucht rfd (ohne `gtk3`)
-/// das XDG-Desktop-Portal ueber den Session-Bus oder zenity; ohne beides
-/// liefert `pick_file` still `None` wie beim Abbrechen. Anderswo immer.
-pub fn dialog_backend_present(session_bus: bool, zenity: bool) -> bool {
-    !cfg!(target_os = "linux") || session_bus || zenity
+/// ein nutzbares XDG-Desktop-Portal (`portal_usable`) oder zenity; ohne
+/// beides liefert `pick_file` still `None` wie beim Abbrechen (rfd 0.17.2
+/// `xdg_desktop_portal.rs`: Portal-Fehler -> zenity -> nur Log). Anderswo
+/// immer.
+pub fn dialog_backend_present(portal: bool, zenity: bool) -> bool {
+    !cfg!(target_os = "linux") || portal || zenity
+}
+
+/// Was `portal_usable` ueber die Umgebung wissen muss.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PortalEnv {
+    /// Session-Bus erreichbar (Adresse gesetzt oder Standard-Socket da).
+    pub session_bus: bool,
+    /// Flatpak/Snap: das Portal laeuft ausserhalb der Sandbox, seine
+    /// Dateien sind von innen nicht zu sehen.
+    pub sandboxed: bool,
+    /// Ordner, unter denen `dbus-1/services` gesucht wird.
+    pub data_dirs: Vec<PathBuf>,
+    /// Ordner mit den `*.portal`-Beschreibungen der Portal-Backends.
+    pub portal_dirs: Vec<PathBuf>,
+}
+
+/// Name des Portal-Dienstes; seine Aktivierungsdatei heisst so plus
+/// `.service`.
+const PORTAL_SERVICE: &str = "org.freedesktop.portal.Desktop.service";
+/// Schnittstelle, die ein Backend fuer den Dateidialog anbieten muss.
+const FILE_CHOOSER_IMPL: &str = "org.freedesktop.impl.portal.FileChooser";
+
+impl PortalEnv {
+    /// Liest die echte Umgebung (Suchordner wie `<standard_session_servicedirs/>`
+    /// des Session-Busses bzw. wie xdg-desktop-portal seine Backends sucht).
+    pub fn from_env() -> Self {
+        let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
+        let mut data_dirs = Vec::new();
+        if let Some(run) = var("XDG_RUNTIME_DIR") {
+            data_dirs.push(PathBuf::from(run));
+        }
+        match var("XDG_DATA_HOME") {
+            Some(h) => data_dirs.push(PathBuf::from(h)),
+            None => {
+                if let Some(home) = var("HOME") {
+                    data_dirs.push(PathBuf::from(home).join(".local/share"));
+                }
+            }
+        }
+        match var("XDG_DATA_DIRS") {
+            Some(d) => data_dirs.extend(std::env::split_paths(&d)),
+            None => data_dirs.extend([
+                PathBuf::from("/usr/local/share"),
+                PathBuf::from("/usr/share"),
+            ]),
+        }
+        // Der Bus sucht immer auch in seinem eigenen DATADIR.
+        let usr_share = PathBuf::from("/usr/share");
+        if !data_dirs.contains(&usr_share) {
+            data_dirs.push(usr_share);
+        }
+        let mut portal_dirs: Vec<PathBuf> = var("XDG_DESKTOP_PORTAL_DIR")
+            .map(PathBuf::from)
+            .into_iter()
+            .collect();
+        portal_dirs.extend(
+            data_dirs
+                .iter()
+                .map(|d| d.join("xdg-desktop-portal/portals")),
+        );
+        PortalEnv {
+            session_bus: session_bus(),
+            sandboxed: Path::new("/.flatpak-info").exists() || var("SNAP").is_some(),
+            data_dirs,
+            portal_dirs,
+        }
+    }
+}
+
+/// Ist das Portal wirklich da? Ein erreichbarer Session-Bus allein reicht
+/// nicht (minimale Sway/i3-Systeme ohne xdg-desktop-portal): der Dienst
+/// muss aktivierbar sein und ein Backend muss den Dateidialog anbieten
+/// (`xdg-desktop-portal-wlr` allein kann es nicht). In einer Sandbox zaehlt
+/// nur der Bus.
+pub fn portal_usable(env: &PortalEnv) -> bool {
+    if !env.session_bus {
+        return false;
+    }
+    if env.sandboxed {
+        return true;
+    }
+    let dienst = env
+        .data_dirs
+        .iter()
+        .any(|d| d.join("dbus-1/services").join(PORTAL_SERVICE).is_file());
+    dienst && env.portal_dirs.iter().any(|d| offers_file_chooser(d))
+}
+
+/// Ein `*.portal` in `dir` nennt die Dateidialog-Schnittstelle unter
+/// `Interfaces=`.
+fn offers_file_chooser(dir: &Path) -> bool {
+    let Ok(eintraege) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    eintraege.flatten().any(|e| {
+        let p = e.path();
+        p.extension() == Some(OsStr::new("portal"))
+            && std::fs::read_to_string(&p).is_ok_and(|text| {
+                text.lines().any(|l| {
+                    l.trim()
+                        .strip_prefix("Interfaces")
+                        .and_then(|r| r.trim_start().strip_prefix('='))
+                        .is_some_and(|v| v.split(';').any(|i| i.trim() == FILE_CHOOSER_IMPL))
+                })
+            })
+    })
 }
 
 /// Session-Bus erreichbar (Adresse gesetzt oder Standard-Socket da).
-#[cfg(target_os = "linux")]
 fn session_bus() -> bool {
     std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|a| !a.is_empty())
         || std::env::var_os("XDG_RUNTIME_DIR")
             .is_some_and(|d| !d.is_empty() && Path::new(&d).join("bus").exists())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn session_bus() -> bool {
-    true
 }
 
 /// `zenity` liegt im `PATH`.
@@ -128,7 +230,8 @@ impl RfdDialog {
 
 impl FileDialogPort for RfdDialog {
     fn pick(&self, start: Option<PathBuf>) -> Result<Option<PathBuf>, DialogMissing> {
-        if !dialog_backend_present(session_bus(), zenity_on_path()) {
+        let portal = cfg!(target_os = "linux") && portal_usable(&PortalEnv::from_env());
+        if !dialog_backend_present(portal, zenity_on_path()) {
             return Err(DialogMissing);
         }
         let mut d = rfd::FileDialog::new()
@@ -206,6 +309,82 @@ mod tests {
             dialog_backend_present(false, false),
             !cfg!(target_os = "linux")
         );
+    }
+
+    /// Datenordner mit Portal-Dienst und/oder Portal-Backends.
+    fn daten(name: &str, dienst: bool, backends: &[(&str, &str)]) -> Tmp {
+        let d = Tmp::new(name);
+        if dienst {
+            let s = d.0.join("dbus-1/services");
+            std::fs::create_dir_all(&s).unwrap();
+            std::fs::write(
+                s.join("org.freedesktop.portal.Desktop.service"),
+                "[D-BUS Service]\nName=org.freedesktop.portal.Desktop\n",
+            )
+            .unwrap();
+        }
+        let p = d.0.join("xdg-desktop-portal/portals");
+        std::fs::create_dir_all(&p).unwrap();
+        for (datei, interfaces) in backends {
+            std::fs::write(
+                p.join(datei),
+                format!("[portal]\nDBusName=org.freedesktop.impl.portal.desktop.x\nInterfaces={interfaces}\n"),
+            )
+            .unwrap();
+        }
+        d
+    }
+
+    fn umgebung(bus: bool, sandbox: bool, d: &Tmp) -> PortalEnv {
+        PortalEnv {
+            session_bus: bus,
+            sandboxed: sandbox,
+            data_dirs: vec![d.0.clone()],
+            portal_dirs: vec![d.0.join("xdg-desktop-portal/portals")],
+        }
+    }
+
+    const MIT_DATEIWAHL: &str =
+        "org.freedesktop.impl.portal.FileChooser;org.freedesktop.impl.portal.Screenshot;";
+
+    #[test]
+    fn portal_wirklich_da() {
+        let gtk = daten("portal-gtk", true, &[("gtk.portal", MIT_DATEIWAHL)]);
+        assert!(portal_usable(&umgebung(true, false, &gtk)));
+        // Kein Session-Bus: nichts geht.
+        assert!(!portal_usable(&umgebung(false, false, &gtk)));
+
+        // Bus ja, Portal-Dienst fehlt (minimales Sway/i3), kein zenity:
+        // Dialog fehlt -> Banner statt stillem Nichts.
+        let ohne = daten("portal-ohne", false, &[]);
+        let env = umgebung(true, false, &ohne);
+        assert!(!portal_usable(&env));
+        assert_eq!(
+            dialog_backend_present(portal_usable(&env), false),
+            !cfg!(target_os = "linux")
+        );
+        assert!(dialog_backend_present(portal_usable(&env), true));
+
+        // Dienst da, aber nur ein Backend ohne Dateiwahl (z. B. nur -wlr).
+        let wlr = daten(
+            "portal-wlr",
+            true,
+            &[(
+                "wlr.portal",
+                "org.freedesktop.impl.portal.Screenshot;org.freedesktop.impl.portal.ScreenCast;",
+            )],
+        );
+        assert!(!portal_usable(&umgebung(true, false, &wlr)));
+        // Backend ohne Dienst-Datei.
+        let nur_backend = daten(
+            "portal-nur-backend",
+            false,
+            &[("gtk.portal", MIT_DATEIWAHL)],
+        );
+        assert!(!portal_usable(&umgebung(true, false, &nur_backend)));
+
+        // Flatpak/Snap: das Portal liegt ausserhalb der Sandbox.
+        assert!(portal_usable(&umgebung(true, true, &ohne)));
     }
 
     #[test]
