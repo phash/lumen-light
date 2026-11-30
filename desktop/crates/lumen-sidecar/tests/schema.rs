@@ -2,13 +2,15 @@
 //! Builder-Ruling 1). Neu schreiben: `LUMEN_BLESS=1 cargo test -p
 //! lumen-sidecar --test schema`.
 
+mod common;
+
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use serde_json::Value;
 
 fn schema_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../schemas/lumen-sidecar.schema.json")
+    common::repo_root().join("schemas/lumen-sidecar.schema.json")
 }
 
 fn rendered() -> String {

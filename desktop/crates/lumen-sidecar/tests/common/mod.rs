@@ -1,11 +1,23 @@
 //! Beispieldatei aus der Spec („Format (Version 1)“).
 #![allow(dead_code)]
 
+use std::path::PathBuf;
+
 use lumen_core::adjustments::{Adjustments, ProcessVersion, ToneCurve, ToneCurvePoint};
 use lumen_core::edit_state::ImageEditState;
 use lumen_core::lens::LensCorrection;
 use lumen_core::transform::CropRect;
 use lumen_sidecar::{Fingerprint, ImageRef, SidecarFile};
+
+/// Repo-Wurzel fuer Laufzeit-Pfade: `LUMEN_REPO_ROOT`, sonst relativ zum
+/// Crate (wie lumen-core `tests/common::repo_root`). Die Windows-VM kennt den
+/// testbox-Pfad aus `CARGO_MANIFEST_DIR` nicht.
+pub fn repo_root() -> PathBuf {
+    match std::env::var_os("LUMEN_REPO_ROOT") {
+        Some(p) => PathBuf::from(p),
+        None => PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.."),
+    }
+}
 
 pub fn beispiel_fingerabdruck() -> Fingerprint {
     let mut b = [0u8; 32];

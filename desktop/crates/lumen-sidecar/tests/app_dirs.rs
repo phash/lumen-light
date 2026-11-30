@@ -1,16 +1,22 @@
 //! Daten- und Konfigordner ohne `dirs` (Spec „Daten- und Konfigordner“).
+//! Die XDG-Tests sind Unix-only: XDG gilt nur unter Linux (`platform_dir`
+//! unter Windows ruft `xdg_dir` nie), und `/x/data` ist dort nicht absolut.
 //! Die XDG-Regeln laufen als reine Funktion; die Umlenkung per
 //! `LUMEN_DATA_DIR`/`LUMEN_CONFIG_DIR` prueft ein Kindprozess, damit die
 //! Prozess-Umgebung des Testlaufs unangetastet bleibt.
 
+#[cfg(unix)]
 use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::process::Command;
 
-use lumen_sidecar::app_dirs::{config_dir, data_dir, xdg_dir};
+#[cfg(unix)]
+use lumen_sidecar::app_dirs::xdg_dir;
+use lumen_sidecar::app_dirs::{config_dir, data_dir};
 
 const KIND_VAR: &str = "LUMEN_APP_DIRS_KIND";
 
+#[cfg(unix)]
 #[test]
 fn xdg_gesetzt_absolut() {
     assert_eq!(
@@ -23,6 +29,7 @@ fn xdg_gesetzt_absolut() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn xdg_leer_faellt_auf_home() {
     assert_eq!(
@@ -35,6 +42,7 @@ fn xdg_leer_faellt_auf_home() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn xdg_relativ_faellt_auf_home() {
     assert_eq!(
@@ -47,6 +55,7 @@ fn xdg_relativ_faellt_auf_home() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn ohne_home_kein_ordner() {
     assert_eq!(xdg_dir(None, None, ".local/share"), None);
