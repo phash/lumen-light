@@ -9,7 +9,7 @@ mod wecker;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -678,6 +678,9 @@ fn notify_je_ereignis_und_ende() {
 /// RAW-Decoder, der beim Decode in Panik geraet.
 struct PanikRaw;
 
+/// Belegt, dass `PanikRaw::decode` wirklich lief (nur `notify_auch_nach_panik`).
+static PANIK_GELAUFEN: AtomicBool = AtomicBool::new(false);
+
 impl Decoder for PanikRaw {
     fn id(&self) -> &str {
         "panik"
@@ -702,6 +705,7 @@ impl Decoder for PanikRaw {
         _cx: &TaskCx,
         _out: &mut dyn ImageSink,
     ) -> Result<RawMeta, RawError> {
+        PANIK_GELAUFEN.store(true, Ordering::SeqCst);
         panic!("absichtliche Panik im Test-Decoder");
     }
 }
@@ -722,9 +726,18 @@ fn notify_auch_nach_panik() {
     let open = open_staged(path.clone(), opts, Arc::new(reg));
     let ev = bis_ende(&open, &w, STUFE_MAX);
     std::fs::remove_file(&path).ok();
-    assert!(index(&ev, "Failed").is_none(), "{:?}", arten(&ev));
-    assert!(index(&ev, "Editable").is_none(), "{:?}", arten(&ev));
-    assert!(w.anzahl() >= 1, "kein Weckruf nach Panik");
+    assert!(
+        PANIK_GELAUFEN.load(Ordering::SeqCst),
+        "Panik-Decoder lief nicht"
+    );
+    assert_eq!(arten(&ev), ["FileSize"], "nur die Groesse vor der Panik");
+    // Ein Weckruf je Ereignis, dazu der des `EndeWaechter` nach der Panik.
+    assert!(
+        w.anzahl() > ev.len(),
+        "{} Weckrufe fuer {} Ereignisse: Waechter weckt nach Panik nicht",
+        w.anzahl(),
+        ev.len()
+    );
     assert!(open.is_finished());
 }
 
