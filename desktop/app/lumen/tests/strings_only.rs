@@ -147,6 +147,10 @@ fn starts_raw_or_byte(c: &[char], i: usize) -> bool {
 
 /// Name des Aufrufs, in dessen Argumentliste das Literal steht, und die Zahl
 /// der Kommas davor auf oberster Ebene; `None` ausserhalb eines Aufrufs.
+/// Makros (`format!(`, `concat!(`), namenlose Klammern sowie Bloecke und
+/// Felder (`{`, `[`) sind durchlaessig: die Suche laeuft nach aussen weiter,
+/// es zaehlen Name und Kommas des umschliessenden Aufrufs
+/// (`ui.label(format!("Hallo {x}"))`, `ui.label(if a { "Ja" } else { "Nein" })`).
 fn aufruf(davor: &str) -> Option<(String, usize)> {
     let b: Vec<char> = davor.chars().collect();
     let mut tiefe = 0i32;
@@ -156,12 +160,17 @@ fn aufruf(davor: &str) -> Option<(String, usize)> {
         k -= 1;
         match b[k] {
             ')' | ']' | '}' => tiefe += 1,
-            '[' | '{' if tiefe == 0 => return None,
             '(' | '[' | '{' if tiefe > 0 => tiefe -= 1,
+            '[' | '{' => kommas = 0,
             '(' => {
                 let mut s = k;
                 while s > 0 && (b[s - 1].is_alphanumeric() || b[s - 1] == '_' || b[s - 1] == ':') {
                     s -= 1;
+                }
+                // Leerer Name: Makro (Suche endet am `!`) oder namenlose Klammer.
+                if s == k {
+                    kommas = 0;
+                    continue;
                 }
                 let name: String = b[s..k].iter().collect();
                 return Some((name, kommas));
@@ -224,9 +233,22 @@ fn pruefer_findet_verstoesse() {
         let id = \"editor-help\";\n\
         let c = '…';\n\
         foo(\"label\", bar);\n\
+        ui.label(format!(\"Hallo {x}\"));\n\
+        egui::RichText::new(format!(\"Datei {n}\"));\n\
+        ui.label(if a { \"Ja\" } else { \"Nein\" });\n\
+        ui.label(format!(\"{}\", \"Wert\"));\n\
+        ui.label([\"Eins\", \"Zwei\"][i]);\n\
+        log::warn!(\"Nur Log\");\n\
+        ui.menu_button(strings::X, |ui| { foo(format!(\"Intern {x}\")) });\n\
+        let t = [\"Feld\"];\n\
     }\n";
     let zeilen: Vec<usize> = verstoesse(quelle).iter().map(|(z, _)| *z).collect();
-    assert_eq!(zeilen, vec![2, 4, 6, 7, 8, 11], "{:?}", verstoesse(quelle));
+    assert_eq!(
+        zeilen,
+        vec![2, 4, 6, 7, 8, 11, 13, 14, 15, 15, 16, 17, 17],
+        "{:?}",
+        verstoesse(quelle)
+    );
 }
 
 #[test]
