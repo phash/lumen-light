@@ -4,7 +4,7 @@
 #   docker buildx imagetools inspect python:3.12.<x>-slim --format '{{json .Manifest.Digest}}'
 # und Tag + Digest hier gemeinsam ersetzen. Gleiches Muster in
 # frontend/Dockerfile und deployment/docker-compose.prod.yml.
-FROM python:3.12.16-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS base
+FROM python:3.15.1-slim@sha256:533b0b2f9b5d46fd097091cf826f27902f1d6c3bca714b6dc74551356aa97a51 AS base
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
