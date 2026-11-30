@@ -373,8 +373,8 @@ Proxy: der Sampler hat keine Mipmaps und würde aliasen).
 
 **Stufe 7c Tonkurve (wie `shaders.ts:364-372`, `webgl.ts:464-506`, `:730-737`):**
 
-- Neue Bindungen: `@binding(4)` `texture_2d<f32>` 256×1 **`R8Unorm`**,
-  `@binding(5)` Sampler **linear, clamp-to-edge**. Inhalt =
+- Neue Bindung: nur `@binding(4)` `texture_2d<f32>` 256×1 **`R8Unorm`**,
+  **kein Sampler** (Nachtrag N3-Plan, Builder-Ruling 23, siehe unten). Inhalt =
   `lumen_core::tone_curve::compute_tone_curve_lut` (u8, wie die WebGL-R8-Textur).
   Bei `tone_curve == None` bleibt die Identitäts-LUT gebunden (Wert i an Stelle i).
 - Aktiv-Flag im Uniform: `_pad0` wird `tone_curve_active: u32`
@@ -382,9 +382,20 @@ Proxy: der Sampler hat keine Mipmaps und würde aliasen).
   `webgl.ts:735`). Layout bleibt 160 Byte; der Test `uniform_layout_wie_wgsl`
   wird angepasst.
 - Stelle: direkt nach 7/7b (Marker `develop.wgsl:290`), vor der Klemmung:
-  `L = dot(c, (0.2126, 0.7152, 0.0722))`; `newL = textureSampleLevel(lut, s, vec2(L, 0.5), 0).r`;
+  `L = dot(c, (0.2126, 0.7152, 0.0722))`; `newL` = LUT bei `L`, gelesen wie
+  `texture(u_toneCurveLut, vec2(L, 0.5))` mit LINEAR + CLAMP_TO_EDGE, aber per
+  zwei `textureLoad` und Interpolation in f32: `x = L·256 − 0.5`,
+  `a = lut[clamp(floor(x), 0, 255)]`, `b = lut[clamp(floor(x) + 1, 0, 255)]`,
+  `newL = mix(a, b, x − floor(x))`;
   wenn `L > 1e-4`: `c = clamp(c * newL / L, 0, 1)`. Kein `lut[round(L·255)]`:
   die lineare Filterung zwischen Texelmitten ist Teil des Looks.
+  *Nachtrag N3-Plan (Builder-Ruling 23, Task 7, Manuel kann überstimmen):* ursprünglich
+  `@binding(5)` Sampler linear/clamp-to-edge + `textureSampleLevel`. llvmpipe/lavapipe
+  rundet das gefilterte R8-Ergebnis auf 1/255, `newL / L` verstärkt das in dunklen
+  Pixeln (Identitätskurve 2/255 Abweichung, `curve-s` mittleres ΔE 0,24 gegenüber
+  0,003 auf anv). Mit f32-Interpolation: lavapipe 1/255 und ΔE 0,0000, anv
+  unverändert. Kosten: zwei Texel-Loads statt eines gefilterten Samples, nur bei
+  gesetzter Kurve.
 - LUT-Upload nur bei geänderter LUT (Vergleich des 256-Byte-Arrays, wie
   `uploadToneCurveLut`).
 - `pending_stages` meldet `ToneCurve` nicht mehr; `PendingStage::ToneCurve`
