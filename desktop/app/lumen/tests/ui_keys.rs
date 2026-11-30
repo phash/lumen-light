@@ -616,10 +616,20 @@ fn hilfe_aus_bindungen() {
         let titel = t.a().commands.get(z.command).unwrap().title;
         assert!(hat_text(&dialog, titel), "Befehl {titel:?} fehlt");
     }
+    // Spec „Tastenbelegung“: genau die Tabelle plus Einzeltasten-Schalter,
+    // keine Platzhalter fuer spaetere Meilensteine (Anti-Ziele).
     for (chord, _) in lumen_core::editor::keys::RESERVED {
-        assert!(hat_text(&dialog, &chord.label_de()), "reserviert {chord:?}");
+        assert!(
+            !hat_text(&dialog, &chord.label_de()),
+            "reservierte Taste {chord:?} sichtbar"
+        );
     }
-    assert!(hat_text(&dialog, strings::HELP_RESERVED));
+    for meilenstein in ["N4", "N7", "N8"] {
+        assert!(
+            !enthaelt_text(&dialog, meilenstein),
+            "Meilenstein {meilenstein} sichtbar"
+        );
+    }
 }
 
 #[test]

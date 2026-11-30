@@ -1,6 +1,6 @@
 //! Hilfe-Dialog „Tastenkürzel“ (Spec „Tastenbelegung“): die Tabelle kommt
 //! aus `shortcut_table()`, also aus `BINDINGS` (Builder-Ruling 15), nie aus
-//! einer zweiten Liste; dazu die reservierten Tasten und der Schalter
+//! einer zweiten Liste; dazu nur der Schalter
 //! „Einzeltasten-Kürzel aktiv“ (`settings.toml: single_key_shortcuts`).
 //!
 //! Modal: Esc schliesst ihn ueber `builtin.escape` (die App nimmt Esc vor
@@ -10,7 +10,7 @@ use egui::accesskit::Role;
 use egui::{
     Frame, Grid, Id, Margin, RichText, ScrollArea, Sense, Stroke, Ui, UiBuilder, WidgetInfo,
 };
-use lumen_core::editor::keys::{RESERVED, shortcut_table};
+use lumen_core::editor::keys::shortcut_table;
 
 use super::{a11y, ids};
 use crate::commands::CommandBus;
@@ -82,18 +82,6 @@ pub fn show(ctx: &egui::Context, bus: &CommandBus, single_keys: bool) -> HelpOut
                 ui.add_space(8.0);
                 ScrollArea::vertical().max_height(hoehe).show(ui, |ui| {
                     table(ui, bus);
-                    ui.add_space(12.0);
-                    ui.label(RichText::new(strings::HELP_RESERVED).color(theme::STONE_400));
-                    Grid::new("lumen-help-reserved")
-                        .num_columns(2)
-                        .spacing([16.0, 4.0])
-                        .show(ui, |ui| {
-                            for (chord, was) in RESERVED {
-                                ui.label(RichText::new(chord.label_de()).monospace());
-                                ui.label(RichText::new(was).color(theme::STONE_400));
-                                ui.end_row();
-                            }
-                        });
                 });
             });
         });

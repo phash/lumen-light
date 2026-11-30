@@ -264,7 +264,6 @@ ui_strings! {
     HELP_COL_COMMAND = "Befehl";
     HELP_COL_CONDITION = "Wann";
     HELP_SINGLE_KEYS = "Einzeltasten-Kürzel aktiv";
-    HELP_RESERVED = "Reserviert für spätere Versionen";
     DIALOG_CLOSE = "Schließen";
 
     // ----- Ueber Lumen -----
