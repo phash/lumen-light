@@ -432,6 +432,7 @@ impl<R: Renderer> LumenApp<R> {
             ));
         }
         if let Some(p) = deps.start.paths.into_iter().next() {
+            let p = cli::absolute(p);
             app.start_probe = Some(p.clone());
             app.io.send(IoJob::List(p));
         }
@@ -1049,6 +1050,8 @@ impl<R: Renderer> LumenApp<R> {
     }
 
     fn open_with(&mut self, path: PathBuf, origin: OpenOrigin) {
+        // Ordner, Begleitdatei und Blaettern brauchen einen absoluten Pfad.
+        let path = cli::absolute(path);
         // Bildwechsel 1: offener Schub wird ein Schritt. 2: weicht der Stand
         // ab, sofort ein Schreibauftrag, und zwar vor dem Lesen des neuen
         // Bildes (`lumen-io` ist geordnet, Review Focus 3).

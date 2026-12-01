@@ -2,7 +2,7 @@
 //! (Spec „Öffnen“, „Kommandozeile“).
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::strings;
 
@@ -62,4 +62,16 @@ pub fn warn_extra(args: &Args) -> Option<String> {
         strings::CLI_EXTRA_PATHS_IGNORED,
         ignoriert.join(strings::LIST_SEPARATOR)
     ))
+}
+
+/// Macht einen Pfad (Kommandozeile, Dialog, Ablegen) einmal absolut,
+/// gegen das aktuelle Arbeitsverzeichnis und ohne Symlinks aufzuloesen
+/// (Final-Review 1): `lumen DSC_0001.NEF` aus dem Fotoordner hat sonst den
+/// Elternordner `""`, der sich nicht lesen laesst. Scheitert das (kein
+/// Arbeitsverzeichnis), bleibt der Pfad, wie er ist.
+pub fn absolute(p: PathBuf) -> PathBuf {
+    if p.is_absolute() {
+        return p;
+    }
+    std::path::absolute(Path::new(&p)).unwrap_or(p)
 }
