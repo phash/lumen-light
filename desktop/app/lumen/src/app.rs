@@ -1948,6 +1948,10 @@ impl<R: Renderer> LumenApp<R> {
         if !self.is_open(photo) {
             return;
         }
+        let (file_size, foto_fp) = self
+            .session
+            .as_ref()
+            .map_or((None, None), |s| (s.file_size, s.fingerprint));
         let Some(e) = self.autosave.open_entry() else {
             return;
         };
@@ -1964,6 +1968,20 @@ impl<R: Renderer> LumenApp<R> {
                     // meldet den Konflikt, der eigene Stand gewinnt.
                     e.on_focus_lost(now);
                     return;
+                }
+                // Final-Review 5: nur ein Stand fuer dieses Bild wird
+                // uebernommen (Groesse, Fingerabdruck sobald bekannt); sonst
+                // Fall „anderes Bild“ mit „Trotzdem anwenden“.
+                let groesse_passt = Some(file.image.size) == file_size;
+                let fp_passt = foto_fp.is_none_or(|fp| fp == file.image.fingerprint);
+                if !(groesse_passt && fp_passt) {
+                    e.foreign_other_image(disk);
+                    self.sidecar_offer = Some(file.edit_state);
+                    self.set_banner(other_image_banner());
+                    return;
+                }
+                if foto_fp.is_none() {
+                    e.set_sidecar_fingerprint(file.image.fingerprint);
                 }
                 e.set_expected(Some(disk));
                 self.state

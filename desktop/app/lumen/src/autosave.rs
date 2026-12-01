@@ -356,6 +356,23 @@ impl Autosave {
         self.expected = disk;
     }
 
+    /// Fremd geaenderte Begleitdatei passt nicht zum offenen Bild (Groesse
+    /// oder Fingerabdruck, Final-Review 5): Plattenstand merken, Stand nicht
+    /// uebernommen, vor dem ersten Schreiben nach `.bak` (Fall „anderes
+    /// Bild“).
+    pub fn foreign_other_image(&mut self, disk: DiskState) {
+        self.expected = Some(disk);
+        self.sidecar_fp = None;
+        self.backup_before_first_write = true;
+    }
+
+    /// Fremd geaenderte Begleitdatei mit passender Groesse uebernommen, der
+    /// Fingerabdruck des Fotos fehlt noch: er wird beim Eintreffen
+    /// verglichen (Spec „Fingerabdruck später prüfen“).
+    pub fn set_sidecar_fingerprint(&mut self, fp: Fingerprint) {
+        self.sidecar_fp = Some(fp);
+    }
+
     /// Fingerabdruck des Fotos ist da. `user_changed`: der Nutzer hat seit
     /// dem Laden etwas geaendert.
     pub fn on_fingerprint(&mut self, fp: Fingerprint, user_changed: bool) -> FingerprintOutcome {

@@ -693,3 +693,71 @@ fn schreibgeschuetzt_mit_anderem_bild_weicht_aus() {
 fn schreibgeschuetzt_mit_anderem_bild_weicht_aus() {
     eprintln!("SKIP schreibgeschuetzt_mit_anderem_bild_weicht_aus (Windows)");
 }
+
+// ----- Final-Review 5: fremd geaenderte Begleitdatei eines anderen Bildes -----
+
+/// Bild `A.jpg` offen, Belichtung 0,3 gespeichert; dann schreibt ein fremdes
+/// Programm eine Begleitdatei mit `size`/`fp` und Belichtung -0,8, und das
+/// Fenster bekommt den Fokus zurueck.
+fn fremd_geaendert(
+    name: &str,
+    size_delta: u64,
+    fp: Option<Fingerprint>,
+) -> (TempDir, PathBuf, Vec<u8>, T) {
+    let d = ordner(name, &["A.jpg"]);
+    let a = d.join("A.jpg");
+    let mut t = app();
+    t.app().open(a.clone());
+    t.warte_offen(&a);
+    t.warte_fingerabdruck();
+    t.app().set_adjustment(AdjustmentKey::Exposure, 0.3);
+    t.step();
+    t.speichern(&a);
+    assert_eq!(belichtung_in(&beside_path(&a)), 0.3);
+    t.verlauf_committen();
+    let size = std::fs::metadata(&a).unwrap().len() + size_delta;
+    let fremd = begleitdatei(
+        &a,
+        size,
+        fp.unwrap_or_else(|| fingerabdruck(&a)),
+        stand(-0.8, |_| {}),
+    );
+    t.h.event(egui::Event::WindowFocused(false));
+    t.step();
+    t.h.event(egui::Event::WindowFocused(true));
+    t.warte("Begleitdatei-Banner", |x| {
+        x.banner(BannerKind::Sidecar).is_some()
+    });
+    (d, a, fremd, t)
+}
+
+/// Gemeinsame Erwartung: nicht still uebernommen, sondern Fall „anderes
+/// Bild“ (Banner, „Trotzdem anwenden“, `.bak` vor dem ersten Schreiben).
+fn nicht_still_uebernommen(a: &Path, fremd: &[u8], t: &mut T) {
+    assert_eq!(
+        t.banner_text(BannerKind::Sidecar).as_deref(),
+        Some(strings::SIDECAR_OTHER_IMAGE)
+    );
+    assert_eq!(t.exposure(), 0.3, "fremder Stand nicht angewendet");
+    t.klick(ids::SIDECAR_APPLY_ANYWAY);
+    assert_eq!(t.exposure(), -0.8, "auf Wunsch uebernommen");
+    t.speichern(a);
+    assert_eq!(
+        std::fs::read(bak(a)).unwrap(),
+        fremd,
+        "fremde Datei gesichert"
+    );
+    assert_eq!(belichtung_in(&beside_path(a)), -0.8);
+}
+
+#[test]
+fn fremd_geaendert_andere_groesse_nicht_uebernommen() {
+    let (_d, a, fremd, mut t) = fremd_geaendert("fremd-groesse", 1, None);
+    nicht_still_uebernommen(&a, &fremd, &mut t);
+}
+
+#[test]
+fn fremd_geaendert_anderer_fingerabdruck_nicht_uebernommen() {
+    let (_d, a, fremd, mut t) = fremd_geaendert("fremd-fp", 0, Some(Fingerprint([7; 32])));
+    nicht_still_uebernommen(&a, &fremd, &mut t);
+}
