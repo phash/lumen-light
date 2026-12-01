@@ -70,10 +70,11 @@ von Gegenmaßnahmen.
    „neuere Version“ statt als „defekt“.
 6. **Goldens**: 7 neue Sets für Geometrie, Linse und Masken; **70 Vergleiche**
    statt 56, grün auf anv, llvmpipe, radv und DX12-WARP.
-7. **Leistung**: `core_p95` < 8 ms auf der UHD 630 für das N3-Set und
-   < 8 ms für `FRAME_EDIT` (Objektivprofil + 1 Verlauf + 1 Radial; ob im
-   selben Gate oder als eigenes `edit_p95`, siehe „Offen für Manuel“ 1), neues Gate
-   `heavy_drag_p95` < 8 ms (4+4 Masken, Linse, TCA auf dem Drag-Proxy).
+7. **Leistung**: `core_p95` < 8 ms auf der UHD 630 für das N3-Set, eigenes
+   hartes Gate `edit_p95` < 8 ms für `FRAME_EDIT` (Objektivprofil + 1 Verlauf
+   + 1 Radial; Manuel 1b), hartes Gate `heavy_p95` < 9,6 ms (4+4 Masken, Linse,
+   TCA auf dem vollen Proxy, 8 ms + 20 % Toleranz; Manuel 2b) und hartes Gate
+   `heavy_drag_p95` < 8 ms (dasselbe auf dem Drag-Proxy).
 8. **Test-IDs** = Web-`data-testid`-Namen für alle neuen Elemente, deutsche UI
    mit echten Umlauten, AccessKit für Overlay-Griffe.
 9. `pending_features` meldet Masken, Crop und Linse nicht mehr; die Banner-Texte
@@ -84,7 +85,7 @@ von Gegenmaßnahmen.
 
 - **KI-Masken** (Motiv, Himmel, Person) und jede andere Raster-/Pixelmaske,
   auch Pinselmasken. Sie werden ein **eigener späterer Meilenstein
-  („KI-Masken“, nach N5, Einordnung in die Roadmap durch Manuel)**. N4 baut nur
+  („KI-Masken“, nach N9, Manuel 3b)**. N4 baut nur
   die Nahtstellen (Abschnitt „Raster-Naht“).
 - Maskenfunktionen, die das Web nicht hat: Invertieren, Ein/Aus je Maske,
   Umbenennen, Umsortieren, Duplizieren, Maske löschen per Entf-Taste,
@@ -171,9 +172,9 @@ der Variante `TCA_STAGE`).
 Bei der im N3-Ledger (:58-60) gemessenen Streuung von ±0,4 ms zwischen Läufen
 ist das ohne Gegenmaßnahmen ein Münzwurf oder rot. Der Plan rechnet deshalb von
 Anfang an mit der Leiter der Gegenmaßnahmen, misst vor der UI-Arbeit und
-zielt auf einen Abstand zur Grenze (siehe Leistungsplan, „Arbeitsziel“). Ob
-`FRAME_EDIT` überhaupt im Gate steht, ist eine offene Frage an Manuel
-(„Offen für Manuel“, Punkt 1).
+zielt auf einen Abstand zur Grenze (siehe Leistungsplan, „Arbeitsziel“).
+`FRAME_EDIT` steht als eigenes hartes Gate `edit_p95` < 8 ms im Bench,
+`core_p95` bleibt das N3-Set (Manuel 1b).
 
 ### Masken-Fundament (Option c)
 
@@ -1235,29 +1236,30 @@ Licht/Farbe; die Abbildung in `ids.rs:198` bekommt dafür einen eigenen Zweig.
   ry 0,25, feather 0,6, exposure 0,5, contrast 0,2, saturation 0,15), kein
   Crop, Winkel 0. Begründung: Für jedes RAW mit Profil ist die Linse
   automatisch an; Himmelverlauf plus Lichtpunkt ist die typische
-  Maskennutzung. Grenze **< 8 ms** auf der UHD 630 (testbox) und auf der
-  Referenz, wie bisher. Ob `FRAME_EDIT` in das bestehende `core_p95` eingeht
-  oder als eigenes, gleich hartes Gate geführt wird, entscheidet Manuel
-  („Offen für Manuel“, Punkt 1); die Spec plant mit der Empfehlung dort
-  (eigenes Gate `edit_p95` < 8 ms, `core_p95` bleibt das N3-Set).
+  Maskennutzung. `FRAME_EDIT` ist ein **eigenes, gleich hartes Gate
+  `edit_p95` < 8 ms** auf der UHD 630 (testbox) und auf der Referenz;
+  `core_p95` bleibt das N3-Set (Manuel 1b).
 - **Neu `heavy_*`**: 4 Verläufe + 4 Radial (alle lokalen Werte ≠ 0), Linse aus
   demselben Profil plus TCA Rot 0,6 / Blau −0,6. `heavy_drag_p95` (Drag-Proxy)
   ist **neues Gate < 8 ms** auf testbox und Referenz (Ziehen bleibt flüssig im
-  schlimmsten Fall); `heavy_p95` (voller Proxy) wird nur berichtet.
-- Ausgabe in `lumen-bench`-JSON: `frame_edit` im bestehenden Block,
-  `heavy_p95_ms`, `heavy_drag_p95_ms`, Variante je Messung.
+  schlimmsten Fall); `heavy_p95` (voller Proxy) ist **neues hartes Gate
+  < 9,6 ms** (8 ms + 20 % Toleranz, Manuel 2b) auf testbox und Referenz.
+- Ausgabe in `lumen-bench`-JSON: `edit_p95_ms`, `heavy_p95_ms`,
+  `heavy_drag_p95_ms`, Variante je Messung.
 
-**Erwartung** (statisch, UHD 630): Gate ≈ 8,0 ms (7,42 + Linse ~0,2 +
-2 Masken ~0,4); `heavy_p95` ≈ 9–10,5 ms; `heavy_drag_p95` ≈ 5–6 ms; Radeon 680M
-alles ≈ 2 ms.
+**Erwartung** (statisch, UHD 630): `edit_p95` ≈ 8,0 ms (7,42 + Linse ~0,2 +
+2 Masken ~0,4); `heavy_p95` ≈ 9–10,5 ms (Grenze 9,6 ms: ohne Leiter
+voraussichtlich rot); `heavy_drag_p95` ≈ 5–6 ms; Radeon 680M alles ≈ 2 ms.
 
 **Messstreuung und Arbeitsziel** (Entscheidung des Spec-Autors 33): Das
 N3-Ledger nennt für `core_p95` eine Streuung von ±0,4 ms zwischen Läufen
 (:58-60, gemessen 7,4–7,9 ms). Ein Ergebnis knapp unter 8 ms ist deshalb kein
 grünes Gate. Task 1 misst `FRAME_EDIT` in **5 Läufen** à `--runs 5` und gilt
 erst als erledigt, wenn der **schlechteste** der 5 Läufe < 8 ms liegt
-(Arbeitsziel: Mittel ≤ 7,6 ms). Die Grenze selbst bleibt < 8 ms; das
-Arbeitsziel ist nur die Abbruchbedingung der Leiter.
+(Arbeitsziel: Mittel ≤ 7,6 ms). Für `heavy_p95` gilt dasselbe mit der
+Grenze 9,6 ms (schlechtester von 5 Läufen < 9,6 ms, Arbeitsziel Mittel
+≤ 9,2 ms). Die Grenzen selbst bleiben; das Arbeitsziel ist nur die
+Abbruchbedingung der Leiter.
 
 **Reihenfolge im Plan:** Task 1 (vor jeder UI-Arbeit) baut Shader, Uniforms,
 Varianten und das Bench-Frame-Set und misst auf testbox mit `INTEL_DEBUG=fs`.
@@ -1288,7 +1290,10 @@ Linsenrechnung selbst verbilligen; was nur bei Linse = 0 spart, steht am Ende:
 6. **Δ-Feld** (Ansatz C): hilft **nur** `heavy_*` (viele Masken). Für
    `FRAME_EDIT` macht es das Gate schlechter (+0,9–1,2 ms Bandbreite gegenüber
    ~0,4 ms für zwei analytische Masken) und wird dort nicht eingesetzt.
-7. Erst wenn 1–5 für `FRAME_EDIT` bzw. 1–6 für `heavy_drag_p95` erschöpft sind:
+   Reichen die Stufen 1–5 für `heavy_p95` < 9,6 ms oder `heavy_drag_p95`
+   < 8 ms nicht, kommt das Δ-Feld **in N4** (Manuel 2b), nur in den
+   Varianten für viele Masken.
+7. Erst wenn 1–5 für `FRAME_EDIT` bzw. 1–6 für `heavy_p95`/`heavy_drag_p95` erschöpft sind:
    Befund mit Messwerten an Manuel (die Grenze bleibt; das ist der einzige
    Punkt, an dem der Builder fragen darf).
 
@@ -1377,7 +1382,8 @@ nicht das lumen-core-Budget).
   „Geometrie zurücksetzen“; Pending-Banner ohne Masken/Crop/Linse; HE: alles
   deaktiviert; alle neuen IDs existieren und tragen ein Label.
 - **Render über den App-Pfad:** `render_path.rs` (oben).
-- **Benchmark-Gate:** neues Frame-Set und `heavy_drag_p95` im Gate, Unit-Test
+- **Benchmark-Gate:** neue Gates `edit_p95` < 8, `heavy_p95` < 9,6 und
+  `heavy_drag_p95` < 8 ms (testbox und Referenz), Unit-Test
   der Gate-Auswertung (`gate.rs`), `ci.sh` auf testbox.
 - **Windows:** `build-windows.sh` unverändert im Ablauf; Goldens 70/70 auf
   WARP; Selbsttest lädt zusätzlich einen Stand mit Masken und Crop aus einer
@@ -1418,12 +1424,12 @@ nicht das lumen-core-Budget).
 
 - [ ] `make -C desktop ci` grün auf testbox; `ci.sh` grün bis auf die in N3
       bekannten Punkte; Goldens **70/70** inkl. DX12-WARP.
-- [ ] `lumen-bench --gate testbox`: `FRAME_EDIT` < 8 ms auf der UHD 630 (je
-      nach Antwort auf „Offen für Manuel“ 1 in `core_p95` oder als
-      `edit_p95`; schlechtester von 5 Läufen), `heavy_drag_p95` < 8 ms;
+- [ ] `lumen-bench --gate testbox`: `edit_p95` (`FRAME_EDIT`) < 8 ms auf der
+      UHD 630 (schlechtester von 5 Läufen), `heavy_p95` < 9,6 ms,
+      `heavy_drag_p95` < 8 ms, `core_p95` (N3-Set) < 8 ms;
       N3-Frame-Set nicht langsamer als in N3 (Ledger mit
       `INTEL_DEBUG=fs`-Zahlen).
-- [ ] `LUMEN_DIAG=frames` auf CachyTop mit `FRAME_EDIT`: `core_p95_ms` < 8.
+- [ ] `LUMEN_DIAG=frames` auf CachyTop mit `FRAME_EDIT`: `edit_p95_ms` < 8.
 - [ ] Crop mit allen Griffen, Fläche, Seitenverhältnissen, Tasten; Rahmen =
       Ergebnis auch bei 10° und außermittigem Crop (Sichtprüfung + Test).
 - [ ] Begradigen per Regler und Auto auf einem schiefen Horizont-Foto aus dem
@@ -1454,7 +1460,8 @@ Entscheidet der Builder selbst und trägt es im N4-Ledger ein:
 - Reihenfolge der Ansagetexte, solange sie in `strings.rs` stehen.
 - Ob Stufe 3 der Leistungsleiter (Varyings) 2+2 oder weniger Masken abdeckt.
 
-Geht an Manuel: siehe „Offen für Manuel“.
+Die Fragen an Manuel sind beantwortet: siehe „Entscheidungen Manuel zu den
+offenen Punkten“.
 
 ## Entscheidungen Manuel zu den offenen Punkten (2026-12-01)
 
@@ -1480,7 +1487,7 @@ Verbindlich, Stand 2026-12-01:
    Lensfun-Profile wie im Web), 4 lineare + 4 radiale Masken mit Overlays und
    Masken-Panel.
 2. **KI-Masken** (Motiv/Himmel/Person) sind **nicht** in N4; sie werden ein
-   eigener späterer Meilenstein.
+   eigener späterer Meilenstein (nach N9, siehe oben 3b).
 3. **Option c:** N4 baut das Fundament (Maskendarstellung, GPU-Bindungen und
    Uniform-Layout, Begleitdatei-Format, Editor-Zustand), damit spätere
    Raster-/Pixelmasken (z. B. eine KI-Abdeckungs-Textur je Maske) ohne Umbau
@@ -1512,12 +1519,11 @@ Verbindlich, Stand 2026-12-01:
 7. `v_uv` im Vertex-Shader aus der UV-Matrix; Verzeichnung und Vignette nur bei
    ≠ 0 (uniformer Zweig), TCA mit Web-Schwelle 0,001.
 8. `FRAME_EDIT` (Profil `nikon-d7100-dx-wide` + 1 Verlauf + 1 Radial) wird
-   gemessen und < 8 ms verlangt; ob im `core_p95` oder als eigenes Gate,
-   entscheidet Manuel („Offen für Manuel“ 1, Empfehlung eigenes `edit_p95`);
-   neues Gate `heavy_drag_p95` < 8 ms; `heavy_p95` nur
-   berichtet.
+   gemessen und als eigenes Gate `edit_p95` < 8 ms verlangt (Manuel 1b);
+   neue Gates `heavy_drag_p95` < 8 ms und `heavy_p95` < 9,6 ms (Manuel 2b).
 9. Feste Leiter der Gegenmaßnahmen mit Messung vor der UI-Arbeit; Rückfrage an
-   Manuel erst nach Stufe 5 (`FRAME_EDIT`) bzw. 6 (`heavy_drag_p95`).
+   Manuel erst nach Stufe 5 (`FRAME_EDIT`) bzw. 6 (`heavy_p95`,
+   `heavy_drag_p95`).
 10. Hintergrund-Thread `lumen-pipelines` für Varianten, Uber-Variante bis dahin.
 11. Render wird übersprungen, wenn Parameter und Ziel gleich sind.
 12. Auto-Straighten per asynchronem Readback mit Generationsprüfung,
