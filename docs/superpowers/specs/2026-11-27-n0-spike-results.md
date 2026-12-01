@@ -383,3 +383,14 @@ Geprueft in den Quellen `egui-wgpu-0.37.0/src/setup.rs`, `src/lib.rs`, `src/wini
   belegt ihn nicht) und meldet `GpuError::DeviceLost`. Folge fuer N3: kein Wiederaufbau ohne
   Neustart — Zustand sichern (Edit-State ist ohnehin gespeichert) und kontrolliert neu starten,
   wie die Plugin-Spec es vorsieht.
+
+### Nachtrag 2026-12-01: F9 erledigt (N3, Task 22)
+
+Die N3-App (`lumen`, eframe 0.37, Release-Build) lief auf CachyTop (680M, radv, KDE Wayland) mit
+`LUMEN_DIAG=frames` auf `Nikon_Z6III_lossless.NEF`, dreimal: `timestamps: true`,
+`core_p95_ms` 1,05 ms (Median; 0,96–1,08 ms, Frame-Set mit Tonkurve), `drag_p95_ms` 0,34 ms,
+Adapter „AMD Radeon 680M (RADV REMBRANDT)“. Der eframe-Zeitstempelpfad ist damit verifiziert,
+**F9 geschlossen**. Die Sitzung war gesperrt, deshalb lief kein `ui()` mit Bild: `preview_ms` und
+`ui_cpu_p95_ms` fehlen, `editable_ms` (1 792 ms) ist durch die seltenen `logic()`-Durchlaeufe
+ohne Frame-Callbacks verfaelscht. Nachmessen mit Bildschirm an und entsperrt, siehe N3-Ledger
+„Task 22“.
