@@ -9,6 +9,7 @@ use crate::js;
 /// Slider-Werte der Objektivkorrektur, jeweils -1..+1 (Wire camelCase:
 /// `distortion`, `vignette`, `tcaR`, `tcaB`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LensCorrection {
     pub distortion: f64,

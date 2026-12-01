@@ -11,6 +11,7 @@ pub mod adjustments;
 pub mod auto_adjust;
 pub mod auto_straighten;
 pub mod edit_state;
+pub mod editor;
 pub mod genre_label;
 pub mod histogram;
 pub mod history;

@@ -1,0 +1,282 @@
+//! Alle UI-Texte der App (Spec „Sprache“, „Schriften, Umlaute, Symbole“).
+//!
+//! Jeder sichtbare Text steht hier als Konstante, deutsch mit echten Umlauten
+//! und typografischen Zeichen. Der Test `ui_texte_nur_in_strings` sorgt dafuer,
+//! dass ausserhalb dieser Datei (und `ui/ids.rs`) keine Texte stehen; der Test
+//! `alle_ui_texte_haben_glyphen` prueft jedes Zeichen gegen die eingebetteten
+//! Schriften. Reglernamen und -tooltips kommen aus
+//! `lumen_core::adjustments::AdjustmentDefinition`, Tastenbeschriftungen aus
+//! `lumen_core::editor::keys` (Single Source), nicht von hier.
+//!
+//! Texte mit Platzhalter sind als Vorder- und Hinterteil abgelegt
+//! (`*_PREFIX`/`*_SUFFIX`), die App setzt den Wert dazwischen.
+
+/// Legt die Konstanten an und sammelt sie in `all()`, damit keine vergessen
+/// wird.
+macro_rules! ui_strings {
+    ($($(#[$m:meta])* $name:ident = $value:expr;)*) => {
+        $($(#[$m])* pub const $name: &str = $value;)*
+
+        /// Jede Konstante dieses Moduls (fuer den Glyphentest).
+        pub fn all() -> &'static [&'static str] {
+            &[$($name),*]
+        }
+    };
+}
+
+ui_strings! {
+    // ----- Fenster und Kommandozeile -----
+    /// Fenstertitel ohne Bild und Programmname.
+    APP_NAME = "Lumen";
+    /// Fenstertitel mit Bild: `<Dateiname>` + dieser Text.
+    WINDOW_TITLE_SUFFIX = " – Lumen";
+    /// Ausgabe von `lumen --version`.
+    VERSION_TEXT = concat!("lumen ", env!("CARGO_PKG_VERSION"));
+    /// Ausgabe von `lumen --help`.
+    HELP_TEXT = "Lumen – RAW-Entwickler\n\
+        \n\
+        Aufruf: lumen [PFAD]\n\
+        \n\
+        PFAD            Bild öffnen; bei einem Ordner das erste Bild darin\n\
+        --selftest PFAD Selbsttest mit diesem Bild, Ergebnis in selftest.json\n\
+        --version       Version anzeigen\n\
+        --help          Diese Hilfe anzeigen\n";
+    /// stderr: mehrere Pfade, danach der geoeffnete Pfad.
+    CLI_EXTRA_PATHS_PREFIX = "Mehrere Pfade angegeben, geöffnet wird nur der erste: ";
+    /// stderr: zwischen geoeffnetem Pfad und der Liste der ignorierten.
+    CLI_EXTRA_PATHS_IGNORED = ". Ignoriert: ";
+    /// Trenner in Aufzaehlungen.
+    LIST_SEPARATOR = ", ";
+    CLI_SELFTEST_NEEDS_PATH = "--selftest braucht einen Pfad zu einem Bild.";
+    /// Unbekannte Option, danach die Option.
+    CLI_UNKNOWN_OPTION_PREFIX = "Unbekannte Option: ";
+    CLI_SEE_HELP = "Hilfe: lumen --help";
+
+    // ----- Menueleiste -----
+    MENU_FILE = "Datei";
+    MENU_FILE_OPEN = "Öffnen …";
+    MENU_FILE_QUIT = "Beenden";
+    MENU_EDIT = "Bearbeiten";
+    MENU_EDIT_UNDO = "Rückgängig";
+    MENU_EDIT_REDO = "Wiederherstellen";
+    MENU_EDIT_RESET_ALL = "Alles zurücksetzen";
+    MENU_VIEW = "Ansicht";
+    MENU_VIEW_RESET = "Ansicht zurücksetzen";
+    MENU_VIEW_COMPARE = "Vergleich";
+    MENU_PLUGINS = "Plugins";
+    MENU_PLUGINS_NONE = "Keine Plugins installiert";
+    MENU_HELP = "Hilfe";
+    MENU_HELP_SHORTCUTS = "Tastenkürzel …";
+    MENU_HELP_ABOUT = "Über Lumen";
+
+    // ----- Befehlstitel (Befehlsbus, Hilfe-Dialog) -----
+    // Befehle mit Menueeintrag tragen dessen Text (MENU_*) als Titel.
+    CMD_ESCAPE = "Schließen";
+    CMD_BYPASS_ON = "Original anzeigen";
+    CMD_BYPASS_OFF = "Original ausblenden";
+    CMD_ZOOM_IN = "Vergrößern";
+    CMD_ZOOM_OUT = "Verkleinern";
+    CMD_NAV_PREV = "Vorheriges Bild";
+    CMD_NAV_NEXT = "Nächstes Bild";
+    CMD_PAN_LEFT = "Nach links schwenken";
+    CMD_PAN_RIGHT = "Nach rechts schwenken";
+    CMD_PAN_UP = "Nach oben schwenken";
+    CMD_PAN_DOWN = "Nach unten schwenken";
+    CMD_WB_PICKER = "WB-Pipette";
+    CMD_AUTO_TONE = "Auto-Ton";
+    CMD_AUTO_WB = "Auto-WB";
+    CMD_UPGRADE_PROCESS_VERSION = "Auf Version 2 aktualisieren";
+    /// Fehler beim Registrieren (Log, kein Dialog), danach die Befehls-ID.
+    CMD_DUPLICATE_PREFIX = "Befehls-ID ist schon registriert: ";
+    CMD_FOREIGN_ID_PREFIX = "Befehls-ID passt nicht zur Herkunft: ";
+    CMD_BAD_EXPR_PREFIX = "Ungültige Bedingung enabled_when bei ";
+
+    // ----- Werkzeugleiste -----
+    TOOLBAR_BYPASS = "Original";
+    TOOLBAR_BYPASS_TOOLTIP = "Original anzeigen (gedrückt halten, Taste \\)";
+    TOOLBAR_AUTO_TONE = "Auto-Ton";
+    TOOLBAR_AUTO_TONE_TOOLTIP = "Belichtung und Kontrast automatisch aus dem Histogramm setzen";
+    TOOLBAR_AUTO_WB = "Auto-WB";
+    TOOLBAR_AUTO_WB_TOOLTIP = "Automatischer Weißabgleich (Gray-World)";
+    TOOLBAR_COMPARE = "Vorher/Nachher";
+    TOOLBAR_COMPARE_TOOLTIP = "Vergleichsansicht ein/aus";
+    TOOLBAR_WB_PICKER = "WB-Pipette";
+    TOOLBAR_WB_PICKER_TOOLTIP = "Auf eine neutrale Bildstelle klicken, um den Weißabgleich zu setzen";
+    /// Zoom-Knopf: Prozentzahl + dieser Text („100 %“).
+    TOOLBAR_ZOOM_SUFFIX = " %";
+    TOOLBAR_ZOOM_TOOLTIP = "Ansicht zurücksetzen";
+    TOOLBAR_UNDO = "Rückgängig";
+    TOOLBAR_UNDO_TOOLTIP = "Rückgängig (Strg+Z)";
+    TOOLBAR_REDO = "Wiederherstellen";
+    TOOLBAR_REDO_TOOLTIP = "Wiederherstellen (Strg+Umschalt+Z)";
+    TOOLBAR_HELP = "?";
+    TOOLBAR_HELP_TOOLTIP = "Tastenkürzel anzeigen (?)";
+    TOOLBAR_HELP_LABEL = "Tastenkürzel anzeigen";
+
+    // ----- Seitenleiste -----
+    SECTION_LIGHT = "Licht";
+    SECTION_COLOR = "Farbe";
+    SECTION_HSL = "Farben (HSL)";
+    SECTION_CURVE = "Tonkurve";
+    PV1_NOTICE = "Bearbeitet mit Prozessversion 1";
+    PV1_UPGRADE = "Auf Version 2 aktualisieren";
+    RESET_ALL = "Alles zurücksetzen";
+    NOT_EDITABLE = "Dieses Bild kann nicht bearbeitet werden.";
+    HISTOGRAM_LABEL = "RGB-Histogramm";
+
+    // ----- Stufen-Abzeichen (Plugin-Spec „Abzeichen“) -----
+    BADGE_SANDBOX = "Sandbox";
+    BADGE_NATIVE = "Nativ";
+    BADGE_DEVELOPER = "Entwickler";
+
+    // ----- Farben (HSL) -----
+    HSL_AXIS_HUE = "Farbton";
+    HSL_AXIS_SATURATION = "Sättigung";
+    HSL_AXIS_LUMINANCE = "Luminanz";
+    HSL_RED = "Rot";
+    HSL_ORANGE = "Orange";
+    HSL_YELLOW = "Gelb";
+    HSL_GREEN = "Grün";
+    HSL_AQUA = "Aqua";
+    HSL_BLUE = "Blau";
+    HSL_VIOLET = "Violett";
+    HSL_MAGENTA = "Magenta";
+    HSL_RESET = "HSL zurücksetzen";
+
+    // ----- Tonkurve -----
+    /// „N Punkte (max 8)“: Anzahl + dieser Text + Hoechstzahl + `CURVE_POINTS_END`.
+    CURVE_POINTS_MID = " Punkte (max ";
+    CURVE_POINTS_END = ")";
+    CURVE_ADD_POINT = "Punkt hinzufügen";
+    CURVE_RESET = "Zurücksetzen";
+    CURVE_HELP = "Klick auf die Fläche fügt einen Punkt hinzu, Doppelklick auf einen Punkt \
+        entfernt ihn. Endpunkte lassen sich nur senkrecht bewegen. Per Tastatur: \
+        Pfeiltasten verschieben (Umschalt = größerer Schritt), Entf entfernt.";
+    CURVE_POINT_BLACK = "Kurvenpunkt Schwarzpunkt";
+    CURVE_POINT_WHITE = "Kurvenpunkt Weißpunkt";
+    /// Innerer Punkt: dieser Text + Index.
+    CURVE_POINT_PREFIX = "Kurvenpunkt ";
+    /// Wertetext „Eingang X, Ausgang Y“.
+    CURVE_VALUE_IN = "Eingang ";
+    CURVE_VALUE_OUT = ", Ausgang ";
+
+    // ----- Vergleich -----
+    COMPARE_BEFORE = "Vorher";
+    COMPARE_AFTER = "Nachher";
+    COMPARE_BAR_LABEL = "Vorher-Nachher-Trennlinie verschieben";
+    /// Wertetext „N % Vorher“.
+    COMPARE_BAR_VALUE_SUFFIX = " % Vorher";
+
+    // ----- Leerzustand und Positionszeile -----
+    EMPTY_DROP_HINT = "Bild hierhin ziehen";
+    EMPTY_OPEN_FILE = "Datei öffnen …";
+    EMPTY_CLI_HINT = "oder Lumen mit einer Datei starten: lumen DSC_0001.NEF";
+    /// „DSC_0001.NEF · 12 von 148“
+    POSITION_SEPARATOR = " · ";
+    POSITION_OF = " von ";
+    /// Ordner nicht lesbar: „– von –“.
+    POSITION_UNKNOWN = "– von –";
+
+    // ----- Banner -----
+    BANNER_DISMISS = "✕";
+    BANNER_DISMISS_LABEL = "Meldung schließen";
+    DECODING_RAW = "RAW wird dekodiert …";
+    DECODING_IMAGE = "Bild wird geladen …";
+    /// Wortgleich `lumen_raw::HE_UNSUPPORTED_MESSAGE`.
+    HE_NOTICE = lumen_raw::HE_UNSUPPORTED_MESSAGE;
+    /// Liste der ausstehenden Stufen zwischen Vorder- und Hinterteil.
+    PENDING_STAGES_PREFIX = "Diese Bearbeitung nutzt Funktionen, die diese Version noch nicht anzeigt (";
+    PENDING_STAGES_SUFFIX = "). Das Bild kann anders aussehen.";
+    PENDING_SHARPENING = "Schärfe";
+    PENDING_NOISE_REDUCTION = "Rauschminderung";
+    PENDING_LOCAL_CONTRAST = "Lokaler Kontrast";
+    PENDING_HIGHLIGHT_RECOVERY = "Lichter retten";
+    PENDING_MASKS = "Masken";
+    PENDING_CROP = "Zuschneiden";
+    PENDING_LENS = "Objektivkorrektur";
+    RESTART_NOTICE = "Lumen wurde nach einem Grafikfehler neu gestartet.";
+    SOFTWARE_NOTICE = "Lumen läuft ohne Grafikbeschleunigung (Software-Rendering). Regler können träge reagieren.";
+    /// stderr beim Software-Adapter, danach der Adaptername.
+    SOFTWARE_ADAPTER_PREFIX = "Software-Rendering über ";
+    AUTOSAVE_FAILED = "Nicht gespeichert – erneuter Versuch …";
+
+    // ----- Begleitdatei -----
+    SIDECAR_OTHER_IMAGE = "Die Bearbeitungsdatei gehört zu einer anderen Bildversion (Inhalt geändert).";
+    SIDECAR_APPLY_ANYWAY = "Trotzdem anwenden";
+    SIDECAR_MAYBE_OTHER_FILE = "Die Bearbeitung gehört evtl. zu einer anderen Datei.";
+    SIDECAR_KEEP_ANYWAY = "Trotzdem behalten";
+    SIDECAR_DISCARD = "Verwerfen";
+    SIDECAR_NEWER = "Diese Bearbeitung stammt aus einer neueren Lumen-Version. Änderungen an diesem Bild werden nicht gespeichert.";
+    /// Defekt: Vorderteil + Bilddateiname + Hinterteil.
+    SIDECAR_CORRUPT_PREFIX = "Die Bearbeitungsdatei ist beschädigt und wird bei der nächsten Änderung ersetzt (Sicherung: ";
+    SIDECAR_CORRUPT_SUFFIX = ".lumen.bak).";
+    SIDECAR_UNREADABLE = "Die Bearbeitungsdatei kann nicht gelesen werden. Änderungen an diesem Bild werden nicht gespeichert.";
+    SIDECAR_CHANGED_RELOADED = "Die Bearbeitung wurde außerhalb von Lumen geändert und neu geladen.";
+    SIDECAR_CHANGED_KEPT = "Die Bearbeitung wurde auch außerhalb von Lumen geändert. Deine Version wurde gespeichert.";
+    SIDECAR_TAKE_FOREIGN = "Fremde Version übernehmen";
+
+    // ----- Fehler -----
+    /// Angehaengte technische Details: Vorderteil + Details + Hinterteil.
+    DETAILS_PREFIX = " (Details: ";
+    DETAILS_SUFFIX = ")";
+    ERR_IO = "Die Datei kann nicht gelesen werden.";
+    ERR_UNSUPPORTED = "Dieses Dateiformat wird nicht unterstützt.";
+    ERR_CORRUPT = "Die RAW-Datei ist beschädigt.";
+    ERR_OUT_OF_MEMORY = "Zu wenig Arbeitsspeicher, um dieses Bild zu öffnen.";
+    ERR_TOO_LARGE = "Das Bild ist zu groß (höchstens 16 384 Pixel je Kante).";
+    ERR_COMPRESSION = "Diese Kompression wird nicht unterstützt.";
+    ERR_WORKER_PANIC = "Interner Fehler beim Dekodieren.";
+    ERR_TEXTURE_TOO_LARGE = "Das Bild ist zu groß für die Grafikkarte.";
+    ERR_GPU = "Grafikfehler beim Verarbeiten des Bildes.";
+    NO_GPU = "Lumen braucht eine Grafikkarte mit Vulkan (Linux) oder DirectX 12 (Windows). Es wurde keine passende gefunden.";
+    /// Danach der Pfad.
+    ERR_FILE_NOT_FOUND_PREFIX = "Datei nicht gefunden: ";
+    /// Danach der Pfad.
+    ERR_FILE_GONE_PREFIX = "Datei nicht mehr vorhanden: ";
+    ERR_DIALOG_MISSING = "Dateiauswahl ist nicht verfügbar (XDG-Desktop-Portal fehlt). Bild per Kommandozeile öffnen: lumen DATEI";
+    DEVICE_LOST_RESTARTING = "Grafikfehler – Lumen startet neu …";
+    /// Fehlerseite, wenn der Neustart nicht moeglich war, danach die Ursache.
+    DEVICE_LOST_NO_RESTART_PREFIX = "Lumen konnte nach einem Grafikfehler nicht neu starten. Ursache: ";
+    /// Fehlerseite nach dem zweiten Neustart in 60 s, danach die Ursache.
+    DEVICE_LOST_GIVE_UP_PREFIX = "Lumen ist nach einem Grafikfehler schon einmal neu gestartet und startet nicht erneut. Ursache: ";
+    /// stderr bei defekter settings.toml, danach die Ursache.
+    SETTINGS_DEFECT_PREFIX = "Einstellungen sind beschädigt und werden beim nächsten Speichern ersetzt: ";
+    /// stderr, wenn settings.toml nicht geschrieben werden kann, danach die Ursache.
+    SETTINGS_WRITE_FAILED_PREFIX = "Einstellungen konnten nicht gespeichert werden: ";
+
+    // ----- Dateidialog -----
+    DIALOG_TITLE = "Bild öffnen";
+    DIALOG_FILTER_IMAGES = "Bilder";
+    DIALOG_FILTER_ALL = "Alle Dateien";
+
+    // ----- Beenden -----
+    /// „Bearbeitung von DSC_0001.NEF konnte nicht gespeichert werden.“
+    QUIT_FAILED_PREFIX = "Bearbeitung von ";
+    QUIT_FAILED_SUFFIX = " konnte nicht gespeichert werden.";
+    QUIT_ANYWAY = "Trotzdem beenden";
+    QUIT_CANCEL = "Abbrechen";
+    /// Titel des Dialogs (AccessKit-Label).
+    QUIT_DIALOG_TITLE = "Beenden";
+
+    // ----- Viewport -----
+    /// AccessKit-Label der Bildflaeche (`editor-canvas`).
+    VIEWPORT_LABEL = "Bildfläche";
+
+    // ----- Hilfe-Dialog -----
+    HELP_TITLE = "Tastenkürzel";
+    HELP_COL_KEYS = "Taste";
+    HELP_COL_COMMAND = "Befehl";
+    HELP_COL_CONDITION = "Wann";
+    HELP_SINGLE_KEYS = "Einzeltasten-Kürzel aktiv";
+    DIALOG_CLOSE = "Schließen";
+
+    // ----- Ueber Lumen -----
+    ABOUT_TITLE = "Über Lumen";
+    ABOUT_TAGLINE = "RAW-Entwickler für Linux und Windows";
+    /// „Version 0.1.0“, danach die Version aus Cargo.toml.
+    ABOUT_VERSION_PREFIX = "Version ";
+    ABOUT_LICENSE = "Lizenz: AGPL-3.0-or-later mit Lumen-Plugin-Ausnahme";
+    ABOUT_LIBRAW = "RAW-Dekodierung: LibRaw (LGPL-2.1)";
+    ABOUT_FONTS = "Schriften: Noto Sans, Noto Sans Mono, Noto Sans Symbols und Noto Sans Symbols 2 \
+        (SIL Open Font License 1.1, Lizenztext in OFL.txt)";
+}

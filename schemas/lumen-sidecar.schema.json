@@ -1,0 +1,568 @@
+{
+  "$defs": {
+    "Adjustments": {
+      "additionalProperties": false,
+      "description": "Slider-Werte eines Presets bzw. Edit-States. Feldreihenfolge = Wire-\nReihenfolge (Pydantic). Fehlende Skalare sind 0, fehlende Optionen `None`;\n`None` wird als `null` geschrieben, nie weggelassen. Bewusst ohne\n`Default` (PV `None` oder `V2` waere mehrdeutig): `new_image()` nutzen.",
+      "properties": {
+        "blacks": {
+          "default": 0.0,
+          "format": "double",
+          "type": "number"
+        },
+        "contrast": {
+          "default": 0.0,
+          "format": "double",
+          "type": "number"
+        },
+        "exposure": {
+          "default": 0.0,
+          "format": "double",
+          "type": "number"
+        },
+        "highlightRecovery": {
+          "default": 0.0,
+          "format": "double",
+          "type": "number"
+        },
+        "highlights": {
+          "default": 0.0,
+          "format": "double",
+          "type": "number"
+        },
+        "hsl": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HslAdjustments"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "localContrast": {
+          "default": 0.0,
+          "format": "double",
+          "type": "number"
+        },
+        "noiseReduction": {
+          "default": 0.0,
+          "format": "double",
+          "type": "number"
+        },
+        "processVersion": {
+          "default": null,
+          "description": "Prozessversion der Ton-Pipeline (1 = Display-Raum, 2 = szenenbezogen)",
+          "enum": [
+            1,
+            2,
+            null
+          ],
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "saturation": {
+          "default": 0.0,
+          "format": "double",
+          "type": "number"
+        },
+        "shadows": {
+          "default": 0.0,
+          "format": "double",
+          "type": "number"
+        },
+        "sharpness": {
+          "default": 0.0,
+          "format": "double",
+          "type": "number"
+        },
+        "temperature": {
+          "default": 0.0,
+          "format": "double",
+          "type": "number"
+        },
+        "tint": {
+          "default": 0.0,
+          "format": "double",
+          "type": "number"
+        },
+        "toneCurve": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ToneCurve"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "vibrance": {
+          "default": 0.0,
+          "format": "double",
+          "type": "number"
+        },
+        "whites": {
+          "default": 0.0,
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "CropRect": {
+      "additionalProperties": false,
+      "description": "Zuschnitt in normalisierten Quell-UV. Wire-Form wie Pydantic `CropRect`\n(alle vier Felder Pflicht, keine fremden Schluessel).",
+      "properties": {
+        "x0": {
+          "format": "double",
+          "type": "number"
+        },
+        "x1": {
+          "format": "double",
+          "type": "number"
+        },
+        "y0": {
+          "format": "double",
+          "type": "number"
+        },
+        "y1": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "x0",
+        "y0",
+        "x1",
+        "y1"
+      ],
+      "type": "object"
+    },
+    "HslAdjustments": {
+      "additionalProperties": false,
+      "description": "8 Farbtonbereiche x 3 Achsen. `Default` = `defaultHslAdjustments()` (24 Nullen).",
+      "properties": {
+        "hue": {
+          "$ref": "#/$defs/HslAxis",
+          "default": {
+            "aqua": 0.0,
+            "blue": 0.0,
+            "green": 0.0,
+            "magenta": 0.0,
+            "orange": 0.0,
+            "red": 0.0,
+            "violet": 0.0,
+            "yellow": 0.0
+          }
+        },
+        "luminance": {
+          "$ref": "#/$defs/HslAxis",
+          "default": {
+            "aqua": 0.0,
+            "blue": 0.0,
+            "green": 0.0,
+            "magenta": 0.0,
+            "orange": 0.0,
+            "red": 0.0,
+            "violet": 0.0,
+            "yellow": 0.0
+          }
+        },
+        "saturation": {
+          "$ref": "#/$defs/HslAxis",
+          "default": {
+            "aqua": 0.0,
+            "blue": 0.0,
+            "green": 0.0,
+            "magenta": 0.0,
+            "orange": 0.0,
+            "red": 0.0,
+            "violet": 0.0,
+            "yellow": 0.0
+          }
+        }
+      },
+      "type": "object"
+    },
+    "HslAxis": {
+      "additionalProperties": false,
+      "description": "Eine Achse (Farbton, Saettigung oder Luminanz) mit einem Wert je Kanal.\nFehlende Kanaele sind 0 (wie Pydantic).",
+      "properties": {
+        "aqua": {
+          "default": 0.0,
+          "format": "double",
+          "type": "number"
+        },
+        "blue": {
+          "default": 0.0,
+          "format": "double",
+          "type": "number"
+        },
+        "green": {
+          "default": 0.0,
+          "format": "double",
+          "type": "number"
+        },
+        "magenta": {
+          "default": 0.0,
+          "format": "double",
+          "type": "number"
+        },
+        "orange": {
+          "default": 0.0,
+          "format": "double",
+          "type": "number"
+        },
+        "red": {
+          "default": 0.0,
+          "format": "double",
+          "type": "number"
+        },
+        "violet": {
+          "default": 0.0,
+          "format": "double",
+          "type": "number"
+        },
+        "yellow": {
+          "default": 0.0,
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "ImageEditState": {
+      "additionalProperties": false,
+      "description": "Gespeicherter Bearbeitungsstand. Wire-Schluessel `crop` (nicht `cropRect`).\nStandardwerte wie Pydantic; `None` wird als `null` geschrieben. Die echten\nsnake_case-Attribute von Pydantic (`straighten_angle` usw.) werden wie dort\n(`populate_by_name`) auch beim Lesen angenommen.",
+      "properties": {
+        "adjustments": {
+          "$ref": "#/$defs/Adjustments"
+        },
+        "crop": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CropRect"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "lensCorrection": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LensCorrection"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "lensProfileId": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "manualLensOverride": {
+          "default": false,
+          "type": "boolean"
+        },
+        "masks": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/PresetMask"
+          },
+          "type": "array"
+        },
+        "straightenAngle": {
+          "default": 0.0,
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "adjustments"
+      ],
+      "type": "object"
+    },
+    "ImageRef": {
+      "description": "Bezug auf das Foto. Nur Information bzw. Pruefung, nicht Schluessel.",
+      "properties": {
+        "fileName": {
+          "description": "Dateiname des Fotos beim Schreiben (Information fuer N6).",
+          "type": "string"
+        },
+        "fingerprint": {
+          "description": "SHA-256 ueber den gesamten Dateiinhalt.",
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "path": {
+          "description": "Nur im Ausweichordner: absoluter Pfad des Fotos.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "size": {
+          "description": "Bytes der Bilddatei.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "fileName",
+        "size",
+        "fingerprint"
+      ],
+      "type": "object"
+    },
+    "LensCorrection": {
+      "additionalProperties": false,
+      "description": "Slider-Werte der Objektivkorrektur, jeweils -1..+1 (Wire camelCase:\n`distortion`, `vignette`, `tcaR`, `tcaB`).",
+      "properties": {
+        "distortion": {
+          "format": "double",
+          "type": "number"
+        },
+        "tcaB": {
+          "description": "Transversale chromatische Aberration, Blau-Kanal.",
+          "format": "double",
+          "type": "number"
+        },
+        "tcaR": {
+          "description": "Transversale chromatische Aberration, Rot-Kanal (Gruen ist Referenz).\n`tca_r` nimmt Pydantic (`populate_by_name`) beim Lesen auch an.",
+          "format": "double",
+          "type": "number"
+        },
+        "vignette": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "distortion",
+        "vignette",
+        "tcaR",
+        "tcaB"
+      ],
+      "type": "object"
+    },
+    "LinearMask": {
+      "additionalProperties": false,
+      "description": "Verlaufsmaske; die Kante liegt in der Mitte zwischen `p1` und `p2`.",
+      "properties": {
+        "feather": {
+          "format": "double",
+          "type": "number"
+        },
+        "p1": {
+          "$ref": "#/$defs/PointUv"
+        },
+        "p2": {
+          "$ref": "#/$defs/PointUv"
+        }
+      },
+      "required": [
+        "p1",
+        "p2",
+        "feather"
+      ],
+      "type": "object"
+    },
+    "LocalAdjustments": {
+      "additionalProperties": false,
+      "description": "Lokale Anpassungen einer Maske. Fehlende Felder sind 0 (Pydantic-Standard).",
+      "properties": {
+        "contrast": {
+          "default": 0.0,
+          "format": "double",
+          "type": "number"
+        },
+        "exposure": {
+          "default": 0.0,
+          "format": "double",
+          "type": "number"
+        },
+        "saturation": {
+          "default": 0.0,
+          "format": "double",
+          "type": "number"
+        },
+        "temperature": {
+          "default": 0.0,
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "PointUv": {
+      "additionalProperties": false,
+      "properties": {
+        "u": {
+          "format": "double",
+          "type": "number"
+        },
+        "v": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "u",
+        "v"
+      ],
+      "type": "object"
+    },
+    "PresetMask": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "localAdj": {
+              "$ref": "#/$defs/LocalAdjustments"
+            },
+            "mask": {
+              "$ref": "#/$defs/LinearMask"
+            },
+            "type": {
+              "const": "linear",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "mask",
+            "localAdj"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "localAdj": {
+              "$ref": "#/$defs/LocalAdjustments"
+            },
+            "mask": {
+              "$ref": "#/$defs/RadialMask"
+            },
+            "type": {
+              "const": "radial",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "mask",
+            "localAdj"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "RadialMask": {
+      "additionalProperties": false,
+      "description": "Elliptische Radialmaske.",
+      "properties": {
+        "center": {
+          "$ref": "#/$defs/PointUv"
+        },
+        "feather": {
+          "format": "double",
+          "type": "number"
+        },
+        "rx": {
+          "format": "double",
+          "type": "number"
+        },
+        "ry": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "center",
+        "rx",
+        "ry",
+        "feather"
+      ],
+      "type": "object"
+    },
+    "ToneCurve": {
+      "additionalProperties": false,
+      "description": "2..8 Stuetzpunkte, nach x sortiert (gleiche x erlaubt).",
+      "properties": {
+        "points": {
+          "items": {
+            "$ref": "#/$defs/ToneCurvePoint"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "points"
+      ],
+      "type": "object"
+    },
+    "ToneCurvePoint": {
+      "additionalProperties": false,
+      "properties": {
+        "x": {
+          "format": "double",
+          "type": "number"
+        },
+        "y": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "x",
+        "y"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Lumen-Begleitdatei `<foto>.lumen` (Format Version 1). Unbekannte\nSchluessel oben und in `image` sind erlaubt und werden ignoriert;\n`editState` ist streng.",
+  "properties": {
+    "editState": {
+      "$ref": "#/$defs/ImageEditState",
+      "description": "Bearbeitungsstand (`ImageEditState`, wie `GET /images/{id}/edit`\nohne `revision`)."
+    },
+    "image": {
+      "$ref": "#/$defs/ImageRef"
+    },
+    "lumenSidecar": {
+      "const": 1,
+      "description": "Formatversion, heute 1.",
+      "type": "integer"
+    },
+    "savedAt": {
+      "description": "RFC 3339 UTC mit Millisekunden, Zeitpunkt des Schreibens.",
+      "type": "string"
+    },
+    "writer": {
+      "description": "App und Version, nur Information.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "lumenSidecar",
+    "writer",
+    "savedAt",
+    "image",
+    "editState"
+  ],
+  "title": "LumenSidecar",
+  "type": "object"
+}

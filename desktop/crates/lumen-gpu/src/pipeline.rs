@@ -1,8 +1,9 @@
 //! Render-Pipeline fuer `develop.wgsl`.
 
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
 
 use lumen_core::adjustments::Adjustments;
+use lumen_core::tone_curve::{TONE_CURVE_LUT_SIZE, compute_tone_curve_lut};
 use wgpu::util::DeviceExt;
 
 use crate::device::{Gpu, SourceTexture};
@@ -12,6 +13,46 @@ use crate::shader::develop_wgsl;
 use crate::timer::GpuTimer;
 
 const READBACK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+/// Identitaets-LUT (Eintrag i = i), wie die WebGL-Textur beim Anlegen.
+fn identity_lut() -> [u8; TONE_CURVE_LUT_SIZE] {
+    std::array::from_fn(|i| i as u8)
+}
+
+/// Breite der Tonkurven-Textur: 257 Texel fuer `floor(x) + 1` in 0..=256.
+const CURVE_TEXELS: usize = TONE_CURVE_LUT_SIZE + 1;
+
+/// Tonkurven-LUT als 257x1 `Rg8Unorm` (Task 9, F10-Muster): Texel k haelt
+/// `(lut[clamp(k-1)], lut[clamp(k)])`. Stufe 7c liest so mit einem
+/// `textureLoad` an `floor(x) + 1` beide Nachbarn, die die GLES-Formel
+/// (LINEAR + CLAMP_TO_EDGE) mischt; ein zweiter Load kostete auf der UHD 630
+/// 0,24 ms je Proxy-Frame. Gleiche Werte wie zwei Loads aus der R8-LUT.
+fn packed_curve_lut(lut: &[u8; TONE_CURVE_LUT_SIZE]) -> [u8; CURVE_TEXELS * 2] {
+    let last = TONE_CURVE_LUT_SIZE - 1;
+    std::array::from_fn(|i| {
+        let k = i / 2;
+        if i % 2 == 0 {
+            lut[k.saturating_sub(1)]
+        } else {
+            lut[k.min(last)]
+        }
+    })
+}
+
+/// Groesse der gepackten Tonkurven-Textur.
+fn curve_extent() -> wgpu::Extent3d {
+    wgpu::Extent3d {
+        width: CURVE_TEXELS as u32,
+        height: 1,
+        depth_or_array_layers: 1,
+    }
+}
+
+/// Zuletzt hochgeladene Tonkurven-LUT und Zahl der Uploads seit `new`.
+struct LutState {
+    last: [u8; TONE_CURVE_LUT_SIZE],
+    uploads: u64,
+}
 
 /// Entwickelt eine Quelltextur mit `DevelopParams` in ein Ziel.
 ///
@@ -26,6 +67,14 @@ pub struct Developer {
     uniforms: wgpu::Buffer,
     /// HSL-Mischer-Tabelle (`HslLut`, Binding 3).
     hsl_lut: wgpu::Buffer,
+    /// Tonkurven-LUT gepackt als 257x1 `Rg8Unorm` (`packed_curve_lut`,
+    /// Binding 4). Kein Sampler: der Shader liest per `textureLoad` beide
+    /// Nachbarn und interpoliert selbst (LINEAR, CLAMP_TO_EDGE).
+    curve_lut: wgpu::Texture,
+    curve_view: wgpu::TextureView,
+    /// Inhalt von `curve_lut`; hochgeladen wird nur bei Aenderung (wie
+    /// `webgl.ts:uploadToneCurveLut`). Mutex, damit `render*` `&self` bleibt.
+    curve_state: Mutex<LutState>,
 }
 
 impl Developer {
@@ -87,6 +136,16 @@ impl Developer {
                         min_binding_size: wgpu::BufferSize::new(
                             std::mem::size_of::<HslLut>() as u64
                         ),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
                     },
                     count: None,
                 },
@@ -154,6 +213,23 @@ impl Developer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        // Wie die WebGL-LUT beim Anlegen Identitaet, aber gepackt (RG8).
+        let curve_lut = device.create_texture_with_data(
+            &gpu.queue,
+            &wgpu::TextureDescriptor {
+                label: Some("develop-curve-lut"),
+                size: curve_extent(),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rg8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            &packed_curve_lut(&identity_lut()),
+        );
+        let curve_view = curve_lut.create_view(&wgpu::TextureViewDescriptor::default());
         Developer {
             pipeline,
             readback_pipeline,
@@ -161,7 +237,57 @@ impl Developer {
             sampler,
             uniforms,
             hsl_lut,
+            curve_lut,
+            curve_view,
+            curve_state: Mutex::new(LutState {
+                last: identity_lut(),
+                uploads: 0,
+            }),
         }
+    }
+
+    /// Nur fuer Tests: wie oft die Tonkurven-LUT seit `new` hochgeladen wurde.
+    #[doc(hidden)]
+    pub fn __lut_uploads(&self) -> u64 {
+        self.lut_state().uploads
+    }
+
+    fn lut_state(&self) -> std::sync::MutexGuard<'_, LutState> {
+        // Ein Panik-Abbruch waehrend eines Uploads hinterlaesst einen
+        // gueltigen Zustand (nur Kopie + Zaehler), daher Vergiftung ignorieren.
+        self.curve_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Laedt die LUT fuer `a` hoch, wenn sie sich von der letzten
+    /// unterscheidet. Ohne Kurve gilt die Identitaet.
+    fn upload_curve_lut(&self, gpu: &Gpu, a: &Adjustments) {
+        let lut = match &a.tone_curve {
+            Some(k) => compute_tone_curve_lut(k),
+            None => identity_lut(),
+        };
+        let mut state = self.lut_state();
+        if state.last == lut {
+            return;
+        }
+        gpu.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.curve_lut,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &packed_curve_lut(&lut),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some((CURVE_TEXELS * 2) as u32),
+                rows_per_image: Some(1),
+            },
+            curve_extent(),
+        );
+        state.last = lut;
+        state.uploads += 1;
     }
 
     /// Rendert in `target` (Format = `out_format` aus `new`), Groesse `size`.
@@ -354,6 +480,7 @@ impl Developer {
             0,
             bytemuck::bytes_of(&HslLut::new(&uniforms)),
         );
+        self.upload_curve_lut(gpu, &p.adjustments);
         let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("develop-bg"),
             layout: &self.layout,
@@ -373,6 +500,10 @@ impl Developer {
                 wgpu::BindGroupEntry {
                     binding: 3,
                     resource: self.hsl_lut.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&self.curve_view),
                 },
             ],
         });
@@ -395,5 +526,27 @@ impl Developer {
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &bind_group, &[]);
         pass.draw(0..3, 0..1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gepackte_lut_wie_zwei_texel() {
+        // Texel k = (lut[clamp(k-1)], lut[clamp(k)]): ein Load an
+        // k = floor(x) + 1 liefert genau die beiden Texel, die die
+        // GLES-Formel LINEAR + CLAMP_TO_EDGE fuer floor(x) = j mischt.
+        let lut: [u8; TONE_CURVE_LUT_SIZE] = std::array::from_fn(|i| (i * 7 % 251) as u8);
+        let p = packed_curve_lut(&lut);
+        assert_eq!(p.len(), CURVE_TEXELS * 2);
+        let n = TONE_CURVE_LUT_SIZE as i64;
+        for j in -1..n {
+            let k = (j + 1) as usize;
+            let a = lut[j.clamp(0, n - 1) as usize];
+            let b = lut[(j + 1).clamp(0, n - 1) as usize];
+            assert_eq!((p[2 * k], p[2 * k + 1]), (a, b), "j = {j}");
+        }
     }
 }

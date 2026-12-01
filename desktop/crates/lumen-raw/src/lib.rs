@@ -2,7 +2,8 @@
 //!
 //! Decode als `half_size` oder voll. `open_staged` liefert von einem
 //! Worker-Thread nacheinander die eingebettete JPEG-Vorschau, den Proxy
-//! (aus dem vollen Decode, Entscheidung F3) und das volle Bild.
+//! (aus dem vollen Decode, Entscheidung F3) und das volle Bild, dazu
+//! Dateigroesse und SHA-256-Fingerabdruck (N3).
 //! Decode-Einstellungen entsprechen `RAW_DECODE_SETTINGS` im Web-Editor.
 //! Eingang ist die `DecoderRegistry` (LibRaw fuer RAW, `image` fuer
 //! JPEG/PNG/TIFF), Antworten prueft der Host (`check_answer`).
@@ -39,9 +40,11 @@ pub use image_decoder::ImageDecoder;
 pub use libraw_decoder::LibRawDecoder;
 pub use meta::RawMeta;
 pub use probe::{RawFormat, SourceFormat, detect_format, refine_format};
-pub use proxy::{PROXY_MAX_LONG_EDGE, proxy_long_edge};
+pub use proxy::{DRAG_PROXY_MIN_EDGE, PROXY_MAX_LONG_EDGE, drag_proxy_long_edge, proxy_long_edge};
 pub use source::RawSource;
-pub use staged::{OpenOptions, StageEvent, StagedOpen, open_staged};
+#[doc(hidden)]
+pub use staged::__open_staged_source;
+pub use staged::{Notify, OpenOptions, StageEvent, StagePoll, StagedOpen, open_staged};
 #[doc(hidden)]
 pub use threads::__with_thread_cap;
 pub use threads::decode_threads;

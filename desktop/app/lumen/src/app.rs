@@ -1,0 +1,2756 @@
+//! Die App (`LumenApp<R: Renderer>`): Bildsitzung, Laden in Stufen, Ordner
+//! blaettern (Spec „Ablauf je Bild“, „Bildwechsel“, „Ordner blättern“).
+//!
+//! `logic()` ruft nur `tick_logic` (Ruling 16): Kanaele leeren, Verlauf
+//! ticken, Autosave-Auftraege schicken, bei `dirty` rendern, Renderer
+//! pollen, Fristen bestellen. `ui()` zeichnet nur und gibt Klicks als
+//! Befehls-ID an den Befehlsbus.
+//!
+//! Autosave (Task 15, Spec „Begleitdatei `.lumen`“): jede Bearbeitung setzt
+//! `edited`; `note_edit` reicht den Stand an die `AutosaveQueue`, die die
+//! Auftraege fuer `lumen-io` erzeugt. Fokusverlust schreibt sofort,
+//! Fokus-Rueckkehr liest die Begleitdatei neu (Konflikt).
+
+use std::borrow::Cow;
+use std::ffi::{OsStr, OsString};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant, SystemTime};
+
+use lumen_core::adjustments::{
+    AdjustmentKey, HslAxisKind, HslChannel, ProcessVersion, ToneCurve, format_adjustment_value,
+};
+use lumen_core::auto_adjust::{
+    ANALYSIS_SIZE, analyze_pixels, area_average_rgba, compute_auto_tone, compute_auto_wb,
+    wb_from_pixel,
+};
+use lumen_core::edit_state::ImageEditState;
+use lumen_core::editor::keys::cmd;
+use lumen_core::editor::slider_keys::SliderSpec;
+use lumen_core::editor::view::{PAN_STEP_PX, View, uv_to_texel};
+use lumen_core::editor::{AdjustmentsInput, EditorState};
+use lumen_core::histogram::HistogramBins;
+use lumen_core::history::Millis as CoreMillis;
+use lumen_gpu::{DevelopParams, ReadbackData};
+use lumen_raw::{DecoderRegistry, OpenOptions, RawError, proxy_long_edge};
+use lumen_sidecar::{Fingerprint, Loaded, SidecarStore};
+
+use crate::autosave::{
+    AutosaveQueue, Block, FingerprintOutcome, LoadInfo, QuitProgress, SaveStatus, WriteOrder,
+    WriteOutcome,
+};
+use crate::builtin_panels::{
+    PanelCache, ParamValues, axis_value, hsl_axis_label, hsl_channel_label, panel_cmd, panel_id,
+    param, parse_hsl_param,
+};
+use crate::clock::{Clock, FakeClock, Millis};
+use crate::commands::{CommandBus, CommandEnv};
+use crate::diag::DiagRun;
+use crate::events::{AppEvent, EventBus};
+use crate::folder::{FolderList, NavDir, is_raw_ext};
+use crate::input::{self, AppFlags};
+use crate::io_worker::{IoJob, IoResult, IoWorker, Waker};
+use crate::lifecycle::{
+    LostPage, QUIT_WAIT_MS, QuitFlow, RestartDecision, decide, restart_env, unix_ms,
+    write_pending_sync,
+};
+use crate::loader::{Loader, LoaderEvent};
+use crate::open_ui::{dialog_start_dir, drop_hint_visible, first_openable};
+use crate::render::{PreparedKind, ReadbackRequest, RenderError, Renderer, Target};
+use crate::session::{
+    Banner, BannerAction, BannerKind, OpenOrigin, RebuildTimer, Session, Stage, banner_cmd,
+    pending_banner, proxy_rebuild_needed, raw_error_text,
+};
+use crate::settings::{Settings, SettingsWriter};
+use crate::ui::panels::{Choice, CurveHost, CurveOps, Gesture, PanelHost, ParamView};
+use crate::ui::viewport::{self, ViewUi, ViewportInput};
+use crate::ui::{self, about, banners, help, histogram, ids, quit, sidebar, slider, toolbar};
+use crate::{START_WINDOW_SIZE, cli, device, strings, theme};
+
+/// Wofuer ein Readback von `out_full` laeuft (Spec „Auto-Ton und Auto-WB“,
+/// „WB-Pipette“).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadbackPurpose {
+    AutoTone,
+    AutoWb,
+    Picker,
+}
+
+/// Verzoegerung beim Blaettern mit gehaltener Taste.
+pub const HELD_NAV_DELAY_MS: Millis = 150;
+
+/// Startet die App nach einem Grafikfehler neu (echt:
+/// `lifecycle::ProcessSpawner`).
+pub trait RestartSpawner {
+    fn spawn(&self, args: &[OsString], env: &[(String, String)]) -> io::Result<()>;
+}
+
+/// Weder Portal noch zenity: kein Dateidialog moeglich.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DialogMissing;
+
+/// Dateidialog (echt: `open_ui::RfdDialog`). `pick` laeuft auf einem
+/// kurzlebigen Thread (`lumen-dialog`), nie auf dem UI-Thread.
+pub trait FileDialogPort: Send + Sync {
+    fn pick(&self, start: Option<PathBuf>) -> Result<Option<PathBuf>, DialogMissing>;
+}
+
+/// Alles, was die App von aussen bekommt. `proxy_edge_override` und
+/// `open_tweak` sind Testhaken (`None` = echtes Verhalten);
+/// `restart_spawner: None` = kein Neustart moeglich (Fehlerseite).
+pub struct AppDeps<R> {
+    pub renderer: R,
+    pub clock: Arc<dyn Clock>,
+    pub registry: Arc<DecoderRegistry>,
+    /// Datenordner (Ausweichordner der Begleitdateien); `None` = keiner.
+    pub data_dir: Option<PathBuf>,
+    /// `settings.toml`; `None` = Einstellungen nur im Speicher.
+    pub settings_path: Option<PathBuf>,
+    pub start: cli::Args,
+    /// Feste Proxy-Kante statt aus der Fenstergroesse (Tests, Selbsttest).
+    pub proxy_edge_override: Option<u32>,
+    pub open_tweak: Option<fn(&mut OpenOptions)>,
+    pub restart_spawner: Option<Box<dyn RestartSpawner>>,
+    pub file_dialog: Option<Box<dyn FileDialogPort>>,
+    /// Zahl der Neustarts nach Grafikfehlern (`LUMEN_RESTARTS`), `None` =
+    /// normaler Start.
+    pub restarted: Option<u32>,
+    /// Zeitpunkt des letzten Neustarts in Unix-ms (`LUMEN_RESTART_AT`).
+    pub restart_at: Option<u64>,
+    /// `LUMEN_DIAG=frames`.
+    pub diag: Option<crate::diag::DiagMode>,
+}
+
+impl<R> AppDeps<R> {
+    /// Standard fuer Tests: Testuhr, eingebaute Decoder, sonst nichts.
+    pub fn test(renderer: R, clock: Arc<FakeClock>) -> AppDeps<R> {
+        AppDeps {
+            renderer,
+            clock,
+            registry: Arc::new(DecoderRegistry::with_builtin()),
+            data_dir: None,
+            settings_path: None,
+            start: cli::Args::default(),
+            proxy_edge_override: None,
+            open_tweak: None,
+            restart_spawner: None,
+            file_dialog: None,
+            restarted: None,
+            restart_at: None,
+            diag: None,
+        }
+    }
+}
+
+/// Ergebnis eines Dialog- oder Ablege-Threads.
+enum OpenUiResult {
+    Dialog(Result<Option<PathBuf>, DialogMissing>),
+    Drop(Option<PathBuf>),
+}
+
+/// Ordner des offenen Bildes und Position darin.
+#[derive(Debug, Default)]
+struct FolderNav {
+    /// Ordner, zu dem `list`/`unreadable` gehoeren.
+    dir: Option<PathBuf>,
+    list: Option<FolderList>,
+    /// Auflisten scheiterte: Blaettern aus, „– von –“.
+    unreadable: bool,
+    /// Dateiname der Position (das offene oder beim Halten das naechste Bild).
+    name: Option<OsString>,
+    /// Index der Position; `exact = false`: die Datei fehlt in der Liste,
+    /// `pos` ist ihr naechster vorhandener Nachbar.
+    pos: Option<usize>,
+    exact: bool,
+    /// Auflisten laeuft fuer diesen Ordner.
+    listing: Option<PathBuf>,
+    /// Gehaltene Taste: Oeffnen zu diesem Zeitpunkt.
+    open_due: Option<Millis>,
+}
+
+impl FolderNav {
+    fn follow_name(&mut self) {
+        let (Some(list), Some(name)) = (&self.list, &self.name) else {
+            self.pos = None;
+            return;
+        };
+        match list.position(name) {
+            Some(i) => {
+                self.pos = Some(i);
+                self.exact = true;
+            }
+            None => {
+                self.pos = Some(list.insertion_point(name));
+                self.exact = false;
+            }
+        }
+    }
+}
+
+pub struct LumenApp<R: Renderer> {
+    /// Ablege-Hinweis im Leerzustand (Drag & Drop geht unter Wayland nicht).
+    pub drop_hint: bool,
+    /// Letzter ueber den Befehlsbus ausgeloeste Befehl.
+    pub last_command: Option<&'static str>,
+    pub commands: CommandBus,
+    pub settings: Settings,
+    pub settings_writer: SettingsWriter,
+    pub events: EventBus,
+    pub clock: Arc<dyn Clock>,
+    renderer: R,
+    loader: Loader<R::Prepared>,
+    io: IoWorker,
+    state: EditorState,
+    session: Option<Session>,
+    banners: Vec<Banner>,
+    folder: FolderNav,
+    /// Startpfad: erst als Ordner versuchen, sonst als Datei oeffnen.
+    start_probe: Option<PathBuf>,
+    generation: u64,
+    proxy_edge_override: Option<u32>,
+    /// Letzte echte Viewport-Groesse (logische Pixel) und Skalierung.
+    viewport: Option<([u32; 2], f32)>,
+    rebuild: RebuildTimer,
+    /// Renderer haelt noch das alte Bild (abgedunkelt bis zur ersten Stufe).
+    renderer_stale: bool,
+    dirty: bool,
+    /// Seit dem letzten `note_edit` bearbeitet (Autosave).
+    edited: bool,
+    autosave: AutosaveQueue,
+    /// Generationen abgebrochener Bilder, deren Autosave auf den
+    /// Fingerabdruck wartet (Spec „Bildwechsel vor dem Hash“).
+    hash_wait: Vec<(u64, PathBuf)>,
+    /// Stand der Begleitdatei fuer „Trotzdem anwenden“ (anderes Bild).
+    sidecar_offer: Option<ImageEditState>,
+    /// Fremder Stand fuer „Fremde Version übernehmen“ (bis zum Bildwechsel).
+    foreign: Option<ImageEditState>,
+    /// Zoom, Schwenk, Vergleich, Pipette (Spec „Ansichtszustand“).
+    view_ui: ViewUi,
+    /// Zuletzt gezeichnetes Bildrechteck (logische Pixel).
+    image_rect: Option<egui::Rect>,
+    /// Ein Zeiger-Ziehen an einem Bearbeitungs-Widget laeuft (Drag-Proxy).
+    drag: bool,
+    /// `out_before` braucht einen Bypass-Render (Vergleich an, Proxy neu).
+    before_dirty: bool,
+    /// Gewuenschter Readback, gestellt im naechsten `logic()`.
+    readback_wanted: Option<(ReadbackPurpose, ReadbackRequest)>,
+    /// Readback unterwegs.
+    readback_pending: Option<ReadbackPurpose>,
+    /// Letztes Histogramm des angezeigten Ziels.
+    histogram: Option<HistogramBins>,
+    /// Histogramm angefragt, noch nicht abgeholt.
+    histogram_wait: bool,
+    title: String,
+    restart_spawner: Option<Box<dyn RestartSpawner>>,
+    file_dialog: Option<Arc<dyn FileDialogPort>>,
+    /// Weckt den UI-Thread (Worker, Dialog, Ablegen).
+    waker: Waker,
+    /// Ergebnisse der Dialog- und Ablege-Threads.
+    open_tx: mpsc::Sender<OpenUiResult>,
+    open_rx: mpsc::Receiver<OpenUiResult>,
+    /// Ein Dateidialog ist offen (ein zweiter wird nicht gestartet).
+    dialog_open: bool,
+    /// Pass, dessen abgelegte Dateien schon verarbeitet sind (verdeckt ruft
+    /// eframe `logic()` mit der Eingabe des letzten Passes erneut).
+    drop_pass: Option<u64>,
+    /// Der Bypass-Knopf der Werkzeugleiste wird gehalten.
+    bypass_button: bool,
+    /// Ausgeloeste Befehle in Reihenfolge (Tests, Diagnose).
+    dispatch_log: Vec<&'static str>,
+    /// Beschreibungen der Seitenleisten-Panels (`describe` nur bei
+    /// Aenderung eines `describe_affects`-Params).
+    panels: PanelCache,
+    /// Param-Werte der Panels inkl. UI-Params (`builtin.hsl.axis`).
+    params: ParamValues,
+    /// Kopie der Tonkurve fuer den Kurveneditor dieses Frames (die
+    /// Aenderungen leihen den Editor-Zustand, die Anzeige diese Kopie).
+    curve_view: Option<ToneCurve>,
+    /// Hilfe-Dialog „Tastenkürzel“ offen.
+    help_open: bool,
+    /// Dialog „Über Lumen“ offen.
+    about_open: bool,
+    /// Der Blaetter-Befehl kommt von einer gehaltenen Taste (verzoegert
+    /// oeffnen, `HELD_NAV_DELAY_MS`).
+    nav_held: bool,
+    /// Datenordner (synchrones Schreiben in `on_exit`).
+    data_dir: Option<PathBuf>,
+    /// Beenden (Fenster schliessen oder Menue).
+    quit: QuitFlow,
+    /// Nach einem Grafikfehler: Seite statt Editor, keine GPU-Arbeit mehr.
+    lost: Option<LostPage>,
+    restarted: Option<u32>,
+    restart_at: Option<u64>,
+    /// `LUMEN_DIAG=frames`.
+    diag: Option<DiagRun>,
+    /// `logic()`-Zeit des laufenden Mess-Frames (ohne Render-Submit), `ui()`
+    /// kommt dazu.
+    diag_logic: Option<Duration>,
+}
+
+/// Schriften, Thema und egui-Optionen (Spec „Zoom und Schwenken“: kein
+/// UI-Zoom per Tastatur, sonst kaeme Strg+0 nie an).
+pub fn setup_context(ctx: &egui::Context) {
+    ctx.set_fonts(crate::fonts::font_definitions());
+    theme::apply(ctx);
+    ctx.options_mut(|o| o.zoom_with_keyboard = false);
+}
+
+/// Drag & Drop ist nur ohne nativen Wayland-Backend moeglich (winit 0.30.13).
+fn drop_hint_from(cc: &eframe::CreationContext<'_>) -> bool {
+    use wgpu::rwh::{HasWindowHandle, RawWindowHandle};
+    let wayland = matches!(
+        cc.window_handle().map(|h| h.as_raw()),
+        Ok(RawWindowHandle::Wayland(_))
+    );
+    drop_hint_visible(std::env::var_os("WAYLAND_DISPLAY").as_deref(), wayland)
+}
+
+fn viewport_of(ctx: &egui::Context) -> ([u32; 2], f32) {
+    let r = ctx.content_rect();
+    let groesse = [r.width(), r.height()].map(|v| {
+        if v.is_finite() && v > 0.0 {
+            v.round() as u32
+        } else {
+            0
+        }
+    });
+    (groesse, ctx.pixels_per_point())
+}
+
+/// Banner „anderes Bild“ mit „Trotzdem anwenden“.
+fn other_image_banner() -> Banner {
+    let mut b = Banner::new(BannerKind::Sidecar, strings::SIDECAR_OTHER_IMAGE, true);
+    b.actions.push(BannerAction {
+        label: strings::SIDECAR_APPLY_ANYWAY,
+        command: banner_cmd::SIDECAR_APPLY_ANYWAY,
+        test_id: ids::SIDECAR_APPLY_ANYWAY,
+    });
+    b
+}
+
+impl<R: Renderer> LumenApp<R> {
+    pub fn new(cc: &eframe::CreationContext<'_>, deps: AppDeps<R>) -> Self {
+        let ctx = cc.egui_ctx.clone();
+        setup_context(&ctx);
+        let drop_hint = drop_hint_from(cc);
+        let wecker_ctx = ctx.clone();
+        let waker: Waker = Arc::new(move || wecker_ctx.request_repaint());
+        let loader = Loader::new(
+            deps.renderer.preparer(),
+            deps.registry,
+            Arc::clone(&waker),
+            deps.open_tweak,
+        );
+        let io = match IoWorker::new(deps.data_dir.clone(), Arc::clone(&waker)) {
+            Ok(w) => w,
+            // Ohne Thread laesst sich nichts lesen oder schreiben; ein
+            // Fortfahren ohne Begleitdateien waere stiller Datenverlust.
+            Err(e) => panic!("lumen-io: {e}"),
+        };
+        let (settings, warnung) = Settings::load(deps.settings_path.as_deref());
+        if let Some(w) = warnung {
+            eprintln!("{w}");
+        }
+        let (vp, dpr) = viewport_of(&ctx);
+        let (open_tx, open_rx) = mpsc::channel();
+        let mut app = LumenApp {
+            drop_hint,
+            last_command: None,
+            commands: CommandBus::builtin(),
+            settings,
+            settings_writer: SettingsWriter::new(deps.settings_path, deps.clock.clone()),
+            events: EventBus::new(),
+            clock: deps.clock,
+            renderer: deps.renderer,
+            loader,
+            io,
+            state: EditorState::new(),
+            session: None,
+            banners: Vec::new(),
+            folder: FolderNav::default(),
+            start_probe: None,
+            generation: 0,
+            proxy_edge_override: deps.proxy_edge_override,
+            viewport: (vp[0] > 0 && vp[1] > 0).then_some((vp, dpr)),
+            rebuild: RebuildTimer::new(),
+            renderer_stale: false,
+            dirty: false,
+            edited: false,
+            autosave: AutosaveQueue::new(),
+            hash_wait: Vec::new(),
+            sidecar_offer: None,
+            foreign: None,
+            view_ui: ViewUi::default(),
+            image_rect: None,
+            drag: false,
+            before_dirty: false,
+            readback_wanted: None,
+            readback_pending: None,
+            histogram: None,
+            histogram_wait: false,
+            title: strings::APP_NAME.to_owned(),
+            restart_spawner: deps.restart_spawner,
+            file_dialog: deps.file_dialog.map(Arc::from),
+            waker,
+            open_tx,
+            open_rx,
+            dialog_open: false,
+            drop_pass: None,
+            bypass_button: false,
+            dispatch_log: Vec::new(),
+            panels: PanelCache::new(),
+            params: ParamValues::new(),
+            curve_view: None,
+            help_open: false,
+            about_open: false,
+            nav_held: false,
+            data_dir: deps.data_dir.clone(),
+            quit: QuitFlow::default(),
+            lost: None,
+            restarted: deps.restarted,
+            restart_at: deps.restart_at,
+            diag: deps.diag.map(DiagRun::new),
+            diag_logic: None,
+        };
+        if deps.restarted.is_some() {
+            app.set_banner(Banner::new(
+                BannerKind::Restart,
+                strings::RESTART_NOTICE,
+                true,
+            ));
+        }
+        // Software-Rasterer: trotzdem starten, Banner und stderr (Spec
+        // „Fehlerbehandlung“).
+        let adapter = app.renderer.adapter();
+        if let Some(zeile) = device::software_stderr(&adapter) {
+            eprintln!("{zeile}");
+            app.set_banner(Banner::new(
+                BannerKind::Software,
+                strings::SOFTWARE_NOTICE,
+                true,
+            ));
+        }
+        if let Some(p) = deps.start.paths.into_iter().next() {
+            let p = cli::absolute(p);
+            app.start_probe = Some(p.clone());
+            app.io.send(IoJob::List(p));
+        }
+        app
+    }
+
+    // ----- Einstellungen und Befehle -----
+
+    /// Uebernimmt geladene Einstellungen; `path` = Ziel fuers Schreiben.
+    pub fn set_settings(&mut self, s: Settings, path: Option<PathBuf>) {
+        self.settings = s;
+        self.settings_writer = SettingsWriter::new(path, self.clock.clone());
+    }
+
+    /// Aendert die Einstellungen und merkt sie zum entprellten Schreiben vor.
+    pub fn update_settings(&mut self, f: impl FnOnce(&mut Settings)) {
+        f(&mut self.settings);
+        self.settings_writer.changed(&self.settings);
+    }
+
+    /// Freischaltung der Befehle: `selection` = Bild offen (auch HE),
+    /// `editable` = bearbeitbar (Ruling 14).
+    pub fn command_env(&self) -> CommandEnv {
+        let stage = self.stage();
+        let preview = self.session.as_ref().is_some_and(|s| s.preview_installed);
+        let offen = matches!(stage, Stage::Preview | Stage::Editable | Stage::He)
+            || (stage == Stage::Failed && preview);
+        CommandEnv {
+            editor: true,
+            library: false,
+            selection: u32::from(offen),
+            editable: stage == Stage::Editable,
+        }
+    }
+
+    /// Loest einen Befehl ueber den Bus aus; `None`, wenn er gesperrt ist.
+    pub fn dispatch(&mut self, id: &str) -> Option<&'static str> {
+        let env = self.command_env();
+        let c = self.commands.dispatch(id, &env)?;
+        self.last_command = Some(c);
+        self.dispatch_log.push(c);
+        match c {
+            cmd::FILE_OPEN => self.start_dialog(),
+            cmd::FILE_QUIT => self.begin_quit(),
+            cmd::EDIT_UNDO => self.undo(),
+            cmd::EDIT_REDO => self.redo(),
+            cmd::EDIT_RESET_ALL => self.reset_all(),
+            cmd::NAV_PREV => self.navigate(NavDir::Prev, self.nav_held),
+            cmd::NAV_NEXT => self.navigate(NavDir::Next, self.nav_held),
+            cmd::VIEW_COMPARE => self.set_compare(!self.view_ui.compare),
+            cmd::VIEW_WB_PICKER => self.view_ui.wb_picker = !self.view_ui.wb_picker,
+            // Esc-Reihenfolge (Popup schliesst egui selbst): Dialog, dann
+            // Pipette; der Vergleich bleibt.
+            cmd::ESCAPE => {
+                if self.quit.dialog().is_some() {
+                    self.quit.cancel();
+                } else if self.modal_open() {
+                    self.help_open = false;
+                    self.about_open = false;
+                } else {
+                    self.view_ui.wb_picker = false;
+                }
+            }
+            cmd::HELP_SHORTCUTS => {
+                self.about_open = false;
+                self.help_open = true;
+            }
+            cmd::HELP_ABOUT => {
+                self.help_open = false;
+                self.about_open = true;
+            }
+            cmd::EDIT_AUTO_TONE => self.request_auto(ReadbackPurpose::AutoTone),
+            cmd::EDIT_AUTO_WB => self.request_auto(ReadbackPurpose::AutoWb),
+            cmd::EDIT_UPGRADE_PROCESS_VERSION => self.set_process_version(ProcessVersion::V2),
+            panel_cmd::RESET_HSL => self.reset_hsl(),
+            cmd::VIEW_BYPASS_ON => self.set_bypass(true),
+            cmd::VIEW_BYPASS_OFF => self.set_bypass(false),
+            cmd::VIEW_ZOOM_IN => self.change_view(|v| v.key_zoom(true)),
+            cmd::VIEW_ZOOM_OUT => self.change_view(|v| v.key_zoom(false)),
+            cmd::VIEW_RESET => self.change_view(|_| View::default()),
+            cmd::VIEW_PAN_LEFT => self.change_view(|v| v.pan_by([-PAN_STEP_PX, 0.0])),
+            cmd::VIEW_PAN_RIGHT => self.change_view(|v| v.pan_by([PAN_STEP_PX, 0.0])),
+            cmd::VIEW_PAN_UP => self.change_view(|v| v.pan_by([0.0, -PAN_STEP_PX])),
+            cmd::VIEW_PAN_DOWN => self.change_view(|v| v.pan_by([0.0, PAN_STEP_PX])),
+            banner_cmd::SIDECAR_APPLY_ANYWAY => self.sidecar_apply_anyway(),
+            banner_cmd::SIDECAR_KEEP_ANYWAY => self.sidecar_keep_anyway(),
+            banner_cmd::SIDECAR_DISCARD => self.sidecar_discard(),
+            banner_cmd::SIDECAR_TAKE_FOREIGN => self.sidecar_take_foreign(),
+            _ => {}
+        }
+        Some(c)
+    }
+
+    // ----- Tasten -----
+
+    /// Ein modaler Dialog ist offen (Sperrregel 2, Esc-Stufe 2).
+    pub fn modal_open(&self) -> bool {
+        self.help_open || self.about_open || self.quit.dialog().is_some()
+    }
+
+    pub fn help_open(&self) -> bool {
+        self.help_open
+    }
+
+    pub fn about_open(&self) -> bool {
+        self.about_open
+    }
+
+    /// Dateiname im Dialog „konnte nicht gespeichert werden“, solange er
+    /// offen ist.
+    pub fn quit_dialog(&self) -> Option<&str> {
+        self.quit.dialog()
+    }
+
+    /// Seite nach einem Grafikfehler, solange sie steht.
+    pub fn lost_page(&self) -> Option<&LostPage> {
+        self.lost.as_ref()
+    }
+
+    /// Diagnose-Lauf (`LUMEN_DIAG=frames`).
+    pub fn diag(&self) -> Option<&DiagRun> {
+        self.diag.as_ref()
+    }
+
+    /// Zustand fuer die Tasten-Sperrlogik (Fokus und Popups aus dem vorigen
+    /// Frame).
+    pub fn app_flags(&self, ctx: &egui::Context) -> AppFlags {
+        let env = self.command_env();
+        AppFlags {
+            modal_open: self.modal_open(),
+            popup_open: egui::Popup::is_any_open(ctx),
+            picker_active: self.view_ui.wb_picker,
+            compare: self.view_ui.compare,
+            has_image: env.selection > 0,
+            editable: env.editable,
+            viewport_focused: ctx.memory(|m| m.focused()) == Some(viewport::id()),
+            single_keys_enabled: self.settings.single_key_shortcuts,
+        }
+    }
+
+    /// Tasten vor egui (`raw_input_hook`, Spec „Fokus und Pfeiltasten in
+    /// egui“): Befehle ueber den Bus ausloesen, Blaettern und Esc-Stufen aus
+    /// der Eingabe nehmen.
+    pub fn handle_raw_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        let flags = self.app_flags(ctx);
+        let kc = input::context_from(ctx, &flags);
+        for k in input::preprocess_keys(raw, &kc, flags.picker_active) {
+            self.nav_held = k.repeat;
+            self.dispatch(k.command);
+            self.nav_held = false;
+        }
+    }
+
+    // ----- Testzugriffe -----
+
+    /// Ausgeloeste Befehle in Reihenfolge.
+    pub fn dispatch_log(&self) -> &[&'static str] {
+        &self.dispatch_log
+    }
+
+    /// Aktueller Fenstertitel („DSC_0001.NEF – Lumen“, ohne Bild „Lumen“).
+    pub fn window_title(&self) -> &str {
+        &self.title
+    }
+
+    pub fn state(&self) -> &EditorState {
+        &self.state
+    }
+
+    pub fn stage(&self) -> Stage {
+        self.session.as_ref().map_or(Stage::Empty, |s| s.stage)
+    }
+
+    pub fn session(&self) -> Option<&Session> {
+        self.session.as_ref()
+    }
+
+    pub fn banners(&self) -> &[Banner] {
+        &self.banners
+    }
+
+    pub fn banner(&self, kind: BannerKind) -> Option<&Banner> {
+        self.banners.iter().find(|b| b.kind == kind)
+    }
+
+    /// Alle gepufferten Ereignisse (leert den Puffer).
+    pub fn events(&mut self) -> Vec<AppEvent> {
+        self.events.drain()
+    }
+
+    pub fn loader_slots(&self) -> (bool, bool) {
+        self.loader.busy_slots()
+    }
+
+    /// Generation der wartenden Ladung (Test, Spec „Bildwechsel“ 4).
+    pub fn loader_waiting(&self) -> Option<u64> {
+        self.loader.waiting_generation()
+    }
+
+    /// Zaehlt jede Ladung (Bildgeneration).
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn renderer(&self) -> &R {
+        &self.renderer
+    }
+
+    pub fn renderer_mut(&mut self) -> &mut R {
+        &mut self.renderer
+    }
+
+    pub fn compare(&self) -> bool {
+        self.view_ui.compare
+    }
+
+    /// Ansichtszustand (Zoom, Schwenk, Vergleich, Pipette).
+    pub fn view_ui(&self) -> &ViewUi {
+        &self.view_ui
+    }
+
+    /// Ansichtszustand zum Aendern (Tests; Zoom/Schwenk rendern nie).
+    pub fn view_ui_mut(&mut self) -> &mut ViewUi {
+        &mut self.view_ui
+    }
+
+    /// Zuletzt gezeichnetes Bildrechteck, `None` ohne Bild.
+    pub fn image_rect(&self) -> Option<egui::Rect> {
+        self.image_rect
+    }
+
+    /// Ein Auto-Ton/WB- oder Pipetten-Readback ist bestellt oder unterwegs
+    /// (Auto-Knoepfe aus, Spec „Auto-Ton und Auto-WB“).
+    pub fn auto_busy(&self) -> bool {
+        self.readback_wanted.is_some() || self.readback_pending.is_some()
+    }
+
+    /// Letztes Histogramm des angezeigten Ziels.
+    pub fn histogram(&self) -> Option<&HistogramBins> {
+        self.histogram.as_ref()
+    }
+
+    /// Autosave aller Bilder (Speicherstatus, Tests).
+    pub fn autosave(&self) -> &AutosaveQueue {
+        &self.autosave
+    }
+
+    pub fn has_restart_spawner(&self) -> bool {
+        self.restart_spawner.is_some()
+    }
+
+    pub fn file_dialog(&self) -> Option<&dyn FileDialogPort> {
+        self.file_dialog.as_deref()
+    }
+
+    /// „DSC_0001.NEF · 12 von 148“; Ordner nicht lesbar: „… · – von –“.
+    pub fn position_text(&self) -> String {
+        let name = match (&self.folder.name, &self.session) {
+            (Some(n), _) => n.to_string_lossy().into_owned(),
+            (None, Some(s)) => s.file_name(),
+            (None, None) => return String::new(),
+        };
+        let zaehler = match (&self.folder.list, self.folder.pos) {
+            (Some(l), Some(i)) if !self.folder.unreadable && i < l.entries.len() => {
+                format!("{}{}{}", i + 1, strings::POSITION_OF, l.entries.len())
+            }
+            _ => strings::POSITION_UNKNOWN.to_owned(),
+        };
+        format!("{name}{}{zaehler}", strings::POSITION_SEPARATOR)
+    }
+
+    // ----- Banner -----
+
+    fn set_banner(&mut self, b: Banner) {
+        let gleich = |k: BannerKind| {
+            k == b.kind
+                || matches!(
+                    (k, b.kind),
+                    (BannerKind::Error, BannerKind::DialogMissing)
+                        | (BannerKind::DialogMissing, BannerKind::Error)
+                )
+        };
+        self.banners.retain(|x| !gleich(x.kind));
+        self.banners.push(b);
+    }
+
+    fn remove_banner(&mut self, kind: BannerKind) {
+        self.banners.retain(|b| b.kind != kind);
+    }
+
+    /// Schliesst ein Banner (nur schliessbare).
+    pub fn dismiss_banner(&mut self, kind: BannerKind) {
+        self.banners.retain(|b| b.kind != kind || !b.closable);
+    }
+
+    // ----- Bearbeiten -----
+
+    fn editable(&self) -> bool {
+        self.stage() == Stage::Editable
+    }
+
+    fn interaction(&mut self, now: Millis) {
+        self.events.emit(AppEvent::Interaction(now));
+    }
+
+    pub fn set_adjustment(&mut self, key: AdjustmentKey, v: f64) {
+        let now = self.clock.now();
+        self.set_adjustment_at(key, v, now);
+    }
+
+    /// `set_adjustment` mit festem `now` (Pipette: zwei Regler, ein Schritt).
+    fn set_adjustment_at(&mut self, key: AdjustmentKey, v: f64, now: Millis) {
+        if !self.editable() {
+            return;
+        }
+        self.state.set_adjustment(key, v, CoreMillis(now));
+        self.dirty = true;
+        self.edited = true;
+        self.interaction(now);
+    }
+
+    /// Doppelklick-Reset eines Reglers.
+    pub fn reset_adjustment(&mut self, key: AdjustmentKey) {
+        self.set_adjustment(key, key.definition().default);
+    }
+
+    pub fn apply_adjustments(&mut self, input: &AdjustmentsInput) {
+        if !self.editable() {
+            return;
+        }
+        let now = self.clock.now();
+        self.state.apply_adjustments(input, CoreMillis(now));
+        self.dirty = true;
+        self.edited = true;
+    }
+
+    /// Ein HSL-Regler (`set_hsl_channel`).
+    pub fn set_hsl_channel(&mut self, axis: HslAxisKind, ch: HslChannel, v: f64) {
+        if !self.editable() {
+            return;
+        }
+        let now = self.clock.now();
+        self.state.set_hsl_channel(axis, ch, v, CoreMillis(now));
+        self.dirty = true;
+        self.edited = true;
+        self.interaction(now);
+    }
+
+    /// „HSL zurücksetzen“.
+    pub fn reset_hsl(&mut self) {
+        if !self.editable() {
+            return;
+        }
+        let now = self.clock.now();
+        self.state.reset_hsl(CoreMillis(now));
+        self.dirty = true;
+        self.edited = true;
+    }
+
+    /// „Auf Version 2 aktualisieren“ (gleiche Version: nichts, kein Schritt).
+    pub fn set_process_version(&mut self, v: ProcessVersion) {
+        if !self.editable() {
+            return;
+        }
+        let now = self.clock.now();
+        self.state.set_process_version(v, CoreMillis(now));
+        self.dirty = true;
+        self.edited = true;
+    }
+
+    pub fn reset_all(&mut self) {
+        if !self.editable() {
+            return;
+        }
+        let now = self.clock.now();
+        self.state.reset_all(CoreMillis(now));
+        self.dirty = true;
+        self.edited = true;
+    }
+
+    pub fn undo(&mut self) {
+        if !self.editable() {
+            return;
+        }
+        let now = self.clock.now();
+        if self.state.undo(CoreMillis(now)) {
+            self.dirty = true;
+            self.edited = true;
+        }
+        self.interaction(now);
+    }
+
+    pub fn redo(&mut self) {
+        if !self.editable() {
+            return;
+        }
+        let now = self.clock.now();
+        if self.state.redo(CoreMillis(now)) {
+            self.dirty = true;
+            self.edited = true;
+        }
+        self.interaction(now);
+    }
+
+    /// Vergleichsansicht ein/aus. Einschalten nur mit bearbeitbarem Bild,
+    /// dann `split_x = 0,5` und ein Bypass-Render in `out_before`.
+    pub fn set_compare(&mut self, on: bool) {
+        if self.view_ui.compare == on || (on && !self.editable()) {
+            return;
+        }
+        self.view_ui.compare = on;
+        if on {
+            self.view_ui.split_x = 0.5;
+            self.before_dirty = true;
+            self.dirty = true;
+        }
+    }
+
+    /// Bypass halten bzw. loslassen (nicht im Verlauf).
+    pub fn set_bypass(&mut self, on: bool) {
+        if self.state.bypass != on {
+            self.state.set_bypass(on);
+            self.dirty = true;
+        }
+    }
+
+    /// Zeiger-Ziehen an Regler oder Kurvenpunkt beginnt/endet: rendert in
+    /// den Drag-Proxy bzw. danach wieder in den vollen Proxy.
+    pub fn set_drag(&mut self, on: bool) {
+        if self.drag != on {
+            self.drag = on;
+            self.dirty = true;
+        }
+    }
+
+    /// Laeuft ein Zeiger-Ziehen (Drag-Proxy an)?
+    pub fn drag_active(&self) -> bool {
+        self.drag
+    }
+
+    /// Beschreibungen der Seitenleiste (Test, Diagnose).
+    pub fn panel_cache(&self) -> &PanelCache {
+        &self.panels
+    }
+
+    /// Param-Werte der Panels.
+    pub fn params(&self) -> &ParamValues {
+        &self.params
+    }
+
+    /// Sektion auf- oder zuklappen (gespeichert in `settings.toml`); die
+    /// HSL-Achse faellt beim Wiederoeffnen auf „Farbton“ zurueck.
+    pub fn toggle_section(&mut self, id: &str) {
+        let open = !self.settings.section_open(id);
+        self.update_settings(|s| s.set_section(id, open));
+        if open && id == panel_id::HSL {
+            self.params
+                .set(param::HSL_AXIS, axis_value(HslAxisKind::Hue));
+        }
+    }
+
+    /// Zoom/Schwenk per Befehl: nur Anzeige, kein Render.
+    fn change_view(&mut self, f: impl FnOnce(View) -> View) {
+        let neu = f(self.view_ui.view);
+        if neu != self.view_ui.view {
+            self.view_ui.view = neu;
+            let now = self.clock.now();
+            self.interaction(now);
+        }
+    }
+
+    /// Auto-Ton/WB bestellen; laeuft schon ein Readback, zaehlt der Klick
+    /// nicht.
+    fn request_auto(&mut self, p: ReadbackPurpose) {
+        if self.auto_busy() || !self.editable() {
+            return;
+        }
+        self.readback_wanted = Some((p, ReadbackRequest::Whole));
+    }
+
+    /// Pipetten-Klick bei Bild-UV `uv`: Texel von `out_full` lesen.
+    fn pick_at(&mut self, uv: [f64; 2]) {
+        if self.auto_busy() || !self.editable() {
+            return;
+        }
+        let Some((_, groesse)) = self.renderer.texture(Target::Full) else {
+            return;
+        };
+        let texel = uv_to_texel(uv, groesse);
+        self.readback_wanted = Some((ReadbackPurpose::Picker, ReadbackRequest::Texel(texel)));
+    }
+
+    // ----- Oeffnen per Dialog und Ablegen -----
+
+    /// Merkt den Ordner des offenen Bildes als zuletzt genutzten (Dialog-
+    /// Startordner), sobald das Bild wirklich etwas zeigt.
+    fn remember_folder(&mut self) {
+        let Some(dir) = self
+            .session
+            .as_ref()
+            .and_then(|s| s.path.parent())
+            .filter(|d| !d.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+        else {
+            return;
+        };
+        if self.settings.last_folder.as_deref() != Some(dir.as_path()) {
+            self.update_settings(|s| s.set_last_folder(&dir));
+        }
+    }
+
+    /// Startet einen kurzlebigen Thread; sein Ergebnis holt `tick_logic`.
+    fn spawn_open_ui(&self, name: &str, f: impl FnOnce() -> OpenUiResult + Send + 'static) -> bool {
+        let tx = self.open_tx.clone();
+        let wecker = Arc::clone(&self.waker);
+        std::thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(move || {
+                let _ = tx.send(f());
+                wecker();
+            })
+            .is_ok()
+    }
+
+    /// Dateidialog (Strg+O, Menue, Knopf im Leerzustand) auf einem eigenen
+    /// Thread; laeuft schon einer, zaehlt der Aufruf nicht.
+    fn start_dialog(&mut self) {
+        if self.dialog_open {
+            return;
+        }
+        let start = dialog_start_dir(
+            &self.settings,
+            self.session.as_ref().map(|s| s.path.as_path()),
+        );
+        let gestartet = match self.file_dialog.clone() {
+            Some(d) => {
+                // Eine Panik im Dialog-Backend darf `dialog_open` nicht fuer
+                // immer setzen: sie zaehlt wie „kein Dialog verfuegbar“.
+                self.spawn_open_ui("lumen-dialog", move || {
+                    let r =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| d.pick(start)));
+                    OpenUiResult::Dialog(r.unwrap_or(Err(DialogMissing)))
+                })
+            }
+            None => false,
+        };
+        if gestartet {
+            self.dialog_open = true;
+        } else {
+            self.dialog_missing();
+        }
+    }
+
+    fn dialog_missing(&mut self) {
+        self.set_banner(Banner::new(
+            BannerKind::DialogMissing,
+            strings::ERR_DIALOG_MISSING,
+            true,
+        ));
+    }
+
+    /// Abgelegte Dateien dieses Passes (einmal je Pass): das erste oeffenbare
+    /// Ziel wird auf einem eigenen Thread bestimmt (ein Ordner wird gelesen).
+    fn take_dropped(&mut self, ctx: &egui::Context) {
+        let pass = ctx.cumulative_pass_nr();
+        if self.drop_pass == Some(pass) {
+            return;
+        }
+        self.drop_pass = Some(pass);
+        let pfade: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect()
+        });
+        if !pfade.is_empty() {
+            self.spawn_open_ui("lumen-drop", move || {
+                OpenUiResult::Drop(first_openable(&pfade))
+            });
+        }
+    }
+
+    fn on_open_ui(&mut self, r: OpenUiResult) {
+        match r {
+            OpenUiResult::Dialog(r) => {
+                self.dialog_open = false;
+                match r {
+                    Ok(Some(p)) => self.open(p),
+                    Ok(None) => {}
+                    Err(DialogMissing) => self.dialog_missing(),
+                }
+            }
+            OpenUiResult::Drop(Some(p)) => self.open(p),
+            OpenUiResult::Drop(None) => {}
+        }
+    }
+
+    // ----- Oeffnen und Blaettern -----
+
+    /// Lange Kante des Proxys fuer die aktuelle Fenstergroesse.
+    fn proxy_edge(&self) -> u32 {
+        if let Some(e) = self.proxy_edge_override {
+            return e.max(1);
+        }
+        let (groesse, dpr) = self
+            .viewport
+            .unwrap_or((START_WINDOW_SIZE.map(|v| v as u32), 1.0));
+        proxy_long_edge(groesse[0].max(groesse[1]), dpr)
+    }
+
+    /// Oeffnet ein Bild (Dialog, Drag & Drop, Kommandozeile).
+    pub fn open(&mut self, path: PathBuf) {
+        self.open_with(path, OpenOrigin::User);
+    }
+
+    fn open_with(&mut self, path: PathBuf, origin: OpenOrigin) {
+        // Ordner, Begleitdatei und Blaettern brauchen einen absoluten Pfad.
+        let path = cli::absolute(path);
+        // Bildwechsel 1: offener Schub wird ein Schritt. 2: weicht der Stand
+        // ab, sofort ein Schreibauftrag, und zwar vor dem Lesen des neuen
+        // Bildes (`lumen-io` ist geordnet, Review Focus 3).
+        let now = self.clock.now();
+        if let Some(d) = self.diag.as_mut() {
+            d.on_open(now);
+        }
+        self.state.flush();
+        self.note_edit(now);
+        if let Some(s) = &self.session
+            && s.fingerprint.is_none()
+            && !s.finished
+            && self.autosave.get(&s.path).is_some()
+        {
+            self.hash_wait.push((s.generation, s.path.clone()));
+        }
+        if let Some(o) = self.autosave.switch_to(path.clone(), now) {
+            self.send_write(o);
+        }
+        self.sidecar_offer = None;
+        self.foreign = None;
+        self.generation += 1;
+        let generation = self.generation;
+        self.state.reset_for_new_image();
+        // Ansicht zuruecksetzen (Spec „Ablauf je Bild“ 2): Zoom, Pipette und
+        // Vergleich, `split_x` bleibt. Offene Readbacks gehoeren zum alten
+        // Bild (`Renderer::clear` verwirft sie auf seiner Seite).
+        self.view_ui.reset_for_new_image();
+        self.readback_wanted = None;
+        self.readback_pending = None;
+        self.histogram = None;
+        self.histogram_wait = false;
+        self.drag = false;
+        self.before_dirty = false;
+        self.image_rect = None;
+        self.dirty = false;
+        self.banners.retain(|b| !b.kind.per_image());
+        let text = if is_raw_ext(&path) {
+            strings::DECODING_RAW
+        } else {
+            strings::DECODING_IMAGE
+        };
+        self.set_banner(Banner::new(BannerKind::Decoding, text, false));
+        let edge = self.proxy_edge();
+        self.loader.request(path.clone(), generation, edge);
+        self.io.send(IoJob::Load {
+            generation,
+            photo: path.clone(),
+        });
+        self.renderer_stale = true;
+        self.folder.open_due = None;
+        self.folder.name = path.file_name().map(OsStr::to_os_string);
+        let dir = path.parent().map(Path::to_path_buf);
+        if dir != self.folder.dir {
+            self.folder.dir = dir;
+            self.folder.list = None;
+            self.folder.unreadable = false;
+            self.request_relist();
+        } else if origin != OpenOrigin::Nav {
+            self.request_relist();
+        }
+        self.folder.follow_name();
+        self.session = Some(Session::new(generation, path, origin, edge));
+    }
+
+    fn request_relist(&mut self) {
+        let Some(dir) = self.folder.dir.clone() else {
+            return;
+        };
+        if self.folder.listing.as_ref() == Some(&dir) {
+            return;
+        }
+        self.folder.listing = Some(dir.clone());
+        self.io.send(IoJob::List(dir));
+    }
+
+    /// Blaettern (←/→): ohne Umbruch. `held`: die Position wandert sofort,
+    /// geoeffnet wird 150 ms nach dem letzten Schritt; sonst sofort.
+    pub fn navigate(&mut self, dir: NavDir, held: bool) {
+        let now = self.clock.now();
+        let (Some(list), Some(from)) = (&self.folder.list, self.folder.pos) else {
+            return;
+        };
+        if self.folder.unreadable {
+            return;
+        }
+        let ziel = if self.folder.exact {
+            list.neighbour(from, dir)
+        } else {
+            match dir {
+                NavDir::Next => (from < list.entries.len()).then_some(from),
+                NavDir::Prev => from.checked_sub(1),
+            }
+        };
+        let Some(t) = ziel else {
+            return;
+        };
+        let path = list.entries[t].clone();
+        self.folder.pos = Some(t);
+        self.folder.exact = true;
+        self.folder.name = path.file_name().map(OsStr::to_os_string);
+        self.request_relist();
+        if held {
+            self.folder.open_due = Some(now.saturating_add(HELD_NAV_DELAY_MS));
+        } else {
+            self.open_with(path, OpenOrigin::Nav);
+        }
+    }
+
+    // ----- Frame-Logik -----
+
+    /// Logik eines Frames (Ruling 16): Kanaele leeren, Verlauf ticken,
+    /// rendern, Fristen bestellen.
+    pub fn tick_logic(&mut self, ctx: &egui::Context) {
+        let start = Instant::now();
+        let now = self.clock.now();
+        // Spec „Device lost“: in jedem `logic()` pruefen.
+        if self.lost.is_none()
+            && let Some(grund) = self.renderer.lost()
+        {
+            self.on_device_lost(ctx, &grund);
+        }
+        self.on_close_request(ctx, now);
+        if self.lost.is_some() {
+            // Keine GPU-Arbeit mehr; Schliessen geht weiter.
+            while let Some(r) = self.io.try_recv() {
+                self.on_io(r, now);
+            }
+            self.poll_quit(ctx, now);
+            return;
+        }
+        if self.state.tick(CoreMillis(now)) {
+            self.events.emit(AppEvent::EditChanged);
+        }
+        self.note_edit(now);
+        if let Err(e) = self.settings_writer.tick() {
+            eprintln!("{}{e}", strings::SETTINGS_WRITE_FAILED_PREFIX);
+        }
+        self.on_focus_events(ctx, now);
+        self.take_dropped(ctx);
+        while let Ok(r) = self.open_rx.try_recv() {
+            self.on_open_ui(r);
+        }
+        while let Some(r) = self.io.try_recv() {
+            self.on_io(r, now);
+        }
+        for e in self.loader.poll() {
+            self.on_loader(e);
+        }
+        self.try_become_editable();
+        if let Some(t) = self.folder.open_due
+            && now >= t
+        {
+            self.folder.open_due = None;
+            let ziel = self
+                .folder
+                .list
+                .as_ref()
+                .zip(self.folder.pos)
+                .and_then(|(l, i)| l.entries.get(i).cloned());
+            if let Some(p) = ziel {
+                self.open_with(p, OpenOrigin::Nav);
+            }
+        }
+        let mess_frame = self.diag_frame();
+        self.note_edit(now);
+        for o in self.autosave.due(now) {
+            self.send_write(o);
+        }
+        self.check_rebuild(ctx, now);
+        let vor_render = Instant::now();
+        self.render();
+        let render_zeit = vor_render.elapsed();
+        self.start_readback();
+        self.renderer.poll();
+        self.take_gpu_results(now);
+        self.diag_finish();
+        self.poll_quit(ctx, now);
+        self.update_title(ctx);
+        self.schedule(ctx, now);
+        if mess_frame {
+            // `ui_cpu` ohne Render-Submit; `ui()` kommt dazu.
+            self.diag_logic = Some(start.elapsed().saturating_sub(render_zeit));
+            ctx.request_repaint();
+        }
+    }
+
+    // ----- Beenden und Grafikfehler -----
+
+    /// Fenster-Schliessen (Titelleiste, Alt+F4): aufhalten und das Beenden
+    /// starten, ausser es ist schon freigegeben oder die Fehlerseite steht.
+    fn on_close_request(&mut self, ctx: &egui::Context, now: Millis) {
+        if !ctx.input(|i| i.viewport().close_requested()) || !self.quit.hold_close() {
+            return;
+        }
+        // Fehlerseite: alles ist schon geschrieben, das Fenster schliesst.
+        if self.lost.is_some() {
+            self.quit.close_now();
+            return;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        self.begin_quit_at(now);
+    }
+
+    /// Beenden starten (Menue „Beenden“, Fenster-Schliessen): Verlauf
+    /// abschliessen, alle offenen Auftraege an `lumen-io`, Einstellungen
+    /// sofort schreiben. Geschlossen wird in `poll_quit`.
+    fn begin_quit(&mut self) {
+        let now = self.clock.now();
+        self.begin_quit_at(now);
+    }
+
+    fn begin_quit_at(&mut self, now: Millis) {
+        if !self.quit.start(now) {
+            return;
+        }
+        self.help_open = false;
+        self.about_open = false;
+        self.write_all_now();
+        if let Err(e) = self.settings_writer.flush_now() {
+            eprintln!("{}{e}", strings::SETTINGS_WRITE_FAILED_PREFIX);
+        }
+    }
+
+    /// Stand des Beendens pruefen; fertig = `Close`.
+    fn poll_quit(&mut self, ctx: &egui::Context, now: Millis) {
+        if self.quit.deadline().is_none() {
+            return;
+        }
+        let progress = self.autosave.quit_progress();
+        if self.quit.poll(&progress, now) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    /// Grafikfehler (Spec „Device lost“): Begleitdateien blockierend
+    /// schreiben (hoechstens 3 s), dann neu starten (hoechstens einmal je
+    /// 60 s) oder die Fehlerseite zeigen.
+    fn on_device_lost(&mut self, ctx: &egui::Context, grund: &str) {
+        eprintln!(
+            "{}{}{grund}{}",
+            strings::DEVICE_LOST_RESTARTING,
+            strings::DETAILS_PREFIX,
+            strings::DETAILS_SUFFIX
+        );
+        let jetzt = unix_ms(SystemTime::now());
+        let entscheidung = decide(self.restarted, self.restart_at, jetzt);
+        self.help_open = false;
+        self.about_open = false;
+        self.write_blocking(Duration::from_millis(QUIT_WAIT_MS));
+        if let Err(e) = self.settings_writer.flush_now() {
+            eprintln!("{}{e}", strings::SETTINGS_WRITE_FAILED_PREFIX);
+        }
+        self.lost = Some(match entscheidung {
+            RestartDecision::ErrorPage => LostPage::GaveUp(grund.to_owned()),
+            RestartDecision::Restart { n } => {
+                let args: Vec<OsString> = self
+                    .session
+                    .iter()
+                    .map(|s| s.path.clone().into_os_string())
+                    .collect();
+                match &self.restart_spawner {
+                    Some(sp) => match sp.spawn(&args, &restart_env(n, jetzt)) {
+                        Ok(()) => LostPage::Restarting,
+                        Err(e) => LostPage::NoRestart(format!("{grund}; {e}")),
+                    },
+                    None => LostPage::NoRestart(grund.to_owned()),
+                }
+            }
+        });
+        if let Some(p) = &self.lost
+            && *p != LostPage::Restarting
+        {
+            eprintln!("{}", p.text());
+        }
+        if self.lost == Some(LostPage::Restarting) {
+            // Alles geschrieben: ohne Rueckfrage schliessen.
+            self.quit.close_now();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    /// Alle offenen Auftraege ueber `lumen-io` schreiben und blockierend
+    /// auf die Ergebnisse warten (hoechstens `limit`; auch auf ausstehende
+    /// Fingerabdruecke). Andere Ladeereignisse werden verworfen: danach
+    /// wird nur noch beendet.
+    fn write_blocking(&mut self, limit: Duration) {
+        let bis = Instant::now() + limit;
+        self.write_all_now();
+        loop {
+            let now = self.clock.now();
+            for e in self.loader.poll() {
+                if matches!(
+                    e,
+                    LoaderEvent::FileSize { .. }
+                        | LoaderEvent::Fingerprint { .. }
+                        | LoaderEvent::Finished { .. }
+                ) {
+                    self.on_loader(e);
+                }
+            }
+            for o in self.autosave.due(now) {
+                self.send_write(o);
+            }
+            if !matches!(self.autosave.quit_progress(), QuitProgress::Waiting { .. }) {
+                return;
+            }
+            let rest = bis.saturating_duration_since(Instant::now());
+            if rest.is_zero() {
+                return;
+            }
+            if let Some(r) = self.io.recv_timeout(rest.min(Duration::from_millis(10))) {
+                self.on_io(r, now);
+            }
+        }
+    }
+
+    /// Letztes Netz beim Ende des Prozesses (`App::on_exit`): auf laufende
+    /// Auftraege warten (hoechstens 3 s), was dann noch offen ist synchron
+    /// schreiben, Einstellungen ebenso. Liefert die Fehler.
+    pub fn exit_sync(&mut self) -> Vec<io::Error> {
+        self.write_blocking(Duration::from_millis(QUIT_WAIT_MS));
+        let now = self.clock.now();
+        let rest = if self.diag.is_some() {
+            Vec::new()
+        } else {
+            self.autosave.on_quit(now)
+        };
+        let mut store = SidecarStore::new(self.data_dir.clone());
+        write_pending_sync(rest, &mut store, &mut self.settings_writer)
+    }
+
+    // ----- Diagnose (`LUMEN_DIAG=frames`) -----
+
+    /// Naechster Mess-Frame (vor dem Rendern): Frame-Set, Belichtung,
+    /// Drag. `true`, wenn dieser `logic()` ein Mess-Frame ist.
+    fn diag_frame(&mut self) -> bool {
+        if !self.render_ready() || *self.quit.phase() != crate::lifecycle::QuitPhase::Idle {
+            return false;
+        }
+        let Some(d) = self.diag.as_mut() else {
+            return false;
+        };
+        if d.finished() {
+            return false;
+        }
+        let schritt = match d.next_frame() {
+            Ok(Some(s)) => s,
+            Ok(None) => return false,
+            Err(e) => {
+                eprintln!("LUMEN_DIAG: {e}");
+                return false;
+            }
+        };
+        if schritt.apply_set
+            && let Some(set) = d.frame_set().cloned()
+        {
+            self.apply_adjustments(&AdjustmentsInput::from(&set));
+        }
+        self.set_adjustment(AdjustmentKey::Exposure, schritt.exposure);
+        self.set_drag(schritt.drag);
+        self.dirty = true;
+        true
+    }
+
+    /// Nach dem letzten Mess-Frame (oder wenn das Bild nicht bearbeitbar
+    /// wird): `lumen-diag.json` schreiben, Befunde auf stderr, beenden.
+    fn diag_finish(&mut self) {
+        let stage = self.stage();
+        let Some(d) = self.diag.as_mut() else {
+            return;
+        };
+        let gescheitert = matches!(stage, Stage::Failed | Stage::He);
+        if d.finished() || !(d.frames_done() || gescheitert) {
+            return;
+        }
+        let j = d.finish(self.renderer.timings(), &self.renderer.adapter());
+        let ziel = d.mode.out.clone();
+        match crate::diag::write_json(&ziel, &j) {
+            Ok(()) => eprintln!("LUMEN_DIAG: {}", ziel.display()),
+            Err(e) => eprintln!("LUMEN_DIAG: {}: {e}", ziel.display()),
+        }
+        for f in crate::diag::check(&j) {
+            eprintln!("LUMEN_DIAG: {f}");
+        }
+        self.set_drag(false);
+        self.begin_quit();
+    }
+
+    fn on_io(&mut self, r: IoResult, now: Millis) {
+        match r {
+            IoResult::List { dir, result } => self.on_list(dir, result),
+            IoResult::Loaded {
+                generation, loaded, ..
+            } => {
+                if let Some(s) = self.session.as_mut()
+                    && s.generation == generation
+                {
+                    s.sidecar = Some(loaded);
+                }
+            }
+            IoResult::Written { ticket, result, .. } => {
+                if let Some((photo, outcome)) = self.autosave.on_write_result(ticket, result, now) {
+                    self.on_write_outcome(&photo, outcome);
+                }
+            }
+            IoResult::Rechecked { photo, loaded } => self.on_recheck(&photo, loaded, now),
+        }
+    }
+
+    fn on_list(&mut self, dir: PathBuf, result: io::Result<FolderList>) {
+        if self.start_probe.as_ref() == Some(&dir) {
+            self.start_probe = None;
+            // Schon ein anderes Bild geoeffnet (Dialog, Drag & Drop): das gilt.
+            if self.session.is_some() {
+                return;
+            }
+            match result {
+                Ok(list) => {
+                    let erstes = list.entries.first().cloned();
+                    self.folder.dir = Some(dir);
+                    self.folder.list = Some(list);
+                    self.folder.unreadable = false;
+                    if let Some(p) = erstes {
+                        self.open_with(p, OpenOrigin::Start);
+                    }
+                }
+                // Kein Ordner: als Datei oeffnen (fehlt sie, meldet das
+                // `lumen-open`).
+                Err(_) => self.open_with(dir, OpenOrigin::Start),
+            }
+            return;
+        }
+        if self.folder.listing.as_ref() == Some(&dir) {
+            self.folder.listing = None;
+        }
+        if self.folder.dir.as_ref() != Some(&dir) {
+            return;
+        }
+        match result {
+            Ok(list) => {
+                self.folder.list = Some(list);
+                self.folder.unreadable = false;
+            }
+            Err(_) => {
+                self.folder.list = None;
+                self.folder.unreadable = true;
+            }
+        }
+        self.folder.follow_name();
+    }
+
+    fn current(&mut self, generation: u64) -> Option<&mut Session> {
+        self.session.as_mut().filter(|s| s.generation == generation)
+    }
+
+    /// Erste Stufe des neuen Bildes: das alte Bild weg.
+    fn clear_stale(&mut self) {
+        if self.renderer_stale {
+            self.renderer.clear();
+            self.renderer_stale = false;
+        }
+    }
+
+    fn on_loader(&mut self, e: LoaderEvent<R::Prepared>) {
+        match e {
+            LoaderEvent::Preview { .. } => {}
+            LoaderEvent::Editable {
+                generation, meta, ..
+            } => {
+                let raw = self.current(generation).map(|s| {
+                    s.decoded = true;
+                    s.meta = Some(meta.clone());
+                    is_raw_ext(&s.path)
+                });
+                let kamera = format!("{} {}", meta.make, meta.model);
+                if raw == Some(true) && !kamera.trim().is_empty() {
+                    self.set_banner(Banner::new(BannerKind::CameraInfo, kamera.trim(), false));
+                }
+            }
+            LoaderEvent::Full { generation } => {
+                if let Some(s) = self.current(generation) {
+                    s.full_available = true;
+                }
+            }
+            LoaderEvent::FileSize { generation, size } => {
+                if let Some(s) = self.current(generation) {
+                    s.file_size = Some(size);
+                }
+            }
+            LoaderEvent::Fingerprint {
+                generation,
+                fingerprint,
+            } => self.on_fingerprint(generation, fingerprint),
+            LoaderEvent::Finished { generation } => self.on_finished(generation),
+            LoaderEvent::Failed { generation, error } => self.on_failed(generation, &error),
+            LoaderEvent::PanicEnd { generation } => {
+                if self.current(generation).is_some() {
+                    self.fail(Some(strings::ERR_WORKER_PANIC.to_owned()));
+                }
+            }
+            LoaderEvent::Prepared {
+                generation,
+                kind,
+                value,
+            } => {
+                if self.current(generation).is_none() {
+                    return;
+                }
+                self.clear_stale();
+                self.renderer.install(value);
+                if let Some(s) = self.current(generation) {
+                    match kind {
+                        PreparedKind::Preview => {
+                            s.preview_installed = true;
+                            if s.stage == Stage::Opening {
+                                s.stage = Stage::Preview;
+                            }
+                        }
+                        PreparedKind::Proxy => s.proxy_installed = true,
+                    }
+                }
+                if kind == PreparedKind::Preview {
+                    self.remember_folder();
+                }
+                if kind == PreparedKind::Proxy {
+                    // Neuer Proxy: auch die Vorher-Seite neu (Spec „Vergleich“).
+                    self.dirty = true;
+                    self.before_dirty = true;
+                }
+            }
+            LoaderEvent::PrepareFailed { generation, error } => {
+                let Some(s) = self.current(generation) else {
+                    return;
+                };
+                // Ohne Proxy wird das Bild nicht bearbeitbar; eine Vorschau bleibt.
+                if s.stage == Stage::Opening {
+                    s.stage = Stage::Failed;
+                }
+                self.clear_stale();
+                self.remove_banner(BannerKind::Decoding);
+                self.set_banner(Banner::error(error.0));
+            }
+        }
+    }
+
+    fn on_failed(&mut self, generation: u64, error: &RawError) {
+        let Some(s) = self.current(generation) else {
+            return;
+        };
+        if let RawError::UnsupportedCompression(c) = error
+            && c.is_high_efficiency()
+        {
+            s.stage = Stage::He;
+            self.remember_folder();
+            self.clear_stale();
+            self.remove_banner(BannerKind::Decoding);
+            self.set_banner(Banner::new(BannerKind::He, strings::HE_NOTICE, false));
+            return;
+        }
+        let fehlt = matches!(error, RawError::Io(e) if e.kind() == io::ErrorKind::NotFound);
+        let (origin, pfad) = (s.origin, s.path.display().to_string());
+        let text = if fehlt && origin == OpenOrigin::Nav {
+            self.request_relist();
+            Some(format!("{}{pfad}", strings::ERR_FILE_GONE_PREFIX))
+        } else if fehlt {
+            Some(format!("{}{pfad}", strings::ERR_FILE_NOT_FOUND_PREFIX))
+        } else {
+            raw_error_text(error)
+        };
+        self.fail(text);
+    }
+
+    /// Bild gescheitert: Fehlerbanner, eine gezeigte Vorschau bleibt.
+    fn fail(&mut self, text: Option<String>) {
+        if let Some(s) = self.session.as_mut() {
+            s.stage = Stage::Failed;
+        }
+        self.clear_stale();
+        self.remove_banner(BannerKind::Decoding);
+        if let Some(t) = text {
+            self.set_banner(Banner::error(t));
+        }
+    }
+
+    /// Bearbeitbar, sobald Proxy hochgeladen und Begleitdatei gelesen sind
+    /// (Spec „Ablauf je Bild“ 5). Wendet den gelesenen Stand an.
+    fn try_become_editable(&mut self) {
+        let Some(s) = self.session.as_mut() else {
+            return;
+        };
+        if !s.ready_for_editing() {
+            return;
+        }
+        s.stage = Stage::Editable;
+        let path = s.path.clone();
+        if let Some(d) = self.diag.as_mut() {
+            d.on_editable(self.clock.now());
+        }
+        self.remember_folder();
+        let Some(s) = self.session.as_mut() else {
+            return;
+        };
+        let file_size = s.file_size;
+        let name = s.file_name();
+        let (fingerprint, finished) = (s.fingerprint, s.finished);
+        let info = s
+            .sidecar
+            .as_ref()
+            .map(|l| LoadInfo::of(l, file_size))
+            .unwrap_or(LoadInfo {
+                kind: crate::autosave::LoadKind::Missing,
+                disk: None,
+                size: file_size,
+            });
+        let mut banner = None;
+        match &s.sidecar {
+            Some(Loaded::Ok { file, .. }) if Some(file.image.size) == file_size => {
+                self.state.apply_edit_state(file.edit_state.clone());
+            }
+            Some(Loaded::Ok { file, .. }) => {
+                self.sidecar_offer = Some(file.edit_state.clone());
+                banner = Some(other_image_banner());
+            }
+            Some(Loaded::Newer { .. }) => {
+                banner = Some(Banner::new(
+                    BannerKind::Sidecar,
+                    strings::SIDECAR_NEWER,
+                    false,
+                ));
+            }
+            Some(Loaded::Corrupt { .. }) => {
+                banner = Some(Banner::new(
+                    BannerKind::Sidecar,
+                    format!(
+                        "{}{name}{}",
+                        strings::SIDECAR_CORRUPT_PREFIX,
+                        strings::SIDECAR_CORRUPT_SUFFIX
+                    ),
+                    true,
+                ));
+            }
+            Some(Loaded::Unreadable { .. }) => {
+                banner = Some(Banner::new(
+                    BannerKind::Sidecar,
+                    strings::SIDECAR_UNREADABLE,
+                    false,
+                ));
+            }
+            Some(Loaded::Missing) | None => {}
+        }
+        // Ein noch nicht geschriebener Stand dieses Bildes (erneut geoeffnet)
+        // gilt vor dem gelesenen.
+        if let Some(eigen) = self
+            .autosave
+            .loaded(&path, info, &self.state.to_edit_state())
+        {
+            self.state.apply_edit_state(eigen);
+        }
+        self.remove_banner(BannerKind::Decoding);
+        if let Some(b) = banner {
+            self.set_banner(b);
+        }
+        if let Some(b) = pending_banner(&self.state) {
+            self.set_banner(b);
+        }
+        self.dirty = true;
+        self.events.emit(AppEvent::ImageOpened(path));
+        if let Some(fp) = fingerprint {
+            self.check_fingerprint(fp);
+        } else if finished && let Some(e) = self.autosave.open_entry() {
+            e.on_hash_missing();
+        }
+    }
+
+    // ----- Autosave -----
+
+    /// Reicht einen geaenderten Stand an den Autosave des offenen Bildes.
+    fn note_edit(&mut self, now: Millis) {
+        // Die Diagnose bearbeitet kuenstlich und schreibt nie.
+        if !std::mem::take(&mut self.edited) || !self.editable() || self.diag.is_some() {
+            return;
+        }
+        let s = self.state.to_edit_state();
+        if let Some(e) = self.autosave.open_entry() {
+            e.on_change(&s, now);
+        }
+    }
+
+    /// Auftrag an `lumen-io`; `savedAt` = jetzt (beim Einreihen).
+    fn send_write(&self, o: WriteOrder) {
+        let file = o.to_file();
+        self.io.send(IoJob::Write {
+            photo: o.photo,
+            file,
+            expected: o.expected,
+            backup_first: o.backup_first,
+            ticket: o.ticket,
+        });
+    }
+
+    /// Alle offenen Auftraege sofort (Beenden, Grafikfehler); offene Fragen
+    /// gelten als „Trotzdem behalten“. Liefert die Zahl der Auftraege.
+    pub fn write_all_now(&mut self) -> usize {
+        let now = self.clock.now();
+        self.state.flush();
+        self.note_edit(now);
+        let orders = self.autosave.on_quit(now);
+        let n = orders.len();
+        for o in orders {
+            self.send_write(o);
+        }
+        n
+    }
+
+    fn on_focus_events(&mut self, ctx: &egui::Context, now: Millis) {
+        let wechsel: Vec<bool> = ctx.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::WindowFocused(f) => Some(*f),
+                    _ => None,
+                })
+                .collect()
+        });
+        for fokus in wechsel {
+            if fokus {
+                // Spec „Konflikt“: beim Zurueckkehren des Fokus pruefen.
+                if self.editable()
+                    && let Some(s) = &self.session
+                {
+                    self.io.send(IoJob::Recheck(s.path.clone()));
+                }
+            } else {
+                // Fokusverlust: Bypass los (Spec „Bypass“), sofort schreiben.
+                self.set_bypass(false);
+                self.state.flush();
+                self.autosave.on_focus_lost(now);
+            }
+        }
+    }
+
+    fn on_fingerprint(&mut self, generation: u64, fp: Fingerprint) {
+        if let Some(i) = self.hash_wait.iter().position(|(g, _)| *g == generation) {
+            let (_, photo) = self.hash_wait.swap_remove(i);
+            // Dasselbe Bild ist wieder offen: dessen eigene Ladung liefert
+            // den Fingerabdruck und laeuft ueber `check_fingerprint` (Banner).
+            // Hier verbraucht, bliebe eine Frage ohne Banner offen.
+            if self.reopened(&photo) {
+                return;
+            }
+            if let Some(e) = self.autosave.entry(&photo) {
+                let geaendert = e.unsaved();
+                e.on_fingerprint(fp, geaendert);
+            }
+            return;
+        }
+        let Some(s) = self.current(generation) else {
+            return;
+        };
+        s.fingerprint = Some(fp);
+        if s.stage == Stage::Editable {
+            self.check_fingerprint(fp);
+        }
+    }
+
+    fn on_finished(&mut self, generation: u64) {
+        if let Some(i) = self.hash_wait.iter().position(|(g, _)| *g == generation) {
+            let (_, photo) = self.hash_wait.swap_remove(i);
+            // Wie `on_fingerprint`: die neue Ladung entscheidet.
+            if self.reopened(&photo) {
+                return;
+            }
+            if let Some(e) = self.autosave.entry(&photo) {
+                e.on_hash_missing();
+            }
+            return;
+        }
+        let Some(s) = self.current(generation) else {
+            return;
+        };
+        s.finished = true;
+        if s.stage == Stage::Editable
+            && s.fingerprint.is_none()
+            && let Some(e) = self.autosave.open_entry()
+        {
+            e.on_hash_missing();
+        }
+    }
+
+    /// `photo` (aus `hash_wait`, also eine alte Ladung) ist wieder das
+    /// offene Bild.
+    fn reopened(&self, photo: &Path) -> bool {
+        self.session.as_ref().is_some_and(|s| s.path == photo)
+    }
+
+    /// Fingerabdruck des offenen Bildes gegen den der Begleitdatei (Spec
+    /// „Fingerabdruck später prüfen“).
+    fn check_fingerprint(&mut self, fp: Fingerprint) {
+        let Some(e) = self.autosave.open_entry() else {
+            return;
+        };
+        let geaendert = e.unsaved();
+        match e.on_fingerprint(fp, geaendert) {
+            FingerprintOutcome::Match => {}
+            FingerprintOutcome::ForeignUnchanged => {
+                // Wie „anderes Bild“: Standard, Verlauf leer.
+                self.sidecar_offer = self.loaded_sidecar_state();
+                self.state
+                    .apply_edit_state(EditorState::new().to_edit_state());
+                let s = self.state.to_edit_state();
+                if let Some(e) = self.autosave.open_entry() {
+                    e.set_baseline(&s);
+                }
+                self.dirty = true;
+                self.refresh_pending_banner();
+                self.set_banner(other_image_banner());
+            }
+            FingerprintOutcome::ForeignChanged => {
+                let mut b = Banner::new(
+                    BannerKind::Sidecar,
+                    strings::SIDECAR_MAYBE_OTHER_FILE,
+                    false,
+                );
+                b.actions.push(BannerAction {
+                    label: strings::SIDECAR_KEEP_ANYWAY,
+                    command: banner_cmd::SIDECAR_KEEP_ANYWAY,
+                    test_id: ids::SIDECAR_KEEP_ANYWAY,
+                });
+                b.actions.push(BannerAction {
+                    label: strings::SIDECAR_DISCARD,
+                    command: banner_cmd::SIDECAR_DISCARD,
+                    test_id: ids::SIDECAR_DISCARD,
+                });
+                self.set_banner(b);
+            }
+        }
+    }
+
+    /// Stand der gelesenen Begleitdatei des offenen Bildes, falls gueltig.
+    fn loaded_sidecar_state(&self) -> Option<ImageEditState> {
+        match self.session.as_ref()?.sidecar.as_ref()? {
+            Loaded::Ok { file, .. } => Some(file.edit_state.clone()),
+            _ => None,
+        }
+    }
+
+    fn refresh_pending_banner(&mut self) {
+        match pending_banner(&self.state) {
+            Some(b) => self.set_banner(b),
+            None => self.remove_banner(BannerKind::PendingStages),
+        }
+    }
+
+    fn is_open(&self, photo: &Path) -> bool {
+        self.editable() && self.session.as_ref().is_some_and(|s| s.path == photo)
+    }
+
+    fn on_write_outcome(&mut self, photo: &Path, outcome: WriteOutcome) {
+        if !self.is_open(photo) {
+            // Fehler alter Bilder meldet nur der Speicherstatus.
+            return;
+        }
+        match outcome {
+            WriteOutcome::Saved | WriteOutcome::Failed => {}
+            WriteOutcome::Conflict { foreign: Some(f) } => {
+                // Spec „Konflikt“: eigener Stand wird geschrieben, der fremde
+                // bleibt bis zum Bildwechsel uebernehmbar.
+                self.foreign = Some(f);
+                let mut b = Banner::new(BannerKind::Sidecar, strings::SIDECAR_CHANGED_KEPT, true);
+                b.actions.push(BannerAction {
+                    label: strings::SIDECAR_TAKE_FOREIGN,
+                    command: banner_cmd::SIDECAR_TAKE_FOREIGN,
+                    test_id: ids::SIDECAR_TAKE_FOREIGN,
+                });
+                self.set_banner(b);
+            }
+            WriteOutcome::Conflict { foreign: None } => {}
+            WriteOutcome::Blocked(b) => self.blocked_banner(b),
+        }
+    }
+
+    fn blocked_banner(&mut self, b: Block) {
+        let text = match b {
+            Block::Newer => strings::SIDECAR_NEWER,
+            Block::Unreadable => strings::SIDECAR_UNREADABLE,
+            Block::AwaitingFingerprint | Block::AwaitingAnswer => return,
+        };
+        self.set_banner(Banner::new(BannerKind::Sidecar, text, false));
+    }
+
+    /// Begleitdatei nach Fokus-Rueckkehr neu gelesen (Spec „Konflikt“).
+    fn on_recheck(&mut self, photo: &Path, loaded: Loaded, now: Millis) {
+        if !self.is_open(photo) {
+            return;
+        }
+        let (file_size, foto_fp) = self
+            .session
+            .as_ref()
+            .map_or((None, None), |s| (s.file_size, s.fingerprint));
+        let Some(e) = self.autosave.open_entry() else {
+            return;
+        };
+        let erwartet = e.expected();
+        match loaded {
+            // Geloescht ist kein Konflikt; beim naechsten Schreiben neu.
+            Loaded::Missing => {}
+            Loaded::Ok { file, at, disk } => {
+                if Some(disk) == erwartet {
+                    return;
+                }
+                if e.unsaved() {
+                    // Eigene Aenderung offen: sofort schreiben, der Store
+                    // meldet den Konflikt, der eigene Stand gewinnt.
+                    e.on_focus_lost(now);
+                    return;
+                }
+                // Bearbeitbar heisst: `FileSize` kam vor `Editable` (ein
+                // Kanal). Fehlt sie trotzdem, nichts entscheiden; der Store
+                // erkennt die Aenderung beim naechsten Schreiben.
+                let Some(file_size) = file_size else {
+                    return;
+                };
+                // Final-Review 5: nur ein Stand fuer dieses Bild wird
+                // uebernommen (Groesse, Fingerabdruck sobald bekannt); sonst
+                // Fall „anderes Bild“ mit „Trotzdem anwenden“.
+                let groesse_passt = file.image.size == file_size;
+                let fp_passt = foto_fp.is_none_or(|fp| fp == file.image.fingerprint);
+                if !(groesse_passt && fp_passt) {
+                    e.foreign_other_image(disk);
+                    self.sidecar_offer = Some(file.edit_state);
+                    self.set_banner(other_image_banner());
+                    return;
+                }
+                if foto_fp.is_none() {
+                    e.set_sidecar_fingerprint(file.image.fingerprint);
+                }
+                e.set_expected(Some(disk));
+                let edit_state = file.edit_state.clone();
+                // Passt der spaeter eintreffende Hash nicht, bietet
+                // „Trotzdem anwenden“ diesen Stand an (`loaded_sidecar_state`),
+                // nicht den beim Oeffnen gelesenen.
+                if let Some(s) = self.session.as_mut() {
+                    s.sidecar = Some(Loaded::Ok { file, at, disk });
+                }
+                self.state.apply_external_edit(edit_state, CoreMillis(now));
+                let s = self.state.to_edit_state();
+                if let Some(e) = self.autosave.open_entry() {
+                    e.set_baseline(&s);
+                }
+                self.dirty = true;
+                self.refresh_pending_banner();
+                self.set_banner(Banner::new(
+                    BannerKind::Sidecar,
+                    strings::SIDECAR_CHANGED_RELOADED,
+                    true,
+                ));
+            }
+            Loaded::Newer { disk, .. } => {
+                if Some(disk) != erwartet {
+                    e.set_blocked(Block::Newer);
+                    self.blocked_banner(Block::Newer);
+                }
+            }
+            Loaded::Unreadable { .. } => {
+                e.set_blocked(Block::Unreadable);
+                self.blocked_banner(Block::Unreadable);
+            }
+            // Wird vor dem naechsten Schreiben gesichert (Store).
+            Loaded::Corrupt { .. } => {}
+        }
+    }
+
+    // ----- Knoepfe im Begleitdatei-Banner -----
+
+    fn sidecar_apply_anyway(&mut self) {
+        let now = self.clock.now();
+        self.note_edit(now);
+        let Some(s) = self.sidecar_offer.take() else {
+            return;
+        };
+        self.state.apply_external_edit(s, CoreMillis(now));
+        self.dirty = true;
+        self.edited = true;
+        self.remove_banner(BannerKind::Sidecar);
+        self.refresh_pending_banner();
+    }
+
+    fn sidecar_keep_anyway(&mut self) {
+        let now = self.clock.now();
+        self.note_edit(now);
+        if let Some(e) = self.autosave.open_entry() {
+            e.answer_keep(now);
+        }
+        self.remove_banner(BannerKind::Sidecar);
+    }
+
+    /// „Verwerfen“: Standard als ein Undo-Schritt, danach „anderes Bild“.
+    fn sidecar_discard(&mut self) {
+        let now = self.clock.now();
+        self.note_edit(now);
+        self.state
+            .apply_external_edit(EditorState::new().to_edit_state(), CoreMillis(now));
+        let s = self.state.to_edit_state();
+        if let Some(e) = self.autosave.open_entry() {
+            e.answer_discard(&s);
+        }
+        self.dirty = true;
+        self.sidecar_offer = self.loaded_sidecar_state();
+        self.refresh_pending_banner();
+        self.set_banner(other_image_banner());
+    }
+
+    fn sidecar_take_foreign(&mut self) {
+        let now = self.clock.now();
+        self.note_edit(now);
+        let Some(f) = self.foreign.take() else {
+            return;
+        };
+        self.state.apply_external_edit(f, CoreMillis(now));
+        self.dirty = true;
+        self.edited = true;
+        self.remove_banner(BannerKind::Sidecar);
+        self.refresh_pending_banner();
+    }
+
+    /// Proxy-Neuaufbau bei Groessen- oder DPR-Wechsel (Review Focus 1).
+    fn check_rebuild(&mut self, ctx: &egui::Context, now: Millis) {
+        let (groesse, dpr) = viewport_of(ctx);
+        if groesse[0] > 0 && groesse[1] > 0 {
+            self.viewport = Some((groesse, dpr));
+        }
+        self.rebuild.on_size(now, groesse, dpr);
+        if self.session.is_none() {
+            return;
+        }
+        let Some(edge) = self.rebuild.due(now) else {
+            return;
+        };
+        if self.proxy_edge_override.is_some() {
+            return;
+        }
+        let Some(s) = self.session.as_mut() else {
+            return;
+        };
+        if !matches!(s.stage, Stage::Opening | Stage::Preview | Stage::Editable)
+            || !proxy_rebuild_needed(s.proxy_edge, edge)
+        {
+            return;
+        }
+        s.proxy_edge = edge;
+        let generation = s.generation;
+        self.loader.rebuild(generation, edge);
+    }
+
+    /// Bearbeitbar und Proxy im Renderer: es darf gerendert werden.
+    fn render_ready(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|s| s.stage == Stage::Editable && s.proxy_installed)
+    }
+
+    /// Rendert bei `dirty` (Spec „Gerendert wird nur bei `dirty`“).
+    fn render(&mut self) {
+        if !self.dirty || !self.render_ready() {
+            return;
+        }
+        self.dirty = false;
+        let p =
+            DevelopParams::from_adjustments(&self.state.adjustments).with_bypass(self.state.bypass);
+        // Beim Ziehen der Drag-Proxy (ohne eigene Textur misst der Renderer
+        // `out_full` im Drag-Fenster), sonst der volle Proxy.
+        let ziel = if self.drag {
+            Target::Drag
+        } else {
+            Target::Full
+        };
+        let mut fehler = self.renderer.render(ziel, &p).err();
+        if fehler.is_none() {
+            // Histogramm des angezeigten Ziels (bei Bypass dessen Ausgabe).
+            self.renderer.request_histogram(ziel);
+            self.histogram_wait = true;
+        }
+        if self.view_ui.compare && self.before_dirty {
+            self.before_dirty = false;
+            let vorher = p.with_bypass(true);
+            fehler = fehler.or(self.renderer.render(Target::Before, &vorher).err());
+        }
+        if let Some(e) = fehler {
+            self.set_banner(Banner::error(e.0));
+        }
+    }
+
+    /// Stellt einen bestellten Readback von `out_full`. Ist Bypass gehalten
+    /// oder laeuft ein Ziehen, rendert sie vorher `out_full` normal (ohne
+    /// Bypass, voller Proxy) und laesst danach die gehaltene Ansicht neu
+    /// rendern.
+    fn start_readback(&mut self) {
+        if self.readback_pending.is_some() {
+            return;
+        }
+        let Some((zweck, anfrage)) = self.readback_wanted.take() else {
+            return;
+        };
+        if !self.render_ready() {
+            return;
+        }
+        if self.state.bypass || self.drag {
+            let p = DevelopParams::from_adjustments(&self.state.adjustments);
+            if let Err(e) = self.renderer.render(Target::Full, &p) {
+                self.set_banner(Banner::error(e.0));
+                return;
+            }
+            self.dirty = true;
+        }
+        if self.renderer.request_readback(Target::Full, anfrage) {
+            self.readback_pending = Some(zweck);
+        }
+    }
+
+    /// Histogramm und Readback abholen.
+    fn take_gpu_results(&mut self, now: Millis) {
+        if let Some(h) = self.renderer.take_histogram() {
+            self.histogram = Some(h);
+        }
+        // Weiter warten, solange ein Lauf oder ein Nachlauf (neuere Anfrage
+        // hinter dem abgeholten Lauf) offen ist: die letzte gewinnt.
+        if self.histogram_wait {
+            self.histogram_wait = self.renderer.histogram_pending();
+        }
+        if let Some(r) = self.renderer.take_readback() {
+            self.on_readback(r, now);
+        }
+    }
+
+    fn on_readback(&mut self, r: Result<ReadbackData, RenderError>, now: Millis) {
+        let Some(zweck) = self.readback_pending.take() else {
+            return;
+        };
+        if zweck == ReadbackPurpose::Picker {
+            // Spec „WB-Pipette“: danach aus, auch nach einem Lesefehler.
+            self.view_ui.wb_picker = false;
+        }
+        let daten = match r {
+            Ok(d) => d,
+            Err(e) => {
+                self.set_banner(Banner::error(e.0));
+                return;
+            }
+        };
+        let aktuell = self.state.adjustments.clone();
+        match zweck {
+            ReadbackPurpose::Picker => {
+                let Some(&[r, g, b, _]) = daten.rgba.first_chunk::<4>() else {
+                    return;
+                };
+                let wb = wb_from_pixel([r, g, b], &aktuell);
+                self.set_adjustment_at(AdjustmentKey::Temperature, wb.temperature, now);
+                self.set_adjustment_at(AdjustmentKey::Tint, wb.tint, now);
+            }
+            ReadbackPurpose::AutoTone | ReadbackPurpose::AutoWb => {
+                let klein = area_average_rgba(
+                    &daten.rgba,
+                    daten.width,
+                    daten.height,
+                    ANALYSIS_SIZE,
+                    ANALYSIS_SIZE,
+                );
+                // Kein Ergebnis: nichts aendern, kein Verlaufsschritt.
+                let Some(stats) = analyze_pixels(&klein) else {
+                    return;
+                };
+                let mut neu = aktuell.clone();
+                if zweck == ReadbackPurpose::AutoTone {
+                    compute_auto_tone(&stats, &aktuell).apply_to(&mut neu);
+                } else {
+                    compute_auto_wb(&stats, &aktuell).apply_to(&mut neu);
+                }
+                // Voller Stand plus Delta: HSL, Kurve und PV bleiben.
+                self.apply_adjustments(&AdjustmentsInput::from(&neu));
+            }
+        }
+    }
+
+    fn update_title(&mut self, ctx: &egui::Context) {
+        let name = self
+            .folder
+            .name
+            .as_ref()
+            .map(|n| n.to_string_lossy().into_owned())
+            .or_else(|| self.session.as_ref().map(Session::file_name));
+        let titel = match name {
+            Some(n) => format!("{n}{}", strings::WINDOW_TITLE_SUFFIX),
+            None => strings::APP_NAME.to_owned(),
+        };
+        if titel != self.title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(titel.clone()));
+            self.title = titel;
+        }
+    }
+
+    /// Bestellt einen Frame zur naechsten Frist (Verlauf, gehaltene Taste,
+    /// Neuaufbau, Einstellungen); ohne sie liefe `logic()` erst bei der
+    /// naechsten Eingabe wieder.
+    fn schedule(&self, ctx: &egui::Context, now: Millis) {
+        let mut fristen = vec![
+            self.state.next_deadline().map(|m| m.0),
+            self.folder.open_due,
+            self.autosave.next_deadline(),
+            self.quit.deadline(),
+        ];
+        if self.session.is_some() {
+            fristen.push(self.rebuild.next_deadline());
+        }
+        // Offene GPU-Ergebnisse und ein Nach-Render (gehaltener Bypass nach
+        // einem Readback) brauchen den naechsten Frame.
+        if (self.dirty && self.render_ready())
+            || self.readback_pending.is_some()
+            || self.histogram_wait
+        {
+            ctx.request_repaint();
+        }
+        let naechste = fristen.into_iter().flatten().min();
+        if let Some(t) = naechste {
+            ctx.request_repaint_after(std::time::Duration::from_millis(t.saturating_sub(now)));
+        }
+        if let Some(rest) = self.settings_writer.due_in() {
+            ctx.request_repaint_after(rest);
+        }
+    }
+
+    /// Menueleiste aus dem Befehlsbus.
+    pub fn menu_model(&self) -> ui::MenuModel {
+        ui::MenuModel::new(
+            &self.commands,
+            &self.command_env(),
+            ui::HistoryAvail {
+                can_undo: self.state.can_undo(),
+                can_redo: self.state.can_redo(),
+            },
+        )
+    }
+
+    // ----- Zeichnen -----
+
+    /// Was der Viewport zeigt: Proxy-Render (beim Ziehen der Drag-Render),
+    /// sonst Vorschau, sonst das alte Bild abgedunkelt; `None` ohne etwas
+    /// zum Zeigen.
+    fn viewport_input(&self) -> Option<ViewportInput> {
+        let stage = self.stage();
+        let full = self.renderer.texture(Target::Full);
+        let (after, layout_size) = match stage {
+            Stage::Editable => {
+                let f = full?;
+                let a = if self.drag {
+                    self.renderer.texture(Target::Drag).unwrap_or(f)
+                } else {
+                    f
+                };
+                (a, f.1)
+            }
+            _ if self.renderer_stale => {
+                let t = full.or_else(|| self.renderer.preview_texture())?;
+                (t, t.1)
+            }
+            _ => {
+                let t = self.renderer.preview_texture()?;
+                (t, t.1)
+            }
+        };
+        let before = (self.view_ui.compare && stage == Stage::Editable)
+            .then(|| self.renderer.texture(Target::Before).map(|t| t.0))
+            .flatten();
+        Some(ViewportInput {
+            after,
+            layout_size,
+            before,
+            dimmed: self.renderer_stale || stage == Stage::Failed,
+        })
+    }
+
+    /// Seitenleiste rechts: Histogramm (nur bei bearbeitbarem Bild), dann
+    /// die Sektionen aus `PanelDesc` mit der App als `PanelHost`.
+    fn sidebar(&mut self, ui: &mut egui::Ui) -> sidebar::SidebarOutput {
+        self.params.sync_from_state(&self.state);
+        let mut cache = std::mem::take(&mut self.panels);
+        cache.update(&self.params, &self.state);
+        let open: Vec<bool> = cache
+            .descs()
+            .map(|d| self.settings.section_open(&d.id))
+            .collect();
+        let stage = self.stage();
+        let out = egui::Panel::right("lumen-sidebar")
+            .exact_size(sidebar::WIDTH)
+            .resizable(false)
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::STONE_900)
+                    .inner_margin(egui::Margin::same(sidebar::MARGIN)),
+            )
+            .show(ui, |ui| {
+                // Vorschau und HE: Flaeche bleibt leer.
+                let bins = self.histogram.as_ref().filter(|_| stage == Stage::Editable);
+                histogram::show(ui, bins);
+                sidebar::show(
+                    ui,
+                    &sidebar::SidebarView {
+                        panels: &cache,
+                        open: &open,
+                        he: stage == Stage::He,
+                        enabled: stage == Stage::Editable,
+                    },
+                    self,
+                )
+            })
+            .inner;
+        self.panels = cache;
+        out
+    }
+
+    /// Werkzeugleiste aus Befehlsbus, Verlauf und Ansicht.
+    fn toolbar_model(&self) -> toolbar::ToolbarModel {
+        toolbar::ToolbarModel::new(
+            &self.commands,
+            &self.command_env(),
+            ui::HistoryAvail {
+                can_undo: self.state.can_undo(),
+                can_redo: self.state.can_redo(),
+            },
+            &self.view_ui,
+            self.auto_busy(),
+            self.state.bypass,
+        )
+    }
+}
+
+/// Die App ist Wirt der Seitenleisten-Panels: Werte aus dem Editor-Zustand,
+/// Aenderungen ueber dieselben Aktionen wie Menue und Tasten.
+impl<R: Renderer> PanelHost for LumenApp<R> {
+    fn value(&self, p: &str) -> ParamView {
+        let enabled = self.editable();
+        if let Some(k) = AdjustmentKey::from_wire(p) {
+            let d = k.definition();
+            let v = self.state.adjustments.get(k);
+            return ParamView {
+                value: v,
+                spec: SliderSpec::from(d),
+                default: d.default,
+                enabled,
+                value_text: format_adjustment_value(k, v),
+                choices: None,
+                label: Cow::Borrowed(d.label),
+                tooltip: Some(Cow::Borrowed(d.tooltip)),
+            };
+        }
+        if let Some((a, c)) = parse_hsl_param(p) {
+            let v = self
+                .state
+                .adjustments
+                .hsl
+                .as_ref()
+                .map_or(0.0, |h| h.axis(a).get(c));
+            return ParamView {
+                value: v,
+                spec: SliderSpec::HSL,
+                default: SliderSpec::HSL.default,
+                enabled,
+                value_text: slider::signed_percent(v),
+                choices: None,
+                label: Cow::Borrowed(hsl_channel_label(c)),
+                tooltip: None,
+            };
+        }
+        if p == param::HSL_AXIS {
+            let v = self.params.get(p).unwrap_or(0.0);
+            let a = crate::builtin_panels::axis_from_value(v);
+            return ParamView {
+                value: axis_value(a),
+                spec: SliderSpec {
+                    min: 0.0,
+                    max: 2.0,
+                    step: 1.0,
+                    default: 0.0,
+                },
+                default: 0.0,
+                enabled,
+                value_text: String::new(),
+                choices: Some(
+                    HslAxisKind::ALL
+                        .iter()
+                        .map(|&x| Choice {
+                            value: axis_value(x),
+                            label: hsl_axis_label(x),
+                            test_id: ids::hsl_axis(x),
+                        })
+                        .collect(),
+                ),
+                label: Cow::Borrowed(hsl_axis_label(a)),
+                tooltip: None,
+            };
+        }
+        ParamView::unknown()
+    }
+
+    fn set(&mut self, p: &str, v: f64, gesture: Gesture) {
+        match gesture {
+            Gesture::Release => {
+                self.set_drag(false);
+                return;
+            }
+            Gesture::Drag => self.set_drag(true),
+            Gesture::Press | Gesture::DoubleClick | Gesture::Key => {}
+        }
+        if let Some(k) = AdjustmentKey::from_wire(p) {
+            self.set_adjustment(k, v);
+        } else if let Some((a, c)) = parse_hsl_param(p) {
+            self.set_hsl_channel(a, c, v);
+        } else if p == param::HSL_AXIS && self.editable() {
+            self.params.set(p, v);
+        }
+    }
+
+    fn run(&mut self, command: &str) {
+        self.dispatch(command);
+    }
+
+    /// Kurveneditor: Anzeige aus einer Kopie der Kurve, Aenderungen ueber
+    /// dieselben Aktionen wie im Web (`set_tone_curve_point` …).
+    fn curve(&mut self) -> Option<CurveHost<'_>> {
+        let editable = self.editable();
+        let clock = Arc::clone(&self.clock);
+        self.curve_view = self.state.adjustments.tone_curve.clone();
+        let LumenApp {
+            state,
+            dirty,
+            edited,
+            drag,
+            events,
+            curve_view,
+            ..
+        } = self;
+        Some(CurveHost::with_ops(
+            curve_view.as_ref(),
+            editable,
+            AppCurveOps {
+                state,
+                dirty,
+                edited,
+                drag,
+                events,
+                clock,
+                editable,
+            },
+        ))
+    }
+}
+
+/// Aenderungen des Kurveneditors auf den Editor-Zustand (wie
+/// `set_adjustment`: bearbeitbar pruefen, Aktion, `dirty`, `edited`,
+/// Interaktion; Ziehen schaltet den Drag-Proxy).
+struct AppCurveOps<'a> {
+    state: &'a mut EditorState,
+    dirty: &'a mut bool,
+    edited: &'a mut bool,
+    drag: &'a mut bool,
+    events: &'a mut EventBus,
+    clock: Arc<dyn Clock>,
+    editable: bool,
+}
+
+impl AppCurveOps<'_> {
+    fn set_drag(&mut self, on: bool) {
+        if *self.drag != on {
+            *self.drag = on;
+            *self.dirty = true;
+        }
+    }
+
+    /// Nach einer Aktion: neu rendern, Autosave, Interaktion.
+    fn changed(&mut self, now: Millis) {
+        *self.dirty = true;
+        *self.edited = true;
+        self.events.emit(AppEvent::Interaction(now));
+    }
+}
+
+impl CurveOps for AppCurveOps<'_> {
+    fn set_point(&mut self, i: usize, x: f64, y: f64, g: Gesture) {
+        if !self.editable {
+            return;
+        }
+        match g {
+            Gesture::Release => {
+                self.set_drag(false);
+                return;
+            }
+            Gesture::Drag => self.set_drag(true),
+            Gesture::Press | Gesture::DoubleClick | Gesture::Key => {}
+        }
+        let now = self.clock.now();
+        self.state.set_tone_curve_point(i, x, y, CoreMillis(now));
+        self.changed(now);
+    }
+
+    fn add_point(&mut self, x: f64, y: f64) -> Option<usize> {
+        if !self.editable {
+            return None;
+        }
+        let now = self.clock.now();
+        let i = self.state.add_tone_curve_point(x, y, CoreMillis(now));
+        if i.is_some() {
+            self.changed(now);
+        }
+        i
+    }
+
+    fn remove_point(&mut self, i: usize) {
+        if !self.editable {
+            return;
+        }
+        let now = self.clock.now();
+        self.state.remove_tone_curve_point(i, CoreMillis(now));
+        self.changed(now);
+    }
+
+    fn reset(&mut self) {
+        if !self.editable {
+            return;
+        }
+        let now = self.clock.now();
+        self.state.reset_tone_curve(CoreMillis(now));
+        self.changed(now);
+    }
+}
+
+impl<R: Renderer> eframe::App for LumenApp<R> {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        self.handle_raw_input(ctx, raw_input);
+    }
+
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.tick_logic(ctx);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let start = Instant::now();
+        self.draw(ui);
+        if let Some(l) = self.diag_logic.take()
+            && let Some(d) = self.diag.as_mut()
+        {
+            d.record_cpu(l + start.elapsed());
+        }
+    }
+
+    fn on_exit(&mut self) {
+        for e in self.exit_sync() {
+            eprintln!("{e}");
+        }
+    }
+}
+
+impl<R: Renderer> LumenApp<R> {
+    /// Zeichnet einen Frame (`ui()`).
+    fn draw(&mut self, ui: &mut egui::Ui) {
+        // Nach einem Grafikfehler nur die Seite (keine Texturen des
+        // verlorenen Geraets).
+        if let Some(p) = &self.lost {
+            ui::lost_page(ui, &p.text());
+            return;
+        }
+        let modell = self.menu_model();
+        let menu = egui::Panel::top("lumen-menu")
+            .show(ui, |ui| ui::menu_bar(ui, &modell))
+            .inner;
+        let eingabe = self.viewport_input();
+        // Tab-Reihenfolge: Viewport vor der Seitenleiste (angemeldet im
+        // Platz des zentralen Bereichs).
+        let flaeche_vp = eingabe.is_some().then(|| {
+            let rest = ui.available_rect_before_wrap();
+            let zentral = egui::Rect::from_min_max(
+                rest.min,
+                egui::pos2(rest.max.x - sidebar::WIDTH, rest.max.y),
+            );
+            viewport::register(ui, zentral)
+        });
+        // Werkzeugleiste nur mit Bild (Spec „Werkzeugleiste“).
+        let leiste = eingabe.is_some().then(|| self.toolbar_model());
+        let position = self.position_text();
+        let gespeichert_nicht = matches!(self.autosave.status(), SaveStatus::Failed { .. });
+        let ziehen = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
+        let seite = self.sidebar(ui);
+        let (leer, banner_aus, leiste_aus, ansicht) = egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(theme::STONE_950))
+            .show(ui, |ui| {
+                let flaeche = ui.available_rect_before_wrap();
+                let (ansicht, leer) = match (&eingabe, &flaeche_vp) {
+                    (Some(e), Some(r)) => {
+                        (Some(viewport::show(ui, &mut self.view_ui, e, r)), false)
+                    }
+                    _ => (None, ui::empty_state(ui, self.drop_hint)),
+                };
+                // Ueber dem Bild (spaeter gezeichnet = ihre Knoepfe bekommen
+                // den Klick vor dem Viewport).
+                let leiste_aus = leiste.as_ref().map(|m| toolbar::show(ui, flaeche, m));
+                let banner_aus = banners::show(
+                    ui,
+                    flaeche,
+                    &banners::BannerView {
+                        banners: &self.banners,
+                        save_failed: gespeichert_nicht,
+                        position: &position,
+                        toolbar: leiste.is_some(),
+                    },
+                );
+                if ziehen {
+                    ui::drop_zone(ui, flaeche);
+                }
+                (leer, banner_aus, leiste_aus, ansicht)
+            })
+            .inner;
+        let gezeigt = ansicht.is_some();
+        self.image_rect = ansicht.and_then(|a| a.image_rect);
+        if let Some(a) = ansicht {
+            let now = self.clock.now();
+            for _ in 0..a.interactions {
+                self.interaction(now);
+            }
+            if let Some(uv) = a.picked {
+                self.pick_at(uv);
+            }
+        }
+        if let Some(k) = banner_aus.dismiss {
+            self.dismiss_banner(k);
+        }
+        // Bypass-Knopf: an beim Halten, aus beim Loslassen (Loslassen ist
+        // nie gesperrt).
+        let halten = leiste_aus.is_some_and(|l| l.bypass_hold);
+        if halten != self.bypass_button {
+            self.bypass_button = halten;
+            self.dispatch(if halten {
+                cmd::VIEW_BYPASS_ON
+            } else {
+                cmd::VIEW_BYPASS_OFF
+            });
+        }
+        let befehl = menu
+            .or(banner_aus.command)
+            .or(leiste_aus.and_then(|l| l.command))
+            .or(leer.then_some(cmd::FILE_OPEN));
+        if let Some(c) = befehl {
+            self.dispatch(c);
+        }
+        if let Some(name) = self.quit.dialog().map(str::to_owned) {
+            match quit::show(ui.ctx(), &name) {
+                quit::Answer::QuitAnyway => {
+                    self.quit.close_now();
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                quit::Answer::Cancel => self.quit.cancel(),
+                quit::Answer::None => {}
+            }
+        }
+        // Beenden laeuft: `logic()` muss die Ergebnisse abholen.
+        if self.quit.deadline().is_some() {
+            ui.ctx().request_repaint();
+        }
+        if let Some(d) = self.diag.as_mut()
+            && gezeigt
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.preview_installed || s.proxy_installed)
+        {
+            d.on_painted(self.clock.now());
+        }
+        if let Some(id) = seite.toggled {
+            self.toggle_section(&id);
+        }
+        if self.help_open {
+            let h = help::show(ui.ctx(), &self.commands, self.settings.single_key_shortcuts);
+            if let Some(an) = h.single_keys {
+                self.update_settings(|s| s.single_key_shortcuts = an);
+            }
+            if h.close {
+                self.help_open = false;
+            }
+        }
+        if self.about_open && about::show(ui.ctx()) {
+            self.about_open = false;
+        }
+        // Ein Regler verschwand mitten im Ziehen (Sektion zu, Bildwechsel):
+        // Drag-Proxy aus.
+        if self.drag && !seite.panel.drag_active {
+            self.set_drag(false);
+        }
+        // Bestellter Readback: `logic()` stellt ihn im naechsten Frame; eine
+        // Aenderung aus `ui()` rendert `logic()` im naechsten Frame.
+        if self.readback_wanted.is_some() || (self.dirty && self.render_ready()) {
+            ui.ctx().request_repaint();
+        }
+    }
+}

@@ -3,6 +3,8 @@
 
 use std::fmt;
 
+use lumen_gpu::AdapterSummary;
+
 /// Profil des Gates: `Reference` = CachyTop (Radeon 680M, Spec-Werte),
 /// `Testbox` = UHD 630 (tb-ci, etwa 2x langsamer erlaubt).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,6 +18,9 @@ pub enum GateProfile {
 pub struct GateLimits {
     pub preview_ms: f64,
     pub editable_ms: f64,
+    /// Warnziel fuer „bearbeitbar“ (F8, Spec N3): eigenes Feld je Profil,
+    /// nicht mehr Grenze/2. Verfehlt ist nur eine Warnung.
+    pub editable_target_ms: f64,
     pub full_ms: f64,
     pub core_p95_ms: f64,
     /// `--allow-software`: Software-Adapter oder Geraet ohne Zeitstempel
@@ -26,12 +31,14 @@ pub struct GateLimits {
 
 impl GateProfile {
     /// Ruling 12: Reference = Spec-Werte, Testbox = etwa 2x (UHD 630);
-    /// `core_p95` ist auf jeder unterstuetzten GPU hart 8 ms.
+    /// `core_p95` ist auf jeder unterstuetzten GPU hart 8 ms. F8 (N3):
+    /// Reference „bearbeitbar“ 1250 ms mit Warnziel 500 ms, testbox 2000/1000.
     pub fn limits(self) -> GateLimits {
         match self {
             GateProfile::Reference => GateLimits {
                 preview_ms: 150.0,
-                editable_ms: 1000.0,
+                editable_ms: 1250.0,
+                editable_target_ms: 500.0,
                 full_ms: 1500.0,
                 core_p95_ms: 8.0,
                 allow_software: false,
@@ -39,6 +46,7 @@ impl GateProfile {
             GateProfile::Testbox => GateLimits {
                 preview_ms: 300.0,
                 editable_ms: 2000.0,
+                editable_target_ms: 1000.0,
                 full_ms: 3000.0,
                 core_p95_ms: 8.0,
                 allow_software: false,
@@ -72,13 +80,6 @@ impl fmt::Display for GateProfile {
     }
 }
 
-/// Adapter, auf dem `core_p95` gemessen wurde.
-#[derive(Debug, Clone, PartialEq)]
-pub struct AdapterSummary {
-    pub name: String,
-    pub device_type: wgpu::DeviceType,
-}
-
 /// Mediane einer Messung (ab vor dem Oeffnen der Datei) und `core_p95`.
 /// `None` = Stufe nicht gemessen (Fehler, fehlende Datei, keine Vorschau).
 #[derive(Debug, Clone, PartialEq)]
@@ -92,6 +93,10 @@ pub struct BenchResult {
     pub timestamps: bool,
     /// Grund, wenn die Frame-Messung (`bench_frame`) gescheitert ist.
     pub frame_error: Option<String>,
+    /// GPU-Zeit p95 auf dem Drag-Proxy (eigenes Messfenster). Nur Diagnose,
+    /// zaehlt nie gegen das Gate (Spec N3).
+    pub drag_p95_ms: Option<f64>,
+    /// Adapter, auf dem `core_p95` gemessen wurde.
     pub adapter: AdapterSummary,
 }
 
@@ -108,14 +113,6 @@ pub struct GateReport {
     pub skips: Vec<String>,
 }
 
-impl GateLimits {
-    /// Ziel fuer „bearbeitbar“: die Haelfte der Grenze (Spec: < 1 s, Ziel
-    /// < 0,5 s). Verfehlt ist nur eine Warnung.
-    pub fn editable_target_ms(&self) -> f64 {
-        self.editable_ms / 2.0
-    }
-}
-
 /// Prueft eine Stufe gegen ihre Grenze (strikt kleiner); `None` ist ein Fehler.
 fn stufe(failures: &mut Vec<String>, name: &str, wert: Option<f64>, grenze: f64) {
     match wert {
@@ -130,7 +127,7 @@ fn stufe(failures: &mut Vec<String>, name: &str, wert: Option<f64>, grenze: f64)
 /// Grund, warum `core_p95` nicht messbar ist (Software-Adapter, keine
 /// Zeitstempel), sonst `None`.
 fn core_unmessbar(result: &BenchResult) -> Option<&'static str> {
-    if result.adapter.device_type == wgpu::DeviceType::Cpu {
+    if result.adapter.software || result.adapter.device_type == wgpu::DeviceType::Cpu {
         Some("Software-Adapter")
     } else if !result.timestamps {
         Some("keine Zeitstempel")
@@ -159,7 +156,8 @@ fn core_pruefen(failures: &mut Vec<String>, result: &BenchResult, limits: &GateL
 }
 
 /// Prueft `result` gegen `limits`: je verfehltem Ziel eine Zeile in
-/// `failures`, „bearbeitbar“ ueber dem Ziel (halbe Grenze) in `warnings`.
+/// `failures`, „bearbeitbar“ ueber dem Warnziel (`editable_target_ms`) in
+/// `warnings`. `drag_p95_ms` wird nicht geprueft.
 pub fn check_gate(result: &BenchResult, limits: &GateLimits) -> GateReport {
     let mut r = GateReport::default();
     stufe(
@@ -175,7 +173,7 @@ pub fn check_gate(result: &BenchResult, limits: &GateLimits) -> GateReport {
         limits.editable_ms,
     );
     stufe(&mut r.failures, "voll", result.full_ms, limits.full_ms);
-    let ziel = limits.editable_target_ms();
+    let ziel = limits.editable_target_ms;
     if let Some(ms) = result.editable_ms
         && ms >= ziel
         && ms < limits.editable_ms
@@ -227,9 +225,12 @@ mod tests {
             core_p95_ms: Some(core),
             timestamps: true,
             frame_error: None,
+            drag_p95_ms: None,
             adapter: AdapterSummary {
                 name: "AMD Radeon 680M (RADV REMBRANDT)".to_string(),
                 device_type: wgpu::DeviceType::IntegratedGpu,
+                backend: wgpu::Backend::Vulkan,
+                software: false,
             },
         }
     }
@@ -245,7 +246,7 @@ mod tests {
         assert!(r.failures[0].contains("150"), "{}", r.failures[0]);
         // Jede Stufe einzeln verfehlt -> je eine Zeile.
         let alle = check_gate(
-            &ergebnis(150.0, 1000.0, 1500.0, 8.0),
+            &ergebnis(150.0, 1250.0, 1500.0, 8.0),
             &GateProfile::Reference.limits(),
         );
         assert_eq!(alle.failures.len(), 4, "{:?}", alle.failures);
@@ -327,6 +328,14 @@ mod tests {
         };
         let r = check_gate(&e, &frei);
         assert!(r.failures.is_empty(), "{:?}", r.failures);
+        assert_eq!(
+            r.skips,
+            vec!["SKIP core_p95 (Software-Adapter)".to_string()]
+        );
+        // Software am Namen erkannt (Ruling 22), Typ meldet eine GPU.
+        let mut name = ergebnis(100.0, 400.0, 1200.0, 40.0);
+        name.adapter.software = true;
+        let r = check_gate(&name, &frei);
         assert_eq!(
             r.skips,
             vec!["SKIP core_p95 (Software-Adapter)".to_string()]
@@ -414,7 +423,19 @@ mod tests {
     }
 
     #[test]
-    fn testbox_ziel_bearbeitbar_ist_halbe_grenze() {
+    fn ziel_bearbeitbar_eigenes_feld() {
+        // F8: Warnziel je Profil, nicht mehr Grenze/2 (Reference waere 625).
+        let l = GateProfile::Reference.limits();
+        let r = check_gate(&ergebnis(100.0, 700.0, 1200.0, 5.0), &l);
+        assert!(r.failures.is_empty(), "{:?}", r.failures);
+        assert_eq!(r.warnings.len(), 1, "{:?}", r.warnings);
+        assert!(r.warnings[0].contains("500"), "{}", r.warnings[0]);
+        let r = check_gate(&ergebnis(100.0, 1200.0, 1200.0, 5.0), &l);
+        assert!(r.failures.is_empty(), "{:?}", r.failures);
+        let r = check_gate(&ergebnis(100.0, 1300.0, 1200.0, 5.0), &l);
+        assert_eq!(r.failures.len(), 1, "{:?}", r.failures);
+        assert!(r.failures[0].contains("1250"), "{}", r.failures[0]);
+        // testbox: Ziel 1000 bei Grenze 2000.
         let r = check_gate(
             &ergebnis(100.0, 1200.0, 1200.0, 5.0),
             &GateProfile::Testbox.limits(),
@@ -430,7 +451,8 @@ mod tests {
             GateProfile::Reference.limits(),
             GateLimits {
                 preview_ms: 150.0,
-                editable_ms: 1000.0,
+                editable_ms: 1250.0,
+                editable_target_ms: 500.0,
                 full_ms: 1500.0,
                 core_p95_ms: 8.0,
                 allow_software: false,
@@ -441,6 +463,7 @@ mod tests {
             GateLimits {
                 preview_ms: 300.0,
                 editable_ms: 2000.0,
+                editable_target_ms: 1000.0,
                 full_ms: 3000.0,
                 core_p95_ms: 8.0,
                 allow_software: false,

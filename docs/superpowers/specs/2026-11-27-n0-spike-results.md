@@ -383,3 +383,19 @@ Geprueft in den Quellen `egui-wgpu-0.37.0/src/setup.rs`, `src/lib.rs`, `src/wini
   belegt ihn nicht) und meldet `GpuError::DeviceLost`. Folge fuer N3: kein Wiederaufbau ohne
   Neustart — Zustand sichern (Edit-State ist ohnehin gespeichert) und kontrolliert neu starten,
   wie die Plugin-Spec es vorsieht.
+
+### Nachtrag 2026-12-01: F9 vorlaeufig (N3, Task 22)
+
+Die N3-App (`lumen`, eframe 0.37, Release-Build) lief auf CachyTop (680M, radv, KDE Wayland) mit
+`LUMEN_DIAG=frames` auf `Nikon_Z6III_lossless.NEF`, dreimal: `timestamps: true`,
+`core_p95_ms` 1,05 ms (Median; 0,96–1,08 ms, Frame-Set mit Tonkurve), `drag_p95_ms` 0,34 ms,
+Adapter „AMD Radeon 680M (RADV REMBRANDT)“. **F9 vorlaeufig: Zeitstempel auf eframe-Device
+bestaetigt (gesperrte Sitzung).** Die Sitzung war gesperrt (`LockedHint=yes`, niemand am
+Rechner), deshalb lief kein `ui()` mit Bild und nichts wurde praesentiert: die Diagnose-Frames
+teilten die Queue nie mit eguis Render-Pass und dem Surface-Present, `core_p95_ms` ist ein reiner
+`logic()`-Wert. Entscheidung 12 (echte KDE-Sitzung, Bildschirm an) ist damit nicht erfuellt.
+**F9 bleibt offen**, bis ein Lauf (dreimal, Median) mit Bildschirm an und entsperrter Sitzung
+vorliegt (mitgenommen in N3-Plan Task 23 Schritt 3) oder Manuel ausdruecklich entscheidet, dass
+der Lauf in gesperrter Sitzung reicht. `preview_ms` und `ui_cpu_p95_ms` fehlen, `editable_ms`
+(1 792 ms) ist durch die seltenen `logic()`-Durchlaeufe ohne Frame-Callbacks verfaelscht — das
+sind fehlende Messungen, keine Befunde. Siehe N3-Ledger „Task 22“.

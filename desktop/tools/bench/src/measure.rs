@@ -5,6 +5,10 @@
 //! vor dem Oeffnen der Datei. `editable_ms` = `Editable`-Ereignis plus
 //! Upload des Proxys; nach F3 ist das der volle Decode + `box_downscale`.
 //! Ein `half_size`-Decode wird nicht mehr gemessen (nicht der App-Pfad).
+//!
+//! Die Frame-Messung laeuft zweimal mit je eigenem `GpuTimer`: auf dem Proxy
+//! (`core_p95`, Gate) und auf dem Drag-Proxy (`drag_p95`, nur Diagnose,
+//! Spec N3 „Drag-Proxy“).
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -15,7 +19,7 @@ use lumen_core::adjustments::Adjustments;
 use lumen_gpu::{DevelopParams, Developer, Gpu, GpuTimer, SourceTexture, pending_stages};
 use lumen_raw::{
     DecoderRegistry, EmbeddedPreview, OpenOptions, RawSource, Rgb16Image, StageEvent,
-    decode_preview_rgba8, open_staged,
+    box_downscale, decode_preview_rgba8, drag_proxy_long_edge, open_staged,
 };
 use serde_json::{Value, json};
 
@@ -28,10 +32,12 @@ const PREVIEW_RUNS: usize = 10;
 const PREVIEW_EDGES: [u32; 3] = [2560, 1600, u32::MAX];
 /// Hoechstens so lange auf eine Stufe warten.
 const STAGE_TIMEOUT: Duration = Duration::from_secs(120);
-/// Golden-Sets: Quelle der Frame-Einstellungen (`combo-pv2`, `hsl-mix`).
+/// Golden-Sets: Quelle der Frame-Einstellungen (`combo-pv2`, `hsl-mix`,
+/// `curve-s`).
 const SETS_JSON: &str = include_str!("../../../../tests-fixtures/goldens/sets.json");
 /// Beschreibung der Frame-Einstellungen fuer das JSON.
-pub const FRAME_ADJUSTMENTS: &str = "combo-pv2 + vibrance 0.3 + HSL aus hsl-mix";
+pub const FRAME_ADJUSTMENTS: &str =
+    "combo-pv2 + vibrance 0.3 + HSL aus hsl-mix + Kurve aus curve-s";
 
 /// Median (bei gerader Anzahl Mittel der beiden mittleren Werte).
 pub fn median(v: &[f64]) -> f64 {
@@ -106,6 +112,8 @@ pub fn run_times(
                 image, elapsed_ms, ..
             } => full = Some((elapsed_ms, (image.width, image.height))),
             StageEvent::Failed(e) => return Err(format!("Decode: {e}")),
+            // `recv_timeout` liefert sie nicht; Bench misst sie nicht.
+            StageEvent::FileSize(_) | StageEvent::Fingerprint(_) => {}
         }
     }
     let (editable_ms, proxy) = editable.ok_or("Stufe bearbeitbar fehlt")?;
@@ -153,6 +161,7 @@ fn staged_run(
         proxy_long_edge: PROXY_LONG_EDGE,
         full: true,
         max_threads: None,
+        ..OpenOptions::default()
     };
     let open = open_staged(PathBuf::from(path), opts, Arc::clone(registry));
     run_times(Stufen(open), |p| upload_ms(gpu, p))
@@ -243,20 +252,24 @@ pub fn measure_file(
     }
 }
 
-/// Frame-Einstellungen mit jeder N2-Stufe an: `combo-pv2` + Dynamik 0.3 +
-/// HSL-Mischer aus `hsl-mix`.
-pub fn frame_adjustments() -> Result<Adjustments, String> {
+/// Einstellungen des Golden-Sets `id` aus `sets.json`.
+pub fn set_adjustments(id: &str) -> Result<Adjustments, String> {
     let sets: Value = serde_json::from_str(SETS_JSON).map_err(|e| e.to_string())?;
-    let set = |id: &str| -> Result<Adjustments, String> {
-        let s = sets
-            .as_array()
-            .and_then(|a| a.iter().find(|s| s["id"] == id))
-            .ok_or_else(|| format!("Set {id} fehlt in sets.json"))?;
-        serde_json::from_value(s["adjustments"].clone()).map_err(|e| format!("{id}: {e}"))
-    };
-    let mut a = set("combo-pv2")?;
+    let s = sets
+        .as_array()
+        .and_then(|a| a.iter().find(|s| s["id"] == id))
+        .ok_or_else(|| format!("Set {id} fehlt in sets.json"))?;
+    serde_json::from_value(s["adjustments"].clone()).map_err(|e| format!("{id}: {e}"))
+}
+
+/// Frame-Einstellungen mit jeder umgesetzten Stufe an: `combo-pv2` +
+/// Dynamik 0.3 + HSL-Mischer aus `hsl-mix` + Tonkurve aus `curve-s` (N3:
+/// tb-ci erzwingt Stufe 7c mit < 8 ms auf der UHD 630).
+pub fn frame_adjustments() -> Result<Adjustments, String> {
+    let mut a = set_adjustments("combo-pv2")?;
     a.vibrance = 0.3;
-    a.hsl = set("hsl-mix")?.hsl;
+    a.hsl = set_adjustments("hsl-mix")?.hsl;
+    a.tone_curve = set_adjustments("curve-s")?.tone_curve;
     Ok(a)
 }
 
@@ -264,35 +277,44 @@ pub fn frame_adjustments() -> Result<Adjustments, String> {
 pub struct FrameMeasure {
     pub json: Value,
     pub core_p95_ms: Option<f64>,
+    /// p95 auf dem Drag-Proxy (eigener `GpuTimer`), nur Diagnose.
+    pub drag_p95_ms: Option<f64>,
 }
 
-/// GPU-Zeit des Develop-Passes auf `proxy`: `core_p95` aus `GpuTimer`
-/// (letzte 30 Frames), daneben Wandzeit je Render inkl. `poll(Wait)`.
-pub fn bench_frame(gpu: &Gpu, proxy: &Rgb16Image) -> Result<FrameMeasure, String> {
-    let base = frame_adjustments()?;
-    let pending = pending_stages(&base);
-    if !pending.is_empty() {
-        return Err(format!("Stufen fehlen im Shader: {pending:?}"));
-    }
-    let src = SourceTexture::upload(gpu, proxy).map_err(|e| e.to_string())?;
-    let format = wgpu::TextureFormat::Rgba8Unorm;
-    let dev = Developer::new(gpu, format);
+/// Zeiten einer Frame-Serie auf einer Quelle.
+struct FrameTimes {
+    p95_ms: Option<f64>,
+    wall: Vec<f64>,
+    timed: usize,
+    timestamps: bool,
+}
+
+/// Rendert `FRAME_WARMUP + FRAME_RENDERS` Frames von `img` mit eigenem
+/// `GpuTimer` (p95 der letzten 30 Frames) und misst die Wandzeit je Render
+/// inkl. `poll(Wait)`.
+fn time_frames(
+    gpu: &Gpu,
+    dev: &Developer,
+    img: &Rgb16Image,
+    base: &Adjustments,
+) -> Result<FrameTimes, String> {
+    let src = SourceTexture::upload(gpu, img).map_err(|e| e.to_string())?;
     let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("bench-target"),
         size: wgpu::Extent3d {
-            width: proxy.width,
-            height: proxy.height,
+            width: img.width,
+            height: img.height,
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format,
+        format: FRAME_FORMAT,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     });
     let view = target.create_view(&wgpu::TextureViewDescriptor::default());
-    let size = [proxy.width, proxy.height];
+    let size = [img.width, img.height];
     let mut timer = GpuTimer::new(gpu);
     let mut wall = Vec::with_capacity(FRAME_RENDERS);
     let mut timed = 0;
@@ -302,7 +324,7 @@ pub fn bench_frame(gpu: &Gpu, proxy: &Rgb16Image) -> Result<FrameMeasure, String
         {
             t.invalidate();
         }
-        // Wie ein Slider-Zug: Belichtung um combo-pv2 herum, Stufen bleiben an.
+        // Wie ein Regler-Zug: Belichtung um combo-pv2 herum, Stufen bleiben an.
         let a = Adjustments {
             exposure: base.exposure + ((i % 21) as f64 - 10.0) / 100.0,
             ..base.clone()
@@ -323,21 +345,52 @@ pub fn bench_frame(gpu: &Gpu, proxy: &Rgb16Image) -> Result<FrameMeasure, String
             timed += n;
         }
     }
-    let core_p95_ms = timer.as_ref().and_then(GpuTimer::core_p95);
+    Ok(FrameTimes {
+        p95_ms: timer.as_ref().and_then(GpuTimer::core_p95),
+        wall,
+        timed,
+        timestamps: timer.is_some(),
+    })
+}
+
+/// Ausgabeformat des Entwicklers wie in der App (`Rgba8Unorm`).
+const FRAME_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+/// GPU-Zeit des Develop-Passes auf `proxy`: `core_p95` aus `GpuTimer`
+/// (letzte 30 Frames), daneben Wandzeit je Render inkl. `poll(Wait)`.
+/// Danach dieselbe Serie auf dem Drag-Proxy (`drag_proxy_long_edge`,
+/// `box_downscale` aus dem Proxy) mit eigenem Timer: `drag_p95`, nicht im Gate.
+pub fn bench_frame(gpu: &Gpu, proxy: &Rgb16Image) -> Result<FrameMeasure, String> {
+    let base = frame_adjustments()?;
+    let pending = pending_stages(&base);
+    if !pending.is_empty() {
+        return Err(format!("Stufen fehlen im Shader: {pending:?}"));
+    }
+    let dev = Developer::new(gpu, FRAME_FORMAT);
+    let voll = time_frames(gpu, &dev, proxy, &base)?;
+    let drag_edge = drag_proxy_long_edge(proxy.width.max(proxy.height));
+    let drag_img = box_downscale(proxy, drag_edge);
+    let drag = time_frames(gpu, &dev, &drag_img, &base)?;
     Ok(FrameMeasure {
         json: json!({
-            "proxy": size,
+            "proxy": [proxy.width, proxy.height],
             "renders": FRAME_RENDERS,
             "adjustments": FRAME_ADJUSTMENTS,
-            "timestamps": timer.is_some(),
-            "timed_frames": timed,
-            "core_p95_ms": core_p95_ms.map(round2),
-            "gpu_wall_ms_p50": round2(median(&wall)),
-            "gpu_wall_ms_p95": round2(percentile(&wall, 95.0)),
-            "method": "core_p95: GpuTimer (TIMESTAMP_QUERY um den Develop-Pass), p95 der letzten 30 Frames; gpu_wall: render + submit + device.poll(Wait)",
+            "timestamps": voll.timestamps,
+            "timed_frames": voll.timed,
+            "core_p95_ms": voll.p95_ms.map(round2),
+            "gpu_wall_ms_p50": round2(median(&voll.wall)),
+            "gpu_wall_ms_p95": round2(percentile(&voll.wall, 95.0)),
+            "drag_edge": drag_edge,
+            "drag_proxy": [drag_img.width, drag_img.height],
+            "drag_timed_frames": drag.timed,
+            "drag_p95_ms": drag.p95_ms.map(round2),
+            "drag_wall_ms_p50": round2(median(&drag.wall)),
+            "method": "core_p95: GpuTimer (TIMESTAMP_QUERY um den Develop-Pass), p95 der letzten 30 Frames; gpu_wall: render + submit + device.poll(Wait); drag_*: gleiche Serie auf dem Drag-Proxy mit eigenem GpuTimer, nur Diagnose",
             "adapter": adapter_json(gpu),
         }),
-        core_p95_ms,
+        core_p95_ms: voll.p95_ms,
+        drag_p95_ms: drag.p95_ms,
     })
 }
 
@@ -519,6 +572,40 @@ mod tests {
         assert_eq!(hsl.saturation.blue, -0.8);
         assert_eq!(hsl.luminance.green, 0.4);
         assert!(pending_stages(&a).is_empty(), "{:?}", pending_stages(&a));
+    }
+
+    #[test]
+    fn frame_set_hat_kurve() {
+        let a = frame_adjustments().unwrap();
+        let kurve = set_adjustments("curve-s").unwrap().tone_curve;
+        assert!(kurve.is_some(), "curve-s ohne Kurve");
+        assert_eq!(a.tone_curve, kurve);
+        assert_eq!(a.hsl, set_adjustments("hsl-mix").unwrap().hsl);
+        assert_eq!(a.vibrance, 0.3);
+        assert!(FRAME_ADJUSTMENTS.ends_with("+ Kurve aus curve-s"));
+    }
+
+    #[test]
+    fn drag_messung_nicht_im_gate() {
+        use crate::gate::{BenchResult, GateProfile, check_gate};
+        let r = BenchResult {
+            preview_ms: Some(100.0),
+            editable_ms: Some(400.0),
+            full_ms: Some(1200.0),
+            core_p95_ms: Some(5.0),
+            timestamps: true,
+            frame_error: None,
+            drag_p95_ms: Some(50.0),
+            adapter: lumen_gpu::AdapterSummary {
+                name: "Intel(R) UHD Graphics 630 (CFL GT2)".to_string(),
+                device_type: wgpu::DeviceType::IntegratedGpu,
+                backend: wgpu::Backend::Vulkan,
+                software: false,
+            },
+        };
+        let rep = check_gate(&r, &GateProfile::Testbox.limits());
+        assert!(rep.failures.is_empty(), "{:?}", rep.failures);
+        assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
     }
 
     #[test]

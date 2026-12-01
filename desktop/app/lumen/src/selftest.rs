@@ -1,0 +1,883 @@
+//! `lumen --selftest PFAD` (Plan Task 21, Ruling 8 und 18).
+//!
+//! Oeffnet das Bild ueber die normale App (Proxy-Kante 512 wie die
+//! Goldens), wartet auf `Editable` (hoechstens 120 s), setzt das Set
+//! `curve-s`, rendert `Full`, vergleicht die groesste Kanalabweichung mit
+//! `<goldens>/<Fixture>/curve-s.png` (<= 2/255, kein dE im Produktionscode),
+//! laesst den Autosave die Begleitdatei schreiben und liest sie mit
+//! `lumen_sidecar::load` zurueck. Das Bild wird vorher in einen Temp-Ordner
+//! kopiert: die Begleitdatei landet dort, nie neben dem Original. Danach
+//! `selftest.json` im aktuellen Ordner (`{ ok, adapter, steps }`).
+//!
+//! Normal laeuft der Selbsttest im eframe-Fenster (Schritt `window`). Mit
+//! `LUMEN_SELFTEST_HEADLESS=1` (Ruling 18) laufen dieselben Schritte ueber
+//! `Gpu::headless` + `WgpuRenderer` ohne eframe; `window` ist dann
+//! `ok: false`, „nicht pruefbar“, und zaehlt nicht gegen den Bericht.
+//! Ein Waechter-Thread schreibt nach `GESAMT_S` den Stand und beendet den
+//! Prozess (Fenster ohne Frames, haengendes Laden).
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use lumen_core::editor::AdjustmentsInput;
+use lumen_core::editor::keys::cmd;
+use lumen_gpu::{Gpu, ReadbackData};
+use lumen_raw::DecoderRegistry;
+use lumen_sidecar::{Loaded, Location, app_dirs};
+use serde::Serialize;
+
+use crate::app::{AppDeps, LumenApp};
+use crate::clock::SystemClock;
+use crate::render::{ReadbackRequest, Renderer, Target, WgpuRenderer};
+use crate::session::{BannerKind, Stage};
+use crate::{cli, device, renderer_from, strings};
+
+/// Ergebnisdatei im aktuellen Ordner.
+pub const FILE_NAME: &str = "selftest.json";
+/// Umgebungsvariable fuer den Lauf ohne Fenster (Ruling 18).
+pub const ENV_HEADLESS: &str = "LUMEN_SELFTEST_HEADLESS";
+/// Schritte in dieser Reihenfolge.
+pub const STEPS: [&str; 8] = [
+    "window",
+    "open",
+    "editable",
+    "render_curve_s",
+    "golden_compare",
+    "sidecar_roundtrip",
+    "data_dir_localappdata",
+    "software_adapter",
+];
+/// Detail des Schritts `window` ohne eframe (zaehlt nicht als Fehler).
+pub const NICHT_PRUEFBAR: &str = "nicht pruefbar";
+/// Detail eines Schritts, der nicht lief.
+pub const NICHT_AUSGEFUEHRT: &str = "nicht ausgefuehrt";
+/// Lange Kante der Goldens (Proxy-Kante im Selbsttest).
+pub const GOLDEN_EDGE: u32 = 512;
+/// Golden-Set des Selbsttests.
+pub const SET: &str = "curve-s";
+/// Groesste erlaubte Kanalabweichung (wie `goldens.rs`).
+pub const MAX_DEVIATION: u8 = 2;
+/// Hoechstens so lange bis `Editable`.
+pub const EDITABLE_S: u64 = 120;
+/// Hoechstens so lange auf die Begleitdatei.
+pub const SIDECAR_S: u64 = 60;
+/// Hoechstens so lange auf einen Readback.
+pub const READBACK_S: u64 = 30;
+/// Waechter: danach Bericht schreiben und den Prozess beenden.
+pub const GESAMT_S: u64 = 300;
+
+/// Ein Schritt im Bericht.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Step {
+    pub name: String,
+    pub ok: bool,
+    pub detail: String,
+}
+
+/// Inhalt von `selftest.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SelftestReport {
+    pub ok: bool,
+    pub adapter: String,
+    pub steps: Vec<Step>,
+}
+
+impl SelftestReport {
+    /// Alle Schritte aus `STEPS`, keiner gelaufen.
+    pub fn new(adapter: &str) -> SelftestReport {
+        SelftestReport {
+            ok: false,
+            adapter: adapter.to_owned(),
+            steps: STEPS
+                .iter()
+                .map(|n| Step {
+                    name: (*n).to_owned(),
+                    ok: false,
+                    detail: NICHT_AUSGEFUEHRT.to_owned(),
+                })
+                .collect(),
+        }
+    }
+
+    /// Setzt einen Schritt (unbekannte Namen werden ignoriert).
+    pub fn set(&mut self, name: &str, ok: bool, detail: impl Into<String>) {
+        if let Some(s) = self.steps.iter_mut().find(|s| s.name == name) {
+            s.ok = ok;
+            s.detail = detail.into();
+        }
+    }
+
+    pub fn step(&self, name: &str) -> Option<&Step> {
+        self.steps.iter().find(|s| s.name == name)
+    }
+
+    /// `ok` = alle Schritte ok; `window` mit „nicht pruefbar“ (ohne eframe,
+    /// Ruling 18) zaehlt nicht.
+    pub fn finish(&mut self) {
+        self.ok = self
+            .steps
+            .iter()
+            .all(|s| s.ok || (s.name == STEPS[0] && s.detail == NICHT_PRUEFBAR));
+    }
+
+    pub fn to_json(&self) -> String {
+        // Ein reiner Datentyp laesst sich immer serialisieren.
+        serde_json::to_string_pretty(self).unwrap_or_default()
+    }
+
+    pub fn write(&self, path: &Path) -> std::io::Result<()> {
+        std::fs::write(path, self.to_json() + "\n")
+    }
+}
+
+/// `LUMEN_SELFTEST_HEADLESS=1`.
+pub fn headless_from_env() -> bool {
+    std::env::var(ENV_HEADLESS).is_ok_and(|v| v.trim() == "1")
+}
+
+type Shared = Arc<Mutex<SelftestReport>>;
+
+fn lock(r: &Shared) -> std::sync::MutexGuard<'_, SelftestReport> {
+    r.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Fuehrt den Selbsttest aus, schreibt `selftest.json` in den aktuellen
+/// Ordner und liefert den Bericht (Exit-Code: `ok`).
+pub fn run(path: PathBuf, headless: bool) -> SelftestReport {
+    let report: Shared = Arc::new(Mutex::new(SelftestReport::new("")));
+    let fertig = Arc::new(AtomicBool::new(false));
+    waechter(Arc::clone(&report), Arc::clone(&fertig));
+    let tmp = eigener_temp_ordner(&std::env::temp_dir(), zufallsnamen());
+    let ablauf = match &tmp {
+        Ok(t) => Ablauf::new(&path, t, Arc::clone(&report)),
+        Err(e) => Err(format!("Temp-Ordner: {e}")),
+    };
+    match ablauf {
+        Ok(ablauf) => {
+            if headless {
+                lock(&report).set(STEPS[0], false, NICHT_PRUEFBAR);
+                ohne_fenster(ablauf);
+            } else {
+                mit_fenster(ablauf, &report);
+            }
+        }
+        Err(e) => lock(&report).set("open", false, e),
+    }
+    fertig.store(true, Ordering::SeqCst);
+    let mut r = lock(&report).clone();
+    r.finish();
+    ausgeben(&r);
+    if let Ok(t) = &tmp {
+        let _ = std::fs::remove_dir_all(t);
+    }
+    r
+}
+
+/// Legt fuer die Bildkopie einen neuen Ordner unter `basis` an, unter dem
+/// ersten freien der `namen` (Final-Review 4). Nie `create_dir_all`, nie ein
+/// vorhandener Pfad: ein Ordner oder Symlink, den ein anderer Nutzer im
+/// gemeinsamen Temp-Ordner vorher angelegt hat, ist `AlreadyExists` und der
+/// naechste Name kommt dran. Unix: 0700.
+fn eigener_temp_ordner(
+    basis: &Path,
+    namen: impl Iterator<Item = String>,
+) -> std::io::Result<PathBuf> {
+    let mut b = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        b.mode(0o700);
+    }
+    let mut belegt = None;
+    for name in namen {
+        let p = basis.join(name);
+        match b.create(&p) {
+            Ok(()) => return Ok(p),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => belegt = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(belegt.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::AlreadyExists, "kein freier Name")
+    }))
+}
+
+/// Acht Namen `lumen-selftest-<pid>-<32 Hex>`; der Zufall kommt aus
+/// `RandomState` (Schluessel vom Betriebssystem), kein neues Crate.
+fn zufallsnamen() -> impl Iterator<Item = String> {
+    use std::hash::BuildHasher;
+    let pid = std::process::id();
+    (0..8).map(move |i| {
+        let jetzt = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let a = std::collections::hash_map::RandomState::new().hash_one((pid, i, jetzt));
+        let b = std::collections::hash_map::RandomState::new().hash_one((jetzt, i, pid));
+        format!("lumen-selftest-{pid}-{a:016x}{b:016x}")
+    })
+}
+
+fn ausgeben(r: &SelftestReport) {
+    let ziel = PathBuf::from(FILE_NAME);
+    if let Err(e) = r.write(&ziel) {
+        eprintln!("selftest: {}: {e}", ziel.display());
+    }
+    for s in &r.steps {
+        eprintln!(
+            "selftest: {} {} {}",
+            s.name,
+            if s.ok { "ok" } else { "FEHLER" },
+            s.detail
+        );
+    }
+    eprintln!("selftest: ok={} adapter={}", r.ok, r.adapter);
+}
+
+/// Nach `GESAMT_S` ohne Ende: Stand schreiben und mit 1 beenden.
+fn waechter(report: Shared, fertig: Arc<AtomicBool>) {
+    let _ = std::thread::Builder::new()
+        .name("lumen-selftest-watchdog".into())
+        .spawn(move || {
+            let bis = Instant::now() + Duration::from_secs(GESAMT_S);
+            while Instant::now() < bis {
+                if fertig.load(Ordering::SeqCst) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            if fertig.load(Ordering::SeqCst) {
+                return;
+            }
+            let mut r = lock(&report).clone();
+            for s in &mut r.steps {
+                if !s.ok && s.detail == NICHT_AUSGEFUEHRT {
+                    s.detail = format!("Zeitueberschreitung nach {GESAMT_S} s");
+                }
+            }
+            r.finish();
+            r.ok = false;
+            ausgeben(&r);
+            std::process::exit(1);
+        });
+}
+
+fn deps(renderer: WgpuRenderer) -> AppDeps<WgpuRenderer> {
+    AppDeps {
+        renderer,
+        clock: Arc::new(SystemClock::new()),
+        registry: Arc::new(DecoderRegistry::with_builtin()),
+        // Ausweichordner wie im echten Lauf (LUMEN_DATA_DIR lenkt um).
+        data_dir: app_dirs::data_dir(),
+        // Die Einstellungen des Nutzers bleiben unberuehrt.
+        settings_path: None,
+        start: cli::Args::default(),
+        proxy_edge_override: Some(GOLDEN_EDGE),
+        open_tweak: None,
+        restart_spawner: None,
+        file_dialog: None,
+        restarted: None,
+        restart_at: None,
+        diag: None,
+    }
+}
+
+/// eframe-Fenster mit der App; die Schritte laufen nach jedem `logic()`.
+fn mit_fenster(ablauf: Ablauf, report: &Shared) {
+    let ergebnis = eframe::run_native(
+        strings::APP_NAME,
+        device::native_options(),
+        Box::new(move |cc| {
+            let Some(renderer) = renderer_from(cc) else {
+                return Err(device::NO_RENDER_STATE.into());
+            };
+            let app = LumenApp::new(cc, deps(renderer));
+            Ok(Box::new(SelftestApp {
+                inner: app,
+                ablauf,
+                frames: 0,
+                quit: false,
+            }))
+        }),
+    );
+    if let Err(e) = ergebnis {
+        lock(report).set(STEPS[0], false, format!("eframe: {e}"));
+    }
+}
+
+/// Ohne eframe (Ruling 18): dieselben Schritte ueber `Gpu::headless`.
+fn ohne_fenster(mut ablauf: Ablauf) {
+    let gpu = match Gpu::headless() {
+        Ok(g) => Arc::new(g),
+        Err(e) => {
+            lock(&ablauf.report).set("open", false, format!("keine GPU: {e}"));
+            return;
+        }
+    };
+    let egui = egui_wgpu::Renderer::new(
+        &gpu.device,
+        wgpu::TextureFormat::Rgba8Unorm,
+        egui_wgpu::RendererOptions::default(),
+    );
+    let renderer = WgpuRenderer::new(gpu, Arc::new(egui::mutex::RwLock::new(egui)));
+    let ctx = egui::Context::default();
+    let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+    let mut app = LumenApp::new(&cc, deps(renderer));
+    loop {
+        app.tick_logic(&ctx);
+        if ablauf.tick(&mut app) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for e in app.exit_sync() {
+        eprintln!("selftest: {e}");
+    }
+}
+
+/// eframe-App um `LumenApp`: alles wird durchgereicht, nach `logic()` laeuft
+/// der naechste Schritt.
+struct SelftestApp {
+    inner: LumenApp<WgpuRenderer>,
+    ablauf: Ablauf,
+    /// Gezeichnete Frames (`ui()`-Aufrufe).
+    frames: u64,
+    quit: bool,
+}
+
+impl eframe::App for SelftestApp {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        self.inner.raw_input_hook(ctx, raw_input);
+    }
+
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.inner.logic(ctx, frame);
+        // Ein `logic()` nach dem ersten `ui()`: der erste Frame ist gezeichnet.
+        if self.frames > 0 && !self.ablauf.window_ok {
+            self.ablauf.window_ok = true;
+            let r = ctx.content_rect();
+            lock(&self.ablauf.report).set(
+                STEPS[0],
+                true,
+                format!(
+                    "erster Frame gezeichnet ({:.0}x{:.0})",
+                    r.width(),
+                    r.height()
+                ),
+            );
+        }
+        if self.ablauf.tick(&mut self.inner) && !self.quit {
+            self.quit = true;
+            self.inner.dispatch(cmd::FILE_QUIT);
+        }
+        ctx.request_repaint();
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.inner.ui(ui, frame);
+        self.frames += 1;
+    }
+
+    fn on_exit(&mut self) {
+        self.inner.on_exit();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Start,
+    Oeffnen,
+    Bearbeitbar,
+    Rendern,
+    Speichern,
+    Fertig,
+}
+
+/// Schrittfolge des Selbsttests (fuer Fenster und ohne Fenster gleich).
+struct Ablauf {
+    report: Shared,
+    /// Kopie des Bildes im Temp-Ordner (Begleitdatei landet daneben).
+    photo: PathBuf,
+    /// Golden-Ordner des Fixtures (`<goldens>/<Dateistamm>`).
+    golden_dir: PathBuf,
+    phase: Phase,
+    start: Instant,
+    speichern_seit: Option<Instant>,
+    window_ok: bool,
+}
+
+/// Golden-Wurzel: `LUMEN_REPO_ROOT/tests-fixtures/goldens`, sonst neben dem
+/// Korpus-Ordner des Bildes (`raw-samples/../goldens`).
+fn golden_root(original: &Path) -> PathBuf {
+    match std::env::var_os("LUMEN_REPO_ROOT").filter(|v| !v.is_empty()) {
+        Some(r) => PathBuf::from(r).join("tests-fixtures").join("goldens"),
+        None => original
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or(Path::new("."))
+            .join("goldens"),
+    }
+}
+
+impl Ablauf {
+    fn new(original: &Path, tmp: &Path, report: Shared) -> Result<Ablauf, String> {
+        let (Some(name), Some(stamm)) = (original.file_name(), original.file_stem()) else {
+            return Err(format!("kein Dateiname: {}", original.display()));
+        };
+        let golden_dir = golden_root(original).join(stamm);
+        // `tmp` hat `eigener_temp_ordner` frisch angelegt.
+        let photo = tmp.join(name);
+        std::fs::copy(original, &photo)
+            .map_err(|e| format!("{} kopieren: {e}", original.display()))?;
+        Ok(Ablauf {
+            report,
+            photo,
+            golden_dir,
+            phase: Phase::Start,
+            start: Instant::now(),
+            speichern_seit: None,
+            window_ok: false,
+        })
+    }
+
+    fn set(&self, name: &str, ok: bool, detail: impl Into<String>) {
+        lock(&self.report).set(name, ok, detail);
+    }
+
+    fn abgelaufen(&self) -> bool {
+        self.start.elapsed() > Duration::from_secs(EDITABLE_S)
+    }
+
+    /// Naechster Schritt nach einem `logic()`; `true` = fertig.
+    fn tick(&mut self, app: &mut LumenApp<WgpuRenderer>) -> bool {
+        if self.phase == Phase::Fertig {
+            return true;
+        }
+        if lock(&self.report).adapter.is_empty() {
+            lock(&self.report).adapter = app.renderer().adapter().name;
+        }
+        if let Some(p) = app.lost_page() {
+            let name = self.aktueller_schritt();
+            self.set(name, false, format!("Grafikfehler: {}", p.text()));
+            self.phase = Phase::Fertig;
+            return true;
+        }
+        let stage = app.stage();
+        match self.phase {
+            Phase::Start => {
+                app.open(self.photo.clone());
+                self.phase = Phase::Oeffnen;
+            }
+            Phase::Oeffnen => match stage {
+                Stage::Preview | Stage::Editable => {
+                    self.set("open", true, format!("{stage:?} nach {} ms", self.ms()));
+                    self.phase = Phase::Bearbeitbar;
+                }
+                Stage::Failed | Stage::He => {
+                    self.set("open", false, format!("{stage:?}: {}", banner_texte(app)));
+                    self.phase = Phase::Fertig;
+                }
+                Stage::Empty | Stage::Opening if self.abgelaufen() => {
+                    self.set("open", false, format!("Zeitueberschreitung ({stage:?})"));
+                    self.phase = Phase::Fertig;
+                }
+                Stage::Empty | Stage::Opening => {}
+            },
+            Phase::Bearbeitbar => match stage {
+                Stage::Editable => {
+                    self.set("editable", true, format!("nach {} ms", self.ms()));
+                    let (ok, detail) = pruefe_datenordner();
+                    self.set("data_dir_localappdata", ok, detail);
+                    let a = app.renderer().adapter();
+                    let banner = app.banner(BannerKind::Software).is_some();
+                    self.set(
+                        "software_adapter",
+                        software_adapter_ok(&a.name, a.software, banner),
+                        format!("{} (software: {}, Banner: {banner})", a.name, a.software),
+                    );
+                    match crate::diag::set_adjustments(SET) {
+                        Ok(set) => {
+                            app.apply_adjustments(&AdjustmentsInput::from(&set));
+                            self.phase = Phase::Rendern;
+                        }
+                        Err(e) => {
+                            self.set("render_curve_s", false, e);
+                            self.phase = Phase::Fertig;
+                        }
+                    }
+                }
+                Stage::Failed | Stage::He => {
+                    self.set(
+                        "editable",
+                        false,
+                        format!("{stage:?}: {}", banner_texte(app)),
+                    );
+                    self.phase = Phase::Fertig;
+                }
+                _ if self.abgelaufen() => {
+                    self.set(
+                        "editable",
+                        false,
+                        format!("Zeitueberschreitung nach {EDITABLE_S} s ({stage:?})"),
+                    );
+                    self.phase = Phase::Fertig;
+                }
+                _ => {}
+            },
+            Phase::Rendern => {
+                // Der `logic()` davor hat mit `curve-s` gerendert (dirty).
+                match lies_full(app) {
+                    Ok(d) => {
+                        self.set("render_curve_s", true, format!("{}x{}", d.width, d.height));
+                        let (ok, detail) = vergleiche_golden(&self.golden_dir, &d);
+                        self.set("golden_compare", ok, detail);
+                    }
+                    Err(e) => self.set("render_curve_s", false, e),
+                }
+                app.write_all_now();
+                self.speichern_seit = Some(Instant::now());
+                self.phase = Phase::Speichern;
+            }
+            Phase::Speichern => {
+                if let Some((ok, detail)) = self.pruefe_begleitdatei(app) {
+                    self.set("sidecar_roundtrip", ok, detail);
+                    self.phase = Phase::Fertig;
+                }
+            }
+            Phase::Fertig => {}
+        }
+        self.phase == Phase::Fertig
+    }
+
+    fn ms(&self) -> u128 {
+        self.start.elapsed().as_millis()
+    }
+
+    /// Schritt, dem ein Abbruch in der aktuellen Phase gehoert.
+    fn aktueller_schritt(&self) -> &'static str {
+        match self.phase {
+            Phase::Start | Phase::Oeffnen => "open",
+            Phase::Bearbeitbar => "editable",
+            Phase::Rendern => "render_curve_s",
+            Phase::Speichern | Phase::Fertig => "sidecar_roundtrip",
+        }
+    }
+
+    /// `None` = weiter warten. Fertig, sobald der Autosave des Bildes keine
+    /// Arbeit mehr hat: Begleitdatei lesen und mit dem Stand vergleichen.
+    fn pruefe_begleitdatei(&self, app: &LumenApp<WgpuRenderer>) -> Option<(bool, String)> {
+        let seit = self.speichern_seit.unwrap_or(self.start);
+        let eintrag = app.autosave().get(&self.photo);
+        if let Some(e) = eintrag
+            && let crate::autosave::SaveStatus::Failed { file_name } = e.status()
+        {
+            return Some((false, format!("Schreiben scheiterte: {file_name}")));
+        }
+        if !eintrag.is_some_and(|e| !e.has_pending_work()) {
+            if seit.elapsed() > Duration::from_secs(SIDECAR_S) {
+                return Some((false, format!("Zeitueberschreitung nach {SIDECAR_S} s")));
+            }
+            return None;
+        }
+        let data_dir = app_dirs::data_dir();
+        let erwartet = serde_json::to_value(app.state().to_edit_state()).ok();
+        Some(
+            match lumen_sidecar::load(&self.photo, data_dir.as_deref()) {
+                Loaded::Ok { file, at, .. } => {
+                    let gelesen = serde_json::to_value(&file.edit_state).ok();
+                    let gleich = gelesen.is_some() && gelesen == erwartet;
+                    let ort = match at {
+                        Location::Beside => lumen_sidecar::beside_path(&self.photo),
+                        Location::Fallback => PathBuf::from("Ausweichordner"),
+                    };
+                    (
+                        gleich && at == Location::Beside,
+                        format!(
+                            "{} ({})",
+                            ort.display(),
+                            if gleich {
+                                "Stand gleich"
+                            } else {
+                                "Stand verschieden"
+                            }
+                        ),
+                    )
+                }
+                other => (false, format!("gelesen: {other:?}")),
+            },
+        )
+    }
+}
+
+/// Name des DX12-WARP-Adapters (Windows-VM ohne GPU).
+pub const WARP_NAME: &str = "Microsoft Basic Render Driver";
+
+/// Schritt `software_adapter`: auf WARP (Name unabhaengig von
+/// `is_software_adapter` erkannt) muessen Erkennung und Banner beide an
+/// sein, sonst faellt eine kaputte WARP-Erkennung nicht auf. Auf anderen
+/// Adaptern muessen Erkennung und Banner uebereinstimmen.
+pub fn software_adapter_ok(name: &str, software: bool, banner: bool) -> bool {
+    if name.contains(WARP_NAME) || name.contains("WARP") {
+        software && banner
+    } else {
+        software == banner
+    }
+}
+
+fn banner_texte(app: &LumenApp<WgpuRenderer>) -> String {
+    let t: Vec<&str> = app.banners().iter().map(|b| b.text.as_str()).collect();
+    t.join(" | ")
+}
+
+/// Readback von `Full`, blockierend (hoechstens `READBACK_S`).
+fn lies_full(app: &mut LumenApp<WgpuRenderer>) -> Result<ReadbackData, String> {
+    let r = app.renderer_mut();
+    if r.texture(Target::Full).is_none() {
+        return Err("kein Proxy installiert".to_owned());
+    }
+    if !r.request_readback(Target::Full, ReadbackRequest::Whole) {
+        return Err("Readback belegt".to_owned());
+    }
+    let gpu = Arc::clone(r.gpu());
+    let bis = Instant::now() + Duration::from_secs(READBACK_S);
+    loop {
+        let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+        let r = app.renderer_mut();
+        r.poll();
+        if let Some(x) = r.take_readback() {
+            return x.map_err(|e| e.0);
+        }
+        if Instant::now() > bis {
+            return Err(format!("Readback kam nicht nach {READBACK_S} s"));
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Liest ein 8-bit-PNG (RGB oder RGBA) als RGBA.
+pub fn read_png_rgba(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
+    let f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let decoder = png::Decoder::new(std::io::BufReader::new(f));
+    let mut reader = decoder
+        .read_info()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let groesse = reader
+        .output_buffer_size()
+        .ok_or_else(|| format!("{}: zu gross", path.display()))?;
+    let mut buf = vec![0; groesse];
+    let info = reader
+        .next_frame(&mut buf)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if info.bit_depth != png::BitDepth::Eight {
+        return Err(format!(
+            "{}: {:?} statt 8 bit",
+            path.display(),
+            info.bit_depth
+        ));
+    }
+    let data = &buf[..info.buffer_size()];
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => data.to_vec(),
+        png::ColorType::Rgb => data
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[1], p[2], 255])
+            .collect(),
+        other => return Err(format!("{}: Farbtyp {other:?}", path.display())),
+    };
+    Ok((info.width, info.height, rgba))
+}
+
+/// Groesste Abweichung ueber R, G, B (Alpha zaehlt nicht).
+pub fn max_deviation(a: &[u8], b: &[u8]) -> u8 {
+    a.as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<4>().0)
+        .map(|(x, y)| (0..3).map(|c| x[c].abs_diff(y[c])).max().unwrap_or(0))
+        .max()
+        .unwrap_or(0)
+}
+
+fn vergleiche_golden(dir: &Path, d: &ReadbackData) -> (bool, String) {
+    let pfad = dir.join(format!("{SET}.png"));
+    let (w, h, golden) = match read_png_rgba(&pfad) {
+        Ok(x) => x,
+        Err(e) => return (false, e),
+    };
+    if (w, h) != (d.width, d.height) || golden.len() != d.rgba.len() {
+        return (
+            false,
+            format!("Groesse {}x{} statt {w}x{h}", d.width, d.height),
+        );
+    }
+    let max = max_deviation(&d.rgba, &golden);
+    (
+        max <= MAX_DEVIATION,
+        format!(
+            "max {max}/255 (Grenze {MAX_DEVIATION}/255) gegen {}",
+            pfad.display()
+        ),
+    )
+}
+
+/// `data_dir_localappdata`: unter Windows liegt der Datenordner der
+/// Plattform unter `%LOCALAPPDATA%` und heisst `Lumen`; der aktive Ordner
+/// ist `LUMEN_DATA_DIR`, wenn gesetzt, sonst dieser.
+fn pruefe_datenordner() -> (bool, String) {
+    let aktiv = app_dirs::data_dir();
+    let plattform = app_dirs::platform_data_dir();
+    let umgelenkt = std::env::var_os("LUMEN_DATA_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let aktiv_ok = aktiv.is_some() && aktiv == umgelenkt.clone().or(plattform.clone());
+    let text = format!("Plattform {plattform:?}, aktiv {aktiv:?}");
+    if cfg!(windows) {
+        let lad = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        let unter = match (&plattform, &lad) {
+            (Some(p), Some(l)) => {
+                let klein = |x: &Path| x.to_string_lossy().to_lowercase();
+                klein(p).starts_with(&klein(l)) && p.file_name().is_some_and(|n| n == "Lumen")
+            }
+            _ => false,
+        };
+        (unter && aktiv_ok, format!("{text}, LOCALAPPDATA {lad:?}"))
+    } else {
+        (aktiv_ok, format!("{text} (kein Windows)"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selftest_schritte_vollstaendig() {
+        let r = SelftestReport::new("Adapter");
+        let namen: Vec<&str> = r.steps.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(
+            namen,
+            [
+                "window",
+                "open",
+                "editable",
+                "render_curve_s",
+                "golden_compare",
+                "sidecar_roundtrip",
+                "data_dir_localappdata",
+                "software_adapter",
+            ]
+        );
+        assert!(r.steps.iter().all(|s| !s.ok), "anfangs nichts ok");
+    }
+
+    #[test]
+    fn software_adapter_warp_braucht_banner() {
+        let warp = "Microsoft Basic Render Driver";
+        assert!(software_adapter_ok(warp, true, true));
+        // Erkennung kaputt: kein Banner auf WARP darf nicht durchgehen.
+        assert!(!software_adapter_ok(warp, false, false));
+        assert!(!software_adapter_ok(warp, true, false));
+        assert!(!software_adapter_ok(warp, false, true));
+        assert!(!software_adapter_ok("WARP Adapter", false, false));
+        // Andere Adapter: Erkennung und Banner muessen uebereinstimmen.
+        assert!(software_adapter_ok("AMD Radeon 680M", false, false));
+        assert!(software_adapter_ok("llvmpipe (LLVM 21)", true, true));
+        assert!(!software_adapter_ok("AMD Radeon 680M", false, true));
+        assert!(!software_adapter_ok("llvmpipe (LLVM 21)", true, false));
+    }
+
+    #[test]
+    fn selftest_bericht_format() {
+        let mut r = SelftestReport::new("Microsoft Basic Render Driver");
+        for name in STEPS {
+            r.set(name, true, "x");
+        }
+        r.set("golden_compare", false, "max 3/255");
+        r.finish();
+        let j: serde_json::Value = serde_json::from_str(&r.to_json()).unwrap();
+        assert_eq!(j["ok"], false);
+        assert_eq!(j["adapter"], "Microsoft Basic Render Driver");
+        let schritt = j["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == "golden_compare")
+            .unwrap();
+        assert_eq!(schritt["ok"], false);
+        assert_eq!(schritt["detail"], "max 3/255");
+
+        // Alles ok: Bericht ok.
+        r.set("golden_compare", true, "max 1/255");
+        r.finish();
+        assert!(r.ok);
+        // Fenster ohne eframe (Ruling 18) laesst den Bericht ok.
+        r.set("window", false, NICHT_PRUEFBAR);
+        r.finish();
+        assert!(r.ok);
+        let j: serde_json::Value = serde_json::from_str(&r.to_json()).unwrap();
+        assert_eq!(j["ok"], true);
+        assert_eq!(j["steps"][0]["ok"], false);
+        // Ein gescheitertes Fenster dagegen nicht.
+        r.set("window", false, "kein Frame");
+        r.finish();
+        assert!(!r.ok);
+    }
+
+    /// Final-Review 4: nie ein vorhandener Pfad (Ordner oder Symlink), nur
+    /// ein frisch angelegter Ordner (Unix 0700).
+    #[test]
+    fn temp_ordner_nie_vorhandener_pfad() {
+        let basis =
+            std::env::temp_dir().join(format!("lumen-selftest-unittest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&basis);
+        std::fs::create_dir(&basis).unwrap();
+        std::fs::create_dir(basis.join("a")).unwrap();
+        std::fs::write(basis.join("a/fremd"), b"x").unwrap();
+        std::fs::create_dir(basis.join("ziel")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(basis.join("ziel"), basis.join("b")).unwrap();
+        #[cfg(not(unix))]
+        std::fs::create_dir(basis.join("b")).unwrap();
+        let namen = || ["a", "b", "c"].into_iter().map(String::from);
+
+        let p = eigener_temp_ordner(&basis, namen()).unwrap();
+        assert_eq!(p, basis.join("c"));
+        assert!(std::fs::read_dir(&p).unwrap().next().is_none(), "frisch");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&p).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+            assert!(
+                std::fs::symlink_metadata(basis.join("b"))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert!(
+                std::fs::read_dir(basis.join("ziel"))
+                    .unwrap()
+                    .next()
+                    .is_none()
+            );
+        }
+        assert_eq!(std::fs::read_dir(basis.join("a")).unwrap().count(), 1);
+        // Alle Kandidaten belegt: Fehler statt Wiederverwenden.
+        assert!(eigener_temp_ordner(&basis, namen()).is_err());
+        // Zufallsnamen: verschieden, nicht nur die PID.
+        let z: Vec<String> = zufallsnamen().collect();
+        assert_eq!(z.len(), 8);
+        assert!(
+            z.iter()
+                .all(|n| n.len() > format!("lumen-selftest-{}-", std::process::id()).len() + 31)
+        );
+        let mut eindeutig = z.clone();
+        eindeutig.sort();
+        eindeutig.dedup();
+        assert_eq!(eindeutig.len(), 8);
+        let _ = std::fs::remove_dir_all(&basis);
+    }
+}
