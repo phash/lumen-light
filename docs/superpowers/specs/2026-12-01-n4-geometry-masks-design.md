@@ -1456,49 +1456,20 @@ Entscheidet der Builder selbst und trägt es im N4-Ledger ein:
 
 Geht an Manuel: siehe „Offen für Manuel“.
 
-## Offen für Manuel
+## Entscheidungen Manuel zu den offenen Punkten (2026-12-01)
 
-Nur Punkte, deren Antwort ändert, was gebaut wird. Bis zur Antwort plant der
-Builder mit der Empfehlung; Punkt 1 muss vor Task 1 beantwortet sein, weil er
-den Bench-Umbau und das Abbruchkriterium der Leistungsleiter festlegt.
+1. **(b)** `core_p95` bleibt das N3-Set; `FRAME_EDIT` (Linse + 1 Verlauf + 1 Radial) wird ein eigenes, gleich
+   hartes Gate `edit_p95` < 8 ms (testbox und Referenz).
+2. **(b) mit Toleranz:** `heavy_p95` (4+4 Masken, Linse, TCA, voller Proxy) ist ein **hartes** Gate mit
+   +20 % Toleranz: `heavy_p95` < 9,6 ms (8 ms × 1,2). `heavy_drag_p95` bleibt hart < 8 ms. Reichen die
+   Stufen der Leistungsleiter dafür nicht, kommt das Δ-Feld (Stufe 6) in N4. Grenzen nicht weiter lockern.
+3. **(b)** Der KI-Masken-Meilenstein kommt nach N9 (nach der Web-Abschaltung); N4 trägt ihn so in Roadmap
+   und Desktop-Spec-Tabelle ein.
 
-1. **Steht `FRAME_EDIT` (Linse + 1 Verlauf + 1 Radial) im harten Gate, und
-   wie?** Dass `FRAME_EDIT` ins Gate-Set kommt, war bisher nur Entscheidung des
-   Spec-Autors 8, keine Vorgabe von Manuel. Erwartung ≈ 8,0 ms bei ±0,4 ms
-   Streuung, also ohne Gegenmaßnahmen rot; mehrere Stufen der Leiter (Linse
-   nur bei ≠ 0, `LENS_STAGE`, Δ-Feld) helfen `FRAME_EDIT` nicht.
-   - (a) `FRAME_EDIT` geht ins bestehende `core_p95` ein (Gate-Set = N3-Set +
-     `FRAME_EDIT`). Strengste Variante; der N3-Vergleichswert `core_p95` ändert
-     seine Bedeutung.
-   - (b) `core_p95` bleibt das N3-Set (Vergleich mit N3 bleibt gültig),
-     `FRAME_EDIT` wird ein **eigenes, gleich hartes Gate** `edit_p95` < 8 ms
-     (testbox und Referenz). Gleicher Aufwand wie (a), saubere Zahlen.
-   - (c) `core_p95` bleibt das N3-Set, `FRAME_EDIT` wird nur berichtet.
-     Weniger Risiko für N4, aber typische Bearbeitungen (jedes D7100-RAW hat
-     die Linse automatisch an) wären ungeschützt.
-   **Empfehlung: (b).** Es lockert nichts (das N3-Set bleibt im Gate, die
-   Grenze bleibt 8 ms) und trennt die Aussage „N4 macht N3 nicht langsamer“
-   von „Bearbeiten mit Masken bleibt unter 8 ms“.
-2. **Soll auch `heavy_p95` (4+4 Masken, Linse, TCA, voller Proxy) < 8 ms
-   gelten?** Erwartung 9–10,5 ms auf der UHD 630.
-   - (a) nur berichtet, Gate gilt für `heavy_drag_p95` (Ziehen bleibt flüssig);
-   - (b) hartes Gate; dann braucht N4 das Δ-Feld (Stufe 6) sicher, ein eigener
-     Render-Pass mit Neuberechnung bei Masken- oder Geometrieänderung.
-   **Empfehlung: (a)**, mit den Rastermasken neu bewerten (dann kommt das
-   Δ-Feld ohnehin in Frage).
-3. **Name und Lage des KI-Masken-Meilensteins** in der Roadmap
-   (`docs/06-roadmap.md`, Desktop-Spec-Tabelle). Ändert N4 nicht, nur die
-   Doku-Einträge. Optionen: (a) „N5b KI-Masken“ direkt nach N5; (b) eigener
-   Meilenstein nach N9 (Web-Abschaltung). **Empfehlung: (a)**, solange die
-   Naht frisch ist; N4 trägt nur „KI-Masken (Lage offen)“ ein.
-
-Zur Kenntnis (bewusste Abweichungen vom Web, von Manuel jederzeit
-umkehrbar, blockieren nichts): exakter Crop-Rahmen bei Drehung
-(Entscheidung 3), Radial-Griffe auf der exakten Ellipse (4), Profil-Automatik
-ohne Undo-Schritt (5), Griffe/Striche in konstanter Bildschirmgröße und
-Crop-Knopf ohne Bild deaktiviert (27), Pipette löst bei Griff-Zug nicht aus
-(26). Bleibt die letzte Stufe der Leistungsleiter nötig, kommt sie mit
-Messwerten an Manuel.
+Zur Kenntnis (bewusste Abweichungen vom Web, von Manuel jederzeit umkehrbar): exakter Crop-Rahmen bei
+Drehung (Entscheidung 3), Radial-Griffe auf der exakten Ellipse (4), Profil-Automatik ohne Undo-Schritt (5),
+Griffe/Striche in konstanter Bildschirmgröße und Crop-Knopf ohne Bild deaktiviert (27), Pipette löst bei
+Griff-Zug nicht aus (26).
 
 ## Entscheidungen Manuel
 
