@@ -24,6 +24,7 @@ const MIN_OUTPUT_EXTENT: f64 = 0.05;
 /// Zuschnitt in normalisierten Quell-UV. Wire-Form wie Pydantic `CropRect`
 /// (alle vier Felder Pflicht, keine fremden Schluessel).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CropRect {
     pub x0: f64,

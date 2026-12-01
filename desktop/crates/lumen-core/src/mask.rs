@@ -15,6 +15,7 @@ pub const MAX_RADIAL_MASKS: usize = 4;
 pub const MAX_TOTAL_MASKS: usize = MAX_LINEAR_MASKS + MAX_RADIAL_MASKS;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct PointUv {
     pub u: f64,
@@ -23,6 +24,7 @@ pub struct PointUv {
 
 /// Verlaufsmaske; die Kante liegt in der Mitte zwischen `p1` und `p2`.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct LinearMask {
     pub p1: PointUv,
@@ -43,6 +45,7 @@ impl Default for LinearMask {
 
 /// Elliptische Radialmaske.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct RadialMask {
     pub center: PointUv,
@@ -65,6 +68,7 @@ impl Default for RadialMask {
 
 /// Lokale Anpassungen einer Maske. Fehlende Felder sind 0 (Pydantic-Standard).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct LocalAdjustments {
     #[serde(default)]

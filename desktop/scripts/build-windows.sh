@@ -12,7 +12,11 @@
 #
 # share/repo/ spiegelt die Repo-Wurzel (LUMEN_REPO_ROOT in install.bat): Korpus
 # (alle Manifest-Dateien, sonst schlagen die Tests mit LUMEN_REQUIRE_FIXTURES=1
-# fehl), Goldens, lumen-core-Beilagen und die insta-Snapshots von lumen-gpu.
+# fehl), Goldens, lumen-core-Beilagen, die insta-Snapshots von lumen-gpu, das
+# Begleitdatei-Schema und die insta-Snapshots von lumen-sidecar und die App-Quellen (strings_only.rs).
+# N3 (Task 21): zusaetzlich lumen.exe (Selbsttest) samt Schriftlizenz und die
+# Testbinaries von lumen-sidecar und der App; windows-skips.expected listet
+# die SKIP-Zeilen, die unter Windows erwartet sind (Ruling 17).
 set -euo pipefail
 
 TARGET=x86_64-pc-windows-msvc
@@ -43,15 +47,15 @@ if [ "$LUMEN_OPENMP" != 0 ]; then
     export LUMEN_LIBOMP_DIR
 fi
 
-echo "== lumen-bench (release)"
-cargo xwin build --release --target "$TARGET" -p lumen-bench
+echo "== lumen-bench + lumen (release)"
+cargo xwin build --release --target "$TARGET" -p lumen-bench -p lumen
 
-echo "== Testbinaries lumen-raw + lumen-gpu + lumen-core"
+echo "== Testbinaries lumen-raw + lumen-gpu + lumen-core + lumen-sidecar + lumen"
 # Erst in eine Datei, damit ein Build-Fehler das Skript abbricht (set -e).
 JSON="$(mktemp)"
 trap 'rm -f "$JSON"' EXIT
 cargo xwin test --no-run --target "$TARGET" -p lumen-raw -p lumen-gpu -p lumen-core \
-    --message-format=json >"$JSON"
+    -p lumen-sidecar -p lumen --message-format=json >"$JSON"
 mapfile -t TEST_EXES < <(
     python3 -c '
 import json, sys
@@ -61,6 +65,9 @@ for line in sys.stdin:
     except ValueError:
         continue
     if m.get("reason") == "compiler-artifact" and m.get("profile", {}).get("test") and m.get("executable"):
+        # Das Testbinary von main.rs (lumen) hat keine Tests (0 Tests = FAILED).
+        if m["target"]["kind"] == ["bin"]:
+            continue
         crate = m["manifest_path"].replace("\\", "/").split("/")[-2]
         print(crate + "_" + m["target"]["name"] + "\t" + m["executable"])
 ' <"$JSON"
@@ -71,9 +78,13 @@ echo "== share/ zusammenstellen"
 # Nur generierte Inhalte loeschen, .gitignore bleibt.
 rm -rf "$SHARE/bin" "$SHARE/repo" "$SHARE/install-result.txt" "$SHARE/results"
 mkdir -p "$SHARE/bin" "$SHARE/repo/tests-fixtures/raw-samples" "$SHARE/repo/tests-fixtures/test-samples" \
-    "$SHARE/repo/desktop/crates/lumen-core/tests" "$SHARE/repo/desktop/crates/lumen-gpu/tests"
+    "$SHARE/repo/desktop/crates/lumen-core/tests" "$SHARE/repo/desktop/crates/lumen-gpu/tests" \
+    "$SHARE/repo/desktop/app/lumen" "$SHARE/repo/schemas"
 
 cp "target/$TARGET/release/lumen-bench.exe" "$SHARE/bin/"
+cp "target/$TARGET/release/lumen.exe" "$SHARE/bin/"
+# Schriften sind eingebettet; ihre Lizenz (SIL OFL 1.1) liegt neben lumen.exe.
+cp app/lumen/assets/fonts/OFL.txt "$SHARE/bin/OFL-Noto.txt"
 # libomp.dll liegt in bin/ neben lumen-bench.exe und jedem test_*.exe
 # (Windows sucht DLLs zuerst im Ordner des Programms).
 if [ "$LUMEN_OPENMP" != 0 ]; then
@@ -114,6 +125,16 @@ done
 cp -r crates/lumen-core/tests/fixtures "$SHARE/repo/desktop/crates/lumen-core/tests/"
 # insta sucht Snapshots unter INSTA_WORKSPACE_ROOT (= repo\desktop) + file!().
 cp -r crates/lumen-gpu/tests/snapshots "$SHARE/repo/desktop/crates/lumen-gpu/tests/"
+mkdir -p "$SHARE/repo/desktop/crates/lumen-sidecar/tests"
+cp -r crates/lumen-sidecar/tests/snapshots "$SHARE/repo/desktop/crates/lumen-sidecar/tests/"
+# lumen-sidecar tests/schema.rs liest das Schema ueber repo_root().
+cp "$REPO/schemas/lumen-sidecar.schema.json" "$SHARE/repo/schemas/"
+# App tests/strings_only.rs liest die Quellen ueber repo_root().
+cp -r app/lumen/src "$SHARE/repo/desktop/app/lumen/"
+# Erwartete SKIP-Zeilen unter Windows (Ruling 17): jede Zeile genau einmal,
+# install.bat vergleicht die gezaehlten Zeilen damit.
+grep -rhoE 'SKIP [A-Za-z0-9_/]+ \(Windows\)' crates app | sort >"$SHARE/repo/windows-skips.expected"
+[ -s "$SHARE/repo/windows-skips.expected" ] || { echo "keine erwarteten Windows-SKIPs gefunden" >&2; exit 1; }
 
 # Inkrementelle Build-Reste klein halten (testbox-Platte ist geteilt).
 rm -rf "target/$TARGET"/*/incremental

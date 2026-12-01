@@ -1,0 +1,365 @@
+//! Tasten vor egui (Spec „Tastenbelegung“, „Fokus und Pfeiltasten in egui“).
+//!
+//! `LumenApp::raw_input_hook` ruft `preprocess` mit dem Fokus des vorigen
+//! Frames auf, bevor egui die Eingabe sieht. Die Zuordnung Taste -> Befehl
+//! und die Sperrlogik kommen allein aus `lumen_core::editor::keys`
+//! (`editor_key_action`, `escape_step`, Builder-Ruling 15); hier steht nur,
+//! welche Ereignisse egui danach noch bekommt:
+//!
+//! - ←/→ ohne Modifikator, die zu `builtin.nav.*` werden, fallen weg
+//!   (Blaettern gewinnt bei fokussiertem Knopf oder Sektionskopf ueber das
+//!   Fokuswandern von egui).
+//! - Esc: Stufe 1 (Menue/Popup offen) bleibt bei egui, das es schliesst;
+//!   Stufen 2–3 (Dialog, Pipette) werden `builtin.escape` und fallen weg;
+//!   Esc ohne Wirkung faellt ebenfalls weg (egui loescht sonst den Fokus).
+//! - Alle anderen Tasten bleiben in der Eingabe; ihr Befehl wird trotzdem
+//!   ausgeloest (Fokus-Widgets verbrauchen ihre eigenen Tasten selbst, die
+//!   Sperrregeln 4/5 sorgen dafuer, dass sich das nicht ueberschneidet).
+//! - Fensterfokus verloren -> `builtin.view.bypass_off`.
+
+use egui::{Event, Id, Key, Modifiers, RawInput};
+use lumen_core::editor::keys::{
+    EdKey, EscStep, KeyContext, KeyEvent, Mods, cmd, editor_key_action, escape_step,
+};
+
+/// Zustand der App fuer die Tasten, je Frame aus `LumenApp` gebaut.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AppFlags {
+    /// Hilfe, „Über Lumen“ (spaeter Beenden-Dialog) offen.
+    pub modal_open: bool,
+    /// Ein egui-Menue oder -Popup ist offen.
+    pub popup_open: bool,
+    pub picker_active: bool,
+    pub compare: bool,
+    pub has_image: bool,
+    pub editable: bool,
+    pub viewport_focused: bool,
+    pub single_keys_enabled: bool,
+}
+
+/// Ein Befehl aus einem Tastenereignis; `repeat` = gehaltene Taste
+/// (Blaettern oeffnet dann verzoegert).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyCommand {
+    pub command: &'static str,
+    pub repeat: bool,
+}
+
+/// Logische egui-Taste -> Editor-Taste.
+pub fn map_key(k: Key) -> EdKey {
+    match k {
+        Key::Escape => EdKey::Escape,
+        Key::Backslash => EdKey::Backslash,
+        Key::Num0 => EdKey::Num0,
+        Key::Questionmark => EdKey::Questionmark,
+        Key::Plus => EdKey::Plus,
+        Key::Equals => EdKey::Equals,
+        Key::Minus => EdKey::Minus,
+        Key::ArrowLeft => EdKey::ArrowLeft,
+        Key::ArrowRight => EdKey::ArrowRight,
+        Key::ArrowUp => EdKey::ArrowUp,
+        Key::ArrowDown => EdKey::ArrowDown,
+        Key::F1 => EdKey::F1,
+        Key::O => EdKey::O,
+        Key::Z => EdKey::Z,
+        Key::Y => EdKey::Y,
+        Key::R => EdKey::R,
+        Key::P => EdKey::P,
+        Key::E => EdKey::E,
+        _ => EdKey::Other,
+    }
+}
+
+/// egui-Modifikatoren -> Editor-Modifikatoren (Strg = `command` oder `ctrl`;
+/// egui-winit setzt unter Linux und Windows beide).
+pub fn mods_from(m: Modifiers) -> Mods {
+    Mods {
+        ctrl: m.command || m.ctrl,
+        shift: m.shift,
+        alt: m.alt,
+    }
+}
+
+/// Schluessel des Regler-Merkers in den egui-Daten.
+fn slider_focus_key() -> Id {
+    Id::unique("lumen-slider-focus")
+}
+
+/// Merkt, dass `id` ein Regler, Kurvenpunkt oder Split-Balken
+/// (`Role::Slider`) mit Fokus ist. Aufgerufen in `ui()` bei `has_focus`.
+pub fn note_slider_focus(ctx: &egui::Context, id: Id) {
+    ctx.data_mut(|d| d.insert_temp(slider_focus_key(), id));
+}
+
+/// Hat ein Regler-artiges Widget (`note_slider_focus`) den Fokus noch? Im
+/// `raw_input_hook` ist das der Fokus des vorigen Frames.
+pub fn slider_focused(ctx: &egui::Context) -> bool {
+    let Some(f) = ctx.memory(|m| m.focused()) else {
+        return false;
+    };
+    ctx.data(|d| d.get_temp::<Id>(slider_focus_key())) == Some(f)
+}
+
+/// Tasten-Kontext aus egui und App. Texteingabe = ein fokussiertes
+/// `TextEdit` (nicht `egui_wants_keyboard_input`, das bei jedem
+/// fokussierten Knopf wahr ist).
+pub fn context_from(ctx: &egui::Context, app: &AppFlags) -> KeyContext {
+    KeyContext {
+        text_input: ctx.text_edit_focused(),
+        modal_open: app.modal_open,
+        popup_open: app.popup_open || egui::Popup::is_any_open(ctx),
+        slider_focused: slider_focused(ctx),
+        single_keys_enabled: app.single_keys_enabled,
+        has_image: app.has_image,
+        editable: app.editable,
+        viewport_focused: app.viewport_focused,
+    }
+}
+
+/// Wie `preprocess`, mit Wiederholungs-Flag je Befehl.
+pub fn preprocess_keys(
+    raw: &mut RawInput,
+    kc: &KeyContext,
+    picker_active: bool,
+) -> Vec<KeyCommand> {
+    let mut out = Vec::new();
+    raw.events.retain(|e| match e {
+        Event::WindowFocused(false) => {
+            out.push(KeyCommand {
+                command: cmd::VIEW_BYPASS_OFF,
+                repeat: false,
+            });
+            true
+        }
+        Event::Key {
+            key,
+            pressed,
+            repeat,
+            modifiers,
+            ..
+        } => {
+            let ev = KeyEvent {
+                key: map_key(*key),
+                pressed: *pressed,
+                repeat: *repeat,
+                mods: mods_from(*modifiers),
+            };
+            if ev.key == EdKey::Other {
+                return true;
+            }
+            let befehl = |command| KeyCommand {
+                command,
+                repeat: *repeat,
+            };
+            match editor_key_action(&ev, kc) {
+                None => true,
+                Some(cmd::ESCAPE) => match escape_step(kc.popup_open, kc.modal_open, picker_active)
+                {
+                    // egui schliesst das Menue selbst.
+                    EscStep::ClosePopup => true,
+                    EscStep::CloseModal | EscStep::EndPicker => {
+                        out.push(befehl(cmd::ESCAPE));
+                        false
+                    }
+                    // Ohne Wirkung: egui wuerde sonst den Fokus loeschen.
+                    EscStep::Nothing => false,
+                },
+                Some(c @ (cmd::NAV_PREV | cmd::NAV_NEXT)) => {
+                    out.push(befehl(c));
+                    false
+                }
+                Some(c) => {
+                    out.push(befehl(c));
+                    true
+                }
+            }
+        }
+        _ => true,
+    });
+    out
+}
+
+/// Wertet die Tasten der Eingabe aus (vor egui) und liefert die Befehle in
+/// Reihenfolge; entfernt ←/→-Blaettern und Esc-Stufen 2–5 aus `raw.events`.
+pub fn preprocess(raw: &mut RawInput, kc: &KeyContext, picker_active: bool) -> Vec<&'static str> {
+    preprocess_keys(raw, kc, picker_active)
+        .into_iter()
+        .map(|k| k.command)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn taste(key: Key, pressed: bool, repeat: bool, modifiers: Modifiers) -> Event {
+        Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat,
+            modifiers,
+        }
+    }
+
+    fn kontext() -> KeyContext {
+        KeyContext {
+            text_input: false,
+            modal_open: false,
+            popup_open: false,
+            slider_focused: false,
+            single_keys_enabled: true,
+            has_image: true,
+            editable: true,
+            viewport_focused: false,
+        }
+    }
+
+    fn eingabe(events: Vec<Event>) -> RawInput {
+        RawInput {
+            events,
+            ..Default::default()
+        }
+    }
+
+    fn hat_taste(raw: &RawInput, k: Key) -> bool {
+        raw.events
+            .iter()
+            .any(|e| matches!(e, Event::Key { key, .. } if *key == k))
+    }
+
+    fn drei() -> Vec<Event> {
+        vec![
+            taste(Key::ArrowRight, true, false, Modifiers::NONE),
+            taste(Key::Escape, true, false, Modifiers::NONE),
+            taste(Key::Backslash, true, false, Modifiers::NONE),
+        ]
+    }
+
+    #[test]
+    fn vorverarbeitung_rein() {
+        let mut raw = eingabe(drei());
+        let c = preprocess(&mut raw, &kontext(), false);
+        assert_eq!(c, vec![cmd::NAV_NEXT, cmd::VIEW_BYPASS_ON]);
+        assert!(!hat_taste(&raw, Key::ArrowRight), "Blaettern faellt weg");
+        assert!(!hat_taste(&raw, Key::Escape), "Esc ohne Wirkung faellt weg");
+        assert!(hat_taste(&raw, Key::Backslash), "Einzeltaste bleibt");
+
+        // Offenes Menue: Esc bleibt bei egui, sonst nichts.
+        let mut raw = eingabe(drei());
+        let kc = KeyContext {
+            popup_open: true,
+            ..kontext()
+        };
+        assert!(preprocess(&mut raw, &kc, false).is_empty());
+        assert!(hat_taste(&raw, Key::Escape));
+        assert!(hat_taste(&raw, Key::ArrowRight), "Menue-Navigation");
+
+        // Fensterfokus verloren: Bypass los.
+        let mut raw = eingabe(vec![Event::WindowFocused(false)]);
+        assert_eq!(
+            preprocess(&mut raw, &kontext(), false),
+            vec![cmd::VIEW_BYPASS_OFF]
+        );
+        assert_eq!(raw.events, vec![Event::WindowFocused(false)]);
+    }
+
+    #[test]
+    fn esc_stufen() {
+        // Dialog offen: Esc schliesst ihn (Befehl), egui sieht es nicht.
+        let kc = KeyContext {
+            modal_open: true,
+            ..kontext()
+        };
+        let mut raw = eingabe(vec![taste(Key::Escape, true, false, Modifiers::NONE)]);
+        assert_eq!(preprocess(&mut raw, &kc, true), vec![cmd::ESCAPE]);
+        assert!(raw.events.is_empty());
+        // Pipette aktiv.
+        let mut raw = eingabe(vec![taste(Key::Escape, true, false, Modifiers::NONE)]);
+        assert_eq!(preprocess(&mut raw, &kontext(), true), vec![cmd::ESCAPE]);
+        assert!(raw.events.is_empty());
+        // Esc loslassen bleibt.
+        let mut raw = eingabe(vec![taste(Key::Escape, false, false, Modifiers::NONE)]);
+        assert!(preprocess(&mut raw, &kontext(), true).is_empty());
+        assert_eq!(raw.events.len(), 1);
+    }
+
+    #[test]
+    fn regler_fokus_laesst_pfeile_bei_egui() {
+        let kc = KeyContext {
+            slider_focused: true,
+            ..kontext()
+        };
+        let mut raw = eingabe(vec![
+            taste(Key::ArrowLeft, true, false, Modifiers::NONE),
+            taste(Key::Num0, true, false, Modifiers::NONE),
+            taste(Key::Z, true, false, Modifiers::COMMAND),
+        ]);
+        assert_eq!(preprocess(&mut raw, &kc, false), vec![cmd::EDIT_UNDO]);
+        assert_eq!(raw.events.len(), 3, "der Regler verbraucht die Pfeile");
+    }
+
+    #[test]
+    fn wiederholung_und_loslassen() {
+        let mut raw = eingabe(vec![
+            taste(Key::ArrowLeft, true, true, Modifiers::NONE),
+            taste(Key::Backslash, true, true, Modifiers::NONE),
+            taste(
+                Key::Backslash,
+                false,
+                false,
+                Modifiers::CTRL | Modifiers::ALT,
+            ),
+        ]);
+        let k = preprocess_keys(&mut raw, &kontext(), false);
+        assert_eq!(
+            k,
+            vec![
+                KeyCommand {
+                    command: cmd::NAV_PREV,
+                    repeat: true
+                },
+                KeyCommand {
+                    command: cmd::VIEW_BYPASS_OFF,
+                    repeat: false
+                },
+            ],
+            "`\\` mit Wiederholung loest nicht erneut aus"
+        );
+    }
+
+    #[test]
+    fn tasten_logisch() {
+        assert_eq!(map_key(Key::Questionmark), EdKey::Questionmark);
+        assert_eq!(map_key(Key::Backslash), EdKey::Backslash);
+        assert_eq!(map_key(Key::Num0), EdKey::Num0);
+        assert_eq!(map_key(Key::F1), EdKey::F1);
+        assert_eq!(map_key(Key::Space), EdKey::Other);
+        let m = mods_from(Modifiers::COMMAND | Modifiers::SHIFT);
+        assert!(m.ctrl && m.shift && !m.alt);
+        assert!(mods_from(Modifiers::CTRL).ctrl);
+    }
+
+    #[test]
+    fn regler_fokus_aus_dem_vorigen_frame() {
+        let ctx = egui::Context::default();
+        let id = Id::unique("regler");
+        assert!(!slider_focused(&ctx));
+        ctx.memory_mut(|m| m.request_focus(id));
+        note_slider_focus(&ctx, id);
+        assert!(slider_focused(&ctx));
+        ctx.memory_mut(|m| m.request_focus(Id::unique("knopf")));
+        assert!(!slider_focused(&ctx), "Fokus woanders");
+        let kc = context_from(
+            &ctx,
+            &AppFlags {
+                modal_open: true,
+                single_keys_enabled: true,
+                has_image: true,
+                ..Default::default()
+            },
+        );
+        assert!(kc.modal_open && kc.single_keys_enabled && kc.has_image);
+        assert!(!kc.editable && !kc.slider_focused && !kc.text_input);
+    }
+}

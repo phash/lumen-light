@@ -1,0 +1,207 @@
+//! Tofu im CI: jedes Zeichen der UI-Texte muss in den eingebetteten Schriften
+//! stehen, und egui-eigene Widgets brauchen keinen Emoji-Glyphen (Spec
+//! „Schriften, Umlaute, Symbole“).
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+use egui::{Context, FontFamily, FontId, MissingGlyphPolicy, RawInput};
+use lumen::commands::{CommandBus, CommandEnv};
+use lumen::session::{Banner, BannerAction, BannerKind, banner_cmd};
+use lumen::ui::ids;
+use lumen::{fonts, strings, ui};
+use lumen_core::adjustments::ADJUSTMENTS;
+use lumen_core::editor::keys::{RESERVED, shortcut_table};
+
+/// Symbole und Satzzeichen, die N3/N6 brauchen (Sterne, Markierung, Ablehnen,
+/// Schliessen) bzw. die typografischen Zeichen der Texte. ↶ ↷ zeichnet die
+/// Werkzeugleiste als Form (Ruling Task 11), daher nicht hier.
+const ZEICHEN_EXTRA: &str = "★⚑✖✕…–„“‚‘·×";
+
+/// Ein Frame ohne Renderer: die Texturaenderungen werden verworfen (sonst
+/// meldet epaint beim Drop nicht angewandte Deltas).
+fn lauf(ctx: &Context, f: impl FnMut(&mut egui::Ui)) {
+    let mut out = ctx.run_ui(RawInput::default(), f);
+    out.textures_delta.clear();
+}
+
+fn kontext() -> Context {
+    let ctx = Context::default();
+    ctx.set_fonts(fonts::font_definitions());
+    lauf(&ctx, |_| {});
+    ctx
+}
+
+fn familien() -> [FontFamily; 3] {
+    [
+        FontFamily::Proportional,
+        FontFamily::Monospace,
+        FontFamily::Name(fonts::SEMIBOLD.into()),
+    ]
+}
+
+/// Alle Texte, die die App zeigt: `strings`, Test-IDs, Reglerdefinitionen und
+/// die Hilfe-Tabelle aus der Tastenbelegung.
+fn texte() -> Vec<String> {
+    let mut t: Vec<String> = strings::all().iter().map(|s| s.to_string()).collect();
+    t.extend(ids::all_static().iter().map(|s| s.to_string()));
+    for d in ADJUSTMENTS.iter() {
+        t.push(d.label.to_string());
+        t.push(d.tooltip.to_string());
+        t.push(d.group.label().to_string());
+    }
+    for r in shortcut_table() {
+        t.push(r.keys);
+        t.push(r.condition.to_string());
+    }
+    for (chord, grund) in RESERVED {
+        t.push(chord.label_de());
+        t.push(grund.to_string());
+    }
+    t.push(ZEICHEN_EXTRA.to_string());
+    t
+}
+
+#[test]
+fn alle_ui_texte_haben_glyphen() {
+    let ctx = kontext();
+    let texte = texte();
+    assert!(texte.len() > 150, "zu wenige Texte: {}", texte.len());
+    let mut fehlend = Vec::new();
+    for fam in familien() {
+        let font_id = FontId::new(14.0, fam.clone());
+        for s in &texte {
+            if ctx.fonts_mut(|f| f.has_glyphs(&font_id, s)) {
+                continue;
+            }
+            for c in s.chars().filter(|c| !c.is_control()) {
+                if !ctx.fonts_mut(|f| f.has_glyph(&font_id, c)) {
+                    fehlend.push(format!("{fam:?}: {c:?} (U+{:04X}) in {s:?}", c as u32));
+                }
+            }
+        }
+    }
+    assert!(
+        fehlend.is_empty(),
+        "fehlende Glyphen:\n{}",
+        fehlend.join("\n")
+    );
+}
+
+/// Ein Durchlauf mit den egui-Widgets, die die App nutzt, plus Menueleiste,
+/// allen Menueinhalten, dem Leerzustand, der Werkzeugleiste, allen Bannern
+/// (mit Spinner, Knopf und ✕) und der Ablage-Hervorhebung.
+fn widgets_zeichnen(ui: &mut egui::Ui) {
+    egui::CollapsingHeader::new(strings::SECTION_LIGHT)
+        .default_open(true)
+        .show(ui, |ui| ui.label(strings::NOT_EDITABLE));
+    egui::CollapsingHeader::new(strings::SECTION_COLOR)
+        .default_open(false)
+        .show(ui, |ui| ui.label(strings::SECTION_COLOR));
+    let mut achse = 0usize;
+    let namen = [
+        strings::HSL_AXIS_HUE,
+        strings::HSL_AXIS_SATURATION,
+        strings::HSL_AXIS_LUMINANCE,
+    ];
+    egui::ComboBox::from_id_salt("achse")
+        .selected_text(namen[achse])
+        .show_ui(ui, |ui| {
+            for (i, n) in namen.iter().enumerate() {
+                ui.selectable_value(&mut achse, i, *n);
+            }
+        });
+    let mut an = true;
+    ui.checkbox(&mut an, strings::HELP_SINGLE_KEYS);
+    let mut aus = false;
+    ui.checkbox(&mut aus, strings::HELP_SINGLE_KEYS);
+    let bus = CommandBus::builtin();
+    let env = CommandEnv {
+        editor: true,
+        library: false,
+        selection: 1,
+        editable: true,
+    };
+    let verlauf = ui::HistoryAvail {
+        can_undo: true,
+        can_redo: true,
+    };
+    let modell = ui::MenuModel::new(&bus, &env, verlauf);
+    let _ = ui::menu_bar(ui, &modell);
+    for m in ui::Menu::ALL {
+        let _ = ui::menu_items(ui, m, &modell);
+    }
+    let _ = ui::empty_state(ui, true);
+    let _ = ui::empty_state(ui, false);
+    let flaeche = ui.max_rect();
+    for an in [false, true] {
+        let leiste = ui::toolbar::ToolbarModel::new(
+            &bus,
+            &env,
+            verlauf,
+            &ui::viewport::ViewUi::default(),
+            an,
+            an,
+        );
+        let _ = ui::toolbar::show(ui, flaeche, &leiste);
+    }
+    let arten = [
+        BannerKind::Error,
+        BannerKind::Decoding,
+        BannerKind::CameraInfo,
+        BannerKind::He,
+        BannerKind::PendingStages,
+        BannerKind::Sidecar,
+        BannerKind::Restart,
+        BannerKind::Software,
+        BannerKind::DialogMissing,
+    ];
+    let banner: Vec<Banner> = arten
+        .iter()
+        .map(|k| {
+            let mut b = Banner::new(*k, strings::SIDECAR_OTHER_IMAGE, true);
+            b.actions.push(BannerAction {
+                label: strings::SIDECAR_APPLY_ANYWAY,
+                command: banner_cmd::SIDECAR_APPLY_ANYWAY,
+                test_id: ids::SIDECAR_APPLY_ANYWAY,
+            });
+            b
+        })
+        .collect();
+    let position = format!(
+        "{}{}{}",
+        strings::EMPTY_CLI_HINT,
+        strings::POSITION_SEPARATOR,
+        strings::POSITION_UNKNOWN
+    );
+    let _ = ui::banners::show(
+        ui,
+        flaeche,
+        &ui::banners::BannerView {
+            banners: &banner,
+            save_failed: true,
+            position: &position,
+            toolbar: true,
+        },
+    );
+    ui::drop_zone(ui, flaeche);
+}
+
+#[test]
+fn kein_emoji_in_eigenen_widgets() {
+    // Gegenprobe: die Panik-Strategie greift wirklich (sonst waere der Test leer).
+    let probe = kontext();
+    probe.set_missing_glyph_policy(MissingGlyphPolicy::Panic);
+    lauf(&probe, |_| {});
+    let ergebnis = catch_unwind(AssertUnwindSafe(|| {
+        lauf(&probe, |ui| {
+            ui.label("\u{1F600}");
+        });
+    }));
+    assert!(ergebnis.is_err(), "fehlender Glyph muss panisch werden");
+
+    let ctx = kontext();
+    ctx.set_missing_glyph_policy(MissingGlyphPolicy::Panic);
+    for _ in 0..3 {
+        lauf(&ctx, widgets_zeichnen);
+    }
+}

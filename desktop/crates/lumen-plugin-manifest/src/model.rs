@@ -6,6 +6,10 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+// Liegt seit N3 in lumen-plugin-api (Panel-Typen brauchen ihn, ohne die
+// Manifest-Abhaengigkeiten ins Plugin-SDK zu ziehen).
+pub use lumen_plugin_api::LocalizedStr;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Manifest {
@@ -46,13 +50,6 @@ pub enum Tier {
     Shader,
     Wasm,
     Native,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct LocalizedStr {
-    pub en: String,
-    pub de: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]

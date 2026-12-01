@@ -2,19 +2,25 @@
 //!
 //! WGSL-Port des Fragment-Shaders aus `frontend/src/editor/shaders.ts`.
 //! Eingang ist `lumen_core::adjustments::Adjustments` ueber `DevelopParams`;
-//! welche Stufen das WGSL noch nicht kann, sagt `pending_stages`.
+//! welche Stufen das WGSL noch nicht kann, sagt `pending_stages` (seit N3
+//! nur noch die N5-Stufen; die Tonkurve ist Stufe 7c ueber eine LUT-Textur).
 //! `HistogramPass` zaehlt die Ausgabetextur per Compute-Shader,
-//! `GpuTimer` misst die GPU-Zeit des Develop-Passes (`core_p95`).
+//! `GpuTimer` misst die GPU-Zeit des Develop-Passes (`core_p95`),
+//! `ReadbackPass` liest Ausgabe oder ein Texel asynchron zurueck (Auto-Ton/WB,
+//! Pipette). `DevelopParams::bypass` zeigt das Original (Ausgabe = Quelle).
 
+pub mod adapter;
 mod device;
 mod error;
 mod half;
 mod histogram;
 mod params;
 mod pipeline;
+mod readback;
 pub mod shader;
 mod timer;
 
+pub use adapter::{AdapterSummary, is_software_adapter};
 pub use device::{Gpu, SourceTexture, TIMER_FEATURES};
 pub use error::GpuError;
 pub use histogram::{GPU_HISTOGRAM_BINS, GPU_HISTOGRAM_BYTES, GpuHistogram, HistogramPass};
@@ -22,4 +28,5 @@ pub use params::{
     DevelopParams, HSL_CENTERS, HSL_LUT_SIZE, HslLut, PendingStage, Uniforms, pending_stages,
 };
 pub use pipeline::Developer;
+pub use readback::{ReadbackData, ReadbackPass};
 pub use timer::{CORE_WINDOW, CoreWindow, GpuTimer, p95_nearest_rank};

@@ -8,6 +8,7 @@
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use memmap2::Mmap;
@@ -33,6 +34,8 @@ pub struct RawSource {
     backing: Backing,
     /// Zwischengespeicherte Kopie fuer den Decode (nur `Mapped`).
     copy: Mutex<Option<Arc<[u8]>>>,
+    /// Anzahl echter Lesevorgaenge in `read_all()` (Tests: Datei nur einmal gelesen).
+    disk_reads: AtomicUsize,
 }
 
 impl std::fmt::Debug for RawSource {
@@ -68,6 +71,7 @@ impl RawSource {
             name,
             backing,
             copy: Mutex::new(None),
+            disk_reads: AtomicUsize::new(0),
         })
     }
 
@@ -77,6 +81,7 @@ impl RawSource {
             name: name.to_string(),
             backing: Backing::Owned(bytes.into()),
             copy: Mutex::new(None),
+            disk_reads: AtomicUsize::new(0),
         }
     }
 
@@ -104,6 +109,7 @@ impl RawSource {
                 if let Some(copy) = slot.as_ref() {
                     return Ok(Arc::clone(copy));
                 }
+                self.disk_reads.fetch_add(1, Ordering::Relaxed);
                 let mut reader: &File = file;
                 reader.seek(SeekFrom::Start(0))?;
                 let mut buf = Vec::with_capacity(map.len());
@@ -113,6 +119,12 @@ impl RawSource {
                 Ok(copy)
             }
         }
+    }
+
+    /// Nur fuer Tests: wie oft `read_all()` die Datei wirklich gelesen hat.
+    #[doc(hidden)]
+    pub fn __disk_reads(&self) -> usize {
+        self.disk_reads.load(Ordering::Relaxed)
     }
 
     /// Die ersten hoechstens 4096 Bytes.

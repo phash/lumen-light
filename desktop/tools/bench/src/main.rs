@@ -22,8 +22,8 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use gate::{
-    AdapterSummary, BenchResult, GateLimits, GateProfile, GateReport, check_gate,
-    device_timestamps, only_decode_failed,
+    BenchResult, GateLimits, GateProfile, GateReport, check_gate, device_timestamps,
+    only_decode_failed,
 };
 use lumen_gpu::Gpu;
 use lumen_raw::DecoderRegistry;
@@ -132,10 +132,8 @@ fn bench_result(
         core_p95_ms: frame.as_ref().ok().and_then(|f| f.core_p95_ms),
         timestamps: device_timestamps(gpu.device.features()),
         frame_error: frame.as_ref().err().cloned(),
-        adapter: AdapterSummary {
-            name: gpu.adapter_info.name.clone(),
-            device_type: gpu.adapter_info.device_type,
-        },
+        drag_p95_ms: frame.as_ref().ok().and_then(|f| f.drag_p95_ms),
+        adapter: gpu.adapter_summary(),
     }
 }
 
@@ -215,7 +213,7 @@ fn run_gate(args: &Args, profile: GateProfile) -> ExitCode {
         "limits": {
             "preview_ms": l.preview_ms,
             "editable_ms": l.editable_ms,
-            "editable_target_ms": l.editable_target_ms(),
+            "editable_target_ms": l.editable_target_ms,
             "full_ms": l.full_ms,
             "core_p95_ms": l.core_p95_ms,
         },
@@ -236,6 +234,8 @@ fn run_gate(args: &Args, profile: GateProfile) -> ExitCode {
         "editable_ms": result.editable_ms.map(measure::round2),
         "full_ms": result.full_ms.map(measure::round2),
         "core_p95_ms": result.core_p95_ms.map(measure::round2),
+        "drag_p95_ms": result.drag_p95_ms.map(measure::round2),
+        "drag_edge": frame_json.get("drag_edge").cloned().unwrap_or(Value::Null),
         "files": [file.json],
         "frame": frame_json,
         "gate": gate,

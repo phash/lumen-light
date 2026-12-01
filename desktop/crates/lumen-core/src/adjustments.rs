@@ -329,6 +329,27 @@ impl From<ProcessVersion> for u8 {
     }
 }
 
+/// Von Hand statt abgeleitet: serde liest `u8` per `try_from`, das Schema
+/// soll aber nur die erlaubten Zahlen 1 und 2 nennen.
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for ProcessVersion {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "ProcessVersion".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "description": "Prozessversion der Ton-Pipeline (1 = Display-Raum, 2 = szenenbezogen)",
+            "type": "integer",
+            "enum": [1, 2]
+        })
+    }
+}
+
 /// Version fuer neue Bilder und "Alles zuruecksetzen".
 pub const CURRENT_PROCESS_VERSION: ProcessVersion = ProcessVersion::V2;
 /// Version gespeicherter Daten ohne Feld (vor H1).
@@ -430,6 +451,7 @@ impl HslAxisKind {
 /// Eine Achse (Farbton, Saettigung oder Luminanz) mit einem Wert je Kanal.
 /// Fehlende Kanaele sind 0 (wie Pydantic).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct HslAxis {
     #[serde(default)]
@@ -486,6 +508,7 @@ impl HslAxis {
 
 /// 8 Farbtonbereiche x 3 Achsen. `Default` = `defaultHslAdjustments()` (24 Nullen).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct HslAdjustments {
     #[serde(default)]
@@ -549,6 +572,7 @@ pub const TONE_CURVE_MIN_POINTS: usize = 2;
 pub const TONE_CURVE_MAX_POINTS: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ToneCurvePoint {
     pub x: f64,
@@ -557,6 +581,7 @@ pub struct ToneCurvePoint {
 
 /// 2..8 Stuetzpunkte, nach x sortiert (gleiche x erlaubt).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ToneCurve {
     pub points: Vec<ToneCurvePoint>,
@@ -608,6 +633,7 @@ impl Validate for ToneCurve {
 /// `None` wird als `null` geschrieben, nie weggelassen. Bewusst ohne
 /// `Default` (PV `None` oder `V2` waere mehrdeutig): `new_image()` nutzen.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Adjustments {
     #[serde(default)]

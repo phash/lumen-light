@@ -1,10 +1,13 @@
 @echo off
-rem Windows-Check (N0 S4, erweitert in N2 Task 14): Testbinaries von lumen-raw,
-rem lumen-gpu und lumen-core plus lumen-bench auf DX12 (in der VM: WARP).
+rem Windows-Check (N0 S4, erweitert in N2 Task 14 und N3 Task 21): Testbinaries
+rem von lumen-raw, lumen-gpu, lumen-core, lumen-sidecar und der App (kittest)
+rem plus lumen-bench und der Selbsttest von lumen.exe auf DX12 (in der VM: WARP).
 rem Laeuft beim ersten Boot der tb-win-Kopie. Share = \\host.lan\Data (= .win-test\share).
 rem install-result.txt wird erst ganz am Ende geschrieben (tb-win wartet darauf).
 rem FAILED=1 bei: Kopierfehler, keinen Testbinaries, einem Testbinary mit
-rem Exit ungleich 0 oder mit 0 Tests, fehlendem Golden-Ordner, fehlender Bench-JSON.
+rem Exit ungleich 0 oder mit 0 Tests, fehlendem Golden-Ordner, fehlender Bench-JSON,
+rem SKIP-Zeilen "(Windows)" ungleich windows-skips.expected (Ruling 17),
+rem fehlendem selftest.json oder einem Fehler darin (selftest.ps1, Ruling 18).
 setlocal EnableDelayedExpansion
 
 set SHARE=\\host.lan\Data
@@ -111,6 +114,28 @@ if !COUNT! EQU 0 (
     set FAILED=1
 )
 
+rem Ruling 17: Rechte-Tests gibt es unter Windows nicht; ihre SKIP-Zeilen
+rem werden gezaehlt und gelistet, nur eine Abweichung ist ein Fehler.
+echo. >> %LOG%
+echo === SKIP-Zeilen Windows >> %LOG%
+copy /y "%~dp0windows-skips.ps1" %WORK%\windows-skips.ps1 >nul
+powershell -NoProfile -ExecutionPolicy Bypass -File %WORK%\windows-skips.ps1 -Out %WORK%\out -Expected %WORK%\repo\windows-skips.expected >> %LOG% 2>&1
+set RC=!ERRORLEVEL!
+echo EXIT windows-skips !RC! >> %LOG%
+if not "!RC!"=="0" set FAILED=1
+
+rem Selbsttest: Fenster, Laden, Render gegen Golden, Begleitdatei, Datenordner,
+rem Software-Adapter (Fallback auf Nutzersitzung bzw. ohne Fenster: Ruling 18).
+echo. >> %LOG%
+echo === lumen --selftest >> %LOG%
+copy /y "%~dp0selftest.ps1" %WORK%\selftest.ps1 >nul
+powershell -NoProfile -ExecutionPolicy Bypass -File %WORK%\selftest.ps1 -Work %WORK% >> %LOG% 2>&1
+set RC=!ERRORLEVEL!
+echo EXIT selftest !RC! >> %LOG%
+if not "!RC!"=="0" set FAILED=1
+if not exist %WORK%\selftest.json echo FEHLER: selftest.json fehlt >> %LOG%
+if not exist %WORK%\selftest.json set FAILED=1
+
 echo. >> %LOG%
 echo === lumen-bench >> %LOG%
 rem Ohne Klammer-Block: eine ")" in echo/rem wuerde einen Block vorzeitig schliessen.
@@ -146,5 +171,6 @@ echo GESAMT FAILED=!FAILED! >> %LOG%
 
 if exist %WORK%\bench-windows.json copy /y %WORK%\bench-windows.json %SHARE%\bench-windows.json >nul
 if exist %WORK%\bench-windows-gate.json copy /y %WORK%\bench-windows-gate.json %SHARE%\bench-windows-gate.json >nul
+if exist %WORK%\selftest.json copy /y %WORK%\selftest.json %SHARE%\selftest.json >nul
 copy /y %LOG% %SHARE%\install-result.txt >nul
 endlocal
