@@ -581,3 +581,9 @@ Dieses Projekt ist mit PindeX indexiert.
 
 **Fallback:** Liefert ein PindeX-Tool kein Ergebnis oder einen Fehler → `Read`/`Grep` als Fallback.
 <!-- pindex:end -->
+
+### PindeX in Subagents
+Subagents (Explore, general-purpose, Workflows) sehen die PindeX-Regeln oben nicht automatisch.
+Jeder Subagent-Prompt mit Code-Erkundung MUSS enthalten: "Nutze zuerst `mcp__pindex__get_file_summary`,
+`search_symbols`, `find_usages` und `get_context` (per ToolSearch laden). `Read`/`cat`/`sed -n`/`grep`
+auf Quellcode nur, wenn PindeX kein Ergebnis liefert."
