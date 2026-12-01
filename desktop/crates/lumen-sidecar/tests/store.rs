@@ -590,3 +590,44 @@ fn gesperrtes_umbenennen_ist_io_fehler() {
         .unwrap();
     assert_eq!(w2.at, Location::Beside);
 }
+
+/// Final-Review 2: eine Ausweichdatei ohne lesbaren Eigentuemer (neuere
+/// Version mit anderem `image`-Aufbau oder kein JSON) wird nie ueberschrieben
+/// und nie nach `.bak` verschoben; das Schreiben scheitert wie bei einer
+/// fremden Ausweichdatei (Ruling 10).
+#[cfg(unix)]
+#[test]
+fn ausweichdatei_ohne_eigentuemer_bleibt() {
+    if root_skip("ausweichdatei_ohne_eigentuemer_bleibt") {
+        return;
+    }
+    let (_dir, photo, data) = schreibgeschuetzt("store-fb-unbekannt");
+    let c = kanonisch(&photo);
+    let fb = fallback_path(&c, &data);
+    std::fs::create_dir_all(fb.parent().unwrap()).unwrap();
+    let neuer = common::bytes(&serde_json::json!({
+        "lumenSidecar": 2,
+        "image": { "ref": { "absolutePath": c.to_string_lossy() } },
+        "editState": { "kuenftig": true },
+    }));
+    for inhalt in [neuer, b"kein JSON".to_vec()] {
+        std::fs::write(&fb, &inhalt).unwrap();
+        let mut store = SidecarStore::new(Some(data.clone()));
+        let r = store.write(&photo, &datei("2026-11-30T14:03:12.345Z", 0.5, None), None);
+        match r {
+            Err(WriteError::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(std::fs::read(&fb).unwrap(), inhalt, "byte-gleich");
+        let mut bak = fb.clone().into_os_string();
+        bak.push(".bak");
+        assert!(!PathBuf::from(bak).exists(), "nicht gesichert und ersetzt");
+        assert!(!beside_path(&photo).exists());
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn ausweichdatei_ohne_eigentuemer_bleibt() {
+    eprintln!("SKIP ausweichdatei_ohne_eigentuemer_bleibt (Windows)");
+}

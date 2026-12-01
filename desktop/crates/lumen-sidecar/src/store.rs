@@ -7,7 +7,9 @@
 //!   (Plan-Ruling 10); eine gueltige Datei schlaegt eine `Corrupt`; beide
 //!   `Corrupt` -> daneben. Eine Ausweichdatei zaehlt nur, wenn ihr
 //!   `image.path` der kanonische Pfad des Fotos ist; sonst gilt sie als nicht
-//!   vorhanden und wird nie geloescht.
+//!   vorhanden und wird nie geloescht, ueberschrieben oder nach `.bak`
+//!   verschoben (auch ohne lesbaren Pfad, z. B. aus einer neueren Version
+//!   mit anderem `image`-Aufbau: Final-Review 2).
 //! - Schreiben: neben das Foto; scheitert schon das Anlegen oder Schreiben
 //!   der Temp-Datei mit einem Schreibschutz-Fehler, still in den
 //!   Ausweichordner (gemerkt je Ordner fuer die Lebenszeit des Stores). Ein
@@ -249,14 +251,13 @@ impl SidecarStore {
         let target = dir.join(fallback_name(&canonical));
         let canonical_text = path_text(&canonical);
         if let Some(Ok(raw)) = read_file(&target)
-            && owner(&raw.bytes, &canonical_text) == Owner::Foreign
+            && owner(&raw.bytes, &canonical_text) != Owner::Ours
         {
             // Ruling 10: eine Ausweichdatei eines anderen Fotos wird nie
             // ueberschrieben (praktisch nur bei Hash-Kollision oder Kopie).
-            return Err(WriteError::Io(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "Ausweichdatei gehoert zu einem anderen Foto",
-            )));
+            // Final-Review 2: ebenso eine ohne lesbaren Eigentuemer (neuere
+            // Version mit anderem Aufbau, kein JSON); `load` ignoriert sie.
+            return Err(not_ours());
         }
         file.image.path = Some(canonical_text);
         self.try_write(
@@ -300,6 +301,9 @@ impl SidecarStore {
         let mut conflict = None;
         let data_dir = self.data_dir.as_deref();
         let fault = self.rename_fault.take();
+        // Im Ausweichordner muss eine vorhandene Zieldatei diesem Foto
+        // gehoeren (Final-Review 2).
+        let guard = (at == Location::Fallback).then(|| path_text(canonical));
         let res = write_atomic_steps(
             target,
             &bytes,
@@ -309,7 +313,7 @@ impl SidecarStore {
                     conflict = Some(current);
                     return Err(io::Error::other("Konflikt"));
                 }
-                backup_if_corrupt(target)
+                backup_if_corrupt(target, guard.as_deref())
             },
             |from, to| match fault {
                 Some(e) => Err(e),
@@ -372,9 +376,17 @@ fn is_conflict(current: &Loaded, expected: Option<&DiskState>) -> bool {
 /// Ein kaputtes Ziel wird nie ohne Sicherung ersetzt (Spec „defekt: vor dem
 /// ersten Schreiben nach `.bak`“), auch wenn `load` die andere Datei gewaehlt
 /// hat. Hat die App schon gesichert, fehlt das Ziel und es passiert nichts.
-fn backup_if_corrupt(target: &Path) -> io::Result<()> {
+/// `owner`: im Ausweichordner der kanonische Pfad des Fotos; eine Zieldatei,
+/// die ihn nicht als `image.path` traegt, wird weder gesichert noch ersetzt
+/// (auch wenn sie seit der Pruefung in `write` dort aufgetaucht ist).
+fn backup_if_corrupt(target: &Path, owner_text: Option<&str>) -> io::Result<()> {
     match read_file(target) {
         Some(Ok(raw)) => {
+            if let Some(c) = owner_text
+                && owner(&raw.bytes, c) != Owner::Ours
+            {
+                return Err(not_ours_io());
+            }
             if matches!(classify(raw, Location::Beside), Loaded::Corrupt { .. }) {
                 std::fs::rename(target, bak_path(target))?;
             }
@@ -385,6 +397,19 @@ fn backup_if_corrupt(target: &Path) -> io::Result<()> {
         None => Ok(()),
         Some(Err(e)) => Err(e),
     }
+}
+
+/// Fehler fuer eine Ausweichdatei, die nicht (nachweislich) diesem Foto
+/// gehoert.
+fn not_ours() -> WriteError {
+    WriteError::Io(not_ours_io())
+}
+
+fn not_ours_io() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "Ausweichdatei gehoert nicht nachweislich zu diesem Foto",
+    )
 }
 
 fn bak_path(sidecar: &Path) -> PathBuf {
