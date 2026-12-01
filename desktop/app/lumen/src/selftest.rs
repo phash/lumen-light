@@ -443,7 +443,7 @@ impl Ablauf {
                     let banner = app.banner(BannerKind::Software).is_some();
                     self.set(
                         "software_adapter",
-                        a.software == banner,
+                        software_adapter_ok(&a.name, a.software, banner),
                         format!("{} (software: {}, Banner: {banner})", a.name, a.software),
                     );
                     match crate::diag::set_adjustments(SET) {
@@ -557,6 +557,21 @@ impl Ablauf {
                 other => (false, format!("gelesen: {other:?}")),
             },
         )
+    }
+}
+
+/// Name des DX12-WARP-Adapters (Windows-VM ohne GPU).
+pub const WARP_NAME: &str = "Microsoft Basic Render Driver";
+
+/// Schritt `software_adapter`: auf WARP (Name unabhaengig von
+/// `is_software_adapter` erkannt) muessen Erkennung und Banner beide an
+/// sein, sonst faellt eine kaputte WARP-Erkennung nicht auf. Auf anderen
+/// Adaptern muessen Erkennung und Banner uebereinstimmen.
+pub fn software_adapter_ok(name: &str, software: bool, banner: bool) -> bool {
+    if name.contains(WARP_NAME) || name.contains("WARP") {
+        software && banner
+    } else {
+        software == banner
     }
 }
 
@@ -706,6 +721,22 @@ mod tests {
             ]
         );
         assert!(r.steps.iter().all(|s| !s.ok), "anfangs nichts ok");
+    }
+
+    #[test]
+    fn software_adapter_warp_braucht_banner() {
+        let warp = "Microsoft Basic Render Driver";
+        assert!(software_adapter_ok(warp, true, true));
+        // Erkennung kaputt: kein Banner auf WARP darf nicht durchgehen.
+        assert!(!software_adapter_ok(warp, false, false));
+        assert!(!software_adapter_ok(warp, true, false));
+        assert!(!software_adapter_ok(warp, false, true));
+        assert!(!software_adapter_ok("WARP Adapter", false, false));
+        // Andere Adapter: Erkennung und Banner muessen uebereinstimmen.
+        assert!(software_adapter_ok("AMD Radeon 680M", false, false));
+        assert!(software_adapter_ok("llvmpipe (LLVM 21)", true, true));
+        assert!(!software_adapter_ok("AMD Radeon 680M", false, true));
+        assert!(!software_adapter_ok("llvmpipe (LLVM 21)", true, false));
     }
 
     #[test]

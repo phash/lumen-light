@@ -63,8 +63,13 @@ function Test-Bericht([string]$Dir) {
         Write-Output ('    ' + $s.name + ' ok=' + $s.ok + ' ' + $s.detail)
     }
     $w = $j.steps | Where-Object { $_.name -eq 'window' }
+    # Fenster zuerst: ohne Frame ist auch der Adapter leer (Ruling 18).
+    # Die VM hat keine GPU: ein anderer Adapter als WARP ist ein Fehler.
     if ((-not $w.ok) -and ($w.detail -ne 'nicht pruefbar')) {
         $script:Rc = 2
+    } elseif ($j.adapter -ne 'Microsoft Basic Render Driver') {
+        Write-Output ('  FEHLER: Adapter ist nicht Microsoft Basic Render Driver: ' + $j.adapter)
+        $script:Rc = 1
     } elseif ($j.ok) {
         $script:Rc = 0
     } else {
