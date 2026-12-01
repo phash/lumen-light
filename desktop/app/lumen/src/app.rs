@@ -1959,7 +1959,7 @@ impl<R: Renderer> LumenApp<R> {
         match loaded {
             // Geloescht ist kein Konflikt; beim naechsten Schreiben neu.
             Loaded::Missing => {}
-            Loaded::Ok { file, disk, .. } => {
+            Loaded::Ok { file, at, disk } => {
                 if Some(disk) == erwartet {
                     return;
                 }
@@ -1969,10 +1969,16 @@ impl<R: Renderer> LumenApp<R> {
                     e.on_focus_lost(now);
                     return;
                 }
+                // Bearbeitbar heisst: `FileSize` kam vor `Editable` (ein
+                // Kanal). Fehlt sie trotzdem, nichts entscheiden; der Store
+                // erkennt die Aenderung beim naechsten Schreiben.
+                let Some(file_size) = file_size else {
+                    return;
+                };
                 // Final-Review 5: nur ein Stand fuer dieses Bild wird
                 // uebernommen (Groesse, Fingerabdruck sobald bekannt); sonst
                 // Fall „anderes Bild“ mit „Trotzdem anwenden“.
-                let groesse_passt = Some(file.image.size) == file_size;
+                let groesse_passt = file.image.size == file_size;
                 let fp_passt = foto_fp.is_none_or(|fp| fp == file.image.fingerprint);
                 if !(groesse_passt && fp_passt) {
                     e.foreign_other_image(disk);
@@ -1984,8 +1990,14 @@ impl<R: Renderer> LumenApp<R> {
                     e.set_sidecar_fingerprint(file.image.fingerprint);
                 }
                 e.set_expected(Some(disk));
-                self.state
-                    .apply_external_edit(file.edit_state, CoreMillis(now));
+                let edit_state = file.edit_state.clone();
+                // Passt der spaeter eintreffende Hash nicht, bietet
+                // „Trotzdem anwenden“ diesen Stand an (`loaded_sidecar_state`),
+                // nicht den beim Oeffnen gelesenen.
+                if let Some(s) = self.session.as_mut() {
+                    s.sidecar = Some(Loaded::Ok { file, at, disk });
+                }
+                self.state.apply_external_edit(edit_state, CoreMillis(now));
                 let s = self.state.to_edit_state();
                 if let Some(e) = self.autosave.open_entry() {
                     e.set_baseline(&s);

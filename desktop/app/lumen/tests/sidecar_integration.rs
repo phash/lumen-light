@@ -201,6 +201,10 @@ fn hash_500(o: &mut OpenOptions) {
     o.__hash_delay = Duration::from_millis(500);
 }
 
+fn hash_3000(o: &mut OpenOptions) {
+    o.__hash_delay = Duration::from_millis(3_000);
+}
+
 // ----- Tests -----
 
 #[test]
@@ -760,4 +764,40 @@ fn fremd_geaendert_andere_groesse_nicht_uebernommen() {
 fn fremd_geaendert_anderer_fingerabdruck_nicht_uebernommen() {
     let (_d, a, fremd, mut t) = fremd_geaendert("fremd-fp", 0, Some(Fingerprint([7; 32])));
     nicht_still_uebernommen(&a, &fremd, &mut t);
+}
+
+/// Final-Review 2. Runde: fremd geaendert mit passender Groesse, der Hash
+/// des Fotos fehlt noch (Stand wird vorlaeufig uebernommen); passt der Hash
+/// dann nicht, bietet „Trotzdem anwenden“ den fremden Stand an, nicht den
+/// beim Oeffnen gelesenen.
+#[test]
+fn fremd_geaendert_vor_dem_hash_bietet_fremden_stand_an() {
+    let d = ordner("fremd-vor-hash", &["A.jpg"]);
+    let a = d.join("A.jpg");
+    passende_begleitdatei(&a, 0.2);
+    let mut t = app_mit(|deps| deps.open_tweak = Some(hash_3000));
+    t.app().open(a.clone());
+    t.warte_offen(&a);
+    assert_eq!(t.exposure(), 0.2, "Begleitdatei beim Oeffnen");
+    let size = std::fs::metadata(&a).unwrap().len();
+    begleitdatei(&a, size, Fingerprint([7; 32]), stand(-0.8, |_| {}));
+    t.h.event(egui::Event::WindowFocused(false));
+    t.step();
+    t.h.event(egui::Event::WindowFocused(true));
+    t.warte("vorlaeufig uebernommen", |x| {
+        x.state().adjustments.exposure == -0.8
+    });
+    assert!(
+        t.h.state().session().unwrap().fingerprint.is_none(),
+        "Hash zu frueh"
+    );
+    t.warte_fingerabdruck();
+    t.step();
+    assert_eq!(
+        t.banner_text(BannerKind::Sidecar).as_deref(),
+        Some(strings::SIDECAR_OTHER_IMAGE)
+    );
+    assert_eq!(t.exposure(), 0.0, "Standard");
+    t.klick(ids::SIDECAR_APPLY_ANYWAY);
+    assert_eq!(t.exposure(), -0.8, "fremder Stand, nicht der beim Oeffnen");
 }
