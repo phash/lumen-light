@@ -358,6 +358,11 @@ da, wartet der Neuaufbau darauf.
 `lumen-prepare` per `box_downscale` aus dem Proxy direkt nach `Editable` und
 als eigene `SourceTexture` hochgeladen (kein kleineres Ziel auf dem großen
 Proxy: der Sampler hat keine Mipmaps und würde aliasen).
+*Nachtrag N3-Plan (Builder-Ruling 4, Manuel kann überstimmen):* Drag-Kante =
+`drag_proxy_long_edge(e) = e` für `e ≤ 960`, sonst `clamp(round(e·0,5), 960, e)`.
+Eigene `SourceTexture` nur, wenn die Drag-Kante kleiner als die Proxy-Kante ist;
+sind beide gleich, wird nichts zweites hochgeladen und ein Ziehen rendert nach
+`out_full` (gemessen im Drag-Fenster `drag_p95`).
 
 - Aktiv, solange ein **Zeiger-Ziehen** an einem Bearbeitungs-Widget läuft:
   Regler (Licht, Farbe, HSL) und Kurvenpunkt. Nicht bei Tastenschritten,
@@ -373,7 +378,8 @@ Proxy: der Sampler hat keine Mipmaps und würde aliasen).
 
 **Stufe 7c Tonkurve (wie `shaders.ts:364-372`, `webgl.ts:464-506`, `:730-737`):**
 
-- Neue Bindung: nur `@binding(4)` `texture_2d<f32>` 256×1 **`R8Unorm`**,
+- Neue Bindung: nur `@binding(4)` `texture_2d<f32>` 256×1 **`R8Unorm`**
+  (seit Task 9 gepackt als 257×1 `Rg8Unorm`, Nachtrag unten; Stand `develop.wgsl` geprüft in Task 23),
   **kein Sampler** (Nachtrag N3-Plan, Builder-Ruling 23, siehe unten). Inhalt =
   `lumen_core::tone_curve::compute_tone_curve_lut` (u8, wie die WebGL-R8-Textur).
   Bei `tone_curve == None` bleibt die Identitäts-LUT gebunden (Wert i an Stelle i).
@@ -866,10 +872,9 @@ Oben mittig gestapelt, höchstens ein Banner je Art:
   Ordner öffnet dessen erstes Bild. Während des Ziehens (`hovered_files`)
   hebt der Viewport sich hervor. Unter X11 und Windows muss Drag & Drop
   funktionieren. **winit 0.30.13 kann unter Wayland kein Drag & Drop** (nur
-  X11, Windows, macOS). Wie Lumen damit unter Wayland umgeht, entscheidet
-  Manuel (Abschnitt „Offen für Manuel: Drag & Drop unter Wayland“). Bis dahin
-  baut N3 die Empfehlung (a): nativ Wayland, der Leerzustand nennt dort nur
-  Dialog und Kommandozeile.
+  X11, Windows, macOS). Entschieden (Manuel 2026-11-30, Abschnitt „Drag & Drop
+  unter Wayland (entschieden)“): (a) nativ Wayland ohne Drag & Drop, der
+  Leerzustand nennt dort nur Dialog und Kommandozeile.
 - **Kommandozeile:** `lumen [PFAD]`. Datei → öffnen. Ordner → erstes Bild in
   Sortierreihenfolge. Mehrere Pfade → der erste, Warnung auf stderr. Pfad fehlt
   oder ist ungültig → Leerzustand mit Fehlerbanner „Datei nicht gefunden: …“.
@@ -934,8 +939,15 @@ mit Spinner stehen (alle Bedienelemente aus), damit Blättern nicht flackert.
    (ohne Entprellung). Die Warteschlange ist strikt geordnet; der Auftrag
    enthält den kompletten Stand, ein späterer Fehler wird dem Bild zugeordnet
    und im Speicherstatus gemeldet, auch wenn schon ein anderes Bild offen ist.
-3. `StagedOpen::cancel()` und fallen lassen; ausstehende Uploads der alten
-   Generation werden verworfen; Vollbild freigeben.
+3. `StagedOpen::cancel()`, auslaufen lassen bis `Finished`, höchstens ein
+   auslaufender Worker; ausstehende Uploads der alten Generation werden
+   verworfen; Vollbild freigeben.
+   *Nachtrag N3-Plan (Builder-Ruling 2, Manuel kann überstimmen):* ursprünglich
+   „`cancel()` und fallen lassen“. Fallen lassen würde den `Fingerprint`
+   verlieren, auf den ein Schreibauftrag des alten Bildes wartet. Nach
+   `cancel()` liefert `poll()` nur noch `FileSize`/`Fingerprint` und dann
+   `Finished`; der abgebrochene Worker liegt so lange im einzigen
+   Auslauf-Platz (Punkt 4).
 4. Höchstens **ein** aktiver und **ein** auslaufender Decode-Worker
    (`is_finished`). Sind beide belegt, wartet die neue Ladung; es zählt nur
    das zuletzt gewünschte Bild.
@@ -1458,6 +1470,12 @@ eframe-`persistence`.
   Ausdrucks-Auswerter aus `lumen-plugin-manifest` mit den Bezeichnern
   `editor`, `library`, `selection` (in N3: `editor = true`, `library = false`,
   `selection` = Bild offen). Fortschritt nach 300 ms gilt erst mit Jobs (N11).
+  *Nachtrag N3-Plan (Builder-Ruling 14):* `selection` bleibt „Bild offen“, auch
+  bei HE. Eingebaute Bearbeitungsbefehle tragen zusätzlich ein nur für
+  `builtin.*` geltendes Flag `needs_editable`, das der Bus gegen
+  `CommandEnv::editable` prüft (für Plugin-Ausdrücke unsichtbar). Bei HE ist
+  `selection = 1`, `editable = false`: Bearbeiten, Bypass und Vergleich sind aus,
+  Zoom bleibt.
 - **Menüleiste** mit leerem „Plugins“-Menü (siehe Layout). Plugins dürfen
   später nur dort einfügen.
 - **Seitenleiste aus `PanelDesc`:** `lumen-plugin-api` bekommt die Rust-Typen
@@ -1553,7 +1571,7 @@ Entscheidet der Builder selbst und trägt es im N3-Ledger ein:
 - Einzelheiten des Dialogs „Über Lumen“ (Version, Lizenzen, Schriften).
 
 Geht an Manuel (blockiert N3 nicht): Drag & Drop unter Wayland (eigener
-Abschnitt unten); additives WIT-Feld `swatch` für die HSL-Farbpunkte; jede
+Abschnitt unten, inzwischen entschieden: (a)); additives WIT-Feld `swatch` für die HSL-Farbpunkte; jede
 neue Lizenz außerhalb der Liste.
 
 ## Drag & Drop unter Wayland (entschieden)
@@ -1639,8 +1657,9 @@ Rulings zur Spec-Prüfung (2026-11-30):
     `author_id`.
 17. **F8-Warnziel entkoppelt (R7):** `editable_target_ms` explizit je Profil,
     Reference 500 ms, Grenze 1 250 ms.
-18. **Drag & Drop unter Wayland (R8):** offen, Abschnitt „Offen für Manuel“;
-    bis dahin (a).
+18. **Drag & Drop unter Wayland (R8):** entschieden: (a) (Manuel 2026-11-30,
+    Abschnitt „Drag & Drop unter Wayland (entschieden)“); (c) beim nächsten
+    winit-Sprung erneut prüfen.
 
 ## Entscheidungen des Spec-Autors (zum Gegenlesen)
 
