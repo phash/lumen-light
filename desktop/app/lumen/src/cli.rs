@@ -2,7 +2,7 @@
 //! (Spec „Öffnen“, „Kommandozeile“).
 
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::strings;
 
@@ -69,9 +69,48 @@ pub fn warn_extra(args: &Args) -> Option<String> {
 /// (Final-Review 1): `lumen DSC_0001.NEF` aus dem Fotoordner hat sonst den
 /// Elternordner `""`, der sich nicht lesen laesst. Scheitert das (kein
 /// Arbeitsverzeichnis), bleibt der Pfad, wie er ist.
+///
+/// `..` faellt weg (Final-Review 2. Runde), damit `lumen ../x.NEF` denselben
+/// Schluessel (Sitzung, Autosave) hat wie der Dialog-Pfad: lexikalisch,
+/// solange das dieselbe Datei ist; fuehrt `..` hinter einem Symlink
+/// woanders hin, gilt der kanonische Elternordner.
 pub fn absolute(p: PathBuf) -> PathBuf {
-    if p.is_absolute() {
-        return p;
+    let abs = if p.is_absolute() {
+        p
+    } else {
+        match std::path::absolute(Path::new(&p)) {
+            Ok(a) => a,
+            Err(_) => return p,
+        }
+    };
+    if !abs.components().any(|c| c == Component::ParentDir) {
+        return abs;
     }
-    std::path::absolute(Path::new(&p)).unwrap_or(p)
+    let lexisch = lexically_normal(&abs);
+    match (std::fs::canonicalize(&lexisch), std::fs::canonicalize(&abs)) {
+        (Ok(l), Ok(a)) if l == a => lexisch,
+        _ => physical_parent(&abs).unwrap_or(abs),
+    }
+}
+
+/// `.` und `..` rein lexikalisch entfernt.
+fn lexically_normal(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Kanonischer Elternordner plus Dateiname (die Datei selbst bleibt
+/// unaufgeloest, wie im Dialog).
+fn physical_parent(p: &Path) -> Option<PathBuf> {
+    let name = p.file_name()?;
+    Some(std::fs::canonicalize(p.parent()?).ok()?.join(name))
 }

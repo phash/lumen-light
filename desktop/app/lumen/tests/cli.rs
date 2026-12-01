@@ -1,8 +1,11 @@
 //! Kommandozeile (Spec „Öffnen“, „Kommandozeile“).
 
+mod common;
+
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+use common::TempDir;
 use lumen::{cli, strings};
 
 fn args(v: &[&str]) -> Result<cli::Args, String> {
@@ -62,4 +65,35 @@ fn selftest_braucht_pfad() {
     let a = args(&["--selftest", "repo/D7100.NEF"]).unwrap();
     assert_eq!(a.selftest, Some(PathBuf::from("repo/D7100.NEF")));
     assert!(a.paths.is_empty());
+}
+
+/// Final-Review 2. Runde: `..` faellt weg, damit `lumen ../x.NEF` denselben
+/// Pfad (Sitzung, Autosave-Schluessel) hat wie derselbe Ordner im Dialog.
+#[test]
+fn absolut_ohne_elternverweis() {
+    let d = TempDir::new("cli-elternverweis");
+    std::fs::create_dir(d.join("sub")).unwrap();
+    std::fs::write(d.join("a.jpg"), b"x").unwrap();
+    let p = d.join("sub").join("..").join("a.jpg");
+    assert_eq!(cli::absolute(p), d.join("a.jpg"));
+}
+
+/// Fuehrt `..` hinter einem Symlink woanders hin als rein lexikalisch,
+/// gilt der echte Ort (der Kernel loest `link/..` physisch auf).
+#[cfg(unix)]
+#[test]
+fn elternverweis_hinter_symlink_bleibt_richtig() {
+    let d = TempDir::new("cli-elternverweis-symlink");
+    std::fs::create_dir_all(d.join("x").join("y")).unwrap();
+    std::fs::write(d.join("x").join("a.jpg"), b"echt").unwrap();
+    std::fs::write(d.join("a.jpg"), b"falsch").unwrap();
+    std::os::unix::fs::symlink(d.join("x").join("y"), d.join("link")).unwrap();
+    let p = d.join("link").join("..").join("a.jpg");
+    let r = cli::absolute(p);
+    assert!(
+        !r.components().any(|c| c == std::path::Component::ParentDir),
+        "{}",
+        r.display()
+    );
+    assert_eq!(std::fs::read(&r).unwrap(), b"echt");
 }

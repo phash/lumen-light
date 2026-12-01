@@ -581,6 +581,8 @@ fn ids_dekodieren() {
 fn ids_kamera() {
     let mut checked = 0;
     if let Some(path) = lumen_raw::testutil::fixture("Nikon_D7100.NEF") {
+        // Die App entfernt `..` aus dem Fixture-Pfad (`cli::absolute`).
+        let path = lumen::cli::absolute(path);
         let mut t = app();
         t.app().open(path.clone());
         t.warte_offen(&path);
