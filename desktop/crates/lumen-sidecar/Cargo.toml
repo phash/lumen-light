@@ -17,6 +17,10 @@ thiserror.workspace = true
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
 
+# O_NONBLOCK | O_NOFOLLOW beim Lesen der Begleitdatei (Final-Review 3).
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 insta.workspace = true
 

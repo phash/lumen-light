@@ -36,6 +36,12 @@ use crate::locate::{EXT, FALLBACK_SUBDIR, beside_path, fallback_name, fallback_p
 use crate::read::{Parsed, parse};
 use crate::time::parse_rfc3339_millis;
 
+/// Groesste Begleitdatei, die gelesen wird (Final-Review 3). Eine echte
+/// Datei hat wenige KB (Masken, Kurvenpunkte, Rand bei 8 Punkten bzw. 4+4
+/// Masken); 4 MiB lassen viel Luft, ohne dass eine riesige Datei neben dem
+/// Foto den Speicher frisst. Groesser = `Unreadable` (nie ueberschrieben).
+pub const MAX_SIDECAR_BYTES: u64 = 4 * 1024 * 1024;
+
 /// Eigene Temp-Dateien, die aelter sind, gelten als liegen geblieben.
 const TEMP_MAX_AGE: Duration = Duration::from_secs(10 * 60);
 
@@ -423,21 +429,66 @@ struct RawFile {
     disk: DiskState,
 }
 
-/// `None` = Datei fehlt.
+/// `None` = Datei fehlt. Gelesen wird nur eine regulaere Datei (kein
+/// Symlink, FIFO, Geraet: sonst haengt das Oeffnen oder Lesen) bis
+/// `MAX_SIDECAR_BYTES`; alles andere ist ein Fehler, also `Unreadable` und
+/// nie ueberschrieben (Final-Review 3).
 fn read_file(p: &Path) -> Option<io::Result<RawFile>> {
-    let mut f = match std::fs::File::open(p) {
+    match std::fs::symlink_metadata(p) {
+        Ok(m) if !m.file_type().is_file() => return Some(Err(not_regular())),
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        Err(e) => return Some(Err(e)),
+    }
+    let f = match open_no_follow(p) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
         Err(e) => return Some(Err(e)),
     };
     let res = (|| {
-        let mtime = f.metadata()?.modified().ok();
+        // Zwischen Pruefung und Oeffnen ausgetauscht: am offenen Handle
+        // nochmals pruefen.
+        let meta = f.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(not_regular());
+        }
+        let mtime = meta.modified().ok();
         let mut bytes = Vec::new();
-        f.read_to_end(&mut bytes)?;
+        f.take(MAX_SIDECAR_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_SIDECAR_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                format!("Begleitdatei groesser als {MAX_SIDECAR_BYTES} Byte"),
+            ));
+        }
         let disk = DiskState::of(&bytes, mtime);
         Ok(RawFile { bytes, disk })
     })();
     Some(res)
+}
+
+fn not_regular() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "Begleitdatei ist keine regulaere Datei",
+    )
+}
+
+/// Oeffnet zum Lesen, ohne einem Symlink zu folgen und ohne an einem FIFO
+/// auf einen Schreiber zu warten (Unix). Sonst reicht die Pruefung davor
+/// und danach.
+#[cfg(unix)]
+fn open_no_follow(p: &Path) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(p)
+}
+
+#[cfg(not(unix))]
+fn open_no_follow(p: &Path) -> io::Result<std::fs::File> {
+    std::fs::File::open(p)
 }
 
 fn classify(raw: RawFile, at: Location) -> Loaded {
