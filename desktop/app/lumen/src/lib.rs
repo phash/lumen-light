@@ -12,7 +12,8 @@
 //! `ui::panels`, `ui::slider`, `ui::histogram`), Tastenkuerzel vor egui
 //! (`input`, `raw_input_hook`) mit Hilfe- und Ueber-Dialog (`ui::help`,
 //! `ui::about`), Beenden mit Speichern, Neustart nach Grafikfehler und
-//! `LUMEN_DIAG=frames` (`lifecycle`, `diag`, `ui::quit`).
+//! `LUMEN_DIAG=frames` (`lifecycle`, `diag`, `ui::quit`) und `--selftest`
+//! (`selftest`).
 
 pub mod app;
 pub mod autosave;
@@ -32,6 +33,7 @@ pub mod lifecycle;
 pub mod loader;
 pub mod open_ui;
 pub mod render;
+pub mod selftest;
 pub mod session;
 pub mod settings;
 pub mod strings;

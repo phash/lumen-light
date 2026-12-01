@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::thread::JoinHandle;
 
 use lumen_raw::{
     DecoderRegistry, OpenOptions, RawError, RawMeta, Rgb16Image, StageEvent, StagePoll, StagedOpen,
@@ -126,6 +127,9 @@ pub struct Loader<P: Send + 'static> {
     prepare_rx: Receiver<Ergebnis<P>>,
     full: Option<(u64, Arc<Rgb16Image>)>,
     pending_rebuild: Option<(u64, u32)>,
+    /// `lumen-prepare`; `Drop` wartet auf sein Ende (der Preparer haelt die
+    /// GPU, sie darf nicht erst nach dem Ende von `main` fallen).
+    prepare_thread: Option<JoinHandle<()>>,
 }
 
 impl<P: PreparedValue + Send + 'static> Loader<P> {
@@ -175,11 +179,15 @@ impl<P: PreparedValue + Send + 'static> Loader<P> {
                     wecken();
                 }
             });
-        if let Err(e) = gestartet {
-            // Ohne Thread kommt nie ein Upload; das meldet jeder Auftrag als
-            // Fehler (siehe `prepare`).
-            eprintln!("lumen-prepare: {e}");
-        }
+        let prepare_thread = match gestartet {
+            Ok(h) => Some(h),
+            Err(e) => {
+                // Ohne Thread kommt nie ein Upload; das meldet jeder Auftrag
+                // als Fehler (siehe `prepare`).
+                eprintln!("lumen-prepare: {e}");
+                None
+            }
+        };
         Loader {
             registry,
             waker,
@@ -192,6 +200,7 @@ impl<P: PreparedValue + Send + 'static> Loader<P> {
             prepare_rx,
             full: None,
             pending_rebuild: None,
+            prepare_thread,
         }
     }
 
@@ -428,5 +437,61 @@ impl<P: PreparedValue + Send + 'static> Loader<P> {
             });
         }
         out
+    }
+}
+
+impl<P: Send + 'static> Drop for Loader<P> {
+    /// Schliesst den Auftragskanal und wartet, bis `lumen-prepare` endet und
+    /// seinen Preparer (samt GPU) fallen laesst. Sonst zerstoert der Thread
+    /// das Geraet womoeglich, waehrend `exit()` schon die atexit-Handler des
+    /// Treibers laufen laesst (Mesa anv: Heap-Fehler beim Beenden, Task 21).
+    fn drop(&mut self) {
+        let (leer, _) = channel();
+        drop(std::mem::replace(&mut self.prepare_tx, leer));
+        if let Some(h) = self.prepare_thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    use super::*;
+    use crate::render::FakePrepared;
+
+    /// Setzt beim Fallenlassen (nach einer Pause) die Marke.
+    struct Spaet(Arc<AtomicBool>);
+
+    impl Drop for Spaet {
+        fn drop(&mut self) {
+            std::thread::sleep(Duration::from_millis(200));
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn drop_wartet_auf_prepare_thread() {
+        // Der Preparer haelt die GPU; faellt sie erst nach dem Ende von
+        // main auf `lumen-prepare`, laeuft Mesa in seine atexit-Handler.
+        let weg = Arc::new(AtomicBool::new(false));
+        let halter = Spaet(Arc::clone(&weg));
+        let preparer: Preparer<FakePrepared> = Arc::new(move |_job| {
+            let _ = &halter;
+            Err(RenderError("nie".to_owned()))
+        });
+        let loader = Loader::new(
+            preparer,
+            Arc::new(DecoderRegistry::with_builtin()),
+            Arc::new(|| {}),
+            None,
+        );
+        drop(loader);
+        assert!(
+            weg.load(Ordering::SeqCst),
+            "lumen-prepare lief nach dem Drop des Loaders weiter"
+        );
     }
 }

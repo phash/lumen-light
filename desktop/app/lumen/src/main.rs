@@ -1,8 +1,8 @@
-//! `lumen [PFAD]` (Ruling 11: duenner Einstieg, alles in `lib.rs`).
+//! `lumen [PFAD]`, `lumen --selftest PFAD` (Ruling 11: duenner Einstieg, alles in `lib.rs`).
 
 use std::process::ExitCode;
 
-use lumen::{cli, device, lifecycle, strings};
+use lumen::{cli, device, lifecycle, selftest, strings};
 
 fn main() -> ExitCode {
     let args = match cli::parse(std::env::args_os().skip(1)) {
@@ -20,6 +20,15 @@ fn main() -> ExitCode {
     if args.help {
         print!("{}", strings::HELP_TEXT);
         return ExitCode::SUCCESS;
+    }
+    if let Some(p) = args.selftest.clone() {
+        // Selbsttest (Ruling 8/18): `selftest.json` im aktuellen Ordner.
+        let r = selftest::run(p, selftest::headless_from_env());
+        return if r.ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        };
     }
     if let Some(w) = cli::warn_extra(&args) {
         eprintln!("{w}");

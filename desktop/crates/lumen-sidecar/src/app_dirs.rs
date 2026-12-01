@@ -22,6 +22,12 @@ pub fn config_dir() -> Option<PathBuf> {
     resolve("LUMEN_CONFIG_DIR", "XDG_CONFIG_HOME", ".config")
 }
 
+/// Datenordner der Plattform ohne `LUMEN_DATA_DIR` (Selbsttest: unter
+/// Windows `LocalAppData`, auch wenn die Umlenkung gesetzt ist).
+pub fn platform_data_dir() -> Option<PathBuf> {
+    platform_dir("XDG_DATA_HOME", ".local/share")
+}
+
 /// XDG-Regel als reine Funktion: `var` zaehlt nur gesetzt, nicht leer und
 /// absolut; sonst `home/default_rel`; ohne (nicht leeres) `home` `None`.
 /// Ergebnis jeweils plus `lumen`.

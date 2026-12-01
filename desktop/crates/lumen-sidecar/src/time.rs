@@ -129,7 +129,9 @@ mod tests {
 
     #[test]
     fn vor_1970_abgerundet() {
-        let t = UNIX_EPOCH - Duration::from_nanos(1);
+        // 100 ns: kleinster Schritt von SystemTime unter Windows (1 ns
+        // faellt dort auf UNIX_EPOCH zurueck).
+        let t = UNIX_EPOCH - Duration::from_nanos(100);
         assert_eq!(rfc3339_utc_millis(t), "1969-12-31T23:59:59.999Z");
     }
 }
