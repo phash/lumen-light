@@ -445,26 +445,27 @@ fn read_file(p: &Path) -> Option<io::Result<RawFile>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
         Err(e) => return Some(Err(e)),
     };
-    let res = (|| {
-        // Zwischen Pruefung und Oeffnen ausgetauscht: am offenen Handle
-        // nochmals pruefen.
-        let meta = f.metadata()?;
-        if !meta.file_type().is_file() {
-            return Err(not_regular());
-        }
-        let mtime = meta.modified().ok();
-        let mut bytes = Vec::new();
-        f.take(MAX_SIDECAR_BYTES + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MAX_SIDECAR_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::FileTooLarge,
-                format!("Begleitdatei groesser als {MAX_SIDECAR_BYTES} Byte"),
-            ));
-        }
-        let disk = DiskState::of(&bytes, mtime);
-        Ok(RawFile { bytes, disk })
-    })();
-    Some(res)
+    Some(read_open(f))
+}
+
+/// Liest ein offenes Handle. Zwischen Pruefung und Oeffnen ausgetauscht:
+/// am Handle nochmals pruefen.
+fn read_open(f: std::fs::File) -> io::Result<RawFile> {
+    let meta = f.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(not_regular());
+    }
+    let mtime = meta.modified().ok();
+    let mut bytes = Vec::new();
+    f.take(MAX_SIDECAR_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_SIDECAR_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            format!("Begleitdatei groesser als {MAX_SIDECAR_BYTES} Byte"),
+        ));
+    }
+    let disk = DiskState::of(&bytes, mtime);
+    Ok(RawFile { bytes, disk })
 }
 
 fn not_regular() -> io::Error {
@@ -475,8 +476,7 @@ fn not_regular() -> io::Error {
 }
 
 /// Oeffnet zum Lesen, ohne einem Symlink zu folgen und ohne an einem FIFO
-/// auf einen Schreiber zu warten (Unix). Sonst reicht die Pruefung davor
-/// und danach.
+/// auf einen Schreiber zu warten.
 #[cfg(unix)]
 fn open_no_follow(p: &Path) -> io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -486,7 +486,21 @@ fn open_no_follow(p: &Path) -> io::Result<std::fs::File> {
         .open(p)
 }
 
-#[cfg(not(unix))]
+/// Windows: `FILE_FLAG_OPEN_REPARSE_POINT` oeffnet einen nach der Pruefung
+/// untergeschobenen Symlink/Reparse-Punkt selbst statt seines Ziels; das
+/// Handle meldet dann keine regulaere Datei und `read_open` lehnt ab.
+#[cfg(windows)]
+fn open_no_follow(p: &Path) -> io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    /// `FILE_FLAG_OPEN_REPARSE_POINT` (winbase.h).
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(p)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn open_no_follow(p: &Path) -> io::Result<std::fs::File> {
     std::fs::File::open(p)
 }
@@ -571,5 +585,83 @@ fn choose(beside: Loaded, fallback: Loaded) -> Loaded {
         }
         (Loaded::Corrupt { .. }, Loaded::Ok { .. }) => fallback,
         _ => beside,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new(name: &str) -> Self {
+            let p = std::env::temp_dir()
+                .join(format!("lumen-sidecar-unit-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Ein nach der Pruefung untergeschobener Symlink wird nicht verfolgt
+    /// (Unix `O_NOFOLLOW`; Windows `FILE_FLAG_OPEN_REPARSE_POINT`, dort
+    /// meldet das Handle den Link selbst und `read_open` lehnt ab).
+    #[cfg(unix)]
+    #[test]
+    fn oeffnen_folgt_keinem_symlink() {
+        let d = Dir::new("nofollow");
+        std::fs::write(d.0.join("ziel"), b"{}").unwrap();
+        std::os::unix::fs::symlink(d.0.join("ziel"), d.0.join("link")).unwrap();
+        let r = open_no_follow(&d.0.join("link")).and_then(read_open);
+        assert!(r.is_err(), "Symlink verfolgt");
+    }
+
+    /// Ein nach der Pruefung untergeschobenes FIFO: Oeffnen wartet nicht
+    /// auf einen Schreiber, das Handle ist keine regulaere Datei.
+    #[cfg(unix)]
+    #[test]
+    fn oeffnen_wartet_nicht_an_fifo() {
+        use std::os::unix::ffi::OsStrExt;
+        let d = Dir::new("fifo");
+        let p = d.0.join("fifo");
+        let c = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
+        let f = open_no_follow(&p).expect("oeffnet ohne zu warten");
+        let Err(e) = read_open(f) else {
+            panic!("FIFO gelesen");
+        };
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    /// Wettlauf-Schutz vor dem Umbenennen (Ruling 10, R-F2): eine
+    /// Ausweichdatei, die seit der Pruefung in `write` einem anderen Foto
+    /// gehoert oder keinen lesbaren Eigentuemer hat, bleibt unberuehrt.
+    #[test]
+    fn sicherung_vor_dem_umbenennen_nur_fuer_eigene_datei() {
+        let d = Dir::new("bak-guard");
+        let ziel = d.0.join("x.lumen");
+        for inhalt in [
+            br#"{"image":{"path":"/anderes/foto.NEF"}}"#.as_slice(),
+            b"kein json".as_slice(),
+        ] {
+            std::fs::write(&ziel, inhalt).unwrap();
+            let e = backup_if_corrupt(&ziel, Some("/mein/foto.NEF")).expect_err("abgelehnt");
+            assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(std::fs::read(&ziel).unwrap(), inhalt);
+            assert!(!bak_path(&ziel).exists());
+        }
+        // Eigene, aber kaputte Ausweichdatei: gesichert.
+        let eigen = br#"{"image":{"path":"/mein/foto.NEF"}}"#;
+        std::fs::write(&ziel, eigen).unwrap();
+        backup_if_corrupt(&ziel, Some("/mein/foto.NEF")).unwrap();
+        assert!(!ziel.exists());
+        assert_eq!(std::fs::read(bak_path(&ziel)).unwrap(), eigen);
     }
 }
