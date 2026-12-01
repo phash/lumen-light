@@ -149,8 +149,12 @@ pub fn run(path: PathBuf, headless: bool) -> SelftestReport {
     let report: Shared = Arc::new(Mutex::new(SelftestReport::new("")));
     let fertig = Arc::new(AtomicBool::new(false));
     waechter(Arc::clone(&report), Arc::clone(&fertig));
-    let tmp = std::env::temp_dir().join(format!("lumen-selftest-{}", std::process::id()));
-    match Ablauf::new(&path, &tmp, Arc::clone(&report)) {
+    let tmp = eigener_temp_ordner(&std::env::temp_dir(), zufallsnamen());
+    let ablauf = match &tmp {
+        Ok(t) => Ablauf::new(&path, t, Arc::clone(&report)),
+        Err(e) => Err(format!("Temp-Ordner: {e}")),
+    };
+    match ablauf {
         Ok(ablauf) => {
             if headless {
                 lock(&report).set(STEPS[0], false, NICHT_PRUEFBAR);
@@ -165,8 +169,54 @@ pub fn run(path: PathBuf, headless: bool) -> SelftestReport {
     let mut r = lock(&report).clone();
     r.finish();
     ausgeben(&r);
-    let _ = std::fs::remove_dir_all(&tmp);
+    if let Ok(t) = &tmp {
+        let _ = std::fs::remove_dir_all(t);
+    }
     r
+}
+
+/// Legt fuer die Bildkopie einen neuen Ordner unter `basis` an, unter dem
+/// ersten freien der `namen` (Final-Review 4). Nie `create_dir_all`, nie ein
+/// vorhandener Pfad: ein Ordner oder Symlink, den ein anderer Nutzer im
+/// gemeinsamen Temp-Ordner vorher angelegt hat, ist `AlreadyExists` und der
+/// naechste Name kommt dran. Unix: 0700.
+fn eigener_temp_ordner(
+    basis: &Path,
+    namen: impl Iterator<Item = String>,
+) -> std::io::Result<PathBuf> {
+    let mut b = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        b.mode(0o700);
+    }
+    let mut belegt = None;
+    for name in namen {
+        let p = basis.join(name);
+        match b.create(&p) {
+            Ok(()) => return Ok(p),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => belegt = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(belegt.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::AlreadyExists, "kein freier Name")
+    }))
+}
+
+/// Acht Namen `lumen-selftest-<pid>-<32 Hex>`; der Zufall kommt aus
+/// `RandomState` (Schluessel vom Betriebssystem), kein neues Crate.
+fn zufallsnamen() -> impl Iterator<Item = String> {
+    use std::hash::BuildHasher;
+    let pid = std::process::id();
+    (0..8).map(move |i| {
+        let jetzt = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let a = std::collections::hash_map::RandomState::new().hash_one((pid, i, jetzt));
+        let b = std::collections::hash_map::RandomState::new().hash_one((jetzt, i, pid));
+        format!("lumen-selftest-{pid}-{a:016x}{b:016x}")
+    })
 }
 
 fn ausgeben(r: &SelftestReport) {
@@ -376,7 +426,7 @@ impl Ablauf {
             return Err(format!("kein Dateiname: {}", original.display()));
         };
         let golden_dir = golden_root(original).join(stamm);
-        std::fs::create_dir_all(tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        // `tmp` hat `eigener_temp_ordner` frisch angelegt.
         let photo = tmp.join(name);
         std::fs::copy(original, &photo)
             .map_err(|e| format!("{} kopieren: {e}", original.display()))?;
@@ -774,5 +824,60 @@ mod tests {
         r.set("window", false, "kein Frame");
         r.finish();
         assert!(!r.ok);
+    }
+
+    /// Final-Review 4: nie ein vorhandener Pfad (Ordner oder Symlink), nur
+    /// ein frisch angelegter Ordner (Unix 0700).
+    #[test]
+    fn temp_ordner_nie_vorhandener_pfad() {
+        let basis =
+            std::env::temp_dir().join(format!("lumen-selftest-unittest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&basis);
+        std::fs::create_dir(&basis).unwrap();
+        std::fs::create_dir(basis.join("a")).unwrap();
+        std::fs::write(basis.join("a/fremd"), b"x").unwrap();
+        std::fs::create_dir(basis.join("ziel")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(basis.join("ziel"), basis.join("b")).unwrap();
+        #[cfg(not(unix))]
+        std::fs::create_dir(basis.join("b")).unwrap();
+        let namen = || ["a", "b", "c"].into_iter().map(String::from);
+
+        let p = eigener_temp_ordner(&basis, namen()).unwrap();
+        assert_eq!(p, basis.join("c"));
+        assert!(std::fs::read_dir(&p).unwrap().next().is_none(), "frisch");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&p).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+            assert!(
+                std::fs::symlink_metadata(basis.join("b"))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert!(
+                std::fs::read_dir(basis.join("ziel"))
+                    .unwrap()
+                    .next()
+                    .is_none()
+            );
+        }
+        assert_eq!(std::fs::read_dir(basis.join("a")).unwrap().count(), 1);
+        // Alle Kandidaten belegt: Fehler statt Wiederverwenden.
+        assert!(eigener_temp_ordner(&basis, namen()).is_err());
+        // Zufallsnamen: verschieden, nicht nur die PID.
+        let z: Vec<String> = zufallsnamen().collect();
+        assert_eq!(z.len(), 8);
+        assert!(
+            z.iter()
+                .all(|n| n.len() > format!("lumen-selftest-{}-", std::process::id()).len() + 31)
+        );
+        let mut eindeutig = z.clone();
+        eindeutig.sort();
+        eindeutig.dedup();
+        assert_eq!(eindeutig.len(), 8);
+        let _ = std::fs::remove_dir_all(&basis);
     }
 }
