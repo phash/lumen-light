@@ -4,6 +4,8 @@
 //! Knee/Tail, `DISTORTION_GAIN`, `VIGNETTE_GAIN` leben einmal in Rust und werden in das
 //! WGSL eingesetzt. `develop.wgsl` deklariert keine dieser Konstanten selbst;
 //! `wgsl_prelude()` schreibt sie als `const NAME: f32 = <literal>;` davor.
+//! Seit N4 Task 10 teilen Develop und der Masken-Pass (`mask_effect_wgsl`)
+//! den Block `shaders/shared.wgsl` (Bindungen 2, 5, 6, 7 und `vs_main`).
 
 use lumen_core::adjustments::{
     HSL_HUE_GAIN, HSL_LUM_GAIN, HSL_SIGMA, HslChannel, LOCAL_CONTRAST_GAIN,
@@ -16,6 +18,11 @@ use crate::masks::{LINEAR_BASE, MASK_SLOTS, RADIAL_BASE, RASTER_BASE};
 
 /// WGSL-Koerper ohne Prelude.
 const DEVELOP_BODY: &str = include_str!("shaders/develop.wgsl");
+/// Gemeinsame Deklarationen (Bindungen 2, 5, 6, 7, `VsOut`, `vs_main`) von
+/// Develop und Masken-Pass (N4 Task 10).
+const SHARED_DECLS: &str = include_str!("shaders/shared.wgsl");
+/// Fragment-Shader des Masken-Passes (`fs_mask`, N4 Task 10).
+const MASK_EFFECT_BODY: &str = include_str!("shaders/mask_effect.wgsl");
 
 /// Eine Konstante des Prelude: Name und Wert aus lumen-core.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -104,9 +111,23 @@ pub fn wgsl_prelude() -> String {
     s
 }
 
-/// Vollstaendiges WGSL-Modul: Prelude, danach `develop.wgsl` unveraendert.
-pub fn develop_wgsl() -> String {
+/// Prelude, gemeinsame Deklarationen, dann `body`.
+fn modul(body: &str) -> String {
     let mut s = wgsl_prelude();
-    s.push_str(DEVELOP_BODY);
+    s.push_str(SHARED_DECLS);
+    s.push('\n');
+    s.push_str(body);
     s
+}
+
+/// Vollstaendiges Develop-Modul: Prelude, `shared.wgsl`, danach
+/// `develop.wgsl` unveraendert.
+pub fn develop_wgsl() -> String {
+    modul(DEVELOP_BODY)
+}
+
+/// Vollstaendiges Modul des Masken-Passes (`vs_main` + `fs_mask`):
+/// Prelude, `shared.wgsl` (textgleich mit Develop), `mask_effect.wgsl`.
+pub fn mask_effect_wgsl() -> String {
+    modul(MASK_EFFECT_BODY)
 }

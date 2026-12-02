@@ -23,7 +23,8 @@ pub struct GateLimits {
     pub editable_target_ms: f64,
     pub full_ms: f64,
     pub core_p95_ms: f64,
-    /// `FRAME_EDIT` auf dem vollen Proxy (Manuel 1b): hart 8 ms.
+    /// `FRAME_EDIT` auf dem vollen Proxy (Manuel 1b, E2 = A): 8 ms + 10 %
+    /// = 8,8 ms.
     pub edit_p95_ms: f64,
     /// `heavy` auf dem vollen Proxy (Manuel 2b): 8 ms + 20 % = 9,6 ms.
     pub heavy_p95_ms: f64,
@@ -40,8 +41,8 @@ impl GateProfile {
     /// Ruling 12: Reference = Spec-Werte, Testbox = etwa 2x (UHD 630);
     /// `core_p95` ist auf jeder unterstuetzten GPU hart 8 ms. F8 (N3):
     /// Reference „bearbeitbar“ 1250 ms mit Warnziel 500 ms, testbox 2000/1000.
-    /// N4 (Manuel 1b/2b): `edit_p95` 8, `heavy_p95` 9,6, `heavy_drag_p95` 8
-    /// auf beiden Profilen.
+    /// N4 (Manuel 1b/2b, E2 = A): `edit_p95` 8,8, `heavy_p95` 9,6,
+    /// `heavy_drag_p95` 8 auf beiden Profilen.
     pub fn limits(self) -> GateLimits {
         match self {
             GateProfile::Reference => GateLimits {
@@ -50,7 +51,7 @@ impl GateProfile {
                 editable_target_ms: 500.0,
                 full_ms: 1500.0,
                 core_p95_ms: 8.0,
-                edit_p95_ms: 8.0,
+                edit_p95_ms: 8.8,
                 heavy_p95_ms: 9.6,
                 heavy_drag_p95_ms: 8.0,
                 allow_software: false,
@@ -61,7 +62,7 @@ impl GateProfile {
                 editable_target_ms: 1000.0,
                 full_ms: 3000.0,
                 core_p95_ms: 8.0,
-                edit_p95_ms: 8.0,
+                edit_p95_ms: 8.8,
                 heavy_p95_ms: 9.6,
                 heavy_drag_p95_ms: 8.0,
                 allow_software: false,
@@ -117,6 +118,11 @@ pub struct BenchResult {
     pub heavy_p95_ms: Option<f64>,
     /// GPU-Zeit p95 von `heavy` auf dem Drag-Proxy (Gate `heavy_drag_p95`).
     pub heavy_drag_p95_ms: Option<f64>,
+    /// p95 von `FRAME_EDIT` mit Maskenzug auf dem Proxy (Masken-Pass in
+    /// jedem Frame, erster voller Frame nach einem Zug). Nur Diagnose.
+    pub edit_maskpass_p95_ms: Option<f64>,
+    /// Dasselbe fuer `heavy`. Nur Diagnose.
+    pub heavy_maskpass_p95_ms: Option<f64>,
     /// Adapter, auf dem `core_p95` gemessen wurde.
     pub adapter: AdapterSummary,
 }
@@ -267,6 +273,8 @@ mod tests {
             edit_p95_ms: Some(5.0),
             heavy_p95_ms: Some(6.0),
             heavy_drag_p95_ms: Some(4.0),
+            edit_maskpass_p95_ms: None,
+            heavy_maskpass_p95_ms: None,
             adapter: AdapterSummary {
                 name: "AMD Radeon 680M (RADV REMBRANDT)".to_string(),
                 device_type: wgpu::DeviceType::IntegratedGpu,
@@ -463,12 +471,14 @@ mod tests {
         for profil in [GateProfile::Testbox, GateProfile::Reference] {
             let l = profil.limits();
             let mut e = ergebnis(100.0, 400.0, 1200.0, 5.0);
-            e.edit_p95_ms = Some(7.99);
+            // Manuel E2 = A: 8 ms + 10 % = 8,8 ms auf beiden Profilen.
+            e.edit_p95_ms = Some(8.79);
             assert!(check_gate(&e, &l).failures.is_empty());
-            e.edit_p95_ms = Some(8.0);
+            e.edit_p95_ms = Some(8.8);
             let r = check_gate(&e, &l);
             assert_eq!(r.failures.len(), 1, "{:?}", r.failures);
             assert!(r.failures[0].contains("edit_p95"), "{}", r.failures[0]);
+            assert!(r.failures[0].contains("8.8 ms"), "{}", r.failures[0]);
             assert!(!only_decode_failed(&r, &e, &l));
         }
     }
@@ -543,6 +553,12 @@ mod tests {
         assert_eq!(f.len(), 2, "{f:?}");
         assert!(f.iter().all(|z| z.contains("9.6 ms")), "{f:?}");
         assert!(!f.iter().any(|z| z.contains("10 ms")), "{f:?}");
+        // edit_p95 seit E2 = A: 8,8 ms, nicht „9 ms“.
+        let l = GateProfile::Testbox.limits();
+        let mut e = Vec::new();
+        stufe(&mut e, "edit_p95", Some(9.0), l.edit_p95_ms);
+        assert_eq!(e.len(), 1, "{e:?}");
+        assert!(e[0].contains("8.8 ms"), "{e:?}");
     }
 
     #[test]
@@ -595,7 +611,7 @@ mod tests {
                 editable_target_ms: 500.0,
                 full_ms: 1500.0,
                 core_p95_ms: 8.0,
-                edit_p95_ms: 8.0,
+                edit_p95_ms: 8.8,
                 heavy_p95_ms: 9.6,
                 heavy_drag_p95_ms: 8.0,
                 allow_software: false,
@@ -609,7 +625,7 @@ mod tests {
                 editable_target_ms: 1000.0,
                 full_ms: 3000.0,
                 core_p95_ms: 8.0,
-                edit_p95_ms: 8.0,
+                edit_p95_ms: 8.8,
                 heavy_p95_ms: 9.6,
                 heavy_drag_p95_ms: 8.0,
                 allow_software: false,

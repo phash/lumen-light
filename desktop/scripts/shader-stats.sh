@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # STATS (N4-Plan „How tests run“): Befehlszahl, SIMD-Breiten und
-# Spills/Fills des Develop-Fragment-Shaders (`fs_main`) auf Intel (anv).
+# Spills/Fills des Develop-Fragment-Shaders (`fs_main`) auf Intel (anv),
+# Variante `mask-effect`: des Masken-Passes (`fs_mask`, N4 Task 10).
 #
 # Aufruf (auf testbox ueber tb-run, aus desktop/):
 #   scripts/shader-stats.sh <variante> [<variante> ...]
 # Je Variante ein eigener Testprozess (`tests/shader_stats.rs`, ignoriert),
-# der genau eine Develop-Pipeline baut; ohne Shader-Cache, damit Mesa neu
+# der genau eine Pipeline baut; ohne Shader-Cache, damit Mesa neu
 # uebersetzt und mit INTEL_DEBUG=fs die Statistik ausgibt. Varianten laufen
 # nacheinander in der angegebenen Reihenfolge.
 set -euo pipefail

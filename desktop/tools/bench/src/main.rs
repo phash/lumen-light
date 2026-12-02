@@ -137,6 +137,8 @@ fn bench_result(
         edit_p95_ms: frame.as_ref().ok().and_then(|f| f.edit_p95_ms),
         heavy_p95_ms: frame.as_ref().ok().and_then(|f| f.heavy_p95_ms),
         heavy_drag_p95_ms: frame.as_ref().ok().and_then(|f| f.heavy_drag_p95_ms),
+        edit_maskpass_p95_ms: frame.as_ref().ok().and_then(|f| f.edit_maskpass_p95_ms),
+        heavy_maskpass_p95_ms: frame.as_ref().ok().and_then(|f| f.heavy_maskpass_p95_ms),
         adapter: gpu.adapter_summary(),
     }
 }
@@ -245,6 +247,8 @@ fn run_gate(args: &Args, profile: GateProfile) -> ExitCode {
         "edit_p95_ms": result.edit_p95_ms.map(measure::round2),
         "heavy_p95_ms": result.heavy_p95_ms.map(measure::round2),
         "heavy_drag_p95_ms": result.heavy_drag_p95_ms.map(measure::round2),
+        "edit_maskpass_p95_ms": result.edit_maskpass_p95_ms.map(measure::round2),
+        "heavy_maskpass_p95_ms": result.heavy_maskpass_p95_ms.map(measure::round2),
         "drag_edge": frame_json.get("drag_edge").cloned().unwrap_or(Value::Null),
         "files": [file.json],
         "frame": frame_json,

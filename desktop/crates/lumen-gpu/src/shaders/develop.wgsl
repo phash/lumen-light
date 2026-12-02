@@ -12,9 +12,10 @@
 // Format), wie WebGL in den RGBA8-Drawingbuffer.
 //
 // Konstanten aus lumen-core (TM_*, TEMP_GAIN, TINT_GAIN, HSL_*, Masken-
-// Limits, Linsen-Gains) deklariert diese Datei NICHT selbst: die Pipeline
-// nutzt lumen_gpu::shader::develop_wgsl() = generiertes Prelude + diese
-// Datei. Allein ist sie daher kein gueltiges Modul.
+// Limits, Linsen-Gains) deklariert diese Datei NICHT selbst, ebenso wenig
+// Geo/Masks/Raster/Sampler und vs_main: die Pipeline nutzt
+// lumen_gpu::shader::develop_wgsl() = generiertes Prelude + shared.wgsl +
+// diese Datei. Allein ist sie daher kein gueltiges Modul.
 
 struct Params {
   exposure: f32,
@@ -56,39 +57,6 @@ override LENS_STAGE: bool = true;
 
 @group(0) @binding(0) var<uniform> u: Params;
 
-// Geometrie (N4, `Geo` in params.rs): UV-Matrix Ausgabe-UV -> Quell-UV
-// (Spalten, w = 0), Linse (distortion, vignette, tca_r, tca_b) und Flags
-// (x: Verzeichnung rechnen, y: Vignette, z: TCA ueber der Web-Schwelle).
-struct Geo {
-  uv_c0: vec4<f32>,
-  uv_c1: vec4<f32>,
-  uv_c2: vec4<f32>,
-  lens: vec4<f32>,
-  flags: vec4<u32>,
-}
-@group(0) @binding(5) var<uniform> geo: Geo;
-
-// Lokale Masken (N4, `pack_masks` in masks.rs). Koeffizienten rechnet die
-// CPU; linear: x = clamp(dot(uv, geom.xy) + geom.z), radial: q = uv *
-// geom.xy + geom.zw, x = clamp(dot(q, q) * ramp.x + ramp.y). local =
-// (exposure, contrast, saturation, temperature).
-struct MaskSlot {
-  geom: vec4<f32>,
-  ramp: vec4<f32>,
-  local: vec4<f32>,
-}
-// counts: x linear (ab LINEAR_BASE), y radial (ab RADIAL_BASE), z raster
-// (reserviert, N4 immer 0), w reserviert.
-struct Masks {
-  counts: vec4<u32>,
-  slots: array<MaskSlot, MASK_SLOTS>,
-}
-@group(0) @binding(6) var<uniform> masks: Masks;
-
-// Raster-Naht (N4, Bindung 7): spaeter die Rastermasken (KI-Masken nach N9)
-// als Layer, Plaetze ab RASTER_BASE, gelesen bei src_uv. In N4 ein
-// 1x1x1-R8Unorm-Platzhalter (Wert 0), deklariert, aber nicht gelesen.
-@group(0) @binding(7) var mask_raster: texture_2d_array<f32>;
 
 // HSL-Mischer-Tabelle (F10, `HslLut` in params.rs): Eintrag i gilt fuer
 // Farbton i / 512, xyz = (d_hue, d_sat, d_lum) / w_sum, w = 1 wenn w_sum > 1e-4.
@@ -97,33 +65,18 @@ struct HslLut {
 }
 @group(0) @binding(3) var<uniform> hsl_lut: HslLut;
 @group(0) @binding(1) var src_tex: texture_2d<f32>;
-@group(0) @binding(2) var src_sampler: sampler;
 // Tonkurven-LUT (lumen_core::tone_curve::compute_tone_curve_lut) gepackt als
 // 257x1 Rg8Unorm: Texel k = (lut[clamp(k-1)], lut[clamp(k)]), siehe
 // pipeline.rs packed_curve_lut. Stufe 7c liest per textureLoad und
 // interpoliert in f32. Ohne Kurve: Identitaet.
 @group(0) @binding(4) var curve_lut: texture_2d<f32>;
 
-struct VsOut {
-  @builtin(position) pos: vec4<f32>,
-  // v_uv (Quell-UV vor der Verzeichnung), wie im WebGL-Vertex-Shader.
-  @location(0) uv: vec2<f32>,
-}
+// Masken-Wirkung (N4 Task 10, Manuel E2 = A, Bindung 8): je Ausgabepixel
+// Summe(m * local) aller gepackten Masken als Rgba16Float in Zielgroesse,
+// gerendert vom Masken-Pass (mask_effect.wgsl) nur bei geaenderten Masken,
+// Crop/Begradigen oder Zielgroesse. Ohne Maske ein 1x1-Nullplatzhalter.
+@group(0) @binding(8) var mask_effect: texture_2d<f32>;
 
-// Fullscreen-Triangle: (-1,-1), (3,-1), (-1,3). uv01 = Ecke als UV mit
-// Zeile 0 oben (wie das WebGL-Quad), dann v_uv = M * (uv01, 1) mit der
-// UV-Matrix aus geo (affin, also exakt interpoliert).
-@vertex
-fn vs_main(@builtin(vertex_index) i: u32) -> VsOut {
-  let x = f32(i32(i & 1u) * 4 - 1);
-  let y = f32(i32(i >> 1u) * 4 - 1);
-  let uv01 = vec2<f32>((x + 1.0) * 0.5, (1.0 - y) * 0.5);
-  let m = mat3x3<f32>(geo.uv_c0.xyz, geo.uv_c1.xyz, geo.uv_c2.xyz);
-  var out: VsOut;
-  out.pos = vec4<f32>(x, y, 0.0, 1.0);
-  out.uv = (m * vec3<f32>(uv01, 1.0)).xy;
-  return out;
-}
 
 // GLSL-smoothstep nach Spezifikation (t = clamp((x-e0)/(e1-e0))), auch fuer
 // e0 > e1 wie in toneProcessV1. Das WGSL-Builtin verbietet das bei Konstanten.
@@ -315,29 +268,15 @@ fn fs_main(vin: VsOut) -> @location(0) vec4<f32> {
     return src;
   }
 
-  // Lokale Masken: eff = global + Summe(m * local), linear vor radial, in
-  // Listenreihenfolge, ohne Klemmen. Konstante Schleifengrenze; jeder
-  // Durchlauf prueft die Anzahl als uniformen Zweig statt `break` (Leiter
-  // Stufe 2): feste Durchlaufzahl, der Treiber rollt die Schleife aus und
-  // liest die Plaetze mit festem Offset. Gleiche Rechnung, gleiche Reihen-
-  // folge wie im GLSL. Variante MASK_STAGE.
+  // Lokale Masken: eff = global + Summe(m * local). Die Summe rechnet der
+  // Masken-Pass (mask_effect.wgsl) in die Textur an Bindung 8; hier ein
+  // textureLoad je Pixel an derselben Pixelposition. Variante MASK_STAGE.
+  // Uniformer Zweig ueber die Maskenzahl: ohne gepackte Maske ist nur der
+  // 1x1-Platzhalter gebunden (Uber-Variante vor dem Hintergrundbau), ein
+  // Load ausserhalb waere je nach Treiber nicht 0.
   var eff = vec4<f32>(u.exposure, u.contrast, u.saturation, u.temperature);
-  if (MASK_STAGE) {
-    for (var i = 0u; i < MAX_LINEAR_MASKS; i++) {
-      if (i < masks.counts.x) {
-        let s = masks.slots[LINEAR_BASE + i];
-        let x = clamp(dot(v_uv, s.geom.xy) + s.geom.z, 0.0, 1.0);
-        eff += (x * x * (3.0 - 2.0 * x)) * s.local;
-      }
-    }
-    for (var i = 0u; i < MAX_RADIAL_MASKS; i++) {
-      if (i < masks.counts.y) {
-        let s = masks.slots[RADIAL_BASE + i];
-        let q = v_uv * s.geom.xy + s.geom.zw;
-        let x = clamp(dot(q, q) * s.ramp.x + s.ramp.y, 0.0, 1.0);
-        eff += (1.0 - x * x * (3.0 - 2.0 * x)) * s.local;
-      }
-    }
+  if (MASK_STAGE && masks.counts.x + masks.counts.y + masks.counts.z != 0u) {
+    eff += textureLoad(mask_effect, vec2<i32>(vin.pos.xy), 0);
   }
   let eff_exposure = eff.x;
   let eff_contrast = eff.y;

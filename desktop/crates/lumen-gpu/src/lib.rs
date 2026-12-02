@@ -16,6 +16,9 @@
 //! `LENS_STAGE`); `Developer::new` baut nur die Uber-Variante sofort, die
 //! uebrigen der Thread `lumen-pipelines`. Bindung 7 (`mask_raster`) ist die reservierte
 //! Raster-Naht fuer spaetere KI-Masken (Platzhalter, nicht gelesen).
+//! Seit N4 Task 10 (Manuel E2 = A) rechnet ein eigener Masken-Pass die
+//! gemeinsame Wirkung der Masken in eine gecachte `Rgba16Float`-Textur
+//! (`mask_effect`), die Develop an Bindung 8 liest.
 
 pub mod adapter;
 mod device;
@@ -23,6 +26,7 @@ mod error;
 pub mod frame_sets;
 mod half;
 mod histogram;
+mod mask_effect;
 mod masks;
 mod params;
 mod pipeline;
@@ -35,12 +39,15 @@ pub use adapter::{AdapterSummary, is_software_adapter};
 pub use device::{Gpu, SourceTexture, TIMER_FEATURES};
 pub use error::GpuError;
 pub use histogram::{GPU_HISTOGRAM_BINS, GPU_HISTOGRAM_BYTES, GpuHistogram, HistogramPass};
+pub use mask_effect::{MASK_EFFECT_ENTRIES, MASK_EFFECT_FORMAT};
 pub use masks::{LINEAR_BASE, MASK_SLOTS, MaskSlot, Masks, RADIAL_BASE, RASTER_BASE, pack_masks};
 pub use params::{
     DevelopParams, Geo, Geometry, HSL_CENTERS, HSL_LUT_SIZE, HslLut, PendingStage, Uniforms,
     output_size, pending_stages,
 };
-pub use pipeline::{__warte_auf_abbildung, Developer, PipelineGate, READBACK_TIMEOUT};
+pub use pipeline::{
+    __build_mask_effect_pipeline, __warte_auf_abbildung, Developer, PipelineGate, READBACK_TIMEOUT,
+};
 pub use readback::{ReadbackData, ReadbackPass};
 pub use timer::{CORE_WINDOW, CoreWindow, GpuTimer, p95_nearest_rank};
 pub use variant::Variant;

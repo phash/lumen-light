@@ -1,6 +1,6 @@
 //! Render-Pipeline fuer `develop.wgsl`.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -11,9 +11,10 @@ use wgpu::util::DeviceExt;
 
 use crate::device::{Gpu, SourceTexture};
 use crate::error::GpuError;
+use crate::mask_effect::{Lookup, MASK_EFFECT_FORMAT, MaskEffectCache, MaskEffectKey, half_to_f32};
 use crate::masks::{Masks, pack_masks};
 use crate::params::{DevelopParams, Geo, HslLut, Uniforms, output_size};
-use crate::shader::develop_wgsl;
+use crate::shader::{develop_wgsl, mask_effect_wgsl};
 use crate::timer::GpuTimer;
 use crate::variant::Variant;
 
@@ -130,6 +131,178 @@ fn develop_pipeline(
         multiview_mask: None,
         cache: None,
     })
+}
+
+/// Bind-Group-Layout-Eintraege von Develop (Bindungen 0..=8).
+fn develop_eintraege() -> [wgpu::BindGroupLayoutEntry; 9] {
+    let uniform = |binding, visibility, size: usize| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: wgpu::BufferSize::new(size as u64),
+        },
+        count: None,
+    };
+    let textur = |binding, sample_type, view_dimension| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type,
+            view_dimension,
+            multisampled: false,
+        },
+        count: None,
+    };
+    let filterbar = wgpu::TextureSampleType::Float { filterable: true };
+    let fragment = wgpu::ShaderStages::FRAGMENT;
+    [
+        uniform(0, fragment, std::mem::size_of::<Uniforms>()),
+        textur(1, filterbar, wgpu::TextureViewDimension::D2),
+        wgpu::BindGroupLayoutEntry {
+            binding: 2,
+            visibility: fragment,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        },
+        uniform(3, fragment, std::mem::size_of::<HslLut>()),
+        textur(4, filterbar, wgpu::TextureViewDimension::D2),
+        // Geo: der Vertex-Shader liest die UV-Matrix, der Fragment-
+        // Shader Linse und Flags.
+        uniform(
+            5,
+            wgpu::ShaderStages::VERTEX | fragment,
+            std::mem::size_of::<Geo>(),
+        ),
+        // Masken: Develop liest nur `counts` (Platzhalter-Schutz), der
+        // Masken-Pass die Plaetze.
+        uniform(6, fragment, std::mem::size_of::<Masks>()),
+        // Raster-Naht (N4): Platzhalter, nicht gelesen.
+        textur(7, filterbar, wgpu::TextureViewDimension::D2Array),
+        // Masken-Wirkung (Task 10): textureLoad, kein Filter.
+        textur(
+            8,
+            wgpu::TextureSampleType::Float { filterable: false },
+            wgpu::TextureViewDimension::D2,
+        ),
+    ]
+}
+
+/// Eintraege des Masken-Passes: dieselben Bindungen 2, 5, 6, 7 wie Develop
+/// (gemeinsamer Deklarationsblock `shared.wgsl`).
+fn masken_eintraege() -> Vec<wgpu::BindGroupLayoutEntry> {
+    develop_eintraege()
+        .into_iter()
+        .filter(|e| matches!(e.binding, 2 | 5 | 6 | 7))
+        .collect()
+}
+
+/// Layouts des Masken-Passes.
+fn masken_layouts(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::PipelineLayout) {
+    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("mask-effect-bgl"),
+        entries: &masken_eintraege(),
+    });
+    let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("mask-effect-pl"),
+        bind_group_layouts: &[Some(&bgl)],
+        immediate_size: 0,
+    });
+    (bgl, pl)
+}
+
+/// Pipeline `mask-effect` (`mask_effect_wgsl`, Ziel `MASK_EFFECT_FORMAT`,
+/// ohne Blending). Eine je `Developer`, keine Variante.
+fn masken_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout) -> wgpu::RenderPipeline {
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("mask_effect.wgsl"),
+        source: wgpu::ShaderSource::Wgsl(mask_effect_wgsl().into()),
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("mask-effect"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: &module,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &module,
+            entry_point: Some("fs_mask"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: MASK_EFFECT_FORMAT,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+/// Nur fuer `tests/shader_stats.rs` (Variante `mask-effect`): baut genau
+/// die Pipeline des Masken-Passes, keine Develop-Pipeline.
+#[doc(hidden)]
+pub fn __build_mask_effect_pipeline(gpu: &Gpu) -> wgpu::RenderPipeline {
+    let (_, pl) = masken_layouts(&gpu.device);
+    masken_pipeline(&gpu.device, &pl)
+}
+
+/// Masken-Wirkungs-Textur in Zielgroesse (`RENDER_ATTACHMENT` fuer den
+/// Masken-Pass, `TEXTURE_BINDING` fuer Develop, `COPY_SRC` fuer den Test-
+/// Readback).
+fn wirkungs_textur(gpu: &Gpu, size: [u32; 2]) -> (wgpu::Texture, wgpu::TextureView) {
+    let t = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("mask-effect"),
+        size: wgpu::Extent3d {
+            width: size[0],
+            height: size[1],
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: MASK_EFFECT_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let v = t.create_view(&wgpu::TextureViewDescriptor::default());
+    (t, v)
+}
+
+/// Teilt die Zeitstempel eines Frames auf: laeuft der Masken-Pass, misst er
+/// den Anfang und Develop das Ende, sonst Develop beide (Task 10).
+#[allow(clippy::type_complexity)]
+fn zeitstempel_teilen(
+    writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    masken_pass: bool,
+) -> (
+    Option<wgpu::RenderPassTimestampWrites<'_>>,
+    Option<wgpu::RenderPassTimestampWrites<'_>>,
+) {
+    match writes {
+        Some(w) if masken_pass => (
+            Some(wgpu::RenderPassTimestampWrites {
+                query_set: w.query_set,
+                beginning_of_pass_write_index: w.beginning_of_pass_write_index,
+                end_of_pass_write_index: None,
+            }),
+            Some(wgpu::RenderPassTimestampWrites {
+                query_set: w.query_set,
+                beginning_of_pass_write_index: None,
+                end_of_pass_write_index: w.end_of_pass_write_index,
+            }),
+        ),
+        w => (None, w),
+    }
 }
 
 /// Pipeline einer Variante (Override-Konstanten `Variant::overrides` plus
@@ -273,6 +446,12 @@ struct LutState {
 /// nimmt die spezifischste **fertige** Variante (`Variant::for_params`),
 /// sonst Uber. `render_to_rgba8` mit abweichendem Ausgabeformat baut beim
 /// ersten Aufruf nur Uber im Readback-Format dazu.
+///
+/// Masken (N4 Task 10, Manuel E2 = A): die gemeinsame Wirkung der gepackten
+/// Masken rendert der Masken-Pass (`mask-effect`) in eine `Rgba16Float`-
+/// Textur in Zielgroesse, nur wenn Masken, Crop/Begradigen oder Zielgroesse
+/// sich geaendert haben (`MaskEffectCache`, zwei Eintraege); der Develop-Pass
+/// liest sie an Bindung 8.
 pub struct Developer {
     /// Develop-Pipelines im Ausgabeformat, Index `Variant::index()`.
     /// `None` = (noch) nicht gebaut; dann rendert die Uber-Variante.
@@ -318,6 +497,23 @@ pub struct Developer {
     /// Inhalt von `curve_lut`; hochgeladen wird nur bei Aenderung (wie
     /// `webgl.ts:uploadToneCurveLut`). Mutex, damit `render*` `&self` bleibt.
     curve_state: Mutex<LutState>,
+    /// Layout des Masken-Passes (Bindungen 2, 5, 6, 7).
+    mask_pipeline_layout: wgpu::PipelineLayout,
+    /// Pipeline `mask-effect`; `new` baut sie sofort, die Test-
+    /// Konstruktoren beim ersten Fehlschlag (dann baut `shader_stats` nur
+    /// die gefragte Develop-Pipeline).
+    mask_pipeline: OnceLock<wgpu::RenderPipeline>,
+    /// Bindungen des Masken-Passes (feste Puffer, Sampler, Raster-Platzhalter).
+    mask_bind_group: wgpu::BindGroup,
+    /// 1x1-`Rgba16Float`-Nullplatzhalter fuer Bindung 8 ohne Maske.
+    _effect_placeholder: wgpu::Texture,
+    effect_placeholder_view: wgpu::TextureView,
+    /// Masken-Wirkungs-Texturen je Schluessel (LRU, zwei Eintraege).
+    mask_cache: Mutex<MaskEffectCache<(wgpu::Texture, wgpu::TextureView)>>,
+    /// Aufgezeichnete Masken-Paesse seit `new` (`__mask_passes`).
+    mask_passes: AtomicU64,
+    /// Passes im Zeitbereich des letzten `render_timed`.
+    last_pass_labels: Mutex<Vec<&'static str>>,
 }
 
 /// Was `build` an Pipelines anlegt.
@@ -477,87 +673,7 @@ impl Developer {
             label: Some("develop.wgsl"),
             source: wgpu::ShaderSource::Wgsl(quelle.into()),
         });
-        let entries = [
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<Uniforms>() as u64),
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 2,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 3,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<HslLut>() as u64),
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 4,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            // Geo: der Vertex-Shader liest die UV-Matrix, der Fragment-
-            // Shader Linse und Flags.
-            wgpu::BindGroupLayoutEntry {
-                binding: 5,
-                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<Geo>() as u64),
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 6,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<Masks>() as u64),
-                },
-                count: None,
-            },
-            // Raster-Naht (N4): Platzhalter, nicht gelesen.
-            wgpu::BindGroupLayoutEntry {
-                binding: 7,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2Array,
-                    multisampled: false,
-                },
-                count: None,
-            },
-        ];
+        let entries = develop_eintraege();
         let layout_bindings = entries.iter().map(|e| e.binding).collect();
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("develop-bgl"),
@@ -572,6 +688,12 @@ impl Developer {
         let notes: Arc<Mutex<Vec<String>>> = Arc::default();
         let mut builder = None;
         let mut forced = None;
+        let (mask_bgl, mask_pipeline_layout) = masken_layouts(device);
+        let mask_pipeline = OnceLock::new();
+        if matches!(bau, Bau::Alle { .. }) {
+            // Eine Pipeline, billig: sofort wie Uber (Spec „Masken-Pass“).
+            let _ = mask_pipeline.set(masken_pipeline(device, &mask_pipeline_layout));
+        }
         match bau {
             Bau::Alle { gate, fail } => {
                 // Uber sofort: korrekt fuer jede Eingabe.
@@ -708,6 +830,50 @@ impl Developer {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
             ..Default::default()
         });
+        // Masken-Wirkung ohne Maske: 1x1 Rgba16Float mit 0 (8 Byte).
+        let effect_placeholder = device.create_texture_with_data(
+            &gpu.queue,
+            &wgpu::TextureDescriptor {
+                label: Some("mask-effect-platzhalter"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: MASK_EFFECT_FORMAT,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            &[0; 8],
+        );
+        let effect_placeholder_view =
+            effect_placeholder.create_view(&wgpu::TextureViewDescriptor::default());
+        let mask_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("mask-effect-bg"),
+            layout: &mask_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: geo.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: masks.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::TextureView(&raster_view),
+                },
+            ],
+        });
         Developer {
             pipelines: slots,
             builder: Mutex::new(builder),
@@ -734,6 +900,134 @@ impl Developer {
                 last: identity_lut(),
                 uploads: 0,
             }),
+            mask_pipeline_layout,
+            mask_pipeline,
+            mask_bind_group,
+            _effect_placeholder: effect_placeholder,
+            effect_placeholder_view,
+            mask_cache: Mutex::new(MaskEffectCache::default()),
+            mask_passes: AtomicU64::new(0),
+            last_pass_labels: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Verwirft alle Masken-Wirkungs-Texturen; der naechste Render mit
+    /// Masken rendert sie neu. Fuer die App nach der Neuanlage der Ziele
+    /// (OOM); bei Geraeteverlust leert `render*` den Cache selbst.
+    pub fn invalidate_mask_effects(&self) {
+        sperre(&self.mask_cache).clear();
+    }
+
+    /// `check_lost`; bei Verlust auch den Masken-Cache leeren.
+    fn verlust_pruefen(&self, gpu: &Gpu) -> Result<(), GpuError> {
+        gpu.check_lost()
+            .inspect_err(|_| self.invalidate_mask_effects())
+    }
+
+    /// Nur Tests/Bench: aufgezeichnete Masken-Paesse seit `new`.
+    #[doc(hidden)]
+    pub fn __mask_passes(&self) -> u64 {
+        self.mask_passes.load(Ordering::Relaxed)
+    }
+
+    /// Nur Tests: belegte Eintraege des Masken-Caches.
+    #[doc(hidden)]
+    pub fn __mask_effect_entries(&self) -> usize {
+        sperre(&self.mask_cache).len()
+    }
+
+    /// Nur Tests: Passes im Zeitbereich des letzten `render_timed`.
+    #[doc(hidden)]
+    pub fn __last_pass_labels(&self) -> Vec<&'static str> {
+        sperre(&self.last_pass_labels).clone()
+    }
+
+    /// Nur Tests: liest die Masken-Wirkungs-Textur der Groesse `size`
+    /// (juengster Eintrag) als f32 zurueck, Zeilen von oben. `None` ohne
+    /// Eintrag oder bei einem Fehler. Wartet auf die GPU.
+    #[doc(hidden)]
+    pub fn __read_mask_effect(&self, gpu: &Gpu, size: [u32; 2]) -> Option<Vec<[f32; 4]>> {
+        let texture = sperre(&self.mask_cache).newest_of_size(size)?.0.clone();
+        let [w, h] = size;
+        let row = w * 8;
+        let padded =
+            row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("mask-effect-readback"),
+            size: u64::from(padded) * u64::from(h),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("mask-effect-readback"),
+            });
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(h),
+                },
+            },
+            texture.size(),
+        );
+        let submission = gpu.queue.submit([encoder.finish()]);
+        let slice = buffer.slice(..);
+        let (tx, rx) = mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let poll = gpu.device.poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: Some(READBACK_TIMEOUT),
+        });
+        __warte_auf_abbildung(poll, &rx, READBACK_TIMEOUT).ok()?;
+        let mapped = slice.get_mapped_range().ok()?;
+        let mut out = Vec::with_capacity((w * h) as usize);
+        for y in 0..h as usize {
+            let start = y * padded as usize;
+            let zeile = &mapped[start..start + row as usize];
+            for texel in zeile.as_chunks::<8>().0 {
+                out.push(std::array::from_fn(|c| {
+                    half_to_f32(u16::from_le_bytes([texel[2 * c], texel[2 * c + 1]]))
+                }));
+            }
+        }
+        drop(mapped);
+        buffer.unmap();
+        Some(out)
+    }
+
+    /// Sicht der Masken-Wirkung fuer `key` (Bindung 8) und, bei einem
+    /// Fehlschlag, das Ziel des Masken-Passes. Ohne Schluessel der
+    /// Platzhalter. Eine verdraengte Textur gleicher Groesse wird
+    /// wiederverwendet (Maskenzug auf dem Drag-Proxy: keine Neuanlage je Frame).
+    fn masken_wirkung(
+        &self,
+        gpu: &Gpu,
+        key: Option<MaskEffectKey>,
+    ) -> (wgpu::TextureView, Option<wgpu::TextureView>) {
+        let Some(key) = key else {
+            return (self.effect_placeholder_view.clone(), None);
+        };
+        let mut cache = sperre(&self.mask_cache);
+        match cache.lookup(&key) {
+            Lookup::Hit(i) => match cache.value(i) {
+                Some((_, view)) => (view.clone(), None),
+                None => unreachable!("Treffer ohne Eintrag"),
+            },
+            Lookup::Miss(i) => {
+                let (texture, view) = match cache.take(i) {
+                    Some((alt, wert)) if alt.size == key.size => wert,
+                    _ => wirkungs_textur(gpu, key.size),
+                };
+                cache.store(i, key, (texture, view.clone()));
+                (view.clone(), Some(view))
+            }
         }
     }
 
@@ -783,6 +1077,10 @@ impl Developer {
 
     /// Rendert in `target` (Format = `out_format` aus `new`), Groesse `size`.
     ///
+    /// Mit Masken zeichnet der Aufruf vorher im selben Encoder den Masken-
+    /// Pass auf, falls die Masken-Wirkung fuer Masken, UV-Matrix und `size`
+    /// nicht im Cache liegt (Bypass: nie).
+    ///
     /// Wartet nicht auf die GPU. Ein Verlust des Geraets waehrend dieses
     /// Aufrufs faellt erst beim naechsten `render*`/`upload` auf.
     pub fn render(
@@ -793,7 +1091,7 @@ impl Developer {
         target: &wgpu::TextureView,
         size: [u32; 2],
     ) -> Result<(), GpuError> {
-        gpu.check_lost()?;
+        self.verlust_pruefen(gpu)?;
         let mut encoder = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -804,8 +1102,10 @@ impl Developer {
         Ok(())
     }
 
-    /// Wie `render`, misst aber Anfang und Ende des Develop-Passes mit
-    /// Zeitstempeln im naechsten freien Platz von `timer`. Sind alle Plaetze
+    /// Wie `render`, misst aber mit Zeitstempeln im naechsten freien Platz
+    /// von `timer`: vom Anfang des Masken-Passes (falls er in diesem Frame
+    /// laeuft, sonst des Develop-Passes) bis zum Ende des Develop-Passes.
+    /// Sind alle Plaetze
     /// unterwegs, wird ungemessen gerendert; es wird nie gewartet. Das
     /// Ergebnis holt `GpuTimer::poll_results` nach einem `device.poll` ab.
     pub fn render_timed(
@@ -817,7 +1117,7 @@ impl Developer {
         size: [u32; 2],
         timer: &mut GpuTimer,
     ) -> Result<(), GpuError> {
-        gpu.check_lost()?;
+        self.verlust_pruefen(gpu)?;
         let mut encoder = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -825,7 +1125,8 @@ impl Developer {
             });
         let platz = timer.freier_platz();
         let writes = platz.map(|i| timer.timestamp_writes(i));
-        self.encode(gpu, None, &mut encoder, src, p, target, size, writes);
+        let passes = self.encode(gpu, None, &mut encoder, src, p, target, size, writes);
+        *sperre(&self.last_pass_labels) = if platz.is_some() { passes } else { Vec::new() };
         if let Some(i) = platz {
             timer.resolve(i, &mut encoder);
         }
@@ -851,7 +1152,7 @@ impl Developer {
         src: &SourceTexture,
         p: &DevelopParams,
     ) -> Result<Vec<u8>, GpuError> {
-        gpu.check_lost()?;
+        self.verlust_pruefen(gpu)?;
         let [w, h] = output_size(src.width, src.height, p);
         let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("develop-readback-target"),
@@ -989,6 +1290,8 @@ impl Developer {
 
     /// `readback`: Uber-Pipeline im Readback-Format (`render_to_rgba8` bei
     /// abweichendem Ausgabeformat), sonst die Variante nach `pipeline_fuer`.
+    /// Bei einem Fehlschlag im Masken-Cache zuerst der Masken-Pass;
+    /// Rueckgabe: Labels der aufgezeichneten Passes in Reihenfolge.
     #[allow(clippy::too_many_arguments)]
     fn encode(
         &self,
@@ -1000,7 +1303,7 @@ impl Developer {
         target: &wgpu::TextureView,
         size: [u32; 2],
         timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
-    ) {
+    ) -> Vec<&'static str> {
         let uniforms = Uniforms::new(p, size);
         gpu.queue
             .write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&uniforms));
@@ -1021,6 +1324,40 @@ impl Developer {
             bytemuck::bytes_of(&HslLut::new(&uniforms)),
         );
         self.upload_curve_lut(gpu, &p.adjustments);
+        // Bypass liest keine Masken: kein Pass, Cache bleibt.
+        let key = (!p.bypass)
+            .then(|| MaskEffectKey::new(&geo, &masks, size))
+            .flatten();
+        let (wirkung, masken_ziel) = self.masken_wirkung(gpu, key);
+        let (ts_maske, ts_develop) = zeitstempel_teilen(timestamp_writes, masken_ziel.is_some());
+        let mut labels = Vec::with_capacity(2);
+        if let Some(ziel) = masken_ziel {
+            let mp = self
+                .mask_pipeline
+                .get_or_init(|| masken_pipeline(&gpu.device, &self.mask_pipeline_layout));
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("mask-effect"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &ziel,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: ts_maske,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(mp);
+            pass.set_bind_group(0, &self.mask_bind_group, &[]);
+            pass.draw(0..3, 0..1);
+            drop(pass);
+            self.mask_passes.fetch_add(1, Ordering::Relaxed);
+            labels.push("mask-effect");
+        }
         let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("develop-bg"),
             layout: &self.layout,
@@ -1057,6 +1394,10 @@ impl Developer {
                     binding: 7,
                     resource: wgpu::BindingResource::TextureView(&self.raster_view),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wgpu::BindingResource::TextureView(&wirkung),
+                },
             ],
         });
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1071,13 +1412,16 @@ impl Developer {
                 },
             })],
             depth_stencil_attachment: None,
-            timestamp_writes,
+            timestamp_writes: ts_develop,
             occlusion_query_set: None,
             multiview_mask: None,
         });
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &bind_group, &[]);
         pass.draw(0..3, 0..1);
+        drop(pass);
+        labels.push("develop");
+        labels
     }
 }
 

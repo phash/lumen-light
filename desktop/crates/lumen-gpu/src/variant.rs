@@ -6,8 +6,10 @@
 //! `UBER` (alles an) ist fuer jede Eingabe korrekt; die spezifischeren
 //! Varianten lassen Code weg, den die Parameter nicht brauchen, und liefern
 //! dann dieselben Bytes (Test `varianten_gleich_uber`). Die Menge ist
-//! indizierbar (`COUNT`, `ALL`, `index`), damit spaetere Stufen (Delta-Feld)
-//! nur Felder hinzufuegen.
+//! indizierbar (`COUNT`, `ALL`, `index`), damit spaetere Stufen nur Felder
+//! hinzufuegen. Seit N4 Task 10 (Manuel E2 = A) heisst `masks` „liest die
+//! Masken-Wirkungs-Textur an Bindung 8“; die Masken-Schleifen stehen nur
+//! noch im Masken-Pass (`mask_effect`, keine Variante).
 //!
 //! TCA schaltet die Verzeichnungsrechnung ein (`Geo.flags.x`), also waehlt
 //! `for_params` TCA nie ohne Linse; die beiden Varianten mit TCA ohne Linse
@@ -20,7 +22,7 @@ use crate::params::Geo;
 /// Eine Kombination der schaltbaren Shader-Stufen.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub struct Variant {
-    /// Masken-Schleifen (`MASK_STAGE`).
+    /// Masken-Wirkung an Bindung 8 lesen (`MASK_STAGE`).
     pub masks: bool,
     /// Drei Fetches fuer TCA (`TCA_STAGE`).
     pub tca: bool,

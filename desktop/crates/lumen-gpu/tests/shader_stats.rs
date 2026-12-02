@@ -12,15 +12,20 @@
 //! `MASK_STAGE`/`TCA_STAGE`/`LENS_STAGE` als `const ... = false;` statt `override`
 //! (Builder-Ruling 5: Kosten des Override-Mechanismus). `n3` (der Shader
 //! vor N4) gibt es nicht mehr; seine Zahl aus Task 1 (390 Befehle SIMD16)
-//! bleibt die Referenz im Ledger.
+//! bleibt die Referenz im Ledger. `mask-effect` (N4 Task 10) baut nur die
+//! Pipeline des Masken-Passes (`fs_mask`), keine Develop-Pipeline; die
+//! Develop-Varianten bauen umgekehrt den Masken-Pass nicht (er entsteht in
+//! den Test-Konstruktoren erst beim ersten Masken-Render).
 
 use lumen_core::adjustments::Adjustments;
 use lumen_gpu::shader::develop_wgsl;
-use lumen_gpu::{DevelopParams, Developer, Gpu, SourceTexture, Variant};
+use lumen_gpu::{
+    __build_mask_effect_pipeline, DevelopParams, Developer, Gpu, SourceTexture, Variant,
+};
 use lumen_raw::Rgb16Image;
 
 /// Varianten, die dieser Stand bauen kann.
-const VARIANTEN: [&str; 7] = [
+const VARIANTEN: [&str; 8] = [
     "uber",
     "plain",
     "lens",
@@ -28,6 +33,7 @@ const VARIANTEN: [&str; 7] = [
     "masks-ohne-linse",
     "tca",
     "codegen-plain",
+    "mask-effect",
 ];
 
 /// `develop_wgsl()` mit beiden Varianten-Schaltern als Konstante `false`.
@@ -91,6 +97,11 @@ fn develop_pipeline_einer_variante() {
         gpu.adapter_info.driver,
         gpu.adapter_info.driver_info
     );
+    if variante == "mask-effect" {
+        // Nur der Masken-Pass: anv uebersetzt beim Anlegen der Pipeline.
+        let _ = __build_mask_effect_pipeline(&gpu);
+        return;
+    }
     // Readback-Format (Rgba8Unorm): genau eine Pipeline, keine zweite fuer
     // `render_to_rgba8`.
     let dev = developer(&gpu, &variante);
