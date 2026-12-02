@@ -6,12 +6,34 @@ mod common;
 use common::{Fixture, cases, num};
 use lumen_core::adjustments::{AdjustmentKey, HslAxisKind, HslChannel, ProcessVersion};
 use lumen_core::edit_state::ImageEditState;
-use lumen_core::editor::{AdjustmentsInput, EditorState};
+use lumen_core::editor::{AdjustmentsInput, EditorState, LensPartial, LensSource, LinearPoint};
 use lumen_core::history::Millis;
+use lumen_core::mask::{LocalAdjKey, MaskId, MaskKind, PointUv};
+use lumen_core::transform::CropRect;
 use serde_json::{Value, json};
 
 /// Zielgroesse der Fixture (Spec "Vektoren gegen TS": <= 64 KiB).
 const MAX_FIXTURE_BYTES: u64 = 65_536;
+
+/// Befehle der Geometrie- und Masken-Aktionen (N4); jeder braucht Vektoren.
+const N4_OPS: [&str; 16] = [
+    "crop",
+    "angle",
+    "lens",
+    "lensProfile",
+    "resetGeometry",
+    "addLinear",
+    "addRadial",
+    "removeMask",
+    "selectMask",
+    "linPoint",
+    "radCenter",
+    "radRadii",
+    "feather",
+    "local",
+    "removeSelected",
+    "clearMasks",
+];
 
 fn fx() -> Fixture {
     fixture!("editor_store")
@@ -35,6 +57,73 @@ fn kanal(v: &Value) -> HslChannel {
 
 fn index(v: &Value) -> usize {
     usize::try_from(v.as_u64().expect("Index")).expect("Index passt in usize")
+}
+
+/// Masken-Adresse der Vektoren: Listenindex oder `"unbekannt"` (eine ID, die
+/// es nicht gibt).
+fn masken_id(st: &EditorState, v: &Value) -> MaskId {
+    if v.as_str() == Some("unbekannt") {
+        return MaskId("unbekannt".to_owned());
+    }
+    let i = index(v);
+    st.masks
+        .get(i)
+        .unwrap_or_else(|| panic!("Maskenindex {i} fehlt"))
+        .id
+        .clone()
+}
+
+fn masken_index(st: &EditorState, id: Option<&MaskId>) -> Value {
+    id.and_then(|id| st.masks.iter().position(|m| &m.id == id))
+        .map_or(Value::Null, |i| json!(i))
+}
+
+fn punkt(v: &Value) -> PointUv {
+    PointUv {
+        u: num(&v["u"]),
+        v: num(&v["v"]),
+    }
+}
+
+fn rechteck(v: &Value) -> CropRect {
+    CropRect {
+        x0: num(&v["x0"]),
+        y0: num(&v["y0"]),
+        x1: num(&v["x1"]),
+        y1: num(&v["y1"]),
+    }
+}
+
+/// Teilobjekt von `setLensCorrection`: fehlender Schluessel = `None`.
+fn linsen_teil(v: &Value) -> LensPartial {
+    let feld = |k: &str| v.get(k).map(num);
+    LensPartial {
+        distortion: feld("distortion"),
+        vignette: feld("vignette"),
+        tca_r: feld("tcaR"),
+        tca_b: feld("tcaB"),
+    }
+}
+
+fn linsen_quelle(v: &Value) -> LensSource {
+    match v.as_str().expect("Quelle") {
+        "manual" => LensSource::Manual,
+        "auto" => LensSource::Auto,
+        other => panic!("unbekannte Quelle {other}"),
+    }
+}
+
+fn verlaufspunkt(v: &Value) -> LinearPoint {
+    match v.as_str().expect("which") {
+        "p1" => LinearPoint::P1,
+        "p2" => LinearPoint::P2,
+        other => panic!("unbekannter Punkt {other}"),
+    }
+}
+
+fn lokal(v: &Value) -> LocalAdjKey {
+    let s = v.as_str().expect("lokaler Schluessel");
+    LocalAdjKey::from_wire(s).unwrap_or_else(|| panic!("unbekannter lokaler Schluessel {s}"))
 }
 
 /// Grundstand aus der Fixture (`toEditState` eines frischen Stores).
@@ -140,15 +229,61 @@ fn spiele(steps: &[Value], base: &Value) -> Vec<Value> {
                 st.redo(t);
             }
             "tick" => {}
+            "crop" => st.set_crop_rect(rechteck(&s[2]), t),
+            "angle" => st.set_straighten_angle(num(&s[2]), t),
+            "lens" => st.set_lens_correction(linsen_teil(&s[2]), linsen_quelle(&s[3]), t),
+            "lensProfile" => st.set_lens_profile(s[2].as_str().map(str::to_owned), t),
+            "resetGeometry" => st.reset_geometry(t),
+            "addLinear" | "addRadial" => {
+                let kind = if op == "addLinear" {
+                    MaskKind::Linear
+                } else {
+                    MaskKind::Radial
+                };
+                let id = st.add_mask(kind, t);
+                ret = masken_index(&st, id.as_ref());
+            }
+            "removeMask" => {
+                let id = masken_id(&st, &s[2]);
+                st.remove_mask(&id, t);
+            }
+            "selectMask" => {
+                let id = (!s[2].is_null()).then(|| masken_id(&st, &s[2]));
+                st.select_mask(id.as_ref());
+            }
+            "linPoint" => {
+                let id = masken_id(&st, &s[2]);
+                st.set_linear_mask_point(&id, verlaufspunkt(&s[3]), punkt(&s[4]), t);
+            }
+            "radCenter" => {
+                let id = masken_id(&st, &s[2]);
+                st.set_radial_mask_center(&id, punkt(&s[3]), t);
+            }
+            "radRadii" => {
+                let id = masken_id(&st, &s[2]);
+                st.set_radial_mask_radii(&id, num(&s[3]), num(&s[4]), t);
+            }
+            "feather" => {
+                let id = masken_id(&st, &s[2]);
+                st.set_mask_feather(&id, num(&s[3]), t);
+            }
+            "local" => {
+                let id = masken_id(&st, &s[2]);
+                st.set_mask_local_adjustment(&id, lokal(&s[3]), num(&s[4]), t);
+            }
+            "removeSelected" => st.remove_selected_mask(t),
+            "clearMasks" => st.clear_masks(t),
             other => panic!("unbekannter Befehl {other}"),
         }
         let wire = serde_json::to_value(st.to_edit_state()).expect("Wire serialisierbar");
+        let gewaehlt = st.selected_mask().map(|m| m.id.clone());
         out.push(json!([
             differenz(&wire, base),
             st.bypass,
             st.past_len(),
             st.future_len(),
-            ret
+            ret,
+            masken_index(&st, gewaehlt.as_ref())
         ]));
     }
     out
@@ -211,8 +346,10 @@ fn aktionen_wie_ts() {
     let f = fx();
     let base = grundstand(&f);
     let mut geprueft = 0;
+    let mut ops = std::collections::BTreeSet::new();
     for c in cases(&f, "editorScript") {
         let steps = c.input["steps"].as_array().expect("steps");
+        ops.extend(steps.iter().filter_map(|s| s[0].as_str()));
         let want = c.output.as_array().expect("output");
         assert_eq!(steps.len(), want.len(), "{}", c.name);
         let got = spiele(steps, &base);
@@ -222,6 +359,8 @@ fn aktionen_wie_ts() {
         }
     }
     assert!(geprueft > 100, "nur {geprueft} Schritte geprueft");
+    let fehlend: Vec<_> = N4_OPS.iter().filter(|o| !ops.contains(*o)).collect();
+    assert!(fehlend.is_empty(), "N4-Befehle ohne Vektor: {fehlend:?}");
 }
 
 #[test]

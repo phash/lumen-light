@@ -4,7 +4,8 @@
 //! "Snapshot" = `capture_before(aktueller Stand, now)` vor der Mutation;
 //! "bewacht" = Snapshot erst nach den Fruehausstiegen. Jede Aktion mit `now`
 //! ruft vorher `tick(now)` (im Web feuert der Timer, bevor die naechste
-//! Aktion laeuft). Die Masken- und Geometrie-Aktionen kommen mit N4/N7.
+//! Aktion laeuft). Geometrie und Masken seit N4 (Spec N4 "Aktionen");
+//! Presets/Profile kommen mit N7.
 
 use serde_json::Value;
 
@@ -14,10 +15,42 @@ use crate::adjustments::{
     TONE_CURVE_MAX_POINTS, TONE_CURVE_MIN_POINTS, ToneCurve, ToneCurvePoint, clamp_adjustment,
     explicit_process_version_json, is_hsl_neutral, is_tone_curve_identity,
 };
-use crate::edit_state::ImageEditState;
+use crate::edit_state::{ImageEditState, MAX_STRAIGHTEN_RADIANS};
 use crate::history::Millis;
 use crate::js;
+use crate::lens::{LensCorrection, clamp_lens};
+use crate::mask::{
+    LinearMask, LocalAdjKey, LocalAdjustments, MaskId, MaskIdSource, MaskInstance, MaskKind,
+    MaskShape, PointUv, RadialMask, clamp_feather, clamp_local_adjustment, clamp_radius, clamp_uv,
+    count_by_kind,
+};
 use crate::mask_serializer::wire_to_masks;
+use crate::transform::{CropRect, DEFAULT_MIN_CROP_SIZE, clamp_crop_rect};
+
+/// Teilobjekt von `set_lens_correction` (TS `Partial<LensCorrection>`):
+/// `None` = Feld bleibt.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct LensPartial {
+    pub distortion: Option<f64>,
+    pub vignette: Option<f64>,
+    pub tca_r: Option<f64>,
+    pub tca_b: Option<f64>,
+}
+
+/// Herkunft einer Linsen-Aenderung (TS `LensSource`): `Manual` setzt
+/// `manual_lens_override`, `Auto` (Profil-Automatik) laesst es stehen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LensSource {
+    Manual,
+    Auto,
+}
+
+/// Punkt eines Verlaufs (TS `"p1" | "p2"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LinearPoint {
+    P1,
+    P2,
+}
 
 /// Eingang von `apply_adjustments` (TS `AdjustmentsInput`, Builder-Ruling 5):
 /// fehlender Schluessel = `None`.
@@ -327,6 +360,192 @@ impl EditorState {
         self.ids = ids;
     }
 
+    /// `setCropRect` (340): Snapshot, auf Mindestgroesse 0,05 geklemmt.
+    pub fn set_crop_rect(&mut self, r: CropRect, now: Millis) {
+        self.tick_before(now);
+        self.snapshot_before(now);
+        self.crop_rect = clamp_crop_rect(r, DEFAULT_MIN_CROP_SIZE);
+    }
+
+    /// `setStraightenAngle` (344): Snapshot, +-10 Grad; NaN bleibt wie in TS
+    /// (`normalized()` beim Speichern macht daraus 0).
+    pub fn set_straighten_angle(&mut self, a: f64, now: Millis) {
+        self.tick_before(now);
+        self.snapshot_before(now);
+        self.straighten_angle =
+            js::max(-MAX_STRAIGHTEN_RADIANS, js::min(MAX_STRAIGHTEN_RADIANS, a));
+    }
+
+    /// `setLensCorrection` (353): Snapshot, `partial` ueber den Stand, dann
+    /// `clamp_lens`; `Manual` setzt den Override, `Auto` laesst ihn.
+    pub fn set_lens_correction(&mut self, partial: LensPartial, source: LensSource, now: Millis) {
+        self.tick_before(now);
+        self.snapshot_before(now);
+        let c = self.lens_correction;
+        self.lens_correction = clamp_lens(LensCorrection {
+            distortion: partial.distortion.unwrap_or(c.distortion),
+            vignette: partial.vignette.unwrap_or(c.vignette),
+            tca_r: partial.tca_r.unwrap_or(c.tca_r),
+            tca_b: partial.tca_b.unwrap_or(c.tca_b),
+        });
+        match source {
+            LensSource::Manual => self.manual_lens_override = true,
+            LensSource::Auto => {}
+        }
+    }
+
+    /// `setLensProfile` (361): Snapshot, Profil setzen, Override aus.
+    pub fn set_lens_profile(&mut self, id: Option<String>, now: Millis) {
+        self.tick_before(now);
+        self.snapshot_before(now);
+        self.lens_profile_id = id;
+        self.manual_lens_override = false;
+    }
+
+    /// `resetGeometry` (365): Snapshot (auch ohne Aenderung), Crop, Winkel,
+    /// Linse, Profil und Override auf Standard.
+    pub fn reset_geometry(&mut self, now: Millis) {
+        self.tick_before(now);
+        self.snapshot_before(now);
+        self.crop_rect = CropRect::default();
+        self.straighten_angle = 0.0;
+        self.lens_correction = LensCorrection::default();
+        self.lens_profile_id = None;
+        self.manual_lens_override = false;
+    }
+
+    /// `addLinearMask`/`addRadialMask` (375/389): bewacht, bei voller Art
+    /// `None` ohne Verlauf; sonst Standardmaske hinten anhaengen und waehlen.
+    pub fn add_mask(&mut self, kind: MaskKind, now: Millis) -> Option<MaskId> {
+        self.tick_before(now);
+        if count_by_kind(&self.masks, kind) >= kind.max_count() {
+            return None;
+        }
+        self.snapshot_before(now);
+        let shape = match kind {
+            MaskKind::Linear => MaskShape::Linear(LinearMask::default()),
+            MaskKind::Radial => MaskShape::Radial(RadialMask::default()),
+        };
+        let id = self.ids.next_id();
+        self.masks.push(MaskInstance {
+            id: id.clone(),
+            shape,
+            local_adj: LocalAdjustments::default(),
+        });
+        self.selected_mask_id = Some(id.clone());
+        Some(id)
+    }
+
+    /// `removeMask` (403): Snapshot auch bei unbekannter ID; die Auswahl wird
+    /// nur geleert, wenn es die gewaehlte Maske war.
+    pub fn remove_mask(&mut self, id: &MaskId, now: Millis) {
+        self.tick_before(now);
+        self.snapshot_before(now);
+        self.masks.retain(|m| &m.id != id);
+        if self.selected_mask_id.as_ref() == Some(id) {
+            self.selected_mask_id = None;
+        }
+    }
+
+    /// `selectMask` (411): kein Verlauf; `None` leert, unbekannte ID aendert nichts.
+    pub fn select_mask(&mut self, id: Option<&MaskId>) {
+        match id {
+            None => self.selected_mask_id = None,
+            Some(id) => {
+                if self.masks.iter().any(|m| &m.id == id) {
+                    self.selected_mask_id = Some(id.clone());
+                }
+            }
+        }
+    }
+
+    /// Snapshot, dann `f` auf die Maske mit `id` (falls vorhanden).
+    fn edit_mask(&mut self, id: &MaskId, now: Millis, f: impl FnOnce(&mut MaskInstance)) {
+        self.tick_before(now);
+        self.snapshot_before(now);
+        if let Some(m) = self.masks.iter_mut().find(|m| &m.id == id) {
+            f(m);
+        }
+    }
+
+    /// `setLinearMaskPoint` (416): Snapshot; nur an einem Verlauf, `clamp_uv`.
+    pub fn set_linear_mask_point(
+        &mut self,
+        id: &MaskId,
+        which: LinearPoint,
+        uv: PointUv,
+        now: Millis,
+    ) {
+        self.edit_mask(id, now, |m| match &mut m.shape {
+            MaskShape::Linear(l) => match which {
+                LinearPoint::P1 => l.p1 = clamp_uv(uv),
+                LinearPoint::P2 => l.p2 = clamp_uv(uv),
+            },
+            MaskShape::Radial(_) => {}
+        });
+    }
+
+    /// `setRadialMaskCenter` (426): Snapshot; nur radial, `clamp_uv`.
+    pub fn set_radial_mask_center(&mut self, id: &MaskId, uv: PointUv, now: Millis) {
+        self.edit_mask(id, now, |m| match &mut m.shape {
+            MaskShape::Radial(r) => r.center = clamp_uv(uv),
+            MaskShape::Linear(_) => {}
+        });
+    }
+
+    /// `setRadialMaskRadii` (436): Snapshot; nur radial, beide 0,02..1.
+    pub fn set_radial_mask_radii(&mut self, id: &MaskId, rx: f64, ry: f64, now: Millis) {
+        self.edit_mask(id, now, |m| match &mut m.shape {
+            MaskShape::Radial(r) => {
+                r.rx = clamp_radius(rx);
+                r.ry = clamp_radius(ry);
+            }
+            MaskShape::Linear(_) => {}
+        });
+    }
+
+    /// `setMaskFeather` (449): Snapshot; jede Art, 0..1 (NaN bleibt).
+    pub fn set_mask_feather(&mut self, id: &MaskId, f: f64, now: Millis) {
+        let f = clamp_feather(f);
+        self.edit_mask(id, now, |m| match &mut m.shape {
+            MaskShape::Linear(l) => l.feather = f,
+            MaskShape::Radial(r) => r.feather = f,
+        });
+    }
+
+    /// `setMaskLocalAdjustment` (462): Snapshot; geklemmt, NaN -> 0.
+    pub fn set_mask_local_adjustment(
+        &mut self,
+        id: &MaskId,
+        key: LocalAdjKey,
+        v: f64,
+        now: Millis,
+    ) {
+        self.edit_mask(id, now, |m| {
+            m.local_adj.set(key, clamp_local_adjustment(key, v));
+        });
+    }
+
+    /// `removeSelectedMask` (478): bewacht, ohne Auswahl nichts; sonst
+    /// Snapshot, entfernen, Auswahl leer. Eine verwaiste Auswahl nimmt wie in
+    /// TS den Snapshot und leert sich.
+    pub fn remove_selected_mask(&mut self, now: Millis) {
+        self.tick_before(now);
+        let Some(id) = self.selected_mask_id.take() else {
+            return;
+        };
+        self.snapshot_before(now);
+        self.masks.retain(|m| m.id != id);
+    }
+
+    /// `clearMasks` (487): Snapshot, alle weg, Auswahl leer.
+    pub fn clear_masks(&mut self, now: Millis) {
+        self.tick_before(now);
+        self.snapshot_before(now);
+        self.masks.clear();
+        self.selected_mask_id = None;
+    }
+
     /// `undo` (581): flusht, dann zurueck. `false` = nichts zu tun.
     pub fn undo(&mut self, now: Millis) -> bool {
         self.tick_before(now);
@@ -491,6 +710,43 @@ mod tests {
         assert!(!st.tick(t(520)));
         assert!(st.tick(t(750)));
         assert!(!st.tick(t(1000)));
+    }
+
+    #[test]
+    fn auswahl_verwaist_ist_keine() {
+        let mut st = EditorState::new();
+        let id = st.add_mask(MaskKind::Radial, t(0)).expect("Platz frei");
+        assert_eq!(st.selected_mask().map(|m| &m.id), Some(&id));
+        assert!(st.tick(t(250)));
+        // Undo nimmt die Maske weg; die Kennung bleibt stehen, zaehlt aber nicht.
+        assert!(st.undo(t(300)));
+        assert!(st.masks.is_empty());
+        assert_eq!(st.selected_mask_id, Some(id.clone()));
+        assert_eq!(st.selected_mask(), None);
+        // Redo holt dieselbe Kennung zurueck: die Auswahl gilt wieder.
+        assert!(st.redo(t(310)));
+        assert_eq!(st.selected_mask().map(|m| &m.id), Some(&id));
+    }
+
+    #[test]
+    fn auto_quelle_laesst_override() {
+        let mut st = EditorState::new();
+        let teil = LensPartial {
+            distortion: Some(-0.7),
+            vignette: Some(0.3),
+            ..LensPartial::default()
+        };
+        st.set_lens_correction(teil, LensSource::Auto, t(0));
+        assert!(!st.manual_lens_override, "Auto setzt keinen Override");
+        assert_eq!(st.lens_correction.distortion, -0.7);
+        assert_eq!(st.lens_correction.vignette, 0.3);
+        st.set_lens_correction(teil, LensSource::Manual, t(10));
+        assert!(st.manual_lens_override);
+        st.set_lens_correction(LensPartial::default(), LensSource::Auto, t(20));
+        assert!(
+            st.manual_lens_override,
+            "Auto laesst einen gesetzten Override stehen"
+        );
     }
 
     #[test]

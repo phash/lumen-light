@@ -1,5 +1,5 @@
-// Referenzvektoren fuer die Aktionen von frontend/src/editor/store.ts (N3,
-// Spec "Editor-Zustand und Undo"). Rust-Gegenstueck:
+// Referenzvektoren fuer die Aktionen von frontend/src/editor/store.ts (N3 und
+// N4, Spec "Editor-Zustand und Undo"). Rust-Gegenstueck:
 // desktop/crates/lumen-core/src/editor/{state,actions}.rs, Test tests/editor_store.rs.
 //
 // Wie history.ts: jedes Skript ist eine Befehlsfolge mit Zeitstempel in ms,
@@ -19,13 +19,28 @@
 //   ["applyEdit", t, wire]      ImageEditState (Wire) ueber wireToMasks laden
 //   ["newImage", t]             resetForNewImage
 //   ["undo", t] / ["redo", t] / ["tick", t]
-// Ausgabe je Schritt: [stand, bypass, past.length, future.length, ret]
+// N4 (Geometrie und Masken; Masken ueber den Listenindex, "unbekannt" = ID,
+// die es nicht gibt; IDs sind nicht deterministisch vergleichbar):
+//   ["crop", t, rect]           setCropRect
+//   ["angle", t, a]             setStraightenAngle
+//   ["lens", t, partial, src]   setLensCorrection(partial, "manual" | "auto")
+//   ["lensProfile", t, id]      setLensProfile(id | null)
+//   ["resetGeometry", t]
+//   ["addLinear", t] / ["addRadial", t]   ret = Index der neuen Maske oder null
+//   ["removeMask", t, i]        i = Index | "unbekannt"
+//   ["selectMask", t, i]        i = Index | null | "unbekannt"
+//   ["linPoint", t, i, which, uv] / ["radCenter", t, i, uv]
+//   ["radRadii", t, i, rx, ry] / ["feather", t, i, f] / ["local", t, i, key, v]
+//   ["removeSelected", t] / ["clearMasks", t]
+// Ausgabe je Schritt: [stand, bypass, past.length, future.length, ret, selectedIndex]
 //   stand = toEditState (Wire-Form, Masken ohne IDs) als Differenz zum
 //   Grundstand (Fall "grundstand" = toEditState eines frischen Stores):
 //   Objekte rekursiv nur mit den abweichenden Schluesseln, alles andere
 //   (Zahlen, null, Listen) ganz. Ohne Differenz waere die Fixture ~100 KB statt
 //   <= 64 KiB (Spec "Vektoren gegen TS"); der volle Stand ist eindeutig
-//   rekonstruierbar. ret = Rueckgabe von addToneCurvePoint, sonst null.
+//   rekonstruierbar. ret = Rueckgabe von addToneCurvePoint bzw. Index der von
+//   addLinear/addRadial angelegten Maske, sonst null. selectedIndex = Index von
+//   selectedMask(state) in masks oder null (auch bei verwaister ID).
 import { vi } from "vitest";
 
 import type { ImageEditState } from "../../src/api/client";
@@ -36,10 +51,11 @@ import {
   type HslChannel,
   type ProcessVersion,
 } from "../../src/editor/adjustments";
-import { defaultLensCorrection } from "../../src/editor/lens";
+import { defaultLensCorrection, type LensCorrection } from "../../src/editor/lens";
+import type { LocalAdjustments, PointUv } from "../../src/editor/mask";
 import { masksToWire, wireToMasks } from "../../src/editor/maskSerializer";
-import { useEditorStore } from "../../src/editor/store";
-import { defaultCropRect } from "../../src/editor/transform";
+import { type LensSource, selectedMask, useEditorStore } from "../../src/editor/store";
+import { type CropRect, defaultCropRect } from "../../src/editor/transform";
 import type { Case } from "./encode";
 
 type Step =
@@ -58,9 +74,28 @@ type Step =
   | ["newImage", number]
   | ["undo", number]
   | ["redo", number]
-  | ["tick", number];
+  | ["tick", number]
+  | ["crop", number, CropRect]
+  | ["angle", number, number]
+  | ["lens", number, Partial<LensCorrection>, LensSource]
+  | ["lensProfile", number, string | null]
+  | ["resetGeometry", number]
+  | ["addLinear", number]
+  | ["addRadial", number]
+  | ["removeMask", number, MaskRef]
+  | ["selectMask", number, MaskRef | null]
+  | ["linPoint", number, MaskRef, "p1" | "p2", PointUv]
+  | ["radCenter", number, MaskRef, PointUv]
+  | ["radRadii", number, MaskRef, number, number]
+  | ["feather", number, MaskRef, number]
+  | ["local", number, MaskRef, keyof LocalAdjustments, number]
+  | ["removeSelected", number]
+  | ["clearMasks", number];
 
-type Out = [unknown, boolean, number, number, number | null];
+// Masken-Adresse im Skript: Listenindex oder eine ID, die es nicht gibt.
+type MaskRef = number | "unbekannt";
+
+type Out = [unknown, boolean, number, number, number | null, number | null];
 
 function isObject(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === "object" && !Array.isArray(v);
@@ -129,6 +164,18 @@ function applyStoredEdit(store: Store, edit: ImageEditState): void {
 
 function play(steps: Step[]): Out[] {
   const store = () => useEditorStore.getState();
+  // Index -> ID zum Zeitpunkt des Schritts; ein Index ausserhalb ist ein Skriptfehler.
+  const idOf = (r: MaskRef): string => {
+    if (r === "unbekannt") return r;
+    const m = store().masks[r];
+    if (m === undefined) throw new Error(`Maskenindex ${r} fehlt`);
+    return m.id;
+  };
+  const indexOf = (id: string | null): number | null => {
+    if (id === null) return null;
+    const i = store().masks.findIndex((m) => m.id === id);
+    return i < 0 ? null : i;
+  };
   const base = grundstand() as unknown as Record<string, unknown>;
   vi.useFakeTimers();
   try {
@@ -190,10 +237,59 @@ function play(steps: Step[]): Out[] {
           break;
         case "tick":
           break;
+        case "crop":
+          s.setCropRect(step[2]);
+          break;
+        case "angle":
+          s.setStraightenAngle(step[2]);
+          break;
+        case "lens":
+          s.setLensCorrection(step[2], step[3]);
+          break;
+        case "lensProfile":
+          s.setLensProfile(step[2]);
+          break;
+        case "resetGeometry":
+          s.resetGeometry();
+          break;
+        case "addLinear":
+          ret = indexOf(s.addLinearMask());
+          break;
+        case "addRadial":
+          ret = indexOf(s.addRadialMask());
+          break;
+        case "removeMask":
+          s.removeMask(idOf(step[2]));
+          break;
+        case "selectMask":
+          s.selectMask(step[2] === null ? null : idOf(step[2]));
+          break;
+        case "linPoint":
+          s.setLinearMaskPoint(idOf(step[2]), step[3], step[4]);
+          break;
+        case "radCenter":
+          s.setRadialMaskCenter(idOf(step[2]), step[3]);
+          break;
+        case "radRadii":
+          s.setRadialMaskRadii(idOf(step[2]), step[3], step[4]);
+          break;
+        case "feather":
+          s.setMaskFeather(idOf(step[2]), step[3]);
+          break;
+        case "local":
+          s.setMaskLocalAdjustment(idOf(step[2]), step[3], step[4]);
+          break;
+        case "removeSelected":
+          s.removeSelectedMask();
+          break;
+        case "clearMasks":
+          s.clearMasks();
+          break;
       }
       const f = store();
       const stand = toEditState(f) as unknown as Record<string, unknown>;
-      out.push([diff(stand, base), f.bypass, f.past.length, f.future.length, ret]);
+      const sel = selectedMask(f);
+      out.push([diff(stand, base), f.bypass, f.past.length, f.future.length, ret, indexOf(sel === null ? null : sel.id)]);
     }
     return out;
   } finally {
@@ -257,6 +353,11 @@ const MIT_MASKEN = wire({
 // Zehn Regler-Schritte im Abstand dt ab t0 (Werte 0.1 .. 1.0).
 function zug(t0: number, dt: number): Step[] {
   return Array.from({ length: 10 }, (_, i): Step => ["set", t0 + i * dt, "exposure", (i + 1) / 10]);
+}
+
+// Zehn Griff-Schritte (Verlaufspunkt p2 der Maske 0) im Abstand dt ab t0.
+function griffZug(t0: number, dt: number): Step[] {
+  return Array.from({ length: 10 }, (_, i): Step => ["linPoint", t0 + i * dt, 0, "p2", { u: 0.5 + 0.03 * (i + 1), v: 0.9 }]);
 }
 
 const SCRIPTS: Record<string, Step[]> = {
@@ -449,6 +550,113 @@ const SCRIPTS: Record<string, Step[]> = {
     ["undo", 1020],
     ["undo", 1030],
     ["redo", 1040],
+  ],
+  // N4 Geometrie: Crop klemmen (auch nicht endlich), Winkel auf +-10 Grad (NaN
+  // bleibt), Linse mit Quelle, Profil setzt den Override zurueck, Regler danach
+  // wieder manuell, resetGeometry nimmt auch ohne Aenderung einen Schnappschuss.
+  geometrie: [
+    ["crop", 0, { x0: 0.1, y0: 0.2, x1: 0.7, y1: 0.9 }],
+    ["crop", 300, { x0: -0.5, y0: 0.98, x1: 2, y1: 0.5 }],
+    ["crop", 600, { x0: NaN, y0: 0.1, x1: 0.5, y1: Infinity }],
+    ["angle", 900, 0.3],
+    ["angle", 1200, -0.05],
+    ["angle", 1500, NaN],
+    ["angle", 1800, -1],
+    ["lens", 2100, { distortion: 0.4 }, "auto"],
+    ["lens", 2400, { vignette: -3, tcaR: NaN }, "manual"],
+    ["lensProfile", 2700, "nikon-d7100-dx-wide"],
+    ["lens", 3000, { tcaB: 0.2 }, "manual"],
+    ["lensProfile", 3300, null],
+    ["lens", 3600, { distortion: -0.3, vignette: 0.1, tcaR: 0.2, tcaB: -0.2 }, "auto"],
+    ["tick", 3850],
+    ["resetGeometry", 3900],
+    ["resetGeometry", 4200],
+    ["tick", 4450],
+    ["undo", 4500],
+    ["undo", 4510],
+    ["redo", 4520],
+  ],
+  // N4 Masken einzeln: Klemmen, NaN, falsche Art und unbekannte ID nehmen nur
+  // den Schnappschuss, Auswahl ohne Verlauf, removeSelected ohne Auswahl = nichts.
+  masken_einzeln: [
+    ["addLinear", 0],
+    ["addRadial", 300],
+    ["linPoint", 600, 0, "p1", { u: 0.2, v: -0.3 }],
+    ["linPoint", 900, 0, "p2", { u: NaN, v: 1.4 }],
+    ["linPoint", 1200, 1, "p1", { u: 0.1, v: 0.1 }],
+    ["linPoint", 1500, "unbekannt", "p1", { u: 0.1, v: 0.1 }],
+    ["radCenter", 1800, 1, { u: 1.2, v: 0.3 }],
+    ["radCenter", 2100, 0, { u: 0.3, v: 0.3 }],
+    ["radRadii", 2400, 1, 0.01, 1.5],
+    ["radRadii", 2700, 1, NaN, 0.5],
+    ["radRadii", 3000, 0, 0.3, 0.3],
+    ["feather", 3300, 0, 1.5],
+    ["feather", 3600, 1, -0.2],
+    ["feather", 3900, "unbekannt", 0.5],
+    ["local", 4200, 0, "exposure", 5],
+    ["local", 4500, 1, "contrast", NaN],
+    ["local", 4800, 1, "temperature", -0.4],
+    ["local", 5100, "unbekannt", "saturation", 0.5],
+    ["selectMask", 5400, 0],
+    ["selectMask", 5410, "unbekannt"],
+    ["selectMask", 5420, null],
+    ["removeSelected", 5430],
+    ["selectMask", 5440, 1],
+    ["removeMask", 5450, "unbekannt"],
+    ["tick", 5700],
+    ["removeSelected", 5800],
+    ["clearMasks", 6100],
+    ["tick", 6350],
+    ["undo", 6400],
+    ["undo", 6410],
+  ],
+  // Fuenfte Maske einer Art: null, kein Schnappschuss.
+  fuenfte_maske: [
+    ["addLinear", 0],
+    ["addLinear", 10],
+    ["addLinear", 20],
+    ["addLinear", 30],
+    ["tick", 280],
+    ["addLinear", 300],
+    ["tick", 600],
+    ["newImage", 700],
+    ["addRadial", 800],
+    ["addRadial", 810],
+    ["addRadial", 820],
+    ["addRadial", 830],
+    ["addRadial", 840],
+    ["tick", 1100],
+    ["undo", 1200],
+  ],
+  // Undo nach removeMask der gewaehlten Maske: Maske zurueck, nichts gewaehlt;
+  // einer nicht gewaehlten: Auswahl bleibt; verwaiste Auswahl = null.
+  masken_undo_auswahl: [
+    ["addLinear", 0],
+    ["addRadial", 300],
+    ["tick", 550],
+    ["removeMask", 600, 1],
+    ["tick", 850],
+    ["undo", 900],
+    ["selectMask", 1000, 0],
+    ["removeMask", 1100, 1],
+    ["tick", 1350],
+    ["undo", 1400],
+    ["undo", 1410],
+    ["undo", 1420],
+    ["redo", 1430],
+  ],
+  // Griff-Zug in 10 Schritten < 250 ms = ein Undo-Schritt.
+  griff_zug: [["addLinear", 0], ["tick", 250], ...griffZug(300, 20), ["tick", 729], ["tick", 730], ["undo", 800], ["redo", 810]],
+  // resetAll laesst Masken und Geometrie stehen.
+  alles_zuruecksetzen_masken: [
+    ["addRadial", 0],
+    ["local", 10, 0, "exposure", 1],
+    ["angle", 20, 0.1],
+    ["set", 30, "exposure", 1],
+    ["tick", 280],
+    ["resetAll", 300],
+    ["tick", 550],
+    ["undo", 600],
   ],
 };
 
