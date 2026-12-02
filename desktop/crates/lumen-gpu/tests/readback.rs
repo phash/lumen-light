@@ -1,11 +1,20 @@
 //! Asynchroner Readback (`ReadbackPass`) fuer Auto-Ton/WB und Pipette:
 //! Ganzbild und Einzeltexel gegen das blockierende `render_to_rgba8`.
+//! N4 Task 7: `render_to_rgba8` rendert in `output_size` (Crop-Groesse) und
+//! wartet hoechstens `READBACK_TIMEOUT` (`GpuError::ReadbackTimeout`).
 
 #[path = "common/golden.rs"]
 mod golden;
 
 use golden::{golden_root, gpu_fuer_test, load_sets, read_source};
-use lumen_gpu::{DevelopParams, Developer, Gpu, GpuError, ReadbackPass, SourceTexture};
+use std::sync::mpsc;
+use std::time::Duration;
+
+use lumen_core::transform::CropRect;
+use lumen_gpu::{
+    DevelopParams, Developer, Geometry, Gpu, GpuError, READBACK_TIMEOUT, ReadbackPass,
+    SourceTexture, output_size,
+};
 use lumen_raw::Rgb16Image;
 
 /// Breite, die keine 64 Pixel (256 Byte) teilt: Zeilen werden aufgefuellt.
@@ -62,6 +71,7 @@ fn ziel(gpu: &Gpu, w: u32, h: u32) -> wgpu::Texture {
 /// blockierende Referenz aus `render_to_rgba8`.
 fn entwickelt(gpu: &Gpu) -> (wgpu::Texture, Vec<u8>, u32, u32) {
     let dev = Developer::new(gpu, wgpu::TextureFormat::Rgba8Unorm);
+    dev.wait_variants();
     let img = quelle_341();
     let src = SourceTexture::upload(gpu, &img).expect("Upload");
     let p = combo_pv2();
@@ -179,4 +189,84 @@ fn ungeeignete_textur_gibt_fehler() {
         other => panic!("Readback-Fehler erwartet, war {other:?}"),
     }
     assert!(!pass.is_pending(), "nach Fehler nichts offen");
+}
+
+#[test]
+fn render_to_rgba8_in_crop_groesse() {
+    let gpu = gpu_fuer_test();
+    let img = read_source(&golden_root().join("Nikon_D7100"));
+    assert_eq!((img.width, img.height), (512, 341), "Golden-Quelle");
+    let src = SourceTexture::upload(gpu, &img).expect("Upload");
+    let dev = Developer::new(gpu, wgpu::TextureFormat::Rgba8Unorm);
+    dev.wait_variants();
+    let p = combo_pv2().with_geometry(Geometry {
+        crop: CropRect {
+            x0: 0.1,
+            y0: 0.15,
+            x1: 0.85,
+            y1: 0.9,
+        },
+        ..Geometry::default()
+    });
+    let [w, h] = output_size(img.width, img.height, &p);
+    assert!(w < img.width && h < img.height, "Crop verkleinert: {w}x{h}");
+    let out = dev.render_to_rgba8(gpu, &src, &p).expect("Rendern");
+    assert_eq!(out.len(), (w * h * 4) as usize, "Laenge = {w}x{h}x4");
+    // Ohne Crop bleibt es die Quellgroesse.
+    let voll = dev
+        .render_to_rgba8(gpu, &src, &combo_pv2())
+        .expect("Rendern");
+    assert_eq!(voll.len(), (img.width * img.height * 4) as usize);
+}
+
+#[test]
+fn readback_timeout_ist_fehler() {
+    assert_eq!(READBACK_TIMEOUT, Duration::from_secs(10));
+    let warte = lumen_gpu::__warte_auf_abbildung::<wgpu::BufferAsyncError>;
+    // Zeitueberschreitung schon beim Warten auf die GPU.
+    let (_tx, rx) = mpsc::channel();
+    assert_eq!(
+        warte(
+            Err(wgpu::PollError::Timeout),
+            &rx,
+            Duration::from_millis(10)
+        ),
+        Err(GpuError::ReadbackTimeout)
+    );
+    // GPU fertig, aber der Abbild-Callback kommt nie.
+    let (_tx, rx) = mpsc::channel();
+    assert_eq!(
+        warte(
+            Ok(wgpu::PollStatus::WaitSucceeded),
+            &rx,
+            Duration::from_millis(10)
+        ),
+        Err(GpuError::ReadbackTimeout)
+    );
+    // Callback kam: kein Fehler.
+    let (tx, rx) = mpsc::channel();
+    tx.send(Ok(())).expect("senden");
+    assert_eq!(
+        warte(
+            Ok(wgpu::PollStatus::QueueEmpty),
+            &rx,
+            Duration::from_millis(10)
+        ),
+        Ok(())
+    );
+    // Callback verworfen (Sender weg): Readback-Fehler, kein Timeout.
+    let (tx, rx) = mpsc::channel::<Result<(), wgpu::BufferAsyncError>>();
+    drop(tx);
+    assert!(matches!(
+        warte(
+            Ok(wgpu::PollStatus::QueueEmpty),
+            &rx,
+            Duration::from_millis(10)
+        ),
+        Err(GpuError::Readback(_))
+    ));
+    assert_eq!(
+        GpuError::ReadbackTimeout.to_string(),
+        "Die GPU hat das Ergebnis nicht innerhalb von 10 s geliefert."
+    );
 }

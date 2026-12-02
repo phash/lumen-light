@@ -87,6 +87,7 @@ fn pruefe_wie_core(fixture: &str, set_id: &str) {
     let img = read_source(&root.join(fixture));
     let gpu = gpu_fuer_test();
     let dev = Developer::new(gpu, FORMAT);
+    dev.wait_variants();
     let pass = HistogramPass::new(gpu);
     let (hist, rgba) = histogramm_von(gpu, &dev, &pass, &img, &set.adjustments);
 
@@ -144,6 +145,7 @@ fn verlauf(w: u32, h: u32) -> Rgb16Image {
 fn summe_gleich_pixelzahl() {
     let gpu = gpu_fuer_test();
     let dev = Developer::new(gpu, FORMAT);
+    dev.wait_variants();
     let pass = HistogramPass::new(gpu);
     let img = verlauf(300, 170);
     let (hist, _) = histogramm_von(gpu, &dev, &pass, &img, &Adjustments::new_image());
@@ -165,6 +167,7 @@ fn summe_gleich_pixelzahl() {
 fn graubild_luma_gleich_rot() {
     let gpu = gpu_fuer_test();
     let dev = Developer::new(gpu, FORMAT);
+    dev.wait_variants();
     let pass = HistogramPass::new(gpu);
     let (w, h) = (256u32, 4u32);
     let data = (0..h)
@@ -206,6 +209,7 @@ fn puffer_ist_4_kib() {
 fn zweite_anfrage_waehrend_offen() {
     let gpu = gpu_fuer_test();
     let dev = Developer::new(gpu, FORMAT);
+    dev.wait_variants();
     let pass = HistogramPass::new(gpu);
     let img = verlauf(64, 48);
     let src = SourceTexture::upload(gpu, &img).expect("Upload");

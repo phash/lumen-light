@@ -63,6 +63,7 @@ fn kurve(punkte: &[(f64, f64)]) -> ToneCurve {
 fn identitaet_nur_lut_quantisierung() {
     let gpu = gpu_fuer_test();
     let dev = Developer::new(gpu, wgpu::TextureFormat::Rgba8Unorm);
+    dev.wait_variants();
     let img = read_source(&golden_root().join("Nikon_D7100"));
     let src = SourceTexture::upload(gpu, &img).expect("Upload");
     let ohne = set_adjustments("combo-pv2");
@@ -82,6 +83,7 @@ fn identitaet_nur_lut_quantisierung() {
 fn lut_nur_bei_aenderung() {
     let gpu = gpu_fuer_test();
     let dev = Developer::new(gpu, wgpu::TextureFormat::Rgba8Unorm);
+    dev.wait_variants();
     let src = SourceTexture::upload(gpu, &graurampe()).expect("Upload");
     let s = kurve(&[(0.0, 0.0), (0.25, 0.18), (0.75, 0.85), (1.0, 1.0)]);
     let mit_kurve = |k: Option<ToneCurve>| Adjustments {
@@ -108,6 +110,7 @@ fn lut_nur_bei_aenderung() {
 fn kurve_s_hebt_mitten() {
     let gpu = gpu_fuer_test();
     let dev = Developer::new(gpu, wgpu::TextureFormat::Rgba8Unorm);
+    dev.wait_variants();
     let src = SourceTexture::upload(gpu, &graurampe()).expect("Upload");
     let mit = set_adjustments("curve-s");
     assert!(mit.tone_curve.is_some(), "curve-s hat eine Kurve");

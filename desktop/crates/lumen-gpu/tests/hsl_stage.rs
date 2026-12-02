@@ -70,6 +70,7 @@ fn max_abweichung(a: &[u8], b: &[u8]) -> u8 {
 fn rundreise_neutral_fast_identisch() {
     let gpu = gpu_fuer_test();
     let mit = Developer::new(gpu, wgpu::TextureFormat::Rgba8Unorm);
+    mit.wait_variants();
     let ohne = Developer::__with_overrides(gpu, &[("HSL_STAGE", 0.0)]);
     let neutral = Adjustments::new_image();
     for (name, img) in [("grau", graurampe()), ("farbe", farbrampe())] {
@@ -85,6 +86,7 @@ fn rundreise_neutral_fast_identisch() {
 fn saettigung_minus_eins_ist_grau() {
     let gpu = gpu_fuer_test();
     let dev = Developer::new(gpu, wgpu::TextureFormat::Rgba8Unorm);
+    dev.wait_variants();
     let a = Adjustments {
         saturation: -1.0,
         ..Adjustments::new_image()

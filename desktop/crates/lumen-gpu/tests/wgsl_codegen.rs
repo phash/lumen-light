@@ -6,7 +6,13 @@
 //! genau einmal im Prelude steht, mit dem f32-Wert aus lumen-core, und dass
 //! der WGSL-Koerper keine davon selbst deklariert.
 
+#[path = "common/golden.rs"]
+mod golden;
+
+use lumen_core::adjustments::Adjustments;
 use lumen_gpu::shader::{WgslConst, codegen_table, develop_wgsl, f32_literal, wgsl_prelude};
+use lumen_gpu::{DevelopParams, Developer, SourceTexture};
+use lumen_raw::Rgb16Image;
 
 /// Der WGSL-Koerper, so wie er im Repo steht (ohne Prelude).
 const BODY: &str = include_str!("../src/shaders/develop.wgsl");
@@ -66,7 +72,7 @@ fn prelude_literal<'a>(prelude: &'a str, name: &str, typ: &str) -> &'a str {
 fn prelude_hat_alle_konstanten() {
     let prelude = wgsl_prelude();
     let table = codegen_table();
-    assert_eq!(table.len(), 32, "Eintraege in der Codegen-Tabelle");
+    assert_eq!(table.len(), 33, "Eintraege in der Codegen-Tabelle");
     for c in &table {
         match *c {
             WgslConst::F32(name, x) => {
@@ -97,7 +103,7 @@ fn prelude_hat_alle_konstanten() {
     let mut names: Vec<&str> = table.iter().map(name_of).collect();
     names.sort_unstable();
     names.dedup();
-    assert_eq!(names.len(), 32, "doppelte Namen in der Codegen-Tabelle");
+    assert_eq!(names.len(), 33, "doppelte Namen in der Codegen-Tabelle");
 }
 
 #[test]
@@ -115,6 +121,76 @@ fn prelude_masken_plaetze() {
             "{zeile:?} fehlt im Prelude"
         );
     }
+}
+
+#[test]
+fn raster_basis_im_prelude() {
+    // N4 Raster-Naht: Rastermasken bekaemen die Plaetze ab RASTER_BASE
+    // (= RADIAL_BASE + MAX_RADIAL_MASKS); in N4 ungenutzt, `counts.z` = 0.
+    let prelude = wgsl_prelude();
+    let zeile = "const RASTER_BASE: u32 = 8u;";
+    assert_eq!(
+        prelude.lines().filter(|l| l.trim() == zeile).count(),
+        1,
+        "{zeile:?} fehlt im Prelude"
+    );
+    assert_eq!(lumen_gpu::RASTER_BASE, lumen_gpu::RADIAL_BASE + 4);
+}
+
+/// Bindung 7 (`mask_raster`) im WGSL: `texture_2d_array<f32>`, Gruppe 0.
+fn bindung_7_im_wgsl() -> bool {
+    let src = develop_wgsl();
+    let module = naga::front::wgsl::parse_str(&src).expect("WGSL lesbar");
+    module.global_variables.iter().any(|(_, g)| {
+        let Some(b) = &g.binding else {
+            return false;
+        };
+        b.group == 0
+            && b.binding == 7
+            && g.name.as_deref() == Some("mask_raster")
+            && matches!(
+                module.types[g.ty].inner,
+                naga::TypeInner::Image {
+                    dim: naga::ImageDimension::D2,
+                    arrayed: true,
+                    class: naga::ImageClass::Sampled {
+                        kind: naga::ScalarKind::Float,
+                        multi: false
+                    }
+                }
+            )
+    })
+}
+
+#[test]
+fn bindung_7_im_layout() {
+    assert!(bindung_7_im_wgsl(), "mask_raster (Bindung 7) fehlt im WGSL");
+    let gpu = golden::gpu_fuer_test();
+    let dev = Developer::new(gpu, wgpu::TextureFormat::Rgba8Unorm);
+    assert_eq!(
+        dev.__layout_bindings(),
+        [0, 1, 2, 3, 4, 5, 6, 7],
+        "Eintraege des Bind-Group-Layouts"
+    );
+    // Ein Render mit dem gebundenen Platzhalter (1x1x1 R8Unorm, D2Array)
+    // laeuft ohne Validierungsfehler, auch auf WARP.
+    let img = Rgb16Image {
+        width: 4,
+        height: 3,
+        data: vec![30000; 4 * 3 * 3],
+    };
+    let src = SourceTexture::upload(gpu, &img).expect("Upload");
+    let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let out = dev
+        .render_to_rgba8(
+            gpu,
+            &src,
+            &DevelopParams::from_adjustments(&Adjustments::new_image()),
+        )
+        .expect("Rendern");
+    let fehler = pollster::block_on(scope.pop());
+    assert!(fehler.is_none(), "wgpu-Validierungsfehler: {fehler:?}");
+    assert_eq!(out.len(), 4 * 3 * 4);
 }
 
 #[test]

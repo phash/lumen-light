@@ -17,6 +17,10 @@ pub enum GpuError {
     BadLength { expected: usize, got: usize },
     #[error("Ergebnis konnte nicht von der GPU gelesen werden: {0}")]
     Readback(String),
+    /// `render_to_rgba8` hat `READBACK_TIMEOUT` (10 s) auf die GPU oder den
+    /// Abbild-Callback gewartet (N4, Entscheidung des Spec-Autors 18).
+    #[error("Die GPU hat das Ergebnis nicht innerhalb von 10 s geliefert.")]
+    ReadbackTimeout,
     #[error("Die Verbindung zur GPU ist verloren gegangen: {0}")]
     DeviceLost(String),
     #[error("Textur ist für das Histogramm nicht geeignet: {0}")]

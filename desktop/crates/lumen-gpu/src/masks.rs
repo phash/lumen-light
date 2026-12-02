@@ -24,6 +24,10 @@ pub const MASK_SLOTS: usize = MAX_LINEAR_MASKS + MAX_RADIAL_MASKS;
 pub const LINEAR_BASE: usize = 0;
 /// Erster Platz der radialen Masken (Prelude `RADIAL_BASE`).
 pub const RADIAL_BASE: usize = MAX_LINEAR_MASKS;
+/// Erster Platz fuer Rastermasken (Raster-Naht, KI-Masken-Meilenstein nach
+/// N9). In N4 ungenutzt: `Masks.counts[2]` ist immer 0, die Plaetze gibt es
+/// noch nicht (`MASK_SLOTS` waechst erst mit den Rastermasken).
+pub const RASTER_BASE: usize = RADIAL_BASE + MAX_RADIAL_MASKS;
 
 /// Ein Maskenplatz (`struct MaskSlot` im WGSL), 48 Byte.
 ///

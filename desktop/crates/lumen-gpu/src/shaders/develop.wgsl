@@ -82,6 +82,11 @@ struct Masks {
 }
 @group(0) @binding(6) var<uniform> masks: Masks;
 
+// Raster-Naht (N4, Bindung 7): spaeter die Rastermasken (KI-Masken nach N9)
+// als Layer, Plaetze ab RASTER_BASE, gelesen bei src_uv. In N4 ein
+// 1x1x1-R8Unorm-Platzhalter (Wert 0), deklariert, aber nicht gelesen.
+@group(0) @binding(7) var mask_raster: texture_2d_array<f32>;
+
 // HSL-Mischer-Tabelle (F10, `HslLut` in params.rs): Eintrag i gilt fuer
 // Farbton i / 512, xyz = (d_hue, d_sat, d_lum) / w_sum, w = 1 wenn w_sum > 1e-4.
 struct HslLut {

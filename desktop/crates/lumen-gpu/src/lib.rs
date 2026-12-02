@@ -12,7 +12,10 @@
 //! `lumen-bench` und `LUMEN_DIAG=frames`. Geometrie (Crop, Winkel, Linse)
 //! und lokale Masken gehen als eigene Uniform-Puffer `Geo` (Bindung 5) und
 //! `Masks` (Bindung 6, `pack_masks`) in den Shader; `Variant` waehlt je
-//! Render die spezifischste Pipeline (`MASK_STAGE`, `TCA_STAGE`).
+//! Render die spezifischste fertige Pipeline (`MASK_STAGE`, `TCA_STAGE`);
+//! `Developer::new` baut nur die Uber-Variante sofort, die uebrigen der
+//! Thread `lumen-pipelines`. Bindung 7 (`mask_raster`) ist die reservierte
+//! Raster-Naht fuer spaetere KI-Masken (Platzhalter, nicht gelesen).
 
 pub mod adapter;
 mod device;
@@ -32,12 +35,12 @@ pub use adapter::{AdapterSummary, is_software_adapter};
 pub use device::{Gpu, SourceTexture, TIMER_FEATURES};
 pub use error::GpuError;
 pub use histogram::{GPU_HISTOGRAM_BINS, GPU_HISTOGRAM_BYTES, GpuHistogram, HistogramPass};
-pub use masks::{LINEAR_BASE, MASK_SLOTS, MaskSlot, Masks, RADIAL_BASE, pack_masks};
+pub use masks::{LINEAR_BASE, MASK_SLOTS, MaskSlot, Masks, RADIAL_BASE, RASTER_BASE, pack_masks};
 pub use params::{
     DevelopParams, Geo, Geometry, HSL_CENTERS, HSL_LUT_SIZE, HslLut, PendingStage, Uniforms,
     output_size, pending_stages,
 };
-pub use pipeline::Developer;
+pub use pipeline::{__warte_auf_abbildung, Developer, PipelineGate, READBACK_TIMEOUT};
 pub use readback::{ReadbackData, ReadbackPass};
 pub use timer::{CORE_WINDOW, CoreWindow, GpuTimer, p95_nearest_rank};
 pub use variant::Variant;

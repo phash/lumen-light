@@ -18,7 +18,9 @@ use golden::{
     drucke_tabelle, golden_root, gpu_fuer_test, load_sets, max_de_pixel, pruefe_gates, read_png,
     read_source, vergleiche,
 };
-use lumen_gpu::{DevelopParams, Developer, SourceTexture, pending_stages};
+use lumen_gpu::{
+    DevelopParams, Developer, Geo, SourceTexture, Variant, pack_masks, pending_stages,
+};
 use lumen_raw::Rgb16Image;
 
 /// R7: Fixtures mit allen Sets.
@@ -218,6 +220,9 @@ fn umsetzbare_sets_treffen_goldens() {
 
     let gpu = gpu_fuer_test();
     let dev = Developer::new(gpu, wgpu::TextureFormat::Rgba8Unorm);
+    // Spec-Entscheidung 31: gegen die spezifische Variante pruefen, die die
+    // App im eingeschwungenen Zustand nutzt.
+    dev.wait_variants();
 
     let dirs = fixture_dirs(&root);
     assert!(
@@ -259,6 +264,15 @@ fn umsetzbare_sets_treffen_goldens() {
             );
             let params = DevelopParams::from_adjustments(&set.adjustments);
             let out = dev.render_to_rgba8(gpu, src, &params).expect("Rendern");
+            assert_eq!(
+                dev.__last_variant(),
+                Variant::for_params(
+                    &Geo::new(&params, img.width, img.height),
+                    &pack_masks(&params.masks)
+                ),
+                "{fixture}/{}: spezifische Variante",
+                set.id
+            );
             if img.height > img.width {
                 portrait_checked = true;
             }

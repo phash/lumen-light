@@ -14,7 +14,8 @@
 //! `heavy` (`heavy_p95`, `heavy_drag_p95`) aus `lumen_gpu::frame_sets` sind
 //! harte Gates, je eine eigene Serie mit eigenem `GpuTimer`. Jede Serie
 //! nennt die Pipeline-Variante, mit der sie gerendert wurde
-//! (`Variant::label`); `Developer::new` baut alle Varianten vorab.
+//! (`Variant::label`); vor der Messung wartet sie auf alle Varianten
+//! (`Developer::wait_variants`), misst also die spezifische.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -405,6 +406,8 @@ pub fn bench_frame(gpu: &Gpu, proxy: &Rgb16Image) -> Result<FrameMeasure, String
     }
     let base = DevelopParams::from_adjustments(&a);
     let dev = Developer::new(gpu, FRAME_FORMAT);
+    // Spec „Pipeline-Varianten“: gemessen wird die spezifische Variante.
+    dev.wait_variants();
     let voll = time_frames(gpu, &dev, proxy, &base)?;
     let drag_edge = drag_proxy_long_edge(proxy.width.max(proxy.height));
     let drag_img = box_downscale(proxy, drag_edge);

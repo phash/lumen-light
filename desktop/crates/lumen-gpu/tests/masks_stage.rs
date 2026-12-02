@@ -105,6 +105,7 @@ fn varianten_gleich_uber() {
         ("beides", &beides, Variant::UBER),
     ];
     let neu = Developer::new(gpu, wgpu::TextureFormat::Rgba8Unorm);
+    neu.wait_variants();
     for (name, p, v) in faelle {
         assert_eq!(spezifisch(p, w, h), v, "{name}: Variante");
         let dev = Developer::__with_variant(gpu, v);
@@ -147,6 +148,7 @@ fn null_maske_bytegleich_ohne() {
         Developer::new(gpu, wgpu::TextureFormat::Rgba8Unorm),
         Developer::__with_variant(gpu, Variant::UBER),
     ] {
+        dev.wait_variants();
         let a = dev.render_to_rgba8(gpu, &src, &ohne).expect("Rendern");
         let b = dev.render_to_rgba8(gpu, &src, &mit).expect("Rendern");
         assert!(a == b, "Null-Maske aendert die Ausgabe");
@@ -164,6 +166,7 @@ fn tca_unter_schwelle_bytegleich() {
         Developer::new(gpu, wgpu::TextureFormat::Rgba8Unorm),
         Developer::__with_variant(gpu, Variant::UBER),
     ] {
+        dev.wait_variants();
         let a = dev.render_to_rgba8(gpu, &src, &ohne).expect("Rendern");
         let b = dev.render_to_rgba8(gpu, &src, &unter).expect("Rendern");
         assert!(a == b, "TCA unter 0,001 aendert die Ausgabe");
@@ -175,6 +178,7 @@ fn bypass_behaelt_geometrie() {
     let gpu = gpu_fuer_test();
     let (_, _, src) = quelle(gpu);
     let dev = Developer::new(gpu, wgpu::TextureFormat::Rgba8Unorm);
+    dev.wait_variants();
     let rendere = |p: &DevelopParams| dev.render_to_rgba8(gpu, &src, p).expect("Rendern");
     let verlauf = maske(
         MaskShape::Linear(LinearMask {
@@ -213,6 +217,7 @@ fn n3_set_unveraendert() {
     let (w, h, src) = quelle(gpu);
     let (de_modus, de_grenze) = de_aus_env();
     let dev = Developer::new(gpu, wgpu::TextureFormat::Rgba8Unorm);
+    dev.wait_variants();
     let p = basis();
     assert_eq!(spezifisch(&p, w, h), Variant::PLAIN);
     let out = dev.render_to_rgba8(gpu, &src, &p).expect("Rendern");

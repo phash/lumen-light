@@ -1,7 +1,9 @@
 //! Render-Pipeline fuer `develop.wgsl`.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 use lumen_core::adjustments::Adjustments;
 use lumen_core::tone_curve::{TONE_CURVE_LUT_SIZE, compute_tone_curve_lut};
@@ -10,12 +12,215 @@ use wgpu::util::DeviceExt;
 use crate::device::{Gpu, SourceTexture};
 use crate::error::GpuError;
 use crate::masks::{Masks, pack_masks};
-use crate::params::{DevelopParams, Geo, HslLut, Uniforms};
+use crate::params::{DevelopParams, Geo, HslLut, Uniforms, output_size};
 use crate::shader::develop_wgsl;
 use crate::timer::GpuTimer;
 use crate::variant::Variant;
 
 const READBACK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+/// Hoechstens so lange wartet `render_to_rgba8` auf die GPU und danach auf
+/// den Abbild-Callback (Spec N4 „`render_to_rgba8`“, Entscheidung 18).
+pub const READBACK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Name des Threads, der die uebrigen Varianten baut.
+const PIPELINE_THREAD: &str = "lumen-pipelines";
+
+/// Develop-Pipelines je Variante, Index `Variant::index()`.
+type Slots = [Option<wgpu::RenderPipeline>; Variant::COUNT];
+
+/// Ergebnis von `poll(Wait)` und Abbild-Kanal -> Readback-Ergebnis.
+///
+/// `PollError::Timeout` und ein Kanal, der nach `timeout` nichts geliefert
+/// hat, werden `GpuError::ReadbackTimeout`; sonst `Readback` mit Text. Nur
+/// fuer `render_to_rgba8` und dessen Test (`readback_timeout_ist_fehler`).
+#[doc(hidden)]
+pub fn __warte_auf_abbildung<E: std::fmt::Display>(
+    poll: Result<wgpu::PollStatus, wgpu::PollError>,
+    rx: &mpsc::Receiver<Result<(), E>>,
+    timeout: Duration,
+) -> Result<(), GpuError> {
+    match poll {
+        Ok(_) => {}
+        Err(wgpu::PollError::Timeout) => return Err(GpuError::ReadbackTimeout),
+        Err(e) => return Err(GpuError::Readback(format!("Warten auf die GPU: {e}"))),
+    }
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(GpuError::Readback(format!("Puffer nicht abbildbar: {e}"))),
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(GpuError::ReadbackTimeout),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(GpuError::Readback("Puffer wurde nicht abgebildet".into()))
+        }
+    }
+}
+
+/// Gesperrt lesen; ein Panik-Abbruch hinterlaesst hier nur Kopien/Zaehler.
+fn sperre<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Nur Tests: haelt den Thread `lumen-pipelines` an, bis `release` (oder
+/// das Ende dieses Werts) ihn freigibt (`Developer::__new_paused`).
+#[doc(hidden)]
+pub struct PipelineGate(Arc<(Mutex<bool>, Condvar)>);
+
+impl PipelineGate {
+    fn new() -> PipelineGate {
+        PipelineGate(Arc::new((Mutex::new(false), Condvar::new())))
+    }
+
+    /// Gibt den Thread frei (mehrfach aufrufbar).
+    pub fn release(&self) {
+        *sperre(&self.0.0) = true;
+        self.0.1.notify_all();
+    }
+}
+
+impl Drop for PipelineGate {
+    /// Ein vergessenes `release` darf den Thread nicht ewig blockieren.
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// Wartet im Thread `lumen-pipelines` auf die Freigabe.
+fn warte_auf_freigabe(gate: &(Mutex<bool>, Condvar)) {
+    let mut frei = sperre(&gate.0);
+    while !*frei {
+        frei = gate.1.wait(frei).unwrap_or_else(PoisonError::into_inner);
+    }
+}
+
+/// Eine Develop-Pipeline aus `module` mit den Override-Konstanten
+/// `constants` (nur Fragment-Stufe; der Vertex-Shader liest keine).
+fn develop_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    module: &wgpu::ShaderModule,
+    format: wgpu::TextureFormat,
+    label: &str,
+    constants: &[(&str, f64)],
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some("fs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants,
+                ..Default::default()
+            },
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+/// Pipeline einer Variante (Override-Konstanten `Variant::overrides` plus
+/// `extra`). Override-Konstanten sind seit N4 Produktion.
+fn varianten_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    module: &wgpu::ShaderModule,
+    format: wgpu::TextureFormat,
+    v: Variant,
+    extra: &[(&str, f64)],
+) -> wgpu::RenderPipeline {
+    let mut c = v.overrides();
+    c.extend_from_slice(extra);
+    develop_pipeline(device, layout, module, format, v.label(), &c)
+}
+
+/// Alles, was der Thread `lumen-pipelines` braucht (wgpu-Objekte sind
+/// `Clone + Send + Sync`).
+struct Hintergrund {
+    device: wgpu::Device,
+    layout: wgpu::PipelineLayout,
+    module: wgpu::ShaderModule,
+    format: wgpu::TextureFormat,
+    slots: Arc<Mutex<Slots>>,
+    notes: Arc<Mutex<Vec<String>>>,
+    gate: Option<Arc<(Mutex<bool>, Condvar)>>,
+    /// Fehlerinjektion (`__new_failing`): diese Variante scheitert.
+    fail: Option<Variant>,
+}
+
+impl Hintergrund {
+    /// Baut alle Varianten ausser Uber nacheinander. Ein Fehler (wgpu-
+    /// Validierung, Treiber) laesst den Platz leer; dann rendert Uber.
+    fn run(self) {
+        if let Some(g) = &self.gate {
+            warte_auf_freigabe(g);
+        }
+        for v in Variant::ALL {
+            if v == Variant::UBER {
+                continue;
+            }
+            match self.baue(v) {
+                Ok(p) => sperre(&self.slots)[v.index()] = Some(p),
+                Err(e) => notiere(&self.notes, v, &e),
+            }
+        }
+    }
+
+    fn baue(&self, v: Variant) -> Result<wgpu::RenderPipeline, String> {
+        if self.fail == Some(v) {
+            return Err("Fehlerinjektion (Test)".into());
+        }
+        // Fehler-Scopes gelten je Thread: Validierung innen, Treiber aussen.
+        let intern = self.device.push_error_scope(wgpu::ErrorFilter::Internal);
+        let validierung = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let p = varianten_pipeline(
+            &self.device,
+            &self.layout,
+            &self.module,
+            self.format,
+            v,
+            &[],
+        );
+        let fehler_v = pollster::block_on(validierung.pop());
+        let fehler_i = pollster::block_on(intern.pop());
+        match fehler_v.or(fehler_i) {
+            None => Ok(p),
+            Some(e) => Err(e.to_string()),
+        }
+    }
+}
+
+/// Baufehler auf stderr und in `pipeline_notes` (fuer `LUMEN_DIAG`).
+fn notiere(notes: &Mutex<Vec<String>>, v: Variant, grund: &str) {
+    let text = format!(
+        "Pipeline {} nicht gebaut, Uber-Variante bleibt: {grund}",
+        v.label()
+    );
+    eprintln!("lumen-gpu: {text}");
+    sperre(notes).push(text);
+}
+
+/// Was beim Hochladen von `Geo`/`Masks` zuletzt geschrieben wurde.
+#[derive(Default)]
+struct UploadState {
+    geo: Option<Geo>,
+    masks: Option<Masks>,
+    geo_uploads: u64,
+    mask_uploads: u64,
+}
 
 /// Identitaets-LUT (Eintrag i = i), wie die WebGL-Textur beim Anlegen.
 fn identity_lut() -> [u8; TONE_CURVE_LUT_SIZE] {
@@ -62,15 +267,28 @@ struct LutState {
 /// Der Shader schreibt sRGB-kodierte Werte (wie WebGL in den RGBA8-
 /// Drawingbuffer). Ziel-Formate mit `*Srgb` wuerden ein zweites Mal kodieren.
 ///
-/// Pipelines je `Variant` (N4): `new` baut alle `Variant::COUNT` im
-/// Ausgabeformat synchron (Task 7 verlegt drei davon auf einen
-/// Hintergrund-Thread) und waehlt je Render `Variant::for_params`.
+/// Pipelines je `Variant` (N4, Spec „Pipeline-Varianten“): `new` baut nur
+/// `Variant::UBER` im Ausgabeformat synchron; die uebrigen
+/// `Variant::COUNT - 1` baut der Thread `lumen-pipelines`. Jeder Render
+/// nimmt die spezifischste **fertige** Variante (`Variant::for_params`),
+/// sonst Uber. `render_to_rgba8` mit abweichendem Ausgabeformat baut beim
+/// ersten Aufruf nur Uber im Readback-Format dazu.
 pub struct Developer {
     /// Develop-Pipelines im Ausgabeformat, Index `Variant::index()`.
-    /// `None` = nicht gebaut; dann rendert die Uber-Variante.
-    pipelines: [Option<wgpu::RenderPipeline>; Variant::COUNT],
-    /// Uber-Variante fuer `render_to_rgba8`, falls `out_format` abweicht.
-    readback_pipeline: Option<wgpu::RenderPipeline>,
+    /// `None` = (noch) nicht gebaut; dann rendert die Uber-Variante.
+    pipelines: Arc<Mutex<Slots>>,
+    /// Thread `lumen-pipelines`, bis `wait_variants` ihn abholt.
+    builder: Mutex<Option<JoinHandle<()>>>,
+    /// Baufehler des Threads (`pipeline_notes`).
+    notes: Arc<Mutex<Vec<String>>>,
+    /// Uber-Variante fuer `render_to_rgba8`, falls `out_format` abweicht;
+    /// beim ersten Bedarf gebaut.
+    readback_pipeline: OnceLock<wgpu::RenderPipeline>,
+    out_format: wgpu::TextureFormat,
+    module: wgpu::ShaderModule,
+    pipeline_layout: wgpu::PipelineLayout,
+    /// Bindungsnummern des Layouts (`__layout_bindings`).
+    layout_bindings: Vec<u32>,
     /// Nur Tests/Statistik: immer genau diese Variante (`__with_variant`,
     /// `__with_overrides`, `__from_wgsl`).
     forced: Option<Variant>,
@@ -83,6 +301,13 @@ pub struct Developer {
     geo: wgpu::Buffer,
     /// Lokale Masken (`Masks`, Binding 6).
     masks: wgpu::Buffer,
+    /// Zuletzt hochgeladene `Geo`/`Masks`; geschrieben wird nur bei
+    /// geaenderten Bytes (Entscheidung des Spec-Autors 6).
+    upload_state: Mutex<UploadState>,
+    /// Raster-Naht (Binding 7): 1x1x1 `R8Unorm`, Wert 0, als `D2Array`-
+    /// Sicht. Nicht gelesen; spaeter die Rastermasken-Layer.
+    _raster: wgpu::Texture,
+    raster_view: wgpu::TextureView,
     /// HSL-Mischer-Tabelle (`HslLut`, Binding 3).
     hsl_lut: wgpu::Buffer,
     /// Tonkurven-LUT gepackt als 257x1 `Rg8Unorm` (`packed_curve_lut`,
@@ -97,9 +322,12 @@ pub struct Developer {
 
 /// Was `build` an Pipelines anlegt.
 enum Bau<'a> {
-    /// Alle Varianten im Ausgabeformat, dazu die Uber-Variante im
-    /// Readback-Format, falls es abweicht (`new`).
-    Alle,
+    /// Uber sofort, die uebrigen Varianten im Thread `lumen-pipelines`
+    /// (`new`); `gate` haelt den Thread an, `fail` laesst eine scheitern.
+    Alle {
+        gate: Option<Arc<(Mutex<bool>, Condvar)>>,
+        fail: Option<Variant>,
+    },
     /// Genau eine Pipeline im Readback-Format, immer benutzt; `extra` sind
     /// zusaetzliche Override-Konstanten (z. B. `HSL_STAGE`).
     Eine {
@@ -113,7 +341,85 @@ enum Bau<'a> {
 
 impl Developer {
     pub fn new(gpu: &Gpu, out_format: wgpu::TextureFormat) -> Developer {
-        Self::build(gpu, out_format, Bau::Alle)
+        Self::build(
+            gpu,
+            out_format,
+            Bau::Alle {
+                gate: None,
+                fail: None,
+            },
+        )
+    }
+
+    /// Nur Tests/Bench: wartet, bis der Thread `lumen-pipelines` fertig ist
+    /// (alle Varianten gebaut oder gescheitert). Danach waehlt jeder Render
+    /// die spezifische Variante, wie die App im eingeschwungenen Zustand.
+    pub fn wait_variants(&self) {
+        let handle = sperre(&self.builder).take();
+        if let Some(h) = handle
+            && h.join().is_err()
+        {
+            sperre(&self.notes).push(format!("Thread {PIPELINE_THREAD} abgebrochen"));
+        }
+    }
+
+    /// Baufehler der Varianten seit `new` (Text je Variante, auch auf
+    /// stderr); leer = alles gebaut. Fuer `LUMEN_DIAG`.
+    pub fn pipeline_notes(&self) -> Vec<String> {
+        sperre(&self.notes).clone()
+    }
+
+    /// Nur Tests: wie `new` im Ausgabeformat `Rgba8Unorm`, aber der Thread
+    /// `lumen-pipelines` wartet auf `PipelineGate::release`.
+    #[doc(hidden)]
+    pub fn __new_paused(gpu: &Gpu) -> (Developer, PipelineGate) {
+        let gate = PipelineGate::new();
+        let dev = Self::build(
+            gpu,
+            READBACK_FORMAT,
+            Bau::Alle {
+                gate: Some(Arc::clone(&gate.0)),
+                fail: None,
+            },
+        );
+        (dev, gate)
+    }
+
+    /// Nur Tests (Fehlerinjektion): wie `new` im Ausgabeformat
+    /// `Rgba8Unorm`, aber der Bau von `fail` scheitert. Uber wird synchron
+    /// gebaut und kann nicht scheitern.
+    #[doc(hidden)]
+    pub fn __new_failing(gpu: &Gpu, fail: Variant) -> Developer {
+        assert_ne!(fail, Variant::UBER, "Uber wird synchron gebaut");
+        Self::build(
+            gpu,
+            READBACK_FORMAT,
+            Bau::Alle {
+                gate: None,
+                fail: Some(fail),
+            },
+        )
+    }
+
+    /// Nur Tests: Zahl der gebauten Develop-Pipelines (Varianten im
+    /// Ausgabeformat plus ggf. die Readback-Uber).
+    #[doc(hidden)]
+    pub fn __pipeline_count(&self) -> usize {
+        let varianten = sperre(&self.pipelines).iter().flatten().count();
+        varianten + usize::from(self.readback_pipeline.get().is_some())
+    }
+
+    /// Nur Tests: Bindungsnummern des Bind-Group-Layouts.
+    #[doc(hidden)]
+    pub fn __layout_bindings(&self) -> Vec<u32> {
+        self.layout_bindings.clone()
+    }
+
+    /// Nur Tests: wie oft `Geo` und `Masks` seit `new` hochgeladen wurden.
+    #[doc(hidden)]
+    pub fn __uniform_uploads(&self) -> (u64, u64) {
+        let st = sperre(&self.upload_state);
+        (st.geo_uploads, st.mask_uploads)
     }
 
     /// Nur fuer Tests: Uber-Variante mit zusaetzlich gesetzten WGSL-
@@ -171,148 +477,154 @@ impl Developer {
             label: Some("develop.wgsl"),
             source: wgpu::ShaderSource::Wgsl(quelle.into()),
         });
-        let layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("develop-bgl"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: wgpu::BufferSize::new(
-                                std::mem::size_of::<Uniforms>() as u64,
-                            ),
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 3,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: wgpu::BufferSize::new(
-                                std::mem::size_of::<HslLut>() as u64
-                            ),
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 4,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    // Geo: der Vertex-Shader liest die UV-Matrix, der Fragment-
-                    // Shader Linse und Flags.
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 5,
-                        visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: wgpu::BufferSize::new(
-                                std::mem::size_of::<Geo>() as u64
-                            ),
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 6,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: wgpu::BufferSize::new(
-                                std::mem::size_of::<Masks>() as u64
-                            ),
-                        },
-                        count: None,
-                    },
-                ],
-            });
+        let entries = [
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<Uniforms>() as u64),
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<HslLut>() as u64),
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            // Geo: der Vertex-Shader liest die UV-Matrix, der Fragment-
+            // Shader Linse und Flags.
+            wgpu::BindGroupLayoutEntry {
+                binding: 5,
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<Geo>() as u64),
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 6,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<Masks>() as u64),
+                },
+                count: None,
+            },
+            // Raster-Naht (N4): Platzhalter, nicht gelesen.
+            wgpu::BindGroupLayoutEntry {
+                binding: 7,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2Array,
+                    multisampled: false,
+                },
+                count: None,
+            },
+        ];
+        let layout_bindings = entries.iter().map(|e| e.binding).collect();
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("develop-bgl"),
+            entries: &entries,
+        });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("develop-pl"),
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let make = |format: wgpu::TextureFormat, label: &str, constants: &[(&str, f64)]| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &module,
-                    entry_point: Some("vs_main"),
-                    // Der Vertex-Shader liest keine Override-Konstante.
-                    compilation_options: Default::default(),
-                    buffers: &[],
-                },
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some("fs_main"),
-                    compilation_options: wgpu::PipelineCompilationOptions {
-                        constants,
-                        ..Default::default()
-                    },
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        // Override-Konstanten sind seit N4 Produktion: jede Variante setzt
-        // MASK_STAGE und TCA_STAGE (`Variant::overrides`).
-        let mit_variante = |format, v: Variant, extra: &[(&str, f64)]| {
-            let mut c = v.overrides();
-            c.extend_from_slice(extra);
-            make(format, v.label(), &c)
-        };
-        let mut pipelines: [Option<wgpu::RenderPipeline>; Variant::COUNT] = Default::default();
-        let mut readback_pipeline = None;
+        let slots: Arc<Mutex<Slots>> = Arc::default();
+        let notes: Arc<Mutex<Vec<String>>> = Arc::default();
+        let mut builder = None;
         let mut forced = None;
         match bau {
-            Bau::Alle => {
-                for v in Variant::ALL {
-                    pipelines[v.index()] = Some(mit_variante(out_format, v, &[]));
+            Bau::Alle { gate, fail } => {
+                // Uber sofort: korrekt fuer jede Eingabe.
+                sperre(&slots)[Variant::UBER.index()] = Some(varianten_pipeline(
+                    device,
+                    &pipeline_layout,
+                    &module,
+                    out_format,
+                    Variant::UBER,
+                    &[],
+                ));
+                let hintergrund = Hintergrund {
+                    device: device.clone(),
+                    layout: pipeline_layout.clone(),
+                    module: module.clone(),
+                    format: out_format,
+                    slots: Arc::clone(&slots),
+                    notes: Arc::clone(&notes),
+                    gate,
+                    fail,
+                };
+                match std::thread::Builder::new()
+                    .name(PIPELINE_THREAD.into())
+                    .spawn(move || hintergrund.run())
+                {
+                    Ok(h) => builder = Some(h),
+                    Err(e) => {
+                        let text = format!("Thread {PIPELINE_THREAD} nicht gestartet: {e}");
+                        eprintln!("lumen-gpu: {text}");
+                        sperre(&notes).push(text);
+                    }
                 }
-                readback_pipeline = (out_format != READBACK_FORMAT)
-                    .then(|| mit_variante(READBACK_FORMAT, Variant::UBER, &[]));
             }
             Bau::Eine { variante, extra } => {
-                pipelines[variante.index()] = Some(mit_variante(out_format, variante, extra));
+                sperre(&slots)[variante.index()] = Some(varianten_pipeline(
+                    device,
+                    &pipeline_layout,
+                    &module,
+                    out_format,
+                    variante,
+                    extra,
+                ));
                 forced = Some(variante);
             }
             Bau::Quelle(_) => {
-                pipelines[Variant::UBER.index()] = Some(make(out_format, "develop-wgsl", &[]));
+                sperre(&slots)[Variant::UBER.index()] = Some(develop_pipeline(
+                    device,
+                    &pipeline_layout,
+                    &module,
+                    out_format,
+                    "develop-wgsl",
+                    &[],
+                ));
                 forced = Some(Variant::UBER);
             }
         }
@@ -370,9 +682,44 @@ impl Developer {
             &packed_curve_lut(&identity_lut()),
         );
         let curve_view = curve_lut.create_view(&wgpu::TextureViewDescriptor::default());
+        // Raster-Naht: 1x1x1 R8Unorm mit 0. Die Standardsicht einer
+        // 1-Layer-Textur waere D2 und passte nicht zu texture_2d_array.
+        let raster = device.create_texture_with_data(
+            &gpu.queue,
+            &wgpu::TextureDescriptor {
+                label: Some("develop-mask-raster"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            &[0],
+        );
+        let raster_view = raster.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("develop-mask-raster"),
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
         Developer {
-            pipelines,
-            readback_pipeline,
+            pipelines: slots,
+            builder: Mutex::new(builder),
+            notes,
+            readback_pipeline: OnceLock::new(),
+            out_format,
+            module,
+            pipeline_layout,
+            layout_bindings,
+            upload_state: Mutex::new(UploadState::default()),
+            _raster: raster,
+            raster_view,
             forced,
             last_variant: AtomicUsize::new(Variant::UBER.index()),
             layout,
@@ -489,12 +836,15 @@ impl Developer {
         Ok(())
     }
 
-    /// Rendert in Quellgroesse und liest RGBA8 zurueck (Zeilen von oben).
-    /// Weicht das Ausgabeformat von `Rgba8Unorm` ab, rendert die Uber-
-    /// Variante im Readback-Format, sonst die spezifische Variante.
+    /// Rendert in `output_size(src, p)` (Crop-Groesse) und liest RGBA8
+    /// zurueck (Zeilen von oben). Weicht das Ausgabeformat von `Rgba8Unorm`
+    /// ab, rendert die Uber-Variante im Readback-Format (beim ersten Aufruf
+    /// gebaut), sonst die spezifischste fertige Variante.
     ///
-    /// Fehler beim Abbilden oder Warten werden `Readback`, ausser das Geraet
-    /// ist inzwischen verloren (`DeviceLost`).
+    /// Wartet hoechstens `READBACK_TIMEOUT` auf die GPU und danach auf den
+    /// Abbild-Callback (`ReadbackTimeout`). Andere Fehler beim Abbilden oder
+    /// Warten werden `Readback`; ist das Geraet inzwischen verloren, gewinnt
+    /// `DeviceLost`.
     pub fn render_to_rgba8(
         &self,
         gpu: &Gpu,
@@ -502,7 +852,7 @@ impl Developer {
         p: &DevelopParams,
     ) -> Result<Vec<u8>, GpuError> {
         gpu.check_lost()?;
-        let (w, h) = (src.width, src.height);
+        let [w, h] = output_size(src.width, src.height, p);
         let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("develop-readback-target"),
             size: wgpu::Extent3d {
@@ -535,16 +885,19 @@ impl Developer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("develop-readback"),
             });
-        self.encode(
-            gpu,
-            self.readback_pipeline.as_ref(),
-            &mut encoder,
-            src,
-            p,
-            &view,
-            [w, h],
-            None,
-        );
+        let readback = (self.out_format != READBACK_FORMAT).then(|| {
+            self.readback_pipeline.get_or_init(|| {
+                varianten_pipeline(
+                    &gpu.device,
+                    &self.pipeline_layout,
+                    &self.module,
+                    READBACK_FORMAT,
+                    Variant::UBER,
+                    &[],
+                )
+            })
+        });
+        self.encode(gpu, readback, &mut encoder, src, p, &view, [w, h], None);
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &target,
@@ -566,7 +919,7 @@ impl Developer {
                 depth_or_array_layers: 1,
             },
         );
-        gpu.queue.submit([encoder.finish()]);
+        let submission = gpu.queue.submit([encoder.finish()]);
         let slice = buffer.slice(..);
         let (tx, rx) = mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| {
@@ -574,18 +927,18 @@ impl Developer {
             let _ = tx.send(r);
         });
         // Bevorzugt DeviceLost, wenn der Callback den Verlust inzwischen meldet.
-        let fehler = |text: String| gpu.check_lost().err().unwrap_or(GpuError::Readback(text));
-        gpu.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|e| fehler(format!("Warten auf die GPU: {e}")))?;
-        match rx.try_recv() {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => return Err(fehler(format!("Puffer nicht abbildbar: {e}"))),
-            Err(_) => return Err(fehler("Puffer wurde nicht abgebildet".into())),
-        }
+        let fehler = |e: GpuError| gpu.check_lost().err().unwrap_or(e);
+        // Nie unbegrenzt: ein verlorener Callback oder eine haengende GPU
+        // wird nach READBACK_TIMEOUT ein Fehler (vorher `wait_indefinitely`
+        // plus `try_recv`, Wettlauf aus dem N3-Ledger).
+        let poll = gpu.device.poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: Some(READBACK_TIMEOUT),
+        });
+        __warte_auf_abbildung(poll, &rx, READBACK_TIMEOUT).map_err(fehler)?;
         let mapped = slice
             .get_mapped_range()
-            .map_err(|e| fehler(format!("Puffer nicht lesbar: {e}")))?;
+            .map_err(|e| fehler(GpuError::Readback(format!("Puffer nicht lesbar: {e}"))))?;
         let mut out = Vec::with_capacity((row * h) as usize);
         for y in 0..h as usize {
             let start = y * padded as usize;
@@ -597,23 +950,41 @@ impl Developer {
     }
 
     /// Pipeline fuer gepackte Parameter: die erzwungene Variante, sonst die
-    /// spezifischste gebaute (`Variant::for_params`), sonst Uber. Merkt
+    /// spezifischste fertige (`Variant::for_params`), sonst Uber. Merkt
     /// sich die Wahl fuer `__last_variant`.
-    fn pipeline_fuer(&self, geo: &Geo, masks: &Masks) -> &wgpu::RenderPipeline {
+    fn pipeline_fuer(&self, geo: &Geo, masks: &Masks) -> wgpu::RenderPipeline {
         let wunsch = self
             .forced
             .unwrap_or_else(|| Variant::for_params(geo, masks));
-        let (v, pipeline) = match &self.pipelines[wunsch.index()] {
-            Some(p) => (wunsch, p),
+        let slots = sperre(&self.pipelines);
+        let (v, pipeline) = match &slots[wunsch.index()] {
+            Some(p) => (wunsch, p.clone()),
             None => (
                 Variant::UBER,
-                self.pipelines[Variant::UBER.index()]
-                    .as_ref()
+                slots[Variant::UBER.index()]
+                    .clone()
                     .expect("Uber-Variante ist immer gebaut"),
             ),
         };
         self.last_variant.store(v.index(), Ordering::Relaxed);
         pipeline
+    }
+
+    /// Schreibt `Geo`/`Masks` nur, wenn sich ihre Bytes geaendert haben.
+    fn upload_geo_masks(&self, gpu: &Gpu, geo: &Geo, masks: &Masks) {
+        let mut st = sperre(&self.upload_state);
+        if st.geo.as_ref().map(bytemuck::bytes_of) != Some(bytemuck::bytes_of(geo)) {
+            gpu.queue
+                .write_buffer(&self.geo, 0, bytemuck::bytes_of(geo));
+            st.geo = Some(*geo);
+            st.geo_uploads += 1;
+        }
+        if st.masks.as_ref().map(bytemuck::bytes_of) != Some(bytemuck::bytes_of(masks)) {
+            gpu.queue
+                .write_buffer(&self.masks, 0, bytemuck::bytes_of(masks));
+            st.masks = Some(*masks);
+            st.mask_uploads += 1;
+        }
     }
 
     /// `readback`: Uber-Pipeline im Readback-Format (`render_to_rgba8` bei
@@ -633,18 +1004,14 @@ impl Developer {
         let uniforms = Uniforms::new(p, size);
         gpu.queue
             .write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&uniforms));
-        // Geo und Masks bei jedem Render (Upload nur bei Aenderung: Task 7).
         let geo = Geo::new(p, src.width, src.height);
         let masks = pack_masks(&p.masks);
-        gpu.queue
-            .write_buffer(&self.geo, 0, bytemuck::bytes_of(&geo));
-        gpu.queue
-            .write_buffer(&self.masks, 0, bytemuck::bytes_of(&masks));
+        self.upload_geo_masks(gpu, &geo, &masks);
         let pipeline = match readback {
             Some(r) => {
                 self.last_variant
                     .store(Variant::UBER.index(), Ordering::Relaxed);
-                r
+                r.clone()
             }
             None => self.pipeline_fuer(&geo, &masks),
         };
@@ -686,6 +1053,10 @@ impl Developer {
                     binding: 6,
                     resource: self.masks.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::TextureView(&self.raster_view),
+                },
             ],
         });
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -704,7 +1075,7 @@ impl Developer {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_pipeline(pipeline);
+        pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &bind_group, &[]);
         pass.draw(0..3, 0..1);
     }
