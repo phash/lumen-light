@@ -29,10 +29,13 @@ use lumen_core::edit_state::ImageEditState;
 use lumen_core::editor::keys::cmd;
 use lumen_core::editor::slider_keys::SliderSpec;
 use lumen_core::editor::view::{PAN_STEP_PX, View, uv_to_texel};
-use lumen_core::editor::{AdjustmentsInput, EditorState};
+use lumen_core::editor::{AdjustmentsInput, EditorState, LensPartial, LensSource};
 use lumen_core::histogram::HistogramBins;
 use lumen_core::history::Millis as CoreMillis;
-use lumen_gpu::{DevelopParams, ReadbackData};
+use lumen_core::lens::LensCorrection;
+use lumen_core::mask::{LocalAdjKey, MaskId, MaskKind};
+use lumen_core::transform::{AspectRatio, CropRect};
+use lumen_gpu::{DevelopParams, Geometry, ReadbackData};
 use lumen_raw::{DecoderRegistry, OpenOptions, RawError, proxy_long_edge};
 use lumen_sidecar::{Fingerprint, Loaded, SidecarStore};
 
@@ -231,8 +234,20 @@ pub struct LumenApp<R: Renderer> {
     image_rect: Option<egui::Rect>,
     /// Ein Zeiger-Ziehen an einem Bearbeitungs-Widget laeuft (Drag-Proxy).
     drag: bool,
-    /// `out_before` braucht einen Bypass-Render (Vergleich an, Proxy neu).
+    /// `out_before` braucht einen Bypass-Render (Vergleich an, Proxy neu,
+    /// Geometrie/Linse geaendert, Zielgroesse gewechselt).
     before_dirty: bool,
+    /// Ziel und Parameter des letzten gelungenen Renders des angezeigten
+    /// Ziels (Spec „Render überspringen“); `None` nach Bildwechsel bzw. neuem
+    /// Proxy.
+    last_render: Option<(Target, DevelopParams)>,
+    /// Geometrie-Stand beim letzten Render (`before_dirty` bei Aenderung).
+    geo_seen: Option<GeoKey>,
+    /// Der Crop-Modus wurde eben verlassen: nach dem Render den Schwenk
+    /// klemmen bzw. bei OOM den Modus wieder einschalten.
+    crop_leaving: bool,
+    /// Im naechsten `ui()` den Schwenk auf die neue Bildgroesse klemmen.
+    pan_klemmen: bool,
     /// Gewuenschter Readback, gestellt im naechsten `logic()`.
     readback_wanted: Option<(ReadbackPurpose, ReadbackRequest)>,
     /// Readback unterwegs.
@@ -287,6 +302,10 @@ pub struct LumenApp<R: Renderer> {
     /// kommt dazu.
     diag_logic: Option<Duration>,
 }
+
+/// Geometrie, die die Vorher-Seite betrifft: Zuschnitt, Winkel (Bits, damit
+/// NaN sich selbst gleicht), Linse, Crop-Modus.
+type GeoKey = (CropRect, u64, LensCorrection, bool);
 
 /// Schriften, Thema und egui-Optionen (Spec „Zoom und Schwenken“: kein
 /// UI-Zoom per Tastatur, sonst kaeme Strg+0 nie an).
@@ -385,6 +404,10 @@ impl<R: Renderer> LumenApp<R> {
             image_rect: None,
             drag: false,
             before_dirty: false,
+            last_render: None,
+            geo_seen: None,
+            crop_leaving: false,
+            pan_klemmen: false,
             readback_wanted: None,
             readback_pending: None,
             histogram: None,
@@ -873,6 +896,104 @@ impl<R: Renderer> LumenApp<R> {
         self.drag
     }
 
+    /// `out_before` wartet auf einen Bypass-Render (Test, Diagnose).
+    pub fn before_dirty(&self) -> bool {
+        self.before_dirty
+    }
+
+    /// Parameter des Develop-Passes aus dem ganzen Zustand (Spec „App“):
+    /// Regler, Geometrie und Masken; im Crop-Modus ist der Zuschnitt
+    /// Identitaet (das ganze gedrehte Bild ist sichtbar).
+    pub fn develop_params(&self, bypass: bool) -> DevelopParams {
+        let s = &self.state;
+        let crop = if self.view_ui.crop_mode {
+            CropRect::default()
+        } else {
+            s.crop_rect
+        };
+        DevelopParams::from_adjustments(&s.adjustments)
+            .with_bypass(bypass)
+            .with_geometry(Geometry {
+                crop,
+                straighten_angle: s.straighten_angle,
+                lens: s.lens_correction,
+            })
+            .with_masks(s.masks.clone())
+    }
+
+    /// Crop-Modus ein/aus (nicht im Verlauf). Einschalten nur mit
+    /// bearbeitbarem Bild. Verlassen rendert mit dem Zuschnitt (neue
+    /// Zielgroesse) und klemmt danach den Schwenk; scheitert die
+    /// Ziel-Anlage am Grafikspeicher, bleibt der Modus an.
+    pub fn set_crop_mode(&mut self, on: bool) {
+        if self.view_ui.crop_mode == on || (on && !self.editable()) {
+            return;
+        }
+        self.view_ui.crop_mode = on;
+        self.crop_leaving = !on;
+        self.dirty = true;
+        let now = self.clock.now();
+        self.interaction(now);
+    }
+
+    /// Seitenverhaeltnis des Zuschnitts (Sitzungszustand, Builder-Ruling 12).
+    /// Aendert keine Render-Parameter.
+    pub fn set_aspect(&mut self, a: AspectRatio) {
+        if self.view_ui.aspect != a {
+            self.view_ui.aspect = a;
+            self.dirty = true;
+        }
+    }
+
+    /// Eine Aktion des Editor-Zustands mit Verlaufsschritt: rendern,
+    /// Autosave, Interaktion.
+    fn edit(&mut self, f: impl FnOnce(&mut EditorState, CoreMillis)) {
+        if !self.editable() {
+            return;
+        }
+        let now = self.clock.now();
+        f(&mut self.state, CoreMillis(now));
+        self.dirty = true;
+        self.edited = true;
+        self.interaction(now);
+    }
+
+    /// Zuschnitt in Quell-UV (`set_crop_rect`, klemmt auf Mindestgroesse).
+    pub fn set_crop_rect(&mut self, r: CropRect) {
+        self.edit(|s, now| s.set_crop_rect(r, now));
+    }
+
+    /// Begradigungswinkel in Radiant (`set_straighten_angle`, +-10 Grad).
+    pub fn set_straighten_angle(&mut self, a: f64) {
+        self.edit(|s, now| s.set_straighten_angle(a, now));
+    }
+
+    /// Objektivkorrektur von Hand (`LensSource::Manual`).
+    pub fn set_lens_correction(&mut self, partial: LensPartial) {
+        self.edit(|s, now| s.set_lens_correction(partial, LensSource::Manual, now));
+    }
+
+    /// Neue Maske der Art `kind` (gewaehlt); `None` bei voller Art.
+    pub fn add_mask(&mut self, kind: MaskKind) -> Option<MaskId> {
+        let mut id = None;
+        self.edit(|s, now| id = s.add_mask(kind, now));
+        id
+    }
+
+    /// Maskenauswahl (kein Verlauf, keine Render-Parameter).
+    pub fn select_mask(&mut self, id: Option<&MaskId>) {
+        if !self.editable() {
+            return;
+        }
+        self.state.select_mask(id);
+        self.dirty = true;
+    }
+
+    /// Lokaler Regler einer Maske.
+    pub fn set_mask_local_adjustment(&mut self, id: &MaskId, key: LocalAdjKey, v: f64) {
+        self.edit(|s, now| s.set_mask_local_adjustment(id, key, v, now));
+    }
+
     /// Beschreibungen der Seitenleiste (Test, Diagnose).
     pub fn panel_cache(&self) -> &PanelCache {
         &self.panels
@@ -1086,6 +1207,10 @@ impl<R: Renderer> LumenApp<R> {
         self.histogram_wait = false;
         self.drag = false;
         self.before_dirty = false;
+        self.last_render = None;
+        self.geo_seen = None;
+        self.crop_leaving = false;
+        self.pan_klemmen = false;
         self.image_rect = None;
         self.dirty = false;
         self.banners.retain(|b| !b.kind.per_image());
@@ -1578,9 +1703,11 @@ impl<R: Renderer> LumenApp<R> {
                     self.remember_folder();
                 }
                 if kind == PreparedKind::Proxy {
-                    // Neuer Proxy: auch die Vorher-Seite neu (Spec „Vergleich“).
+                    // Neuer Proxy: auch die Vorher-Seite neu (Spec „Vergleich“),
+                    // der letzte Render gilt nicht mehr.
                     self.dirty = true;
                     self.before_dirty = true;
+                    self.last_render = None;
                 }
             }
             LoaderEvent::PrepareFailed { generation, error } => {
@@ -1593,7 +1720,7 @@ impl<R: Renderer> LumenApp<R> {
                 }
                 self.clear_stale();
                 self.remove_banner(BannerKind::Decoding);
-                self.set_banner(Banner::error(error.0));
+                self.set_banner(Banner::error(error.text));
             }
         }
     }
@@ -2114,14 +2241,34 @@ impl<R: Renderer> LumenApp<R> {
             .is_some_and(|s| s.stage == Stage::Editable && s.proxy_installed)
     }
 
-    /// Rendert bei `dirty` (Spec „Gerendert wird nur bei `dirty`“).
+    /// Geometrie-Schluessel des Zustands (Vorher-Seite).
+    fn geo_key(&self) -> GeoKey {
+        let s = &self.state;
+        (
+            s.crop_rect,
+            s.straighten_angle.to_bits(),
+            s.lens_correction,
+            self.view_ui.crop_mode,
+        )
+    }
+
+    /// Rendert bei `dirty` (Spec „Gerendert wird nur bei `dirty`“), aber nur,
+    /// wenn Ziel oder Parameter vom letzten Render abweichen (Spec „Render
+    /// überspringen“: Crop-Ziehen im Crop-Modus, Maskenauswahl,
+    /// Seitenverhaeltnis). Geometrie, Linse und ein Wechsel der Zielgroesse
+    /// machen die Vorher-Seite schmutzig, Masken nicht (sie wirken im Bypass
+    /// nicht).
     fn render(&mut self) {
         if !self.dirty || !self.render_ready() {
             return;
         }
         self.dirty = false;
-        let p =
-            DevelopParams::from_adjustments(&self.state.adjustments).with_bypass(self.state.bypass);
+        let geo = self.geo_key();
+        if self.geo_seen.as_ref() != Some(&geo) {
+            self.geo_seen = Some(geo);
+            self.before_dirty = true;
+        }
+        let p = self.develop_params(self.state.bypass);
         // Beim Ziehen der Drag-Proxy (ohne eigene Textur misst der Renderer
         // `out_full` im Drag-Fenster), sonst der volle Proxy.
         let ziel = if self.drag {
@@ -2129,19 +2276,39 @@ impl<R: Renderer> LumenApp<R> {
         } else {
             Target::Full
         };
-        let mut fehler = self.renderer.render(ziel, &p).err();
-        if fehler.is_none() {
-            // Histogramm des angezeigten Ziels (bei Bypass dessen Ausgabe).
-            self.renderer.request_histogram(ziel);
-            self.histogram_wait = true;
+        let groesse_vor = self.renderer.texture(Target::Full).map(|t| t.1);
+        let mut fehler = None;
+        if self.last_render.as_ref().map(|(t, q)| (*t, q)) != Some((ziel, &p)) {
+            match self.renderer.render(ziel, &p) {
+                Ok(()) => {
+                    self.last_render = Some((ziel, p.clone()));
+                    // Histogramm des angezeigten Ziels (bei Bypass dessen Ausgabe).
+                    self.renderer.request_histogram(ziel);
+                    self.histogram_wait = true;
+                }
+                Err(e) => fehler = Some(e),
+            }
         }
-        if self.view_ui.compare && self.before_dirty {
+        if self.renderer.texture(Target::Full).map(|t| t.1) != groesse_vor {
+            // Neue Zielgroesse: die Vorher-Textur ist neu angelegt (leer).
+            self.before_dirty = true;
+        }
+        if fehler.is_none() && self.view_ui.compare && self.before_dirty {
             self.before_dirty = false;
             let vorher = p.with_bypass(true);
-            fehler = fehler.or(self.renderer.render(Target::Before, &vorher).err());
+            fehler = self.renderer.render(Target::Before, &vorher).err();
+        }
+        if std::mem::take(&mut self.crop_leaving) {
+            if fehler.as_ref().is_some_and(|e| e.oom) {
+                // Spec „Fehlerbehandlung“: letzte Ziele bleiben, Crop-Modus an.
+                self.view_ui.crop_mode = true;
+                self.geo_seen = Some(self.geo_key());
+            } else {
+                self.pan_klemmen = true;
+            }
         }
         if let Some(e) = fehler {
-            self.set_banner(Banner::error(e.0));
+            self.set_banner(Banner::error(e.text));
         }
     }
 
@@ -2160,11 +2327,12 @@ impl<R: Renderer> LumenApp<R> {
             return;
         }
         if self.state.bypass || self.drag {
-            let p = DevelopParams::from_adjustments(&self.state.adjustments);
+            let p = self.develop_params(false);
             if let Err(e) = self.renderer.render(Target::Full, &p) {
-                self.set_banner(Banner::error(e.0));
+                self.set_banner(Banner::error(e.text));
                 return;
             }
+            self.last_render = Some((Target::Full, p));
             self.dirty = true;
         }
         if self.renderer.request_readback(Target::Full, anfrage) {
@@ -2198,7 +2366,7 @@ impl<R: Renderer> LumenApp<R> {
         let daten = match r {
             Ok(d) => d,
             Err(e) => {
-                self.set_banner(Banner::error(e.0));
+                self.set_banner(Banner::error(e.text));
                 return;
             }
         };
@@ -2643,12 +2811,19 @@ impl<R: Renderer> LumenApp<R> {
         let gespeichert_nicht = matches!(self.autosave.status(), SaveStatus::Failed { .. });
         let ziehen = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
         let seite = self.sidebar(ui);
+        let klemmen = eingabe.is_some() && std::mem::take(&mut self.pan_klemmen);
         let (leer, banner_aus, leiste_aus, ansicht) = egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(theme::STONE_950))
             .show(ui, |ui| {
                 let flaeche = ui.available_rect_before_wrap();
                 let (ansicht, leer) = match (&eingabe, &flaeche_vp) {
                     (Some(e), Some(r)) => {
+                        if klemmen {
+                            // Crop-Modus verlassen: Schwenk auf die neue
+                            // Bildgroesse (Spec „Crop-Modus“).
+                            self.view_ui.view =
+                                viewport::clamp_pan(self.view_ui.view, flaeche, e.layout_size);
+                        }
                         (Some(viewport::show(ui, &mut self.view_ui, e, r)), false)
                     }
                     _ => (None, ui::empty_state(ui, self.drop_hint)),

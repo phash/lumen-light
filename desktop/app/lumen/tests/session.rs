@@ -565,13 +565,13 @@ fn zu_grosse_textur_banner() {
         height: 100,
         max: 16384,
     });
-    assert!(fehler.0.starts_with(strings::ERR_TEXTURE_TOO_LARGE));
+    assert!(fehler.text.starts_with(strings::ERR_TEXTURE_TOO_LARGE));
     t.fake.script_prepare_error(fehler.clone());
     tor_oeffnen(1);
     t.warte("Fehlerbanner", Duration::from_secs(30), |a| {
         a.banner(BannerKind::Error).is_some()
     });
-    assert_eq!(t.banner_text(BannerKind::Error), Some(fehler.0));
+    assert_eq!(t.banner_text(BannerKind::Error), Some(fehler.text));
     assert!(t.h.state().banner(BannerKind::Decoding).is_none());
     for _ in 0..10 {
         t.step();
@@ -1032,33 +1032,39 @@ fn ereignis_image_opened() {
     assert_eq!(geoeffnet, [AppEvent::ImageOpened(d.join("a.jpg"))]);
 }
 
-#[test]
-fn ausstehende_stufen_banner() {
-    let d = ordner("sitzung-ausstehend", &["a.jpg"]);
-    let foto = d.join("a.jpg");
-    let size = std::fs::metadata(&foto).unwrap().len();
+/// Begleitdatei fuer `foto` mit Standard-Reglern (Schaerfe `sharpness`),
+/// einer Maske, Zuschnitt, Winkel und Linse; echter Fingerabdruck (ein
+/// fremder setzte den Stand ab Task 15 auf Standard zurueck).
+fn begleitdatei_mit_geometrie(foto: &Path, sharpness: f64) {
+    let size = std::fs::metadata(foto).unwrap().len();
     let mut adj = serde_json::to_value(lumen_core::adjustments::Adjustments::new_image()).unwrap();
-    adj["sharpness"] = serde_json::json!(0.5);
+    adj["sharpness"] = serde_json::json!(sharpness);
+    let linse = lumen_core::lens::LensCorrection {
+        distortion: -0.3,
+        vignette: 0.2,
+        ..Default::default()
+    };
     let edit: lumen_core::edit_state::ImageEditState = serde_json::from_value(serde_json::json!({
         "adjustments": adj,
         "masks": [{"type": "linear",
                    "mask": {"p1": {"u": 0.1, "v": 0.2}, "p2": {"u": 0.9, "v": 0.8}, "feather": 0.3},
                    "localAdj": {"exposure": 0.5, "contrast": 0, "saturation": 0, "temperature": 0}}],
-        "crop": {"x0": 0.1, "y0": 0.1, "x1": 0.8, "y1": 0.8}
+        "crop": {"x0": 0.1, "y0": 0.1, "x1": 0.8, "y1": 0.8},
+        "straightenAngle": 0.05,
+        "lensCorrection": serde_json::to_value(linse).unwrap(),
+        "lensProfileId": "nikon-d7100-dx-wide"
     }))
     .unwrap();
     let file = lumen_sidecar::SidecarFile {
         writer: "Lumen Test".into(),
         saved_at: "2026-11-30T10:00:00.000Z".into(),
         image: lumen_sidecar::ImageRef::for_photo(
-            &foto,
+            foto,
             size,
-            // Echter Fingerabdruck: ein fremder setzte den Stand ab Task 15
-            // auf Standard zurueck, sobald der Hash da ist.
             lumen_sidecar::Fingerprint(
                 sha2::Digest::finalize(sha2::Digest::chain_update(
                     <sha2::Sha256 as sha2::Digest>::new(),
-                    std::fs::read(&foto).unwrap(),
+                    std::fs::read(foto).unwrap(),
                 ))
                 .into(),
             ),
@@ -1067,10 +1073,41 @@ fn ausstehende_stufen_banner() {
         edit_state: edit,
     };
     std::fs::write(
-        lumen_sidecar::beside_path(&foto),
+        lumen_sidecar::beside_path(foto),
         lumen_sidecar::to_bytes(&file),
     )
     .unwrap();
+}
+
+#[test]
+fn pending_banner_ohne_masken_crop_linse() {
+    // Masken, Zuschnitt, Winkel und Linse zeigt N4: kein Banner.
+    let d = ordner("sitzung-ausstehend-n4", &["a.jpg"]);
+    let foto = d.join("a.jpg");
+    begleitdatei_mit_geometrie(&foto, 0.0);
+    let mut t = app();
+    t.app().open(foto);
+    t.warte_stufe(Stage::Editable);
+    t.step();
+    assert!(
+        t.h.state().banner(BannerKind::PendingStages).is_none(),
+        "{:?}",
+        t.h.state().banner(BannerKind::PendingStages)
+    );
+    let s = t.h.state().state();
+    assert_eq!(s.masks.len(), 1);
+    assert_eq!(s.crop_rect.x0, 0.1);
+    assert_eq!(s.lens_correction.distortion, -0.3);
+    let p = t.h.state().develop_params(false);
+    assert_eq!(p.masks.len(), 1, "Masken im Render-Pfad");
+    assert_eq!(p.geometry.crop.y1, 0.8);
+    assert_eq!(p.geometry.straighten_angle, 0.05);
+    assert_eq!(p.geometry.lens.vignette, 0.2);
+
+    // Schaerfe (N5) bleibt ausstehend: Banner nur mit ihr.
+    let d = ordner("sitzung-ausstehend-n5", &["a.jpg"]);
+    let foto = d.join("a.jpg");
+    begleitdatei_mit_geometrie(&foto, 0.5);
     let mut t = app();
     t.app().open(foto);
     t.warte_stufe(Stage::Editable);
@@ -1080,25 +1117,20 @@ fn ausstehende_stufen_banner() {
             .cloned()
             .unwrap();
     assert!(b.closable);
-    for n in [
-        strings::PENDING_SHARPENING,
-        strings::PENDING_MASKS,
-        strings::PENDING_CROP,
-    ] {
-        assert!(b.text.contains(n), "{n} fehlt in {:?}", b.text);
-    }
-    assert!(b.text.starts_with(strings::PENDING_STAGES_PREFIX));
-    assert!(b.text.ends_with(strings::PENDING_STAGES_SUFFIX));
-    assert!(!b.text.contains(strings::PENDING_LENS));
+    assert_eq!(
+        b.text,
+        format!(
+            "{}{}{}",
+            strings::PENDING_STAGES_PREFIX,
+            strings::PENDING_SHARPENING,
+            strings::PENDING_STAGES_SUFFIX
+        )
+    );
     t.step();
     assert!(common::query_by_test_id(&t.h, ids::EDITOR_PENDING_STAGES).is_some());
     t.app().dismiss_banner(BannerKind::PendingStages);
     assert!(t.h.state().banner(BannerKind::PendingStages).is_none());
-    let s = t.h.state().state();
-    assert_eq!(s.adjustments.sharpness, 0.5);
-    assert_eq!(s.masks.len(), 1);
-    assert_eq!(s.crop_rect.x0, 0.1);
-    assert_eq!(s.crop_rect.y1, 0.8);
+    assert_eq!(t.h.state().state().adjustments.sharpness, 0.5);
 }
 
 /// Bild offen und bearbeitbar, Ereignisse geleert.

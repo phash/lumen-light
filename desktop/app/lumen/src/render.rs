@@ -6,7 +6,11 @@
 //! `GpuTimer` (`core_p95` fuer `out_full`, `drag_p95` fuer Drag-Frames), das
 //! Histogramm und den asynchronen Readback. Jedes Ziel und die eingebettete
 //! Vorschau haben eine feste egui-`TextureId`, die beim Bildwechsel per
-//! `update_egui_texture_from_wgpu_texture` umgehaengt wird.
+//! `update_egui_texture_from_wgpu_texture` umgehaengt wird. Seit N4 folgen
+//! die Zielgroessen `lumen_gpu::output_size` der Parameter (Zuschnitt):
+//! `render` legt die Ziele bei Groessenwechsel neu an (OutOfMemory-Bereich,
+//! Fehler = `RenderError { oom: true, .. }`, alte Ziele bleiben), haengt die
+//! IDs um und leert die Messfenster.
 //!
 //! Hochladen laeuft ueber `preparer()` auf `lumen-prepare` (Gpu ist
 //! `Send + Sync`); das Ergebnis tauscht `install` im naechsten `logic()` ein.
@@ -22,7 +26,7 @@ use egui::mutex::RwLock;
 use lumen_core::histogram::{HISTOGRAM_BIN_COUNT, HistogramBins};
 use lumen_gpu::{
     AdapterSummary, DevelopParams, Developer, Gpu, GpuError, GpuTimer, HistogramPass, ReadbackData,
-    ReadbackPass, SourceTexture,
+    ReadbackPass, SourceTexture, output_size,
 };
 use lumen_raw::{Rgb16Image, box_downscale};
 
@@ -118,41 +122,70 @@ pub struct FrameTimings {
 
 /// Fehler des Renderers als Anzeigetext (deutsch, Details angehaengt).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RenderError(pub String);
+pub struct RenderError {
+    /// Anzeigetext fuer das Fehlerbanner.
+    pub text: String,
+    /// Die Neuanlage eines Ausgabeziels scheiterte am Grafikspeicher
+    /// (`GpuError::OutOfMemory`); die alten Ziele sind unveraendert.
+    pub oom: bool,
+}
 
 impl fmt::Display for RenderError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.text)
     }
 }
 
 impl std::error::Error for RenderError {}
 
 impl From<GpuError> for RenderError {
-    /// `TextureTooLarge` bekommt den Text aus `strings` (Spec
-    /// „Fehlerbehandlung“), Masse als Details; sonst der Text von `lumen-gpu`.
+    /// `TextureTooLarge` und `OutOfMemory` bekommen den Text aus `strings`
+    /// (Spec „Fehlerbehandlung“), Masse bzw. Grund als Details; sonst der
+    /// Text von `lumen-gpu`.
     fn from(e: GpuError) -> Self {
         match e {
-            GpuError::TextureTooLarge { width, height, max } => RenderError(format!(
+            GpuError::TextureTooLarge { width, height, max } => RenderError::new(format!(
                 "{}{}{width}x{height}, max {max}{}",
                 strings::ERR_TEXTURE_TOO_LARGE,
                 strings::DETAILS_PREFIX,
                 strings::DETAILS_SUFFIX
             )),
-            e => RenderError(e.to_string()),
+            GpuError::OutOfMemory(grund) => RenderError::oom(grund),
+            e => RenderError::new(e.to_string()),
         }
     }
 }
 
 impl RenderError {
+    /// Fehler mit fertigem Anzeigetext.
+    pub fn new(text: impl Into<String>) -> Self {
+        RenderError {
+            text: text.into(),
+            oom: false,
+        }
+    }
+
     /// Allgemeiner Grafikfehler mit technischem Detail.
     pub fn gpu(detail: impl fmt::Display) -> Self {
-        RenderError(format!(
+        RenderError::new(format!(
             "{}{}{detail}{}",
             strings::ERR_GPU,
             strings::DETAILS_PREFIX,
             strings::DETAILS_SUFFIX
         ))
+    }
+
+    /// Ziel-Neuanlage ohne Grafikspeicher: `strings::CROP_OOM` + Details.
+    pub fn oom(detail: impl fmt::Display) -> Self {
+        RenderError {
+            text: format!(
+                "{}{}{detail}{}",
+                strings::CROP_OOM,
+                strings::DETAILS_PREFIX,
+                strings::DETAILS_SUFFIX
+            ),
+            oom: true,
+        }
     }
 }
 
@@ -178,6 +211,12 @@ pub trait Renderer: 'static {
     fn clear(&mut self);
     /// Rendert in `t`. `Drag` ohne eigene Textur rendert `Full` und misst im
     /// Drag-Fenster; `Before` rendert immer mit Bypass.
+    ///
+    /// Vorher passt es alle Ziele an `output_size(quelle, p)` an (`Full` und
+    /// `Before` aus dem Proxy, `Drag` aus dem Drag-Proxy): bei Abweichung neue
+    /// Texturen, dieselben `TextureId`s, Messfenster leer. Scheitert die
+    /// Anlage, kommt `RenderError { oom: true, .. }` und alle Ziele bleiben
+    /// wie sie waren (nichts gerendert).
     fn render(&mut self, t: Target, p: &DevelopParams) -> Result<(), RenderError>;
     /// Feste Textur-ID und Groesse des Ziels, `None` ohne Proxy bzw. ohne
     /// eigene Drag-Textur.
@@ -367,6 +406,59 @@ impl WgpuRenderer {
         }
     }
 
+    /// Passt die Ausgabeziele an die Ausgabegroesse von `p` an (Spec
+    /// „Ausgabegröße und Ziele“). Alle drei gemeinsam, damit Layout-Groesse
+    /// (`out_full`), Drag-Bild und Vorher-Seite dasselbe Seitenverhaeltnis
+    /// haben. Anlage in einem `OutOfMemory`-Fehlerbereich (gilt je Thread,
+    /// hier der UI-Thread); bei Fehler bleibt alles beim Alten.
+    fn ziele_anpassen(&mut self, p: &DevelopParams) -> Result<(), RenderError> {
+        let Some(satz) = self.proxy.as_deref() else {
+            return Ok(());
+        };
+        let voll = output_size(satz.source.width, satz.source.height, p);
+        let drag = satz
+            .drag_source
+            .as_ref()
+            .map(|d| output_size(d.width, d.height, p));
+        let full_neu = satz.full.size != voll;
+        let before_neu = satz.before.size != voll;
+        let drag_neu = match (&satz.drag, drag) {
+            (Some(z), Some(s)) => (z.size != s).then_some(s),
+            _ => None,
+        };
+        if !full_neu && !before_neu && drag_neu.is_none() {
+            return Ok(());
+        }
+        let gpu = &self.gpu;
+        let bereich = gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let full = full_neu.then(|| Ziel::ausgabe(gpu, voll, "lumen-out-full"));
+        let before = before_neu.then(|| Ziel::ausgabe(gpu, voll, "lumen-out-before"));
+        let drag = drag_neu.map(|s| Ziel::ausgabe(gpu, s, "lumen-out-drag"));
+        if let Some(e) = pollster::block_on(bereich.pop()) {
+            return Err(GpuError::OutOfMemory(e.to_string()).into());
+        }
+        if let Some(satz) = self.proxy.as_deref_mut() {
+            if let Some(z) = full {
+                satz.full = z;
+            }
+            if let Some(z) = before {
+                satz.before = z;
+            }
+            if let Some(z) = drag {
+                satz.drag = Some(z);
+            }
+        }
+        if let Some(satz) = self.proxy.as_deref() {
+            self.haenge_um(ID_FULL, &satz.full.view);
+            self.haenge_um(ID_BEFORE, &satz.before.view);
+            if let Some(d) = &satz.drag {
+                self.haenge_um(ID_DRAG, &d.view);
+            }
+        }
+        self.timer_leeren();
+        Ok(())
+    }
+
     fn timer_leeren(&mut self) {
         for t in [&mut self.full_timer, &mut self.drag_timer]
             .into_iter()
@@ -527,6 +619,10 @@ impl Renderer for WgpuRenderer {
     }
 
     fn render(&mut self, t: Target, p: &DevelopParams) -> Result<(), RenderError> {
+        if self.proxy.is_none() {
+            return Err(RenderError::gpu("render ohne Proxy"));
+        }
+        self.ziele_anpassen(p)?;
         let Some(satz) = self.proxy.as_ref() else {
             return Err(RenderError::gpu("render ohne Proxy"));
         };

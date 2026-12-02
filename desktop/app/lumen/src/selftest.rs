@@ -646,7 +646,7 @@ fn lies_full(app: &mut LumenApp<WgpuRenderer>) -> Result<ReadbackData, String> {
         let r = app.renderer_mut();
         r.poll();
         if let Some(x) = r.take_readback() {
-            return x.map_err(|e| e.0);
+            return x.map_err(|e| e.text);
         }
         if Instant::now() > bis {
             return Err(format!("Readback kam nicht nach {READBACK_S} s"));

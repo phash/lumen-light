@@ -25,4 +25,8 @@ pub enum GpuError {
     DeviceLost(String),
     #[error("Textur ist für das Histogramm nicht geeignet: {0}")]
     BadTexture(String),
+    /// Ein `ErrorFilter::OutOfMemory`-Bereich um eine Textur-Anlage meldete
+    /// einen Fehler (N4: Neuanlage der Ausgabeziele bei Groessenwechsel).
+    #[error("Zu wenig Grafikspeicher: {0}")]
+    OutOfMemory(String),
 }

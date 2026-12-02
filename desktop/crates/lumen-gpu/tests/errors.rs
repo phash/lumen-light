@@ -125,6 +125,10 @@ fn fehlertexte_deutsch() {
             GpuError::BadTexture("x".into()),
             "Textur ist für das Histogramm nicht geeignet: x",
         ),
+        (
+            GpuError::OutOfMemory("x".into()),
+            "Zu wenig Grafikspeicher: x",
+        ),
     ];
     for (err, text) in cases {
         assert_eq!(err.to_string(), text, "{err:?}");

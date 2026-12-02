@@ -489,7 +489,7 @@ mod tests {
         let halter = Spaet(Arc::clone(&weg));
         let preparer: Preparer<FakePrepared> = Arc::new(move |_job| {
             let _ = &halter;
-            Err(RenderError("nie".to_owned()))
+            Err(RenderError::new("nie"))
         });
         let loader = Loader::new(
             preparer,

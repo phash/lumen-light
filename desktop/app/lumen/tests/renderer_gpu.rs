@@ -458,7 +458,7 @@ fn lesefehler_bei_anfrage_kommt_beim_abholen() {
     .unwrap();
     assert!(r.request_readback(Target::Full, ReadbackRequest::Texel([16, 0])));
     let e = warte(&mut r, |r| r.take_readback()).expect_err("Texel ausserhalb");
-    assert!(e.0.contains("außerhalb"), "{}", e.0);
+    assert!(e.text.contains("außerhalb"), "{}", e.text);
     assert!(r.take_readback().is_none(), "Fehler kommt genau einmal");
     // Danach ist der Readback wieder frei.
     let px = {
@@ -466,5 +466,46 @@ fn lesefehler_bei_anfrage_kommt_beim_abholen() {
         warte(&mut r, |r| r.take_readback()).expect("Texel")
     };
     assert_eq!([px.width, px.height], [1, 1]);
+    kein_fehler(&r);
+}
+
+#[test]
+fn zielgroesse_folgt_zuschnitt() {
+    let _sperre = exklusiv();
+    let mut r = renderer();
+    let img = verlauf(600, 400);
+    installiere_proxy(&mut r, img.clone(), 300);
+    let (full, _) = r.texture(Target::Full).expect("Full");
+    let (drag, _) = r.texture(Target::Drag).expect("Drag");
+    let (before, _) = r.texture(Target::Before).expect("Before");
+    let crop = lumen_core::transform::CropRect {
+        x0: 0.25,
+        y0: 0.0,
+        x1: 0.75,
+        y1: 0.5,
+    };
+    let p = DevelopParams::from_adjustments(&set("combo-pv2")).with_geometry(lumen_gpu::Geometry {
+        crop,
+        straighten_angle: 0.05,
+        ..Default::default()
+    });
+    r.render(Target::Full, &p).expect("Full");
+    assert_eq!(r.texture(Target::Full), Some((full, [300, 200])));
+    assert_eq!(r.texture(Target::Before), Some((before, [300, 200])));
+    let out = lies(&mut r, Target::Full);
+    assert_eq!([out.width, out.height], [300, 200]);
+    assert!(out.rgba == referenz(&img, &p), "Zuschnitt weicht ab");
+    r.render(Target::Drag, &p).expect("Drag");
+    assert_eq!(r.texture(Target::Drag), Some((drag, [150, 100])));
+    r.render(Target::Before, &p).expect("Vorher");
+    let vorher = lies(&mut r, Target::Before);
+    assert!(
+        vorher.rgba == referenz(&img, &p.clone().with_bypass(true)),
+        "Vorher weicht ab"
+    );
+    // Zurueck ohne Zuschnitt: alte Groesse, gleiche IDs.
+    let p0 = DevelopParams::from_adjustments(&set("combo-pv2"));
+    r.render(Target::Full, &p0).expect("Full");
+    assert_eq!(r.texture(Target::Full), Some((full, [600, 400])));
     kein_fehler(&r);
 }

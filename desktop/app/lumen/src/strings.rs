@@ -192,9 +192,6 @@ ui_strings! {
     PENDING_NOISE_REDUCTION = "Rauschminderung";
     PENDING_LOCAL_CONTRAST = "Lokaler Kontrast";
     PENDING_HIGHLIGHT_RECOVERY = "Lichter retten";
-    PENDING_MASKS = "Masken";
-    PENDING_CROP = "Zuschneiden";
-    PENDING_LENS = "Objektivkorrektur";
     RESTART_NOTICE = "Lumen wurde nach einem Grafikfehler neu gestartet.";
     SOFTWARE_NOTICE = "Lumen läuft ohne Grafikbeschleunigung (Software-Rendering). Regler können träge reagieren.";
     /// stderr beim Software-Adapter, danach der Adaptername.
@@ -229,6 +226,9 @@ ui_strings! {
     ERR_WORKER_PANIC = "Interner Fehler beim Dekodieren.";
     ERR_TEXTURE_TOO_LARGE = "Das Bild ist zu groß für die Grafikkarte.";
     ERR_GPU = "Grafikfehler beim Verarbeiten des Bildes.";
+    /// Neuanlage der Ausgabeziele (Zuschnitt, Undo eines Crops) scheiterte
+    /// am Grafikspeicher; die letzten Ziele bleiben.
+    CROP_OOM = "Zu wenig Grafikspeicher für diesen Ausschnitt.";
     NO_GPU = "Lumen braucht eine Grafikkarte mit Vulkan (Linux) oder DirectX 12 (Windows). Es wurde keine passende gefunden.";
     /// Danach der Pfad.
     ERR_FILE_NOT_FOUND_PREFIX = "Datei nicht gefunden: ";

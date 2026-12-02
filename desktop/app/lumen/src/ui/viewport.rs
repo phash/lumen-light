@@ -6,6 +6,7 @@
 
 use egui::{Color32, CursorIcon, Event, Id, PointerButton, Rect, Sense, TextureId, Ui, Vec2, pos2};
 use lumen_core::editor::view::{self, View};
+use lumen_core::transform::AspectRatio;
 
 use super::{a11y, compare, ids};
 
@@ -19,6 +20,12 @@ pub struct ViewUi {
     pub split_x: f64,
     /// WB-Pipette aktiv.
     pub wb_picker: bool,
+    /// Crop-Modus (N4): gerendert wird mit Identitaets-Crop, nicht im
+    /// Verlauf.
+    pub crop_mode: bool,
+    /// Seitenverhaeltnis des Zuschnitts, Sitzungszustand (Builder-Ruling 12:
+    /// einzige Quelle; bleibt beim Bildwechsel).
+    pub aspect: AspectRatio,
 }
 
 impl Default for ViewUi {
@@ -28,17 +35,38 @@ impl Default for ViewUi {
             compare: false,
             split_x: 0.5,
             wb_picker: false,
+            crop_mode: false,
+            aspect: AspectRatio::Free,
         }
     }
 }
 
 impl ViewUi {
-    /// Bildwechsel: Ansicht, Pipette und Vergleich zuruecksetzen, Split
+    /// Bildwechsel: Ansicht, Pipette, Vergleich und Crop-Modus
+    /// zuruecksetzen (`Editor.tsx:745`), Split und Seitenverhaeltnis
     /// behalten.
     pub fn reset_for_new_image(&mut self) {
         self.view = View::default();
         self.wb_picker = false;
         self.compare = false;
+        self.crop_mode = false;
+    }
+}
+
+/// Klemmt den Schwenk nach einem Groessenwechsel des Bildes (Crop-Modus
+/// verlassen, Spec „Crop-Modus“): die Viewport-Mitte bleibt im Bildrechteck,
+/// also `|pan| <= halbe Bildgroesse` je Achse bei gleichem Zoom. Der Zoom
+/// bleibt; ein Schwenk innerhalb der Grenze bleibt unveraendert.
+pub fn clamp_pan(v: View, viewport: Rect, image: [u32; 2]) -> View {
+    let fit = view::fit_rect(to_core(viewport), image);
+    // `max(0.0)` macht aus NaN 0 (`clamp` verlangt endliche Grenzen).
+    let klemm = |i: usize| {
+        let g = (fit.size[i] * v.zoom / 2.0).max(0.0);
+        v.pan[i].clamp(-g, g)
+    };
+    View {
+        zoom: v.zoom,
+        pan: [klemm(0), klemm(1)],
     }
 }
 
