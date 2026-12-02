@@ -10,7 +10,8 @@
 //!   (Blaettern gewinnt bei fokussiertem Knopf oder Sektionskopf ueber das
 //!   Fokuswandern von egui).
 //! - Esc: Stufe 1 (Menue/Popup offen) bleibt bei egui, das es schliesst;
-//!   Stufen 2–3 (Dialog, Pipette) werden `builtin.escape` und fallen weg;
+//!   Stufen 2–4 (Dialog, Pipette, Crop-Modus) werden `builtin.escape` und
+//!   fallen weg;
 //!   Esc ohne Wirkung faellt ebenfalls weg (egui loescht sonst den Fokus).
 //! - Alle anderen Tasten bleiben in der Eingabe; ihr Befehl wird trotzdem
 //!   ausgeloest (Fokus-Widgets verbrauchen ihre eigenen Tasten selbst, die
@@ -153,17 +154,20 @@ pub fn preprocess_keys(
             };
             match editor_key_action(&ev, kc) {
                 None => true,
-                Some(cmd::ESCAPE) => match escape_step(kc.popup_open, kc.modal_open, picker_active)
-                {
-                    // egui schliesst das Menue selbst.
-                    EscStep::ClosePopup => true,
-                    EscStep::CloseModal | EscStep::EndPicker => {
-                        out.push(befehl(cmd::ESCAPE));
-                        false
+                // Uebergang bis Task 13: der Crop-Modus wird noch nicht
+                // durchgereicht, `LeaveCrop` ist damit unerreichbar.
+                Some(cmd::ESCAPE) => {
+                    match escape_step(kc.popup_open, kc.modal_open, picker_active, false) {
+                        // egui schliesst das Menue selbst.
+                        EscStep::ClosePopup => true,
+                        EscStep::CloseModal | EscStep::EndPicker | EscStep::LeaveCrop => {
+                            out.push(befehl(cmd::ESCAPE));
+                            false
+                        }
+                        // Ohne Wirkung: egui wuerde sonst den Fokus loeschen.
+                        EscStep::Nothing => false,
                     }
-                    // Ohne Wirkung: egui wuerde sonst den Fokus loeschen.
-                    EscStep::Nothing => false,
-                },
+                }
                 Some(c @ (cmd::NAV_PREV | cmd::NAV_NEXT)) => {
                     out.push(befehl(c));
                     false

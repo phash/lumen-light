@@ -86,6 +86,7 @@ ui_strings! {
     CMD_AUTO_TONE = "Auto-Ton";
     CMD_AUTO_WB = "Auto-WB";
     CMD_UPGRADE_PROCESS_VERSION = "Auf Version 2 aktualisieren";
+    CMD_CROP_TOGGLE = "Beschneiden";
     /// Fehler beim Registrieren (Log, kein Dialog), danach die Befehls-ID.
     CMD_DUPLICATE_PREFIX = "Befehls-ID ist schon registriert: ";
     CMD_FOREIGN_ID_PREFIX = "Befehls-ID passt nicht zur Herkunft: ";

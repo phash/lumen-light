@@ -11,7 +11,7 @@ use lumen::ui::{self, HistoryAvail, Menu, MenuModel};
 use lumen_core::editor::keys::cmd;
 
 /// Alle `cmd`-Konstanten (lumen-core, Builder-Ruling 6).
-const ALLE: [&str; 24] = [
+const ALLE: [&str; 25] = [
     cmd::ESCAPE,
     cmd::EDIT_RESET_ALL,
     cmd::VIEW_BYPASS_ON,
@@ -36,6 +36,7 @@ const ALLE: [&str; 24] = [
     cmd::EDIT_UPGRADE_PROCESS_VERSION,
     cmd::FILE_QUIT,
     cmd::HELP_ABOUT,
+    cmd::GEOMETRY_CROP_TOGGLE,
 ];
 
 fn env(selection: u32, editable: bool) -> CommandEnv {

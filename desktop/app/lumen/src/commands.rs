@@ -98,7 +98,7 @@ impl CommandBus {
     pub fn builtin() -> Self {
         use CommandContext::{Editor, Global};
         // (id, Titel, Menue, Kontext, braucht Bild, braucht bearbeitbares Bild)
-        let tabelle: [Zeile; 29] = [
+        let tabelle: [Zeile; 30] = [
             (
                 cmd::FILE_OPEN,
                 strings::MENU_FILE_OPEN,
@@ -280,6 +280,16 @@ impl CommandBus {
             (
                 cmd::EDIT_UPGRADE_PROCESS_VERSION,
                 strings::CMD_UPGRADE_PROCESS_VERSION,
+                None,
+                Editor,
+                true,
+                true,
+            ),
+            // N4 Task 6: Ziel der Taste R, damit Hilfe und Keymap sie kennen.
+            // Wirkung, Menue „Bearbeiten“ und Knopf kommen mit Task 13.
+            (
+                cmd::GEOMETRY_CROP_TOGGLE,
+                strings::CMD_CROP_TOGGLE,
                 None,
                 Editor,
                 true,

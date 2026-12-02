@@ -40,6 +40,13 @@ pub mod cmd {
     pub const EDIT_UPGRADE_PROCESS_VERSION: &str = "builtin.edit.upgrade_process_version";
     pub const FILE_QUIT: &str = "builtin.file.quit";
     pub const HELP_ABOUT: &str = "builtin.help.about";
+    // N4 (Plan N4, Builder-Ruling 6).
+    pub const GEOMETRY_CROP_TOGGLE: &str = "builtin.geometry.crop_toggle";
+    pub const GEOMETRY_AUTO_STRAIGHTEN: &str = "builtin.geometry.auto_straighten";
+    pub const GEOMETRY_RESET: &str = "builtin.geometry.reset";
+    pub const MASK_ADD_LINEAR: &str = "builtin.mask.add_linear";
+    pub const MASK_ADD_RADIAL: &str = "builtin.mask.add_radial";
+    pub const MASK_REMOVE_SELECTED: &str = "builtin.mask.remove_selected";
 }
 
 /// Logische Taste (Tastaturlayout beachtet), nur die fuer den Editor relevanten.
@@ -221,9 +228,9 @@ impl Chord {
     }
 }
 
-/// Reservierte Tasten (Konfliktschicht), in N3 ohne Befehl.
-pub const RESERVED: [(Chord, &str); 3] = [
-    (Chord::plain(EdKey::R), "N4 Crop"),
+/// Reservierte Tasten (Konfliktschicht), noch ohne Befehl. `R` ist seit N4
+/// echte Belegung (`cmd::GEOMETRY_CROP_TOGGLE`).
+pub const RESERVED: [(Chord, &str); 2] = [
     (Chord::plain(EdKey::P), "N7 Presets"),
     (Chord::ctrl(EdKey::E), "N8 Export"),
 ];
@@ -323,6 +330,7 @@ const COND_VIEW_RESET: &str = "mit Bild";
 const COND_NAV: &str =
     "nicht bei Fokus auf Regler, Kurvenpunkt oder Split-Balken und nicht bei offenem Menü";
 const COND_PAN: &str = "Bildfläche fokussiert, mit Bild";
+const COND_CROP: &str = "Einzeltaste, mit bearbeitbarem Bild; Esc verlässt den Modus";
 
 /// Die Tastenbelegung in der Reihenfolge der Spec-Tabelle (Builder-Ruling 15).
 pub const BINDINGS: &[Binding] = &[
@@ -486,6 +494,16 @@ pub const BINDINGS: &[Binding] = &[
         false,
         COND_PAN,
     ),
+    // N4-Ergaenzung der Tabelle (`useKeyboardShortcuts.ts:105-107`). Ohne
+    // Wiederholung: ein gehaltenes R schaltet den Modus nur einmal um.
+    bind(
+        Chord::plain(EdKey::R),
+        Trigger::PressNoRepeat,
+        cmd::GEOMETRY_CROP_TOGGLE,
+        Need::Editable,
+        true,
+        COND_CROP,
+    ),
 ];
 
 fn trigger_matches(t: Trigger, e: &KeyEvent) -> bool {
@@ -547,18 +565,27 @@ pub enum EscStep {
     ClosePopup,
     CloseModal,
     EndPicker,
+    /// Stufe 4 (N4): Crop-Modus verlassen.
+    LeaveCrop,
     Nothing,
 }
 
-/// Esc-Reihenfolge der Spec: Popup, Dialog, WB-Pipette; der Vergleich bleibt
-/// (Web: Esc beendet ihn nicht), sonst nichts.
-pub fn escape_step(popup_open: bool, modal_open: bool, picker_active: bool) -> EscStep {
+/// Esc-Reihenfolge der Spec: Popup, Dialog, WB-Pipette, Crop-Modus; der
+/// Vergleich bleibt (Web: Esc beendet ihn nicht), sonst nichts.
+pub fn escape_step(
+    popup_open: bool,
+    modal_open: bool,
+    picker_active: bool,
+    crop_mode: bool,
+) -> EscStep {
     if popup_open {
         EscStep::ClosePopup
     } else if modal_open {
         EscStep::CloseModal
     } else if picker_active {
         EscStep::EndPicker
+    } else if crop_mode {
+        EscStep::LeaveCrop
     } else {
         EscStep::Nothing
     }

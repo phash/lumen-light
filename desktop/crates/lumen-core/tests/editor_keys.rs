@@ -71,9 +71,10 @@ fn umschalt(key: EdKey) -> KeyEvent {
     druck(key, mods(false, true, false))
 }
 
-/// Alle Einzeltasten-Ereignisse aus Sperrregel 4 (`0 \ ? + = -`).
+/// Alle Einzeltasten-Ereignisse aus Sperrregel 4 (`0 \ ? + = -`, N4: `R`).
 fn einzeltasten() -> Vec<KeyEvent> {
     vec![
+        plain(EdKey::R),
         plain(EdKey::Num0),
         plain(EdKey::Backslash),
         umschalt(EdKey::Questionmark),
@@ -577,7 +578,7 @@ fn einzeltasten_abschaltbar() {
         editor_key_action(&plain(EdKey::Escape), &c),
         Some(cmd::ESCAPE)
     );
-    // Gegenprobe: eingeschaltet loesen alle sechs aus.
+    // Gegenprobe: eingeschaltet loesen alle sieben aus.
     for e in einzeltasten() {
         assert!(editor_key_action(&e, &frei()).is_some(), "{e:?}");
     }
@@ -588,20 +589,24 @@ fn esc_reihenfolge() {
     for popup in [false, true] {
         for modal in [false, true] {
             for picker in [false, true] {
-                let erwartet = if popup {
-                    EscStep::ClosePopup
-                } else if modal {
-                    EscStep::CloseModal
-                } else if picker {
-                    EscStep::EndPicker
-                } else {
-                    EscStep::Nothing
-                };
-                assert_eq!(
-                    escape_step(popup, modal, picker),
-                    erwartet,
-                    "popup={popup} modal={modal} picker={picker}"
-                );
+                for crop in [false, true] {
+                    let erwartet = if popup {
+                        EscStep::ClosePopup
+                    } else if modal {
+                        EscStep::CloseModal
+                    } else if picker {
+                        EscStep::EndPicker
+                    } else if crop {
+                        EscStep::LeaveCrop
+                    } else {
+                        EscStep::Nothing
+                    };
+                    assert_eq!(
+                        escape_step(popup, modal, picker, crop),
+                        erwartet,
+                        "popup={popup} modal={modal} picker={picker} crop={crop}"
+                    );
+                }
             }
         }
     }
@@ -666,6 +671,7 @@ fn tabelle_vollstaendig() {
         cmd::VIEW_PAN_RIGHT,
         cmd::VIEW_PAN_UP,
         cmd::VIEW_PAN_DOWN,
+        cmd::GEOMETRY_CROP_TOGGLE,
     ] {
         assert!(moeglich.contains(c), "{c} ueber keine Taste erreichbar");
     }
@@ -700,17 +706,25 @@ fn befehls_ids() {
     );
     assert_eq!(cmd::FILE_QUIT, "builtin.file.quit");
     assert_eq!(cmd::HELP_ABOUT, "builtin.help.about");
+    // N4 (Builder-Ruling 6).
+    assert_eq!(cmd::GEOMETRY_CROP_TOGGLE, "builtin.geometry.crop_toggle");
+    assert_eq!(
+        cmd::GEOMETRY_AUTO_STRAIGHTEN,
+        "builtin.geometry.auto_straighten"
+    );
+    assert_eq!(cmd::GEOMETRY_RESET, "builtin.geometry.reset");
+    assert_eq!(cmd::MASK_ADD_LINEAR, "builtin.mask.add_linear");
+    assert_eq!(cmd::MASK_ADD_RADIAL, "builtin.mask.add_radial");
+    assert_eq!(cmd::MASK_REMOVE_SELECTED, "builtin.mask.remove_selected");
 }
 
 #[test]
 fn reservierte_kein_befehl() {
-    assert_eq!(editor_key_action(&plain(EdKey::R), &frei()), None);
     assert_eq!(editor_key_action(&plain(EdKey::P), &frei()), None);
     assert_eq!(editor_key_action(&strg(EdKey::E), &frei()), None);
-    assert_eq!(RESERVED.len(), 3);
-    assert_eq!(RESERVED[0], (Chord::plain(EdKey::R), "N4 Crop"));
-    assert_eq!(RESERVED[1], (Chord::plain(EdKey::P), "N7 Presets"));
-    assert_eq!(RESERVED[2], (Chord::ctrl(EdKey::E), "N8 Export"));
+    assert_eq!(RESERVED.len(), 2);
+    assert_eq!(RESERVED[0], (Chord::plain(EdKey::P), "N7 Presets"));
+    assert_eq!(RESERVED[1], (Chord::ctrl(EdKey::E), "N8 Export"));
     for (chord, _) in RESERVED {
         assert!(
             BINDINGS.iter().all(|b| b.chord != chord),
@@ -728,4 +742,123 @@ fn andere_taste_nichts() {
     for m in alle_mods() {
         assert_eq!(editor_key_action(&druck(EdKey::Other, m), &frei()), None);
     }
+}
+
+// ----- N4: Taste R und Esc-Stufe 4 (Spec N4 „Tastenbelegung“) -----
+
+#[test]
+fn r_schaltet_crop() {
+    assert_eq!(
+        editor_key_action(&plain(EdKey::R), &frei()),
+        Some(cmd::GEOMETRY_CROP_TOGGLE)
+    );
+    // Nur ohne Modifikator: Strg/Umschalt/Alt+R loesen nichts aus.
+    for m in alle_mods().into_iter().filter(|m| *m != Mods::default()) {
+        assert_eq!(
+            editor_key_action(&druck(EdKey::R, m), &frei()),
+            None,
+            "{m:?}"
+        );
+    }
+    // Einzeltaste: abschaltbar und bei Regler-Fokus gesperrt (Sperrregel 4).
+    let aus = KeyContext {
+        single_keys_enabled: false,
+        ..frei()
+    };
+    assert_eq!(editor_key_action(&plain(EdKey::R), &aus), None);
+    let regler = KeyContext {
+        slider_focused: true,
+        ..frei()
+    };
+    assert_eq!(editor_key_action(&plain(EdKey::R), &regler), None);
+    // Ein Umschalter feuert nicht bei Tastenwiederholung, Loslassen tut nichts.
+    assert_eq!(
+        editor_key_action(&wiederholt(EdKey::R, Mods::default()), &frei()),
+        None
+    );
+    assert_eq!(
+        editor_key_action(&los(EdKey::R, Mods::default()), &frei()),
+        None
+    );
+}
+
+#[test]
+fn r_nicht_bei_texteingabe() {
+    let c = KeyContext {
+        text_input: true,
+        ..frei()
+    };
+    assert_eq!(editor_key_action(&plain(EdKey::R), &c), None);
+    for c in [
+        KeyContext {
+            modal_open: true,
+            ..frei()
+        },
+        KeyContext {
+            popup_open: true,
+            ..frei()
+        },
+    ] {
+        assert_eq!(editor_key_action(&plain(EdKey::R), &c), None, "{c:?}");
+    }
+}
+
+#[test]
+fn r_nicht_ohne_bearbeitbares_bild() {
+    assert_eq!(editor_key_action(&plain(EdKey::R), &leer()), None);
+    let he = KeyContext {
+        editable: false,
+        ..frei()
+    };
+    assert_eq!(editor_key_action(&plain(EdKey::R), &he), None);
+    // Viewport-Fokus ist kein Tor.
+    let ohne_fokus = KeyContext {
+        viewport_focused: false,
+        ..frei()
+    };
+    assert_eq!(
+        editor_key_action(&plain(EdKey::R), &ohne_fokus),
+        Some(cmd::GEOMETRY_CROP_TOGGLE)
+    );
+}
+
+#[test]
+fn r_nicht_reserviert() {
+    assert!(
+        RESERVED.iter().all(|(c, _)| c.key != EdKey::R),
+        "R steht noch in RESERVED"
+    );
+    assert!(RESERVED.iter().all(|(_, grund)| !grund.contains("N4")));
+    let r: Vec<_> = BINDINGS
+        .iter()
+        .filter(|b| b.chord == Chord::plain(EdKey::R))
+        .collect();
+    assert_eq!(r.len(), 1);
+    let b = r[0];
+    assert_eq!(b.command, cmd::GEOMETRY_CROP_TOGGLE);
+    assert_eq!(b.trigger, Trigger::PressNoRepeat);
+    assert_eq!(b.gate.need, Need::Editable);
+    assert!(b.gate.single_key);
+}
+
+#[test]
+fn esc_reihenfolge_mit_crop() {
+    // Pipette und Crop: erst die Pipette, beim naechsten Druck der Crop-Modus.
+    assert_eq!(escape_step(false, false, true, true), EscStep::EndPicker);
+    assert_eq!(escape_step(false, false, false, true), EscStep::LeaveCrop);
+    assert_eq!(escape_step(false, false, false, false), EscStep::Nothing);
+    // Dialog und Popup gehen dem Crop-Modus vor.
+    assert_eq!(escape_step(false, true, false, true), EscStep::CloseModal);
+    assert_eq!(escape_step(true, false, false, true), EscStep::ClosePopup);
+}
+
+#[test]
+fn hilfe_zeigt_r() {
+    let tabelle = shortcut_table();
+    let zeile = tabelle
+        .iter()
+        .find(|r| r.command == cmd::GEOMETRY_CROP_TOGGLE)
+        .expect("Zeile fuer Beschneiden fehlt");
+    assert_eq!(zeile.keys, "R");
+    assert!(zeile.condition.contains("Einzeltaste"), "{zeile:?}");
 }
