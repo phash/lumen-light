@@ -71,10 +71,12 @@ von Gegenmaßnahmen.
 6. **Goldens**: 7 neue Sets für Geometrie, Linse und Masken; **70 Vergleiche**
    statt 56, grün auf anv, llvmpipe, radv und DX12-WARP.
 7. **Leistung**: `core_p95` < 8 ms auf der UHD 630 für das N3-Set, eigenes
-   hartes Gate `edit_p95` < 8 ms für `FRAME_EDIT` (Objektivprofil + 1 Verlauf
-   + 1 Radial; Manuel 1b), hartes Gate `heavy_p95` < 9,6 ms (4+4 Masken, Linse,
+   hartes Gate `edit_p95` < 8,8 ms für `FRAME_EDIT` (Objektivprofil + 1 Verlauf
+   + 1 Radial; Manuel 1b, +10 % Toleranz seit Manuel E2 = A), hartes Gate `heavy_p95` < 9,6 ms (4+4 Masken, Linse,
    TCA auf dem vollen Proxy, 8 ms + 20 % Toleranz; Manuel 2b) und hartes Gate
-   `heavy_drag_p95` < 8 ms (dasselbe auf dem Drag-Proxy).
+   `heavy_drag_p95` < 8 ms (dasselbe auf dem Drag-Proxy, Masken-Wirkungs-Textur
+   in jedem Frame neu gerendert). Masken wirken über eine gecachte
+   Masken-Wirkungs-Textur (Manuel E2 = A, Abschnitt „Masken-Wirkungs-Textur“).
 8. **Test-IDs** = Web-`data-testid`-Namen für alle neuen Elemente, deutsche UI
    mit echten Umlauten, AccessKit für Overlay-Griffe.
 9. `pending_features` meldet Masken, Crop und Linse nicht mehr; die Banner-Texte
@@ -158,7 +160,8 @@ Grundlage der Zahlen: N3-Ledger Task 9 (UHD 630, Z6III-Proxy 2560×1706,
 |---|---|---|---|---|
 | A · Web 1:1 portiert | Schleifen wie `shaders.ts:285-306`, Division je Pixel, Uniform-Zweige | +0,8–1,4 ms | +3–5,5 ms | reißt das Gate sicher |
 | **B · Koeffizienten + Varianten** | CPU rechnet je Maske Koeffizienten (keine Division im Shader, ~8 Befehle statt ~19), lokale Werte als `vec4`, Masken mit lokalen Werten 0 fallen beim Packen weg; WGSL-`override`-Varianten `MASK_STAGE`/`TCA_STAGE` | +0,3–0,5 ms | +1,3–2,2 ms | **gewählt**; N3-Frame-Set bleibt innerhalb der Golden-Toleranz gleich (nicht bitgleich: `v_uv` kommt künftig interpoliert aus dem Vertex-Shader statt `pos.xy/target_size`, das kann einige ulp abweichen) und gleich schnell; bytegleich sind nur die Varianten untereinander |
-| C · Δ-Feld | eigener Pass schreibt Σ mᵢ·localᵢ in eine RGBA16F-Textur, Develop liest sie per `textureLoad` | +0,9–1,2 ms (Bandbreite 35 MB/Frame) | +0,9–1,2 ms | lohnt erst ab ~5 Masken; hilft nur `heavy_*`, nicht `FRAME_EDIT`; Stufe 6 der Gegenmaßnahmen |
+| C · Δ-Feld je Frame | eigener Pass schreibt Σ mᵢ·localᵢ in jedem Frame in eine RGBA16F-Textur, Develop liest sie per `textureLoad` | +0,9–1,2 ms (Bandbreite 35 MB/Frame) | +0,9–1,2 ms | **ersetzt durch C′** (Manuel E2 = A): je Frame neu gerendert lohnt es erst ab ~5 Masken |
+| **C′ · Masken-Wirkungs-Textur (gecacht)** | wie C, aber der Pass läuft nur, wenn Masken, Crop/Begradigen, Raster-Geometrie oder Zielgröße sich ändern; Develop liest je Pixel einen Wert | Reglerzug: Lesen ~0,1–0,4 ms statt ~1,1 ms Rechnen; Maskenzug: Pass + Lesen | Reglerzug wie 1+1; Maskenzug auf dem Drag-Proxy | **gewählt ab Task 10** (Manuel E2 = A, 2026-12-02); Entwurf in „Masken-Wirkungs-Textur“ |
 | D · Geometrie-Pass | Crop/Rotation/Verzeichnung/TCA einmal in eine Textur | spart bei Reglerzügen mit Linse | — | ändert Nachbarschafts-Sampling der N5-Stufen gegenüber Web; **gehört zu N5** mit eigenem Ruling |
 | E · Linear-Light-Quelle | −0,67 ms | — | — | bleibt abgelehnt (N3): mit N4 wird Zwischentexel-Sampling der Normalfall |
 
@@ -173,8 +176,18 @@ Bei der im N3-Ledger (:58-60) gemessenen Streuung von ±0,4 ms zwischen Läufen
 ist das ohne Gegenmaßnahmen ein Münzwurf oder rot. Der Plan rechnet deshalb von
 Anfang an mit der Leiter der Gegenmaßnahmen, misst vor der UI-Arbeit und
 zielt auf einen Abstand zur Grenze (siehe Leistungsplan, „Arbeitsziel“).
-`FRAME_EDIT` steht als eigenes hartes Gate `edit_p95` < 8 ms im Bench,
-`core_p95` bleibt das N3-Set (Manuel 1b).
+`FRAME_EDIT` steht als eigenes hartes Gate `edit_p95` < 8,8 ms im Bench
+(Manuel 1b, +10 % seit E2 = A), `core_p95` bleibt das N3-Set.
+
+**Nachtrag E2 (2026-12-02):** Die Leiter 1–5 hat `edit_p95` nicht unter 8 ms
+gebracht (Ledger Task 9: schlechtester 9,21 / Mittel 8,89 ms). Die E2-Diagnose
+im Ledger zeigt: Linse ≈ 0,44 ms rein ALU (Verzeichnung −0,7 und 1e-4 kosten
+gleich, keine zusätzlichen Sends), Masken ≈ 1,1 ms in `FRAME_EDIT` (davon
+0,6–0,7 ms Fixanteil der Masken-Variante), heavy-Masken ≈ 2,55 ms. Ein
+Geometrie-Pass (Ansatz D) spart nichts (D-Hauptpass edit 9,92 ms Wand =
+edit 9,89; der Pass selbst kostet 4,2 ms, bandbreitengebunden). Manuel hat
+deshalb **E2 = A** entschieden: Masken-Wirkungs-Textur (C′), `edit_p95` mit
++10 % Toleranz.
 
 ### Masken-Fundament (Option c)
 
@@ -922,7 +935,10 @@ gemeinsame Funktion.
 4. (N5: Rauschminderung, unverändert offen.)
 5. **Bypass** → `return src` (vorhanden).
 6. **Masken** (Variante `MASK_STAGE`): `eff = vec4(exposure, contrast,
-   saturation, temperature)` aus `u`, dann Schleifen (unten). Danach
+   saturation, temperature)` aus `u`, dann bis Task 9 Schleifen (unten), ab
+   Task 10 (Manuel E2 = A) `eff += textureLoad(mask_effect,
+   vec2<i32>(pos.xy), 0)` aus der Masken-Wirkungs-Textur (Bindung 8, eigener
+   Abschnitt); die Schleifen wandern unverändert in den Masken-Pass. Danach
    `eff_exposure = eff.x`, … (ersetzt `develop.wgsl:243-246`; `eff_saturation`
    an der Marke `:271`).
 7. Stufen 1–7c wie N3 (Weißabgleich mit `eff.w`, Belichtung `eff.x`, Ton mit
@@ -945,6 +961,7 @@ Alle „N2:“/„N4:“-Marken im Shader werden auf den neuen Stand gebracht.
 | **5** | `Geo` (uniform, 80 B), Sichtbarkeit **`VERTEX` und `FRAGMENT`** (der Vertex-Shader liest die UV-Matrix; alle heutigen Einträge `pipeline.rs:104-144` sind nur `FRAGMENT`) | **N4** |
 | **6** | `Masks` (uniform, 400 B), `FRAGMENT` | **N4** |
 | **7** | `mask_raster: texture_2d_array<f32>` — **reserviert**: in N4 ein 1×1×1-`R8Unorm`-Platzhalter (Wert 0), in Layout und Bind-Group vorhanden, vom Shader nicht gelesen | **N4 (Naht)** |
+| **8** | `mask_effect: texture_2d<f32>` (`Rgba16Float`, Zielgröße, `FRAGMENT`, `textureLoad`, kein Sampler) — Masken-Wirkungs-Textur; 1×1-Nullplatzhalter, wenn keine Maske gepackt ist | **N4 Task 10 (E2 = A)** |
 
 `Params` bleibt unangetastet, damit das N3-Layout und seine Tests stabil sind;
 `Geo` und `Masks` werden nur geschrieben, wenn sich ihre Bytes ändern
@@ -1026,6 +1043,10 @@ Test `koeffizienten_wie_factor`: 10 000 Zufallspunkte je Maske aus
 - Test `varianten_gleich_uber`: für Parameter ohne Masken/TCA liefern (aus,aus)
   und (an,an) bytegleiche Ausgaben, mit Masken (an,aus) = (an,an), usw.
 - `lumen-bench` misst immer mit der spezifischen Variante (wartet auf alle).
+- Ab Task 10 (Manuel E2 = A) heißt `MASK_STAGE` „liest die
+  Masken-Wirkungs-Textur (Bindung 8)“; die Masken-Schleifen stehen dann nur
+  noch im Masken-Pass (eigene Pipeline, keine Variante). Zahl und Wahl der
+  Varianten ändern sich dadurch nicht.
 - **Das N3-Frame-Set läuft damit in der Variante (aus, aus)**; Prüfung mit
   `INTEL_DEBUG=fs` auf testbox: Befehlszahl, SIMD16 und keine Spills wie im
   N3-Ledger Task 9; Ergebnis ins N4-Ledger.
@@ -1049,6 +1070,95 @@ Test `koeffizienten_wie_factor`: 10 000 Zufallspunkte je Maske aus
   Varianten (`Developer::wait_variants()`, nur Tests/Bench) und prüfen die
   **spezifische** Variante, also die, die die App nutzt; der Hintergrund-Thread
   baut nur die drei fehlenden Varianten im App-Ausgabeformat.
+
+### Masken-Wirkungs-Textur (Manuel E2 = A, ab Task 10)
+
+Ersetzt die Stufe 6 „Δ-Feld“ der Leistungsleiter und den Geometrie-Pass als
+Ausweg. Grundgedanke: Masken ändern sich selten (Maskenzug, Maske anlegen,
+Crop), globale Regler oft. Die gemeinsame Wirkung aller Masken wird deshalb
+nur bei Bedarf in eine Textur gerendert; der Develop-Pass liest je Pixel einen
+Wert statt die Masken zu rechnen.
+
+**Inhalt und Format.** Ein Texel = `Σ mᵢ · localᵢ` (vec4: Belichtung, Kontrast,
+Sättigung, Temperatur), Summationsreihenfolge wie bisher (linear vor radial,
+Listenreihenfolge). Die globalen Werte stecken **nicht** darin: Develop rechnet
+`eff = vec4(u.exposure, u.contrast, u.saturation, u.temperature) +
+textureLoad(mask_effect, vec2<i32>(pos.xy), 0)`. Globale Regler machen die
+Textur deshalb nie ungültig. Format **`Rgba16Float`** (Manuel), Größe =
+Zielgröße des Develop-Passes (voller Proxy bzw. Drag-Proxy bzw.
+Crop-Ausgabegröße), Nutzung `RENDER_ATTACHMENT | TEXTURE_BINDING`; ein Texel je
+Ausgabepixel, Lesen per `textureLoad` ohne Filter (gleiche Pixelzuordnung wie
+der Develop-Pass, keine Kantenverschmierung bei Feather 0).
+
+**Masken-Pass.** Eigene Pipeline `mask-effect` (`shaders/mask_effect.wgsl`):
+derselbe Vertex-Shader wie Develop (UV-Matrix aus `Geo`, gleiche
+`v_uv`-Interpolation), Fragment-Shader = die Masken-Schleifen aus Task 9
+(Koeffizienten-Form, Stufe 2) unverändert, Ausgabe `vec4` ohne Blending,
+`LoadOp::Clear`. Bindungen mit denselben Nummern wie Develop (gemeinsamer
+Codegen-Block der Deklarationen): 5 `Geo` (`VERTEX | FRAGMENT`), 6 `Masks`,
+7 `mask_raster` (Platzhalter), 2 Sampler (für Raster später). Develop liest
+die Masken-Wirkung an **Bindung 8** (`mask_effect: texture_2d<f32>`,
+`FRAGMENT`); ohne gepackte Maske ein 1×1-Nullplatzhalter. Bindung 6 bleibt im
+Develop-Layout (Layout-Tests unverändert), Develop liest sie nicht mehr.
+`MASK_STAGE` bedeutet ab Task 10 „liest Bindung 8“; die Variantenmenge
+(`Variant::COUNT` = 8) und `for_params` bleiben unverändert.
+
+**Cache und Ungültigkeit.** Der `Developer` hält einen `MaskEffectCache` mit
+höchstens **zwei Einträgen** (voller Proxy und Drag-Proxy; LRU, ein Readback
+oder Export in anderer Größe verdrängt den ältesten). Jeder Eintrag trägt
+Textur und Schlüssel `MaskEffectKey`:
+
+| Auslöser | im Schlüssel als | Wirkung |
+|---|---|---|
+| Masken (anlegen, löschen, Reihenfolge, Punkte, Mitte, Radien, Feather, lokale Werte) | Bytes des gepackten `Masks` (Koeffizienten, lokale Werte, `counts`) | neu rendern |
+| Crop, Seitenverhältnis, Begradigen | Bytes der UV-Matrix (`geo.uv_c0..c2`) | neu rendern |
+| Zielgröße (Crop-Ausgabegröße, anderer Proxy, Bildwechsel, Neuanlage der Ziele) | `[w, h]` | neu rendern bzw. eigener Eintrag |
+| Drag-Proxy | eigene Größe → eigener Eintrag | voller Proxy bleibt gültig, kein Neurendern nach dem Zug, solange die Masken gleich sind |
+| Linsen-Geometrie (Verzeichnung) | **nur bei `counts.z > 0`** (Rastermasken): `geo.lens.x` und Raster-Generation | parametrische Masken liegen in `v_uv` vor der Verzeichnung (Web) und hängen nicht von der Linse ab; in N4 lösen Verzeichnung, TCA und Vignette also **kein** Neurendern aus |
+| globale Regler, Bypass, HSL, Kurve | nicht im Schlüssel | nie neu rendern (Bypass rendert ohne Masken-Pass, Cache bleibt) |
+| Gerät verloren, Ziel-Neuanlage nach OOM | Cache wird geleert | nächster Frame rendert neu |
+
+Masken, die beim Packen wegfallen (alle lokalen Werte 0, nicht endlich), ändern
+den Schlüssel nicht. Sind nach dem Packen keine Masken übrig, läuft kein Pass,
+Develop nutzt die Variante ohne Masken und den Platzhalter. Der Pass wird im
+selben Encoder vor dem Develop-Pass aufgezeichnet; der `GpuTimer`-Bereich
+beginnt vor dem Masken-Pass (falls er in diesem Frame läuft) und endet nach dem
+Develop-Pass. Texturen werden im OOM-Fehlerbereich der Ziele angelegt (voller
+Proxy 2560×1706 × 8 B ≈ 35 MB, Drag-Proxy ≈ 8,7 MB).
+
+**Raster-Naht.** Rastermasken (KI-Meilenstein) werden im selben Masken-Pass
+aufsummiert: Lesen von Bindung 7 bei `src_uv` (Grün-Koordinate, gleiche
+Verzeichnung aus `Geo`), Beitrag `m · local` wie parametrisch. Develop bleibt
+bei einem Fetch für beliebig viele Masken; `counts.z`, Verzeichnung und
+Raster-Generation stehen dann im Schlüssel (Tabelle). Bindung 7 bleibt in N4
+in beiden Layouts (Platzhalter); ob sie später aus dem Develop-Layout
+verschwindet, entscheidet der KI-Meilenstein.
+
+**Genauigkeit.** Die Faktoren `mᵢ` rechnet der Masken-Pass mit denselben
+f32-Formeln bei demselben `v_uv` wie bisher Develop; neu ist nur die Rundung
+der Summe auf f16 (relativ 2⁻¹¹). Belichtung: |Σ| ≤ 8 · 3 = 24 EV im
+theoretischen Extrem → Fehler ≤ 0,006 EV (≤ 0,4 %), im heavy-Set |Σ| ≤ 2,4 →
+≤ 0,0006 EV; Kontrast/Sättigung/Temperatur |Σ| ≤ 8 → ≤ 0,002 absolut. Beides
+liegt weit unter 2/255. Erwartung: Goldens **70/70** grün, jede Zeile der
+Golden-Tabelle innerhalb ±1/255 der Task-9-Tabelle (Ledger), bestehende
+Golden-PNGs unverändert; die CPU-Referenz `MaskShape::factor` gegen die
+zurückgelesene Textur ≤ 2e-3 · Σ|local| + f16-Rundung.
+
+**Leistungserwartung (aus der E2-Diagnose, UHD 630).** Reglerzug mit
+`FRAME_EDIT` = Cache-Treffer: Kosten wie Serie 2 „nur Linse“ (p95 Mittel 7,85 /
+schlechtester 8,04 ms) plus ein `textureLoad` von 8 B/Pixel (35 MB/Frame). Der
+Develop-Shader ist ALU-gebunden (~7 GB/s), die reine f16-Kopie (8e) erreicht
+~17 GB/s; das Lesen wird also größtenteils verdeckt: erwartet +0,1–0,4 ms →
+`edit_p95` ≈ 8,0–8,4 ms (Grenze 8,8). Der Fixanteil der Masken-Variante
+(0,6–0,7 ms) entfällt im Develop-Pass. `heavy` (Cache-Treffer): Serie 7e
+(Linse + TCA ohne Masken, 8,05 / 8,31) + Lesen → ≈ 8,2–8,7 ms (Grenze 9,6).
+`heavy_drag` mit Masken-Pass in jedem Frame auf dem Drag-Proxy (1280×853):
+Develop ≈ 4 ms + Pass ≈ 0,7 ms Rechnen + ≈ 1 ms Bandbreite → ≈ 5–6 ms
+(Grenze 8). Einmalige Kosten nach einem Maskenzug auf dem vollen Proxy
+(Masken-Pass + Develop) ≈ 12–14 ms, nur Diagnose. `core_p95` unverändert
+(Variante ohne Masken, kein Lesen). Risiko: Wird das Lesen nicht verdeckt
+(> 0,5 ms), liegt `edit_p95` nahe 8,8; dann Bericht an Manuel mit Zahlen,
+keine weitere Lockerung.
 
 ### Raster-Naht (Option c, Entwurf für den KI-Masken-Meilenstein)
 
@@ -1093,8 +1203,9 @@ N4 implementiert davon nur die mit „N4“ markierten Teile.
   WARP.
 - **Mehr lokale Werte** pro Maske (später): zweites `vec4` im Slot; Slotgröße
   per Codegen.
-- **Δ-Feld** (Ansatz C) bleibt der Ausweg, wenn viele Masken pro Pixel zu teuer
-  werden; Rastermasken würden dann nur den Δ-Pass berühren.
+- **Masken-Wirkungs-Textur** (Ansatz C′, Manuel E2 = A, ab Task 10):
+  Rastermasken berühren nur den Masken-Pass, nicht den Develop-Pass (Abschnitt
+  „Masken-Wirkungs-Textur“).
 - **Begleitdatei (später):** `lumenSidecar` 2 **nur, wenn eine Rastermaske
   vorhanden ist** (Dateien ohne bleiben für v1-Builds lesbar). Pixeldaten nie
   im JSON (`MAX_SIDECAR_BYTES`), sondern inhaltsadressiert neben der
@@ -1236,27 +1347,40 @@ Licht/Farbe; die Abbildung in `ids.rs:198` bekommt dafür einen eigenen Zweig.
   ry 0,25, feather 0,6, exposure 0,5, contrast 0,2, saturation 0,15), kein
   Crop, Winkel 0. Begründung: Für jedes RAW mit Profil ist die Linse
   automatisch an; Himmelverlauf plus Lichtpunkt ist die typische
-  Maskennutzung. `FRAME_EDIT` ist ein **eigenes, gleich hartes Gate
-  `edit_p95` < 8 ms** auf der UHD 630 (testbox) und auf der Referenz;
-  `core_p95` bleibt das N3-Set (Manuel 1b).
+  Maskennutzung. `FRAME_EDIT` ist ein **eigenes hartes Gate
+  `edit_p95` < 8,8 ms** (8 ms + 10 % Toleranz, Manuel E2 = A) auf der UHD 630
+  (testbox) und auf der Referenz; `core_p95` bleibt das N3-Set (Manuel 1b).
+  Ab Task 10 misst `edit` den Reglerzug (Belichtung schwankt, Masken gleich →
+  Cache-Treffer der Masken-Wirkungs-Textur).
 - **Neu `heavy_*`**: 4 Verläufe + 4 Radial (alle lokalen Werte ≠ 0), Linse aus
   demselben Profil plus TCA Rot 0,6 / Blau −0,6. `heavy_drag_p95` (Drag-Proxy)
   ist **neues Gate < 8 ms** auf testbox und Referenz (Ziehen bleibt flüssig im
   schlimmsten Fall); `heavy_p95` (voller Proxy) ist **neues hartes Gate
   < 9,6 ms** (8 ms + 20 % Toleranz, Manuel 2b) auf testbox und Referenz.
+  Ab Task 10: `heavy` = Reglerzug (Cache-Treffer); `heavy_drag` = **Maskenzug**
+  (Mitte von Radial 0 schwankt je Frame um ±1e-4, der Masken-Pass läuft in
+  jedem Frame auf dem Drag-Proxy, schlimmster Fall). Zusätzlich nur zur
+  Diagnose: `edit_maskpass` und `heavy_maskpass` (Masken-Pass in jedem Frame
+  auf dem vollen Proxy = erster Frame nach einem Zug).
 - Ausgabe in `lumen-bench`-JSON: `edit_p95_ms`, `heavy_p95_ms`,
-  `heavy_drag_p95_ms`, Variante je Messung.
+  `heavy_drag_p95_ms`, Variante je Messung; ab Task 10 je Serie die Zahl der
+  Masken-Pässe (`mask_passes`).
 
 **Erwartung** (statisch, UHD 630): `edit_p95` ≈ 8,0 ms (7,42 + Linse ~0,2 +
 2 Masken ~0,4); `heavy_p95` ≈ 9–10,5 ms (Grenze 9,6 ms: ohne Leiter
 voraussichtlich rot); `heavy_drag_p95` ≈ 5–6 ms; Radeon 680M alles ≈ 2 ms.
+**Gemessen nach Stufe 5** (Ledger Task 9): `edit_p95` 9,21 / 8,89,
+`heavy_p95` 11,10 / 10,74 (schlechtester / Mittel). **Erwartung mit
+Masken-Wirkungs-Textur** (E2-Diagnose): `edit_p95` ≈ 8,0–8,4, `heavy_p95`
+≈ 8,2–8,7, `heavy_drag_p95` ≈ 5–6 ms (Abschnitt „Masken-Wirkungs-Textur“).
 
 **Messstreuung und Arbeitsziel** (Entscheidung des Spec-Autors 33): Das
 N3-Ledger nennt für `core_p95` eine Streuung von ±0,4 ms zwischen Läufen
 (:58-60, gemessen 7,4–7,9 ms). Ein Ergebnis knapp unter 8 ms ist deshalb kein
 grünes Gate. Task 1 misst `FRAME_EDIT` in **5 Läufen** à `--runs 5` und gilt
 erst als erledigt, wenn der **schlechteste** der 5 Läufe < 8 ms liegt
-(Arbeitsziel: Mittel ≤ 7,6 ms). Für `heavy_p95` gilt dasselbe mit der
+(Arbeitsziel: Mittel ≤ 7,6 ms; seit E2 = A für `edit_p95`: schlechtester
+< 8,8 ms, Arbeitsziel Mittel ≤ 8,4 ms, gleicher Abstand von 0,4 ms). Für `heavy_p95` gilt dasselbe mit der
 Grenze 9,6 ms (schlechtester von 5 Läufen < 9,6 ms, Arbeitsziel Mittel
 ≤ 9,2 ms). Die Grenzen selbst bleiben; das Arbeitsziel ist nur die
 Abbruchbedingung der Leiter.
@@ -1287,14 +1411,15 @@ Linsenrechnung selbst verbilligen; was nur bei Linse = 0 spart, steht am Ende:
    Zweig ist in großen zusammenhängenden Flächen kohärent.
 5. Weitere Varianten (`LENS_STAGE`), falls der uniforme Linsenzweig Register
    kostet (hilft dem N3-Set, nicht `FRAME_EDIT`).
-6. **Δ-Feld** (Ansatz C): hilft **nur** `heavy_*` (viele Masken). Für
-   `FRAME_EDIT` macht es das Gate schlechter (+0,9–1,2 ms Bandbreite gegenüber
-   ~0,4 ms für zwei analytische Masken) und wird dort nicht eingesetzt.
-   Reichen die Stufen 1–5 für `heavy_p95` < 9,6 ms oder `heavy_drag_p95`
-   < 8 ms nicht, kommt das Δ-Feld **in N4** (Manuel 2b), nur in den
-   Varianten für viele Masken.
-7. Erst wenn 1–5 für `FRAME_EDIT` bzw. 1–6 für `heavy_p95`/`heavy_drag_p95` erschöpft sind:
-   Befund mit Messwerten an Manuel (die Grenze bleibt; das ist der einzige
+6. **Masken-Wirkungs-Textur** (Ansatz C′, Manuel E2 = A, ersetzt das
+   frühere je Frame gerenderte Δ-Feld): für **alle** Frames mit Masken, also
+   `FRAME_EDIT` und `heavy_*`; der Masken-Pass läuft nur bei geänderten
+   Masken, Crop/Begradigen, Raster-Geometrie oder Zielgröße. Entwurf im
+   Abschnitt „Masken-Wirkungs-Textur“. Ein Geometrie-Pass (Ansatz D) kommt
+   nicht: laut E2-Diagnose ist die Linse ALU-gebunden und D spart nichts.
+7. Erst wenn 1–6 erschöpft sind und eine Grenze (`edit_p95` < 8,8,
+   `heavy_p95` < 9,6, `heavy_drag_p95` < 8, `core_p95` < 8) weiter reißt:
+   Befund mit Messwerten an Manuel (die Grenzen bleiben; das ist der einzige
    Punkt, an dem der Builder fragen darf).
 
 Das N3-Frame-Set allein (ohne `FRAME_EDIT`) wird zusätzlich gemessen und darf
@@ -1382,9 +1507,14 @@ nicht das lumen-core-Budget).
   „Geometrie zurücksetzen“; Pending-Banner ohne Masken/Crop/Linse; HE: alles
   deaktiviert; alle neuen IDs existieren und tragen ein Label.
 - **Render über den App-Pfad:** `render_path.rs` (oben).
-- **Benchmark-Gate:** neue Gates `edit_p95` < 8, `heavy_p95` < 9,6 und
-  `heavy_drag_p95` < 8 ms (testbox und Referenz), Unit-Test
-  der Gate-Auswertung (`gate.rs`), `ci.sh` auf testbox.
+- **Benchmark-Gate:** neue Gates `edit_p95` < 8,8 (Manuel E2 = A),
+  `heavy_p95` < 9,6 und `heavy_drag_p95` < 8 ms (testbox und Referenz),
+  Unit-Test der Gate-Auswertung (`gate.rs`, `edit_p95` 8,79 besteht, 8,8
+  reißt), `ci.sh` auf testbox.
+- **Masken-Wirkungs-Textur:** Ungültigkeit je Auslöser der Tabelle (Treffer
+  bei globalen Reglern, Bypass und Linse ohne Rastermaske; neu bei Masken,
+  Crop, Begradigen, Zielgröße), zwei Einträge für vollen und Drag-Proxy,
+  Textur gegen CPU-Faktoren, Goldens 70 innerhalb ±1/255 der Task-9-Tabelle.
 - **Windows:** `build-windows.sh` unverändert im Ablauf; Goldens 70/70 auf
   WARP; Selbsttest lädt zusätzlich einen Stand mit Masken und Crop aus einer
   Begleitdatei und prüft gegen `geo-combo-pv1`.
@@ -1424,12 +1554,12 @@ nicht das lumen-core-Budget).
 
 - [ ] `make -C desktop ci` grün auf testbox; `ci.sh` grün bis auf die in N3
       bekannten Punkte; Goldens **70/70** inkl. DX12-WARP.
-- [ ] `lumen-bench --gate testbox`: `edit_p95` (`FRAME_EDIT`) < 8 ms auf der
+- [ ] `lumen-bench --gate testbox`: `edit_p95` (`FRAME_EDIT`) < 8,8 ms auf der
       UHD 630 (schlechtester von 5 Läufen), `heavy_p95` < 9,6 ms,
       `heavy_drag_p95` < 8 ms, `core_p95` (N3-Set) < 8 ms;
       N3-Frame-Set nicht langsamer als in N3 (Ledger mit
       `INTEL_DEBUG=fs`-Zahlen).
-- [ ] `LUMEN_DIAG=frames` auf CachyTop mit `FRAME_EDIT`: `edit_p95_ms` < 8.
+- [ ] `LUMEN_DIAG=frames` auf CachyTop mit `FRAME_EDIT`: `edit_p95_ms` < 8,8.
 - [ ] Crop mit allen Griffen, Fläche, Seitenverhältnissen, Tasten; Rahmen =
       Ergebnis auch bei 10° und außermittigem Crop (Sichtprüfung + Test).
 - [ ] Begradigen per Regler und Auto auf einem schiefen Horizont-Foto aus dem
@@ -1466,12 +1596,21 @@ offenen Punkten“.
 ## Entscheidungen Manuel zu den offenen Punkten (2026-12-01)
 
 1. **(b)** `core_p95` bleibt das N3-Set; `FRAME_EDIT` (Linse + 1 Verlauf + 1 Radial) wird ein eigenes, gleich
-   hartes Gate `edit_p95` < 8 ms (testbox und Referenz).
+   hartes Gate `edit_p95` < 8 ms (testbox und Referenz). **Geändert durch E2 = A (Punkt 4): < 8,8 ms.**
 2. **(b) mit Toleranz:** `heavy_p95` (4+4 Masken, Linse, TCA, voller Proxy) ist ein **hartes** Gate mit
    +20 % Toleranz: `heavy_p95` < 9,6 ms (8 ms × 1,2). `heavy_drag_p95` bleibt hart < 8 ms. Reichen die
    Stufen der Leistungsleiter dafür nicht, kommt das Δ-Feld (Stufe 6) in N4. Grenzen nicht weiter lockern.
+   (Stufe 6 ist seit E2 = A die Masken-Wirkungs-Textur, Punkt 4.)
 3. **(b)** Der KI-Masken-Meilenstein kommt nach N9 (nach der Web-Abschaltung); N4 trägt ihn so in Roadmap
    und Desktop-Spec-Tabelle ein.
+4. **E2 = A (2026-12-02):** Gecachte Masken-Wirkungs-Textur: Die gemeinsame Wirkung aller parametrischen
+   Masken (später auch Rastermasken) wird nur dann in eine `Rgba16Float`-Textur gerendert, wenn sich
+   Masken, Crop/Geometrie oder Zielgröße ändern; der Develop-Pass liest je Pixel einen Wert, statt die
+   Masken auszuwerten. `edit_p95` bekommt wie heavy eine Toleranz von +10 %: **hartes Gate
+   `edit_p95` < 8,8 ms** (testbox und Referenz). `heavy_p95` < 9,6, `heavy_drag_p95` < 8 und
+   `core_p95` < 8 bleiben. Der bisherige Task 10 (Δ-Feld) entfällt; ein Linsen-/Geometrie-Pass kommt
+   nicht, weil die E2-Diagnose zeigt, dass die Linse ALU-gebunden ist und ein Geometrie-Pass nichts spart.
+   Grenzen nicht weiter lockern. Entwurf: Abschnitt „Masken-Wirkungs-Textur“.
 
 Zur Kenntnis (bewusste Abweichungen vom Web, von Manuel jederzeit umkehrbar): exakter Crop-Rahmen bei
 Drehung (Entscheidung 3), Radial-Griffe auf der exakten Ellipse (4), Profil-Automatik ohne Undo-Schritt (5),
@@ -1497,12 +1636,20 @@ Verbindlich, Stand 2026-12-01:
    deutsche UI mit echten Umlauten; keine Arbeit an `ui()`; Grenzen werden nie
    gelockert (`core_p95` < 8 ms auf der UHD 630 hart; reißt N4 sie, behebt N4
    das); der Drag-Proxy existiert.
+5. **E2 = A (2026-12-02):** gecachte Masken-Wirkungs-Textur (`Rgba16Float`,
+   neu gerendert nur bei Änderung von Masken, Crop/Geometrie oder Zielgröße);
+   hartes Gate `edit_p95` < 8,8 ms (+10 %, testbox und Referenz);
+   `heavy_p95` < 9,6, `heavy_drag_p95` < 8, `core_p95` < 8 bleiben; der
+   Δ-Feld-Task und ein Geometrie-Pass entfallen; Grenzen nicht weiter lockern
+   (Wortlaut in „Entscheidungen Manuel zu den offenen Punkten“, Punkt 4).
 
 ## Entscheidungen des Spec-Autors (zum Gegenlesen)
 
 1. GPU: Ansatz B (CPU-Koeffizienten ohne Division, `vec4`-Lokalwerte,
    Null-Masken-Wegfall, Varianten `MASK_STAGE`/`TCA_STAGE`); Δ-Feld nur als
    Stufe 6 der Leistungsleiter und nur für `heavy_*`; Geometrie-Pass nach N5.
+   *Überholt durch Manuel E2 = A:* Stufe 6 = gecachte Masken-Wirkungs-Textur
+   für alle Frames mit Masken.
 2. Masken-Fundament: Art nur in `MaskShape`, kein `#[non_exhaustive]`, feste
    Slot-Basen je Art, `counts.z` und Bindung 7 für Raster reserviert,
    Rastermasken im Quellbildraum bei `src_uv`, parametrische in `v_uv`.
@@ -1519,7 +1666,8 @@ Verbindlich, Stand 2026-12-01:
 7. `v_uv` im Vertex-Shader aus der UV-Matrix; Verzeichnung und Vignette nur bei
    ≠ 0 (uniformer Zweig), TCA mit Web-Schwelle 0,001.
 8. `FRAME_EDIT` (Profil `nikon-d7100-dx-wide` + 1 Verlauf + 1 Radial) wird
-   gemessen und als eigenes Gate `edit_p95` < 8 ms verlangt (Manuel 1b);
+   gemessen und als eigenes Gate `edit_p95` < 8 ms verlangt (Manuel 1b; seit
+   E2 = A < 8,8 ms);
    neue Gates `heavy_drag_p95` < 8 ms und `heavy_p95` < 9,6 ms (Manuel 2b).
 9. Feste Leiter der Gegenmaßnahmen mit Messung vor der UI-Arbeit; Rückfrage an
    Manuel erst nach Stufe 5 (`FRAME_EDIT`) bzw. 6 (`heavy_p95`,
@@ -1579,3 +1727,10 @@ Nachgetragen nach Builder-Check und Kritik (2026-12-01):
 33. Arbeitsziel der Leistungsleiter: schlechtester von 5 Läufen < 8 ms
     (Mittel ≤ 7,6 ms), wegen ±0,4 ms Streuung; neu geordnete Leiter mit
     Vertex-Varyings und Radial-Bounding-Box, Δ-Feld nur für `heavy_*`.
+    Seit E2 = A: `edit_p95` schlechtester < 8,8 ms, Arbeitsziel Mittel
+    ≤ 8,4 ms; Stufe 6 = Masken-Wirkungs-Textur für alle Masken-Frames.
+34. Masken-Wirkungs-Textur (E2 = A): nur die Maskensumme ohne globale Werte,
+    zwei Cache-Einträge (voller und Drag-Proxy), Linsen-Geometrie nur bei
+    Rastermasken im Schlüssel (parametrische Masken liegen in `v_uv`),
+    Bindung 8 für Develop, Variantenmenge unverändert; `heavy_drag` misst ab
+    Task 10 den Maskenzug (Pass in jedem Frame) als schlimmsten Fall.
