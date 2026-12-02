@@ -509,3 +509,42 @@ fn zielgroesse_folgt_zuschnitt() {
     assert_eq!(r.texture(Target::Full), Some((full, [600, 400])));
     kein_fehler(&r);
 }
+
+/// Neuanlage der Ziele leert den Masken-Cache (Plan Task 10, Ledger-Ruling
+/// Task 10): kein Eintrag der alten Groesse bleibt liegen; ohne
+/// Groessenwechsel bleibt der Cache stehen.
+#[test]
+fn zielwechsel_leert_maskencache() {
+    let _sperre = exklusiv();
+    let mut r = renderer();
+    let img = verlauf(600, 400);
+    installiere_proxy(&mut r, img.clone(), 300);
+    let p = lumen_gpu::frame_sets::frame_edit(DevelopParams::from_adjustments(&set("combo-pv2")));
+    r.render(Target::Full, &p).expect("Full");
+    assert_eq!(r.__mask_effect_entries(), 1);
+    let mut geo = p.geometry.clone();
+    geo.crop = lumen_core::transform::CropRect {
+        x0: 0.25,
+        y0: 0.0,
+        x1: 0.75,
+        y1: 0.5,
+    };
+    let pc = p.clone().with_geometry(geo);
+    r.render(Target::Full, &pc).expect("Full nach Zuschnitt");
+    assert_eq!(
+        r.__mask_effect_entries(),
+        1,
+        "Eintrag der alten Zielgroesse liegt noch im Cache"
+    );
+    let out = lies(&mut r, Target::Full);
+    assert_eq!([out.width, out.height], [300, 200]);
+    assert!(
+        out.rgba == referenz(&img, &pc),
+        "Zuschnitt mit Masken weicht ab"
+    );
+    // Gleiche Zielgroessen: kein Leeren, Drag kommt dazu, Full trifft.
+    r.render(Target::Drag, &pc).expect("Drag");
+    r.render(Target::Full, &pc).expect("Full erneut");
+    assert_eq!(r.__mask_effect_entries(), 2);
+    kein_fehler(&r);
+}

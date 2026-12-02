@@ -389,6 +389,12 @@ impl WgpuRenderer {
         &self.gpu
     }
 
+    /// Nur Tests: belegte Eintraege des Masken-Caches des `Developer`.
+    #[doc(hidden)]
+    pub fn __mask_effect_entries(&self) -> usize {
+        self.developer.__mask_effect_entries()
+    }
+
     fn haenge_um(&self, id: usize, view: &wgpu::TextureView) {
         self.egui.write().update_egui_texture_from_wgpu_texture(
             &self.gpu.device,
@@ -410,7 +416,8 @@ impl WgpuRenderer {
     /// „Ausgabegröße und Ziele“). Alle drei gemeinsam, damit Layout-Groesse
     /// (`out_full`), Drag-Bild und Vorher-Seite dasselbe Seitenverhaeltnis
     /// haben. Anlage in einem `OutOfMemory`-Fehlerbereich (gilt je Thread,
-    /// hier der UI-Thread); bei Fehler bleibt alles beim Alten.
+    /// hier der UI-Thread); bei Fehler bleibt alles beim Alten. Nach dem
+    /// Tausch wird der Masken-Cache des `Developer` geleert.
     fn ziele_anpassen(&mut self, p: &DevelopParams) -> Result<(), RenderError> {
         let Some(satz) = self.proxy.as_deref() else {
             return Ok(());
@@ -455,6 +462,9 @@ impl WgpuRenderer {
                 self.haenge_um(ID_DRAG, &d.view);
             }
         }
+        // Masken-Wirkungen der alten Zielgroesse sind ab jetzt tot (Plan
+        // Task 10: Cache leeren bei Neuanlage der Ziele).
+        self.developer.invalidate_mask_effects();
         self.timer_leeren();
         Ok(())
     }
@@ -466,6 +476,37 @@ impl WgpuRenderer {
         {
             t.invalidate();
         }
+    }
+
+    /// Rendert `t` ohne eigene Fehlerbereiche (die setzt `render`).
+    fn render_ohne_bereich(&mut self, t: Target, p: &DevelopParams) -> Result<(), RenderError> {
+        let Some(satz) = self.proxy.as_ref() else {
+            return Err(RenderError::gpu("render ohne Proxy"));
+        };
+        let gpu = &self.gpu;
+        let dev = &self.developer;
+        let timed = |src: &SourceTexture, ziel: &Ziel, timer: Option<&mut GpuTimer>| match timer {
+            Some(timer) => dev.render_timed(gpu, src, p, &ziel.view, ziel.size, timer),
+            None => dev.render(gpu, src, p, &ziel.view, ziel.size),
+        };
+        match t {
+            Target::Full => timed(&satz.source, &satz.full, self.full_timer.as_mut())?,
+            Target::Drag => match (&satz.drag_source, &satz.drag) {
+                (Some(src), Some(ziel)) => timed(src, ziel, self.drag_timer.as_mut())?,
+                _ => timed(&satz.source, &satz.full, self.drag_timer.as_mut())?,
+            },
+            Target::Before => {
+                let bypass = p.clone().with_bypass(true);
+                dev.render(
+                    gpu,
+                    &satz.source,
+                    &bypass,
+                    &satz.before.view,
+                    satz.before.size,
+                )?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -623,33 +664,38 @@ impl Renderer for WgpuRenderer {
             return Err(RenderError::gpu("render ohne Proxy"));
         }
         self.ziele_anpassen(p)?;
-        let Some(satz) = self.proxy.as_ref() else {
-            return Err(RenderError::gpu("render ohne Proxy"));
-        };
-        let gpu = &self.gpu;
-        let dev = &self.developer;
-        let timed = |src: &SourceTexture, ziel: &Ziel, timer: Option<&mut GpuTimer>| match timer {
-            Some(timer) => dev.render_timed(gpu, src, p, &ziel.view, ziel.size, timer),
-            None => dev.render(gpu, src, p, &ziel.view, ziel.size),
-        };
-        match t {
-            Target::Full => timed(&satz.source, &satz.full, self.full_timer.as_mut())?,
-            Target::Drag => match (&satz.drag_source, &satz.drag) {
-                (Some(src), Some(ziel)) => timed(src, ziel, self.drag_timer.as_mut())?,
-                _ => timed(&satz.source, &satz.full, self.drag_timer.as_mut())?,
-            },
-            Target::Before => {
-                let bypass = p.clone().with_bypass(true);
-                dev.render(
-                    gpu,
-                    &satz.source,
-                    &bypass,
-                    &satz.before.view,
-                    satz.before.size,
-                )?;
+        // Ein Cache-Fehlschlag legt im Render die Masken-Wirkungs-Textur
+        // (Rgba16Float, Zielgroesse) an. Ihr OOM gehoert in denselben Pfad
+        // wie das der Ziele (Banner statt unbehandeltem Fehler); die
+        // Folgefehler des Encoders mit der ungueltigen Textur faengt der
+        // Validation-Bereich. Danach wird der Cache geleert, damit der
+        // Platz mit der ungueltigen Textur nie wieder getroffen wird.
+        let oom = self
+            .gpu
+            .device
+            .push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let validation = self
+            .gpu
+            .device
+            .push_error_scope(wgpu::ErrorFilter::Validation);
+        let ergebnis = self.render_ohne_bereich(t, p);
+        let fehler_validation = pollster::block_on(validation.pop());
+        let fehler_oom = pollster::block_on(oom.pop());
+        if let Some(e) = fehler_oom {
+            self.developer.invalidate_mask_effects();
+            return Err(GpuError::OutOfMemory(e.to_string()).into());
+        }
+        if let Some(e) = fehler_validation {
+            // Ohne OOM wie bisher: unbehandelter Fehler (`lost()`).
+            let mut s = self
+                .unbehandelt
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if s.is_none() {
+                *s = Some(e.to_string());
             }
         }
-        Ok(())
+        ergebnis
     }
 
     fn texture(&self, t: Target) -> Option<(TextureId, [u32; 2])> {
