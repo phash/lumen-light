@@ -44,8 +44,9 @@ use crate::autosave::{
     WriteOutcome,
 };
 use crate::builtin_panels::{
-    PanelCache, ParamValues, axis_value, hsl_axis_label, hsl_channel_label, panel_cmd, panel_id,
-    param, parse_hsl_param,
+    ASPECTS, PanelCache, ParamValues, SectionChrome, aspect_from_value, aspect_label, aspect_value,
+    axis_value, hsl_axis_label, hsl_channel_label, mask_feather, panel_cmd, panel_id, param,
+    param_def, parse_hsl_param, parse_mask_param,
 };
 use crate::clock::{Clock, FakeClock, Millis};
 use crate::commands::{CommandBus, CommandEnv};
@@ -66,6 +67,7 @@ use crate::session::{
     pending_banner, proxy_rebuild_needed, raw_error_text,
 };
 use crate::settings::{Settings, SettingsWriter};
+use crate::ui::mask_list::{MaskListAction, MaskListView};
 use crate::ui::panels::{Choice, CurveHost, CurveOps, Gesture, PanelHost, ParamView};
 use crate::ui::viewport::{self, ViewUi, ViewportInput};
 use crate::ui::{
@@ -282,6 +284,8 @@ pub struct LumenApp<R: Renderer> {
     panels: PanelCache,
     /// Param-Werte der Panels inkl. UI-Params (`builtin.hsl.axis`).
     params: ParamValues,
+    /// Maskenliste der Seitenleiste (in `logic()` gebaut; `None` ohne Masken).
+    mask_list: Option<MaskListView>,
     /// Kopie der Tonkurve fuer den Kurveneditor dieses Frames (die
     /// Aenderungen leihen den Editor-Zustand, die Anzeige diese Kopie).
     curve_view: Option<ToneCurve>,
@@ -429,6 +433,7 @@ impl<R: Renderer> LumenApp<R> {
             dispatch_log: Vec::new(),
             panels: PanelCache::new(),
             params: ParamValues::new(),
+            mask_list: None,
             curve_view: None,
             help_open: false,
             about_open: false,
@@ -1065,6 +1070,33 @@ impl<R: Renderer> LumenApp<R> {
         self.edit(|s, now| s.set_mask_local_adjustment(id, key, v, now));
     }
 
+    /// Uebergang einer Maske (`set_mask_feather`).
+    pub fn set_mask_feather(&mut self, id: &MaskId, f: f64) {
+        self.edit(|s, now| s.set_mask_feather(id, f, now));
+    }
+
+    /// Entfernt die Maske `id` (Loeschknopf der Maskenliste) und sagt sie an
+    /// („Radial 1 entfernt“, Nummer vor dem Entfernen); unbekannte ID: nichts.
+    pub fn remove_mask(&mut self, id: &MaskId) {
+        let Some((kind, n)) = announce::mask_number(&self.state.masks, id) else {
+            return;
+        };
+        if !self.editable() {
+            return;
+        }
+        self.edit(|s, now| s.remove_mask(id, now));
+        self.announce(announce::mask_removed(kind, n));
+    }
+
+    /// Bringt Param-Werte, Panel-Beschreibungen, ihre Darstellung und die
+    /// Maskenliste auf den Stand des Editors (in `logic()`; `describe` nur
+    /// bei Aenderung).
+    fn refresh_sidebar_model(&mut self) {
+        self.params.sync_from_state(&self.state);
+        self.panels.update(&self.params, &self.state);
+        self.mask_list = MaskListView::from_state(&self.state);
+    }
+
     /// Beschreibungen der Seitenleiste (Test, Diagnose).
     pub fn panel_cache(&self) -> &PanelCache {
         &self.panels
@@ -1078,6 +1110,14 @@ impl<R: Renderer> LumenApp<R> {
     /// Sektion auf- oder zuklappen (gespeichert in `settings.toml`); die
     /// HSL-Achse faellt beim Wiederoeffnen auf „Farbton“ zurueck.
     pub fn toggle_section(&mut self, id: &str) {
+        // Ohne Kopfzeile (Lokal-Panel) kein Auf/Zu und kein Eintrag.
+        if self
+            .panels
+            .section(id)
+            .is_some_and(|v| v.chrome == SectionChrome::Bare)
+        {
+            return;
+        }
         let open = !self.settings.section_open(id);
         self.update_settings(|s| s.set_section(id, open));
         if open && id == panel_id::HSL {
@@ -1384,6 +1424,7 @@ impl<R: Renderer> LumenApp<R> {
             self.events.emit(AppEvent::EditChanged);
         }
         self.note_edit(now);
+        self.refresh_sidebar_model();
         if let Err(e) = self.settings_writer.tick() {
             eprintln!("{}{e}", strings::SETTINGS_WRITE_FAILED_PREFIX);
         }
@@ -2576,13 +2617,16 @@ impl<R: Renderer> LumenApp<R> {
     /// Seitenleiste rechts: Histogramm (nur bei bearbeitbarem Bild), dann
     /// die Sektionen aus `PanelDesc` mit der App als `PanelHost`.
     fn sidebar(&mut self, ui: &mut egui::Ui) -> sidebar::SidebarOutput {
-        self.params.sync_from_state(&self.state);
-        let mut cache = std::mem::take(&mut self.panels);
-        cache.update(&self.params, &self.state);
+        // Stand aus `logic()`; Aenderungen aus diesem Frame (vor der
+        // Seitenleiste, z. B. Werkzeugleiste) kommen ohne Neubau nach (kein
+        // `describe` ohne Aenderung).
+        self.refresh_sidebar_model();
+        let cache = std::mem::take(&mut self.panels);
         let open: Vec<bool> = cache
-            .descs()
-            .map(|d| self.settings.section_open(&d.id))
+            .views()
+            .map(|(d, v)| v.chrome == SectionChrome::Bare || self.settings.section_open(&d.id))
             .collect();
+        let mask_list = self.mask_list.clone();
         let stage = self.stage();
         let out = egui::Panel::right("lumen-sidebar")
             .exact_size(sidebar::WIDTH)
@@ -2601,6 +2645,7 @@ impl<R: Renderer> LumenApp<R> {
                     &sidebar::SidebarView {
                         panels: &cache,
                         open: &open,
+                        mask_list,
                         he: stage == Stage::He,
                         enabled: stage == Stage::Editable,
                     },
@@ -2642,6 +2687,7 @@ impl<R: Renderer> PanelHost for LumenApp<R> {
                 default: d.default,
                 enabled,
                 value_text: format_adjustment_value(k, v),
+                a11y_value: None,
                 choices: None,
                 label: Cow::Borrowed(d.label),
                 tooltip: Some(Cow::Borrowed(d.tooltip)),
@@ -2660,6 +2706,7 @@ impl<R: Renderer> PanelHost for LumenApp<R> {
                 default: SliderSpec::HSL.default,
                 enabled,
                 value_text: slider::signed_percent(v),
+                a11y_value: None,
                 choices: None,
                 label: Cow::Borrowed(hsl_channel_label(c)),
                 tooltip: None,
@@ -2679,6 +2726,7 @@ impl<R: Renderer> PanelHost for LumenApp<R> {
                 default: 0.0,
                 enabled,
                 value_text: String::new(),
+                a11y_value: None,
                 choices: Some(
                     HslAxisKind::ALL
                         .iter()
@@ -2691,6 +2739,62 @@ impl<R: Renderer> PanelHost for LumenApp<R> {
                 ),
                 label: Cow::Borrowed(hsl_axis_label(a)),
                 tooltip: None,
+            };
+        }
+        if p == param::ASPECT {
+            let a = self.view_ui.aspect;
+            return ParamView {
+                value: aspect_value(a),
+                spec: SliderSpec {
+                    min: 0.0,
+                    max: (ASPECTS.len() - 1) as f64,
+                    step: 1.0,
+                    default: 0.0,
+                },
+                default: 0.0,
+                enabled,
+                value_text: aspect_label(a).to_owned(),
+                a11y_value: None,
+                choices: Some(
+                    ASPECTS
+                        .iter()
+                        .map(|&x| Choice {
+                            value: aspect_value(x),
+                            label: aspect_label(x),
+                            test_id: ids::aspect_option(x),
+                        })
+                        .collect(),
+                ),
+                label: Cow::Borrowed(strings::ASPECT_LABEL),
+                tooltip: None,
+            };
+        }
+        if let Some(def) = param_def(p) {
+            let s = &self.state;
+            let l = s.lens_correction;
+            let gewaehlt = s.selected_mask();
+            let (value, da) = match p {
+                param::STRAIGHTEN => (s.straighten_angle, true),
+                param::LENS_DISTORTION => (l.distortion, true),
+                param::LENS_VIGNETTE => (l.vignette, true),
+                param::LENS_TCA_R => (l.tca_r, true),
+                param::LENS_TCA_B => (l.tca_b, true),
+                _ => match (gewaehlt, parse_mask_param(p)) {
+                    (Some(m), Some(Some(k))) => (m.local_adj.get(k), true),
+                    (Some(m), Some(None)) => (mask_feather(&m.shape), true),
+                    _ => (def.spec.default, false),
+                },
+            };
+            return ParamView {
+                value,
+                spec: def.spec,
+                default: def.spec.default,
+                enabled: enabled && da,
+                value_text: def.value_text(value),
+                a11y_value: Some(def.a11y_text(value)),
+                choices: None,
+                label: Cow::Borrowed(def.label),
+                tooltip: def.tooltip.map(Cow::Borrowed),
             };
         }
         ParamView::unknown()
@@ -2711,7 +2815,41 @@ impl<R: Renderer> PanelHost for LumenApp<R> {
             self.set_hsl_channel(a, c, v);
         } else if p == param::HSL_AXIS && self.editable() {
             self.params.set(p, v);
+        } else if p == param::ASPECT && self.editable() {
+            self.set_aspect(aspect_from_value(v));
+        } else if p == param::STRAIGHTEN {
+            self.set_straighten_angle(v);
+        } else if let Some(partial) = lens_partial(p, v) {
+            self.set_lens_correction(partial);
+        } else if let Some(key) = parse_mask_param(p) {
+            let Some(id) = self.state.selected_mask().map(|m| m.id.clone()) else {
+                return;
+            };
+            match key {
+                Some(k) => self.set_mask_local_adjustment(&id, k, v),
+                None => self.set_mask_feather(&id, v),
+            }
         }
+    }
+
+    /// Lokale Regler: Praefix nach Art der gewaehlten Maske.
+    fn param_ids(&self, p: &str) -> ids::ParamIds {
+        match (parse_mask_param(p), self.state.selected_mask()) {
+            (Some(_), Some(m)) => ids::mask_param_ids(m.kind(), p),
+            (Some(_), None) => ids::ParamIds::default(),
+            (None, _) => ids::param_ids(p),
+        }
+    }
+
+    /// „Verlauf entfernen“ / „Radial entfernen“ nach Art der gewaehlten Maske.
+    fn command_test_id(&self, command: &str) -> Option<&'static str> {
+        if command == cmd::MASK_REMOVE_SELECTED {
+            return self
+                .state
+                .selected_mask()
+                .map(|m| ids::remove_mask_button(m.kind()));
+        }
+        ids::command_test_id(command)
     }
 
     fn run(&mut self, command: &str) {
@@ -2747,6 +2885,19 @@ impl<R: Renderer> PanelHost for LumenApp<R> {
             },
         ))
     }
+}
+
+/// Teilobjekt der Objektivkorrektur fuer einen Objektiv-Regler.
+fn lens_partial(p: &str, v: f64) -> Option<LensPartial> {
+    let mut l = LensPartial::default();
+    match p {
+        param::LENS_DISTORTION => l.distortion = Some(v),
+        param::LENS_VIGNETTE => l.vignette = Some(v),
+        param::LENS_TCA_R => l.tca_r = Some(v),
+        param::LENS_TCA_B => l.tca_b = Some(v),
+        _ => return None,
+    }
+    Some(l)
 }
 
 /// Aenderungen des Kurveneditors auf den Editor-Zustand (wie
@@ -2979,6 +3130,11 @@ impl<R: Renderer> LumenApp<R> {
         }
         if let Some(id) = seite.toggled {
             self.toggle_section(&id);
+        }
+        match seite.mask_action {
+            Some(MaskListAction::Select(id)) => self.select_mask(Some(&id)),
+            Some(MaskListAction::Delete(id)) => self.remove_mask(&id),
+            None => {}
         }
         if self.help_open {
             let h = help::show(ui.ctx(), &self.commands, self.settings.single_key_shortcuts);

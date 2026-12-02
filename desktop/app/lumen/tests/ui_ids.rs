@@ -106,6 +106,29 @@ const N4_LEISTE: &[&str] = &[
 ];
 /// Ansage-Region (nach einer Ansage).
 const ANSAGE: &[&str] = &[ids::EDITOR_ANNOUNCE];
+/// N4 Seitenleiste: Geometrie und Objektiv (Sektionen offen).
+const GEOMETRIE_OBJEKTIV: &[&str] = &[
+    ids::GEOMETRY_SECTION,
+    ids::GEOMETRY_SECTION_TOGGLE,
+    ids::ASPECT_SELECT,
+    ids::STRAIGHTEN_SLIDER,
+    ids::AUTO_STRAIGHTEN,
+    ids::EDITOR_RESET_GEOMETRY,
+    ids::LENS_SECTION,
+    ids::LENS_SECTION_TOGGLE,
+    ids::LENS_PROFILE_STATUS,
+    ids::LENS_DISTORTION_SLIDER,
+    ids::LENS_VIGNETTE_SLIDER,
+    ids::LENS_TCA_R_SLIDER,
+    ids::LENS_TCA_B_SLIDER,
+];
+/// N4 Maskenliste und Lokal-Panel (Verlauf gewaehlt bzw. Radial gewaehlt).
+const MASKEN_VERLAUF: &[&str] = &[
+    ids::MASK_LIST,
+    ids::LOCAL_MASK_SECTION,
+    ids::EDITOR_RESET_MASK,
+];
+const MASKEN_RADIAL: &[&str] = &[ids::RADIAL_MASK_SECTION, ids::EDITOR_RESET_RADIAL];
 
 #[test]
 fn ids_vollstaendig_abgedeckt() {
@@ -127,6 +150,9 @@ fn ids_vollstaendig_abgedeckt() {
         BEENDEN,
         N4_LEISTE,
         ANSAGE,
+        GEOMETRIE_OBJEKTIV,
+        MASKEN_VERLAUF,
+        MASKEN_RADIAL,
     ] {
         for id in liste {
             assert!(abgedeckt.insert(id), "{id} doppelt in den Szenarien");
@@ -398,7 +424,12 @@ fn ids_bearbeitbar() {
     t.warte_offen(&d.join("a.jpg"));
     t.warte("Ordnerliste", |a| !a.position_text().is_empty());
     for p in panel_id::ALL {
-        if !t.h.state().settings.section_open(p) {
+        let bare =
+            t.h.state()
+                .panel_cache()
+                .section(p)
+                .is_some_and(|v| v.chrome == lumen::builtin_panels::SectionChrome::Bare);
+        if !bare && !t.h.state().settings.section_open(p) {
             t.app().toggle_section(p);
         }
     }
@@ -416,8 +447,16 @@ fn ids_bearbeitbar() {
                 _ => None,
             })
             .collect();
-    assert_eq!(params.len(), 10 + 8, "Licht, Farbe, HSL-Achse: {params:?}");
-    let mut alle: Vec<String> = BEARBEITBAR.iter().map(|s| s.to_string()).collect();
+    assert_eq!(
+        params.len(),
+        10 + 8 + 1 + 4,
+        "Licht, Farbe, HSL-Achse, Begradigen, Objektiv (Lokal leer): {params:?}"
+    );
+    let mut alle: Vec<String> = BEARBEITBAR
+        .iter()
+        .chain(GEOMETRIE_OBJEKTIV)
+        .map(|s| s.to_string())
+        .collect();
     for p in &params {
         let i = ids::param_ids(p);
         let slider = i.slider.unwrap_or_else(|| panic!("{p} ohne Test-ID"));
@@ -700,6 +739,40 @@ fn ids_beenden() {
     t.warte("Dialog", |a| a.quit_dialog().is_some());
     t.step();
     t.pruefe(BEENDEN);
+}
+
+/// Maskenliste, Lokal-Panel und lokale Regler beider Arten.
+#[test]
+fn ids_masken() {
+    use lumen_core::mask::{LocalAdjKey, MaskKind};
+    let d = ordner("masken", &["a.jpg"]);
+    let mut t = app();
+    t.app().open(d.join("a.jpg"));
+    t.warte_offen(&d.join("a.jpg"));
+    let verlauf = t.app().add_mask(MaskKind::Linear).unwrap();
+    t.app().add_mask(MaskKind::Radial).unwrap();
+    t.app().select_mask(Some(&verlauf));
+    t.ruhe();
+    let regler = |k: MaskKind| -> Vec<String> {
+        LocalAdjKey::ALL
+            .map(Some)
+            .into_iter()
+            .chain([None])
+            .map(|key| ids::local_slider(k, key))
+            .collect()
+    };
+    let mut alle: Vec<String> = MASKEN_VERLAUF.iter().map(|s| s.to_string()).collect();
+    alle.extend(regler(MaskKind::Linear));
+    for i in 0..2 {
+        alle.push(ids::mask_list_item(i));
+        alle.push(ids::mask_list_delete(i));
+    }
+    t.pruefe(&alle);
+    t.app().dispatch(cmd::MASK_ADD_RADIAL).unwrap();
+    t.ruhe();
+    let mut alle: Vec<String> = MASKEN_RADIAL.iter().map(|s| s.to_string()).collect();
+    alle.extend(regler(MaskKind::Radial));
+    t.pruefe(&alle);
 }
 
 /// Plan Task 13: jede neue N4-ID der Werkzeugleiste und die Ansage-Region

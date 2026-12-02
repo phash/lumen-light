@@ -13,6 +13,7 @@ pub mod curve;
 pub mod help;
 pub mod histogram;
 pub mod ids;
+pub mod mask_list;
 pub mod menubar;
 pub mod panels;
 pub mod quit;

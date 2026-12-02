@@ -20,7 +20,13 @@ fn standardwerte() {
     assert_eq!(s.last_folder, None);
     assert!(s.sections.is_empty());
     assert!(s.section_open("builtin.light"));
-    for zu in ["builtin.color", "builtin.hsl", "builtin.curve"] {
+    for zu in [
+        "builtin.color",
+        "builtin.hsl",
+        "builtin.curve",
+        "builtin.geometry",
+        "builtin.lens",
+    ] {
         assert!(!s.section_open(zu), "{zu} standardmaessig offen");
     }
     // Fehlende Datei: Standard ohne Warnung.

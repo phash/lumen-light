@@ -150,6 +150,68 @@ ui_strings! {
     RESET_ALL = "Alles zurücksetzen";
     NOT_EDITABLE = "Dieses Bild kann nicht bearbeitet werden.";
     HISTOGRAM_LABEL = "RGB-Histogramm";
+    /// Prozent-Anhang der Wertetexte („-70 %“).
+    PERCENT_SUFFIX = " %";
+    /// Bedeutung in Klammern hinter einem Wertetext.
+    VALUE_NOTE_OPEN = " (";
+    VALUE_NOTE_CLOSE = ")";
+
+    // ----- Maskenliste und Lokal-Panel (`EditorSidebar.tsx:264-305`,
+    // `LocalMaskPanel.tsx`) -----
+    /// „Masken (2)“: Vorderteil + Anzahl + Hinterteil.
+    MASK_LIST_PREFIX = "Masken (";
+    MASK_LIST_SUFFIX = ")";
+    /// Loeschknopf einer Zeile.
+    MASK_DELETE = "✕";
+    /// „Verlauf 1 löschen“: Name, Nummer, dieser Text.
+    MASK_DELETE_SUFFIX = " löschen";
+    /// Titel ohne gewaehlte Maske (wird nie gezeichnet).
+    LOCAL_TITLE = "Lokal";
+    /// „Lokal · Verlauf“: dieser Text + Name der Art.
+    LOCAL_TITLE_PREFIX = "Lokal · ";
+    LOCAL_EXPOSURE = "Belichtung";
+    LOCAL_CONTRAST = "Kontrast";
+    LOCAL_SATURATION = "Sättigung";
+    LOCAL_TEMPERATURE = "Temperatur";
+    LOCAL_FEATHER = "Übergang";
+    LOCAL_REMOVE_LINEAR = "Verlauf entfernen";
+    LOCAL_REMOVE_RADIAL = "Radial entfernen";
+
+    // ----- Geometrie (`EditorSidebar.tsx:353-420`) -----
+    SECTION_GEOMETRY = "Geometrie";
+    ASPECT_LABEL = "Seitenverhältnis";
+    ASPECT_FREE = "Frei";
+    ASPECT_1_1 = "1:1";
+    ASPECT_3_2 = "3:2";
+    ASPECT_4_3 = "4:3";
+    ASPECT_16_9 = "16:9";
+    STRAIGHTEN = "Begradigen";
+    /// Gradanzeige „2.5°“.
+    DEGREE_SUFFIX = "°";
+    AUTO_STRAIGHTEN = "Auto";
+    AUTO_STRAIGHTEN_LABEL = "Automatisch begradigen";
+    RESET_GEOMETRY = "Geometrie zurücksetzen";
+
+    // ----- Objektiv (`EditorSidebar.tsx:422-510`) -----
+    SECTION_LENS = "Objektiv";
+    LENS_NO_PROFILE = "Kein Profil";
+    /// „nikon-d7100-dx-wide (auto)“: Profil-ID + dieser Text.
+    LENS_AUTO_SUFFIX = " (auto)";
+    LENS_MANUAL_SUFFIX = " (manuell überschrieben)";
+    LENS_DISTORTION = "Verzeichnung";
+    LENS_VIGNETTE = "Vignettierung";
+    LENS_TCA_R = "CA Rot";
+    LENS_TCA_B = "CA Blau";
+    LENS_TCA_R_TOOLTIP = "Transverse Chromatic Aberration: roter Saum an Hochkontrastkanten korrigieren (Weitwinkel-Offen).";
+    LENS_TCA_B_TOOLTIP = "Transverse Chromatic Aberration: blauer Saum an Hochkontrastkanten korrigieren.";
+    /// Wertetext bei 0 (`lensValueText`).
+    LENS_VALUE_ZERO = "0 % (keine Korrektur)";
+    LENS_DISTORTION_NEG = "Tonnenverzeichnung ausgleichen";
+    LENS_DISTORTION_POS = "Kissenverzeichnung ausgleichen";
+    LENS_VIGNETTE_NEG = "Ränder abdunkeln";
+    LENS_VIGNETTE_POS = "Ränder aufhellen";
+    LENS_TCA_R_NOTE = "Korrektur roter Saum";
+    LENS_TCA_B_NOTE = "Korrektur blauer Saum";
 
     // ----- Stufen-Abzeichen (Plugin-Spec „Abzeichen“) -----
     BADGE_SANDBOX = "Sandbox";
