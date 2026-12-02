@@ -3150,6 +3150,7 @@ impl<R: Renderer> LumenApp<R> {
         } else {
             None
         };
+        let overlay_maske = self.state.selected_mask().cloned();
         // Werkzeugleiste nur mit Bild (Spec „Werkzeugleiste“).
         let leiste = eingabe.is_some().then(|| self.toolbar_model());
         let position = self.position_text();
@@ -3172,7 +3173,11 @@ impl<R: Renderer> LumenApp<R> {
                         }
                         let mut ebene = |p: &egui::Painter, bild| {
                             if let Some(c) = overlay_vorlage {
-                                overlay::paint(p, &OverlayCtx { image: bild, ..c });
+                                overlay::paint(
+                                    p,
+                                    &OverlayCtx { image: bild, ..c },
+                                    overlay_maske.as_ref(),
+                                );
                             }
                         };
                         (

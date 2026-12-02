@@ -157,6 +157,17 @@ ui_strings! {
     CROP_HANDLE_SW = "Zuschnitt-Ecke unten links verschieben (Pfeiltasten)";
     CROP_HANDLE_W = "Zuschnitt-Kante links verschieben (Pfeiltasten)";
 
+    // ----- Masken-Overlays (`LinearMaskOverlay.tsx:129-150`,
+    // `RadialMaskOverlay.tsx:162-199`) -----
+    /// Name der Overlay-Gruppen (Web ohne `aria-label`).
+    LINEAR_OVERLAY_LABEL = "Verlaufsfilter";
+    RADIAL_OVERLAY_LABEL = "Radialmaske";
+    LINEAR_HANDLE_P1 = "Verlaufsfilter Startpunkt verschieben (Pfeiltasten, Shift für größere Schritte)";
+    LINEAR_HANDLE_P2 = "Verlaufsfilter Endpunkt verschieben (Pfeiltasten, Shift für größere Schritte)";
+    RADIAL_HANDLE_CENTER = "Radialmaske Zentrum verschieben (Pfeiltasten, Shift für größere Schritte)";
+    RADIAL_HANDLE_RX = "Radialmaske horizontaler Radius (Pfeiltasten, Shift für größere Schritte)";
+    RADIAL_HANDLE_RY = "Radialmaske vertikaler Radius (Pfeiltasten, Shift für größere Schritte)";
+
     // ----- Seitenleiste -----
     SECTION_LIGHT = "Licht";
     SECTION_COLOR = "Farbe";

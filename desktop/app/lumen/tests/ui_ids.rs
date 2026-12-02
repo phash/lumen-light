@@ -123,12 +123,23 @@ const GEOMETRIE_OBJEKTIV: &[&str] = &[
     ids::LENS_TCA_B_SLIDER,
 ];
 /// N4 Maskenliste und Lokal-Panel (Verlauf gewaehlt bzw. Radial gewaehlt).
+/// Mit Overlay der gewaehlten Maske (Task 16).
 const MASKEN_VERLAUF: &[&str] = &[
     ids::MASK_LIST,
     ids::LOCAL_MASK_SECTION,
     ids::EDITOR_RESET_MASK,
+    ids::LINEAR_MASK_OVERLAY,
+    ids::LINEAR_MASK_HANDLE_P1,
+    ids::LINEAR_MASK_HANDLE_P2,
 ];
-const MASKEN_RADIAL: &[&str] = &[ids::RADIAL_MASK_SECTION, ids::EDITOR_RESET_RADIAL];
+const MASKEN_RADIAL: &[&str] = &[
+    ids::RADIAL_MASK_SECTION,
+    ids::EDITOR_RESET_RADIAL,
+    ids::RADIAL_MASK_OVERLAY,
+    ids::RADIAL_MASK_HANDLE_CENTER,
+    ids::RADIAL_MASK_HANDLE_RX,
+    ids::RADIAL_MASK_HANDLE_RY,
+];
 /// N4 Crop-Overlay (Crop-Modus an).
 const CROP: &[&str] = &[ids::CROP_OVERLAY, ids::CROP_MOVE];
 

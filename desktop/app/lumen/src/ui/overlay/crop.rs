@@ -7,23 +7,17 @@
 
 use egui::accesskit::Role;
 use egui::{
-    CornerRadius, CursorIcon, Event, EventFilter, Id, Key, Painter, Pos2, Rect, Response, Sense,
-    Stroke, StrokeKind, Ui, WidgetInfo, pos2, vec2,
+    CornerRadius, CursorIcon, Id, Painter, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui,
+    WidgetInfo, pos2, vec2,
 };
-use lumen_core::editor::EditorState;
 use lumen_core::editor::overlay::{
-    DragStart, HANDLE_HIT_PX, HandleId, OverlayCtx, OverlayEdit, crop_frame, crop_handles, drag,
-    hit_test, nudge, position_text, position_value,
+    HANDLE_HIT_PX, HandleId, OverlayCtx, crop_frame, crop_handles, position_text, position_value,
 };
 use lumen_core::editor::view;
-use lumen_core::mask::PointUv;
-use lumen_core::overlay_keys::NudgeKey;
 use lumen_core::transform::CropHandle;
 
-use super::OverlayOutput;
-use crate::ui::viewport::ViewUi;
 use crate::ui::{a11y, ids};
-use crate::{input, strings, theme};
+use crate::{strings, theme};
 
 /// Sichtbarer Griff-Punkt (Web `w-3 h-3`).
 pub const HANDLE_DOT_PX: f32 = 12.0;
@@ -73,11 +67,11 @@ fn cursor(h: HandleId, dragged: bool) -> CursorIcon {
     }
 }
 
-fn pos(p: (f64, f64)) -> Pos2 {
+pub(super) fn pos(p: (f64, f64)) -> Pos2 {
     pos2(p.0 as f32, p.1 as f32)
 }
 
-fn egui_rect(r: view::Rect) -> Rect {
+pub(super) fn egui_rect(r: view::Rect) -> Rect {
     Rect::from_min_size(
         pos2(r.min[0] as f32, r.min[1] as f32),
         vec2(r.size[0] as f32, r.size[1] as f32),
@@ -91,26 +85,10 @@ fn frame_rect(ctx: &OverlayCtx) -> Option<Rect> {
     ok.then(|| Rect::from_min_max(pos(nw), pos(se)))
 }
 
-/// Tastenname wie `KeyboardEvent.key` (`NudgeKey::key`).
-fn arrow_name(k: Key) -> Option<&'static str> {
-    Some(match k {
-        Key::ArrowLeft => "ArrowLeft",
-        Key::ArrowRight => "ArrowRight",
-        Key::ArrowUp => "ArrowUp",
-        Key::ArrowDown => "ArrowDown",
-        _ => return None,
-    })
-}
-
 /// Meldet Gruppe, Flaeche und Griffe an (Flaeche zuerst, Griffe darueber,
-/// Tab-Reihenfolge wie im Web) und wertet Zug, Pfeiltasten und Klick aus.
-pub(super) fn interact(
-    ui: &mut Ui,
-    ctx: &OverlayCtx,
-    state: &EditorState,
-    view: &mut ViewUi,
-    out: &mut OverlayOutput,
-) {
+/// Tab-Reihenfolge wie im Web) und haengt sie an `widgets` an. Zug, Tasten
+/// und Klick wertet `overlay::show` fuer alle Overlays gemeinsam aus.
+pub(super) fn register(ui: &mut Ui, ctx: &OverlayCtx, widgets: &mut Vec<(HandleId, Response)>) {
     let Some(frame) = frame_rect(ctx) else {
         return;
     };
@@ -119,7 +97,7 @@ pub(super) fn interact(
     gruppe.widget_info(|| WidgetInfo::labeled(Role::Group, true, strings::CROP_OVERLAY_LABEL));
     a11y::set_test_id(ui.ctx(), gruppe.id, ids::CROP_OVERLAY);
 
-    let mut widgets: Vec<(HandleId, Response)> = Vec::with_capacity(9);
+    let erster = widgets.len();
     widgets.push((
         HandleId::CropMove,
         ui.interact(frame, move_id(), Sense::click_and_drag()),
@@ -132,7 +110,7 @@ pub(super) fn interact(
     }
 
     // AccessKit: Gruppe mit Web-Label, Rollenbeschreibung, Wertetext.
-    for (h, r) in &widgets {
+    for (h, r) in &widgets[erster..] {
         let (text, rolle, test_id) = match h {
             HandleId::Crop(c) => (label(*c), strings::HANDLE_ROLE, ids::crop_handle(*c)),
             _ => (
@@ -141,118 +119,10 @@ pub(super) fn interact(
                 ids::CROP_MOVE.to_owned(),
             ),
         };
-        r.widget_info(|| WidgetInfo::labeled(Role::Group, true, text));
         let wert = position_value(ctx, *h, None).map(|v| position_text(&v));
-        ui.ctx().accesskit_node_builder(r.id, |n| {
-            n.set_role_description(rolle.to_owned());
-            if let Some(w) = wert {
-                n.set_value(w);
-            }
-        });
-        a11y::set_test_id(ui.ctx(), r.id, &test_id);
+        super::describe(ui, r, text, rolle, wert, &test_id);
         if r.hovered() || r.dragged() {
             ui.ctx().set_cursor_icon(cursor(*h, r.dragged()));
-        }
-    }
-
-    let ratio = view.aspect;
-    // Zug-Beginn: Griff per Treffertest am Druckpunkt (Masken vor Griffen vor
-    // Flaeche), sonst das Widget, das egui gewaehlt hat.
-    if view.overlay_drag.is_none()
-        && let Some((h0, r)) = widgets.iter().find(|(_, r)| r.drag_started())
-    {
-        let start = ui
-            .input(|i| i.pointer.press_origin())
-            .or_else(|| r.interact_pointer_pos());
-        if let Some(p) = start {
-            let p = (f64::from(p.x), f64::from(p.y));
-            let h = hit_test(ctx, p, None)
-                .filter(|h| super::is_crop(*h))
-                .unwrap_or(*h0);
-            view.overlay_drag = Some((
-                h,
-                DragStart {
-                    pointer: p,
-                    crop: state.crop_rect,
-                    mask: None,
-                },
-            ));
-        }
-    }
-    let gezogen = widgets.iter().any(|(_, r)| r.dragged());
-    if let Some((h, start)) = view.overlay_drag.as_ref()
-        && super::is_crop(*h)
-        && gezogen
-    {
-        out.dragging = true;
-        let bewegt = widgets
-            .iter()
-            .any(|(_, r)| r.drag_started() || r.drag_delta() != egui::Vec2::ZERO);
-        if bewegt
-            && let Some(p) = ui.input(|i| i.pointer.interact_pos())
-            && let Some(e) = drag(ctx, *h, start, (f64::from(p.x), f64::from(p.y)), ratio)
-            && e != OverlayEdit::Crop(state.crop_rect)
-        {
-            out.edits.push(e);
-        }
-    }
-
-    // Pfeiltasten bei Fokus: schubsen (Taste verbraucht, Sperrfilter).
-    let mut crop_jetzt = ctx.crop;
-    for (h, r) in &widgets {
-        if !r.has_focus() {
-            continue;
-        }
-        out.handle_focused = true;
-        input::note_handle_focus(ui.ctx(), r.id);
-        ui.memory_mut(|m| {
-            m.set_focus_lock_filter(
-                r.id,
-                EventFilter {
-                    horizontal_arrows: true,
-                    vertical_arrows: true,
-                    ..Default::default()
-                },
-            )
-        });
-        let tasten: Vec<NudgeKey> = ui.input(|i| {
-            i.events
-                .iter()
-                .filter_map(|e| match e {
-                    Event::Key {
-                        key,
-                        pressed: true,
-                        modifiers,
-                        ..
-                    } if !modifiers.ctrl && !modifiers.command && !modifiers.alt => {
-                        arrow_name(*key).map(|k| NudgeKey {
-                            key: k.to_owned(),
-                            shift: modifiers.shift,
-                        })
-                    }
-                    _ => None,
-                })
-                .collect()
-        });
-        for k in &tasten {
-            let c = OverlayCtx {
-                crop: crop_jetzt,
-                ..*ctx
-            };
-            if let Some(OverlayEdit::Crop(n)) = nudge(&c, *h, k, ratio, None) {
-                crop_jetzt = n;
-                out.edits.push(OverlayEdit::Crop(n));
-            }
-        }
-    }
-
-    // Klick ohne Ziehen: Bild-UV fuer die Pipette (auch auf einem Griff).
-    for (_, r) in &widgets {
-        if r.clicked()
-            && let Some(p) = r.interact_pointer_pos()
-            && let Some([u, v]) = view::screen_to_uv(ctx.image, [f64::from(p.x), f64::from(p.y)])
-        {
-            out.click_uv = Some(PointUv { u, v });
         }
     }
 }

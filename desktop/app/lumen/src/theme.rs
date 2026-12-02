@@ -40,6 +40,12 @@ pub const CROP_FRAME: Color32 = Color32::from_rgba_premultiplied(202, 184, 110, 
 pub const CROP_THIRDS: Color32 = Color32::from_rgba_premultiplied(76, 69, 42, 77);
 pub const CROP_DIM: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 128);
 
+/// Masken-Overlays (Spec „Masken“ → „Overlays“): Linie bzw. Ellipse
+/// `#fde68a` 70 % (vormultipliziert), 1,5 px, Strich 4 / Luecke 4 px.
+pub const MASK_LINE: Color32 = Color32::from_rgba_premultiplied(177, 161, 97, 179);
+pub const MASK_LINE_WIDTH: f32 = 1.5;
+pub const MASK_DASH_PX: f32 = 4.0;
+
 /// Breite des Fokusrings in logischen Pixeln.
 pub const FOCUS_RING_WIDTH: f32 = 2.0;
 
