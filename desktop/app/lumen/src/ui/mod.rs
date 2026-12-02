@@ -5,6 +5,7 @@
 
 pub mod a11y;
 pub mod about;
+pub mod announce;
 pub mod badge;
 pub mod banners;
 pub mod compare;

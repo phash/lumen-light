@@ -25,6 +25,10 @@ pub mod panel_id {
     pub const COLOR: &str = "builtin.color";
     pub const HSL: &str = "builtin.hsl";
     pub const CURVE: &str = "builtin.curve";
+    /// N4 Geometrie und Objektiv (Panels selbst kommen mit Task 14; die IDs
+    /// braucht `ids::section_toggle` schon jetzt).
+    pub const GEOMETRY: &str = "builtin.geometry";
+    pub const LENS: &str = "builtin.lens";
     /// In Reihenfolge der Seitenleiste.
     pub const ALL: [&str; 4] = [LIGHT, COLOR, HSL, CURVE];
 }

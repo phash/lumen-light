@@ -9,12 +9,15 @@
 //! 1. Kontext `Editor` braucht die Editor-Ansicht (`CommandEnv::editor`).
 //! 2. `needs_editable` (nur eingebaute Befehle, Ruling 14) braucht ein
 //!    bearbeitbares Bild; bei HE ist `selection = 1`, aber `editable = false`.
-//! 3. `enabled_when` ueber den Ausdrucks-Auswerter aus
+//! 3. Masken-Kontingent (nur eingebaute Add-Befehle, Spec „Tastenbelegung“):
+//!    aus, wenn die Art schon `max_count` Masken hat.
+//! 4. `enabled_when` ueber den Ausdrucks-Auswerter aus
 //!    `lumen-plugin-manifest` mit `editor`, `library`, `selection`.
 
 use std::collections::BTreeMap;
 
 use lumen_core::editor::keys::cmd;
+use lumen_core::mask::{MaskInstance, MaskKind, count_by_kind};
 use lumen_plugin_manifest::ParamDecl;
 use lumen_plugin_manifest::expr::{EvalEnv, Expr, ExprContext, eval, parse_expr, typecheck};
 
@@ -63,6 +66,44 @@ pub struct CommandEnv {
     pub selection: u32,
     /// Nur fuer `needs_editable`, nicht Teil von `EvalEnv`.
     pub editable: bool,
+    /// Masken je Art in Reihenfolge `MaskKind::ALL` (`mask_index`), nur fuer
+    /// die eingebauten Add-Befehle, nicht Teil von `EvalEnv`.
+    pub mask_counts: [usize; MaskKind::ALL.len()],
+}
+
+impl CommandEnv {
+    /// Spalte der Art in `mask_counts` (Position in `MaskKind::ALL`).
+    pub fn mask_index(kind: MaskKind) -> usize {
+        MaskKind::ALL
+            .iter()
+            .position(|k| *k == kind)
+            .expect("jede Art steht in MaskKind::ALL")
+    }
+
+    /// Zaehlt die Masken je Art fuer `mask_counts`.
+    pub fn count_masks(masks: &[MaskInstance]) -> [usize; MaskKind::ALL.len()] {
+        MaskKind::ALL.map(|k| count_by_kind(masks, k))
+    }
+
+    /// Die Art hat noch Platz (`count_by_kind < max_count`).
+    pub fn mask_room(&self, kind: MaskKind) -> bool {
+        self.mask_counts[Self::mask_index(kind)] < kind.max_count()
+    }
+}
+
+/// Add-Befehl einer Maskenart (eine Zeile je Art; der `match` erzwingt sie).
+pub const fn add_mask_command(kind: MaskKind) -> &'static str {
+    match kind {
+        MaskKind::Linear => cmd::MASK_ADD_LINEAR,
+        MaskKind::Radial => cmd::MASK_ADD_RADIAL,
+    }
+}
+
+/// Art eines Add-Befehls, `None` fuer alle anderen Befehle.
+pub fn mask_kind_of_add(id: &str) -> Option<MaskKind> {
+    MaskKind::ALL
+        .into_iter()
+        .find(|k| add_mask_command(*k) == id)
 }
 
 #[derive(Clone, Debug)]
@@ -98,7 +139,7 @@ impl CommandBus {
     pub fn builtin() -> Self {
         use CommandContext::{Editor, Global};
         // (id, Titel, Menue, Kontext, braucht Bild, braucht bearbeitbares Bild)
-        let tabelle: [Zeile; 30] = [
+        let tabelle: [Zeile; 35] = [
             (
                 cmd::FILE_OPEN,
                 strings::MENU_FILE_OPEN,
@@ -134,6 +175,40 @@ impl CommandBus {
             (
                 cmd::EDIT_RESET_ALL,
                 strings::MENU_EDIT_RESET_ALL,
+                Some(strings::MENU_EDIT),
+                Editor,
+                true,
+                true,
+            ),
+            // N4 (Spec „Tastenbelegung“): Menue „Bearbeiten“ nach
+            // „Alles zurücksetzen“.
+            (
+                cmd::GEOMETRY_CROP_TOGGLE,
+                strings::CMD_CROP_TOGGLE,
+                Some(strings::MENU_EDIT),
+                Editor,
+                true,
+                true,
+            ),
+            (
+                cmd::GEOMETRY_RESET,
+                strings::CMD_GEOMETRY_RESET,
+                Some(strings::MENU_EDIT),
+                Editor,
+                true,
+                true,
+            ),
+            (
+                cmd::MASK_ADD_LINEAR,
+                strings::CMD_ADD_LINEAR_MASK,
+                Some(strings::MENU_EDIT),
+                Editor,
+                true,
+                true,
+            ),
+            (
+                cmd::MASK_ADD_RADIAL,
+                strings::CMD_ADD_RADIAL_MASK,
                 Some(strings::MENU_EDIT),
                 Editor,
                 true,
@@ -285,11 +360,19 @@ impl CommandBus {
                 true,
                 true,
             ),
-            // N4 Task 6: Ziel der Taste R, damit Hilfe und Keymap sie kennen.
-            // Wirkung, Menue „Bearbeiten“ und Knopf kommen mit Task 13.
+            // N4 ohne Menue: Knopf der Geometrie-Sektion (Task 14/17) und
+            // Entfernen der gewaehlten Maske.
             (
-                cmd::GEOMETRY_CROP_TOGGLE,
-                strings::CMD_CROP_TOGGLE,
+                cmd::GEOMETRY_AUTO_STRAIGHTEN,
+                strings::CMD_AUTO_STRAIGHTEN,
+                None,
+                Editor,
+                true,
+                true,
+            ),
+            (
+                cmd::MASK_REMOVE_SELECTED,
+                strings::CMD_REMOVE_SELECTED_MASK,
                 None,
                 Editor,
                 true,
@@ -412,6 +495,12 @@ impl CommandBus {
             return false;
         }
         if c.source == CommandSource::Builtin && c.needs_editable && !env.editable {
+            return false;
+        }
+        if c.source == CommandSource::Builtin
+            && let Some(kind) = mask_kind_of_add(c.id)
+            && !env.mask_room(kind)
+        {
             return false;
         }
         match &c.enabled_when {

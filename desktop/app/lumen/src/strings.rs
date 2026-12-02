@@ -87,6 +87,11 @@ ui_strings! {
     CMD_AUTO_WB = "Auto-WB";
     CMD_UPGRADE_PROCESS_VERSION = "Auf Version 2 aktualisieren";
     CMD_CROP_TOGGLE = "Beschneiden";
+    CMD_AUTO_STRAIGHTEN = "Automatisch begradigen";
+    CMD_GEOMETRY_RESET = "Geometrie zurücksetzen";
+    CMD_ADD_LINEAR_MASK = "Verlauf hinzufügen";
+    CMD_ADD_RADIAL_MASK = "Radialmaske hinzufügen";
+    CMD_REMOVE_SELECTED_MASK = "Maske entfernen";
     /// Fehler beim Registrieren (Log, kein Dialog), danach die Befehls-ID.
     CMD_DUPLICATE_PREFIX = "Befehls-ID ist schon registriert: ";
     CMD_FOREIGN_ID_PREFIX = "Befehls-ID passt nicht zur Herkunft: ";
@@ -113,6 +118,27 @@ ui_strings! {
     TOOLBAR_HELP = "?";
     TOOLBAR_HELP_TOOLTIP = "Tastenkürzel anzeigen (?)";
     TOOLBAR_HELP_LABEL = "Tastenkürzel anzeigen";
+    /// Crop-Umschalter (`EditorToolbar.tsx:121`), Text je nach Modus.
+    TOOLBAR_CROP = "Beschneiden";
+    TOOLBAR_CROP_DONE = "Crop fertig";
+    TOOLBAR_CROP_TOOLTIP = "Beschneiden (R)";
+    /// Gruppe 2 (`EditorToolbar.tsx:218-228`).
+    TOOLBAR_LINEAR_MASK = "+ Verlauf";
+    TOOLBAR_LINEAR_MASK_TOOLTIP = "Linearen Verlaufsfilter hinzufügen";
+    TOOLBAR_RADIAL_MASK = "+ Radial";
+    TOOLBAR_RADIAL_MASK_TOOLTIP = "Elliptische Radialmaske hinzufügen";
+
+    // ----- Masken und Ansagen -----
+    /// Name einer Maske je Art (`maskTypeLabel`), danach die Nummer je Art.
+    MASK_LINEAR_NAME = "Verlauf";
+    MASK_RADIAL_NAME = "Radial";
+    /// Ansagen (`Polite`, Spec „Barrierefreiheit und Test-IDs“).
+    ANNOUNCE_CROP_ON = "Beschneiden aktiv";
+    ANNOUNCE_CROP_OFF = "Beschneiden beendet";
+    /// „Verlauf 2 hinzugefügt“: Name, Nummer, dieser Text.
+    ANNOUNCE_MASK_ADDED_SUFFIX = " hinzugefügt";
+    /// „Radial 1 entfernt“.
+    ANNOUNCE_MASK_REMOVED_SUFFIX = " entfernt";
 
     // ----- Seitenleiste -----
     SECTION_LIGHT = "Licht";

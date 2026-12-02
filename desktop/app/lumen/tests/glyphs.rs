@@ -17,6 +17,11 @@ use lumen_core::editor::keys::{RESERVED, shortcut_table};
 /// Werkzeugleiste als Form (Ruling Task 11), daher nicht hier.
 const ZEICHEN_EXTRA: &str = "★⚑✖✕…–„“‚‘·×";
 
+/// Zeichen der N4-Texte (Spec „Barrierefreiheit und Test-IDs“): ✕ an den
+/// Loeschknoepfen der Maskenliste, · als Trenner, ° am Begradigen, ± in
+/// Wertetexten.
+const ZEICHEN_N4: &str = "✕·°±";
+
 /// Ein Frame ohne Renderer: die Texturaenderungen werden verworfen (sonst
 /// meldet epaint beim Drop nicht angewandte Deltas).
 fn lauf(ctx: &Context, f: impl FnMut(&mut egui::Ui)) {
@@ -58,7 +63,37 @@ fn texte() -> Vec<String> {
         t.push(grund.to_string());
     }
     t.push(ZEICHEN_EXTRA.to_string());
+    t.push(ZEICHEN_N4.to_string());
     t
+}
+
+#[test]
+fn glyphen_n4() {
+    let ctx = kontext();
+    for fam in familien() {
+        let font_id = FontId::new(14.0, fam.clone());
+        for c in ZEICHEN_N4.chars() {
+            assert!(
+                ctx.fonts_mut(|f| f.has_glyph(&font_id, c)),
+                "{fam:?}: {c:?} (U+{:04X}) fehlt",
+                c as u32
+            );
+        }
+    }
+    // Die N4-Texte der Werkzeugleiste und Ansagen stehen in `strings`.
+    for s in [
+        strings::TOOLBAR_CROP,
+        strings::TOOLBAR_CROP_DONE,
+        strings::TOOLBAR_CROP_TOOLTIP,
+        strings::TOOLBAR_LINEAR_MASK,
+        strings::TOOLBAR_LINEAR_MASK_TOOLTIP,
+        strings::TOOLBAR_RADIAL_MASK,
+        strings::TOOLBAR_RADIAL_MASK_TOOLTIP,
+        strings::ANNOUNCE_CROP_ON,
+        strings::ANNOUNCE_CROP_OFF,
+    ] {
+        assert!(strings::all().contains(&s), "{s:?}");
+    }
 }
 
 #[test]
@@ -120,6 +155,7 @@ fn widgets_zeichnen(ui: &mut egui::Ui) {
         library: false,
         selection: 1,
         editable: true,
+        mask_counts: [0; 2],
     };
     let verlauf = ui::HistoryAvail {
         can_undo: true,
@@ -138,7 +174,10 @@ fn widgets_zeichnen(ui: &mut egui::Ui) {
             &bus,
             &env,
             verlauf,
-            &ui::viewport::ViewUi::default(),
+            &ui::viewport::ViewUi {
+                crop_mode: an,
+                ..Default::default()
+            },
             an,
             an,
         );

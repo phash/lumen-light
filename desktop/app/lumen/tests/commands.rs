@@ -11,7 +11,7 @@ use lumen::ui::{self, HistoryAvail, Menu, MenuModel};
 use lumen_core::editor::keys::cmd;
 
 /// Alle `cmd`-Konstanten (lumen-core, Builder-Ruling 6).
-const ALLE: [&str; 25] = [
+const ALLE: [&str; 30] = [
     cmd::ESCAPE,
     cmd::EDIT_RESET_ALL,
     cmd::VIEW_BYPASS_ON,
@@ -37,6 +37,41 @@ const ALLE: [&str; 25] = [
     cmd::FILE_QUIT,
     cmd::HELP_ABOUT,
     cmd::GEOMETRY_CROP_TOGGLE,
+    cmd::GEOMETRY_AUTO_STRAIGHTEN,
+    cmd::GEOMETRY_RESET,
+    cmd::MASK_ADD_LINEAR,
+    cmd::MASK_ADD_RADIAL,
+    cmd::MASK_REMOVE_SELECTED,
+];
+
+/// Die N4-Befehle (Spec „Tastenbelegung“): ID, Titel, Menue.
+const N4: [(&str, &str, Option<&str>); 6] = [
+    (
+        cmd::GEOMETRY_CROP_TOGGLE,
+        "Beschneiden",
+        Some(strings::MENU_EDIT),
+    ),
+    (
+        cmd::GEOMETRY_AUTO_STRAIGHTEN,
+        "Automatisch begradigen",
+        None,
+    ),
+    (
+        cmd::GEOMETRY_RESET,
+        "Geometrie zurücksetzen",
+        Some(strings::MENU_EDIT),
+    ),
+    (
+        cmd::MASK_ADD_LINEAR,
+        "Verlauf hinzufügen",
+        Some(strings::MENU_EDIT),
+    ),
+    (
+        cmd::MASK_ADD_RADIAL,
+        "Radialmaske hinzufügen",
+        Some(strings::MENU_EDIT),
+    ),
+    (cmd::MASK_REMOVE_SELECTED, "Maske entfernen", None),
 ];
 
 fn env(selection: u32, editable: bool) -> CommandEnv {
@@ -45,6 +80,7 @@ fn env(selection: u32, editable: bool) -> CommandEnv {
         library: false,
         selection,
         editable,
+        mask_counts: [0; 2],
     }
 }
 
@@ -200,7 +236,15 @@ fn menue_pfade() {
     assert_eq!(menu(strings::MENU_FILE), [cmd::FILE_OPEN, cmd::FILE_QUIT]);
     assert_eq!(
         menu(strings::MENU_EDIT),
-        [cmd::EDIT_UNDO, cmd::EDIT_REDO, cmd::EDIT_RESET_ALL]
+        [
+            cmd::EDIT_UNDO,
+            cmd::EDIT_REDO,
+            cmd::EDIT_RESET_ALL,
+            cmd::GEOMETRY_CROP_TOGGLE,
+            cmd::GEOMETRY_RESET,
+            cmd::MASK_ADD_LINEAR,
+            cmd::MASK_ADD_RADIAL,
+        ]
     );
     assert_eq!(
         menu(strings::MENU_VIEW),
@@ -228,7 +272,7 @@ fn menue_pfade() {
         .iter()
         .filter(|c| c.menu_path.is_some())
         .count();
-    assert_eq!(im_menue, 9);
+    assert_eq!(im_menue, 13);
 }
 
 #[test]
@@ -298,7 +342,7 @@ fn menue_folgt_dem_bus() {
                 erwartet.push((x.title, x.enabled));
             }
         }
-        assert_eq!(erwartet.len(), 9);
+        assert_eq!(erwartet.len(), 13);
         // Gezeichnet: genau diese Eintraege mit dieser Freischaltung.
         let mut harness = common::harness_ui(|ui| {
             for m in Menu::ALL {
@@ -318,4 +362,61 @@ fn menue_folgt_dem_bus() {
         let leer = harness.get(by().label(strings::MENU_PLUGINS_NONE));
         assert!(leer.accesskit_node().is_disabled());
     }
+}
+
+/// N4-Befehle: Titel und Menue wie in der Spec, alle `needs_editable`,
+/// Kontext Editor, aus bei HE und ohne Bild.
+#[test]
+fn n4_befehle_titel_menue_freischaltung() {
+    let bus = CommandBus::builtin();
+    for (id, titel, menue) in N4 {
+        let c = bus.get(id).unwrap_or_else(|| panic!("{id} fehlt"));
+        assert_eq!(c.title, titel, "{id}");
+        assert_eq!(c.menu_path, menue, "{id}");
+        assert!(c.needs_editable, "{id}");
+        assert_eq!(c.context, CommandContext::Editor, "{id}");
+        assert!(bus.is_enabled(id, &env(1, true)), "{id} bearbeitbar aus");
+        assert!(!bus.is_enabled(id, &env(1, false)), "{id} bei HE an");
+        assert!(!bus.is_enabled(id, &env(0, false)), "{id} ohne Bild an");
+    }
+    // Hilfe und Menue zeigen R am Beschneiden.
+    assert_eq!(
+        bus.shortcut_label(cmd::GEOMETRY_CROP_TOGGLE).as_deref(),
+        Some("R")
+    );
+}
+
+/// Spec „Tastenbelegung“: die Add-Befehle sind bei vollem Kontingent ihrer
+/// Art aus, die andere Art bleibt frei.
+#[test]
+fn maskenbefehle_bei_vollem_kontingent_aus() {
+    use lumen_core::mask::MaskKind;
+    let mut bus = CommandBus::builtin();
+    let mit = |linear: usize, radial: usize| CommandEnv {
+        mask_counts: [linear, radial],
+        ..env(1, true)
+    };
+    for n in 0..MaskKind::Linear.max_count() {
+        assert!(bus.is_enabled(cmd::MASK_ADD_LINEAR, &mit(n, 0)), "{n}");
+    }
+    assert!(!bus.is_enabled(cmd::MASK_ADD_LINEAR, &mit(4, 0)));
+    assert_eq!(bus.dispatch(cmd::MASK_ADD_LINEAR, &mit(4, 0)), None);
+    assert!(bus.is_enabled(cmd::MASK_ADD_RADIAL, &mit(4, 0)));
+    assert!(!bus.is_enabled(cmd::MASK_ADD_RADIAL, &mit(0, 4)));
+    assert!(bus.is_enabled(cmd::MASK_ADD_LINEAR, &mit(0, 4)));
+    // Entfernen und die Geometrie haengen nicht am Kontingent.
+    for id in [
+        cmd::MASK_REMOVE_SELECTED,
+        cmd::GEOMETRY_CROP_TOGGLE,
+        cmd::GEOMETRY_RESET,
+    ] {
+        assert!(bus.is_enabled(id, &mit(4, 4)), "{id}");
+    }
+    // Die Spalte folgt `MaskKind::ALL` (eine spaetere Art = eine Zeile).
+    assert_eq!(
+        CommandEnv::mask_index(MaskKind::Linear),
+        0,
+        "Reihenfolge von MaskKind::ALL"
+    );
+    assert_eq!(CommandEnv::mask_index(MaskKind::Radial), 1);
 }

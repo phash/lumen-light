@@ -463,7 +463,8 @@ fn he_bild_nichts_bearbeitbar() {
                 editor: true,
                 library: false,
                 selection: 1,
-                editable: false
+                editable: false,
+                mask_counts: [0; 2],
             }
         );
         let vor = t.h.state().state().adjustments.clone();

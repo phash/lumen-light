@@ -658,3 +658,108 @@ fn ueber_lumen_nennt_version_und_ofl() {
     t.step();
     assert!(query_by_test_id(&t.h, ids::ABOUT_DIALOG).is_none());
 }
+
+// ----- N4: Crop-Modus -----
+
+fn crop(t: &T) -> bool {
+    t.a().view_ui().crop_mode
+}
+
+/// Menueeintrag „Bearbeiten → Beschneiden“ anklicken.
+fn menue_beschneiden(t: &mut T) {
+    t.klick_id(Menu::Edit.test_id());
+    t.step();
+    let p =
+        t.h.get(by().predicate(|n| {
+            n.author_id().is_none()
+                && n.label()
+                    .is_some_and(|l| l.starts_with(strings::CMD_CROP_TOGGLE))
+        }))
+        .rect()
+        .center();
+    t.klick(p);
+    t.step();
+}
+
+#[test]
+fn crop_per_knopf_taste_menue() {
+    let (mut t, _d) = bearbeitbar("crop-wege");
+    // Knopf.
+    t.klick_id(ids::EDITOR_CROP_TOGGLE);
+    assert!(crop(&t), "Knopf schaltet ein");
+    t.klick_id(ids::EDITOR_CROP_TOGGLE);
+    assert!(!crop(&t), "Knopf schaltet aus");
+    // Taste R (Einzeltaste).
+    t.fokus(ids::EDITOR_CANVAS);
+    t.taste(Key::R, Modifiers::NONE);
+    assert!(crop(&t), "R schaltet ein");
+    t.taste(Key::R, Modifiers::NONE);
+    assert!(!crop(&t), "R schaltet aus");
+    // Strg+R ist nicht belegt.
+    t.taste(Key::R, STRG);
+    assert!(!crop(&t), "Strg+R");
+    // Menue.
+    menue_beschneiden(&mut t);
+    assert!(crop(&t), "Menue schaltet ein");
+    menue_beschneiden(&mut t);
+    assert!(!crop(&t), "Menue schaltet aus");
+    assert_eq!(t.anzahl(cmd::GEOMETRY_CROP_TOGGLE), 6);
+    // Esc verlaesst (Stufe 4).
+    t.taste(Key::R, Modifiers::NONE);
+    assert!(crop(&t));
+    t.taste(Key::Escape, Modifiers::NONE);
+    assert!(!crop(&t), "Esc verlaesst den Crop-Modus");
+    // Pipette zuerst: Esc beendet erst sie, dann den Crop-Modus.
+    t.taste(Key::R, Modifiers::NONE);
+    t.app().dispatch(cmd::VIEW_WB_PICKER).unwrap();
+    assert!(crop(&t) && t.a().view_ui().wb_picker);
+    t.taste(Key::Escape, Modifiers::NONE);
+    assert!(!t.a().view_ui().wb_picker, "erstes Esc: Pipette");
+    assert!(crop(&t), "Crop bleibt beim ersten Esc");
+    t.taste(Key::Escape, Modifiers::NONE);
+    assert!(!crop(&t), "zweites Esc: Crop");
+    // Dialog zuerst.
+    t.taste(Key::R, Modifiers::NONE);
+    t.taste(Key::F1, Modifiers::NONE);
+    assert!(t.a().help_open());
+    t.taste(Key::Escape, Modifiers::NONE);
+    assert!(
+        !t.a().help_open() && crop(&t),
+        "Esc schliesst erst die Hilfe"
+    );
+    // Einzeltasten aus: R tut nichts.
+    t.taste(Key::Escape, Modifiers::NONE);
+    assert!(!crop(&t));
+    t.app().update_settings(|s| s.single_key_shortcuts = false);
+    t.taste(Key::R, Modifiers::NONE);
+    assert!(!crop(&t), "R ist Einzeltaste");
+    // Bei Regler-Fokus sperrt Sperrregel 4 die Einzeltaste.
+    t.app().update_settings(|s| s.single_key_shortcuts = true);
+    let regler = ids::slider(AdjustmentKey::Exposure);
+    t.fokus(&regler);
+    t.taste(Key::R, Modifiers::NONE);
+    assert!(!crop(&t), "R bei Regler-Fokus");
+}
+
+#[test]
+fn bildwechsel_beendet_crop() {
+    let (mut t, d) = bearbeitbar("crop-bildwechsel");
+    t.app()
+        .set_aspect(lumen_core::transform::AspectRatio::Square);
+    t.app().dispatch(cmd::GEOMETRY_CROP_TOGGLE).unwrap();
+    assert!(crop(&t));
+    t.fokus(ids::EDITOR_CANVAS);
+    t.taste(Key::ArrowRight, Modifiers::NONE);
+    t.warte_offen(&d.join("b.jpg"));
+    assert!(!crop(&t), "Bildwechsel beendet den Crop-Modus");
+    assert_eq!(
+        t.a().view_ui().aspect,
+        lumen_core::transform::AspectRatio::Square,
+        "Seitenverhaeltnis bleibt"
+    );
+    t.step();
+    assert_eq!(
+        text(&by_test_id(&t.h, ids::EDITOR_CROP_TOGGLE)),
+        strings::TOOLBAR_CROP
+    );
+}

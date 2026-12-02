@@ -8,6 +8,8 @@ use std::collections::HashSet;
 use egui_kittest::kittest::NodeT;
 use lumen::ui::{a11y, ids};
 use lumen_core::adjustments::{AdjustmentKey, HslAxisKind, HslChannel};
+use lumen_core::mask::{LocalAdjKey, MaskKind};
+use lumen_core::transform::CropHandle;
 
 /// Alle IDs: statische plus die erzeugten fuer Regler, HSL und Kurvenpunkte.
 fn alle_ids() -> Vec<String> {
@@ -27,7 +29,120 @@ fn alle_ids() -> Vec<String> {
     for i in 0..16 {
         v.push(ids::tone_curve_point(i));
     }
+    v.extend(ids::pending_ui().iter().map(|s| s.to_string()));
+    for h in CropHandle::ALL {
+        v.push(ids::crop_handle(h));
+    }
+    for i in 0..8 {
+        v.push(ids::mask_list_item(i));
+        v.push(ids::mask_list_delete(i));
+    }
+    for kind in MaskKind::ALL {
+        for k in LocalAdjKey::ALL {
+            v.push(ids::local_slider(kind, Some(k)));
+        }
+        v.push(ids::local_slider(kind, None));
+    }
     v
+}
+
+/// Spec „Barrierefreiheit und Test-IDs“: alle N4-Namen exakt wie im Web.
+#[test]
+fn n4_ids_wie_in_der_spec() {
+    let statisch = [
+        (ids::EDITOR_CROP_TOGGLE, "editor-crop-toggle"),
+        (ids::EDITOR_LINEAR_MASK_TOGGLE, "editor-linear-mask-toggle"),
+        (ids::EDITOR_RADIAL_MASK_TOGGLE, "editor-radial-mask-toggle"),
+        (ids::CROP_OVERLAY, "crop-overlay"),
+        (ids::CROP_MOVE, "crop-move"),
+        (ids::GEOMETRY_SECTION, "geometry-section"),
+        (ids::GEOMETRY_SECTION_TOGGLE, "geometry-section-toggle"),
+        (ids::ASPECT_SELECT, "aspect-select"),
+        (ids::STRAIGHTEN_SLIDER, "straighten-slider"),
+        (ids::AUTO_STRAIGHTEN, "auto-straighten"),
+        (ids::EDITOR_RESET_GEOMETRY, "editor-reset-geometry"),
+        (ids::LENS_SECTION, "lens-section"),
+        (ids::LENS_SECTION_TOGGLE, "lens-section-toggle"),
+        (ids::LENS_PROFILE_STATUS, "lens-profile-status"),
+        (ids::LENS_DISTORTION_SLIDER, "lens-distortion-slider"),
+        (ids::LENS_VIGNETTE_SLIDER, "lens-vignette-slider"),
+        (ids::LENS_TCA_R_SLIDER, "lens-tca-r-slider"),
+        (ids::LENS_TCA_B_SLIDER, "lens-tca-b-slider"),
+        (ids::MASK_LIST, "mask-list"),
+        (ids::LOCAL_MASK_SECTION, "local-mask-section"),
+        (ids::RADIAL_MASK_SECTION, "radial-mask-section"),
+        (ids::EDITOR_RESET_MASK, "editor-reset-mask"),
+        (ids::EDITOR_RESET_RADIAL, "editor-reset-radial"),
+        (ids::LINEAR_MASK_OVERLAY, "linear-mask-overlay"),
+        (ids::LINEAR_MASK_HANDLE_P1, "linear-mask-handle-p1"),
+        (ids::LINEAR_MASK_HANDLE_P2, "linear-mask-handle-p2"),
+        (ids::RADIAL_MASK_OVERLAY, "radial-mask-overlay"),
+        (ids::RADIAL_MASK_HANDLE_CENTER, "radial-mask-handle-center"),
+        (ids::RADIAL_MASK_HANDLE_RX, "radial-mask-handle-rx"),
+        (ids::RADIAL_MASK_HANDLE_RY, "radial-mask-handle-ry"),
+        (ids::EDITOR_ANNOUNCE, "editor-announce"),
+    ];
+    for (id, web) in statisch {
+        assert_eq!(id, web);
+    }
+    let griffe: Vec<String> = CropHandle::ALL.into_iter().map(ids::crop_handle).collect();
+    assert_eq!(
+        griffe,
+        [
+            "crop-handle-nw",
+            "crop-handle-n",
+            "crop-handle-ne",
+            "crop-handle-e",
+            "crop-handle-se",
+            "crop-handle-s",
+            "crop-handle-sw",
+            "crop-handle-w"
+        ]
+    );
+    assert_eq!(ids::mask_list_item(0), "mask-list-item-0");
+    assert_eq!(ids::mask_list_delete(3), "mask-list-delete-3");
+    assert_eq!(
+        ids::local_slider(MaskKind::Linear, Some(LocalAdjKey::Exposure)),
+        "local-exposure-slider"
+    );
+    assert_eq!(
+        ids::local_slider(MaskKind::Linear, None),
+        "local-feather-slider"
+    );
+    assert_eq!(
+        ids::local_slider(MaskKind::Radial, Some(LocalAdjKey::Temperature)),
+        "radial-temperature-slider"
+    );
+    assert_eq!(
+        ids::local_slider(MaskKind::Radial, None),
+        "radial-feather-slider"
+    );
+    // Sektionskoepfe im Web-Stil `{testId}-toggle` (eigener Zweig).
+    use lumen::builtin_panels::panel_id;
+    assert_eq!(
+        ids::section_toggle(panel_id::GEOMETRY),
+        Some("geometry-section-toggle")
+    );
+    assert_eq!(
+        ids::section_toggle(panel_id::LENS),
+        Some("lens-section-toggle")
+    );
+    use lumen_core::editor::keys::cmd;
+    assert_eq!(
+        ids::command_test_id(cmd::GEOMETRY_RESET),
+        Some("editor-reset-geometry")
+    );
+    assert_eq!(
+        ids::command_test_id(cmd::GEOMETRY_AUTO_STRAIGHTEN),
+        Some("auto-straighten")
+    );
+    // Jede statische N4-ID ist entweder schon gezeichnet (`all_static`)
+    // oder wartet auf ihre UI (`pending_ui`), nie beides.
+    for (id, _) in statisch {
+        let s = ids::all_static().contains(&id);
+        let p = ids::pending_ui().contains(&id);
+        assert!(s != p, "{id}: statisch {s}, wartend {p}");
+    }
 }
 
 #[test]

@@ -31,6 +31,8 @@ pub struct AppFlags {
     /// Ein egui-Menue oder -Popup ist offen.
     pub popup_open: bool,
     pub picker_active: bool,
+    /// Crop-Modus an (Esc-Stufe 4).
+    pub crop_mode: bool,
     pub compare: bool,
     pub has_image: bool,
     pub editable: bool,
@@ -122,6 +124,7 @@ pub fn preprocess_keys(
     raw: &mut RawInput,
     kc: &KeyContext,
     picker_active: bool,
+    crop_mode: bool,
 ) -> Vec<KeyCommand> {
     let mut out = Vec::new();
     raw.events.retain(|e| match e {
@@ -154,10 +157,8 @@ pub fn preprocess_keys(
             };
             match editor_key_action(&ev, kc) {
                 None => true,
-                // Uebergang bis Task 13: der Crop-Modus wird noch nicht
-                // durchgereicht, `LeaveCrop` ist damit unerreichbar.
                 Some(cmd::ESCAPE) => {
-                    match escape_step(kc.popup_open, kc.modal_open, picker_active, false) {
+                    match escape_step(kc.popup_open, kc.modal_open, picker_active, crop_mode) {
                         // egui schliesst das Menue selbst.
                         EscStep::ClosePopup => true,
                         EscStep::CloseModal | EscStep::EndPicker | EscStep::LeaveCrop => {
@@ -184,9 +185,14 @@ pub fn preprocess_keys(
 }
 
 /// Wertet die Tasten der Eingabe aus (vor egui) und liefert die Befehle in
-/// Reihenfolge; entfernt ←/→-Blaettern und Esc-Stufen 2–5 aus `raw.events`.
-pub fn preprocess(raw: &mut RawInput, kc: &KeyContext, picker_active: bool) -> Vec<&'static str> {
-    preprocess_keys(raw, kc, picker_active)
+/// Reihenfolge; entfernt ←/→-Blaettern und Esc-Stufen 2–4 aus `raw.events`.
+pub fn preprocess(
+    raw: &mut RawInput,
+    kc: &KeyContext,
+    picker_active: bool,
+    crop_mode: bool,
+) -> Vec<&'static str> {
+    preprocess_keys(raw, kc, picker_active, crop_mode)
         .into_iter()
         .map(|k| k.command)
         .collect()
@@ -243,7 +249,7 @@ mod tests {
     #[test]
     fn vorverarbeitung_rein() {
         let mut raw = eingabe(drei());
-        let c = preprocess(&mut raw, &kontext(), false);
+        let c = preprocess(&mut raw, &kontext(), false, false);
         assert_eq!(c, vec![cmd::NAV_NEXT, cmd::VIEW_BYPASS_ON]);
         assert!(!hat_taste(&raw, Key::ArrowRight), "Blaettern faellt weg");
         assert!(!hat_taste(&raw, Key::Escape), "Esc ohne Wirkung faellt weg");
@@ -255,14 +261,14 @@ mod tests {
             popup_open: true,
             ..kontext()
         };
-        assert!(preprocess(&mut raw, &kc, false).is_empty());
+        assert!(preprocess(&mut raw, &kc, false, false).is_empty());
         assert!(hat_taste(&raw, Key::Escape));
         assert!(hat_taste(&raw, Key::ArrowRight), "Menue-Navigation");
 
         // Fensterfokus verloren: Bypass los.
         let mut raw = eingabe(vec![Event::WindowFocused(false)]);
         assert_eq!(
-            preprocess(&mut raw, &kontext(), false),
+            preprocess(&mut raw, &kontext(), false, false),
             vec![cmd::VIEW_BYPASS_OFF]
         );
         assert_eq!(raw.events, vec![Event::WindowFocused(false)]);
@@ -276,15 +282,40 @@ mod tests {
             ..kontext()
         };
         let mut raw = eingabe(vec![taste(Key::Escape, true, false, Modifiers::NONE)]);
-        assert_eq!(preprocess(&mut raw, &kc, true), vec![cmd::ESCAPE]);
+        assert_eq!(preprocess(&mut raw, &kc, true, false), vec![cmd::ESCAPE]);
         assert!(raw.events.is_empty());
         // Pipette aktiv.
         let mut raw = eingabe(vec![taste(Key::Escape, true, false, Modifiers::NONE)]);
-        assert_eq!(preprocess(&mut raw, &kontext(), true), vec![cmd::ESCAPE]);
+        assert_eq!(
+            preprocess(&mut raw, &kontext(), true, false),
+            vec![cmd::ESCAPE]
+        );
         assert!(raw.events.is_empty());
         // Esc loslassen bleibt.
         let mut raw = eingabe(vec![taste(Key::Escape, false, false, Modifiers::NONE)]);
-        assert!(preprocess(&mut raw, &kontext(), true).is_empty());
+        assert!(preprocess(&mut raw, &kontext(), true, false).is_empty());
+        assert_eq!(raw.events.len(), 1);
+    }
+
+    #[test]
+    fn esc_verlaesst_crop_modus() {
+        // Stufe 4: Crop-Modus verlassen ist ein Befehl, egui sieht Esc nicht.
+        let mut raw = eingabe(vec![taste(Key::Escape, true, false, Modifiers::NONE)]);
+        assert_eq!(
+            preprocess(&mut raw, &kontext(), false, true),
+            vec![cmd::ESCAPE]
+        );
+        assert!(raw.events.is_empty());
+        // Ohne Crop-Modus: ohne Wirkung, faellt weg.
+        let mut raw = eingabe(vec![taste(Key::Escape, true, false, Modifiers::NONE)]);
+        assert!(preprocess(&mut raw, &kontext(), false, false).is_empty());
+        assert!(raw.events.is_empty());
+        // R ohne Modifikator = Crop umschalten, bleibt in der Eingabe.
+        let mut raw = eingabe(vec![taste(Key::R, true, false, Modifiers::NONE)]);
+        assert_eq!(
+            preprocess(&mut raw, &kontext(), false, true),
+            vec![cmd::GEOMETRY_CROP_TOGGLE]
+        );
         assert_eq!(raw.events.len(), 1);
     }
 
@@ -299,7 +330,10 @@ mod tests {
             taste(Key::Num0, true, false, Modifiers::NONE),
             taste(Key::Z, true, false, Modifiers::COMMAND),
         ]);
-        assert_eq!(preprocess(&mut raw, &kc, false), vec![cmd::EDIT_UNDO]);
+        assert_eq!(
+            preprocess(&mut raw, &kc, false, false),
+            vec![cmd::EDIT_UNDO]
+        );
         assert_eq!(raw.events.len(), 3, "der Regler verbraucht die Pfeile");
     }
 
@@ -315,7 +349,7 @@ mod tests {
                 Modifiers::CTRL | Modifiers::ALT,
             ),
         ]);
-        let k = preprocess_keys(&mut raw, &kontext(), false);
+        let k = preprocess_keys(&mut raw, &kontext(), false, false);
         assert_eq!(
             k,
             vec![

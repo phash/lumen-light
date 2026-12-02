@@ -26,14 +26,14 @@ use lumen_core::auto_adjust::{
     wb_from_pixel,
 };
 use lumen_core::edit_state::ImageEditState;
-use lumen_core::editor::keys::cmd;
+use lumen_core::editor::keys::{EscStep, cmd, escape_step};
 use lumen_core::editor::slider_keys::SliderSpec;
 use lumen_core::editor::view::{PAN_STEP_PX, View, uv_to_texel};
 use lumen_core::editor::{AdjustmentsInput, EditorState, LensPartial, LensSource};
 use lumen_core::histogram::HistogramBins;
 use lumen_core::history::Millis as CoreMillis;
 use lumen_core::lens::LensCorrection;
-use lumen_core::mask::{LocalAdjKey, MaskId, MaskKind};
+use lumen_core::mask::{LocalAdjKey, MaskId, MaskKind, count_by_kind};
 use lumen_core::transform::{AspectRatio, CropRect};
 use lumen_gpu::{DevelopParams, Geometry, ReadbackData};
 use lumen_raw::{DecoderRegistry, OpenOptions, RawError, proxy_long_edge};
@@ -68,7 +68,9 @@ use crate::session::{
 use crate::settings::{Settings, SettingsWriter};
 use crate::ui::panels::{Choice, CurveHost, CurveOps, Gesture, PanelHost, ParamView};
 use crate::ui::viewport::{self, ViewUi, ViewportInput};
-use crate::ui::{self, about, banners, help, histogram, ids, quit, sidebar, slider, toolbar};
+use crate::ui::{
+    self, about, announce, banners, help, histogram, ids, quit, sidebar, slider, toolbar,
+};
 use crate::{START_WINDOW_SIZE, cli, device, strings, theme};
 
 /// Wofuer ein Readback von `out_full` laeuft (Spec „Auto-Ton und Auto-WB“,
@@ -248,6 +250,8 @@ pub struct LumenApp<R: Renderer> {
     crop_leaving: bool,
     /// Im naechsten `ui()` den Schwenk auf die neue Bildgroesse klemmen.
     pan_klemmen: bool,
+    /// Letzte Ansage der `Polite`-Region (`editor-announce`), leer = keine.
+    announcement: String,
     /// Gewuenschter Readback, gestellt im naechsten `logic()`.
     readback_wanted: Option<(ReadbackPurpose, ReadbackRequest)>,
     /// Readback unterwegs.
@@ -408,6 +412,7 @@ impl<R: Renderer> LumenApp<R> {
             geo_seen: None,
             crop_leaving: false,
             pan_klemmen: false,
+            announcement: String::new(),
             readback_wanted: None,
             readback_pending: None,
             histogram: None,
@@ -488,6 +493,7 @@ impl<R: Renderer> LumenApp<R> {
             library: false,
             selection: u32::from(offen),
             editable: stage == Stage::Editable,
+            mask_counts: CommandEnv::count_masks(&self.state.masks),
         }
     }
 
@@ -507,18 +513,37 @@ impl<R: Renderer> LumenApp<R> {
             cmd::NAV_NEXT => self.navigate(NavDir::Next, self.nav_held),
             cmd::VIEW_COMPARE => self.set_compare(!self.view_ui.compare),
             cmd::VIEW_WB_PICKER => self.view_ui.wb_picker = !self.view_ui.wb_picker,
-            // Esc-Reihenfolge (Popup schliesst egui selbst): Dialog, dann
-            // Pipette; der Vergleich bleibt.
-            cmd::ESCAPE => {
-                if self.quit.dialog().is_some() {
-                    self.quit.cancel();
-                } else if self.modal_open() {
-                    self.help_open = false;
-                    self.about_open = false;
-                } else {
-                    self.view_ui.wb_picker = false;
+            // Esc-Reihenfolge (Popup schliesst egui selbst): Dialog,
+            // Pipette, Crop-Modus; der Vergleich bleibt.
+            cmd::ESCAPE => match escape_step(
+                false,
+                self.modal_open(),
+                self.view_ui.wb_picker,
+                self.view_ui.crop_mode,
+            ) {
+                EscStep::CloseModal => {
+                    if self.quit.dialog().is_some() {
+                        self.quit.cancel();
+                    } else {
+                        self.help_open = false;
+                        self.about_open = false;
+                    }
                 }
+                EscStep::EndPicker => self.view_ui.wb_picker = false,
+                EscStep::LeaveCrop => self.set_crop_mode(false),
+                EscStep::ClosePopup | EscStep::Nothing => {}
+            },
+            cmd::GEOMETRY_CROP_TOGGLE => self.set_crop_mode(!self.view_ui.crop_mode),
+            cmd::GEOMETRY_RESET => self.reset_geometry(),
+            cmd::MASK_ADD_LINEAR => {
+                self.add_mask(MaskKind::Linear);
             }
+            cmd::MASK_ADD_RADIAL => {
+                self.add_mask(MaskKind::Radial);
+            }
+            cmd::MASK_REMOVE_SELECTED => self.remove_selected_mask(),
+            // Wirkung (Readback) kommt mit Task 17.
+            cmd::GEOMETRY_AUTO_STRAIGHTEN => {}
             cmd::HELP_SHORTCUTS => {
                 self.about_open = false;
                 self.help_open = true;
@@ -588,6 +613,7 @@ impl<R: Renderer> LumenApp<R> {
             modal_open: self.modal_open(),
             popup_open: egui::Popup::is_any_open(ctx),
             picker_active: self.view_ui.wb_picker,
+            crop_mode: self.view_ui.crop_mode,
             compare: self.view_ui.compare,
             has_image: env.selection > 0,
             editable: env.editable,
@@ -602,7 +628,7 @@ impl<R: Renderer> LumenApp<R> {
     pub fn handle_raw_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         let flags = self.app_flags(ctx);
         let kc = input::context_from(ctx, &flags);
-        for k in input::preprocess_keys(raw, &kc, flags.picker_active) {
+        for k in input::preprocess_keys(raw, &kc, flags.picker_active, flags.crop_mode) {
             self.nav_held = k.repeat;
             self.dispatch(k.command);
             self.nav_held = false;
@@ -932,8 +958,23 @@ impl<R: Renderer> LumenApp<R> {
         self.view_ui.crop_mode = on;
         self.crop_leaving = !on;
         self.dirty = true;
+        self.announce(if on {
+            strings::ANNOUNCE_CROP_ON.to_owned()
+        } else {
+            strings::ANNOUNCE_CROP_OFF.to_owned()
+        });
         let now = self.clock.now();
         self.interaction(now);
+    }
+
+    /// Setzt die Ansage der `Polite`-Region.
+    fn announce(&mut self, text: String) {
+        self.announcement = text;
+    }
+
+    /// Letzte Ansage (`editor-announce`), leer = keine.
+    pub fn announcement(&self) -> &str {
+        &self.announcement
     }
 
     /// Seitenverhaeltnis des Zuschnitts (Sitzungszustand, Builder-Ruling 12).
@@ -973,11 +1014,41 @@ impl<R: Renderer> LumenApp<R> {
         self.edit(|s, now| s.set_lens_correction(partial, LensSource::Manual, now));
     }
 
-    /// Neue Maske der Art `kind` (gewaehlt); `None` bei voller Art.
+    /// Neue Maske der Art `kind` (gewaehlt), angesagt („Verlauf 2
+    /// hinzugefügt“); `None` bei voller Art (dann nichts, kein Verlauf).
     pub fn add_mask(&mut self, kind: MaskKind) -> Option<MaskId> {
+        if !self.editable() || count_by_kind(&self.state.masks, kind) >= kind.max_count() {
+            return None;
+        }
         let mut id = None;
         self.edit(|s, now| id = s.add_mask(kind, now));
+        if let Some((k, n)) = id
+            .as_ref()
+            .and_then(|i| announce::mask_number(&self.state.masks, i))
+        {
+            self.announce(announce::mask_added(k, n));
+        }
         id
+    }
+
+    /// Entfernt die gewaehlte Maske (`remove_selected_mask`) und sagt sie an
+    /// („Radial 1 entfernt“, Nummer vor dem Entfernen); ohne Auswahl nichts.
+    pub fn remove_selected_mask(&mut self) {
+        let Some(name) = self
+            .state
+            .selected_mask()
+            .and_then(|m| announce::mask_number(&self.state.masks, &m.id))
+        else {
+            return;
+        };
+        self.edit(|s, now| s.remove_selected_mask(now));
+        self.announce(announce::mask_removed(name.0, name.1));
+    }
+
+    /// „Geometrie zurücksetzen“: Crop, Winkel, Linse und Profil auf Standard
+    /// (ein Verlaufsschritt).
+    pub fn reset_geometry(&mut self) {
+        self.edit(|s, now| s.reset_geometry(now));
     }
 
     /// Maskenauswahl (kein Verlauf, keine Render-Parameter).
@@ -1211,6 +1282,7 @@ impl<R: Renderer> LumenApp<R> {
         self.geo_seen = None;
         self.crop_leaving = false;
         self.pan_klemmen = false;
+        self.announcement.clear();
         self.image_rect = None;
         self.dirty = false;
         self.banners.retain(|b| !b.kind.per_image());
@@ -2841,6 +2913,9 @@ impl<R: Renderer> LumenApp<R> {
                         toolbar: leiste.is_some(),
                     },
                 );
+                if eingabe.is_some() {
+                    announce::show(ui, flaeche, &self.announcement);
+                }
                 if ziehen {
                     ui::drop_zone(ui, flaeche);
                 }

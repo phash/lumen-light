@@ -200,10 +200,11 @@ pub fn show(
         }
     }
 
-    // Ziehen schwenkt (nicht mit Pipette; Balken und Bedienelemente liegen
-    // darueber und bekommen das Ziehen selbst).
+    // Ziehen schwenkt (nicht mit Pipette und nicht im Crop-Modus,
+    // `Editor.tsx:1029`; Balken und Bedienelemente liegen darueber und
+    // bekommen das Ziehen selbst). Zoom bleibt im Crop-Modus moeglich.
     let pinch = ui.input(|i| i.multi_touch().is_some_and(|m| m.num_touches >= 2));
-    if !vu.wb_picker && !pinch && resp.dragged_by(PointerButton::Primary) {
+    if !vu.wb_picker && !vu.crop_mode && !pinch && resp.dragged_by(PointerButton::Primary) {
         let d = resp.drag_delta();
         if d != Vec2::ZERO {
             vu.view = vu.view.pan_by([f64::from(d.x), f64::from(d.y)]);
@@ -224,6 +225,8 @@ pub fn show(
     if resp.hovered() {
         let icon = if vu.wb_picker {
             CursorIcon::Crosshair
+        } else if vu.crop_mode {
+            CursorIcon::Default
         } else if resp.dragged() {
             CursorIcon::Grabbing
         } else {

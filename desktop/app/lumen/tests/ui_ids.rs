@@ -98,6 +98,14 @@ const DIALOGE: &[&str] = &[
 const NEUSTART: &[&str] = &[ids::EDITOR_RESTART_NOTICE];
 const SOFTWARE: &[&str] = &[ids::EDITOR_SOFTWARE_NOTICE];
 const BEENDEN: &[&str] = &[ids::QUIT_DIALOG, ids::QUIT_ANYWAY, ids::QUIT_CANCEL];
+/// N4 Werkzeugleiste (Crop-Knopf, Gruppe 2).
+const N4_LEISTE: &[&str] = &[
+    ids::EDITOR_CROP_TOGGLE,
+    ids::EDITOR_LINEAR_MASK_TOGGLE,
+    ids::EDITOR_RADIAL_MASK_TOGGLE,
+];
+/// Ansage-Region (nach einer Ansage).
+const ANSAGE: &[&str] = &[ids::EDITOR_ANNOUNCE];
 
 #[test]
 fn ids_vollstaendig_abgedeckt() {
@@ -117,6 +125,8 @@ fn ids_vollstaendig_abgedeckt() {
         NEUSTART,
         SOFTWARE,
         BEENDEN,
+        N4_LEISTE,
+        ANSAGE,
     ] {
         for id in liste {
             assert!(abgedeckt.insert(id), "{id} doppelt in den Szenarien");
@@ -124,6 +134,11 @@ fn ids_vollstaendig_abgedeckt() {
     }
     let alle: BTreeSet<&str> = ids::all_static().iter().copied().collect();
     assert_eq!(abgedeckt, alle);
+    // Die N4-IDs, deren UI erst mit Task 14-16 kommt, stehen nicht in
+    // `all_static` (sonst verlangte dieser Test ein Szenario dafuer).
+    for id in ids::pending_ui() {
+        assert!(!alle.contains(id), "{id} schon statisch");
+    }
 }
 
 // ----- Angehaltener Test-Decoder (Vorschau sofort, Decode wartet) -----
@@ -685,4 +700,31 @@ fn ids_beenden() {
     t.warte("Dialog", |a| a.quit_dialog().is_some());
     t.step();
     t.pruefe(BEENDEN);
+}
+
+/// Plan Task 13: jede neue N4-ID der Werkzeugleiste und die Ansage-Region
+/// stehen im AccessKit-Baum und tragen einen Namen; die Ansage ist `Polite`.
+#[test]
+fn alle_neuen_ids_mit_label() {
+    let d = ordner("n4", &["a.jpg"]);
+    let mut t = app();
+    t.app().open(d.join("a.jpg"));
+    t.warte_offen(&d.join("a.jpg"));
+    t.ruhe();
+    t.pruefe(N4_LEISTE);
+    t.app().dispatch(cmd::GEOMETRY_CROP_TOGGLE).unwrap();
+    t.step();
+    t.step();
+    t.pruefe(ANSAGE);
+    t.pruefe(N4_LEISTE);
+    assert_eq!(
+        by_test_id(&t.h, ids::EDITOR_ANNOUNCE)
+            .accesskit_node()
+            .live(),
+        egui::accesskit::Live::Polite
+    );
+    t.app().dispatch(cmd::MASK_ADD_RADIAL).unwrap();
+    t.step();
+    t.step();
+    t.pruefe(ANSAGE);
 }

@@ -10,7 +10,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use common::{TempDir, by_test_id, query_by_test_id, step_with_hook};
-use egui::accesskit::Live;
+use egui::accesskit::{Live, Toggled};
 use egui::vec2;
 use egui::{
     DroppedFile, Event, HoveredFile, Modifiers, MouseWheelUnit, Pos2, RawInput, TouchPhase,
@@ -26,6 +26,7 @@ use lumen::strings;
 use lumen::ui::{Menu, ids};
 use lumen_core::adjustments::AdjustmentKey;
 use lumen_core::editor::keys::cmd;
+use lumen_core::mask::{MaskKind, count_by_kind};
 use lumen_raw::{
     Claim, DecodeMode, Decoder, DecoderRegistry, ImageSink, PixelFormat, RawError, RawMeta,
     RawSource, TaskCx,
@@ -313,8 +314,11 @@ fn bearbeitbar(name: &str) -> (T, TempDir) {
     (t, d)
 }
 
-const WERKZEUGE: [&str; 9] = [
+const WERKZEUGE: [&str; 12] = [
     ids::EDITOR_BYPASS,
+    ids::EDITOR_CROP_TOGGLE,
+    ids::EDITOR_LINEAR_MASK_TOGGLE,
+    ids::EDITOR_RADIAL_MASK_TOGGLE,
     ids::EDITOR_AUTO_TONE,
     ids::EDITOR_AUTO_WB,
     ids::EDITOR_COMPARE_TOGGLE,
@@ -453,25 +457,335 @@ fn fenstertitel() {
 }
 
 #[test]
-fn keine_crop_masken_export_knoepfe() {
+fn keine_preset_marketplace_export_knoepfe() {
     let (mut t, _d) = bearbeitbar("chrome-keine-knoepfe");
     t.step();
     for id in WERKZEUGE {
         assert!(query_by_test_id(&t.h, id).is_some(), "{id} fehlt");
     }
-    for id in [
-        "editor-crop-toggle",
-        "editor-linear-mask-toggle",
-        "editor-radial-mask-toggle",
-        "editor-presets",
-        "editor-marketplace-link",
-        "editor-export",
-    ] {
+    for id in ["editor-presets", "editor-marketplace-link", "editor-export"] {
         assert!(
             query_by_test_id(&t.h, id).is_none(),
             "{id} darf es nicht geben"
         );
     }
+}
+
+// ----- N4: Crop-Modus, Gruppe 2, Ansagen -----
+
+/// Spec „Werkzeugleiste“: Crop-Knopf direkt nach Bypass in Gruppe 1,
+/// Gruppe 2 = eine Zeile je `MaskKind::ALL`, Texte und Tooltips aus
+/// `strings`, Freischaltung aus dem Bus (Kontingent je Art).
+#[test]
+fn werkzeugleiste_n4_modell() {
+    use lumen::commands::{CommandBus, CommandEnv};
+    use lumen::ui::HistoryAvail;
+    use lumen::ui::toolbar::ToolbarModel;
+    use lumen::ui::viewport::ViewUi;
+    let bus = CommandBus::builtin();
+    let env = |linear: usize, radial: usize, editable: bool| CommandEnv {
+        editor: true,
+        library: false,
+        selection: 1,
+        editable,
+        mask_counts: [linear, radial],
+    };
+    let modell = |e: CommandEnv, crop: bool| {
+        ToolbarModel::new(
+            &bus,
+            &e,
+            HistoryAvail::default(),
+            &ViewUi {
+                crop_mode: crop,
+                ..Default::default()
+            },
+            false,
+            false,
+        )
+    };
+    let m = modell(env(0, 0, true), false);
+    assert_eq!(m.view[0].test_id, ids::EDITOR_BYPASS);
+    let c = &m.view[1];
+    assert_eq!(c.test_id, ids::EDITOR_CROP_TOGGLE);
+    assert_eq!(c.command, cmd::GEOMETRY_CROP_TOGGLE);
+    assert_eq!(c.text, strings::TOOLBAR_CROP);
+    assert_eq!(c.tooltip, strings::TOOLBAR_CROP_TOOLTIP);
+    assert_eq!(c.selected, Some(false));
+    assert!(c.enabled);
+    let m2 = modell(env(0, 0, true), true);
+    assert_eq!(m2.view[1].text, strings::TOOLBAR_CROP_DONE);
+    assert_eq!(m2.view[1].selected, Some(true));
+    let zeilen: Vec<_> = m
+        .masks
+        .iter()
+        .map(|k| (k.command, k.text.as_str(), k.tooltip, k.test_id, k.enabled))
+        .collect();
+    assert_eq!(
+        zeilen,
+        [
+            (
+                cmd::MASK_ADD_LINEAR,
+                strings::TOOLBAR_LINEAR_MASK,
+                strings::TOOLBAR_LINEAR_MASK_TOOLTIP,
+                ids::EDITOR_LINEAR_MASK_TOGGLE,
+                true
+            ),
+            (
+                cmd::MASK_ADD_RADIAL,
+                strings::TOOLBAR_RADIAL_MASK,
+                strings::TOOLBAR_RADIAL_MASK_TOOLTIP,
+                ids::EDITOR_RADIAL_MASK_TOGGLE,
+                true
+            ),
+        ]
+    );
+    assert_eq!(m.masks.len(), MaskKind::ALL.len());
+    let voll = modell(env(4, 0, true), false);
+    assert!(!voll.masks[0].enabled && voll.masks[1].enabled);
+    let voll = modell(env(0, 4, true), false);
+    assert!(voll.masks[0].enabled && !voll.masks[1].enabled);
+    let he = modell(env(0, 0, false), false);
+    assert!(!he.view[1].enabled);
+    assert!(he.masks.iter().all(|k| !k.enabled));
+    // Zeichenreihenfolge: Gruppe 1, Gruppe 2, Gruppe 3.
+    let ids_alle: Vec<&str> = m.buttons().map(|k| k.test_id).collect();
+    let pos = |id: &str| ids_alle.iter().position(|x| *x == id).unwrap();
+    assert!(pos(ids::EDITOR_REDO) < pos(ids::EDITOR_LINEAR_MASK_TOGGLE));
+    assert!(pos(ids::EDITOR_RADIAL_MASK_TOGGLE) < pos(ids::EDITOR_HELP));
+}
+
+/// Gruppe 2 liegt zwischen Gruppe 1 und 3, ohne Ueberlappung.
+#[test]
+fn gruppe_2_zwischen_den_gruppen() {
+    let (mut t, _d) = bearbeitbar("chrome-gruppe-2");
+    t.step();
+    t.step();
+    let r = |id: &str| by_test_id(&t.h, id).rect();
+    let redo = r(ids::EDITOR_REDO);
+    let linear = r(ids::EDITOR_LINEAR_MASK_TOGGLE);
+    let radial = r(ids::EDITOR_RADIAL_MASK_TOGGLE);
+    let hilfe = r(ids::EDITOR_HELP);
+    assert!(redo.right() < linear.left(), "{redo:?} {linear:?}");
+    assert!(linear.right() <= radial.left(), "{linear:?} {radial:?}");
+    assert!(radial.right() < hilfe.left(), "{radial:?} {hilfe:?}");
+    assert!((linear.center().y - redo.center().y).abs() < 1.0);
+}
+
+/// Ziehen von `p` um (100, 60) mit gedruecktem Zeiger.
+fn ziehen(t: &mut T, p: Pos2) {
+    t.zeiger(p);
+    t.knopf(p, true);
+    for k in 1..=5 {
+        t.zeiger(p + vec2(20.0 * k as f32, 12.0 * k as f32));
+    }
+    t.knopf(p + vec2(100.0, 60.0), false);
+    t.ruhe();
+}
+
+#[test]
+fn schwenken_im_crop_modus_aus() {
+    let (mut t, _d) = bearbeitbar("chrome-crop-schwenk");
+    t.app().view_ui_mut().view.zoom = 2.0;
+    t.step();
+    t.step();
+    let mitte = t.h.state().image_rect().unwrap().center();
+    t.app().dispatch(cmd::GEOMETRY_CROP_TOGGLE).unwrap();
+    t.step();
+    assert!(t.h.state().view_ui().crop_mode);
+    let vorher = t.h.state().view_ui().view;
+    ziehen(&mut t, mitte - vec2(50.0, 30.0));
+    assert_eq!(
+        t.h.state().view_ui().view,
+        vorher,
+        "Ziehen schwenkt im Crop-Modus nicht"
+    );
+    // Zoom bleibt moeglich.
+    t.rad(mitte, 120.0);
+    t.step();
+    assert!(t.h.state().view_ui().view.zoom > 2.0, "Mausrad zoomt");
+    // Ohne Crop-Modus schwenkt dasselbe Ziehen.
+    t.app().dispatch(cmd::GEOMETRY_CROP_TOGGLE).unwrap();
+    t.ruhe();
+    let vorher = t.h.state().view_ui().view;
+    ziehen(&mut t, mitte - vec2(50.0, 30.0));
+    assert_ne!(t.h.state().view_ui().view.pan, vorher.pan, "schwenkt");
+}
+
+/// Anzahl der Masken einer Art im Zustand.
+fn masken(t: &T, kind: MaskKind) -> usize {
+    count_by_kind(&t.h.state().state().masks, kind)
+}
+
+#[test]
+fn verlauf_viermal_fuenfter_deaktiviert() {
+    let (mut t, _d) = bearbeitbar("chrome-masken-voll");
+    for (kind, knopf, andere) in [
+        (
+            MaskKind::Linear,
+            ids::EDITOR_LINEAR_MASK_TOGGLE,
+            ids::EDITOR_RADIAL_MASK_TOGGLE,
+        ),
+        (
+            MaskKind::Radial,
+            ids::EDITOR_RADIAL_MASK_TOGGLE,
+            ids::EDITOR_LINEAR_MASK_TOGGLE,
+        ),
+    ] {
+        assert!(!text(&by_test_id(&t.h, knopf)).is_empty());
+        for n in 1..=kind.max_count() {
+            assert!(!t.deaktiviert(knopf), "{kind:?} vor Nummer {n}");
+            t.klick_id(knopf);
+            t.step();
+            assert_eq!(masken(&t, kind), n, "{kind:?}");
+        }
+        t.step();
+        assert!(t.deaktiviert(knopf), "{kind:?}: der fuenfte ist aus");
+        // Menue und Befehl ebenso aus, nichts passiert.
+        let befehl = match kind {
+            MaskKind::Linear => cmd::MASK_ADD_LINEAR,
+            MaskKind::Radial => cmd::MASK_ADD_RADIAL,
+        };
+        assert_eq!(t.app().dispatch(befehl), None);
+        assert_eq!(masken(&t, kind), kind.max_count());
+        t.menue(Menu::Edit);
+        let titel = match kind {
+            MaskKind::Linear => strings::CMD_ADD_LINEAR_MASK,
+            MaskKind::Radial => strings::CMD_ADD_RADIAL_MASK,
+        };
+        assert!(menueeintrag(&t.h, titel).accesskit_node().is_disabled());
+        t.schritt(|i| {
+            i.events.push(Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            })
+        });
+        t.step();
+        if kind == MaskKind::Linear {
+            assert!(!t.deaktiviert(andere), "die andere Art bleibt frei");
+        }
+    }
+    // Rueckgaengig gibt den Platz wieder frei.
+    t.ruhe();
+    t.app().undo();
+    t.step();
+    t.step();
+    assert!(!t.deaktiviert(ids::EDITOR_RADIAL_MASK_TOGGLE));
+}
+
+#[test]
+fn he_alles_deaktiviert() {
+    let mut checked = 0;
+    if let Some(path) = lumen_raw::testutil::fixture("Nikon_Z6III_HE.NEF") {
+        let mut t = app();
+        t.app().open(path);
+        t.warte("HE", |a| a.stage() == Stage::He);
+        t.step();
+        for id in [
+            ids::EDITOR_CROP_TOGGLE,
+            ids::EDITOR_LINEAR_MASK_TOGGLE,
+            ids::EDITOR_RADIAL_MASK_TOGGLE,
+        ] {
+            assert!(t.deaktiviert(id), "{id} bei HE");
+        }
+        for c in [
+            cmd::GEOMETRY_CROP_TOGGLE,
+            cmd::GEOMETRY_AUTO_STRAIGHTEN,
+            cmd::GEOMETRY_RESET,
+            cmd::MASK_ADD_LINEAR,
+            cmd::MASK_ADD_RADIAL,
+            cmd::MASK_REMOVE_SELECTED,
+        ] {
+            assert_eq!(t.app().dispatch(c), None, "{c} bei HE");
+        }
+        assert!(!t.h.state().view_ui().crop_mode);
+        assert!(t.h.state().state().masks.is_empty());
+        t.menue(Menu::Edit);
+        for titel in [
+            strings::CMD_CROP_TOGGLE,
+            strings::CMD_GEOMETRY_RESET,
+            strings::CMD_ADD_LINEAR_MASK,
+            strings::CMD_ADD_RADIAL_MASK,
+        ] {
+            assert!(
+                menueeintrag(&t.h, titel).accesskit_node().is_disabled(),
+                "{titel} bei HE"
+            );
+        }
+        checked += 1;
+    }
+    if lumen_raw::testutil::require_fixtures() {
+        assert_eq!(checked, 1, "LUMEN_REQUIRE_FIXTURES: geprueft");
+    }
+    eprintln!("he_alles_deaktiviert: HE geprueft {checked}");
+}
+
+/// Text der Ansage-Region (Live `Polite`).
+fn ansage(t: &T) -> String {
+    let n = by_test_id(&t.h, ids::EDITOR_ANNOUNCE);
+    assert_eq!(n.accesskit_node().live(), Live::Polite);
+    text(&n)
+}
+
+#[test]
+fn ansagen_crop_und_masken() {
+    let (mut t, _d) = bearbeitbar("chrome-ansagen");
+    t.klick_id(ids::EDITOR_CROP_TOGGLE);
+    t.step();
+    assert!(t.h.state().view_ui().crop_mode);
+    assert_eq!(ansage(&t), strings::ANNOUNCE_CROP_ON);
+    assert_eq!(
+        t.text_von(ids::EDITOR_CROP_TOGGLE),
+        strings::TOOLBAR_CROP_DONE
+    );
+    assert_eq!(
+        by_test_id(&t.h, ids::EDITOR_CROP_TOGGLE)
+            .accesskit_node()
+            .toggled(),
+        Some(Toggled::True),
+        "AccessKit toggled"
+    );
+    t.klick_id(ids::EDITOR_CROP_TOGGLE);
+    t.step();
+    assert!(!t.h.state().view_ui().crop_mode);
+    assert_eq!(ansage(&t), strings::ANNOUNCE_CROP_OFF);
+    assert_eq!(t.text_von(ids::EDITOR_CROP_TOGGLE), strings::TOOLBAR_CROP);
+    assert_eq!(
+        by_test_id(&t.h, ids::EDITOR_CROP_TOGGLE)
+            .accesskit_node()
+            .toggled(),
+        Some(Toggled::False)
+    );
+
+    t.klick_id(ids::EDITOR_LINEAR_MASK_TOGGLE);
+    t.step();
+    assert_eq!(ansage(&t), "Verlauf 1 hinzugefügt");
+    t.klick_id(ids::EDITOR_LINEAR_MASK_TOGGLE);
+    t.step();
+    assert_eq!(ansage(&t), "Verlauf 2 hinzugefügt");
+    t.klick_id(ids::EDITOR_RADIAL_MASK_TOGGLE);
+    t.step();
+    assert_eq!(ansage(&t), "Radial 1 hinzugefügt");
+    // Die neue Maske ist gewaehlt: Entfernen sagt ihren Namen an.
+    t.app().dispatch(cmd::MASK_REMOVE_SELECTED).unwrap();
+    t.step();
+    assert_eq!(ansage(&t), "Radial 1 entfernt");
+    assert_eq!(masken(&t, MaskKind::Radial), 0);
+    assert_eq!(masken(&t, MaskKind::Linear), 2);
+    // Ohne Auswahl: nichts entfernt, keine neue Ansage.
+    assert!(t.h.state().state().selected_mask().is_none());
+    t.app().dispatch(cmd::MASK_REMOVE_SELECTED).unwrap();
+    t.step();
+    assert_eq!(masken(&t, MaskKind::Linear), 2);
+    assert_eq!(ansage(&t), "Radial 1 entfernt");
+    // Gewaehlt Verlauf 1 (erste Maske): Nummer je Art vor dem Entfernen.
+    let erste = t.h.state().state().masks[0].id.clone();
+    t.app().select_mask(Some(&erste));
+    t.app().dispatch(cmd::MASK_REMOVE_SELECTED).unwrap();
+    t.step();
+    assert_eq!(ansage(&t), "Verlauf 1 entfernt");
 }
 
 /// Begleitdatei mit Schaerfe 0.5 neben `foto`: das Bild oeffnet mit dem
