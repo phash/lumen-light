@@ -158,6 +158,18 @@ pub fn analyze_straighten_angle(rgba: &[u8]) -> Option<StraightenResult> {
     })
 }
 
+/// Anwendungsregel des Knopfs (`Editor.tsx` `onAutoStraighten`): `None` =
+/// nichts tun (kein Ergebnis oder `confidence < MIN_APPLY_CONFIDENCE`), sonst
+/// neuer Winkel = `current + angle_rad`. Geklemmt wird erst in
+/// `set_straighten_angle`.
+pub fn next_straighten_angle(current: f64, r: Option<&StraightenResult>) -> Option<f64> {
+    let r = r?;
+    if r.confidence < MIN_APPLY_CONFIDENCE {
+        return None;
+    }
+    Some(current + r.angle_rad)
+}
+
 /// Bin mit dem hoechsten mit [0.5, 1, 0.5] geglaetteten Wert. Strikt `>` ab -1
 /// wie in TS: bei Gleichstand gewinnt der niedrigste Index (nicht `max_by`,
 /// das liefert das letzte Maximum).

@@ -7,7 +7,7 @@ use lumen_core::mask::{
     CountingIds, LOCAL_ADJUSTMENT_LIMITS, LinearMask, LocalAdjKey, LocalAdjustments,
     MAX_LINEAR_MASKS, MAX_RADIAL_MASKS, MAX_TOTAL_MASKS, MaskId, MaskIdSource, MaskInstance,
     MaskKind, MaskShape, PointUv, RadialMask, clamp_feather, clamp_local_adjustment, clamp_radius,
-    clamp_uv, compute_linear_mask_factor, compute_radial_mask_factor,
+    clamp_uv, compute_linear_mask_factor, compute_radial_mask_factor, count_by_kind,
 };
 use lumen_core::mask_serializer::{
     PresetMask, mask_instance_to_wire, masks_to_wire, validate_masks, wire_to_mask_instance,
@@ -509,4 +509,45 @@ fn fehlertexte_deutsch() {
     );
     assert_eq!(MaskKind::Linear.to_string(), "linear");
     assert_eq!(MaskKind::Radial.wire_name(), "radial");
+}
+
+// --- N4: Tabellen je Art -------------------------------------------------
+
+fn instanz(id: &str, shape: MaskShape) -> MaskInstance {
+    MaskInstance {
+        id: MaskId(id.to_owned()),
+        shape,
+        local_adj: LocalAdjustments::default(),
+    }
+}
+
+#[test]
+fn max_count_je_art() {
+    assert_eq!(MaskKind::Linear.max_count(), MAX_LINEAR_MASKS);
+    assert_eq!(MaskKind::Radial.max_count(), MAX_RADIAL_MASKS);
+    assert_eq!(MaskKind::Linear.max_count(), 4);
+    assert_eq!(MaskKind::Radial.max_count(), 4);
+}
+
+#[test]
+fn zaehlen_je_art() {
+    let l = MaskShape::Linear(LinearMask::default());
+    let r = MaskShape::Radial(RadialMask::default());
+    assert_eq!(count_by_kind(&[], MaskKind::Linear), 0);
+    let liste = vec![
+        instanz("m0", r),
+        instanz("m1", l),
+        instanz("m2", r),
+        instanz("m3", r),
+    ];
+    assert_eq!(count_by_kind(&liste, MaskKind::Linear), 1);
+    assert_eq!(count_by_kind(&liste, MaskKind::Radial), 3);
+}
+
+#[test]
+fn alle_arten_vollstaendig() {
+    assert_eq!(MaskKind::ALL.len(), 2);
+    assert_eq!(MaskKind::ALL, [MaskKind::Linear, MaskKind::Radial]);
+    let summe: usize = MaskKind::ALL.iter().map(|k| k.max_count()).sum();
+    assert_eq!(summe, MAX_TOTAL_MASKS);
 }

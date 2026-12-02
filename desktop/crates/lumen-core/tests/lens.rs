@@ -10,7 +10,7 @@ use lumen_core::lens::{
     vignette_multiplier,
 };
 use lumen_core::lens_profile::{
-    LensProfile, LookupReason, find_lens_profile, profile_to_correction, profiles,
+    LensProfile, LookupReason, auto_lens, find_lens_profile, profile_to_correction, profiles,
 };
 use serde_json::{Value, json};
 
@@ -265,4 +265,51 @@ fn wireformat_wie_ts() {
         &v,
         &json!({"id": "a", "make": "B", "modelMatch": "C", "focalMax": 35, "k1": -0.2, "vignette": 0.3})
     ));
+}
+
+// --- N4: Profil-Automatik beim Oeffnen (Editor.tsx:806-816) --------------
+
+#[test]
+fn auto_lens_treffer() {
+    let (korr, id) = auto_lens(Some("Nikon"), Some("NIKON D7100"), Some(18.0)).expect("Treffer");
+    assert_eq!(id, "nikon-d7100-dx-wide");
+    assert_close(korr.distortion, -0.7, F64_EPS, "distortion");
+    assert_close(korr.vignette, 0.3, F64_EPS, "vignette");
+    assert_eq!((korr.tca_r, korr.tca_b), (0.0, 0.0));
+}
+
+#[test]
+fn auto_lens_ohne_make() {
+    assert_eq!(auto_lens(None, Some("NIKON D7100"), Some(18.0)), None);
+}
+
+#[test]
+fn auto_lens_leerer_make() {
+    assert_eq!(auto_lens(Some(""), Some("NIKON D7100"), Some(18.0)), None);
+    assert_eq!(auto_lens(Some("Nikon"), Some(""), Some(18.0)), None);
+}
+
+#[test]
+fn auto_lens_brennweite_fehlt() {
+    let (_, id) = auto_lens(Some("NIKON"), Some("D7100"), None).expect("Treffer");
+    assert_eq!(id, "nikon-d7100-dx-wide", "erstes D7100-Profil gewinnt");
+}
+
+#[test]
+fn auto_lens_grenzen_inklusiv() {
+    let (_, id) = auto_lens(Some("Nikon"), Some("NIKON D7100"), Some(35.0)).expect("Treffer");
+    assert_eq!(
+        id, "nikon-d7100-dx-wide",
+        "35 mm liegt noch im ersten Bereich"
+    );
+    let (_, id) = auto_lens(Some("Nikon"), Some("NIKON D7100"), Some(36.0)).expect("Treffer");
+    assert_eq!(id, "nikon-d7100-dx-mid");
+}
+
+#[test]
+fn auto_lens_kein_z_modell() {
+    assert_eq!(
+        auto_lens(Some("Nikon"), Some("NIKON Z 6_3"), Some(50.0)),
+        None
+    );
 }

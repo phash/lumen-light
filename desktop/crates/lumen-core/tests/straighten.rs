@@ -5,7 +5,7 @@ mod common;
 use common::{Case, Fixture, assert_close, cases, num};
 use lumen_core::auto_straighten::{
     ANALYSIS_SIZE, BIN_COUNT, BIN_DEG, MAX_TILT_DEG, MIN_APPLY_CONFIDENCE, StraightenResult,
-    analyze_straighten_angle, peak_bin,
+    analyze_straighten_angle, next_straighten_angle, peak_bin,
 };
 use serde_json::Value;
 
@@ -206,4 +206,40 @@ fn ergebnis_serde_wie_ts() {
     );
     let back: StraightenResult = serde_json::from_value(v).unwrap();
     assert_eq!(back, r);
+}
+
+// --- N4: Anwendungsregel (Editor.tsx onAutoStraighten) -------------------
+
+fn ergebnis(angle_rad: f64, confidence: f64) -> StraightenResult {
+    StraightenResult {
+        angle_rad,
+        confidence,
+        edge_pixels: 500,
+    }
+}
+
+#[test]
+fn naechster_winkel_additiv() {
+    let w = next_straighten_angle(0.02, Some(&ergebnis(0.03, 0.8))).expect("angewandt");
+    assert_close(w, 0.05, 1e-15, "0.02 + 0.03");
+    // Ungeklemmt: das Klemmen macht set_straighten_angle.
+    let w = next_straighten_angle(0.17, Some(&ergebnis(0.1, 0.8))).expect("angewandt");
+    assert_close(w, 0.27, 1e-15, "ohne Klemmen");
+}
+
+#[test]
+fn naechster_winkel_schwelle() {
+    assert_eq!(
+        next_straighten_angle(0.0, Some(&ergebnis(0.03, 0.149))),
+        None
+    );
+    assert_eq!(
+        next_straighten_angle(0.0, Some(&ergebnis(0.03, MIN_APPLY_CONFIDENCE))),
+        Some(0.03)
+    );
+}
+
+#[test]
+fn naechster_winkel_ohne_ergebnis() {
+    assert_eq!(next_straighten_angle(0.1, None), None);
 }

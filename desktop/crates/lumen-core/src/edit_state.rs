@@ -17,6 +17,13 @@ use crate::mask_serializer::{PresetMask, validate_masks};
 use crate::transform::{CropRect, DEFAULT_MIN_CROP_SIZE, clamp_crop_rect};
 use crate::validate::{Validate, ValidationError, check_range};
 
+/// Maske im Bearbeitungsstand eines Bildes. In N4 nur ein eigener Name fuer
+/// `PresetMask` (Entscheidung 32 der N4-Spec): Wire, Schema und Vektoren
+/// bleiben gleich. Der KI-Masken-Meilenstein ersetzt den Alias durch ein
+/// eigenes Enum (Obermenge mit `{"type":"raster",…}`); Presets und Profil-YAML
+/// bleiben bei `PresetMask`, die Signaturen des Edit-State-Pfads bleiben.
+pub type EditMask = PresetMask;
+
 /// `MAX_STRAIGHTEN_RADIANS` aus `store.ts`: Editor klemmt auf +-10 Grad.
 pub const MAX_STRAIGHTEN_RADIANS: f64 = 10.0 * std::f64::consts::PI / 180.0;
 /// Pydantic `ImageEditState.straighten_angle`: ge=-3.15, le=3.15.
@@ -36,7 +43,7 @@ pub const MAX_LENS_PROFILE_ID_CHARS: usize = 80;
 pub struct ImageEditState {
     pub adjustments: Adjustments,
     #[serde(default)]
-    pub masks: Vec<PresetMask>,
+    pub masks: Vec<EditMask>,
     #[serde(default)]
     pub crop: Option<CropRect>,
     #[serde(default, alias = "straighten_angle")]
