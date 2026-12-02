@@ -73,6 +73,18 @@ for line in sys.stdin:
 ' <"$JSON"
 )
 [ "${#TEST_EXES[@]}" -gt 0 ] || { echo "keine Testbinaries gefunden" >&2; exit 1; }
+# Pflicht-Testbinaries (N4: Varianten, Maskenstufe, Masken-Koeffizienten,
+# Masken-Wirkungstextur, Goldens, Selbsttest-Prozess): fehlt eines, wuerde
+# Windows es still nicht pruefen.
+PFLICHT_TESTS=(lumen-gpu_variants lumen-gpu_masks_stage lumen-gpu_mask_coeffs lumen-gpu_mask_effect
+    lumen-gpu_goldens lumen_selftest_run)
+for t in "${PFLICHT_TESTS[@]}"; do
+    da=0
+    for line in "${TEST_EXES[@]}"; do
+        if [ "${line%%$'\t'*}" = "$t" ]; then da=1; fi
+    done
+    [ "$da" = 1 ] || { echo "Testbinary $t fehlt" >&2; exit 1; }
+done
 
 echo "== share/ zusammenstellen"
 # Nur generierte Inhalte loeschen, .gitignore bleibt.
@@ -105,6 +117,10 @@ cp -r "$FIX/goldens" "$SHARE/repo/tests-fixtures/"
 find "$FIX/goldens" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort \
     >"$SHARE/repo/tests-fixtures/goldens.expected"
 [ -s "$SHARE/repo/tests-fixtures/goldens.expected" ] || { echo "keine Golden-Ordner" >&2; exit 1; }
+# Jede Golden-PNG einzeln (Pfad relativ zu goldens/, Windows-Trenner fuer install.bat).
+(cd "$FIX/goldens" && find . -mindepth 2 -maxdepth 2 -name '*.png' -printf '%P\n' | sort | tr / '\\') \
+    >"$SHARE/repo/tests-fixtures/goldens-png.expected"
+[ -s "$SHARE/repo/tests-fixtures/goldens-png.expected" ] || { echo "keine Golden-PNGs" >&2; exit 1; }
 cp "$FIX/test-samples/gradient.jpg" "$SHARE/repo/tests-fixtures/test-samples/"
 # Ganzer Korpus laut Manifest (inkl. Nikon_Z6III_lossless/HE/HEstar): die
 # Korpus-Tests pruefen exakte Anzahlen. Fehlt eine Datei, bricht der Build ab,

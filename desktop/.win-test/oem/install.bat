@@ -83,6 +83,27 @@ if not exist %GOLDEN_LIST% (
         set FAILED=1
     )
 )
+rem N4: jede Golden-PNG einzeln (goldens-png.expected aus build-windows.sh).
+set PNG_LIST=%WORK%\repo\tests-fixtures\goldens-png.expected
+if not exist %PNG_LIST% (
+    echo FEHLER: goldens-png.expected fehlt, build-windows.sh unvollstaendig? >> %LOG%
+    set FAILED=1
+) else (
+    set PCOUNT=0
+    for /f "usebackq delims=" %%P in ("%PNG_LIST%") do (
+        if exist "%GOLDEN_DIR%\%%P" (
+            set /a PCOUNT+=1
+        ) else (
+            echo FEHLER: Golden-PNG %%P fehlt >> %LOG%
+            set FAILED=1
+        )
+    )
+    echo Golden-PNGs vorhanden: !PCOUNT! >> %LOG%
+    if !PCOUNT! EQU 0 (
+        echo FEHLER: keine Golden-PNGs >> %LOG%
+        set FAILED=1
+    )
+)
 
 set COUNT=0
 for %%F in (%WORK%\bin\test_*.exe) do (
