@@ -399,6 +399,21 @@ fn develop_ohne_masken_schleifen() {
     );
 }
 
+#[test]
+fn develop_liest_masken_puffer_nicht() {
+    // E3 (a): ob die Wirkungs-Textur gebunden ist, sagt der Schalter
+    // `u.mask_effect_on` (frueher `_pad1b`); Develop liest Bindung 6 nicht.
+    let code = ohne_kommentare(BODY);
+    assert!(
+        !code.contains("masks."),
+        "Develop liest noch den Masken-Puffer"
+    );
+    assert!(
+        code.contains("u.mask_effect_on"),
+        "Develop prueft den Schalter nicht"
+    );
+}
+
 /// Zeilen `@group(0) @binding(n) ...` eines Moduls.
 fn bindungs_zeile(src: &str, n: u32) -> Option<String> {
     let prefix = format!("@group(0) @binding({n})");

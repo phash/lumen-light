@@ -157,7 +157,11 @@ pub struct Uniforms {
     pub target_size: [f32; 2],
     /// 1 = Bypass (`DevelopParams::bypass`): Ausgabe = Quelle.
     pub bypass: u32,
-    pub _pad1b: u32,
+    /// 1 = die Masken-Wirkungs-Textur an Bindung 8 ist ein Cache-Eintrag
+    /// (nicht der 1x1-Platzhalter), Develop liest sie (E3 a, frueher
+    /// `_pad1b`). `new` setzt 0; `Developer::encode` setzt das Feld per
+    /// `mit_masken_wirkung` nach dem Cache-Abgleich.
+    pub mask_effect_on: u32,
     /// HSL-Regler je Achse, Kanal i in `[i / 4][i % 4]` (`HslChannel::ALL`).
     pub hsl_hue: [[f32; 4]; 2],
     pub hsl_sat: [[f32; 4]; 2],
@@ -201,10 +205,20 @@ impl Uniforms {
             tone_curve_active: u32::from(a.tone_curve.is_some()),
             target_size: [target_size[0] as f32, target_size[1] as f32],
             bypass: u32::from(p.bypass),
-            _pad1b: 0,
+            mask_effect_on: 0,
             hsl_hue,
             hsl_sat,
             hsl_lum,
+        }
+    }
+
+    /// Schalter `mask_effect_on`: `true`, wenn an Bindung 8 ein Eintrag der
+    /// Masken-Wirkung gebunden ist (E3 a).
+    #[must_use]
+    pub fn mit_masken_wirkung(self, an: bool) -> Uniforms {
+        Uniforms {
+            mask_effect_on: u32::from(an),
+            ..self
         }
     }
 }
@@ -334,7 +348,7 @@ mod tests {
             ("tone_curve_active", offset_of!(Uniforms, tone_curve_active)),
             ("target_size", offset_of!(Uniforms, target_size)),
             ("bypass", offset_of!(Uniforms, bypass)),
-            ("_pad1b", offset_of!(Uniforms, _pad1b)),
+            ("mask_effect_on", offset_of!(Uniforms, mask_effect_on)),
             ("hsl_hue", offset_of!(Uniforms, hsl_hue)),
             ("hsl_sat", offset_of!(Uniforms, hsl_sat)),
             ("hsl_lum", offset_of!(Uniforms, hsl_lum)),
@@ -413,6 +427,25 @@ mod tests {
         assert_eq!(wgsl, geo_offsets());
         assert_eq!(*span as usize, size_of::<Geo>());
         assert_eq!(size_of::<Geo>(), 80);
+    }
+
+    #[test]
+    fn masken_schalter_nur_mit_wirkung() {
+        // E3 (a): `new` setzt den Schalter nie (er haengt am gebundenen
+        // Cache-Eintrag, nicht an den Parametern); `mit_masken_wirkung`
+        // setzt ihn auf genau 0 oder 1.
+        let p = crate::frame_sets::frame_edit(DevelopParams::from_adjustments(
+            &Adjustments::new_image(),
+        ));
+        let u = Uniforms::new(&p, [64, 48]);
+        assert_eq!(u.mask_effect_on, 0);
+        assert_eq!(u.mit_masken_wirkung(true).mask_effect_on, 1);
+        assert_eq!(u.mit_masken_wirkung(false).mask_effect_on, 0);
+        let ohne_feld = |x: Uniforms| Uniforms {
+            mask_effect_on: 0,
+            ..x
+        };
+        assert_eq!(ohne_feld(u.mit_masken_wirkung(true)), u);
     }
 
     fn mit_linse(lens: LensCorrection) -> DevelopParams {

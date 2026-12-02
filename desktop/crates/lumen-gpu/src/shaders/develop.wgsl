@@ -35,7 +35,9 @@ struct Params {
   target_size: vec2<f32>,
   // 1 = Original anzeigen: Ausgabe = Quelle (shaders.ts:283).
   bypass: u32,
-  _pad1b: u32,
+  // 1 = an Bindung 8 haengt ein Eintrag der Masken-Wirkung, nicht der
+  // 1x1-Platzhalter (E3 a, frueher _pad1b; setzt Developer::encode).
+  mask_effect_on: u32,
   // 8 Kanaele je Achse (Reihenfolge HslChannel::ALL), Kanal i = [i / 4][i % 4].
   hsl_hue: array<vec4<f32>, 2>,
   hsl_sat: array<vec4<f32>, 2>,
@@ -271,11 +273,12 @@ fn fs_main(vin: VsOut) -> @location(0) vec4<f32> {
   // Lokale Masken: eff = global + Summe(m * local). Die Summe rechnet der
   // Masken-Pass (mask_effect.wgsl) in die Textur an Bindung 8; hier ein
   // textureLoad je Pixel an derselben Pixelposition. Variante MASK_STAGE.
-  // Uniformer Zweig ueber die Maskenzahl: ohne gepackte Maske ist nur der
+  // Uniformer Zweig ueber den Schalter u.mask_effect_on (E3 a, statt der
+  // Maskenzahl aus Bindung 6): ohne gepackte Maske ist nur der
   // 1x1-Platzhalter gebunden (Uber-Variante vor dem Hintergrundbau), ein
   // Load ausserhalb waere je nach Treiber nicht 0.
   var eff = vec4<f32>(u.exposure, u.contrast, u.saturation, u.temperature);
-  if (MASK_STAGE && masks.counts.x + masks.counts.y + masks.counts.z != 0u) {
+  if (MASK_STAGE && u.mask_effect_on != 0u) {
     eff += textureLoad(mask_effect, vec2<i32>(vin.pos.xy), 0);
   }
   let eff_exposure = eff.x;

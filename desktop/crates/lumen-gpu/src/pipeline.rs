@@ -175,8 +175,8 @@ fn develop_eintraege() -> [wgpu::BindGroupLayoutEntry; 9] {
             wgpu::ShaderStages::VERTEX | fragment,
             std::mem::size_of::<Geo>(),
         ),
-        // Masken: Develop liest nur `counts` (Platzhalter-Schutz), der
-        // Masken-Pass die Plaetze.
+        // Masken: nur der Masken-Pass liest sie; Develop prueft seit E3 (a)
+        // den Schalter `mask_effect_on` in Bindung 0 statt `counts`.
         uniform(6, fragment, std::mem::size_of::<Masks>()),
         // Raster-Naht (N4): Platzhalter, nicht gelesen.
         textur(7, filterbar, wgpu::TextureViewDimension::D2Array),
@@ -1304,12 +1304,17 @@ impl Developer {
         size: [u32; 2],
         timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) -> Vec<&'static str> {
-        let uniforms = Uniforms::new(p, size);
-        gpu.queue
-            .write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&uniforms));
         let geo = Geo::new(p, src.width, src.height);
         let masks = pack_masks(&p.masks);
         self.upload_geo_masks(gpu, &geo, &masks);
+        // Bypass liest keine Masken: kein Pass, Cache bleibt.
+        let key = (!p.bypass)
+            .then(|| MaskEffectKey::new(&geo, &masks, size))
+            .flatten();
+        // Schalter fuer Develop (E3 a): Bindung 8 ist ein Cache-Eintrag.
+        let uniforms = Uniforms::new(p, size).mit_masken_wirkung(key.is_some());
+        gpu.queue
+            .write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&uniforms));
         let pipeline = match readback {
             Some(r) => {
                 self.last_variant
@@ -1324,10 +1329,6 @@ impl Developer {
             bytemuck::bytes_of(&HslLut::new(&uniforms)),
         );
         self.upload_curve_lut(gpu, &p.adjustments);
-        // Bypass liest keine Masken: kein Pass, Cache bleibt.
-        let key = (!p.bypass)
-            .then(|| MaskEffectKey::new(&geo, &masks, size))
-            .flatten();
         let (wirkung, masken_ziel) = self.masken_wirkung(gpu, key);
         let (ts_maske, ts_develop) = zeitstempel_teilen(timestamp_writes, masken_ziel.is_some());
         let mut labels = Vec::with_capacity(2);

@@ -85,7 +85,7 @@ fn layout_160() {
     assert_eq!(size_of::<Uniforms>(), 160);
     assert_eq!(offset_of!(Uniforms, tone_curve_active), 44);
     assert_eq!(offset_of!(Uniforms, bypass), 56);
-    assert_eq!(offset_of!(Uniforms, _pad1b), 60);
+    assert_eq!(offset_of!(Uniforms, mask_effect_on), 60);
     assert_eq!(offset_of!(Uniforms, hsl_hue), 64);
 }
 
