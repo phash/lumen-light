@@ -313,26 +313,27 @@ fn fs_main(vin: VsOut) -> @location(0) vec4<f32> {
   }
 
   // Lokale Masken: eff = global + Summe(m * local), linear vor radial, in
-  // Listenreihenfolge, ohne Klemmen. Konstante Schleifengrenze mit
-  // uniformem Abbruch wie im GLSL. Variante MASK_STAGE.
+  // Listenreihenfolge, ohne Klemmen. Konstante Schleifengrenze; jeder
+  // Durchlauf prueft die Anzahl als uniformen Zweig statt `break` (Leiter
+  // Stufe 2): feste Durchlaufzahl, der Treiber rollt die Schleife aus und
+  // liest die Plaetze mit festem Offset. Gleiche Rechnung, gleiche Reihen-
+  // folge wie im GLSL. Variante MASK_STAGE.
   var eff = vec4<f32>(u.exposure, u.contrast, u.saturation, u.temperature);
   if (MASK_STAGE) {
     for (var i = 0u; i < MAX_LINEAR_MASKS; i++) {
-      if (i >= masks.counts.x) {
-        break;
+      if (i < masks.counts.x) {
+        let s = masks.slots[LINEAR_BASE + i];
+        let x = clamp(dot(v_uv, s.geom.xy) + s.geom.z, 0.0, 1.0);
+        eff += (x * x * (3.0 - 2.0 * x)) * s.local;
       }
-      let s = masks.slots[LINEAR_BASE + i];
-      let x = clamp(dot(v_uv, s.geom.xy) + s.geom.z, 0.0, 1.0);
-      eff += (x * x * (3.0 - 2.0 * x)) * s.local;
     }
     for (var i = 0u; i < MAX_RADIAL_MASKS; i++) {
-      if (i >= masks.counts.y) {
-        break;
+      if (i < masks.counts.y) {
+        let s = masks.slots[RADIAL_BASE + i];
+        let q = v_uv * s.geom.xy + s.geom.zw;
+        let x = clamp(dot(q, q) * s.ramp.x + s.ramp.y, 0.0, 1.0);
+        eff += (1.0 - x * x * (3.0 - 2.0 * x)) * s.local;
       }
-      let s = masks.slots[RADIAL_BASE + i];
-      let q = v_uv * s.geom.xy + s.geom.zw;
-      let x = clamp(dot(q, q) * s.ramp.x + s.ramp.y, 0.0, 1.0);
-      eff += (1.0 - x * x * (3.0 - 2.0 * x)) * s.local;
     }
   }
   let eff_exposure = eff.x;
