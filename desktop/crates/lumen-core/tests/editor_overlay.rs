@@ -464,6 +464,68 @@ fn erster_zug_ohne_weg_aendert_nichts() {
     }
 }
 
+fn assert_crop_close(a: CropRect, b: CropRect, eps: f64, what: &str) {
+    assert_close(a.x0, b.x0, eps, &format!("{what} x0"));
+    assert_close(a.y0, b.y0, eps, &format!("{what} y0"));
+    assert_close(a.x1, b.x1, eps, &format!("{what} x1"));
+    assert_close(a.y1, b.y1, eps, &format!("{what} y1"));
+}
+
+/// Review Focus 1: 10 Grad, Crop aussermittig am Bildrand, bereits 1:1 in
+/// Pixeln (Breite * Bildverhaeltnis = Hoehe). Ein Zug ohne Weg auf jedem
+/// Griff und auf der Flaeche laesst Crop und Rahmenecken stehen.
+#[test]
+fn erster_zug_ohne_weg_bei_1_zu_1_am_rand() {
+    let start_crop = crop(0.0, 0.4, 0.4, 1.0);
+    assert_close(
+        (start_crop.x1 - start_crop.x0) * ASPECT,
+        start_crop.y1 - start_crop.y0,
+        1e-15,
+        "Start ist 1:1",
+    );
+    let o = ctx(start_crop, ZEHN_GRAD, true);
+    assert!(crop_display_rect(&start_crop, ZEHN_GRAD, ASPECT).x0 < 0.0);
+    let ecken_vorher = crop_frame(&o);
+    for (h, p) in crop_handles(&o)
+        .iter()
+        .copied()
+        .chain([(HandleId::CropMove, screen((0.2, 0.7)))])
+    {
+        let start = drag_start(p, start_crop, None);
+        let r = crop_of(drag(&o, h, &start, p, AspectRatio::Square));
+        assert_crop_close(r, start_crop, 1e-12, &format!("Griff {h:?}"));
+        let ecken_nachher = crop_frame(&ctx(r, ZEHN_GRAD, true));
+        for (i, (a, b)) in ecken_nachher.iter().zip(ecken_vorher.iter()).enumerate() {
+            assert_pt(*a, *b, 1e-9, &format!("Griff {h:?} Ecke {i}"));
+        }
+    }
+}
+
+/// Bewusstes Web-Verhalten (transform.ts `updateCropOnDrag`): ein Crop, der
+/// nicht 1:1 ist, rastet unter 1:1 schon beim ersten Zug ohne Weg ein (sofern
+/// die Zielhoehe ins Bild passt; sonst klemmt `clampCropRect` sie zurueck).
+#[test]
+fn nicht_quadratischer_crop_rastet_bei_1_zu_1_ein() {
+    let start_crop = crop(0.0, 0.4, 0.375, 0.9);
+    let o = ctx(start_crop, ZEHN_GRAD, true);
+    let se = handle_pos(&crop_handles(&o), HandleId::Crop(CropHandle::Se));
+    let start = drag_start(se, start_crop, None);
+    let r = crop_of(drag(
+        &o,
+        HandleId::Crop(CropHandle::Se),
+        &start,
+        se,
+        AspectRatio::Square,
+    ));
+    assert_ne!(r, start_crop);
+    assert_close(
+        (r.x1 - r.x0) * ASPECT,
+        r.y1 - r.y0,
+        1e-12,
+        "eingerastet 1:1",
+    );
+}
+
 #[test]
 fn zentrum_zug_mit_greifversatz() {
     let o = ctx(CropRect::default(), 0.0, false);
