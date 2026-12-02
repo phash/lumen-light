@@ -140,6 +140,23 @@ ui_strings! {
     /// „Radial 1 entfernt“.
     ANNOUNCE_MASK_REMOVED_SUFFIX = " entfernt";
 
+    // ----- Crop-Overlay (`CropOverlay.tsx:28-35`, `:183-212`) -----
+    /// Name der Overlay-Gruppe (Web ohne `aria-label`).
+    CROP_OVERLAY_LABEL = "Zuschnitt";
+    CROP_MOVE_LABEL = "Zuschnitt verschieben (Pfeiltasten, Shift für größere Schritte)";
+    /// AccessKit-Rollenbeschreibung (Web `aria-roledescription`).
+    CROP_MOVE_ROLE = "Zuschnittfläche";
+    HANDLE_ROLE = "Ziehpunkt";
+    /// Griffe in `CropHandle::ALL`-Reihenfolge.
+    CROP_HANDLE_NW = "Zuschnitt-Ecke oben links verschieben (Pfeiltasten)";
+    CROP_HANDLE_N = "Zuschnitt-Kante oben verschieben (Pfeiltasten)";
+    CROP_HANDLE_NE = "Zuschnitt-Ecke oben rechts verschieben (Pfeiltasten)";
+    CROP_HANDLE_E = "Zuschnitt-Kante rechts verschieben (Pfeiltasten)";
+    CROP_HANDLE_SE = "Zuschnitt-Ecke unten rechts verschieben (Pfeiltasten)";
+    CROP_HANDLE_S = "Zuschnitt-Kante unten verschieben (Pfeiltasten)";
+    CROP_HANDLE_SW = "Zuschnitt-Ecke unten links verschieben (Pfeiltasten)";
+    CROP_HANDLE_W = "Zuschnitt-Kante links verschieben (Pfeiltasten)";
+
     // ----- Seitenleiste -----
     SECTION_LIGHT = "Licht";
     SECTION_COLOR = "Farbe";

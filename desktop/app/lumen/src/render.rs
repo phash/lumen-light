@@ -222,6 +222,9 @@ pub trait Renderer: 'static {
     /// eigene Drag-Textur.
     fn texture(&self, t: Target) -> Option<(TextureId, [u32; 2])>;
     fn preview_texture(&self) -> Option<(TextureId, [u32; 2])>;
+    /// Groesse des installierten Proxys (Quelle der Develop-Passes), `None`
+    /// ohne Proxy. Overlays rechnen damit das Seitenverhaeltnis der Quelle.
+    fn source_size(&self) -> Option<[u32; 2]>;
     /// Histogramm von `t`. Hoechstens einer unterwegs; eine Anfrage waehrend
     /// eines Laufs wird nach dessen Abholung einmal neu gestellt.
     fn request_histogram(&mut self, t: Target);
@@ -711,6 +714,12 @@ impl Renderer for WgpuRenderer {
         self.preview
             .as_ref()
             .map(|z| (self.ids[ID_PREVIEW], z.size))
+    }
+
+    fn source_size(&self) -> Option<[u32; 2]> {
+        self.proxy
+            .as_ref()
+            .map(|p| [p.source.width, p.source.height])
     }
 
     fn request_histogram(&mut self, t: Target) {

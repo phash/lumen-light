@@ -26,6 +26,7 @@ pub const CAPACITY: usize = 256;
 pub struct EventBus {
     queue: VecDeque<AppEvent>,
     last_interaction: Option<Millis>,
+    interacting: bool,
 }
 
 impl EventBus {
@@ -55,6 +56,16 @@ impl EventBus {
     /// Zeitstempel der letzten interaktiven Aenderung (bleibt nach `drain`).
     pub fn last_interaction(&self) -> Option<Millis> {
         self.last_interaction
+    }
+
+    /// Eine Overlay-Geste beginnt (`true`) bzw. endet (`false`).
+    pub fn set_interacting(&mut self, on: bool) {
+        self.interacting = on;
+    }
+
+    /// Laeuft gerade eine Overlay-Geste?
+    pub fn interacting(&self) -> bool {
+        self.interacting
     }
 }
 
@@ -88,6 +99,17 @@ mod tests {
         }
         assert_eq!(b.drain(), [AppEvent::Interaction(9)]);
         assert_eq!(b.last_interaction(), Some(9));
+    }
+
+    #[test]
+    fn interaktions_flag() {
+        let mut b = EventBus::new();
+        assert!(!b.interacting());
+        b.set_interacting(true);
+        assert!(b.interacting());
+        assert!(b.drain().is_empty(), "das Flag ist kein Ereignis");
+        b.set_interacting(false);
+        assert!(!b.interacting());
     }
 
     #[test]

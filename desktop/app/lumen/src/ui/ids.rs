@@ -140,17 +140,18 @@ test_ids! {
     RADIAL_MASK_SECTION = "radial-mask-section";
     EDITOR_RESET_MASK = "editor-reset-mask";
     EDITOR_RESET_RADIAL = "editor-reset-radial";
+
+    // Crop-Overlay (`CropOverlay.tsx`, N4 Task 15).
+    CROP_OVERLAY = "crop-overlay";
+    /// Verschiebeflaeche des Zuschnitts.
+    CROP_MOVE = "crop-move";
 }
 
-// N4-IDs der Spec „Barrierefreiheit und Test-IDs“, deren UI erst mit den
-// Tasks 15 (Crop-Overlay) und 16 (Masken-Overlays) kommt.
+// N4-IDs der Spec „Barrierefreiheit und Test-IDs“, deren UI erst mit
+// Task 16 (Masken-Overlays) kommt.
 // Sie stehen in `pending_ui()` statt in `all_static()`; die Task, die sie
 // zeichnet, verschiebt sie in `test_ids!`.
 
-/// Crop-Overlay (`CropOverlay.tsx`).
-pub const CROP_OVERLAY: &str = "crop-overlay";
-/// Verschiebeflaeche des Zuschnitts.
-pub const CROP_MOVE: &str = "crop-move";
 /// Masken-Overlays (`LinearMaskOverlay.tsx`, `RadialMaskOverlay.tsx`).
 pub const LINEAR_MASK_OVERLAY: &str = "linear-mask-overlay";
 pub const LINEAR_MASK_HANDLE_P1: &str = "linear-mask-handle-p1";
@@ -164,8 +165,6 @@ pub const RADIAL_MASK_HANDLE_RY: &str = "radial-mask-handle-ry";
 /// fertig ist.
 pub fn pending_ui() -> &'static [&'static str] {
     &[
-        CROP_OVERLAY,
-        CROP_MOVE,
         LINEAR_MASK_OVERLAY,
         LINEAR_MASK_HANDLE_P1,
         LINEAR_MASK_HANDLE_P2,

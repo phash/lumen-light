@@ -6,8 +6,8 @@
 
 use egui::accesskit::{Orientation, Role};
 use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, EventFilter, FontId, Id, Key, Rect, Sense, Stroke,
-    StrokeKind, TextureId, Ui, WidgetInfo, pos2, vec2,
+    Align2, Color32, CornerRadius, CursorIcon, EventFilter, FontId, Id, Key, Painter, Rect, Sense,
+    Stroke, StrokeKind, TextureId, Ui, WidgetInfo, pos2, vec2,
 };
 use lumen_core::editor::view::{split_from_x, split_key};
 use lumen_core::overlay_keys::NudgeKey;
@@ -45,16 +45,19 @@ fn key_name(k: Key) -> Option<&'static str> {
 }
 
 /// Zeichnet beide Haelften und den Balken. `clip` = Viewport, `img` =
-/// angezeigtes Bildrechteck, `tint` = Abdunkelung.
+/// angezeigtes Bildrechteck, `textures` = (Vorher, Nachher), `tint` =
+/// Abdunkelung; `ebene` zeichnet die Overlay-Ebene zwischen den Haelften
+/// und Beschriftungen/Balken.
 pub fn show(
     ui: &mut Ui,
     clip: Rect,
     img: Rect,
     split: &mut f64,
-    before: TextureId,
-    after: TextureId,
+    textures: (TextureId, TextureId),
     tint: Color32,
+    ebene: &mut dyn FnMut(&Painter),
 ) -> CompareOutput {
+    let (before, after) = textures;
     let mut out = CompareOutput::default();
     let sichtbar = img.intersect(clip);
     if !sichtbar.is_positive() {
@@ -145,6 +148,7 @@ pub fn show(
     if s < 1.0 {
         painter.image(after, rechts, uv(s, 1.0), tint);
     }
+    ebene(&painter);
     let schrift = FontId::proportional(12.0);
     let oben = sichtbar.min.y + 8.0;
     if *split > LABEL_HIDE {

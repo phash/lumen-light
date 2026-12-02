@@ -33,6 +33,13 @@ pub const CURVE_LINE: Color32 = Color32::from_rgb(0xfc, 0xd3, 0x4d);
 pub const CURVE_POINT_ACTIVE: Color32 = Color32::from_rgb(0xfd, 0xe6, 0x8a);
 pub const CURVE_POINT_EDGE: Color32 = Color32::from_rgb(0x45, 0x1a, 0x03);
 
+/// Crop-Overlay (Spec „Crop“ → „Overlay“, `CropOverlay.tsx`): Rahmen
+/// `#fde68a` 80 %, Drittel-Linien 30 %, Abdunklung Schwarz 50 %
+/// (vormultipliziert).
+pub const CROP_FRAME: Color32 = Color32::from_rgba_premultiplied(202, 184, 110, 204);
+pub const CROP_THIRDS: Color32 = Color32::from_rgba_premultiplied(76, 69, 42, 77);
+pub const CROP_DIM: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 128);
+
 /// Breite des Fokusrings in logischen Pixeln.
 pub const FOCUS_RING_WIDTH: f32 = 2.0;
 

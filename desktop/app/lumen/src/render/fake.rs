@@ -306,6 +306,10 @@ impl Renderer for FakeRenderer {
         self.preview.as_ref().map(|p| (self.id(3), p.size))
     }
 
+    fn source_size(&self) -> Option<[u32; 2]> {
+        self.proxy.as_ref().map(|p| p.size)
+    }
+
     fn request_histogram(&mut self, t: Target) {
         let mut z = self.handle.z();
         z.histogram_requests.push(t);

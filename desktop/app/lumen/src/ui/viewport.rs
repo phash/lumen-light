@@ -4,7 +4,10 @@
 //! Pipetten-Klick. Zoom und Schwenk aendern nur die Zeichen-Transformation,
 //! nie `dirty` (kein GPU-Render).
 
-use egui::{Color32, CursorIcon, Event, Id, PointerButton, Rect, Sense, TextureId, Ui, Vec2, pos2};
+use egui::{
+    Color32, CursorIcon, Event, Id, Painter, PointerButton, Rect, Sense, TextureId, Ui, Vec2, pos2,
+};
+use lumen_core::editor::overlay::{DragStart, HandleId};
 use lumen_core::editor::view::{self, View};
 use lumen_core::transform::AspectRatio;
 
@@ -26,6 +29,10 @@ pub struct ViewUi {
     /// Seitenverhaeltnis des Zuschnitts, Sitzungszustand (Builder-Ruling 12:
     /// einzige Quelle; bleibt beim Bildwechsel).
     pub aspect: AspectRatio,
+    /// Laufender Overlay-Zug: Griff und Zustand bei Zug-Beginn (jeder Zug
+    /// rechnet absolut ab hier). Gesetzt bei Zug-Beginn, geloescht beim
+    /// Loslassen und beim Bildwechsel.
+    pub overlay_drag: Option<(HandleId, DragStart)>,
 }
 
 impl Default for ViewUi {
@@ -37,6 +44,7 @@ impl Default for ViewUi {
             wb_picker: false,
             crop_mode: false,
             aspect: AspectRatio::Free,
+            overlay_drag: None,
         }
     }
 }
@@ -50,6 +58,7 @@ impl ViewUi {
         self.wb_picker = false;
         self.compare = false;
         self.crop_mode = false;
+        self.overlay_drag = None;
     }
 }
 
@@ -139,12 +148,15 @@ pub fn register(ui: &mut Ui, rect: Rect) -> egui::Response {
 }
 
 /// Zeichnet den Viewport in den ganzen verfuegbaren Platz; `resp` ist die
-/// Anmeldung aus `register` (Klick, Ziehen, Fokus).
+/// Anmeldung aus `register` (Klick, Ziehen, Fokus). `overlay` zeichnet die
+/// Overlay-Ebene nach dem Bild und vor dem Vergleichsbalken (Spec „App“,
+/// `ui/viewport.rs`) mit dem Bildrechteck dieses Frames.
 pub fn show(
     ui: &mut Ui,
     vu: &mut ViewUi,
     input: &ViewportInput,
     resp: &egui::Response,
+    overlay: &mut dyn FnMut(&Painter, view::Rect),
 ) -> ViewportOutput {
     let rect = ui.available_rect_before_wrap();
     ui.allocate_rect(rect, Sense::hover());
@@ -243,17 +255,34 @@ pub fn show(
     let (after, _) = input.after;
     match input.before {
         Some(before) if vu.compare => {
-            let c = compare::show(ui, rect, img, &mut vu.split_x, before, after, tint);
+            let mut ebene = |p: &Painter| overlay(p, img_core);
+            let c = compare::show(
+                ui,
+                rect,
+                img,
+                &mut vu.split_x,
+                (before, after),
+                tint,
+                &mut ebene,
+            );
             out.bar_focused = c.bar_focused;
         }
         _ => {
-            ui.painter_at(rect).image(
+            let painter = ui.painter_at(rect);
+            painter.image(
                 after,
                 img,
                 Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
                 tint,
             );
+            overlay(&painter, img_core);
         }
     }
     out
+}
+
+/// Bildrechteck, das `show` fuer diese Ansicht im Platz `viewport` zeichnet
+/// (fuer die Anmeldung der Overlays vor der Seitenleiste).
+pub fn image_rect(viewport: Rect, layout_size: [u32; 2], v: View) -> view::Rect {
+    view::image_rect(to_core(viewport), layout_size, v)
 }

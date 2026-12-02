@@ -27,6 +27,7 @@ use lumen_core::auto_adjust::{
 };
 use lumen_core::edit_state::ImageEditState;
 use lumen_core::editor::keys::{EscStep, cmd, escape_step};
+use lumen_core::editor::overlay::{OverlayCtx, OverlayEdit};
 use lumen_core::editor::slider_keys::SliderSpec;
 use lumen_core::editor::view::{PAN_STEP_PX, View, uv_to_texel};
 use lumen_core::editor::{AdjustmentsInput, EditorState, LensPartial, LensSource};
@@ -68,6 +69,7 @@ use crate::session::{
 };
 use crate::settings::{Settings, SettingsWriter};
 use crate::ui::mask_list::{MaskListAction, MaskListView};
+use crate::ui::overlay::{self, OverlayOutput};
 use crate::ui::panels::{Choice, CurveHost, CurveOps, Gesture, PanelHost, ParamView};
 use crate::ui::viewport::{self, ViewUi, ViewportInput};
 use crate::ui::{
@@ -252,6 +254,14 @@ pub struct LumenApp<R: Renderer> {
     crop_leaving: bool,
     /// Im naechsten `ui()` den Schwenk auf die neue Bildgroesse klemmen.
     pan_klemmen: bool,
+    /// Viewport-Platz des letzten Frames (Anmeldung der Overlays vor der
+    /// Seitenleiste, `ui::overlay`).
+    viewport_rect: Option<egui::Rect>,
+    /// Ein Overlay-Griff hatte im letzten Frame den Fokus.
+    overlay_focus: bool,
+    /// Im naechsten `ui()` den Fokus auf den Viewport legen (Crop-Modus mit
+    /// fokussiertem Griff verlassen, Spec „Fokus und Pfeile“).
+    focus_viewport: bool,
     /// Letzte Ansage der `Polite`-Region (`editor-announce`), leer = keine.
     announcement: String,
     /// Gewuenschter Readback, gestellt im naechsten `logic()`.
@@ -416,6 +426,9 @@ impl<R: Renderer> LumenApp<R> {
             geo_seen: None,
             crop_leaving: false,
             pan_klemmen: false,
+            viewport_rect: None,
+            overlay_focus: false,
+            focus_viewport: false,
             announcement: String::new(),
             readback_wanted: None,
             readback_pending: None,
@@ -624,6 +637,7 @@ impl<R: Renderer> LumenApp<R> {
             editable: env.editable,
             viewport_focused: ctx.memory(|m| m.focused()) == Some(viewport::id()),
             single_keys_enabled: self.settings.single_key_shortcuts,
+            handle_focused: input::handle_focused(ctx),
         }
     }
 
@@ -633,7 +647,13 @@ impl<R: Renderer> LumenApp<R> {
     pub fn handle_raw_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         let flags = self.app_flags(ctx);
         let kc = input::context_from(ctx, &flags);
-        for k in input::preprocess_keys(raw, &kc, flags.picker_active, flags.crop_mode) {
+        for k in input::preprocess_keys(
+            raw,
+            &kc,
+            flags.picker_active,
+            flags.crop_mode,
+            flags.handle_focused,
+        ) {
             self.nav_held = k.repeat;
             self.dispatch(k.command);
             self.nav_held = false;
@@ -927,6 +947,11 @@ impl<R: Renderer> LumenApp<R> {
         self.drag
     }
 
+    /// Laeuft eine Overlay-Geste (`EventBus::interacting`)?
+    pub fn interacting(&self) -> bool {
+        self.events.interacting()
+    }
+
     /// `out_before` wartet auf einen Bypass-Render (Test, Diagnose).
     pub fn before_dirty(&self) -> bool {
         self.before_dirty
@@ -963,6 +988,10 @@ impl<R: Renderer> LumenApp<R> {
         self.view_ui.crop_mode = on;
         self.crop_leaving = !on;
         self.dirty = true;
+        if !on && self.overlay_focus {
+            // Der fokussierte Griff verschwindet: Fokus auf den Viewport.
+            self.focus_viewport = true;
+        }
         self.announce(if on {
             strings::ANNOUNCE_CROP_ON.to_owned()
         } else {
@@ -1007,6 +1036,63 @@ impl<R: Renderer> LumenApp<R> {
     /// Zuschnitt in Quell-UV (`set_crop_rect`, klemmt auf Mindestgroesse).
     pub fn set_crop_rect(&mut self, r: CropRect) {
         self.edit(|s, now| s.set_crop_rect(r, now));
+    }
+
+    /// Overlay-Kontext fuer das Bildrechteck `image` (`None` ohne Proxy).
+    pub fn overlay_ctx(&self, image: lumen_core::editor::view::Rect) -> Option<OverlayCtx> {
+        let [w, h] = self.renderer.source_size()?;
+        let s = &self.state;
+        Some(OverlayCtx {
+            image,
+            crop: s.crop_rect,
+            angle: s.straighten_angle,
+            aspect: f64::from(w) / f64::from(h),
+            crop_mode: self.view_ui.crop_mode,
+        })
+    }
+
+    /// Wendet eine Overlay-Aenderung als Aktion an (Verlaufsschritt wie ein
+    /// Regler: 250 ms gebuendelt).
+    pub fn apply_overlay_edit(&mut self, e: OverlayEdit) {
+        match e {
+            OverlayEdit::Crop(r) => self.set_crop_rect(r),
+            OverlayEdit::LinearPoint { id, which, uv } => {
+                self.edit(|s, now| s.set_linear_mask_point(&id, which, uv, now));
+            }
+            OverlayEdit::RadialCenter { id, uv } => {
+                self.edit(|s, now| s.set_radial_mask_center(&id, uv, now));
+            }
+            OverlayEdit::RadialRadii { id, rx, ry } => {
+                self.edit(|s, now| s.set_radial_mask_radii(&id, rx, ry, now));
+            }
+        }
+    }
+
+    /// Ergebnis der Overlays eines Frames: Aenderungen anwenden, Drag-Proxy
+    /// und `interaction`-Flag fuer den Zug, Pipetten-Klick.
+    fn on_overlay(&mut self, o: Option<OverlayOutput>) {
+        let o = o.unwrap_or_default();
+        if !o.dragging {
+            // Ohne Overlay (kein bearbeitbares Bild) endet ein laufender Zug.
+            self.view_ui.overlay_drag = None;
+        }
+        for e in o.edits {
+            self.apply_overlay_edit(e);
+        }
+        if o.dragging != self.events.interacting() {
+            self.events.set_interacting(o.dragging);
+            let now = self.clock.now();
+            self.interaction(now);
+        }
+        if o.dragging && !self.drag {
+            self.set_drag(true);
+        }
+        self.overlay_focus = o.handle_focused;
+        if self.view_ui.wb_picker
+            && let Some(uv) = o.click_uv
+        {
+            self.pick_at([uv.u, uv.v]);
+        }
     }
 
     /// Begradigungswinkel in Radiant (`set_straighten_angle`, +-10 Grad).
@@ -1322,6 +1408,8 @@ impl<R: Renderer> LumenApp<R> {
         self.geo_seen = None;
         self.crop_leaving = false;
         self.pan_klemmen = false;
+        self.overlay_focus = false;
+        self.events.set_interacting(false);
         self.announcement.clear();
         self.image_rect = None;
         self.dirty = false;
@@ -3028,6 +3116,40 @@ impl<R: Renderer> LumenApp<R> {
             );
             viewport::register(ui, zentral)
         });
+        if let Some(r) = &flaeche_vp
+            && std::mem::take(&mut self.focus_viewport)
+        {
+            r.request_focus();
+        }
+        // Overlays direkt nach dem Viewport anmelden (Tab-Reihenfolge,
+        // `ui::overlay`), mit dem Viewport-Platz des letzten Frames. Die
+        // Kind-Ebene entsteht in jedem Frame: `new_child` zaehlt die
+        // Auto-IDs des Elternteils weiter, sonst wechselten die IDs spaeterer
+        // Widgets mit der Bearbeitbarkeit (Fokusverlust beim Blaettern).
+        let platz = self
+            .viewport_rect
+            .or(flaeche_vp.as_ref().map(|r| r.rect))
+            .unwrap_or_else(|| ui.max_rect());
+        let mut ebene = ui.new_child(egui::UiBuilder::new().max_rect(platz));
+        ebene.set_clip_rect(platz);
+        let overlay_aus = match (&eingabe, &flaeche_vp) {
+            (Some(e), Some(_)) if self.editable() => {
+                let bild = viewport::image_rect(platz, e.layout_size, self.view_ui.view);
+                self.overlay_ctx(bild)
+                    .map(|c| overlay::show(&mut ebene, &c, &self.state, &mut self.view_ui))
+            }
+            _ => None,
+        };
+        self.on_overlay(overlay_aus);
+        // Vorlage fuer das Zeichnen (Bildrechteck kommt aus dem Viewport).
+        let overlay_vorlage = if self.editable() {
+            self.overlay_ctx(lumen_core::editor::view::Rect {
+                min: [0.0, 0.0],
+                size: [0.0, 0.0],
+            })
+        } else {
+            None
+        };
         // Werkzeugleiste nur mit Bild (Spec „Werkzeugleiste“).
         let leiste = eingabe.is_some().then(|| self.toolbar_model());
         let position = self.position_text();
@@ -3039,6 +3161,7 @@ impl<R: Renderer> LumenApp<R> {
             .frame(egui::Frame::NONE.fill(theme::STONE_950))
             .show(ui, |ui| {
                 let flaeche = ui.available_rect_before_wrap();
+                self.viewport_rect = Some(flaeche);
                 let (ansicht, leer) = match (&eingabe, &flaeche_vp) {
                     (Some(e), Some(r)) => {
                         if klemmen {
@@ -3047,7 +3170,15 @@ impl<R: Renderer> LumenApp<R> {
                             self.view_ui.view =
                                 viewport::clamp_pan(self.view_ui.view, flaeche, e.layout_size);
                         }
-                        (Some(viewport::show(ui, &mut self.view_ui, e, r)), false)
+                        let mut ebene = |p: &egui::Painter, bild| {
+                            if let Some(c) = overlay_vorlage {
+                                overlay::paint(p, &OverlayCtx { image: bild, ..c });
+                            }
+                        };
+                        (
+                            Some(viewport::show(ui, &mut self.view_ui, e, r, &mut ebene)),
+                            false,
+                        )
                     }
                     _ => (None, ui::empty_state(ui, self.drop_hint)),
                 };
@@ -3150,7 +3281,7 @@ impl<R: Renderer> LumenApp<R> {
         }
         // Ein Regler verschwand mitten im Ziehen (Sektion zu, Bildwechsel):
         // Drag-Proxy aus.
-        if self.drag && !seite.panel.drag_active {
+        if self.drag && !seite.panel.drag_active && !self.events.interacting() {
             self.set_drag(false);
         }
         // Bestellter Readback: `logic()` stellt ihn im naechsten Frame; eine

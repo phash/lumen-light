@@ -129,6 +129,8 @@ const MASKEN_VERLAUF: &[&str] = &[
     ids::EDITOR_RESET_MASK,
 ];
 const MASKEN_RADIAL: &[&str] = &[ids::RADIAL_MASK_SECTION, ids::EDITOR_RESET_RADIAL];
+/// N4 Crop-Overlay (Crop-Modus an).
+const CROP: &[&str] = &[ids::CROP_OVERLAY, ids::CROP_MOVE];
 
 #[test]
 fn ids_vollstaendig_abgedeckt() {
@@ -153,6 +155,7 @@ fn ids_vollstaendig_abgedeckt() {
         GEOMETRIE_OBJEKTIV,
         MASKEN_VERLAUF,
         MASKEN_RADIAL,
+        CROP,
     ] {
         for id in liste {
             assert!(abgedeckt.insert(id), "{id} doppelt in den Szenarien");
@@ -772,6 +775,21 @@ fn ids_masken() {
     t.ruhe();
     let mut alle: Vec<String> = MASKEN_RADIAL.iter().map(|s| s.to_string()).collect();
     alle.extend(regler(MaskKind::Radial));
+    t.pruefe(&alle);
+}
+
+/// Crop-Overlay mit Flaeche und acht Griffen (Task 15).
+#[test]
+fn ids_crop() {
+    use lumen_core::transform::CropHandle;
+    let d = ordner("crop", &["a.jpg"]);
+    let mut t = app();
+    t.app().open(d.join("a.jpg"));
+    t.warte_offen(&d.join("a.jpg"));
+    t.app().dispatch(cmd::GEOMETRY_CROP_TOGGLE).unwrap();
+    t.ruhe();
+    let mut alle: Vec<String> = CROP.iter().map(|s| s.to_string()).collect();
+    alle.extend(CropHandle::ALL.into_iter().map(ids::crop_handle));
     t.pruefe(&alle);
 }
 

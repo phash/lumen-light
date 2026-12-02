@@ -9,6 +9,10 @@
 //! - ←/→ ohne Modifikator, die zu `builtin.nav.*` werden, fallen weg
 //!   (Blaettern gewinnt bei fokussiertem Knopf oder Sektionskopf ueber das
 //!   Fokuswandern von egui).
+//! - Hat ein Overlay-Griff oder die Crop-Flaeche den Fokus (N4,
+//!   `note_handle_focus`), gehoeren alle Pfeile (auch mit Umschalt) dem
+//!   Widget: kein Befehl, das Ereignis bleibt fuer das Schubsen. Einzeltasten
+//!   wie `R` sperrt der Griff nicht (Spec „Fokus und Pfeile“).
 //! - Esc: Stufe 1 (Menue/Popup offen) bleibt bei egui, das es schliesst;
 //!   Stufen 2–4 (Dialog, Pipette, Crop-Modus) werden `builtin.escape` und
 //!   fallen weg;
@@ -38,6 +42,9 @@ pub struct AppFlags {
     pub editable: bool,
     pub viewport_focused: bool,
     pub single_keys_enabled: bool,
+    /// Ein Overlay-Griff oder die Crop-Flaeche hat den Fokus (Pfeile
+    /// gehoeren dem Widget).
+    pub handle_focused: bool,
 }
 
 /// Ein Befehl aus einem Tastenereignis; `repeat` = gehaltene Taste
@@ -103,6 +110,26 @@ pub fn slider_focused(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<Id>(slider_focus_key())) == Some(f)
 }
 
+/// Schluessel des Griff-Merkers in den egui-Daten.
+fn handle_focus_key() -> Id {
+    Id::unique("lumen-handle-focus")
+}
+
+/// Merkt, dass `id` ein Overlay-Griff bzw. die Crop-Flaeche mit Fokus ist
+/// (`Role::Group`, Pfeile schubsen). Aufgerufen in `ui()` bei `has_focus`.
+pub fn note_handle_focus(ctx: &egui::Context, id: Id) {
+    ctx.data_mut(|d| d.insert_temp(handle_focus_key(), id));
+}
+
+/// Hat ein Overlay-Griff (`note_handle_focus`) den Fokus noch? Im
+/// `raw_input_hook` ist das der Fokus des vorigen Frames.
+pub fn handle_focused(ctx: &egui::Context) -> bool {
+    let Some(f) = ctx.memory(|m| m.focused()) else {
+        return false;
+    };
+    ctx.data(|d| d.get_temp::<Id>(handle_focus_key())) == Some(f)
+}
+
 /// Tasten-Kontext aus egui und App. Texteingabe = ein fokussiertes
 /// `TextEdit` (nicht `egui_wants_keyboard_input`, das bei jedem
 /// fokussierten Knopf wahr ist).
@@ -119,12 +146,14 @@ pub fn context_from(ctx: &egui::Context, app: &AppFlags) -> KeyContext {
     }
 }
 
-/// Wie `preprocess`, mit Wiederholungs-Flag je Befehl.
+/// Wie `preprocess`, mit Wiederholungs-Flag je Befehl; `handle_focused` =
+/// ein Overlay-Griff hat den Fokus (Pfeile bleiben ohne Befehl bei egui).
 pub fn preprocess_keys(
     raw: &mut RawInput,
     kc: &KeyContext,
     picker_active: bool,
     crop_mode: bool,
+    handle_focused: bool,
 ) -> Vec<KeyCommand> {
     let mut out = Vec::new();
     raw.events.retain(|e| match e {
@@ -149,6 +178,13 @@ pub fn preprocess_keys(
                 mods: mods_from(*modifiers),
             };
             if ev.key == EdKey::Other {
+                return true;
+            }
+            let pfeil = matches!(
+                ev.key,
+                EdKey::ArrowLeft | EdKey::ArrowRight | EdKey::ArrowUp | EdKey::ArrowDown
+            );
+            if handle_focused && pfeil && !ev.mods.ctrl && !ev.mods.alt {
                 return true;
             }
             let befehl = |command| KeyCommand {
@@ -192,7 +228,7 @@ pub fn preprocess(
     picker_active: bool,
     crop_mode: bool,
 ) -> Vec<&'static str> {
-    preprocess_keys(raw, kc, picker_active, crop_mode)
+    preprocess_keys(raw, kc, picker_active, crop_mode, false)
         .into_iter()
         .map(|k| k.command)
         .collect()
@@ -320,6 +356,34 @@ mod tests {
     }
 
     #[test]
+    fn griff_fokus_laesst_pfeile_bei_egui() {
+        let mut raw = eingabe(vec![
+            taste(Key::ArrowRight, true, false, Modifiers::NONE),
+            taste(Key::ArrowLeft, true, false, Modifiers::SHIFT),
+            taste(Key::R, true, false, Modifiers::NONE),
+        ]);
+        let k: Vec<&str> = preprocess_keys(&mut raw, &kontext(), false, true, true)
+            .into_iter()
+            .map(|k| k.command)
+            .collect();
+        assert_eq!(k, vec![cmd::GEOMETRY_CROP_TOGGLE], "R bleibt Einzeltaste");
+        assert_eq!(raw.events.len(), 3, "der Griff verbraucht die Pfeile");
+    }
+
+    #[test]
+    fn griff_fokus_merker() {
+        let ctx = egui::Context::default();
+        let id = Id::unique("griff");
+        assert!(!handle_focused(&ctx));
+        ctx.memory_mut(|m| m.request_focus(id));
+        note_handle_focus(&ctx, id);
+        assert!(handle_focused(&ctx));
+        assert!(!slider_focused(&ctx), "kein Regler");
+        ctx.memory_mut(|m| m.request_focus(Id::unique("knopf")));
+        assert!(!handle_focused(&ctx), "Fokus woanders");
+    }
+
+    #[test]
     fn regler_fokus_laesst_pfeile_bei_egui() {
         let kc = KeyContext {
             slider_focused: true,
@@ -349,7 +413,7 @@ mod tests {
                 Modifiers::CTRL | Modifiers::ALT,
             ),
         ]);
-        let k = preprocess_keys(&mut raw, &kontext(), false, false);
+        let k = preprocess_keys(&mut raw, &kontext(), false, false, false);
         assert_eq!(
             k,
             vec![

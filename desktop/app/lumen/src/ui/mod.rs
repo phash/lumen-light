@@ -15,6 +15,7 @@ pub mod histogram;
 pub mod ids;
 pub mod mask_list;
 pub mod menubar;
+pub mod overlay;
 pub mod panels;
 pub mod quit;
 pub mod sidebar;
