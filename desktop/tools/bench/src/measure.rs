@@ -12,9 +12,9 @@
 //!
 //! N4 (Builder-Ruling 1): die Frame-Sets `FRAME_EDIT` (`edit_p95`) und
 //! `heavy` (`heavy_p95`, `heavy_drag_p95`) aus `lumen_gpu::frame_sets` sind
-//! harte Gates. Bis Task 2 Geometrie und Masken in den Shader bringt, werden
-//! sie nicht gemessen: die JSON-Bloecke tragen `SETS_PENDING`, das Gate
-//! meldet FEHLER „fehlt“.
+//! harte Gates, je eine eigene Serie mit eigenem `GpuTimer`. Jede Serie
+//! nennt die Pipeline-Variante, mit der sie gerendert wurde
+//! (`Variant::label`); `Developer::new` baut alle Varianten vorab.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -23,7 +23,8 @@ use std::time::{Duration, Instant};
 
 use lumen_core::adjustments::Adjustments;
 use lumen_gpu::{
-    DevelopParams, Developer, Gpu, GpuTimer, SourceTexture, output_size, pending_stages,
+    DevelopParams, Developer, Gpu, GpuTimer, SourceTexture, Variant, frame_sets, output_size,
+    pending_stages,
 };
 use lumen_raw::{
     DecoderRegistry, EmbeddedPreview, OpenOptions, RawSource, Rgb16Image, StageEvent,
@@ -51,8 +52,6 @@ pub const FRAME_EDIT_DESC: &str = "Basis + Linse nikon-d7100-dx-wide + 1 Verlauf
 /// Beschreibung von `heavy` fuer das JSON.
 pub const HEAVY_DESC: &str =
     "Basis + Linse nikon-d7100-dx-wide + TCA 0.6/-0.6 + 4 Verlaeufe + 4 Radial";
-/// Grund, warum `edit`/`heavy`/`heavy_drag` vor Task 2 fehlen.
-pub const SETS_PENDING: &str = "Geometrie/Masken noch nicht im Shader (Task 2)";
 
 /// Median (bei gerader Anzahl Mittel der beiden mittleren Werte).
 pub fn median(v: &[f64]) -> f64 {
@@ -302,31 +301,27 @@ pub struct FrameMeasure {
     pub heavy_drag_p95_ms: Option<f64>,
 }
 
-/// Bloecke `edit`, `heavy`, `heavy_drag` ohne Messung (je `p95_ms`,
-/// `wall_ms_p50`, `variant`): alle Werte `null`, `error` = Grund. `variant`
-/// bleibt `null`, bis Task 2 `Variant` einfuehrt.
-pub fn new_series_pending(grund: &str) -> Value {
-    let block = json!({
-        "p95_ms": null,
-        "wall_ms_p50": null,
-        "variant": null,
-        "error": grund,
-    });
-    json!({
-        "edit": block.clone(),
-        "edit_set": FRAME_EDIT_DESC,
-        "heavy": block.clone(),
-        "heavy_drag": block,
-        "heavy_set": HEAVY_DESC,
-    })
-}
-
 /// Zeiten einer Frame-Serie auf einer Quelle.
 struct FrameTimes {
     p95_ms: Option<f64>,
     wall: Vec<f64>,
     timed: usize,
     timestamps: bool,
+    /// Variante des letzten Renders der Serie.
+    variant: Variant,
+}
+
+/// JSON-Block einer gemessenen N4-Serie (`edit`, `heavy`, `heavy_drag`):
+/// `p95_ms`, `wall_ms_p50`, `timed_frames`, `variant` (`Variant::label`),
+/// `error` = null.
+fn series_json(t: &FrameTimes) -> Value {
+    json!({
+        "p95_ms": t.p95_ms.map(round2),
+        "wall_ms_p50": round2(median(&t.wall)),
+        "timed_frames": t.timed,
+        "variant": t.variant.label(),
+        "error": null,
+    })
 }
 
 /// Rendert `FRAME_WARMUP + FRAME_RENDERS` Frames von `img` mit eigenem
@@ -388,6 +383,7 @@ fn time_frames(
         wall,
         timed,
         timestamps: timer.is_some(),
+        variant: dev.__last_variant(),
     })
 }
 
@@ -398,9 +394,9 @@ const FRAME_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// (letzte 30 Frames), daneben Wandzeit je Render inkl. `poll(Wait)`.
 /// Danach dieselbe Serie auf dem Drag-Proxy (`drag_proxy_long_edge`,
 /// `box_downscale` aus dem Proxy) mit eigenem Timer: `drag_p95`, nicht im Gate.
-///
-/// `FRAME_EDIT` und `heavy` werden bis Task 2 nicht gemessen
-/// (`SETS_PENDING`, Builder-Ruling 1): `None` in allen drei Feldern.
+/// Dann die N4-Serien, je mit eigenem Timer: `FRAME_EDIT` auf dem Proxy
+/// (`edit_p95`), `heavy` auf dem Proxy (`heavy_p95`) und auf dem Drag-Proxy
+/// (`heavy_drag_p95`). Alle mit der spezifischen Variante.
 pub fn bench_frame(gpu: &Gpu, proxy: &Rgb16Image) -> Result<FrameMeasure, String> {
     let a = frame_adjustments()?;
     let pending = pending_stages(&a);
@@ -413,7 +409,11 @@ pub fn bench_frame(gpu: &Gpu, proxy: &Rgb16Image) -> Result<FrameMeasure, String
     let drag_edge = drag_proxy_long_edge(proxy.width.max(proxy.height));
     let drag_img = box_downscale(proxy, drag_edge);
     let drag = time_frames(gpu, &dev, &drag_img, &base)?;
-    let mut json = json!({
+    let edit = time_frames(gpu, &dev, proxy, &frame_sets::frame_edit(base.clone()))?;
+    let heavy_params = frame_sets::heavy(base);
+    let heavy = time_frames(gpu, &dev, proxy, &heavy_params)?;
+    let heavy_drag = time_frames(gpu, &dev, &drag_img, &heavy_params)?;
+    let json = json!({
             "proxy": [proxy.width, proxy.height],
             "renders": FRAME_RENDERS,
             "adjustments": FRAME_ADJUSTMENTS,
@@ -427,20 +427,23 @@ pub fn bench_frame(gpu: &Gpu, proxy: &Rgb16Image) -> Result<FrameMeasure, String
             "drag_timed_frames": drag.timed,
             "drag_p95_ms": drag.p95_ms.map(round2),
             "drag_wall_ms_p50": round2(median(&drag.wall)),
-            "method": "core_p95: GpuTimer (TIMESTAMP_QUERY um den Develop-Pass), p95 der letzten 30 Frames; gpu_wall: render + submit + device.poll(Wait); drag_*: gleiche Serie auf dem Drag-Proxy mit eigenem GpuTimer, nur Diagnose",
+            "variant": voll.variant.label(),
+            "drag_variant": drag.variant.label(),
+            "edit": series_json(&edit),
+            "edit_set": FRAME_EDIT_DESC,
+            "heavy": series_json(&heavy),
+            "heavy_drag": series_json(&heavy_drag),
+            "heavy_set": HEAVY_DESC,
+            "method": "core_p95: GpuTimer (TIMESTAMP_QUERY um den Develop-Pass), p95 der letzten 30 Frames; gpu_wall: render + submit + device.poll(Wait); drag_*: gleiche Serie auf dem Drag-Proxy mit eigenem GpuTimer, nur Diagnose; edit/heavy/heavy_drag: N4-Frame-Sets mit eigenem GpuTimer (heavy_drag auf dem Drag-Proxy); variant = Pipeline-Variante der Serie",
             "adapter": adapter_json(gpu),
     });
-    if let (Some(o), Value::Object(neu)) = (json.as_object_mut(), new_series_pending(SETS_PENDING))
-    {
-        o.extend(neu);
-    }
     Ok(FrameMeasure {
         json,
         core_p95_ms: voll.p95_ms,
         drag_p95_ms: drag.p95_ms,
-        edit_p95_ms: None,
-        heavy_p95_ms: None,
-        heavy_drag_p95_ms: None,
+        edit_p95_ms: edit.p95_ms,
+        heavy_p95_ms: heavy.p95_ms,
+        heavy_drag_p95_ms: heavy_drag.p95_ms,
     })
 }
 
@@ -679,18 +682,28 @@ mod tests {
     }
 
     #[test]
-    fn variante_null_vor_task_2() {
-        // Vor Task 2 gibt es keine Variante und keine Messung der neuen Sets:
-        // Bloecke mit null-Werten und dem Grund, das Gate meldet FEHLER.
-        let v = new_series_pending(SETS_PENDING);
-        for block in ["edit", "heavy", "heavy_drag"] {
-            let b = &v[block];
-            assert!(b.is_object(), "Block {block} fehlt: {v}");
-            assert!(b.get("variant").is_some_and(Value::is_null), "{block}: {b}");
-            assert!(b["p95_ms"].is_null() && b["wall_ms_p50"].is_null(), "{b}");
-            assert_eq!(b["error"], SETS_PENDING, "{b}");
-        }
-        assert!(SETS_PENDING.contains("Task 2"));
+    fn serie_nennt_variante() {
+        // Seit Task 2 traegt jede N4-Serie ihre Pipeline-Variante.
+        let t = FrameTimes {
+            p95_ms: Some(7.456),
+            wall: vec![8.0, 9.0, 10.0],
+            timed: 30,
+            timestamps: true,
+            variant: Variant::UBER,
+        };
+        let b = series_json(&t);
+        assert_eq!(b["variant"], "develop-m1-t1");
+        assert_eq!(b["p95_ms"], 7.46);
+        assert_eq!(b["wall_ms_p50"], 9.0);
+        assert_eq!(b["timed_frames"], 30);
+        assert!(b["error"].is_null(), "{b}");
+        let ohne = series_json(&FrameTimes {
+            p95_ms: None,
+            variant: Variant::PLAIN,
+            ..t
+        });
+        assert!(ohne["p95_ms"].is_null());
+        assert_eq!(ohne["variant"], "develop-m0-t0");
     }
 
     #[test]

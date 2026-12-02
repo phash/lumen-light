@@ -66,7 +66,7 @@ fn prelude_literal<'a>(prelude: &'a str, name: &str, typ: &str) -> &'a str {
 fn prelude_hat_alle_konstanten() {
     let prelude = wgsl_prelude();
     let table = codegen_table();
-    assert_eq!(table.len(), 29, "Eintraege in der Codegen-Tabelle");
+    assert_eq!(table.len(), 32, "Eintraege in der Codegen-Tabelle");
     for c in &table {
         match *c {
             WgslConst::F32(name, x) => {
@@ -97,7 +97,24 @@ fn prelude_hat_alle_konstanten() {
     let mut names: Vec<&str> = table.iter().map(name_of).collect();
     names.sort_unstable();
     names.dedup();
-    assert_eq!(names.len(), 29, "doppelte Namen in der Codegen-Tabelle");
+    assert_eq!(names.len(), 32, "doppelte Namen in der Codegen-Tabelle");
+}
+
+#[test]
+fn prelude_masken_plaetze() {
+    // N4: feste Basen je Maskenart im Uniform-Puffer `Masks`.
+    let prelude = wgsl_prelude();
+    for zeile in [
+        "const MASK_SLOTS: u32 = 8u;",
+        "const LINEAR_BASE: u32 = 0u;",
+        "const RADIAL_BASE: u32 = 4u;",
+    ] {
+        assert_eq!(
+            prelude.lines().filter(|l| l.trim() == zeile).count(),
+            1,
+            "{zeile:?} fehlt im Prelude"
+        );
+    }
 }
 
 #[test]
@@ -139,7 +156,8 @@ fn koerper_ohne_eigene_konstanten() {
             nr + 1
         );
     }
-    // Einzige eigene Pipeline-Konstante: der Test-Schalter fuer Stufe 7/7b.
+    // Eigene Pipeline-Konstanten: der Test-Schalter fuer Stufe 7/7b und die
+    // beiden Varianten-Schalter (N4, `Variant::overrides`).
     let overrides: Vec<&str> = code
         .lines()
         .map(str::trim)
@@ -147,7 +165,11 @@ fn koerper_ohne_eigene_konstanten() {
         .collect();
     assert_eq!(
         overrides,
-        ["override HSL_STAGE: bool = true;"],
+        [
+            "override HSL_STAGE: bool = true;",
+            "override MASK_STAGE: bool = true;",
+            "override TCA_STAGE: bool = true;",
+        ],
         "override-Deklarationen im Koerper"
     );
     let temp = zeile("let temp_k =");

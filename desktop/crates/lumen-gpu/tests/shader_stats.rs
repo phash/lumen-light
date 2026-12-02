@@ -5,14 +5,45 @@
 //! und Spills/Fills von `fs_main` auf stderr aus. Ignoriert: laeuft nur ueber
 //! das Skript, je Variante ein eigener Prozess.
 //!
-//! Task 1 kennt nur `n3` (der Shader von heute, ohne Override-Konstanten).
+//! Varianten (N4 Task 2): `uber`, `plain`, `masks`, `tca` ueber
+//! `Developer::__with_variant`; `codegen-plain` = derselbe Quelltext, aber
+//! `MASK_STAGE`/`TCA_STAGE` als `const ... = false;` statt `override`
+//! (Builder-Ruling 5: Kosten des Override-Mechanismus). `n3` (der Shader
+//! vor N4) gibt es nicht mehr; seine Zahl aus Task 1 (390 Befehle SIMD16)
+//! bleibt die Referenz im Ledger.
 
 use lumen_core::adjustments::Adjustments;
-use lumen_gpu::{DevelopParams, Developer, Gpu, SourceTexture};
+use lumen_gpu::shader::develop_wgsl;
+use lumen_gpu::{DevelopParams, Developer, Gpu, SourceTexture, Variant};
 use lumen_raw::Rgb16Image;
 
 /// Varianten, die dieser Stand bauen kann.
-const VARIANTEN: [&str; 1] = ["n3"];
+const VARIANTEN: [&str; 5] = ["uber", "plain", "masks", "tca", "codegen-plain"];
+
+/// `develop_wgsl()` mit beiden Varianten-Schaltern als Konstante `false`.
+fn codegen_plain() -> String {
+    let src = develop_wgsl();
+    let mut out = src.clone();
+    for name in ["MASK_STAGE", "TCA_STAGE"] {
+        let alt = format!("override {name}: bool = true;");
+        assert_eq!(src.matches(&alt).count(), 1, "{alt} fehlt im Shader");
+        out = out.replace(&alt, &format!("const {name}: bool = false;"));
+    }
+    out
+}
+
+/// Genau eine Develop-Pipeline der Variante `name`.
+fn developer(gpu: &Gpu, name: &str) -> Developer {
+    let v = |masks, tca| Developer::__with_variant(gpu, Variant { masks, tca });
+    match name {
+        "uber" => v(true, true),
+        "plain" => v(false, false),
+        "masks" => v(true, false),
+        "tca" => v(false, true),
+        "codegen-plain" => Developer::__from_wgsl(gpu, &codegen_plain()),
+        other => panic!("unbekannte Variante {other:?}"),
+    }
+}
 
 /// Kleines Verlaufsbild; die Statistik haengt nicht von der Groesse ab.
 fn verlauf(w: u32, h: u32) -> Rgb16Image {
@@ -48,9 +79,9 @@ fn develop_pipeline_einer_variante() {
         gpu.adapter_info.driver,
         gpu.adapter_info.driver_info
     );
-    // Rgba8Unorm = Readback-Format: genau eine Pipeline (keine zweite fuer
-    // `render_to_rgba8`).
-    let dev = Developer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm);
+    // Readback-Format (Rgba8Unorm): genau eine Pipeline, keine zweite fuer
+    // `render_to_rgba8`.
+    let dev = developer(&gpu, &variante);
     let img = verlauf(64, 48);
     let src = SourceTexture::upload(&gpu, &img).expect("Upload");
     let p = DevelopParams::from_adjustments(&Adjustments::new_image());

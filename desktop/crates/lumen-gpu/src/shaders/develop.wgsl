@@ -1,11 +1,12 @@
 // WGSL-Port des Fragment-Shaders aus frontend/src/editor/shaders.ts (GLSL ES 3.00).
 //
-// Umfang (N3): Quelle lesen -> Weissabgleich -> Belichtung -> toneProcessV1
-// bzw. toneProcessV2 -> Saettigung/Dynamik/HSL-Mischer (7/7b) -> Tonkurve
-// (7c) -> sRGB-Ausgabe. Reihenfolge, Klemmungen und Konstanten 1:1 wie im GLSL.
-// Ausgelassene Stufen sind mit "N<Meilenstein>:" markiert; mit ihren
-// Neutralwerten (Linse 0, keine Masken, uvTransform Identitaet) sind sie im
-// GLSL ohne Wirkung. Bypass (u.bypass) gibt die Quelle zurueck.
+// Umfang (N4): UV aus dem Vertex-Shader (Crop/Rotation) -> Verzeichnung ->
+// Quelle lesen (mit TCA) -> lokale Masken -> Weissabgleich -> Belichtung ->
+// toneProcessV1 bzw. toneProcessV2 -> Saettigung/Dynamik/HSL-Mischer (7/7b)
+// -> Tonkurve (7c) -> Vignette -> sRGB-Ausgabe. Reihenfolge, Klemmungen und
+// Konstanten 1:1 wie im GLSL. Ausgelassene Stufen sind mit "N5:" markiert;
+// mit ihren Neutralwerten sind sie im GLSL ohne Wirkung. Bypass (u.bypass)
+// gibt die Quelle zurueck (nach Linse und TCA, ohne Masken und Vignette).
 //
 // Der Shader schreibt sRGB-kodierte Werte in ein Unorm-Ziel (kein *Srgb-
 // Format), wie WebGL in den RGBA8-Drawingbuffer.
@@ -44,7 +45,42 @@ struct Params {
 // setzt ihn nie; false gibt es nur im Rundreise-Test.
 override HSL_STAGE: bool = true;
 
+// Pipeline-Varianten (N4, `Variant` in variant.rs): die Produktion setzt
+// beide je Pipeline. Aus = Stufe faellt weg; korrekt nur, wenn die
+// Parameter sie nicht brauchen (`Variant::for_params`).
+override MASK_STAGE: bool = true;
+override TCA_STAGE: bool = true;
+
 @group(0) @binding(0) var<uniform> u: Params;
+
+// Geometrie (N4, `Geo` in params.rs): UV-Matrix Ausgabe-UV -> Quell-UV
+// (Spalten, w = 0), Linse (distortion, vignette, tca_r, tca_b) und Flags
+// (x: Verzeichnung rechnen, y: Vignette, z: TCA ueber der Web-Schwelle).
+struct Geo {
+  uv_c0: vec4<f32>,
+  uv_c1: vec4<f32>,
+  uv_c2: vec4<f32>,
+  lens: vec4<f32>,
+  flags: vec4<u32>,
+}
+@group(0) @binding(5) var<uniform> geo: Geo;
+
+// Lokale Masken (N4, `pack_masks` in masks.rs). Koeffizienten rechnet die
+// CPU; linear: x = clamp(dot(uv, geom.xy) + geom.z), radial: q = uv *
+// geom.xy + geom.zw, x = clamp(dot(q, q) * ramp.x + ramp.y). local =
+// (exposure, contrast, saturation, temperature).
+struct MaskSlot {
+  geom: vec4<f32>,
+  ramp: vec4<f32>,
+  local: vec4<f32>,
+}
+// counts: x linear (ab LINEAR_BASE), y radial (ab RADIAL_BASE), z raster
+// (reserviert, N4 immer 0), w reserviert.
+struct Masks {
+  counts: vec4<u32>,
+  slots: array<MaskSlot, MASK_SLOTS>,
+}
+@group(0) @binding(6) var<uniform> masks: Masks;
 
 // HSL-Mischer-Tabelle (F10, `HslLut` in params.rs): Eintrag i gilt fuer
 // Farbton i / 512, xyz = (d_hue, d_sat, d_lum) / w_sum, w = 1 wenn w_sum > 1e-4.
@@ -60,12 +96,25 @@ struct HslLut {
 // interpoliert in f32. Ohne Kurve: Identitaet.
 @group(0) @binding(4) var curve_lut: texture_2d<f32>;
 
-// Fullscreen-Triangle: (-1,-1), (3,-1), (-1,3).
+struct VsOut {
+  @builtin(position) pos: vec4<f32>,
+  // v_uv (Quell-UV vor der Verzeichnung), wie im WebGL-Vertex-Shader.
+  @location(0) uv: vec2<f32>,
+}
+
+// Fullscreen-Triangle: (-1,-1), (3,-1), (-1,3). uv01 = Ecke als UV mit
+// Zeile 0 oben (wie das WebGL-Quad), dann v_uv = M * (uv01, 1) mit der
+// UV-Matrix aus geo (affin, also exakt interpoliert).
 @vertex
-fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+fn vs_main(@builtin(vertex_index) i: u32) -> VsOut {
   let x = f32(i32(i & 1u) * 4 - 1);
   let y = f32(i32(i >> 1u) * 4 - 1);
-  return vec4<f32>(x, y, 0.0, 1.0);
+  let uv01 = vec2<f32>((x + 1.0) * 0.5, (1.0 - y) * 0.5);
+  let m = mat3x3<f32>(geo.uv_c0.xyz, geo.uv_c1.xyz, geo.uv_c2.xyz);
+  var out: VsOut;
+  out.pos = vec4<f32>(x, y, 0.0, 1.0);
+  out.uv = (m * vec3<f32>(uv01, 1.0)).xy;
+  return out;
 }
 
 // GLSL-smoothstep nach Spezifikation (t = clamp((x-e0)/(e1-e0))), auch fuer
@@ -221,29 +270,69 @@ fn tone_process_v2(lin_in: vec3<f32>, eff_contrast: f32) -> vec3<f32> {
 }
 
 @fragment
-fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-  // v_uv wie im WebGL-Quad: Pixelmitte / Zielgroesse, Zeile 0 oben.
-  // N2: u_uvTransform (Crop/Rotation) — im Spike Identitaet.
-  let v_uv = pos.xy / u.target_size;
+fn fs_main(vin: VsOut) -> @location(0) vec4<f32> {
+  // v_uv aus dem Vertex-Shader: Crop und Rotation stecken in der UV-Matrix.
+  let v_uv = vin.uv;
 
-  // Distortion vor dem Texture-Fetch; mit u_lensDistortion = 0 ist kg = 0.
-  // N2: u_lensDistortion, TCA (u_lensTcaR/B).
+  // Verzeichnung (Brown-Conrady 1-Term) vor dem Texture-Fetch. Uniformer
+  // Zweig: ohne Verzeichnung und ohne TCA ist src_uv = v_uv.
   let dc = v_uv - 0.5;
-  let src_uv = dc + 0.5;
-  let src = textureSampleLevel(src_tex, src_sampler, src_uv, 0.0);
+  let dr2 = dot(dc, dc);
+  let kg = geo.lens.x * DISTORTION_GAIN;
+  var src_uv = v_uv;
+  if (geo.flags.x != 0u) {
+    src_uv = dc * (1.0 + kg * dr2) + 0.5;
+  }
+  // TCA: R und B mit eigenem Verzeichnungsfaktor, G und A bei src_uv
+  // (drei Fetches); sonst ein Fetch. Variante TCA_STAGE und Web-Schwelle.
+  var src: vec4<f32>;
+  if (TCA_STAGE && geo.flags.z != 0u) {
+    let kr = kg + geo.lens.z * TCA_GAIN;
+    let kb = kg + geo.lens.w * TCA_GAIN;
+    let src_uv_r = dc * (1.0 + kr * dr2) + 0.5;
+    let src_uv_b = dc * (1.0 + kb * dr2) + 0.5;
+    let ga = textureSampleLevel(src_tex, src_sampler, src_uv, 0.0);
+    let r_ch = textureSampleLevel(src_tex, src_sampler, src_uv_r, 0.0).r;
+    let b_ch = textureSampleLevel(src_tex, src_sampler, src_uv_b, 0.0).b;
+    src = vec4<f32>(r_ch, ga.g, b_ch, ga.a);
+  } else {
+    src = textureSampleLevel(src_tex, src_sampler, src_uv, 0.0);
+  }
 
   // N5: Noise-Reduction (3x3 bilateral).
 
   // Bypass an der GLSL-Stelle (nach Linse, TCA, Rauschminderung): ohne
-  // Ton, Farbe, HSL, Kurve und Masken. Uniformer Zweig.
+  // Ton, Farbe, HSL, Kurve, Masken und Vignette. Uniformer Zweig.
   if (u.bypass == 1u) {
     return src;
   }
 
-  // N2: lineare/radiale Masken — eff* = globale Regler.
-  let eff_exposure = u.exposure;
-  let eff_contrast = u.contrast;
-  let eff_temperature = u.temperature;
+  // Lokale Masken: eff = global + Summe(m * local), linear vor radial, in
+  // Listenreihenfolge, ohne Klemmen. Konstante Schleifengrenze mit
+  // uniformem Abbruch wie im GLSL. Variante MASK_STAGE.
+  var eff = vec4<f32>(u.exposure, u.contrast, u.saturation, u.temperature);
+  if (MASK_STAGE) {
+    for (var i = 0u; i < MAX_LINEAR_MASKS; i++) {
+      if (i >= masks.counts.x) {
+        break;
+      }
+      let s = masks.slots[LINEAR_BASE + i];
+      let x = clamp(dot(v_uv, s.geom.xy) + s.geom.z, 0.0, 1.0);
+      eff += (x * x * (3.0 - 2.0 * x)) * s.local;
+    }
+    for (var i = 0u; i < MAX_RADIAL_MASKS; i++) {
+      if (i >= masks.counts.y) {
+        break;
+      }
+      let s = masks.slots[RADIAL_BASE + i];
+      let q = v_uv * s.geom.xy + s.geom.zw;
+      let x = clamp(dot(q, q) * s.ramp.x + s.ramp.y, 0.0, 1.0);
+      eff += (1.0 - x * x * (3.0 - 2.0 * x)) * s.local;
+    }
+  }
+  let eff_exposure = eff.x;
+  let eff_contrast = eff.y;
+  let eff_temperature = eff.w;
 
   // 1. sRGB -> Linear
   var lin = srgb_to_linear(src.rgb);
@@ -268,8 +357,8 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     c = tone_process_v1(lin, eff_contrast);
   }
 
-  // N4: eff_saturation bekommt die Masken-Anteile.
-  let eff_saturation = u.saturation;
+  // Saettigung mit den Masken-Anteilen.
+  let eff_saturation = eff.z;
 
   // 7. Saettigung & Dynamik in HSL. Die Rundreise laeuft fuer jedes Pixel,
   // auch bei neutralen Reglern (wie im GLSL); HSL_STAGE = false nur im Test.
@@ -313,8 +402,11 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
   }
   // N5: 7c2. Highlight-Recovery, 7d. Sharpening, 7e. Local Contrast.
 
-  // 8. Vignette: mit u_lensVignette = 0 bleibt nur die Klemmung.
-  // N2: u_lensVignette.
+  // 8. Vignette mit dem unverzeichneten dc, vor der Schlussklemmung.
+  // Uniformer Zweig: ohne Vignette bleibt nur die Klemmung.
+  if (geo.flags.y != 0u) {
+    c *= 1.0 + geo.lens.y * VIGNETTE_GAIN * dr2;
+  }
   c = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
 
   return vec4<f32>(c, src.a);

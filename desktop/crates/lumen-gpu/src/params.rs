@@ -5,9 +5,9 @@
 
 use bytemuck::{Pod, Zeroable};
 use lumen_core::adjustments::{Adjustments, HSL_SIGMA, HslAxis, normalize_process_version};
-use lumen_core::lens::LensCorrection;
+use lumen_core::lens::{LensCorrection, clamp_lens};
 use lumen_core::mask::MaskInstance;
-use lumen_core::transform::{CropRect, crop_output_size};
+use lumen_core::transform::{CropRect, crop_output_size, uv_transform_matrix};
 
 /// Geometrie eines Render-Durchlaufs (N4): Zuschnitt, Begradigung und
 /// Objektivkorrektur. `Default` = Identitaet (kein Zuschnitt, Winkel 0,
@@ -15,7 +15,8 @@ use lumen_core::transform::{CropRect, crop_output_size};
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Geometry {
     pub crop: CropRect,
-    /// Begradigungswinkel in Grad wie `transform.angle` im Edit-State.
+    /// Begradigungswinkel in Radiant wie `straightenAngle` im Store
+    /// (`uv_transform_matrix`, positiv = Bild dreht im Uhrzeigersinn).
     pub straighten_angle: f64,
     pub lens: LensCorrection,
 }
@@ -28,10 +29,11 @@ pub struct DevelopParams {
     /// Original anzeigen: der Shader gibt die Quelle zurueck (`shaders.ts:283`),
     /// Regler, HSL und Kurve wirken nicht. Nicht im Verlauf (Store `set_bypass`).
     pub bypass: bool,
-    /// Zuschnitt, Winkel, Linse (N4). Bis Task 2 rendert der Shader sie
-    /// noch nicht; `output_size` folgt dem Zuschnitt schon.
+    /// Zuschnitt, Winkel, Linse (N4; im Shader ueber `Geo`, Bindung 5).
+    /// `output_size` folgt dem Zuschnitt.
     pub geometry: Geometry,
-    /// Lokale Masken in Listenreihenfolge (N4, Shader ab Task 2).
+    /// Lokale Masken in Store-Reihenfolge; `pack_masks` sortiert nach Art
+    /// (`Masks`, Bindung 6).
     pub masks: Vec<MaskInstance>,
 }
 
@@ -75,6 +77,60 @@ pub fn output_size(src_w: u32, src_h: u32, p: &DevelopParams) -> [u32; 2] {
     [s.width, s.height]
 }
 
+/// TCA-Schwelle des Web-Shaders (`abs(u_lensTcaR) > 0.001`).
+const TCA_THRESHOLD: f64 = 0.001;
+
+/// Geometrie-Uniform fuer `develop.wgsl` (`struct Geo`, Bindung 5,
+/// `VERTEX | FRAGMENT`), 80 Byte.
+///
+/// `uv_c0..c2` = Spalten der UV-Matrix (Ausgabe-UV -> Quell-UV,
+/// `uv_transform_matrix`, column-major, w = 0); `lens` = (distortion,
+/// vignette, tca_r, tca_b) nach `clamp_lens`; `flags` = (Verzeichnung
+/// rechnen, Vignette, TCA, 0) als 0/1. Der Test `geo_layout_wie_wgsl`
+/// vergleicht jeden Offset per naga mit dem Shader.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct Geo {
+    pub uv_c0: [f32; 4],
+    pub uv_c1: [f32; 4],
+    pub uv_c2: [f32; 4],
+    pub lens: [f32; 4],
+    pub flags: [u32; 4],
+}
+
+const _: () = assert!(std::mem::size_of::<Geo>() == 80);
+
+impl Geo {
+    /// Aus der Geometrie von `p` fuer eine Quelle `src_w` x `src_h`
+    /// (Seitenverhaeltnis = `src_w / src_h` wie `aspectOf` in `Canvas.tsx`).
+    /// Flags: x = Verzeichnung != 0 oder TCA aktiv, y = Vignette != 0,
+    /// z = |tcaR| > 0,001 oder |tcaB| > 0,001 (Web-Schwelle).
+    pub fn new(p: &DevelopParams, src_w: u32, src_h: u32) -> Geo {
+        let g = &p.geometry;
+        let aspect = f64::from(src_w) / f64::from(src_h);
+        let m = uv_transform_matrix(&g.crop, g.straighten_angle, aspect);
+        let lens = clamp_lens(g.lens);
+        let tca = lens.tca_r.abs() > TCA_THRESHOLD || lens.tca_b.abs() > TCA_THRESHOLD;
+        Geo {
+            uv_c0: [m[0], m[1], m[2], 0.0],
+            uv_c1: [m[3], m[4], m[5], 0.0],
+            uv_c2: [m[6], m[7], m[8], 0.0],
+            lens: [
+                lens.distortion as f32,
+                lens.vignette as f32,
+                lens.tca_r as f32,
+                lens.tca_b as f32,
+            ],
+            flags: [
+                u32::from(lens.distortion != 0.0 || tca),
+                u32::from(lens.vignette != 0.0),
+                u32::from(tca),
+                0,
+            ],
+        }
+    }
+}
+
 /// Uniform-Puffer fuer `develop.wgsl` (`struct Params`), 160 Byte. Layout
 /// nach den WGSL-Uniform-Regeln: Skalare 4-Byte-, `vec2<f32>` 8-Byte-,
 /// `array<vec4<f32>, 2>` 16-Byte-ausgerichtet. Der Test
@@ -96,7 +152,8 @@ pub struct Uniforms {
     /// 1 = Stufe 7c (Tonkurve) aktiv, sobald `tone_curve` gesetzt ist, auch
     /// fuer die Identitaetskurve (`webgl.ts:736`); 0 bei `None`.
     pub tone_curve_active: u32,
-    /// Zielgroesse in Pixeln: uv = Fragment-Position / target_size.
+    /// Zielgroesse in Pixeln. Seit N4 kommt `v_uv` aus dem Vertex-Shader
+    /// (`Geo`); das Feld bleibt fuer Nachbar-Texel (N5).
     pub target_size: [f32; 2],
     /// 1 = Bypass (`DevelopParams::bypass`): Ausgabe = Quelle.
     pub bypass: u32,
@@ -315,6 +372,119 @@ mod tests {
         assert_eq!(size_of::<Uniforms>(), 160);
         assert_eq!(offset_of!(Uniforms, tone_curve_active), 44);
         assert_eq!(offset_of!(Uniforms, bypass), 56);
+    }
+
+    /// Rust-Offsets von `Geo` je WGSL-Mitgliedsname.
+    fn geo_offsets() -> Vec<(String, usize)> {
+        [
+            ("uv_c0", offset_of!(Geo, uv_c0)),
+            ("uv_c1", offset_of!(Geo, uv_c1)),
+            ("uv_c2", offset_of!(Geo, uv_c2)),
+            ("lens", offset_of!(Geo, lens)),
+            ("flags", offset_of!(Geo, flags)),
+        ]
+        .into_iter()
+        .map(|(n, o)| (n.to_owned(), o))
+        .collect()
+    }
+
+    #[test]
+    fn geo_layout_wie_wgsl() {
+        let src = crate::shader::develop_wgsl();
+        let module = naga::front::wgsl::parse_str(&src)
+            .unwrap_or_else(|e| panic!("WGSL nicht lesbar:\n{}", e.emit_to_string(&src)));
+        let globals: Vec<_> = module
+            .global_variables
+            .iter()
+            .filter(|(_, g)| {
+                g.space == naga::AddressSpace::Uniform
+                    && g.binding.as_ref().is_some_and(|b| b.binding == 5)
+            })
+            .collect();
+        assert_eq!(globals.len(), 1, "genau ein Geo-Puffer an Bindung 5");
+        let ty = &module.types[globals[0].1.ty];
+        let naga::TypeInner::Struct { members, span } = &ty.inner else {
+            panic!("Geo ist kein Struct: {:?}", ty.inner);
+        };
+        let wgsl: Vec<(String, usize)> = members
+            .iter()
+            .map(|m| (m.name.clone().unwrap_or_default(), m.offset as usize))
+            .collect();
+        assert_eq!(wgsl, geo_offsets());
+        assert_eq!(*span as usize, size_of::<Geo>());
+        assert_eq!(size_of::<Geo>(), 80);
+    }
+
+    fn mit_linse(lens: LensCorrection) -> DevelopParams {
+        DevelopParams::from_adjustments(&Adjustments::new_image()).with_geometry(Geometry {
+            lens,
+            ..Geometry::default()
+        })
+    }
+
+    #[test]
+    fn tca_schwelle() {
+        let tca = |r: f64, b: f64| {
+            Geo::new(
+                &mit_linse(LensCorrection {
+                    tca_r: r,
+                    tca_b: b,
+                    ..LensCorrection::default()
+                }),
+                300,
+                200,
+            )
+            .flags
+        };
+        assert_eq!(tca(0.0005, 0.0), [0, 0, 0, 0]);
+        assert_eq!(tca(0.0, -0.0009), [0, 0, 0, 0]);
+        assert_eq!(tca(0.002, 0.0), [1, 0, 1, 0]);
+        assert_eq!(tca(0.0, -0.002), [1, 0, 1, 0]);
+        assert_eq!(tca(0.0, 0.0), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn geo_matrix_und_linse() {
+        let crop = CropRect {
+            x0: 0.1,
+            y0: 0.15,
+            x1: 0.85,
+            y1: 0.9,
+        };
+        let p =
+            DevelopParams::from_adjustments(&Adjustments::new_image()).with_geometry(Geometry {
+                crop,
+                straighten_angle: 0.1,
+                lens: LensCorrection {
+                    distortion: 2.0,
+                    vignette: f64::NAN,
+                    tca_r: 0.0,
+                    tca_b: 0.0,
+                },
+            });
+        let g = Geo::new(&p, 3000, 2000);
+        let m = uv_transform_matrix(&crop, 0.1, 1.5);
+        assert_eq!(g.uv_c0, [m[0], m[1], m[2], 0.0]);
+        assert_eq!(g.uv_c1, [m[3], m[4], m[5], 0.0]);
+        assert_eq!(g.uv_c2, [m[6], m[7], m[8], 0.0]);
+        // clamp_lens: 2 -> 1, NaN -> 0.
+        assert_eq!(g.lens, [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(g.flags, [1, 0, 0, 0]);
+        let v = Geo::new(
+            &mit_linse(LensCorrection {
+                vignette: 0.3,
+                ..LensCorrection::default()
+            }),
+            10,
+            10,
+        );
+        assert_eq!(v.flags, [0, 1, 0, 0]);
+        // Identitaet: Einheitsmatrix, keine Flags.
+        let id = Geo::new(&mit_linse(LensCorrection::default()), 2560, 1706);
+        assert_eq!(id.uv_c0, [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(id.uv_c1, [0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(id.uv_c2, [0.0, 0.0, 1.0, 0.0]);
+        assert_eq!(id.flags, [0; 4]);
     }
 
     #[test]

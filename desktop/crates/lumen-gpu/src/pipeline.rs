@@ -1,5 +1,6 @@
 //! Render-Pipeline fuer `develop.wgsl`.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, mpsc};
 
 use lumen_core::adjustments::Adjustments;
@@ -8,9 +9,11 @@ use wgpu::util::DeviceExt;
 
 use crate::device::{Gpu, SourceTexture};
 use crate::error::GpuError;
-use crate::params::{DevelopParams, HslLut, Uniforms};
+use crate::masks::{Masks, pack_masks};
+use crate::params::{DevelopParams, Geo, HslLut, Uniforms};
 use crate::shader::develop_wgsl;
 use crate::timer::GpuTimer;
+use crate::variant::Variant;
 
 const READBACK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
@@ -58,13 +61,28 @@ struct LutState {
 ///
 /// Der Shader schreibt sRGB-kodierte Werte (wie WebGL in den RGBA8-
 /// Drawingbuffer). Ziel-Formate mit `*Srgb` wuerden ein zweites Mal kodieren.
+///
+/// Pipelines je `Variant` (N4): `new` baut alle `Variant::COUNT` im
+/// Ausgabeformat synchron (Task 7 verlegt drei davon auf einen
+/// Hintergrund-Thread) und waehlt je Render `Variant::for_params`.
 pub struct Developer {
-    pipeline: wgpu::RenderPipeline,
-    /// Eigene Pipeline fuer `render_to_rgba8`, falls `out_format` abweicht.
+    /// Develop-Pipelines im Ausgabeformat, Index `Variant::index()`.
+    /// `None` = nicht gebaut; dann rendert die Uber-Variante.
+    pipelines: [Option<wgpu::RenderPipeline>; Variant::COUNT],
+    /// Uber-Variante fuer `render_to_rgba8`, falls `out_format` abweicht.
     readback_pipeline: Option<wgpu::RenderPipeline>,
+    /// Nur Tests/Statistik: immer genau diese Variante (`__with_variant`,
+    /// `__with_overrides`, `__from_wgsl`).
+    forced: Option<Variant>,
+    /// Index der Variante des letzten Renders (`__last_variant`).
+    last_variant: AtomicUsize,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     uniforms: wgpu::Buffer,
+    /// Geometrie (`Geo`, Binding 5, Vertex + Fragment).
+    geo: wgpu::Buffer,
+    /// Lokale Masken (`Masks`, Binding 6).
+    masks: wgpu::Buffer,
     /// HSL-Mischer-Tabelle (`HslLut`, Binding 3).
     hsl_lut: wgpu::Buffer,
     /// Tonkurven-LUT gepackt als 257x1 `Rg8Unorm` (`packed_curve_lut`,
@@ -77,92 +95,177 @@ pub struct Developer {
     curve_state: Mutex<LutState>,
 }
 
+/// Was `build` an Pipelines anlegt.
+enum Bau<'a> {
+    /// Alle Varianten im Ausgabeformat, dazu die Uber-Variante im
+    /// Readback-Format, falls es abweicht (`new`).
+    Alle,
+    /// Genau eine Pipeline im Readback-Format, immer benutzt; `extra` sind
+    /// zusaetzliche Override-Konstanten (z. B. `HSL_STAGE`).
+    Eine {
+        variante: Variant,
+        extra: &'a [(&'a str, f64)],
+    },
+    /// Genau eine Pipeline aus fremdem WGSL ohne Override-Konstanten
+    /// (`__from_wgsl`), im Platz der Uber-Variante.
+    Quelle(&'a str),
+}
+
 impl Developer {
     pub fn new(gpu: &Gpu, out_format: wgpu::TextureFormat) -> Developer {
-        Self::build(gpu, out_format, &[])
+        Self::build(gpu, out_format, Bau::Alle)
     }
 
-    /// Nur fuer Tests: Pipeline mit gesetzten WGSL-`override`-Konstanten
-    /// (z. B. `("HSL_STAGE", 0.0)` schaltet Stufe 7/7b ab). Ausgabeformat
-    /// `Rgba8Unorm`. Produktionscode setzt nie eine Override-Konstante.
+    /// Nur fuer Tests: Uber-Variante mit zusaetzlich gesetzten WGSL-
+    /// `override`-Konstanten (z. B. `("HSL_STAGE", 0.0)` schaltet Stufe
+    /// 7/7b ab). Ausgabeformat `Rgba8Unorm`. Die Produktion setzt nur die
+    /// Varianten-Schalter (`Variant::overrides`), nie `HSL_STAGE`.
     #[doc(hidden)]
     pub fn __with_overrides(gpu: &Gpu, constants: &[(&str, f64)]) -> Developer {
-        Self::build(gpu, READBACK_FORMAT, constants)
+        Self::build(
+            gpu,
+            READBACK_FORMAT,
+            Bau::Eine {
+                variante: Variant::UBER,
+                extra: constants,
+            },
+        )
     }
 
-    fn build(gpu: &Gpu, out_format: wgpu::TextureFormat, constants: &[(&str, f64)]) -> Developer {
+    /// Nur fuer Tests: baut genau die Variante `v` (Ausgabeformat
+    /// `Rgba8Unorm`) und rendert immer mit ihr, auch wenn die Parameter
+    /// eine andere verlangen.
+    #[doc(hidden)]
+    pub fn __with_variant(gpu: &Gpu, v: Variant) -> Developer {
+        Self::build(
+            gpu,
+            READBACK_FORMAT,
+            Bau::Eine {
+                variante: v,
+                extra: &[],
+            },
+        )
+    }
+
+    /// Nur fuer `tests/shader_stats.rs`: eine Pipeline aus `wgsl` (statt
+    /// `develop_wgsl()`) ohne Override-Konstanten, Ausgabeformat
+    /// `Rgba8Unorm`. `__last_variant` meldet dann `Variant::UBER`.
+    #[doc(hidden)]
+    pub fn __from_wgsl(gpu: &Gpu, wgsl: &str) -> Developer {
+        Self::build(gpu, READBACK_FORMAT, Bau::Quelle(wgsl))
+    }
+
+    /// Nur fuer Tests und Messung: Variante des letzten `render*`.
+    #[doc(hidden)]
+    pub fn __last_variant(&self) -> Variant {
+        Variant::ALL[self.last_variant.load(Ordering::Relaxed)]
+    }
+
+    fn build(gpu: &Gpu, out_format: wgpu::TextureFormat, bau: Bau<'_>) -> Developer {
         let device = &gpu.device;
+        let quelle = match bau {
+            Bau::Quelle(wgsl) => wgsl.to_owned(),
+            _ => develop_wgsl(),
+        };
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("develop.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(develop_wgsl().into()),
+            source: wgpu::ShaderSource::Wgsl(quelle.into()),
         });
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("develop-bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(
-                            std::mem::size_of::<Uniforms>() as u64
-                        ),
+        let layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("develop-bgl"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: wgpu::BufferSize::new(
+                                std::mem::size_of::<Uniforms>() as u64,
+                            ),
+                        },
+                        count: None,
                     },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
                     },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(
-                            std::mem::size_of::<HslLut>() as u64
-                        ),
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
                     },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: wgpu::BufferSize::new(
+                                std::mem::size_of::<HslLut>() as u64
+                            ),
+                        },
+                        count: None,
                     },
-                    count: None,
-                },
-            ],
-        });
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 4,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    // Geo: der Vertex-Shader liest die UV-Matrix, der Fragment-
+                    // Shader Linse und Flags.
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 5,
+                        visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: wgpu::BufferSize::new(
+                                std::mem::size_of::<Geo>() as u64
+                            ),
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 6,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: wgpu::BufferSize::new(
+                                std::mem::size_of::<Masks>() as u64
+                            ),
+                        },
+                        count: None,
+                    },
+                ],
+            });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("develop-pl"),
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let make = |format: wgpu::TextureFormat| {
+        let make = |format: wgpu::TextureFormat, label: &str, constants: &[(&str, f64)]| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("develop"),
+                label: Some(label),
                 layout: Some(&pipeline_layout),
                 vertex: wgpu::VertexState {
                     module: &module,
                     entry_point: Some("vs_main"),
+                    // Der Vertex-Shader liest keine Override-Konstante.
                     compilation_options: Default::default(),
                     buffers: &[],
                 },
@@ -186,8 +289,33 @@ impl Developer {
                 cache: None,
             })
         };
-        let pipeline = make(out_format);
-        let readback_pipeline = (out_format != READBACK_FORMAT).then(|| make(READBACK_FORMAT));
+        // Override-Konstanten sind seit N4 Produktion: jede Variante setzt
+        // MASK_STAGE und TCA_STAGE (`Variant::overrides`).
+        let mit_variante = |format, v: Variant, extra: &[(&str, f64)]| {
+            let mut c = v.overrides();
+            c.extend_from_slice(extra);
+            make(format, v.label(), &c)
+        };
+        let mut pipelines: [Option<wgpu::RenderPipeline>; Variant::COUNT] = Default::default();
+        let mut readback_pipeline = None;
+        let mut forced = None;
+        match bau {
+            Bau::Alle => {
+                for v in Variant::ALL {
+                    pipelines[v.index()] = Some(mit_variante(out_format, v, &[]));
+                }
+                readback_pipeline = (out_format != READBACK_FORMAT)
+                    .then(|| mit_variante(READBACK_FORMAT, Variant::UBER, &[]));
+            }
+            Bau::Eine { variante, extra } => {
+                pipelines[variante.index()] = Some(mit_variante(out_format, variante, extra));
+                forced = Some(variante);
+            }
+            Bau::Quelle(_) => {
+                pipelines[Variant::UBER.index()] = Some(make(out_format, "develop-wgsl", &[]));
+                forced = Some(Variant::UBER);
+            }
+        }
         // Wie WebGL: CLAMP_TO_EDGE, LINEAR fuer Min- und Mag-Filter, keine Mipmaps.
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("develop-sampler"),
@@ -206,6 +334,18 @@ impl Developer {
                 [1, 1],
             )),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let geo = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("develop-geo"),
+            size: std::mem::size_of::<Geo>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let masks = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("develop-masks"),
+            size: std::mem::size_of::<Masks>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
         let hsl_lut = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("develop-hsl-lut"),
@@ -231,11 +371,15 @@ impl Developer {
         );
         let curve_view = curve_lut.create_view(&wgpu::TextureViewDescriptor::default());
         Developer {
-            pipeline,
+            pipelines,
             readback_pipeline,
+            forced,
+            last_variant: AtomicUsize::new(Variant::UBER.index()),
             layout,
             sampler,
             uniforms,
+            geo,
+            masks,
             hsl_lut,
             curve_lut,
             curve_view,
@@ -308,16 +452,7 @@ impl Developer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("develop"),
             });
-        self.encode(
-            gpu,
-            &self.pipeline,
-            &mut encoder,
-            src,
-            p,
-            target,
-            size,
-            None,
-        );
+        self.encode(gpu, None, &mut encoder, src, p, target, size, None);
         gpu.queue.submit([encoder.finish()]);
         Ok(())
     }
@@ -343,16 +478,7 @@ impl Developer {
             });
         let platz = timer.freier_platz();
         let writes = platz.map(|i| timer.timestamp_writes(i));
-        self.encode(
-            gpu,
-            &self.pipeline,
-            &mut encoder,
-            src,
-            p,
-            target,
-            size,
-            writes,
-        );
+        self.encode(gpu, None, &mut encoder, src, p, target, size, writes);
         if let Some(i) = platz {
             timer.resolve(i, &mut encoder);
         }
@@ -364,6 +490,8 @@ impl Developer {
     }
 
     /// Rendert in Quellgroesse und liest RGBA8 zurueck (Zeilen von oben).
+    /// Weicht das Ausgabeformat von `Rgba8Unorm` ab, rendert die Uber-
+    /// Variante im Readback-Format, sonst die spezifische Variante.
     ///
     /// Fehler beim Abbilden oder Warten werden `Readback`, ausser das Geraet
     /// ist inzwischen verloren (`DeviceLost`).
@@ -402,13 +530,21 @@ impl Developer {
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-        let pipeline = self.readback_pipeline.as_ref().unwrap_or(&self.pipeline);
         let mut encoder = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("develop-readback"),
             });
-        self.encode(gpu, pipeline, &mut encoder, src, p, &view, [w, h], None);
+        self.encode(
+            gpu,
+            self.readback_pipeline.as_ref(),
+            &mut encoder,
+            src,
+            p,
+            &view,
+            [w, h],
+            None,
+        );
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &target,
@@ -460,11 +596,33 @@ impl Developer {
         Ok(out)
     }
 
+    /// Pipeline fuer gepackte Parameter: die erzwungene Variante, sonst die
+    /// spezifischste gebaute (`Variant::for_params`), sonst Uber. Merkt
+    /// sich die Wahl fuer `__last_variant`.
+    fn pipeline_fuer(&self, geo: &Geo, masks: &Masks) -> &wgpu::RenderPipeline {
+        let wunsch = self
+            .forced
+            .unwrap_or_else(|| Variant::for_params(geo, masks));
+        let (v, pipeline) = match &self.pipelines[wunsch.index()] {
+            Some(p) => (wunsch, p),
+            None => (
+                Variant::UBER,
+                self.pipelines[Variant::UBER.index()]
+                    .as_ref()
+                    .expect("Uber-Variante ist immer gebaut"),
+            ),
+        };
+        self.last_variant.store(v.index(), Ordering::Relaxed);
+        pipeline
+    }
+
+    /// `readback`: Uber-Pipeline im Readback-Format (`render_to_rgba8` bei
+    /// abweichendem Ausgabeformat), sonst die Variante nach `pipeline_fuer`.
     #[allow(clippy::too_many_arguments)]
     fn encode(
         &self,
         gpu: &Gpu,
-        pipeline: &wgpu::RenderPipeline,
+        readback: Option<&wgpu::RenderPipeline>,
         encoder: &mut wgpu::CommandEncoder,
         src: &SourceTexture,
         p: &DevelopParams,
@@ -475,6 +633,21 @@ impl Developer {
         let uniforms = Uniforms::new(p, size);
         gpu.queue
             .write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&uniforms));
+        // Geo und Masks bei jedem Render (Upload nur bei Aenderung: Task 7).
+        let geo = Geo::new(p, src.width, src.height);
+        let masks = pack_masks(&p.masks);
+        gpu.queue
+            .write_buffer(&self.geo, 0, bytemuck::bytes_of(&geo));
+        gpu.queue
+            .write_buffer(&self.masks, 0, bytemuck::bytes_of(&masks));
+        let pipeline = match readback {
+            Some(r) => {
+                self.last_variant
+                    .store(Variant::UBER.index(), Ordering::Relaxed);
+                r
+            }
+            None => self.pipeline_fuer(&geo, &masks),
+        };
         gpu.queue.write_buffer(
             &self.hsl_lut,
             0,
@@ -504,6 +677,14 @@ impl Developer {
                 wgpu::BindGroupEntry {
                     binding: 4,
                     resource: wgpu::BindingResource::TextureView(&self.curve_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: self.geo.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: self.masks.as_entire_binding(),
                 },
             ],
         });
