@@ -5,6 +5,20 @@
 
 use bytemuck::{Pod, Zeroable};
 use lumen_core::adjustments::{Adjustments, HSL_SIGMA, HslAxis, normalize_process_version};
+use lumen_core::lens::LensCorrection;
+use lumen_core::mask::MaskInstance;
+use lumen_core::transform::{CropRect, crop_output_size};
+
+/// Geometrie eines Render-Durchlaufs (N4): Zuschnitt, Begradigung und
+/// Objektivkorrektur. `Default` = Identitaet (kein Zuschnitt, Winkel 0,
+/// Linse 0).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Geometry {
+    pub crop: CropRect,
+    /// Begradigungswinkel in Grad wie `transform.angle` im Edit-State.
+    pub straighten_angle: f64,
+    pub lens: LensCorrection,
+}
 
 /// Parameter eines Render-Durchlaufs. Die Prozessversion ist normalisiert
 /// (fehlend = PV1 wie `normalizeProcessVersion` im Edit-State).
@@ -14,16 +28,24 @@ pub struct DevelopParams {
     /// Original anzeigen: der Shader gibt die Quelle zurueck (`shaders.ts:283`),
     /// Regler, HSL und Kurve wirken nicht. Nicht im Verlauf (Store `set_bypass`).
     pub bypass: bool,
+    /// Zuschnitt, Winkel, Linse (N4). Bis Task 2 rendert der Shader sie
+    /// noch nicht; `output_size` folgt dem Zuschnitt schon.
+    pub geometry: Geometry,
+    /// Lokale Masken in Listenreihenfolge (N4, Shader ab Task 2).
+    pub masks: Vec<MaskInstance>,
 }
 
 impl DevelopParams {
-    /// Kopiert die Regler; `process_version` danach immer `Some`, `bypass` aus.
+    /// Kopiert die Regler; `process_version` danach immer `Some`, `bypass`
+    /// aus, Geometrie Identitaet, keine Masken.
     pub fn from_adjustments(a: &Adjustments) -> DevelopParams {
         let mut adjustments = a.clone();
         adjustments.process_version = Some(normalize_process_version(a.process_version));
         DevelopParams {
             adjustments,
             bypass: false,
+            geometry: Geometry::default(),
+            masks: Vec::new(),
         }
     }
 
@@ -31,6 +53,26 @@ impl DevelopParams {
     pub fn with_bypass(self, b: bool) -> Self {
         DevelopParams { bypass: b, ..self }
     }
+
+    /// Gleiche Regler mit Geometrie `g`.
+    pub fn with_geometry(self, g: Geometry) -> Self {
+        DevelopParams {
+            geometry: g,
+            ..self
+        }
+    }
+
+    /// Gleiche Regler mit den Masken `m`.
+    pub fn with_masks(self, m: Vec<MaskInstance>) -> Self {
+        DevelopParams { masks: m, ..self }
+    }
+}
+
+/// Groesse des Ausgabeziels in Pixeln fuer eine Quelle `src_w` x `src_h`:
+/// `crop_output_size` des Zuschnitts (Identitaet = Quellgroesse).
+pub fn output_size(src_w: u32, src_h: u32, p: &DevelopParams) -> [u32; 2] {
+    let s = crop_output_size(src_w, src_h, &p.geometry.crop);
+    [s.width, s.height]
 }
 
 /// Uniform-Puffer fuer `develop.wgsl` (`struct Params`), 160 Byte. Layout
@@ -273,6 +315,40 @@ mod tests {
         assert_eq!(size_of::<Uniforms>(), 160);
         assert_eq!(offset_of!(Uniforms, tone_curve_active), 44);
         assert_eq!(offset_of!(Uniforms, bypass), 56);
+    }
+
+    #[test]
+    fn ausgabegroesse_folgt_crop() {
+        let crop = CropRect {
+            x0: 0.1,
+            y0: 0.15,
+            x1: 0.85,
+            y1: 0.9,
+        };
+        let p =
+            DevelopParams::from_adjustments(&Adjustments::new_image()).with_geometry(Geometry {
+                crop,
+                ..Geometry::default()
+            });
+        let erwartet = crop_output_size(2560, 1706, &crop);
+        assert_eq!(
+            output_size(2560, 1706, &p),
+            [erwartet.width, erwartet.height]
+        );
+        assert_ne!(output_size(2560, 1706, &p), [2560, 1706]);
+        let identitaet = DevelopParams::from_adjustments(&Adjustments::new_image());
+        assert_eq!(output_size(2560, 1706, &identitaet), [2560, 1706]);
+    }
+
+    #[test]
+    fn from_adjustments_ohne_geometrie() {
+        let p = DevelopParams::from_adjustments(&Adjustments::new_image());
+        assert_eq!(p.geometry, Geometry::default());
+        assert!(p.geometry.crop.is_identity());
+        assert_eq!(p.geometry.straighten_angle, 0.0);
+        assert_eq!(p.geometry.lens, LensCorrection::default());
+        assert!(p.masks.is_empty());
+        assert!(!p.bypass);
     }
 
     fn s_kurve() -> ToneCurve {

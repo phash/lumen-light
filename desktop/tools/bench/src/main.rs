@@ -4,7 +4,8 @@
 //! Aufruf: `lumen-bench [--runs N] [--out bench.json] [--gate reference|testbox]
 //! [--allow-software] [--preview-only] <dateien...>`
 //!
-//! `--allow-software` laesst `core_p95` auf Software-Adaptern (WARP, lavapipe)
+//! `--allow-software` laesst die Frame-Gates (`core_p95`, `edit_p95`,
+//! `heavy_p95`, `heavy_drag_p95`) auf Software-Adaptern (WARP, lavapipe)
 //! oder ohne Zeitstempel als SKIP durch; ohne den Schalter ist das ein Fehler.
 //!
 //! `--gate <profil>` (Ruling 12) braucht genau eine Datei und endet mit
@@ -133,6 +134,9 @@ fn bench_result(
         timestamps: device_timestamps(gpu.device.features()),
         frame_error: frame.as_ref().err().cloned(),
         drag_p95_ms: frame.as_ref().ok().and_then(|f| f.drag_p95_ms),
+        edit_p95_ms: frame.as_ref().ok().and_then(|f| f.edit_p95_ms),
+        heavy_p95_ms: frame.as_ref().ok().and_then(|f| f.heavy_p95_ms),
+        heavy_drag_p95_ms: frame.as_ref().ok().and_then(|f| f.heavy_drag_p95_ms),
         adapter: gpu.adapter_summary(),
     }
 }
@@ -216,6 +220,9 @@ fn run_gate(args: &Args, profile: GateProfile) -> ExitCode {
             "editable_target_ms": l.editable_target_ms,
             "full_ms": l.full_ms,
             "core_p95_ms": l.core_p95_ms,
+            "edit_p95_ms": l.edit_p95_ms,
+            "heavy_p95_ms": l.heavy_p95_ms,
+            "heavy_drag_p95_ms": l.heavy_drag_p95_ms,
         },
         "passed": report.failures.is_empty(),
         "retried": first.is_some(),
@@ -235,6 +242,9 @@ fn run_gate(args: &Args, profile: GateProfile) -> ExitCode {
         "full_ms": result.full_ms.map(measure::round2),
         "core_p95_ms": result.core_p95_ms.map(measure::round2),
         "drag_p95_ms": result.drag_p95_ms.map(measure::round2),
+        "edit_p95_ms": result.edit_p95_ms.map(measure::round2),
+        "heavy_p95_ms": result.heavy_p95_ms.map(measure::round2),
+        "heavy_drag_p95_ms": result.heavy_drag_p95_ms.map(measure::round2),
         "drag_edge": frame_json.get("drag_edge").cloned().unwrap_or(Value::Null),
         "files": [file.json],
         "frame": frame_json,

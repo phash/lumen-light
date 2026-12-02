@@ -8,10 +8,13 @@
 //! `GpuTimer` misst die GPU-Zeit des Develop-Passes (`core_p95`),
 //! `ReadbackPass` liest Ausgabe oder ein Texel asynchron zurueck (Auto-Ton/WB,
 //! Pipette). `DevelopParams::bypass` zeigt das Original (Ausgabe = Quelle).
+//! `frame_sets` haelt die N4-Frame-Sets `FRAME_EDIT` und `heavy` fuer
+//! `lumen-bench` und `LUMEN_DIAG=frames`.
 
 pub mod adapter;
 mod device;
 mod error;
+pub mod frame_sets;
 mod half;
 mod histogram;
 mod params;
@@ -25,7 +28,8 @@ pub use device::{Gpu, SourceTexture, TIMER_FEATURES};
 pub use error::GpuError;
 pub use histogram::{GPU_HISTOGRAM_BINS, GPU_HISTOGRAM_BYTES, GpuHistogram, HistogramPass};
 pub use params::{
-    DevelopParams, HSL_CENTERS, HSL_LUT_SIZE, HslLut, PendingStage, Uniforms, pending_stages,
+    DevelopParams, Geometry, HSL_CENTERS, HSL_LUT_SIZE, HslLut, PendingStage, Uniforms,
+    output_size, pending_stages,
 };
 pub use pipeline::Developer;
 pub use readback::{ReadbackData, ReadbackPass};

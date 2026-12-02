@@ -9,6 +9,12 @@
 //! Die Frame-Messung laeuft zweimal mit je eigenem `GpuTimer`: auf dem Proxy
 //! (`core_p95`, Gate) und auf dem Drag-Proxy (`drag_p95`, nur Diagnose,
 //! Spec N3 „Drag-Proxy“).
+//!
+//! N4 (Builder-Ruling 1): die Frame-Sets `FRAME_EDIT` (`edit_p95`) und
+//! `heavy` (`heavy_p95`, `heavy_drag_p95`) aus `lumen_gpu::frame_sets` sind
+//! harte Gates. Bis Task 2 Geometrie und Masken in den Shader bringt, werden
+//! sie nicht gemessen: die JSON-Bloecke tragen `SETS_PENDING`, das Gate
+//! meldet FEHLER „fehlt“.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -16,7 +22,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lumen_core::adjustments::Adjustments;
-use lumen_gpu::{DevelopParams, Developer, Gpu, GpuTimer, SourceTexture, pending_stages};
+use lumen_gpu::{
+    DevelopParams, Developer, Gpu, GpuTimer, SourceTexture, output_size, pending_stages,
+};
 use lumen_raw::{
     DecoderRegistry, EmbeddedPreview, OpenOptions, RawSource, Rgb16Image, StageEvent,
     box_downscale, decode_preview_rgba8, drag_proxy_long_edge, open_staged,
@@ -38,6 +46,13 @@ const SETS_JSON: &str = include_str!("../../../../tests-fixtures/goldens/sets.js
 /// Beschreibung der Frame-Einstellungen fuer das JSON.
 pub const FRAME_ADJUSTMENTS: &str =
     "combo-pv2 + vibrance 0.3 + HSL aus hsl-mix + Kurve aus curve-s";
+/// Beschreibung von `FRAME_EDIT` fuer das JSON.
+pub const FRAME_EDIT_DESC: &str = "Basis + Linse nikon-d7100-dx-wide + 1 Verlauf + 1 Radial";
+/// Beschreibung von `heavy` fuer das JSON.
+pub const HEAVY_DESC: &str =
+    "Basis + Linse nikon-d7100-dx-wide + TCA 0.6/-0.6 + 4 Verlaeufe + 4 Radial";
+/// Grund, warum `edit`/`heavy`/`heavy_drag` vor Task 2 fehlen.
+pub const SETS_PENDING: &str = "Geometrie/Masken noch nicht im Shader (Task 2)";
 
 /// Median (bei gerader Anzahl Mittel der beiden mittleren Werte).
 pub fn median(v: &[f64]) -> f64 {
@@ -279,6 +294,31 @@ pub struct FrameMeasure {
     pub core_p95_ms: Option<f64>,
     /// p95 auf dem Drag-Proxy (eigener `GpuTimer`), nur Diagnose.
     pub drag_p95_ms: Option<f64>,
+    /// p95 von `FRAME_EDIT` auf dem Proxy (Gate).
+    pub edit_p95_ms: Option<f64>,
+    /// p95 von `heavy` auf dem Proxy (Gate, 9,6 ms).
+    pub heavy_p95_ms: Option<f64>,
+    /// p95 von `heavy` auf dem Drag-Proxy (Gate).
+    pub heavy_drag_p95_ms: Option<f64>,
+}
+
+/// Bloecke `edit`, `heavy`, `heavy_drag` ohne Messung (je `p95_ms`,
+/// `wall_ms_p50`, `variant`): alle Werte `null`, `error` = Grund. `variant`
+/// bleibt `null`, bis Task 2 `Variant` einfuehrt.
+pub fn new_series_pending(grund: &str) -> Value {
+    let block = json!({
+        "p95_ms": null,
+        "wall_ms_p50": null,
+        "variant": null,
+        "error": grund,
+    });
+    json!({
+        "edit": block.clone(),
+        "edit_set": FRAME_EDIT_DESC,
+        "heavy": block.clone(),
+        "heavy_drag": block,
+        "heavy_set": HEAVY_DESC,
+    })
 }
 
 /// Zeiten einer Frame-Serie auf einer Quelle.
@@ -291,19 +331,21 @@ struct FrameTimes {
 
 /// Rendert `FRAME_WARMUP + FRAME_RENDERS` Frames von `img` mit eigenem
 /// `GpuTimer` (p95 der letzten 30 Frames) und misst die Wandzeit je Render
-/// inkl. `poll(Wait)`.
+/// inkl. `poll(Wait)`. Das Ziel hat `output_size(img, base)`; Geometrie und
+/// Masken von `base` bleiben je Frame gleich.
 fn time_frames(
     gpu: &Gpu,
     dev: &Developer,
     img: &Rgb16Image,
-    base: &Adjustments,
+    base: &DevelopParams,
 ) -> Result<FrameTimes, String> {
     let src = SourceTexture::upload(gpu, img).map_err(|e| e.to_string())?;
+    let size = output_size(img.width, img.height, base);
     let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("bench-target"),
         size: wgpu::Extent3d {
-            width: img.width,
-            height: img.height,
+            width: size[0],
+            height: size[1],
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
@@ -314,7 +356,6 @@ fn time_frames(
         view_formats: &[],
     });
     let view = target.create_view(&wgpu::TextureViewDescriptor::default());
-    let size = [img.width, img.height];
     let mut timer = GpuTimer::new(gpu);
     let mut wall = Vec::with_capacity(FRAME_RENDERS);
     let mut timed = 0;
@@ -325,11 +366,8 @@ fn time_frames(
             t.invalidate();
         }
         // Wie ein Regler-Zug: Belichtung um combo-pv2 herum, Stufen bleiben an.
-        let a = Adjustments {
-            exposure: base.exposure + ((i % 21) as f64 - 10.0) / 100.0,
-            ..base.clone()
-        };
-        let p = DevelopParams::from_adjustments(&a);
+        let mut p = base.clone();
+        p.adjustments.exposure = base.adjustments.exposure + ((i % 21) as f64 - 10.0) / 100.0;
         let t = Instant::now();
         match timer.as_mut() {
             Some(timer) => dev.render_timed(gpu, &src, &p, &view, size, timer),
@@ -360,19 +398,22 @@ const FRAME_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// (letzte 30 Frames), daneben Wandzeit je Render inkl. `poll(Wait)`.
 /// Danach dieselbe Serie auf dem Drag-Proxy (`drag_proxy_long_edge`,
 /// `box_downscale` aus dem Proxy) mit eigenem Timer: `drag_p95`, nicht im Gate.
+///
+/// `FRAME_EDIT` und `heavy` werden bis Task 2 nicht gemessen
+/// (`SETS_PENDING`, Builder-Ruling 1): `None` in allen drei Feldern.
 pub fn bench_frame(gpu: &Gpu, proxy: &Rgb16Image) -> Result<FrameMeasure, String> {
-    let base = frame_adjustments()?;
-    let pending = pending_stages(&base);
+    let a = frame_adjustments()?;
+    let pending = pending_stages(&a);
     if !pending.is_empty() {
         return Err(format!("Stufen fehlen im Shader: {pending:?}"));
     }
+    let base = DevelopParams::from_adjustments(&a);
     let dev = Developer::new(gpu, FRAME_FORMAT);
     let voll = time_frames(gpu, &dev, proxy, &base)?;
     let drag_edge = drag_proxy_long_edge(proxy.width.max(proxy.height));
     let drag_img = box_downscale(proxy, drag_edge);
     let drag = time_frames(gpu, &dev, &drag_img, &base)?;
-    Ok(FrameMeasure {
-        json: json!({
+    let mut json = json!({
             "proxy": [proxy.width, proxy.height],
             "renders": FRAME_RENDERS,
             "adjustments": FRAME_ADJUSTMENTS,
@@ -388,9 +429,18 @@ pub fn bench_frame(gpu: &Gpu, proxy: &Rgb16Image) -> Result<FrameMeasure, String
             "drag_wall_ms_p50": round2(median(&drag.wall)),
             "method": "core_p95: GpuTimer (TIMESTAMP_QUERY um den Develop-Pass), p95 der letzten 30 Frames; gpu_wall: render + submit + device.poll(Wait); drag_*: gleiche Serie auf dem Drag-Proxy mit eigenem GpuTimer, nur Diagnose",
             "adapter": adapter_json(gpu),
-        }),
+    });
+    if let (Some(o), Value::Object(neu)) = (json.as_object_mut(), new_series_pending(SETS_PENDING))
+    {
+        o.extend(neu);
+    }
+    Ok(FrameMeasure {
+        json,
         core_p95_ms: voll.p95_ms,
         drag_p95_ms: drag.p95_ms,
+        edit_p95_ms: None,
+        heavy_p95_ms: None,
+        heavy_drag_p95_ms: None,
     })
 }
 
@@ -585,10 +635,8 @@ mod tests {
         assert!(FRAME_ADJUSTMENTS.ends_with("+ Kurve aus curve-s"));
     }
 
-    #[test]
-    fn drag_messung_nicht_im_gate() {
-        use crate::gate::{BenchResult, GateProfile, check_gate};
-        let r = BenchResult {
+    fn uhd630_ergebnis() -> crate::gate::BenchResult {
+        crate::gate::BenchResult {
             preview_ms: Some(100.0),
             editable_ms: Some(400.0),
             full_ms: Some(1200.0),
@@ -596,16 +644,53 @@ mod tests {
             timestamps: true,
             frame_error: None,
             drag_p95_ms: Some(50.0),
+            edit_p95_ms: Some(6.0),
+            heavy_p95_ms: Some(7.0),
+            heavy_drag_p95_ms: Some(4.0),
             adapter: lumen_gpu::AdapterSummary {
                 name: "Intel(R) UHD Graphics 630 (CFL GT2)".to_string(),
                 device_type: wgpu::DeviceType::IntegratedGpu,
                 backend: wgpu::Backend::Vulkan,
                 software: false,
             },
-        };
-        let rep = check_gate(&r, &GateProfile::Testbox.limits());
+        }
+    }
+
+    #[test]
+    fn drag_messung_nicht_im_gate() {
+        use crate::gate::{GateProfile, check_gate};
+        let rep = check_gate(&uhd630_ergebnis(), &GateProfile::Testbox.limits());
         assert!(rep.failures.is_empty(), "{:?}", rep.failures);
         assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+    }
+
+    #[test]
+    fn heavy_drag_ist_im_gate() {
+        use crate::gate::{GateProfile, check_gate};
+        let mut r = uhd630_ergebnis();
+        r.heavy_drag_p95_ms = Some(50.0);
+        let rep = check_gate(&r, &GateProfile::Testbox.limits());
+        assert_eq!(rep.failures.len(), 1, "{:?}", rep.failures);
+        assert!(
+            rep.failures[0].starts_with("FEHLER heavy_drag_p95"),
+            "{}",
+            rep.failures[0]
+        );
+    }
+
+    #[test]
+    fn variante_null_vor_task_2() {
+        // Vor Task 2 gibt es keine Variante und keine Messung der neuen Sets:
+        // Bloecke mit null-Werten und dem Grund, das Gate meldet FEHLER.
+        let v = new_series_pending(SETS_PENDING);
+        for block in ["edit", "heavy", "heavy_drag"] {
+            let b = &v[block];
+            assert!(b.is_object(), "Block {block} fehlt: {v}");
+            assert!(b.get("variant").is_some_and(Value::is_null), "{block}: {b}");
+            assert!(b["p95_ms"].is_null() && b["wall_ms_p50"].is_null(), "{b}");
+            assert_eq!(b["error"], SETS_PENDING, "{b}");
+        }
+        assert!(SETS_PENDING.contains("Task 2"));
     }
 
     #[test]
