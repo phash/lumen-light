@@ -695,7 +695,7 @@ mod tests {
             variant: Variant::UBER,
         };
         let b = series_json(&t);
-        assert_eq!(b["variant"], "develop-m1-t1");
+        assert_eq!(b["variant"], "develop-m1-t1-l1");
         assert_eq!(b["p95_ms"], 7.46);
         assert_eq!(b["wall_ms_p50"], 9.0);
         assert_eq!(b["timed_frames"], 30);
@@ -706,7 +706,7 @@ mod tests {
             ..t
         });
         assert!(ohne["p95_ms"].is_null());
-        assert_eq!(ohne["variant"], "develop-m0-t0");
+        assert_eq!(ohne["variant"], "develop-m0-t0-l0");
     }
 
     #[test]

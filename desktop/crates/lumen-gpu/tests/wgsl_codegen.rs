@@ -233,7 +233,7 @@ fn koerper_ohne_eigene_konstanten() {
         );
     }
     // Eigene Pipeline-Konstanten: der Test-Schalter fuer Stufe 7/7b und die
-    // beiden Varianten-Schalter (N4, `Variant::overrides`).
+    // drei Varianten-Schalter (N4, `Variant::overrides`).
     let overrides: Vec<&str> = code
         .lines()
         .map(str::trim)
@@ -245,6 +245,7 @@ fn koerper_ohne_eigene_konstanten() {
             "override HSL_STAGE: bool = true;",
             "override MASK_STAGE: bool = true;",
             "override TCA_STAGE: bool = true;",
+            "override LENS_STAGE: bool = true;",
         ],
         "override-Deklarationen im Koerper"
     );

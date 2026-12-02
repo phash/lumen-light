@@ -69,6 +69,22 @@ fn maske(shape: MaskShape, local_adj: LocalAdjustments) -> MaskInstance {
     }
 }
 
+/// Parameter, die genau die Stufen von `v` brauchen: Masken (FRAME_EDIT-
+/// Masken), Linse (Profil-Linse), TCA (nur mit Linsenstufe waehlbar, weil
+/// TCA die Verzeichnungsrechnung einschaltet). Eine Variante mit TCA ohne
+/// Linse deckt nur Parameter ohne Linse ab.
+fn params_fuer(v: Variant) -> DevelopParams {
+    let mut p = basis();
+    if v.masks {
+        p = p.with_masks(frame_sets::frame_edit(basis()).masks);
+    }
+    if v.lens {
+        let tca = if v.tca { (0.6, -0.6) } else { (0.0, 0.0) };
+        p = p.with_geometry(linse(-0.7, 0.3, tca.0, tca.1));
+    }
+    p
+}
+
 #[test]
 fn varianten_gleich_uber() {
     let gpu = gpu_fuer_test();
@@ -76,56 +92,42 @@ fn varianten_gleich_uber() {
     let uber = Developer::__with_variant(gpu, Variant::UBER);
     let rendere =
         |dev: &Developer, p: &DevelopParams| dev.render_to_rgba8(gpu, &src, p).expect("Rendern");
-    // Ohne Masken und TCA (Verzeichnung und Vignette laufen in jeder Variante).
-    let ohne = basis().with_geometry(linse(-0.7, 0.3, 0.0, 0.0));
-    // Nur Masken: FRAME_EDIT (Linse ohne TCA, 1 Verlauf + 1 Radial).
-    let nur_masken = frame_sets::frame_edit(basis());
-    // Nur TCA.
-    let nur_tca = basis().with_geometry(linse(-0.7, 0.3, 0.6, -0.6));
-    // Beides: heavy.
-    let beides = frame_sets::heavy(basis());
-    let faelle = [
-        ("ohne", &ohne, Variant::PLAIN),
-        (
-            "nur Masken",
-            &nur_masken,
-            Variant {
-                masks: true,
-                tca: false,
-            },
-        ),
-        (
-            "nur TCA",
-            &nur_tca,
-            Variant {
-                masks: false,
-                tca: true,
-            },
-        ),
-        ("beides", &beides, Variant::UBER),
-    ];
     let neu = Developer::new(gpu, wgpu::TextureFormat::Rgba8Unorm);
     neu.wait_variants();
-    for (name, p, v) in faelle {
-        assert_eq!(spezifisch(p, w, h), v, "{name}: Variante");
+    assert_eq!(Variant::ALL.len(), 8, "alle 8 Kombinationen");
+    for v in Variant::ALL {
+        let p = params_fuer(v);
+        let name = v.label();
+        // Die spezifischste Variante fuer p ist v, ausser TCA ohne Linse
+        // (dann ohne TCA: p hat keine Linse).
+        let erwartet = Variant {
+            tca: v.tca && v.lens,
+            ..v
+        };
+        assert_eq!(spezifisch(&p, w, h), erwartet, "{name}: Variante");
         let dev = Developer::__with_variant(gpu, v);
-        let a = rendere(&dev, p);
+        let a = rendere(&dev, &p);
         assert_eq!(dev.__last_variant(), v, "{name}");
-        let b = rendere(&uber, p);
+        let b = rendere(&uber, &p);
         assert_eq!(uber.__last_variant(), Variant::UBER, "{name}");
-        assert!(a == b, "{name}: {} weicht von Uber ab", v.label());
-        // Developer::new waehlt dieselbe spezifische Variante.
-        assert!(rendere(&neu, p) == a, "{name}: Developer::new weicht ab");
-        assert_eq!(neu.__last_variant(), v, "{name}: Developer::new");
+        assert!(a == b, "{name} weicht von Uber ab");
+        // Developer::new waehlt die spezifische Variante, gleiche Bytes.
+        assert!(rendere(&neu, &p) == a, "{name}: Developer::new weicht ab");
+        assert_eq!(neu.__last_variant(), erwartet, "{name}: Developer::new");
     }
     // Die Stufen wirken wirklich (sonst prueft der Vergleich nichts).
+    let ohne = basis();
     let ohne_bild = rendere(&uber, &ohne);
+    let linse_bild = rendere(&uber, &basis().with_geometry(linse(-0.7, 0.3, 0.0, 0.0)));
+    assert!(linse_bild != ohne_bild, "Linse ohne Wirkung");
+    let nur_masken = frame_sets::frame_edit(basis());
     let ohne_masken = frame_sets::frame_edit(basis()).with_masks(Vec::new());
     assert!(
         rendere(&uber, &nur_masken) != rendere(&uber, &ohne_masken),
         "Masken ohne Wirkung"
     );
-    assert!(rendere(&uber, &nur_tca) != ohne_bild, "TCA ohne Wirkung");
+    let nur_tca = basis().with_geometry(linse(-0.7, 0.3, 0.6, -0.6));
+    assert!(rendere(&uber, &nur_tca) != linse_bild, "TCA ohne Wirkung");
 }
 
 #[test]

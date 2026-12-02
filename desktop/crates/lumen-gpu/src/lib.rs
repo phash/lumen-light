@@ -12,9 +12,9 @@
 //! `lumen-bench` und `LUMEN_DIAG=frames`. Geometrie (Crop, Winkel, Linse)
 //! und lokale Masken gehen als eigene Uniform-Puffer `Geo` (Bindung 5) und
 //! `Masks` (Bindung 6, `pack_masks`) in den Shader; `Variant` waehlt je
-//! Render die spezifischste fertige Pipeline (`MASK_STAGE`, `TCA_STAGE`);
-//! `Developer::new` baut nur die Uber-Variante sofort, die uebrigen der
-//! Thread `lumen-pipelines`. Bindung 7 (`mask_raster`) ist die reservierte
+//! Render die spezifischste fertige Pipeline (`MASK_STAGE`, `TCA_STAGE`,
+//! `LENS_STAGE`); `Developer::new` baut nur die Uber-Variante sofort, die
+//! uebrigen der Thread `lumen-pipelines`. Bindung 7 (`mask_raster`) ist die reservierte
 //! Raster-Naht fuer spaetere KI-Masken (Platzhalter, nicht gelesen).
 
 pub mod adapter;

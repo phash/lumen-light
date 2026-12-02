@@ -71,7 +71,9 @@ fn tca(tca_r: f64) -> Geometry {
     }
 }
 
-/// Parameter, fuer die `v` die spezifischste Variante ist.
+/// Parameter fuer die Stufen von `v`: Maske, Linse (Verzeichnung), TCA.
+/// TCA schaltet die Verzeichnungsrechnung ein, ist also nur mit
+/// Linsenstufe waehlbar (`waehlbar`).
 fn params_fuer(v: Variant) -> DevelopParams {
     let mut p = basis();
     if v.masks {
@@ -79,8 +81,27 @@ fn params_fuer(v: Variant) -> DevelopParams {
     }
     if v.tca {
         p = p.with_geometry(tca(0.6));
+    } else if v.lens {
+        p = p.with_geometry(Geometry {
+            lens: LensCorrection {
+                distortion: -0.7,
+                vignette: 0.3,
+                tca_r: 0.0,
+                tca_b: 0.0,
+            },
+            ..Geometry::default()
+        });
     }
     p
+}
+
+/// Variante, die `for_params` fuer `params_fuer(v)` waehlt: TCA bringt die
+/// Linsenstufe mit.
+fn waehlbar(v: Variant) -> Variant {
+    Variant {
+        lens: v.lens || v.tca,
+        ..v
+    }
 }
 
 #[test]
@@ -110,10 +131,11 @@ fn nach_warten_spezifisch() {
     let src = quelle(gpu);
     let dev = Developer::new(gpu, wgpu::TextureFormat::Rgba8Unorm);
     dev.wait_variants();
+    assert_eq!(Variant::ALL.len(), 8);
     for v in Variant::ALL {
         dev.render_to_rgba8(gpu, &src, &params_fuer(v))
             .expect("Rendern");
-        assert_eq!(dev.__last_variant(), v, "{}", v.label());
+        assert_eq!(dev.__last_variant(), waehlbar(v), "{}", v.label());
     }
     // Zweites Warten kehrt sofort zurueck.
     dev.wait_variants();

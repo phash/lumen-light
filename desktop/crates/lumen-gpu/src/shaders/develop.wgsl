@@ -46,10 +46,13 @@ struct Params {
 override HSL_STAGE: bool = true;
 
 // Pipeline-Varianten (N4, `Variant` in variant.rs): die Produktion setzt
-// beide je Pipeline. Aus = Stufe faellt weg; korrekt nur, wenn die
+// alle drei je Pipeline. Aus = Stufe faellt weg; korrekt nur, wenn die
 // Parameter sie nicht brauchen (`Variant::for_params`).
 override MASK_STAGE: bool = true;
 override TCA_STAGE: bool = true;
+// Linse (Leiter Stufe 5): Verzeichnung und Vignette. Aus = ohne beide
+// Zweige und ohne dc/dr2 (das N3-Set hat keine Linse).
+override LENS_STAGE: bool = true;
 
 @group(0) @binding(0) var<uniform> u: Params;
 
@@ -285,7 +288,7 @@ fn fs_main(vin: VsOut) -> @location(0) vec4<f32> {
   let dr2 = dot(dc, dc);
   let kg = geo.lens.x * DISTORTION_GAIN;
   var src_uv = v_uv;
-  if (geo.flags.x != 0u) {
+  if (LENS_STAGE && geo.flags.x != 0u) {
     src_uv = dc * (1.0 + kg * dr2) + 0.5;
   }
   // TCA: R und B mit eigenem Verzeichnungsfaktor, G und A bei src_uv
@@ -410,7 +413,7 @@ fn fs_main(vin: VsOut) -> @location(0) vec4<f32> {
 
   // 8. Vignette mit dem unverzeichneten dc, vor der Schlussklemmung.
   // Uniformer Zweig: ohne Vignette bleibt nur die Klemmung.
-  if (geo.flags.y != 0u) {
+  if (LENS_STAGE && geo.flags.y != 0u) {
     c *= 1.0 + geo.lens.y * VIGNETTE_GAIN * dr2;
   }
   c = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));

@@ -5,9 +5,11 @@
 //! und Spills/Fills von `fs_main` auf stderr aus. Ignoriert: laeuft nur ueber
 //! das Skript, je Variante ein eigener Prozess.
 //!
-//! Varianten (N4 Task 2): `uber`, `plain`, `masks`, `tca` ueber
+//! Varianten (N4 Task 2, Stufe 5 in Task 9): `uber`, `plain` (alles aus,
+//! auch die Linse), `lens` (nur Linse), `masks` (Masken + Linse, die
+//! FRAME_EDIT-Variante), `masks-ohne-linse`, `tca` (TCA + Linse) ueber
 //! `Developer::__with_variant`; `codegen-plain` = derselbe Quelltext, aber
-//! `MASK_STAGE`/`TCA_STAGE` als `const ... = false;` statt `override`
+//! `MASK_STAGE`/`TCA_STAGE`/`LENS_STAGE` als `const ... = false;` statt `override`
 //! (Builder-Ruling 5: Kosten des Override-Mechanismus). `n3` (der Shader
 //! vor N4) gibt es nicht mehr; seine Zahl aus Task 1 (390 Befehle SIMD16)
 //! bleibt die Referenz im Ledger.
@@ -18,13 +20,21 @@ use lumen_gpu::{DevelopParams, Developer, Gpu, SourceTexture, Variant};
 use lumen_raw::Rgb16Image;
 
 /// Varianten, die dieser Stand bauen kann.
-const VARIANTEN: [&str; 5] = ["uber", "plain", "masks", "tca", "codegen-plain"];
+const VARIANTEN: [&str; 7] = [
+    "uber",
+    "plain",
+    "lens",
+    "masks",
+    "masks-ohne-linse",
+    "tca",
+    "codegen-plain",
+];
 
 /// `develop_wgsl()` mit beiden Varianten-Schaltern als Konstante `false`.
 fn codegen_plain() -> String {
     let src = develop_wgsl();
     let mut out = src.clone();
-    for name in ["MASK_STAGE", "TCA_STAGE"] {
+    for name in ["MASK_STAGE", "TCA_STAGE", "LENS_STAGE"] {
         let alt = format!("override {name}: bool = true;");
         assert_eq!(src.matches(&alt).count(), 1, "{alt} fehlt im Shader");
         out = out.replace(&alt, &format!("const {name}: bool = false;"));
@@ -34,12 +44,14 @@ fn codegen_plain() -> String {
 
 /// Genau eine Develop-Pipeline der Variante `name`.
 fn developer(gpu: &Gpu, name: &str) -> Developer {
-    let v = |masks, tca| Developer::__with_variant(gpu, Variant { masks, tca });
+    let v = |masks, tca, lens| Developer::__with_variant(gpu, Variant { masks, tca, lens });
     match name {
-        "uber" => v(true, true),
-        "plain" => v(false, false),
-        "masks" => v(true, false),
-        "tca" => v(false, true),
+        "uber" => v(true, true, true),
+        "plain" => v(false, false, false),
+        "lens" => v(false, false, true),
+        "masks" => v(true, false, true),
+        "masks-ohne-linse" => v(true, false, false),
+        "tca" => v(false, true, true),
         "codegen-plain" => Developer::__from_wgsl(gpu, &codegen_plain()),
         other => panic!("unbekannte Variante {other:?}"),
     }
