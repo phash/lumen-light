@@ -241,6 +241,10 @@ pub trait Renderer: 'static {
     /// Nicht blockierender Geraete-Poll; holt Timer-Ergebnisse ab.
     fn poll(&mut self);
     fn timings(&self) -> FrameTimings;
+    /// Leert die Messfenster beider Timer (`GpuTimer::invalidate`; Messungen
+    /// unterwegs verfallen). Die Diagnose trennt so das N3-Set von
+    /// `FRAME_EDIT`.
+    fn reset_timings(&mut self);
     /// Grund eines Geraeteverlusts oder unbehandelten wgpu-Fehlers.
     fn lost(&self) -> Option<String>;
     fn adapter(&self) -> AdapterSummary;
@@ -796,6 +800,10 @@ impl Renderer for WgpuRenderer {
         {
             t.poll_results();
         }
+    }
+
+    fn reset_timings(&mut self) {
+        self.timer_leeren();
     }
 
     fn timings(&self) -> FrameTimings {

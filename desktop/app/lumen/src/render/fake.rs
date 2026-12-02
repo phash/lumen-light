@@ -62,6 +62,8 @@ struct Zustand {
     lost: Option<String>,
     adapter: Option<AdapterSummary>,
     timings: FrameTimings,
+    /// Aufrufe von `reset_timings`.
+    timing_resets: usize,
     /// Die naechste Ziel-Neuanlage scheitert mit `RenderError::oom`.
     target_oom: bool,
 }
@@ -130,6 +132,11 @@ impl FakeHandle {
 
     pub fn set_timings(&self, t: FrameTimings) {
         self.z().timings = t;
+    }
+
+    /// Wie oft die App die Messfenster geleert hat (`reset_timings`).
+    pub fn timing_resets(&self) -> usize {
+        self.z().timing_resets
     }
 }
 
@@ -384,6 +391,11 @@ impl Renderer for FakeRenderer {
 
     fn timings(&self) -> FrameTimings {
         self.handle.z().timings
+    }
+
+    /// Zaehlt nur; die Zeiten setzt der Test (`set_timings`).
+    fn reset_timings(&mut self) {
+        self.handle.z().timing_resets += 1;
     }
 
     fn lost(&self) -> Option<String> {

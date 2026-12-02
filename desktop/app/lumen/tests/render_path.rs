@@ -2,7 +2,9 @@
 //! Golden-Quelle von `Nikon_D7100` mit Proxy-Kante 512, setzt die Sets
 //! `combo-pv2`, `hsl-mix`, `curve-s` ueber `apply_adjustments`, rendert
 //! `Full` und vergleicht mit dem Golden (gleiche Toleranz und dE-Modus wie
-//! `lumen-gpu/tests/goldens.rs`). Echte GPU (`Gpu::headless`).
+//! `lumen-gpu/tests/goldens.rs`). Echte GPU (`Gpu::headless`). N4 (Task 18):
+//! `geo-combo-pv1` und `masks-max` mit Geometrie und Masken ueber die
+//! Editor-Aktionen.
 //!
 //! Geoeffnet wird `source.rgb16` als 16-bit-PNG (Ruling Task 14), nicht die
 //! NEF: der LibRaw-Proxy weicht bei `hsl-mix` in einem Pixel um 4/255 von der
@@ -25,7 +27,8 @@ use lumen::clock::FakeClock;
 use lumen::render::{ReadbackRequest, Renderer, Target, WgpuRenderer};
 use lumen::session::Stage;
 use lumen_core::editor::AdjustmentsInput;
-use lumen_gpu::Gpu;
+use lumen_core::mask::{LocalAdjustments, MaskInstance, MaskShape};
+use lumen_gpu::{Gpu, ReadbackData};
 use serde_json::Value;
 
 const FIXTURE: &str = "Nikon_D7100";
@@ -75,8 +78,9 @@ fn set_json(id: &str) -> Value {
         .clone()
 }
 
-#[test]
-fn app_pfad_trifft_goldens() {
+/// Golden-Quelle als 16-bit-PNG in einem Temp-Ordner; `None` = SKIP (ohne
+/// Korpus, nur ohne `LUMEN_REQUIRE_FIXTURES`).
+fn quelle_als_png(test: &str) -> Option<(common::TempDir, std::path::PathBuf)> {
     let dir = golden::golden_root().join(FIXTURE);
     if !dir.join("source.rgb16").is_file() {
         assert!(
@@ -84,17 +88,22 @@ fn app_pfad_trifft_goldens() {
             "{} fehlt",
             dir.display()
         );
-        eprintln!("SKIP app_pfad_trifft_goldens (Golden-Quelle fehlt)");
-        return;
+        eprintln!("SKIP {test} (Golden-Quelle fehlt)");
+        return None;
     }
     let quelle = golden::read_source(&dir);
     assert_eq!(quelle.width.max(quelle.height), KANTE);
-    let tmp = common::TempDir::new("render-path");
+    let tmp = common::TempDir::new(test);
     let pfad = tmp.join("Nikon_D7100-quelle.png");
     image::ImageBuffer::<image::Rgb<u16>, _>::from_raw(quelle.width, quelle.height, quelle.data)
         .unwrap()
         .save_with_format(&pfad, image::ImageFormat::Png)
         .unwrap();
+    Some((tmp, pfad))
+}
+
+/// App mit echtem Renderer, `pfad` geoeffnet bis `Editable`.
+fn app_bearbeitbar(pfad: std::path::PathBuf) -> Harness<'static, LumenApp<WgpuRenderer>> {
     let uhr = Arc::new(FakeClock::new(1_000));
     let mut h: Harness<'static, LumenApp<WgpuRenderer>> = Harness::new_eframe(|cc| {
         let mut deps = AppDeps::test(renderer(), uhr.clone());
@@ -114,31 +123,102 @@ fn app_pfad_trifft_goldens() {
         h.step();
         std::thread::sleep(Duration::from_millis(10));
     }
+    h
+}
 
+/// Rendert (ein `logic()`) und liest `Full` zurueck.
+fn render_und_lies(h: &mut Harness<'static, LumenApp<WgpuRenderer>>) -> ReadbackData {
+    h.step();
+    let r = h.state_mut().renderer_mut();
+    assert!(r.request_readback(Target::Full, ReadbackRequest::Whole));
+    let bis = Instant::now() + Duration::from_secs(30);
+    loop {
+        let _ = gpu().device.poll(wgpu::PollType::wait_indefinitely());
+        let r = h.state_mut().renderer_mut();
+        r.poll();
+        if let Some(x) = r.take_readback() {
+            return x.expect("Readback");
+        }
+        assert!(Instant::now() < bis, "Readback kam nicht an");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn vergleiche_set(set: &str, daten: &ReadbackData) -> golden::Ergebnis {
+    let dir = golden::golden_root().join(FIXTURE);
+    let (pw, ph, png) = golden::read_png(&dir.join(format!("{set}.png")));
+    assert_eq!((daten.width, daten.height), (pw, ph), "{set}: Groesse");
+    golden::vergleiche(FIXTURE, set, &daten.rgba, &png)
+}
+
+#[test]
+fn app_pfad_trifft_goldens() {
+    let Some((_tmp, pfad)) = quelle_als_png("render-path") else {
+        return;
+    };
+    let mut h = app_bearbeitbar(pfad);
     let (modus, grenze) = golden::de_aus_env();
     let mut results = Vec::new();
     for set in SETS {
         let input = AdjustmentsInput::from_json(&set_json(set));
         h.state_mut().apply_adjustments(&input);
-        h.step();
-        let r = h.state_mut().renderer_mut();
-        assert!(r.request_readback(Target::Full, ReadbackRequest::Whole));
-        let bis = Instant::now() + Duration::from_secs(30);
-        let daten = loop {
-            let _ = gpu().device.poll(wgpu::PollType::wait_indefinitely());
-            let r = h.state_mut().renderer_mut();
-            r.poll();
-            if let Some(x) = r.take_readback() {
-                break x.expect("Readback");
-            }
-            assert!(Instant::now() < bis, "Readback kam nicht an");
-            std::thread::sleep(Duration::from_millis(2));
-        };
-        let (pw, ph, png) = golden::read_png(&dir.join(format!("{set}.png")));
-        assert_eq!((daten.width, daten.height), (pw, ph), "{set}: Groesse");
-        results.push(golden::vergleiche(FIXTURE, set, &daten.rgba, &png));
+        let daten = render_und_lies(&mut h);
+        results.push(vergleiche_set(set, &daten));
     }
     golden::drucke_tabelle(&results, modus, grenze);
     assert_eq!(results.len(), 3, "Vergleiche");
     golden::pruefe_gates(&results, modus, grenze);
+}
+
+/// Masken ohne Kennung (die App vergibt eigene).
+fn ohne_ids(m: &[MaskInstance]) -> Vec<(MaskShape, LocalAdjustments)> {
+    m.iter().map(|m| (m.shape, m.local_adj)).collect()
+}
+
+/// N4 (Plan Task 18): Regler per `apply_adjustments`, Zuschnitt, Winkel,
+/// Linse und Masken ueber die Editor-Aktionen der App
+/// (`apply_geometry_and_masks`: `add_mask`, Overlay-Aenderungen,
+/// `set_mask_feather`, lokale Regler), dann `develop_params` -> GPU ->
+/// Golden mit dE wie in N3. Der Zustand muss genau das Set ergeben.
+fn set_ueber_aktionen(id: &str, test: &str) {
+    let Some((_tmp, pfad)) = quelle_als_png(test) else {
+        return;
+    };
+    let sets = golden::load_sets(&golden::golden_root());
+    let set = sets
+        .iter()
+        .find(|s| s.id == id)
+        .unwrap_or_else(|| panic!("Set {id} fehlt"));
+    assert!(set.edit.is_some(), "{id} ohne edit");
+    let soll = set.params();
+    let mut h = app_bearbeitbar(pfad);
+    h.state_mut()
+        .apply_adjustments(&AdjustmentsInput::from_json(&set_json(id)));
+    h.state_mut()
+        .apply_geometry_and_masks(&soll.geometry, &soll.masks);
+    let ist = h.state().develop_params(false);
+    assert_eq!(ist.adjustments, soll.adjustments, "{id}: Regler");
+    assert_eq!(ist.geometry, soll.geometry, "{id}: Geometrie");
+    assert_eq!(ohne_ids(&ist.masks), ohne_ids(&soll.masks), "{id}: Masken");
+    assert_eq!(
+        h.state().state().selected_mask(),
+        None,
+        "{id}: keine Auswahl"
+    );
+
+    let (modus, grenze) = golden::de_aus_env();
+    let daten = render_und_lies(&mut h);
+    let results = vec![vergleiche_set(id, &daten)];
+    golden::drucke_tabelle(&results, modus, grenze);
+    golden::pruefe_gates(&results, modus, grenze);
+}
+
+#[test]
+fn geo_combo_pv1_ueber_aktionen() {
+    set_ueber_aktionen("geo-combo-pv1", "render-path-geo");
+}
+
+#[test]
+fn masks_max_ueber_aktionen() {
+    set_ueber_aktionen("masks-max", "render-path-masks");
 }

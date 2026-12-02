@@ -33,12 +33,12 @@ use lumen_core::editor::keys::{EscStep, cmd, escape_step};
 use lumen_core::editor::overlay::{OverlayCtx, OverlayEdit};
 use lumen_core::editor::slider_keys::SliderSpec;
 use lumen_core::editor::view::{PAN_STEP_PX, View, uv_to_texel};
-use lumen_core::editor::{AdjustmentsInput, EditorState, LensPartial, LensSource};
+use lumen_core::editor::{AdjustmentsInput, EditorState, LensPartial, LensSource, LinearPoint};
 use lumen_core::histogram::HistogramBins;
 use lumen_core::history::Millis as CoreMillis;
 use lumen_core::lens::LensCorrection;
 use lumen_core::lens_profile::auto_lens;
-use lumen_core::mask::{LocalAdjKey, MaskId, MaskKind, count_by_kind};
+use lumen_core::mask::{LocalAdjKey, MaskId, MaskInstance, MaskKind, MaskShape, count_by_kind};
 use lumen_core::transform::{AspectRatio, CropRect};
 use lumen_gpu::{DevelopParams, Geometry, ReadbackData};
 use lumen_raw::{DecoderRegistry, OpenOptions, RawError, SourceFormat, proxy_long_edge};
@@ -1187,6 +1187,64 @@ impl<R: Renderer> LumenApp<R> {
         self.edit(|s, now| s.reset_geometry(now));
     }
 
+    /// Setzt Zuschnitt, Winkel, Linse (von Hand) und Masken ueber die
+    /// Editor-Aktionen, wie der Nutzer sie ausloesen wuerde: vorhandene
+    /// Masken entfernen, je Maske `add_mask`, Punkte bzw. Mitte und Radien
+    /// als Overlay-Aenderung, Uebergang, lokale Regler; danach keine Auswahl.
+    /// Masken ueber dem Kontingent je Art entfallen (wie `add_mask`). Fuer
+    /// die Diagnose (`FRAME_EDIT`) und Tests; ohne bearbeitbares Bild nichts.
+    pub fn apply_geometry_and_masks(&mut self, g: &Geometry, masks: &[MaskInstance]) {
+        if !self.editable() {
+            return;
+        }
+        self.set_crop_rect(g.crop);
+        self.set_straighten_angle(g.straighten_angle);
+        self.set_lens_correction(LensPartial {
+            distortion: Some(g.lens.distortion),
+            vignette: Some(g.lens.vignette),
+            tca_r: Some(g.lens.tca_r),
+            tca_b: Some(g.lens.tca_b),
+        });
+        let alte: Vec<MaskId> = self.state.masks.iter().map(|m| m.id.clone()).collect();
+        for id in &alte {
+            self.edit(|s, now| s.remove_mask(id, now));
+        }
+        for m in masks {
+            let Some(id) = self.add_mask(m.kind()) else {
+                continue;
+            };
+            let feather = match m.shape {
+                MaskShape::Linear(l) => {
+                    for (which, uv) in [(LinearPoint::P1, l.p1), (LinearPoint::P2, l.p2)] {
+                        self.apply_overlay_edit(OverlayEdit::LinearPoint {
+                            id: id.clone(),
+                            which,
+                            uv,
+                        });
+                    }
+                    l.feather
+                }
+                MaskShape::Radial(r) => {
+                    self.apply_overlay_edit(OverlayEdit::RadialCenter {
+                        id: id.clone(),
+                        uv: r.center,
+                    });
+                    self.apply_overlay_edit(OverlayEdit::RadialRadii {
+                        id: id.clone(),
+                        rx: r.rx,
+                        ry: r.ry,
+                    });
+                    r.feather
+                }
+            };
+            self.set_mask_feather(&id, feather);
+            for key in LocalAdjKey::ALL {
+                self.set_mask_local_adjustment(&id, key, m.local_adj.get(key));
+            }
+        }
+        self.select_mask(None);
+    }
+
     /// Maskenauswahl (kein Verlauf, keine Render-Parameter).
     pub fn select_mask(&mut self, id: Option<&MaskId>) {
         if !self.editable() {
@@ -1777,10 +1835,21 @@ impl<R: Renderer> LumenApp<R> {
                 return false;
             }
         };
+        if schritt.apply_edit {
+            // N4: N3-Zeiten merken, Fenster leeren, dann `FRAME_EDIT`.
+            d.record_n3(self.renderer.timings());
+            self.renderer.reset_timings();
+        }
         if schritt.apply_set
             && let Some(set) = d.frame_set().cloned()
         {
             self.apply_adjustments(&AdjustmentsInput::from(&set));
+        }
+        if schritt.apply_edit {
+            match crate::diag::frame_edit_parts() {
+                Ok((g, masks)) => self.apply_geometry_and_masks(&g, &masks),
+                Err(e) => eprintln!("LUMEN_DIAG: {e}"),
+            }
         }
         self.set_adjustment(AdjustmentKey::Exposure, schritt.exposure);
         self.set_drag(schritt.drag);

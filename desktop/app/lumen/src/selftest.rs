@@ -1,11 +1,16 @@
 //! `lumen --selftest PFAD` (Plan Task 21, Ruling 8 und 18).
 //!
 //! Oeffnet das Bild ueber die normale App (Proxy-Kante 512 wie die
-//! Goldens), wartet auf `Editable` (hoechstens 120 s), setzt das Set
-//! `curve-s`, rendert `Full`, vergleicht die groesste Kanalabweichung mit
+//! Goldens), wartet auf `Editable` (hoechstens 120 s), setzt die Geometrie
+//! zurueck (Profil-Automatik, N4) und das Set `curve-s`, rendert `Full`, vergleicht die groesste Kanalabweichung mit
 //! `<goldens>/<Fixture>/curve-s.png` (<= 2/255, kein dE im Produktionscode),
 //! laesst den Autosave die Begleitdatei schreiben und liest sie mit
-//! `lumen_sidecar::load` zurueck. Das Bild wird vorher in einen Temp-Ordner
+//! `lumen_sidecar::load` zurueck. N4 (Plan Task 18, Schritt
+//! `geometry_sidecar`): danach ersetzt er in dieser Begleitdatei den Stand
+//! durch `geo-combo-pv1` (Zuschnitt, Winkel, Linse, zwei Masken), oeffnet das
+//! Bild erneut ueber den normalen Weg, wartet, bis der Stand geladen ist,
+//! rendert und vergleicht mit `<goldens>/<Fixture>/geo-combo-pv1.png`
+//! (<= 2/255). Das Bild wird vorher in einen Temp-Ordner
 //! kopiert: die Begleitdatei landet dort, nie neben dem Original. Danach
 //! `selftest.json` im aktuellen Ordner (`{ ok, adapter, steps }`).
 //!
@@ -21,11 +26,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use lumen_core::edit_state::ImageEditState;
 use lumen_core::editor::AdjustmentsInput;
 use lumen_core::editor::keys::cmd;
 use lumen_gpu::{Gpu, ReadbackData};
 use lumen_raw::DecoderRegistry;
-use lumen_sidecar::{Loaded, Location, app_dirs};
+use lumen_sidecar::{Loaded, Location, SidecarFile, app_dirs};
 use serde::Serialize;
 
 use crate::app::{AppDeps, LumenApp};
@@ -39,13 +45,14 @@ pub const FILE_NAME: &str = "selftest.json";
 /// Umgebungsvariable fuer den Lauf ohne Fenster (Ruling 18).
 pub const ENV_HEADLESS: &str = "LUMEN_SELFTEST_HEADLESS";
 /// Schritte in dieser Reihenfolge.
-pub const STEPS: [&str; 8] = [
+pub const STEPS: [&str; 9] = [
     "window",
     "open",
     "editable",
     "render_curve_s",
     "golden_compare",
     "sidecar_roundtrip",
+    "geometry_sidecar",
     "data_dir_localappdata",
     "software_adapter",
 ];
@@ -57,6 +64,8 @@ pub const NICHT_AUSGEFUEHRT: &str = "nicht ausgefuehrt";
 pub const GOLDEN_EDGE: u32 = 512;
 /// Golden-Set des Selbsttests.
 pub const SET: &str = "curve-s";
+/// Golden-Set des Schritts `geometry_sidecar` (Geometrie und Masken, N4).
+pub const GEOMETRY_SET: &str = "geo-combo-pv1";
 /// Groesste erlaubte Kanalabweichung (wie `goldens.rs`).
 pub const MAX_DEVIATION: u8 = 2;
 /// Hoechstens so lange bis `Editable`.
@@ -391,6 +400,11 @@ enum Phase {
     Bearbeitbar,
     Rendern,
     Speichern,
+    /// Bild mit dem `geo-combo-pv1`-Stand erneut geoeffnet: warten, bis er
+    /// geladen ist.
+    GeoLaden,
+    /// Stand geladen; ein `logic()` rendert, dann zuruecklesen.
+    GeoRendern,
     Fertig,
 }
 
@@ -404,6 +418,10 @@ struct Ablauf {
     phase: Phase,
     start: Instant,
     speichern_seit: Option<Instant>,
+    /// Beginn des Schritts `geometry_sidecar`.
+    geo_seit: Option<Instant>,
+    /// Erwarteter Stand nach dem Laden (`normalized`).
+    geo_soll: Option<ImageEditState>,
     window_ok: bool,
 }
 
@@ -437,6 +455,8 @@ impl Ablauf {
             phase: Phase::Start,
             start: Instant::now(),
             speichern_seit: None,
+            geo_seit: None,
+            geo_soll: None,
             window_ok: false,
         })
     }
@@ -447,6 +467,34 @@ impl Ablauf {
 
     fn abgelaufen(&self) -> bool {
         self.start.elapsed() > Duration::from_secs(EDITABLE_S)
+    }
+
+    fn geo_abgelaufen(&self) -> bool {
+        self.geo_seit
+            .is_some_and(|t| t.elapsed() > Duration::from_secs(EDITABLE_S))
+    }
+
+    /// Ersetzt in der eben geschriebenen Begleitdatei (neben der Bildkopie,
+    /// Fingerabdruck und Groesse passen also) den Stand durch
+    /// `geometry_edit_state()` und liefert den erwarteten geladenen Stand.
+    fn schreibe_geometrie_begleitdatei(&self) -> Result<ImageEditState, String> {
+        let stand = geometry_edit_state()?;
+        let file = match lumen_sidecar::load(&self.photo, app_dirs::data_dir().as_deref()) {
+            Loaded::Ok {
+                file,
+                at: Location::Beside,
+                ..
+            } => file,
+            other => return Err(format!("Begleitdatei fuer den Stand: {other:?}")),
+        };
+        let neu = SidecarFile {
+            edit_state: stand.clone(),
+            ..file
+        };
+        let ziel = lumen_sidecar::beside_path(&self.photo);
+        lumen_sidecar::write_atomic(&ziel, &lumen_sidecar::to_bytes(&neu), |_| Ok(()))
+            .map_err(|e| format!("{}: {e}", ziel.display()))?;
+        Ok(stand.normalized())
     }
 
     /// Naechster Schritt nach einem `logic()`; `true` = fertig.
@@ -498,6 +546,11 @@ impl Ablauf {
                     );
                     match crate::diag::set_adjustments(SET) {
                         Ok(set) => {
+                            // Das Golden hat keine Geometrie; die
+                            // Profil-Automatik (N4) setzt beim Oeffnen einer
+                            // RAW-Datei mit Profil-Treffer aber die Linse.
+                            // „Geometrie zurücksetzen“ wie der Nutzer.
+                            app.reset_geometry();
                             app.apply_adjustments(&AdjustmentsInput::from(&set));
                             self.phase = Phase::Rendern;
                         }
@@ -530,7 +583,7 @@ impl Ablauf {
                 match lies_full(app) {
                     Ok(d) => {
                         self.set("render_curve_s", true, format!("{}x{}", d.width, d.height));
-                        let (ok, detail) = vergleiche_golden(&self.golden_dir, &d);
+                        let (ok, detail) = vergleiche_golden(&self.golden_dir, SET, &d);
                         self.set("golden_compare", ok, detail);
                     }
                     Err(e) => self.set("render_curve_s", false, e),
@@ -542,8 +595,55 @@ impl Ablauf {
             Phase::Speichern => {
                 if let Some((ok, detail)) = self.pruefe_begleitdatei(app) {
                     self.set("sidecar_roundtrip", ok, detail);
+                    self.geo_seit = Some(Instant::now());
+                    match self.schreibe_geometrie_begleitdatei() {
+                        Ok(soll) => {
+                            self.geo_soll = Some(soll);
+                            app.open(self.photo.clone());
+                            self.phase = Phase::GeoLaden;
+                        }
+                        Err(e) => {
+                            self.set("geometry_sidecar", false, e);
+                            self.phase = Phase::Fertig;
+                        }
+                    }
+                }
+            }
+            Phase::GeoLaden => {
+                let geladen = stage == Stage::Editable
+                    && self.geo_soll.as_ref().is_some_and(|soll| {
+                        serde_json::to_value(app.state().to_edit_state()).ok()
+                            == serde_json::to_value(soll).ok()
+                    });
+                if geladen {
+                    self.phase = Phase::GeoRendern;
+                } else if matches!(stage, Stage::Failed | Stage::He) {
+                    self.set(
+                        "geometry_sidecar",
+                        false,
+                        format!("{stage:?}: {}", banner_texte(app)),
+                    );
+                    self.phase = Phase::Fertig;
+                } else if self.geo_abgelaufen() {
+                    self.set(
+                        "geometry_sidecar",
+                        false,
+                        format!(
+                            "Stand nach {EDITABLE_S} s nicht geladen ({stage:?}, Banner: {})",
+                            banner_texte(app)
+                        ),
+                    );
                     self.phase = Phase::Fertig;
                 }
+            }
+            Phase::GeoRendern => {
+                // Der `logic()` davor hat mit dem geladenen Stand gerendert.
+                let (ok, detail) = match lies_full(app) {
+                    Ok(d) => vergleiche_golden(&self.golden_dir, GEOMETRY_SET, &d),
+                    Err(e) => (false, e),
+                };
+                self.set("geometry_sidecar", ok, detail);
+                self.phase = Phase::Fertig;
             }
             Phase::Fertig => {}
         }
@@ -560,7 +660,8 @@ impl Ablauf {
             Phase::Start | Phase::Oeffnen => "open",
             Phase::Bearbeitbar => "editable",
             Phase::Rendern => "render_curve_s",
-            Phase::Speichern | Phase::Fertig => "sidecar_roundtrip",
+            Phase::Speichern => "sidecar_roundtrip",
+            Phase::GeoLaden | Phase::GeoRendern | Phase::Fertig => "geometry_sidecar",
         }
     }
 
@@ -608,6 +709,27 @@ impl Ablauf {
             },
         )
     }
+}
+
+/// Stand des Sets `GEOMETRY_SET` aus `sets.json` (Regler plus `edit`:
+/// Zuschnitt, Winkel, Linse, Masken). Die Linse gilt als von Hand gesetzt,
+/// damit die Profil-Automatik einer RAW-Datei sie nie ersetzt (sie greift bei
+/// einer passenden Begleitdatei ohnehin nicht).
+pub fn geometry_edit_state() -> Result<ImageEditState, String> {
+    let set = crate::diag::set_value(GEOMETRY_SET)?;
+    let mut v = set
+        .get("edit")
+        .cloned()
+        .ok_or_else(|| format!("{GEOMETRY_SET}: kein edit"))?;
+    let obj = v
+        .as_object_mut()
+        .ok_or_else(|| format!("{GEOMETRY_SET}: edit ist kein Objekt"))?;
+    obj.insert("adjustments".to_owned(), set["adjustments"].clone());
+    obj.insert(
+        "manualLensOverride".to_owned(),
+        serde_json::Value::Bool(true),
+    );
+    serde_json::from_value(v).map_err(|e| format!("{GEOMETRY_SET}: {e}"))
 }
 
 /// Name des DX12-WARP-Adapters (Windows-VM ohne GPU).
@@ -701,8 +823,8 @@ pub fn max_deviation(a: &[u8], b: &[u8]) -> u8 {
         .unwrap_or(0)
 }
 
-fn vergleiche_golden(dir: &Path, d: &ReadbackData) -> (bool, String) {
-    let pfad = dir.join(format!("{SET}.png"));
+fn vergleiche_golden(dir: &Path, set: &str, d: &ReadbackData) -> (bool, String) {
+    let pfad = dir.join(format!("{set}.png"));
     let (w, h, golden) = match read_png_rgba(&pfad) {
         Ok(x) => x,
         Err(e) => return (false, e),
@@ -766,11 +888,35 @@ mod tests {
                 "render_curve_s",
                 "golden_compare",
                 "sidecar_roundtrip",
+                "geometry_sidecar",
                 "data_dir_localappdata",
                 "software_adapter",
             ]
         );
+        assert_eq!(STEPS.len(), 9);
         assert!(r.steps.iter().all(|s| !s.ok), "anfangs nichts ok");
+    }
+
+    /// Stand des Schritts `geometry_sidecar`: Set `geo-combo-pv1` mit
+    /// Zuschnitt, Winkel, Linse (von Hand, damit die Profil-Automatik ihn
+    /// nicht anfasst) und zwei Masken.
+    #[test]
+    fn geometrie_stand_aus_set() {
+        let s = geometry_edit_state().unwrap();
+        assert_eq!(
+            s.adjustments.process_version,
+            Some(lumen_core::adjustments::ProcessVersion::V1)
+        );
+        assert_eq!(s.adjustments.exposure, 0.7);
+        let c = s.crop.unwrap();
+        assert_eq!((c.x0, c.y0, c.x1, c.y1), (0.05, 0.1, 0.9, 0.95));
+        assert_eq!(s.straighten_angle, -0.04);
+        let l = s.lens_correction.unwrap();
+        assert_eq!((l.distortion, l.vignette), (-0.3, -0.4));
+        assert!(s.manual_lens_override);
+        assert_eq!(s.lens_profile_id, None);
+        assert_eq!(s.masks.len(), 2);
+        assert_eq!(GEOMETRY_SET, "geo-combo-pv1");
     }
 
     #[test]

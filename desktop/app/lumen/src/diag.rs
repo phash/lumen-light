@@ -6,7 +6,12 @@
 //! Oeffnens. Danach 200 Frames mit `combo-pv2` + Dynamik 0.3 + HSL aus
 //! `hsl-mix` + Kurve aus `curve-s` (wie das Frame-Set von `lumen-bench`),
 //! jeder Frame mit kleinem Belichtungs-Wechsel (dirty), die letzten 50 mit
-//! Drag-Proxy, ueber den normalen `logic()`-Weg. `ui_cpu` = `logic()` +
+//! Drag-Proxy, ueber den normalen `logic()`-Weg. N4 (Plan Task 18): danach
+//! `FRAME_EDIT` (`lumen_gpu::frame_sets::frame_edit`: Linse aus dem Profil,
+//! ein Verlauf, ein Radial) ueber die Editor-Aktionen der App, Messfenster
+//! geleert, 100 volle Frames mit demselben Belichtungs-Wechsel ->
+//! `edit_p95_ms`; `core_p95_ms`/`drag_p95_ms` sind der Stand vor dem
+//! Wechsel (nur N3-Set). `ui_cpu` = `logic()` +
 //! `ui()` ohne Render-Submit. Ergebnis `lumen-diag.json` im aktuellen
 //! Ordner, danach normales Beenden. Die Diagnose schreibt nie eine
 //! Begleitdatei (ihre Einstellungen sind kuenstlich).
@@ -15,6 +20,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use lumen_core::adjustments::Adjustments;
+use lumen_core::mask::MaskInstance;
+use lumen_gpu::{DevelopParams, Geometry};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -28,6 +35,8 @@ pub const MODE_FRAMES: &str = "frames";
 /// Gemessene Frames insgesamt, davon die letzten mit Drag-Proxy.
 pub const FRAMES: u32 = 200;
 pub const DRAG_FRAMES: u32 = 50;
+/// Volle Frames mit `FRAME_EDIT` nach dem N3-Set (Fenster 30 plus Ring).
+pub const EDIT_FRAMES: u32 = 100;
 /// Belichtungs-Wechsel je Frame (macht jeden Frame dirty).
 pub const EXPOSURE_DELTA: f64 = 0.001;
 
@@ -36,16 +45,23 @@ pub const PREVIEW_MS_LIMIT: u64 = 150;
 pub const EDITABLE_MS_LIMIT: u64 = 1_250;
 pub const UI_CPU_MS_LIMIT: f64 = 2.0;
 pub const CORE_P95_MS_LIMIT: f64 = 8.0;
+/// `edit_p95` (Manuel E2 = A): 8 ms + 10 %.
+pub const EDIT_P95_MS_LIMIT: f64 = 8.8;
 
 const SETS_JSON: &str = include_str!("../../../../tests-fixtures/goldens/sets.json");
 
+/// Eintrag des Golden-Sets `id` aus `sets.json` (roh, mit `edit` seit N4).
+pub fn set_value(id: &str) -> Result<Value, String> {
+    let sets: Value = serde_json::from_str(SETS_JSON).map_err(|e| e.to_string())?;
+    sets.as_array()
+        .and_then(|a| a.iter().find(|s| s["id"] == id))
+        .cloned()
+        .ok_or_else(|| format!("Set {id} fehlt in sets.json"))
+}
+
 /// Einstellungen des Golden-Sets `id` aus `sets.json` (wie `lumen-bench`).
 pub fn set_adjustments(id: &str) -> Result<Adjustments, String> {
-    let sets: Value = serde_json::from_str(SETS_JSON).map_err(|e| e.to_string())?;
-    let s = sets
-        .as_array()
-        .and_then(|a| a.iter().find(|s| s["id"] == id))
-        .ok_or_else(|| format!("Set {id} fehlt in sets.json"))?;
+    let s = set_value(id)?;
     serde_json::from_value(s["adjustments"].clone()).map_err(|e| format!("{id}: {e}"))
 }
 
@@ -57,6 +73,14 @@ pub fn frame_adjustments() -> Result<Adjustments, String> {
     a.hsl = set_adjustments("hsl-mix")?.hsl;
     a.tone_curve = set_adjustments("curve-s")?.tone_curve;
     Ok(a)
+}
+
+/// Geometrie und Masken von `FRAME_EDIT` auf dem Frame-Set (gleich
+/// `lumen-bench`); die App setzt sie ueber ihre Editor-Aktionen.
+pub fn frame_edit_parts() -> Result<(Geometry, Vec<MaskInstance>), String> {
+    let p =
+        lumen_gpu::frame_sets::frame_edit(DevelopParams::from_adjustments(&frame_adjustments()?));
+    Ok((p.geometry, p.masks))
 }
 
 /// Diagnosemodus.
@@ -89,6 +113,9 @@ pub struct DiagJson {
     pub ui_cpu_p95_ms: Option<f64>,
     pub preview_ms: Option<u64>,
     pub editable_ms: Option<u64>,
+    /// p95 der vollen Frames mit `FRAME_EDIT` (N4, Gate < 8,8 ms).
+    #[serde(default)]
+    pub edit_p95_ms: Option<f64>,
     pub adapter: String,
     pub device_type: String,
     /// Gerenderte Mess-Frames.
@@ -96,8 +123,8 @@ pub struct DiagJson {
 }
 
 /// Verfehlte Abnahmegrenzen (`preview_ms` < 150, `editable_ms` <= 1 250,
-/// `ui_cpu_p95_ms` <= 2, `core_p95_ms` < 8); ein fehlender Wert ist auch ein
-/// Befund. Leer = alles eingehalten.
+/// `ui_cpu_p95_ms` <= 2, `core_p95_ms` < 8, `edit_p95_ms` < 8,8); ein
+/// fehlender Wert ist auch ein Befund. Leer = alles eingehalten.
 pub fn check(j: &DiagJson) -> Vec<String> {
     let mut f = Vec::new();
     match j.preview_ms {
@@ -120,6 +147,11 @@ pub fn check(j: &DiagJson) -> Vec<String> {
         Some(v) => f.push(format!("core_p95_ms {v:.3} nicht < {CORE_P95_MS_LIMIT}")),
         None => f.push(format!("core_p95_ms fehlt (timestamps: {})", j.timestamps)),
     }
+    match j.edit_p95_ms {
+        Some(v) if v < EDIT_P95_MS_LIMIT => {}
+        Some(v) => f.push(format!("edit_p95_ms {v:.3} nicht < {EDIT_P95_MS_LIMIT:.1}")),
+        None => f.push(format!("edit_p95_ms fehlt (timestamps: {})", j.timestamps)),
+    }
     f
 }
 
@@ -139,6 +171,9 @@ pub fn p95_ms(werte: &[Duration]) -> Option<f64> {
 pub struct FrameStep {
     /// Erster Frame: vorher das ganze Frame-Set anwenden.
     pub apply_set: bool,
+    /// Erster Frame nach dem N3-Set: Zeiten merken, Messfenster leeren,
+    /// `FRAME_EDIT` (Geometrie und Masken) anwenden.
+    pub apply_edit: bool,
     pub exposure: f64,
     pub drag: bool,
 }
@@ -153,6 +188,8 @@ pub struct DiagRun {
     pub editable_ms: Option<u64>,
     frames: u32,
     cpu: Vec<Duration>,
+    /// Zeiten am Ende des N3-Sets (vor `FRAME_EDIT`).
+    n3: Option<crate::render::FrameTimings>,
     finished: bool,
 }
 
@@ -166,6 +203,7 @@ impl DiagRun {
             editable_ms: None,
             frames: 0,
             cpu: Vec::new(),
+            n3: None,
             finished: false,
         }
     }
@@ -195,7 +233,7 @@ impl DiagRun {
 
     /// Naechster Mess-Frame; `None`, wenn alle gerendert sind.
     pub fn next_frame(&mut self) -> Result<Option<FrameStep>, String> {
-        if self.frames >= FRAMES {
+        if self.frames >= FRAMES + EDIT_FRAMES {
             return Ok(None);
         }
         let apply_set = self.base.is_none();
@@ -207,12 +245,13 @@ impl DiagRun {
         self.frames += 1;
         Ok(Some(FrameStep {
             apply_set,
+            apply_edit: i == FRAMES,
             exposure: if i.is_multiple_of(2) {
                 e0 + EXPOSURE_DELTA
             } else {
                 e0
             },
-            drag: i >= FRAMES - DRAG_FRAMES,
+            drag: (FRAMES - DRAG_FRAMES..FRAMES).contains(&i),
         }))
     }
 
@@ -223,7 +262,12 @@ impl DiagRun {
 
     /// Alle Mess-Frames sind ausgegeben.
     pub fn frames_done(&self) -> bool {
-        self.frames >= FRAMES
+        self.frames >= FRAMES + EDIT_FRAMES
+    }
+
+    /// Zeiten am Ende des N3-Sets merken (vor dem Leeren der Fenster).
+    pub fn record_n3(&mut self, t: crate::render::FrameTimings) {
+        self.n3 = Some(t);
     }
 
     pub fn frames(&self) -> u32 {
@@ -245,13 +289,19 @@ impl DiagRun {
         adapter: &lumen_gpu::AdapterSummary,
     ) -> DiagJson {
         self.finished = true;
+        // Ohne zweite Phase (Abbruch vorher) sind die Zeiten das N3-Set.
+        let (n3, edit) = match self.n3 {
+            Some(n3) => (n3, timings.core_p95_ms),
+            None => (timings, None),
+        };
         DiagJson {
             timestamps: timings.timestamps,
-            core_p95_ms: timings.core_p95_ms,
-            drag_p95_ms: timings.drag_p95_ms,
+            core_p95_ms: n3.core_p95_ms,
+            drag_p95_ms: n3.drag_p95_ms,
             ui_cpu_p95_ms: p95_ms(&self.cpu),
             preview_ms: self.preview_ms,
             editable_ms: self.editable_ms,
+            edit_p95_ms: edit,
             adapter: adapter.name.clone(),
             device_type: format!("{:?}", adapter.device_type),
             frames: self.frames,
@@ -278,6 +328,7 @@ mod tests {
             ui_cpu_p95_ms: Some(1.0),
             preview_ms: Some(100),
             editable_ms: Some(900),
+            edit_p95_ms: Some(6.0),
             adapter: "AMD Radeon 680M".into(),
             device_type: "IntegratedGpu".into(),
             frames: 200,
@@ -326,7 +377,23 @@ mod tests {
             });
         let bis = Instant::now() + Duration::from_secs(60);
         let mut zu = false;
+        let mut edit_zeiten = false;
         while !zu {
+            // Ab `FRAME_EDIT` (Masken im Zustand) andere GPU-Zeiten: so zeigt
+            // der Test, dass `edit_p95_ms` nur aus der zweiten Phase stammt.
+            if !edit_zeiten && !h.state().state().masks.is_empty() {
+                edit_zeiten = true;
+                griff
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .set_timings(FrameTimings {
+                        timestamps: true,
+                        core_p95_ms: Some(6.5),
+                        drag_p95_ms: Some(9.0),
+                    });
+            }
             h.step();
             zu = h.output().viewport_output[&ViewportId::ROOT]
                 .commands
@@ -343,6 +410,7 @@ mod tests {
             "ui_cpu_p95_ms",
             "preview_ms",
             "editable_ms",
+            "edit_p95_ms",
             "adapter",
             "device_type",
             "frames",
@@ -350,23 +418,55 @@ mod tests {
             assert!(v.get(k).is_some(), "{k} fehlt: {text}");
         }
         let j: DiagJson = serde_json::from_str(&text).unwrap();
-        assert_eq!(j.frames, 200);
+        assert!(edit_zeiten, "FRAME_EDIT nie angewandt");
+        assert_eq!(j.frames, FRAMES + EDIT_FRAMES);
         assert!(j.timestamps);
+        // N3-Set gemessen vor dem Wechsel, `FRAME_EDIT` danach.
         assert_eq!(j.core_p95_ms, Some(4.5));
         assert_eq!(j.drag_p95_ms, Some(2.5));
+        assert_eq!(j.edit_p95_ms, Some(6.5));
         assert!(j.preview_ms.is_some() && j.editable_ms.is_some(), "{text}");
         assert!(j.ui_cpu_p95_ms.is_some_and(|v| v >= 0.0));
         assert_eq!(j.adapter, "Fake");
-        // 200 Mess-Frames ueber den normalen Render-Weg, 50 davon Drag.
-        let calls = griff.lock().unwrap().as_ref().unwrap().calls();
+        // 300 Mess-Frames ueber den normalen Render-Weg, 50 davon Drag (nur
+        // im N3-Set), die Messfenster einmal beim Wechsel geleert.
+        let handle = griff.lock().unwrap();
+        let handle = handle.as_ref().unwrap();
+        let calls = handle.calls();
         let drag = calls
             .iter()
             .filter(|c| c.target == crate::render::Target::Drag)
             .count();
         assert_eq!(drag, DRAG_FRAMES as usize);
-        assert!(calls.len() >= FRAMES as usize, "{}", calls.len());
-        let a = &h.state().state().adjustments;
+        assert!(
+            calls.len() >= (FRAMES + EDIT_FRAMES) as usize,
+            "{}",
+            calls.len()
+        );
+        assert_eq!(handle.timing_resets(), 1);
+        // Die letzten Renders tragen `FRAME_EDIT` (Linse, 2 Masken).
+        let soll = frame_edit_parts().unwrap();
+        let letzter = calls
+            .iter()
+            .rev()
+            .find(|c| c.target == crate::render::Target::Full)
+            .unwrap();
+        assert_eq!(letzter.params.geometry, soll.0);
+        assert_eq!(letzter.params.masks.len(), 2);
+        let st = h.state().state();
+        let a = &st.adjustments;
         assert!(a.tone_curve.is_some() && a.hsl.is_some() && a.vibrance == 0.3);
+        assert_eq!(st.masks.len(), 2);
+        assert_eq!(
+            st.masks
+                .iter()
+                .map(|m| (m.shape, m.local_adj))
+                .collect::<Vec<_>>(),
+            soll.1
+                .iter()
+                .map(|m| (m.shape, m.local_adj))
+                .collect::<Vec<_>>()
+        );
         // Die Diagnose schreibt nie eine Begleitdatei.
         assert!(!lumen_sidecar::beside_path(&foto).exists());
         let _ = std::fs::remove_dir_all(&d);
@@ -394,13 +494,65 @@ mod tests {
         while let Some(s) = r.next_frame().unwrap() {
             schritte.push(s);
         }
-        assert_eq!(schritte.len(), FRAMES as usize);
+        assert_eq!(schritte.len(), (FRAMES + EDIT_FRAMES) as usize);
         assert!(schritte[0].apply_set && !schritte[1].apply_set);
         assert_eq!(
             schritte.iter().filter(|s| s.drag).count(),
             DRAG_FRAMES as usize
         );
+        // Drag nur am Ende des N3-Sets; `FRAME_EDIT` genau einmal, danach
+        // nur volle Frames.
+        assert!(
+            schritte[..FRAMES as usize - DRAG_FRAMES as usize]
+                .iter()
+                .all(|s| !s.drag)
+        );
+        let edit: Vec<usize> = schritte
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.apply_edit)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(edit, [FRAMES as usize]);
+        assert!(schritte[FRAMES as usize..].iter().all(|s| !s.drag));
         assert!(schritte.windows(2).all(|w| w[0].exposure != w[1].exposure));
+    }
+
+    /// `FRAME_EDIT` wie `lumen-bench`: Linse aus dem Profil, 1 Verlauf + 1
+    /// Radial, kein Zuschnitt.
+    #[test]
+    fn frame_edit_wie_bench() {
+        let (g, m) = frame_edit_parts().unwrap();
+        let soll = lumen_gpu::frame_sets::frame_edit(lumen_gpu::DevelopParams::from_adjustments(
+            &frame_adjustments().unwrap(),
+        ));
+        assert_eq!(g, soll.geometry);
+        assert_eq!(m, soll.masks);
+        assert_eq!(m.len(), 2);
+        assert!(g.lens.distortion != 0.0);
+    }
+
+    /// Gate `edit_p95` (Manuel E2 = A): < 8,8 ms; fehlt der Wert, Befund.
+    #[test]
+    fn diag_check_edit() {
+        let mut j = gut();
+        j.edit_p95_ms = Some(8.79);
+        assert!(check(&j).is_empty(), "{:?}", check(&j));
+        j.edit_p95_ms = Some(8.8);
+        let f = check(&j);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert!(
+            f[0].contains("edit_p95_ms") && f[0].contains("8.8"),
+            "{f:?}"
+        );
+        j.edit_p95_ms = None;
+        let f = check(&j);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert!(f[0].contains("edit_p95_ms fehlt"), "{f:?}");
+        // `core_p95` bleibt bei 8 ms.
+        let mut j = gut();
+        j.core_p95_ms = Some(8.5);
+        assert_eq!(check(&j).len(), 1);
     }
 
     #[test]
