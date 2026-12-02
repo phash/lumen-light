@@ -599,6 +599,7 @@ mod tests {
             StageEvent::Editable {
                 proxy: bild(4, 2),
                 meta: RawMeta::default(),
+                format: None,
                 elapsed_ms: 1000.0,
             },
             StageEvent::Full {
@@ -641,6 +642,7 @@ mod tests {
             vec![StageEvent::Editable {
                 proxy: bild(2, 2),
                 meta: RawMeta::default(),
+                format: None,
                 elapsed_ms: 10.0,
             }],
             |_| Ok(1.0),
@@ -650,6 +652,7 @@ mod tests {
             vec![StageEvent::Editable {
                 proxy: bild(2, 2),
                 meta: RawMeta::default(),
+                format: None,
                 elapsed_ms: 10.0,
             }],
             |_| Err("kaputt".to_string()),

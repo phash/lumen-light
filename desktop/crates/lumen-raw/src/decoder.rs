@@ -233,7 +233,12 @@ impl DecoderRegistry {
 
     /// `true`, wenn die Quelle nach Magic-Bytes und Inhalt ein RAW ist.
     pub(crate) fn is_raw(src: &RawSource) -> bool {
-        matches!(Self::probe_args(src).1, Some(SourceFormat::Raw(_)))
+        matches!(Self::source_format(src), Some(SourceFormat::Raw(_)))
+    }
+
+    /// Format nach Magic-Bytes und Inhalt (`refine_format(detect_format(..))`).
+    pub(crate) fn source_format(src: &RawSource) -> Option<SourceFormat> {
+        Self::probe_args(src).1
     }
 
     /// `(head, ext)` fuer `probe`: das Format kommt immer aus
