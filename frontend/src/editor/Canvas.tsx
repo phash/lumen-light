@@ -1,7 +1,6 @@
 import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef } from "react";
 
 
-import type { MaskInstance } from "./mask";
 import type { Rgb16Image } from "./rawPixels";
 import { useEditorStore, type EditorState } from "./store";
 import { fitLongEdge } from "./thumbnail";
@@ -15,11 +14,10 @@ import {
 const IDENTITY_CROP: CropRect = defaultCropRect();
 const PREVIEW_MAX_WIDTH = 1600;
 import {
-  type LinearMaskParams,
   type MasksUniforms,
-  type RadialMaskParams,
   Renderer,
   WebGLRendererError,
+  buildMasksUniforms,
   fitWithin,
   loadImageFromFile,
 } from "./webgl";
@@ -32,41 +30,6 @@ function outputSizeFor(
   crop: CropRect,
 ): { width: number; height: number } {
   return cropOutputSize(r.imageWidth, r.imageHeight, crop);
-}
-
-function buildMasksUniforms(
-  masks: ReadonlyArray<MaskInstance>,
-): MasksUniforms {
-  const linear: LinearMaskParams[] = [];
-  const radial: RadialMaskParams[] = [];
-  for (const m of masks) {
-    if (m.type === "linear") {
-      linear.push({
-        p1u: m.mask.p1.u,
-        p1v: m.mask.p1.v,
-        p2u: m.mask.p2.u,
-        p2v: m.mask.p2.v,
-        feather: m.mask.feather,
-        exposure: m.localAdj.exposure,
-        contrast: m.localAdj.contrast,
-        saturation: m.localAdj.saturation,
-        temperature: m.localAdj.temperature,
-      });
-    } else {
-      radial.push({
-        cu: m.mask.center.u,
-        cv: m.mask.center.v,
-        rx: m.mask.rx,
-        ry: m.mask.ry,
-        feather: m.mask.feather,
-        exposure: m.localAdj.exposure,
-        contrast: m.localAdj.contrast,
-        saturation: m.localAdj.saturation,
-        temperature: m.localAdj.temperature,
-      });
-    }
-  }
-  return { linear, radial };
 }
 
 function masksFromState(state: EditorState): MasksUniforms {

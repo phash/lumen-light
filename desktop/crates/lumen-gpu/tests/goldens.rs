@@ -3,9 +3,10 @@
 //! Welche Paare (Fixture, Set) es gibt, sagt Ruling R7: alle Sets fuer
 //! `R7_VOLL`, fuer die uebrigen Fixtures nur `R7_BASIS`. Ob ein Set laeuft,
 //! folgt aus seinen Adjustments (`pending_stages`), nicht aus dem
-//! `spike`-Flag; `UMSETZBAR_N3` haelt die erwartete Liste explizit fest
+//! `spike`-Flag; `UMSETZBAR_N4` haelt die erwartete Liste explizit fest
 //! (Ruling 3), damit ein falsches `pending_stages` das Gate nicht still
-//! verkleinert.
+//! verkleinert. Seit N4 tragen 7 Sets einen `edit` (Zuschnitt, Winkel,
+//! Linse, Masken), gerendert in `output_size`.
 
 #[path = "common/golden.rs"]
 mod golden;
@@ -14,13 +15,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use golden::{
-    DeModus, GoldenSet, de_aus_env, de_grenze_aus, de_modus_aus, de_verletzt, delta_e2000,
-    drucke_tabelle, golden_root, gpu_fuer_test, load_sets, max_de_pixel, pruefe_gates, read_png,
-    read_source, vergleiche,
+    DeModus, GoldenEdit, GoldenSet, de_aus_env, de_grenze_aus, de_modus_aus, de_verletzt,
+    delta_e2000, drucke_tabelle, golden_root, gpu_fuer_test, load_sets, max_de_pixel, pruefe_gates,
+    read_png, read_source, vergleiche,
 };
-use lumen_gpu::{
-    DevelopParams, Developer, Geo, SourceTexture, Variant, pack_masks, pending_stages,
-};
+use lumen_gpu::{Developer, Geo, SourceTexture, Variant, output_size, pack_masks, pending_stages};
 use lumen_raw::Rgb16Image;
 
 /// R7: Fixtures mit allen Sets.
@@ -28,9 +27,10 @@ const R7_VOLL: [&str; 2] = ["Nikon_D7100", "Nikon_1_S2_portrait"];
 /// R7: Sets fuer alle uebrigen Fixtures.
 const R7_BASIS: [&str; 3] = ["neutral-pv2", "neutral-pv1", "combo-pv2"];
 
-/// Die Sets, die das WGSL nach N3 umsetzt: N2 (15 Spike-Sets + Dynamik,
-/// Saettigung, HSL; Ruling 3) plus die Tonkurve (Stufe 7c).
-const UMSETZBAR_N3: [&str; 19] = [
+/// Die Sets, die das WGSL nach N4 umsetzt: N2 (15 Spike-Sets + Dynamik,
+/// Saettigung, HSL; Ruling 3), die Tonkurve (N3, Stufe 7c) und die 7 Sets
+/// mit `edit` (N4, `NEU_N4`).
+const UMSETZBAR_N4: [&str; 26] = [
     "neutral-pv2",
     "neutral-pv1",
     "exposure-p2",
@@ -50,14 +50,79 @@ const UMSETZBAR_N3: [&str; 19] = [
     "saturation-m100",
     "hsl-mix",
     "curve-s",
+    "crop-rotate",
+    "lens-distortion-vignette",
+    "lens-tca",
+    "mask-linear",
+    "mask-radial",
+    "masks-max",
+    "geo-combo-pv1",
+];
+
+/// N4: die 7 Sets mit `edit` (Spec „Neue Sets“).
+const NEU_N4: [&str; 7] = [
+    "crop-rotate",
+    "lens-distortion-vignette",
+    "lens-tca",
+    "mask-linear",
+    "mask-radial",
+    "masks-max",
+    "geo-combo-pv1",
 ];
 
 /// Sets, deren Stufe das WGSL noch nicht hat, obwohl sie zum Meilenstein
 /// gehoeren. Seit Task 9 (Stufe 7/7b im WGSL) leer.
 const NOCH_NICHT_IM_SHADER: [&str; 0] = [];
 
-/// Ende-von-N3-Pruefung neben der Formel: 19 Sets x 2 + 3 Basis-Sets x 6.
-const GEPRUEFT_N3: usize = 56;
+/// Ende-von-N4-Pruefung neben der Formel: (19 + 7) Sets x 2 + 3 Basis-Sets x 6.
+const GEPRUEFT_N4: usize = 70;
+
+#[test]
+fn noch_nicht_im_shader_leer() {
+    assert!(NOCH_NICHT_IM_SHADER.is_empty());
+    // Die N4-Sets stehen am Ende der Liste.
+    assert_eq!(UMSETZBAR_N4[UMSETZBAR_N4.len() - NEU_N4.len()..], NEU_N4);
+}
+
+#[test]
+fn golden_edit_parst_sets_json() {
+    let sets: serde_json::Value =
+        serde_json::from_slice(&fs::read(golden_root().join("sets.json")).unwrap()).unwrap();
+    let mut mit_edit: Vec<String> = Vec::new();
+    for s in sets.as_array().unwrap() {
+        if let Some(e) = s.get("edit") {
+            let id = s["id"].as_str().unwrap();
+            GoldenEdit::from_value(e).unwrap_or_else(|err| panic!("{id}: {err}"));
+            mit_edit.push(id.to_owned());
+        }
+    }
+    assert_eq!(mit_edit, NEU_N4, "Sets mit edit");
+    // Ein falscher Schluessel faellt durch (deny_unknown_fields).
+    let falsch = serde_json::json!({ "cropRect": { "x0": 0, "y0": 0, "x1": 1, "y1": 1 } });
+    assert!(GoldenEdit::from_value(&falsch).is_err());
+    let falsch_linse = serde_json::json!({
+        "lensCorrection": { "distortion": 0, "vignette": 0, "tcaR": 0, "tcaBlue": 0 }
+    });
+    assert!(GoldenEdit::from_value(&falsch_linse).is_err());
+    // Die Werte kommen in den lumen_core-Typen an (camelCase, Radiant).
+    let geo = load_sets(&golden_root())
+        .into_iter()
+        .find(|s| s.id == "geo-combo-pv1")
+        .unwrap();
+    let p = geo.params();
+    assert_eq!(p.geometry.straighten_angle, -0.04);
+    assert_eq!(p.geometry.lens.vignette, -0.4);
+    assert_eq!(p.masks.len(), 2);
+    let tca = load_sets(&golden_root())
+        .into_iter()
+        .find(|s| s.id == "lens-tca")
+        .unwrap()
+        .params();
+    assert_eq!(
+        (tca.geometry.lens.tca_r, tca.geometry.lens.tca_b),
+        (0.6, -0.6)
+    );
+}
 
 #[test]
 fn de_modus_wird_aus_env_wert_gelesen() {
@@ -162,7 +227,7 @@ fn erwartete_anzahl_aus_r7() {
     let root = golden_root();
     let sets = load_sets(&root);
     let dirs = fixture_dirs(&root);
-    assert_eq!(sets.len(), 23, "sets.json");
+    assert_eq!(sets.len(), 30, "sets.json");
     assert_eq!(dirs.len(), 8, "Golden-Fixtures");
     for f in R7_VOLL {
         assert!(
@@ -178,7 +243,7 @@ fn erwartete_anzahl_aus_r7() {
         .iter()
         .map(|d| r7_sets(&fixture_name(d), &sets).len())
         .sum();
-    assert_eq!(paare, 2 * 23 + 6 * 3, "alle R7-Paare");
+    assert_eq!(paare, 2 * 30 + 6 * 3, "alle R7-Paare");
     let erwartet = erwartete_vergleiche(&sets, dirs.len());
     let umsetzbar_paare: usize = dirs
         .iter()
@@ -190,14 +255,14 @@ fn erwartete_anzahl_aus_r7() {
         })
         .sum();
     assert_eq!(erwartet, umsetzbar_paare, "Formel gegen Aufzaehlung");
-    assert_eq!(erwartet, GEPRUEFT_N3, "Ende N3: Formel");
+    assert_eq!(erwartet, GEPRUEFT_N4, "Ende N4: Formel");
     eprintln!("R7-Paare {paare}, davon umsetzbar {erwartet}");
 }
 
 #[test]
 fn umsetzbare_ids_explizit() {
     let sets = load_sets(&golden_root());
-    let mut erwartet: Vec<String> = UMSETZBAR_N3
+    let mut erwartet: Vec<String> = UMSETZBAR_N4
         .iter()
         .filter(|id| !NOCH_NICHT_IM_SHADER.contains(id))
         .map(|id| (*id).to_owned())
@@ -205,7 +270,7 @@ fn umsetzbare_ids_explizit() {
     erwartet.sort();
     assert_eq!(umsetzbare_ids(&sets), erwartet);
     // Jede ID der Listen existiert in sets.json.
-    for id in UMSETZBAR_N3.iter().chain(NOCH_NICHT_IM_SHADER.iter()) {
+    for id in UMSETZBAR_N4.iter().chain(NOCH_NICHT_IM_SHADER.iter()) {
         assert!(sets.iter().any(|s| s.id == *id), "{id} fehlt in sets.json");
     }
 }
@@ -256,13 +321,13 @@ fn umsetzbare_sets_treffen_goldens() {
                 (img, src)
             });
             let (gw, gh, golden) = read_png(&png_path);
+            let params = set.params();
             assert_eq!(
-                (gw, gh),
-                (img.width, img.height),
+                [gw, gh],
+                output_size(img.width, img.height, &params),
                 "{fixture}/{}: Groesse",
                 set.id
             );
-            let params = DevelopParams::from_adjustments(&set.adjustments);
             let out = dev.render_to_rgba8(gpu, src, &params).expect("Rendern");
             assert_eq!(
                 dev.__last_variant(),
@@ -305,14 +370,14 @@ fn umsetzbare_sets_treffen_goldens() {
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
-        let mut erwartet: Vec<String> = UMSETZBAR_N3
+        let mut erwartet: Vec<String> = UMSETZBAR_N4
             .iter()
             .filter(|id| !NOCH_NICHT_IM_SHADER.contains(id))
             .map(|id| (*id).to_owned())
             .collect();
         erwartet.sort();
-        assert_eq!(ids, erwartet, "gepruefte Set-IDs gegen UMSETZBAR_N3");
-        assert_eq!(results.len(), 56, "Ende N3: Anzahl Vergleiche");
+        assert_eq!(ids, erwartet, "gepruefte Set-IDs gegen UMSETZBAR_N4");
+        assert_eq!(results.len(), GEPRUEFT_N4, "Ende N4: Anzahl Vergleiche");
         assert!(portrait_checked, "kein Hochformat-Fixture geprueft");
     }
     pruefe_gates(&results, de_modus, de_grenze);

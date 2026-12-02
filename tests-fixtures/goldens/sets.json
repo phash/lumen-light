@@ -577,5 +577,448 @@
         ]
       }
     }
+  },
+  {
+    "id": "crop-rotate",
+    "spike": false,
+    "adjustments": {
+      "exposure": 0,
+      "contrast": 0,
+      "highlights": 0,
+      "shadows": 0,
+      "whites": 0,
+      "blacks": 0,
+      "highlightRecovery": 0,
+      "temperature": 0,
+      "tint": 0,
+      "vibrance": 0,
+      "saturation": 0,
+      "sharpness": 0,
+      "noiseReduction": 0,
+      "localContrast": 0,
+      "processVersion": 2,
+      "hsl": null,
+      "toneCurve": null
+    },
+    "edit": {
+      "crop": {
+        "x0": 0.1,
+        "y0": 0.15,
+        "x1": 0.85,
+        "y1": 0.9
+      },
+      "straightenAngle": 0.06
+    }
+  },
+  {
+    "id": "lens-distortion-vignette",
+    "spike": false,
+    "adjustments": {
+      "exposure": 0,
+      "contrast": 0,
+      "highlights": 0,
+      "shadows": 0,
+      "whites": 0,
+      "blacks": 0,
+      "highlightRecovery": 0,
+      "temperature": 0,
+      "tint": 0,
+      "vibrance": 0,
+      "saturation": 0,
+      "sharpness": 0,
+      "noiseReduction": 0,
+      "localContrast": 0,
+      "processVersion": 2,
+      "hsl": null,
+      "toneCurve": null
+    },
+    "edit": {
+      "lensCorrection": {
+        "distortion": -0.7,
+        "vignette": 0.3,
+        "tcaR": 0,
+        "tcaB": 0
+      }
+    }
+  },
+  {
+    "id": "lens-tca",
+    "spike": false,
+    "adjustments": {
+      "exposure": 0,
+      "contrast": 0,
+      "highlights": 0,
+      "shadows": 0,
+      "whites": 0,
+      "blacks": 0,
+      "highlightRecovery": 0,
+      "temperature": 0,
+      "tint": 0,
+      "vibrance": 0,
+      "saturation": 0,
+      "sharpness": 0,
+      "noiseReduction": 0,
+      "localContrast": 0,
+      "processVersion": 2,
+      "hsl": null,
+      "toneCurve": null
+    },
+    "edit": {
+      "lensCorrection": {
+        "distortion": 0.3,
+        "vignette": 0,
+        "tcaR": 0.6,
+        "tcaB": -0.6
+      }
+    }
+  },
+  {
+    "id": "mask-linear",
+    "spike": false,
+    "adjustments": {
+      "exposure": 0,
+      "contrast": 0,
+      "highlights": 0,
+      "shadows": 0,
+      "whites": 0,
+      "blacks": 0,
+      "highlightRecovery": 0,
+      "temperature": 0,
+      "tint": 0,
+      "vibrance": 0,
+      "saturation": 0,
+      "sharpness": 0,
+      "noiseReduction": 0,
+      "localContrast": 0,
+      "processVersion": 2,
+      "hsl": null,
+      "toneCurve": null
+    },
+    "edit": {
+      "masks": [
+        {
+          "type": "linear",
+          "mask": {
+            "p1": {
+              "u": 0.3,
+              "v": 0.2
+            },
+            "p2": {
+              "u": 0.6,
+              "v": 0.7
+            },
+            "feather": 0
+          },
+          "localAdj": {
+            "exposure": 1,
+            "contrast": 0,
+            "saturation": 0,
+            "temperature": -0.3
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "mask-radial",
+    "spike": false,
+    "adjustments": {
+      "exposure": 0,
+      "contrast": 0,
+      "highlights": 0,
+      "shadows": 0,
+      "whites": 0,
+      "blacks": 0,
+      "highlightRecovery": 0,
+      "temperature": 0,
+      "tint": 0,
+      "vibrance": 0,
+      "saturation": 0,
+      "sharpness": 0,
+      "noiseReduction": 0,
+      "localContrast": 0,
+      "processVersion": 2,
+      "hsl": null,
+      "toneCurve": null
+    },
+    "edit": {
+      "masks": [
+        {
+          "type": "radial",
+          "mask": {
+            "center": {
+              "u": 0.4,
+              "v": 0.45
+            },
+            "rx": 0.3,
+            "ry": 0.2,
+            "feather": 0.5
+          },
+          "localAdj": {
+            "exposure": -1,
+            "contrast": 0.3,
+            "saturation": 0.5,
+            "temperature": 0
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "masks-max",
+    "spike": false,
+    "adjustments": {
+      "exposure": 0.7,
+      "contrast": 0.3,
+      "highlights": -0.6,
+      "shadows": 0.4,
+      "whites": 0,
+      "blacks": 0,
+      "highlightRecovery": 0,
+      "temperature": 0.2,
+      "tint": 0,
+      "vibrance": 0,
+      "saturation": 0,
+      "sharpness": 0,
+      "noiseReduction": 0,
+      "localContrast": 0,
+      "processVersion": 2,
+      "hsl": null,
+      "toneCurve": null
+    },
+    "edit": {
+      "masks": [
+        {
+          "type": "linear",
+          "mask": {
+            "p1": {
+              "u": 0.1,
+              "v": 0.1
+            },
+            "p2": {
+              "u": 0.4,
+              "v": 0.5
+            },
+            "feather": 0.2
+          },
+          "localAdj": {
+            "exposure": 0.8,
+            "contrast": 0.2,
+            "saturation": -0.3,
+            "temperature": 0.2
+          }
+        },
+        {
+          "type": "radial",
+          "mask": {
+            "center": {
+              "u": 0.25,
+              "v": 0.3
+            },
+            "rx": 0.2,
+            "ry": 0.15,
+            "feather": 0.3
+          },
+          "localAdj": {
+            "exposure": -0.8,
+            "contrast": 0.3,
+            "saturation": -0.5,
+            "temperature": 0.1
+          }
+        },
+        {
+          "type": "linear",
+          "mask": {
+            "p1": {
+              "u": 0.9,
+              "v": 0.2
+            },
+            "p2": {
+              "u": 0.6,
+              "v": 0.6
+            },
+            "feather": 0.4
+          },
+          "localAdj": {
+            "exposure": -0.6,
+            "contrast": -0.2,
+            "saturation": 0.4,
+            "temperature": -0.3
+          }
+        },
+        {
+          "type": "radial",
+          "mask": {
+            "center": {
+              "u": 0.75,
+              "v": 0.35
+            },
+            "rx": 0.15,
+            "ry": 0.25,
+            "feather": 0.5
+          },
+          "localAdj": {
+            "exposure": 0.5,
+            "contrast": -0.3,
+            "saturation": 0.6,
+            "temperature": -0.2
+          }
+        },
+        {
+          "type": "linear",
+          "mask": {
+            "p1": {
+              "u": 0.5,
+              "v": 0.9
+            },
+            "p2": {
+              "u": 0.5,
+              "v": 0.6
+            },
+            "feather": 0.8
+          },
+          "localAdj": {
+            "exposure": 0,
+            "contrast": 0,
+            "saturation": 0,
+            "temperature": 0
+          }
+        },
+        {
+          "type": "radial",
+          "mask": {
+            "center": {
+              "u": 0.3,
+              "v": 0.75
+            },
+            "rx": 0.3,
+            "ry": 0.2,
+            "feather": 0.7
+          },
+          "localAdj": {
+            "exposure": 1.2,
+            "contrast": 0.1,
+            "saturation": -0.2,
+            "temperature": 0.4
+          }
+        },
+        {
+          "type": "linear",
+          "mask": {
+            "p1": {
+              "u": 0.3,
+              "v": 0.7
+            },
+            "p2": {
+              "u": 0.3,
+              "v": 0.7
+            },
+            "feather": 0.6
+          },
+          "localAdj": {
+            "exposure": 1.5,
+            "contrast": 0.5,
+            "saturation": 0.5,
+            "temperature": 0.5
+          }
+        },
+        {
+          "type": "radial",
+          "mask": {
+            "center": {
+              "u": 0.7,
+              "v": 0.7
+            },
+            "rx": 0.25,
+            "ry": 0.25,
+            "feather": 0.8
+          },
+          "localAdj": {
+            "exposure": -1.5,
+            "contrast": 0.4,
+            "saturation": 0.3,
+            "temperature": -0.5
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "geo-combo-pv1",
+    "spike": false,
+    "adjustments": {
+      "exposure": 0.7,
+      "contrast": 0.3,
+      "highlights": -0.6,
+      "shadows": 0.4,
+      "whites": 0,
+      "blacks": 0,
+      "highlightRecovery": 0,
+      "temperature": 0.2,
+      "tint": 0,
+      "vibrance": 0,
+      "saturation": 0,
+      "sharpness": 0,
+      "noiseReduction": 0,
+      "localContrast": 0,
+      "processVersion": 1,
+      "hsl": null,
+      "toneCurve": null
+    },
+    "edit": {
+      "crop": {
+        "x0": 0.05,
+        "y0": 0.1,
+        "x1": 0.9,
+        "y1": 0.95
+      },
+      "straightenAngle": -0.04,
+      "lensCorrection": {
+        "distortion": -0.3,
+        "vignette": -0.4,
+        "tcaR": 0,
+        "tcaB": 0
+      },
+      "masks": [
+        {
+          "type": "linear",
+          "mask": {
+            "p1": {
+              "u": 0.2,
+              "v": 0.1
+            },
+            "p2": {
+              "u": 0.5,
+              "v": 0.6
+            },
+            "feather": 0.5
+          },
+          "localAdj": {
+            "exposure": 0.6,
+            "contrast": 0.2,
+            "saturation": 0.1,
+            "temperature": -0.2
+          }
+        },
+        {
+          "type": "radial",
+          "mask": {
+            "center": {
+              "u": 0.6,
+              "v": 0.5
+            },
+            "rx": 0.25,
+            "ry": 0.3,
+            "feather": 0.6
+          },
+          "localAdj": {
+            "exposure": -0.5,
+            "contrast": 0.2,
+            "saturation": -0.3,
+            "temperature": 0.2
+          }
+        }
+      ]
+    }
   }
 ]

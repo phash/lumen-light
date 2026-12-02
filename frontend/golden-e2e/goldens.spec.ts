@@ -9,6 +9,7 @@ import { goldenSets, setsForFixture } from "../golden/sets";
 
 interface ManifestSample {
   filename: string;
+  decodable?: boolean;
 }
 interface SourceJson {
   width: number;
@@ -37,7 +38,14 @@ const GOLDEN_DIR = join(FIXTURES, "goldens");
 const manifest = JSON.parse(readFileSync(join(FIXTURES, "manifest.json"), "utf8")) as {
   samples: ManifestSample[];
 };
-const available = manifest.samples.filter((s) => existsSync(join(RAW_DIR, s.filename)));
+/** N2-Ruling 14: die Z6III-Proben (HE, HE-Stern, lossless) bekommen keine Goldens (R7 bleibt). */
+const OHNE_GOLDEN: readonly string[] = ["Nikon_Z6III_HE", "Nikon_Z6III_HEstar", "Nikon_Z6III_lossless"];
+const available = manifest.samples.filter(
+  (s) =>
+    s.decodable !== false &&
+    !OHNE_GOLDEN.includes(parse(s.filename).name) &&
+    existsSync(join(RAW_DIR, s.filename)),
+);
 
 async function render(page: Page, filename: string, fixtureSets = setsForFixture(parse(filename).name)): Promise<Rendered> {
   await page.goto("/golden/index.html");

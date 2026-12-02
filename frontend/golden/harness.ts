@@ -1,8 +1,10 @@
+import { wireToMaskInstance } from "../src/editor/maskSerializer";
 import { decodeRaw } from "../src/editor/raw";
 import { boxDownscaleRgb16, type Rgb16Image } from "../src/editor/rawPixels";
-import { Renderer } from "../src/editor/webgl";
+import { cropOutputSize, defaultCropRect, uvTransformMatrix } from "../src/editor/transform";
+import { Renderer, buildMasksUniforms } from "../src/editor/webgl";
 
-import type { GoldenSet } from "./sets";
+import type { GoldenEdit, GoldenSet } from "./sets";
 
 /** Lange Kante der Golden-Quelle (Spike-Vorgabe). */
 const LONG_EDGE = 512;
@@ -50,6 +52,24 @@ function targetSize(width: number, height: number): { width: number; height: num
   };
 }
 
+/** Render mit Geometrie und Masken wie `renderState` im Editor (Spec N4 „Harness"). */
+function renderEdit(renderer: Renderer, set: GoldenSet, edit: GoldenEdit, small: Rgb16Image): void {
+  const crop = edit.crop ?? defaultCropRect();
+  const lens = edit.lensCorrection ?? { distortion: 0, vignette: 0, tcaR: 0, tcaB: 0 };
+  const masks = (edit.masks ?? []).map(wireToMaskInstance);
+  renderer.render(
+    set.adjustments,
+    false,
+    uvTransformMatrix(crop, edit.straightenAngle ?? 0, small.width / small.height),
+    lens.distortion,
+    lens.vignette,
+    buildMasksUniforms(masks),
+    cropOutputSize(small.width, small.height, crop),
+    lens.tcaR,
+    lens.tcaB,
+  );
+}
+
 window.renderGoldens = async (fixtureUrl, sets) => {
   const response = await fetch(fixtureUrl);
   if (!response.ok) throw new Error(`Fixture nicht ladbar: ${fixtureUrl} (${response.status})`);
@@ -76,10 +96,14 @@ window.renderGoldens = async (fixtureUrl, sets) => {
   try {
     renderer.loadImage(small, small.width, small.height);
     for (const set of sets) {
-      renderer.render(set.adjustments, false, undefined, 0, 0, undefined, {
-        width: small.width,
-        height: small.height,
-      });
+      if (set.edit) {
+        renderEdit(renderer, set, set.edit, small);
+      } else {
+        renderer.render(set.adjustments, false, undefined, 0, 0, undefined, {
+          width: small.width,
+          height: small.height,
+        });
+      }
       pngs[set.id] = canvas.toDataURL("image/png");
     }
   } finally {
