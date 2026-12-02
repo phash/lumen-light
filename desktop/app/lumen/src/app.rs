@@ -25,6 +25,9 @@ use lumen_core::auto_adjust::{
     ANALYSIS_SIZE, analyze_pixels, area_average_rgba, compute_auto_tone, compute_auto_wb,
     wb_from_pixel,
 };
+use lumen_core::auto_straighten::{
+    ANALYSIS_SIZE as STRAIGHTEN_ANALYSIS_SIZE, analyze_straighten_angle, next_straighten_angle,
+};
 use lumen_core::edit_state::ImageEditState;
 use lumen_core::editor::keys::{EscStep, cmd, escape_step};
 use lumen_core::editor::overlay::{OverlayCtx, OverlayEdit};
@@ -34,10 +37,11 @@ use lumen_core::editor::{AdjustmentsInput, EditorState, LensPartial, LensSource}
 use lumen_core::histogram::HistogramBins;
 use lumen_core::history::Millis as CoreMillis;
 use lumen_core::lens::LensCorrection;
+use lumen_core::lens_profile::auto_lens;
 use lumen_core::mask::{LocalAdjKey, MaskId, MaskKind, count_by_kind};
 use lumen_core::transform::{AspectRatio, CropRect};
 use lumen_gpu::{DevelopParams, Geometry, ReadbackData};
-use lumen_raw::{DecoderRegistry, OpenOptions, RawError, proxy_long_edge};
+use lumen_raw::{DecoderRegistry, OpenOptions, RawError, SourceFormat, proxy_long_edge};
 use lumen_sidecar::{Fingerprint, Loaded, SidecarStore};
 
 use crate::autosave::{
@@ -84,7 +88,28 @@ pub enum ReadbackPurpose {
     AutoTone,
     AutoWb,
     Picker,
+    /// Auto-Begradigen (Spec „Begradigen“): Bild-Generation und
+    /// `f64::to_bits` des Winkels bei der Anforderung. Weicht eines davon beim
+    /// Ergebnis ab, wird es verworfen (Bits statt `f64`, damit `Eq` bleibt und
+    /// NaN sich selbst gleicht).
+    AutoStraighten {
+        generation: u64,
+        angle_at_request_bits: u64,
+    },
 }
+
+/// Eingang von `analyze_straighten_angle`: der Readback flaechig auf
+/// `ANALYSIS_SIZE`² = 256×256 gemittelt, Seitenverhaeltnis gestaucht
+/// (Spec „Begradigen“ 2; Web: `drawImage` bilinear). Leer bei einem
+/// kaputten Readback.
+pub fn straighten_analysis_input(d: &ReadbackData) -> Vec<u8> {
+    #[allow(clippy::cast_possible_truncation)]
+    const N: u32 = STRAIGHTEN_ANALYSIS_SIZE as u32;
+    area_average_rgba(&d.rgba, d.width, d.height, N, N)
+}
+
+/// Hoechstzahl gemerkter stderr-Zeilen (`LumenApp::stderr_lines`).
+const STDERR_KEEP: usize = 32;
 
 /// Verzoegerung beim Blaettern mit gehaltener Taste.
 pub const HELD_NAV_DELAY_MS: Millis = 150;
@@ -268,6 +293,8 @@ pub struct LumenApp<R: Renderer> {
     readback_wanted: Option<(ReadbackPurpose, ReadbackRequest)>,
     /// Readback unterwegs.
     readback_pending: Option<ReadbackPurpose>,
+    /// Zuletzt auf stderr geschriebene Meldungen (`stderr_lines`).
+    stderr_lines: Vec<String>,
     /// Letztes Histogramm des angezeigten Ziels.
     histogram: Option<HistogramBins>,
     /// Histogramm angefragt, noch nicht abgeholt.
@@ -432,6 +459,7 @@ impl<R: Renderer> LumenApp<R> {
             announcement: String::new(),
             readback_wanted: None,
             readback_pending: None,
+            stderr_lines: Vec::new(),
             histogram: None,
             histogram_wait: false,
             title: strings::APP_NAME.to_owned(),
@@ -560,8 +588,10 @@ impl<R: Renderer> LumenApp<R> {
                 self.add_mask(MaskKind::Radial);
             }
             cmd::MASK_REMOVE_SELECTED => self.remove_selected_mask(),
-            // Wirkung (Readback) kommt mit Task 17.
-            cmd::GEOMETRY_AUTO_STRAIGHTEN => {}
+            cmd::GEOMETRY_AUTO_STRAIGHTEN => self.request_auto(ReadbackPurpose::AutoStraighten {
+                generation: self.generation,
+                angle_at_request_bits: self.state.straighten_angle.to_bits(),
+            }),
             cmd::HELP_SHORTCUTS => {
                 self.about_open = false;
                 self.help_open = true;
@@ -742,6 +772,21 @@ impl<R: Renderer> LumenApp<R> {
     /// (Auto-Knoepfe aus, Spec „Auto-Ton und Auto-WB“).
     pub fn auto_busy(&self) -> bool {
         self.readback_wanted.is_some() || self.readback_pending.is_some()
+    }
+
+    /// Die zuletzt von der App auf stderr geschriebenen Meldungen ohne
+    /// Banner (Auto-Begradigen-Lesefehler), aelteste zuerst.
+    pub fn stderr_lines(&self) -> &[String] {
+        &self.stderr_lines
+    }
+
+    /// Meldung auf stderr, gemerkt fuer Tests und Diagnose.
+    fn log_stderr(&mut self, line: String) {
+        eprintln!("{line}");
+        if self.stderr_lines.len() == STDERR_KEEP {
+            self.stderr_lines.remove(0);
+        }
+        self.stderr_lines.push(line);
     }
 
     /// Letztes Histogramm des angezeigten Ziels.
@@ -1222,8 +1267,8 @@ impl<R: Renderer> LumenApp<R> {
         }
     }
 
-    /// Auto-Ton/WB bestellen; laeuft schon ein Readback, zaehlt der Klick
-    /// nicht.
+    /// Auto-Ton/WB/Begradigen bestellen; laeuft schon ein Readback, zaehlt
+    /// der Klick nicht.
     fn request_auto(&mut self, p: ReadbackPurpose) {
         if self.auto_busy() || !self.editable() {
             return;
@@ -1846,11 +1891,15 @@ impl<R: Renderer> LumenApp<R> {
         match e {
             LoaderEvent::Preview { .. } => {}
             LoaderEvent::Editable {
-                generation, meta, ..
+                generation,
+                meta,
+                format,
+                ..
             } => {
                 let raw = self.current(generation).map(|s| {
                     s.decoded = true;
                     s.meta = Some(meta.clone());
+                    s.format = format;
                     is_raw_ext(&s.path)
                 });
                 let kamera = format!("{} {}", meta.make, meta.model);
@@ -1980,6 +2029,9 @@ impl<R: Renderer> LumenApp<R> {
             d.on_editable(self.clock.now());
         }
         self.remember_folder();
+        // Profil-Automatik (Spec „Objektivkorrektur“): Standard-Stand fuer
+        // alle Faelle ohne passende Begleitdatei, vor `autosave.loaded`.
+        let standard = self.default_state_for_open_image();
         let Some(s) = self.session.as_mut() else {
             return;
         };
@@ -1996,9 +2048,11 @@ impl<R: Renderer> LumenApp<R> {
                 size: file_size,
             });
         let mut banner = None;
+        let mut start = Some(standard);
         match &s.sidecar {
             Some(Loaded::Ok { file, .. }) if Some(file.image.size) == file_size => {
-                self.state.apply_edit_state(file.edit_state.clone());
+                // Passende Datei: ihr Stand, ohne Automatik.
+                start = Some(file.edit_state.clone());
             }
             Some(Loaded::Ok { file, .. }) => {
                 self.sidecar_offer = Some(file.edit_state.clone());
@@ -2030,6 +2084,9 @@ impl<R: Renderer> LumenApp<R> {
                 ));
             }
             Some(Loaded::Missing) | None => {}
+        }
+        if let Some(st) = start.take() {
+            self.state.apply_edit_state(st);
         }
         // Ein noch nicht geschriebener Stand dieses Bildes (erneut geoeffnet)
         // gilt vor dem gelesenen.
@@ -2186,10 +2243,11 @@ impl<R: Renderer> LumenApp<R> {
         match e.on_fingerprint(fp, geaendert) {
             FingerprintOutcome::Match => {}
             FingerprintOutcome::ForeignUnchanged => {
-                // Wie „anderes Bild“: Standard, Verlauf leer.
+                // Wie „anderes Bild“: Standard (mit Profil-Automatik), Verlauf
+                // leer, als Baseline.
                 self.sidecar_offer = self.loaded_sidecar_state();
-                self.state
-                    .apply_edit_state(EditorState::new().to_edit_state());
+                let standard = self.default_state_for_open_image();
+                self.state.apply_edit_state(standard);
                 let s = self.state.to_edit_state();
                 if let Some(e) = self.autosave.open_entry() {
                     e.set_baseline(&s);
@@ -2217,6 +2275,33 @@ impl<R: Renderer> LumenApp<R> {
                 self.set_banner(b);
             }
         }
+    }
+
+    /// Standard-Stand des offenen Bildes: `EditorState::new()` plus, bei
+    /// einer RAW-Quelle mit Profil-Treffer, die Profil-Automatik
+    /// (`lensCorrection`, `lensProfileId`, `manualLensOverride = false`;
+    /// Web `Editor.tsx:806-816`). Nur aus `session` (aktuelle Generation);
+    /// genutzt genau an den drei Stellen der Spec („Ablauf in der
+    /// Ereignisfolge“). Die Profilsuche laeuft in `logic()`.
+    pub fn default_state_for_open_image(&self) -> ImageEditState {
+        let mut st = EditorState::new().to_edit_state();
+        let Some(s) = self.session.as_ref() else {
+            return st;
+        };
+        if !matches!(s.format, Some(SourceFormat::Raw(_))) {
+            return st;
+        }
+        let Some(m) = s.meta.as_ref() else {
+            return st;
+        };
+        if let Some((korrektur, id)) =
+            auto_lens(Some(&m.make), Some(&m.model), m.focal_len.map(f64::from))
+        {
+            st.lens_correction = Some(korrektur);
+            st.lens_profile_id = Some(id.to_owned());
+            st.manual_lens_override = false;
+        }
+        st
     }
 
     /// Stand der gelesenen Begleitdatei des offenen Bildes, falls gueltig.
@@ -2377,12 +2462,13 @@ impl<R: Renderer> LumenApp<R> {
         self.remove_banner(BannerKind::Sidecar);
     }
 
-    /// „Verwerfen“: Standard als ein Undo-Schritt, danach „anderes Bild“.
+    /// „Verwerfen“: Standard (mit Profil-Automatik) als ein Undo-Schritt,
+    /// danach „anderes Bild“.
     fn sidecar_discard(&mut self) {
         let now = self.clock.now();
         self.note_edit(now);
-        self.state
-            .apply_external_edit(EditorState::new().to_edit_state(), CoreMillis(now));
+        let standard = self.default_state_for_open_image();
+        self.state.apply_external_edit(standard, CoreMillis(now));
         let s = self.state.to_edit_state();
         if let Some(e) = self.autosave.open_entry() {
             e.answer_discard(&s);
@@ -2566,6 +2652,16 @@ impl<R: Renderer> LumenApp<R> {
         }
         let daten = match r {
             Ok(d) => d,
+            // Auto-Begradigen: nichts aendern, nur stderr (Spec
+            // „Fehlerbehandlung“).
+            Err(e) if matches!(zweck, ReadbackPurpose::AutoStraighten { .. }) => {
+                self.log_stderr(format!(
+                    "{}{}",
+                    strings::AUTO_STRAIGHTEN_READBACK_FAILED_PREFIX,
+                    e.text
+                ));
+                return;
+            }
             Err(e) => {
                 self.set_banner(Banner::error(e.text));
                 return;
@@ -2601,6 +2697,23 @@ impl<R: Renderer> LumenApp<R> {
                 }
                 // Voller Stand plus Delta: HSL, Kurve und PV bleiben.
                 self.apply_adjustments(&AdjustmentsInput::from(&neu));
+            }
+            ReadbackPurpose::AutoStraighten {
+                generation,
+                angle_at_request_bits,
+            } => {
+                // Bild gewechselt oder Winkel seit der Anforderung geaendert:
+                // Ergebnis verwerfen.
+                let winkel = self.state.straighten_angle;
+                if generation != self.generation || winkel.to_bits() != angle_at_request_bits {
+                    return;
+                }
+                let ergebnis = analyze_straighten_angle(&straighten_analysis_input(&daten));
+                match next_straighten_angle(winkel, ergebnis.as_ref()) {
+                    // Ein `set_straighten_angle` = ein Undo-Schritt.
+                    Some(neu) => self.set_straighten_angle(neu),
+                    None => self.announce(strings::STRAIGHTEN_NO_RESULT.to_owned()),
+                }
             }
         }
     }
@@ -2938,6 +3051,12 @@ impl<R: Renderer> PanelHost for LumenApp<R> {
                 .map(|m| ids::remove_mask_button(m.kind()));
         }
         ids::command_test_id(command)
+    }
+
+    /// „Auto“ (Begradigen) ist aus, solange ein Readback bestellt oder
+    /// unterwegs ist (Spec „Begradigen“ 5).
+    fn command_enabled(&self, command: &str) -> bool {
+        command != cmd::GEOMETRY_AUTO_STRAIGHTEN || !self.auto_busy()
     }
 
     fn run(&mut self, command: &str) {

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use lumen_core::editor::EditorState;
 use lumen_gpu::{PendingStage, pending_stages};
-use lumen_raw::{RawError, RawMeta, proxy_long_edge};
+use lumen_raw::{RawError, RawMeta, SourceFormat, proxy_long_edge};
 use lumen_sidecar::{Fingerprint, Loaded};
 
 use crate::clock::Millis;
@@ -54,6 +54,9 @@ pub struct Session {
     /// Ergebnis der Suche nach der Begleitdatei, sobald `lumen-io` fertig ist.
     pub sidecar: Option<Loaded>,
     pub meta: Option<RawMeta>,
+    /// Quellformat aus `LoaderEvent::Editable` (Profil-Automatik nur bei
+    /// `Some(SourceFormat::Raw(_))`, N4).
+    pub format: Option<SourceFormat>,
     /// `Editable` vom Decoder gesehen.
     pub decoded: bool,
     /// Proxy dieser Generation ist im Renderer.
@@ -78,6 +81,7 @@ impl Session {
             finished: false,
             sidecar: None,
             meta: None,
+            format: None,
             decoded: false,
             proxy_installed: false,
             preview_installed: false,

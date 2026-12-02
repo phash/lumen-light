@@ -1325,3 +1325,174 @@ fn regler_zug_nutzt_drag_proxy() {
         t.ruhe();
     }
 }
+
+// ----- N4 Task 17: Auto-Begradigen per Readback -----
+
+use lumen::app::straighten_analysis_input;
+use lumen::render::ReadbackRequest;
+use lumen::render::fake::tilted_horizon;
+use lumen_core::auto_straighten::{ANALYSIS_SIZE, analyze_straighten_angle, next_straighten_angle};
+use lumen_core::editor::keys::cmd;
+use lumen_gpu::ReadbackData;
+
+/// Erwarteter Winkel nach „Auto“ bei Startwinkel `aktuell` (die
+/// Rust-Funktionen, nicht der Browser, Spec „Begradigen“).
+fn erwartet(aktuell: f64, d: &ReadbackData) -> Option<f64> {
+    let r = analyze_straighten_angle(&straighten_analysis_input(d));
+    next_straighten_angle(aktuell, r.as_ref())
+}
+
+fn grau(w: u32, h: u32) -> ReadbackData {
+    ReadbackData {
+        width: w,
+        height: h,
+        rgba: [90, 90, 90, 255].repeat((w * h) as usize),
+    }
+}
+
+fn winkel(t: &T) -> f64 {
+    t.h.state().state().straighten_angle
+}
+
+#[test]
+fn analysepuffer_256() {
+    for (w, h) in [(600, 400), (300, 900), (256, 256), (1, 1)] {
+        let n = straighten_analysis_input(&grau(w, h)).len();
+        assert_eq!(n, ANALYSIS_SIZE * ANALYSIS_SIZE * 4, "{w}x{h}");
+    }
+    assert_eq!(ANALYSIS_SIZE, 256);
+    // Ein Horizont im gestauchten Puffer ist noch erkennbar.
+    let d = tilted_horizon(600, 400, 3.0);
+    assert!(analyze_straighten_angle(&straighten_analysis_input(&d)).is_some());
+}
+
+#[test]
+fn auto_begradigen_wendet_an() {
+    let (mut t, _d) = bearbeitbar("sb-auto-begradigen");
+    let d = tilted_horizon(600, 400, 3.0);
+    let soll = erwartet(0.0, &d).expect("Horizont erkannt");
+    assert!(soll.abs() > 0.03, "etwa 3 Grad: {soll}");
+    t.fake.script_readback(Ok(d));
+    t.app().dispatch(cmd::GEOMETRY_AUTO_STRAIGHTEN).unwrap();
+    t.ruhe();
+    assert_eq!(
+        t.fake.readback_requests(),
+        [(Target::Full, ReadbackRequest::Whole)]
+    );
+    assert_eq!(winkel(&t), soll);
+    assert_eq!(t.past(), 1, "ein Undo-Schritt");
+    assert!(!t.h.state().auto_busy());
+    t.app().undo();
+    assert_eq!(winkel(&t), 0.0);
+}
+
+#[test]
+fn auto_begradigen_schwelle() {
+    // `confidence` ist mit Ergebnis nie < 0,25 (geglaetteter Peak >= 1,5/40
+    // des Gewichts, mal 40/6); erreichbar ist nur „kein Ergebnis“. Die
+    // Schwelle selbst pruefen die lumen-core-Tests.
+    let (mut t, _d) = bearbeitbar("sb-auto-schwelle");
+    let banner_vor = t.h.state().banners().to_vec();
+    let d = grau(600, 400);
+    assert_eq!(erwartet(0.0, &d), None);
+    t.fake.script_readback(Ok(d));
+    t.app().dispatch(cmd::GEOMETRY_AUTO_STRAIGHTEN).unwrap();
+    t.ruhe();
+    assert_eq!(t.fake.readback_requests().len(), 1);
+    assert_eq!(winkel(&t), 0.0);
+    assert_eq!(t.past(), 0);
+    assert_eq!(t.h.state().announcement(), strings::STRAIGHTEN_NO_RESULT);
+    assert_eq!(t.h.state().banners(), banner_vor, "keine sichtbare Meldung");
+    t.step();
+    let n = by_test_id(&t.h, ids::EDITOR_ANNOUNCE);
+    assert_eq!(
+        n.accesskit_node().value().as_deref(),
+        Some(strings::STRAIGHTEN_NO_RESULT)
+    );
+}
+
+#[test]
+fn auto_begradigen_verworfen_nach_aenderung() {
+    let (mut t, _d) = bearbeitbar("sb-auto-verworfen");
+    t.app().dispatch(cmd::GEOMETRY_AUTO_STRAIGHTEN).unwrap();
+    t.step();
+    t.step();
+    assert_eq!(t.fake.readback_requests().len(), 1);
+    // Zwischen Anforderung und Ergebnis aendert der Nutzer den Winkel.
+    t.app().set_straighten_angle(0.05);
+    t.ruhe();
+    assert_eq!(t.past(), 1);
+    t.fake.script_readback(Ok(tilted_horizon(600, 400, 3.0)));
+    t.ruhe();
+    assert_eq!(winkel(&t), 0.05, "Ergebnis verworfen");
+    assert_eq!(t.past(), 1);
+    assert!(!t.h.state().auto_busy());
+    assert!(t.h.state().announcement().is_empty());
+}
+
+#[test]
+fn auto_knopf_waehrend_readback_aus() {
+    let (mut t, _d) = bearbeitbar("sb-auto-knopf");
+    t.sektion_auf(ids::GEOMETRY_SECTION_TOGGLE);
+    assert!(!t.deaktiviert(ids::AUTO_STRAIGHTEN));
+    t.klick_id(ids::AUTO_STRAIGHTEN);
+    t.step();
+    t.step();
+    assert_eq!(
+        t.fake.readback_requests(),
+        [(Target::Full, ReadbackRequest::Whole)]
+    );
+    assert!(t.deaktiviert(ids::AUTO_STRAIGHTEN));
+    // Zweiter Klick und Befehl zaehlen nicht.
+    t.klick_id(ids::AUTO_STRAIGHTEN);
+    t.app().dispatch(cmd::GEOMETRY_AUTO_STRAIGHTEN);
+    t.step();
+    assert_eq!(t.fake.readback_requests().len(), 1, "zweiter Klick zaehlt");
+    let d = tilted_horizon(600, 400, 3.0);
+    let soll = erwartet(0.0, &d).unwrap();
+    t.fake.script_readback(Ok(d));
+    t.step();
+    t.step();
+    assert!(!t.deaktiviert(ids::AUTO_STRAIGHTEN));
+    assert_eq!(winkel(&t), soll);
+}
+
+#[test]
+fn auto_begradigen_mit_bypass_rendert_zuerst() {
+    let (mut t, _d) = bearbeitbar("sb-auto-bypass");
+    t.app().set_bypass(true);
+    t.step();
+    let n0 = t.fake.calls().len();
+    assert!(t.fake.calls()[n0 - 1].params.bypass);
+    t.app().dispatch(cmd::GEOMETRY_AUTO_STRAIGHTEN).unwrap();
+    t.step();
+    let neu = t.fake.calls()[n0..].to_vec();
+    assert_eq!(t.fake.readback_requests().len(), 1);
+    assert_eq!(neu.len(), 1, "{neu:?}");
+    assert_eq!(neu[0].target, Target::Full);
+    assert!(!neu[0].params.bypass, "Readback liest Bypass");
+    t.step();
+    assert!(t.fake.calls().last().unwrap().params.bypass);
+}
+
+#[test]
+fn auto_begradigen_readback_fehler() {
+    let (mut t, _d) = bearbeitbar("sb-auto-fehler");
+    let banner_vor = t.h.state().banners().to_vec();
+    t.fake
+        .script_readback(Err(lumen::render::RenderError::new("kaputt")));
+    t.app().dispatch(cmd::GEOMETRY_AUTO_STRAIGHTEN).unwrap();
+    t.ruhe();
+    assert_eq!(t.fake.readback_requests().len(), 1);
+    assert_eq!(winkel(&t), 0.0);
+    assert_eq!(t.past(), 0);
+    assert_eq!(t.h.state().banners(), banner_vor, "kein Banner");
+    assert!(!t.h.state().auto_busy());
+    assert_eq!(
+        t.h.state().stderr_lines(),
+        [format!(
+            "{}kaputt",
+            strings::AUTO_STRAIGHTEN_READBACK_FAILED_PREFIX
+        )]
+    );
+}

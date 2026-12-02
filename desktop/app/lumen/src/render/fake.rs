@@ -133,6 +133,29 @@ impl FakeHandle {
     }
 }
 
+/// Readback-Ergebnis mit einem um `tilt_deg` geneigten Horizont (oben
+/// hell, unten dunkel, weiche Kante ueber etwa zwei Pixel) fuer die
+/// Auto-Begradigen-Tests.
+pub fn tilted_horizon(w: u32, h: u32, tilt_deg: f64) -> ReadbackData {
+    let steigung = tilt_deg.to_radians().tan();
+    let mut rgba = Vec::with_capacity(w as usize * h as usize * 4);
+    for y in 0..h {
+        for x in 0..w {
+            let kante = f64::from(h) / 2.0 + steigung * (f64::from(x) - f64::from(w) / 2.0);
+            // 0 oben (hell) .. 1 unten (dunkel), linear ueber +-1 Pixel.
+            let t = ((f64::from(y) + 0.5 - kante) / 2.0 + 0.5).clamp(0.0, 1.0);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let v = (220.0 - 180.0 * t).round() as u8;
+            rgba.extend_from_slice(&[v, v, v, 255]);
+        }
+    }
+    ReadbackData {
+        width: w,
+        height: h,
+        rgba,
+    }
+}
+
 /// Standard-Adapter der Attrappe.
 pub fn fake_adapter() -> AdapterSummary {
     AdapterSummary {

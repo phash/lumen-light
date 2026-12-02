@@ -139,6 +139,8 @@ ui_strings! {
     ANNOUNCE_MASK_ADDED_SUFFIX = " hinzugefügt";
     /// „Radial 1 entfernt“.
     ANNOUNCE_MASK_REMOVED_SUFFIX = " entfernt";
+    /// Auto-Begradigen ohne Ergebnis (nur Ansage, Spec „Begradigen“ 6).
+    STRAIGHTEN_NO_RESULT = "Keine eindeutige Neigung gefunden.";
 
     // ----- Crop-Overlay (`CropOverlay.tsx:28-35`, `:183-212`) -----
     /// Name der Overlay-Gruppe (Web ohne `aria-label`).
@@ -218,6 +220,8 @@ ui_strings! {
     DEGREE_SUFFIX = "°";
     AUTO_STRAIGHTEN = "Auto";
     AUTO_STRAIGHTEN_LABEL = "Automatisch begradigen";
+    /// stderr bei einem Lesefehler des Auto-Begradigens + Fehlertext.
+    AUTO_STRAIGHTEN_READBACK_FAILED_PREFIX = "Automatisch begradigen: Lesen fehlgeschlagen: ";
     RESET_GEOMETRY = "Geometrie zurücksetzen";
 
     // ----- Objektiv (`EditorSidebar.tsx:422-510`) -----

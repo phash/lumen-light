@@ -153,6 +153,12 @@ pub trait PanelHost {
         ids::param_ids(param)
     }
 
+    /// Befehlsknopf bedienbar (Standard: ja). Der Wirt sperrt z. B. „Auto“
+    /// (Begradigen), solange dessen Readback laeuft.
+    fn command_enabled(&self, _command: &str) -> bool {
+        true
+    }
+
     /// Test-ID eines Befehlsknopfs (Standard: aus der Befehls-ID).
     fn command_test_id(&self, command: &str) -> Option<&'static str> {
         ids::command_test_id(command)
@@ -303,12 +309,17 @@ fn node(
             out.focus_lost |= r.lost_focus;
         }
         Widget::Button { label, command } => {
-            let knopf = ui.add_sized(
-                vec2(ui.available_width(), 24.0),
-                egui::Button::new(RichText::new(localized(label)).size(11.0)),
-            );
+            let bedienbar = host.command_enabled(command);
+            let knopf = ui
+                .add_enabled_ui(bedienbar, |ui| {
+                    ui.add_sized(
+                        vec2(ui.available_width(), 24.0),
+                        egui::Button::new(RichText::new(localized(label)).size(11.0)),
+                    )
+                })
+                .inner;
             if let Some(name) = ids::command_a11y_label(command) {
-                let an = ui.is_enabled();
+                let an = ui.is_enabled() && bedienbar;
                 knopf.widget_info(|| egui::WidgetInfo::labeled(Role::Button, an, name));
             }
             if let Some(t) = host.command_test_id(command) {

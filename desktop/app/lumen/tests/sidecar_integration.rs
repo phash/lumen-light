@@ -205,6 +205,11 @@ fn hash_3000(o: &mut OpenOptions) {
     o.__hash_delay = Duration::from_millis(3_000);
 }
 
+/// RAW-Decode im Debug-Test mit parallelen Tests dauert ueber 3 s.
+fn hash_15000(o: &mut OpenOptions) {
+    o.__hash_delay = Duration::from_millis(15_000);
+}
+
 // ----- Tests -----
 
 #[test]
@@ -800,4 +805,458 @@ fn fremd_geaendert_vor_dem_hash_bietet_fremden_stand_an() {
     assert_eq!(t.exposure(), 0.0, "Standard");
     t.klick(ids::SIDECAR_APPLY_ANYWAY);
     assert_eq!(t.exposure(), -0.8, "fremder Stand, nicht der beim Oeffnen");
+}
+
+// ----- N4 Task 17: Profil-Automatik beim Oeffnen, Rastermaske -----
+
+use lumen::builtin_panels::lens_status_text;
+use lumen_core::lens::LensCorrection;
+use lumen_core::lens_profile::auto_lens;
+use lumen_raw::{
+    Claim, DecodeMode, Decoder, DecoderRegistry, ImageSink, LibRawDecoder, RawError, RawMeta,
+    RawSource, TaskCx,
+};
+
+/// LibRaw mit Verzoegerung vor dem Decode: der Fingerabdruck kommt sicher
+/// vor `Editable` (Fall d).
+struct LangsamesLibRaw;
+
+impl Decoder for LangsamesLibRaw {
+    fn id(&self) -> &str {
+        "langsam"
+    }
+    fn probe(&self, head: &[u8], ext: &str) -> Claim {
+        LibRawDecoder.probe(head, ext)
+    }
+    fn embedded_preview(&self, src: &RawSource, min: u32) -> Result<Option<Vec<u8>>, RawError> {
+        LibRawDecoder.embedded_preview(src, min)
+    }
+    fn decode(
+        &self,
+        src: &RawSource,
+        mode: DecodeMode,
+        cx: &TaskCx,
+        out: &mut dyn ImageSink,
+    ) -> Result<RawMeta, RawError> {
+        std::thread::sleep(Duration::from_millis(2_000));
+        LibRawDecoder.decode(src, mode, cx, out)
+    }
+}
+
+fn langsam(deps: &mut AppDeps<FakeRenderer>) {
+    let mut r = DecoderRegistry::with_builtin();
+    r.register(Arc::new(LangsamesLibRaw), 100);
+    deps.registry = Arc::new(r);
+}
+
+/// Kopie eines Korpus-Bildes in einen eigenen Ordner (Begleitdateien landen
+/// nie im Korpus); `None` = Fixture fehlt (SKIP).
+fn korpus_kopie(name: &str, fixture: &str) -> Option<(TempDir, PathBuf)> {
+    let quelle = lumen_raw::testutil::fixture(fixture)?;
+    let d = TempDir::new(&format!("profil-{name}"));
+    let ziel = d.join(fixture);
+    std::fs::copy(quelle, &ziel).unwrap();
+    Some((d, ziel))
+}
+
+/// Dateinamen im Ordner, sortiert.
+fn dateien(d: &TempDir) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(d.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    v.sort();
+    v
+}
+
+fn lumen_name(foto: &Path) -> String {
+    beside_path(foto)
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Erwartetes Profil fuer die Metadaten des offenen Bildes.
+fn profil_fuer(t: &T) -> Option<(LensCorrection, &'static str)> {
+    let m = t.h.state().session()?.meta.clone()?;
+    auto_lens(Some(&m.make), Some(&m.model), m.focal_len.map(f64::from))
+}
+
+impl T {
+    fn status(&self) -> String {
+        lens_status_text(self.h.state().state())
+    }
+
+    fn past(&self) -> usize {
+        self.h.state().state().past_len()
+    }
+
+    /// Entprellung und Wiederholungen ablaufen lassen (es darf nichts
+    /// geschrieben werden).
+    fn abwarten(&mut self) {
+        for _ in 0..3 {
+            self.uhr.advance(5_000);
+            for _ in 0..10 {
+                self.step();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    /// Profil der Automatik angewendet, ohne Override.
+    fn pruefe_auto(&self, p: (LensCorrection, &'static str)) {
+        let s = self.h.state().state();
+        assert_eq!(s.lens_correction, p.0);
+        assert_eq!(s.lens_profile_id.as_deref(), Some(p.1));
+        assert!(!s.manual_lens_override);
+        assert_eq!(self.status(), format!("{} (auto)", p.1));
+    }
+}
+
+fn korpus_ende(test: &str, checked: usize, soll: usize) {
+    if lumen_raw::testutil::require_fixtures() {
+        assert_eq!(checked, soll, "LUMEN_REQUIRE_FIXTURES: geprueft");
+    }
+    eprintln!("{test}: Korpus geprueft {checked}");
+}
+
+/// (a) RAW ohne Begleitdatei: Automatik, nichts geschrieben, kein Undo.
+#[test]
+fn profil_ohne_datei_auto() {
+    let mut checked = 0;
+    if let Some((d, nef)) = korpus_kopie("a", "Nikon_D7100.NEF") {
+        let nef = lumen::cli::absolute(nef);
+        let mut t = app();
+        t.app().open(nef.clone());
+        t.warte_offen(&nef);
+        let p = profil_fuer(&t).expect("D7100 hat ein Profil");
+        assert!(p.1.starts_with("nikon-d7100-dx-"), "{}", p.1);
+        t.pruefe_auto(p);
+        t.warte_fingerabdruck();
+        t.abwarten();
+        t.pruefe_auto(p);
+        assert_eq!(t.past(), 0, "kein Undo-Schritt");
+        assert!(t.h.state().banner(BannerKind::Sidecar).is_none());
+        assert_eq!(dateien(&d), ["Nikon_D7100.NEF"], "nichts geschrieben");
+        assert!(!t.h.state().state().can_undo());
+        checked += 1;
+    }
+    korpus_ende("profil_ohne_datei_auto", checked, 1);
+}
+
+/// (b) Passende Begleitdatei ohne Linse: die Datei gewinnt.
+#[test]
+fn profil_passende_datei_gewinnt() {
+    let mut checked = 0;
+    if let Some((d, nef)) = korpus_kopie("b", "Nikon_D7100.NEF") {
+        let nef = lumen::cli::absolute(nef);
+        let alt = passende_begleitdatei(&nef, 0.3);
+        let mut t = app();
+        t.app().open(nef.clone());
+        t.warte_offen(&nef);
+        t.warte_fingerabdruck();
+        t.abwarten();
+        assert!(profil_fuer(&t).is_some());
+        assert_eq!(t.exposure(), 0.3);
+        assert_eq!(t.status(), strings::LENS_NO_PROFILE);
+        assert_eq!(
+            t.h.state().state().lens_correction,
+            LensCorrection::default()
+        );
+        assert_eq!(t.past(), 0);
+        assert_eq!(std::fs::read(beside_path(&nef)).unwrap(), alt);
+        assert_eq!(
+            dateien(&d),
+            ["Nikon_D7100.NEF".to_owned(), lumen_name(&nef)]
+        );
+        checked += 1;
+    }
+    korpus_ende("profil_passende_datei_gewinnt", checked, 1);
+}
+
+/// Begleitdatei mit passender Groesse, aber fremdem Fingerabdruck.
+fn fremde_datei(nef: &Path) -> Vec<u8> {
+    let size = std::fs::metadata(nef).unwrap().len();
+    begleitdatei(nef, size, Fingerprint([7; 32]), stand(0.2, |_| {}))
+}
+
+/// Gemeinsames Ende von (c) und (d): `ForeignUnchanged` setzt den Stand mit
+/// Automatik als Baseline, nichts wird geschrieben.
+fn pruefe_fremd_unveraendert(t: &mut T, d: &TempDir, nef: &Path, alt: &[u8]) {
+    t.step();
+    let p = profil_fuer(t).unwrap();
+    t.pruefe_auto(p);
+    assert_eq!(t.exposure(), 0.0, "Standard statt fremdem Stand");
+    assert_eq!(
+        t.banner_text(BannerKind::Sidecar).as_deref(),
+        Some(strings::SIDECAR_OTHER_IMAGE)
+    );
+    t.abwarten();
+    t.pruefe_auto(p);
+    assert_eq!(t.past(), 0);
+    assert!(
+        t.h.state()
+            .autosave()
+            .get(nef)
+            .is_none_or(|e| !e.has_pending_work()),
+        "Baseline = Stand mit Automatik"
+    );
+    assert_eq!(std::fs::read(beside_path(nef)).unwrap(), alt);
+    assert_eq!(dateien(d), ["Nikon_D7100.NEF".to_owned(), lumen_name(nef)]);
+}
+
+/// (c) `Editable` vor dem Fingerabdruck, dann `ForeignUnchanged`.
+#[test]
+fn profil_editable_vor_fingerabdruck_fremd() {
+    let mut checked = 0;
+    if let Some((d, nef)) = korpus_kopie("c", "Nikon_D7100.NEF") {
+        let nef = lumen::cli::absolute(nef);
+        let alt = fremde_datei(&nef);
+        let mut t = app_mit(|deps| deps.open_tweak = Some(hash_15000));
+        t.app().open(nef.clone());
+        t.warte_offen(&nef);
+        assert!(
+            t.h.state().session().unwrap().fingerprint.is_none(),
+            "Hash zu frueh"
+        );
+        assert_eq!(t.exposure(), 0.2, "vorlaeufig der Dateistand");
+        assert_eq!(t.status(), strings::LENS_NO_PROFILE);
+        t.warte_fingerabdruck();
+        pruefe_fremd_unveraendert(&mut t, &d, &nef, &alt);
+        checked += 1;
+    }
+    korpus_ende("profil_editable_vor_fingerabdruck_fremd", checked, 1);
+}
+
+/// (d) Fingerabdruck vor `Editable` mit fremder Datei: wie (c).
+#[test]
+fn profil_fingerabdruck_vor_editable_fremd() {
+    let mut checked = 0;
+    if let Some((d, nef)) = korpus_kopie("d", "Nikon_D7100.NEF") {
+        let nef = lumen::cli::absolute(nef);
+        let alt = fremde_datei(&nef);
+        let mut t = app_mit(langsam);
+        t.app().open(nef.clone());
+        t.warte("Fingerabdruck vor Editable", |a| {
+            let s = a.session().unwrap();
+            assert_ne!(s.stage, Stage::Editable, "Editable vor dem Hash");
+            s.fingerprint.is_some()
+        });
+        t.warte_offen(&nef);
+        pruefe_fremd_unveraendert(&mut t, &d, &nef, &alt);
+        checked += 1;
+    }
+    korpus_ende("profil_fingerabdruck_vor_editable_fremd", checked, 1);
+}
+
+/// (e) „Verwerfen“ nach `ForeignChanged`: Stand mit Automatik, ein Schritt.
+#[test]
+fn profil_verwerfen_ein_undo() {
+    let mut checked = 0;
+    if let Some((_d, nef)) = korpus_kopie("e", "Nikon_D7100.NEF") {
+        let nef = lumen::cli::absolute(nef);
+        fremde_datei(&nef);
+        let mut t = app_mit(|deps| deps.open_tweak = Some(hash_15000));
+        t.app().open(nef.clone());
+        t.warte_offen(&nef);
+        assert!(t.h.state().session().unwrap().fingerprint.is_none());
+        t.app().set_adjustment(AdjustmentKey::Exposure, 0.4);
+        t.step();
+        t.warte_fingerabdruck();
+        t.step();
+        assert_eq!(
+            t.banner_text(BannerKind::Sidecar).as_deref(),
+            Some(strings::SIDECAR_MAYBE_OTHER_FILE)
+        );
+        t.verlauf_committen();
+        let p0 = t.past();
+        t.klick(ids::SIDECAR_DISCARD);
+        let p = profil_fuer(&t).unwrap();
+        t.pruefe_auto(p);
+        assert_eq!(t.exposure(), 0.0);
+        t.verlauf_committen();
+        assert_eq!(t.past(), p0 + 1, "ein Undo-Schritt");
+        t.app().undo();
+        assert_eq!(t.exposure(), 0.4);
+        checked += 1;
+    }
+    korpus_ende("profil_verwerfen_ein_undo", checked, 1);
+}
+
+/// (f) „Trotzdem anwenden“ nimmt den Dateistand komplett, auch das Fehlen
+/// der Linse.
+#[test]
+fn profil_trotzdem_anwenden_nimmt_datei() {
+    let mut checked = 0;
+    if let Some((_d, nef)) = korpus_kopie("f", "Nikon_D7100.NEF") {
+        let nef = lumen::cli::absolute(nef);
+        let size = std::fs::metadata(&nef).unwrap().len();
+        begleitdatei(&nef, size + 1, fingerabdruck(&nef), stand(0.2, |_| {}));
+        let mut t = app();
+        t.app().open(nef.clone());
+        t.warte_offen(&nef);
+        assert_eq!(
+            t.banner_text(BannerKind::Sidecar).as_deref(),
+            Some(strings::SIDECAR_OTHER_IMAGE)
+        );
+        let p = profil_fuer(&t).unwrap();
+        t.pruefe_auto(p);
+        assert_eq!(t.past(), 0);
+        t.verlauf_committen();
+        t.klick(ids::SIDECAR_APPLY_ANYWAY);
+        assert_eq!(t.exposure(), 0.2);
+        assert_eq!(t.status(), strings::LENS_NO_PROFILE);
+        assert_eq!(
+            t.h.state().state().lens_correction,
+            LensCorrection::default()
+        );
+        checked += 1;
+    }
+    korpus_ende("profil_trotzdem_anwenden_nimmt_datei", checked, 1);
+}
+
+/// JPEG mit EXIF-Segment (nur Make und Model).
+fn jpeg_mit_exif(path: &Path, make: &str, model: &str) {
+    jpeg(path);
+    let jpg = std::fs::read(path).unwrap();
+    let mut daten = Vec::new();
+    let mut eintraege = Vec::new();
+    // TIFF-Kopf 8 + Zahl 2 + 2 Eintraege a 12 + naechstes IFD 4.
+    let mut offset = 8 + 2 + 2 * 12 + 4;
+    for (tag, s) in [(0x010f_u16, make), (0x0110, model)] {
+        let mut b = s.as_bytes().to_vec();
+        b.push(0);
+        eintraege.extend_from_slice(&tag.to_le_bytes());
+        eintraege.extend_from_slice(&2u16.to_le_bytes());
+        eintraege.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        eintraege.extend_from_slice(&(offset as u32).to_le_bytes());
+        offset += b.len();
+        daten.extend_from_slice(&b);
+    }
+    let mut tiff = b"II*\0".to_vec();
+    tiff.extend_from_slice(&8u32.to_le_bytes());
+    tiff.extend_from_slice(&2u16.to_le_bytes());
+    tiff.extend_from_slice(&eintraege);
+    tiff.extend_from_slice(&0u32.to_le_bytes());
+    tiff.extend_from_slice(&daten);
+    let mut app1 = b"Exif\0\0".to_vec();
+    app1.extend_from_slice(&tiff);
+    let mut neu = jpg[..2].to_vec();
+    neu.extend_from_slice(&[0xff, 0xe1]);
+    neu.extend_from_slice(&((app1.len() + 2) as u16).to_be_bytes());
+    neu.extend_from_slice(&app1);
+    neu.extend_from_slice(&jpg[2..]);
+    std::fs::write(path, neu).unwrap();
+}
+
+/// (g) JPEG mit EXIF-Kamera D7100: nie Automatik (Format, nicht `RawMeta`).
+#[test]
+fn profil_jpeg_mit_d7100_exif_nie() {
+    let d = ordner("profil-g", &[]);
+    let a = d.join("A.jpg");
+    jpeg_mit_exif(&a, "Nikon", "NIKON D7100");
+    let mut t = app();
+    t.app().open(a.clone());
+    t.warte_offen(&a);
+    let m = t.h.state().session().unwrap().meta.clone().unwrap();
+    assert_eq!(
+        (m.make.as_str(), m.model.as_str()),
+        ("Nikon", "NIKON D7100")
+    );
+    assert!(profil_fuer(&t).is_some(), "EXIF allein wuerde passen");
+    t.warte_fingerabdruck();
+    t.abwarten();
+    assert_eq!(t.status(), strings::LENS_NO_PROFILE);
+    assert_eq!(
+        t.h.state().state().lens_correction,
+        LensCorrection::default()
+    );
+    assert_eq!(t.past(), 0);
+    assert_eq!(dateien(&d), ["A.jpg"]);
+}
+
+/// Review Focus 4: Bildwechsel, bevor `Editable` des D7100 behandelt ist.
+#[test]
+fn bildwechsel_waehrend_profilautomatik() {
+    let mut checked = 0;
+    let (Some(quelle_d), Some(quelle_z)) = (
+        lumen_raw::testutil::fixture("Nikon_D7100.NEF"),
+        lumen_raw::testutil::fixture("Nikon_Z6III_lossless.NEF"),
+    ) else {
+        korpus_ende("bildwechsel_waehrend_profilautomatik", checked, 1);
+        return;
+    };
+    let d = TempDir::new("profil-wechsel");
+    let (d7100, z6) = (
+        lumen::cli::absolute(d.join("Nikon_D7100.NEF")),
+        lumen::cli::absolute(d.join("Nikon_Z6III_lossless.NEF")),
+    );
+    std::fs::copy(quelle_d, &d7100).unwrap();
+    std::fs::copy(quelle_z, &z6).unwrap();
+    let mut t = app();
+    t.app().open(d7100.clone());
+    t.step();
+    assert_ne!(t.h.state().stage(), Stage::Editable);
+    t.app().open(z6.clone());
+    t.warte_offen(&z6);
+    assert_eq!(profil_fuer(&t), None, "Z6III ohne Profil");
+    t.warte_fingerabdruck();
+    t.abwarten();
+    assert_eq!(t.status(), strings::LENS_NO_PROFILE);
+    assert_eq!(
+        t.h.state().state().lens_correction,
+        LensCorrection::default()
+    );
+    assert_eq!(t.past(), 0);
+    let mut soll = vec![
+        "Nikon_D7100.NEF".to_owned(),
+        "Nikon_Z6III_lossless.NEF".to_owned(),
+    ];
+    soll.sort();
+    assert_eq!(dateien(&d), soll, "nichts geschrieben");
+    checked += 1;
+    korpus_ende("bildwechsel_waehrend_profilautomatik", checked, 1);
+}
+
+/// Review Focus 3 auf App-Ebene: Rastermaske = neuere Version, Datei
+/// unberuehrt, kein `.bak`.
+#[test]
+fn raster_begleitdatei_unberuehrt() {
+    let d = ordner("raster", &["A.jpg"]);
+    let a = d.join("A.jpg");
+    let mut v: Value = serde_json::from_slice(&passende_begleitdatei(&a, 0.2)).unwrap();
+    v["editState"]["masks"] = json!([{
+        "type": "raster",
+        "id": "r1",
+        "mask": { "texture": "subject" },
+        "localAdj": { "exposure": 0.5 }
+    }]);
+    let bytes = serde_json::to_vec_pretty(&v).unwrap();
+    std::fs::write(beside_path(&a), &bytes).unwrap();
+    let mtime = std::fs::metadata(beside_path(&a))
+        .unwrap()
+        .modified()
+        .unwrap();
+    let mut t = app();
+    t.app().open(a.clone());
+    t.warte_offen(&a);
+    t.warte_fingerabdruck();
+    assert_eq!(
+        t.banner_text(BannerKind::Sidecar).as_deref(),
+        Some(strings::SIDECAR_NEWER)
+    );
+    t.app().set_adjustment(AdjustmentKey::Exposure, 0.5);
+    t.step();
+    t.abwarten();
+    assert_eq!(std::fs::read(beside_path(&a)).unwrap(), bytes);
+    assert_eq!(
+        std::fs::metadata(beside_path(&a))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        mtime
+    );
+    assert!(!bak(&a).exists());
+    assert_eq!(dateien(&d), ["A.jpg".to_owned(), lumen_name(&a)]);
 }
