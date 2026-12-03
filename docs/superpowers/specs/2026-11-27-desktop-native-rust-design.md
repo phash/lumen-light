@@ -509,6 +509,7 @@ Jeder Meilenstein bekommt eine eigene Spec und ist einzeln mergebar.
 | N7 | Lupe, Vergleich, 1:1-Zoom, Tasten, lokale Presets + 20 Defaults, YAML, Batch-Apply | 1,5 Wo |
 | N8 | `lumen-export`: JPEG/PNG/TIFF16, ICC, Stapel | 1 Wo |
 | N9 | `lumen-net` + Server-Umbau (Migration 017, Download, PKCE, Feedback, Meta) | 2 Wo, Backend parallel |
+| KI | KI-Masken (Motiv/Himmel/Person) als Rastermasken auf der N4-Naht (Bindung 7, `MaskShape::Raster`, `lumenSidecar` 2 nur mit Rastermaske) | offen |
 | N10 | Paketierung Linux/Windows, Download-Seite, Onboarding | 1,5 Wo |
 
 Summe etwa 18 Wochen bis Parität, eher 20–22. Ein erstes nutzbares

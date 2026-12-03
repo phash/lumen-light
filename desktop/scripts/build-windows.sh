@@ -88,7 +88,7 @@ done
 
 echo "== share/ zusammenstellen"
 # Nur generierte Inhalte loeschen, .gitignore bleibt.
-rm -rf "$SHARE/bin" "$SHARE/repo" "$SHARE/install-result.txt" "$SHARE/results"
+rm -rf "${SHARE:?}/bin" "${SHARE:?}/repo" "${SHARE:?}/install-result.txt" "${SHARE:?}/results"
 mkdir -p "$SHARE/bin" "$SHARE/repo/tests-fixtures/raw-samples" "$SHARE/repo/tests-fixtures/test-samples" \
     "$SHARE/repo/desktop/crates/lumen-core/tests" "$SHARE/repo/desktop/crates/lumen-gpu/tests" \
     "$SHARE/repo/desktop/app/lumen" "$SHARE/repo/schemas"

@@ -93,7 +93,7 @@ audit_ci() {
 }
 
 # Shell-Skripte (Security-Audit 2026-11): shellcheck im gepinnten Image ueber
-# Deploy-/Ops-Skripte, ci.sh und frontend/scripts. Severity "warning" (Info/
+# Deploy-/Ops-Skripte, ci.sh, frontend/scripts und desktop/scripts. Severity "warning" (Info/
 # Style bleiben Hinweise); Ausnahmen inline per "# shellcheck disable=SCxxxx"
 # mit Begruendung.
 SHELLCHECK_IMAGE="koalaman/shellcheck:v0.10.0@sha256:2097951f02e735b613f4a34de20c40f937a6c8f18ecb170612c88c34517221fb"
@@ -103,6 +103,7 @@ shellcheck_ci() {
         find deployment -name '*.sh' -type f
         echo ci.sh
         find frontend/scripts -maxdepth 1 -name '*.sh' -type f
+        find desktop/scripts -maxdepth 1 -name '*.sh' -type f
     } | sort)
     [ "${#files[@]}" -gt 0 ] || return 1
     docker run --rm --network none -v "$ROOT:/mnt:ro" -w /mnt "$SHELLCHECK_IMAGE" \

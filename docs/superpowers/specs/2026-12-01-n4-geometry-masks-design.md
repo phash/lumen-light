@@ -959,7 +959,7 @@ Alle „N2:“/„N4:“-Marken im Shader werden auf den neuen Stand gebracht.
 | 3 | `HslLut` | N3 |
 | 4 | `curve_lut` (`Rg8Unorm` 257×1) | N3 |
 | **5** | `Geo` (uniform, 80 B), Sichtbarkeit **`VERTEX` und `FRAGMENT`** (der Vertex-Shader liest die UV-Matrix; alle heutigen Einträge `pipeline.rs:104-144` sind nur `FRAGMENT`) | **N4** |
-| **6** | `Masks` (uniform, 400 B), `FRAGMENT` | **N4** |
+| **6** | `Masks` (uniform, 400 B), `FRAGMENT` (gebaut: Stufe 3 „Varyings“ zurückgenommen, also nur `FRAGMENT`; seit E3 (a) liest nur der Masken-Pass sie, Develop prüft `Params.mask_effect_on`) | **N4** |
 | **7** | `mask_raster: texture_2d_array<f32>` — **reserviert**: in N4 ein 1×1×1-`R8Unorm`-Platzhalter (Wert 0), in Layout und Bind-Group vorhanden, vom Shader nicht gelesen | **N4 (Naht)** |
 | **8** | `mask_effect: texture_2d<f32>` (`Rgba16Float`, Zielgröße, `FRAGMENT`, `textureLoad`, kein Sampler) — Masken-Wirkungs-Textur; 1×1-Nullplatzhalter, wenn keine Maske gepackt ist | **N4 Task 10 (E2 = A)** |
 
@@ -998,7 +998,9 @@ N3-Test. Die Rust-Seite nutzt `#[repr(C)]` + `bytemuck` mit Größen-Asserts.
 LINEAR_BASE + counts.x)`, radial `[RADIAL_BASE, RADIAL_BASE + counts.y)`. Eine
 Schleife je Art mit konstanter Grenze und `if (i >= counts.*) { break; }`
 (GLSL-ES-konformes Muster aus dem Web, bleibt auch in WGSL), kein `switch` je
-Pixel.
+Pixel. *Gebaut (Stufe 2 der Leiter, Ledger Task 9):* `if (i < counts.*) { … }`
+ohne `break`, damit anv die Schleifen ausrollt; seit Task 10 stehen sie nur
+noch im Masken-Pass.
 
 **Koeffizienten** (CPU in f64 rechnen, als f32 schreiben; `lumen-gpu/src/masks.rs`):
 
@@ -1064,7 +1066,10 @@ Test `koeffizienten_wie_factor`: 10 000 Zufallspunkte je Maske aus
   (`pipeline.rs:64, :190`) ist dort also `None`, und es gibt genau 4
   Pipelines. Weicht das Ausgabeformat ab (nur Tests/Diagnose), baut
   `render_to_rgba8` nur die Uber-Variante in `READBACK_FORMAT` (höchstens 5
-  Pipelines). Readbacks der App (Auto-Ton, Auto-WB, Pipette, Histogramm,
+  Pipelines). *Nachtrag N4-Plan (gebaut):* mit Stufe 5 (`LENS_STAGE`) gibt es
+  8 Develop-Varianten (`Variant::COUNT` = 8) plus 1 Pipeline `mask-effect` je
+  `Developer` (Task 10), also **9 Pipelines** in der App; bei abweichendem
+  Ausgabeformat höchstens 10. Siehe „Nachtrag N4-Plan“ am Ende. Readbacks der App (Auto-Ton, Auto-WB, Pipette, Histogramm,
   Auto-Straighten) lesen das bereits gerenderte `out_full` und nutzen damit die
   Variante dieses Renders. Goldens und `render_path.rs` warten auf alle
   Varianten (`Developer::wait_variants()`, nur Tests/Bench) und prüfen die
@@ -1387,6 +1392,11 @@ Abbruchbedingung der Leiter.
 
 **Reihenfolge im Plan:** Task 1 (vor jeder UI-Arbeit) baut Shader, Uniforms,
 Varianten und das Bench-Frame-Set und misst auf testbox mit `INTEL_DEBUG=fs`.
+*Nachtrag N4-Plan (Ruling 1):* aufgeteilt in Task 1 (Frame-Sets, Gates,
+N3-Basis), Task 2 (GPU-Prototyp, erste Messung), Task 9 (Leiter 2–5) und
+Task 10 (Masken-Wirkungs-Textur); grün sein mussten alle vier Gates als
+schlechtester von 5 erst **vor Task 12** (erster App-Task). Siehe „Nachtrag
+N4-Plan“ am Ende.
 Liegt das Gate über dem Arbeitsziel, wird in dieser Reihenfolge nachgelegt,
 jeweils messen, Ergebnis ins Ledger. Für `FRAME_EDIT` (Linse ≠ 0, also läuft
 der Linsenzweig immer) helfen nur die Stufen, die die Masken- und
@@ -1734,3 +1744,74 @@ Nachgetragen nach Builder-Check und Kritik (2026-12-01):
     Rastermasken im Schlüssel (parametrische Masken liegen in `v_uv`),
     Bindung 8 für Develop, Variantenmenge unverändert; `heavy_drag` misst ab
     Task 10 den Maskenzug (Pass in jedem Frame) als schlimmsten Fall.
+
+## Nachtrag N4-Plan (Task 20, 2026-12-03)
+
+Was der Plan (`docs/superpowers/plans/2026-12-01-n4-geometry-masks.md`,
+Builder-Rulings 1–13) gegenüber dieser Spec geändert hat, und wie es gebaut
+wurde. Messwerte und alle Task-Rulings: N4-Ledger.
+
+1. **Reihenfolge (Ruling 1).** Der Spec-Task 1 wurde geteilt: Task 1 =
+   Frame-Sets, harte Gates `edit_p95`/`heavy_p95`/`heavy_drag_p95`,
+   Messskripte (`bench5.sh`, `shader-stats.sh`), N3-Basis; Task 2 =
+   GPU-Prototyp (UV im Vertex-Shader, Linsenstufen, gepackte Masken,
+   Varianten) und erste Messung; Task 9 = Leiter Stufen 2–5; Task 10 =
+   Masken-Wirkungs-Textur (E2 = A). Die Erledigt-Bedingung „schlechtester von
+   5 unter der Grenze“ galt für alle vier Gates **vor Task 12**. Erfüllt nach
+   E3 (a): `core_p95` 7,65 / 7,33, `edit_p95` 8,62 / 8,49, `heavy_p95`
+   8,99 / 8,80, `heavy_drag_p95` 5,19 / 4,40 ms (schlechtester / Mittel). Das
+   Arbeitsziel `edit_p95` Mittel ≤ 8,4 wurde knapp verfehlt (8,49); nach
+   Ruling 1 nur Ledger und Bericht, kein Blocker.
+2. **Heavy-Werte (Ruling 3)** fest im Plan, von keiner Leiterstufe geändert:
+   Verlauf i = 0..3 `p1 (0,1 + 0,2·i, 0,05)`, `p2 (0,9 − 0,2·i, 0,95)`,
+   Feather `0,3 + 0,1·i`, Belichtung `0,2·(i+1)·(−1)^i`, Kontrast 0,1,
+   Sättigung −0,1, Temperatur `0,05·(i+1)`; Radial i: Mitte
+   `(0,4 + 0,2·(i % 2), 0,4 + 0,2·(i / 2))`, rx 0,45, ry 0,4, Feather 0,5,
+   Belichtung 0,3, Kontrast −0,1, Sättigung 0,2, Temperatur −0,1; Linse
+   `nikon-d7100-dx-wide` + TCA Rot 0,6 / Blau −0,6; kein Crop, Winkel 0.
+   Jede Radial-Box deckt ≥ 60 % des Bildes (Test, tatsächlich 76,5 %), damit
+   ein Bounding-Box-Sprung das Set nicht billig macht.
+3. **Zwei Prüfungen statt einer (Ruling 5).** (a) Kosten des
+   `override`-Mechanismus: `STATS plain` gegen `codegen-plain` (gleiche Quelle
+   mit `const … = false`); nach Stufe 5 gleich (381 Befehle), also kein
+   Wechsel auf Codegen-Konstanten (Entscheidung 31 bleibt beim `override`).
+   (b) Kosten der immer vorhandenen Linse/`v_uv` gegen den N3-Shader: nur mit
+   Stufe 5 (`LENS_STAGE`) lösbar, deshalb wurde Stufe 5 Pflicht; das N3-Set
+   läuft jetzt mit 381 statt 390 Befehlen (−2,3 %).
+4. **f64-UV-Matrix (Ruling 11).** `lumen_core::transform` hat
+   `uv_transform_matrix_f64`, `invert_uv_transform_f64`, `apply_uv_f64` und
+   `UvMat3F64`; `crop_display_rect` und die ganze Overlay-Mathematik rechnen in
+   f64 (Toleranz 1e-9), alles über `UvMat3` (f32) und GPU-Vergleiche 1e-6.
+5. **Overlay-Daten wie gebaut** (`lumen_core::editor::overlay`):
+   `OverlayCtx { image, crop, angle, aspect, crop_mode }` mit `forward()`/
+   `inverse()`; `HandleId { Crop(CropHandle), CropMove, LinearP1, LinearP2,
+   RadialCenter, RadialRx, RadialRy }`; `OverlayEdit { Crop(CropRect),
+   LinearPoint { id, which, uv }, RadialCenter { id, uv }, RadialRadii { id,
+   rx, ry } }` (Crop schon `clamp_crop_rect`-fest, Radien noch nicht geklemmt;
+   die App wendet die Bearbeitung auf die Maske `id` an, Ruling 13);
+   `DragStart { pointer, crop, mask: Option<MaskInstance> }` — jeder Zug rechnet
+   absolut ab dem Zustand bei Zug-Beginn (Web `rectAtStart`). Funktionen
+   `crop_frame`, `crop_handles`, `mask_handles`, `radial_outline`,
+   `hit_test(ctx, pointer, selected)` (Maskengriffe vor Crop-Griffen vor
+   Crop-Fläche, Crop nur im Modus), `drag`, `nudge`, `position_value`,
+   `position_text`; Trefferfläche `HANDLE_HIT_PX` = 24 px.
+6. **Bindung 6.** Stufe 3 (Varyings im Vertex-Shader) wurde gemessen und
+   zurückgenommen (+0,18 ms edit); Bindung 6 bleibt `FRAGMENT`. Seit E3 (a)
+   liest Develop sie nicht mehr (Schalter `Params.mask_effect_on`, früher
+   `_pad1b`, Offset 60), nur der Masken-Pass. Stufe 4 (Radial-Box) ebenfalls
+   gemessen und zurückgenommen.
+7. **Bindung 8 und Masken-Pass wie gebaut (Task 10, E3).** `MASK_EFFECT_FORMAT`
+   = `Rgba16Float`, `MASK_EFFECT_ENTRIES` = 2 (LRU, voll + Drag-Proxy);
+   Schlüssel `MaskEffectKey { size, masks (gepackte Bytes), uv (12 × u32),
+   raster }`; Pipeline `mask-effect` aus `shared.wgsl` + `mask_effect.wgsl`,
+   aufgezeichnet vor `develop` im selben Encoder nur bei Fehlschlag (nie bei
+   Bypass oder ohne gepackte Maske); Develop liest Bindung 8 nur bei
+   `mask_effect_on` = 1, sonst 1×1-Nullplatzhalter. Cache leert sich bei
+   Geräteverlust; `invalidate_mask_effects()` für die App nach OOM. E3 (d)
+   (Vignette in den Masken-Pass) nur als Sonde gemessen und verworfen (ein
+   fünfter Wert passt nicht verlustfrei in `Rgba16Float`, die R16-Sonde war
+   langsamer).
+8. **Pipeline-Zahl** statt „genau 4 Pipelines“ (Entscheidung 31): 8
+   Develop-Varianten (`MASK_STAGE` × `TCA_STAGE` × `LENS_STAGE`, Labels
+   `develop-m{0|1}-t{0|1}-l{0|1}`) + 1 Pipeline `mask-effect` je `Developer`.
+   `Developer::new` baut nur `UBER`, der Thread `lumen-pipelines` die übrigen 7.
