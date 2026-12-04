@@ -26,13 +26,15 @@ pub const MASK_EFFECT_ENTRIES: usize = 2;
 /// Raster-Layer. In N4 nie gesetzt (`counts.z` = 0).
 pub(crate) type RasterKey = (u32, u64);
 
-/// Alles, wovon die Masken-Wirkungs-Textur abhaengt.
-#[derive(Clone, PartialEq, Debug)]
+/// Alles, wovon die Masken-Wirkungs-Textur abhaengt. Ohne Heap: der
+/// Schluessel entsteht in jedem Frame mit Masken, auch bei einem Treffer.
+#[derive(Clone, Debug)]
 pub(crate) struct MaskEffectKey {
     /// Zielgroesse `[w, h]`.
     pub(crate) size: [u32; 2],
-    /// Bytes des gepackten `Masks` inkl. `counts`.
-    masks: Vec<u8>,
+    /// Gepacktes `Masks` inkl. `counts`, verglichen Byte fuer Byte
+    /// (`PartialEq` unten, nicht per Float-Vergleich: -0 != 0, NaN == NaN).
+    masks: Masks,
     /// Bits von `geo.uv_c0..c2` (Crop, Seitenverhaeltnis, Begradigen).
     uv: [u32; 12],
     /// Nur mit Rastermasken (`counts.z > 0`), in N4 immer `None`.
@@ -59,11 +61,20 @@ impl MaskEffectKey {
         }
         Some(MaskEffectKey {
             size,
-            masks: bytemuck::bytes_of(masks).to_vec(),
+            masks: *masks,
             uv,
             // Raster-Generation gibt es erst mit dem KI-Masken-Meilenstein.
             raster: (c[2] > 0).then(|| (geo.lens[0].to_bits(), 0)),
         })
+    }
+}
+
+impl PartialEq for MaskEffectKey {
+    fn eq(&self, o: &Self) -> bool {
+        self.size == o.size
+            && self.uv == o.uv
+            && self.raster == o.raster
+            && bytemuck::bytes_of(&self.masks) == bytemuck::bytes_of(&o.masks)
     }
 }
 
