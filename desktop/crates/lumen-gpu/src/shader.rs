@@ -1,9 +1,11 @@
 //! WGSL-Quelle des Entwicklungs-Shaders mit Konstanten aus lumen-core.
 //!
-//! Spec (Codegen): Masken-Limits, HSL-Gains, Tonemap-Pivot/Knee/Tail,
-//! `DISTORTION_GAIN`, `VIGNETTE_GAIN` leben einmal in Rust und werden in das
+//! Spec (Codegen): Masken-Limits und -Plaetze, HSL-Gains, Tonemap-Pivot/
+//! Knee/Tail, `DISTORTION_GAIN`, `VIGNETTE_GAIN` leben einmal in Rust und werden in das
 //! WGSL eingesetzt. `develop.wgsl` deklariert keine dieser Konstanten selbst;
 //! `wgsl_prelude()` schreibt sie als `const NAME: f32 = <literal>;` davor.
+//! Seit N4 Task 10 teilen Develop und der Masken-Pass (`mask_effect_wgsl`)
+//! den Block `shaders/shared.wgsl` (Bindungen 2, 5, 6, 7 und `vs_main`).
 
 use lumen_core::adjustments::{
     HSL_HUE_GAIN, HSL_LUM_GAIN, HSL_SIGMA, HslChannel, LOCAL_CONTRAST_GAIN,
@@ -12,8 +14,15 @@ use lumen_core::lens::{DISTORTION_GAIN, TCA_GAIN, VIGNETTE_GAIN};
 use lumen_core::mask::{MAX_LINEAR_MASKS, MAX_RADIAL_MASKS};
 use lumen_core::tonemap::{TEMP_GAIN, TINT_GAIN, TONEMAP_SHADER_CONSTANTS};
 
+use crate::masks::{LINEAR_BASE, MASK_SLOTS, RADIAL_BASE, RASTER_BASE};
+
 /// WGSL-Koerper ohne Prelude.
 const DEVELOP_BODY: &str = include_str!("shaders/develop.wgsl");
+/// Gemeinsame Deklarationen (Bindungen 2, 5, 6, 7, `VsOut`, `vs_main`) von
+/// Develop und Masken-Pass (N4 Task 10).
+const SHARED_DECLS: &str = include_str!("shaders/shared.wgsl");
+/// Fragment-Shader des Masken-Passes (`fs_mask`, N4 Task 10).
+const MASK_EFFECT_BODY: &str = include_str!("shaders/mask_effect.wgsl");
 
 /// Eine Konstante des Prelude: Name und Wert aus lumen-core.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -28,7 +37,9 @@ fn u32_of(n: usize, name: &str) -> u32 {
     u32::try_from(n).unwrap_or_else(|_| panic!("{name} = {n} passt nicht in u32"))
 }
 
-/// Alle Konstanten, die der Shader aus lumen-core bekommt (29 Eintraege).
+/// Alle Konstanten, die der Shader aus lumen-core bekommt (33 Eintraege;
+/// die Masken-Plaetze `MASK_SLOTS`, `LINEAR_BASE`, `RADIAL_BASE` und das
+/// noch ungenutzte `RASTER_BASE` der Raster-Naht seit N4).
 pub fn codegen_table() -> Vec<WgslConst> {
     let mut t: Vec<WgslConst> = TONEMAP_SHADER_CONSTANTS
         .iter()
@@ -56,6 +67,10 @@ pub fn codegen_table() -> Vec<WgslConst> {
         WgslConst::F32("DISTORTION_GAIN", DISTORTION_GAIN),
         WgslConst::F32("VIGNETTE_GAIN", VIGNETTE_GAIN),
         WgslConst::F32("TCA_GAIN", TCA_GAIN),
+        WgslConst::U32("MASK_SLOTS", u32_of(MASK_SLOTS, "MASK_SLOTS")),
+        WgslConst::U32("LINEAR_BASE", u32_of(LINEAR_BASE, "LINEAR_BASE")),
+        WgslConst::U32("RADIAL_BASE", u32_of(RADIAL_BASE, "RADIAL_BASE")),
+        WgslConst::U32("RASTER_BASE", u32_of(RASTER_BASE, "RASTER_BASE")),
     ]);
     t
 }
@@ -96,9 +111,23 @@ pub fn wgsl_prelude() -> String {
     s
 }
 
-/// Vollstaendiges WGSL-Modul: Prelude, danach `develop.wgsl` unveraendert.
-pub fn develop_wgsl() -> String {
+/// Prelude, gemeinsame Deklarationen, dann `body`.
+fn modul(body: &str) -> String {
     let mut s = wgsl_prelude();
-    s.push_str(DEVELOP_BODY);
+    s.push_str(SHARED_DECLS);
+    s.push('\n');
+    s.push_str(body);
     s
+}
+
+/// Vollstaendiges Develop-Modul: Prelude, `shared.wgsl`, danach
+/// `develop.wgsl` unveraendert.
+pub fn develop_wgsl() -> String {
+    modul(DEVELOP_BODY)
+}
+
+/// Vollstaendiges Modul des Masken-Passes (`vs_main` + `fs_mask`):
+/// Prelude, `shared.wgsl` (textgleich mit Develop), `mask_effect.wgsl`.
+pub fn mask_effect_wgsl() -> String {
+    modul(MASK_EFFECT_BODY)
 }

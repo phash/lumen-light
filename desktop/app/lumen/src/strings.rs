@@ -86,6 +86,12 @@ ui_strings! {
     CMD_AUTO_TONE = "Auto-Ton";
     CMD_AUTO_WB = "Auto-WB";
     CMD_UPGRADE_PROCESS_VERSION = "Auf Version 2 aktualisieren";
+    CMD_CROP_TOGGLE = "Beschneiden";
+    CMD_AUTO_STRAIGHTEN = "Automatisch begradigen";
+    CMD_GEOMETRY_RESET = "Geometrie zurücksetzen";
+    CMD_ADD_LINEAR_MASK = "Verlauf hinzufügen";
+    CMD_ADD_RADIAL_MASK = "Radialmaske hinzufügen";
+    CMD_REMOVE_SELECTED_MASK = "Maske entfernen";
     /// Fehler beim Registrieren (Log, kein Dialog), danach die Befehls-ID.
     CMD_DUPLICATE_PREFIX = "Befehls-ID ist schon registriert: ";
     CMD_FOREIGN_ID_PREFIX = "Befehls-ID passt nicht zur Herkunft: ";
@@ -112,6 +118,57 @@ ui_strings! {
     TOOLBAR_HELP = "?";
     TOOLBAR_HELP_TOOLTIP = "Tastenkürzel anzeigen (?)";
     TOOLBAR_HELP_LABEL = "Tastenkürzel anzeigen";
+    /// Crop-Umschalter (`EditorToolbar.tsx:121`), Text je nach Modus.
+    TOOLBAR_CROP = "Beschneiden";
+    TOOLBAR_CROP_DONE = "Crop fertig";
+    TOOLBAR_CROP_TOOLTIP = "Beschneiden (R)";
+    /// Gruppe 2 (`EditorToolbar.tsx:218-228`).
+    TOOLBAR_LINEAR_MASK = "+ Verlauf";
+    TOOLBAR_LINEAR_MASK_TOOLTIP = "Linearen Verlaufsfilter hinzufügen";
+    TOOLBAR_RADIAL_MASK = "+ Radial";
+    TOOLBAR_RADIAL_MASK_TOOLTIP = "Elliptische Radialmaske hinzufügen";
+
+    // ----- Masken und Ansagen -----
+    /// Name einer Maske je Art (`maskTypeLabel`), danach die Nummer je Art.
+    MASK_LINEAR_NAME = "Verlauf";
+    MASK_RADIAL_NAME = "Radial";
+    /// Ansagen (`Polite`, Spec „Barrierefreiheit und Test-IDs“).
+    ANNOUNCE_CROP_ON = "Beschneiden aktiv";
+    ANNOUNCE_CROP_OFF = "Beschneiden beendet";
+    /// „Verlauf 2 hinzugefügt“: Name, Nummer, dieser Text.
+    ANNOUNCE_MASK_ADDED_SUFFIX = " hinzugefügt";
+    /// „Radial 1 entfernt“.
+    ANNOUNCE_MASK_REMOVED_SUFFIX = " entfernt";
+    /// Auto-Begradigen ohne Ergebnis (nur Ansage, Spec „Begradigen“ 6).
+    STRAIGHTEN_NO_RESULT = "Keine eindeutige Neigung gefunden.";
+
+    // ----- Crop-Overlay (`CropOverlay.tsx:28-35`, `:183-212`) -----
+    /// Name der Overlay-Gruppe (Web ohne `aria-label`).
+    CROP_OVERLAY_LABEL = "Zuschnitt";
+    CROP_MOVE_LABEL = "Zuschnitt verschieben (Pfeiltasten, Shift für größere Schritte)";
+    /// AccessKit-Rollenbeschreibung (Web `aria-roledescription`).
+    CROP_MOVE_ROLE = "Zuschnittfläche";
+    HANDLE_ROLE = "Ziehpunkt";
+    /// Griffe in `CropHandle::ALL`-Reihenfolge.
+    CROP_HANDLE_NW = "Zuschnitt-Ecke oben links verschieben (Pfeiltasten)";
+    CROP_HANDLE_N = "Zuschnitt-Kante oben verschieben (Pfeiltasten)";
+    CROP_HANDLE_NE = "Zuschnitt-Ecke oben rechts verschieben (Pfeiltasten)";
+    CROP_HANDLE_E = "Zuschnitt-Kante rechts verschieben (Pfeiltasten)";
+    CROP_HANDLE_SE = "Zuschnitt-Ecke unten rechts verschieben (Pfeiltasten)";
+    CROP_HANDLE_S = "Zuschnitt-Kante unten verschieben (Pfeiltasten)";
+    CROP_HANDLE_SW = "Zuschnitt-Ecke unten links verschieben (Pfeiltasten)";
+    CROP_HANDLE_W = "Zuschnitt-Kante links verschieben (Pfeiltasten)";
+
+    // ----- Masken-Overlays (`LinearMaskOverlay.tsx:129-150`,
+    // `RadialMaskOverlay.tsx:162-199`) -----
+    /// Name der Overlay-Gruppen (Web ohne `aria-label`).
+    LINEAR_OVERLAY_LABEL = "Verlaufsfilter";
+    RADIAL_OVERLAY_LABEL = "Radialmaske";
+    LINEAR_HANDLE_P1 = "Verlaufsfilter Startpunkt verschieben (Pfeiltasten, Shift für größere Schritte)";
+    LINEAR_HANDLE_P2 = "Verlaufsfilter Endpunkt verschieben (Pfeiltasten, Shift für größere Schritte)";
+    RADIAL_HANDLE_CENTER = "Radialmaske Zentrum verschieben (Pfeiltasten, Shift für größere Schritte)";
+    RADIAL_HANDLE_RX = "Radialmaske horizontaler Radius (Pfeiltasten, Shift für größere Schritte)";
+    RADIAL_HANDLE_RY = "Radialmaske vertikaler Radius (Pfeiltasten, Shift für größere Schritte)";
 
     // ----- Seitenleiste -----
     SECTION_LIGHT = "Licht";
@@ -123,6 +180,70 @@ ui_strings! {
     RESET_ALL = "Alles zurücksetzen";
     NOT_EDITABLE = "Dieses Bild kann nicht bearbeitet werden.";
     HISTOGRAM_LABEL = "RGB-Histogramm";
+    /// Prozent-Anhang der Wertetexte („-70 %“).
+    PERCENT_SUFFIX = " %";
+    /// Bedeutung in Klammern hinter einem Wertetext.
+    VALUE_NOTE_OPEN = " (";
+    VALUE_NOTE_CLOSE = ")";
+
+    // ----- Maskenliste und Lokal-Panel (`EditorSidebar.tsx:264-305`,
+    // `LocalMaskPanel.tsx`) -----
+    /// „Masken (2)“: Vorderteil + Anzahl + Hinterteil.
+    MASK_LIST_PREFIX = "Masken (";
+    MASK_LIST_SUFFIX = ")";
+    /// Loeschknopf einer Zeile.
+    MASK_DELETE = "✕";
+    /// „Verlauf 1 löschen“: Name, Nummer, dieser Text.
+    MASK_DELETE_SUFFIX = " löschen";
+    /// Titel ohne gewaehlte Maske (wird nie gezeichnet).
+    LOCAL_TITLE = "Lokal";
+    /// „Lokal · Verlauf“: dieser Text + Name der Art.
+    LOCAL_TITLE_PREFIX = "Lokal · ";
+    LOCAL_EXPOSURE = "Belichtung";
+    LOCAL_CONTRAST = "Kontrast";
+    LOCAL_SATURATION = "Sättigung";
+    LOCAL_TEMPERATURE = "Temperatur";
+    LOCAL_FEATHER = "Übergang";
+    LOCAL_REMOVE_LINEAR = "Verlauf entfernen";
+    LOCAL_REMOVE_RADIAL = "Radial entfernen";
+
+    // ----- Geometrie (`EditorSidebar.tsx:353-420`) -----
+    SECTION_GEOMETRY = "Geometrie";
+    ASPECT_LABEL = "Seitenverhältnis";
+    ASPECT_FREE = "Frei";
+    ASPECT_1_1 = "1:1";
+    ASPECT_3_2 = "3:2";
+    ASPECT_4_3 = "4:3";
+    ASPECT_16_9 = "16:9";
+    STRAIGHTEN = "Begradigen";
+    /// Gradanzeige „2.5°“.
+    DEGREE_SUFFIX = "°";
+    AUTO_STRAIGHTEN = "Auto";
+    AUTO_STRAIGHTEN_LABEL = "Automatisch begradigen";
+    /// stderr bei einem Lesefehler des Auto-Begradigens + Fehlertext.
+    AUTO_STRAIGHTEN_READBACK_FAILED_PREFIX = "Automatisch begradigen: Lesen fehlgeschlagen: ";
+    RESET_GEOMETRY = "Geometrie zurücksetzen";
+
+    // ----- Objektiv (`EditorSidebar.tsx:422-510`) -----
+    SECTION_LENS = "Objektiv";
+    LENS_NO_PROFILE = "Kein Profil";
+    /// „nikon-d7100-dx-wide (auto)“: Profil-ID + dieser Text.
+    LENS_AUTO_SUFFIX = " (auto)";
+    LENS_MANUAL_SUFFIX = " (manuell überschrieben)";
+    LENS_DISTORTION = "Verzeichnung";
+    LENS_VIGNETTE = "Vignettierung";
+    LENS_TCA_R = "CA Rot";
+    LENS_TCA_B = "CA Blau";
+    LENS_TCA_R_TOOLTIP = "Transverse Chromatic Aberration: roter Saum an Hochkontrastkanten korrigieren (Weitwinkel-Offen).";
+    LENS_TCA_B_TOOLTIP = "Transverse Chromatic Aberration: blauer Saum an Hochkontrastkanten korrigieren.";
+    /// Wertetext bei 0 (`lensValueText`).
+    LENS_VALUE_ZERO = "0 % (keine Korrektur)";
+    LENS_DISTORTION_NEG = "Tonnenverzeichnung ausgleichen";
+    LENS_DISTORTION_POS = "Kissenverzeichnung ausgleichen";
+    LENS_VIGNETTE_NEG = "Ränder abdunkeln";
+    LENS_VIGNETTE_POS = "Ränder aufhellen";
+    LENS_TCA_R_NOTE = "Korrektur roter Saum";
+    LENS_TCA_B_NOTE = "Korrektur blauer Saum";
 
     // ----- Stufen-Abzeichen (Plugin-Spec „Abzeichen“) -----
     BADGE_SANDBOX = "Sandbox";
@@ -191,9 +312,6 @@ ui_strings! {
     PENDING_NOISE_REDUCTION = "Rauschminderung";
     PENDING_LOCAL_CONTRAST = "Lokaler Kontrast";
     PENDING_HIGHLIGHT_RECOVERY = "Lichter retten";
-    PENDING_MASKS = "Masken";
-    PENDING_CROP = "Zuschneiden";
-    PENDING_LENS = "Objektivkorrektur";
     RESTART_NOTICE = "Lumen wurde nach einem Grafikfehler neu gestartet.";
     SOFTWARE_NOTICE = "Lumen läuft ohne Grafikbeschleunigung (Software-Rendering). Regler können träge reagieren.";
     /// stderr beim Software-Adapter, danach der Adaptername.
@@ -228,6 +346,9 @@ ui_strings! {
     ERR_WORKER_PANIC = "Interner Fehler beim Dekodieren.";
     ERR_TEXTURE_TOO_LARGE = "Das Bild ist zu groß für die Grafikkarte.";
     ERR_GPU = "Grafikfehler beim Verarbeiten des Bildes.";
+    /// Neuanlage der Ausgabeziele (Zuschnitt, Undo eines Crops) scheiterte
+    /// am Grafikspeicher; die letzten Ziele bleiben.
+    CROP_OOM = "Zu wenig Grafikspeicher für diesen Ausschnitt.";
     NO_GPU = "Lumen braucht eine Grafikkarte mit Vulkan (Linux) oder DirectX 12 (Windows). Es wurde keine passende gefunden.";
     /// Danach der Pfad.
     ERR_FILE_NOT_FOUND_PREFIX = "Datei nicht gefunden: ";

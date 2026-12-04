@@ -1,19 +1,21 @@
 // WGSL-Port des Fragment-Shaders aus frontend/src/editor/shaders.ts (GLSL ES 3.00).
 //
-// Umfang (N3): Quelle lesen -> Weissabgleich -> Belichtung -> toneProcessV1
-// bzw. toneProcessV2 -> Saettigung/Dynamik/HSL-Mischer (7/7b) -> Tonkurve
-// (7c) -> sRGB-Ausgabe. Reihenfolge, Klemmungen und Konstanten 1:1 wie im GLSL.
-// Ausgelassene Stufen sind mit "N<Meilenstein>:" markiert; mit ihren
-// Neutralwerten (Linse 0, keine Masken, uvTransform Identitaet) sind sie im
-// GLSL ohne Wirkung. Bypass (u.bypass) gibt die Quelle zurueck.
+// Umfang (N4): UV aus dem Vertex-Shader (Crop/Rotation) -> Verzeichnung ->
+// Quelle lesen (mit TCA) -> lokale Masken -> Weissabgleich -> Belichtung ->
+// toneProcessV1 bzw. toneProcessV2 -> Saettigung/Dynamik/HSL-Mischer (7/7b)
+// -> Tonkurve (7c) -> Vignette -> sRGB-Ausgabe. Reihenfolge, Klemmungen und
+// Konstanten 1:1 wie im GLSL. Ausgelassene Stufen sind mit "N5:" markiert;
+// mit ihren Neutralwerten sind sie im GLSL ohne Wirkung. Bypass (u.bypass)
+// gibt die Quelle zurueck (nach Linse und TCA, ohne Masken und Vignette).
 //
 // Der Shader schreibt sRGB-kodierte Werte in ein Unorm-Ziel (kein *Srgb-
 // Format), wie WebGL in den RGBA8-Drawingbuffer.
 //
 // Konstanten aus lumen-core (TM_*, TEMP_GAIN, TINT_GAIN, HSL_*, Masken-
-// Limits, Linsen-Gains) deklariert diese Datei NICHT selbst: die Pipeline
-// nutzt lumen_gpu::shader::develop_wgsl() = generiertes Prelude + diese
-// Datei. Allein ist sie daher kein gueltiges Modul.
+// Limits, Linsen-Gains) deklariert diese Datei NICHT selbst, ebenso wenig
+// Geo/Masks/Raster/Sampler und vs_main: die Pipeline nutzt
+// lumen_gpu::shader::develop_wgsl() = generiertes Prelude + shared.wgsl +
+// diese Datei. Allein ist sie daher kein gueltiges Modul.
 
 struct Params {
   exposure: f32,
@@ -33,7 +35,9 @@ struct Params {
   target_size: vec2<f32>,
   // 1 = Original anzeigen: Ausgabe = Quelle (shaders.ts:283).
   bypass: u32,
-  _pad1b: u32,
+  // 1 = an Bindung 8 haengt ein Eintrag der Masken-Wirkung, nicht der
+  // 1x1-Platzhalter (E3 a, frueher _pad1b; setzt Developer::encode).
+  mask_effect_on: u32,
   // 8 Kanaele je Achse (Reihenfolge HslChannel::ALL), Kanal i = [i / 4][i % 4].
   hsl_hue: array<vec4<f32>, 2>,
   hsl_sat: array<vec4<f32>, 2>,
@@ -44,7 +48,17 @@ struct Params {
 // setzt ihn nie; false gibt es nur im Rundreise-Test.
 override HSL_STAGE: bool = true;
 
+// Pipeline-Varianten (N4, `Variant` in variant.rs): die Produktion setzt
+// alle drei je Pipeline. Aus = Stufe faellt weg; korrekt nur, wenn die
+// Parameter sie nicht brauchen (`Variant::for_params`).
+override MASK_STAGE: bool = true;
+override TCA_STAGE: bool = true;
+// Linse (Leiter Stufe 5): Verzeichnung und Vignette. Aus = ohne beide
+// Zweige und ohne dc/dr2 (das N3-Set hat keine Linse).
+override LENS_STAGE: bool = true;
+
 @group(0) @binding(0) var<uniform> u: Params;
+
 
 // HSL-Mischer-Tabelle (F10, `HslLut` in params.rs): Eintrag i gilt fuer
 // Farbton i / 512, xyz = (d_hue, d_sat, d_lum) / w_sum, w = 1 wenn w_sum > 1e-4.
@@ -53,20 +67,18 @@ struct HslLut {
 }
 @group(0) @binding(3) var<uniform> hsl_lut: HslLut;
 @group(0) @binding(1) var src_tex: texture_2d<f32>;
-@group(0) @binding(2) var src_sampler: sampler;
 // Tonkurven-LUT (lumen_core::tone_curve::compute_tone_curve_lut) gepackt als
 // 257x1 Rg8Unorm: Texel k = (lut[clamp(k-1)], lut[clamp(k)]), siehe
 // pipeline.rs packed_curve_lut. Stufe 7c liest per textureLoad und
 // interpoliert in f32. Ohne Kurve: Identitaet.
 @group(0) @binding(4) var curve_lut: texture_2d<f32>;
 
-// Fullscreen-Triangle: (-1,-1), (3,-1), (-1,3).
-@vertex
-fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
-  let x = f32(i32(i & 1u) * 4 - 1);
-  let y = f32(i32(i >> 1u) * 4 - 1);
-  return vec4<f32>(x, y, 0.0, 1.0);
-}
+// Masken-Wirkung (N4 Task 10, Manuel E2 = A, Bindung 8): je Ausgabepixel
+// Summe(m * local) aller gepackten Masken als Rgba16Float in Zielgroesse,
+// gerendert vom Masken-Pass (mask_effect.wgsl) nur bei geaenderten Masken,
+// Crop/Begradigen oder Zielgroesse. Ohne Maske ein 1x1-Nullplatzhalter.
+@group(0) @binding(8) var mask_effect: texture_2d<f32>;
+
 
 // GLSL-smoothstep nach Spezifikation (t = clamp((x-e0)/(e1-e0))), auch fuer
 // e0 > e1 wie in toneProcessV1. Das WGSL-Builtin verbietet das bei Konstanten.
@@ -221,29 +233,57 @@ fn tone_process_v2(lin_in: vec3<f32>, eff_contrast: f32) -> vec3<f32> {
 }
 
 @fragment
-fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-  // v_uv wie im WebGL-Quad: Pixelmitte / Zielgroesse, Zeile 0 oben.
-  // N2: u_uvTransform (Crop/Rotation) — im Spike Identitaet.
-  let v_uv = pos.xy / u.target_size;
+fn fs_main(vin: VsOut) -> @location(0) vec4<f32> {
+  // v_uv aus dem Vertex-Shader: Crop und Rotation stecken in der UV-Matrix.
+  let v_uv = vin.uv;
 
-  // Distortion vor dem Texture-Fetch; mit u_lensDistortion = 0 ist kg = 0.
-  // N2: u_lensDistortion, TCA (u_lensTcaR/B).
+  // Verzeichnung (Brown-Conrady 1-Term) vor dem Texture-Fetch. Uniformer
+  // Zweig: ohne Verzeichnung und ohne TCA ist src_uv = v_uv.
   let dc = v_uv - 0.5;
-  let src_uv = dc + 0.5;
-  let src = textureSampleLevel(src_tex, src_sampler, src_uv, 0.0);
+  let dr2 = dot(dc, dc);
+  let kg = geo.lens.x * DISTORTION_GAIN;
+  var src_uv = v_uv;
+  if (LENS_STAGE && geo.flags.x != 0u) {
+    src_uv = dc * (1.0 + kg * dr2) + 0.5;
+  }
+  // TCA: R und B mit eigenem Verzeichnungsfaktor, G und A bei src_uv
+  // (drei Fetches); sonst ein Fetch. Variante TCA_STAGE und Web-Schwelle.
+  var src: vec4<f32>;
+  if (TCA_STAGE && geo.flags.z != 0u) {
+    let kr = kg + geo.lens.z * TCA_GAIN;
+    let kb = kg + geo.lens.w * TCA_GAIN;
+    let src_uv_r = dc * (1.0 + kr * dr2) + 0.5;
+    let src_uv_b = dc * (1.0 + kb * dr2) + 0.5;
+    let ga = textureSampleLevel(src_tex, src_sampler, src_uv, 0.0);
+    let r_ch = textureSampleLevel(src_tex, src_sampler, src_uv_r, 0.0).r;
+    let b_ch = textureSampleLevel(src_tex, src_sampler, src_uv_b, 0.0).b;
+    src = vec4<f32>(r_ch, ga.g, b_ch, ga.a);
+  } else {
+    src = textureSampleLevel(src_tex, src_sampler, src_uv, 0.0);
+  }
 
   // N5: Noise-Reduction (3x3 bilateral).
 
   // Bypass an der GLSL-Stelle (nach Linse, TCA, Rauschminderung): ohne
-  // Ton, Farbe, HSL, Kurve und Masken. Uniformer Zweig.
+  // Ton, Farbe, HSL, Kurve, Masken und Vignette. Uniformer Zweig.
   if (u.bypass == 1u) {
     return src;
   }
 
-  // N2: lineare/radiale Masken — eff* = globale Regler.
-  let eff_exposure = u.exposure;
-  let eff_contrast = u.contrast;
-  let eff_temperature = u.temperature;
+  // Lokale Masken: eff = global + Summe(m * local). Die Summe rechnet der
+  // Masken-Pass (mask_effect.wgsl) in die Textur an Bindung 8; hier ein
+  // textureLoad je Pixel an derselben Pixelposition. Variante MASK_STAGE.
+  // Uniformer Zweig ueber den Schalter u.mask_effect_on (E3 a, statt der
+  // Maskenzahl aus Bindung 6): ohne gepackte Maske ist nur der
+  // 1x1-Platzhalter gebunden (Uber-Variante vor dem Hintergrundbau), ein
+  // Load ausserhalb waere je nach Treiber nicht 0.
+  var eff = vec4<f32>(u.exposure, u.contrast, u.saturation, u.temperature);
+  if (MASK_STAGE && u.mask_effect_on != 0u) {
+    eff += textureLoad(mask_effect, vec2<i32>(vin.pos.xy), 0);
+  }
+  let eff_exposure = eff.x;
+  let eff_contrast = eff.y;
+  let eff_temperature = eff.w;
 
   // 1. sRGB -> Linear
   var lin = srgb_to_linear(src.rgb);
@@ -268,8 +308,8 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     c = tone_process_v1(lin, eff_contrast);
   }
 
-  // N4: eff_saturation bekommt die Masken-Anteile.
-  let eff_saturation = u.saturation;
+  // Saettigung mit den Masken-Anteilen.
+  let eff_saturation = eff.z;
 
   // 7. Saettigung & Dynamik in HSL. Die Rundreise laeuft fuer jedes Pixel,
   // auch bei neutralen Reglern (wie im GLSL); HSL_STAGE = false nur im Test.
@@ -313,8 +353,11 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
   }
   // N5: 7c2. Highlight-Recovery, 7d. Sharpening, 7e. Local Contrast.
 
-  // 8. Vignette: mit u_lensVignette = 0 bleibt nur die Klemmung.
-  // N2: u_lensVignette.
+  // 8. Vignette mit dem unverzeichneten dc, vor der Schlussklemmung.
+  // Uniformer Zweig: ohne Vignette bleibt nur die Klemmung.
+  if (LENS_STAGE && geo.flags.y != 0u) {
+    c *= 1.0 + geo.lens.y * VIGNETTE_GAIN * dr2;
+  }
   c = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
 
   return vec4<f32>(c, src.a);

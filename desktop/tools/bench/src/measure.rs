@@ -9,6 +9,21 @@
 //! Die Frame-Messung laeuft zweimal mit je eigenem `GpuTimer`: auf dem Proxy
 //! (`core_p95`, Gate) und auf dem Drag-Proxy (`drag_p95`, nur Diagnose,
 //! Spec N3 „Drag-Proxy“).
+//!
+//! N4 (Builder-Ruling 1): die Frame-Sets `FRAME_EDIT` (`edit_p95`) und
+//! `heavy` (`heavy_p95`, `heavy_drag_p95`) aus `lumen_gpu::frame_sets` sind
+//! harte Gates, je eine eigene Serie mit eigenem `GpuTimer`. Jede Serie
+//! nennt die Pipeline-Variante, mit der sie gerendert wurde
+//! (`Variant::label`); vor der Messung wartet sie auf alle Varianten
+//! (`Developer::wait_variants`), misst also die spezifische.
+//!
+//! Masken-Wirkungs-Textur (Manuel E2 = A, Task 10): `core`, `drag`, `edit`
+//! und `heavy` sind Reglerzuege (`Jitter::Exposure`, Cache-Treffer),
+//! `heavy_drag` ist ein Maskenzug (`Jitter::MaskCentre`, Masken-Pass in
+//! jedem Frame auf dem Drag-Proxy). Nur Diagnose: `edit_maskpass` und
+//! `heavy_maskpass` (Maskenzug auf dem vollen Proxy = erster voller Frame
+//! nach einem Zug). Jede N4-Serie nennt `mask_passes` (Masken-Paesse in den
+//! gemessenen Frames).
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -16,7 +31,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lumen_core::adjustments::Adjustments;
-use lumen_gpu::{DevelopParams, Developer, Gpu, GpuTimer, SourceTexture, pending_stages};
+use lumen_core::mask::MaskShape;
+use lumen_gpu::{
+    DevelopParams, Developer, Gpu, GpuTimer, SourceTexture, Variant, frame_sets, output_size,
+    pending_stages,
+};
 use lumen_raw::{
     DecoderRegistry, EmbeddedPreview, OpenOptions, RawSource, Rgb16Image, StageEvent,
     box_downscale, decode_preview_rgba8, drag_proxy_long_edge, open_staged,
@@ -38,6 +57,11 @@ const SETS_JSON: &str = include_str!("../../../../tests-fixtures/goldens/sets.js
 /// Beschreibung der Frame-Einstellungen fuer das JSON.
 pub const FRAME_ADJUSTMENTS: &str =
     "combo-pv2 + vibrance 0.3 + HSL aus hsl-mix + Kurve aus curve-s";
+/// Beschreibung von `FRAME_EDIT` fuer das JSON.
+pub const FRAME_EDIT_DESC: &str = "Basis + Linse nikon-d7100-dx-wide + 1 Verlauf + 1 Radial";
+/// Beschreibung von `heavy` fuer das JSON.
+pub const HEAVY_DESC: &str =
+    "Basis + Linse nikon-d7100-dx-wide + TCA 0.6/-0.6 + 4 Verlaeufe + 4 Radial";
 
 /// Median (bei gerader Anzahl Mittel der beiden mittleren Werte).
 pub fn median(v: &[f64]) -> f64 {
@@ -279,6 +303,44 @@ pub struct FrameMeasure {
     pub core_p95_ms: Option<f64>,
     /// p95 auf dem Drag-Proxy (eigener `GpuTimer`), nur Diagnose.
     pub drag_p95_ms: Option<f64>,
+    /// p95 von `FRAME_EDIT` auf dem Proxy (Gate).
+    pub edit_p95_ms: Option<f64>,
+    /// p95 von `heavy` auf dem Proxy (Gate, 9,6 ms).
+    pub heavy_p95_ms: Option<f64>,
+    /// p95 von `heavy` auf dem Drag-Proxy (Gate).
+    pub heavy_drag_p95_ms: Option<f64>,
+    /// p95 von `FRAME_EDIT` mit Maskenzug auf dem Proxy (nur Diagnose).
+    pub edit_maskpass_p95_ms: Option<f64>,
+    /// p95 von `heavy` mit Maskenzug auf dem Proxy (nur Diagnose).
+    pub heavy_maskpass_p95_ms: Option<f64>,
+}
+
+/// Was sich je Frame einer Serie aendert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Jitter {
+    /// Reglerzug: Belichtung um die Basis (Masken-Wirkung aus dem Cache).
+    Exposure,
+    /// Maskenzug: Mitte der ersten Radialmaske um `((i % 21) - 10) * 1e-5`
+    /// (Masken-Pass in jedem Frame).
+    MaskCentre,
+}
+
+/// Parameter des Frames `i` einer Serie mit `jitter`.
+fn frame_params(base: &DevelopParams, i: usize, jitter: Jitter) -> DevelopParams {
+    let d = (i % 21) as f64 - 10.0;
+    let mut p = base.clone();
+    match jitter {
+        Jitter::Exposure => p.adjustments.exposure = base.adjustments.exposure + d / 100.0,
+        Jitter::MaskCentre => {
+            if let Some(r) = p.masks.iter_mut().find_map(|m| match &mut m.shape {
+                MaskShape::Radial(r) => Some(r),
+                MaskShape::Linear(_) => None,
+            }) {
+                r.center.u += d * 1e-5;
+            }
+        }
+    }
+    p
 }
 
 /// Zeiten einer Frame-Serie auf einer Quelle.
@@ -287,23 +349,44 @@ struct FrameTimes {
     wall: Vec<f64>,
     timed: usize,
     timestamps: bool,
+    /// Variante des letzten Renders der Serie.
+    variant: Variant,
+    /// Masken-Paesse in den gemessenen Frames (ohne Aufwaermen).
+    mask_passes: u64,
+}
+
+/// JSON-Block einer gemessenen N4-Serie (`edit`, `heavy`, `heavy_drag`):
+/// `p95_ms`, `wall_ms_p50`, `timed_frames`, `variant` (`Variant::label`),
+/// `mask_passes`, `error` = null.
+fn series_json(t: &FrameTimes) -> Value {
+    json!({
+        "p95_ms": t.p95_ms.map(round2),
+        "wall_ms_p50": round2(median(&t.wall)),
+        "timed_frames": t.timed,
+        "variant": t.variant.label(),
+        "mask_passes": t.mask_passes,
+        "error": null,
+    })
 }
 
 /// Rendert `FRAME_WARMUP + FRAME_RENDERS` Frames von `img` mit eigenem
 /// `GpuTimer` (p95 der letzten 30 Frames) und misst die Wandzeit je Render
-/// inkl. `poll(Wait)`.
+/// inkl. `poll(Wait)`. Das Ziel hat `output_size(img, base)`; je Frame
+/// aendert sich nur, was `jitter` sagt (`frame_params`).
 fn time_frames(
     gpu: &Gpu,
     dev: &Developer,
     img: &Rgb16Image,
-    base: &Adjustments,
+    base: &DevelopParams,
+    jitter: Jitter,
 ) -> Result<FrameTimes, String> {
     let src = SourceTexture::upload(gpu, img).map_err(|e| e.to_string())?;
+    let size = output_size(img.width, img.height, base);
     let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("bench-target"),
         size: wgpu::Extent3d {
-            width: img.width,
-            height: img.height,
+            width: size[0],
+            height: size[1],
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
@@ -314,22 +397,18 @@ fn time_frames(
         view_formats: &[],
     });
     let view = target.create_view(&wgpu::TextureViewDescriptor::default());
-    let size = [img.width, img.height];
     let mut timer = GpuTimer::new(gpu);
     let mut wall = Vec::with_capacity(FRAME_RENDERS);
     let mut timed = 0;
+    let mut paesse_start = dev.__mask_passes();
     for i in 0..FRAME_WARMUP + FRAME_RENDERS {
-        if i == FRAME_WARMUP
-            && let Some(t) = timer.as_mut()
-        {
-            t.invalidate();
+        if i == FRAME_WARMUP {
+            paesse_start = dev.__mask_passes();
+            if let Some(t) = timer.as_mut() {
+                t.invalidate();
+            }
         }
-        // Wie ein Regler-Zug: Belichtung um combo-pv2 herum, Stufen bleiben an.
-        let a = Adjustments {
-            exposure: base.exposure + ((i % 21) as f64 - 10.0) / 100.0,
-            ..base.clone()
-        };
-        let p = DevelopParams::from_adjustments(&a);
+        let p = frame_params(base, i, jitter);
         let t = Instant::now();
         match timer.as_mut() {
             Some(timer) => dev.render_timed(gpu, &src, &p, &view, size, timer),
@@ -350,6 +429,8 @@ fn time_frames(
         wall,
         timed,
         timestamps: timer.is_some(),
+        variant: dev.__last_variant(),
+        mask_passes: dev.__mask_passes() - paesse_start,
     })
 }
 
@@ -360,19 +441,33 @@ const FRAME_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// (letzte 30 Frames), daneben Wandzeit je Render inkl. `poll(Wait)`.
 /// Danach dieselbe Serie auf dem Drag-Proxy (`drag_proxy_long_edge`,
 /// `box_downscale` aus dem Proxy) mit eigenem Timer: `drag_p95`, nicht im Gate.
+/// Dann die N4-Serien, je mit eigenem Timer: `FRAME_EDIT` auf dem Proxy
+/// (`edit_p95`), `heavy` auf dem Proxy (`heavy_p95`) und auf dem Drag-Proxy
+/// (`heavy_drag_p95`, Maskenzug). Alle mit der spezifischen Variante.
+/// Zuletzt die Diagnose-Serien `edit_maskpass`/`heavy_maskpass`
+/// (Maskenzug auf dem Proxy, nicht im Gate).
 pub fn bench_frame(gpu: &Gpu, proxy: &Rgb16Image) -> Result<FrameMeasure, String> {
-    let base = frame_adjustments()?;
-    let pending = pending_stages(&base);
+    let a = frame_adjustments()?;
+    let pending = pending_stages(&a);
     if !pending.is_empty() {
         return Err(format!("Stufen fehlen im Shader: {pending:?}"));
     }
+    let base = DevelopParams::from_adjustments(&a);
     let dev = Developer::new(gpu, FRAME_FORMAT);
-    let voll = time_frames(gpu, &dev, proxy, &base)?;
+    // Spec „Pipeline-Varianten“: gemessen wird die spezifische Variante.
+    dev.wait_variants();
+    let voll = time_frames(gpu, &dev, proxy, &base, Jitter::Exposure)?;
     let drag_edge = drag_proxy_long_edge(proxy.width.max(proxy.height));
     let drag_img = box_downscale(proxy, drag_edge);
-    let drag = time_frames(gpu, &dev, &drag_img, &base)?;
-    Ok(FrameMeasure {
-        json: json!({
+    let drag = time_frames(gpu, &dev, &drag_img, &base, Jitter::Exposure)?;
+    let edit_params = frame_sets::frame_edit(base.clone());
+    let edit = time_frames(gpu, &dev, proxy, &edit_params, Jitter::Exposure)?;
+    let heavy_params = frame_sets::heavy(base);
+    let heavy = time_frames(gpu, &dev, proxy, &heavy_params, Jitter::Exposure)?;
+    let heavy_drag = time_frames(gpu, &dev, &drag_img, &heavy_params, Jitter::MaskCentre)?;
+    let edit_maskpass = time_frames(gpu, &dev, proxy, &edit_params, Jitter::MaskCentre)?;
+    let heavy_maskpass = time_frames(gpu, &dev, proxy, &heavy_params, Jitter::MaskCentre)?;
+    let json = json!({
             "proxy": [proxy.width, proxy.height],
             "renders": FRAME_RENDERS,
             "adjustments": FRAME_ADJUSTMENTS,
@@ -386,11 +481,27 @@ pub fn bench_frame(gpu: &Gpu, proxy: &Rgb16Image) -> Result<FrameMeasure, String
             "drag_timed_frames": drag.timed,
             "drag_p95_ms": drag.p95_ms.map(round2),
             "drag_wall_ms_p50": round2(median(&drag.wall)),
-            "method": "core_p95: GpuTimer (TIMESTAMP_QUERY um den Develop-Pass), p95 der letzten 30 Frames; gpu_wall: render + submit + device.poll(Wait); drag_*: gleiche Serie auf dem Drag-Proxy mit eigenem GpuTimer, nur Diagnose",
+            "variant": voll.variant.label(),
+            "drag_variant": drag.variant.label(),
+            "edit": series_json(&edit),
+            "edit_set": FRAME_EDIT_DESC,
+            "heavy": series_json(&heavy),
+            "heavy_drag": series_json(&heavy_drag),
+            "heavy_set": HEAVY_DESC,
+            "edit_maskpass": series_json(&edit_maskpass),
+            "heavy_maskpass": series_json(&heavy_maskpass),
+            "method": "core_p95: GpuTimer (TIMESTAMP_QUERY um den Develop-Pass), p95 der letzten 30 Frames; gpu_wall: render + submit + device.poll(Wait); drag_*: gleiche Serie auf dem Drag-Proxy mit eigenem GpuTimer, nur Diagnose; edit/heavy/heavy_drag: N4-Frame-Sets mit eigenem GpuTimer (heavy_drag auf dem Drag-Proxy); variant = Pipeline-Variante der Serie; core/drag/edit/heavy: Reglerzug (Belichtung, Masken-Wirkung aus dem Cache), heavy_drag/edit_maskpass/heavy_maskpass: Maskenzug (Mitte der ersten Radialmaske, Masken-Pass je Frame, im Zeitbereich); *_maskpass nur Diagnose; mask_passes = Masken-Paesse in den gemessenen Frames",
             "adapter": adapter_json(gpu),
-        }),
+    });
+    Ok(FrameMeasure {
+        json,
         core_p95_ms: voll.p95_ms,
         drag_p95_ms: drag.p95_ms,
+        edit_p95_ms: edit.p95_ms,
+        heavy_p95_ms: heavy.p95_ms,
+        heavy_drag_p95_ms: heavy_drag.p95_ms,
+        edit_maskpass_p95_ms: edit_maskpass.p95_ms,
+        heavy_maskpass_p95_ms: heavy_maskpass.p95_ms,
     })
 }
 
@@ -488,6 +599,7 @@ mod tests {
             StageEvent::Editable {
                 proxy: bild(4, 2),
                 meta: RawMeta::default(),
+                format: None,
                 elapsed_ms: 1000.0,
             },
             StageEvent::Full {
@@ -530,6 +642,7 @@ mod tests {
             vec![StageEvent::Editable {
                 proxy: bild(2, 2),
                 meta: RawMeta::default(),
+                format: None,
                 elapsed_ms: 10.0,
             }],
             |_| Ok(1.0),
@@ -539,6 +652,7 @@ mod tests {
             vec![StageEvent::Editable {
                 proxy: bild(2, 2),
                 meta: RawMeta::default(),
+                format: None,
                 elapsed_ms: 10.0,
             }],
             |_| Err("kaputt".to_string()),
@@ -585,10 +699,8 @@ mod tests {
         assert!(FRAME_ADJUSTMENTS.ends_with("+ Kurve aus curve-s"));
     }
 
-    #[test]
-    fn drag_messung_nicht_im_gate() {
-        use crate::gate::{BenchResult, GateProfile, check_gate};
-        let r = BenchResult {
+    fn uhd630_ergebnis() -> crate::gate::BenchResult {
+        crate::gate::BenchResult {
             preview_ms: Some(100.0),
             editable_ms: Some(400.0),
             full_ms: Some(1200.0),
@@ -596,16 +708,133 @@ mod tests {
             timestamps: true,
             frame_error: None,
             drag_p95_ms: Some(50.0),
+            edit_p95_ms: Some(6.0),
+            heavy_p95_ms: Some(7.0),
+            heavy_drag_p95_ms: Some(4.0),
+            edit_maskpass_p95_ms: None,
+            heavy_maskpass_p95_ms: None,
             adapter: lumen_gpu::AdapterSummary {
                 name: "Intel(R) UHD Graphics 630 (CFL GT2)".to_string(),
                 device_type: wgpu::DeviceType::IntegratedGpu,
                 backend: wgpu::Backend::Vulkan,
                 software: false,
             },
-        };
-        let rep = check_gate(&r, &GateProfile::Testbox.limits());
+        }
+    }
+
+    #[test]
+    fn drag_messung_nicht_im_gate() {
+        use crate::gate::{GateProfile, check_gate};
+        let rep = check_gate(&uhd630_ergebnis(), &GateProfile::Testbox.limits());
         assert!(rep.failures.is_empty(), "{:?}", rep.failures);
         assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+    }
+
+    #[test]
+    fn heavy_drag_ist_im_gate() {
+        use crate::gate::{GateProfile, check_gate};
+        let mut r = uhd630_ergebnis();
+        r.heavy_drag_p95_ms = Some(50.0);
+        let rep = check_gate(&r, &GateProfile::Testbox.limits());
+        assert_eq!(rep.failures.len(), 1, "{:?}", rep.failures);
+        assert!(
+            rep.failures[0].starts_with("FEHLER heavy_drag_p95"),
+            "{}",
+            rep.failures[0]
+        );
+    }
+
+    #[test]
+    fn serie_nennt_variante() {
+        // Seit Task 2 traegt jede N4-Serie ihre Pipeline-Variante.
+        let t = FrameTimes {
+            p95_ms: Some(7.456),
+            wall: vec![8.0, 9.0, 10.0],
+            timed: 30,
+            timestamps: true,
+            variant: Variant::UBER,
+            mask_passes: 3,
+        };
+        let b = series_json(&t);
+        assert_eq!(b["variant"], "develop-m1-t1-l1");
+        assert_eq!(b["p95_ms"], 7.46);
+        assert_eq!(b["wall_ms_p50"], 9.0);
+        assert_eq!(b["timed_frames"], 30);
+        assert_eq!(b["mask_passes"], 3);
+        assert!(b["error"].is_null(), "{b}");
+        let ohne = series_json(&FrameTimes {
+            p95_ms: None,
+            variant: Variant::PLAIN,
+            ..t
+        });
+        assert!(ohne["p95_ms"].is_null());
+        assert_eq!(ohne["variant"], "develop-m0-t0-l0");
+    }
+
+    /// Ein Geraet je Testprozess (wie `common::golden::gpu_fuer_test`).
+    fn gpu_fuer_test() -> &'static Gpu {
+        static GPU: std::sync::OnceLock<Gpu> = std::sync::OnceLock::new();
+        GPU.get_or_init(|| Gpu::headless().expect("GPU fuer den Test noetig"))
+    }
+
+    /// Kleiner Verlauf: die Zaehlung der Masken-Paesse haengt nicht von der
+    /// Groesse ab.
+    fn verlauf(w: u32, h: u32) -> Rgb16Image {
+        let mut data = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                data.push((x * 65535 / (w - 1)) as u16);
+                data.push((y * 65535 / (h - 1)) as u16);
+                data.push(((x + y) * 65535 / (w + h - 2)) as u16);
+            }
+        }
+        Rgb16Image {
+            width: w,
+            height: h,
+            data,
+        }
+    }
+
+    fn serie(params: &DevelopParams, jitter: Jitter) -> Value {
+        let gpu = gpu_fuer_test();
+        let dev = Developer::new(gpu, FRAME_FORMAT);
+        dev.wait_variants();
+        let t = time_frames(gpu, &dev, &verlauf(160, 106), params, jitter).expect("Serie");
+        series_json(&t)
+    }
+
+    fn basis() -> DevelopParams {
+        DevelopParams::from_adjustments(&frame_adjustments().unwrap())
+    }
+
+    #[test]
+    fn edit_und_heavy_treffen_cache() {
+        // Reglerzug: die Masken-Wirkung kommt aus dem Cache.
+        for (name, p) in [
+            ("edit", frame_sets::frame_edit(basis())),
+            ("heavy", frame_sets::heavy(basis())),
+        ] {
+            let b = serie(&p, Jitter::Exposure);
+            let n = b["mask_passes"].as_u64().expect("mask_passes");
+            assert!(n <= 1, "{name}: {n} Masken-Paesse");
+        }
+    }
+
+    #[test]
+    fn heavy_drag_ist_maskenzug() {
+        // Maskenzug: in jedem gemessenen Frame ein Masken-Pass.
+        let b = serie(&frame_sets::heavy(basis()), Jitter::MaskCentre);
+        assert_eq!(b["mask_passes"], FRAME_RENDERS as u64, "{b}");
+    }
+
+    #[test]
+    fn maskpass_serien_nicht_im_gate() {
+        use crate::gate::{GateProfile, check_gate};
+        let mut r = uhd630_ergebnis();
+        r.edit_maskpass_p95_ms = Some(50.0);
+        r.heavy_maskpass_p95_ms = Some(50.0);
+        let rep = check_gate(&r, &GateProfile::Testbox.limits());
+        assert!(rep.failures.is_empty(), "{:?}", rep.failures);
     }
 
     #[test]

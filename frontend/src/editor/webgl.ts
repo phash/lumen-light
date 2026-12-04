@@ -11,7 +11,7 @@ import {
   normalizeProcessVersion,
 } from "./adjustments";
 import { unorm16ToHalf } from "./float16";
-import { MAX_LINEAR_MASKS, MAX_RADIAL_MASKS } from "./mask";
+import { MAX_LINEAR_MASKS, MAX_RADIAL_MASKS, type MaskInstance } from "./mask";
 import { type Rgb16Image, boxDownscaleRgb16, isRgb16Image, rgb16ToRgb8 } from "./rawPixels";
 import { FRAG_SRC, VERT_SRC } from "./shaders";
 import { TONE_CURVE_LUT_SIZE, computeToneCurveLut } from "./toneCurve";
@@ -121,6 +121,43 @@ export interface MasksUniforms {
 }
 
 const EMPTY_MASKS: MasksUniforms = { linear: [], radial: [] };
+
+/** Masken in Store-Reihenfolge -> Uniform-Parameter je Art (Editor und
+ *  Golden-Harness teilen diese Funktion). */
+export function buildMasksUniforms(
+  masks: ReadonlyArray<MaskInstance>,
+): MasksUniforms {
+  const linear: LinearMaskParams[] = [];
+  const radial: RadialMaskParams[] = [];
+  for (const m of masks) {
+    if (m.type === "linear") {
+      linear.push({
+        p1u: m.mask.p1.u,
+        p1v: m.mask.p1.v,
+        p2u: m.mask.p2.u,
+        p2v: m.mask.p2.v,
+        feather: m.mask.feather,
+        exposure: m.localAdj.exposure,
+        contrast: m.localAdj.contrast,
+        saturation: m.localAdj.saturation,
+        temperature: m.localAdj.temperature,
+      });
+    } else {
+      radial.push({
+        cu: m.mask.center.u,
+        cv: m.mask.center.v,
+        rx: m.mask.rx,
+        ry: m.mask.ry,
+        feather: m.mask.feather,
+        exposure: m.localAdj.exposure,
+        contrast: m.localAdj.contrast,
+        saturation: m.localAdj.saturation,
+        temperature: m.localAdj.temperature,
+      });
+    }
+  }
+  return { linear, radial };
+}
 
 /** Pre-allokierte Float32-Arrays fuer feather + 4 Local-Adj-Felder.
  *  Wird zwischen Linear- und Radial-Pfad geteilt — beide haben dieselben

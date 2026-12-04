@@ -1,0 +1,113 @@
+//! Shader-Statistik fuer `scripts/shader-stats.sh` (N4-Plan „How tests run“,
+//! `STATS`): baut genau die Develop-Pipeline der Variante aus
+//! `LUMEN_SHADER_VARIANT` und rendert einen Frame. Mit `INTEL_DEBUG=fs` und
+//! `MESA_SHADER_CACHE_DISABLE=true` gibt anv dabei Befehlszahl, SIMD-Breiten
+//! und Spills/Fills von `fs_main` auf stderr aus. Ignoriert: laeuft nur ueber
+//! das Skript, je Variante ein eigener Prozess.
+//!
+//! Varianten (N4 Task 2, Stufe 5 in Task 9): `uber`, `plain` (alles aus,
+//! auch die Linse), `lens` (nur Linse), `masks` (Masken + Linse, die
+//! FRAME_EDIT-Variante), `masks-ohne-linse`, `tca` (TCA + Linse) ueber
+//! `Developer::__with_variant`; `codegen-plain` = derselbe Quelltext, aber
+//! `MASK_STAGE`/`TCA_STAGE`/`LENS_STAGE` als `const ... = false;` statt `override`
+//! (Builder-Ruling 5: Kosten des Override-Mechanismus). `n3` (der Shader
+//! vor N4) gibt es nicht mehr; seine Zahl aus Task 1 (390 Befehle SIMD16)
+//! bleibt die Referenz im Ledger. `mask-effect` (N4 Task 10) baut nur die
+//! Pipeline des Masken-Passes (`fs_mask`), keine Develop-Pipeline; die
+//! Develop-Varianten bauen umgekehrt den Masken-Pass nicht (er entsteht in
+//! den Test-Konstruktoren erst beim ersten Masken-Render).
+
+use lumen_core::adjustments::Adjustments;
+use lumen_gpu::shader::develop_wgsl;
+use lumen_gpu::{
+    __build_mask_effect_pipeline, DevelopParams, Developer, Gpu, SourceTexture, Variant,
+};
+use lumen_raw::Rgb16Image;
+
+/// Varianten, die dieser Stand bauen kann.
+const VARIANTEN: [&str; 8] = [
+    "uber",
+    "plain",
+    "lens",
+    "masks",
+    "masks-ohne-linse",
+    "tca",
+    "codegen-plain",
+    "mask-effect",
+];
+
+/// `develop_wgsl()` mit beiden Varianten-Schaltern als Konstante `false`.
+fn codegen_plain() -> String {
+    let src = develop_wgsl();
+    let mut out = src.clone();
+    for name in ["MASK_STAGE", "TCA_STAGE", "LENS_STAGE"] {
+        let alt = format!("override {name}: bool = true;");
+        assert_eq!(src.matches(&alt).count(), 1, "{alt} fehlt im Shader");
+        out = out.replace(&alt, &format!("const {name}: bool = false;"));
+    }
+    out
+}
+
+/// Genau eine Develop-Pipeline der Variante `name`.
+fn developer(gpu: &Gpu, name: &str) -> Developer {
+    let v = |masks, tca, lens| Developer::__with_variant(gpu, Variant { masks, tca, lens });
+    match name {
+        "uber" => v(true, true, true),
+        "plain" => v(false, false, false),
+        "lens" => v(false, false, true),
+        "masks" => v(true, false, true),
+        "masks-ohne-linse" => v(true, false, false),
+        "tca" => v(false, true, true),
+        "codegen-plain" => Developer::__from_wgsl(gpu, &codegen_plain()),
+        other => panic!("unbekannte Variante {other:?}"),
+    }
+}
+
+/// Kleines Verlaufsbild; die Statistik haengt nicht von der Groesse ab.
+fn verlauf(w: u32, h: u32) -> Rgb16Image {
+    let mut data = Vec::with_capacity((w * h * 3) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            data.push((x * 65535 / (w - 1)) as u16);
+            data.push((y * 65535 / (h - 1)) as u16);
+            data.push(((x + y) * 65535 / (w + h - 2)) as u16);
+        }
+    }
+    Rgb16Image {
+        width: w,
+        height: h,
+        data,
+    }
+}
+
+#[test]
+#[ignore = "nur ueber scripts/shader-stats.sh (INTEL_DEBUG=fs)"]
+fn develop_pipeline_einer_variante() {
+    let variante = std::env::var("LUMEN_SHADER_VARIANT")
+        .unwrap_or_else(|_| panic!("LUMEN_SHADER_VARIANT fehlt (erlaubt: {VARIANTEN:?})"));
+    assert!(
+        VARIANTEN.contains(&variante.as_str()),
+        "unbekannte Variante {variante:?} (erlaubt: {VARIANTEN:?})"
+    );
+    let gpu = Gpu::headless().expect("GPU fuer die Shader-Statistik noetig");
+    eprintln!(
+        "[stats] Adapter {} ({:?}, Treiber {} {}), Variante {variante}",
+        gpu.adapter_info.name,
+        gpu.adapter_info.backend,
+        gpu.adapter_info.driver,
+        gpu.adapter_info.driver_info
+    );
+    if variante == "mask-effect" {
+        // Nur der Masken-Pass: anv uebersetzt beim Anlegen der Pipeline.
+        let _ = __build_mask_effect_pipeline(&gpu);
+        return;
+    }
+    // Readback-Format (Rgba8Unorm): genau eine Pipeline, keine zweite fuer
+    // `render_to_rgba8`.
+    let dev = developer(&gpu, &variante);
+    let img = verlauf(64, 48);
+    let src = SourceTexture::upload(&gpu, &img).expect("Upload");
+    let p = DevelopParams::from_adjustments(&Adjustments::new_image());
+    let out = dev.render_to_rgba8(&gpu, &src, &p).expect("Rendern");
+    assert_eq!(out.len(), 64 * 48 * 4);
+}

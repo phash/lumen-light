@@ -1,9 +1,10 @@
-//! Werkzeugleiste (Spec „Werkzeugleiste (N3-Umfang)“): Overlay unten ueber
-//! die volle Viewport-Breite (24 px Abstand), Gruppen wie im Web per
-//! `justify-between` verteilt (`EditorToolbar.tsx:93`). Gruppe 1 Ansicht
-//! links, Gruppe 2 Masken bleibt in N3 leer und wird nicht gezeichnet (N4
-//! haengt sie ein), Gruppe 3 Aktionen rechts. Crop, Masken, Presets,
-//! Marketplace und Export gibt es nicht, auch nicht ausgegraut.
+//! Werkzeugleiste (Spec „Werkzeugleiste (N3-Umfang)“, N4 „Werkzeugleiste“):
+//! Overlay unten ueber die volle Viewport-Breite (24 px Abstand), Gruppen
+//! wie im Web per `justify-between` verteilt (`EditorToolbar.tsx:93`).
+//! Gruppe 1 Ansicht links (mit dem Crop-Umschalter nach Bypass), Gruppe 2
+//! Masken in der Mitte (eine Zeile je `MaskKind::ALL`), Gruppe 3 Aktionen
+//! rechts. Presets, Marketplace und Export gibt es nicht, auch nicht
+//! ausgegraut.
 //!
 //! Jeder Knopf liefert seine Befehls-ID; die App loest sie ueber
 //! `CommandBus::dispatch` aus. Freigeschaltet ist ein Knopf genau dann, wenn
@@ -16,10 +17,11 @@ use egui::{
     UiBuilder, WidgetInfo, epaint::CubicBezierShape, pos2, vec2,
 };
 use lumen_core::editor::keys::cmd;
+use lumen_core::mask::MaskKind;
 
 use super::viewport::ViewUi;
 use super::{HistoryAvail, a11y, ids};
-use crate::commands::{CommandBus, CommandEnv};
+use crate::commands::{CommandBus, CommandEnv, add_mask_command};
 use crate::{strings, theme};
 
 /// Abstand der Leiste zum Viewport-Rand (Web `left-6 right-6 bottom-6`).
@@ -62,8 +64,27 @@ pub struct ToolButton {
 pub struct ToolbarModel {
     /// Gruppe 1 Ansicht (links).
     pub view: Vec<ToolButton>,
-    /// Gruppe 3 Aktionen (rechts). Gruppe 2 (Masken) kommt mit N4.
+    /// Gruppe 2 Masken (Mitte), eine Zeile je `MaskKind::ALL`.
+    pub masks: Vec<ToolButton>,
+    /// Gruppe 3 Aktionen (rechts).
     pub actions: Vec<ToolButton>,
+}
+
+/// Zeile der Gruppe 2 je Maskenart: (Text, Tooltip, Test-ID). Eine spaetere
+/// Art fuegt eine Zeile hinzu (der `match` erzwingt sie).
+pub const fn mask_button_row(kind: MaskKind) -> (&'static str, &'static str, &'static str) {
+    match kind {
+        MaskKind::Linear => (
+            strings::TOOLBAR_LINEAR_MASK,
+            strings::TOOLBAR_LINEAR_MASK_TOOLTIP,
+            ids::EDITOR_LINEAR_MASK_TOGGLE,
+        ),
+        MaskKind::Radial => (
+            strings::TOOLBAR_RADIAL_MASK,
+            strings::TOOLBAR_RADIAL_MASK_TOOLTIP,
+            ids::EDITOR_RADIAL_MASK_TOGGLE,
+        ),
+    }
 }
 
 /// Zoom-Text „100 %“.
@@ -135,9 +156,26 @@ impl ToolbarModel {
             an(cmd::VIEW_WB_PICKER),
         );
         pipette.selected = Some(view.wb_picker);
+        // Crop nach Bypass (Web-Reihenfolge `EditorToolbar.tsx:121`); das
+        // Label ist der sichtbare Text wie im Web.
+        let mut crop = knopf(
+            cmd::GEOMETRY_CROP_TOGGLE,
+            if view.crop_mode {
+                strings::TOOLBAR_CROP_DONE
+            } else {
+                strings::TOOLBAR_CROP
+            },
+            None,
+            strings::TOOLBAR_CROP_TOOLTIP,
+            ids::EDITOR_CROP_TOGGLE,
+            None,
+            an(cmd::GEOMETRY_CROP_TOGGLE),
+        );
+        crop.selected = Some(view.crop_mode);
         let zoom = zoom_text(view.view.zoom);
         let view_group = vec![
             bypass_knopf,
+            crop,
             knopf(
                 cmd::EDIT_AUTO_TONE,
                 strings::TOOLBAR_AUTO_TONE,
@@ -195,15 +233,25 @@ impl ToolbarModel {
             None,
             an(cmd::HELP_SHORTCUTS),
         )];
+        // Freischaltung inkl. Kontingent je Art kommt aus dem Bus.
+        let masks = MaskKind::ALL
+            .into_iter()
+            .map(|kind| {
+                let (text, tooltip, test_id) = mask_button_row(kind);
+                let c = add_mask_command(kind);
+                knopf(c, text, None, tooltip, test_id, None, an(c))
+            })
+            .collect();
         ToolbarModel {
             view: view_group,
+            masks,
             actions,
         }
     }
 
     /// Alle Knoepfe in Zeichenreihenfolge.
     pub fn buttons(&self) -> impl Iterator<Item = &ToolButton> {
-        self.view.iter().chain(&self.actions)
+        self.view.iter().chain(&self.masks).chain(&self.actions)
     }
 }
 
@@ -348,9 +396,11 @@ fn key_hold(ui: &Ui, r: &egui::Response) -> bool {
     halten
 }
 
-/// Eine Knopfgruppe mit Hintergrund (Web `bg-stone-900/80 border-stone-700`).
-fn group(ui: &mut Ui, knoepfe: &[ToolButton], out: &mut ToolbarOutput) {
+/// Eine Knopfgruppe mit Hintergrund (Web `bg-stone-900/80 border-stone-700`);
+/// liefert ihr Rechteck.
+fn group(ui: &mut Ui, knoepfe: &[ToolButton], out: &mut ToolbarOutput) -> Rect {
     super::pointer_shield(ui, |ui| group_frame(ui, knoepfe, out));
+    ui.min_rect()
 }
 
 fn group_frame(ui: &mut Ui, knoepfe: &[ToolButton], out: &mut ToolbarOutput) {
@@ -388,12 +438,33 @@ pub fn show(ui: &mut Ui, area: Rect, model: &ToolbarModel) -> ToolbarOutput {
             .max_rect(streifen)
             .layout(Layout::left_to_right(Align::Max)),
     );
-    group(&mut links, &model.view, &mut out);
+    let r1 = group(&mut links, &model.view, &mut out);
+    // Gruppe 2 zwischen 1 und 3 zentriert (`justify-between`). Gezeichnet
+    // wird in Tab-Reihenfolge 1, 2, 3; Breite von Gruppe 2 und linker Rand
+    // von Gruppe 3 kommen daher aus dem vorigen Frame (egui-Daten).
+    let merker = egui::Id::unique("lumen-toolbar-g2");
+    let (breite, rechts_frei) = ui
+        .data(|d| d.get_temp::<(f32, f32)>(merker))
+        .unwrap_or((0.0, streifen.right()));
+    let luecke_l = r1.right() + 8.0;
+    let luecke_r = rechts_frei.min(streifen.right()) - 8.0;
+    let x = ((luecke_l + luecke_r - breite) / 2.0).max(luecke_l);
+    let mut mitte = ui.new_child(
+        UiBuilder::new()
+            .max_rect(Rect::from_min_max(pos2(x, streifen.top()), streifen.max))
+            .layout(Layout::left_to_right(Align::Max)),
+    );
+    let r2 = group(&mut mitte, &model.masks, &mut out);
     let mut rechts = ui.new_child(
         UiBuilder::new()
             .max_rect(streifen)
             .layout(Layout::right_to_left(Align::Max)),
     );
-    group(&mut rechts, &model.actions, &mut out);
+    let r3 = group(&mut rechts, &model.actions, &mut out);
+    let neu = (r2.width(), r3.left());
+    if neu != (breite, rechts_frei) {
+        ui.data_mut(|d| d.insert_temp(merker, neu));
+        ui.ctx().request_repaint();
+    }
     out
 }

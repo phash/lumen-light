@@ -1,6 +1,8 @@
 //! Attrappe des Renderers fuer kittest-Tests: keine GPU, zeichnet Aufrufe
 //! auf, Ergebnisse (Histogramm, Readback, Aufbereitungsfehler, Verlust,
-//! Adapter) gibt der Test ueber `FakeHandle` vor.
+//! Adapter) gibt der Test ueber `FakeHandle` vor. Die Zielgroessen folgen wie
+//! beim `WgpuRenderer` `lumen_gpu::output_size` der gerenderten Parameter;
+//! `FakeHandle::script_target_oom` laesst die naechste Neuanlage scheitern.
 //!
 //! Anlegen im Builder von kittest:
 //! `Harness::new_eframe(|cc| { let (r, h) = FakeRenderer::new(&cc.egui_ctx); … })`.
@@ -10,18 +12,21 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use egui::{Color32, ColorImage, TextureHandle, TextureId, TextureOptions};
 use lumen_core::histogram::HistogramBins;
-use lumen_gpu::{AdapterSummary, DevelopParams, ReadbackData};
+use lumen_gpu::{AdapterSummary, DevelopParams, ReadbackData, output_size};
 
 use super::{
     FrameTimings, PrepareJob, PreparedKind, PreparedValue, Preparer, ReadbackRequest, RenderError,
     Renderer, Target,
 };
 
-/// Ein aufgezeichneter `render`-Aufruf.
+/// Ein aufgezeichneter (gelungener) `render`-Aufruf.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RenderCall {
     pub target: Target,
     pub params: DevelopParams,
+    /// Groesse des beschriebenen Ziels nach der Anpassung (`Drag` ohne
+    /// eigene Textur = `out_full`).
+    pub size: [u32; 2],
 }
 
 /// Aufbereitetes Bild der Attrappe: Art und Groesse, `drag` = Groesse der
@@ -57,6 +62,10 @@ struct Zustand {
     lost: Option<String>,
     adapter: Option<AdapterSummary>,
     timings: FrameTimings,
+    /// Aufrufe von `reset_timings`.
+    timing_resets: usize,
+    /// Die naechste Ziel-Neuanlage scheitert mit `RenderError::oom`.
+    target_oom: bool,
 }
 
 /// Zugriff des Tests auf die Attrappe, auch nachdem der Renderer in die App
@@ -106,6 +115,13 @@ impl FakeHandle {
         self.z().prepare_errors.push_back(e);
     }
 
+    /// Die naechste Neuanlage der Ziele (Groessenwechsel) scheitert mit
+    /// `RenderError { oom: true, .. }`; die Ziele bleiben, nichts wird
+    /// aufgezeichnet.
+    pub fn script_target_oom(&self) {
+        self.z().target_oom = true;
+    }
+
     pub fn set_lost(&self, grund: String) {
         self.z().lost = Some(grund);
     }
@@ -116,6 +132,34 @@ impl FakeHandle {
 
     pub fn set_timings(&self, t: FrameTimings) {
         self.z().timings = t;
+    }
+
+    /// Wie oft die App die Messfenster geleert hat (`reset_timings`).
+    pub fn timing_resets(&self) -> usize {
+        self.z().timing_resets
+    }
+}
+
+/// Readback-Ergebnis mit einem um `tilt_deg` geneigten Horizont (oben
+/// hell, unten dunkel, weiche Kante ueber etwa zwei Pixel) fuer die
+/// Auto-Begradigen-Tests.
+pub fn tilted_horizon(w: u32, h: u32, tilt_deg: f64) -> ReadbackData {
+    let steigung = tilt_deg.to_radians().tan();
+    let mut rgba = Vec::with_capacity(w as usize * h as usize * 4);
+    for y in 0..h {
+        for x in 0..w {
+            let kante = f64::from(h) / 2.0 + steigung * (f64::from(x) - f64::from(w) / 2.0);
+            // 0 oben (hell) .. 1 unten (dunkel), linear ueber +-1 Pixel.
+            let t = ((f64::from(y) + 0.5 - kante) / 2.0 + 0.5).clamp(0.0, 1.0);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let v = (220.0 - 180.0 * t).round() as u8;
+            rgba.extend_from_slice(&[v, v, v, 255]);
+        }
+    }
+    ReadbackData {
+        width: w,
+        height: h,
+        rgba,
     }
 }
 
@@ -129,12 +173,21 @@ pub fn fake_adapter() -> AdapterSummary {
     }
 }
 
+/// Aktuelle Zielgroessen der Attrappe (wie `ProxySatz` im `WgpuRenderer`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Ziele {
+    full: [u32; 2],
+    drag: Option<[u32; 2]>,
+    before: [u32; 2],
+}
+
 /// Renderer ohne GPU mit festen 1x1-Texturen je Ziel.
 pub struct FakeRenderer {
     handle: FakeHandle,
     /// Full, Drag, Before, Vorschau (Handles halten die Texturen am Leben).
     texturen: [TextureHandle; 4],
     proxy: Option<FakePrepared>,
+    ziele: Option<Ziele>,
     preview: Option<FakePrepared>,
     readback_offen: bool,
 }
@@ -160,6 +213,7 @@ impl FakeRenderer {
                 handle: handle.clone(),
                 texturen,
                 proxy: None,
+                ziele: None,
                 preview: None,
                 readback_offen: false,
             },
@@ -217,12 +271,20 @@ impl Renderer for FakeRenderer {
         self.handle.z().installs.push(p.kind);
         match p.kind {
             PreparedKind::Preview => self.preview = Some(p),
-            PreparedKind::Proxy => self.proxy = Some(p),
+            PreparedKind::Proxy => {
+                self.ziele = Some(Ziele {
+                    full: p.size,
+                    drag: p.drag,
+                    before: p.size,
+                });
+                self.proxy = Some(p);
+            }
         }
     }
 
     fn clear(&mut self) {
         self.proxy = None;
+        self.ziele = None;
         self.preview = None;
         // Offene Anfragen gehoeren zum alten Bild (wie `WgpuRenderer`).
         self.readback_offen = false;
@@ -232,24 +294,50 @@ impl Renderer for FakeRenderer {
     }
 
     fn render(&mut self, t: Target, p: &DevelopParams) -> Result<(), RenderError> {
-        self.handle.z().calls.push(RenderCall {
+        let (Some(proxy), Some(alt)) = (self.proxy.as_ref(), self.ziele) else {
+            return Err(RenderError::gpu("render ohne Proxy"));
+        };
+        let voll = output_size(proxy.size[0], proxy.size[1], p);
+        let neu = Ziele {
+            full: voll,
+            drag: proxy.drag.map(|d| output_size(d[0], d[1], p)),
+            before: voll,
+        };
+        let mut z = self.handle.z();
+        if neu != alt {
+            if std::mem::take(&mut z.target_oom) {
+                return Err(RenderError::oom("Attrappe"));
+            }
+            self.ziele = Some(neu);
+        }
+        let size = match t {
+            Target::Full => neu.full,
+            Target::Drag => neu.drag.unwrap_or(neu.full),
+            Target::Before => neu.before,
+        };
+        z.calls.push(RenderCall {
             target: t,
             params: p.clone(),
+            size,
         });
         Ok(())
     }
 
     fn texture(&self, t: Target) -> Option<(TextureId, [u32; 2])> {
-        let p = self.proxy.as_ref()?;
+        let z = self.ziele.as_ref()?;
         match t {
-            Target::Full => Some((self.id(0), p.size)),
-            Target::Drag => p.drag.map(|d| (self.id(1), d)),
-            Target::Before => Some((self.id(2), p.size)),
+            Target::Full => Some((self.id(0), z.full)),
+            Target::Drag => z.drag.map(|d| (self.id(1), d)),
+            Target::Before => Some((self.id(2), z.before)),
         }
     }
 
     fn preview_texture(&self) -> Option<(TextureId, [u32; 2])> {
         self.preview.as_ref().map(|p| (self.id(3), p.size))
+    }
+
+    fn source_size(&self) -> Option<[u32; 2]> {
+        self.proxy.as_ref().map(|p| p.size)
     }
 
     fn request_histogram(&mut self, t: Target) {
@@ -305,6 +393,11 @@ impl Renderer for FakeRenderer {
         self.handle.z().timings
     }
 
+    /// Zaehlt nur; die Zeiten setzt der Test (`set_timings`).
+    fn reset_timings(&mut self) {
+        self.handle.z().timing_resets += 1;
+    }
+
     fn lost(&self) -> Option<String> {
         self.handle.z().lost.clone()
     }
@@ -351,7 +444,8 @@ mod tests {
             h.calls(),
             vec![RenderCall {
                 target: Target::Drag,
-                params
+                params,
+                size: [960, 640],
             }]
         );
         assert_eq!(h.installs(), vec![PreparedKind::Proxy]);
@@ -364,19 +458,16 @@ mod tests {
     fn attrappe_skript() {
         let ctx = egui::Context::default();
         let (mut r, h) = FakeRenderer::new(&ctx);
-        h.script_prepare_error(RenderError("kaputt".into()));
+        h.script_prepare_error(RenderError::new("kaputt"));
         let prep = r.preparer();
-        assert_eq!(
-            prep(proxy(10, 10)).unwrap_err(),
-            RenderError("kaputt".into())
-        );
+        assert_eq!(prep(proxy(10, 10)).unwrap_err(), RenderError::new("kaputt"));
         assert!(prep(proxy(10, 10)).is_ok(), "Fehler gilt einmal");
 
         assert!(r.request_readback(Target::Full, ReadbackRequest::Whole));
         assert!(!r.request_readback(Target::Full, ReadbackRequest::Texel([1, 2])));
         assert_eq!(r.take_readback(), None, "noch kein Ergebnis");
-        h.script_readback(Err(RenderError("x".into())));
-        assert_eq!(r.take_readback(), Some(Err(RenderError("x".into()))));
+        h.script_readback(Err(RenderError::new("x")));
+        assert_eq!(r.take_readback(), Some(Err(RenderError::new("x"))));
         assert_eq!(
             h.readback_requests(),
             vec![(Target::Full, ReadbackRequest::Whole)]
@@ -414,6 +505,43 @@ mod tests {
 
         h.set_lost("weg".into());
         assert_eq!(r.lost(), Some("weg".into()));
+    }
+
+    #[test]
+    fn attrappe_zielgroesse_und_oom() {
+        let ctx = egui::Context::default();
+        let (mut r, h) = FakeRenderer::new(&ctx);
+        let prep = r.preparer();
+        r.install(prep(proxy(1200, 800)).unwrap());
+        let full = r.texture(Target::Full).unwrap().0;
+        let crop = lumen_gpu::Geometry {
+            crop: lumen_core::transform::CropRect {
+                x0: 0.0,
+                y0: 0.0,
+                x1: 0.5,
+                y1: 0.5,
+            },
+            ..Default::default()
+        };
+        let p = DevelopParams::from_adjustments(&Adjustments::new_image()).with_geometry(crop);
+        h.script_target_oom();
+        let e = r.render(Target::Full, &p).unwrap_err();
+        assert!(e.oom);
+        assert_eq!(
+            r.texture(Target::Full),
+            Some((full, [1200, 800])),
+            "Ziele bleiben"
+        );
+        assert!(h.calls().is_empty());
+        r.render(Target::Full, &p).unwrap();
+        assert_eq!(r.texture(Target::Full), Some((full, [600, 400])));
+        assert_eq!(r.texture(Target::Drag).map(|d| d.1), Some([480, 320]));
+        assert_eq!(r.texture(Target::Before).map(|d| d.1), Some([600, 400]));
+        assert_eq!(h.calls()[0].size, [600, 400]);
+        // Gleiche Groesse: keine Neuanlage, das OOM-Skript bleibt stehen.
+        h.script_target_oom();
+        r.render(Target::Drag, &p).unwrap();
+        assert_eq!(h.calls()[1].size, [480, 320]);
     }
 
     #[test]

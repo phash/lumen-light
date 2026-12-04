@@ -23,9 +23,17 @@ pub struct GateLimits {
     pub editable_target_ms: f64,
     pub full_ms: f64,
     pub core_p95_ms: f64,
+    /// `FRAME_EDIT` auf dem vollen Proxy (Manuel 1b, E2 = A): 8 ms + 10 %
+    /// = 8,8 ms.
+    pub edit_p95_ms: f64,
+    /// `heavy` auf dem vollen Proxy (Manuel 2b): 8 ms + 20 % = 9,6 ms.
+    pub heavy_p95_ms: f64,
+    /// `heavy` auf dem Drag-Proxy (Manuel 2b): hart 8 ms.
+    pub heavy_drag_p95_ms: f64,
     /// `--allow-software`: Software-Adapter oder Geraet ohne Zeitstempel
     /// ueberspringt `core_p95` (nur WARP in der Windows-VM). Ohne Freigabe
-    /// ist ein fehlendes `core_p95` ein Fehler (Final-Review N2).
+    /// ist ein fehlendes `core_p95` ein Fehler (Final-Review N2). Gilt fuer
+    /// alle vier Frame-Gates gleich.
     pub allow_software: bool,
 }
 
@@ -33,6 +41,8 @@ impl GateProfile {
     /// Ruling 12: Reference = Spec-Werte, Testbox = etwa 2x (UHD 630);
     /// `core_p95` ist auf jeder unterstuetzten GPU hart 8 ms. F8 (N3):
     /// Reference „bearbeitbar“ 1250 ms mit Warnziel 500 ms, testbox 2000/1000.
+    /// N4 (Manuel 1b/2b, E2 = A): `edit_p95` 8,8, `heavy_p95` 9,6,
+    /// `heavy_drag_p95` 8 auf beiden Profilen.
     pub fn limits(self) -> GateLimits {
         match self {
             GateProfile::Reference => GateLimits {
@@ -41,6 +51,9 @@ impl GateProfile {
                 editable_target_ms: 500.0,
                 full_ms: 1500.0,
                 core_p95_ms: 8.0,
+                edit_p95_ms: 8.8,
+                heavy_p95_ms: 9.6,
+                heavy_drag_p95_ms: 8.0,
                 allow_software: false,
             },
             GateProfile::Testbox => GateLimits {
@@ -49,6 +62,9 @@ impl GateProfile {
                 editable_target_ms: 1000.0,
                 full_ms: 3000.0,
                 core_p95_ms: 8.0,
+                edit_p95_ms: 8.8,
+                heavy_p95_ms: 9.6,
+                heavy_drag_p95_ms: 8.0,
                 allow_software: false,
             },
         }
@@ -96,6 +112,17 @@ pub struct BenchResult {
     /// GPU-Zeit p95 auf dem Drag-Proxy (eigenes Messfenster). Nur Diagnose,
     /// zaehlt nie gegen das Gate (Spec N3).
     pub drag_p95_ms: Option<f64>,
+    /// GPU-Zeit p95 von `FRAME_EDIT` auf dem Proxy (Gate `edit_p95`).
+    pub edit_p95_ms: Option<f64>,
+    /// GPU-Zeit p95 von `heavy` auf dem Proxy (Gate `heavy_p95`).
+    pub heavy_p95_ms: Option<f64>,
+    /// GPU-Zeit p95 von `heavy` auf dem Drag-Proxy (Gate `heavy_drag_p95`).
+    pub heavy_drag_p95_ms: Option<f64>,
+    /// p95 von `FRAME_EDIT` mit Maskenzug auf dem Proxy (Masken-Pass in
+    /// jedem Frame, erster voller Frame nach einem Zug). Nur Diagnose.
+    pub edit_maskpass_p95_ms: Option<f64>,
+    /// Dasselbe fuer `heavy`. Nur Diagnose.
+    pub heavy_maskpass_p95_ms: Option<f64>,
     /// Adapter, auf dem `core_p95` gemessen wurde.
     pub adapter: AdapterSummary,
 }
@@ -117,9 +144,9 @@ pub struct GateReport {
 fn stufe(failures: &mut Vec<String>, name: &str, wert: Option<f64>, grenze: f64) {
     match wert {
         Some(ms) if ms < grenze => {}
-        Some(ms) => failures.push(format!("FEHLER {name} {ms:.1} ms ≥ Grenze {grenze:.0} ms")),
+        Some(ms) => failures.push(format!("FEHLER {name} {ms:.2} ms ≥ Grenze {grenze:.1} ms")),
         None => failures.push(format!(
-            "FEHLER {name} fehlt (keine Messung, Grenze {grenze:.0} ms)"
+            "FEHLER {name} fehlt (keine Messung, Grenze {grenze:.1} ms)"
         )),
     }
 }
@@ -136,28 +163,53 @@ fn core_unmessbar(result: &BenchResult) -> Option<&'static str> {
     }
 }
 
-/// `core_p95` zaehlt nur auf Hardware mit Zeitstempeln (Plugin-Spec: WARP
-/// und lavapipe nur fuer Funktion). SKIP nur mit `allow_software`.
-fn core_skip(result: &BenchResult, limits: &GateLimits) -> Option<String> {
-    core_unmessbar(result)
-        .filter(|_| limits.allow_software)
-        .map(|grund| format!("SKIP core_p95 ({grund})"))
+/// Die vier Frame-Gates in Ausgabe-Reihenfolge: Name, Messwert, Grenze.
+fn frame_gates(result: &BenchResult, limits: &GateLimits) -> [(&'static str, Option<f64>, f64); 4] {
+    [
+        ("core_p95", result.core_p95_ms, limits.core_p95_ms),
+        ("edit_p95", result.edit_p95_ms, limits.edit_p95_ms),
+        ("heavy_p95", result.heavy_p95_ms, limits.heavy_p95_ms),
+        (
+            "heavy_drag_p95",
+            result.heavy_drag_p95_ms,
+            limits.heavy_drag_p95_ms,
+        ),
+    ]
 }
 
-/// `core_p95` pruefen: unmessbar ohne Freigabe, gescheiterte Frame-Messung
-/// oder verfehlte Grenze sind Fehler.
-fn core_pruefen(failures: &mut Vec<String>, result: &BenchResult, limits: &GateLimits) {
-    match core_unmessbar(result) {
-        Some(grund) => failures.push(format!(
-            "FEHLER core_p95 fehlt ({grund}, --allow-software nicht gesetzt)"
-        )),
-        None => core_stufe(failures, result, limits),
+/// Frame-Gates zaehlen nur auf Hardware mit Zeitstempeln (Plugin-Spec: WARP
+/// und lavapipe nur fuer Funktion). SKIP nur mit `allow_software`, dann je
+/// Gate eine Zeile.
+fn frame_skips(result: &BenchResult, limits: &GateLimits) -> Option<Vec<String>> {
+    core_unmessbar(result)
+        .filter(|_| limits.allow_software)
+        .map(|grund| {
+            frame_gates(result, limits)
+                .iter()
+                .map(|(name, _, _)| format!("SKIP {name} ({grund})"))
+                .collect()
+        })
+}
+
+/// Frame-Gates pruefen (gleiche Regeln fuer alle vier): unmessbar ohne
+/// Freigabe, gescheiterte Frame-Messung oder verfehlte Grenze sind Fehler.
+fn frame_pruefen(failures: &mut Vec<String>, result: &BenchResult, limits: &GateLimits) {
+    let unmessbar = core_unmessbar(result);
+    for (name, wert, grenze) in frame_gates(result, limits) {
+        match (unmessbar, &result.frame_error) {
+            (Some(grund), _) => failures.push(format!(
+                "FEHLER {name} fehlt ({grund}, --allow-software nicht gesetzt)"
+            )),
+            (None, Some(e)) => failures.push(format!("FEHLER {name} fehlt (Frame-Messung: {e})")),
+            (None, None) => stufe(failures, name, wert, grenze),
+        }
     }
 }
 
 /// Prueft `result` gegen `limits`: je verfehltem Ziel eine Zeile in
 /// `failures`, „bearbeitbar“ ueber dem Warnziel (`editable_target_ms`) in
-/// `warnings`. `drag_p95_ms` wird nicht geprueft.
+/// `warnings`. `drag_p95_ms` wird nicht geprueft; die Frame-Gates
+/// `core_p95`, `edit_p95`, `heavy_p95`, `heavy_drag_p95` schon.
 pub fn check_gate(result: &BenchResult, limits: &GateLimits) -> GateReport {
     let mut r = GateReport::default();
     stufe(
@@ -182,35 +234,27 @@ pub fn check_gate(result: &BenchResult, limits: &GateLimits) -> GateReport {
             "WARNUNG bearbeitbar {ms:.1} ms > Ziel {ziel:.0} ms"
         ));
     }
-    match core_skip(result, limits) {
-        Some(skip) => r.skips.push(skip),
-        None => core_pruefen(&mut r.failures, result, limits),
+    match frame_skips(result, limits) {
+        Some(skips) => r.skips.extend(skips),
+        None => frame_pruefen(&mut r.failures, result, limits),
     }
     r
 }
 
-/// `core_p95` auf Hardware mit Zeitstempeln: eine gescheiterte
-/// Frame-Messung ist ein Fehler mit ihrem Grund, kein SKIP.
-fn core_stufe(failures: &mut Vec<String>, result: &BenchResult, limits: &GateLimits) {
-    match &result.frame_error {
-        Some(e) => failures.push(format!("FEHLER core_p95 fehlt (Frame-Messung: {e})")),
-        None => stufe(failures, "core_p95", result.core_p95_ms, limits.core_p95_ms),
-    }
-}
-
 /// `true`, wenn das Gate rot ist und nur Decode-Ziele verfehlt sind (dann
 /// lohnt die Wiederholung mit 5 frischen Laeufen, Ruling 12: tb-run laesst
-/// bis zu 4 Plaetze parallel laufen). Ein verfehltes `core_p95` wird nicht
+/// bis zu 4 Plaetze parallel laufen). Ein verfehltes Frame-Gate
+/// (`core_p95`, `edit_p95`, `heavy_p95`, `heavy_drag_p95`) wird nicht
 /// wiederholt.
 pub fn only_decode_failed(report: &GateReport, result: &BenchResult, limits: &GateLimits) -> bool {
     if report.failures.is_empty() {
         return false;
     }
-    let mut core = Vec::new();
-    if core_skip(result, limits).is_none() {
-        core_pruefen(&mut core, result, limits);
+    let mut frame = Vec::new();
+    if frame_skips(result, limits).is_none() {
+        frame_pruefen(&mut frame, result, limits);
     }
-    core.is_empty()
+    frame.is_empty()
 }
 
 #[cfg(test)]
@@ -226,6 +270,11 @@ mod tests {
             timestamps: true,
             frame_error: None,
             drag_p95_ms: None,
+            edit_p95_ms: Some(5.0),
+            heavy_p95_ms: Some(6.0),
+            heavy_drag_p95_ms: Some(4.0),
+            edit_maskpass_p95_ms: None,
+            heavy_maskpass_p95_ms: None,
             adapter: AdapterSummary {
                 name: "AMD Radeon 680M (RADV REMBRANDT)".to_string(),
                 device_type: wgpu::DeviceType::IntegratedGpu,
@@ -297,10 +346,11 @@ mod tests {
             assert!(r.skips.is_empty(), "{:?}", r.skips);
             assert_eq!(
                 r.failures,
-                vec![
-                    "FEHLER core_p95 fehlt (Software-Adapter, --allow-software nicht gesetzt)"
-                        .to_string()
-                ]
+                FRAME_GATES
+                    .map(|g| format!(
+                        "FEHLER {g} fehlt (Software-Adapter, --allow-software nicht gesetzt)"
+                    ))
+                    .to_vec()
             );
             assert!(!only_decode_failed(&r, &cpu, &l));
             let mut ohne = ergebnis(100.0, 400.0, 1200.0, 0.0);
@@ -310,10 +360,11 @@ mod tests {
             assert!(r.skips.is_empty(), "{:?}", r.skips);
             assert_eq!(
                 r.failures,
-                vec![
-                    "FEHLER core_p95 fehlt (keine Zeitstempel, --allow-software nicht gesetzt)"
-                        .to_string()
-                ]
+                FRAME_GATES
+                    .map(|g| format!(
+                        "FEHLER {g} fehlt (keine Zeitstempel, --allow-software nicht gesetzt)"
+                    ))
+                    .to_vec()
             );
         }
     }
@@ -328,28 +379,19 @@ mod tests {
         };
         let r = check_gate(&e, &frei);
         assert!(r.failures.is_empty(), "{:?}", r.failures);
-        assert_eq!(
-            r.skips,
-            vec!["SKIP core_p95 (Software-Adapter)".to_string()]
-        );
+        assert_eq!(r.skips, skips("Software-Adapter"));
         // Software am Namen erkannt (Ruling 22), Typ meldet eine GPU.
         let mut name = ergebnis(100.0, 400.0, 1200.0, 40.0);
         name.adapter.software = true;
         let r = check_gate(&name, &frei);
-        assert_eq!(
-            r.skips,
-            vec!["SKIP core_p95 (Software-Adapter)".to_string()]
-        );
+        assert_eq!(r.skips, skips("Software-Adapter"));
         // Hardware ohne Zeitstempel: ebenfalls SKIP, mit eigenem Grund.
         let mut ohne = ergebnis(100.0, 400.0, 1200.0, 0.0);
         ohne.core_p95_ms = None;
         ohne.timestamps = false;
         let r = check_gate(&ohne, &frei);
         assert!(r.failures.is_empty(), "{:?}", r.failures);
-        assert_eq!(
-            r.skips,
-            vec!["SKIP core_p95 (keine Zeitstempel)".to_string()]
-        );
+        assert_eq!(r.skips, skips("keine Zeitstempel"));
     }
 
     #[test]
@@ -384,10 +426,11 @@ mod tests {
         e.frame_error = Some("pending_stages nicht leer".to_string());
         let r = check_gate(&e, &l);
         assert!(r.skips.is_empty(), "{:?}", r.skips);
-        assert_eq!(r.failures.len(), 1, "{:?}", r.failures);
         assert_eq!(
-            r.failures[0],
-            "FEHLER core_p95 fehlt (Frame-Messung: pending_stages nicht leer)"
+            r.failures,
+            FRAME_GATES
+                .map(|g| format!("FEHLER {g} fehlt (Frame-Messung: pending_stages nicht leer)"))
+                .to_vec()
         );
         assert!(!only_decode_failed(&r, &e, &l));
         // Software-Adapter mit Freigabe bleibt SKIP, auch wenn die
@@ -399,10 +442,123 @@ mod tests {
         };
         let r = check_gate(&e, &l);
         assert!(r.failures.is_empty(), "{:?}", r.failures);
-        assert_eq!(
-            r.skips,
-            vec!["SKIP core_p95 (Software-Adapter)".to_string()]
-        );
+        assert_eq!(r.skips, skips("Software-Adapter"));
+    }
+
+    /// Gates der Frame-Messung in Ausgabe-Reihenfolge.
+    const FRAME_GATES: [&str; 4] = ["core_p95", "edit_p95", "heavy_p95", "heavy_drag_p95"];
+
+    fn skips(grund: &str) -> Vec<String> {
+        FRAME_GATES.map(|g| format!("SKIP {g} ({grund})")).to_vec()
+    }
+
+    #[test]
+    fn heavy_mit_toleranz() {
+        let l = GateProfile::Testbox.limits();
+        let mut e = ergebnis(100.0, 400.0, 1200.0, 5.0);
+        e.heavy_p95_ms = Some(9.5);
+        assert!(check_gate(&e, &l).failures.is_empty());
+        e.heavy_p95_ms = Some(9.6);
+        let r = check_gate(&e, &l);
+        assert_eq!(r.failures.len(), 1, "{:?}", r.failures);
+        assert!(r.failures[0].contains("heavy_p95"), "{}", r.failures[0]);
+        assert!(r.failures[0].contains("9.6"), "{}", r.failures[0]);
+        assert!(!only_decode_failed(&r, &e, &l));
+    }
+
+    #[test]
+    fn edit_gate_hart() {
+        for profil in [GateProfile::Testbox, GateProfile::Reference] {
+            let l = profil.limits();
+            let mut e = ergebnis(100.0, 400.0, 1200.0, 5.0);
+            // Manuel E2 = A: 8 ms + 10 % = 8,8 ms auf beiden Profilen.
+            e.edit_p95_ms = Some(8.79);
+            assert!(check_gate(&e, &l).failures.is_empty());
+            e.edit_p95_ms = Some(8.8);
+            let r = check_gate(&e, &l);
+            assert_eq!(r.failures.len(), 1, "{:?}", r.failures);
+            assert!(r.failures[0].contains("edit_p95"), "{}", r.failures[0]);
+            assert!(r.failures[0].contains("8.8 ms"), "{}", r.failures[0]);
+            assert!(!only_decode_failed(&r, &e, &l));
+        }
+    }
+
+    #[test]
+    fn heavy_drag_gate_hart() {
+        for profil in [GateProfile::Testbox, GateProfile::Reference] {
+            let l = profil.limits();
+            let mut e = ergebnis(100.0, 400.0, 1200.0, 5.0);
+            e.heavy_drag_p95_ms = Some(7.99);
+            assert!(check_gate(&e, &l).failures.is_empty());
+            e.heavy_drag_p95_ms = Some(8.0);
+            let r = check_gate(&e, &l);
+            assert_eq!(r.failures.len(), 1, "{:?}", r.failures);
+            assert!(
+                r.failures[0].contains("heavy_drag_p95"),
+                "{}",
+                r.failures[0]
+            );
+            assert!(r.failures[0].contains("8.0 ms"), "{}", r.failures[0]);
+        }
+    }
+
+    #[test]
+    fn neue_gates_fehlen_ist_fehler() {
+        // Hardware mit Zeitstempeln, aber keine Messung der neuen Sets
+        // (vor Task 2): je Gate eine FEHLER-Zeile, keine Wiederholung.
+        let l = GateProfile::Testbox.limits();
+        let mut e = ergebnis(100.0, 400.0, 1200.0, 5.0);
+        e.edit_p95_ms = None;
+        e.heavy_p95_ms = None;
+        e.heavy_drag_p95_ms = None;
+        let r = check_gate(&e, &l);
+        assert!(r.skips.is_empty(), "{:?}", r.skips);
+        assert_eq!(r.failures.len(), 3, "{:?}", r.failures);
+        for (zeile, gate) in r.failures.iter().zip(&FRAME_GATES[1..]) {
+            assert!(
+                zeile.starts_with(&format!("FEHLER {gate} fehlt")),
+                "{zeile}"
+            );
+        }
+        assert!(!only_decode_failed(&r, &e, &l));
+    }
+
+    #[test]
+    fn neue_gates_software_skip() {
+        let mut e = ergebnis(100.0, 400.0, 1200.0, 40.0);
+        e.adapter.device_type = wgpu::DeviceType::Cpu;
+        e.edit_p95_ms = Some(40.0);
+        e.heavy_p95_ms = None;
+        e.heavy_drag_p95_ms = Some(40.0);
+        let frei = GateLimits {
+            allow_software: true,
+            ..GateProfile::Testbox.limits()
+        };
+        let r = check_gate(&e, &frei);
+        assert!(r.failures.is_empty(), "{:?}", r.failures);
+        let neu: Vec<_> = r
+            .skips
+            .iter()
+            .filter(|z| !z.contains("core_p95"))
+            .cloned()
+            .collect();
+        assert_eq!(neu, skips("Software-Adapter")[1..].to_vec());
+    }
+
+    #[test]
+    fn grenze_mit_nachkomma() {
+        let mut f = Vec::new();
+        stufe(&mut f, "heavy_p95", Some(9.7), 9.6);
+        stufe(&mut f, "heavy_p95", None, 9.6);
+        assert_eq!(f.len(), 2, "{f:?}");
+        assert!(f.iter().all(|z| z.contains("9.6 ms")), "{f:?}");
+        assert!(!f.iter().any(|z| z.contains("10 ms")), "{f:?}");
+        // edit_p95 seit E2 = A: 8,8 ms, nicht „9 ms“.
+        let l = GateProfile::Testbox.limits();
+        let mut e = Vec::new();
+        stufe(&mut e, "edit_p95", Some(9.0), l.edit_p95_ms);
+        assert_eq!(e.len(), 1, "{e:?}");
+        assert!(e[0].contains("8.8 ms"), "{e:?}");
     }
 
     #[test]
@@ -455,6 +611,9 @@ mod tests {
                 editable_target_ms: 500.0,
                 full_ms: 1500.0,
                 core_p95_ms: 8.0,
+                edit_p95_ms: 8.8,
+                heavy_p95_ms: 9.6,
+                heavy_drag_p95_ms: 8.0,
                 allow_software: false,
             }
         );
@@ -466,6 +625,9 @@ mod tests {
                 editable_target_ms: 1000.0,
                 full_ms: 3000.0,
                 core_p95_ms: 8.0,
+                edit_p95_ms: 8.8,
+                heavy_p95_ms: 9.6,
+                heavy_drag_p95_ms: 8.0,
                 allow_software: false,
             }
         );

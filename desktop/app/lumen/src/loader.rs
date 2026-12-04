@@ -17,8 +17,8 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
 
 use lumen_raw::{
-    DecoderRegistry, OpenOptions, RawError, RawMeta, Rgb16Image, StageEvent, StagePoll, StagedOpen,
-    box_downscale, drag_proxy_long_edge, open_staged,
+    DecoderRegistry, OpenOptions, RawError, RawMeta, Rgb16Image, SourceFormat, StageEvent,
+    StagePoll, StagedOpen, box_downscale, drag_proxy_long_edge, open_staged,
 };
 
 use crate::io_worker::Waker;
@@ -36,6 +36,9 @@ pub enum LoaderEvent<P> {
         generation: u64,
         meta: RawMeta,
         size: [u32; 2],
+        /// Quellformat aus `StageEvent::Editable` (N4: Profil-Automatik nur
+        /// bei `Some(SourceFormat::Raw(_))`).
+        format: Option<SourceFormat>,
     },
     /// Vollbild behalten (Neuaufbau moeglich).
     Full {
@@ -345,12 +348,18 @@ impl<P: PreparedValue + Send + 'static> Loader<P> {
                     out,
                 );
             }
-            StageEvent::Editable { proxy, meta, .. } => {
+            StageEvent::Editable {
+                proxy,
+                meta,
+                format,
+                ..
+            } => {
                 let size = [proxy.width, proxy.height];
                 out.push(LoaderEvent::Editable {
                     generation,
                     meta,
                     size,
+                    format,
                 });
                 let drag_edge = drag_proxy_long_edge(proxy.width.max(proxy.height));
                 self.prepare(
@@ -480,7 +489,7 @@ mod tests {
         let halter = Spaet(Arc::clone(&weg));
         let preparer: Preparer<FakePrepared> = Arc::new(move |_job| {
             let _ = &halter;
-            Err(RenderError("nie".to_owned()))
+            Err(RenderError::new("nie"))
         });
         let loader = Loader::new(
             preparer,

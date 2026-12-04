@@ -1,6 +1,8 @@
 //! Oeffnen in drei Stufen (`open_staged`): Reihenfolge, Abbruch, Zeiten,
 //! Proxy aus dem vollen Decode (Entscheidung F3), Proxy-Groesse.
 
+#[path = "common/jpeg_patch.rs"]
+mod jpeg_patch;
 #[path = "common/tiff_builder.rs"]
 mod tiff_builder;
 #[path = "common/wecker.rs"]
@@ -16,9 +18,9 @@ use std::time::{Duration, Instant};
 use image::{ImageFormat, Rgb, RgbImage};
 use lumen_raw::{
     Claim, DRAG_PROXY_MIN_EDGE, DecodeMode, Decoder, DecoderRegistry, ImageSink, OpenOptions,
-    PROXY_MAX_LONG_EDGE, PixelFormat, RawCompression, RawError, RawMeta, RawSource, Rgb16Image,
-    StageEvent, StagedOpen, TaskCx, box_downscale, decode, drag_proxy_long_edge, open_staged,
-    proxy_long_edge, testutil,
+    PROXY_MAX_LONG_EDGE, PixelFormat, RawCompression, RawError, RawFormat, RawMeta, RawSource,
+    Rgb16Image, SourceFormat, StageEvent, StagedOpen, TaskCx, box_downscale, decode,
+    drag_proxy_long_edge, open_staged, proxy_long_edge, testutil,
 };
 use tiff_builder::{Ifd, Wert, tiff};
 use wecker::{Wecker, bis_ende, bis_ende_mit};
@@ -880,4 +882,67 @@ fn weckruf_zaehlt_atomar() {
     std::thread::spawn(move || f()).join().expect("Thread");
     assert_eq!(n.load(Ordering::Relaxed), 1);
     assert!(format!("{opts:?}").contains("notify"), "{opts:?}");
+}
+
+/// Format des `Editable`-Ereignisses (`detect_format` + `refine_format`).
+fn editable_format(open: &StagedOpen) -> Option<SourceFormat> {
+    let ev = alle(open);
+    let formate: Vec<Option<SourceFormat>> = ev
+        .iter()
+        .filter_map(|e| match e {
+            StageEvent::Editable { format, .. } => Some(*format),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(formate.len(), 1, "{:?}", arten(&ev));
+    formate[0]
+}
+
+/// N4 Task 11: das Quellformat reist im `Editable` mit (Profil-Automatik
+/// nur bei RAW, Spec-Entscheidung 23).
+#[test]
+fn editable_traegt_format() {
+    // JPEG mit EXIF (Kamera und Objektiv gesetzt): trotzdem kein RAW.
+    let exif = tiff(
+        true,
+        &Ifd::neu(vec![
+            (0x010F, Wert::Ascii("NIKON CORPORATION".to_owned())),
+            (0x0110, Wert::Ascii("NIKON D7100".to_owned())),
+        ]),
+    );
+    let bild = RgbImage::from_pixel(16, 8, Rgb([90, 120, 150]));
+    let jpeg = jpeg_patch::mit_exif(&jpeg_patch::rgb_jpeg(bild), &exif);
+    let path = temp_pfad("format-exif.jpg");
+    std::fs::write(&path, &jpeg).expect("Temp-Datei");
+    let format = editable_format(&open_staged(
+        path.clone(),
+        OpenOptions::default(),
+        registry(),
+    ));
+    std::fs::remove_file(&path).ok();
+    assert_eq!(format, Some(SourceFormat::Jpeg));
+
+    // Fremder Decoder auf einem Kopf, den kein Format kennt: kein Format.
+    let mut reg = DecoderRegistry::with_builtin();
+    reg.register(
+        Arc::new(FremdRaw {
+            aufrufe: Arc::new(Mutex::new(Vec::new())),
+        }),
+        10,
+    );
+    let path = temp_pfad("format-fremd.xyz");
+    std::fs::write(&path, [0u8; 256]).expect("Temp-Datei");
+    let format = editable_format(&open_staged(
+        path.clone(),
+        OpenOptions::default(),
+        Arc::new(reg),
+    ));
+    std::fs::remove_file(&path).ok();
+    assert_eq!(format, None);
+
+    let Some(path) = fixture_oder_skip("Nikon_D7100.NEF") else {
+        return;
+    };
+    let format = editable_format(&open_staged(path, OpenOptions::default(), registry()));
+    assert_eq!(format, Some(SourceFormat::Raw(RawFormat::Nef)));
 }

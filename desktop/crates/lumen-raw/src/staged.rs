@@ -26,7 +26,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     DecodeMode, DecoderRegistry, PROXY_MAX_LONG_EDGE, RawError, RawMeta, RawSource, Rgb16Image,
-    TaskCx, box_downscale, decode_preview_rgba8,
+    SourceFormat, TaskCx, box_downscale, decode_preview_rgba8,
 };
 
 /// Kanal-Kapazitaet: Vorschau, Groesse, Fingerabdruck, Editable, Full und
@@ -99,6 +99,10 @@ pub enum StageEvent {
     Editable {
         proxy: Rgb16Image,
         meta: RawMeta,
+        /// Quellformat nach Magic-Bytes und Inhalt (`detect_format` +
+        /// `refine_format`); `None`, wenn nur ein fremder Decoder die Datei
+        /// erkannt hat (N4: Profil-Automatik nur bei `Some(Raw(_))`).
+        format: Option<SourceFormat>,
         elapsed_ms: f64,
     },
     /// Voller Decode.
@@ -559,6 +563,7 @@ impl Job {
         let ereignis = StageEvent::Editable {
             proxy: box_downscale(&image, opts.proxy_long_edge),
             meta: meta.clone(),
+            format: DecoderRegistry::source_format(src),
             elapsed_ms: self.ms(),
         };
         if !self.senden(ereignis) || !opts.full {

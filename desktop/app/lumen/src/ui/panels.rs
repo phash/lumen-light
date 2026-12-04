@@ -3,10 +3,11 @@
 //! Plugin-Panels laufen durch denselben Code; Werte, Aenderungen und Befehle
 //! gehen ueber den `PanelHost`.
 //!
-//! N3 kennt die Widgets der eingebauten Sektionen: `Section`, `Slider`,
-//! `Button`, `Label`, `Choice{Segmented}`, `Separator` und `Curve` (der
-//! Kurveneditor aus `curve.rs`). Alle anderen sind nur hinter einem `debug_assert` gesperrt und
-//! werden als nichts gezeichnet.
+//! Gezeichnet werden die Widgets der eingebauten Sektionen: `Section`,
+//! `Slider`, `Button`, `Label`, `Choice{Segmented}`, `Choice{Combo}` (N4,
+//! egui `ComboBox`), `Separator` und `Curve` (der Kurveneditor aus
+//! `curve.rs`). Alle anderen sind nur hinter einem `debug_assert` gesperrt
+//! und werden als nichts gezeichnet.
 
 use std::borrow::Cow;
 
@@ -18,6 +19,7 @@ use lumen_plugin_api::LocalizedStr;
 use lumen_plugin_api::ui::{ChoiceStyle, Node, PanelDesc, Widget};
 
 use super::curve::{CurveEditor, PLUGIN_MAX_POINTS};
+use super::ids::ParamIds;
 use super::slider::{LumenSlider, SliderArgs};
 use super::{a11y, ids};
 use crate::theme;
@@ -52,6 +54,9 @@ pub struct ParamView {
     pub enabled: bool,
     /// Formatierter Wert (Anzeige und AccessKit-Wertetext).
     pub value_text: String,
+    /// AccessKit-Wertetext, wenn er von der Anzeige abweicht (Objektiv:
+    /// `lensValueText`).
+    pub a11y_value: Option<String>,
     /// Optionen eines `Choice`-Params.
     pub choices: Option<Vec<Choice>>,
     /// Beschriftung (Reglername, AccessKit-Label).
@@ -68,6 +73,7 @@ impl ParamView {
             default: 0.0,
             enabled: false,
             value_text: String::new(),
+            a11y_value: None,
             choices: None,
             label: Cow::Borrowed(""),
             tooltip: None,
@@ -139,6 +145,24 @@ pub trait PanelHost {
     fn set(&mut self, param: &str, v: f64, gesture: Gesture);
     fn run(&mut self, command: &str);
     fn curve(&mut self) -> Option<CurveHost<'_>>;
+
+    /// Test-IDs eines Reglers. Standard: aus der Param-ID; ein Wirt, dessen
+    /// IDs vom Zustand abhaengen (lokale Regler nach Maskenart),
+    /// ueberschreibt das.
+    fn param_ids(&self, param: &str) -> ParamIds {
+        ids::param_ids(param)
+    }
+
+    /// Befehlsknopf bedienbar (Standard: ja). Der Wirt sperrt z. B. „Auto“
+    /// (Begradigen), solange dessen Readback laeuft.
+    fn command_enabled(&self, _command: &str) -> bool {
+        true
+    }
+
+    /// Test-ID eines Befehlsknopfs (Standard: aus der Befehls-ID).
+    fn command_test_id(&self, command: &str) -> Option<&'static str> {
+        ids::command_test_id(command)
+    }
 }
 
 /// Ergebnis eines Panels in diesem Frame.
@@ -267,7 +291,7 @@ fn node(
     match &n.widget {
         Widget::Slider { param, swatch, .. } => {
             let view = host.value(param);
-            let pids = ids::param_ids(param);
+            let pids = host.param_ids(param);
             let r = LumenSlider::show(
                 ui,
                 &SliderArgs {
@@ -285,11 +309,20 @@ fn node(
             out.focus_lost |= r.lost_focus;
         }
         Widget::Button { label, command } => {
-            let knopf = ui.add_sized(
-                vec2(ui.available_width(), 24.0),
-                egui::Button::new(RichText::new(localized(label)).size(11.0)),
-            );
-            if let Some(t) = ids::command_test_id(command) {
+            let bedienbar = host.command_enabled(command);
+            let knopf = ui
+                .add_enabled_ui(bedienbar, |ui| {
+                    ui.add_sized(
+                        vec2(ui.available_width(), 24.0),
+                        egui::Button::new(RichText::new(localized(label)).size(11.0)),
+                    )
+                })
+                .inner;
+            if let Some(name) = ids::command_a11y_label(command) {
+                let an = ui.is_enabled() && bedienbar;
+                knopf.widget_info(|| egui::WidgetInfo::labeled(Role::Button, an, name));
+            }
+            if let Some(t) = host.command_test_id(command) {
                 a11y::set_test_id(ui.ctx(), knopf.id, t);
             }
             if knopf.clicked() {
@@ -313,6 +346,10 @@ fn node(
             param,
             style: ChoiceStyle::Segmented,
         } => segmented(ui, param, host, out),
+        Widget::Choice {
+            param,
+            style: ChoiceStyle::Combo,
+        } => combo(ui, param, host, out),
         Widget::Separator => {
             ui.separator();
         }
@@ -352,13 +389,7 @@ fn node(
                 out.merge(editor.show(ui, curve, &mut ch));
             }
         }
-        Widget::Choice {
-            style: ChoiceStyle::Combo,
-            ..
-        }
-        | Widget::Stepper { .. }
-        | Widget::Checkbox { .. }
-        | Widget::Color { .. } => {
+        Widget::Stepper { .. } | Widget::Checkbox { .. } | Widget::Color { .. } => {
             // Eingebaute Panels nutzen sie nie; Plugin-Panels (N11) zeichnen
             // sie bis dahin als nichts.
             debug_assert!(
@@ -404,6 +435,57 @@ fn segmented(ui: &mut Ui, param: &str, host: &mut dyn PanelHost, out: &mut Panel
         }
     });
     if let Some(v) = gewaehlt {
+        host.set(param, v, Gesture::Press);
+        out.changed = true;
+    }
+}
+
+/// Auswahlfeld (Seitenverhaeltnis): Beschriftung darueber, egui `ComboBox`
+/// mit den Optionen; AccessKit `ComboBox` mit Beschriftung und gewaehltem
+/// Text als Wert.
+fn combo(ui: &mut Ui, param: &str, host: &mut dyn PanelHost, out: &mut PanelOutput) {
+    let view = host.value(param);
+    let Some(choices) = view.choices.as_ref().filter(|c| !c.is_empty()) else {
+        return;
+    };
+    ui.label(
+        RichText::new(view.label.to_uppercase())
+            .size(11.0)
+            .color(theme::STONE_400),
+    );
+    let gewaehlt_text = choices
+        .iter()
+        .find(|c| c.value == view.value)
+        .map_or("", |c| c.label);
+    let mut gewaehlt = None;
+    let r = ui
+        .add_enabled_ui(view.enabled, |ui| {
+            egui::ComboBox::from_id_salt(("lumen-combo", param))
+                .width(ui.available_width())
+                .selected_text(RichText::new(gewaehlt_text).size(12.0))
+                .show_ui(ui, |ui| {
+                    for c in choices {
+                        let an = c.value == view.value;
+                        let o = ui.selectable_label(an, c.label);
+                        a11y::set_test_id(ui.ctx(), o.id, &c.test_id);
+                        if o.clicked() {
+                            gewaehlt = Some(c.value);
+                        }
+                    }
+                })
+                .response
+        })
+        .inner;
+    let name = view.label.to_string();
+    let wert = gewaehlt_text.to_owned();
+    ui.ctx().accesskit_node_builder(r.id, |n| {
+        n.set_label(name);
+        n.set_value(wert);
+    });
+    if let Some(t) = host.param_ids(param).slider {
+        a11y::set_test_id(ui.ctx(), r.id, &t);
+    }
+    if let Some(v) = gewaehlt.filter(|v| *v != view.value) {
         host.set(param, v, Gesture::Press);
         out.changed = true;
     }

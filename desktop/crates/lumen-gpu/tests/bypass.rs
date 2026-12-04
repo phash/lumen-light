@@ -24,6 +24,7 @@ fn set_adjustments(id: &str) -> Adjustments {
 fn bypass_ist_quelle() {
     let gpu = gpu_fuer_test();
     let dev = Developer::new(gpu, wgpu::TextureFormat::Rgba8Unorm);
+    dev.wait_variants();
     let img = read_source(&golden_root().join("Nikon_D7100"));
     let src = SourceTexture::upload(gpu, &img).expect("Upload");
     let p = DevelopParams::from_adjustments(&set_adjustments("combo-pv2")).with_bypass(true);
@@ -51,6 +52,7 @@ fn bypass_ist_quelle() {
 fn bypass_ignoriert_kurve_und_hsl() {
     let gpu = gpu_fuer_test();
     let dev = Developer::new(gpu, wgpu::TextureFormat::Rgba8Unorm);
+    dev.wait_variants();
     let img = read_source(&golden_root().join("Nikon_D7100"));
     let src = SourceTexture::upload(gpu, &img).expect("Upload");
     let rendere = |id: &str| {
@@ -83,7 +85,7 @@ fn layout_160() {
     assert_eq!(size_of::<Uniforms>(), 160);
     assert_eq!(offset_of!(Uniforms, tone_curve_active), 44);
     assert_eq!(offset_of!(Uniforms, bypass), 56);
-    assert_eq!(offset_of!(Uniforms, _pad1b), 60);
+    assert_eq!(offset_of!(Uniforms, mask_effect_on), 60);
     assert_eq!(offset_of!(Uniforms, hsl_hue), 64);
 }
 

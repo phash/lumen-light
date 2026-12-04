@@ -6,7 +6,15 @@
 //! genau einmal im Prelude steht, mit dem f32-Wert aus lumen-core, und dass
 //! der WGSL-Koerper keine davon selbst deklariert.
 
-use lumen_gpu::shader::{WgslConst, codegen_table, develop_wgsl, f32_literal, wgsl_prelude};
+#[path = "common/golden.rs"]
+mod golden;
+
+use lumen_core::adjustments::Adjustments;
+use lumen_gpu::shader::{
+    WgslConst, codegen_table, develop_wgsl, f32_literal, mask_effect_wgsl, wgsl_prelude,
+};
+use lumen_gpu::{DevelopParams, Developer, SourceTexture};
+use lumen_raw::Rgb16Image;
 
 /// Der WGSL-Koerper, so wie er im Repo steht (ohne Prelude).
 const BODY: &str = include_str!("../src/shaders/develop.wgsl");
@@ -66,7 +74,7 @@ fn prelude_literal<'a>(prelude: &'a str, name: &str, typ: &str) -> &'a str {
 fn prelude_hat_alle_konstanten() {
     let prelude = wgsl_prelude();
     let table = codegen_table();
-    assert_eq!(table.len(), 29, "Eintraege in der Codegen-Tabelle");
+    assert_eq!(table.len(), 33, "Eintraege in der Codegen-Tabelle");
     for c in &table {
         match *c {
             WgslConst::F32(name, x) => {
@@ -97,7 +105,94 @@ fn prelude_hat_alle_konstanten() {
     let mut names: Vec<&str> = table.iter().map(name_of).collect();
     names.sort_unstable();
     names.dedup();
-    assert_eq!(names.len(), 29, "doppelte Namen in der Codegen-Tabelle");
+    assert_eq!(names.len(), 33, "doppelte Namen in der Codegen-Tabelle");
+}
+
+#[test]
+fn prelude_masken_plaetze() {
+    // N4: feste Basen je Maskenart im Uniform-Puffer `Masks`.
+    let prelude = wgsl_prelude();
+    for zeile in [
+        "const MASK_SLOTS: u32 = 8u;",
+        "const LINEAR_BASE: u32 = 0u;",
+        "const RADIAL_BASE: u32 = 4u;",
+    ] {
+        assert_eq!(
+            prelude.lines().filter(|l| l.trim() == zeile).count(),
+            1,
+            "{zeile:?} fehlt im Prelude"
+        );
+    }
+}
+
+#[test]
+fn raster_basis_im_prelude() {
+    // N4 Raster-Naht: Rastermasken bekaemen die Plaetze ab RASTER_BASE
+    // (= RADIAL_BASE + MAX_RADIAL_MASKS); in N4 ungenutzt, `counts.z` = 0.
+    let prelude = wgsl_prelude();
+    let zeile = "const RASTER_BASE: u32 = 8u;";
+    assert_eq!(
+        prelude.lines().filter(|l| l.trim() == zeile).count(),
+        1,
+        "{zeile:?} fehlt im Prelude"
+    );
+    assert_eq!(lumen_gpu::RASTER_BASE, lumen_gpu::RADIAL_BASE + 4);
+}
+
+/// Bindung 7 (`mask_raster`) im WGSL: `texture_2d_array<f32>`, Gruppe 0.
+fn bindung_7_im_wgsl() -> bool {
+    let src = develop_wgsl();
+    let module = naga::front::wgsl::parse_str(&src).expect("WGSL lesbar");
+    module.global_variables.iter().any(|(_, g)| {
+        let Some(b) = &g.binding else {
+            return false;
+        };
+        b.group == 0
+            && b.binding == 7
+            && g.name.as_deref() == Some("mask_raster")
+            && matches!(
+                module.types[g.ty].inner,
+                naga::TypeInner::Image {
+                    dim: naga::ImageDimension::D2,
+                    arrayed: true,
+                    class: naga::ImageClass::Sampled {
+                        kind: naga::ScalarKind::Float,
+                        multi: false
+                    }
+                }
+            )
+    })
+}
+
+#[test]
+fn bindung_7_im_layout() {
+    assert!(bindung_7_im_wgsl(), "mask_raster (Bindung 7) fehlt im WGSL");
+    let gpu = golden::gpu_fuer_test();
+    let dev = Developer::new(gpu, wgpu::TextureFormat::Rgba8Unorm);
+    assert_eq!(
+        dev.__layout_bindings(),
+        [0, 1, 2, 3, 4, 5, 6, 7, 8],
+        "Eintraege des Bind-Group-Layouts"
+    );
+    // Ein Render mit dem gebundenen Platzhalter (1x1x1 R8Unorm, D2Array)
+    // laeuft ohne Validierungsfehler, auch auf WARP.
+    let img = Rgb16Image {
+        width: 4,
+        height: 3,
+        data: vec![30000; 4 * 3 * 3],
+    };
+    let src = SourceTexture::upload(gpu, &img).expect("Upload");
+    let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let out = dev
+        .render_to_rgba8(
+            gpu,
+            &src,
+            &DevelopParams::from_adjustments(&Adjustments::new_image()),
+        )
+        .expect("Rendern");
+    let fehler = pollster::block_on(scope.pop());
+    assert!(fehler.is_none(), "wgpu-Validierungsfehler: {fehler:?}");
+    assert_eq!(out.len(), 4 * 3 * 4);
 }
 
 #[test]
@@ -139,7 +234,8 @@ fn koerper_ohne_eigene_konstanten() {
             nr + 1
         );
     }
-    // Einzige eigene Pipeline-Konstante: der Test-Schalter fuer Stufe 7/7b.
+    // Eigene Pipeline-Konstanten: der Test-Schalter fuer Stufe 7/7b und die
+    // drei Varianten-Schalter (N4, `Variant::overrides`).
     let overrides: Vec<&str> = code
         .lines()
         .map(str::trim)
@@ -147,7 +243,12 @@ fn koerper_ohne_eigene_konstanten() {
         .collect();
     assert_eq!(
         overrides,
-        ["override HSL_STAGE: bool = true;"],
+        [
+            "override HSL_STAGE: bool = true;",
+            "override MASK_STAGE: bool = true;",
+            "override TCA_STAGE: bool = true;",
+            "override LENS_STAGE: bool = true;",
+        ],
         "override-Deklarationen im Koerper"
     );
     let temp = zeile("let temp_k =");
@@ -244,4 +345,121 @@ fn pv1_block_eingefroren() {
     text.push_str(pv1);
     text.push('\n');
     insta::assert_snapshot!("pv1_block", text);
+}
+
+/// naga-Pruefung eines vollstaendigen Moduls.
+fn validiere(src: &str) -> naga::Module {
+    let module = naga::front::wgsl::parse_str(src)
+        .unwrap_or_else(|e| panic!("WGSL nicht lesbar:\n{}", e.emit_to_string(src)));
+    naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::default(),
+    )
+    .validate(&module)
+    .unwrap_or_else(|e| panic!("WGSL ungueltig:\n{}", e.emit_to_string(src)));
+    module
+}
+
+#[test]
+fn mask_effect_modul_gueltig() {
+    let src = mask_effect_wgsl();
+    let module = validiere(&src);
+    let eintraege: Vec<_> = module
+        .entry_points
+        .iter()
+        .map(|e| (e.name.as_str(), e.stage))
+        .collect();
+    assert_eq!(
+        eintraege,
+        [
+            ("vs_main", naga::ShaderStage::Vertex),
+            ("fs_mask", naga::ShaderStage::Fragment)
+        ]
+    );
+    // Gleiches Prelude wie Develop (Masken-Plaetze aus lumen-core).
+    assert!(src.starts_with(&wgsl_prelude()));
+}
+
+#[test]
+fn develop_ohne_masken_schleifen() {
+    let code = ohne_kommentare(&develop_wgsl());
+    assert!(
+        code.contains("textureLoad(mask_effect"),
+        "Develop liest die Masken-Wirkung nicht"
+    );
+    assert!(
+        !code.contains("masks.slots"),
+        "Develop rechnet die Masken noch selbst"
+    );
+    let maske = ohne_kommentare(&mask_effect_wgsl());
+    assert!(maske.contains("masks.slots"), "Masken-Pass ohne Masken");
+    assert!(
+        !maske.contains("mask_effect"),
+        "Masken-Pass liest seine eigene Ausgabe"
+    );
+}
+
+#[test]
+fn develop_liest_masken_puffer_nicht() {
+    // E3 (a): ob die Wirkungs-Textur gebunden ist, sagt der Schalter
+    // `u.mask_effect_on` (frueher `_pad1b`); Develop liest Bindung 6 nicht.
+    let code = ohne_kommentare(BODY);
+    assert!(
+        !code.contains("masks."),
+        "Develop liest noch den Masken-Puffer"
+    );
+    assert!(
+        code.contains("u.mask_effect_on"),
+        "Develop prueft den Schalter nicht"
+    );
+}
+
+/// Zeilen `@group(0) @binding(n) ...` eines Moduls.
+fn bindungs_zeile(src: &str, n: u32) -> Option<String> {
+    let prefix = format!("@group(0) @binding({n})");
+    let hits: Vec<&str> = src
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with(&prefix))
+        .collect();
+    assert!(hits.len() <= 1, "Bindung {n} mehrfach: {hits:?}");
+    hits.first().map(|l| (*l).to_owned())
+}
+
+/// Text von `@vertex` bis zur schliessenden Klammer am Zeilenanfang.
+fn vertex_block(src: &str) -> &str {
+    let start = src.find("@vertex").expect("@vertex fehlt");
+    let end = src[start..]
+        .find("\n}")
+        .map(|i| start + i + 2)
+        .expect("Ende von vs_main fehlt");
+    &src[start..end]
+}
+
+#[test]
+fn deklarationen_geteilt() {
+    let dev = develop_wgsl();
+    let maske = mask_effect_wgsl();
+    for n in [2, 5, 6, 7] {
+        let a = bindungs_zeile(&dev, n).unwrap_or_else(|| panic!("Develop ohne Bindung {n}"));
+        let b = bindungs_zeile(&maske, n).unwrap_or_else(|| panic!("Masken-Pass ohne Bindung {n}"));
+        assert_eq!(a, b, "Bindung {n}");
+    }
+    for n in [0, 1, 3, 4, 8] {
+        assert!(
+            bindungs_zeile(&maske, n).is_none(),
+            "Masken-Pass deklariert Bindung {n}"
+        );
+    }
+    assert!(bindungs_zeile(&dev, 8).is_some(), "Develop ohne Bindung 8");
+    assert_eq!(vertex_block(&dev), vertex_block(&maske), "vs_main");
+    for name in [
+        "struct Geo {",
+        "struct MaskSlot {",
+        "struct Masks {",
+        "struct VsOut {",
+    ] {
+        assert_eq!(dev.matches(name).count(), 1, "{name} in Develop");
+        assert_eq!(maske.matches(name).count(), 1, "{name} im Masken-Pass");
+    }
 }

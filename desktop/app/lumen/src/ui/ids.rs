@@ -3,6 +3,9 @@
 //! IDs ohne Web-Gegenstueck haben neue Namen im selben Stil.
 
 use lumen_core::adjustments::{AdjustmentKey, HslAxisKind, HslChannel};
+use lumen_core::editor::EditorState;
+use lumen_core::mask::{LocalAdjKey, MaskKind};
+use lumen_core::transform::CropHandle;
 
 /// Legt die statischen IDs an und sammelt sie in `all_static()`.
 macro_rules! test_ids {
@@ -30,6 +33,10 @@ test_ids! {
     EDITOR_UNDO = "editor-undo";
     EDITOR_REDO = "editor-redo";
     EDITOR_HELP = "editor-help";
+    // N4 (`EditorToolbar.tsx:121`, `:218-228`).
+    EDITOR_CROP_TOGGLE = "editor-crop-toggle";
+    EDITOR_LINEAR_MASK_TOGGLE = "editor-linear-mask-toggle";
+    EDITOR_RADIAL_MASK_TOGGLE = "editor-radial-mask-toggle";
 
     // Sektionskoepfe (`EditorSidebar.tsx:227`, `:323`, `:336`).
     SECTION_LIGHT_TOGGLE = "editor-section-licht-toggle";
@@ -67,6 +74,9 @@ test_ids! {
 
     // Ohne Web-Gegenstueck (Entscheidung des Builders).
     EDITOR_HE_NOTICE = "editor-he-notice";
+    /// Ansage-Region (`Polite`) fuer Crop-Modus und Masken, im Stil von
+    /// `library-announce` (`Library.tsx:374`).
+    EDITOR_ANNOUNCE = "editor-announce";
     EDITOR_PENDING_STAGES = "editor-pending-stages";
     EDITOR_SIDECAR_NOTICE = "editor-sidecar-notice";
     /// Knopf „Trotzdem anwenden“ im Begleitdatei-Banner.
@@ -107,6 +117,97 @@ test_ids! {
     QUIT_ANYWAY = "quit-anyway";
     /// Knopf „Abbrechen“.
     QUIT_CANCEL = "quit-cancel";
+
+    // N4 Seitenleiste (`EditorSidebar.tsx:264-510`, `LocalMaskPanel.tsx`).
+    /// Geometrie-Sektion (`CollapsibleSection`).
+    GEOMETRY_SECTION = "geometry-section";
+    GEOMETRY_SECTION_TOGGLE = "geometry-section-toggle";
+    ASPECT_SELECT = "aspect-select";
+    STRAIGHTEN_SLIDER = "straighten-slider";
+    AUTO_STRAIGHTEN = "auto-straighten";
+    EDITOR_RESET_GEOMETRY = "editor-reset-geometry";
+    /// Objektiv-Sektion.
+    LENS_SECTION = "lens-section";
+    LENS_SECTION_TOGGLE = "lens-section-toggle";
+    LENS_PROFILE_STATUS = "lens-profile-status";
+    LENS_DISTORTION_SLIDER = "lens-distortion-slider";
+    LENS_VIGNETTE_SLIDER = "lens-vignette-slider";
+    LENS_TCA_R_SLIDER = "lens-tca-r-slider";
+    LENS_TCA_B_SLIDER = "lens-tca-b-slider";
+    /// Maskenliste und Lokal-Panel.
+    MASK_LIST = "mask-list";
+    LOCAL_MASK_SECTION = "local-mask-section";
+    RADIAL_MASK_SECTION = "radial-mask-section";
+    EDITOR_RESET_MASK = "editor-reset-mask";
+    EDITOR_RESET_RADIAL = "editor-reset-radial";
+
+    // Crop-Overlay (`CropOverlay.tsx`, N4 Task 15).
+    CROP_OVERLAY = "crop-overlay";
+    /// Verschiebeflaeche des Zuschnitts.
+    CROP_MOVE = "crop-move";
+
+    // Masken-Overlays (`LinearMaskOverlay.tsx`, `RadialMaskOverlay.tsx`,
+    // N4 Task 16).
+    LINEAR_MASK_OVERLAY = "linear-mask-overlay";
+    LINEAR_MASK_HANDLE_P1 = "linear-mask-handle-p1";
+    LINEAR_MASK_HANDLE_P2 = "linear-mask-handle-p2";
+    RADIAL_MASK_OVERLAY = "radial-mask-overlay";
+    RADIAL_MASK_HANDLE_CENTER = "radial-mask-handle-center";
+    RADIAL_MASK_HANDLE_RX = "radial-mask-handle-rx";
+    RADIAL_MASK_HANDLE_RY = "radial-mask-handle-ry";
+}
+
+/// N4-IDs der Spec, deren UI noch fehlt (Task 13-Ruling). Leer seit Task 16:
+/// jede N4-ID ist gezeichnet und steht in `all_static()`.
+pub fn pending_ui() -> &'static [&'static str] {
+    &[]
+}
+
+/// Crop-Griff (`crop-handle-nw` ... `crop-handle-w`).
+pub fn crop_handle(h: CropHandle) -> String {
+    let name = match h {
+        CropHandle::Nw => "nw",
+        CropHandle::N => "n",
+        CropHandle::Ne => "ne",
+        CropHandle::E => "e",
+        CropHandle::Se => "se",
+        CropHandle::S => "s",
+        CropHandle::Sw => "sw",
+        CropHandle::W => "w",
+    };
+    format!("crop-handle-{name}")
+}
+
+/// Zeile der Maskenliste, Index 0-basiert ueber alle Masken
+/// (`EditorSidebar.tsx:278`).
+pub fn mask_list_item(i: usize) -> String {
+    format!("mask-list-item-{i}")
+}
+
+/// Loeschknopf einer Zeile der Maskenliste.
+pub fn mask_list_delete(i: usize) -> String {
+    format!("mask-list-delete-{i}")
+}
+
+/// Regler des Lokal-Panels (`LocalMaskPanel.tsx:62`, `:80`): Praefix `local`
+/// (Verlauf) bzw. `radial`, `key = None` ist die Weichheit (`feather`).
+pub fn local_slider(kind: MaskKind, key: Option<LocalAdjKey>) -> String {
+    let praefix = match kind {
+        MaskKind::Linear => "local",
+        MaskKind::Radial => "radial",
+    };
+    let name = key.map_or("feather", LocalAdjKey::wire_name);
+    format!("{praefix}-{name}-slider")
+}
+
+/// Option im Auswahlfeld `aspect-select` (ohne Web-Gegenstueck: dort ist es
+/// ein natives `<option>`), z. B. `aspect-select-1:1`.
+pub fn aspect_option(a: lumen_core::transform::AspectRatio) -> String {
+    let name = serde_json::to_value(a)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default();
+    format!("{ASPECT_SELECT}-{name}")
 }
 
 /// Regler (`Slider.tsx:125`): `slider-<key>` mit dem Wire-Namen.
@@ -156,6 +257,20 @@ pub struct ParamIds {
 }
 
 pub fn param_ids(param: &str) -> ParamIds {
+    use crate::builtin_panels::param as p;
+    let nur_regler = |id: &str| ParamIds {
+        slider: Some(id.to_owned()),
+        ..Default::default()
+    };
+    match param {
+        p::STRAIGHTEN => return nur_regler(STRAIGHTEN_SLIDER),
+        p::ASPECT => return nur_regler(ASPECT_SELECT),
+        p::LENS_DISTORTION => return nur_regler(LENS_DISTORTION_SLIDER),
+        p::LENS_VIGNETTE => return nur_regler(LENS_VIGNETTE_SLIDER),
+        p::LENS_TCA_R => return nur_regler(LENS_TCA_R_SLIDER),
+        p::LENS_TCA_B => return nur_regler(LENS_TCA_B_SLIDER),
+        _ => {}
+    }
     if let Some(k) = AdjustmentKey::from_wire(param) {
         return ParamIds {
             slider: Some(slider(k)),
@@ -174,6 +289,36 @@ pub fn param_ids(param: &str) -> ParamIds {
     ParamIds::default()
 }
 
+/// Test-IDs der lokalen Regler (`builtin.mask.*`): das Praefix haengt an der
+/// Art der gewaehlten Maske, deshalb ueber den Wirt (`PanelHost::param_ids`).
+pub fn mask_param_ids(kind: MaskKind, param: &str) -> ParamIds {
+    match crate::builtin_panels::parse_mask_param(param) {
+        Some(key) => ParamIds {
+            slider: Some(local_slider(kind, key)),
+            ..Default::default()
+        },
+        None => ParamIds::default(),
+    }
+}
+
+/// Knopf „Verlauf entfernen“ / „Radial entfernen“ (`LocalMaskPanel.tsx:37`).
+pub const fn remove_mask_button(kind: MaskKind) -> &'static str {
+    match kind {
+        MaskKind::Linear => EDITOR_RESET_MASK,
+        MaskKind::Radial => EDITOR_RESET_RADIAL,
+    }
+}
+
+/// AccessKit-Beschriftung eines Knopfs, die vom sichtbaren Text abweicht
+/// („Auto“ -> „Automatisch begradigen“, `EditorSidebar.tsx:388`).
+pub fn command_a11y_label(command: &str) -> Option<&'static str> {
+    use lumen_core::editor::keys::cmd;
+    match command {
+        cmd::GEOMETRY_AUTO_STRAIGHTEN => Some(crate::strings::AUTO_STRAIGHTEN_LABEL),
+        _ => None,
+    }
+}
+
 /// Knopf eines eingebauten Befehls in der Seitenleiste.
 pub fn command_test_id(command: &str) -> Option<&'static str> {
     use crate::builtin_panels::panel_cmd;
@@ -181,17 +326,27 @@ pub fn command_test_id(command: &str) -> Option<&'static str> {
     match command {
         cmd::EDIT_UPGRADE_PROCESS_VERSION => Some(PROCESS_VERSION_UPGRADE),
         cmd::EDIT_RESET_ALL => Some(EDITOR_RESET_ALL),
+        cmd::GEOMETRY_RESET => Some(EDITOR_RESET_GEOMETRY),
+        cmd::GEOMETRY_AUTO_STRAIGHTEN => Some(AUTO_STRAIGHTEN),
         panel_cmd::RESET_HSL => Some(HSL_RESET),
         _ => None,
     }
 }
 
-/// Hinweistext eines eingebauten Panels (Licht: PV1-Hinweis).
+/// Hinweistext eines eingebauten Panels (Licht: PV1-Hinweis, Objektiv:
+/// Profil-Status).
 pub fn label_test_id(panel_id: &str) -> Option<&'static str> {
-    (panel_id == crate::builtin_panels::panel_id::LIGHT).then_some(PROCESS_VERSION_NOTICE)
+    use crate::builtin_panels::panel_id as p;
+    match panel_id {
+        p::LIGHT => Some(PROCESS_VERSION_NOTICE),
+        p::LENS => Some(LENS_PROFILE_STATUS),
+        _ => None,
+    }
 }
 
-/// Kopfzeile einer eingebauten Sektion (`EditorSidebar.tsx:227`, `:323`, `:336`).
+/// Kopfzeile einer eingebauten Sektion (`EditorSidebar.tsx:227`, `:323`,
+/// `:336`). Geometrie und Objektiv sind im Web `CollapsibleSection`s und
+/// heissen `{testId}-toggle`, nicht `editor-section-…-toggle`.
 pub fn section_toggle(panel_id: &str) -> Option<&'static str> {
     use crate::builtin_panels::panel_id as p;
     match panel_id {
@@ -199,16 +354,28 @@ pub fn section_toggle(panel_id: &str) -> Option<&'static str> {
         p::COLOR => Some(SECTION_COLOR_TOGGLE),
         p::HSL => Some(SECTION_HSL_TOGGLE),
         p::CURVE => Some(SECTION_CURVE_TOGGLE),
+        // `CollapsibleSection`-Stil.
+        p::GEOMETRY => Some(GEOMETRY_SECTION_TOGGLE),
+        p::LENS => Some(LENS_SECTION_TOGGLE),
         _ => None,
     }
 }
 
-/// Inhalt einer eingebauten Sektion (`hsl-panel`, `tone-curve-panel`).
-pub fn panel_container(panel_id: &str) -> Option<&'static str> {
+/// Inhalt einer eingebauten Sektion (`hsl-panel`, `tone-curve-panel`,
+/// `geometry-section`, `lens-section`); das Lokal-Panel nach Art der
+/// gewaehlten Maske (`LocalMaskPanel.tsx:32`). Ruft der `PanelCache` je
+/// Frame in `logic()`.
+pub fn panel_container(panel_id: &str, state: &EditorState) -> Option<&'static str> {
     use crate::builtin_panels::panel_id as p;
     match panel_id {
         p::HSL => Some(HSL_PANEL),
         p::CURVE => Some(TONE_CURVE_PANEL),
+        p::GEOMETRY => Some(GEOMETRY_SECTION),
+        p::LENS => Some(LENS_SECTION),
+        p::MASKS_LOCAL => state.selected_mask().map(|m| match m.kind() {
+            MaskKind::Linear => LOCAL_MASK_SECTION,
+            MaskKind::Radial => RADIAL_MASK_SECTION,
+        }),
         _ => None,
     }
 }

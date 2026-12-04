@@ -127,6 +127,7 @@ fn proxy_wie_voll_in_proxy_groesse() {
     let sets = sets_fuer_test();
     let gpu = gpu_fuer_test();
     let dev = Developer::new(gpu, wgpu::TextureFormat::Rgba8Unorm);
+    dev.wait_variants();
     let mut results = Vec::new();
 
     for (fixture, datei) in FIXTURES {
@@ -155,6 +156,7 @@ fn proxy_im_golden_rahmen() {
     let sets = sets_fuer_test();
     let gpu = gpu_fuer_test();
     let dev = Developer::new(gpu, wgpu::TextureFormat::Rgba8Unorm);
+    dev.wait_variants();
     let root = golden_root();
     let mut results = Vec::new();
 
@@ -193,6 +195,7 @@ fn messung_half_size_proxy() {
     let sets = sets_fuer_test();
     let gpu = gpu_fuer_test();
     let dev = Developer::new(gpu, wgpu::TextureFormat::Rgba8Unorm);
+    dev.wait_variants();
     let root = golden_root();
     let (mut gegen_full, mut gegen_golden) = (Vec::new(), Vec::new());
 

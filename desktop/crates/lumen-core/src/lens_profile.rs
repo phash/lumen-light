@@ -128,3 +128,15 @@ pub fn profile_to_correction(profile: &LensProfile) -> LensCorrection {
         tca_b: 0.0,
     }
 }
+
+/// Profil-Automatik beim Oeffnen einer RAW-Datei (`Editor.tsx:806-816`):
+/// erstes passendes Profil aus `profiles()` als Slider-Werte plus Profil-ID.
+/// Leere Strings gelten wie fehlende (`find_lens_profile`).
+pub fn auto_lens(
+    make: Option<&str>,
+    model: Option<&str>,
+    focal_len: Option<f64>,
+) -> Option<(LensCorrection, &'static str)> {
+    let p = find_lens_profile(make, model, focal_len, profiles()).profile?;
+    Some((profile_to_correction(p), p.id.as_str()))
+}

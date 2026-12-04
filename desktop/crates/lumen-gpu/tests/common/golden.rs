@@ -8,8 +8,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use lumen_core::adjustments::Adjustments;
-use lumen_gpu::Gpu;
+use lumen_core::edit_state::EditMask;
+use lumen_core::lens::LensCorrection;
+use lumen_core::mask::CountingIds;
+use lumen_core::mask_serializer::wire_to_masks;
+use lumen_core::transform::CropRect;
+use lumen_gpu::{DevelopParams, Geometry, Gpu};
 use lumen_raw::Rgb16Image;
+use serde::Deserialize;
 use serde_json::Value;
 
 /// Toleranz laut Spike-Vorgabe: max. Kanalabweichung in 8-bit-Stufen.
@@ -106,10 +112,52 @@ fn gpu_neu() -> Gpu {
     gpu
 }
 
+/// Geometrie und Masken eines Sets (`sets.json`-Schluessel `edit`, N4),
+/// Wire-Form wie `ImageEditState`; fehlende Felder = Identitaet.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GoldenEdit {
+    pub crop: Option<CropRect>,
+    /// Begradigung in Radiant.
+    pub straighten_angle: Option<f64>,
+    pub lens_correction: Option<LensCorrection>,
+    pub masks: Option<Vec<EditMask>>,
+}
+
+impl GoldenEdit {
+    /// Liest `edit` aus dem Set-JSON (serde, `deny_unknown_fields`).
+    pub fn from_value(v: &Value) -> Result<GoldenEdit, serde_json::Error> {
+        GoldenEdit::deserialize(v)
+    }
+}
+
 /// Ein Eintrag aus `sets.json`.
 pub struct GoldenSet {
     pub id: String,
     pub adjustments: Adjustments,
+    /// N4: Zuschnitt, Winkel, Linse, Masken; `None` = wie bis N3.
+    pub edit: Option<GoldenEdit>,
+}
+
+impl GoldenSet {
+    /// Render-Parameter des Sets: Regler plus (falls vorhanden) Geometrie
+    /// und Masken (Kennungen `m0`, `m1`, ... wie in den Vektoren).
+    pub fn params(&self) -> DevelopParams {
+        let p = DevelopParams::from_adjustments(&self.adjustments);
+        let Some(edit) = &self.edit else {
+            return p;
+        };
+        let geometry = Geometry {
+            crop: edit.crop.unwrap_or_default(),
+            straighten_angle: edit.straighten_angle.unwrap_or(0.0),
+            lens: edit.lens_correction.unwrap_or_default(),
+        };
+        let masks = wire_to_masks(
+            edit.masks.as_deref().unwrap_or(&[]),
+            &mut CountingIds::default(),
+        );
+        p.with_geometry(geometry).with_masks(masks)
+    }
 }
 
 /// `sets.json` -> typisierte Adjustments (serde, `deny_unknown_fields`).
@@ -122,7 +170,15 @@ pub fn load_sets(root: &Path) -> Vec<GoldenSet> {
             let id = s["id"].as_str().expect("Set ohne id").to_owned();
             let adjustments = serde_json::from_value(s["adjustments"].clone())
                 .unwrap_or_else(|e| panic!("{id}: Adjustments ungueltig: {e}"));
-            GoldenSet { id, adjustments }
+            let edit = s.get("edit").map(|e| {
+                GoldenEdit::from_value(e)
+                    .unwrap_or_else(|err| panic!("{id}: edit ungueltig: {err}"))
+            });
+            GoldenSet {
+                id,
+                adjustments,
+                edit,
+            }
         })
         .collect()
 }

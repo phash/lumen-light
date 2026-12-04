@@ -7,7 +7,9 @@
 //!    Schema (Objekte mit `additionalProperties: false`): unbekannter
 //!    Schluessel irgendwo -> neuer. Derselbe Gang findet Listen, wo das
 //!    Schema nur ein Objekt kennt (serde liest Structs auch aus Listen, eine
-//!    leere Liste wuerde sonst still zum Standard-Stand) -> defekt.
+//!    leere Liste wuerde sonst still zum Standard-Stand) -> defekt. Ein
+//!    Tag-Wert (Zeichenkette) einer getaggten Union, den kein Zweig kennt
+//!    (`masks[].type` = `"raster"`), -> neuer (N4, Naht c).
 //! 4. streng typisiert lesen, `Validate`, `normalized()`; jeder Fehler -> defekt
 
 use std::sync::OnceLock;
@@ -132,6 +134,47 @@ fn branch_matches(branch: &Map<String, Value>, obj: &Map<String, Value>) -> bool
     })
 }
 
+/// Schluessel einer getaggten Union: alle (mindestens zwei) Objekt-Zweige
+/// tragen unter ihm eine `const`-Eigenschaft (heute `masks[].type`).
+fn tag_key<'a>(branches: &[&'a Map<String, Value>]) -> Option<&'a str> {
+    let (first, rest) = branches.split_first()?;
+    if rest.is_empty() {
+        return None;
+    }
+    let Some(Value::Object(props)) = first.get("properties") else {
+        return None;
+    };
+    props
+        .iter()
+        .filter(|(_, p)| p.get("const").is_some())
+        .map(|(k, _)| k.as_str())
+        .find(|k| {
+            rest.iter().all(|b| {
+                b.get("properties")
+                    .and_then(|p| p.get(*k))
+                    .is_some_and(|p| p.get("const").is_some())
+            })
+        })
+}
+
+/// Naht c (N4): ein Tag-Wert als Zeichenkette, den kein Zweig kennt, stammt
+/// aus einer neueren Version (z. B. `{"type":"raster",…}`). Tag keine
+/// Zeichenkette oder fehlend: kein Befund hier, Stufe 4 meldet „defekt“.
+fn unknown_tag(branches: &[&Map<String, Value>], obj: &Map<String, Value>) -> bool {
+    let Some(key) = tag_key(branches) else {
+        return false;
+    };
+    let Some(tag @ Value::String(_)) = obj.get(key) else {
+        return false;
+    };
+    !branches.iter().any(|b| {
+        b.get("properties")
+            .and_then(|p| p.get(key))
+            .and_then(|p| p.get("const"))
+            == Some(tag)
+    })
+}
+
 /// serde-`alias`e in `lumen_core` (Pydantic-snake_case, `populate_by_name`).
 /// Das Schema kennt nur die camelCase-Namen; diese Schreibweisen sind fuer
 /// serde bekannt und duerfen in Stufe 3 nicht als „neuer“ gelten. Muss zu den
@@ -175,6 +218,10 @@ fn walk(root: &Value, value: &Value, schemas: &[&Value], path: &str, found: &mut
         .collect();
     match value {
         Value::Object(obj) => {
+            if unknown_tag(&objects, obj) {
+                found.unknown_key = true;
+                return;
+            }
             let matching: Vec<&Map<String, Value>> = objects
                 .iter()
                 .copied()

@@ -156,6 +156,18 @@ pub enum MaskKind {
 }
 
 impl MaskKind {
+    /// Alle Arten in Wire-/Shader-Reihenfolge; eine neue Art ergaenzt nur hier
+    /// und in `max_count` eine Zeile (der `match` erzwingt es).
+    pub const ALL: [MaskKind; 2] = [MaskKind::Linear, MaskKind::Radial];
+
+    /// Hoechstzahl je Art (Shader-Plaetze, `store.ts` `addMask`-Guard).
+    pub const fn max_count(self) -> usize {
+        match self {
+            Self::Linear => MAX_LINEAR_MASKS,
+            Self::Radial => MAX_RADIAL_MASKS,
+        }
+    }
+
     pub const fn wire_name(self) -> &'static str {
         match self {
             Self::Linear => "linear",
@@ -208,6 +220,11 @@ impl MaskInstance {
     pub fn kind(&self) -> MaskKind {
         self.shape.kind()
     }
+}
+
+/// Anzahl der Masken einer Art in der Liste.
+pub fn count_by_kind(masks: &[MaskInstance], kind: MaskKind) -> usize {
+    masks.iter().filter(|m| m.kind() == kind).count()
 }
 
 /// Quelle fuer frische Masken-Kennungen. Der Kern bleibt deterministisch;

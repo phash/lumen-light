@@ -115,6 +115,14 @@ impl EditorState {
         }
     }
 
+    /// Die gewaehlte Maske (Builder-Ruling 7: einziger Lesepfad der Auswahl).
+    /// Eine verwaiste Kennung (z. B. nach Undo) gilt als nichts gewaehlt
+    /// (`selectedMask`, `store.ts:643`).
+    pub fn selected_mask(&self) -> Option<&MaskInstance> {
+        let id = self.selected_mask_id.as_ref()?;
+        self.masks.iter().find(|m| &m.id == id)
+    }
+
     /// Committet einen faelligen Schub (die App ruft das pro Frame).
     /// `true` = seit dem letzten Aufruf wurde ein Schub committet, auch wenn
     /// das schon im `tick` einer Aktion geschah (Signal `edit-changed`).

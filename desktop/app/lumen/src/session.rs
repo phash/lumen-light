@@ -5,10 +5,8 @@
 use std::path::PathBuf;
 
 use lumen_core::editor::EditorState;
-use lumen_core::lens::LensCorrection;
-use lumen_core::transform::CropRect;
 use lumen_gpu::{PendingStage, pending_stages};
-use lumen_raw::{RawError, RawMeta, proxy_long_edge};
+use lumen_raw::{RawError, RawMeta, SourceFormat, proxy_long_edge};
 use lumen_sidecar::{Fingerprint, Loaded};
 
 use crate::clock::Millis;
@@ -56,6 +54,9 @@ pub struct Session {
     /// Ergebnis der Suche nach der Begleitdatei, sobald `lumen-io` fertig ist.
     pub sidecar: Option<Loaded>,
     pub meta: Option<RawMeta>,
+    /// Quellformat aus `LoaderEvent::Editable` (Profil-Automatik nur bei
+    /// `Some(SourceFormat::Raw(_))`, N4).
+    pub format: Option<SourceFormat>,
     /// `Editable` vom Decoder gesehen.
     pub decoded: bool,
     /// Proxy dieser Generation ist im Renderer.
@@ -80,6 +81,7 @@ impl Session {
             finished: false,
             sidecar: None,
             meta: None,
+            format: None,
             decoded: false,
             proxy_installed: false,
             preview_installed: false,
@@ -228,24 +230,14 @@ fn stage_name(s: PendingStage) -> &'static str {
     }
 }
 
-/// Namen der Funktionen, die ein geladener Stand nutzt, die N3 nicht
-/// anzeigt: ausstehende Shader-Stufen, Masken, Zuschnitt/Begradigung,
-/// Objektivkorrektur.
+/// Namen der Funktionen, die ein geladener Stand nutzt, die diese Version
+/// nicht anzeigt: nur noch die ausstehenden Shader-Stufen (N5). Masken,
+/// Zuschnitt, Begradigung und Objektivkorrektur rendert sie seit N4.
 pub fn pending_features(s: &EditorState) -> Vec<&'static str> {
-    let mut out: Vec<&'static str> = pending_stages(&s.adjustments)
+    pending_stages(&s.adjustments)
         .into_iter()
         .map(stage_name)
-        .collect();
-    if !s.masks.is_empty() {
-        out.push(strings::PENDING_MASKS);
-    }
-    if s.crop_rect != CropRect::default() || s.straighten_angle != 0.0 {
-        out.push(strings::PENDING_CROP);
-    }
-    if s.lens_correction != LensCorrection::default() || s.lens_profile_id.is_some() {
-        out.push(strings::PENDING_LENS);
-    }
-    out
+        .collect()
 }
 
 /// Banner „Ausstehende Stufen“, `None` wenn nichts aussteht.

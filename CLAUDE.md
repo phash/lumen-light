@@ -136,7 +136,7 @@ gepinnt). Crates: `libraw-sys` (LibRaw 0.22.3 statisch, LGPL-2.1 oder CDDL), `lu
 `box_downscale`), `lumen-gpu` (wgpu 30, WGSL-Port aus `shaders.ts`), `lumen-core` (reine Editor- und
 Bibliothekslogik aus `frontend/src/{editor,library}`, kein I/O, kein GPU), `lumen-sidecar` (`.lumen`-Format,
 atomares Schreiben, Ausweichordner, `app_dirs`), `tools/bench` (`lumen-bench`), App `app/lumen` (eframe/egui 0.37,
-N3-Editor, Binary `lumen`).
+N3-Editor + N4 Geometrie/Masken, Binary `lumen`).
 `spikes/ui-proto` = egui-Wegwerf-Prototyp, eigener Workspace, nicht in `make ci`.
 Decode-/Golden-Tests SKIPpen ohne `tests-fixtures/raw-samples`; `ci.sh` holt den Korpus
 (`scripts/fetch-test-images.sh`) und setzt `LUMEN_REQUIRE_FIXTURES=1` (dann Pflicht; jeder Korpus-Test
@@ -203,6 +203,21 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   `tests/ui_ids.rs` prueft Vollstaendigkeit). kittest ruft `raw_input_hook` nicht: Eingabe-Tests ueber
   `tests/common::step_with_hook`. Plan + Ledger: `docs/superpowers/plans/2026-11-30-n3-editor-ui.md`,
   `...-n3-ledger.md`, Spec `docs/superpowers/specs/2026-11-30-n3-editor-ui-design.md`.
+- **App N4 (Geometrie/Masken)**: voller Zustand -> `DevelopParams` (Geometrie + Masken) -> Zielgroesse
+  `output_size`; Render wird uebersprungen, wenn Parameter und Ziel gleich sind; alle drei Ziele
+  (`out_full`/`out_drag`/`out_before`) wechseln die Groesse gemeinsam in `logic()`, `before_dirty` folgt
+  Crop/Winkel/Linse/Crop-Modus. Crop-Modus = Identitaets-Crop in der Anzeige, Rahmen aus
+  `lumen_core::editor::overlay` (reine Hit-/Zieh-/Tasten-Mathematik, f64-UV-Matrix). Overlays in
+  `ui/overlay/` in zwei Schritten: `overlay::show` registriert Griffe direkt nach `viewport::register`
+  (Tab-Reihenfolge Viewport -> Griffe -> Seitenleiste), `overlay::paint` zeichnet aus `viewport::show`
+  zwischen Bild und Vergleichsbalken; Overlays nur fuer `EditorState::selected_mask()` (einziger Lesepfad
+  der Auswahl). Ansagen ueber die unsichtbare Live-Region `editor-announce`. Maskenliste = fester Block
+  (`ui/mask_list.rs`), Lokal-/Geometrie-/Objektiv-Panel als `PanelDesc`. Auto-Begradigen per Readback in
+  `logic()` (Knopf aus, solange ein Readback laeuft). Objektivprofil-Automatik nur fuer
+  `SourceFormat::Raw(_)` (`Editable.format`) in `default_state_for_open_image()`: kein Undo-Schritt,
+  keine Begleitdatei beim Oeffnen, vorhandene Begleitdatei gewinnt. Plan + Ledger:
+  `docs/superpowers/plans/2026-12-01-n4-geometry-masks.md`, `...-n4-ledger.md`, Spec
+  `docs/superpowers/specs/2026-12-01-n4-geometry-masks-design.md`.
 - **Begleitdatei `.lumen`** (`lumen-sidecar`): `<exakter Dateiname>.lumen` neben dem Foto (z. B.
   `DSC_0001.NEF.lumen`), nie `.xmp`. Inhalt = `lumenSidecar: 1`, `writer`, `savedAt`, `image` (`path`, `fileName`,
   `size`, SHA-256-`fingerprint`), `editState` (Web-Edit-State); Schema `schemas/lumen-sidecar.schema.json` (Repo-Wurzel, Builder-Ruling 1,
@@ -211,11 +226,14 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   bei Gleichstand gewinnt die Datei neben dem Foto; Ausweichdatei mit fremdem `image.path` wird nie
   angewandt oder geloescht. Autosave entprellt 1 200 ms, sofort bei Bildwechsel/Fokusverlust/Beenden, nie
   beim blossen Oeffnen; neuere Version oder unlesbar -> nie ueberschreiben, defekt -> vorher `.bak`.
+  Leseregel N4: unbekannter Tag einer getaggten Union (heute `masks[].type`, z. B. kuenftig `"raster"`)
+  = neuere Version (Datei unberuehrt, kein `.bak`); Tag fehlt oder ist keine Zeichenkette = defekt.
 - **App-Umgebungsvariablen**: `LUMEN_DATA_DIR` / `LUMEN_CONFIG_DIR` lenken Daten- bzw. Konfigordner um
   (Standard Linux `~/.local/share/lumen` / `~/.config/lumen` bzw. XDG, Windows `%LOCALAPPDATA%\Lumen`;
   `settings.toml` im Konfigordner). `LUMEN_DIAG=frames` misst nach `Editable` 200 Frames und schreibt
   `lumen-diag.json` (`core_p95_ms`, `drag_p95_ms`, `ui_cpu_p95_ms`, `preview_ms`, `editable_ms`) ins aktuelle
-  Verzeichnis, schreibt nie eine Begleitdatei (fuer Messungen trotzdem `LUMEN_CONFIG_DIR`/`LUMEN_DATA_DIR` auf
+  Verzeichnis (N4: danach 100 Frames `FRAME_EDIT` -> `edit_p95_ms`, Grenze 8,8; JSON `frames` 300), schreibt
+  nie eine Begleitdatei (fuer Messungen trotzdem `LUMEN_CONFIG_DIR`/`LUMEN_DATA_DIR` auf
   Scratch-Ordner setzen). `LUMEN_RESTARTS` / `LUMEN_RESTART_AT` = Neustart-Zaehler nach Grafikfehler
   (zweiter Neustart binnen 60 s -> Fehlerseite). `lumen --selftest PFAD` schreibt `selftest.json`
   (Windows-VM-Selbsttest, `LUMEN_SELFTEST_HEADLESS=1` ohne Fenster).
@@ -229,15 +247,40 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   Stufe 7c Tonkurve als gepackte 257x1-`Rg8Unorm`-LUT ohne Sampler), 4 Sets SKIP
   (Schaerfe/Rauschen/lokaler Kontrast/Lichterrettung N5). Fehlende PNGs sind mit
   `LUMEN_REQUIRE_FIXTURES=1` FAIL, sonst gezaehlter SKIP. Eingang ist nur `lumen_core::Adjustments`
-  (`DevelopParams`), kein JSON. ΔE-Modus `LUMEN_DE_MODE=mean|pixel|off` (Default mean = Gate, pixel nur
+  (`DevelopParams`), kein JSON. N4: 7 Sets mit `edit` (Crop/Winkel/Linse/Masken, `GoldenSet::params()`)
+  nur fuer die zwei Voll-Fixtures -> **70 Vergleiche** (`GEPRUEFT_N4`, `UMSETZBAR_N4`), alte PNGs
+  bytegleich; `scripts/golden-diff.sh <alt> <neu>` vergleicht zwei Golden-Tabellen. ΔE-Modus `LUMEN_DE_MODE=mean|pixel|off` (Default mean = Gate, pixel nur
   berichtet, F1). `proxy_parity.rs` prueft den `open_staged`-Proxy gegen die Goldens.
+- **GPU N4 (`lumen-gpu`)**: Bindungen 0..=8. Neu: 5 = `Geo` (80 B, `VERTEX | FRAGMENT`; UV-Matrix-Spalten,
+  Linse nach `clamp_lens`, Flags x Verzeichnung/TCA, y Vignette, z TCA > 0,001; `v_uv` kommt aus dem
+  Vertex-Shader), 6 = `Masks` (400 B, `FRAGMENT`, 8 `MaskSlot` je 48 B, CPU-gepackte Koeffizienten ohne
+  Division, linear vor radial, Null-/nicht-endliche Masken fallen weg; Develop liest 6 seit E3 nicht
+  mehr, nur der Masken-Pass), 7 = Raster-Naht (`texture_2d_array`, 1x1-Platzhalter, nicht gelesen,
+  `RASTER_BASE` 8, `counts.z` 0 — fuer den KI-Masken-Meilenstein nach N9), 8 = **Masken-Wirkungs-Textur**
+  (Manuel E2 = A, `Rgba16Float`, `textureLoad`): eigener Pass `mask-effect` (`shaders/mask_effect.wgsl`,
+  gemeinsamer Block `shared.wgsl`) rendert `Σ m·local` nur bei Cache-Fehlschlag; LRU 2 Eintraege (voll +
+  Drag-Proxy), Schluessel = Zielgroesse + gepackte Masken + UV-Matrix (+ Raster); Linse/Vignette loesen
+  keinen Pass aus; Cache leert sich bei Geraeteverlust, `invalidate_mask_effects()` nach OOM.
+  Develop liest 8 nur bei `Uniforms.mask_effect_on` (sonst 1x1-Nullplatzhalter). Varianten per
+  `override` (`MASK_STAGE`, `TCA_STAGE`, `LENS_STAGE`): `Variant::COUNT` = 8, Labels
+  `develop-m{0|1}-t{0|1}-l{0|1}`; `Developer::new` baut nur `UBER`, Thread `lumen-pipelines` die 7
+  anderen, bis dahin Uber; `wait_variants()` nur Tests/Bench. App = 8 Develop-Pipelines + 1 Masken-Pass.
+  Frame-Sets `lumen_gpu::frame_sets` (`frame_edit`, `heavy`; Werte fest, Plan-Ruling 3).
+  Messen: `desktop/scripts/bench5.sh` (5 Gate-Laeufe, schlechtester/Mittel je Gate),
+  `desktop/scripts/shader-stats.sh <variante>` (`INTEL_DEBUG=fs`, Befehle/SIMD/Spills), beide ueber TB.
 - **GPU-Tests teilen ein Geraet**: `tests/common/golden.rs::gpu_fuer_test()` liefert `&'static Gpu` (OnceLock);
   mehrere `Gpu::headless()` parallel liessen Mesa anv sporadisch mit SIGSEGV abstuerzen. Nur `errors.rs`
   (Device-lost) baut eigene Geraete.
 - **Benchmark-Gate**: `lumen-bench --gate testbox|reference --runs 5 <Z6III.NEF>` (Exit 1 bei verfehltem
   Ziel; testbox 300/2000/3000 ms + `core_p95` < 8 ms, reference 150/1250/1500/8; Warnziel bearbeitbar
   `editable_target_ms` testbox 1000, reference 500). `ci.sh` ruft es auf
-  testbox nach `make -C desktop ci`. Frame-Set mit Tonkurve (`curve-s`, N3). Stand 2026-12-01: testbox
+  testbox nach `make -C desktop ci`. Frame-Set mit Tonkurve (`curve-s`, N3). N4: drei weitere harte
+  Frame-Gates auf beiden Profilen: `edit_p95` (`FRAME_EDIT` = Linse D7100-Profil + 1 Verlauf + 1 Radial)
+  < 8,8 ms, `heavy_p95` (4+4 Masken, Linse, TCA) < 9,6 ms, `heavy_drag_p95` (Maskenzug, Drag-Proxy)
+  < 8 ms. `ci.sh` macht genau einen Lauf `lumen-bench --gate testbox --runs 5` (nicht den schlechtesten
+  von 5); die Abnahme wertet zusaetzlich den schlechtesten von 5 Gate-Laeufen (`bench5.sh`, von Hand
+  ueber TB). Gleiche SKIP/FEHLER-Regeln wie
+  `core_p95`. Stand 2026-12-01: testbox
   gruen (`core_p95` 7,42 ms, Marge zu 8 ms klein, F10 per `HslLut` + N3-Shader-Umformungen), reference
   gruen (bearbeitbar 1 177 ms, Grenze 1 250 ms nach F8, Warnziel 500 ms). Grenzen nicht lockern.
   `--allow-software` nur fuer WARP (Windows-VM).
@@ -245,7 +288,9 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   (Grenze 2000) — bei rotem Gate erst `tb-status` pruefen. Software-Adapter/keine Zeitstempel = FEHLER.
   Shader-Profil: Stufen in `develop.wgsl` per sed abschalten, je Variante `lumen-bench --gate testbox --runs 1`.
   Testbox-Platte: N3-`target/` wuchs auf 60 GB (debug + xwin) und fuellte die Platte; nach Laeufen
-  `target/debug` und `target/x86_64-pc-windows-msvc` loeschen, `df -h ~` pruefen.
+  `target/debug` und `target/x86_64-pc-windows-msvc` loeschen, `df -h ~` pruefen. N4: `make ci` mit
+  Debuginfo braucht ~31 GB und lief beim Linken voll -> `CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0
+  CARGO_PROFILE_TEST_DEBUG=0 make ci` (target/debug ~2,4 GB, prueft dasselbe).
 - **`LUMEN_REPO_ROOT`** ueberschreibt die Repo-Wurzel fuer Fixtures/Goldens (Binaries ausserhalb des
   Repos, z. B. auf CachyTop oder in der Windows-VM). Gilt in allen drei Crates: `lumen_raw::testutil::
   repo_path`, lumen-gpu `tests/common/golden.rs`, lumen-core `tests/common/mod.rs` (`repo_root()`,
@@ -255,7 +300,11 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   (cargo-xwin, clang-cl; baut Testbinaries von lumen-raw, lumen-gpu, lumen-core, lumen-sidecar, App `lumen`
   + `lumen-bench` + `lumen.exe` (Selbsttest im echten Fenster, `oem/selftest.ps1`), kopiert
   ganzen Korpus laut Manifest, Goldens, lumen-core-Beilagen, insta-Snapshots nach `share/repo/`), dann
-  `ssh testbox "tb-win run lumen ~/work/lumen/desktop/.win-test --until install-result.txt --timeout 30"`.
+  `ssh testbox "tb-win run lumen ~/work/lumen/desktop/.win-test --until install-result.txt --timeout 80"`
+  (N4: 84 Testbinaries, kittests auf WARP ~10 min; mit 30 min kam kein Ergebnis). `build-windows.sh`
+  bricht ab, wenn ein Binary aus `PFLICHT_TESTS` fehlt, und schreibt `goldens-png.expected` (78 PNGs),
+  das `install.bat` einzeln prueft. Build mit `CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0
+  CARGO_PROFILE_TEST_DEBUG=0` (Platte).
   `install.bat` setzt `LUMEN_REPO_ROOT`, `LUMEN_REQUIRE_FIXTURES=1`, `INSTA_WORKSPACE_ROOT=repo\desktop`,
   `INSTA_UPDATE=no`; FAILED bei Binary mit 0 Tests, fehlendem Golden-Ordner, fehlender Bench-JSON.
   Reihenfolge wichtig: `rsync --delete` leert `.win-test/share/` (Inhalt entsteht nur auf testbox).
@@ -572,7 +621,7 @@ GitHub Actions sind abgeschaltet. E2E nicht in der Pipeline (Stack-Compose dauer
 
 ## Aktueller Stand
 
-- **Phase N (Desktop, Rust)**: N3 Editor-UI (`desktop/app/lumen`, `lumen-sidecar`) Umsetzung fertig 2026-12-01, voller `ci.sh` + Reference-Gate gruen; offen bei Manuel: Handabnahme (Plan Task 23 Schritt 3) und F9 im entsperrten eframe-Fenster (bisher nur gesperrte Sitzung). Branch `feat/desktop-n3`. N2 `lumen-raw` + `lumen-gpu` Umsetzung fertig 2026-11-29, testbox-Gate gruen nach F10-Fix (`HslLut`); F8 von Manuel angenommen (Reference-Grenze 1 250 ms), F9 -> N3. N1 `lumen-core` fertig (2026-11-29, Referenzvektoren gruen). N0-Spike fertig (S1 gruen mit offenem Handtest, S2/S4/S5 gruen, S3 gelb: voller Decode Z6III 1,76 s > 1,5 s), Go/No-Go liegt bei Manuel. Branch `feat/desktop-native`.
+- **Phase N (Desktop, Rust)**: N4 Geometrie und Masken (Crop, Begradigen/Auto, Linse/TCA/Vignette mit Profil-Automatik, 4+4 Masken mit Overlays, Masken-Wirkungs-Textur) Umsetzung fertig 2026-12-03, Branch `feat/desktop-n4`; voller `ci.sh` gruen (inkl. `audit` nach `react-router-dom` 7.18.7 im Branch), testbox-Gates gruen (`edit_p95` Marge zur 8,8 ms-Grenze nur ~0,2-0,5 ms), Reference-Gate gruen; offen bei Manuel: Handabnahme (Plan Task 20 Schritt 3). KI-Masken = eigener Meilenstein nach N9. N3 Editor-UI (`desktop/app/lumen`, `lumen-sidecar`) Umsetzung fertig 2026-12-01, voller `ci.sh` + Reference-Gate gruen; offen bei Manuel: Handabnahme (Plan Task 23 Schritt 3) und F9 im entsperrten eframe-Fenster (bisher nur gesperrte Sitzung). Branch `feat/desktop-n3`. N2 `lumen-raw` + `lumen-gpu` Umsetzung fertig 2026-11-29, testbox-Gate gruen nach F10-Fix (`HslLut`); F8 von Manuel angenommen (Reference-Grenze 1 250 ms), F9 -> N3. N1 `lumen-core` fertig (2026-11-29, Referenzvektoren gruen). N0-Spike fertig (S1 gruen mit offenem Handtest, S2/S4/S5 gruen, S3 gelb: voller Decode Z6III 1,76 s > 1,5 s), Go/No-Go liegt bei Manuel. Branch `feat/desktop-native`.
 - **Phase H**: H1 Prozessversion 2, H1b 16-bit-RAW/Half-Float-Textur und H2 Lighttable komplett (H2a Vorschaubilder, H2b Raster/Sterne/Labels/Filter, H2c Lupe/Vergleich/Einzeltasten, H2d Zoom 1:1/Listen-Tasten/„Ohne Label"/Filter in der URL).
 - **Phase E komplett**: HSL (E1), Tonkurve (E2), Sharpening + Noise (E3), Face-Detection (E4, opt-in), Auto-Straighten (E5).
 - **Phase F1 komplett**: Preset-Marketplace mit Backend (Migration 005, 7 Endpunkte, Auto-Hide), Frontend (Marketplace-Page, Detail-Modal, PresetDialog-Publish-Toggle, Account-Profil + veroeffentlichte Presets).

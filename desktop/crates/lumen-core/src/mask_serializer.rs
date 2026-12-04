@@ -7,9 +7,10 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::edit_state::EditMask;
 use crate::mask::{
-    LinearMask, LocalAdjKey, LocalAdjustments, MAX_LINEAR_MASKS, MAX_RADIAL_MASKS, MAX_TOTAL_MASKS,
-    MaskId, MaskIdSource, MaskInstance, MaskKind, MaskShape, PointUv, RadialMask,
+    LinearMask, LocalAdjKey, LocalAdjustments, MAX_TOTAL_MASKS, MaskId, MaskIdSource, MaskInstance,
+    MaskKind, MaskShape, PointUv, RadialMask, count_by_kind,
 };
 use crate::validate::{Validate, ValidationError, check_range};
 
@@ -79,7 +80,7 @@ impl Validate for PresetMask {
 }
 
 /// `maskInstanceToWire`: ohne id, Werte unveraendert (keine Klemmung).
-pub fn mask_instance_to_wire(m: &MaskInstance) -> PresetMask {
+pub fn mask_instance_to_wire(m: &MaskInstance) -> EditMask {
     match m.shape {
         MaskShape::Linear(mask) => PresetMask::Linear {
             mask,
@@ -93,7 +94,7 @@ pub fn mask_instance_to_wire(m: &MaskInstance) -> PresetMask {
 }
 
 /// `wireToMaskInstance`: die Kennung liefert der Aufrufer.
-pub fn wire_to_mask_instance(w: &PresetMask, id: MaskId) -> MaskInstance {
+pub fn wire_to_mask_instance(w: &EditMask, id: MaskId) -> MaskInstance {
     match *w {
         PresetMask::Linear { mask, local_adj } => MaskInstance {
             id,
@@ -109,22 +110,17 @@ pub fn wire_to_mask_instance(w: &PresetMask, id: MaskId) -> MaskInstance {
 }
 
 /// `masksToWire`: Reihenfolge bleibt (Index = Shader-Array-Platz).
-pub fn masks_to_wire(masks: &[MaskInstance]) -> Vec<PresetMask> {
+pub fn masks_to_wire(masks: &[MaskInstance]) -> Vec<EditMask> {
     masks.iter().map(mask_instance_to_wire).collect()
 }
 
 /// `wireToMasks` plus Kappung wie `store.applyMasks`: je Art die ersten 4,
 /// Reihenfolge bleibt. Nur behaltene Masken bekommen eine Kennung.
-pub fn wire_to_masks(wire: &[PresetMask], ids: &mut impl MaskIdSource) -> Vec<MaskInstance> {
-    let (mut lin, mut rad) = (0usize, 0usize);
-    let mut out = Vec::with_capacity(wire.len().min(MAX_TOTAL_MASKS));
+pub fn wire_to_masks(wire: &[EditMask], ids: &mut impl MaskIdSource) -> Vec<MaskInstance> {
+    let mut out: Vec<MaskInstance> = Vec::with_capacity(wire.len().min(MAX_TOTAL_MASKS));
     for w in wire {
-        let count = match w.kind() {
-            MaskKind::Linear => (&mut lin, MAX_LINEAR_MASKS),
-            MaskKind::Radial => (&mut rad, MAX_RADIAL_MASKS),
-        };
-        if *count.0 < count.1 {
-            *count.0 += 1;
+        let kind = w.kind();
+        if count_by_kind(&out, kind) < kind.max_count() {
             out.push(wire_to_mask_instance(w, ids.next_id()));
         }
     }
@@ -145,10 +141,8 @@ pub fn validate_masks(masks: &[PresetMask]) -> Result<(), ValidationError> {
     for (i, m) in masks.iter().enumerate() {
         m.validate_at(&format!("masks[{i}]."))?;
     }
-    for (kind, max) in [
-        (MaskKind::Linear, MAX_LINEAR_MASKS),
-        (MaskKind::Radial, MAX_RADIAL_MASKS),
-    ] {
+    for kind in MaskKind::ALL {
+        let max = kind.max_count();
         let got = masks.iter().filter(|m| m.kind() == kind).count();
         if got > max {
             return Err(ValidationError::TooManyMasks {

@@ -9,8 +9,13 @@
 //! - ←/→ ohne Modifikator, die zu `builtin.nav.*` werden, fallen weg
 //!   (Blaettern gewinnt bei fokussiertem Knopf oder Sektionskopf ueber das
 //!   Fokuswandern von egui).
+//! - Hat ein Overlay-Griff oder die Crop-Flaeche den Fokus (N4,
+//!   `note_handle_focus`), gehoeren alle Pfeile (auch mit Umschalt) dem
+//!   Widget: kein Befehl, das Ereignis bleibt fuer das Schubsen. Einzeltasten
+//!   wie `R` sperrt der Griff nicht (Spec „Fokus und Pfeile“).
 //! - Esc: Stufe 1 (Menue/Popup offen) bleibt bei egui, das es schliesst;
-//!   Stufen 2–3 (Dialog, Pipette) werden `builtin.escape` und fallen weg;
+//!   Stufen 2–4 (Dialog, Pipette, Crop-Modus) werden `builtin.escape` und
+//!   fallen weg;
 //!   Esc ohne Wirkung faellt ebenfalls weg (egui loescht sonst den Fokus).
 //! - Alle anderen Tasten bleiben in der Eingabe; ihr Befehl wird trotzdem
 //!   ausgeloest (Fokus-Widgets verbrauchen ihre eigenen Tasten selbst, die
@@ -30,11 +35,16 @@ pub struct AppFlags {
     /// Ein egui-Menue oder -Popup ist offen.
     pub popup_open: bool,
     pub picker_active: bool,
+    /// Crop-Modus an (Esc-Stufe 4).
+    pub crop_mode: bool,
     pub compare: bool,
     pub has_image: bool,
     pub editable: bool,
     pub viewport_focused: bool,
     pub single_keys_enabled: bool,
+    /// Ein Overlay-Griff oder die Crop-Flaeche hat den Fokus (Pfeile
+    /// gehoeren dem Widget).
+    pub handle_focused: bool,
 }
 
 /// Ein Befehl aus einem Tastenereignis; `repeat` = gehaltene Taste
@@ -100,6 +110,26 @@ pub fn slider_focused(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<Id>(slider_focus_key())) == Some(f)
 }
 
+/// Schluessel des Griff-Merkers in den egui-Daten.
+fn handle_focus_key() -> Id {
+    Id::unique("lumen-handle-focus")
+}
+
+/// Merkt, dass `id` ein Overlay-Griff bzw. die Crop-Flaeche mit Fokus ist
+/// (`Role::Group`, Pfeile schubsen). Aufgerufen in `ui()` bei `has_focus`.
+pub fn note_handle_focus(ctx: &egui::Context, id: Id) {
+    ctx.data_mut(|d| d.insert_temp(handle_focus_key(), id));
+}
+
+/// Hat ein Overlay-Griff (`note_handle_focus`) den Fokus noch? Im
+/// `raw_input_hook` ist das der Fokus des vorigen Frames.
+pub fn handle_focused(ctx: &egui::Context) -> bool {
+    let Some(f) = ctx.memory(|m| m.focused()) else {
+        return false;
+    };
+    ctx.data(|d| d.get_temp::<Id>(handle_focus_key())) == Some(f)
+}
+
 /// Tasten-Kontext aus egui und App. Texteingabe = ein fokussiertes
 /// `TextEdit` (nicht `egui_wants_keyboard_input`, das bei jedem
 /// fokussierten Knopf wahr ist).
@@ -116,11 +146,14 @@ pub fn context_from(ctx: &egui::Context, app: &AppFlags) -> KeyContext {
     }
 }
 
-/// Wie `preprocess`, mit Wiederholungs-Flag je Befehl.
+/// Wie `preprocess`, mit Wiederholungs-Flag je Befehl; `handle_focused` =
+/// ein Overlay-Griff hat den Fokus (Pfeile bleiben ohne Befehl bei egui).
 pub fn preprocess_keys(
     raw: &mut RawInput,
     kc: &KeyContext,
     picker_active: bool,
+    crop_mode: bool,
+    handle_focused: bool,
 ) -> Vec<KeyCommand> {
     let mut out = Vec::new();
     raw.events.retain(|e| match e {
@@ -147,23 +180,31 @@ pub fn preprocess_keys(
             if ev.key == EdKey::Other {
                 return true;
             }
+            let pfeil = matches!(
+                ev.key,
+                EdKey::ArrowLeft | EdKey::ArrowRight | EdKey::ArrowUp | EdKey::ArrowDown
+            );
+            if handle_focused && pfeil && !ev.mods.ctrl && !ev.mods.alt {
+                return true;
+            }
             let befehl = |command| KeyCommand {
                 command,
                 repeat: *repeat,
             };
             match editor_key_action(&ev, kc) {
                 None => true,
-                Some(cmd::ESCAPE) => match escape_step(kc.popup_open, kc.modal_open, picker_active)
-                {
-                    // egui schliesst das Menue selbst.
-                    EscStep::ClosePopup => true,
-                    EscStep::CloseModal | EscStep::EndPicker => {
-                        out.push(befehl(cmd::ESCAPE));
-                        false
+                Some(cmd::ESCAPE) => {
+                    match escape_step(kc.popup_open, kc.modal_open, picker_active, crop_mode) {
+                        // egui schliesst das Menue selbst.
+                        EscStep::ClosePopup => true,
+                        EscStep::CloseModal | EscStep::EndPicker | EscStep::LeaveCrop => {
+                            out.push(befehl(cmd::ESCAPE));
+                            false
+                        }
+                        // Ohne Wirkung: egui wuerde sonst den Fokus loeschen.
+                        EscStep::Nothing => false,
                     }
-                    // Ohne Wirkung: egui wuerde sonst den Fokus loeschen.
-                    EscStep::Nothing => false,
-                },
+                }
                 Some(c @ (cmd::NAV_PREV | cmd::NAV_NEXT)) => {
                     out.push(befehl(c));
                     false
@@ -180,9 +221,14 @@ pub fn preprocess_keys(
 }
 
 /// Wertet die Tasten der Eingabe aus (vor egui) und liefert die Befehle in
-/// Reihenfolge; entfernt ←/→-Blaettern und Esc-Stufen 2–5 aus `raw.events`.
-pub fn preprocess(raw: &mut RawInput, kc: &KeyContext, picker_active: bool) -> Vec<&'static str> {
-    preprocess_keys(raw, kc, picker_active)
+/// Reihenfolge; entfernt ←/→-Blaettern und Esc-Stufen 2–4 aus `raw.events`.
+pub fn preprocess(
+    raw: &mut RawInput,
+    kc: &KeyContext,
+    picker_active: bool,
+    crop_mode: bool,
+) -> Vec<&'static str> {
+    preprocess_keys(raw, kc, picker_active, crop_mode, false)
         .into_iter()
         .map(|k| k.command)
         .collect()
@@ -239,7 +285,7 @@ mod tests {
     #[test]
     fn vorverarbeitung_rein() {
         let mut raw = eingabe(drei());
-        let c = preprocess(&mut raw, &kontext(), false);
+        let c = preprocess(&mut raw, &kontext(), false, false);
         assert_eq!(c, vec![cmd::NAV_NEXT, cmd::VIEW_BYPASS_ON]);
         assert!(!hat_taste(&raw, Key::ArrowRight), "Blaettern faellt weg");
         assert!(!hat_taste(&raw, Key::Escape), "Esc ohne Wirkung faellt weg");
@@ -251,14 +297,14 @@ mod tests {
             popup_open: true,
             ..kontext()
         };
-        assert!(preprocess(&mut raw, &kc, false).is_empty());
+        assert!(preprocess(&mut raw, &kc, false, false).is_empty());
         assert!(hat_taste(&raw, Key::Escape));
         assert!(hat_taste(&raw, Key::ArrowRight), "Menue-Navigation");
 
         // Fensterfokus verloren: Bypass los.
         let mut raw = eingabe(vec![Event::WindowFocused(false)]);
         assert_eq!(
-            preprocess(&mut raw, &kontext(), false),
+            preprocess(&mut raw, &kontext(), false, false),
             vec![cmd::VIEW_BYPASS_OFF]
         );
         assert_eq!(raw.events, vec![Event::WindowFocused(false)]);
@@ -272,16 +318,69 @@ mod tests {
             ..kontext()
         };
         let mut raw = eingabe(vec![taste(Key::Escape, true, false, Modifiers::NONE)]);
-        assert_eq!(preprocess(&mut raw, &kc, true), vec![cmd::ESCAPE]);
+        assert_eq!(preprocess(&mut raw, &kc, true, false), vec![cmd::ESCAPE]);
         assert!(raw.events.is_empty());
         // Pipette aktiv.
         let mut raw = eingabe(vec![taste(Key::Escape, true, false, Modifiers::NONE)]);
-        assert_eq!(preprocess(&mut raw, &kontext(), true), vec![cmd::ESCAPE]);
+        assert_eq!(
+            preprocess(&mut raw, &kontext(), true, false),
+            vec![cmd::ESCAPE]
+        );
         assert!(raw.events.is_empty());
         // Esc loslassen bleibt.
         let mut raw = eingabe(vec![taste(Key::Escape, false, false, Modifiers::NONE)]);
-        assert!(preprocess(&mut raw, &kontext(), true).is_empty());
+        assert!(preprocess(&mut raw, &kontext(), true, false).is_empty());
         assert_eq!(raw.events.len(), 1);
+    }
+
+    #[test]
+    fn esc_verlaesst_crop_modus() {
+        // Stufe 4: Crop-Modus verlassen ist ein Befehl, egui sieht Esc nicht.
+        let mut raw = eingabe(vec![taste(Key::Escape, true, false, Modifiers::NONE)]);
+        assert_eq!(
+            preprocess(&mut raw, &kontext(), false, true),
+            vec![cmd::ESCAPE]
+        );
+        assert!(raw.events.is_empty());
+        // Ohne Crop-Modus: ohne Wirkung, faellt weg.
+        let mut raw = eingabe(vec![taste(Key::Escape, true, false, Modifiers::NONE)]);
+        assert!(preprocess(&mut raw, &kontext(), false, false).is_empty());
+        assert!(raw.events.is_empty());
+        // R ohne Modifikator = Crop umschalten, bleibt in der Eingabe.
+        let mut raw = eingabe(vec![taste(Key::R, true, false, Modifiers::NONE)]);
+        assert_eq!(
+            preprocess(&mut raw, &kontext(), false, true),
+            vec![cmd::GEOMETRY_CROP_TOGGLE]
+        );
+        assert_eq!(raw.events.len(), 1);
+    }
+
+    #[test]
+    fn griff_fokus_laesst_pfeile_bei_egui() {
+        let mut raw = eingabe(vec![
+            taste(Key::ArrowRight, true, false, Modifiers::NONE),
+            taste(Key::ArrowLeft, true, false, Modifiers::SHIFT),
+            taste(Key::R, true, false, Modifiers::NONE),
+        ]);
+        let k: Vec<&str> = preprocess_keys(&mut raw, &kontext(), false, true, true)
+            .into_iter()
+            .map(|k| k.command)
+            .collect();
+        assert_eq!(k, vec![cmd::GEOMETRY_CROP_TOGGLE], "R bleibt Einzeltaste");
+        assert_eq!(raw.events.len(), 3, "der Griff verbraucht die Pfeile");
+    }
+
+    #[test]
+    fn griff_fokus_merker() {
+        let ctx = egui::Context::default();
+        let id = Id::unique("griff");
+        assert!(!handle_focused(&ctx));
+        ctx.memory_mut(|m| m.request_focus(id));
+        note_handle_focus(&ctx, id);
+        assert!(handle_focused(&ctx));
+        assert!(!slider_focused(&ctx), "kein Regler");
+        ctx.memory_mut(|m| m.request_focus(Id::unique("knopf")));
+        assert!(!handle_focused(&ctx), "Fokus woanders");
     }
 
     #[test]
@@ -295,7 +394,10 @@ mod tests {
             taste(Key::Num0, true, false, Modifiers::NONE),
             taste(Key::Z, true, false, Modifiers::COMMAND),
         ]);
-        assert_eq!(preprocess(&mut raw, &kc, false), vec![cmd::EDIT_UNDO]);
+        assert_eq!(
+            preprocess(&mut raw, &kc, false, false),
+            vec![cmd::EDIT_UNDO]
+        );
         assert_eq!(raw.events.len(), 3, "der Regler verbraucht die Pfeile");
     }
 
@@ -311,7 +413,7 @@ mod tests {
                 Modifiers::CTRL | Modifiers::ALT,
             ),
         ]);
-        let k = preprocess_keys(&mut raw, &kontext(), false);
+        let k = preprocess_keys(&mut raw, &kontext(), false, false, false);
         assert_eq!(
             k,
             vec![

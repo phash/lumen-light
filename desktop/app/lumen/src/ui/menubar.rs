@@ -68,7 +68,11 @@ pub struct MenuEntry {
 }
 
 /// Vor diesen Eintraegen steht eine Trennlinie (nur Optik).
-const SEPARATOR_BEFORE: [&str; 2] = [cmd::FILE_QUIT, cmd::EDIT_RESET_ALL];
+const SEPARATOR_BEFORE: [&str; 3] = [
+    cmd::FILE_QUIT,
+    cmd::EDIT_RESET_ALL,
+    cmd::GEOMETRY_CROP_TOGGLE,
+];
 
 /// Menueleiste aus dem Befehlsbus (Spec „Plugin-Nahtstellen“): Eintraege,
 /// Titel und Reihenfolge aus `CommandBus::menu`, Kuerzel aus

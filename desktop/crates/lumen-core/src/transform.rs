@@ -111,6 +111,17 @@ pub const IDENTITY_MAT3: UvMat3 = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
 /// Pixelraum (D⁻¹ · R · D mit D = diag(aspect, 1)). Crop und Winkel werden
 /// nicht geprueft (NaN-Winkel -> NaN-Matrix wie in TS).
 pub fn uv_transform_matrix(crop: &CropRect, angle: f64, aspect: f64) -> UvMat3 {
+    to_f32(uv_transform_matrix_f64(crop, angle, aspect))
+}
+
+/// Dieselbe Matrix in f64, vor dem Runden auf f32 (Ruling 11 N4). Reine
+/// Mathematik (Anzeige-Rechteck, Overlays) rechnet hiermit; alles, was zum
+/// Shader geht, ueber `uv_transform_matrix`.
+pub type UvMat3F64 = [f64; 9];
+
+/// `uv_transform_matrix` ohne die f32-Rundung (gleiche Rechnung, gleiche
+/// Spaltenordnung).
+pub fn uv_transform_matrix_f64(crop: &CropRect, angle: f64, aspect: f64) -> UvMat3F64 {
     let cw = crop.x1 - crop.x0;
     let ch = crop.y1 - crop.y0;
     let cx = (crop.x0 + crop.x1) / 2.0;
@@ -131,7 +142,61 @@ pub fn uv_transform_matrix(crop: &CropRect, angle: f64, aspect: f64) -> UvMat3 {
     let tx = cx - 0.5 * (m0 + m3);
     let ty = cy - 0.5 * (m1 + m4);
 
-    to_f32([m0, m1, 0.0, m3, m4, 0.0, tx, ty, 1.0])
+    [m0, m1, 0.0, m3, m4, 0.0, tx, ty, 1.0]
+}
+
+/// `apply_uv` fuer die f64-Matrix (m2, m5, m8 werden ignoriert).
+pub fn apply_uv_f64(m: &UvMat3F64, u: f64, v: f64) -> (f64, f64) {
+    (m[0] * u + m[3] * v + m[6], m[1] * u + m[4] * v + m[7])
+}
+
+/// Affine Inverse der f64-Matrix. `None` bei |det| < 1e-12 oder nicht
+/// endlicher Determinante (anders als `invert_uv_transform`, das dann die
+/// Identitaet liefert: der Aufrufer entscheidet selbst).
+pub fn invert_uv_transform_f64(m: &UvMat3F64) -> Option<UvMat3F64> {
+    let (a, b, c, d, tx, ty) = (m[0], m[1], m[3], m[4], m[6], m[7]);
+    let det = a * d - b * c;
+    if !det.is_finite() || det.abs() < SINGULAR_DET_EPS {
+        return None;
+    }
+    let inv = 1.0 / det;
+    let ai = d * inv;
+    let bi = -b * inv;
+    let ci = -c * inv;
+    let di = a * inv;
+    let txi = -(ai * tx + ci * ty);
+    let tyi = -(bi * tx + di * ty);
+    Some([ai, bi, 0.0, ci, di, 0.0, txi, tyi, 1.0])
+}
+
+/// Rechteck des Crops in Anzeige-UV des Crop-Modus (Identitaets-Crop, Winkel).
+/// Im Crop-Modus bildet `F = uv_transform_matrix_f64(IDENTITY, angle, aspect)`
+/// Anzeige-UV auf Quell-UV ab, `F(p) = 0.5 + L (p - 0.5)` mit `L = D⁻¹RD`.
+/// Der Crop-Bereich `{c + L d}` ist in Anzeige-UV genau das achsenparallele
+/// Rechteck mit Mitte `F⁻¹(c)` und unveraenderter Groesse. Es darf bei
+/// Drehung teilweise ausserhalb [0,1] liegen (gueltiger Quell-Crop).
+/// Ist `F` nicht invertierbar (NaN-Winkel), kommt der Crop unveraendert zurueck.
+pub fn crop_display_rect(crop: &CropRect, angle: f64, aspect: f64) -> CropRect {
+    let f = uv_transform_matrix_f64(&CropRect::default(), angle, aspect);
+    let Some(inv) = invert_uv_transform_f64(&f) else {
+        return *crop;
+    };
+    let w = crop.x1 - crop.x0;
+    let h = crop.y1 - crop.y0;
+    let (mx, my) = apply_uv_f64(&inv, (crop.x0 + crop.x1) / 2.0, (crop.y0 + crop.y1) / 2.0);
+    CropRect {
+        x0: mx - w / 2.0,
+        y0: my - h / 2.0,
+        x1: mx + w / 2.0,
+        y1: my + h / 2.0,
+    }
+}
+
+/// Verschiebung der Anzeige-Mitte -> Verschiebung der Quell-Mitte
+/// (linearer Teil `L = D⁻¹RD` von `F`). Bei `angle = 0` die Identitaet.
+pub fn display_delta_to_source(du: f64, dv: f64, angle: f64, aspect: f64) -> (f64, f64) {
+    let f = uv_transform_matrix_f64(&CropRect::default(), angle, aspect);
+    (f[0] * du + f[3] * dv, f[1] * du + f[4] * dv)
 }
 
 /// Rundung beim Speichern in ein `Float32Array`.

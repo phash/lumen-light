@@ -4,8 +4,12 @@
 //! Pipetten-Klick. Zoom und Schwenk aendern nur die Zeichen-Transformation,
 //! nie `dirty` (kein GPU-Render).
 
-use egui::{Color32, CursorIcon, Event, Id, PointerButton, Rect, Sense, TextureId, Ui, Vec2, pos2};
+use egui::{
+    Color32, CursorIcon, Event, Id, Painter, PointerButton, Rect, Sense, TextureId, Ui, Vec2, pos2,
+};
+use lumen_core::editor::overlay::{DragStart, HandleId};
 use lumen_core::editor::view::{self, View};
+use lumen_core::transform::AspectRatio;
 
 use super::{a11y, compare, ids};
 
@@ -19,6 +23,16 @@ pub struct ViewUi {
     pub split_x: f64,
     /// WB-Pipette aktiv.
     pub wb_picker: bool,
+    /// Crop-Modus (N4): gerendert wird mit Identitaets-Crop, nicht im
+    /// Verlauf.
+    pub crop_mode: bool,
+    /// Seitenverhaeltnis des Zuschnitts, Sitzungszustand (Builder-Ruling 12:
+    /// einzige Quelle; bleibt beim Bildwechsel).
+    pub aspect: AspectRatio,
+    /// Laufender Overlay-Zug: Griff und Zustand bei Zug-Beginn (jeder Zug
+    /// rechnet absolut ab hier). Gesetzt bei Zug-Beginn, geloescht beim
+    /// Loslassen und beim Bildwechsel.
+    pub overlay_drag: Option<(HandleId, DragStart)>,
 }
 
 impl Default for ViewUi {
@@ -28,17 +42,40 @@ impl Default for ViewUi {
             compare: false,
             split_x: 0.5,
             wb_picker: false,
+            crop_mode: false,
+            aspect: AspectRatio::Free,
+            overlay_drag: None,
         }
     }
 }
 
 impl ViewUi {
-    /// Bildwechsel: Ansicht, Pipette und Vergleich zuruecksetzen, Split
+    /// Bildwechsel: Ansicht, Pipette, Vergleich und Crop-Modus
+    /// zuruecksetzen (`Editor.tsx:745`), Split und Seitenverhaeltnis
     /// behalten.
     pub fn reset_for_new_image(&mut self) {
         self.view = View::default();
         self.wb_picker = false;
         self.compare = false;
+        self.crop_mode = false;
+        self.overlay_drag = None;
+    }
+}
+
+/// Klemmt den Schwenk nach einem Groessenwechsel des Bildes (Crop-Modus
+/// verlassen, Spec „Crop-Modus“): die Viewport-Mitte bleibt im Bildrechteck,
+/// also `|pan| <= halbe Bildgroesse` je Achse bei gleichem Zoom. Der Zoom
+/// bleibt; ein Schwenk innerhalb der Grenze bleibt unveraendert.
+pub fn clamp_pan(v: View, viewport: Rect, image: [u32; 2]) -> View {
+    let fit = view::fit_rect(to_core(viewport), image);
+    // `max(0.0)` macht aus NaN 0 (`clamp` verlangt endliche Grenzen).
+    let klemm = |i: usize| {
+        let g = (fit.size[i] * v.zoom / 2.0).max(0.0);
+        v.pan[i].clamp(-g, g)
+    };
+    View {
+        zoom: v.zoom,
+        pan: [klemm(0), klemm(1)],
     }
 }
 
@@ -111,12 +148,15 @@ pub fn register(ui: &mut Ui, rect: Rect) -> egui::Response {
 }
 
 /// Zeichnet den Viewport in den ganzen verfuegbaren Platz; `resp` ist die
-/// Anmeldung aus `register` (Klick, Ziehen, Fokus).
+/// Anmeldung aus `register` (Klick, Ziehen, Fokus). `overlay` zeichnet die
+/// Overlay-Ebene nach dem Bild und vor dem Vergleichsbalken (Spec „App“,
+/// `ui/viewport.rs`) mit dem Bildrechteck dieses Frames.
 pub fn show(
     ui: &mut Ui,
     vu: &mut ViewUi,
     input: &ViewportInput,
     resp: &egui::Response,
+    overlay: &mut dyn FnMut(&Painter, view::Rect),
 ) -> ViewportOutput {
     let rect = ui.available_rect_before_wrap();
     ui.allocate_rect(rect, Sense::hover());
@@ -172,10 +212,11 @@ pub fn show(
         }
     }
 
-    // Ziehen schwenkt (nicht mit Pipette; Balken und Bedienelemente liegen
-    // darueber und bekommen das Ziehen selbst).
+    // Ziehen schwenkt (nicht mit Pipette und nicht im Crop-Modus,
+    // `Editor.tsx:1029`; Balken und Bedienelemente liegen darueber und
+    // bekommen das Ziehen selbst). Zoom bleibt im Crop-Modus moeglich.
     let pinch = ui.input(|i| i.multi_touch().is_some_and(|m| m.num_touches >= 2));
-    if !vu.wb_picker && !pinch && resp.dragged_by(PointerButton::Primary) {
+    if !vu.wb_picker && !vu.crop_mode && !pinch && resp.dragged_by(PointerButton::Primary) {
         let d = resp.drag_delta();
         if d != Vec2::ZERO {
             vu.view = vu.view.pan_by([f64::from(d.x), f64::from(d.y)]);
@@ -196,6 +237,8 @@ pub fn show(
     if resp.hovered() {
         let icon = if vu.wb_picker {
             CursorIcon::Crosshair
+        } else if vu.crop_mode {
+            CursorIcon::Default
         } else if resp.dragged() {
             CursorIcon::Grabbing
         } else {
@@ -212,17 +255,34 @@ pub fn show(
     let (after, _) = input.after;
     match input.before {
         Some(before) if vu.compare => {
-            let c = compare::show(ui, rect, img, &mut vu.split_x, before, after, tint);
+            let mut ebene = |p: &Painter| overlay(p, img_core);
+            let c = compare::show(
+                ui,
+                rect,
+                img,
+                &mut vu.split_x,
+                (before, after),
+                tint,
+                &mut ebene,
+            );
             out.bar_focused = c.bar_focused;
         }
         _ => {
-            ui.painter_at(rect).image(
+            let painter = ui.painter_at(rect);
+            painter.image(
                 after,
                 img,
                 Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
                 tint,
             );
+            overlay(&painter, img_core);
         }
     }
     out
+}
+
+/// Bildrechteck, das `show` fuer diese Ansicht im Platz `viewport` zeichnet
+/// (fuer die Anmeldung der Overlays vor der Seitenleiste).
+pub fn image_rect(viewport: Rect, layout_size: [u32; 2], v: View) -> view::Rect {
+    view::image_rect(to_core(viewport), layout_size, v)
 }

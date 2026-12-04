@@ -16,12 +16,17 @@ use egui_kittest::kittest::NodeT;
 use lumen::app::{AppDeps, LumenApp};
 use lumen::clock::FakeClock;
 use lumen::events::AppEvent;
-use lumen::render::{FakeHandle, FakeRenderer, ReadbackRequest, RenderError, Target};
-use lumen::session::Stage;
+use lumen::render::{
+    FakeHandle, FakeRenderer, ReadbackRequest, RenderCall, RenderError, Renderer, Target,
+};
+use lumen::session::{BannerKind, Stage};
+use lumen::strings;
 use lumen::ui::ids;
 use lumen_core::adjustments::AdjustmentKey;
-use lumen_core::editor::AdjustmentsInput;
 use lumen_core::editor::keys::cmd;
+use lumen_core::editor::{AdjustmentsInput, LensPartial};
+use lumen_core::mask::{LocalAdjKey, MaskKind};
+use lumen_core::transform::{AspectRatio, CropRect, crop_output_size};
 use lumen_gpu::ReadbackData;
 use lumen_raw::{
     Claim, DecodeMode, Decoder, DecoderRegistry, ImageSink, PixelFormat, RawError, RawMeta,
@@ -448,7 +453,7 @@ fn pipette_klick_innerhalb_ein_schritt() {
 fn pipette_lesefehler_aus_ohne_aenderung() {
     let (mut t, _d) = bearbeitbar("vp-pipette-fehler");
     let vor = t.h.state().state().adjustments.clone();
-    t.fake.script_readback(Err(RenderError("kaputt".into())));
+    t.fake.script_readback(Err(RenderError::new("kaputt")));
     t.app().dispatch(cmd::VIEW_WB_PICKER).unwrap();
     t.step();
     let c = t.bild().center();
@@ -844,4 +849,349 @@ fn vergleich_nur_bearbeitbar() {
         assert_eq!(checked, 1, "LUMEN_REQUIRE_FIXTURES: geprueft");
     }
     eprintln!("vergleich_nur_bearbeitbar: HE geprueft {checked}");
+}
+
+// ----- Geometrie und Masken im Render-Pfad (N4 Task 12) -----
+
+fn zuschnitt(x0: f64, y0: f64, x1: f64, y1: f64) -> CropRect {
+    CropRect { x0, y0, x1, y1 }
+}
+
+/// Ziel-Textur (ID, Groesse) der Attrappe.
+fn ziel(t: &T, z: Target) -> (egui::TextureId, [u32; 2]) {
+    t.h.state()
+        .renderer()
+        .texture(z)
+        .unwrap_or_else(|| panic!("kein Ziel {z:?}"))
+}
+
+/// Erwartete Ausgabegroesse eines Zuschnitts auf `quelle`.
+fn ausgabe(quelle: [u32; 2], c: &CropRect) -> [u32; 2] {
+    let s = crop_output_size(quelle[0], quelle[1], c);
+    [s.width, s.height]
+}
+
+fn neue_aufrufe(t: &T, n0: usize) -> Vec<RenderCall> {
+    t.fake.calls()[n0..].to_vec()
+}
+
+#[test]
+fn crop_modus_rendert_identitaet() {
+    let (mut t, _d) = bearbeitbar("vp-crop-identitaet");
+    let (id, proxy) = ziel(&t, Target::Full);
+    let c = zuschnitt(0.1, 0.2, 0.6, 0.7);
+    t.app().set_crop_rect(c);
+    t.ruhe();
+    assert_eq!(ziel(&t, Target::Full), (id, ausgabe(proxy, &c)));
+    let n0 = t.fake.calls().len();
+    t.app().set_crop_mode(true);
+    t.step();
+    let neu = neue_aufrufe(&t, n0);
+    assert_eq!(neu.len(), 1, "{neu:?}");
+    assert_eq!(neu[0].target, Target::Full);
+    assert_eq!(neu[0].params.geometry.crop, CropRect::default());
+    assert_eq!(neu[0].size, proxy);
+    assert_eq!(ziel(&t, Target::Full), (id, proxy));
+    assert_eq!(
+        t.h.state().develop_params(false).geometry.crop,
+        CropRect::default()
+    );
+    // Der gespeicherte Zuschnitt bleibt.
+    assert_eq!(t.h.state().state().crop_rect, c);
+}
+
+#[test]
+fn verlassen_aendert_zielgroesse() {
+    let (mut t, _d) = bearbeitbar("vp-crop-verlassen");
+    let (id, proxy) = ziel(&t, Target::Full);
+    t.app().set_crop_mode(true);
+    t.step();
+    let c = zuschnitt(0.0, 0.0, 0.5, 0.8);
+    t.app().set_crop_rect(c);
+    t.ruhe();
+    assert_eq!(
+        ziel(&t, Target::Full).1,
+        proxy,
+        "Crop im Modus aendert die Groesse"
+    );
+    let n0 = t.fake.calls().len();
+    t.app().set_crop_mode(false);
+    t.step();
+    let neu = neue_aufrufe(&t, n0);
+    assert_eq!(neu.len(), 1, "{neu:?}");
+    assert_eq!(neu[0].params.geometry.crop, c);
+    assert_eq!(neu[0].size, ausgabe(proxy, &c));
+    assert_eq!(ziel(&t, Target::Full), (id, ausgabe(proxy, &c)));
+    // Das Bildrechteck folgt dem Seitenverhaeltnis der neuen Groesse.
+    t.step();
+    let b = t.bild();
+    let s = ausgabe(proxy, &c);
+    let soll = f64::from(s[0]) / f64::from(s[1]);
+    assert!((f64::from(b.width() / b.height()) - soll).abs() < 0.02);
+}
+
+#[test]
+fn undo_crop_wechselt_zielgroesse_und_vorher() {
+    let (mut t, _d) = bearbeitbar("vp-crop-undo");
+    let (id, proxy) = ziel(&t, Target::Full);
+    let (vorher_id, _) = ziel(&t, Target::Before);
+    t.app().dispatch(cmd::VIEW_COMPARE).unwrap();
+    t.step();
+    let c = zuschnitt(0.2, 0.1, 0.9, 0.6);
+    t.app().set_crop_rect(c);
+    t.ruhe();
+    assert_eq!(ziel(&t, Target::Full).1, ausgabe(proxy, &c));
+    assert_eq!(ziel(&t, Target::Before), (vorher_id, ausgabe(proxy, &c)));
+    let n0 = t.fake.calls().len();
+    t.app().undo();
+    t.step();
+    let neu = neue_aufrufe(&t, n0);
+    let full = neu.iter().find(|c| c.target == Target::Full).expect("Full");
+    assert_eq!(full.size, proxy);
+    let vorher = neu
+        .iter()
+        .find(|c| c.target == Target::Before)
+        .expect("Vorher nach Undo nicht neu gerendert");
+    assert!(vorher.params.bypass);
+    assert_eq!(vorher.params.geometry.crop, CropRect::default());
+    assert_eq!(vorher.size, proxy);
+    assert_eq!(ziel(&t, Target::Full), (id, proxy));
+    assert_eq!(ziel(&t, Target::Before), (vorher_id, proxy));
+    assert!(!t.h.state().before_dirty());
+}
+
+#[test]
+fn undo_waehrend_zug_im_crop_modus() {
+    let (mut t, _d) = bearbeitbar("vp-crop-undo-zug");
+    let (id, proxy) = ziel(&t, Target::Full);
+    let (vorher_id, _) = ziel(&t, Target::Before);
+    let a = zuschnitt(0.1, 0.1, 0.7, 0.9);
+    let b = zuschnitt(0.3, 0.2, 0.8, 0.6);
+    t.app().set_crop_rect(a);
+    t.ruhe();
+    t.app().set_crop_rect(b);
+    t.ruhe();
+    t.app().set_crop_mode(true);
+    t.app().dispatch(cmd::VIEW_COMPARE).unwrap();
+    t.step();
+    t.step();
+    assert_eq!(ziel(&t, Target::Full), (id, proxy));
+    assert!(!t.h.state().before_dirty());
+    // Zug an der Belichtung laeuft (Zeiger bleibt unten).
+    let spur = by_test_id(&t.h, &ids::slider(AdjustmentKey::Exposure)).rect();
+    let p = spur.center();
+    t.zeiger(p);
+    t.knopf(p, true);
+    for k in 1..=3 {
+        t.zeiger(p + vec2(6.0 * k as f32, 0.0));
+    }
+    assert!(t.h.state().drag_active(), "Testaufbau: kein Zug");
+    assert_ne!(t.h.state().state().adjustments.exposure, 0.0);
+    let n0 = t.fake.calls().len();
+    // Strg+Z zweimal: erst der laufende Schub, dann der Zuschnitt B.
+    t.taste(egui::Key::Z, Modifiers::CTRL);
+    t.taste(egui::Key::Z, Modifiers::CTRL);
+    assert!(t.h.state().drag_active(), "Zug laeuft nach Undo weiter");
+    assert_eq!(t.h.state().state().adjustments.exposure, 0.0);
+    assert_eq!(t.h.state().state().crop_rect, a);
+    let neu = neue_aufrufe(&t, n0);
+    let vorher = neu
+        .iter()
+        .find(|c| c.target == Target::Before)
+        .expect("Vorher nach Undo nicht neu gerendert");
+    assert!(vorher.params.bypass);
+    assert_eq!(vorher.size, proxy, "Crop-Modus: Vorher in Proxy-Groesse");
+    assert!(
+        neu.iter()
+            .all(|c| c.params.geometry.crop == CropRect::default()),
+        "Crop-Modus rendert mit Identitaet: {neu:?}"
+    );
+    assert!(!t.h.state().before_dirty());
+    assert_eq!(
+        ziel(&t, Target::Full),
+        (id, proxy),
+        "ID oder Groesse gewechselt"
+    );
+    assert_eq!(ziel(&t, Target::Before), (vorher_id, proxy));
+    // Zug zu Ende, Modus verlassen: Groesse nach dem wiederhergestellten Crop.
+    t.knopf(p + vec2(18.0, 0.0), false);
+    t.step();
+    t.app().set_crop_mode(false);
+    t.step();
+    assert!(!t.h.state().drag_active());
+    assert_eq!(ziel(&t, Target::Full), (id, ausgabe(proxy, &a)));
+    assert_eq!(ziel(&t, Target::Before), (vorher_id, ausgabe(proxy, &a)));
+}
+
+#[test]
+fn pipette_nach_crop_trifft_texel() {
+    let (mut t, _d) = bearbeitbar("vp-crop-pipette");
+    let (_, proxy) = ziel(&t, Target::Full);
+    let c = zuschnitt(0.5, 0.5, 1.0, 1.0);
+    t.app().set_crop_rect(c);
+    t.ruhe();
+    let groesse = ausgabe(proxy, &c);
+    assert_eq!(ziel(&t, Target::Full).1, groesse);
+    t.fake
+        .script_readback(Ok(readback(1, 1, [120, 120, 120, 255])));
+    t.app().dispatch(cmd::VIEW_WB_PICKER).unwrap();
+    t.step();
+    let b = t.bild();
+    // Rechte untere Ecke des Bildrechtecks (knapp innen) = letzter Texel.
+    t.klick(pos2(b.max.x - 0.25, b.max.y - 0.25));
+    t.ruhe();
+    let anfragen = t.fake.readback_requests();
+    assert_eq!(anfragen.len(), 1);
+    let (ziel_t, ReadbackRequest::Texel([x, y])) = anfragen[0] else {
+        panic!("kein Texel: {anfragen:?}");
+    };
+    assert_eq!(ziel_t, Target::Full);
+    assert_eq!([x, y], [groesse[0] - 1, groesse[1] - 1]);
+}
+
+#[test]
+fn gleiche_parameter_kein_render() {
+    let (mut t, _d) = bearbeitbar("vp-gleich-kein-render");
+    let n0 = t.fake.calls().len();
+    t.app().set_bypass(true);
+    t.app().set_bypass(false);
+    t.step();
+    t.step();
+    assert_eq!(neue_aufrufe(&t, n0), vec![], "gleiche Parameter");
+    // Crop-Ziehen im Crop-Modus aendert die Parameter nicht.
+    t.app().set_crop_mode(true);
+    t.step();
+    let n1 = t.fake.calls().len();
+    t.app().set_crop_rect(zuschnitt(0.1, 0.1, 0.5, 0.5));
+    t.step();
+    t.app().set_crop_rect(zuschnitt(0.2, 0.1, 0.6, 0.5));
+    t.ruhe();
+    assert_eq!(neue_aufrufe(&t, n1), vec![], "Crop-Ziehen im Modus");
+}
+
+#[test]
+fn maskenauswahl_kein_render() {
+    let (mut t, _d) = bearbeitbar("vp-maskenauswahl");
+    let a = t.app().add_mask(MaskKind::Linear).unwrap();
+    t.app().add_mask(MaskKind::Radial).unwrap();
+    t.ruhe();
+    let letzte = t.fake.calls().last().cloned().unwrap();
+    assert_eq!(letzte.params.masks.len(), 2, "Masken im Render");
+    let n0 = t.fake.calls().len();
+    t.app().select_mask(Some(&a));
+    t.step();
+    t.app().select_mask(None);
+    t.ruhe();
+    assert_eq!(neue_aufrufe(&t, n0), vec![]);
+}
+
+#[test]
+fn seitenverhaeltnis_kein_render() {
+    let (mut t, _d) = bearbeitbar("vp-seitenverhaeltnis");
+    t.app().set_crop_mode(true);
+    t.step();
+    let n0 = t.fake.calls().len();
+    t.app().set_aspect(AspectRatio::Square);
+    t.ruhe();
+    assert_eq!(t.h.state().view_ui().aspect, AspectRatio::Square);
+    assert_eq!(neue_aufrufe(&t, n0), vec![]);
+}
+
+#[test]
+fn maskenaenderung_ohne_vorher_dirty() {
+    let (mut t, _d) = bearbeitbar("vp-maske-vorher");
+    t.app().dispatch(cmd::VIEW_COMPARE).unwrap();
+    t.step();
+    assert!(!t.h.state().before_dirty());
+    let n0 = t.fake.calls().len();
+    let id = t.app().add_mask(MaskKind::Radial).unwrap();
+    t.step();
+    t.app()
+        .set_mask_local_adjustment(&id, LocalAdjKey::Exposure, 0.5);
+    t.step();
+    let neu = neue_aufrufe(&t, n0);
+    assert_eq!(neu.len(), 2, "{neu:?}");
+    assert!(neu.iter().all(|c| c.target == Target::Full));
+    assert_eq!(neu[1].params.masks[0].local_adj.exposure, 0.5);
+    assert!(!t.h.state().before_dirty());
+    // Eine Geometrie-Aenderung rendert die Vorher-Seite neu.
+    let n1 = t.fake.calls().len();
+    t.app().set_lens_correction(LensPartial {
+        distortion: Some(-0.3),
+        ..LensPartial::default()
+    });
+    t.step();
+    let neu = neue_aufrufe(&t, n1);
+    let vorher = neu.iter().find(|c| c.target == Target::Before).unwrap();
+    assert_eq!(vorher.params.geometry.lens.distortion, -0.3);
+}
+
+#[test]
+fn schwenk_nach_crop_geklemmt() {
+    let (mut t, _d) = bearbeitbar("vp-schwenk-klemmen");
+    t.app().set_crop_mode(true);
+    t.app().set_crop_rect(zuschnitt(0.0, 0.0, 0.3, 1.0));
+    t.app().view_ui_mut().view.zoom = 3.0;
+    t.ruhe();
+    let alt = t.bild();
+    // Schwenk an den rechten Rand des grossen Bildes.
+    let pan_alt = f64::from(alt.width() / 2.0) - 2.0;
+    t.app().view_ui_mut().view.pan = [pan_alt, 0.0];
+    t.step();
+    t.app().set_crop_mode(false);
+    t.step();
+    t.step();
+    let neu = t.bild();
+    let v = t.h.state().view_ui().view;
+    assert_eq!(v.zoom, 3.0, "Zoom bleibt");
+    let grenze = f64::from(neu.width() / 2.0);
+    assert!(grenze < pan_alt, "Testaufbau: neues Bild nicht schmaler");
+    assert!(
+        (v.pan[0] - grenze).abs() < 1e-3,
+        "Schwenk {} nicht auf {grenze} geklemmt",
+        v.pan[0]
+    );
+    assert_eq!(v.pan[1], 0.0);
+}
+
+#[test]
+fn oom_banner_bei_zielanlage() {
+    let (mut t, _d) = bearbeitbar("vp-oom");
+    let (id, proxy) = ziel(&t, Target::Full);
+    t.app().set_crop_mode(true);
+    t.app().set_crop_rect(zuschnitt(0.1, 0.1, 0.6, 0.6));
+    t.ruhe();
+    t.fake.script_target_oom();
+    t.app().set_crop_mode(false);
+    t.step();
+    let fehler: Vec<_> =
+        t.h.state()
+            .banners()
+            .iter()
+            .filter(|b| b.kind == BannerKind::Error)
+            .collect();
+    assert_eq!(fehler.len(), 1, "{fehler:?}");
+    assert!(
+        fehler[0].text.starts_with(strings::CROP_OOM),
+        "{}",
+        fehler[0].text
+    );
+    assert!(t.h.state().view_ui().crop_mode, "Crop-Modus bleibt an");
+    assert_eq!(ziel(&t, Target::Full), (id, proxy), "alte Ziele bleiben");
+    // Kein Dauerversuch: ohne Aenderung kein weiterer Render.
+    let n0 = t.fake.calls().len();
+    t.ruhe();
+    assert_eq!(neue_aufrufe(&t, n0), vec![]);
+    // Der echte Renderer meldet den Fehlerbereich als `GpuError::OutOfMemory`.
+    let e = RenderError::from(lumen_gpu::GpuError::OutOfMemory("weg".into()));
+    assert!(e.oom);
+    assert_eq!(
+        e.text,
+        format!(
+            "{}{}weg{}",
+            strings::CROP_OOM,
+            strings::DETAILS_PREFIX,
+            strings::DETAILS_SUFFIX
+        )
+    );
 }

@@ -144,7 +144,6 @@ fn typfehler_bekannter_schluessel_ist_defekt() {
             v.as_object_mut().unwrap().remove("writer");
         },
         |v| v["editState"]["adjustments"]["processVersion"] = json!(3),
-        |v| v["editState"]["masks"] = json!([{ "type": "keil", "mask": {}, "localAdj": {} }]),
     ] {
         let p = mit(f);
         assert!(ist_defekt(&p), "{p:?}");
@@ -221,4 +220,147 @@ fn pydantic_namen_werden_gelesen() {
         mit(|v| v["editState"]["adjustments"]["noise_reduction"] = json!(0)),
         Parsed::Newer
     );
+}
+
+// --- N4: Leseregel „unbekannter Tag = neuere Version“ (Spec „Begleitdatei“) ---
+
+fn mit_masken(masken: Value) -> Parsed {
+    mit(move |v| v["editState"]["masks"] = masken)
+}
+
+fn linear_json(i: usize) -> Value {
+    let f = i as f64;
+    json!({
+        "type": "linear",
+        "mask": { "p1": { "u": 0.1 + 0.2 * f, "v": 0.05 }, "p2": { "u": 0.9 - 0.2 * f, "v": 0.95 }, "feather": 0.3 },
+        "localAdj": { "exposure": 0.2 * (f + 1.0), "contrast": 0.1, "saturation": -0.1, "temperature": 0.05 }
+    })
+}
+
+fn radial_json(i: usize) -> Value {
+    let f = i as f64;
+    json!({
+        "type": "radial",
+        "mask": { "center": { "u": 0.4 + 0.05 * f, "v": 0.5 }, "rx": 0.45, "ry": 0.4, "feather": 0.5 },
+        "localAdj": { "exposure": 0.3, "contrast": -0.1, "saturation": 0.2, "temperature": -0.1 }
+    })
+}
+
+#[test]
+fn unbekannter_tag_ist_neuer() {
+    let p = mit_masken(json!([{ "type": "raster", "localAdj": { "exposure": 0.2 } }]));
+    assert_eq!(p, Parsed::Newer);
+    // Auch neben bekannten Masken und ohne jeden weiteren Schluessel.
+    let p = mit_masken(json!([linear_json(0), { "type": "keil", "mask": {}, "localAdj": {} }]));
+    assert_eq!(p, Parsed::Newer);
+    assert_eq!(mit_masken(json!([{ "type": "raster" }])), Parsed::Newer);
+}
+
+#[test]
+fn unbekannter_tag_mit_fremden_schluesseln_ist_neuer() {
+    let p = mit_masken(json!([{
+        "type": "raster",
+        "raster": { "id": "motiv-1", "w": 512, "h": 341 },
+        "localAdj": { "exposure": 0.2, "clarity": 0.1 }
+    }]));
+    assert_eq!(p, Parsed::Newer);
+}
+
+#[test]
+fn tag_als_zahl_ist_defekt() {
+    for tag in [
+        json!(3),
+        json!(null),
+        json!(true),
+        json!(["linear"]),
+        json!({ "art": "linear" }),
+    ] {
+        let mut m = linear_json(0);
+        m["type"] = tag.clone();
+        let p = mit_masken(json!([m]));
+        assert!(ist_defekt(&p), "{tag}: {p:?}");
+    }
+}
+
+#[test]
+fn tag_fehlt_ist_defekt() {
+    for basis in [linear_json(0), radial_json(0)] {
+        let mut m = basis;
+        m.as_object_mut().unwrap().remove("type");
+        let p = mit_masken(json!([m]));
+        assert!(ist_defekt(&p), "{p:?}");
+    }
+}
+
+#[test]
+fn bekannte_tags_unveraendert() {
+    for m in [linear_json(1), radial_json(2)] {
+        let p = mit_masken(json!([m.clone()]));
+        let Parsed::Ok(f) = p else {
+            panic!("{m}: {p:?}")
+        };
+        assert_eq!(f.edit_state.masks.len(), 1);
+    }
+    // Bekannter Tag: fremder Schluessel im Zweig bleibt „neuer“, Typfehler
+    // bleibt „defekt“ (wie vor N4).
+    let mut m = linear_json(0);
+    m["mask"] = json!({ "center": { "u": 0.5, "v": 0.5 }, "rx": 0.2, "ry": 0.2, "feather": 0.1 });
+    assert_eq!(
+        mit_masken(json!([m])),
+        Parsed::Newer,
+        "rx am Verlauf ist unbekannt"
+    );
+    let mut m = radial_json(0);
+    m["mask"]["rx"] = json!("breit");
+    assert!(ist_defekt(&mit_masken(json!([m]))));
+}
+
+#[test]
+fn web_stand_4_plus_4_rundreise() {
+    let masken: Vec<Value> = (0..4)
+        .map(linear_json)
+        .chain((0..4).map(radial_json))
+        .collect();
+    let p = mit(|v| {
+        let es = v["editState"].as_object_mut().unwrap();
+        es.insert("masks".into(), Value::Array(masken.clone()));
+        es.insert("crop".into(), Value::Null);
+        es.remove("straightenAngle");
+        es.insert("straighten_angle".into(), json!(0.05));
+        es.insert(
+            "lensCorrection".into(),
+            json!({ "distortion": -0.7, "vignette": 0.3, "tca_r": 0.6, "tcaB": -0.6 }),
+        );
+    });
+    let Parsed::Ok(f) = p else { panic!("{p:?}") };
+    assert_eq!(f.edit_state.masks.len(), 8);
+    assert_eq!(f.edit_state.straighten_angle, 0.05);
+    let lens = f.edit_state.lens_correction.unwrap();
+    assert_eq!((lens.tca_r, lens.tca_b), (0.6, -0.6));
+    // Reihenfolge der Masken bleibt.
+    let wieder: Value = serde_json::from_slice(&lumen_sidecar::to_bytes(&f)).unwrap();
+    assert_eq!(wieder["editState"]["masks"], Value::Array(masken));
+    // Zweite Runde stabil.
+    let b1 = lumen_sidecar::to_bytes(&f);
+    let Parsed::Ok(f2) = parse(&b1) else {
+        panic!("zweite Runde")
+    };
+    assert_eq!(lumen_sidecar::to_bytes(&f2), b1);
+}
+
+#[test]
+fn n3_datei_mit_masken_unveraendert() {
+    // Eine von N3 geschriebene Datei (to_bytes) mit Masken: Bytes rein ->
+    // parse -> to_bytes gleich.
+    let mut v = common::beispiel_json();
+    v["editState"]["masks"] = json!([linear_json(0), radial_json(1), linear_json(3)]);
+    let Parsed::Ok(datei) = parse(&common::bytes(&v)) else {
+        panic!("Ausgangsdatei")
+    };
+    let bytes = lumen_sidecar::to_bytes(&datei);
+    let Parsed::Ok(gelesen) = parse(&bytes) else {
+        panic!("gelesen")
+    };
+    assert_eq!(gelesen, datei);
+    assert_eq!(lumen_sidecar::to_bytes(&gelesen), bytes);
 }

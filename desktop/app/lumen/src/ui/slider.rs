@@ -318,7 +318,11 @@ fn track(ui: &mut Ui, a: &SliderArgs<'_>, rect: Rect) -> SliderOutput {
         n.set_min_numeric_value(spec.min);
         n.set_max_numeric_value(spec.max);
         n.set_numeric_value_step(spec.step);
-        n.set_value(view.value_text.clone());
+        n.set_value(
+            view.a11y_value
+                .clone()
+                .unwrap_or_else(|| view.value_text.clone()),
+        );
         n.set_orientation(Orientation::Horizontal);
         if let Some(t) = &view.tooltip {
             n.set_description(t.to_string());

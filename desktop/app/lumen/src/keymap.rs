@@ -16,7 +16,7 @@ pub struct Conflict {
     pub chord: Chord,
     pub proposed: String,
     pub source: String,
-    /// Eingebaute Befehls-ID oder der Text aus `RESERVED` („N4 Crop“).
+    /// Eingebaute Befehls-ID oder der Text aus `RESERVED` („N7 Presets“).
     pub reason: String,
 }
 
@@ -208,7 +208,6 @@ mod tests {
     #[test]
     fn reservierte_tasten_bekannt() {
         for (chord, grund) in [
-            (Chord::plain(EdKey::R), "N4 Crop"),
             (Chord::plain(EdKey::P), "N7 Presets"),
             (Chord::ctrl(EdKey::E), "N8 Export"),
         ] {
@@ -221,6 +220,15 @@ mod tests {
             assert!(!km.accept(&chord, "plugin.x.foo"));
             assert_eq!(km.resolve(&chord), None);
         }
+        // N4: R ist echte Belegung statt Reservierung.
+        let r = Chord::plain(EdKey::R);
+        let mut km = Keymap::builtin();
+        assert_eq!(km.resolve(&r), Some(cmd::GEOMETRY_CROP_TOGGLE));
+        km.propose(r, "plugin.x.foo".into(), "x".into());
+        let k = km.conflicts();
+        assert_eq!(k.len(), 1);
+        assert_eq!(k[0].reason, cmd::GEOMETRY_CROP_TOGGLE);
+        assert_eq!(km.resolve(&r), Some(cmd::GEOMETRY_CROP_TOGGLE));
     }
 
     #[test]
