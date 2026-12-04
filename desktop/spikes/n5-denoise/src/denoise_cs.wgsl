@@ -1,4 +1,6 @@
 // Spike N5 Task 1: Compute-Variante des Starlet-Vorpasses (Ruling 4),
+// Runde 2: Garrote (mode) ja, kantengefuehrter Chroma-Schutz nein (Compute ist
+// seit Runde 1 verworfen, nur Diagnose).
 // separiert mit Workgroup-Shared-Memory je Stufe. cs_h: 64x4-Kachel plus
 // Rand 2*s links/rechts; cs_v: 4x64-Kachel plus Rand 2*s oben/unten
 // (s <= 16 -> hoechstens 4 * 128 Texel). Der Akkumulator laeuft im
@@ -11,7 +13,8 @@ struct Level {
   gains: vec4<f32>,
   step: u32,
   level: u32,
-  _p0: u32,
+  // Runde 2: 1 = Garrote, 0 = Soft-Threshold.
+  mode: u32,
   _p1: u32,
 }
 
@@ -56,6 +59,14 @@ fn sig(ch: u32, k: u32) -> f32 {
   return lv.sigma[i / 4u][i % 4u];
 }
 
+// Runde 2: mode 1 = nicht-negative Garrote d * max(0, 1 - t^2/d^2), 0 = Soft.
+fn thresh(d: vec3<f32>, t: vec3<f32>) -> vec3<f32> {
+  if (lv.mode == 1u) {
+    return select(d - t * t / d, vec3<f32>(0.0), abs(d) <= t);
+  }
+  return sign(d) * max(abs(d) - t, vec3<f32>(0.0));
+}
+
 fn shrink(d: vec3<f32>, yc: f32) -> vec3<f32> {
   let pos = clamp(clamp(linear_to_srgb1(yc), 0.0, 1.0) * 8.0 - 0.5, 0.0, 7.0);
   let fi = floor(pos);
@@ -68,7 +79,7 @@ fn shrink(d: vec3<f32>, yc: f32) -> vec3<f32> {
     mix(sig(2u, i0), sig(2u, i1), f),
   );
   let t = vec3<f32>(lv.gains.x * s.x, lv.gains.y * s.y, lv.gains.y * s.z);
-  return sign(d) * max(abs(d) - t, vec3<f32>(0.0));
+  return thresh(d, t);
 }
 
 fn h_pass(conv: bool, wg: vec3<u32>, lid: vec3<u32>, li: u32) {

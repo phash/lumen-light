@@ -13,7 +13,8 @@ struct Level {
   gains: vec4<f32>,
   step: u32,
   level: u32,
-  _p0: u32,
+  // Runde 2: 1 = Garrote, 0 = Soft-Threshold.
+  mode: u32,
   _p1: u32,
 }
 
@@ -83,25 +84,67 @@ fn sigma3(yc: f32) -> vec3<f32> {
   );
 }
 
-fn shrink_s(d: vec3<f32>, s: vec3<f32>) -> vec3<f32> {
-  let t = vec3<f32>(lv.gains.x * s.x, lv.gains.y * s.y, lv.gains.y * s.z);
+// Runde 2: mode 1 = nicht-negative Garrote d * max(0, 1 - t^2/d^2), 0 = Soft.
+fn thresh(d: vec3<f32>, t: vec3<f32>) -> vec3<f32> {
+  if (lv.mode == 1u) {
+    return select(d - t * t / d, vec3<f32>(0.0), abs(d) <= t);
+  }
   return sign(d) * max(abs(d) - t, vec3<f32>(0.0));
 }
 
-// Soft-Threshold mit sigma linear zwischen den Klassenmitten (Ruling 5).
+// Runde 2: Schwellen je Kanal; Chroma mal Schutzfaktor m (Kantenfuehrung).
+fn shrink_s(d: vec3<f32>, s: vec3<f32>) -> vec3<f32> {
+  return shrink_m(d, s, 1.0);
+}
+
+fn shrink_m(d: vec3<f32>, s: vec3<f32>, m: f32) -> vec3<f32> {
+  let t = vec3<f32>(lv.gains.x * s.x, lv.gains.y * s.y * m, lv.gains.y * s.z * m);
+  return thresh(d, t);
+}
+
+// Soft-Threshold/Garrote mit sigma linear zwischen den Klassenmitten (Ruling 5).
 fn shrink(d: vec3<f32>, yc: f32) -> vec3<f32> {
-  let pos = clamp(clamp(linear_to_srgb1(yc), 0.0, 1.0) * 8.0 - 0.5, 0.0, 7.0);
-  let fi = floor(pos);
-  let i0 = u32(fi);
-  let i1 = min(i0 + 1u, 7u);
-  let f = pos - fi;
-  let s = vec3<f32>(
-    mix(sig(0u, i0), sig(0u, i1), f),
-    mix(sig(1u, i0), sig(1u, i1), f),
-    mix(sig(2u, i0), sig(2u, i1), f),
-  );
-  let t = vec3<f32>(lv.gains.x * s.x, lv.gains.y * s.y, lv.gains.y * s.z);
-  return sign(d) * max(abs(d) - t, vec3<f32>(0.0));
+  return shrink_s(d, sigma3(yc));
+}
+
+// Runde 2, Spec Punkt 5: kantengefuehrter Chroma-Schutz. Fuehrung = Differenz
+// von c_{i-1} im Abstand +-2s (waagerecht, senkrecht), je Kanal normiert mit
+// g_i * sigma (gains.z = 1/g_i), E = Maximum ueber Y, Cb, Cr; Faktor
+// 1 - smoothstep(E0, 2 E0, E) mit E0 = gains.w (0 = aus).
+fn guide_m(l: vec3<f32>, r: vec3<f32>, u: vec3<f32>, dn: vec3<f32>, s: vec3<f32>) -> f32 {
+  let dx = r - l;
+  let dy = dn - u;
+  let n = sqrt(dx * dx + dy * dy) * lv.gains.z;
+  let e3 = select(vec3<f32>(0.0), n / max(s, vec3<f32>(1e-30)), s > vec3<f32>(0.0));
+  let e = max(e3.x, max(e3.y, e3.z));
+  let e0 = lv.gains.w;
+  let t = clamp((e - e0) / e0, 0.0, 1.0);
+  return 1.0 - t * t * (3.0 - 2.0 * t);
+}
+
+// Schutzfaktor fuer Stufe 1 (tex = Quelle, sRGB) bzw. Stufe > 1 (c_{i-1}).
+fn guide_src(t: texture_2d<f32>, p: vec2<i32>, s: vec3<f32>) -> f32 {
+  if (lv.gains.w <= 0.0) {
+    return 1.0;
+  }
+  let o = i32(lv.step) * 2;
+  return guide_m(
+    src_ycc(t, p - vec2<i32>(o, 0)), src_ycc(t, p + vec2<i32>(o, 0)),
+    src_ycc(t, p - vec2<i32>(0, o)), src_ycc(t, p + vec2<i32>(0, o)), s);
+}
+
+fn ld(t: texture_2d<f32>, p: vec2<i32>) -> vec3<f32> {
+  return textureLoad(t, clamp_px(t, p), 0).rgb;
+}
+
+fn guide_c(t: texture_2d<f32>, p: vec2<i32>, s: vec3<f32>) -> f32 {
+  if (lv.gains.w <= 0.0) {
+    return 1.0;
+  }
+  let o = i32(lv.step) * 2;
+  return guide_m(
+    ld(t, p - vec2<i32>(o, 0)), ld(t, p + vec2<i32>(o, 0)),
+    ld(t, p - vec2<i32>(0, o)), ld(t, p + vec2<i32>(0, o)), s);
 }
 
 struct VsOut {
@@ -159,9 +202,10 @@ fn fs_v1(vin: VsOut) -> V1Out {
   let p = vec2<i32>(vin.pos.xy);
   let c1 = vertical(p);
   let c0 = src_ycc(tex_b, p);
+  let s = sigma3(c1.x);
   var o: V1Out;
   o.c = vec4<f32>(c1, 0.0);
-  o.d = vec4<f32>(shrink(c0 - c1, c1.x), 0.0);
+  o.d = vec4<f32>(shrink_m(c0 - c1, s, guide_src(tex_b, p, s)), 0.0);
   o.cls = c1.x;
   return o;
 }
@@ -176,10 +220,10 @@ fn fs_v(vin: VsOut) -> VOut {
   let p = vec2<i32>(vin.pos.xy);
   let ci = vertical(p);
   let cp = textureLoad(tex_b, p, 0).rgb;
-  let yc = textureLoad(tex_c, p, 0).r;
+  let s = sigma3(textureLoad(tex_c, p, 0).r);
   var o: VOut;
   o.c = vec4<f32>(ci, 0.0);
-  o.d = vec4<f32>(shrink(cp - ci, yc), 0.0);
+  o.d = vec4<f32>(shrink_m(cp - ci, s, guide_c(tex_b, p, s)), 0.0);
   return o;
 }
 
@@ -208,7 +252,7 @@ fn fs_v1b(vin: VsOut) -> V1bOut {
   let s = sigma3(c1.x);
   var o: V1bOut;
   o.c = vec4<f32>(c1, 0.0);
-  o.d = vec4<f32>(shrink_s(c0 - c1, s), 0.0);
+  o.d = vec4<f32>(shrink_m(c0 - c1, s, guide_src(tex_b, p, s)), 0.0);
   o.s = vec4<f32>(s, 0.0);
   return o;
 }
@@ -221,6 +265,6 @@ fn fs_vb(vin: VsOut) -> VOut {
   let s = textureLoad(tex_c, p, 0).rgb;
   var o: VOut;
   o.c = vec4<f32>(ci, 0.0);
-  o.d = vec4<f32>(shrink_s(cp - ci, s), 0.0);
+  o.d = vec4<f32>(shrink_m(cp - ci, s, guide_c(tex_b, p, s)), 0.0);
   return o;
 }

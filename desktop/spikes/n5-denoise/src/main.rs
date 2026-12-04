@@ -12,8 +12,14 @@
 //! - `raw <datei> <ordner>`: Sicht-Ausgaben (1024er-Quelle) als PNG + RGBA.
 //! - `cmp <ordner-a> <ordner-b>`: Abweichung der RGBA-Ausgaben (Treiber).
 //!
+//! - `sigma-raw <dateien>` (Runde 2): sigma Streifenbild und RAW-Proxys,
+//!   Runde-1-MAD gegen Schwachtextur-Schaetzung.
+//!
 //! Faktoren per Umgebung ueberschreibbar: `N5_LG`, `N5_CG`, `N5_DG`,
-//! `N5_MIN_SAMPLES`.
+//! `N5_MIN_SAMPLES` (Runde 2: Standard 8000).
+//! Runde 2 (Manuel A): `N5_SHRINK=soft` (sonst Garrote), `N5_EST=mad` (sonst
+//! Schwachtextur), `N5_WT_Q` (0,25), `N5_WT_CAP=0` (Rauschhuelle aus),
+//! `N5_CP_E0` (Chroma-Schutz, 3; 0 = aus), Raster `N5_GRID_LG/CG/DG`.
 
 mod bilateral;
 mod gpu;
@@ -39,6 +45,8 @@ const RUNS: usize = 5;
 const FRAMES: usize = 50;
 const WARMUP: usize = 5;
 const SIGHT_EDGE: u32 = 1024;
+/// Runde 2: lange Kante des Ziehbilds beim Ziehen an Entrauschen-Reglern.
+const DENOISE_DRAG_EDGE: u32 = 960;
 
 fn env_f32(name: &str, default: f32) -> f32 {
     std::env::var(name)
@@ -47,11 +55,19 @@ fn env_f32(name: &str, default: f32) -> f32 {
         .unwrap_or(default)
 }
 
+/// Komma-Liste aus der Umgebung (Raster der Runde 2), sonst `default`.
+fn env_list(name: &str, default: &[f32]) -> Vec<f32> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+        .unwrap_or_else(|| default.to_vec())
+}
+
 fn min_samples() -> usize {
     std::env::var("N5_MIN_SAMPLES")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(2000)
+        .unwrap_or(8000)
 }
 
 fn gains() -> (f32, f32, f32) {
@@ -70,6 +86,8 @@ fn dn(nr: f32, nrc: f32, detail: f32, g: (f32, f32, f32)) -> DnParams {
         luma_gain: g.0,
         chroma_gain: g.1,
         detail_gain: g.2,
+        garrote: starlet::garrote_from_env(),
+        cp_e0: starlet::cp_e0_from_env(),
     }
 }
 
@@ -374,9 +392,9 @@ fn quality(args: &[String]) {
         println!(
             "[grid] LG CG DG | luma_gain chroma_rest edge_growth halo stripes fringe corr shadow_sat drift | margin"
         );
-        for lg in [2.0f32, 2.5, 3.0, 3.5, 4.0] {
-            for cg in [3.0f32, 4.0, 5.0, 6.0] {
-                for dg in [0.6f32, 0.8, 0.9] {
+        for lg in env_list("N5_GRID_LG", &[2.0, 2.5, 3.0, 3.5, 4.0]) {
+            for &cg in &env_list("N5_GRID_CG", &[3.0, 4.0, 5.0, 6.0]) {
+                for &dg in &env_list("N5_GRID_DG", &[0.6, 0.8, 0.9]) {
                     let q = run_cpu(dn(0.6, 0.8, 0.5, (lg, cg, dg)));
                     let m = margin(&q, xy);
                     println!(
@@ -578,6 +596,10 @@ fn sigma_study() {
             );
         }
     }
+    if !std::env::var("N5_EST").is_ok_and(|v| v == "mad") {
+        sigma_study_wt(&rgb16, &levels, &truth);
+        return;
+    }
     // Teilproben: 99. Perzentil des relativen Fehlers ueber 200 Ziehungen.
     let mut samples = starlet::collect_samples(&rgb16, 1);
     let mut rng = synth::Rng::new(7);
@@ -602,6 +624,127 @@ fn sigma_study() {
             "[sigma] Teilprobe n {n}: p99 |rel. Fehler| schlechteste Klasse/Kanal {:.1} %",
             worst * 100.0
         );
+    }
+}
+
+/// Runde 2: Teilproben der Schwachtextur-Schaetzung. Gezogen werden ganze
+/// Bloecke (n / 64 Bloecke je Klasse), dann Auswahl + Median + Korrektur.
+fn sigma_study_wt(
+    rgb16: &lumen_raw::Rgb16Image,
+    levels: &[f32; 8],
+    truth: &dyn Fn(f32) -> [f32; 3],
+) {
+    let q = starlet::wt_q();
+    for stride in [1u32, 2] {
+        let corr = starlet::wt_corr(q, stride);
+        println!("[sigma] Schwachtextur q {q}, Schrittweite {stride}, Korrektur {corr:.4}");
+        let st = starlet::wt_stats(rgb16, stride);
+        let mut rng = synth::Rng::new(7);
+        for n in [1000usize, 2000, 4000, 8000] {
+            let nb = n / (starlet::WT_BLOCK * starlet::WT_BLOCK);
+            let mut worst = 0.0f64;
+            for k in 0..CLASSES {
+                let t = truth(levels[k]);
+                for ch in 0..3 {
+                    let all = &st.sigma[k][ch];
+                    let mut errs = Vec::new();
+                    for _ in 0..200 {
+                        let mut sub: Vec<(f32, f32)> = (0..nb)
+                            .map(|_| all[(rng.next_u64() % all.len() as u64) as usize])
+                            .collect();
+                        let s = starlet::wt_select(&mut sub, q).0 * corr;
+                        errs.push(f64::from((s / t[ch] - 1.0).abs()));
+                    }
+                    worst = worst.max(percentile(&errs, 99.0));
+                }
+            }
+            println!(
+                "[sigma] Schrittweite {stride} Teilprobe n {n} ({nb} Bloecke): p99 |rel. Fehler| schlechteste Klasse/Kanal {:.1} %",
+                worst * 100.0
+            );
+        }
+    }
+}
+
+/// Runde 2, Punkt 2: sigma auf dem Streifenbild und auf RAW-Proxys (Z6III
+/// ISO 200, DC-G9 ISO 3200): Runde-1-MAD gegen Schwachtextur, Proxy mit
+/// Schrittweite 1 und 2, voller Decode (Schrittweite 2) auf die Proxy-Kante
+/// umgerechnet (gleiches Rauschen muss gleiches Modell ergeben).
+fn sigma_raw(files: &[String]) {
+    let ms = min_samples();
+    let q = starlet::wt_q();
+    let fmt = |v: &[f32; CLASSES]| {
+        v.iter()
+            .map(|x| format!("{x:.5}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let st = synth::cases()
+        .into_iter()
+        .find(|c| c.name == "stripes")
+        .expect("stripes");
+    let v = (synth::NOISE_A * 0.4 + synth::NOISE_B) as f32;
+    let sy = ((0.2126f32 * 0.2126 + 0.7152 * 0.7152 + 0.0722 * 0.0722) * v).sqrt();
+    let s16 = st.noisy.to_rgb16();
+    let mad = starlet::estimate_noise_mad(&s16, 1, ms);
+    let wt = starlet::estimate_noise_wt(&s16, 1, ms, q);
+    let kk = (0..CLASSES).max_by_key(|&k| mad.counts[k]).unwrap_or(0);
+    println!(
+        "[sigma-raw] Streifen (Klasse {kk}): wahr sigma_Y {sy:.5}, MAD {:.5} ({:+.1} %), Schwachtextur {:.5} ({:+.1} %)",
+        mad.sigma[0][kk],
+        (mad.sigma[0][kk] / sy - 1.0) * 100.0,
+        wt.sigma[0][kk],
+        (wt.sigma[0][kk] / sy - 1.0) * 100.0
+    );
+    for f in files {
+        let (full, _) = lumen_raw::decode(Path::new(f), DecodeMode::Full).expect("decode");
+        let proxy = box_downscale(&full, PROXY_LONG_EDGE);
+        let pe = proxy.width.max(proxy.height);
+        let name = Path::new(f)
+            .file_name()
+            .map_or(f.clone(), |n| n.to_string_lossy().into_owned());
+        println!(
+            "[sigma-raw] {name}: voll {}x{}, Proxy {}x{}",
+            full.width, full.height, proxy.width, proxy.height
+        );
+        let rows: Vec<(&str, starlet::NoiseModel)> = vec![
+            (
+                "Proxy MAD s1 (Runde 1)",
+                starlet::estimate_noise_mad(&proxy, 1, ms),
+            ),
+            ("Proxy WT s1", starlet::estimate_noise_wt(&proxy, 1, ms, q)),
+            ("Proxy WT s2", starlet::estimate_noise_wt(&proxy, 2, ms, q)),
+            (
+                "voll WT s2 -> Proxy",
+                starlet::estimate_noise_wt(&full, 2, ms, q),
+            ),
+            (
+                "voll MAD s2 -> Proxy",
+                starlet::estimate_noise_mad(&full, 2, ms),
+            ),
+            ("voll WT s2 ohne Huelle -> Proxy", {
+                let mut st = starlet::wt_stats(&full, 2);
+                let mut raw = [[0.0f32; CLASSES]; 3];
+                for k in 0..CLASSES {
+                    for ch in 0..3 {
+                        raw[ch][k] =
+                            starlet::wt_select(&mut st.sigma[k][ch], q).0 * starlet::wt_corr(q, 2);
+                    }
+                }
+                starlet::NoiseModel {
+                    sigma: raw,
+                    ref_long_edge: full.width.max(full.height),
+                    counts: st.counts,
+                }
+            }),
+        ];
+        for (label, m) in rows {
+            let sc = m.scaled(pe);
+            println!("[sigma-raw] {name} {label}: Y {}", fmt(&sc[0]));
+            println!("[sigma-raw] {name} {label}: Cb {}", fmt(&sc[1]));
+            println!("[sigma-raw] {name} {label}: Cr {}", fmt(&sc[2]));
+            println!("[sigma-raw] {name} {label}: Proben {:?}", m.counts);
+        }
     }
 }
 
@@ -703,19 +846,25 @@ fn perf(path: &str) {
         t.elapsed().as_secs_f64() * 1e3
     );
     let proxy = box_downscale(&full, PROXY_LONG_EDGE);
-    let drag_edge = drag_proxy_long_edge(proxy.width.max(proxy.height));
+    // Runde 2 (Manuel A Punkt 3): Entrauschen-Ziehbild lange Kante 960
+    // (kleiner als das N4-Ziehbild `drag_proxy_long_edge(2560)` = 1280).
+    let drag_edge = DENOISE_DRAG_EDGE.min(drag_proxy_long_edge(proxy.width.max(proxy.height)));
     let drag = box_downscale(&proxy, drag_edge);
+    let drag1280 = box_downscale(&proxy, drag_proxy_long_edge(proxy.width.max(proxy.height)));
     println!(
-        "[perf] Proxy {}x{}, Ziehbild {}x{}",
-        proxy.width, proxy.height, drag.width, drag.height
+        "[perf] Proxy {}x{}, Entrauschen-Ziehbild {}x{}, N4-Ziehbild {}x{}",
+        proxy.width, proxy.height, drag.width, drag.height, drag1280.width, drag1280.height
     );
 
-    // CPU-Schaetzung (Ruling 3), 4 Threads, je 5 Laeufe.
+    // CPU-Schaetzung (Ruling 3), 4 Threads, je 5 Laeufe. Korrektur vorab.
     let ms = min_samples();
-    let mut cpu_cases = vec![("proxy", &proxy, 1u32), ("voll", &full, 2u32)];
-    if std::env::var("N5_PROXY_STRIDE2").is_ok() {
-        cpu_cases.push(("proxy", &proxy, 2u32));
-    }
+    let _ = starlet::wt_corr(starlet::wt_q(), 1);
+    let _ = starlet::wt_corr(starlet::wt_q(), 2);
+    let cpu_cases = vec![
+        ("proxy", &proxy, 2u32),
+        ("proxy", &proxy, 1u32),
+        ("voll", &full, 2u32),
+    ];
     for (name, img, stride) in cpu_cases {
         let mut times = Vec::new();
         for _ in 0..RUNS {
@@ -734,7 +883,8 @@ fn perf(path: &str) {
                 .join(" ")
         );
     }
-    let model = estimate_noise(&proxy, 1, ms);
+    // Runde 2 Punkt 4: Proxy-Modell mit Schrittweite 2.
+    let model = estimate_noise(&proxy, 2, ms);
     println!("[perf] Modell (Proxy) sigma Y {:?}", model.sigma[0]);
     drop(full);
 
@@ -745,13 +895,20 @@ fn perf(path: &str) {
 
     let mut summary = Vec::new();
     for (name, img, path_) in [
-        ("ziehbild-fragment", &drag, Path_::Fragment),
-        ("ziehbild-fragment-b", &drag, Path_::FragmentB),
-        ("ziehbild-compute", &drag, Path_::Compute),
+        ("ziehbild960-fragment", &drag, Path_::Fragment),
+        ("ziehbild960-fragment-b", &drag, Path_::FragmentB),
+        ("ziehbild1280-fragment", &drag1280, Path_::Fragment),
+        ("ziehbild960-compute", &drag, Path_::Compute),
         ("proxy-fragment", &proxy, Path_::Fragment),
         ("proxy-fragment-b", &proxy, Path_::FragmentB),
     ] {
-        if std::env::var("N5_ONLY").is_ok_and(|o| !o.split(',').any(|x| x == name)) {
+        // Compute ist seit Runde 1 verworfen (2,2x langsamer): nur auf Wunsch.
+        let only = std::env::var("N5_ONLY").ok();
+        let wanted = match &only {
+            Some(o) => o.split(',').any(|x| x == name),
+            None => path_ != Path_::Compute,
+        };
+        if !wanted {
             continue;
         }
         let src = SourceTexture::upload(&gpu, img).expect("upload");
@@ -1055,6 +1212,12 @@ fn main() {
             for (i, v) in k.iter().enumerate() {
                 println!("[factors] k_{} = {v:.6}", i + 1);
             }
+            for (i, v) in starlet::guide_factors().iter().enumerate() {
+                println!(
+                    "[factors] g_{} = {v:.6} (Fuehrungsdifferenz, Runde 2)",
+                    i + 1
+                );
+            }
         }
         Some("quality") => quality(rest),
         Some("perf") => perf(rest.first().expect("Datei")),
@@ -1064,6 +1227,7 @@ fn main() {
             rest.get(1).map_or("/tmp/n5-raw", String::as_str),
         ),
         Some("cmp") => cmp(&rest[0], &rest[1]),
+        Some("sigma-raw") => sigma_raw(rest),
         _ => {
             eprintln!("Aufruf: n5-denoise <factors|quality|perf|raw|cmp> ...");
             std::process::exit(2);

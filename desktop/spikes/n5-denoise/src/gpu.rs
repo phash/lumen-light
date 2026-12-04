@@ -19,6 +19,7 @@ pub struct Level {
     pub gains: [f32; 4],
     pub step: u32,
     pub level: u32,
+    /// `_pad[0]` = Schwellenform (1 Garrote, 0 Soft), Runde 2.
     pub _pad: [u32; 2],
 }
 
@@ -34,14 +35,16 @@ pub fn level_uniforms(
             packed[i / 4][i % 4] = *v;
         }
     }
+    let g = crate::starlet::guide_factors();
     std::array::from_fn(|i| {
         let (fl, fc) = level_factors(p, k, i + 1);
         Level {
             sigma: packed,
-            gains: [fl, fc, 0.0, 0.0],
+            // z = 1/g_i, w = E0 des Chroma-Schutzes (0 = aus), Runde 2.
+            gains: [fl, fc, (1.0 / g[i]) as f32, p.cp_e0],
             step: 1 << i,
             level: i as u32 + 1,
-            _pad: [0; 2],
+            _pad: [u32::from(p.garrote), 0],
         }
     })
 }

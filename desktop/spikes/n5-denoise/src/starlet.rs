@@ -295,10 +295,20 @@ pub fn median(v: &mut [f32]) -> f32 {
     *m
 }
 
+/// Schaetzung (Runde 2): `N5_EST=mad` = Runde 1 (MAD der Stufe 1 ueber alle
+/// Proben), sonst Schwachtextur-Schaetzung (`estimate_noise_wt`).
+pub fn estimate_noise(img: &Rgb16Image, stride: u32, min_samples: usize) -> NoiseModel {
+    if std::env::var("N5_EST").is_ok_and(|v| v == "mad") {
+        estimate_noise_mad(img, stride, min_samples)
+    } else {
+        estimate_noise_wt(img, stride, min_samples, wt_q())
+    }
+}
+
 /// Schaetzung wie Task 5: MAD/0,6745/k_1 je Klasse und Kanal; Klassen mit
 /// weniger als `min_samples` Proben nehmen die naechste Klasse mit genug
 /// Proben (Gleichstand: die dunklere), ganz ohne -> 0.
-pub fn estimate_noise(img: &Rgb16Image, stride: u32, min_samples: usize) -> NoiseModel {
+pub fn estimate_noise_mad(img: &Rgb16Image, stride: u32, min_samples: usize) -> NoiseModel {
     let k1 = noise_factors()[0] as f32;
     let t = std::time::Instant::now();
     let mut s = collect_samples(img, stride);
@@ -351,6 +361,17 @@ pub fn model_from_samples(
     for (k, ch, m) in meds {
         raw[ch][k] = m / 0.6745 / k1;
     }
+    fill_classes(raw, counts, min_samples, ref_long_edge)
+}
+
+/// Klassen mit weniger als `min_samples` Proben nehmen die naechste Klasse
+/// mit genug Proben (Gleichstand: die dunklere), ganz ohne -> 0.
+fn fill_classes(
+    raw: [[f32; CLASSES]; 3],
+    counts: [usize; CLASSES],
+    min_samples: usize,
+    ref_long_edge: u32,
+) -> NoiseModel {
     let mut sigma = [[0.0f32; CLASSES]; 3];
     for k in 0..CLASSES {
         let quelle = (0..CLASSES)
@@ -367,6 +388,281 @@ pub fn model_from_samples(
     }
 }
 
+// ------------------------------------------------- Runde 2: Schwachtextur
+
+/// Blockkante in Proben (8 x 8 Proben je Block).
+pub const WT_BLOCK: usize = 8;
+/// Mindestproben eines Randblocks (halber Block).
+const WT_MIN_BLOCK: u32 = (WT_BLOCK * WT_BLOCK / 2) as u32;
+/// Std des 1D-B3-Detailfilters `x0 - B3 * x` fuer weisses Rauschen sigma 1:
+/// sqrt(0,625^2 + 2*0,25^2 + 2*0,0625^2).
+pub const WT_RESID_STD: f32 = 0.723_489_5;
+
+/// Anteil der texturaermsten Bloecke je Klasse und Kanal (`N5_WT_Q`).
+pub fn wt_q() -> f32 {
+    std::env::var("N5_WT_Q")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0.25)
+}
+
+/// Rohes Block-sigma mit mittlerem Y des Blocks (linear) je Klasse und Kanal
+/// (Y, Cb, Cr) plus Proben je Klasse.
+pub struct BlockStats {
+    pub sigma: [[Vec<(f32, f32)>; 3]; CLASSES],
+    pub counts: [usize; CLASSES],
+}
+
+#[derive(Clone, Copy, Default)]
+struct BlockAcc {
+    sum_y: f64,
+    n: u32,
+    /// Summe |r| je Kanal und Richtung (waagerecht, senkrecht, zwei Diagonalen).
+    abs: [[f32; 4]; 3],
+}
+
+/// Block-Statistik der Schwachtextur-Schaetzung. Proben auf dem Raster
+/// `2 + stride * i` (nur innen, alle Abgriffe +-2 liegen im Bild). Je Probe
+/// und Kanal vier gerichtete Residuen `r = x0 - B3 * x` (1D-Stufe-1-Detail
+/// entlang waagerecht, senkrecht, beiden Diagonalen); je Block 8 x 8 Proben
+/// zaehlt die Richtung mit dem kleinsten mittleren |r| (Textur liegt meist
+/// in einer Richtung, Rauschen in allen). Block-sigma = mittleres |r| *
+/// sqrt(pi/2) / WT_RESID_STD. Klasse = Klasse des mittleren Y des Blocks.
+/// 4 Threads ueber Blockzeilen, Ergebnis unabhaengig von der Aufteilung.
+pub fn wt_blocks<F>(w: usize, h: usize, stride: u32, row: F) -> BlockStats
+where
+    F: Fn(usize, &mut Vec<[f32; 3]>) + Sync,
+{
+    let stride = stride.max(1) as usize;
+    let xs: Vec<usize> = if w >= 5 {
+        (2..w - 2).step_by(stride).collect()
+    } else {
+        Vec::new()
+    };
+    let ys: Vec<usize> = if h >= 5 {
+        (2..h - 2).step_by(stride).collect()
+    } else {
+        Vec::new()
+    };
+    let bcols = xs.len().div_ceil(WT_BLOCK);
+    let brows = ys.len().div_ceil(WT_BLOCK);
+    let mut blocks = vec![BlockAcc::default(); bcols * brows];
+    if bcols > 0 && brows > 0 {
+        let per = brows.div_ceil(4).max(1);
+        std::thread::scope(|s| {
+            for (ti, part) in blocks.chunks_mut(per * bcols).enumerate() {
+                let (xs, ys, row) = (&xs, &ys, &row);
+                s.spawn(move || {
+                    let br0 = ti * per;
+                    let nbr = part.len() / bcols;
+                    let sy0 = br0 * WT_BLOCK;
+                    let sy1 = ((br0 + nbr) * WT_BLOCK).min(ys.len());
+                    let r0 = ys[sy0] - 2;
+                    let r1 = ys[sy1 - 1] + 2;
+                    let mut rows: Vec<Vec<[f32; 3]>> = Vec::with_capacity(r1 - r0 + 1);
+                    for r in r0..=r1 {
+                        let mut v = Vec::with_capacity(w);
+                        row(r, &mut v);
+                        rows.push(v);
+                    }
+                    let at = |x: usize, y: usize| rows[y - r0][x];
+                    for (si, &y) in ys.iter().enumerate().take(sy1).skip(sy0) {
+                        let brow = si / WT_BLOCK - br0;
+                        for (sj, &x) in xs.iter().enumerate() {
+                            let b = &mut part[brow * bcols + sj / WT_BLOCK];
+                            let c = at(x, y);
+                            b.sum_y += f64::from(c[0]);
+                            b.n += 1;
+                            let dirs: [[[f32; 3]; 4]; 4] = [
+                                [at(x - 2, y), at(x - 1, y), at(x + 1, y), at(x + 2, y)],
+                                [at(x, y - 2), at(x, y - 1), at(x, y + 1), at(x, y + 2)],
+                                [
+                                    at(x - 2, y - 2),
+                                    at(x - 1, y - 1),
+                                    at(x + 1, y + 1),
+                                    at(x + 2, y + 2),
+                                ],
+                                [
+                                    at(x - 2, y + 2),
+                                    at(x - 1, y + 1),
+                                    at(x + 1, y - 1),
+                                    at(x + 2, y - 2),
+                                ],
+                            ];
+                            for (di, d) in dirs.iter().enumerate() {
+                                for ch in 0..3 {
+                                    let r = 0.625 * c[ch]
+                                        - 0.25 * (d[1][ch] + d[2][ch])
+                                        - 0.0625 * (d[0][ch] + d[3][ch]);
+                                    b.abs[ch][di] += r.abs();
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+    }
+    let mut out = BlockStats {
+        sigma: std::array::from_fn(|_| std::array::from_fn(|_| Vec::new())),
+        counts: [0; CLASSES],
+    };
+    let scale = (std::f32::consts::PI / 2.0).sqrt() / WT_RESID_STD;
+    for b in &blocks {
+        if b.n < WT_MIN_BLOCK {
+            continue;
+        }
+        let y = (b.sum_y / f64::from(b.n)) as f32;
+        let k = class_of(y);
+        out.counts[k] += b.n as usize;
+        for ch in 0..3 {
+            let m = b.abs[ch].iter().copied().fold(f32::MAX, f32::min);
+            out.sigma[k][ch].push((m / b.n as f32 * scale, y));
+        }
+    }
+    out
+}
+
+/// Rohwert einer Klasse und eines Kanals: Median der texturaermsten
+/// `ceil(q * n)` Block-sigmas (mindestens einer) und das mittlere Y dieser
+/// Bloecke; (0, 0) bei leer.
+pub fn wt_select(v: &mut [(f32, f32)], q: f32) -> (f32, f32) {
+    if v.is_empty() {
+        return (0.0, 0.0);
+    }
+    v.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let m = ((q * v.len() as f32).ceil() as usize).clamp(1, v.len());
+    let y = v[..m].iter().map(|p| f64::from(p.1)).sum::<f64>() / m as f64;
+    (v[m / 2].0, y as f32)
+}
+
+/// Rauschhuelle (Runde 2): Sensorrauschen (Poisson + Gauss, `var = a x + b`,
+/// a, b >= 0) waechst hoechstens proportional zur Helligkeit, also
+/// `sigma_k <= sigma_j * sqrt(x_k / x_j)` fuer jede dunklere gueltige Klasse
+/// j >= 1 (Klasse 0 nicht als Quelle: Klemmung bei Schwarz drueckt ihr
+/// sigma). Kappt Klassen, in denen auch die texturaermsten Bloecke noch
+/// Textur tragen (Wiese im Licht). `N5_WT_CAP=0` schaltet ab.
+fn noise_hull(
+    raw: &mut [[f32; CLASSES]; 3],
+    x: &[[f32; CLASSES]; 3],
+    counts: &[usize; CLASSES],
+    min_samples: usize,
+) {
+    if std::env::var("N5_WT_CAP").is_ok_and(|v| v == "0") {
+        return;
+    }
+    for ch in 0..3 {
+        for k in 2..CLASSES {
+            if counts[k] < min_samples.max(1) || x[ch][k] <= 0.0 {
+                continue;
+            }
+            let mut cap = f32::MAX;
+            for j in 1..k {
+                if counts[j] >= min_samples.max(1) && x[ch][j] > 0.0 && raw[ch][j] > 0.0 {
+                    cap = cap.min(raw[ch][j] * (x[ch][k] / x[ch][j]).sqrt());
+                }
+            }
+            raw[ch][k] = raw[ch][k].min(cap);
+        }
+    }
+}
+
+/// Korrektur der Auswahl-Verzerrung (Minimum ueber vier Richtungen, unterstes
+/// Quantil): numerisch auf weissem Gauss-Rauschen sigma 1, 1024 x 1024, mit
+/// derselben Schrittweite (benachbarte Residuen teilen bei Schrittweite 1
+/// Pixel, die Streuung der Block-sigmas haengt davon ab), fester Seed;
+/// Faktor = 1 / Schaetzung (Mittel der drei Kanaele). Je (q, Schrittweite)
+/// einmal gerechnet und gemerkt.
+pub fn wt_corr(q: f32, stride: u32) -> f32 {
+    use std::sync::Mutex;
+    static CACHE: Mutex<Vec<((u32, u32), f32)>> = Mutex::new(Vec::new());
+    let key = (q.to_bits(), stride.max(1));
+    if let Some((_, c)) = CACHE.lock().expect("cache").iter().find(|(k, _)| *k == key) {
+        return *c;
+    }
+    const N: usize = 1024;
+    let st = wt_blocks(N, N, stride, |r, out| {
+        out.clear();
+        let mut rng = crate::synth::Rng::new(0x5eed_0000 + r as u64);
+        for _ in 0..N {
+            out.push([rng.gauss() as f32, rng.gauss() as f32, rng.gauss() as f32]);
+        }
+    });
+    let mut est = 0.0f32;
+    let mut sig = st.sigma;
+    let mut m = 0;
+    for kl in sig.iter_mut() {
+        for v in kl.iter_mut() {
+            if !v.is_empty() {
+                est += wt_select(v, q).0;
+                m += 1;
+            }
+        }
+    }
+    let c = m as f32 / est;
+    CACHE.lock().expect("cache").push((key, c));
+    c
+}
+
+/// Modell aus der Block-Statistik: je Klasse und Kanal `wt_select * corr`.
+pub fn model_from_blocks(
+    st: &mut BlockStats,
+    q: f32,
+    corr: f32,
+    min_samples: usize,
+    ref_long_edge: u32,
+) -> NoiseModel {
+    let mut raw = [[0.0f32; CLASSES]; 3];
+    let mut x = [[0.0f32; CLASSES]; 3];
+    for k in 0..CLASSES {
+        for ch in 0..3 {
+            let (sg, y) = wt_select(&mut st.sigma[k][ch], q);
+            raw[ch][k] = sg * corr;
+            x[ch][k] = y;
+        }
+    }
+    noise_hull(&mut raw, &x, &st.counts, min_samples);
+    fill_classes(raw, st.counts, min_samples, ref_long_edge)
+}
+
+/// Schwachtextur-Schaetzung (Runde 2, Manuel A Punkt 2) auf einem RGB16-Bild.
+pub fn estimate_noise_wt(img: &Rgb16Image, stride: u32, min_samples: usize, q: f32) -> NoiseModel {
+    let corr = wt_corr(q, stride);
+    let t = std::time::Instant::now();
+    let mut st = wt_stats(img, stride);
+    let t_collect = t.elapsed();
+    let m = model_from_blocks(&mut st, q, corr, min_samples, img.width.max(img.height));
+    if std::env::var("N5_PROFILE").is_ok() {
+        println!(
+            "[profile] estimate_noise_wt: Bloecke {:.1} ms, Auswahl {:.1} ms",
+            t_collect.as_secs_f64() * 1e3,
+            (t.elapsed() - t_collect).as_secs_f64() * 1e3
+        );
+    }
+    m
+}
+
+pub fn wt_stats(img: &Rgb16Image, stride: u32) -> BlockStats {
+    let lut = lin_lut_cached();
+    let w = img.width as usize;
+    wt_blocks(w, img.height as usize, stride, |r, out| {
+        out.clear();
+        let base = r * w * 3;
+        for p in img.data[base..base + w * 3].chunks_exact(3) {
+            out.push(rgb_to_ycbcr([
+                lut[p[0] as usize],
+                lut[p[1] as usize],
+                lut[p[2] as usize],
+            ]));
+        }
+    })
+}
+
+fn lin_lut_cached() -> &'static [f32] {
+    static LUT: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
+    LUT.get_or_init(lin_lut)
+}
+
 /// Regler und Faktoren des Entrauschens.
 #[derive(Debug, Clone, Copy)]
 pub struct DnParams {
@@ -376,6 +672,92 @@ pub struct DnParams {
     pub luma_gain: f32,
     pub chroma_gain: f32,
     pub detail_gain: f32,
+    /// Runde 2: nicht-negative Garrote statt Soft-Threshold (`N5_SHRINK=soft`
+    /// schaltet fuer Vergleiche zurueck).
+    pub garrote: bool,
+    /// Runde 2: kantengefuehrter Chroma-Schutz (Spec Punkt 5), Schwelle E0 der
+    /// normierten Kantenstaerke; 0 = aus. Faktor der Chroma-Schwelle
+    /// `1 - smoothstep(E0, 2 E0, E)`.
+    pub cp_e0: f32,
+}
+
+/// `N5_CP_E0` (Standard 3; 0 schaltet den Chroma-Schutz ab).
+pub fn cp_e0_from_env() -> f32 {
+    std::env::var("N5_CP_E0")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3.0)
+}
+
+/// Rauschstd der Fuehrungsdifferenz `c_{i-1}(p + 2s e) - c_{i-1}(p - 2s e)`
+/// (eine Achse) fuer weisses Rauschen sigma 1, Stufe i = 1..5, numerisch wie
+/// `noise_factors` (c_0 = Bild, c_i = B3 mit Schritt 2^(i-1)).
+pub fn guide_factors() -> [f64; LEVELS] {
+    const N: usize = 257;
+    let mut c = vec![0.0f64; N * N];
+    c[(N / 2) * N + N / 2] = 1.0;
+    let mut g = [0.0; LEVELS];
+    for (i, gi) in g.iter_mut().enumerate() {
+        let s = 1isize << i;
+        let mut e = 0.0;
+        for y in 0..N {
+            for x in 0..N {
+                let at = |xx: isize| {
+                    if (0..N as isize).contains(&xx) {
+                        c[y * N + xx as usize]
+                    } else {
+                        0.0
+                    }
+                };
+                let d = at(x as isize + 2 * s) - at(x as isize - 2 * s);
+                e += d * d;
+            }
+        }
+        *gi = e.sqrt();
+        // naechstes c_i = B3 (Schritt s) * c_{i-1}, separiert.
+        let mut tmp = vec![0.0f64; N * N];
+        for y in 0..N {
+            for x in 0..N {
+                let mut acc = 0.0;
+                for (t, w) in B3.iter().enumerate() {
+                    let xx = x as isize + (t as isize - 2) * s;
+                    if (0..N as isize).contains(&xx) {
+                        acc += f64::from(*w) * c[y * N + xx as usize];
+                    }
+                }
+                tmp[y * N + x] = acc;
+            }
+        }
+        let mut next = vec![0.0f64; N * N];
+        for y in 0..N {
+            for x in 0..N {
+                let mut acc = 0.0;
+                for (t, w) in B3.iter().enumerate() {
+                    let yy = y as isize + (t as isize - 2) * s;
+                    if (0..N as isize).contains(&yy) {
+                        acc += f64::from(*w) * tmp[yy as usize * N + x];
+                    }
+                }
+                next[y * N + x] = acc;
+            }
+        }
+        c = next;
+    }
+    g
+}
+
+/// Schutzfaktor der Chroma-Schwelle aus der normierten Kantenstaerke E.
+pub fn protect_factor(e: f32, e0: f32) -> f32 {
+    if e0 <= 0.0 {
+        return 1.0;
+    }
+    let t = ((e - e0) / e0).clamp(0.0, 1.0);
+    1.0 - t * t * (3.0 - 2.0 * t)
+}
+
+/// Schwellenform aus der Umgebung: `N5_SHRINK=soft` = Runde 1, sonst Garrote.
+pub fn garrote_from_env() -> bool {
+    std::env::var("N5_SHRINK").map_or(true, |v| v != "soft")
 }
 
 /// (Luma-, Chroma-Faktor) der Stufe `level` (1..5): Schwelle = Faktor *
@@ -392,6 +774,16 @@ pub fn level_factors(p: &DnParams, k: &[f64; LEVELS], level: usize) -> (f32, f32
 
 fn soft(d: f32, t: f32) -> f32 {
     d.signum() * (d.abs() - t).max(0.0)
+}
+
+/// Nicht-negative Garrote `d * max(0, 1 - t^2/d^2)` = `d - t^2/d` fuer
+/// |d| > t, sonst 0 (kein Teilen durch 0: |d| <= t faengt d = 0 ab).
+pub fn garrote(d: f32, t: f32) -> f32 {
+    if d.abs() <= t { 0.0 } else { d - t * t / d }
+}
+
+pub fn shrink(d: f32, t: f32, g: bool) -> f32 {
+    if g { garrote(d, t) } else { soft(d, t) }
 }
 
 fn smooth(c: &[[f32; 3]], w: usize, h: usize, s: isize) -> Vec<[f32; 3]> {
@@ -429,6 +821,7 @@ fn smooth(c: &[[f32; 3]], w: usize, h: usize, s: isize) -> Vec<[f32; 3]> {
 /// Starlet-Entrauschen auf der CPU (f32), Ausgabe sRGB 0..1.
 pub fn denoise_cpu(img: &Img, sigma: &[[f32; CLASSES]; 3], p: &DnParams) -> Img {
     let k = noise_factors();
+    let gf = guide_factors();
     let (w, h) = (img.w, img.h);
     let mut c: Vec<[f32; 3]> = img
         .px
@@ -452,19 +845,49 @@ pub fn denoise_cpu(img: &Img, sigma: &[[f32; CLASSES]; 3], p: &DnParams) -> Img 
             }
         }
         let (fl, fc) = level_factors(p, &k, level);
+        let g = gf[level - 1] as f32;
         for i in 0..w * h {
             let yc = class_y[i];
-            let ty = fl * sigma_at(&sigma[0], yc);
-            let tb = fc * sigma_at(&sigma[1], yc);
-            let tr = fc * sigma_at(&sigma[2], yc);
+            let sg = [
+                sigma_at(&sigma[0], yc),
+                sigma_at(&sigma[1], yc),
+                sigma_at(&sigma[2], yc),
+            ];
+            let ty = fl * sg[0];
+            let mut tb = fc * sg[1];
+            let mut tr = fc * sg[2];
+            if p.cp_e0 > 0.0 {
+                let (x, y) = ((i % w) as isize, (i / w) as isize);
+                let at = |xx: isize, yy: isize| {
+                    c[yy.clamp(0, h as isize - 1) as usize * w
+                        + xx.clamp(0, w as isize - 1) as usize]
+                };
+                let (l, r, u, d) = (
+                    at(x - 2 * s, y),
+                    at(x + 2 * s, y),
+                    at(x, y - 2 * s),
+                    at(x, y + 2 * s),
+                );
+                let mut e = 0.0f32;
+                for ch in 0..3 {
+                    if sg[ch] > 0.0 {
+                        let dx = r[ch] - l[ch];
+                        let dy = d[ch] - u[ch];
+                        e = e.max((dx * dx + dy * dy).sqrt() / (g * sg[ch]));
+                    }
+                }
+                let m = protect_factor(e, p.cp_e0);
+                tb *= m;
+                tr *= m;
+            }
             let d = [
                 c[i][0] - next[i][0],
                 c[i][1] - next[i][1],
                 c[i][2] - next[i][2],
             ];
-            acc[i][0] += soft(d[0], ty);
-            acc[i][1] += soft(d[1], tb);
-            acc[i][2] += soft(d[2], tr);
+            acc[i][0] += shrink(d[0], ty, p.garrote);
+            acc[i][1] += shrink(d[1], tb, p.garrote);
+            acc[i][2] += shrink(d[2], tr, p.garrote);
         }
         c = next;
     }
