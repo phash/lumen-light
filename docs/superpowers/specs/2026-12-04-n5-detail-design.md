@@ -1,0 +1,229 @@
+# N5 Detail: Lichterrettung, lokaler Kontrast, Schaerfen, Entrauschen (Entwurf)
+
+Stand 2026-12-04, Entwurf nach Gegenpruefung (Mammouth gpt-6.1-sol; agy-Kontingent leer). Vorgaenger: N4 (`2026-12-01-n4-geometry-masks-design.md`).
+Rahmen: Desktop-Spec `2026-11-27-desktop-native-rust-design.md`, Roadmap-Zeile N5.
+
+## Absicht
+
+Die letzten vier Stufen des Web-Shaders kommen in die Desktop-App. Drei davon (Lichterrettung,
+lokaler Kontrast, Schaerfen) bleiben 1:1 wie im Web und treffen die Goldens. Das Entrauschen wird
+ersetzt: gutes Entrauschen ist laut Recherche (`docs/research/2026-11-30-amateur-pain-points.md`)
+eine der zwei groessten Luecken gegenueber Lightroom/DxO. N5 liefert ein klassisches, lokales,
+GPU-Entrauschen ohne KI; KI-Entrauschen bleibt ein eigener spaeterer Meilenstein (wie KI-Masken).
+
+## Entscheidungen von Manuel (2026-12-04)
+
+1. **Entrauschen neu (1b)**, nicht der Web-3x3-Bilateral.
+2. **Gate (2a)**: neues Frame-Set `detail` (alle vier Stufen an), `detail_p95` < 9,6 ms auf
+   testbox (UHD 630), +20 % wie `heavy`. `core_p95` < 8 ms bleibt hart (Regler 0 = Stufe aus).
+3. **Cache-Format (3b)**: `Rgba32Float`, eigene bilineare Interpolation im Shader (4 Loads),
+   keine Abhaengigkeit von `FLOAT32_FILTERABLE`.
+4. **Ersetzt ueberall (4b)**: keine Prozessversion 3. Das neue Entrauschen gilt fuer PV1 und PV2;
+   alte Web-Bearbeitungen mit `noiseReduction > 0` sehen nach dem Import (N9) anders aus.
+5. **Drei Regler (5a)**: Luminanz, Farbe, Detail (wie Lightroom/Capture One).
+6. **Verfahren**: Vorschlag unten angenommen.
+
+## Ziele
+
+- Lichterrettung, Schaerfen, lokaler Kontrast: Golden-Sets `highlight-recovery-max`, `sharpness-max`,
+  `local-contrast-max` gruen mit Toleranz 2/255 auf beiden Golden-Fixtures.
+- Entrauschen: sichtbar besser als 3x3-Bilateral bei High-ISO, Farbrauschen fast vollstaendig weg
+  ohne Farbsaum an Kanten, Luminanzrauschen regelbar ohne Wachs-Look bei Detail > 0.
+- Ziehen an jedem Nicht-Entrauschen-Regler kostet mit aktivem Entrauschen nichts extra (Cache).
+- Vorschau-Proxy, Ziehbild und Export sehen beim Entrauschen **wahrnehmbar gleich** aus (keine
+  mathematische Gleichheit: nichtlineares Schrumpfen kommutiert nicht mit Verkleinern). Toleranz
+  mittel und p95, siehe Tests.
+- Gates: `core_p95` < 8, `edit_p95` < 8,8, `heavy_p95` < 9,6, `heavy_drag_p95` < 8, neu
+  `detail_p95` < 9,6 ms (Develop mit warmem Cache). Zusaetzlich harte Grenzen fuer das
+  Neuberechnen beim Ziehen und Loslassen eines Entrauschen-Reglers (`denoise_drag_ms`,
+  `denoise_proxy_ms`); die Werte legt der Spike (Plan Task 1) auf der UHD 630 fest, danach nicht
+  mehr lockern. Grenzen nicht lockern.
+
+## Nicht-Ziele
+
+- KI-Entrauschen, Demosaic-nahes Entrauschen auf Bayer-Daten (LibRaw liefert schon RGB).
+- Aufloesungsunabhaengiges Schaerfen/lokaler Kontrast (Look-Aenderung, spaeteres PV3 laut Spec).
+- Schaerfen-Radius/-Maskierung als eigene Regler, Masken-lokale Detail-Regler.
+- Web-Frontend anpassen (Web rendert die neuen Felder nicht; es wird in N9 abgeschaltet).
+
+## Anti-Ziele
+
+- Ein Regler, der beim Ziehen ruckelt oder die anderen Regler bremst.
+- Entrauschen, das auf Proxy und Export verschieden stark wirkt.
+- Gespeicherte Werte, die das Web-Backend beim Lesen ablehnt (`extra="forbid"`).
+
+## Datenmodell
+
+`Adjustments` (lumen-core, TS, Backend-Schema) bekommt zwei Felder; `noiseReduction` bleibt
+und bedeutet jetzt Luminanz-Entrauschen:
+
+| Feld | Bereich | Default | Bedeutung |
+|---|---|---|---|
+| `noiseReduction` | 0..1 | 0 | Luminanz-Entrauschen (Staerke) |
+| `noiseReductionColor` | 0..1 | 0 | Farb-Entrauschen (Staerke) |
+| `noiseReductionDetail` | 0..1 | 0.5 | Detailschutz Luminanz (hoeher = mehr feine Struktur bleibt) |
+
+Die Felder sind optional mit Default (alte Edit-States/Presets bleiben gueltig). Das Backend-Schema
+`backend/schemas/adjustments.schema.json` und Pydantic nehmen sie auf, damit eine Rueckgabe an das
+Web (falls je) nicht an `extra="forbid"` scheitert; das Web rendert sie nicht. Gruppe in
+`edit-groups.json`: `detail` (dort liegen `sharpness`/`noiseReduction` heute). Der Schema-Sync-Test
+und die N1-Vektoren werden nachgezogen. `.lumen`-Schema: `editState` folgt automatisch.
+
+Hinweis: Web-Edits mit `noiseReduction = x` wirken im Desktop als Luminanz-Entrauschen `x`,
+Farbe 0, Detail 0,5 (Folge von 4b).
+
+## Pipeline (lumen-gpu)
+
+### 1:1-Stufen (Goldens)
+
+Wie GLSL (`frontend/src/editor/shaders.ts`), Reihenfolge unveraendert:
+- 7c2 Lichterrettung nach der Tonkurve: reine Pixelrechnung im Develop-Pass.
+- 7d Schaerfen: `hf = src - avg4(nachbarn)`; `c += hf * sharpness * 1.5`, clamp.
+- 7e Lokaler Kontrast: `deltaY = Y(src) - gauss5x5(Y)`, Verhaeltnis auf `c`.
+- `src` ist dabei das Quellpixel **nach** dem Entrauschen (wie im GLSL: `src.rgb` wird dort
+  ueberschrieben), die Nachbarn kommen aus der unbearbeiteten Quelle.
+
+### Detail-Cache (Pass-Cache, im Inneren mathematisch identisch)
+
+`avg4` und `gauss5x5(Y)` sind lineare Filter mit Offsets in ganzen Texeln. Bilineares Sampling ist
+linear, darum gilt im Bildinneren `filter(bilinear(quelle))(p) == bilinear(filter_an_texelmitten)(p)`,
+auch unter Verzeichnung, TCA, Crop und Rotation (sie bestimmen nur den Abfragepunkt `src_uv`).
+**Am Rand gilt das nicht** (Gegenpruefung, nachgerechnet): Liegt der Abfragepunkt im halben Texel
+vor dem Rand (`x = uv*W - 0.5 < 0` bzw. `> W-1`, analog y), klemmt der direkte Pfad jeden Tap
+einzeln, der Cache dagegen den schon gefilterten Wert; Abweichung bis ~32/255 an harten Kanten.
+Darum:
+- Ein Pass schreibt einmal `detail_cache: Rgba32Float` in Quellgroesse: `rgb = avg4`,
+  `a = gauss5x5(Y)`, Taps per `textureLoad` mit geklemmten Indizes.
+- Develop interpoliert selbst: `x = uv*size - 0.5`, `i0 = floor(x)`, Gewichte `fract(x)`, Indizes
+  auf `[0, size-1]` geklemmt (4 `textureLoad`). Keine Mipmaps, kein Anisotropie-Sampler (Quelle hat
+  eine Stufe, Sampler ist heute schon nicht-anisotrop; Test sichert das).
+- **Randband**: liegt `x` oder `y` ausserhalb `[0, size-1]`, rechnet Develop den Filter direkt aus
+  der Quelle (4 bzw. 25 Taps wie GLSL). Das betrifft nur einen halben Texel am Rand und Bereiche
+  ausserhalb des Bildes (Verzeichnung/Rotation) — vernachlaessigbare Kosten.
+- TCA: Nachbarn wie im GLSL am gemeinsamen `src_uv` (G-Kanal-Position), nicht an den R/B-Positionen.
+- Quelle des Caches ist die Textur, die Develop als Quelle liest: bei aktivem Entrauschen
+  `denoised`, sonst `src_tex` (siehe unten, Abweichung vom GLSL bewusst). Neu gebaut bei neuer
+  Quelle oder geaendertem Entrauschen, nie bei anderen Reglern.
+- Aktiv nur, wenn `sharpness > 0.001` oder `|localContrast| > 0.001` (Schwellen wie GLSL; gilt fuer
+  alle Stufen, auch Entrauschen und Lichterrettung). Flag in `Params` (160 B bleibt), sonst 1x1-
+  Platzhalter.
+
+### Entrauschen (neu)
+
+Ort: wie heute vor dem Ton, beim Lesen der Quelle. Umsetzung als **Vorpass mit Cache**:
+`denoised: Rgba16Float` (Quellgroesse) ersetzt im Develop die Quelltextur (Zentrum und TCA-Samples)
+und ist Quelle des Detail-Caches.
+
+**Abweichung vom GLSL (bewusst, Folge von 4b):** Im GLSL schaerft `entrauschtes Zentrum minus
+unbearbeitete Nachbarn` — das bringt Rauschen zurueck. N5 nimmt die Nachbarn aus `denoised`. Kein
+Golden kombiniert Entrauschen mit Schaerfen/lokalem Kontrast (`sets.json` geprueft: nur Einzel-Sets
+`*-max`), die Goldens bleiben gueltig.
+
+Verfahren (Gegenpruefung: eines genau festlegen, nicht zwei Qualitaetsversprechen addieren):
+**lineares, unverkleinertes A-trous-Wavelet (B3-Spline, „Starlet") mit kalibriertem
+Soft-Threshold**, ohne Kantengewichte in der Zerlegung. Begruendung: die Zerlegung bleibt linear,
+damit ist die Rauschfortpflanzung pro Stufe exakt bekannt (Faktor je Stufe aus dem Kernel,
+einmal numerisch bestimmt und als Konstante per Codegen); Kanten bleiben, weil ihre Koeffizienten
+ueber der Schwelle liegen; keine Farbsaeume, weil Farbe getrennt geschrumpft wird.
+1. Farbraum: lineares RGB → `Y, Cb, Cr` (BT.709-Gewichte, linear). Rueckweg exakt invers.
+2. 5 Stufen, Kernel `[1,4,6,4,1]/16` separiert, Schrittweite `2^i`; Detail `d_i = c_{i-1} - c_i`.
+   Je Stufe ein Fragment-Pass (Ping-Pong) plus Akkumulator fuer `sum(d_i')`.
+3. Rauschmodell **signalabhaengig**: `sigma(Y)` in 8 Helligkeitsklassen, geschaetzt per MAD
+   (Faktor 1/0,6745) der feinsten Detailstufe je Klasse, getrennt fuer Y, Cb, Cr; einmal pro Bild.
+   Stufe i nutzt `sigma_i(Y) = sigma(Y) * k_i` (Fortpflanzungsfaktor). Klasse mit zu wenig Pixeln
+   uebernimmt den Nachbarn. Texturreiche Bilder ueberschaetzen sigma leicht — akzeptiert, der
+   Regler gleicht aus.
+4. Schwellen: Luminanz `t_i = noiseReduction * 3 * sigma_i`; `noiseReductionDetail` skaliert die
+   Schwelle der Stufen 1–2 mit `(1 - 0.8*detail)`. Farbe `t_i = noiseReductionColor * 4 * sigma_i`
+   auf allen Stufen. Faktoren 3/4/0.8 sind Startwerte, der Spike kalibriert sie. Monoton in jedem
+   Regler; `noiseReduction = 0` → Luminanz unveraendert, Detail ohne Wirkung.
+5. Kantengefuehrter Chroma-Schutz nur falls der Spike Farbsaeume zeigt (Option, nicht Plan).
+6. Aufloesung: Vorschau und Ziehbild rechnen auf ihrer Groesse. Die Schaetzung von sigma laeuft auf
+   dem vollen Decode beim `Full`-Ereignis (vorher vorlaeufig auf dem Proxy) und wird auf die
+   Zielgroesse umgerechnet (`sigma / f` fuer Box-Faktor f, Annahme unabhaengiges Rauschen;
+   Abweichung misst der Test). Stufenzahl bleibt 5 auf jeder Groesse. Zusage nur „wahrnehmbar
+   gleich"; fuer 100 %-Beurteilung rendert die Lupe (N7) den Ausschnitt nativ.
+7. Interaktion: Ziehen an einem Entrauschen-Regler rechnet auf dem Ziehbild; veraltete Auftraege
+   werden verworfen (nur der neueste Wert zaehlt, wie der Mask-Effect-Cache). Loslassen rechnet
+   auf dem Proxy. `Editable → Full` wechselt sigma ohne Flackern (alter Cache bleibt bis der neue
+   fertig ist).
+8. Kosten: 5 Stufen × 5+5 Taps (separiert) statt 25 → ~10 Loads/Stufe/Pixel; Speicher siehe unten.
+
+### Speicher (Proxy 2560x1707, 4,37 MP)
+
+| Puffer | Format | MB |
+|---|---|---|
+| Quelle (vorhanden) | Rgba16Float | 35 |
+| `denoised` | Rgba16Float | 35 |
+| Ping-Pong Glaettung ×2 | Rgba16Float | 70 |
+| Detail-Akkumulator | Rgba16Float | 35 |
+| `detail_cache` | Rgba32Float | 70 |
+| Masken-Wirkung (N4) | Rgba16Float | 35 |
+
+Spitze ~280 MB fuer den Proxy, Ziehbild klein. Ping-Pong und Akkumulator werden nach dem Vorpass
+freigegeben oder aus einem Pool wiederverwendet. Export (N8): Kachelrand ≥ 62 Texel (kumulative
+Reichweite 2·(1+2+4+8+16)), plus 2 Texel Detail-Cache; sigma global, nie pro Kachel.
+
+### Develop-Pass
+
+Develop liest bei aktivem Entrauschen `denoised` statt `src_tex` fuer das Zentrumspixel und
+TCA-Samples; Nachbarn fuer Schaerfen/lokalen Kontrast kommen aus `detail_cache`.
+Bypass („Vorher"): zeigt die Quelle **ohne** Entrauschen (Geometrie bleibt wie heute). Im GLSL lag
+Bypass hinter dem Entrauschen; mit dem neuen Verfahren ist „Vorher/Nachher" beim Entrauschen der
+wichtigste Vergleich. Entscheidung Claude, Kosten falls falsch: eine Zeile.
+Lichterrettung bleibt eine heuristische Farbkorrektur nach der Tonkurve (kein Rueckholen
+verlorener RAW-Information); Name in der UI bleibt „Lichter retten" wie im Web.
+
+## UI (app/lumen)
+
+- Panel „Detail" (neu, `PanelDesc`, nach „Farbe"/HSL): Schaerfen, Lokaler Kontrast,
+  Entrauschen: Luminanz, Detail, Farbe.
+- Lichterrettung ins Panel „Licht" (nach Weiss/Schwarz).
+- Test `builtin_panels` verbietet die N5-Regler heute ausdruecklich; wird umgedreht.
+- Alle Texte in `strings.rs` mit Umlauten; Test-IDs wie Web-`data-testid` wo vorhanden, sonst
+  neue IDs in `ui/ids.rs`.
+- Bypass/Vergleich: unveraendert.
+- Autosave/Undo: die drei neuen Felder wie jeder Regler.
+
+## Tests
+
+- Goldens: 3 bisher geskippte Sets werden geprueft (`GEPRUEFT_N5`); das Set fuer Entrauschen
+  (Web-Bilateral) bleibt dauerhaft gezaehlter SKIP mit Begruendung „Verfahren ersetzt (N5, 4b)".
+- Detail-Cache-Paritaet: Cache-Pfad vs. direkter Pfad ≤ 1/255 (eigener Test, auch unter
+  Verzeichnung + Rotation).
+- Detail-Cache-Rand: alle vier Raender und Ecken, UV ausserhalb des Bildes, Subtexel-Positionen,
+  1xN- und Nx1-Bilder, TCA an, Rotation 45°: Cache-Pfad vs. direkter Pfad ≤ 1/255 ueberall.
+- Entrauschen, synthetisch (Werte X/Y/Z legt der Spike fest, **vor** dem Tuning, und sie stehen im
+  Plan): signalabhaengiges Rauschen (Poisson+Gauss) und raeumlich korreliertes Rauschen auf
+  Flaechen, Stufenkanten, gleichhellen Farbkanten (Rot/Gruen gleiches Y), feinem Streifenmuster
+  (Haar/Stoff-Ersatz), dunklen Schatten und gesaettigten Farben. Pruefen: PSNR-Gewinn ≥ X dB,
+  Kantenbreite (10–90 %) waechst ≤ Y %, Halo-Ueberschwinger ≤ Z, Streifen-Kontrast bleibt ≥ W %,
+  Farbsaum an gleichhellen Farbkanten ≤ V. Rauschfreies Bild: Abweichung ≤ 1/255 bei allen Reglern.
+- Monotonie: jeder Regler aendert den Rauschrest monoton; Luminanz 0 → Detail ohne Wirkung.
+- Vorschau/Export: Vollbild entrauschen + box_downscale vs. Proxy entrauschen, fuer Faktoren 2, 3,
+  und nichtganzzahlig (Z6III 6048→2560); Mittel ≤ 2/255 **und** p95 ≤ 6/255.
+- Interaktion (UHD 630, nicht WARP): kalter Cache, schnelle Reglerfolge (nur letzter Wert
+  gerendert), `Editable → Full` ohne Flackern; `denoise_drag_ms`/`denoise_proxy_ms` im Bench.
+- Echte Bilder: High-ISO-Fixture aus dem Korpus (falls keine da: eines ergaenzen) als Sicht-Golden
+  der Desktop-Ausgabe (eigene Referenz, nicht Web).
+- Regler 0: Bit-identisch zu N4 (kein Pass, kein Look-Drift).
+- Bench: Frame-Set `detail` (alle vier Stufen an, Entrauschen-Cache warm), `detail_p95` < 9,6 ms;
+  Diagnose (kein Gate): `denoise_pass_ms` auf Proxy und Ziehbild.
+- Windows-VM: neue Tests laufen auf WARP (Funktion), Rechte-SKIPs unveraendert.
+
+## Offene Punkte fuer den Builder
+
+- MAD-Schaetzung auf GPU (Reduktion) oder CPU (Readback einer verkleinerten Detailstufe).
+- Fragment- vs. Compute-Vorpass (Workgroup-Shared-Memory), nach Messung im Spike.
+- Startwerte 3/4/0,8 kalibrieren; `k_i` numerisch bestimmen.
+
+## Reihenfolge (fuer den Plan)
+
+1. **Spike** (Wegwerf, nur Messung): Starlet-Entrauschen auf Proxy und Ziehbild auf der UHD 630,
+   Qualitaet an den synthetischen Faellen und einem High-ISO-RAW. Ergebnis: Grenzen
+   `denoise_drag_ms`/`denoise_proxy_ms`, Testwerte X/Y/Z/W/V, Startfaktoren. Faellt der Spike
+   bei Leistung oder Qualitaet durch, kommt Manuel vor dem Weiterbauen dran.
+2. Lichterrettung, Detail-Cache, Schaerfen, lokaler Kontrast (Goldens).
+3. Datenmodell + Schema + Vektoren.
+4. Entrauschen-Vorpass, Cache, Interaktion.
+5. UI-Panels, Bench-Gate, Windows-Check.
