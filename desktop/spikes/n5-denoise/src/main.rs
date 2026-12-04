@@ -1,0 +1,1072 @@
+//! Spike N5 Task 1 (Wegwerf): Starlet-Entrauschen auf der UHD 630 messen.
+//!
+//! Aufruf ueber `desktop/scripts/n5-spike.sh <modus> ...`:
+//! - `factors`: k_1..k_5 numerisch.
+//! - `quality --baseline`: Bilateral (nr 1) auf den synthetischen Faellen.
+//! - `quality --sigma`: Genauigkeit der MAD-Schaetzung, MIN_CLASS_SAMPLES.
+//! - `quality --grid --xy <dB>`: Kalibrier-Raster (CPU), Auswahl, GPU-Pruefung.
+//! - `quality --check <LG> <CG> <DG> --xy <dB>`: eine Kombination, CPU + GPU.
+//! - `perf <datei>`: Zeiten auf Proxy (2560) und Ziehbild (1280), Compute-
+//!   Variante, CPU-Schaetzung, Speicher.
+//! - `raw --iso <dateien>`: ISO je Datei ueber libraw-sys.
+//! - `raw <datei> <ordner>`: Sicht-Ausgaben (1024er-Quelle) als PNG + RGBA.
+//! - `cmp <ordner-a> <ordner-b>`: Abweichung der RGBA-Ausgaben (Treiber).
+//!
+//! Faktoren per Umgebung ueberschreibbar: `N5_LG`, `N5_CG`, `N5_DG`,
+//! `N5_MIN_SAMPLES`.
+
+mod bilateral;
+mod gpu;
+mod metrics;
+mod starlet;
+mod synth;
+
+use std::path::Path;
+use std::time::Instant;
+
+use lumen_core::adjustments::Adjustments;
+use lumen_gpu::{DevelopParams, Developer, Gpu, GpuTimer, SourceTexture, output_size};
+use lumen_raw::{DecodeMode, box_downscale, drag_proxy_long_edge};
+
+use gpu::{Denoiser, Scratch, Stamps, level_uniforms};
+use starlet::{CLASSES, DnParams, Img, estimate_noise, noise_factors};
+use synth::Kind;
+
+const SETS_JSON: &str = include_str!("../../../../tests-fixtures/goldens/sets.json");
+/// Wie `measure.rs::PROXY_LONG_EDGE`.
+const PROXY_LONG_EDGE: u32 = 2560;
+const RUNS: usize = 5;
+const FRAMES: usize = 50;
+const WARMUP: usize = 5;
+const SIGHT_EDGE: u32 = 1024;
+
+fn env_f32(name: &str, default: f32) -> f32 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+fn min_samples() -> usize {
+    std::env::var("N5_MIN_SAMPLES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2000)
+}
+
+fn gains() -> (f32, f32, f32) {
+    (
+        env_f32("N5_LG", 3.0),
+        env_f32("N5_CG", 4.0),
+        env_f32("N5_DG", 0.8),
+    )
+}
+
+fn dn(nr: f32, nrc: f32, detail: f32, g: (f32, f32, f32)) -> DnParams {
+    DnParams {
+        nr,
+        nrc,
+        detail,
+        luma_gain: g.0,
+        chroma_gain: g.1,
+        detail_gain: g.2,
+    }
+}
+
+/// p-Perzentil nach naechstem Rang (wie `measure.rs::percentile`).
+fn percentile(v: &[f64], p: f64) -> f64 {
+    if v.is_empty() {
+        return f64::NAN;
+    }
+    let mut s = v.to_vec();
+    s.sort_by(f64::total_cmp);
+    let rank = ((p / 100.0) * s.len() as f64).ceil() as usize;
+    s[rank.clamp(1, s.len()) - 1]
+}
+
+fn set_adjustments(id: &str) -> Adjustments {
+    let sets: serde_json::Value = serde_json::from_str(SETS_JSON).expect("sets.json");
+    let s = sets
+        .as_array()
+        .and_then(|a| a.iter().find(|s| s["id"] == id))
+        .unwrap_or_else(|| panic!("Set {id} fehlt"));
+    serde_json::from_value(s["adjustments"].clone()).expect("adjustments")
+}
+
+/// Frame-Set `detail` aus Plan Task 8: `frame_adjustments` + 7c2/7d/7e.
+fn detail_adjustments() -> Adjustments {
+    let mut a = set_adjustments("combo-pv2");
+    a.vibrance = 0.3;
+    a.hsl = set_adjustments("hsl-mix").hsl;
+    a.tone_curve = set_adjustments("curve-s").tone_curve;
+    a.highlight_recovery = 0.5;
+    a.sharpness = 0.5;
+    a.local_contrast = 0.4;
+    a.noise_reduction = 0.4;
+    a
+}
+
+const DETAIL_MARKER: &str = "// N5: 7c2. Highlight-Recovery, 7d. Sharpening, 7e. Local Contrast.";
+
+/// Kosten-Attrappe der Detail-Stufen im Develop (Plan Task 1 Schritt 7):
+/// 7c2 als Pixelrechnung, 4 Loads (bilineare Cache-Interpolation) + 25 Loads
+/// (direkter Pfad), Schaerfen und lokaler Kontrast. Gelesen wird Bindung 1
+/// (hier `denoised`, Rgba16Float) statt des Rgba32Float-Caches; beide Pfade
+/// zugleich statt entweder/oder (konservativ).
+const DETAIL_DUMMY: &str = r"
+  {
+    let clipped = step(vec3<f32>(0.94), c);
+    let n_cl = clipped.r + clipped.g + clipped.b;
+    if (n_cl > 0.5 && n_cl < 2.5) {
+      let unc = c * (1.0 - clipped);
+      let refv = (unc.r + unc.g + unc.b) / max(0.001, 3.0 - n_cl);
+      c = mix(c, mix(c, vec3<f32>(refv), clipped), 0.5);
+    }
+    let dims_f = vec2<f32>(textureDimensions(src_tex));
+    let mx = vec2<i32>(textureDimensions(src_tex)) - 1;
+    let xy = src_uv * dims_f - 0.5;
+    let fl = floor(xy);
+    let i0 = vec2<i32>(fl);
+    let fr = xy - fl;
+    let q00 = textureLoad(src_tex, clamp(i0, vec2<i32>(0), mx), 0);
+    let q10 = textureLoad(src_tex, clamp(i0 + vec2<i32>(1, 0), vec2<i32>(0), mx), 0);
+    let q01 = textureLoad(src_tex, clamp(i0 + vec2<i32>(0, 1), vec2<i32>(0), mx), 0);
+    let q11 = textureLoad(src_tex, clamp(i0 + vec2<i32>(1, 1), vec2<i32>(0), mx), 0);
+    let cache = mix(mix(q00, q10, fr.x), mix(q01, q11, fr.x), fr.y);
+    var yb = 0.0;
+    var ws = 0.0;
+    for (var oy = -2; oy <= 2; oy++) {
+      for (var ox = -2; ox <= 2; ox++) {
+        let w = exp(-f32(ox * ox + oy * oy) / 4.5);
+        yb += luminance(textureLoad(src_tex, clamp(i0 + vec2<i32>(ox, oy), vec2<i32>(0), mx), 0).rgb) * w;
+        ws += w;
+      }
+    }
+    yb /= ws;
+    let hf = src.rgb - cache.rgb;
+    c = clamp(c + hf * 0.5 * 1.5, vec3<f32>(0.0), vec3<f32>(1.0));
+    let gy = mix(cache.a, yb, 0.5);
+    let ysrc = luminance(src.rgb);
+    let d_y = ysrc - gy;
+    let lc_gain = 0.4 * LOCAL_CONTRAST_GAIN;
+    let y_curr = luminance(c);
+    if (y_curr > 1e-4 && ysrc + d_y * lc_gain > 0.0) {
+      c = clamp(c * ((y_curr + d_y * lc_gain) / y_curr), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+  }
+";
+
+/// N4-Develop als spezifische Variante `develop-m0-t0-l0` (wie die Bench-
+/// Serie `core`) plus Detail-Attrappe.
+fn spike_develop_wgsl() -> String {
+    let mut s = lumen_gpu::shader::develop_wgsl();
+    for (alt, neu) in [
+        (
+            "override MASK_STAGE: bool = true;",
+            "override MASK_STAGE: bool = false;",
+        ),
+        (
+            "override TCA_STAGE: bool = true;",
+            "override TCA_STAGE: bool = false;",
+        ),
+        (
+            "override LENS_STAGE: bool = true;",
+            "override LENS_STAGE: bool = false;",
+        ),
+        (DETAIL_MARKER, DETAIL_DUMMY),
+    ] {
+        assert!(s.contains(alt), "Develop-WGSL ohne {alt}");
+        s = s.replace(alt, neu);
+    }
+    s
+}
+
+fn headless() -> Gpu {
+    let gpu = Gpu::headless().expect("GPU");
+    let i = &gpu.adapter_info;
+    println!(
+        "[gpu] {} ({:?}, {}, {})",
+        i.name, i.backend, i.driver, i.driver_info
+    );
+    gpu
+}
+
+fn gpu_denoise(
+    gpu: &Gpu,
+    den: &Denoiser,
+    img: &Img,
+    sigma: &[[f32; CLASSES]; 3],
+    p: &DnParams,
+) -> Img {
+    let src = SourceTexture::upload(gpu, &img.to_rgb16()).expect("upload");
+    let sc = Scratch::new(gpu, img.w as u32, img.h as u32, false);
+    den.write_levels(gpu, &level_uniforms(sigma, p, &noise_factors()));
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    den.encode_fragment(gpu, &mut enc, &src.view, &sc, None, false, None);
+    gpu.queue.submit([enc.finish()]);
+    let px = gpu::read_rgba16f(gpu, &sc.denoised.texture, sc.w, sc.h)
+        .into_iter()
+        .map(|p| [p[0], p[1], p[2]])
+        .collect();
+    Img {
+        w: img.w,
+        h: img.h,
+        px,
+    }
+}
+
+// ---------------------------------------------------------------- quality
+
+#[derive(Debug, Clone)]
+struct Quality {
+    flat_gain: f64,
+    chroma_rest: f64,
+    edge_growth: f64,
+    halo: f64,
+    stripes: f64,
+    fringe: f64,
+    corr_gain: f64,
+    shadow_sat_gain: f64,
+    drift: f64,
+}
+
+fn evaluate(cases: &[synth::Case], mut den: impl FnMut(&synth::Case) -> Img) -> Quality {
+    let mut q = Quality {
+        flat_gain: f64::MAX,
+        chroma_rest: 0.0,
+        edge_growth: 0.0,
+        halo: 0.0,
+        stripes: 0.0,
+        fringe: 0.0,
+        corr_gain: f64::MAX,
+        shadow_sat_gain: f64::MAX,
+        drift: 0.0,
+    };
+    for c in cases {
+        let out = den(c);
+        match c.kind {
+            Kind::Flat => {
+                q.flat_gain = q
+                    .flat_gain
+                    .min(metrics::luma_gain(&c.clean, &c.noisy, &out));
+                q.chroma_rest = q.chroma_rest.max(metrics::chroma_rest(&c.noisy, &out));
+            }
+            Kind::FlatCorr => {
+                q.corr_gain = q
+                    .corr_gain
+                    .min(metrics::luma_gain(&c.clean, &c.noisy, &out));
+            }
+            Kind::Edge => {
+                let e = metrics::edge(&c.clean, &out);
+                q.edge_growth = e.growth;
+                q.halo = e.halo;
+            }
+            Kind::ColorEdge => q.fringe = metrics::color_fringe(&c.clean, &out),
+            Kind::Stripes => q.stripes = metrics::stripes(&c.clean, &out),
+            Kind::Shadow | Kind::Saturated => {
+                q.shadow_sat_gain = q
+                    .shadow_sat_gain
+                    .min(metrics::luma_gain(&c.clean, &c.noisy, &out));
+                q.drift = q.drift.max(metrics::hue_drift(&c.clean, &out));
+            }
+        }
+    }
+    q
+}
+
+/// (Name, Wert, Grenze, true = Wert >= Grenze gefordert).
+fn criteria(q: &Quality, xy: f64) -> Vec<(&'static str, f64, f64, bool)> {
+    vec![
+        ("X_Y luma_gain_flat_dB", q.flat_gain, xy, true),
+        ("X_C chroma_rest_%", q.chroma_rest, 20.0, false),
+        ("Y edge_growth_%", q.edge_growth, 20.0, false),
+        ("Z halo_255", q.halo, 2.0, false),
+        ("W stripes_%", q.stripes, 70.0, true),
+        ("V fringe_255", q.fringe, 2.0, false),
+        ("corr_gain_dB", q.corr_gain, xy / 2.0, true),
+        ("shadow_sat_gain_dB", q.shadow_sat_gain, xy - 1.0, true),
+        ("drift_255", q.drift, 1.0, false),
+    ]
+}
+
+/// Kleinster relativer Abstand zu den Grenzen (negativ = verletzt).
+fn margin(q: &Quality, xy: f64) -> f64 {
+    criteria(q, xy)
+        .iter()
+        .map(|(_, v, lim, ge)| {
+            if *ge {
+                (v - lim) / lim.abs()
+            } else {
+                (lim - v) / lim.abs()
+            }
+        })
+        .fold(f64::MAX, f64::min)
+}
+
+fn print_quality(tag: &str, q: &Quality, xy: f64) {
+    for (name, v, lim, ge) in criteria(q, xy) {
+        let ok = if ge { v >= lim } else { v <= lim };
+        println!(
+            "[{tag}] {name}: {v:.3} ({} {lim:.3}) {}",
+            if ge { ">=" } else { "<=" },
+            if ok { "ok" } else { "VERLETZT" }
+        );
+    }
+}
+
+fn arg_value(args: &[String], key: &str) -> Option<f64> {
+    args.iter()
+        .position(|a| a == key)
+        .and_then(|i| args.get(i + 1))
+        .and_then(|v| v.parse().ok())
+}
+
+fn model_of(c: &synth::Case) -> [[f32; CLASSES]; 3] {
+    estimate_noise(&c.noisy.to_rgb16(), 1, min_samples()).sigma
+}
+
+fn quality(args: &[String]) {
+    let cases = synth::cases();
+    if args.iter().any(|a| a == "--baseline") {
+        let mut flat = Vec::new();
+        for c in &cases {
+            let out = bilateral::bilateral_cpu(&c.noisy, 1.0);
+            let g = metrics::luma_gain(&c.clean, &c.noisy, &out);
+            println!(
+                "[baseline] bilateral nr=1 {}: luma_gain {g:.3} dB, chroma_rest {:.1} %",
+                c.name,
+                metrics::chroma_rest(&c.noisy, &out)
+            );
+            if c.kind == Kind::Flat {
+                flat.push(g);
+            }
+        }
+        let min = flat.iter().copied().fold(f64::MAX, f64::min);
+        let q = evaluate(&cases, |c| bilateral::bilateral_cpu(&c.noisy, 1.0));
+        println!("[baseline] bilateral nr=1 Flaechen min luma_gain {min:.3} dB");
+        println!(
+            "[baseline] Startregel X_Y = {min:.3} + 2 = {:.3} dB",
+            min + 2.0
+        );
+        print_quality("baseline-bilateral", &q, min + 2.0);
+        return;
+    }
+    if args.iter().any(|a| a == "--sigma") {
+        sigma_study();
+        return;
+    }
+    if args.iter().any(|a| a == "--diag") {
+        diag(&cases);
+        return;
+    }
+    let xy = arg_value(args, "--xy").expect("--xy <dB> fehlt");
+    let models: Vec<[[f32; CLASSES]; 3]> = cases.iter().map(model_of).collect();
+    let run_cpu = |p: DnParams| {
+        let mut i = 0;
+        evaluate(&cases, |c| {
+            let out = starlet::denoise_cpu(&c.noisy, &models[i], &p);
+            i += 1;
+            out
+        })
+    };
+    let chosen: (f32, f32, f32) = if args.iter().any(|a| a == "--grid") {
+        let mut best: Option<((f32, f32, f32), f64)> = None;
+        println!(
+            "[grid] LG CG DG | luma_gain chroma_rest edge_growth halo stripes fringe corr shadow_sat drift | margin"
+        );
+        for lg in [2.0f32, 2.5, 3.0, 3.5, 4.0] {
+            for cg in [3.0f32, 4.0, 5.0, 6.0] {
+                for dg in [0.6f32, 0.8, 0.9] {
+                    let q = run_cpu(dn(0.6, 0.8, 0.5, (lg, cg, dg)));
+                    let m = margin(&q, xy);
+                    println!(
+                        "[grid] {lg} {cg} {dg} | {:.2} {:.1} {:.1} {:.2} {:.1} {:.2} {:.2} {:.2} {:.2} | {m:.3}{}",
+                        q.flat_gain,
+                        q.chroma_rest,
+                        q.edge_growth,
+                        q.halo,
+                        q.stripes,
+                        q.fringe,
+                        q.corr_gain,
+                        q.shadow_sat_gain,
+                        q.drift,
+                        if m >= 0.0 { " ok" } else { "" }
+                    );
+                    if m >= 0.0 && best.is_none_or(|(_, bm)| m > bm) {
+                        best = Some(((lg, cg, dg), m));
+                    }
+                }
+            }
+        }
+        match best {
+            Some((g, m)) => {
+                println!(
+                    "[grid] gewaehlt LG {} CG {} DG {} (Abstand {m:.3})",
+                    g.0, g.1, g.2
+                );
+                g
+            }
+            None => {
+                println!("[grid] KEINE Kombination erfuellt alle Zielwerte");
+                return;
+            }
+        }
+    } else {
+        let pos = args
+            .iter()
+            .position(|a| a == "--check")
+            .expect("--grid oder --check");
+        let f = |i: usize| args[pos + i].parse::<f32>().expect("Faktor");
+        (f(1), f(2), f(3))
+    };
+    let p = dn(0.6, 0.8, 0.5, chosen);
+    let q_cpu = run_cpu(p);
+    print_quality("cpu", &q_cpu, xy);
+    let gpu = headless();
+    let den = Denoiser::new(&gpu);
+    let mut i = 0;
+    let mut maxdiff = 0.0f64;
+    let q_gpu = evaluate(&cases, |c| {
+        let out = gpu_denoise(&gpu, &den, &c.noisy, &models[i], &p);
+        let cpu = starlet::denoise_cpu(&c.noisy, &models[i], &p);
+        maxdiff = maxdiff.max(metrics::diff(&out, &cpu).0);
+        i += 1;
+        out
+    });
+    print_quality("gpu", &q_gpu, xy);
+    println!("[gpu] max |GPU - CPU| ueber alle Faelle: {maxdiff:.3}/255");
+    // Rauschfreie Bilder: Abweichung <= 1/255 bei allen Reglern (Spec Tests).
+    let mut flat_max = 0.0f64;
+    for c in cases.iter().filter(|c| c.kind != Kind::Stripes) {
+        for (nr, nrc, det) in [(0.5, 0.5, 0.0), (1.0, 1.0, 1.0), (1.0, 1.0, 0.0)] {
+            let pp = dn(nr, nrc, det, chosen);
+            let m = estimate_noise(&c.clean.to_rgb16(), 1, min_samples()).sigma;
+            let clean16 = Img::from_rgb16(&c.clean.to_rgb16());
+            let out = gpu_denoise(&gpu, &den, &clean16, &m, &pp);
+            flat_max = flat_max.max(metrics::diff(&out, &clean16).0);
+        }
+    }
+    println!("[gpu] rauschfrei max |Delta| {flat_max:.3}/255 (Soll <= 1)");
+    // Monotonie Luma (Reststd) und Detail.
+    let flat = &cases[2];
+    let mut prev = f64::MAX;
+    for nr in [0.0, 0.25, 0.5, 0.75, 1.0] {
+        let out = starlet::denoise_cpu(&flat.noisy, &models[2], &dn(nr, 0.0, 0.5, chosen));
+        let g = metrics::luma_psnr(&flat.clean, &out);
+        let rest = 10f64.powf(-g / 10.0);
+        println!(
+            "[mono] nr {nr}: Luma-MSE {rest:.3e}{}",
+            if rest > prev { " STEIGT" } else { "" }
+        );
+        prev = rest;
+    }
+}
+
+/// Ursachen-Diagnose nach einem Raster ohne Treffer (nur Bericht).
+fn diag(cases: &[synth::Case]) {
+    let by = |n: &str| cases.iter().find(|c| c.name == n).expect("Fall");
+    let ce = by("color-edge");
+    let m = model_of(ce);
+    println!("[diag] Farbkante Modell sigma Cb {:?}", m[1]);
+    println!("[diag] Farbkante Modell sigma Cr {:?}", m[2]);
+    println!(
+        "[diag] Farbsaum ohne Entrauschen (verrauscht): {:.2}/255",
+        metrics::color_fringe(&ce.clean, &ce.noisy)
+    );
+    for (nr, nrc, cg) in [
+        (0.0f32, 0.0f32, 3.0f32),
+        (0.6, 0.0, 3.0),
+        (0.0, 0.8, 3.0),
+        (0.0, 0.8, 2.0),
+        (0.0, 0.8, 1.5),
+        (0.0, 0.8, 1.0),
+        (0.0, 0.8, 0.5),
+        (0.0, 0.4, 3.0),
+        (0.0, 0.2, 3.0),
+    ] {
+        let p = dn(nr, nrc, 0.5, (3.0, cg, 0.8));
+        let out = starlet::denoise_cpu(&ce.noisy, &m, &p);
+        // Chroma-Rest auf der grauen Flaeche 0,18 mit denselben Reglern.
+        let f = by("flat-0.18");
+        let fo = starlet::denoise_cpu(&f.noisy, &model_of(f), &p);
+        println!(
+            "[diag] nr {nr} nrc {nrc} CG {cg}: Farbsaum {:.2}/255, Chroma-Rest (flat-0.18) {:.1} %",
+            metrics::color_fringe(&ce.clean, &out),
+            metrics::chroma_rest(&f.noisy, &fo)
+        );
+    }
+    // Farbsaum je Spalte (nrc 0,8, CG 3): wo liegt die Abweichung?
+    let out = starlet::denoise_cpu(&ce.noisy, &m, &dn(0.0, 0.8, 0.5, (3.0, 3.0, 0.8)));
+    for x in 120..136 {
+        let col = |img: &Img| {
+            let (mut cb, mut cr) = (0.0, 0.0);
+            for y in 32..224 {
+                let (b, r) = metrics::chroma(img.px[y * img.w + x]);
+                cb += b;
+                cr += r;
+            }
+            (cb / 192.0 * 255.0, cr / 192.0 * 255.0)
+        };
+        let (cb0, cr0) = col(&ce.clean);
+        let (cb1, cr1) = col(&out);
+        println!(
+            "[diag] x {x}: Cb' sauber {cb0:.2} nachher {cb1:.2}, Cr' sauber {cr0:.2} nachher {cr1:.2}"
+        );
+    }
+    // Streifen: geschaetztes Modell gegen Wahrheit (Orakel).
+    let st = by("stripes");
+    let ms = model_of(st);
+    let l = 0.4f64;
+    let v = (synth::NOISE_A * l + synth::NOISE_B) as f32;
+    let sy = ((0.2126f32 * 0.2126 + 0.7152 * 0.7152 + 0.0722 * 0.0722) * v).sqrt();
+    println!(
+        "[diag] Streifen sigma_Y geschaetzt {:?}, wahr ~{sy:.5}",
+        ms[0]
+    );
+    let mut oracle = ms;
+    oracle[0] = [sy; CLASSES];
+    for (lg, dg) in [(3.0f32, 0.8f32), (2.0, 0.9), (1.5, 0.9), (1.0, 0.9)] {
+        for (name, model) in [("geschaetzt", &ms), ("Orakel", &oracle)] {
+            let out = starlet::denoise_cpu(&st.noisy, model, &dn(0.6, 0.8, 0.5, (lg, 3.0, dg)));
+            let f = by("flat-0.02");
+            let fo =
+                starlet::denoise_cpu(&f.noisy, &model_of(f), &dn(0.6, 0.8, 0.5, (lg, 3.0, dg)));
+            let e = by("edge");
+            let eo =
+                starlet::denoise_cpu(&e.noisy, &model_of(e), &dn(0.6, 0.8, 0.5, (lg, 3.0, dg)));
+            let em = metrics::edge(&e.clean, &eo);
+            println!(
+                "[diag] LG {lg} DG {dg} Modell {name}: Streifen {:.1} %, Gewinn flat-0.02 {:.2} dB, Kante {:+.1} % (Breite sauber {:.2} px, nachher {:.2} px)",
+                metrics::stripes(&st.clean, &out),
+                metrics::luma_gain(&f.clean, &f.noisy, &fo),
+                em.growth,
+                em.width_clean,
+                em.width_out
+            );
+        }
+    }
+    let raw_st = metrics::stripes(&st.clean, &st.noisy);
+    println!("[diag] Streifen verrauscht ohne Entrauschen {raw_st:.1} %");
+}
+
+/// MAD-Genauigkeit auf dem 512er-Streifenbild und MIN_CLASS_SAMPLES.
+fn sigma_study() {
+    use starlet::{CB_DIV, CR_DIV, WB, WG, WR};
+    let (img, levels) = synth::class_stripes(4242);
+    let rgb16 = img.to_rgb16();
+    let k1 = noise_factors()[0] as f32;
+    let truth = |l: f32| {
+        let v = synth::NOISE_A as f32 * l + synth::NOISE_B as f32;
+        let sy = ((WR * WR + WG * WG + WB * WB) * v).sqrt();
+        let scb = ((WR * WR + WG * WG + (1.0 - WB) * (1.0 - WB)) * v).sqrt() / CB_DIV;
+        let scr = (((1.0 - WR) * (1.0 - WR) + WG * WG + WB * WB) * v).sqrt() / CR_DIV;
+        [sy, scb, scr]
+    };
+    for stride in [1u32, 2] {
+        let m = estimate_noise(&rgb16, stride, min_samples());
+        for (k, l) in levels.iter().enumerate() {
+            let t = truth(*l);
+            let rel: Vec<String> = (0..3)
+                .map(|ch| format!("{:+.1}%", (m.sigma[ch][k] / t[ch] - 1.0) * 100.0))
+                .collect();
+            println!(
+                "[sigma] stride {stride} Klasse {k} (lin {l:.4}, n {}): Y {:.5} (wahr {:.5}) Fehler Y/Cb/Cr {}",
+                m.counts[k],
+                m.sigma[0][k],
+                t[0],
+                rel.join(" ")
+            );
+        }
+    }
+    // Teilproben: 99. Perzentil des relativen Fehlers ueber 200 Ziehungen.
+    let mut samples = starlet::collect_samples(&rgb16, 1);
+    let mut rng = synth::Rng::new(7);
+    for n in [250usize, 500, 1000, 2000, 4000] {
+        let mut worst = 0.0f64;
+        for k in 0..CLASSES {
+            let t = truth(levels[k]);
+            for ch in 0..3 {
+                let all = &mut samples[k][ch];
+                let mut errs = Vec::new();
+                for _ in 0..200 {
+                    let mut sub: Vec<f32> = (0..n)
+                        .map(|_| all[(rng.next_u64() % all.len() as u64) as usize])
+                        .collect();
+                    let s = starlet::median(&mut sub) / 0.6745 / k1;
+                    errs.push(f64::from((s / t[ch] - 1.0).abs()));
+                }
+                worst = worst.max(percentile(&errs, 99.0));
+            }
+        }
+        println!(
+            "[sigma] Teilprobe n {n}: p99 |rel. Fehler| schlechteste Klasse/Kanal {:.1} %",
+            worst * 100.0
+        );
+    }
+}
+
+// ---------------------------------------------------------------- perf
+
+#[derive(Clone, Copy, PartialEq)]
+enum Path_ {
+    Fragment,
+    /// Variante B: sigma-Karte statt Y(c_1) (gleiche Rechnung).
+    FragmentB,
+    Compute,
+}
+
+struct RunStats {
+    pre_p95: f64,
+    vorpass_p95: f64,
+    detail_p95: f64,
+    develop_p95: f64,
+    wall_p50: f64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn measure_run(
+    gpu: &Gpu,
+    den: &Denoiser,
+    dev: &Developer,
+    src: &SourceTexture,
+    sc: &Scratch,
+    params: &DevelopParams,
+    sigma: &[[f32; CLASSES]; 3],
+    path: Path_,
+) -> RunStats {
+    let k = noise_factors();
+    let stamps = Stamps::new(gpu);
+    let size = output_size(sc.w, sc.h, params);
+    let target = gpu::tex(
+        gpu,
+        "spike-target",
+        size[0],
+        size[1],
+        wgpu::TextureFormat::Rgba8Unorm,
+        wgpu::TextureUsages::RENDER_ATTACHMENT,
+    );
+    let mut timer = GpuTimer::new(gpu).expect("TIMESTAMP_QUERY");
+    let dsrc = gpu::as_source(sc);
+    let (mut pre, mut vor, mut det, mut wall) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let g = gains();
+    for i in 0..WARMUP + FRAMES {
+        if i == WARMUP {
+            timer.invalidate();
+        }
+        let nr = 0.4 + ((i % 21) as f32 - 10.0) * 1e-4;
+        den.write_levels(gpu, &level_uniforms(sigma, &dn(nr, 0.5, 0.5, g), &k));
+        let t = Instant::now();
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        match path {
+            Path_::Fragment => {
+                den.encode_fragment(gpu, &mut enc, &src.view, sc, Some(&stamps), false, None)
+            }
+            Path_::FragmentB => {
+                den.encode_fragment(gpu, &mut enc, &src.view, sc, Some(&stamps), true, None)
+            }
+            Path_::Compute => den.encode_compute(gpu, &mut enc, &src.view, sc, Some(&stamps)),
+        }
+        den.encode_detail(gpu, &mut enc, sc, Some(&stamps));
+        stamps.resolve(&mut enc);
+        gpu.queue.submit([enc.finish()]);
+        dev.render_timed(gpu, &dsrc, params, &target.view, size, &mut timer)
+            .expect("render");
+        gpu.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("poll");
+        let w = t.elapsed().as_secs_f64() * 1000.0;
+        timer.poll_results();
+        let (v, d, p) = stamps.read(gpu);
+        if i >= WARMUP {
+            pre.push(p);
+            vor.push(v);
+            det.push(d);
+            wall.push(w);
+        }
+    }
+    RunStats {
+        pre_p95: percentile(&pre, 95.0),
+        vorpass_p95: percentile(&vor, 95.0),
+        detail_p95: percentile(&det, 95.0),
+        develop_p95: timer.core_p95().unwrap_or(f64::NAN),
+        wall_p50: percentile(&wall, 50.0),
+    }
+}
+
+fn perf(path: &str) {
+    let t = Instant::now();
+    let (full, _) = lumen_raw::decode(Path::new(path), DecodeMode::Full).expect("decode");
+    println!(
+        "[perf] voll {}x{} in {:.0} ms",
+        full.width,
+        full.height,
+        t.elapsed().as_secs_f64() * 1e3
+    );
+    let proxy = box_downscale(&full, PROXY_LONG_EDGE);
+    let drag_edge = drag_proxy_long_edge(proxy.width.max(proxy.height));
+    let drag = box_downscale(&proxy, drag_edge);
+    println!(
+        "[perf] Proxy {}x{}, Ziehbild {}x{}",
+        proxy.width, proxy.height, drag.width, drag.height
+    );
+
+    // CPU-Schaetzung (Ruling 3), 4 Threads, je 5 Laeufe.
+    let ms = min_samples();
+    let mut cpu_cases = vec![("proxy", &proxy, 1u32), ("voll", &full, 2u32)];
+    if std::env::var("N5_PROXY_STRIDE2").is_ok() {
+        cpu_cases.push(("proxy", &proxy, 2u32));
+    }
+    for (name, img, stride) in cpu_cases {
+        let mut times = Vec::new();
+        for _ in 0..RUNS {
+            let t = Instant::now();
+            let m = estimate_noise(img, stride, ms);
+            times.push(t.elapsed().as_secs_f64() * 1000.0);
+            std::hint::black_box(m);
+        }
+        println!(
+            "[perf] estimate_noise {name} (Schrittweite {stride}): p95 {:.1} ms ({})",
+            percentile(&times, 95.0),
+            times
+                .iter()
+                .map(|t| format!("{t:.1}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+    }
+    let model = estimate_noise(&proxy, 1, ms);
+    println!("[perf] Modell (Proxy) sigma Y {:?}", model.sigma[0]);
+    drop(full);
+
+    let gpu = headless();
+    let den = Denoiser::new(&gpu);
+    let dev = Developer::__from_wgsl(&gpu, &spike_develop_wgsl());
+    let params = DevelopParams::from_adjustments(&detail_adjustments());
+
+    let mut summary = Vec::new();
+    for (name, img, path_) in [
+        ("ziehbild-fragment", &drag, Path_::Fragment),
+        ("ziehbild-fragment-b", &drag, Path_::FragmentB),
+        ("ziehbild-compute", &drag, Path_::Compute),
+        ("proxy-fragment", &proxy, Path_::Fragment),
+        ("proxy-fragment-b", &proxy, Path_::FragmentB),
+    ] {
+        if std::env::var("N5_ONLY").is_ok_and(|o| !o.split(',').any(|x| x == name)) {
+            continue;
+        }
+        let src = SourceTexture::upload(&gpu, img).expect("upload");
+        let sc = Scratch::new(&gpu, img.width, img.height, path_ == Path_::Compute);
+        if name == "proxy-fragment" {
+            let mb = sc.fragment_bytes() as f64 / 1e6;
+            println!("[perf] zusaetzlicher GPU-Speicher Proxy (Fragment-Pfad): {mb:.1} MB");
+            let mb = sc.fragment_b_bytes() as f64 / 1e6;
+            println!("[perf] zusaetzlicher GPU-Speicher Proxy (Variante B): {mb:.1} MB");
+        }
+        let sigma = model.scaled(img.width.max(img.height));
+        let mut worst = 0.0f64;
+        let mut totals = Vec::new();
+        for run in 0..RUNS {
+            let r = measure_run(&gpu, &den, &dev, &src, &sc, &params, &sigma, path_);
+            let total = r.pre_p95 + r.develop_p95;
+            worst = worst.max(total);
+            totals.push(total);
+            println!(
+                "[perf] {name} Lauf {}: gesamt {total:.2} ms = Vorpass+Detail p95 {:.2} + Develop p95 {:.2}; Vorpass allein p95 {:.2}, Detail-Cache p95 {:.2}, Wand p50 {:.2}",
+                run + 1,
+                r.pre_p95,
+                r.develop_p95,
+                r.vorpass_p95,
+                r.detail_p95,
+                r.wall_p50
+            );
+        }
+        let mean = totals.iter().sum::<f64>() / totals.len() as f64;
+        println!("[perf] {name}: schlechtester p95 {worst:.2} ms, Mittel {mean:.2} ms");
+        summary.push((name, worst));
+    }
+    // Compute gegen Fragment: gleiches Ergebnis?
+    let src = SourceTexture::upload(&gpu, &drag).expect("upload");
+    let scf = Scratch::new(&gpu, drag.width, drag.height, false);
+    let scc = Scratch::new(&gpu, drag.width, drag.height, true);
+    den.write_levels(
+        &gpu,
+        &level_uniforms(
+            &model.scaled(drag_edge),
+            &dn(0.4, 0.5, 0.5, gains()),
+            &noise_factors(),
+        ),
+    );
+    let scb = Scratch::new(&gpu, drag.width, drag.height, false);
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    den.encode_fragment(&gpu, &mut enc, &src.view, &scf, None, false, None);
+    den.encode_compute(&gpu, &mut enc, &src.view, &scc, None);
+    den.encode_fragment(&gpu, &mut enc, &src.view, &scb, None, true, None);
+    gpu.queue.submit([enc.finish()]);
+    let a = gpu::read_rgba16f(&gpu, &scf.denoised.texture, scf.w, scf.h);
+    let maxd = |o: &Scratch| {
+        gpu::read_rgba16f(&gpu, &o.denoised.texture, o.w, o.h)
+            .iter()
+            .zip(&a)
+            .flat_map(|(x, y)| (0..3).map(move |i| (x[i] - y[i]).abs()))
+            .fold(0.0f32, f32::max)
+            * 255.0
+    };
+    println!(
+        "[perf] Compute vs Fragment max |Delta| {:.3}/255",
+        maxd(&scc)
+    );
+    println!(
+        "[perf] Variante B vs Fragment max |Delta| {:.3}/255",
+        maxd(&scb)
+    );
+    // Zeit je Pass (Mittel ueber 20 Frames), Ziehbild, beide Fragment-Varianten.
+    for b in [false, true] {
+        let q = gpu.device.create_query_set(&wgpu::QuerySetDescriptor {
+            label: Some("pp"),
+            ty: wgpu::QueryType::Timestamp,
+            count: 22,
+        });
+        let res = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 22 * 8,
+            usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let rd = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 22 * 8,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let period = f64::from(gpu.queue.get_timestamp_period());
+        let mut sum = [0.0f64; 11];
+        for f in 0..25 {
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            den.encode_fragment(
+                &gpu,
+                &mut enc,
+                &src.view,
+                if b { &scb } else { &scf },
+                None,
+                b,
+                Some(&q),
+            );
+            enc.resolve_query_set(&q, 0..22, &res, 0);
+            enc.copy_buffer_to_buffer(&res, 0, &rd, 0, 22 * 8);
+            gpu.queue.submit([enc.finish()]);
+            rd.slice(..)
+                .map_async(wgpu::MapMode::Read, |r| r.expect("map"));
+            gpu.device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .expect("poll");
+            let t: Vec<u64> =
+                bytemuck::pod_collect_to_vec(&rd.slice(..).get_mapped_range().expect("range"));
+            rd.unmap();
+            if f >= 5 {
+                for (j, s) in sum.iter_mut().enumerate() {
+                    *s += t[2 * j + 1].saturating_sub(t[2 * j]) as f64 * period / 1e6 / 20.0;
+                }
+            }
+        }
+        let names = [
+            "h1", "v1", "h2", "v2", "h3", "v3", "h4", "v4", "h5", "v5", "compose",
+        ];
+        let txt: Vec<String> = names
+            .iter()
+            .zip(&sum)
+            .map(|(n, v)| format!("{n} {v:.2}"))
+            .collect();
+        println!(
+            "[perf] Ziehbild je Pass{} (ms, Mittel): {} | Summe {:.2}",
+            if b { " Variante B" } else { "" },
+            txt.join(", "),
+            sum.iter().sum::<f64>()
+        );
+    }
+    for (n, w) in summary {
+        println!("[perf] ERGEBNIS {n}: schlechtester p95 {w:.2} ms");
+    }
+}
+
+// ---------------------------------------------------------------- raw
+
+fn iso(files: &[String]) {
+    for f in files {
+        let bytes = match std::fs::read(f) {
+            Ok(b) => b,
+            Err(e) => {
+                println!("[iso] {f}: {e}");
+                continue;
+            }
+        };
+        // SAFETY: Handle aus libraw_init, Puffer lebt bis libraw_close.
+        unsafe {
+            let h = libraw_sys::libraw_init(0);
+            if h.is_null() {
+                println!("[iso] {f}: libraw_init NULL");
+                continue;
+            }
+            let rc = libraw_sys::libraw_open_buffer(h, bytes.as_ptr().cast(), bytes.len());
+            if rc == 0 {
+                let o = &(*h).other;
+                println!(
+                    "[iso] {}: ISO {} ({}x{}, {})",
+                    Path::new(f)
+                        .file_name()
+                        .map_or(f.clone(), |n| n.to_string_lossy().into_owned()),
+                    o.iso_speed,
+                    (*h).sizes.width,
+                    (*h).sizes.height,
+                    std::ffi::CStr::from_ptr((*h).idata.model.as_ptr()).to_string_lossy()
+                );
+            } else {
+                println!("[iso] {f}: open_buffer {rc}");
+            }
+            libraw_sys::libraw_close(h);
+        }
+    }
+}
+
+fn write_png(path: &Path, w: u32, h: u32, rgba: &[u8]) {
+    let f = std::fs::File::create(path).expect("png");
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(f), w, h);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut wr = enc.write_header().expect("header");
+    wr.write_image_data(rgba).expect("png data");
+}
+
+fn crop(rgba: &[u8], w: u32, h: u32, cw: u32, ch: u32) -> Vec<u8> {
+    let (x0, y0) = ((w - cw.min(w)) / 2, (h - ch.min(h)) / 2);
+    let mut out = Vec::new();
+    for y in y0..y0 + ch.min(h) {
+        let s = ((y * w + x0) * 4) as usize;
+        out.extend_from_slice(&rgba[s..s + (cw.min(w) * 4) as usize]);
+    }
+    out
+}
+
+fn raw(path: &str, out: &str) {
+    let out = Path::new(out);
+    std::fs::create_dir_all(out).expect("Ausgabeordner");
+    let (full, _) = lumen_raw::decode(Path::new(path), DecodeMode::Full).expect("decode");
+    let img = box_downscale(&full, SIGHT_EDGE);
+    drop(full);
+    let model = estimate_noise(&img, 1, min_samples());
+    println!(
+        "[raw] {}x{}, Modell sigma Y {:?}",
+        img.width, img.height, model.sigma[0]
+    );
+    println!("[raw] sigma Cb {:?}", model.sigma[1]);
+    println!("[raw] sigma Cr {:?}", model.sigma[2]);
+    println!("[raw] Klassen-Proben {:?}", model.counts);
+    let gpu = headless();
+    let den = Denoiser::new(&gpu);
+    let dev = Developer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm);
+    dev.wait_variants();
+    let params = DevelopParams::from_adjustments(&set_adjustments("neutral-pv2"));
+    let g = gains();
+    let render = |src: &SourceTexture| dev.render_to_rgba8(&gpu, src, &params).expect("render");
+    let save = |name: &str, rgba: &[u8]| {
+        write_png(
+            &out.join(format!("{name}.png")),
+            img.width,
+            img.height,
+            rgba,
+        );
+        let c = crop(rgba, img.width, img.height, 512, 512);
+        write_png(
+            &out.join(format!("{name}-crop.png")),
+            512.min(img.width),
+            512.min(img.height),
+            &c,
+        );
+        std::fs::write(out.join(format!("{name}.rgba")), rgba).expect("rgba");
+        println!("[raw] {name} geschrieben");
+    };
+    let src = SourceTexture::upload(&gpu, &img).expect("upload");
+    save("source", &render(&src));
+    let bil = bilateral::bilateral_cpu(&Img::from_rgb16(&img), 1.0).to_rgb16();
+    let bsrc = SourceTexture::upload(&gpu, &bil).expect("upload");
+    save("bilateral-nr1", &render(&bsrc));
+    let sc = Scratch::new(&gpu, img.width, img.height, false);
+    // denoise-combo: Schaerfen 0,4 kann der N4-Develop nicht (Stufe 7d fehlt).
+    for (name, nr, nrc, det) in [
+        ("denoise-luma", 0.6, 0.0, 0.5),
+        ("denoise-color", 0.0, 0.8, 0.5),
+        ("denoise-combo", 0.6, 0.6, 0.3),
+    ] {
+        den.write_levels(
+            &gpu,
+            &level_uniforms(&model.sigma, &dn(nr, nrc, det, g), &noise_factors()),
+        );
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        den.encode_fragment(&gpu, &mut enc, &src.view, &sc, None, false, None);
+        gpu.queue.submit([enc.finish()]);
+        save(name, &render(&gpu::as_source(&sc)));
+    }
+}
+
+fn cmp(a: &str, b: &str) {
+    let mut names: Vec<_> = std::fs::read_dir(a)
+        .expect("Ordner a")
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".rgba"))
+        .collect();
+    names.sort();
+    let mut worst = 0u8;
+    for n in names {
+        let x = std::fs::read(Path::new(a).join(&n)).expect("a");
+        let Ok(y) = std::fs::read(Path::new(b).join(&n)) else {
+            println!("[cmp] {n}: fehlt in b");
+            continue;
+        };
+        let mut mx = 0u8;
+        let mut sum = 0u64;
+        let mut cnt = 0u64;
+        let mut diffs = Vec::new();
+        for (i, (p, q)) in x.iter().zip(&y).enumerate() {
+            if i % 4 == 3 {
+                continue;
+            }
+            let d = p.abs_diff(*q);
+            mx = mx.max(d);
+            sum += u64::from(d);
+            cnt += 1;
+            diffs.push(f64::from(d));
+        }
+        worst = worst.max(mx);
+        println!(
+            "[cmp] {n}: max {mx}/255, Mittel {:.4}/255, p99 {}/255",
+            sum as f64 / cnt as f64,
+            percentile(&diffs, 99.0)
+        );
+    }
+    println!("[cmp] groesste Abweichung {worst}/255");
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let rest = args.get(1..).unwrap_or(&[]);
+    match args.first().map(String::as_str) {
+        Some("factors") => {
+            let k = noise_factors();
+            for (i, v) in k.iter().enumerate() {
+                println!("[factors] k_{} = {v:.6}", i + 1);
+            }
+        }
+        Some("quality") => quality(rest),
+        Some("perf") => perf(rest.first().expect("Datei")),
+        Some("raw") if rest.first().map(String::as_str) == Some("--iso") => iso(&rest[1..]),
+        Some("raw") => raw(
+            rest.first().expect("Datei"),
+            rest.get(1).map_or("/tmp/n5-raw", String::as_str),
+        ),
+        Some("cmp") => cmp(&rest[0], &rest[1]),
+        _ => {
+            eprintln!("Aufruf: n5-denoise <factors|quality|perf|raw|cmp> ...");
+            std::process::exit(2);
+        }
+    }
+}
