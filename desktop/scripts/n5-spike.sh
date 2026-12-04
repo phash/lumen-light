@@ -5,7 +5,7 @@
 # Aufruf (auf testbox ueber tb-run, aus desktop/):
 #   scripts/n5-spike.sh <perf|quality|raw|factors|cmp|sigma-raw> [argumente ...]
 #   scripts/n5-spike.sh perf ../tests-fixtures/raw-samples/Nikon_Z6III_lossless.NEF
-#   scripts/n5-spike.sh quality --baseline | --sigma | --grid --xy <dB>
+#   scripts/n5-spike.sh quality --baseline | --sigma | --levels | --grid --xy <dB>
 #   scripts/n5-spike.sh raw --iso <dateien ...> | raw <datei> <ordner>
 #   scripts/n5-spike.sh sigma-raw <dateien ...>   (Runde 2: Schwachtextur-sigma)
 # Pfade gelten relativ zu desktop/. Ohne inkrementellen Build und ohne

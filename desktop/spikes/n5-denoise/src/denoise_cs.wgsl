@@ -9,7 +9,8 @@
 // Schluss (compose) bleibt der Fragment-Pass aus denoise.wgsl.
 
 struct Level {
-  sigma: array<vec4<f32>, 6>,
+  // Runde 3: sigma[k] = (s_Y, s_Cb, s_Cr, 0) der Stufe fuer Klasse k.
+  sigma: array<vec4<f32>, 8>,
   gains: vec4<f32>,
   step: u32,
   level: u32,
@@ -55,8 +56,7 @@ fn rgb_to_ycc(l: vec3<f32>) -> vec3<f32> {
 }
 
 fn sig(ch: u32, k: u32) -> f32 {
-  let i = ch * 8u + k;
-  return lv.sigma[i / 4u][i % 4u];
+  return lv.sigma[k][ch];
 }
 
 // Runde 2: mode 1 = nicht-negative Garrote d * max(0, 1 - t^2/d^2), 0 = Soft.

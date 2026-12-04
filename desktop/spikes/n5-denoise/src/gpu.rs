@@ -3,7 +3,7 @@
 
 use lumen_gpu::{Gpu, SourceTexture};
 
-use crate::starlet::{CLASSES, DnParams, LEVELS, level_factors};
+use crate::starlet::{DnParams, LEVELS, LevelTable, level_factors};
 
 pub const DENOISED: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 pub const SCRATCH: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -11,11 +11,13 @@ pub const CLASS16: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
 pub const CLASS32: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
 pub const DETAIL: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
 
-/// Uniform einer Stufe (128 B), gleiches Layout wie `struct Level` im WGSL.
+/// Uniform einer Stufe (160 B), gleiches Layout wie `struct Level` im WGSL.
+/// Runde 3: `sigma[k]` = (s_Y, s_Cb, s_Cr, 0) der Stufe fuer Klasse k
+/// (Stufentabelle statt eines sigma fuer alle Stufen).
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Level {
-    pub sigma: [[f32; 4]; 6],
+    pub sigma: [[f32; 4]; 8],
     pub gains: [f32; 4],
     pub step: u32,
     pub level: u32,
@@ -23,25 +25,16 @@ pub struct Level {
     pub _pad: [u32; 2],
 }
 
-pub fn level_uniforms(
-    sigma: &[[f32; CLASSES]; 3],
-    p: &DnParams,
-    k: &[f64; LEVELS],
-) -> [Level; LEVELS] {
-    let mut packed = [[0.0f32; 4]; 6];
-    for (ch, row) in sigma.iter().enumerate() {
-        for (kk, v) in row.iter().enumerate() {
-            let i = ch * 8 + kk;
-            packed[i / 4][i % 4] = *v;
-        }
-    }
+pub fn level_uniforms(table: &LevelTable, p: &DnParams) -> [Level; LEVELS] {
     let g = crate::starlet::guide_factors();
+    let k = crate::starlet::noise_factors();
     std::array::from_fn(|i| {
-        let (fl, fc) = level_factors(p, k, i + 1);
+        let (fl, fc) = level_factors(p, i + 1);
+        let t = &table[i];
         Level {
-            sigma: packed,
-            // z = 1/g_i, w = E0 des Chroma-Schutzes (0 = aus), Runde 2.
-            gains: [fl, fc, (1.0 / g[i]) as f32, p.cp_e0],
+            sigma: std::array::from_fn(|c| [t[0][c], t[1][c], t[2][c], 0.0]),
+            // z = k_i/g_i (Fuehrung gegen g_i * s_i/k_i), w = E0 (0 = aus).
+            gains: [fl, fc, (k[i] / g[i]) as f32, p.cp_e0],
             step: 1 << i,
             level: i as u32 + 1,
             _pad: [u32::from(p.garrote), 0],
@@ -90,7 +83,8 @@ pub struct Scratch {
     pub b: Tex,
     pub acc: Tex,
     pub class16: Tex,
-    /// Variante B: sigma (Y, Cb, Cr) je Pixel statt Y(c_1).
+    /// Variante B (Runde 3): sRGB-Position von Y(c_1) je Pixel (R16Float),
+    /// einmal in Stufe 1 gerechnet statt `linear_to_srgb` je Stufe.
     pub sigma_map: Tex,
     pub denoised: Tex,
     pub detail: Tex,
@@ -115,7 +109,7 @@ impl Scratch {
             b: tex(gpu, "dn-b", w, h, SCRATCH, base | st),
             acc: tex(gpu, "dn-acc", w, h, SCRATCH, base | st),
             class16: tex(gpu, "dn-class16", w, h, CLASS16, base),
-            sigma_map: tex(gpu, "dn-sigma-map", w, h, SCRATCH, base),
+            sigma_map: tex(gpu, "dn-srgb-pos", w, h, CLASS16, base),
             denoised: tex(gpu, "denoised", w, h, DENOISED, base),
             detail: tex(gpu, "detail-cache", w, h, DETAIL, base),
             acc2: compute.then(|| tex(gpu, "dn-acc2", w, h, SCRATCH, base | st)),
@@ -130,7 +124,8 @@ impl Scratch {
         px * (8 * 4 + 2 + 8 + 16)
     }
 
-    /// Wie `fragment_bytes`, Variante B (sigma-Karte Rgba16Float statt R16Float).
+    /// Variante B Runde 2 (sigma-Karte Rgba16Float statt R16Float), nur
+    /// Vergleich; Runde 3 nutzt R16Float wie `fragment_bytes`.
     pub fn fragment_b_bytes(&self) -> u64 {
         let px = u64::from(self.w) * u64::from(self.h);
         px * (8 * 4 + 8 + 8 + 16)
@@ -441,7 +436,7 @@ impl Denoiser {
             &[
                 target(SCRATCH, false),
                 target(SCRATCH, true),
-                target(SCRATCH, false),
+                target(CLASS16, false),
             ],
         );
         let vb = render_pipeline(

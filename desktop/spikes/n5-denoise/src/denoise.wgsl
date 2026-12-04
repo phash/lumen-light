@@ -7,9 +7,11 @@
 // Indizes immer auf das Bild geklemmt.
 
 struct Level {
-  // Y, Cb, Cr je 8 Klassen: Eintrag ch * 8 + k = sigma[(ch*8+k)/4][(ch*8+k)%4].
-  sigma: array<vec4<f32>, 6>,
-  // x: Luma-Faktor (nr * LG * k_i * Detailfaktor), y: Chroma-Faktor (nrc * CG * k_i).
+  // Runde 3: Stufentabelle, sigma[k] = (s_Y, s_Cb, s_Cr, 0) dieser Stufe fuer
+  // Klasse k (s_i = Rauschstd von d_i; weisses Modell: sigma * k_i).
+  sigma: array<vec4<f32>, 8>,
+  // x: Luma-Faktor (nr * LG * Detailfaktor), y: Chroma-Faktor (nrc * CG),
+  // z: k_i / g_i (Fuehrung), w: E0.
   gains: vec4<f32>,
   step: u32,
   level: u32,
@@ -65,23 +67,18 @@ fn src_ycc(t: texture_2d<f32>, p: vec2<i32>) -> vec3<f32> {
   return rgb_to_ycc(srgb_to_linear(textureLoad(t, clamp_px(t, p), 0).rgb));
 }
 
-fn sig(ch: u32, k: u32) -> f32 {
-  let i = ch * 8u + k;
-  return lv.sigma[i / 4u][i % 4u];
-}
-
-// sigma (Y, Cb, Cr) linear zwischen den Klassenmitten (Ruling 5).
-fn sigma3(yc: f32) -> vec3<f32> {
-  let pos = clamp(clamp(linear_to_srgb1(yc), 0.0, 1.0) * 8.0 - 0.5, 0.0, 7.0);
+// sigma (Y, Cb, Cr) linear zwischen den Klassenmitten (Ruling 5), aus der
+// sRGB-Position v = linear_to_srgb(Y(c_1)) (Variante B: einmal je Pixel).
+fn sigma_v(v: f32) -> vec3<f32> {
+  let pos = clamp(clamp(v, 0.0, 1.0) * 8.0 - 0.5, 0.0, 7.0);
   let fi = floor(pos);
   let i0 = u32(fi);
   let i1 = min(i0 + 1u, 7u);
-  let f = pos - fi;
-  return vec3<f32>(
-    mix(sig(0u, i0), sig(0u, i1), f),
-    mix(sig(1u, i0), sig(1u, i1), f),
-    mix(sig(2u, i0), sig(2u, i1), f),
-  );
+  return mix(lv.sigma[i0].xyz, lv.sigma[i1].xyz, pos - fi);
+}
+
+fn sigma3(yc: f32) -> vec3<f32> {
+  return sigma_v(linear_to_srgb1(yc));
 }
 
 // Runde 2: mode 1 = nicht-negative Garrote d * max(0, 1 - t^2/d^2), 0 = Soft.
@@ -109,7 +106,7 @@ fn shrink(d: vec3<f32>, yc: f32) -> vec3<f32> {
 
 // Runde 2, Spec Punkt 5: kantengefuehrter Chroma-Schutz. Fuehrung = Differenz
 // von c_{i-1} im Abstand +-2s (waagerecht, senkrecht), je Kanal normiert mit
-// g_i * sigma (gains.z = 1/g_i), E = Maximum ueber Y, Cb, Cr; Faktor
+// g_i * s_i / k_i (gains.z = k_i/g_i, Runde 3), E = Maximum ueber Y, Cb, Cr; Faktor
 // 1 - smoothstep(E0, 2 E0, E) mit E0 = gains.w (0 = aus).
 fn guide_m(l: vec3<f32>, r: vec3<f32>, u: vec3<f32>, dn: vec3<f32>, s: vec3<f32>) -> f32 {
   let dx = r - l;
@@ -236,12 +233,13 @@ fn fs_compose(vin: VsOut) -> @location(0) vec4<f32> {
   return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), textureLoad(tex_c, p, 0).a);
 }
 
-// Variante B (Messung): Stufe 1 schreibt das interpolierte sigma (Y, Cb, Cr)
-// je Pixel statt Y(c_1) (gleiche Rechnung, nur einmal statt je Stufe).
+// Variante B (Runde 3, Plan-Pfad): Stufe 1 schreibt die sRGB-Position
+// v = linear_to_srgb(Y(c_1)) (R16Float) statt Y(c_1); Stufen 2-5 lesen v und
+// interpolieren nur noch in ihrer Stufentabelle (kein pow je Stufe).
 struct V1bOut {
   @location(0) c: vec4<f32>,
   @location(1) d: vec4<f32>,
-  @location(2) s: vec4<f32>,
+  @location(2) v: f32,
 }
 
 @fragment
@@ -249,11 +247,12 @@ fn fs_v1b(vin: VsOut) -> V1bOut {
   let p = vec2<i32>(vin.pos.xy);
   let c1 = vertical(p);
   let c0 = src_ycc(tex_b, p);
-  let s = sigma3(c1.x);
+  let v = clamp(linear_to_srgb1(c1.x), 0.0, 1.0);
+  let s = sigma_v(v);
   var o: V1bOut;
   o.c = vec4<f32>(c1, 0.0);
   o.d = vec4<f32>(shrink_m(c0 - c1, s, guide_src(tex_b, p, s)), 0.0);
-  o.s = vec4<f32>(s, 0.0);
+  o.v = v;
   return o;
 }
 
@@ -262,7 +261,7 @@ fn fs_vb(vin: VsOut) -> VOut {
   let p = vec2<i32>(vin.pos.xy);
   let ci = vertical(p);
   let cp = textureLoad(tex_b, p, 0).rgb;
-  let s = textureLoad(tex_c, p, 0).rgb;
+  let s = sigma_v(textureLoad(tex_c, p, 0).r);
   var o: VOut;
   o.c = vec4<f32>(ci, 0.0);
   o.d = vec4<f32>(shrink_m(cp - ci, s, guide_c(tex_b, p, s)), 0.0);

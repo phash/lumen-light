@@ -20,6 +20,12 @@
 //! Runde 2 (Manuel A): `N5_SHRINK=soft` (sonst Garrote), `N5_EST=mad` (sonst
 //! Schwachtextur), `N5_WT_Q` (0,25), `N5_WT_CAP=0` (Rauschhuelle aus),
 //! `N5_CP_E0` (Chroma-Schutz, 3; 0 = aus), Raster `N5_GRID_LG/CG/DG`.
+//! Runde 3 (Manuel 1b/2a): Stufenmodell (`starlet::estimate_levels`, sigma je
+//! Stufe, Klasse und Kanal) ist Standard, `N5_MODEL=white` = Runde-2-Modell
+//! (sigma * k_i); `N5_SYN_STRIDE` (1) Schrittweite der synthetischen Modelle;
+//! `N5_LV_FULL=1` Stufenmodell ohne Teilgitter; `quality --levels` prueft das
+//! Stufenmodell gegen das Orakel (Std von d_i). Variante B = sRGB-Position von
+//! Y(c_1) als R16Float, Stufentabelle je Stufe im Uniform (8 x vec4).
 
 mod bilateral;
 mod gpu;
@@ -35,7 +41,7 @@ use lumen_gpu::{DevelopParams, Developer, Gpu, GpuTimer, SourceTexture, output_s
 use lumen_raw::{DecodeMode, box_downscale, drag_proxy_long_edge};
 
 use gpu::{Denoiser, Scratch, Stamps, level_uniforms};
-use starlet::{CLASSES, DnParams, Img, estimate_noise, noise_factors};
+use starlet::{CLASSES, DnParams, Img, LevelTable, estimate_noise, noise_factors};
 use synth::Kind;
 
 const SETS_JSON: &str = include_str!("../../../../tests-fixtures/goldens/sets.json");
@@ -209,16 +215,10 @@ fn headless() -> Gpu {
     gpu
 }
 
-fn gpu_denoise(
-    gpu: &Gpu,
-    den: &Denoiser,
-    img: &Img,
-    sigma: &[[f32; CLASSES]; 3],
-    p: &DnParams,
-) -> Img {
+fn gpu_denoise(gpu: &Gpu, den: &Denoiser, img: &Img, table: &LevelTable, p: &DnParams) -> Img {
     let src = SourceTexture::upload(gpu, &img.to_rgb16()).expect("upload");
     let sc = Scratch::new(gpu, img.w as u32, img.h as u32, false);
-    den.write_levels(gpu, &level_uniforms(sigma, p, &noise_factors()));
+    den.write_levels(gpu, &level_uniforms(table, p));
     let mut enc = gpu.device.create_command_encoder(&Default::default());
     den.encode_fragment(gpu, &mut enc, &src.view, &sc, None, false, None);
     gpu.queue.submit([enc.finish()]);
@@ -339,8 +339,30 @@ fn arg_value(args: &[String], key: &str) -> Option<f64> {
         .and_then(|v| v.parse().ok())
 }
 
-fn model_of(c: &synth::Case) -> [[f32; CLASSES]; 3] {
-    estimate_noise(&c.noisy.to_rgb16(), 1, min_samples()).sigma
+/// Runde 3: `N5_MODEL=white` = Runde-2-Modell (sigma * k_i), sonst
+/// Stufenmodell. Schrittweite `N5_SYN_STRIDE` (Standard 1).
+fn white_model() -> bool {
+    std::env::var("N5_MODEL").is_ok_and(|v| v == "white")
+}
+
+fn syn_stride() -> u32 {
+    std::env::var("N5_SYN_STRIDE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1)
+}
+
+fn table_of(img: &lumen_raw::Rgb16Image, stride: u32) -> LevelTable {
+    let edge = img.width.max(img.height);
+    if white_model() {
+        estimate_noise(img, stride, min_samples()).white_table(edge)
+    } else {
+        starlet::estimate_levels(img, stride, min_samples(), starlet::wt_q()).s
+    }
+}
+
+fn model_of(c: &synth::Case) -> LevelTable {
+    table_of(&c.noisy.to_rgb16(), syn_stride())
 }
 
 fn quality(args: &[String]) {
@@ -377,8 +399,12 @@ fn quality(args: &[String]) {
         diag(&cases);
         return;
     }
+    if args.iter().any(|a| a == "--levels") {
+        levels_study(&cases);
+        return;
+    }
     let xy = arg_value(args, "--xy").expect("--xy <dB> fehlt");
-    let models: Vec<[[f32; CLASSES]; 3]> = cases.iter().map(model_of).collect();
+    let models: Vec<LevelTable> = cases.iter().map(model_of).collect();
     let run_cpu = |p: DnParams| {
         let mut i = 0;
         evaluate(&cases, |c| {
@@ -458,7 +484,7 @@ fn quality(args: &[String]) {
     for c in cases.iter().filter(|c| c.kind != Kind::Stripes) {
         for (nr, nrc, det) in [(0.5, 0.5, 0.0), (1.0, 1.0, 1.0), (1.0, 1.0, 0.0)] {
             let pp = dn(nr, nrc, det, chosen);
-            let m = estimate_noise(&c.clean.to_rgb16(), 1, min_samples()).sigma;
+            let m = table_of(&c.clean.to_rgb16(), syn_stride());
             let clean16 = Img::from_rgb16(&c.clean.to_rgb16());
             let out = gpu_denoise(&gpu, &den, &clean16, &m, &pp);
             flat_max = flat_max.max(metrics::diff(&out, &clean16).0);
@@ -485,8 +511,8 @@ fn diag(cases: &[synth::Case]) {
     let by = |n: &str| cases.iter().find(|c| c.name == n).expect("Fall");
     let ce = by("color-edge");
     let m = model_of(ce);
-    println!("[diag] Farbkante Modell sigma Cb {:?}", m[1]);
-    println!("[diag] Farbkante Modell sigma Cr {:?}", m[2]);
+    println!("[diag] Farbkante Modell s_1 Cb {:?}", m[0][1]);
+    println!("[diag] Farbkante Modell s_1 Cr {:?}", m[0][2]);
     println!(
         "[diag] Farbsaum ohne Entrauschen (verrauscht): {:.2}/255",
         metrics::color_fringe(&ce.clean, &ce.noisy)
@@ -538,11 +564,14 @@ fn diag(cases: &[synth::Case]) {
     let v = (synth::NOISE_A * l + synth::NOISE_B) as f32;
     let sy = ((0.2126f32 * 0.2126 + 0.7152 * 0.7152 + 0.0722 * 0.0722) * v).sqrt();
     println!(
-        "[diag] Streifen sigma_Y geschaetzt {:?}, wahr ~{sy:.5}",
-        ms[0]
+        "[diag] Streifen s_1 Y geschaetzt {:?}, wahr ~{:.5}",
+        ms[0][0],
+        sy * noise_factors()[0] as f32
     );
     let mut oracle = ms;
-    oracle[0] = [sy; CLASSES];
+    for (l, lvl) in oracle.iter_mut().enumerate() {
+        lvl[0] = [sy * noise_factors()[l] as f32; CLASSES];
+    }
     for (lg, dg) in [(3.0f32, 0.8f32), (2.0, 0.9), (1.5, 0.9), (1.0, 0.9)] {
         for (name, model) in [("geschaetzt", &ms), ("Orakel", &oracle)] {
             let out = starlet::denoise_cpu(&st.noisy, model, &dn(0.6, 0.8, 0.5, (lg, 3.0, dg)));
@@ -565,6 +594,63 @@ fn diag(cases: &[synth::Case]) {
     }
     let raw_st = metrics::stripes(&st.clean, &st.noisy);
     println!("[diag] Streifen verrauscht ohne Entrauschen {raw_st:.1} %");
+}
+
+/// Runde 3: Stufenmodell gegen das Orakel (Std von d_i des verrauschten
+/// flachen Bildes) fuer weisses und 3x3-korreliertes Rauschen, dazu das
+/// Runde-2-Modell (sigma * k_i). Hauptklasse = Klasse mit den meisten Proben.
+fn levels_study(cases: &[synth::Case]) {
+    let ms = min_samples();
+    let q = starlet::wt_q();
+    for stride in [1u32, 2] {
+        println!(
+            "[levels] Korrektur Schrittweite {stride}: {:?}",
+            starlet::level_corr(q, stride)
+        );
+    }
+    for c in cases
+        .iter()
+        .filter(|c| matches!(c.kind, Kind::Flat | Kind::FlatCorr))
+    {
+        let n16 = c.noisy.to_rgb16();
+        let oracle = starlet::level_std_oracle(&c.noisy);
+        for stride in [1u32, 2] {
+            let lm = starlet::estimate_levels(&n16, stride, ms, q);
+            let wm = estimate_noise(&n16, stride, ms).white_table(n16.width.max(n16.height));
+            let kk = (0..CLASSES).max_by_key(|&k| lm.counts[k]).unwrap_or(0);
+            for l in 0..starlet::LEVELS {
+                let rel = |v: f32, o: f64| (f64::from(v) / o - 1.0) * 100.0;
+                println!(
+                    "[levels] {} s{stride} Stufe {}: Orakel Y/Cb/Cr {:.5} {:.5} {:.5} | Stufenmodell {:+.1}% {:+.1}% {:+.1}% | weiss (Runde 2) {:+.1}% {:+.1}% {:+.1}%",
+                    c.name,
+                    l + 1,
+                    oracle[l][0],
+                    oracle[l][1],
+                    oracle[l][2],
+                    rel(lm.s[l][0][kk], oracle[l][0]),
+                    rel(lm.s[l][1][kk], oracle[l][1]),
+                    rel(lm.s[l][2][kk], oracle[l][2]),
+                    rel(wm[l][0][kk], oracle[l][0]),
+                    rel(wm[l][1][kk], oracle[l][1]),
+                    rel(wm[l][2][kk], oracle[l][2]),
+                );
+            }
+        }
+    }
+    // Streifen: Stufe 1/2 duerfen die Textur nicht als Rauschen zaehlen.
+    let st = cases.iter().find(|c| c.name == "stripes").expect("stripes");
+    let lm = starlet::estimate_levels(&st.noisy.to_rgb16(), 1, ms, q);
+    let fl = cases.iter().find(|c| c.name == "flat-0.45").expect("flat");
+    let of = starlet::level_std_oracle(&fl.noisy);
+    let kk = (0..CLASSES).max_by_key(|&k| lm.counts[k]).unwrap_or(0);
+    for l in 0..starlet::LEVELS {
+        println!(
+            "[levels] stripes Stufe {}: s Y {:.5} (Rauschen allein ~{:.5}, flat-0.45 Orakel)",
+            l + 1,
+            lm.s[l][0][kk],
+            of[l][0]
+        );
+    }
 }
 
 /// MAD-Genauigkeit auf dem 512er-Streifenbild und MIN_CLASS_SAMPLES.
@@ -745,6 +831,45 @@ fn sigma_raw(files: &[String]) {
             println!("[sigma-raw] {name} {label}: Cr {}", fmt(&sc[2]));
             println!("[sigma-raw] {name} {label}: Proben {:?}", m.counts);
         }
+        // Runde 3: Stufenmodell. Je Stufe s_i Y (Proxy-Massstab) und das
+        // Verhaeltnis zu sigma * k_i des Runde-2-Modells derselben Quelle.
+        let fe = full.width.max(full.height);
+        let w_proxy = starlet::estimate_noise_wt(&proxy, 2, ms, q).white_table(pe);
+        let w_full_at_full = starlet::estimate_noise_wt(&full, 2, ms, q).white_table(fe);
+        let w_full = starlet::estimate_noise_wt(&full, 2, ms, q).white_table(pe);
+        let lv_proxy = starlet::estimate_levels(&proxy, 2, ms, q);
+        let lv_full = starlet::estimate_levels(&full, 2, ms, q);
+        let ratio = |a: &LevelTable, b: &LevelTable, l: usize| {
+            (0..CLASSES)
+                .map(|k| {
+                    if b[l][0][k] > 0.0 {
+                        format!("{:.2}", a[l][0][k] / b[l][0][k])
+                    } else {
+                        "-".into()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        for l in 0..starlet::LEVELS {
+            println!(
+                "[sigma-raw] {name} Stufe {}: voll (eigener Massstab) s Y {} | / weiss {}",
+                l + 1,
+                fmt(&lv_full.s[l][0]),
+                ratio(&lv_full.s, &w_full_at_full, l)
+            );
+        }
+        let lf = lv_full.scaled(pe);
+        for l in 0..starlet::LEVELS {
+            println!(
+                "[sigma-raw] {name} Stufe {}: Proxy s2 s Y {} | / weiss {} || voll->Proxy s Y {} | / weiss(voll->Proxy) {}",
+                l + 1,
+                fmt(&lv_proxy.s[l][0]),
+                ratio(&lv_proxy.s, &w_proxy, l),
+                fmt(&lf[l][0]),
+                ratio(&lf, &w_full, l)
+            );
+        }
     }
 }
 
@@ -774,10 +899,9 @@ fn measure_run(
     src: &SourceTexture,
     sc: &Scratch,
     params: &DevelopParams,
-    sigma: &[[f32; CLASSES]; 3],
+    table: &LevelTable,
     path: Path_,
 ) -> RunStats {
-    let k = noise_factors();
     let stamps = Stamps::new(gpu);
     let size = output_size(sc.w, sc.h, params);
     let target = gpu::tex(
@@ -797,7 +921,7 @@ fn measure_run(
             timer.invalidate();
         }
         let nr = 0.4 + ((i % 21) as f32 - 10.0) * 1e-4;
-        den.write_levels(gpu, &level_uniforms(sigma, &dn(nr, 0.5, 0.5, g), &k));
+        den.write_levels(gpu, &level_uniforms(table, &dn(nr, 0.5, 0.5, g)));
         let t = Instant::now();
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         match path {
@@ -883,10 +1007,39 @@ fn perf(path: &str) {
                 .join(" ")
         );
     }
-    // Runde 2 Punkt 4: Proxy-Modell mit Schrittweite 2.
-    let model = estimate_noise(&proxy, 2, ms);
-    println!("[perf] Modell (Proxy) sigma Y {:?}", model.sigma[0]);
+    // Runde 3 (Manuel 1b): Stufenmodell nach `Editable` (Proxy) und nach
+    // `Full` (voller Decode), Schrittweite 1 und 2, je 5 Laeufe.
+    let q = starlet::wt_q();
+    let _ = starlet::level_corr(q, 1);
+    let _ = starlet::level_corr(q, 2);
+    for (name, img, stride) in [
+        ("proxy", &proxy, 2u32),
+        ("proxy", &proxy, 1u32),
+        ("voll", &full, 2u32),
+    ] {
+        let mut times = Vec::new();
+        for _ in 0..RUNS {
+            let t = Instant::now();
+            let m = starlet::estimate_levels(img, stride, ms, q);
+            times.push(t.elapsed().as_secs_f64() * 1000.0);
+            std::hint::black_box(m);
+        }
+        println!(
+            "[perf] estimate_levels {name} (Schrittweite {stride}): p95 {:.1} ms ({})",
+            percentile(&times, 95.0),
+            times
+                .iter()
+                .map(|t| format!("{t:.1}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+    }
+    let lmodel = starlet::estimate_levels(&full, 2, ms, q);
     drop(full);
+    println!(
+        "[perf] Stufenmodell (voll, Schrittweite 2) s_i Y Klasse 4 auf Proxy: {:?}",
+        lmodel.scaled(PROXY_LONG_EDGE).map(|l| l[0][4])
+    );
 
     let gpu = headless();
     let den = Denoiser::new(&gpu);
@@ -919,11 +1072,11 @@ fn perf(path: &str) {
             let mb = sc.fragment_b_bytes() as f64 / 1e6;
             println!("[perf] zusaetzlicher GPU-Speicher Proxy (Variante B): {mb:.1} MB");
         }
-        let sigma = model.scaled(img.width.max(img.height));
+        let table = lmodel.scaled(img.width.max(img.height));
         let mut worst = 0.0f64;
         let mut totals = Vec::new();
         for run in 0..RUNS {
-            let r = measure_run(&gpu, &den, &dev, &src, &sc, &params, &sigma, path_);
+            let r = measure_run(&gpu, &den, &dev, &src, &sc, &params, &table, path_);
             let total = r.pre_p95 + r.develop_p95;
             worst = worst.max(total);
             totals.push(total);
@@ -947,11 +1100,7 @@ fn perf(path: &str) {
     let scc = Scratch::new(&gpu, drag.width, drag.height, true);
     den.write_levels(
         &gpu,
-        &level_uniforms(
-            &model.scaled(drag_edge),
-            &dn(0.4, 0.5, 0.5, gains()),
-            &noise_factors(),
-        ),
+        &level_uniforms(&lmodel.scaled(drag_edge), &dn(0.4, 0.5, 0.5, gains())),
     );
     let scb = Scratch::new(&gpu, drag.width, drag.height, false);
     let mut enc = gpu.device.create_command_encoder(&Default::default());
@@ -1109,14 +1258,18 @@ fn raw(path: &str, out: &str) {
     let (full, _) = lumen_raw::decode(Path::new(path), DecodeMode::Full).expect("decode");
     let img = box_downscale(&full, SIGHT_EDGE);
     drop(full);
-    let model = estimate_noise(&img, 1, min_samples());
-    println!(
-        "[raw] {}x{}, Modell sigma Y {:?}",
-        img.width, img.height, model.sigma[0]
-    );
-    println!("[raw] sigma Cb {:?}", model.sigma[1]);
-    println!("[raw] sigma Cr {:?}", model.sigma[2]);
-    println!("[raw] Klassen-Proben {:?}", model.counts);
+    let table = table_of(&img, 1);
+    for (l, t) in table.iter().enumerate() {
+        println!(
+            "[raw] {}x{}, Modell s_{} Y {:?} Cb {:?} Cr {:?}",
+            img.width,
+            img.height,
+            l + 1,
+            t[0],
+            t[1],
+            t[2]
+        );
+    }
     let gpu = headless();
     let den = Denoiser::new(&gpu);
     let dev = Developer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm);
@@ -1153,10 +1306,7 @@ fn raw(path: &str, out: &str) {
         ("denoise-color", 0.0, 0.8, 0.5),
         ("denoise-combo", 0.6, 0.6, 0.3),
     ] {
-        den.write_levels(
-            &gpu,
-            &level_uniforms(&model.sigma, &dn(nr, nrc, det, g), &noise_factors()),
-        );
+        den.write_levels(&gpu, &level_uniforms(&table, &dn(nr, nrc, det, g)));
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         den.encode_fragment(&gpu, &mut enc, &src.view, &sc, None, false, None);
         gpu.queue.submit([enc.finish()]);
