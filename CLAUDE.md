@@ -277,7 +277,9 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   testbox nach `make -C desktop ci`. Frame-Set mit Tonkurve (`curve-s`, N3). N4: drei weitere harte
   Frame-Gates auf beiden Profilen: `edit_p95` (`FRAME_EDIT` = Linse D7100-Profil + 1 Verlauf + 1 Radial)
   < 8,8 ms, `heavy_p95` (4+4 Masken, Linse, TCA) < 9,6 ms, `heavy_drag_p95` (Maskenzug, Drag-Proxy)
-  < 8 ms; gewertet wird der schlechteste von 5 Laeufen (`bench5.sh`). Gleiche SKIP/FEHLER-Regeln wie
+  < 8 ms. `ci.sh` macht genau einen Lauf `lumen-bench --gate testbox --runs 5` (nicht den schlechtesten
+  von 5); die Abnahme wertet zusaetzlich den schlechtesten von 5 Gate-Laeufen (`bench5.sh`, von Hand
+  ueber TB). Gleiche SKIP/FEHLER-Regeln wie
   `core_p95`. Stand 2026-12-01: testbox
   gruen (`core_p95` 7,42 ms, Marge zu 8 ms klein, F10 per `HslLut` + N3-Shader-Umformungen), reference
   gruen (bearbeitbar 1 177 ms, Grenze 1 250 ms nach F8, Warnziel 500 ms). Grenzen nicht lockern.
