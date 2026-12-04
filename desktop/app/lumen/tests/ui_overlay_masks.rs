@@ -241,6 +241,50 @@ impl T {
         }
     }
 
+    /// Haelt `key` gedrueckt (Druck, `n` Wiederholungen zu je 30 ms,
+    /// Loslassen) und laesst danach die Uhr ueber die Entprellung laufen.
+    /// Liefert die Render-Ziele waehrend des Haltens und danach.
+    fn halten(&mut self, key: egui::Key, n: usize) -> (Vec<Target>, Vec<Target>) {
+        let n0 = self.fake.calls().len();
+        for k in 0..=n {
+            if k > 0 {
+                self.uhr.advance(30);
+            }
+            self.schritt(|i| {
+                i.events.push(Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: k > 0,
+                    modifiers: Modifiers::NONE,
+                })
+            });
+        }
+        self.uhr.advance(30);
+        self.schritt(|i| {
+            i.events.push(Event::Key {
+                key,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            })
+        });
+        self.step();
+        assert!(
+            self.h.state().drag_active(),
+            "Drag-Proxy direkt nach dem Halten"
+        );
+        let n1 = self.fake.calls().len();
+        let waehrend = self.fake.calls()[n0..n1].iter().map(|c| c.target).collect();
+        self.uhr.advance(400);
+        for _ in 0..3 {
+            self.step();
+        }
+        let nach = self.fake.calls()[n1..].iter().map(|c| c.target).collect();
+        (waehrend, nach)
+    }
+
     fn fokus_id(&self) -> Option<String> {
         self.h
             .query(by().predicate(|n| n.is_focused()))
@@ -618,4 +662,20 @@ fn masken_griff_labels_und_werte() {
         }
     }
     assert!(t.da(ids::RADIAL_MASK_OVERLAY));
+}
+
+#[test]
+fn gehaltener_pfeil_am_maskengriff_nutzt_drag_proxy() {
+    let (mut t, _d) = bearbeitbar("pfeil-drag-proxy");
+    t.maske(MaskKind::Radial);
+    t.fokus(ids::RADIAL_MASK_HANDLE_CENTER);
+    let vor = t.radial().center;
+    let (waehrend, nach) = t.halten(egui::Key::ArrowRight, 8);
+    assert!(t.radial().center.u > vor.u, "Pfeile schubsen das Zentrum");
+    assert!(
+        !waehrend.is_empty() && waehrend.iter().all(|z| *z == Target::Drag),
+        "waehrend: {waehrend:?}"
+    );
+    assert_eq!(nach, vec![Target::Full], "ein scharfer Render danach");
+    assert!(!t.h.state().drag_active(), "Drag-Proxy aus");
 }

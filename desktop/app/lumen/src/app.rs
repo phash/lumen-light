@@ -114,6 +114,11 @@ const STDERR_KEEP: usize = 32;
 /// Verzoegerung beim Blaettern mit gehaltener Taste.
 pub const HELD_NAV_DELAY_MS: Millis = 150;
 
+/// Drag-Proxy nach der letzten Taste an Masken- oder Geometrie-Werten (wie
+/// die Buendelung eines Zugs im Verlauf): gehaltene Pfeile rendern in den
+/// Drag-Proxy, danach einmal scharf (Final-Review N4, Befund 1).
+pub const KEY_DRAG_MS: Millis = lumen_core::history::DEBOUNCE_MS;
+
 /// Startet die App nach einem Grafikfehler neu (echt:
 /// `lifecycle::ProcessSpawner`).
 pub trait RestartSpawner {
@@ -265,6 +270,10 @@ pub struct LumenApp<R: Renderer> {
     image_rect: Option<egui::Rect>,
     /// Ein Zeiger-Ziehen an einem Bearbeitungs-Widget laeuft (Drag-Proxy).
     drag: bool,
+    /// Tasten-Geste an Masken- oder Geometrie-Werten (Schubsen am Griff,
+    /// Regler-Tasten): Drag-Proxy bis zu diesem Zeitpunkt, danach ein
+    /// scharfer Render (`KEY_DRAG_MS` nach der letzten Taste).
+    key_drag_until: Option<Millis>,
     /// `out_before` braucht einen Bypass-Render (Vergleich an, Proxy neu,
     /// Geometrie/Linse geaendert, Zielgroesse gewechselt).
     before_dirty: bool,
@@ -448,6 +457,7 @@ impl<R: Renderer> LumenApp<R> {
             view_ui: ViewUi::default(),
             image_rect: None,
             drag: false,
+            key_drag_until: None,
             before_dirty: false,
             last_render: None,
             geo_seen: None,
@@ -987,6 +997,32 @@ impl<R: Renderer> LumenApp<R> {
         }
     }
 
+    /// Tasten-Geste an Masken- oder Geometrie-Werten: Drag-Proxy an, Ende
+    /// `KEY_DRAG_MS` nach der letzten Taste (`end_key_drag`).
+    fn key_drag(&mut self) {
+        if !self.editable() {
+            return;
+        }
+        self.key_drag_until = Some(self.clock.now().saturating_add(KEY_DRAG_MS));
+        self.set_drag(true);
+    }
+
+    /// Beendet eine abgelaufene Tasten-Geste (scharfer Render im selben
+    /// `logic()`), sonst Weckruf zum Ablauf.
+    fn end_key_drag(&mut self, ctx: &egui::Context, now: Millis) {
+        let Some(bis) = self.key_drag_until else {
+            return;
+        };
+        if now >= bis {
+            self.key_drag_until = None;
+            if !self.events.interacting() {
+                self.set_drag(false);
+            }
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(bis - now));
+        }
+    }
+
     /// Laeuft ein Zeiger-Ziehen (Drag-Proxy an)?
     pub fn drag_active(&self) -> bool {
         self.drag
@@ -1123,6 +1159,9 @@ impl<R: Renderer> LumenApp<R> {
         }
         for e in o.edits {
             self.apply_overlay_edit(e);
+        }
+        if o.nudged && !o.dragging {
+            self.key_drag();
         }
         if o.dragging != self.events.interacting() {
             self.events.set_interacting(o.dragging);
@@ -1506,6 +1545,7 @@ impl<R: Renderer> LumenApp<R> {
         self.histogram = None;
         self.histogram_wait = false;
         self.drag = false;
+        self.key_drag_until = None;
         self.before_dirty = false;
         self.last_render = None;
         self.geo_seen = None;
@@ -1651,6 +1691,7 @@ impl<R: Renderer> LumenApp<R> {
             self.send_write(o);
         }
         self.check_rebuild(ctx, now);
+        self.end_key_drag(ctx, now);
         let vor_render = Instant::now();
         self.render();
         let render_zeit = vor_render.elapsed();
@@ -3077,6 +3118,9 @@ impl<R: Renderer> PanelHost for LumenApp<R> {
                 return;
             }
             Gesture::Drag => self.set_drag(true),
+            // Tasten an Masken- und Geometrie-Reglern (gehalten: viele
+            // Frames) wie ein Zug: Drag-Proxy, danach scharf.
+            Gesture::Key if is_key_drag_param(p) => self.key_drag(),
             Gesture::Press | Gesture::DoubleClick | Gesture::Key => {}
         }
         if let Some(k) = AdjustmentKey::from_wire(p) {
@@ -3161,6 +3205,12 @@ impl<R: Renderer> PanelHost for LumenApp<R> {
             },
         ))
     }
+}
+
+/// Regler, deren Tasten-Gesten in den Drag-Proxy rendern: Masken
+/// (lokale Werte, Weiche) und Geometrie (Begradigen, Objektiv).
+fn is_key_drag_param(p: &str) -> bool {
+    p == param::STRAIGHTEN || lens_partial(p, 0.0).is_some() || parse_mask_param(p).is_some()
 }
 
 /// Teilobjekt der Objektivkorrektur fuer einen Objektiv-Regler.
@@ -3474,7 +3524,11 @@ impl<R: Renderer> LumenApp<R> {
         }
         // Ein Regler verschwand mitten im Ziehen (Sektion zu, Bildwechsel):
         // Drag-Proxy aus.
-        if self.drag && !seite.panel.drag_active && !self.events.interacting() {
+        if self.drag
+            && !seite.panel.drag_active
+            && !self.events.interacting()
+            && self.key_drag_until.is_none()
+        {
             self.set_drag(false);
         }
         // Bestellter Readback: `logic()` stellt ihn im naechsten Frame; eine

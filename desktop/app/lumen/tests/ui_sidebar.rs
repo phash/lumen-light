@@ -1326,6 +1326,73 @@ fn regler_zug_nutzt_drag_proxy() {
     }
 }
 
+/// Haelt `key` am fokussierten Regler `id` (Druck, 8 Wiederholungen zu je
+/// 30 ms, Loslassen), dann Uhr ueber die Entprellung; liefert die
+/// Render-Ziele waehrend des Haltens und danach.
+fn halten_id(t: &mut T, id: &str, key: egui::Key) -> (Vec<Target>, Vec<Target>) {
+    t.fokus(id);
+    let n0 = t.fake.calls().len();
+    for k in 0..=8 {
+        if k > 0 {
+            t.uhr.advance(30);
+        }
+        t.schritt(|i| {
+            i.events.push(Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: k > 0,
+                modifiers: Modifiers::NONE,
+            })
+        });
+    }
+    t.uhr.advance(30);
+    t.schritt(|i| {
+        i.events.push(Event::Key {
+            key,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        })
+    });
+    t.step();
+    assert!(
+        t.h.state().drag_active(),
+        "{id}: Drag-Proxy nach dem Halten"
+    );
+    let n1 = t.fake.calls().len();
+    let waehrend = t.fake.calls()[n0..n1].iter().map(|c| c.target).collect();
+    t.uhr.advance(400);
+    for _ in 0..3 {
+        t.step();
+    }
+    let nach = t.fake.calls()[n1..].iter().map(|c| c.target).collect();
+    (waehrend, nach)
+}
+
+#[test]
+fn regler_tasten_masken_und_geometrie_nutzen_drag_proxy() {
+    let (mut t, _d) = bearbeitbar("sb-n4-tasten-drag");
+    t.app().add_mask(MaskKind::Radial);
+    t.sektion_auf(ids::GEOMETRY_SECTION_TOGGLE);
+    t.ruhe();
+    for id in [
+        ids::local_slider(MaskKind::Radial, Some(LocalAdjKey::Exposure)),
+        ids::local_slider(MaskKind::Radial, None),
+        ids::STRAIGHTEN_SLIDER.to_owned(),
+    ] {
+        let (waehrend, nach) = halten_id(&mut t, &id, egui::Key::ArrowRight);
+        assert!(
+            !waehrend.is_empty() && waehrend.iter().all(|z| *z == Target::Drag),
+            "{id}: waehrend {waehrend:?}"
+        );
+        assert_eq!(nach, vec![Target::Full], "{id}: ein scharfer Render danach");
+        assert!(!t.h.state().drag_active(), "{id}: Drag-Proxy aus");
+        t.ruhe();
+    }
+}
+
 // ----- N4 Task 17: Auto-Begradigen per Readback -----
 
 use lumen::app::straighten_analysis_input;

@@ -46,6 +46,9 @@ pub struct OverlayOutput {
     pub dragging: bool,
     /// Ein Griff oder die Crop-Flaeche hat den Tastaturfokus.
     pub handle_focused: bool,
+    /// Pfeiltasten haben in diesem Frame geschubst (auch gehaltene Taste):
+    /// die App rendert wie beim Ziehen in den Drag-Proxy.
+    pub nudged: bool,
     /// Klick ohne Ziehen auf einem Griff oder der Flaeche: Bild-UV (fuer die
     /// WB-Pipette, Entscheidung des Spec-Autors 26), `None` ausserhalb des
     /// Bildes.
@@ -265,12 +268,14 @@ fn interact(
                 Some(OverlayEdit::Crop(n)) => {
                     crop_jetzt = n;
                     out.edits.push(OverlayEdit::Crop(n));
+                    out.nudged = true;
                 }
                 Some(e) => {
                     if let Some(m) = maske_jetzt.as_mut() {
                         anwenden(m, &e);
                     }
                     out.edits.push(e);
+                    out.nudged = true;
                 }
                 None => {}
             }
