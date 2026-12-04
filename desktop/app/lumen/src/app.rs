@@ -291,8 +291,9 @@ pub struct LumenApp<R: Renderer> {
     /// Viewport-Platz des letzten Frames (Anmeldung der Overlays vor der
     /// Seitenleiste, `ui::overlay`).
     viewport_rect: Option<egui::Rect>,
-    /// Ein Overlay-Griff hatte im letzten Frame den Fokus.
-    overlay_focus: bool,
+    /// Ein Crop-Griff oder die Crop-Flaeche hatte im letzten Frame den
+    /// Fokus (ein Maskengriff bleibt beim Verlassen des Modus fokussiert).
+    crop_focus: bool,
     /// Im naechsten `ui()` den Fokus auf den Viewport legen (Crop-Modus mit
     /// fokussiertem Griff verlassen, Spec „Fokus und Pfeile“).
     focus_viewport: bool,
@@ -464,7 +465,7 @@ impl<R: Renderer> LumenApp<R> {
             crop_leaving: false,
             pan_klemmen: false,
             viewport_rect: None,
-            overlay_focus: false,
+            crop_focus: false,
             focus_viewport: false,
             announcement: String::new(),
             readback_wanted: None,
@@ -1069,8 +1070,8 @@ impl<R: Renderer> LumenApp<R> {
         self.view_ui.crop_mode = on;
         self.crop_leaving = !on;
         self.dirty = true;
-        if !on && self.overlay_focus {
-            // Der fokussierte Griff verschwindet: Fokus auf den Viewport.
+        if !on && self.crop_focus {
+            // Der fokussierte Crop-Griff verschwindet: Fokus auf den Viewport.
             self.focus_viewport = true;
         }
         self.announce(if on {
@@ -1171,7 +1172,7 @@ impl<R: Renderer> LumenApp<R> {
         if o.dragging && !self.drag {
             self.set_drag(true);
         }
-        self.overlay_focus = o.handle_focused;
+        self.crop_focus = o.crop_focused;
         if self.view_ui.wb_picker
             && let Some(uv) = o.click_uv
         {
@@ -1551,7 +1552,7 @@ impl<R: Renderer> LumenApp<R> {
         self.geo_seen = None;
         self.crop_leaving = false;
         self.pan_klemmen = false;
-        self.overlay_focus = false;
+        self.crop_focus = false;
         self.events.set_interacting(false);
         self.announcement.clear();
         self.image_rect = None;

@@ -46,6 +46,8 @@ pub struct OverlayOutput {
     pub dragging: bool,
     /// Ein Griff oder die Crop-Flaeche hat den Tastaturfokus.
     pub handle_focused: bool,
+    /// Der fokussierte Griff gehoert zum Crop-Overlay (Griff oder Flaeche).
+    pub crop_focused: bool,
     /// Pfeiltasten haben in diesem Frame geschubst (auch gehaltene Taste):
     /// die App rendert wie beim Ziehen in den Drag-Proxy.
     pub nudged: bool,
@@ -229,6 +231,7 @@ fn interact(
             continue;
         }
         out.handle_focused = true;
+        out.crop_focused |= is_crop(*h);
         input::note_handle_focus(ui.ctx(), r.id);
         ui.memory_mut(|m| {
             m.set_focus_lock_filter(

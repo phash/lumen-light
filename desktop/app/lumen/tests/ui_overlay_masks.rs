@@ -679,3 +679,25 @@ fn gehaltener_pfeil_am_maskengriff_nutzt_drag_proxy() {
     assert_eq!(nach, vec![Target::Full], "ein scharfer Render danach");
     assert!(!t.h.state().drag_active(), "Drag-Proxy aus");
 }
+
+#[test]
+fn crop_verlassen_behaelt_maskengriff_fokus() {
+    let (mut t, _d) = bearbeitbar("crop-maskenfokus");
+    t.maske(MaskKind::Radial);
+    for taste in [egui::Key::R, egui::Key::Escape] {
+        t.crop_modus();
+        t.fokus(ids::RADIAL_MASK_HANDLE_CENTER);
+        t.taste(taste, Modifiers::NONE);
+        t.step();
+        t.step();
+        assert!(
+            !t.h.state().view_ui().crop_mode,
+            "{taste:?} beendet den Modus"
+        );
+        assert_eq!(
+            t.fokus_id().as_deref(),
+            Some(ids::RADIAL_MASK_HANDLE_CENTER),
+            "{taste:?}: Fokus bleibt auf dem Maskengriff"
+        );
+    }
+}
