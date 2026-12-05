@@ -364,6 +364,25 @@ fn aktionen_wie_ts() {
 }
 
 #[test]
+fn desktop_felder_im_vektor() {
+    // N5 (Ruling 6): applyAdjustments mit Desktop-Feldern ist ein Vektor-Fall.
+    let f = fx();
+    let c = cases(&f, "editorScript")
+        .into_iter()
+        .find(|c| c.name == "anwenden_desktop_felder")
+        .expect("Skript anwenden_desktop_felder");
+    let out = c.output.as_array().expect("output");
+    let adj = |i: usize| &out[i][0]["adjustments"];
+    assert_eq!(adj(0)["noiseReductionColor"], 0.4);
+    assert_eq!(adj(0)["noiseReductionDetail"], 0.9);
+    // Ohne Felder = Standard: keine Differenz zum Grundstand.
+    assert!(adj(1).get("noiseReductionColor").is_none(), "{}", adj(1));
+    assert!(adj(1).get("noiseReductionDetail").is_none(), "{}", adj(1));
+    assert_eq!(adj(2)["noiseReductionColor"], 1);
+    assert_eq!(adj(2)["noiseReductionDetail"], 1);
+}
+
+#[test]
 fn fixture_klein() {
     let path = common::fixture_path("editor_store.json");
     let len = std::fs::metadata(&path)

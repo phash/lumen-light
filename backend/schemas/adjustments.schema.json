@@ -24,9 +24,11 @@
     "vibrance":    { "type": "number", "minimum": -1, "maximum": 1, "default": 0, "description": "Sättigung mit Schutz für gesättigte Farben" },
     "saturation":  { "type": "number", "minimum": -1, "maximum": 1, "default": 0 },
     "sharpness":      { "type": "number", "minimum": 0, "maximum": 1, "default": 0, "description": "Unsharp-Mask-Staerke" },
-    "noiseReduction": { "type": "number", "minimum": 0, "maximum": 1, "default": 0, "description": "Bilateral-3x3 Light" },
+    "noiseReduction": { "type": "number", "minimum": 0, "maximum": 1, "default": 0, "description": "Luminanz-Entrauschen (Desktop: Starlet-Wavelet; Web: Bilateral-3x3)" },
     "highlightRecovery": { "type": "number", "minimum": 0, "maximum": 1, "default": 0, "description": "Pull-Down geclippter Channels auf das Mittel der unclipped Channels (RawTherapee Blend-Modus)" },
     "localContrast":     { "type": "number", "minimum": -1, "maximum": 1, "default": 0, "description": "Mid-Frequenz-Kontrast (Clarity). Negativ = Soften" },
+    "noiseReductionColor":  { "type": "number", "minimum": 0, "maximum": 1, "default": 0, "description": "Farb-Entrauschen (nur Desktop, N5). Optional: fehlend = 0" },
+    "noiseReductionDetail": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.5, "description": "Detailschutz beim Luminanz-Entrauschen (nur Desktop, N5). Optional: fehlend = 0.5" },
     "processVersion":    { "description": "Prozessversion der Ton-Pipeline (H1). 1 = Display-Raum, 2 = szenenbezogen. null/fehlend = nicht gesetzt: Presets lassen dann die Version des Bildes unangetastet, ein Edit-State ohne Version gilt als 1.", "oneOf": [ { "type": "null" }, { "type": "integer", "enum": [1, 2] } ], "default": null },
     "hsl": {
       "description": "8 Farbtonbereiche × 3 Achsen. null = HSL inaktiv (spart Speicher in JSONB für Pre-E1-Presets).",

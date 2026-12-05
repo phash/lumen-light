@@ -472,15 +472,43 @@ fn sektionen_standard() {
     assert!(!t.da(&ids::slider(AdjustmentKey::Temperature)), "Farbe zu");
     assert!(!t.da(ids::HSL_PANEL), "HSL zu");
     assert!(!t.da(ids::TONE_CURVE_PANEL), "Tonkurve zu");
-    // Keine N5-Regler, keine Detail-/Geometrie-/Objektiv-Sektion.
-    for k in [
-        AdjustmentKey::HighlightRecovery,
+    // Detail-Kopf da, Panel standardmaessig zu; „Lichter retten“ im offenen
+    // Licht-Panel, die uebrigen N5-Regler erst nach Aufklappen von Detail.
+    assert!(t.da(ids::SECTION_DETAIL_TOGGLE), "Detail-Kopf");
+    assert_eq!(
+        by_test_id(&t.h, ids::SECTION_DETAIL_TOGGLE)
+            .accesskit_node()
+            .data()
+            .is_expanded(),
+        Some(false),
+        "Detail zu"
+    );
+    assert_eq!(
+        by_test_id(&t.h, ids::SECTION_DETAIL_TOGGLE)
+            .accesskit_node()
+            .label()
+            .as_deref(),
+        Some(strings::SECTION_DETAIL)
+    );
+    assert!(
+        t.da(&ids::slider(AdjustmentKey::HighlightRecovery)),
+        "Lichter retten im Licht-Panel"
+    );
+    let detail_regler = [
         AdjustmentKey::Sharpness,
-        AdjustmentKey::NoiseReduction,
         AdjustmentKey::LocalContrast,
-    ] {
-        assert!(!t.da(&ids::slider(k)), "{k:?}");
+        AdjustmentKey::NoiseReduction,
+        AdjustmentKey::NoiseReductionDetail,
+        AdjustmentKey::NoiseReductionColor,
+    ];
+    for k in detail_regler {
+        assert!(!t.da(&ids::slider(k)), "{k:?} bei zugeklapptem Detail");
     }
+    t.sektion_auf(ids::SECTION_DETAIL_TOGGLE);
+    for k in detail_regler {
+        assert!(t.da(&ids::slider(k)), "{k:?} nach Aufklappen");
+    }
+    t.klick_id(ids::SECTION_LIGHT_TOGGLE);
     assert_eq!(
         by_test_id(&t.h, ids::SECTION_LIGHT_TOGGLE)
             .accesskit_node()
@@ -724,8 +752,8 @@ impl T {
 }
 
 #[test]
-fn sieben_panels_reihenfolge() {
-    let (mut t, _d) = bearbeitbar("sb-sieben");
+fn acht_panels_reihenfolge() {
+    let (mut t, _d) = bearbeitbar("sb-acht");
     let ids_: Vec<String> =
         t.h.state()
             .panel_cache()
@@ -744,6 +772,7 @@ fn sieben_panels_reihenfolge() {
     t.klick_id(ids::SECTION_LIGHT_TOGGLE);
     t.klick_id(ids::GEOMETRY_SECTION_TOGGLE);
     t.klick_id(ids::LENS_SECTION_TOGGLE);
+    t.klick_id(ids::SECTION_DETAIL_TOGGLE);
     // Behaelter haben kein eigenes Rechteck: ihr erstes Element steht fuer sie.
     for id in [
         ids::MASK_LIST,
@@ -755,12 +784,17 @@ fn sieben_panels_reihenfolge() {
     }
     let lokal = ids::local_slider(MaskKind::Linear, Some(LocalAdjKey::Exposure));
     let zeile0 = ids::mask_list_item(0);
+    let sharp = ids::slider(AdjustmentKey::Sharpness);
+    let nr_farbe = ids::slider(AdjustmentKey::NoiseReductionColor);
     let folge = [
         ids::SECTION_COLOR_TOGGLE,
         zeile0.as_str(),
         lokal.as_str(),
         ids::SECTION_HSL_TOGGLE,
         ids::SECTION_CURVE_TOGGLE,
+        ids::SECTION_DETAIL_TOGGLE,
+        sharp.as_str(),
+        nr_farbe.as_str(),
         ids::GEOMETRY_SECTION_TOGGLE,
         ids::ASPECT_SELECT,
         ids::LENS_SECTION_TOGGLE,
@@ -1562,4 +1596,278 @@ fn auto_begradigen_readback_fehler() {
             strings::AUTO_STRAIGHTEN_READBACK_FAILED_PREFIX
         )]
     );
+}
+
+// ----- N5 Task 10: Panel Detail, Lichter retten -----
+
+impl T {
+    /// Entprellung des Autosave ablaufen lassen und warten, bis nichts mehr
+    /// offen ist.
+    fn speichern(&mut self, p: &Path) {
+        self.uhr.advance(1_300);
+        let p = p.to_path_buf();
+        self.warte("gespeichert", |a| {
+            a.autosave().get(&p).is_none_or(|e| !e.has_pending_work())
+        });
+    }
+
+    fn regler(&self, k: AdjustmentKey) -> f64 {
+        self.h.state().state().adjustments.get(k)
+    }
+}
+
+/// Aufklappen; Luminanz mit App-Text, Detail aus ohne Luminanz (Wert 50),
+/// Luminanz 0,3 -> Detail aktiv, Taste auf 80, Doppelklick zurueck auf 50,
+/// Undo/Redo, Autosave schreibt die Desktop-Felder.
+#[test]
+fn detail_panel_regler() {
+    let (mut t, d) = bearbeitbar("sb-detail");
+    let foto = d.join("a.jpg");
+    t.warte("Fingerabdruck", |a| {
+        a.session().is_some_and(|s| s.fingerprint.is_some())
+    });
+    t.sektion_auf(ids::SECTION_DETAIL_TOGGLE);
+    let nr = ids::slider(AdjustmentKey::NoiseReduction);
+    let detail = ids::slider(AdjustmentKey::NoiseReductionDetail);
+    let farbe = ids::slider(AdjustmentKey::NoiseReductionColor);
+    assert_eq!(t.label(&nr).as_deref(), Some(strings::NR_LUMA));
+    assert_eq!(
+        t.label(&detail).as_deref(),
+        Some(AdjustmentKey::NoiseReductionDetail.definition().label)
+    );
+    assert_eq!(
+        t.label(&farbe).as_deref(),
+        Some(AdjustmentKey::NoiseReductionColor.definition().label)
+    );
+    assert!(t.deaktiviert(&detail), "Detail aus ohne Luminanz");
+    assert!(!t.deaktiviert(&farbe), "Farbe immer aktiv");
+    assert_eq!(
+        t.text(&ids::slider_value(AdjustmentKey::NoiseReductionDetail))
+            .as_deref(),
+        Some("50")
+    );
+
+    t.app()
+        .set("noiseReduction", 0.3, lumen::ui::panels::Gesture::Press);
+    t.ruhe();
+    assert_eq!(t.past(), 1);
+    assert!(!t.deaktiviert(&detail), "Detail aktiv mit Luminanz");
+    t.fokus(&detail);
+    for _ in 0..3 {
+        t.taste(egui::Key::ArrowRight, Modifiers::SHIFT);
+    }
+    t.ruhe();
+    assert!(
+        (t.regler(AdjustmentKey::NoiseReductionDetail) - 0.8).abs() < 1e-9,
+        "{}",
+        t.regler(AdjustmentKey::NoiseReductionDetail)
+    );
+    assert_eq!(
+        t.text(&ids::slider_value(AdjustmentKey::NoiseReductionDetail))
+            .as_deref(),
+        Some("80")
+    );
+    let nach_taste = t.past();
+    t.doppelklick_id(&detail);
+    t.ruhe();
+    assert_eq!(t.regler(AdjustmentKey::NoiseReductionDetail), 0.5);
+    assert_eq!(t.past(), nach_taste + 1, "Doppelklick ein Schritt");
+    t.app()
+        .dispatch(lumen_core::editor::keys::cmd::EDIT_UNDO)
+        .unwrap();
+    t.step();
+    assert!((t.regler(AdjustmentKey::NoiseReductionDetail) - 0.8).abs() < 1e-9);
+    t.app()
+        .dispatch(lumen_core::editor::keys::cmd::EDIT_REDO)
+        .unwrap();
+    t.step();
+    assert_eq!(t.regler(AdjustmentKey::NoiseReductionDetail), 0.5);
+
+    // Farbe aendern: die Begleitdatei traegt die Desktop-Felder.
+    t.app().set(
+        "noiseReductionColor",
+        0.4,
+        lumen::ui::panels::Gesture::Press,
+    );
+    t.ruhe();
+    t.speichern(&foto);
+    let v: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(lumen_sidecar::beside_path(&foto)).unwrap()).unwrap();
+    let adj = &v["editState"]["adjustments"];
+    assert_eq!(adj["noiseReductionColor"].as_f64(), Some(0.4), "{adj}");
+    assert_eq!(adj["noiseReductionDetail"].as_f64(), Some(0.5), "{adj}");
+    assert_eq!(adj["noiseReduction"].as_f64(), Some(0.3), "{adj}");
+}
+
+/// Gehaltene Pfeiltaste an `slider-noiseReduction`: Entrauschen-Ziehbild,
+/// 250 ms nach der letzten Taste ein scharfer Render (ergaenzt den
+/// Host-Test `regler_tasten_entrauschen_nutzen_drag_proxy`).
+#[test]
+fn entrauschen_tasten_ueber_slider() {
+    let (mut t, _d) = bearbeitbar("sb-entrauschen-tasten");
+    t.sektion_auf(ids::SECTION_DETAIL_TOGGLE);
+    t.ruhe();
+    for k in [
+        AdjustmentKey::NoiseReduction,
+        AdjustmentKey::NoiseReductionColor,
+    ] {
+        let id = ids::slider(k);
+        t.fokus(&id);
+        let n0 = t.fake.calls().len();
+        for i in 0..=8 {
+            if i > 0 {
+                t.uhr.advance(30);
+            }
+            t.schritt(|r| {
+                r.events.push(Event::Key {
+                    key: egui::Key::ArrowRight,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: i > 0,
+                    modifiers: Modifiers::NONE,
+                })
+            });
+        }
+        t.schritt(|r| {
+            r.events.push(Event::Key {
+                key: egui::Key::ArrowRight,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            })
+        });
+        assert!(t.h.state().drag_active(), "{id}: Ziehbild nach dem Halten");
+        let n1 = t.fake.calls().len();
+        let waehrend: Vec<Target> = t.fake.calls()[n0..n1].iter().map(|c| c.target).collect();
+        assert!(
+            !waehrend.is_empty() && waehrend.iter().all(|z| *z == Target::DenoiseDrag),
+            "{id}: waehrend {waehrend:?}"
+        );
+        assert!(t.regler(k) > 0.0, "{id}: Wert");
+        // Vor Ablauf der 250 ms noch kein scharfer Render.
+        t.uhr.advance(200);
+        t.step();
+        assert!(
+            t.fake.calls()[n1..]
+                .iter()
+                .all(|c| c.target != Target::Full),
+            "{id}: zu frueh scharf"
+        );
+        t.uhr.advance(60);
+        for _ in 0..3 {
+            t.step();
+        }
+        let nach: Vec<Target> = t.fake.calls()[n1..].iter().map(|c| c.target).collect();
+        assert_eq!(
+            nach.iter().filter(|z| **z == Target::Full).count(),
+            1,
+            "{id}: ein scharfer Render danach {nach:?}"
+        );
+        assert_eq!(nach.last(), Some(&Target::Full), "{id}: {nach:?}");
+        assert!(!t.h.state().drag_active(), "{id}: Ziehbild aus");
+        t.ruhe();
+    }
+}
+
+/// Begleitdatei im N4-Format (ohne die zwei Desktop-Felder, mit erkennbaren
+/// Werten): sie wird angewandt (nicht ignoriert, nicht defekt); Oeffnen mit
+/// Beenden bzw. Bildwechsel ohne Aenderung lassen sie bytegleich, mtime
+/// unveraendert, ohne `.bak`; nach einer Aenderung an der Belichtung traegt
+/// sie beide Felder und behaelt die Schaerfe der Datei (Abnahmepunkt 8).
+#[test]
+fn n4_begleitdatei_bleibt_bis_aenderung() {
+    let d = TempDir::new("sb-n4-begleit");
+    let foto = d.join("a.jpg");
+    jpeg(&foto);
+    jpeg(&d.join("b.jpg"));
+    // Erkennbare Werte: beweisen, dass die N4-Datei gelesen und angewandt
+    // (nicht ignoriert oder als defekt verworfen) wird.
+    begleitdatei_mit(&foto, |v| {
+        v["adjustments"]["exposure"] = serde_json::json!(0.7);
+        v["adjustments"]["sharpness"] = serde_json::json!(0.4);
+    });
+    let pfad = lumen_sidecar::beside_path(&foto);
+    let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&pfad).unwrap()).unwrap();
+    let adj = v["editState"]["adjustments"].as_object_mut().unwrap();
+    assert!(adj.remove("noiseReductionColor").is_some());
+    assert!(adj.remove("noiseReductionDetail").is_some());
+    std::fs::write(&pfad, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+    let vorher = std::fs::read(&pfad).unwrap();
+    let mtime = std::fs::metadata(&pfad).unwrap().modified().unwrap();
+    let kein_bak = || {
+        let baks: Vec<_> = std::fs::read_dir(d.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".bak"))
+            .collect();
+        assert!(baks.is_empty(), "Sicherung angelegt: {baks:?}");
+    };
+    let unveraendert = |was: &str| {
+        assert_eq!(std::fs::read(&pfad).unwrap(), vorher, "bytegleich ({was})");
+        assert_eq!(
+            std::fs::metadata(&pfad).unwrap().modified().unwrap(),
+            mtime,
+            "mtime ({was})"
+        );
+    };
+    let oeffne = |t: &mut T| {
+        t.app().open(foto.clone());
+        t.warte("bearbeitbar", |a| {
+            a.stage() == Stage::Editable && a.session().is_some_and(|s| s.fingerprint.is_some())
+        });
+        t.warte("Ordnerliste", |a| a.position_text().ends_with("1 von 2"));
+        t.ruhe();
+        assert_eq!(t.past(), 0);
+        assert_eq!(t.regler(AdjustmentKey::Exposure), 0.7);
+        assert_eq!(t.regler(AdjustmentKey::Sharpness), 0.4);
+        assert_eq!(t.regler(AdjustmentKey::NoiseReductionColor), 0.0);
+        assert_eq!(t.regler(AdjustmentKey::NoiseReductionDetail), 0.5);
+    };
+
+    // Oeffnen und Beenden ohne Aenderung: das letzte Netz schreibt nichts.
+    {
+        let mut t = app();
+        oeffne(&mut t);
+        t.uhr.advance(2_000);
+        t.ruhe();
+        let fehler = t.app().exit_sync();
+        assert!(fehler.is_empty(), "{fehler:?}");
+    }
+    unveraendert("nach Beenden");
+    kein_bak();
+
+    // Oeffnen und Bild wechseln ohne Aenderung.
+    let mut t = app();
+    oeffne(&mut t);
+    t.uhr.advance(2_000);
+    t.ruhe();
+    t.app().navigate(lumen::folder::NavDir::Next, false);
+    t.warte("b offen", |a| {
+        a.stage() == Stage::Editable && a.session().is_some_and(|s| s.path.ends_with("b.jpg"))
+    });
+    t.uhr.advance(2_000);
+    t.ruhe();
+    unveraendert("nach Bildwechsel");
+    kein_bak();
+
+    t.app().navigate(lumen::folder::NavDir::Prev, false);
+    t.warte("a wieder offen", |a| {
+        a.stage() == Stage::Editable
+            && a.session()
+                .is_some_and(|s| s.path == foto && s.fingerprint.is_some())
+    });
+    assert_eq!(t.regler(AdjustmentKey::Exposure), 0.7);
+    t.app().set_adjustment(AdjustmentKey::Exposure, 0.3);
+    t.ruhe();
+    t.speichern(&foto);
+    // Gueltige N4-Datei wird ersetzt, nicht als defekt gesichert.
+    kein_bak();
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&pfad).unwrap()).unwrap();
+    let adj = &v["editState"]["adjustments"];
+    assert_eq!(adj["exposure"].as_f64(), Some(0.3), "{adj}");
+    assert_eq!(adj["sharpness"].as_f64(), Some(0.4), "{adj}");
+    assert_eq!(adj["noiseReductionColor"].as_f64(), Some(0.0), "{adj}");
+    assert_eq!(adj["noiseReductionDetail"].as_f64(), Some(0.5), "{adj}");
 }

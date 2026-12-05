@@ -9,6 +9,9 @@
 //!
 //! Hoechstens ein aktiver und ein auslaufender Decode: sind beide belegt,
 //! wartet die neue Ladung; es zaehlt nur die zuletzt gewuenschte.
+//!
+//! N5 (Task 9): beim `Full` reiht der Loader selbst den `Noise`-Auftrag
+//! (Rauschschaetzung auf dem vollen Decode, `Arc`, keine Kopie) ein.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -22,7 +25,9 @@ use lumen_raw::{
 };
 
 use crate::io_worker::Waker;
-use crate::render::{PrepareJob, PreparedKind, PreparedValue, Preparer, RenderError};
+use crate::render::{
+    PrepareJob, PreparedKind, PreparedValue, Preparer, RenderError, denoise_drag_edge,
+};
 
 /// Ereignis des Loaders fuer die App.
 #[derive(Debug)]
@@ -71,8 +76,11 @@ pub enum LoaderEvent<P> {
         kind: PreparedKind,
         value: P,
     },
+    /// Ein Auftrag scheiterte; `kind` = Art des Auftrags (ein gescheiterter
+    /// `Noise`-Auftrag ist kein Fehler des Bildes).
     PrepareFailed {
         generation: u64,
+        kind: PreparedKind,
         error: RenderError,
     },
 }
@@ -172,6 +180,7 @@ impl<P: PreparedValue + Send + 'static> Loader<P> {
                                 generation,
                                 proxy,
                                 drag_edge,
+                                denoise_drag_edge: denoise_drag_edge(drag_edge),
                             };
                             (PreparedKind::Proxy, preparer(job))
                         }
@@ -307,9 +316,11 @@ impl<P: PreparedValue + Send + 'static> Loader<P> {
 
     fn prepare(&self, job: PrepareJob, out: &mut Vec<LoaderEvent<P>>) {
         let generation = job.generation();
+        let kind = job.kind();
         if self.prepare_tx.send(Auftrag::Job(job)).is_err() {
             out.push(LoaderEvent::PrepareFailed {
                 generation,
+                kind,
                 error: RenderError::gpu("lumen-prepare"),
             });
         }
@@ -367,13 +378,18 @@ impl<P: PreparedValue + Send + 'static> Loader<P> {
                         generation,
                         proxy,
                         drag_edge,
+                        denoise_drag_edge: denoise_drag_edge(drag_edge),
                     },
                     out,
                 );
             }
             StageEvent::Full { image, .. } => {
-                self.full = Some((generation, Arc::new(image)));
+                let image = Arc::new(image);
+                self.full = Some((generation, Arc::clone(&image)));
                 out.push(LoaderEvent::Full { generation });
+                // Ruling 3: Rauschmodell aus dem vollen Decode, auf
+                // `lumen-prepare` (nie auf dem UI-Thread).
+                self.prepare(PrepareJob::Noise { generation, image }, out);
                 if let Some((g, edge)) = self.pending_rebuild
                     && g == generation
                 {
@@ -442,7 +458,11 @@ impl<P: PreparedValue + Send + 'static> Loader<P> {
                     kind,
                     value,
                 },
-                Err(error) => LoaderEvent::PrepareFailed { generation, error },
+                Err(error) => LoaderEvent::PrepareFailed {
+                    generation,
+                    kind,
+                    error,
+                },
             });
         }
         out

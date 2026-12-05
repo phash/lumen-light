@@ -3,12 +3,13 @@ mod common;
 
 use common::{Fixture, assert_close, cases, json_eq, num};
 use lumen_core::adjustments::{
-    ADJUSTMENTS, AdjustmentGroup, AdjustmentKey, Adjustments, CURRENT_PROCESS_VERSION,
-    HSL_HUE_GAIN, HSL_LUM_GAIN, HSL_SIGMA, HslAdjustments, HslAxis, HslAxisKind, HslChannel,
-    LEGACY_PROCESS_VERSION, LOCAL_CONTRAST_GAIN, ProcessVersion, TONE_CURVE_MAX_POINTS,
-    TONE_CURVE_MIN_POINTS, ToneCurve, ToneCurvePoint, adjustments_by_group, clamp_adjustment,
-    explicit_process_version_json, format_adjustment_value, is_at_default, is_hsl_neutral,
-    is_tone_curve_identity, normalize_process_version, normalize_process_version_json,
+    ADJUSTMENTS, AdjustmentDefinition, AdjustmentGroup, AdjustmentKey, Adjustments,
+    CURRENT_PROCESS_VERSION, DESKTOP_ADJUSTMENTS, HSL_HUE_GAIN, HSL_LUM_GAIN, HSL_SIGMA,
+    HslAdjustments, HslAxis, HslAxisKind, HslChannel, LEGACY_PROCESS_VERSION, LOCAL_CONTRAST_GAIN,
+    ProcessVersion, TONE_CURVE_MAX_POINTS, TONE_CURVE_MIN_POINTS, ToneCurve, ToneCurvePoint,
+    adjustments_by_group, clamp_adjustment, explicit_process_version_json, format_adjustment_value,
+    is_at_default, is_hsl_neutral, is_tone_curve_identity, normalize_process_version,
+    normalize_process_version_json,
 };
 use lumen_core::mask::MaskKind;
 use lumen_core::validate::{Validate, ValidationError};
@@ -57,16 +58,17 @@ fn curve_from(v: &Value) -> Option<ToneCurve> {
     Some(ToneCurve { points })
 }
 
-#[test]
-fn definitionen_wie_ts() {
+/// Tabelle Feld fuer Feld gegen den Vektor-Fall `name`; `keys` = erwartete Reihenfolge.
+fn tabelle_wie_ts(name: &str, defs: &[AdjustmentDefinition], keys: &[AdjustmentKey]) {
     let f = fx();
-    let c = cases(&f, "ADJUSTMENTS")[0];
+    let c = cases(&f, name)[0];
     let table = c.output.as_array().expect("Tabelle");
-    assert_eq!(table.len(), ADJUSTMENTS.len());
-    for (i, (def, want)) in ADJUSTMENTS.iter().zip(table).enumerate() {
-        let ctx = format!("ADJUSTMENTS[{i}]");
-        assert_eq!(def.key, AdjustmentKey::ALL[i], "{ctx}: Reihenfolge ALL");
-        assert_eq!(def.key.definition().key, def.key, "{ctx}: definition()");
+    assert_eq!(table.len(), defs.len(), "{name}");
+    assert_eq!(keys.len(), defs.len(), "{name}");
+    for (i, (def, want)) in defs.iter().zip(table).enumerate() {
+        let ctx = format!("{name}[{i}]");
+        assert_eq!(def.key, keys[i], "{ctx}: Reihenfolge");
+        assert_eq!(def.key.definition(), def, "{ctx}: definition()");
         assert_eq!(def.key.wire_name(), want["key"], "{ctx}");
         assert_eq!(def.label, want["label"], "{ctx}");
         assert_eq!(def.group.label(), want["group"], "{ctx}");
@@ -76,6 +78,125 @@ fn definitionen_wie_ts() {
         assert_close(def.step, num(&want["step"]), 0.0, &ctx);
         assert_close(def.default, num(&want["default"]), 0.0, &ctx);
     }
+}
+
+#[test]
+fn definitionen_wie_ts() {
+    tabelle_wie_ts("ADJUSTMENTS", &ADJUSTMENTS, &AdjustmentKey::ALL);
+}
+
+#[test]
+fn desktop_tabelle_wie_ts() {
+    tabelle_wie_ts(
+        "DESKTOP_ADJUSTMENTS",
+        &DESKTOP_ADJUSTMENTS,
+        &AdjustmentKey::DESKTOP,
+    );
+    for d in &DESKTOP_ADJUSTMENTS {
+        assert_eq!(d.group, AdjustmentGroup::Detail, "{:?}", d.key);
+    }
+}
+
+#[test]
+fn every_ist_all_plus_desktop() {
+    assert_eq!(AdjustmentKey::EVERY.len(), 16);
+    assert_eq!(AdjustmentKey::EVERY[..14], AdjustmentKey::ALL);
+    assert_eq!(AdjustmentKey::EVERY[14..], AdjustmentKey::DESKTOP);
+    assert_eq!(
+        AdjustmentKey::DESKTOP,
+        [
+            AdjustmentKey::NoiseReductionColor,
+            AdjustmentKey::NoiseReductionDetail
+        ]
+    );
+    for k in AdjustmentKey::DESKTOP {
+        assert!(
+            !AdjustmentKey::ALL.contains(&k),
+            "{k:?} ist kein Web-Regler"
+        );
+        assert!(
+            !ADJUSTMENTS.iter().any(|d| d.key == k),
+            "{k:?} nicht in ADJUSTMENTS"
+        );
+    }
+}
+
+#[test]
+fn alle_vektoren() {
+    // clamp/isAtDefault/format laufen ueber alle 16 Regler, auch die Desktop-Felder.
+    let f = fx();
+    for name in ["clampAdjustment", "isAtDefault", "formatAdjustmentValue"] {
+        let keys: std::collections::BTreeSet<&str> = cases(&f, name)
+            .iter()
+            .map(|c| c.input["key"].as_str().expect("key"))
+            .collect();
+        for k in AdjustmentKey::EVERY {
+            assert!(keys.contains(k.wire_name()), "{name}: {k:?} fehlt");
+        }
+        assert_eq!(keys.len(), 16, "{name}");
+    }
+}
+
+#[test]
+fn desktop_felder_grenzen_und_standard() {
+    // Fehlende Felder: 0 und 0,5 (alte Edit-States und Presets bleiben gueltig).
+    let a: Adjustments = serde_json::from_str(r#"{"exposure":0.5}"#).unwrap();
+    assert_eq!(a.noise_reduction_color, 0.0);
+    assert_eq!(a.noise_reduction_detail, 0.5);
+    assert_eq!(a.get(AdjustmentKey::NoiseReductionDetail), 0.5);
+    let n = Adjustments::new_image();
+    assert_eq!(
+        (n.noise_reduction_color, n.noise_reduction_detail),
+        (0.0, 0.5)
+    );
+
+    assert_eq!(
+        clamp_adjustment(AdjustmentKey::NoiseReductionDetail, f64::NAN),
+        0.5
+    );
+    assert_eq!(
+        clamp_adjustment(AdjustmentKey::NoiseReductionColor, 1.5),
+        1.0
+    );
+    assert_eq!(
+        clamp_adjustment(AdjustmentKey::NoiseReductionColor, -0.2),
+        0.0
+    );
+    for (bad, k) in [
+        (1.5, AdjustmentKey::NoiseReductionDetail),
+        (-0.1, AdjustmentKey::NoiseReductionDetail),
+        (1.5, AdjustmentKey::NoiseReductionColor),
+    ] {
+        let mut a = Adjustments::new_image();
+        a.set(k, bad);
+        match a.validate() {
+            Err(ValidationError::OutOfRange { field, .. }) => {
+                assert_eq!(field, k.wire_name(), "{bad}");
+            }
+            other => panic!("{k:?} {bad}: erwartet OutOfRange, bekommen {other:?}"),
+        }
+    }
+    let mut a = Adjustments::new_image();
+    a.noise_reduction_detail = f64::NAN;
+    assert!(matches!(
+        a.validate(),
+        Err(ValidationError::NotFinite { ref field }) if field == "noiseReductionDetail"
+    ));
+    assert!(is_at_default(AdjustmentKey::NoiseReductionDetail, 0.5));
+    assert!(!is_at_default(AdjustmentKey::NoiseReductionDetail, 0.0));
+    assert!(is_at_default(AdjustmentKey::NoiseReductionColor, 0.0));
+    assert_eq!(
+        format_adjustment_value(AdjustmentKey::NoiseReductionDetail, 0.5),
+        "50"
+    );
+    assert_eq!(
+        AdjustmentKey::from_wire("noiseReductionColor"),
+        Some(AdjustmentKey::NoiseReductionColor)
+    );
+    assert_eq!(
+        AdjustmentKey::from_wire("noiseReductionDetail"),
+        Some(AdjustmentKey::NoiseReductionDetail)
+    );
 }
 
 #[test]
@@ -224,7 +345,7 @@ fn gruppen_reihenfolge() {
 #[test]
 fn schluessel_get_set_und_wire_namen() {
     let mut a = Adjustments::new_image();
-    for (i, k) in AdjustmentKey::ALL.into_iter().enumerate() {
+    for (i, k) in AdjustmentKey::EVERY.into_iter().enumerate() {
         assert_eq!(AdjustmentKey::from_wire(k.wire_name()), Some(k));
         assert_eq!(
             serde_json::to_value(k).unwrap(),
@@ -233,11 +354,11 @@ fn schluessel_get_set_und_wire_namen() {
         );
         a.set(k, i as f64 / 100.0);
     }
-    for (i, k) in AdjustmentKey::ALL.into_iter().enumerate() {
+    for (i, k) in AdjustmentKey::EVERY.into_iter().enumerate() {
         assert_eq!(a.get(k), i as f64 / 100.0, "{k:?}");
     }
     let v = serde_json::to_value(&a).unwrap();
-    for k in AdjustmentKey::ALL {
+    for k in AdjustmentKey::EVERY {
         assert_eq!(v[k.wire_name()].as_f64(), Some(a.get(k)), "{k:?}");
     }
     assert_eq!(AdjustmentKey::from_wire("noise_reduction"), None);
@@ -265,8 +386,10 @@ fn wire_rundreise() {
     let a: Adjustments = serde_json::from_str(r#"{"exposure":0.5}"#).unwrap();
     let v = serde_json::to_value(&a).unwrap();
     let obj = v.as_object().unwrap();
-    assert_eq!(obj.len(), 17, "{v}");
+    assert_eq!(obj.len(), 19, "{v}");
     assert_eq!(v["exposure"], 0.5);
+    assert_eq!(v["noiseReductionColor"], 0.0);
+    assert_eq!(v["noiseReductionDetail"], 0.5);
     assert_eq!(v["contrast"], 0.0);
     assert_eq!(v["processVersion"], Value::Null);
     assert_eq!(v["hsl"], Value::Null);
@@ -304,7 +427,7 @@ fn wire_rundreise() {
     let full = r#"{"exposure":0.0,"contrast":0.1,"highlights":-0.2,"shadows":0.3,"whites":0.0,
         "blacks":0.0,"temperature":0.5,"tint":-0.5,"vibrance":0.0,"saturation":0.0,
         "sharpness":0.25,"noiseReduction":0.0,"highlightRecovery":1.0,"localContrast":-1.0,
-        "processVersion":2,
+        "noiseReductionColor":0.4,"noiseReductionDetail":0.9,"processVersion":2,
         "hsl":{"hue":{"red":0.1,"orange":0.0,"yellow":0.0,"green":0.0,"aqua":0.0,"blue":0.0,"violet":0.0,"magenta":0.0},
                "saturation":{"red":0.0,"orange":0.0,"yellow":0.0,"green":0.0,"aqua":0.0,"blue":-0.3,"violet":0.0,"magenta":0.0},
                "luminance":{"red":0.0,"orange":0.0,"yellow":0.0,"green":0.0,"aqua":0.0,"blue":0.0,"violet":0.0,"magenta":1.0}},
@@ -334,10 +457,13 @@ fn feldreihenfolge_wie_wire() {
         "noiseReduction",
         "highlightRecovery",
         "localContrast",
+        "noiseReductionColor",
+        "noiseReductionDetail",
         "processVersion",
         "hsl",
         "toneCurve",
     ];
+    assert_eq!(order.len(), 19);
     let text = serde_json::to_string(&Adjustments::new_image()).unwrap();
     let pos: Vec<usize> = order
         .iter()

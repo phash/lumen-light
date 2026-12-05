@@ -17,6 +17,7 @@ use lumen::app::{AppDeps, LumenApp};
 use lumen::clock::FakeClock;
 use lumen::render::{FakeHandle, FakeRenderer, Target};
 use lumen::session::Stage;
+use lumen::ui::panels::{Gesture, PanelHost};
 use lumen::ui::{ids, viewport};
 use lumen_core::editor::LinearPoint;
 use lumen_core::editor::keys::cmd;
@@ -700,4 +701,51 @@ fn crop_verlassen_behaelt_maskengriff_fokus() {
             "{taste:?}: Fokus bleibt auf dem Maskengriff"
         );
     }
+}
+
+/// Review Task 9: eine abgelaufene Entrauschen-Geste laesst kein
+/// Entrauschen-Ziehbild zurueck: Griff-Tasten und Griff-Zug rendern danach
+/// auf das N4-Ziehbild (Ruling 15).
+#[test]
+fn maskengriff_nach_entrauschen_geste_nutzt_drag_proxy() {
+    let (mut t, _d) = bearbeitbar("nach-nr");
+    t.maske(MaskKind::Radial);
+    let entrauschen = |t: &mut T| {
+        t.app().set("noiseReductionColor", 0.4, Gesture::Key);
+        t.step();
+        t.uhr.advance(250);
+        for _ in 0..3 {
+            t.step();
+        }
+        assert!(!t.h.state().drag_active(), "Entrauschen-Geste vorbei");
+        t.ruhe();
+    };
+    entrauschen(&mut t);
+    t.fokus(ids::RADIAL_MASK_HANDLE_CENTER);
+    let (waehrend, nach) = t.halten(egui::Key::ArrowRight, 4);
+    assert!(
+        !waehrend.is_empty() && waehrend.iter().all(|z| *z == Target::Drag),
+        "Tasten: {waehrend:?}"
+    );
+    assert_eq!(nach, vec![Target::Full]);
+    t.ruhe();
+    entrauschen(&mut t);
+    let n0 = t.fake.calls().len();
+    let p = t.mitte(ids::RADIAL_MASK_HANDLE_CENTER);
+    t.zeiger(p);
+    t.knopf(p, true);
+    for k in 1..=4 {
+        t.uhr.advance(30);
+        t.zeiger(p + vec2(5.0 * k as f32, 4.0 * k as f32));
+    }
+    t.step();
+    assert!(t.h.state().drag_active(), "Griff-Zug laeuft");
+    let waehrend: Vec<Target> = t.fake.calls()[n0..].iter().map(|c| c.target).collect();
+    assert!(
+        !waehrend.is_empty() && waehrend.iter().all(|z| *z == Target::Drag),
+        "Zug: {waehrend:?}"
+    );
+    t.knopf(p + vec2(20.0, 16.0), false);
+    t.ruhe();
+    assert!(!t.h.state().drag_active());
 }

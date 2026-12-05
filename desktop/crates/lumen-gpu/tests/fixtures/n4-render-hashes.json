@@ -1,0 +1,13 @@
+{
+  "adapter": "Intel(R) UHD Graphics 630 (CFL GT2)",
+  "driver_info": "Mesa 26.0.8-1ubuntu0.3",
+  "hashes": {
+    "combo-pv2": "0b292ebd63602ab38b109903e006bbec2649c4492e9c2ec39454bbb86dbda5fa",
+    "curve-s": "80bcce2aed0149479e6de368f1f4e237feca34cfc5d9d10b60cc751bcb66ab26",
+    "geo-combo-pv1": "db886cb92a8a991b75e9d13debb37ee36a67a14137114cc7ca093d79d8640c2e",
+    "hsl-mix": "7643a5b69b990ad9d14d47d5a28412830520091383f007a43380e557089c9ea5",
+    "masks-max": "6d72a083f572100667fb530c92cee3a1b1c9716c780f0cad9d6453b6c130318e",
+    "neutral-pv1": "154d800bff37b59e55f2261324748fdbc116347ebf1ea79cd3be655c64a69975",
+    "neutral-pv2": "e9af2a92606e9cd27805dbc7d9a5a4a3e5ab39f3252f791c7bc773ae67155531"
+  }
+}

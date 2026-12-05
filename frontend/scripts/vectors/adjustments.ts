@@ -7,6 +7,7 @@ import {
   defaultAdjustments,
   defaultHslAdjustments,
   defaultToneCurve,
+  DESKTOP_ADJUSTMENTS,
   explicitProcessVersion,
   formatAdjustmentValue,
   HSL_CHANNELS,
@@ -92,8 +93,15 @@ export function cases(): Case[] {
   const out: Case[] = [];
 
   out.push({ fn: "ADJUSTMENTS", name: "Definitionstabelle", input: {}, output: ADJUSTMENTS });
+  out.push({
+    fn: "DESKTOP_ADJUSTMENTS",
+    name: "Desktop-Definitionstabelle",
+    input: {},
+    output: DESKTOP_ADJUSTMENTS,
+  });
 
-  for (const def of ADJUSTMENTS) {
+  // N5: die Desktop-Regler laufen durch dieselben Faelle.
+  for (const def of [...ADJUSTMENTS, ...DESKTOP_ADJUSTMENTS]) {
     for (const value of clampInputs(def.min, def.max)) {
       const input = { key: def.key, value };
       out.push({

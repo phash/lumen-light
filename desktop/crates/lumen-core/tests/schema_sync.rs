@@ -3,7 +3,8 @@
 use std::collections::BTreeSet;
 
 use lumen_core::adjustments::{
-    ADJUSTMENTS, Adjustments, HslAxis, HslChannel, TONE_CURVE_MAX_POINTS, TONE_CURVE_MIN_POINTS,
+    ADJUSTMENTS, Adjustments, DESKTOP_ADJUSTMENTS, HslAxis, HslChannel, TONE_CURVE_MAX_POINTS,
+    TONE_CURVE_MIN_POINTS,
 };
 use serde_json::{Value, json};
 
@@ -23,13 +24,13 @@ fn schema_passt_zu_struct() {
     let props = &s["properties"];
     assert_eq!(s["additionalProperties"], false);
 
-    // Eigenschaftsnamen == serde-Namen von Adjustments (17).
+    // Eigenschaftsnamen == serde-Namen von Adjustments (19).
     let wire = serde_json::to_value(Adjustments::new_image()).unwrap();
     assert_eq!(keys(props), keys(&wire));
-    assert_eq!(keys(props).len(), 17);
+    assert_eq!(keys(props).len(), 19);
 
-    // Skalare: Grenzen und Standardwert wie ADJUSTMENTS.
-    for def in &ADJUSTMENTS {
+    // Skalare: Grenzen und Standardwert wie ADJUSTMENTS und DESKTOP_ADJUSTMENTS.
+    for def in ADJUSTMENTS.iter().chain(&DESKTOP_ADJUSTMENTS) {
         let p = &props[def.key.wire_name()];
         let ctx = def.key.wire_name();
         assert_eq!(p["type"], "number", "{ctx}");
@@ -43,9 +44,28 @@ fn schema_passt_zu_struct() {
         .collect();
     let scalar_defs: BTreeSet<String> = ADJUSTMENTS
         .iter()
+        .chain(&DESKTOP_ADJUSTMENTS)
         .map(|d| d.key.wire_name().to_owned())
         .collect();
     assert_eq!(scalar_props, scalar_defs);
+
+    // Die Desktop-Felder sind optional (alte Edit-States und Presets bleiben gueltig),
+    // die 14 Web-Regler bleiben Pflicht.
+    let required = s["required"].as_array().unwrap();
+    for def in &DESKTOP_ADJUSTMENTS {
+        assert!(
+            !required.contains(&json!(def.key.wire_name())),
+            "{:?} darf nicht Pflicht sein",
+            def.key
+        );
+    }
+    for def in &ADJUSTMENTS {
+        assert!(
+            required.contains(&json!(def.key.wire_name())),
+            "{:?}",
+            def.key
+        );
+    }
 
     // processVersion: null oder 1|2, Standard null, nicht Pflicht.
     let pv = &props["processVersion"];

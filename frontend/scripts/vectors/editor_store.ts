@@ -418,6 +418,12 @@ const SCRIPTS: Record<string, Step[]> = {
     ["undo", 2100],
     ["undo", 2110],
   ],
+  // N5 (Ruling 6): Desktop-Felder mit, ohne (= Standard 0 / 0.5) und geklemmt.
+  anwenden_desktop_felder: [
+    ["apply", 0, { noiseReductionColor: 0.4, noiseReductionDetail: 0.9 }],
+    ["apply", 300, { exposure: 0.2 }],
+    ["apply", 600, { noiseReductionColor: 1.7, noiseReductionDetail: 1.7 }],
+  ],
   // Gleiche Version = nichts, auch kein Schnappschuss.
   prozessversion: [
     ["pv", 0, 2],

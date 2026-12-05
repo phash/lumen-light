@@ -243,3 +243,20 @@ fn invalidate_verwirft_laufende_messungen() {
     assert_eq!(timer.poll_results(), 0, "alte Messung zaehlt nicht");
     assert_eq!(timer.core_p95(), None);
 }
+
+#[test]
+fn fenster_median_fuer_diagnose() {
+    // N5 Task 8: Median der letzten 30 Werte (Bench `denoise_pass_*`).
+    let mut w = CoreWindow::new();
+    for i in 1..=29 {
+        w.record(f64::from(i));
+    }
+    assert_eq!(w.p50(), None, "29 Werte reichen nicht");
+    for i in 30..=35 {
+        w.record(f64::from(i));
+    }
+    // Letzte 30 = 6..=35, Mitte (20 + 21) / 2.
+    assert_eq!(w.p50(), Some(20.5));
+    w.invalidate();
+    assert_eq!(w.p50(), None);
+}

@@ -14,7 +14,7 @@ use lumen_core::transform::CropHandle;
 /// Alle IDs: statische plus die erzeugten fuer Regler, HSL und Kurvenpunkte.
 fn alle_ids() -> Vec<String> {
     let mut v: Vec<String> = ids::all_static().iter().map(|s| s.to_string()).collect();
-    for k in AdjustmentKey::ALL {
+    for k in AdjustmentKey::EVERY {
         v.push(ids::slider(k));
         v.push(ids::slider_value(k));
         v.push(ids::slider_thumb(k));
@@ -178,6 +178,15 @@ fn ids_wie_im_web() {
     );
     assert_eq!(ids::tone_curve_point(3), "tone-curve-point-3");
     assert_eq!(ids::SECTION_LIGHT_TOGGLE, "editor-section-licht-toggle");
+    assert_eq!(ids::SECTION_DETAIL_TOGGLE, "editor-section-detail-toggle");
+    assert_eq!(
+        ids::slider(AdjustmentKey::NoiseReductionDetail),
+        "slider-noiseReductionDetail"
+    );
+    assert_eq!(
+        ids::slider_value(AdjustmentKey::NoiseReductionColor),
+        "slider-noiseReductionColor-value"
+    );
     assert_eq!(
         ids::SECTION_CURVE_TOGGLE,
         "editor-section-tone-curve-toggle"

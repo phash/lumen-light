@@ -174,6 +174,11 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   --exclude .claude/settings.local.json`, sonst loescht `--delete` den pindex-Index von testbox.
   `~/work/lumen/tests-fixtures/raw-samples` auf testbox ist ein echtes Verzeichnis mit fremden Dateien
   (nicht loeschen) — fuer Laeufe `~/work/lumen-n3` nehmen (dort Symlink).
+  **`mm-zweit` rsynct selbst** (`--delete`, ohne `tests-fixtures/raw-samples`-Exclude) nach `~/work/<basename>`:
+  danach ist der Korpus-Symlink dort ein toter Link auf den CachyTop-Pfad -> nie waehrend eines Laufs im
+  selben Ordner starten, danach `ln -sfn /srv/tbdata/archive/work/lumen-raw-samples
+  ~/work/<P>/tests-fixtures/raw-samples`. Aus einem Git-Worktree kann Mammouth kein `git diff` (`.git`
+  zeigt auf CachyTop): Diff als ungetrackte Datei mitgeben und `mm-zweit ask` nutzen.
 - **`lumen-core` (N1)**: ein Modul pro TS-Modul; der TS-Code ist das Orakel. `frontend/scripts/vectors/<modul>.ts`
   ruft die echten TS-Funktionen auf und schreibt `desktop/crates/lumen-core/tests/fixtures/<modul>.json`
   (`cd frontend && pnpm vectors`, vitest-Runner `vitest.vectors.config.ts`); `LUMEN_VECTORS_CHECK=1 pnpm vectors`
@@ -218,6 +223,21 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   keine Begleitdatei beim Oeffnen, vorhandene Begleitdatei gewinnt. Plan + Ledger:
   `docs/superpowers/plans/2026-12-01-n4-geometry-masks.md`, `...-n4-ledger.md`, Spec
   `docs/superpowers/specs/2026-12-01-n4-geometry-masks-design.md`.
+- **App N5 (Detail)**: Panel „Detail“ nach der Tonkurve (zugeklappt, Kopf `editor-section-detail-toggle`):
+  Schärfen, Klarheit, Entrauschen Luminanz/Detail/Farbe; „Lichter retten“ im Panel „Licht“; Detail-Regler
+  deaktiviert solange Luminanz ≤ 0,001. **Rauschmodell-Lebenszyklus**: `PrepareJob::Proxy` schaetzt
+  `estimate_noise(proxy, 2)` vor dem Upload (zaehlt in `editable_ms`), nach `Full` reiht der Loader
+  `PrepareJob::Noise` (voller Decode) ein; volles Modell ersetzt das Proxy-Modell, nie umgekehrt; Modell
+  einer alten Generation wird verworfen (`NoiseState`). Ziehen/Tasten an den drei Entrauschen-Reglern
+  rendert `Target::DenoiseDrag` (`min(960, Ziehbild)`, eigene Textur nur wenn kleiner als das Ziehbild,
+  sonst Rueckfall `Drag` -> `Full`); `drag_denoise` wird mit jeder Geste zurueckgesetzt (Griffe, Kurve).
+  Banner „ausstehende Stufen“ gibt es nicht mehr.
+  **Neue Felder** `noiseReductionColor` (0), `noiseReductionDetail` (0,5), `noiseReduction` = Luminanz:
+  optional mit Default in lumen-core, TS-Wire-Typ, Backend-Schema/Pydantic. `AdjustmentKey::ALL`/
+  `ADJUSTMENTS` bleiben die 14 Web-Regler, `AdjustmentKey::DESKTOP` (2) / `EVERY` (16) /
+  `DESKTOP_ADJUSTMENTS` (TS ebenso). **`webgl.ts` und `EditorSidebar.tsx` iterieren nur `ADJUSTMENTS`**
+  (sonst wirft `webgl.ts` in Prod „Uniform … nicht gefunden“). Fehlendes Feld = Standard in
+  `apply_adjustments`, TS `mergeGroups`, Python `merge_edit_state`.
 - **Begleitdatei `.lumen`** (`lumen-sidecar`): `<exakter Dateiname>.lumen` neben dem Foto (z. B.
   `DSC_0001.NEF.lumen`), nie `.xmp`. Inhalt = `lumenSidecar: 1`, `writer`, `savedAt`, `image` (`path`, `fileName`,
   `size`, SHA-256-`fingerprint`), `editState` (Web-Edit-State); Schema `schemas/lumen-sidecar.schema.json` (Repo-Wurzel, Builder-Ruling 1,
@@ -241,9 +261,8 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   (Playwright/SwiftShader, deterministisch) schreibt `tests-fixtures/goldens/<fixture>/{source.rgb16,
   source.json,<set>.png}` + `sets.json`. Ruling R7: alle 23 Sets nur fuer Nikon_D7100 und
   Nikon_1_S2_portrait, sonst nur neutral-pv2/neutral-pv1/combo-pv2. Toleranz max 2/255.
-  `lumen-gpu/tests/goldens.rs` waehlt die Sets nach Stufen: `pending_stages(adjustments)` nicht leer
-  -> gezaehlter SKIP mit Meilenstein; die erwarteten IDs stehen zusaetzlich explizit in `UMSETZBAR_N2`
-  (neue Stufe = Liste von Hand erweitern). N3: 19 Sets = **56 Vergleiche** (`GEPRUEFT_N3`, `curve-s` dazu,
+  `lumen-gpu/tests/goldens.rs` prueft die Sets aus expliziten Listen (`UMSETZBAR_N2` … `UMSETZBAR_N5`,
+  neue Stufe = Liste von Hand erweitern; `pending_stages` gibt es seit N5 nicht mehr). N3: 19 Sets = **56 Vergleiche** (`GEPRUEFT_N3`, `curve-s` dazu,
   Stufe 7c Tonkurve als gepackte 257x1-`Rg8Unorm`-LUT ohne Sampler), 4 Sets SKIP
   (Schaerfe/Rauschen/lokaler Kontrast/Lichterrettung N5). Fehlende PNGs sind mit
   `LUMEN_REQUIRE_FIXTURES=1` FAIL, sonst gezaehlter SKIP. Eingang ist nur `lumen_core::Adjustments`
@@ -251,6 +270,16 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   nur fuer die zwei Voll-Fixtures -> **70 Vergleiche** (`GEPRUEFT_N4`, `UMSETZBAR_N4`), alte PNGs
   bytegleich; `scripts/golden-diff.sh <alt> <neu>` vergleicht zwei Golden-Tabellen. ΔE-Modus `LUMEN_DE_MODE=mean|pixel|off` (Default mean = Gate, pixel nur
   berichtet, F1). `proxy_parity.rs` prueft den `open_staged`-Proxy gegen die Goldens.
+  N5: `highlight-recovery-max`, `sharpness-max`, `local-contrast-max` dazu -> **76 Vergleiche**
+  (`GEPRUEFT_N5`); `noise-max` = dauerhaft gezaehlter SKIP „Verfahren ersetzt (N5, 4b)“ ueber `ERSETZT_N5`
+  (eigene Zaehlkategorie). Zeile `geprueft 76, ersetzt 2, Stufe fehlt 0, PNG fehlt 0`.
+  **Desktop-Sicht-Goldens** (Entrauschen, keine Web-Referenz): `tests-fixtures/goldens-desktop/
+  Panasonic_DC-G9/{denoise-luma,denoise-color,denoise-combo}.png` (1024er Quelle), `tests/denoise_sicht.rs`,
+  Toleranz 2/255, neu schreiben nur mit `LUMEN_BLESS=1` (auf testbox/anv); SKIP auf WARP.
+  **`regler_null.rs`** (Regler 0 bytegleich N4): Hashes `lumen-gpu/tests/fixtures/n4-render-hashes.json`
+  gelten nur fuer UHD 630 anv mit gleichem `driver_info`; jeder andere Adapter/Treiber = gezaehlter
+  `SKIP regler_null (…)`, auch mit `LUMEN_REQUIRE_FIXTURES=1`. Mesa-Update auf testbox -> Hashes mit dem
+  N4-Stand neu schreiben (`-- --ignored hashes_schreiben`), nicht mit dem aktuellen Code.
 - **GPU N4 (`lumen-gpu`)**: Bindungen 0..=8. Neu: 5 = `Geo` (80 B, `VERTEX | FRAGMENT`; UV-Matrix-Spalten,
   Linse nach `clamp_lens`, Flags x Verzeichnung/TCA, y Vignette, z TCA > 0,001; `v_uv` kommt aus dem
   Vertex-Shader), 6 = `Masks` (400 B, `FRAGMENT`, 8 `MaskSlot` je 48 B, CPU-gepackte Koeffizienten ohne
@@ -268,6 +297,37 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   Frame-Sets `lumen_gpu::frame_sets` (`frame_edit`, `heavy`; Werte fest, Plan-Ruling 3).
   Messen: `desktop/scripts/bench5.sh` (5 Gate-Laeufe, schlechtester/Mittel je Gate),
   `desktop/scripts/shader-stats.sh <variante>` (`INTEL_DEBUG=fs`, Befehle/SIMD/Spills), beide ueber TB.
+  (N5 aendert: Bindungen 0..=9, Schalter im `flags`-Bitfeld statt `mask_effect_on`, `Variant::COUNT` 16,
+  siehe naechster Punkt.)
+- **GPU N5 (Detail, `lumen-gpu`)**: `Params`/`Uniforms` bleibt 160 B mit Bitfeld (Ruling 1): 40
+  `process_version`, 44 `flags`, 48 `highlight_recovery`, 52 `sharpness`, 56 `local_contrast`, 60 Reserve;
+  `params::flag` `TONE_CURVE 1`, `BYPASS 2`, `MASK_EFFECT 4`, `DETAIL 8` (WGSL `FLAG_*` per Codegen).
+  Stufen aktiv bei `> 0.001` (lokaler Kontrast `abs`), Regler 0 = kein Pass, bytegleich N4.
+  **Vorpaesse synchron im Render-Encoder, nur bei Cache-Fehlschlag**: `denoise-h1..5`/`denoise-v1..5`/
+  `denoise-compose` (Starlet, Fragment, Ping-Pong, `shaders/denoise.wgsl`) -> `detail-cache` -> `mask-effect`
+  -> `develop`. **Bindung 1 = `denoised`** (`Rgba16Float`, Quellgroesse) bei aktivem Entrauschen, sonst die
+  Quelle; Bypass immer die Quelle (Vorher ohne Entrauschen). **Bindung 9 = Detail-Cache** (`Rgba32Float`,
+  `rgb = avg4`, `a = gauss5x5(Y)`, aus `denoised` bzw. Quelle), **um 2 Texel je Seite erweitert**
+  (`DETAIL_BORDER` per Codegen, `detail_cache_size`), dadurch auch am Rand exakt wie der direkte Filter;
+  kein Randband-Code mehr. Lesen per `detail_at` aus zwei WGSL-Quellen (`develop_wgsl_for(DetailFilter)`,
+  `shaders/detail_at_hw.wgsl` = ein `textureSampleLevel` mit `FLOAT32_FILTERABLE`, `detail_at_load4.wgsl`
+  = 4 Loads als Rueckfall); `OPTIONAL_FEATURES = TIMER_FEATURES | FLOAT32_FILTERABLE`, Geraet (headless
+  und App `device.rs`) fordert es an, Leseweg folgt `device.features()` (nur GL hat es nicht). Ein
+  `override` fuer den Leseweg geht nicht: wgpu prueft Textur-Sampler-Paare auch in toten Zweigen.
+  Caches: `lru.rs` (2 Eintraege, Proxy + ein Ziehbild) fuer Entrauschen, Detail und Masken-Wirkung;
+  Entrauschen-Schluessel = `SourceTexture::id` (eindeutig je Upload) + Groesse + Regler + `sigma`
+  (`scaled`), Detail-Schluessel = Eingang + Groesse; `invalidate_caches()` (frueher
+  `invalidate_mask_effects`) leert alle nach OOM/Geraeteverlust. Varianten-Bit `DETAIL_STAGE`
+  (`Variant::COUNT` 16, Labels `…-d1`, Uber `develop-m1-t1-l1-d1`).
+  **Rauschmodell auf der CPU** (`lumen_gpu::denoise`, rein): `estimate_noise(img, 2)` (Schwachtextur-
+  Bloecke, 8 Klassen ueber sRGB-Y, je Y/Cb/Cr, Rauschhuelle, `MIN_CLASS_SAMPLES` 8000), `NoiseModel::scaled`
+  auf die Zielgroesse, Stufe i = `sigma · k_i`, `level_uniforms` (Garrote-Faktoren, Chroma-Fuehrung E0 3)
+  je Stufe auf der CPU; `DevelopParams::noise: Option<NoiseModel>` (`None` = kein Entrauschen). Faktoren
+  LG 3 / CG 3 / DG 0,8 vom Spike, nicht ohne neue Messung aendern. Testhooks `__denoise_passes`,
+  `__detail_passes`, `__read_denoised`, `__read_detail_cache` (erweiterter Cache), `__with_detail_filter`.
+  Spike-Code `desktop/spikes/n5-denoise/` (eigener Workspace, nicht in `make ci`). Plan + Ledger:
+  `docs/superpowers/plans/2026-12-04-n5-detail.md`, `...-n5-ledger.md`, Spec
+  `docs/superpowers/specs/2026-12-04-n5-detail-design.md`.
 - **GPU-Tests teilen ein Geraet**: `tests/common/golden.rs::gpu_fuer_test()` liefert `&'static Gpu` (OnceLock);
   mehrere `Gpu::headless()` parallel liessen Mesa anv sporadisch mit SIGSEGV abstuerzen. Nur `errors.rs`
   (Device-lost) baut eigene Geraete.
@@ -277,7 +337,12 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   testbox nach `make -C desktop ci`. Frame-Set mit Tonkurve (`curve-s`, N3). N4: drei weitere harte
   Frame-Gates auf beiden Profilen: `edit_p95` (`FRAME_EDIT` = Linse D7100-Profil + 1 Verlauf + 1 Radial)
   < 8,8 ms, `heavy_p95` (4+4 Masken, Linse, TCA) < 9,6 ms, `heavy_drag_p95` (Maskenzug, Drag-Proxy)
-  < 8 ms. `ci.sh` macht genau einen Lauf `lumen-bench --gate testbox --runs 5` (nicht den schlechtesten
+  < 8 ms. N5: Frame-Set `detail` (`frame_sets::detail`, alle vier Stufen an, Caches warm) hart
+  `detail_p95` < 9,6 ms, dazu hart `denoise_drag_ms` <= 16 (Vorpass + Detail-Cache + Develop auf dem
+  960er-Ziehbild) und `denoise_proxy_ms` <= 114 (auf dem Proxy, beim Loslassen); Grenzen vom Spike,
+  beide Profile, nicht lockern. Auf Software-Adaptern werden die Entrauschen-Serien gar nicht gemessen
+  (WARP-Bench sonst > 100 min). `editable_ms` enthaelt die Proxy-Schaetzung (+11–13 ms).
+  `ci.sh` macht genau einen Lauf `lumen-bench --gate testbox --runs 5` (nicht den schlechtesten
   von 5); die Abnahme wertet zusaetzlich den schlechtesten von 5 Gate-Laeufen (`bench5.sh`, von Hand
   ueber TB). Gleiche SKIP/FEHLER-Regeln wie
   `core_p95`. Stand 2026-12-01: testbox
@@ -301,7 +366,8 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   + `lumen-bench` + `lumen.exe` (Selbsttest im echten Fenster, `oem/selftest.ps1`), kopiert
   ganzen Korpus laut Manifest, Goldens, lumen-core-Beilagen, insta-Snapshots nach `share/repo/`), dann
   `ssh testbox "tb-win run lumen ~/work/lumen/desktop/.win-test --until install-result.txt --timeout 80"`
-  (N4: 84 Testbinaries, kittests auf WARP ~10 min; mit 30 min kam kein Ergebnis). `build-windows.sh`
+  (N4: 84 Testbinaries, kittests auf WARP ~10 min; mit 30 min kam kein Ergebnis; N5: 91 Testbinaries,
+  ~48 min gesamt, `install.bat` schreibt Zeiten je Binary nach `share/progress.log`). `build-windows.sh`
   bricht ab, wenn ein Binary aus `PFLICHT_TESTS` fehlt, und schreibt `goldens-png.expected` (78 PNGs),
   das `install.bat` einzeln prueft. Build mit `CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0
   CARGO_PROFILE_TEST_DEBUG=0` (Platte).
@@ -621,7 +687,7 @@ GitHub Actions sind abgeschaltet. E2E nicht in der Pipeline (Stack-Compose dauer
 
 ## Aktueller Stand
 
-- **Phase N (Desktop, Rust)**: N4 Geometrie und Masken (Crop, Begradigen/Auto, Linse/TCA/Vignette mit Profil-Automatik, 4+4 Masken mit Overlays, Masken-Wirkungs-Textur) Umsetzung fertig 2026-12-03, Branch `feat/desktop-n4`; voller `ci.sh` gruen (inkl. `audit` nach `react-router-dom` 7.18.7 im Branch), testbox-Gates gruen (`edit_p95` Marge zur 8,8 ms-Grenze nur ~0,2-0,5 ms), Reference-Gate gruen; offen bei Manuel: Handabnahme (Plan Task 20 Schritt 3). KI-Masken = eigener Meilenstein nach N9. N3 Editor-UI (`desktop/app/lumen`, `lumen-sidecar`) Umsetzung fertig 2026-12-01, voller `ci.sh` + Reference-Gate gruen; offen bei Manuel: Handabnahme (Plan Task 23 Schritt 3) und F9 im entsperrten eframe-Fenster (bisher nur gesperrte Sitzung). Branch `feat/desktop-n3`. N2 `lumen-raw` + `lumen-gpu` Umsetzung fertig 2026-11-29, testbox-Gate gruen nach F10-Fix (`HslLut`); F8 von Manuel angenommen (Reference-Grenze 1 250 ms), F9 -> N3. N1 `lumen-core` fertig (2026-11-29, Referenzvektoren gruen). N0-Spike fertig (S1 gruen mit offenem Handtest, S2/S4/S5 gruen, S3 gelb: voller Decode Z6III 1,76 s > 1,5 s), Go/No-Go liegt bei Manuel. Branch `feat/desktop-native`.
+- **Phase N (Desktop, Rust)**: N5 Detail (Lichterrettung, Schaerfen, lokaler Kontrast 1:1 wie GLSL; Entrauschen neu als Starlet-Wavelet mit Garrote und kantengefuehrter Chroma-Schwelle, drei Regler; Detail-Cache und Entrauschen-Cache als Vorpaesse; Panel „Detail“) Umsetzung fertig 2026-12-05, Branch `feat/desktop-n5` (nicht gepusht); Goldens 76 auf anv/lavapipe/radv/DX12-WARP, testbox-Gates gruen (`detail_p95` Marge ~0,45 ms zur 9,6 ms-Grenze), offen bei Manuel: Handabnahme (Plan Task 13). N4 Geometrie und Masken (Crop, Begradigen/Auto, Linse/TCA/Vignette mit Profil-Automatik, 4+4 Masken mit Overlays, Masken-Wirkungs-Textur) Umsetzung fertig 2026-12-03, Branch `feat/desktop-n4`; voller `ci.sh` gruen (inkl. `audit` nach `react-router-dom` 7.18.7 im Branch), testbox-Gates gruen (`edit_p95` Marge zur 8,8 ms-Grenze nur ~0,2-0,5 ms), Reference-Gate gruen; offen bei Manuel: Handabnahme (Plan Task 20 Schritt 3). KI-Masken = eigener Meilenstein nach N9. N3 Editor-UI (`desktop/app/lumen`, `lumen-sidecar`) Umsetzung fertig 2026-12-01, voller `ci.sh` + Reference-Gate gruen; offen bei Manuel: Handabnahme (Plan Task 23 Schritt 3) und F9 im entsperrten eframe-Fenster (bisher nur gesperrte Sitzung). Branch `feat/desktop-n3`. N2 `lumen-raw` + `lumen-gpu` Umsetzung fertig 2026-11-29, testbox-Gate gruen nach F10-Fix (`HslLut`); F8 von Manuel angenommen (Reference-Grenze 1 250 ms), F9 -> N3. N1 `lumen-core` fertig (2026-11-29, Referenzvektoren gruen). N0-Spike fertig (S1 gruen mit offenem Handtest, S2/S4/S5 gruen, S3 gelb: voller Decode Z6III 1,76 s > 1,5 s), Go/No-Go liegt bei Manuel. Branch `feat/desktop-native`.
 - **Phase H**: H1 Prozessversion 2, H1b 16-bit-RAW/Half-Float-Textur und H2 Lighttable komplett (H2a Vorschaubilder, H2b Raster/Sterne/Labels/Filter, H2c Lupe/Vergleich/Einzeltasten, H2d Zoom 1:1/Listen-Tasten/„Ohne Label"/Filter in der URL).
 - **Phase E komplett**: HSL (E1), Tonkurve (E2), Sharpening + Noise (E3), Face-Detection (E4, opt-in), Auto-Straighten (E5).
 - **Phase F1 komplett**: Preset-Marketplace mit Backend (Migration 005, 7 Endpunkte, Auto-Hide), Frontend (Marketplace-Page, Detail-Modal, PresetDialog-Publish-Toggle, Account-Profil + veroeffentlichte Presets).

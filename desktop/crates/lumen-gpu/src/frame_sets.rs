@@ -4,6 +4,10 @@
 //! (`lumen-bench` und `LUMEN_DIAG=frames` geben das N3-Set hinein); die
 //! Regler der Basis bleiben unveraendert. Kein Ladder-Task darf die Werte
 //! aendern.
+//!
+//! N5 (Manuel 2, Plan Task 8): `detail` schaltet alle vier Detail-Stufen an
+//! (Gates `detail_p95`, `denoise_drag_ms`, `denoise_proxy_ms`); Geometrie und
+//! Masken der Basis bleiben.
 
 use lumen_core::lens::LensCorrection;
 use lumen_core::lens_profile::{profile_to_correction, profiles};
@@ -12,6 +16,7 @@ use lumen_core::mask::{
     RadialMask,
 };
 
+use crate::denoise::NoiseModel;
 use crate::params::{DevelopParams, Geometry};
 
 /// Objektivprofil beider Sets (distortion -0.7, vignette 0.3).
@@ -122,11 +127,30 @@ pub fn heavy(base: DevelopParams) -> DevelopParams {
     .with_masks(masks)
 }
 
+/// `detail` (Gates `detail_p95`, `denoise_drag_ms`, `denoise_proxy_ms`):
+/// `base` mit Lichterrettung 0.5, Schaerfen 0.5, lokalem Kontrast 0.4,
+/// Entrauschen Luminanz 0.4, Farbe 0.5, Detail 0.5 und dem Rauschmodell
+/// `noise`; alles andere wie `base`.
+pub fn detail(base: DevelopParams, noise: NoiseModel) -> DevelopParams {
+    let mut p = base.with_noise(Some(noise));
+    let a = &mut p.adjustments;
+    a.highlight_recovery = 0.5;
+    a.sharpness = 0.5;
+    a.local_contrast = 0.4;
+    a.noise_reduction = 0.4;
+    a.noise_reduction_color = 0.5;
+    a.noise_reduction_detail = 0.5;
+    p
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use lumen_core::adjustments::Adjustments;
     use lumen_core::transform::CropRect;
+
+    use crate::denoise::{NOISE_CLASSES, NoiseModel};
+    use crate::params::{denoise_active, detail_active};
 
     fn basis() -> DevelopParams {
         let a = Adjustments {
@@ -197,6 +221,41 @@ mod tests {
         let breite = (c.u + rx * s).min(1.0) - (c.u - rx * s).max(0.0);
         let hoehe = (c.v + ry * s).min(1.0) - (c.v - ry * s).max(0.0);
         breite.max(0.0) * hoehe.max(0.0)
+    }
+
+    #[test]
+    fn detail_werte() {
+        let b = heavy(basis());
+        let modell = NoiseModel {
+            sigma: [
+                [0.001; NOISE_CLASSES],
+                [0.002; NOISE_CLASSES],
+                [0.003; NOISE_CLASSES],
+            ],
+            ref_long_edge: 2560,
+        };
+        let p = detail(b.clone(), modell);
+        let a = &p.adjustments;
+        assert_eq!(a.highlight_recovery, 0.5);
+        assert_eq!(a.sharpness, 0.5);
+        assert_eq!(a.local_contrast, 0.4);
+        assert_eq!(a.noise_reduction, 0.4);
+        assert_eq!(a.noise_reduction_color, 0.5);
+        assert_eq!(a.noise_reduction_detail, 0.5);
+        assert_eq!(p.noise, Some(modell));
+        assert!(detail_active(a) && denoise_active(a));
+        // Uebrige Felder = Basis.
+        let mut rest = p.adjustments.clone();
+        rest.highlight_recovery = b.adjustments.highlight_recovery;
+        rest.sharpness = b.adjustments.sharpness;
+        rest.local_contrast = b.adjustments.local_contrast;
+        rest.noise_reduction = b.adjustments.noise_reduction;
+        rest.noise_reduction_color = b.adjustments.noise_reduction_color;
+        rest.noise_reduction_detail = b.adjustments.noise_reduction_detail;
+        assert_eq!(rest, b.adjustments);
+        assert_eq!(p.geometry, b.geometry);
+        assert_eq!(p.masks, b.masks);
+        assert_eq!(p.bypass, b.bypass);
     }
 
     #[test]

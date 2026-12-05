@@ -1,12 +1,12 @@
 //! Geraete-Setup (Spec „GPU-Anbindung“, „Fehlerbehandlung“).
 //!
 //! eframe legt das wgpu-Geraet an: nur Vulkan bzw. DX12 (GL wird nie
-//! gewaehlt), volle Adapter-Limits (sonst 8192-px-Grenze), die Timer-Features
-//! soweit vorhanden, Present-Modus `HIGH_THROUGHPUT`, kein Dithering.
+//! gewaehlt), volle Adapter-Limits (sonst 8192-px-Grenze), die optionalen
+//! Features (Timer, `FLOAT32_FILTERABLE`) soweit vorhanden, Present-Modus `HIGH_THROUGHPUT`, kein Dithering.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use lumen_gpu::TIMER_FEATURES;
+use lumen_gpu::OPTIONAL_FEATURES;
 
 use crate::{MIN_WINDOW_SIZE, START_WINDOW_SIZE, strings};
 
@@ -17,12 +17,13 @@ pub const NO_RENDER_STATE: &str = "eframe ohne wgpu_render_state";
 /// Backends der App: Vulkan (Linux) und DX12 (Windows), nie GL.
 pub const BACKENDS: wgpu::Backends = wgpu::Backends::VULKAN.union(wgpu::Backends::DX12);
 
-/// Geraetebeschreibung fuer einen Adapter: Timer-Features, soweit er sie
-/// hat, und seine vollen Limits.
+/// Geraetebeschreibung fuer einen Adapter: optionale Features (Timer,
+/// `FLOAT32_FILTERABLE` fuer den Detail-Cache), soweit er sie hat, und
+/// seine vollen Limits.
 pub fn device_descriptor(adapter: &wgpu::Adapter) -> wgpu::DeviceDescriptor<'static> {
     wgpu::DeviceDescriptor {
         label: Some("lumen"),
-        required_features: adapter.features() & TIMER_FEATURES,
+        required_features: adapter.features() & OPTIONAL_FEATURES,
         required_limits: adapter.limits(),
         ..Default::default()
     }

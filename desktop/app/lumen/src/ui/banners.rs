@@ -26,7 +26,6 @@ pub fn test_id(k: BannerKind) -> &'static str {
         BannerKind::Decoding => ids::EDITOR_DECODING,
         BannerKind::CameraInfo => ids::EDITOR_CAMERA_INFO,
         BannerKind::He => ids::EDITOR_HE_NOTICE,
-        BannerKind::PendingStages => ids::EDITOR_PENDING_STAGES,
         BannerKind::Sidecar => ids::EDITOR_SIDECAR_NOTICE,
         BannerKind::Restart => ids::EDITOR_RESTART_NOTICE,
         BannerKind::Software => ids::EDITOR_SOFTWARE_NOTICE,

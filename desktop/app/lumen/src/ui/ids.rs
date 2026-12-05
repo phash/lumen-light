@@ -43,6 +43,8 @@ test_ids! {
     SECTION_COLOR_TOGGLE = "editor-section-farbe-toggle";
     SECTION_HSL_TOGGLE = "editor-section-hsl-toggle";
     SECTION_CURVE_TOGGLE = "editor-section-tone-curve-toggle";
+    /// Detail (N5, Web-Muster `editor-section-${group.toLowerCase()}`).
+    SECTION_DETAIL_TOGGLE = "editor-section-detail-toggle";
 
     // HSL (`HslPanel.tsx`).
     HSL_PANEL = "hsl-panel";
@@ -77,7 +79,6 @@ test_ids! {
     /// Ansage-Region (`Polite`) fuer Crop-Modus und Masken, im Stil von
     /// `library-announce` (`Library.tsx:374`).
     EDITOR_ANNOUNCE = "editor-announce";
-    EDITOR_PENDING_STAGES = "editor-pending-stages";
     EDITOR_SIDECAR_NOTICE = "editor-sidecar-notice";
     /// Knopf „Trotzdem anwenden“ im Begleitdatei-Banner.
     SIDECAR_APPLY_ANYWAY = "editor-sidecar-apply-anyway";
@@ -354,6 +355,7 @@ pub fn section_toggle(panel_id: &str) -> Option<&'static str> {
         p::COLOR => Some(SECTION_COLOR_TOGGLE),
         p::HSL => Some(SECTION_HSL_TOGGLE),
         p::CURVE => Some(SECTION_CURVE_TOGGLE),
+        p::DETAIL => Some(SECTION_DETAIL_TOGGLE),
         // `CollapsibleSection`-Stil.
         p::GEOMETRY => Some(GEOMETRY_SECTION_TOGGLE),
         p::LENS => Some(LENS_SECTION_TOGGLE),

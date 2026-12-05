@@ -6,6 +6,9 @@
 //! `wgsl_prelude()` schreibt sie als `const NAME: f32 = <literal>;` davor.
 //! Seit N4 Task 10 teilen Develop und der Masken-Pass (`mask_effect_wgsl`)
 //! den Block `shaders/shared.wgsl` (Bindungen 2, 5, 6, 7 und `vs_main`).
+//! Der Detail-Cache-Pass (`detail_cache_wgsl`, N5 Task 3) und der
+//! Entrauschen-Vorpass (`denoise_wgsl`, N5 Task 6) haben eigene
+//! Vertex-Shader.
 
 use lumen_core::adjustments::{
     HSL_HUE_GAIN, HSL_LUM_GAIN, HSL_SIGMA, HslChannel, LOCAL_CONTRAST_GAIN,
@@ -14,7 +17,10 @@ use lumen_core::lens::{DISTORTION_GAIN, TCA_GAIN, VIGNETTE_GAIN};
 use lumen_core::mask::{MAX_LINEAR_MASKS, MAX_RADIAL_MASKS};
 use lumen_core::tonemap::{TEMP_GAIN, TINT_GAIN, TONEMAP_SHADER_CONSTANTS};
 
+use crate::denoise::{DENOISE_LEVELS, NOISE_CLASSES};
+use crate::detail::{DETAIL_BORDER, DetailFilter};
 use crate::masks::{LINEAR_BASE, MASK_SLOTS, RADIAL_BASE, RASTER_BASE};
+use crate::params::flag;
 
 /// WGSL-Koerper ohne Prelude.
 const DEVELOP_BODY: &str = include_str!("shaders/develop.wgsl");
@@ -23,6 +29,15 @@ const DEVELOP_BODY: &str = include_str!("shaders/develop.wgsl");
 const SHARED_DECLS: &str = include_str!("shaders/shared.wgsl");
 /// Fragment-Shader des Masken-Passes (`fs_mask`, N4 Task 10).
 const MASK_EFFECT_BODY: &str = include_str!("shaders/mask_effect.wgsl");
+/// `detail_at` mit Hardware-Bilinear (N5 Task 8b, `DetailFilter::Hardware`).
+const DETAIL_AT_HW: &str = include_str!("shaders/detail_at_hw.wgsl");
+/// `detail_at` aus 4 `textureLoad` (N5 Task 8b, `DetailFilter::Load4`).
+const DETAIL_AT_LOAD4: &str = include_str!("shaders/detail_at_load4.wgsl");
+/// Pass des Detail-Caches (`vs_detail`, `fs_detail`, N5 Task 3).
+const DETAIL_CACHE_BODY: &str = include_str!("shaders/detail_cache.wgsl");
+/// Starlet-Entrauschen (`vs_denoise`, `fs_h1`, `fs_h`, `fs_v1`, `fs_v`,
+/// `fs_compose`, N5 Task 6).
+const DENOISE_BODY: &str = include_str!("shaders/denoise.wgsl");
 
 /// Eine Konstante des Prelude: Name und Wert aus lumen-core.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -37,9 +52,13 @@ fn u32_of(n: usize, name: &str) -> u32 {
     u32::try_from(n).unwrap_or_else(|_| panic!("{name} = {n} passt nicht in u32"))
 }
 
-/// Alle Konstanten, die der Shader aus lumen-core bekommt (33 Eintraege;
+/// Alle Konstanten, die der Shader aus lumen-core bekommt (40 Eintraege;
 /// die Masken-Plaetze `MASK_SLOTS`, `LINEAR_BASE`, `RADIAL_BASE` und das
-/// noch ungenutzte `RASTER_BASE` der Raster-Naht seit N4).
+/// noch ungenutzte `RASTER_BASE` der Raster-Naht seit N4, die Bits von
+/// `Params.flags` (`FLAG_*`, `params::flag`) seit N5, `NOISE_CLASSES` und
+/// `DENOISE_LEVELS` des Entrauschens seit N5 Task 5; Faktoren, Gains und
+/// E0 rechnet die CPU in die Stufen-Uniforms, Ruling 16; `DETAIL_BORDER`
+/// des erweiterten Detail-Caches seit N5 Task 8b).
 pub fn codegen_table() -> Vec<WgslConst> {
     let mut t: Vec<WgslConst> = TONEMAP_SHADER_CONSTANTS
         .iter()
@@ -71,6 +90,13 @@ pub fn codegen_table() -> Vec<WgslConst> {
         WgslConst::U32("LINEAR_BASE", u32_of(LINEAR_BASE, "LINEAR_BASE")),
         WgslConst::U32("RADIAL_BASE", u32_of(RADIAL_BASE, "RADIAL_BASE")),
         WgslConst::U32("RASTER_BASE", u32_of(RASTER_BASE, "RASTER_BASE")),
+        WgslConst::U32("FLAG_TONE_CURVE", flag::TONE_CURVE),
+        WgslConst::U32("FLAG_BYPASS", flag::BYPASS),
+        WgslConst::U32("FLAG_MASK_EFFECT", flag::MASK_EFFECT),
+        WgslConst::U32("FLAG_DETAIL", flag::DETAIL),
+        WgslConst::U32("NOISE_CLASSES", u32_of(NOISE_CLASSES, "NOISE_CLASSES")),
+        WgslConst::U32("DENOISE_LEVELS", u32_of(DENOISE_LEVELS, "DENOISE_LEVELS")),
+        WgslConst::U32("DETAIL_BORDER", DETAIL_BORDER),
     ]);
     t
 }
@@ -120,14 +146,55 @@ fn modul(body: &str) -> String {
     s
 }
 
-/// Vollstaendiges Develop-Modul: Prelude, `shared.wgsl`, danach
-/// `develop.wgsl` unveraendert.
+/// Vollstaendiges Develop-Modul mit Hardware-Bilinear auf dem Detail-Cache
+/// (`develop_wgsl_for(DetailFilter::Hardware)`, Standard auf allen
+/// geprueften Adaptern).
 pub fn develop_wgsl() -> String {
-    modul(DEVELOP_BODY)
+    develop_wgsl_for(DetailFilter::Hardware)
+}
+
+/// Vollstaendiges Develop-Modul: Prelude, `shared.wgsl`, `develop.wgsl`
+/// unveraendert, danach `detail_at` fuer den Leseweg `filter` (N5 Task 8b).
+/// Zwei Quellen statt eines `override`: wgpu prueft Textur-Sampler-Paare
+/// beim Anlegen des Moduls, auch in abgeschalteten Zweigen; ein
+/// `textureSampleLevel` auf dem nicht filterbaren Cache waere ein
+/// Validierungsfehler.
+pub fn develop_wgsl_for(filter: DetailFilter) -> String {
+    __develop_wgsl_mit_detail_at(match filter {
+        DetailFilter::Hardware => DETAIL_AT_HW,
+        DetailFilter::Load4 => DETAIL_AT_LOAD4,
+    })
+}
+
+/// Nur Tests: Develop-Modul mit einem eigenen `detail_at` (z. B. dem
+/// direkten Referenzfilter in `tests/detail_cache.rs`).
+#[doc(hidden)]
+pub fn __develop_wgsl_mit_detail_at(detail_at: &str) -> String {
+    let mut s = modul(DEVELOP_BODY);
+    s.push_str(detail_at);
+    s
 }
 
 /// Vollstaendiges Modul des Masken-Passes (`vs_main` + `fs_mask`):
 /// Prelude, `shared.wgsl` (textgleich mit Develop), `mask_effect.wgsl`.
 pub fn mask_effect_wgsl() -> String {
     modul(MASK_EFFECT_BODY)
+}
+
+/// Vollstaendiges Modul des Detail-Cache-Passes (`vs_detail` + `fs_detail`,
+/// N5 Task 3): Prelude, dann `detail_cache.wgsl` (ohne `shared.wgsl`: kein
+/// Geo, Ausgabepixel = Eingangstexel).
+pub fn detail_cache_wgsl() -> String {
+    let mut s = wgsl_prelude();
+    s.push_str(DETAIL_CACHE_BODY);
+    s
+}
+
+/// Vollstaendiges Modul des Entrauschen-Vorpasses (N5 Task 6): Prelude
+/// (`NOISE_CLASSES`, `DENOISE_LEVELS`), dann `denoise.wgsl` (ohne
+/// `shared.wgsl`: kein Geo, Ausgabepixel = Eingangstexel).
+pub fn denoise_wgsl() -> String {
+    let mut s = wgsl_prelude();
+    s.push_str(DENOISE_BODY);
+    s
 }

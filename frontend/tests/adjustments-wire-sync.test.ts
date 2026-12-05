@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import { describe, expect, test } from "vitest";
 
 import type { Adjustments } from "../src/api/client";
-import { ADJUSTMENTS } from "../src/editor/adjustments";
+import { ADJUSTMENTS, DESKTOP_ADJUSTMENTS } from "../src/editor/adjustments";
 
 // Kanonisches Schema (Backend) als Single Source of Truth fuer die
 // Wire-Adjustments. Per fs gelesen (statt JSON-Import), damit kein
@@ -42,15 +42,24 @@ const WIRE_SAMPLE: Adjustments = {
   noiseReduction: 0,
   highlightRecovery: 0,
   localContrast: 0,
+  noiseReductionColor: 0,
+  noiseReductionDetail: 0.5,
   processVersion: 2,
   hsl: null,
   toneCurve: null,
 };
 
 describe("Adjustments Wire-Format Sync", () => {
-  test("Editor-ADJUSTMENTS deckt exakt die skalaren Schema-Felder ab", () => {
-    const editorKeys = ADJUSTMENTS.map((a) => a.key).sort();
+  test("Editor-ADJUSTMENTS und DESKTOP_ADJUSTMENTS decken exakt die skalaren Schema-Felder ab", () => {
+    const editorKeys = [...ADJUSTMENTS, ...DESKTOP_ADJUSTMENTS].map((a) => a.key as string).sort();
     expect(editorKeys).toEqual([...SCHEMA_SCALARS].sort());
+  });
+
+  test("ADJUSTMENTS bleibt web-only", () => {
+    const web = new Set<string>(ADJUSTMENTS.map((a) => a.key));
+    for (const d of DESKTOP_ADJUSTMENTS) expect(web.has(d.key)).toBe(false);
+    expect(ADJUSTMENTS).toHaveLength(14);
+    expect(DESKTOP_ADJUSTMENTS.map((d) => d.key)).toEqual(["noiseReductionColor", "noiseReductionDetail"]);
   });
 
   test("client.ts Adjustments deckt exakt alle Schema-Properties ab", () => {

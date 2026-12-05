@@ -5,8 +5,9 @@
 //! [--allow-software] [--preview-only] <dateien...>`
 //!
 //! `--allow-software` laesst die Frame-Gates (`core_p95`, `edit_p95`,
-//! `heavy_p95`, `heavy_drag_p95`) auf Software-Adaptern (WARP, lavapipe)
-//! oder ohne Zeitstempel als SKIP durch; ohne den Schalter ist das ein Fehler.
+//! `heavy_p95`, `heavy_drag_p95`, N5 `detail_p95`, `denoise_drag_ms`,
+//! `denoise_proxy_ms`) auf Software-Adaptern (WARP, lavapipe) oder ohne
+//! Zeitstempel als SKIP durch; ohne den Schalter ist das ein Fehler.
 //!
 //! `--gate <profil>` (Ruling 12) braucht genau eine Datei und endet mit
 //! Exit 1, wenn ein Ziel verfehlt ist. Sind nur Decode-Ziele verfehlt, wird
@@ -139,6 +140,11 @@ fn bench_result(
         heavy_drag_p95_ms: frame.as_ref().ok().and_then(|f| f.heavy_drag_p95_ms),
         edit_maskpass_p95_ms: frame.as_ref().ok().and_then(|f| f.edit_maskpass_p95_ms),
         heavy_maskpass_p95_ms: frame.as_ref().ok().and_then(|f| f.heavy_maskpass_p95_ms),
+        detail_p95_ms: frame.as_ref().ok().and_then(|f| f.detail_p95_ms),
+        denoise_drag_ms: frame.as_ref().ok().and_then(|f| f.denoise_drag_ms),
+        denoise_proxy_ms: frame.as_ref().ok().and_then(|f| f.denoise_proxy_ms),
+        denoise_pass_proxy_ms: frame.as_ref().ok().and_then(|f| f.denoise_pass_proxy_ms),
+        denoise_pass_drag_ms: frame.as_ref().ok().and_then(|f| f.denoise_pass_drag_ms),
         adapter: gpu.adapter_summary(),
     }
 }
@@ -225,6 +231,9 @@ fn run_gate(args: &Args, profile: GateProfile) -> ExitCode {
             "edit_p95_ms": l.edit_p95_ms,
             "heavy_p95_ms": l.heavy_p95_ms,
             "heavy_drag_p95_ms": l.heavy_drag_p95_ms,
+            "detail_p95_ms": l.detail_p95_ms,
+            "denoise_drag_ms": l.denoise_drag_ms,
+            "denoise_proxy_ms": l.denoise_proxy_ms,
         },
         "passed": report.failures.is_empty(),
         "retried": first.is_some(),
@@ -249,6 +258,12 @@ fn run_gate(args: &Args, profile: GateProfile) -> ExitCode {
         "heavy_drag_p95_ms": result.heavy_drag_p95_ms.map(measure::round2),
         "edit_maskpass_p95_ms": result.edit_maskpass_p95_ms.map(measure::round2),
         "heavy_maskpass_p95_ms": result.heavy_maskpass_p95_ms.map(measure::round2),
+        "detail_p95_ms": result.detail_p95_ms.map(measure::round2),
+        "denoise_drag_ms": result.denoise_drag_ms.map(measure::round2),
+        "denoise_proxy_ms": result.denoise_proxy_ms.map(measure::round2),
+        "denoise_pass_proxy_ms": result.denoise_pass_proxy_ms.map(measure::round2),
+        "denoise_pass_drag_ms": result.denoise_pass_drag_ms.map(measure::round2),
+        "noise_estimate_proxy_ms": file.json.get("noise_estimate_proxy_ms").cloned().unwrap_or(Value::Null),
         "drag_edge": frame_json.get("drag_edge").cloned().unwrap_or(Value::Null),
         "files": [file.json],
         "frame": frame_json,
