@@ -21,8 +21,9 @@
 //! Schwachtextur), `N5_WT_Q` (0,25), `N5_WT_CAP=0` (Rauschhuelle aus),
 //! `N5_CP_E0` (Chroma-Schutz, 3; 0 = aus), Raster `N5_GRID_LG/CG/DG`.
 //! Runde 3 (Manuel 1b/2a): Stufenmodell (`starlet::estimate_levels`, sigma je
-//! Stufe, Klasse und Kanal) ist Standard, `N5_MODEL=white` = Runde-2-Modell
-//! (sigma * k_i); `N5_SYN_STRIDE` (1) Schrittweite der synthetischen Modelle;
+//! Stufe, Klasse und Kanal) per `N5_MODEL=levels`; Standard ist seit Task 1d
+//! (Manuel a, 2026-12-05) wieder das Runde-2-Modell (sigma * k_i), auch fuer
+//! die GPU-Zeiten in `perf`; `N5_SYN_STRIDE` (1) Schrittweite der synthetischen Modelle;
 //! `N5_LV_FULL=1` Stufenmodell ohne Teilgitter; `quality --levels` prueft das
 //! Stufenmodell gegen das Orakel (Std von d_i). Variante B = sRGB-Position von
 //! Y(c_1) als R16Float, Stufentabelle je Stufe im Uniform (8 x vec4).
@@ -79,7 +80,7 @@ fn min_samples() -> usize {
 fn gains() -> (f32, f32, f32) {
     (
         env_f32("N5_LG", 3.0),
-        env_f32("N5_CG", 4.0),
+        env_f32("N5_CG", 3.0),
         env_f32("N5_DG", 0.8),
     )
 }
@@ -301,7 +302,8 @@ fn criteria(q: &Quality, xy: f64) -> Vec<(&'static str, f64, f64, bool)> {
         ("Z halo_255", q.halo, 2.0, false),
         ("W stripes_%", q.stripes, 70.0, true),
         ("V fringe_255", q.fringe, 2.0, false),
-        ("corr_gain_dB", q.corr_gain, xy / 2.0, true),
+        // Task 1d (Manuel a): korreliertes Rauschen >= X_Y/3 statt X_Y/2.
+        ("corr_gain_dB", q.corr_gain, xy / 3.0, true),
         ("shadow_sat_gain_dB", q.shadow_sat_gain, xy - 1.0, true),
         ("drift_255", q.drift, 1.0, false),
     ]
@@ -339,10 +341,11 @@ fn arg_value(args: &[String], key: &str) -> Option<f64> {
         .and_then(|v| v.parse().ok())
 }
 
-/// Runde 3: `N5_MODEL=white` = Runde-2-Modell (sigma * k_i), sonst
-/// Stufenmodell. Schrittweite `N5_SYN_STRIDE` (Standard 1).
+/// Task 1d (Manuel a): Runde-2-Modell (sigma * k_i) ist Standard,
+/// `N5_MODEL=levels` = Stufenmodell der Runde 3. Schrittweite
+/// `N5_SYN_STRIDE` (Standard 1).
 fn white_model() -> bool {
-    std::env::var("N5_MODEL").is_ok_and(|v| v == "white")
+    !std::env::var("N5_MODEL").is_ok_and(|v| v == "levels")
 }
 
 fn syn_stride() -> u32 {
@@ -1008,15 +1011,22 @@ fn perf(path: &str) {
         );
     }
     // Runde 3 (Manuel 1b): Stufenmodell nach `Editable` (Proxy) und nach
-    // `Full` (voller Decode), Schrittweite 1 und 2, je 5 Laeufe.
+    // `Full` (voller Decode), Schrittweite 1 und 2, je 5 Laeufe. Seit Task 1d
+    // nur mit `N5_MODEL=levels`.
     let q = starlet::wt_q();
-    let _ = starlet::level_corr(q, 1);
-    let _ = starlet::level_corr(q, 2);
+    let levels = !white_model();
+    if levels {
+        let _ = starlet::level_corr(q, 1);
+        let _ = starlet::level_corr(q, 2);
+    }
     for (name, img, stride) in [
         ("proxy", &proxy, 2u32),
         ("proxy", &proxy, 1u32),
         ("voll", &full, 2u32),
-    ] {
+    ]
+    .into_iter()
+    .filter(|_| levels)
+    {
         let mut times = Vec::new();
         for _ in 0..RUNS {
             let t = Instant::now();
@@ -1034,11 +1044,25 @@ fn perf(path: &str) {
                 .join(" ")
         );
     }
-    let lmodel = starlet::estimate_levels(&full, 2, ms, q);
+    // Task 1d: GPU-Zeiten mit dem Runde-2-Modell der Proxy-Schaetzung
+    // (Schrittweite 2, wie vor `Editable`), sonst Stufenmodell voll.
+    let wmodel = estimate_noise(&proxy, 2, ms);
+    let lmodel = levels.then(|| starlet::estimate_levels(&full, 2, ms, q));
     drop(full);
+    let table_for = |edge: u32| -> LevelTable {
+        match &lmodel {
+            Some(l) => l.scaled(edge),
+            None => wmodel.white_table(edge),
+        }
+    };
     println!(
-        "[perf] Stufenmodell (voll, Schrittweite 2) s_i Y Klasse 4 auf Proxy: {:?}",
-        lmodel.scaled(PROXY_LONG_EDGE).map(|l| l[0][4])
+        "[perf] Modell {} s_i Y Klasse 4 auf Proxy: {:?}",
+        if levels {
+            "Stufen (voll, Schrittweite 2)"
+        } else {
+            "Runde 2 (Proxy, Schrittweite 2)"
+        },
+        table_for(PROXY_LONG_EDGE).map(|l| l[0][4])
     );
 
     let gpu = headless();
@@ -1072,7 +1096,7 @@ fn perf(path: &str) {
             let mb = sc.fragment_b_bytes() as f64 / 1e6;
             println!("[perf] zusaetzlicher GPU-Speicher Proxy (Variante B): {mb:.1} MB");
         }
-        let table = lmodel.scaled(img.width.max(img.height));
+        let table = table_for(img.width.max(img.height));
         let mut worst = 0.0f64;
         let mut totals = Vec::new();
         for run in 0..RUNS {
@@ -1100,7 +1124,7 @@ fn perf(path: &str) {
     let scc = Scratch::new(&gpu, drag.width, drag.height, true);
     den.write_levels(
         &gpu,
-        &level_uniforms(&lmodel.scaled(drag_edge), &dn(0.4, 0.5, 0.5, gains())),
+        &level_uniforms(&table_for(drag_edge), &dn(0.4, 0.5, 0.5, gains())),
     );
     let scb = Scratch::new(&gpu, drag.width, drag.height, false);
     let mut enc = gpu.device.create_command_encoder(&Default::default());
