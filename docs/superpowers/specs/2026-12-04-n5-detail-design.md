@@ -1,6 +1,6 @@
 # N5 Detail: Lichterrettung, lokaler Kontrast, Schaerfen, Entrauschen (Entwurf)
 
-Stand 2026-12-04, Entwurf nach Gegenpruefung (Mammouth gpt-6.1-sol; agy-Kontingent leer). Vorgaenger: N4 (`2026-12-01-n4-geometry-masks-design.md`).
+Stand 2026-12-04, Entwurf nach Gegenpruefung (Mammouth gpt-6.1-sol; agy-Kontingent leer). Nachtrag 2026-12-05 nach dem Spike (Plan Task 1d, Manuel a). Vorgaenger: N4 (`2026-12-01-n4-geometry-masks-design.md`).
 Rahmen: Desktop-Spec `2026-11-27-desktop-native-rust-design.md`, Roadmap-Zeile N5.
 
 ## Absicht
@@ -22,6 +22,21 @@ GPU-Entrauschen ohne KI; KI-Entrauschen bleibt ein eigener spaeterer Meilenstein
    alte Web-Bearbeitungen mit `noiseReduction > 0` sehen nach dem Import (N9) anders aus.
 5. **Drei Regler (5a)**: Luminanz, Farbe, Detail (wie Lightroom/Capture One).
 6. **Verfahren**: Vorschlag unten angenommen.
+
+## Entscheidungen von Manuel nach dem Spike (2026-12-04/05)
+
+Plan Task 1 (Spike) hielt dreimal an; Zahlen im Ledger `docs/superpowers/plans/2026-12-04-n5-ledger.md`.
+- **Runde 1 → A:** Zielwerte unveraendert; Garrote statt Soft-Threshold, Kantenfuehrung nur falls
+  der Farbsaum weiter reisst (er riss: Punkt 5 jetzt Teil des Verfahrens), sigma nur aus schwach
+  texturierten Bereichen, Entrauschen-Ziehbild lange Kante 960, Proxy-Schaetzung billiger.
+- **Runde 2 → 1b/2a:** Stufenmodell (sigma je Wavelet-Stufe) und sigma-Karte versuchen.
+- **Runde 3 → a (2026-12-05, gilt):** Runde-2-Modell bleibt (ein Bildrauschen-sigma je Klasse,
+  Stufe i = `sigma · k_i`), **kein** Stufenmodell (auf echten Bildern Wachs-/Aquarell-Look), keine
+  Schaetzung nach `Editable` auf dem Proxy, keine sigma-Karte (+26 MB entfallen; Klassierung ueber
+  `Y(c_1)` mit Stufentabelle im Uniform). Kriterium „korreliertes Rauschen“ gelockert auf
+  ≥ `X_Y`/3 = 1,84 dB (gemessen 1,99 CPU / 1,97 GPU). Grenzen: `denoise_drag_ms` 16,0 ms,
+  `denoise_proxy_ms` 114 ms. Das Problem korreliertes Rauschen in voller Aufloesung wandert nach N8
+  (siehe „Offene Punkte fuer N8“).
 
 ## Ziele
 
@@ -120,33 +135,49 @@ Golden kombiniert Entrauschen mit Schaerfen/lokalem Kontrast (`sets.json` geprue
 `*-max`), die Goldens bleiben gueltig.
 
 Verfahren (Gegenpruefung: eines genau festlegen, nicht zwei Qualitaetsversprechen addieren):
-**lineares, unverkleinertes A-trous-Wavelet (B3-Spline, „Starlet") mit kalibriertem
-Soft-Threshold**, ohne Kantengewichte in der Zerlegung. Begruendung: die Zerlegung bleibt linear,
+**lineares, unverkleinertes A-trous-Wavelet (B3-Spline, „Starlet") mit kalibrierter
+nicht-negativer Garrote** (Spike Runde 2; anfangs Soft-Threshold), ohne Kantengewichte in der
+Zerlegung. Begruendung: die Zerlegung bleibt linear,
 damit ist die Rauschfortpflanzung pro Stufe exakt bekannt (Faktor je Stufe aus dem Kernel,
 einmal numerisch bestimmt und als Konstante per Codegen); Kanten bleiben, weil ihre Koeffizienten
 ueber der Schwelle liegen; keine Farbsaeume, weil Farbe getrennt geschrumpft wird.
 1. Farbraum: lineares RGB → `Y, Cb, Cr` (BT.709-Gewichte, linear). Rueckweg exakt invers.
 2. 5 Stufen, Kernel `[1,4,6,4,1]/16` separiert, Schrittweite `2^i`; Detail `d_i = c_{i-1} - c_i`.
    Je Stufe ein Fragment-Pass (Ping-Pong) plus Akkumulator fuer `sum(d_i')`.
-3. Rauschmodell **signalabhaengig**: `sigma(Y)` in 8 Helligkeitsklassen, geschaetzt per MAD
-   (Faktor 1/0,6745) der feinsten Detailstufe je Klasse, getrennt fuer Y, Cb, Cr; einmal pro Bild.
-   Stufe i nutzt `sigma_i(Y) = sigma(Y) * k_i` (Fortpflanzungsfaktor). Klasse mit zu wenig Pixeln
-   uebernimmt den Nachbarn. Texturreiche Bilder ueberschaetzen sigma leicht — akzeptiert, der
-   Regler gleicht aus.
-4. Schwellen: Luminanz `t_i = noiseReduction * 3 * sigma_i`; `noiseReductionDetail` skaliert die
-   Schwelle der Stufen 1–2 mit `(1 - 0.8*detail)`. Farbe `t_i = noiseReductionColor * 4 * sigma_i`
-   auf allen Stufen. Faktoren 3/4/0.8 sind Startwerte, der Spike kalibriert sie. Monoton in jedem
+3. Rauschmodell **signalabhaengig**: `sigma(Y)` in 8 Helligkeitsklassen (Klasse ueber das
+   sRGB-kodierte Y), getrennt fuer Y, Cb, Cr; geschaetzt **nur aus schwach texturierten Bloecken**
+   (Spike Runde 2): je Probe vier gerichtete 1D-Residuen der feinsten Stufe (waagerecht, senkrecht,
+   zwei Diagonalen), je 8×8-Probenblock die Richtung mit dem kleinsten mittleren |Residuum|
+   (Textur liegt meist in einer Richtung, Rauschen in allen), je Klasse der Median des
+   texturaermsten Viertels der Bloecke mal numerischer Korrektur der Auswahl. Dazu eine
+   **Rauschhuelle**: Sensorrauschen `var = a·x + b` waechst hoechstens mit der Wurzel der Helligkeit,
+   also `sigma_k ≤ sigma_j · sqrt(x_k/x_j)` fuer jede dunklere gueltige Klasse j ≥ 1; sie kappt
+   Klassen ohne flache Bloecke (sonnige Wiese: MAD der Runde 1 zaehlte dort Textur als Rauschen,
+   20–30× zu hoch). Klasse mit weniger als 8000 Proben (`MIN_CLASS_SAMPLES`, ±15 % je Klasse)
+   uebernimmt den Nachbarn. Stufe i nutzt `sigma_i(Y) = sigma(Y) · k_i` (Fortpflanzungsfaktor fuer
+   weisses Rauschen); ein Modell je Stufe wurde gemessen und verworfen (Manuel a).
+4. Schwellen (nicht-negative Garrote `d − t²/d` fuer |d| > t, sonst 0): Luminanz
+   `t_i = noiseReduction · 3 · sigma_i`; `noiseReductionDetail` skaliert die Schwelle der Stufen 1–2
+   mit `(1 − 0,8·detail)`. Farbe `t_i = noiseReductionColor · 3 · sigma_i · m` auf allen Stufen.
+   Faktoren LG 3 / CG 3 / DG 0,8 vom Spike kalibriert (Startwerte waren 3/4/0,8). Monoton in jedem
    Regler; `noiseReduction = 0` → Luminanz unveraendert, Detail ohne Wirkung.
-5. Kantengefuehrter Chroma-Schutz nur falls der Spike Farbsaeume zeigt (Option, nicht Plan).
-6. Aufloesung: Vorschau und Ziehbild rechnen auf ihrer Groesse. Die Schaetzung von sigma laeuft auf
-   dem vollen Decode beim `Full`-Ereignis (vorher vorlaeufig auf dem Proxy) und wird auf die
-   Zielgroesse umgerechnet (`sigma / f` fuer Box-Faktor f, Annahme unabhaengiges Rauschen;
-   Abweichung misst der Test). Stufenzahl bleibt 5 auf jeder Groesse. Zusage nur „wahrnehmbar
-   gleich"; fuer 100 %-Beurteilung rendert die Lupe (N7) den Ausschnitt nativ.
-7. Interaktion: Ziehen an einem Entrauschen-Regler rechnet auf dem Ziehbild; veraltete Auftraege
-   werden verworfen (nur der neueste Wert zaehlt, wie der Mask-Effect-Cache). Loslassen rechnet
-   auf dem Proxy. `Editable → Full` wechselt sigma ohne Flackern (alter Cache bleibt bis der neue
-   fertig ist).
+5. **Kantengefuehrte Chroma-Schwelle** (Spike: Farbsaum ohne sie 6–9/255 gegen Ziel 2/255): je Stufe
+   und Pixel Fuehrungsdifferenz von `c_{i−1}` im Abstand ±2·Schrittweite waagerecht und senkrecht, je
+   Kanal normiert mit ihrer Rauschstd (`g_i · sigma`, `g_i` numerisch wie `k_i`), `E` = Maximum ueber
+   Y, Cb, Cr; `m = 1 − smoothstep(3, 6, E)`. Nur die Schwelle wird gefuehrt, die Zerlegung bleibt
+   linear (Rauschfortpflanzung weiter exakt).
+6. Aufloesung: Vorschau und Ziehbild rechnen auf ihrer Groesse. Die Schaetzung laeuft mit
+   Schrittweite 2 (jede zweite Probe je Achse): vor `Editable` auf dem Proxy (~17 ms auf testbox),
+   nach dem `Full`-Ereignis einmal auf dem vollen Decode (~100 ms, ersetzt das Proxy-Modell, das auf
+   texturreichen Bildern hoeher liegt); umgerechnet auf die Zielgroesse (`sigma / f` fuer Box-Faktor
+   f, Annahme unabhaengiges Rauschen; Abweichung misst der Test). Stufenzahl bleibt 5 auf jeder
+   Groesse. Zusage nur „wahrnehmbar gleich"; fuer 100 %-Beurteilung rendert die Lupe (N7) den
+   Ausschnitt nativ.
+7. Interaktion: Ziehen an einem Entrauschen-Regler rechnet auf dem **Entrauschen-Ziehbild** (lange
+   Kante `min(960, Ziehbild)`, das 1280er-Ziehbild kostet ~26 ms statt ~13 ms); Ziehen an jedem
+   anderen Regler bleibt beim N4-Ziehbild. Veraltete Werte werden nie gerechnet (nur der neueste Wert
+   zaehlt, wie der Mask-Effect-Cache). Loslassen rechnet auf dem Proxy. `Editable → Full` wechselt
+   sigma ohne Flackern (alter Cache bleibt bis der neue fertig ist).
 8. Kosten: 5 Stufen × 5+5 Taps (separiert) statt 25 → ~10 Loads/Stufe/Pixel; Speicher siehe unten.
 
 ### Speicher (Proxy 2560x1707, 4,37 MP)
@@ -199,6 +230,8 @@ verlorener RAW-Information); Name in der UI bleibt „Lichter retten" wie im Web
   (Haar/Stoff-Ersatz), dunklen Schatten und gesaettigten Farben. Pruefen: PSNR-Gewinn ≥ X dB,
   Kantenbreite (10–90 %) waechst ≤ Y %, Halo-Ueberschwinger ≤ Z, Streifen-Kontrast bleibt ≥ W %,
   Farbsaum an gleichhellen Farbkanten ≤ V. Rauschfreies Bild: Abweichung ≤ 1/255 bei allen Reglern.
+  Gesetzt (Plan Task 1): X 5,52 dB, Y 20 %, Z 2/255, W 70 %, V 2/255, Chroma-Rest ≤ 20 %;
+  korreliertes Rauschen ≥ X/3 = 1,84 dB (gelockert, Manuel a), Schatten/gesaettigt ≥ X − 1 dB.
 - Monotonie: jeder Regler aendert den Rauschrest monoton; Luminanz 0 → Detail ohne Wirkung.
 - Vorschau/Export: Vollbild entrauschen + box_downscale vs. Proxy entrauschen, fuer Faktoren 2, 3,
   und nichtganzzahlig (Z6III 6048→2560); Mittel ≤ 2/255 **und** p95 ≤ 6/255.
@@ -211,11 +244,22 @@ verlorener RAW-Information); Name in der UI bleibt „Lichter retten" wie im Web
   Diagnose (kein Gate): `denoise_pass_ms` auf Proxy und Ziehbild.
 - Windows-VM: neue Tests laufen auf WARP (Funktion), Rechte-SKIPs unveraendert.
 
-## Offene Punkte fuer den Builder
+## Offene Punkte fuer den Builder (vom Spike entschieden)
 
-- MAD-Schaetzung auf GPU (Reduktion) oder CPU (Readback einer verkleinerten Detailstufe).
-- Fragment- vs. Compute-Vorpass (Workgroup-Shared-Memory), nach Messung im Spike.
-- Startwerte 3/4/0,8 kalibrieren; `k_i` numerisch bestimmen.
+- Schaetzung auf der CPU (4 Threads), keine GPU-Reduktion.
+- Fragment-Vorpass; Compute war 2,2× langsamer.
+- Faktoren LG 3 / CG 3 / DG 0,8; `k_i` = 0,890796 / 0,200664 / 0,085508 / 0,041217 / 0,020425.
+
+## Offene Punkte fuer N8 (Export)
+
+- **Korreliertes Rauschen in voller Aufloesung**: Demosaik korreliert das Rauschen ueber wenige
+  Pixel; mit `sigma · k_i` sind die Schwellen der Stufen 2–3 dort zu klein (synthetisch 3×3-Box:
+  Gewinn ~2 dB statt der zuerst geforderten 2,76 dB). Auf dem Proxy ist das Rauschen nach der
+  Verkleinerung fast weiss. Im Export mit echten Bildern pruefen: (b) Stufenmodell mit
+  Stufen-Huelle (`s_i/k_i` ab Stufe 3 nicht weiter wachsen lassen bzw. auf ein Vielfaches von
+  Stufe 1 deckeln), (c) Stufenmodell nur fuer den Export in voller Aufloesung (dann
+  „Proxy und Export gleich stark“ und der Paritaetstest neu definieren). Das ungedeckelte
+  Stufenmodell (Spike Runde 3) ist auf echten Bildern verworfen.
 
 ## Reihenfolge (fuer den Plan)
 
