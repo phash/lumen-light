@@ -3,7 +3,7 @@
 //! WGSL-Port des Fragment-Shaders aus `frontend/src/editor/shaders.ts`.
 //! Eingang ist `lumen_core::adjustments::Adjustments` ueber `DevelopParams`;
 //! welche Stufen das WGSL noch nicht kann, sagt `pending_stages` (seit N5
-//! Task 3 nur noch das Entrauschen; die Tonkurve ist Stufe 7c ueber eine
+//! Task 3 nur noch das Entrauschen, bis Task 9 trotz Vorpass; die Tonkurve ist Stufe 7c ueber eine
 //! LUT-Textur, die Lichterrettung seit N5 Task 2 Stufe 7c2). Schalter stehen im Bitfeld
 //! `Uniforms::flags` (`flag::*`).
 //! `HistogramPass` zaehlt die Ausgabetextur per Compute-Shader,
@@ -27,9 +27,15 @@
 //! Seit N5 Task 5 schaetzt `denoise::estimate_noise` auf der CPU das
 //! Rauschmodell (`NoiseModel`, sigma je Helligkeitsklasse und Kanal) fuer das
 //! Starlet-Entrauschen; `DevelopParams::noise` traegt es in den Render.
+//! Seit N5 Task 6 rechnet der gecachte Vorpass `denoise-*` (`denoise_pass`,
+//! `shaders/denoise.wgsl`, elf Fragment-Paesse) die Quelle in `denoised`, das
+//! die Quelle an Develop-Bindung 1 und im Detail-Cache ersetzt (nicht bei
+//! Bypass). Ausstehend meldet `pending_stages` das Entrauschen bis N5 Task 9
+//! trotzdem weiter (Ruling 9).
 
 pub mod adapter;
 pub mod denoise;
+mod denoise_pass;
 mod detail;
 mod device;
 mod error;
@@ -48,8 +54,8 @@ mod variant;
 
 pub use adapter::{AdapterSummary, is_software_adapter};
 pub use denoise::{
-    DENOISE_LEVELS, MIN_CLASS_SAMPLES, NOISE_CLASSES, NoiseModel, class_of, estimate_noise,
-    starlet_guide_factors, starlet_noise_factors,
+    DENOISE_FORMAT, DENOISE_LEVELS, MIN_CLASS_SAMPLES, NOISE_CLASSES, NoiseModel, class_of,
+    estimate_noise, starlet_guide_factors, starlet_noise_factors,
 };
 pub use detail::DETAIL_CACHE_FORMAT;
 pub use device::{__quelltexel, Gpu, SourceTexture, TIMER_FEATURES};
@@ -62,8 +68,8 @@ pub use params::{
     Uniforms, denoise_active, detail_active, flag, output_size, pending_stages,
 };
 pub use pipeline::{
-    __build_detail_cache_pipeline, __build_mask_effect_pipeline, __warte_auf_abbildung, Developer,
-    PipelineGate, READBACK_TIMEOUT,
+    __build_denoise_pipelines, __build_detail_cache_pipeline, __build_mask_effect_pipeline,
+    __warte_auf_abbildung, Developer, PipelineGate, READBACK_TIMEOUT,
 };
 pub use readback::{ReadbackData, ReadbackPass};
 pub use timer::{CORE_WINDOW, CoreWindow, GpuTimer, p95_nearest_rank};

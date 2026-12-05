@@ -11,8 +11,8 @@ mod golden;
 
 use lumen_core::adjustments::Adjustments;
 use lumen_gpu::shader::{
-    WgslConst, codegen_table, detail_cache_wgsl, develop_wgsl, f32_literal, mask_effect_wgsl,
-    wgsl_prelude,
+    WgslConst, codegen_table, denoise_wgsl, detail_cache_wgsl, develop_wgsl, f32_literal,
+    mask_effect_wgsl, wgsl_prelude,
 };
 use lumen_gpu::{DevelopParams, Developer, SourceTexture, flag};
 use lumen_raw::Rgb16Image;
@@ -606,4 +606,65 @@ fn develop_liest_bindung_9() {
     );
     // Kein Sampling des f32-Caches (Manuel 3: keine FLOAT32_FILTERABLE).
     assert!(!code.contains("textureSampleLevel(detail_cache"));
+}
+
+#[test]
+fn denoise_modul_gueltig() {
+    let src = denoise_wgsl();
+    let module = validiere(&src);
+    let eintraege: Vec<_> = module
+        .entry_points
+        .iter()
+        .map(|e| (e.name.as_str(), e.stage))
+        .collect();
+    assert_eq!(
+        eintraege,
+        [
+            ("vs_denoise", naga::ShaderStage::Vertex),
+            ("fs_h1", naga::ShaderStage::Fragment),
+            ("fs_h", naga::ShaderStage::Fragment),
+            ("fs_v1", naga::ShaderStage::Fragment),
+            ("fs_v", naga::ShaderStage::Fragment),
+            ("fs_compose", naga::ShaderStage::Fragment),
+        ]
+    );
+    assert!(src.starts_with(&wgsl_prelude()));
+    // Bindungen 0..=3: Stufen-Uniform und drei Texturen, nur textureLoad.
+    for n in 0..=3 {
+        assert!(bindungs_zeile(&src, n).is_some(), "Bindung {n} fehlt");
+    }
+    for n in 4..=9 {
+        assert!(
+            bindungs_zeile(&src, n).is_none(),
+            "Bindung {n} im Entrauschen"
+        );
+    }
+    let code = ohne_kommentare(&src);
+    assert!(!code.contains("textureSample"), "Entrauschen sampelt");
+    assert!(
+        code.contains("array<vec4<f32>, NOISE_CLASSES>"),
+        "Stufentabelle"
+    );
+    // fs_v1 schreibt drei Farbziele (c_1, d_1', Y(c_1)), fs_v zwei.
+    let ziele = |name: &str| {
+        let ep = module
+            .entry_points
+            .iter()
+            .find(|e| e.name == name)
+            .unwrap_or_else(|| panic!("{name} fehlt"));
+        let ty = ep
+            .function
+            .result
+            .as_ref()
+            .map(|r| &module.types[r.ty].inner);
+        match ty {
+            Some(naga::TypeInner::Struct { members, .. }) => members.len(),
+            Some(_) => 1,
+            None => 0,
+        }
+    };
+    assert_eq!(ziele("fs_v1"), 3);
+    assert_eq!(ziele("fs_v"), 2);
+    assert_eq!(ziele("fs_h"), 1);
+    assert_eq!(ziele("fs_compose"), 1);
 }

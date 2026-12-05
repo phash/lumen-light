@@ -6,7 +6,8 @@
 //! `wgsl_prelude()` schreibt sie als `const NAME: f32 = <literal>;` davor.
 //! Seit N4 Task 10 teilen Develop und der Masken-Pass (`mask_effect_wgsl`)
 //! den Block `shaders/shared.wgsl` (Bindungen 2, 5, 6, 7 und `vs_main`).
-//! Der Detail-Cache-Pass (`detail_cache_wgsl`, N5 Task 3) hat einen eigenen
+//! Der Detail-Cache-Pass (`detail_cache_wgsl`, N5 Task 3) und der
+//! Entrauschen-Vorpass (`denoise_wgsl`, N5 Task 6) haben eigene
 //! Vertex-Shader.
 
 use lumen_core::adjustments::{
@@ -29,6 +30,9 @@ const SHARED_DECLS: &str = include_str!("shaders/shared.wgsl");
 const MASK_EFFECT_BODY: &str = include_str!("shaders/mask_effect.wgsl");
 /// Pass des Detail-Caches (`vs_detail`, `fs_detail`, N5 Task 3).
 const DETAIL_CACHE_BODY: &str = include_str!("shaders/detail_cache.wgsl");
+/// Starlet-Entrauschen (`vs_denoise`, `fs_h1`, `fs_h`, `fs_v1`, `fs_v`,
+/// `fs_compose`, N5 Task 6).
+const DENOISE_BODY: &str = include_str!("shaders/denoise.wgsl");
 
 /// Eine Konstante des Prelude: Name und Wert aus lumen-core.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -153,5 +157,14 @@ pub fn mask_effect_wgsl() -> String {
 pub fn detail_cache_wgsl() -> String {
     let mut s = wgsl_prelude();
     s.push_str(DETAIL_CACHE_BODY);
+    s
+}
+
+/// Vollstaendiges Modul des Entrauschen-Vorpasses (N5 Task 6): Prelude
+/// (`NOISE_CLASSES`, `DENOISE_LEVELS`), dann `denoise.wgsl` (ohne
+/// `shared.wgsl`: kein Geo, Ausgabepixel = Eingangstexel).
+pub fn denoise_wgsl() -> String {
+    let mut s = wgsl_prelude();
+    s.push_str(DENOISE_BODY);
     s
 }

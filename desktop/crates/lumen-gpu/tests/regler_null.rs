@@ -14,7 +14,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use golden::{GoldenSet, golden_root, gpu_fuer_test, load_sets, read_source, repo_root};
-use lumen_gpu::{Developer, SourceTexture};
+use lumen_gpu::{Developer, NOISE_CLASSES, NoiseModel, SourceTexture};
 use sha2::{Digest, Sha256};
 
 /// Sets der Referenz: N2-Grundlagen, Kurve (N3), HSL, Geometrie und Masken (N4).
@@ -38,7 +38,9 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// SHA-256 je Set der D7100-Ausgabe (`Rgba8Unorm`, Groesse `output_size`).
-fn render_hashes() -> BTreeMap<String, String> {
+/// `modell`: zusaetzlich ein Rauschmodell an den Parametern (N5 Task 6);
+/// mit Entrauschen-Reglern 0 darf es keinen Vorpass ausloesen.
+fn render_hashes(modell: Option<NoiseModel>) -> BTreeMap<String, String> {
     let gpu = gpu_fuer_test();
     let dev = Developer::new(gpu, wgpu::TextureFormat::Rgba8Unorm);
     dev.wait_variants();
@@ -46,18 +48,25 @@ fn render_hashes() -> BTreeMap<String, String> {
     let sets = load_sets(&root);
     let img = read_source(&root.join("Nikon_D7100"));
     let src = SourceTexture::upload(gpu, &img).expect("Upload");
-    SETS.iter()
+    let hashes = SETS
+        .iter()
         .map(|id| {
             let set: &GoldenSet = sets
                 .iter()
                 .find(|s| s.id == *id)
                 .unwrap_or_else(|| panic!("Set {id} fehlt in sets.json"));
-            let out = dev
-                .render_to_rgba8(gpu, &src, &set.params())
-                .expect("Rendern");
+            let p = set.params().with_noise(modell);
+            assert!(
+                p.adjustments.noise_reduction <= 0.001
+                    && p.adjustments.noise_reduction_color <= 0.001,
+                "{id}: Entrauschen-Regler nicht 0"
+            );
+            let out = dev.render_to_rgba8(gpu, &src, &p).expect("Rendern");
             ((*id).to_owned(), hex(&Sha256::digest(&out)))
         })
-        .collect()
+        .collect();
+    assert_eq!(dev.__denoise_passes(), 0, "Vorpass bei Reglern 0");
+    hashes
 }
 
 #[test]
@@ -67,7 +76,7 @@ fn hashes_schreiben() {
     let json = serde_json::json!({
         "adapter": gpu.adapter_summary().name,
         "driver_info": gpu.adapter_info.driver_info,
-        "hashes": render_hashes(),
+        "hashes": render_hashes(None),
     });
     let pfad = hash_datei();
     fs::create_dir_all(pfad.parent().expect("Elternordner")).expect("Ordner anlegen");
@@ -119,15 +128,28 @@ fn regler_null_bytegleich_n4() {
         );
         return;
     }
-    let jetzt = render_hashes();
-    let abweichend: Vec<&str> = SETS
-        .iter()
-        .copied()
-        .filter(|id| jetzt.get(*id) != referenz.hashes.get(*id))
-        .collect();
-    assert!(
-        abweichend.is_empty(),
-        "nicht byte-gleich zu N4: {abweichend:?}"
+    // Ohne und mit Rauschmodell (N5 Task 6: nr = nrc = 0 -> kein Vorpass).
+    let modell = NoiseModel {
+        sigma: [[0.01; NOISE_CLASSES]; 3],
+        ref_long_edge: 6000,
+    };
+    for (name, m) in [
+        ("ohne Rauschmodell", None),
+        ("mit Rauschmodell", Some(modell)),
+    ] {
+        let jetzt = render_hashes(m);
+        let abweichend: Vec<&str> = SETS
+            .iter()
+            .copied()
+            .filter(|id| jetzt.get(*id) != referenz.hashes.get(*id))
+            .collect();
+        assert!(
+            abweichend.is_empty(),
+            "{name}: nicht byte-gleich zu N4: {abweichend:?}"
+        );
+    }
+    eprintln!(
+        "regler_null: {} Sets byte-gleich zu N4 (ohne und mit Rauschmodell)",
+        SETS.len()
     );
-    eprintln!("regler_null: {} Sets byte-gleich zu N4", SETS.len());
 }

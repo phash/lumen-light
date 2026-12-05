@@ -18,18 +18,19 @@
 //! den Test-Konstruktoren erst beim ersten Masken-Render). `detail-cache`
 //! (N5 Task 3) baut ebenso nur die Pipeline des Detail-Cache-Passes
 //! (`fs_detail`); der Develop-Render mit neutralen Reglern loest keinen
-//! Detail-Pass aus.
+//! Detail-Pass aus. `denoise` (N5 Task 6) baut nur die fuenf Pipelines des
+//! Entrauschen-Vorpasses (`fs_h1`, `fs_h`, `fs_v1`, `fs_v`, `fs_compose`).
 
 use lumen_core::adjustments::Adjustments;
 use lumen_gpu::shader::develop_wgsl;
 use lumen_gpu::{
-    __build_detail_cache_pipeline, __build_mask_effect_pipeline, DevelopParams, Developer, Gpu,
-    SourceTexture, Variant,
+    __build_denoise_pipelines, __build_detail_cache_pipeline, __build_mask_effect_pipeline,
+    DevelopParams, Developer, Gpu, SourceTexture, Variant,
 };
 use lumen_raw::Rgb16Image;
 
 /// Varianten, die dieser Stand bauen kann.
-const VARIANTEN: [&str; 10] = [
+const VARIANTEN: [&str; 11] = [
     "uber",
     "plain",
     "lens",
@@ -40,6 +41,7 @@ const VARIANTEN: [&str; 10] = [
     "codegen-plain",
     "mask-effect",
     "detail-cache",
+    "denoise",
 ];
 
 /// `develop_wgsl()` mit allen Varianten-Schaltern als Konstante `false`.
@@ -117,6 +119,11 @@ fn develop_pipeline_einer_variante() {
     if variante == "mask-effect" {
         // Nur der Masken-Pass: anv uebersetzt beim Anlegen der Pipeline.
         let _ = __build_mask_effect_pipeline(&gpu);
+        return;
+    }
+    if variante == "denoise" {
+        // Nur der Entrauschen-Vorpass (N5 Task 6).
+        __build_denoise_pipelines(&gpu);
         return;
     }
     if variante == "detail-cache" {

@@ -7,9 +7,19 @@
 //! (`starlet_noise_factors`, Ruling 5); die Chroma-Fuehrung normiert mit
 //! `g_i` (`starlet_guide_factors`, Ruling 16). Kein Modell je Wavelet-Stufe
 //! (Manuel a, 2026-12-05).
+//!
+//! Seit N5 Task 6 auch der Vorpass-Schluessel `DenoiseKey`, das
+//! Stufen-Uniform `DenoiseLevel` und `level_uniforms` (rein, CPU); die
+//! GPU-Paesse selbst baut `denoise_pass`.
 
+use bytemuck::{Pod, Zeroable};
+use lumen_core::adjustments::Adjustments;
 use lumen_raw::Rgb16Image;
 use std::sync::OnceLock;
+
+use crate::device::SourceTexture;
+use crate::lru::CacheKey;
+use crate::params::{DevelopParams, STAGE_THRESHOLD, denoise_active};
 
 /// Starlet-Stufen (Schrittweiten 1, 2, 4, 8, 16).
 pub const DENOISE_LEVELS: usize = 5;
@@ -438,6 +448,134 @@ fn fill_classes(
             .min_by_key(|&j| (j.abs_diff(k), j))
     });
     raw.map(|ch| quelle.map(|q| q.map_or(0.0, |j| ch[j])))
+}
+
+// ---------------------------------------------------------------------------
+// Vorpass-Schluessel und Stufen-Uniforms (N5 Task 6, Rulings 4, 5, 16). Rein,
+// ohne GPU-Aufruf; die Paesse selbst stehen in `denoise_pass`.
+
+/// Format des Entrauschen-Ergebnisses `denoised` (sRGB-kodiert wie die
+/// Quelle, Quellgroesse; ersetzt die Quelle an Develop-Bindung 1).
+pub const DENOISE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+/// Alles, wovon `denoised` abhaengt: Quelle (ID, Groesse), die wirksamen
+/// Regler und die Stufentabelle in Zielgroesse (f32-Bits). Belichtung,
+/// Detail-Regler, Masken und Geometrie gehoeren nicht dazu.
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) struct DenoiseKey {
+    source: u64,
+    size: [u32; 2],
+    nr: u32,
+    nrc: u32,
+    detail: u32,
+    /// Bits von `NoiseModel::scaled(lange Kante von size)`.
+    sigma: [[u32; NOISE_CLASSES]; 3],
+}
+
+/// Wirksame Regler `(nr, nrc, detail)`: unter der Stufenschwelle (`> 0.001`
+/// wie im GLSL) 0; `detail` wirkt nur mit aktiver Luminanz.
+fn wirksame_regler(a: &Adjustments) -> (f64, f64, f64) {
+    let an = |v: f64| if v > STAGE_THRESHOLD { v } else { 0.0 };
+    let nr = an(a.noise_reduction);
+    let nrc = an(a.noise_reduction_color);
+    let detail = if nr > 0.0 {
+        a.noise_reduction_detail
+    } else {
+        0.0
+    };
+    (nr, nrc, detail)
+}
+
+impl DenoiseKey {
+    /// `None` bei Bypass, ohne aktives Entrauschen (`denoise_active`) oder
+    /// ohne Rauschmodell; dann laeuft kein Vorpass und Develop liest die
+    /// Quelle.
+    pub(crate) fn new(p: &DevelopParams, src: &SourceTexture) -> Option<DenoiseKey> {
+        Self::for_source(p, src.id, [src.width, src.height])
+    }
+
+    /// Wie `new`, mit Quell-ID und -Groesse statt der Textur.
+    pub(crate) fn for_source(p: &DevelopParams, id: u64, size: [u32; 2]) -> Option<DenoiseKey> {
+        if p.bypass || !denoise_active(&p.adjustments) {
+            return None;
+        }
+        let model = p.noise.as_ref()?;
+        let (nr, nrc, detail) = wirksame_regler(&p.adjustments);
+        let lange = size[0].max(size[1]);
+        Some(DenoiseKey {
+            source: id,
+            size,
+            nr: (nr as f32).to_bits(),
+            nrc: (nrc as f32).to_bits(),
+            detail: (detail as f32).to_bits(),
+            sigma: model.scaled(lange).map(|ch| ch.map(f32::to_bits)),
+        })
+    }
+}
+
+impl CacheKey for DenoiseKey {
+    fn size(&self) -> [u32; 2] {
+        self.size
+    }
+}
+
+/// Uniform einer Starlet-Stufe (160 B, `struct DenoiseLevel` in
+/// `denoise.wgsl`; Offsets `sigma` 0, `gains` 128, `step` 144, `level` 148).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub(crate) struct DenoiseLevel {
+    /// `(s_Y, s_Cb, s_Cr, 0)` je Klasse = `level_table` dieser Stufe (Ruling 5).
+    pub sigma: [[f32; 4]; NOISE_CLASSES],
+    /// Ruling 16: x Luma-Faktor, y Chroma-Faktor, z `k_i / g_i`, w E0.
+    pub gains: [f32; 4],
+    /// Schrittweite `2^(i-1)`.
+    pub step: u32,
+    /// Stufe i (1..5).
+    pub level: u32,
+    pub _pad: [u32; 2],
+}
+
+/// Stufen-Uniforms fuer ein Bild mit langer Kante `long_edge` (Ruling 16):
+/// `gains.x = nr · DENOISE_LUMA_GAIN · (i <= 2 ? 1 - DENOISE_DETAIL_GAIN ·
+/// detail : 1)`, `gains.y = nrc · DENOISE_CHROMA_GAIN`, `gains.z = k_i / g_i`,
+/// `gains.w = DENOISE_GUIDE_E0`; Regler unter der Schwelle zaehlen als 0.
+pub(crate) fn level_uniforms(
+    model: &NoiseModel,
+    long_edge: u32,
+    a: &Adjustments,
+) -> [DenoiseLevel; DENOISE_LEVELS] {
+    let table = model.level_table(long_edge);
+    let k = starlet_noise_factors();
+    let g = starlet_guide_factors();
+    let (nr, nrc, detail) = wirksame_regler(a);
+    std::array::from_fn(|i| {
+        let stufe = i + 1;
+        let detail_faktor = if stufe <= 2 {
+            1.0 - DENOISE_DETAIL_GAIN * detail
+        } else {
+            1.0
+        };
+        DenoiseLevel {
+            sigma: table[i],
+            gains: [
+                (nr * DENOISE_LUMA_GAIN * detail_faktor) as f32,
+                (nrc * DENOISE_CHROMA_GAIN) as f32,
+                (k[i] / g[i]) as f32,
+                DENOISE_GUIDE_E0 as f32,
+            ],
+            step: 1 << i,
+            level: stufe as u32,
+            _pad: [0; 2],
+        }
+    })
+}
+
+/// Nicht-negative Garrote (Ruling 16): `d - t²/d` fuer |d| > t, sonst 0
+/// (|d| <= t faengt d = 0 ab, kein Teilen durch 0). CPU-Referenz des
+/// Shaders (`thresh` in `denoise.wgsl`); nur Tests.
+#[cfg(test)]
+pub(crate) fn garrote(d: f32, t: f32) -> f32 {
+    if d.abs() <= t { 0.0 } else { d - t * t / d }
 }
 
 #[cfg(test)]
@@ -919,5 +1057,236 @@ mod tests {
     #[ignore = "Zeitmessung, von Hand auf testbox"]
     fn zeit_proxy() {
         zeit(true);
+    }
+
+    // ---- Task 6: Schluessel, Stufen-Uniforms, Garrote ----
+
+    const QUELLE: u64 = 7;
+    const GROESSE: [u32; 2] = [512, 341];
+
+    fn entrauschen(f: impl FnOnce(&mut Adjustments)) -> DevelopParams {
+        let mut a = Adjustments::new_image();
+        a.noise_reduction = 0.5;
+        f(&mut a);
+        DevelopParams::from_adjustments(&a).with_noise(Some(modell()))
+    }
+
+    #[test]
+    fn stufen_uniforms() {
+        let mut a = Adjustments::new_image();
+        a.noise_reduction = 0.6;
+        a.noise_reduction_color = 0.8;
+        a.noise_reduction_detail = 0.5;
+        let m = modell();
+        let kante = 2560;
+        let u = level_uniforms(&m, kante, &a);
+        let tabelle = m.level_table(kante);
+        let k = starlet_noise_factors();
+        let g = starlet_guide_factors();
+        let nah = |x: f32, soll: f64| (f64::from(x) - soll).abs() <= 1e-6;
+        for (i, l) in u.iter().enumerate() {
+            let luma = if i < 2 {
+                0.6 * 3.0 * (1.0 - 0.8 * 0.5)
+            } else {
+                1.8
+            };
+            assert!(nah(l.gains[0], luma), "Stufe {} Luma {}", i + 1, l.gains[0]);
+            assert!(
+                nah(l.gains[1], 2.4),
+                "Stufe {} Chroma {}",
+                i + 1,
+                l.gains[1]
+            );
+            assert!(nah(l.gains[2], k[i] / g[i]), "Stufe {} k/g", i + 1);
+            assert!(nah(l.gains[3], 3.0), "Stufe {} E0", i + 1);
+            assert_eq!(l.step, [1, 2, 4, 8, 16][i]);
+            assert_eq!(l.level, i as u32 + 1);
+            assert_eq!(l.sigma, tabelle[i]);
+            assert_eq!(l._pad, [0, 0]);
+        }
+        assert!(nah(u[0].gains[0], 1.08));
+        // Regler unter der Schwelle zaehlen als 0 (wie das GLSL, > 0.001).
+        a.noise_reduction = 0.001;
+        a.noise_reduction_color = 0.0005;
+        let aus = level_uniforms(&m, kante, &a);
+        assert!(aus.iter().all(|l| l.gains[0] == 0.0 && l.gains[1] == 0.0));
+    }
+
+    #[test]
+    fn garrote_wie_formel() {
+        assert_eq!(garrote(0.0, 0.0), 0.0);
+        assert_eq!(garrote(0.0, 0.1), 0.0);
+        assert_eq!(garrote(0.05, 0.1), 0.0);
+        assert_eq!(garrote(-0.1, 0.1), 0.0, "|d| = t");
+        assert_eq!(garrote(0.3, 0.0), 0.3, "t = 0 laesst d");
+        assert_eq!(garrote(-0.3, 0.0), -0.3);
+        let d = 0.3f32;
+        let t = 0.1f32;
+        assert!((garrote(d, t) - (d - t * t / d)).abs() <= 1e-7);
+        assert!((garrote(-d, t) + (d - t * t / d)).abs() <= 1e-7, "ungerade");
+        for i in -100..=100 {
+            let d = i as f32 * 0.003;
+            for t in [0.0f32, 0.01, 0.1] {
+                let v = garrote(d, t);
+                assert!(v.is_finite());
+                assert!(v.abs() <= d.abs(), "schrumpft nur");
+                assert!(
+                    v == 0.0 || v.signum() == d.signum(),
+                    "nicht negativ skaliert"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn schluessel_none() {
+        let p = entrauschen(|_| {});
+        assert!(DenoiseKey::for_source(&p, QUELLE, GROESSE).is_some());
+        assert_eq!(
+            DenoiseKey::for_source(&p.clone().with_bypass(true), QUELLE, GROESSE),
+            None,
+            "Bypass"
+        );
+        assert_eq!(
+            DenoiseKey::for_source(
+                &entrauschen(|a| {
+                    a.noise_reduction = 0.0;
+                    a.noise_reduction_color = 0.0;
+                    a.noise_reduction_detail = 1.0;
+                }),
+                QUELLE,
+                GROESSE
+            ),
+            None,
+            "nr = nrc = 0"
+        );
+        assert_eq!(
+            DenoiseKey::for_source(&p.clone().with_noise(None), QUELLE, GROESSE),
+            None,
+            "ohne Modell"
+        );
+        assert!(
+            DenoiseKey::for_source(
+                &entrauschen(|a| {
+                    a.noise_reduction = 0.0;
+                    a.noise_reduction_color = 0.0011;
+                }),
+                QUELLE,
+                GROESSE
+            )
+            .is_some(),
+            "nur Farbe"
+        );
+    }
+
+    #[test]
+    fn schluessel_ignoriert_andere_regler() {
+        use crate::params::Geometry;
+        use lumen_core::lens::LensCorrection;
+        use lumen_core::transform::CropRect;
+        let basis = DenoiseKey::for_source(&entrauschen(|_| {}), QUELLE, GROESSE);
+        assert!(basis.is_some());
+        let mut p = entrauschen(|a| {
+            a.exposure = 1.3;
+            a.contrast = 0.4;
+            a.sharpness = 0.9;
+            a.local_contrast = -0.5;
+            a.highlight_recovery = 0.7;
+        });
+        p = crate::frame_sets::frame_edit(p);
+        assert!(!p.masks.is_empty(), "frame_edit hat Masken");
+        p = p.with_geometry(Geometry {
+            crop: CropRect {
+                x0: 0.1,
+                y0: 0.2,
+                x1: 0.8,
+                y1: 0.9,
+            },
+            straighten_angle: 0.2,
+            lens: LensCorrection {
+                distortion: 0.3,
+                vignette: -0.2,
+                tca_r: 0.4,
+                tca_b: -0.4,
+            },
+        });
+        assert_eq!(DenoiseKey::for_source(&p, QUELLE, GROESSE), basis);
+    }
+
+    #[test]
+    fn schluessel_aendert_sich() {
+        let schluessel = |p: &DevelopParams, id: u64, size: [u32; 2]| {
+            DenoiseKey::for_source(p, id, size).expect("Schluessel")
+        };
+        let basis = schluessel(&entrauschen(|_| {}), QUELLE, GROESSE);
+        let mut anderes_modell = modell();
+        anderes_modell.sigma[1][3] *= 1.5;
+        let varianten = [
+            schluessel(&entrauschen(|a| a.noise_reduction = 0.6), QUELLE, GROESSE),
+            schluessel(
+                &entrauschen(|a| a.noise_reduction_color = 0.3),
+                QUELLE,
+                GROESSE,
+            ),
+            schluessel(
+                &entrauschen(|a| a.noise_reduction_detail = 0.9),
+                QUELLE,
+                GROESSE,
+            ),
+            schluessel(
+                &entrauschen(|_| {}).with_noise(Some(anderes_modell)),
+                QUELLE,
+                GROESSE,
+            ),
+            schluessel(&entrauschen(|_| {}), QUELLE + 1, GROESSE),
+            schluessel(&entrauschen(|_| {}), QUELLE, [256, 170]),
+        ];
+        for (i, v) in varianten.iter().enumerate() {
+            assert_ne!(*v, basis, "Variante {i}");
+        }
+        assert_eq!(basis.size(), GROESSE);
+    }
+
+    #[test]
+    fn denoise_uniform_layout_wie_wgsl() {
+        let src = crate::shader::denoise_wgsl();
+        let module = naga::front::wgsl::parse_str(&src)
+            .unwrap_or_else(|e| panic!("WGSL nicht lesbar:\n{}", e.emit_to_string(&src)));
+        let globals: Vec<_> = module
+            .global_variables
+            .iter()
+            .filter(|(_, g)| g.space == naga::AddressSpace::Uniform)
+            .collect();
+        assert_eq!(globals.len(), 1, "genau ein Stufen-Uniform erwartet");
+        let ty = &module.types[globals[0].1.ty];
+        let naga::TypeInner::Struct { members, span } = &ty.inner else {
+            panic!("Uniform ist kein Struct: {:?}", ty.inner);
+        };
+        let wgsl: Vec<(String, usize)> = members
+            .iter()
+            .map(|m| (m.name.clone().unwrap_or_default(), m.offset as usize))
+            .collect();
+        let rust = vec![
+            (
+                "sigma".to_owned(),
+                std::mem::offset_of!(DenoiseLevel, sigma),
+            ),
+            (
+                "gains".to_owned(),
+                std::mem::offset_of!(DenoiseLevel, gains),
+            ),
+            ("step".to_owned(), std::mem::offset_of!(DenoiseLevel, step)),
+            (
+                "level".to_owned(),
+                std::mem::offset_of!(DenoiseLevel, level),
+            ),
+            ("_pad".to_owned(), std::mem::offset_of!(DenoiseLevel, _pad)),
+        ];
+        assert_eq!(wgsl, rust);
+        assert_eq!(*span as usize, std::mem::size_of::<DenoiseLevel>());
+        assert_eq!(std::mem::size_of::<DenoiseLevel>(), 160);
+        assert_eq!(std::mem::offset_of!(DenoiseLevel, gains), 128);
+        assert_eq!(std::mem::offset_of!(DenoiseLevel, step), 144);
+        assert_eq!(std::mem::offset_of!(DenoiseLevel, level), 148);
     }
 }

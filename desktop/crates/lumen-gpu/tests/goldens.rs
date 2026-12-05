@@ -456,6 +456,9 @@ fn umsetzbare_sets_treffen_goldens() {
             });
             let (gw, gh, golden) = read_png(&png_path);
             let params = set.params();
+            // Goldens laufen ohne Rauschmodell (N5 Task 6): kein Vorpass,
+            // `noise-max` steht in `ERSETZT_N5`.
+            assert_eq!(params.noise, None, "{fixture}/{}: Rauschmodell", set.id);
             assert_eq!(
                 [gw, gh],
                 output_size(img.width, img.height, &params),

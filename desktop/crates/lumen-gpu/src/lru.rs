@@ -1,7 +1,7 @@
 //! LRU-Cache mit zwei Plaetzen fuer gecachte Vorpaesse (N5 Task 3).
 //!
 //! Aus `MaskEffectCache` (N4 Task 10) verallgemeinert: Masken-Wirkung,
-//! Detail-Cache und ab Task 6 das Entrauschen halten je hoechstens
+//! Detail-Cache und seit Task 6 das Entrauschen halten je hoechstens
 //! `LRU_ENTRIES` Eintraege (voller Proxy und ein Ziehbild) und verdraengen
 //! den am laengsten ungenutzten. Der Schluessel kennt seine Zielgroesse
 //! (`CacheKey::size`), damit eine verdraengte Textur gleicher Groesse
@@ -88,6 +88,11 @@ impl<K: CacheKey, V> Lru<K, V> {
         self.slots[i].take().map(|s| (s.key, s.value))
     }
 
+    /// Schluessel von Platz `i` (ohne ihn als benutzt zu markieren).
+    pub(crate) fn key(&self, i: usize) -> Option<&K> {
+        self.slots[i].as_ref().map(|s| &s.key)
+    }
+
     pub(crate) fn value(&self, i: usize) -> Option<&V> {
         self.slots[i].as_ref().map(|s| &s.value)
     }
@@ -155,5 +160,26 @@ mod tests {
         assert_eq!(cache.newest_of_size([100, 50]), None, "A verdraengt");
         cache.clear();
         assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn lru_clear_leert_alle_plaetze() {
+        let mut cache: Lru<u32, u32> = Lru::default();
+        for (key, wert) in [(100u32, 1u32), (200, 2)] {
+            let Lookup::Miss(i) = cache.lookup(&key) else {
+                panic!("leer erwartet");
+            };
+            cache.store(i, key, wert);
+        }
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.key(0), Some(&100));
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.key(0), None);
+        assert_eq!(cache.newest_of_size([100, 50]), None);
+        assert!(
+            matches!(cache.lookup(&100), Lookup::Miss(_)),
+            "nach clear kein Treffer"
+        );
     }
 }

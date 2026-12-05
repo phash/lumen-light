@@ -9,8 +9,10 @@
 //! interpoliert selbst (4 `textureLoad`) und rechnet im Randband direkt aus
 //! der Quelle. Gerendert wird nur bei einem Cache-Fehlschlag: der Schluessel
 //! `DetailKey` enthaelt nur die Eingangstextur (Quell-ID) und ihre Groesse,
-//! keinen Regler.
+//! keinen Regler. Seit Task 6 ist die Eingangstextur bei aktivem
+//! Entrauschen `denoised` (Schluessel `DetailInput::Denoised`).
 
+use crate::denoise::DenoiseKey;
 use crate::device::SourceTexture;
 use crate::lru::CacheKey;
 use crate::params::{DevelopParams, detail_active};
@@ -19,12 +21,14 @@ use crate::params::{DevelopParams, detail_active};
 /// keine Abhaengigkeit von `FLOAT32_FILTERABLE`).
 pub const DETAIL_CACHE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
 
-/// Textur, aus der der Detail-Cache gerechnet wird. Ab Task 6 kommt das
-/// Entrauschen-Ergebnis dazu (`Denoised`).
+/// Textur, aus der der Detail-Cache gerechnet wird: die Quelle oder (seit
+/// Task 6) das Entrauschen-Ergebnis `denoised` mit diesem Schluessel.
 #[derive(Clone, PartialEq, Debug)]
 pub(crate) enum DetailInput {
     /// Die Quelltextur mit dieser `SourceTexture::id`.
     Source(u64),
+    /// `denoised` zu diesem Schluessel (Nachbarn aus `denoised`, Spec).
+    Denoised(DenoiseKey),
 }
 
 /// Alles, wovon der Detail-Cache abhaengt.
@@ -45,19 +49,31 @@ pub(crate) fn detail_noetig(p: &DevelopParams) -> bool {
 impl DetailKey {
     /// `None` bei Bypass oder ohne aktive Detail-Stufe (`detail_active`);
     /// dann laeuft kein Pass und Develop liest den Platzhalter nicht.
-    pub(crate) fn new(p: &DevelopParams, src: &SourceTexture) -> Option<DetailKey> {
-        Self::for_source(p, src.id, [src.width, src.height])
+    /// `denoised`: Schluessel des Entrauschen-Vorpasses dieses Renders
+    /// (`DenoiseKey::new`); dann rechnet der Cache aus `denoised`.
+    pub(crate) fn new(
+        p: &DevelopParams,
+        src: &SourceTexture,
+        denoised: Option<&DenoiseKey>,
+    ) -> Option<DetailKey> {
+        Self::for_source(p, src.id, [src.width, src.height], denoised)
     }
 
     /// Wie `new`, mit Quell-ID und -Groesse statt der Textur.
-    pub(crate) fn for_source(p: &DevelopParams, id: u64, size: [u32; 2]) -> Option<DetailKey> {
+    pub(crate) fn for_source(
+        p: &DevelopParams,
+        id: u64,
+        size: [u32; 2],
+        denoised: Option<&DenoiseKey>,
+    ) -> Option<DetailKey> {
         if !detail_noetig(p) {
             return None;
         }
-        Some(DetailKey {
-            input: DetailInput::Source(id),
-            size,
-        })
+        let input = match denoised {
+            Some(key) => DetailInput::Denoised(key.clone()),
+            None => DetailInput::Source(id),
+        };
+        Some(DetailKey { input, size })
     }
 }
 
@@ -92,29 +108,31 @@ mod tests {
     #[test]
     fn schluessel_none_ohne_detail() {
         let n3 = DevelopParams::from_adjustments(&Adjustments::new_image());
-        assert_eq!(DetailKey::for_source(&n3, ID, SIZE), None, "N3-Set");
+        assert_eq!(DetailKey::for_source(&n3, ID, SIZE, None), None, "N3-Set");
         assert_eq!(
-            DetailKey::for_source(&schaerfe(0.001), ID, SIZE),
+            DetailKey::for_source(&schaerfe(0.001), ID, SIZE, None),
             None,
             "Schwelle"
         );
         assert_eq!(
-            DetailKey::for_source(&mit(|a| a.local_contrast = -0.001), ID, SIZE),
+            DetailKey::for_source(&mit(|a| a.local_contrast = -0.001), ID, SIZE, None),
             None,
             "Schwelle lokaler Kontrast"
         );
         assert_eq!(
-            DetailKey::for_source(&schaerfe(0.8).with_bypass(true), ID, SIZE),
+            DetailKey::for_source(&schaerfe(0.8).with_bypass(true), ID, SIZE, None),
             None,
             "Bypass"
         );
-        assert!(DetailKey::for_source(&schaerfe(0.0011), ID, SIZE).is_some());
-        assert!(DetailKey::for_source(&mit(|a| a.local_contrast = -0.0011), ID, SIZE).is_some());
+        assert!(DetailKey::for_source(&schaerfe(0.0011), ID, SIZE, None).is_some());
+        assert!(
+            DetailKey::for_source(&mit(|a| a.local_contrast = -0.0011), ID, SIZE, None).is_some()
+        );
     }
 
     #[test]
     fn schluessel_ignoriert_andere_regler() {
-        let basis = DetailKey::for_source(&schaerfe(0.3), ID, SIZE).expect("Schluessel");
+        let basis = DetailKey::for_source(&schaerfe(0.3), ID, SIZE, None).expect("Schluessel");
         let mut hsl = HslAdjustments::default();
         hsl.hue.set(HslChannel::Red, 0.4);
         let mut p = mit(|a| {
@@ -142,17 +160,48 @@ mod tests {
             },
         });
         assert!(!p.masks.is_empty(), "frame_edit hat Masken");
-        assert_eq!(DetailKey::for_source(&p, ID, SIZE), Some(basis));
+        assert_eq!(DetailKey::for_source(&p, ID, SIZE, None), Some(basis));
     }
 
     #[test]
     fn schluessel_aendert_sich() {
-        let basis = DetailKey::for_source(&schaerfe(0.5), ID, SIZE).expect("Schluessel");
-        let andere_quelle = DetailKey::for_source(&schaerfe(0.5), ID + 1, SIZE);
-        let andere_groesse = DetailKey::for_source(&schaerfe(0.5), ID, [256, 170]);
+        let basis = DetailKey::for_source(&schaerfe(0.5), ID, SIZE, None).expect("Schluessel");
+        let andere_quelle = DetailKey::for_source(&schaerfe(0.5), ID + 1, SIZE, None);
+        let andere_groesse = DetailKey::for_source(&schaerfe(0.5), ID, [256, 170], None);
         assert_ne!(andere_quelle, Some(basis.clone()), "andere Quell-ID");
         assert_ne!(andere_groesse, Some(basis.clone()), "andere Groesse");
         assert_ne!(andere_quelle, andere_groesse);
         assert_eq!(basis.size(), SIZE);
+    }
+
+    #[test]
+    fn schluessel_mit_entrauschen() {
+        use crate::denoise::{NOISE_CLASSES, NoiseModel};
+        let modell = NoiseModel {
+            sigma: [[0.01; NOISE_CLASSES]; 3],
+            ref_long_edge: 512,
+        };
+        let p = mit(|a| {
+            a.sharpness = 0.5;
+            a.noise_reduction = 0.5;
+        })
+        .with_noise(Some(modell));
+        let dn = DenoiseKey::for_source(&p, ID, SIZE).expect("Entrauschen aktiv");
+        let aus_quelle = DetailKey::for_source(&p, ID, SIZE, None).expect("Schluessel");
+        let aus_denoised = DetailKey::for_source(&p, ID, SIZE, Some(&dn)).expect("Schluessel");
+        assert_ne!(aus_quelle, aus_denoised, "Eingang denoised statt Quelle");
+        let mut q = p.clone();
+        q.adjustments.noise_reduction = 0.7;
+        let dn2 = DenoiseKey::for_source(&q, ID, SIZE).expect("Entrauschen aktiv");
+        assert_ne!(
+            DetailKey::for_source(&q, ID, SIZE, Some(&dn2)),
+            Some(aus_denoised),
+            "neues denoised = neuer Detail-Cache"
+        );
+        assert_eq!(
+            DetailKey::for_source(&p.clone().with_bypass(true), ID, SIZE, Some(&dn)),
+            None,
+            "Bypass"
+        );
     }
 }
