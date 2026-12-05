@@ -18,11 +18,12 @@ Diese Spec soll reichen, um N6 ohne Rückfrage bei Manuel zu planen und zu bauen
 Wo die Web-Bibliothek das Verhalten festlegt, ist sie das Orakel (Zeilenangaben
 beziehen sich auf `e7e3e5f`). Pfade ohne Präfix unter `frontend/src/` sind
 Web-Quellen, `desktop/…` die Rust-Seite. Bewusste Abweichungen vom Web stehen
-ausdrücklich da und sind unter „Entscheidungen des Spec-Autors“ (kurz **A1…A73**,
-A41–A73 aus der Builder- und Vollständigkeitsprüfung vom 2026-12-05, A36 entfallen)
-aufgeführt. Sechs Fragen, deren Antwort den Bau ändert, stehen unter
-„Offen für Manuel“ (**O1…O6**); bis zur Antwort gilt jeweils die Empfehlung, und
-der Plan schneidet die betroffenen Aufgaben so, dass sie zuletzt kommen.
+ausdrücklich da und sind unter „Entscheidungen des Spec-Autors“ (kurz **A1…A74**,
+A41–A73 aus der Builder- und Vollständigkeitsprüfung vom 2026-12-05, A74 nach Manuels Antwort auf O1, A36 entfallen)
+aufgeführt. Die sechs Fragen, deren Antwort den Bau ändert (**O1…O6**), hat
+Manuel am 2026-12-05 entschieden; die Antworten und ihre Folgen stehen unter
+„Entscheidungen Manuel“ (Punkte 10–15) und sind in die betroffenen Abschnitte
+eingearbeitet. N6 wird als **ein Block** gebaut und am Ende einmal abgenommen (O6 = a).
 
 ## Intent und Warum
 
@@ -79,8 +80,11 @@ echte Hintergrundlast.
    Laufwerke sind „offline“, nicht „fehlt“.
 5. **Begleitdatei `.lumen`**: vorhandene Dateien beim Import übernehmen, beim
    Bearbeiten weiter schreiben, Konfliktregeln zwischen Katalog und Datei fest.
-6. **XMP für Bewertung und Label** lesen (`xmp:Rating`, `xmp:Label`, −1 = abgelehnt);
-   Schreiben nach O1 (Empfehlung: Einstellung, Standard aus). Edits nie in XMP.
+6. **XMP für Bewertung und Label** lesen (`xmp:Rating`, `xmp:Label`, −1 = abgelehnt),
+   immer; Schreiben nach `<base>.xmp` als Einstellung „Bewertungen in XMP
+   schreiben“, **Standard an** (O1 = b). Das lockert die N3-Regel „nie
+   `DSC_0001.xmp` schreiben“ für genau `xmp:Rating` und `xmp:Label`; aller andere
+   XMP-Inhalt bleibt unberührt, auf Karten nie (A47). Edits nie in XMP.
 7. **Vorschaubild-Cache**: 400 px aus der eingebetteten Vorschau beim Import;
    nach einer Bearbeitung aus der GPU-Pipeline neu gerendert; Schlüssel aus
    Quellsignatur + Edit-Hash; 1600 px als Datei, nur bei Bedarf.
@@ -114,12 +118,14 @@ echte Hintergrundlast.
 - Stichwörter, Alben, Sammlungen, Stapel (RAW+JPEG-Paare), virtuelle Kopien,
   EXIF-Suche, Karten/GPS, Gesichter (Desktop-Spec Nicht-Ziele v1).
 - Import eines Lightroom-Katalogs; Edits aus XMP (`crs:`) übernehmen.
-- Dateien verschieben, umbenennen oder löschen aus Lumen heraus (siehe O2 für
-  „In den Papierkorb“), Ordner anlegen außer beim Kamera-Import.
+- Dateien verschieben, umbenennen oder löschen aus Lumen heraus, Ordner anlegen
+  außer beim Kamera-Import. „Entfernen“ nimmt nur aus dem Katalog (O2 = a);
+  „In den Papierkorb verschieben“ ist ein eigener kleiner Schritt nach N7.
 - Karte auswerfen, Karte formatieren, Dateien auf der Karte löschen.
 - Mehrere Kataloge, Katalog-Wechsel, Katalog auf Netzlaufwerk.
-- Ein von Lumen gerendertes Vorschaubild für **unbearbeitete** RAWs (O5,
-  Empfehlung: eingebettete Kamera-Vorschau).
+- Ein von Lumen gerendertes Vorschaubild für **unbearbeitete** RAWs (O5 = a:
+  eingebettete Kamera-Vorschau; ein Menü „Vorschaubilder entwickeln“ für
+  Auswahl/Ordner (Option c) kommt später).
 - Plugin-Code ausführen. N6 baut nur die internen Registries (Plugin-Spec).
 
 ## Anti-Ziele (wäre ein Fehlschlag, auch wenn es läuft)
@@ -163,7 +169,7 @@ echte Hintergrundlast.
   | Crate | Pin | Lizenz | Zweck |
   |---|---|---|---|
   | `rusqlite` | `=0.43.0`, Feature `bundled` (zieht `libsqlite3-sys =0.40.0`); kein `collation` nötig (A49) | MIT | Katalog, Vorschaubild-Cache |
-  | `notify` | `=9.0.0` | CC0-1.0 | Watcher (O4) |
+  | `notify` | `=9.0.0` | CC0-1.0 | Watcher (O4 = a) |
   | `notify-debouncer-full` | `=0.8.0` | MIT OR Apache-2.0 | Entprellung, Umbenennungen |
   | `quick-xml` | `=0.42.0` | MIT | XMP lesen/schreiben |
   | `walkdir` | `=2.5.1` (schon im Lock) | Unlicense/MIT | rekursives Durchlaufen |
@@ -176,8 +182,9 @@ echte Hintergrundlast.
   Dep-Änderung in N6 auf `=0.11.3` heben (A2); der Fingerabdruck bleibt
   bytegleich (Test gegen die vorhandenen Begleitdatei-Fixtures).
 - **`deny.toml`**: `notify` steht unter CC0-1.0 und zieht `xxhash-rust`
-  (BSL-1.0) nach; beides fehlt in der Allow-Liste. Nach O4 (Empfehlung a) zwei
-  enge `[[licenses.exceptions]]`-Einträge, keine globale Freigabe.
+  (BSL-1.0) nach; beides fehlt in der Allow-Liste. Nach O4 = a (Manuel
+  2026-12-05) zwei enge `[[licenses.exceptions]]`-Einträge (`notify` → CC0-1.0,
+  `xxhash-rust` → BSL-1.0), keine globale Freigabe.
 - **Leistung**: alle bestehenden Gates unverändert hart (`core_p95` < 8 ms,
   `edit_p95` < 8,8 ms, `heavy_p95` < 9,6 ms, `heavy_drag_p95` < 8 ms,
   `detail_p95` < 9,6 ms, Bench-Grenzen bearbeitbar/voll). Neue Gates siehe
@@ -248,11 +255,11 @@ liest jede Datei genau einmal.
 
 | Ansatz | Für | Gegen |
 |---|---|---|
-| **a) `notify` 9 + `notify-debouncer-full`, nur lokale feste Laufwerke, plus Abgleich beim Fokus** | erprobt, Umbenennungen zusammengeführt, Überlauf → Rescan | Lizenzausnahmen CC0/BSL nötig (O4) |
+| **a) `notify` 9 + `notify-debouncer-full`, nur lokale feste Laufwerke, plus Abgleich beim Fokus** | erprobt, Umbenennungen zusammengeführt, Überlauf → Rescan | Lizenzausnahmen CC0/BSL nötig (O4 = a: angenommen) |
 | b) eigener Watcher auf `inotify` (ISC) + `ReadDirectoryChangesW` | keine Ausnahme | ~600+ Zeilen voller Randfälle (Umbenennen über Verzeichnisse, Überlauf) |
 | c) nur Abgleich beim Fokus/Knopf | trivial | neue Dateien erscheinen erst nach Fokuswechsel; Spec verlangt Watcher |
 
-**Gewählt: a)** (O4). Unter Windows baut `notify-debouncer-full` beim Start einer
+**Gewählt: a)** (O4 = a, Manuel). Unter Windows baut `notify-debouncer-full` beim Start einer
 Überwachung einen Datei-ID-Cache über den ganzen Baum auf; das läuft auf
 `lumen-watch` (nie an der UI) und wird im Windows-Selbsttest gemessen; dauert es
 für 10 000 Dateien > 5 s, nimmt der Builder `NoCache` und verlässt sich für
@@ -453,7 +460,7 @@ Bibliothek:      Filter/Quelle/Sortierung → Read: ID-Liste + Gesamtzahl (Gener
                  sichtbare Kacheln → thumb-io: BLOB → RGBA8 → logic(): Textur-LRU (Byte-Budget)
 Meta ändern:     Taste/Klick → Zeilen-Cache sofort (optimistisch) → Writer: UPDATE
                  → OK: bestätigt / Fehler: Feld-Rollback + library-error
-                 → optional XMP-Job (O1)
+                 → XMP-Job, wenn `xmp_write` (Standard an, O1 = b)
 Editor:          Bild öffnen per ImageId → Pfad aus Katalog → open_with (N3)
                  Autosave → Writer: edits (zuerst) → erwartete Signatur anmelden
                  → lumen-io: .lumen (danach, A61)
@@ -686,7 +693,7 @@ sort = "rating_desc"
 [import]
 photo_root = "/home/manuel/Bilder/Fotos"   # Kamera-Import-Wurzel
 card_prompt = true       # Banner bei erkannter Karte
-xmp_write = false        # O1
+xmp_write = true         # O1 = b: Standard an, „Bewertungen in XMP schreiben“
 xmp_label_names = "de"   # "de" | "en", nur fuer neue Labels (A62)
 
 [cache]
@@ -1045,7 +1052,7 @@ Begleitdatei die portable Kopie.** Beide werden bei jedem Speichern geschrieben.
 
 - **Dateiname**: Lesen `<base>.xmp` (Lightroom, Bridge, Capture One; Endung
   ersetzt) bevorzugt, sonst `<name>.xmp` (darktable, angehängt). Schreiben nur
-  `<base>.xmp` (O1); eine darktable-Datei `<name>.xmp` wird nie geschrieben.
+  `<base>.xmp` (O1 = b); eine darktable-Datei `<name>.xmp` wird nie geschrieben.
   **RAW+JPEG gleichen Basisnamens**: `<base>.xmp` gehört dem RAW (Lightroom
   behandelt das JPEG als Beiwerk); nur das RAW liest und schreibt sie, das JPEG
   liest höchstens sein eigenes `<name>.xmp` (`DSC_0001.JPG.xmp`) und schreibt nie
@@ -1053,6 +1060,24 @@ Begleitdatei die portable Kopie.** Beide werden bei jedem Speichern geschrieben.
   Bild; bei mehreren Nicht-RAWs (JPG + TIF) niemandem (A45).
   Auf Karten-Volumes wird nie XMP geschrieben (A47).
   Fotos selbst (JPEG/TIFF/DNG) bekommen nie eingebettetes XMP.
+- **Lockerung der N3-Regel** (O1 = b, Manuel 2026-12-05): N3 verbietet, je
+  `DSC_0001.xmp` oder `DSC_0001.NEF.xmp` zu schreiben. Weil XMP ein offenes Format
+  ist (ISO 16684-1, Adobe-XMP-Spezifikation, BSD-lizenziertes Toolkit
+  veröffentlicht), schreibt Lumen ab N6 **genau zwei Felder** in `<base>.xmp`:
+  `xmp:Rating` und `xmp:Label`. Alles andere bleibt: nie `<name>.xmp`
+  (darktable), nie andere Felder oder Namensräume ändern (`crs:`, `darktable:`,
+  `dc:` … bleiben byte-nah erhalten), nie Edits, nie in Fotos einbetten, nie auf
+  Karten-Volumes (A47), nie bei unerwarteter Struktur (A20). Die N3-Spec gilt sonst
+  unverändert; der Plan ergänzt dort einen Verweis auf diesen Abschnitt.
+- **Einstellung** `import.xmp_write` = „Bewertungen in XMP schreiben“, **Standard
+  an**. Umschaltbar über Menü „Bibliothek → Bewertungen in XMP schreiben“
+  (Häkchen, `builtin.library.toggle_xmp_write`, Test-ID `settings-xmp-write`).
+  Lesen geschieht immer, unabhängig von der Einstellung. Ausschalten verwirft
+  offene `pending_writes('xmp')`; Einschalten schreibt nichts rückwirkend, erst die
+  nächste Meta-Änderung eines Bildes erzeugt bzw. ändert dessen `<base>.xmp`
+  (kein Massen-Schreiben über den ganzen Katalog, A74). Folge des Standards: neben
+  jedem RAW, dessen Bewertung oder Label sich in Lumen ändert, entsteht eine
+  `<base>.xmp`, falls sie fehlt.
 - **Lesen** (Import Phase 2, Abgleich bei geänderter `xmp_mtime_ns`):
   - `xmp:Rating` (Attribut oder Element) 0..5 → `rating`; −1 → `flag='reject'`,
     `rating = 0`; andere Werte → ignorieren.
@@ -1068,7 +1093,7 @@ Begleitdatei die portable Kopie.** Beide werden bei jedem Speichern geschrieben.
     selbst, meldet es den Schreibvorgang vorher an und merkt die neue mtime, damit
     das eigene Schreiben nicht als Fremdänderung zählt (A61, A62).
   - `flag='pick'` hat kein XMP-Gegenstück und wird nie gelesen.
-- **Schreiben** (nur bei `import.xmp_write = true`, O1): je Bild entprellt 2 s nach
+- **Schreiben** (bei `import.xmp_write = true`, Standard an, O1 = b): je Bild entprellt 2 s nach
   der letzten Meta-Änderung, als `pending_writes('xmp')`, ausgeführt vom Pool.
   - Datei fehlt → minimales Paket (`<?xpacket … ?>`, `x:xmpmeta`, `rdf:RDF`,
     ein `rdf:Description` mit `xmlns:xmp`, `xmp:Rating`, ggf. `xmp:Label`).
@@ -1307,7 +1332,7 @@ Wie Web `LibraryGrid.tsx`, mit egui-Mitteln:
     (`tile-{id}-star-1..5`), `FlagButtons` (`tile-{id}-pick`, `tile-{id}-reject`),
     `ColorLabelPicker` (`tile-{id}-label`, Menü `tile-{id}-label-menu`).
   - Aktionen kompakt: `image-edit-{id}` „Bearbeiten“, `image-delete-{id}`
-    „Entfernen“ (O2). `image-loupe-{id}` erst mit N7.
+    „Entfernen“ (O2 = a, nur aus dem Katalog). `image-loupe-{id}` erst mit N7.
   - Abzeichen: `image-stale-{id}`, `image-missing-{id}`, `image-offline-{id}`,
     `image-sidecar-{id}`, `image-error-{id}`, `image-meta-pending-{id}`
     („Metadaten folgen“, Plugin-Spec §10).
@@ -1337,8 +1362,10 @@ Wie Web `LibraryGrid.tsx`, mit egui-Mitteln:
   alten Liste. Während der Nutzer scrollt (Scroll-Eingabe in den letzten 300 ms),
   werden Neuabfragen aus Import/Watcher zurückgehalten (höchstens 2 s).
 - Doppelklick auf die Bildfläche → Editor (A21).
-- Klick auf die Bildfläche: aktiv + fokussiert, Auswahl unverändert (Web); Strg/
-  Umschalt-Klick nach O3.
+- Klick auf die Bildfläche: aktiv + fokussiert, Auswahl unverändert (Web).
+  Strg+Klick schaltet die Auswahl dieses Bildes um, Umschalt+Klick wählt den
+  Bereich von der aktiven Kachel bis zu diesem Bild (ersetzt die Auswahl); beide
+  machen die Kachel aktiv (O3 = b).
 
 ### Liste
 
@@ -1400,8 +1427,18 @@ Exakt Web `MetaControls.tsx`:
 - Auswahl = Menge von `ImageId` (`lumen_core::library::selection`), Umschalten per
   Checkbox oder Leertaste. Nach jeder Neuabfrage auf die sichtbare ID-Liste
   beschnitten (`Library.tsx:131-135`; Sticky-IDs zählen als sichtbar).
-  Erweiterungen nach O3 (Empfehlung: Strg+A, Umschalt+Klick/Umschalt+Pfeil,
-  Strg+Klick, Esc hebt auf).
+  **Erweiterungen über die Web-Parität hinaus** (O3 = b, Manuel 2026-12-05), alle
+  als reine Funktionen in `lumen_core::library::selection`:
+  - Strg+A → alle sichtbaren Bilder der aktuellen Abfrage (inkl. Sticky-IDs).
+  - Umschalt+Klick → Bereich vom Bereichsanker (zuletzt aktiv gesetzte Kachel)
+    bis zum geklickten Bild in Abfrage-Reihenfolge; ersetzt die Auswahl.
+  - Umschalt+Pfeil/Pos1/Ende → Fokus bewegt sich wie `next_grid_index`, die
+    Auswahl wird auf den Bereich Anker…neues Ziel gesetzt.
+  - Strg+Klick → Auswahl dieses Bildes umschalten (wie Checkbox).
+  - Esc → schließt zuerst offenes Menü/Popup, sonst hebt es die Auswahl auf.
+  Meta-Tasten (`0–5`, `6–9`, `P/X/U`) wirken weiter auf das **fokussierte** Bild
+  (Web), nur die Stapelleiste wirkt auf die Auswahl. Ansage nach Bereichs- und
+  Alles-Auswahl: „n Bilder ausgewählt“.
 - **Stapelleiste** (nur mit Auswahl ≥ 1): Gruppe `batch-meta` „Auswahl (n)
   bewerten“ mit `batch-star-1..5`, `batch-star-0`, `batch-pick`, `batch-reject`,
   `batch-unflag`, `batch-label` („Farblabel für Auswahl“, Menü wie oben),
@@ -1411,7 +1448,7 @@ Exakt Web `MetaControls.tsx`:
 
 ### Entfernen
 
-Nach O2 (Empfehlung a): `image-delete-{id}` „Entfernen“ (Name „„name“ aus dem
+Nach O2 = a (Manuel 2026-12-05): `image-delete-{id}` „Entfernen“ (Name „„name“ aus dem
 Katalog entfernen“; Web: „Löschen“ bzw. „„name“ löschen“, `ImageActions.tsx:37-89`)
 → zweistufig wie Web: `image-delete-confirm-{id}` „Aus Katalog entfernen?“ (Web:
 „Endgültig löschen?“, Autofokus) / `image-delete-cancel-{id}` „Abbrechen“. Die
@@ -1422,6 +1459,9 @@ Web (`Library.tsx:279-293`, Abbrechen `:299-302`): Entfernen-Knopf des nächsten
 sonst des vorigen Bildes,
 sonst `library-heading`. Stapel: Menü „Bibliothek → Auswahl aus Katalog
 entfernen …“ (`builtin.library.remove_selected`, Bestätigungsdialog mit Anzahl).
+„In den Papierkorb verschieben“ (Datei + `.lumen`) ist **nicht** Teil von N6; es
+kommt als eigener kleiner Schritt nach N7, weil es die erste Funktion wäre, die
+Originale anfasst.
 
 ### Leer-, Lade- und Fehlerzustände
 
@@ -1483,9 +1523,11 @@ vektorgeprüfte Zuordnung darunter.
 | Strg+Umschalt+I | Ordner hinzufügen | `builtin.import.add_folder` | außer Texteingabe/Dialog |
 | Strg+Umschalt+K | Von Karte importieren | `builtin.import.card` | Karte erkannt |
 | F5 | aktuelle Quelle neu einlesen | `builtin.library.rescan` | Bibliothek |
-| Esc | Menü/Popup schließen, sonst Auswahl aufheben (O3) | `builtin.escape` | – |
+| Esc | Menü/Popup schließen, sonst Auswahl aufheben (O3 = b) | `builtin.escape` | – |
 | – (Knopf) | Tastenhilfe | `builtin.help.shortcuts` | `library-shortcuts-open` |
-| Strg+A | alle sichtbaren auswählen (O3) | `builtin.library.select_all` | Bibliothek |
+| Strg+A | alle sichtbaren auswählen (O3 = b) | `builtin.library.select_all` | Bibliothek, außer Texteingabe |
+| Umschalt+Pfeile/Pos1/Ende | Fokus bewegen und Bereich auswählen (O3 = b) | – (Widget, `selection::range`) | Kachel/Zeile fokussiert |
+| Umschalt+Klick / Strg+Klick | Bereich auswählen / Auswahl umschalten (O3 = b) | – (Maus) | Bildfläche |
 | `G` (Editor) | zur Bibliothek | `builtin.view.library` | Einzeltaste |
 
 - Meta-Tasten wirken auf das **fokussierte Bild**, nicht auf die Auswahl (Web
@@ -1534,7 +1576,7 @@ vektorgeprüfte Zuordnung darunter.
   `image-missing-{id}`, `image-offline-{id}`, `image-sidecar-{id}`,
   `image-error-{id}`, `image-meta-pending-{id}`, `watch-limit`, `catalog-locked`,
   `catalog-newer`, `catalog-corrupt`, `catalog-add-folder-banner`,
-  `catalog-add-folder`.
+  `catalog-add-folder`, `settings-xmp-write` (Menü-Häkchen, O1 = b).
 - **`library-announce`**: unsichtbare Live-Region (polite, atomar), genau einmal;
   Ansagen: Meta-Änderungen (`announce_patch`), Import-Ende, Kamera-Import-Ende,
   „1 verschobenes Bild wiedergefunden.“, Fehler. Positionsansage bei
@@ -1733,7 +1775,8 @@ Nach Plugin-Spec, Zeile N6 („interne Registries, kein Plugin-Code läuft“):
 ## Teststrategie
 
 - **lumen-core (rein)**: `library::query::{matches, compare, merge_sticky}`,
-  `selection` (Umschalten, Beschneiden, Bereich nach O3), `shortcut_gate`,
+  `selection` (Umschalten, Beschneiden, Bereich per Anker, Alles, Aufheben nach
+  O3 = b), `shortcut_gate`,
   `view_prefs`, `sched::CpuBudget` (Größen aus injizierten Kernzahlen, Schrumpfen),
   `natural_cmp` (verschoben, Tests mit), `natural_key`: Eigenschaftstest
   `cmp(natural_key(a), natural_key(b)) == natural_cmp(a, b)` über erzeugte Namen
@@ -1798,7 +1841,9 @@ Nach Plugin-Spec, Zeile N6 („interne Registries, kein Plugin-Code läuft“):
     Diff), nie `.NEF.xmp`, unlesbar → unverändert; −1 bleibt bei abgelehnt + 0
     Sterne; Label-Schreibweise folgt der Datei; RAW+JPEG: nur das RAW schreibt
     `<base>.xmp` (A45, A62); Zeitvergleich mit FAT-Toleranz; XMP-Temp-Dateien werden
-    beim Start geräumt. **Aufgabe im Plan**: an echten
+    beim Start geräumt; Einstellung fehlt in `settings.toml` → Standard an,
+    ausgeschaltet → keine `.xmp` entsteht und offene XMP-Aufträge verfallen,
+    Einschalten schreibt nichts rückwirkend (O1 = b, A74). **Aufgabe im Plan**: an echten
     Dateien aus deutschem Lightroom, Bridge und darktable prüfen (Label-Namen und
     ob darktable `xmp:Label` liest) und die Fixtures dann ersetzen.
   - Cache: Schlüssel/Gültigkeit, Umschlüsseln nach Hash, `catalog_uuid`-Wechsel
@@ -1830,6 +1875,9 @@ Nach Plugin-Spec, Zeile N6 („interne Registries, kein Plugin-Code läuft“):
 
 ## Abnahme
 
+N6 wird als ein Block abgenommen (O6 = a): alle Punkte unten gelten zusammen,
+einschließlich Kamera-Import, Watcher, XMP, Hintergrund-Renderer und aller Gates.
+
 1. `make -C desktop ci` und `ci.sh` grün auf testbox, inklusive
    `lumen-bench catalog --gate testbox --quick` und allen bestehenden Gates.
 2. `bench-catalog.sh` (5 Läufe) auf testbox: G1–G9 im schlechtesten Lauf grün;
@@ -1854,8 +1902,10 @@ Nach Plugin-Spec, Zeile N6 („interne Registries, kein Plugin-Code läuft“):
 5. Ein Ordner mit `.lumen`-Dateien aus N3–N5 wird importiert: Bearbeitungen
    erscheinen als entwickelte Vorschaubilder; eine Begleitdatei aus „neuerer
    Version“ bleibt unberührt (Prüfsumme).
-6. Mit `xmp_write = true` (falls O1 so entschieden): Lightroom/darktable sehen
-   die Sterne; eine darktable-`.NEF.xmp` ist bytegleich geblieben.
+6. Mit `xmp_write = true` (Standard, O1 = b): Lightroom/darktable sehen die
+   Sterne und Labels; eine darktable-`.NEF.xmp` ist bytegleich geblieben, in einer
+   Lightroom-`<base>.xmp` sind nur `xmp:Rating`/`xmp:Label` geändert. Nach
+   Ausschalten im Menü entsteht bei weiteren Bewertungen keine neue `.xmp`.
 7. CLAUDE.md-Abschnitt „Desktop (Phase N)“ um N6 ergänzt (Katalog-Ort,
    `LUMEN_CACHE_DIR`, `LUMEN_CARD_ROOTS`, Bench-Daten, Lizenzausnahmen),
    Roadmap aktualisiert, Plan + Ledger vorhanden.
@@ -1885,6 +1935,37 @@ Bindend (aus Desktop-Spec, Nachtrag N3 und Vorgaben vom 2026-12-05):
 8. N7 übernimmt Lupe, Vergleich, 1:1, Lightroom-Einzeltasten, Presets, YAML,
    Batch-Apply.
 9. Fingerabdruck = SHA-256 über die ganze Datei (N3, 2026-11-30).
+
+Antworten auf O1…O6 vom 2026-12-05 (bindend):
+
+10. **O1 = b · XMP schreiben, Standard an.** XMP ist ein offenes Format
+    (ISO 16684-1, Adobe-XMP-Spezifikation, BSD-lizenziertes Toolkit
+    veröffentlicht). Lesen immer; Schreiben nach `<base>.xmp` als Einstellung
+    „Bewertungen in XMP schreiben“ (`import.xmp_write`, Standard `true`, Menü
+    „Bibliothek“). Folgen: Die N3-Regel „nie `DSC_0001.xmp` schreiben“ wird für
+    genau `xmp:Rating` und `xmp:Label` gelockert; aller andere XMP-Inhalt bleibt
+    unberührt, nie `<name>.xmp` (darktable), nie auf Karten-Volumes (A47), nie bei
+    unerwarteter Struktur (A20). Neben jedem in Lumen bewerteten RAW kann eine neue
+    `<base>.xmp` entstehen. Abschnitte „XMP“, „Einstellungen“, Abnahme 6.
+11. **O2 = a · „Entfernen“ nur aus dem Katalog.** Datei, `.lumen`, `.xmp` bleiben.
+    Folge: N6 fasst keine Originale an; „In den Papierkorb verschieben“ (z. B. für
+    Abgelehnte) ist ein eigener kleiner Schritt nach N7.
+12. **O3 = b · Auswahl erweitert.** Strg+A (alle sichtbaren), Umschalt+Klick und
+    Umschalt+Pfeil (Bereich ab der aktiven Kachel), Strg+Klick (umschalten), Esc
+    hebt die Auswahl auf. Meta-Tasten wirken auf das fokussierte Bild, die
+    Stapelleiste auf die Auswahl. Folgen: `selection.rs` bekommt Bereich/Anker/
+    Alles als reine Funktionen mit Tests; Tastentabelle und Abschnitt „Auswahl“.
+13. **O4 = a · `notify`** mit zwei engen Ausnahmen in `deny.toml` (`notify` →
+    CC0-1.0, `xxhash-rust` → BSL-1.0). Kein eigener Watcher.
+14. **O5 = a · Eingebettete Kamera-Vorschau** für unbearbeitete RAWs. Das Raster
+    zeigt bis zur ersten Bearbeitung den Kamera-Look, nicht Lumens PV2-Standard
+    (wie Lightroom vor dem Rendern). Option c (Menü „Vorschaubilder entwickeln“ für
+    Auswahl/Ordner) kommt später; Gate „Erstimport ≤ 3 min“ bleibt erreichbar.
+15. **O6 = a · N6 als ein Block** mit einer Abnahme am Ende: alle Funktionen dieser
+    Spec (Katalog, Referenz- und Kamera-Import, Watcher, XMP,
+    Hintergrund-Renderer, GPU-Scheduler, alle Gates G1–G11) in einem Plan, keine
+    Teil-Lieferung N6a/N6b. Folge: der Plan ordnet die Aufgaben nach
+    Abhängigkeit, nicht nach Lieferstufen; Zwischenstände werden nicht abgenommen.
 
 ## Entscheidungen des Spec-Autors (zum Gegenlesen)
 
@@ -1919,7 +2000,7 @@ Bindend (aus Desktop-Spec, Nachtrag N3 und Vorgaben vom 2026-12-05):
   (Detailstufen rechnen in Texeln; bei 400 px direkt gerendert wiche Schärfen
   stärker vom Editor ab; bei 1600 ist es näher am Editor, aber nicht identisch,
   weil der Editor aus dem Proxy rendert, A54). Unbearbeitete RAWs behalten die
-  eingebettete Kamera-Vorschau (O5).
+  eingebettete Kamera-Vorschau (O5 = a).
 - **A17** XMP mit eigenem `quick-xml`-Leser/-Schreiber, kein Adobe-SDK.
 - **A18** GPU-Scheduler in N6 nur als Tor für Hintergrund-Submits; der
   interaktive eframe-Pfad bleibt auf dem UI-Thread. Zweiter `Developer` auf
@@ -2054,85 +2135,20 @@ Spec-Autors**):
 - **A70** Vorschaubild-Schlüssel zuerst `SHA-256(size ‖ mtime_ns)`, nach fertigem
   Inhalts-Hash umgeschlüsselt (Desktop-Spec: Inhalts-Hash + Edit-Hash). Grund: der
   Hash entsteht im Hintergrund später, Vorschaubilder sollen sofort da sein.
-- **A71** Abgleich mit der N7-Spec (die N7-Spec folgt N6, nicht umgekehrt):
-  Tabelle heißt `catalog_meta` (wie N7); `edits.revision` ohne Default, erste Zeile
-  1, „0 = keine Zeile“ wie die Web-API (N7 rechnet mit 0 = neu, das passt);
-  Katalog unter `%LOCALAPPDATA%\Lumen` (A4, N7 nennt `%APPDATA%` und muss
-  nachziehen); fehlende Bilder bleiben in jeder Quelle sichtbar (mit Abzeichen;
-  N7 nimmt an, N6 blende sie per Filter aus, und muss sie in Lupe/Vergleich selbst
-  überspringen wie A65).
+- **A71** Abgleich mit der N7-Spec (die N7-Spec folgt N6, nicht umgekehrt; N7 ist
+  am 2026-12-05 nachgezogen): Tabelle heißt `catalog_meta`; `edits.revision` ohne
+  Default, erste Zeile 1, „0 = keine Zeile“ wie die Web-API (N7 rechnet mit 0 = neu,
+  das passt); keine SQL-Kollation (A49), N7 sortiert Presets in Rust; Katalog unter
+  `%LOCALAPPDATA%\Lumen` (A4, nie `%APPDATA%`); fehlende und offline Bilder bleiben
+  in jeder Quelle sichtbar (mit Abzeichen). Die N7-Lupe überspringt sie nicht (zeigt
+  Cache-Bild und Hinweis, „Bild i von n“ bleibt gleich dem Raster); nur das
+  Editor-Blättern überspringt sie (A65).
 - **A72** Windows-Watcher: Startkosten des Datei-ID-Caches messen; > 5 s für
   10 000 Dateien → `NoCache`, Umbenennungen dann über `ReadDirectoryChangesW`-Paare
   und Abgleich.
 - **A73** G1 gemessen ab `Catalog::open` mit festem Fenster (1600 × 1000, dpr 1,
   Kachel 200); Prozessstart inkl. wgpu als Warnung G1c.
-
-## Offen für Manuel
-
-Bis zur Antwort gilt die Empfehlung; die betroffenen Plan-Aufgaben kommen zuletzt.
-
-**O1 · XMP schreiben**
-- a) Lesen immer; Schreiben als Einstellung „Bewertungen in XMP schreiben“,
-  **Standard aus**; geschrieben wird `<base>.xmp` (Lightroom-Name, nur
-  Rating/Label ersetzt).
-- b) wie a), aber Standard an.
-- c) Nur lesen, nie schreiben (N3-Grundsatz „nie fremde `.xmp`-Namen schreiben“
-  bleibt vollständig).
-- **Empfehlung a)**: Ohne Einstellung entstünde neben jedem bewerteten Foto eine
-  neue Datei, und Lumen würde in Lightroom-Dateien schreiben; wer mit Lightroom
-  oder darktable parallel arbeitet, schaltet es bewusst ein. Achtung: a) und b)
-  lockern die N3-Regel „nie `DSC_0001.xmp` schreiben“ für genau diese zwei Felder.
-
-**O2 · „Entfernen“ in der Bibliothek**
-- a) Nur aus dem Katalog entfernen; Datei, `.lumen`, `.xmp` bleiben.
-- b) Zusätzlich „In den Papierkorb verschieben“ (Datei + `.lumen`, über
-  freedesktop-Trash bzw. `IFileOperation`), z. B. für abgelehnte Bilder.
-- **Empfehlung a) in N6**, b) als eigener kleiner Schritt nach N7 („Abgelehnte
-  in den Papierkorb“), weil es die erste Funktion wäre, die Originale anfasst.
-
-**O3 · Auswahl über Web-Parität hinaus**
-- a) Nur wie Web: Checkbox und Leertaste.
-- b) Zusätzlich Strg+A (alle sichtbaren), Umschalt+Klick und Umschalt+Pfeil
-  (Bereich ab der aktiven Kachel), Strg+Klick (umschalten), Esc hebt die Auswahl
-  auf.
-- **Empfehlung b)**: Bei 600 Bildern eines Tages ist Einzelauswahl unpraktisch;
-  Kosten gering (reine Funktion in `selection.rs` + Tests). Meta-Tasten wirken
-  weiter auf das fokussierte Bild (Web), nur die Stapelleiste auf die Auswahl.
-
-**O4 · Lizenz für den Watcher**
-- a) `notify` mit zwei engen Ausnahmen in `deny.toml` (`notify` → CC0-1.0,
-  `xxhash-rust` → BSL-1.0); beide freizügig und AGPL-verträglich.
-- b) Eigener Watcher auf `inotify` (ISC) + `ReadDirectoryChangesW` (~600+ Zeilen,
-  etwa 2–3 Tage mehr, mehr Randfälle).
-- **Empfehlung a)**.
-
-**O5 · Vorschaubild unbearbeiteter RAWs**
-- a) Eingebettete Kamera-Vorschau (schnell: 5 000 Bilder ≤ 3 min); sie zeigt den
-  Kamera-Look, nicht Lumens PV2-Standard, der beim Öffnen im Editor erscheint
-  (wie Lightroom vor dem Rendern der Standardvorschau).
-- b) Für jedes RAW ein von Lumen entwickeltes Vorschaubild im Hintergrund (voller
-  Decode je Bild, auf testbox mit 1 OpenMP-Thread mehrere Sekunden, 5 000 Bilder ≈
-  Stunden; Raster sieht aus wie der Editor).
-- c) a) beim Import, b) optional per Menü „Vorschaubilder entwickeln“ für Auswahl/
-  Ordner.
-- **Empfehlung a)**, c) als spätere Ergänzung; b) widerspräche dem Ziel
-  „Erstimport ≤ 3 min“.
-
-**O6 · Zuschnitt und Reihenfolge von N6**
-Die Desktop-Spec setzt für N6 zwei Wochen an. Mit Katalog, Referenz-Import,
-Kamera-Import, Watcher, XMP, Hintergrund-Renderer, GPU-Scheduler und elf Gates ist
-das nicht zu halten; zugleich gehört eine „reduzierte N6“ zum ersten nutzbaren
-Produkt.
-- a) N6 als ein Block nach dieser Spec, eine Abnahme am Ende.
-- b) N6 in zwei Lieferungen mit eigener Abnahme, gleiche Spec:
-  **N6a** Katalog, Referenz-Import, Vorschaubild-Cache (eingebettet), Raster/Liste,
-  Meta, Filter/Sortierung, `.lumen`-Übernahme, Bibliothek ↔ Editor, Gates G1–G5,
-  G7, G8, G11; **N6b** Kamera-Import, Watcher (+ Lizenz O4), XMP (O1),
-  Hintergrund-Renderer + GPU-Scheduler, Gates G6, G9, G10. Bis N6b gilt für
-  Änderungen auf der Platte nur „Neu einlesen“ und der Abgleich beim Start.
-- c) wie b), aber der Kamera-Import kommt mit in N6a (er ist Manuels
-  Hauptweg in den Katalog), dafür wandern Watcher und XMP nach N6b.
-- **Empfehlung c)**: Karte rein und sichten ist der Alltag, den N6 ermöglichen soll;
-  Watcher, XMP und entwickelte Hintergrund-Vorschaubilder sind Komfort, ohne den
-  N6a schon nutzbar ist. Das Schema (`001_init.sql`) bleibt für beide Teile gleich,
-  damit keine Zwischenmigration entsteht.
+- **A74** (nach O1 = b) Einschalten von „Bewertungen in XMP schreiben“ schreibt
+  nichts rückwirkend; Ausschalten verwirft offene XMP-Aufträge. Grund: Ein
+  Massen-Schreiben Tausender `.xmp`-Dateien wäre eine überraschende
+  Dateisystem-Last und ließe sich nicht zurücknehmen.

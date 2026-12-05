@@ -13,9 +13,11 @@ wie „N6 A21“ meinen deren Spec-Autor-Entscheidungen), Plugin-Spec
 Diese Spec soll reichen, um N7 ohne Rückfrage bei Manuel zu planen und zu bauen. Wo die Web-App das
 Verhalten festlegt, ist sie das Orakel (Pfade ohne Präfix unter `frontend/src/`, Zeilen Stand `main`
 nach dem N4-Merge `e2a56d1`; Backend unter `backend/app/`). Wo diese Spec bewusst vom Web abweicht,
-steht es dort und unter „Entscheidungen des Spec-Autors“. Fragen, deren Antwort ändert, was gebaut
-wird, stehen unter „Offen für Manuel“ mit Empfehlung; bis Manuel antwortet, gilt die Empfehlung als
-Arbeitsannahme, und der Plan legt die betroffenen Tasks ans Ende.
+steht es dort und unter „Entscheidungen des Spec-Autors“. Die vier Fragen, deren Antwort ändert, was
+gebaut wird (O1…O4), hat Manuel am 2026-12-05 entschieden; Antworten und Folgen stehen unter
+„Entscheidungen Manuel“ (Punkte 6–9) und sind in die Abschnitte eingearbeitet. Ebenso die
+N6-Antworten, auf die N7 aufbaut (N6 O1 = b XMP-Schreiben Standard an, O3 = b erweiterte Auswahl,
+O5 = a Kamera-Vorschau, O6 = a N6 als ein Block).
 
 ## Intent und Warum
 
@@ -61,7 +63,7 @@ N5-Spec Hinweis zu `noiseReduction`.)
    Frame.
 4. **1:1-Zoom** wie `library/LoupeZoom.tsx` (Taste `Z`, Knopf, Klick auf Klickpunkt, Ziehen
    verschiebt, Klick ohne Ziehen/`Z`/Esc zurück), aber **nativ**: ein Bildpixel (nach Zuschnitt und
-   Drehung) = ein physisches Bildschirmpixel (Arbeitsannahme, Offen O2), gerendert aus dem vollen
+   Drehung) = ein physisches Bildschirmpixel (Manuel O2 = a), gerendert aus dem vollen
    Decode über einen **Quellausschnitt** (neue GPU-Naht, die N8 für den Kachel-Export wiederverwendet).
 5. **Vergleich** zweier ausgewählter Bilder wie `library/CompareView.tsx`: Anzeige-Reihenfolge, je
    Bild eigene Sterne/Markierung/Label/„Bearbeiten“, keine Einzeltasten, Esc schließt.
@@ -77,10 +79,13 @@ N5-Spec Hinweis zu `noiseReduction`.)
    Löschen, YAML-Export und -Import, wie `editor/PresetDialog.tsx` (ohne Marketplace-Felder, die
    kommen mit N9).
 9. **20 Default-Presets** mitgeliefert, Werte exakt wie `_DEFAULT_PRESETS` in `auth.py:39-245`,
-   einmalig im Katalog angelegt.
+   mit stabilem `builtin_key` im Katalog angelegt; spätere Versionen tragen nur neue Defaults nach,
+   gelöschte bleiben gelöscht (Tombstone), geänderte werden nie überschrieben (Manuel O1 = c).
 10. **Batch-Apply** eines Presets auf die Auswahl mit Schritt-Checkboxen (8 Gruppen aus
     `backend/schemas/edit-groups.json`), Semantik exakt wie `presets.py:366-486` +
     `profile_groups.py` (alles oder nichts, PV-Regeln), schreibt Katalog-Edits und `.lumen`-Dateien.
+    Die **letzte** Preset-Anwendung lässt sich rückgängig machen: Toast „Rückgängig“ (8 s) und
+    Menüeintrag ohne Zeitgrenze (Manuel O3 = b).
 11. **Smart-Suggestion-Banner** im Editor (N3 hatte es auf N7 verschoben): „Sieht aus wie Portrait —
     Preset anwenden?“ mit den Genre-Presets.
 12. **Leistung**: alle bestehenden Gates bleiben hart; neue Grenzen für Vorab-Entwickeln, Zoom-Kachel
@@ -96,14 +101,15 @@ N5-Spec Hinweis zu `noiseReduction`.)
   nicht im Web; später.
 - **Zoom im Vergleich, verknüpfter Zoom, Zoomstufen außer „Einpassen“ und „1:1“** in der Lupe: Web hat
   nur diese beiden.
-- **Nativer 1:1-Zoom im Editor** (Arbeitsannahme, Offen O4): Der Editor behält seinen stufenlosen Zoom
-  aus N3, ab 100 % weiter mit vergrößerten Proxy-Pixeln. Die N3-Spec (L343-345) hatte „1:1-Zoom kommt
-  mit N7“ geschrieben; die Lupe erfüllt das für die Beurteilung, der Editor-Kachelpfad (Overlays,
-  Reglerzug, Drag-Proxy auf Kacheln) wäre ein eigener großer Block.
+- **Nativer 1:1-Zoom im Editor** (Manuel O4 = a): Der Editor behält seinen stufenlosen Zoom aus N3,
+  ab 100 % weiter mit vergrößerten Proxy-Pixeln, kennzeichnet das aber ehrlich mit „Vorschau“ und
+  bietet „In der Lupe 1:1 prüfen“ (Abschnitt „Editor: Zoom ab 100 %“). Die N3-Spec (L343-345) hatte
+  „1:1-Zoom kommt mit N7“ geschrieben; die Lupe erfüllt das für die Beurteilung, der Editor-Kachelpfad
+  (Overlays, Reglerzug, Drag-Proxy auf Kacheln) wäre ein eigener großer Block (frühestens N8).
 - **`apply_masks`** (Port `store.ts:491`): im Web nur für das ausstehende Marketplace-Preset
   (`Editor.tsx:722`) benutzt, kommt deshalb mit N9.
 - **Vorschaubilder aus der Lupe zurückschreiben für unbearbeitete RAWs**: Das Raster zeigt bei
-  unbearbeiteten RAWs weiter die eingebettete Kamera-Vorschau (N6 O5, Empfehlung a). N7 ändert das
+  unbearbeiteten RAWs weiter die eingebettete Kamera-Vorschau (N6 O5 = a, Manuel). N7 ändert das
   nicht.
 - **Presets in der Lupe anwenden**: nicht im Web; Batch-Apply mit einem Bild reicht.
 - **Kontingent für Presets** (Web 500, Server-Schutz): lokal ohne Grenze.
@@ -147,7 +153,8 @@ N5-Spec Hinweis zu `noiseReduction`.)
 - **Schärfen und lokaler Kontrast rechnen in Quelltexeln** (Desktop-Spec Ruling 7). Die 1:1-Kachel
   sieht deshalb anders aus als die eingepasste Ansicht und als der Editor bei 100 % (vergrößerter
   Proxy). Maßstab für „richtig“ ist ein Vollauflösungs-Render (`view_window_parity`), nicht der Editor.
-- **N6 liefert** Katalog, Raster/Liste, Meta-Pfad (inkl. XMP für Bewertungen/Labels nach N6 O1),
+- **N6 liefert** Katalog, Raster/Liste, Meta-Pfad (inkl. XMP für Bewertungen/Labels, N6 O1 = b:
+  Schreiben in `<base>.xmp` Standard an),
   Filter, Auswahl, Vorschaubild-Cache, GPU-Scheduler und den Wechsel Bibliothek ↔ Editor. N7 baut
   darauf auf. Die N6-Spec liegt vor; die Tabelle unten nennt die N6-Namen. Weicht N6 beim Bauen im
   Namen ab, übernimmt der Builder die N6-Namen, das Verhalten dieser Spec bleibt.
@@ -166,9 +173,9 @@ N5-Spec Hinweis zu `noiseReduction`.)
 |---|---|---|
 | Bild-ID | `ImageId` aus `images.id` | – |
 | Angezeigte Liste | Ergebnis von `Catalog::query(LibraryQuery { source, filter, sticky }, gen)` = ID-Liste + Gesamtzahl mit Generation, Sticky-Menge (N6 A34): Bewerten lässt Bilder nicht aus der Liste springen | Lupe liest dieselbe ID-Liste („`display_ids`“) bei jeder neuen Generation |
-| Zeile | Zeilen-Cache (LRU 2 000) aus `fetch_rows`; Spalten wie `images`: `file_name`, `size`, `format` (`'raw:nef'` … \| `'jpeg'` \| `'png'` \| `'tiff'` \| `'unknown'`), `make`, `model`, `lens`, `focal_len`, `missing`, `rating`, `color_label`, `flag`, `sidecar_state`, Volume offline | **keine Spalte `kind`**: N7 leitet die Art aus `format` ab (`raw:*` → RAW) |
-| Meta schreiben | `Catalog::set_meta(ids, patch, req)`; N6 macht optimistische Anzeige, Ansage und Rollback; XMP nach N6 O1 (`import.xmp_write`) | Ziel-ID in der Lupe = aktuelles Bild |
-| Edit lesen | Katalog-Tabelle `edits` (`state_json`, `edit_hash`, `revision` **DEFAULT 1**, `updated_at`, `provisional`) | `Catalog::load_edit(id, req)` auf `lumen-catalog-read` → `Option<EditRow { state, revision, edit_hash, provisional }>` |
+| Zeile | Zeilen-Cache (LRU 2 000) aus `fetch_rows`; Spalten wie `images`: `file_name`, `size`, `format` (`'raw:nef'` … \| `'jpeg'` \| `'png'` \| `'tiff'` \| `'unknown'`), `make`, `model`, `lens`, `focal_len`, `missing`, `rating`, `color_label`, `flag`, `sidecar_state`, Volume offline. **Fehlende und offline Bilder bleiben in jeder Quelle sichtbar** (N6 A71, mit Abzeichen; Filter wirken auf sie wie auf alle Bilder); N6 blendet sie nicht aus | **keine Spalte `kind`**: N7 leitet die Art aus `format` ab (`raw:*` → RAW) |
+| Meta schreiben | `Catalog::set_meta(ids, patch, req)`; N6 macht optimistische Anzeige, Ansage und Rollback; XMP nach N6 O1 = b (`import.xmp_write`, Standard an) | Ziel-ID in der Lupe = aktuelles Bild |
+| Edit lesen | Katalog-Tabelle `edits` (`state_json`, `edit_hash`, `revision` ohne Default, erste Zeile 1, „0“ = keine Zeile (N6 A71), `updated_at`, `provisional`) | `Catalog::load_edit(id, req)` auf `lumen-catalog-read` → `Option<EditRow { state, revision, edit_hash, provisional }>` |
 | Edit schreiben | `Catalog::upsert_edit(id, state, at, req)`: Writer, `revision + 1`, danach `.lumen` über `lumen-io`, Fehler → `pending_writes('sidecar')` | Parameter `expected_revision: Option<i64>` (`None` = Zeile darf noch nicht existieren); Antwort `EditConflict { current_revision }`. Neu `Catalog::apply_batch(…)` (unten) |
 | Vorschaubilder | `thumbs.sqlite`: 400er als BLOB, 1600er als Datei `thumbs/ab/cd/<id>-<sig>-1600.jpg` (nur als Nebenprodukt entwickelter Renders); Textur-LRU (300) in **Kachelgröße**; `lumen-thumb-io` dekodiert; `kind` `embedded`/`developed`/`decoded`; veraltet = `edit_hash` passt nicht, Abzeichen `image-stale-{id}` | Lupe fordert die 1600er-Datei bzw. die 400er über `lumen-thumb-io` in **Lupengröße** an (eigener kleiner Textur-Platz, nicht die Kachel-LRU) |
 | Entwickelte Vorschau | Editor-Rendern `Target::Thumb` (Readback in `logic()`, JPEG auf `lumen-io`); `ThumbRenderer` auf `lumen-thumb-gpu` über `GpuScheduler` für Bilder ohne Editor-Sitzung | Lupe nutzt das Editor-Rendern für ihr live entwickeltes Bild (Lupe, „Vorschaubild auffrischen“) |
@@ -178,8 +185,8 @@ N5-Spec Hinweis zu `noiseReduction`.)
 | Befehle | `CommandContext::Library`, `CommandEnv.library`, Menü „Bibliothek“ | `CommandEnv.surface`, `pair` |
 | Flächen | Raster `image-grid`/`image-tile-{id}`, Liste `image-list`/`image-row-{id}`, `image-select-{id}`, Stapelleiste `batch-meta`/`batch-star-N`/…, `library-announce`, `library-heading` | `image-loupe-{id}`, `compare-open`, `batch-apply-open` (N6: „kommen mit N7“) |
 | Ansicht | `View::Library \| View::Editor` (`view.rs`), `builtin.library.open_editor`, `builtin.view.library` (`G`); Editor-Sitzung bleibt beim Wechsel in die Bibliothek geladen, Autosave flusht | Lupe gibt GPU-Mittel der ruhenden Editor-Sitzung frei (Speicher) |
-| Katalog-Metadaten | Tabelle `meta (key, value)` | Schlüssel `presets.defaults_version` |
-| Sortierung | Kollation `LUMEN_NATURAL` (`lumen_core::util::natural::natural_cmp`, N6 A9) auf jeder Verbindung | Preset-Liste nutzt sie auch |
+| Katalog-Metadaten | Tabelle `catalog_meta (key, value)` (N6 A71) | Schlüssel `presets.defaults_version` |
+| Sortierung | keine SQL-Kollation: N6 sortiert Dateinamen über den vorberechneten Schlüssel `name_key = natural_key(file_name)` (N6 A49), Ordnung = `lumen_core::util::natural::natural_cmp` (N6 A9) | Preset-Liste sortiert in Rust mit `natural_cmp` (wenige hundert Zeilen) |
 | Migration | `001_init.sql`; N6: „`presets` kommt mit N7 als Migration 002“ | `002_presets.sql` |
 | Selbsttest | `lumen --selftest-catalog` (headless, eigener Katalog) | Lupen-Schritt kommt dorthin |
 
@@ -196,12 +203,12 @@ N6 schreibt keine Preset-Zeilen und legt die Tabelle `presets` nicht an.
 | **A3** | **Cache sofort, dann live entwickelt; Nachbarn vorab dekodiert und vorab entwickelt** | sofort etwas sehen, danach exakt der Editor-Look; Blättern zu vorbereiteten Bildern ohne Frame Verzug | Speicher (Budget unten), Wechsel Cache → live kann bei unbearbeiteten RAWs sichtbar umspringen |
 
 **Gewählt A3.** Bei unbearbeiteten RAWs springt das Bild beim ersten Ansehen vom Kamera-Look der
-eingebetteten Vorschau zum Lumen-Look. Das ist die Folge von N6 O5 (Empfehlung a: Raster zeigt die
+eingebetteten Vorschau zum Lumen-Look. Das ist die Folge von N6 O5 = a (Manuel: Raster zeigt die
 Kamera-Vorschau) und bleibt bei jedem erneuten Ansehen gleich, weil N7 für unbearbeitete Bilder kein
 entwickeltes Vorschaubild schreibt. Das Abzeichen „Vorschau veraltet“ gilt nur für Vorschaubilder
 eines **älteren Edit-Stands** (N6-Bedeutung von `image-stale-{id}`), nie für die Kamera-Vorschau
-eines unbearbeiteten Bildes (Entscheidung des Spec-Autors, siehe Lupe). Wählt Manuel bei N6 O5 b)
-oder c), entfällt das Umspringen von selbst. Vorab-**Entwickeln** statt nur Vorab-Dekodieren, weil
+eines unbearbeiteten Bildes (Entscheidung des Spec-Autors, siehe Lupe). Kommt später N6-Option c
+(Menü „Vorschaubilder entwickeln“), entfällt das Umspringen für die so entwickelten Bilder von selbst. Vorab-**Entwickeln** statt nur Vorab-Dekodieren, weil
 dann beim Blättern nur eine fertige Textur getauscht wird (0 ms GPU), statt Quelle hochladen +
 Develop (≈ 10–20 ms auf testbox).
 
@@ -227,7 +234,7 @@ also ≈ 58 MB/MP. Deshalb gelten eigene Deckel und Freigaben (1:1-Zoom, „Graf
 | C2 | Schreibgeschützte, eingebaute Presets (nicht in der Tabelle), „Duplizieren“ zum Ändern |
 | **C3** | **wie C1, plus stabiler `builtin_key`; spätere App-Versionen tragen nur neue, nie angelegte Defaults nach; gelöschte bleiben gelöscht, geänderte werden nie überschrieben** |
 
-Arbeitsannahme **C3** (Offen O1). Die Smart-Suggestion findet ihr Preset über `builtin_key` und erst
+**Gewählt C3** (Manuel O1 = c). Die Smart-Suggestion findet ihr Preset über `builtin_key` und erst
 danach über den Namen, damit Umbenennen sie nicht bricht.
 
 ### D. Tasten
@@ -407,7 +414,7 @@ pub fn validate_body(b: &PresetBody) -> Result<(), PresetError>;       // für K
 pub fn export_file_name(name: &str) -> String;           // [^\w.-]+ -> "_", + ".yaml"
 ```
 
-Kein eigener Sortierschlüssel: die Preset-Liste sortiert mit `natural_cmp` (N6 `LUMEN_NATURAL`), siehe
+Kein eigener Sortierschlüssel: die Preset-Liste sortiert mit `natural_cmp` in Rust (N6 A9/A49, keine SQL-Kollation), siehe
 Datenmodell.
 
 `profile_state` = `PresetDialog.tsx:260`: `crop = geometry?.crop ?? None`, `straightenAngle ?? 0`,
@@ -535,7 +542,7 @@ mehr Einträgen und Plugin-Kacheln dahinter hängen kann; N7 baut keine Plugin-T
   3. Lupe gezoomt → nur Zoom verlassen (`Modal.onEscape` = true);
   4. oberster Dialog (Lupe, Vergleich, Preset-Dialog, Batch-Dialog, Hilfe) schließt;
   5. sonst wie bisher: im Editor N3/N4 (Picker, Crop, `builtin.escape`), in der Bibliothek N6
-     (Auswahl aufheben nach N6 O3).
+     (Auswahl aufheben nach N6 O3 = b).
   Esc wird verbraucht, sobald eine Stufe greift (Web: `stopPropagation`, `Modal.tsx:84-96`). Neue
   `EscStep`-Varianten: `ClosePanel`, `LeaveZoom`, `CloseOverlay`.
 - **Dialoge** nach dem Muster von `ui/help.rs` (egui `Modal`): Hintergrund nimmt keine Eingaben, Tab
@@ -569,10 +576,25 @@ CREATE TABLE presets (
   updated_at   INTEGER NOT NULL
 );
 CREATE TABLE preset_builtin_tombstones (builtin_key TEXT PRIMARY KEY, deleted_at INTEGER NOT NULL);
--- meta (N6-Tabelle key/value): 'presets.defaults_version' = höchste angelegte Default-Version
+-- catalog_meta (N6-Tabelle key/value): 'presets.defaults_version' = höchste angelegte Default-Version
+CREATE TABLE batch_undo (                      -- höchstens eine Zeile: letzte Preset-Anwendung (O3 = b)
+  id           INTEGER PRIMARY KEY CHECK (id = 1),
+  preset_name  TEXT    NOT NULL,
+  image_count  INTEGER NOT NULL,
+  created_at   INTEGER NOT NULL
+);
+CREATE TABLE batch_undo_items (
+  image_id      INTEGER PRIMARY KEY REFERENCES images(id) ON DELETE CASCADE,
+  prev_state    TEXT,                          -- state_json vor dem Batch, NULL = kein Edit
+  prev_hash     TEXT,                          -- edit_hash vor dem Batch
+  prev_prov     INTEGER,                       -- provisional vor dem Batch
+  new_revision  INTEGER NOT NULL,              -- Revision nach dem Batch (Gültigkeitsprüfung)
+  new_sidecar_sha256 TEXT                      -- vom Batch geschriebene .lumen (nach dem Schreiben)
+);
 ```
 
-Kein Sortier-Index: wenige hundert Zeilen, `ORDER BY name COLLATE LUMEN_NATURAL, id` reicht.
+Kein Sortier-Index und keine Kollation (N6 hat keine, A49): `list()` liest die wenigen hundert Zeilen
+und sortiert in Rust mit `natural_cmp`, Gleichstand nach `id`.
 
 - **Ein JSON-Feld `body`** statt Spalten je Teil: es ist dasselbe Format wie YAML und Wire, Lesen und
   Schreiben laufen über serde (`PresetBody`, `deny_unknown_fields`), und künftige Teile
@@ -582,8 +604,8 @@ Kein Sortier-Index: wenige hundert Zeilen, `ORDER BY name COLLATE LUMEN_NATURAL,
   parst oder `validate_body` nicht besteht, wird in der Liste mit „Preset beschädigt“ gezeigt (nur
   Löschen und YAML-Export der Rohdaten sind möglich), nie still verworfen. `body_version` größer als
   bekannt → „Preset stammt aus einer neueren Lumen-Version“ (gleiche Einschränkung).
-- **Sortierung** wie `GET /presets?sort=name` (Standard): `natural_cmp` (N6 `LUMEN_NATURAL`,
-  Groß/Klein gefaltet, Zahlen natürlich), Gleichstand nach `id`. Damit gilt in der App **eine**
+- **Sortierung** wie `GET /presets?sort=name` (Standard): `natural_cmp` (N6 A9/A49,
+  Groß/Klein gefaltet, Zahlen natürlich, in Rust), Gleichstand nach `id`. Damit gilt in der App **eine**
   Sortierregel für Dateinamen und Presets. Entscheidung des Spec-Autors (Postgres-Kollation des Webs
   ist nicht festgelegt; frühere Fassung hatte eine eigene DIN-5007-Regel).
 - **Name eindeutig**, exakter Vergleich nach Trim (Postgres `uq_presets_user_name`, `models.py:70`).
@@ -603,7 +625,7 @@ Neue Datei `backend/schemas/default-presets.json` (Builder-Ruling 1, wandert mit
 ```
 
 - Optionales Feld `versionAdded` je Eintrag (fehlt = 1): die Default-Version, mit der das Preset dazukam
-  (Nachtragen nach C3). Die Datei-`version` ist das Maximum aller `versionAdded`.
+  (Nachtragen nach C3, Manuel O1 = c). Die Datei-`version` ist das Maximum aller `versionAdded`.
 - 20 Einträge in der Reihenfolge von `auth.py:39-245`, Werte **genau** wie dort (Tabelle in Anhang A,
   gegen `auth.py` nachgeprüft am 2026-12-05).
   Felder, die `auth.py` nicht setzt, fehlen auch in der JSON (Normalisieren beim Lesen). Kein Preset
@@ -668,8 +690,15 @@ den Fokus zu verlieren — der Knopf bleibt fokussierbar und tut nichts), Wische
 Touchscreen (≥ 50 px horizontal, |dx| ≥ |dy|, links = weiter, im Zoom aus; Mausrad blättert **nicht**,
 Spec-Autor: Rad ist auf Laptops zu empfindlich).
 
+**Fehlende und offline Bilder** bleiben in der Liste (N6 A71: N6 blendet „fehlt“ nicht aus; Filter
+wirken auf sie wie auf alle Bilder). Die Lupe überspringt sie beim Blättern **nicht** (sonst stimmte „Bild i von n“ nicht
+mehr mit dem Raster überein, und Bewerten aus dem Cache-Bild ist gewollt, Meta lebt im Katalog): sie
+zeigt das Cache-Bild bzw. den Platzhalter mit Hinweis „Datei fehlt“ bzw. „Laufwerk nicht verbunden“,
+kein Decode, kein Zoom, `loupe-edit` aus. Nur der Editor überspringt sie beim Blättern (N6 A65).
+Entscheidung des Spec-Autors.
+
 **Verlorenes Bild** (`Loupe.tsx:92-119`): verschwindet das aktuelle Bild nach einem Neuladen aus der
-Liste (Filter, Watcher meldet gelöscht und N6 blendet „fehlt“ per Filter aus), bleibt die Lupe am
+Liste (Filter nach eigener Meta-Änderung außerhalb der Sticky-Menge, Entfernen aus dem Katalog), bleibt die Lupe am
 selben Index, auf die Listenlänge geklemmt, nimmt diesen Nachbarn, setzt den Zoom zurück und sagt
 „Bild nicht mehr in der Liste – jetzt: <Dateiname>, Bild i von n“. Leere Liste → Lupe schließt, Fokus
 auf `library-heading` (Desktop-Verbesserung: im Web rendert `Loupe.tsx:121` dann nur nichts und der
@@ -680,7 +709,8 @@ Dialog bleibt leer offen).
 announce_patch(patch, 1))`; am letzten Bild nicht. Sonst Ansage `announce_patch` (N6-Pfad).
 
 **Editor**: `E` bzw. `loupe-edit` „Im Editor öffnen“ schließt die Lupe und öffnet den Editor mit dem
-aktuellen Bild. Bei `missing` aus, Titel „Datei fehlt – Ordner wieder verbinden“ (Desktop-Zusatz).
+aktuellen Bild. Bei `missing` aus, Titel „Datei fehlt – Ordner wieder verbinden“; bei offline
+Volume aus, Titel „Laufwerk nicht verbunden“ (Desktop-Zusatz).
 
 **Bildfläche und Quellen** (A3):
 1. **Sofortbild**, in dieser Reihenfolge, das erste vorhandene:
@@ -707,7 +737,7 @@ aktuellen Bild. Bei `missing` aus, Titel „Datei fehlt – Ordner wieder verbin
    `logic()`, JPEG auf `lumen-io`, Cache-Eintrag `developed`). Kein Decode, ein Render; nie während
    Blättern im Schnelltakt oder im Zoom. Das beschleunigt auch das Erneuern nach Batch-Apply für die
    Bilder, die man sich ansieht. Für **unbearbeitete** Bilder schreibt die Lupe nichts in den Cache
-   (N6 O5 a: Raster zeigt die Kamera-Vorschau).
+   (N6 O5 = a: Raster zeigt die Kamera-Vorschau).
 5. Edit-State: `load_edit(id)`; ohne Edit `default_edit_state(format, make, model, focal)`. Der Stand
    geht wie beim Laden im Editor durch `apply_edit_state` / `ImageEditState::normalized()` (Klemmen),
    damit Lupe und Editor dasselbe zeigen, auch für ungeklemmte Batch-Ergebnisse (Entscheidung des
@@ -814,8 +844,11 @@ Knopf → `CENTER_ANCHOR`. Zurück: Klick ohne Ziehen (< 4 px, |dx|+|dy|), `Z`, 
 Blättern (setzt zurück). Ansage „Zoom 1:1“ / „Eingepasst“ nur bei echtem Wechsel.
 
 **Maßstab**: ein Pixel des entwickelten Ausgabebildes (nach Crop und Drehung, `crop_output_size` der
-**vollen** Quelle) = ein physisches Bildschirmpixel (Arbeitsannahme O2). Bei Skalierung 150 % ist das
-Bild also kleiner als „1:1 in Punkten“.
+**vollen** Quelle) = ein **physisches** Bildschirmpixel (Manuel O2 = a). Bei Skalierung 150 % ist das
+Bild also kleiner als „1:1 in Punkten“ (wie Lightroom); auf 200-%-Schirmen wirkt es klein, dafür ist
+kein Pixel interpoliert. Folgen: Fläche, Anker (`scroll_for_anchor`/`anchor_for_scroll`) und
+Kachelplan rechnen in physischen Pixeln (`pixels_per_point`), Tests laufen bei `pixels_per_point`
+1,0/1,25/1,5/2,0. Das Web (CSS-Pixel) weicht hier bewusst ab.
 
 **Echtes 1:1 beim Zeichnen** (Entscheidung des Spec-Autors): Die Kachel-Textur wird mit
 `TextureOptions::NEAREST` gezeichnet, ihre Größe in Punkten = Pixel / `pixels_per_point`, und die
@@ -870,6 +903,28 @@ Größenänderung der Fläche bleibt der Anker.
 - Mehrere Zielgrößenwechsel (Fenster ziehen) → Kachel neu, Anker bleibt.
 
 **Zoom und Vorab-Laden**: im Zoom werden die Nachbarn weiter vorbereitet (nur Proxy-Ebene).
+
+### Editor: Zoom ab 100 % (Manuel O4 = a)
+
+Der native 1:1-Zoom gibt es nur in der Lupe. Der Editor behält Zoom/Schwenk aus N3 (vergrößerte
+Proxy-Pixel, reine Anzeige, kein Render), kennzeichnet es aber:
+- **Maß** `full_scale` = physische Bildschirmpixel je Pixel der **vollen** Ausgabe (nach Crop/Drehung,
+  gleiche Größe wie der Lupen-Maßstab, O2 = a), aus Zoom, eingepasster Größe und `pixels_per_point`
+  (reine Funktion `editor::view::full_scale`, getestet).
+- **„Vorschau“**: Ist `full_scale ≥ 1,0` und die Proxy-Quelle kleiner als die volle Quelle, zeigt die
+  Zoom-Anzeige der Werkzeugleiste neben der Prozentzahl (N3-Bedeutung unverändert) das Abzeichen
+  `editor-zoom-preview` „Vorschau“ (Titel „Ab 100 % zeigt der Editor eine vergrößerte Vorschau. Echte
+  1:1-Ansicht: In der Lupe 1:1 prüfen.“). Ist die Quelle nicht größer als der Proxy (kleines JPEG),
+  sind die Pixel echt, kein Abzeichen. Der AccessKit-Name der Zoom-Anzeige bekommt „, Vorschau“.
+- **„In der Lupe 1:1 prüfen“**: Befehl `builtin.view.loupe_1to1`, Knopf `editor-loupe-1to1` neben dem
+  Abzeichen (sichtbar ab `full_scale ≥ 1,0`), Menü „Ansicht → In der Lupe 1:1 prüfen“ (immer, mit Bild
+  im Katalog). Ablauf: Autosave flushen, Lupe am selben Bild öffnen (Liste = `display_ids` der
+  Bibliothek, wenn das Bild darin ist, sonst nur dieses Bild), sofort 1:1 mit dem Anker = Mitte des im
+  Editor sichtbaren Ausschnitts (in Ausgabe-UV umgerechnet). Schließen der Lupe (Esc, `loupe-close`)
+  kehrt in den Editor zurück, wenn sie von dort geöffnet wurde (Entscheidung des Spec-Autors).
+  Lose Dateien ohne Katalog-Eintrag: Befehl aus, Titel „Nur für Bilder im Katalog“; Bild fehlt/offline:
+  aus wie `loupe-edit`.
+- Kein Editor-Frame wird teurer (nur Anzeige + eine Zahl); die Editor-Gates bleiben unberührt.
 
 ### Vergleich
 
@@ -932,7 +987,7 @@ Tabelle `BINDINGS`, je Scope). In der Bibliothek steht „Bibliothek“ zuerst, 
 
 Danach folgen die Desktop-Zeilen ohne Web-Vorbild (Entscheidung des Spec-Autors): „? oder F1 —
 Tastenhilfe“ (das Web listet `?` nicht), die N6-Zeilen (`Strg+Umschalt+I`, `Strg+Umschalt+K`, `F5`,
-`Strg+A` nach N6 O3) und „Doppelklick — Lupe öffnen“.
+`Strg+A` nach N6 O3 = b) und „Doppelklick — Lupe öffnen“.
 
 Test: die 13 Web-Zeilen stehen wortgleich und in Web-Reihenfolge am Anfang des Abschnitts; jede
 Bindung der Scopes `Library` und `Loupe` ist genau einer Hilfezeile zugeordnet (Web-Zeile oder
@@ -1063,8 +1118,30 @@ Port `pages/BatchApplyModal.tsx` + `presets.py:366-486`:
 - Größe: beliebig viele Bilder, eine Transaktion; ab 300 ms Laufzeit zeigt der Dialog einen
   Fortschrittsbalken `batch-progress` (Plugin-Spec-Schwelle), kein Abbrechen (Transaktion ist kurz,
   Ziel ≤ 1,5 s für 1000 Bilder; Dateischreiben und Vorschaubilder laufen danach).
-- Rückgängig: Offen O3 (Arbeitsannahme b: Toast mit „Rückgängig“ **plus** zeitlich unbegrenzter
-  Menüeintrag, WCAG 2.2.1).
+- **Rückgängig der letzten Preset-Anwendung** (Manuel O3 = b):
+  - `apply_batch` schreibt in derselben Transaktion den Rückgängig-Datensatz (`batch_undo` +
+    `batch_undo_items`: vorheriger Stand je Bild bzw. „kein Edit“, Revision nach dem Batch) und ersetzt
+    dabei einen älteren. Er liegt im Katalog und überlebt einen Neustart.
+  - **Toast** `batch-toast` mit Knopf `batch-toast-undo` „Rückgängig“, 8 s sichtbar (bei Zeiger oder
+    Fokus auf dem Toast angehalten). **Menü** „Bearbeiten → Preset-Anwendung rückgängig“
+    (`builtin.presets.batch_undo`) **ohne Zeitgrenze** (WCAG 2.2.1), Titel „„<Preset>“ auf N Bilder
+    rückgängig machen“; aus ohne gültigen Datensatz.
+  - **Gültig bis zur nächsten Katalog-Änderung eines dieser Bilder**: Prüfung je Bild
+    `edits.revision = new_revision` (jede Bearbeitung im Editor, ein weiterer Batch, eine übernommene
+    fremde `.lumen` erhöht die Revision); ein entferntes Bild löscht den Datensatz (Kaskade).
+    Bewertung/Label/Markierung zählen nicht, weil Rückgängig sie nicht berührt (Entscheidung des
+    Spec-Autors zur Lesart von „Katalog-Änderung“). Ein ungültiger Datensatz wird beim nächsten
+    Prüfen gelöscht, Menüeintrag aus.
+  - **Ablauf**: eine Transaktion `BEGIN IMMEDIATE`; Revisionen prüfen, sonst nichts ändern und
+    `batch-error`/Toast „Rückgängig nicht mehr möglich – mindestens ein Bild wurde inzwischen geändert.“;
+    je Bild mit vorherigem Stand → `state_json`/`edit_hash`/`provisional` zurück, `revision + 1`,
+    `pending_writes('sidecar')`; je Bild ohne vorherigen Stand → Zeile `edits` löschen (zurück zu „kein
+    Edit“), offene `pending_writes('sidecar')` verwerfen, und die vom Batch geschriebene `.lumen` nur
+    dann löschen, wenn ihre SHA-256 noch `new_sidecar_sha256` ist (Lumens eigene Datei; sonst bleibt sie);
+    Datensatz löschen; `COMMIT`; danach `EditChanged` je Bild. Vorschaubilder: Bilder ohne Edit zurück
+    auf die eingebettete Vorschau (N6 O5 = a), die anderen über `ThumbRenderer` erneuert.
+  - Ansage und Toast „Preset-Anwendung rückgängig gemacht (N Bilder)“. Kein Wiederherstellen. Die
+    ruhende Editor-Sitzung lädt wie nach einem Batch neu (Revision bzw. Zeile weg).
 
 ## Tastenbelegung (neu in N7)
 
@@ -1085,7 +1162,8 @@ Port `pages/BatchApplyModal.tsx` + `presets.py:366-486`:
 
 Unverändert aus N6: `0`–`5`, `6`–`9`, `P`/`X`/`U`, `E`, `?`/F1 im Scope `Library`; Buchstaben dort
 ignorieren ab N7 Umschalt (Sperrregel 2). Menü-only: `builtin.presets.import_yaml`,
-`builtin.presets.export_yaml`, `builtin.presets.batch_apply`, `builtin.presets.batch_undo` (O3 b),
+`builtin.presets.export_yaml`, `builtin.presets.batch_apply`, `builtin.presets.batch_undo` (O3 = b),
+`builtin.view.loupe_1to1` (O4 = a, auch Knopf `editor-loupe-1to1`),
 `builtin.library.auto_advance` (Umschalter, gleicher Zustand wie die Checkbox). Der vorhandene
 Keymap-Konflikttest prüft je Scope (gleicher Akkord in verschiedenen Scopes ist erlaubt: `Strg+Z` =
 Undo im Editor, `Z` = Zoom in der Lupe; `0` im Editor ≠ Sterne in der Bibliothek).
@@ -1116,6 +1194,8 @@ Web-Namen:
 - Batch: `batch-apply-modal`, `batch-preset-select`, `batch-apply-confirm`, `batch-error`; neu (ohne
   Web-Vorbild, in `ids.rs` als Desktop-ID markiert): `batch-cancel`, `batch-progress`,
   `batch-toast-undo`.
+- Editor (O4 = a, Desktop-IDs): `editor-zoom-preview` (Abzeichen „Vorschau“), `editor-loupe-1to1`
+  („In der Lupe 1:1 prüfen“).
 
 Weitere Regeln:
 - Kachel-/Zeilenname bleibt `image_aria_label` (N6): „Datei, n Sterne[, Label X][, Ausgewählt|Abgelehnt]“.
@@ -1191,12 +1271,14 @@ Manuel dran, bevor weitergebaut wird.
 
 ## Windows
 
-- Pfade: `%LOCALAPPDATA%\Lumen\catalog.sqlite` (N6 A4), YAML-Dateidialog mit Filter „YAML-Profil
+- Pfade: Katalog `%LOCALAPPDATA%\Lumen\catalog.sqlite` (N6 A4), Cache `%LOCALAPPDATA%\Lumen\cache`,
+  `settings.toml` (inkl. `[presets] last_dir`) im N3-Konfigordner; nie `%APPDATA%` (Roaming-Profil,
+  N6 A4). YAML-Dateidialog mit Filter „YAML-Profil
   (*.yaml;*.yml)“, Gerätenamen-Regel beim Exportnamen, atomares Umbenennen mit `MoveFileExW`
   (`std::fs::rename` ersetzt unter Windows vorhandene Dateien; offen gehaltene Zieldatei → Fehlertext).
 - Tasten: AltGr = Strg+Alt → keine Einzeltaste ausgelöst (`@` auf deutscher Tastatur ist AltGr+Q);
   Ziffernblock ohne NumLock liefert Pfeile/Pos1 → werden wie Pfeile behandelt.
-- HiDPI 125 %/150 %: 1:1 in physischen Pixeln (O2), Fläche und Kachel in physischen Pixeln rechnen
+- HiDPI 125 %/150 %: 1:1 in physischen Pixeln (O2 = a), Fläche und Kachel in physischen Pixeln rechnen
   (`pixels_per_point`), Kachel mit `NEAREST` und auf das Pixelraster gerundet zeichnen (1:1-Zoom).
 - `build-windows.sh`: neue Testbinaries in `PFLICHT_TESTS` (lumen-core `keys_library`, `loupe`,
   `presets`, `batch`, `default_presets`; lumen-gpu `view_window`; lumen-catalog `presets`, `batch`; App-
@@ -1217,7 +1299,9 @@ Manuel dran, bevor weitergebaut wird.
   Ausweichordner, `.bak`; nach dem Schreiben merkt der Katalog `sidecar_*`).
 - Presets stehen nie in Begleitdateien; ein Edit-State merkt sich kein Preset.
 - Meta aus Lupe/Vergleich (Sterne/Label/Markierung) geht über den N6-Pfad `set_meta` und damit in XMP,
-  wenn `import.xmp_write` an ist (N6 O1, Empfehlung: Standard aus). N7 schreibt kein XMP selbst.
+  wenn `import.xmp_write` an ist (N6 O1 = b: **Standard an**, nur `xmp:Rating`/`xmp:Label` in
+  `<base>.xmp`, nie auf Karten). N7 schreibt kein XMP selbst; Batch-Apply und sein Rückgängig ändern
+  nur Edits und damit nie XMP.
   Edits nie XMP.
 - Lupe und Vergleich schreiben beim bloßen Ansehen nie eine Begleitdatei (auch nicht, wenn die
   Objektivprofil-Automatik einen Standard-Stand erzeugt; der Standard-Stand ist nur Anzeige).
@@ -1286,10 +1370,15 @@ Manuel dran, bevor weitergebaut wird.
 
 **lumen-catalog**
 - Migration 001 → 002 auf leerem und auf befülltem N6-Katalog (Sicherung entsteht, `user_version` 2).
-- `seed_defaults`: idempotent, Tombstone verhindert Wiederbelebung, Namenskonflikt → „(Lumen)“, dann
-  „(Lumen 2)“, Versionserhöhung trägt nur neue nach, `meta.presets.defaults_version`.
-- CRUD: Name eindeutig (exakt), Trim, Sortierung `LUMEN_NATURAL`, beschädigte Zeile, Zeile aus neuerer
-  Version.
+- `seed_defaults` (O1 = c): idempotent, Tombstone verhindert Wiederbelebung, geändertes Default wird
+  bei Versionserhöhung nicht überschrieben, Namenskonflikt → „(Lumen)“, dann „(Lumen 2)“,
+  Versionserhöhung trägt nur neue nach, `catalog_meta.presets.defaults_version`.
+- CRUD: Name eindeutig (exakt), Trim, Sortierung `natural_cmp` in Rust, beschädigte Zeile, Zeile aus
+  neuerer Version.
+- `batch_undo` (O3 = b): Datensatz entsteht in der Batch-Transaktion und ersetzt den alten; Rückgängig
+  stellt Stände bzw. „kein Edit“ wieder her (alles oder nichts); nach Editor-Änderung eines Bildes,
+  weiterem Batch oder Entfernen ungültig; Meta-Änderung lässt ihn gültig; eigene `.lumen` mit passender
+  SHA-256 gelöscht, geänderte bleibt; überlebt Neustart.
 - `upsert_edit` mit `expected_revision`: passt / veraltet / Zeile fehlt / Zeile existiert schon.
 - `apply_batch`: alles oder nichts (Fehler beim 500. von 1000 → 0 geschrieben, auch keine
   `pending_writes`), Revisionen, Konflikt bei paralleler Änderung, `edit_hash` = N6-A13-Hash,
@@ -1313,13 +1402,20 @@ Manuel dran, bevor weitergebaut wird.
   Interaction-Ereignis bei jedem Blättern.
 - Zoom: `Z`/Knopf/Klick-Anker, Esc-Reihenfolge (Zoom, dann Dialog), Ziehen ≥ 4 px verschiebt, Klick
   zurück, „Original wird dekodiert …“ bis `Full`, Zeichenrechteck auf dem physischen Pixelraster bei
-  `pixels_per_point` 1,25 und 1,5.
+  `pixels_per_point` 1,25, 1,5 und 2,0 (ein Bildpixel = ein physisches Pixel, O2 = a).
+- Lupe mit fehlendem/offline Bild in der Liste: wird nicht übersprungen, Hinweis, kein Decode,
+  `loupe-edit` aus; Editor-Blättern überspringt es (N6 A65).
+- Editor-Zoom (O4 = a): `editor-zoom-preview` erst ab `full_scale ≥ 1,0` und nur bei Proxy < Quelle;
+  `editor-loupe-1to1` öffnet die Lupe gezoomt am Ausschnitt-Mittelpunkt, Esc kehrt in den Editor
+  zurück; lose Datei → Befehl aus.
 - Vergleich: Knopf aus ohne `pair`, IDs je Bild, keine Einzeltasten, Esc + Fokus zurück.
 - Preset-Dialog: alle IDs, Anwenden-Panel (Defaults bei jedem Öffnen, Bestätigen aus ohne Gruppe, Esc
   nur Panel), Speichern/Fehlertexte, Überschreiben, Löschen zweistufig mit Fokus auf
   `preset-dialog-title` danach, Import (danach `loaded`)/Export mit Fake-Dialog und Scratch-Ordner.
 - Batch: IDs, Titel Singular/Plural, Fehler lässt Dialog offen, Toast, Auswahl danach leer, Vorschauen
-  als veraltet; Editor-Sitzung lädt nach Batch neu; `EditConflict` → Katalogstand + Undo-Schritt.
+  als veraltet; Editor-Sitzung lädt nach Batch neu; `EditConflict` → Katalogstand + Undo-Schritt;
+  `batch-toast-undo` nach 8 s weg, Menü `builtin.presets.batch_undo` danach weiter aktiv, nach
+  Editor-Änderung eines betroffenen Bildes aus.
 - Suggestion: Banner aus dem Readback der entwickelten Ausgabe, Anwenden über `builtin_key`,
   umbenanntes Preset weiter gefunden, gelöschtes → Fehlertext.
 - `strings_only.rs`, `ui_ids.rs` grün.
@@ -1349,66 +1445,19 @@ Editor bei 100 %, der den Proxy vergrößert), Windows-Selbsttest.
 - [ ] Alle Einzeltasten wie im Web; Einstellung aus → nur Pfeile in der Lupe; nichts löst im
       Preset-Namensfeld aus.
 - [ ] Neuer Katalog hat die 20 Default-Presets (Namen und Werte = Anhang A); gelöschtes Default kommt
-      nach Neustart nicht wieder.
+      nach Neustart nicht wieder; mit einer Test-JSON `version: 2` (ein neues Default) wird nur das
+      neue nachgetragen, ein überschriebenes Default bleibt unverändert (O1 = c).
 - [ ] Ein im Web exportiertes YAML-Profil importiert in der App und ergibt nach Anwenden mit
       Default-Gruppen denselben Edit-State wie im Web (Vergleich JSON); App-Export → Web-Import klappt.
 - [ ] Batch-Apply auf 200 Bilder: alle Edits und `.lumen`-Dateien geschrieben, Vorschauen als
       veraltet markiert und danach (sichtbare zuerst) erneuert, Dauer bis zur letzten Vorschau
       berichtet; provozierter Fehler → nichts geschrieben; App nach COMMIT hart beendet →
-      Begleitdateien entstehen beim nächsten Start.
+      Begleitdateien entstehen beim nächsten Start. Danach „Bearbeiten → Preset-Anwendung rückgängig“
+      (nach Ablauf des Toasts): alle 200 Bilder wieder im vorigen Stand bzw. ohne Edit (O3 = b).
+- [ ] Editor ab 100 % zeigt „Vorschau“; „In der Lupe 1:1 prüfen“ springt in die gezoomte Lupe am
+      selben Ausschnitt (O4 = a).
 - [ ] Smart-Suggestion auf einem Porträt (Brennweite 85 mm) erscheint und wendet „Portrait“ an.
 - [ ] Orca-Durchlauf und Windows-Selbsttest (inkl. Lupen-Schritt) dokumentiert.
-
-## Offen für Manuel
-
-**O1 · Default-Presets bei späteren App-Versionen** (ändert Seeding, Tabelle, Suggestion-Lookup)
-- (a) Einmal anlegen, nie wieder anfassen (Web). Neue Defaults späterer Versionen erreichen bestehende
-  Kataloge nie.
-- (b) Eingebaute, schreibgeschützte Presets im Programm (nicht in der Tabelle), „Duplizieren“ zum Ändern;
-  nicht löschbar, nur ausblendbar. Smart-Suggestion findet sie immer.
-- (c) Wie (a) plus `builtin_key`: spätere Versionen tragen nur neue Defaults nach; gelöschte bleiben weg
-  (Tombstone), geänderte werden nie überschrieben.
-- **Empfehlung (c)**: Web-Gefühl (Defaults sind normale, änderbare Presets) und trotzdem erreichen neue
-  Defaults alte Kataloge. Kosten: eine Tombstone-Tabelle, ~50 Zeilen.
-
-**O2 · Was heißt „1:1“?** (ändert Kachelgrößen, Anker-Rechnung, Tests)
-- (a) Ein Bildpixel = ein **physisches** Bildschirmpixel (echte 100 %, Lightroom-Gefühl auf HiDPI).
-- (b) Ein Bildpixel = ein logischer Punkt (Web: CSS-Pixel; auf 150 % also 1,5× vergrößert).
-- **Empfehlung (a)**: Zweck ist die Schärfe-/Rauschbeurteilung (N5); bei (b) wäre jedes Bild auf
-  HiDPI-Laptops schon interpoliert. Bei (a) wirkt das Bild auf 200-%-Schirmen klein; das ist bei
-  Lightroom genauso.
-
-**O3 · Batch-Apply rückgängig machen** (ändert Batch-Pfad und Toast)
-- (a) Nein, wie Web.
-- (b) Rückgängig für die **letzte** Preset-Anwendung: Toast mit „Rückgängig“ (`batch-toast-undo`,
-  8 s) **und** Menüeintrag „Bearbeiten → Preset-Anwendung rückgängig“ (`builtin.presets.batch_undo`)
-  ohne Zeitgrenze (WCAG 2.2.1: ein Knopf, der nach 8 s verschwindet, braucht einen Weg ohne
-  Zeitdruck). Gilt bis zur nächsten Katalog-Änderung eines dieser Bilder: stellt die vorigen
-  Edit-States (bzw. „kein Edit“) in einer Transaktion wieder her (Revisionsprüfung, `pending_writes`),
-  Begleitdateien folgen.
-- (c) Volle Katalog-Undo-Historie (alle Bibliotheksaktionen).
-- **Empfehlung (b)**: ein falsches Preset auf 300 Bilder ist sonst nur mühsam zu reparieren; (c) ist
-  eigener Umfang (N6/N10).
-
-**O4 · Nativer 1:1-Zoom auch im Editor?** (ändert Umfang deutlich; N3-Spec L343-345 hatte „1:1-Zoom
-kommt mit N7“ geschrieben)
-- (a) Nur die Lupe bekommt den nativen 1:1-Zoom. Der Editor bleibt bei vergrößerten Proxy-Pixeln ab
-  100 %; in der Zoom-Anzeige des Editors steht ab 100 % „Vorschau“ (ehrliche Kennzeichnung), und ein
-  Knopf/Befehl „In der Lupe 1:1 prüfen“ springt zur Lupe am selben Bild. Nativer Editor-Zoom später
-  (frühestens N8, dort entsteht ohnehin der Kachel-Export auf derselben `ViewWindow`-Naht).
-- (b) Auch der Editor rendert ab 100 % über `ViewWindow`-Kacheln aus dem vollen Decode: dazu
-  Kachelpfad im Editor-Viewport, Crop-/Masken-Overlays in Kachel-Koordinaten, Reglerzug auf der Kachel
-  samt Drag-Proxy-Regeln und eigene Frame-Gates. Großer zusätzlicher Arbeitsblock in N7.
-- (c) Wie (b), aber im Editor nur als Standbild: beim Zoom ≥ 100 % wird nach 250 ms Ruhe eine native
-  Kachel gerechnet; während des Reglerzugs zeigt er den vergrößerten Proxy. Mittlerer Aufwand,
-  Overlays bleiben in Proxy-Koordinaten.
-- **Empfehlung (a)**: Die Beurteilung von Schärfe und Rauschen ist der Zweck (N5 Punkt 6), und die
-  Lupe leistet genau das; (b) verdoppelt das Risiko für die knappen Editor-Frame-Gates (`edit_p95`
-  Marge 0,2–0,5 ms). Die Abnahme vergleicht 1:1 deshalb mit einem Vollauflösungs-Render, nicht mit dem
-  Editor.
-
-Bezug zu N6: Ob unbearbeitete RAWs in der Lupe vom Kamera-Look zum Lumen-Look umspringen, entscheidet
-Manuel bei **N6 O5** (Vorschaubild unbearbeiteter RAWs); N7 folgt dieser Antwort ohne eigene Frage.
 
 ## Entscheidungen Manuel
 
@@ -1426,6 +1475,26 @@ Aus dem Auftrag für N6/N7 (verbindlich):
 4. N6 = ein zentraler SQLite-Katalog; `.lumen` bleibt und wird weiter geschrieben; XMP nur für
    Bewertungen/Labels (N6), Edits nie XMP.
 5. Manuel entscheidet offene Fragen; der Spec-Autor entscheidet Builder-Details selbst und markiert sie.
+
+Antworten auf O1…O4 vom 2026-12-05 (bindend):
+
+6. **O1 = c · Default-Presets mit `builtin_key` und Tombstones.** Die 20 Defaults sind normale,
+   änderbare Presets mit stabilem `builtin_key`; spätere App-Versionen tragen nur neue Defaults nach
+   (`versionAdded`, `catalog_meta.presets.defaults_version`), gelöschte bleiben gelöscht
+   (`preset_builtin_tombstones`), geänderte werden nie überschrieben. Folgen: Tombstone-Tabelle in
+   Migration 002, Smart-Suggestion sucht per `builtin_key`, Abschnitte „Default-Presets anlegen (C3)“
+   und „Datenquelle“.
+7. **O2 = a · 1:1 = ein Bildpixel je physischem Bildschirmpixel.** Folgen: Lupen-Zoom, Anker und
+   Kachelplan rechnen in physischen Pixeln, Zeichnen mit `NEAREST` auf dem physischen Raster; auf
+   HiDPI wirkt 1:1 kleiner als im Web (CSS-Pixel), wie Lightroom.
+8. **O3 = b · Rückgängig der letzten Preset-Anwendung** per Toast (`batch-toast-undo`, 8 s) **und**
+   Menüeintrag ohne Zeitgrenze (`builtin.presets.batch_undo`), gültig bis zur nächsten
+   Katalog-Änderung eines der betroffenen Bilder. Folgen: Tabellen `batch_undo`/`batch_undo_items` in
+   Migration 002, Abschnitt „Batch-Apply → Rückgängig“; keine allgemeine Katalog-Undo-Historie.
+9. **O4 = a · Nativer 1:1 nur in der Lupe.** Der Editor zeigt ab 100 % „Vorschau“ und bietet „In der
+   Lupe 1:1 prüfen“ (`builtin.view.loupe_1to1`). Folgen: kein Editor-Kachelpfad in N7 (frühestens N8),
+   Editor-Gates unberührt, Abschnitt „Editor: Zoom ab 100 %“; die Abnahme vergleicht 1:1 mit einem
+   Vollauflösungs-Render, nicht mit dem Editor.
 
 ## Entscheidungen des Spec-Autors (zum Gegenlesen)
 
@@ -1457,7 +1526,7 @@ Aus dem Auftrag für N6/N7 (verbindlich):
    (`apply_edit_state`); im Editor-Dialog klemmt `apply_profile_groups` wie `store.ts`.
 10. **Preset-Body als ein JSON-Feld** mit `body_version`; Spalten `remote_id`/`genre`/`description` für
     N9 schon angelegt, leer.
-11. **Preset-Sortierung `natural_cmp`** (N6 `LUMEN_NATURAL`, eine Regel für Dateinamen und Presets),
+11. **Preset-Sortierung `natural_cmp`** in Rust (N6 A9/A49, eine Regel für Dateinamen und Presets),
     Gleichstand nach `id`; Name exakt eindeutig. Ersetzt die frühere DIN-5007-Regel und die Spalte
     `sort_key`.
 12. **Kein Preset-Kontingent** lokal.
@@ -1482,7 +1551,7 @@ Aus dem Auftrag für N6/N7 (verbindlich):
     `StageEvent::Preview`; eigener Lupen-Textur-Platz.
 24. **„Vorschau veraltet“ nur bei anderem `edit_hash`**, nie für die Kamera-Vorschau unbearbeiteter
     Bilder; die Lupe frischt Vorschaubilder **bearbeiteter** Bilder über den N6-Weg „Editor-Rendern“
-    auf (nach 2 s auf dem Bild), unbearbeitete nie (N6 O5 a).
+    auf (nach 2 s auf dem Bild), unbearbeitete nie (N6 O5 = a).
 25. **Lupe rendert in Proxy-Ausgabegröße** wie der Editor (`Target::Full`), egui skaliert; kein
     Herunterrendern auf die Bildfläche (Aliasing, anderer Look). Erledigt die frühere Builder-Frage
     zur Texturgröße.
@@ -1504,6 +1573,13 @@ Aus dem Auftrag für N6/N7 (verbindlich):
 35. **Web-Details übernommen**: Auswahl nach Batch-Erfolg leer; Fokus auf `preset-dialog-title` nach
     dem Löschen; importiertes Preset wird im Editor `loaded`; Vergleich bricht bei < 640 logischen
     Punkten Breite um. Desktop-Verbesserung markiert: leere Liste schließt die Lupe.
+36. **Fehlende/offline Bilder in der Lupe** werden nicht übersprungen (N6 A71: sie bleiben sichtbar),
+    nur der Editor überspringt sie (N6 A65); „Bild i von n“ bleibt gleich dem Raster.
+37. **„In der Lupe 1:1 prüfen“** öffnet die Lupe gezoomt am Ausschnitt-Mittelpunkt des Editors, Esc
+    kehrt in den Editor zurück; Liste = `display_ids`, sonst nur dieses Bild.
+38. **Batch-Rückgängig**: „Katalog-Änderung“ = Edit-Revision oder Entfernen, nicht Meta; Datensatz im
+    Katalog (überlebt Neustart); nur Lumens eigene `.lumen` (SHA-256 gleich) wird beim Zurück zu „kein
+    Edit“ gelöscht.
 
 ## Offen für den Builder
 
@@ -1537,7 +1613,8 @@ Entscheidet der Builder und trägt es im N7-Ledger ein:
 6. App: Esc-Stapel, `CommandEnv.surface`, Tastentabelle/Hilfe, `library-announce`-Platzierung.
 7. App: Lupe (Cache, Live, Prefetch), dann Zoom, dann Vergleich.
 8. App: Preset-Dialog, Schritt-Checkboxen, YAML (FileDialogPort), Suggestion-Banner.
-9. App: Batch-Dialog, Toast, (O3 b) Rückgängig.
+9. App: Batch-Dialog, Toast, Rückgängig (O3 = b, inkl. `batch_undo`-Tabellen aus Migration 002),
+   Editor-Abzeichen „Vorschau“ + `builtin.view.loupe_1to1` (O4 = a).
 10. `LUMEN_DIAG=loupe`, Windows-Check, Selbsttest-Schritt, Abnahme.
 
 ## Anhang A · Default-Presets (Werte aus `backend/app/auth.py:39-245`)
