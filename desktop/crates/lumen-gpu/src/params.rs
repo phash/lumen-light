@@ -3,6 +3,7 @@
 //! Einziger Eingangsvertrag ist das typisierte `Adjustments` (Ruling 6).
 //! JSON wird mit serde gelesen (`deny_unknown_fields`), nie von Hand.
 
+use crate::denoise::NoiseModel;
 use bytemuck::{Pod, Zeroable};
 use lumen_core::adjustments::{Adjustments, HSL_SIGMA, HslAxis, normalize_process_version};
 use lumen_core::lens::{LensCorrection, clamp_lens};
@@ -35,6 +36,8 @@ pub struct DevelopParams {
     /// Lokale Masken in Store-Reihenfolge; `pack_masks` sortiert nach Art
     /// (`Masks`, Bindung 6).
     pub masks: Vec<MaskInstance>,
+    /// Rauschmodell des Entrauschens (N5 Task 5); `None` = keins.
+    pub noise: Option<NoiseModel>,
 }
 
 impl DevelopParams {
@@ -48,6 +51,7 @@ impl DevelopParams {
             bypass: false,
             geometry: Geometry::default(),
             masks: Vec::new(),
+            noise: None,
         }
     }
 
@@ -67,6 +71,11 @@ impl DevelopParams {
     /// Gleiche Regler mit den Masken `m`.
     pub fn with_masks(self, m: Vec<MaskInstance>) -> Self {
         DevelopParams { masks: m, ..self }
+    }
+
+    /// Gleiche Regler mit dem Rauschmodell `n`.
+    pub fn with_noise(self, n: Option<NoiseModel>) -> Self {
+        DevelopParams { noise: n, ..self }
     }
 }
 
@@ -343,6 +352,13 @@ pub fn detail_active(a: &Adjustments) -> bool {
     a.sharpness > STAGE_THRESHOLD || a.local_contrast.abs() > STAGE_THRESHOLD
 }
 
+/// `true`, wenn das Entrauschen (Luminanz oder Farbe) aktiv ist (Schwelle
+/// wie die Detail-Stufen, `> 0.001`); `noiseReductionDetail` allein
+/// schaltet nichts ein (N5 Task 5).
+pub fn denoise_active(a: &Adjustments) -> bool {
+    a.noise_reduction > STAGE_THRESHOLD || a.noise_reduction_color > STAGE_THRESHOLD
+}
+
 /// Stufen, die `a` im WebGL aktiviert, die das WGSL aber noch nicht hat.
 /// Leer = das WGSL rendert `a` wie der WebGL-Renderer.
 ///
@@ -476,6 +492,33 @@ mod tests {
             a.highlight_recovery = 1.0;
             a.noise_reduction = 1.0;
         })));
+    }
+
+    #[test]
+    fn entrauschen_schwellen() {
+        // Wie die Detail-Stufen: aktiv bei > 0.001, Luminanz oder Farbe.
+        assert!(!denoise_active(&Adjustments::new_image()));
+        assert!(!denoise_active(&mit(|a| a.noise_reduction = 0.001)));
+        assert!(denoise_active(&mit(|a| a.noise_reduction = 0.0011)));
+        assert!(!denoise_active(&mit(|a| a.noise_reduction_color = 0.001)));
+        assert!(denoise_active(&mit(|a| a.noise_reduction_color = 0.0011)));
+        // Detail allein schaltet nichts ein.
+        assert!(!denoise_active(&mit(|a| a.noise_reduction_detail = 1.0)));
+        assert!(!denoise_active(&mit(|a| a.sharpness = 1.0)));
+    }
+
+    #[test]
+    fn from_adjustments_ohne_rauschmodell() {
+        let p = DevelopParams::from_adjustments(&mit(|a| a.noise_reduction = 0.5));
+        assert_eq!(p.noise, None);
+        let m = crate::denoise::NoiseModel {
+            sigma: [[0.01; crate::denoise::NOISE_CLASSES]; 3],
+            ref_long_edge: 6048,
+        };
+        let mit_modell = p.clone().with_noise(Some(m));
+        assert_eq!(mit_modell.noise, Some(m));
+        assert_eq!(mit_modell.adjustments, p.adjustments);
+        assert_eq!(mit_modell.with_noise(None), p);
     }
 
     #[test]

@@ -75,7 +75,7 @@ fn prelude_literal<'a>(prelude: &'a str, name: &str, typ: &str) -> &'a str {
 fn prelude_hat_alle_konstanten() {
     let prelude = wgsl_prelude();
     let table = codegen_table();
-    assert_eq!(table.len(), 37, "Eintraege in der Codegen-Tabelle");
+    assert_eq!(table.len(), 39, "Eintraege in der Codegen-Tabelle");
     for c in &table {
         match *c {
             WgslConst::F32(name, x) => {
@@ -106,7 +106,7 @@ fn prelude_hat_alle_konstanten() {
     let mut names: Vec<&str> = table.iter().map(name_of).collect();
     names.sort_unstable();
     names.dedup();
-    assert_eq!(names.len(), 37, "doppelte Namen in der Codegen-Tabelle");
+    assert_eq!(names.len(), 39, "doppelte Namen in der Codegen-Tabelle");
 }
 
 #[test]
@@ -124,6 +124,30 @@ fn prelude_masken_plaetze() {
             "{zeile:?} fehlt im Prelude"
         );
     }
+}
+
+#[test]
+fn denoise_konstanten_im_prelude() {
+    // N5 Ruling 16: der Shader kennt nur Klassen- und Stufenzahl; Faktoren,
+    // Gains und E0 rechnet die CPU in die Stufen-Uniforms.
+    let prelude = wgsl_prelude();
+    for zeile in [
+        "const NOISE_CLASSES: u32 = 8u;",
+        "const DENOISE_LEVELS: u32 = 5u;",
+    ] {
+        assert_eq!(
+            prelude.lines().filter(|l| l.trim() == zeile).count(),
+            1,
+            "{zeile:?} fehlt im Prelude"
+        );
+    }
+    assert_eq!(lumen_gpu::NOISE_CLASSES, 8);
+    assert_eq!(lumen_gpu::DENOISE_LEVELS, 5);
+    assert_eq!(
+        codegen_table().len(),
+        39,
+        "Eintraege in der Codegen-Tabelle"
+    );
 }
 
 #[test]

@@ -24,8 +24,12 @@
 //! der Pass `detail-cache` je Quelle `avg4` und `gauss5x5(Y)` in einen
 //! gecachten `Rgba32Float`-Detail-Cache (`detail`, Bindung 9) fuer Schaerfen
 //! (7d) und lokalen Kontrast (7e); beide Caches teilen den LRU aus `lru`.
+//! Seit N5 Task 5 schaetzt `denoise::estimate_noise` auf der CPU das
+//! Rauschmodell (`NoiseModel`, sigma je Helligkeitsklasse und Kanal) fuer das
+//! Starlet-Entrauschen; `DevelopParams::noise` traegt es in den Render.
 
 pub mod adapter;
+pub mod denoise;
 mod detail;
 mod device;
 mod error;
@@ -43,6 +47,10 @@ mod timer;
 mod variant;
 
 pub use adapter::{AdapterSummary, is_software_adapter};
+pub use denoise::{
+    DENOISE_LEVELS, MIN_CLASS_SAMPLES, NOISE_CLASSES, NoiseModel, class_of, estimate_noise,
+    starlet_guide_factors, starlet_noise_factors,
+};
 pub use detail::DETAIL_CACHE_FORMAT;
 pub use device::{__quelltexel, Gpu, SourceTexture, TIMER_FEATURES};
 pub use error::GpuError;
@@ -51,7 +59,7 @@ pub use mask_effect::{MASK_EFFECT_ENTRIES, MASK_EFFECT_FORMAT};
 pub use masks::{LINEAR_BASE, MASK_SLOTS, MaskSlot, Masks, RADIAL_BASE, RASTER_BASE, pack_masks};
 pub use params::{
     DevelopParams, Geo, Geometry, HSL_CENTERS, HSL_LUT_SIZE, HslLut, PendingStage, STAGE_THRESHOLD,
-    Uniforms, detail_active, flag, output_size, pending_stages,
+    Uniforms, denoise_active, detail_active, flag, output_size, pending_stages,
 };
 pub use pipeline::{
     __build_detail_cache_pipeline, __build_mask_effect_pipeline, __warte_auf_abbildung, Developer,

@@ -16,6 +16,7 @@ use lumen_core::lens::{DISTORTION_GAIN, TCA_GAIN, VIGNETTE_GAIN};
 use lumen_core::mask::{MAX_LINEAR_MASKS, MAX_RADIAL_MASKS};
 use lumen_core::tonemap::{TEMP_GAIN, TINT_GAIN, TONEMAP_SHADER_CONSTANTS};
 
+use crate::denoise::{DENOISE_LEVELS, NOISE_CLASSES};
 use crate::masks::{LINEAR_BASE, MASK_SLOTS, RADIAL_BASE, RASTER_BASE};
 use crate::params::flag;
 
@@ -42,10 +43,12 @@ fn u32_of(n: usize, name: &str) -> u32 {
     u32::try_from(n).unwrap_or_else(|_| panic!("{name} = {n} passt nicht in u32"))
 }
 
-/// Alle Konstanten, die der Shader aus lumen-core bekommt (37 Eintraege;
+/// Alle Konstanten, die der Shader aus lumen-core bekommt (39 Eintraege;
 /// die Masken-Plaetze `MASK_SLOTS`, `LINEAR_BASE`, `RADIAL_BASE` und das
 /// noch ungenutzte `RASTER_BASE` der Raster-Naht seit N4, die Bits von
-/// `Params.flags` (`FLAG_*`, `params::flag`) seit N5).
+/// `Params.flags` (`FLAG_*`, `params::flag`) seit N5, `NOISE_CLASSES` und
+/// `DENOISE_LEVELS` des Entrauschens seit N5 Task 5; Faktoren, Gains und
+/// E0 rechnet die CPU in die Stufen-Uniforms, Ruling 16).
 pub fn codegen_table() -> Vec<WgslConst> {
     let mut t: Vec<WgslConst> = TONEMAP_SHADER_CONSTANTS
         .iter()
@@ -81,6 +84,8 @@ pub fn codegen_table() -> Vec<WgslConst> {
         WgslConst::U32("FLAG_BYPASS", flag::BYPASS),
         WgslConst::U32("FLAG_MASK_EFFECT", flag::MASK_EFFECT),
         WgslConst::U32("FLAG_DETAIL", flag::DETAIL),
+        WgslConst::U32("NOISE_CLASSES", u32_of(NOISE_CLASSES, "NOISE_CLASSES")),
+        WgslConst::U32("DENOISE_LEVELS", u32_of(DENOISE_LEVELS, "DENOISE_LEVELS")),
     ]);
     t
 }
