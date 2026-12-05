@@ -7,8 +7,10 @@
 //! (Ruling 3), damit ein falsches `pending_stages` das Gate nicht still
 //! verkleinert. Seit N4 tragen 7 Sets einen `edit` (Zuschnitt, Winkel,
 //! Linse, Masken), gerendert in `output_size`. N5 Task 2: Lichterrettung
-//! (Stufe 7c2, `highlight-recovery-max`). Sets in `ERSETZT_N5` (Verfahren
-//! bewusst ersetzt) zaehlen getrennt von „Stufe fehlt“.
+//! (Stufe 7c2, `highlight-recovery-max`), Task 3: Schaerfen (7d) und
+//! lokaler Kontrast (7e) ueber den Detail-Cache. Sets in `ERSETZT_N5`
+//! (Verfahren bewusst ersetzt: `noise-max`, Web-Bilateral) zaehlen getrennt
+//! von „Stufe fehlt“.
 
 #[path = "common/golden.rs"]
 mod golden;
@@ -21,7 +23,7 @@ use golden::{
     delta_e2000, drucke_tabelle, golden_root, gpu_fuer_test, load_sets, max_de_pixel, pruefe_gates,
     read_png, read_source, vergleiche,
 };
-use lumen_gpu::{Developer, Geo, SourceTexture, Variant, output_size, pack_masks, pending_stages};
+use lumen_gpu::{Developer, SourceTexture, Variant, output_size, pending_stages};
 use lumen_raw::Rgb16Image;
 
 /// R7: Fixtures mit allen Sets.
@@ -73,8 +75,9 @@ const NEU_N4: [&str; 7] = [
 ];
 
 /// N5: die N4-Liste plus die Sets der N5-Stufen, die das WGSL schon kann
-/// (Task 2: Lichterrettung). Die N4-Liste steht unveraendert vorne.
-const UMSETZBAR_N5: [&str; 27] = [
+/// (Task 2: Lichterrettung, Task 3: Schaerfen, lokaler Kontrast). Die
+/// N4-Liste steht unveraendert vorne.
+const UMSETZBAR_N5: [&str; 29] = [
     "neutral-pv2",
     "neutral-pv1",
     "exposure-p2",
@@ -102,22 +105,28 @@ const UMSETZBAR_N5: [&str; 27] = [
     "masks-max",
     "geo-combo-pv1",
     "highlight-recovery-max",
+    "sharpness-max",
+    "local-contrast-max",
 ];
 
 /// N5: neu umsetzbare Sets (am Ende von `UMSETZBAR_N5`).
-const NEU_N5: [&str; 1] = ["highlight-recovery-max"];
+const NEU_N5: [&str; 3] = [
+    "highlight-recovery-max",
+    "sharpness-max",
+    "local-contrast-max",
+];
 
 /// N5: Sets, deren Web-Verfahren die Desktop-App bewusst ersetzt; gezaehlter
 /// SKIP „Verfahren ersetzt (N5, 4b)“, geprueft vor `pending_stages`.
-/// Task 2: noch leer (`noise-max` zaehlt bis Task 3 als „Stufe fehlt“).
-const ERSETZT_N5: [&str; 0] = [];
+/// Spec-Wortlaut Manuel 1/4b: das neue Entrauschen ersetzt den Web-Bilateral.
+const ERSETZT_N5: [&str; 1] = ["noise-max"];
 
 /// Sets, deren Stufe das WGSL noch nicht hat, obwohl sie zum Meilenstein
 /// gehoeren. Seit Task 9 (Stufe 7/7b im WGSL) leer.
 const NOCH_NICHT_IM_SHADER: [&str; 0] = [];
 
-/// Stand N5 Task 2 neben der Formel: (19 + 7 + 1) Sets x 2 + 3 Basis-Sets x 6.
-const GEPRUEFT_N5: usize = 72;
+/// Stand N5 Task 3 neben der Formel: (19 + 7 + 3) Sets x 2 + 3 Basis-Sets x 6.
+const GEPRUEFT_N5: usize = 76;
 
 #[test]
 fn noch_nicht_im_shader_leer() {
@@ -323,7 +332,7 @@ fn erwartete_anzahl_aus_r7() {
         })
         .sum();
     assert_eq!(erwartet, umsetzbar_paare, "Formel gegen Aufzaehlung");
-    assert_eq!(erwartet, GEPRUEFT_N5, "N5 Task 2: Formel");
+    assert_eq!(erwartet, GEPRUEFT_N5, "N5 Task 3: Formel");
     eprintln!("R7-Paare {paare}, davon umsetzbar {erwartet}");
 }
 
@@ -345,6 +354,50 @@ fn umsetzbare_ids_explizit() {
     {
         assert!(sets.iter().any(|s| s.id == *id), "{id} fehlt in sets.json");
     }
+}
+
+/// Zaehlzeile der Golden-Ausgabe.
+fn zaehlzeile(geprueft: usize, ersetzt: usize, stufe_fehlt: usize, png_fehlt: usize) -> String {
+    format!(
+        "geprueft {geprueft}, ersetzt {ersetzt}, Stufe fehlt {stufe_fehlt}, PNG fehlt {png_fehlt}"
+    )
+}
+
+#[test]
+fn zaehler_ersetzt_getrennt() {
+    // Gleiche Zaehlung wie `umsetzbare_sets_treffen_goldens`, ohne GPU: je
+    // R7-Paar ersetzt, Stufe fehlt, PNG fehlt oder geprueft.
+    let root = golden_root();
+    let sets = load_sets(&root);
+    let (mut geprueft, mut ersetzt, mut stufe_fehlt, mut png_fehlt) = (0, 0, 0, 0);
+    for dir in fixture_dirs(&root) {
+        let fixture = fixture_name(&dir);
+        for set in r7_sets(&fixture, &sets) {
+            match umsetzbar(set) {
+                Err(Skip::Ersetzt) => ersetzt += 1,
+                Err(Skip::StufeFehlt(_)) => stufe_fehlt += 1,
+                Ok(()) if !dir.join(format!("{}.png", set.id)).is_file() => png_fehlt += 1,
+                Ok(()) => geprueft += 1,
+            }
+        }
+    }
+    assert_eq!(
+        zaehlzeile(geprueft, ersetzt, stufe_fehlt, png_fehlt),
+        "geprueft 76, ersetzt 2, Stufe fehlt 0, PNG fehlt 0"
+    );
+    // noise-max ist ersetzt, nicht „Stufe fehlt“, obwohl pending_stages
+    // das Entrauschen bis Task 9 meldet.
+    let noise = sets
+        .iter()
+        .find(|s| s.id == "noise-max")
+        .expect("noise-max");
+    assert!(!pending_stages(&noise.adjustments).is_empty());
+    assert_eq!(umsetzbar(noise), Err(Skip::Ersetzt));
+    assert_eq!(
+        Skip::Ersetzt.to_string(),
+        "Verfahren ersetzt (N5, 4b)",
+        "SKIP-Grund Spec-Wortlaut"
+    );
 }
 
 #[test]
@@ -412,10 +465,7 @@ fn umsetzbare_sets_treffen_goldens() {
             let out = dev.render_to_rgba8(gpu, src, &params).expect("Rendern");
             assert_eq!(
                 dev.__last_variant(),
-                Variant::for_params(
-                    &Geo::new(&params, img.width, img.height),
-                    &pack_masks(&params.masks)
-                ),
+                Variant::for_render(&params, img.width, img.height),
                 "{fixture}/{}: spezifische Variante",
                 set.id
             );
@@ -429,9 +479,8 @@ fn umsetzbare_sets_treffen_goldens() {
     drucke_tabelle(&results, de_modus, de_grenze);
     let max_de_pixel = max_de_pixel(&results);
     eprintln!(
-        "geprueft {}, ersetzt {ersetzt}, Stufe fehlt {stufe_fehlt}, PNG fehlt {}, max dE pixel {max_de_pixel:.3}",
-        results.len(),
-        png_fehlt.len()
+        "{}, max dE pixel {max_de_pixel:.3}",
+        zaehlzeile(results.len(), ersetzt, stufe_fehlt, png_fehlt.len())
     );
     if require {
         assert!(
@@ -458,7 +507,7 @@ fn umsetzbare_sets_treffen_goldens() {
             .collect();
         erwartet.sort();
         assert_eq!(ids, erwartet, "gepruefte Set-IDs gegen UMSETZBAR_N5");
-        assert_eq!(results.len(), GEPRUEFT_N5, "N5 Task 2: Anzahl Vergleiche");
+        assert_eq!(results.len(), GEPRUEFT_N5, "N5 Task 3: Anzahl Vergleiche");
         assert!(portrait_checked, "kein Hochformat-Fixture geprueft");
     }
     pruefe_gates(&results, de_modus, de_grenze);

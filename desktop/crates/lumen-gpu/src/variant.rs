@@ -15,9 +15,16 @@
 //! `for_params` TCA nie ohne Linse; die beiden Varianten mit TCA ohne Linse
 //! werden trotzdem gebaut (Bit-Menge) und sind fuer Parameter ohne Linse
 //! korrekt.
+//!
+//! N5 Task 3 (Builder-Ruling 10): Schaerfen und lokaler Kontrast
+//! (`DETAIL_STAGE`, Bit 3) sind ein viertes Varianten-Bit, weil der
+//! Detail-Code als uniformer Zweig die Variante `plain` von 381 auf 667
+//! Befehle (SIMD16) aufblaehte und SIMD32 kostete. Die 8 Varianten ohne
+//! Detail behalten ihre N4-Labels.
 
-use crate::masks::Masks;
-use crate::params::Geo;
+use crate::detail::detail_noetig;
+use crate::masks::{Masks, pack_masks};
+use crate::params::{DevelopParams, Geo, Uniforms, flag};
 
 /// Eine Kombination der schaltbaren Shader-Stufen.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -28,6 +35,9 @@ pub struct Variant {
     pub tca: bool,
     /// Verzeichnung und Vignette (`LENS_STAGE`).
     pub lens: bool,
+    /// Schaerfen und lokaler Kontrast ueber den Detail-Cache an Bindung 9
+    /// (`DETAIL_STAGE`, N5 Task 3).
+    pub detail: bool,
 }
 
 impl Variant {
@@ -36,15 +46,17 @@ impl Variant {
         masks: true,
         tca: true,
         lens: true,
+        detail: true,
     };
     /// Alle schaltbaren Stufen aus.
     pub const PLAIN: Variant = Variant {
         masks: false,
         tca: false,
         lens: false,
+        detail: false,
     };
     /// Anzahl der Varianten.
-    pub const COUNT: usize = 8;
+    pub const COUNT: usize = 16;
     /// Alle Varianten, `ALL[v.index()] == v`.
     pub const ALL: [Variant; Variant::COUNT] = {
         let mut all = [Variant::PLAIN; Variant::COUNT];
@@ -54,31 +66,50 @@ impl Variant {
                 masks: i & 1 != 0,
                 tca: i & 2 != 0,
                 lens: i & 4 != 0,
+                detail: i & 8 != 0,
             };
             i += 1;
         }
         all
     };
 
-    /// Index in `ALL` (Bit 0 = Masken, Bit 1 = TCA, Bit 2 = Linse).
+    /// Index in `ALL` (Bit 0 = Masken, Bit 1 = TCA, Bit 2 = Linse, Bit 3 =
+    /// Detail).
     pub const fn index(self) -> usize {
-        (self.masks as usize) | ((self.tca as usize) << 1) | ((self.lens as usize) << 2)
+        (self.masks as usize)
+            | ((self.tca as usize) << 1)
+            | ((self.lens as usize) << 2)
+            | ((self.detail as usize) << 3)
     }
 
     /// Spezifischste Variante fuer gepackte Parameter: Masken genau dann,
     /// wenn nach dem Packen eine Maske uebrig ist, TCA genau dann, wenn
     /// `geo.flags.z` gesetzt ist (Web-Schwelle 0,001), Linse genau dann,
     /// wenn Verzeichnung (`flags.x`, auch durch TCA) oder Vignette
-    /// (`flags.y`) gerechnet werden.
-    pub fn for_params(geo: &Geo, masks: &Masks) -> Variant {
+    /// (`flags.y`) gerechnet werden, Detail genau dann, wenn in `u` das Bit
+    /// `flag::DETAIL` gesetzt ist (Detail-Cache gebunden).
+    pub fn for_params(geo: &Geo, masks: &Masks, u: &Uniforms) -> Variant {
         Variant {
             masks: masks.counts[0] + masks.counts[1] > 0,
             tca: geo.flags[2] != 0,
             lens: geo.flags[0] != 0 || geo.flags[1] != 0,
+            detail: u.flags & flag::DETAIL != 0,
         }
     }
 
-    /// Kurzname fuer Labels und Messungen: `develop-m{0|1}-t{0|1}-l{0|1}`.
+    /// Die Variante, die `Developer::render*` fuer `p` auf einer Quelle
+    /// `src_w` x `src_h` waehlt (`for_params` mit gepackten Parametern und
+    /// dem Detail-Bit wie im Render; fuer Tests und Messung).
+    pub fn for_render(p: &DevelopParams, src_w: u32, src_h: u32) -> Variant {
+        Self::for_params(
+            &Geo::new(p, src_w, src_h),
+            &pack_masks(&p.masks),
+            &Uniforms::new(p).mit_detail_cache(detail_noetig(p)),
+        )
+    }
+
+    /// Kurzname fuer Labels und Messungen: `develop-m{0|1}-t{0|1}-l{0|1}`,
+    /// mit Detail zusaetzlich `-d1` (die N4-Labels bleiben).
     pub fn label(self) -> &'static str {
         const LABELS: [&str; Variant::COUNT] = [
             "develop-m0-t0-l0",
@@ -89,6 +120,14 @@ impl Variant {
             "develop-m1-t0-l1",
             "develop-m0-t1-l1",
             "develop-m1-t1-l1",
+            "develop-m0-t0-l0-d1",
+            "develop-m1-t0-l0-d1",
+            "develop-m0-t1-l0-d1",
+            "develop-m1-t1-l0-d1",
+            "develop-m0-t0-l1-d1",
+            "develop-m1-t0-l1-d1",
+            "develop-m0-t1-l1-d1",
+            "develop-m1-t1-l1-d1",
         ];
         LABELS[self.index()]
     }
@@ -100,6 +139,7 @@ impl Variant {
             ("MASK_STAGE", b(self.masks)),
             ("TCA_STAGE", b(self.tca)),
             ("LENS_STAGE", b(self.lens)),
+            ("DETAIL_STAGE", b(self.detail)),
         ]
     }
 }
@@ -115,12 +155,17 @@ mod tests {
     use lumen_core::mask::{LocalAdjustments, MaskId, MaskInstance, MaskShape, RadialMask};
 
     fn var(masks: bool, tca: bool, lens: bool) -> Variant {
-        Variant { masks, tca, lens }
+        Variant {
+            masks,
+            tca,
+            lens,
+            detail: false,
+        }
     }
 
     #[test]
     fn index_bijektiv() {
-        assert_eq!(Variant::COUNT, 8);
+        assert_eq!(Variant::COUNT, 16);
         for (i, v) in Variant::ALL.iter().enumerate() {
             assert_eq!(v.index(), i, "{v:?}");
             assert_eq!(Variant::ALL[v.index()], *v);
@@ -133,19 +178,42 @@ mod tests {
 
     #[test]
     fn uber_und_plain() {
-        assert_eq!(Variant::UBER, var(true, true, true));
+        assert_eq!(
+            Variant::UBER,
+            Variant {
+                detail: true,
+                ..var(true, true, true)
+            }
+        );
         assert_eq!(Variant::PLAIN, var(false, false, false));
         assert_eq!(
             Variant::UBER.overrides(),
-            [("MASK_STAGE", 1.0), ("TCA_STAGE", 1.0), ("LENS_STAGE", 1.0)]
+            [
+                ("MASK_STAGE", 1.0),
+                ("TCA_STAGE", 1.0),
+                ("LENS_STAGE", 1.0),
+                ("DETAIL_STAGE", 1.0)
+            ]
         );
         assert_eq!(
             Variant::PLAIN.overrides(),
-            [("MASK_STAGE", 0.0), ("TCA_STAGE", 0.0), ("LENS_STAGE", 0.0)]
+            [
+                ("MASK_STAGE", 0.0),
+                ("TCA_STAGE", 0.0),
+                ("LENS_STAGE", 0.0),
+                ("DETAIL_STAGE", 0.0)
+            ]
         );
-        assert_eq!(Variant::UBER.label(), "develop-m1-t1-l1");
+        assert_eq!(Variant::UBER.label(), "develop-m1-t1-l1-d1");
         assert_eq!(Variant::PLAIN.label(), "develop-m0-t0-l0");
         assert_eq!(var(true, false, true).label(), "develop-m1-t0-l1");
+        // N4-Labels der Varianten ohne Detail unveraendert.
+        for v in &Variant::ALL[..8] {
+            assert!(!v.detail && !v.label().ends_with("-d1"), "{v:?}");
+        }
+        for v in &Variant::ALL[8..] {
+            assert!(v.detail && v.label().ends_with("-d1"), "{v:?}");
+        }
     }
 
     fn params(distortion: f64, vignette: f64, tca_r: f64, maske: bool) -> DevelopParams {
@@ -175,7 +243,7 @@ mod tests {
     }
 
     fn waehle(p: &DevelopParams) -> Variant {
-        Variant::for_params(&Geo::new(p, 300, 200), &pack_masks(&p.masks))
+        Variant::for_render(p, 300, 200)
     }
 
     #[test]
@@ -192,7 +260,7 @@ mod tests {
             waehle(&params(-0.7, 0.3, 0.6, false)),
             var(false, true, true)
         );
-        assert_eq!(waehle(&params(-0.7, 0.3, 0.6, true)), Variant::UBER);
+        assert_eq!(waehle(&params(-0.7, 0.3, 0.6, true)), var(true, true, true));
         // TCA unter der Web-Schwelle zaehlt nicht.
         assert_eq!(
             waehle(&params(-0.7, 0.3, 0.0005, false)),
@@ -224,6 +292,36 @@ mod tests {
             waehle(&params(0.0, 0.0, 0.6, false)),
             var(false, true, true)
         );
-        assert_eq!(waehle(&frame_sets::heavy(n3)), Variant::UBER);
+        assert_eq!(
+            waehle(&frame_sets::heavy(n3)),
+            Variant {
+                detail: false,
+                ..Variant::UBER
+            }
+        );
+    }
+
+    #[test]
+    fn for_params_detail_bit() {
+        let mit = |f: fn(&mut Adjustments)| {
+            let mut a = Adjustments::new_image();
+            f(&mut a);
+            DevelopParams::from_adjustments(&a)
+        };
+        assert!(!waehle(&mit(|_| {})).detail, "N3-Set ohne Detail");
+        assert!(!waehle(&mit(|a| a.sharpness = 0.001)).detail, "Schwelle");
+        assert!(waehle(&mit(|a| a.sharpness = 0.5)).detail);
+        assert!(waehle(&mit(|a| a.local_contrast = -0.5)).detail);
+        assert!(
+            !waehle(&mit(|a| a.sharpness = 0.5).with_bypass(true)).detail,
+            "Bypass ohne Detail-Cache"
+        );
+        // for_params liest nur das Bit.
+        let p = mit(|a| a.sharpness = 0.5);
+        let geo = Geo::new(&p, 300, 200);
+        let masks = pack_masks(&p.masks);
+        let u = Uniforms::new(&p);
+        assert!(!Variant::for_params(&geo, &masks, &u).detail);
+        assert!(Variant::for_params(&geo, &masks, &u.mit_detail_cache(true)).detail);
     }
 }

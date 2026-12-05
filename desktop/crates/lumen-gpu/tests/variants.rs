@@ -92,6 +92,11 @@ fn params_fuer(v: Variant) -> DevelopParams {
             ..Geometry::default()
         });
     }
+    if v.detail {
+        // N5 Task 3: Schaerfen und lokaler Kontrast (Detail-Cache).
+        p.adjustments.sharpness = 0.6;
+        p.adjustments.local_contrast = -0.4;
+    }
     p
 }
 
@@ -131,7 +136,7 @@ fn nach_warten_spezifisch() {
     let src = quelle(gpu);
     let dev = Developer::new(gpu, wgpu::TextureFormat::Rgba8Unorm);
     dev.wait_variants();
-    assert_eq!(Variant::ALL.len(), 8);
+    assert_eq!(Variant::ALL.len(), 16);
     for v in Variant::ALL {
         dev.render_to_rgba8(gpu, &src, &params_fuer(v))
             .expect("Rendern");

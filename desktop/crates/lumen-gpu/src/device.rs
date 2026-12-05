@@ -1,5 +1,6 @@
 //! GPU-Geraet und Quelltextur.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use lumen_raw::Rgb16Image;
@@ -105,8 +106,15 @@ impl Gpu {
     }
 }
 
+/// Naechste Quell-ID (`SourceTexture::id`), Start 1.
+static NAECHSTE_QUELLE: AtomicU64 = AtomicU64::new(1);
+
 /// Quellbild als `Rgba16Float`-Textur (Half-Bits wie `float16.ts`, Alpha 1).
 pub struct SourceTexture {
+    /// Eindeutig je `upload` (N5 Task 3): Teil der Schluessel von Detail-
+    /// Cache und Entrauschen, damit ein neues Bild gleicher Groesse nie die
+    /// Pixel des alten zeigt.
+    pub id: u64,
     pub texture: wgpu::Texture,
     pub view: wgpu::TextureView,
     pub width: u32,
@@ -182,10 +190,18 @@ impl SourceTexture {
         );
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         Ok(SourceTexture {
+            id: NAECHSTE_QUELLE.fetch_add(1, Ordering::Relaxed),
             texture,
             view,
             width: img.width,
             height: img.height,
         })
     }
+}
+
+/// Nur Tests: der Wert, den die Quelltextur fuer den unorm16-Wert `v`
+/// haelt (Half wie `float16.ts`, als f32), fuer CPU-Referenzen.
+#[doc(hidden)]
+pub fn __quelltexel(v: u16) -> f32 {
+    crate::mask_effect::half_to_f32(unorm16_half_lut()[v as usize])
 }

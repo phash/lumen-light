@@ -20,9 +20,7 @@ use lumen_core::lens::LensCorrection;
 use lumen_core::mask::{
     LinearMask, LocalAdjustments, MaskId, MaskInstance, MaskShape, PointUv, RadialMask,
 };
-use lumen_gpu::{
-    DevelopParams, Developer, Geo, Geometry, Gpu, SourceTexture, Variant, frame_sets, pack_masks,
-};
+use lumen_gpu::{DevelopParams, Developer, Geometry, Gpu, SourceTexture, Variant, frame_sets};
 
 const FIXTURE: &str = "Nikon_D7100";
 
@@ -58,7 +56,7 @@ fn linse(distortion: f64, vignette: f64, tca_r: f64, tca_b: f64) -> Geometry {
 
 /// Spezifischste Variante fuer `p` auf einer Quelle `w` x `h`.
 fn spezifisch(p: &DevelopParams, w: u32, h: u32) -> Variant {
-    Variant::for_params(&Geo::new(p, w, h), &pack_masks(&p.masks))
+    Variant::for_render(p, w, h)
 }
 
 fn maske(shape: MaskShape, local_adj: LocalAdjustments) -> MaskInstance {
@@ -82,6 +80,11 @@ fn params_fuer(v: Variant) -> DevelopParams {
         let tca = if v.tca { (0.6, -0.6) } else { (0.0, 0.0) };
         p = p.with_geometry(linse(-0.7, 0.3, tca.0, tca.1));
     }
+    if v.detail {
+        // N5 Task 3: Schaerfen und lokaler Kontrast (Detail-Cache).
+        p.adjustments.sharpness = 0.6;
+        p.adjustments.local_contrast = -0.4;
+    }
     p
 }
 
@@ -94,7 +97,7 @@ fn varianten_gleich_uber() {
         |dev: &Developer, p: &DevelopParams| dev.render_to_rgba8(gpu, &src, p).expect("Rendern");
     let neu = Developer::new(gpu, wgpu::TextureFormat::Rgba8Unorm);
     neu.wait_variants();
-    assert_eq!(Variant::ALL.len(), 8, "alle 8 Kombinationen");
+    assert_eq!(Variant::ALL.len(), 16, "alle 16 Kombinationen");
     for v in Variant::ALL {
         let p = params_fuer(v);
         let name = v.label();

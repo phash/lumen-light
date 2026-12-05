@@ -525,7 +525,7 @@ fn ids_ausstehend() {
     passend(
         &foto,
         stand(|v| {
-            v["adjustments"]["sharpness"] = json!(0.5);
+            v["adjustments"]["noiseReduction"] = json!(0.5);
             v["masks"] = json!([{"type": "linear",
                 "mask": {"p1": {"u": 0.1, "v": 0.2}, "p2": {"u": 0.9, "v": 0.8}, "feather": 0.3},
                 "localAdj": {"exposure": 0.5, "contrast": 0, "saturation": 0, "temperature": 0}}]);

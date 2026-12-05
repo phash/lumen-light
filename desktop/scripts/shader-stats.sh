@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # STATS (N4-Plan „How tests run“): Befehlszahl, SIMD-Breiten und
 # Spills/Fills des Develop-Fragment-Shaders (`fs_main`) auf Intel (anv),
-# Variante `mask-effect`: des Masken-Passes (`fs_mask`, N4 Task 10).
+# Variante `mask-effect`: des Masken-Passes (`fs_mask`, N4 Task 10),
+# Variante `detail-cache`: des Detail-Cache-Passes (`fs_detail`, N5 Task 3).
 #
 # Aufruf (auf testbox ueber tb-run, aus desktop/):
 #   scripts/shader-stats.sh <variante> [<variante> ...]

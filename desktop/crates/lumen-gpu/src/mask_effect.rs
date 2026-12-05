@@ -12,6 +12,7 @@
 //! `MaskEffectCache` haelt hoechstens `MASK_EFFECT_ENTRIES` Eintraege (voller
 //! Proxy und Drag-Proxy) und verdraengt den am laengsten ungenutzten.
 
+use crate::lru::{CacheKey, LRU_ENTRIES, Lru};
 use crate::masks::Masks;
 use crate::params::Geo;
 
@@ -19,7 +20,7 @@ use crate::params::Geo;
 pub const MASK_EFFECT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 /// Eintraege im Cache: voller Proxy und Drag-Proxy.
-pub const MASK_EFFECT_ENTRIES: usize = 2;
+pub const MASK_EFFECT_ENTRIES: usize = LRU_ENTRIES;
 
 /// Raster-Anteil des Schluessels (KI-Masken nach N9): Bits von `geo.lens.x`
 /// (Verzeichnung, Rastermasken liegen im Quellbildraum) und Generation der
@@ -78,106 +79,14 @@ impl PartialEq for MaskEffectKey {
     }
 }
 
-/// Ergebnis von `MaskEffectCache::lookup`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Lookup {
-    /// Eintrag `i` passt (als zuletzt benutzt markiert).
-    Hit(usize),
-    /// Kein Eintrag passt; `i` ist der freie oder am laengsten ungenutzte
-    /// Platz, den `store` belegen soll.
-    Miss(usize),
-}
-
-struct Slot<T> {
-    key: MaskEffectKey,
-    value: T,
-    last_use: u64,
-}
-
-/// LRU-Cache ueber `MASK_EFFECT_ENTRIES` Plaetze. `T` ist im `Developer`
-/// die Textur samt Sicht; die Tests nehmen Zahlen.
-pub(crate) struct MaskEffectCache<T> {
-    slots: [Option<Slot<T>>; MASK_EFFECT_ENTRIES],
-    clock: u64,
-}
-
-impl<T> Default for MaskEffectCache<T> {
-    fn default() -> Self {
-        MaskEffectCache {
-            slots: std::array::from_fn(|_| None),
-            clock: 0,
-        }
+impl CacheKey for MaskEffectKey {
+    fn size(&self) -> [u32; 2] {
+        self.size
     }
 }
 
-impl<T> MaskEffectCache<T> {
-    pub(crate) fn lookup(&mut self, key: &MaskEffectKey) -> Lookup {
-        self.clock += 1;
-        if let Some(i) = self
-            .slots
-            .iter()
-            .position(|s| s.as_ref().is_some_and(|s| &s.key == key))
-        {
-            if let Some(s) = self.slots[i].as_mut() {
-                s.last_use = self.clock;
-            }
-            return Lookup::Hit(i);
-        }
-        let frei = self.slots.iter().position(Option::is_none);
-        let i = frei.unwrap_or_else(|| {
-            (0..MASK_EFFECT_ENTRIES)
-                .min_by_key(|&i| self.slots[i].as_ref().map_or(0, |s| s.last_use))
-                .unwrap_or(0)
-        });
-        Lookup::Miss(i)
-    }
-
-    /// Belegt Platz `i` (nach `Lookup::Miss(i)`); liefert den alten Inhalt
-    /// zurueck (zum Wiederverwenden einer Textur gleicher Groesse).
-    pub(crate) fn store(
-        &mut self,
-        i: usize,
-        key: MaskEffectKey,
-        value: T,
-    ) -> Option<(MaskEffectKey, T)> {
-        let alt = self.slots[i].take().map(|s| (s.key, s.value));
-        self.slots[i] = Some(Slot {
-            key,
-            value,
-            last_use: self.clock,
-        });
-        alt
-    }
-
-    /// Nimmt den Inhalt von Platz `i` heraus.
-    pub(crate) fn take(&mut self, i: usize) -> Option<(MaskEffectKey, T)> {
-        self.slots[i].take().map(|s| (s.key, s.value))
-    }
-
-    pub(crate) fn value(&self, i: usize) -> Option<&T> {
-        self.slots[i].as_ref().map(|s| &s.value)
-    }
-
-    /// Zuletzt benutzter Eintrag der Groesse `size`.
-    pub(crate) fn newest_of_size(&self, size: [u32; 2]) -> Option<&T> {
-        self.slots
-            .iter()
-            .flatten()
-            .filter(|s| s.key.size == size)
-            .max_by_key(|s| s.last_use)
-            .map(|s| &s.value)
-    }
-
-    /// Belegte Plaetze.
-    pub(crate) fn len(&self) -> usize {
-        self.slots.iter().flatten().count()
-    }
-
-    /// Leert den Cache (Geraeteverlust, Neuanlage der Ziele).
-    pub(crate) fn clear(&mut self) {
-        self.slots = std::array::from_fn(|_| None);
-    }
-}
+/// LRU-Cache der Masken-Wirkung (seit N5 Task 3 der allgemeine `Lru`).
+pub(crate) type MaskEffectCache<T> = Lru<MaskEffectKey, T>;
 
 /// IEEE-754-Halbwert -> f32 (Readback der Textur in Tests).
 pub(crate) fn half_to_f32(bits: u16) -> f32 {
@@ -196,6 +105,7 @@ pub(crate) fn half_to_f32(bits: u16) -> f32 {
 mod tests {
     use super::*;
     use crate::frame_sets;
+    use crate::lru::Lookup;
     use crate::masks::pack_masks;
     use crate::params::{DevelopParams, Geo, Geometry};
     use lumen_core::adjustments::{Adjustments, HslAdjustments, ProcessVersion, ToneCurve};
@@ -379,37 +289,6 @@ mod tests {
         let mut p = edit();
         p.masks.push(nan);
         assert_eq!(schluessel(&p, VOLL), basis, "NaN-Maske nicht gepackt");
-    }
-
-    #[test]
-    fn lru_zwei_eintraege() {
-        assert_eq!(MASK_EFFECT_ENTRIES, 2);
-        let k = |size| schluessel(&edit(), size).expect("Schluessel");
-        let (a, b, c) = (k([100, 50]), k([200, 100]), k([300, 150]));
-        let mut cache: MaskEffectCache<u32> = MaskEffectCache::default();
-        let hole = |cache: &mut MaskEffectCache<u32>, key: &MaskEffectKey, wert: u32| match cache
-            .lookup(key)
-        {
-            Lookup::Hit(_) => true,
-            Lookup::Miss(i) => {
-                cache.store(i, key.clone(), wert);
-                false
-            }
-        };
-        assert!(!hole(&mut cache, &a, 1), "A: Fehlschlag");
-        assert!(!hole(&mut cache, &b, 2), "B: Fehlschlag");
-        assert!(hole(&mut cache, &a, 3), "A: Treffer");
-        assert_eq!(cache.len(), 2);
-        assert!(!hole(&mut cache, &c, 4), "C: Fehlschlag, verdraengt B");
-        assert_eq!(cache.len(), 2);
-        assert!(hole(&mut cache, &a, 5), "A bleibt");
-        assert!(hole(&mut cache, &c, 6), "C ist da");
-        assert!(!hole(&mut cache, &b, 7), "B: Fehlschlag (verdraengt)");
-        // Treffer liefert den gespeicherten Wert.
-        let Lookup::Hit(i) = cache.lookup(&b) else {
-            panic!("B erwartet");
-        };
-        assert_eq!(cache.value(i), Some(&7));
     }
 
     #[test]

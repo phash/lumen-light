@@ -2,9 +2,9 @@
 //!
 //! WGSL-Port des Fragment-Shaders aus `frontend/src/editor/shaders.ts`.
 //! Eingang ist `lumen_core::adjustments::Adjustments` ueber `DevelopParams`;
-//! welche Stufen das WGSL noch nicht kann, sagt `pending_stages` (seit N3
-//! nur noch die N5-Stufen; die Tonkurve ist Stufe 7c ueber eine LUT-Textur,
-//! die Lichterrettung seit N5 Task 2 Stufe 7c2). Schalter stehen im Bitfeld
+//! welche Stufen das WGSL noch nicht kann, sagt `pending_stages` (seit N5
+//! Task 3 nur noch das Entrauschen; die Tonkurve ist Stufe 7c ueber eine
+//! LUT-Textur, die Lichterrettung seit N5 Task 2 Stufe 7c2). Schalter stehen im Bitfeld
 //! `Uniforms::flags` (`flag::*`).
 //! `HistogramPass` zaehlt die Ausgabetextur per Compute-Shader,
 //! `GpuTimer` misst die GPU-Zeit des Develop-Passes (`core_p95`),
@@ -20,14 +20,19 @@
 //! Raster-Naht fuer spaetere KI-Masken (Platzhalter, nicht gelesen).
 //! Seit N4 Task 10 (Manuel E2 = A) rechnet ein eigener Masken-Pass die
 //! gemeinsame Wirkung der Masken in eine gecachte `Rgba16Float`-Textur
-//! (`mask_effect`), die Develop an Bindung 8 liest.
+//! (`mask_effect`), die Develop an Bindung 8 liest. Seit N5 Task 3 schreibt
+//! der Pass `detail-cache` je Quelle `avg4` und `gauss5x5(Y)` in einen
+//! gecachten `Rgba32Float`-Detail-Cache (`detail`, Bindung 9) fuer Schaerfen
+//! (7d) und lokalen Kontrast (7e); beide Caches teilen den LRU aus `lru`.
 
 pub mod adapter;
+mod detail;
 mod device;
 mod error;
 pub mod frame_sets;
 mod half;
 mod histogram;
+mod lru;
 mod mask_effect;
 mod masks;
 mod params;
@@ -38,7 +43,8 @@ mod timer;
 mod variant;
 
 pub use adapter::{AdapterSummary, is_software_adapter};
-pub use device::{Gpu, SourceTexture, TIMER_FEATURES};
+pub use detail::DETAIL_CACHE_FORMAT;
+pub use device::{__quelltexel, Gpu, SourceTexture, TIMER_FEATURES};
 pub use error::GpuError;
 pub use histogram::{GPU_HISTOGRAM_BINS, GPU_HISTOGRAM_BYTES, GpuHistogram, HistogramPass};
 pub use mask_effect::{MASK_EFFECT_ENTRIES, MASK_EFFECT_FORMAT};
@@ -48,7 +54,8 @@ pub use params::{
     Uniforms, detail_active, flag, output_size, pending_stages,
 };
 pub use pipeline::{
-    __build_mask_effect_pipeline, __warte_auf_abbildung, Developer, PipelineGate, READBACK_TIMEOUT,
+    __build_detail_cache_pipeline, __build_mask_effect_pipeline, __warte_auf_abbildung, Developer,
+    PipelineGate, READBACK_TIMEOUT,
 };
 pub use readback::{ReadbackData, ReadbackPass};
 pub use timer::{CORE_WINDOW, CoreWindow, GpuTimer, p95_nearest_rank};

@@ -788,12 +788,13 @@ fn ansagen_crop_und_masken() {
     assert_eq!(ansage(&t), "Verlauf 1 entfernt");
 }
 
-/// Begleitdatei mit Schaerfe 0.5 neben `foto`: das Bild oeffnet mit dem
-/// Banner „ausstehende Stufen“.
-fn begleitdatei_mit_schaerfe(foto: &Path) {
+/// Begleitdatei mit Entrauschen 0.5 neben `foto`: das Bild oeffnet mit dem
+/// Banner „ausstehende Stufen“ (bis N5 Task 9; Schaerfen rendert die App
+/// seit Task 3 selbst).
+fn begleitdatei_mit_entrauschen(foto: &Path) {
     let size = std::fs::metadata(foto).unwrap().len();
     let mut adj = serde_json::to_value(lumen_core::adjustments::Adjustments::new_image()).unwrap();
-    adj["sharpness"] = serde_json::json!(0.5);
+    adj["noiseReduction"] = serde_json::json!(0.5);
     let edit: lumen_core::edit_state::ImageEditState =
         serde_json::from_value(serde_json::json!({ "adjustments": adj })).unwrap();
     let file = lumen_sidecar::SidecarFile {
@@ -827,7 +828,7 @@ fn begleitdatei_mit_schaerfe(foto: &Path) {
 fn leiste_und_banner_schlucken_zeiger() {
     let d = ordner("chrome-schlucken", &["a.jpg"]);
     let foto = d.join("a.jpg");
-    begleitdatei_mit_schaerfe(&foto);
+    begleitdatei_mit_entrauschen(&foto);
     let mut t = app();
     t.app().open(foto.clone());
     t.warte_offen(&foto);

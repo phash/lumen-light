@@ -347,17 +347,12 @@ pub fn detail_active(a: &Adjustments) -> bool {
 /// Leer = das WGSL rendert `a` wie der WebGL-Renderer.
 ///
 /// Die Tonkurve (Stufe 7c) kann das WGSL seit N3, die Lichterrettung
-/// (Stufe 7c2) seit N5 Task 2; beide sind nie ausstehend. Die Variante
-/// `HighlightRecovery` bleibt bis N5 Task 9 (die App matcht sie). Die
-/// Schwellen der uebrigen Stufen wie im GLSL.
+/// (Stufe 7c2) seit N5 Task 2, Schaerfen (7d) und lokalen Kontrast (7e)
+/// seit N5 Task 3; sie sind nie ausstehend. Die Varianten
+/// `HighlightRecovery`, `Sharpening`, `LocalContrast` bleiben bis N5 Task 9
+/// (die App matcht sie). Schwelle des Entrauschens wie im GLSL.
 pub fn pending_stages(a: &Adjustments) -> Vec<PendingStage> {
     let mut out = Vec::new();
-    if a.sharpness > STAGE_THRESHOLD {
-        out.push(PendingStage::Sharpening);
-    }
-    if a.local_contrast.abs() > STAGE_THRESHOLD {
-        out.push(PendingStage::LocalContrast);
-    }
     if a.noise_reduction > STAGE_THRESHOLD {
         out.push(PendingStage::NoiseReduction);
     }
@@ -697,9 +692,9 @@ mod tests {
         assert_eq!(
             pending_stages(&mit(|a| {
                 a.tone_curve = Some(s_kurve());
-                a.sharpness = 0.5;
+                a.noise_reduction = 0.5;
             })),
-            [PendingStage::Sharpening]
+            [PendingStage::NoiseReduction]
         );
     }
 
@@ -786,30 +781,25 @@ mod tests {
     #[test]
     fn ausstehende_stufen() {
         assert!(pending_stages(&Adjustments::new_image()).is_empty());
-        assert_eq!(
-            pending_stages(&mit(|a| a.sharpness = 0.002)),
-            [PendingStage::Sharpening]
-        );
-        assert_eq!(
-            pending_stages(&mit(|a| a.local_contrast = -0.002)),
-            [PendingStage::LocalContrast]
-        );
-        assert!(pending_stages(&mit(|a| a.sharpness = 0.001)).is_empty());
-        assert!(pending_stages(&mit(|a| a.local_contrast = -0.001)).is_empty());
+        // N5 Task 3: Schaerfen (7d) und lokaler Kontrast (7e) rendert das
+        // WGSL selbst, Task 2 die Lichterrettung (7c2).
+        assert!(pending_stages(&mit(|a| a.sharpness = 1.0)).is_empty());
+        assert!(pending_stages(&mit(|a| a.local_contrast = -1.0)).is_empty());
+        assert!(pending_stages(&mit(|a| a.local_contrast = 1.0)).is_empty());
+        assert!(pending_stages(&mit(|a| a.highlight_recovery = 1.0)).is_empty());
         assert!(pending_stages(&mit(|a| a.noise_reduction = 0.001)).is_empty());
-        assert!(pending_stages(&mit(|a| a.highlight_recovery = 0.001)).is_empty());
         assert_eq!(
-            pending_stages(&mit(|a| a.noise_reduction = 0.5)),
+            pending_stages(&mit(|a| a.noise_reduction = 0.002)),
             [PendingStage::NoiseReduction]
         );
-        // N5 Task 2: Lichterrettung (7c2) rendert das WGSL selbst.
-        assert!(pending_stages(&mit(|a| a.highlight_recovery = 1.0)).is_empty());
         assert_eq!(
             pending_stages(&mit(|a| {
                 a.highlight_recovery = 1.0;
                 a.sharpness = 0.5;
+                a.local_contrast = 0.4;
+                a.noise_reduction = 0.5;
             })),
-            [PendingStage::Sharpening]
+            [PendingStage::NoiseReduction]
         );
         // Dynamik, Saettigung und HSL gehoeren zu N2 und sind nie ausstehend.
         assert!(
@@ -820,7 +810,7 @@ mod tests {
             }))
             .is_empty()
         );
-        assert_eq!(PendingStage::Sharpening.milestone(), "N5");
+        assert_eq!(PendingStage::NoiseReduction.milestone(), "N5");
     }
 
     #[test]

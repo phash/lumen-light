@@ -7,40 +7,46 @@
 //!
 //! Varianten (N4 Task 2, Stufe 5 in Task 9): `uber`, `plain` (alles aus,
 //! auch die Linse), `lens` (nur Linse), `masks` (Masken + Linse, die
-//! FRAME_EDIT-Variante), `masks-ohne-linse`, `tca` (TCA + Linse) ueber
-//! `Developer::__with_variant`; `codegen-plain` = derselbe Quelltext, aber
-//! `MASK_STAGE`/`TCA_STAGE`/`LENS_STAGE` als `const ... = false;` statt `override`
+//! FRAME_EDIT-Variante), `masks-ohne-linse`, `tca` (TCA + Linse), `detail`
+//! (nur Detail, N5 Task 3) ueber `Developer::__with_variant`; `codegen-plain` = derselbe Quelltext, aber
+//! `MASK_STAGE`/`TCA_STAGE`/`LENS_STAGE`/`DETAIL_STAGE` als `const ... = false;` statt `override`
 //! (Builder-Ruling 5: Kosten des Override-Mechanismus). `n3` (der Shader
 //! vor N4) gibt es nicht mehr; seine Zahl aus Task 1 (390 Befehle SIMD16)
 //! bleibt die Referenz im Ledger. `mask-effect` (N4 Task 10) baut nur die
 //! Pipeline des Masken-Passes (`fs_mask`), keine Develop-Pipeline; die
 //! Develop-Varianten bauen umgekehrt den Masken-Pass nicht (er entsteht in
-//! den Test-Konstruktoren erst beim ersten Masken-Render).
+//! den Test-Konstruktoren erst beim ersten Masken-Render). `detail-cache`
+//! (N5 Task 3) baut ebenso nur die Pipeline des Detail-Cache-Passes
+//! (`fs_detail`); der Develop-Render mit neutralen Reglern loest keinen
+//! Detail-Pass aus.
 
 use lumen_core::adjustments::Adjustments;
 use lumen_gpu::shader::develop_wgsl;
 use lumen_gpu::{
-    __build_mask_effect_pipeline, DevelopParams, Developer, Gpu, SourceTexture, Variant,
+    __build_detail_cache_pipeline, __build_mask_effect_pipeline, DevelopParams, Developer, Gpu,
+    SourceTexture, Variant,
 };
 use lumen_raw::Rgb16Image;
 
 /// Varianten, die dieser Stand bauen kann.
-const VARIANTEN: [&str; 8] = [
+const VARIANTEN: [&str; 10] = [
     "uber",
     "plain",
     "lens",
     "masks",
     "masks-ohne-linse",
     "tca",
+    "detail",
     "codegen-plain",
     "mask-effect",
+    "detail-cache",
 ];
 
-/// `develop_wgsl()` mit beiden Varianten-Schaltern als Konstante `false`.
+/// `develop_wgsl()` mit allen Varianten-Schaltern als Konstante `false`.
 fn codegen_plain() -> String {
     let src = develop_wgsl();
     let mut out = src.clone();
-    for name in ["MASK_STAGE", "TCA_STAGE", "LENS_STAGE"] {
+    for name in ["MASK_STAGE", "TCA_STAGE", "LENS_STAGE", "DETAIL_STAGE"] {
         let alt = format!("override {name}: bool = true;");
         assert_eq!(src.matches(&alt).count(), 1, "{alt} fehlt im Shader");
         out = out.replace(&alt, &format!("const {name}: bool = false;"));
@@ -50,14 +56,25 @@ fn codegen_plain() -> String {
 
 /// Genau eine Develop-Pipeline der Variante `name`.
 fn developer(gpu: &Gpu, name: &str) -> Developer {
-    let v = |masks, tca, lens| Developer::__with_variant(gpu, Variant { masks, tca, lens });
+    let v = |masks, tca, lens, detail| {
+        Developer::__with_variant(
+            gpu,
+            Variant {
+                masks,
+                tca,
+                lens,
+                detail,
+            },
+        )
+    };
     match name {
-        "uber" => v(true, true, true),
-        "plain" => v(false, false, false),
-        "lens" => v(false, false, true),
-        "masks" => v(true, false, true),
-        "masks-ohne-linse" => v(true, false, false),
-        "tca" => v(false, true, true),
+        "uber" => v(true, true, true, true),
+        "plain" => v(false, false, false, false),
+        "lens" => v(false, false, true, false),
+        "masks" => v(true, false, true, false),
+        "masks-ohne-linse" => v(true, false, false, false),
+        "tca" => v(false, true, true, false),
+        "detail" => v(false, false, false, true),
         "codegen-plain" => Developer::__from_wgsl(gpu, &codegen_plain()),
         other => panic!("unbekannte Variante {other:?}"),
     }
@@ -100,6 +117,11 @@ fn develop_pipeline_einer_variante() {
     if variante == "mask-effect" {
         // Nur der Masken-Pass: anv uebersetzt beim Anlegen der Pipeline.
         let _ = __build_mask_effect_pipeline(&gpu);
+        return;
+    }
+    if variante == "detail-cache" {
+        // Nur der Detail-Cache-Pass (N5 Task 3).
+        let _ = __build_detail_cache_pipeline(&gpu);
         return;
     }
     // Readback-Format (Rgba8Unorm): genau eine Pipeline, keine zweite fuer

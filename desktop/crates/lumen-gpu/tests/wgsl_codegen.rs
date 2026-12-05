@@ -11,7 +11,8 @@ mod golden;
 
 use lumen_core::adjustments::Adjustments;
 use lumen_gpu::shader::{
-    WgslConst, codegen_table, develop_wgsl, f32_literal, mask_effect_wgsl, wgsl_prelude,
+    WgslConst, codegen_table, detail_cache_wgsl, develop_wgsl, f32_literal, mask_effect_wgsl,
+    wgsl_prelude,
 };
 use lumen_gpu::{DevelopParams, Developer, SourceTexture, flag};
 use lumen_raw::Rgb16Image;
@@ -209,7 +210,7 @@ fn bindung_7_im_layout() {
     let dev = Developer::new(gpu, wgpu::TextureFormat::Rgba8Unorm);
     assert_eq!(
         dev.__layout_bindings(),
-        [0, 1, 2, 3, 4, 5, 6, 7, 8],
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
         "Eintraege des Bind-Group-Layouts"
     );
     // Ein Render mit dem gebundenen Platzhalter (1x1x1 R8Unorm, D2Array)
@@ -272,8 +273,10 @@ fn koerper_ohne_eigene_konstanten() {
             nr + 1
         );
     }
-    // Eigene Pipeline-Konstanten: der Test-Schalter fuer Stufe 7/7b und die
-    // drei Varianten-Schalter (N4, `Variant::overrides`).
+    // Eigene Pipeline-Konstanten: der Test-Schalter fuer Stufe 7/7b, die
+    // vier Varianten-Schalter (N4, `Variant::overrides`, Detail seit N5
+    // Ruling 10) und der Test-Schalter der Detail-Cache-Paritaet (N5
+    // Ruling 14).
     let overrides: Vec<&str> = code
         .lines()
         .map(str::trim)
@@ -286,6 +289,8 @@ fn koerper_ohne_eigene_konstanten() {
             "override MASK_STAGE: bool = true;",
             "override TCA_STAGE: bool = true;",
             "override LENS_STAGE: bool = true;",
+            "override DETAIL_STAGE: bool = true;",
+            "override DETAIL_DIRECT: u32 = 0u;",
         ],
         "override-Deklarationen im Koerper"
     );
@@ -483,7 +488,7 @@ fn deklarationen_geteilt() {
         let b = bindungs_zeile(&maske, n).unwrap_or_else(|| panic!("Masken-Pass ohne Bindung {n}"));
         assert_eq!(a, b, "Bindung {n}");
     }
-    for n in [0, 1, 3, 4, 8] {
+    for n in [0, 1, 3, 4, 8, 9] {
         assert!(
             bindungs_zeile(&maske, n).is_none(),
             "Masken-Pass deklariert Bindung {n}"
@@ -500,4 +505,81 @@ fn deklarationen_geteilt() {
         assert_eq!(dev.matches(name).count(), 1, "{name} in Develop");
         assert_eq!(maske.matches(name).count(), 1, "{name} im Masken-Pass");
     }
+}
+
+#[test]
+fn detail_cache_modul_gueltig() {
+    let src = detail_cache_wgsl();
+    let module = validiere(&src);
+    let eintraege: Vec<_> = module
+        .entry_points
+        .iter()
+        .map(|e| (e.name.as_str(), e.stage))
+        .collect();
+    assert_eq!(
+        eintraege,
+        [
+            ("vs_detail", naga::ShaderStage::Vertex),
+            ("fs_detail", naga::ShaderStage::Fragment)
+        ]
+    );
+    assert!(src.starts_with(&wgsl_prelude()));
+    // Nur Bindung 0 (Eingangstextur), per textureLoad ohne Sampler.
+    let code = ohne_kommentare(&src);
+    assert!(bindungs_zeile(&src, 0).is_some(), "Bindung 0 fehlt");
+    for n in 1..=9 {
+        assert!(
+            bindungs_zeile(&src, n).is_none(),
+            "Bindung {n} im Detail-Pass"
+        );
+    }
+    assert!(
+        code.contains("textureLoad("),
+        "Detail-Pass ohne textureLoad"
+    );
+    assert!(!code.contains("textureSample"), "Detail-Pass sampelt");
+    // Gewichte exp(-r²/4.5) wie shaders.ts:408-418, Luminanz Rec.709.
+    assert!(code.contains("/ 4.5"), "Gauss-Gewichte");
+    assert!(code.contains("0.2126") && code.contains("0.7152") && code.contains("0.0722"));
+}
+
+#[test]
+fn develop_liest_bindung_9() {
+    let src = develop_wgsl();
+    let zeile = bindungs_zeile(&src, 9).expect("Develop ohne Bindung 9");
+    assert!(
+        zeile.contains("detail_cache") && zeile.contains("texture_2d<f32>"),
+        "{zeile}"
+    );
+    let module = validiere(&src);
+    assert!(
+        module.global_variables.iter().any(|(_, g)| {
+            g.binding
+                .as_ref()
+                .is_some_and(|b| b.group == 0 && b.binding == 9)
+                && g.name.as_deref() == Some("detail_cache")
+        }),
+        "detail_cache nicht im Modul"
+    );
+    let code = ohne_kommentare(BODY);
+    // Eigene bilineare Interpolation aus 4 textureLoad (bilinear_load).
+    assert!(
+        code.contains("bilinear_load(detail_cache"),
+        "Develop liest den Detail-Cache nicht"
+    );
+    assert_eq!(
+        code.matches("textureLoad(t,").count(),
+        4,
+        "bilinear_load: 4 textureLoad"
+    );
+    assert!(
+        code.contains("u.flags & FLAG_DETAIL"),
+        "Develop prueft den Detail-Schalter nicht"
+    );
+    assert!(
+        code.contains("override DETAIL_DIRECT: u32 = 0u;"),
+        "Test-Schalter DETAIL_DIRECT fehlt"
+    );
+    // Kein Sampling des f32-Caches (Manuel 3: keine FLOAT32_FILTERABLE).
+    assert!(!code.contains("textureSampleLevel(detail_cache"));
 }

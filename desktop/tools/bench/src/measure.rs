@@ -756,7 +756,7 @@ mod tests {
             mask_passes: 3,
         };
         let b = series_json(&t);
-        assert_eq!(b["variant"], "develop-m1-t1-l1");
+        assert_eq!(b["variant"], "develop-m1-t1-l1-d1");
         assert_eq!(b["p95_ms"], 7.46);
         assert_eq!(b["wall_ms_p50"], 9.0);
         assert_eq!(b["timed_frames"], 30);

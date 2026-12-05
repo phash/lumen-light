@@ -1033,13 +1033,15 @@ fn ereignis_image_opened() {
     assert_eq!(geoeffnet, [AppEvent::ImageOpened(d.join("a.jpg"))]);
 }
 
-/// Begleitdatei fuer `foto` mit Standard-Reglern (Schaerfe `sharpness`),
-/// einer Maske, Zuschnitt, Winkel und Linse; echter Fingerabdruck (ein
-/// fremder setzte den Stand ab Task 15 auf Standard zurueck).
-fn begleitdatei_mit_geometrie(foto: &Path, sharpness: f64) {
+/// Begleitdatei fuer `foto` mit Standard-Reglern (ausser `regler`, Wire-
+/// Namen), einer Maske, Zuschnitt, Winkel und Linse; echter Fingerabdruck
+/// (ein fremder setzte den Stand ab Task 15 auf Standard zurueck).
+fn begleitdatei_mit_geometrie(foto: &Path, regler: &[(&str, f64)]) {
     let size = std::fs::metadata(foto).unwrap().len();
     let mut adj = serde_json::to_value(lumen_core::adjustments::Adjustments::new_image()).unwrap();
-    adj["sharpness"] = serde_json::json!(sharpness);
+    for (name, wert) in regler {
+        adj[*name] = serde_json::json!(wert);
+    }
     let linse = lumen_core::lens::LensCorrection {
         distortion: -0.3,
         vignette: 0.2,
@@ -1085,7 +1087,7 @@ fn pending_banner_ohne_masken_crop_linse() {
     // Masken, Zuschnitt, Winkel und Linse zeigt N4: kein Banner.
     let d = ordner("sitzung-ausstehend-n4", &["a.jpg"]);
     let foto = d.join("a.jpg");
-    begleitdatei_mit_geometrie(&foto, 0.0);
+    begleitdatei_mit_geometrie(&foto, &[]);
     let mut t = app();
     t.app().open(foto);
     t.warte_stufe(Stage::Editable);
@@ -1105,10 +1107,10 @@ fn pending_banner_ohne_masken_crop_linse() {
     assert_eq!(p.geometry.straighten_angle, 0.05);
     assert_eq!(p.geometry.lens.vignette, 0.2);
 
-    // Schaerfe (N5) bleibt ausstehend: Banner nur mit ihr.
+    // Entrauschen (N5) bleibt bis Task 9 ausstehend: Banner nur mit ihm.
     let d = ordner("sitzung-ausstehend-n5", &["a.jpg"]);
     let foto = d.join("a.jpg");
-    begleitdatei_mit_geometrie(&foto, 0.5);
+    begleitdatei_mit_geometrie(&foto, &[("noiseReduction", 0.5)]);
     let mut t = app();
     t.app().open(foto);
     t.warte_stufe(Stage::Editable);
@@ -1123,7 +1125,7 @@ fn pending_banner_ohne_masken_crop_linse() {
         format!(
             "{}{}{}",
             strings::PENDING_STAGES_PREFIX,
-            strings::PENDING_SHARPENING,
+            strings::PENDING_NOISE_REDUCTION,
             strings::PENDING_STAGES_SUFFIX
         )
     );
@@ -1131,7 +1133,27 @@ fn pending_banner_ohne_masken_crop_linse() {
     assert!(common::query_by_test_id(&t.h, ids::EDITOR_PENDING_STAGES).is_some());
     t.app().dismiss_banner(BannerKind::PendingStages);
     assert!(t.h.state().banner(BannerKind::PendingStages).is_none());
-    assert_eq!(t.h.state().state().adjustments.sharpness, 0.5);
+    assert_eq!(t.h.state().state().adjustments.noise_reduction, 0.5);
+}
+
+#[test]
+fn schaerfe_ohne_banner() {
+    // N5 Task 3: Schaerfen (7d) und lokalen Kontrast (7e) rendert die App
+    // selbst, kein Banner.
+    let d = ordner("sitzung-schaerfe-n5", &["a.jpg"]);
+    let foto = d.join("a.jpg");
+    begleitdatei_mit_geometrie(&foto, &[("sharpness", 0.5), ("localContrast", 0.3)]);
+    let mut t = app();
+    t.app().open(foto);
+    t.warte_stufe(Stage::Editable);
+    t.step();
+    assert!(
+        t.h.state().banner(BannerKind::PendingStages).is_none(),
+        "{:?}",
+        t.h.state().banner(BannerKind::PendingStages)
+    );
+    let a = &t.h.state().state().adjustments;
+    assert_eq!((a.sharpness, a.local_contrast), (0.5, 0.3));
 }
 
 /// Bild offen und bearbeitbar, Ereignisse geleert.

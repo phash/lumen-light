@@ -469,9 +469,10 @@ impl WgpuRenderer {
                 self.haenge_um(ID_DRAG, &d.view);
             }
         }
-        // Masken-Wirkungen der alten Zielgroesse sind ab jetzt tot (Plan
-        // Task 10: Cache leeren bei Neuanlage der Ziele).
-        self.developer.invalidate_mask_effects();
+        // Masken-Wirkungen der alten Zielgroesse und Detail-Caches der alten
+        // Quellen sind ab jetzt tot (N4 Plan Task 10, N5 Task 3: Caches
+        // leeren bei Neuanlage der Ziele).
+        self.developer.invalidate_caches();
         self.timer_leeren();
         Ok(())
     }
@@ -689,7 +690,7 @@ impl Renderer for WgpuRenderer {
         let fehler_validation = pollster::block_on(validation.pop());
         let fehler_oom = pollster::block_on(oom.pop());
         if let Some(e) = fehler_oom {
-            self.developer.invalidate_mask_effects();
+            self.developer.invalidate_caches();
             return Err(GpuError::OutOfMemory(e.to_string()).into());
         }
         if let Some(e) = fehler_validation {

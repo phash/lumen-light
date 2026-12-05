@@ -3,10 +3,11 @@
 // Umfang (N4): UV aus dem Vertex-Shader (Crop/Rotation) -> Verzeichnung ->
 // Quelle lesen (mit TCA) -> lokale Masken -> Weissabgleich -> Belichtung ->
 // toneProcessV1 bzw. toneProcessV2 -> Saettigung/Dynamik/HSL-Mischer (7/7b)
-// -> Tonkurve (7c) -> Lichterrettung (7c2, N5) -> Vignette -> sRGB-Ausgabe.
+// -> Tonkurve (7c) -> Lichterrettung (7c2, N5) -> Schaerfen (7d, N5) ->
+// lokaler Kontrast (7e, N5) -> Vignette -> sRGB-Ausgabe.
 // Reihenfolge, Klemmungen und Konstanten 1:1 wie im GLSL. Ausgelassene
-// Stufen sind mit "N5:" markiert; mit ihren Neutralwerten sind sie im GLSL
-// ohne Wirkung. Bypass (Bit FLAG_BYPASS in u.flags) gibt die Quelle zurueck
+// Stufen (Rauschminderung, N5 Task 6) sind mit "N5:" markiert; mit ihren
+// Neutralwerten sind sie im GLSL ohne Wirkung. Bypass (Bit FLAG_BYPASS in u.flags) gibt die Quelle zurueck
 // (nach Linse und TCA, ohne Masken und Vignette).
 //
 // Der Shader schreibt sRGB-kodierte Werte in ein Unorm-Ziel (kein *Srgb-
@@ -55,13 +56,16 @@ struct Params {
 override HSL_STAGE: bool = true;
 
 // Pipeline-Varianten (N4, `Variant` in variant.rs): die Produktion setzt
-// alle drei je Pipeline. Aus = Stufe faellt weg; korrekt nur, wenn die
+// alle vier je Pipeline. Aus = Stufe faellt weg; korrekt nur, wenn die
 // Parameter sie nicht brauchen (`Variant::for_params`).
 override MASK_STAGE: bool = true;
 override TCA_STAGE: bool = true;
 // Linse (Leiter Stufe 5): Verzeichnung und Vignette. Aus = ohne beide
 // Zweige und ohne dc/dr2 (das N3-Set hat keine Linse).
 override LENS_STAGE: bool = true;
+// Schaerfen/lokaler Kontrast ueber den Detail-Cache (N5 Task 3, Builder-
+// Ruling 10): aus = ohne Stufen 7d/7e und ohne detail_at.
+override DETAIL_STAGE: bool = true;
 
 @group(0) @binding(0) var<uniform> u: Params;
 
@@ -84,6 +88,20 @@ struct HslLut {
 // gerendert vom Masken-Pass (mask_effect.wgsl) nur bei geaenderten Masken,
 // Crop/Begradigen oder Zielgroesse. Ohne Maske ein 1x1-Nullplatzhalter.
 @group(0) @binding(8) var mask_effect: texture_2d<f32>;
+
+// Detail-Cache (N5 Task 3, Bindung 9, Manuel 3): je Quelltexel rgb = avg4,
+// a = gauss5x5(Y) als Rgba32Float in Quellgroesse (detail_cache.wgsl), nur
+// bei neuer Quelle gerendert. Ohne Schaerfen/lokalen Kontrast ein
+// 1x1-Nullplatzhalter (Bit FLAG_DETAIL aus). Nicht filterbar: Develop
+// interpoliert selbst (detail_at).
+@group(0) @binding(9) var detail_cache: texture_2d<f32>;
+
+// Test-Schalter fuer die Paritaet Cache <-> direkt (N5 Ruling 14,
+// Developer::__with_overrides). 0 = Produktion: Cache, im Randband direkt
+// mit textureSampleLevel wie GLSL; 1 = ueberall direkt mit
+// textureSampleLevel; 2 = ueberall direkt mit eigener bilinearer
+// Interpolation aus 4 textureLoad je Tap (exakt wie der Cache).
+override DETAIL_DIRECT: u32 = 0u;
 
 
 // GLSL-smoothstep nach Spezifikation (t = clamp((x-e0)/(e1-e0))), auch fuer
@@ -238,6 +256,71 @@ fn tone_process_v2(lin_in: vec3<f32>, eff_contrast: f32) -> vec3<f32> {
   return clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+// Bilineare Interpolation aus 4 textureLoad an x (Texelraum, x = uv * dims
+// - 0.5): Indizes floor(x) und floor(x) + 1 auf [0, hi] geklemmt, Gewichte
+// fract(x). Wie LINEAR + CLAMP_TO_EDGE, aber in f32 (Detail-Cache ist nicht
+// filterbar, Manuel 3).
+fn bilinear_load(t: texture_2d<f32>, x: vec2<f32>, hi: vec2<i32>) -> vec4<f32> {
+  let x0 = floor(x);
+  let f = x - x0;
+  let i0 = clamp(vec2<i32>(x0), vec2<i32>(0), hi);
+  let i1 = clamp(vec2<i32>(x0) + 1, vec2<i32>(0), hi);
+  let a = textureLoad(t, i0, 0);
+  let b = textureLoad(t, vec2<i32>(i1.x, i0.y), 0);
+  let c = textureLoad(t, vec2<i32>(i0.x, i1.y), 0);
+  let d = textureLoad(t, i1, 0);
+  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+// avg4 (rgb) und gauss5x5(Y) (a) direkt aus der Quelle wie shaders.ts:394-418:
+// Taps bei src_uv + off * px; `eigen` = eigene bilineare Interpolation
+// (DETAIL_DIRECT 2), sonst textureSampleLevel (Hardware-Bilinear wie GLSL).
+// Die 4 Taps von avg4 sind eine Teilmenge der 25 Gauss-Taps.
+fn detail_direkt(uv: vec2<f32>, dims: vec2<f32>, hi: vec2<i32>, eigen: bool) -> vec4<f32> {
+  let px = 1.0 / dims;
+  let x = uv * dims - 0.5;
+  var avg = vec3<f32>(0.0);
+  var y_blur = 0.0;
+  var wsum = 0.0;
+  for (var oy = -2; oy <= 2; oy++) {
+    for (var ox = -2; ox <= 2; ox++) {
+      let off = vec2<f32>(f32(ox), f32(oy));
+      var sn: vec3<f32>;
+      if (eigen) {
+        sn = bilinear_load(src_tex, x + off, hi).rgb;
+      } else {
+        sn = textureSampleLevel(src_tex, src_sampler, uv + off * px, 0.0).rgb;
+      }
+      let w = exp(-f32(ox * ox + oy * oy) / 4.5);
+      y_blur += luminance(sn) * w;
+      wsum += w;
+      if (abs(ox) + abs(oy) == 1) {
+        avg += sn;
+      }
+    }
+  }
+  return vec4<f32>(avg * 0.25, y_blur / max(wsum, 1e-4));
+}
+
+// Detail-Werte am Abfragepunkt src_uv (Spec „Detail-Cache“): im Inneren
+// bilinear aus dem Cache (filter(bilinear) == bilinear(filter)); liegt
+// x = uv * dims - 0.5 ausserhalb [0, dims - 1] (halber Texel am Rand,
+// Verzeichnung/Rotation ausserhalb des Bildes), direkt aus der Quelle, weil
+// dort der direkte Pfad jeden Tap einzeln klemmt.
+fn detail_at(uv: vec2<f32>) -> vec4<f32> {
+  let hi = vec2<i32>(textureDimensions(src_tex)) - 1;
+  let dims = vec2<f32>(hi + 1);
+  if (DETAIL_DIRECT == 2u) {
+    return detail_direkt(uv, dims, hi, true);
+  }
+  let x = uv * dims - 0.5;
+  let rand = any(x < vec2<f32>(0.0)) || any(x > dims - 1.0);
+  if (DETAIL_DIRECT == 1u || rand) {
+    return detail_direkt(uv, dims, hi, false);
+  }
+  return bilinear_load(detail_cache, x, hi);
+}
+
 @fragment
 fn fs_main(vin: VsOut) -> @location(0) vec4<f32> {
   // v_uv aus dem Vertex-Shader: Crop und Rotation stecken in der UV-Matrix.
@@ -371,7 +454,30 @@ fn fs_main(vin: VsOut) -> @location(0) vec4<f32> {
       c = mix(c, hr_recovered, u.highlight_recovery);
     }
   }
-  // N5: 7d. Sharpening, 7e. Local Contrast.
+  // 7d. Schaerfen und 7e. lokaler Kontrast wie shaders.ts:394-426, die
+  // Nachbarn aus dem Detail-Cache (detail_at), das Zentrum src (nach TCA).
+  // Variante DETAIL_STAGE, uniformer Zweig ueber FLAG_DETAIL (Cache
+  // gebunden); jede Stufe nur ueber ihrer GLSL-Schwelle.
+  if (DETAIL_STAGE && (u.flags & FLAG_DETAIL) != 0u) {
+    let det = detail_at(src_uv);
+    // 7d. Unsharp-Mask mit 4-Tap-Laplacian (avg4).
+    if (u.sharpness > 0.001) {
+      let hf = src.rgb - det.rgb;
+      c = clamp(c + hf * u.sharpness * 1.5, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    // 7e. Unsharp-Mask im Y-Kanal (gauss5x5), als Y-Verhaeltnis auf c.
+    if (abs(u.local_contrast) > 0.001) {
+      let y_src = luminance(src.rgb);
+      let delta_y = y_src - det.a;
+      let gain = u.local_contrast * LOCAL_CONTRAST_GAIN;
+      let y_target = y_src + delta_y * gain;
+      let y_curr = luminance(c);
+      if (y_curr > 1e-4 && y_target > 0.0) {
+        let ratio = (y_curr + delta_y * gain) / y_curr;
+        c = clamp(c * ratio, vec3<f32>(0.0), vec3<f32>(1.0));
+      }
+    }
+  }
 
   // 8. Vignette mit dem unverzeichneten dc, vor der Schlussklemmung.
   // Uniformer Zweig: ohne Vignette bleibt nur die Klemmung.

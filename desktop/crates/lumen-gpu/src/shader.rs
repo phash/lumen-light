@@ -6,6 +6,8 @@
 //! `wgsl_prelude()` schreibt sie als `const NAME: f32 = <literal>;` davor.
 //! Seit N4 Task 10 teilen Develop und der Masken-Pass (`mask_effect_wgsl`)
 //! den Block `shaders/shared.wgsl` (Bindungen 2, 5, 6, 7 und `vs_main`).
+//! Der Detail-Cache-Pass (`detail_cache_wgsl`, N5 Task 3) hat einen eigenen
+//! Vertex-Shader.
 
 use lumen_core::adjustments::{
     HSL_HUE_GAIN, HSL_LUM_GAIN, HSL_SIGMA, HslChannel, LOCAL_CONTRAST_GAIN,
@@ -24,6 +26,8 @@ const DEVELOP_BODY: &str = include_str!("shaders/develop.wgsl");
 const SHARED_DECLS: &str = include_str!("shaders/shared.wgsl");
 /// Fragment-Shader des Masken-Passes (`fs_mask`, N4 Task 10).
 const MASK_EFFECT_BODY: &str = include_str!("shaders/mask_effect.wgsl");
+/// Pass des Detail-Caches (`vs_detail`, `fs_detail`, N5 Task 3).
+const DETAIL_CACHE_BODY: &str = include_str!("shaders/detail_cache.wgsl");
 
 /// Eine Konstante des Prelude: Name und Wert aus lumen-core.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -136,4 +140,13 @@ pub fn develop_wgsl() -> String {
 /// Prelude, `shared.wgsl` (textgleich mit Develop), `mask_effect.wgsl`.
 pub fn mask_effect_wgsl() -> String {
     modul(MASK_EFFECT_BODY)
+}
+
+/// Vollstaendiges Modul des Detail-Cache-Passes (`vs_detail` + `fs_detail`,
+/// N5 Task 3): Prelude, dann `detail_cache.wgsl` (ohne `shared.wgsl`: kein
+/// Geo, Ausgabepixel = Eingangstexel).
+pub fn detail_cache_wgsl() -> String {
+    let mut s = wgsl_prelude();
+    s.push_str(DETAIL_CACHE_BODY);
+    s
 }

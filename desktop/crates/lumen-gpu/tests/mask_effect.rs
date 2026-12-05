@@ -100,7 +100,7 @@ fn bindung_8_im_layout() {
     let dev = entwickler(gpu);
     assert_eq!(
         dev.__layout_bindings(),
-        [0, 1, 2, 3, 4, 5, 6, 7, 8],
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
         "Eintraege des Bind-Group-Layouts"
     );
     let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
