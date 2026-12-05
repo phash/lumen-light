@@ -788,13 +788,12 @@ fn ansagen_crop_und_masken() {
     assert_eq!(ansage(&t), "Verlauf 1 entfernt");
 }
 
-/// Begleitdatei mit Entrauschen 0.5 neben `foto`: das Bild oeffnet mit dem
-/// Banner „ausstehende Stufen“ (bis N5 Task 9; Schaerfen rendert die App
-/// seit Task 3 selbst).
-fn begleitdatei_mit_entrauschen(foto: &Path) {
+/// Begleitdatei einer neueren Version neben `foto`: das Bild oeffnet mit dem
+/// Begleitdatei-Hinweis (ohne Knopf). Bis N5 Task 9 war das hier der Banner
+/// „ausstehende Stufen“, den es nicht mehr gibt.
+fn begleitdatei_neuere_version(foto: &Path) {
     let size = std::fs::metadata(foto).unwrap().len();
-    let mut adj = serde_json::to_value(lumen_core::adjustments::Adjustments::new_image()).unwrap();
-    adj["noiseReduction"] = serde_json::json!(0.5);
+    let adj = serde_json::to_value(lumen_core::adjustments::Adjustments::new_image()).unwrap();
     let edit: lumen_core::edit_state::ImageEditState =
         serde_json::from_value(serde_json::json!({ "adjustments": adj })).unwrap();
     let file = lumen_sidecar::SidecarFile {
@@ -814,11 +813,11 @@ fn begleitdatei_mit_entrauschen(foto: &Path) {
         ),
         edit_state: edit,
     };
-    std::fs::write(
-        lumen_sidecar::beside_path(foto),
-        lumen_sidecar::to_bytes(&file),
-    )
-    .unwrap();
+    let neu = String::from_utf8(lumen_sidecar::to_bytes(&file))
+        .unwrap()
+        .replace("\"lumenSidecar\": 1", "\"lumenSidecar\": 2");
+    assert!(neu.contains("\"lumenSidecar\": 2"));
+    std::fs::write(lumen_sidecar::beside_path(foto), neu).unwrap();
 }
 
 /// Rand und Luecken der Knopfgruppen und Banner gehoeren nicht dem
@@ -828,11 +827,11 @@ fn begleitdatei_mit_entrauschen(foto: &Path) {
 fn leiste_und_banner_schlucken_zeiger() {
     let d = ordner("chrome-schlucken", &["a.jpg"]);
     let foto = d.join("a.jpg");
-    begleitdatei_mit_entrauschen(&foto);
+    begleitdatei_neuere_version(&foto);
     let mut t = app();
     t.app().open(foto.clone());
     t.warte_offen(&foto);
-    t.warte("Banner", |a| a.banner(BannerKind::PendingStages).is_some());
+    t.warte("Banner", |a| a.banner(BannerKind::Sidecar).is_some());
     t.ruhe();
     let bild = t.h.state().image_rect().expect("kein Bildrechteck");
 
@@ -845,7 +844,7 @@ fn leiste_und_banner_schlucken_zeiger() {
     );
     let luecke = Pos2::new((undo.right() + redo.left()) / 2.0, undo.center().y);
     // Polster links neben dem Bannertext.
-    let text = by_test_id(&t.h, ids::EDITOR_PENDING_STAGES).rect();
+    let text = by_test_id(&t.h, ids::EDITOR_SIDECAR_NOTICE).rect();
     let polster = Pos2::new(text.left() - 4.0, text.center().y);
     for p in [luecke, polster] {
         assert!(

@@ -44,7 +44,7 @@ use lumen_core::adjustments::Adjustments;
 use lumen_core::mask::MaskShape;
 use lumen_gpu::{
     DevelopParams, Developer, Gpu, GpuTimer, SourceTexture, Variant, estimate_noise, frame_sets,
-    output_size, pending_stages,
+    output_size,
 };
 use lumen_raw::{
     DecoderRegistry, EmbeddedPreview, OpenOptions, RawSource, Rgb16Image, StageEvent,
@@ -566,10 +566,6 @@ const FRAME_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// Vorpass-Diagnose auf beiden Groessen. Rauschmodell aus dem Proxy.
 pub fn bench_frame(gpu: &Gpu, proxy: &Rgb16Image) -> Result<FrameMeasure, String> {
     let a = frame_adjustments()?;
-    let pending = pending_stages(&a);
-    if !pending.is_empty() {
-        return Err(format!("Stufen fehlen im Shader: {pending:?}"));
-    }
     let base = DevelopParams::from_adjustments(&a);
     let dev = Developer::new(gpu, FRAME_FORMAT);
     // Spec „Pipeline-Varianten“: gemessen wird die spezifische Variante.
@@ -848,7 +844,9 @@ mod tests {
         assert_eq!(hsl.hue.red, 0.5);
         assert_eq!(hsl.saturation.blue, -0.8);
         assert_eq!(hsl.luminance.green, 0.4);
-        assert!(pending_stages(&a).is_empty(), "{:?}", pending_stages(&a));
+        // Seit N5 Task 9 kann das WGSL jede Stufe; das Frame-Set misst
+        // ohne Entrauschen (das misst das Set `detail`).
+        assert!(!lumen_gpu::denoise_active(&a));
     }
 
     #[test]

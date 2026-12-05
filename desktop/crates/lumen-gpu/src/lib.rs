@@ -2,10 +2,10 @@
 //!
 //! WGSL-Port des Fragment-Shaders aus `frontend/src/editor/shaders.ts`.
 //! Eingang ist `lumen_core::adjustments::Adjustments` ueber `DevelopParams`;
-//! welche Stufen das WGSL noch nicht kann, sagt `pending_stages` (seit N5
-//! Task 3 nur noch das Entrauschen, bis Task 9 trotz Vorpass; die Tonkurve ist Stufe 7c ueber eine
-//! LUT-Textur, die Lichterrettung seit N5 Task 2 Stufe 7c2). Schalter stehen im Bitfeld
-//! `Uniforms::flags` (`flag::*`).
+//! seit N5 Task 9 kann das WGSL alle Stufen (die Tonkurve ist Stufe 7c ueber
+//! eine LUT-Textur, die Lichterrettung seit N5 Task 2 Stufe 7c2; das
+//! Starlet-Entrauschen ersetzt den Web-Bilateral). Schalter stehen im
+//! Bitfeld `Uniforms::flags` (`flag::*`).
 //! `HistogramPass` zaehlt die Ausgabetextur per Compute-Shader,
 //! `GpuTimer` misst die GPU-Zeit des Develop-Passes (`core_p95`),
 //! `ReadbackPass` liest Ausgabe oder ein Texel asynchron zurueck (Auto-Ton/WB,
@@ -30,8 +30,7 @@
 //! Seit N5 Task 6 rechnet der gecachte Vorpass `denoise-*` (`denoise_pass`,
 //! `shaders/denoise.wgsl`, elf Fragment-Paesse) die Quelle in `denoised`, das
 //! die Quelle an Develop-Bindung 1 und im Detail-Cache ersetzt (nicht bei
-//! Bypass). Ausstehend meldet `pending_stages` das Entrauschen bis N5 Task 9
-//! trotzdem weiter (Ruling 9).
+//! Bypass).
 
 pub mod adapter;
 pub mod denoise;
@@ -64,8 +63,8 @@ pub use histogram::{GPU_HISTOGRAM_BINS, GPU_HISTOGRAM_BYTES, GpuHistogram, Histo
 pub use mask_effect::{MASK_EFFECT_ENTRIES, MASK_EFFECT_FORMAT};
 pub use masks::{LINEAR_BASE, MASK_SLOTS, MaskSlot, Masks, RADIAL_BASE, RASTER_BASE, pack_masks};
 pub use params::{
-    DevelopParams, Geo, Geometry, HSL_CENTERS, HSL_LUT_SIZE, HslLut, PendingStage, STAGE_THRESHOLD,
-    Uniforms, denoise_active, detail_active, flag, output_size, pending_stages,
+    DevelopParams, Geo, Geometry, HSL_CENTERS, HSL_LUT_SIZE, HslLut, STAGE_THRESHOLD, Uniforms,
+    denoise_active, detail_active, flag, output_size,
 };
 pub use pipeline::{
     __build_denoise_pipelines, __build_detail_cache_pipeline, __build_mask_effect_pipeline,

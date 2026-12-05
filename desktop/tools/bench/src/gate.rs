@@ -467,13 +467,13 @@ mod tests {
         let l = GateProfile::Testbox.limits();
         let mut e = ergebnis(182.0, 1650.0, 1620.0, 0.0);
         e.core_p95_ms = None;
-        e.frame_error = Some("pending_stages nicht leer".to_string());
+        e.frame_error = Some("Frame-Set ungueltig".to_string());
         let r = check_gate(&e, &l);
         assert!(r.skips.is_empty(), "{:?}", r.skips);
         assert_eq!(
             r.failures,
             FRAME_GATES
-                .map(|g| format!("FEHLER {g} fehlt (Frame-Messung: pending_stages nicht leer)"))
+                .map(|g| format!("FEHLER {g} fehlt (Frame-Messung: Frame-Set ungueltig)"))
                 .to_vec()
         );
         assert!(!only_decode_failed(&r, &e, &l));

@@ -1,11 +1,11 @@
 //! WGSL-Port gegen die Goldens aus dem WebGL-Renderer.
 //!
 //! Welche Paare (Fixture, Set) es gibt, sagt Ruling R7: alle Sets fuer
-//! `R7_VOLL`, fuer die uebrigen Fixtures nur `R7_BASIS`. Ob ein Set laeuft,
-//! folgt aus seinen Adjustments (`pending_stages`), nicht aus dem
-//! `spike`-Flag; `UMSETZBAR_N5` haelt die erwartete Liste explizit fest
-//! (Ruling 3), damit ein falsches `pending_stages` das Gate nicht still
-//! verkleinert. Seit N4 tragen 7 Sets einen `edit` (Zuschnitt, Winkel,
+//! `R7_VOLL`, fuer die uebrigen Fixtures nur `R7_BASIS`. Seit N5 Task 9
+//! kann das WGSL jede Stufe (`pending_stages` entfiel, Ruling 9); ein Set
+//! laeuft, ausser es steht in `ERSETZT_N5` oder `NOCH_NICHT_IM_SHADER`
+//! (leer). `UMSETZBAR_N5` haelt die erwartete Liste explizit fest
+//! (Ruling 3), damit das Gate nicht still kleiner wird. Seit N4 tragen 7 Sets einen `edit` (Zuschnitt, Winkel,
 //! Linse, Masken), gerendert in `output_size`. N5 Task 2: Lichterrettung
 //! (Stufe 7c2, `highlight-recovery-max`), Task 3: Schaerfen (7d) und
 //! lokaler Kontrast (7e) ueber den Detail-Cache. Sets in `ERSETZT_N5`
@@ -23,7 +23,7 @@ use golden::{
     delta_e2000, drucke_tabelle, golden_root, gpu_fuer_test, load_sets, max_de_pixel, pruefe_gates,
     read_png, read_source, vergleiche,
 };
-use lumen_gpu::{Developer, SourceTexture, Variant, output_size, pending_stages};
+use lumen_gpu::{Developer, SourceTexture, Variant, output_size};
 use lumen_raw::Rgb16Image;
 
 /// R7: Fixtures mit allen Sets.
@@ -117,7 +117,7 @@ const NEU_N5: [&str; 3] = [
 ];
 
 /// N5: Sets, deren Web-Verfahren die Desktop-App bewusst ersetzt; gezaehlter
-/// SKIP „Verfahren ersetzt (N5, 4b)“, geprueft vor `pending_stages`.
+/// SKIP „Verfahren ersetzt (N5, 4b)“, geprueft vor `NOCH_NICHT_IM_SHADER`.
 /// Spec-Wortlaut Manuel 1/4b: das neue Entrauschen ersetzt den Web-Bilateral.
 const ERSETZT_N5: [&str; 1] = ["noise-max"];
 
@@ -262,14 +262,6 @@ fn umsetzbar(set: &GoldenSet) -> Result<(), Skip> {
     if ERSETZT_N5.contains(&set.id.as_str()) {
         return Err(Skip::Ersetzt);
     }
-    let pending = pending_stages(&set.adjustments);
-    if !pending.is_empty() {
-        let gruende: Vec<String> = pending
-            .iter()
-            .map(|p| format!("{} ({})", p.label(), p.milestone()))
-            .collect();
-        return Err(Skip::StufeFehlt(gruende.join(", ")));
-    }
     if NOCH_NICHT_IM_SHADER.contains(&set.id.as_str()) {
         return Err(Skip::StufeFehlt(
             "Dynamik/Saettigung/HSL (Task 9)".to_owned(),
@@ -385,13 +377,12 @@ fn zaehler_ersetzt_getrennt() {
         zaehlzeile(geprueft, ersetzt, stufe_fehlt, png_fehlt),
         "geprueft 76, ersetzt 2, Stufe fehlt 0, PNG fehlt 0"
     );
-    // noise-max ist ersetzt, nicht „Stufe fehlt“, obwohl pending_stages
-    // das Entrauschen bis Task 9 meldet.
+    // noise-max ist ersetzt, nicht „Stufe fehlt“ (Entrauschen aktiv).
     let noise = sets
         .iter()
         .find(|s| s.id == "noise-max")
         .expect("noise-max");
-    assert!(!pending_stages(&noise.adjustments).is_empty());
+    assert!(lumen_gpu::denoise_active(&noise.adjustments));
     assert_eq!(umsetzbar(noise), Err(Skip::Ersetzt));
     assert_eq!(
         Skip::Ersetzt.to_string(),

@@ -305,13 +305,6 @@ ui_strings! {
     DECODING_IMAGE = "Bild wird geladen …";
     /// Wortgleich `lumen_raw::HE_UNSUPPORTED_MESSAGE`.
     HE_NOTICE = lumen_raw::HE_UNSUPPORTED_MESSAGE;
-    /// Liste der ausstehenden Stufen zwischen Vorder- und Hinterteil.
-    PENDING_STAGES_PREFIX = "Diese Bearbeitung nutzt Funktionen, die diese Version noch nicht anzeigt (";
-    PENDING_STAGES_SUFFIX = "). Das Bild kann anders aussehen.";
-    PENDING_SHARPENING = "Schärfe";
-    PENDING_NOISE_REDUCTION = "Rauschminderung";
-    PENDING_LOCAL_CONTRAST = "Lokaler Kontrast";
-    PENDING_HIGHLIGHT_RECOVERY = "Lichter retten";
     RESTART_NOTICE = "Lumen wurde nach einem Grafikfehler neu gestartet.";
     SOFTWARE_NOTICE = "Lumen läuft ohne Grafikbeschleunigung (Software-Rendering). Regler können träge reagieren.";
     /// stderr beim Software-Adapter, danach der Adaptername.

@@ -188,7 +188,6 @@ fn widgets_zeichnen(ui: &mut egui::Ui) {
         BannerKind::Decoding,
         BannerKind::CameraInfo,
         BannerKind::He,
-        BannerKind::PendingStages,
         BannerKind::Sidecar,
         BannerKind::Restart,
         BannerKind::Software,

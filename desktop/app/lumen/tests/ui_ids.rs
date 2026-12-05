@@ -76,7 +76,6 @@ const BEARBEITBAR: &[&str] = &[
 
 const PV1: &[&str] = &[ids::PROCESS_VERSION_NOTICE, ids::PROCESS_VERSION_UPGRADE];
 const HE: &[&str] = &[ids::EDITOR_HE_NOTICE];
-const AUSSTEHEND: &[&str] = &[ids::EDITOR_PENDING_STAGES];
 const BEGLEITDATEI: &[&str] = &[
     ids::EDITOR_SIDECAR_NOTICE,
     ids::SIDECAR_APPLY_ANYWAY,
@@ -151,7 +150,6 @@ fn ids_vollstaendig_abgedeckt() {
         BEARBEITBAR,
         PV1,
         HE,
-        AUSSTEHEND,
         BEGLEITDATEI,
         FEHLER,
         DEKODIEREN,
@@ -516,27 +514,6 @@ fn ids_he() {
         assert_eq!(checked, 1, "LUMEN_REQUIRE_FIXTURES: geprueft");
     }
     eprintln!("ids_he: geprueft {checked}");
-}
-
-#[test]
-fn ids_ausstehend() {
-    let d = ordner("ausstehend", &["a.jpg"]);
-    let foto = d.join("a.jpg");
-    passend(
-        &foto,
-        stand(|v| {
-            v["adjustments"]["noiseReduction"] = json!(0.5);
-            v["masks"] = json!([{"type": "linear",
-                "mask": {"p1": {"u": 0.1, "v": 0.2}, "p2": {"u": 0.9, "v": 0.8}, "feather": 0.3},
-                "localAdj": {"exposure": 0.5, "contrast": 0, "saturation": 0, "temperature": 0}}]);
-        }),
-    );
-    let mut t = app();
-    t.app().open(foto.clone());
-    t.warte_offen(&foto);
-    t.warte("Banner", |a| a.banner(BannerKind::PendingStages).is_some());
-    t.step();
-    t.pruefe(AUSSTEHEND);
 }
 
 #[test]

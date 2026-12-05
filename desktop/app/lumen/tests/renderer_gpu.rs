@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use lumen::render::{
-    PrepareJob, PreparedKind, PreparedValue, ReadbackRequest, Renderer, Target, WgpuRenderer,
+    NOISE_STRIDE, PrepareJob, PreparedKind, PreparedValue, ReadbackRequest, Renderer, Target,
+    WgpuRenderer, denoise_drag_edge,
 };
 use lumen_core::adjustments::Adjustments;
 use lumen_core::histogram::{HistogramBins, compute_histogram};
@@ -139,6 +140,7 @@ fn installiere_proxy(r: &mut WgpuRenderer, proxy: Rgb16Image, drag_edge: u32) {
         generation: 1,
         proxy,
         drag_edge,
+        denoise_drag_edge: denoise_drag_edge(drag_edge),
     })
     .expect("Aufbereiten");
     assert_eq!(p.kind(), PreparedKind::Proxy);
@@ -246,6 +248,83 @@ fn texture_ids_stabil() {
     assert_eq!(r.preview_texture(), None);
     installiere_proxy(&mut r, verlauf(64, 32), 64);
     assert_eq!(r.texture(Target::Full), Some((full, [64, 32])));
+    kein_fehler(&r);
+}
+
+/// N5 Task 9 (Ruling 15): Proxy 2400, Drag 1200 -> eigenes
+/// Entrauschen-Ziehbild 960 mit eigener `TextureId`; es rendert wie
+/// `render_to_rgba8` auf dem verkleinerten Proxy und folgt dem Zuschnitt.
+/// Proxy- und Noise-Auftrag liefern `estimate_noise(bild, 2)`.
+#[test]
+fn entrauschen_ziehbild_eigene_textur() {
+    let _sperre = exklusiv();
+    let mut r = renderer();
+    let img = verlauf(2400, 1600);
+    let prepare = r.preparer();
+    let p = prepare(PrepareJob::Proxy {
+        generation: 7,
+        proxy: img.clone(),
+        drag_edge: 1200,
+        denoise_drag_edge: denoise_drag_edge(1200),
+    })
+    .expect("Aufbereiten");
+    let modell = lumen_gpu::estimate_noise(&img, NOISE_STRIDE);
+    assert_eq!(p.noise(), Some((7, modell)));
+    r.install(p);
+    let voll = std::sync::Arc::new(img.clone());
+    let n = prepare(PrepareJob::Noise {
+        generation: 7,
+        image: voll,
+    })
+    .expect("Schaetzung");
+    assert_eq!(n.kind(), PreparedKind::Noise);
+    assert_eq!(n.noise(), Some((7, modell)));
+
+    let (drag, d1) = r.texture(Target::Drag).expect("Drag");
+    let (denoise, e1) = r
+        .texture(Target::DenoiseDrag)
+        .expect("Entrauschen-Ziehbild");
+    assert_eq!((d1, e1), ([1200, 800], [960, 640]));
+    assert_ne!(drag, denoise);
+    // Erzwungenes Modell: der Verlauf selbst ist rauschfrei.
+    let erzwungen = lumen_gpu::NoiseModel {
+        sigma: [[0.01; lumen_gpu::NOISE_CLASSES]; 3],
+        ref_long_edge: 2400,
+    };
+    let mut a = set("combo-pv2");
+    a.noise_reduction = 0.5;
+    let p = DevelopParams::from_adjustments(&a).with_noise(Some(erzwungen));
+    r.render(Target::DenoiseDrag, &p)
+        .expect("Entrauschen-Ziehbild");
+    let out = lies(&mut r, Target::DenoiseDrag);
+    assert_eq!((out.width, out.height), (960, 640));
+    let klein = lumen_raw::box_downscale(&img, 960);
+    assert!(
+        out.rgba == referenz(&klein, &p),
+        "weicht von render_to_rgba8 ab"
+    );
+    // Zuschnitt: alle Ziele wechseln gemeinsam, dieselben IDs.
+    let crop = lumen_gpu::Geometry {
+        crop: lumen_core::transform::CropRect {
+            x0: 0.0,
+            y0: 0.0,
+            x1: 0.5,
+            y1: 0.5,
+        },
+        ..Default::default()
+    };
+    let pc = p.clone().with_geometry(crop);
+    r.render(Target::DenoiseDrag, &pc).expect("mit Zuschnitt");
+    assert_eq!(r.texture(Target::DenoiseDrag), Some((denoise, [480, 320])));
+    assert_eq!(r.texture(Target::Drag), Some((drag, [600, 400])));
+    r.clear();
+    assert_eq!(r.texture(Target::DenoiseDrag), None);
+    // Proxy 1600: Drag 960, kein eigenes Entrauschen-Ziehbild.
+    installiere_proxy(&mut r, verlauf(1600, 1200), 960);
+    assert_eq!(r.texture(Target::DenoiseDrag), None);
+    r.render(Target::DenoiseDrag, &p).expect("rendert wie Drag");
+    let out = lies(&mut r, Target::DenoiseDrag);
+    assert_eq!((out.width, out.height), (960, 720));
     kein_fehler(&r);
 }
 

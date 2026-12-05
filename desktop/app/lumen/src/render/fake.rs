@@ -3,16 +3,20 @@
 //! Adapter) gibt der Test ueber `FakeHandle` vor. Die Zielgroessen folgen wie
 //! beim `WgpuRenderer` `lumen_gpu::output_size` der gerenderten Parameter;
 //! `FakeHandle::script_target_oom` laesst die naechste Neuanlage scheitern.
+//! Rauschmodelle (N5 Task 9) liefert sie nur, wenn der Test eine Funktion
+//! setzt (`FakeHandle::set_noise`); `hold_noise` haelt `Noise`-Auftraege auf
+//! `lumen-prepare` an, `script_noise_error` laesst den naechsten scheitern.
 //!
 //! Anlegen im Builder von kittest:
 //! `Harness::new_eframe(|cc| { let (r, h) = FakeRenderer::new(&cc.egui_ctx); … })`.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use egui::{Color32, ColorImage, TextureHandle, TextureId, TextureOptions};
 use lumen_core::histogram::HistogramBins;
-use lumen_gpu::{AdapterSummary, DevelopParams, ReadbackData, output_size};
+use lumen_gpu::{AdapterSummary, DevelopParams, NoiseModel, ReadbackData, output_size};
 
 use super::{
     FrameTimings, PrepareJob, PreparedKind, PreparedValue, Preparer, ReadbackRequest, RenderError,
@@ -30,20 +34,46 @@ pub struct RenderCall {
 }
 
 /// Aufbereitetes Bild der Attrappe: Art und Groesse, `drag` = Groesse der
-/// Drag-Textur (nur Proxy, `None` bei Drag-Kante = Proxy-Kante).
+/// Drag-Textur (nur Proxy, `None` bei Drag-Kante = Proxy-Kante),
+/// `denoise_drag` = Groesse des Entrauschen-Ziehbilds (nur Proxy, `None`,
+/// wenn seine Kante nicht kleiner als die Drag-Kante ist), `noise` =
+/// Rauschmodell (Proxy, Noise).
 #[derive(Debug, Clone, PartialEq)]
 pub struct FakePrepared {
     pub kind: PreparedKind,
     pub generation: u64,
     pub size: [u32; 2],
     pub drag: Option<[u32; 2]>,
+    pub denoise_drag: Option<[u32; 2]>,
+    pub noise: Option<NoiseModel>,
+}
+
+impl FakePrepared {
+    /// Dasselbe mit Rauschmodell.
+    pub fn with_noise(self, noise: Option<NoiseModel>) -> Self {
+        FakePrepared { noise, ..self }
+    }
 }
 
 impl PreparedValue for FakePrepared {
     fn kind(&self) -> PreparedKind {
         self.kind
     }
+
+    fn noise(&self) -> Option<(u64, NoiseModel)> {
+        match self.kind {
+            PreparedKind::Preview => None,
+            PreparedKind::Proxy | PreparedKind::Noise => self.noise.map(|m| (self.generation, m)),
+        }
+    }
 }
+
+/// Rauschmodell der Attrappe je Art (Proxy, Noise) und Generation.
+pub type FakeNoise = Arc<dyn Fn(PreparedKind, u64) -> NoiseModel + Send + Sync>;
+
+/// Laengste Wartezeit eines angehaltenen `Noise`-Auftrags (Sicherung gegen
+/// haengende Tests).
+const NOISE_HOLD_MAX: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 struct Zustand {
@@ -66,6 +96,14 @@ struct Zustand {
     timing_resets: usize,
     /// Die naechste Ziel-Neuanlage scheitert mit `RenderError::oom`.
     target_oom: bool,
+    /// Rauschmodelle; `None` = Proxy und Noise ohne Modell.
+    noise: Option<FakeNoise>,
+    /// `Noise`-Auftraege warten, solange gesetzt.
+    noise_hold: bool,
+    /// Fehler fuer die naechsten `Noise`-Auftraege.
+    noise_errors: VecDeque<RenderError>,
+    /// Generationen der begonnenen `Noise`-Auftraege.
+    noise_jobs: Vec<u64>,
 }
 
 /// Zugriff des Tests auf die Attrappe, auch nachdem der Renderer in die App
@@ -120,6 +158,35 @@ impl FakeHandle {
     /// aufgezeichnet.
     pub fn script_target_oom(&self) {
         self.z().target_oom = true;
+    }
+
+    /// Rauschmodelle fuer Proxy- und Noise-Auftraege.
+    pub fn set_noise(&self, f: impl Fn(PreparedKind, u64) -> NoiseModel + Send + Sync + 'static) {
+        self.z().noise = Some(Arc::new(f));
+    }
+
+    /// Haelt `Noise`-Auftraege auf `lumen-prepare` an (hoechstens 60 s),
+    /// bis `hold_noise(false)`.
+    pub fn hold_noise(&self, on: bool) {
+        self.z().noise_hold = on;
+    }
+
+    /// Der naechste `Noise`-Auftrag scheitert mit diesem Fehler.
+    pub fn script_noise_error(&self, e: RenderError) {
+        self.z().noise_errors.push_back(e);
+    }
+
+    /// Generationen der begonnenen `Noise`-Auftraege (in Reihenfolge).
+    pub fn noise_jobs(&self) -> Vec<u64> {
+        self.z().noise_jobs.clone()
+    }
+
+    /// Wartet, solange `Noise`-Auftraege angehalten sind.
+    fn noise_warten(&self) {
+        let bis = Instant::now() + NOISE_HOLD_MAX;
+        while self.z().noise_hold && Instant::now() < bis {
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 
     pub fn set_lost(&self, grund: String) {
@@ -178,14 +245,29 @@ pub fn fake_adapter() -> AdapterSummary {
 struct Ziele {
     full: [u32; 2],
     drag: Option<[u32; 2]>,
+    denoise_drag: Option<[u32; 2]>,
     before: [u32; 2],
+}
+
+/// Groesse eines auf `edge` verkleinerten Bildes `w x h` (wie
+/// `box_downscale`), `None`, wenn `edge` nicht kleiner als `kleiner_als`.
+fn verkleinert(w: u32, h: u32, edge: u32, kleiner_als: u32) -> Option<[u32; 2]> {
+    let kante = w.max(h);
+    (edge > 0 && edge < kleiner_als.min(kante)).then(|| {
+        let s = f64::from(edge) / f64::from(kante);
+        [
+            ((f64::from(w) * s).round() as u32).max(1),
+            ((f64::from(h) * s).round() as u32).max(1),
+        ]
+    })
 }
 
 /// Renderer ohne GPU mit festen 1x1-Texturen je Ziel.
 pub struct FakeRenderer {
     handle: FakeHandle,
-    /// Full, Drag, Before, Vorschau (Handles halten die Texturen am Leben).
-    texturen: [TextureHandle; 4],
+    /// Full, Drag, Before, Vorschau, Entrauschen-Ziehbild (Handles halten
+    /// die Texturen am Leben).
+    texturen: [TextureHandle; 5],
     proxy: Option<FakePrepared>,
     ziele: Option<Ziele>,
     preview: Option<FakePrepared>,
@@ -200,6 +282,7 @@ impl FakeRenderer {
             Color32::from_rgb(96, 96, 96),
             Color32::from_rgb(64, 64, 64),
             Color32::from_rgb(160, 160, 160),
+            Color32::from_rgb(112, 112, 112),
         ];
         let texturen = std::array::from_fn(|i| {
             ctx.load_texture(
@@ -232,37 +315,52 @@ impl Renderer for FakeRenderer {
     fn preparer(&self) -> Preparer<FakePrepared> {
         let handle = self.handle.clone();
         Arc::new(move |job: PrepareJob| {
-            if let Some(e) = handle.z().prepare_errors.pop_front() {
-                return Err(e);
-            }
             let kind = job.kind();
             let generation = job.generation();
+            if kind == PreparedKind::Noise {
+                handle.z().noise_jobs.push(generation);
+                handle.noise_warten();
+                if let Some(e) = handle.z().noise_errors.pop_front() {
+                    return Err(e);
+                }
+            } else if let Some(e) = handle.z().prepare_errors.pop_front() {
+                return Err(e);
+            }
+            let modell = handle.z().noise.clone().map(|f| f(kind, generation));
             Ok(match job {
                 PrepareJob::Preview { width, height, .. } => FakePrepared {
                     kind,
                     generation,
                     size: [width, height],
                     drag: None,
+                    denoise_drag: None,
+                    noise: None,
                 },
                 PrepareJob::Proxy {
-                    proxy, drag_edge, ..
+                    proxy,
+                    drag_edge,
+                    denoise_drag_edge,
+                    ..
                 } => {
                     let (w, h) = (proxy.width, proxy.height);
-                    let kante = w.max(h);
-                    let drag = (drag_edge > 0 && drag_edge < kante).then(|| {
-                        let s = f64::from(drag_edge) / f64::from(kante);
-                        [
-                            ((f64::from(w) * s).round() as u32).max(1),
-                            ((f64::from(h) * s).round() as u32).max(1),
-                        ]
-                    });
                     FakePrepared {
                         kind,
                         generation,
                         size: [w, h],
-                        drag,
+                        drag: verkleinert(w, h, drag_edge, u32::MAX),
+                        denoise_drag: verkleinert(w, h, denoise_drag_edge, drag_edge),
+                        noise: None,
                     }
+                    .with_noise(modell)
                 }
+                PrepareJob::Noise { image, .. } => FakePrepared {
+                    kind,
+                    generation,
+                    size: [image.width, image.height],
+                    drag: None,
+                    denoise_drag: None,
+                    noise: modell,
+                },
             })
         })
     }
@@ -275,10 +373,13 @@ impl Renderer for FakeRenderer {
                 self.ziele = Some(Ziele {
                     full: p.size,
                     drag: p.drag,
+                    denoise_drag: p.denoise_drag,
                     before: p.size,
                 });
                 self.proxy = Some(p);
             }
+            // Wie `WgpuRenderer`: nichts einzutauschen.
+            PreparedKind::Noise => {}
         }
     }
 
@@ -301,6 +402,7 @@ impl Renderer for FakeRenderer {
         let neu = Ziele {
             full: voll,
             drag: proxy.drag.map(|d| output_size(d[0], d[1], p)),
+            denoise_drag: proxy.denoise_drag.map(|d| output_size(d[0], d[1], p)),
             before: voll,
         };
         let mut z = self.handle.z();
@@ -310,9 +412,11 @@ impl Renderer for FakeRenderer {
             }
             self.ziele = Some(neu);
         }
+        let drag = neu.drag.unwrap_or(neu.full);
         let size = match t {
             Target::Full => neu.full,
-            Target::Drag => neu.drag.unwrap_or(neu.full),
+            Target::Drag => drag,
+            Target::DenoiseDrag => neu.denoise_drag.unwrap_or(drag),
             Target::Before => neu.before,
         };
         z.calls.push(RenderCall {
@@ -328,6 +432,7 @@ impl Renderer for FakeRenderer {
         match t {
             Target::Full => Some((self.id(0), z.full)),
             Target::Drag => z.drag.map(|d| (self.id(1), d)),
+            Target::DenoiseDrag => z.denoise_drag.map(|d| (self.id(4), d)),
             Target::Before => Some((self.id(2), z.before)),
         }
     }
@@ -422,6 +527,7 @@ mod tests {
                 data: vec![0; (w * h * 3) as usize],
             },
             drag_edge: 960,
+            denoise_drag_edge: 960,
         }
     }
 
@@ -452,6 +558,72 @@ mod tests {
         r.install(prep(proxy(900, 600)).unwrap());
         assert_eq!(r.texture(Target::Full), Some((full, [900, 600])));
         assert_eq!(r.texture(Target::Drag), None, "Kante 900 <= 960");
+    }
+
+    #[test]
+    fn attrappe_entrauschen_und_modell() {
+        let ctx = egui::Context::default();
+        let (mut r, h) = FakeRenderer::new(&ctx);
+        let prep = r.preparer();
+        let job = |w: u32, hh: u32, drag_edge: u32| PrepareJob::Proxy {
+            generation: 5,
+            proxy: Rgb16Image {
+                width: w,
+                height: hh,
+                data: vec![0; (w * hh * 3) as usize],
+            },
+            drag_edge,
+            denoise_drag_edge: super::super::denoise_drag_edge(drag_edge),
+        };
+        // Ohne Modellfunktion kein Modell.
+        assert_eq!(prep(job(2400, 1600, 1200)).unwrap().noise(), None);
+        let m = |k: PreparedKind, g: u64| NoiseModel {
+            sigma: [[if k == PreparedKind::Noise { 0.2 } else { 0.1 }; 8]; 3],
+            ref_long_edge: u32::try_from(g).unwrap(),
+        };
+        h.set_noise(m);
+        let p = prep(job(2400, 1600, 1200)).unwrap();
+        assert_eq!(p.noise(), Some((5, m(PreparedKind::Proxy, 5))));
+        assert_eq!(
+            (p.drag, p.denoise_drag),
+            (Some([1200, 800]), Some([960, 640]))
+        );
+        r.install(p);
+        assert_eq!(
+            r.texture(Target::DenoiseDrag).map(|t| t.1),
+            Some([960, 640])
+        );
+        let params = DevelopParams::from_adjustments(&Adjustments::new_image());
+        r.render(Target::DenoiseDrag, &params).unwrap();
+        assert_eq!(h.calls()[0].size, [960, 640]);
+        // Drag-Kante 960: kein eigenes Entrauschen-Ziehbild, rendert wie Drag.
+        r.install(prep(job(1600, 1200, 960)).unwrap());
+        assert_eq!(r.texture(Target::DenoiseDrag), None);
+        r.render(Target::DenoiseDrag, &params).unwrap();
+        assert_eq!(h.calls()[1].size, [960, 720]);
+        let n = prep(PrepareJob::Noise {
+            generation: 6,
+            image: Arc::new(Rgb16Image {
+                width: 2,
+                height: 2,
+                data: vec![0; 12],
+            }),
+        })
+        .unwrap();
+        assert_eq!(n.noise(), Some((6, m(PreparedKind::Noise, 6))));
+        r.install(n);
+        assert_eq!(h.installs().last(), Some(&PreparedKind::Noise));
+        assert_eq!(h.noise_jobs(), vec![6]);
+        h.script_noise_error(RenderError::new("weg"));
+        let fehler = prep(PrepareJob::Noise {
+            generation: 7,
+            image: Arc::new(Rgb16Image {
+                width: 1,
+                height: 1,
+                data: vec![0; 3],
+            }),
+        });
+        assert_eq!(fehler.unwrap_err(), RenderError::new("weg"));
     }
 
     #[test]

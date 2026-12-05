@@ -77,7 +77,6 @@ test_ids! {
     /// Ansage-Region (`Polite`) fuer Crop-Modus und Masken, im Stil von
     /// `library-announce` (`Library.tsx:374`).
     EDITOR_ANNOUNCE = "editor-announce";
-    EDITOR_PENDING_STAGES = "editor-pending-stages";
     EDITOR_SIDECAR_NOTICE = "editor-sidecar-notice";
     /// Knopf „Trotzdem anwenden“ im Begleitdatei-Banner.
     SIDECAR_APPLY_ANYWAY = "editor-sidecar-apply-anyway";

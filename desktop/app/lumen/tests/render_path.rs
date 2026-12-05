@@ -222,3 +222,48 @@ fn geo_combo_pv1_ueber_aktionen() {
 fn masks_max_ueber_aktionen() {
     set_ueber_aktionen("masks-max", "render-path-masks");
 }
+
+/// N5 Task 9: Entrauschen ueber den App-Pfad. Das Rauschmodell kommt aus
+/// dem Proxy-Auftrag bzw. dem vollen Decode (`lumen-prepare`), die Regler
+/// ueber `PanelHost::set`. Luminanz 0,5 aendert das Bild, zurueck auf 0 ist
+/// es bytegleich zum ersten Render ohne Entrauschen.
+#[test]
+fn entrauschen_ueber_app_pfad() {
+    use lumen::ui::panels::{Gesture, PanelHost};
+
+    let Some((_tmp, pfad)) = quelle_als_png("render-path-entrauschen") else {
+        return;
+    };
+    let mut h = app_bearbeitbar(pfad);
+    let bis = Instant::now() + Duration::from_secs(300);
+    while !h.state().noise_state().is_some_and(|n| n.full) {
+        assert!(Instant::now() < bis, "kein volles Rauschmodell");
+        h.step();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let modell = h.state().noise_state().copied().unwrap().model;
+    assert!(
+        modell.sigma.iter().flatten().any(|s| *s > 0.0),
+        "Rauschmodell ohne Rauschen: {modell:?}"
+    );
+    let ohne = render_und_lies(&mut h);
+    assert_eq!(
+        h.state().develop_params(false).noise,
+        Some(modell),
+        "Modell im Render-Pfad"
+    );
+    h.state_mut().set("noiseReduction", 0.5, Gesture::Press);
+    let mit = render_und_lies(&mut h);
+    assert_eq!((mit.width, mit.height), (ohne.width, ohne.height));
+    let anders = ohne
+        .rgba
+        .iter()
+        .zip(&mit.rgba)
+        .filter(|(a, b)| a != b)
+        .count();
+    eprintln!("entrauschen_ueber_app_pfad: {anders} Bytes verschieden");
+    assert!(anders > 0, "Luminanz 0,5 ohne Wirkung");
+    h.state_mut().set("noiseReduction", 0.0, Gesture::Press);
+    let zurueck = render_und_lies(&mut h);
+    assert!(zurueck.rgba == ohne.rgba, "Luminanz 0 nicht bytegleich");
+}
