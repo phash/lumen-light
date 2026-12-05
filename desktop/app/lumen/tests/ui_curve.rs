@@ -19,6 +19,7 @@ use lumen::render::{FakeHandle, FakeRenderer, RenderCall, Target};
 use lumen::session::Stage;
 use lumen::strings;
 use lumen::ui::ids;
+use lumen::ui::panels::{Gesture, PanelHost};
 use lumen_core::adjustments::ToneCurve;
 use lumen_core::editor::AdjustmentsInput;
 
@@ -397,6 +398,39 @@ fn zug_ein_undo_schritt_und_drag_proxy() {
     let voll = nach.iter().filter(|c| c.target == Target::Full).count();
     assert_eq!(voll, 1, "nach dem Loslassen: {nach:?}");
     assert_eq!(nach.last().map(|c| c.target), Some(Target::Full));
+    assert!(!t.h.state().drag_active(), "Drag-Proxy aus");
+}
+
+/// Review Task 9: eine abgelaufene Entrauschen-Geste laesst kein
+/// Entrauschen-Ziehbild zurueck: der Kurvenzug danach rendert auf das
+/// N4-Ziehbild (Ruling 15).
+#[test]
+fn zug_nach_entrauschen_geste_nutzt_drag_proxy() {
+    let (mut t, _d) = bearbeitbar("kv-zug-nach-nr");
+    t.app().set("noiseReduction", 0.3, Gesture::Key);
+    t.step();
+    t.uhr.advance(250);
+    for _ in 0..3 {
+        t.step();
+    }
+    assert!(!t.h.state().drag_active(), "Entrauschen-Geste vorbei");
+    t.ruhe();
+    let p1 = t.punkt(1);
+    t.zeiger(p1);
+    t.knopf(p1, true);
+    let vor = t.fake.calls().len();
+    for k in 1..=5 {
+        t.uhr.advance(30);
+        t.zeiger(pos2(p1.x, p1.y + 6.0 * k as f32));
+    }
+    assert!(t.h.state().drag_active(), "Drag-Proxy beim Ziehen");
+    let waehrend: Vec<RenderCall> = t.fake.calls()[vor..].to_vec();
+    assert!(
+        !waehrend.is_empty() && waehrend.iter().all(|c| c.target == Target::Drag),
+        "waehrend des Ziehens nur Drag: {waehrend:?}"
+    );
+    t.knopf(pos2(p1.x, p1.y + 30.0), false);
+    t.ruhe();
     assert!(!t.h.state().drag_active(), "Drag-Proxy aus");
 }
 

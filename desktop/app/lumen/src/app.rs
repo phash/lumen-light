@@ -1039,8 +1039,13 @@ impl<R: Renderer> LumenApp<R> {
     }
 
     /// Zeiger-Ziehen an Regler oder Kurvenpunkt beginnt/endet: rendert in
-    /// den Drag-Proxy bzw. danach wieder in den vollen Proxy.
+    /// den Drag-Proxy bzw. danach wieder in den vollen Proxy. Jedes Ende
+    /// einer Geste vergisst das Entrauschen-Ziehbild (Ruling 15: nur eine
+    /// Geste an den Entrauschen-Reglern nutzt es), auch ohne laufenden Zug.
     pub fn set_drag(&mut self, on: bool) {
+        if !on {
+            self.drag_denoise = false;
+        }
         if self.drag != on {
             self.drag = on;
             self.dirty = true;
@@ -1210,6 +1215,10 @@ impl<R: Renderer> LumenApp<R> {
         }
         for e in o.edits {
             self.apply_overlay_edit(e);
+        }
+        // Griff-Zug und Griff-Tasten sind keine Entrauschen-Geste: N4-Ziehbild.
+        if o.dragging || o.nudged {
+            self.drag_denoise = false;
         }
         if o.nudged && !o.dragging {
             self.key_drag();
@@ -3268,6 +3277,7 @@ impl<R: Renderer> PanelHost for LumenApp<R> {
             dirty,
             edited,
             drag,
+            drag_denoise,
             events,
             curve_view,
             ..
@@ -3280,6 +3290,7 @@ impl<R: Renderer> PanelHost for LumenApp<R> {
                 dirty,
                 edited,
                 drag,
+                drag_denoise,
                 events,
                 clock,
                 editable,
@@ -3332,13 +3343,17 @@ struct AppCurveOps<'a> {
     dirty: &'a mut bool,
     edited: &'a mut bool,
     drag: &'a mut bool,
+    drag_denoise: &'a mut bool,
     events: &'a mut EventBus,
     clock: Arc<dyn Clock>,
     editable: bool,
 }
 
 impl AppCurveOps<'_> {
+    /// Kurvenzug beginnt/endet; er ist nie eine Entrauschen-Geste und
+    /// rendert auf das N4-Ziehbild (Ruling 15).
     fn set_drag(&mut self, on: bool) {
+        *self.drag_denoise = false;
         if *self.drag != on {
             *self.drag = on;
             *self.dirty = true;
