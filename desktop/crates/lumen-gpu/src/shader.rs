@@ -18,6 +18,7 @@ use lumen_core::mask::{MAX_LINEAR_MASKS, MAX_RADIAL_MASKS};
 use lumen_core::tonemap::{TEMP_GAIN, TINT_GAIN, TONEMAP_SHADER_CONSTANTS};
 
 use crate::denoise::{DENOISE_LEVELS, NOISE_CLASSES};
+use crate::detail::{DETAIL_BORDER, DetailFilter};
 use crate::masks::{LINEAR_BASE, MASK_SLOTS, RADIAL_BASE, RASTER_BASE};
 use crate::params::flag;
 
@@ -28,6 +29,10 @@ const DEVELOP_BODY: &str = include_str!("shaders/develop.wgsl");
 const SHARED_DECLS: &str = include_str!("shaders/shared.wgsl");
 /// Fragment-Shader des Masken-Passes (`fs_mask`, N4 Task 10).
 const MASK_EFFECT_BODY: &str = include_str!("shaders/mask_effect.wgsl");
+/// `detail_at` mit Hardware-Bilinear (N5 Task 8b, `DetailFilter::Hardware`).
+const DETAIL_AT_HW: &str = include_str!("shaders/detail_at_hw.wgsl");
+/// `detail_at` aus 4 `textureLoad` (N5 Task 8b, `DetailFilter::Load4`).
+const DETAIL_AT_LOAD4: &str = include_str!("shaders/detail_at_load4.wgsl");
 /// Pass des Detail-Caches (`vs_detail`, `fs_detail`, N5 Task 3).
 const DETAIL_CACHE_BODY: &str = include_str!("shaders/detail_cache.wgsl");
 /// Starlet-Entrauschen (`vs_denoise`, `fs_h1`, `fs_h`, `fs_v1`, `fs_v`,
@@ -47,12 +52,13 @@ fn u32_of(n: usize, name: &str) -> u32 {
     u32::try_from(n).unwrap_or_else(|_| panic!("{name} = {n} passt nicht in u32"))
 }
 
-/// Alle Konstanten, die der Shader aus lumen-core bekommt (39 Eintraege;
+/// Alle Konstanten, die der Shader aus lumen-core bekommt (40 Eintraege;
 /// die Masken-Plaetze `MASK_SLOTS`, `LINEAR_BASE`, `RADIAL_BASE` und das
 /// noch ungenutzte `RASTER_BASE` der Raster-Naht seit N4, die Bits von
 /// `Params.flags` (`FLAG_*`, `params::flag`) seit N5, `NOISE_CLASSES` und
 /// `DENOISE_LEVELS` des Entrauschens seit N5 Task 5; Faktoren, Gains und
-/// E0 rechnet die CPU in die Stufen-Uniforms, Ruling 16).
+/// E0 rechnet die CPU in die Stufen-Uniforms, Ruling 16; `DETAIL_BORDER`
+/// des erweiterten Detail-Caches seit N5 Task 8b).
 pub fn codegen_table() -> Vec<WgslConst> {
     let mut t: Vec<WgslConst> = TONEMAP_SHADER_CONSTANTS
         .iter()
@@ -90,6 +96,7 @@ pub fn codegen_table() -> Vec<WgslConst> {
         WgslConst::U32("FLAG_DETAIL", flag::DETAIL),
         WgslConst::U32("NOISE_CLASSES", u32_of(NOISE_CLASSES, "NOISE_CLASSES")),
         WgslConst::U32("DENOISE_LEVELS", u32_of(DENOISE_LEVELS, "DENOISE_LEVELS")),
+        WgslConst::U32("DETAIL_BORDER", DETAIL_BORDER),
     ]);
     t
 }
@@ -139,10 +146,33 @@ fn modul(body: &str) -> String {
     s
 }
 
-/// Vollstaendiges Develop-Modul: Prelude, `shared.wgsl`, danach
-/// `develop.wgsl` unveraendert.
+/// Vollstaendiges Develop-Modul mit Hardware-Bilinear auf dem Detail-Cache
+/// (`develop_wgsl_for(DetailFilter::Hardware)`, Standard auf allen
+/// geprueften Adaptern).
 pub fn develop_wgsl() -> String {
-    modul(DEVELOP_BODY)
+    develop_wgsl_for(DetailFilter::Hardware)
+}
+
+/// Vollstaendiges Develop-Modul: Prelude, `shared.wgsl`, `develop.wgsl`
+/// unveraendert, danach `detail_at` fuer den Leseweg `filter` (N5 Task 8b).
+/// Zwei Quellen statt eines `override`: wgpu prueft Textur-Sampler-Paare
+/// beim Anlegen des Moduls, auch in abgeschalteten Zweigen; ein
+/// `textureSampleLevel` auf dem nicht filterbaren Cache waere ein
+/// Validierungsfehler.
+pub fn develop_wgsl_for(filter: DetailFilter) -> String {
+    __develop_wgsl_mit_detail_at(match filter {
+        DetailFilter::Hardware => DETAIL_AT_HW,
+        DetailFilter::Load4 => DETAIL_AT_LOAD4,
+    })
+}
+
+/// Nur Tests: Develop-Modul mit einem eigenen `detail_at` (z. B. dem
+/// direkten Referenzfilter in `tests/detail_cache.rs`).
+#[doc(hidden)]
+pub fn __develop_wgsl_mit_detail_at(detail_at: &str) -> String {
+    let mut s = modul(DEVELOP_BODY);
+    s.push_str(detail_at);
+    s
 }
 
 /// Vollstaendiges Modul des Masken-Passes (`vs_main` + `fs_mask`):

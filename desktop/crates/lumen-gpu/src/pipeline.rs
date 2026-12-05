@@ -11,14 +11,14 @@ use wgpu::util::DeviceExt;
 
 use crate::denoise::{DENOISE_LEVELS, DenoiseKey, level_uniforms};
 use crate::denoise_pass::{self, DenoisePipelines, SCRATCH_POOL, Scratch};
-use crate::detail::{DETAIL_CACHE_FORMAT, DetailKey};
+use crate::detail::{DETAIL_CACHE_FORMAT, DetailFilter, DetailKey, detail_cache_size};
 use crate::device::{Gpu, SourceTexture};
 use crate::error::GpuError;
 use crate::lru::{Lookup, Lru};
 use crate::mask_effect::{MASK_EFFECT_FORMAT, MaskEffectCache, MaskEffectKey, half_to_f32};
 use crate::masks::{Masks, pack_masks};
 use crate::params::{DevelopParams, Geo, HslLut, Uniforms, output_size};
-use crate::shader::{detail_cache_wgsl, develop_wgsl, mask_effect_wgsl};
+use crate::shader::{detail_cache_wgsl, develop_wgsl_for, mask_effect_wgsl};
 use crate::timer::GpuTimer;
 use crate::variant::Variant;
 
@@ -138,7 +138,7 @@ fn develop_pipeline(
 }
 
 /// Bind-Group-Layout-Eintraege von Develop (Bindungen 0..=9).
-fn develop_eintraege() -> [wgpu::BindGroupLayoutEntry; 10] {
+fn develop_eintraege(detail: DetailFilter) -> [wgpu::BindGroupLayoutEntry; 10] {
     let uniform = |binding, visibility, size: usize| wgpu::BindGroupLayoutEntry {
         binding,
         visibility,
@@ -190,11 +190,14 @@ fn develop_eintraege() -> [wgpu::BindGroupLayoutEntry; 10] {
             wgpu::TextureSampleType::Float { filterable: false },
             wgpu::TextureViewDimension::D2,
         ),
-        // Detail-Cache (N5 Task 3, Rgba32Float): textureLoad, eigene
-        // bilineare Interpolation, kein FLOAT32_FILTERABLE (Manuel 3).
+        // Detail-Cache (N5 Task 3, Rgba32Float): filterbar nur mit
+        // FLOAT32_FILTERABLE (Hardware-Bilinear, Task 8b), sonst textureLoad
+        // mit eigener bilinearer Interpolation.
         textur(
             9,
-            wgpu::TextureSampleType::Float { filterable: false },
+            wgpu::TextureSampleType::Float {
+                filterable: detail.filterable(),
+            },
             wgpu::TextureViewDimension::D2,
         ),
     ]
@@ -203,7 +206,7 @@ fn develop_eintraege() -> [wgpu::BindGroupLayoutEntry; 10] {
 /// Eintraege des Masken-Passes: dieselben Bindungen 2, 5, 6, 7 wie Develop
 /// (gemeinsamer Deklarationsblock `shared.wgsl`).
 fn masken_eintraege() -> Vec<wgpu::BindGroupLayoutEntry> {
-    develop_eintraege()
+    develop_eintraege(DetailFilter::Load4)
         .into_iter()
         .filter(|e| matches!(e.binding, 2 | 5 | 6 | 7))
         .collect()
@@ -331,14 +334,16 @@ pub fn __build_denoise_pipelines(gpu: &Gpu) {
     let _ = denoise_pass::pipelines(&gpu.device, &pl);
 }
 
-/// Detail-Cache-Textur in Quellgroesse (`RENDER_ATTACHMENT` fuer den Pass,
-/// `TEXTURE_BINDING` fuer Develop, `COPY_SRC` fuer den Test-Readback).
+/// Detail-Cache-Textur zur Quellgroesse `size`, je Seite um `DETAIL_BORDER`
+/// erweitert (Task 8b; `RENDER_ATTACHMENT` fuer den Pass, `TEXTURE_BINDING`
+/// fuer Develop, `COPY_SRC` fuer den Test-Readback).
 fn detail_textur(gpu: &Gpu, size: [u32; 2]) -> (wgpu::Texture, wgpu::TextureView) {
+    let [w, h] = detail_cache_size(size);
     let t = gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("detail-cache"),
         size: wgpu::Extent3d {
-            width: size[0],
-            height: size[1],
+            width: w,
+            height: h,
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
@@ -564,8 +569,10 @@ struct LutState {
 ///
 /// Detail (N5 Task 3): mit Schaerfen oder lokalem Kontrast rendert der Pass
 /// `detail-cache` vor dem Masken-Pass `avg4`/`gauss5x5(Y)` der Quelle in eine
-/// `Rgba32Float`-Textur in Quellgroesse, nur bei neuer Quelle oder Groesse
-/// (`Lru<DetailKey, _>`, zwei Eintraege); Develop liest sie an Bindung 9.
+/// `Rgba32Float`-Textur in Quellgroesse plus 2 Texel Rand je Seite (Task 8b),
+/// nur bei neuer Quelle oder Groesse (`Lru<DetailKey, _>`, zwei Eintraege);
+/// Develop liest sie an Bindung 9 bilinear (Hardware mit
+/// `FLOAT32_FILTERABLE`, sonst 4 `textureLoad`, `DetailFilter`).
 ///
 /// Entrauschen (N5 Task 6): mit aktivem Entrauschen und Rauschmodell rechnet
 /// der Starlet-Vorpass (`denoise-h1` … `denoise-compose`) vor allen anderen
@@ -589,6 +596,10 @@ pub struct Developer {
     pipeline_layout: wgpu::PipelineLayout,
     /// Bindungsnummern des Layouts (`__layout_bindings`).
     layout_bindings: Vec<u32>,
+    /// Leseweg des Detail-Caches (Task 8b): Hardware-Bilinear mit
+    /// `FLOAT32_FILTERABLE`, sonst 4 `textureLoad`. Bestimmt Quelle und
+    /// Layout (Bindung 9 filterbar) aller Develop-Pipelines.
+    detail_filter: DetailFilter,
     /// Nur Tests/Statistik: immer genau diese Variante (`__with_variant`,
     /// `__with_overrides`, `__from_wgsl`).
     forced: Option<Variant>,
@@ -697,6 +708,41 @@ impl Developer {
                 fail: None,
             },
         )
+    }
+
+    /// Nur Tests: wie `new` im Ausgabeformat `Rgba8Unorm` (alle Varianten),
+    /// aber mit erzwungenem Leseweg des Detail-Caches. `Hardware` verlangt
+    /// `FLOAT32_FILTERABLE` am Geraet (sonst Panik).
+    #[doc(hidden)]
+    pub fn __with_detail_filter(gpu: &Gpu, filter: DetailFilter) -> Developer {
+        Self::build_mit(
+            gpu,
+            READBACK_FORMAT,
+            Bau::Alle {
+                gate: None,
+                fail: None,
+            },
+            filter,
+        )
+    }
+
+    /// Nur Tests: wie `__from_wgsl`, mit erzwungenem Leseweg (Layout von
+    /// Bindung 9 passend zu `filter`).
+    #[doc(hidden)]
+    pub fn __from_wgsl_with_filter(gpu: &Gpu, wgsl: &str, filter: DetailFilter) -> Developer {
+        Self::build_mit(gpu, READBACK_FORMAT, Bau::Quelle(wgsl), filter)
+    }
+
+    /// Nur Tests: Leseweg des Detail-Caches.
+    #[doc(hidden)]
+    pub fn __detail_filter(&self) -> DetailFilter {
+        self.detail_filter
+    }
+
+    /// Nur Tests: ob Bindung 9 im Layout filterbar ist.
+    #[doc(hidden)]
+    pub fn __detail_cache_filterable(&self) -> bool {
+        self.detail_filter.filterable()
     }
 
     /// Nur Tests/Bench: wartet, bis der Thread `lumen-pipelines` fertig ist
@@ -815,17 +861,36 @@ impl Developer {
         Variant::ALL[self.last_variant.load(Ordering::Relaxed)]
     }
 
+    /// `build_mit` mit dem Leseweg nach den Geraete-Features.
     fn build(gpu: &Gpu, out_format: wgpu::TextureFormat, bau: Bau<'_>) -> Developer {
+        let filter = DetailFilter::for_features(gpu.device.features());
+        Self::build_mit(gpu, out_format, bau, filter)
+    }
+
+    fn build_mit(
+        gpu: &Gpu,
+        out_format: wgpu::TextureFormat,
+        bau: Bau<'_>,
+        detail_filter: DetailFilter,
+    ) -> Developer {
+        assert!(
+            detail_filter == DetailFilter::Load4
+                || gpu
+                    .device
+                    .features()
+                    .contains(wgpu::Features::FLOAT32_FILTERABLE),
+            "Hardware-Bilinear auf dem Detail-Cache braucht FLOAT32_FILTERABLE"
+        );
         let device = &gpu.device;
         let quelle = match bau {
             Bau::Quelle(wgsl) => wgsl.to_owned(),
-            _ => develop_wgsl(),
+            _ => develop_wgsl_for(detail_filter),
         };
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("develop.wgsl"),
             source: wgpu::ShaderSource::Wgsl(quelle.into()),
         });
-        let entries = develop_eintraege();
+        let entries = develop_eintraege(detail_filter);
         let layout_bindings = entries.iter().map(|e| e.binding).collect();
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("develop-bgl"),
@@ -1071,6 +1136,7 @@ impl Developer {
             module,
             pipeline_layout,
             layout_bindings,
+            detail_filter,
             upload_state: Mutex::new(UploadState::default()),
             _raster: raster,
             raster_view,
@@ -1170,6 +1236,83 @@ impl Developer {
             gpu.queue.submit([encoder.finish()]);
         }
         lies_half(gpu, &e.texture)
+    }
+
+    /// Nur Bench (Diagnose `denoise_pass_*`, Plan Task 8): zeichnet nur den
+    /// Entrauschen-Vorpass von `src` mit `p` auf, mit Zeitstempeln im
+    /// naechsten freien Platz von `timer` (Anfang `denoise-h1`, Ende
+    /// `denoise-compose`). Gleiche Semantik wie `render_timed`: sind alle
+    /// Plaetze unterwegs, laeuft der Vorpass ungemessen; es wird nie
+    /// gewartet, das Ergebnis holt `GpuTimer::poll_results`. Rechnet den
+    /// Vorpass immer, auch wenn `denoised` fuer `p` schon im Cache liegt (dann
+    /// in denselben Eintrag, gleiche Pixel). Ohne Entrauschen (Bypass, Regler
+    /// unter der Schwelle, kein Rauschmodell) passiert nichts.
+    #[doc(hidden)]
+    pub fn __time_denoise_only(
+        &self,
+        gpu: &Gpu,
+        src: &SourceTexture,
+        p: &DevelopParams,
+        timer: &mut GpuTimer,
+    ) -> Result<(), GpuError> {
+        use crate::lru::CacheKey;
+        self.verlust_pruefen(gpu)?;
+        let Some(key) = DenoiseKey::new(p, src) else {
+            return Ok(());
+        };
+        let size = key.size();
+        let Some(e) = self.entrauschen_suchen(gpu, p, Some(key))? else {
+            return Ok(());
+        };
+        if !e.fehlschlag {
+            // Treffer: Stufen-Uniforms und Puffersatz trotzdem fuer genau
+            // diese Quelle und diese Regler.
+            self.puffersatz_sichern(gpu, size)?;
+            let Some(model) = p.noise.as_ref() else {
+                unreachable!("DenoiseKey ohne Rauschmodell")
+            };
+            let levels = level_uniforms(model, size[0].max(size[1]), &p.adjustments);
+            denoise_pass::schreibe_stufen(gpu, &self.denoise_levels, &levels);
+        }
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("denoise-timed"),
+            });
+        let platz = timer.freier_platz();
+        let writes = platz.map(|i| timer.timestamp_writes(i));
+        self.entrauschen_aufzeichnen(gpu, &mut encoder, src, &e.view, writes);
+        if let Some(i) = platz {
+            timer.resolve(i, &mut encoder);
+        }
+        gpu.queue.submit([encoder.finish()]);
+        if let Some(i) = platz {
+            timer.submitted(i);
+        }
+        Ok(())
+    }
+
+    /// Legt den Puffersatz der Groesse `size` an, falls er nicht im Pool
+    /// liegt (OOM-Bereich wie `entrauschen_suchen`), und schiebt ihn nach
+    /// hinten (zuletzt benutzt).
+    fn puffersatz_sichern(&self, gpu: &Gpu, size: [u32; 2]) -> Result<(), GpuError> {
+        let mut pool = sperre(&self.denoise_pool);
+        let sc = match pool.iter().position(|sc| sc.size == size) {
+            Some(j) => pool.remove(j),
+            None => {
+                let bereich = gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+                let sc = Scratch::new(gpu, size);
+                if let Some(e) = pollster::block_on(bereich.pop()) {
+                    return Err(GpuError::OutOfMemory(e.to_string()));
+                }
+                if pool.len() >= SCRATCH_POOL {
+                    pool.remove(0);
+                }
+                sc
+            }
+        };
+        pool.push(sc);
+        Ok(())
     }
 
     /// Sucht `denoised` fuer `key`. Bei einem Fehlschlag legt sie die Textur
@@ -1305,8 +1448,9 @@ impl Developer {
         self.sampler_desc
     }
 
-    /// Nur Tests: liest den Detail-Cache der Groesse `size` (juengster
-    /// Eintrag) als f32 zurueck, Zeilen von oben. `None` ohne Eintrag oder
+    /// Nur Tests: liest den Detail-Cache zur Quellgroesse `size` (juengster
+    /// Eintrag; Textur `detail_cache_size(size)` mit Rand) als f32 zurueck,
+    /// Zeilen von oben. `None` ohne Eintrag oder
     /// bei einem Fehler. Wartet auf die GPU.
     #[doc(hidden)]
     pub fn __read_detail_cache(&self, gpu: &Gpu, size: [u32; 2]) -> Option<Vec<[f32; 4]>> {

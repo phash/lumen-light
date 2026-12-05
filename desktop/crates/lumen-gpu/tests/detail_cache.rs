@@ -1,11 +1,22 @@
-//! Detail-Cache (N5 Task 3, Spec „Detail-Cache“, Manuel 3, Ruling 14).
+//! Detail-Cache (N5 Task 3, Spec „Detail-Cache“, Manuel 3, Ruling 14; Task 8b
+//! nach Manuel 1, 2026-12-05).
 //!
 //! - Bindung 9 im Layout; der Pass `detail-cache` schreibt `avg4` und
-//!   `gauss5x5(Y)` der Quelle an jeder Texelmitte (CPU-Referenz).
-//! - Cache-Pfad (Modus 0) gleich dem direkten Pfad mit eigener bilinearer
-//!   Interpolation (Modus 2) bis 1/255, im Inneren und am Rand, auch unter
-//!   Crop, Rotation, Verzeichnung und TCA. Modus 1 (direkt mit Hardware-
-//!   Bilinear wie GLSL) wird nur berichtet.
+//!   `gauss5x5(Y)` der Quelle in einen um `DETAIL_BORDER` = 2 Texel je Seite
+//!   erweiterten Cache (Texel `j + 2` = Filter am Quelltexel `j`, Indizes der
+//!   Taps geklemmt wie CLAMP_TO_EDGE; CPU-Referenz).
+//! - Develop liest den Cache auf beiden Wegen (Hardware-Bilinear mit
+//!   `FLOAT32_FILTERABLE`, Rueckfall 4 `textureLoad`) gleich der CPU-Referenz
+//!   des direkten GLSL-Filters (25 Taps, jeder bilinear und geklemmt) bis
+//!   1/255, im Inneren, am Rand und ausserhalb des Bildes (Sonde gibt
+//!   `detail_at` aus).
+//! - Ganzer Develop-Pfad gleich dem direkten Pfad (Test-Shader, 25 Taps)
+//!   mit derselben Interpolation bis 1/255, auch unter Crop, Rotation,
+//!   Verzeichnung und TCA: `Load4` gegen eigene bilineare Interpolation
+//!   (exakt in f32), `Hardware` gegen Hardware-Bilinear je Tap (wie GLSL;
+//!   die Gewichte der Hardware haben nur 8 Bit Subtexel-Genauigkeit, an
+//!   harten Kanten mit Schaerfen + lokalem Kontrast bis 3/255 gegen exakt).
+//!   Die jeweils andere Referenz wird nur berichtet.
 //! - Der Pass laeuft nur bei neuer Quelle (Quell-ID) oder Groesse; Regler
 //!   und Bypass loesen ihn nicht aus.
 
@@ -14,9 +25,11 @@ mod golden;
 
 use golden::{golden_root, gpu_fuer_test, load_sets, read_source};
 use lumen_core::lens::LensCorrection;
-use lumen_core::transform::CropRect;
+use lumen_core::transform::{CropRect, uv_transform_matrix};
+use lumen_gpu::shader::{__develop_wgsl_mit_detail_at, develop_wgsl_for};
 use lumen_gpu::{
-    __quelltexel, DevelopParams, Developer, Geometry, Gpu, SourceTexture, output_size,
+    __quelltexel, DETAIL_BORDER, DetailFilter, DevelopParams, Developer, Geometry, Gpu,
+    SourceTexture, output_size,
 };
 use lumen_raw::{Rgb16Image, box_downscale};
 
@@ -89,33 +102,46 @@ fn luminanz(c: [f64; 3]) -> f64 {
     0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
 }
 
-/// CPU-Referenz des Caches: `rgb = avg4`, `a = gauss5x5(Y)` mit Gewichten
-/// `exp(-r²/4.5)`, normiert (wie `shaders.ts:408-418`).
-fn cpu_cache(img: &Rgb16Image) -> Vec<[f64; 4]> {
+/// Gewichtssumme des Gauss-Kerns `exp(-r²/4.5)` (5x5).
+fn gauss_wsum() -> f64 {
     let mut wsum = 0.0;
     for oy in -2i64..=2 {
         for ox in -2i64..=2 {
             wsum += (-((ox * ox + oy * oy) as f64) / 4.5).exp();
         }
     }
-    let mut out = Vec::with_capacity((img.width * img.height) as usize);
-    for y in 0..i64::from(img.height) {
-        for x in 0..i64::from(img.width) {
-            let mut avg = [0.0; 3];
-            for (dx, dy) in [(0, -1), (0, 1), (-1, 0), (1, 0)] {
-                let t = texel(img, x + dx, y + dy);
-                for c in 0..3 {
-                    avg[c] += t[c] * 0.25;
-                }
-            }
-            let mut g = 0.0;
-            for oy in -2i64..=2 {
-                for ox in -2i64..=2 {
-                    let w = (-((ox * ox + oy * oy) as f64) / 4.5).exp();
-                    g += luminanz(texel(img, x + ox, y + oy)) * w;
-                }
-            }
-            out.push([avg[0], avg[1], avg[2], g / wsum]);
+    wsum
+}
+
+/// `avg4` und `gauss5x5(Y)` am Quelltexel `(x, y)`, Taps geklemmt (wie
+/// `shaders.ts:394-418` an einer Texelmitte).
+fn filter_am_texel(img: &Rgb16Image, x: i64, y: i64, wsum: f64) -> [f64; 4] {
+    let mut avg = [0.0; 3];
+    for (dx, dy) in [(0, -1), (0, 1), (-1, 0), (1, 0)] {
+        let t = texel(img, x + dx, y + dy);
+        for c in 0..3 {
+            avg[c] += t[c] * 0.25;
+        }
+    }
+    let mut g = 0.0;
+    for oy in -2i64..=2 {
+        for ox in -2i64..=2 {
+            let w = (-((ox * ox + oy * oy) as f64) / 4.5).exp();
+            g += luminanz(texel(img, x + ox, y + oy)) * w;
+        }
+    }
+    [avg[0], avg[1], avg[2], g / wsum]
+}
+
+/// CPU-Referenz des erweiterten Caches: Groesse `(w + 4) x (h + 4)`,
+/// Texel `(i, k)` = Filter am Quelltexel `(i - 2, k - 2)`.
+fn cpu_cache(img: &Rgb16Image) -> Vec<[f64; 4]> {
+    let wsum = gauss_wsum();
+    let b = i64::from(DETAIL_BORDER);
+    let mut out = Vec::new();
+    for k in 0..i64::from(img.height) + 2 * b {
+        for i in 0..i64::from(img.width) + 2 * b {
+            out.push(filter_am_texel(img, i - b, k - b, wsum));
         }
     }
     out
@@ -123,32 +149,51 @@ fn cpu_cache(img: &Rgb16Image) -> Vec<[f64; 4]> {
 
 #[test]
 fn cache_wie_cpu() {
+    assert_eq!(DETAIL_BORDER, 2, "Rand des Caches (Manuel 1)");
     let gpu = gpu_fuer_test();
-    let img = golden_bild();
-    let src = hochladen(gpu, &img);
-    let dev = entwickler(gpu);
-    render(gpu, &dev, &src, &set_params("sharpness-max"));
-    let gpu_werte = dev
-        .__read_detail_cache(gpu, [img.width, img.height])
-        .expect("Detail-Cache in Quellgroesse");
-    let cpu = cpu_cache(&img);
-    assert_eq!(gpu_werte.len(), cpu.len());
-    let mut max = 0.0f64;
-    for (i, (g, c)) in gpu_werte.iter().zip(&cpu).enumerate() {
-        for k in 0..4 {
-            let d = (f64::from(g[k]) - c[k]).abs();
-            assert!(
-                d <= 1e-5,
-                "Texel {i} ({}, {}), Kanal {k}: GPU {} CPU {}",
-                i as u32 % img.width,
-                i as u32 / img.width,
-                g[k],
-                c[k]
-            );
-            max = max.max(d);
+    for img in [
+        golden_bild(),
+        randbild(64, 48),
+        randbild(1, 37),
+        randbild(37, 1),
+    ] {
+        let src = hochladen(gpu, &img);
+        let dev = entwickler(gpu);
+        render(gpu, &dev, &src, &set_params("sharpness-max"));
+        let gpu_werte = dev
+            .__read_detail_cache(gpu, [img.width, img.height])
+            .expect("Detail-Cache zur Quellgroesse");
+        let cpu = cpu_cache(&img);
+        let breite = img.width + 2 * DETAIL_BORDER;
+        assert_eq!(
+            gpu_werte.len(),
+            (breite * (img.height + 2 * DETAIL_BORDER)) as usize,
+            "{}x{}: Cache um 2 Texel je Seite erweitert",
+            img.width,
+            img.height
+        );
+        let mut max = 0.0f64;
+        for (i, (g, c)) in gpu_werte.iter().zip(&cpu).enumerate() {
+            for k in 0..4 {
+                let d = (f64::from(g[k]) - c[k]).abs();
+                assert!(
+                    d <= 1e-5,
+                    "{}x{} Texel ({}, {}), Kanal {k}: GPU {} CPU {}",
+                    img.width,
+                    img.height,
+                    i as u32 % breite,
+                    i as u32 / breite,
+                    g[k],
+                    c[k]
+                );
+                max = max.max(d);
+            }
         }
+        eprintln!(
+            "cache_wie_cpu {}x{}: max |d| {max:.3e}",
+            img.width, img.height
+        );
     }
-    eprintln!("cache_wie_cpu: max |d| {max:.3e}");
 }
 
 /// Groesste Abweichung je Kanal in 1/255 und ihr Pixelindex.
@@ -169,14 +214,110 @@ fn p99(a: &[u8], b: &[u8]) -> u8 {
     d.get(d.len() * 99 / 100).copied().unwrap_or(0)
 }
 
-/// Developer fuer Modus 0 (Cache, Produktion), 1 (direkt, Hardware) und 2
-/// (direkt, eigene bilineare Interpolation).
-fn drei_modi(gpu: &Gpu) -> [Developer; 3] {
-    [
-        entwickler(gpu),
-        Developer::__with_overrides(gpu, &[("DETAIL_DIRECT", 1.0)]),
-        Developer::__with_overrides(gpu, &[("DETAIL_DIRECT", 2.0)]),
-    ]
+/// Beide Lesewege, soweit das Geraet sie kann (Hardware braucht
+/// `FLOAT32_FILTERABLE`; anv, radv, lavapipe und DX12 haben es).
+fn lesewege(gpu: &Gpu) -> Vec<DetailFilter> {
+    let mut wege = vec![DetailFilter::Load4];
+    if gpu
+        .device
+        .features()
+        .contains(wgpu::Features::FLOAT32_FILTERABLE)
+    {
+        wege.push(DetailFilter::Hardware);
+    } else {
+        eprintln!(
+            "SKIP Hardware-Bilinear ({}: ohne FLOAT32_FILTERABLE)",
+            gpu.adapter_info.name
+        );
+    }
+    wege
+}
+
+/// Produktions-Developer (alle Varianten) mit erzwungenem Leseweg.
+fn mit_weg(gpu: &Gpu, weg: DetailFilter) -> Developer {
+    let dev = Developer::__with_detail_filter(gpu, weg);
+    dev.wait_variants();
+    dev
+}
+
+/// Referenz (nur Test): `detail_at` als direkter Filter wie GLSL
+/// (`shaders.ts:394-418`), 25 Taps bei `uv + off * px`, jeder Tap bilinear
+/// mit geklemmten Indizes aus 4 `textureLoad` der Quelle (exakt in f32).
+const DIREKT_EIGEN: &str = r"
+fn bilinear_quelle(x: vec2<f32>, hi: vec2<i32>) -> vec3<f32> {
+  let x0 = floor(x);
+  let f = x - x0;
+  let i0 = clamp(vec2<i32>(x0), vec2<i32>(0), hi);
+  let i1 = clamp(vec2<i32>(x0) + 1, vec2<i32>(0), hi);
+  let a = textureLoad(src_tex, i0, 0).rgb;
+  let b = textureLoad(src_tex, vec2<i32>(i1.x, i0.y), 0).rgb;
+  let c = textureLoad(src_tex, vec2<i32>(i0.x, i1.y), 0).rgb;
+  let d = textureLoad(src_tex, i1, 0).rgb;
+  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+fn detail_at(uv: vec2<f32>) -> vec4<f32> {
+  let hi = vec2<i32>(textureDimensions(src_tex)) - 1;
+  let x = uv * vec2<f32>(hi + 1) - 0.5;
+  var avg = vec3<f32>(0.0);
+  var y_blur = 0.0;
+  var wsum = 0.0;
+  for (var oy = -2; oy <= 2; oy++) {
+    for (var ox = -2; ox <= 2; ox++) {
+      let sn = bilinear_quelle(x + vec2<f32>(f32(ox), f32(oy)), hi);
+      let w = exp(-f32(ox * ox + oy * oy) / 4.5);
+      y_blur += luminance(sn) * w;
+      wsum += w;
+      if (abs(ox) + abs(oy) == 1) {
+        avg += sn;
+      }
+    }
+  }
+  return vec4<f32>(avg * 0.25, y_blur / max(wsum, 1e-4));
+}
+";
+
+/// Wie `DIREKT_EIGEN`, aber jeder Tap per `textureSampleLevel` (Hardware-
+/// Bilinear wie im GLSL); nur berichtet.
+const DIREKT_HW: &str = r"
+fn detail_at(uv: vec2<f32>) -> vec4<f32> {
+  let px = 1.0 / vec2<f32>(textureDimensions(src_tex));
+  var avg = vec3<f32>(0.0);
+  var y_blur = 0.0;
+  var wsum = 0.0;
+  for (var oy = -2; oy <= 2; oy++) {
+    for (var ox = -2; ox <= 2; ox++) {
+      let off = vec2<f32>(f32(ox), f32(oy));
+      let sn = textureSampleLevel(src_tex, src_sampler, uv + off * px, 0.0).rgb;
+      let w = exp(-f32(ox * ox + oy * oy) / 4.5);
+      y_blur += luminance(sn) * w;
+      wsum += w;
+      if (abs(ox) + abs(oy) == 1) {
+        avg += sn;
+      }
+    }
+  }
+  return vec4<f32>(avg * 0.25, y_blur / max(wsum, 1e-4));
+}
+";
+
+/// Develop mit einem Test-`detail_at` (Referenz), Uber ohne Varianten.
+fn direkt(gpu: &Gpu, detail_at: &str) -> Developer {
+    Developer::__from_wgsl(gpu, &__develop_wgsl_mit_detail_at(detail_at))
+}
+
+/// Referenz und Gegenstueck je Leseweg: der direkte Pfad mit derselben
+/// Interpolation (`Load4` exakt, `Hardware` Hardware-Bilinear je Tap) und der
+/// andere (nur berichtet).
+fn referenzen<'a>(
+    weg: DetailFilter,
+    exakt: &'a Developer,
+    glsl: &'a Developer,
+) -> (&'a Developer, &'a Developer) {
+    match weg {
+        DetailFilter::Load4 => (exakt, glsl),
+        DetailFilter::Hardware => (glsl, exakt),
+    }
 }
 
 fn mit_geometrie(p: &DevelopParams, g: &Geometry) -> DevelopParams {
@@ -188,7 +329,8 @@ fn cache_gleich_direkt_innen() {
     let gpu = gpu_fuer_test();
     let img = golden_bild();
     let src = hochladen(gpu, &img);
-    let [m0, m1, m2] = drei_modi(gpu);
+    let referenz = direkt(gpu, DIREKT_EIGEN);
+    let glsl = direkt(gpu, DIREKT_HW);
     let geometrien = [
         ("ohne", Geometry::default()),
         ("crop-rotate", set_params("crop-rotate").geometry),
@@ -197,22 +339,29 @@ fn cache_gleich_direkt_innen() {
             set_params("lens-distortion-vignette").geometry,
         ),
     ];
-    for set in ["sharpness-max", "local-contrast-max"] {
-        for (gname, g) in &geometrien {
-            let p = mit_geometrie(&set_params(set), g);
-            let a = m0.render_to_rgba8(gpu, &src, &p).expect("Modus 0");
-            let b = m1.render_to_rgba8(gpu, &src, &p).expect("Modus 1");
-            let c = m2.render_to_rgba8(gpu, &src, &p).expect("Modus 2");
-            let (d02, i02) = max_abweichung(&a, &c);
-            let (d01, _) = max_abweichung(&a, &b);
-            eprintln!(
-                "innen {set} {gname}: Modus 0/2 max {d02} (Pixel {i02}); Modus 0/1 max {d01} p99 {}",
-                p99(&a, &b)
-            );
-            assert!(
-                d02 <= 1,
-                "{set} {gname}: Cache gegen direkt {d02}/255 an Pixel {i02}"
-            );
+    for weg in lesewege(gpu) {
+        let dev = mit_weg(gpu, weg);
+        let (ref_dev, andere_dev) = referenzen(weg, &referenz, &glsl);
+        for set in ["sharpness-max", "local-contrast-max"] {
+            for (gname, g) in &geometrien {
+                let p = mit_geometrie(&set_params(set), g);
+                let a = dev.render_to_rgba8(gpu, &src, &p).expect("Cache");
+                let r = ref_dev.render_to_rgba8(gpu, &src, &p).expect("Referenz");
+                let h = andere_dev
+                    .render_to_rgba8(gpu, &src, &p)
+                    .expect("andere Interpolation");
+                let (d, i) = max_abweichung(&a, &r);
+                let (dh, _) = max_abweichung(&a, &h);
+                eprintln!(
+                    "innen {weg:?} {set} {gname}: gegen Referenz max {d} (Pixel {i}); \
+                     gegen die andere Interpolation max {dh} p99 {}",
+                    p99(&a, &h)
+                );
+                assert!(
+                    d <= 1,
+                    "{weg:?} {set} {gname}: Cache gegen Referenz {d}/255 an Pixel {i}"
+                );
+            }
         }
     }
 }
@@ -248,10 +397,9 @@ fn randbild(w: u32, h: u32) -> Rgb16Image {
     }
 }
 
-#[test]
-fn cache_gleich_direkt_rand() {
-    let gpu = gpu_fuer_test();
-    let [m0, m1, m2] = drei_modi(gpu);
+/// Geometrien der Randfaelle: Subtexel-Crop, Rotation 45 Grad (UV ausserhalb
+/// des Bildes), Verzeichnung, TCA.
+fn rand_geometrien() -> [(&'static str, Geometry); 5] {
     let crop = Geometry {
         crop: CropRect {
             x0: 0.0037,
@@ -280,48 +428,240 @@ fn cache_gleich_direkt_rand() {
         },
         ..Geometry::default()
     };
-    let geometrien = [
+    [
         ("ohne", Geometry::default()),
         ("crop-subtexel", crop),
         ("rotation-45", rotation),
         ("verzeichnung-0.7", verzeichnung),
         ("tca", tca),
-    ];
+    ]
+}
+
+#[test]
+fn cache_gleich_direkt_rand() {
+    let gpu = gpu_fuer_test();
+    let referenz = direkt(gpu, DIREKT_EIGEN);
+    let glsl = direkt(gpu, DIREKT_HW);
     let regler: [(f64, f64); 4] = [(1.0, 0.0), (0.0, 1.0), (0.0, -1.0), (1.0, 1.0)];
+    let wege = lesewege(gpu);
     let mut faelle = 0;
-    let mut gesamt_max = 0u8;
-    for (w, h) in [(64u32, 48u32), (1, 37), (37, 1)] {
-        let img = randbild(w, h);
-        let src = hochladen(gpu, &img);
-        for (gname, g) in &geometrien {
-            for (s, lc) in regler {
-                let mut a = lumen_core::adjustments::Adjustments::new_image();
-                a.sharpness = s;
-                a.local_contrast = lc;
-                let p = DevelopParams::from_adjustments(&a).with_geometry(g.clone());
-                let o0 = m0.render_to_rgba8(gpu, &src, &p).expect("Modus 0");
-                let o1 = m1.render_to_rgba8(gpu, &src, &p).expect("Modus 1");
-                let o2 = m2.render_to_rgba8(gpu, &src, &p).expect("Modus 2");
-                let (d02, i02) = max_abweichung(&o0, &o2);
-                let (d12, _) = max_abweichung(&o1, &o2);
-                if d02 > 1 {
-                    // Ruling 14: Ursache belegen (Modus 1 gegen 2 an denselben Pixeln).
-                    let px = |o: &[u8]| o[i02 * 4..i02 * 4 + 4].to_vec();
-                    panic!(
-                        "{w}x{h} {gname} s {s} lc {lc}: Modus 0/2 {d02}/255 an Pixel {i02} \
-                         (0 {:?}, 1 {:?}, 2 {:?}); Modus 1/2 max {d12}",
-                        px(&o0),
-                        px(&o1),
-                        px(&o2)
+    for &weg in &wege {
+        let dev = mit_weg(gpu, weg);
+        let (ref_dev, andere_dev) = referenzen(weg, &referenz, &glsl);
+        let mut gesamt_max = 0u8;
+        let mut glsl_max = 0u8;
+        for (w, h) in [(64u32, 48u32), (1, 37), (37, 1)] {
+            let img = randbild(w, h);
+            let src = hochladen(gpu, &img);
+            for (gname, g) in &rand_geometrien() {
+                for (s, lc) in regler {
+                    let mut a = lumen_core::adjustments::Adjustments::new_image();
+                    a.sharpness = s;
+                    a.local_contrast = lc;
+                    let p = DevelopParams::from_adjustments(&a).with_geometry(g.clone());
+                    let o = dev.render_to_rgba8(gpu, &src, &p).expect("Cache");
+                    let r = ref_dev.render_to_rgba8(gpu, &src, &p).expect("Referenz");
+                    let hw = andere_dev
+                        .render_to_rgba8(gpu, &src, &p)
+                        .expect("andere Interpolation");
+                    let (d, i) = max_abweichung(&o, &r);
+                    assert!(
+                        d <= 1,
+                        "{weg:?} {w}x{h} {gname} s {s} lc {lc}: Cache gegen Referenz {d}/255 \
+                         an Pixel {i} (Cache {:?}, Referenz {:?}, andere Interpolation {:?})",
+                        &o[i * 4..i * 4 + 4],
+                        &r[i * 4..i * 4 + 4],
+                        &hw[i * 4..i * 4 + 4]
                     );
+                    gesamt_max = gesamt_max.max(d);
+                    glsl_max = glsl_max.max(max_abweichung(&o, &hw).0);
+                    faelle += 1;
                 }
-                gesamt_max = gesamt_max.max(d02);
-                faelle += 1;
+            }
+        }
+        eprintln!(
+            "cache_gleich_direkt_rand {weg:?}: gegen Referenz max {gesamt_max}, \
+             gegen die andere Interpolation max {glsl_max}"
+        );
+    }
+    assert_eq!(faelle, wege.len() * 3 * 5 * 4);
+}
+
+/// Sonde: Develop gibt `detail_at(src_uv)` direkt aus (rgb = avg4, a =
+/// gauss5x5(Y)); `if` mit Laufzeit-Bedingung, damit der Rest gueltig bleibt.
+fn sonde(gpu: &Gpu, weg: DetailFilter) -> Developer {
+    let alt = "let det = detail_at(src_uv);";
+    let src = develop_wgsl_for(weg);
+    assert_eq!(src.matches(alt).count(), 1, "{alt} fehlt im Shader");
+    let neu = format!("{alt}\n    if (u.sharpness > -1.0) {{ return det; }}");
+    Developer::__from_wgsl_with_filter(gpu, &src.replacen(alt, &neu, 1), weg)
+}
+
+/// CPU-Referenz des direkten GLSL-Filters am Abfragepunkt `uv`: 25 Taps bei
+/// `x + off` (`x = uv * dims - 0.5`), jeder bilinear mit geklemmten Indizes.
+fn cpu_direkt(img: &Rgb16Image, uv: [f64; 2], wsum: f64) -> [f64; 4] {
+    let bilinear = |x: f64, y: f64| -> [f64; 3] {
+        let (x0, y0) = (x.floor(), y.floor());
+        let (fx, fy) = (x - x0, y - y0);
+        let (i, k) = (x0 as i64, y0 as i64);
+        let a = texel(img, i, k);
+        let b = texel(img, i + 1, k);
+        let c = texel(img, i, k + 1);
+        let d = texel(img, i + 1, k + 1);
+        std::array::from_fn(|n| {
+            let oben = a[n] + (b[n] - a[n]) * fx;
+            let unten = c[n] + (d[n] - c[n]) * fx;
+            oben + (unten - oben) * fy
+        })
+    };
+    let x = uv[0] * f64::from(img.width) - 0.5;
+    let y = uv[1] * f64::from(img.height) - 0.5;
+    let mut avg = [0.0; 3];
+    let mut g = 0.0;
+    for oy in -2i64..=2 {
+        for ox in -2i64..=2 {
+            let sn = bilinear(x + ox as f64, y + oy as f64);
+            g += luminanz(sn) * (-((ox * ox + oy * oy) as f64) / 4.5).exp();
+            if ox.abs() + oy.abs() == 1 {
+                for c in 0..3 {
+                    avg[c] += sn[c] * 0.25;
+                }
             }
         }
     }
-    eprintln!("cache_gleich_direkt_rand: {faelle} Faelle, Modus 0/2 max {gesamt_max}");
-    assert_eq!(faelle, 3 * 5 * 4);
+    [avg[0], avg[1], avg[2], g / wsum]
+}
+
+/// Quell-UV der Ausgabe-Pixelmitte `(px, py)` wie `vs_main` (UV-Matrix in
+/// f32, ohne Linse).
+fn quell_uv(p: &DevelopParams, img: &Rgb16Image, px: u32, py: u32, out: [u32; 2]) -> [f64; 2] {
+    let g = &p.geometry;
+    let m = uv_transform_matrix(
+        &g.crop,
+        g.straighten_angle,
+        f64::from(img.width) / f64::from(img.height),
+    )
+    .map(f64::from);
+    let u = (f64::from(px) + 0.5) / f64::from(out[0]);
+    let v = (f64::from(py) + 0.5) / f64::from(out[1]);
+    [m[0] * u + m[3] * v + m[6], m[1] * u + m[4] * v + m[7]]
+}
+
+#[test]
+fn lesewege_wie_cpu() {
+    let gpu = gpu_fuer_test();
+    let wsum = gauss_wsum();
+    let bilder = [
+        ("golden", golden_bild()),
+        ("64x48", randbild(64, 48)),
+        ("1x37", randbild(1, 37)),
+        ("37x1", randbild(37, 1)),
+    ];
+    let geometrien: Vec<(&str, Geometry)> = rand_geometrien()
+        .into_iter()
+        .filter(|(_, g)| g.lens == LensCorrection::default())
+        .collect();
+    assert_eq!(geometrien.len(), 3, "ohne, Subtexel-Crop, Rotation 45");
+    let mut a = lumen_core::adjustments::Adjustments::new_image();
+    a.sharpness = 0.5;
+    for weg in lesewege(gpu) {
+        let dev = sonde(gpu, weg);
+        let mut gesamt = 0u8;
+        let mut aussen = 0usize;
+        for (bname, img) in &bilder {
+            let src = hochladen(gpu, img);
+            for (gname, g) in &geometrien {
+                let p = DevelopParams::from_adjustments(&a).with_geometry(g.clone());
+                let out = output_size(img.width, img.height, &p);
+                let o = dev.render_to_rgba8(gpu, &src, &p).expect("Sonde");
+                for py in 0..out[1] {
+                    for px in 0..out[0] {
+                        let uv = quell_uv(&p, img, px, py, out);
+                        if uv.iter().any(|&t| !(0.0..=1.0).contains(&t)) {
+                            aussen += 1;
+                        }
+                        let cpu = cpu_direkt(img, uv, wsum);
+                        let i = ((py * out[0] + px) * 4) as usize;
+                        for k in 0..4 {
+                            let soll = (cpu[k].clamp(0.0, 1.0) * 255.0).round() as u8;
+                            let d = o[i + k].abs_diff(soll);
+                            assert!(
+                                d <= 1,
+                                "{weg:?} {bname} {gname} Pixel ({px}, {py}) uv {uv:?} Kanal {k}: \
+                                 GPU {} CPU {soll} ({})",
+                                o[i + k],
+                                cpu[k]
+                            );
+                            gesamt = gesamt.max(d);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(aussen > 0, "Rotation 45 fragt ausserhalb des Bildes ab");
+        eprintln!("lesewege_wie_cpu {weg:?}: max {gesamt}/255, {aussen} Abfragen ausserhalb");
+    }
+}
+
+#[test]
+fn rueckfall_erzwungen() {
+    assert_eq!(
+        DetailFilter::for_features(wgpu::Features::empty()),
+        DetailFilter::Load4,
+        "ohne FLOAT32_FILTERABLE der Rueckfall"
+    );
+    assert_eq!(
+        DetailFilter::for_features(wgpu::Features::FLOAT32_FILTERABLE),
+        DetailFilter::Hardware
+    );
+    let gpu = gpu_fuer_test();
+    let src = hochladen(gpu, &golden_bild());
+    let standard = entwickler(gpu);
+    assert_eq!(
+        standard.__detail_filter(),
+        DetailFilter::for_features(gpu.device.features()),
+        "Developer::new waehlt nach den Geraete-Features"
+    );
+    let rueckfall = mit_weg(gpu, DetailFilter::Load4);
+    assert_eq!(rueckfall.__detail_filter(), DetailFilter::Load4);
+    assert!(
+        !rueckfall.__detail_cache_filterable(),
+        "Rueckfall: Bindung 9 nicht filterbar"
+    );
+    let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let p = set_params("sharpness-max");
+    let r = rueckfall.render_to_rgba8(gpu, &src, &p).expect("Rueckfall");
+    let s = standard.render_to_rgba8(gpu, &src, &p).expect("Standard");
+    let fehler = pollster::block_on(scope.pop());
+    assert!(fehler.is_none(), "wgpu-Validierungsfehler: {fehler:?}");
+    let (d, i) = max_abweichung(&r, &s);
+    eprintln!(
+        "rueckfall_erzwungen: Standard {:?}, Rueckfall gegen Standard max {d} (Pixel {i})",
+        standard.__detail_filter()
+    );
+    assert!(d <= 1, "Rueckfall gegen Standard {d}/255 an Pixel {i}");
+    if standard.__detail_filter() == DetailFilter::Hardware {
+        assert!(standard.__detail_cache_filterable());
+    }
+}
+
+#[test]
+fn geraet_fordert_float32_filterable() {
+    let gpu = gpu_fuer_test();
+    let f = wgpu::Features::FLOAT32_FILTERABLE;
+    assert!(lumen_gpu::OPTIONAL_FEATURES.contains(f));
+    assert!(lumen_gpu::OPTIONAL_FEATURES.contains(lumen_gpu::TIMER_FEATURES));
+    assert_eq!(
+        gpu.device.features().contains(f),
+        gpu.adapter_features.contains(f),
+        "angefordert, sobald der Adapter es hat"
+    );
+    eprintln!(
+        "{} ({:?}): FLOAT32_FILTERABLE {}",
+        gpu.adapter_info.name,
+        gpu.adapter_info.backend,
+        gpu.device.features().contains(f)
+    );
 }
 
 #[test]

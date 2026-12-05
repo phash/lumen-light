@@ -326,8 +326,9 @@ fn pass(
 }
 
 /// Zeichnet die elf Paesse von `src` (Quelle, sRGB) nach `ziel` (`denoised`)
-/// auf. `timestamp_writes` bekommt der erste Pass. Rueckgabe: Labels in
-/// Reihenfolge.
+/// auf. Der Anfangs-Zeitstempel aus `timestamp_writes` geht an den ersten
+/// Pass, der End-Zeitstempel (falls gesetzt, `__time_denoise_only`) an
+/// `denoise-compose`. Rueckgabe: Labels in Reihenfolge.
 pub(crate) fn encode(
     gpu: &Gpu,
     encoder: &mut wgpu::CommandEncoder,
@@ -335,8 +336,24 @@ pub(crate) fn encode(
     src: &wgpu::TextureView,
     sc: &Scratch,
     ziel: &wgpu::TextureView,
-    mut timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
 ) -> Vec<&'static str> {
+    let (mut timestamp_writes, mut ts_ende) = match timestamp_writes {
+        Some(w) => (
+            Some(wgpu::RenderPassTimestampWrites {
+                query_set: w.query_set,
+                beginning_of_pass_write_index: w.beginning_of_pass_write_index,
+                end_of_pass_write_index: None,
+            }),
+            w.end_of_pass_write_index
+                .map(|i| wgpu::RenderPassTimestampWrites {
+                    query_set: w.query_set,
+                    beginning_of_pass_write_index: None,
+                    end_of_pass_write_index: Some(i),
+                }),
+        ),
+        None => (None, None),
+    };
     let leer = res.platzhalter;
     let pl = res.pipelines;
     let mut labels = Vec::with_capacity(2 * DENOISE_LEVELS + 1);
@@ -401,7 +418,7 @@ pub(crate) fn encode(
         0,
         [&sc.a.1, &sc.acc.1, src],
         &[anhang(ziel, false)],
-        None,
+        ts_ende.take(),
     );
     labels.push(LABEL_COMPOSE);
     labels

@@ -24,6 +24,16 @@
 //! `heavy_maskpass` (Maskenzug auf dem vollen Proxy = erster voller Frame
 //! nach einem Zug). Jede N4-Serie nennt `mask_passes` (Masken-Paesse in den
 //! gemessenen Frames).
+//!
+//! N5 (Plan Task 8): Frame-Set `frame_sets::detail` mit dem Rauschmodell
+//! `estimate_noise(proxy, 2)`: `detail` (voller Proxy, Reglerzug, Caches
+//! warm, Gate `detail_p95`), `denoise_drag` (Entrauschen-Ziehbild
+//! `min(960, drag_proxy_long_edge)`, Zug am Luminanz-Regler, Gate
+//! `denoise_drag_ms`), `denoise_proxy` (voller Proxy, Zug am Luminanz-Regler,
+//! Gate `denoise_proxy_ms`); Diagnose `denoise_pass_proxy`/`denoise_pass_drag`
+//! = p50 nur des Vorpasses. Jede Serie nennt `denoise_passes` und
+//! `detail_passes`. `editable_ms` enthaelt seit N5 die Proxy-Schaetzung
+//! (Ruling 3: die App schaetzt im selben `PrepareJob::Proxy` vor dem Upload).
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -33,8 +43,8 @@ use std::time::{Duration, Instant};
 use lumen_core::adjustments::Adjustments;
 use lumen_core::mask::MaskShape;
 use lumen_gpu::{
-    DevelopParams, Developer, Gpu, GpuTimer, SourceTexture, Variant, frame_sets, output_size,
-    pending_stages,
+    DevelopParams, Developer, Gpu, GpuTimer, SourceTexture, Variant, estimate_noise, frame_sets,
+    output_size, pending_stages,
 };
 use lumen_raw::{
     DecoderRegistry, EmbeddedPreview, OpenOptions, RawSource, Rgb16Image, StageEvent,
@@ -62,6 +72,14 @@ pub const FRAME_EDIT_DESC: &str = "Basis + Linse nikon-d7100-dx-wide + 1 Verlauf
 /// Beschreibung von `heavy` fuer das JSON.
 pub const HEAVY_DESC: &str =
     "Basis + Linse nikon-d7100-dx-wide + TCA 0.6/-0.6 + 4 Verlaeufe + 4 Radial";
+/// Beschreibung von `frame_sets::detail` fuer das JSON (N5).
+pub const DETAIL_DESC: &str = "Basis + highlightRecovery 0.5 + sharpness 0.5 + localContrast 0.4 + noiseReduction 0.4 + noiseReductionColor 0.5 + noiseReductionDetail 0.5, Rauschmodell estimate_noise(proxy, 2)";
+/// Lange Kante des Entrauschen-Ziehbilds hoechstens (Ruling 15).
+const DENOISE_DRAG_MAX_EDGE: u32 = 960;
+/// Schrittweite der Rauschschaetzung im Bench wie in der App (Ruling 3).
+const NOISE_STRIDE: u32 = 2;
+/// `method`-Text der Datei-Messung.
+pub const FILE_METHOD: &str = "open_staged, elapsed_ms ab vor dem Oeffnen; editable = Editable + Rauschschaetzung estimate_noise(proxy, 2) + Upload des Proxys (wie die App im PrepareJob::Proxy); noise_estimate_proxy_ms = Schaetzung allein; Median";
 
 /// Median (bei gerader Anzahl Mittel der beiden mittleren Werte).
 pub fn median(v: &[f64]) -> f64 {
@@ -106,18 +124,23 @@ pub fn guarded<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunTimes {
     pub preview_ms: Option<f64>,
+    /// `Editable`-Ereignis + Rauschschaetzung + Upload.
     pub editable_ms: f64,
     pub full_ms: f64,
+    /// Rauschschaetzung auf dem Proxy allein (in `editable_ms` enthalten).
+    pub noise_estimate_ms: f64,
 }
 
 /// Zeiten, Proxy und Masse des vollen Bildes eines Laufs.
 pub type RunOutcome = (RunTimes, Option<Rgb16Image>, Option<(u32, u32)>);
 
-/// Wertet die Stufen eines `open_staged`-Laufs aus. `upload` laedt den
-/// Proxy hoch und liefert die Dauer in ms; sie zaehlt zu `editable_ms`.
-/// Rueckgabe: Zeiten, der Proxy und die Masse des vollen Bildes.
+/// Wertet die Stufen eines `open_staged`-Laufs aus. `estimate` schaetzt das
+/// Rauschmodell des Proxys, `upload` laedt ihn danach hoch; beide liefern
+/// ihre Dauer in ms, beide zaehlen zu `editable_ms` (Reihenfolge wie in der
+/// App). Rueckgabe: Zeiten, der Proxy und die Masse des vollen Bildes.
 pub fn run_times(
     events: impl IntoIterator<Item = StageEvent>,
+    mut estimate: impl FnMut(&Rgb16Image) -> f64,
     mut upload: impl FnMut(&Rgb16Image) -> Result<f64, String>,
 ) -> Result<RunOutcome, String> {
     let mut preview_ms = None;
@@ -129,8 +152,9 @@ pub fn run_times(
             StageEvent::Editable {
                 proxy, elapsed_ms, ..
             } => {
+                let est = estimate(&proxy);
                 let up = upload(&proxy).map_err(|e| format!("Upload des Proxys: {e}"))?;
-                editable = Some((elapsed_ms + up, proxy));
+                editable = Some((elapsed_ms + est + up, est, proxy));
             }
             StageEvent::Full {
                 image, elapsed_ms, ..
@@ -140,13 +164,14 @@ pub fn run_times(
             StageEvent::FileSize(_) | StageEvent::Fingerprint(_) => {}
         }
     }
-    let (editable_ms, proxy) = editable.ok_or("Stufe bearbeitbar fehlt")?;
+    let (editable_ms, noise_estimate_ms, proxy) = editable.ok_or("Stufe bearbeitbar fehlt")?;
     let (full_ms, dims) = full.ok_or("Stufe voll fehlt")?;
     Ok((
         RunTimes {
             preview_ms,
             editable_ms,
             full_ms,
+            noise_estimate_ms,
         },
         Some(proxy),
         Some(dims),
@@ -175,6 +200,13 @@ fn upload_ms(gpu: Option<&Gpu>, proxy: &Rgb16Image) -> Result<f64, String> {
     Ok(ms(t))
 }
 
+/// Rauschschaetzung auf dem Proxy wie in der App; Dauer in ms.
+fn estimate_ms(proxy: &Rgb16Image) -> f64 {
+    let t = Instant::now();
+    std::hint::black_box(estimate_noise(proxy, NOISE_STRIDE));
+    ms(t)
+}
+
 /// Ein Lauf: `open_staged` wie in der App (Proxy 2560, Full an).
 fn staged_run(
     path: &str,
@@ -188,7 +220,7 @@ fn staged_run(
         ..OpenOptions::default()
     };
     let open = open_staged(PathBuf::from(path), opts, Arc::clone(registry));
-    run_times(Stufen(open), |p| upload_ms(gpu, p))
+    run_times(Stufen(open), estimate_ms, |p| upload_ms(gpu, p))
 }
 
 /// Mediane einer Datei ueber `runs` Laeufe nach einem Aufwaermlauf.
@@ -244,16 +276,38 @@ pub fn measure_file(
             Err(e) => return fehler(bytes, e),
         }
     }
+    let pdims = proxy.as_ref().map_or((0, 0), |p| (p.width, p.height));
+    let mut m = file_json(
+        &name,
+        bytes,
+        &laeufe,
+        pdims,
+        dims.unwrap_or((0, 0)),
+        gpu.is_some(),
+    );
+    m.proxy = proxy;
+    m
+}
+
+/// Mediane und JSON einer Datei aus ihren Laeufen (ohne Proxy).
+fn file_json(
+    name: &str,
+    bytes: u64,
+    laeufe: &[RunTimes],
+    (pw, ph): (u32, u32),
+    (fw, fh): (u32, u32),
+    proxy_upload: bool,
+) -> FileMeasure {
     let previews: Vec<f64> = laeufe.iter().filter_map(|t| t.preview_ms).collect();
     // Vorschau nur, wenn jeder Lauf eine hatte.
     let preview_ms =
         (previews.len() == laeufe.len() && !previews.is_empty()).then(|| median(&previews));
     let editable: Vec<f64> = laeufe.iter().map(|t| t.editable_ms).collect();
     let full: Vec<f64> = laeufe.iter().map(|t| t.full_ms).collect();
+    let schaetzung: Vec<f64> = laeufe.iter().map(|t| t.noise_estimate_ms).collect();
     let editable_ms = (!editable.is_empty()).then(|| median(&editable));
     let full_ms = (!full.is_empty()).then(|| median(&full));
-    let (pw, ph) = proxy.as_ref().map_or((0, 0), |p| (p.width, p.height));
-    let (fw, fh) = dims.unwrap_or((0, 0));
+    let noise_ms = (!schaetzung.is_empty()).then(|| median(&schaetzung));
     FileMeasure {
         json: json!({
             "name": name,
@@ -266,13 +320,14 @@ pub fn measure_file(
             "preview_ms": preview_ms.map(round2),
             "editable_ms": editable_ms.map(round2),
             "full_ms": full_ms.map(round2),
-            "proxy_upload": gpu.is_some(),
-            "method": "open_staged, elapsed_ms ab vor dem Oeffnen; editable = Editable + Upload des Proxys; Median",
+            "noise_estimate_proxy_ms": noise_ms.map(round2),
+            "proxy_upload": proxy_upload,
+            "method": FILE_METHOD,
         }),
         preview_ms,
         editable_ms,
         full_ms,
-        proxy,
+        proxy: None,
     }
 }
 
@@ -313,6 +368,16 @@ pub struct FrameMeasure {
     pub edit_maskpass_p95_ms: Option<f64>,
     /// p95 von `heavy` mit Maskenzug auf dem Proxy (nur Diagnose).
     pub heavy_maskpass_p95_ms: Option<f64>,
+    /// p95 von `detail` auf dem Proxy, Reglerzug (Gate `detail_p95`).
+    pub detail_p95_ms: Option<f64>,
+    /// p95 von `detail` auf dem Entrauschen-Ziehbild, Luminanz-Zug (Gate).
+    pub denoise_drag_ms: Option<f64>,
+    /// p95 von `detail` auf dem Proxy, Luminanz-Zug (Gate).
+    pub denoise_proxy_ms: Option<f64>,
+    /// p50 nur des Vorpasses auf dem Proxy (nur Diagnose).
+    pub denoise_pass_proxy_ms: Option<f64>,
+    /// p50 nur des Vorpasses auf dem Entrauschen-Ziehbild (nur Diagnose).
+    pub denoise_pass_drag_ms: Option<f64>,
 }
 
 /// Was sich je Frame einer Serie aendert.
@@ -323,6 +388,9 @@ pub enum Jitter {
     /// Maskenzug: Mitte der ersten Radialmaske um `((i % 21) - 10) * 1e-5`
     /// (Masken-Pass in jedem Frame).
     MaskCentre,
+    /// Zug am Luminanz-Regler: `noise_reduction` um `((i % 21) - 10) * 1e-4`
+    /// (Entrauschen-Vorpass und Detail-Cache in jedem Frame).
+    NoiseReduction,
 }
 
 /// Parameter des Frames `i` einer Serie mit `jitter`.
@@ -339,6 +407,9 @@ fn frame_params(base: &DevelopParams, i: usize, jitter: Jitter) -> DevelopParams
                 r.center.u += d * 1e-5;
             }
         }
+        Jitter::NoiseReduction => {
+            p.adjustments.noise_reduction = base.adjustments.noise_reduction + d * 1e-4;
+        }
     }
     p
 }
@@ -353,11 +424,16 @@ struct FrameTimes {
     variant: Variant,
     /// Masken-Paesse in den gemessenen Frames (ohne Aufwaermen).
     mask_passes: u64,
+    /// Entrauschen-Vorpaesse in den gemessenen Frames (ohne Aufwaermen).
+    denoise_passes: u64,
+    /// Detail-Cache-Paesse in den gemessenen Frames (ohne Aufwaermen).
+    detail_passes: u64,
 }
 
-/// JSON-Block einer gemessenen N4-Serie (`edit`, `heavy`, `heavy_drag`):
-/// `p95_ms`, `wall_ms_p50`, `timed_frames`, `variant` (`Variant::label`),
-/// `mask_passes`, `error` = null.
+/// JSON-Block einer gemessenen Serie (N4 `edit`, `heavy`, `heavy_drag`, N5
+/// `detail`, `denoise_drag`, `denoise_proxy`): `p95_ms`, `wall_ms_p50`,
+/// `timed_frames`, `variant` (`Variant::label`), `mask_passes`,
+/// `denoise_passes`, `detail_passes`, `error` = null.
 fn series_json(t: &FrameTimes) -> Value {
     json!({
         "p95_ms": t.p95_ms.map(round2),
@@ -365,6 +441,8 @@ fn series_json(t: &FrameTimes) -> Value {
         "timed_frames": t.timed,
         "variant": t.variant.label(),
         "mask_passes": t.mask_passes,
+        "denoise_passes": t.denoise_passes,
+        "detail_passes": t.detail_passes,
         "error": null,
     })
 }
@@ -400,10 +478,17 @@ fn time_frames(
     let mut timer = GpuTimer::new(gpu);
     let mut wall = Vec::with_capacity(FRAME_RENDERS);
     let mut timed = 0;
-    let mut paesse_start = dev.__mask_passes();
+    let zaehler = || {
+        (
+            dev.__mask_passes(),
+            dev.__denoise_passes(),
+            dev.__detail_passes(),
+        )
+    };
+    let mut paesse_start = zaehler();
     for i in 0..FRAME_WARMUP + FRAME_RENDERS {
         if i == FRAME_WARMUP {
-            paesse_start = dev.__mask_passes();
+            paesse_start = zaehler();
             if let Some(t) = timer.as_mut() {
                 t.invalidate();
             }
@@ -430,8 +515,38 @@ fn time_frames(
         timed,
         timestamps: timer.is_some(),
         variant: dev.__last_variant(),
-        mask_passes: dev.__mask_passes() - paesse_start,
+        mask_passes: dev.__mask_passes() - paesse_start.0,
+        denoise_passes: dev.__denoise_passes() - paesse_start.1,
+        detail_passes: dev.__detail_passes() - paesse_start.2,
     })
+}
+
+/// Diagnose: nur der Entrauschen-Vorpass von `img` (`__time_denoise_only`,
+/// rechnet immer), `FRAME_WARMUP + FRAME_RENDERS` Frames mit eigenem
+/// `GpuTimer`, Luminanz-Zug. Rueckgabe: p50 der letzten 30 Frames.
+fn time_denoise_only(
+    gpu: &Gpu,
+    dev: &Developer,
+    img: &Rgb16Image,
+    base: &DevelopParams,
+) -> Result<Option<f64>, String> {
+    let src = SourceTexture::upload(gpu, img).map_err(|e| e.to_string())?;
+    let Some(mut timer) = GpuTimer::new(gpu) else {
+        return Ok(None);
+    };
+    for i in 0..FRAME_WARMUP + FRAME_RENDERS {
+        if i == FRAME_WARMUP {
+            timer.invalidate();
+        }
+        let p = frame_params(base, i, Jitter::NoiseReduction);
+        dev.__time_denoise_only(gpu, &src, &p, &mut timer)
+            .map_err(|e| e.to_string())?;
+        gpu.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| e.to_string())?;
+        timer.poll_results();
+    }
+    Ok(timer.p50())
 }
 
 /// Ausgabeformat des Entwicklers wie in der App (`Rgba8Unorm`).
@@ -444,8 +559,11 @@ const FRAME_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// Dann die N4-Serien, je mit eigenem Timer: `FRAME_EDIT` auf dem Proxy
 /// (`edit_p95`), `heavy` auf dem Proxy (`heavy_p95`) und auf dem Drag-Proxy
 /// (`heavy_drag_p95`, Maskenzug). Alle mit der spezifischen Variante.
-/// Zuletzt die Diagnose-Serien `edit_maskpass`/`heavy_maskpass`
-/// (Maskenzug auf dem Proxy, nicht im Gate).
+/// Dann die Diagnose-Serien `edit_maskpass`/`heavy_maskpass`
+/// (Maskenzug auf dem Proxy, nicht im Gate). Zuletzt N5: `detail` auf dem
+/// Proxy (Reglerzug, `detail_p95`), `denoise_proxy` (Proxy) und
+/// `denoise_drag` (Entrauschen-Ziehbild) mit Luminanz-Zug, dann die
+/// Vorpass-Diagnose auf beiden Groessen. Rauschmodell aus dem Proxy.
 pub fn bench_frame(gpu: &Gpu, proxy: &Rgb16Image) -> Result<FrameMeasure, String> {
     let a = frame_adjustments()?;
     let pending = pending_stages(&a);
@@ -462,11 +580,28 @@ pub fn bench_frame(gpu: &Gpu, proxy: &Rgb16Image) -> Result<FrameMeasure, String
     let drag = time_frames(gpu, &dev, &drag_img, &base, Jitter::Exposure)?;
     let edit_params = frame_sets::frame_edit(base.clone());
     let edit = time_frames(gpu, &dev, proxy, &edit_params, Jitter::Exposure)?;
-    let heavy_params = frame_sets::heavy(base);
+    let heavy_params = frame_sets::heavy(base.clone());
     let heavy = time_frames(gpu, &dev, proxy, &heavy_params, Jitter::Exposure)?;
     let heavy_drag = time_frames(gpu, &dev, &drag_img, &heavy_params, Jitter::MaskCentre)?;
     let edit_maskpass = time_frames(gpu, &dev, proxy, &edit_params, Jitter::MaskCentre)?;
     let heavy_maskpass = time_frames(gpu, &dev, proxy, &heavy_params, Jitter::MaskCentre)?;
+    // N5: Modell wie die App vor `Editable` (Ruling 3).
+    let detail_params = frame_sets::detail(base, estimate_noise(proxy, NOISE_STRIDE));
+    let detail = time_frames(gpu, &dev, proxy, &detail_params, Jitter::Exposure)?;
+    let denoise_proxy = time_frames(gpu, &dev, proxy, &detail_params, Jitter::NoiseReduction)?;
+    // Entrauschen-Ziehbild (Ruling 15): ist es nicht kleiner als das
+    // Ziehbild, rendert die App auf dem Ziehbild.
+    let denoise_edge = DENOISE_DRAG_MAX_EDGE.min(drag_edge);
+    let denoise_img = box_downscale(proxy, denoise_edge);
+    let denoise_drag = time_frames(
+        gpu,
+        &dev,
+        &denoise_img,
+        &detail_params,
+        Jitter::NoiseReduction,
+    )?;
+    let pass_proxy = time_denoise_only(gpu, &dev, proxy, &detail_params)?;
+    let pass_drag = time_denoise_only(gpu, &dev, &denoise_img, &detail_params)?;
     let json = json!({
             "proxy": [proxy.width, proxy.height],
             "renders": FRAME_RENDERS,
@@ -490,7 +625,15 @@ pub fn bench_frame(gpu: &Gpu, proxy: &Rgb16Image) -> Result<FrameMeasure, String
             "heavy_set": HEAVY_DESC,
             "edit_maskpass": series_json(&edit_maskpass),
             "heavy_maskpass": series_json(&heavy_maskpass),
-            "method": "core_p95: GpuTimer (TIMESTAMP_QUERY um den Develop-Pass), p95 der letzten 30 Frames; gpu_wall: render + submit + device.poll(Wait); drag_*: gleiche Serie auf dem Drag-Proxy mit eigenem GpuTimer, nur Diagnose; edit/heavy/heavy_drag: N4-Frame-Sets mit eigenem GpuTimer (heavy_drag auf dem Drag-Proxy); variant = Pipeline-Variante der Serie; core/drag/edit/heavy: Reglerzug (Belichtung, Masken-Wirkung aus dem Cache), heavy_drag/edit_maskpass/heavy_maskpass: Maskenzug (Mitte der ersten Radialmaske, Masken-Pass je Frame, im Zeitbereich); *_maskpass nur Diagnose; mask_passes = Masken-Paesse in den gemessenen Frames",
+            "detail": series_json(&detail),
+            "denoise_proxy": series_json(&denoise_proxy),
+            "denoise_drag": series_json(&denoise_drag),
+            "detail_set": DETAIL_DESC,
+            "denoise_drag_edge": denoise_edge,
+            "denoise_drag_proxy": [denoise_img.width, denoise_img.height],
+            "denoise_pass_proxy_ms_p50": pass_proxy.map(round2),
+            "denoise_pass_drag_ms_p50": pass_drag.map(round2),
+            "method": "core_p95: GpuTimer (TIMESTAMP_QUERY um den Develop-Pass), p95 der letzten 30 Frames; gpu_wall: render + submit + device.poll(Wait); drag_*: gleiche Serie auf dem Drag-Proxy mit eigenem GpuTimer, nur Diagnose; edit/heavy/heavy_drag: N4-Frame-Sets mit eigenem GpuTimer (heavy_drag auf dem Drag-Proxy); variant = Pipeline-Variante der Serie; core/drag/edit/heavy: Reglerzug (Belichtung, Masken-Wirkung aus dem Cache), heavy_drag/edit_maskpass/heavy_maskpass: Maskenzug (Mitte der ersten Radialmaske, Masken-Pass je Frame, im Zeitbereich); *_maskpass nur Diagnose; mask_passes = Masken-Paesse in den gemessenen Frames; N5: detail = Frame-Set detail auf dem Proxy, Reglerzug (Belichtung, Entrauschen und Detail-Cache aus dem Cache, Gate detail_p95); denoise_proxy/denoise_drag = detail mit Zug am Luminanz-Regler (noiseReduction um 1e-4, Vorpass + Detail-Cache + Develop je Frame im Zeitbereich) auf dem Proxy bzw. dem Entrauschen-Ziehbild min(960, drag_edge) (Gates denoise_proxy_ms, denoise_drag_ms); denoise_pass_*_ms_p50 = p50 nur des Vorpasses (immer gerechnet, nur Diagnose); denoise_passes/detail_passes = Paesse in den gemessenen Frames; Rauschmodell estimate_noise(proxy, 2)",
             "adapter": adapter_json(gpu),
     });
     Ok(FrameMeasure {
@@ -502,6 +645,11 @@ pub fn bench_frame(gpu: &Gpu, proxy: &Rgb16Image) -> Result<FrameMeasure, String
         heavy_drag_p95_ms: heavy_drag.p95_ms,
         edit_maskpass_p95_ms: edit_maskpass.p95_ms,
         heavy_maskpass_p95_ms: heavy_maskpass.p95_ms,
+        detail_p95_ms: detail.p95_ms,
+        denoise_drag_ms: denoise_drag.p95_ms,
+        denoise_proxy_ms: denoise_proxy.p95_ms,
+        denoise_pass_proxy_ms: pass_proxy,
+        denoise_pass_drag_ms: pass_drag,
     })
 }
 
@@ -577,6 +725,7 @@ pub fn bench_preview(path: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lumen_gpu::estimate_noise;
     use lumen_raw::{RawError, RawMeta};
 
     fn bild(w: u32, h: u32) -> Rgb16Image {
@@ -609,21 +758,32 @@ mod tests {
             },
         ];
         let mut hochgeladen = Vec::new();
-        let (t, proxy, voll) = run_times(events, |p| {
-            hochgeladen.push((p.width, p.height));
-            Ok(5.0)
-        })
+        let mut geschaetzt = Vec::new();
+        let (t, proxy, voll) = run_times(
+            events,
+            |p| {
+                geschaetzt.push((p.width, p.height));
+                3.0
+            },
+            |p| {
+                hochgeladen.push((p.width, p.height));
+                Ok(5.0)
+            },
+        )
         .unwrap();
-        // editable = Editable-Ereignis + Upload des Proxys, nie aus `half_ms`.
+        // editable = Editable-Ereignis + Schaetzung + Upload des Proxys (N5
+        // Ruling 3), nie aus `half_ms`.
         assert_eq!(
             t,
             RunTimes {
                 preview_ms: Some(90.0),
-                editable_ms: 1005.0,
+                editable_ms: 1008.0,
                 full_ms: 1001.0,
+                noise_estimate_ms: 3.0,
             }
         );
         assert_eq!(hochgeladen, vec![(4, 2)]);
+        assert_eq!(geschaetzt, vec![(4, 2)]);
         assert_eq!(proxy.map(|p| (p.width, p.height)), Some((4, 2)));
         assert_eq!(voll, Some((8, 4)));
     }
@@ -634,6 +794,7 @@ mod tests {
             vec![StageEvent::Failed(RawError::Unsupported {
                 detail: "x".to_string(),
             })],
+            |_| 0.0,
             |_| Ok(1.0),
         );
         assert!(fehler.unwrap_err().starts_with("Decode: "));
@@ -645,6 +806,7 @@ mod tests {
                 format: None,
                 elapsed_ms: 10.0,
             }],
+            |_| 0.0,
             |_| Ok(1.0),
         );
         assert!(ohne_full.unwrap_err().contains("voll"));
@@ -655,6 +817,7 @@ mod tests {
                 format: None,
                 elapsed_ms: 10.0,
             }],
+            |_| 0.0,
             |_| Err("kaputt".to_string()),
         );
         assert!(upload.unwrap_err().contains("kaputt"));
@@ -713,6 +876,11 @@ mod tests {
             heavy_drag_p95_ms: Some(4.0),
             edit_maskpass_p95_ms: None,
             heavy_maskpass_p95_ms: None,
+            detail_p95_ms: Some(8.0),
+            denoise_drag_ms: Some(13.0),
+            denoise_proxy_ms: Some(90.0),
+            denoise_pass_proxy_ms: None,
+            denoise_pass_drag_ms: None,
             adapter: lumen_gpu::AdapterSummary {
                 name: "Intel(R) UHD Graphics 630 (CFL GT2)".to_string(),
                 device_type: wgpu::DeviceType::IntegratedGpu,
@@ -754,6 +922,8 @@ mod tests {
             timestamps: true,
             variant: Variant::UBER,
             mask_passes: 3,
+            denoise_passes: 4,
+            detail_passes: 5,
         };
         let b = series_json(&t);
         assert_eq!(b["variant"], "develop-m1-t1-l1-d1");
@@ -761,6 +931,8 @@ mod tests {
         assert_eq!(b["wall_ms_p50"], 9.0);
         assert_eq!(b["timed_frames"], 30);
         assert_eq!(b["mask_passes"], 3);
+        assert_eq!(b["denoise_passes"], 4);
+        assert_eq!(b["detail_passes"], 5);
         assert!(b["error"].is_null(), "{b}");
         let ohne = series_json(&FrameTimes {
             p95_ms: None,
@@ -835,6 +1007,90 @@ mod tests {
         r.heavy_maskpass_p95_ms = Some(50.0);
         let rep = check_gate(&r, &GateProfile::Testbox.limits());
         assert!(rep.failures.is_empty(), "{:?}", rep.failures);
+    }
+
+    fn detail_basis() -> DevelopParams {
+        let img = verlauf(160, 106);
+        frame_sets::detail(basis(), estimate_noise(&img, 2))
+    }
+
+    #[test]
+    fn detail_trifft_caches() {
+        // Reglerzug (Belichtung): Entrauschen und Detail-Cache aus dem Cache.
+        let b = serie(&detail_basis(), Jitter::Exposure);
+        let d = b["denoise_passes"].as_u64().expect("denoise_passes");
+        let c = b["detail_passes"].as_u64().expect("detail_passes");
+        assert!(d <= 1, "{d} Entrauschen-Vorpaesse: {b}");
+        assert!(c <= 1, "{c} Detail-Paesse: {b}");
+    }
+
+    #[test]
+    fn denoise_serien_rechnen_je_frame() {
+        // Zug am Luminanz-Regler: in jedem gemessenen Frame ein Vorpass.
+        let b = serie(&detail_basis(), Jitter::NoiseReduction);
+        assert_eq!(b["denoise_passes"], FRAME_RENDERS as u64, "{b}");
+        assert_eq!(b["detail_passes"], FRAME_RENDERS as u64, "{b}");
+        let p = detail_basis();
+        let werte: Vec<f64> = (0..42)
+            .map(|i| {
+                frame_params(&p, i, Jitter::NoiseReduction)
+                    .adjustments
+                    .noise_reduction
+            })
+            .collect();
+        assert!((werte[10] - 0.4).abs() < 1e-12, "{}", werte[10]);
+        assert!(
+            (werte[0] - (0.4 - 10.0 * 1e-4)).abs() < 1e-12,
+            "{}",
+            werte[0]
+        );
+        assert!(
+            (werte[20] - (0.4 + 10.0 * 1e-4)).abs() < 1e-12,
+            "{}",
+            werte[20]
+        );
+        assert!(werte.windows(2).all(|w| w[0] != w[1]), "{werte:?}");
+    }
+
+    #[test]
+    fn pass_diagnose_nicht_im_gate() {
+        use crate::gate::{GateProfile, check_gate};
+        let mut r = uhd630_ergebnis();
+        r.denoise_pass_proxy_ms = Some(500.0);
+        r.denoise_pass_drag_ms = Some(500.0);
+        let rep = check_gate(&r, &GateProfile::Testbox.limits());
+        assert!(rep.failures.is_empty(), "{:?}", rep.failures);
+        assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+    }
+
+    #[test]
+    fn editable_enthaelt_schaetzung() {
+        let laeufe = [
+            RunTimes {
+                preview_ms: Some(100.0),
+                editable_ms: 1620.0,
+                full_ms: 1700.0,
+                noise_estimate_ms: 17.0,
+            },
+            RunTimes {
+                preview_ms: Some(110.0),
+                editable_ms: 1640.0,
+                full_ms: 1710.0,
+                noise_estimate_ms: 15.0,
+            },
+            RunTimes {
+                preview_ms: Some(105.0),
+                editable_ms: 1630.0,
+                full_ms: 1705.0,
+                noise_estimate_ms: 16.0,
+            },
+        ];
+        let m = file_json("x.NEF", 10, &laeufe, (2560, 1706), (6048, 4032), true);
+        let method = m.json["method"].as_str().expect("method");
+        assert!(method.contains("estimate_noise(proxy, 2)"), "{method}");
+        assert_eq!(m.json["noise_estimate_proxy_ms"], 16.0);
+        assert_eq!(m.editable_ms, Some(1630.0));
+        assert_eq!(m.json["editable_ms"], 1630.0);
     }
 
     #[test]

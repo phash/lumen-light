@@ -30,10 +30,18 @@ pub struct GateLimits {
     pub heavy_p95_ms: f64,
     /// `heavy` auf dem Drag-Proxy (Manuel 2b): hart 8 ms.
     pub heavy_drag_p95_ms: f64,
+    /// Frame-Set `detail` auf dem vollen Proxy, Caches warm (N5 Manuel 2):
+    /// hart 9,6 ms.
+    pub detail_p95_ms: f64,
+    /// `detail` auf dem Entrauschen-Ziehbild, Zug am Luminanz-Regler
+    /// (Vorpass + Detail-Cache + Develop je Frame; Spike Task 1d × 1,25).
+    pub denoise_drag_ms: f64,
+    /// Dasselbe auf dem vollen Proxy (einmal beim Loslassen).
+    pub denoise_proxy_ms: f64,
     /// `--allow-software`: Software-Adapter oder Geraet ohne Zeitstempel
     /// ueberspringt `core_p95` (nur WARP in der Windows-VM). Ohne Freigabe
     /// ist ein fehlendes `core_p95` ein Fehler (Final-Review N2). Gilt fuer
-    /// alle vier Frame-Gates gleich.
+    /// alle sieben Frame-Gates gleich.
     pub allow_software: bool,
 }
 
@@ -42,7 +50,9 @@ impl GateProfile {
     /// `core_p95` ist auf jeder unterstuetzten GPU hart 8 ms. F8 (N3):
     /// Reference „bearbeitbar“ 1250 ms mit Warnziel 500 ms, testbox 2000/1000.
     /// N4 (Manuel 1b/2b, E2 = A): `edit_p95` 8,8, `heavy_p95` 9,6,
-    /// `heavy_drag_p95` 8 auf beiden Profilen.
+    /// `heavy_drag_p95` 8 auf beiden Profilen. N5 (Manuel 2, Spike Task 1d):
+    /// `detail_p95` 9,6, `denoise_drag_ms` 16, `denoise_proxy_ms` 114 auf
+    /// beiden Profilen.
     pub fn limits(self) -> GateLimits {
         match self {
             GateProfile::Reference => GateLimits {
@@ -54,6 +64,9 @@ impl GateProfile {
                 edit_p95_ms: 8.8,
                 heavy_p95_ms: 9.6,
                 heavy_drag_p95_ms: 8.0,
+                detail_p95_ms: 9.6,
+                denoise_drag_ms: 16.0,
+                denoise_proxy_ms: 114.0,
                 allow_software: false,
             },
             GateProfile::Testbox => GateLimits {
@@ -65,6 +78,9 @@ impl GateProfile {
                 edit_p95_ms: 8.8,
                 heavy_p95_ms: 9.6,
                 heavy_drag_p95_ms: 8.0,
+                detail_p95_ms: 9.6,
+                denoise_drag_ms: 16.0,
+                denoise_proxy_ms: 114.0,
                 allow_software: false,
             },
         }
@@ -123,6 +139,17 @@ pub struct BenchResult {
     pub edit_maskpass_p95_ms: Option<f64>,
     /// Dasselbe fuer `heavy`. Nur Diagnose.
     pub heavy_maskpass_p95_ms: Option<f64>,
+    /// GPU-Zeit p95 von `detail` auf dem Proxy (Gate `detail_p95`).
+    pub detail_p95_ms: Option<f64>,
+    /// GPU-Zeit p95 von `detail` auf dem Entrauschen-Ziehbild mit Zug am
+    /// Luminanz-Regler (Gate `denoise_drag_ms`).
+    pub denoise_drag_ms: Option<f64>,
+    /// Dasselbe auf dem vollen Proxy (Gate `denoise_proxy_ms`).
+    pub denoise_proxy_ms: Option<f64>,
+    /// p50 nur des Entrauschen-Vorpasses auf dem Proxy. Nur Diagnose.
+    pub denoise_pass_proxy_ms: Option<f64>,
+    /// Dasselbe auf dem Entrauschen-Ziehbild. Nur Diagnose.
+    pub denoise_pass_drag_ms: Option<f64>,
     /// Adapter, auf dem `core_p95` gemessen wurde.
     pub adapter: AdapterSummary,
 }
@@ -163,8 +190,8 @@ fn core_unmessbar(result: &BenchResult) -> Option<&'static str> {
     }
 }
 
-/// Die vier Frame-Gates in Ausgabe-Reihenfolge: Name, Messwert, Grenze.
-fn frame_gates(result: &BenchResult, limits: &GateLimits) -> [(&'static str, Option<f64>, f64); 4] {
+/// Die sieben Frame-Gates in Ausgabe-Reihenfolge: Name, Messwert, Grenze.
+fn frame_gates(result: &BenchResult, limits: &GateLimits) -> [(&'static str, Option<f64>, f64); 7] {
     [
         ("core_p95", result.core_p95_ms, limits.core_p95_ms),
         ("edit_p95", result.edit_p95_ms, limits.edit_p95_ms),
@@ -173,6 +200,17 @@ fn frame_gates(result: &BenchResult, limits: &GateLimits) -> [(&'static str, Opt
             "heavy_drag_p95",
             result.heavy_drag_p95_ms,
             limits.heavy_drag_p95_ms,
+        ),
+        ("detail_p95", result.detail_p95_ms, limits.detail_p95_ms),
+        (
+            "denoise_drag_ms",
+            result.denoise_drag_ms,
+            limits.denoise_drag_ms,
+        ),
+        (
+            "denoise_proxy_ms",
+            result.denoise_proxy_ms,
+            limits.denoise_proxy_ms,
         ),
     ]
 }
@@ -191,7 +229,7 @@ fn frame_skips(result: &BenchResult, limits: &GateLimits) -> Option<Vec<String>>
         })
 }
 
-/// Frame-Gates pruefen (gleiche Regeln fuer alle vier): unmessbar ohne
+/// Frame-Gates pruefen (gleiche Regeln fuer alle sieben): unmessbar ohne
 /// Freigabe, gescheiterte Frame-Messung oder verfehlte Grenze sind Fehler.
 fn frame_pruefen(failures: &mut Vec<String>, result: &BenchResult, limits: &GateLimits) {
     let unmessbar = core_unmessbar(result);
@@ -208,8 +246,10 @@ fn frame_pruefen(failures: &mut Vec<String>, result: &BenchResult, limits: &Gate
 
 /// Prueft `result` gegen `limits`: je verfehltem Ziel eine Zeile in
 /// `failures`, „bearbeitbar“ ueber dem Warnziel (`editable_target_ms`) in
-/// `warnings`. `drag_p95_ms` wird nicht geprueft; die Frame-Gates
-/// `core_p95`, `edit_p95`, `heavy_p95`, `heavy_drag_p95` schon.
+/// `warnings`. `drag_p95_ms`, `*_maskpass_p95_ms` und `denoise_pass_*`
+/// werden nicht geprueft; die Frame-Gates `core_p95`, `edit_p95`,
+/// `heavy_p95`, `heavy_drag_p95`, `detail_p95`, `denoise_drag_ms`,
+/// `denoise_proxy_ms` schon.
 pub fn check_gate(result: &BenchResult, limits: &GateLimits) -> GateReport {
     let mut r = GateReport::default();
     stufe(
@@ -243,9 +283,8 @@ pub fn check_gate(result: &BenchResult, limits: &GateLimits) -> GateReport {
 
 /// `true`, wenn das Gate rot ist und nur Decode-Ziele verfehlt sind (dann
 /// lohnt die Wiederholung mit 5 frischen Laeufen, Ruling 12: tb-run laesst
-/// bis zu 4 Plaetze parallel laufen). Ein verfehltes Frame-Gate
-/// (`core_p95`, `edit_p95`, `heavy_p95`, `heavy_drag_p95`) wird nicht
-/// wiederholt.
+/// bis zu 4 Plaetze parallel laufen). Ein verfehltes Frame-Gate (alle
+/// sieben aus `frame_gates`) wird nicht wiederholt.
 pub fn only_decode_failed(report: &GateReport, result: &BenchResult, limits: &GateLimits) -> bool {
     if report.failures.is_empty() {
         return false;
@@ -275,6 +314,11 @@ mod tests {
             heavy_drag_p95_ms: Some(4.0),
             edit_maskpass_p95_ms: None,
             heavy_maskpass_p95_ms: None,
+            detail_p95_ms: Some(7.0),
+            denoise_drag_ms: Some(12.0),
+            denoise_proxy_ms: Some(90.0),
+            denoise_pass_proxy_ms: None,
+            denoise_pass_drag_ms: None,
             adapter: AdapterSummary {
                 name: "AMD Radeon 680M (RADV REMBRANDT)".to_string(),
                 device_type: wgpu::DeviceType::IntegratedGpu,
@@ -446,7 +490,15 @@ mod tests {
     }
 
     /// Gates der Frame-Messung in Ausgabe-Reihenfolge.
-    const FRAME_GATES: [&str; 4] = ["core_p95", "edit_p95", "heavy_p95", "heavy_drag_p95"];
+    const FRAME_GATES: [&str; 7] = [
+        "core_p95",
+        "edit_p95",
+        "heavy_p95",
+        "heavy_drag_p95",
+        "detail_p95",
+        "denoise_drag_ms",
+        "denoise_proxy_ms",
+    ];
 
     fn skips(grund: &str) -> Vec<String> {
         FRAME_GATES.map(|g| format!("SKIP {g} ({grund})")).to_vec()
@@ -511,9 +563,13 @@ mod tests {
         e.edit_p95_ms = None;
         e.heavy_p95_ms = None;
         e.heavy_drag_p95_ms = None;
+        // N5: detail_p95, denoise_drag_ms, denoise_proxy_ms ebenso.
+        e.detail_p95_ms = None;
+        e.denoise_drag_ms = None;
+        e.denoise_proxy_ms = None;
         let r = check_gate(&e, &l);
         assert!(r.skips.is_empty(), "{:?}", r.skips);
-        assert_eq!(r.failures.len(), 3, "{:?}", r.failures);
+        assert_eq!(r.failures.len(), 6, "{:?}", r.failures);
         for (zeile, gate) in r.failures.iter().zip(&FRAME_GATES[1..]) {
             assert!(
                 zeile.starts_with(&format!("FEHLER {gate} fehlt")),
@@ -530,6 +586,9 @@ mod tests {
         e.edit_p95_ms = Some(40.0);
         e.heavy_p95_ms = None;
         e.heavy_drag_p95_ms = Some(40.0);
+        e.detail_p95_ms = Some(40.0);
+        e.denoise_drag_ms = None;
+        e.denoise_proxy_ms = Some(400.0);
         let frei = GateLimits {
             allow_software: true,
             ..GateProfile::Testbox.limits()
@@ -543,6 +602,65 @@ mod tests {
             .cloned()
             .collect();
         assert_eq!(neu, skips("Software-Adapter")[1..].to_vec());
+    }
+
+    #[test]
+    fn detail_gate_hart() {
+        for profil in [GateProfile::Testbox, GateProfile::Reference] {
+            let l = profil.limits();
+            let mut e = ergebnis(100.0, 400.0, 1200.0, 5.0);
+            // Manuel 2: detail_p95 < 9,6 ms auf beiden Profilen.
+            e.detail_p95_ms = Some(9.59);
+            assert!(check_gate(&e, &l).failures.is_empty());
+            e.detail_p95_ms = Some(9.6);
+            let r = check_gate(&e, &l);
+            assert_eq!(r.failures.len(), 1, "{:?}", r.failures);
+            assert!(r.failures[0].contains("detail_p95"), "{}", r.failures[0]);
+            assert!(r.failures[0].contains("9.6 ms"), "{}", r.failures[0]);
+            assert!(!only_decode_failed(&r, &e, &l));
+        }
+    }
+
+    #[test]
+    fn denoise_gates_hart() {
+        for profil in [GateProfile::Testbox, GateProfile::Reference] {
+            let l = profil.limits();
+            for (name, grenze) in [
+                ("denoise_drag_ms", l.denoise_drag_ms),
+                ("denoise_proxy_ms", l.denoise_proxy_ms),
+            ] {
+                let setze = |e: &mut BenchResult, v: f64| match name {
+                    "denoise_drag_ms" => e.denoise_drag_ms = Some(v),
+                    _ => e.denoise_proxy_ms = Some(v),
+                };
+                let mut e = ergebnis(100.0, 400.0, 1200.0, 5.0);
+                setze(&mut e, grenze - 0.01);
+                assert!(check_gate(&e, &l).failures.is_empty(), "{name}");
+                setze(&mut e, grenze);
+                let r = check_gate(&e, &l);
+                assert_eq!(r.failures.len(), 1, "{:?}", r.failures);
+                assert!(
+                    r.failures[0].starts_with(&format!("FEHLER {name} ")),
+                    "{}",
+                    r.failures[0]
+                );
+                assert!(
+                    r.failures[0].contains(&format!("{grenze:.1} ms")),
+                    "{}",
+                    r.failures[0]
+                );
+                assert!(!only_decode_failed(&r, &e, &l));
+            }
+        }
+    }
+
+    #[test]
+    fn diagnose_nicht_im_gate() {
+        let mut e = ergebnis(100.0, 400.0, 1200.0, 5.0);
+        e.denoise_pass_proxy_ms = Some(500.0);
+        e.denoise_pass_drag_ms = Some(500.0);
+        let r = check_gate(&e, &GateProfile::Testbox.limits());
+        assert_eq!(r, GateReport::default());
     }
 
     #[test]
@@ -614,6 +732,9 @@ mod tests {
                 edit_p95_ms: 8.8,
                 heavy_p95_ms: 9.6,
                 heavy_drag_p95_ms: 8.0,
+                detail_p95_ms: 9.6,
+                denoise_drag_ms: 16.0,
+                denoise_proxy_ms: 114.0,
                 allow_software: false,
             }
         );
@@ -628,6 +749,9 @@ mod tests {
                 edit_p95_ms: 8.8,
                 heavy_p95_ms: 9.6,
                 heavy_drag_p95_ms: 8.0,
+                detail_p95_ms: 9.6,
+                denoise_drag_ms: 16.0,
+                denoise_proxy_ms: 114.0,
                 allow_software: false,
             }
         );

@@ -15,11 +15,21 @@ use crate::half::{HALF_ONE, unorm16_half_lut};
 pub const TIMER_FEATURES: wgpu::Features =
     wgpu::Features::TIMESTAMP_QUERY.union(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
 
+/// Alle optionalen Features, angefordert, soweit der Adapter sie hat:
+/// `TIMER_FEATURES` und `FLOAT32_FILTERABLE` (Hardware-Bilinear auf dem
+/// `Rgba32Float`-Detail-Cache, N5 Task 8b; ohne liest Develop selbst aus
+/// 4 `textureLoad`). Wer ein eigenes Geraet anlegt (eframe), fordert
+/// dieselben an.
+pub const OPTIONAL_FEATURES: wgpu::Features =
+    TIMER_FEATURES.union(wgpu::Features::FLOAT32_FILTERABLE);
+
 /// Geraet, Queue und die Eckdaten des gewaehlten Adapters.
 pub struct Gpu {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub adapter_info: wgpu::AdapterInfo,
+    /// Features, die der Adapter anbietet (nicht alle angefordert).
+    pub adapter_features: wgpu::Features,
     pub limits: wgpu::Limits,
     /// Grund des Geraeteverlusts, gesetzt vom Device-lost-Callback.
     lost: Arc<Mutex<Option<String>>>,
@@ -50,7 +60,7 @@ impl Gpu {
         .map_err(|_| GpuError::NoAdapter)?;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("lumen-gpu"),
-            required_features: adapter.features() & TIMER_FEATURES,
+            required_features: adapter.features() & OPTIONAL_FEATURES,
             required_limits: adapter.limits(),
             ..Default::default()
         }))
@@ -78,6 +88,7 @@ impl Gpu {
             device,
             queue,
             adapter_info: adapter.get_info(),
+            adapter_features: adapter.features(),
             limits,
             lost,
         }

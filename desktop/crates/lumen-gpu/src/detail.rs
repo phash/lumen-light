@@ -5,9 +5,17 @@
 //! lineare Filter mit Offsets in ganzen Texeln; im Bildinneren gilt darum
 //! `filter(bilinear(quelle)) == bilinear(filter an Texelmitten)`. Ein Pass
 //! (`detail-cache`, `shaders/detail_cache.wgsl`) schreibt einmal je Quelle
-//! `rgb = avg4`, `a = gauss5x5(Y)` als `Rgba32Float` in Quellgroesse; Develop
-//! interpoliert selbst (4 `textureLoad`) und rechnet im Randband direkt aus
-//! der Quelle. Gerendert wird nur bei einem Cache-Fehlschlag: der Schluessel
+//! `rgb = avg4`, `a = gauss5x5(Y)` als `Rgba32Float`, um `DETAIL_BORDER` = 2
+//! Texel je Seite groesser als die Quelle (Task 8b, Manuel 1, 2026-12-05):
+//! Texel `j + 2` haelt den Filter am Quelltexel `j` mit geklemmten Taps. Weil
+//! ein Filter mit Taps bis ±2 fuer `j <= -2` bzw. `j >= size + 1` nur noch den
+//! Randtexel sieht, ist der Cache dort konstant; bilineares Lesen mit
+//! geklemmten Cache-Indizes ist darum ueberall (auch im halben Randtexel und
+//! ausserhalb des Bildes) gleich dem direkten GLSL-Filter mit
+//! CLAMP_TO_EDGE-Taps. Develop liest mit Hardware-Bilinear, wenn das Geraet
+//! `FLOAT32_FILTERABLE` hat (`DetailFilter::Hardware`), sonst selbst aus 4
+//! `textureLoad` (`DetailFilter::Load4`); Praezision bleibt f32 (Manuel 3b).
+//! Gerendert wird nur bei einem Cache-Fehlschlag: der Schluessel
 //! `DetailKey` enthaelt nur die Eingangstextur (Quell-ID) und ihre Groesse,
 //! keinen Regler. Seit Task 6 ist die Eingangstextur bei aktivem
 //! Entrauschen `denoised` (Schluessel `DetailInput::Denoised`).
@@ -17,9 +25,45 @@ use crate::device::SourceTexture;
 use crate::lru::CacheKey;
 use crate::params::{DevelopParams, detail_active};
 
-/// Format des Detail-Caches (Manuel 3: f32, eigene bilineare Interpolation,
-/// keine Abhaengigkeit von `FLOAT32_FILTERABLE`).
+/// Format des Detail-Caches (Manuel 3: f32; Hardware-Bilinear nur mit
+/// `FLOAT32_FILTERABLE`, sonst eigene Interpolation, Task 8b).
 pub const DETAIL_CACHE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
+
+/// Rand des Detail-Caches in Texeln je Seite (Task 8b, Manuel 1): so weit
+/// reichen die Taps von `gauss5x5`. Per Codegen im Shader (`DETAIL_BORDER`).
+pub const DETAIL_BORDER: u32 = 2;
+
+/// Groesse der Cache-Textur zur Quellgroesse `src`.
+pub fn detail_cache_size(src: [u32; 2]) -> [u32; 2] {
+    src.map(|n| n + 2 * DETAIL_BORDER)
+}
+
+/// Wie Develop den Detail-Cache bilinear liest (Task 8b, Manuel 1 ii).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DetailFilter {
+    /// Ein `textureSampleLevel` mit dem Develop-Sampler (LINEAR,
+    /// CLAMP_TO_EDGE); braucht `wgpu::Features::FLOAT32_FILTERABLE`.
+    Hardware,
+    /// Eigene bilineare Interpolation aus 4 `textureLoad` (Rueckfall ohne
+    /// das Feature).
+    Load4,
+}
+
+impl DetailFilter {
+    /// `Hardware`, wenn `features` `FLOAT32_FILTERABLE` enthaelt, sonst `Load4`.
+    pub fn for_features(features: wgpu::Features) -> DetailFilter {
+        if features.contains(wgpu::Features::FLOAT32_FILTERABLE) {
+            DetailFilter::Hardware
+        } else {
+            DetailFilter::Load4
+        }
+    }
+
+    /// Ob Bindung 9 im Layout filterbar ist.
+    pub(crate) fn filterable(self) -> bool {
+        self == DetailFilter::Hardware
+    }
+}
 
 /// Textur, aus der der Detail-Cache gerechnet wird: die Quelle oder (seit
 /// Task 6) das Entrauschen-Ergebnis `denoised` mit diesem Schluessel.
@@ -35,7 +79,7 @@ pub(crate) enum DetailInput {
 #[derive(Clone, PartialEq, Debug)]
 pub(crate) struct DetailKey {
     input: DetailInput,
-    /// Quellgroesse `[w, h]` (= Groesse des Caches).
+    /// Quellgroesse `[w, h]` (Cache-Textur: `detail_cache_size(size)`).
     size: [u32; 2],
 }
 
@@ -103,6 +147,29 @@ mod tests {
 
     fn schaerfe(s: f64) -> DevelopParams {
         mit(|a| a.sharpness = s)
+    }
+
+    #[test]
+    fn cache_groesse_mit_rand() {
+        assert_eq!(DETAIL_BORDER, 2);
+        assert_eq!(detail_cache_size(SIZE), [516, 345]);
+        assert_eq!(detail_cache_size([1, 37]), [5, 41]);
+    }
+
+    #[test]
+    fn filter_nach_features() {
+        assert_eq!(
+            DetailFilter::for_features(wgpu::Features::empty()),
+            DetailFilter::Load4
+        );
+        assert_eq!(
+            DetailFilter::for_features(
+                wgpu::Features::FLOAT32_FILTERABLE | wgpu::Features::TIMESTAMP_QUERY
+            ),
+            DetailFilter::Hardware
+        );
+        assert!(DetailFilter::Hardware.filterable());
+        assert!(!DetailFilter::Load4.filterable());
     }
 
     #[test]

@@ -17,7 +17,10 @@ GPU-Entrauschen ohne KI; KI-Entrauschen bleibt ein eigener spaeterer Meilenstein
 2. **Gate (2a)**: neues Frame-Set `detail` (alle vier Stufen an), `detail_p95` < 9,6 ms auf
    testbox (UHD 630), +20 % wie `heavy`. `core_p95` < 8 ms bleibt hart (Regler 0 = Stufe aus).
 3. **Cache-Format (3b)**: `Rgba32Float`, eigene bilineare Interpolation im Shader (4 Loads),
-   keine Abhaengigkeit von `FLOAT32_FILTERABLE`.
+   keine Abhaengigkeit von `FLOAT32_FILTERABLE`. **Geaendert durch Manuel 1 (2026-12-05, Plan
+   Task 8b):** Rand ueber einen um 2 Texel erweiterten Cache statt direkt aus der Quelle;
+   Hardware-Bilinear per `FLOAT32_FILTERABLE`, wo der Adapter es anbietet, 4 Loads als Rueckfall;
+   Praezision bleibt 32 bit (siehe „Detail-Cache“).
 4. **Ersetzt ueberall (4b)**: keine Prozessversion 3. Das neue Entrauschen gilt fuer PV1 und PV2;
    alte Web-Bearbeitungen mit `noiseReduction > 0` sehen nach dem Import (N9) anders aus.
 5. **Drei Regler (5a)**: Luminanz, Farbe, Detail (wie Lightroom/Capture One).
@@ -107,14 +110,31 @@ auch unter Verzeichnung, TCA, Crop und Rotation (sie bestimmen nur den Abfragepu
 vor dem Rand (`x = uv*W - 0.5 < 0` bzw. `> W-1`, analog y), klemmt der direkte Pfad jeden Tap
 einzeln, der Cache dagegen den schon gefilterten Wert; Abweichung bis ~32/255 an harten Kanten.
 Darum:
-- Ein Pass schreibt einmal `detail_cache: Rgba32Float` in Quellgroesse: `rgb = avg4`,
-  `a = gauss5x5(Y)`, Taps per `textureLoad` mit geklemmten Indizes.
-- Develop interpoliert selbst: `x = uv*size - 0.5`, `i0 = floor(x)`, Gewichte `fract(x)`, Indizes
-  auf `[0, size-1]` geklemmt (4 `textureLoad`). Keine Mipmaps, kein Anisotropie-Sampler (Quelle hat
-  eine Stufe, Sampler ist heute schon nicht-anisotrop; Test sichert das).
-- **Randband**: liegt `x` oder `y` ausserhalb `[0, size-1]`, rechnet Develop den Filter direkt aus
-  der Quelle (4 bzw. 25 Taps wie GLSL). Das betrifft nur einen halben Texel am Rand und Bereiche
-  ausserhalb des Bildes (Verzeichnung/Rotation) — vernachlaessigbare Kosten.
+- Ein Pass schreibt einmal `detail_cache: Rgba32Float` in Quellgroesse **plus 2 Texel je Seite**
+  (`DETAIL_BORDER`, Manuel 1, 2026-12-05): Cache-Texel `j + 2` = `rgb = avg4`, `a = gauss5x5(Y)`
+  am Quelltexel `j` fuer `j = -2 … size+1`, Taps per `textureLoad` mit auf `[0, size-1]`
+  geklemmten Indizes (CLAMP_TO_EDGE an Texelmitten).
+- **Rand ueber den erweiterten Cache (statt Randband):** Der direkte GLSL-Pfad rechnet
+  `Σ w·bilinear(quelle, x + off)` mit geklemmten Indizes je Tap; ausgeschrieben ist das
+  `(1-f)·C(j) + f·C(j+1)` mit `C(j) = Σ w·quelle[clamp(j + off)]` fuer **jedes** ganze `j`. Weil die
+  Taps hoechstens 2 Texel reichen, ist `C(j)` fuer `j <= -2` gleich `C(-2)` und fuer `j >= size+1`
+  gleich `C(size+1)`. Bilineares Lesen des erweiterten Caches mit geklemmten Cache-Indizes ist
+  darum **ueberall** (Inneres, halber Randtexel, ausserhalb des Bildes unter Verzeichnung/Rotation)
+  mathematisch gleich dem direkten Pfad; es bleibt nur die f32-Rundung (gemessen: 4 Loads gegen
+  direkten Pfad mit exakter Interpolation max 0/255 am Rand, CPU-Referenz ≤ 1/255). Der
+  25-Tap-Randcode ist aus `develop.wgsl` entfernt (kostete ~1,7 ms Registerdruck, Plan Task 8).
+- **Lesen in Develop (`detail_at`, per Codegen angehaengt):** mit `FLOAT32_FILTERABLE` ein
+  `textureSampleLevel` mit dem Develop-Sampler (LINEAR, CLAMP_TO_EDGE) an
+  `(uv*size + 2) / (size + 4)` (Bindung 9 filterbar, `DetailFilter::Hardware`); ohne das Feature
+  4 `textureLoad` an `x + 2`, `x = uv*size - 0.5`, Indizes auf den Cache geklemmt
+  (`DetailFilter::Load4`). Beide Wege sind getrennte WGSL-Quellen (wgpu prueft Textur-Sampler-Paare
+  auch in abgeschalteten `override`-Zweigen). Das Geraet fordert `FLOAT32_FILTERABLE` optional an
+  (`OPTIONAL_FEATURES`); UHD 630 (anv), Radeon 680M (radv), llvmpipe und DX12 (auch WARP) bieten es,
+  nur GL nicht. **Abweichung (Ruling Task 8b):** die Hardware-Gewichte haben 8 Bit
+  Subtexel-Genauigkeit wie der WebGL-Sampler; an harten Kanten mit Schaerfen + lokalem Kontrast
+  bis 3/255 gegen die exakte Interpolation, aber ≤ 1/255 gegen den direkten Pfad mit
+  Hardware-Sampling (= GLSL). Goldens unveraendert gruen (76, max 1/255). Keine Mipmaps, kein
+  Anisotropie-Sampler (Quelle hat eine Stufe; Test sichert das).
 - TCA: Nachbarn wie im GLSL am gemeinsamen `src_uv` (G-Kanal-Position), nicht an den R/B-Positionen.
 - Quelle des Caches ist die Textur, die Develop als Quelle liest: bei aktivem Entrauschen
   `denoised`, sonst `src_tex` (siehe unten, Abweichung vom GLSL bewusst). Neu gebaut bei neuer
@@ -220,10 +240,12 @@ verlorener RAW-Information); Name in der UI bleibt „Lichter retten" wie im Web
 
 - Goldens: 3 bisher geskippte Sets werden geprueft (`GEPRUEFT_N5`); das Set fuer Entrauschen
   (Web-Bilateral) bleibt dauerhaft gezaehlter SKIP mit Begruendung „Verfahren ersetzt (N5, 4b)".
-- Detail-Cache-Paritaet: Cache-Pfad vs. direkter Pfad ≤ 1/255 (eigener Test, auch unter
-  Verzeichnung + Rotation).
+- Detail-Cache-Paritaet: Cache-Pfad vs. direkter Pfad mit derselben Interpolation ≤ 1/255
+  (eigener Test, auch unter Verzeichnung + Rotation), fuer beide Lesewege (Hardware, 4 Loads).
 - Detail-Cache-Rand: alle vier Raender und Ecken, UV ausserhalb des Bildes, Subtexel-Positionen,
-  1xN- und Nx1-Bilder, TCA an, Rotation 45°: Cache-Pfad vs. direkter Pfad ≤ 1/255 ueberall.
+  1xN- und Nx1-Bilder, TCA an, Rotation 45°: Cache-Pfad vs. direkter Pfad ≤ 1/255 ueberall;
+  `detail_at` beider Lesewege gegen eine CPU-Referenz des direkten Filters ≤ 1/255; Rueckfall per
+  Test erzwungen.
 - Entrauschen, synthetisch (Werte X/Y/Z legt der Spike fest, **vor** dem Tuning, und sie stehen im
   Plan): signalabhaengiges Rauschen (Poisson+Gauss) und raeumlich korreliertes Rauschen auf
   Flaechen, Stufenkanten, gleichhellen Farbkanten (Rot/Gruen gleiches Y), feinem Streifenmuster

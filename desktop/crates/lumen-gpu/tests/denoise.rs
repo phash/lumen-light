@@ -478,10 +478,14 @@ fn detail_nachbarn_aus_denoised() {
     let cache = dev.__read_detail_cache(gpu, size).expect("Detail-Cache");
     let (w, h) = (N as i64, N as i64);
     let at = |x: i64, y: i64| dn[(y.clamp(0, h - 1) * w + x.clamp(0, w - 1)) as usize];
+    // Erweiterter Cache (Task 8b): Texel (x + 2, y + 2) = Quelltexel (x, y).
+    let rand = i64::from(lumen_gpu::DETAIL_BORDER);
+    let cw = w + 2 * rand;
+    assert_eq!(cache.len() as i64, cw * (h + 2 * rand));
     let mut max = 0.0f32;
-    for y in 0..h {
-        for x in 0..w {
-            let c = cache[(y * w + x) as usize];
+    for y in -rand..h + rand {
+        for x in -rand..w + rand {
+            let c = cache[((y + rand) * cw + x + rand) as usize];
             for (k, ck) in c.iter().take(3).enumerate() {
                 let avg =
                     (at(x, y - 1)[k] + at(x, y + 1)[k] + at(x - 1, y)[k] + at(x + 1, y)[k]) * 0.25;

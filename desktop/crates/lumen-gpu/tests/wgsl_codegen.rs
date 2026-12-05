@@ -11,14 +11,18 @@ mod golden;
 
 use lumen_core::adjustments::Adjustments;
 use lumen_gpu::shader::{
-    WgslConst, codegen_table, denoise_wgsl, detail_cache_wgsl, develop_wgsl, f32_literal,
-    mask_effect_wgsl, wgsl_prelude,
+    WgslConst, codegen_table, denoise_wgsl, detail_cache_wgsl, develop_wgsl, develop_wgsl_for,
+    f32_literal, mask_effect_wgsl, wgsl_prelude,
 };
-use lumen_gpu::{DevelopParams, Developer, SourceTexture, flag};
+use lumen_gpu::{DetailFilter, DevelopParams, Developer, SourceTexture, flag};
 use lumen_raw::Rgb16Image;
 
 /// Der WGSL-Koerper, so wie er im Repo steht (ohne Prelude).
 const BODY: &str = include_str!("../src/shaders/develop.wgsl");
+/// `detail_at` mit Hardware-Bilinear (`FLOAT32_FILTERABLE`, Task 8b).
+const DETAIL_AT_HW: &str = include_str!("../src/shaders/detail_at_hw.wgsl");
+/// `detail_at` mit eigener Interpolation aus 4 `textureLoad` (Rueckfall).
+const DETAIL_AT_LOAD4: &str = include_str!("../src/shaders/detail_at_load4.wgsl");
 
 /// WGSL ohne `//`-Kommentare.
 fn ohne_kommentare(src: &str) -> String {
@@ -75,7 +79,7 @@ fn prelude_literal<'a>(prelude: &'a str, name: &str, typ: &str) -> &'a str {
 fn prelude_hat_alle_konstanten() {
     let prelude = wgsl_prelude();
     let table = codegen_table();
-    assert_eq!(table.len(), 39, "Eintraege in der Codegen-Tabelle");
+    assert_eq!(table.len(), 40, "Eintraege in der Codegen-Tabelle");
     for c in &table {
         match *c {
             WgslConst::F32(name, x) => {
@@ -106,7 +110,7 @@ fn prelude_hat_alle_konstanten() {
     let mut names: Vec<&str> = table.iter().map(name_of).collect();
     names.sort_unstable();
     names.dedup();
-    assert_eq!(names.len(), 39, "doppelte Namen in der Codegen-Tabelle");
+    assert_eq!(names.len(), 40, "doppelte Namen in der Codegen-Tabelle");
 }
 
 #[test]
@@ -145,7 +149,7 @@ fn denoise_konstanten_im_prelude() {
     assert_eq!(lumen_gpu::DENOISE_LEVELS, 5);
     assert_eq!(
         codegen_table().len(),
-        39,
+        40,
         "Eintraege in der Codegen-Tabelle"
     );
 }
@@ -314,7 +318,6 @@ fn koerper_ohne_eigene_konstanten() {
             "override TCA_STAGE: bool = true;",
             "override LENS_STAGE: bool = true;",
             "override DETAIL_STAGE: bool = true;",
-            "override DETAIL_DIRECT: u32 = 0u;",
         ],
         "override-Deklarationen im Koerper"
     );
@@ -323,9 +326,26 @@ fn koerper_ohne_eigene_konstanten() {
     let tint = zeile("let tint_k =");
     assert!(contains_word(&tint, "TINT_GAIN"), "{tint:?} ohne TINT_GAIN");
     // Das Modul beginnt mit dem Prelude, danach kommt der Koerper unveraendert.
+    // Task 8b: danach genau ein `detail_at` (Hardware-Bilinear als Standard).
     let full = develop_wgsl();
     assert!(full.starts_with(&wgsl_prelude()));
-    assert!(full.ends_with(BODY));
+    assert!(full.contains(BODY));
+    assert!(full.ends_with(DETAIL_AT_HW));
+    assert_eq!(full, develop_wgsl_for(DetailFilter::Hardware));
+    let rueckfall = develop_wgsl_for(DetailFilter::Load4);
+    assert!(rueckfall.contains(BODY) && rueckfall.ends_with(DETAIL_AT_LOAD4));
+}
+
+#[test]
+fn detail_rand_im_prelude() {
+    // Task 8b (Manuel 1): Rand des erweiterten Detail-Caches aus Rust.
+    let zeile = "const DETAIL_BORDER: u32 = 2u;";
+    assert_eq!(
+        wgsl_prelude().lines().filter(|l| l.trim() == zeile).count(),
+        1,
+        "{zeile:?} fehlt im Prelude"
+    );
+    assert_eq!(lumen_gpu::DETAIL_BORDER, 2);
 }
 
 #[test]
@@ -564,48 +584,74 @@ fn detail_cache_modul_gueltig() {
     assert!(!code.contains("textureSample"), "Detail-Pass sampelt");
     // Gewichte exp(-r²/4.5) wie shaders.ts:408-418, Luminanz Rec.709.
     assert!(code.contains("/ 4.5"), "Gauss-Gewichte");
+    // Erweiterter Cache (Task 8b): Ausgabetexel minus DETAIL_BORDER.
+    assert!(
+        code.contains("- i32(DETAIL_BORDER)"),
+        "Detail-Pass ohne Rand-Verschiebung"
+    );
     assert!(code.contains("0.2126") && code.contains("0.7152") && code.contains("0.0722"));
 }
 
 #[test]
 fn develop_liest_bindung_9() {
-    let src = develop_wgsl();
-    let zeile = bindungs_zeile(&src, 9).expect("Develop ohne Bindung 9");
-    assert!(
-        zeile.contains("detail_cache") && zeile.contains("texture_2d<f32>"),
-        "{zeile}"
-    );
-    let module = validiere(&src);
-    assert!(
-        module.global_variables.iter().any(|(_, g)| {
-            g.binding
-                .as_ref()
-                .is_some_and(|b| b.group == 0 && b.binding == 9)
-                && g.name.as_deref() == Some("detail_cache")
-        }),
-        "detail_cache nicht im Modul"
-    );
+    for weg in [DetailFilter::Hardware, DetailFilter::Load4] {
+        let src = develop_wgsl_for(weg);
+        let zeile = bindungs_zeile(&src, 9).expect("Develop ohne Bindung 9");
+        assert!(
+            zeile.contains("detail_cache") && zeile.contains("texture_2d<f32>"),
+            "{zeile}"
+        );
+        let module = validiere(&src);
+        assert!(
+            module.global_variables.iter().any(|(_, g)| {
+                g.binding
+                    .as_ref()
+                    .is_some_and(|b| b.group == 0 && b.binding == 9)
+                    && g.name.as_deref() == Some("detail_cache")
+            }),
+            "{weg:?}: detail_cache nicht im Modul"
+        );
+        assert_eq!(
+            ohne_kommentare(&src).matches("fn detail_at(").count(),
+            1,
+            "{weg:?}: genau ein detail_at"
+        );
+    }
     let code = ohne_kommentare(BODY);
-    // Eigene bilineare Interpolation aus 4 textureLoad (bilinear_load).
+    // Task 8b (Manuel 1): kein Randband und kein direkter Pfad mehr im Koerper.
     assert!(
-        code.contains("bilinear_load(detail_cache"),
-        "Develop liest den Detail-Cache nicht"
+        !code.contains("fn detail_at("),
+        "detail_at kommt per Codegen"
     );
-    assert_eq!(
-        code.matches("textureLoad(t,").count(),
-        4,
-        "bilinear_load: 4 textureLoad"
-    );
+    assert_eq!(code.matches("detail_at(src_uv)").count(), 1);
+    for alt in ["DETAIL_DIRECT", "detail_direkt", "bilinear_load", "rand"] {
+        assert!(
+            !code
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .any(|w| w == alt),
+            "{alt} noch im Develop-Koerper"
+        );
+    }
     assert!(
         code.contains("u.flags & FLAG_DETAIL"),
         "Develop prueft den Detail-Schalter nicht"
     );
-    assert!(
-        code.contains("override DETAIL_DIRECT: u32 = 0u;"),
-        "Test-Schalter DETAIL_DIRECT fehlt"
+    // Hardware: genau ein Sample des Caches mit dem Develop-Sampler.
+    let hw = ohne_kommentare(DETAIL_AT_HW);
+    assert_eq!(
+        hw.matches("textureSampleLevel(detail_cache, src_sampler")
+            .count(),
+        1,
+        "Hardware-Weg: ein textureSampleLevel"
     );
-    // Kein Sampling des f32-Caches (Manuel 3: keine FLOAT32_FILTERABLE).
-    assert!(!code.contains("textureSampleLevel(detail_cache"));
+    assert!(!hw.contains("textureLoad"), "Hardware-Weg ohne textureLoad");
+    assert!(hw.contains("DETAIL_BORDER"), "Hardware-Weg ohne Rand");
+    // Rueckfall: eigene bilineare Interpolation aus 4 textureLoad.
+    let l4 = ohne_kommentare(DETAIL_AT_LOAD4);
+    assert!(l4.contains("bilinear_load(detail_cache"));
+    assert_eq!(l4.matches("textureLoad(t,").count(), 4, "4 textureLoad");
+    assert!(!l4.contains("textureSample"), "Rueckfall sampelt nicht");
+    assert!(l4.contains("DETAIL_BORDER"), "Rueckfall ohne Rand");
 }
 
 #[test]

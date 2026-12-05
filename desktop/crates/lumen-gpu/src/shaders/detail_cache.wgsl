@@ -6,12 +6,16 @@
 //   a   = gauss5x5(Y), Gewichte exp(-r²/4.5),
 //         normiert mit max(wsum, 1e-4)          (shaders.ts:408-418)
 // Taps per textureLoad an ganzen Texeln, Indizes auf [0, size-1] geklemmt
-// (CLAMP_TO_EDGE an Texelmitten). Ziel Rgba32Float in Eingangsgroesse;
-// Develop interpoliert selbst bilinear (4 textureLoad) und rechnet nur im
-// Randband direkt aus der Quelle.
+// (CLAMP_TO_EDGE an Texelmitten). Ziel Rgba32Float, je Seite DETAIL_BORDER
+// (= 2) Texel groesser als die Eingangstextur (N5 Task 8b, Manuel 1):
+// Ausgabetexel j + DETAIL_BORDER = Filter am Eingangstexel j, auch fuer
+// j = -2, -1, size, size + 1. Develop liest bilinear (Hardware oder 4
+// textureLoad, detail_at_*.wgsl) mit geklemmten Cache-Indizes; das ist
+// ueberall gleich dem direkten Filter mit geklemmten Taps, weil der Cache
+// ausserhalb des Randes konstant ist.
 //
 // Modul = Prelude + diese Datei (lumen_gpu::shader::detail_cache_wgsl());
-// eigener Vertex-Shader ohne Geo, Ausgabepixel = Eingangstexel.
+// eigener Vertex-Shader ohne Geo, Ausgabepixel = Eingangstexel + Rand.
 
 @group(0) @binding(0) var detail_src: texture_2d<f32>;
 
@@ -36,7 +40,7 @@ fn tap(p: vec2<i32>, o: vec2<i32>, hi: vec2<i32>) -> vec3<f32> {
 @fragment
 fn fs_detail(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
   let hi = vec2<i32>(textureDimensions(detail_src)) - 1;
-  let p = vec2<i32>(pos.xy);
+  let p = vec2<i32>(pos.xy) - i32(DETAIL_BORDER);
   let cn = tap(p, vec2<i32>(0, -1), hi);
   let cs = tap(p, vec2<i32>(0, 1), hi);
   let cw = tap(p, vec2<i32>(-1, 0), hi);

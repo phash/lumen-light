@@ -57,8 +57,8 @@ pub use denoise::{
     DENOISE_FORMAT, DENOISE_LEVELS, MIN_CLASS_SAMPLES, NOISE_CLASSES, NoiseModel, class_of,
     estimate_noise, starlet_guide_factors, starlet_noise_factors,
 };
-pub use detail::DETAIL_CACHE_FORMAT;
-pub use device::{__quelltexel, Gpu, SourceTexture, TIMER_FEATURES};
+pub use detail::{DETAIL_BORDER, DETAIL_CACHE_FORMAT, DetailFilter, detail_cache_size};
+pub use device::{__quelltexel, Gpu, OPTIONAL_FEATURES, SourceTexture, TIMER_FEATURES};
 pub use error::GpuError;
 pub use histogram::{GPU_HISTOGRAM_BINS, GPU_HISTOGRAM_BYTES, GpuHistogram, HistogramPass};
 pub use mask_effect::{MASK_EFFECT_ENTRIES, MASK_EFFECT_FORMAT};
