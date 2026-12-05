@@ -61,10 +61,32 @@ function scalars(offset: number): Omit<ImageEditState["adjustments"], "processVe
     noiseReduction: 0.21 + offset,
     highlightRecovery: 0.22 + offset,
     localContrast: -0.23 - offset,
+    noiseReductionColor: 0.24 + offset,
+    noiseReductionDetail: 0.25 + offset,
   };
 }
 
-type Pair = { name: string; base: ImageEditState; profile: ImageEditState };
+// Paar mit optional eingeschraenkten Gruppen-Mengen (Namen aus ENABLED), damit
+// die N5-Paare das Fixture-Budget schonen.
+type Pair = { name: string; base: ImageEditState; profile: ImageEditState; sets?: readonly string[] };
+
+// N5 (Ruling 6): Profil-Stand mit nur den Standard-Reglern und ohne Geometrie.
+function plainState(adjustments: ImageEditState["adjustments"]): ImageEditState {
+  return {
+    adjustments,
+    masks: [],
+    crop: null,
+    straightenAngle: 0,
+    lensCorrection: null,
+    lensProfileId: null,
+    manualLensOverride: false,
+  };
+}
+
+// Profil ohne die zwei Desktop-Felder (alte Presets): fehlend = Standardwert.
+const PROFIL_OHNE_DESKTOP: Record<string, unknown> = { ...defaultAdjustments(), sharpness: 0.4 };
+delete PROFIL_OHNE_DESKTOP.noiseReductionColor;
+delete PROFIL_OHNE_DESKTOP.noiseReductionDetail;
 
 const PAIRS: readonly Pair[] = [
   {
@@ -155,6 +177,25 @@ const PAIRS: readonly Pair[] = [
       manualLensOverride: true,
     },
   },
+  {
+    // N5: Gruppe detail uebernimmt Farbe und Detail aus dem Profil.
+    name: "detail_mit_farbe_und_detail",
+    base: plainState({ ...defaultAdjustments(), noiseReductionColor: 0.3, noiseReductionDetail: 0.8 }),
+    profile: plainState({
+      ...defaultAdjustments(),
+      noiseReduction: 0.6,
+      noiseReductionColor: 0.7,
+      noiseReductionDetail: 0.2,
+    }),
+    sets: ["detail", "alle", "keine"],
+  },
+  {
+    // N5: Profil-JSON ohne die zwei Schluessel -> Ergebnis 0 / 0,5 (wie Rust mit serde-Default).
+    name: "profil_ohne_desktop_felder",
+    base: plainState({ ...defaultAdjustments(), noiseReductionColor: 0.3, noiseReductionDetail: 0.8 }),
+    profile: plainState(PROFIL_OHNE_DESKTOP as unknown as ImageEditState["adjustments"]),
+    sets: ["detail", "alle", "keine"],
+  },
 ];
 
 // Jede Gruppe einzeln, alle, keine, die Voreinstellung und ein unbekannter
@@ -236,7 +277,7 @@ function mergeCases(): Case[] {
   const out: Case[] = [];
   for (const pair of PAIRS) {
     out.push({ fn: "mergeGroupsPair", name: pair.name, input: pair, output: null });
-    for (const [setName, enabled] of ENABLED) {
+    for (const [setName, enabled] of ENABLED.filter(([n]) => pair.sets?.includes(n) ?? true)) {
       out.push({
         fn: "mergeGroups",
         name: `${pair.name}/${setName}`,
@@ -251,7 +292,8 @@ function mergeCases(): Case[] {
 function profileGroupsStoreCases(): Case[] {
   const out: Case[] = [];
   const sets = ENABLED.filter(([n]) => ["alle", "keine", "voreinstellung", "crop", "lens"].includes(n));
-  for (const pair of PAIRS) {
+  // Die N5-Paare (mit `sets`) nur in mergeGroups, nicht im Store (Fixture-Budget).
+  for (const pair of PAIRS.filter((p) => p.sets === undefined)) {
     for (const [setName, enabled] of sets) {
       loadIntoStore(pair.base);
       const loaded = storeState();

@@ -12,7 +12,7 @@
     "fields": ["toneCurve"],
     "defaultEnabled": true },
   { "key": "detail", "label": "Detail (Schärfe/Rauschen/Klarheit)",
-    "fields": ["sharpness","noiseReduction","localContrast"],
+    "fields": ["sharpness","noiseReduction","noiseReductionColor","noiseReductionDetail","localContrast"],
     "defaultEnabled": true },
   { "key": "masks",  "label": "Masken",
     "fields": ["masks"],

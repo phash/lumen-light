@@ -27,6 +27,8 @@ expression: text
       "noiseReduction": 0.0,
       "highlightRecovery": 0.0,
       "localContrast": 0.0,
+      "noiseReductionColor": 0.0,
+      "noiseReductionDetail": 0.5,
       "processVersion": 2,
       "hsl": null,
       "toneCurve": {

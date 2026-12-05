@@ -58,6 +58,8 @@ pub enum LinearPoint {
 pub struct AdjustmentsInput {
     /// Regler in `AdjustmentKey::ALL`-Reihenfolge, noch ungeklemmt.
     pub values: [Option<f64>; 14],
+    /// Desktop-Regler (N5) in `AdjustmentKey::DESKTOP`-Reihenfolge, noch ungeklemmt.
+    pub desktop: [Option<f64>; 2],
     /// Nur eine explizite Version (1|2) zaehlt; sonst bleibt die des Bildes.
     pub process_version: Option<ProcessVersion>,
     /// `None` = Schluessel fehlt, `Some(None)` = `null`.
@@ -89,6 +91,7 @@ impl AdjustmentsInput {
         let obj = v.as_object().unwrap_or(&empty);
         AdjustmentsInput {
             values: AdjustmentKey::ALL.map(|k| obj.get(k.wire_name()).and_then(js_scalar)),
+            desktop: AdjustmentKey::DESKTOP.map(|k| obj.get(k.wire_name()).and_then(js_scalar)),
             process_version: explicit_process_version_json(
                 obj.get("processVersion").unwrap_or(&Value::Null),
             ),
@@ -107,6 +110,7 @@ impl From<&Adjustments> for AdjustmentsInput {
     fn from(a: &Adjustments) -> Self {
         AdjustmentsInput {
             values: AdjustmentKey::ALL.map(|k| Some(a.get(k))),
+            desktop: AdjustmentKey::DESKTOP.map(|k| Some(a.get(k))),
             process_version: a.process_version,
             hsl: Some(a.hsl),
             tone_curve: Some(a.tone_curve.clone()),
@@ -150,13 +154,15 @@ impl EditorState {
     }
 
     /// `applyAdjustments` (210): Snapshot; Start bei Standardwerten, Regler
-    /// geklemmt, PV explizit oder die aktuelle, `hsl`/`toneCurve` nur wenn
+    /// geklemmt (auch die 2 Desktop-Regler, fehlend = Standard), PV explizit oder die aktuelle, `hsl`/`toneCurve` nur wenn
     /// vorhanden (sonst Standard `None`).
     pub fn apply_adjustments(&mut self, incoming: &AdjustmentsInput, now: Millis) {
         self.tick_before(now);
         self.snapshot_before(now);
         let mut merged = Adjustments::new_image();
-        for (key, v) in AdjustmentKey::ALL.into_iter().zip(incoming.values) {
+        let keys = AdjustmentKey::ALL.into_iter().chain(AdjustmentKey::DESKTOP);
+        let values = incoming.values.into_iter().chain(incoming.desktop);
+        for (key, v) in keys.zip(values) {
             if let Some(v) = v {
                 merged.set(key, clamp_adjustment(key, v));
             }
@@ -747,6 +753,39 @@ mod tests {
             st.manual_lens_override,
             "Auto laesst einen gesetzten Override stehen"
         );
+    }
+
+    #[test]
+    fn anwenden_uebernimmt_desktop_felder() {
+        let mut st = EditorState::new();
+        let mit = serde_json::json!({ "noiseReductionColor": 0.4, "noiseReductionDetail": 0.9 });
+        st.apply_adjustments(&AdjustmentsInput::from_json(&mit), t(0));
+        assert_eq!(st.adjustments.noise_reduction_color, 0.4);
+        assert_eq!(st.adjustments.noise_reduction_detail, 0.9);
+
+        // Fehlend = Standard (Start bei defaultAdjustments wie TS).
+        st.apply_adjustments(
+            &AdjustmentsInput::from_json(&serde_json::json!({ "exposure": 0.2 })),
+            t(300),
+        );
+        assert_eq!(st.adjustments.noise_reduction_color, 0.0);
+        assert_eq!(st.adjustments.noise_reduction_detail, 0.5);
+
+        // Geklemmt wie jeder Regler.
+        let zu_gross =
+            serde_json::json!({ "noiseReductionColor": 1.7, "noiseReductionDetail": 1.7 });
+        st.apply_adjustments(&AdjustmentsInput::from_json(&zu_gross), t(600));
+        assert_eq!(st.adjustments.noise_reduction_color, 1.0);
+        assert_eq!(st.adjustments.noise_reduction_detail, 1.0);
+
+        // Aus einem fertigen Stand: beide Felder kommen mit.
+        let mut a = Adjustments::new_image();
+        a.noise_reduction_color = 0.25;
+        a.noise_reduction_detail = 0.1;
+        let i = AdjustmentsInput::from(&a);
+        assert_eq!(i.desktop, [Some(0.25), Some(0.1)]);
+        st.apply_adjustments(&i, t(900));
+        assert_eq!(st.adjustments, a);
     }
 
     #[test]

@@ -10,7 +10,8 @@ use crate::validate::{Validate, ValidationError, check_range};
 
 // ----- Regler -----
 
-/// Die 14 skalaren Regler. serde-Namen = Wire-Namen.
+/// Die 14 skalaren Web-Regler plus die 2 Desktop-Regler (N5, Ruling 6).
+/// serde-Namen = Wire-Namen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum AdjustmentKey {
@@ -28,6 +29,10 @@ pub enum AdjustmentKey {
     NoiseReduction,
     HighlightRecovery,
     LocalContrast,
+    /// Desktop (N5): Farbrauschen; das Web rendert es nicht.
+    NoiseReductionColor,
+    /// Desktop (N5): Detailschutz beim Luminanz-Entrauschen; das Web rendert es nicht.
+    NoiseReductionDetail,
 }
 
 impl AdjustmentKey {
@@ -50,6 +55,30 @@ impl AdjustmentKey {
         Self::LocalContrast,
     ];
 
+    /// Die 2 Desktop-Regler (= `DESKTOP_ADJUSTMENTS`), nicht in `ALL`/`ADJUSTMENTS`
+    /// (die TS-Vektoren und das Web kennen nur die 14).
+    pub const DESKTOP: [AdjustmentKey; 2] = [Self::NoiseReductionColor, Self::NoiseReductionDetail];
+
+    /// Alle 16 Regler: `ALL`, dann `DESKTOP`.
+    pub const EVERY: [AdjustmentKey; 16] = [
+        Self::Exposure,
+        Self::Contrast,
+        Self::Highlights,
+        Self::Shadows,
+        Self::Whites,
+        Self::Blacks,
+        Self::HighlightRecovery,
+        Self::Temperature,
+        Self::Tint,
+        Self::Vibrance,
+        Self::Saturation,
+        Self::Sharpness,
+        Self::NoiseReduction,
+        Self::LocalContrast,
+        Self::NoiseReductionColor,
+        Self::NoiseReductionDetail,
+    ];
+
     pub const fn wire_name(self) -> &'static str {
         match self {
             Self::Exposure => "exposure",
@@ -66,14 +95,16 @@ impl AdjustmentKey {
             Self::NoiseReduction => "noiseReduction",
             Self::HighlightRecovery => "highlightRecovery",
             Self::LocalContrast => "localContrast",
+            Self::NoiseReductionColor => "noiseReductionColor",
+            Self::NoiseReductionDetail => "noiseReductionDetail",
         }
     }
 
     pub fn from_wire(s: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|k| k.wire_name() == s)
+        Self::EVERY.into_iter().find(|k| k.wire_name() == s)
     }
 
-    /// Index in `ALL` bzw. `ADJUSTMENTS`.
+    /// Index in `EVERY`: 0..14 = `ALL` bzw. `ADJUSTMENTS`, 14..16 = `DESKTOP`.
     const fn ui_index(self) -> usize {
         match self {
             Self::Exposure => 0,
@@ -90,12 +121,19 @@ impl AdjustmentKey {
             Self::Sharpness => 11,
             Self::NoiseReduction => 12,
             Self::LocalContrast => 13,
+            Self::NoiseReductionColor => 14,
+            Self::NoiseReductionDetail => 15,
         }
     }
 
-    /// Gegenstueck zu `getAdjustment` (total, das Enum kennt keine Unbekannten).
+    /// Gegenstueck zu `getAdjustment` (total ueber alle 16, das Enum kennt
+    /// keine Unbekannten).
     pub fn definition(self) -> &'static AdjustmentDefinition {
-        &ADJUSTMENTS[self.ui_index()]
+        let i = self.ui_index();
+        match ADJUSTMENTS.get(i) {
+            Some(d) => d,
+            None => &DESKTOP_ADJUSTMENTS[i - ADJUSTMENTS.len()],
+        }
     }
 }
 
@@ -267,6 +305,36 @@ pub static ADJUSTMENTS: [AdjustmentDefinition; 14] = [
         "Mid-Frequenz-Kontrast. Positiv hebt Hauttextur und Wolkenstruktur, negativ glättet (Soft-Look). RawTherapee-Clarity-äquivalent.",
     ),
 ];
+
+/// Die 2 Desktop-Regler (N5, `DESKTOP_ADJUSTMENTS` in TS). Texte byteweise aus der TS-Quelle.
+pub static DESKTOP_ADJUSTMENTS: [AdjustmentDefinition; 2] = [
+    def(
+        K::NoiseReductionColor,
+        "Farbe",
+        Detail,
+        0.0,
+        1.0,
+        "Entfernt Farbrauschen (bunte Flecken), ohne Kanten zu verschmieren.",
+    ),
+    AdjustmentDefinition {
+        default: DEFAULT_NOISE_REDUCTION_DETAIL,
+        ..def(
+            K::NoiseReductionDetail,
+            "Detail",
+            Detail,
+            0.0,
+            1.0,
+            "Schützt feine Strukturen beim Luminanz-Entrauschen. Höher = mehr Detail, aber auch mehr Restrauschen. Wirkt nur mit Luminanz über 0.",
+        )
+    },
+];
+
+/// Standard von `noiseReductionDetail` (fehlendes Feld, neues Bild).
+pub const DEFAULT_NOISE_REDUCTION_DETAIL: f64 = 0.5;
+
+fn default_noise_reduction_detail() -> f64 {
+    DEFAULT_NOISE_REDUCTION_DETAIL
+}
 
 /// Wie `adjustmentsByGroup`: Gruppen in Reihenfolge des ersten Auftretens.
 pub fn adjustments_by_group() -> [(AdjustmentGroup, Vec<&'static AdjustmentDefinition>); 3] {
@@ -629,7 +697,8 @@ impl Validate for ToneCurve {
 // ----- Wire-Typ -----
 
 /// Slider-Werte eines Presets bzw. Edit-States. Feldreihenfolge = Wire-
-/// Reihenfolge (Pydantic). Fehlende Skalare sind 0, fehlende Optionen `None`;
+/// Reihenfolge (Pydantic). Fehlende Skalare sind 0 (`noiseReductionDetail`
+/// 0,5), fehlende Optionen `None`;
 /// `None` wird als `null` geschrieben, nie weggelassen. Bewusst ohne
 /// `Default` (PV `None` oder `V2` waere mehrdeutig): `new_image()` nutzen.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -664,6 +733,12 @@ pub struct Adjustments {
     pub highlight_recovery: f64,
     #[serde(default)]
     pub local_contrast: f64,
+    /// Desktop (N5): Entrauschen Farbe, 0..1.
+    #[serde(default)]
+    pub noise_reduction_color: f64,
+    /// Desktop (N5): Entrauschen Detail, 0..1, Standard 0,5.
+    #[serde(default = "default_noise_reduction_detail")]
+    pub noise_reduction_detail: f64,
     #[serde(default)]
     pub process_version: Option<ProcessVersion>,
     #[serde(default)]
@@ -673,7 +748,8 @@ pub struct Adjustments {
 }
 
 impl Adjustments {
-    /// `defaultAdjustments()`: alle Regler 0, PV2, ohne HSL und Kurve.
+    /// `defaultAdjustments()`: alle Regler 0 (`noiseReductionDetail` 0,5), PV2,
+    /// ohne HSL und Kurve.
     pub fn new_image() -> Self {
         Self {
             exposure: 0.0,
@@ -690,6 +766,8 @@ impl Adjustments {
             noise_reduction: 0.0,
             highlight_recovery: 0.0,
             local_contrast: 0.0,
+            noise_reduction_color: 0.0,
+            noise_reduction_detail: DEFAULT_NOISE_REDUCTION_DETAIL,
             process_version: Some(CURRENT_PROCESS_VERSION),
             hsl: None,
             tone_curve: None,
@@ -712,6 +790,8 @@ impl Adjustments {
             K::NoiseReduction => &mut self.noise_reduction,
             K::HighlightRecovery => &mut self.highlight_recovery,
             K::LocalContrast => &mut self.local_contrast,
+            K::NoiseReductionColor => &mut self.noise_reduction_color,
+            K::NoiseReductionDetail => &mut self.noise_reduction_detail,
         }
     }
 
@@ -731,6 +811,8 @@ impl Adjustments {
             K::NoiseReduction => self.noise_reduction,
             K::HighlightRecovery => self.highlight_recovery,
             K::LocalContrast => self.local_contrast,
+            K::NoiseReductionColor => self.noise_reduction_color,
+            K::NoiseReductionDetail => self.noise_reduction_detail,
         }
     }
 
@@ -743,7 +825,7 @@ impl Adjustments {
 impl Validate for Adjustments {
     /// Pydantic-Grenzen (inklusiv, nur endliche Werte), dann HSL, dann Kurve.
     fn validate(&self) -> Result<(), ValidationError> {
-        for d in &ADJUSTMENTS {
+        for d in ADJUSTMENTS.iter().chain(&DESKTOP_ADJUSTMENTS) {
             check_range(
                 || d.key.wire_name().to_owned(),
                 self.get(d.key),

@@ -4,6 +4,9 @@ import json
 from pathlib import Path
 from typing import get_args
 
+import pytest
+from pydantic import ValidationError
+
 from app.schemas import (
     HSL_CHANNEL_NAMES,
     Adjustments,
@@ -21,6 +24,8 @@ SCALAR_FIELDS = (
     "vibrance", "saturation",
     "sharpness", "noiseReduction",
     "highlightRecovery", "localContrast",
+    # N5 (Desktop): optional mit Default, nicht in "required".
+    "noiseReductionColor", "noiseReductionDetail",
 )
 
 
@@ -110,3 +115,22 @@ def test_process_version_schema_matches_pydantic():
     assert sorted(enum) == sorted(get_args(literal_args))
     assert prop["default"] is None and field.default is None
     assert "processVersion" not in schema["required"]
+
+
+def test_desktop_fields_optional():
+    # N5: alte Edit-States/Presets ohne die zwei Desktop-Felder bleiben gueltig.
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+    for name, default in (("noiseReductionColor", 0), ("noiseReductionDetail", 0.5)):
+        assert name not in schema["required"], name
+        assert schema["properties"][name]["default"] == default, name
+        assert Adjustments.model_fields[name].default == default, name
+    adj = Adjustments.model_validate({"exposure": 0.5})
+    assert adj.noiseReductionColor == 0
+    assert adj.noiseReductionDetail == 0.5
+    dumped = adj.model_dump(by_alias=True)
+    assert dumped["noiseReductionColor"] == 0
+    assert dumped["noiseReductionDetail"] == 0.5
+    for bad in ({"noiseReductionDetail": 1.5}, {"noiseReductionDetail": -0.1},
+                {"noiseReductionColor": 1.5}):
+        with pytest.raises(ValidationError):
+            Adjustments.model_validate(bad)
