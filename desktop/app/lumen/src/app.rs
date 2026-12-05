@@ -3072,6 +3072,12 @@ impl<R: Renderer> PanelHost for LumenApp<R> {
         if let Some(k) = AdjustmentKey::from_wire(p) {
             let d = k.definition();
             let v = self.state.adjustments.get(k);
+            // Luminanz-Entrauschen: App-Text statt TS-Text (Ruling 7).
+            let (label, tooltip) = if k == AdjustmentKey::NoiseReduction {
+                (strings::NR_LUMA, strings::NR_LUMA_TOOLTIP)
+            } else {
+                (d.label, d.tooltip)
+            };
             return ParamView {
                 value: v,
                 spec: SliderSpec::from(d),
@@ -3080,8 +3086,8 @@ impl<R: Renderer> PanelHost for LumenApp<R> {
                 value_text: format_adjustment_value(k, v),
                 a11y_value: None,
                 choices: None,
-                label: Cow::Borrowed(d.label),
-                tooltip: Some(Cow::Borrowed(d.tooltip)),
+                label: Cow::Borrowed(label),
+                tooltip: Some(Cow::Borrowed(tooltip)),
             };
         }
         if let Some((a, c)) = parse_hsl_param(p) {

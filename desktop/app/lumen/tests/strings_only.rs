@@ -281,3 +281,25 @@ fn ui_texte_nur_in_strings() {
         treffer.join("\n")
     );
 }
+
+/// Reglertexte kommen aus `AdjustmentDefinition`; die eine Ausnahme
+/// (Luminanz-Entrauschen, Ruling 7) nennt der Modul-Kommentar von
+/// `strings.rs`, und `NR_LUMA`/`NR_LUMA_TOOLTIP` stehen dort.
+#[test]
+fn ausnahme_luminanz_im_modulkommentar() {
+    let quelle =
+        std::fs::read_to_string(common::repo_root().join("desktop/app/lumen/src/strings.rs"))
+            .unwrap();
+    let kopf: String = quelle
+        .lines()
+        .take_while(|l| l.starts_with("//!"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for name in ["NR_LUMA", "NR_LUMA_TOOLTIP", "noiseReduction"] {
+        assert!(
+            kopf.contains(name),
+            "{name} fehlt im Modul-Kommentar:\n{kopf}"
+        );
+    }
+    assert!(lumen::strings::all().contains(&lumen::strings::NR_LUMA));
+}

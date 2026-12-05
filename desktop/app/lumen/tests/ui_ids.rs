@@ -61,6 +61,7 @@ const BEARBEITBAR: &[&str] = &[
     ids::SECTION_COLOR_TOGGLE,
     ids::SECTION_HSL_TOGGLE,
     ids::SECTION_CURVE_TOGGLE,
+    ids::SECTION_DETAIL_TOGGLE,
     ids::HSL_PANEL,
     ids::HSL_RESET,
     ids::TONE_CURVE_PANEL,
@@ -461,8 +462,8 @@ fn ids_bearbeitbar() {
             .collect();
     assert_eq!(
         params.len(),
-        10 + 8 + 1 + 4,
-        "Licht, Farbe, HSL-Achse, Begradigen, Objektiv (Lokal leer): {params:?}"
+        11 + 8 + 5 + 1 + 4,
+        "Licht, Farbe, HSL-Achse, Detail, Begradigen, Objektiv (Lokal leer): {params:?}"
     );
     let mut alle: Vec<String> = BEARBEITBAR
         .iter()
@@ -481,6 +482,19 @@ fn ids_bearbeitbar() {
     alle.push(ids::tone_curve_point(0));
     alle.push(ids::tone_curve_point(1));
     assert!(alle.contains(&ids::slider(AdjustmentKey::Exposure)));
+    // N5: alle Detail-Regler und „Lichter retten“, auch die zwei Desktop-Regler.
+    for k in [
+        AdjustmentKey::HighlightRecovery,
+        AdjustmentKey::Sharpness,
+        AdjustmentKey::LocalContrast,
+        AdjustmentKey::NoiseReduction,
+        AdjustmentKey::NoiseReductionDetail,
+        AdjustmentKey::NoiseReductionColor,
+    ] {
+        for id in [ids::slider(k), ids::slider_value(k), ids::slider_thumb(k)] {
+            assert!(alle.contains(&id), "{id}");
+        }
+    }
     t.pruefe(&alle);
 }
 

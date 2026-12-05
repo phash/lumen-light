@@ -267,3 +267,44 @@ fn entrauschen_ueber_app_pfad() {
     let zurueck = render_und_lies(&mut h);
     assert!(zurueck.rgba == ohne.rgba, "Luminanz 0 nicht bytegleich");
 }
+
+/// N5 Task 10: `highlight-recovery-max`, `sharpness-max`,
+/// `local-contrast-max` ueber `PanelHost::set` (wie ein Regler in der
+/// Seitenleiste) -> GPU -> Golden mit dE wie N3. Grundstand `neutral-pv2`
+/// per `apply_adjustments`, dann nur der N5-Regler ueber den Wirt.
+#[test]
+fn n5_goldens_ueber_regler() {
+    use lumen::ui::panels::{Gesture, PanelHost};
+    use lumen_core::adjustments::AdjustmentKey;
+
+    let Some((_tmp, pfad)) = quelle_als_png("render-path-n5") else {
+        return;
+    };
+    let mut h = app_bearbeitbar(pfad);
+    let (modus, grenze) = golden::de_aus_env();
+    let mut results = Vec::new();
+    for (set, key) in [
+        ("highlight-recovery-max", AdjustmentKey::HighlightRecovery),
+        ("sharpness-max", AdjustmentKey::Sharpness),
+        ("local-contrast-max", AdjustmentKey::LocalContrast),
+    ] {
+        h.state_mut()
+            .apply_adjustments(&AdjustmentsInput::from_json(&set_json("neutral-pv2")));
+        let soll = set_json(set);
+        let wert = soll[key.wire_name()].as_f64().unwrap();
+        assert!(wert > 0.0, "{set}");
+        h.state_mut().set(key.wire_name(), wert, Gesture::Press);
+        for k in AdjustmentKey::ALL {
+            assert_eq!(
+                h.state().state().adjustments.get(k),
+                soll[k.wire_name()].as_f64().unwrap(),
+                "{set}: {k:?}"
+            );
+        }
+        let daten = render_und_lies(&mut h);
+        results.push(vergleiche_set(set, &daten));
+    }
+    golden::drucke_tabelle(&results, modus, grenze);
+    assert_eq!(results.len(), 3, "Vergleiche");
+    golden::pruefe_gates(&results, modus, grenze);
+}

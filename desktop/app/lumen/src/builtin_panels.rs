@@ -1,6 +1,7 @@
 //! Eingebaute Sektionen der Seitenleiste als `PanelDesc`-Daten (Spec
 //! „Seitenleiste“, „Plugin-Nahtstellen“): Licht, Farbe, Lokal (gewaehlte
-//! Maske), Farben (HSL), Tonkurve, Geometrie, Objektiv, Ort `editor.right`.
+//! Maske), Farben (HSL), Tonkurve, Detail, Geometrie, Objektiv, Ort
+//! `editor.right`.
 //! Gezeichnet werden sie vom selben `DeclarativePanel` wie spaeter
 //! Plugin-Panels.
 //!
@@ -9,7 +10,8 @@
 //! `describe_affects` geaendert hat. HSL-Achse ueber den UI-Param
 //! `builtin.hsl.axis`, PV1-Hinweis ueber `processVersion`, Art der
 //! gewaehlten Maske ueber `builtin.mask.kind`, Objektiv-Status ueber
-//! `builtin.lens.status`.
+//! `builtin.lens.status`, aktiver Detail-Regler (Entrauschen) ueber
+//! `noiseReduction`.
 //!
 //! Sichtbarkeit und Kopfzeilen-Art sind Host-Felder (`BuiltinPanel::chrome`,
 //! `shown`), keine `PanelDesc`-Felder (Spec „Seitenleiste“, Entscheidung 29).
@@ -38,12 +40,23 @@ pub mod panel_id {
     pub const COLOR: &str = "builtin.color";
     pub const HSL: &str = "builtin.hsl";
     pub const CURVE: &str = "builtin.curve";
+    /// Detail (N5): Schaerfen, Klarheit, Entrauschen.
+    pub const DETAIL: &str = "builtin.detail";
     /// Lokal-Panel der gewaehlten Maske (ohne Kopfzeile, nur mit Auswahl).
     pub const MASKS_LOCAL: &str = "builtin.masks.local";
     pub const GEOMETRY: &str = "builtin.geometry";
     pub const LENS: &str = "builtin.lens";
     /// In Reihenfolge der Seitenleiste (`after`-Kette).
-    pub const ALL: [&str; 7] = [LIGHT, COLOR, MASKS_LOCAL, HSL, CURVE, GEOMETRY, LENS];
+    pub const ALL: [&str; 8] = [
+        LIGHT,
+        COLOR,
+        MASKS_LOCAL,
+        HSL,
+        CURVE,
+        DETAIL,
+        GEOMETRY,
+        LENS,
+    ];
 }
 
 /// Param-IDs ausserhalb der Regler (Regler = Wire-Name, z. B. `exposure`).
@@ -373,15 +386,29 @@ pub mod panel_cmd {
     pub const ALL: [&str; 1] = [RESET_HSL];
 }
 
-/// Regler der Sektion Licht (ohne „Lichter retten“, Spec „Seitenleiste“).
-pub const LIGHT_KEYS: [AdjustmentKey; 6] = [
+/// Regler der Sektion Licht, „Lichter retten“ nach Schwarz (N5).
+pub const LIGHT_KEYS: [AdjustmentKey; 7] = [
     AdjustmentKey::Exposure,
     AdjustmentKey::Contrast,
     AdjustmentKey::Highlights,
     AdjustmentKey::Shadows,
     AdjustmentKey::Whites,
     AdjustmentKey::Blacks,
+    AdjustmentKey::HighlightRecovery,
 ];
+
+/// Regler der Sektion Detail (N5, Builder-Ruling 7): Schaerfen, Klarheit,
+/// dann unter „Entrauschen“ Luminanz, Detail, Farbe.
+pub const DETAIL_KEYS: [AdjustmentKey; 5] = [
+    AdjustmentKey::Sharpness,
+    AdjustmentKey::LocalContrast,
+    AdjustmentKey::NoiseReduction,
+    AdjustmentKey::NoiseReductionDetail,
+    AdjustmentKey::NoiseReductionColor,
+];
+
+/// Luminanz-Entrauschen ab hier aktiv (wie die Stufen-Schwelle im Shader).
+const NOISE_REDUCTION_ACTIVE: f64 = 0.001;
 
 /// Regler der Sektion Farbe.
 pub const COLOR_KEYS: [AdjustmentKey; 4] = [
@@ -505,7 +532,7 @@ impl ParamValues {
     /// bleiben, wie sie sind.
     pub fn sync_from_state(&mut self, s: &EditorState) {
         let adj = &s.adjustments;
-        for k in AdjustmentKey::ALL {
+        for k in AdjustmentKey::EVERY {
             self.set(k.wire_name(), adj.get(k));
         }
         match adj.process_version {
@@ -611,8 +638,8 @@ const fn klappbar(
     }
 }
 
-/// Die sieben eingebauten Panels in der Reihenfolge der Seitenleiste.
-pub fn all() -> [BuiltinPanel; 7] {
+/// Die acht eingebauten Panels in der Reihenfolge der Seitenleiste.
+pub fn all() -> [BuiltinPanel; 8] {
     [
         klappbar(panel_id::LIGHT, &[param::PROCESS_VERSION], describe_light),
         klappbar(panel_id::COLOR, &[], describe_color),
@@ -625,6 +652,7 @@ pub fn all() -> [BuiltinPanel; 7] {
         },
         klappbar(panel_id::HSL, &[param::HSL_AXIS], describe_hsl),
         klappbar(panel_id::CURVE, &[], describe_curve),
+        klappbar(panel_id::DETAIL, &[NOISE_REDUCTION_PARAM], describe_detail),
         klappbar(panel_id::GEOMETRY, &[], describe_geometry),
         klappbar(panel_id::LENS, &[param::LENS_STATUS], describe_lens),
     ]
@@ -666,7 +694,7 @@ fn panel(id: &str, title: &str, after: Option<&str>, nodes: Vec<Node>) -> PanelD
 }
 
 /// Licht: PV1-Hinweis mit Knopf (vorhanden genau bei `processVersion == 1`,
-/// wie `EditorSidebar.tsx:229`), dann sechs Regler.
+/// wie `EditorSidebar.tsx:229`), dann sieben Regler („Lichter retten“ zuletzt).
 fn describe_light(p: &ParamValues, _s: &EditorState) -> PanelDesc {
     let mut nodes = Vec::new();
     if p.get(param::PROCESS_VERSION) == Some(1.0) {
@@ -745,6 +773,35 @@ fn describe_geometry(_p: &ParamValues, _s: &EditorState) -> PanelDesc {
     panel(
         panel_id::GEOMETRY,
         strings::SECTION_GEOMETRY,
+        Some(panel_id::DETAIL),
+        nodes,
+    )
+}
+
+/// Param `noiseReduction` (`describe_affects` von Detail).
+const NOISE_REDUCTION_PARAM: &str = "noiseReduction";
+
+/// Detail: Schaerfen, Klarheit, Ueberschrift „Entrauschen“, Luminanz,
+/// Detail (aus, solange Luminanz <= 0,001), Farbe.
+fn describe_detail(p: &ParamValues, _s: &EditorState) -> PanelDesc {
+    let luminanz = p.get(NOISE_REDUCTION_PARAM).unwrap_or(0.0);
+    let regler = |k: AdjustmentKey| node(slider(k.wire_name(), None));
+    let nodes = vec![
+        regler(AdjustmentKey::Sharpness),
+        regler(AdjustmentKey::LocalContrast),
+        node(Widget::Label {
+            text: text(strings::DETAIL_NOISE_HEADING),
+        }),
+        regler(AdjustmentKey::NoiseReduction),
+        Node {
+            enabled: luminanz > NOISE_REDUCTION_ACTIVE,
+            ..regler(AdjustmentKey::NoiseReductionDetail)
+        },
+        regler(AdjustmentKey::NoiseReductionColor),
+    ];
+    panel(
+        panel_id::DETAIL,
+        strings::SECTION_DETAIL,
         Some(panel_id::CURVE),
         nodes,
     )
@@ -811,7 +868,7 @@ fn describe_curve(_p: &ParamValues, _s: &EditorState) -> PanelDesc {
 /// Letzte Beschreibung je Panel; `describe` laeuft nur, wenn sich ein Param
 /// aus `describe_affects` geaendert hat (oder beim ersten Mal).
 pub struct PanelCache {
-    panels: [BuiltinPanel; 7],
+    panels: [BuiltinPanel; 8],
     entries: Vec<CacheEntry>,
     /// Darstellung je Panel (gleiche Reihenfolge), aus `update`.
     sections: Vec<SectionView>,
@@ -969,10 +1026,12 @@ mod tests {
                 strings::LOCAL_TITLE,
                 strings::SECTION_HSL,
                 strings::SECTION_CURVE,
+                strings::SECTION_DETAIL,
                 strings::SECTION_GEOMETRY,
                 strings::SECTION_LENS,
             ]
         );
+        assert_eq!(panels.len(), 8);
         // Host-Felder: nur das Lokal-Panel ist ohne Kopfzeile und nur mit
         // Auswahl sichtbar.
         for x in &panels {
@@ -996,23 +1055,6 @@ mod tests {
             assert_eq!(d.location, PanelLocation::EditorRight);
             assert_eq!(d.after, vorher);
             vorher = Some(d.id.clone());
-            for n in &d.nodes {
-                if let Some(l) = n.widget.label() {
-                    for verboten in ["Detail", "Lichter retten"] {
-                        assert!(!l.en.contains(verboten), "{verboten} in {}", d.id);
-                    }
-                }
-                if let Widget::Slider { param, .. } = &n.widget {
-                    for k in [
-                        AdjustmentKey::HighlightRecovery,
-                        AdjustmentKey::Sharpness,
-                        AdjustmentKey::NoiseReduction,
-                        AdjustmentKey::LocalContrast,
-                    ] {
-                        assert_ne!(param, k.wire_name(), "N5-Regler in {}", d.id);
-                    }
-                }
-            }
         }
         assert_eq!(
             regler(&beschreibe(panel_id::LIGHT, &p)),
@@ -1022,6 +1064,106 @@ mod tests {
             regler(&beschreibe(panel_id::COLOR, &p)),
             COLOR_KEYS.map(|k| k.wire_name().to_owned())
         );
+        assert_eq!(LIGHT_KEYS.len(), 7);
+        assert_eq!(LIGHT_KEYS[6], AdjustmentKey::HighlightRecovery);
+        assert_eq!(
+            regler(&beschreibe(panel_id::DETAIL, &p)),
+            DETAIL_KEYS.map(|k| k.wire_name().to_owned())
+        );
+    }
+
+    /// Die vier N5-Regler und die zwei Desktop-Regler stehen in genau einem
+    /// Panel: „Lichter retten“ in Licht, die uebrigen in Detail.
+    #[test]
+    fn n5_regler_genau_einmal() {
+        let s = EditorState::new();
+        let mut p = params(&s);
+        for achse in HslAxisKind::ALL {
+            p.set(param::HSL_AXIS, axis_value(achse));
+            for k in [
+                AdjustmentKey::HighlightRecovery,
+                AdjustmentKey::Sharpness,
+                AdjustmentKey::LocalContrast,
+                AdjustmentKey::NoiseReduction,
+                AdjustmentKey::NoiseReductionDetail,
+                AdjustmentKey::NoiseReductionColor,
+            ] {
+                let wo: Vec<&str> = all()
+                    .iter()
+                    .filter(|x| regler(&(x.describe)(&p, &s)).contains(&k.wire_name().to_owned()))
+                    .map(|x| x.id)
+                    .collect();
+                let soll = if k == AdjustmentKey::HighlightRecovery {
+                    panel_id::LIGHT
+                } else {
+                    panel_id::DETAIL
+                };
+                assert_eq!(wo, [soll], "{k:?}");
+            }
+        }
+        // Detail: Schaerfen, Klarheit, Ueberschrift Entrauschen, drei Regler.
+        assert_eq!(
+            inhalt(&beschreibe(panel_id::DETAIL, &p)),
+            [
+                "slider:sharpness".to_owned(),
+                "slider:localContrast".to_owned(),
+                format!("label:{}", strings::DETAIL_NOISE_HEADING),
+                "slider:noiseReduction".to_owned(),
+                "slider:noiseReductionDetail".to_owned(),
+                "slider:noiseReductionColor".to_owned(),
+            ]
+        );
+        let detail = all()
+            .into_iter()
+            .find(|x| x.id == panel_id::DETAIL)
+            .unwrap();
+        assert_eq!(detail.describe_affects, ["noiseReduction"]);
+        assert_eq!(detail.chrome, SectionChrome::Collapsible);
+    }
+
+    /// Der Detail-Regler ist aus, solange Luminanz <= 0,001 ist.
+    #[test]
+    fn detail_regler_aus_ohne_luminanz() {
+        let mut s = EditorState::new();
+        let aktiv = |s: &EditorState| {
+            let d = beschreibe(panel_id::DETAIL, &params(s));
+            d.nodes
+                .iter()
+                .find(|n| {
+                    matches!(&n.widget, Widget::Slider { param, .. } if param == "noiseReductionDetail")
+                })
+                .map(|n| n.enabled)
+                .unwrap()
+        };
+        assert!(!aktiv(&s), "Luminanz 0");
+        s.set_adjustment(AdjustmentKey::NoiseReduction, 0.001, Millis(0));
+        assert!(!aktiv(&s), "Luminanz 0,001");
+        s.set_adjustment(AdjustmentKey::NoiseReduction, 0.3, Millis(10));
+        assert!(aktiv(&s), "Luminanz 0,3");
+        // Alle anderen Knoten sind immer aktiv.
+        let d = beschreibe(panel_id::DETAIL, &params(&EditorState::new()));
+        let aus = d.nodes.iter().filter(|n| !n.enabled).count();
+        assert_eq!(aus, 1);
+        // `describe` laeuft bei Aenderung der Luminanz neu.
+        let mut cache = PanelCache::new();
+        let mut s = EditorState::new();
+        cache.update(&params(&s), &s);
+        s.set_adjustment(AdjustmentKey::NoiseReduction, 0.3, Millis(0));
+        cache.update(&params(&s), &s);
+        assert_eq!(cache.describe_calls(panel_id::DETAIL), 2);
+        s.set_adjustment(AdjustmentKey::NoiseReductionColor, 0.3, Millis(10));
+        cache.update(&params(&s), &s);
+        assert_eq!(cache.describe_calls(panel_id::DETAIL), 2, "Farbe");
+    }
+
+    /// `sync_from_state` traegt alle 16 Regler, auch die Desktop-Regler.
+    #[test]
+    fn params_mit_desktop_reglern() {
+        let p = params(&EditorState::new());
+        for k in AdjustmentKey::EVERY {
+            assert!(p.get(k.wire_name()).is_some(), "{k:?}");
+        }
+        assert_eq!(p.get("noiseReductionDetail"), Some(0.5));
     }
 
     /// Knoten eines Panels als kurze Liste: Regler-Param, Befehl, Auswahl,
