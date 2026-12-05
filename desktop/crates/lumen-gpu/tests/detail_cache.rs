@@ -16,7 +16,8 @@
 //!   (exakt in f32), `Hardware` gegen Hardware-Bilinear je Tap (wie GLSL;
 //!   die Gewichte der Hardware haben nur 8 Bit Subtexel-Genauigkeit, an
 //!   harten Kanten mit Schaerfen + lokalem Kontrast bis 3/255 gegen exakt).
-//!   Die jeweils andere Referenz wird nur berichtet.
+//!   Die jeweils andere Referenz wird nur berichtet. Auf DX12-WARP gilt fuer
+//!   `Hardware` die exakte Referenz bis 3/255 (Task 11, `hw_gegen_exakt`).
 //! - Der Pass laeuft nur bei neuer Quelle (Quell-ID) oder Groesse; Regler
 //!   und Bypass loesen ihn nicht aus.
 
@@ -320,6 +321,41 @@ fn referenzen<'a>(
     }
 }
 
+/// Name des DX12-Software-Adapters (Windows-VM).
+const WARP: &str = "Microsoft Basic Render Driver";
+
+/// Grenze `Hardware` gegen exakt (8 Bit Subtexel-Gewichte, Ruling Task 8b).
+const HW_GEGEN_EXAKT: u8 = 3;
+
+/// Auf WARP rundet der Hardware-Filter einen Cache-Abgriff anders als 25
+/// Abgriffe der Quelle (Task 11: am Rand bis 3/255, innen ein Pixel 31/255
+/// im direkten Hardware-Pfad, beide Cache-Wege dort bis 1/255 an exakt).
+/// Dort gilt fuer `Hardware` die exakte Referenz mit `HW_GEGEN_EXAKT`, der
+/// direkte Hardware-Pfad wird nur berichtet. `Load4` bleibt ueberall bei
+/// 1/255 gegen exakt (Ruling 14).
+fn hw_gegen_exakt(gpu: &Gpu, weg: DetailFilter) -> bool {
+    weg == DetailFilter::Hardware && gpu.adapter_info.name.contains(WARP)
+}
+
+/// Prueft Cache `a` gegen die Referenz `r` (bis 1/255) bzw. auf WARP mit
+/// `Hardware` gegen die exakte Referenz (`andere` = exakt, bis
+/// `HW_GEGEN_EXAKT`). Liefert die gepruefte Abweichung und ihren Pixel.
+fn pruefe_abweichung(
+    gpu: &Gpu,
+    weg: DetailFilter,
+    a: &[u8],
+    r: &[u8],
+    andere: &[u8],
+) -> (u8, usize, u8) {
+    if hw_gegen_exakt(gpu, weg) {
+        let (d, i) = max_abweichung(a, andere);
+        (d, i, HW_GEGEN_EXAKT)
+    } else {
+        let (d, i) = max_abweichung(a, r);
+        (d, i, 1)
+    }
+}
+
 fn mit_geometrie(p: &DevelopParams, g: &Geometry) -> DevelopParams {
     p.clone().with_geometry(g.clone())
 }
@@ -350,16 +386,18 @@ fn cache_gleich_direkt_innen() {
                 let h = andere_dev
                     .render_to_rgba8(gpu, &src, &p)
                     .expect("andere Interpolation");
-                let (d, i) = max_abweichung(&a, &r);
+                let (dr, ir) = max_abweichung(&a, &r);
                 let (dh, _) = max_abweichung(&a, &h);
                 eprintln!(
-                    "innen {weg:?} {set} {gname}: gegen Referenz max {d} (Pixel {i}); \
+                    "innen {weg:?} {set} {gname}: gegen Referenz max {dr} (Pixel {ir}); \
                      gegen die andere Interpolation max {dh} p99 {}",
                     p99(&a, &h)
                 );
+                let (d, i, grenze) = pruefe_abweichung(gpu, weg, &a, &r, &h);
                 assert!(
-                    d <= 1,
-                    "{weg:?} {set} {gname}: Cache gegen Referenz {d}/255 an Pixel {i}"
+                    d <= grenze,
+                    "{weg:?} {set} {gname}: Cache gegen Referenz {d}/255 an Pixel {i} \
+                     (Grenze {grenze})"
                 );
             }
         }
@@ -464,16 +502,17 @@ fn cache_gleich_direkt_rand() {
                     let hw = andere_dev
                         .render_to_rgba8(gpu, &src, &p)
                         .expect("andere Interpolation");
-                    let (d, i) = max_abweichung(&o, &r);
+                    let (d, i, grenze) = pruefe_abweichung(gpu, weg, &o, &r, &hw);
                     assert!(
-                        d <= 1,
+                        d <= grenze,
                         "{weg:?} {w}x{h} {gname} s {s} lc {lc}: Cache gegen Referenz {d}/255 \
-                         an Pixel {i} (Cache {:?}, Referenz {:?}, andere Interpolation {:?})",
+                         (Grenze {grenze}) an Pixel {i} (Cache {:?}, Referenz {:?}, \
+                         andere Interpolation {:?})",
                         &o[i * 4..i * 4 + 4],
                         &r[i * 4..i * 4 + 4],
                         &hw[i * 4..i * 4 + 4]
                     );
-                    gesamt_max = gesamt_max.max(d);
+                    gesamt_max = gesamt_max.max(max_abweichung(&o, &r).0);
                     glsl_max = glsl_max.max(max_abweichung(&o, &hw).0);
                     faelle += 1;
                 }

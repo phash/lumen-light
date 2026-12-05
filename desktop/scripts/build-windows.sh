@@ -74,10 +74,13 @@ for line in sys.stdin:
 )
 [ "${#TEST_EXES[@]}" -gt 0 ] || { echo "keine Testbinaries gefunden" >&2; exit 1; }
 # Pflicht-Testbinaries (N4: Varianten, Maskenstufe, Masken-Koeffizienten,
-# Masken-Wirkungstextur, Goldens, Selbsttest-Prozess): fehlt eines, wuerde
-# Windows es still nicht pruefen.
+# Masken-Wirkungstextur, Goldens, Selbsttest-Prozess; N5: Regler 0 bitgleich,
+# Detail-Cache, Entrauschen, Entrauschen-Qualitaet/-Paritaet/-Sicht): fehlt eines,
+# wuerde Windows es still nicht pruefen.
 PFLICHT_TESTS=(lumen-gpu_variants lumen-gpu_masks_stage lumen-gpu_mask_coeffs lumen-gpu_mask_effect
-    lumen-gpu_goldens lumen_selftest_run)
+    lumen-gpu_goldens lumen_selftest_run
+    lumen-gpu_regler_null lumen-gpu_detail_cache lumen-gpu_denoise lumen-gpu_denoise_quality
+    lumen-gpu_denoise_parity lumen-gpu_denoise_sicht)
 for t in "${PFLICHT_TESTS[@]}"; do
     da=0
     for line in "${TEST_EXES[@]}"; do
@@ -88,7 +91,7 @@ done
 
 echo "== share/ zusammenstellen"
 # Nur generierte Inhalte loeschen, .gitignore bleibt.
-rm -rf "${SHARE:?}/bin" "${SHARE:?}/repo" "${SHARE:?}/install-result.txt" "${SHARE:?}/results"
+rm -rf "${SHARE:?}/bin" "${SHARE:?}/repo" "${SHARE:?}/install-result.txt" "${SHARE:?}/progress.log" "${SHARE:?}/results"
 mkdir -p "$SHARE/bin" "$SHARE/repo/tests-fixtures/raw-samples" "$SHARE/repo/tests-fixtures/test-samples" \
     "$SHARE/repo/desktop/crates/lumen-core/tests" "$SHARE/repo/desktop/crates/lumen-gpu/tests" \
     "$SHARE/repo/desktop/app/lumen" "$SHARE/repo/schemas"
@@ -121,6 +124,10 @@ find "$FIX/goldens" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort \
 (cd "$FIX/goldens" && find . -mindepth 2 -maxdepth 2 -name '*.png' -printf '%P\n' | sort | tr / '\\') \
     >"$SHARE/repo/tests-fixtures/goldens-png.expected"
 [ -s "$SHARE/repo/tests-fixtures/goldens-png.expected" ] || { echo "keine Golden-PNGs" >&2; exit 1; }
+# N5: Hohe-ISO-Sicht-Golden (Desktop-Referenz, Ruling 11). denoise_sicht SKIPt
+# auf WARP, die PNGs liegen trotzdem bei (gleicher Repo-Spiegel wie testbox).
+[ -d "$FIX/goldens-desktop" ] || { echo "goldens-desktop fehlt" >&2; exit 1; }
+cp -r "$FIX/goldens-desktop" "$SHARE/repo/tests-fixtures/"
 cp "$FIX/test-samples/gradient.jpg" "$SHARE/repo/tests-fixtures/test-samples/"
 # Ganzer Korpus laut Manifest (inkl. Nikon_Z6III_lossless/HE/HEstar): die
 # Korpus-Tests pruefen exakte Anzahlen. Fehlt eine Datei, bricht der Build ab,

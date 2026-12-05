@@ -549,6 +549,16 @@ fn time_denoise_only(
     Ok(timer.p50())
 }
 
+/// Entrauschen-Serien (`denoise_proxy`, `denoise_drag`, Vorpass-Diagnose)
+/// nur auf Hardware messen (Task 11): auf Software-Adaptern rechnet jeder der
+/// 4 x 205 Frames den ganzen Vorpass, die Gates sind dort ohnehin SKIP.
+fn entrauschen_serien_messen(adapter: &lumen_gpu::AdapterSummary) -> bool {
+    !adapter.software && adapter.device_type != wgpu::DeviceType::Cpu
+}
+
+/// Platzhalter einer nicht gemessenen Serie (Software-Adapter, Task 11).
+const NICHT_GEMESSEN: &str = "Software-Adapter, nicht gemessen";
+
 /// Ausgabeformat des Entwicklers wie in der App (`Rgba8Unorm`).
 const FRAME_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
@@ -563,7 +573,8 @@ const FRAME_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// (Maskenzug auf dem Proxy, nicht im Gate). Zuletzt N5: `detail` auf dem
 /// Proxy (Reglerzug, `detail_p95`), `denoise_proxy` (Proxy) und
 /// `denoise_drag` (Entrauschen-Ziehbild) mit Luminanz-Zug, dann die
-/// Vorpass-Diagnose auf beiden Groessen. Rauschmodell aus dem Proxy.
+/// Vorpass-Diagnose auf beiden Groessen (nur auf Hardware,
+/// `entrauschen_serien_messen`). Rauschmodell aus dem Proxy.
 pub fn bench_frame(gpu: &Gpu, proxy: &Rgb16Image) -> Result<FrameMeasure, String> {
     let a = frame_adjustments()?;
     let base = DevelopParams::from_adjustments(&a);
@@ -584,20 +595,37 @@ pub fn bench_frame(gpu: &Gpu, proxy: &Rgb16Image) -> Result<FrameMeasure, String
     // N5: Modell wie die App vor `Editable` (Ruling 3).
     let detail_params = frame_sets::detail(base, estimate_noise(proxy, NOISE_STRIDE));
     let detail = time_frames(gpu, &dev, proxy, &detail_params, Jitter::Exposure)?;
-    let denoise_proxy = time_frames(gpu, &dev, proxy, &detail_params, Jitter::NoiseReduction)?;
     // Entrauschen-Ziehbild (Ruling 15): ist es nicht kleiner als das
     // Ziehbild, rendert die App auf dem Ziehbild.
     let denoise_edge = DENOISE_DRAG_MAX_EDGE.min(drag_edge);
     let denoise_img = box_downscale(proxy, denoise_edge);
-    let denoise_drag = time_frames(
-        gpu,
-        &dev,
-        &denoise_img,
-        &detail_params,
-        Jitter::NoiseReduction,
-    )?;
-    let pass_proxy = time_denoise_only(gpu, &dev, proxy, &detail_params)?;
-    let pass_drag = time_denoise_only(gpu, &dev, &denoise_img, &detail_params)?;
+    let (denoise_proxy, denoise_drag, pass_proxy, pass_drag) =
+        if entrauschen_serien_messen(&gpu.adapter_summary()) {
+            (
+                Some(time_frames(
+                    gpu,
+                    &dev,
+                    proxy,
+                    &detail_params,
+                    Jitter::NoiseReduction,
+                )?),
+                Some(time_frames(
+                    gpu,
+                    &dev,
+                    &denoise_img,
+                    &detail_params,
+                    Jitter::NoiseReduction,
+                )?),
+                time_denoise_only(gpu, &dev, proxy, &detail_params)?,
+                time_denoise_only(gpu, &dev, &denoise_img, &detail_params)?,
+            )
+        } else {
+            (None, None, None, None)
+        };
+    let serie_oder_grund = |t: &Option<FrameTimes>| {
+        t.as_ref()
+            .map_or_else(|| json!({ "skipped": NICHT_GEMESSEN }), series_json)
+    };
     let json = json!({
             "proxy": [proxy.width, proxy.height],
             "renders": FRAME_RENDERS,
@@ -622,8 +650,8 @@ pub fn bench_frame(gpu: &Gpu, proxy: &Rgb16Image) -> Result<FrameMeasure, String
             "edit_maskpass": series_json(&edit_maskpass),
             "heavy_maskpass": series_json(&heavy_maskpass),
             "detail": series_json(&detail),
-            "denoise_proxy": series_json(&denoise_proxy),
-            "denoise_drag": series_json(&denoise_drag),
+            "denoise_proxy": serie_oder_grund(&denoise_proxy),
+            "denoise_drag": serie_oder_grund(&denoise_drag),
             "detail_set": DETAIL_DESC,
             "denoise_drag_edge": denoise_edge,
             "denoise_drag_proxy": [denoise_img.width, denoise_img.height],
@@ -642,8 +670,8 @@ pub fn bench_frame(gpu: &Gpu, proxy: &Rgb16Image) -> Result<FrameMeasure, String
         edit_maskpass_p95_ms: edit_maskpass.p95_ms,
         heavy_maskpass_p95_ms: heavy_maskpass.p95_ms,
         detail_p95_ms: detail.p95_ms,
-        denoise_drag_ms: denoise_drag.p95_ms,
-        denoise_proxy_ms: denoise_proxy.p95_ms,
+        denoise_drag_ms: denoise_drag.as_ref().and_then(|t| t.p95_ms),
+        denoise_proxy_ms: denoise_proxy.as_ref().and_then(|t| t.p95_ms),
         denoise_pass_proxy_ms: pass_proxy,
         denoise_pass_drag_ms: pass_drag,
     })
@@ -886,6 +914,19 @@ mod tests {
                 software: false,
             },
         }
+    }
+
+    #[test]
+    fn entrauschen_serien_nur_auf_hardware() {
+        // Task 11: auf WARP/lavapipe rechnet jeder Frame der Entrauschen-Serien
+        // den ganzen Vorpass (205 Frames je Serie); die Gates SKIPpen dort ohnehin.
+        let mut a = uhd630_ergebnis().adapter;
+        assert!(entrauschen_serien_messen(&a));
+        a.software = true;
+        assert!(!entrauschen_serien_messen(&a));
+        a.software = false;
+        a.device_type = wgpu::DeviceType::Cpu;
+        assert!(!entrauschen_serien_messen(&a));
     }
 
     #[test]
