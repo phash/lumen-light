@@ -1770,17 +1770,23 @@ fn entrauschen_tasten_ueber_slider() {
     }
 }
 
-/// Begleitdatei im N4-Format (ohne die zwei Desktop-Felder): Oeffnen und
-/// Bildwechsel ohne Aenderung lassen sie bytegleich, mtime unveraendert;
-/// nach einer Aenderung an der Belichtung traegt sie beide Felder
-/// (Abnahmepunkt 8).
+/// Begleitdatei im N4-Format (ohne die zwei Desktop-Felder, mit erkennbaren
+/// Werten): sie wird angewandt (nicht ignoriert, nicht defekt); Oeffnen mit
+/// Beenden bzw. Bildwechsel ohne Aenderung lassen sie bytegleich, mtime
+/// unveraendert, ohne `.bak`; nach einer Aenderung an der Belichtung traegt
+/// sie beide Felder und behaelt die Schaerfe der Datei (Abnahmepunkt 8).
 #[test]
 fn n4_begleitdatei_bleibt_bis_aenderung() {
     let d = TempDir::new("sb-n4-begleit");
     let foto = d.join("a.jpg");
     jpeg(&foto);
     jpeg(&d.join("b.jpg"));
-    begleitdatei_mit(&foto, |_| {});
+    // Erkennbare Werte: beweisen, dass die N4-Datei gelesen und angewandt
+    // (nicht ignoriert oder als defekt verworfen) wird.
+    begleitdatei_mit(&foto, |v| {
+        v["adjustments"]["exposure"] = serde_json::json!(0.7);
+        v["adjustments"]["sharpness"] = serde_json::json!(0.4);
+    });
     let pfad = lumen_sidecar::beside_path(&foto);
     let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&pfad).unwrap()).unwrap();
     let adj = v["editState"]["adjustments"].as_object_mut().unwrap();
@@ -1789,17 +1795,52 @@ fn n4_begleitdatei_bleibt_bis_aenderung() {
     std::fs::write(&pfad, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
     let vorher = std::fs::read(&pfad).unwrap();
     let mtime = std::fs::metadata(&pfad).unwrap().modified().unwrap();
+    let kein_bak = || {
+        let baks: Vec<_> = std::fs::read_dir(d.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".bak"))
+            .collect();
+        assert!(baks.is_empty(), "Sicherung angelegt: {baks:?}");
+    };
+    let unveraendert = |was: &str| {
+        assert_eq!(std::fs::read(&pfad).unwrap(), vorher, "bytegleich ({was})");
+        assert_eq!(
+            std::fs::metadata(&pfad).unwrap().modified().unwrap(),
+            mtime,
+            "mtime ({was})"
+        );
+    };
+    let oeffne = |t: &mut T| {
+        t.app().open(foto.clone());
+        t.warte("bearbeitbar", |a| {
+            a.stage() == Stage::Editable && a.session().is_some_and(|s| s.fingerprint.is_some())
+        });
+        t.warte("Ordnerliste", |a| a.position_text().ends_with("1 von 2"));
+        t.ruhe();
+        assert_eq!(t.past(), 0);
+        assert_eq!(t.regler(AdjustmentKey::Exposure), 0.7);
+        assert_eq!(t.regler(AdjustmentKey::Sharpness), 0.4);
+        assert_eq!(t.regler(AdjustmentKey::NoiseReductionColor), 0.0);
+        assert_eq!(t.regler(AdjustmentKey::NoiseReductionDetail), 0.5);
+    };
 
+    // Oeffnen und Beenden ohne Aenderung: das letzte Netz schreibt nichts.
+    {
+        let mut t = app();
+        oeffne(&mut t);
+        t.uhr.advance(2_000);
+        t.ruhe();
+        let fehler = t.app().exit_sync();
+        assert!(fehler.is_empty(), "{fehler:?}");
+    }
+    unveraendert("nach Beenden");
+    kein_bak();
+
+    // Oeffnen und Bild wechseln ohne Aenderung.
     let mut t = app();
-    t.app().open(foto.clone());
-    t.warte("bearbeitbar", |a| {
-        a.stage() == Stage::Editable && a.session().is_some_and(|s| s.fingerprint.is_some())
-    });
-    t.warte("Ordnerliste", |a| a.position_text().ends_with("1 von 2"));
-    t.ruhe();
-    assert_eq!(t.past(), 0);
-    assert_eq!(t.regler(AdjustmentKey::NoiseReductionColor), 0.0);
-    assert_eq!(t.regler(AdjustmentKey::NoiseReductionDetail), 0.5);
+    oeffne(&mut t);
     t.uhr.advance(2_000);
     t.ruhe();
     t.app().navigate(lumen::folder::NavDir::Next, false);
@@ -1808,12 +1849,8 @@ fn n4_begleitdatei_bleibt_bis_aenderung() {
     });
     t.uhr.advance(2_000);
     t.ruhe();
-    assert_eq!(std::fs::read(&pfad).unwrap(), vorher, "bytegleich");
-    assert_eq!(
-        std::fs::metadata(&pfad).unwrap().modified().unwrap(),
-        mtime,
-        "mtime"
-    );
+    unveraendert("nach Bildwechsel");
+    kein_bak();
 
     t.app().navigate(lumen::folder::NavDir::Prev, false);
     t.warte("a wieder offen", |a| {
@@ -1821,12 +1858,16 @@ fn n4_begleitdatei_bleibt_bis_aenderung() {
             && a.session()
                 .is_some_and(|s| s.path == foto && s.fingerprint.is_some())
     });
+    assert_eq!(t.regler(AdjustmentKey::Exposure), 0.7);
     t.app().set_adjustment(AdjustmentKey::Exposure, 0.3);
     t.ruhe();
     t.speichern(&foto);
+    // Gueltige N4-Datei wird ersetzt, nicht als defekt gesichert.
+    kein_bak();
     let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&pfad).unwrap()).unwrap();
     let adj = &v["editState"]["adjustments"];
     assert_eq!(adj["exposure"].as_f64(), Some(0.3), "{adj}");
+    assert_eq!(adj["sharpness"].as_f64(), Some(0.4), "{adj}");
     assert_eq!(adj["noiseReductionColor"].as_f64(), Some(0.0), "{adj}");
     assert_eq!(adj["noiseReductionDetail"].as_f64(), Some(0.5), "{adj}");
 }
