@@ -1,6 +1,6 @@
 # N5 Detail: Lichterrettung, lokaler Kontrast, Schaerfen, Entrauschen (Entwurf)
 
-Stand 2026-12-04, Entwurf nach Gegenpruefung (Mammouth gpt-6.1-sol; agy-Kontingent leer). Nachtrag 2026-12-05 nach dem Spike (Plan Task 1d, Manuel a). Vorgaenger: N4 (`2026-12-01-n4-geometry-masks-design.md`).
+Stand 2026-12-04, Entwurf nach Gegenpruefung (Mammouth gpt-6.1-sol; agy-Kontingent leer). Nachtrag 2026-12-05 nach dem Spike (Plan Task 1d, Manuel a). Nachtrag N5-Plan 2026-12-05 (Plan Task 12, Abschnitt am Ende). Vorgaenger: N4 (`2026-12-01-n4-geometry-masks-design.md`).
 Rahmen: Desktop-Spec `2026-11-27-desktop-native-rust-design.md`, Roadmap-Zeile N5.
 
 ## Absicht
@@ -99,7 +99,8 @@ Wie GLSL (`frontend/src/editor/shaders.ts`), Reihenfolge unveraendert:
 - 7d Schaerfen: `hf = src - avg4(nachbarn)`; `c += hf * sharpness * 1.5`, clamp.
 - 7e Lokaler Kontrast: `deltaY = Y(src) - gauss5x5(Y)`, Verhaeltnis auf `c`.
 - `src` ist dabei das Quellpixel **nach** dem Entrauschen (wie im GLSL: `src.rgb` wird dort
-  ueberschrieben), die Nachbarn kommen aus der unbearbeiteten Quelle.
+  ueberschrieben), die Nachbarn kommen aus `denoised` (siehe „Abweichung vom GLSL“ unter
+  „Entrauschen“; Korrektur Plan Task 12, vorher stand hier „aus der unbearbeiteten Quelle“).
 
 ### Detail-Cache (Pass-Cache, im Inneren mathematisch identisch)
 
@@ -282,6 +283,10 @@ verlorener RAW-Information); Name in der UI bleibt „Lichter retten" wie im Web
   Stufe 1 deckeln), (c) Stufenmodell nur fuer den Export in voller Aufloesung (dann
   „Proxy und Export gleich stark“ und der Paritaetstest neu definieren). Das ungedeckelte
   Stufenmodell (Spike Runde 3) ist auf echten Bildern verworfen.
+- **Kacheln und Rauschmodell im Export**: Kachelrand ≥ 62 Texel (Starlet-Reichweite
+  2·(1+2+4+8+16)) plus 2 Texel Detail-Cache (`DETAIL_BORDER`), also ≥ 64 Texel Ueberlappung; sigma
+  global aus dem vollen Decode (`estimate_noise(voll, 2)`, wie die App nach `Full`), nie pro Kachel
+  schaetzen (sonst Helligkeits-/Rauschspruenge an Kachelgrenzen).
 
 ## Reihenfolge (fuer den Plan)
 
@@ -293,3 +298,72 @@ verlorener RAW-Information); Name in der UI bleibt „Lichter retten" wie im Web
 3. Datenmodell + Schema + Vektoren.
 4. Entrauschen-Vorpass, Cache, Interaktion.
 5. UI-Panels, Bench-Gate, Windows-Check.
+
+## Nachtrag N5-Plan (2026-12-05, Plan Task 12)
+
+Wie gebaut (Plan `docs/superpowers/plans/2026-12-04-n5-detail.md`, Ledger `...-n5-ledger.md`). Der
+Spike-Teil (Garrote, kantengefuehrte Chroma-Schwelle, Schwachtextur-Schaetzung, 960er-Ziehbild,
+gelockertes Kriterium „korreliertes Rauschen“) steht seit Plan Task 1d oben im Text.
+
+- **`Params` bleibt 160 B, dafuer ein Bitfeld** (Plan-Ruling 1): Offsets 0–36 Regler, 40
+  `process_version`, 44 `flags`, 48 `highlight_recovery`, 52 `sharpness`, 56 `local_contrast`, 60
+  Reserve, 64–159 HSL. `flags`: `TONE_CURVE = 1`, `BYPASS = 2`, `MASK_EFFECT = 4`, `DETAIL = 8`
+  (WGSL `FLAG_*` per Codegen); `tone_curve_active`, `bypass`, `mask_effect_on`, `target_size` entfallen.
+- **Vorpaesse synchron im Render-Encoder** (Ruling 2), nur bei Cache-Fehlschlag, Reihenfolge
+  `denoise-*` (11 Paesse) → `detail-cache` → `mask-effect` → `develop`. „Nur der neueste Wert
+  zaehlt“ folgt aus „hoechstens ein Render je `logic()`“; kein Frame ohne Entrauschen zwischen altem
+  und neuem Cache. Caches: je LRU mit 2 Eintraegen (`lru.rs`, gemeinsam mit der Masken-Wirkung);
+  Entrauschen-Schluessel = Quell-ID (`SourceTexture::id`, eindeutig je Upload) + Groesse + Regler
+  (unter der Stufenschwelle = 0, Detail = 0 bei Luminanz aus) + `sigma` nach `scaled(lange Kante)`;
+  Detail-Schluessel = Eingang (Quelle oder Entrauschen-Schluessel) + Groesse. Bindung 1 ist bei
+  aktivem Entrauschen `denoised`, sonst die Quelle (Bypass immer die Quelle).
+- **Fragment-Paesse** (Ruling 4): Compute im Spike 2,2× langsamer (Ziehbild 49,0 gegen 22,2 ms
+  Mittel). Schreibweise: Stufe i = 1..5 mit Schrittweite `2^(i-1)` = Spec „`2^i`, i = 0..4“, gleiche
+  Reichweite 62 Texel. Je Stufe `denoise-h{i}` und `denoise-v{i}` (MRT: `c_i` + `d_i'` additiv in den
+  Akkumulator), dann `denoise-compose`.
+- **Klassierung ueber `Y(c_1)` in allen Stufen** (Ruling 5): `denoise-v1` schreibt `Y(c_1)` linear
+  in `class_y` (`R16Float`, Quellgroesse); die Stufen 2–5 lesen es und rechnen selbst nach sRGB. Die
+  Stufentabelle `s_i[k] = sigma[k] · k_i` liegt als `array<vec4<f32>, 8>` im Stufen-Uniform
+  (`DenoiseLevel`, 160 B); der Shader interpoliert linear zwischen den Klassenmitten.
+- **Zwei neue Felder ohne Vektordrift** (Ruling 6): `AdjustmentKey::ALL`/`ADJUSTMENTS` bleiben die 14
+  Web-Regler, neu `AdjustmentKey::DESKTOP` (2) und `EVERY` (16), `DESKTOP_ADJUSTMENTS`; TS
+  `DesktopAdjustmentKey`/`DESKTOP_ADJUSTMENTS`, `webgl.ts` und `EditorSidebar.tsx` iterieren weiter nur
+  `ADJUSTMENTS` (sonst wirft `webgl.ts` „Uniform … nicht gefunden“). Fehlende Felder = Standard (0 /
+  0,5) in `apply_adjustments`, TS `mergeGroups`, Python `merge_edit_state`; Vektor-Fall in
+  `editor_store`.
+- **Panel-Reihenfolge** (Ruling 8): Licht, Farbe, Lokal, HSL, Tonkurve, **Detail**, Geometrie,
+  Objektiv; Detail zugeklappt, Kopf `editor-section-detail-toggle`; Detail-Regler deaktiviert,
+  solange `noiseReduction` ≤ 0,001.
+- **Banner „ausstehende Stufen“ entfernt** (Ruling 9): `PendingStage`/`pending_stages` und der Banner
+  sind weg (Plan Task 9); die Goldens SKIPpen `noise-max` ueber die explizite Liste `ERSETZT_N5`.
+- **Detail-Variante** (Ruling 10 griff): `override DETAIL_STAGE` ist das vierte Varianten-Bit,
+  `Variant::COUNT` 16 (Labels `…-d1`), Uber = `develop-m1-t1-l1-d1`.
+- **Spike-Stop-Grenzen** (Ruling 13, Builder-Vorschlag, alle eingehalten): Ziehbild ≤ 16 ms (13,33),
+  Proxy ≤ 100 ms (89,74), Schaetzung voll ≤ 800 ms (97,7), Proxy-Schaetzung ≤ 40 ms (17,3), Zusatz-
+  speicher ≤ 350 MB (253,3).
+- **Paritaet Cache ↔ direkt** (Ruling 14, durch Manuel 1 / Plan Task 8b geaendert): der Override
+  `DETAIL_DIRECT` und der Randband-Code sind entfernt; der direkte Pfad existiert nur noch als
+  Test-Shader (`__develop_wgsl_mit_detail_at`). `Load4` wird gegen den direkten Pfad mit exakter
+  Interpolation geprueft (≤ 1/255, am Rand gemessen 0), `Hardware` gegen den direkten Pfad mit
+  Hardware-Sampling (≤ 1/255; auf DX12-WARP rundet dessen Sampler anders, dort `Hardware` gegen exakt
+  ≤ 3/255, Ruling Task 11); `detail_at` beider Wege ≤ 1/255 gegen eine CPU-Referenz.
+- **Entrauschen-Ziehbild** (Ruling 15) `min(960, drag_proxy_long_edge(proxy))`, eigene Textur nur bei
+  Kante < Ziehbild-Kante (Z6III: 960x640), sonst Rueckfall `DenoiseDrag` → `Drag` → `Full`.
+- **Garrote mit kantengefuehrter Chroma-Schwelle** (Ruling 16): Faktoren `gains` je Stufe rechnet die
+  CPU (`level_uniforms`); der Shader kennt nur `NOISE_CLASSES` und `DENOISE_LEVELS` per Codegen.
+- **Korreliertes Rauschen** (Ruling 17): Testgrenze ≥ `X_Y`/3 = 1,84 dB, Ziel fuer N8 offen (oben).
+- **Speicherspitze**: geplant ~315 MB (ein Puffer T mehr fuer die Trennung h/v); gemessen
+  zusaetzlich zur Quelle beim Proxy 253,3 MB (T, A, B, Akkumulator, `class_y`, `denoised`,
+  Detail-Cache), plus Masken-Wirkung aus N4. Der erweiterte Detail-Cache waechst um 2 Texel je Seite
+  (vernachlaessigbar).
+- **Rauschmodell-Lebenszyklus** (Plan Task 9): Proxy-Schaetzung `estimate_noise(proxy, 2)` auf
+  `lumen-prepare` vor dem Upload (zaehlt in `editable_ms`, +11–13 ms), nach `Full` ein eigener
+  `PrepareJob::Noise` auf dem vollen Decode; ein volles Modell ersetzt das Proxy-Modell, nie
+  umgekehrt; Modelle einer alten Generation werden verworfen.
+- **Gates (gemessen, testbox UHD 630, schlechtester von 5 nach Plan Task 8b)**: `detail_p95` 9,15 ms
+  (< 9,6), `denoise_drag_ms` 11,88 (≤ 16), `denoise_proxy_ms` 84,03 (≤ 114); N4-Gates gruen
+  (`core_p95` 7,70, `edit_p95` 8,65, `heavy_p95` 9,12, `heavy_drag_p95` 4,80), bearbeitbar
+  1 670 ms. Software-Adapter: alle sieben Frame-Gates SKIP, die Entrauschen-Serien werden dort nicht
+  gemessen (Ruling Task 11).
+- **Export-Hinweise fuer N8**: siehe „Offene Punkte fuer N8“ (Kachelrand ≥ 62 + 2 Texel, sigma global
+  aus dem vollen Decode).
