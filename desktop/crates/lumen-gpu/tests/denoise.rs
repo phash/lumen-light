@@ -9,8 +9,8 @@
 //! - Cache: neue Quelle gleicher Groesse rechnet neu, Belichtungs-/
 //!   Schaerfen-Zug trifft, Entrauschen-Zug rechnet je Frame, Proxy und
 //!   Ziehbild getrennt, `invalidate_caches` leert.
-//! - Bypass zeigt die Quelle ohne Entrauschen; der Detail-Cache rechnet aus
-//!   `denoised`; die Zeitmessung beginnt mit `denoise-h1`.
+//! - Bypass zeigt die Quelle ohne Entrauschen; Develop-Bindung 1 und der
+//!   Detail-Cache rechnen aus `denoised`; die Zeitmessung beginnt mit `denoise-h1`.
 
 #[path = "common/golden.rs"]
 mod golden;
@@ -402,12 +402,62 @@ fn bypass_zeigt_quelle_ohne_entrauschen() {
     let b = dev.render_to_rgba8(gpu, &src, &ohne).expect("Rendern");
     assert_eq!(a, b, "Bypass mit und ohne Entrauschen");
     assert_eq!(dev.__denoise_passes(), 0, "kein Vorpass bei Bypass");
-    // Gegenprobe: ohne Bypass wirkt das Entrauschen.
+    // Gegenprobe: ohne Bypass wirkt das Entrauschen (beide Seiten ohne
+    // Bypass, sonst unterschieden sich schon Ton und Schaerfen).
     let c = dev
         .render_to_rgba8(gpu, &src, &mit.clone().with_bypass(false))
         .expect("Rendern");
+    let d = dev
+        .render_to_rgba8(gpu, &src, &ohne.clone().with_bypass(false))
+        .expect("Rendern");
     assert_eq!(dev.__denoise_passes(), 1);
-    assert_ne!(a, c);
+    assert!(c != d, "ohne Bypass: mit und ohne Entrauschen gleich");
+}
+
+/// Develop-Bindung 1 liest `denoised` (Spec: `denoised` ersetzt die Quelle).
+/// Ohne Schaerfen und lokalen Kontrast gibt es keinen Detail-Pass, also kann
+/// nur das Zentrumspixel aus Bindung 1 das Entrauschen zeigen. Referenz:
+/// `denoised` selbst als Quelle hochgeladen und ohne Entrauschen entwickelt.
+#[test]
+fn develop_liest_denoised() {
+    let gpu = gpu_fuer_test();
+    let dev = entwickler(gpu);
+    let img = rauschflaeche(0.18, 121);
+    let src = hochladen(gpu, &img);
+    let modell = estimate_noise(&img, 2);
+    let neutral = |a: &mut Adjustments| {
+        a.sharpness = 0.0;
+        a.local_contrast = 0.0;
+    };
+    let mit = params(modell, 0.8, 0.8, 0.5, neutral);
+    let ohne = params(modell, 0.0, 0.0, 0.5, neutral);
+    let out_mit = dev.render_to_rgba8(gpu, &src, &mit).expect("Rendern");
+    assert_eq!(dev.__denoise_passes(), 1, "ein Vorpass");
+    assert_eq!(dev.__detail_passes(), 0, "kein Detail-Pass");
+    let dn = dev
+        .__read_denoised(gpu, [img.width, img.height])
+        .expect("denoised");
+    let out_ohne = dev.render_to_rgba8(gpu, &src, &ohne).expect("Rendern");
+    assert!(out_mit != out_ohne, "Develop zeigt kein Entrauschen");
+    // denoised als Quelle (Half -> unorm16 -> Half), ohne Entrauschen.
+    let dn_src = hochladen(gpu, &Img::from_rgba(N, N, &dn).to_rgb16());
+    let out_ref = dev.render_to_rgba8(gpu, &dn_src, &ohne).expect("Rendern");
+    assert_eq!(dev.__denoise_passes(), 1, "Referenz ohne Vorpass");
+    let max = out_mit
+        .iter()
+        .zip(&out_ref)
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0);
+    let max_ohne = out_ohne
+        .iter()
+        .zip(&out_ref)
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0);
+    eprintln!("develop_liest_denoised: max |mit - Ref| {max}, max |ohne - Ref| {max_ohne}");
+    assert!(max <= 1, "Develop-Ausgabe != Develop(denoised): {max}/255");
+    assert!(max_ohne > 2, "Referenz unterscheidet nicht: {max_ohne}/255");
 }
 
 #[test]
