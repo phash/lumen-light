@@ -3,10 +3,12 @@
 //! Welche Paare (Fixture, Set) es gibt, sagt Ruling R7: alle Sets fuer
 //! `R7_VOLL`, fuer die uebrigen Fixtures nur `R7_BASIS`. Ob ein Set laeuft,
 //! folgt aus seinen Adjustments (`pending_stages`), nicht aus dem
-//! `spike`-Flag; `UMSETZBAR_N4` haelt die erwartete Liste explizit fest
+//! `spike`-Flag; `UMSETZBAR_N5` haelt die erwartete Liste explizit fest
 //! (Ruling 3), damit ein falsches `pending_stages` das Gate nicht still
 //! verkleinert. Seit N4 tragen 7 Sets einen `edit` (Zuschnitt, Winkel,
-//! Linse, Masken), gerendert in `output_size`.
+//! Linse, Masken), gerendert in `output_size`. N5 Task 2: Lichterrettung
+//! (Stufe 7c2, `highlight-recovery-max`). Sets in `ERSETZT_N5` (Verfahren
+//! bewusst ersetzt) zaehlen getrennt von „Stufe fehlt“.
 
 #[path = "common/golden.rs"]
 mod golden;
@@ -70,18 +72,61 @@ const NEU_N4: [&str; 7] = [
     "geo-combo-pv1",
 ];
 
+/// N5: die N4-Liste plus die Sets der N5-Stufen, die das WGSL schon kann
+/// (Task 2: Lichterrettung). Die N4-Liste steht unveraendert vorne.
+const UMSETZBAR_N5: [&str; 27] = [
+    "neutral-pv2",
+    "neutral-pv1",
+    "exposure-p2",
+    "exposure-m2",
+    "contrast-p100",
+    "contrast-m100",
+    "highlights-m100",
+    "shadows-p100",
+    "whites-p100",
+    "blacks-m100",
+    "temperature-p100",
+    "temperature-m100",
+    "tint-p100",
+    "combo-pv2",
+    "combo-pv1",
+    "vibrance-p100",
+    "saturation-m100",
+    "hsl-mix",
+    "curve-s",
+    "crop-rotate",
+    "lens-distortion-vignette",
+    "lens-tca",
+    "mask-linear",
+    "mask-radial",
+    "masks-max",
+    "geo-combo-pv1",
+    "highlight-recovery-max",
+];
+
+/// N5: neu umsetzbare Sets (am Ende von `UMSETZBAR_N5`).
+const NEU_N5: [&str; 1] = ["highlight-recovery-max"];
+
+/// N5: Sets, deren Web-Verfahren die Desktop-App bewusst ersetzt; gezaehlter
+/// SKIP „Verfahren ersetzt (N5, 4b)“, geprueft vor `pending_stages`.
+/// Task 2: noch leer (`noise-max` zaehlt bis Task 3 als „Stufe fehlt“).
+const ERSETZT_N5: [&str; 0] = [];
+
 /// Sets, deren Stufe das WGSL noch nicht hat, obwohl sie zum Meilenstein
 /// gehoeren. Seit Task 9 (Stufe 7/7b im WGSL) leer.
 const NOCH_NICHT_IM_SHADER: [&str; 0] = [];
 
-/// Ende-von-N4-Pruefung neben der Formel: (19 + 7) Sets x 2 + 3 Basis-Sets x 6.
-const GEPRUEFT_N4: usize = 70;
+/// Stand N5 Task 2 neben der Formel: (19 + 7 + 1) Sets x 2 + 3 Basis-Sets x 6.
+const GEPRUEFT_N5: usize = 72;
 
 #[test]
 fn noch_nicht_im_shader_leer() {
     assert!(NOCH_NICHT_IM_SHADER.is_empty());
     // Die N4-Sets stehen am Ende der Liste.
     assert_eq!(UMSETZBAR_N4[UMSETZBAR_N4.len() - NEU_N4.len()..], NEU_N4);
+    // N5 erweitert die N4-Liste nur am Ende.
+    assert_eq!(UMSETZBAR_N5[..UMSETZBAR_N4.len()], UMSETZBAR_N4);
+    assert_eq!(UMSETZBAR_N5[UMSETZBAR_N4.len()..], NEU_N5);
 }
 
 #[test]
@@ -185,18 +230,41 @@ fn r7_sets<'a>(fixture: &str, sets: &'a [GoldenSet]) -> Vec<&'a GoldenSet> {
         .collect()
 }
 
+/// Grund eines SKIPs.
+#[derive(Debug, Clone, PartialEq)]
+enum Skip {
+    /// Verfahren bewusst ersetzt (`ERSETZT_N5`).
+    Ersetzt,
+    /// Stufe fehlt im WGSL; Text fuer die SKIP-Zeile.
+    StufeFehlt(String),
+}
+
+impl std::fmt::Display for Skip {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Skip::Ersetzt => f.write_str("Verfahren ersetzt (N5, 4b)"),
+            Skip::StufeFehlt(g) => f.write_str(g),
+        }
+    }
+}
+
 /// `Ok` = das WGSL kann das Set; `Err` = Grund fuer den SKIP.
-fn umsetzbar(set: &GoldenSet) -> Result<(), String> {
+fn umsetzbar(set: &GoldenSet) -> Result<(), Skip> {
+    if ERSETZT_N5.contains(&set.id.as_str()) {
+        return Err(Skip::Ersetzt);
+    }
     let pending = pending_stages(&set.adjustments);
     if !pending.is_empty() {
         let gruende: Vec<String> = pending
             .iter()
             .map(|p| format!("{} ({})", p.label(), p.milestone()))
             .collect();
-        return Err(gruende.join(", "));
+        return Err(Skip::StufeFehlt(gruende.join(", ")));
     }
     if NOCH_NICHT_IM_SHADER.contains(&set.id.as_str()) {
-        return Err("Dynamik/Saettigung/HSL (Task 9)".to_owned());
+        return Err(Skip::StufeFehlt(
+            "Dynamik/Saettigung/HSL (Task 9)".to_owned(),
+        ));
     }
     Ok(())
 }
@@ -255,14 +323,14 @@ fn erwartete_anzahl_aus_r7() {
         })
         .sum();
     assert_eq!(erwartet, umsetzbar_paare, "Formel gegen Aufzaehlung");
-    assert_eq!(erwartet, GEPRUEFT_N4, "Ende N4: Formel");
+    assert_eq!(erwartet, GEPRUEFT_N5, "N5 Task 2: Formel");
     eprintln!("R7-Paare {paare}, davon umsetzbar {erwartet}");
 }
 
 #[test]
 fn umsetzbare_ids_explizit() {
     let sets = load_sets(&golden_root());
-    let mut erwartet: Vec<String> = UMSETZBAR_N4
+    let mut erwartet: Vec<String> = UMSETZBAR_N5
         .iter()
         .filter(|id| !NOCH_NICHT_IM_SHADER.contains(id))
         .map(|id| (*id).to_owned())
@@ -270,7 +338,11 @@ fn umsetzbare_ids_explizit() {
     erwartet.sort();
     assert_eq!(umsetzbare_ids(&sets), erwartet);
     // Jede ID der Listen existiert in sets.json.
-    for id in UMSETZBAR_N4.iter().chain(NOCH_NICHT_IM_SHADER.iter()) {
+    for id in UMSETZBAR_N5
+        .iter()
+        .chain(NOCH_NICHT_IM_SHADER.iter())
+        .chain(ERSETZT_N5.iter())
+    {
         assert!(sets.iter().any(|s| s.id == *id), "{id} fehlt in sets.json");
     }
 }
@@ -298,16 +370,25 @@ fn umsetzbare_sets_treffen_goldens() {
 
     let mut results = Vec::new();
     let mut stufe_fehlt = 0usize;
+    let mut ersetzt = 0usize;
     let mut png_fehlt = Vec::new();
     let mut portrait_checked = false;
     for dir in &dirs {
         let fixture = fixture_name(dir);
         let mut src_cache: Option<(Rgb16Image, SourceTexture)> = None;
         for set in r7_sets(&fixture, &sets) {
-            if let Err(grund) = umsetzbar(set) {
-                eprintln!("SKIP {fixture}/{}: {grund}", set.id);
-                stufe_fehlt += 1;
-                continue;
+            match umsetzbar(set) {
+                Ok(()) => {}
+                Err(Skip::Ersetzt) => {
+                    eprintln!("SKIP {} {fixture}: {}", set.id, Skip::Ersetzt);
+                    ersetzt += 1;
+                    continue;
+                }
+                Err(grund) => {
+                    eprintln!("SKIP {fixture}/{}: {grund}", set.id);
+                    stufe_fehlt += 1;
+                    continue;
+                }
             }
             let png_path = dir.join(format!("{}.png", set.id));
             if !png_path.is_file() {
@@ -348,7 +429,7 @@ fn umsetzbare_sets_treffen_goldens() {
     drucke_tabelle(&results, de_modus, de_grenze);
     let max_de_pixel = max_de_pixel(&results);
     eprintln!(
-        "geprueft {}, Stufe fehlt {stufe_fehlt}, PNG fehlt {}, max dE pixel {max_de_pixel:.3}",
+        "geprueft {}, ersetzt {ersetzt}, Stufe fehlt {stufe_fehlt}, PNG fehlt {}, max dE pixel {max_de_pixel:.3}",
         results.len(),
         png_fehlt.len()
     );
@@ -370,14 +451,14 @@ fn umsetzbare_sets_treffen_goldens() {
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
-        let mut erwartet: Vec<String> = UMSETZBAR_N4
+        let mut erwartet: Vec<String> = UMSETZBAR_N5
             .iter()
             .filter(|id| !NOCH_NICHT_IM_SHADER.contains(id))
             .map(|id| (*id).to_owned())
             .collect();
         erwartet.sort();
-        assert_eq!(ids, erwartet, "gepruefte Set-IDs gegen UMSETZBAR_N4");
-        assert_eq!(results.len(), GEPRUEFT_N4, "Ende N4: Anzahl Vergleiche");
+        assert_eq!(ids, erwartet, "gepruefte Set-IDs gegen UMSETZBAR_N5");
+        assert_eq!(results.len(), GEPRUEFT_N5, "N5 Task 2: Anzahl Vergleiche");
         assert!(portrait_checked, "kein Hochformat-Fixture geprueft");
     }
     pruefe_gates(&results, de_modus, de_grenze);

@@ -3,7 +3,9 @@
 //! WGSL-Port des Fragment-Shaders aus `frontend/src/editor/shaders.ts`.
 //! Eingang ist `lumen_core::adjustments::Adjustments` ueber `DevelopParams`;
 //! welche Stufen das WGSL noch nicht kann, sagt `pending_stages` (seit N3
-//! nur noch die N5-Stufen; die Tonkurve ist Stufe 7c ueber eine LUT-Textur).
+//! nur noch die N5-Stufen; die Tonkurve ist Stufe 7c ueber eine LUT-Textur,
+//! die Lichterrettung seit N5 Task 2 Stufe 7c2). Schalter stehen im Bitfeld
+//! `Uniforms::flags` (`flag::*`).
 //! `HistogramPass` zaehlt die Ausgabetextur per Compute-Shader,
 //! `GpuTimer` misst die GPU-Zeit des Develop-Passes (`core_p95`),
 //! `ReadbackPass` liest Ausgabe oder ein Texel asynchron zurueck (Auto-Ton/WB,
@@ -42,8 +44,8 @@ pub use histogram::{GPU_HISTOGRAM_BINS, GPU_HISTOGRAM_BYTES, GpuHistogram, Histo
 pub use mask_effect::{MASK_EFFECT_ENTRIES, MASK_EFFECT_FORMAT};
 pub use masks::{LINEAR_BASE, MASK_SLOTS, MaskSlot, Masks, RADIAL_BASE, RASTER_BASE, pack_masks};
 pub use params::{
-    DevelopParams, Geo, Geometry, HSL_CENTERS, HSL_LUT_SIZE, HslLut, PendingStage, Uniforms,
-    output_size, pending_stages,
+    DevelopParams, Geo, Geometry, HSL_CENTERS, HSL_LUT_SIZE, HslLut, PendingStage, STAGE_THRESHOLD,
+    Uniforms, detail_active, flag, output_size, pending_stages,
 };
 pub use pipeline::{
     __build_mask_effect_pipeline, __warte_auf_abbildung, Developer, PipelineGate, READBACK_TIMEOUT,

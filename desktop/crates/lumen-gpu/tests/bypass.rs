@@ -10,7 +10,7 @@ use std::mem::{offset_of, size_of};
 
 use golden::{golden_root, gpu_fuer_test, load_sets, read_source};
 use lumen_core::adjustments::Adjustments;
-use lumen_gpu::{DevelopParams, Developer, SourceTexture, Uniforms};
+use lumen_gpu::{DevelopParams, Developer, SourceTexture, Uniforms, flag};
 
 fn set_adjustments(id: &str) -> Adjustments {
     load_sets(&golden_root())
@@ -83,9 +83,9 @@ fn bypass_ignoriert_kurve_und_hsl() {
 #[test]
 fn layout_160() {
     assert_eq!(size_of::<Uniforms>(), 160);
-    assert_eq!(offset_of!(Uniforms, tone_curve_active), 44);
-    assert_eq!(offset_of!(Uniforms, bypass), 56);
-    assert_eq!(offset_of!(Uniforms, mask_effect_on), 60);
+    // N5 Ruling 1: Schalter als Bitfeld an 44, Detail-Regler an 48..56.
+    assert_eq!(offset_of!(Uniforms, flags), 44);
+    assert_eq!(offset_of!(Uniforms, highlight_recovery), 48);
     assert_eq!(offset_of!(Uniforms, hsl_hue), 64);
 }
 
@@ -94,9 +94,9 @@ fn bypass_landet_im_uniform() {
     let a = Adjustments::new_image();
     let aus = DevelopParams::from_adjustments(&a);
     assert!(!aus.bypass, "from_adjustments setzt bypass = false");
-    assert_eq!(Uniforms::new(&aus, [4, 4]).bypass, 0);
+    assert_eq!(Uniforms::new(&aus).flags & flag::BYPASS, 0);
     let an = aus.clone().with_bypass(true);
-    assert_eq!(Uniforms::new(&an, [4, 4]).bypass, 1);
+    assert_eq!(Uniforms::new(&an).flags & flag::BYPASS, flag::BYPASS);
     assert_eq!(an.adjustments, aus.adjustments, "Regler bleiben");
     assert_eq!(an.with_bypass(false), aus);
 }

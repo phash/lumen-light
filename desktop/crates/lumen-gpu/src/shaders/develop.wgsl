@@ -3,16 +3,17 @@
 // Umfang (N4): UV aus dem Vertex-Shader (Crop/Rotation) -> Verzeichnung ->
 // Quelle lesen (mit TCA) -> lokale Masken -> Weissabgleich -> Belichtung ->
 // toneProcessV1 bzw. toneProcessV2 -> Saettigung/Dynamik/HSL-Mischer (7/7b)
-// -> Tonkurve (7c) -> Vignette -> sRGB-Ausgabe. Reihenfolge, Klemmungen und
-// Konstanten 1:1 wie im GLSL. Ausgelassene Stufen sind mit "N5:" markiert;
-// mit ihren Neutralwerten sind sie im GLSL ohne Wirkung. Bypass (u.bypass)
-// gibt die Quelle zurueck (nach Linse und TCA, ohne Masken und Vignette).
+// -> Tonkurve (7c) -> Lichterrettung (7c2, N5) -> Vignette -> sRGB-Ausgabe.
+// Reihenfolge, Klemmungen und Konstanten 1:1 wie im GLSL. Ausgelassene
+// Stufen sind mit "N5:" markiert; mit ihren Neutralwerten sind sie im GLSL
+// ohne Wirkung. Bypass (Bit FLAG_BYPASS in u.flags) gibt die Quelle zurueck
+// (nach Linse und TCA, ohne Masken und Vignette).
 //
 // Der Shader schreibt sRGB-kodierte Werte in ein Unorm-Ziel (kein *Srgb-
 // Format), wie WebGL in den RGBA8-Drawingbuffer.
 //
 // Konstanten aus lumen-core (TM_*, TEMP_GAIN, TINT_GAIN, HSL_*, Masken-
-// Limits, Linsen-Gains) deklariert diese Datei NICHT selbst, ebenso wenig
+// Limits, Linsen-Gains, FLAG_*) deklariert diese Datei NICHT selbst, ebenso wenig
 // Geo/Masks/Raster/Sampler und vs_main: die Pipeline nutzt
 // lumen_gpu::shader::develop_wgsl() = generiertes Prelude + shared.wgsl +
 // diese Datei. Allein ist sie daher kein gueltiges Modul.
@@ -30,14 +31,19 @@ struct Params {
   vibrance: f32,
   saturation: f32,
   process_version: u32,
-  // 1 = Stufe 7c aktiv (toneCurve gesetzt, auch Identitaet).
-  tone_curve_active: u32,
-  target_size: vec2<f32>,
-  // 1 = Original anzeigen: Ausgabe = Quelle (shaders.ts:283).
-  bypass: u32,
-  // 1 = an Bindung 8 haengt ein Eintrag der Masken-Wirkung, nicht der
-  // 1x1-Platzhalter (E3 a, frueher _pad1b; setzt Developer::encode).
-  mask_effect_on: u32,
+  // Schalter-Bits (N5 Ruling 1, Werte per Codegen aus params::flag):
+  // FLAG_TONE_CURVE = Stufe 7c aktiv (toneCurve gesetzt, auch Identitaet);
+  // FLAG_BYPASS = Original anzeigen, Ausgabe = Quelle (shaders.ts:283);
+  // FLAG_MASK_EFFECT = an Bindung 8 haengt ein Eintrag der Masken-Wirkung,
+  // nicht der 1x1-Platzhalter (E3 a, setzt Developer::encode);
+  // FLAG_DETAIL = an Bindung 9 haengt ein Detail-Cache-Eintrag (Task 3).
+  flags: u32,
+  // Stufe 7c2 Lichterrettung, 7d Schaerfen, 7e lokaler Kontrast (N5).
+  highlight_recovery: f32,
+  sharpness: f32,
+  local_contrast: f32,
+  // Immer 0 (HSL-Arrays 16-Byte-ausgerichtet).
+  _reserve: u32,
   // 8 Kanaele je Achse (Reihenfolge HslChannel::ALL), Kanal i = [i / 4][i % 4].
   hsl_hue: array<vec4<f32>, 2>,
   hsl_sat: array<vec4<f32>, 2>,
@@ -266,19 +272,19 @@ fn fs_main(vin: VsOut) -> @location(0) vec4<f32> {
 
   // Bypass an der GLSL-Stelle (nach Linse, TCA, Rauschminderung): ohne
   // Ton, Farbe, HSL, Kurve, Masken und Vignette. Uniformer Zweig.
-  if (u.bypass == 1u) {
+  if ((u.flags & FLAG_BYPASS) != 0u) {
     return src;
   }
 
   // Lokale Masken: eff = global + Summe(m * local). Die Summe rechnet der
   // Masken-Pass (mask_effect.wgsl) in die Textur an Bindung 8; hier ein
   // textureLoad je Pixel an derselben Pixelposition. Variante MASK_STAGE.
-  // Uniformer Zweig ueber den Schalter u.mask_effect_on (E3 a, statt der
+  // Uniformer Zweig ueber das Bit FLAG_MASK_EFFECT (E3 a, statt der
   // Maskenzahl aus Bindung 6): ohne gepackte Maske ist nur der
   // 1x1-Platzhalter gebunden (Uber-Variante vor dem Hintergrundbau), ein
   // Load ausserhalb waere je nach Treiber nicht 0.
   var eff = vec4<f32>(u.exposure, u.contrast, u.saturation, u.temperature);
-  if (MASK_STAGE && u.mask_effect_on != 0u) {
+  if (MASK_STAGE && (u.flags & FLAG_MASK_EFFECT) != 0u) {
     eff += textureLoad(mask_effect, vec2<i32>(vin.pos.xy), 0);
   }
   let eff_exposure = eff.x;
@@ -341,7 +347,7 @@ fn fs_main(vin: VsOut) -> @location(0) vec4<f32> {
   // filtert R8 sonst auf 1/255 gerundet, und newL / L verstaerkt das in
   // dunklen Pixeln. Ein Load an floor(x) + 1 liefert beide Nachbarn
   // (r = lut[clamp(floor(x))], g = lut[clamp(floor(x) + 1)]).
-  if (u.tone_curve_active == 1u) {
+  if ((u.flags & FLAG_TONE_CURVE) != 0u) {
     let curve_l = luminance(c);
     let curve_x = curve_l * 256.0 - 0.5;
     let curve_i = floor(curve_x);
@@ -351,7 +357,21 @@ fn fs_main(vin: VsOut) -> @location(0) vec4<f32> {
       c = clamp(c * curve_new_l / curve_l, vec3<f32>(0.0), vec3<f32>(1.0));
     }
   }
-  // N5: 7c2. Highlight-Recovery, 7d. Sharpening, 7e. Local Contrast.
+  // 7c2. Lichterrettung wie shaders.ts:373-389 (RawTherapee Blend-Modus,
+  // vereinfacht): geklemmte Kanaele (>= 0.94, step) werden auf das Mittel
+  // der ungeklemmten gezogen; bei 0 oder 3 geklemmten Kanaelen keine
+  // Wirkung (echtes Weiss bleibt). Uniformer Zweig.
+  if (u.highlight_recovery > 0.001) {
+    let hr_clipped = step(vec3<f32>(0.94), c);
+    let hr_n = hr_clipped.r + hr_clipped.g + hr_clipped.b;
+    if (hr_n > 0.5 && hr_n < 2.5) {
+      let hr_unclipped = c * (1.0 - hr_clipped);
+      let hr_ref = (hr_unclipped.r + hr_unclipped.g + hr_unclipped.b) / max(0.001, 3.0 - hr_n);
+      let hr_recovered = mix(c, vec3<f32>(hr_ref), hr_clipped);
+      c = mix(c, hr_recovered, u.highlight_recovery);
+    }
+  }
+  // N5: 7d. Sharpening, 7e. Local Contrast.
 
   // 8. Vignette mit dem unverzeichneten dc, vor der Schlussklemmung.
   // Uniformer Zweig: ohne Vignette bleibt nur die Klemmung.

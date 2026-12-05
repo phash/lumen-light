@@ -13,7 +13,7 @@ use lumen_core::adjustments::Adjustments;
 use lumen_gpu::shader::{
     WgslConst, codegen_table, develop_wgsl, f32_literal, mask_effect_wgsl, wgsl_prelude,
 };
-use lumen_gpu::{DevelopParams, Developer, SourceTexture};
+use lumen_gpu::{DevelopParams, Developer, SourceTexture, flag};
 use lumen_raw::Rgb16Image;
 
 /// Der WGSL-Koerper, so wie er im Repo steht (ohne Prelude).
@@ -74,7 +74,7 @@ fn prelude_literal<'a>(prelude: &'a str, name: &str, typ: &str) -> &'a str {
 fn prelude_hat_alle_konstanten() {
     let prelude = wgsl_prelude();
     let table = codegen_table();
-    assert_eq!(table.len(), 33, "Eintraege in der Codegen-Tabelle");
+    assert_eq!(table.len(), 37, "Eintraege in der Codegen-Tabelle");
     for c in &table {
         match *c {
             WgslConst::F32(name, x) => {
@@ -105,7 +105,7 @@ fn prelude_hat_alle_konstanten() {
     let mut names: Vec<&str> = table.iter().map(name_of).collect();
     names.sort_unstable();
     names.dedup();
-    assert_eq!(names.len(), 33, "doppelte Namen in der Codegen-Tabelle");
+    assert_eq!(names.len(), 37, "doppelte Namen in der Codegen-Tabelle");
 }
 
 #[test]
@@ -122,6 +122,44 @@ fn prelude_masken_plaetze() {
             1,
             "{zeile:?} fehlt im Prelude"
         );
+    }
+}
+
+#[test]
+fn flag_konstanten_im_prelude() {
+    // N5 Ruling 1: die Schalter-Bits von `Params.flags` kommen aus Rust.
+    let prelude = wgsl_prelude();
+    for (name, wert) in [
+        ("FLAG_TONE_CURVE", flag::TONE_CURVE),
+        ("FLAG_BYPASS", flag::BYPASS),
+        ("FLAG_MASK_EFFECT", flag::MASK_EFFECT),
+        ("FLAG_DETAIL", flag::DETAIL),
+    ] {
+        let zeile = format!("const {name}: u32 = {wert}u;");
+        assert_eq!(
+            prelude.lines().filter(|l| l.trim() == zeile).count(),
+            1,
+            "{zeile:?} fehlt im Prelude"
+        );
+    }
+    assert_eq!(
+        [
+            flag::TONE_CURVE,
+            flag::BYPASS,
+            flag::MASK_EFFECT,
+            flag::DETAIL
+        ],
+        [1, 2, 4, 8]
+    );
+    // Der Koerper liest die alten Einzelschalter nicht mehr.
+    let code = ohne_kommentare(BODY);
+    for alt in [
+        "u.bypass",
+        "u.tone_curve_active",
+        "u.mask_effect_on",
+        "u.target_size",
+    ] {
+        assert!(!code.contains(alt), "{alt} noch im Develop-Koerper");
     }
 }
 
@@ -401,15 +439,15 @@ fn develop_ohne_masken_schleifen() {
 
 #[test]
 fn develop_liest_masken_puffer_nicht() {
-    // E3 (a): ob die Wirkungs-Textur gebunden ist, sagt der Schalter
-    // `u.mask_effect_on` (frueher `_pad1b`); Develop liest Bindung 6 nicht.
+    // E3 (a): ob die Wirkungs-Textur gebunden ist, sagt das Bit
+    // `FLAG_MASK_EFFECT` in `u.flags` (N5 Ruling 1); Develop liest Bindung 6 nicht.
     let code = ohne_kommentare(BODY);
     assert!(
         !code.contains("masks."),
         "Develop liest noch den Masken-Puffer"
     );
     assert!(
-        code.contains("u.mask_effect_on"),
+        code.contains("u.flags & FLAG_MASK_EFFECT"),
         "Develop prueft den Schalter nicht"
     );
 }

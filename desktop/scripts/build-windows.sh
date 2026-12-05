@@ -141,6 +141,9 @@ done
 cp -r crates/lumen-core/tests/fixtures "$SHARE/repo/desktop/crates/lumen-core/tests/"
 # insta sucht Snapshots unter INSTA_WORKSPACE_ROOT (= repo\desktop) + file!().
 cp -r crates/lumen-gpu/tests/snapshots "$SHARE/repo/desktop/crates/lumen-gpu/tests/"
+# N5: regler_null.rs liest die N4-Referenz-Hashes ueber repo_root() (auf WARP
+# gezaehlter SKIP, die Datei muss trotzdem lesbar sein).
+cp -r crates/lumen-gpu/tests/fixtures "$SHARE/repo/desktop/crates/lumen-gpu/tests/"
 mkdir -p "$SHARE/repo/desktop/crates/lumen-sidecar/tests"
 cp -r crates/lumen-sidecar/tests/snapshots "$SHARE/repo/desktop/crates/lumen-sidecar/tests/"
 # lumen-sidecar tests/schema.rs liest das Schema ueber repo_root().

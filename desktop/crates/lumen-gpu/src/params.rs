@@ -131,10 +131,28 @@ impl Geo {
     }
 }
 
+/// Bits von `Uniforms::flags` (N5 Ruling 1). Der Shader bekommt sie per
+/// Codegen als `FLAG_*` (`shader::codegen_table`).
+pub mod flag {
+    /// Stufe 7c (Tonkurve) aktiv, sobald `tone_curve` gesetzt ist, auch fuer
+    /// die Identitaetskurve (`webgl.ts:736`).
+    pub const TONE_CURVE: u32 = 1;
+    /// Bypass (`DevelopParams::bypass`): Ausgabe = Quelle.
+    pub const BYPASS: u32 = 2;
+    /// An Bindung 8 haengt ein Eintrag der Masken-Wirkung, nicht der
+    /// 1x1-Platzhalter (E3 a); setzt `Developer::encode`.
+    pub const MASK_EFFECT: u32 = 4;
+    /// An Bindung 9 haengt ein Eintrag des Detail-Caches (N5 Task 3).
+    pub const DETAIL: u32 = 8;
+}
+
 /// Uniform-Puffer fuer `develop.wgsl` (`struct Params`), 160 Byte. Layout
-/// nach den WGSL-Uniform-Regeln: Skalare 4-Byte-, `vec2<f32>` 8-Byte-,
+/// nach den WGSL-Uniform-Regeln: Skalare 4-Byte-,
 /// `array<vec4<f32>, 2>` 16-Byte-ausgerichtet. Der Test
 /// `uniform_layout_wie_wgsl` vergleicht jeden Offset per naga mit dem Shader.
+/// Seit N5 (Ruling 1) stehen die Schalter als Bitfeld `flags` (`flag::*`)
+/// an Byte 44, die Detail-Regler an 48..56; `target_size` (seit N4
+/// ungenutzt) entfaellt.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct Uniforms {
@@ -149,19 +167,19 @@ pub struct Uniforms {
     pub vibrance: f32,
     pub saturation: f32,
     pub process_version: u32,
-    /// 1 = Stufe 7c (Tonkurve) aktiv, sobald `tone_curve` gesetzt ist, auch
-    /// fuer die Identitaetskurve (`webgl.ts:736`); 0 bei `None`.
-    pub tone_curve_active: u32,
-    /// Zielgroesse in Pixeln. Seit N4 kommt `v_uv` aus dem Vertex-Shader
-    /// (`Geo`); das Feld bleibt fuer Nachbar-Texel (N5).
-    pub target_size: [f32; 2],
-    /// 1 = Bypass (`DevelopParams::bypass`): Ausgabe = Quelle.
-    pub bypass: u32,
-    /// 1 = die Masken-Wirkungs-Textur an Bindung 8 ist ein Cache-Eintrag
-    /// (nicht der 1x1-Platzhalter), Develop liest sie (E3 a, frueher
-    /// `_pad1b`). `new` setzt 0; `Developer::encode` setzt das Feld per
-    /// `mit_masken_wirkung` nach dem Cache-Abgleich.
-    pub mask_effect_on: u32,
+    /// Schalter-Bits `flag::*`. `new` setzt `TONE_CURVE` und `BYPASS` aus
+    /// den Parametern; `MASK_EFFECT` und `DETAIL` haengen am gebundenen
+    /// Cache-Eintrag und setzt `Developer::encode` per `mit_masken_wirkung`
+    /// bzw. `mit_detail_cache`.
+    pub flags: u32,
+    /// Stufe 7c2 Lichterrettung (`shaders.ts:373`), aktiv bei > 0,001.
+    pub highlight_recovery: f32,
+    /// Stufe 7d Schaerfen (N5 Task 3), aktiv bei > 0,001.
+    pub sharpness: f32,
+    /// Stufe 7e lokaler Kontrast (N5 Task 3), aktiv bei |x| > 0,001.
+    pub local_contrast: f32,
+    /// Immer 0 (Ausrichtung der HSL-Arrays auf 16 Byte).
+    pub _reserve: u32,
     /// HSL-Regler je Achse, Kanal i in `[i / 4][i % 4]` (`HslChannel::ALL`).
     pub hsl_hue: [[f32; 4]; 2],
     pub hsl_sat: [[f32; 4]; 2],
@@ -180,7 +198,7 @@ fn axis_vec4(axis: &HslAxis) -> [[f32; 4]; 2] {
 
 impl Uniforms {
     /// f64 -> f32; `hsl: None` -> alle HSL-Felder 0 (wie WebGL bei null).
-    pub fn new(p: &DevelopParams, target_size: [u32; 2]) -> Uniforms {
+    pub fn new(p: &DevelopParams) -> Uniforms {
         let a = &p.adjustments;
         let (hsl_hue, hsl_sat, hsl_lum) = match &a.hsl {
             Some(h) => (
@@ -202,25 +220,42 @@ impl Uniforms {
             vibrance: a.vibrance as f32,
             saturation: a.saturation as f32,
             process_version: u32::from(u8::from(normalize_process_version(a.process_version))),
-            tone_curve_active: u32::from(a.tone_curve.is_some()),
-            target_size: [target_size[0] as f32, target_size[1] as f32],
-            bypass: u32::from(p.bypass),
-            mask_effect_on: 0,
+            flags: setze(0, flag::TONE_CURVE, a.tone_curve.is_some())
+                | setze(0, flag::BYPASS, p.bypass),
+            highlight_recovery: a.highlight_recovery as f32,
+            sharpness: a.sharpness as f32,
+            local_contrast: a.local_contrast as f32,
+            _reserve: 0,
             hsl_hue,
             hsl_sat,
             hsl_lum,
         }
     }
 
-    /// Schalter `mask_effect_on`: `true`, wenn an Bindung 8 ein Eintrag der
+    /// Bit `flag::MASK_EFFECT`: `true`, wenn an Bindung 8 ein Eintrag der
     /// Masken-Wirkung gebunden ist (E3 a).
     #[must_use]
     pub fn mit_masken_wirkung(self, an: bool) -> Uniforms {
         Uniforms {
-            mask_effect_on: u32::from(an),
+            flags: setze(self.flags, flag::MASK_EFFECT, an),
             ..self
         }
     }
+
+    /// Bit `flag::DETAIL`: `true`, wenn an Bindung 9 ein Eintrag des
+    /// Detail-Caches gebunden ist (N5 Task 3).
+    #[must_use]
+    pub fn mit_detail_cache(self, an: bool) -> Uniforms {
+        Uniforms {
+            flags: setze(self.flags, flag::DETAIL, an),
+            ..self
+        }
+    }
+}
+
+/// `flags` mit gesetztem (`an`) bzw. geloeschtem Bit `bit`.
+fn setze(flags: u32, bit: u32, an: bool) -> u32 {
+    if an { flags | bit } else { flags & !bit }
 }
 
 /// Eintraege der HSL-Mischer-Tabelle ueber den Farbtonkreis (F10).
@@ -298,19 +333,25 @@ impl PendingStage {
     }
 }
 
-/// Schwelle, ab der `shaders.ts` eine Detail-Stufe ausfuehrt (`> 0.001`).
-const STAGE_THRESHOLD: f64 = 0.001;
+/// Schwelle, ab der `shaders.ts` eine Detail-Stufe ausfuehrt (`> 0.001`,
+/// lokaler Kontrast `abs(...) > 0.001`).
+pub const STAGE_THRESHOLD: f64 = 0.001;
+
+/// `true`, wenn Schaerfen oder lokaler Kontrast aktiv ist (Schwellen wie im
+/// GLSL); dann braucht Develop den Detail-Cache (N5 Task 3).
+pub fn detail_active(a: &Adjustments) -> bool {
+    a.sharpness > STAGE_THRESHOLD || a.local_contrast.abs() > STAGE_THRESHOLD
+}
 
 /// Stufen, die `a` im WebGL aktiviert, die das WGSL aber noch nicht hat.
 /// Leer = das WGSL rendert `a` wie der WebGL-Renderer.
 ///
-/// Die Tonkurve (Stufe 7c) kann das WGSL seit N3 und ist nie ausstehend.
-/// Die Schwellen der uebrigen Stufen wie im GLSL.
+/// Die Tonkurve (Stufe 7c) kann das WGSL seit N3, die Lichterrettung
+/// (Stufe 7c2) seit N5 Task 2; beide sind nie ausstehend. Die Variante
+/// `HighlightRecovery` bleibt bis N5 Task 9 (die App matcht sie). Die
+/// Schwellen der uebrigen Stufen wie im GLSL.
 pub fn pending_stages(a: &Adjustments) -> Vec<PendingStage> {
     let mut out = Vec::new();
-    if a.highlight_recovery > STAGE_THRESHOLD {
-        out.push(PendingStage::HighlightRecovery);
-    }
     if a.sharpness > STAGE_THRESHOLD {
         out.push(PendingStage::Sharpening);
     }
@@ -345,10 +386,14 @@ mod tests {
             ("vibrance", offset_of!(Uniforms, vibrance)),
             ("saturation", offset_of!(Uniforms, saturation)),
             ("process_version", offset_of!(Uniforms, process_version)),
-            ("tone_curve_active", offset_of!(Uniforms, tone_curve_active)),
-            ("target_size", offset_of!(Uniforms, target_size)),
-            ("bypass", offset_of!(Uniforms, bypass)),
-            ("mask_effect_on", offset_of!(Uniforms, mask_effect_on)),
+            ("flags", offset_of!(Uniforms, flags)),
+            (
+                "highlight_recovery",
+                offset_of!(Uniforms, highlight_recovery),
+            ),
+            ("sharpness", offset_of!(Uniforms, sharpness)),
+            ("local_contrast", offset_of!(Uniforms, local_contrast)),
+            ("_reserve", offset_of!(Uniforms, _reserve)),
             ("hsl_hue", offset_of!(Uniforms, hsl_hue)),
             ("hsl_sat", offset_of!(Uniforms, hsl_sat)),
             ("hsl_lum", offset_of!(Uniforms, hsl_lum)),
@@ -384,8 +429,71 @@ mod tests {
         assert_eq!(wgsl, rust);
         assert_eq!(*span as usize, size_of::<Uniforms>());
         assert_eq!(size_of::<Uniforms>(), 160);
-        assert_eq!(offset_of!(Uniforms, tone_curve_active), 44);
-        assert_eq!(offset_of!(Uniforms, bypass), 56);
+        assert_eq!(offset_of!(Uniforms, process_version), 40);
+        assert_eq!(offset_of!(Uniforms, flags), 44);
+        assert_eq!(offset_of!(Uniforms, highlight_recovery), 48);
+        assert_eq!(offset_of!(Uniforms, sharpness), 52);
+        assert_eq!(offset_of!(Uniforms, local_contrast), 56);
+        assert_eq!(offset_of!(Uniforms, hsl_hue), 64);
+    }
+
+    #[test]
+    fn flags_bits() {
+        // Ruling 1: ein Bit je Schalter, sonst 0.
+        let basis = DevelopParams::from_adjustments(&Adjustments::new_image());
+        let u = Uniforms::new(&basis);
+        assert_eq!(u.flags, 0);
+        assert_eq!(u._reserve, 0);
+        let kurve = DevelopParams::from_adjustments(&mit(|a| a.tone_curve = Some(s_kurve())));
+        assert_eq!(Uniforms::new(&kurve).flags, flag::TONE_CURVE);
+        assert_eq!(flag::TONE_CURVE, 1);
+        assert_eq!(
+            Uniforms::new(&basis.clone().with_bypass(true)).flags,
+            flag::BYPASS
+        );
+        assert_eq!(flag::BYPASS, 2);
+        assert_eq!(u.mit_masken_wirkung(true).flags, flag::MASK_EFFECT);
+        assert_eq!(flag::MASK_EFFECT, 4);
+        assert_eq!(u.mit_detail_cache(true).flags, flag::DETAIL);
+        assert_eq!(flag::DETAIL, 8);
+        // Schalter sind unabhaengig: setzen und loeschen laesst die anderen Bits.
+        let alle = Uniforms::new(&kurve.with_bypass(true))
+            .mit_masken_wirkung(true)
+            .mit_detail_cache(true);
+        assert_eq!(alle.flags, 15);
+        assert_eq!(alle.mit_masken_wirkung(false).flags, 11);
+        assert_eq!(alle.mit_detail_cache(false).flags, 7);
+    }
+
+    #[test]
+    fn detail_schwellen() {
+        // Wie shaders.ts: Schaerfen bei > 0.001, lokaler Kontrast bei
+        // abs(...) > 0.001.
+        assert_eq!(STAGE_THRESHOLD, 0.001);
+        assert!(!detail_active(&Adjustments::new_image()));
+        assert!(!detail_active(&mit(|a| a.sharpness = 0.001)));
+        assert!(detail_active(&mit(|a| a.sharpness = 0.0011)));
+        assert!(!detail_active(&mit(|a| a.local_contrast = -0.001)));
+        assert!(detail_active(&mit(|a| a.local_contrast = -0.0011)));
+        assert!(detail_active(&mit(|a| a.local_contrast = 0.0011)));
+        // Lichterrettung und Entrauschen lesen keinen Detail-Cache.
+        assert!(!detail_active(&mit(|a| {
+            a.highlight_recovery = 1.0;
+            a.noise_reduction = 1.0;
+        })));
+    }
+
+    #[test]
+    fn detail_regler_landen_im_puffer() {
+        let u = Uniforms::new(&DevelopParams::from_adjustments(&mit(|a| {
+            a.highlight_recovery = 0.75;
+            a.sharpness = 0.5;
+            a.local_contrast = -0.25;
+        })));
+        assert_eq!(
+            [u.highlight_recovery, u.sharpness, u.local_contrast],
+            [0.75, 0.5, -0.25]
+        );
     }
 
     /// Rust-Offsets von `Geo` je WGSL-Mitgliedsname.
@@ -437,15 +545,18 @@ mod tests {
         let p = crate::frame_sets::frame_edit(DevelopParams::from_adjustments(
             &Adjustments::new_image(),
         ));
-        let u = Uniforms::new(&p, [64, 48]);
-        assert_eq!(u.mask_effect_on, 0);
-        assert_eq!(u.mit_masken_wirkung(true).mask_effect_on, 1);
-        assert_eq!(u.mit_masken_wirkung(false).mask_effect_on, 0);
-        let ohne_feld = |x: Uniforms| Uniforms {
-            mask_effect_on: 0,
+        let u = Uniforms::new(&p);
+        assert_eq!(u.flags & flag::MASK_EFFECT, 0);
+        assert_eq!(
+            u.mit_masken_wirkung(true).flags & flag::MASK_EFFECT,
+            flag::MASK_EFFECT
+        );
+        assert_eq!(u.mit_masken_wirkung(false).flags & flag::MASK_EFFECT, 0);
+        let ohne_bit = |x: Uniforms| Uniforms {
+            flags: x.flags & !flag::MASK_EFFECT,
             ..x
         };
-        assert_eq!(ohne_feld(u.mit_masken_wirkung(true)), u);
+        assert_eq!(ohne_bit(u.mit_masken_wirkung(true)), u);
     }
 
     fn mit_linse(lens: LensCorrection) -> DevelopParams {
@@ -571,7 +682,7 @@ mod tests {
                 tone_curve: kurve,
                 ..Adjustments::new_image()
             };
-            Uniforms::new(&DevelopParams::from_adjustments(&a), [1, 1]).tone_curve_active
+            Uniforms::new(&DevelopParams::from_adjustments(&a)).flags & flag::TONE_CURVE
         };
         assert_eq!(aktiv(None), 0);
         assert_eq!(aktiv(Some(ToneCurve::identity())), 1);
@@ -595,11 +706,10 @@ mod tests {
     #[test]
     fn hsl_null_ist_null() {
         let a = Adjustments::new_image();
-        let u = Uniforms::new(&DevelopParams::from_adjustments(&a), [10, 20]);
+        let u = Uniforms::new(&DevelopParams::from_adjustments(&a));
         assert_eq!(u.hsl_hue, [[0.0; 4]; 2]);
         assert_eq!(u.hsl_sat, [[0.0; 4]; 2]);
         assert_eq!(u.hsl_lum, [[0.0; 4]; 2]);
-        assert_eq!(u.target_size, [10.0, 20.0]);
         assert_eq!(u.process_version, 2);
     }
 
@@ -614,7 +724,7 @@ mod tests {
             hsl: Some(hsl),
             ..Adjustments::new_image()
         };
-        let u = Uniforms::new(&DevelopParams::from_adjustments(&a), [1, 1]);
+        let u = Uniforms::new(&DevelopParams::from_adjustments(&a));
         assert_eq!(u.hsl_hue[0][0], 0.1);
         assert_eq!(u.hsl_hue[1][3], 0.8);
         assert_eq!(u.hsl_sat[0][3], -0.5);
@@ -649,7 +759,7 @@ mod tests {
             saturation: -0.25,
             ..Adjustments::new_image()
         };
-        let u = Uniforms::new(&DevelopParams::from_adjustments(&a), [3, 4]);
+        let u = Uniforms::new(&DevelopParams::from_adjustments(&a));
         assert_eq!(
             [
                 u.exposure,
@@ -692,9 +802,14 @@ mod tests {
             pending_stages(&mit(|a| a.noise_reduction = 0.5)),
             [PendingStage::NoiseReduction]
         );
+        // N5 Task 2: Lichterrettung (7c2) rendert das WGSL selbst.
+        assert!(pending_stages(&mit(|a| a.highlight_recovery = 1.0)).is_empty());
         assert_eq!(
-            pending_stages(&mit(|a| a.highlight_recovery = 1.0)),
-            [PendingStage::HighlightRecovery]
+            pending_stages(&mit(|a| {
+                a.highlight_recovery = 1.0;
+                a.sharpness = 0.5;
+            })),
+            [PendingStage::Sharpening]
         );
         // Dynamik, Saettigung und HSL gehoeren zu N2 und sind nie ausstehend.
         assert!(
@@ -718,7 +833,7 @@ mod tests {
             serde_json::from_value(serde_json::json!({ "processVersion": 2 })).unwrap();
         let p = DevelopParams::from_adjustments(&a);
         assert_eq!(p.adjustments.process_version, Some(ProcessVersion::V2));
-        assert_eq!(Uniforms::new(&p, [1, 1]).process_version, 2);
+        assert_eq!(Uniforms::new(&p).process_version, 2);
         // Fehlend oder null = vor H1 bearbeitet = PV1.
         for v in [
             serde_json::json!({}),
@@ -727,7 +842,7 @@ mod tests {
             let a: Adjustments = serde_json::from_value(v).unwrap();
             let p = DevelopParams::from_adjustments(&a);
             assert_eq!(p.adjustments.process_version, Some(ProcessVersion::V1));
-            assert_eq!(Uniforms::new(&p, [1, 1]).process_version, 1);
+            assert_eq!(Uniforms::new(&p).process_version, 1);
         }
     }
     /// Direkte Formel des HSL-Mischers (wie die Schleife in shaders.ts), f32.
@@ -773,7 +888,7 @@ mod tests {
             hsl: Some(hsl),
             ..Adjustments::new_image()
         };
-        let u = Uniforms::new(&DevelopParams::from_adjustments(&a), [1, 1]);
+        let u = Uniforms::new(&DevelopParams::from_adjustments(&a));
         let lut = HslLut::new(&u);
         let mut max_fehler = 0.0f32;
         for n in 0..=4096u32 {
@@ -790,10 +905,7 @@ mod tests {
 
     #[test]
     fn hsl_lut_null_ohne_hsl() {
-        let u = Uniforms::new(
-            &DevelopParams::from_adjustments(&Adjustments::new_image()),
-            [1, 1],
-        );
+        let u = Uniforms::new(&DevelopParams::from_adjustments(&Adjustments::new_image()));
         let lut = HslLut::new(&u);
         assert!(lut.e.iter().all(|e| e[..3] == [0.0; 3] && e[3] == 1.0));
         assert_eq!(size_of::<HslLut>(), HSL_LUT_SIZE * 16);

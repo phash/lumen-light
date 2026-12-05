@@ -15,6 +15,7 @@ use lumen_core::mask::{MAX_LINEAR_MASKS, MAX_RADIAL_MASKS};
 use lumen_core::tonemap::{TEMP_GAIN, TINT_GAIN, TONEMAP_SHADER_CONSTANTS};
 
 use crate::masks::{LINEAR_BASE, MASK_SLOTS, RADIAL_BASE, RASTER_BASE};
+use crate::params::flag;
 
 /// WGSL-Koerper ohne Prelude.
 const DEVELOP_BODY: &str = include_str!("shaders/develop.wgsl");
@@ -37,9 +38,10 @@ fn u32_of(n: usize, name: &str) -> u32 {
     u32::try_from(n).unwrap_or_else(|_| panic!("{name} = {n} passt nicht in u32"))
 }
 
-/// Alle Konstanten, die der Shader aus lumen-core bekommt (33 Eintraege;
+/// Alle Konstanten, die der Shader aus lumen-core bekommt (37 Eintraege;
 /// die Masken-Plaetze `MASK_SLOTS`, `LINEAR_BASE`, `RADIAL_BASE` und das
-/// noch ungenutzte `RASTER_BASE` der Raster-Naht seit N4).
+/// noch ungenutzte `RASTER_BASE` der Raster-Naht seit N4, die Bits von
+/// `Params.flags` (`FLAG_*`, `params::flag`) seit N5).
 pub fn codegen_table() -> Vec<WgslConst> {
     let mut t: Vec<WgslConst> = TONEMAP_SHADER_CONSTANTS
         .iter()
@@ -71,6 +73,10 @@ pub fn codegen_table() -> Vec<WgslConst> {
         WgslConst::U32("LINEAR_BASE", u32_of(LINEAR_BASE, "LINEAR_BASE")),
         WgslConst::U32("RADIAL_BASE", u32_of(RADIAL_BASE, "RADIAL_BASE")),
         WgslConst::U32("RASTER_BASE", u32_of(RASTER_BASE, "RASTER_BASE")),
+        WgslConst::U32("FLAG_TONE_CURVE", flag::TONE_CURVE),
+        WgslConst::U32("FLAG_BYPASS", flag::BYPASS),
+        WgslConst::U32("FLAG_MASK_EFFECT", flag::MASK_EFFECT),
+        WgslConst::U32("FLAG_DETAIL", flag::DETAIL),
     ]);
     t
 }

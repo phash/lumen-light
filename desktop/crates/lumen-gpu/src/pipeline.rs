@@ -176,7 +176,7 @@ fn develop_eintraege() -> [wgpu::BindGroupLayoutEntry; 9] {
             std::mem::size_of::<Geo>(),
         ),
         // Masken: nur der Masken-Pass liest sie; Develop prueft seit E3 (a)
-        // den Schalter `mask_effect_on` in Bindung 0 statt `counts`.
+        // das Bit `flag::MASK_EFFECT` in Bindung 0 statt `counts`.
         uniform(6, fragment, std::mem::size_of::<Masks>()),
         // Raster-Naht (N4): Platzhalter, nicht gelesen.
         textur(7, filterbar, wgpu::TextureViewDimension::D2Array),
@@ -763,10 +763,9 @@ impl Developer {
         });
         let uniforms = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("develop-uniforms"),
-            contents: bytemuck::bytes_of(&Uniforms::new(
-                &DevelopParams::from_adjustments(&Adjustments::new_image()),
-                [1, 1],
-            )),
+            contents: bytemuck::bytes_of(&Uniforms::new(&DevelopParams::from_adjustments(
+                &Adjustments::new_image(),
+            ))),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let geo = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1312,7 +1311,7 @@ impl Developer {
             .then(|| MaskEffectKey::new(&geo, &masks, size))
             .flatten();
         // Schalter fuer Develop (E3 a): Bindung 8 ist ein Cache-Eintrag.
-        let uniforms = Uniforms::new(p, size).mit_masken_wirkung(key.is_some());
+        let uniforms = Uniforms::new(p).mit_masken_wirkung(key.is_some());
         gpu.queue
             .write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&uniforms));
         let pipeline = match readback {
