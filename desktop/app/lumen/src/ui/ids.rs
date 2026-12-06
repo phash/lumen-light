@@ -260,6 +260,46 @@ pub fn hsl_slider(axis: HslAxisKind, channel: HslChannel) -> String {
     format!("hsl-slider-{}-{}", axis.wire_name(), channel.wire_name())
 }
 
+/// Stern `n` der Meta-Steuerung (`MetaControls.tsx`: `${testId}-star-${n}`),
+/// `n = 0` ist „Keine Sterne“. Praefix `tile-{id}`, `row-{id}` oder `batch`.
+pub fn meta_star(prefix: &str, n: u8) -> String {
+    format!("{prefix}-star-{n}")
+}
+
+/// Ausloeser des Farblabel-Menues (`${testId}-label`).
+pub fn meta_label(prefix: &str) -> String {
+    format!("{prefix}-label")
+}
+
+/// Farblabel-Menue (`${testId}-label-menu`).
+pub fn meta_label_menu(prefix: &str) -> String {
+    format!("{prefix}-label-menu")
+}
+
+/// Eintrag des Farblabel-Menues (`${testId}-label-red` ... bzw. `-label-none`).
+pub fn meta_label_option(
+    prefix: &str,
+    label: Option<lumen_core::library::meta::ColorLabel>,
+) -> String {
+    let name = label.map_or("none", |l| l.wire_name());
+    format!("{prefix}-label-{name}")
+}
+
+/// Knopf „Ausgewählt“ (`${testId}-pick`).
+pub fn meta_pick(prefix: &str) -> String {
+    format!("{prefix}-pick")
+}
+
+/// Knopf „Abgelehnt“ (`${testId}-reject`).
+pub fn meta_reject(prefix: &str) -> String {
+    format!("{prefix}-reject")
+}
+
+/// Knopf „Markierung entfernen“ (`${testId}-unflag`).
+pub fn meta_unflag(prefix: &str) -> String {
+    format!("{prefix}-unflag")
+}
+
 /// Kurvenpunkt mit Index (`ToneCurvePanel.tsx:291`).
 pub fn tone_curve_point(index: usize) -> String {
     format!("tone-curve-point-{index}")

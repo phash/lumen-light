@@ -426,4 +426,30 @@ ui_strings! {
     CATALOG_CORRUPT_HINT = "Bearbeitungen kommen beim erneuten Import aus den .lumen-Dateien zurück.";
     CATALOG_RESTORE_BACKUP = "Letzte Sicherung wiederherstellen";
     CATALOG_RECREATE = "Neuen Katalog anlegen";
+
+    // ----- Meta-Steuerung der Bibliothek (N6 Task 13, `MetaControls.tsx`) -----
+    /// Gruppe der Sterne.
+    META_RATING_GROUP = "Bewertung";
+    META_STAR_FILLED = "★";
+    META_STAR_EMPTY = "☆";
+    /// Tooltip am aktuellen Stern: „3 Sterne – erneut klicken entfernt“.
+    META_STAR_AGAIN_SUFFIX = " – erneut klicken entfernt";
+    /// Null-Knopf der Stapelleiste (`{prefix}-star-0`).
+    META_STAR_CLEAR = "Keine Sterne";
+    /// Name des Ausloesers „Farblabel: Rot“, danach der Labelname.
+    META_LABEL_TRIGGER_PREFIX = "Farblabel: ";
+    META_LABEL_TRIGGER_NONE = "Farblabel: keins";
+    /// Tooltip „Farblabel Rot“, danach der Labelname.
+    META_LABEL_TOOLTIP_PREFIX = "Farblabel ";
+    /// Tooltip ohne Label und Name des Menues.
+    META_LABEL_CHOOSE = "Farblabel wählen";
+    META_LABEL_NONE = "Keins";
+    /// Gruppe der Markierungs-Knoepfe.
+    META_FLAG_GROUP = "Markierung";
+    META_FLAG_GLYPH = "⚑";
+    META_REJECT_GLYPH = "✖";
+    META_PICK_TOOLTIP = "Als ausgewählt markieren";
+    META_REJECT_TOOLTIP = "Als abgelehnt markieren";
+    /// Knopf der Stapelleiste (`{prefix}-unflag`).
+    META_UNFLAG = "Markierung entfernen";
 }
