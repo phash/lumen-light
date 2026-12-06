@@ -12,6 +12,7 @@
 //! Fokus-Rueckkehr liest die Begleitdatei neu (Konflikt).
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -47,7 +48,7 @@ use lumen_gpu::{DevelopParams, Geometry, NoiseModel, ReadbackData};
 use lumen_raw::{DecoderRegistry, OpenOptions, RawError, SourceFormat, proxy_long_edge};
 use lumen_sidecar::{Fingerprint, Loaded, SidecarStore};
 
-use lumen_catalog::{CatalogEvent, ImageId};
+use lumen_catalog::{CatalogEvent, ImageId, VolumeKind};
 use lumen_core::sched::CpuBudget;
 
 use crate::autosave::{
@@ -66,7 +67,7 @@ use crate::diag::DiagRun;
 use crate::events::{AppEvent, EventBus, OpenedImage};
 use crate::folder::{FolderList, NavDir, is_raw_ext};
 use crate::input::{self, AppFlags};
-use crate::io_worker::{IoJob, IoResult, IoWorker, Waker};
+use crate::io_worker::{IoJob, IoResult, IoWorker, PendingOutcome, Waker, beside_signature};
 use crate::library::batch_bar::{self, BatchAction};
 use crate::library::filter_bar::{self, FilterAction};
 use crate::library::pages::{self, PageAction};
@@ -84,8 +85,8 @@ use crate::loader::{Loader, LoaderEvent};
 use crate::open_ui::{dialog_start_dir, drop_hint_visible, first_openable};
 use crate::render::{PreparedKind, PreparedValue, ReadbackRequest, RenderError, Renderer, Target};
 use crate::session::{
-    Banner, BannerAction, BannerKind, OpenOrigin, RebuildTimer, Session, Stage, banner_cmd,
-    proxy_rebuild_needed, raw_error_text,
+    Banner, BannerAction, BannerKind, CatalogEdit, OpenOrigin, RebuildTimer, Session, Stage,
+    banner_cmd, proxy_rebuild_needed, raw_error_text,
 };
 use crate::settings::{LibrarySource, Settings, SettingsWriter};
 use crate::ui::mask_list::{MaskListAction, MaskListView};
@@ -221,6 +222,15 @@ impl<R> AppDeps<R> {
             catalog: None,
             reveal: None,
         }
+    }
+}
+
+/// Ansage beim Blaettern: „2 nicht verfügbare Bilder übersprungen.“ (A65).
+fn nav_skipped_text(n: usize) -> String {
+    if n == 1 {
+        strings::NAV_SKIPPED_ONE.to_owned()
+    } else {
+        format!("{n}{}", strings::NAV_SKIPPED_SUFFIX)
     }
 }
 
@@ -425,9 +435,40 @@ pub struct LumenApp<R: Renderer> {
     view: MainView,
     /// CPU-Budget des Katalogs (Interaktion schaltet um).
     cpu: CpuBudget,
-    /// Katalog-ID des offenen Bildes (Task 16 oeffnet per ID; lose Dateien
-    /// `None`).
-    open_image_id: Option<ImageId>,
+    /// Im Editor geoeffnete Katalog-Bilder dieser Sitzung (Foto -> ID,
+    /// Karte): Autosave schreibt zuerst in den Katalog (N6 Task 16).
+    catalog_photos: HashMap<PathBuf, CatalogPhoto>,
+    /// Autosave-Auftrag eines Katalog-Bildes -> (ID, `savedAt`).
+    catalog_tickets: HashMap<u64, (ImageId, String)>,
+    /// Auftraege aus `CatalogEvent::PendingWrites` -> ID.
+    pending_tickets: HashMap<u64, ImageId>,
+    /// Groesse und Fingerabdruck geoeffneter Katalog-Fotos (spart beim
+    /// Neuversuch liegengebliebener Begleitdateien das Lesen des Fotos).
+    known_fp: HashMap<PathBuf, (u64, Fingerprint)>,
+    /// Hinweis der Bibliothek (Laufwerk offline, Datei fehlt).
+    library_notice: Option<Banner>,
+    /// Oeffnen aus der Bibliothek wartet auf die Zeile.
+    library_open_wait: Option<ImageId>,
+    /// Blaettern in der Ergebnisliste (gehaltene Taste bzw. Zeilen fehlen).
+    catalog_nav: CatalogNav,
+}
+
+/// Ein im Editor geoeffnetes Katalog-Bild.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CatalogPhoto {
+    id: ImageId,
+    /// Karten-Volume: Begleitdatei nur in den Ausweichordner (A47).
+    card: bool,
+}
+
+/// Blaettern im Editor ueber die Ergebnisliste der Bibliothek.
+#[derive(Clone, Copy, Debug, Default)]
+struct CatalogNav {
+    /// Gehaltene Taste: Position (wandert sofort) und Oeffnen zu diesem
+    /// Zeitpunkt.
+    held: Option<(ImageId, Millis)>,
+    /// Zeilen fehlten im Cache: nach dem Nachladen erneut blaettern.
+    retry: Option<(NavDir, bool, ImageId)>,
 }
 
 /// Geometrie, die die Vorher-Seite betrifft: Zuschnitt, Winkel (Bits, damit
@@ -617,7 +658,13 @@ impl<R: Renderer> LumenApp<R> {
             library: LibraryState::new(),
             view,
             cpu,
-            open_image_id: None,
+            catalog_photos: HashMap::new(),
+            catalog_tickets: HashMap::new(),
+            pending_tickets: HashMap::new(),
+            known_fp: HashMap::new(),
+            library_notice: None,
+            library_open_wait: None,
+            catalog_nav: CatalogNav::default(),
         };
         if deps.restarted.is_some() {
             app.set_banner(Banner::new(
@@ -812,6 +859,7 @@ impl<R: Renderer> LumenApp<R> {
             banner_cmd::SIDECAR_KEEP_ANYWAY => self.sidecar_keep_anyway(),
             banner_cmd::SIDECAR_DISCARD => self.sidecar_discard(),
             banner_cmd::SIDECAR_TAKE_FOREIGN => self.sidecar_take_foreign(),
+            banner_cmd::CATALOG_ADD_FOLDER => self.add_open_folder_to_catalog(),
             _ => {}
         }
         Some(c)
@@ -1232,12 +1280,24 @@ impl<R: Renderer> LumenApp<R> {
             }
         }
         self.view = v;
+        // Zurueck in die Bibliothek: das zuletzt gezeigte Bild wird die
+        // aktive Kachel, fokussiert und sichtbar gescrollt.
+        if v == MainView::Library
+            && let Some(id) = self.session.as_ref().and_then(|s| s.image_id)
+            && let Some(i) = self.library.index_of(id)
+        {
+            if let Some(sc) = self.library.scroll_to_show(i) {
+                self.library.request_scroll(sc);
+            }
+            self.library.set_active(id);
+            self.library.request_focus(id);
+        }
     }
 
     /// Bild-Ereignis zum offenen Bild.
     fn opened_image(&self, path: PathBuf) -> OpenedImage {
         OpenedImage {
-            id: self.open_image_id,
+            id: self.session.as_ref().and_then(|s| s.image_id),
             path,
         }
     }
@@ -1249,7 +1309,29 @@ impl<R: Renderer> LumenApp<R> {
             return;
         };
         self.library.set_now(now);
-        for e in port.poll() {
+        let events = port.poll();
+        for e in events {
+            // Editor-Ereignisse (Startzustand, liegengebliebene Dateien)
+            // gehoeren der App, nicht der Bibliothek.
+            let e = match e {
+                CatalogEvent::Edit {
+                    req,
+                    id,
+                    state,
+                    revision,
+                } => {
+                    self.on_catalog_edit(req, id, state, revision);
+                    continue;
+                }
+                CatalogEvent::PendingWrites { sidecar } => {
+                    self.on_pending_writes(sidecar);
+                    continue;
+                }
+                e => e,
+            };
+            let Some(port) = self.catalog.as_deref() else {
+                return;
+            };
             let im_betrieb_kaputt = matches!(e, CatalogEvent::Corrupt);
             for a in self.library.handle(e, port, &self.settings) {
                 self.events.emit(a);
@@ -1300,6 +1382,82 @@ impl<R: Renderer> LumenApp<R> {
         if aktiv && let Some(t) = self.events.last_interaction() {
             let rest = t.saturating_add(CPU_INTERACTION_MS).saturating_sub(now);
             ctx.request_repaint_after(Duration::from_millis(rest.max(1)));
+        }
+    }
+
+    /// Oeffnen und Blaettern aus der Bibliothek (nur `logic()`): Wunsch aus
+    /// `builtin.library.open_editor`, auf ihre Zeile wartendes Oeffnen,
+    /// gehaltenes Blaettern und Blaettern nach nachgeladenen Zeilen.
+    fn tick_catalog_open(&mut self, now: Millis) {
+        if self.catalog.is_none() {
+            return;
+        }
+        if let Some(id) = self.library.take_open_request() {
+            self.open_catalog_image(id);
+        }
+        if let Some(id) = self.library_open_wait
+            && self.library.rows.peek(id).is_some()
+        {
+            self.open_catalog_image(id);
+        }
+        if let Some((dir, held, warten)) = self.catalog_nav.retry
+            && self.library.rows.peek(warten).is_some()
+            && let Some(id) = self.session.as_ref().and_then(|s| s.image_id)
+        {
+            self.catalog_nav.retry = None;
+            self.navigate_catalog(id, dir, held);
+        }
+        if let Some((id, t)) = self.catalog_nav.held
+            && now >= t
+        {
+            self.catalog_nav.held = None;
+            if let Some(row) = self.library.rows.peek(id).cloned() {
+                self.open_catalog_row(row, OpenOrigin::Nav);
+            }
+        }
+    }
+
+    /// `load_edit` beantwortet: Startzustand des offenen Katalog-Bildes.
+    fn on_catalog_edit(
+        &mut self,
+        req: u64,
+        id: ImageId,
+        state: Option<Box<ImageEditState>>,
+        revision: i64,
+    ) {
+        if let Some(s) = self.session.as_mut()
+            && s.image_id == Some(id)
+            && matches!(s.catalog_edit, CatalogEdit::Waiting(r) if r == req)
+        {
+            s.catalog_edit = CatalogEdit::Loaded { state, revision };
+        }
+    }
+
+    /// Liegengebliebene Begleitdateien: je Eintrag ein Auftrag an
+    /// `lumen-io` mit Foto-Pfad und Katalog-Stand. Das offene Bild und
+    /// Bilder mit offener Autosave-Arbeit schreibt der Autosave selbst
+    /// (meldet danach `sidecar_written`).
+    fn on_pending_writes(&mut self, list: Vec<(ImageId, PathBuf, ImageEditState)>) {
+        let own = self.catalog.as_deref().map(|p| p.own_writes());
+        for (id, photo, edit_state) in list {
+            let offen = self.session.as_ref().is_some_and(|s| s.path == photo);
+            let arbeit = self
+                .autosave
+                .get(&photo)
+                .is_some_and(|e| e.has_pending_work());
+            if offen || arbeit {
+                continue;
+            }
+            let ticket = self.autosave.next_ticket();
+            self.pending_tickets.insert(ticket, id);
+            let known = self.known_fp.get(&photo).copied();
+            self.io.send(IoJob::WritePending {
+                ticket,
+                photo,
+                edit_state,
+                known,
+                own: own.clone(),
+            });
         }
     }
 
@@ -1462,6 +1620,16 @@ impl<R: Renderer> LumenApp<R> {
     }
 
     /// Generation der wartenden Ladung (Test, Spec „Bildwechsel“ 4).
+    /// `OpenOptions::no_mmap` des zuletzt gestarteten Oeffnens (Tests).
+    pub fn loader_no_mmap(&self) -> Option<bool> {
+        self.loader.last_no_mmap()
+    }
+
+    /// Hinweis der Bibliothek (Laufwerk offline, Datei fehlt).
+    pub fn library_notice(&self) -> Option<&Banner> {
+        self.library_notice.as_ref()
+    }
+
     pub fn loader_waiting(&self) -> Option<u64> {
         self.loader.waiting_generation()
     }
@@ -1539,6 +1707,28 @@ impl<R: Renderer> LumenApp<R> {
 
     /// „DSC_0001.NEF · 12 von 148“; Ordner nicht lesbar: „… · – von –“.
     pub fn position_text(&self) -> String {
+        // Katalog-Bild: Position in der Ergebnisliste der Bibliothek.
+        if self.catalog.is_some()
+            && let Some(s) = &self.session
+            && let Some(id) = s.image_id
+        {
+            let pos = self.catalog_nav.held.map_or(id, |(t, _)| t);
+            let name = self
+                .library
+                .rows
+                .peek(pos)
+                .map_or_else(|| s.file_name(), |r| r.file_name.clone());
+            let zaehler = match self.library.index_of(pos) {
+                Some(i) => format!(
+                    "{}{}{}",
+                    i + 1,
+                    strings::POSITION_OF,
+                    self.library.ids().len()
+                ),
+                None => strings::POSITION_UNKNOWN.to_owned(),
+            };
+            return format!("{name}{}{zaehler}", strings::POSITION_SEPARATOR);
+        }
         let name = match (&self.folder.name, &self.session) {
             (Some(n), _) => n.to_string_lossy().into_owned(),
             (None, Some(s)) => s.file_name(),
@@ -2262,10 +2452,111 @@ impl<R: Renderer> LumenApp<R> {
 
     /// Oeffnet ein Bild (Dialog, Drag & Drop, Kommandozeile).
     pub fn open(&mut self, path: PathBuf) {
-        self.open_with(path, OpenOrigin::User);
+        self.open_with(path, OpenOrigin::User, false);
     }
 
-    fn open_with(&mut self, path: PathBuf, origin: OpenOrigin) {
+    /// Lose Datei oeffnen (N3-Weg). `no_mmap`: ohne mmap lesen (F7/A43).
+    fn open_with(&mut self, path: PathBuf, origin: OpenOrigin, no_mmap: bool) {
+        self.open_inner(path, origin, no_mmap, false);
+    }
+
+    /// Katalog-Bild oeffnen (`builtin.library.open_editor`, Tests): Pfad aus
+    /// der Zeile; offline bzw. fehlend -> Hinweis in der Bibliothek, kein
+    /// Wechsel. Fehlt die Zeile im Cache, wird sie geholt und das Oeffnen
+    /// folgt mit ihr.
+    pub fn open_catalog_image(&mut self, id: ImageId) {
+        let Some(row) = self.library.rows.peek(id).cloned() else {
+            if let Some(port) = self.catalog.as_deref() {
+                self.library.fetch_rows(port, vec![id]);
+            }
+            self.library_open_wait = Some(id);
+            return;
+        };
+        self.library_open_wait = None;
+        self.open_catalog_row(row, OpenOrigin::Library);
+    }
+
+    /// Kann das Bild geoeffnet werden? `Ok((no_mmap, karte))`, sonst der
+    /// Hinweistext (Laufwerk offline, Datei fehlt).
+    fn availability(&self, row: &lumen_catalog::schema::ImageRow) -> Result<(bool, bool), String> {
+        let vol = self
+            .library
+            .volumes()
+            .iter()
+            .find(|v| v.id == row.volume_id);
+        let offline = vol.map_or(row.offline, |v| !v.online);
+        if offline {
+            let label = vol
+                .and_then(|v| {
+                    v.label.clone().filter(|l| !l.is_empty()).or_else(|| {
+                        v.mount_path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                    })
+                })
+                .unwrap_or_else(|| strings::VOLUME_UNKNOWN.to_owned());
+            return Err(format!(
+                "{}{label}{}",
+                strings::VOLUME_OFFLINE_PREFIX,
+                strings::VOLUME_OFFLINE_SUFFIX
+            ));
+        }
+        if row.missing {
+            return Err(strings::FILE_MISSING.to_owned());
+        }
+        let no_mmap =
+            vol.is_some_and(|v| matches!(v.kind, VolumeKind::Removable | VolumeKind::Network));
+        let card =
+            vol.is_some_and(|v| v.is_card) || self.library.card_root_for(&row.path).is_some();
+        Ok((no_mmap, card))
+    }
+
+    /// Katalog-Bild aus seiner Zeile oeffnen: Hinweis statt Oeffnen, wenn es
+    /// nicht verfuegbar ist; sonst `open_inner` mit `image_id` und
+    /// `load_edit` (Startzustand aus dem Katalog).
+    fn open_catalog_row(&mut self, row: lumen_catalog::schema::ImageRow, origin: OpenOrigin) {
+        let (no_mmap, card) = match self.availability(&row) {
+            Ok(v) => v,
+            Err(text) => {
+                self.library_notice = Some(Banner::new(BannerKind::VolumeOffline, text, true));
+                return;
+            }
+        };
+        self.open_inner(row.path.clone(), origin, no_mmap, true);
+        let req = self.library.next_req();
+        let Some(s) = self.session.as_mut() else {
+            return;
+        };
+        s.image_id = Some(row.id);
+        s.row_mtime_ns = Some(row.mtime_ns);
+        s.catalog_edit = CatalogEdit::Waiting(req);
+        let path = s.path.clone();
+        self.catalog_photos
+            .insert(path, CatalogPhoto { id: row.id, card });
+        if let Some(port) = self.catalog.as_deref() {
+            port.load_edit(row.id, req);
+        }
+    }
+
+    /// Lose Datei: ihren Ordner in den Katalog aufnehmen (Banner-Knopf,
+    /// A22). Liegt er auf einer Karte, erscheint der Hinweis in der
+    /// Bibliothek.
+    fn add_open_folder_to_catalog(&mut self) {
+        let Some(dir) = self
+            .session
+            .as_ref()
+            .and_then(|s| s.path.parent().map(Path::to_path_buf))
+        else {
+            return;
+        };
+        self.remove_banner(BannerKind::CatalogAddFolder);
+        self.import_folder_path(dir, false);
+        if self.library.dialog_open() {
+            self.set_view(MainView::Library);
+        }
+    }
+
+    fn open_inner(&mut self, path: PathBuf, origin: OpenOrigin, no_mmap: bool, katalog: bool) {
         // Ordner, Begleitdatei und Blaettern brauchen einen absoluten Pfad.
         let path = cli::absolute(path);
         // Bildwechsel 1: offener Schub wird ein Schritt. 2: weicht der Stand
@@ -2294,7 +2585,8 @@ impl<R: Renderer> LumenApp<R> {
         if origin != OpenOrigin::Nav {
             self.view = MainView::Editor;
         }
-        self.open_image_id = None;
+        self.library_notice = None;
+        self.catalog_nav = CatalogNav::default();
         self.generation += 1;
         let generation = self.generation;
         self.state.reset_for_new_image();
@@ -2321,6 +2613,20 @@ impl<R: Renderer> LumenApp<R> {
         self.image_rect = None;
         self.dirty = false;
         self.banners.retain(|b| !b.kind.per_image());
+        // Lose Datei bei offenem Katalog: Aufnahme des Ordners anbieten (A22).
+        if !katalog && self.catalog.is_some() && self.library.is_open() {
+            let mut b = Banner::new(
+                BannerKind::CatalogAddFolder,
+                strings::CATALOG_ADD_FOLDER_NOTICE,
+                true,
+            );
+            b.actions.push(BannerAction {
+                label: strings::CATALOG_ADD_FOLDER,
+                command: banner_cmd::CATALOG_ADD_FOLDER,
+                test_id: ids::CATALOG_ADD_FOLDER,
+            });
+            self.set_banner(b);
+        }
         let text = if is_raw_ext(&path) {
             strings::DECODING_RAW
         } else {
@@ -2328,24 +2634,30 @@ impl<R: Renderer> LumenApp<R> {
         };
         self.set_banner(Banner::new(BannerKind::Decoding, text, false));
         let edge = self.proxy_edge();
-        self.loader.request(path.clone(), generation, edge);
+        self.loader.request(path.clone(), generation, edge, no_mmap);
         self.io.send(IoJob::Load {
             generation,
             photo: path.clone(),
         });
         self.renderer_stale = true;
-        self.folder.open_due = None;
-        self.folder.name = path.file_name().map(OsStr::to_os_string);
-        let dir = path.parent().map(Path::to_path_buf);
-        if dir != self.folder.dir {
-            self.folder.dir = dir;
-            self.folder.list = None;
-            self.folder.unreadable = false;
-            self.request_relist();
-        } else if origin != OpenOrigin::Nav {
-            self.request_relist();
+        if katalog {
+            // Katalog-Bilder blaettern ueber die Ergebnisliste, nicht ueber
+            // den Ordner (`FolderList` nur fuer lose Dateien).
+            self.folder = FolderNav::default();
+        } else {
+            self.folder.open_due = None;
+            self.folder.name = path.file_name().map(OsStr::to_os_string);
+            let dir = path.parent().map(Path::to_path_buf);
+            if dir != self.folder.dir {
+                self.folder.dir = dir;
+                self.folder.list = None;
+                self.folder.unreadable = false;
+                self.request_relist();
+            } else if origin != OpenOrigin::Nav {
+                self.request_relist();
+            }
+            self.folder.follow_name();
         }
-        self.folder.follow_name();
         self.session = Some(Session::new(generation, path, origin, edge));
     }
 
@@ -2363,6 +2675,12 @@ impl<R: Renderer> LumenApp<R> {
     /// Blaettern (←/→): ohne Umbruch. `held`: die Position wandert sofort,
     /// geoeffnet wird 150 ms nach dem letzten Schritt; sonst sofort.
     pub fn navigate(&mut self, dir: NavDir, held: bool) {
+        if self.catalog.is_some()
+            && let Some(id) = self.session.as_ref().and_then(|s| s.image_id)
+        {
+            self.navigate_catalog(id, dir, held);
+            return;
+        }
         let now = self.clock.now();
         let (Some(list), Some(from)) = (&self.folder.list, self.folder.pos) else {
             return;
@@ -2389,7 +2707,70 @@ impl<R: Renderer> LumenApp<R> {
         if held {
             self.folder.open_due = Some(now.saturating_add(HELD_NAV_DELAY_MS));
         } else {
-            self.open_with(path, OpenOrigin::Nav);
+            self.open_with(path, OpenOrigin::Nav, false);
+        }
+    }
+
+    /// Blaettern ueber die Ergebnisliste der Bibliothek (Quelle, Filter,
+    /// Sortierung, Sticky), ohne Umbruch; fehlende und Offline-Bilder werden
+    /// uebersprungen und angesagt (A65). Fehlen Zeilen im Cache, werden sie
+    /// geholt und das Blaettern folgt, sobald sie da sind.
+    fn navigate_catalog(&mut self, current: ImageId, dir: NavDir, held: bool) {
+        let now = self.clock.now();
+        let from = self.catalog_nav.held.map_or(current, |(t, _)| t);
+        let Some(i) = self.library.index_of(from) else {
+            return;
+        };
+        let ids = self.library.ids().to_vec();
+        let mut skipped = 0usize;
+        let mut j = i;
+        let target = loop {
+            let next = match dir {
+                NavDir::Next => j.checked_add(1).filter(|k| *k < ids.len()),
+                NavDir::Prev => j.checked_sub(1),
+            };
+            let Some(k) = next else {
+                break None;
+            };
+            j = k;
+            match self.library.rows.peek(ids[k]) {
+                None => {
+                    // Zeilen in Blaetterrichtung nachladen (eine Seite).
+                    let page: Vec<ImageId> = match dir {
+                        NavDir::Next => ids[k..]
+                            .iter()
+                            .take(crate::library::state::PAGE_IDS)
+                            .copied()
+                            .collect(),
+                        NavDir::Prev => ids[..=k]
+                            .iter()
+                            .rev()
+                            .take(crate::library::state::PAGE_IDS)
+                            .copied()
+                            .collect(),
+                    };
+                    if let Some(port) = self.catalog.as_deref() {
+                        self.library.fetch_rows(port, page);
+                    }
+                    self.catalog_nav.retry = Some((dir, held, ids[k]));
+                    return;
+                }
+                Some(r) if self.availability(r).is_err() => skipped += 1,
+                Some(r) => break Some(r.clone()),
+            }
+        };
+        self.catalog_nav.retry = None;
+        // Kein oeffenbares Bild mehr in dieser Richtung: stehen bleiben.
+        let Some(row) = target else {
+            return;
+        };
+        if held {
+            self.catalog_nav.held = Some((row.id, now.saturating_add(HELD_NAV_DELAY_MS)));
+        } else {
+            self.open_catalog_row(row, OpenOrigin::Nav);
+        }
+        if skipped > 0 {
+            self.announce(nav_skipped_text(skipped));
         }
     }
 
@@ -2419,10 +2800,16 @@ impl<R: Renderer> LumenApp<R> {
             && let Some(p) = self.session.as_ref().map(|s| s.path.clone())
         {
             let bild = self.opened_image(p);
+            // Bibliothek: Zeile neu laden (Edit-Hash, `image-stale-{id}` bis
+            // zum neuen Vorschaubild); lose Dateien ohne Wirkung.
+            if let (Some(id), Some(port)) = (bild.id, self.catalog.as_deref()) {
+                self.library.fetch_rows(port, vec![id]);
+            }
             self.events.emit(AppEvent::EditChanged(bild));
         }
         self.events.tick(now);
         self.poll_catalog(ctx, now);
+        self.tick_catalog_open(now);
         self.note_edit(now);
         self.refresh_sidebar_model();
         if let Err(e) = self.settings_writer.tick() {
@@ -2451,7 +2838,7 @@ impl<R: Renderer> LumenApp<R> {
                 .zip(self.folder.pos)
                 .and_then(|(l, i)| l.entries.get(i).cloned());
             if let Some(p) = ziel {
-                self.open_with(p, OpenOrigin::Nav);
+                self.open_with(p, OpenOrigin::Nav, false);
             }
         }
         let mess_frame = self.diag_frame();
@@ -2704,11 +3091,48 @@ impl<R: Renderer> LumenApp<R> {
                 }
             }
             IoResult::Written { ticket, result, .. } => {
+                // Katalog-Bild: Ergebnis der Datei an den Katalog (Signatur
+                // bzw. `pending_writes`); ein Konflikt loest der Autosave.
+                if let Some((id, saved_at)) = self.catalog_tickets.remove(&ticket)
+                    && let Some(port) = self.catalog.as_deref()
+                {
+                    match &result {
+                        Ok(w) => port.sidecar_written(id, w.disk, saved_at),
+                        Err(lumen_sidecar::WriteError::Conflict { .. }) => {}
+                        Err(_) => port.sidecar_failed(id),
+                    }
+                }
                 if let Some((photo, outcome)) = self.autosave.on_write_result(ticket, result, now) {
                     self.on_write_outcome(&photo, outcome);
                 }
             }
             IoResult::Rechecked { photo, loaded } => self.on_recheck(&photo, loaded, now),
+            IoResult::PendingWritten { ticket, outcome } => {
+                if let Some(id) = self.pending_tickets.remove(&ticket)
+                    && let Some(port) = self.catalog.as_deref()
+                {
+                    match outcome {
+                        PendingOutcome::Written { disk, saved_at } => {
+                            port.sidecar_written(id, disk, saved_at)
+                        }
+                        PendingOutcome::Failed => port.sidecar_failed(id),
+                        PendingOutcome::Skipped => {}
+                    }
+                }
+            }
+            IoResult::Stat {
+                id,
+                size,
+                sha,
+                meta,
+            } => {
+                // Datei seit dem Lesen veraendert (andere Laenge): nichts.
+                if let (Some((len, mtime_ns)), Some(port)) = (meta, self.catalog.as_deref())
+                    && len == size
+                {
+                    port.take_fingerprint(id, size, mtime_ns, sha);
+                }
+            }
         }
     }
 
@@ -2726,12 +3150,12 @@ impl<R: Renderer> LumenApp<R> {
                     self.folder.list = Some(list);
                     self.folder.unreadable = false;
                     if let Some(p) = erstes {
-                        self.open_with(p, OpenOrigin::Start);
+                        self.open_with(p, OpenOrigin::Start, false);
                     }
                 }
                 // Kein Ordner: als Datei oeffnen (fehlt sie, meldet das
                 // `lumen-open`).
-                Err(_) => self.open_with(dir, OpenOrigin::Start),
+                Err(_) => self.open_with(dir, OpenOrigin::Start, false),
             }
             return;
         }
@@ -2895,9 +3319,12 @@ impl<R: Renderer> LumenApp<R> {
             return;
         }
         let fehlt = matches!(error, RawError::Io(e) if e.kind() == io::ErrorKind::NotFound);
-        let (origin, pfad) = (s.origin, s.path.display().to_string());
+        let (origin, pfad, katalog) =
+            (s.origin, s.path.display().to_string(), s.image_id.is_some());
         let text = if fehlt && origin == OpenOrigin::Nav {
-            self.request_relist();
+            if !katalog {
+                self.request_relist();
+            }
             Some(format!("{}{pfad}", strings::ERR_FILE_GONE_PREFIX))
         } else if fehlt {
             Some(format!("{}{pfad}", strings::ERR_FILE_NOT_FOUND_PREFIX))
@@ -2922,9 +3349,18 @@ impl<R: Renderer> LumenApp<R> {
     /// Bearbeitbar, sobald Proxy hochgeladen und Begleitdatei gelesen sind
     /// (Spec „Ablauf je Bild“ 5). Wendet den gelesenen Stand an.
     fn try_become_editable(&mut self) {
+        let katalog_offen = self.library.is_open();
         let Some(s) = self.session.as_mut() else {
             return;
         };
+        // Katalog nicht (mehr) offen: keine Antwort auf `load_edit` zu
+        // erwarten, Startzustand wie ohne Zeile.
+        if !katalog_offen && matches!(s.catalog_edit, CatalogEdit::Waiting(_)) {
+            s.catalog_edit = CatalogEdit::Loaded {
+                state: None,
+                revision: 0,
+            };
+        }
         if !s.ready_for_editing() {
             return;
         }
@@ -2954,6 +3390,16 @@ impl<R: Renderer> LumenApp<R> {
             });
         let mut banner = None;
         let mut start = Some(standard);
+        // Katalog-Bild mit Bearbeitungszeile: deren Stand ist der Start (der
+        // Katalog ist zur Laufzeit die Quelle, Spec „Begleitdatei und
+        // Katalog“); die Begleitdatei laeuft danach wie in N3 (Banner,
+        // Konflikt, Fingerabdruck), ihr Stand gilt nur ohne Zeile.
+        let katalog_stand = match &s.catalog_edit {
+            CatalogEdit::Loaded {
+                state: Some(st), ..
+            } => Some((**st).clone()),
+            _ => None,
+        };
         match &s.sidecar {
             Some(Loaded::Ok { file, .. }) if Some(file.image.size) == file_size => {
                 // Passende Datei: ihr Stand, ohne Automatik.
@@ -2990,6 +3436,9 @@ impl<R: Renderer> LumenApp<R> {
             }
             Some(Loaded::Missing) | None => {}
         }
+        if let Some(k) = katalog_stand {
+            start = Some(k);
+        }
         if let Some(st) = start.take() {
             self.state.apply_edit_state(st);
         }
@@ -3000,6 +3449,13 @@ impl<R: Renderer> LumenApp<R> {
             .loaded(&path, info, &self.state.to_edit_state())
         {
             self.state.apply_edit_state(eigen);
+        }
+        // Karten-Volume (auch lose Datei von der Karte): nie neben das Foto
+        // schreiben, immer der Ausweichordner (A47).
+        let karte = self.catalog_photos.get(&path).is_some_and(|c| c.card)
+            || self.library.card_root_for(&path).is_some();
+        if let Some(e) = self.autosave.open_entry() {
+            e.set_fallback_only(karte);
         }
         self.remove_banner(BannerKind::Decoding);
         if let Some(b) = banner {
@@ -3029,14 +3485,35 @@ impl<R: Renderer> LumenApp<R> {
         }
     }
 
-    /// Auftrag an `lumen-io`; `savedAt` = jetzt (beim Einreihen).
-    fn send_write(&self, o: WriteOrder) {
+    /// Auftrag an `lumen-io`; `savedAt` = jetzt (beim Einreihen). Katalog-
+    /// Bild (N6): zuerst `upsert_edit` (Writer), dann das eigene Schreiben
+    /// anmelden (Pfad, Laenge, SHA-256, A61), dann die Datei.
+    fn send_write(&mut self, o: WriteOrder) {
         let file = o.to_file();
+        if let Some(cp) = self.catalog_photos.get(&o.photo).copied()
+            && let Some(port) = self.catalog.as_deref()
+        {
+            let req = self.library.next_req();
+            port.upsert_edit(cp.id, &o.edit_state, crate::io_worker::unix_ms(), req);
+            // Im Ausweichordner (Karte) beobachtet kein Watcher.
+            if !o.fallback_only {
+                let (len, sha) = beside_signature(&file);
+                port.own_writes().announce(
+                    lumen_sidecar::beside_path(&o.photo),
+                    len,
+                    sha,
+                    crate::io_worker::unix_ms(),
+                );
+            }
+            self.catalog_tickets
+                .insert(o.ticket, (cp.id, file.saved_at.clone()));
+        }
         self.io.send(IoJob::Write {
             photo: o.photo,
             file,
             expected: o.expected,
             backup_first: o.backup_first,
+            fallback_only: o.fallback_only,
             ticket: o.ticket,
         });
     }
@@ -3101,7 +3578,20 @@ impl<R: Renderer> LumenApp<R> {
             return;
         };
         s.fingerprint = Some(fp);
-        if s.stage == Stage::Editable {
+        let editable = s.stage == Stage::Editable;
+        // Katalog-Bild: Fingerabdruck an den Katalog, mit mtime der Datei
+        // (`lumen-io`), damit er nur zur bekannten Version passt.
+        if let (Some(id), Some(size)) = (s.image_id, s.file_size) {
+            let photo = s.path.clone();
+            self.known_fp.insert(photo.clone(), (size, fp));
+            self.io.send(IoJob::Stat {
+                id,
+                photo,
+                size,
+                sha: fp.0,
+            });
+        }
+        if editable {
             self.check_fingerprint(fp);
         }
     }
@@ -4223,6 +4713,8 @@ impl<R: Renderer> LumenApp<R> {
         let einstellungen = self.settings.library.clone();
         let offen = matches!(self.library.phase(), CatalogPhase::Open);
         let fenster_w = ui.ctx().content_rect().width();
+        let notiz = self.library_notice.clone();
+        let mut notiz_aus = banners::BannerOutput::default();
         let lib = &mut self.library;
         if offen && lib.jobs().next().is_some() {
             egui::Panel::bottom("lumen-job-bar")
@@ -4262,94 +4754,109 @@ impl<R: Renderer> LumenApp<R> {
                     .fill(theme::STONE_950)
                     .inner_margin(egui::Margin::same(16)),
             )
-            .show(ui, |ui| match lib.phase().clone() {
-                CatalogPhase::Loading => {
-                    lib.clear_layout();
-                    pages::loading(ui);
-                }
-                CatalogPhase::Open => {
-                    // Breite vor den Leisten: zu schmale Fenster lassen die
-                    // Leisten ueberstehen, das Raster nicht.
-                    let breite = ui.available_width();
-                    let aktiv = einstellungen.filter.is_active();
-                    let (gefiltert, gesamt) = lib.totals();
-                    let zaehler = lib
-                        .loaded()
-                        .then(|| states::count_text(gefiltert, gesamt, aktiv));
-                    zustand = states::head(ui, zaehler, lib.sources_open);
-                    let area = ui.available_rect_before_wrap();
-                    announce::show_library(ui, area, lib.announcement());
-                    if filter_bar::visible(lib.loaded(), lib.ids().len(), &einstellungen.filter) {
-                        ui.add_space(4.0);
-                        filter =
-                            filter_bar::show(ui, &einstellungen.filter, einstellungen.view, kachel);
-                    }
-                    // Stapelleiste: Platz fest reserviert (kein Springen).
-                    let n = lib.selection().len();
-                    let (rect, _) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), batch_bar::BAR_H),
-                        egui::Sense::hover(),
-                    );
-                    if n > 0 {
-                        let ids: Vec<ImageId> =
-                            lib.selection().ids().into_iter().map(ImageId).collect();
-                        let c = batch_bar::common(lib, &ids);
-                        let mut zeile = ui.new_child(
-                            egui::UiBuilder::new()
-                                .max_rect(rect)
-                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                        );
-                        stapel = batch_bar::show(&mut zeile, n, c, &mut lib.batch_picker);
-                    }
-                    if let Some(h) = lib.hidden_notice() {
-                        states::hidden_notice(ui, h);
-                    }
-                    if let Some(e) = lib.last_error().map(str::to_owned)
-                        && let Some(a) = states::error(ui, &e, lib.load_failed())
-                    {
-                        zustand = Some(a);
-                    }
-                    let leer = states::empty_kind(
-                        lib.loaded(),
-                        lib.load_failed(),
-                        lib.ids().len(),
-                        aktiv,
-                        einstellungen.source == LibrarySource::All,
-                        lib.source_counts().all,
-                    );
-                    if let Some(k) = leer {
+            .show(ui, |ui| {
+                let ganz = ui.max_rect();
+                match lib.phase().clone() {
+                    CatalogPhase::Loading => {
                         lib.clear_layout();
-                        if let Some(a) = states::empty(ui, k, !lib.cards().is_empty()) {
+                        pages::loading(ui);
+                    }
+                    CatalogPhase::Open => {
+                        // Breite vor den Leisten: zu schmale Fenster lassen die
+                        // Leisten ueberstehen, das Raster nicht.
+                        let breite = ui.available_width();
+                        let aktiv = einstellungen.filter.is_active();
+                        let (gefiltert, gesamt) = lib.totals();
+                        let zaehler = lib
+                            .loaded()
+                            .then(|| states::count_text(gefiltert, gesamt, aktiv));
+                        zustand = states::head(ui, zaehler, lib.sources_open);
+                        let area = ui.available_rect_before_wrap();
+                        announce::show_library(ui, area, lib.announcement());
+                        if filter_bar::visible(lib.loaded(), lib.ids().len(), &einstellungen.filter)
+                        {
+                            ui.add_space(4.0);
+                            filter = filter_bar::show(
+                                ui,
+                                &einstellungen.filter,
+                                einstellungen.view,
+                                kachel,
+                            );
+                        }
+                        // Stapelleiste: Platz fest reserviert (kein Springen).
+                        let n = lib.selection().len();
+                        let (rect, _) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), batch_bar::BAR_H),
+                            egui::Sense::hover(),
+                        );
+                        if n > 0 {
+                            let ids: Vec<ImageId> =
+                                lib.selection().ids().into_iter().map(ImageId).collect();
+                            let c = batch_bar::common(lib, &ids);
+                            let mut zeile = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(rect)
+                                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                            );
+                            stapel = batch_bar::show(&mut zeile, n, c, &mut lib.batch_picker);
+                        }
+                        if let Some(h) = lib.hidden_notice() {
+                            states::hidden_notice(ui, h);
+                        }
+                        if let Some(e) = lib.last_error().map(str::to_owned)
+                            && let Some(a) = states::error(ui, &e, lib.load_failed())
+                        {
                             zustand = Some(a);
                         }
-                    } else if lib.load_failed() {
-                        lib.clear_layout();
-                    } else {
-                        // Eigene Flaeche mit der Breite vor den Leisten
-                        // (ueberstehende Leisten verbreitern das Raster nicht).
-                        let rest = egui::Rect::from_min_size(
-                            ui.cursor().min,
-                            egui::vec2(breite, ui.available_height()),
+                        let leer = states::empty_kind(
+                            lib.loaded(),
+                            lib.load_failed(),
+                            lib.ids().len(),
+                            aktiv,
+                            einstellungen.source == LibrarySource::All,
+                            lib.source_counts().all,
                         );
-                        let mut flaeche = ui.new_child(
-                            egui::UiBuilder::new()
-                                .max_rect(rest)
-                                .layout(egui::Layout::top_down(egui::Align::Min)),
-                        );
-                        kacheln = if liste {
-                            list::show_list(&mut flaeche, lib, now)
+                        if let Some(k) = leer {
+                            lib.clear_layout();
+                            if let Some(a) = states::empty(ui, k, !lib.cards().is_empty()) {
+                                zustand = Some(a);
+                            }
+                        } else if lib.load_failed() {
+                            lib.clear_layout();
                         } else {
-                            grid::show_grid(&mut flaeche, lib, kachel, now)
-                        };
-                        ui.advance_cursor_after_rect(flaeche.min_rect());
+                            // Eigene Flaeche mit der Breite vor den Leisten
+                            // (ueberstehende Leisten verbreitern das Raster nicht).
+                            let rest = egui::Rect::from_min_size(
+                                ui.cursor().min,
+                                egui::vec2(breite, ui.available_height()),
+                            );
+                            let mut flaeche = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(rest)
+                                    .layout(egui::Layout::top_down(egui::Align::Min)),
+                            );
+                            kacheln = if liste {
+                                list::show_list(&mut flaeche, lib, now)
+                            } else {
+                                grid::show_grid(&mut flaeche, lib, kachel, now)
+                            };
+                            ui.advance_cursor_after_rect(flaeche.min_rect());
+                        }
                     }
+                    CatalogPhase::Failed(e) => {
+                        lib.clear_layout();
+                        aktion = pages::failure(ui, &e);
+                    }
+                    CatalogPhase::Corrupt { .. } => lib.clear_layout(),
                 }
-                CatalogPhase::Failed(e) => {
-                    lib.clear_layout();
-                    aktion = pages::failure(ui, &e);
+                // Hinweis (Laufwerk offline, Datei fehlt) ueber dem Raster.
+                if let Some(b) = &notiz {
+                    notiz_aus = banners::show_library(ui, ganz, b);
                 }
-                CatalogPhase::Corrupt { .. } => lib.clear_layout(),
             });
+        if notiz_aus.dismiss.is_some() {
+            self.library_notice = None;
+        }
         // Fokuswunsch (Entfernen, Abbrechen): bis das Ziel ihn hat.
         if let Some(t) = self.library.take_focus_try() {
             let id = crate::library::tile_widgets::widget_id(&t);

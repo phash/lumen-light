@@ -228,6 +228,14 @@ test_ids! {
     REMOVE_SELECTED_DIALOG = "remove-selected-dialog";
     REMOVE_SELECTED_CONFIRM = "remove-selected-confirm";
     REMOVE_SELECTED_CANCEL = "remove-selected-cancel";
+    // Bibliothek <-> Editor (N6 Task 16, Spec „Begleitdatei“ / A22).
+    /// Banner „Dieses Bild ist nicht im Katalog.“ (lose Datei).
+    CATALOG_ADD_FOLDER_BANNER = "catalog-add-folder-banner";
+    /// Knopf „Ordner in den Katalog aufnehmen“ darin.
+    CATALOG_ADD_FOLDER = "catalog-add-folder";
+    /// Hinweis in der Bibliothek „Das Laufwerk „T7“ ist nicht verbunden.“
+    /// bzw. „Die Datei fehlt.“ (Builder-ID, Oeffnen im Editor ging nicht).
+    LIBRARY_BANNER = "library-banner";
 }
 
 /// N4-IDs der Spec, deren UI noch fehlt (Task 13-Ruling). Leer seit Task 16:

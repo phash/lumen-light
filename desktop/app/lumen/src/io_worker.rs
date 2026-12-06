@@ -1,16 +1,25 @@
 //! Thread `lumen-io` (Spec „Threads und Frame-Schleife“): Ordner auflisten,
 //! Begleitdatei lesen und schreiben, strikt der Reihe nach. Die Bilddatei
-//! liest `lumen-io` nie (das tut nur `lumen-open`).
+//! liest `lumen-io` nur fuer liegengebliebene Begleitdateien des Katalogs,
+//! deren Fingerabdruck die App nicht kennt (`IoJob::WritePending`, N6);
+//! sonst liest sie nur `lumen-open`.
 //!
 //! Ergebnisse gehen ueber einen Kanal zurueck; danach ruft der Thread den
 //! Weckruf (`ctx.request_repaint()` in der App, in Tests beliebig).
 
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::SystemTime;
 
-use lumen_sidecar::{DiskState, Loaded, Location, SidecarFile, SidecarStore, WriteError, Written};
+use lumen_catalog::{ImageId, OwnWrites};
+use lumen_core::edit_state::ImageEditState;
+use lumen_sidecar::{
+    DiskState, Fingerprint, ImageRef, Loaded, Location, SidecarFile, SidecarStore, WriteError,
+    Written, rfc3339_utc_millis, to_bytes,
+};
+use sha2::{Digest, Sha256};
 
 use crate::folder::{FolderList, list_folder};
 
@@ -34,7 +43,30 @@ pub enum IoJob {
         file: SidecarFile,
         expected: Option<DiskState>,
         backup_first: bool,
+        /// Nur in den Ausweichordner (Karten-Volume, A47); `backup_first`
+        /// sichert dann nur die eigene Ausweichdatei.
+        fallback_only: bool,
         ticket: u64,
+    },
+    /// Liegengebliebene Begleitdatei aus dem Katalog (N6
+    /// `CatalogEvent::PendingWrites`): Groesse und Fingerabdruck des Fotos
+    /// aus `known`, sonst liest `lumen-io` das Foto dafuer einmal; danach
+    /// eigenes Schreiben bei `own` anmelden und schreiben. Eine Datei aus
+    /// neuerer Version oder eine nicht lesbare bleibt unberuehrt.
+    WritePending {
+        ticket: u64,
+        photo: PathBuf,
+        edit_state: ImageEditState,
+        known: Option<(u64, Fingerprint)>,
+        own: Option<Arc<OwnWrites>>,
+    },
+    /// Groesse und mtime des Fotos (N6: Fingerabdruck an den Katalog, der
+    /// ihn nur zur bekannten Dateiversion uebernimmt).
+    Stat {
+        id: ImageId,
+        photo: PathBuf,
+        size: u64,
+        sha: [u8; 32],
     },
     /// Begleitdatei erneut lesen (Fokus-Rueckkehr, Spec „Konflikt“): wie
     /// `Load`, aber ohne Generation; die App vergleicht den Plattenstand.
@@ -63,6 +95,76 @@ pub enum IoResult {
         photo: PathBuf,
         loaded: Loaded,
     },
+    PendingWritten {
+        ticket: u64,
+        outcome: PendingOutcome,
+    },
+    Stat {
+        id: ImageId,
+        size: u64,
+        sha: [u8; 32],
+        /// (Laenge, mtime in ns) bzw. `None`, wenn `stat` scheiterte.
+        meta: Option<(u64, i64)>,
+    },
+}
+
+/// Ergebnis eines `WritePending`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingOutcome {
+    Written {
+        disk: DiskState,
+        saved_at: String,
+    },
+    /// E/A-Fehler (bleibt in `pending_writes`).
+    Failed,
+    /// Nicht geschrieben und kein Fehler (neuere Version, nicht lesbar,
+    /// Konflikt).
+    Skipped,
+}
+
+/// mtime in Nanosekunden seit 1970 (wie `lumen-catalog` `walk::mtime_ns`:
+/// davor negativ, unbekannt 0).
+pub fn mtime_ns(m: &std::fs::Metadata) -> i64 {
+    match m.modified() {
+        Ok(t) => match t.duration_since(std::time::UNIX_EPOCH) {
+            Ok(d) => i64::try_from(d.as_nanos()).unwrap_or(i64::MAX),
+            Err(e) => -i64::try_from(e.duration().as_nanos()).unwrap_or(i64::MAX),
+        },
+        Err(_) => 0,
+    }
+}
+
+/// Wanduhr in ms seit 1970 (Katalog-Zeitstempel, eigene Schreibvorgaenge).
+pub fn unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// Laenge und SHA-256 der Bytes, die `store.write` neben das Foto schreibt
+/// (`image.path` leer), fuer `OwnWrites::announce`.
+pub fn beside_signature(file: &SidecarFile) -> (u64, [u8; 32]) {
+    let mut f = file.clone();
+    f.image.path = None;
+    let b = to_bytes(&f);
+    (b.len() as u64, Sha256::digest(&b).into())
+}
+
+/// Groesse und SHA-256 einer Datei, in Bloecken gelesen.
+fn foto_signatur(photo: &Path) -> io::Result<(u64, Fingerprint)> {
+    let mut f = std::fs::File::open(photo)?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut n = 0u64;
+    loop {
+        let k = f.read(&mut buf)?;
+        if k == 0 {
+            break;
+        }
+        h.update(&buf[..k]);
+        n += k as u64;
+    }
+    Ok((n, Fingerprint(h.finalize().into())))
 }
 
 /// Griff auf den Thread. Faellt er, endet der Thread nach dem letzten
@@ -113,13 +215,62 @@ pub fn write_sidecar(
     file: &SidecarFile,
     expected: Option<DiskState>,
     backup_first: bool,
+    fallback_only: bool,
     store: &mut SidecarStore,
 ) -> Result<Written, WriteError> {
+    if fallback_only {
+        // Karte (A47): nie neben dem Foto umbenennen oder schreiben.
+        if backup_first && let (Some(d), Ok(c)) = (store.data_dir(), std::fs::canonicalize(photo)) {
+            let p = lumen_sidecar::fallback_path(&c, d);
+            sichern(&p, store)?;
+        }
+        return store.write_fallback(photo, file, expected.as_ref());
+    }
     if backup_first {
         let data_dir = store.data_dir().map(Path::to_path_buf);
         alte_sichern(photo, store, data_dir.as_deref())?;
     }
     store.write(photo, file, expected.as_ref())
+}
+
+/// `IoJob::WritePending` ausfuehren.
+fn schreibe_liegengebliebene(
+    photo: &Path,
+    edit_state: ImageEditState,
+    known: Option<(u64, Fingerprint)>,
+    own: Option<&OwnWrites>,
+    store: &mut SidecarStore,
+) -> PendingOutcome {
+    let expected = match lumen_sidecar::load(photo, store.data_dir()) {
+        Loaded::Newer { .. } | Loaded::Unreadable { .. } => return PendingOutcome::Skipped,
+        Loaded::Ok { disk, .. } | Loaded::Corrupt { disk, .. } => Some(disk),
+        Loaded::Missing => None,
+    };
+    let (size, fp) = match known {
+        Some(k) => k,
+        None => match foto_signatur(photo) {
+            Ok(k) => k,
+            Err(_) => return PendingOutcome::Failed,
+        },
+    };
+    let file = SidecarFile {
+        writer: crate::autosave::WRITER.to_owned(),
+        saved_at: rfc3339_utc_millis(SystemTime::now()),
+        image: ImageRef::for_photo(photo, size, fp, None),
+        edit_state,
+    };
+    if let Some(o) = own {
+        let (len, sha) = beside_signature(&file);
+        o.announce(lumen_sidecar::beside_path(photo), len, sha, unix_ms());
+    }
+    match store.write(photo, &file, expected.as_ref()) {
+        Ok(w) => PendingOutcome::Written {
+            disk: w.disk,
+            saved_at: file.saved_at,
+        },
+        Err(WriteError::Conflict { .. }) => PendingOutcome::Skipped,
+        Err(_) => PendingOutcome::Failed,
+    }
 }
 
 fn ausfuehren(job: IoJob, store: &mut SidecarStore, data_dir: Option<&Path>) -> IoResult {
@@ -141,13 +292,41 @@ fn ausfuehren(job: IoJob, store: &mut SidecarStore, data_dir: Option<&Path>) -> 
             file,
             expected,
             backup_first,
+            fallback_only,
             ticket,
         } => {
-            let result = write_sidecar(&photo, &file, expected, backup_first, store);
+            let result = write_sidecar(&photo, &file, expected, backup_first, fallback_only, store);
             IoResult::Written {
                 ticket,
                 photo,
                 result,
+            }
+        }
+        IoJob::WritePending {
+            ticket,
+            photo,
+            edit_state,
+            known,
+            own,
+        } => {
+            let outcome =
+                schreibe_liegengebliebene(&photo, edit_state, known, own.as_deref(), store);
+            IoResult::PendingWritten { ticket, outcome }
+        }
+        IoJob::Stat {
+            id,
+            photo,
+            size,
+            sha,
+        } => {
+            let meta = std::fs::metadata(&photo)
+                .ok()
+                .map(|m| (m.len(), mtime_ns(&m)));
+            IoResult::Stat {
+                id,
+                size,
+                sha,
+                meta,
             }
         }
         IoJob::Recheck(photo) => {

@@ -124,6 +124,8 @@ struct Wunsch {
     path: PathBuf,
     generation: u64,
     proxy_edge: u32,
+    /// Ohne mmap oeffnen (Volume `Removable`/`Network`, F7/A43).
+    no_mmap: bool,
 }
 
 pub struct Loader<P: Send + 'static> {
@@ -141,6 +143,8 @@ pub struct Loader<P: Send + 'static> {
     /// `lumen-prepare`; `Drop` wartet auf sein Ende (der Preparer haelt die
     /// GPU, sie darf nicht erst nach dem Ende von `main` fallen).
     prepare_thread: Option<JoinHandle<()>>,
+    /// `OpenOptions::no_mmap` des zuletzt gestarteten Oeffnens (Tests).
+    last_no_mmap: Option<bool>,
 }
 
 impl<P: PreparedValue + Send + 'static> Loader<P> {
@@ -213,13 +217,15 @@ impl<P: PreparedValue + Send + 'static> Loader<P> {
             full: None,
             pending_rebuild: None,
             prepare_thread,
+            last_no_mmap: None,
         }
     }
 
     /// Neues Bild laden. Das bisherige aktive Oeffnen wird abgebrochen und
     /// laeuft aus; sind beide Plaetze belegt, wartet die Ladung (nur die
-    /// neueste).
-    pub fn request(&mut self, path: PathBuf, generation: u64, proxy_edge: u32) {
+    /// neueste). `no_mmap`: Datei ohne mmap lesen (`RawSource::open_read`,
+    /// Wechseldatentraeger und Netzlaufwerke, F7/A43).
+    pub fn request(&mut self, path: PathBuf, generation: u64, proxy_edge: u32, no_mmap: bool) {
         self.current.store(generation, Ordering::Release);
         self.full = None;
         self.pending_rebuild = None;
@@ -231,8 +237,14 @@ impl<P: PreparedValue + Send + 'static> Loader<P> {
             path,
             generation,
             proxy_edge,
+            no_mmap,
         });
         self.pump();
+    }
+
+    /// `no_mmap` des zuletzt gestarteten Oeffnens (`None` = noch keins).
+    pub fn last_no_mmap(&self) -> Option<bool> {
+        self.last_no_mmap
     }
 
     /// `(aktiv, auslaufend)` belegt.
@@ -300,11 +312,13 @@ impl<P: PreparedValue + Send + 'static> Loader<P> {
             max_threads: None,
             notify: Some(Arc::clone(&self.waker)),
             fingerprint: true,
+            no_mmap: w.no_mmap,
             ..OpenOptions::default()
         };
         if let Some(t) = self.open_tweak {
             t(&mut opts);
         }
+        self.last_no_mmap = Some(opts.no_mmap);
         let open = open_staged(w.path, opts, Arc::clone(&self.registry));
         self.active = Some(Slot {
             generation: w.generation,

@@ -4,6 +4,8 @@
 
 use std::path::PathBuf;
 
+use lumen_catalog::ImageId;
+use lumen_core::edit_state::ImageEditState;
 use lumen_raw::{RawError, RawMeta, SourceFormat, proxy_long_edge};
 use lumen_sidecar::{Fingerprint, Loaded};
 
@@ -34,8 +36,26 @@ pub enum OpenOrigin {
     Start,
     /// Dialog, Drag & Drop, `open()`.
     User,
-    /// Blaettern im Ordner.
+    /// Blaettern im Ordner bzw. in der Ergebnisliste der Bibliothek.
     Nav,
+    /// Aus der Bibliothek (`builtin.library.open_editor`, N6).
+    Library,
+}
+
+/// Bearbeitung des Katalogs fuer ein Katalog-Bild (N6, `load_edit`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum CatalogEdit {
+    /// Lose Datei (nicht im Katalog).
+    None,
+    /// `load_edit(id, req)` gestellt, Antwort steht aus: noch nicht
+    /// bearbeitbar.
+    Waiting(u64),
+    /// Antwort da; `state` `None` = keine Zeile (Standard). `revision` 0 =
+    /// keine Zeile (A71).
+    Loaded {
+        state: Option<Box<ImageEditState>>,
+        revision: i64,
+    },
 }
 
 /// Zustand des offenen Bildes.
@@ -65,6 +85,12 @@ pub struct Session {
     pub full_available: bool,
     /// Lange Kante, mit der der aktuelle Proxy bestellt wurde.
     pub proxy_edge: u32,
+    /// Katalog-ID (N6); `None` = lose Datei.
+    pub image_id: Option<ImageId>,
+    /// Bearbeitung aus dem Katalog (Startzustand, N6).
+    pub catalog_edit: CatalogEdit,
+    /// mtime der Zeile beim Oeffnen (ns), nur Katalog-Bilder.
+    pub row_mtime_ns: Option<i64>,
 }
 
 impl Session {
@@ -85,6 +111,9 @@ impl Session {
             preview_installed: false,
             full_available: false,
             proxy_edge,
+            image_id: None,
+            catalog_edit: CatalogEdit::None,
+            row_mtime_ns: None,
         }
     }
 
@@ -97,13 +126,15 @@ impl Session {
             .into_owned()
     }
 
-    /// Bearbeitbar werden darf es, sobald Proxy hochgeladen und
-    /// Begleitdatei gelesen sind (auf den Fingerabdruck wird nicht gewartet).
+    /// Bearbeitbar werden darf es, sobald Proxy hochgeladen, Begleitdatei
+    /// gelesen und (Katalog-Bild) die Bearbeitung des Katalogs da ist (auf
+    /// den Fingerabdruck wird nicht gewartet).
     pub fn ready_for_editing(&self) -> bool {
         matches!(self.stage, Stage::Opening | Stage::Preview)
             && self.decoded
             && self.proxy_installed
             && self.sidecar.is_some()
+            && !matches!(self.catalog_edit, CatalogEdit::Waiting(_))
     }
 }
 
@@ -118,6 +149,12 @@ pub enum BannerKind {
     Restart,
     Software,
     DialogMissing,
+    /// Lose Datei bei offenem Katalog: „Dieses Bild ist nicht im Katalog.“
+    /// mit „Ordner in den Katalog aufnehmen“ (N6, A22).
+    CatalogAddFolder,
+    /// In der Bibliothek: Laufwerk nicht verbunden bzw. Datei fehlt (N6,
+    /// Oeffnen im Editor ging nicht).
+    VolumeOffline,
 }
 
 impl BannerKind {
@@ -169,12 +206,15 @@ pub mod banner_cmd {
     pub const SIDECAR_DISCARD: &str = "builtin.sidecar.discard";
     /// „Fremde Version übernehmen“ (Konflikt, eigener Stand gewann).
     pub const SIDECAR_TAKE_FOREIGN: &str = "builtin.sidecar.take_foreign";
+    /// „Ordner in den Katalog aufnehmen“ (lose Datei, N6 A22).
+    pub const CATALOG_ADD_FOLDER: &str = "builtin.catalog.add_folder";
     /// Alle, in Reihenfolge der Registrierung.
-    pub const ALL: [&str; 4] = [
+    pub const ALL: [&str; 5] = [
         SIDECAR_APPLY_ANYWAY,
         SIDECAR_KEEP_ANYWAY,
         SIDECAR_DISCARD,
         SIDECAR_TAKE_FOREIGN,
+        CATALOG_ADD_FOLDER,
     ];
 }
 

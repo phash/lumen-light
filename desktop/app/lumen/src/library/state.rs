@@ -121,7 +121,7 @@ pub struct LibraryState<T> {
     active: Option<ImageId>,
     /// Letzte Ansage fuer `library-announce`.
     announcement: String,
-    /// `LIBRARY_OPEN_EDITOR` angefordert (Task 16 oeffnet).
+    /// `LIBRARY_OPEN_EDITOR` angefordert (`logic()` oeffnet, Task 16).
     open_request: Option<ImageId>,
     /// Bilder mit Meta-Aenderung, die bis zum Filterwechsel sichtbar bleiben.
     sticky: Vec<ImageId>,
@@ -434,6 +434,14 @@ impl<T> LibraryState<T> {
     /// Liegt `path` auf einer erkannten Karte?
     pub fn card_root_for(&self, path: &std::path::Path) -> Option<PathBuf> {
         import_ui::card_root_for(path, &self.cards, &self.volumes)
+    }
+
+    /// Zeilen holen (Antwort `Rows` mit der aktuellen Generation), etwa fuer
+    /// das Oeffnen und Blaettern im Editor oder nach `EditChanged`.
+    pub fn fetch_rows(&mut self, port: &dyn CatalogPort, ids: Vec<ImageId>) {
+        if !ids.is_empty() {
+            port.fetch_rows(ids, self.generation);
+        }
     }
 
     /// Neue Abfrage mit naechster Generation (Sticky-IDs dabei).

@@ -50,7 +50,9 @@ pub fn natural_cmp(a: &OsStr, b: &OsStr) -> Ordering {
         .then_with(|| a.as_encoded_bytes().cmp(b.as_encoded_bytes()))
 }
 
-/// Bilder eines Ordners in natuerlicher Sortierung.
+/// Bilder eines Ordners in natuerlicher Sortierung. Seit N6 nur fuer lose
+/// Dateien (Dateidialog, Kommandozeile, Ablegen); Katalog-Bilder blaettern
+/// ueber die Ergebnisliste der Bibliothek.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FolderList {
     pub dir: PathBuf,

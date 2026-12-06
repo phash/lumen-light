@@ -142,7 +142,7 @@ impl CommandBus {
     pub fn builtin() -> Self {
         use CommandContext::{Editor, Global};
         // (id, Titel, Menue, Kontext, braucht Bild, braucht bearbeitbares Bild)
-        let tabelle: [Zeile; 38] = [
+        let tabelle: [Zeile; 39] = [
             (
                 cmd::FILE_OPEN,
                 strings::MENU_FILE_OPEN,
@@ -450,6 +450,16 @@ impl CommandBus {
                 Editor,
                 true,
                 true,
+            ),
+            // Banner „Dieses Bild ist nicht im Katalog.“ (N6 Task 16): Bild
+            // offen, auch nicht bearbeitbar.
+            (
+                banner_cmd::CATALOG_ADD_FOLDER,
+                strings::CATALOG_ADD_FOLDER,
+                None,
+                Editor,
+                true,
+                false,
             ),
         ];
         let mit_bild = parse_expr(MIT_BILD).expect("eingebauter Ausdruck");

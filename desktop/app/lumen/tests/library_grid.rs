@@ -318,14 +318,19 @@ fn doppelklick_oeffnet_editor_befehl() {
     let mut l = bibliothek(20);
     l.doppelklick_kachel(6);
     assert!(l.a().dispatch_log().contains(&cmd::LIBRARY_OPEN_EDITOR));
-    assert_eq!(l.a().library().open_request(), Some(ImageId(6)));
+    // Seit Task 16 oeffnet `logic()` den Wunsch sofort im Editor.
+    assert_eq!(l.a().library().open_request(), None);
+    assert_eq!(l.a().session().and_then(|s| s.image_id), Some(ImageId(6)));
+    assert_eq!(l.a().view(), lumen::view::View::Editor);
+    l.app().dispatch(cmd::VIEW_LIBRARY);
+    l.laufen(2);
     // Knopf „Bearbeiten“ ebenso (Name nennt die Datei).
     assert_eq!(
         l.text(&ids::image_edit(ImageId(8))),
         "„b8.jpg“ im Editor öffnen"
     );
     l.klick_id(&ids::image_edit(ImageId(8)));
-    assert_eq!(l.a().library().open_request(), Some(ImageId(8)));
+    assert_eq!(l.a().session().and_then(|s| s.image_id), Some(ImageId(8)));
 }
 
 fn zustaende() -> HashMap<i64, lumen_catalog::schema::ImageRow> {

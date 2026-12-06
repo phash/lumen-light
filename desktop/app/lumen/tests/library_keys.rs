@@ -134,12 +134,16 @@ fn p_x_u() {
 #[test]
 fn e_und_enter_oeffnen() {
     let mut l = bibliothek(10);
+    let offen = |l: &L| l.a().session().and_then(|s| s.image_id);
     fokus(&mut l, 4);
     l.taste(Key::E, Modifiers::NONE);
-    assert_eq!(l.a().library().open_request(), Some(ImageId(4)));
+    // Seit Task 16 oeffnet `logic()` den Wunsch sofort im Editor.
+    assert_eq!(offen(&l), Some(ImageId(4)));
+    l.app().dispatch(cmd::VIEW_LIBRARY);
+    l.laufen(2);
     fokus(&mut l, 5);
     l.taste(Key::Enter, Modifiers::NONE);
-    assert_eq!(l.a().library().open_request(), Some(ImageId(5)));
+    assert_eq!(offen(&l), Some(ImageId(5)));
     let n = l
         .a()
         .dispatch_log()

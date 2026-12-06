@@ -215,6 +215,14 @@ const KATALOG_SEITEN: &[&str] = &[
     ids::CATALOG_RESTORE_BACKUP,
     ids::CATALOG_RECREATE,
 ];
+/// N6 Bibliothek und Editor (Task 16): Hinweis der Bibliothek (offline,
+/// Datei fehlt), Banner fuer lose Dateien mit Aufnahme-Knopf
+/// (`tests/library_editor.rs`).
+const BIB_EDITOR: &[&str] = &[
+    ids::LIBRARY_BANNER,
+    ids::CATALOG_ADD_FOLDER_BANNER,
+    ids::CATALOG_ADD_FOLDER,
+];
 
 #[test]
 fn ids_vollstaendig_abgedeckt() {
@@ -245,6 +253,7 @@ fn ids_vollstaendig_abgedeckt() {
         LEISTEN,
         ZUSTAENDE,
         BIB_DIALOGE,
+        BIB_EDITOR,
     ] {
         for id in liste {
             assert!(abgedeckt.insert(id), "{id} doppelt in den Szenarien");

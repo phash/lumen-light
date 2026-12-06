@@ -650,4 +650,17 @@ ui_strings! {
     /// Ansage nach dem Entfernen: „1 Bild aus dem Katalog entfernt.“ / „12“ + Suffix.
     REMOVED_ONE = "1 Bild aus dem Katalog entfernt.";
     REMOVED_SUFFIX = " Bilder aus dem Katalog entfernt.";
+    // Bibliothek <-> Editor (N6 Task 16).
+    /// „Das Laufwerk „T7“ ist nicht verbunden.“ in Teilen.
+    VOLUME_OFFLINE_PREFIX = "Das Laufwerk „";
+    VOLUME_OFFLINE_SUFFIX = "“ ist nicht verbunden.";
+    /// Laufwerk ohne bekannten Namen.
+    VOLUME_UNKNOWN = "unbekannt";
+    FILE_MISSING = "Die Datei fehlt.";
+    /// Blaettern im Editor: „1 nicht verfügbares Bild übersprungen.“ /
+    /// „2“ + Suffix (A65).
+    NAV_SKIPPED_ONE = "1 nicht verfügbares Bild übersprungen.";
+    NAV_SKIPPED_SUFFIX = " nicht verfügbare Bilder übersprungen.";
+    CATALOG_ADD_FOLDER_NOTICE = "Dieses Bild ist nicht im Katalog.";
+    CATALOG_ADD_FOLDER = "Ordner in den Katalog aufnehmen";
 }

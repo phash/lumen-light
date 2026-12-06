@@ -137,6 +137,8 @@ pub struct WriteOrder {
     pub image: ImageRef,
     pub expected: Option<DiskState>,
     pub backup_first: bool,
+    /// Nur in den Ausweichordner (Karten-Volume, N6 A47).
+    pub fallback_only: bool,
 }
 
 impl WriteOrder {
@@ -222,6 +224,8 @@ pub struct Autosave {
     failed: Option<u64>,
     /// Das Bild ist offen (eine offene Frage bleibt nur dann offen).
     open: bool,
+    /// Liegt auf einem Karten-Volume: nur Ausweichordner (N6 A47).
+    fallback_only: bool,
 }
 
 impl Autosave {
@@ -254,6 +258,7 @@ impl Autosave {
             retry_at: None,
             failed: None,
             open: true,
+            fallback_only: false,
         };
         a.reload(info);
         a
@@ -283,6 +288,11 @@ impl Autosave {
 
     pub fn photo(&self) -> &Path {
         &self.photo
+    }
+
+    /// Karten-Volume (N6 A47): Begleitdatei nur in den Ausweichordner.
+    pub fn set_fallback_only(&mut self, on: bool) {
+        self.fallback_only = on;
     }
 
     pub fn blocked(&self) -> Option<Block> {
@@ -534,6 +544,7 @@ impl Autosave {
             image: ImageRef::for_photo(&self.photo, size, fingerprint, None),
             expected: self.expected,
             backup_first: self.backup_before_first_write,
+            fallback_only: self.fallback_only,
         })
     }
 
@@ -627,6 +638,12 @@ impl AutosaveQueue {
 
     pub fn get(&self, photo: &Path) -> Option<&Autosave> {
         self.entries.get(photo)
+    }
+
+    /// Naechste Auftragsnummer (gemeinsame Folge mit den Autosave-
+    /// Auftraegen; N6 liegengebliebene Begleitdateien).
+    pub fn next_ticket(&self) -> u64 {
+        self.tickets.next()
     }
 
     /// Eintrag des offenen Bildes.

@@ -251,11 +251,35 @@ impl SidecarStore {
                 Err(Attempt::Failed(e)) => return Err(e),
             }
         }
+        self.write_fallback_canonical(photo, &canonical, file, expected)
+    }
 
+    /// Wie `write`, aber immer in den Ausweichordner, nie neben das Foto
+    /// (Karten-Volumes, N6 A47: Lumen schreibt dort nichts). Ohne
+    /// Datenordner `NoFallbackDir`.
+    #[allow(clippy::result_large_err)]
+    pub fn write_fallback(
+        &mut self,
+        photo: &Path,
+        file: &SidecarFile,
+        expected: Option<&DiskState>,
+    ) -> Result<Written, WriteError> {
+        let canonical = std::fs::canonicalize(photo)?;
+        self.write_fallback_canonical(photo, &canonical, file.clone(), expected)
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn write_fallback_canonical(
+        &mut self,
+        photo: &Path,
+        canonical: &Path,
+        mut file: SidecarFile,
+        expected: Option<&DiskState>,
+    ) -> Result<Written, WriteError> {
         let data = self.data_dir.as_deref().ok_or(WriteError::NoFallbackDir)?;
         let dir = ensure_fallback_dir(data)?;
-        let target = dir.join(fallback_name(&canonical));
-        let canonical_text = path_text(&canonical);
+        let target = dir.join(fallback_name(canonical));
+        let canonical_text = path_text(canonical);
         if let Some(Ok(raw)) = read_file(&target)
             && owner(&raw.bytes, &canonical_text) != Owner::Ours
         {
@@ -268,7 +292,7 @@ impl SidecarStore {
         file.image.path = Some(canonical_text);
         self.try_write(
             photo,
-            &canonical,
+            canonical,
             &target,
             &file,
             expected,

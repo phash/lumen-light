@@ -62,7 +62,11 @@ impl Call {
     }
 }
 
+/// Wird bei jedem aufgezeichneten Aufruf gerufen (Reihenfolge-Pruefungen).
+pub type Probe = Arc<dyn Fn(&Call) + Send + Sync>;
+
 struct Inner {
+    probe: Option<Probe>,
     calls: Vec<Call>,
     events: VecDeque<CatalogEvent>,
     thumbs_path: PathBuf,
@@ -91,6 +95,7 @@ impl FakeCatalog {
         ));
         FakeCatalog {
             inner: Arc::new(Mutex::new(Inner {
+                probe: None,
                 calls: Vec::new(),
                 events: VecDeque::new(),
                 thumbs_path,
@@ -110,7 +115,16 @@ impl FakeCatalog {
     }
 
     fn rec(&self, c: Call) {
+        let probe = self.lock().probe.clone();
+        if let Some(p) = probe {
+            p(&c);
+        }
         self.lock().calls.push(c);
+    }
+
+    /// Haken bei jedem Aufruf (vor dem Aufzeichnen).
+    pub fn set_probe(&self, p: Probe) {
+        self.lock().probe = Some(p);
     }
 
     /// Ereignis fuer das naechste `poll`.
