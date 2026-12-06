@@ -1,0 +1,55 @@
+//! Zentraler SQLite-Katalog der Desktop-App (Spec N6
+//! `docs/superpowers/specs/2026-12-05-n6-catalog-design.md`).
+//!
+//! Haengt nie an `lumen-gpu` oder egui. Task 2: Katalog-Datei (Schema 001,
+//! Oeffnen, Sperre, Migrationen, Sicherung) in `db`, Kennungen in `ids`.
+
+use std::path::PathBuf;
+
+pub mod db;
+pub mod ids;
+
+pub use ids::{FolderId, ImageId, ImportId, JobId, VolumeId};
+
+/// Fehler beim Oeffnen des Katalogs (Spec „Start, Katalog öffnen,
+/// Migration“). Die App bildet jede Variante auf eine eigene Fehlerseite ab.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum OpenError {
+    /// `catalog.lock` gehoert einer anderen Instanz.
+    #[error("Der Katalog wird von einer anderen Lumen-Instanz verwendet.")]
+    Locked,
+    /// `user_version` groesser als bekannt: nie oeffnen, nie migrieren.
+    #[error("Katalog-Version {found} ist neuer als die bekannte Version {known}.")]
+    Newer { found: u32, known: u32 },
+    /// Keine Lumen-Datei (fremde `application_id`, kein SQLite-Kopf oder
+    /// `application_id = 0` mit fremden Tabellen). Datei bleibt unberuehrt.
+    #[error("Die Datei ist kein Lumen-Katalog.")]
+    Foreign,
+    /// `quick_check` nach unsauberem Ende gescheitert (oder SQLite meldet
+    /// Beschaedigung); `backup` = juengste Sicherung, falls vorhanden.
+    #[error("Der Katalog ist beschädigt.")]
+    Corrupt { backup: Option<PathBuf> },
+    /// Migrationsstufe `step` gescheitert und zurueckgerollt.
+    #[error("Migration auf Version {step} gescheitert: {cause} (Sicherung: {})", backup.display())]
+    Migration {
+        step: u32,
+        backup: PathBuf,
+        cause: String,
+    },
+    #[error("Dateifehler: {0}")]
+    Io(String),
+    #[error("SQLite-Fehler: {0}")]
+    Sqlite(String),
+}
+
+impl From<std::io::Error> for OpenError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e.to_string())
+    }
+}
+
+impl From<rusqlite::Error> for OpenError {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Sqlite(e.to_string())
+    }
+}

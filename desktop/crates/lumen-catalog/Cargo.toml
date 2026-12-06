@@ -1,0 +1,16 @@
+[package]
+name = "lumen-catalog"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Zentraler SQLite-Katalog der Desktop-App (N6): Schema, Oeffnen, Sperre, Migrationen, Sicherung"
+
+[dependencies]
+rusqlite.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+insta.workspace = true
+sha2.workspace = true

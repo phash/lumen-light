@@ -12,7 +12,7 @@ use std::process::Command;
 
 #[cfg(unix)]
 use lumen_sidecar::app_dirs::xdg_dir;
-use lumen_sidecar::app_dirs::{config_dir, data_dir};
+use lumen_sidecar::app_dirs::{cache_dir, config_dir, data_dir, platform_cache_dir};
 
 const KIND_VAR: &str = "LUMEN_APP_DIRS_KIND";
 
@@ -75,6 +75,8 @@ fn kind_druckt_ordner() {
     }
     println!("DATA_DIR={:?}", data_dir());
     println!("CONFIG_DIR={:?}", config_dir());
+    println!("CACHE_DIR={:?}", cache_dir());
+    println!("PLATFORM_CACHE_DIR={:?}", platform_cache_dir());
 }
 
 fn kind_ausgabe(envs: &[(&str, &str)]) -> String {
@@ -121,4 +123,58 @@ fn ohne_umlenkung_gilt_xdg() {
     let config = format!("CONFIG_DIR={:?}", Some(PathBuf::from("/x/config/lumen")));
     assert!(out.contains(&data), "{out}");
     assert!(out.contains(&config), "{out}");
+}
+
+/// N6 A5: `LUMEN_CACHE_DIR` ersetzt alles; sonst Linux
+/// `$XDG_CACHE_HOME/lumen` bzw. `~/.cache/lumen`, Windows
+/// `%LOCALAPPDATA%\Lumen\cache`.
+#[test]
+fn cache_dir_env_und_xdg() {
+    let out = kind_ausgabe(&[
+        ("LUMEN_CACHE_DIR", "/tmp/z"),
+        ("XDG_CACHE_HOME", "/nie/cache"),
+    ]);
+    let cache = format!("CACHE_DIR={:?}", Some(PathBuf::from("/tmp/z")));
+    assert!(out.contains(&cache), "{out}");
+
+    #[cfg(unix)]
+    {
+        assert_eq!(
+            xdg_dir(
+                Some(OsStr::new("/x/cache")),
+                Some(OsStr::new("/h")),
+                ".cache"
+            ),
+            Some(PathBuf::from("/x/cache/lumen"))
+        );
+        assert_eq!(
+            xdg_dir(None, Some(OsStr::new("/h")), ".cache"),
+            Some(PathBuf::from("/h/.cache/lumen"))
+        );
+        let out = kind_ausgabe(&[
+            ("LUMEN_CACHE_DIR", ""),
+            ("XDG_CACHE_HOME", "/x/cache"),
+            ("HOME", "/h"),
+        ]);
+        let cache = format!("CACHE_DIR={:?}", Some(PathBuf::from("/x/cache/lumen")));
+        assert!(out.contains(&cache), "{out}");
+        let out = kind_ausgabe(&[
+            ("LUMEN_CACHE_DIR", "/tmp/z"),
+            ("XDG_CACHE_HOME", ""),
+            ("HOME", "/h"),
+        ]);
+        let platform = format!(
+            "PLATFORM_CACHE_DIR={:?}",
+            Some(PathBuf::from("/h/.cache/lumen"))
+        );
+        assert!(out.contains(&platform), "Plattform ohne Umlenkung: {out}");
+    }
+
+    #[cfg(windows)]
+    {
+        let p = platform_cache_dir().expect("LocalAppData");
+        assert!(p.ends_with("Lumen\\cache"), "{p:?}");
+        let data = lumen_sidecar::app_dirs::platform_data_dir().unwrap();
+        assert_eq!(p, data.join("cache"));
+    }
 }

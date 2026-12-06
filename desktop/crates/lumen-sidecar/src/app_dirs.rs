@@ -1,12 +1,12 @@
 //! Daten- und Konfigordner ohne `dirs` (dessen `option-ext` ist MPL-2.0).
 //!
-//! | | `data_dir()` | `config_dir()` |
-//! |---|---|---|
-//! | Linux | `$XDG_DATA_HOME/lumen`, sonst `~/.local/share/lumen` | `$XDG_CONFIG_HOME/lumen`, sonst `~/.config/lumen` |
-//! | Windows | `FOLDERID_LocalAppData` + `\Lumen` | dasselbe |
+//! | | `data_dir()` | `config_dir()` | `cache_dir()` (N6) |
+//! |---|---|---|---|
+//! | Linux | `$XDG_DATA_HOME/lumen`, sonst `~/.local/share/lumen` | `$XDG_CONFIG_HOME/lumen`, sonst `~/.config/lumen` | `$XDG_CACHE_HOME/lumen`, sonst `~/.cache/lumen` |
+//! | Windows | `FOLDERID_LocalAppData` + `\Lumen` | dasselbe | `FOLDERID_LocalAppData` + `\Lumen\cache` |
 //!
-//! `LUMEN_DATA_DIR` bzw. `LUMEN_CONFIG_DIR` (gesetzt und nicht leer) ersetzen
-//! das Ergebnis vollstaendig, auch unter Windows (Tests).
+//! `LUMEN_DATA_DIR`, `LUMEN_CONFIG_DIR` bzw. `LUMEN_CACHE_DIR` (gesetzt und
+//! nicht leer) ersetzen das Ergebnis vollstaendig, auch unter Windows (Tests).
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -20,6 +20,27 @@ pub fn data_dir() -> Option<PathBuf> {
 /// Ordner fuer `settings.toml`. `None` wie bei `data_dir()`.
 pub fn config_dir() -> Option<PathBuf> {
     resolve("LUMEN_CONFIG_DIR", "XDG_CONFIG_HOME", ".config")
+}
+
+/// Ordner fuer den Vorschaubild-Cache (`thumbs.sqlite`, `thumbs/`; Spec N6
+/// A4/A5). `None` wie bei `data_dir()`.
+pub fn cache_dir() -> Option<PathBuf> {
+    match std::env::var_os("LUMEN_CACHE_DIR").filter(|v| !v.is_empty()) {
+        Some(v) => Some(PathBuf::from(v)),
+        None => platform_cache_dir(),
+    }
+}
+
+/// Cache-Ordner der Plattform ohne `LUMEN_CACHE_DIR`.
+pub fn platform_cache_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        local_app_data().map(|p| p.join("Lumen").join("cache"))
+    }
+    #[cfg(not(windows))]
+    {
+        platform_dir("XDG_CACHE_HOME", ".cache")
+    }
 }
 
 /// Datenordner der Plattform ohne `LUMEN_DATA_DIR` (Selbsttest: unter
