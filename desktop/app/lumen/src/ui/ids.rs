@@ -255,8 +255,8 @@ test_ids! {
     CARD_IMPORT_CANCEL = "card-import-cancel";
 }
 
-/// Quellenzeile einer erkannten Karte (`source-card-{n}`, n ab 1 in
-/// Reihenfolge der Erkennung).
+/// Quellenzeile einer erkannten Karte (`source-card-{n}`, n = 0-basierte
+/// Reihenfolge der Erkennung, Ruling 14).
 pub fn source_card(n: usize) -> String {
     format!("source-card-{n}")
 }
@@ -561,7 +561,7 @@ pub fn library_generated_examples() -> Vec<String> {
         folder_remove_cancel(f),
         job(j),
         job_cancel(j),
-        source_card(1),
+        source_card(0),
         card_group("2026-12-04"),
     ];
     v.extend(ColorLabel::ALL.map(filter_label));

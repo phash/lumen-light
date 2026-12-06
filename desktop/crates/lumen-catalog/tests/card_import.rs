@@ -659,6 +659,36 @@ fn keine_lumen_oder_xmp_auf_karte() {
     assert!(auf_karte.is_empty(), "{auf_karte:?}");
 }
 
+/// Kartenordner zuerst verknuepft (A23, „Trotzdem verknüpfen“): die
+/// Kartenzeilen zeigen auf die Karte selbst und sind keine Duplikate.
+#[test]
+fn karte_vorher_verknuepft_kein_duplikat() {
+    let a = aufbau("karte-verknuepft");
+    for (i, n) in ["DSC_0001.JPG", "DSC_0002.JPG"].iter().enumerate() {
+        datei(
+            &a.dcim.join(n),
+            &exif_jpeg(Some("2026:12:04 10:00:00"), &[b'0' + i as u8]),
+        );
+    }
+    let mut kv = volume("uuid:karte:/", &a.karte, VolumeKind::Removable);
+    kv.is_card = true;
+    let (cat, _f, mut rest, card) = katalog_karte(&a, vec![kv]);
+    let job = cat.import_folder(a.karte.clone());
+    job_ende(&cat, &mut rest, job);
+    let n: i64 = wert(
+        &a.t.paths(),
+        "SELECT count(*) FROM images i JOIN folders f ON f.id = i.folder_id
+         JOIN volumes v ON v.id = f.volume_id WHERE v.is_card = 1",
+    );
+    assert_eq!(n, 2);
+    let s = scan(&cat, &mut rest, &card, &a.ziel);
+    assert!(s.groups.iter().all(|g| !g.likely_present), "{s:?}");
+    let s = importiere(&cat, &mut rest, &card, &a.ziel);
+    assert_eq!(s.added, 2, "{s:?}");
+    assert_eq!(s.skipped, 0, "{s:?}");
+    assert_eq!(dateien(&tag(&a.ziel, 2026, 12, 4)).len(), 2);
+}
+
 // ------------------------------------------------------------ Abbrueche
 
 #[test]

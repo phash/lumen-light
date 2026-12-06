@@ -1241,7 +1241,10 @@ impl Copier<'_> {
 // ------------------------------------------------------------ SQL (Writer)
 
 /// Katalog-Zeilen gleicher Groesse, deren `file_name` oder `source_name`
-/// zum Kartennamen passt (gefaltet auf `case_insensitive`-Volumes).
+/// zum Kartennamen passt (gefaltet auf `case_insensitive`-Volumes). Zeilen
+/// auf Karten-Volumes zaehlen nie: nach „Trotzdem verknüpfen“ (A23) zeigen
+/// sie auf die Kartendatei selbst bzw. auf eine andere Karte und sind keine
+/// gesicherte Kopie.
 pub(crate) fn candidates(
     conn: &Connection,
     name: &str,
@@ -1253,7 +1256,7 @@ pub(crate) fn candidates(
         "SELECT i.id, i.file_name, i.source_name, i.content_sha256, i.missing, v.id,
            v.case_insensitive, v.last_mount_path, f.rel_path
          FROM images i JOIN folders f ON f.id = i.folder_id JOIN volumes v ON v.id = f.volume_id
-         WHERE i.size = ?1",
+         WHERE i.size = ?1 AND v.is_card = 0",
     )?;
     let rows = st.query_map([size], |r| {
         let file_name: String = r.get(1)?;

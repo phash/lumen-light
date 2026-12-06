@@ -150,7 +150,7 @@ pub fn show(ui: &mut Ui, v: &SourcesView<'_>) -> Option<SourceAction> {
                 }
             });
         for (i, c) in v.cards.iter().enumerate() {
-            if eintrag(ui, &source_label(c), &ids::source_card(i + 1), false, false) {
+            if eintrag(ui, &source_label(c), &ids::source_card(i), false, false) {
                 out = Some(SourceAction::Card(i));
             }
         }

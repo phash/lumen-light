@@ -1208,7 +1208,7 @@ fn ids_kamera_import() {
         ids::CARD_DETECTED_IMPORT,
         ids::CARD_DISMISS,
     ]);
-    t.pruefe(&[ids::source_card(1)]);
+    t.pruefe(&[ids::source_card(0)]);
     by_test_id(&t.h, ids::CARD_DETECTED_IMPORT).click();
     t.warte("Dialog", |a| a.library().card_dialog().is_some());
     let job = fake.last_job();

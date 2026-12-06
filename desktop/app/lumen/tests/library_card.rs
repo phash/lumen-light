@@ -174,7 +174,7 @@ fn banner_und_ignorieren() {
         1
     );
     // Quellenzeile bleibt.
-    assert!(l.gibt(&ids::source_card(1)));
+    assert!(l.gibt(&ids::source_card(0)));
 }
 
 #[test]
@@ -459,8 +459,8 @@ fn card_prompt_aus_kein_banner() {
     karte(&mut l, info("k1", "NIKON", "/media/NIKON"));
     assert!(!l.gibt(ids::CARD_DETECTED));
     // Quellenzeile und Menue gehen trotzdem.
-    assert!(l.gibt(&ids::source_card(1)));
-    l.klick_id(&ids::source_card(1));
+    assert!(l.gibt(&ids::source_card(0)));
+    l.klick_id(&ids::source_card(0));
     l.warte("Dialog", |l| l.gibt(ids::CARD_IMPORT_DIALOG));
 }
 
@@ -469,9 +469,9 @@ fn zwei_karten_eindeutige_ids() {
     let mut l = mit(|_| {});
     karte(&mut l, info("k1", "NIKON Z6_3", "/media/NIKON Z6_3"));
     karte(&mut l, info("k2", "EOS_DIGITAL", "/media/EOS_DIGITAL"));
-    assert_eq!(l.text(&ids::source_card(1)), "Karte (NIKON Z6_3)");
-    assert_eq!(l.text(&ids::source_card(2)), "Karte (EOS_DIGITAL)");
-    l.klick_id(&ids::source_card(2));
+    assert_eq!(l.text(&ids::source_card(0)), "Karte (NIKON Z6_3)");
+    assert_eq!(l.text(&ids::source_card(1)), "Karte (EOS_DIGITAL)");
+    l.klick_id(&ids::source_card(1));
     l.warte("Dialog", |l| l.gibt(ids::CARD_IMPORT_DIALOG));
     assert!(
         l.fake
