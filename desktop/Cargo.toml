@@ -46,7 +46,20 @@ base64 = "=0.23.1"
 wit-parser = "=0.263.0"
 schemars = "=1.2.3"
 # Nur unter Windows (app_dirs: SHGetKnownFolderPath, CoTaskMemFree).
-windows-sys = { version = "=0.61.2", features = ["Win32_UI_Shell", "Win32_System_Com", "Win32_Foundation"] }
+windows-sys = { version = "=0.61.2", features = [
+  "Win32_UI_Shell",
+  "Win32_System_Com",
+  "Win32_Foundation",
+  "Win32_Storage_FileSystem",
+  "Win32_System_WindowsProgramming",
+  "Win32_System_Diagnostics_Debug",
+  "Win32_NetworkManagement_WNet",
+  "Win32_System_Threading",
+  "Win32_System_Ioctl",
+  "Win32_System_IO",
+  "Win32_System_SystemInformation",
+  "Win32_Security",
+] }
 serde-saphyr = { version = "=2.1.1", default-features = false, features = ["serialize", "deserialize"] }
 # N3 Editor-App (Spec „Rahmenbedingungen“): eframe nur mit wgpu, wayland, x11,
 # accesskit; ohne default_fonts, clipboard, persistence, links, system_fonts.

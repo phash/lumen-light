@@ -13,16 +13,19 @@ use lumen_core::library::meta::ImageMetaPatch;
 use rusqlite::ErrorCode;
 
 use crate::Notify;
+use crate::card::{CARD_ROOTS_ENV, CardId, card_roots_override};
 use crate::db::CatalogPaths;
 use crate::events::{CatalogEvent, Sink};
 use crate::ids::ImageId;
 use crate::query::LibraryQuery;
 use crate::reader::{Reader, ReaderCmd};
+use crate::volumes::{SystemVolumes, VolCmd, VolumeSource, VolumeWatch};
 use crate::writer::{CatalogCmd, Writer};
 
 pub struct Catalog {
     cmd: Sender<CatalogCmd>,
     read: Sender<ReaderCmd>,
+    vol: Sender<VolCmd>,
     events: Mutex<Receiver<CatalogEvent>>,
     threads: Vec<JoinHandle<()>>,
 }
@@ -38,13 +41,25 @@ impl Catalog {
     /// Oeffnet asynchron auf `lumen-catalog-w` (Builder-Ruling 10): Ergebnis
     /// `CatalogEvent::Opened` bzw. `OpenFailed`. Auftraege davor werden
     /// danach abgearbeitet.
+    /// Volumes kommen vom System (`SystemVolumes`), Karten bei gesetztem
+    /// `LUMEN_CARD_ROOTS` aus dieser Liste.
     pub fn open(paths: CatalogPaths, notify: Notify) -> Catalog {
+        Self::new_with_volumes(paths, notify, Box::new(SystemVolumes::new()))
+    }
+
+    /// Wie `open`, aber mit eigener Volume-Quelle (Tests: `FakeVolumes`).
+    #[doc(hidden)]
+    pub fn new_with_volumes(
+        paths: CatalogPaths,
+        notify: Notify,
+        volumes: Box<dyn VolumeSource>,
+    ) -> Catalog {
         let (ev_tx, ev_rx) = channel();
         let sink = Sink::new(ev_tx, notify);
         let (cmd, cmd_rx) = channel();
         let (read, read_rx) = channel();
         let corrupt = Arc::new(AtomicBool::new(false));
-        let mut threads = Vec::with_capacity(2);
+        let mut threads = Vec::with_capacity(3);
 
         let reader = Reader::new(sink.clone(), Arc::clone(&corrupt));
         match std::thread::Builder::new()
@@ -55,6 +70,12 @@ impl Catalog {
             Err(e) => sink.send(CatalogEvent::Error(format!("Lese-Thread: {e}"))),
         }
         let writer = Writer::new(paths, sink.clone(), read.clone(), corrupt);
+        let watch = VolumeWatch::new(
+            volumes,
+            card_roots_override(std::env::var_os(CARD_ROOTS_ENV)),
+            sink.clone(),
+            cmd.clone(),
+        );
         match std::thread::Builder::new()
             .name("lumen-catalog-w".to_owned())
             .spawn(move || writer.run(cmd_rx))
@@ -64,9 +85,18 @@ impl Catalog {
                 "Schreib-Thread: {e}"
             )))),
         }
+        let (vol, vol_rx) = channel();
+        match std::thread::Builder::new()
+            .name("lumen-volumes".to_owned())
+            .spawn(move || watch.run(vol_rx))
+        {
+            Ok(h) => threads.push(h),
+            Err(e) => sink.send(CatalogEvent::Error(format!("Volume-Thread: {e}"))),
+        }
         Catalog {
             cmd,
             read,
+            vol,
             events: Mutex::new(ev_rx),
             threads,
         }
@@ -125,6 +155,13 @@ impl Catalog {
         self.send(CatalogCmd::RemoveImages { ids, req });
     }
 
+    /// Karte bis zu ihrem Aushaengen ignorieren: kein weiteres
+    /// `CardDetected` fuer sie (auch nicht nach Neu-Einhaengen an anderer
+    /// Stelle), bis `CardGone` kam. Unbekannte Karten: ohne Wirkung.
+    pub fn dismiss_card(&self, card: CardId) {
+        let _ = self.vol.send(VolCmd::Dismiss(card));
+    }
+
     /// Alle angefallenen Ereignisse (nur aus `logic()`).
     pub fn poll(&self) -> Vec<CatalogEvent> {
         match self.events.lock() {
@@ -171,6 +208,7 @@ impl Catalog {
 impl Drop for Catalog {
     fn drop(&mut self) {
         let _ = self.cmd.send(CatalogCmd::Shutdown);
+        let _ = self.vol.send(VolCmd::Stop);
         for h in self.threads.drain(..) {
             let _ = h.join();
         }

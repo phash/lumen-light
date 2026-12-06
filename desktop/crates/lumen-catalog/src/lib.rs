@@ -7,25 +7,32 @@
 //! Abfragen (Quelle, Filter, Sortierung, Sticky, Zeilen holen) in `query`.
 //! Task 4: `Catalog` (Schreib-Thread `lumen-catalog-w`, Lese-Thread
 //! `lumen-catalog-read`), Ereignisse in `events`, Edit-Hash in `edit_hash`.
+//! Task 5: Volume-Identitaet, online/offline und Thread `lumen-volumes` in
+//! `volumes`, Kartenerkennung in `card`, Thread-Prioritaet in `prio`.
 
 use std::path::PathBuf;
 
+pub mod card;
 mod catalog;
 pub mod db;
 pub mod edit_hash;
 pub mod events;
 pub mod ids;
+pub mod prio;
 pub mod query;
 mod reader;
 pub mod schema;
+pub mod volumes;
 mod writer;
 
+pub use card::{CardId, CardInfo};
 pub use catalog::{Catalog, WriteHold};
 pub use db::{CatalogPaths, OpenInfo};
 pub use events::{CatalogEvent, FolderNode};
 pub use ids::{FolderId, ImageId, ImportId, JobId, VolumeId};
 /// Weck-Rueckruf der App, derselbe Typ wie bei `lumen_raw::open_staged`.
 pub use lumen_raw::Notify;
+pub use volumes::{VolumeInfo, VolumeKind, VolumeSource, VolumeStatus};
 
 /// Fehlertext bei `SQLITE_FULL` (die App zeigt „Änderung nicht gespeichert:
 /// <Text>“).

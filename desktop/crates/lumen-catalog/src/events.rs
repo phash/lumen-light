@@ -9,10 +9,12 @@ use lumen_core::edit_state::ImageEditState;
 
 use crate::Notify;
 use crate::OpenError;
+use crate::card::{CardId, CardInfo};
 use crate::db::OpenInfo;
 use crate::ids::{FolderId, ImageId, VolumeId};
 use crate::query::QueryResult;
 use crate::schema::ImageRow;
+use crate::volumes::VolumeStatus;
 
 /// Spaetere Tasks ergaenzen Varianten (Jobs, Volumes, Karten, Vorschaubilder,
 /// Watcher). `generation` = Generation der Abfrage (Plan: `gen`, in Edition
@@ -63,6 +65,14 @@ pub enum CatalogEvent {
     ImagesRemoved(Vec<ImageId>),
     /// Ordnerbaum (nach dem Oeffnen und nach Aenderungen der Zaehler).
     Folders(Vec<FolderNode>),
+    /// Zustand aller Katalog-Volumes: nach dem Oeffnen und bei jeder
+    /// Aenderung (online/offline, Einhaengepunkt, Label, Art, Karte).
+    Volumes(Vec<VolumeStatus>),
+    /// Karte eingesteckt (oder an anderer Stelle neu eingehaengt). Nie fuer
+    /// eine ignorierte Karte vor ihrem Aushaengen.
+    CardDetected(CardInfo),
+    /// Karte ausgehaengt; ein `dismiss_card` verfaellt damit.
+    CardGone(CardId),
     /// `SQLITE_CORRUPT`/`SQLITE_NOTADB` im Betrieb: der Writer schreibt nicht
     /// mehr, die App zeigt `catalog-corrupt`.
     Corrupt,
@@ -83,7 +93,7 @@ pub struct FolderNode {
     /// recursive: true }`).
     pub count_recursive: usize,
     pub is_root: bool,
-    /// Volume nicht eingehaengt (ab Task 5; bis dahin `false`).
+    /// Volume nicht eingehaengt.
     pub offline: bool,
 }
 

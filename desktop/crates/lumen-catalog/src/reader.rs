@@ -23,6 +23,8 @@ pub(crate) enum ReaderCmd {
     /// Vom Writer vor Wiederherstellen/Schliessen: Verbindung schliessen,
     /// danach puffern; Quittung ueber den Kanal.
     Close(SyncSender<()>),
+    /// Vom Writer: eingehaengte Volumes (fuer `offline` in Zeilen und Baum).
+    Online(HashSet<VolumeId>),
     /// Ordnerbaum neu senden.
     Folders,
     Query {
@@ -48,6 +50,9 @@ pub(crate) struct Reader {
     corrupt: Arc<AtomicBool>,
     /// Ergebnis der letzten Abfrage (Sticky-Anker).
     last_ids: Vec<ImageId>,
+    /// Eingehaengte Volumes; `None` = noch keine Abfrage (dann gilt jedes
+    /// Volume als eingehaengt).
+    online: Option<HashSet<VolumeId>>,
 }
 
 impl Reader {
@@ -57,6 +62,7 @@ impl Reader {
             sink,
             corrupt,
             last_ids: Vec::new(),
+            online: None,
         }
     }
 
@@ -94,6 +100,7 @@ impl Reader {
                 }
             },
             ReaderCmd::Failed(msg) => self.fail_all(msg),
+            ReaderCmd::Online(set) => self.online = Some(set),
             work => match &mut self.state {
                 State::Pending(q) => q.push_back(work),
                 State::Failed(msg) => {
@@ -150,7 +157,11 @@ impl Reader {
                 }
             }
             ReaderCmd::Rows { ids, generation } => {
-                match online_volumes(conn).and_then(|on| fetch_rows(conn, &ids, &on)) {
+                let online = match &self.online {
+                    Some(set) => Ok(set.clone()),
+                    None => all_volumes(conn),
+                };
+                match online.and_then(|on| fetch_rows(conn, &ids, &on)) {
                     Ok(rows) => self.sink.send(CatalogEvent::Rows { generation, rows }),
                     Err(e) => {
                         let msg = self.sqlite_msg(&e);
@@ -159,7 +170,7 @@ impl Reader {
                     }
                 }
             }
-            ReaderCmd::Folders => match folder_nodes(conn) {
+            ReaderCmd::Folders => match folder_nodes(conn, self.online.as_ref()) {
                 Ok(f) => self.sink.send(CatalogEvent::Folders(f)),
                 Err(e) => {
                     let msg = self.sqlite_msg(&e);
@@ -180,8 +191,8 @@ impl Reader {
     }
 }
 
-/// Bis Task 5 (Volumes) gilt jedes Volume des Katalogs als eingehaengt.
-fn online_volumes(conn: &Connection) -> rusqlite::Result<HashSet<VolumeId>> {
+/// Vor der ersten Volume-Abfrage gilt jedes Volume als eingehaengt.
+fn all_volumes(conn: &Connection) -> rusqlite::Result<HashSet<VolumeId>> {
     let mut st = conn.prepare_cached("SELECT id FROM volumes")?;
     let rows = st.query_map([], |r| Ok(VolumeId(r.get(0)?)))?;
     rows.collect()
@@ -189,8 +200,12 @@ fn online_volumes(conn: &Connection) -> rusqlite::Result<HashSet<VolumeId>> {
 
 /// Ordnerbaum mit rekursiven Zaehlern (Teilbaum = gleiche Regel wie
 /// `Source::Folder { recursive: true }`: gleiches Volume, `rel_path` gleich
-/// oder darunter, Volume-Wurzel `''` umfasst alles).
-pub(crate) fn folder_nodes(conn: &Connection) -> rusqlite::Result<Vec<FolderNode>> {
+/// oder darunter, Volume-Wurzel `''` umfasst alles). `online` = eingehaengte
+/// Volumes (`None` = alle).
+pub(crate) fn folder_nodes(
+    conn: &Connection,
+    online: Option<&HashSet<VolumeId>>,
+) -> rusqlite::Result<Vec<FolderNode>> {
     let mut st = conn.prepare_cached(
         "SELECT f.id, f.parent_id, f.volume_id, f.rel_path, f.is_root, v.last_mount_path, v.label,
            (SELECT count(*) FROM images i WHERE i.folder_id = f.id)
@@ -204,6 +219,7 @@ pub(crate) fn folder_nodes(conn: &Connection) -> rusqlite::Result<Vec<FolderNode
             let mount: String = r.get(5)?;
             let label: Option<String> = r.get(6)?;
             let n: i64 = r.get(7)?;
+            let volume_id = VolumeId(r.get(2)?);
             let name = match rel.rsplit('/').next() {
                 Some(last) if !rel.is_empty() => last.to_owned(),
                 _ => label.filter(|l| !l.is_empty()).unwrap_or_else(|| {
@@ -216,13 +232,13 @@ pub(crate) fn folder_nodes(conn: &Connection) -> rusqlite::Result<Vec<FolderNode
                 FolderNode {
                     id: FolderId(r.get(0)?),
                     parent: r.get::<_, Option<i64>>(1)?.map(FolderId),
-                    volume_id: VolumeId(r.get(2)?),
+                    volume_id,
                     abs_path: ordner_pfad(&mount, &rel),
                     rel_path: rel,
                     name,
                     count_recursive: 0,
                     is_root: r.get(4)?,
-                    offline: false,
+                    offline: online.is_some_and(|s| !s.contains(&volume_id)),
                 },
                 usize::try_from(n).unwrap_or(0),
             ))

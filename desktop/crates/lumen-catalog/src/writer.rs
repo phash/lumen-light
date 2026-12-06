@@ -12,9 +12,15 @@
 //! - `SQLITE_FULL` → `DISK_FULL_TEXT`; `SQLITE_CORRUPT`/`SQLITE_NOTADB` →
 //!   einmal `CatalogEvent::Corrupt`, danach kein Schreibversuch mehr (auch
 //!   kein `clean_shutdown = 1` und keine Sicherung beim Beenden).
+//! - Volumes (Task 5): `lumen-volumes` schickt jede geaenderte Liste; der
+//!   Writer gleicht sie mit `volumes` ab (online: Einhaengepunkt, Label,
+//!   Art, Karte, `last_seen_at` uebernehmen), meldet `Volumes` und gibt dem
+//!   Lese-Thread die Menge der eingehaengten Volumes. Offline setzt nie
+//!   `missing`; `missing` darf nur fuer ein eingehaengtes Volume gesetzt
+//!   werden (`Writer::volume_online`).
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, sync_channel};
@@ -28,9 +34,10 @@ use rusqlite::{Connection, ErrorCode, OptionalExtension, params, params_from_ite
 use crate::db::{self, CatalogLock, CatalogPaths};
 use crate::edit_hash::edit_hash;
 use crate::events::{CatalogEvent, Sink};
-use crate::ids::ImageId;
+use crate::ids::{ImageId, VolumeId};
 use crate::reader::ReaderCmd;
 use crate::schema::{flag_sql, label_sql};
+use crate::volumes::{VolumeInfo, VolumeKind, VolumeStatus, dedupe_identities};
 use crate::{CORRUPT_TEXT, DISK_FULL_TEXT, MISSING_IMAGE_TEXT, NOT_OPEN_TEXT, OpenError};
 
 /// IDs je Statement.
@@ -59,6 +66,9 @@ pub(crate) enum CatalogCmd {
     },
     RestoreBackup(PathBuf),
     Recreate,
+    /// Von `lumen-volumes`: aktuelle Liste aller Einhaengepunkte (nur bei
+    /// Aenderung).
+    Volumes(Vec<VolumeInfo>),
     /// Testhaken: der naechste Schreibvorgang scheitert mit diesem Code.
     InjectFault(ErrorCode),
     /// Testhaken: Schreibtransaktion mit `rows` Zeilen offen halten, bis
@@ -117,6 +127,10 @@ pub(crate) struct Writer {
     /// Letzter Oeffnungsfehler (fuer Texte und `restore_backup`).
     failed: Option<OpenError>,
     fault: Option<ErrorCode>,
+    /// Letzte Liste von `lumen-volumes` (`None` = noch keine Abfrage).
+    scanned: Option<Vec<VolumeInfo>>,
+    /// Zuletzt gemeldeter Volume-Zustand (`None` = seit dem Oeffnen keiner).
+    status: Option<Vec<VolumeStatus>>,
 }
 
 impl Writer {
@@ -135,6 +149,8 @@ impl Writer {
             conn: None,
             failed: None,
             fault: None,
+            scanned: None,
+            status: None,
         }
     }
 
@@ -163,7 +179,12 @@ impl Writer {
                 self.corrupt.store(false, Ordering::SeqCst);
                 self.sink.send(CatalogEvent::Opened(info));
                 let _ = self.reader.send(ReaderCmd::Open(self.paths.clone()));
-                let _ = self.reader.send(ReaderCmd::Folders);
+                self.status = None;
+                if self.scanned.is_some() {
+                    self.apply_volumes();
+                } else {
+                    let _ = self.reader.send(ReaderCmd::Folders);
+                }
             }
             Err(e) => self.open_failed(e),
         }
@@ -250,6 +271,10 @@ impl Writer {
                 self.reset_file(|paths, now| db::restore_backup(paths, &backup, now));
             }
             CatalogCmd::Recreate => self.reset_file(db::quarantine_and_recreate),
+            CatalogCmd::Volumes(vols) => {
+                self.scanned = Some(vols);
+                self.apply_volumes();
+            }
             CatalogCmd::InjectFault(code) => self.fault = Some(code),
             CatalogCmd::Hold {
                 rows,
@@ -350,6 +375,93 @@ impl Writer {
         self.open();
     }
 
+    /// Ist das Volume laut letzter Meldung eingehaengt? Vor der ersten
+    /// Abfrage gilt jedes als eingehaengt. Nur dann darf `missing` gesetzt
+    /// werden (Spec „Fehlt“, ab Task 8/18).
+    #[allow(dead_code)]
+    pub(crate) fn volume_online(&self, id: VolumeId) -> bool {
+        self.status
+            .as_ref()
+            .is_none_or(|st| st.iter().any(|s| s.id == id && s.online))
+    }
+
+    /// Letzte Volume-Liste mit der Tabelle `volumes` abgleichen, Aenderungen
+    /// schreiben, bei geaendertem Zustand `Volumes` melden und dem Lese-Thread
+    /// die eingehaengten Volumes (+ neuen Ordnerbaum) geben. Schreibt nicht
+    /// ueber `write` (verbraucht keinen Testfehler) und nie bei Beschaedigung.
+    fn apply_volumes(&mut self) {
+        let (Some(scanned), Some(conn)) = (&self.scanned, &self.conn) else {
+            return;
+        };
+        let live = dedupe_identities(scanned);
+        let rows = match volume_rows(conn) {
+            Ok(r) => r,
+            Err(e) => {
+                let msg = self.sqlite_text(&e);
+                self.sink.send(CatalogEvent::Error(msg));
+                return;
+            }
+        };
+        let was_online: HashSet<VolumeId> = self
+            .status
+            .iter()
+            .flatten()
+            .filter(|s| s.online)
+            .map(|s| s.id)
+            .collect();
+        let mut updates: Vec<(VolumeId, Option<&VolumeInfo>)> = Vec::new();
+        let mut status = Vec::with_capacity(rows.len());
+        for row in &rows {
+            match live.iter().find(|v| v.identity == row.identity) {
+                Some(v) => {
+                    let same = row.mount == v.mount_path
+                        && row.label == v.label
+                        && row.kind == Some(v.kind)
+                        && row.is_card == v.is_card
+                        && row.case_insensitive == v.case_insensitive;
+                    if !same || !was_online.contains(&row.id) {
+                        updates.push((row.id, Some(v)));
+                    }
+                    status.push(VolumeStatus {
+                        id: row.id,
+                        label: v.label.clone(),
+                        online: true,
+                        mount_path: v.mount_path.clone(),
+                        kind: v.kind,
+                        is_card: v.is_card,
+                    });
+                }
+                None => {
+                    if was_online.contains(&row.id) {
+                        updates.push((row.id, None));
+                    }
+                    status.push(VolumeStatus {
+                        id: row.id,
+                        label: row.label.clone(),
+                        online: false,
+                        mount_path: row.mount.clone(),
+                        kind: row.kind.unwrap_or(VolumeKind::Fixed),
+                        is_card: row.is_card,
+                    });
+                }
+            }
+        }
+        if !updates.is_empty()
+            && !self.corrupt.load(Ordering::SeqCst)
+            && let Err(e) = update_volumes(conn, &updates, now_ms())
+        {
+            let msg = self.sqlite_text(&e);
+            self.sink.send(CatalogEvent::Error(msg));
+        }
+        if self.status.as_ref() != Some(&status) {
+            let online = status.iter().filter(|s| s.online).map(|s| s.id).collect();
+            let _ = self.reader.send(ReaderCmd::Online(online));
+            let _ = self.reader.send(ReaderCmd::Folders);
+            self.sink.send(CatalogEvent::Volumes(status.clone()));
+            self.status = Some(status);
+        }
+    }
+
     fn hold(&mut self, rows: usize, ready: &SyncSender<()>, release: &Receiver<()>) {
         let Some(conn) = &self.conn else {
             let _ = ready.send(());
@@ -381,6 +493,81 @@ impl Writer {
         }
         self.lock = None;
     }
+}
+
+/// Eine Zeile aus `volumes`.
+struct VolumeRow {
+    id: VolumeId,
+    identity: String,
+    /// `None` = unbekannter Text in der Spalte (dann als `Fixed` gemeldet
+    /// und beim naechsten Online-Abgleich ueberschrieben).
+    kind: Option<VolumeKind>,
+    is_card: bool,
+    case_insensitive: bool,
+    label: Option<String>,
+    mount: PathBuf,
+}
+
+fn volume_rows(conn: &Connection) -> rusqlite::Result<Vec<VolumeRow>> {
+    let mut st = conn.prepare_cached(
+        "SELECT id, identity, kind, is_card, case_insensitive, label, last_mount_path
+         FROM volumes ORDER BY id",
+    )?;
+    let rows = st.query_map([], |r| {
+        let kind: String = r.get(2)?;
+        let mount: String = r.get(6)?;
+        Ok(VolumeRow {
+            id: VolumeId(r.get(0)?),
+            identity: r.get(1)?,
+            kind: VolumeKind::from_sql(&kind),
+            is_card: r.get(3)?,
+            case_insensitive: r.get(4)?,
+            label: r.get(5)?,
+            mount: PathBuf::from(mount),
+        })
+    })?;
+    rows.collect()
+}
+
+/// Online (`Some`): Einhaengepunkt, Label, Art, Karte, Gross/Klein und
+/// `last_seen_at`; gerade offline (`None`): nur `last_seen_at`. Eine
+/// Transaktion.
+fn update_volumes(
+    conn: &Connection,
+    updates: &[(VolumeId, Option<&VolumeInfo>)],
+    now: i64,
+) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    for (id, v) in updates {
+        match v {
+            Some(v) => {
+                tx.prepare_cached(
+                    "UPDATE volumes SET last_mount_path = ?2, label = ?3, kind = ?4,
+                       is_card = ?5, case_insensitive = ?6, last_seen_at = ?7 WHERE id = ?1",
+                )?
+                .execute(params![
+                    id.0,
+                    path_text(&v.mount_path),
+                    v.label,
+                    v.kind.as_sql(),
+                    v.is_card,
+                    v.case_insensitive,
+                    now
+                ])?;
+            }
+            None => {
+                tx.prepare_cached("UPDATE volumes SET last_seen_at = ?2 WHERE id = ?1")?
+                    .execute(params![id.0, now])?;
+            }
+        }
+    }
+    tx.commit()
+}
+
+/// Pfad als Text fuer `last_mount_path` (nicht-UTF-8 verlustbehaftet; die
+/// Identitaet haengt nicht daran).
+fn path_text(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
 }
 
 /// Testhaken `Hold`: Volume, Ordner und `rows` Bilder in einer offenen
