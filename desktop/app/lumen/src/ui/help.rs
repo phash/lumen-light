@@ -10,7 +10,7 @@ use egui::accesskit::Role;
 use egui::{
     Frame, Grid, Id, Margin, RichText, ScrollArea, Sense, Stroke, Ui, UiBuilder, WidgetInfo,
 };
-use lumen_core::editor::keys::shortcut_table;
+use lumen_core::editor::keys::{Scope, shortcut_table};
 
 use super::{a11y, ids};
 use crate::commands::CommandBus;
@@ -104,7 +104,8 @@ fn table(ui: &mut Ui, bus: &CommandBus) {
                 ui.label(RichText::new(kopf).small().color(theme::STONE_400));
             }
             ui.end_row();
-            for z in shortcut_table() {
+            // Bis zur Hauptansicht (Plan N6 Task 12) nur die Editor-Zeilen.
+            for z in shortcut_table(Scope::Editor) {
                 let titel = bus.get(z.command).map_or(z.command, |c| c.title);
                 ui.label(RichText::new(z.keys).monospace().color(theme::STONE_200));
                 ui.label(RichText::new(titel).color(theme::STONE_200));

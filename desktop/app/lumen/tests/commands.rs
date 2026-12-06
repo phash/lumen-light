@@ -11,7 +11,7 @@ use lumen::ui::{self, HistoryAvail, Menu, MenuModel};
 use lumen_core::editor::keys::cmd;
 
 /// Alle `cmd`-Konstanten (lumen-core, Builder-Ruling 6).
-const ALLE: [&str; 30] = [
+const ALLE: [&str; 32] = [
     cmd::ESCAPE,
     cmd::EDIT_RESET_ALL,
     cmd::VIEW_BYPASS_ON,
@@ -42,6 +42,9 @@ const ALLE: [&str; 30] = [
     cmd::MASK_ADD_LINEAR,
     cmd::MASK_ADD_RADIAL,
     cmd::MASK_REMOVE_SELECTED,
+    // N6 (Plan N6 Task 11): Ansichtswechsel, Taste G.
+    cmd::VIEW_LIBRARY,
+    cmd::VIEW_EDITOR,
 ];
 
 /// Die N4-Befehle (Spec „Tastenbelegung“): ID, Titel, Menue.
@@ -419,4 +422,35 @@ fn maskenbefehle_bei_vollem_kontingent_aus() {
         "Reihenfolge von MaskKind::ALL"
     );
     assert_eq!(CommandEnv::mask_index(MaskKind::Radial), 1);
+}
+
+/// N6: Befehle mit Kontext `Library` sind ausserhalb der Bibliothek aus.
+#[test]
+fn bibliotheks_kontext_nur_in_bibliothek() {
+    let mut bus = CommandBus::builtin();
+    let mut b = plugin_befehl("x.lib");
+    b.context = CommandContext::Library;
+    bus.register(b).unwrap();
+    let editor = env(1, true);
+    let bibliothek = CommandEnv {
+        editor: false,
+        library: true,
+        ..env(1, true)
+    };
+    assert!(!bus.is_enabled("x.lib", &editor));
+    assert!(bus.is_enabled("x.lib", &bibliothek));
+    assert_eq!(bus.dispatch("x.lib", &editor), None);
+    assert_eq!(bus.dispatch("x.lib", &bibliothek), Some("x.lib"));
+    // Editor-Befehle sind in der Bibliothek aus, globale in beiden an.
+    assert!(!bus.is_enabled(cmd::EDIT_UNDO, &bibliothek));
+    assert!(bus.is_enabled(cmd::HELP_SHORTCUTS, &bibliothek));
+    // Ansichtswechsel: G-Befehl global, „Zum Editor“ nur mit Bild.
+    assert_eq!(
+        bus.get(cmd::VIEW_LIBRARY).unwrap().title,
+        strings::CMD_VIEW_LIBRARY
+    );
+    assert!(bus.is_enabled(cmd::VIEW_LIBRARY, &env(0, false)));
+    assert!(!bus.is_enabled(cmd::VIEW_EDITOR, &env(0, false)));
+    assert!(bus.is_enabled(cmd::VIEW_EDITOR, &bibliothek));
+    assert_eq!(bus.shortcut_label(cmd::VIEW_LIBRARY).as_deref(), Some("G"));
 }

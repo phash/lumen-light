@@ -3,12 +3,15 @@
 //!
 //! - Eingebaute Belegungen kommen allein aus `lumen_core::editor::keys::BINDINGS`
 //!   (Builder-Ruling 15), nur Druck-Zeilen; Loslassen (`\`) und die
-//!   Sperrlogik bleiben in `editor_key_action`.
+//!   Sperrlogik bleiben in `key_action`.
+//! - N6: Belegungen und Reservierungen gelten je `Scope` (Editor,
+//!   Bibliothek, beide); `resolve` fragt eine Ansicht. Ein Vorschlag hat
+//!   keinen Scope und kollidiert darum mit jeder Ansicht.
 //! - Vorgeschlagene (Plugin-)Belegungen sind aus, bis der Nutzer sie annimmt.
 //!   Eingebaute und reservierte Tasten (`RESERVED`) gewinnen immer; solche
 //!   Vorschlaege stehen in `conflicts()` und lassen sich nicht annehmen.
 
-use lumen_core::editor::keys::{BINDINGS, Chord, RESERVED, Trigger, shortcut_table};
+use lumen_core::editor::keys::{BINDINGS, Chord, RESERVED, Scope, Trigger};
 
 /// Ein Konflikt eines Vorschlags mit einer eingebauten oder reservierten Taste.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,7 +33,7 @@ struct Proposal {
 
 #[derive(Clone, Debug)]
 pub struct Keymap {
-    builtin: Vec<(Chord, &'static str)>,
+    builtin: Vec<(Scope, Chord, &'static str)>,
     proposals: Vec<Proposal>,
 }
 
@@ -41,7 +44,7 @@ impl Keymap {
             builtin: BINDINGS
                 .iter()
                 .filter(|b| b.trigger != Trigger::Release)
-                .map(|b| (b.chord, b.command))
+                .map(|b| (b.scope, b.chord, b.command))
                 .collect(),
             proposals: Vec::new(),
         }
@@ -76,23 +79,29 @@ impl Keymap {
         }
     }
 
-    fn builtin_for(&self, chord: &Chord) -> Option<&'static str> {
+    /// Gilt `scope` in der Ansicht `view` (`None` = in irgendeiner)?
+    fn in_view(scope: Scope, view: Option<Scope>) -> bool {
+        view.is_none_or(|v| scope == Scope::Global || scope == v)
+    }
+
+    fn builtin_for(&self, view: Option<Scope>, chord: &Chord) -> Option<&'static str> {
         self.builtin
             .iter()
-            .find(|(c, _)| c.matches(chord.key, chord.mods))
-            .map(|(_, id)| *id)
+            .find(|(s, c, _)| Self::in_view(*s, view) && c.matches(chord.key, chord.mods))
+            .map(|(_, _, id)| *id)
     }
 
-    fn reserved_for(chord: &Chord) -> Option<&'static str> {
+    fn reserved_for(view: Option<Scope>, chord: &Chord) -> Option<&'static str> {
         RESERVED
             .iter()
-            .find(|(c, _)| c.matches(chord.key, chord.mods))
-            .map(|(_, grund)| *grund)
+            .find(|(s, c, _)| Self::in_view(*s, view) && c.matches(chord.key, chord.mods))
+            .map(|(_, _, grund)| *grund)
     }
 
-    /// Grund, warum ein Vorschlag fuer `chord` nicht gelten kann.
+    /// Grund, warum ein Vorschlag fuer `chord` nicht gelten kann (in
+    /// irgendeiner Ansicht).
     fn blocked_by(&self, chord: &Chord) -> Option<&'static str> {
-        Self::reserved_for(chord).or_else(|| self.builtin_for(chord))
+        Self::reserved_for(None, chord).or_else(|| self.builtin_for(None, chord))
     }
 
     /// Alle Vorschlaege, die eine eingebaute oder reservierte Taste treffen.
@@ -110,13 +119,13 @@ impl Keymap {
             .collect()
     }
 
-    /// Befehl fuer eine Taste: eingebaut gewinnt, reserviert ergibt `None`,
-    /// sonst ein angenommener Vorschlag.
-    pub fn resolve(&self, chord: &Chord) -> Option<&str> {
-        if Self::reserved_for(chord).is_some() {
+    /// Befehl fuer eine Taste in der Ansicht `view`: eingebaut gewinnt,
+    /// reserviert ergibt `None`, sonst ein angenommener Vorschlag.
+    pub fn resolve(&self, view: Scope, chord: &Chord) -> Option<&str> {
+        if Self::reserved_for(Some(view), chord).is_some() {
             return None;
         }
-        if let Some(id) = self.builtin_for(chord) {
+        if let Some(id) = self.builtin_for(Some(view), chord) {
             return Some(id);
         }
         self.proposals
@@ -126,12 +135,17 @@ impl Keymap {
     }
 
     /// Kuerzel-Beschriftung eines Befehls fuer Menues („Strg+Umschalt+Z oder
-    /// Strg+Y“), aus derselben Tabelle wie der Hilfe-Dialog.
+    /// Strg+Y“), aus denselben Druck-Zeilen wie der Hilfe-Dialog, ueber alle
+    /// Ansichten (ohne Familien-Faltung, gleiche Taste nur einmal).
     pub fn label(&self, command: &str) -> Option<String> {
-        shortcut_table()
-            .into_iter()
-            .find(|r| r.command == command)
-            .map(|r| r.keys)
+        let mut labels: Vec<String> = Vec::new();
+        for (_, chord, _) in self.builtin.iter().filter(|(_, _, id)| *id == command) {
+            let l = chord.label_de();
+            if !labels.contains(&l) {
+                labels.push(l);
+            }
+        }
+        (!labels.is_empty()).then(|| labels.join(" oder "))
     }
 }
 
@@ -139,6 +153,12 @@ impl Keymap {
 mod tests {
     use super::*;
     use lumen_core::editor::keys::{EdKey, Mods, cmd};
+
+    const ANSICHTEN: [Scope; 2] = [Scope::Editor, Scope::Library];
+
+    fn gilt(scope: Scope, view: Scope) -> bool {
+        scope == Scope::Global || scope == view
+    }
 
     fn alle_mods() -> Vec<Mods> {
         let mut v = Vec::new();
@@ -155,23 +175,30 @@ mod tests {
     #[test]
     fn eingebaut_aus_bindungen() {
         let km = Keymap::builtin();
-        let drueck: Vec<_> = BINDINGS
-            .iter()
-            .filter(|b| b.trigger != Trigger::Release)
-            .collect();
-        for b in &drueck {
-            assert_eq!(km.resolve(&b.chord), Some(b.command), "{:?}", b.chord);
-        }
-        // Nichts sonst: jede Taste mit jeder Modifikator-Kombination loest
-        // genau die erste passende Druck-Bindung auf, oder nichts.
-        for &key in EdKey::ALL {
-            for mods in alle_mods() {
-                let chord = Chord { key, mods };
-                let erwartet = drueck
-                    .iter()
-                    .find(|b| b.chord.matches(key, mods))
-                    .map(|b| b.command);
-                assert_eq!(km.resolve(&chord), erwartet, "{chord:?}");
+        for view in ANSICHTEN {
+            let drueck: Vec<_> = BINDINGS
+                .iter()
+                .filter(|b| b.trigger != Trigger::Release && gilt(b.scope, view))
+                .collect();
+            for b in &drueck {
+                assert_eq!(
+                    km.resolve(view, &b.chord),
+                    Some(b.command),
+                    "{view:?} {:?}",
+                    b.chord
+                );
+            }
+            // Nichts sonst: jede Taste mit jeder Modifikator-Kombination loest
+            // genau die erste passende Druck-Bindung der Ansicht auf, oder nichts.
+            for &key in EdKey::ALL {
+                for mods in alle_mods() {
+                    let chord = Chord { key, mods };
+                    let erwartet = drueck
+                        .iter()
+                        .find(|b| b.chord.matches(key, mods))
+                        .map(|b| b.command);
+                    assert_eq!(km.resolve(view, &chord), erwartet, "{view:?} {chord:?}");
+                }
             }
         }
         assert!(km.conflicts().is_empty());
@@ -187,10 +214,23 @@ mod tests {
         assert_eq!(k[0].proposed, "plugin.x.foo");
         assert_eq!(k[0].source, "x");
         assert_eq!(k[0].reason, cmd::EDIT_UNDO);
-        assert_eq!(km.resolve(&Chord::ctrl(EdKey::Z)), Some(cmd::EDIT_UNDO));
+        assert_eq!(
+            km.resolve(Scope::Editor, &Chord::ctrl(EdKey::Z)),
+            Some(cmd::EDIT_UNDO)
+        );
         // Annehmen hilft einem Konflikt nicht.
         assert!(!km.accept(&Chord::ctrl(EdKey::Z), "plugin.x.foo"));
-        assert_eq!(km.resolve(&Chord::ctrl(EdKey::Z)), Some(cmd::EDIT_UNDO));
+        assert_eq!(
+            km.resolve(Scope::Editor, &Chord::ctrl(EdKey::Z)),
+            Some(cmd::EDIT_UNDO)
+        );
+        // Ein Vorschlag kollidiert auch mit einer Taste nur einer Ansicht.
+        let mut km = Keymap::builtin();
+        km.propose(Chord::ctrl(EdKey::A), "plugin.x.foo".into(), "x".into());
+        assert_eq!(km.conflicts().len(), 1);
+        assert_eq!(km.conflicts()[0].reason, cmd::LIBRARY_SELECT_ALL);
+        assert!(!km.accept(&Chord::ctrl(EdKey::A), "plugin.x.foo"));
+        assert_eq!(km.resolve(Scope::Editor, &Chord::ctrl(EdKey::A)), None);
     }
 
     #[test]
@@ -199,10 +239,12 @@ mod tests {
         let frei = Chord::ctrl_shift(EdKey::O);
         km.propose(frei, "plugin.x.foo".into(), "x".into());
         assert!(km.conflicts().is_empty());
-        assert_eq!(km.resolve(&frei), None);
+        assert_eq!(km.resolve(Scope::Editor, &frei), None);
         // Erst nach Annahme durch den Nutzer (Einstellungen, spaeter) aktiv.
         assert!(km.accept(&frei, "plugin.x.foo"));
-        assert_eq!(km.resolve(&frei), Some("plugin.x.foo"));
+        for view in ANSICHTEN {
+            assert_eq!(km.resolve(view, &frei), Some("plugin.x.foo"));
+        }
     }
 
     #[test]
@@ -212,23 +254,38 @@ mod tests {
             (Chord::ctrl(EdKey::E), "N8 Export"),
         ] {
             let mut km = Keymap::builtin();
-            assert_eq!(km.resolve(&chord), None);
+            assert_eq!(km.resolve(Scope::Editor, &chord), None);
             km.propose(chord, "plugin.x.foo".into(), "x".into());
             let k = km.conflicts();
             assert_eq!(k.len(), 1, "{chord:?}");
             assert_eq!(k[0].reason, grund);
             assert!(!km.accept(&chord, "plugin.x.foo"));
-            assert_eq!(km.resolve(&chord), None);
+            assert_eq!(km.resolve(Scope::Editor, &chord), None);
         }
+        // N6: P ist nur im Editor reserviert, in der Bibliothek „Ausgewählt“;
+        // Strg+E (N8) ist in beiden Ansichten reserviert.
+        let km = Keymap::builtin();
+        assert_eq!(
+            km.resolve(Scope::Library, &Chord::plain(EdKey::P)),
+            Some(cmd::LIBRARY_FLAG_PICK)
+        );
+        assert_eq!(km.resolve(Scope::Library, &Chord::ctrl(EdKey::E)), None);
         // N4: R ist echte Belegung statt Reservierung.
         let r = Chord::plain(EdKey::R);
         let mut km = Keymap::builtin();
-        assert_eq!(km.resolve(&r), Some(cmd::GEOMETRY_CROP_TOGGLE));
+        assert_eq!(
+            km.resolve(Scope::Editor, &r),
+            Some(cmd::GEOMETRY_CROP_TOGGLE)
+        );
+        assert_eq!(km.resolve(Scope::Library, &r), None);
         km.propose(r, "plugin.x.foo".into(), "x".into());
         let k = km.conflicts();
         assert_eq!(k.len(), 1);
         assert_eq!(k[0].reason, cmd::GEOMETRY_CROP_TOGGLE);
-        assert_eq!(km.resolve(&r), Some(cmd::GEOMETRY_CROP_TOGGLE));
+        assert_eq!(
+            km.resolve(Scope::Editor, &r),
+            Some(cmd::GEOMETRY_CROP_TOGGLE)
+        );
     }
 
     #[test]
@@ -241,5 +298,14 @@ mod tests {
         );
         assert_eq!(km.label(cmd::VIEW_BYPASS_OFF), None);
         assert_eq!(km.label(cmd::FILE_QUIT), None);
+        // N6: Esc steht in beiden Ansichten, die Beschriftung nur einmal;
+        // Bibliotheks-Befehle einzeln (keine Familien-Faltung).
+        assert_eq!(km.label(cmd::ESCAPE).as_deref(), Some("Esc"));
+        assert_eq!(km.label(cmd::LIBRARY_RATE_3).as_deref(), Some("3"));
+        assert_eq!(
+            km.label(cmd::LIBRARY_OPEN_EDITOR).as_deref(),
+            Some("E oder Enter")
+        );
+        assert_eq!(km.label(cmd::VIEW_LIBRARY).as_deref(), Some("G"));
     }
 }

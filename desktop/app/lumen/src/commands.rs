@@ -6,7 +6,8 @@
 //! `lumen_core::editor::keys::cmd` (Builder-Ruling 6).
 //!
 //! Freischaltung (`is_enabled`), in dieser Reihenfolge:
-//! 1. Kontext `Editor` braucht die Editor-Ansicht (`CommandEnv::editor`).
+//! 1. Kontext `Editor` braucht die Editor-Ansicht (`CommandEnv::editor`),
+//!    Kontext `Library` die Bibliothek (`CommandEnv::library`, N6).
 //! 2. `needs_editable` (nur eingebaute Befehle, Ruling 14) braucht ein
 //!    bearbeitbares Bild; bei HE ist `selection = 1`, aber `editable = false`.
 //! 3. Masken-Kontingent (nur eingebaute Add-Befehle, Spec „Tastenbelegung“):
@@ -33,6 +34,8 @@ pub enum CommandContext {
     Global,
     /// Braucht die Editor-Ansicht.
     Editor,
+    /// Braucht die Bibliothek (N6); ausserhalb der Bibliothek aus.
+    Library,
 }
 
 /// Herkunft eines Befehls.
@@ -139,7 +142,7 @@ impl CommandBus {
     pub fn builtin() -> Self {
         use CommandContext::{Editor, Global};
         // (id, Titel, Menue, Kontext, braucht Bild, braucht bearbeitbares Bild)
-        let tabelle: [Zeile; 35] = [
+        let tabelle: [Zeile; 37] = [
             (
                 cmd::FILE_OPEN,
                 strings::MENU_FILE_OPEN,
@@ -247,6 +250,24 @@ impl CommandBus {
                 false,
             ),
             (cmd::ESCAPE, strings::CMD_ESCAPE, None, Global, false, false),
+            // N6: Ansichtswechsel (Taste `G` im Editor); Menue und Wirkung
+            // kommen mit der Hauptansicht (Plan N6 Task 12).
+            (
+                cmd::VIEW_LIBRARY,
+                strings::CMD_VIEW_LIBRARY,
+                None,
+                Global,
+                false,
+                false,
+            ),
+            (
+                cmd::VIEW_EDITOR,
+                strings::CMD_VIEW_EDITOR,
+                None,
+                Global,
+                true,
+                false,
+            ),
             (
                 cmd::VIEW_BYPASS_ON,
                 strings::CMD_BYPASS_ON,
@@ -492,6 +513,9 @@ impl CommandBus {
             return false;
         };
         if c.context == CommandContext::Editor && !env.editor {
+            return false;
+        }
+        if c.context == CommandContext::Library && !env.library {
             return false;
         }
         if c.source == CommandSource::Builtin && c.needs_editable && !env.editable {

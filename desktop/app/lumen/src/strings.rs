@@ -76,6 +76,8 @@ ui_strings! {
     // ----- Befehlstitel (Befehlsbus, Hilfe-Dialog) -----
     // Befehle mit Menueeintrag tragen dessen Text (MENU_*) als Titel.
     CMD_ESCAPE = "Schließen";
+    CMD_VIEW_LIBRARY = "Zur Bibliothek";
+    CMD_VIEW_EDITOR = "Zum Editor";
     CMD_BYPASS_ON = "Original anzeigen";
     CMD_BYPASS_OFF = "Original ausblenden";
     CMD_ZOOM_IN = "Vergrößern";

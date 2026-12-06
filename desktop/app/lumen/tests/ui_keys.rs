@@ -21,7 +21,7 @@ use lumen::session::Stage;
 use lumen::strings;
 use lumen::ui::{Menu, ids};
 use lumen_core::adjustments::AdjustmentKey;
-use lumen_core::editor::keys::{cmd, shortcut_table};
+use lumen_core::editor::keys::{Scope, cmd, shortcut_table};
 
 type App = LumenApp<FakeRenderer>;
 
@@ -604,7 +604,7 @@ fn hilfe_aus_bindungen() {
         dialog.accesskit_node().label().as_deref(),
         Some(strings::HELP_TITLE)
     );
-    let zeilen = shortcut_table();
+    let zeilen = shortcut_table(Scope::Editor);
     assert!(zeilen.len() >= 10);
     for z in &zeilen {
         assert!(hat_text(&dialog, &z.keys), "Taste {:?} fehlt", z.keys);
@@ -618,7 +618,7 @@ fn hilfe_aus_bindungen() {
     }
     // Spec „Tastenbelegung“: genau die Tabelle plus Einzeltasten-Schalter,
     // keine Platzhalter fuer spaetere Meilensteine (Anti-Ziele).
-    for (chord, _) in lumen_core::editor::keys::RESERVED {
+    for (_, chord, _) in lumen_core::editor::keys::RESERVED {
         assert!(
             !hat_text(&dialog, &chord.label_de()),
             "reservierte Taste {chord:?} sichtbar"

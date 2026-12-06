@@ -10,7 +10,7 @@ use lumen::session::{Banner, BannerAction, BannerKind, banner_cmd};
 use lumen::ui::ids;
 use lumen::{fonts, strings, ui};
 use lumen_core::adjustments::{ADJUSTMENTS, DESKTOP_ADJUSTMENTS};
-use lumen_core::editor::keys::{RESERVED, shortcut_table};
+use lumen_core::editor::keys::{RESERVED, Scope, shortcut_table};
 
 /// Symbole und Satzzeichen, die N3/N6 brauchen (Sterne, Markierung, Ablehnen,
 /// Schliessen) bzw. die typografischen Zeichen der Texte. ↶ ↷ zeichnet die
@@ -54,11 +54,14 @@ fn texte() -> Vec<String> {
         t.push(d.tooltip.to_string());
         t.push(d.group.label().to_string());
     }
-    for r in shortcut_table() {
-        t.push(r.keys);
-        t.push(r.condition.to_string());
+    // N6: Hilfe-Tabellen beider Ansichten (Familienzeilen mit Halbgeviertstrich).
+    for view in [Scope::Editor, Scope::Library] {
+        for r in shortcut_table(view) {
+            t.push(r.keys);
+            t.push(r.condition.to_string());
+        }
     }
-    for (chord, grund) in RESERVED {
+    for (_, chord, grund) in RESERVED {
         t.push(chord.label_de());
         t.push(grund.to_string());
     }
