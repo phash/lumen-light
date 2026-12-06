@@ -149,6 +149,13 @@ const BIBLIOTHEK: &[&str] = &[
     ids::LIBRARY_LOADING,
     ids::LIBRARY_HEADING,
 ];
+/// N6 Raster mit Ansage und Fehlerzeile, Liste (Task 14).
+const RASTER_LISTE: &[&str] = &[
+    ids::IMAGE_GRID,
+    ids::LIBRARY_ANNOUNCE,
+    ids::LIBRARY_ERROR,
+    ids::IMAGE_LIST,
+];
 /// N6 Katalog-Fehlerseiten und der Dialog „beschädigt“.
 const KATALOG_SEITEN: &[&str] = &[
     ids::CATALOG_LOCKED,
@@ -186,6 +193,7 @@ fn ids_vollstaendig_abgedeckt() {
         MASKEN_RADIAL,
         CROP,
         BIBLIOTHEK,
+        RASTER_LISTE,
         KATALOG_SEITEN,
     ] {
         for id in liste {
@@ -753,6 +761,45 @@ fn ids_bibliothek() {
     t.step();
     t.step();
     t.pruefe(&[ids::VIEW_LIBRARY, ids::VIEW_EDITOR, ids::LIBRARY_HEADING]);
+}
+
+#[test]
+fn ids_raster_liste() {
+    use lumen_catalog::CatalogEvent;
+    use lumen_catalog::query::QueryResult;
+    let (mut t, fake) = app_mit_katalog();
+    t.step();
+    fake.push(geoeffnet());
+    t.step();
+    let generation = fake
+        .calls()
+        .iter()
+        .rev()
+        .find_map(|c| match c {
+            common::fake_catalog::Call::Query(_, g) => Some(*g),
+            _ => None,
+        })
+        .unwrap();
+    fake.push(CatalogEvent::QueryDone(QueryResult {
+        generation,
+        ids: vec![lumen_catalog::ImageId(1), lumen_catalog::ImageId(2)],
+        filtered_total: 2,
+        source_total: 2,
+        hidden_last_import: 0,
+    }));
+    // Fehlgeschlagene Meta-Aenderung: Fehlerzeile und Ansage.
+    fake.push(CatalogEvent::MetaDone {
+        req: 1,
+        result: Err("x".into()),
+    });
+    t.step();
+    t.step();
+    t.pruefe(&[ids::IMAGE_GRID, ids::LIBRARY_ANNOUNCE, ids::LIBRARY_ERROR]);
+    t.h.state_mut()
+        .update_settings(|s| s.library.view = lumen_core::library::view_prefs::LibraryView::List);
+    t.step();
+    t.step();
+    t.pruefe(&[ids::IMAGE_LIST]);
 }
 
 #[test]

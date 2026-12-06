@@ -47,6 +47,26 @@ const ALLE: [&str; 32] = [
     cmd::VIEW_EDITOR,
 ];
 
+/// Bibliotheks-Befehle (Plan N6 Task 14): ohne Menue, Kontext Bibliothek.
+const BIBLIOTHEK: [&str; 16] = [
+    cmd::LIBRARY_TOGGLE_SELECT,
+    cmd::LIBRARY_SELECT_ALL,
+    cmd::LIBRARY_OPEN_EDITOR,
+    cmd::LIBRARY_FLAG_PICK,
+    cmd::LIBRARY_FLAG_REJECT,
+    cmd::LIBRARY_FLAG_NONE,
+    cmd::LIBRARY_RATE_0,
+    cmd::LIBRARY_RATE_1,
+    cmd::LIBRARY_RATE_2,
+    cmd::LIBRARY_RATE_3,
+    cmd::LIBRARY_RATE_4,
+    cmd::LIBRARY_RATE_5,
+    cmd::LIBRARY_LABEL_RED,
+    cmd::LIBRARY_LABEL_YELLOW,
+    cmd::LIBRARY_LABEL_GREEN,
+    cmd::LIBRARY_LABEL_BLUE,
+];
+
 /// Die N4-Befehle (Spec „Tastenbelegung“): ID, Titel, Menue.
 const N4: [(&str, &str, Option<&str>); 6] = [
     (
@@ -107,8 +127,14 @@ fn alle_builtins_registriert() {
         .iter()
         .chain(banner_cmd::ALL.iter())
         .chain(panel_cmd::ALL.iter())
+        .chain(BIBLIOTHEK.iter())
         .copied()
         .collect();
+    for id in BIBLIOTHEK {
+        let c = bus.get(id).unwrap();
+        assert_eq!(c.context, CommandContext::Library, "{id}");
+        assert_eq!(c.menu_path, None, "{id}");
+    }
     for id in alle.iter().copied() {
         assert_eq!(
             ids.iter().filter(|i| **i == id).count(),

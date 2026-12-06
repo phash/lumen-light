@@ -7,19 +7,46 @@ use std::path::PathBuf;
 
 use lumen_catalog::query::{LibraryQuery, Source};
 use lumen_catalog::{CatalogEvent, FolderId, ImageId, JobKind, OpenError};
-use lumen_core::library::meta::ImageFlag;
+use lumen_core::library::meta::{ImageFlag, ImageMetaPatch, announce_patch};
+use lumen_core::library::selection::Selection;
 
 use crate::catalog_bridge::CatalogPort;
 use crate::catalog_bridge::row_cache::RowCache;
 use crate::catalog_bridge::textures::TextureLru;
 use crate::catalog_bridge::thumb_io::{HIRES_MIN_DEVICE_PX, ThumbIo, ThumbLoaded};
+use crate::clock::Millis;
 use crate::events::AppEvent;
 use crate::io_worker::Waker;
+use crate::library::anchor::anchor_offset;
+use crate::library::meta_controls::PickerState;
 use crate::settings::{LibrarySource, Settings};
+use crate::strings;
 
 /// Nach so vielen neuen 1600ern raeumt `logic()` erneut (`evict_1600`).
 pub const EVICT_EVERY_1600: u32 = 50;
 const MIB: u64 = 1024 * 1024;
+/// Seitengroesse der Zeilenabrufe (Spec „Virtualisierung“).
+pub const PAGE_IDS: usize = 256;
+/// Unbeantworteter Seitenabruf wird nach so vielen ms erneut gestellt.
+pub const PAGE_RETRY_MS: Millis = 2_000;
+/// Neuabfrage nach `ImagesAdded` hoechstens so oft (Spec „Raster“).
+pub const REQUERY_MIN_MS: Millis = 500;
+/// Solange der Nutzer in den letzten so vielen ms gescrollt hat, wartet
+/// die Neuabfrage ...
+pub const SCROLL_QUIET_MS: Millis = 300;
+/// ... hoechstens so lange.
+pub const SCROLL_HOLD_MAX_MS: Millis = 2_000;
+
+/// Gezeichnetes Raster bzw. Liste (aus `ui()`, fuer Tasten und Anker).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GridLayout {
+    /// Spalten (Liste 1).
+    pub cols: usize,
+    /// Zeilenabstand in logischen Pixeln (Kachel/Zeile plus Luecke).
+    pub row_h: f32,
+    /// Sichtbare Hoehe des Scrollbereichs.
+    pub view_h: f32,
+}
 
 /// Stand des Katalogs aus Sicht der App.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,6 +83,43 @@ pub struct LibraryState<T> {
     source_total: usize,
     /// Letzter Fehler (Abfrage, Meta) fuer `library-error` (Task 14/15).
     last_error: Option<String>,
+    // ----- Raster und Liste (Task 14) -----
+    /// Position je ID in `ids`.
+    index: HashMap<ImageId, usize>,
+    selection: Selection,
+    /// Aktive Kachel (Roving-Tab-Halt); fehlt sie, gilt Index 0.
+    active: Option<ImageId>,
+    /// Letzte Ansage fuer `library-announce`.
+    announcement: String,
+    /// `LIBRARY_OPEN_EDITOR` angefordert (Task 16 oeffnet).
+    open_request: Option<ImageId>,
+    /// Bilder mit Meta-Aenderung, die bis zum Filterwechsel sichtbar bleiben.
+    sticky: Vec<ImageId>,
+    meta_seq: u64,
+    /// Offene Seitenabrufe (erste ID der Seite -> Zeitpunkt).
+    inflight: HashMap<usize, Millis>,
+    /// Zuletzt an `prioritize` gemeldete sichtbare IDs.
+    prioritized: Vec<ImageId>,
+    /// Aus `ui()`: Raster-Geometrie, Scroll-Position, sichtbare IDs.
+    layout: Option<GridLayout>,
+    scroll_offset: f32,
+    visible: Vec<ImageId>,
+    /// Naechster Frame setzt die Scroll-Position (Anker, Tasten).
+    scroll_request: Option<f32>,
+    /// Kachel, die den Fokus bekommt, sobald sie gezeichnet ist.
+    focus_request: Option<ImageId>,
+    /// Farblabel-Menues je Kachel/Zeile.
+    pub pickers: HashMap<ImageId, PickerState>,
+    /// Uhrzeit des laufenden Frames (`set_now`, nur `logic()`).
+    now: Millis,
+    last_query_at: Millis,
+    /// Erstes noch nicht abgefragtes `ImagesAdded`.
+    added_since: Option<Millis>,
+    last_user_scroll: Option<Millis>,
+    /// Angeforderte, noch nicht geladene Vorschaubilder.
+    loading: HashSet<ImageId>,
+    /// Geraetepixel der sichtbaren Vorschaubilder.
+    thumb_px: u32,
 }
 
 impl<T> Default for LibraryState<T> {
@@ -99,6 +163,27 @@ impl<T> LibraryState<T> {
             filtered_total: 0,
             source_total: 0,
             last_error: None,
+            index: HashMap::new(),
+            selection: Selection::default(),
+            active: None,
+            announcement: String::new(),
+            open_request: None,
+            sticky: Vec::new(),
+            meta_seq: 0,
+            inflight: HashMap::new(),
+            prioritized: Vec::new(),
+            layout: None,
+            scroll_offset: 0.0,
+            visible: Vec::new(),
+            scroll_request: None,
+            focus_request: None,
+            pickers: HashMap::new(),
+            now: 0,
+            last_query_at: 0,
+            added_since: None,
+            last_user_scroll: None,
+            loading: HashSet::new(),
+            thumb_px: 0,
         }
     }
 
@@ -154,15 +239,270 @@ impl<T> LibraryState<T> {
         }
     }
 
-    /// Neue Abfrage mit naechster Generation.
+    /// Neue Abfrage mit naechster Generation (Sticky-IDs dabei).
     pub fn requery(&mut self, port: &dyn CatalogPort, settings: &Settings) {
         self.generation += 1;
-        port.query(query_from(settings), self.generation);
+        self.last_query_at = self.now;
+        self.added_since = None;
+        let mut q = query_from(settings);
+        q.sticky = self.sticky.clone();
+        port.query(q, self.generation);
+    }
+
+    // ----- Raster und Liste (Task 14) -----
+
+    /// Uhrzeit des Frames (vor `handle`, aus `logic()`).
+    pub fn set_now(&mut self, now: Millis) {
+        self.now = now;
+    }
+
+    pub fn index_of(&self, id: ImageId) -> Option<usize> {
+        self.index.get(&id).copied()
+    }
+
+    pub fn selection(&self) -> &Selection {
+        &self.selection
+    }
+
+    pub fn selection_mut(&mut self) -> &mut Selection {
+        &mut self.selection
+    }
+
+    /// Reihenfolge der Abfrage als `i64` (fuer `Selection`).
+    pub fn order(&self) -> Vec<i64> {
+        self.ids.iter().map(|i| i.0).collect()
+    }
+
+    /// Aktive Kachel; ohne (oder verschwunden) Index 0.
+    pub fn active(&self) -> Option<ImageId> {
+        self.active
+            .filter(|a| self.index.contains_key(a))
+            .or_else(|| self.ids.first().copied())
+    }
+
+    pub fn set_active(&mut self, id: ImageId) {
+        self.active = Some(id);
+    }
+
+    pub fn announcement(&self) -> &str {
+        &self.announcement
+    }
+
+    pub fn announce(&mut self, text: String) {
+        self.announcement = text;
+    }
+
+    pub fn open_request(&self) -> Option<ImageId> {
+        self.open_request
+    }
+
+    pub fn request_open(&mut self, id: ImageId) {
+        self.open_request = Some(id);
+    }
+
+    pub fn take_open_request(&mut self) -> Option<ImageId> {
+        self.open_request.take()
+    }
+
+    pub fn sticky(&self) -> &[ImageId] {
+        &self.sticky
+    }
+
+    /// Filter/Quelle gewechselt: Sticky-IDs verfallen (Task 15).
+    pub fn clear_sticky(&mut self) {
+        self.sticky.clear();
+    }
+
+    pub fn layout(&self) -> Option<GridLayout> {
+        self.layout
+    }
+
+    pub fn scroll_offset(&self) -> f32 {
+        self.scroll_offset
+    }
+
+    pub fn visible(&self) -> &[ImageId] {
+        &self.visible
+    }
+
+    pub fn first_visible(&self) -> Option<ImageId> {
+        self.visible.first().copied()
+    }
+
+    /// Scroll-Position fuer den naechsten Frame.
+    pub fn request_scroll(&mut self, offset: f32) {
+        self.scroll_request = Some(offset.max(0.0));
+    }
+
+    pub fn take_scroll_request(&mut self) -> Option<f32> {
+        self.scroll_request.take()
+    }
+
+    pub fn request_focus(&mut self, id: ImageId) {
+        self.focus_request = Some(id);
+    }
+
+    pub fn take_focus_request(&mut self, id: ImageId) -> bool {
+        if self.focus_request == Some(id) {
+            self.focus_request = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Ergebnis des Zeichnens: Geometrie, Scroll-Position, sichtbare IDs;
+    /// `user_scrolled` = Nutzer hat gescrollt (haelt die Neuabfrage an).
+    pub fn note_drawn(
+        &mut self,
+        layout: GridLayout,
+        offset: f32,
+        visible: Vec<ImageId>,
+        user_scrolled: Option<Millis>,
+        thumb_px: u32,
+    ) {
+        self.thumb_px = thumb_px;
+        self.layout = Some(layout);
+        self.scroll_offset = offset;
+        self.visible = visible;
+        if let Some(t) = user_scrolled {
+            self.last_user_scroll = Some(t);
+        }
+    }
+
+    /// Ansicht ohne Raster (z. B. Ladeseite): keine Geometrie.
+    pub fn clear_layout(&mut self) {
+        self.layout = None;
+        self.visible.clear();
+    }
+
+    /// Scroll-Position, bei der Index `i` ganz sichtbar ist (`None` = schon
+    /// sichtbar oder kein Raster).
+    pub fn scroll_to_show(&self, i: usize) -> Option<f32> {
+        let l = self.layout?;
+        let top = (i / l.cols.max(1)) as f32 * l.row_h;
+        let bottom = top + l.row_h;
+        if top < self.scroll_offset {
+            Some(top)
+        } else if bottom > self.scroll_offset + l.view_h {
+            Some((bottom - l.view_h).max(0.0))
+        } else {
+            None
+        }
+    }
+
+    /// Meta optimistisch setzen und an den Katalog schicken; Ansage wie im
+    /// Web (`announce_patch`), Bild bleibt bis zum Filterwechsel sichtbar.
+    pub fn set_meta(&mut self, port: &dyn CatalogPort, ids: Vec<ImageId>, patch: ImageMetaPatch) {
+        if ids.is_empty() {
+            return;
+        }
+        self.meta_seq += 1;
+        let req = self.meta_seq;
+        self.rows.apply_optimistic(&ids, patch, req);
+        for id in &ids {
+            if !self.sticky.contains(id) {
+                self.sticky.push(*id);
+            }
+            // Abgelehnt -> Graustufen: Textur neu laden.
+            if patch.flag.is_some() {
+                self.textures.remove(*id);
+                if let Some(px) = self.wanted.get(id).copied() {
+                    self.request_thumb(*id, px);
+                }
+            }
+        }
+        self.announcement = announce_patch(&patch, ids.len());
+        port.set_meta(ids, patch, req);
+    }
+
+    /// Seiten um die sichtbaren IDs nachladen (±2 Bildschirme), Prioritaet
+    /// melden, sichtbare Zeilen und Texturen auffrischen; Neuabfrage nach
+    /// `ImagesAdded` takten. Nur aus `logic()`.
+    pub fn tick_view(&mut self, port: &dyn CatalogPort, settings: &Settings) {
+        if !self.is_open() {
+            return;
+        }
+        self.pump_requery(port, settings);
+        if self.ids.is_empty() {
+            return;
+        }
+        let (von, bis) = match (self.layout, self.visible.first(), self.visible.last()) {
+            (Some(l), Some(a), Some(b)) => {
+                let a = self.index_of(*a).unwrap_or(0);
+                let b = self.index_of(*b).unwrap_or(a);
+                let schirm = ((l.view_h / l.row_h.max(1.0)).ceil() as usize + 1) * l.cols.max(1);
+                (a.saturating_sub(2 * schirm), b + 2 * schirm)
+            }
+            _ => (0, PAGE_IDS),
+        };
+        let bis = bis.min(self.ids.len());
+        let mut seite = von / PAGE_IDS * PAGE_IDS;
+        while seite < bis {
+            let ende = (seite + PAGE_IDS).min(self.ids.len());
+            let fehlt = self.ids[seite..ende]
+                .iter()
+                .any(|id| self.rows.peek(*id).is_none());
+            let offen = self
+                .inflight
+                .get(&seite)
+                .is_some_and(|t| self.now.saturating_sub(*t) < PAGE_RETRY_MS);
+            if fehlt && !offen {
+                self.inflight.insert(seite, self.now);
+                port.fetch_rows(self.ids[seite..ende].to_vec(), self.generation);
+            }
+            seite = ende;
+        }
+        if self.visible != self.prioritized {
+            self.prioritized = self.visible.clone();
+            port.prioritize(self.visible.clone());
+        }
+        let sichtbar = self.visible.clone();
+        self.rows.touch(&sichtbar);
+        self.textures.touch(&sichtbar);
+        if self.thumb_px > 0 {
+            let px = u64::from(self.thumb_px);
+            let bytes = px
+                .saturating_mul(px)
+                .saturating_mul(4)
+                .saturating_mul(sichtbar.len() as u64);
+            self.textures.set_visible_bytes(bytes);
+            for id in sichtbar {
+                self.ensure_thumb(id, self.thumb_px);
+            }
+        }
+    }
+
+    /// Neuabfrage nach `ImagesAdded`: hoechstens alle 500 ms, nicht waehrend
+    /// gescrollt wird (hoechstens 2 s zurueckgehalten).
+    fn pump_requery(&mut self, port: &dyn CatalogPort, settings: &Settings) {
+        let Some(seit) = self.added_since else {
+            return;
+        };
+        let takt = self.now.saturating_sub(self.last_query_at) >= REQUERY_MIN_MS;
+        let ruhig = self
+            .last_user_scroll
+            .is_none_or(|t| self.now.saturating_sub(t) >= SCROLL_QUIET_MS);
+        let zu_lange = self.now.saturating_sub(seit) >= SCROLL_HOLD_MAX_MS;
+        if takt && (ruhig || zu_lange) {
+            self.requery(port, settings);
+        }
+    }
+
+    /// Naechster Zeitpunkt, zu dem `pump_requery` feuern kann.
+    pub fn next_deadline(&self) -> Option<Millis> {
+        let seit = self.added_since?;
+        let takt = self.last_query_at + REQUERY_MIN_MS;
+        let ruhig = self
+            .last_user_scroll
+            .map_or(0, |t| (t + SCROLL_QUIET_MS).min(seit + SCROLL_HOLD_MAX_MS));
+        Some(takt.max(ruhig).max(self.now + 1))
     }
 
     /// Vorschaubild fuer eine Kachel mit `device_px` Geraetepixeln laden.
     pub fn request_thumb(&mut self, id: ImageId, device_px: u32) {
         self.wanted.insert(id, device_px);
+        self.loading.insert(id);
         match &self.thumb_io {
             Some(io) => io.request(id, device_px),
             None => {
@@ -170,6 +510,18 @@ impl<T> LibraryState<T> {
                 self.queued.push((id, device_px));
             }
         }
+    }
+
+    /// Sichtbare Kachel: Vorschaubild anfordern, falls weder geladen noch
+    /// unterwegs noch bekannt fehlend.
+    pub fn ensure_thumb(&mut self, id: ImageId, device_px: u32) {
+        if self.textures.get(id).is_some()
+            || self.loading.contains(&id)
+            || self.no_thumb.contains(&id)
+        {
+            return;
+        }
+        self.request_thumb(id, device_px);
     }
 
     /// Ein Katalog-Ereignis verarbeiten; liefert abgeleitete App-Ereignisse.
@@ -198,17 +550,64 @@ impl<T> LibraryState<T> {
                 }
             }
             CatalogEvent::QueryDone(r) if r.generation == self.generation => {
-                self.ids = r.ids;
+                let alt = std::mem::replace(&mut self.ids, r.ids);
                 self.filtered_total = r.filtered_total;
                 self.source_total = r.source_total;
+                self.index = self
+                    .ids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, id)| (*id, i))
+                    .collect();
+                self.inflight.clear();
+                // Scroll-Anker (A60): aktive Kachel, wenn sichtbar, sonst
+                // die erste sichtbare.
+                let anker = self
+                    .active
+                    .filter(|a| self.visible.contains(a))
+                    .or_else(|| self.visible.first().copied());
+                if let (Some(l), Some(a)) = (self.layout, anker)
+                    && !alt.is_empty()
+                    && alt != self.ids
+                {
+                    let s = anchor_offset(&alt, &self.ids, a, l.cols, l.row_h, self.scroll_offset);
+                    self.scroll_request = Some(s);
+                    self.scroll_offset = s;
+                }
+                let order = self.order();
+                self.selection.prune(&order);
+                if self.active.is_some_and(|a| !self.index.contains_key(&a)) {
+                    self.active = None;
+                }
+                self.visible.retain(|id| self.index.contains_key(id));
+            }
+            CatalogEvent::ImagesAdded => {
+                if self.added_since.is_none() {
+                    self.added_since = Some(self.now);
+                }
+                self.pump_requery(port, settings);
             }
             CatalogEvent::QueryFailed { msg, .. } => self.last_error = Some(msg),
-            CatalogEvent::Rows { rows, .. } => self.rows.reconcile_page(rows),
+            CatalogEvent::Rows { rows, .. } => {
+                // Abgelehnt-Status geaendert -> Textur neu (Graustufen).
+                for r in &rows {
+                    let grau = r.meta.flag == ImageFlag::Reject;
+                    if self.textures.get(r.id).is_some_and(|t| t.grey != grau) {
+                        self.textures.remove(r.id);
+                        if let Some(px) = self.wanted.get(&r.id).copied() {
+                            self.request_thumb(r.id, px);
+                        }
+                    }
+                }
+                self.rows.reconcile_page(rows);
+            }
             CatalogEvent::MetaDone { req, result } => match result {
                 Ok(()) => self.rows.confirm(req),
                 Err(msg) => {
                     self.rows.rollback(req);
-                    self.last_error = Some(msg);
+                    let text = format!("{}{msg}", strings::META_SAVE_FAILED_PREFIX);
+                    self.announcement = text.clone();
+                    self.last_error = Some(text);
                 }
             },
             CatalogEvent::ImagesChanged(ids) => {
@@ -300,8 +699,13 @@ impl<T> LibraryState<T> {
         for l in geladen {
             self.on_thumb_loaded(l, port);
         }
+        for id in &fehlt {
+            self.loading.remove(id);
+        }
         self.no_thumb.extend(fehlt);
         self.textures.upload_frame(make);
+        let t = &self.textures;
+        self.loading.retain(|id| t.get(*id).is_none());
     }
 
     /// Wartet noch Arbeit auf einen Frame (Uploads)?

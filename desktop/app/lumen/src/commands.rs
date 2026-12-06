@@ -456,6 +456,32 @@ impl CommandBus {
             })
             .expect("eingebaute Befehle sind eindeutig");
         }
+        // Bibliothek (Plan N6 Task 14): ohne Menue, nur in der Bibliothek.
+        let mut bibliothek: Vec<(&'static str, &'static str)> = vec![
+            (
+                cmd::LIBRARY_TOGGLE_SELECT,
+                strings::CMD_LIBRARY_TOGGLE_SELECT,
+            ),
+            (cmd::LIBRARY_SELECT_ALL, strings::CMD_LIBRARY_SELECT_ALL),
+            (cmd::LIBRARY_OPEN_EDITOR, strings::CMD_LIBRARY_OPEN_EDITOR),
+            (cmd::LIBRARY_FLAG_PICK, strings::CMD_LIBRARY_FLAG_PICK),
+            (cmd::LIBRARY_FLAG_REJECT, strings::CMD_LIBRARY_FLAG_REJECT),
+            (cmd::LIBRARY_FLAG_NONE, strings::CMD_LIBRARY_FLAG_NONE),
+        ];
+        bibliothek.extend(cmd::LIBRARY_RATE.map(|c| (c, strings::CMD_LIBRARY_RATE)));
+        bibliothek.extend(cmd::LIBRARY_LABEL.map(|c| (c, strings::CMD_LIBRARY_LABEL)));
+        for (id, title) in bibliothek {
+            bus.register(Command {
+                id,
+                title,
+                menu_path: None,
+                context: CommandContext::Library,
+                enabled_when: None,
+                needs_editable: false,
+                source: CommandSource::Builtin,
+            })
+            .expect("eingebaute Befehle sind eindeutig");
+        }
         bus
     }
 

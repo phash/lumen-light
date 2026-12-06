@@ -29,7 +29,7 @@ use lumen_core::auto_straighten::{
     ANALYSIS_SIZE as STRAIGHTEN_ANALYSIS_SIZE, analyze_straighten_angle, next_straighten_angle,
 };
 use lumen_core::edit_state::ImageEditState;
-use lumen_core::editor::keys::{EscStep, cmd, escape_step};
+use lumen_core::editor::keys::{EscStep, KeyContext, cmd, escape_step};
 use lumen_core::editor::overlay::{OverlayCtx, OverlayEdit};
 use lumen_core::editor::slider_keys::SliderSpec;
 use lumen_core::editor::view::{PAN_STEP_PX, View, uv_to_texel};
@@ -38,6 +38,9 @@ use lumen_core::histogram::HistogramBins;
 use lumen_core::history::Millis as CoreMillis;
 use lumen_core::lens::LensCorrection;
 use lumen_core::lens_profile::auto_lens;
+use lumen_core::library::meta::{ColorLabel, ImageFlag, ImageMetaPatch, next_grid_index};
+use lumen_core::library::selection::selection_announce;
+use lumen_core::library::view_prefs::{LibraryView, clamp_tile};
 use lumen_core::mask::{LocalAdjKey, MaskId, MaskInstance, MaskKind, MaskShape, count_by_kind};
 use lumen_core::transform::{AspectRatio, CropRect};
 use lumen_gpu::{DevelopParams, Geometry, NoiseModel, ReadbackData};
@@ -66,6 +69,8 @@ use crate::input::{self, AppFlags};
 use crate::io_worker::{IoJob, IoResult, IoWorker, Waker};
 use crate::library::pages::{self, PageAction};
 use crate::library::state::{CatalogPhase, LibraryState};
+use crate::library::tile::TileAction;
+use crate::library::{grid, list, navigation};
 use crate::lifecycle::{
     LostPage, QUIT_WAIT_MS, QuitFlow, RestartDecision, decide, restart_env, unix_ms,
     write_pending_sync,
@@ -444,6 +449,32 @@ fn other_image_banner() -> Banner {
     b
 }
 
+/// Meta-Aenderung eines Bibliotheks-Befehls (Taste 0–5, 6–9, P/X/U).
+fn library_patch(c: &str) -> Option<ImageMetaPatch> {
+    let mut p = ImageMetaPatch::default();
+    if let Some(r) = cmd::LIBRARY_RATE.iter().position(|x| *x == c) {
+        p.rating = u8::try_from(r).ok();
+        return Some(p);
+    }
+    let farben = [
+        ColorLabel::Red,
+        ColorLabel::Yellow,
+        ColorLabel::Green,
+        ColorLabel::Blue,
+    ];
+    if let Some(i) = cmd::LIBRARY_LABEL.iter().position(|x| *x == c) {
+        p.color_label = Some(farben.get(i).copied());
+        return Some(p);
+    }
+    p.flag = Some(match c {
+        cmd::LIBRARY_FLAG_PICK => ImageFlag::Pick,
+        cmd::LIBRARY_FLAG_REJECT => ImageFlag::Reject,
+        cmd::LIBRARY_FLAG_NONE => ImageFlag::None,
+        _ => return None,
+    });
+    Some(p)
+}
+
 impl<R: Renderer> LumenApp<R> {
     pub fn new(cc: &eframe::CreationContext<'_>, deps: AppDeps<R>) -> Self {
         let ctx = cc.egui_ctx.clone();
@@ -637,6 +668,39 @@ impl<R: Renderer> LumenApp<R> {
             cmd::VIEW_WB_PICKER => self.view_ui.wb_picker = !self.view_ui.wb_picker,
             // Esc-Reihenfolge (Popup schliesst egui selbst): Dialog,
             // Pipette, Crop-Modus; der Vergleich bleibt.
+            cmd::LIBRARY_TOGGLE_SELECT => {
+                if let Some(id) = self.library_target() {
+                    self.library.selection_mut().toggle(id.0);
+                    self.selection_changed();
+                }
+            }
+            cmd::LIBRARY_SELECT_ALL => {
+                let order = self.library.order();
+                self.library.selection_mut().select_all(&order);
+                let n = self.library.selection().len();
+                self.library.announce(selection_announce(n));
+                self.selection_changed();
+            }
+            cmd::LIBRARY_OPEN_EDITOR => {
+                if let Some(id) = self.library_target() {
+                    self.library.request_open(id);
+                }
+            }
+            c if cmd::LIBRARY_RATE.contains(&c)
+                || cmd::LIBRARY_LABEL.contains(&c)
+                || matches!(
+                    c,
+                    cmd::LIBRARY_FLAG_PICK | cmd::LIBRARY_FLAG_REJECT | cmd::LIBRARY_FLAG_NONE
+                ) =>
+            {
+                if let (Some(id), Some(p)) = (self.library_target(), library_patch(c)) {
+                    self.library_set_meta(vec![id], p);
+                }
+            }
+            cmd::ESCAPE if self.view == MainView::Library && !self.modal_open() => {
+                self.library.selection_mut().clear();
+                self.selection_changed();
+            }
             cmd::ESCAPE => match escape_step(
                 false,
                 self.modal_open(),
@@ -721,6 +785,149 @@ impl<R: Renderer> LumenApp<R> {
         &self.library
     }
 
+    /// Neue Bibliotheks-Abfrage (Tests, Filterwechsel ab Task 15).
+    pub fn library_requery(&mut self) {
+        if let Some(port) = self.catalog.as_deref() {
+            self.library.set_now(self.clock.now());
+            self.library.requery(port, &self.settings);
+        }
+    }
+
+    /// Scroll-Position des Rasters setzen (Tests).
+    pub fn library_scroll_to(&mut self, offset: f32) {
+        self.library.request_scroll(offset);
+    }
+
+    /// Ziel der Bibliotheks-Tasten: die fokussierte (aktive) Kachel, nie
+    /// die Auswahl (Spec „Tastenbelegung“).
+    fn library_target(&self) -> Option<ImageId> {
+        self.library.active()
+    }
+
+    /// Meta optimistisch setzen (Tasten, Kachel-Steuerelemente).
+    fn library_set_meta(&mut self, ids: Vec<ImageId>, patch: ImageMetaPatch) {
+        if let Some(port) = self.catalog.as_deref() {
+            self.library.set_meta(port, ids, patch);
+        }
+    }
+
+    /// Auswahl geaendert: entprelltes `selection_changed`-Ereignis.
+    fn selection_changed(&mut self) {
+        let ids: Vec<ImageId> = self
+            .library
+            .selection()
+            .ids()
+            .into_iter()
+            .map(ImageId)
+            .collect();
+        let now = self.clock.now();
+        self.events.selection_changed(ids.len(), ids, now);
+    }
+
+    /// Aktion aus Kachel/Zeile (nach dem Zeichnen).
+    fn on_tile_action(&mut self, a: TileAction) {
+        match a {
+            TileAction::Click { id, ctrl, shift } => {
+                if shift {
+                    let order = self.library.order();
+                    self.library.selection_mut().range(&order, id.0);
+                    self.selection_changed();
+                } else {
+                    if ctrl {
+                        self.library.selection_mut().toggle(id.0);
+                        self.selection_changed();
+                    }
+                    self.library.selection_mut().set_anchor(id.0);
+                }
+                self.library.set_active(id);
+                self.library.request_focus(id);
+            }
+            TileAction::Open(id) => {
+                self.library.set_active(id);
+                self.dispatch(cmd::LIBRARY_OPEN_EDITOR);
+            }
+            TileAction::ToggleSelect(id) => {
+                self.library.selection_mut().toggle(id.0);
+                self.selection_changed();
+            }
+            TileAction::Meta(id, p) => self.library_set_meta(vec![id], p),
+            // Bestaetigung und Entfernen: Task 15.
+            TileAction::Remove(_) => {}
+        }
+    }
+
+    /// Pfeile/Pos1/Ende in Raster und Liste (vor egui, nur bei Fokus auf
+    /// einer Kachel/Zeile): Ziel per `next_grid_index`, ausserhalb des
+    /// Sichtbereichs erst scrollen, dann fokussieren; Umschalt = Bereich.
+    fn library_navigate(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, kc: &KeyContext) {
+        if self.view != MainView::Library
+            || !kc.tile_focused
+            || kc.modal_open
+            || kc.popup_open
+            || kc.text_input
+        {
+            return;
+        }
+        let liste = self.settings.library.view == LibraryView::List;
+        let mut tasten = Vec::new();
+        raw.events.retain(|e| match e {
+            egui::Event::Key {
+                key,
+                pressed,
+                modifiers,
+                ..
+            } if !modifiers.alt && !modifiers.ctrl && !modifiers.command => {
+                match navigation::grid_key(*key) {
+                    Some(k) => {
+                        if *pressed {
+                            tasten.push((k, modifiers.shift));
+                        }
+                        false
+                    }
+                    None => true,
+                }
+            }
+            _ => true,
+        });
+        let _ = ctx;
+        for (k, umschalt) in tasten {
+            if liste && !navigation::list_key(k) {
+                continue;
+            }
+            let n = self.library.ids().len();
+            let cols = if liste {
+                1
+            } else {
+                self.library.layout().map_or(1, |l| l.cols)
+            };
+            let Some(aktiv) = self.library.active() else {
+                continue;
+            };
+            let i = self.library.index_of(aktiv).unwrap_or(0);
+            let Some(ziel) = next_grid_index(i, k, n, cols) else {
+                continue;
+            };
+            let Some(id) = self.library.ids().get(ziel).copied() else {
+                continue;
+            };
+            if umschalt {
+                let order = self.library.order();
+                self.library.selection_mut().range(&order, id.0);
+                self.selection_changed();
+            } else {
+                self.library.selection_mut().set_anchor(id.0);
+            }
+            if let Some(s) = self.library.scroll_to_show(ziel) {
+                self.library.request_scroll(s);
+            }
+            self.library.set_active(id);
+            self.library.request_focus(id);
+            if ziel != i && navigation::announce_position(k, cols, liste) {
+                self.library.announce(navigation::position_text(ziel, n));
+            }
+        }
+    }
+
     /// Laeuft die App mit Katalog?
     pub fn has_catalog(&self) -> bool {
         self.catalog.is_some()
@@ -768,6 +975,7 @@ impl<R: Renderer> LumenApp<R> {
         let Some(port) = self.catalog.as_deref() else {
             return;
         };
+        self.library.set_now(now);
         for e in port.poll() {
             let im_betrieb_kaputt = matches!(e, CatalogEvent::Corrupt);
             for a in self.library.handle(e, port, &self.settings) {
@@ -786,6 +994,9 @@ impl<R: Renderer> LumenApp<R> {
         if self.library.is_open() {
             self.library
                 .start_thumb_io(port.thumbs_path(), Arc::clone(&self.waker));
+        }
+        if self.view == MainView::Library {
+            self.library.tick_view(port, &self.settings);
         }
         self.library.tick(port, |id, w, h, px| {
             ctx.load_texture(
@@ -882,6 +1093,7 @@ impl<R: Renderer> LumenApp<R> {
         let flags = self.app_flags(ctx);
         let mut kc = input::context_from(ctx, &flags);
         kc.view = self.view.scope();
+        self.library_navigate(ctx, raw, &kc);
         for k in input::preprocess_keys(
             raw,
             &kc,
@@ -3120,6 +3332,7 @@ impl<R: Renderer> LumenApp<R> {
             self.folder.open_due,
             self.autosave.next_deadline(),
             self.quit.deadline(),
+            self.library.next_deadline(),
         ];
         if self.session.is_some() {
             fristen.push(self.rebuild.next_deadline());
@@ -3691,19 +3904,44 @@ impl<R: Renderer> LumenApp<R> {
     /// Raster/Liste und Leisten ab Task 14/15).
     fn draw_library(&mut self, ui: &mut egui::Ui, menu: Option<&'static str>) {
         let mut aktion = None;
-        let phase = self.library.phase();
+        let mut kacheln = Vec::new();
+        let now = self.clock.now();
+        let liste = self.settings.library.view == LibraryView::List;
+        let kachel = clamp_tile(self.settings.library.tile_size);
+        let lib = &mut self.library;
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
                     .fill(theme::STONE_950)
                     .inner_margin(egui::Margin::same(16)),
             )
-            .show(ui, |ui| match phase {
-                CatalogPhase::Loading => pages::loading(ui),
-                CatalogPhase::Open => pages::heading(ui),
-                CatalogPhase::Failed(e) => aktion = pages::failure(ui, e),
-                CatalogPhase::Corrupt { .. } => {}
+            .show(ui, |ui| match lib.phase().clone() {
+                CatalogPhase::Loading => {
+                    lib.clear_layout();
+                    pages::loading(ui);
+                }
+                CatalogPhase::Open => {
+                    pages::heading(ui);
+                    let area = ui.available_rect_before_wrap();
+                    announce::show_library(ui, area, lib.announcement());
+                    if let Some(e) = lib.last_error() {
+                        pages::error_alert(ui, e);
+                    }
+                    kacheln = if liste {
+                        list::show_list(ui, lib, now)
+                    } else {
+                        grid::show_grid(ui, lib, kachel, now)
+                    };
+                }
+                CatalogPhase::Failed(e) => {
+                    lib.clear_layout();
+                    aktion = pages::failure(ui, &e);
+                }
+                CatalogPhase::Corrupt { .. } => lib.clear_layout(),
             });
+        for a in kacheln {
+            self.on_tile_action(a);
+        }
         if let Some(c) = menu {
             self.dispatch(c);
         }

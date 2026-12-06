@@ -51,6 +51,15 @@ pub fn heading(ui: &mut Ui) {
     a11y::set_test_id(ui.ctx(), r.id, ids::LIBRARY_HEADING);
 }
 
+/// Fehlerzeile `library-error` (Rolle Alert), z. B. „Änderung nicht
+/// gespeichert: …“.
+pub fn error_alert(ui: &mut Ui, text: &str) {
+    let r = ui.label(RichText::new(text).color(theme::RED_300));
+    a11y::set_test_id(ui.ctx(), r.id, ids::LIBRARY_ERROR);
+    ui.ctx()
+        .accesskit_node_builder(r.id, |n| n.set_role(egui::accesskit::Role::Alert));
+}
+
 /// Fehlerseite fuer ein gescheitertes Oeffnen (nicht „beschädigt“).
 pub fn failure(ui: &mut Ui, err: &OpenError) -> Option<PageAction> {
     centered(ui, |ui| match err {

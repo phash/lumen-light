@@ -163,6 +163,13 @@ test_ids! {
     // Bibliothek (`pages/Library.tsx`).
     LIBRARY_HEADING = "library-heading";
     LIBRARY_LOADING = "library-loading";
+    // Raster und Liste (`LibraryGrid.tsx`, `LibraryList.tsx`, Task 14).
+    IMAGE_GRID = "image-grid";
+    IMAGE_LIST = "image-list";
+    /// Live-Region der Bibliothek (`Library.tsx:374`).
+    LIBRARY_ANNOUNCE = "library-announce";
+    /// Fehler (Rolle Alert, `Library.tsx`).
+    LIBRARY_ERROR = "library-error";
     // Katalog-Seiten (N6, Desktop-neu; `catalog-foreign`,
     // `catalog-migration-failed`, `catalog-open-failed`, `catalog-quit`,
     // `catalog-restore-backup`, `catalog-recreate` ergaenzt Task 12).
@@ -298,6 +305,81 @@ pub fn meta_reject(prefix: &str) -> String {
 /// Knopf „Markierung entfernen“ (`${testId}-unflag`).
 pub fn meta_unflag(prefix: &str) -> String {
     format!("{prefix}-unflag")
+}
+
+// ----- Bibliothek: Kacheln und Zeilen (N6 Task 14, Web-IDs) -----
+
+/// Kachel im Raster (`image-tile-{id}`).
+pub fn image_tile(id: lumen_catalog::ImageId) -> String {
+    format!("image-tile-{}", id.0)
+}
+
+/// Zeile der Liste (`image-row-{id}`).
+pub fn image_row(id: lumen_catalog::ImageId) -> String {
+    format!("image-row-{}", id.0)
+}
+
+/// Praefix der Meta-Steuerung einer Kachel (`tile-{id}`).
+pub fn tile_prefix(id: lumen_catalog::ImageId) -> String {
+    format!("tile-{}", id.0)
+}
+
+/// Praefix der Meta-Steuerung einer Zeile (`row-{id}`).
+pub fn row_prefix(id: lumen_catalog::ImageId) -> String {
+    format!("row-{}", id.0)
+}
+
+/// Labelbalken der Kachel (`tile-{id}-label-bar`).
+pub fn tile_label_bar(id: lumen_catalog::ImageId) -> String {
+    format!("tile-{}-label-bar", id.0)
+}
+
+pub fn image_select(id: lumen_catalog::ImageId) -> String {
+    format!("image-select-{}", id.0)
+}
+
+pub fn image_edit(id: lumen_catalog::ImageId) -> String {
+    format!("image-edit-{}", id.0)
+}
+
+pub fn image_delete(id: lumen_catalog::ImageId) -> String {
+    format!("image-delete-{}", id.0)
+}
+
+pub fn image_thumb(id: lumen_catalog::ImageId) -> String {
+    format!("image-thumb-{}", id.0)
+}
+
+pub fn image_thumb_placeholder(id: lumen_catalog::ImageId) -> String {
+    format!("image-thumb-placeholder-{}", id.0)
+}
+
+pub fn image_stale(id: lumen_catalog::ImageId) -> String {
+    format!("image-stale-{}", id.0)
+}
+
+pub fn image_missing(id: lumen_catalog::ImageId) -> String {
+    format!("image-missing-{}", id.0)
+}
+
+pub fn image_offline(id: lumen_catalog::ImageId) -> String {
+    format!("image-offline-{}", id.0)
+}
+
+pub fn image_sidecar(id: lumen_catalog::ImageId) -> String {
+    format!("image-sidecar-{}", id.0)
+}
+
+pub fn image_error(id: lumen_catalog::ImageId) -> String {
+    format!("image-error-{}", id.0)
+}
+
+pub fn image_compression(id: lumen_catalog::ImageId) -> String {
+    format!("image-compression-{}", id.0)
+}
+
+pub fn image_meta_pending(id: lumen_catalog::ImageId) -> String {
+    format!("image-meta-pending-{}", id.0)
 }
 
 /// Kurvenpunkt mit Index (`ToneCurvePanel.tsx:291`).

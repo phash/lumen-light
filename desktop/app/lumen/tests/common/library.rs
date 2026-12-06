@@ -1,0 +1,398 @@
+//! Gemeinsamer Aufbau der Bibliotheks-kittests (Plan N6 Task 14): App mit
+//! `FakeCatalog`, geoeffnetem Katalog, beantworteter Abfrage und
+//! synthetischen Zeilen, die `bediene` auf jeden Seitenabruf liefert.
+#![allow(dead_code)]
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use egui::{Event, Key, Modifiers, Pos2, RawInput, vec2};
+use egui_kittest::Harness;
+use egui_kittest::kittest::{NodeT, Queryable, by};
+use lumen::app::{AppDeps, LumenApp};
+use lumen::clock::FakeClock;
+use lumen::render::FakeRenderer;
+use lumen::settings::Settings;
+use lumen_catalog::db::OpenInfo;
+use lumen_catalog::query::QueryResult;
+use lumen_catalog::schema::{HashState, ImageRow, MetaState, SidecarState};
+use lumen_catalog::{CatalogEvent, FolderId, ImageId, VolumeId};
+use lumen_core::library::meta::ImageMeta;
+
+use super::fake_catalog::{Call, FakeCatalog};
+use super::{by_test_id, query_by_test_id, step_with_hook};
+
+pub type App = LumenApp<FakeRenderer>;
+
+/// Synthetische Zeile: JPEG, Bewertung 0, Metadaten gelesen.
+pub fn zeile(id: i64) -> ImageRow {
+    ImageRow {
+        id: ImageId(id),
+        folder_id: FolderId(1),
+        volume_id: VolumeId(1),
+        path: PathBuf::from(format!("/fotos/b{id}.jpg")),
+        file_name: format!("b{id}.jpg"),
+        size: 1000,
+        mtime_ns: 1,
+        format: Some("jpeg".into()),
+        compression: None,
+        width: Some(400),
+        height: Some(300),
+        captured_at: None,
+        sort_time: id,
+        make: None,
+        model: None,
+        lens: None,
+        focal_len: None,
+        iso: None,
+        f_number: None,
+        exposure_time: None,
+        meta: ImageMeta::default(),
+        missing: false,
+        offline: false,
+        meta_state: MetaState::Done,
+        hash_state: HashState::Done,
+        sidecar_state: SidecarState::None,
+        edit_hash: None,
+        imported_at: 0,
+    }
+}
+
+pub fn geoeffnet() -> CatalogEvent {
+    CatalogEvent::Opened(OpenInfo {
+        catalog_uuid: "u".into(),
+        created: true,
+        migrated_from: None,
+        backup: None,
+        was_unclean: false,
+    })
+}
+
+/// Aufbau-Optionen.
+pub struct Aufbau {
+    pub groesse: egui::Vec2,
+    pub ppp: f32,
+    /// Vor dem Oeffnen auf die Einstellungen angewandt.
+    pub einstellungen: Box<dyn FnOnce(&mut Settings)>,
+    /// Besondere Zeilen (sonst `zeile(id)`).
+    pub zeilen: HashMap<i64, ImageRow>,
+    /// Cache-Datei fuer `thumbs_path` (echtes `thumbs.sqlite`).
+    pub thumbs: Option<PathBuf>,
+}
+
+impl Default for Aufbau {
+    fn default() -> Self {
+        Aufbau {
+            groesse: vec2(1420.0, 760.0),
+            ppp: 1.0,
+            einstellungen: Box::new(|_| {}),
+            zeilen: HashMap::new(),
+            thumbs: None,
+        }
+    }
+}
+
+pub struct L {
+    pub h: Harness<'static, App>,
+    pub fake: FakeCatalog,
+    pub uhr: Arc<FakeClock>,
+    pub zeilen: HashMap<i64, ImageRow>,
+    /// Bis hierher sind die aufgezeichneten Aufrufe beantwortet.
+    beantwortet: usize,
+    /// (Uhrzeit, Zahl der `Query`-Aufrufe) nach jedem `spaeter`.
+    protokoll: Vec<(u64, usize)>,
+}
+
+/// Bibliothek mit `n` Bildern (IDs 1..=n) in Standardgroesse.
+pub fn bibliothek(n: i64) -> L {
+    bibliothek_mit(n, Aufbau::default())
+}
+
+pub fn bibliothek_mit(n: i64, a: Aufbau) -> L {
+    let ids: Vec<ImageId> = (1..=n).map(ImageId).collect();
+    bibliothek_ids(ids, a)
+}
+
+pub fn bibliothek_ids(ids: Vec<ImageId>, a: Aufbau) -> L {
+    let uhr = Arc::new(FakeClock::new(1_000));
+    let fake = FakeCatalog::new();
+    if let Some(p) = &a.thumbs {
+        fake.set_thumbs_path(p.clone());
+    }
+    let mut port = Some(fake.port());
+    let uhr2 = Arc::clone(&uhr);
+    let h = Harness::builder()
+        .with_size(a.groesse)
+        .with_pixels_per_point(a.ppp)
+        // Doppelklick braucht < 0,3 s zwischen den Klicks.
+        .with_step_dt(1.0 / 60.0)
+        .build_eframe(move |cc| {
+            let (r, _handle) = FakeRenderer::new(&cc.egui_ctx);
+            let mut deps = AppDeps::test(r, uhr2);
+            deps.catalog = port.take();
+            LumenApp::new(cc, deps)
+        });
+    let mut l = L {
+        h,
+        fake,
+        uhr,
+        zeilen: a.zeilen,
+        beantwortet: 0,
+        protokoll: Vec::new(),
+    };
+    l.h.step();
+    let f = a.einstellungen;
+    l.app().update_settings(f);
+    l.fake.push(geoeffnet());
+    l.step();
+    l.antworte_query(ids);
+    l.laufen(4);
+    l
+}
+
+impl L {
+    pub fn app(&mut self) -> &mut App {
+        self.h.state_mut()
+    }
+
+    pub fn a(&self) -> &App {
+        self.h.state()
+    }
+
+    pub fn step(&mut self) {
+        self.h.step();
+    }
+
+    /// Frames mit Antworten auf Seitenabrufe dazwischen.
+    pub fn laufen(&mut self, n: usize) {
+        for _ in 0..n {
+            self.bediene();
+            self.h.step();
+        }
+        self.bediene();
+        self.h.step();
+    }
+
+    /// Jede neue `FetchRows`-Anfrage mit Zeilen beantworten.
+    pub fn bediene(&mut self) {
+        let calls = self.fake.calls();
+        for c in &calls[self.beantwortet.min(calls.len())..] {
+            if let Call::FetchRows(ids, generation) = c {
+                let rows = ids
+                    .iter()
+                    .map(|id| {
+                        self.zeilen
+                            .get(&id.0)
+                            .cloned()
+                            .unwrap_or_else(|| zeile(id.0))
+                    })
+                    .collect();
+                self.fake.push(CatalogEvent::Rows {
+                    generation: *generation,
+                    rows,
+                });
+            }
+        }
+        self.beantwortet = calls.len();
+    }
+
+    /// Generation der letzten Abfrage.
+    pub fn letzte_generation(&self) -> u64 {
+        self.fake
+            .calls()
+            .iter()
+            .rev()
+            .find_map(|c| match c {
+                Call::Query(_, g) => Some(*g),
+                _ => None,
+            })
+            .expect("keine Abfrage")
+    }
+
+    /// Antwort auf die letzte Abfrage.
+    pub fn antworte_query(&mut self, ids: Vec<ImageId>) {
+        let generation = self.letzte_generation();
+        let n = ids.len();
+        self.fake.push(CatalogEvent::QueryDone(QueryResult {
+            generation,
+            ids,
+            filtered_total: n,
+            source_total: n,
+            hidden_last_import: 0,
+        }));
+        self.step();
+    }
+
+    pub fn schritt(&mut self, f: impl FnOnce(&mut RawInput)) {
+        step_with_hook(&mut self.h, f);
+    }
+
+    /// Taste druecken und loslassen (ueber den `raw_input_hook`).
+    pub fn taste(&mut self, key: Key, modifiers: Modifiers) {
+        for pressed in [true, false] {
+            self.schritt(|i| {
+                i.events.push(Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                })
+            });
+        }
+        self.laufen(1);
+    }
+
+    pub fn klick_mit(&mut self, p: Pos2, modifiers: Modifiers, doppelt: bool) {
+        self.schritt(|i| i.events.push(Event::PointerMoved(p)));
+        let runden = if doppelt { 2 } else { 1 };
+        for _ in 0..runden {
+            for gedrueckt in [true, false] {
+                self.schritt(|i| {
+                    i.events.push(Event::ModifiersChanged(modifiers));
+                    i.events.push(Event::PointerButton {
+                        pos: p,
+                        button: egui::PointerButton::Primary,
+                        pressed: gedrueckt,
+                        modifiers,
+                    })
+                });
+            }
+        }
+        self.schritt(|i| i.events.push(Event::ModifiersChanged(Modifiers::NONE)));
+        self.laufen(1);
+    }
+
+    pub fn klick_id(&mut self, id: &str) {
+        let p = by_test_id(&self.h, id).rect().center();
+        self.klick_mit(p, Modifiers::NONE, false);
+    }
+
+    /// Klick auf die Bildflaeche einer Kachel (Mitte des Bildes).
+    pub fn klick_kachel(&mut self, id: i64, modifiers: Modifiers) {
+        let p = self.bildpunkt(id);
+        self.klick_mit(p, modifiers, false);
+    }
+
+    pub fn doppelklick_kachel(&mut self, id: i64) {
+        let p = self.bildpunkt(id);
+        self.klick_mit(p, Modifiers::NONE, true);
+    }
+
+    /// Ein Punkt auf der Bildflaeche (oberes Drittel der Kachel, rechts der
+    /// Checkbox).
+    pub fn bildpunkt(&self, id: i64) -> Pos2 {
+        let r = by_test_id(&self.h, &lumen::ui::ids::image_tile(ImageId(id))).rect();
+        egui::pos2(r.center().x, r.min.y + r.height() * 0.35)
+    }
+
+    pub fn gibt(&self, id: &str) -> bool {
+        query_by_test_id(&self.h, id).is_some()
+    }
+
+    pub fn text(&self, id: &str) -> String {
+        let n = by_test_id(&self.h, id);
+        let a = n.accesskit_node();
+        a.label().or_else(|| a.value()).unwrap_or_default()
+    }
+
+    /// Namen bzw. Werte aller Knoten unter dem Knoten mit dieser Test-ID.
+    pub fn texte_in(&self, id: &str) -> Vec<String> {
+        by_test_id(&self.h, id)
+            .query_all(by())
+            .filter_map(|c| {
+                let a = c.accesskit_node();
+                a.label().or_else(|| a.value())
+            })
+            .collect()
+    }
+
+    /// Rechteck des Textknotens (Rolle Label) mit diesem Text unter `id`.
+    pub fn text_rect(&self, id: &str, text: &str) -> egui::Rect {
+        by_test_id(&self.h, id)
+            .query_all(by())
+            .find(|c| {
+                let a = c.accesskit_node();
+                a.role() == egui::accesskit::Role::Label
+                    && a.label().or_else(|| a.value()).as_deref() == Some(text)
+            })
+            .unwrap_or_else(|| panic!("{text:?} nicht unter {id}"))
+            .rect()
+    }
+
+    /// Test-ID des fokussierten Knotens.
+    pub fn fokus_id(&self) -> Option<String> {
+        self.h
+            .query(by().predicate(|n| n.is_focused()))
+            .and_then(|n| n.accesskit_node().author_id().map(str::to_owned))
+    }
+
+    /// Zahl der Knoten mit diesem Test-ID-Praefix.
+    pub fn zaehle(&self, praefix: &str) -> usize {
+        self.h
+            .query_all(
+                by().predicate(move |n| n.author_id().is_some_and(|a| a.starts_with(praefix))),
+            )
+            .count()
+    }
+
+    pub fn warte(&mut self, was: &str, mut ok: impl FnMut(&mut L) -> bool) {
+        let bis = Instant::now() + Duration::from_secs(60);
+        loop {
+            self.laufen(0);
+            if ok(self) {
+                return;
+            }
+            assert!(Instant::now() < bis, "Zeit abgelaufen: {was}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Zeit vorstellen und einen Frame laufen lassen.
+    pub fn spaeter(&mut self, ms: u64) {
+        self.uhr.advance(ms);
+        self.laufen(0);
+        let n = self.fake.count(|c| matches!(c, Call::Query(..)));
+        let t = self.uhr_ms();
+        self.protokoll.push((t, n));
+    }
+
+    pub fn uhr_ms(&self) -> u64 {
+        use lumen::clock::Clock as _;
+        self.uhr.now()
+    }
+
+    /// Uhrzeit je `Query`-Aufruf (erster `spaeter`-Frame, nach dem er
+    /// gezaehlt war).
+    pub fn query_zeiten(&self) -> Vec<u64> {
+        let n = self.fake.count(|c| matches!(c, Call::Query(..)));
+        (0..n)
+            .filter_map(|i| self.protokoll.iter().find(|(_, k)| *k > i).map(|(t, _)| *t))
+            .collect()
+    }
+}
+
+/// Echtes `thumbs.sqlite` mit einer 400er je Eintrag (ID, Art, Edit-Hash).
+pub fn thumb_cache(
+    dir: &super::TempDir,
+    eintraege: &[(i64, lumen_catalog::ThumbKind, Option<[u8; 32]>)],
+) -> PathBuf {
+    let db = dir.join("thumbs.sqlite");
+    let c = lumen_catalog::ThumbCache::open(&db, "u");
+    let px = lumen_raw::ThumbPixels {
+        w: 800,
+        h: 600,
+        rgba: (0..800u32 * 600)
+            .flat_map(|i| [(i % 251) as u8, 200, 40, 255])
+            .collect(),
+        from_embedded: true,
+    };
+    let (w, h, jpeg) = lumen_catalog::thumbs::encode_thumb(&px, 400);
+    for (id, kind, edit) in eintraege {
+        c.put_400(ImageId(*id), *kind, [1; 32], *edit, w, h, jpeg.clone())
+            .unwrap();
+    }
+    db
+}

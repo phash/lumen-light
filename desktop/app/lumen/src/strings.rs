@@ -452,4 +452,66 @@ ui_strings! {
     META_REJECT_TOOLTIP = "Als abgelehnt markieren";
     /// Knopf der Stapelleiste (`{prefix}-unflag`).
     META_UNFLAG = "Markierung entfernen";
+
+    // ----- Raster und Liste (N6 Task 14, `LibraryGrid.tsx`, `LibraryList.tsx`) -----
+    /// Name von `image-grid` und `image-list`.
+    LIBRARY_GRID_LABEL = "Bilder";
+    /// Dateiname in Anfuehrungszeichen: „ + Name + Suffix.
+    QUOTE_OPEN = "„";
+    /// „„name“ auswählen“ (Checkbox).
+    IMAGE_SELECT_SUFFIX = "“ auswählen";
+    /// Knopf der Kachel (`image-edit-{id}`, kompakt).
+    IMAGE_EDIT_COMPACT = "Bearbeiten";
+    /// Name des kompakten Knopfs: „„name“ im Editor öffnen“.
+    IMAGE_EDIT_NAME_SUFFIX = "“ im Editor öffnen";
+    /// Knopf der Listenzeile (`image-edit-{id}`).
+    IMAGE_EDIT_FULL = "Im Editor öffnen";
+    /// `image-delete-{id}` (O2 = a: nur aus dem Katalog).
+    IMAGE_DELETE = "Entfernen";
+    /// Name: „„name“ aus dem Katalog entfernen“.
+    IMAGE_DELETE_NAME_SUFFIX = "“ aus dem Katalog entfernen";
+    // Abzeichen der Kachel/Zeile.
+    BADGE_MISSING = "Fehlt";
+    BADGE_OFFLINE = "Offline";
+    BADGE_STALE = "Vorschau veraltet";
+    BADGE_SIDECAR_NEWER = "Bearbeitung aus neuerer Version";
+    BADGE_SIDECAR_UNREADABLE = "Bearbeitung nicht lesbar";
+    BADGE_FORMAT_UNKNOWN = "Format nicht erkannt";
+    BADGE_UNREADABLE = "Datei nicht lesbar";
+    BADGE_META_PENDING = "Metadaten folgen";
+    /// Kurztext bei Nikon HE/HE★, Name und Tooltip = `HE_NOTICE`.
+    BADGE_HE = "HE nicht unterstützt";
+    // Formatkuerzel des Platzhalters (`ImageThumb.tsx:4-11`).
+    THUMB_RAW = "RAW";
+    THUMB_JPG = "JPG";
+    THUMB_PNG = "PNG";
+    THUMB_TIFF = "TIFF";
+    THUMB_OTHER = "BILD";
+    /// „Änderung nicht gespeichert: <Grund>“ (`library-error`).
+    META_SAVE_FAILED_PREFIX = "Änderung nicht gespeichert: ";
+    /// Positionsansage „Bild 312 von 10 412“: Teile.
+    POSITION_PREFIX = "Bild ";
+    POSITION_MIDDLE = " von ";
+    /// Fehlender Wert in der Liste (`formatSize`).
+    NO_VALUE = "—";
+    /// Trenner der Listenangaben („25 MB · RAW“).
+    LIST_SEP = " · ";
+    LIST_ISO_PREFIX = "ISO ";
+    LIST_APERTURE_PREFIX = "f/";
+    LIST_EXPOSURE_SUFFIX = " s";
+    // Kompression in der Liste (Plugin-Spec Anhang, Kamera-Menue).
+    COMPRESSION_LOSSLESS = "Verlustfrei komprimiert";
+    COMPRESSION_LOSSY = "Verlustbehaftet komprimiert";
+    COMPRESSION_UNCOMPRESSED = "Unkomprimiert";
+    COMPRESSION_HE = "High Efficiency";
+    COMPRESSION_HE_STAR = "High Efficiency★";
+    // Befehle der Bibliothek (Hilfe-Tabelle, Bus).
+    CMD_LIBRARY_TOGGLE_SELECT = "Auswahl umschalten";
+    CMD_LIBRARY_RATE = "Bewertung setzen";
+    CMD_LIBRARY_LABEL = "Farblabel setzen";
+    CMD_LIBRARY_FLAG_PICK = "Als ausgewählt markieren";
+    CMD_LIBRARY_FLAG_REJECT = "Als abgelehnt markieren";
+    CMD_LIBRARY_FLAG_NONE = "Markierung entfernen";
+    CMD_LIBRARY_OPEN_EDITOR = "Im Editor öffnen";
+    CMD_LIBRARY_SELECT_ALL = "Alle auswählen";
 }

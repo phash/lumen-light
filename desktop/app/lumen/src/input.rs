@@ -162,8 +162,8 @@ pub fn context_from(ctx: &egui::Context, app: &AppFlags) -> KeyContext {
         has_image: app.has_image,
         editable: app.editable,
         viewport_focused: app.viewport_focused,
-        // Kachel-/Zeilenfokus liefert die Bibliothek (Plan N6 Task 14).
-        tile_focused: false,
+        // Kachel-/Zeilenfokus (Plan N6 Task 14, `note_tile_focus`).
+        tile_focused: crate::library::navigation::tile_focused(ctx),
         // Bis zur Hauptansicht (Plan N6 Task 12) gibt es nur den Editor.
         view: Scope::Editor,
     }
@@ -224,11 +224,22 @@ pub fn preprocess_keys(
                             out.push(befehl(cmd::ESCAPE));
                             false
                         }
+                        // Bibliothek: Auswahl aufheben (N6 Task 14).
+                        EscStep::Nothing if kc.view == Scope::Library => {
+                            out.push(befehl(cmd::ESCAPE));
+                            false
+                        }
                         // Ohne Wirkung: egui wuerde sonst den Fokus loeschen.
                         EscStep::Nothing => false,
                     }
                 }
                 Some(c @ (cmd::NAV_PREV | cmd::NAV_NEXT)) => {
+                    out.push(befehl(c));
+                    false
+                }
+                // Bibliotheks-Befehle verbrauchen die Taste (sonst klickt
+                // egui die fokussierte Kachel per Leertaste/Enter an).
+                Some(c) if c.starts_with("builtin.library.") => {
                     out.push(befehl(c));
                     false
                 }
