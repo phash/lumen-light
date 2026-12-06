@@ -69,8 +69,9 @@ impl VolumeKind {
 /// Ein eingehaengtes Volume, wie die Quelle es sieht.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VolumeInfo {
-    /// `uuid:<uuid>:<mount-root>` | `win:<guid>` | `net:<quelle>` |
-    /// `path:<einhaengepunkt>` (A41).
+    /// `uuid:<uuid>:<mount-root>` | `win:<guid>` (Wechselmedium
+    /// `win:<guid>:<seriennummer>`) | `net:<quelle>` | `path:<einhaengepunkt>`
+    /// (A41).
     pub identity: String,
     pub kind: VolumeKind,
     /// `DCIM/` in der Wurzel (A47: Lumen schreibt dort nie).

@@ -6,12 +6,17 @@ use std::path::{Component, Path, Prefix};
 
 /// Identitaet eines Laufwerks: Netz → `net:<UNC>` (sonst `net:<Wurzel>`);
 /// mit Volume-GUID (`\\?\Volume{…}\`) → `win:{…}`; ohne (z. B. `subst`) →
-/// `path:<Laufwerkswurzel>`.
+/// `path:<Laufwerkswurzel>`. `media_serial` (nur `DRIVE_REMOVABLE`): die
+/// Volume-GUID eines Kartenlesers haengt am Schacht, nicht an der Karte;
+/// die Seriennummer des Dateisystems (wie die vfat/exFAT-UUID unter Linux)
+/// haengt dann als `:XXXXXXXX` an, damit zwei Karten im selben Schacht
+/// verschiedene Volumes sind (Spec „Kartenerkennung“, Windows).
 pub fn windows_identity(
     root: &str,
     remote: bool,
     volume_guid: Option<&str>,
     unc: Option<&str>,
+    media_serial: Option<u32>,
 ) -> String {
     if remote {
         return format!("net:{}", unc.unwrap_or(root));
@@ -20,7 +25,10 @@ pub fn windows_identity(
         Some(g) => {
             let g = g.trim_end_matches('\\');
             let g = g.strip_prefix("\\\\?\\Volume").unwrap_or(g);
-            format!("win:{g}")
+            match media_serial {
+                Some(n) => format!("win:{g}:{n:08X}"),
+                None => format!("win:{g}"),
+            }
         }
         None => format!("path:{root}"),
     }
@@ -118,9 +126,11 @@ mod sys {
         unsafe { GetDriveTypeW(w.as_ptr()) }
     }
 
-    /// Label und ob das Laufwerk ein Medium hat (leere Kartenleser-Schaechte
-    /// behalten ihren Buchstaben, `GetVolumeInformationW` scheitert dann).
-    fn volume_label(root: &str) -> Option<String> {
+    /// Label und Seriennummer des Dateisystems; `None` = kein Medium (leere
+    /// Kartenleser-Schaechte behalten ihren Buchstaben,
+    /// `GetVolumeInformationW` scheitert dann). Nie fuer `DRIVE_REMOTE`
+    /// aufrufen: ein getrenntes Netzlaufwerk kann hier lange blockieren.
+    fn volume_info(root: &str) -> Option<(String, u32)> {
         let w = wide(root);
         let mut label = [0u16; 261];
         let mut serial = 0u32;
@@ -140,7 +150,7 @@ mod sys {
                 fs.len() as u32,
             )
         };
-        (ok != 0).then(|| from_wide(&label))
+        (ok != 0).then(|| (from_wide(&label), serial))
     }
 
     fn volume_guid(root: &str) -> Option<String> {
@@ -314,13 +324,22 @@ mod sys {
                 if dt == DRIVE_UNKNOWN || dt == DRIVE_NO_ROOT_DIR {
                     continue;
                 }
-                let Some(label) = volume_label(&root) else {
-                    continue;
-                };
                 let remote = dt == DRIVE_REMOTE;
+                // Netz: keine Abfrage am Laufwerk selbst (haengt bei getrennter
+                // Freigabe); Label leer, nie eine Karte.
+                let (label, serial) = if remote {
+                    (String::new(), None)
+                } else {
+                    let Some((label, serial)) = volume_info(&root) else {
+                        continue;
+                    };
+                    (label, Some(serial))
+                };
                 let guid = if remote { None } else { volume_guid(&root) };
                 let unc = if remote { universal_name(&root) } else { None };
-                let identity = windows_identity(&root, remote, guid.as_deref(), unc.as_deref());
+                let media_serial = serial.filter(|_| dt == DRIVE_REMOVABLE);
+                let identity =
+                    windows_identity(&root, remote, guid.as_deref(), unc.as_deref(), media_serial);
                 let kind = match (&guid, remote) {
                     // subst: Art wie das Ziellaufwerk.
                     (None, false) => match dos_device(letter).as_deref().and_then(subst_target) {
@@ -333,7 +352,7 @@ mod sys {
                 out.push(VolumeInfo {
                     identity,
                     kind,
-                    is_card: crate::card::is_card_root(Path::new(&root)),
+                    is_card: !remote && crate::card::is_card_root(Path::new(&root)),
                     case_insensitive: true,
                     label: Some(label).filter(|l| !l.is_empty()),
                     mount_path: PathBuf::from(root),

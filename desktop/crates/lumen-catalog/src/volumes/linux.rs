@@ -199,7 +199,9 @@ pub struct LinuxProbe {
 
 /// Volumes aus mountinfo: Pseudo-Dateisysteme fallen weg; ein spaeter
 /// Eintrag fuer denselben Einhaengepunkt verdeckt den frueheren.
-/// `has_dcim` prueft `DCIM/` in der Wurzel.
+/// `has_dcim` prueft `DCIM/` in der Wurzel; nie fuer Netz-Dateisysteme
+/// (eine Karte ist nie ein Netz-Volume, und ein `stat` auf einem haengenden
+/// `hard`-NFS-Mount bliebe sonst ewig stehen).
 pub fn linux_volume_infos(
     entries: &[MountEntry],
     probe: &LinuxProbe,
@@ -211,13 +213,14 @@ pub fn linux_volume_infos(
             continue;
         }
         let mut e = e.clone();
-        if !is_network_fs(&e.fs_type) {
+        let network = is_network_fs(&e.fs_type);
+        if !network {
             e.dev = effective_dev(&e, probe.source_rdev.get(&e.source).copied());
         }
         let info = VolumeInfo {
             identity: identity_for(&e, &probe.by_uuid),
             kind: classify_kind(&e, &probe.sysfs_root),
-            is_card: has_dcim(&e.mount_point),
+            is_card: !network && has_dcim(&e.mount_point),
             case_insensitive: case_insensitive_fs(&e.fs_type),
             label: probe.by_label.get(&e.dev).cloned(),
             mount_path: e.mount_point.clone(),

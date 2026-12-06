@@ -194,6 +194,31 @@ fn nfs_ist_netz() {
     assert!(!VolumeKind::Network.auto_hash());
 }
 
+/// Review Task 5: ein haengender `hard`-NFS-Mount darf `lumen-volumes` nicht
+/// blockieren, darum nie `DCIM/` auf Netz-Volumes pruefen.
+#[test]
+fn netz_volume_ohne_dcim_pruefung() {
+    let entries = parse_mountinfo(&fixture("cachytop.txt"));
+    let leer = TempDir::new("netz-dcim");
+    let p = probe(&[], &[], &leer.0);
+    let infos = linux_volume_infos(&entries, &p, &|m: &Path| {
+        assert!(
+            m != Path::new("/mnt/nas") && m != Path::new("/mnt/smb"),
+            "DCIM-Pruefung auf Netz-Volume {}",
+            m.display()
+        );
+        false
+    });
+    for mount in ["/mnt/nas", "/mnt/smb"] {
+        let v = infos
+            .iter()
+            .find(|v| v.mount_path == Path::new(mount))
+            .unwrap_or_else(|| panic!("{mount} fehlt"));
+        assert_eq!(v.kind, VolumeKind::Network);
+        assert!(!v.is_card, "{mount}");
+    }
+}
+
 #[test]
 fn case_insensitive_dateisysteme() {
     for fs in ["vfat", "exfat", "ntfs", "ntfs3", "fuseblk"] {
@@ -422,21 +447,57 @@ fn exfat_karte_unter_run_media() {
 fn subst_laufwerk_ist_path_identitaet() {
     use lumen_catalog::volumes::windows::{subst_target, windows_identity};
     assert_eq!(
-        windows_identity("E:\\", false, Some("\\\\?\\Volume{1234-abcd}\\"), None),
+        windows_identity(
+            "E:\\",
+            false,
+            Some("\\\\?\\Volume{1234-abcd}\\"),
+            None,
+            None
+        ),
         "win:{1234-abcd}"
     );
     // subst: kein Volume-GUID → Laufwerkswurzel.
-    assert_eq!(windows_identity("S:\\", false, None, None), "path:S:\\");
+    assert_eq!(
+        windows_identity("S:\\", false, None, None, None),
+        "path:S:\\"
+    );
     // Netz: UNC, sonst Wurzel.
     assert_eq!(
-        windows_identity("N:\\", true, None, Some("\\\\nas\\fotos")),
+        windows_identity("N:\\", true, None, Some("\\\\nas\\fotos"), None),
         "net:\\\\nas\\fotos"
     );
-    assert_eq!(windows_identity("N:\\", true, None, None), "net:N:\\");
+    assert_eq!(windows_identity("N:\\", true, None, None, None), "net:N:\\");
     // QueryDosDeviceW eines subst-Laufwerks → Ziellaufwerk.
     assert_eq!(subst_target("\\??\\C:\\Users\\m\\Fotos"), Some('C'));
     assert_eq!(subst_target("\\??\\d:\\x"), Some('D'));
     assert_eq!(subst_target("\\Device\\HarddiskVolume3"), None);
+}
+
+/// Review Task 5: Kartenleser behalten ihre Volume-GUID je Schacht; die
+/// Seriennummer des Mediums unterscheidet zwei Karten im selben Schacht.
+#[test]
+fn wechselmedium_seriennummer_in_identitaet() {
+    use lumen_catalog::volumes::windows::windows_identity;
+    let guid = Some("\\\\?\\Volume{5ac7-0001}\\");
+    let a = windows_identity("F:\\", false, guid, None, Some(0x1234_ABCD));
+    let b = windows_identity("F:\\", false, guid, None, Some(0x0000_00FF));
+    assert_eq!(a, "win:{5ac7-0001}:1234ABCD");
+    assert_eq!(b, "win:{5ac7-0001}:000000FF");
+    assert_ne!(a, b, "zwei Karten im selben Schacht");
+    // Feste Laufwerke ohne Seriennummer-Anhang (GUID ist schon je Partition).
+    assert_eq!(
+        windows_identity("D:\\", false, guid, None, None),
+        "win:{5ac7-0001}"
+    );
+    // subst und Netz bleiben unberuehrt.
+    assert_eq!(
+        windows_identity("S:\\", false, None, None, Some(7)),
+        "path:S:\\"
+    );
+    assert_eq!(
+        windows_identity("N:\\", true, None, Some("\\\\nas\\f"), Some(7)),
+        "net:\\\\nas\\f"
+    );
 }
 
 #[test]
@@ -744,4 +805,112 @@ fn karte_ueber_env_kind(dir: &Path) {
     assert_eq!(weg, gesehen[1].id);
     cat.shutdown();
     println!("KIND OK");
+}
+
+/// Review Task 5: ein Volume, das der Writer nach dem ersten Abgleich neu
+/// anlegt (Import auf neuem Laufwerk, Task 8/17/18), ist sofort online.
+#[test]
+fn neues_volume_sofort_online() {
+    let t = TempDir::new("neu-online");
+    let a = "uuid:a:/";
+    let b = "uuid:b:/";
+    let fake = FakeVolumes::new(vec![
+        vol(a, "/srv/a", VolumeKind::Fixed),
+        vol(b, "/srv/b", VolumeKind::Removable),
+    ]);
+    let (cat, _, mut rest) = katalog_mit(&t, a, "/srv/a", &fake);
+    warte_status(&cat, &mut rest, |s| s.online);
+
+    let neu = cat.__volume_for_path(PathBuf::from("/srv/b/2026/Urlaub"));
+    let (id, rel) = neu.expect("Pfad liegt auf einem eingehaengten Volume");
+    assert_eq!(rel, "2026/Urlaub");
+    assert_eq!(id, VolumeId(2));
+    // Zweiter Aufruf: dieselbe Zeile, kein neues Volume.
+    let wieder = cat.__volume_for_path(PathBuf::from("/srv/b"));
+    assert_eq!(wieder, Some((id, String::new())));
+    let status = warte(&cat, &mut rest, |e| match e {
+        CatalogEvent::Volumes(v) if v.len() == 2 => Some(v.clone()),
+        _ => None,
+    });
+    let s = status.iter().find(|s| s.id == id).unwrap();
+    assert!(s.online, "neues Volume online: {status:?}");
+    assert_eq!(s.kind, VolumeKind::Removable);
+    assert_eq!(s.mount_path, Path::new("/srv/b"));
+
+    // Bilder darauf sind nicht offline.
+    let conn = direkt(&t.paths());
+    conn.execute(
+        "INSERT INTO folders (volume_id, rel_path, is_root) VALUES (?1, '2026/Urlaub', 1)",
+        [id.0],
+    )
+    .unwrap();
+    let f = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO images (folder_id, file_name, name_key, size, mtime_ns, sort_time,
+           imported_at) VALUES (?1, 'b.jpg', ?2, 1, 0, 0, 0)",
+        params![f, natural_key("b.jpg")],
+    )
+    .unwrap();
+    let bild = ImageId(conn.last_insert_rowid());
+    cat.fetch_rows(vec![bild], 11);
+    let rows = warte(&cat, &mut rest, |e| match e {
+        CatalogEvent::Rows {
+            generation: 11,
+            rows,
+        } => Some(rows.clone()),
+        _ => None,
+    });
+    assert_eq!(rows.len(), 1);
+    assert!(!rows[0].offline, "frisch importiertes Bild offline");
+    assert_eq!(rows[0].path, Path::new("/srv/b/2026/Urlaub/b.jpg"));
+    // Nicht eingehaengter Pfad: kein Volume.
+    assert_eq!(cat.__volume_for_path(PathBuf::from("relativ/x")), None);
+    cat.shutdown();
+}
+
+/// Quelle, deren zweite Abfrage haengt (wie `stat` auf einem haengenden
+/// Netz-Mount), bis der Test endet.
+struct HaengendeQuelle {
+    scans: usize,
+    _halt: std::sync::mpsc::Receiver<()>,
+}
+
+impl lumen_catalog::VolumeSource for HaengendeQuelle {
+    fn scan(&mut self) -> Vec<VolumeInfo> {
+        self.scans += 1;
+        if self.scans > 1 {
+            std::thread::sleep(Duration::from_secs(20));
+        }
+        Vec::new()
+    }
+
+    fn wait_change(&mut self, _timeout: Duration) -> bool {
+        true
+    }
+}
+
+/// Review Task 5: Beenden wartet nicht unbegrenzt auf `lumen-volumes`.
+#[test]
+fn beenden_trotz_haengender_volume_abfrage() {
+    let t = TempDir::new("haengt");
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let quelle = HaengendeQuelle {
+        scans: 0,
+        _halt: rx,
+    };
+    let cat = Catalog::new_with_volumes(t.paths(), still(), Box::new(quelle));
+    let mut rest = Vec::new();
+    warte(&cat, &mut rest, |e| match e {
+        CatalogEvent::Opened(_) => Some(()),
+        CatalogEvent::OpenFailed(err) => panic!("{err:?}"),
+        _ => None,
+    });
+    // Zeit fuer die zweite (haengende) Abfrage.
+    std::thread::sleep(Duration::from_millis(300));
+    let start = std::time::Instant::now();
+    cat.shutdown();
+    let dauer = start.elapsed();
+    assert!(dauer < Duration::from_secs(3), "Beenden dauerte {dauer:?}");
+    // Katalog sauber geschlossen: Sperre frei, neu oeffnen geht.
+    drop(oeffnen(&t.paths()));
 }

@@ -7,6 +7,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, Sender, channel, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use lumen_core::edit_state::ImageEditState;
 use lumen_core::library::meta::ImageMetaPatch;
@@ -28,7 +29,15 @@ pub struct Catalog {
     vol: Sender<VolCmd>,
     events: Mutex<Receiver<CatalogEvent>>,
     threads: Vec<JoinHandle<()>>,
+    /// `lumen-volumes` getrennt: beim Beenden nur begrenzt warten.
+    volumes: Option<JoinHandle<()>>,
 }
+
+/// So lange wartet das Beenden hoechstens auf `lumen-volumes`. Eine
+/// Abfrage kann auf einem haengenden Laufwerk (Netz, defekte Karte) im
+/// Systemaufruf stehen; danach laeuft der Thread losgeloest weiter (haelt
+/// weder Datenbank noch Sperre) und endet mit dem Prozess.
+const VOLUMES_JOIN: Duration = Duration::from_secs(1);
 
 /// Testhaken `__hold_write`: solange der Wert lebt, haelt der Writer seine
 /// Transaktion offen.
@@ -59,7 +68,7 @@ impl Catalog {
         let (cmd, cmd_rx) = channel();
         let (read, read_rx) = channel();
         let corrupt = Arc::new(AtomicBool::new(false));
-        let mut threads = Vec::with_capacity(3);
+        let mut threads = Vec::with_capacity(2);
 
         let reader = Reader::new(sink.clone(), Arc::clone(&corrupt));
         match std::thread::Builder::new()
@@ -86,19 +95,23 @@ impl Catalog {
             )))),
         }
         let (vol, vol_rx) = channel();
-        match std::thread::Builder::new()
+        let volumes = match std::thread::Builder::new()
             .name("lumen-volumes".to_owned())
             .spawn(move || watch.run(vol_rx))
         {
-            Ok(h) => threads.push(h),
-            Err(e) => sink.send(CatalogEvent::Error(format!("Volume-Thread: {e}"))),
-        }
+            Ok(h) => Some(h),
+            Err(e) => {
+                sink.send(CatalogEvent::Error(format!("Volume-Thread: {e}")));
+                None
+            }
+        };
         Catalog {
             cmd,
             read,
             vol,
             events: Mutex::new(ev_rx),
             threads,
+            volumes,
         }
     }
 
@@ -171,9 +184,19 @@ impl Catalog {
     }
 
     /// Warteschlange abarbeiten, sauber schliessen (`db::close`), Threads
-    /// beenden. Blockiert bis dahin.
+    /// beenden. Blockiert bis dahin (auf `lumen-volumes` hoechstens
+    /// `VOLUMES_JOIN`).
     pub fn shutdown(self) {
         drop(self);
+    }
+
+    /// Testhaken: `Writer::volume_for_path` (Volume-Zeile finden oder
+    /// anlegen). Blockiert bis zur Antwort; Fehler → `None`.
+    #[doc(hidden)]
+    pub fn __volume_for_path(&self, path: PathBuf) -> Option<(crate::VolumeId, String)> {
+        let (reply, answer) = sync_channel(1);
+        self.send(CatalogCmd::VolumeForPath { path, reply });
+        answer.recv().ok().and_then(Result::ok).flatten()
     }
 
     /// Testhaken: der naechste Schreibvorgang scheitert mit `SQLITE_FULL`.
@@ -211,6 +234,15 @@ impl Drop for Catalog {
         let _ = self.vol.send(VolCmd::Stop);
         for h in self.threads.drain(..) {
             let _ = h.join();
+        }
+        if let Some(h) = self.volumes.take() {
+            let end = Instant::now() + VOLUMES_JOIN;
+            while !h.is_finished() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if h.is_finished() {
+                let _ = h.join();
+            }
         }
     }
 }

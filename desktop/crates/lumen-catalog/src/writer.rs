@@ -17,7 +17,8 @@
 //!   Art, Karte, `last_seen_at` uebernehmen), meldet `Volumes` und gibt dem
 //!   Lese-Thread die Menge der eingehaengten Volumes. Offline setzt nie
 //!   `missing`; `missing` darf nur fuer ein eingehaengtes Volume gesetzt
-//!   werden (`Writer::volume_online`).
+//!   werden (`Writer::volume_online`). Neue Zeilen in `volumes` nur ueber
+//!   `Writer::volume_for_path`, das danach neu abgleicht.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -37,7 +38,7 @@ use crate::events::{CatalogEvent, Sink};
 use crate::ids::{ImageId, VolumeId};
 use crate::reader::ReaderCmd;
 use crate::schema::{flag_sql, label_sql};
-use crate::volumes::{VolumeInfo, VolumeKind, VolumeStatus, dedupe_identities};
+use crate::volumes::{VolumeInfo, VolumeKind, VolumeStatus, dedupe_identities, resolve_path};
 use crate::{CORRUPT_TEXT, DISK_FULL_TEXT, MISSING_IMAGE_TEXT, NOT_OPEN_TEXT, OpenError};
 
 /// IDs je Statement.
@@ -69,6 +70,11 @@ pub(crate) enum CatalogCmd {
     /// Von `lumen-volumes`: aktuelle Liste aller Einhaengepunkte (nur bei
     /// Aenderung).
     Volumes(Vec<VolumeInfo>),
+    /// Testhaken fuer `Writer::volume_for_path` (Import ab Task 8).
+    VolumeForPath {
+        path: PathBuf,
+        reply: SyncSender<Result<Option<(VolumeId, String)>, String>>,
+    },
     /// Testhaken: der naechste Schreibvorgang scheitert mit diesem Code.
     InjectFault(ErrorCode),
     /// Testhaken: Schreibtransaktion mit `rows` Zeilen offen halten, bis
@@ -275,6 +281,9 @@ impl Writer {
                 self.scanned = Some(vols);
                 self.apply_volumes();
             }
+            CatalogCmd::VolumeForPath { path, reply } => {
+                let _ = reply.send(self.volume_for_path(&path));
+            }
             CatalogCmd::InjectFault(code) => self.fault = Some(code),
             CatalogCmd::Hold {
                 rows,
@@ -383,6 +392,37 @@ impl Writer {
         self.status
             .as_ref()
             .is_none_or(|st| st.iter().any(|s| s.id == id && s.online))
+    }
+
+    /// Volume-Zeile und `rel_path` eines kanonischen Pfades: Aufloesung gegen
+    /// die letzte Volume-Liste (`resolve_path`), vorhandene Zeile per
+    /// Identitaet, sonst neu angelegt. `Ok(None)` = noch keine Abfrage oder
+    /// Pfad auf keinem eingehaengten Volume.
+    ///
+    /// Vertrag (Tasks 8, 17, 18): Zeilen in `volumes` legt nur diese Funktion
+    /// an. Nach jedem Anlegen laeuft `apply_volumes`, damit Lese-Thread
+    /// (`Online`), `Volumes`-Ereignis und `volume_online` das neue Volume
+    /// sofort als eingehaengt kennen; sonst waeren seine Bilder bis zur
+    /// naechsten Einhaenge-Aenderung „offline“ und `missing` nie setzbar.
+    pub(crate) fn volume_for_path(
+        &mut self,
+        path: &Path,
+    ) -> Result<Option<(VolumeId, String)>, String> {
+        let Some((info, rel)) = self
+            .scanned
+            .as_deref()
+            .and_then(|vols| resolve_path(path, vols))
+        else {
+            return Ok(None);
+        };
+        let (id, inserted) = self.write(|c, f| {
+            check_fault(f)?;
+            Ok(ensure_volume_row(c, &info, now_ms())?)
+        })?;
+        if inserted {
+            self.apply_volumes();
+        }
+        Ok(Some((id, rel)))
     }
 
     /// Letzte Volume-Liste mit der Tabelle `volumes` abgleichen, Aenderungen
@@ -562,6 +602,35 @@ fn update_volumes(
         }
     }
     tx.commit()
+}
+
+/// Zeile einer Identitaet finden oder anlegen; `true` = neu angelegt.
+fn ensure_volume_row(
+    conn: &Connection,
+    v: &VolumeInfo,
+    now: i64,
+) -> rusqlite::Result<(VolumeId, bool)> {
+    let found: Option<i64> = conn
+        .prepare_cached("SELECT id FROM volumes WHERE identity = ?1")?
+        .query_row([&v.identity], |r| r.get(0))
+        .optional()?;
+    if let Some(id) = found {
+        return Ok((VolumeId(id), false));
+    }
+    conn.prepare_cached(
+        "INSERT INTO volumes (kind, identity, is_card, case_insensitive, label,
+           last_mount_path, last_seen_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )?
+    .execute(params![
+        v.kind.as_sql(),
+        v.identity,
+        v.is_card,
+        v.case_insensitive,
+        v.label,
+        path_text(&v.mount_path),
+        now
+    ])?;
+    Ok((VolumeId(conn.last_insert_rowid()), true))
 }
 
 /// Pfad als Text fuer `last_mount_path` (nicht-UTF-8 verlustbehaftet; die
