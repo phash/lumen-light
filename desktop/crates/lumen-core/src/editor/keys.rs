@@ -409,6 +409,10 @@ pub struct KeyContext {
     pub has_image: bool,
     pub editable: bool,
     pub viewport_focused: bool,
+    /// Bibliothek: die Kachel bzw. Listenzeile selbst hat den Fokus, kein
+    /// Knopf, keine Checkbox und kein Filter darin (Web `LibraryGrid.tsx:85`
+    /// `event.target !== event.currentTarget` -> keine Bibliotheks-Taste).
+    pub tile_focused: bool,
     /// Aktive Ansicht (`Editor` oder `Library`; Standard Editor).
     pub view: Scope,
 }
@@ -431,6 +435,8 @@ pub enum Need {
     Editable,
     HasImage,
     ViewportAndImage,
+    /// Bibliothek: Kachel oder Zeile fokussiert (`KeyContext::tile_focused`).
+    TileFocused,
 }
 
 /// Tor einer Bindung.
@@ -515,7 +521,27 @@ const COND_IMPORT_FOLDER: &str = "außer Texteingabe und Dialog";
 const COND_IMPORT_CARD: &str = "Karte erkannt";
 const COND_VIEW_LIBRARY: &str = "Einzeltaste";
 
-/// Bibliotheks-Bindung.
+/// Bibliotheks-Bindung auf der fokussierten Kachel/Zeile (Leertaste,
+/// Meta-Tasten, E/Enter; Spec N6 „Tastenbelegung“).
+const fn lib_tile(
+    chord: Chord,
+    trigger: Trigger,
+    command: &'static str,
+    single_key: bool,
+    condition_de: &'static str,
+) -> Binding {
+    scoped(
+        Scope::Library,
+        chord,
+        trigger,
+        command,
+        Need::TileFocused,
+        single_key,
+        condition_de,
+    )
+}
+
+/// Bibliotheks-Bindung ohne Fokusbedingung.
 const fn lib(
     chord: Chord,
     trigger: Trigger,
@@ -736,112 +762,112 @@ pub const BINDINGS: &[Binding] = &[
         COND_VIEW_LIBRARY,
     ),
     // N6 Bibliothek in der Reihenfolge der Spec-Tabelle.
-    lib(
+    lib_tile(
         Chord::plain(EdKey::Space),
         Trigger::Press,
         cmd::LIBRARY_TOGGLE_SELECT,
         false,
         COND_LIB_SPACE,
     ),
-    lib(
+    lib_tile(
         Chord::plain(EdKey::Num0),
         Trigger::Press,
         cmd::LIBRARY_RATE_0,
         true,
         COND_LIB_META,
     ),
-    lib(
+    lib_tile(
         Chord::plain(EdKey::Num1),
         Trigger::Press,
         cmd::LIBRARY_RATE_1,
         true,
         COND_LIB_META,
     ),
-    lib(
+    lib_tile(
         Chord::plain(EdKey::Num2),
         Trigger::Press,
         cmd::LIBRARY_RATE_2,
         true,
         COND_LIB_META,
     ),
-    lib(
+    lib_tile(
         Chord::plain(EdKey::Num3),
         Trigger::Press,
         cmd::LIBRARY_RATE_3,
         true,
         COND_LIB_META,
     ),
-    lib(
+    lib_tile(
         Chord::plain(EdKey::Num4),
         Trigger::Press,
         cmd::LIBRARY_RATE_4,
         true,
         COND_LIB_META,
     ),
-    lib(
+    lib_tile(
         Chord::plain(EdKey::Num5),
         Trigger::Press,
         cmd::LIBRARY_RATE_5,
         true,
         COND_LIB_META,
     ),
-    lib(
+    lib_tile(
         Chord::plain(EdKey::Num6),
         Trigger::Press,
         cmd::LIBRARY_LABEL_RED,
         true,
         COND_LIB_META,
     ),
-    lib(
+    lib_tile(
         Chord::plain(EdKey::Num7),
         Trigger::Press,
         cmd::LIBRARY_LABEL_YELLOW,
         true,
         COND_LIB_META,
     ),
-    lib(
+    lib_tile(
         Chord::plain(EdKey::Num8),
         Trigger::Press,
         cmd::LIBRARY_LABEL_GREEN,
         true,
         COND_LIB_META,
     ),
-    lib(
+    lib_tile(
         Chord::plain(EdKey::Num9),
         Trigger::Press,
         cmd::LIBRARY_LABEL_BLUE,
         true,
         COND_LIB_META,
     ),
-    lib(
+    lib_tile(
         Chord::plain(EdKey::P),
         Trigger::Press,
         cmd::LIBRARY_FLAG_PICK,
         true,
         COND_LIB_META,
     ),
-    lib(
+    lib_tile(
         Chord::plain(EdKey::X),
         Trigger::Press,
         cmd::LIBRARY_FLAG_REJECT,
         true,
         COND_LIB_META,
     ),
-    lib(
+    lib_tile(
         Chord::plain(EdKey::U),
         Trigger::Press,
         cmd::LIBRARY_FLAG_NONE,
         true,
         COND_LIB_META,
     ),
-    lib(
+    lib_tile(
         Chord::plain(EdKey::E),
         Trigger::PressNoRepeat,
         cmd::LIBRARY_OPEN_EDITOR,
         true,
         COND_LIB_OPEN,
     ),
-    lib(
+    lib_tile(
         Chord::plain(EdKey::Enter),
         Trigger::PressNoRepeat,
         cmd::LIBRARY_OPEN_EDITOR,
@@ -899,6 +925,7 @@ fn gate_open(g: Gate, c: &KeyContext) -> bool {
         Need::Editable => c.editable,
         Need::HasImage => c.has_image,
         Need::ViewportAndImage => c.viewport_focused && c.has_image,
+        Need::TileFocused => c.tile_focused,
     };
     let single_ok = !g.single_key
         || if c.view == Scope::Library {

@@ -162,6 +162,8 @@ pub fn context_from(ctx: &egui::Context, app: &AppFlags) -> KeyContext {
         has_image: app.has_image,
         editable: app.editable,
         viewport_focused: app.viewport_focused,
+        // Kachel-/Zeilenfokus liefert die Bibliothek (Plan N6 Task 14).
+        tile_focused: false,
         // Bis zur Hauptansicht (Plan N6 Task 12) gibt es nur den Editor.
         view: Scope::Editor,
     }
@@ -279,6 +281,7 @@ mod tests {
             has_image: true,
             editable: true,
             viewport_focused: false,
+            tile_focused: false,
             view: Scope::Editor,
         }
     }

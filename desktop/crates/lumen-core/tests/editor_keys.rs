@@ -20,6 +20,7 @@ fn frei() -> KeyContext {
         has_image: true,
         editable: true,
         viewport_focused: true,
+        tile_focused: false,
         view: Scope::Editor,
     }
 }
@@ -103,6 +104,10 @@ fn kontext_fuer(need: Need) -> KeyContext {
             editable: false,
             ..frei()
         },
+        Need::TileFocused => KeyContext {
+            tile_focused: true,
+            ..leer()
+        },
     }
 }
 
@@ -118,10 +123,12 @@ fn gilt_in(b: &Binding, view: Scope) -> bool {
     b.scope == Scope::Global || b.scope == view
 }
 
-/// Bibliothek ohne jede Sperre (Einzeltasten an, kein Bild im Editor noetig).
+/// Bibliothek ohne jede Sperre (Einzeltasten an, kein Bild im Editor noetig),
+/// eine Kachel hat den Fokus.
 fn bib() -> KeyContext {
     KeyContext {
         view: Scope::Library,
+        tile_focused: true,
         ..leer()
     }
 }
@@ -1005,6 +1012,72 @@ fn enter_durch_sperre() {
         key_action(&wiederholt(EdKey::Enter, Mods::default()), &bib()),
         None
     );
+}
+
+#[test]
+fn bibliothek_tasten_nur_mit_kachelfokus() {
+    // Web `LibraryGrid.tsx:85`: `event.target !== event.currentTarget` -> return.
+    // Leertaste/Enter auf Knopf, Checkbox oder Filter behalten ihre eigene
+    // Wirkung, Ziffern auf einem anderen Widget bewerten kein Bild.
+    let ohne = KeyContext {
+        tile_focused: false,
+        ..bib()
+    };
+    for k in [
+        EdKey::Space,
+        EdKey::Enter,
+        EdKey::E,
+        EdKey::Num0,
+        EdKey::Num3,
+        EdKey::Num6,
+        EdKey::P,
+        EdKey::X,
+        EdKey::U,
+    ] {
+        assert_eq!(key_action(&plain(k), &ohne), None, "{k:?}");
+    }
+    // Mit Kachelfokus der Befehl.
+    assert_eq!(
+        key_action(&plain(EdKey::Space), &bib()),
+        Some(cmd::LIBRARY_TOGGLE_SELECT)
+    );
+    assert_eq!(
+        key_action(&plain(EdKey::Enter), &bib()),
+        Some(cmd::LIBRARY_OPEN_EDITOR)
+    );
+    assert_eq!(
+        key_action(&plain(EdKey::Num3), &bib()),
+        Some(cmd::LIBRARY_RATE_3)
+    );
+    assert_eq!(
+        key_action(&plain(EdKey::P), &bib()),
+        Some(cmd::LIBRARY_FLAG_PICK)
+    );
+    // Ohne Fokusbedingung (Spec-Tabelle): Esc, Strg+A, F5, Import, Hilfe.
+    for (e, id) in [
+        (plain(EdKey::Escape), cmd::ESCAPE),
+        (strg(EdKey::A), cmd::LIBRARY_SELECT_ALL),
+        (plain(EdKey::F5), cmd::LIBRARY_RESCAN),
+        (
+            druck(EdKey::I, mods(true, true, false)),
+            cmd::IMPORT_ADD_FOLDER,
+        ),
+        (umschalt(EdKey::Questionmark), cmd::HELP_SHORTCUTS),
+        (plain(EdKey::F1), cmd::HELP_SHORTCUTS),
+    ] {
+        assert_eq!(key_action(&e, &ohne), Some(id), "{e:?}");
+    }
+    // Die Hilfe-Bedingung dieser Zeilen nennt den Fokus.
+    for b in BINDINGS.iter().filter(|b| b.gate.need == Need::TileFocused) {
+        assert_eq!(b.scope, Scope::Library, "{:?}", b.chord);
+        assert!(b.condition_de.contains("fokussiert"), "{:?}", b.chord);
+    }
+    let anzahl = BINDINGS
+        .iter()
+        .filter(|b| b.gate.need == Need::TileFocused)
+        .count();
+    // Leertaste, 0-9, P/X/U, E, Enter.
+    assert_eq!(anzahl, 16);
 }
 
 #[test]
