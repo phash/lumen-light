@@ -5,7 +5,8 @@
 //! (aus dem vollen Decode, Entscheidung F3) und das volle Bild, dazu
 //! Dateigroesse und SHA-256-Fingerabdruck (N3). N6: `read_meta` (Metadaten
 //! ohne Pixel), `meta_registry` (Schluessel-Wert-Leser), `hash` (SHA-256 als
-//! Strom), `RawSource::open_read` (ohne mmap), `thumb_rgba8`.
+//! Strom), `RawSource::open_read` (ohne mmap), `thumb_rgba8`, `head`
+//! (Aufnahmedatum aus begrenztem Praefix, ohne LibRaw).
 //! Decode-Einstellungen entsprechen `RAW_DECODE_SETTINGS` im Web-Editor.
 //! Eingang ist die `DecoderRegistry` (LibRaw fuer RAW, `image` fuer
 //! JPEG/PNG/TIFF), Antworten prueft der Host (`check_answer`).
@@ -17,6 +18,7 @@ mod downscale;
 mod error;
 mod handle;
 pub mod hash;
+mod head;
 mod image_decoder;
 mod libraw_decoder;
 mod meta;
@@ -40,6 +42,7 @@ pub use decoder::{
 };
 pub use downscale::box_downscale;
 pub use error::{HE_UNSUPPORTED_MESSAGE, RawError};
+pub use head::{HEAD_MAX, HEAD_PREFIX, HeadInfo, read_head, read_head_path};
 pub use image_decoder::ImageDecoder;
 pub use libraw_decoder::LibRawDecoder;
 pub use meta::{RawMeta, read_meta};
