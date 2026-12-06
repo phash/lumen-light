@@ -836,3 +836,137 @@ fn inventar_fremder_dateien_unveraendert() {
     cat.shutdown();
     assert_eq!(inventar(&root), vorher);
 }
+
+/// Volume-Quelle, deren erster `scan` erst nach `oeffne_tor` antwortet: so
+/// bleibt der Writer nach `Opened` ohne Volume-Stand.
+#[derive(Clone)]
+struct TorVolumes {
+    fake: lumen_catalog::volumes::FakeVolumes,
+    tor: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl TorVolumes {
+    fn new(fake: lumen_catalog::volumes::FakeVolumes) -> Self {
+        Self {
+            fake,
+            tor: Default::default(),
+        }
+    }
+
+    fn oeffne_tor(&self) {
+        let (m, cv) = &*self.tor;
+        *m.lock().unwrap() = true;
+        cv.notify_all();
+    }
+}
+
+impl lumen_catalog::VolumeSource for TorVolumes {
+    fn scan(&mut self) -> Vec<VolumeInfo> {
+        let (m, cv) = &*self.tor;
+        let offen = m.lock().unwrap();
+        drop(cv.wait_while(offen, |o| !*o).unwrap());
+        self.fake.scan()
+    }
+
+    fn wait_change(&mut self, timeout: Duration) -> bool {
+        self.fake.wait_change(timeout)
+    }
+}
+
+/// Wartet auf `Opened`.
+fn warte_opened(cat: &Catalog, rest: &mut Vec<CatalogEvent>) {
+    warte(cat, rest, |e| match e {
+        CatalogEvent::Opened(_) => Some(()),
+        CatalogEvent::OpenFailed(err) => panic!("OpenFailed: {err:?}"),
+        _ => None,
+    });
+}
+
+#[test]
+fn reconcile_vor_erstem_volume_stand_kein_neuversuch() {
+    let t = TempDir::new("sc-vor-stand");
+    let root = t.0.join("usb").join("fotos");
+    let foto = root.join("a.jpg");
+    datei(&foto, &jpeg());
+    let u = usb(&t);
+    let feste = volume("uuid:test:/", &t.0, VolumeKind::Fixed);
+    let (cat, fake, mut rest) = katalog(&t, vec![u.clone()]);
+    import(&cat, &mut rest, &root);
+    let id = id_von(&t.paths(), "a.jpg");
+    fake.set(vec![feste.clone()]);
+    warte(&cat, &mut rest, |e| match e {
+        CatalogEvent::Volumes(v) if v.iter().any(|s| !s.online) => Some(()),
+        _ => None,
+    });
+    cat.upsert_edit(id, &stand(0.45), jetzt_ms(), 1);
+    cat.__writer_barrier();
+    assert_eq!(pending_zahl(&t.paths()), 1);
+    cat.shutdown();
+
+    // Neu oeffnen: USB-Platte weiter abgezogen, Volume-Stand kommt erst spaeter.
+    let tor = TorVolumes::new(lumen_catalog::volumes::FakeVolumes::new(vec![feste]));
+    let cat = Catalog::new_with_volumes(t.paths(), still(), Box::new(tor.clone()));
+    let mut rest = Vec::new();
+    warte_opened(&cat, &mut rest);
+    cat.reconcile(ReconcileReason::Start);
+    cat.reconcile(ReconcileReason::Focus);
+    cat.reconcile(ReconcileReason::VolumeOnline(lumen_catalog::VolumeId(
+        wert(
+            &t.paths(),
+            "SELECT id FROM volumes WHERE identity = 'uuid:usb:/'",
+        ),
+    )));
+    cat.__writer_barrier();
+    assert!(
+        !rest.iter().any(|e| matches!(e, CatalogEvent::Volumes(_))),
+        "Voraussetzung: noch kein Volume-Stand"
+    );
+    assert_eq!(
+        pending_ereignisse_in(&cat, &mut rest, Duration::from_millis(200)),
+        0,
+        "ohne Volume-Stand gilt nichts als eingehaengt"
+    );
+    tor.oeffne_tor();
+    warte(&cat, &mut rest, |e| match e {
+        CatalogEvent::Volumes(_) => Some(()),
+        _ => None,
+    });
+    cat.reconcile(ReconcileReason::Focus);
+    cat.__writer_barrier();
+    assert_eq!(
+        pending_ereignisse_in(&cat, &mut rest, Duration::from_millis(200)),
+        0,
+        "USB offline: Eintrag bleibt liegen"
+    );
+    assert_eq!(pending_zahl(&t.paths()), 1);
+    ohne_fehler(&rest);
+    cat.shutdown();
+}
+
+#[test]
+fn reconcile_start_doppelt_nicht_den_automatischen_neuversuch() {
+    let t = TempDir::new("sc-start-einmal");
+    let root = t.0.join("fotos");
+    let foto = root.join("a.jpg");
+    datei(&foto, &jpeg());
+    let (cat, _fake, mut rest) = katalog(&t, Vec::new());
+    import(&cat, &mut rest, &root);
+    let id = id_von(&t.paths(), "a.jpg");
+    cat.upsert_edit(id, &stand(0.55), jetzt_ms(), 1);
+    cat.sidecar_failed(id);
+    cat.__writer_barrier();
+    cat.shutdown();
+
+    let (cat, _fake, mut rest) = katalog(&t, Vec::new());
+    // Die App meldet Start direkt nach `Opened`/erstem Stand: der Katalog hat
+    // den Start-Neuversuch schon selbst gemacht.
+    cat.reconcile(ReconcileReason::Start);
+    cat.__writer_barrier();
+    assert_eq!(
+        pending_ereignisse_in(&cat, &mut rest, Duration::from_millis(300)),
+        1,
+        "genau ein Start-Neuversuch"
+    );
+    ohne_fehler(&rest);
+    cat.shutdown();
+}

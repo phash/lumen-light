@@ -610,8 +610,12 @@ impl Writer {
                 }
             }
             CatalogCmd::Reconcile(reason) => {
+                // Start-Neuversuch gehoert dem Katalog selbst (erste
+                // Volume-Meldung nach dem Oeffnen, `apply_volumes`): `Start`
+                // von der App waere doppelt und tut nichts.
                 let scope = match reason {
-                    ReconcileReason::Start | ReconcileReason::Focus => Some(Scope::All),
+                    ReconcileReason::Start => None,
+                    ReconcileReason::Focus => Some(Scope::All),
                     ReconcileReason::VolumeOnline(v) => Some(Scope::Volumes(vec![v])),
                     ReconcileReason::Rescan(folder) => self
                         .conn
@@ -1075,13 +1079,15 @@ impl Writer {
     }
 
     /// Neuversuch der `pending_writes` im Bereich → `PendingWrites` (nur
-    /// wenn es etwas zu schreiben gibt).
+    /// wenn es etwas zu schreiben gibt). Ohne Volume-Stand (vor der ersten
+    /// Meldung nach dem Oeffnen) gilt nichts als eingehaengt: kein
+    /// Neuversuch, die erste Meldung holt ihn fuer alle eingehaengten nach.
     fn retry_pending(&self, scope: &Scope) {
-        let online: Option<HashSet<VolumeId>> = self
-            .status
-            .as_ref()
-            .map(|st| st.iter().filter(|s| s.online).map(|s| s.id).collect());
-        let is_online = move |v: VolumeId| online.as_ref().is_none_or(|o| o.contains(&v));
+        let Some(status) = &self.status else {
+            return;
+        };
+        let online: HashSet<VolumeId> = status.iter().filter(|s| s.online).map(|s| s.id).collect();
+        let is_online = move |v: VolumeId| online.contains(&v);
         // Wie `apply_volumes` nicht ueber `write`: verbraucht keinen
         // Testfehler, nie bei Beschaedigung.
         let Some(conn) = &self.conn else {

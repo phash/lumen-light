@@ -28,8 +28,10 @@ use crate::query::ordner_pfad;
 /// Task 18 ergaenzt Auflisten und Diff.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReconcileReason {
-    /// Nach dem Oeffnen (der Katalog macht das selbst nach der ersten
-    /// Volume-Meldung).
+    /// Nach dem Oeffnen. Der Katalog macht den Neuversuch selbst nach der
+    /// ersten Volume-Meldung; `reconcile(Start)` der App tut daher nichts
+    /// (kein doppeltes `PendingWrites`). Vor der ersten Volume-Meldung
+    /// beantwortet der Katalog keinen Abgleich (nichts gilt als eingehaengt).
     Start,
     /// Fenster bekommt den Fokus.
     Focus,
