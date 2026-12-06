@@ -5,7 +5,7 @@ mod common;
 
 use common::{TempDir, bilder, direkt, oeffnen, stand, warte};
 use lumen_catalog::edit_hash::edit_hash;
-use lumen_catalog::events::CatalogEvent;
+use lumen_catalog::events::{CatalogEvent, StoredSidecar};
 use lumen_catalog::{Catalog, ImageId};
 use lumen_core::edit_state::ImageEditState;
 use sha2::{Digest, Sha256};
@@ -35,7 +35,22 @@ fn geladen(
             id,
             state,
             revision,
+            ..
         } if *r == req => Some((*id, state.as_deref().cloned(), *revision)),
+        _ => None,
+    })
+}
+
+/// Gemerkte Begleitdatei-Signatur aus `Edit`.
+fn geladen_signatur(
+    cat: &Catalog,
+    rest: &mut Vec<CatalogEvent>,
+    req: u64,
+) -> Option<StoredSidecar> {
+    warte(cat, rest, |e| match e {
+        CatalogEvent::Edit {
+            req: r, sidecar, ..
+        } if *r == req => Some(sidecar.clone()),
         _ => None,
     })
 }
@@ -165,5 +180,43 @@ fn bearbeitung_laden() {
     cat.load_edit(ids[0], 3);
     let (id, state, rev) = geladen(&cat, &mut ev, 3);
     assert_eq!((id, state, rev), (ids[0], Some(s), 1));
+    cat.shutdown();
+}
+
+/// Review Task 16: `Edit` traegt die gemerkte Signatur der Begleitdatei
+/// (`edits.sidecar_*`), damit der Editor beim Oeffnen Fremdaenderungen
+/// erkennt (Spec „Oeffnen im Editor … mit obiger Signaturpruefung“).
+#[test]
+fn bearbeitung_laden_mit_signatur() {
+    let t = TempDir::new("laden-sig");
+    let paths = t.paths();
+    let cat = oeffnen(&paths);
+    let mut ev = Vec::new();
+    let conn = direkt(&paths);
+    let ids = bilder(&conn, 1);
+    cat.upsert_edit(ids[0], &stand(0.4), 5, 1);
+    cat.load_edit(ids[0], 2);
+    assert_eq!(
+        geladen_signatur(&cat, &mut ev, 2),
+        None,
+        "noch nie geschrieben"
+    );
+    let mtime = std::time::UNIX_EPOCH + std::time::Duration::from_nanos(1_500_000_123);
+    let sig = lumen_sidecar::DiskState {
+        len: 42,
+        mtime: Some(mtime),
+        sha256: [7; 32],
+    };
+    cat.sidecar_written(ids[0], sig, "2026-12-06T10:00:00.000Z".to_owned());
+    cat.load_edit(ids[0], 3);
+    assert_eq!(
+        geladen_signatur(&cat, &mut ev, 3),
+        Some(StoredSidecar {
+            saved_at: Some("2026-12-06T10:00:00.000Z".to_owned()),
+            len: 42,
+            mtime_ns: Some(1_500_000_123),
+            sha256: [7; 32],
+        })
+    );
     cat.shutdown();
 }

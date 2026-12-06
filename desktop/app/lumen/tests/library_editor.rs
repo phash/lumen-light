@@ -20,6 +20,7 @@ use lumen::session::{BannerKind, Stage};
 use lumen::strings;
 use lumen::ui::ids;
 use lumen::view::View as MainView;
+use lumen_catalog::events::StoredSidecar;
 use lumen_catalog::schema::ImageRow;
 use lumen_catalog::{CatalogEvent, ImageId, ThumbKind, VolumeId, VolumeKind, VolumeStatus};
 use lumen_core::adjustments::AdjustmentKey;
@@ -127,6 +128,17 @@ fn lade_aufrufe(l: &L, id: i64) -> usize {
 
 /// Letztes `load_edit(id)` beantworten.
 fn antworte_edit(l: &mut L, id: i64, state: Option<ImageEditState>, revision: i64) {
+    antworte_edit_sig(l, id, state, revision, None);
+}
+
+/// Wie `antworte_edit`, mit gemerkter Begleitdatei-Signatur.
+fn antworte_edit_sig(
+    l: &mut L,
+    id: i64,
+    state: Option<ImageEditState>,
+    revision: i64,
+    sidecar: Option<StoredSidecar>,
+) {
     let req = l
         .fake
         .calls()
@@ -142,8 +154,20 @@ fn antworte_edit(l: &mut L, id: i64, state: Option<ImageEditState>, revision: i6
         id: ImageId(id),
         state: state.map(Box::new),
         revision,
+        sidecar,
     });
     l.laufen(1);
+}
+
+/// Signatur der Datei `p`, wie der Katalog sie nach dem Schreiben merkt.
+fn signatur_von(p: &Path) -> StoredSidecar {
+    let b = std::fs::read(p).unwrap();
+    StoredSidecar {
+        saved_at: Some("2026-11-30T10:00:00.000Z".into()),
+        len: b.len() as u64,
+        mtime_ns: None,
+        sha256: Sha256::digest(&b).into(),
+    }
 }
 
 /// Bild `id` offen und bearbeitbar.
@@ -275,8 +299,11 @@ fn startzustand_aus_katalog() {
             ..Aufbau::default()
         },
     );
-    // Zeile im Katalog: ihr Stand, auch gegen eine passende Begleitdatei.
+    // Zeile im Katalog: ihr Stand, auch gegen eine passende Begleitdatei,
+    // deren Signatur der Katalog gemerkt hat (keine Fremdaenderung, kein
+    // Banner).
     passende_begleitdatei(&p1, 0.3);
+    let sig1 = signatur_von(&beside_path(&p1));
     l.app().open_catalog_image(ImageId(1));
     l.laufen(1);
     l.warte("Proxy und Begleitdatei", |l| {
@@ -290,9 +317,10 @@ fn startzustand_aus_katalog() {
         Stage::Editable,
         "ohne Antwort auf load_edit nicht bearbeitbar"
     );
-    antworte_edit(&mut l, 1, Some(stand(0.8)), 3);
+    antworte_edit_sig(&mut l, 1, Some(stand(0.8)), 3, Some(sig1));
     warte_offen(&mut l, 1);
     assert_eq!(belichtung(&l), 0.8);
+    assert!(l.a().banner(BannerKind::Sidecar).is_none());
     // Ohne Zeile: Begleitdatei wie in N3.
     passende_begleitdatei(&p2, 0.3);
     oeffnen_und_bearbeitbar(&mut l, 2, None);
@@ -300,6 +328,66 @@ fn startzustand_aus_katalog() {
     // Ohne Zeile und ohne Begleitdatei: Standard.
     oeffnen_und_bearbeitbar(&mut l, 3, None);
     assert_eq!(belichtung(&l), 0.0);
+}
+
+/// Review Task 16 (Spec „Externe Aenderung … Oeffnen im Editor“): die
+/// Begleitdatei hat eine andere Signatur als die gemerkte → N3-Konflikt:
+/// die Sitzung (Katalog-Stand) gewinnt, Banner mit „Fremde Version
+/// übernehmen“, das den Stand der Datei anwendet.
+#[test]
+fn startzustand_katalog_fremde_begleitdatei_konflikt() {
+    let d = TempDir::new("t16-fremd");
+    let z = echte_zeilen(d.path(), &[1, 2]);
+    let (p1, p2) = (z[&1].path.clone(), z[&2].path.clone());
+    let mut l = bibliothek_ids(
+        vec![ImageId(1), ImageId(2)],
+        Aufbau {
+            zeilen: z,
+            ..Aufbau::default()
+        },
+    );
+    // Katalog merkte die Signatur eines frueheren Stands (0.5); die Datei
+    // wurde seitdem fremd auf 0.3 geaendert.
+    passende_begleitdatei(&p1, 0.5);
+    let alt = signatur_von(&beside_path(&p1));
+    passende_begleitdatei(&p1, 0.3);
+    l.app().open_catalog_image(ImageId(1));
+    l.laufen(1);
+    l.warte("Begleitdatei gelesen", |l| {
+        l.a().session().is_some_and(|s| s.sidecar.is_some())
+    });
+    antworte_edit_sig(&mut l, 1, Some(stand(0.8)), 3, Some(alt));
+    warte_offen(&mut l, 1);
+    l.laufen(2);
+    assert_eq!(belichtung(&l), 0.8, "Sitzung (Katalog) gewinnt");
+    let b = l.a().banner(BannerKind::Sidecar).expect("Konflikt-Banner");
+    assert_eq!(b.text, strings::SIDECAR_CHANGED_KEPT);
+    assert!(
+        b.actions
+            .iter()
+            .any(|a| a.test_id == ids::SIDECAR_TAKE_FOREIGN),
+        "„Fremde Version übernehmen“ fehlt"
+    );
+    l.klick_id(ids::SIDECAR_TAKE_FOREIGN);
+    l.laufen(2);
+    assert_eq!(belichtung(&l), 0.3, "fremde Version uebernommen");
+    assert!(l.a().banner(BannerKind::Sidecar).is_none());
+
+    // Zeile ohne gemerkte Signatur (nie geschrieben) gegen eine Datei mit
+    // anderem Stand: ebenfalls Konflikt.
+    passende_begleitdatei(&p2, 0.2);
+    l.app().open_catalog_image(ImageId(2));
+    l.laufen(1);
+    l.warte("Begleitdatei 2 gelesen", |l| {
+        l.a()
+            .session()
+            .is_some_and(|s| s.image_id == Some(ImageId(2)) && s.sidecar.is_some())
+    });
+    antworte_edit_sig(&mut l, 2, Some(stand(0.9)), 1, None);
+    warte_offen(&mut l, 2);
+    l.laufen(2);
+    assert_eq!(belichtung(&l), 0.9);
+    assert!(l.a().banner(BannerKind::Sidecar).is_some());
 }
 
 // ----- Blaettern -----
@@ -811,4 +899,44 @@ fn pending_writes_schreibt_ueber_io() {
             .is_own(&neben, b.len() as u64, sha, unix_ms())
     );
     assert_eq!(l.fake.count(|c| matches!(c, Call::SidecarFailed(_))), 0);
+}
+
+/// Review Task 16: `PendingWrites` ueber einer inzwischen defekten `.lumen`
+/// schreibt nicht (Spec: nur „lesbar und Version 1“ wird neu geschrieben);
+/// der Inhalt bleibt, kein `sidecar_written`/`sidecar_failed`.
+#[test]
+fn pending_writes_defekte_datei_unberuehrt() {
+    let d = TempDir::new("t16-pending-defekt");
+    let (kaputt, gut) = (d.join("k.jpg"), d.join("g.jpg"));
+    jpeg(&kaputt);
+    jpeg(&gut);
+    let neben = beside_path(&kaputt);
+    let inhalt = b"{\"lumenSidecar\": 1, kaputt".to_vec();
+    std::fs::write(&neben, &inhalt).unwrap();
+    let mut l = bibliothek(2);
+    // `lumen-io` arbeitet der Reihe nach: ist `gut` geschrieben, ist `kaputt`
+    // entschieden.
+    l.fake.push(CatalogEvent::PendingWrites {
+        sidecar: vec![
+            (ImageId(7), kaputt.clone(), stand(0.6)),
+            (ImageId(8), gut.clone(), stand(0.4)),
+        ],
+    });
+    l.laufen(1);
+    l.warte("sidecar_written 8", |l| {
+        l.fake.count(|c| *c == Call::SidecarWritten(ImageId(8))) == 1
+    });
+    l.laufen(2);
+    assert_eq!(
+        std::fs::read(&neben).unwrap(),
+        inhalt,
+        "defekte Datei ueberschrieben"
+    );
+    assert_eq!(
+        l.fake.count(|c| matches!(
+            c,
+            Call::SidecarWritten(ImageId(7)) | Call::SidecarFailed(ImageId(7))
+        )),
+        0
+    );
 }

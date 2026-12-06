@@ -5,6 +5,7 @@
 use std::path::PathBuf;
 
 use lumen_catalog::ImageId;
+use lumen_catalog::events::StoredSidecar;
 use lumen_core::edit_state::ImageEditState;
 use lumen_raw::{RawError, RawMeta, SourceFormat, proxy_long_edge};
 use lumen_sidecar::{Fingerprint, Loaded};
@@ -52,9 +53,11 @@ pub enum CatalogEdit {
     Waiting(u64),
     /// Antwort da; `state` `None` = keine Zeile (Standard). `revision` 0 =
     /// keine Zeile (A71).
+    /// `sidecar` = gemerkte Begleitdatei-Signatur (Review Task 16).
     Loaded {
         state: Option<Box<ImageEditState>>,
         revision: i64,
+        sidecar: Option<StoredSidecar>,
     },
 }
 

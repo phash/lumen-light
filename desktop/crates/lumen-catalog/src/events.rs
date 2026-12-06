@@ -21,6 +21,18 @@ use crate::volumes::VolumeStatus;
 /// Spaetere Tasks ergaenzen Varianten (Jobs, Volumes, Karten, Vorschaubilder,
 /// Watcher). `generation` = Generation der Abfrage (Plan: `gen`, in Edition
 /// 2024 reserviert, Ruling Task 3).
+/// Gemerkte Signatur der Begleitdatei eines Bildes (`edits.sidecar_saved_at`,
+/// `sidecar_len`, `sidecar_mtime_ns`, `sidecar_sha256`). Verglichen wird
+/// Laenge + SHA-256 des Inhalts (wie `OwnWrites`); `mtime_ns` nur zur
+/// Auskunft.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredSidecar {
+    pub saved_at: Option<String>,
+    pub len: u64,
+    pub mtime_ns: Option<i64>,
+    pub sha256: [u8; 32],
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum CatalogEvent {
     /// Katalog offen (auch nach `restore_backup`/`recreate`).
@@ -53,11 +65,16 @@ pub enum CatalogEvent {
     },
     /// Antwort auf `load_edit`; `revision` 0 = keine Zeile. Stand als `Box`
     /// (sonst waere jedes Ereignis > 500 Byte, clippy `large_enum_variant`).
+    /// `sidecar` = gemerkte Signatur der zuletzt geschriebenen bzw.
+    /// uebernommenen Begleitdatei (`edits.sidecar_*`), `None` ohne Zeile oder
+    /// solange keine geschrieben wurde; der Editor vergleicht sie beim
+    /// Oeffnen mit der Datei (Spec „Oeffnen im Editor … Signaturpruefung“).
     Edit {
         req: u64,
         id: ImageId,
         state: Option<Box<ImageEditState>>,
         revision: i64,
+        sidecar: Option<StoredSidecar>,
     },
     /// Neue Bilder im Katalog (Import: je geschriebenem Buendel mit neuen
     /// Zeilen).

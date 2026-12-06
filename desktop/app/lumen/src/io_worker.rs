@@ -118,7 +118,7 @@ pub enum PendingOutcome {
     /// E/A-Fehler (bleibt in `pending_writes`).
     Failed,
     /// Nicht geschrieben und kein Fehler (neuere Version, nicht lesbar,
-    /// Konflikt).
+    /// defekt, Konflikt).
     Skipped,
 }
 
@@ -241,9 +241,15 @@ fn schreibe_liegengebliebene(
     own: Option<&OwnWrites>,
     store: &mut SidecarStore,
 ) -> PendingOutcome {
+    // Spec „Externe Aenderung“: neu geschrieben wird nur eine lesbare Datei
+    // der Version 1 (oder keine). Defekt bleibt unberuehrt (kein Schreiben
+    // ohne `.bak`, Review Task 16); die N3-Regel „defekt -> vorher .bak“
+    // greift beim naechsten Speichern im Editor.
     let expected = match lumen_sidecar::load(photo, store.data_dir()) {
-        Loaded::Newer { .. } | Loaded::Unreadable { .. } => return PendingOutcome::Skipped,
-        Loaded::Ok { disk, .. } | Loaded::Corrupt { disk, .. } => Some(disk),
+        Loaded::Newer { .. } | Loaded::Unreadable { .. } | Loaded::Corrupt { .. } => {
+            return PendingOutcome::Skipped;
+        }
+        Loaded::Ok { disk, .. } => Some(disk),
         Loaded::Missing => None,
     };
     let (size, fp) = match known {

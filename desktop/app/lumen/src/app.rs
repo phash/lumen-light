@@ -48,6 +48,7 @@ use lumen_gpu::{DevelopParams, Geometry, NoiseModel, ReadbackData};
 use lumen_raw::{DecoderRegistry, OpenOptions, RawError, SourceFormat, proxy_long_edge};
 use lumen_sidecar::{Fingerprint, Loaded, SidecarStore};
 
+use lumen_catalog::events::StoredSidecar;
 use lumen_catalog::{CatalogEvent, ImageId, VolumeKind};
 use lumen_core::sched::CpuBudget;
 
@@ -514,6 +515,32 @@ fn other_image_banner() -> Banner {
         test_id: ids::SIDECAR_APPLY_ANYWAY,
     });
     b
+}
+
+/// N3-Konflikt „Datei aendert sich auf der Platte“: eigener Stand bleibt,
+/// der fremde ist bis zum Bildwechsel uebernehmbar.
+fn foreign_banner() -> Banner {
+    let mut b = Banner::new(BannerKind::Sidecar, strings::SIDECAR_CHANGED_KEPT, true);
+    b.actions.push(BannerAction {
+        label: strings::SIDECAR_TAKE_FOREIGN,
+        command: banner_cmd::SIDECAR_TAKE_FOREIGN,
+        test_id: ids::SIDECAR_TAKE_FOREIGN,
+    });
+    b
+}
+
+/// Begleitdatei fremd geaendert gegenueber der im Katalog gemerkten
+/// Signatur (Spec „Externe Aenderung … Oeffnen im Editor“): Laenge +
+/// SHA-256 wie `OwnWrites`; keine gemerkte Signatur zaehlt als fremd. Ein
+/// Stand gleich dem des Katalogs ist kein Konflikt (nichts zu uebernehmen).
+fn sidecar_foreign_to_catalog(
+    disk: &lumen_sidecar::DiskState,
+    file_state: &ImageEditState,
+    catalog_state: &ImageEditState,
+    stored: Option<&StoredSidecar>,
+) -> bool {
+    let gleich = stored.is_some_and(|g| g.len == disk.len && g.sha256 == disk.sha256);
+    !gleich && file_state != catalog_state
 }
 
 /// Meta-Aenderung eines Bibliotheks-Befehls (Taste 0–5, 6–9, P/X/U).
@@ -1319,8 +1346,9 @@ impl<R: Renderer> LumenApp<R> {
                     id,
                     state,
                     revision,
+                    sidecar,
                 } => {
-                    self.on_catalog_edit(req, id, state, revision);
+                    self.on_catalog_edit(req, id, state, revision, sidecar);
                     continue;
                 }
                 CatalogEvent::PendingWrites { sidecar } => {
@@ -1424,12 +1452,17 @@ impl<R: Renderer> LumenApp<R> {
         id: ImageId,
         state: Option<Box<ImageEditState>>,
         revision: i64,
+        sidecar: Option<StoredSidecar>,
     ) {
         if let Some(s) = self.session.as_mut()
             && s.image_id == Some(id)
             && matches!(s.catalog_edit, CatalogEdit::Waiting(r) if r == req)
         {
-            s.catalog_edit = CatalogEdit::Loaded { state, revision };
+            s.catalog_edit = CatalogEdit::Loaded {
+                state,
+                revision,
+                sidecar,
+            };
         }
     }
 
@@ -3359,6 +3392,7 @@ impl<R: Renderer> LumenApp<R> {
             s.catalog_edit = CatalogEdit::Loaded {
                 state: None,
                 revision: 0,
+                sidecar: None,
             };
         }
         if !s.ready_for_editing() {
@@ -3393,17 +3427,29 @@ impl<R: Renderer> LumenApp<R> {
         // Katalog-Bild mit Bearbeitungszeile: deren Stand ist der Start (der
         // Katalog ist zur Laufzeit die Quelle, Spec „Begleitdatei und
         // Katalog“); die Begleitdatei laeuft danach wie in N3 (Banner,
-        // Konflikt, Fingerabdruck), ihr Stand gilt nur ohne Zeile.
-        let katalog_stand = match &s.catalog_edit {
+        // Konflikt, Fingerabdruck) mit Signaturpruefung gegen die gemerkte
+        // Signatur, ihr Stand gilt nur ohne Zeile.
+        let (katalog_stand, katalog_sig) = match &s.catalog_edit {
             CatalogEdit::Loaded {
-                state: Some(st), ..
-            } => Some((**st).clone()),
-            _ => None,
+                state: Some(st),
+                sidecar,
+                ..
+            } => (Some((**st).clone()), sidecar.clone()),
+            _ => (None, None),
         };
         match &s.sidecar {
-            Some(Loaded::Ok { file, .. }) if Some(file.image.size) == file_size => {
+            Some(Loaded::Ok { file, disk, .. }) if Some(file.image.size) == file_size => {
                 // Passende Datei: ihr Stand, ohne Automatik.
                 start = Some(file.edit_state.clone());
+                // Katalog-Zeile und Datei mit anderer Signatur als der
+                // gemerkten: N3-Konflikt, die Sitzung (Katalog-Stand)
+                // gewinnt, die Datei bleibt uebernehmbar (Review Task 16).
+                if let Some(k) = &katalog_stand
+                    && sidecar_foreign_to_catalog(disk, &file.edit_state, k, katalog_sig.as_ref())
+                {
+                    self.foreign = Some(file.edit_state.clone());
+                    banner = Some(foreign_banner());
+                }
             }
             Some(Loaded::Ok { file, .. }) => {
                 self.sidecar_offer = Some(file.edit_state.clone());
@@ -3719,13 +3765,7 @@ impl<R: Renderer> LumenApp<R> {
                 // Spec „Konflikt“: eigener Stand wird geschrieben, der fremde
                 // bleibt bis zum Bildwechsel uebernehmbar.
                 self.foreign = Some(f);
-                let mut b = Banner::new(BannerKind::Sidecar, strings::SIDECAR_CHANGED_KEPT, true);
-                b.actions.push(BannerAction {
-                    label: strings::SIDECAR_TAKE_FOREIGN,
-                    command: banner_cmd::SIDECAR_TAKE_FOREIGN,
-                    test_id: ids::SIDECAR_TAKE_FOREIGN,
-                });
-                self.set_banner(b);
+                self.set_banner(foreign_banner());
             }
             WriteOutcome::Conflict { foreign: None } => {}
             WriteOutcome::Blocked(b) => self.blocked_banner(b),

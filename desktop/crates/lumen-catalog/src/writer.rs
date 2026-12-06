@@ -59,7 +59,7 @@ use rusqlite::{Connection, ErrorCode, OptionalExtension, params, params_from_ite
 
 use crate::db::{self, CatalogLock, CatalogPaths};
 use crate::edit_hash::edit_hash;
-use crate::events::{CatalogEvent, Sink};
+use crate::events::{CatalogEvent, Sink, StoredSidecar};
 use crate::hash_job::{self, HashItem, HashOutcome};
 use crate::ids::{FolderId, ImageId, ImportId, JobId, VolumeId};
 use crate::import::{self, BeginError, ImportStart, MetaOutcome, NewRow, RowsOut};
@@ -814,11 +814,11 @@ impl Writer {
                 Err(WriteError::Sqlite(e)) => Err(self.sqlite_text(&e)),
             },
         };
-        let (state, revision) = match result {
+        let (state, revision, sidecar) = match result {
             Ok(v) => v,
             Err(msg) => {
                 self.sink.send(CatalogEvent::Error(msg));
-                (None, 0)
+                (None, 0, None)
             }
         };
         self.sink.send(CatalogEvent::Edit {
@@ -826,6 +826,7 @@ impl Writer {
             id,
             state,
             revision,
+            sidecar,
         });
     }
 
@@ -1773,21 +1774,56 @@ fn upsert_edit(
 }
 
 /// Stand und Revision; keine Zeile → `(None, 0)`.
-fn read_edit(
-    conn: &Connection,
-    id: ImageId,
-) -> Result<(Option<Box<ImageEditState>>, i64), WriteError> {
-    let row: Option<(String, i64)> = conn
-        .prepare_cached("SELECT state_json, revision FROM edits WHERE image_id = ?1")?
-        .query_row([id.0], |r| Ok((r.get(0)?, r.get(1)?)))
+fn read_edit(conn: &Connection, id: ImageId) -> Result<LoadedEdit, WriteError> {
+    type Row = (
+        String,
+        i64,
+        Option<String>,
+        Option<i64>,
+        Option<i64>,
+        Option<Vec<u8>>,
+    );
+    let row: Option<Row> = conn
+        .prepare_cached(
+            "SELECT state_json, revision, sidecar_saved_at, sidecar_len, sidecar_mtime_ns,
+               sidecar_sha256 FROM edits WHERE image_id = ?1",
+        )?
+        .query_row([id.0], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })
         .optional()?;
-    match row {
-        None => Ok((None, 0)),
-        Some((json, revision)) => serde_json::from_str(&json)
-            .map(|s| (Some(Box::new(s)), revision))
-            .map_err(|e| WriteError::Text(format!("Bearbeitung im Katalog nicht lesbar: {e}"))),
-    }
+    let Some((json, revision, saved_at, len, mtime_ns, sha)) = row else {
+        return Ok((None, 0, None));
+    };
+    let state: ImageEditState = serde_json::from_str(&json)
+        .map_err(|e| WriteError::Text(format!("Bearbeitung im Katalog nicht lesbar: {e}")))?;
+    // Signatur nur vollstaendig (Laenge + 32-Byte-Hash), sonst keine.
+    let sidecar = match (len.and_then(|l| u64::try_from(l).ok()), sha) {
+        (Some(len), Some(sha)) => {
+            <[u8; 32]>::try_from(sha.as_slice())
+                .ok()
+                .map(|sha256| StoredSidecar {
+                    saved_at,
+                    len,
+                    mtime_ns,
+                    sha256,
+                })
+        }
+        _ => None,
+    };
+    Ok((Some(Box::new(state)), revision, sidecar))
 }
+
+/// Antwort von `read_edit`: Stand, Revision (0 = keine Zeile), gemerkte
+/// Begleitdatei-Signatur.
+type LoadedEdit = (Option<Box<ImageEditState>>, i64, Option<StoredSidecar>);
 
 /// Entfernt nur aus dem Katalog (O2 = a); liefert die IDs, die es gab.
 fn remove_images(
