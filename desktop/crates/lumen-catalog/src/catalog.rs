@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use lumen_core::edit_state::ImageEditState;
 use lumen_core::library::meta::ImageMetaPatch;
 use lumen_core::sched::CpuBudget;
+use lumen_sidecar::DiskState;
 use rusqlite::ErrorCode;
 
 use crate::Notify;
@@ -22,8 +23,11 @@ use crate::hooks::HookRegistry;
 use crate::ids::{FolderId, ImageId, JobId};
 use crate::import::Target;
 use crate::jobs::{JobKind, Jobs};
+use crate::own_writes::OwnWrites;
+use crate::pending::ReconcileReason;
 use crate::query::LibraryQuery;
 use crate::reader::{Reader, ReaderCmd};
+use crate::sidecar_sync::SidecarTask;
 use crate::volumes::{SystemVolumes, VolCmd, VolumeSource, VolumeWatch};
 use crate::writer::{CatalogCmd, Writer};
 
@@ -35,8 +39,10 @@ pub struct Catalog {
     threads: Vec<JoinHandle<()>>,
     /// `lumen-volumes` getrennt: beim Beenden nur begrenzt warten.
     volumes: Option<JoinHandle<()>>,
-    /// Job-System (Pool, Import-Steuer-Threads, Hash-Job).
+    /// Job-System (Pool, Import-Steuer-Threads, Hash-Job, `lumen-sidecar`).
     jobs: Arc<Jobs>,
+    /// Angemeldete eigene Schreibvorgaenge (A61), geteilt mit der App.
+    own: Arc<OwnWrites>,
 }
 
 /// So lange wartet das Beenden hoechstens auf `lumen-volumes`. Eine
@@ -77,7 +83,14 @@ impl Catalog {
         let mut threads = Vec::with_capacity(2);
 
         let hooks = Arc::new(HookRegistry::default());
-        let jobs = Arc::new(Jobs::new(cmd.clone(), sink.clone(), hooks));
+        let own = Arc::new(OwnWrites::new());
+        let jobs = Arc::new(Jobs::new(
+            cmd.clone(),
+            sink.clone(),
+            hooks,
+            paths.data_dir.clone(),
+            Arc::clone(&own),
+        ));
 
         let reader = Reader::new(sink.clone(), Arc::clone(&corrupt));
         match std::thread::Builder::new()
@@ -129,6 +142,7 @@ impl Catalog {
             threads,
             volumes,
             jobs,
+            own,
         }
     }
 
@@ -237,6 +251,50 @@ impl Catalog {
             mtime_ns,
             sha,
         });
+    }
+
+    /// Angemeldete eigene Schreibvorgaenge: die App meldet dort jede
+    /// `.lumen` an, bevor `lumen-io` sie schreibt (Pfad, Laenge, SHA-256 des
+    /// Inhalts, A61); ein Abgleich, der genau diese Datei findet, aendert
+    /// nichts.
+    pub fn own_writes(&self) -> Arc<OwnWrites> {
+        Arc::clone(&self.own)
+    }
+
+    /// Abgleich ausloesen. Task 9: Neuversuch der `pending_writes` im
+    /// Bereich (Start/Fokus: alle eingehaengten Volumes, `VolumeOnline`: das
+    /// Volume, `Rescan`: Teilbaum des Ordners) → `PendingWrites`, wenn es
+    /// etwas zu schreiben gibt. Start und Volume-online macht der Katalog
+    /// auch selbst.
+    pub fn reconcile(&self, reason: ReconcileReason) {
+        self.send(CatalogCmd::Reconcile(reason));
+    }
+
+    /// Die App hat die Begleitdatei geschrieben (`lumen-io`): Signatur und
+    /// `savedAt` merken, Neuversuch erledigt.
+    pub fn sidecar_written(&self, id: ImageId, sig: DiskState, saved_at: String) {
+        self.send(CatalogCmd::SidecarWritten { id, sig, saved_at });
+    }
+
+    /// Die App konnte die Begleitdatei nicht schreiben (ausser „neuere
+    /// Version“/„nicht lesbar“, die nie schreiben): Eintrag in
+    /// `pending_writes` (nie auf Karten-Volumes, A47).
+    pub fn sidecar_failed(&self, id: ImageId) {
+        self.send(CatalogCmd::SidecarFailed(id));
+    }
+
+    /// Testhaken (Watcher/Fokus-Abgleich ab Task 18): Begleitdateien dieser
+    /// Bilder gegen den Katalog abgleichen (externe Aenderung). Kehrt
+    /// zurueck, wenn der Writer das Ergebnis geschrieben hat.
+    #[doc(hidden)]
+    pub fn __check_sidecars(&self, ids: Vec<ImageId>) {
+        let (done, wait) = sync_channel(1);
+        self.jobs.sidecar(SidecarTask::Check {
+            ids,
+            done: Some(done),
+        });
+        let _ = wait.recv();
+        self.__writer_barrier();
     }
 
     /// Alle angefallenen Ereignisse (nur aus `logic()`).

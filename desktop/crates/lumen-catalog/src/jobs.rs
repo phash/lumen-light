@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -23,6 +23,8 @@ use crate::events::{CatalogEvent, Sink};
 use crate::hooks::HookRegistry;
 use crate::ids::{ImageId, ImportId, JobId, VolumeId};
 use crate::import::{self, MetaOutcome, Phase2Ctx, Target};
+use crate::own_writes::OwnWrites;
+use crate::sidecar_sync::SidecarTask;
 use crate::volumes::VolumeKind;
 use crate::writer::CatalogCmd;
 
@@ -179,10 +181,25 @@ pub(crate) struct Jobs {
     hold2: AtomicBool,
     order: Mutex<Vec<ImageId>>,
     on_hash: Mutex<Option<HashHook>>,
+    /// Datenordner (Ausweichordner der Begleitdateien).
+    pub(crate) data_dir: PathBuf,
+    /// Angemeldete eigene Schreibvorgaenge (A61).
+    pub(crate) own: Arc<OwnWrites>,
+    /// Waisen ohne passenden Hash: Fingerabdruck → `.lumen` (nur fuer diese
+    /// Sitzung; der naechste Import/Abgleich findet sie wieder).
+    orphans: Mutex<HashMap<[u8; 32], PathBuf>>,
+    /// Auftraege an `lumen-sidecar`.
+    sidecar_tx: Mutex<Option<Sender<SidecarTask>>>,
 }
 
 impl Jobs {
-    pub(crate) fn new(writer: Sender<CatalogCmd>, sink: Sink, hooks: Arc<HookRegistry>) -> Self {
+    pub(crate) fn new(
+        writer: Sender<CatalogCmd>,
+        sink: Sink,
+        hooks: Arc<HookRegistry>,
+        data_dir: PathBuf,
+        own: Arc<OwnWrites>,
+    ) -> Self {
         let n = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
         Self {
             next: AtomicU64::new(1),
@@ -199,11 +216,15 @@ impl Jobs {
             writer,
             sink,
             hooks,
-            phase2: Arc::new(Phase2Ctx::new()),
+            phase2: Arc::new(Phase2Ctx::new(data_dir.clone())),
             hold1: AtomicBool::new(false),
             hold2: AtomicBool::new(false),
             order: Mutex::new(Vec::new()),
             on_hash: Mutex::new(None),
+            data_dir,
+            own,
+            orphans: Mutex::new(HashMap::new()),
+            sidecar_tx: Mutex::new(None),
         }
     }
 
@@ -217,6 +238,30 @@ impl Jobs {
         self.spawn("lumen-hash-job".to_owned(), move || {
             crate::hash_job::run(&jobs);
         });
+        let (tx, rx) = channel();
+        let jobs = Arc::clone(self);
+        if self.spawn("lumen-sidecar".to_owned(), move || {
+            crate::sidecar_sync::run(&jobs, &rx);
+        }) {
+            *lock(&self.sidecar_tx) = Some(tx);
+        }
+    }
+
+    /// Auftrag an `lumen-sidecar` (nach `shutdown`: verworfen).
+    pub(crate) fn sidecar(&self, task: SidecarTask) {
+        if let Some(tx) = lock(&self.sidecar_tx).as_ref() {
+            let _ = tx.send(task);
+        }
+    }
+
+    /// Waise merken, bis ein Inhalts-Hash passt.
+    pub(crate) fn remember_orphan(&self, fingerprint: [u8; 32], path: PathBuf) {
+        lock(&self.orphans).insert(fingerprint, path);
+    }
+
+    /// Gemerkte Waise zu diesem Inhalts-Hash (verlaesst die Liste).
+    pub(crate) fn take_orphan(&self, sha: &[u8; 32]) -> Option<PathBuf> {
+        lock(&self.orphans).remove(sha)
     }
 
     /// Thread starten und merken (nicht nach `stop`). `false` = nicht
@@ -258,6 +303,7 @@ impl Jobs {
             let _w = lock(&self.hash_wake);
             self.hash_cv.notify_all();
         }
+        lock(&self.sidecar_tx).take();
         let threads = std::mem::take(&mut *lock(&self.threads));
         for h in threads {
             let _ = h.join();

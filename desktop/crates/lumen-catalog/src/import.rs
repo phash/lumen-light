@@ -7,9 +7,11 @@
 //!    (lokal mmap, Wechseldatentraeger/Netz `open_read`, A43), Format per
 //!    Magic Bytes, `read_meta` (eingebaute Schluessel → Spalten),
 //!    `MetadataRegistry::read_plugins` (nur fremde Leser, `x.`-Schluessel →
-//!    `plugin_meta`); Ergebnisse je 256 bzw. 50 ms an den
-//!    Writer. Vorschaubild (Task 10) und `.lumen`/XMP (Tasks 9/19) haengen an
-//!    den Nahtstellen `ThumbSink` und `Phase2Extra`.
+//!    `plugin_meta`), Begleitdatei `.lumen` (`sidecar_sync::read_for_import`,
+//!    Ausweichordner-Index einmal je Import); Ergebnisse je 256 bzw. 50 ms an
+//!    den Writer. Vorschaubild (Task 10) und XMP (Task 19) haengen an den
+//!    Nahtstellen `ThumbSink` und `Phase2Extra`. Nach Phase 2 gehen die
+//!    gefundenen `.lumen` an `lumen-sidecar` (Waisen, A19).
 //! 3. Hash (`hash_job.rs`, eigener Dauer-Job).
 //!
 //! Der Steuer-Thread eines Jobs spricht nur ueber `CatalogCmd` mit dem
@@ -17,9 +19,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, channel, sync_channel};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use lumen_core::util::natural::natural_key;
@@ -34,6 +36,7 @@ use crate::events::CatalogEvent;
 use crate::ids::{FolderId, ImageId, ImportId, JobId, VolumeId};
 use crate::jobs::{JobKind, JobProgress, JobSummary, Jobs, MetaItem, under};
 use crate::query::ordner_pfad;
+use crate::sidecar_sync::{self, ImportSidecar, SidecarTask};
 use crate::volumes::VolumeKind;
 use crate::walk::{WalkEvent, walk};
 use crate::writer::CatalogCmd;
@@ -82,15 +85,40 @@ pub(crate) struct Phase2Ctx {
     meta: MetadataRegistry,
     thumbs: Box<dyn ThumbSink>,
     extra: Box<dyn Phase2Extra>,
+    /// Datenordner (Ausweichordner der Begleitdateien).
+    data_dir: PathBuf,
+    /// Index des Ausweichordners (`sidecar_sync::index_fallback`), neu je
+    /// Import bzw. Fortsetzen.
+    fallback: Mutex<Arc<HashMap<PathBuf, PathBuf>>>,
 }
 
 impl Phase2Ctx {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(data_dir: PathBuf) -> Self {
         Self {
             decoders: DecoderRegistry::with_builtin(),
             meta: MetadataRegistry::with_builtin(),
             thumbs: Box::new(NoThumbs),
             extra: Box::new(NoExtra),
+            data_dir,
+            fallback: Mutex::new(Arc::new(HashMap::new())),
+        }
+    }
+
+    /// Ausweichordner neu indizieren (einmal je Import).
+    pub(crate) fn refresh_fallback(&self) {
+        let index = Arc::new(sidecar_sync::index_fallback(&self.data_dir));
+        *self.fallback.lock().unwrap_or_else(PoisonError::into_inner) = index;
+    }
+
+    fn read_sidecar(&self, photo: &Path) -> ImportSidecar {
+        let index = self
+            .fallback
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        match std::fs::metadata(photo) {
+            Ok(m) => sidecar_sync::read_for_import(photo, m.len(), &self.data_dir, &index),
+            Err(_) => ImportSidecar::None,
         }
     }
 }
@@ -114,6 +142,8 @@ pub(crate) struct MetaRow {
     pub exposure_time: Option<String>,
     /// `x.`-Schluessel aus der `MetadataRegistry` (Wert als Text).
     pub plugin: Vec<(String, String)>,
+    /// Gelesene Begleitdatei (Task 9).
+    pub sidecar: ImportSidecar,
 }
 
 impl MetaRow {
@@ -135,6 +165,7 @@ impl MetaRow {
             f_number: None,
             exposure_time: None,
             plugin: Vec::new(),
+            sidecar: ImportSidecar::None,
         }
     }
 }
@@ -218,7 +249,9 @@ pub(crate) fn process_item(
         }
     };
     let Some(format) = detect_format(src.head(), &src.ext()) else {
-        return MetaOutcome::Done(Box::new(MetaRow::leer(item.id, "unknown")));
+        let mut row = MetaRow::leer(item.id, "unknown");
+        row.sidecar = ctx.read_sidecar(&item.path);
+        return MetaOutcome::Done(Box::new(row));
     };
     let format = format_sql(refine_format(format, &src));
     let m = match read_meta(&src, &ctx.decoders, &cx) {
@@ -252,6 +285,7 @@ pub(crate) fn process_item(
     }
     ctx.thumbs.embedded(item.id, &src, &cx);
     ctx.extra.after_meta(item, &src);
+    let sidecar = ctx.read_sidecar(&item.path);
     MetaOutcome::Done(Box::new(MetaRow {
         id: item.id,
         format,
@@ -268,6 +302,7 @@ pub(crate) fn process_item(
         f_number: m.f_number,
         exposure_time: m.exposure_time,
         plugin,
+        sidecar,
     }))
 }
 
@@ -344,7 +379,7 @@ impl Progress<'_> {
 }
 
 /// Auftrag an den Writer mit Antwort; `None` = Writer beendet.
-fn ask<T>(
+pub(crate) fn ask<T>(
     jobs: &Jobs,
     make: impl FnOnce(std::sync::mpsc::SyncSender<T>) -> CatalogCmd,
 ) -> Option<T> {
@@ -461,7 +496,7 @@ pub(crate) fn run_import(
     };
     let guard = jobs.importing();
     let walked = phase1(jobs, cancel, &root, &start, &mut summary, &mut progress);
-    if let Some((seen, unwalked)) = walked {
+    if let Some((seen, unwalked, sidecars)) = walked {
         let _ = ask(jobs, |reply| CatalogCmd::FinishWalk {
             volume: start.volume,
             root_rel: start.root_rel.clone(),
@@ -472,7 +507,11 @@ pub(crate) fn run_import(
         });
         let scope = Some((start.volume, start.root_rel.clone()));
         let items = ask(jobs, |reply| CatalogCmd::PendingMeta { scope, reply }).unwrap_or_default();
+        jobs.phase2.refresh_fallback();
         phase2(jobs, job, cancel, items, &mut summary, &mut progress);
+        if !sidecars.is_empty() && !cancel.load(Ordering::SeqCst) {
+            jobs.sidecar(SidecarTask::Orphans(sidecars));
+        }
     }
     if cancel.load(Ordering::SeqCst) {
         summary.cancelled = true;
@@ -491,7 +530,9 @@ pub(crate) fn run_import(
 }
 
 /// Phase 1. `None` = abgebrochen (Abbruch, Platte voll, Writer weg); sonst
-/// gesehene Bild-IDs und Ordner, die nicht gelesen werden konnten.
+/// gesehene Bild-IDs, Ordner, die nicht gelesen werden konnten, und die
+/// gefundenen Begleitdateien.
+#[allow(clippy::type_complexity)]
 fn phase1(
     jobs: &Jobs,
     cancel: &Arc<AtomicBool>,
@@ -499,7 +540,8 @@ fn phase1(
     start: &ImportStart,
     summary: &mut JobSummary,
     progress: &mut Progress<'_>,
-) -> Option<(Vec<ImageId>, Vec<String>)> {
+) -> Option<(Vec<ImageId>, Vec<String>, Vec<PathBuf>)> {
+    let mut sidecars = Vec::new();
     let mut folders: HashMap<String, FolderId> = HashMap::new();
     folders.insert(start.root_rel.clone(), start.root_folder);
     let mut rows: Vec<NewRow> = Vec::with_capacity(BUNDLE);
@@ -611,6 +653,10 @@ fn phase1(
             }
             true
         }
+        WalkEvent::Sidecar { path } => {
+            sidecars.push(path.to_path_buf());
+            true
+        }
         WalkEvent::NonUtf8 => {
             summary.unsupported_names += 1;
             true
@@ -639,7 +685,7 @@ fn phase1(
         return None;
     }
     progress.emit(1, found, found, summary.failed, true);
-    Some((seen, unwalked))
+    Some((seen, unwalked, sidecars))
 }
 
 /// Phase 2: Bilder in den Pool, Ergebnisse gebuendelt an den Writer.
@@ -711,6 +757,7 @@ pub(crate) fn run_resume(jobs: &Arc<Jobs>) {
     let (job, cancel) = jobs.register();
     let guard = jobs.importing();
     let mut summary = JobSummary::default();
+    jobs.phase2.refresh_fallback();
     // Kein Import (kein `import_id`, keine Ende-Ansage, kein ImportDone):
     // `Reconcile`, wie die Abgleiche, die es ausloesen (Start, Volume da).
     let mut progress = Progress {
@@ -1107,6 +1154,7 @@ pub(crate) fn pending_meta(
 pub(crate) fn store_meta(
     conn: &Connection,
     outcomes: &[MetaOutcome],
+    now: i64,
 ) -> rusqlite::Result<Vec<ImageId>> {
     let tx = conn.unchecked_transaction()?;
     let mut changed = Vec::new();
@@ -1153,6 +1201,7 @@ pub(crate) fn store_meta(
                         st.execute(params![m.id.0, k, v])?;
                     }
                 }
+                sidecar_sync::apply(&tx, m.id, &m.sidecar, false, now)?;
                 changed.push(m.id);
             }
             MetaOutcome::Failed { id, format, .. } => {

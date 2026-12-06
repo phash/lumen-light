@@ -24,6 +24,14 @@
 //!   Transaktion. Ein Buendel eines abgebrochenen Jobs wird verworfen (Ordner
 //!   inzwischen entfernt, Review Focus 3). Zeilen aus dem Importer per
 //!   `upsert_from_importer`, aus dem Watcher per `insert_from_watcher` (A44).
+//! - Begleitdatei (Task 9, `sidecar_sync`, `pending`): Phase-2-Ergebnisse
+//!   tragen die gelesene `.lumen` (`apply`), nach jedem gespeicherten Hash
+//!   wird eine vorlaeufige Bearbeitung geprueft (`Verify` an
+//!   `lumen-sidecar`) und eine wartende Waise zugeordnet; `pending_writes`
+//!   entstehen bei `upsert_edit` auf einem offline liegenden Volume, bei
+//!   `sidecar_failed` und wenn der Katalog gegen eine fremde Aenderung
+//!   gewinnt. Neuversuch nach der ersten Volume-Meldung, bei jedem Volume
+//!   offline → online und bei `reconcile`.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -34,6 +42,7 @@ use std::sync::mpsc::{Receiver, Sender, SyncSender, sync_channel};
 use lumen_core::edit_state::ImageEditState;
 use lumen_core::library::meta::ImageMetaPatch;
 use lumen_core::util::natural::natural_key;
+use lumen_sidecar::DiskState;
 use rusqlite::types::Value;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params, params_from_iter};
 
@@ -44,8 +53,10 @@ use crate::hash_job::{self, HashItem, HashOutcome};
 use crate::ids::{FolderId, ImageId, ImportId, JobId, VolumeId};
 use crate::import::{self, BeginError, ImportStart, MetaOutcome, NewRow, RowsOut};
 use crate::jobs::{JobSummary, Jobs, MetaItem};
+use crate::pending::{self, ReconcileReason, Scope};
 use crate::reader::ReaderCmd;
 use crate::schema::{flag_sql, label_sql};
+use crate::sidecar_sync::{self, CheckTarget, HashVerdict, ImportSidecar, SidecarTask};
 use crate::volumes::{VolumeInfo, VolumeKind, VolumeStatus, dedupe_identities, resolve_path};
 use crate::{CORRUPT_TEXT, DISK_FULL_TEXT, MISSING_IMAGE_TEXT, NOT_OPEN_TEXT, OpenError};
 
@@ -155,6 +166,36 @@ pub(crate) enum CatalogCmd {
         mtime_ns: i64,
         sha: [u8; 32],
     },
+    /// Begleitdatei erfolgreich geschrieben (App, `lumen-io`).
+    SidecarWritten {
+        id: ImageId,
+        sig: DiskState,
+        saved_at: String,
+    },
+    /// Begleitdatei konnte nicht geschrieben werden.
+    SidecarFailed(ImageId),
+    /// Abgleich (Task 9: Neuversuch der `pending_writes`).
+    Reconcile(ReconcileReason),
+    /// `lumen-sidecar`: Ziele eines Abgleichs.
+    SidecarTargets {
+        ids: Vec<ImageId>,
+        reply: SyncSender<Vec<CheckTarget>>,
+    },
+    /// `lumen-sidecar`: Ergebnisse eines Abgleichs.
+    ApplySidecars(Vec<(ImageId, ImportSidecar)>),
+    /// `lumen-sidecar`: Waise gelesen; zuordnen oder bis zum passenden Hash
+    /// merken.
+    MatchOrphan {
+        size: u64,
+        path: PathBuf,
+        read: Box<ImportSidecar>,
+    },
+    /// `lumen-sidecar`: Urteil nach dem Hash.
+    ApplyVerdict {
+        id: ImageId,
+        sig_sha: [u8; 32],
+        verdict: HashVerdict,
+    },
     /// Testhaken fuer `insert_from_watcher` (Watcher ab Task 18).
     InsertFromWatcher {
         path: PathBuf,
@@ -195,7 +236,7 @@ pub(crate) fn is_corrupt(e: &rusqlite::Error) -> bool {
     )
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
@@ -332,7 +373,22 @@ impl Writer {
                 req,
             } => {
                 let hash = edit_hash(&state);
-                match self.write(|c, f| upsert_edit(c, f, id, &state, &hash, at_ms)) {
+                // Volume offline: die App kann die Begleitdatei nicht
+                // schreiben, der Neuversuch kommt beim Einhaengen.
+                let offline = self
+                    .conn
+                    .as_ref()
+                    .and_then(|c| pending::image_volume(c, id).ok().flatten())
+                    .is_some_and(|v| !self.volume_online(v));
+                match self.write(|c, f| {
+                    let tx = c.unchecked_transaction()?;
+                    let revision = upsert_edit(&tx, f, id, &state, &hash, at_ms)?;
+                    if offline {
+                        pending::mark(&tx, id, now_ms())?;
+                    }
+                    tx.commit()?;
+                    Ok(revision)
+                }) {
                     Ok(revision) => {
                         self.sink.send(CatalogEvent::EditStored {
                             req,
@@ -441,7 +497,7 @@ impl Writer {
             CatalogCmd::StoreMeta(outcomes) => {
                 match self.write(|c, f| {
                     check_fault(f)?;
-                    Ok(import::store_meta(c, &outcomes)?)
+                    Ok(import::store_meta(c, &outcomes, now_ms())?)
                 }) {
                     Ok(changed) if !changed.is_empty() => {
                         self.sink.send(CatalogEvent::ImagesChanged(changed));
@@ -495,11 +551,20 @@ impl Writer {
                 let _ = reply.send(r);
             }
             CatalogCmd::StoreHashes { results, reply } => {
-                if let Err(msg) = self.write(|c, f| {
+                match self.write(|c, f| {
                     check_fault(f)?;
                     Ok(hash_job::store_hashes(c, &results)?)
                 }) {
-                    self.sink.send(CatalogEvent::Error(msg));
+                    Ok(changed) => {
+                        for (item, r) in &results {
+                            if let hash_job::HashOutcome::Done(sha) = r
+                                && changed.contains(&item.id)
+                            {
+                                self.after_hash(item.id, &item.path, *sha);
+                            }
+                        }
+                    }
+                    Err(msg) => self.sink.send(CatalogEvent::Error(msg)),
                 }
                 let _ = reply.send(());
             }
@@ -509,13 +574,102 @@ impl Writer {
                 mtime_ns,
                 sha,
             } => {
-                if let Err(msg) = self.write(|c, f| {
+                match self.write(|c, f| {
                     check_fault(f)?;
                     Ok(hash_job::take_fingerprint(c, id, size, mtime_ns, &sha)?)
+                }) {
+                    Ok(true) => {
+                        let path = self
+                            .conn
+                            .as_ref()
+                            .and_then(|c| pending::image_path(c, id).ok().flatten());
+                        if let Some(p) = path {
+                            self.after_hash(id, &p, sha);
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(msg) => self.sink.send(CatalogEvent::Error(msg)),
+                }
+            }
+            CatalogCmd::SidecarWritten { id, sig, saved_at } => {
+                match self.write(|c, f| {
+                    check_fault(f)?;
+                    Ok(pending::written(c, id, &sig, &saved_at)?)
+                }) {
+                    Ok(true) => self.sink.send(CatalogEvent::ImagesChanged(vec![id])),
+                    Ok(false) => {}
+                    Err(msg) => self.sink.send(CatalogEvent::Error(msg)),
+                }
+            }
+            CatalogCmd::SidecarFailed(id) => {
+                if let Err(msg) = self.write(|c, f| {
+                    check_fault(f)?;
+                    Ok(pending::failed(c, id, now_ms())?)
                 }) {
                     self.sink.send(CatalogEvent::Error(msg));
                 }
             }
+            CatalogCmd::Reconcile(reason) => {
+                let scope = match reason {
+                    ReconcileReason::Start | ReconcileReason::Focus => Some(Scope::All),
+                    ReconcileReason::VolumeOnline(v) => Some(Scope::Volumes(vec![v])),
+                    ReconcileReason::Rescan(folder) => self
+                        .conn
+                        .as_ref()
+                        .and_then(|c| import::folder_place(c, folder).ok().flatten())
+                        .map(|(v, rel)| Scope::Subtree(v, rel)),
+                };
+                if let Some(scope) = scope {
+                    self.retry_pending(&scope);
+                }
+            }
+            CatalogCmd::SidecarTargets { ids, reply } => {
+                let targets = match &self.conn {
+                    Some(conn) if !self.corrupt.load(Ordering::SeqCst) => {
+                        let online = |v: VolumeId| self.volume_online(v);
+                        sidecar_sync::check_targets(conn, &ids, &online).unwrap_or_default()
+                    }
+                    _ => Vec::new(),
+                };
+                let _ = reply.send(targets);
+            }
+            CatalogCmd::ApplySidecars(reads) => {
+                let now = now_ms();
+                match self.write(|c, f| {
+                    check_fault(f)?;
+                    let tx = c.unchecked_transaction()?;
+                    let mut changed = Vec::new();
+                    for (id, read) in &reads {
+                        if sidecar_sync::apply(&tx, *id, read, false, now)? {
+                            changed.push(*id);
+                        }
+                    }
+                    tx.commit()?;
+                    Ok(changed)
+                }) {
+                    Ok(changed) if !changed.is_empty() => {
+                        self.sink.send(CatalogEvent::ImagesChanged(changed));
+                    }
+                    Ok(_) => {}
+                    Err(msg) => self.sink.send(CatalogEvent::Error(msg)),
+                }
+            }
+            CatalogCmd::MatchOrphan { size, path, read } => self.match_orphan(size, path, &read),
+            CatalogCmd::ApplyVerdict {
+                id,
+                sig_sha,
+                verdict,
+            } => match self.write(|c, f| {
+                check_fault(f)?;
+                let tx = c.unchecked_transaction()?;
+                let changed = sidecar_sync::apply_verdict(&tx, id, &sig_sha, verdict)?;
+                tx.commit()?;
+                Ok(changed)
+            }) {
+                Ok(true) => self.sink.send(CatalogEvent::ImagesChanged(vec![id])),
+                Ok(false) => {}
+                Err(msg) => self.sink.send(CatalogEvent::Error(msg)),
+            },
             CatalogCmd::InsertFromWatcher { path, reply } => {
                 let _ = reply.send(self.insert_from_watcher(&path));
             }
@@ -735,7 +889,17 @@ impl Writer {
             let _ = self.reader.send(ReaderCmd::Online(online));
             let _ = self.reader.send(ReaderCmd::Folders);
             self.sink.send(CatalogEvent::Volumes(status.clone()));
+            // Neu eingehaengt (beim ersten Stand nach dem Oeffnen: alle
+            // eingehaengten = Start): liegengebliebene Schreibvorgaenge.
+            let newly: Vec<VolumeId> = status
+                .iter()
+                .filter(|s| s.online && !was_online.contains(&s.id))
+                .map(|s| s.id)
+                .collect();
             self.status = Some(status);
+            if !newly.is_empty() {
+                self.retry_pending(&Scope::Volumes(newly));
+            }
             // Eingehaengte Volumes: liegengebliebene Phasen 2/3 fortsetzen.
             self.jobs.spawn_resume();
             self.jobs.wake_hash();
@@ -859,6 +1023,83 @@ impl Writer {
             Ok(import::insert_from_watcher(c, &row, now_ms())?)
         })
         .ok()
+    }
+
+    /// Nach einem gespeicherten Inhalts-Hash: vorlaeufige Bearbeitung pruefen
+    /// lassen (`lumen-sidecar` liest die Begleitdatei), wartende Waise mit
+    /// diesem Fingerabdruck erneut zuordnen.
+    fn after_hash(&mut self, id: ImageId, photo: &Path, sha: [u8; 32]) {
+        let sig = self
+            .conn
+            .as_ref()
+            .and_then(|c| sidecar_sync::provisional_sig(c, id).ok().flatten());
+        if let Some(sig_sha) = sig {
+            self.jobs.sidecar(SidecarTask::Verify {
+                id,
+                photo: photo.to_path_buf(),
+                sig_sha,
+                content: sha,
+            });
+        }
+        if let Some(orphan) = self.jobs.take_orphan(&sha) {
+            self.jobs.sidecar(SidecarTask::Orphans(vec![orphan]));
+        }
+    }
+
+    /// Waise: Bild ohne Bearbeitung mit passendem Hash → uebernehmen; sonst
+    /// merken, bis ein Hash passt (`after_hash`). Beides auf dem Writer, damit
+    /// kein Hash zwischen Suche und Merken durchrutscht.
+    fn match_orphan(&mut self, size: u64, path: PathBuf, read: &ImportSidecar) {
+        let ImportSidecar::Take { fingerprint, .. } = read else {
+            return;
+        };
+        let target = match &self.conn {
+            Some(c) => sidecar_sync::orphan_target(c, fingerprint, size)
+                .ok()
+                .flatten(),
+            None => return,
+        };
+        let Some(id) = target else {
+            self.jobs.remember_orphan(*fingerprint, path);
+            return;
+        };
+        let now = now_ms();
+        match self.write(|c, f| {
+            check_fault(f)?;
+            Ok(sidecar_sync::apply(c, id, read, true, now)?)
+        }) {
+            Ok(true) => self.sink.send(CatalogEvent::ImagesChanged(vec![id])),
+            Ok(false) => {}
+            Err(msg) => self.sink.send(CatalogEvent::Error(msg)),
+        }
+    }
+
+    /// Neuversuch der `pending_writes` im Bereich → `PendingWrites` (nur
+    /// wenn es etwas zu schreiben gibt).
+    fn retry_pending(&self, scope: &Scope) {
+        let online: Option<HashSet<VolumeId>> = self
+            .status
+            .as_ref()
+            .map(|st| st.iter().filter(|s| s.online).map(|s| s.id).collect());
+        let is_online = move |v: VolumeId| online.as_ref().is_none_or(|o| o.contains(&v));
+        // Wie `apply_volumes` nicht ueber `write`: verbraucht keinen
+        // Testfehler, nie bei Beschaedigung.
+        let Some(conn) = &self.conn else {
+            return;
+        };
+        if self.corrupt.load(Ordering::SeqCst) {
+            return;
+        }
+        match pending::retry(conn, scope, &is_online) {
+            Ok(sidecar) if !sidecar.is_empty() => {
+                self.sink.send(CatalogEvent::PendingWrites { sidecar });
+            }
+            Ok(_) => {}
+            Err(e) => {
+                let msg = self.sqlite_text(&e);
+                self.sink.send(CatalogEvent::Error(msg));
+            }
+        }
     }
 
     fn hold(&mut self, rows: usize, ready: &SyncSender<()>, release: &Receiver<()>) {

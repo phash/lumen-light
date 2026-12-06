@@ -60,6 +60,8 @@ pub(crate) enum WalkEvent<'a> {
         size: u64,
         mtime_ns: i64,
     },
+    /// Begleitdatei `<name>.lumen` (Task 9: Waisen-Suche).
+    Sidecar { path: &'a Path },
     /// Name ausserhalb von UTF-8 (Bilddatei oder Ordner) uebersprungen.
     NonUtf8,
     /// Ordner, den der Durchlauf absichtlich nicht betritt (versteckt oder
@@ -205,8 +207,18 @@ pub(crate) fn walk(
             }
             continue;
         }
-        if !ft.is_file() || is_candidate(name, hidden) != Candidate::Image {
+        if !ft.is_file() {
             continue;
+        }
+        match is_candidate(name, hidden) {
+            Candidate::Image => {}
+            Candidate::Sidecar => {
+                if !f(WalkEvent::Sidecar { path: e.path() }) {
+                    return;
+                }
+                continue;
+            }
+            Candidate::Xmp | Candidate::Skip => continue,
         }
         let Some(dir_rel) = e.path().parent().and_then(|p| rel_of(root, root_rel, p)) else {
             continue;

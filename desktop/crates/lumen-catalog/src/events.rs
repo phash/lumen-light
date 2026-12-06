@@ -95,6 +95,12 @@ pub enum CatalogEvent {
         last_import: Option<(ImportId, u64)>,
         missing: u64,
     },
+    /// Liegengebliebene Begleitdateien (Neuversuch nach Start, Volume
+    /// online, `reconcile`): Bild, Foto-Pfad, Katalog-Stand. Die App schreibt
+    /// ueber `lumen-io` und meldet `sidecar_written` bzw. `sidecar_failed`.
+    PendingWrites {
+        sidecar: Vec<(ImageId, PathBuf, ImageEditState)>,
+    },
     /// `SQLITE_CORRUPT`/`SQLITE_NOTADB` im Betrieb: der Writer schreibt nicht
     /// mehr, die App zeigt `catalog-corrupt`.
     Corrupt,

@@ -11,6 +11,9 @@
 //! `volumes`, Kartenerkennung in `card`, Thread-Prioritaet in `prio`.
 //! Task 8: Job-System und Pool in `jobs`, Referenz-Import in `import`
 //! (Durchlauf in `walk`), Hash-Job in `hash_job`, interne Hooks in `hooks`.
+//! Task 9: Begleitdatei ↔ Katalog in `sidecar_sync` (Thread `lumen-sidecar`),
+//! eigene Schreibvorgaenge in `own_writes`, `pending_writes` und
+//! `ReconcileReason` in `pending`.
 
 use std::path::PathBuf;
 
@@ -24,10 +27,13 @@ pub mod hooks;
 pub mod ids;
 mod import;
 pub mod jobs;
+pub mod own_writes;
+pub mod pending;
 pub mod prio;
 pub mod query;
 mod reader;
 pub mod schema;
+pub mod sidecar_sync;
 pub mod volumes;
 pub mod walk;
 mod writer;
@@ -41,6 +47,8 @@ pub use ids::{FolderId, ImageId, ImportId, JobId, VolumeId};
 pub use jobs::{JobKind, JobProgress, JobSummary, MAX_JOB_ERRORS};
 /// Weck-Rueckruf der App, derselbe Typ wie bei `lumen_raw::open_staged`.
 pub use lumen_raw::Notify;
+pub use own_writes::OwnWrites;
+pub use pending::ReconcileReason;
 pub use volumes::{VolumeInfo, VolumeKind, VolumeSource, VolumeStatus};
 
 /// Fehlertext bei `SQLITE_FULL` (die App zeigt „Änderung nicht gespeichert:

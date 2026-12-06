@@ -1930,6 +1930,7 @@ dependencies = [
  "libc",
  "lumen-core",
  "lumen-raw",
+ "lumen-sidecar",
  "rusqlite",
  "serde",
  "serde_json",
