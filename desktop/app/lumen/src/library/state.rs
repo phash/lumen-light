@@ -21,6 +21,7 @@ use crate::clock::Millis;
 use crate::events::AppEvent;
 use crate::io_worker::Waker;
 use crate::library::anchor::anchor_offset;
+use crate::library::card_dialog::{self, CardDialog};
 use crate::library::import_ui;
 use crate::library::meta_controls::PickerState;
 use crate::settings::{LibrarySource, Settings};
@@ -174,6 +175,14 @@ pub struct LibraryState<T> {
     /// einige Frames).
     pending_focus: Option<(String, u8)>,
     dialog: Option<LibraryDialog>,
+    /// Kamera-Import-Dialog (Task 17), zaehlt als offener Dialog.
+    card_dialog: Option<CardDialog>,
+    /// Banner „Speicherkarte … erkannt“ fuer diese Karten ausgeblendet.
+    card_dismissed: HashSet<CardId>,
+    /// Kamera-Importe aus dem Dialog: geplante Fotos (Ende-Ansage).
+    card_imports: HashMap<JobId, u64>,
+    /// Nach einem Kamera-Import auf „Letzter Import“ wechseln (einmal).
+    switch_last_import: bool,
     /// Quellenleiste eingeblendet.
     pub sources_open: bool,
     /// Aufgeklappte Ordner.
@@ -250,6 +259,10 @@ impl<T> LibraryState<T> {
             counts: SourceCounts::default(),
             volumes: Vec::new(),
             cards: Vec::new(),
+            card_dialog: None,
+            card_dismissed: HashSet::new(),
+            card_imports: HashMap::new(),
+            switch_last_import: false,
             jobs: BTreeMap::new(),
             loaded: false,
             load_failed: false,
@@ -412,7 +425,45 @@ impl<T> LibraryState<T> {
 
     /// Ein modaler Dialog der Bibliothek ist offen.
     pub fn dialog_open(&self) -> bool {
-        self.dialog.is_some()
+        self.dialog.is_some() || self.card_dialog.is_some()
+    }
+
+    // ----- Kamera-Import (Task 17) -----
+
+    pub fn card_dialog(&self) -> Option<&CardDialog> {
+        self.card_dialog.as_ref()
+    }
+
+    pub fn card_dialog_mut(&mut self) -> Option<&mut CardDialog> {
+        self.card_dialog.as_mut()
+    }
+
+    pub fn set_card_dialog(&mut self, d: Option<CardDialog>) {
+        self.card_dialog = d;
+    }
+
+    /// Karte fuer das Banner: die zuletzt erkannte, nicht ausgeblendete.
+    pub fn banner_card(&self) -> Option<&CardInfo> {
+        self.cards
+            .iter()
+            .rev()
+            .find(|c| !self.card_dismissed.contains(&c.id))
+    }
+
+    /// Banner fuer diese Karte ausblenden (bis zum Aushaengen).
+    pub fn dismiss_card_banner(&mut self, id: CardId) {
+        self.card_dismissed.insert(id);
+    }
+
+    /// Kamera-Import aus dem Dialog gestartet (geplante Fotos).
+    pub fn note_card_import(&mut self, job: JobId, planned: u64) {
+        self.card_imports.insert(job, planned);
+    }
+
+    /// Nach einem Kamera-Import: einmal `true` (die App wechselt auf
+    /// „Letzter Import“).
+    pub fn take_switch_last_import(&mut self) -> bool {
+        std::mem::take(&mut self.switch_last_import)
     }
 
     /// Naechste Kennung fuer `remove_images`/`remove_folder` (gleiche Folge
@@ -900,7 +951,24 @@ impl<T> LibraryState<T> {
                 }
             }
             CatalogEvent::CardGone(id) => self.remove_card(&id),
+            CatalogEvent::CardScan { job, result } => {
+                if let Some(d) = &mut self.card_dialog
+                    && d.scan_job == Some(job)
+                {
+                    d.take_scan(*result);
+                }
+            }
+            CatalogEvent::FreeSpace { req, bytes, .. } => {
+                if let Some(d) = &mut self.card_dialog {
+                    d.take_free(req, bytes);
+                }
+            }
             CatalogEvent::Job(p) => {
+                if let Some(d) = &mut self.card_dialog
+                    && d.scan_job == Some(p.job)
+                {
+                    d.progress = Some((p.done, p.total));
+                }
                 self.note_rescan(p.job, p.kind);
                 self.jobs.insert(p.job, p);
             }
@@ -923,6 +991,12 @@ impl<T> LibraryState<T> {
             }
             CatalogEvent::JobDone { job, kind, summary } => {
                 self.jobs.remove(&job);
+                if let Some(d) = &mut self.card_dialog
+                    && d.scan_job == Some(job)
+                {
+                    d.scan_job = None;
+                }
+                let geplant = self.card_imports.remove(&job);
                 self.note_rescan(job, kind);
                 let eigen = self.started_imports.remove(&job).is_some();
                 let import = matches!(kind, JobKind::Import | JobKind::CardImport);
@@ -931,7 +1005,12 @@ impl<T> LibraryState<T> {
                         count: summary.added,
                     });
                     self.imported_this_session = true;
-                    self.announcement = import_ui::import_done_text(&summary);
+                    self.announcement = if kind == JobKind::CardImport {
+                        self.switch_last_import = true;
+                        card_dialog::card_done_text(&summary, geplant)
+                    } else {
+                        import_ui::import_done_text(&summary)
+                    };
                     // Endstand fuer `import-hidden-notice` und Zaehler.
                     self.requery(port, settings);
                 }
@@ -947,6 +1026,10 @@ impl<T> LibraryState<T> {
 
     fn remove_card(&mut self, id: &CardId) {
         self.cards.retain(|k| &k.id != id);
+        self.card_dismissed.remove(id);
+        if self.card_dialog.as_ref().is_some_and(|d| &d.card.id == id) {
+            self.card_dialog = None;
+        }
     }
 
     /// Job aus `import_folder` meldet `Rescan`: der Ordner war schon im

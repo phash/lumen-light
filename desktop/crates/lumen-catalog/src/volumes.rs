@@ -310,6 +310,9 @@ pub(crate) struct VolumeWatch {
     cards: Vec<CardInfo>,
     /// Ignoriert bis zum Aushaengen (`dismiss_card`).
     dismissed: HashSet<CardId>,
+    /// Gemeinsame Kartenliste (Kamera-Import, `Jobs::cards`); vor jedem
+    /// `CardDetected`/`CardGone` aktualisiert.
+    shared: Arc<Mutex<Vec<CardInfo>>>,
 }
 
 impl VolumeWatch {
@@ -318,6 +321,7 @@ impl VolumeWatch {
         card_roots: Option<Vec<PathBuf>>,
         sink: Sink,
         writer: Sender<CatalogCmd>,
+        shared: Arc<Mutex<Vec<CardInfo>>>,
     ) -> Self {
         Self {
             source,
@@ -327,6 +331,7 @@ impl VolumeWatch {
             last: None,
             cards: Vec::new(),
             dismissed: HashSet::new(),
+            shared,
         }
     }
 
@@ -378,6 +383,10 @@ impl VolumeWatch {
     }
 
     fn diff_cards(&mut self, now: Vec<CardInfo>) {
+        *self
+            .shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = now.clone();
         let gone: Vec<CardId> = self
             .cards
             .iter()

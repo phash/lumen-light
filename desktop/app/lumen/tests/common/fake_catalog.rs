@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use lumen::catalog_bridge::CatalogPort;
 use lumen_catalog::query::LibraryQuery;
 use lumen_catalog::{
-    CardId, CatalogEvent, FolderId, ImageId, JobId, OwnWrites, ReconcileReason, RenderedThumb,
-    ThumbScope,
+    CardId, CardImportPlan, CatalogEvent, FolderId, ImageId, JobId, OwnWrites, ReconcileReason,
+    RenderedThumb, ThumbScope,
 };
 use lumen_core::edit_state::ImageEditState;
 use lumen_core::library::meta::ImageMetaPatch;
@@ -44,6 +44,10 @@ pub enum Call {
     Want1600(ImageId),
     RebuildThumbs(ThumbScope),
     Evict1600(u64),
+    CardScan(CardId, PathBuf),
+    CardImport(CardImportPlan),
+    FreeSpace(PathBuf, u64),
+    SetPhotoRoot(PathBuf, u64),
 }
 
 impl Call {
@@ -58,6 +62,8 @@ impl Call {
                 | Call::Prioritize(_)
                 | Call::SetCpu(_)
                 | Call::Cancel(_)
+                | Call::CardScan(..)
+                | Call::FreeSpace(..)
         )
     }
 }
@@ -154,6 +160,11 @@ impl FakeCatalog {
         Box::new(self.clone())
     }
 
+    /// Zuletzt vergebene Job-Kennung.
+    pub fn last_job(&self) -> JobId {
+        JobId(self.lock().next_job - 1)
+    }
+
     fn job(&self) -> JobId {
         let mut i = self.lock();
         let j = JobId(i.next_job);
@@ -240,6 +251,20 @@ impl CatalogPort for FakeCatalog {
     }
     fn thumbs_path(&self) -> PathBuf {
         self.lock().thumbs_path.clone()
+    }
+    fn card_scan(&self, card: CardId, target_root: PathBuf) -> JobId {
+        self.rec(Call::CardScan(card, target_root));
+        self.job()
+    }
+    fn card_import(&self, plan: CardImportPlan) -> JobId {
+        self.rec(Call::CardImport(plan));
+        self.job()
+    }
+    fn free_space(&self, path: PathBuf, req: u64) {
+        self.rec(Call::FreeSpace(path, req));
+    }
+    fn set_photo_root(&self, root: PathBuf, req: u64) {
+        self.rec(Call::SetPhotoRoot(root, req));
     }
     fn poll(&self) -> Vec<CatalogEvent> {
         self.lock().events.drain(..).collect()

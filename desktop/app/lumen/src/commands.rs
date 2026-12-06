@@ -10,6 +10,7 @@
 //!    Kontext `Library` die Bibliothek (`CommandEnv::library`, N6).
 //! 2. `needs_editable` (nur eingebaute Befehle, Ruling 14) braucht ein
 //!    bearbeitbares Bild; bei HE ist `selection = 1`, aber `editable = false`.
+//!    `builtin.import.card` braucht eine erkannte Karte (`CommandEnv::card`).
 //! 3. Masken-Kontingent (nur eingebaute Add-Befehle, Spec „Tastenbelegung“):
 //!    aus, wenn die Art schon `max_count` Masken hat.
 //! 4. `enabled_when` ueber den Ausdrucks-Auswerter aus
@@ -72,6 +73,9 @@ pub struct CommandEnv {
     /// Masken je Art in Reihenfolge `MaskKind::ALL` (`mask_index`), nur fuer
     /// die eingebauten Add-Befehle, nicht Teil von `EvalEnv`.
     pub mask_counts: [usize; MaskKind::ALL.len()],
+    /// Eine Karte ist erkannt (`builtin.import.card`, N6 Task 17), nicht
+    /// Teil von `EvalEnv`.
+    pub card: bool,
 }
 
 impl CommandEnv {
@@ -142,7 +146,7 @@ impl CommandBus {
     pub fn builtin() -> Self {
         use CommandContext::{Editor, Global};
         // (id, Titel, Menue, Kontext, braucht Bild, braucht bearbeitbares Bild)
-        let tabelle: [Zeile; 39] = [
+        let tabelle: [Zeile; 40] = [
             (
                 cmd::FILE_OPEN,
                 strings::MENU_FILE_OPEN,
@@ -156,6 +160,16 @@ impl CommandBus {
             (
                 cmd::IMPORT_ADD_FOLDER,
                 strings::MENU_FILE_ADD_FOLDER,
+                Some(strings::MENU_FILE),
+                Global,
+                false,
+                false,
+            ),
+            // N6 Task 17: „Datei → Von Karte importieren …“
+            // (Strg+Umschalt+K), nur mit erkannter Karte.
+            (
+                cmd::IMPORT_CARD,
+                strings::MENU_FILE_IMPORT_CARD,
                 Some(strings::MENU_FILE),
                 Global,
                 false,
@@ -584,6 +598,9 @@ impl CommandBus {
             return false;
         }
         if c.source == CommandSource::Builtin && c.needs_editable && !env.editable {
+            return false;
+        }
+        if c.id == cmd::IMPORT_CARD && !env.card {
             return false;
         }
         if c.source == CommandSource::Builtin

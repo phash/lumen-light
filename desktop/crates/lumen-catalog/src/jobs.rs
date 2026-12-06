@@ -19,6 +19,8 @@ use std::time::Duration;
 
 use lumen_core::sched::CpuBudget;
 
+use crate::card::{CardId, CardInfo};
+use crate::card_import::{CardFile, CardHooks, CardImportPlan, CardReadStats};
 use crate::events::{CatalogEvent, Sink};
 use crate::hooks::HookRegistry;
 use crate::ids::{ImageId, ImportId, JobId, VolumeId};
@@ -76,6 +78,11 @@ pub struct JobSummary {
     pub errors: Vec<(PathBuf, String)>,
     /// Weitere Fehler ueber die Liste hinaus.
     pub errors_more: u64,
+    /// Kamera-Import: kopiert, obwohl ein Kandidat gleichen Namens und
+    /// gleicher Groesse offline war bzw. fehlte und keinen Hash hatte (A59).
+    pub dup_unchecked: u64,
+    /// Kamera-Import abgebrochen, weil die Karte entfernt wurde.
+    pub card_removed: bool,
 }
 
 impl JobSummary {
@@ -211,6 +218,21 @@ pub(crate) struct Jobs {
     orphans: Mutex<HashMap<[u8; 32], PathBuf>>,
     /// Auftraege an `lumen-sidecar`.
     sidecar_tx: Mutex<Option<Sender<SidecarTask>>>,
+    /// Erkannte Karten (`lumen-volumes` aktualisiert die Liste vor jedem
+    /// `CardDetected`/`CardGone`).
+    pub(crate) cards: Arc<Mutex<Vec<CardInfo>>>,
+    /// Letzter Karten-Scan je Karte (Ziel, Dateien): der Kamera-Import liest
+    /// die Koepfe nicht erneut.
+    pub(crate) last_scan: Mutex<HashMap<CardId, (PathBuf, Vec<CardFile>)>>,
+    /// Kamera-Import-Wurzel (`set_photo_root`, Kamera-Import); gehoert zu
+    /// den Ordnern, deren alte Temp-Dateien beim Start geloescht werden.
+    pub(crate) photo_root: Mutex<Option<PathBuf>>,
+    /// Testhaken des Kamera-Imports.
+    pub(crate) card_hooks: Mutex<CardHooks>,
+    /// Zaehler der Kartenzugriffe beim Kopieren (Testhaken).
+    pub(crate) card_reads: Mutex<CardReadStats>,
+    /// Aufrufe des Umschluesselns nach einem Hash (Testhaken, A70).
+    pub(crate) rekeys: AtomicUsize,
 }
 
 impl Jobs {
@@ -246,7 +268,22 @@ impl Jobs {
             own,
             orphans: Mutex::new(HashMap::new()),
             sidecar_tx: Mutex::new(None),
+            cards: Arc::new(Mutex::new(Vec::new())),
+            last_scan: Mutex::new(HashMap::new()),
+            photo_root: Mutex::new(None),
+            card_hooks: Mutex::new(CardHooks::default()),
+            card_reads: Mutex::new(CardReadStats::default()),
+            rekeys: AtomicUsize::new(0),
         }
+    }
+
+    pub(crate) fn card_hooks_mut(&self) -> std::sync::MutexGuard<'_, CardHooks> {
+        lock(&self.card_hooks)
+    }
+
+    /// Erkannte Karte mit dieser Kennung.
+    pub(crate) fn card(&self, id: &CardId) -> Option<CardInfo> {
+        lock(&self.cards).iter().find(|c| &c.id == id).cloned()
     }
 
     /// Pool-Threads und Hash-Job starten.
@@ -609,6 +646,55 @@ impl Jobs {
         }) {
             self.resuming.store(false, Ordering::SeqCst);
         }
+    }
+
+    /// Karten-Scan (Dialogdaten) in einem eigenen Thread `lumen-card-scan`.
+    pub(crate) fn spawn_card_scan(self: &Arc<Self>, card: CardId, target: PathBuf) -> JobId {
+        let (job, cancel) = self.register();
+        let jobs = Arc::clone(self);
+        let c = Arc::clone(&cancel);
+        if !self.spawn("lumen-card-scan".to_owned(), move || {
+            crate::card_import::run_scan(&jobs, job, &c, &card, &target);
+        }) {
+            self.finish(job);
+            self.sink.send(CatalogEvent::JobDone {
+                job,
+                kind: JobKind::CardScan,
+                summary: JobSummary {
+                    cancelled: true,
+                    ..JobSummary::default()
+                },
+            });
+        }
+        job
+    }
+
+    /// Kamera-Import in einem eigenen Thread `lumen-card-copy` (daneben
+    /// `lumen-card-hash`).
+    pub(crate) fn spawn_card_import(self: &Arc<Self>, plan: CardImportPlan) -> JobId {
+        let (job, cancel) = self.register();
+        let jobs = Arc::clone(self);
+        let c = Arc::clone(&cancel);
+        if !self.spawn("lumen-card-copy".to_owned(), move || {
+            crate::card_import::run_import(&jobs, job, &c, plan);
+        }) {
+            self.finish(job);
+            self.sink.send(CatalogEvent::JobDone {
+                job,
+                kind: JobKind::CardImport,
+                summary: JobSummary {
+                    cancelled: true,
+                    ..JobSummary::default()
+                },
+            });
+        }
+        job
+    }
+
+    /// Beliebige kurze Hintergrundarbeit (freier Platz, Fotos-Wurzel,
+    /// Temp-Aufraeumen) auf einem eigenen Thread.
+    pub(crate) fn spawn_task(&self, name: &str, f: impl FnOnce() + Send + 'static) {
+        self.spawn(name.to_owned(), f);
     }
 
     // ------------------------------------------------------- Hash-Pause

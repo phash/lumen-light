@@ -70,6 +70,7 @@ use crate::folder::{FolderList, NavDir, is_raw_ext};
 use crate::input::{self, AppFlags};
 use crate::io_worker::{IoJob, IoResult, IoWorker, PendingOutcome, Waker, beside_signature};
 use crate::library::batch_bar::{self, BatchAction};
+use crate::library::card_dialog::{self, CardAction, CardDialog};
 use crate::library::filter_bar::{self, FilterAction};
 use crate::library::pages::{self, PageAction};
 use crate::library::sources::{self, SourceAction, SourcesView};
@@ -243,6 +244,8 @@ enum OpenUiResult {
     FolderDialog(Result<Option<PathBuf>, DialogMissing>),
     /// Ablegen auf die Bibliothek: aufzunehmende Ordner.
     DropFolders(import_ui::DropFolders),
+    /// Zielwahl im Kamera-Import („Ändern …“).
+    CardTarget(Result<Option<PathBuf>, DialogMissing>),
 }
 
 /// Ordner des offenen Bildes und Position darin.
@@ -746,6 +749,7 @@ impl<R: Renderer> LumenApp<R> {
             selection: u32::from(offen),
             editable: stage == Stage::Editable,
             mask_counts: CommandEnv::count_masks(&self.state.masks),
+            card: !self.library.cards().is_empty(),
         }
     }
 
@@ -788,6 +792,11 @@ impl<R: Renderer> LumenApp<R> {
                 }
             }
             cmd::IMPORT_ADD_FOLDER => self.start_folder_dialog(),
+            cmd::IMPORT_CARD => {
+                if let Some(c) = self.library.cards().first().cloned() {
+                    self.open_card_dialog(c);
+                }
+            }
             cmd::LIBRARY_RESCAN => self.rescan_source(),
             cmd::LIBRARY_REMOVE_SELECTED => {
                 let ids: Vec<ImageId> = self
@@ -839,6 +848,8 @@ impl<R: Renderer> LumenApp<R> {
                 EscStep::CloseModal => {
                     if self.quit.dialog().is_some() {
                         self.quit.cancel();
+                    } else if self.library.card_dialog().is_some() {
+                        self.on_card_action(CardAction::Cancel);
                     } else {
                         self.help_open = false;
                         self.about_open = false;
@@ -1151,6 +1162,124 @@ impl<R: Renderer> LumenApp<R> {
             SourceAction::CardImport => {
                 self.dispatch(cmd::IMPORT_CARD);
             }
+            SourceAction::Card(i) => {
+                if let Some(c) = self.library.cards().get(i).cloned() {
+                    self.open_card_dialog(c);
+                }
+            }
+        }
+    }
+
+    // ----- Kamera-Import (N6 Task 17) -----
+
+    /// Dialog „Von Karte importieren“ oeffnen und den Scan starten (Ziel =
+    /// `import.photo_root` bzw. Standard).
+    fn open_card_dialog(&mut self, card: lumen_catalog::CardInfo) {
+        if self.library.dialog_open() || self.dialog_open {
+            return;
+        }
+        let Some(port) = self.catalog.as_deref() else {
+            return;
+        };
+        let target = self
+            .settings
+            .import
+            .photo_root_or_default()
+            .unwrap_or_default();
+        let job = port.card_scan(card.id.clone(), target.clone());
+        self.library
+            .set_card_dialog(Some(CardDialog::new(card, target, job)));
+    }
+
+    /// Aktion aus Banner oder Dialog.
+    fn on_card_action(&mut self, a: CardAction) {
+        match a {
+            CardAction::Open(c) => self.open_card_dialog(c),
+            CardAction::Dismiss(c) => {
+                if let Some(port) = self.catalog.as_deref() {
+                    port.dismiss_card(c.id.clone());
+                }
+                self.library.dismiss_card_banner(c.id);
+            }
+            CardAction::Toggle(day) => {
+                if let Some(d) = self.library.card_dialog_mut() {
+                    d.toggle(day);
+                }
+            }
+            CardAction::ToggleAll => {
+                if let Some(d) = self.library.card_dialog_mut() {
+                    d.toggle_all();
+                }
+            }
+            CardAction::ChangeTarget => self.start_card_target_dialog(),
+            CardAction::Start => {
+                let Some(d) = self.library.card_dialog().cloned() else {
+                    return;
+                };
+                if !d.can_start() {
+                    return;
+                }
+                let Some(port) = self.catalog.as_deref() else {
+                    return;
+                };
+                let job = port.card_import(lumen_catalog::CardImportPlan {
+                    card: d.card.id.clone(),
+                    target_root: d.target.clone(),
+                    dates: d.chosen_days(),
+                });
+                self.library.note_card_import(job, d.selection().0);
+                self.library.set_card_dialog(None);
+            }
+            CardAction::Cancel => {
+                let job = self.library.card_dialog().and_then(|d| d.scan_job);
+                if let (Some(j), Some(port)) = (job, self.catalog.as_deref()) {
+                    port.cancel(j);
+                }
+                self.library.set_card_dialog(None);
+            }
+        }
+    }
+
+    /// Zielwahl „Ändern …“ auf einem eigenen Thread.
+    fn start_card_target_dialog(&mut self) {
+        if self.dialog_open {
+            return;
+        }
+        let start = self
+            .library
+            .card_dialog()
+            .map(|d| d.target.clone())
+            .filter(|p| !p.as_os_str().is_empty());
+        let gestartet = match self.file_dialog.clone() {
+            Some(d) => self.spawn_open_ui("lumen-dialog", move || {
+                let r =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| d.pick_folder(start)));
+                OpenUiResult::CardTarget(r.unwrap_or(Err(DialogMissing)))
+            }),
+            None => false,
+        };
+        if gestartet {
+            self.dialog_open = true;
+        } else {
+            self.dialog_missing();
+        }
+    }
+
+    /// Neues Ziel: speichern (`import.photo_root`), Ordner anlegen lassen und
+    /// den freien Platz neu erfragen.
+    fn set_card_target(&mut self, p: PathBuf) {
+        if self.library.card_dialog().is_none() {
+            return;
+        }
+        self.update_settings(|s| s.import.photo_root = Some(p.clone()));
+        let req = self.library.next_req();
+        let root_req = self.library.next_req();
+        if let Some(d) = self.library.card_dialog_mut() {
+            d.set_target(p.clone(), req);
+        }
+        if let Some(port) = self.catalog.as_deref() {
+            port.free_space(p.clone(), req);
+            port.set_photo_root(p, root_req);
         }
     }
 
@@ -1373,6 +1502,10 @@ impl<R: Renderer> LumenApp<R> {
                 });
                 self.library.set_corrupt_backup(backup);
             }
+        }
+        if self.library.take_switch_last_import() {
+            // Kamera-Import fertig: „Letzter Import“ zeigen.
+            self.set_library_source(LibrarySource::LastImport);
         }
         if self.library.take_source_reset() {
             // Gespeicherter Ordner fehlt: „Alle Fotos“, Einstellung ueberschrieben.
@@ -2454,6 +2587,14 @@ impl<R: Renderer> LumenApp<R> {
                 self.dialog_open = false;
                 match r {
                     Ok(Some(p)) => self.import_folder_path(p, false),
+                    Ok(None) => {}
+                    Err(DialogMissing) => self.dialog_missing(),
+                }
+            }
+            OpenUiResult::CardTarget(r) => {
+                self.dialog_open = false;
+                match r {
+                    Ok(Some(p)) => self.set_card_target(p),
                     Ok(None) => {}
                     Err(DialogMissing) => self.dialog_missing(),
                 }
@@ -4745,6 +4886,8 @@ impl<R: Renderer> LumenApp<R> {
         let mut job_abbruch = Vec::new();
         let mut quelle = None;
         let mut zustand = None;
+        let mut karte = None;
+        let card_prompt = self.settings.import.card_prompt;
         let mut filter = None;
         let mut stapel = None;
         let now = self.clock.now();
@@ -4784,6 +4927,7 @@ impl<R: Renderer> LumenApp<R> {
                         expanded: &lib.expanded,
                         menu: lib.folder_menu,
                         has_card: !lib.cards().is_empty(),
+                        cards: lib.cards(),
                     };
                     quelle = sources::show(ui, &v);
                 });
@@ -4811,6 +4955,10 @@ impl<R: Renderer> LumenApp<R> {
                             .loaded()
                             .then(|| states::count_text(gefiltert, gesamt, aktiv));
                         zustand = states::head(ui, zaehler, lib.sources_open);
+                        if card_prompt && let Some(c) = lib.banner_card() {
+                            ui.add_space(4.0);
+                            karte = card_dialog::banner(ui, c);
+                        }
                         let area = ui.available_rect_before_wrap();
                         announce::show_library(ui, area, lib.announcement());
                         if filter_bar::visible(lib.loaded(), lib.ids().len(), &einstellungen.filter)
@@ -4918,6 +5066,9 @@ impl<R: Renderer> LumenApp<R> {
         if let Some(a) = quelle {
             self.on_source_action(a);
         }
+        if let Some(a) = karte {
+            self.on_card_action(a);
+        }
         if let Some(a) = filter {
             self.on_filter_action(a);
         }
@@ -4939,6 +5090,13 @@ impl<R: Renderer> LumenApp<R> {
 
     /// Offener Bibliotheks-Dialog (Entfernen, Karten-Hinweis, Import-Fehler).
     fn draw_library_dialog(&mut self, ctx: &egui::Context) {
+        if let Some(a) = self
+            .library
+            .card_dialog()
+            .and_then(|d| card_dialog::show(ctx, d))
+        {
+            self.on_card_action(a);
+        }
         let Some(d) = self.library.dialog().cloned() else {
             return;
         };

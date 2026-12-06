@@ -257,6 +257,7 @@ fn widgets_zeichnen(ui: &mut egui::Ui) {
         selection: 1,
         editable: true,
         mask_counts: [0; 2],
+        card: false,
     };
     let verlauf = ui::HistoryAvail {
         can_undo: true,

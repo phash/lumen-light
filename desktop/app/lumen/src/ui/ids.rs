@@ -236,6 +236,34 @@ test_ids! {
     /// Hinweis in der Bibliothek „Das Laufwerk „T7“ ist nicht verbunden.“
     /// bzw. „Die Datei fehlt.“ (Builder-ID, Oeffnen im Editor ging nicht).
     LIBRARY_BANNER = "library-banner";
+    // Kamera-Import (N6 Task 17, Builder-IDs).
+    /// Banner „Speicherkarte „…“ erkannt.“ samt Knoepfen.
+    CARD_DETECTED = "card-detected";
+    CARD_DETECTED_IMPORT = "card-detected-import";
+    CARD_DISMISS = "card-dismiss";
+    /// Dialog „Von Karte importieren“.
+    CARD_IMPORT_DIALOG = "card-import-dialog";
+    CARD_HEADER = "card-header";
+    CARD_TARGET = "card-target";
+    CARD_TARGET_CHANGE = "card-target-change";
+    CARD_GROUP_ALL = "card-group-all";
+    CARD_SELECTION = "card-selection";
+    CARD_SPACE_WARNING = "card-space-warning";
+    CARD_SCAN_PROGRESS = "card-scan-progress";
+    CARD_OTHER_FILES = "card-other-files";
+    CARD_IMPORT_START = "card-import-start";
+    CARD_IMPORT_CANCEL = "card-import-cancel";
+}
+
+/// Quellenzeile einer erkannten Karte (`source-card-{n}`, n ab 1 in
+/// Reihenfolge der Erkennung).
+pub fn source_card(n: usize) -> String {
+    format!("source-card-{n}")
+}
+
+/// Gruppe eines Aufnahmetags im Kamera-Import (`card-group-JJJJ-MM-TT`).
+pub fn card_group(date: &str) -> String {
+    format!("card-group-{date}")
 }
 
 /// N4-IDs der Spec, deren UI noch fehlt (Task 13-Ruling). Leer seit Task 16:
@@ -533,6 +561,8 @@ pub fn library_generated_examples() -> Vec<String> {
         folder_remove_cancel(f),
         job(j),
         job_cancel(j),
+        source_card(1),
+        card_group("2026-12-04"),
     ];
     v.extend(ColorLabel::ALL.map(filter_label));
     for p in [tile_prefix(i), row_prefix(i), BATCH_PREFIX.to_owned()] {

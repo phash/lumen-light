@@ -11,8 +11,9 @@ use std::collections::HashSet;
 
 use egui::accesskit::Role;
 use egui::{RichText, Ui, WidgetInfo, vec2};
-use lumen_catalog::{FolderId, FolderNode};
+use lumen_catalog::{CardInfo, FolderId, FolderNode};
 
+use super::card_dialog::source_label;
 use super::state::SourceCounts;
 use super::states::format_count_de;
 use super::tile_widgets::{self, Spec};
@@ -38,6 +39,8 @@ pub enum SourceAction {
     Remove(FolderId),
     AddFolder,
     CardImport,
+    /// Quellenzeile einer Karte (Index in `cards`).
+    Card(usize),
 }
 
 /// Eingaben zum Zeichnen.
@@ -48,6 +51,8 @@ pub struct SourcesView<'a> {
     pub expanded: &'a HashSet<FolderId>,
     pub menu: Option<FolderId>,
     pub has_card: bool,
+    /// Erkannte Karten (Zeilen `source-card-{n}`).
+    pub cards: &'a [CardInfo],
 }
 
 /// Text eines Eintrags: „Alle Fotos 10 412“.
@@ -144,6 +149,11 @@ pub fn show(ui: &mut Ui, v: &SourcesView<'_>) -> Option<SourceAction> {
                     knoten(ui, v, f, 0, &mut out);
                 }
             });
+        for (i, c) in v.cards.iter().enumerate() {
+            if eintrag(ui, &source_label(c), &ids::source_card(i + 1), false, false) {
+                out = Some(SourceAction::Card(i));
+            }
+        }
         ui.add_space(8.0);
         let k = ui.button(strings::IMPORT_FOLDER_OPEN);
         a11y::set_test_id(ui.ctx(), k.id, ids::IMPORT_FOLDER_OPEN);

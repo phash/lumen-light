@@ -21,6 +21,7 @@
 use std::path::PathBuf;
 
 pub mod card;
+pub mod card_import;
 mod catalog;
 pub mod db;
 pub mod edit_hash;
@@ -44,6 +45,7 @@ mod writer;
 pub mod xmp;
 
 pub use card::{CardId, CardInfo};
+pub use card_import::{CardFile, CardGroup, CardImportPlan, CardScanResult};
 pub use catalog::{Catalog, WriteHold};
 pub use db::{CatalogPaths, OpenInfo};
 pub use events::{CatalogEvent, FolderNode};

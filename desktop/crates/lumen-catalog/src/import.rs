@@ -506,16 +506,16 @@ pub(crate) fn sort_time_from_mtime(mtime_ns: i64) -> i64 {
 }
 
 /// Fortschritt eines Jobs, gedrosselt.
-struct Progress<'a> {
-    jobs: &'a Jobs,
-    job: JobId,
-    kind: JobKind,
-    label: String,
-    last: Option<Instant>,
+pub(crate) struct Progress<'a> {
+    pub(crate) jobs: &'a Jobs,
+    pub(crate) job: JobId,
+    pub(crate) kind: JobKind,
+    pub(crate) label: String,
+    pub(crate) last: Option<Instant>,
 }
 
 impl Progress<'_> {
-    fn emit(&mut self, phase: u8, done: u64, total: u64, failed: u64, force: bool) {
+    pub(crate) fn emit(&mut self, phase: u8, done: u64, total: u64, failed: u64, force: bool) {
         if !force && self.last.is_some_and(|t| t.elapsed() < PROGRESS_MS) {
             return;
         }
@@ -844,7 +844,7 @@ fn phase1(
 }
 
 /// Phase 2: Bilder in den Pool, Ergebnisse gebuendelt an den Writer.
-fn phase2(
+pub(crate) fn phase2(
     jobs: &Jobs,
     job: JobId,
     cancel: &Arc<AtomicBool>,
@@ -986,6 +986,7 @@ pub(crate) fn begin_import(
     volume: VolumeId,
     rel: &str,
     source: &str,
+    import_kind: &str,
     now: i64,
 ) -> rusqlite::Result<ImportStart> {
     let tx = conn.unchecked_transaction()?;
@@ -1036,10 +1037,8 @@ pub(crate) fn begin_import(
             (root, false)
         }
     };
-    tx.prepare_cached(
-        "INSERT INTO imports (kind, source, started_at) VALUES ('reference', ?1, ?2)",
-    )?
-    .execute(params![source, now])?;
+    tx.prepare_cached("INSERT INTO imports (kind, source, started_at) VALUES (?3, ?1, ?2)")?
+        .execute(params![source, now, import_kind])?;
     let import_id = ImportId(tx.last_insert_rowid());
     tx.commit()?;
     Ok(ImportStart {
@@ -1054,7 +1053,7 @@ pub(crate) fn begin_import(
 /// Haengt den Ordner `target` (unter `top`, `top` hat `top_id`) samt fehlender
 /// Zwischenordner unter `top`; vorhandene Zwischenordner bekommen ihren
 /// Elternordner gesetzt.
-fn link_chain(
+pub(crate) fn link_chain(
     conn: &Connection,
     volume: VolumeId,
     top: &str,

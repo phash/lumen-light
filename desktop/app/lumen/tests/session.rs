@@ -465,6 +465,7 @@ fn he_bild_nichts_bearbeitbar() {
                 selection: 1,
                 editable: false,
                 mask_counts: [0; 2],
+                card: false,
             }
         );
         let vor = t.h.state().state().adjustments.clone();

@@ -17,6 +17,7 @@ use rusqlite::ErrorCode;
 
 use crate::Notify;
 use crate::card::{CARD_ROOTS_ENV, CardId, card_roots_override};
+use crate::card_import::{CardImportPlan, CardReadStats, free_bytes};
 use crate::db::CatalogPaths;
 use crate::events::{CatalogEvent, Sink};
 use crate::hooks::HookRegistry;
@@ -78,6 +79,28 @@ impl Catalog {
         notify: Notify,
         volumes: Box<dyn VolumeSource>,
     ) -> Catalog {
+        let roots = card_roots_override(std::env::var_os(CARD_ROOTS_ENV));
+        Self::build(paths, notify, volumes, roots)
+    }
+
+    /// Wie `new_with_volumes`, Karten aus dieser Liste (gleicher Pfad wie
+    /// `LUMEN_CARD_ROOTS`, ohne prozessweite Variable in parallelen Tests).
+    #[doc(hidden)]
+    pub fn __with_card_roots(
+        paths: CatalogPaths,
+        notify: Notify,
+        volumes: Box<dyn VolumeSource>,
+        card_roots: Vec<PathBuf>,
+    ) -> Catalog {
+        Self::build(paths, notify, volumes, Some(card_roots))
+    }
+
+    fn build(
+        paths: CatalogPaths,
+        notify: Notify,
+        volumes: Box<dyn VolumeSource>,
+        card_roots: Option<Vec<PathBuf>>,
+    ) -> Catalog {
         let (ev_tx, ev_rx) = channel();
         let sink = Sink::new(ev_tx, notify);
         let (cmd, cmd_rx) = channel();
@@ -113,9 +136,10 @@ impl Catalog {
         );
         let watch = VolumeWatch::new(
             volumes,
-            card_roots_override(std::env::var_os(CARD_ROOTS_ENV)),
+            card_roots,
             sink.clone(),
             cmd.clone(),
+            Arc::clone(&jobs.cards),
         );
         match std::thread::Builder::new()
             .name("lumen-catalog-w".to_owned())
@@ -209,6 +233,47 @@ impl Catalog {
     /// Stelle), bis `CardGone` kam. Unbekannte Karten: ohne Wirkung.
     pub fn dismiss_card(&self, card: CardId) {
         let _ = self.vol.send(VolCmd::Dismiss(card));
+    }
+
+    /// Karten-Scan fuer den Import-Dialog → `Job` („Aufnahmedaten werden
+    /// gelesen …“), `CardScan`, `JobDone { CardScan }`.
+    pub fn card_scan(&self, card: CardId, target_root: PathBuf) -> JobId {
+        self.jobs.spawn_card_scan(card, target_root)
+    }
+
+    /// Kamera-Import der gewaehlten Tage → `Job`, `ImagesAdded`,
+    /// `JobDone { CardImport }` (mit `import_id`).
+    pub fn card_import(&self, plan: CardImportPlan) -> JobId {
+        self.jobs.spawn_card_import(plan)
+    }
+
+    /// Freier Platz am Pfad (bzw. naechsten existierenden Vorfahren) →
+    /// `FreeSpace { req, path, bytes }`.
+    pub fn free_space(&self, path: PathBuf, req: u64) {
+        let sink = self.jobs.sink.clone();
+        self.jobs.spawn_task("lumen-free-space", move || {
+            let bytes = free_bytes(&path);
+            sink.send(CatalogEvent::FreeSpace { req, path, bytes });
+        });
+    }
+
+    /// Fotos-Wurzel des Kamera-Imports setzen: Ordner anlegen (auf einem
+    /// Thread) → `MetaDone { req }`; die Wurzel zaehlt fuer das
+    /// Temp-Aufraeumen.
+    pub fn set_photo_root(&self, root: PathBuf, req: u64) {
+        let sink = self.jobs.sink.clone();
+        let jobs = Arc::clone(&self.jobs);
+        self.jobs.spawn_task("lumen-photo-root", move || {
+            let result = std::fs::create_dir_all(&root)
+                .map(|()| {
+                    *jobs
+                        .photo_root
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(root.clone());
+                })
+                .map_err(|e| format!("Ordner nicht anlegbar: {e}"));
+            sink.send(CatalogEvent::MetaDone { req, result });
+        });
     }
 
     /// Ordner in den Katalog aufnehmen (Referenz-Import, drei Phasen) →
@@ -400,6 +465,43 @@ impl Catalog {
     #[allow(clippy::type_complexity)]
     pub fn __on_hash(&self, f: Option<Box<dyn Fn(&std::path::Path) + Send + Sync>>) {
         self.jobs.set_on_hash(f.map(Arc::from));
+    }
+
+    /// Testhaken: die n-te Kopie (0-basiert) des naechsten Kamera-Imports
+    /// scheitert vor dem `rename` (Temp geloescht, Job bricht ab).
+    #[doc(hidden)]
+    pub fn __fail_before_rename(&self, n: usize) {
+        self.jobs.card_hooks_mut().fail_before_rename = Some(n);
+    }
+
+    /// Testhaken: vor jeder Kartendatei (Index, Quellpfad).
+    #[doc(hidden)]
+    #[allow(clippy::type_complexity)]
+    pub fn __on_card_copy(&self, f: Option<Arc<dyn Fn(usize, &std::path::Path) + Send + Sync>>) {
+        self.jobs.card_hooks_mut().before_copy = f;
+    }
+
+    /// Testhaken: direkt nach dem `rename` einer Kopie (Endname).
+    #[doc(hidden)]
+    #[allow(clippy::type_complexity)]
+    pub fn __after_card_rename(&self, f: Option<Arc<dyn Fn(&std::path::Path) + Send + Sync>>) {
+        self.jobs.card_hooks_mut().after_rename = f;
+    }
+
+    /// Testhaken: Zugriffe auf Kartendateien beim Kamera-Import.
+    #[doc(hidden)]
+    pub fn __card_read_stats(&self) -> CardReadStats {
+        self.jobs
+            .card_reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Testhaken: Aufrufe des Umschluesselns nach einem Hash (A70).
+    #[doc(hidden)]
+    pub fn __rekey_count(&self) -> usize {
+        self.jobs.rekeys.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Testhaken: `insert_from_watcher` fuer einen kanonischen Pfad (A44).

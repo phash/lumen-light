@@ -57,6 +57,7 @@ use lumen_sidecar::DiskState;
 use rusqlite::types::Value;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params, params_from_iter};
 
+use crate::card_import::{self, Candidate, CardStart};
 use crate::db::{self, CatalogLock, CatalogPaths};
 use crate::edit_hash::edit_hash;
 use crate::events::{CatalogEvent, Sink, StoredSidecar};
@@ -230,6 +231,44 @@ pub(crate) enum CatalogCmd {
     /// 1600er auf hoechstens so viele Bytes raeumen (Grenze gilt danach
     /// auch nach jedem neuen 1600er).
     Evict1600(u64),
+    /// Kamera-Import, Scan: je Datei (Name, Groesse) ein Katalog-Treffer?
+    /// Dazu, ob das Ziel-Volume Namen faltet (A58).
+    CardPresence {
+        target: PathBuf,
+        files: Vec<(String, u64)>,
+        reply: SyncSender<(Vec<bool>, bool)>,
+    },
+    /// Kamera-Import beginnen: Wurzel `root` (Volume ueber
+    /// `volume_for_path`), `imports.kind = 'card'`.
+    BeginCardImport {
+        root: PathBuf,
+        label: String,
+        job: JobId,
+        reply: SyncSender<Result<CardStart, BeginError>>,
+    },
+    /// Ordner `rel` unter der Import-Wurzel `top` (samt Kette) anlegen.
+    CardFolder {
+        volume: VolumeId,
+        top: String,
+        top_id: FolderId,
+        rel: String,
+        reply: SyncSender<Result<FolderId, String>>,
+    },
+    /// Duplikat-Kandidaten aus dem Katalog.
+    CardCandidates {
+        name: String,
+        size: u64,
+        reply: SyncSender<Vec<Candidate>>,
+    },
+    /// Zeile einer fertigen Kopie (A44).
+    CardRow {
+        import: ImportId,
+        row: NewRow,
+        source_name: String,
+        captured_at: Option<i64>,
+        sha: [u8; 32],
+        reply: SyncSender<Result<(ImageId, bool), String>>,
+    },
     /// Testhaken fuer `insert_from_watcher` (Watcher ab Task 18).
     InsertFromWatcher {
         path: PathBuf,
@@ -299,6 +338,9 @@ pub(crate) struct Writer {
     scanned: Option<Vec<VolumeInfo>>,
     /// Zuletzt gemeldeter Volume-Zustand (`None` = seit dem Oeffnen keiner).
     status: Option<Vec<VolumeStatus>>,
+    /// Alte Temp-Dateien des Kamera-Imports schon geloescht (einmal je
+    /// Oeffnen).
+    tmp_cleaned: bool,
     jobs: Arc<Jobs>,
     /// Vorschaubild-Cache (offen, solange der Katalog offen ist).
     thumbs: Option<ThumbCache>,
@@ -327,6 +369,7 @@ impl Writer {
             fault: None,
             scanned: None,
             status: None,
+            tmp_cleaned: false,
             jobs,
             thumbs: None,
             catalog_uuid: String::new(),
@@ -484,6 +527,92 @@ impl Writer {
             }
             CatalogCmd::BeginImport { root, job, reply } => {
                 let _ = reply.send(self.begin_import(&root, job));
+            }
+            CatalogCmd::CardPresence {
+                target,
+                files,
+                reply,
+            } => {
+                let ci = self
+                    .scanned
+                    .as_deref()
+                    .and_then(|v| resolve_path(&target, v))
+                    .map_or(cfg!(windows), |(info, _)| info.case_insensitive);
+                let found = match &self.conn {
+                    Some(c) => card_import::presence(c, &files).unwrap_or_default(),
+                    None => Vec::new(),
+                };
+                let _ = reply.send((found, ci));
+            }
+            CatalogCmd::BeginCardImport {
+                root,
+                label,
+                job,
+                reply,
+            } => {
+                let _ = reply.send(self.begin_card_import(&root, &label, job));
+            }
+            CatalogCmd::CardFolder {
+                volume,
+                top,
+                top_id,
+                rel,
+                reply,
+            } => {
+                let r = self.write(|c, f| {
+                    check_fault(f)?;
+                    Ok(import::link_chain(c, volume, &top, top_id, &rel)?)
+                });
+                if r.is_ok() {
+                    let _ = self.reader.send(ReaderCmd::Folders);
+                }
+                let _ = reply.send(r);
+            }
+            CatalogCmd::CardCandidates { name, size, reply } => {
+                let online: HashSet<VolumeId> = self
+                    .status
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(|s| s.online)
+                    .map(|s| s.id)
+                    .collect();
+                let out = match &self.conn {
+                    Some(c) => card_import::candidates(c, &name, size, &|v| online.contains(&v))
+                        .unwrap_or_default(),
+                    None => Vec::new(),
+                };
+                let _ = reply.send(out);
+            }
+            CatalogCmd::CardRow {
+                import,
+                row,
+                source_name,
+                captured_at,
+                sha,
+                reply,
+            } => {
+                let r = self.write(|c, f| {
+                    check_fault(f)?;
+                    Ok(card_import::card_row(
+                        c,
+                        import,
+                        &row,
+                        &source_name,
+                        captured_at,
+                        &sha,
+                        now_ms(),
+                    )?)
+                });
+                if let Ok((id, added)) = &r {
+                    if *added {
+                        self.sink.send(CatalogEvent::ImagesAdded);
+                        let _ = self.reader.send(ReaderCmd::Counts);
+                    } else {
+                        self.sink.send(CatalogEvent::ImagesChanged(vec![*id]));
+                    }
+                }
+                let _ = reply.send(r);
             }
             CatalogCmd::EnsureFolder {
                 volume,
@@ -971,6 +1100,7 @@ impl Writer {
                 .map(|s| s.id)
                 .collect();
             self.status = Some(status);
+            self.clean_tmp_once();
             if !newly.is_empty() {
                 self.retry_pending(&Scope::Volumes(newly));
             }
@@ -999,12 +1129,95 @@ impl Writer {
         let start = self
             .write(|c, f| {
                 check_fault(f)?;
-                Ok(import::begin_import(c, volume, &rel, &source, now_ms())?)
+                Ok(import::begin_import(
+                    c,
+                    volume,
+                    &rel,
+                    &source,
+                    "reference",
+                    now_ms(),
+                )?)
             })
             .map_err(BeginError::Text)?;
         self.jobs.set_scope(job, volume, &rel);
         let _ = self.reader.send(ReaderCmd::Folders);
         Ok(start)
+    }
+
+    /// `BeginCardImport`: wie `begin_import`, Zeile `imports.kind = 'card'`
+    /// mit der Kartenbezeichnung als Quelle.
+    fn begin_card_import(
+        &mut self,
+        root: &Path,
+        label: &str,
+        job: JobId,
+    ) -> Result<CardStart, BeginError> {
+        if self.scanned.is_none() && self.conn.is_some() {
+            return Err(BeginError::NoVolumes);
+        }
+        let (volume, rel) = match self.volume_for_path(root) {
+            Ok(Some(v)) => v,
+            Ok(None) => {
+                return Err(BeginError::Text(
+                    "Der Zielordner liegt auf keinem eingehängten Laufwerk.".to_owned(),
+                ));
+            }
+            Err(msg) => return Err(BeginError::Text(msg)),
+        };
+        let (start, flags) = self
+            .write(|c, f| {
+                check_fault(f)?;
+                let start = import::begin_import(c, volume, &rel, label, "card", now_ms())?;
+                Ok((start, card_import::volume_flags(c, volume)?))
+            })
+            .map_err(BeginError::Text)?;
+        self.jobs.set_scope(job, volume, &rel);
+        let _ = self.reader.send(ReaderCmd::Folders);
+        let (case_insensitive, kind) = flags.unwrap_or((cfg!(windows), VolumeKind::Fixed));
+        Ok(CardStart {
+            start,
+            case_insensitive,
+            kind,
+        })
+    }
+
+    /// Erster Volume-Stand nach dem Oeffnen: alte `.lumen-tmp-*` in den
+    /// Ordnern eingehaengter Nicht-Karten-Volumes loeschen (A26), auf einem
+    /// eigenen Thread.
+    fn clean_tmp_once(&mut self) {
+        if self.tmp_cleaned {
+            return;
+        }
+        self.tmp_cleaned = true;
+        let online: HashSet<VolumeId> = self
+            .status
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .filter(|s| s.online)
+            .map(|s| s.id)
+            .collect();
+        let Some(conn) = &self.conn else {
+            return;
+        };
+        let mut dirs: Vec<PathBuf> = card_import::tmp_dirs(conn)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(v, _)| online.contains(v))
+            .map(|(_, p)| p)
+            .collect();
+        if let Some(r) = self
+            .jobs
+            .photo_root
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            dirs.push(r);
+        }
+        self.jobs.spawn_task("lumen-tmp-clean", move || {
+            card_import::clean_tmp(&dirs, std::time::SystemTime::now());
+        });
     }
 
     /// `ImportRows`: verworfen, wenn der Job inzwischen abgebrochen ist
@@ -1107,7 +1320,12 @@ impl Writer {
         // Vorschaubilder derselben Dateiversion umschluesseln (A70): kein
         // Neu-Erzeugen, kein `ThumbStored`.
         let rekeyed = match (&self.conn, &self.thumbs) {
-            (Some(conn), Some(cache)) => hash_job::rekey_thumbs(conn, cache, id, sha),
+            (Some(conn), Some(cache)) => {
+                self.jobs
+                    .rekeys
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                hash_job::rekey_thumbs(conn, cache, id, sha)
+            }
             _ => Ok(0),
         };
         if let Err(e) = rekeyed {

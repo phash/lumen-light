@@ -11,7 +11,7 @@ use lumen::ui::{self, HistoryAvail, Menu, MenuModel};
 use lumen_core::editor::keys::cmd;
 
 /// Alle `cmd`-Konstanten (lumen-core, Builder-Ruling 6).
-const ALLE: [&str; 33] = [
+const ALLE: [&str; 34] = [
     cmd::ESCAPE,
     cmd::EDIT_RESET_ALL,
     cmd::VIEW_BYPASS_ON,
@@ -47,6 +47,8 @@ const ALLE: [&str; 33] = [
     cmd::VIEW_EDITOR,
     // N6 Task 15: „Datei → Ordner hinzufügen …“.
     cmd::IMPORT_ADD_FOLDER,
+    // N6 Task 17: „Datei → Von Karte importieren …“.
+    cmd::IMPORT_CARD,
 ];
 
 /// Menue „Bibliothek“ (Plan N6 Task 15): Kontext Bibliothek.
@@ -109,6 +111,7 @@ fn env(selection: u32, editable: bool) -> CommandEnv {
         selection,
         editable,
         mask_counts: [0; 2],
+        card: false,
     }
 }
 
@@ -145,6 +148,15 @@ fn alle_builtins_registriert() {
         bus.get(cmd::IMPORT_ADD_FOLDER).unwrap().context,
         CommandContext::Global
     );
+    // Kamera-Import: global, aber nur mit erkannter Karte.
+    assert_eq!(
+        bus.get(cmd::IMPORT_CARD).unwrap().context,
+        CommandContext::Global
+    );
+    let ohne = env(0, false);
+    let mit = CommandEnv { card: true, ..ohne };
+    assert!(!bus.is_enabled(cmd::IMPORT_CARD, &ohne));
+    assert!(bus.is_enabled(cmd::IMPORT_CARD, &mit));
     for id in BIBLIOTHEK {
         let c = bus.get(id).unwrap();
         assert_eq!(c.context, CommandContext::Library, "{id}");
@@ -279,7 +291,12 @@ fn menue_pfade() {
     let menu = |m: &str| bus.menu(m).iter().map(|c| c.id).collect::<Vec<_>>();
     assert_eq!(
         menu(strings::MENU_FILE),
-        [cmd::FILE_OPEN, cmd::IMPORT_ADD_FOLDER, cmd::FILE_QUIT]
+        [
+            cmd::FILE_OPEN,
+            cmd::IMPORT_ADD_FOLDER,
+            cmd::IMPORT_CARD,
+            cmd::FILE_QUIT
+        ]
     );
     assert_eq!(
         menu(strings::MENU_EDIT),
@@ -333,7 +350,8 @@ fn menue_pfade() {
     assert_eq!(titel(cmd::VIEW_LIBRARY), strings::CMD_VIEW_LIBRARY);
     assert_eq!(titel(cmd::VIEW_EDITOR), strings::CMD_VIEW_EDITOR);
     assert_eq!(titel(cmd::IMPORT_ADD_FOLDER), strings::MENU_FILE_ADD_FOLDER);
-    assert_eq!(im_menue, 18);
+    assert_eq!(titel(cmd::IMPORT_CARD), strings::MENU_FILE_IMPORT_CARD);
+    assert_eq!(im_menue, 19);
 }
 
 #[test]
@@ -403,7 +421,7 @@ fn menue_folgt_dem_bus() {
                 erwartet.push((x.title, x.enabled));
             }
         }
-        assert_eq!(erwartet.len(), 18);
+        assert_eq!(erwartet.len(), 19);
         // Gezeichnet: genau diese Eintraege mit dieser Freischaltung.
         let mut harness = common::harness_ui(|ui| {
             for m in Menu::ALL {
@@ -455,6 +473,7 @@ fn maskenbefehle_bei_vollem_kontingent_aus() {
     let mut bus = CommandBus::builtin();
     let mit = |linear: usize, radial: usize| CommandEnv {
         mask_counts: [linear, radial],
+        card: false,
         ..env(1, true)
     };
     for n in 0..MaskKind::Linear.max_count() {

@@ -663,4 +663,57 @@ ui_strings! {
     NAV_SKIPPED_SUFFIX = " nicht verfügbare Bilder übersprungen.";
     CATALOG_ADD_FOLDER_NOTICE = "Dieses Bild ist nicht im Katalog.";
     CATALOG_ADD_FOLDER = "Ordner in den Katalog aufnehmen";
+    // Kamera-Import (N6 Task 17).
+    /// Menue „Datei → Von Karte importieren …“ (`builtin.import.card`).
+    MENU_FILE_IMPORT_CARD = "Von Karte importieren …";
+    /// Banner „Speicherkarte „NIKON Z6_3“ erkannt.“ in Teilen.
+    CARD_DETECTED_PREFIX = "Speicherkarte „";
+    CARD_DETECTED_SUFFIX = "“ erkannt.";
+    CARD_DETECTED_IMPORT = "Importieren …";
+    CARD_DISMISS = "Ignorieren";
+    /// Quellenzeile „Karte (E:)“ / „Karte (NIKON Z6_3)“ in Teilen.
+    CARD_SOURCE_PREFIX = "Karte (";
+    CARD_SOURCE_SUFFIX = ")";
+    /// Dialog `card-import-dialog`.
+    CARD_DIALOG_TITLE = "Von Karte importieren";
+    /// Kopf „Karte: NIKON Z6_3 (E:) · 1 234 Fotos · 41,2 GB“ in Teilen.
+    CARD_HEADER_PREFIX = "Karte: ";
+    CARD_PLACE_PREFIX = " (";
+    CARD_PLACE_SUFFIX = ")";
+    /// Trenner der Zeilen (Mittelpunkt).
+    CARD_SEP = " · ";
+    /// „1 Foto“ / „12“ + „ Fotos“.
+    CARD_PHOTOS_ONE = "1 Foto";
+    CARD_PHOTOS_SUFFIX = " Fotos";
+    /// „41,2“ + „ GB“.
+    CARD_GB_SUFFIX = " GB";
+    CARD_TARGET_LABEL = "Ziel:";
+    CARD_TARGET_CHANGE = "Ändern …";
+    CARD_TARGET_NONE = "kein Zielordner";
+    CARD_FOLDER_PATTERN = "Ordner: JJJJ/JJJJ-MM-TT (nach Aufnahmedatum)";
+    CARD_GROUP_ALL = "Alle";
+    CARD_LIKELY_PRESENT = "vermutlich schon da";
+    CARD_FROM_MTIME = "Datum aus Dateizeit";
+    /// „Ausgewählt: 1 210 Fotos · 39,9 GB · frei am Ziel: 412 GB“ in Teilen.
+    CARD_SELECTED_PREFIX = "Ausgewählt: ";
+    CARD_FREE_PREFIX = "frei am Ziel: ";
+    /// Freier Platz noch unbekannt.
+    CARD_FREE_PENDING = "…";
+    CARD_FREE_UNKNOWN = "unbekannt";
+    CARD_SPACE_WARNING = "Am Ziel ist nicht genug Platz frei.";
+    /// „Aufnahmedaten werden gelesen“ + „ … “ + „312“ + „ von “ + „1 234“.
+    CARD_SCAN_LABEL = "Aufnahmedaten werden gelesen";
+    CARD_SCAN_DOTS = " … ";
+    /// „27“ + dieser Text; eine Datei: eigener Text.
+    CARD_OTHER_ONE = "1 andere Datei wird nicht importiert.";
+    CARD_OTHER_SUFFIX = " andere Dateien werden nicht importiert.";
+    CARD_START = "Importieren";
+    CARD_CANCEL = "Abbrechen";
+    /// „Die Karte wurde entfernt. “ + „312“ + „ Fotos sind importiert.“
+    CARD_REMOVED_PREFIX = "Die Karte wurde entfernt. ";
+    CARD_REMOVED_ONE = "1 Foto ist importiert.";
+    CARD_REMOVED_SUFFIX = " Fotos sind importiert.";
+    /// „2“ + dieser Text (A59).
+    CARD_DUP_UNCHECKED_ONE = "1 Foto kopiert, Duplikatprüfung nicht möglich (Laufwerk nicht verbunden).";
+    CARD_DUP_UNCHECKED_SUFFIX = " Fotos kopiert, Duplikatprüfung nicht möglich (Laufwerk nicht verbunden).";
 }

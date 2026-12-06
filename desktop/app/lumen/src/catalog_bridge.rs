@@ -19,8 +19,8 @@ use std::sync::Arc;
 
 use lumen_catalog::query::LibraryQuery;
 use lumen_catalog::{
-    CardId, Catalog, CatalogEvent, FolderId, ImageId, JobId, OwnWrites, ReconcileReason,
-    RenderedThumb, ThumbScope,
+    CardId, CardImportPlan, Catalog, CatalogEvent, FolderId, ImageId, JobId, OwnWrites,
+    ReconcileReason, RenderedThumb, ThumbScope,
 };
 use lumen_core::edit_state::ImageEditState;
 use lumen_core::library::meta::ImageMetaPatch;
@@ -55,6 +55,10 @@ pub trait CatalogPort {
     fn rebuild_thumbs(&self, scope: ThumbScope) -> JobId;
     fn evict_1600(&self, max_bytes: u64);
     fn thumbs_path(&self) -> PathBuf;
+    fn card_scan(&self, card: CardId, target_root: PathBuf) -> JobId;
+    fn card_import(&self, plan: CardImportPlan) -> JobId;
+    fn free_space(&self, path: PathBuf, req: u64);
+    fn set_photo_root(&self, root: PathBuf, req: u64);
     fn poll(&self) -> Vec<CatalogEvent>;
 }
 
@@ -133,6 +137,18 @@ impl CatalogPort for Catalog {
     }
     fn thumbs_path(&self) -> PathBuf {
         Catalog::thumbs_path(self)
+    }
+    fn card_scan(&self, card: CardId, target_root: PathBuf) -> JobId {
+        Catalog::card_scan(self, card, target_root)
+    }
+    fn card_import(&self, plan: CardImportPlan) -> JobId {
+        Catalog::card_import(self, plan)
+    }
+    fn free_space(&self, path: PathBuf, req: u64) {
+        Catalog::free_space(self, path, req);
+    }
+    fn set_photo_root(&self, root: PathBuf, req: u64) {
+        Catalog::set_photo_root(self, root, req);
     }
     fn poll(&self) -> Vec<CatalogEvent> {
         Catalog::poll(self)

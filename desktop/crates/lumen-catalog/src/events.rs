@@ -10,6 +10,7 @@ use lumen_core::edit_state::ImageEditState;
 use crate::Notify;
 use crate::OpenError;
 use crate::card::{CardId, CardInfo};
+use crate::card_import::CardScanResult;
 use crate::db::OpenInfo;
 use crate::ids::{FolderId, ImageId, ImportId, JobId, VolumeId};
 use crate::jobs::{JobKind, JobProgress, JobSummary};
@@ -93,6 +94,18 @@ pub enum CatalogEvent {
     CardDetected(CardInfo),
     /// Karte ausgehaengt; ein `dismiss_card` verfaellt damit.
     CardGone(CardId),
+    /// Ergebnis von `card_scan` (vor dem `JobDone { CardScan }`).
+    CardScan {
+        job: JobId,
+        result: Box<CardScanResult>,
+    },
+    /// Antwort auf `free_space`: freie Bytes am Pfad (bzw. naechsten
+    /// existierenden Vorfahren), `None` = nicht ermittelbar.
+    FreeSpace {
+        req: u64,
+        path: PathBuf,
+        bytes: Option<u64>,
+    },
     /// Fortschritt eines Hintergrund-Jobs (gedrosselt).
     Job(JobProgress),
     /// Job beendet (auch abgebrochen). Die App leitet `AppEvent::ImportDone`

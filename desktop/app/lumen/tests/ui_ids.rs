@@ -223,6 +223,23 @@ const BIB_EDITOR: &[&str] = &[
     ids::CATALOG_ADD_FOLDER_BANNER,
     ids::CATALOG_ADD_FOLDER,
 ];
+/// N6 Kamera-Import (Task 17): Banner und Dialog (`tests/library_card.rs`).
+const KARTE: &[&str] = &[
+    ids::CARD_DETECTED,
+    ids::CARD_DETECTED_IMPORT,
+    ids::CARD_DISMISS,
+    ids::CARD_IMPORT_DIALOG,
+    ids::CARD_HEADER,
+    ids::CARD_TARGET,
+    ids::CARD_TARGET_CHANGE,
+    ids::CARD_GROUP_ALL,
+    ids::CARD_SELECTION,
+    ids::CARD_SPACE_WARNING,
+    ids::CARD_SCAN_PROGRESS,
+    ids::CARD_OTHER_FILES,
+    ids::CARD_IMPORT_START,
+    ids::CARD_IMPORT_CANCEL,
+];
 
 #[test]
 fn ids_vollstaendig_abgedeckt() {
@@ -254,6 +271,7 @@ fn ids_vollstaendig_abgedeckt() {
         ZUSTAENDE,
         BIB_DIALOGE,
         BIB_EDITOR,
+        KARTE,
     ] {
         for id in liste {
             assert!(abgedeckt.insert(id), "{id} doppelt in den Szenarien");
@@ -1168,6 +1186,90 @@ impl lumen::app::FileDialogPort for OrdnerDialog {
     ) -> Result<Option<std::path::PathBuf>, lumen::app::DialogMissing> {
         Ok(Some(self.0.clone()))
     }
+}
+
+#[test]
+fn ids_kamera_import() {
+    use lumen_catalog::{
+        CardFile, CardGroup, CardId, CardInfo, CardScanResult, CatalogEvent, JobKind, JobProgress,
+        JobSummary,
+    };
+    let (mut t, fake) = bibliothek_offen(2, |_| {});
+    let k = CardInfo {
+        id: CardId("k".into()),
+        label: "NIKON".into(),
+        root: "/media/karte".into(),
+    };
+    fake.push(CatalogEvent::CardDetected(k.clone()));
+    t.step();
+    t.step();
+    t.pruefe(&[
+        ids::CARD_DETECTED,
+        ids::CARD_DETECTED_IMPORT,
+        ids::CARD_DISMISS,
+    ]);
+    t.pruefe(&[ids::source_card(1)]);
+    by_test_id(&t.h, ids::CARD_DETECTED_IMPORT).click();
+    t.warte("Dialog", |a| a.library().card_dialog().is_some());
+    let job = fake.last_job();
+    fake.push(CatalogEvent::Job(JobProgress {
+        job,
+        kind: JobKind::CardScan,
+        label: "x".into(),
+        phase: 1,
+        done: 1,
+        total: 2,
+        failed: 0,
+        cancellable: true,
+    }));
+    t.step();
+    t.step();
+    t.pruefe(&[
+        ids::CARD_IMPORT_DIALOG,
+        ids::CARD_HEADER,
+        ids::CARD_TARGET,
+        ids::CARD_TARGET_CHANGE,
+        ids::CARD_SCAN_PROGRESS,
+        ids::CARD_IMPORT_START,
+        ids::CARD_IMPORT_CANCEL,
+    ]);
+    let datei = CardFile {
+        rel: "DCIM/100NIKON/A.NEF".into(),
+        name: "A.NEF".into(),
+        size: 2_000_000_000,
+        mtime_ns: 0,
+        captured_at: None,
+    };
+    fake.push(CatalogEvent::CardScan {
+        job,
+        result: Box::new(CardScanResult {
+            card: k,
+            groups: vec![CardGroup {
+                date: (2026, 12, 4),
+                files: vec![datei],
+                bytes: 2_000_000_000,
+                likely_present: false,
+                from_mtime: 0,
+            }],
+            other_files: 3,
+            total_bytes: 2_000_000_000,
+            free_at_target: Some(1_000_000_000),
+        }),
+    });
+    fake.push(CatalogEvent::JobDone {
+        job,
+        kind: JobKind::CardScan,
+        summary: JobSummary::default(),
+    });
+    t.step();
+    t.step();
+    t.pruefe(&[
+        ids::CARD_GROUP_ALL,
+        ids::CARD_SELECTION,
+        ids::CARD_SPACE_WARNING,
+        ids::CARD_OTHER_FILES,
+    ]);
+    t.pruefe(&[ids::card_group("2026-12-04")]);
 }
 
 #[test]

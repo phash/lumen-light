@@ -5,9 +5,11 @@
 //! `navigation`, `anchor`) seit Task 14. Task 15: Filter-, Quellen-,
 //! Stapel- und Jobleiste (`filter_bar`, `sources`, `batch_bar`, `job_bar`),
 //! Zustaende (`states`), Entfernen (`remove`), Ordner-Import (`import_ui`).
+//! Task 17: Kamera-Import (`card_dialog`).
 
 pub mod anchor;
 pub mod batch_bar;
+pub mod card_dialog;
 pub mod filter_bar;
 pub mod grid;
 pub mod import_ui;
