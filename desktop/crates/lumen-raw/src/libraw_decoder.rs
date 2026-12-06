@@ -4,7 +4,7 @@ use libraw_sys as sys;
 
 use crate::decoder::{Claim, Decoder, ImageSink, PixelFormat, TaskCx};
 use crate::handle::Handle;
-use crate::meta::{flip_to_exif, wall_clock_from_mktime};
+use crate::meta::{flip_to_exif, format_exposure, oriented_size, wall_clock_from_mktime};
 use crate::threads::with_thread_cap;
 use crate::{
     DecodeMode, RawCompression, RawError, RawMeta, RawSource, SourceFormat, detect_format,
@@ -62,6 +62,18 @@ impl Decoder for LibRawDecoder {
         }
     }
 
+    /// `open_buffer` ohne `unpack`: Kopf und Makernote, nie Pixel. Liest auf
+    /// dem mmap bzw. dem Speicher der Quelle (bei `open_read` einmal ganz).
+    fn read_meta(&self, src: &RawSource, cx: &TaskCx) -> Result<RawMeta, RawError> {
+        if cx.is_cancelled() {
+            return Err(RawError::Cancelled);
+        }
+        let bytes = src.bytes();
+        let handle = Handle::open(bytes, false).map_err(|e| he_statt(e, bytes))?;
+        let size = handle.size();
+        Ok(meta_aus(&handle, bytes, size))
+    }
+
     fn decode(
         &self,
         src: &RawSource,
@@ -116,16 +128,19 @@ fn decode_libraw(
     out: &mut dyn ImageSink,
 ) -> Result<RawMeta, RawError> {
     let mut handle = Handle::open(bytes, mode == DecodeMode::Half)?;
+    // Groesse nach `open_buffer` (voll, auch bei `half_size`), wie `read_meta`.
+    let size = handle.size();
     handle.set_cancel(&cx.cancel);
     handle.unpack()?;
     handle.dcraw_process()?;
-    ausgeben(&mut handle, bytes, out)
+    ausgeben(&mut handle, bytes, size, out)
 }
 
 /// `dcraw_make_mem_image` nach `dcraw_process`, 16 bit RGB in den Puffer.
 fn ausgeben(
     handle: &mut Handle<'_>,
     bytes: &[u8],
+    size: (u32, u32),
     out: &mut dyn ImageSink,
 ) -> Result<RawMeta, RawError> {
     let mem = handle.make_mem_image()?;
@@ -166,10 +181,12 @@ fn ausgeben(
         *z = u16::from_ne_bytes(*c);
     }
     drop(mem);
-    Ok(meta_aus(handle, bytes))
+    Ok(meta_aus(handle, bytes, size))
 }
 
-fn meta_aus(handle: &Handle<'_>, bytes: &[u8]) -> RawMeta {
+/// Metadaten aus dem Handle; `size` = sichtbare Groesse nach `open_buffer`
+/// (vor der Drehung), 0 = unbekannt.
+fn meta_aus(handle: &Handle<'_>, bytes: &[u8], size: (u32, u32)) -> RawMeta {
     let make = handle.make();
     let compression = if make.eq_ignore_ascii_case("nikon") {
         match handle.nef_compression() {
@@ -179,15 +196,28 @@ fn meta_aus(handle: &Handle<'_>, bytes: &[u8]) -> RawMeta {
     } else {
         None
     };
+    let exif_orientation = flip_to_exif(handle.flip());
+    let (width, height) = match size {
+        (0, _) | (_, 0) => (None, None),
+        (w, h) => {
+            let (w, h) = oriented_size(w, h, exif_orientation);
+            (Some(w), Some(h))
+        }
+    };
     RawMeta {
         model: handle.model(),
         focal_len: handle.focal_len(),
         orientation_applied: handle.flip() != 0,
         lens: handle.lens(),
         captured_at: wall_clock_from_mktime(handle.timestamp()),
-        exif_orientation: flip_to_exif(handle.flip()),
+        exif_orientation,
         compression,
         make,
+        iso: handle.iso(),
+        f_number: handle.aperture(),
+        exposure_time: handle.shutter().and_then(format_exposure),
+        width,
+        height,
     }
 }
 

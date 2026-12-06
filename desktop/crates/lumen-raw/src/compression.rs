@@ -29,6 +29,19 @@ impl RawCompression {
         }
     }
 
+    /// Wire-Name (Plugin-Spec Anhang, WIT-`variant compression`, kebab-case);
+    /// `Unknown(_)` ergibt `unknown`.
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            RawCompression::Lossless => "lossless",
+            RawCompression::Lossy => "lossy",
+            RawCompression::Uncompressed => "uncompressed",
+            RawCompression::HighEfficiency => "high-efficiency",
+            RawCompression::HighEfficiencyStar => "high-efficiency-star",
+            RawCompression::Unknown(_) => "unknown",
+        }
+    }
+
     /// HE oder HE★.
     pub fn is_high_efficiency(self) -> bool {
         matches!(

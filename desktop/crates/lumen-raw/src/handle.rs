@@ -156,6 +156,31 @@ impl<'a> Handle<'a> {
         self.data().makernotes.nikon.NEFCompression
     }
 
+    /// ISO (`other.iso_speed`), `None` wenn nicht gesetzt.
+    pub(crate) fn iso(&self) -> Option<u32> {
+        let v = self.data().other.iso_speed;
+        (v.is_finite() && v >= 0.5 && v < u32::MAX as f32).then(|| v.round() as u32)
+    }
+
+    /// Blende (`other.aperture`).
+    pub(crate) fn aperture(&self) -> Option<f32> {
+        let v = self.data().other.aperture;
+        (v.is_finite() && v > 0.0).then_some(v)
+    }
+
+    /// Belichtungszeit in Sekunden (`other.shutter`).
+    pub(crate) fn shutter(&self) -> Option<f64> {
+        let v = f64::from(self.data().other.shutter);
+        (v.is_finite() && v > 0.0).then_some(v)
+    }
+
+    /// Sichtbare Bildgroesse (`sizes.width/height`) vor der Drehung; gilt
+    /// nach `open_buffer`, `half_size` aendert sie nicht.
+    pub(crate) fn size(&self) -> (u32, u32) {
+        let s = &self.data().sizes;
+        (u32::from(s.width), u32::from(s.height))
+    }
+
     /// LibRaw-Flip-Code (0 = keine Drehung/Spiegelung).
     pub(crate) fn flip(&self) -> i32 {
         self.data().sizes.flip

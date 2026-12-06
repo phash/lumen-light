@@ -17,3 +17,5 @@ sha2.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
+# Fingerabdruck-Darstellung der Begleitdatei (tests/hash.rs).
+lumen-sidecar.workspace = true

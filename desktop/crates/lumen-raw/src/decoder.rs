@@ -116,6 +116,18 @@ pub trait Decoder: Send + Sync {
         src: &RawSource,
         min_long_edge: u32,
     ) -> Result<Option<Vec<u8>>, RawError>;
+    /// Metadaten ohne Pixel-Decode (`RawMeta` wie nach `decode`). Standard:
+    /// `Unsupported`, dann versucht die Registry den naechsten Kandidaten.
+    fn read_meta(&self, src: &RawSource, cx: &TaskCx) -> Result<RawMeta, RawError> {
+        let _ = cx;
+        Err(RawError::Unsupported {
+            detail: format!(
+                "{} liest keine Metadaten ohne Decode ({})",
+                self.id(),
+                src.name()
+            ),
+        })
+    }
     /// Dekodiert in den Puffer des Hosts.
     fn decode(
         &self,
@@ -131,6 +143,29 @@ fn corrupt(detail: String) -> RawError {
         code: OHNE_CODE,
         detail,
     }
+}
+
+/// Prueft eine Metadaten-Antwort: Text hoechstens 64 KiB, Orientierung 1..8,
+/// Masse hoechstens 16384.
+pub(crate) fn check_meta(meta: &RawMeta) -> Result<(), RawError> {
+    if meta.text_bytes() > MAX_META_BYTES {
+        return Err(corrupt(format!(
+            "Metadaten-Text {} Bytes (hoechstens {MAX_META_BYTES})",
+            meta.text_bytes()
+        )));
+    }
+    if !(1..=8).contains(&meta.exif_orientation) {
+        return Err(corrupt(format!(
+            "EXIF-Orientierung {} ausserhalb 1..8",
+            meta.exif_orientation
+        )));
+    }
+    if let (Some(width), Some(height)) = (meta.width, meta.height)
+        && (width > MAX_EDGE || height > MAX_EDGE)
+    {
+        return Err(RawError::TooLarge { width, height });
+    }
+    Ok(())
 }
 
 /// Prueft die Antwort eines Decoders: Kanten 1..=16384, Pufferlaenge
@@ -305,6 +340,29 @@ impl DecoderRegistry {
                 Err(e) if weiter_versuchen(&e) => letzter = Some(e),
                 Err(e) => return Err(e),
             }
+        }
+        Err(letzter.unwrap_or_else(|| kein_decoder(src)))
+    }
+
+    /// Metadaten ohne Pixel vom ersten Kandidaten, der sie liefert (gleiche
+    /// Reihenfolge und Weiter-Regel wie `decode`), Antwort geprueft.
+    pub fn read_meta(&self, src: &RawSource, cx: &TaskCx) -> Result<RawMeta, RawError> {
+        let mut letzter: Option<RawError> = None;
+        for e in self.kandidaten(src) {
+            if cx.is_cancelled() {
+                return Err(RawError::Cancelled);
+            }
+            match e.decoder.read_meta(src, cx) {
+                Ok(meta) => {
+                    check_meta(&meta)?;
+                    return Ok(meta);
+                }
+                Err(e) if weiter_versuchen(&e) => letzter = Some(e),
+                Err(e) => return Err(e),
+            }
+        }
+        if cx.is_cancelled() {
+            return Err(RawError::Cancelled);
         }
         Err(letzter.unwrap_or_else(|| kein_decoder(src)))
     }

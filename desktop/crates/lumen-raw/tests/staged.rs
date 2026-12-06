@@ -946,3 +946,37 @@ fn editable_traegt_format() {
     let format = editable_format(&open_staged(path, OpenOptions::default(), registry()));
     assert_eq!(format, Some(SourceFormat::Raw(RawFormat::Nef)));
 }
+
+/// `OpenOptions::no_mmap`: der Worker oeffnet per `RawSource::open_read`
+/// (Wechseldatentraeger, Netz, A43) und liefert dieselben Stufen.
+#[test]
+fn open_staged_no_mmap() {
+    let Some(path) = fixture_oder_skip("Nikon_D7100.NEF") else {
+        return;
+    };
+    let ohne = OpenOptions {
+        no_mmap: true,
+        full: false,
+        ..OpenOptions::default()
+    };
+    let mit = OpenOptions {
+        full: false,
+        ..OpenOptions::default()
+    };
+    let src = lumen_raw::__staged_source(&path, &ohne).expect("open_read");
+    assert!(!src.is_mapped(), "no_mmap mappt");
+    assert!(
+        lumen_raw::__staged_source(&path, &mit)
+            .expect("open")
+            .is_mapped()
+    );
+    let a = alle(&open_staged(path.clone(), ohne, registry()));
+    let b = alle(&open_staged(path, mit, registry()));
+    assert_eq!(arten(&a), ["Preview", "Editable"]);
+    assert_eq!(arten(&a), arten(&b));
+    let proxy = |v: &[StageEvent]| match &v[1] {
+        StageEvent::Editable { proxy, .. } => proxy.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(proxy(&a), proxy(&b), "gleiche Pixel");
+}

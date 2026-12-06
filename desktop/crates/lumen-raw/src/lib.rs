@@ -3,7 +3,9 @@
 //! Decode als `half_size` oder voll. `open_staged` liefert von einem
 //! Worker-Thread nacheinander die eingebettete JPEG-Vorschau, den Proxy
 //! (aus dem vollen Decode, Entscheidung F3) und das volle Bild, dazu
-//! Dateigroesse und SHA-256-Fingerabdruck (N3).
+//! Dateigroesse und SHA-256-Fingerabdruck (N3). N6: `read_meta` (Metadaten
+//! ohne Pixel), `meta_registry` (Schluessel-Wert-Leser), `hash` (SHA-256 als
+//! Strom), `RawSource::open_read` (ohne mmap), `thumb_rgba8`.
 //! Decode-Einstellungen entsprechen `RAW_DECODE_SETTINGS` im Web-Editor.
 //! Eingang ist die `DecoderRegistry` (LibRaw fuer RAW, `image` fuer
 //! JPEG/PNG/TIFF), Antworten prueft der Host (`check_answer`).
@@ -14,9 +16,11 @@ mod decoder;
 mod downscale;
 mod error;
 mod handle;
+pub mod hash;
 mod image_decoder;
 mod libraw_decoder;
 mod meta;
+pub mod meta_registry;
 mod probe;
 mod proxy;
 mod source;
@@ -38,17 +42,17 @@ pub use downscale::box_downscale;
 pub use error::{HE_UNSUPPORTED_MESSAGE, RawError};
 pub use image_decoder::ImageDecoder;
 pub use libraw_decoder::LibRawDecoder;
-pub use meta::RawMeta;
+pub use meta::{RawMeta, read_meta};
 pub use probe::{RawFormat, SourceFormat, detect_format, refine_format};
 pub use proxy::{DRAG_PROXY_MIN_EDGE, PROXY_MAX_LONG_EDGE, drag_proxy_long_edge, proxy_long_edge};
 pub use source::RawSource;
 #[doc(hidden)]
-pub use staged::__open_staged_source;
+pub use staged::{__open_staged_source, __staged_source};
 pub use staged::{Notify, OpenOptions, StageEvent, StagePoll, StagedOpen, open_staged};
 #[doc(hidden)]
 pub use threads::__with_thread_cap;
 pub use threads::decode_threads;
-pub use thumb::{embedded_preview, embedded_preview_path};
+pub use thumb::{ThumbPixels, embedded_preview, embedded_preview_path, thumb_rgba8};
 pub use tiff::{JpegPreview, is_dng, jpeg_previews, largest_jpeg_preview, pick_preview};
 
 /// 16-bit-RGB-Bild, `width * height * 3` Werte (RGB verschachtelt, kein Alpha).
