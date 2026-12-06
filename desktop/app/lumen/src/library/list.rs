@@ -234,5 +234,6 @@ fn draw_row(
         out.push(TileAction::Meta(id, p));
     }
     zeile.add_space(8.0);
-    tile::action_buttons(&mut zeile, id, &r.file_name, true, true, out);
+    let bestaetigen = lib.confirm_delete() == Some(id);
+    tile::action_buttons(&mut zeile, id, &r.file_name, true, true, bestaetigen, out);
 }

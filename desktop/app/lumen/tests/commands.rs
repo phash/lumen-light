@@ -11,7 +11,7 @@ use lumen::ui::{self, HistoryAvail, Menu, MenuModel};
 use lumen_core::editor::keys::cmd;
 
 /// Alle `cmd`-Konstanten (lumen-core, Builder-Ruling 6).
-const ALLE: [&str; 32] = [
+const ALLE: [&str; 33] = [
     cmd::ESCAPE,
     cmd::EDIT_RESET_ALL,
     cmd::VIEW_BYPASS_ON,
@@ -45,7 +45,12 @@ const ALLE: [&str; 32] = [
     // N6 (Plan N6 Task 11): Ansichtswechsel, Taste G.
     cmd::VIEW_LIBRARY,
     cmd::VIEW_EDITOR,
+    // N6 Task 15: „Datei → Ordner hinzufügen …“.
+    cmd::IMPORT_ADD_FOLDER,
 ];
+
+/// Menue „Bibliothek“ (Plan N6 Task 15): Kontext Bibliothek.
+const MENU_BIBLIOTHEK: [&str; 2] = [cmd::LIBRARY_RESCAN, cmd::LIBRARY_REMOVE_SELECTED];
 
 /// Bibliotheks-Befehle (Plan N6 Task 14): ohne Menue, Kontext Bibliothek.
 const BIBLIOTHEK: [&str; 16] = [
@@ -128,8 +133,18 @@ fn alle_builtins_registriert() {
         .chain(banner_cmd::ALL.iter())
         .chain(panel_cmd::ALL.iter())
         .chain(BIBLIOTHEK.iter())
+        .chain(MENU_BIBLIOTHEK.iter())
         .copied()
         .collect();
+    for id in MENU_BIBLIOTHEK {
+        let c = bus.get(id).unwrap();
+        assert_eq!(c.context, CommandContext::Library, "{id}");
+        assert_eq!(c.menu_path, Some(strings::MENU_LIBRARY), "{id}");
+    }
+    assert_eq!(
+        bus.get(cmd::IMPORT_ADD_FOLDER).unwrap().context,
+        CommandContext::Global
+    );
     for id in BIBLIOTHEK {
         let c = bus.get(id).unwrap();
         assert_eq!(c.context, CommandContext::Library, "{id}");
@@ -262,7 +277,10 @@ fn globale_befehle_ohne_bild() {
 fn menue_pfade() {
     let bus = CommandBus::builtin();
     let menu = |m: &str| bus.menu(m).iter().map(|c| c.id).collect::<Vec<_>>();
-    assert_eq!(menu(strings::MENU_FILE), [cmd::FILE_OPEN, cmd::FILE_QUIT]);
+    assert_eq!(
+        menu(strings::MENU_FILE),
+        [cmd::FILE_OPEN, cmd::IMPORT_ADD_FOLDER, cmd::FILE_QUIT]
+    );
     assert_eq!(
         menu(strings::MENU_EDIT),
         [
@@ -284,6 +302,11 @@ fn menue_pfade() {
             cmd::VIEW_LIBRARY,
             cmd::VIEW_EDITOR
         ]
+    );
+    // N6 Task 15: Menue „Bibliothek“.
+    assert_eq!(
+        menu(strings::MENU_LIBRARY),
+        [cmd::LIBRARY_RESCAN, cmd::LIBRARY_REMOVE_SELECTED]
     );
     assert!(menu(strings::MENU_PLUGINS).is_empty());
     assert_eq!(
@@ -309,7 +332,8 @@ fn menue_pfade() {
         .count();
     assert_eq!(titel(cmd::VIEW_LIBRARY), strings::CMD_VIEW_LIBRARY);
     assert_eq!(titel(cmd::VIEW_EDITOR), strings::CMD_VIEW_EDITOR);
-    assert_eq!(im_menue, 15);
+    assert_eq!(titel(cmd::IMPORT_ADD_FOLDER), strings::MENU_FILE_ADD_FOLDER);
+    assert_eq!(im_menue, 18);
 }
 
 #[test]
@@ -379,7 +403,7 @@ fn menue_folgt_dem_bus() {
                 erwartet.push((x.title, x.enabled));
             }
         }
-        assert_eq!(erwartet.len(), 15);
+        assert_eq!(erwartet.len(), 18);
         // Gezeichnet: genau diese Eintraege mit dieser Freischaltung.
         let mut harness = common::harness_ui(|ui| {
             for m in Menu::ALL {

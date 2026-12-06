@@ -1,4 +1,5 @@
-//! Menueleiste (Spec „Layout“, „Plugin-Nahtstellen“): fuenf Menues, die
+//! Menueleiste (Spec „Layout“, „Plugin-Nahtstellen“): sechs Menues (N6:
+//! „Bibliothek“), die
 //! Eintraege kommen aus dem Befehlsbus (`MenuModel`), Klicks liefern die
 //! Befehls-ID, die die App ueber `CommandBus::dispatch` ausloest.
 
@@ -9,21 +10,24 @@ use super::{a11y, ids};
 use crate::commands::{CommandBus, CommandEnv};
 use crate::strings;
 
-/// Die fuenf Menues der Menueleiste (Spec „Layout“).
+/// Die Menues der Menueleiste (Spec „Layout“, N6 „Bibliothek“).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Menu {
     File,
     Edit,
     View,
+    /// N6: Menue „Bibliothek“ (Spec „Bibliothek: Aufbau“).
+    Library,
     Plugins,
     Help,
 }
 
 impl Menu {
-    pub const ALL: [Menu; 5] = [
+    pub const ALL: [Menu; 6] = [
         Menu::File,
         Menu::Edit,
         Menu::View,
+        Menu::Library,
         Menu::Plugins,
         Menu::Help,
     ];
@@ -33,6 +37,7 @@ impl Menu {
             Menu::File => strings::MENU_FILE,
             Menu::Edit => strings::MENU_EDIT,
             Menu::View => strings::MENU_VIEW,
+            Menu::Library => strings::MENU_LIBRARY,
             Menu::Plugins => strings::MENU_PLUGINS,
             Menu::Help => strings::MENU_HELP,
         }
@@ -43,6 +48,7 @@ impl Menu {
             Menu::File => ids::MENU_FILE,
             Menu::Edit => ids::MENU_EDIT,
             Menu::View => ids::MENU_VIEW,
+            Menu::Library => ids::MENU_LIBRARY,
             Menu::Plugins => ids::MENU_PLUGINS,
             Menu::Help => ids::MENU_HELP,
         }
@@ -80,7 +86,7 @@ const SEPARATOR_BEFORE: [&str; 3] = [
 /// plus Verlauf. Es gibt keine zweite Liste der Menueeintraege.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MenuModel {
-    menus: [Vec<MenuEntry>; 5],
+    menus: [Vec<MenuEntry>; 6],
 }
 
 impl MenuModel {
@@ -147,7 +153,7 @@ pub fn menu_items(ui: &mut Ui, menu: Menu, model: &MenuModel) -> Option<&'static
     out
 }
 
-/// Menueleiste mit allen fuenf Menues; liefert die Befehls-ID des geklickten
+/// Menueleiste mit allen Menues; liefert die Befehls-ID des geklickten
 /// Eintrags.
 pub fn show(ui: &mut Ui, model: &MenuModel) -> Option<&'static str> {
     egui::MenuBar::new()

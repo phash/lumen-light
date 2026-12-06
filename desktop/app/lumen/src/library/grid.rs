@@ -359,5 +359,14 @@ fn draw_tile(
             .max_rect(knopf_rect)
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
-    tile::action_buttons(&mut zeile, id, &r.file_name, false, f.active, out);
+    let bestaetigen = lib.confirm_delete() == Some(id);
+    tile::action_buttons(
+        &mut zeile,
+        id,
+        &r.file_name,
+        false,
+        f.active,
+        bestaetigen,
+        out,
+    );
 }

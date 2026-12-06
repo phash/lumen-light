@@ -70,6 +70,9 @@ pub fn geoeffnet() -> CatalogEvent {
     })
 }
 
+/// Haken auf die Abhaengigkeiten vor `LumenApp::new`.
+pub type DepsHook = Box<dyn FnOnce(&mut AppDeps<FakeRenderer>) + Send>;
+
 /// Aufbau-Optionen.
 pub struct Aufbau {
     pub groesse: egui::Vec2,
@@ -80,6 +83,9 @@ pub struct Aufbau {
     pub zeilen: HashMap<i64, ImageRow>,
     /// Cache-Datei fuer `thumbs_path` (echtes `thumbs.sqlite`).
     pub thumbs: Option<PathBuf>,
+    /// Vor `LumenApp::new` auf die Abhaengigkeiten angewandt (Dialog,
+    /// Dateimanager; Task 15).
+    pub deps: DepsHook,
 }
 
 impl Default for Aufbau {
@@ -90,6 +96,7 @@ impl Default for Aufbau {
             einstellungen: Box::new(|_| {}),
             zeilen: HashMap::new(),
             thumbs: None,
+            deps: Box::new(|_| {}),
         }
     }
 }
@@ -122,6 +129,7 @@ pub fn bibliothek_ids(ids: Vec<ImageId>, a: Aufbau) -> L {
         fake.set_thumbs_path(p.clone());
     }
     let mut port = Some(fake.port());
+    let mut deps_hook = Some(a.deps);
     let uhr2 = Arc::clone(&uhr);
     let h = Harness::builder()
         .with_size(a.groesse)
@@ -132,6 +140,9 @@ pub fn bibliothek_ids(ids: Vec<ImageId>, a: Aufbau) -> L {
             let (r, _handle) = FakeRenderer::new(&cc.egui_ctx);
             let mut deps = AppDeps::test(r, uhr2);
             deps.catalog = port.take();
+            if let Some(f) = deps_hook.take() {
+                f(&mut deps);
+            }
             LumenApp::new(cc, deps)
         });
     let mut l = L {
@@ -395,4 +406,105 @@ pub fn thumb_cache(
             .unwrap();
     }
     db
+}
+
+// ----- Task 15: Leisten und Zustaende -----
+
+impl L {
+    /// Letzte Abfrage (Quelle, Filter, Sticky).
+    pub fn letzte_query(&self) -> lumen_catalog::query::LibraryQuery {
+        self.fake
+            .calls()
+            .iter()
+            .rev()
+            .find_map(|c| match c {
+                Call::Query(q, _) => Some(q.clone()),
+                _ => None,
+            })
+            .expect("keine Abfrage")
+    }
+
+    pub fn zahl_queries(&self) -> usize {
+        self.fake.count(|c| matches!(c, Call::Query(..)))
+    }
+
+    /// Rechtecke aller Knoten mit diesem Namen (ohne Auswahlfelder).
+    fn rects_mit_text(&self, text: &str) -> Vec<egui::Rect> {
+        let t = text.to_owned();
+        self.h
+            .query_all(by().predicate(move |n| {
+                n.label().or_else(|| n.value()).as_deref() == Some(t.as_str())
+                    && n.role() != egui::accesskit::Role::ComboBox
+            }))
+            .map(|n| n.rect())
+            .collect()
+    }
+
+    /// Auswahlfeld oeffnen und die Option waehlen, die das Oeffnen neu
+    /// gebracht hat (gleichnamige Knoepfe der Kacheln bleiben aussen vor).
+    pub fn waehle(&mut self, feld: &str, option: &str) {
+        let vorher = self.rects_mit_text(option);
+        self.klick_id(feld);
+        self.laufen(1);
+        let neu: Vec<egui::Rect> = self
+            .rects_mit_text(option)
+            .into_iter()
+            .filter(|r| !vorher.contains(r))
+            .collect();
+        assert_eq!(
+            neu.len(),
+            1,
+            "Option {option:?} in {feld} nicht eindeutig: {neu:?}"
+        );
+        self.klick_mit(neu[0].center(), Modifiers::NONE, false);
+    }
+
+    /// Wert bzw. Text des Auswahlfelds.
+    pub fn feld_text(&self, feld: &str) -> String {
+        let n = by_test_id(&self.h, feld);
+        let a = n.accesskit_node();
+        a.value().unwrap_or_default()
+    }
+
+    /// `aria-pressed` eines Knopfs.
+    pub fn gedrueckt(&self, id: &str) -> bool {
+        by_test_id(&self.h, id).accesskit_node().toggled() == Some(egui::accesskit::Toggled::True)
+    }
+
+    pub fn ansage(&self) -> String {
+        self.text(lumen::ui::ids::LIBRARY_ANNOUNCE)
+    }
+
+    /// Ist der Knopf aus?
+    pub fn aus(&self, id: &str) -> bool {
+        by_test_id(&self.h, id).accesskit_node().is_disabled()
+    }
+}
+
+/// Ordnerknoten fuer `CatalogEvent::Folders`.
+pub fn ordner(
+    id: i64,
+    parent: Option<i64>,
+    name: &str,
+    n: usize,
+    offline: bool,
+) -> lumen_catalog::FolderNode {
+    lumen_catalog::FolderNode {
+        id: FolderId(id),
+        parent: parent.map(FolderId),
+        volume_id: VolumeId(1),
+        rel_path: name.to_owned(),
+        abs_path: PathBuf::from(format!("/fotos/{name}")),
+        name: name.to_owned(),
+        count_recursive: n,
+        is_root: parent.is_none(),
+        offline,
+    }
+}
+
+impl L {
+    /// Gibt es einen Knoten mit genau diesem Namen?
+    pub fn hat_text(&self, t: &str) -> bool {
+        self.h.query_all_by_label(t).next().is_some()
+    }
 }

@@ -100,6 +100,7 @@ pub fn run(args: cli::Args, env: lifecycle::StartEnv) -> eframe::Result {
                 restart_at: env.restart_at,
                 diag: env.diag,
                 catalog: open_catalog(&cc.egui_ctx),
+                reveal: Some(Arc::new(open_ui::SystemReveal)),
             };
             Ok(Box::new(LumenApp::new(cc, deps)))
         }),

@@ -67,10 +67,15 @@ use crate::events::{AppEvent, EventBus, OpenedImage};
 use crate::folder::{FolderList, NavDir, is_raw_ext};
 use crate::input::{self, AppFlags};
 use crate::io_worker::{IoJob, IoResult, IoWorker, Waker};
+use crate::library::batch_bar::{self, BatchAction};
+use crate::library::filter_bar::{self, FilterAction};
 use crate::library::pages::{self, PageAction};
+use crate::library::sources::{self, SourceAction, SourcesView};
+use crate::library::state::LibraryDialog;
 use crate::library::state::{CatalogPhase, LibraryState};
+use crate::library::states::{self, StateAction};
 use crate::library::tile::TileAction;
-use crate::library::{grid, list, navigation};
+use crate::library::{grid, import_ui, job_bar, list, navigation, remove};
 use crate::lifecycle::{
     LostPage, QUIT_WAIT_MS, QuitFlow, RestartDecision, decide, restart_env, unix_ms,
     write_pending_sync,
@@ -82,7 +87,7 @@ use crate::session::{
     Banner, BannerAction, BannerKind, OpenOrigin, RebuildTimer, Session, Stage, banner_cmd,
     proxy_rebuild_needed, raw_error_text,
 };
-use crate::settings::{Settings, SettingsWriter};
+use crate::settings::{LibrarySource, Settings, SettingsWriter};
 use crate::ui::mask_list::{MaskListAction, MaskListView};
 use crate::ui::overlay::{self, OverlayOutput};
 use crate::ui::panels::{Choice, CurveHost, CurveOps, Gesture, PanelHost, ParamView};
@@ -150,6 +155,19 @@ pub struct DialogMissing;
 /// kurzlebigen Thread (`lumen-dialog`), nie auf dem UI-Thread.
 pub trait FileDialogPort: Send + Sync {
     fn pick(&self, start: Option<PathBuf>) -> Result<Option<PathBuf>, DialogMissing>;
+    /// Ordnerwahl fuer „Ordner hinzufügen …“ (N6 Task 15); ohne eigene
+    /// Umsetzung wie „kein Dialog verfuegbar“.
+    fn pick_folder(&self, start: Option<PathBuf>) -> Result<Option<PathBuf>, DialogMissing> {
+        let _ = start;
+        Err(DialogMissing)
+    }
+}
+
+/// „Im Dateimanager zeigen“ (N6 Task 15, echt: `open_ui::SystemReveal` mit
+/// `xdg-open` bzw. `explorer` auf einem Hilfs-Thread). `reveal` kehrt sofort
+/// zurueck.
+pub trait FolderRevealPort: Send + Sync {
+    fn reveal(&self, path: &Path);
 }
 
 /// Alles, was die App von aussen bekommt. `proxy_edge_override` und
@@ -179,6 +197,8 @@ pub struct AppDeps<R> {
     /// Katalog (N6); `None` = ohne Bibliothek (Tests, Selbsttest), die App
     /// startet dann im Editor wie in N3.
     pub catalog: Option<Box<dyn CatalogPort>>,
+    /// „Im Dateimanager zeigen“; `None` = Menuepunkt tut nichts.
+    pub reveal: Option<Arc<dyn FolderRevealPort>>,
 }
 
 impl<R> AppDeps<R> {
@@ -199,6 +219,7 @@ impl<R> AppDeps<R> {
             restart_at: None,
             diag: None,
             catalog: None,
+            reveal: None,
         }
     }
 }
@@ -207,6 +228,10 @@ impl<R> AppDeps<R> {
 enum OpenUiResult {
     Dialog(Result<Option<PathBuf>, DialogMissing>),
     Drop(Option<PathBuf>),
+    /// Ordnerwahl „Ordner hinzufügen …“.
+    FolderDialog(Result<Option<PathBuf>, DialogMissing>),
+    /// Ablegen auf die Bibliothek: aufzunehmende Ordner.
+    DropFolders(import_ui::DropFolders),
 }
 
 /// Ordner des offenen Bildes und Position darin.
@@ -347,6 +372,7 @@ pub struct LumenApp<R: Renderer> {
     title: String,
     restart_spawner: Option<Box<dyn RestartSpawner>>,
     file_dialog: Option<Arc<dyn FileDialogPort>>,
+    reveal: Option<Arc<dyn FolderRevealPort>>,
     /// Weckt den UI-Thread (Worker, Dialog, Ablegen).
     waker: Waker,
     /// Ergebnisse der Dialog- und Ablege-Threads.
@@ -565,6 +591,7 @@ impl<R: Renderer> LumenApp<R> {
             title: strings::APP_NAME.to_owned(),
             restart_spawner: deps.restart_spawner,
             file_dialog: deps.file_dialog.map(Arc::from),
+            reveal: deps.reveal,
             waker,
             open_tx,
             open_rx,
@@ -686,6 +713,21 @@ impl<R: Renderer> LumenApp<R> {
                     self.library.request_open(id);
                 }
             }
+            cmd::IMPORT_ADD_FOLDER => self.start_folder_dialog(),
+            cmd::LIBRARY_RESCAN => self.rescan_source(),
+            cmd::LIBRARY_REMOVE_SELECTED => {
+                let ids: Vec<ImageId> = self
+                    .library
+                    .selection()
+                    .ids()
+                    .into_iter()
+                    .map(ImageId)
+                    .collect();
+                if !ids.is_empty() && !self.library.dialog_open() {
+                    self.library
+                        .set_dialog(Some(LibraryDialog::RemoveSelected(ids)));
+                }
+            }
             c if cmd::LIBRARY_RATE.contains(&c)
                 || cmd::LIBRARY_LABEL.contains(&c)
                 || matches!(
@@ -697,9 +739,22 @@ impl<R: Renderer> LumenApp<R> {
                     self.library_set_meta(vec![id], p);
                 }
             }
+            cmd::ESCAPE if self.library.dialog_open() => self.close_library_dialog(),
+            cmd::ESCAPE
+                if self.view == MainView::Library
+                    && !self.modal_open()
+                    && self.library.confirm_delete().is_some() =>
+            {
+                if let Some(id) = self.library.confirm_delete() {
+                    self.on_tile_action(TileAction::CancelRemove(id));
+                }
+            }
             cmd::ESCAPE if self.view == MainView::Library && !self.modal_open() => {
-                self.library.selection_mut().clear();
-                self.selection_changed();
+                if !self.library.selection().is_empty() {
+                    self.library.selection_mut().clear();
+                    self.library.announce(strings::SELECTION_CLEARED.to_owned());
+                    self.selection_changed();
+                }
             }
             cmd::ESCAPE => match escape_step(
                 false,
@@ -771,6 +826,7 @@ impl<R: Renderer> LumenApp<R> {
             || self.about_open
             || self.quit.dialog().is_some()
             || matches!(self.library.phase(), CatalogPhase::Corrupt { .. })
+            || self.library.dialog_open()
     }
 
     // ----- Hauptansicht und Katalog (N6) -----
@@ -853,8 +909,215 @@ impl<R: Renderer> LumenApp<R> {
                 self.selection_changed();
             }
             TileAction::Meta(id, p) => self.library_set_meta(vec![id], p),
-            // Bestaetigung und Entfernen: Task 15.
-            TileAction::Remove(_) => {}
+            TileAction::Remove(id) => {
+                self.library.set_active(id);
+                self.library.set_confirm_delete(Some(id));
+                self.library
+                    .request_widget_focus(ids::image_delete_confirm(id));
+            }
+            TileAction::ConfirmRemove(id) => {
+                let ziel = remove::focus_target_after_remove(self.library.ids(), id);
+                self.library.set_confirm_delete(None);
+                if let Some(n) = remove::focus_after_remove(self.library.ids(), id) {
+                    self.library.set_active(n);
+                }
+                self.remove_images(vec![id]);
+                self.library.request_widget_focus(ziel);
+            }
+            TileAction::CancelRemove(id) => {
+                self.library.set_confirm_delete(None);
+                self.library.request_widget_focus(ids::image_delete(id));
+            }
+        }
+    }
+
+    // ----- Leisten, Entfernen, Import (N6 Task 15) -----
+
+    /// Bilder aus dem Katalog entfernen (O2 = a): Antwort `MetaDone` +
+    /// `ImagesRemoved`; Ansage sofort.
+    fn remove_images(&mut self, ids: Vec<ImageId>) {
+        let Some(port) = self.catalog.as_deref() else {
+            return;
+        };
+        if ids.is_empty() {
+            return;
+        }
+        let n = ids.len();
+        let req = self.library.next_req();
+        port.remove_images(ids, req);
+        self.library.announce(remove::removed_text(n));
+    }
+
+    /// Esc bzw. Abbrechen im offenen Bibliotheks-Dialog.
+    fn close_library_dialog(&mut self) {
+        let d = self.library.dialog().cloned();
+        self.library.set_dialog(None);
+        if let Some(LibraryDialog::RemoveFolder(id)) = d {
+            self.library.request_widget_focus(ids::folder_menu(id));
+        }
+    }
+
+    /// Filter, Sortierung oder Quelle geaendert: neue Abfrage (neue
+    /// Generation), Sticky leer.
+    fn library_refilter(&mut self) {
+        self.library.clear_sticky();
+        self.library_requery();
+    }
+
+    fn set_library_source(&mut self, src: LibrarySource) {
+        if self.settings.library.source != src {
+            self.update_settings(|s| s.library.source = src);
+        }
+        self.library_refilter();
+    }
+
+    /// F5 / `builtin.library.rescan`: Ordner-Quelle neu einlesen, sonst
+    /// alle eingehaengten Wurzeln.
+    fn rescan_source(&mut self) {
+        let Some(port) = self.catalog.as_deref() else {
+            return;
+        };
+        let ordner = match self.settings.library.source {
+            LibrarySource::Folder(id) => vec![lumen_catalog::FolderId(id)],
+            _ => self.library.online_roots(),
+        };
+        for f in ordner {
+            port.rescan_folder(f);
+        }
+    }
+
+    /// Ordner aufnehmen; liegt er auf einer Karte und `link_card` fehlt,
+    /// erst der Hinweis (A23).
+    fn import_folder_path(&mut self, root: PathBuf, link_card: bool) {
+        if !link_card && self.library.card_root_for(&root).is_some() {
+            if !self.library.dialog_open() {
+                self.library.set_dialog(Some(LibraryDialog::CardHint(root)));
+            }
+            return;
+        }
+        let Some(port) = self.catalog.as_deref() else {
+            return;
+        };
+        let job = port.import_folder(root.clone());
+        self.library.note_import_started(job, root);
+    }
+
+    /// Ordnerwahl fuer „Ordner hinzufügen …“ auf einem eigenen Thread.
+    fn start_folder_dialog(&mut self) {
+        if self.catalog.is_none() || self.dialog_open {
+            return;
+        }
+        let start = self.settings.import.photo_root.clone();
+        let gestartet = match self.file_dialog.clone() {
+            Some(d) => self.spawn_open_ui("lumen-dialog", move || {
+                let r =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| d.pick_folder(start)));
+                OpenUiResult::FolderDialog(r.unwrap_or(Err(DialogMissing)))
+            }),
+            None => false,
+        };
+        if gestartet {
+            self.dialog_open = true;
+        } else {
+            self.dialog_missing();
+        }
+    }
+
+    fn on_filter_action(&mut self, a: FilterAction) {
+        match a {
+            FilterAction::Filter(f) => {
+                self.update_settings(|s| s.library.filter = f);
+                self.library_refilter();
+            }
+            FilterAction::View(v) => self.update_settings(|s| s.library.view = v),
+            FilterAction::TileSize(t) => {
+                self.update_settings(|s| s.library.tile_size = clamp_tile(t));
+            }
+        }
+    }
+
+    fn on_source_action(&mut self, a: SourceAction) {
+        match a {
+            SourceAction::Select(src) => self.set_library_source(src),
+            SourceAction::Toggle(id) => {
+                if !self.library.expanded.remove(&id) {
+                    self.library.expanded.insert(id);
+                }
+            }
+            SourceAction::Menu(id) => {
+                self.library.folder_menu = (self.library.folder_menu != Some(id)).then_some(id);
+            }
+            SourceAction::Rescan(id) => {
+                self.library.folder_menu = None;
+                if let Some(port) = self.catalog.as_deref() {
+                    port.rescan_folder(id);
+                }
+            }
+            SourceAction::Reveal(id) => {
+                self.library.folder_menu = None;
+                let pfad = self
+                    .library
+                    .folders()
+                    .iter()
+                    .find(|f| f.id == id)
+                    .map(|f| f.abs_path.clone());
+                if let (Some(r), Some(p)) = (self.reveal.as_deref(), pfad) {
+                    r.reveal(&p);
+                }
+            }
+            SourceAction::Remove(id) => {
+                self.library.folder_menu = None;
+                self.library
+                    .set_dialog(Some(LibraryDialog::RemoveFolder(id)));
+            }
+            SourceAction::AddFolder => {
+                self.dispatch(cmd::IMPORT_ADD_FOLDER);
+            }
+            SourceAction::CardImport => {
+                self.dispatch(cmd::IMPORT_CARD);
+            }
+        }
+    }
+
+    fn on_state_action(&mut self, a: StateAction) {
+        match a {
+            StateAction::AddFolder => {
+                self.dispatch(cmd::IMPORT_ADD_FOLDER);
+            }
+            StateAction::CardImport => {
+                self.dispatch(cmd::IMPORT_CARD);
+            }
+            StateAction::ResetFilter => {
+                let f = filter_bar::reset(&self.settings.library.filter);
+                self.on_filter_action(FilterAction::Filter(f));
+            }
+            StateAction::Retry => self.library_refilter(),
+            StateAction::Shortcuts => {
+                self.dispatch(cmd::HELP_SHORTCUTS);
+            }
+            StateAction::ToggleSources => {
+                self.library.sources_open = !self.library.sources_open;
+            }
+        }
+    }
+
+    fn on_batch_action(&mut self, a: BatchAction) {
+        match a {
+            BatchAction::Meta(p) => {
+                let ids: Vec<ImageId> = self
+                    .library
+                    .selection()
+                    .ids()
+                    .into_iter()
+                    .map(ImageId)
+                    .collect();
+                self.library_set_meta(ids, p);
+            }
+            BatchAction::Clear => {
+                self.library.selection_mut().clear();
+                self.library.announce(strings::SELECTION_CLEARED.to_owned());
+                self.selection_changed();
+            }
         }
     }
 
@@ -1001,6 +1264,13 @@ impl<R: Renderer> LumenApp<R> {
                 self.library.set_corrupt_backup(backup);
             }
         }
+        if self.library.take_source_reset() {
+            // Gespeicherter Ordner fehlt: „Alle Fotos“, Einstellung ueberschrieben.
+            self.set_library_source(LibrarySource::All);
+        }
+        let Some(port) = self.catalog.as_deref() else {
+            return;
+        };
         if self.library.is_open() {
             self.library
                 .start_thumb_io(port.thumbs_path(), Arc::clone(&self.waker));
@@ -1929,7 +2199,16 @@ impl<R: Renderer> LumenApp<R> {
                 .map(|f| f.path().to_path_buf())
                 .collect()
         });
-        if !pfade.is_empty() {
+        if pfade.is_empty() {
+            return;
+        }
+        // Bibliothek: Ordner bzw. Elternordner abgelegter Bilder aufnehmen
+        // (A57); das Dateisystem liest der Hilfs-Thread.
+        if self.view == MainView::Library && self.library.is_open() {
+            self.spawn_open_ui("lumen-drop", move || {
+                OpenUiResult::DropFolders(import_ui::folders_for_drop(&pfade))
+            });
+        } else {
             self.spawn_open_ui("lumen-drop", move || {
                 OpenUiResult::Drop(first_openable(&pfade))
             });
@@ -1948,6 +2227,23 @@ impl<R: Renderer> LumenApp<R> {
             }
             OpenUiResult::Drop(Some(p)) => self.open(p),
             OpenUiResult::Drop(None) => {}
+            OpenUiResult::FolderDialog(r) => {
+                self.dialog_open = false;
+                match r {
+                    Ok(Some(p)) => self.import_folder_path(p, false),
+                    Ok(None) => {}
+                    Err(DialogMissing) => self.dialog_missing(),
+                }
+            }
+            OpenUiResult::DropFolders(d) => {
+                if d.from_files > 0 {
+                    self.library
+                        .announce(import_ui::folders_announce(d.folders.len()));
+                }
+                for f in d.folders {
+                    self.import_folder_path(f, false);
+                }
+            }
         }
     }
 
@@ -3910,15 +4206,56 @@ impl<R: Renderer> LumenApp<R> {
         }
     }
 
-    /// Bibliotheks-Ansicht (Task 12: Laden, Ueberschrift, Fehlerseiten;
-    /// Raster/Liste und Leisten ab Task 14/15).
+    /// Bibliotheks-Ansicht: Jobleiste unten, Quellenleiste links, Kopf,
+    /// Filter- und Stapelleiste, Hinweise, Leerzustaende bzw. Raster/Liste
+    /// (Spec N6 „Bibliothek: Aufbau“). Aktionen laufen nach dem Zeichnen.
     fn draw_library(&mut self, ui: &mut egui::Ui, menu: Option<&'static str>) {
         let mut aktion = None;
         let mut kacheln = Vec::new();
+        let mut job_abbruch = Vec::new();
+        let mut quelle = None;
+        let mut zustand = None;
+        let mut filter = None;
+        let mut stapel = None;
         let now = self.clock.now();
         let liste = self.settings.library.view == LibraryView::List;
         let kachel = clamp_tile(self.settings.library.tile_size);
+        let einstellungen = self.settings.library.clone();
+        let offen = matches!(self.library.phase(), CatalogPhase::Open);
+        let fenster_w = ui.ctx().content_rect().width();
         let lib = &mut self.library;
+        if offen && lib.jobs().next().is_some() {
+            egui::Panel::bottom("lumen-job-bar")
+                .exact_size(job_bar::BAR_H)
+                .resizable(false)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(theme::STONE_900)
+                        .inner_margin(egui::Margin::symmetric(16, 4)),
+                )
+                .show(ui, |ui| job_abbruch = job_bar::show(ui, lib.jobs()));
+        }
+        if offen && lib.sources_open && fenster_w >= sources::MIN_WINDOW_W {
+            egui::Panel::left("lumen-sources")
+                .exact_size(sources::WIDTH)
+                .resizable(false)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(theme::STONE_900)
+                        .inner_margin(egui::Margin::same(12)),
+                )
+                .show(ui, |ui| {
+                    let v = SourcesView {
+                        current: einstellungen.source,
+                        counts: lib.source_counts(),
+                        folders: lib.folders(),
+                        expanded: &lib.expanded,
+                        menu: lib.folder_menu,
+                        has_card: !lib.cards().is_empty(),
+                    };
+                    quelle = sources::show(ui, &v);
+                });
+        }
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
@@ -3931,17 +4268,81 @@ impl<R: Renderer> LumenApp<R> {
                     pages::loading(ui);
                 }
                 CatalogPhase::Open => {
-                    pages::heading(ui);
+                    // Breite vor den Leisten: zu schmale Fenster lassen die
+                    // Leisten ueberstehen, das Raster nicht.
+                    let breite = ui.available_width();
+                    let aktiv = einstellungen.filter.is_active();
+                    let (gefiltert, gesamt) = lib.totals();
+                    let zaehler = lib
+                        .loaded()
+                        .then(|| states::count_text(gefiltert, gesamt, aktiv));
+                    zustand = states::head(ui, zaehler, lib.sources_open);
                     let area = ui.available_rect_before_wrap();
                     announce::show_library(ui, area, lib.announcement());
-                    if let Some(e) = lib.last_error() {
-                        pages::error_alert(ui, e);
+                    if filter_bar::visible(lib.loaded(), lib.ids().len(), &einstellungen.filter) {
+                        ui.add_space(4.0);
+                        filter =
+                            filter_bar::show(ui, &einstellungen.filter, einstellungen.view, kachel);
                     }
-                    kacheln = if liste {
-                        list::show_list(ui, lib, now)
+                    // Stapelleiste: Platz fest reserviert (kein Springen).
+                    let n = lib.selection().len();
+                    let (rect, _) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), batch_bar::BAR_H),
+                        egui::Sense::hover(),
+                    );
+                    if n > 0 {
+                        let ids: Vec<ImageId> =
+                            lib.selection().ids().into_iter().map(ImageId).collect();
+                        let c = batch_bar::common(lib, &ids);
+                        let mut zeile = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(rect)
+                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                        );
+                        stapel = batch_bar::show(&mut zeile, n, c, &mut lib.batch_picker);
+                    }
+                    if let Some(h) = lib.hidden_notice() {
+                        states::hidden_notice(ui, h);
+                    }
+                    if let Some(e) = lib.last_error().map(str::to_owned)
+                        && let Some(a) = states::error(ui, &e, lib.load_failed())
+                    {
+                        zustand = Some(a);
+                    }
+                    let leer = states::empty_kind(
+                        lib.loaded(),
+                        lib.load_failed(),
+                        lib.ids().len(),
+                        aktiv,
+                        einstellungen.source == LibrarySource::All,
+                        lib.source_counts().all,
+                    );
+                    if let Some(k) = leer {
+                        lib.clear_layout();
+                        if let Some(a) = states::empty(ui, k, !lib.cards().is_empty()) {
+                            zustand = Some(a);
+                        }
+                    } else if lib.load_failed() {
+                        lib.clear_layout();
                     } else {
-                        grid::show_grid(ui, lib, kachel, now)
-                    };
+                        // Eigene Flaeche mit der Breite vor den Leisten
+                        // (ueberstehende Leisten verbreitern das Raster nicht).
+                        let rest = egui::Rect::from_min_size(
+                            ui.cursor().min,
+                            egui::vec2(breite, ui.available_height()),
+                        );
+                        let mut flaeche = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(rest)
+                                .layout(egui::Layout::top_down(egui::Align::Min)),
+                        );
+                        kacheln = if liste {
+                            list::show_list(&mut flaeche, lib, now)
+                        } else {
+                            grid::show_grid(&mut flaeche, lib, kachel, now)
+                        };
+                        ui.advance_cursor_after_rect(flaeche.min_rect());
+                    }
                 }
                 CatalogPhase::Failed(e) => {
                     lib.clear_layout();
@@ -3949,8 +4350,35 @@ impl<R: Renderer> LumenApp<R> {
                 }
                 CatalogPhase::Corrupt { .. } => lib.clear_layout(),
             });
+        // Fokuswunsch (Entfernen, Abbrechen): bis das Ziel ihn hat.
+        if let Some(t) = self.library.take_focus_try() {
+            let id = crate::library::tile_widgets::widget_id(&t);
+            if ui.ctx().memory(|m| m.has_focus(id)) {
+                self.library.focus_reached();
+            } else {
+                ui.ctx().memory_mut(|m| m.request_focus(id));
+                ui.ctx().request_repaint();
+            }
+        }
         for a in kacheln {
             self.on_tile_action(a);
+        }
+        for j in job_abbruch {
+            if let Some(port) = self.catalog.as_deref() {
+                port.cancel(j);
+            }
+        }
+        if let Some(a) = quelle {
+            self.on_source_action(a);
+        }
+        if let Some(a) = filter {
+            self.on_filter_action(a);
+        }
+        if let Some(a) = stapel {
+            self.on_batch_action(a);
+        }
+        if let Some(a) = zustand {
+            self.on_state_action(a);
         }
         if let Some(c) = menu {
             self.dispatch(c);
@@ -3959,6 +4387,82 @@ impl<R: Renderer> LumenApp<R> {
             self.on_page_action(a);
         }
         self.draw_dialogs(ui);
+        self.draw_library_dialog(ui.ctx());
+    }
+
+    /// Offener Bibliotheks-Dialog (Entfernen, Karten-Hinweis, Import-Fehler).
+    fn draw_library_dialog(&mut self, ctx: &egui::Context) {
+        let Some(d) = self.library.dialog().cloned() else {
+            return;
+        };
+        match d {
+            LibraryDialog::RemoveSelected(sel) => {
+                let text = remove::remove_selected_text(sel.len());
+                match remove::confirm_dialog(
+                    ctx,
+                    "selected",
+                    &text,
+                    Some(strings::REMOVE_SELECTED_HINT),
+                    (
+                        Some(ids::REMOVE_SELECTED_DIALOG),
+                        ids::REMOVE_SELECTED_CONFIRM,
+                        ids::REMOVE_SELECTED_CANCEL,
+                    ),
+                ) {
+                    Some(true) => {
+                        self.library.set_dialog(None);
+                        self.library.selection_mut().clear();
+                        self.selection_changed();
+                        self.remove_images(sel);
+                        self.library
+                            .request_widget_focus(ids::LIBRARY_HEADING.to_owned());
+                    }
+                    Some(false) => self.close_library_dialog(),
+                    None => {}
+                }
+            }
+            LibraryDialog::RemoveFolder(id) => {
+                let Some(f) = self.library.folders().iter().find(|f| f.id == id).cloned() else {
+                    self.library.set_dialog(None);
+                    return;
+                };
+                let text = sources::remove_folder_text(&f.name, f.count_recursive);
+                let ok = ids::folder_remove_confirm(id);
+                let ab = ids::folder_remove_cancel(id);
+                match remove::confirm_dialog(ctx, "folder", &text, None, (None, &ok, &ab)) {
+                    Some(true) => {
+                        self.library.set_dialog(None);
+                        if let Some(port) = self.catalog.as_deref() {
+                            let req = self.library.next_req();
+                            port.remove_folder(id, req);
+                        }
+                        if self.settings.library.source == LibrarySource::Folder(id.0) {
+                            self.set_library_source(LibrarySource::All);
+                        }
+                        self.library
+                            .request_widget_focus(ids::LIBRARY_HEADING.to_owned());
+                    }
+                    Some(false) => self.close_library_dialog(),
+                    None => {}
+                }
+            }
+            LibraryDialog::CardHint(p) => match import_ui::card_hint(ctx) {
+                Some(import_ui::CardHintAnswer::Link) => {
+                    self.library.set_dialog(None);
+                    self.import_folder_path(p, true);
+                }
+                Some(import_ui::CardHintAnswer::Copy) => {
+                    self.library.set_dialog(None);
+                    self.dispatch(cmd::IMPORT_CARD);
+                }
+                None => {}
+            },
+            LibraryDialog::ImportResult(sum) => {
+                if import_ui::import_result(ctx, &sum) {
+                    self.library.set_dialog(None);
+                }
+            }
+        }
     }
 
     /// Zeichnet einen Frame (`ui()`).

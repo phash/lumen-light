@@ -167,6 +167,35 @@ pub fn color_label_picker(
     focusable: bool,
     state: &mut PickerState,
 ) -> Option<Option<ColorLabel>> {
+    color_label_picker_opts(
+        ui,
+        prefix,
+        value,
+        focusable,
+        state,
+        PickerOptions::default(),
+    )
+}
+
+/// Optionen des Farblabel-Menues (Web `triggerLabel`, `menuBelow`; Task 15,
+/// Stapelleiste).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PickerOptions<'a> {
+    /// Fester Name des Ausloesers statt „Farblabel: …“.
+    pub trigger_label: Option<&'a str>,
+    /// Menue unter statt ueber dem Ausloeser.
+    pub menu_below: bool,
+}
+
+/// `color_label_picker` mit Optionen.
+pub fn color_label_picker_opts(
+    ui: &mut Ui,
+    prefix: &str,
+    value: Option<Option<ColorLabel>>,
+    focusable: bool,
+    state: &mut PickerState,
+    opts: PickerOptions<'_>,
+) -> Option<Option<ColorLabel>> {
     let ctx = ui.ctx().clone();
     let menu_test_id = ids::meta_label_menu(prefix);
     let popup_id = widget_id(&menu_test_id);
@@ -185,6 +214,7 @@ pub fn color_label_picker(
             strings::META_LABEL_CHOOSE.to_owned(),
         ),
     };
+    let name = opts.trigger_label.map_or(name, str::to_owned);
     let trigger_test_id = ids::meta_label(prefix);
     let trigger = tile_widgets::button(
         ui,
@@ -217,11 +247,23 @@ pub fn color_label_picker(
     }
 
     let mut out = None;
-    // Ueber dem Ausloeser, rechtsbuendig (`bottom-full right-0 mb-1`).
+    // Ueber dem Ausloeser, rechtsbuendig (`bottom-full right-0 mb-1`);
+    // `menuBelow`: darunter, linksbuendig (`top-full left-0 mt-1`).
+    let (pivot, pos) = if opts.menu_below {
+        (
+            Align2::LEFT_TOP,
+            trigger.rect.left_bottom() + vec2(0.0, 4.0),
+        )
+    } else {
+        (
+            Align2::RIGHT_BOTTOM,
+            trigger.rect.right_top() - vec2(0.0, 4.0),
+        )
+    };
     let area = egui::Area::new(popup_id)
         .order(Order::Foreground)
-        .pivot(Align2::RIGHT_BOTTOM)
-        .fixed_pos(trigger.rect.right_top() - vec2(0.0, 4.0))
+        .pivot(pivot)
+        .fixed_pos(pos)
         .show(&ctx, |ui| {
             Frame::new()
                 .fill(theme::STONE_900)

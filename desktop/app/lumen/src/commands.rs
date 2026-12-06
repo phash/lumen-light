@@ -142,10 +142,20 @@ impl CommandBus {
     pub fn builtin() -> Self {
         use CommandContext::{Editor, Global};
         // (id, Titel, Menue, Kontext, braucht Bild, braucht bearbeitbares Bild)
-        let tabelle: [Zeile; 37] = [
+        let tabelle: [Zeile; 38] = [
             (
                 cmd::FILE_OPEN,
                 strings::MENU_FILE_OPEN,
+                Some(strings::MENU_FILE),
+                Global,
+                false,
+                false,
+            ),
+            // N6 Task 15: „Datei → Ordner hinzufügen …“ (Strg+Umschalt+I);
+            // ohne Katalog tut der Befehl nichts.
+            (
+                cmd::IMPORT_ADD_FOLDER,
+                strings::MENU_FILE_ADD_FOLDER,
                 Some(strings::MENU_FILE),
                 Global,
                 false,
@@ -475,6 +485,25 @@ impl CommandBus {
                 id,
                 title,
                 menu_path: None,
+                context: CommandContext::Library,
+                enabled_when: None,
+                needs_editable: false,
+                source: CommandSource::Builtin,
+            })
+            .expect("eingebaute Befehle sind eindeutig");
+        }
+        // Menue „Bibliothek“ (Plan N6 Task 15): F5 und Stapel-Entfernen.
+        for (id, title) in [
+            (cmd::LIBRARY_RESCAN, strings::CMD_LIBRARY_RESCAN),
+            (
+                cmd::LIBRARY_REMOVE_SELECTED,
+                strings::CMD_LIBRARY_REMOVE_SELECTED,
+            ),
+        ] {
+            bus.register(Command {
+                id,
+                title,
+                menu_path: Some(strings::MENU_LIBRARY),
                 context: CommandContext::Library,
                 enabled_when: None,
                 needs_editable: false,

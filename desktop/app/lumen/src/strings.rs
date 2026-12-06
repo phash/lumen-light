@@ -373,6 +373,8 @@ ui_strings! {
 
     // ----- Dateidialog -----
     DIALOG_TITLE = "Bild öffnen";
+    /// Ordnerwahl „Ordner hinzufügen …“ (N6 Task 15).
+    DIALOG_FOLDER_TITLE = "Ordner zum Katalog hinzufügen";
     DIALOG_FILTER_IMAGES = "Bilder";
     DIALOG_FILTER_ALL = "Alle Dateien";
 
@@ -514,4 +516,138 @@ ui_strings! {
     CMD_LIBRARY_FLAG_NONE = "Markierung entfernen";
     CMD_LIBRARY_OPEN_EDITOR = "Im Editor öffnen";
     CMD_LIBRARY_SELECT_ALL = "Alle auswählen";
+
+    // ----- Bibliothek: Leisten, Zustaende, Import (N6 Task 15) -----
+    // Filterleiste (`FilterBar.tsx`, Texte exakt wie im Web).
+    /// Name von `library-filter-bar`.
+    FILTER_BAR_LABEL = "Filter";
+    FILTER_RATING_CAPTION = "Bewertung";
+    FILTER_RATING_ALL = "Alle";
+    FILTER_RATING_1 = "ab 1 Stern";
+    FILTER_RATING_2 = "ab 2 Sternen";
+    FILTER_RATING_3 = "ab 3 Sternen";
+    FILTER_RATING_4 = "ab 4 Sternen";
+    FILTER_RATING_5 = "5 Sterne";
+    FILTER_LABEL_CAPTION = "Farblabel";
+    FILTER_LABEL_NONE = "Ohne Label";
+    FILTER_LABEL_NONE_TOOLTIP = "Bilder ohne Farblabel";
+    FILTER_FLAG_CAPTION = "Markierung";
+    FILTER_FLAG_ALL = "Alle";
+    FILTER_FLAG_PICK = "Ausgewählt";
+    FILTER_FLAG_NONE = "Ohne Markierung";
+    FILTER_FLAG_REJECT = "Abgelehnt";
+    FILTER_SORT_CAPTION = "Sortierung";
+    SORT_CREATED_DESC = "Neueste zuerst";
+    SORT_CREATED_ASC = "Älteste zuerst";
+    SORT_RATING_DESC = "Beste Bewertung";
+    SORT_NAME_ASC = "Dateiname A–Z";
+    FILTER_RESET = "Filter zurücksetzen";
+    /// Gruppe Raster/Liste.
+    VIEW_GROUP = "Ansicht";
+    VIEW_GRID = "Raster";
+    VIEW_LIST = "Liste";
+    /// Regler `library-tile-size` (A33).
+    TILE_SIZE = "Kachelgröße";
+    // Kopf der Bibliothek.
+    /// Zaehler: „1 Bild“ bzw. „10 412“ + „ Bilder“, gefiltert „37“ + „ von “ + „10 412“.
+    COUNT_ONE = "1 Bild";
+    COUNT_SUFFIX = " Bilder";
+    COUNT_OF = " von ";
+    /// Knopf `library-shortcuts-open` (`Library.tsx:394-407`).
+    SHORTCUTS_OPEN = "Tastenkürzel";
+    SHORTCUTS_KEY = "?";
+    // Quellenleiste.
+    SOURCES_TITLE = "Quellen";
+    /// Name von `library-sources-toggle`.
+    SOURCES_TOGGLE = "Quellen ein- oder ausblenden";
+    SOURCE_ALL = "Alle Fotos";
+    SOURCE_LAST_IMPORT = "Letzter Import";
+    SOURCE_MISSING = "Fehlende Dateien";
+    SOURCES_FOLDERS = "Ordner";
+    /// Hinter dem Ordnernamen bei ausgehaengtem Laufwerk.
+    FOLDER_OFFLINE_SUFFIX = " (offline)";
+    FOLDER_EXPAND = "Aufklappen";
+    FOLDER_COLLAPSE = "Zuklappen";
+    /// Menueknopf je Ordner: Zeichen und Name „Aktionen für „Fotos““.
+    FOLDER_MENU_GLYPH = "…";
+    FOLDER_MENU_PREFIX = "Aktionen für „";
+    QUOTE_CLOSE = "“";
+    FOLDER_RESCAN = "Neu einlesen";
+    FOLDER_REVEAL = "Im Dateimanager zeigen";
+    FOLDER_REMOVE = "Aus Katalog entfernen …";
+    /// Bestaetigung: „Ordner „Fotos“ mit 10 300 Bildern aus dem Katalog entfernen? …“.
+    FOLDER_REMOVE_PREFIX = "Ordner „";
+    FOLDER_REMOVE_MIDDLE = "“ mit ";
+    FOLDER_REMOVE_ONE_IMAGE = "1 Bild";
+    FOLDER_REMOVE_IMAGES_SUFFIX = " Bildern";
+    FOLDER_REMOVE_SUFFIX = " aus dem Katalog entfernen? Dateien und Bearbeitungsdateien bleiben auf der Platte. Bewertungen gehen verloren, wenn sie nicht in XMP stehen.";
+    REMOVE_CONFIRM = "Entfernen";
+    REMOVE_CANCEL = "Abbrechen";
+    IMPORT_FOLDER_OPEN = "Ordner hinzufügen …";
+    CARD_IMPORT_OPEN = "Von Karte importieren …";
+    // Stapelleiste (`Library.tsx`, `batch-meta`).
+    /// Gruppe „Auswahl (12) bewerten“.
+    BATCH_GROUP_PREFIX = "Auswahl (";
+    BATCH_GROUP_SUFFIX = ") bewerten";
+    BATCH_CAPTION = "Auswahl:";
+    BATCH_LABEL_TRIGGER = "Farblabel für Auswahl";
+    BATCH_CLEAR = "Auswahl aufheben";
+    /// Ansage nach Esc bzw. „Auswahl aufheben“.
+    SELECTION_CLEARED = "Auswahl aufgehoben";
+    // Leer-, Lade- und Fehlerzustaende.
+    LIBRARY_EMPTY = "Noch keine Bilder im Katalog.";
+    LIBRARY_FILTER_EMPTY = "Keine Bilder passen zu diesem Filter.";
+    LIBRARY_SOURCE_EMPTY = "In diesem Ordner sind keine Bilder.";
+    LIBRARY_RETRY = "Erneut versuchen";
+    /// Ladefehler (`library-error`), danach der Grund.
+    LIBRARY_LOAD_FAILED_PREFIX = "Bilder konnten nicht geladen werden: ";
+    HIDDEN_NOTICE_ONE = "1 importiertes Bild ist durch den Filter ausgeblendet.";
+    /// „12“ + dieser Text.
+    HIDDEN_NOTICE_SUFFIX = " importierte Bilder sind durch den Filter ausgeblendet.";
+    // Jobleiste.
+    /// Name von `job-bar`.
+    JOB_BAR_LABEL = "Laufende Aufgaben";
+    JOB_CANCEL = "Abbrechen";
+    /// Fortschritt „312/1 000“: Trenner.
+    JOB_PROGRESS_SEP = "/";
+    /// Fortschritt ohne bekannte Gesamtzahl.
+    JOB_PROGRESS_UNKNOWN = " …";
+    // Entfernen (O2 = a, A55).
+    IMAGE_DELETE_CONFIRM = "Aus Katalog entfernen?";
+    IMAGE_DELETE_CANCEL = "Abbrechen";
+    /// Menue „Bibliothek → Auswahl aus Katalog entfernen …“.
+    CMD_LIBRARY_REMOVE_SELECTED = "Auswahl aus Katalog entfernen …";
+    REMOVE_SELECTED_ONE = "1 Bild aus dem Katalog entfernen?";
+    /// „12“ + dieser Text.
+    REMOVE_SELECTED_SUFFIX = " Bilder aus dem Katalog entfernen?";
+    REMOVE_SELECTED_HINT = "Dateien, .lumen- und .xmp-Dateien bleiben auf der Platte.";
+    // Menue „Bibliothek“ und Import.
+    MENU_LIBRARY = "Bibliothek";
+    MENU_FILE_ADD_FOLDER = "Ordner hinzufügen …";
+    CMD_LIBRARY_RESCAN = "Neu einlesen";
+    /// Ablegen von Bilddateien: „1 Ordner wird …“ / „2“ + Suffix.
+    IMPORT_FOLDERS_ONE = "1 Ordner wird in den Katalog aufgenommen.";
+    IMPORT_FOLDERS_SUFFIX = " Ordner werden in den Katalog aufgenommen.";
+    IMPORT_ALREADY = "Dieser Ordner ist schon im Katalog. Er wird neu eingelesen.";
+    IMPORT_CARD_HINT = "Dateien auf der Karte werden nur verknüpft, nicht kopiert. Zum Kopieren „Von Karte importieren“ verwenden.";
+    IMPORT_CARD_LINK = "Trotzdem verknüpfen";
+    IMPORT_CARD_COPY = "Von Karte importieren";
+    /// „Import fertig: 1 000 Bilder, 3 übersprungen, 1 Fehler.“ in Teilen.
+    IMPORT_DONE_PREFIX = "Import fertig: ";
+    IMPORT_DONE_SKIPPED_SUFFIX = " übersprungen";
+    IMPORT_DONE_FAILED_SUFFIX = " Fehler";
+    IMPORT_DONE_END = ".";
+    IMPORT_UNSUPPORTED_ONE = "1 Datei mit nicht unterstütztem Namen übersprungen";
+    /// „3“ + dieser Text.
+    IMPORT_UNSUPPORTED_SUFFIX = " Dateien mit nicht unterstütztem Namen übersprungen";
+    /// Dialog `import-result`.
+    IMPORT_RESULT_TITLE = "Import: nicht alle Dateien gelesen";
+    /// „… und 12“ + „ weitere“.
+    IMPORT_RESULT_MORE_PREFIX = "… und ";
+    IMPORT_RESULT_MORE_SUFFIX = " weitere";
+    /// Trenner Pfad – Grund.
+    IMPORT_RESULT_SEP = " – ";
+    /// Ansage nach dem Entfernen: „1 Bild aus dem Katalog entfernt.“ / „12“ + Suffix.
+    REMOVED_ONE = "1 Bild aus dem Katalog entfernt.";
+    REMOVED_SUFFIX = " Bilder aus dem Katalog entfernt.";
 }

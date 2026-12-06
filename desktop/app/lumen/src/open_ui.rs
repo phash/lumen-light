@@ -246,6 +246,43 @@ impl FileDialogPort for RfdDialog {
         }
         Ok(d.pick_file())
     }
+
+    fn pick_folder(&self, start: Option<PathBuf>) -> Result<Option<PathBuf>, DialogMissing> {
+        let portal = cfg!(target_os = "linux") && portal_usable(&PortalEnv::from_env());
+        if !dialog_backend_present(portal, zenity_on_path()) {
+            return Err(DialogMissing);
+        }
+        let mut d = rfd::FileDialog::new().set_title(strings::DIALOG_FOLDER_TITLE);
+        if let Some(s) = start {
+            d = d.set_directory(s);
+        }
+        if let Some(p) = &self.parent {
+            d = d.set_parent(p);
+        }
+        Ok(d.pick_folder())
+    }
+}
+
+/// „Im Dateimanager zeigen“: `xdg-open` (Linux) bzw. `explorer` (Windows)
+/// auf einem kurzlebigen Thread, der auf das Ende wartet (keine Zombies).
+pub struct SystemReveal;
+
+impl crate::app::FolderRevealPort for SystemReveal {
+    fn reveal(&self, path: &Path) {
+        let path = path.to_path_buf();
+        let _ = std::thread::Builder::new()
+            .name("lumen-reveal".into())
+            .spawn(move || {
+                let prog = if cfg!(windows) {
+                    "explorer"
+                } else {
+                    "xdg-open"
+                };
+                if let Err(e) = std::process::Command::new(prog).arg(&path).status() {
+                    eprintln!("{prog}: {e}");
+                }
+            });
+    }
 }
 
 #[cfg(test)]

@@ -45,10 +45,33 @@ pub fn loading(ui: &mut Ui) {
     });
 }
 
-/// Ueberschrift der geoeffneten Bibliothek (Fokusziel wie im Web).
+/// Ueberschrift der geoeffneten Bibliothek: Fokusziel wie im Web
+/// (`tabIndex={-1}`, Fokus nach dem Entfernen des letzten Bildes), aber kein
+/// Tab-Halt.
 pub fn heading(ui: &mut Ui) {
-    let r = ui.heading(RichText::new(strings::LIBRARY_HEADING).color(theme::STONE_200));
-    a11y::set_test_id(ui.ctx(), r.id, ids::LIBRARY_HEADING);
+    let r = ui.add(egui::Label::new(
+        RichText::new(strings::LIBRARY_HEADING)
+            .heading()
+            .color(theme::STONE_200),
+    ));
+    let id = crate::library::tile_widgets::widget_id(ids::LIBRARY_HEADING);
+    // Nur per `request_focus` erreichbar (kein Sense::FOCUSABLE: kein
+    // Tab-Halt); egui behaelt den Fokus auf einer angemeldeten Kennung.
+    let f = ui.interact(r.rect, id, egui::Sense::hover());
+    // Fokus halten, solange er da ist (sonst gibt egui ihn am Frame-Ende ab);
+    // ohne Fokus kein Tab-Halt.
+    if ui.memory(|m| m.has_focus(id)) {
+        let layer = ui.layer_id();
+        ui.memory_mut(|m| m.interested_in_focus(id, layer));
+    }
+    f.widget_info(|| WidgetInfo::labeled(Role::Label, true, strings::LIBRARY_HEADING));
+    ui.ctx()
+        .accesskit_node_builder(id, |n| n.set_role(Role::Heading));
+    a11y::set_test_id(ui.ctx(), id, ids::LIBRARY_HEADING);
+    if f.has_focus() {
+        ui.painter()
+            .rect_stroke(r.rect, 2, theme::focus_ring(), egui::StrokeKind::Outside);
+    }
 }
 
 /// Fehlerzeile `library-error` (Rolle Alert), z. B. „Änderung nicht

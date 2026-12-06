@@ -182,6 +182,52 @@ test_ids! {
     CATALOG_CORRUPT = "catalog-corrupt";
     CATALOG_RESTORE_BACKUP = "catalog-restore-backup";
     CATALOG_RECREATE = "catalog-recreate";
+    MENU_LIBRARY = "editor-menu-bibliothek";
+    // Filterleiste (`FilterBar.tsx`, Web-IDs; `library-tile-size` Desktop-neu).
+    LIBRARY_FILTER_BAR = "library-filter-bar";
+    FILTER_MIN_RATING = "filter-min-rating";
+    FILTER_LABEL_NONE = "filter-label-none";
+    FILTER_FLAG = "filter-flag";
+    FILTER_SORT = "filter-sort";
+    FILTER_RESET = "filter-reset";
+    LIBRARY_VIEW_GRID = "library-view-grid";
+    LIBRARY_VIEW_LIST = "library-view-list";
+    LIBRARY_TILE_SIZE = "library-tile-size";
+    LIBRARY_SHORTCUTS_OPEN = "library-shortcuts-open";
+    // Quellenleiste (Desktop-neu).
+    LIBRARY_SOURCES = "library-sources";
+    LIBRARY_SOURCES_TOGGLE = "library-sources-toggle";
+    SOURCE_ALL = "source-all";
+    SOURCE_LAST_IMPORT = "source-last-import";
+    SOURCE_MISSING = "source-missing";
+    IMPORT_FOLDER_OPEN = "import-folder-open";
+    /// Nur der Quellenleisten-Knopf (Ruling 14; Banner: `card-detected-import`).
+    CARD_IMPORT_OPEN = "card-import-open";
+    // Stapelleiste (`Library.tsx`, Web-IDs).
+    BATCH_META = "batch-meta";
+    BATCH_CLEAR_SELECTION = "batch-clear-selection";
+    // Zustaende (`library-*` Web, Rest Desktop-neu).
+    LIBRARY_EMPTY = "library-empty";
+    LIBRARY_EMPTY_ADD_FOLDER = "library-empty-add-folder";
+    LIBRARY_EMPTY_CARD = "library-empty-card";
+    LIBRARY_FILTER_EMPTY = "library-filter-empty";
+    LIBRARY_FILTER_EMPTY_RESET = "library-filter-empty-reset";
+    LIBRARY_SOURCE_EMPTY = "library-source-empty";
+    LIBRARY_RETRY = "library-retry";
+    IMPORT_HIDDEN_NOTICE = "import-hidden-notice";
+    // Jobleiste und Import (Desktop-neu).
+    JOB_BAR = "job-bar";
+    IMPORT_RESULT = "import-result";
+    /// „Schließen“ im Dialog `import-result` (Builder-ID).
+    IMPORT_RESULT_CLOSE = "import-result-close";
+    /// Hinweis „Dateien auf der Karte werden nur verknüpft …“ (A23, Builder-IDs).
+    IMPORT_CARD_HINT = "import-card-hint";
+    IMPORT_CARD_HINT_LINK = "import-card-hint-link";
+    IMPORT_CARD_HINT_COPY = "import-card-hint-copy";
+    /// Stapel-Entfernen „n Bilder aus dem Katalog entfernen?“ (Builder-IDs).
+    REMOVE_SELECTED_DIALOG = "remove-selected-dialog";
+    REMOVE_SELECTED_CONFIRM = "remove-selected-confirm";
+    REMOVE_SELECTED_CANCEL = "remove-selected-cancel";
 }
 
 /// N4-IDs der Spec, deren UI noch fehlt (Task 13-Ruling). Leer seit Task 16:
@@ -380,6 +426,122 @@ pub fn image_compression(id: lumen_catalog::ImageId) -> String {
 
 pub fn image_meta_pending(id: lumen_catalog::ImageId) -> String {
     format!("image-meta-pending-{}", id.0)
+}
+
+// ----- Bibliothek: Leisten (N6 Task 15) -----
+
+/// Praefix der Meta-Steuerung der Stapelleiste (`batch-star-1` ...).
+pub const BATCH_PREFIX: &str = "batch";
+
+/// Farblabel-Filter (`filter-label-red` ...).
+pub fn filter_label(l: lumen_core::library::meta::ColorLabel) -> String {
+    format!("filter-label-{}", l.wire_name())
+}
+
+pub fn image_delete_confirm(id: lumen_catalog::ImageId) -> String {
+    format!("image-delete-confirm-{}", id.0)
+}
+
+pub fn image_delete_cancel(id: lumen_catalog::ImageId) -> String {
+    format!("image-delete-cancel-{}", id.0)
+}
+
+/// Ordner der Quellenleiste (`source-folder-{id}`).
+pub fn source_folder(id: lumen_catalog::FolderId) -> String {
+    format!("source-folder-{}", id.0)
+}
+
+/// Auf-/Zuklappen eines Ordners (Builder-ID `source-folder-{id}-toggle`).
+pub fn source_folder_toggle(id: lumen_catalog::FolderId) -> String {
+    format!("source-folder-{}-toggle", id.0)
+}
+
+pub fn folder_menu(id: lumen_catalog::FolderId) -> String {
+    format!("folder-menu-{}", id.0)
+}
+
+pub fn folder_rescan(id: lumen_catalog::FolderId) -> String {
+    format!("folder-rescan-{}", id.0)
+}
+
+pub fn folder_reveal(id: lumen_catalog::FolderId) -> String {
+    format!("folder-reveal-{}", id.0)
+}
+
+pub fn folder_remove(id: lumen_catalog::FolderId) -> String {
+    format!("folder-remove-{}", id.0)
+}
+
+pub fn folder_remove_confirm(id: lumen_catalog::FolderId) -> String {
+    format!("folder-remove-confirm-{}", id.0)
+}
+
+pub fn folder_remove_cancel(id: lumen_catalog::FolderId) -> String {
+    format!("folder-remove-cancel-{}", id.0)
+}
+
+/// Zeile der Jobleiste (`job-{id}`).
+pub fn job(id: lumen_catalog::JobId) -> String {
+    format!("job-{}", id.0)
+}
+
+pub fn job_cancel(id: lumen_catalog::JobId) -> String {
+    format!("job-cancel-{}", id.0)
+}
+
+/// Alle erzeugten Bibliotheks-IDs mit Beispielwert 7 (bzw. jedem Label),
+/// fuer die Eindeutigkeits- und Web-Pruefung in `tests/ui_ids.rs`.
+pub fn library_generated_examples() -> Vec<String> {
+    use lumen_catalog::{FolderId, ImageId, JobId};
+    use lumen_core::library::meta::ColorLabel;
+    let i = ImageId(7);
+    let f = FolderId(7);
+    let j = JobId(7);
+    let mut v = vec![
+        image_tile(i),
+        image_row(i),
+        tile_label_bar(i),
+        image_select(i),
+        image_edit(i),
+        image_delete(i),
+        image_delete_confirm(i),
+        image_delete_cancel(i),
+        image_thumb(i),
+        image_thumb_placeholder(i),
+        image_stale(i),
+        image_missing(i),
+        image_offline(i),
+        image_sidecar(i),
+        image_error(i),
+        image_compression(i),
+        image_meta_pending(i),
+        source_folder(f),
+        source_folder_toggle(f),
+        folder_menu(f),
+        folder_rescan(f),
+        folder_reveal(f),
+        folder_remove(f),
+        folder_remove_confirm(f),
+        folder_remove_cancel(f),
+        job(j),
+        job_cancel(j),
+    ];
+    v.extend(ColorLabel::ALL.map(filter_label));
+    for p in [tile_prefix(i), row_prefix(i), BATCH_PREFIX.to_owned()] {
+        for n in 0..=5 {
+            v.push(meta_star(&p, n));
+        }
+        v.push(meta_label(&p));
+        v.push(meta_label_menu(&p));
+        for l in ColorLabel::ALL {
+            v.push(meta_label_option(&p, Some(l)));
+        }
+        v.push(meta_label_option(&p, None));
+        v.push(meta_pick(&p));
+        v.push(meta_reject(&p));
+        v.push(meta_unflag(&p));
+    }
+    v
 }
 
 /// Kurvenpunkt mit Index (`ToneCurvePanel.tsx:291`).

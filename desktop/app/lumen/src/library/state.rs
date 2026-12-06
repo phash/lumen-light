@@ -2,11 +2,14 @@
 //! Katalog-Ereignisse laufen nur aus `logic()` durch `handle`; `ui()` liest
 //! nur `rows.peek` und `textures.get` (Builder-Ruling 8).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
 use lumen_catalog::query::{LibraryQuery, Source};
-use lumen_catalog::{CatalogEvent, FolderId, ImageId, JobKind, OpenError};
+use lumen_catalog::{
+    CardId, CardInfo, CatalogEvent, FolderId, FolderNode, ImageId, ImportId, JobId, JobKind,
+    JobProgress, JobSummary, OpenError, VolumeStatus,
+};
 use lumen_core::library::meta::{ImageFlag, ImageMetaPatch, announce_patch};
 use lumen_core::library::selection::Selection;
 
@@ -18,10 +21,13 @@ use crate::clock::Millis;
 use crate::events::AppEvent;
 use crate::io_worker::Waker;
 use crate::library::anchor::anchor_offset;
+use crate::library::import_ui;
 use crate::library::meta_controls::PickerState;
 use crate::settings::{LibrarySource, Settings};
 use crate::strings;
 
+/// Versuche, einen Fokuswunsch (`request_widget_focus`) zu erfuellen.
+pub const FOCUS_TRIES: u8 = 8;
 /// Nach so vielen neuen 1600ern raeumt `logic()` erneut (`evict_1600`).
 pub const EVICT_EVERY_1600: u32 = 50;
 const MIB: u64 = 1024 * 1024;
@@ -46,6 +52,30 @@ pub struct GridLayout {
     pub row_h: f32,
     /// Sichtbare Hoehe des Scrollbereichs.
     pub view_h: f32,
+}
+
+/// Zahlen der Quellenleiste (`CatalogEvent::SourceCounts`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SourceCounts {
+    pub all: u64,
+    /// Juengster Import mit Bildern und seine heutige Bildzahl.
+    pub last_import: Option<(ImportId, u64)>,
+    pub missing: u64,
+}
+
+/// Offener Dialog bzw. offenes Menue der Bibliothek (Task 15); hoechstens
+/// einer zugleich.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LibraryDialog {
+    /// „n Bilder aus dem Katalog entfernen?“ (`builtin.library.remove_selected`).
+    RemoveSelected(Vec<ImageId>),
+    /// „Ordner „Fotos“ mit … aus dem Katalog entfernen?“.
+    RemoveFolder(FolderId),
+    /// Ordner auf einer Karte (A23): „Trotzdem verknüpfen“ / „Von Karte
+    /// importieren“.
+    CardHint(PathBuf),
+    /// Ergebnis eines Imports mit Fehlern (`import-result`).
+    ImportResult(JobSummary),
 }
 
 /// Stand des Katalogs aus Sicht der App.
@@ -120,6 +150,38 @@ pub struct LibraryState<T> {
     loading: HashSet<ImageId>,
     /// Geraetepixel der sichtbaren Vorschaubilder.
     thumb_px: u32,
+    // ----- Leisten, Zustaende, Import (Task 15) -----
+    folders: Vec<FolderNode>,
+    counts: SourceCounts,
+    volumes: Vec<VolumeStatus>,
+    /// Erkannte Karten in Reihenfolge der Erkennung.
+    cards: Vec<CardInfo>,
+    jobs: BTreeMap<JobId, JobProgress>,
+    /// Erste Antwort der aktuellen Abfrage da.
+    loaded: bool,
+    /// Letzte Abfrage gescheitert (`library-retry`).
+    load_failed: bool,
+    hidden_last_import: usize,
+    /// In dieser Sitzung endete ein Import (`import-hidden-notice`).
+    imported_this_session: bool,
+    /// Gespeicherte Ordner-Quelle gibt es nicht mehr (die App setzt „Alle“).
+    source_reset: bool,
+    /// Aus der App gestartete Ordner-Importe (Meldung „schon im Katalog“).
+    started_imports: HashMap<JobId, PathBuf>,
+    /// Bestaetigung „Aus Katalog entfernen?“ an dieser Kachel/Zeile.
+    confirm_delete: Option<ImageId>,
+    /// Test-ID, die den Fokus bekommen soll (bis sie ihn hat, hoechstens
+    /// einige Frames).
+    pending_focus: Option<(String, u8)>,
+    dialog: Option<LibraryDialog>,
+    /// Quellenleiste eingeblendet.
+    pub sources_open: bool,
+    /// Aufgeklappte Ordner.
+    pub expanded: HashSet<FolderId>,
+    /// Offenes Ordner-Menue.
+    pub folder_menu: Option<FolderId>,
+    /// Farblabel-Menue der Stapelleiste.
+    pub batch_picker: PickerState,
 }
 
 impl<T> Default for LibraryState<T> {
@@ -184,6 +246,24 @@ impl<T> LibraryState<T> {
             last_user_scroll: None,
             loading: HashSet::new(),
             thumb_px: 0,
+            folders: Vec::new(),
+            counts: SourceCounts::default(),
+            volumes: Vec::new(),
+            cards: Vec::new(),
+            jobs: BTreeMap::new(),
+            loaded: false,
+            load_failed: false,
+            hidden_last_import: 0,
+            imported_this_session: false,
+            source_reset: false,
+            started_imports: HashMap::new(),
+            confirm_delete: None,
+            pending_focus: None,
+            dialog: None,
+            sources_open: true,
+            expanded: HashSet::new(),
+            folder_menu: None,
+            batch_picker: PickerState::default(),
         }
     }
 
@@ -237,6 +317,123 @@ impl<T> LibraryState<T> {
         if self.thumb_io.is_none() {
             self.thumb_io = Some(ThumbIo::new(db, waker));
         }
+    }
+
+    // ----- Leisten, Zustaende, Import (Task 15) -----
+
+    pub fn folders(&self) -> &[FolderNode] {
+        &self.folders
+    }
+
+    pub fn source_counts(&self) -> SourceCounts {
+        self.counts
+    }
+
+    pub fn volumes(&self) -> &[VolumeStatus] {
+        &self.volumes
+    }
+
+    /// Erkannte Karten in Reihenfolge der Erkennung.
+    pub fn cards(&self) -> &[CardInfo] {
+        &self.cards
+    }
+
+    /// Laufende Jobs (nach Kennung).
+    pub fn jobs(&self) -> impl Iterator<Item = &JobProgress> {
+        self.jobs.values()
+    }
+
+    /// Erste Antwort der aktuellen Abfrage da?
+    pub fn loaded(&self) -> bool {
+        self.loaded
+    }
+
+    pub fn load_failed(&self) -> bool {
+        self.load_failed
+    }
+
+    /// Hinweis `import-hidden-notice`: Zahl der ausgeblendeten Bilder des
+    /// letzten Imports, nur nach einem Import dieser Sitzung.
+    pub fn hidden_notice(&self) -> Option<usize> {
+        (self.imported_this_session && self.hidden_last_import > 0)
+            .then_some(self.hidden_last_import)
+    }
+
+    /// Gespeicherte Ordner-Quelle verschwunden: einmal `true`, danach
+    /// zurueckgesetzt.
+    pub fn take_source_reset(&mut self) -> bool {
+        std::mem::take(&mut self.source_reset)
+    }
+
+    /// Ordner-Import aus der App merken (Meldung „schon im Katalog“).
+    pub fn note_import_started(&mut self, job: JobId, root: PathBuf) {
+        self.started_imports.insert(job, root);
+    }
+
+    pub fn confirm_delete(&self) -> Option<ImageId> {
+        self.confirm_delete
+    }
+
+    pub fn set_confirm_delete(&mut self, id: Option<ImageId>) {
+        self.confirm_delete = id;
+    }
+
+    /// Fokus auf das Steuerelement mit dieser Test-ID (bis es ihn hat,
+    /// hoechstens `FOCUS_TRIES` Frames).
+    pub fn request_widget_focus(&mut self, test_id: String) {
+        self.pending_focus = Some((test_id, FOCUS_TRIES));
+    }
+
+    /// Ausstehender Fokuswunsch (ein Versuch je Aufruf).
+    pub fn take_focus_try(&mut self) -> Option<String> {
+        let (t, n) = self.pending_focus.take()?;
+        if n > 1 {
+            self.pending_focus = Some((t.clone(), n - 1));
+        }
+        Some(t)
+    }
+
+    /// Fokuswunsch erfuellt.
+    pub fn focus_reached(&mut self) {
+        self.pending_focus = None;
+    }
+
+    pub fn pending_focus(&self) -> Option<&str> {
+        self.pending_focus.as_ref().map(|(t, _)| t.as_str())
+    }
+
+    pub fn dialog(&self) -> Option<&LibraryDialog> {
+        self.dialog.as_ref()
+    }
+
+    pub fn set_dialog(&mut self, d: Option<LibraryDialog>) {
+        self.dialog = d;
+    }
+
+    /// Ein modaler Dialog der Bibliothek ist offen.
+    pub fn dialog_open(&self) -> bool {
+        self.dialog.is_some()
+    }
+
+    /// Naechste Kennung fuer `remove_images`/`remove_folder` (gleiche Folge
+    /// wie `set_meta`, Antwort jeweils `MetaDone`).
+    pub fn next_req(&mut self) -> u64 {
+        self.meta_seq += 1;
+        self.meta_seq
+    }
+
+    /// Wurzelordner, die online sind (F5 ohne Ordner-Quelle).
+    pub fn online_roots(&self) -> Vec<FolderId> {
+        self.folders
+            .iter()
+            .filter(|f| f.is_root && !f.offline)
+            .map(|f| f.id)
+            .collect()
+    }
+
+    /// Liegt `path` auf einer erkannten Karte?
+    pub fn card_root_for(&self, path: &std::path::Path) -> Option<PathBuf> {
+        import_ui::card_root_for(path, &self.cards, &self.volumes)
     }
 
     /// Neue Abfrage mit naechster Generation (Sticky-IDs dabei).
@@ -553,6 +750,12 @@ impl<T> LibraryState<T> {
                 let alt = std::mem::replace(&mut self.ids, r.ids);
                 self.filtered_total = r.filtered_total;
                 self.source_total = r.source_total;
+                self.hidden_last_import = r.hidden_last_import;
+                self.loaded = true;
+                if self.load_failed {
+                    self.load_failed = false;
+                    self.last_error = None;
+                }
                 self.index = self
                     .ids
                     .iter()
@@ -587,7 +790,11 @@ impl<T> LibraryState<T> {
                 }
                 self.pump_requery(port, settings);
             }
-            CatalogEvent::QueryFailed { msg, .. } => self.last_error = Some(msg),
+            CatalogEvent::QueryFailed { msg, .. } => {
+                self.load_failed = true;
+                self.loaded = true;
+                self.last_error = Some(format!("{}{msg}", strings::LIBRARY_LOAD_FAILED_PREFIX));
+            }
             CatalogEvent::Rows { rows, .. } => {
                 // Abgelehnt-Status geaendert -> Textur neu (Graustufen).
                 for r in &rows {
@@ -621,11 +828,73 @@ impl<T> LibraryState<T> {
             }
             CatalogEvent::ImagesRemoved(ids) => {
                 self.rows.remove(&ids);
+                let weg: HashSet<ImageId> = ids.iter().copied().collect();
                 for id in &ids {
                     self.textures.remove(*id);
                     self.wanted.remove(id);
                     self.no_thumb.remove(id);
+                    self.pickers.remove(id);
                 }
+                // Sofort aus der Liste (Fokus des Entfernens), die
+                // Neuabfrage bringt Zaehler und Sticky in Ordnung.
+                let vorher = self.ids.len();
+                self.ids.retain(|i| !weg.contains(i));
+                let entfernt = vorher - self.ids.len();
+                self.filtered_total = self.filtered_total.saturating_sub(entfernt);
+                self.source_total = self.source_total.saturating_sub(entfernt);
+                self.index = self
+                    .ids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, id)| (*id, i))
+                    .collect();
+                self.sticky.retain(|i| !weg.contains(i));
+                let order = self.order();
+                self.selection.prune(&order);
+                self.visible.retain(|i| !weg.contains(i));
+                if self.confirm_delete.is_some_and(|c| weg.contains(&c)) {
+                    self.confirm_delete = None;
+                }
+                if entfernt > 0 {
+                    self.requery(port, settings);
+                }
+            }
+            CatalogEvent::Folders(f) => {
+                self.folders = f;
+                if let crate::settings::LibrarySource::Folder(id) = settings.library.source
+                    && !self.folders.iter().any(|n| n.id.0 == id)
+                {
+                    self.source_reset = true;
+                }
+                if let Some(m) = self.folder_menu
+                    && !self.folders.iter().any(|n| n.id == m)
+                {
+                    self.folder_menu = None;
+                }
+            }
+            CatalogEvent::SourceCounts {
+                all,
+                last_import,
+                missing,
+            } => {
+                self.counts = SourceCounts {
+                    all,
+                    last_import,
+                    missing,
+                };
+            }
+            CatalogEvent::Volumes(v) => self.volumes = v,
+            CatalogEvent::CardDetected(c) => {
+                if let Some(alt) = self.cards.iter_mut().find(|k| k.id == c.id) {
+                    *alt = c;
+                } else {
+                    self.cards.push(c);
+                }
+            }
+            CatalogEvent::CardGone(id) => self.remove_card(&id),
+            CatalogEvent::Job(p) => {
+                self.note_rescan(p.job, p.kind);
+                self.jobs.insert(p.job, p);
             }
             CatalogEvent::ThumbStored(id) => {
                 self.no_thumb.remove(&id);
@@ -644,17 +913,45 @@ impl<T> LibraryState<T> {
                     self.request_thumb(id, px);
                 }
             }
-            CatalogEvent::JobDone { kind, summary, .. }
-                if matches!(kind, JobKind::Import | JobKind::CardImport)
-                    && summary.import_id.is_some() =>
-            {
-                out.push(AppEvent::ImportDone {
-                    count: summary.added,
-                });
+            CatalogEvent::JobDone { job, kind, summary } => {
+                self.jobs.remove(&job);
+                self.note_rescan(job, kind);
+                let eigen = self.started_imports.remove(&job).is_some();
+                let import = matches!(kind, JobKind::Import | JobKind::CardImport);
+                if import && summary.import_id.is_some() {
+                    out.push(AppEvent::ImportDone {
+                        count: summary.added,
+                    });
+                    self.imported_this_session = true;
+                    self.announcement = import_ui::import_done_text(&summary);
+                    // Endstand fuer `import-hidden-notice` und Zaehler.
+                    self.requery(port, settings);
+                }
+                let fehler = !summary.errors.is_empty() || summary.errors_more > 0;
+                if fehler && (import || eigen) && self.dialog.is_none() {
+                    self.dialog = Some(LibraryDialog::ImportResult(summary));
+                }
             }
             _ => {}
         }
         out
+    }
+
+    fn remove_card(&mut self, id: &CardId) {
+        self.cards.retain(|k| &k.id != id);
+    }
+
+    /// Job aus `import_folder` meldet `Rescan`: der Ordner war schon im
+    /// Katalog (einmal je Job).
+    fn note_rescan(&mut self, job: JobId, kind: JobKind) {
+        if kind == JobKind::Rescan
+            && let Some(p) = self.started_imports.get_mut(&job)
+            && !p.as_os_str().is_empty()
+        {
+            // Leerer Pfad = schon gemeldet.
+            *p = PathBuf::new();
+            self.announcement = strings::IMPORT_ALREADY.to_owned();
+        }
     }
 
     /// Geladenes Vorschaubild: zum Hochladen einreihen (abgelehnt →

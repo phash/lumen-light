@@ -36,8 +36,12 @@ pub enum TileAction {
     ToggleSelect(ImageId),
     /// Sterne, Markierung, Farblabel.
     Meta(ImageId, ImageMetaPatch),
-    /// „Entfernen“ (Bestaetigung und Ausfuehrung: Task 15).
+    /// „Entfernen“: Bestaetigung zeigen (Task 15).
     Remove(ImageId),
+    /// „Aus Katalog entfernen?“ bestaetigt.
+    ConfirmRemove(ImageId),
+    /// Bestaetigung abgebrochen (Fokus zurueck auf `image-delete-{id}`).
+    CancelRemove(ImageId),
 }
 
 /// Art eines Abzeichens (bestimmt die Farben).
@@ -397,13 +401,16 @@ pub const COMPACT_BUTTON_H: f32 = 20.0;
 /// Hoehe der Knoepfe in der Listenzeile.
 pub const FULL_BUTTON_H: f32 = 22.0;
 
-/// „Bearbeiten“ bzw. „Im Editor öffnen“ und „Entfernen“.
+/// „Bearbeiten“ bzw. „Im Editor öffnen“ und „Entfernen“; mit `confirming`
+/// stattdessen „Aus Katalog entfernen?“ und „Abbrechen“ (Web
+/// `ImageActions.tsx`, beide immer tabbar).
 pub fn action_buttons(
     ui: &mut Ui,
     id: ImageId,
     name: &str,
     full: bool,
     focusable: bool,
+    confirming: bool,
     out: &mut Vec<TileAction>,
 ) {
     let hoehe = if full {
@@ -411,6 +418,33 @@ pub fn action_buttons(
     } else {
         COMPACT_BUTTON_H
     };
+    if confirming {
+        let ok_id = ids::image_delete_confirm(id);
+        let spec = Spec {
+            test_id: &ok_id,
+            label: strings::IMAGE_DELETE_CONFIRM,
+            tooltip: None,
+            pressed: None,
+            expanded: None,
+            focusable: true,
+        };
+        if tile_widgets::text_button(ui, hoehe, strings::IMAGE_DELETE_CONFIRM, &spec).clicked() {
+            out.push(TileAction::ConfirmRemove(id));
+        }
+        let ab_id = ids::image_delete_cancel(id);
+        let spec = Spec {
+            test_id: &ab_id,
+            label: strings::IMAGE_DELETE_CANCEL,
+            tooltip: None,
+            pressed: None,
+            expanded: None,
+            focusable: true,
+        };
+        if tile_widgets::text_button(ui, hoehe, strings::IMAGE_DELETE_CANCEL, &spec).clicked() {
+            out.push(TileAction::CancelRemove(id));
+        }
+        return;
+    }
     let edit_id = ids::image_edit(id);
     let edit_name = format!(
         "{}{name}{}",

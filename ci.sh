@@ -34,6 +34,8 @@ desktop_ci() {
         export LUMEN_CORPUS_DIR=/srv/tbdata/archive/work/lumen-raw-samples
     fi
     bash "$ROOT/scripts/fetch-test-images.sh" || return 1
+    # Web-Test-IDs der Bibliothek (N6 Task 15): eingecheckte Liste gegen frontend/src.
+    bash "$ROOT/desktop/scripts/web-testids.sh" --check || return 1
     LUMEN_REQUIRE_FIXTURES=1 make -C "$ROOT/desktop" ci || return 1
     # Leistungs-Gate (Ruling 12, Profil testbox = UHD 630); fehlt die Datei, ist das Gate rot.
     if [ "$(hostname)" = testbox ]; then

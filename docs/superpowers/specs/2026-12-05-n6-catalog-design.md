@@ -865,9 +865,9 @@ Systemlaufwerk, `DRIVE_REMOTE`, `DRIVE_CDROM`, `DRIVE_NO_ROOT_DIR`). Testhaken:
 `LUMEN_CARD_ROOTS` (Pfadliste) ersetzt die Erkennung in Tests.
 
 **Banner** (wenn `card_prompt`): in der Bibliothek `card-detected` „Speicherkarte
-„NIKON Z6_3“ erkannt.“ mit `card-import-open` „Importieren …“ und
+„NIKON Z6_3“ erkannt.“ mit `card-detected-import` „Importieren …“ (Plan-Ruling 14) und
 `card-dismiss` „Ignorieren“ (für diese Karte bis zum Aushängen). Zusätzlich
-Quellenzeile `source-card` „Karte (E:)“ bzw. „Karte (NIKON Z6_3)“, die den Dialog
+Quellenzeile `source-card-{n}` (n = 0-basierte Reihenfolge der Erkennung, Plan-Ruling 14) „Karte (E:)“ bzw. „Karte (NIKON Z6_3)“, die den Dialog
 öffnet. Nie automatischer Import (A25). Menü „Datei → Von Karte importieren…“
 (`builtin.import.card`), aktiv nur mit erkannter Karte.
 
@@ -1237,7 +1237,7 @@ Begleitdatei die portable Kopie.** Beide werden bei jedem Speichern geschrieben.
   `library-sources`: `source-all` „Alle Fotos“, `source-last-import` „Letzter
   Import“ (nur wenn ein Import existiert), `source-missing` „Fehlende Dateien“
   (nur wenn n > 0), Überschrift „Ordner“ mit Baum `source-folder-{id}` (Zähler
-  inkl. Unterordner, aufklappbar, offline grau „(offline)“), Karten `source-card`.
+  inkl. Unterordner, aufklappbar, offline grau „(offline)“), Karten `source-card-{n}`.
   Ein Ordner zeigt seine Bilder **inklusive Unterordner** (A32). Je Ordner ein
   Menü-Knopf `folder-menu-{id}` mit „Neu einlesen“ (`folder-rescan-{id}`), „Im
   Dateimanager zeigen“ (`folder-reveal-{id}`, `xdg-open` bzw. `explorer`), „Aus
@@ -1247,7 +1247,8 @@ Begleitdatei die portable Kopie.** Beide werden bei jedem Speichern geschrieben.
   sie nicht in XMP stehen.“ mit `folder-remove-confirm-{id}` /
   `folder-remove-cancel-{id}`).
 - Unten in der Leiste `import-folder-open` „Ordner hinzufügen …“ und
-  `card-import-open` „Von Karte importieren …“ (aus ohne Karte).
+  `card-import-open` „Von Karte importieren …“ (aus ohne Karte; nur dieser Knopf
+  trägt die ID, der Banner-Knopf heißt `card-detected-import`, Plan-Ruling 14).
 - **Jobleiste** unten `job-bar` (nur sichtbar mit laufenden Jobs): je Job
   `job-{id}` mit Text und Fortschritt (Rolle ProgressBar, Wert/Max), Knopf
   `job-cancel-{id}` „Abbrechen“. Vorschaubilder und Hashes als zusammengefasste
@@ -1565,12 +1566,17 @@ vektorgeprüfte Zuordnung darunter.
   `library-filter-empty`, `library-filter-empty-reset`.
 - Desktop-neu (Präfixe frei von Web-Kollisionen): `view-library`, `view-editor`,
   `library-sources`, `library-sources-toggle`, `source-all`, `source-last-import`,
-  `source-missing`, `source-folder-{id}`, `source-card`, `folder-menu-{id}`,
+  `source-missing`, `source-folder-{id}`, `source-folder-{id}-toggle`, `source-card-{n}`,
+  `folder-menu-{id}`,
   `folder-rescan-{id}`, `folder-reveal-{id}`, `folder-remove-{id}`,
   `folder-remove-confirm-{id}`, `folder-remove-cancel-{id}`, `import-folder-open`,
-  `card-detected`, `card-import-open`, `card-dismiss`, `card-import-dialog`,
+  `card-detected`, `card-detected-import`, `card-import-open` (nur Quellenleiste),
+  `card-dismiss`, `card-import-dialog`,
   `card-scan-progress`, `card-group-{datum}`, `card-group-all`, `card-target`,
-  `card-import-start`, `card-import-cancel`, `import-result`, `import-hidden-notice`,
+  `card-import-start`, `card-import-cancel`, `import-result`, `import-result-close`,
+  `import-card-hint`, `import-card-hint-link`, `import-card-hint-copy`,
+  `remove-selected-dialog`, `remove-selected-confirm`, `remove-selected-cancel`,
+  `editor-menu-bibliothek` (Task 15), `import-hidden-notice`,
   `job-bar`, `job-{id}`, `job-cancel-{id}`, `library-tile-size`, `library-empty`,
   `library-empty-add-folder`, `library-empty-card`, `library-source-empty`,
   `image-missing-{id}`, `image-offline-{id}`, `image-sidecar-{id}`,
