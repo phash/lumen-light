@@ -249,9 +249,15 @@ fn menue_pfade() {
             cmd::MASK_ADD_RADIAL,
         ]
     );
+    // N6: Ansichtswechsel im Menue „Ansicht“ (Spec „Bibliothek ↔ Editor“).
     assert_eq!(
         menu(strings::MENU_VIEW),
-        [cmd::VIEW_RESET, cmd::VIEW_COMPARE]
+        [
+            cmd::VIEW_RESET,
+            cmd::VIEW_COMPARE,
+            cmd::VIEW_LIBRARY,
+            cmd::VIEW_EDITOR
+        ]
     );
     assert!(menu(strings::MENU_PLUGINS).is_empty());
     assert_eq!(
@@ -275,7 +281,9 @@ fn menue_pfade() {
         .iter()
         .filter(|c| c.menu_path.is_some())
         .count();
-    assert_eq!(im_menue, 13);
+    assert_eq!(titel(cmd::VIEW_LIBRARY), strings::CMD_VIEW_LIBRARY);
+    assert_eq!(titel(cmd::VIEW_EDITOR), strings::CMD_VIEW_EDITOR);
+    assert_eq!(im_menue, 15);
 }
 
 #[test]
@@ -345,7 +353,7 @@ fn menue_folgt_dem_bus() {
                 erwartet.push((x.title, x.enabled));
             }
         }
-        assert_eq!(erwartet.len(), 13);
+        assert_eq!(erwartet.len(), 15);
         // Gezeichnet: genau diese Eintraege mit dieser Freischaltung.
         let mut harness = common::harness_ui(|ui| {
             for m in Menu::ALL {

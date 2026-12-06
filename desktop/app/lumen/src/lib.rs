@@ -18,6 +18,7 @@
 pub mod app;
 pub mod autosave;
 pub mod builtin_panels;
+pub mod catalog_bridge;
 pub mod cli;
 pub mod clock;
 pub mod commands;
@@ -29,6 +30,7 @@ pub mod fonts;
 pub mod input;
 pub mod io_worker;
 pub mod keymap;
+pub mod library;
 pub mod lifecycle;
 pub mod loader;
 pub mod open_ui;
@@ -39,6 +41,7 @@ pub mod settings;
 pub mod strings;
 pub mod theme;
 pub mod ui;
+pub mod view;
 
 use std::sync::Arc;
 
@@ -58,6 +61,18 @@ pub fn renderer_from(cc: &eframe::CreationContext<'_>) -> Option<render::WgpuRen
         Arc::new(gpu),
         Arc::clone(&rs.renderer),
     ))
+}
+
+/// Katalog im Datenordner oeffnen (asynchron, Ergebnis per `poll`); ohne
+/// Daten- oder Cache-Ordner laeuft die App ohne Bibliothek.
+fn open_catalog(ctx: &egui::Context) -> Option<Box<dyn catalog_bridge::CatalogPort>> {
+    let paths = lumen_catalog::CatalogPaths {
+        data_dir: lumen_sidecar::app_dirs::data_dir()?,
+        cache_dir: lumen_sidecar::app_dirs::cache_dir()?,
+    };
+    let ctx = ctx.clone();
+    let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || ctx.request_repaint());
+    Some(Box::new(lumen_catalog::Catalog::open(paths, notify)))
 }
 
 /// Oeffnet das Fenster und laeuft bis zum Schliessen. `env` = Neustart-
@@ -84,6 +99,7 @@ pub fn run(args: cli::Args, env: lifecycle::StartEnv) -> eframe::Result {
                 restarted: env.restarted,
                 restart_at: env.restart_at,
                 diag: env.diag,
+                catalog: open_catalog(&cc.egui_ctx),
             };
             Ok(Box::new(LumenApp::new(cc, deps)))
         }),

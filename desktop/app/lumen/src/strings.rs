@@ -406,4 +406,24 @@ ui_strings! {
     ABOUT_LIBRAW = "RAW-Dekodierung: LibRaw (LGPL-2.1)";
     ABOUT_FONTS = "Schriften: Noto Sans, Noto Sans Mono, Noto Sans Symbols und Noto Sans Symbols 2 \
         (SIL Open Font License 1.1, Lizenztext in OFL.txt)";
+
+    // ----- Hauptansicht und Katalog (N6) -----
+    /// Umschalter oben (`view-library`/`view-editor`).
+    VIEW_TAB_LIBRARY = "Bibliothek";
+    VIEW_TAB_EDITOR = "Editor";
+    /// Ueberschrift der Bibliothek (`library-heading`).
+    LIBRARY_HEADING = "Bibliothek";
+    /// Bis zur ersten Antwort des Katalogs (`library-loading`).
+    LIBRARY_LOADING = "Lädt …";
+    CATALOG_LOCKED = "Lumen läuft bereits mit diesem Katalog. Bitte das andere Fenster verwenden.";
+    CATALOG_NEWER = "Der Katalog stammt aus einer neueren Lumen-Version und kann nicht geöffnet werden.";
+    CATALOG_FOREIGN = "Die Datei ist kein Lumen-Katalog.";
+    /// „… Sicherung: /pfad/catalog-v1-….sqlite“, danach der Pfad.
+    CATALOG_MIGRATION_FAILED_PREFIX = "Die Aktualisierung des Katalogs ist gescheitert und wurde zurückgenommen. Sicherung: ";
+    /// Andere Fehler beim Öffnen, danach der Grund.
+    CATALOG_OPEN_FAILED_PREFIX = "Der Katalog konnte nicht geöffnet werden: ";
+    CATALOG_CORRUPT = "Der Katalog ist beschädigt.";
+    CATALOG_CORRUPT_HINT = "Bearbeitungen kommen beim erneuten Import aus den .lumen-Dateien zurück.";
+    CATALOG_RESTORE_BACKUP = "Letzte Sicherung wiederherstellen";
+    CATALOG_RECREATE = "Neuen Katalog anlegen";
 }

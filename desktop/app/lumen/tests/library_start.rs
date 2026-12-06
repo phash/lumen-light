@@ -1,0 +1,434 @@
+//! Hauptansicht und Katalog-Start (Plan N6 Task 12, Spec „Start, Katalog
+//! öffnen, Migration“, „Bibliothek: Aufbau“) ueber `LumenApp<FakeRenderer>`
+//! mit `FakeCatalog` in kittest; Einstellungen `[library]`, `[import]`,
+//! `[cache]` und die Standard-Fotowurzel als reine Funktionen.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use common::fake_catalog::{Call, FakeCatalog};
+use common::{TempDir, by_test_id, query_by_test_id, step_with_hook};
+use egui::accesskit::Role;
+use egui::{Event, Modifiers, Pos2, RawInput, vec2};
+use egui_kittest::Harness;
+use egui_kittest::kittest::NodeT;
+use lumen::app::{AppDeps, LumenApp};
+use lumen::clock::FakeClock;
+use lumen::render::FakeRenderer;
+use lumen::session::Stage;
+use lumen::settings::{LibrarySource, Settings, default_photo_root};
+use lumen::strings;
+use lumen::ui::ids;
+use lumen::view::View;
+use lumen_catalog::db::OpenInfo;
+use lumen_catalog::xmp::LabelLang;
+use lumen_catalog::{CatalogEvent, OpenError};
+use lumen_core::adjustments::AdjustmentKey;
+use lumen_core::editor::keys::cmd;
+use lumen_core::library::filter::{ColorLabelFilter, FlagFilter, ImageSort, LibraryFilter};
+use lumen_core::library::view_prefs::LibraryView;
+
+type App = LumenApp<FakeRenderer>;
+
+struct T {
+    h: Harness<'static, App>,
+    fake: FakeCatalog,
+}
+
+fn app_mit(start: Option<PathBuf>) -> T {
+    let uhr = Arc::new(FakeClock::new(1_000));
+    let fake = FakeCatalog::new();
+    let port = fake.port();
+    let mut port = Some(port);
+    let h = Harness::builder()
+        .with_size(vec2(1420.0, 760.0))
+        .build_eframe(move |cc| {
+            let (r, _handle) = FakeRenderer::new(&cc.egui_ctx);
+            let mut deps = AppDeps::test(r, uhr);
+            deps.catalog = port.take();
+            if let Some(p) = start {
+                deps.start.paths = vec![p];
+            }
+            LumenApp::new(cc, deps)
+        });
+    let mut t = T { h, fake };
+    t.h.step();
+    t
+}
+
+fn app() -> T {
+    app_mit(None)
+}
+
+fn geoeffnet() -> CatalogEvent {
+    CatalogEvent::Opened(OpenInfo {
+        catalog_uuid: "u".into(),
+        created: true,
+        migrated_from: None,
+        backup: None,
+        was_unclean: false,
+    })
+}
+
+impl T {
+    fn app(&mut self) -> &mut App {
+        self.h.state_mut()
+    }
+
+    fn step(&mut self) {
+        self.h.step();
+    }
+
+    /// Ereignis einlegen und zwei Frames laufen lassen (logic, dann ui).
+    fn ereignis(&mut self, e: CatalogEvent) {
+        self.fake.push(e);
+        self.step();
+        self.step();
+    }
+
+    fn schritt(&mut self, f: impl FnOnce(&mut RawInput)) {
+        step_with_hook(&mut self.h, f);
+    }
+
+    fn klick_id(&mut self, id: &str) {
+        let p = by_test_id(&self.h, id).rect().center();
+        self.klick(p);
+    }
+
+    fn klick(&mut self, p: Pos2) {
+        self.schritt(|i| i.events.push(Event::PointerMoved(p)));
+        for gedrueckt in [true, false] {
+            self.schritt(|i| {
+                i.events.push(Event::PointerButton {
+                    pos: p,
+                    button: egui::PointerButton::Primary,
+                    pressed: gedrueckt,
+                    modifiers: Modifiers::NONE,
+                })
+            });
+        }
+        self.step();
+    }
+
+    fn gibt(&self, id: &str) -> bool {
+        query_by_test_id(&self.h, id).is_some()
+    }
+
+    fn text(&self, id: &str) -> String {
+        let n = by_test_id(&self.h, id);
+        let a = n.accesskit_node();
+        a.label().or_else(|| a.value()).unwrap_or_default()
+    }
+
+    fn warte(&mut self, was: &str, mut ok: impl FnMut(&mut App) -> bool) {
+        let bis = Instant::now() + Duration::from_secs(60);
+        loop {
+            self.h.step();
+            if ok(self.h.state_mut()) {
+                return;
+            }
+            assert!(Instant::now() < bis, "Zeit abgelaufen: {was}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+fn jpeg(path: &Path) {
+    let img = image::RgbImage::from_fn(400, 300, |x, y| {
+        image::Rgb([(x % 251) as u8, (y % 241) as u8, ((x + y) % 239) as u8])
+    });
+    img.save_with_format(path, image::ImageFormat::Jpeg)
+        .unwrap();
+}
+
+// ----- Start -----
+
+#[test]
+fn startet_in_bibliothek_mit_laden() {
+    let mut t = app();
+    assert_eq!(t.app().view(), View::Library);
+    assert!(t.gibt(ids::VIEW_LIBRARY) && t.gibt(ids::VIEW_EDITOR));
+    let tab = by_test_id(&t.h, ids::VIEW_LIBRARY);
+    assert_eq!(tab.accesskit_node().role(), Role::Tab);
+    assert_eq!(tab.accesskit_node().is_selected(), Some(true));
+    assert_eq!(t.text(ids::LIBRARY_LOADING), strings::LIBRARY_LOADING);
+    assert_eq!(strings::LIBRARY_LOADING, "Lädt …");
+    // CPU-Budget beim Start an den Katalog.
+    assert_eq!(t.fake.count(|c| matches!(c, Call::SetCpu(_))), 1);
+    t.ereignis(geoeffnet());
+    assert!(!t.gibt(ids::LIBRARY_LOADING), "Laden bleibt nach Opened");
+    assert_eq!(t.text(ids::LIBRARY_HEADING), strings::LIBRARY_HEADING);
+    // Erste Abfrage nach dem Oeffnen.
+    assert_eq!(t.fake.count(|c| matches!(c, Call::Query(..))), 1);
+}
+
+#[test]
+fn cli_pfad_startet_editor() {
+    let d = TempDir::new("start-cli");
+    let a = d.join("a.jpg");
+    jpeg(&a);
+    let mut t = app_mit(Some(a.clone()));
+    assert_eq!(t.app().view(), View::Editor);
+    assert!(!t.gibt(ids::LIBRARY_LOADING));
+    assert_eq!(
+        by_test_id(&t.h, ids::VIEW_EDITOR)
+            .accesskit_node()
+            .is_selected(),
+        Some(true)
+    );
+    t.warte("bearbeitbar", |a| a.stage() == Stage::Editable);
+    assert_eq!(t.app().view(), View::Editor);
+}
+
+// ----- Fehlerseiten -----
+
+#[test]
+fn gesperrt_seite() {
+    let mut t = app();
+    t.ereignis(CatalogEvent::OpenFailed(OpenError::Locked));
+    assert_eq!(t.text(ids::CATALOG_LOCKED), strings::CATALOG_LOCKED);
+    assert_eq!(
+        strings::CATALOG_LOCKED,
+        "Lumen läuft bereits mit diesem Katalog. Bitte das andere Fenster verwenden."
+    );
+    assert!(!t.gibt(ids::LIBRARY_LOADING));
+    assert_eq!(t.text(ids::CATALOG_QUIT), strings::MENU_FILE_QUIT);
+    t.klick_id(ids::CATALOG_QUIT);
+    assert!(t.app().dispatch_log().contains(&cmd::FILE_QUIT));
+}
+
+#[test]
+fn neuer_seite_schreibt_nichts() {
+    let mut t = app();
+    t.ereignis(CatalogEvent::OpenFailed(OpenError::Newer {
+        found: 2,
+        known: 1,
+    }));
+    assert_eq!(t.text(ids::CATALOG_NEWER), strings::CATALOG_NEWER);
+    assert_eq!(
+        strings::CATALOG_NEWER,
+        "Der Katalog stammt aus einer neueren Lumen-Version und kann nicht geöffnet werden."
+    );
+    for _ in 0..5 {
+        t.step();
+    }
+    assert_eq!(t.fake.writes(), 0, "Aufrufe: {:?}", t.fake.calls());
+}
+
+#[test]
+fn fremd_seite() {
+    let mut t = app();
+    t.ereignis(CatalogEvent::OpenFailed(OpenError::Foreign));
+    assert_eq!(
+        t.text(ids::CATALOG_FOREIGN),
+        "Die Datei ist kein Lumen-Katalog."
+    );
+    assert_eq!(t.fake.writes(), 0);
+}
+
+#[test]
+fn migration_gescheitert_seite() {
+    let mut t = app();
+    let sicherung = PathBuf::from("/daten/backups/catalog-v1-20261205-101500.sqlite");
+    t.ereignis(CatalogEvent::OpenFailed(OpenError::Migration {
+        step: 2,
+        backup: sicherung.clone(),
+        cause: "kaputt".into(),
+    }));
+    let text = t.text(ids::CATALOG_MIGRATION_FAILED);
+    assert!(
+        text.starts_with(strings::CATALOG_MIGRATION_FAILED_PREFIX),
+        "{text}"
+    );
+    assert!(text.contains(&sicherung.display().to_string()), "{text}");
+    assert_eq!(t.fake.writes(), 0);
+}
+
+#[test]
+fn beschaedigt_dialog_mit_sicherung() {
+    let mut t = app();
+    let sicherung = PathBuf::from("/daten/backups/catalog-v1-20261205-101500.sqlite");
+    t.ereignis(CatalogEvent::OpenFailed(OpenError::Corrupt {
+        backup: Some(sicherung.clone()),
+    }));
+    assert_eq!(t.text(ids::CATALOG_CORRUPT), strings::CATALOG_CORRUPT);
+    assert_eq!(strings::CATALOG_CORRUPT, "Der Katalog ist beschädigt.");
+    assert_eq!(
+        t.text(ids::CATALOG_RESTORE_BACKUP),
+        "Letzte Sicherung wiederherstellen"
+    );
+    assert!(t.gibt(ids::CATALOG_RECREATE));
+    t.klick_id(ids::CATALOG_RESTORE_BACKUP);
+    assert_eq!(
+        t.fake
+            .count(|c| *c == Call::RestoreBackup(sicherung.clone())),
+        1
+    );
+    assert_eq!(t.fake.count(|c| *c == Call::Recreate), 0);
+    // Bis zur Antwort laedt die Bibliothek wieder.
+    t.step();
+    assert!(!t.gibt(ids::CATALOG_CORRUPT));
+    assert!(t.gibt(ids::LIBRARY_LOADING));
+}
+
+#[test]
+fn beschaedigt_ohne_sicherung_nur_neu() {
+    let mut t = app();
+    t.ereignis(CatalogEvent::OpenFailed(OpenError::Corrupt {
+        backup: None,
+    }));
+    assert!(t.gibt(ids::CATALOG_CORRUPT));
+    assert!(!t.gibt(ids::CATALOG_RESTORE_BACKUP));
+    assert_eq!(t.text(ids::CATALOG_RECREATE), "Neuen Katalog anlegen");
+    t.klick_id(ids::CATALOG_RECREATE);
+    assert_eq!(t.fake.count(|c| *c == Call::Recreate), 1);
+    assert_eq!(t.fake.count(|c| matches!(c, Call::RestoreBackup(_))), 0);
+}
+
+#[test]
+fn korrupt_zur_laufzeit_dialog() {
+    let mut t = app();
+    t.ereignis(geoeffnet());
+    assert!(!t.gibt(ids::CATALOG_CORRUPT));
+    t.ereignis(CatalogEvent::Corrupt);
+    assert_eq!(t.text(ids::CATALOG_CORRUPT), strings::CATALOG_CORRUPT);
+    t.klick_id(ids::CATALOG_RECREATE);
+    assert_eq!(t.fake.count(|c| *c == Call::Recreate), 1);
+}
+
+// ----- Ansichtswechsel -----
+
+#[test]
+fn ansicht_wechsel_flusht_autosave() {
+    let d = TempDir::new("start-flush");
+    let a = d.join("a.jpg");
+    jpeg(&a);
+    let mut t = app_mit(Some(a.clone()));
+    t.warte("bearbeitbar mit Fingerabdruck", |x| {
+        x.stage() == Stage::Editable && x.session().is_some_and(|s| s.fingerprint.is_some())
+    });
+    t.app().set_adjustment(AdjustmentKey::Exposure, 1.0);
+    t.step();
+    let begleit = lumen_sidecar::beside_path(&a);
+    assert!(!begleit.exists(), "vor dem Wechsel schon geschrieben");
+    t.klick_id(ids::VIEW_LIBRARY);
+    assert_eq!(t.app().view(), View::Library);
+    // Uhr steht: ohne Flush schriebe der Autosave nie.
+    t.warte("Begleitdatei", |_| begleit.exists());
+    // Die Editor-Sitzung bleibt.
+    assert!(t.app().session().is_some_and(|s| s.path == a));
+    t.klick_id(ids::VIEW_EDITOR);
+    assert_eq!(t.app().view(), View::Editor);
+}
+
+#[test]
+fn view_editor_aus_ohne_bild() {
+    let mut t = app();
+    t.ereignis(geoeffnet());
+    assert!(
+        by_test_id(&t.h, ids::VIEW_EDITOR)
+            .accesskit_node()
+            .is_disabled()
+    );
+    t.klick_id(ids::VIEW_EDITOR);
+    assert_eq!(t.app().view(), View::Library);
+    assert_eq!(t.app().dispatch(cmd::VIEW_EDITOR), None);
+}
+
+// ----- Einstellungen -----
+
+#[test]
+fn einstellungen_rundreise() {
+    let text = "\
+single_key_shortcuts = true
+
+[library]
+view = \"list\"
+tile_size = 260
+source = \"folder:7\"
+fremd = \"bleibt\"
+
+[library.filter]
+minRating = \"3\"
+colorLabel = [\"red\", \"none\"]
+flag = \"pick\"
+sort = \"rating_desc\"
+
+[import]
+photo_root = \"/home/m/Bilder/Fotos\"
+card_prompt = false
+xmp_label_names = \"en\"
+anders = 5
+
+[cache]
+thumbs_1600_max_mb = 512
+";
+    let dir = TempDir::new("settings-n6");
+    let p = dir.join("settings.toml");
+    std::fs::write(&p, text).unwrap();
+    let (s, w) = Settings::load(Some(&p));
+    assert_eq!(w, None);
+    assert_eq!(s.library.view, LibraryView::List);
+    assert_eq!(s.library.tile_size, 260);
+    assert_eq!(s.library.source, LibrarySource::Folder(7));
+    assert_eq!(
+        s.library.filter,
+        LibraryFilter {
+            min_rating: 3,
+            color_labels: vec![ColorLabelFilter::Red, ColorLabelFilter::None],
+            flag: FlagFilter::Pick,
+            sort: ImageSort::RatingDesc,
+        }
+    );
+    assert_eq!(
+        s.import.photo_root,
+        Some(PathBuf::from("/home/m/Bilder/Fotos"))
+    );
+    assert!(!s.import.card_prompt);
+    assert!(s.import.xmp_write, "xmp_write fehlt → true (O1 = b)");
+    assert_eq!(s.import.xmp_label_lang, LabelLang::En);
+    assert_eq!(s.cache.thumbs_1600_max_mb, 512);
+    let neu = s.to_toml();
+    let t: toml::Table = neu.parse().unwrap();
+    assert_eq!(t["library"]["fremd"].as_str(), Some("bleibt"), "{neu}");
+    assert_eq!(t["import"]["anders"].as_integer(), Some(5), "{neu}");
+    assert_eq!(t["library"]["filter"]["minRating"].as_str(), Some("3"));
+    std::fs::write(&p, &neu).unwrap();
+    let (s2, _) = Settings::load(Some(&p));
+    assert_eq!(s2, s);
+    assert_eq!(s2.to_toml(), neu);
+    // Standardwerte: Filter ohne Eintraege, Quelle „all“.
+    let d = Settings::default();
+    assert_eq!(d.library.source, LibrarySource::All);
+    assert_eq!(d.library.tile_size, 200);
+    assert!(d.import.card_prompt && d.import.xmp_write);
+    assert_eq!(d.import.xmp_label_lang, LabelLang::De);
+    let t: toml::Table = d.to_toml().parse().unwrap();
+    assert!(t["library"].get("filter").is_none(), "{}", d.to_toml());
+}
+
+#[test]
+fn standard_fotowurzel() {
+    let home = Path::new("/home/m");
+    let dirs =
+        "# kommentar\nXDG_DESKTOP_DIR=\"$HOME/Schreibtisch\"\nXDG_PICTURES_DIR=\"$HOME/Bilder\"\n";
+    assert_eq!(
+        default_photo_root(Some(dirs), home),
+        PathBuf::from("/home/m/Bilder/Fotos")
+    );
+    assert_eq!(
+        default_photo_root(Some("XDG_PICTURES_DIR=\"/daten/fotos\"\n"), home),
+        PathBuf::from("/daten/fotos/Fotos")
+    );
+    assert_eq!(
+        default_photo_root(None, home),
+        PathBuf::from("/home/m/Pictures/Fotos")
+    );
+    assert_eq!(
+        default_photo_root(Some("XDG_MUSIC_DIR=\"$HOME/Musik\"\n"), home),
+        PathBuf::from("/home/m/Pictures/Fotos")
+    );
+}

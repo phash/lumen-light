@@ -1,6 +1,8 @@
 //! Gemeinsame Helfer der App-Tests.
 #![allow(dead_code)]
 
+pub mod fake_catalog;
+
 use std::path::PathBuf;
 
 use egui_kittest::kittest::{Queryable, by};

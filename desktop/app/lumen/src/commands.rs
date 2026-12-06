@@ -250,12 +250,12 @@ impl CommandBus {
                 false,
             ),
             (cmd::ESCAPE, strings::CMD_ESCAPE, None, Global, false, false),
-            // N6: Ansichtswechsel (Taste `G` im Editor); Menue und Wirkung
-            // kommen mit der Hauptansicht (Plan N6 Task 12).
+            // N6: Ansichtswechsel (Taste `G` im Editor), Menue „Ansicht“
+            // (Plan N6 Task 12).
             (
                 cmd::VIEW_LIBRARY,
                 strings::CMD_VIEW_LIBRARY,
-                None,
+                Some(strings::MENU_VIEW),
                 Global,
                 false,
                 false,
@@ -263,7 +263,7 @@ impl CommandBus {
             (
                 cmd::VIEW_EDITOR,
                 strings::CMD_VIEW_EDITOR,
-                None,
+                Some(strings::MENU_VIEW),
                 Global,
                 true,
                 false,

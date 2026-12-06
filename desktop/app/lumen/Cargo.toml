@@ -40,6 +40,9 @@ toml.workspace = true
 # Selbsttest (Task 21) dekodiert ein Golden-PNG im Produktionscode.
 png.workspace = true
 sha2.workspace = true
+# N6: Katalog (Bibliothek), Vorschaubilder dekodieren (`lumen-thumb-io`).
+lumen-catalog.workspace = true
+image.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
@@ -50,7 +53,6 @@ winit.workspace = true
 
 [dev-dependencies]
 egui_kittest.workspace = true
-image.workspace = true
 insta.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]

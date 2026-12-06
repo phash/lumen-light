@@ -142,6 +142,25 @@ const MASKEN_RADIAL: &[&str] = &[
 ];
 /// N4 Crop-Overlay (Crop-Modus an).
 const CROP: &[&str] = &[ids::CROP_OVERLAY, ids::CROP_MOVE];
+/// N6 Hauptansicht mit Katalog: laden, dann geoeffnet.
+const BIBLIOTHEK: &[&str] = &[
+    ids::VIEW_LIBRARY,
+    ids::VIEW_EDITOR,
+    ids::LIBRARY_LOADING,
+    ids::LIBRARY_HEADING,
+];
+/// N6 Katalog-Fehlerseiten und der Dialog „beschädigt“.
+const KATALOG_SEITEN: &[&str] = &[
+    ids::CATALOG_LOCKED,
+    ids::CATALOG_QUIT,
+    ids::CATALOG_NEWER,
+    ids::CATALOG_FOREIGN,
+    ids::CATALOG_MIGRATION_FAILED,
+    ids::CATALOG_OPEN_FAILED,
+    ids::CATALOG_CORRUPT,
+    ids::CATALOG_RESTORE_BACKUP,
+    ids::CATALOG_RECREATE,
+];
 
 #[test]
 fn ids_vollstaendig_abgedeckt() {
@@ -166,6 +185,8 @@ fn ids_vollstaendig_abgedeckt() {
         MASKEN_VERLAUF,
         MASKEN_RADIAL,
         CROP,
+        BIBLIOTHEK,
+        KATALOG_SEITEN,
     ] {
         for id in liste {
             assert!(abgedeckt.insert(id), "{id} doppelt in den Szenarien");
@@ -702,6 +723,77 @@ fn ids_dialoge() {
     t.pruefe(&[ids::ABOUT_DIALOG, ids::ABOUT_CLOSE]);
     for id in DIALOGE {
         assert!(id.starts_with("shortcut-") || id.starts_with("about-"));
+    }
+}
+
+/// App mit `FakeCatalog` (N6): Bibliothek als Startansicht.
+fn app_mit_katalog() -> (T, common::fake_catalog::FakeCatalog) {
+    let fake = common::fake_catalog::FakeCatalog::new();
+    let port = std::cell::RefCell::new(Some(fake.port()));
+    let t = app_mit(|deps, _| deps.catalog = port.borrow_mut().take());
+    (t, fake)
+}
+
+fn geoeffnet() -> lumen_catalog::CatalogEvent {
+    lumen_catalog::CatalogEvent::Opened(lumen_catalog::db::OpenInfo {
+        catalog_uuid: "u".into(),
+        created: true,
+        migrated_from: None,
+        backup: None,
+        was_unclean: false,
+    })
+}
+
+#[test]
+fn ids_bibliothek() {
+    let (mut t, fake) = app_mit_katalog();
+    t.step();
+    t.pruefe(&[ids::VIEW_LIBRARY, ids::VIEW_EDITOR, ids::LIBRARY_LOADING]);
+    fake.push(geoeffnet());
+    t.step();
+    t.step();
+    t.pruefe(&[ids::VIEW_LIBRARY, ids::VIEW_EDITOR, ids::LIBRARY_HEADING]);
+}
+
+#[test]
+fn ids_katalog_seiten() {
+    use lumen_catalog::{CatalogEvent, OpenError};
+    let faelle: [(OpenError, &[&str]); 6] = [
+        (OpenError::Locked, &[ids::CATALOG_LOCKED, ids::CATALOG_QUIT]),
+        (
+            OpenError::Newer { found: 2, known: 1 },
+            &[ids::CATALOG_NEWER],
+        ),
+        (OpenError::Foreign, &[ids::CATALOG_FOREIGN]),
+        (
+            OpenError::Migration {
+                step: 2,
+                backup: "/d/backups/catalog-v1-20261205-101500.sqlite".into(),
+                cause: "x".into(),
+            },
+            &[ids::CATALOG_MIGRATION_FAILED],
+        ),
+        (
+            OpenError::Io("Zugriff verweigert".into()),
+            &[ids::CATALOG_OPEN_FAILED],
+        ),
+        (
+            OpenError::Corrupt {
+                backup: Some("/d/backups/catalog-v1-20261205-101500.sqlite".into()),
+            },
+            &[
+                ids::CATALOG_CORRUPT,
+                ids::CATALOG_RESTORE_BACKUP,
+                ids::CATALOG_RECREATE,
+            ],
+        ),
+    ];
+    for (fehler, liste) in faelle {
+        let (mut t, fake) = app_mit_katalog();
+        fake.push(CatalogEvent::OpenFailed(fehler));
+        t.step();
+        t.step();
+        t.pruefe(liste);
     }
 }
 

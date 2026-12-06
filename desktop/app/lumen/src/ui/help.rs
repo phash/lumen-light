@@ -57,8 +57,10 @@ pub(crate) fn close_button(ui: &mut Ui, test_id: &str) -> bool {
     k.clicked()
 }
 
-/// Zeichnet den Dialog; `single_keys` ist der aktuelle Schalterwert.
-pub fn show(ctx: &egui::Context, bus: &CommandBus, single_keys: bool) -> HelpOutput {
+/// Zeichnet den Dialog; `single_keys` ist der aktuelle Schalterwert, `view`
+/// die Ansicht, deren Zeilen die Tabelle zeigt (N6: Editor bzw.
+/// Bibliothek).
+pub fn show(ctx: &egui::Context, bus: &CommandBus, single_keys: bool, view: Scope) -> HelpOutput {
     let mut out = HelpOutput::default();
     let hoehe = (ctx.content_rect().height() - 160.0).max(200.0);
     let m = egui::Modal::new(Id::unique("lumen-help"))
@@ -81,7 +83,7 @@ pub fn show(ctx: &egui::Context, bus: &CommandBus, single_keys: bool) -> HelpOut
                 }
                 ui.add_space(8.0);
                 ScrollArea::vertical().max_height(hoehe).show(ui, |ui| {
-                    table(ui, bus);
+                    table(ui, bus, view);
                 });
             });
         });
@@ -90,7 +92,7 @@ pub fn show(ctx: &egui::Context, bus: &CommandBus, single_keys: bool) -> HelpOut
 }
 
 /// Tabelle Taste | Befehl | Wann, eine Zeile je Befehl aus `BINDINGS`.
-fn table(ui: &mut Ui, bus: &CommandBus) {
+fn table(ui: &mut Ui, bus: &CommandBus, view: Scope) {
     Grid::new("lumen-help-table")
         .num_columns(3)
         .spacing([16.0, 4.0])
@@ -104,8 +106,7 @@ fn table(ui: &mut Ui, bus: &CommandBus) {
                 ui.label(RichText::new(kopf).small().color(theme::STONE_400));
             }
             ui.end_row();
-            // Bis zur Hauptansicht (Plan N6 Task 12) nur die Editor-Zeilen.
-            for z in shortcut_table(Scope::Editor) {
+            for z in shortcut_table(view) {
                 let titel = bus.get(z.command).map_or(z.command, |c| c.title);
                 ui.label(RichText::new(z.keys).monospace().color(theme::STONE_200));
                 ui.label(RichText::new(titel).color(theme::STONE_200));

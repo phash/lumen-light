@@ -16,6 +16,7 @@
 //! `ReconcileReason` in `pending`.
 //! Task 10: Vorschaubild-Cache `thumbs.sqlite` (400er eingebettet im Import,
 //! 1600er bei Bedarf, Umschluesseln nach dem Hash, Raeumung) in `thumbs`.
+//! Task 12: Sprache der XMP-Labelnamen (`xmp::LabelLang`, Task 19 fuellt `xmp`).
 
 use std::path::PathBuf;
 
@@ -40,6 +41,7 @@ pub mod thumbs;
 pub mod volumes;
 pub mod walk;
 mod writer;
+pub mod xmp;
 
 pub use card::{CardId, CardInfo};
 pub use catalog::{Catalog, WriteHold};

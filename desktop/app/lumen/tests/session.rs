@@ -19,7 +19,7 @@ use egui_kittest::Harness;
 use lumen::app::{AppDeps, LumenApp};
 use lumen::clock::FakeClock;
 use lumen::commands::CommandEnv;
-use lumen::events::AppEvent;
+use lumen::events::{AppEvent, OpenedImage};
 use lumen::folder::NavDir;
 use lumen::render::{FakeHandle, FakeRenderer, PreparedKind, RenderError, Renderer, Target};
 use lumen::session::{BannerKind, RebuildTimer, Stage, proxy_rebuild_needed, raw_error_text};
@@ -1030,7 +1030,13 @@ fn ereignis_image_opened() {
         .into_iter()
         .filter(|e| matches!(e, AppEvent::ImageOpened(_)))
         .collect();
-    assert_eq!(geoeffnet, [AppEvent::ImageOpened(d.join("a.jpg"))]);
+    assert_eq!(
+        geoeffnet,
+        [AppEvent::ImageOpened(OpenedImage {
+            id: None,
+            path: d.join("a.jpg")
+        })]
+    );
 }
 
 /// Begleitdatei fuer `foto` mit Standard-Reglern (ausser `regler`, Wire-
@@ -1152,7 +1158,7 @@ fn edit_changed_je_schub() {
         t.app()
             .events()
             .iter()
-            .filter(|e| **e == AppEvent::EditChanged)
+            .filter(|e| matches!(e, AppEvent::EditChanged(_)))
             .count()
     };
     for i in 0..10 {

@@ -289,6 +289,8 @@ fn deps(renderer: WgpuRenderer) -> AppDeps<WgpuRenderer> {
         restarted: None,
         restart_at: None,
         diag: None,
+        // Selbsttest ohne Katalog (Editor wie N3).
+        catalog: None,
     }
 }
 

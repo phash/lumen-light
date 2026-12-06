@@ -1,0 +1,233 @@
+//! `FakeCatalog`: deterministischer `CatalogPort` fuer die Bibliotheks-
+//! kittests (Builder-Ruling 3). Zeichnet jeden Aufruf auf, liefert die mit
+//! `push` eingelegten Ereignisse bei `poll` und keine Threads.
+#![allow(dead_code)]
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use lumen::catalog_bridge::CatalogPort;
+use lumen_catalog::query::LibraryQuery;
+use lumen_catalog::{
+    CardId, CatalogEvent, FolderId, ImageId, JobId, OwnWrites, ReconcileReason, RenderedThumb,
+    ThumbScope,
+};
+use lumen_core::edit_state::ImageEditState;
+use lumen_core::library::meta::ImageMetaPatch;
+use lumen_core::sched::CpuBudget;
+use lumen_sidecar::DiskState;
+
+/// Ein aufgezeichneter Aufruf.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Call {
+    LoadEdit(ImageId, u64),
+    RestoreBackup(PathBuf),
+    Recreate,
+    Query(LibraryQuery, u64),
+    FetchRows(Vec<ImageId>, u64),
+    SetMeta(Vec<ImageId>, ImageMetaPatch, u64),
+    UpsertEdit(ImageId, u64),
+    RemoveImages(Vec<ImageId>, u64),
+    DismissCard(CardId),
+    ImportFolder(PathBuf),
+    RescanFolder(FolderId),
+    RemoveFolder(FolderId, u64),
+    Prioritize(Vec<ImageId>),
+    SetCpu(CpuBudget),
+    Cancel(JobId),
+    TakeFingerprint(ImageId),
+    Reconcile(ReconcileReason),
+    SidecarWritten(ImageId),
+    SidecarFailed(ImageId),
+    StoreThumb(ImageId),
+    Want1600(ImageId),
+    RebuildThumbs(ThumbScope),
+    Evict1600(u64),
+}
+
+impl Call {
+    /// Aendert der Aufruf den Katalog (oder dessen Cache)?
+    pub fn is_write(&self) -> bool {
+        !matches!(
+            self,
+            Call::LoadEdit(..)
+                | Call::Query(..)
+                | Call::FetchRows(..)
+                | Call::DismissCard(_)
+                | Call::Prioritize(_)
+                | Call::SetCpu(_)
+                | Call::Cancel(_)
+        )
+    }
+}
+
+struct Inner {
+    calls: Vec<Call>,
+    events: VecDeque<CatalogEvent>,
+    thumbs_path: PathBuf,
+    next_job: u64,
+    own: Arc<OwnWrites>,
+}
+
+/// Geteilter Griff: die App haelt eine Kopie als `Box<dyn CatalogPort>`,
+/// der Test die andere.
+#[derive(Clone)]
+pub struct FakeCatalog {
+    inner: Arc<Mutex<Inner>>,
+}
+
+impl Default for FakeCatalog {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FakeCatalog {
+    pub fn new() -> Self {
+        let thumbs_path = std::env::temp_dir().join(format!(
+            "lumen-fake-catalog-{}-fehlt/thumbs.sqlite",
+            std::process::id()
+        ));
+        FakeCatalog {
+            inner: Arc::new(Mutex::new(Inner {
+                calls: Vec::new(),
+                events: VecDeque::new(),
+                thumbs_path,
+                next_job: 1,
+                own: Arc::new(OwnWrites::new()),
+            })),
+        }
+    }
+
+    /// Cache-Datei fuer `thumbs_path` (Tests mit echtem `thumbs.sqlite`).
+    pub fn set_thumbs_path(&self, p: PathBuf) {
+        self.lock().thumbs_path = p;
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap()
+    }
+
+    fn rec(&self, c: Call) {
+        self.lock().calls.push(c);
+    }
+
+    /// Ereignis fuer das naechste `poll`.
+    pub fn push(&self, e: CatalogEvent) {
+        self.lock().events.push_back(e);
+    }
+
+    pub fn calls(&self) -> Vec<Call> {
+        self.lock().calls.clone()
+    }
+
+    /// Zahl der schreibenden Aufrufe.
+    pub fn writes(&self) -> usize {
+        self.lock().calls.iter().filter(|c| c.is_write()).count()
+    }
+
+    pub fn count(&self, f: impl Fn(&Call) -> bool) -> usize {
+        self.lock().calls.iter().filter(|c| f(c)).count()
+    }
+
+    pub fn clear_calls(&self) {
+        self.lock().calls.clear();
+    }
+
+    /// Als Port fuer `AppDeps::catalog`.
+    pub fn port(&self) -> Box<dyn CatalogPort> {
+        Box::new(self.clone())
+    }
+
+    fn job(&self) -> JobId {
+        let mut i = self.lock();
+        let j = JobId(i.next_job);
+        i.next_job += 1;
+        j
+    }
+}
+
+impl CatalogPort for FakeCatalog {
+    fn load_edit(&self, id: ImageId, req: u64) {
+        self.rec(Call::LoadEdit(id, req));
+    }
+    fn restore_backup(&self, backup: PathBuf) {
+        self.rec(Call::RestoreBackup(backup));
+    }
+    fn recreate(&self) {
+        self.rec(Call::Recreate);
+    }
+    fn query(&self, q: LibraryQuery, generation: u64) {
+        self.rec(Call::Query(q, generation));
+    }
+    fn fetch_rows(&self, ids: Vec<ImageId>, generation: u64) {
+        self.rec(Call::FetchRows(ids, generation));
+    }
+    fn set_meta(&self, ids: Vec<ImageId>, patch: ImageMetaPatch, req: u64) {
+        self.rec(Call::SetMeta(ids, patch, req));
+    }
+    fn upsert_edit(&self, id: ImageId, _state: &ImageEditState, _at_ms: i64, req: u64) {
+        self.rec(Call::UpsertEdit(id, req));
+    }
+    fn remove_images(&self, ids: Vec<ImageId>, req: u64) {
+        self.rec(Call::RemoveImages(ids, req));
+    }
+    fn dismiss_card(&self, card: CardId) {
+        self.rec(Call::DismissCard(card));
+    }
+    fn import_folder(&self, root: PathBuf) -> JobId {
+        self.rec(Call::ImportFolder(root));
+        self.job()
+    }
+    fn rescan_folder(&self, id: FolderId) -> JobId {
+        self.rec(Call::RescanFolder(id));
+        self.job()
+    }
+    fn remove_folder(&self, id: FolderId, req: u64) {
+        self.rec(Call::RemoveFolder(id, req));
+    }
+    fn prioritize(&self, visible: Vec<ImageId>) {
+        self.rec(Call::Prioritize(visible));
+    }
+    fn set_cpu(&self, budget: CpuBudget) {
+        self.rec(Call::SetCpu(budget));
+    }
+    fn cancel(&self, job: JobId) {
+        self.rec(Call::Cancel(job));
+    }
+    fn take_fingerprint(&self, id: ImageId, _size: u64, _mtime_ns: i64, _sha: [u8; 32]) {
+        self.rec(Call::TakeFingerprint(id));
+    }
+    fn own_writes(&self) -> Arc<OwnWrites> {
+        Arc::clone(&self.lock().own)
+    }
+    fn reconcile(&self, reason: ReconcileReason) {
+        self.rec(Call::Reconcile(reason));
+    }
+    fn sidecar_written(&self, id: ImageId, _sig: DiskState, _saved_at: String) {
+        self.rec(Call::SidecarWritten(id));
+    }
+    fn sidecar_failed(&self, id: ImageId) {
+        self.rec(Call::SidecarFailed(id));
+    }
+    fn store_thumb(&self, id: ImageId, _t: RenderedThumb) {
+        self.rec(Call::StoreThumb(id));
+    }
+    fn want_1600(&self, id: ImageId) {
+        self.rec(Call::Want1600(id));
+    }
+    fn rebuild_thumbs(&self, scope: ThumbScope) -> JobId {
+        self.rec(Call::RebuildThumbs(scope));
+        self.job()
+    }
+    fn evict_1600(&self, max_bytes: u64) {
+        self.rec(Call::Evict1600(max_bytes));
+    }
+    fn thumbs_path(&self) -> PathBuf {
+        self.lock().thumbs_path.clone()
+    }
+    fn poll(&self) -> Vec<CatalogEvent> {
+        self.lock().events.drain(..).collect()
+    }
+}

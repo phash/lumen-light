@@ -156,6 +156,25 @@ test_ids! {
     RADIAL_MASK_HANDLE_CENTER = "radial-mask-handle-center";
     RADIAL_MASK_HANDLE_RX = "radial-mask-handle-rx";
     RADIAL_MASK_HANDLE_RY = "radial-mask-handle-ry";
+
+    // Hauptansicht (N6, Desktop-neu, Spec „Barrierefreiheit und Test-IDs“).
+    VIEW_LIBRARY = "view-library";
+    VIEW_EDITOR = "view-editor";
+    // Bibliothek (`pages/Library.tsx`).
+    LIBRARY_HEADING = "library-heading";
+    LIBRARY_LOADING = "library-loading";
+    // Katalog-Seiten (N6, Desktop-neu; `catalog-foreign`,
+    // `catalog-migration-failed`, `catalog-open-failed`, `catalog-quit`,
+    // `catalog-restore-backup`, `catalog-recreate` ergaenzt Task 12).
+    CATALOG_LOCKED = "catalog-locked";
+    CATALOG_QUIT = "catalog-quit";
+    CATALOG_NEWER = "catalog-newer";
+    CATALOG_FOREIGN = "catalog-foreign";
+    CATALOG_MIGRATION_FAILED = "catalog-migration-failed";
+    CATALOG_OPEN_FAILED = "catalog-open-failed";
+    CATALOG_CORRUPT = "catalog-corrupt";
+    CATALOG_RESTORE_BACKUP = "catalog-restore-backup";
+    CATALOG_RECREATE = "catalog-recreate";
 }
 
 /// N4-IDs der Spec, deren UI noch fehlt (Task 13-Ruling). Leer seit Task 16:

@@ -1128,7 +1128,7 @@ Begleitdatei die portable Kopie.** Beide werden bei jedem Speichern geschrieben.
   nur als Datei. Die 1600er entsteht (A50): beim entwickelten Rendern (fällt dort
   ab); **bei Bedarf aus der eingebetteten Vorschau** (wie Desktop-Spec „400 und
   1600 aus dem eingebetteten JPEG“), sobald eine Kachel mehr als 480 Gerätepixel
-  braucht (Kachel × dpr > 480, z. B. 320 px × 1,5) oder die N7-Lupe sie anfordert;
+  braucht (Kachel × dpr ≥ 480, z. B. 320 px × 1,5) oder die N7-Lupe sie anfordert;
   nicht beim Import (Ziel „Erstimport ≤ 3 min“). Ist die größte eingebettete
   Vorschau < 1600, wird sie ohne Hochskalieren gespeichert. Bis die 1600er da ist,
   zeigt die Kachel die 400er hochskaliert.
@@ -1196,7 +1196,7 @@ Begleitdatei die portable Kopie.** Beide werden bei jedem Speichern geschrieben.
   mindestens 3 × sichtbare Kacheln (sichtbar ± die vorausgeholten Bildschirme;
   140-px-Kacheln auf 4K ≈ 300 sichtbar, also ≥ 900 Einträge à ~60 KB). Reicht das
   Budget nicht für 3 × sichtbar, wird es bis 384 MiB angehoben (A50).
-  `lumen-thumb-io` liest den BLOB (bzw. die 1600er-Datei, wenn Kachel × dpr > 480),
+  `lumen-thumb-io` liest den BLOB (bzw. die 1600er-Datei, wenn Kachel × dpr ≥ 480),
   dekodiert, verkleinert (Box) und schickt RGBA8; `logic()` lädt höchstens 8
   Texturen je Frame hoch (A31).
   Fehlt ein Eintrag: Platzhalter `image-thumb-placeholder-{id}` mit Formatkürzel
@@ -2078,7 +2078,7 @@ Spec-Autors**):
   nicht); Eigenschaftstest gegen `natural_cmp`; damit braucht `rusqlite` kein
   Feature `collation`.
 - **A50** Textur-LRU nach Byte-Budget (192 MiB, mindestens 3 × sichtbar, bis 384 MiB);
-  1600er auch aus der eingebetteten Vorschau, aber bei Bedarf (Kachel × dpr > 480,
+  1600er auch aus der eingebetteten Vorschau, aber bei Bedarf (Kachel × dpr ≥ 480,
   N7-Lupe), nicht beim Import; bis dahin 400er hochskaliert. Gleicht die
   Desktop-Spec („400 und 1600 aus dem eingebetteten JPEG“) und die N7-Erwartung
   „1600 aus dem N6-Cache“ an.

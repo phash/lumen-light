@@ -44,6 +44,9 @@ use lumen_gpu::{DevelopParams, Geometry, NoiseModel, ReadbackData};
 use lumen_raw::{DecoderRegistry, OpenOptions, RawError, SourceFormat, proxy_long_edge};
 use lumen_sidecar::{Fingerprint, Loaded, SidecarStore};
 
+use lumen_catalog::{CatalogEvent, ImageId};
+use lumen_core::sched::CpuBudget;
+
 use crate::autosave::{
     AutosaveQueue, Block, FingerprintOutcome, LoadInfo, QuitProgress, SaveStatus, WriteOrder,
     WriteOutcome,
@@ -53,13 +56,16 @@ use crate::builtin_panels::{
     axis_value, hsl_axis_label, hsl_channel_label, mask_feather, panel_cmd, panel_id, param,
     param_def, parse_hsl_param, parse_mask_param,
 };
+use crate::catalog_bridge::{CatalogPort, system_cpu_budget};
 use crate::clock::{Clock, FakeClock, Millis};
 use crate::commands::{CommandBus, CommandEnv};
 use crate::diag::DiagRun;
-use crate::events::{AppEvent, EventBus};
+use crate::events::{AppEvent, EventBus, OpenedImage};
 use crate::folder::{FolderList, NavDir, is_raw_ext};
 use crate::input::{self, AppFlags};
 use crate::io_worker::{IoJob, IoResult, IoWorker, Waker};
+use crate::library::pages::{self, PageAction};
+use crate::library::state::{CatalogPhase, LibraryState};
 use crate::lifecycle::{
     LostPage, QUIT_WAIT_MS, QuitFlow, RestartDecision, decide, restart_env, unix_ms,
     write_pending_sync,
@@ -79,6 +85,7 @@ use crate::ui::viewport::{self, ViewUi, ViewportInput};
 use crate::ui::{
     self, about, announce, banners, help, histogram, ids, quit, sidebar, slider, toolbar,
 };
+use crate::view::View as MainView;
 use crate::{START_WINDOW_SIZE, cli, device, strings, theme};
 
 /// Wofuer ein Readback von `out_full` laeuft (Spec „Auto-Ton und Auto-WB“,
@@ -107,6 +114,11 @@ pub fn straighten_analysis_input(d: &ReadbackData) -> Vec<u8> {
     const N: u32 = STRAIGHTEN_ANALYSIS_SIZE as u32;
     area_average_rgba(&d.rgba, d.width, d.height, N, N)
 }
+
+/// So lange nach der letzten Interaktion gilt der Nutzer als aktiv
+/// (`CpuBudget::set_interacting`, Pools schrumpfen auf 1; wie die Pause des
+/// GPU-Schedulers nach Interaktion).
+pub const CPU_INTERACTION_MS: Millis = 250;
 
 /// Hoechstzahl gemerkter stderr-Zeilen (`LumenApp::stderr_lines`).
 const STDERR_KEEP: usize = 32;
@@ -159,6 +171,9 @@ pub struct AppDeps<R> {
     pub restart_at: Option<u64>,
     /// `LUMEN_DIAG=frames`.
     pub diag: Option<crate::diag::DiagMode>,
+    /// Katalog (N6); `None` = ohne Bibliothek (Tests, Selbsttest), die App
+    /// startet dann im Editor wie in N3.
+    pub catalog: Option<Box<dyn CatalogPort>>,
 }
 
 impl<R> AppDeps<R> {
@@ -178,6 +193,7 @@ impl<R> AppDeps<R> {
             restarted: None,
             restart_at: None,
             diag: None,
+            catalog: None,
         }
     }
 }
@@ -370,6 +386,17 @@ pub struct LumenApp<R: Renderer> {
     /// `logic()`-Zeit des laufenden Mess-Frames (ohne Render-Submit), `ui()`
     /// kommt dazu.
     diag_logic: Option<Duration>,
+    /// Katalog (N6), `None` ohne Bibliothek.
+    catalog: Option<Box<dyn CatalogPort>>,
+    /// Bibliothek gegenueber dem Katalog.
+    library: LibraryState<egui::TextureHandle>,
+    /// Hauptansicht (ohne Katalog immer der Editor).
+    view: MainView,
+    /// CPU-Budget des Katalogs (Interaktion schaltet um).
+    cpu: CpuBudget,
+    /// Katalog-ID des offenen Bildes (Task 16 oeffnet per ID; lose Dateien
+    /// `None`).
+    open_image_id: Option<ImageId>,
 }
 
 /// Geometrie, die die Vorher-Seite betrifft: Zuschnitt, Winkel (Bits, damit
@@ -442,6 +469,21 @@ impl<R: Renderer> LumenApp<R> {
         }
         let (vp, dpr) = viewport_of(&ctx);
         let (open_tx, open_rx) = mpsc::channel();
+        // Startansicht (A22): Bibliothek, mit Pfad auf der Kommandozeile der
+        // Editor; ohne Katalog immer der Editor.
+        let view = if deps.catalog.is_some() && deps.start.paths.is_empty() {
+            MainView::Library
+        } else {
+            MainView::Editor
+        };
+        // Kernzahlen fuer das CPU-Budget (A68), einmal beim Start.
+        let cpu = if let Some(c) = &deps.catalog {
+            let b = system_cpu_budget();
+            c.set_cpu(b);
+            b
+        } else {
+            CpuBudget::new(1, 1)
+        };
         let mut app = LumenApp {
             drop_hint,
             last_command: None,
@@ -513,6 +555,11 @@ impl<R: Renderer> LumenApp<R> {
             restart_at: deps.restart_at,
             diag: deps.diag.map(DiagRun::new),
             diag_logic: None,
+            catalog: deps.catalog,
+            library: LibraryState::new(),
+            view,
+            cpu,
+            open_image_id: None,
         };
         if deps.restarted.is_some() {
             app.set_banner(Banner::new(
@@ -562,8 +609,8 @@ impl<R: Renderer> LumenApp<R> {
         let offen = matches!(stage, Stage::Preview | Stage::Editable | Stage::He)
             || (stage == Stage::Failed && preview);
         CommandEnv {
-            editor: true,
-            library: false,
+            editor: self.view == MainView::Editor,
+            library: self.view == MainView::Library,
             selection: u32::from(offen),
             editable: stage == Stage::Editable,
             mask_counts: CommandEnv::count_masks(&self.state.masks),
@@ -579,6 +626,8 @@ impl<R: Renderer> LumenApp<R> {
         match c {
             cmd::FILE_OPEN => self.start_dialog(),
             cmd::FILE_QUIT => self.begin_quit(),
+            cmd::VIEW_LIBRARY => self.set_view(MainView::Library),
+            cmd::VIEW_EDITOR => self.set_view(MainView::Editor),
             cmd::EDIT_UNDO => self.undo(),
             cmd::EDIT_REDO => self.redo(),
             cmd::EDIT_RESET_ALL => self.reset_all(),
@@ -651,9 +700,137 @@ impl<R: Renderer> LumenApp<R> {
 
     // ----- Tasten -----
 
-    /// Ein modaler Dialog ist offen (Sperrregel 2, Esc-Stufe 2).
+    /// Ein modaler Dialog ist offen (Sperrregel 2, Esc-Stufe 2), auch der
+    /// Dialog „Katalog beschädigt“.
     pub fn modal_open(&self) -> bool {
-        self.help_open || self.about_open || self.quit.dialog().is_some()
+        self.help_open
+            || self.about_open
+            || self.quit.dialog().is_some()
+            || matches!(self.library.phase(), CatalogPhase::Corrupt { .. })
+    }
+
+    // ----- Hauptansicht und Katalog (N6) -----
+
+    /// Aktuelle Hauptansicht.
+    pub fn view(&self) -> MainView {
+        self.view
+    }
+
+    /// Bibliothek (Zustand gegenueber dem Katalog).
+    pub fn library(&self) -> &LibraryState<egui::TextureHandle> {
+        &self.library
+    }
+
+    /// Laeuft die App mit Katalog?
+    pub fn has_catalog(&self) -> bool {
+        self.catalog.is_some()
+    }
+
+    /// CPU-Budget, das der Katalog zuletzt bekam.
+    pub fn cpu_budget(&self) -> CpuBudget {
+        self.cpu
+    }
+
+    /// Hauptansicht wechseln. Ohne Katalog gibt es keine Bibliothek, ohne
+    /// offenes Bild keinen Editor. Beim Verlassen des Editors flusht der
+    /// Autosave sofort (wie Fokusverlust); die Editor-Sitzung bleibt.
+    pub fn set_view(&mut self, v: MainView) {
+        if v == self.view
+            || (v == MainView::Library && self.catalog.is_none())
+            || (v == MainView::Editor && self.session.is_none())
+        {
+            return;
+        }
+        if self.view == MainView::Editor {
+            let now = self.clock.now();
+            self.set_bypass(false);
+            self.state.flush();
+            self.note_edit(now);
+            self.autosave.on_focus_lost(now);
+            for o in self.autosave.due(now) {
+                self.send_write(o);
+            }
+        }
+        self.view = v;
+    }
+
+    /// Bild-Ereignis zum offenen Bild.
+    fn opened_image(&self, path: PathBuf) -> OpenedImage {
+        OpenedImage {
+            id: self.open_image_id,
+            path,
+        }
+    }
+
+    /// Katalog-Ereignisse abholen und verarbeiten, Vorschaubilder laden und
+    /// hochladen, CPU-Budget nach Interaktion umschalten (nur `logic()`).
+    fn poll_catalog(&mut self, ctx: &egui::Context, now: Millis) {
+        let Some(port) = self.catalog.as_deref() else {
+            return;
+        };
+        for e in port.poll() {
+            let im_betrieb_kaputt = matches!(e, CatalogEvent::Corrupt);
+            for a in self.library.handle(e, port, &self.settings) {
+                self.events.emit(a);
+            }
+            if im_betrieb_kaputt {
+                let backup = self.data_dir.as_ref().and_then(|d| {
+                    lumen_catalog::db::latest_backup(&lumen_catalog::CatalogPaths {
+                        data_dir: d.clone(),
+                        cache_dir: d.clone(),
+                    })
+                });
+                self.library.set_corrupt_backup(backup);
+            }
+        }
+        if self.library.is_open() {
+            self.library
+                .start_thumb_io(port.thumbs_path(), Arc::clone(&self.waker));
+        }
+        self.library.tick(port, |id, w, h, px| {
+            ctx.load_texture(
+                format!("lumen-thumb-{}", id.0),
+                egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], px),
+                egui::TextureOptions::LINEAR,
+            )
+        });
+        if self.library.wants_frame() {
+            ctx.request_repaint();
+        }
+        let aktiv = self.events.interacting()
+            || self
+                .events
+                .last_interaction()
+                .is_some_and(|t| now.saturating_sub(t) < CPU_INTERACTION_MS);
+        if aktiv != self.cpu.interacting() {
+            self.cpu.set_interacting(aktiv);
+            port.set_cpu(self.cpu);
+        }
+        if aktiv && let Some(t) = self.events.last_interaction() {
+            let rest = t.saturating_add(CPU_INTERACTION_MS).saturating_sub(now);
+            ctx.request_repaint_after(Duration::from_millis(rest.max(1)));
+        }
+    }
+
+    /// Knopf einer Katalog-Seite ausfuehren.
+    fn on_page_action(&mut self, a: PageAction) {
+        match a {
+            PageAction::Quit => {
+                self.dispatch(cmd::FILE_QUIT);
+            }
+            PageAction::Restore(b) => {
+                if let Some(c) = &self.catalog {
+                    c.restore_backup(b);
+                    self.library.set_loading();
+                }
+            }
+            PageAction::Recreate => {
+                if let Some(c) = &self.catalog {
+                    c.recreate();
+                    self.library.set_loading();
+                }
+            }
+        }
     }
 
     pub fn help_open(&self) -> bool {
@@ -703,7 +880,8 @@ impl<R: Renderer> LumenApp<R> {
     /// der Eingabe nehmen.
     pub fn handle_raw_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         let flags = self.app_flags(ctx);
-        let kc = input::context_from(ctx, &flags);
+        let mut kc = input::context_from(ctx, &flags);
+        kc.view = self.view.scope();
         for k in input::preprocess_keys(
             raw,
             &kc,
@@ -1593,6 +1771,12 @@ impl<R: Renderer> LumenApp<R> {
         }
         self.sidecar_offer = None;
         self.foreign = None;
+        // Oeffnen per Dialog, Ablegen oder Kommandozeile zeigt den Editor
+        // (A22); lose Dateien haben keine Katalog-ID (Task 16 setzt sie).
+        if origin != OpenOrigin::Nav {
+            self.view = MainView::Editor;
+        }
+        self.open_image_id = None;
         self.generation += 1;
         let generation = self.generation;
         self.state.reset_for_new_image();
@@ -1713,9 +1897,14 @@ impl<R: Renderer> LumenApp<R> {
             self.poll_quit(ctx, now);
             return;
         }
-        if self.state.tick(CoreMillis(now)) {
-            self.events.emit(AppEvent::EditChanged);
+        if self.state.tick(CoreMillis(now))
+            && let Some(p) = self.session.as_ref().map(|s| s.path.clone())
+        {
+            let bild = self.opened_image(p);
+            self.events.emit(AppEvent::EditChanged(bild));
         }
+        self.events.tick(now);
+        self.poll_catalog(ctx, now);
         self.note_edit(now);
         self.refresh_sidebar_model();
         if let Err(e) = self.settings_writer.tick() {
@@ -2299,7 +2488,8 @@ impl<R: Renderer> LumenApp<R> {
             self.set_banner(b);
         }
         self.dirty = true;
-        self.events.emit(AppEvent::ImageOpened(path));
+        let bild = self.opened_image(path);
+        self.events.emit(AppEvent::ImageOpened(bild));
         if let Some(fp) = fingerprint {
             self.check_fingerprint(fp);
         } else if finished && let Some(e) = self.autosave.open_entry() {
@@ -2926,6 +3116,7 @@ impl<R: Renderer> LumenApp<R> {
     fn schedule(&self, ctx: &egui::Context, now: Millis) {
         let mut fristen = vec![
             self.state.next_deadline().map(|m| m.0),
+            self.events.next_deadline(),
             self.folder.open_due,
             self.autosave.next_deadline(),
             self.quit.deadline(),
@@ -3446,10 +3637,82 @@ impl<R: Renderer> eframe::App for LumenApp<R> {
         for e in self.exit_sync() {
             eprintln!("{e}");
         }
+        // Katalog sauber schliessen (Warteschlange abarbeiten, Sicherung,
+        // Sperre frei), bevor eframe den Prozess beendet.
+        self.library = LibraryState::new();
+        self.catalog = None;
     }
 }
 
 impl<R: Renderer> LumenApp<R> {
+    /// Dialoge beider Ansichten: Beenden, Hilfe (Zeilen der Ansicht), Ueber,
+    /// Katalog beschädigt.
+    fn draw_dialogs(&mut self, ui: &mut egui::Ui) {
+        if let Some(name) = self.quit.dialog().map(str::to_owned) {
+            match quit::show(ui.ctx(), &name) {
+                quit::Answer::QuitAnyway => {
+                    self.quit.close_now();
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                quit::Answer::Cancel => self.quit.cancel(),
+                quit::Answer::None => {}
+            }
+        }
+        // Beenden laeuft: `logic()` muss die Ergebnisse abholen.
+        if self.quit.deadline().is_some() {
+            ui.ctx().request_repaint();
+        }
+        if self.help_open {
+            let h = help::show(
+                ui.ctx(),
+                &self.commands,
+                self.settings.single_key_shortcuts,
+                self.view.scope(),
+            );
+            if let Some(an) = h.single_keys {
+                self.update_settings(|s| s.single_key_shortcuts = an);
+            }
+            if h.close {
+                self.help_open = false;
+            }
+        }
+        if self.about_open && about::show(ui.ctx()) {
+            self.about_open = false;
+        }
+        if let CatalogPhase::Corrupt { backup } = self.library.phase() {
+            let backup = backup.clone();
+            if let Some(a) = pages::corrupt_dialog(ui.ctx(), backup.as_deref()) {
+                self.on_page_action(a);
+            }
+        }
+    }
+
+    /// Bibliotheks-Ansicht (Task 12: Laden, Ueberschrift, Fehlerseiten;
+    /// Raster/Liste und Leisten ab Task 14/15).
+    fn draw_library(&mut self, ui: &mut egui::Ui, menu: Option<&'static str>) {
+        let mut aktion = None;
+        let phase = self.library.phase();
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::STONE_950)
+                    .inner_margin(egui::Margin::same(16)),
+            )
+            .show(ui, |ui| match phase {
+                CatalogPhase::Loading => pages::loading(ui),
+                CatalogPhase::Open => pages::heading(ui),
+                CatalogPhase::Failed(e) => aktion = pages::failure(ui, e),
+                CatalogPhase::Corrupt { .. } => {}
+            });
+        if let Some(c) = menu {
+            self.dispatch(c);
+        }
+        if let Some(a) = aktion {
+            self.on_page_action(a);
+        }
+        self.draw_dialogs(ui);
+    }
+
     /// Zeichnet einen Frame (`ui()`).
     fn draw(&mut self, ui: &mut egui::Ui) {
         // Nach einem Grafikfehler nur die Seite (keine Texturen des
@@ -3462,6 +3725,26 @@ impl<R: Renderer> LumenApp<R> {
         let menu = egui::Panel::top("lumen-menu")
             .show(ui, |ui| ui::menu_bar(ui, &modell))
             .inner;
+        // Umschalter Bibliothek/Editor nur mit Katalog (N6).
+        if self.catalog.is_some() {
+            let editor_an = self
+                .commands
+                .is_enabled(cmd::VIEW_EDITOR, &self.command_env());
+            let view = self.view;
+            let wahl = egui::Panel::top("lumen-view-tabs")
+                .show(ui, |ui| pages::view_tabs(ui, view, editor_an))
+                .inner;
+            if let Some(v) = wahl {
+                self.dispatch(match v {
+                    MainView::Library => cmd::VIEW_LIBRARY,
+                    MainView::Editor => cmd::VIEW_EDITOR,
+                });
+            }
+        }
+        if self.view == MainView::Library {
+            self.draw_library(ui, menu);
+            return;
+        }
         let eingabe = self.viewport_input();
         // Tab-Reihenfolge: Viewport vor der Seitenleiste (angemeldet im
         // Platz des zentralen Bereichs).
@@ -3598,20 +3881,7 @@ impl<R: Renderer> LumenApp<R> {
         if let Some(c) = befehl {
             self.dispatch(c);
         }
-        if let Some(name) = self.quit.dialog().map(str::to_owned) {
-            match quit::show(ui.ctx(), &name) {
-                quit::Answer::QuitAnyway => {
-                    self.quit.close_now();
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-                quit::Answer::Cancel => self.quit.cancel(),
-                quit::Answer::None => {}
-            }
-        }
-        // Beenden laeuft: `logic()` muss die Ergebnisse abholen.
-        if self.quit.deadline().is_some() {
-            ui.ctx().request_repaint();
-        }
+        self.draw_dialogs(ui);
         if let Some(d) = self.diag.as_mut()
             && gezeigt
             && self
@@ -3628,18 +3898,6 @@ impl<R: Renderer> LumenApp<R> {
             Some(MaskListAction::Select(id)) => self.select_mask(Some(&id)),
             Some(MaskListAction::Delete(id)) => self.remove_mask(&id),
             None => {}
-        }
-        if self.help_open {
-            let h = help::show(ui.ctx(), &self.commands, self.settings.single_key_shortcuts);
-            if let Some(an) = h.single_keys {
-                self.update_settings(|s| s.single_key_shortcuts = an);
-            }
-            if h.close {
-                self.help_open = false;
-            }
-        }
-        if self.about_open && about::show(ui.ctx()) {
-            self.about_open = false;
         }
         // Ein Regler verschwand mitten im Ziehen (Sektion zu, Bildwechsel):
         // Drag-Proxy aus.

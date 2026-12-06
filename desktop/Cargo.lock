@@ -1893,6 +1893,7 @@ dependencies = [
  "image",
  "insta",
  "libc",
+ "lumen-catalog",
  "lumen-core",
  "lumen-gpu",
  "lumen-plugin-api",
