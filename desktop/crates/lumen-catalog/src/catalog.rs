@@ -11,13 +11,17 @@ use std::time::{Duration, Instant};
 
 use lumen_core::edit_state::ImageEditState;
 use lumen_core::library::meta::ImageMetaPatch;
+use lumen_core::sched::CpuBudget;
 use rusqlite::ErrorCode;
 
 use crate::Notify;
 use crate::card::{CARD_ROOTS_ENV, CardId, card_roots_override};
 use crate::db::CatalogPaths;
 use crate::events::{CatalogEvent, Sink};
-use crate::ids::ImageId;
+use crate::hooks::HookRegistry;
+use crate::ids::{FolderId, ImageId, JobId};
+use crate::import::Target;
+use crate::jobs::{JobKind, Jobs};
 use crate::query::LibraryQuery;
 use crate::reader::{Reader, ReaderCmd};
 use crate::volumes::{SystemVolumes, VolCmd, VolumeSource, VolumeWatch};
@@ -31,6 +35,8 @@ pub struct Catalog {
     threads: Vec<JoinHandle<()>>,
     /// `lumen-volumes` getrennt: beim Beenden nur begrenzt warten.
     volumes: Option<JoinHandle<()>>,
+    /// Job-System (Pool, Import-Steuer-Threads, Hash-Job).
+    jobs: Arc<Jobs>,
 }
 
 /// So lange wartet das Beenden hoechstens auf `lumen-volumes`. Eine
@@ -70,6 +76,9 @@ impl Catalog {
         let corrupt = Arc::new(AtomicBool::new(false));
         let mut threads = Vec::with_capacity(2);
 
+        let hooks = Arc::new(HookRegistry::default());
+        let jobs = Arc::new(Jobs::new(cmd.clone(), sink.clone(), hooks));
+
         let reader = Reader::new(sink.clone(), Arc::clone(&corrupt));
         match std::thread::Builder::new()
             .name("lumen-catalog-read".to_owned())
@@ -78,7 +87,13 @@ impl Catalog {
             Ok(h) => threads.push(h),
             Err(e) => sink.send(CatalogEvent::Error(format!("Lese-Thread: {e}"))),
         }
-        let writer = Writer::new(paths, sink.clone(), read.clone(), corrupt);
+        let writer = Writer::new(
+            paths,
+            sink.clone(),
+            read.clone(),
+            corrupt,
+            Arc::clone(&jobs),
+        );
         let watch = VolumeWatch::new(
             volumes,
             card_roots_override(std::env::var_os(CARD_ROOTS_ENV)),
@@ -105,6 +120,7 @@ impl Catalog {
                 None
             }
         };
+        jobs.start();
         Catalog {
             cmd,
             read,
@@ -112,6 +128,7 @@ impl Catalog {
             events: Mutex::new(ev_rx),
             threads,
             volumes,
+            jobs,
         }
     }
 
@@ -175,6 +192,53 @@ impl Catalog {
         let _ = self.vol.send(VolCmd::Dismiss(card));
     }
 
+    /// Ordner in den Katalog aufnehmen (Referenz-Import, drei Phasen) →
+    /// `Job`-Fortschritt, `ImagesAdded`, `JobDone`. Liegt der kanonische
+    /// Ordner schon im Katalog, wird daraus ein Neu-Einlesen: alle Ereignisse
+    /// dieses Jobs tragen `JobKind::Rescan`.
+    pub fn import_folder(&self, root: PathBuf) -> JobId {
+        self.jobs.spawn_import(Target::Path(root), JobKind::Import)
+    }
+
+    /// Katalog-Ordner neu einlesen (neue, geaenderte, fehlende Dateien).
+    pub fn rescan_folder(&self, id: FolderId) -> JobId {
+        self.jobs.spawn_import(Target::Folder(id), JobKind::Rescan)
+    }
+
+    /// Ordner samt Teilbaum nur aus dem Katalog nehmen (O2 = a): laufende
+    /// Jobs dieses Teilbaums werden abgebrochen → `MetaDone`,
+    /// `ImagesRemoved`, `Folders`, `SourceCounts`.
+    pub fn remove_folder(&self, id: FolderId, req: u64) {
+        self.send(CatalogCmd::RemoveFolder { id, req });
+    }
+
+    /// Sichtbare Bilder zuerst in Phase 2 (ersetzt die vorige Liste).
+    pub fn prioritize(&self, visible: Vec<ImageId>) {
+        self.jobs.prioritize(visible);
+    }
+
+    /// CPU-Budget (Kernzahlen und Interaktion aus der App, A68).
+    pub fn set_cpu(&self, budget: CpuBudget) {
+        self.jobs.set_budget(budget);
+    }
+
+    /// Job abbrechen (unbekannte Kennung: ohne Wirkung) → `JobDone` mit
+    /// `cancelled`.
+    pub fn cancel(&self, job: JobId) {
+        self.jobs.cancel(job);
+    }
+
+    /// Fingerabdruck aus dem Editor (`StageEvent::Fingerprint`): uebernommen,
+    /// wenn Groesse und mtime zur Zeile passen.
+    pub fn take_fingerprint(&self, id: ImageId, size: u64, mtime_ns: i64, sha: [u8; 32]) {
+        self.send(CatalogCmd::TakeFingerprint {
+            id,
+            size,
+            mtime_ns,
+            sha,
+        });
+    }
+
     /// Alle angefallenen Ereignisse (nur aus `logic()`).
     pub fn poll(&self) -> Vec<CatalogEvent> {
         match self.events.lock() {
@@ -197,6 +261,56 @@ impl Catalog {
         let (reply, answer) = sync_channel(1);
         self.send(CatalogCmd::VolumeForPath { path, reply });
         answer.recv().ok().and_then(Result::ok).flatten()
+    }
+
+    /// Interne Hook-Registries (Tests).
+    #[doc(hidden)]
+    pub fn __hooks(&self) -> &HookRegistry {
+        &self.jobs.hooks
+    }
+
+    /// Testhaken: Phase 1 wartet nach jedem geschriebenen Buendel, solange
+    /// gesetzt.
+    #[doc(hidden)]
+    pub fn __hold_phase1(&self, on: bool) {
+        self.jobs.set_hold1(on);
+    }
+
+    /// Testhaken: der Pool nimmt keine Phase-2-Arbeit, solange gesetzt.
+    #[doc(hidden)]
+    pub fn __hold_phase2(&self, on: bool) {
+        self.jobs.set_hold2(on);
+    }
+
+    /// Testhaken: Reihenfolge, in der der Pool Bilder bearbeitet hat.
+    #[doc(hidden)]
+    pub fn __phase2_order(&self) -> Vec<ImageId> {
+        self.jobs.phase2_order()
+    }
+
+    /// Testhaken: laeuft im Hash-Job nach der ersten Groessenpruefung, vor
+    /// dem Hashen.
+    #[doc(hidden)]
+    #[allow(clippy::type_complexity)]
+    pub fn __on_hash(&self, f: Option<Box<dyn Fn(&std::path::Path) + Send + Sync>>) {
+        self.jobs.set_on_hash(f.map(Arc::from));
+    }
+
+    /// Testhaken: `insert_from_watcher` fuer einen kanonischen Pfad (A44).
+    /// Blockiert bis zur Antwort.
+    #[doc(hidden)]
+    pub fn __insert_from_watcher(&self, path: PathBuf) -> Option<ImageId> {
+        let (reply, answer) = sync_channel(1);
+        self.send(CatalogCmd::InsertFromWatcher { path, reply });
+        answer.recv().ok().flatten()
+    }
+
+    /// Testhaken: kehrt zurueck, sobald der Writer alles davor erledigt hat.
+    #[doc(hidden)]
+    pub fn __writer_barrier(&self) {
+        let (reply, answer) = sync_channel(1);
+        self.send(CatalogCmd::Barrier(reply));
+        let _ = answer.recv();
     }
 
     /// Testhaken: der naechste Schreibvorgang scheitert mit `SQLITE_FULL`.
@@ -230,6 +344,9 @@ impl Catalog {
 
 impl Drop for Catalog {
     fn drop(&mut self) {
+        // Jobs zuerst (sie warten ggf. auf Antworten des Writers), dann die
+        // Warteschlange des Writers abarbeiten und schliessen.
+        self.jobs.shutdown();
         let _ = self.cmd.send(CatalogCmd::Shutdown);
         let _ = self.vol.send(VolCmd::Stop);
         for h in self.threads.drain(..) {

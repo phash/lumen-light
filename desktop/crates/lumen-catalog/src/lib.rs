@@ -9,6 +9,8 @@
 //! `lumen-catalog-read`), Ereignisse in `events`, Edit-Hash in `edit_hash`.
 //! Task 5: Volume-Identitaet, online/offline und Thread `lumen-volumes` in
 //! `volumes`, Kartenerkennung in `card`, Thread-Prioritaet in `prio`.
+//! Task 8: Job-System und Pool in `jobs`, Referenz-Import in `import`
+//! (Durchlauf in `walk`), Hash-Job in `hash_job`, interne Hooks in `hooks`.
 
 use std::path::PathBuf;
 
@@ -17,19 +19,26 @@ mod catalog;
 pub mod db;
 pub mod edit_hash;
 pub mod events;
+mod hash_job;
+pub mod hooks;
 pub mod ids;
+mod import;
+pub mod jobs;
 pub mod prio;
 pub mod query;
 mod reader;
 pub mod schema;
 pub mod volumes;
+pub mod walk;
 mod writer;
 
 pub use card::{CardId, CardInfo};
 pub use catalog::{Catalog, WriteHold};
 pub use db::{CatalogPaths, OpenInfo};
 pub use events::{CatalogEvent, FolderNode};
+pub use hooks::{ActionHook, HookRegistry, ImportHook};
 pub use ids::{FolderId, ImageId, ImportId, JobId, VolumeId};
+pub use jobs::{JobKind, JobProgress, JobSummary, MAX_JOB_ERRORS};
 /// Weck-Rueckruf der App, derselbe Typ wie bei `lumen_raw::open_staged`.
 pub use lumen_raw::Notify;
 pub use volumes::{VolumeInfo, VolumeKind, VolumeSource, VolumeStatus};

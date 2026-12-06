@@ -1,0 +1,546 @@
+//! Job-System (Spec N6 „Plugin-Nahtstellen“, „Threads“): Kennungen,
+//! Fortschritt, Abbruch, gemeinsamer Pool `lumen-job-N` fuer Phase 2 des
+//! Imports mit Vorrang fuer sichtbare Bilder und `CpuBudget`, Pause des
+//! Hash-Jobs waehrend eines Imports.
+//!
+//! Aufbau: `Jobs` (geteilt per `Arc`) haelt die laufenden Jobs (Abbruch-Marke,
+//! Teilbaum), die Phase-2-Warteschlange und das Budget. Jeder Import- bzw.
+//! Neu-Einlesen-Job hat einen Steuer-Thread (`import.rs`), der Phase 1 selbst
+//! macht und Phase 2 in die Warteschlange stellt; die Pool-Threads arbeiten
+//! sie ab. Der Hash-Job (`hash_job.rs`) ist ein eigener Dauer-Thread.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use lumen_core::sched::CpuBudget;
+
+use crate::events::{CatalogEvent, Sink};
+use crate::hooks::HookRegistry;
+use crate::ids::{ImageId, ImportId, JobId, VolumeId};
+use crate::import::{self, MetaOutcome, Phase2Ctx, Target};
+use crate::volumes::VolumeKind;
+use crate::writer::CatalogCmd;
+
+/// Art eines Hintergrundauftrags (Jobleiste zeigt alle generisch).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum JobKind {
+    Import,
+    CardScan,
+    CardImport,
+    Rescan,
+    Thumbs,
+    Hashes,
+    Xmp,
+    Reconcile,
+}
+
+/// Fortschritt eines Jobs. `phase` 1 = Durchlaufen (`total` 0 = noch
+/// unbekannt), 2 = Metadaten, beim Hash-Job immer 3.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobProgress {
+    pub job: JobId,
+    pub kind: JobKind,
+    pub label: String,
+    pub phase: u8,
+    pub done: u64,
+    pub total: u64,
+    pub failed: u64,
+    pub cancellable: bool,
+}
+
+/// Hoechstens so viele Eintraege in `JobSummary::errors`.
+pub const MAX_JOB_ERRORS: usize = 200;
+
+/// Ergebnis eines Jobs. `added` = Bilder, die dieser Import in den Katalog
+/// gebracht hat (auch eine Watcher-Zeile ohne Import, A44); `skipped` = schon
+/// im Katalog bzw. gesperrte Dateien (Windows); `failed` = nicht lesbar.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JobSummary {
+    pub import_id: Option<ImportId>,
+    pub added: u64,
+    pub skipped: u64,
+    pub failed: u64,
+    pub cancelled: bool,
+    pub unsupported_names: u64,
+    /// Pfad + Grund, hoechstens `MAX_JOB_ERRORS`.
+    pub errors: Vec<(PathBuf, String)>,
+    /// Weitere Fehler ueber die Liste hinaus.
+    pub errors_more: u64,
+}
+
+impl JobSummary {
+    pub(crate) fn push_error(&mut self, path: PathBuf, msg: String) {
+        if self.errors.len() < MAX_JOB_ERRORS {
+            self.errors.push((path, msg));
+        } else {
+            self.errors_more += 1;
+        }
+    }
+}
+
+/// Ein laufender Job.
+struct Entry {
+    cancel: Arc<AtomicBool>,
+    /// Teilbaum (Volume + `rel_path`), sobald bekannt; `None` = ganzer
+    /// Katalog (Fortsetzen, Hash-Job).
+    scope: Option<(VolumeId, String)>,
+}
+
+/// Ein Bild fuer Phase 2.
+#[derive(Clone, Debug)]
+pub(crate) struct MetaItem {
+    pub id: ImageId,
+    pub path: PathBuf,
+    pub kind: VolumeKind,
+}
+
+struct Queued {
+    item: MetaItem,
+    job: JobId,
+    cancel: Arc<AtomicBool>,
+    tx: Sender<MetaOutcome>,
+}
+
+/// Phase-2-Warteschlange: Reihenfolge des Einstellens, sichtbare Bilder
+/// (`prioritize`) zuerst; jedes Bild hoechstens einmal.
+#[derive(Default)]
+struct MetaQueue {
+    seq: u64,
+    items: BTreeMap<u64, Queued>,
+    by_id: HashMap<ImageId, u64>,
+    prio: VecDeque<ImageId>,
+}
+
+impl MetaQueue {
+    fn pop(&mut self) -> Option<Queued> {
+        while let Some(id) = self.prio.pop_front() {
+            if let Some(seq) = self.by_id.remove(&id)
+                && let Some(q) = self.items.remove(&seq)
+            {
+                return Some(q);
+            }
+        }
+        let (_, q) = self.items.pop_first()?;
+        self.by_id.remove(&q.item.id);
+        Some(q)
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Pool-Groesse: hoechstens `background_workers()` = 4 arbeiten je nach
+/// Budget.
+const POOL_THREADS: usize = 4;
+/// So oft schauen wartende Threads nach Stop-/Halte-Marken.
+const SLICE: Duration = Duration::from_millis(50);
+
+/// Testhaken des Hash-Jobs (laeuft vor dem Hashen einer Datei).
+pub(crate) type HashHook = Arc<dyn Fn(&Path) + Send + Sync>;
+
+/// Gemeinsamer Zustand aller Jobs.
+pub(crate) struct Jobs {
+    next: AtomicU64,
+    entries: Mutex<HashMap<JobId, Entry>>,
+    budget: Mutex<CpuBudget>,
+    queue: Mutex<MetaQueue>,
+    queue_cv: Condvar,
+    /// Laufende Phasen 1/2 (Importe, Fortsetzen; spaeter Kamera-Import): der
+    /// Hash-Job pausiert, solange > 0.
+    importing: AtomicUsize,
+    /// Hash-Job wecken (`true` = neue Arbeit moeglich).
+    hash_wake: Mutex<bool>,
+    hash_cv: Condvar,
+    stop: AtomicBool,
+    /// Ein Fortsetzen-Job laeuft.
+    resuming: AtomicBool,
+    threads: Mutex<Vec<JoinHandle<()>>>,
+    pub(crate) writer: Sender<CatalogCmd>,
+    pub(crate) sink: Sink,
+    pub(crate) hooks: Arc<HookRegistry>,
+    pub(crate) phase2: Arc<Phase2Ctx>,
+    // Testhaken.
+    hold1: AtomicBool,
+    hold2: AtomicBool,
+    order: Mutex<Vec<ImageId>>,
+    on_hash: Mutex<Option<HashHook>>,
+}
+
+impl Jobs {
+    pub(crate) fn new(writer: Sender<CatalogCmd>, sink: Sink, hooks: Arc<HookRegistry>) -> Self {
+        let n = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        Self {
+            next: AtomicU64::new(1),
+            entries: Mutex::new(HashMap::new()),
+            budget: Mutex::new(CpuBudget::new(n, n)),
+            queue: Mutex::new(MetaQueue::default()),
+            queue_cv: Condvar::new(),
+            importing: AtomicUsize::new(0),
+            hash_wake: Mutex::new(false),
+            hash_cv: Condvar::new(),
+            stop: AtomicBool::new(false),
+            resuming: AtomicBool::new(false),
+            threads: Mutex::new(Vec::new()),
+            writer,
+            sink,
+            hooks,
+            phase2: Arc::new(Phase2Ctx::new()),
+            hold1: AtomicBool::new(false),
+            hold2: AtomicBool::new(false),
+            order: Mutex::new(Vec::new()),
+            on_hash: Mutex::new(None),
+        }
+    }
+
+    /// Pool-Threads und Hash-Job starten.
+    pub(crate) fn start(self: &Arc<Self>) {
+        for i in 0..POOL_THREADS {
+            let jobs = Arc::clone(self);
+            self.spawn(format!("lumen-job-{i}"), move || jobs.worker(i));
+        }
+        let jobs = Arc::clone(self);
+        self.spawn("lumen-hash-job".to_owned(), move || {
+            crate::hash_job::run(&jobs);
+        });
+    }
+
+    /// Thread starten und merken (nicht nach `stop`). `false` = nicht
+    /// gestartet.
+    fn spawn(&self, name: String, f: impl FnOnce() + Send + 'static) -> bool {
+        let mut threads = lock(&self.threads);
+        if self.stopped() {
+            return false;
+        }
+        match std::thread::Builder::new().name(name).spawn(f) {
+            Ok(h) => {
+                threads.retain(|h| !h.is_finished());
+                threads.push(h);
+                true
+            }
+            Err(e) => {
+                self.sink
+                    .send(CatalogEvent::Error(format!("Job-Thread: {e}")));
+                false
+            }
+        }
+    }
+
+    pub(crate) fn stopped(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
+
+    /// Alle Jobs abbrechen, Threads beenden und auf sie warten.
+    pub(crate) fn shutdown(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        for e in lock(&self.entries).values() {
+            e.cancel.store(true, Ordering::SeqCst);
+        }
+        {
+            let _q = lock(&self.queue);
+            self.queue_cv.notify_all();
+        }
+        {
+            let _w = lock(&self.hash_wake);
+            self.hash_cv.notify_all();
+        }
+        let threads = std::mem::take(&mut *lock(&self.threads));
+        for h in threads {
+            let _ = h.join();
+        }
+    }
+
+    /// Neuer Job; liefert Kennung und Abbruch-Marke.
+    pub(crate) fn register(&self) -> (JobId, Arc<AtomicBool>) {
+        let id = JobId(self.next.fetch_add(1, Ordering::Relaxed));
+        let cancel = Arc::new(AtomicBool::new(self.stopped()));
+        lock(&self.entries).insert(
+            id,
+            Entry {
+                cancel: Arc::clone(&cancel),
+                scope: None,
+            },
+        );
+        (id, cancel)
+    }
+
+    pub(crate) fn finish(&self, job: JobId) {
+        lock(&self.entries).remove(&job);
+    }
+
+    /// Teilbaum eines Jobs (vom Writer beim Beginn des Imports gesetzt).
+    pub(crate) fn set_scope(&self, job: JobId, volume: VolumeId, rel: &str) {
+        if let Some(e) = lock(&self.entries).get_mut(&job) {
+            e.scope = Some((volume, rel.to_owned()));
+        }
+    }
+
+    pub(crate) fn cancel(&self, job: JobId) {
+        if let Some(e) = lock(&self.entries).get(&job) {
+            e.cancel.store(true, Ordering::SeqCst);
+        }
+        self.drop_queued(job);
+    }
+
+    /// Bricht alle Jobs ab, deren Teilbaum sich mit `rel` auf `volume`
+    /// ueberschneidet (Ordner entfernen, Review Focus 3).
+    pub(crate) fn cancel_overlapping(&self, volume: VolumeId, rel: &str) {
+        let hit: Vec<JobId> = lock(&self.entries)
+            .iter()
+            .filter(|(_, e)| {
+                e.scope
+                    .as_ref()
+                    .is_some_and(|(v, r)| *v == volume && (under(r, rel) || under(rel, r)))
+            })
+            .map(|(id, e)| {
+                e.cancel.store(true, Ordering::SeqCst);
+                *id
+            })
+            .collect();
+        for job in hit {
+            self.drop_queued(job);
+        }
+    }
+
+    fn drop_queued(&self, job: JobId) {
+        let mut q = lock(&self.queue);
+        let gone: Vec<u64> = q
+            .items
+            .iter()
+            .filter(|(_, it)| it.job == job)
+            .map(|(s, _)| *s)
+            .collect();
+        for s in gone {
+            if let Some(it) = q.items.remove(&s) {
+                q.by_id.remove(&it.item.id);
+            }
+        }
+    }
+
+    pub(crate) fn set_budget(&self, b: CpuBudget) {
+        *lock(&self.budget) = b;
+        {
+            let _q = lock(&self.queue);
+            self.queue_cv.notify_all();
+        }
+        self.wake_hash();
+    }
+
+    pub(crate) fn budget(&self) -> CpuBudget {
+        *lock(&self.budget)
+    }
+
+    /// Sichtbare Bilder zuerst (ersetzt die vorige Liste).
+    pub(crate) fn prioritize(&self, visible: Vec<ImageId>) {
+        let mut q = lock(&self.queue);
+        q.prio = visible.into();
+        self.queue_cv.notify_all();
+    }
+
+    /// Stellt Bilder in Phase 2 ein; Ergebnisse gehen an `tx`. Liefert die
+    /// Zahl der eingestellten (schon wartende Bilder anderer Jobs zaehlen
+    /// nicht).
+    pub(crate) fn enqueue(
+        &self,
+        job: JobId,
+        cancel: &Arc<AtomicBool>,
+        items: Vec<MetaItem>,
+        tx: &Sender<MetaOutcome>,
+    ) -> u64 {
+        let mut q = lock(&self.queue);
+        let mut n = 0;
+        for item in items {
+            if q.by_id.contains_key(&item.id) {
+                continue;
+            }
+            q.seq += 1;
+            let seq = q.seq;
+            q.by_id.insert(item.id, seq);
+            q.items.insert(
+                seq,
+                Queued {
+                    item,
+                    job,
+                    cancel: Arc::clone(cancel),
+                    tx: tx.clone(),
+                },
+            );
+            n += 1;
+        }
+        self.queue_cv.notify_all();
+        n
+    }
+
+    /// Pool-Thread `index`: arbeitet nur, solange `index <
+    /// background_workers()`.
+    fn worker(&self, index: usize) {
+        crate::prio::lower_current_thread();
+        loop {
+            let job = {
+                let mut q = lock(&self.queue);
+                loop {
+                    if self.stopped() {
+                        return;
+                    }
+                    if !self.hold2.load(Ordering::SeqCst)
+                        && index < self.budget().background_workers()
+                        && let Some(job) = q.pop()
+                    {
+                        break job;
+                    }
+                    q = self
+                        .queue_cv
+                        .wait_timeout(q, SLICE)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0;
+                }
+            };
+            if job.cancel.load(Ordering::SeqCst) {
+                continue;
+            }
+            lock(&self.order).push(job.item.id);
+            let outcome = import::process_item(&self.phase2, &job.item, &job.cancel);
+            let _ = job.tx.send(outcome);
+        }
+    }
+
+    // ------------------------------------------------------------ Starten
+
+    /// Import bzw. Neu-Einlesen in einem eigenen Steuer-Thread.
+    pub(crate) fn spawn_import(self: &Arc<Self>, target: Target, kind: JobKind) -> JobId {
+        let (job, cancel) = self.register();
+        let jobs = Arc::clone(self);
+        let c = Arc::clone(&cancel);
+        let t = target.clone();
+        if !self.spawn(format!("lumen-import-{}", job.0), move || {
+            import::run_import(&jobs, job, &c, t, kind);
+        }) {
+            self.finish(job);
+            let mut summary = JobSummary {
+                cancelled: true,
+                ..JobSummary::default()
+            };
+            if let Target::Path(p) = target {
+                summary.push_error(p, "Der Import konnte nicht starten.".to_owned());
+            }
+            self.sink.send(CatalogEvent::JobDone { job, kind, summary });
+        }
+        job
+    }
+
+    /// Phase 2 fuer alle `pending`-Zeilen eingehaengter Volumes (nach dem
+    /// Oeffnen und wenn ein Volume eingehaengt wird). Laeuft hoechstens
+    /// einmal gleichzeitig.
+    pub(crate) fn spawn_resume(self: &Arc<Self>) {
+        if self.resuming.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let jobs = Arc::clone(self);
+        if !self.spawn("lumen-import-resume".to_owned(), move || {
+            import::run_resume(&jobs);
+            jobs.resuming.store(false, Ordering::SeqCst);
+        }) {
+            self.resuming.store(false, Ordering::SeqCst);
+        }
+    }
+
+    // ------------------------------------------------------- Hash-Pause
+
+    /// Phase 1/2 beginnt: Hash-Job pausiert, bis die Marke faellt.
+    pub(crate) fn importing(self: &Arc<Self>) -> ImportingGuard {
+        self.importing.fetch_add(1, Ordering::SeqCst);
+        ImportingGuard(Arc::clone(self))
+    }
+
+    pub(crate) fn is_importing(&self) -> bool {
+        self.importing.load(Ordering::SeqCst) > 0
+    }
+
+    /// Hash-Job wecken (neue oder geaenderte Zeilen, Volume eingehaengt).
+    pub(crate) fn wake_hash(&self) {
+        *lock(&self.hash_wake) = true;
+        self.hash_cv.notify_all();
+    }
+
+    /// Hash-Job: wartet hoechstens `SLICE` auf einen Weckruf; `true` = es
+    /// gab einen (Marke zurueckgesetzt).
+    pub(crate) fn wait_hash_wake(&self) -> bool {
+        let mut w = lock(&self.hash_wake);
+        if !*w {
+            w = self
+                .hash_cv
+                .wait_timeout(w, SLICE)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        std::mem::replace(&mut *w, false)
+    }
+
+    // ------------------------------------------------------------ Testhaken
+
+    pub(crate) fn set_hold1(&self, on: bool) {
+        self.hold1.store(on, Ordering::SeqCst);
+    }
+
+    /// Phase 1: nach jedem geschriebenen Buendel warten, solange gehalten.
+    pub(crate) fn wait_hold1(&self, cancel: &AtomicBool) {
+        while self.hold1.load(Ordering::SeqCst) && !cancel.load(Ordering::SeqCst) && !self.stopped()
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    pub(crate) fn set_hold2(&self, on: bool) {
+        self.hold2.store(on, Ordering::SeqCst);
+        let _q = lock(&self.queue);
+        self.queue_cv.notify_all();
+    }
+
+    pub(crate) fn phase2_order(&self) -> Vec<ImageId> {
+        lock(&self.order).clone()
+    }
+
+    pub(crate) fn set_on_hash(&self, f: Option<HashHook>) {
+        *lock(&self.on_hash) = f;
+    }
+
+    pub(crate) fn on_hash(&self) -> Option<HashHook> {
+        lock(&self.on_hash).clone()
+    }
+}
+
+/// Haelt den Hash-Job an, solange sie lebt.
+pub(crate) struct ImportingGuard(Arc<Jobs>);
+
+impl Drop for ImportingGuard {
+    fn drop(&mut self) {
+        self.0.importing.fetch_sub(1, Ordering::SeqCst);
+        self.0.wake_hash();
+    }
+}
+
+/// `rel` liegt in `top` (gleich oder darunter; `''` = ganze Wurzel).
+pub(crate) fn under(rel: &str, top: &str) -> bool {
+    top.is_empty()
+        || rel == top
+        || (rel.len() > top.len() && rel.starts_with(top) && rel.as_bytes()[top.len()] == b'/')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::under;
+
+    #[test]
+    fn teilbaum() {
+        assert!(under("a/b", "a"));
+        assert!(under("a", "a"));
+        assert!(under("a", ""));
+        assert!(!under("ab", "a"));
+        assert!(!under("a", "a/b"));
+    }
+}

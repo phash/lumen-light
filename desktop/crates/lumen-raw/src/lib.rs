@@ -45,7 +45,7 @@ pub use error::{HE_UNSUPPORTED_MESSAGE, RawError};
 pub use head::{HEAD_MAX, HEAD_PREFIX, HeadInfo, read_head, read_head_path};
 pub use image_decoder::ImageDecoder;
 pub use libraw_decoder::LibRawDecoder;
-pub use meta::{RawMeta, read_meta};
+pub use meta::{RawMeta, local_wall_clock, read_meta};
 pub use probe::{RawFormat, SourceFormat, detect_format, refine_format};
 pub use proxy::{DRAG_PROXY_MIN_EDGE, PROXY_MAX_LONG_EDGE, drag_proxy_long_edge, proxy_long_edge};
 pub use source::RawSource;

@@ -19,6 +19,11 @@
 //!   `missing`; `missing` darf nur fuer ein eingehaengtes Volume gesetzt
 //!   werden (`Writer::volume_online`). Neue Zeilen in `volumes` nur ueber
 //!   `Writer::volume_for_path`, das danach neu abgleicht.
+//! - Import (Task 8): die Steuer-Threads buendeln selbst (Phase 1 je 256
+//!   Zeilen, Phase 2 je 256 Ergebnisse bzw. 50 ms); je Buendel eine
+//!   Transaktion. Ein Buendel eines abgebrochenen Jobs wird verworfen (Ordner
+//!   inzwischen entfernt, Review Focus 3). Zeilen aus dem Importer per
+//!   `upsert_from_importer`, aus dem Watcher per `insert_from_watcher` (A44).
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -35,7 +40,10 @@ use rusqlite::{Connection, ErrorCode, OptionalExtension, params, params_from_ite
 use crate::db::{self, CatalogLock, CatalogPaths};
 use crate::edit_hash::edit_hash;
 use crate::events::{CatalogEvent, Sink};
-use crate::ids::{ImageId, VolumeId};
+use crate::hash_job::{self, HashItem, HashOutcome};
+use crate::ids::{FolderId, ImageId, ImportId, JobId, VolumeId};
+use crate::import::{self, BeginError, ImportStart, MetaOutcome, NewRow, RowsOut};
+use crate::jobs::{JobSummary, Jobs, MetaItem};
 use crate::reader::ReaderCmd;
 use crate::schema::{flag_sql, label_sql};
 use crate::volumes::{VolumeInfo, VolumeKind, VolumeStatus, dedupe_identities, resolve_path};
@@ -75,6 +83,85 @@ pub(crate) enum CatalogCmd {
         path: PathBuf,
         reply: SyncSender<Result<Option<(VolumeId, String)>, String>>,
     },
+    /// Import beginnen (Task 8): Volume aufloesen, Wurzel bzw.
+    /// Neu-Einlesen, Zeile in `imports`; setzt den Teilbaum des Jobs.
+    BeginImport {
+        root: PathBuf,
+        job: JobId,
+        reply: SyncSender<Result<ImportStart, BeginError>>,
+    },
+    /// Unterordner aus Phase 1.
+    EnsureFolder {
+        volume: VolumeId,
+        rel: String,
+        parent: FolderId,
+        cancel: Arc<AtomicBool>,
+        reply: SyncSender<Result<FolderId, String>>,
+    },
+    /// Buendel aus Phase 1 (`upsert_from_importer`).
+    ImportRows {
+        import: ImportId,
+        rows: Vec<NewRow>,
+        cancel: Arc<AtomicBool>,
+        reply: SyncSender<Result<RowsOut, String>>,
+    },
+    /// Ende von Phase 1: „fehlt“ im Teilbaum nachziehen.
+    FinishWalk {
+        volume: VolumeId,
+        root_rel: String,
+        seen: Vec<ImageId>,
+        unwalked: Vec<String>,
+        cancel: Arc<AtomicBool>,
+        reply: SyncSender<()>,
+    },
+    /// `pending`-Bilder fuer Phase 2 (Teilbaum oder alle eingehaengten).
+    PendingMeta {
+        scope: Option<(VolumeId, String)>,
+        reply: SyncSender<Vec<MetaItem>>,
+    },
+    /// Ergebnisse aus Phase 2 (ein Buendel).
+    StoreMeta(Vec<MetaOutcome>),
+    /// Import fertig: Zaehler, `finished_at`.
+    FinishImport {
+        import: ImportId,
+        summary: JobSummary,
+        reply: SyncSender<()>,
+    },
+    /// Pfad eines Ordners und ob sein Volume eingehaengt ist.
+    FolderPath {
+        id: FolderId,
+        reply: SyncSender<Option<(PathBuf, bool)>>,
+    },
+    /// Ordner samt Teilbaum aus dem Katalog nehmen; bricht ueberlappende
+    /// Jobs vorher ab.
+    RemoveFolder {
+        id: FolderId,
+        req: u64,
+    },
+    /// Hash-Job: naechste wartende Bilder nach `after`.
+    PendingHashes {
+        after: ImageId,
+        limit: usize,
+        reply: SyncSender<(Vec<HashItem>, u64)>,
+    },
+    StoreHashes {
+        results: Vec<(HashItem, HashOutcome)>,
+        reply: SyncSender<()>,
+    },
+    /// Fingerabdruck aus dem Editor.
+    TakeFingerprint {
+        id: ImageId,
+        size: u64,
+        mtime_ns: i64,
+        sha: [u8; 32],
+    },
+    /// Testhaken fuer `insert_from_watcher` (Watcher ab Task 18).
+    InsertFromWatcher {
+        path: PathBuf,
+        reply: SyncSender<Option<ImageId>>,
+    },
+    /// Antwortet, sobald alles davor abgearbeitet ist.
+    Barrier(SyncSender<()>),
     /// Testhaken: der naechste Schreibvorgang scheitert mit diesem Code.
     InjectFault(ErrorCode),
     /// Testhaken: Schreibtransaktion mit `rows` Zeilen offen halten, bis
@@ -137,6 +224,7 @@ pub(crate) struct Writer {
     scanned: Option<Vec<VolumeInfo>>,
     /// Zuletzt gemeldeter Volume-Zustand (`None` = seit dem Oeffnen keiner).
     status: Option<Vec<VolumeStatus>>,
+    jobs: Arc<Jobs>,
 }
 
 impl Writer {
@@ -145,6 +233,7 @@ impl Writer {
         sink: Sink,
         reader: Sender<ReaderCmd>,
         corrupt: Arc<AtomicBool>,
+        jobs: Arc<Jobs>,
     ) -> Self {
         Self {
             paths,
@@ -157,6 +246,7 @@ impl Writer {
             fault: None,
             scanned: None,
             status: None,
+            jobs,
         }
     }
 
@@ -191,6 +281,7 @@ impl Writer {
                 } else {
                     let _ = self.reader.send(ReaderCmd::Folders);
                 }
+                let _ = self.reader.send(ReaderCmd::Counts);
             }
             Err(e) => self.open_failed(e),
         }
@@ -224,6 +315,7 @@ impl Writer {
                             result: Ok(()),
                         });
                         if changed {
+                            self.jobs.hooks.meta_changed(&ids);
                             self.sink.send(CatalogEvent::ImagesChanged(ids));
                         }
                     }
@@ -265,6 +357,7 @@ impl Writer {
                         if !removed.is_empty() {
                             self.sink.send(CatalogEvent::ImagesRemoved(removed));
                             let _ = self.reader.send(ReaderCmd::Folders);
+                            let _ = self.reader.send(ReaderCmd::Counts);
                         }
                     }
                     Err(msg) => self.sink.send(CatalogEvent::MetaDone {
@@ -283,6 +376,151 @@ impl Writer {
             }
             CatalogCmd::VolumeForPath { path, reply } => {
                 let _ = reply.send(self.volume_for_path(&path));
+            }
+            CatalogCmd::BeginImport { root, job, reply } => {
+                let _ = reply.send(self.begin_import(&root, job));
+            }
+            CatalogCmd::EnsureFolder {
+                volume,
+                rel,
+                parent,
+                cancel,
+                reply,
+            } => {
+                let r = if cancel.load(Ordering::SeqCst) {
+                    Err(String::new())
+                } else {
+                    self.write(|c, f| {
+                        check_fault(f)?;
+                        Ok(import::ensure_folder(c, volume, &rel, Some(parent))?)
+                    })
+                };
+                let _ = reply.send(r);
+            }
+            CatalogCmd::ImportRows {
+                import,
+                rows,
+                cancel,
+                reply,
+            } => {
+                let _ = reply.send(self.import_rows(import, &rows, &cancel));
+            }
+            CatalogCmd::FinishWalk {
+                volume,
+                root_rel,
+                seen,
+                unwalked,
+                cancel,
+                reply,
+            } => {
+                if !cancel.load(Ordering::SeqCst) && self.volume_online(volume) {
+                    match self.write(|c, f| {
+                        check_fault(f)?;
+                        Ok(import::finish_walk(c, volume, &root_rel, &seen, &unwalked)?)
+                    }) {
+                        Ok(changed) if !changed.is_empty() => {
+                            self.sink.send(CatalogEvent::ImagesChanged(changed));
+                            let _ = self.reader.send(ReaderCmd::Counts);
+                        }
+                        Ok(_) => {}
+                        Err(msg) => self.sink.send(CatalogEvent::Error(msg)),
+                    }
+                }
+                let _ = reply.send(());
+            }
+            CatalogCmd::PendingMeta { scope, reply } => {
+                let items = match &self.conn {
+                    Some(conn) if !self.corrupt.load(Ordering::SeqCst) => {
+                        let online = |v: VolumeId| self.volume_online(v);
+                        import::pending_meta(conn, scope.as_ref(), &online).unwrap_or_default()
+                    }
+                    _ => Vec::new(),
+                };
+                let _ = reply.send(items);
+            }
+            CatalogCmd::StoreMeta(outcomes) => {
+                match self.write(|c, f| {
+                    check_fault(f)?;
+                    Ok(import::store_meta(c, &outcomes)?)
+                }) {
+                    Ok(changed) if !changed.is_empty() => {
+                        self.sink.send(CatalogEvent::ImagesChanged(changed));
+                    }
+                    Ok(_) => {}
+                    Err(msg) => self.sink.send(CatalogEvent::Error(msg)),
+                }
+            }
+            CatalogCmd::FinishImport {
+                import,
+                summary,
+                reply,
+            } => {
+                if let Err(msg) = self.write(|c, f| {
+                    check_fault(f)?;
+                    Ok(import::finish_import(c, import, &summary, now_ms())?)
+                }) {
+                    self.sink.send(CatalogEvent::Error(msg));
+                }
+                let _ = self.reader.send(ReaderCmd::Folders);
+                let _ = self.reader.send(ReaderCmd::Counts);
+                let _ = reply.send(());
+            }
+            CatalogCmd::FolderPath { id, reply } => {
+                let r = self
+                    .conn
+                    .as_ref()
+                    .and_then(|c| import::folder_path(c, id).ok().flatten())
+                    .map(|(p, v)| (p, self.volume_online(v)));
+                let _ = reply.send(r);
+            }
+            CatalogCmd::RemoveFolder { id, req } => self.remove_folder(id, req),
+            CatalogCmd::PendingHashes {
+                after,
+                limit,
+                reply,
+            } => {
+                let fixed: Vec<VolumeId> = self
+                    .status
+                    .iter()
+                    .flatten()
+                    .filter(|s| s.online && s.kind.auto_hash())
+                    .map(|s| s.id)
+                    .collect();
+                let r = match &self.conn {
+                    Some(conn) if !self.corrupt.load(Ordering::SeqCst) => {
+                        hash_job::pending_hashes(conn, &fixed, after, limit).unwrap_or_default()
+                    }
+                    _ => (Vec::new(), 0),
+                };
+                let _ = reply.send(r);
+            }
+            CatalogCmd::StoreHashes { results, reply } => {
+                if let Err(msg) = self.write(|c, f| {
+                    check_fault(f)?;
+                    Ok(hash_job::store_hashes(c, &results)?)
+                }) {
+                    self.sink.send(CatalogEvent::Error(msg));
+                }
+                let _ = reply.send(());
+            }
+            CatalogCmd::TakeFingerprint {
+                id,
+                size,
+                mtime_ns,
+                sha,
+            } => {
+                if let Err(msg) = self.write(|c, f| {
+                    check_fault(f)?;
+                    Ok(hash_job::take_fingerprint(c, id, size, mtime_ns, &sha)?)
+                }) {
+                    self.sink.send(CatalogEvent::Error(msg));
+                }
+            }
+            CatalogCmd::InsertFromWatcher { path, reply } => {
+                let _ = reply.send(self.insert_from_watcher(&path));
+            }
+            CatalogCmd::Barrier(reply) => {
+                let _ = reply.send(());
             }
             CatalogCmd::InjectFault(code) => self.fault = Some(code),
             CatalogCmd::Hold {
@@ -387,7 +625,6 @@ impl Writer {
     /// Ist das Volume laut letzter Meldung eingehaengt? Vor der ersten
     /// Abfrage gilt jedes als eingehaengt. Nur dann darf `missing` gesetzt
     /// werden (Spec „Fehlt“, ab Task 8/18).
-    #[allow(dead_code)]
     pub(crate) fn volume_online(&self, id: VolumeId) -> bool {
         self.status
             .as_ref()
@@ -499,7 +736,129 @@ impl Writer {
             let _ = self.reader.send(ReaderCmd::Folders);
             self.sink.send(CatalogEvent::Volumes(status.clone()));
             self.status = Some(status);
+            // Eingehaengte Volumes: liegengebliebene Phasen 2/3 fortsetzen.
+            self.jobs.spawn_resume();
+            self.jobs.wake_hash();
         }
+    }
+
+    /// `BeginImport`: Volume aufloesen (`volume_for_path`), Wurzel bzw.
+    /// Neu-Einlesen in einer Transaktion, Teilbaum des Jobs setzen.
+    fn begin_import(&mut self, root: &Path, job: JobId) -> Result<ImportStart, BeginError> {
+        if self.scanned.is_none() && self.conn.is_some() {
+            return Err(BeginError::NoVolumes);
+        }
+        let (volume, rel) = match self.volume_for_path(root) {
+            Ok(Some(v)) => v,
+            Ok(None) => {
+                return Err(BeginError::Text(
+                    "Der Ordner liegt auf keinem eingehängten Laufwerk.".to_owned(),
+                ));
+            }
+            Err(msg) => return Err(BeginError::Text(msg)),
+        };
+        let source = path_text(root);
+        let start = self
+            .write(|c, f| {
+                check_fault(f)?;
+                Ok(import::begin_import(c, volume, &rel, &source, now_ms())?)
+            })
+            .map_err(BeginError::Text)?;
+        self.jobs.set_scope(job, volume, &rel);
+        let _ = self.reader.send(ReaderCmd::Folders);
+        Ok(start)
+    }
+
+    /// `ImportRows`: verworfen, wenn der Job inzwischen abgebrochen ist
+    /// (Ordner entfernt); `ImagesAdded` je Buendel mit neuen Zeilen (die App
+    /// fragt hoechstens alle 500 ms neu ab).
+    fn import_rows(
+        &mut self,
+        import: ImportId,
+        rows: &[NewRow],
+        cancel: &AtomicBool,
+    ) -> Result<RowsOut, String> {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(String::new());
+        }
+        let out = self.write(|c, f| {
+            check_fault(f)?;
+            Ok(import::import_rows(c, import, rows, now_ms())?)
+        })?;
+        if out.added > 0 {
+            self.sink.send(CatalogEvent::ImagesAdded);
+            let _ = self.reader.send(ReaderCmd::Folders);
+            let _ = self.reader.send(ReaderCmd::Counts);
+        }
+        Ok(out)
+    }
+
+    /// `RemoveFolder`: Jobs des Teilbaums abbrechen, dann in einer
+    /// Transaktion entfernen → `MetaDone`, `ImagesRemoved`, `Folders`,
+    /// Zaehler.
+    fn remove_folder(&mut self, id: FolderId, req: u64) {
+        let place = match &self.conn {
+            Some(c) => import::folder_place(c, id).map_err(|e| self.sqlite_text(&e)),
+            None => Err(self.not_open_text()),
+        };
+        let result = match place {
+            Ok(None) => Ok(Vec::new()),
+            Ok(Some((volume, rel))) => {
+                self.jobs.cancel_overlapping(volume, &rel);
+                self.write(|c, f| {
+                    check_fault(f)?;
+                    Ok(import::remove_folder(c, volume, &rel)?)
+                })
+            }
+            Err(msg) => Err(msg),
+        };
+        match result {
+            Ok(removed) => {
+                self.sink.send(CatalogEvent::MetaDone {
+                    req,
+                    result: Ok(()),
+                });
+                if !removed.is_empty() {
+                    self.sink.send(CatalogEvent::ImagesRemoved(removed));
+                }
+                let _ = self.reader.send(ReaderCmd::Folders);
+                let _ = self.reader.send(ReaderCmd::Counts);
+            }
+            Err(msg) => self.sink.send(CatalogEvent::MetaDone {
+                req,
+                result: Err(msg),
+            }),
+        }
+    }
+
+    /// Testhaken `InsertFromWatcher`: Ordnerzeile des Elternordners finden
+    /// oder anlegen, dann `insert_from_watcher` (A44).
+    fn insert_from_watcher(&mut self, path: &Path) -> Option<ImageId> {
+        let name = path.file_name()?.to_str()?.to_owned();
+        let meta = std::fs::metadata(path).ok()?;
+        let (volume, rel) = self.volume_for_path(path.parent()?).ok()??;
+        let mtime_ns = crate::walk::mtime_ns(&meta);
+        let row_size = meta.len();
+        self.write(|c, f| {
+            check_fault(f)?;
+            let folder = match c
+                .prepare_cached("SELECT id FROM folders WHERE volume_id = ?1 AND rel_path = ?2")?
+                .query_row(params![volume.0, rel], |r| r.get(0))
+                .optional()?
+            {
+                Some(id) => FolderId(id),
+                None => import::ensure_folder(c, volume, &rel, None)?,
+            };
+            let row = NewRow {
+                folder,
+                name,
+                size: row_size,
+                mtime_ns,
+                sort_time: import::sort_time_from_mtime(mtime_ns),
+            };
+            Ok(import::insert_from_watcher(c, &row, now_ms())?)
+        })
+        .ok()
     }
 
     fn hold(&mut self, rows: usize, ready: &SyncSender<()>, release: &Receiver<()>) {
@@ -673,7 +1032,7 @@ fn dedupe(ids: Vec<ImageId>) -> Vec<ImageId> {
     ids.into_iter().filter(|i| seen.insert(*i)).collect()
 }
 
-fn check_fault(fault: Option<ErrorCode>) -> rusqlite::Result<()> {
+pub(crate) fn check_fault(fault: Option<ErrorCode>) -> rusqlite::Result<()> {
     match fault {
         Some(code) => Err(fault_error(code)),
         None => Ok(()),

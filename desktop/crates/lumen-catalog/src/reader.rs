@@ -12,7 +12,7 @@ use rusqlite::Connection;
 
 use crate::db::{CatalogPaths, open_reader};
 use crate::events::{CatalogEvent, FolderNode, Sink};
-use crate::ids::{FolderId, ImageId, VolumeId};
+use crate::ids::{FolderId, ImageId, ImportId, VolumeId};
 use crate::query::{LibraryQuery, fetch_rows, ordner_pfad, query_result};
 
 pub(crate) enum ReaderCmd {
@@ -27,6 +27,8 @@ pub(crate) enum ReaderCmd {
     Online(HashSet<VolumeId>),
     /// Ordnerbaum neu senden.
     Folders,
+    /// Quellen-Zaehler neu berechnen (`SourceCounts` nur bei Aenderung).
+    Counts,
     Query {
         q: LibraryQuery,
         generation: u64,
@@ -53,7 +55,12 @@ pub(crate) struct Reader {
     /// Eingehaengte Volumes; `None` = noch keine Abfrage (dann gilt jedes
     /// Volume als eingehaengt).
     online: Option<HashSet<VolumeId>>,
+    /// Zuletzt gesendete Zaehler.
+    counts: Option<Zaehler>,
 }
+
+/// `(all, last_import, missing)`.
+type Zaehler = (u64, Option<(ImportId, u64)>, u64);
 
 impl Reader {
     pub(crate) fn new(sink: Sink, corrupt: Arc<AtomicBool>) -> Self {
@@ -63,6 +70,7 @@ impl Reader {
             corrupt,
             last_ids: Vec::new(),
             online: None,
+            counts: None,
         }
     }
 
@@ -86,6 +94,7 @@ impl Reader {
             }
             ReaderCmd::Open(paths) => match open_reader(&paths) {
                 Ok(conn) => {
+                    self.counts = None;
                     let queued = self.take_queue();
                     self.state = State::Open(conn);
                     for c in queued {
@@ -177,6 +186,22 @@ impl Reader {
                     self.sink.send(CatalogEvent::Error(msg));
                 }
             },
+            ReaderCmd::Counts => match source_counts(conn) {
+                Ok(c) if self.counts != Some(c) => {
+                    self.counts = Some(c);
+                    let (all, last_import, missing) = c;
+                    self.sink.send(CatalogEvent::SourceCounts {
+                        all,
+                        last_import,
+                        missing,
+                    });
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    let msg = self.sqlite_msg(&e);
+                    self.sink.send(CatalogEvent::Error(msg));
+                }
+            },
             _ => {}
         }
     }
@@ -189,6 +214,28 @@ impl Reader {
         }
         e.to_string()
     }
+}
+
+/// Zaehler der Quellenleiste: alle Bilder, juengster Import mit Bildern
+/// (gleiche Regel wie `Source::LastImport`) samt heutiger Bildzahl, fehlende.
+fn source_counts(conn: &Connection) -> rusqlite::Result<Zaehler> {
+    let (all, missing): (i64, i64) = conn
+        .prepare_cached("SELECT count(*), coalesce(sum(missing), 0) FROM images")?
+        .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let last: Option<i64> = conn
+        .prepare_cached("SELECT max(id) FROM imports WHERE added > 0")?
+        .query_row([], |r| r.get(0))?;
+    let n = |v: i64| u64::try_from(v).unwrap_or(0);
+    let last_import = match last {
+        Some(id) => {
+            let c: i64 = conn
+                .prepare_cached("SELECT count(*) FROM images WHERE import_id = ?1")?
+                .query_row([id], |r| r.get(0))?;
+            Some((ImportId(id), n(c)))
+        }
+        None => None,
+    };
+    Ok((n(all), last_import, n(missing)))
 }
 
 /// Vor der ersten Volume-Abfrage gilt jedes Volume als eingehaengt.

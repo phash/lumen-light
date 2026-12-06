@@ -11,7 +11,8 @@ use crate::Notify;
 use crate::OpenError;
 use crate::card::{CardId, CardInfo};
 use crate::db::OpenInfo;
-use crate::ids::{FolderId, ImageId, VolumeId};
+use crate::ids::{FolderId, ImageId, ImportId, JobId, VolumeId};
+use crate::jobs::{JobKind, JobProgress, JobSummary};
 use crate::query::QueryResult;
 use crate::schema::ImageRow;
 use crate::volumes::VolumeStatus;
@@ -57,7 +58,8 @@ pub enum CatalogEvent {
         state: Option<Box<ImageEditState>>,
         revision: i64,
     },
-    /// Neue Bilder im Katalog (Import, ab Task 8).
+    /// Neue Bilder im Katalog (Import: je geschriebenem Buendel mit neuen
+    /// Zeilen).
     ImagesAdded,
     /// Meta oder Bearbeitung dieser Bilder geaendert (jede erfolgreiche
     /// Schreibaenderung; N7-Stapel-Undo haengt sich daran).
@@ -73,6 +75,24 @@ pub enum CatalogEvent {
     CardDetected(CardInfo),
     /// Karte ausgehaengt; ein `dismiss_card` verfaellt damit.
     CardGone(CardId),
+    /// Fortschritt eines Hintergrund-Jobs (gedrosselt).
+    Job(JobProgress),
+    /// Job beendet (auch abgebrochen). Die App leitet `AppEvent::ImportDone`
+    /// aus `kind: Import | CardImport` ab; ein Import eines schon
+    /// katalogisierten Ordners meldet `Rescan`.
+    JobDone {
+        job: JobId,
+        kind: JobKind,
+        summary: JobSummary,
+    },
+    /// Zahlen der Quellenleiste: nach dem Oeffnen und nach jeder Aenderung
+    /// einer Zahl. `last_import` = juengster Import mit Bildern und seine
+    /// heutige Bildzahl.
+    SourceCounts {
+        all: u64,
+        last_import: Option<(ImportId, u64)>,
+        missing: u64,
+    },
     /// `SQLITE_CORRUPT`/`SQLITE_NOTADB` im Betrieb: der Writer schreibt nicht
     /// mehr, die App zeigt `catalog-corrupt`.
     Corrupt,

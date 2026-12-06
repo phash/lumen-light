@@ -181,3 +181,143 @@ pub fn jetzt_ms() -> i64 {
         .unwrap()
         .as_millis() as i64
 }
+
+// ------------------------------------------------------------ Import (Task 8)
+
+use std::path::Path;
+
+use lumen_catalog::volumes::FakeVolumes;
+use lumen_catalog::{JobId, JobKind, JobProgress, JobSummary, VolumeInfo, VolumeKind};
+
+/// Kanonischer Pfad (Temp-Ordner koennen hinter einem Symlink liegen; die
+/// Volume-Aufloesung arbeitet auf kanonischen Pfaden).
+pub fn kanonisch(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap()
+}
+
+/// Volume mit Einhaengepunkt `mount` (kanonisch).
+pub fn volume(identity: &str, mount: &Path, kind: VolumeKind) -> VolumeInfo {
+    VolumeInfo {
+        identity: identity.to_owned(),
+        kind,
+        is_card: false,
+        case_insensitive: false,
+        label: None,
+        mount_path: kanonisch(mount),
+    }
+}
+
+/// Katalog mit Testquelle: ein festes Volume am Temp-Ordner (plus `extra`).
+/// Wartet auf `Opened` und die erste Volume-Meldung.
+pub fn katalog(t: &TempDir, extra: Vec<VolumeInfo>) -> (Catalog, FakeVolumes, Vec<CatalogEvent>) {
+    let mut vols = vec![volume("uuid:test:/", &t.0, VolumeKind::Fixed)];
+    vols.extend(extra);
+    let fake = FakeVolumes::new(vols);
+    let cat = Catalog::new_with_volumes(t.paths(), still(), Box::new(fake.clone()));
+    let mut rest = Vec::new();
+    warte(&cat, &mut rest, |e| match e {
+        CatalogEvent::Opened(_) => Some(()),
+        CatalogEvent::OpenFailed(err) => panic!("OpenFailed: {err:?}"),
+        _ => None,
+    });
+    warte(&cat, &mut rest, |e| match e {
+        CatalogEvent::Volumes(_) => Some(()),
+        _ => None,
+    });
+    (cat, fake, rest)
+}
+
+/// Wartet auf `JobDone` dieses Jobs.
+pub fn job_ende(cat: &Catalog, rest: &mut Vec<CatalogEvent>, job: JobId) -> (JobKind, JobSummary) {
+    warte(cat, rest, |e| match e {
+        CatalogEvent::JobDone {
+            job: j,
+            kind,
+            summary,
+        } if *j == job => Some((*kind, summary.clone())),
+        _ => None,
+    })
+}
+
+/// Wartet auf einen Fortschritt dieses Jobs, den `ok` annimmt.
+pub fn job_fortschritt(
+    cat: &Catalog,
+    rest: &mut Vec<CatalogEvent>,
+    job: JobId,
+    ok: impl Fn(&JobProgress) -> bool,
+) -> JobProgress {
+    warte(cat, rest, |e| match e {
+        CatalogEvent::Job(p) if p.job == job && ok(p) => Some(p.clone()),
+        _ => None,
+    })
+}
+
+/// Datei mit Inhalt anlegen (Ordner dazu).
+pub fn datei(p: &Path, inhalt: &[u8]) {
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, inhalt).unwrap();
+}
+
+/// Echtes kleines JPEG aus `tests-fixtures/test-samples`.
+pub fn jpeg() -> Vec<u8> {
+    std::fs::read(lumen_raw::testutil::repo_path(
+        "tests-fixtures/test-samples/gradient.jpg",
+    ))
+    .unwrap()
+}
+
+/// Echtes kleines PNG aus `tests-fixtures/test-samples`.
+pub fn png() -> Vec<u8> {
+    std::fs::read(lumen_raw::testutil::repo_path(
+        "tests-fixtures/test-samples/gradient.png",
+    ))
+    .unwrap()
+}
+
+/// Ein Wert aus der Katalog-Datei.
+pub fn wert<T: rusqlite::types::FromSql>(paths: &CatalogPaths, sql: &str) -> T {
+    direkt(paths).query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+/// `(file_name, meta_state)` aller Bilder nach Name.
+pub fn namen_zustand(paths: &CatalogPaths) -> Vec<(String, String)> {
+    let c = direkt(paths);
+    let mut st = c
+        .prepare("SELECT file_name, meta_state FROM images ORDER BY file_name")
+        .unwrap();
+    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// Alle Bild-IDs nach Name.
+pub fn ids_nach_name(paths: &CatalogPaths) -> Vec<(String, i64)> {
+    let c = direkt(paths);
+    let mut st = c
+        .prepare("SELECT file_name, id FROM images ORDER BY file_name")
+        .unwrap();
+    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// Wartet (pollend, sammelt Ereignisse), bis `ok` auf der Katalog-Datei gilt.
+pub fn warte_db(cat: &Catalog, rest: &mut Vec<CatalogEvent>, ok: impl Fn() -> bool) {
+    let ende = Instant::now() + WARTEN;
+    while !ok() {
+        rest.extend(cat.poll());
+        assert!(Instant::now() < ende, "Zustand kam nicht; bisher: {rest:?}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Keine `Error`-Ereignisse.
+pub fn ohne_fehler(rest: &[CatalogEvent]) {
+    let fehler: Vec<_> = rest
+        .iter()
+        .filter(|e| matches!(e, CatalogEvent::Error(_) | CatalogEvent::Corrupt))
+        .collect();
+    assert!(fehler.is_empty(), "{fehler:?}");
+}

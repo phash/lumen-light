@@ -384,15 +384,28 @@ fn bilder_entfernen_und_ordnerbaum() {
     // Unbekannte ID und Doppelte stoeren nicht.
     cat.remove_images(vec![ids[1], ImageId(9_999), ids[1]], 4);
     assert_eq!(meta_done(&cat, &mut ev, 4), Ok(()));
-    let weg = warte(&cat, &mut ev, |e| match e {
-        CatalogEvent::ImagesRemoved(v) => Some(v.clone()),
-        _ => None,
-    });
-    assert_eq!(weg, vec![ids[1]]);
-    let baum = warte(&cat, &mut ev, |e| match e {
-        CatalogEvent::Folders(f) if !f.is_empty() => Some(f.clone()),
-        _ => None,
-    });
+    // Der Baum nach dem Entfernen ist der erste hinter `ImagesRemoved`; ein
+    // frueherer (nach der Volume-Abfrage) kann noch in `ev` liegen.
+    let mut weg = None;
+    let mut baum = None;
+    let ende = Instant::now() + common::WARTEN;
+    let mut neu = std::mem::take(&mut ev);
+    while baum.is_none() {
+        for e in neu.drain(..) {
+            match e {
+                CatalogEvent::ImagesRemoved(v) if weg.is_none() => weg = Some(v),
+                CatalogEvent::Folders(f) if weg.is_some() && baum.is_none() && !f.is_empty() => {
+                    baum = Some(f);
+                }
+                _ => {}
+            }
+        }
+        assert!(Instant::now() < ende, "Baum kam nicht");
+        std::thread::sleep(Duration::from_millis(2));
+        neu = cat.poll();
+    }
+    assert_eq!(weg, Some(vec![ids[1]]));
+    let baum = baum.unwrap();
     let zaehler: Vec<(&str, &str, usize, Option<FolderId>)> = baum
         .iter()
         .map(|f| {

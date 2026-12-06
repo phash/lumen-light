@@ -77,6 +77,8 @@ winit = { version = "=0.30.13", default-features = false, features = ["wayland-c
 egui_kittest = { version = "=0.37.0", features = ["eframe"] }
 # N6 Katalog (A1): SQLite eingebaut, keine System-Bibliothek.
 rusqlite = { version = "=0.43.0", features = ["bundled"] }
+# N6 Referenz-Import: Verzeichnisbaum ohne Symlinks folgen.
+walkdir = "=2.5.1"
 
 # Abhaengigkeiten auch im Debug-Profil optimiert bauen (Decode-Tests sonst traege).
 [profile.dev.package."*"]

@@ -10,21 +10,17 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use lumen_core::formats::RAW_EXT_COUNT;
+// Unterstuetzte Endungen (klein; Gross/Klein egal), die ersten elf RAW; die
+// Liste lebt in `lumen_core::formats` (Plan N6 Builder-Ruling 15).
+pub use lumen_core::formats::SUPPORTED_EXT;
+
 /// Richtung beim Blaettern.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NavDir {
     Prev,
     Next,
 }
-
-/// Unterstuetzte Endungen (klein; Gross/Klein egal). Die ersten elf sind RAW.
-pub const SUPPORTED_EXT: [&str; 16] = [
-    "nef", "nrw", "cr2", "cr3", "arw", "raf", "dng", "orf", "rw2", "pef", "srw", "jpg", "jpeg",
-    "png", "tif", "tiff",
-];
-
-/// Anzahl der RAW-Endungen am Anfang von `SUPPORTED_EXT`.
-const RAW_EXT_COUNT: usize = 11;
 
 /// Endung klein, ohne Punkt.
 fn ext_lower(p: &Path) -> Option<String> {

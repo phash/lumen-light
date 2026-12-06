@@ -147,6 +147,13 @@ pub(crate) fn flip_to_exif(flip: i32) -> u8 {
     }
 }
 
+/// Unix-Sekunden als Uhrzeit der lokalen Zeitzone in naiven Sekunden (dieselbe
+/// Skala wie `RawMeta::captured_at`); fuer den Rueckfall „mtime in Ortszeit“
+/// des Katalogs (Spec N6 A8). `None` fuer Zeiten bis 1970 oder bei Fehlern.
+pub fn local_wall_clock(unix_secs: i64) -> Option<i64> {
+    wall_clock_from_mktime(libc::time_t::try_from(unix_secs).ok()?)
+}
+
 /// LibRaw `other.timestamp` (mit `mktime` gebaut, also lokale Zeit der
 /// dekodierenden Maschine) zurueck in die Uhrzeit der Kamera.
 pub(crate) fn wall_clock_from_mktime(ts: libc::time_t) -> Option<i64> {
