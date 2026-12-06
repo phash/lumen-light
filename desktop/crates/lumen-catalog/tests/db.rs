@@ -616,3 +616,126 @@ fn sicherung_10k_messen() {
         start.elapsed().as_secs_f64() * 1000.0
     );
 }
+
+/// Uhr hinter der juengsten Sicherung (zurueckgestellt, falsche RTC): die
+/// eben geschriebene Sicherung darf die Rotation nie loeschen, weder bei der
+/// Migration noch beim taeglichen Sichern; alte „Zukunfts“-Sicherungen
+/// wandern zuerst hinaus, danach gilt wieder der 24-h-Takt.
+#[test]
+fn sicherung_bei_zurueckgestellter_uhr_bleibt() {
+    let t = TempDir::new("uhr-zurueck");
+    let paths = t.paths();
+    close(neu(&paths), &paths, T0 + 48 * STUNDE);
+    for h in [72, 96] {
+        let (conn, _) = open_db(&paths, T0 + h * STUNDE).unwrap();
+        close(conn, &paths, T0 + h * STUNDE);
+    }
+    assert_eq!(sicherungen(&paths).len(), BACKUPS_KEPT);
+
+    // Migration bei Uhr T0 (hinter allen drei Sicherungen).
+    let (conn, info) = open_db_with(&paths, T0, &liste(2)).unwrap();
+    let mig = info.backup.clone().unwrap();
+    assert_eq!(
+        mig,
+        paths.backups().join("catalog-v1-20261206-120000.sqlite")
+    );
+    assert!(mig.exists(), "Migrationssicherung nach der Migration da");
+    assert_eq!(sicherungen(&paths).len(), BACKUPS_KEPT);
+
+    // Taegliche Sicherung bei derselben Uhr.
+    close(conn, &paths, T0);
+    let taeglich = paths.backups().join("catalog-v2-20261206-120000.sqlite");
+    assert!(taeglich.exists(), "taegliche Sicherung nach close da");
+    assert!(mig.exists(), "{:?}", sicherungen(&paths));
+    assert_eq!(sicherungen(&paths).len(), BACKUPS_KEPT);
+
+    // Die letzte Zukunfts-Sicherung faellt beim naechsten close heraus.
+    let (conn, _) = open_db_with(&paths, T0 + STUNDE, &liste(2)).unwrap();
+    close(conn, &paths, T0 + STUNDE);
+    assert_eq!(
+        sicherungen(&paths),
+        vec![
+            mig.clone(),
+            paths.backups().join("catalog-v2-20261206-120000.sqlite"),
+            paths.backups().join("catalog-v2-20261206-130000.sqlite"),
+        ]
+    );
+    // Danach wieder der 24-h-Takt: keine Sicherung bei jedem close.
+    let (conn, _) = open_db_with(&paths, T0 + 2 * STUNDE, &liste(2)).unwrap();
+    close(conn, &paths, T0 + 2 * STUNDE);
+    assert_eq!(sicherungen(&paths).len(), BACKUPS_KEPT);
+    assert_eq!(
+        latest_backup(&paths).unwrap(),
+        paths.backups().join("catalog-v2-20261206-130000.sqlite")
+    );
+}
+
+/// Seite `page` (1-basiert) im Seitenkopf ungueltig machen.
+fn seite_zerstoeren(p: &Path, page: usize) {
+    let mut bytes = std::fs::read(p).unwrap();
+    let page_size = u32::from(u16::from_be_bytes([bytes[16], bytes[17]])) as usize;
+    let page_size = if page_size == 1 { 65_536 } else { page_size };
+    let start = page_size * (page - 1);
+    assert!(bytes.len() >= start + page_size);
+    for b in &mut bytes[start..start + 64] {
+        *b = 0x42;
+    }
+    std::fs::write(p, bytes).unwrap();
+}
+
+/// Sauber beendeter Katalog (kein `quick_check`), dessen `catalog_meta`-Seite
+/// beschaedigt ist: SQLite meldet SQLITE_CORRUPT → `Corrupt` mit Sicherung,
+/// nicht der allgemeine `Sqlite`-Fehler.
+#[test]
+fn beschaedigte_meta_seite_ist_corrupt() {
+    let t = TempDir::new("meta-seite");
+    let paths = t.paths();
+    close(neu(&paths), &paths, T0);
+    let backup = latest_backup(&paths).unwrap();
+    let root: i64 = {
+        let c = Connection::open(paths.catalog()).unwrap();
+        c.query_row(
+            "SELECT rootpage FROM sqlite_schema WHERE name = 'catalog_meta'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert!(root > 1);
+    seite_zerstoeren(&paths.catalog(), root as usize);
+    assert_eq!(
+        open_db(&paths, T0 + STUNDE).unwrap_err(),
+        OpenError::Corrupt {
+            backup: Some(backup)
+        }
+    );
+}
+
+/// `restore_backup` ist atomar: scheitert das Kopieren oder die Sicherung
+/// taugt nicht, bleibt der alte Katalog unter seinem Namen, nichts wird
+/// beiseitegelegt und keine Zwischendatei bleibt liegen.
+#[test]
+fn wiederherstellen_atomar() {
+    let t = TempDir::new("restore-atomar");
+    let paths = t.paths();
+    close(neu(&paths), &paths, T0);
+    let vorher = sha(&paths.catalog());
+    let garbage = t.0.join("kaputt.sqlite");
+    std::fs::write(&garbage, vec![0x5Au8; 8192]).unwrap();
+    for quelle in [t.0.join("fehlt.sqlite"), garbage] {
+        assert!(restore_backup(&paths, &quelle, T0 + STUNDE).is_err());
+        assert_eq!(sha(&paths.catalog()), vorher, "{quelle:?}");
+        let rest: Vec<String> = std::fs::read_dir(&paths.data_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("corrupt") || n.contains("restore"))
+            .collect();
+        assert!(rest.is_empty(), "{rest:?}");
+    }
+    // Gueltige Sicherung: geht weiterhin, ohne Zwischendatei.
+    let backup = latest_backup(&paths).unwrap();
+    restore_backup(&paths, &backup, T0 + STUNDE).unwrap();
+    assert!(!paths.data_dir.join("catalog.sqlite.restore-tmp").exists());
+    let (_conn, info) = open_db(&paths, T0 + STUNDE).unwrap();
+    assert!(!info.was_unclean);
+}

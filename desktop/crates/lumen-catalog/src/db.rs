@@ -11,7 +11,9 @@
 //!   eigener Transaktion (`execute_batch` + `PRAGMA user_version = n`).
 //! - `PRAGMA quick_check` nur nach unsauberem Ende (`clean_shutdown = 0`).
 //! - Beim sauberen Schliessen hoechstens einmal je 24 h eine Sicherung
-//!   (Plan-Ruling 11), die letzten `BACKUPS_KEPT` bleiben.
+//!   (Plan-Ruling 11), die letzten `BACKUPS_KEPT` bleiben. Die Rotation
+//!   loescht nie die eben geschriebene Sicherung und raeumt Sicherungen mit
+//!   Zeitstempel nach `now_ms` (Uhr zurueckgestellt) zuerst ab.
 //!
 //! Zeitstempel in Dateinamen (`JJJJMMTT-hhmmss`) sind UTC.
 //! `catalog_meta` wird immer `NOT INDEXED` gelesen und geschrieben: so bleibt
@@ -45,6 +47,7 @@ const BACKUP_EXT: &str = ".sqlite";
 const THUMBS_DB: &str = "thumbs.sqlite";
 const THUMBS_DIR: &str = "thumbs";
 const CORRUPT_INFIX: &str = ".corrupt-";
+const RESTORE_TMP: &str = "catalog.sqlite.restore-tmp";
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 const MS_PER_DAY: i64 = 86_400_000;
@@ -232,7 +235,7 @@ fn open_inner(
     let mut backup = None;
     if user_version < known {
         let b = backup_into(&conn, paths, user_version, now_ms)?;
-        rotate_backups(paths);
+        rotate_backups(paths, &b, now_ms);
         for &(step, sql) in migrations.iter().filter(|m| m.0 > user_version) {
             run_step(&conn, step, sql).map_err(|e| OpenError::Migration {
                 step,
@@ -318,7 +321,7 @@ fn quick_check_ok(conn: &Connection) -> Result<bool, OpenError> {
     match conn.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0)) {
         Ok(s) => Ok(s == "ok"),
         Err(e) => match OpenError::from(e) {
-            OpenError::Sqlite(_) | OpenError::Corrupt { .. } => Ok(false),
+            OpenError::Sqlite(_) | OpenError::Corrupt { .. } | OpenError::Foreign => Ok(false),
             other => Err(other),
         },
     }
@@ -395,7 +398,7 @@ pub fn close(conn: Connection, paths: &CatalogPaths, now_ms: i64) {
     if daily_backup_due(paths, now_ms) {
         let version = pragma_u32(&conn, "user_version").unwrap_or(KNOWN_VERSION);
         match backup_into(&conn, paths, version, now_ms) {
-            Ok(_) => rotate_backups(paths),
+            Ok(b) => rotate_backups(paths, &b, now_ms),
             Err(e) => eprintln!("lumen-catalog: Sicherung gescheitert: {e}"),
         }
     }
@@ -417,16 +420,65 @@ pub fn latest_backup(paths: &CatalogPaths) -> Option<PathBuf> {
     list_backups(paths).pop().map(|b| b.path)
 }
 
-/// Beschaedigten Katalog samt `-wal`/`-shm` nach
-/// `catalog.sqlite.corrupt-<JJJJMMTT-hhmmss>` umbenennen, `backup` nach
-/// `catalog.sqlite` kopieren und als sauber beendet markieren. Die Sperre
-/// haelt der Aufrufer.
+/// `backup` atomar an die Stelle von `catalog.sqlite` setzen: erst nach
+/// `catalog.sqlite.restore-tmp` kopieren, dort `clean_shutdown = 1` (ohne
+/// WAL, alles in der Datei), `sync_all`; dann den beschaedigten Katalog samt
+/// `-wal`/`-shm` nach `catalog.sqlite.corrupt-<JJJJMMTT-hhmmss>` umbenennen,
+/// die Zwischendatei auf `catalog.sqlite` umbenennen und den Ordner syncen.
+/// Scheitert etwas vor dem Umbenennen, bleibt der alte Katalog unberuehrt
+/// und die Zwischendatei wird entfernt. Die Sperre haelt der Aufrufer.
 pub fn restore_backup(paths: &CatalogPaths, backup: &Path, now_ms: i64) -> Result<(), OpenError> {
-    quarantine(paths, now_ms)?;
-    std::fs::copy(backup, paths.catalog())?;
-    let conn = Connection::open(paths.catalog())?;
+    let tmp = paths.data_dir.join(RESTORE_TMP);
+    remove_restore_tmp(&tmp);
+    let prepared = prepare_restore(backup, &tmp);
+    if prepared.is_err() {
+        remove_restore_tmp(&tmp);
+        return prepared;
+    }
+    if let Err(e) = quarantine(paths, now_ms) {
+        remove_restore_tmp(&tmp);
+        return Err(e);
+    }
+    std::fs::rename(&tmp, paths.catalog())?;
+    sync_dir(&paths.data_dir)
+}
+
+fn prepare_restore(backup: &Path, tmp: &Path) -> Result<(), OpenError> {
+    std::fs::copy(backup, tmp)?;
+    let conn = Connection::open(tmp)?;
+    let _mode: String =
+        conn.pragma_update_and_check(None, "journal_mode", "DELETE", |r| r.get(0))?;
+    conn.pragma_update(None, "synchronous", "FULL")?;
     write_meta(&conn, "clean_shutdown", "1")?;
-    conn.close().map_err(|(_, e)| OpenError::from(e))
+    conn.close().map_err(|(_, e)| OpenError::from(e))?;
+    File::open(tmp)?.sync_all()?;
+    Ok(())
+}
+
+/// Zwischendatei samt Journal-Resten entfernen (fehlt sie: nichts zu tun).
+fn remove_restore_tmp(tmp: &Path) {
+    for suffix in ["", "-journal", "-wal", "-shm"] {
+        let mut name = tmp.as_os_str().to_owned();
+        name.push(suffix);
+        match std::fs::remove_file(PathBuf::from(name)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => eprintln!("lumen-catalog: Zwischendatei nicht entfernt: {e}"),
+        }
+    }
+}
+
+/// Umbenennungen im Ordner dauerhaft machen (nur Unix; Windows kann Ordner
+/// nicht syncen, `MoveFileEx` ist dort ohnehin durchgeschrieben).
+#[cfg(unix)]
+fn sync_dir(dir: &Path) -> Result<(), OpenError> {
+    File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) -> Result<(), OpenError> {
+    Ok(())
 }
 
 /// Beschaedigten Katalog wie bei `restore_backup` beiseitelegen; das naechste
@@ -484,11 +536,16 @@ fn backup_into(
     Ok(target)
 }
 
-/// Nur die juengsten `BACKUPS_KEPT` Sicherungen behalten.
-fn rotate_backups(paths: &CatalogPaths) {
-    let all = list_backups(paths);
+/// `BACKUPS_KEPT` Sicherungen behalten. `keep` (eben geschrieben, juengster
+/// Inhalt) wird nie geloescht; danach gehen Sicherungen mit Zeitstempel nach
+/// `now_ms` (Uhr zurueckgestellt, inhaltlich aelter als `keep`) zuerst,
+/// sonst die aeltesten nach Namens-Zeitstempel.
+fn rotate_backups(paths: &CatalogPaths, keep: &Path, now_ms: i64) {
+    let mut all = list_backups(paths);
     let excess = all.len().saturating_sub(BACKUPS_KEPT);
-    for b in &all[..excess] {
+    all.retain(|b| b.path != keep);
+    all.sort_by_key(|b| (b.key.0 <= now_ms, b.key));
+    for b in all.iter().take(excess) {
         if let Err(e) = std::fs::remove_file(&b.path) {
             eprintln!(
                 "lumen-catalog: alte Sicherung {} nicht geloescht: {e}",

@@ -48,8 +48,14 @@ impl From<std::io::Error> for OpenError {
     }
 }
 
+/// SQLITE_NOTADB → `Foreign`, SQLITE_CORRUPT → `Corrupt { backup: None }`
+/// (`db::open_db_with` traegt die juengste Sicherung nach), sonst `Sqlite`.
 impl From<rusqlite::Error> for OpenError {
     fn from(e: rusqlite::Error) -> Self {
-        Self::Sqlite(e.to_string())
+        match e.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::NotADatabase) => Self::Foreign,
+            Some(rusqlite::ErrorCode::DatabaseCorrupt) => Self::Corrupt { backup: None },
+            _ => Self::Sqlite(e.to_string()),
+        }
     }
 }
