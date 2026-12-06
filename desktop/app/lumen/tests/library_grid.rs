@@ -223,9 +223,13 @@ fn klick_strg_umschalt() {
     l.klick_kachel(7, Modifiers::SHIFT);
     assert_eq!(l.a().library().selection().ids(), vec![4, 5, 6, 7]);
     assert_eq!(l.a().library().active(), Some(ImageId(7)));
+    // Spec „Auswahl und Stapelleiste“: Ansage nach Bereichsauswahl.
+    assert_eq!(l.a().library().announcement(), "4 Bilder ausgewählt");
+    assert_eq!(l.text(ids::LIBRARY_ANNOUNCE), "4 Bilder ausgewählt");
     // Rueckwaerts vom selben Anker.
     l.klick_kachel(2, Modifiers::SHIFT);
     assert_eq!(l.a().library().selection().ids(), vec![2, 3, 4]);
+    assert_eq!(l.a().library().announcement(), "3 Bilder ausgewählt");
     // Checkbox schaltet um.
     l.klick_id(&ids::image_select(ImageId(10)));
     assert!(l.a().library().selection().contains(10));
@@ -251,14 +255,30 @@ fn umschalt_pfeil_bereich() {
     l.taste(Key::ArrowRight, Modifiers::SHIFT);
     assert_eq!(l.a().library().selection().ids(), vec![3, 4, 5]);
     assert_eq!(l.fokus_id(), Some(kachel(5)));
+    // Links/Rechts: keine Positionsansage, nur die Auswahl (Ruling Task 14).
+    assert_eq!(l.a().library().announcement(), "3 Bilder ausgewählt");
     l.taste(Key::ArrowDown, Modifiers::SHIFT);
     let bis = 5 + cols as i64;
     assert_eq!(
         l.a().library().selection().ids(),
         (3..=bis).collect::<Vec<_>>()
     );
+    // Grosser Sprung: Position zuerst, dann die Auswahl.
+    let i = ids_von(&l).iter().position(|x| *x == bis).expect("Ziel");
+    assert_eq!(
+        l.a().library().announcement(),
+        format!("{}, {} Bilder ausgewählt", position_text(i, 20), bis - 2)
+    );
     l.taste(Key::Home, Modifiers::SHIFT);
     assert_eq!(l.a().library().selection().ids(), vec![1, 2, 3]);
+    assert_eq!(
+        l.a().library().announcement(),
+        "Bild 1 von 20, 3 Bilder ausgewählt"
+    );
+    assert_eq!(
+        l.text(ids::LIBRARY_ANNOUNCE),
+        "Bild 1 von 20, 3 Bilder ausgewählt"
+    );
 }
 
 #[test]
@@ -510,26 +530,78 @@ fn neuabfrage_hoechstens_500ms() {
 
 #[test]
 fn raster_schmales_fenster() {
+    let tile = lumen_core::library::view_prefs::TILE_MAX;
     let mut l = bibliothek_mit(
         500,
         Aufbau {
             groesse: vec2(50.0, 0.0),
             ppp: 3.0,
+            einstellungen: Box::new(move |s| s.library.tile_size = tile),
             ..Aufbau::default()
         },
     );
     l.laufen(3);
-    if let Some(lay) = l.a().library().layout() {
-        assert_eq!(lay.cols, 1);
-    }
+    // Hoehe 0 zeichnet trotzdem: genau 1 Spalte, kein Teilen durch 0.
+    let lay = l
+        .a()
+        .library()
+        .layout()
+        .expect("Raster auch bei Hoehe 0 gezeichnet");
+    assert_eq!(lay.cols, 1);
+    assert!(lay.row_h.is_finite() && lay.row_h > 0.0, "{lay:?}");
+    // Budget = 3 x sichtbare Bytes (Kachel x dpr 3), geklemmt auf das
+    // Grund-Budget; nie die Obergrenze durch Ueberlauf.
     let lib = l.a().library();
-    assert!(lib.textures.budget() <= lumen::catalog_bridge::textures::TEX_BUDGET_MAX);
-    // Wieder gross: Anker und Spalten gueltig, keine Panik.
+    let px = u64::from(lumen::catalog_bridge::thumb_io::device_px(tile as f32, 3.0));
+    assert_eq!(px, 960);
+    let sichtbar = lib.visible().len() as u64;
+    assert!(sichtbar <= 2, "{sichtbar} Kacheln sichtbar bei Hoehe 0");
+    let erwartet = lumen::catalog_bridge::textures::budget_for(px * px * 4 * sichtbar);
+    assert_eq!(lib.textures.budget(), erwartet);
+    assert_eq!(
+        lib.textures.budget(),
+        lumen::catalog_bridge::textures::TEX_BUDGET
+    );
+    assert!(lib.textures.bytes() <= lib.textures.budget());
+    // Wieder gross: Spalten, Scroll-Position und aktive Kachel gueltig.
     l.h.set_size(vec2(1420.0, 760.0));
     l.laufen(3);
-    assert!(spalten(&l) >= 1);
+    assert!(spalten(&l) > 1);
+    let offset = l.a().library().scroll_offset();
+    assert!(offset.is_finite() && offset >= 0.0, "Scroll {offset}");
+    let aktiv = l.a().library().active().expect("aktive Kachel");
+    assert!(
+        l.a().library().visible().contains(&aktiv),
+        "aktive Kachel {aktiv:?} nicht sichtbar"
+    );
+    // Ende fokussiert die letzte Kachel.
+    fokus(&mut l, aktiv.0);
     l.taste(Key::End, Modifiers::NONE);
     l.laufen(2);
+    let letzte = *ids_von(&l).last().expect("Bilder");
+    assert_eq!(l.fokus_id(), Some(kachel(letzte)));
+    assert_eq!(l.a().library().active(), Some(ImageId(letzte)));
+}
+
+/// Spec „Raster“: Kachelhoehe = 4:3-Bildflaeche + 64 px Steuerzeilen, alle
+/// Steuerelemente liegen innerhalb der Kachel.
+#[test]
+fn kachel_hoehe_64_steuerzeilen() {
+    let l = bibliothek(20);
+    let aktiv = l.a().library().active().expect("aktiv").0;
+    let t = by_test_id(&l.h, &kachel(aktiv)).rect();
+    let steuer = t.height() - t.width() * 0.75;
+    assert!((steuer - 64.0).abs() < 0.5, "Steuerzeilen {steuer} px");
+    assert_eq!(lumen::library::grid::CONTROLS_H, 64.0);
+    let lay = l.a().library().layout().expect("Raster");
+    assert!((lay.row_h - (t.height() + lumen::library::grid::GAP)).abs() < 0.5);
+    for id in [
+        ids::image_edit(ImageId(aktiv)),
+        ids::image_delete(ImageId(aktiv)),
+    ] {
+        let r = by_test_id(&l.h, &id).rect();
+        assert!(r.max.y <= t.max.y + 0.5, "{id} ragt heraus: {r:?} / {t:?}");
+    }
 }
 
 #[test]

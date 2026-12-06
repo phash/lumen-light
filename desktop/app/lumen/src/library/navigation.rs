@@ -6,6 +6,7 @@
 
 use egui::{Id, Key};
 use lumen_core::library::meta::GridKey;
+use lumen_core::library::selection::selection_announce;
 
 use crate::strings;
 
@@ -59,6 +60,17 @@ pub fn position_text(i: usize, n: usize) -> String {
         strings::POSITION_MIDDLE,
         group(n)
     )
+}
+
+/// Ansage nach einer Bereichsauswahl (Umschalt+Klick, Umschalt+Taste):
+/// „n Bilder ausgewählt“; loest dieselbe Taste auch die Positionsansage aus
+/// (Ruling 9), steht die Position zuerst: „Bild i von n, k Bilder ausgewählt“.
+pub fn range_text(position: Option<String>, selected: usize) -> String {
+    let auswahl = selection_announce(selected);
+    match position {
+        Some(p) => format!("{p}{}{auswahl}", strings::LIST_SEPARATOR),
+        None => auswahl,
+    }
 }
 
 /// Schluessel des Kachel-Merkers in den egui-Daten.

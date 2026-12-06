@@ -392,6 +392,11 @@ pub fn meta_row(
     out
 }
 
+/// Hoehe der Knoepfe in der Kachel (Liste: `FULL_BUTTON_H`).
+pub const COMPACT_BUTTON_H: f32 = 20.0;
+/// Hoehe der Knoepfe in der Listenzeile.
+pub const FULL_BUTTON_H: f32 = 22.0;
+
 /// „Bearbeiten“ bzw. „Im Editor öffnen“ und „Entfernen“.
 pub fn action_buttons(
     ui: &mut Ui,
@@ -401,6 +406,11 @@ pub fn action_buttons(
     focusable: bool,
     out: &mut Vec<TileAction>,
 ) {
+    let hoehe = if full {
+        FULL_BUTTON_H
+    } else {
+        COMPACT_BUTTON_H
+    };
     let edit_id = ids::image_edit(id);
     let edit_name = format!(
         "{}{name}{}",
@@ -423,7 +433,7 @@ pub fn action_buttons(
         expanded: None,
         focusable,
     };
-    if tile_widgets::text_button(ui, 22.0, text, &spec).clicked() {
+    if tile_widgets::text_button(ui, hoehe, text, &spec).clicked() {
         out.push(TileAction::Open(id));
     }
     let del_id = ids::image_delete(id);
@@ -440,7 +450,7 @@ pub fn action_buttons(
         expanded: None,
         focusable,
     };
-    if tile_widgets::text_button(ui, 22.0, strings::IMAGE_DELETE, &spec).clicked() {
+    if tile_widgets::text_button(ui, hoehe, strings::IMAGE_DELETE, &spec).clicked() {
         out.push(TileAction::Remove(id));
     }
 }

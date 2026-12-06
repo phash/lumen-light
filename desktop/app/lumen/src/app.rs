@@ -831,6 +831,8 @@ impl<R: Renderer> LumenApp<R> {
                 if shift {
                     let order = self.library.order();
                     self.library.selection_mut().range(&order, id.0);
+                    let n = self.library.selection().len();
+                    self.library.announce(navigation::range_text(None, n));
                     self.selection_changed();
                 } else {
                     if ctrl {
@@ -922,8 +924,16 @@ impl<R: Renderer> LumenApp<R> {
             }
             self.library.set_active(id);
             self.library.request_focus(id);
-            if ziel != i && navigation::announce_position(k, cols, liste) {
-                self.library.announce(navigation::position_text(ziel, n));
+            let position = (ziel != i && navigation::announce_position(k, cols, liste))
+                .then(|| navigation::position_text(ziel, n));
+            if umschalt {
+                // Bereichsauswahl wird immer angesagt, die Position davor
+                // nur bei grossen Spruengen (Ruling Task 14 im Ledger).
+                let auswahl = self.library.selection().len();
+                self.library
+                    .announce(navigation::range_text(position, auswahl));
+            } else if let Some(p) = position {
+                self.library.announce(p);
             }
         }
     }

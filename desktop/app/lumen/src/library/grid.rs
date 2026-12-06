@@ -27,8 +27,19 @@ use crate::ui::{a11y, ids};
 
 /// Luecke zwischen Kacheln (`gap-3`).
 pub const GAP: f32 = 12.0;
-/// Hoehe der Steuerleiste unter dem Bild.
-pub const CONTROLS_H: f32 = 72.0;
+/// Abstand Bild -> Namenszeile.
+const NAME_TOP: f32 = 2.0;
+/// Namenszeile (12 px Schrift).
+const NAME_H: f32 = 16.0;
+/// Abstand zwischen den Steuerzeilen.
+const ROW_GAP: f32 = 1.0;
+/// Meta-Zeile (Sterne, Markierung, Farblabel).
+const META_H: f32 = 24.0;
+/// Knopfzeile (Bearbeiten/Entfernen), siehe `tile::COMPACT_BUTTON_H`.
+const BUTTONS_H: f32 = tile::COMPACT_BUTTON_H;
+/// Hoehe der Steuerzeilen unter dem Bild (Spec „Raster“: 64 px).
+pub const CONTROLS_H: f32 = NAME_TOP + NAME_H + ROW_GAP + META_H + ROW_GAP + BUTTONS_H;
+const _: () = assert!(CONTROLS_H == 64.0);
 /// Platz fuer die Scrollleiste.
 pub const SCROLLBAR: f32 = 12.0;
 
@@ -310,8 +321,10 @@ fn draw_tile(
     let abzeichen = tile::badges(r, tex_hash);
     tile::paint_badges(ui, bild.min + vec2(32.0, 6.0), bild.max.x - 4.0, &abzeichen);
     // Name (gekuerzt, Tooltip = voller Name).
-    let name_rect =
-        Rect::from_min_size(pos2(rect.min.x, bild.max.y + 4.0), vec2(rect.width(), 18.0));
+    let name_rect = Rect::from_min_size(
+        pos2(rect.min.x, bild.max.y + NAME_TOP),
+        vec2(rect.width(), NAME_H),
+    );
     let mut zeile = ui.new_child(UiBuilder::new().max_rect(name_rect));
     zeile.add(
         egui::Label::new(
@@ -323,8 +336,8 @@ fn draw_tile(
     );
     // Meta-Steuerung.
     let meta_rect = Rect::from_min_size(
-        pos2(rect.min.x, name_rect.max.y + 2.0),
-        vec2(rect.width(), 24.0),
+        pos2(rect.min.x, name_rect.max.y + ROW_GAP),
+        vec2(rect.width(), META_H),
     );
     let mut zeile = ui.new_child(
         UiBuilder::new()
@@ -338,8 +351,8 @@ fn draw_tile(
     }
     // Bearbeiten / Entfernen.
     let knopf_rect = Rect::from_min_size(
-        pos2(rect.min.x, meta_rect.max.y + 2.0),
-        vec2(rect.width(), 22.0),
+        pos2(rect.min.x, meta_rect.max.y + ROW_GAP),
+        vec2(rect.width(), BUTTONS_H),
     );
     let mut zeile = ui.new_child(
         UiBuilder::new()
