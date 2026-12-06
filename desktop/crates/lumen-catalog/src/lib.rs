@@ -17,6 +17,8 @@
 //! Task 10: Vorschaubild-Cache `thumbs.sqlite` (400er eingebettet im Import,
 //! 1600er bei Bedarf, Umschluesseln nach dem Hash, Raeumung) in `thumbs`.
 //! Task 12: Sprache der XMP-Labelnamen (`xmp::LabelLang`, Task 19 fuellt `xmp`).
+//! Task 18: Watcher (`watch`, Thread `lumen-watch`) und Abgleich
+//! (`reconcile`: `diff`, Verschiebe-Erkennung, Thread `lumen-reconcile`).
 
 use std::path::PathBuf;
 
@@ -36,11 +38,13 @@ pub mod pending;
 pub mod prio;
 pub mod query;
 mod reader;
+pub mod reconcile;
 pub mod schema;
 pub mod sidecar_sync;
 pub mod thumbs;
 pub mod volumes;
 pub mod walk;
+mod watch;
 mod writer;
 pub mod xmp;
 
@@ -58,6 +62,7 @@ pub use own_writes::OwnWrites;
 pub use pending::ReconcileReason;
 pub use thumbs::{RenderedThumb, ThumbCache, ThumbKind, ThumbReader, ThumbScope};
 pub use volumes::{VolumeInfo, VolumeKind, VolumeSource, VolumeStatus};
+pub use watch::WatchStats;
 
 /// Fehlertext bei `SQLITE_FULL` (die App zeigt „Änderung nicht gespeichert:
 /// <Text>“).

@@ -660,6 +660,12 @@ ui_strings! {
     /// Blaettern im Editor: „1 nicht verfügbares Bild übersprungen.“ /
     /// „2“ + Suffix (A65).
     NAV_SKIPPED_ONE = "1 nicht verfügbares Bild übersprungen.";
+    /// Watcher (N6 Task 18): Banner `watch-limit`.
+    WATCH_LIMIT = "Lumen kann nicht alle Ordner überwachen (Systemgrenze erreicht). Änderungen werden beim Zurückkehren ins Fenster abgeglichen.";
+    /// Verschiebe-Erkennung: „1 verschobenes Bild wiedergefunden.“ / „2“ +
+    /// Suffix.
+    MOVED_ONE = "1 verschobenes Bild wiedergefunden.";
+    MOVED_SUFFIX = " verschobene Bilder wiedergefunden.";
     NAV_SKIPPED_SUFFIX = " nicht verfügbare Bilder übersprungen.";
     CATALOG_ADD_FOLDER_NOTICE = "Dieses Bild ist nicht im Katalog.";
     CATALOG_ADD_FOLDER = "Ordner in den Katalog aufnehmen";

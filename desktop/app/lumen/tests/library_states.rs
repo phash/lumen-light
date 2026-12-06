@@ -16,6 +16,7 @@ use lumen::ui::ids;
 use lumen_catalog::query::QueryResult;
 use lumen_catalog::{
     CardId, CardInfo, CatalogEvent, ImageId, ImportId, JobId, JobKind, JobProgress, JobSummary,
+    ReconcileReason,
 };
 
 /// Ordnerdialog mit fester Antwort.
@@ -458,4 +459,58 @@ fn by(l: &L, id: &str) -> (Option<String>, Option<f64>, Option<f64>) {
     let n = common::by_test_id(&l.h, id);
     let a = n.accesskit_node();
     (a.label(), a.numeric_value(), a.max_numeric_value())
+}
+
+#[test]
+fn watch_limit_banner_bleibt_fuer_die_sitzung() {
+    let mut l = bibliothek(2);
+    assert!(!l.gibt(ids::WATCH_LIMIT));
+    l.fake.push(CatalogEvent::WatchLimit);
+    l.laufen(1);
+    assert_eq!(
+        l.text(ids::WATCH_LIMIT),
+        "Lumen kann nicht alle Ordner überwachen (Systemgrenze erreicht). \
+         Änderungen werden beim Zurückkehren ins Fenster abgeglichen."
+    );
+    // Weitere Ereignisse blenden es nicht aus.
+    l.fake.push(CatalogEvent::ImagesAdded);
+    l.laufen(2);
+    assert!(l.gibt(ids::WATCH_LIMIT));
+}
+
+#[test]
+fn verschoben_ansage_einzahl_mehrzahl() {
+    let mut l = bibliothek(2);
+    l.fake.push(CatalogEvent::Moved { count: 1 });
+    l.laufen(1);
+    assert_eq!(
+        l.a().library().announcement(),
+        "1 verschobenes Bild wiedergefunden."
+    );
+    l.fake.push(CatalogEvent::Moved { count: 1234 });
+    l.laufen(1);
+    assert_eq!(
+        l.a().library().announcement(),
+        "1 234 verschobene Bilder wiedergefunden."
+    );
+}
+
+#[test]
+fn fokus_loest_abgleich_aus() {
+    let mut l = bibliothek(1);
+    let zahl = |l: &L| {
+        l.fake
+            .calls()
+            .iter()
+            .filter(|c| matches!(c, Call::Reconcile(ReconcileReason::Focus)))
+            .count()
+    };
+    assert_eq!(zahl(&l), 0);
+    l.schritt(|i| i.events.push(egui::Event::WindowFocused(false)));
+    l.laufen(1);
+    assert_eq!(zahl(&l), 0);
+    l.schritt(|i| i.events.push(egui::Event::WindowFocused(true)));
+    l.laufen(1);
+    // Die 60-s-Drossel liegt im Katalog; die App meldet jeden Fokus.
+    assert_eq!(zahl(&l), 1);
 }

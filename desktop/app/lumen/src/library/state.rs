@@ -165,6 +165,9 @@ pub struct LibraryState<T> {
     hidden_last_import: usize,
     /// In dieser Sitzung endete ein Import (`import-hidden-notice`).
     imported_this_session: bool,
+    /// Der Katalog konnte nicht alle Ordner ueberwachen (Banner
+    /// `watch-limit`, bleibt fuer die Sitzung).
+    watch_limit: bool,
     /// Gespeicherte Ordner-Quelle gibt es nicht mehr (die App setzt „Alle“).
     source_reset: bool,
     /// Aus der App gestartete Ordner-Importe (Meldung „schon im Katalog“).
@@ -268,6 +271,7 @@ impl<T> LibraryState<T> {
             load_failed: false,
             hidden_last_import: 0,
             imported_this_session: false,
+            watch_limit: false,
             source_reset: false,
             started_imports: HashMap::new(),
             confirm_delete: None,
@@ -542,6 +546,12 @@ impl<T> LibraryState<T> {
 
     pub fn announcement(&self) -> &str {
         &self.announcement
+    }
+
+    /// Banner `watch-limit` zeigen (inotify-Grenze, Spec „Watcher und
+    /// Abgleich“)?
+    pub fn watch_limit(&self) -> bool {
+        self.watch_limit
     }
 
     pub fn announce(&mut self, text: String) {
@@ -943,6 +953,10 @@ impl<T> LibraryState<T> {
                 };
             }
             CatalogEvent::Volumes(v) => self.volumes = v,
+            CatalogEvent::WatchLimit => self.watch_limit = true,
+            CatalogEvent::Moved { count } => {
+                self.announcement = moved_text(count);
+            }
             CatalogEvent::CardDetected(c) => {
                 if let Some(alt) = self.cards.iter_mut().find(|k| k.id == c.id) {
                     *alt = c;
@@ -1099,5 +1113,19 @@ impl<T> LibraryState<T> {
     /// Wartet noch Arbeit auf einen Frame (Uploads)?
     pub fn wants_frame(&self) -> bool {
         self.textures.queued() > 0
+    }
+}
+
+/// Ansage der Verschiebe-Erkennung: „1 verschobenes Bild wiedergefunden.“ /
+/// „n verschobene Bilder wiedergefunden.“
+pub fn moved_text(count: u64) -> String {
+    if count == 1 {
+        strings::MOVED_ONE.to_owned()
+    } else {
+        format!(
+            "{}{}",
+            super::states::format_count_de(count),
+            strings::MOVED_SUFFIX
+        )
     }
 }

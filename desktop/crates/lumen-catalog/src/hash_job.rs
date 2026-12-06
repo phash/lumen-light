@@ -187,7 +187,7 @@ fn stat(path: &Path) -> std::io::Result<(u64, i64)> {
     Ok((m.len(), mtime_ns(&m)))
 }
 
-fn hash_one(
+pub(crate) fn hash_one(
     item: &HashItem,
     cancel: &Arc<AtomicBool>,
     hook: Option<&(dyn Fn(&Path) + Send + Sync)>,

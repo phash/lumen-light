@@ -236,6 +236,9 @@ test_ids! {
     /// Hinweis in der Bibliothek „Das Laufwerk „T7“ ist nicht verbunden.“
     /// bzw. „Die Datei fehlt.“ (Builder-ID, Oeffnen im Editor ging nicht).
     LIBRARY_BANNER = "library-banner";
+    /// Banner „Lumen kann nicht alle Ordner überwachen …“ (N6 Task 18,
+    /// Spec-ID).
+    WATCH_LIMIT = "watch-limit";
     // Kamera-Import (N6 Task 17, Builder-IDs).
     /// Banner „Speicherkarte „…“ erkannt.“ samt Knoepfen.
     CARD_DETECTED = "card-detected";

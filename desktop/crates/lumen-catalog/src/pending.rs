@@ -24,8 +24,8 @@ use crate::ids::{FolderId, ImageId, VolumeId};
 use crate::jobs::under;
 use crate::query::ordner_pfad;
 
-/// Anlass eines Abgleichs. Task 9: nur Neuversuch der `pending_writes`;
-/// Task 18 ergaenzt Auflisten und Diff.
+/// Anlass eines Abgleichs: Neuversuch der `pending_writes` (Task 9), danach
+/// Auflisten und Diff (Task 18, `reconcile`, siehe `Catalog::reconcile`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReconcileReason {
     /// Nach dem Oeffnen. Der Katalog macht den Neuversuch selbst nach der
@@ -33,7 +33,9 @@ pub enum ReconcileReason {
     /// (kein doppeltes `PendingWrites`). Vor der ersten Volume-Meldung
     /// beantwortet der Katalog keinen Abgleich (nichts gilt als eingehaengt).
     Start,
-    /// Fenster bekommt den Fokus.
+    /// Fenster bekommt den Fokus: Neuversuch auf allen eingehaengten
+    /// Volumes; Auflisten nur fuer Wurzeln ohne gesunden Watcher, hoechstens
+    /// alle 60 s (A29, `reconcile::focus_due`).
     Focus,
     /// Volume wurde eingehaengt (der Katalog macht das selbst bei jedem
     /// Wechsel offline → online).

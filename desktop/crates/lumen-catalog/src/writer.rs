@@ -43,6 +43,16 @@
 //!   eingebettetes ersetzt. Nach jedem gespeicherten Hash werden die
 //!   Eintraege umgeschluesselt (A70), beim Entfernen geloescht. Fehler der
 //!   Cache-Datei sind still (defekt → neu anlegen).
+//! - Watcher und Abgleich (Task 18, `reconcile`, `watch`): der Writer gibt
+//!   `lumen-watch` nach jeder Aenderung von Volumes oder Wurzeln die Liste
+//!   der zu ueberwachenden Wurzeln (`update_watch`), beantwortet die
+//!   Abfragen von `lumen-reconcile` (`DirKnown`, `MissingWithHash`) und wendet
+//!   dessen Aenderungen an (`ReconcileApply`, `ReconcileInsert`, `Relink`)
+//!   sowie Umbenennungen des Watchers (`RenamePath`). Baum-Abgleiche: beim
+//!   ersten Volume-Stand und jedem neu eingehaengten Volume (dessen
+//!   Wurzeln), `reconcile(Focus)` (Wurzeln ohne gesunden Watcher, hoechstens
+//!   alle 60 s), `reconcile(VolumeOnline)`, `reconcile(Rescan)`; Baeume mit
+//!   laufendem Import werden ausgelassen.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -67,6 +77,7 @@ use crate::import::{self, BeginError, ImportStart, MetaOutcome, NewRow, RowsOut}
 use crate::jobs::{JobSummary, Jobs, MetaItem};
 use crate::pending::{self, ReconcileReason, Scope};
 use crate::reader::ReaderCmd;
+use crate::reconcile::{self, Apply, DirInfo, ReconcileReq};
 use crate::schema::{flag_sql, label_sql};
 use crate::sidecar_sync::{self, CheckTarget, HashVerdict, ImportSidecar, SidecarTask};
 use crate::thumbs::{
@@ -74,6 +85,7 @@ use crate::thumbs::{
     ThumbResult, ThumbScope, Validity,
 };
 use crate::volumes::{VolumeInfo, VolumeKind, VolumeStatus, dedupe_identities, resolve_path};
+use crate::watch::{WatchMsg, WatchRoot};
 use crate::{CORRUPT_TEXT, DISK_FULL_TEXT, MISSING_IMAGE_TEXT, NOT_OPEN_TEXT, OpenError};
 
 /// IDs je Statement.
@@ -269,6 +281,49 @@ pub(crate) enum CatalogCmd {
         sha: [u8; 32],
         reply: SyncSender<Result<(ImageId, bool), String>>,
     },
+    /// `lumen-reconcile`: bekannter Stand des Ordners an diesem Pfad (bzw.
+    /// des naechsten bekannten Vorfahren unter einer Wurzel).
+    DirKnown {
+        path: PathBuf,
+        reply: SyncSender<Option<DirInfo>>,
+    },
+    /// `lumen-reconcile`: Aenderungen eines Ordners; Antwort = Pfade neu
+    /// angelegter Unterordner.
+    ReconcileApply {
+        apply: Box<Apply>,
+        reply: SyncSender<Vec<PathBuf>>,
+    },
+    /// `lumen-reconcile`: neue Dateien als Watcher-Zeilen; Antwort = Zahl
+    /// neuer Zeilen.
+    ReconcileInsert {
+        rows: Vec<NewRow>,
+        reply: SyncSender<u64>,
+    },
+    /// `lumen-reconcile`: fehlende Bilder mit bekanntem Hash dieser Groessen.
+    MissingWithHash {
+        sizes: Vec<u64>,
+        reply: SyncSender<Vec<(ImageId, u64, [u8; 32])>>,
+    },
+    /// `lumen-reconcile`: fehlendes Bild auf neuen Pfad umhaengen.
+    Relink {
+        id: ImageId,
+        folder: FolderId,
+        name: String,
+        size: u64,
+        mtime_ns: i64,
+        reply: SyncSender<bool>,
+    },
+    /// `lumen-watch`: Umbenennen/Verschieben mit altem und neuem Pfad.
+    RenamePath {
+        from: PathBuf,
+        to: PathBuf,
+        reply: SyncSender<bool>,
+    },
+    /// `lumen-watch`: Bild zu einem Foto-Pfad.
+    ImageByPath {
+        path: PathBuf,
+        reply: SyncSender<Option<ImageId>>,
+    },
     /// Testhaken fuer `insert_from_watcher` (Watcher ab Task 18).
     InsertFromWatcher {
         path: PathBuf,
@@ -348,6 +403,8 @@ pub(crate) struct Writer {
     catalog_uuid: String,
     /// Grenze der 1600er aus `evict_1600`.
     max_1600: Option<u64>,
+    /// Letzter Fokus-Abgleich der Baeume (ms UTC, A29).
+    last_focus: Option<i64>,
 }
 
 impl Writer {
@@ -374,6 +431,7 @@ impl Writer {
             thumbs: None,
             catalog_uuid: String::new(),
             max_1600: None,
+            last_focus: None,
         }
     }
 
@@ -813,6 +871,62 @@ impl Writer {
                 if let Some(scope) = scope {
                     self.retry_pending(&scope);
                 }
+                self.reconcile_trees(reason);
+            }
+            CatalogCmd::DirKnown { path, reply } => {
+                let _ = reply.send(self.dir_known(&path));
+            }
+            CatalogCmd::ReconcileApply { apply, reply } => {
+                let _ = reply.send(self.reconcile_apply(&apply));
+            }
+            CatalogCmd::ReconcileInsert { rows, reply } => {
+                let _ = reply.send(self.reconcile_insert(&rows));
+            }
+            CatalogCmd::MissingWithHash { sizes, reply } => {
+                let found = match &self.conn {
+                    Some(c) if !self.corrupt.load(Ordering::SeqCst) => {
+                        reconcile::missing_with_hash(c, &sizes).unwrap_or_default()
+                    }
+                    _ => Vec::new(),
+                };
+                let _ = reply.send(found);
+            }
+            CatalogCmd::Relink {
+                id,
+                folder,
+                name,
+                size,
+                mtime_ns,
+                reply,
+            } => {
+                let ok = match self.write(|c, f| {
+                    check_fault(f)?;
+                    Ok(reconcile::relink(c, id, folder, &name, size, mtime_ns)?)
+                }) {
+                    Ok(ok) => ok,
+                    Err(msg) => {
+                        self.sink.send(CatalogEvent::Error(msg));
+                        false
+                    }
+                };
+                if ok {
+                    self.sink.send(CatalogEvent::ImagesChanged(vec![id]));
+                    let _ = self.reader.send(ReaderCmd::Folders);
+                    let _ = self.reader.send(ReaderCmd::Counts);
+                }
+                let _ = reply.send(ok);
+            }
+            CatalogCmd::RenamePath { from, to, reply } => {
+                let _ = reply.send(self.rename_path(&from, &to));
+            }
+            CatalogCmd::ImageByPath { path, reply } => {
+                let id = self.volume_lookup(&path).and_then(|(v, rel, _)| {
+                    let name = rel.rsplit('/').next()?.to_owned();
+                    reconcile::image_at(self.conn.as_ref()?, v, reconcile::parent_rel(&rel), &name)
+                        .ok()
+                        .flatten()
+                });
+                let _ = reply.send(id);
             }
             CatalogCmd::SidecarTargets { ids, reply } => {
                 let targets = match &self.conn {
@@ -1101,8 +1215,12 @@ impl Writer {
                 .collect();
             self.status = Some(status);
             self.clean_tmp_once();
+            self.update_watch();
             if !newly.is_empty() {
-                self.retry_pending(&Scope::Volumes(newly));
+                self.retry_pending(&Scope::Volumes(newly.clone()));
+                // Start bzw. Volume da: Wurzeln dieser Volumes abgleichen
+                // (Aenderungen, waehrend Lumen zu bzw. das Volume weg war).
+                self.submit_trees(|r| newly.contains(&r.volume));
             }
             // Eingehaengte Volumes: liegengebliebene Phasen 2/3 fortsetzen.
             self.jobs.spawn_resume();
@@ -1141,6 +1259,7 @@ impl Writer {
             .map_err(BeginError::Text)?;
         self.jobs.set_scope(job, volume, &rel);
         let _ = self.reader.send(ReaderCmd::Folders);
+        self.update_watch();
         Ok(start)
     }
 
@@ -1173,6 +1292,7 @@ impl Writer {
             .map_err(BeginError::Text)?;
         self.jobs.set_scope(job, volume, &rel);
         let _ = self.reader.send(ReaderCmd::Folders);
+        self.update_watch();
         let (case_insensitive, kind) = flags.unwrap_or((cfg!(windows), VolumeKind::Fixed));
         Ok(CardStart {
             start,
@@ -1275,6 +1395,7 @@ impl Writer {
                 }
                 let _ = self.reader.send(ReaderCmd::Folders);
                 let _ = self.reader.send(ReaderCmd::Counts);
+                self.update_watch();
             }
             Err(msg) => self.sink.send(CatalogEvent::MetaDone {
                 req,
@@ -1405,6 +1526,281 @@ impl Writer {
             Err(e) => {
                 let msg = self.sqlite_text(&e);
                 self.sink.send(CatalogEvent::Error(msg));
+            }
+        }
+    }
+
+    // ------------------------------------------------- Watcher und Abgleich
+
+    /// Laut letzter Meldung eingehaengt (vor der ersten Meldung: keins).
+    fn volume_is_online(&self, id: VolumeId) -> bool {
+        self.status
+            .as_ref()
+            .is_some_and(|st| st.iter().any(|s| s.id == id && s.online))
+    }
+
+    /// Volume-Zeile (ohne Anlegen), `rel_path` und `case_insensitive` eines
+    /// Pfades.
+    fn volume_lookup(&self, path: &Path) -> Option<(VolumeId, String, bool)> {
+        let (info, rel) = resolve_path(path, self.scanned.as_deref()?)?;
+        let conn = self.conn.as_ref()?;
+        let (id, ci): (i64, bool) = conn
+            .prepare_cached("SELECT id, case_insensitive FROM volumes WHERE identity = ?1")
+            .ok()?
+            .query_row([&info.identity], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()
+            .ok()??;
+        Some((VolumeId(id), rel, ci))
+    }
+
+    /// Alle Wurzel-Ordner mit Volume-Angaben.
+    fn root_rows(&self) -> Vec<RootRow> {
+        let Some(conn) = &self.conn else {
+            return Vec::new();
+        };
+        let rows = conn
+            .prepare_cached(
+                "SELECT f.id, f.volume_id, f.rel_path, v.last_mount_path, v.kind, v.is_card
+                 FROM folders f JOIN volumes v ON v.id = f.volume_id WHERE f.is_root = 1
+                 ORDER BY f.id",
+            )
+            .and_then(|mut st| {
+                st.query_map([], |r| {
+                    let mount: String = r.get(3)?;
+                    let rel: String = r.get(2)?;
+                    let kind: String = r.get(4)?;
+                    Ok(RootRow {
+                        folder: FolderId(r.get(0)?),
+                        volume: VolumeId(r.get(1)?),
+                        path: crate::query::ordner_pfad(&mount, &rel),
+                        rel,
+                        kind: VolumeKind::from_sql(&kind).unwrap_or(VolumeKind::Network),
+                        is_card: r.get(5)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+            });
+        rows.unwrap_or_default()
+    }
+
+    /// Liste der zu ueberwachenden Wurzeln an `lumen-watch`: eingehaengte
+    /// `fixed`-Volumes, keine Karten.
+    fn update_watch(&self) {
+        if self.status.is_none() || self.corrupt.load(Ordering::SeqCst) {
+            return;
+        }
+        let want = self
+            .root_rows()
+            .into_iter()
+            .filter(|r| {
+                r.kind == VolumeKind::Fixed && !r.is_card && self.volume_is_online(r.volume)
+            })
+            .map(|r| WatchRoot {
+                folder: r.folder,
+                path: r.path,
+            })
+            .collect();
+        self.jobs.watch(WatchMsg::Roots(want));
+    }
+
+    /// Baum-Abgleich der Wurzeln, die `pick` waehlt (eingehaengt, ohne
+    /// laufenden Import im selben Teilbaum).
+    fn submit_trees(&self, pick: impl Fn(&RootRow) -> bool) {
+        let trees: Vec<PathBuf> = self
+            .root_rows()
+            .into_iter()
+            .filter(|r| {
+                self.volume_is_online(r.volume) && pick(r) && !self.jobs.overlaps(r.volume, &r.rel)
+            })
+            .map(|r| r.path)
+            .collect();
+        if !trees.is_empty() {
+            self.jobs.reconcile(ReconcileReq::Trees(trees));
+        }
+    }
+
+    /// Auflisten + Diff zu `reconcile(reason)` (der `pending_writes`-Teil
+    /// laeuft davor). `Start` gehoert dem Katalog selbst (erster
+    /// Volume-Stand), Fokus nur fuer Wurzeln ohne gesunden Watcher und
+    /// hoechstens alle 60 s (A29).
+    fn reconcile_trees(&mut self, reason: ReconcileReason) {
+        if self.status.is_none() {
+            return;
+        }
+        match reason {
+            ReconcileReason::Start => {}
+            ReconcileReason::Focus => {
+                let now = now_ms();
+                if !reconcile::focus_due(self.last_focus, now) {
+                    return;
+                }
+                self.last_focus = Some(now);
+                let healthy = self.jobs.watch_healthy();
+                self.submit_trees(|r| !healthy.contains(&r.folder));
+            }
+            ReconcileReason::VolumeOnline(v) => self.submit_trees(|r| r.volume == v),
+            ReconcileReason::Rescan(folder) => {
+                let place = self
+                    .conn
+                    .as_ref()
+                    .and_then(|c| import::folder_path(c, folder).ok().flatten());
+                let rel = self
+                    .conn
+                    .as_ref()
+                    .and_then(|c| import::folder_place(c, folder).ok().flatten());
+                if let (Some((path, volume)), Some((_, rel))) = (place, rel)
+                    && self.volume_is_online(volume)
+                    && !self.jobs.overlaps(volume, &rel)
+                {
+                    self.jobs.reconcile(ReconcileReq::Trees(vec![path]));
+                }
+            }
+        }
+    }
+
+    /// `DirKnown`: Ordner am Pfad bzw. naechster bekannter Vorfahr unter
+    /// einer Wurzel; `None` ausserhalb aller Wurzeln.
+    fn dir_known(&self, path: &Path) -> Option<DirInfo> {
+        if self.corrupt.load(Ordering::SeqCst) {
+            return None;
+        }
+        let conn = self.conn.as_ref()?;
+        let (volume, rel, ci) = self.volume_lookup(path)?;
+        let mut cur = rel;
+        let folder = loop {
+            if let Some(f) = import::find_folder(conn, volume, &cur).ok()?
+                && import::covering_root(conn, volume, &cur).ok()?.is_some()
+            {
+                break f;
+            }
+            if cur.is_empty() {
+                return None;
+            }
+            cur = reconcile::parent_rel(&cur).to_owned();
+        };
+        let (rows, children) = reconcile::dir_rows(conn, folder).ok()?;
+        let (dir, _) = import::folder_path(conn, folder).ok()??;
+        Some(DirInfo {
+            folder,
+            volume,
+            rel: cur,
+            path: dir,
+            online: self.volume_is_online(volume),
+            case_insensitive: ci,
+            rows,
+            children,
+        })
+    }
+
+    /// `ReconcileApply`: Aenderungen schreiben, melden; liefert die Pfade
+    /// neu angelegter Unterordner.
+    fn reconcile_apply(&mut self, a: &Apply) -> Vec<PathBuf> {
+        let (Some(folder), Some(volume)) = (a.folder, a.volume) else {
+            return Vec::new();
+        };
+        let online = self.volume_is_online(volume);
+        let base = self
+            .conn
+            .as_ref()
+            .and_then(|c| import::folder_path(c, folder).ok().flatten())
+            .map(|(p, _)| p);
+        match self.write(|c, f| {
+            check_fault(f)?;
+            Ok(reconcile::apply(c, a, online)?)
+        }) {
+            Ok((changed, created)) => {
+                if !changed.is_empty() {
+                    self.sink.send(CatalogEvent::ImagesChanged(changed));
+                    let _ = self.reader.send(ReaderCmd::Counts);
+                }
+                if !created.is_empty() || !a.missing.is_empty() || !a.vanished.is_empty() {
+                    let _ = self.reader.send(ReaderCmd::Folders);
+                }
+                let Some(base) = base else {
+                    return Vec::new();
+                };
+                created
+                    .iter()
+                    .filter_map(|rel| rel.rsplit('/').next())
+                    .map(|name| base.join(name))
+                    .collect()
+            }
+            Err(msg) => {
+                self.sink.send(CatalogEvent::Error(msg));
+                Vec::new()
+            }
+        }
+    }
+
+    /// `ReconcileInsert`: Watcher-Zeilen (A44) → `ImagesAdded`.
+    fn reconcile_insert(&mut self, rows: &[NewRow]) -> u64 {
+        match self.write(|c, f| {
+            check_fault(f)?;
+            Ok(reconcile::insert_new(c, rows, now_ms())?)
+        }) {
+            Ok(n) => {
+                if n > 0 {
+                    self.sink.send(CatalogEvent::ImagesAdded);
+                    let _ = self.reader.send(ReaderCmd::Folders);
+                    let _ = self.reader.send(ReaderCmd::Counts);
+                }
+                n
+            }
+            Err(msg) => {
+                self.sink.send(CatalogEvent::Error(msg));
+                0
+            }
+        }
+    }
+
+    /// `RenamePath`: Bild bzw. Ordner-Teilbaum umhaengen. `false` = nicht
+    /// zustaendig (der Watcher gleicht dann beide Ordner ab).
+    fn rename_path(&mut self, from: &Path, to: &Path) -> bool {
+        let (Some((vf, rel_from, _)), Some((vt, rel_to, _))) =
+            (self.volume_lookup(from), self.volume_lookup(to))
+        else {
+            return false;
+        };
+        if vf != vt || rel_from.is_empty() || rel_to.is_empty() {
+            return false;
+        }
+        enum Done {
+            Image(ImageId),
+            Folder(Vec<ImageId>),
+        }
+        let name = |rel: &str| rel.rsplit('/').next().unwrap_or(rel).to_owned();
+        let result = self.write(|c, f| {
+            check_fault(f)?;
+            if let Some(id) = reconcile::rename_image(
+                c,
+                vf,
+                reconcile::parent_rel(&rel_from),
+                &name(&rel_from),
+                reconcile::parent_rel(&rel_to),
+                &name(&rel_to),
+            )? {
+                return Ok(Some(Done::Image(id)));
+            }
+            Ok(reconcile::rename_folder(c, vf, &rel_from, &rel_to)?.map(Done::Folder))
+        });
+        match result {
+            Ok(Some(Done::Image(id))) => {
+                self.sink.send(CatalogEvent::ImagesChanged(vec![id]));
+                let _ = self.reader.send(ReaderCmd::Folders);
+                let _ = self.reader.send(ReaderCmd::Counts);
+                true
+            }
+            Ok(Some(Done::Folder(ids))) => {
+                if !ids.is_empty() {
+                    self.sink.send(CatalogEvent::ImagesChanged(ids));
+                }
+                let _ = self.reader.send(ReaderCmd::Folders);
+                true
+            }
+            Ok(None) => false,
+            Err(msg) => {
+                self.sink.send(CatalogEvent::Error(msg));
+                false
             }
         }
     }
@@ -2067,4 +2463,14 @@ fn remove_images(
     // Reihenfolge der Anfrage.
     let set: HashSet<ImageId> = removed.into_iter().collect();
     Ok(ids.iter().copied().filter(|i| set.contains(i)).collect())
+}
+
+/// Wurzel-Ordner mit Volume-Angaben (Watcher, Baum-Abgleich).
+struct RootRow {
+    folder: FolderId,
+    volume: VolumeId,
+    rel: String,
+    path: PathBuf,
+    kind: VolumeKind,
+    is_card: bool,
 }

@@ -248,6 +248,16 @@ pub fn error(ui: &mut Ui, msg: &str, retry: bool) -> Option<StateAction> {
     out
 }
 
+/// Banner `watch-limit` (Rolle Status): nicht alle Ordner ueberwacht.
+pub fn watch_limit(ui: &mut Ui) {
+    egui::Frame::NONE
+        .fill(theme::STONE_900)
+        .inner_margin(egui::Margin::symmetric(12, 6))
+        .show(ui, |ui| {
+            text(ui, strings::WATCH_LIMIT, ids::WATCH_LIMIT, true);
+        });
+}
+
 /// Hinweis `import-hidden-notice` (Rolle Status).
 pub fn hidden_notice(ui: &mut Ui, n: usize) {
     text(ui, &hidden_notice_text(n), ids::IMPORT_HIDDEN_NOTICE, true);

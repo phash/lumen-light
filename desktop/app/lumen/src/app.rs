@@ -3731,6 +3731,12 @@ impl<R: Renderer> LumenApp<R> {
         });
         for fokus in wechsel {
             if fokus {
+                // Spec „Watcher und Abgleich“: Abgleich beim Zurueckkehren
+                // (Katalog entscheidet: Wurzeln ohne gesunden Watcher,
+                // hoechstens alle 60 s; liegengebliebene Schreibvorgaenge).
+                if let Some(port) = self.catalog.as_deref() {
+                    port.reconcile(lumen_catalog::ReconcileReason::Focus);
+                }
                 // Spec „Konflikt“: beim Zurueckkehren des Fokus pruefen.
                 if self.editable()
                     && let Some(s) = &self.session
@@ -4958,6 +4964,10 @@ impl<R: Renderer> LumenApp<R> {
                         if card_prompt && let Some(c) = lib.banner_card() {
                             ui.add_space(4.0);
                             karte = card_dialog::banner(ui, c);
+                        }
+                        if lib.watch_limit() {
+                            ui.add_space(4.0);
+                            states::watch_limit(ui);
                         }
                         let area = ui.available_rect_before_wrap();
                         announce::show_library(ui, area, lib.announcement());

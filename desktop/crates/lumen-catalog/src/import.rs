@@ -938,11 +938,11 @@ pub(crate) fn run_resume(jobs: &Arc<Jobs>) {
 // ------------------------------------------------------- SQL (Writer)
 
 /// Teilbaum-Bedingung fuer `folders` (Platzhalter `?v`, `?r`).
-const SUBTREE: &str = "volume_id = ?1 AND (?2 = '' OR rel_path = ?2
+pub(crate) const SUBTREE: &str = "volume_id = ?1 AND (?2 = '' OR rel_path = ?2
      OR (length(rel_path) > length(?2) AND substr(rel_path, 1, length(?2) + 1) = ?2 || '/'))";
 
 /// Wurzel-Ordner (`is_root = 1`) desselben Volumes, die `rel` enthalten.
-fn covering_root(
+pub(crate) fn covering_root(
     conn: &Connection,
     volume: VolumeId,
     rel: &str,
@@ -1077,7 +1077,7 @@ pub(crate) fn link_chain(
     Ok(id)
 }
 
-fn find_folder(
+pub(crate) fn find_folder(
     conn: &Connection,
     volume: VolumeId,
     rel: &str,

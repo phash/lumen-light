@@ -152,6 +152,17 @@ pub enum CatalogEvent {
         src_sig: [u8; 32],
         edit: Option<Box<ImageEditState>>,
     },
+    /// Verschiebe-Erkennung ohne Umbenennungs-Ereignis (A24): so viele
+    /// fehlende Bilder per Inhalts-Hash am neuen Ort wiedergefunden und
+    /// umgehaengt (ID, Meta, Edit bleiben). Die App sagt „1 verschobenes
+    /// Bild wiedergefunden.“ bzw. „n verschobene Bilder wiedergefunden.“ an.
+    Moved {
+        count: u64,
+    },
+    /// Eine Ueberwachung liess sich nicht anlegen (inotify-Grenze, `ENOSPC`);
+    /// betroffene Wurzeln werden nur beim Fokus abgeglichen. Einmal je
+    /// Sitzung; die App zeigt das Banner `watch-limit`.
+    WatchLimit,
     /// `SQLITE_CORRUPT`/`SQLITE_NOTADB` im Betrieb: der Writer schreibt nicht
     /// mehr, die App zeigt `catalog-corrupt`.
     Corrupt,

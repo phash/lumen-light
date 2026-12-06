@@ -240,6 +240,8 @@ const KARTE: &[&str] = &[
     ids::CARD_IMPORT_START,
     ids::CARD_IMPORT_CANCEL,
 ];
+/// N6 Watcher (Task 18): Banner bei inotify-Grenze (`tests/library_states.rs`).
+const WATCHER: &[&str] = &[ids::WATCH_LIMIT];
 
 #[test]
 fn ids_vollstaendig_abgedeckt() {
@@ -272,6 +274,7 @@ fn ids_vollstaendig_abgedeckt() {
         BIB_DIALOGE,
         BIB_EDITOR,
         KARTE,
+        WATCHER,
     ] {
         for id in liste {
             assert!(abgedeckt.insert(id), "{id} doppelt in den Szenarien");
@@ -1186,6 +1189,16 @@ impl lumen::app::FileDialogPort for OrdnerDialog {
     ) -> Result<Option<std::path::PathBuf>, lumen::app::DialogMissing> {
         Ok(Some(self.0.clone()))
     }
+}
+
+#[test]
+fn ids_watcher() {
+    use lumen_catalog::CatalogEvent;
+    let (mut t, fake) = bibliothek_offen(2, |_| {});
+    fake.push(CatalogEvent::WatchLimit);
+    t.step();
+    t.step();
+    t.pruefe(WATCHER);
 }
 
 #[test]

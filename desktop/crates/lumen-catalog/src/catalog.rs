@@ -331,11 +331,16 @@ impl Catalog {
         Arc::clone(&self.own)
     }
 
-    /// Abgleich ausloesen. Task 9: Neuversuch der `pending_writes` im
-    /// Bereich (Start/Fokus: alle eingehaengten Volumes, `VolumeOnline`: das
-    /// Volume, `Rescan`: Teilbaum des Ordners) → `PendingWrites`, wenn es
-    /// etwas zu schreiben gibt. Start und Volume-online macht der Katalog
-    /// auch selbst.
+    /// Abgleich ausloesen: Neuversuch der `pending_writes` im Bereich (Fokus:
+    /// alle eingehaengten Volumes, `VolumeOnline`: das Volume, `Rescan`:
+    /// Teilbaum des Ordners) → `PendingWrites`, wenn es etwas zu schreiben
+    /// gibt; danach Auflisten + `diff` (Task 18) auf `lumen-reconcile`:
+    /// `Focus` = Wurzeln ohne gesunden Watcher (Wechseldatentraeger, Netz,
+    /// Watcher-Fehler), hoechstens alle 60 s (A29); `VolumeOnline` = Wurzeln
+    /// des Volumes; `Rescan` = Teilbaum des Ordners → `ImagesChanged`,
+    /// `ImagesAdded`, `Moved`. `Start` tut nichts: Neuversuch und Abgleich
+    /// beim Start (erster Volume-Stand) und beim Einhaengen macht der
+    /// Katalog selbst.
     pub fn reconcile(&self, reason: ReconcileReason) {
         self.send(CatalogCmd::Reconcile(reason));
     }
@@ -396,8 +401,8 @@ impl Catalog {
         self.jobs.phase2.set_decoders(reg);
     }
 
-    /// Testhaken (Watcher/Fokus-Abgleich ab Task 18): Begleitdateien dieser
-    /// Bilder gegen den Katalog abgleichen (externe Aenderung). Kehrt
+    /// Testhaken: Begleitdateien dieser Bilder gegen den Katalog abgleichen
+    /// (externe Aenderung; Watcher und Abgleich schicken denselben Auftrag). Kehrt
     /// zurueck, wenn der Writer das Ergebnis geschrieben hat.
     #[doc(hidden)]
     pub fn __check_sidecars(&self, ids: Vec<ImageId>) {
@@ -408,6 +413,45 @@ impl Catalog {
         });
         let _ = wait.recv();
         self.__writer_barrier();
+    }
+
+    /// Testhaken: ueberwachte Wurzeln (kanonische Pfade).
+    #[doc(hidden)]
+    pub fn __watched_roots(&self) -> Vec<PathBuf> {
+        self.jobs.watched()
+    }
+
+    /// Testhaken: Watcher an/aus (aus = alle Ueberwachungen weg, Ereignisse
+    /// verworfen; an = Wurzeln neu anlegen).
+    #[doc(hidden)]
+    pub fn __watch_enabled(&self, on: bool) {
+        self.jobs.watch(crate::watch::WatchMsg::Enabled(on));
+    }
+
+    /// Testhaken: Rescan-/Ueberlauf-Ereignis fuer die Wurzel dieses Pfades.
+    #[doc(hidden)]
+    pub fn __watch_inject_rescan(&self, path: PathBuf) {
+        self.jobs.watch(crate::watch::WatchMsg::Inject(path));
+    }
+
+    /// Testhaken: das Hinzufuegen einer Ueberwachung scheitert mit der
+    /// inotify-Grenze (`ENOSPC`), solange gesetzt.
+    #[doc(hidden)]
+    pub fn __watch_fail_limit(&self, on: bool) {
+        self.jobs.set_watch_fail_limit(on);
+    }
+
+    /// Testhaken: Zaehler des Watchers.
+    #[doc(hidden)]
+    pub fn __watch_stats(&self) -> crate::WatchStats {
+        self.jobs.watch_stats()
+    }
+
+    /// Selbsttest (A72): Dauer des letzten Hinzufuegens von Ueberwachungen
+    /// in ms (unter Windows inklusive Datei-ID-Cache), `None` = noch keins.
+    #[doc(hidden)]
+    pub fn __watch_start_ms(&self) -> Option<i64> {
+        self.jobs.watch_start_ms()
     }
 
     /// Alle angefallenen Ereignisse (nur aus `logic()`).

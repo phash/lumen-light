@@ -9,9 +9,9 @@
 //! macht und Phase 2 in die Warteschlange stellt; die Pool-Threads arbeiten
 //! sie ab. Der Hash-Job (`hash_job.rs`) ist ein eigener Dauer-Thread.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -23,12 +23,14 @@ use crate::card::{CardId, CardInfo};
 use crate::card_import::{CardFile, CardHooks, CardImportPlan, CardReadStats};
 use crate::events::{CatalogEvent, Sink};
 use crate::hooks::HookRegistry;
-use crate::ids::{ImageId, ImportId, JobId, VolumeId};
+use crate::ids::{FolderId, ImageId, ImportId, JobId, VolumeId};
 use crate::import::{self, MetaOutcome, Phase2Ctx, Target};
 use crate::own_writes::OwnWrites;
+use crate::reconcile::ReconcileReq;
 use crate::sidecar_sync::SidecarTask;
 use crate::thumbs::ThumbScope;
 use crate::volumes::VolumeKind;
+use crate::watch::{WatchMsg, WatchStats};
 use crate::writer::CatalogCmd;
 
 /// Art eines Hintergrundauftrags (Jobleiste zeigt alle generisch).
@@ -199,6 +201,9 @@ pub(crate) struct Jobs {
     stop: AtomicBool,
     /// Ein Fortsetzen-Job laeuft.
     resuming: AtomicBool,
+    /// Waehrend ein Fortsetzen-Job lief, kam neue Arbeit (Abgleich): danach
+    /// noch einmal.
+    resume_again: AtomicBool,
     threads: Mutex<Vec<JoinHandle<()>>>,
     pub(crate) writer: Sender<CatalogCmd>,
     pub(crate) sink: Sink,
@@ -233,6 +238,20 @@ pub(crate) struct Jobs {
     pub(crate) card_reads: Mutex<CardReadStats>,
     /// Aufrufe des Umschluesselns nach einem Hash (Testhaken, A70).
     pub(crate) rekeys: AtomicUsize,
+    /// Auftraege an `lumen-reconcile` (Task 18).
+    reconcile_tx: Mutex<Option<Sender<ReconcileReq>>>,
+    /// Nachrichten an `lumen-watch`.
+    watch_tx: Mutex<Option<Sender<WatchMsg>>>,
+    /// Wurzeln mit gesundem Watcher (der Fokus-Abgleich laesst sie aus, A29).
+    watch_healthy: Mutex<HashSet<FolderId>>,
+    /// Ueberwachte Pfade (Testhaken).
+    watched: Mutex<Vec<PathBuf>>,
+    /// Zaehler des Watchers (Testhaken).
+    watch_stats: Mutex<WatchStats>,
+    /// Testhaken: Hinzufuegen einer Ueberwachung scheitert mit der Grenze.
+    watch_fail_limit: AtomicBool,
+    /// Dauer des letzten Hinzufuegens von Ueberwachungen in ms (-1 = keins).
+    watch_start_ms: AtomicI64,
 }
 
 impl Jobs {
@@ -255,6 +274,7 @@ impl Jobs {
             hash_cv: Condvar::new(),
             stop: AtomicBool::new(false),
             resuming: AtomicBool::new(false),
+            resume_again: AtomicBool::new(false),
             threads: Mutex::new(Vec::new()),
             writer,
             sink,
@@ -274,6 +294,13 @@ impl Jobs {
             card_hooks: Mutex::new(CardHooks::default()),
             card_reads: Mutex::new(CardReadStats::default()),
             rekeys: AtomicUsize::new(0),
+            reconcile_tx: Mutex::new(None),
+            watch_tx: Mutex::new(None),
+            watch_healthy: Mutex::new(HashSet::new()),
+            watched: Mutex::new(Vec::new()),
+            watch_stats: Mutex::new(WatchStats::default()),
+            watch_fail_limit: AtomicBool::new(false),
+            watch_start_ms: AtomicI64::new(-1),
         }
     }
 
@@ -303,6 +330,75 @@ impl Jobs {
         }) {
             *lock(&self.sidecar_tx) = Some(tx);
         }
+        let (tx, rx) = channel();
+        let jobs = Arc::clone(self);
+        if self.spawn("lumen-reconcile".to_owned(), move || {
+            crate::reconcile::run(&jobs, &rx);
+        }) {
+            *lock(&self.reconcile_tx) = Some(tx);
+        }
+        let (tx, rx) = channel();
+        let jobs = Arc::clone(self);
+        let tx2 = tx.clone();
+        if self.spawn("lumen-watch".to_owned(), move || {
+            crate::watch::run(&jobs, &rx, &tx2);
+        }) {
+            *lock(&self.watch_tx) = Some(tx);
+        }
+    }
+
+    /// Abgleichsauftrag an `lumen-reconcile` (nach `shutdown`: verworfen).
+    pub(crate) fn reconcile(&self, req: ReconcileReq) {
+        if let Some(tx) = lock(&self.reconcile_tx).as_ref() {
+            let _ = tx.send(req);
+        }
+    }
+
+    /// Nachricht an `lumen-watch` (nach `shutdown`: verworfen).
+    pub(crate) fn watch(&self, msg: WatchMsg) {
+        if let Some(tx) = lock(&self.watch_tx).as_ref() {
+            let _ = tx.send(msg);
+        }
+    }
+
+    /// Stand des Watchers (von `lumen-watch`).
+    pub(crate) fn set_watch_state(&self, healthy: HashSet<FolderId>, paths: Vec<PathBuf>) {
+        *lock(&self.watch_healthy) = healthy;
+        *lock(&self.watched) = paths;
+    }
+
+    /// Wurzeln mit gesundem Watcher.
+    pub(crate) fn watch_healthy(&self) -> HashSet<FolderId> {
+        lock(&self.watch_healthy).clone()
+    }
+
+    pub(crate) fn watched(&self) -> Vec<PathBuf> {
+        lock(&self.watched).clone()
+    }
+
+    pub(crate) fn note_watch(&self, f: impl FnOnce(&mut WatchStats)) {
+        f(&mut lock(&self.watch_stats));
+    }
+
+    pub(crate) fn watch_stats(&self) -> WatchStats {
+        *lock(&self.watch_stats)
+    }
+
+    pub(crate) fn set_watch_fail_limit(&self, on: bool) {
+        self.watch_fail_limit.store(on, Ordering::SeqCst);
+    }
+
+    pub(crate) fn watch_fail_limit(&self) -> bool {
+        self.watch_fail_limit.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn set_watch_start_ms(&self, ms: i64) {
+        self.watch_start_ms.store(ms, Ordering::SeqCst);
+    }
+
+    pub(crate) fn watch_start_ms(&self) -> Option<i64> {
+        let v = self.watch_start_ms.load(Ordering::SeqCst);
+        (v >= 0).then_some(v)
     }
 
     /// Auftrag an `lumen-sidecar` (nach `shutdown`: verworfen).
@@ -362,6 +458,8 @@ impl Jobs {
             self.hash_cv.notify_all();
         }
         lock(&self.sidecar_tx).take();
+        lock(&self.reconcile_tx).take();
+        lock(&self.watch_tx).take();
         let threads = std::mem::take(&mut *lock(&self.threads));
         for h in threads {
             let _ = h.join();
@@ -418,6 +516,17 @@ impl Jobs {
         for job in hit {
             self.drop_queued(job);
         }
+    }
+
+    /// Laeuft ein Job, dessen Teilbaum sich mit `rel` auf `volume`
+    /// ueberschneidet (Import/Neu-Einlesen)? Der Abgleich laesst solche
+    /// Baeume aus, der Durchlauf des Jobs deckt sie ab.
+    pub(crate) fn overlaps(&self, volume: VolumeId, rel: &str) -> bool {
+        lock(&self.entries).values().any(|e| {
+            e.scope
+                .as_ref()
+                .is_some_and(|(v, r)| *v == volume && (under(r, rel) || under(rel, r)))
+        })
     }
 
     /// Nimmt `job` aus allen wartenden Bildern; Bilder ohne weiteren Job
@@ -635,14 +744,27 @@ impl Jobs {
     /// Phase 2 fuer alle `pending`-Zeilen eingehaengter Volumes (nach dem
     /// Oeffnen und wenn ein Volume eingehaengt wird). Laeuft hoechstens
     /// einmal gleichzeitig.
+    /// Kommt der Aufruf, waehrend einer laeuft (Abgleich mit neuen bzw.
+    /// geaenderten Zeilen), laeuft danach ein weiterer Durchgang.
     pub(crate) fn spawn_resume(self: &Arc<Self>) {
         if self.resuming.swap(true, Ordering::SeqCst) {
+            self.resume_again.store(true, Ordering::SeqCst);
             return;
         }
         let jobs = Arc::clone(self);
         if !self.spawn("lumen-import-resume".to_owned(), move || {
-            import::run_resume(&jobs);
+            loop {
+                jobs.resume_again.store(false, Ordering::SeqCst);
+                import::run_resume(&jobs);
+                if jobs.stopped() || !jobs.resume_again.load(Ordering::SeqCst) {
+                    break;
+                }
+            }
             jobs.resuming.store(false, Ordering::SeqCst);
+            // Zwischen der letzten Pruefung und dem Zuruecksetzen angefragt.
+            if jobs.resume_again.swap(false, Ordering::SeqCst) {
+                jobs.spawn_resume();
+            }
         }) {
             self.resuming.store(false, Ordering::SeqCst);
         }
