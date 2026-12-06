@@ -78,8 +78,10 @@ pub enum CatalogEvent {
     /// Fortschritt eines Hintergrund-Jobs (gedrosselt).
     Job(JobProgress),
     /// Job beendet (auch abgebrochen). Die App leitet `AppEvent::ImportDone`
-    /// aus `kind: Import | CardImport` ab; ein Import eines schon
-    /// katalogisierten Ordners meldet `Rescan`.
+    /// (Plugin-Ereignis + Ende-Ansage) nur aus `kind: Import | CardImport`
+    /// mit `summary.import_id: Some(_)` ab; ein Import eines schon
+    /// katalogisierten Ordners meldet `Rescan`, das Fortsetzen offener
+    /// Metadaten nach Start/Einhaengen `Reconcile` (ohne `import_id`).
     JobDone {
         job: JobId,
         kind: JobKind,

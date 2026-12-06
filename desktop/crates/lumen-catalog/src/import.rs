@@ -5,8 +5,9 @@
 //!    danach „fehlt“ fuer verschwundene Dateien auf eingehaengtem Volume.
 //! 2. Metadaten im Pool (`Jobs::worker` → `process_item`): `RawSource`
 //!    (lokal mmap, Wechseldatentraeger/Netz `open_read`, A43), Format per
-//!    Magic Bytes, `read_meta`, `MetadataRegistry::read_all` (nur
-//!    `x.`-Schluessel → `plugin_meta`); Ergebnisse je 256 bzw. 50 ms an den
+//!    Magic Bytes, `read_meta` (eingebaute Schluessel → Spalten),
+//!    `MetadataRegistry::read_plugins` (nur fremde Leser, `x.`-Schluessel →
+//!    `plugin_meta`); Ergebnisse je 256 bzw. 50 ms an den
 //!    Writer. Vorschaubild (Task 10) und `.lumen`/XMP (Tasks 9/19) haengen an
 //!    den Nahtstellen `ThumbSink` und `Phase2Extra`.
 //! 3. Hash (`hash_job.rs`, eigener Dauer-Job).
@@ -234,9 +235,11 @@ pub(crate) fn process_item(
         }
     };
     let mut plugin = Vec::new();
-    for (k, v) in ctx.meta.read_all(&src, &cx) {
-        if !k.0.starts_with("x.") || plugin.len() >= PLUGIN_KEYS_MAX {
-            continue;
+    // Eingebaute Werte kommen schon aus `read_meta`; nur fremde Leser (heute
+    // keine) laufen noch, kein zweites Oeffnen durch LibRaw/EXIF.
+    for (k, v) in ctx.meta.read_plugins(&src, &cx) {
+        if plugin.len() >= PLUGIN_KEYS_MAX {
+            break;
         }
         let v = match v {
             MetaValue::Text(t) => t,
@@ -612,6 +615,10 @@ fn phase1(
             summary.unsupported_names += 1;
             true
         }
+        WalkEvent::Skipped { rel } => {
+            unwalked.push(rel);
+            true
+        }
         WalkEvent::Error { path, dir_rel, msg } => {
             summary.failed += 1;
             summary.push_error(path, msg);
@@ -704,10 +711,12 @@ pub(crate) fn run_resume(jobs: &Arc<Jobs>) {
     let (job, cancel) = jobs.register();
     let guard = jobs.importing();
     let mut summary = JobSummary::default();
+    // Kein Import (kein `import_id`, keine Ende-Ansage, kein ImportDone):
+    // `Reconcile`, wie die Abgleiche, die es ausloesen (Start, Volume da).
     let mut progress = Progress {
         jobs,
         job,
-        kind: JobKind::Import,
+        kind: JobKind::Reconcile,
         label: "Metadaten lesen".to_owned(),
         last: None,
     };
@@ -719,7 +728,7 @@ pub(crate) fn run_resume(jobs: &Arc<Jobs>) {
     jobs.finish(job);
     jobs.sink.send(CatalogEvent::JobDone {
         job,
-        kind: JobKind::Import,
+        kind: JobKind::Reconcile,
         summary,
     });
 }
@@ -800,10 +809,13 @@ pub(crate) fn begin_import(
             (id, true)
         }
         None => {
-            tx.prepare_cached(&format!(
-                "UPDATE folders SET is_root = 0 WHERE is_root = 1 AND rel_path <> ?2 AND {SUBTREE}"
-            ))?
-            .execute(params![volume.0, rel])?;
+            let demoted: Vec<String> = tx
+                .prepare_cached(&format!(
+                    "UPDATE folders SET is_root = 0 WHERE is_root = 1 AND rel_path <> ?2 AND {SUBTREE}
+                     RETURNING rel_path"
+                ))?
+                .query_map(params![volume.0, rel], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
             let id: i64 = tx
                 .prepare_cached(
                     "INSERT INTO folders (volume_id, rel_path, parent_id, is_root) VALUES (?1, ?2, NULL, 1)
@@ -811,7 +823,15 @@ pub(crate) fn begin_import(
                      RETURNING id",
                 )?
                 .query_row(params![volume.0, rel], |r| r.get(0))?;
-            (FolderId(id), false)
+            let root = FolderId(id);
+            // Alte Wurzeln sofort einhaengen (Kette von der neuen Wurzel bis
+            // dorthin), nicht erst, wenn der Durchlauf sie erreicht: Abbruch,
+            // geloeschte, unlesbare oder versteckte Ordner liessen sie sonst
+            // ohne Eltern und ohne Wurzel-Marke aus dem Baum fallen.
+            for old in demoted {
+                link_chain(&tx, volume, rel, root, &old)?;
+            }
+            (root, false)
         }
     };
     tx.prepare_cached(
@@ -827,6 +847,33 @@ pub(crate) fn begin_import(
         root_folder,
         rescan,
     })
+}
+
+/// Haengt den Ordner `target` (unter `top`, `top` hat `top_id`) samt fehlender
+/// Zwischenordner unter `top`; vorhandene Zwischenordner bekommen ihren
+/// Elternordner gesetzt.
+fn link_chain(
+    conn: &Connection,
+    volume: VolumeId,
+    top: &str,
+    top_id: FolderId,
+    target: &str,
+) -> rusqlite::Result<FolderId> {
+    let rest = if top.is_empty() {
+        target
+    } else {
+        target.get(top.len() + 1..).unwrap_or("")
+    };
+    let mut id = top_id;
+    let mut cur = top.to_owned();
+    for teil in rest.split('/').filter(|t| !t.is_empty()) {
+        if !cur.is_empty() {
+            cur.push('/');
+        }
+        cur.push_str(teil);
+        id = ensure_folder(conn, volume, &cur, Some(id))?;
+    }
+    Ok(id)
 }
 
 fn find_folder(
@@ -953,7 +1000,9 @@ pub(crate) fn import_rows(
 
 /// Ende von Phase 1 (eingehaengtes Volume): Bilder im Teilbaum, die der
 /// Durchlauf nicht sah, `missing = 1` (nicht in Ordnern, die nicht gelesen
-/// werden konnten); gesehene `missing = 0`. Liefert die geaenderten IDs.
+/// werden konnten oder die der Durchlauf absichtlich nicht betritt:
+/// versteckt, symbolischer Link); gesehene `missing = 0`. Liefert die
+/// geaenderten IDs.
 pub(crate) fn finish_walk(
     conn: &Connection,
     volume: VolumeId,

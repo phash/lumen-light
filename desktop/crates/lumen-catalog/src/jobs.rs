@@ -27,6 +27,8 @@ use crate::volumes::VolumeKind;
 use crate::writer::CatalogCmd;
 
 /// Art eines Hintergrundauftrags (Jobleiste zeigt alle generisch).
+/// `Reconcile` umfasst auch das Fortsetzen offener Metadaten (Phase 2) nach
+/// dem Oeffnen und beim Einhaengen eines Volumes („Metadaten lesen“).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum JobKind {
     Import,
@@ -99,15 +101,22 @@ pub(crate) struct MetaItem {
     pub kind: VolumeKind,
 }
 
-struct Queued {
-    item: MetaItem,
+/// Ein Job, der auf das Ergebnis eines Bildes wartet.
+struct Sub {
     job: JobId,
     cancel: Arc<AtomicBool>,
     tx: Sender<MetaOutcome>,
 }
 
+/// Ein Bild in der Warteschlange und alle Jobs, die es wollen.
+struct Queued {
+    item: MetaItem,
+    subs: Vec<Sub>,
+}
+
 /// Phase-2-Warteschlange: Reihenfolge des Einstellens, sichtbare Bilder
-/// (`prioritize`) zuerst; jedes Bild hoechstens einmal.
+/// (`prioritize`) zuerst; jedes Bild hoechstens einmal (wollen es mehrere
+/// Jobs, bekommt jeder das Ergebnis).
 #[derive(Default)]
 struct MetaQueue {
     seq: u64,
@@ -307,14 +316,17 @@ impl Jobs {
         }
     }
 
+    /// Nimmt `job` aus allen wartenden Bildern; Bilder ohne weiteren Job
+    /// verlassen die Warteschlange.
     fn drop_queued(&self, job: JobId) {
         let mut q = lock(&self.queue);
-        let gone: Vec<u64> = q
-            .items
-            .iter()
-            .filter(|(_, it)| it.job == job)
-            .map(|(s, _)| *s)
-            .collect();
+        let mut gone = Vec::new();
+        for (s, it) in &mut q.items {
+            it.subs.retain(|sub| sub.job != job);
+            if it.subs.is_empty() {
+                gone.push(*s);
+            }
+        }
         for s in gone {
             if let Some(it) = q.items.remove(&s) {
                 q.by_id.remove(&it.item.id);
@@ -342,9 +354,10 @@ impl Jobs {
         self.queue_cv.notify_all();
     }
 
-    /// Stellt Bilder in Phase 2 ein; Ergebnisse gehen an `tx`. Liefert die
-    /// Zahl der eingestellten (schon wartende Bilder anderer Jobs zaehlen
-    /// nicht).
+    /// Stellt Bilder in Phase 2 ein; Ergebnisse gehen an `tx`. Wartet ein
+    /// Bild schon fuer einen anderen Job, haengt sich dieser Job an (kein
+    /// zweites Lesen). Liefert die Zahl der Bilder, deren Ergebnis an `tx`
+    /// kommt.
     pub(crate) fn enqueue(
         &self,
         job: JobId,
@@ -355,7 +368,18 @@ impl Jobs {
         let mut q = lock(&self.queue);
         let mut n = 0;
         for item in items {
-            if q.by_id.contains_key(&item.id) {
+            let sub = Sub {
+                job,
+                cancel: Arc::clone(cancel),
+                tx: tx.clone(),
+            };
+            if let Some(&seq) = q.by_id.get(&item.id) {
+                if let Some(it) = q.items.get_mut(&seq)
+                    && !it.subs.iter().any(|s| s.job == job)
+                {
+                    it.subs.push(sub);
+                    n += 1;
+                }
                 continue;
             }
             q.seq += 1;
@@ -365,9 +389,7 @@ impl Jobs {
                 seq,
                 Queued {
                     item,
-                    job,
-                    cancel: Arc::clone(cancel),
-                    tx: tx.clone(),
+                    subs: vec![sub],
                 },
             );
             n += 1;
@@ -381,7 +403,7 @@ impl Jobs {
     fn worker(&self, index: usize) {
         crate::prio::lower_current_thread();
         loop {
-            let job = {
+            let mut job = {
                 let mut q = lock(&self.queue);
                 loop {
                     if self.stopped() {
@@ -400,12 +422,22 @@ impl Jobs {
                         .0;
                 }
             };
-            if job.cancel.load(Ordering::SeqCst) {
+            job.subs.retain(|s| !s.cancel.load(Ordering::SeqCst));
+            let Some(first) = job.subs.first() else {
                 continue;
-            }
+            };
             lock(&self.order).push(job.item.id);
-            let outcome = import::process_item(&self.phase2, &job.item, &job.cancel);
-            let _ = job.tx.send(outcome);
+            // Abbruch-Marke: die des ersten Jobs; ein Abbruch liefert
+            // `Skipped`, die Zeile bleibt `pending` fuer den naechsten Lauf.
+            let cancel = if job.subs.len() == 1 {
+                Arc::clone(&first.cancel)
+            } else {
+                Arc::new(AtomicBool::new(false))
+            };
+            let outcome = import::process_item(&self.phase2, &job.item, &cancel);
+            for s in &job.subs {
+                let _ = s.tx.send(outcome.clone());
+            }
         }
     }
 

@@ -54,6 +54,65 @@ fn fortschritt_und_abbruch() {
     cat.shutdown();
 }
 
+/// Zwei Jobs wollen dieselben Bilder in Phase 2: der zweite zaehlt sie mit
+/// und meldet sein Ende erst, wenn sie fertig sind.
+#[test]
+fn geteilte_bilder_zaehlen_fuer_beide_jobs() {
+    let t = TempDir::new("geteilt");
+    let root = t.0.join("fotos");
+    for i in 0..6 {
+        datei(&root.join(format!("{i}.jpg")), &jpeg());
+    }
+    let (cat, _fake, mut rest) = katalog(&t, Vec::new());
+    cat.__hold_phase2(true);
+    let a = cat.import_folder(root.clone());
+    job_fortschritt(&cat, &mut rest, a, |p| p.phase == 2);
+    let b = cat.import_folder(root);
+    let p = job_fortschritt(&cat, &mut rest, b, |p| p.phase == 2);
+    assert_eq!(p.total, 6, "Bilder des ersten Jobs zaehlen mit");
+    cat.__hold_phase2(false);
+    let (kind, s) = job_ende(&cat, &mut rest, b);
+    assert_eq!(kind, JobKind::Rescan);
+    assert!(!s.cancelled);
+    let offen: i64 = wert(
+        &t.paths(),
+        "SELECT count(*) FROM images WHERE meta_state <> 'done'",
+    );
+    assert_eq!(offen, 0, "Ende erst nach allen Bildern");
+    job_ende(&cat, &mut rest, a);
+    ohne_fehler(&rest);
+    cat.shutdown();
+}
+
+/// Abbruch des einen Jobs nimmt dem anderen die geteilten Bilder nicht weg.
+#[test]
+fn abbruch_eines_geteilten_jobs() {
+    let t = TempDir::new("geteilt-abbruch");
+    let root = t.0.join("fotos");
+    for i in 0..6 {
+        datei(&root.join(format!("{i}.jpg")), &jpeg());
+    }
+    let (cat, _fake, mut rest) = katalog(&t, Vec::new());
+    cat.__hold_phase2(true);
+    let a = cat.import_folder(root.clone());
+    job_fortschritt(&cat, &mut rest, a, |p| p.phase == 2);
+    let b = cat.import_folder(root);
+    job_fortschritt(&cat, &mut rest, b, |p| p.phase == 2);
+    cat.cancel(a);
+    let (_, s) = job_ende(&cat, &mut rest, a);
+    assert!(s.cancelled);
+    cat.__hold_phase2(false);
+    let (_, s) = job_ende(&cat, &mut rest, b);
+    assert!(!s.cancelled);
+    let offen: i64 = wert(
+        &t.paths(),
+        "SELECT count(*) FROM images WHERE meta_state <> 'done'",
+    );
+    assert_eq!(offen, 0);
+    ohne_fehler(&rest);
+    cat.shutdown();
+}
+
 struct JedesZweite;
 
 impl ImportHook for JedesZweite {

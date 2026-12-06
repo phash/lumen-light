@@ -306,6 +306,88 @@ fn elternordner_wird_wurzel() {
     cat.shutdown();
 }
 
+/// Elternordner wird Wurzel, der Durchlauf erreicht die alte Wurzel aber nie
+/// (Abbruch davor): sie haengt trotzdem unter der neuen Wurzel.
+#[test]
+fn alte_wurzel_eingehaengt_trotz_abbruch() {
+    let t = TempDir::new("eltern-abbruch");
+    let root = t.0.join("fotos");
+    datei(&root.join("zz/a.jpg"), &jpeg());
+    let (cat, _fake, mut rest) = katalog(&t, Vec::new());
+    let job = cat.import_folder(root.join("zz"));
+    job_ende(&cat, &mut rest, job);
+    let alt: i64 = wert(&t.paths(), "SELECT id FROM folders WHERE is_root = 1");
+    // Mehr als ein Buendel vor `zz` (sortierter Durchlauf).
+    for i in 0..300 {
+        datei(&root.join(format!("a{i:03}.jpg")), b"");
+    }
+    cat.__writer_barrier();
+    rest.clear();
+    cat.__hold_phase1(true);
+    let job = cat.import_folder(root);
+    warte(&cat, &mut rest, |e| {
+        matches!(e, CatalogEvent::ImagesAdded).then_some(())
+    });
+    cat.cancel(job);
+    let (_, s) = job_ende(&cat, &mut rest, job);
+    assert!(s.cancelled);
+    cat.__hold_phase1(false);
+    let neu: i64 = wert(&t.paths(), "SELECT id FROM folders WHERE is_root = 1");
+    assert_ne!(neu, alt);
+    let (is_root, parent): (bool, Option<i64>) = direkt(&t.paths())
+        .query_row(
+            "SELECT is_root, parent_id FROM folders WHERE id = ?1",
+            [alt],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((is_root, parent), (false, Some(neu)), "alte Wurzel im Baum");
+    let ohne_eltern: i64 = wert(
+        &t.paths(),
+        "SELECT count(*) FROM folders WHERE is_root = 0 AND parent_id IS NULL",
+    );
+    assert_eq!(ohne_eltern, 0);
+    ohne_fehler(&rest);
+    cat.shutdown();
+}
+
+/// Versteckter Ordner war eigene Wurzel, dann kommt der Elternordner dazu:
+/// der Durchlauf betritt ihn nicht, er haengt trotzdem im Baum, und seine
+/// Bilder werden nie als „fehlt“ markiert.
+#[test]
+fn versteckte_alte_wurzel_nicht_fehlend() {
+    let t = TempDir::new("eltern-versteckt");
+    let root = t.0.join("fotos");
+    datei(&root.join(".versteckt/a.jpg"), &jpeg());
+    datei(&root.join("b.jpg"), &jpeg());
+    let (cat, _fake, mut rest) = katalog(&t, Vec::new());
+    let job = cat.import_folder(root.join(".versteckt"));
+    let (_, s) = job_ende(&cat, &mut rest, job);
+    assert_eq!(s.added, 1);
+    let alt: i64 = wert(&t.paths(), "SELECT id FROM folders WHERE is_root = 1");
+    for runde in 0..2 {
+        let job = cat.import_folder(root.clone());
+        let (kind, _) = job_ende(&cat, &mut rest, job);
+        let erwartet = if runde == 0 {
+            JobKind::Import
+        } else {
+            JobKind::Rescan
+        };
+        assert_eq!(kind, erwartet);
+        let neu: i64 = wert(&t.paths(), "SELECT id FROM folders WHERE is_root = 1");
+        let parent: Option<i64> = direkt(&t.paths())
+            .query_row("SELECT parent_id FROM folders WHERE id = ?1", [alt], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(parent, Some(neu), "Runde {runde}");
+        let fehlt: i64 = wert(&t.paths(), "SELECT count(*) FROM images WHERE missing = 1");
+        assert_eq!(fehlt, 0, "Runde {runde}");
+    }
+    ohne_fehler(&rest);
+    cat.shutdown();
+}
+
 #[test]
 fn wiederholung_idempotent() {
     let t = TempDir::new("idempotent");
@@ -371,6 +453,25 @@ fn abbruch_und_fortsetzen() {
             "SELECT count(*) FROM images WHERE hash_state = 'done'",
         ) == 10
     });
+    // Das Fortsetzen ist kein Import: keine Ende-Ansage, kein ImportDone.
+    let (kind, s) = warte(&cat, &mut rest, |e| match e {
+        CatalogEvent::JobDone { kind, summary, .. } if *kind != JobKind::Hashes => {
+            Some((*kind, summary.clone()))
+        }
+        _ => None,
+    });
+    assert_eq!((kind, s.import_id), (JobKind::Reconcile, None));
+    let als_import = rest.iter().any(|e| {
+        matches!(e, CatalogEvent::Job(p) if p.kind == JobKind::Import)
+            || matches!(
+                e,
+                CatalogEvent::JobDone {
+                    kind: JobKind::Import,
+                    ..
+                }
+            )
+    });
+    assert!(!als_import, "{rest:?}");
     ohne_fehler(&rest);
     cat.shutdown();
 }

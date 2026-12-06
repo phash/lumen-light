@@ -62,6 +62,10 @@ pub(crate) enum WalkEvent<'a> {
     },
     /// Name ausserhalb von UTF-8 (Bilddatei oder Ordner) uebersprungen.
     NonUtf8,
+    /// Ordner, den der Durchlauf absichtlich nicht betritt (versteckt oder
+    /// symbolischer Link auf einen Ordner); `rel` wie bei `Dir`. Seine
+    /// Bilder im Katalog werden nicht als „fehlt“ markiert.
+    Skipped { rel: String },
     /// Eintrag nicht lesbar; `dir_rel` = betroffener Ordner, falls bekannt
     /// (dessen Bilder werden dann nicht als „fehlt“ markiert).
     Error {
@@ -153,6 +157,13 @@ pub(crate) fn walk(
         }
         let ft = e.file_type();
         if ft.is_symlink() {
+            // Nur Links auf Ordner melden (ein stat je Link, selten).
+            if e.path().is_dir()
+                && let Some(rel) = rel_of(root, root_rel, e.path())
+                && !f(WalkEvent::Skipped { rel })
+            {
+                return;
+            }
             continue;
         }
         let hidden = hidden_attr(&e);
@@ -172,6 +183,11 @@ pub(crate) fn walk(
         if ft.is_dir() {
             if hidden || name.starts_with('.') {
                 it.skip_current_dir();
+                if let Some(rel) = rel_of(root, root_rel, e.path())
+                    && !f(WalkEvent::Skipped { rel })
+                {
+                    return;
+                }
                 continue;
             }
             let (Some(rel), Some(parent_rel)) = (

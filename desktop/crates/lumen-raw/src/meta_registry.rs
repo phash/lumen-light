@@ -205,6 +205,30 @@ impl MetadataRegistry {
         });
     }
 
+    /// Nur die fremden (registrierten) Leser, nur `x.`-Schluessel, jeder
+    /// hoechstens einmal. Fuer Aufrufer, die die eingebauten Werte schon
+    /// ueber `read_meta` haben (Katalog-Import Phase 2): kein zweites
+    /// Oeffnen/Parsen durch LibRaw bzw. EXIF; ohne Plugins eine leere
+    /// Schleife.
+    pub fn read_plugins(&self, src: &RawSource, cx: &TaskCx) -> Vec<(MetaKey, MetaValue)> {
+        let mut gesehen: HashSet<MetaKey> = HashSet::new();
+        let mut out = Vec::new();
+        for e in self.readers.iter().filter(|e| !e.builtin) {
+            if cx.is_cancelled() {
+                break;
+            }
+            let Ok(paare) = e.reader.read_meta(src, cx) else {
+                continue;
+            };
+            for (k, v) in paare {
+                if plugin_schluessel(&k.0) && gesehen.insert(k.clone()) {
+                    out.push((k, v));
+                }
+            }
+        }
+        out
+    }
+
     /// Alle Leser nacheinander; Fehler eines Lesers lassen nur ihn aus.
     /// Eingebaute liefern nur `BUILTIN_KEYS`, fremde nur `x.`-Schluessel;
     /// jeder Schluessel hoechstens einmal (der erste gewinnt).
@@ -230,5 +254,63 @@ impl MetadataRegistry {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    /// Eingebauter Leser, der seine Aufrufe zaehlt.
+    struct Zaehler(Arc<AtomicUsize>);
+
+    impl MetadataReader for Zaehler {
+        fn id(&self) -> &str {
+            "zaehler"
+        }
+
+        fn read_meta(
+            &self,
+            _src: &RawSource,
+            _cx: &TaskCx,
+        ) -> Result<Vec<(MetaKey, MetaValue)>, RawError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![
+                (MetaKey("make".to_owned()), MetaValue::Text("A".to_owned())),
+                (MetaKey("x.a".to_owned()), MetaValue::Int(1)),
+            ])
+        }
+    }
+
+    #[test]
+    fn plugins_ohne_eingebaute_leser() {
+        let n = Arc::new(AtomicUsize::new(0));
+        let mut reg = MetadataRegistry {
+            readers: vec![Eintrag {
+                reader: Arc::new(Zaehler(Arc::clone(&n))),
+                builtin: true,
+            }],
+        };
+        let src = RawSource::from_bytes("a.jpg", vec![0xFF, 0xD8, 0xFF]);
+        let cx = TaskCx::default();
+        assert!(reg.read_plugins(&src, &cx).is_empty());
+        assert_eq!(
+            n.load(Ordering::SeqCst),
+            0,
+            "eingebauter Leser nicht gerufen"
+        );
+        let m = Arc::new(AtomicUsize::new(0));
+        reg.register(Arc::new(Zaehler(Arc::clone(&m))));
+        let v = reg.read_plugins(&src, &cx);
+        assert_eq!(
+            v,
+            vec![(MetaKey("x.a".to_owned()), MetaValue::Int(1))],
+            "nur x.-Schluessel"
+        );
+        assert_eq!((n.load(Ordering::SeqCst), m.load(Ordering::SeqCst)), (0, 1));
+        let _ = reg.read_all(&src, &cx);
+        assert_eq!(n.load(Ordering::SeqCst), 1);
     }
 }
