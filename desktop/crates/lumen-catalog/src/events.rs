@@ -15,6 +15,7 @@ use crate::ids::{FolderId, ImageId, ImportId, JobId, VolumeId};
 use crate::jobs::{JobKind, JobProgress, JobSummary};
 use crate::query::QueryResult;
 use crate::schema::ImageRow;
+use crate::thumbs::ThumbKind;
 use crate::volumes::VolumeStatus;
 
 /// Spaetere Tasks ergaenzen Varianten (Jobs, Volumes, Karten, Vorschaubilder,
@@ -100,6 +101,26 @@ pub enum CatalogEvent {
     /// ueber `lumen-io` und meldet `sidecar_written` bzw. `sidecar_failed`.
     PendingWrites {
         sidecar: Vec<(ImageId, PathBuf, ImageEditState)>,
+    },
+    /// Vorschaubild dieses Bildes im Cache neu bzw. ersetzt (400er oder
+    /// 1600er): die App laedt die Textur neu. Nicht nach dem Umschluesseln
+    /// (A70).
+    ThumbStored(ImageId),
+    /// Vorschaubild, das nur die App (GPU) erzeugen kann: `Developed` (Bild
+    /// mit Bearbeitung ohne gueltiges entwickeltes Vorschaubild, `edit` =
+    /// Stand) bzw. `Decoded` (RAW ohne oder mit zu kleiner eingebetteter
+    /// Vorschau). Die App gibt es beim Renderer in Auftrag (Task 20) und
+    /// meldet das Ergebnis mit genau dieser `src_sig` ueber
+    /// `Catalog::store_thumb`. `no_mmap`: Volume `Removable`/`Network`, die
+    /// Datei nur mit `RawSource::open_read` lesen (A43). Stand als `Box`
+    /// (clippy `large_enum_variant`, wie `Edit`).
+    ThumbWanted {
+        id: ImageId,
+        kind: ThumbKind,
+        path: PathBuf,
+        no_mmap: bool,
+        src_sig: [u8; 32],
+        edit: Option<Box<ImageEditState>>,
     },
     /// `SQLITE_CORRUPT`/`SQLITE_NOTADB` im Betrieb: der Writer schreibt nicht
     /// mehr, die App zeigt `catalog-corrupt`.

@@ -1926,6 +1926,7 @@ dependencies = [
 name = "lumen-catalog"
 version = "0.1.0"
 dependencies = [
+ "image",
  "insta",
  "libc",
  "lumen-core",

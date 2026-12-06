@@ -8,10 +8,14 @@
 //!    Magic Bytes, `read_meta` (eingebaute Schluessel → Spalten),
 //!    `MetadataRegistry::read_plugins` (nur fremde Leser, `x.`-Schluessel →
 //!    `plugin_meta`), Begleitdatei `.lumen` (`sidecar_sync::read_for_import`,
-//!    Ausweichordner-Index einmal je Import); Ergebnisse je 256 bzw. 50 ms an
-//!    den Writer. Vorschaubild (Task 10) und XMP (Task 19) haengen an den
-//!    Nahtstellen `ThumbSink` und `Phase2Extra`. Nach Phase 2 gehen die
+//!    Ausweichordner-Index einmal je Import), eingebettetes Vorschaubild 400
+//!    (`thumb_from_src`, Task 10: RAW-Vorschau bzw. das Bild selbst, Signatur
+//!    aus `stat`); Ergebnisse je 256 bzw. 50 ms an den Writer. XMP (Task 19)
+//!    haengt an der Nahtstelle `Phase2Extra`. Nach Phase 2 gehen die
 //!    gefundenen `.lumen` an `lumen-sidecar` (Waisen, A19).
+//!
+//! Dazu die Pool-Auftraege fuer Vorschaubilder (`process_thumb`: 1600er bei
+//! Bedarf, Neu-Erzeugen) und der Steuer-Thread von `rebuild_thumbs`.
 //! 3. Hash (`hash_job.rs`, eigener Dauer-Job).
 //!
 //! Der Steuer-Thread eines Jobs spricht nur ueber `CatalogCmd` mit dem
@@ -28,15 +32,16 @@ use lumen_core::util::natural::natural_key;
 use lumen_raw::meta_registry::{MetaValue, MetadataRegistry};
 use lumen_raw::{
     DecoderRegistry, RawError, RawFormat, RawSource, SourceFormat, TaskCx, detect_format,
-    read_meta, refine_format,
+    read_meta, refine_format, thumb_rgba8,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::events::CatalogEvent;
 use crate::ids::{FolderId, ImageId, ImportId, JobId, VolumeId};
-use crate::jobs::{JobKind, JobProgress, JobSummary, Jobs, MetaItem, under};
+use crate::jobs::{JobKind, JobProgress, JobSummary, Jobs, MetaItem, ThumbTask, under};
 use crate::query::ordner_pfad;
 use crate::sidecar_sync::{self, ImportSidecar, SidecarTask};
+use crate::thumbs::{THUMB_EDGE, ThumbResult, ThumbScope, encode_thumb, src_sig_stat};
 use crate::volumes::VolumeKind;
 use crate::walk::{WalkEvent, walk};
 use crate::writer::CatalogCmd;
@@ -62,28 +67,20 @@ pub(crate) enum Target {
 
 // ------------------------------------------------------------ Phase 2
 
-/// Naht fuer das eingebettete Vorschaubild 400 (Task 10); heute ohne Wirkung.
-pub(crate) trait ThumbSink: Send + Sync {
-    fn embedded(&self, _id: ImageId, _src: &RawSource, _cx: &TaskCx) {}
-}
-
 /// Naht fuer `.lumen`- und XMP-Lesen in Phase 2 (Tasks 9/19); heute ohne
 /// Wirkung.
 pub(crate) trait Phase2Extra: Send + Sync {
     fn after_meta(&self, _item: &MetaItem, _src: &RawSource) {}
 }
 
-struct NoThumbs;
-impl ThumbSink for NoThumbs {}
-
 struct NoExtra;
 impl Phase2Extra for NoExtra {}
 
 /// Gemeinsame Werkzeuge der Pool-Threads.
 pub(crate) struct Phase2Ctx {
-    decoders: DecoderRegistry,
+    /// Austauschbar fuer Tests (`Catalog::__set_decoders`).
+    decoders: Mutex<Arc<DecoderRegistry>>,
     meta: MetadataRegistry,
-    thumbs: Box<dyn ThumbSink>,
     extra: Box<dyn Phase2Extra>,
     /// Datenordner (Ausweichordner der Begleitdateien).
     data_dir: PathBuf,
@@ -95,13 +92,22 @@ pub(crate) struct Phase2Ctx {
 impl Phase2Ctx {
     pub(crate) fn new(data_dir: PathBuf) -> Self {
         Self {
-            decoders: DecoderRegistry::with_builtin(),
+            decoders: Mutex::new(Arc::new(DecoderRegistry::with_builtin())),
             meta: MetadataRegistry::with_builtin(),
-            thumbs: Box::new(NoThumbs),
             extra: Box::new(NoExtra),
             data_dir,
             fallback: Mutex::new(Arc::new(HashMap::new())),
         }
+    }
+
+    fn decoders(&self) -> Arc<DecoderRegistry> {
+        Arc::clone(&self.decoders.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Testhaken: andere Decoder fuer alle folgenden Phase-2- und
+    /// Vorschaubild-Auftraege.
+    pub(crate) fn set_decoders(&self, reg: DecoderRegistry) {
+        *self.decoders.lock().unwrap_or_else(PoisonError::into_inner) = Arc::new(reg);
     }
 
     /// Ausweichordner neu indizieren (einmal je Import).
@@ -110,15 +116,16 @@ impl Phase2Ctx {
         *self.fallback.lock().unwrap_or_else(PoisonError::into_inner) = index;
     }
 
-    fn read_sidecar(&self, photo: &Path) -> ImportSidecar {
+    /// `len` = Groesse des Fotos (`None`: nicht lesbar, keine Begleitdatei).
+    fn read_sidecar(&self, photo: &Path, len: Option<u64>) -> ImportSidecar {
         let index = self
             .fallback
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        match std::fs::metadata(photo) {
-            Ok(m) => sidecar_sync::read_for_import(photo, m.len(), &self.data_dir, &index),
-            Err(_) => ImportSidecar::None,
+        match len {
+            Some(len) => sidecar_sync::read_for_import(photo, len, &self.data_dir, &index),
+            None => ImportSidecar::None,
         }
     }
 }
@@ -144,6 +151,8 @@ pub(crate) struct MetaRow {
     pub plugin: Vec<(String, String)>,
     /// Gelesene Begleitdatei (Task 9).
     pub sidecar: ImportSidecar,
+    /// Eingebettetes Vorschaubild 400 (Task 10).
+    pub thumb: Option<ThumbResult>,
 }
 
 impl MetaRow {
@@ -166,6 +175,7 @@ impl MetaRow {
             exposure_time: None,
             plugin: Vec::new(),
             sidecar: ImportSidecar::None,
+            thumb: None,
         }
     }
 }
@@ -232,6 +242,15 @@ pub(crate) fn process_item(
         cancel: Arc::clone(cancel),
         max_threads: Some(1),
     };
+    let decoders = ctx.decoders();
+    // Groesse/mtime beim Lesen: Signatur des Vorschaubilds (der Writer
+    // verwirft es, wenn die Zeile inzwischen anders aussieht) und Laenge fuer
+    // die Begleitdatei.
+    let stat = std::fs::metadata(&item.path).ok();
+    let len = stat.as_ref().map(std::fs::Metadata::len);
+    let sig = stat
+        .as_ref()
+        .map(|m| src_sig_stat(m.len(), crate::walk::mtime_ns(m)));
     let opened = match item.kind {
         VolumeKind::Fixed => RawSource::open(&item.path),
         VolumeKind::Removable | VolumeKind::Network => RawSource::open_read(&item.path),
@@ -250,11 +269,13 @@ pub(crate) fn process_item(
     };
     let Some(format) = detect_format(src.head(), &src.ext()) else {
         let mut row = MetaRow::leer(item.id, "unknown");
-        row.sidecar = ctx.read_sidecar(&item.path);
+        row.sidecar = ctx.read_sidecar(&item.path, len);
         return MetaOutcome::Done(Box::new(row));
     };
-    let format = format_sql(refine_format(format, &src));
-    let m = match read_meta(&src, &ctx.decoders, &cx) {
+    let refined = refine_format(format, &src);
+    let raw = matches!(refined, SourceFormat::Raw(_));
+    let format = format_sql(refined);
+    let m = match read_meta(&src, &decoders, &cx) {
         Ok(m) => m,
         Err(RawError::Cancelled) => return MetaOutcome::Skipped,
         Err(RawError::Io(e)) if skip_io(&e) => return MetaOutcome::Skipped,
@@ -283,9 +304,10 @@ pub(crate) fn process_item(
             plugin.push((k.0, v));
         }
     }
-    ctx.thumbs.embedded(item.id, &src, &cx);
+    let thumb =
+        sig.and_then(|sig| thumb_from_src(&decoders, item.id, &src, raw, sig, THUMB_EDGE, &cx));
     ctx.extra.after_meta(item, &src);
-    let sidecar = ctx.read_sidecar(&item.path);
+    let sidecar = ctx.read_sidecar(&item.path, len);
     MetaOutcome::Done(Box::new(MetaRow {
         id: item.id,
         format,
@@ -303,7 +325,139 @@ pub(crate) fn process_item(
         exposure_time: m.exposure_time,
         plugin,
         sidecar,
+        thumb,
     }))
+}
+
+/// Eingebettetes Vorschaubild mit langer Kante hoechstens `edge`: RAW =
+/// kleinste eingebettete Vorschau mit langer Kante >= `edge` (sonst die
+/// groesste, nie hochskaliert), JPEG/PNG/TIFF = das Bild selbst; beides mit
+/// Orientierung, Box-Verkleinerung, JPEG q85. Ein RAW ohne bzw. mit zu
+/// kleiner Vorschau bekommt bei 400 einen `decoded`-Auftrag. `None` =
+/// nichts zu speichern und nichts zu beauftragen.
+pub(crate) fn thumb_from_src(
+    decoders: &DecoderRegistry,
+    id: ImageId,
+    src: &RawSource,
+    raw: bool,
+    sig: [u8; 32],
+    edge: u32,
+    cx: &TaskCx,
+) -> Option<ThumbResult> {
+    let nur_auftrag = (raw && edge == THUMB_EDGE).then_some(ThumbResult {
+        id,
+        edge,
+        src_sig: sig,
+        image: None,
+        want_decoded: true,
+        force: false,
+    });
+    match thumb_rgba8(src, decoders, edge, cx) {
+        Ok(Some(px)) => {
+            let (w, h, jpeg) = encode_thumb(&px, edge);
+            if jpeg.is_empty() {
+                return nur_auftrag;
+            }
+            Some(ThumbResult {
+                id,
+                edge,
+                src_sig: sig,
+                image: Some((w, h, jpeg)),
+                want_decoded: raw && edge == THUMB_EDGE && px.w.max(px.h) < THUMB_EDGE,
+                force: false,
+            })
+        }
+        Err(RawError::Cancelled) => None,
+        Ok(None) | Err(_) => nur_auftrag,
+    }
+}
+
+/// Pool-Auftrag: eingebettetes Vorschaubild `task.edge` einer Datei
+/// (Signatur aus `stat`, Lesemodus nach Volume-Art, A43).
+pub(crate) fn process_thumb(
+    ctx: &Phase2Ctx,
+    task: &ThumbTask,
+    cancel: &Arc<AtomicBool>,
+) -> Option<ThumbResult> {
+    let cx = TaskCx {
+        cancel: Arc::clone(cancel),
+        max_threads: Some(1),
+    };
+    let m = std::fs::metadata(&task.path).ok()?;
+    let sig = src_sig_stat(m.len(), crate::walk::mtime_ns(&m));
+    let src = match task.kind {
+        VolumeKind::Fixed => RawSource::open(&task.path),
+        VolumeKind::Removable | VolumeKind::Network => RawSource::open_read(&task.path),
+    }
+    .ok()?;
+    let format = refine_format(detect_format(src.head(), &src.ext())?, &src);
+    let raw = matches!(format, SourceFormat::Raw(_));
+    let mut r = thumb_from_src(&ctx.decoders(), task.id, &src, raw, sig, task.edge, &cx)?;
+    // Auftrag eines Neu-Erzeugen-Jobs: auch gueltige Eintraege ersetzen.
+    r.force = task.job.is_some();
+    Some(r)
+}
+
+/// „Vorschaubilder neu erzeugen“ (Steuer-Thread): Ziele vom Writer (Bilder
+/// mit Bearbeitung beauftragt er selbst als `Developed`), eingebettete
+/// 400er im Pool, Fortschritt als `JobKind::Thumbs`.
+pub(crate) fn run_rebuild(
+    jobs: &Arc<Jobs>,
+    job: JobId,
+    cancel: &Arc<AtomicBool>,
+    scope: ThumbScope,
+) {
+    crate::prio::lower_current_thread();
+    let items = ask(jobs, |reply| CatalogCmd::ThumbTargets { scope, reply }).unwrap_or_default();
+    let total = items.len() as u64;
+    let mut progress = Progress {
+        jobs,
+        job,
+        kind: JobKind::Thumbs,
+        label: "Vorschaubilder neu erzeugen".to_owned(),
+        last: None,
+    };
+    progress.emit(2, 0, total, 0, true);
+    let (tx, rx) = channel();
+    for it in items {
+        jobs.enqueue_thumb(
+            ThumbTask {
+                id: it.id,
+                path: it.path,
+                kind: it.kind,
+                edge: THUMB_EDGE,
+                job: Some((job, Arc::clone(cancel), tx.clone())),
+            },
+            false,
+        );
+    }
+    drop(tx);
+    let mut done = 0u64;
+    while done < total && !cancel.load(Ordering::SeqCst) {
+        match rx.recv_timeout(BUNDLE_MS) {
+            Ok(()) => {
+                done += 1;
+                progress.emit(2, done, total, 0, done == total);
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let summary = JobSummary {
+        cancelled: cancel.load(Ordering::SeqCst),
+        ..JobSummary::default()
+    };
+    if summary.cancelled {
+        jobs.cancel(job);
+    }
+    // Alle Ergebnisse vor dem Ende-Ereignis geschrieben.
+    let _ = ask(jobs, CatalogCmd::Barrier);
+    jobs.finish(job);
+    jobs.sink.send(CatalogEvent::JobDone {
+        job,
+        kind: JobKind::Thumbs,
+        summary,
+    });
 }
 
 // ------------------------------------------------------- Steuer-Thread

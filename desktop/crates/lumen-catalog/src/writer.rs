@@ -32,6 +32,17 @@
 //!   `sidecar_failed` und wenn der Katalog gegen eine fremde Aenderung
 //!   gewinnt. Neuversuch nach der ersten Volume-Meldung, bei jedem Volume
 //!   offline → online und bei `reconcile`.
+//! - Vorschaubilder (Task 10, `thumbs`): der Writer haelt die einzige
+//!   schreibende Verbindung zu `thumbs.sqlite` (geoeffnet mit der
+//!   `catalog_uuid`). Phase-2-Ergebnisse tragen das eingebettete 400er,
+//!   Pool-Auftraege (`want_1600`, `rebuild_thumbs`) kommen als
+//!   `StoreThumbs`, App-Renders als `StoreRendered`. Gespeichert wird nur,
+//!   was zur aktuellen Dateiversion der Zeile passt (`ImageThumbInfo::
+//!   matches`), unter der aktuellen Signatur (Inhalts-Hash, sonst Groesse ‖
+//!   mtime); ein gueltiges entwickeltes Vorschaubild wird nie durch ein
+//!   eingebettetes ersetzt. Nach jedem gespeicherten Hash werden die
+//!   Eintraege umgeschluesselt (A70), beim Entfernen geloescht. Fehler der
+//!   Cache-Datei sind still (defekt → neu anlegen).
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -57,6 +68,10 @@ use crate::pending::{self, ReconcileReason, Scope};
 use crate::reader::ReaderCmd;
 use crate::schema::{flag_sql, label_sql};
 use crate::sidecar_sync::{self, CheckTarget, HashVerdict, ImportSidecar, SidecarTask};
+use crate::thumbs::{
+    self, ImageThumbInfo, RenderedThumb, THUMB_EDGE, ThumbCache, ThumbError, ThumbKind,
+    ThumbResult, ThumbScope, Validity,
+};
 use crate::volumes::{VolumeInfo, VolumeKind, VolumeStatus, dedupe_identities, resolve_path};
 use crate::{CORRUPT_TEXT, DISK_FULL_TEXT, MISSING_IMAGE_TEXT, NOT_OPEN_TEXT, OpenError};
 
@@ -196,6 +211,25 @@ pub(crate) enum CatalogCmd {
         sig_sha: [u8; 32],
         verdict: HashVerdict,
     },
+    /// Eingebettete Vorschaubilder aus Pool-Auftraegen (1600er bei Bedarf,
+    /// Neu-Erzeugen).
+    StoreThumbs(Vec<ThumbResult>),
+    /// Vom Editor bzw. Hintergrund-Renderer erzeugtes Vorschaubild.
+    StoreRendered {
+        id: ImageId,
+        thumb: Box<RenderedThumb>,
+    },
+    /// 1600er gewuenscht (Kachel × dpr >= 480 bzw. N7-Lupe).
+    Want1600(ImageId),
+    /// Ziele von `rebuild_thumbs`: Bilder ohne Bearbeitung (die mit
+    /// Bearbeitung beauftragt der Writer als `Developed`).
+    ThumbTargets {
+        scope: ThumbScope,
+        reply: SyncSender<Vec<MetaItem>>,
+    },
+    /// 1600er auf hoechstens so viele Bytes raeumen (Grenze gilt danach
+    /// auch nach jedem neuen 1600er).
+    Evict1600(u64),
     /// Testhaken fuer `insert_from_watcher` (Watcher ab Task 18).
     InsertFromWatcher {
         path: PathBuf,
@@ -266,6 +300,12 @@ pub(crate) struct Writer {
     /// Zuletzt gemeldeter Volume-Zustand (`None` = seit dem Oeffnen keiner).
     status: Option<Vec<VolumeStatus>>,
     jobs: Arc<Jobs>,
+    /// Vorschaubild-Cache (offen, solange der Katalog offen ist).
+    thumbs: Option<ThumbCache>,
+    /// `catalog_uuid` des offenen Katalogs (Neuanlage des Caches).
+    catalog_uuid: String,
+    /// Grenze der 1600er aus `evict_1600`.
+    max_1600: Option<u64>,
 }
 
 impl Writer {
@@ -288,6 +328,9 @@ impl Writer {
             scanned: None,
             status: None,
             jobs,
+            thumbs: None,
+            catalog_uuid: String::new(),
+            max_1600: None,
         }
     }
 
@@ -311,6 +354,11 @@ impl Writer {
         }
         match db::open_db(&self.paths, now_ms()) {
             Ok((conn, info)) => {
+                self.catalog_uuid.clone_from(&info.catalog_uuid);
+                self.thumbs = Some(ThumbCache::open(
+                    &self.paths.thumbs_db(),
+                    &self.catalog_uuid,
+                ));
                 self.conn = Some(conn);
                 self.failed = None;
                 self.corrupt.store(false, Ordering::SeqCst);
@@ -411,6 +459,7 @@ impl Writer {
                             result: Ok(()),
                         });
                         if !removed.is_empty() {
+                            self.thumb_op(|c| c.remove(&removed));
                             self.sink.send(CatalogEvent::ImagesRemoved(removed));
                             let _ = self.reader.send(ReaderCmd::Folders);
                             let _ = self.reader.send(ReaderCmd::Counts);
@@ -499,10 +548,19 @@ impl Writer {
                     check_fault(f)?;
                     Ok(import::store_meta(c, &outcomes, now_ms())?)
                 }) {
-                    Ok(changed) if !changed.is_empty() => {
-                        self.sink.send(CatalogEvent::ImagesChanged(changed));
+                    Ok(changed) => {
+                        if !changed.is_empty() {
+                            self.sink.send(CatalogEvent::ImagesChanged(changed));
+                        }
+                        let thumbs = outcomes
+                            .into_iter()
+                            .filter_map(|o| match o {
+                                MetaOutcome::Done(m) => m.thumb,
+                                _ => None,
+                            })
+                            .collect();
+                        self.store_thumbs(thumbs);
                     }
-                    Ok(_) => {}
                     Err(msg) => self.sink.send(CatalogEvent::Error(msg)),
                 }
             }
@@ -652,6 +710,7 @@ impl Writer {
                     Ok(changed)
                 }) {
                     Ok(changed) if !changed.is_empty() => {
+                        self.want_developed(&changed);
                         self.sink.send(CatalogEvent::ImagesChanged(changed));
                     }
                     Ok(_) => {}
@@ -674,6 +733,16 @@ impl Writer {
                 Ok(false) => {}
                 Err(msg) => self.sink.send(CatalogEvent::Error(msg)),
             },
+            CatalogCmd::StoreThumbs(results) => self.store_thumbs(results),
+            CatalogCmd::StoreRendered { id, thumb } => self.store_rendered(id, *thumb),
+            CatalogCmd::Want1600(id) => self.want_1600(id),
+            CatalogCmd::ThumbTargets { scope, reply } => {
+                let _ = reply.send(self.thumb_targets(scope));
+            }
+            CatalogCmd::Evict1600(max) => {
+                self.max_1600 = Some(max);
+                self.thumb_op(|c| c.evict_1600(max));
+            }
             CatalogCmd::InsertFromWatcher { path, reply } => {
                 let _ = reply.send(self.insert_from_watcher(&path));
             }
@@ -987,6 +1056,7 @@ impl Writer {
                     result: Ok(()),
                 });
                 if !removed.is_empty() {
+                    self.thumb_op(|c| c.remove(&removed));
                     self.sink.send(CatalogEvent::ImagesRemoved(removed));
                 }
                 let _ = self.reader.send(ReaderCmd::Folders);
@@ -1033,6 +1103,15 @@ impl Writer {
     /// lassen (`lumen-sidecar` liest die Begleitdatei), wartende Waise mit
     /// diesem Fingerabdruck erneut zuordnen.
     fn after_hash(&mut self, id: ImageId, photo: &Path, sha: [u8; 32]) {
+        // Vorschaubilder derselben Dateiversion umschluesseln (A70): kein
+        // Neu-Erzeugen, kein `ThumbStored`.
+        let rekeyed = match (&self.conn, &self.thumbs) {
+            (Some(conn), Some(cache)) => hash_job::rekey_thumbs(conn, cache, id, sha),
+            _ => Ok(0),
+        };
+        if let Err(e) = rekeyed {
+            self.thumb_failed(&e);
+        }
         let sig = self
             .conn
             .as_ref()
@@ -1072,7 +1151,10 @@ impl Writer {
             check_fault(f)?;
             Ok(sidecar_sync::apply(c, id, read, true, now)?)
         }) {
-            Ok(true) => self.sink.send(CatalogEvent::ImagesChanged(vec![id])),
+            Ok(true) => {
+                self.want_developed(&[id]);
+                self.sink.send(CatalogEvent::ImagesChanged(vec![id]));
+            }
             Ok(false) => {}
             Err(msg) => self.sink.send(CatalogEvent::Error(msg)),
         }
@@ -1106,6 +1188,274 @@ impl Writer {
                 self.sink.send(CatalogEvent::Error(msg));
             }
         }
+    }
+
+    // ------------------------------------------------------ Vorschaubilder
+
+    /// Vorgang auf dem Cache; Fehler still (defekt → neu anlegen).
+    fn thumb_op<T>(&mut self, op: impl FnOnce(&ThumbCache) -> Result<T, ThumbError>) -> Option<T> {
+        let r = op(self.thumbs.as_ref()?);
+        match r {
+            Ok(t) => Some(t),
+            Err(e) => {
+                self.thumb_failed(&e);
+                None
+            }
+        }
+    }
+
+    fn thumb_failed(&mut self, e: &ThumbError) {
+        if e.is_corrupt() && self.thumbs.is_some() {
+            self.thumbs = Some(ThumbCache::recreate(
+                &self.paths.thumbs_db(),
+                &self.catalog_uuid,
+            ));
+        } else {
+            eprintln!("lumen-catalog: {e}");
+        }
+    }
+
+    fn thumb_info(&self, id: ImageId) -> Option<ImageThumbInfo> {
+        thumbs::image_info(self.conn.as_ref()?, id).ok().flatten()
+    }
+
+    /// Bild erreichbar (Volume eingehaengt, Datei nicht „fehlt“)?
+    fn reachable(&self, info: &ImageThumbInfo) -> bool {
+        !info.missing && self.volume_online(info.volume)
+    }
+
+    /// `ThumbWanted` an die App (nur fuer erreichbare Bilder; `Developed`
+    /// nur mit lesbarer Bearbeitung).
+    fn emit_wanted(&self, id: ImageId, kind: ThumbKind, info: &ImageThumbInfo) {
+        if !self.reachable(info) {
+            return;
+        }
+        let edit = match kind {
+            ThumbKind::Developed => {
+                let Some((json, _)) = &info.edit else {
+                    return;
+                };
+                let Ok(state) = serde_json::from_str::<ImageEditState>(json) else {
+                    return;
+                };
+                Some(Box::new(state))
+            }
+            ThumbKind::Embedded | ThumbKind::Decoded => None,
+        };
+        self.sink.send(CatalogEvent::ThumbWanted {
+            id,
+            kind,
+            path: info.path.clone(),
+            no_mmap: info.no_mmap(),
+            src_sig: info.cur_sig(),
+            edit,
+        });
+    }
+
+    /// Bilder mit Bearbeitung ohne gueltiges entwickeltes 400er: `Developed`
+    /// beauftragen (aus `.lumen` uebernommen, extern geaendert, Datei neu).
+    fn want_developed(&self, ids: &[ImageId]) {
+        for &id in ids {
+            let Some(info) = self.thumb_info(id) else {
+                continue;
+            };
+            if info.edit.is_none() {
+                continue;
+            }
+            let ok = self
+                .thumbs
+                .as_ref()
+                .and_then(|c| c.get(id, THUMB_EDGE))
+                .is_some_and(|e| {
+                    e.kind == ThumbKind::Developed
+                        && thumbs::validity(&e, info.cur_sig(), info.edit_hash()) == Validity::Valid
+                });
+            if !ok {
+                self.emit_wanted(id, ThumbKind::Developed, &info);
+            }
+        }
+    }
+
+    /// Eingebettete Vorschaubilder speichern (Phase 2, Pool): nur fuer die
+    /// Dateiversion der Zeile, ein gueltiges entwickeltes bleibt; danach
+    /// `ThumbStored`, `decoded`- bzw. `developed`-Auftraege.
+    fn store_thumbs(&mut self, results: Vec<ThumbResult>) {
+        if results.is_empty() {
+            return;
+        }
+        let mut todo = Vec::with_capacity(results.len());
+        for r in results {
+            if let Some(info) = self.thumb_info(r.id)
+                && r.src_sig == info.stat_sig()
+            {
+                todo.push((r, info));
+            }
+        }
+        let dir = self.paths.thumbs_dir();
+        // Je Ergebnis: gespeichert bzw. ein gueltiges `decoded` behalten.
+        let (stored, decoded_kept) = self
+            .thumb_op(|c| {
+                let tx = c.conn().unchecked_transaction()?;
+                let mut stored = Vec::new();
+                let mut decoded_kept = HashSet::new();
+                for (r, info) in &todo {
+                    let Some((w, h, jpeg)) = &r.image else {
+                        continue;
+                    };
+                    let sig = info.cur_sig();
+                    // Entwickelt bleibt immer; derselbe Erzeuger fuer dieselbe
+                    // Dateiversion wird nicht ersetzt (doppeltes Phase 2,
+                    // nach dem Umschluesseln), ausser beim Neu-Erzeugen.
+                    let keep = c.get(r.id, r.edge).and_then(|e| {
+                        let same = e.src_sig == sig && e.gen_version == thumbs::GEN_VERSION;
+                        let k = (e.kind == ThumbKind::Developed && e.src_sig == sig)
+                            || (same && !r.force && e.kind != ThumbKind::Developed);
+                        k.then_some(e.kind)
+                    });
+                    match keep {
+                        Some(ThumbKind::Decoded) => {
+                            decoded_kept.insert(r.id);
+                            continue;
+                        }
+                        Some(_) => continue,
+                        None => {}
+                    }
+                    if r.edge == THUMB_EDGE {
+                        c.put_400(r.id, ThumbKind::Embedded, sig, None, *w, *h, jpeg.clone())?;
+                    } else {
+                        c.put_1600(r.id, ThumbKind::Embedded, sig, None, *w, *h, jpeg, &dir)?;
+                    }
+                    stored.push((r.id, r.edge));
+                }
+                tx.commit()?;
+                Ok((stored, decoded_kept))
+            })
+            .unwrap_or_default();
+        if stored.iter().any(|(_, e)| *e != THUMB_EDGE)
+            && let Some(max) = self.max_1600
+        {
+            self.thumb_op(|c| c.evict_1600(max));
+        }
+        for (id, _) in stored {
+            self.sink.send(CatalogEvent::ThumbStored(id));
+        }
+        let mut developed = Vec::new();
+        for (r, info) in &todo {
+            if r.edge != THUMB_EDGE {
+                continue;
+            }
+            if info.edit.is_some() {
+                developed.push(r.id);
+            } else if r.want_decoded && !decoded_kept.contains(&r.id) {
+                self.emit_wanted(r.id, ThumbKind::Decoded, info);
+            }
+        }
+        self.want_developed(&developed);
+    }
+
+    /// Vorschaubild aus Editor/Renderer: verworfen (und neu beauftragt),
+    /// wenn die Signatur nicht mehr zur Dateiversion der Zeile passt.
+    fn store_rendered(&mut self, id: ImageId, t: RenderedThumb) {
+        let Some(info) = self.thumb_info(id) else {
+            return;
+        };
+        if !info.matches(t.src_sig) {
+            let kind = if info.edit.is_some() {
+                ThumbKind::Developed
+            } else {
+                t.kind
+            };
+            self.emit_wanted(id, kind, &info);
+            return;
+        }
+        let sig = info.cur_sig();
+        let dir = self.paths.thumbs_dir();
+        let big = t.jpeg1600.is_some();
+        let ok = self.thumb_op(|c| {
+            c.put_400(id, t.kind, sig, t.edit_hash, t.w400, t.h400, t.jpeg400)?;
+            if let Some((w, h, j)) = &t.jpeg1600 {
+                c.put_1600(id, t.kind, sig, t.edit_hash, *w, *h, j, &dir)?;
+            }
+            Ok(())
+        });
+        if ok.is_some() {
+            if big && let Some(max) = self.max_1600 {
+                self.thumb_op(|c| c.evict_1600(max));
+            }
+            self.sink.send(CatalogEvent::ThumbStored(id));
+        }
+    }
+
+    /// 1600er bei Bedarf: gueltiger Eintrag → nur `last_used_at` (+
+    /// `ThumbStored`); Bild mit Bearbeitung → `Developed`-Auftrag (der Render
+    /// liefert die 1600er mit); sonst Pool-Auftrag aus der eingebetteten
+    /// Vorschau (vor allen anderen).
+    fn want_1600(&mut self, id: ImageId) {
+        let Some(info) = self.thumb_info(id) else {
+            return;
+        };
+        if !self.reachable(&info) {
+            return;
+        }
+        let valid = self
+            .thumbs
+            .as_ref()
+            .and_then(|c| c.get(id, thumbs::THUMB_PREVIEW_EDGE))
+            .is_some_and(|e| {
+                (info.edit.is_none() || e.kind == ThumbKind::Developed)
+                    && thumbs::validity(&e, info.cur_sig(), info.edit_hash()) == Validity::Valid
+            });
+        if valid {
+            let now = now_ms();
+            self.thumb_op(|c| c.touch(id, thumbs::THUMB_PREVIEW_EDGE, now));
+            self.sink.send(CatalogEvent::ThumbStored(id));
+        } else if info.edit.is_some() {
+            self.emit_wanted(id, ThumbKind::Developed, &info);
+        } else {
+            self.jobs.enqueue_thumb(
+                crate::jobs::ThumbTask {
+                    id,
+                    path: info.path,
+                    kind: info.kind,
+                    edge: thumbs::THUMB_PREVIEW_EDGE,
+                    job: None,
+                },
+                true,
+            );
+        }
+    }
+
+    /// Ziele von `rebuild_thumbs`: erreichbare Bilder ohne Bearbeitung; die
+    /// mit Bearbeitung gehen sofort als `Developed`-Auftrag an die App.
+    fn thumb_targets(&self, scope: ThumbScope) -> Vec<MetaItem> {
+        let Some(conn) = &self.conn else {
+            return Vec::new();
+        };
+        let ids = match scope {
+            ThumbScope::Images(ids) => dedupe(ids),
+            ThumbScope::Query(q) => crate::query::run_query(conn, &q, &[])
+                .map(|r| r.0)
+                .unwrap_or_default(),
+        };
+        let mut out = Vec::new();
+        for id in ids {
+            let Some(info) = self.thumb_info(id) else {
+                continue;
+            };
+            if !self.reachable(&info) {
+                continue;
+            }
+            if info.edit.is_some() {
+                self.emit_wanted(id, ThumbKind::Developed, &info);
+            } else {
+                out.push(MetaItem {
+                    id,
+                    path: info.path,
+                    kind: info.kind,
+                });
+            }
+        }
+        out
     }
 
     fn hold(&mut self, rows: usize, ready: &SyncSender<()>, release: &Receiver<()>) {

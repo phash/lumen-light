@@ -25,6 +25,7 @@ use crate::ids::{ImageId, ImportId, JobId, VolumeId};
 use crate::import::{self, MetaOutcome, Phase2Ctx, Target};
 use crate::own_writes::OwnWrites;
 use crate::sidecar_sync::SidecarTask;
+use crate::thumbs::ThumbScope;
 use crate::volumes::VolumeKind;
 use crate::writer::CatalogCmd;
 
@@ -103,6 +104,24 @@ pub(crate) struct MetaItem {
     pub kind: VolumeKind,
 }
 
+/// Ein eingebettetes Vorschaubild fuer den Pool (`want_1600`,
+/// `rebuild_thumbs`); das Ergebnis geht direkt an den Writer.
+pub(crate) struct ThumbTask {
+    pub id: ImageId,
+    pub path: PathBuf,
+    pub kind: VolumeKind,
+    /// 400 oder 1600.
+    pub edge: u32,
+    /// Neu-Erzeugen-Job: Kennung, Abbruch, Fertig-Meldung je Bild.
+    pub job: Option<(JobId, Arc<AtomicBool>, Sender<()>)>,
+}
+
+/// Arbeit eines Pool-Threads.
+enum Work {
+    Meta(Queued),
+    Thumb(ThumbTask),
+}
+
 /// Ein Job, der auf das Ergebnis eines Bildes wartet.
 struct Sub {
     job: JobId,
@@ -125,6 +144,8 @@ struct MetaQueue {
     items: BTreeMap<u64, Queued>,
     by_id: HashMap<ImageId, u64>,
     prio: VecDeque<ImageId>,
+    /// Vorschaubild-Auftraege; erst wenn keine Metadaten warten.
+    thumbs: VecDeque<ThumbTask>,
 }
 
 impl MetaQueue {
@@ -378,6 +399,20 @@ impl Jobs {
                 q.by_id.remove(&it.item.id);
             }
         }
+        q.thumbs
+            .retain(|t| t.job.as_ref().is_none_or(|(j, _, _)| *j != job));
+    }
+
+    /// Vorschaubild-Auftrag in den Pool; `front` = vor allen anderen
+    /// (interaktiv: 1600er fuer eine sichtbare Kachel).
+    pub(crate) fn enqueue_thumb(&self, task: ThumbTask, front: bool) {
+        let mut q = lock(&self.queue);
+        if front {
+            q.thumbs.push_front(task);
+        } else {
+            q.thumbs.push_back(task);
+        }
+        self.queue_cv.notify_all();
     }
 
     pub(crate) fn set_budget(&self, b: CpuBudget) {
@@ -449,7 +484,7 @@ impl Jobs {
     fn worker(&self, index: usize) {
         crate::prio::lower_current_thread();
         loop {
-            let mut job = {
+            let work = {
                 let mut q = lock(&self.queue);
                 loop {
                     if self.stopped() {
@@ -457,15 +492,26 @@ impl Jobs {
                     }
                     if !self.hold2.load(Ordering::SeqCst)
                         && index < self.budget().background_workers()
-                        && let Some(job) = q.pop()
                     {
-                        break job;
+                        if let Some(job) = q.pop() {
+                            break Work::Meta(job);
+                        }
+                        if let Some(t) = q.thumbs.pop_front() {
+                            break Work::Thumb(t);
+                        }
                     }
                     q = self
                         .queue_cv
                         .wait_timeout(q, SLICE)
                         .unwrap_or_else(PoisonError::into_inner)
                         .0;
+                }
+            };
+            let mut job = match work {
+                Work::Meta(job) => job,
+                Work::Thumb(t) => {
+                    self.thumb_work(&t);
+                    continue;
                 }
             };
             job.subs.retain(|s| !s.cancel.load(Ordering::SeqCst));
@@ -487,7 +533,45 @@ impl Jobs {
         }
     }
 
+    /// Ein Vorschaubild-Auftrag: eingebettete Vorschau lesen, kodieren, an
+    /// den Writer; danach (auch abgebrochen) die Fertig-Meldung.
+    fn thumb_work(&self, t: &ThumbTask) {
+        let cancel = t.job.as_ref().map_or_else(
+            || Arc::new(AtomicBool::new(false)),
+            |(_, c, _)| Arc::clone(c),
+        );
+        if !cancel.load(Ordering::SeqCst)
+            && let Some(r) = import::process_thumb(&self.phase2, t, &cancel)
+        {
+            let _ = self.writer.send(CatalogCmd::StoreThumbs(vec![r]));
+        }
+        if let Some((_, _, done)) = &t.job {
+            let _ = done.send(());
+        }
+    }
+
     // ------------------------------------------------------------ Starten
+
+    /// „Vorschaubilder neu erzeugen“ in einem eigenen Steuer-Thread.
+    pub(crate) fn spawn_rebuild(self: &Arc<Self>, scope: ThumbScope) -> JobId {
+        let (job, cancel) = self.register();
+        let jobs = Arc::clone(self);
+        let c = Arc::clone(&cancel);
+        if !self.spawn(format!("lumen-thumbs-{}", job.0), move || {
+            import::run_rebuild(&jobs, job, &c, scope);
+        }) {
+            self.finish(job);
+            self.sink.send(CatalogEvent::JobDone {
+                job,
+                kind: JobKind::Thumbs,
+                summary: JobSummary {
+                    cancelled: true,
+                    ..JobSummary::default()
+                },
+            });
+        }
+        job
+    }
 
     /// Import bzw. Neu-Einlesen in einem eigenen Steuer-Thread.
     pub(crate) fn spawn_import(self: &Arc<Self>, target: Target, kind: JobKind) -> JobId {

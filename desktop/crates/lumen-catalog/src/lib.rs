@@ -14,6 +14,8 @@
 //! Task 9: Begleitdatei ↔ Katalog in `sidecar_sync` (Thread `lumen-sidecar`),
 //! eigene Schreibvorgaenge in `own_writes`, `pending_writes` und
 //! `ReconcileReason` in `pending`.
+//! Task 10: Vorschaubild-Cache `thumbs.sqlite` (400er eingebettet im Import,
+//! 1600er bei Bedarf, Umschluesseln nach dem Hash, Raeumung) in `thumbs`.
 
 use std::path::PathBuf;
 
@@ -34,6 +36,7 @@ pub mod query;
 mod reader;
 pub mod schema;
 pub mod sidecar_sync;
+pub mod thumbs;
 pub mod volumes;
 pub mod walk;
 mod writer;
@@ -49,6 +52,7 @@ pub use jobs::{JobKind, JobProgress, JobSummary, MAX_JOB_ERRORS};
 pub use lumen_raw::Notify;
 pub use own_writes::OwnWrites;
 pub use pending::ReconcileReason;
+pub use thumbs::{RenderedThumb, ThumbCache, ThumbKind, ThumbReader, ThumbScope};
 pub use volumes::{VolumeInfo, VolumeKind, VolumeSource, VolumeStatus};
 
 /// Fehlertext bei `SQLITE_FULL` (die App zeigt „Änderung nicht gespeichert:

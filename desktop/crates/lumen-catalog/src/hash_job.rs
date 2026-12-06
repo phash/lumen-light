@@ -5,7 +5,9 @@
 //! des Hashens (oder passen sie schon vorher nicht zur Zeile), wird das
 //! Ergebnis verworfen; das Bild bleibt `pending`, bis Neu-Einlesen oder
 //! Abgleich die Zeile nachgezogen haben. Wechseldatentraeger und Netz hasht
-//! nur, wer das Bild braucht (Editor: `Catalog::take_fingerprint`).
+//! nur, wer das Bild braucht (Editor: `Catalog::take_fingerprint`). Nach
+//! jedem gespeicherten Hash schluesselt der Writer die Vorschaubilder um
+//! (`rekey_thumbs`, A70).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,6 +22,7 @@ use crate::events::CatalogEvent;
 use crate::ids::{ImageId, JobId, VolumeId};
 use crate::jobs::{JobKind, JobProgress, JobSummary, Jobs};
 use crate::query::ordner_pfad;
+use crate::thumbs::{ThumbCache, ThumbError};
 use crate::walk::mtime_ns;
 use crate::writer::CatalogCmd;
 
@@ -316,4 +319,20 @@ pub(crate) fn take_fingerprint(
         )?
         .execute(params![id.0, size, mtime_ns, &sha[..]])?;
     Ok(n > 0)
+}
+
+/// Nach gespeichertem Inhalts-Hash (Hash-Job, `take_fingerprint`, spaeter
+/// Kamera-Import): Vorschaubilder derselben Dateiversion (Signatur Groesse ‖
+/// mtime der Zeile) bekommen den Hash als Schluessel (A70). Kein
+/// Neu-Erzeugen; Eintraege einer frueheren Dateiversion bleiben veraltet.
+pub(crate) fn rekey_thumbs(
+    conn: &Connection,
+    cache: &ThumbCache,
+    id: ImageId,
+    sha: [u8; 32],
+) -> Result<usize, ThumbError> {
+    let Some(info) = crate::thumbs::image_info(conn, id)? else {
+        return Ok(0);
+    };
+    cache.rekey_from(id, info.stat_sig(), sha)
 }

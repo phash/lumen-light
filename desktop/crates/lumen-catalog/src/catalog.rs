@@ -28,6 +28,7 @@ use crate::pending::ReconcileReason;
 use crate::query::LibraryQuery;
 use crate::reader::{Reader, ReaderCmd};
 use crate::sidecar_sync::SidecarTask;
+use crate::thumbs::{RenderedThumb, ThumbScope};
 use crate::volumes::{SystemVolumes, VolCmd, VolumeSource, VolumeWatch};
 use crate::writer::{CatalogCmd, Writer};
 
@@ -43,6 +44,8 @@ pub struct Catalog {
     jobs: Arc<Jobs>,
     /// Angemeldete eigene Schreibvorgaenge (A61), geteilt mit der App.
     own: Arc<OwnWrites>,
+    /// `cache_dir/thumbs.sqlite`.
+    thumbs_db: PathBuf,
 }
 
 /// So lange wartet das Beenden hoechstens auf `lumen-volumes`. Eine
@@ -92,6 +95,7 @@ impl Catalog {
             Arc::clone(&own),
         ));
 
+        let thumbs_db = paths.thumbs_db();
         let reader = Reader::new(sink.clone(), Arc::clone(&corrupt));
         match std::thread::Builder::new()
             .name("lumen-catalog-read".to_owned())
@@ -143,6 +147,7 @@ impl Catalog {
             volumes,
             jobs,
             own,
+            thumbs_db,
         }
     }
 
@@ -281,6 +286,49 @@ impl Catalog {
     /// `pending_writes` (nie auf Karten-Volumes, A47).
     pub fn sidecar_failed(&self, id: ImageId) {
         self.send(CatalogCmd::SidecarFailed(id));
+    }
+
+    /// Vom Editor bzw. Hintergrund-Renderer erzeugtes Vorschaubild
+    /// speichern → `ThumbStored`. Passt `t.src_sig` nicht mehr zur
+    /// Dateiversion, die der Katalog kennt (Datei inzwischen geaendert),
+    /// wird es verworfen und neu beauftragt (`ThumbWanted`).
+    pub fn store_thumb(&self, id: ImageId, t: RenderedThumb) {
+        self.send(CatalogCmd::StoreRendered {
+            id,
+            thumb: Box::new(t),
+        });
+    }
+
+    /// 1600er gewuenscht (Kachel × dpr >= 480, Builder-Ruling 13, bzw.
+    /// N7-Lupe): aus der eingebetteten Vorschau im Pool (nie hochskaliert),
+    /// fuer Bilder mit Bearbeitung als `ThumbWanted { Developed }` → danach
+    /// `ThumbStored`.
+    pub fn want_1600(&self, id: ImageId) {
+        self.send(CatalogCmd::Want1600(id));
+    }
+
+    /// „Vorschaubilder neu erzeugen“ fuer Auswahl bzw. Quelle → `Job`
+    /// (`JobKind::Thumbs`), `ThumbStored`/`ThumbWanted`, `JobDone`.
+    pub fn rebuild_thumbs(&self, scope: ThumbScope) -> JobId {
+        self.jobs.spawn_rebuild(scope)
+    }
+
+    /// 1600er-Dateien auf hoechstens `max_bytes` raeumen (LRU nach
+    /// `last_used_at`); die Grenze gilt danach auch fuer jeden neuen 1600er
+    /// (`[cache] thumbs_1600_max_mb`).
+    pub fn evict_1600(&self, max_bytes: u64) {
+        self.send(CatalogCmd::Evict1600(max_bytes));
+    }
+
+    /// Cache-Datei fuer die lesenden App-Threads (`ThumbCache::open_reader`).
+    pub fn thumbs_path(&self) -> PathBuf {
+        self.thumbs_db.clone()
+    }
+
+    /// Testhaken: andere Decoder fuer Phase 2 und Vorschaubild-Auftraege.
+    #[doc(hidden)]
+    pub fn __set_decoders(&self, reg: lumen_raw::DecoderRegistry) {
+        self.jobs.phase2.set_decoders(reg);
     }
 
     /// Testhaken (Watcher/Fokus-Abgleich ab Task 18): Begleitdateien dieser

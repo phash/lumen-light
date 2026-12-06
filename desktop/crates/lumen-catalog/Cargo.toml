@@ -7,6 +7,7 @@ publish.workspace = true
 description = "Zentraler SQLite-Katalog der Desktop-App (N6): Schema, Oeffnen, Sperre, Migrationen, Sicherung, Abfragen, Volumes, Karten"
 
 [dependencies]
+image.workspace = true
 lumen-core.workspace = true
 lumen-raw.workspace = true
 lumen-sidecar.workspace = true

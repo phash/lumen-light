@@ -259,6 +259,13 @@ impl DecoderRegistry {
         r
     }
 
+    /// Ohne Decoder (Hosts und Tests, die alles selbst registrieren).
+    pub fn empty() -> DecoderRegistry {
+        DecoderRegistry {
+            decoders: Vec::new(),
+        }
+    }
+
     pub fn register(&mut self, d: Arc<dyn Decoder>, priority: i32) {
         self.decoders.push(Eintrag {
             decoder: d,
