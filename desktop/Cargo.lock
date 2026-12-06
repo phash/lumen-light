@@ -1927,6 +1927,7 @@ name = "lumen-catalog"
 version = "0.1.0"
 dependencies = [
  "insta",
+ "lumen-core",
  "rusqlite",
  "serde",
  "sha2",

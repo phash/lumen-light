@@ -27,4 +27,5 @@ pub mod suggest_preset;
 pub mod tone_curve;
 pub mod tonemap;
 pub mod transform;
+pub mod util;
 pub mod validate;

@@ -3,11 +3,15 @@
 //!
 //! Haengt nie an `lumen-gpu` oder egui. Task 2: Katalog-Datei (Schema 001,
 //! Oeffnen, Sperre, Migrationen, Sicherung) in `db`, Kennungen in `ids`.
+//! Task 3: Spalten-Abbildungen und `ImageRow` in `schema`, Bibliotheks-
+//! Abfragen (Quelle, Filter, Sortierung, Sticky, Zeilen holen) in `query`.
 
 use std::path::PathBuf;
 
 pub mod db;
 pub mod ids;
+pub mod query;
+pub mod schema;
 
 pub use ids::{FolderId, ImageId, ImportId, JobId, VolumeId};
 
