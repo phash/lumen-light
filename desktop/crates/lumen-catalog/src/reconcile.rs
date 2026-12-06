@@ -250,10 +250,14 @@ pub(crate) fn list_dir(dir: &Path) -> std::io::Result<DirListing> {
 /// Auftrag an `lumen-reconcile`.
 #[derive(Clone, Debug)]
 pub(crate) enum ReconcileReq {
-    /// Einzelne Ordner (Watcher): nur neue Unterordner werden durchlaufen.
-    Dirs(Vec<PathBuf>),
     /// Ganze Baeume (Start, Volume da, Fokus, Neu einlesen, Ueberlauf).
     Trees(Vec<PathBuf>),
+    /// Ein Entprell-Durchgang des Watchers in einem Abgleich: `dirs` nur
+    /// der Ordner selbst plus neu angelegte Unterordner, `trees` ganz.
+    Watch {
+        dirs: Vec<PathBuf>,
+        trees: Vec<PathBuf>,
+    },
 }
 
 /// Bekannter Stand eines Ordners (Antwort des Writers auf `DirKnown`).
@@ -311,8 +315,11 @@ pub(crate) fn run(jobs: &Arc<Jobs>, rx: &Receiver<ReconcileReq>) {
                 let mut dirs = BTreeSet::new();
                 let mut trees = BTreeSet::new();
                 let mut add = |r: ReconcileReq| match r {
-                    ReconcileReq::Dirs(d) => dirs.extend(d),
                     ReconcileReq::Trees(t) => trees.extend(t),
+                    ReconcileReq::Watch { dirs: d, trees: t } => {
+                        dirs.extend(d);
+                        trees.extend(t);
+                    }
                 };
                 add(first);
                 while let Ok(r) = rx.try_recv() {
@@ -355,10 +362,20 @@ fn batch(jobs: &Arc<Jobs>, dirs: BTreeSet<PathBuf>, trees: BTreeSet<PathBuf>) {
             continue;
         };
         // Unbekannter Ordner: der naechste bekannte Vorfahr wird gelesen
-        // (er findet den neuen Ordner als Unterordner).
-        if info.path != dir && !visited.insert(info.path.clone()) {
-            continue;
-        }
+        // (er findet den neuen Ordner als Unterordner) — nur er selbst,
+        // durchlaufen werden dann die neu angelegten Unterordner, nicht der
+        // ganze Baum des Vorfahren.
+        let recursive = if info.path == dir {
+            recursive
+        } else {
+            // Der Ordner selbst wird nach dem Anlegen als neuer Unterordner
+            // noch einmal eingereiht und muss dann gelesen werden.
+            visited.remove(&dir);
+            if !visited.insert(info.path.clone()) {
+                continue;
+            }
+            false
+        };
         if !info.online {
             continue;
         }

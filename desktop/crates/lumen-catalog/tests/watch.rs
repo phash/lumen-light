@@ -232,6 +232,76 @@ fn ordner_umbenennen_teilbaum() {
 }
 
 #[test]
+fn ordner_raus_und_zurueck_kehrt_wieder() {
+    // Review Task 18: Ordner aus der Wurzel verschoben (Bilder fehlen) und
+    // zurueck -> gleiche IDs, nichts fehlt, keine neuen Zeilen. Die
+    // Ordnerzeile besteht noch, das Ereignis allein darf nicht nur den
+    // Elternordner lesen.
+    let t = TempDir::new("w-raus-zurueck");
+    let root = wurzel(
+        &t,
+        &[("sub/A.JPG", jpeg()), ("sub/tief/B.JPG", jpeg_variante(1))],
+    );
+    let aussen = kanonisch(&t.0).join("aussen");
+    std::fs::create_dir_all(&aussen).unwrap();
+    let (cat, _f, mut rest) = katalog(&t, vec![]);
+    importiere(&cat, &mut rest, &root);
+    warte_ueberwacht(&cat, &mut rest, &root);
+    let p = t.paths();
+    let a = id_von(&p, "A.JPG").unwrap();
+    let b = id_von(&p, "B.JPG").unwrap();
+    std::fs::rename(root.join("sub"), aussen.join("sub")).unwrap();
+    warte_db(&cat, &mut rest, || {
+        spalte::<bool>(&p, a, "missing") && spalte::<bool>(&p, b, "missing")
+    });
+    std::fs::rename(aussen.join("sub"), root.join("sub")).unwrap();
+    warte_db(&cat, &mut rest, || {
+        !spalte::<bool>(&p, a, "missing") && !spalte::<bool>(&p, b, "missing")
+    });
+    assert_eq!(id_von(&p, "A.JPG"), Some(a));
+    assert_eq!(id_von(&p, "B.JPG"), Some(b));
+    assert_eq!(anzahl(&p), 2, "keine neue Zeile");
+    let fehlt: i64 = wert(&p, "SELECT count(*) FROM images WHERE missing = 1");
+    assert_eq!(fehlt, 0);
+    ohne_fehler(&rest);
+    cat.shutdown();
+}
+
+#[test]
+fn ordner_umbenennen_auf_alten_namen() {
+    // Review Task 18: Umbenennen auf einen Namen mit veralteter Ordnerzeile
+    // (`rename_folder` scheitert) -> Ziel wird gelesen, das Bild per Hash
+    // umgehaengt (gleiche ID, keine neue Zeile).
+    let t = TempDir::new("w-alter-name");
+    let root = wurzel(
+        &t,
+        &[("alt/X.JPG", jpeg_variante(1)), ("sub/A.JPG", jpeg())],
+    );
+    let (cat, _f, mut rest) = katalog(&t, vec![]);
+    importiere(&cat, &mut rest, &root);
+    warte_ueberwacht(&cat, &mut rest, &root);
+    let p = t.paths();
+    let a = id_von(&p, "A.JPG").unwrap();
+    let x = id_von(&p, "X.JPG").unwrap();
+    let alt = ordner_id(&p, "fotos/alt");
+    warte_db(&cat, &mut rest, || {
+        spalte::<String>(&p, a, "hash_state") == "done"
+    });
+    // Ordner `alt` verschwindet, seine Zeile bleibt (X fehlt).
+    std::fs::remove_dir_all(root.join("alt")).unwrap();
+    warte_db(&cat, &mut rest, || spalte::<bool>(&p, x, "missing"));
+    std::fs::rename(root.join("sub"), root.join("alt")).unwrap();
+    warte_db(&cat, &mut rest, || {
+        spalte::<i64>(&p, a, "folder_id") == alt.0 && !spalte::<bool>(&p, a, "missing")
+    });
+    assert_eq!(id_von(&p, "A.JPG"), Some(a));
+    assert_eq!(anzahl(&p), 2, "keine neue Zeile");
+    assert!(spalte::<bool>(&p, x, "missing"));
+    ohne_fehler(&rest);
+    cat.shutdown();
+}
+
+#[test]
 fn verschieben_ohne_ereignis_per_hash() {
     let t = TempDir::new("w-verschieben");
     let root = wurzel(&t, &[("a/A.JPG", jpeg()), ("b/X.JPG", jpeg_variante(1))]);

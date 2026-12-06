@@ -7,7 +7,8 @@
 //!   Wurzeln.
 //! - Ereignisse werden nie direkt zu Zeilenaenderungen: Bilddateien und
 //!   Ordner werden zu Abgleichsauftraegen je Ordner (`lumen-reconcile`,
-//!   gebuendelt je Entprell-Durchgang). Ausnahme Umbenennen/Verschieben mit
+//!   gebuendelt je Entprell-Durchgang; ein Ordner-Ereignis auf einem
+//!   bestehenden Verzeichnis gleicht dessen ganzen Baum ab). Ausnahme Umbenennen/Verschieben mit
 //!   altem und neuem Pfad: der Writer haengt die Zeile bzw. den Teilbaum um
 //!   (ID, Meta, Edit bleiben); passt das nicht, gleichen beide Ordner ab.
 //! - `.lumen`/`.xmp`: zuerst `OwnWrites::is_own` (Lumens eigenes Schreiben,
@@ -257,15 +258,19 @@ fn roots_of(st: &State, paths: &[PathBuf]) -> BTreeSet<PathBuf> {
         .collect()
 }
 
+/// Ein Auftrag je Entprell-Durchgang: Ordner und Baeume landen im selben
+/// Abgleichsdurchgang, damit die Verschiebe-Erkennung die gerade als
+/// „fehlt“ markierten Bilder der Quelle sieht (Umbenennen auf eine
+/// veraltete Ordnerzeile).
 fn submit(jobs: &Jobs, dirs: BTreeSet<PathBuf>, trees: BTreeSet<PathBuf>) {
-    if !trees.is_empty() {
-        jobs.note_watch(|s| s.reconcile_requests += 1);
-        jobs.reconcile(ReconcileReq::Trees(trees.into_iter().collect()));
+    if dirs.is_empty() && trees.is_empty() {
+        return;
     }
-    if !dirs.is_empty() {
-        jobs.note_watch(|s| s.reconcile_requests += 1);
-        jobs.reconcile(ReconcileReq::Dirs(dirs.into_iter().collect()));
-    }
+    jobs.note_watch(|s| s.reconcile_requests += 1);
+    jobs.reconcile(ReconcileReq::Watch {
+        dirs: dirs.into_iter().collect(),
+        trees: trees.into_iter().collect(),
+    });
 }
 
 fn on_errors(jobs: &Arc<Jobs>, st: &mut State, errors: &[notify::Error]) {
@@ -317,14 +322,14 @@ fn on_events(jobs: &Arc<Jobs>, st: &State, events: Vec<DebouncedEvent>) {
                 })
                 .unwrap_or(false);
                 if !done {
-                    classify(jobs, &mut dirs, from, &ev.kind);
-                    classify(jobs, &mut dirs, to, &ev.kind);
+                    classify(jobs, &mut dirs, &mut trees, from, &ev.kind);
+                    classify(jobs, &mut dirs, &mut trees, to, &ev.kind);
                 }
             }
             continue;
         }
         for p in &ev.paths {
-            classify(jobs, &mut dirs, p, &ev.kind);
+            classify(jobs, &mut dirs, &mut trees, p, &ev.kind);
         }
     }
     submit(jobs, dirs, trees);
@@ -337,7 +342,18 @@ fn skip_name(p: &Path) -> bool {
         .is_none_or(|n| n.starts_with('.'))
 }
 
-fn classify(jobs: &Jobs, dirs: &mut BTreeSet<PathBuf>, p: &Path, kind: &EventKind) {
+/// Bilddatei → Elternordner abgleichen. Ordnerartiges Ereignis → Elternordner
+/// abgleichen und, wenn der Pfad ein Verzeichnis ist, dessen ganzen Baum:
+/// eine noch bestehende Ordnerzeile (Ordner zurueckverschoben, geloescht und
+/// neu angelegt, Umbenennen auf einen veralteten Namen) wuerde sonst nie
+/// gelesen, ihre Bilder blieben „fehlt“ (Review Task 18).
+fn classify(
+    jobs: &Jobs,
+    dirs: &mut BTreeSet<PathBuf>,
+    trees: &mut BTreeSet<PathBuf>,
+    p: &Path,
+    kind: &EventKind,
+) {
     let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
         return;
     };
@@ -361,6 +377,9 @@ fn classify(jobs: &Jobs, dirs: &mut BTreeSet<PathBuf>, p: &Path, kind: &EventKin
         Candidate::Skip => {
             if dir_like(kind, p) {
                 dirs.insert(parent.to_path_buf());
+                if p.is_dir() {
+                    trees.insert(p.to_path_buf());
+                }
             }
         }
     }
