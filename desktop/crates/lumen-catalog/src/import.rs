@@ -332,9 +332,10 @@ pub(crate) fn process_item(
 /// Eingebettetes Vorschaubild mit langer Kante hoechstens `edge`: RAW =
 /// kleinste eingebettete Vorschau mit langer Kante >= `edge` (sonst die
 /// groesste, nie hochskaliert), JPEG/PNG/TIFF = das Bild selbst; beides mit
-/// Orientierung, Box-Verkleinerung, JPEG q85. Ein RAW ohne bzw. mit zu
-/// kleiner Vorschau bekommt bei 400 einen `decoded`-Auftrag. `None` =
-/// nichts zu speichern und nichts zu beauftragen.
+/// Orientierung, Box-Verkleinerung, JPEG q85. Ein RAW ohne bzw. mit
+/// Vorschau unter 400 bekommt einen `decoded`-Auftrag (bei 1600 speichert
+/// der Writer dann nichts, Review Task 10). `None` = nichts zu speichern
+/// und nichts zu beauftragen.
 pub(crate) fn thumb_from_src(
     decoders: &DecoderRegistry,
     id: ImageId,
@@ -344,7 +345,7 @@ pub(crate) fn thumb_from_src(
     edge: u32,
     cx: &TaskCx,
 ) -> Option<ThumbResult> {
-    let nur_auftrag = (raw && edge == THUMB_EDGE).then_some(ThumbResult {
+    let nur_auftrag = raw.then_some(ThumbResult {
         id,
         edge,
         src_sig: sig,
@@ -363,7 +364,7 @@ pub(crate) fn thumb_from_src(
                 edge,
                 src_sig: sig,
                 image: Some((w, h, jpeg)),
-                want_decoded: raw && edge == THUMB_EDGE && px.w.max(px.h) < THUMB_EDGE,
+                want_decoded: raw && px.w.max(px.h) < THUMB_EDGE,
                 force: false,
             })
         }

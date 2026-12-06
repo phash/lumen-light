@@ -140,9 +140,9 @@ fn fake_raw(laenge: usize) -> Vec<u8> {
     v
 }
 
-/// Decoder ohne eingebettete Vorschau: zustaendig fuer `IIU\0`, Metadaten
-/// fest, kein Pixel-Decode.
-struct OhneVorschau;
+/// Fake-RAW-Decoder: zustaendig fuer `IIU\0`, Metadaten fest, kein
+/// Pixel-Decode; eingebettete Vorschau = das feste JPEG bzw. keine.
+struct OhneVorschau(Option<Vec<u8>>);
 
 impl Decoder for OhneVorschau {
     fn id(&self) -> &str {
@@ -160,7 +160,7 @@ impl Decoder for OhneVorschau {
         _src: &RawSource,
         _min_long_edge: u32,
     ) -> Result<Option<Vec<u8>>, RawError> {
-        Ok(None)
+        Ok(self.0.clone())
     }
     fn read_meta(&self, _src: &RawSource, _cx: &TaskCx) -> Result<RawMeta, RawError> {
         Ok(RawMeta {
@@ -185,8 +185,13 @@ impl Decoder for OhneVorschau {
 }
 
 fn ohne_vorschau_registry() -> DecoderRegistry {
+    fake_registry(None)
+}
+
+/// Fake-RAW mit eingebetteter Vorschau `vorschau` (JPEG) bzw. ohne.
+fn fake_registry(vorschau: Option<Vec<u8>>) -> DecoderRegistry {
     let mut reg = DecoderRegistry::empty();
-    reg.register(Arc::new(OhneVorschau), 0);
+    reg.register(Arc::new(OhneVorschau(vorschau)), 0);
     reg.register(Arc::new(ImageDecoder), 0);
     reg
 }
@@ -835,6 +840,214 @@ fn neu_erzeugen_und_entwickelt() {
             .any(|e| matches!(e, CatalogEvent::ThumbWanted { .. })),
         "{rest:?}"
     );
+    ohne_fehler(&rest);
+    cat.shutdown();
+}
+
+/// Entwickelter Render fuer `id` (400er aus `pixel(w, h)`).
+fn entwickelt(
+    kind: ThumbKind,
+    sig: [u8; 32],
+    hash: Option<[u8; 32]>,
+    w: u32,
+    h: u32,
+) -> RenderedThumb {
+    let (w, h, jpeg) = encode_thumb(&pixel(w, h), THUMB_EDGE);
+    RenderedThumb {
+        kind,
+        src_sig: sig,
+        edit_hash: hash,
+        w400: w,
+        h400: h,
+        jpeg400: jpeg,
+        jpeg1600: None,
+    }
+}
+
+#[test]
+fn spaeter_render_ersetzt_entwickelt_nicht() {
+    // Review Task 10: ein spaeter `Decoded`-Render bzw. ein Render mit
+    // aelterem `edit_hash` ersetzt kein gueltiges entwickeltes Vorschaubild.
+    // Wechseldatentraeger: kein Hash dazwischen, die Signatur bleibt fest.
+    let t = TempDir::new("spaet");
+    let root = t.0.join("stick");
+    datei(&root.join("a.jpg"), &jpeg());
+    datei(&root.join("b.jpg"), &jpeg());
+    let (cat, _fake, mut rest) = katalog(
+        &t,
+        vec![volume("uuid:stick:/", &root, VolumeKind::Removable)],
+    );
+    let job = cat.import_folder(root);
+    job_ende(&cat, &mut rest, job);
+    let (a, b) = (id_von(&t, "a.jpg"), id_von(&t, "b.jpg"));
+    warte_gespeichert(&cat, &mut rest, &[a, b]);
+    let sig_b = {
+        let (s, m) = groesse_mtime(&t, b);
+        src_sig_stat(s, m)
+    };
+    cat.upsert_edit(b, &stand(0.5), jetzt_ms(), 1);
+    let h1 = warte(&cat, &mut rest, |e| match e {
+        CatalogEvent::EditStored { id, edit_hash, .. } if *id == b => Some(*edit_hash),
+        _ => None,
+    });
+    cat.store_thumb(
+        b,
+        entwickelt(ThumbKind::Developed, sig_b, Some(h1), 400, 200),
+    );
+    warte_gespeichert(&cat, &mut rest, &[b]);
+    let l = leser(&t);
+    let vorher = l.get(b, 400).unwrap();
+    assert_eq!(vorher.kind, ThumbKind::Developed);
+
+    // Spaeter `Decoded`-Render (ohne Bearbeitung) kommt danach an.
+    rest.clear();
+    cat.store_thumb(b, entwickelt(ThumbKind::Decoded, sig_b, None, 300, 300));
+    cat.__writer_barrier();
+    rest.extend(cat.poll());
+    assert_eq!(l.get(b, 400).unwrap(), vorher, "entwickelt bleibt");
+    assert!(
+        !rest.iter().any(|e| matches!(
+            e,
+            CatalogEvent::ThumbStored(i) | CatalogEvent::ThumbWanted { id: i, .. } if *i == b
+        )),
+        "{rest:?}"
+    );
+
+    // Neuere Bearbeitung, ihr Render zuerst, der aeltere danach.
+    cat.upsert_edit(b, &stand(0.8), jetzt_ms(), 2);
+    let h2 = warte(&cat, &mut rest, |e| match e {
+        CatalogEvent::EditStored { id, edit_hash, .. } if *id == b => Some(*edit_hash),
+        _ => None,
+    });
+    assert_ne!(h1, h2);
+    cat.store_thumb(
+        b,
+        entwickelt(ThumbKind::Developed, sig_b, Some(h2), 400, 100),
+    );
+    warte_gespeichert(&cat, &mut rest, &[b]);
+    let neu = l.get(b, 400).unwrap();
+    assert_eq!(neu.edit_hash, Some(h2));
+    rest.clear();
+    cat.store_thumb(
+        b,
+        entwickelt(ThumbKind::Developed, sig_b, Some(h1), 400, 200),
+    );
+    cat.__writer_barrier();
+    rest.extend(cat.poll());
+    assert_eq!(l.get(b, 400).unwrap(), neu, "aelterer Render verworfen");
+    assert!(
+        !rest.iter().any(|e| matches!(
+            e,
+            CatalogEvent::ThumbStored(i) | CatalogEvent::ThumbWanted { id: i, .. } if *i == b
+        )),
+        "neuerer gueltig: kein neuer Auftrag {rest:?}"
+    );
+
+    // Nur ein veralteter Render, kein gueltiges entwickeltes: verworfen und
+    // neu beauftragt.
+    cat.upsert_edit(b, &stand(1.1), jetzt_ms(), 3);
+    warte(&cat, &mut rest, |e| match e {
+        CatalogEvent::EditStored { id, .. } if *id == b => Some(()),
+        _ => None,
+    });
+    rest.clear();
+    cat.store_thumb(
+        b,
+        entwickelt(ThumbKind::Developed, sig_b, Some(h2), 400, 50),
+    );
+    let (k, _, _, _, edit) = warte_wunsch(&cat, &mut rest, b, |_| true);
+    assert_eq!(k, ThumbKind::Developed);
+    assert!(edit);
+    assert_eq!(l.get(b, 400).unwrap(), neu, "nicht ueberschrieben");
+
+    // Ohne Bearbeitung: ein gueltiges entwickeltes (edit_hash None) bleibt.
+    let sig_a = {
+        let (s, m) = groesse_mtime(&t, a);
+        src_sig_stat(s, m)
+    };
+    cat.store_thumb(a, entwickelt(ThumbKind::Developed, sig_a, None, 400, 200));
+    warte_gespeichert(&cat, &mut rest, &[a]);
+    let ea = l.get(a, 400).unwrap();
+    assert_eq!(ea.kind, ThumbKind::Developed);
+    cat.store_thumb(a, entwickelt(ThumbKind::Decoded, sig_a, None, 300, 300));
+    cat.__writer_barrier();
+    rest.extend(cat.poll());
+    assert_eq!(
+        l.get(a, 400).unwrap(),
+        ea,
+        "entwickelt bleibt ohne Bearbeitung"
+    );
+    ohne_fehler(&rest);
+    cat.shutdown();
+}
+
+#[test]
+fn bild_1600_ohne_vorschau_decoded_auftrag() {
+    // Review Task 10: RAW ohne Vorschau → `want_1600` antwortet mit
+    // `ThumbWanted { Decoded }` statt mit nichts.
+    let t = TempDir::new("b1600ohne");
+    let root = t.0.join("fotos");
+    datei(&root.join("a.rw2"), &fake_raw(512));
+    let (cat, _fake, mut rest) = katalog(&t, Vec::new());
+    cat.__set_decoders(ohne_vorschau_registry());
+    let job = cat.import_folder(root);
+    job_ende(&cat, &mut rest, job);
+    let id = id_von(&t, "a.rw2");
+    warte_wunsch(&cat, &mut rest, id, |w| w.0 == ThumbKind::Decoded);
+    cat.__writer_barrier();
+    rest.clear();
+    cat.want_1600(id);
+    let (k, _, _, _, edit) = warte_wunsch(&cat, &mut rest, id, |_| true);
+    assert_eq!(k, ThumbKind::Decoded);
+    assert!(!edit);
+    assert!(leser(&t).get(id, 1600).is_none());
+    ohne_fehler(&rest);
+    cat.shutdown();
+}
+
+#[test]
+fn bild_1600_vorschau_unter_400_decoded_auftrag() {
+    // Review Task 10: Vorschau kleiner als 400 → kein 1600er kleiner als der
+    // 400er, sondern `ThumbWanted { Decoded }`; ist der 400er schon
+    // `Decoded`, geht der Auftrag direkt an die App.
+    let t = TempDir::new("b1600klein");
+    let root = t.0.join("stick");
+    datei(&root.join("a.rw2"), &fake_raw(512));
+    let (cat, _fake, mut rest) = katalog(
+        &t,
+        vec![volume("uuid:stick:/", &root, VolumeKind::Removable)],
+    );
+    let (_, _, klein) = encode_thumb(&pixel(160, 120), THUMB_EDGE);
+    cat.__set_decoders(fake_registry(Some(klein)));
+    let job = cat.import_folder(root);
+    job_ende(&cat, &mut rest, job);
+    let id = id_von(&t, "a.rw2");
+    warte_gespeichert(&cat, &mut rest, &[id]);
+    let (_, _, _, sig, _) = warte_wunsch(&cat, &mut rest, id, |w| w.0 == ThumbKind::Decoded);
+    let l = leser(&t);
+    let e = l.get(id, 400).unwrap();
+    assert_eq!((e.kind, e.w, e.h), (ThumbKind::Embedded, 160, 120));
+    cat.__writer_barrier();
+    rest.clear();
+
+    cat.want_1600(id);
+    let (k, _, _, _, _) = warte_wunsch(&cat, &mut rest, id, |_| true);
+    assert_eq!(k, ThumbKind::Decoded);
+    cat.__writer_barrier();
+    rest.extend(cat.poll());
+    assert!(l.get(id, 1600).is_none(), "kein 1600er unter dem 400er");
+
+    // 400er jetzt `Decoded`: `want_1600` beauftragt direkt.
+    cat.store_thumb(id, entwickelt(ThumbKind::Decoded, sig, None, 400, 300));
+    warte_gespeichert(&cat, &mut rest, &[id]);
+    assert_eq!(l.get(id, 400).unwrap().kind, ThumbKind::Decoded);
+    rest.clear();
+    cat.want_1600(id);
+    let (k, _, _, _, _) = warte_wunsch(&cat, &mut rest, id, |_| true);
+    assert_eq!(k, ThumbKind::Decoded);
+    cat.__writer_barrier();
+    rest.extend(cat.poll());
+    assert!(l.get(id, 1600).is_none());
     ohne_fehler(&rest);
     cat.shutdown();
 }

@@ -1292,13 +1292,28 @@ impl Writer {
             }
         }
         let dir = self.paths.thumbs_dir();
-        // Je Ergebnis: gespeichert bzw. ein gueltiges `decoded` behalten.
-        let (stored, decoded_kept) = self
+        // Je Ergebnis: gespeichert bzw. ein gueltiges `decoded` behalten;
+        // 1600er ohne brauchbare Vorschau → `decoded`-Auftrag.
+        let (stored, decoded_kept, decoded_1600) = self
             .thumb_op(|c| {
                 let tx = c.conn().unchecked_transaction()?;
                 let mut stored = Vec::new();
                 let mut decoded_kept = HashSet::new();
+                let mut decoded_1600 = Vec::new();
                 for (r, info) in &todo {
+                    if r.edge != THUMB_EDGE {
+                        // Nie ein 1600er unter dem 400er (Vorschau fehlt
+                        // oder < 400): der Render liefert beide Groessen.
+                        let lang_400 = c.get(r.id, THUMB_EDGE).map_or(0, |e| e.w.max(e.h));
+                        let brauchbar = r
+                            .image
+                            .as_ref()
+                            .is_some_and(|(w, h, _)| !r.want_decoded && *w.max(h) >= lang_400);
+                        if !brauchbar {
+                            decoded_1600.push(r.id);
+                            continue;
+                        }
+                    }
                     let Some((w, h, jpeg)) = &r.image else {
                         continue;
                     };
@@ -1328,7 +1343,7 @@ impl Writer {
                     stored.push((r.id, r.edge));
                 }
                 tx.commit()?;
-                Ok((stored, decoded_kept))
+                Ok((stored, decoded_kept, decoded_1600))
             })
             .unwrap_or_default();
         if stored.iter().any(|(_, e)| *e != THUMB_EDGE)
@@ -1342,6 +1357,9 @@ impl Writer {
         let mut developed = Vec::new();
         for (r, info) in &todo {
             if r.edge != THUMB_EDGE {
+                if info.edit.is_none() && decoded_1600.contains(&r.id) {
+                    self.emit_wanted(r.id, ThumbKind::Decoded, info);
+                }
                 continue;
             }
             if info.edit.is_some() {
@@ -1354,7 +1372,11 @@ impl Writer {
     }
 
     /// Vorschaubild aus Editor/Renderer: verworfen (und neu beauftragt),
-    /// wenn die Signatur nicht mehr zur Dateiversion der Zeile passt.
+    /// wenn die Signatur nicht mehr zur Dateiversion der Zeile passt. Bild
+    /// mit Bearbeitung: nur `Developed` mit aktuellem `edit_hash`, sonst
+    /// verworfen und (falls kein gueltiges entwickeltes da ist) `Developed`
+    /// beauftragt; ohne Bearbeitung ersetzt nichts ein gueltiges
+    /// entwickeltes (spaete Renders, Review Task 10).
     fn store_rendered(&mut self, id: ImageId, t: RenderedThumb) {
         let Some(info) = self.thumb_info(id) else {
             return;
@@ -1368,21 +1390,42 @@ impl Writer {
             self.emit_wanted(id, kind, &info);
             return;
         }
+        let cur_edit = info.edit_hash();
+        if t.edit_hash != cur_edit || (info.edit.is_some() && t.kind != ThumbKind::Developed) {
+            self.want_developed(&[id]);
+            return;
+        }
         let sig = info.cur_sig();
         let dir = self.paths.thumbs_dir();
-        let big = t.jpeg1600.is_some();
-        let ok = self.thumb_op(|c| {
-            c.put_400(id, t.kind, sig, t.edit_hash, t.w400, t.h400, t.jpeg400)?;
-            if let Some((w, h, j)) = &t.jpeg1600 {
-                c.put_1600(id, t.kind, sig, t.edit_hash, *w, *h, j, &dir)?;
+        // Gueltiges entwickeltes dieser Groesse bleibt gegen andere Arten.
+        let behalten = |c: &ThumbCache, size: u32| {
+            t.kind != ThumbKind::Developed
+                && c.get(id, size).is_some_and(|e| {
+                    e.kind == ThumbKind::Developed
+                        && thumbs::validity(&e, sig, cur_edit) == Validity::Valid
+                })
+        };
+        let stored = self.thumb_op(|c| {
+            let mut stored = (false, false);
+            if !behalten(c, THUMB_EDGE) {
+                c.put_400(id, t.kind, sig, t.edit_hash, t.w400, t.h400, t.jpeg400)?;
+                stored.0 = true;
             }
-            Ok(())
+            if let Some((w, h, j)) = &t.jpeg1600
+                && !behalten(c, thumbs::THUMB_PREVIEW_EDGE)
+            {
+                c.put_1600(id, t.kind, sig, t.edit_hash, *w, *h, j, &dir)?;
+                stored.1 = true;
+            }
+            Ok(stored)
         });
-        if ok.is_some() {
-            if big && let Some(max) = self.max_1600 {
+        if let Some((s400, s1600)) = stored {
+            if s1600 && let Some(max) = self.max_1600 {
                 self.thumb_op(|c| c.evict_1600(max));
             }
-            self.sink.send(CatalogEvent::ThumbStored(id));
+            if s400 || s1600 {
+                self.sink.send(CatalogEvent::ThumbStored(id));
+            }
         }
     }
 
@@ -1411,6 +1454,18 @@ impl Writer {
             self.sink.send(CatalogEvent::ThumbStored(id));
         } else if info.edit.is_some() {
             self.emit_wanted(id, ThumbKind::Developed, &info);
+        } else if self
+            .thumbs
+            .as_ref()
+            .and_then(|c| c.get(id, THUMB_EDGE))
+            .is_some_and(|e| {
+                e.kind == ThumbKind::Decoded
+                    && thumbs::validity(&e, info.cur_sig(), None) == Validity::Valid
+            })
+        {
+            // Keine brauchbare Vorschau (der 400er ist schon voll
+            // dekodiert): der Render liefert den 1600er mit.
+            self.emit_wanted(id, ThumbKind::Decoded, &info);
         } else {
             self.jobs.enqueue_thumb(
                 crate::jobs::ThumbTask {
