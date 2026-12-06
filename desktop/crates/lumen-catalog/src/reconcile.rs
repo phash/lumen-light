@@ -383,6 +383,15 @@ fn batch(jobs: &Arc<Jobs>, dirs: BTreeSet<PathBuf>, trees: BTreeSet<PathBuf>) {
             // Nicht lesbar: nichts als „fehlt“ markieren.
             continue;
         };
+        // XMP-Abgleich (Task 19) fuer bekannte Bilder mit einer XMP-Datei im
+        // Ordner; `xmp::check` liest nur geaenderte Dateien.
+        let xmp_ids = xmp_candidates(&info, &listing);
+        if !xmp_ids.is_empty() {
+            jobs.sidecar(SidecarTask::CheckXmp {
+                ids: xmp_ids,
+                done: None,
+            });
+        }
         let (apply, new) = plan_dir(&info, &listing);
         let has_changes = !apply.missing.is_empty()
             || !apply.returned.is_empty()
@@ -436,6 +445,21 @@ fn batch(jobs: &Arc<Jobs>, dirs: BTreeSet<PathBuf>, trees: BTreeSet<PathBuf>) {
     if moved > 0 {
         jobs.sink.send(CatalogEvent::Moved { count: moved });
     }
+}
+
+/// Bekannte, nicht fehlende Bilder, zu denen `<base>.xmp` oder `<name>.xmp`
+/// im Ordner liegt.
+fn xmp_candidates(info: &DirInfo, listing: &DirListing) -> Vec<ImageId> {
+    info.rows
+        .iter()
+        .filter(|r| !r.missing)
+        .filter(|r| {
+            listing.present.contains(&format!("{}.xmp", r.name))
+                || crate::xmp::base_name(&r.name)
+                    .is_some_and(|b| listing.present.contains(&format!("{b}.xmp")))
+        })
+        .map(|r| r.id)
+        .collect()
 }
 
 /// `diff` eines Ordners in Writer-Auftrag und neue Dateien zerlegen.

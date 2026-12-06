@@ -4,7 +4,7 @@
 //! Catalog` im echten Lauf, `tests/common::FakeCatalog` in den kittests.
 //! Alle Methoden kehren sofort zurueck, Ergebnisse kommen ueber `poll()`
 //! (nur aus `logic()`). Tasks 17–19 erweitern Port und Fake um ihre
-//! Methoden.
+//! Methoden (Task 19: `set_xmp_write`, `set_xmp_label_lang`).
 //!
 //! Dazu: `row_cache` (einziger Lesepfad fuer Zeilen in `ui()`), `textures`
 //! (Textur-LRU nach Bytes), `thumb_io` (`lumen-thumb-io`) und die
@@ -18,6 +18,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use lumen_catalog::query::LibraryQuery;
+use lumen_catalog::xmp::LabelLang;
 use lumen_catalog::{
     CardId, CardImportPlan, Catalog, CatalogEvent, FolderId, ImageId, JobId, OwnWrites,
     ReconcileReason, RenderedThumb, ThumbScope,
@@ -59,6 +60,8 @@ pub trait CatalogPort {
     fn card_import(&self, plan: CardImportPlan) -> JobId;
     fn free_space(&self, path: PathBuf, req: u64);
     fn set_photo_root(&self, root: PathBuf, req: u64);
+    fn set_xmp_write(&self, on: bool);
+    fn set_xmp_label_lang(&self, lang: LabelLang);
     fn poll(&self) -> Vec<CatalogEvent>;
 }
 
@@ -149,6 +152,12 @@ impl CatalogPort for Catalog {
     }
     fn set_photo_root(&self, root: PathBuf, req: u64) {
         Catalog::set_photo_root(self, root, req);
+    }
+    fn set_xmp_write(&self, on: bool) {
+        Catalog::set_xmp_write(self, on);
+    }
+    fn set_xmp_label_lang(&self, lang: LabelLang) {
+        Catalog::set_xmp_label_lang(self, lang);
     }
     fn poll(&self) -> Vec<CatalogEvent> {
         Catalog::poll(self)

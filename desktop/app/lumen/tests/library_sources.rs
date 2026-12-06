@@ -217,3 +217,78 @@ fn kopf_tastenkuerzel_oeffnet_hilfe() {
         assert!(l.hat_text(zeile), "Hilfezeile {zeile:?} fehlt");
     }
 }
+
+/// N6 Task 19 (O1 = b, A74): Menue „Bibliothek → Bewertungen in XMP
+/// schreiben“ ist ein Haekchen mit Test-ID `settings-xmp-write`; Standard an,
+/// jeder Klick schaltet `import.xmp_write` um und reicht es an den Katalog.
+/// Die Labelsprache geht beim Start und bei Aenderung an den Katalog.
+#[test]
+fn xmp_menue_haekchen() {
+    use lumen::ui::Menu;
+    use lumen_catalog::xmp::LabelLang;
+    use lumen_core::editor::keys::cmd;
+    let mut l = bibliothek(3);
+    // Beim Start: Einstellung und Sprache an den Katalog.
+    let calls = l.fake.calls();
+    assert!(calls.contains(&Call::SetXmpWrite(true)), "{calls:?}");
+    assert!(calls.contains(&Call::SetXmpLabelLang(LabelLang::De)));
+    let haekchen = |l: &common::library::L| {
+        l.a()
+            .menu_model()
+            .entries(Menu::Library)
+            .iter()
+            .find(|e| e.id == cmd::LIBRARY_TOGGLE_XMP_WRITE)
+            .map(|e| (e.title, e.checked, e.enabled))
+    };
+    assert_eq!(
+        haekchen(&l),
+        Some(("Bewertungen in XMP schreiben", Some(true), true))
+    );
+    l.fake.clear_calls();
+    // Menue oeffnen: Haekchen gesetzt.
+    l.klick_id(ids::MENU_LIBRARY);
+    l.laufen(1);
+    assert!(l.gibt(ids::SETTINGS_XMP_WRITE));
+    assert!(l.gedrueckt(ids::SETTINGS_XMP_WRITE), "Standard an");
+    assert_eq!(
+        l.text(ids::SETTINGS_XMP_WRITE),
+        "Bewertungen in XMP schreiben"
+    );
+    // Klick: aus, Menue zu, Katalog bekommt `set_xmp_write(false)`.
+    l.klick_id(ids::SETTINGS_XMP_WRITE);
+    l.laufen(2);
+    assert!(!l.gibt(ids::SETTINGS_XMP_WRITE), "Menue geschlossen");
+    assert!(!l.a().settings.import.xmp_write);
+    assert_eq!(l.fake.calls(), vec![Call::SetXmpWrite(false)]);
+    assert_eq!(haekchen(&l).map(|h| h.1), Some(Some(false)));
+    l.klick_id(ids::MENU_LIBRARY);
+    l.laufen(1);
+    assert!(!l.gedrueckt(ids::SETTINGS_XMP_WRITE), "jetzt aus");
+    l.klick_id(ids::SETTINGS_XMP_WRITE);
+    l.laufen(2);
+    assert!(l.a().settings.import.xmp_write);
+    assert_eq!(
+        l.fake.calls(),
+        vec![Call::SetXmpWrite(false), Call::SetXmpWrite(true)]
+    );
+    // Auch ohne Bibliothek schaltbar (Einstellung, Kontext global; der
+    // Editor-Fall steht in `tests/commands.rs`).
+    let mut env = l.a().command_env();
+    env.library = false;
+    env.editor = true;
+    assert!(
+        l.a()
+            .commands
+            .is_enabled(cmd::LIBRARY_TOGGLE_XMP_WRITE, &env)
+    );
+    assert!(l.app().dispatch(cmd::LIBRARY_TOGGLE_XMP_WRITE).is_some());
+    assert!(!l.a().settings.import.xmp_write);
+    // Labelsprache aendern: an den Katalog, sonst nichts.
+    l.fake.clear_calls();
+    l.app()
+        .update_settings(|s| s.import.xmp_label_lang = LabelLang::En);
+    assert_eq!(l.fake.calls(), vec![Call::SetXmpLabelLang(LabelLang::En)]);
+    l.app()
+        .update_settings(|s| s.import.card_prompt = !s.import.card_prompt);
+    assert_eq!(l.fake.calls().len(), 1, "unveraendert: kein Aufruf");
+}

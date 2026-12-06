@@ -13,7 +13,8 @@
 //!   (ID, Meta, Edit bleiben); passt das nicht, gleichen beide Ordner ab.
 //! - `.lumen`/`.xmp`: zuerst `OwnWrites::is_own` (Lumens eigenes Schreiben,
 //!   kein Abgleich, A61), sonst `.lumen` → Begleitdatei-Abgleich des Bildes
-//!   (`SidecarTask::Check`); der XMP-Abgleich kommt mit Task 19.
+//!   (`SidecarTask::Check`), `.xmp` → XMP-Abgleich der Bilder dieses
+//!   Basis- bzw. Dateinamens (`SidecarTask::CheckXmp`, Task 19).
 //!   `.lumen-tmp-*` wird ignoriert.
 //! - Ueberlauf/Rescan-Ereignis → Abgleich des ganzen Wurzelbaums.
 //! - `ENOSPC` (inotify-Grenze, `ErrorKind::MaxFilesWatch`) beim Hinzufuegen
@@ -80,6 +81,8 @@ pub struct WatchStats {
     pub own_hits: u64,
     /// Begleitdatei-Abgleiche aus Watcher-Ereignissen.
     pub sidecar_checks: u64,
+    /// XMP-Abgleiche aus Watcher-Ereignissen (Task 19).
+    pub xmp_checks: u64,
 }
 
 type Deb = Debouncer<RecommendedWatcher, RecommendedCache>;
@@ -369,11 +372,7 @@ fn classify(
             dirs.insert(parent.to_path_buf());
         }
         Candidate::Sidecar => on_sidecar(jobs, p),
-        Candidate::Xmp => {
-            // XMP-Abgleich (Bewertung/Label lesen) kommt mit Task 19; hier
-            // nur das eigene Schreiben erkennen.
-            let _ = is_own(jobs, p);
-        }
+        Candidate::Xmp => on_xmp(jobs, p),
         Candidate::Skip => {
             if dir_like(kind, p) {
                 dirs.insert(parent.to_path_buf());
@@ -428,5 +427,50 @@ fn on_sidecar(jobs: &Jobs, p: &Path) {
                 None => jobs.sidecar(SidecarTask::Orphans(vec![p.to_path_buf()])),
             }
         }
+    }
+}
+
+/// `.xmp` erzeugt/geaendert: eigenes Schreiben → nichts; sonst XMP-Abgleich
+/// der Bilder, denen die Datei gehoeren kann (`<name>.xmp` bzw. alle Bilder
+/// des Basisnamens; welches Bild sie liest, entscheidet `xmp::locate`, A45).
+/// Geloescht → nichts (der Katalog behaelt seine Werte).
+fn on_xmp(jobs: &Jobs, p: &Path) {
+    if is_own(jobs, p) != Some(false) {
+        return;
+    }
+    let (Some(dir), Some(stem)) = (
+        p.parent(),
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_suffix(".xmp").or_else(|| n.strip_suffix(".XMP")))
+            .filter(|s| !s.is_empty()),
+    ) else {
+        return;
+    };
+    let mut photos: Vec<PathBuf> = Vec::new();
+    if is_candidate(stem, false) == Candidate::Image {
+        photos.push(dir.join(stem));
+    }
+    if let Ok(names) = crate::xmp::dir_names(dir) {
+        for n in names {
+            if crate::xmp::base_name(&n) == Some(stem)
+                && is_candidate(&n, false) == Candidate::Image
+                && !photos
+                    .iter()
+                    .any(|x| x.file_name().and_then(|f| f.to_str()) == Some(&n))
+            {
+                photos.push(dir.join(n));
+            }
+        }
+    }
+    let ids: Vec<_> = photos
+        .into_iter()
+        .filter_map(|photo| {
+            ask(jobs, |reply| CatalogCmd::ImageByPath { path: photo, reply }).flatten()
+        })
+        .collect();
+    if !ids.is_empty() {
+        jobs.note_watch(|s| s.xmp_checks += 1);
+        jobs.sidecar(SidecarTask::CheckXmp { ids, done: None });
     }
 }

@@ -51,7 +51,7 @@ gebaut, dass N6 sie wiederfinden und übernehmen kann.
    ←/→ durch die übrigen Bilder im selben Ordner.
 6. **Autosave in die Begleitdatei** `<datei>.lumen` (entprellt, sofort bei
    Bildwechsel, Fokusverlust und Beenden), Ausweichordner bei schreibgeschützten
-   Ordnern, nie fremde `.xmp`-Namen.
+   Ordnern, nie fremde `.xmp`-Namen (gelockert fuer `xmp:Rating`/`xmp:Label`, siehe N6-Spec Abschnitt XMP).
 7. **Drag-Proxy:** kleinerer Proxy, solange ein Regler gezogen wird, scharf
    beim Loslassen.
 8. **F9 verifiziert:** GPU-Zeitstempel und `core_p95` im laufenden
@@ -97,7 +97,7 @@ gebaut, dass N6 sie wiederfinden und übernehmen kann.
   Dateisystem, Hashing oder Readback.
 - Ein Bild sieht in der App anders aus als das Golden derselben Einstellung.
 - Die App schreibt in ein Original, legt `DSC_0001.xmp` oder `DSC_0001.NEF.xmp`
-  an oder überschreibt eine Datei, die sie nicht selbst angelegt hat.
+  an oder überschreibt eine Datei, die sie nicht selbst angelegt hat (gelockert fuer `xmp:Rating`/`xmp:Label`, siehe N6-Spec Abschnitt XMP).
 - Eine Bearbeitung geht verloren, weil die App beendet, das Bild gewechselt
   oder der Ordner schreibgeschützt war, ohne dass der Nutzer es erfährt.
 - Die Begleitdatei wird beim bloßen Öffnen eines Bildes geschrieben.
@@ -963,7 +963,7 @@ mit Spinner stehen (alle Bedienelemente aus), damit Blättern nicht flackert.
   `DSC_0001.NEF.lumen`, `IMG_0042.jpg.lumen`. Groß/Kleinschreibung des
   Originals bleibt.
 - **Nie** werden `DSC_0001.xmp` (Lightroom) oder `DSC_0001.NEF.xmp`
-  (darktable) gelesen oder geschrieben. XMP für Bewertungen/Labels ist N6.
+  (darktable) gelesen oder geschrieben. XMP für Bewertungen/Labels ist N6 (gelockert fuer `xmp:Rating`/`xmp:Label`, siehe N6-Spec Abschnitt XMP).
 - **Genau eine Begleitdatei je Bild.** Ausweichordner, wenn der Ordner nicht
   beschreibbar ist (Karte, Netzlaufwerk, schreibgeschützter Ordner):
   - Linux: `$XDG_DATA_HOME/lumen/sidecars/` (Standard
@@ -1616,7 +1616,7 @@ Verbindlich, Stand 2026-11-30:
    Bild; Format offen in der Spec dokumentiert. Ist der Ordner nicht
    beschreibbar (Karte, Netzlaufwerk), still in den App-Datenordner
    ausweichen. Nie fremde `.xmp`-Namen schreiben (`DSC_0001.xmp` = Lightroom,
-   `DSC_0001.NEF.xmp` = darktable). XMP für Bewertungen/Labels ist N6.
+   `DSC_0001.NEF.xmp` = darktable). XMP für Bewertungen/Labels ist N6 (gelockert fuer `xmp:Rating`/`xmp:Label`, siehe N6-Spec Abschnitt XMP).
 5. **Drag-Proxy:** kleinerer Proxy, solange ein Regler gezogen wird, scharf
    beim Loslassen. **Tonkurve als GPU-Stufe 7c** in N3. **F9** (Zeitstempel im
    laufenden eframe-Fenster) wird in N3 verifiziert.

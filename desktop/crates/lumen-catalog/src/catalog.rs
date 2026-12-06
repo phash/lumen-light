@@ -32,6 +32,7 @@ use crate::sidecar_sync::SidecarTask;
 use crate::thumbs::{RenderedThumb, ThumbScope};
 use crate::volumes::{SystemVolumes, VolCmd, VolumeSource, VolumeWatch};
 use crate::writer::{CatalogCmd, Writer};
+use crate::xmp::{LabelLang, XmpStats};
 
 pub struct Catalog {
     cmd: Sender<CatalogCmd>,
@@ -358,6 +359,20 @@ impl Catalog {
         self.send(CatalogCmd::SidecarFailed(id));
     }
 
+    /// „Bewertungen in XMP schreiben“ (`import.xmp_write`, Standard an, O1 =
+    /// b): aus verwirft offene XMP-Auftraege, an schreibt nichts
+    /// rueckwirkend (erst die naechste Meta-Aenderung eines Bildes, A74).
+    /// Ohne Aufruf gilt an.
+    pub fn set_xmp_write(&self, on: bool) {
+        self.send(CatalogCmd::SetXmpWrite(on));
+    }
+
+    /// Sprache neuer `xmp:Label`-Werte (`import.xmp_label_names`, A62; eine
+    /// Datei mit erkanntem Label behaelt ihre Schreibweise).
+    pub fn set_xmp_label_lang(&self, lang: LabelLang) {
+        self.send(CatalogCmd::SetXmpLabelLang(lang));
+    }
+
     /// Vom Editor bzw. Hintergrund-Renderer erzeugtes Vorschaubild
     /// speichern → `ThumbStored`. Passt `t.src_sig` nicht mehr zur
     /// Dateiversion, die der Katalog kennt (Datei inzwischen geaendert),
@@ -413,6 +428,26 @@ impl Catalog {
         });
         let _ = wait.recv();
         self.__writer_barrier();
+    }
+
+    /// Testhaken: XMP-Dateien dieser Bilder gegen den Katalog abgleichen
+    /// (Watcher und Abgleich schicken denselben Auftrag). Kehrt zurueck, wenn
+    /// der Writer das Ergebnis geschrieben hat.
+    #[doc(hidden)]
+    pub fn __check_xmp(&self, ids: Vec<ImageId>) {
+        let (done, wait) = sync_channel(1);
+        self.jobs.sidecar(SidecarTask::CheckXmp {
+            ids,
+            done: Some(done),
+        });
+        let _ = wait.recv();
+        self.__writer_barrier();
+    }
+
+    /// Testhaken: Zaehler von XMP-Schreiben und -Abgleich.
+    #[doc(hidden)]
+    pub fn __xmp_stats(&self) -> XmpStats {
+        self.jobs.xmp_stats()
     }
 
     /// Testhaken: ueberwachte Wurzeln (kanonische Pfade).

@@ -12,7 +12,12 @@
 //!   liegen. Ergebnis: `CatalogEvent::PendingWrites`; die App schreibt ueber
 //!   `lumen-io` und meldet `sidecar_written` bzw. `sidecar_failed`.
 //!
-//! XMP-Eintraege (`kind = 'xmp'`) kommen mit Task 19.
+//! XMP-Eintraege (`kind = 'xmp'`, Task 19): je Bild bei jeder
+//! Meta-Aenderung (nur bei `import.xmp_write`, nie auf Karten-Volumes, A47),
+//! `created_at` = letzte Aenderung (Entprellung 2 s). Der Writer reicht
+//! faellige Eintraege eingehaengter, nicht fehlender Bilder an den Pool
+//! (`xmp::run_write`); offline bleiben sie liegen und laufen, sobald das
+//! Volume zurueck ist. Ausschalten loescht alle (A74).
 
 use std::path::PathBuf;
 
@@ -240,5 +245,166 @@ pub(crate) fn retry(
         out.push((row.id, row.path, state));
     }
     tx.commit()?;
+    Ok(out)
+}
+
+// ------------------------------------------------------------ XMP (Task 19)
+
+/// XMP-Auftrag fuer diese Bilder anlegen bzw. die Entprellung neu starten
+/// (`created_at = now`); nie fuer Bilder auf Karten-Volumes (A47).
+pub(crate) fn mark_xmp(conn: &Connection, ids: &[ImageId], now: i64) -> rusqlite::Result<()> {
+    let mut st = conn.prepare_cached(
+        "INSERT INTO pending_writes (image_id, kind, created_at)
+         SELECT i.id, 'xmp', ?2 FROM images i
+         JOIN folders f ON f.id = i.folder_id JOIN volumes v ON v.id = f.volume_id
+         WHERE i.id = ?1 AND v.is_card = 0
+         ON CONFLICT (image_id, kind) DO UPDATE SET created_at = excluded.created_at",
+    )?;
+    for id in ids {
+        st.execute(params![id.0, now])?;
+    }
+    Ok(())
+}
+
+/// Alle XMP-Auftraege verwerfen (Einstellung aus, A74).
+pub(crate) fn clear_all_xmp(conn: &Connection) -> rusqlite::Result<usize> {
+    conn.prepare_cached("DELETE FROM pending_writes WHERE kind = 'xmp'")?
+        .execute([])
+}
+
+/// Auftrag erledigt bzw. verworfen — nur, wenn seit dem Einreihen keine
+/// neuere Aenderung kam (`created_at` unveraendert).
+pub(crate) fn xmp_done(conn: &Connection, id: ImageId, created_at: i64) -> rusqlite::Result<()> {
+    conn.prepare_cached(
+        "DELETE FROM pending_writes WHERE image_id = ?1 AND kind = 'xmp' AND created_at = ?2",
+    )?
+    .execute(params![id.0, created_at])?;
+    Ok(())
+}
+
+/// Voruebergehend gescheitert: spaeter erneut (Entprellung ab jetzt), nach
+/// `XMP_MAX_ATTEMPTS` Versuchen verworfen. `true` = verworfen.
+pub(crate) fn xmp_retry_later(
+    conn: &Connection,
+    id: ImageId,
+    created_at: i64,
+    now: i64,
+) -> rusqlite::Result<bool> {
+    let attempts: Option<i64> = conn
+        .prepare_cached(
+            "SELECT attempts FROM pending_writes
+             WHERE image_id = ?1 AND kind = 'xmp' AND created_at = ?2",
+        )?
+        .query_row(params![id.0, created_at], |r| r.get(0))
+        .optional()?;
+    match attempts {
+        Some(a) if a >= crate::xmp::XMP_MAX_ATTEMPTS => {
+            xmp_done(conn, id, created_at)?;
+            Ok(true)
+        }
+        Some(_) => {
+            conn.prepare_cached(
+                "UPDATE pending_writes SET created_at = ?3
+                 WHERE image_id = ?1 AND kind = 'xmp' AND created_at = ?2",
+            )?
+            .execute(params![id.0, created_at, now])?;
+            Ok(false)
+        }
+        None => Ok(false),
+    }
+}
+
+/// Ein XMP-Auftrag mit allem, was der Writer zum Einreihen braucht.
+#[derive(Clone, Debug)]
+pub(crate) struct XmpEntry {
+    pub id: ImageId,
+    pub created_at: i64,
+    pub volume: VolumeId,
+    pub is_card: bool,
+    pub missing: bool,
+    pub photo: PathBuf,
+    pub rating: u8,
+    pub flag: String,
+    pub label: Option<String>,
+}
+
+/// Alle XMP-Auftraege.
+pub(crate) fn xmp_entries(conn: &Connection) -> rusqlite::Result<Vec<XmpEntry>> {
+    conn.prepare_cached(
+        "SELECT p.image_id, p.created_at, v.id, v.is_card, i.missing, v.last_mount_path,
+                f.rel_path, i.file_name, i.rating, i.flag, i.color_label
+         FROM pending_writes p JOIN images i ON i.id = p.image_id
+         JOIN folders f ON f.id = i.folder_id JOIN volumes v ON v.id = f.volume_id
+         WHERE p.kind = 'xmp' ORDER BY p.created_at, p.image_id",
+    )?
+    .query_map([], |r| {
+        let mount: String = r.get(5)?;
+        let rel: String = r.get(6)?;
+        let name: String = r.get(7)?;
+        let mut photo = ordner_pfad(&mount, &rel);
+        photo.push(name);
+        let rating: i64 = r.get(8)?;
+        Ok(XmpEntry {
+            id: ImageId(r.get(0)?),
+            created_at: r.get(1)?,
+            volume: VolumeId(r.get(2)?),
+            is_card: r.get(3)?,
+            missing: r.get(4)?,
+            photo,
+            rating: u8::try_from(rating.clamp(0, 5)).unwrap_or(0),
+            flag: r.get(9)?,
+            label: r.get(10)?,
+        })
+    })?
+    .collect()
+}
+
+/// Versuch zaehlen (beim Einreihen).
+pub(crate) fn xmp_attempt(conn: &Connection, id: ImageId) -> rusqlite::Result<()> {
+    conn.prepare_cached(
+        "UPDATE pending_writes SET attempts = attempts + 1 WHERE image_id = ?1 AND kind = 'xmp'",
+    )?
+    .execute([id.0])?;
+    Ok(())
+}
+
+/// Ziele eines XMP-Abgleichs: eingehaengt (laut `online`), nicht fehlend.
+pub(crate) fn xmp_targets(
+    conn: &Connection,
+    ids: &[ImageId],
+    online: &dyn Fn(VolumeId) -> bool,
+) -> rusqlite::Result<Vec<crate::xmp::XmpTarget>> {
+    let mut st = conn.prepare_cached(
+        "SELECT v.id, v.last_mount_path, f.rel_path, i.file_name, i.xmp_name, i.xmp_mtime_ns
+         FROM images i JOIN folders f ON f.id = i.folder_id JOIN volumes v ON v.id = f.volume_id
+         WHERE i.id = ?1 AND i.missing = 0",
+    )?;
+    let mut out = Vec::new();
+    for id in ids {
+        let row = st
+            .query_row([id.0], |r| {
+                let mount: String = r.get(1)?;
+                let rel: String = r.get(2)?;
+                let name: String = r.get(3)?;
+                let xn: Option<String> = r.get(4)?;
+                let xm: Option<i64> = r.get(5)?;
+                let mut photo = ordner_pfad(&mount, &rel);
+                photo.push(name);
+                Ok((
+                    VolumeId(r.get(0)?),
+                    crate::xmp::XmpTarget {
+                        id: *id,
+                        photo,
+                        known: xn.zip(xm),
+                    },
+                ))
+            })
+            .optional()?;
+        if let Some((v, t)) = row
+            && online(v)
+        {
+            out.push(t);
+        }
+    }
     Ok(out)
 }

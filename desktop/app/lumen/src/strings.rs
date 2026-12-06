@@ -625,6 +625,8 @@ ui_strings! {
     MENU_LIBRARY = "Bibliothek";
     MENU_FILE_ADD_FOLDER = "Ordner hinzufügen …";
     CMD_LIBRARY_RESCAN = "Neu einlesen";
+    /// Menue-Haekchen (N6 Task 19, `import.xmp_write`).
+    CMD_LIBRARY_TOGGLE_XMP_WRITE = "Bewertungen in XMP schreiben";
     /// Ablegen von Bilddateien: „1 Ordner wird …“ / „2“ + Suffix.
     IMPORT_FOLDERS_ONE = "1 Ordner wird in den Katalog aufgenommen.";
     IMPORT_FOLDERS_SUFFIX = " Ordner werden in den Katalog aufgenommen.";

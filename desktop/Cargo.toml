@@ -82,6 +82,8 @@ walkdir = "=2.5.1"
 # N6 Watcher (O4 = a): notify mit Entprellung; Lizenzausnahmen in deny.toml.
 notify = "=9.0.0"
 notify-debouncer-full = "=0.8.0"
+# N6 XMP (A17): Bewertung/Label lesen und schreiben, kein Adobe-SDK.
+quick-xml = "=0.42.0"
 
 # Abhaengigkeiten auch im Debug-Profil optimiert bauen (Decode-Tests sonst traege).
 [profile.dev.package."*"]

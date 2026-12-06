@@ -32,6 +32,7 @@ use crate::thumbs::ThumbScope;
 use crate::volumes::VolumeKind;
 use crate::watch::{WatchMsg, WatchStats};
 use crate::writer::CatalogCmd;
+use crate::xmp::{XmpStats, XmpTask};
 
 /// Art eines Hintergrundauftrags (Jobleiste zeigt alle generisch).
 /// `Reconcile` umfasst auch das Fortsetzen offener Metadaten (Phase 2) nach
@@ -129,6 +130,7 @@ pub(crate) struct ThumbTask {
 enum Work {
     Meta(Queued),
     Thumb(ThumbTask),
+    Xmp(XmpTask),
 }
 
 /// Ein Job, der auf das Ergebnis eines Bildes wartet.
@@ -155,6 +157,9 @@ struct MetaQueue {
     prio: VecDeque<ImageId>,
     /// Vorschaubild-Auftraege; erst wenn keine Metadaten warten.
     thumbs: VecDeque<ThumbTask>,
+    /// XMP-Schreibauftraege (Task 19): klein und vom Nutzer ausgeloest,
+    /// darum vor allen anderen.
+    xmp: VecDeque<XmpTask>,
 }
 
 impl MetaQueue {
@@ -252,6 +257,11 @@ pub(crate) struct Jobs {
     watch_fail_limit: AtomicBool,
     /// Dauer des letzten Hinzufuegens von Ueberwachungen in ms (-1 = keins).
     watch_start_ms: AtomicI64,
+    /// `import.xmp_write` (Standard an, O1 = b); ein Pool-Auftrag schreibt
+    /// nicht mehr, sobald sie faellt (A74).
+    pub(crate) xmp_write: AtomicBool,
+    /// Zaehler des XMP-Abgleichs und -Schreibens.
+    pub(crate) xmp_stats: Mutex<XmpStats>,
 }
 
 impl Jobs {
@@ -301,6 +311,8 @@ impl Jobs {
             watch_stats: Mutex::new(WatchStats::default()),
             watch_fail_limit: AtomicBool::new(false),
             watch_start_ms: AtomicI64::new(-1),
+            xmp_write: AtomicBool::new(true),
+            xmp_stats: Mutex::new(XmpStats::default()),
         }
     }
 
@@ -561,6 +573,22 @@ impl Jobs {
         self.queue_cv.notify_all();
     }
 
+    /// XMP-Schreibauftrag in den Pool (vor allen anderen).
+    pub(crate) fn enqueue_xmp(&self, task: XmpTask) {
+        let mut q = lock(&self.queue);
+        q.xmp.push_back(task);
+        self.queue_cv.notify_all();
+    }
+
+    /// Zaehler aendern.
+    pub(crate) fn note_xmp(&self, f: impl FnOnce(&mut XmpStats)) {
+        f(&mut lock(&self.xmp_stats));
+    }
+
+    pub(crate) fn xmp_stats(&self) -> XmpStats {
+        *lock(&self.xmp_stats)
+    }
+
     pub(crate) fn set_budget(&self, b: CpuBudget) {
         *lock(&self.budget) = b;
         {
@@ -639,6 +667,9 @@ impl Jobs {
                     if !self.hold2.load(Ordering::SeqCst)
                         && index < self.budget().background_workers()
                     {
+                        if let Some(t) = q.xmp.pop_front() {
+                            break Work::Xmp(t);
+                        }
                         if let Some(job) = q.pop() {
                             break Work::Meta(job);
                         }
@@ -657,6 +688,15 @@ impl Jobs {
                 Work::Meta(job) => job,
                 Work::Thumb(t) => {
                     self.thumb_work(&t);
+                    continue;
+                }
+                Work::Xmp(t) => {
+                    let outcome = crate::xmp::run_write(&t, &self.own, &self.xmp_write);
+                    let _ = self.writer.send(CatalogCmd::XmpDone {
+                        id: t.id,
+                        created_at: t.created_at,
+                        outcome,
+                    });
                     continue;
                 }
             };

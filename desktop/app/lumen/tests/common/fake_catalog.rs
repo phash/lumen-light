@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use lumen::catalog_bridge::CatalogPort;
 use lumen_catalog::query::LibraryQuery;
+use lumen_catalog::xmp::LabelLang;
 use lumen_catalog::{
     CardId, CardImportPlan, CatalogEvent, FolderId, ImageId, JobId, OwnWrites, ReconcileReason,
     RenderedThumb, ThumbScope,
@@ -48,6 +49,8 @@ pub enum Call {
     CardImport(CardImportPlan),
     FreeSpace(PathBuf, u64),
     SetPhotoRoot(PathBuf, u64),
+    SetXmpWrite(bool),
+    SetXmpLabelLang(LabelLang),
 }
 
 impl Call {
@@ -64,6 +67,8 @@ impl Call {
                 | Call::Cancel(_)
                 | Call::CardScan(..)
                 | Call::FreeSpace(..)
+                | Call::SetXmpWrite(_)
+                | Call::SetXmpLabelLang(_)
         )
     }
 }
@@ -265,6 +270,12 @@ impl CatalogPort for FakeCatalog {
     }
     fn set_photo_root(&self, root: PathBuf, req: u64) {
         self.rec(Call::SetPhotoRoot(root, req));
+    }
+    fn set_xmp_write(&self, on: bool) {
+        self.rec(Call::SetXmpWrite(on));
+    }
+    fn set_xmp_label_lang(&self, lang: LabelLang) {
+        self.rec(Call::SetXmpLabelLang(lang));
     }
     fn poll(&self) -> Vec<CatalogEvent> {
         self.lock().events.drain(..).collect()

@@ -535,6 +535,18 @@ impl CommandBus {
             })
             .expect("eingebaute Befehle sind eindeutig");
         }
+        // Menue „Bibliothek“ (Plan N6 Task 19): Haekchen „Bewertungen in XMP
+        // schreiben“; eine Einstellung, darum auch ausserhalb der Bibliothek.
+        bus.register(Command {
+            id: cmd::LIBRARY_TOGGLE_XMP_WRITE,
+            title: strings::CMD_LIBRARY_TOGGLE_XMP_WRITE,
+            menu_path: Some(strings::MENU_LIBRARY),
+            context: CommandContext::Global,
+            enabled_when: None,
+            needs_editable: false,
+            source: CommandSource::Builtin,
+        })
+        .expect("eingebaute Befehle sind eindeutig");
         bus
     }
 

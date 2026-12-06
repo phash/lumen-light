@@ -19,6 +19,8 @@
 //! Task 12: Sprache der XMP-Labelnamen (`xmp::LabelLang`, Task 19 fuellt `xmp`).
 //! Task 18: Watcher (`watch`, Thread `lumen-watch`) und Abgleich
 //! (`reconcile`: `diff`, Verschiebe-Erkennung, Thread `lumen-reconcile`).
+//! Task 19: XMP (`xmp`): `xmp:Rating`/`xmp:Label` lesen (Import, Abgleich)
+//! und nach `<base>.xmp` schreiben (`pending_writes('xmp')`, Pool).
 
 use std::path::PathBuf;
 

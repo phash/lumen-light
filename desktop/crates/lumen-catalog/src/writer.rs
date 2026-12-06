@@ -53,12 +53,21 @@
 //!   Wurzeln), `reconcile(Focus)` (Wurzeln ohne gesunden Watcher, hoechstens
 //!   alle 60 s), `reconcile(VolumeOnline)`, `reconcile(Rescan)`; Baeume mit
 //!   laufendem Import werden ausgelassen.
+//! - XMP (Task 19, `xmp`, `pending`): jede Meta-Aenderung legt bei
+//!   `xmp_write` einen Auftrag `pending_writes('xmp')` an bzw. startet seine
+//!   Entprellung neu (nie auf Karten, A47). Der Writer wartet bis zur
+//!   naechsten Faelligkeit (2 s) und reicht faellige Auftraege eingehaengter,
+//!   nicht fehlender Bilder an den Pool (`dispatch_xmp`); das Ergebnis
+//!   (`XmpDone`) merkt `xmp_name`/`xmp_mtime_ns` bzw. zaehlt nur. Fremd
+//!   geaenderte XMP-Dateien liest `lumen-sidecar` (`CheckXmp`), angewandt
+//!   werden sie mit `xmp::apply_sync`.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, sync_channel};
+use std::time::Duration;
 
 use lumen_core::edit_state::ImageEditState;
 use lumen_core::library::meta::ImageMetaPatch;
@@ -86,6 +95,7 @@ use crate::thumbs::{
 };
 use crate::volumes::{VolumeInfo, VolumeKind, VolumeStatus, dedupe_identities, resolve_path};
 use crate::watch::{WatchMsg, WatchRoot};
+use crate::xmp::{LabelLang, XMP_DEBOUNCE_MS, XmpOutcome, XmpRead, XmpTarget, XmpTask};
 use crate::{CORRUPT_TEXT, DISK_FULL_TEXT, MISSING_IMAGE_TEXT, NOT_OPEN_TEXT, OpenError};
 
 /// IDs je Statement.
@@ -329,6 +339,23 @@ pub(crate) enum CatalogCmd {
         path: PathBuf,
         reply: SyncSender<Option<ImageId>>,
     },
+    /// XMP schreiben an/aus (`import.xmp_write`, A74).
+    SetXmpWrite(bool),
+    /// Sprache neuer XMP-Labels (`import.xmp_label_names`, A62).
+    SetXmpLabelLang(LabelLang),
+    /// Ergebnis eines XMP-Schreibauftrags aus dem Pool.
+    XmpDone {
+        id: ImageId,
+        created_at: i64,
+        outcome: XmpOutcome,
+    },
+    /// Ziele eines XMP-Abgleichs (fuer `lumen-sidecar`).
+    XmpTargets {
+        ids: Vec<ImageId>,
+        reply: SyncSender<Vec<XmpTarget>>,
+    },
+    /// Gelesene fremde XMP-Dateien anwenden (`xmp::apply_sync`).
+    ApplyXmp(Vec<(ImageId, XmpRead)>),
     /// Antwortet, sobald alles davor abgearbeitet ist.
     Barrier(SyncSender<()>),
     /// Testhaken: der naechste Schreibvorgang scheitert mit diesem Code.
@@ -405,6 +432,17 @@ pub(crate) struct Writer {
     max_1600: Option<u64>,
     /// Letzter Fokus-Abgleich der Baeume (ms UTC, A29).
     last_focus: Option<i64>,
+    /// `import.xmp_write` (Standard an, O1 = b; gespiegelt in `Jobs`).
+    xmp_write: bool,
+    /// Sprache neuer XMP-Labels.
+    xmp_lang: LabelLang,
+    /// Bilder mit XMP-Auftrag im Pool.
+    xmp_in_flight: HashSet<ImageId>,
+    /// XMP-Auftraege neu ansehen (nach Meta-Aenderung, Volume-Wechsel,
+    /// Ergebnis, Einstellung).
+    xmp_dirty: bool,
+    /// Naechster faelliger XMP-Auftrag (ms UTC).
+    xmp_next_due: Option<i64>,
 }
 
 impl Writer {
@@ -432,12 +470,39 @@ impl Writer {
             catalog_uuid: String::new(),
             max_1600: None,
             last_focus: None,
+            xmp_write: true,
+            xmp_lang: LabelLang::De,
+            xmp_in_flight: HashSet::new(),
+            xmp_dirty: false,
+            xmp_next_due: None,
         }
     }
 
     pub(crate) fn run(mut self, rx: Receiver<CatalogCmd>) {
         self.open();
-        while let Ok(cmd) = rx.recv() {
+        loop {
+            if self.xmp_dirty {
+                self.dispatch_xmp();
+            }
+            // Ohne faelligen XMP-Auftrag blockierend warten, sonst bis zur
+            // Faelligkeit (Entprellung 2 s, Task 19).
+            let cmd = match self.xmp_next_due {
+                None => match rx.recv() {
+                    Ok(c) => c,
+                    Err(_) => break,
+                },
+                Some(due) => {
+                    let wait = u64::try_from((due - now_ms()).clamp(0, 60_000)).unwrap_or(0);
+                    match rx.recv_timeout(Duration::from_millis(wait)) {
+                        Ok(c) => c,
+                        Err(RecvTimeoutError::Timeout) => {
+                            self.xmp_dirty = true;
+                            continue;
+                        }
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            };
             if !self.handle(cmd) {
                 break;
             }
@@ -498,8 +563,20 @@ impl Writer {
             CatalogCmd::Shutdown => return false,
             CatalogCmd::SetMeta { ids, patch, req } => {
                 let ids = dedupe(ids);
-                match self.write(|c, f| set_meta(c, f, &ids, &patch)) {
+                let xmp = self.xmp_write;
+                match self.write(|c, f| {
+                    let changed = set_meta(c, f, &ids, &patch)?;
+                    if changed && xmp {
+                        // Entprellt 2 s nach der letzten Aenderung (Task 19);
+                        // nie auf Karten (A47, in `mark_xmp`).
+                        pending::mark_xmp(c, &ids, now_ms())?;
+                    }
+                    Ok(changed)
+                }) {
                     Ok(changed) => {
+                        if changed && xmp {
+                            self.xmp_dirty = true;
+                        }
                         self.sink.send(CatalogEvent::MetaDone {
                             req,
                             result: Ok(()),
@@ -870,6 +947,7 @@ impl Writer {
                 };
                 if let Some(scope) = scope {
                     self.retry_pending(&scope);
+                    self.xmp_dirty = true;
                 }
                 self.reconcile_trees(reason);
             }
@@ -988,6 +1066,43 @@ impl Writer {
             }
             CatalogCmd::InsertFromWatcher { path, reply } => {
                 let _ = reply.send(self.insert_from_watcher(&path));
+            }
+            CatalogCmd::SetXmpWrite(on) => self.set_xmp_write(on),
+            CatalogCmd::SetXmpLabelLang(lang) => self.xmp_lang = lang,
+            CatalogCmd::XmpDone {
+                id,
+                created_at,
+                outcome,
+            } => self.xmp_done(id, created_at, outcome),
+            CatalogCmd::XmpTargets { ids, reply } => {
+                let targets = match &self.conn {
+                    Some(conn) if !self.corrupt.load(Ordering::SeqCst) => {
+                        let online = |v: VolumeId| self.volume_is_online(v);
+                        pending::xmp_targets(conn, &ids, &online).unwrap_or_default()
+                    }
+                    _ => Vec::new(),
+                };
+                let _ = reply.send(targets);
+            }
+            CatalogCmd::ApplyXmp(reads) => {
+                match self.write(|c, f| {
+                    check_fault(f)?;
+                    let tx = c.unchecked_transaction()?;
+                    let mut changed = Vec::new();
+                    for (id, read) in &reads {
+                        if crate::xmp::apply_sync(&tx, *id, read)? {
+                            changed.push(*id);
+                        }
+                    }
+                    tx.commit()?;
+                    Ok(changed)
+                }) {
+                    Ok(changed) if !changed.is_empty() => {
+                        self.sink.send(CatalogEvent::ImagesChanged(changed));
+                    }
+                    Ok(_) => {}
+                    Err(msg) => self.sink.send(CatalogEvent::Error(msg)),
+                }
             }
             CatalogCmd::Barrier(reply) => {
                 let _ = reply.send(());
@@ -1214,6 +1329,8 @@ impl Writer {
                 .map(|s| s.id)
                 .collect();
             self.status = Some(status);
+            // Volume da bzw. weg: liegengebliebene XMP-Auftraege neu ansehen.
+            self.xmp_dirty = true;
             self.clean_tmp_once();
             self.update_watch();
             if !newly.is_empty() {
@@ -1301,8 +1418,9 @@ impl Writer {
         })
     }
 
-    /// Erster Volume-Stand nach dem Oeffnen: alte `.lumen-tmp-*` in den
-    /// Ordnern eingehaengter Nicht-Karten-Volumes loeschen (A26), auf einem
+    /// Erster Volume-Stand nach dem Oeffnen: alte `.lumen-tmp-*` (A26) und
+    /// alte Temp-Dateien von `.lumen`/XMP (`.<name>.xmp.<pid>.<n>.tmp`, A62)
+    /// in den Ordnern eingehaengter Nicht-Karten-Volumes loeschen, auf einem
     /// eigenen Thread.
     fn clean_tmp_once(&mut self) {
         if self.tmp_cleaned {
@@ -1336,7 +1454,13 @@ impl Writer {
             dirs.push(r);
         }
         self.jobs.spawn_task("lumen-tmp-clean", move || {
-            card_import::clean_tmp(&dirs, std::time::SystemTime::now());
+            let now = std::time::SystemTime::now();
+            card_import::clean_tmp(&dirs, now);
+            // Liegengebliebene Temp-Dateien von `.lumen`/XMP (A62, nur
+            // Katalog-Ordner).
+            for d in &dirs {
+                lumen_sidecar::cleanup_temp(d, now);
+            }
         });
     }
 
@@ -1528,6 +1652,127 @@ impl Writer {
                 self.sink.send(CatalogEvent::Error(msg));
             }
         }
+    }
+
+    // ------------------------------------------------------------ XMP
+
+    /// `import.xmp_write`: aus verwirft alle offenen Auftraege (laufende
+    /// Pool-Auftraege schreiben nicht mehr), an schreibt nichts rueckwirkend
+    /// (A74).
+    fn set_xmp_write(&mut self, on: bool) {
+        self.xmp_write = on;
+        self.jobs.xmp_write.store(on, Ordering::SeqCst);
+        if !on {
+            self.xmp_next_due = None;
+            if let Err(msg) = self.write(|c, _| Ok(pending::clear_all_xmp(c)?)) {
+                self.sink.send(CatalogEvent::Error(msg));
+            }
+        }
+    }
+
+    /// Ergebnis eines XMP-Schreibauftrags (nur Zaehler, nie ein Fehler an
+    /// die App: XMP gehoert neben das Foto, kein Ausweichordner).
+    fn xmp_done(&mut self, id: ImageId, created_at: i64, outcome: XmpOutcome) {
+        self.xmp_in_flight.remove(&id);
+        self.xmp_dirty = true;
+        let now = now_ms();
+        let r = self.write(|c, _| {
+            match &outcome {
+                XmpOutcome::Written { name, mtime_ns } => {
+                    c.prepare_cached(
+                        "UPDATE images SET xmp_name = ?2, xmp_mtime_ns = ?3 WHERE id = ?1",
+                    )?
+                    .execute(params![id.0, name, mtime_ns])?;
+                    pending::xmp_done(c, id, created_at)?;
+                }
+                XmpOutcome::NotOwner | XmpOutcome::Unexpected | XmpOutcome::Unwritable => {
+                    pending::xmp_done(c, id, created_at)?;
+                }
+                XmpOutcome::Retry => {
+                    if pending::xmp_retry_later(c, id, created_at, now)? {
+                        return Ok(true);
+                    }
+                }
+                XmpOutcome::Cancelled => {}
+            }
+            Ok(false)
+        });
+        let gave_up = match r {
+            Ok(g) => g,
+            Err(msg) => {
+                self.sink.send(CatalogEvent::Error(msg));
+                false
+            }
+        };
+        self.jobs.note_xmp(|s| match outcome {
+            XmpOutcome::Written { .. } => s.written += 1,
+            XmpOutcome::NotOwner => s.not_owner += 1,
+            XmpOutcome::Unexpected => s.unexpected += 1,
+            XmpOutcome::Unwritable => s.unwritable += 1,
+            XmpOutcome::Retry if gave_up => s.unwritable += 1,
+            XmpOutcome::Retry | XmpOutcome::Cancelled => {}
+        });
+    }
+
+    /// Faellige XMP-Auftraege eingehaengter, nicht fehlender Bilder an den
+    /// Pool; merkt die naechste Faelligkeit. Wie `retry_pending` ohne
+    /// Volume-Stand nichts, nie bei Beschaedigung.
+    fn dispatch_xmp(&mut self) {
+        self.xmp_dirty = false;
+        self.xmp_next_due = None;
+        if !self.xmp_write || self.corrupt.load(Ordering::SeqCst) {
+            return;
+        }
+        let (Some(conn), Some(status)) = (&self.conn, &self.status) else {
+            return;
+        };
+        let online: HashSet<VolumeId> = status.iter().filter(|s| s.online).map(|s| s.id).collect();
+        let now = now_ms();
+        let in_flight = &self.xmp_in_flight;
+        let picked = (|| -> rusqlite::Result<(Vec<pending::XmpEntry>, Option<i64>)> {
+            let mut next: Option<i64> = None;
+            let mut start = Vec::new();
+            for e in pending::xmp_entries(conn)? {
+                if e.is_card {
+                    pending::xmp_done(conn, e.id, e.created_at)?;
+                    continue;
+                }
+                if in_flight.contains(&e.id) || e.missing || !online.contains(&e.volume) {
+                    continue;
+                }
+                let due = e.created_at.saturating_add(XMP_DEBOUNCE_MS);
+                // Uhr zurueckgestellt (created_at weit in der Zukunft): faellig.
+                let clock_back = e.created_at > now.saturating_add(XMP_DEBOUNCE_MS);
+                if due > now && !clock_back {
+                    next = Some(next.map_or(due, |n| n.min(due)));
+                    continue;
+                }
+                pending::xmp_attempt(conn, e.id)?;
+                start.push(e);
+            }
+            Ok((start, next))
+        })();
+        let (start, next) = match picked {
+            Ok(p) => p,
+            Err(e) => {
+                let msg = self.sqlite_text(&e);
+                self.sink.send(CatalogEvent::Error(msg));
+                return;
+            }
+        };
+        for e in start {
+            self.xmp_in_flight.insert(e.id);
+            self.jobs.enqueue_xmp(XmpTask {
+                id: e.id,
+                created_at: e.created_at,
+                photo: e.photo,
+                rating: e.rating,
+                flag: crate::schema::flag_from_sql(&e.flag).unwrap_or_default(),
+                label: crate::schema::label_from_sql(e.label.as_deref()).flatten(),
+                lang: self.xmp_lang,
+            });
+        }
+        self.xmp_next_due = next;
     }
 
     // ------------------------------------------------- Watcher und Abgleich

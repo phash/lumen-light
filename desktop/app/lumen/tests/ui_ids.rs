@@ -242,6 +242,8 @@ const KARTE: &[&str] = &[
 ];
 /// N6 Watcher (Task 18): Banner bei inotify-Grenze (`tests/library_states.rs`).
 const WATCHER: &[&str] = &[ids::WATCH_LIMIT];
+/// N6 XMP (Task 19): Menue-Haekchen (`tests/library_sources.rs`).
+const XMP: &[&str] = &[ids::SETTINGS_XMP_WRITE];
 
 #[test]
 fn ids_vollstaendig_abgedeckt() {
@@ -275,6 +277,7 @@ fn ids_vollstaendig_abgedeckt() {
         BIB_EDITOR,
         KARTE,
         WATCHER,
+        XMP,
     ] {
         for id in liste {
             assert!(abgedeckt.insert(id), "{id} doppelt in den Szenarien");
@@ -1199,6 +1202,15 @@ fn ids_watcher() {
     t.step();
     t.step();
     t.pruefe(WATCHER);
+}
+
+#[test]
+fn ids_xmp_haekchen() {
+    let (mut t, _fake) = bibliothek_offen(2, |_| {});
+    by_test_id(&t.h, Menu::Library.test_id()).click();
+    t.step();
+    t.step();
+    t.pruefe(XMP);
 }
 
 #[test]

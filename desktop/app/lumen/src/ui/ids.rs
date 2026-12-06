@@ -228,6 +228,8 @@ test_ids! {
     REMOVE_SELECTED_DIALOG = "remove-selected-dialog";
     REMOVE_SELECTED_CONFIRM = "remove-selected-confirm";
     REMOVE_SELECTED_CANCEL = "remove-selected-cancel";
+    /// Menue-Haekchen „Bewertungen in XMP schreiben“ (N6 Task 19, O1 = b).
+    SETTINGS_XMP_WRITE = "settings-xmp-write";
     // Bibliothek <-> Editor (N6 Task 16, Spec „Begleitdatei“ / A22).
     /// Banner „Dieses Bild ist nicht im Katalog.“ (lose Datei).
     CATALOG_ADD_FOLDER_BANNER = "catalog-add-folder-banner";

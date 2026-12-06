@@ -10,8 +10,9 @@
 //!    `plugin_meta`), Begleitdatei `.lumen` (`sidecar_sync::read_for_import`,
 //!    Ausweichordner-Index einmal je Import), eingebettetes Vorschaubild 400
 //!    (`thumb_from_src`, Task 10: RAW-Vorschau bzw. das Bild selbst, Signatur
-//!    aus `stat`); Ergebnisse je 256 bzw. 50 ms an den Writer. XMP (Task 19)
-//!    haengt an der Nahtstelle `Phase2Extra`. Nach Phase 2 gehen die
+//!    aus `stat`), XMP (Task 19: `<base>.xmp`, wenn das Bild ihr Eigentuemer
+//!    ist, sonst `<name>.xmp`, A45; Ordnerinhalt einmal je Ordner und Import);
+//!    Ergebnisse je 256 bzw. 50 ms an den Writer. Nach Phase 2 gehen die
 //!    gefundenen `.lumen` an `lumen-sidecar` (Waisen, A19).
 //!
 //! Dazu die Pool-Auftraege fuer Vorschaubilder (`process_thumb`: 1600er bei
@@ -45,6 +46,7 @@ use crate::thumbs::{THUMB_EDGE, ThumbResult, ThumbScope, encode_thumb, src_sig_s
 use crate::volumes::VolumeKind;
 use crate::walk::{WalkEvent, walk};
 use crate::writer::CatalogCmd;
+use crate::xmp::{self, XmpRead};
 
 /// Zeilen je Buendel (Phase 1 und 2).
 pub(crate) const BUNDLE: usize = 256;
@@ -67,26 +69,19 @@ pub(crate) enum Target {
 
 // ------------------------------------------------------------ Phase 2
 
-/// Naht fuer `.lumen`- und XMP-Lesen in Phase 2 (Tasks 9/19); heute ohne
-/// Wirkung.
-pub(crate) trait Phase2Extra: Send + Sync {
-    fn after_meta(&self, _item: &MetaItem, _src: &RawSource) {}
-}
-
-struct NoExtra;
-impl Phase2Extra for NoExtra {}
-
 /// Gemeinsame Werkzeuge der Pool-Threads.
 pub(crate) struct Phase2Ctx {
     /// Austauschbar fuer Tests (`Catalog::__set_decoders`).
     decoders: Mutex<Arc<DecoderRegistry>>,
     meta: MetadataRegistry,
-    extra: Box<dyn Phase2Extra>,
     /// Datenordner (Ausweichordner der Begleitdateien).
     data_dir: PathBuf,
     /// Index des Ausweichordners (`sidecar_sync::index_fallback`), neu je
     /// Import bzw. Fortsetzen.
     fallback: Mutex<Arc<HashMap<PathBuf, PathBuf>>>,
+    /// Ordnerinhalte fuer den XMP-Eigentuemer (A45), neu je Import bzw.
+    /// Fortsetzen; `None` = nicht lesbar.
+    dirs: Mutex<HashMap<PathBuf, Option<Arc<Vec<String>>>>>,
 }
 
 impl Phase2Ctx {
@@ -94,9 +89,9 @@ impl Phase2Ctx {
         Self {
             decoders: Mutex::new(Arc::new(DecoderRegistry::with_builtin())),
             meta: MetadataRegistry::with_builtin(),
-            extra: Box::new(NoExtra),
             data_dir,
             fallback: Mutex::new(Arc::new(HashMap::new())),
+            dirs: Mutex::new(HashMap::new()),
         }
     }
 
@@ -114,6 +109,32 @@ impl Phase2Ctx {
     pub(crate) fn refresh_fallback(&self) {
         let index = Arc::new(sidecar_sync::index_fallback(&self.data_dir));
         *self.fallback.lock().unwrap_or_else(PoisonError::into_inner) = index;
+        self.dirs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
+    /// XMP-Datei des Fotos lesen (A45); `None` = keine.
+    fn read_xmp(&self, photo: &Path) -> Option<XmpRead> {
+        let mut names = |dir: &Path| {
+            if let Some(l) = self
+                .dirs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(dir)
+            {
+                return l.clone();
+            }
+            let l = xmp::dir_names(dir).ok().map(Arc::new);
+            self.dirs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(dir.to_path_buf(), l.clone());
+            l
+        };
+        let path = xmp::locate(photo, &mut names)?;
+        xmp::read_file(&path).map(|(r, _)| r)
     }
 
     /// `len` = Groesse des Fotos (`None`: nicht lesbar, keine Begleitdatei).
@@ -153,6 +174,8 @@ pub(crate) struct MetaRow {
     pub sidecar: ImportSidecar,
     /// Eingebettetes Vorschaubild 400 (Task 10).
     pub thumb: Option<ThumbResult>,
+    /// Gelesene XMP-Datei (Task 19).
+    pub xmp: Option<XmpRead>,
 }
 
 impl MetaRow {
@@ -176,6 +199,7 @@ impl MetaRow {
             plugin: Vec::new(),
             sidecar: ImportSidecar::None,
             thumb: None,
+            xmp: None,
         }
     }
 }
@@ -270,6 +294,7 @@ pub(crate) fn process_item(
     let Some(format) = detect_format(src.head(), &src.ext()) else {
         let mut row = MetaRow::leer(item.id, "unknown");
         row.sidecar = ctx.read_sidecar(&item.path, len);
+        row.xmp = ctx.read_xmp(&item.path);
         return MetaOutcome::Done(Box::new(row));
     };
     let refined = refine_format(format, &src);
@@ -306,8 +331,8 @@ pub(crate) fn process_item(
     }
     let thumb =
         sig.and_then(|sig| thumb_from_src(&decoders, item.id, &src, raw, sig, THUMB_EDGE, &cx));
-    ctx.extra.after_meta(item, &src);
     let sidecar = ctx.read_sidecar(&item.path, len);
+    let xmp = ctx.read_xmp(&item.path);
     MetaOutcome::Done(Box::new(MetaRow {
         id: item.id,
         format,
@@ -326,6 +351,7 @@ pub(crate) fn process_item(
         plugin,
         sidecar,
         thumb,
+        xmp,
     }))
 }
 
@@ -1356,6 +1382,10 @@ pub(crate) fn store_meta(
                     }
                 }
                 sidecar_sync::apply(&tx, m.id, &m.sidecar, false, now)?;
+                // XMP beim Import: nur Felder mit Katalog-Standardwert.
+                if let Some(x) = &m.xmp {
+                    xmp::apply_import(&tx, m.id, x)?;
+                }
                 changed.push(m.id);
             }
             MetaOutcome::Failed { id, format, .. } => {

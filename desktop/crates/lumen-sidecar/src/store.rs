@@ -44,6 +44,8 @@ pub const MAX_SIDECAR_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Eigene Temp-Dateien, die aelter sind, gelten als liegen geblieben.
 const TEMP_MAX_AGE: Duration = Duration::from_secs(10 * 60);
+/// Endung der XMP-Dateien, die der Katalog schreibt (N6 Task 19).
+const XMP_EXT: &str = ".xmp";
 
 /// Stand einer Begleitdatei auf der Platte (zuletzt gelesen oder
 /// geschrieben). Gleich = unveraendert.
@@ -138,8 +140,9 @@ pub fn ensure_fallback_dir(data_dir: &Path) -> io::Result<PathBuf> {
     Ok(dir)
 }
 
-/// Loescht in `dir` eigene Temp-Dateien (`.*.lumen.<pid>.<zaehler>.tmp`),
-/// die aelter als 10 Minuten sind. Andere Dateien bleiben. Liefert die Zahl
+/// Loescht in `dir` eigene Temp-Dateien (`.*.lumen.<pid>.<zaehler>.tmp`,
+/// seit N6 auch `.*.xmp.<pid>.<zaehler>.tmp` der XMP-Schreibvorgaenge des
+/// Katalogs, A62), die aelter als 10 Minuten sind. Andere Dateien bleiben. Liefert die Zahl
 /// der geloeschten Dateien.
 pub fn cleanup_temp(dir: &Path, now: SystemTime) -> usize {
     let Ok(rd) = std::fs::read_dir(dir) else {
@@ -166,7 +169,7 @@ pub fn cleanup_temp(dir: &Path, now: SystemTime) -> usize {
     removed
 }
 
-/// `.<stamm>.lumen.<ziffern>.<ziffern>.tmp`
+/// `.<stamm>.lumen.<ziffern>.<ziffern>.tmp` bzw. `.<stamm>.xmp.<ziffern>.<ziffern>.tmp`
 fn is_own_temp(name: &str) -> bool {
     let Some(rest) = name.strip_prefix('.').and_then(|r| r.strip_suffix(".tmp")) else {
         return false;
@@ -175,7 +178,12 @@ fn is_own_temp(name: &str) -> bool {
         |s: Option<&str>| s.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()));
     let mut it = rest.rsplitn(3, '.');
     let (counter, pid, stem) = (it.next(), it.next(), it.next());
-    digits(counter) && digits(pid) && stem.is_some_and(|s| s.len() > EXT.len() && s.ends_with(EXT))
+    let own_ext = |s: &str| {
+        [EXT, XMP_EXT]
+            .iter()
+            .any(|e| s.len() > e.len() && s.ends_with(e))
+    };
+    digits(counter) && digits(pid) && stem.is_some_and(own_ext)
 }
 
 /// Schreibt Begleitdateien und merkt sich schreibgeschuetzte Ordner.

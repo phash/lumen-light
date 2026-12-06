@@ -17,7 +17,8 @@
 //!   nie geloescht.
 //!
 //! Alle Datei-Lesevorgaenge ausser Phase 2 laufen auf dem Thread
-//! `lumen-sidecar` (`run`), nie auf dem Writer oder der UI.
+//! `lumen-sidecar` (`run`), nie auf dem Writer oder der UI; dort laeuft auch
+//! der XMP-Abgleich (`SidecarTask::CheckXmp`, Task 19, `xmp::check`).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -228,6 +229,12 @@ pub(crate) enum SidecarTask {
     },
     /// `.lumen`-Dateien, deren Foto beim Durchlauf fehlen koennte (Waisen).
     Orphans(Vec<PathBuf>),
+    /// XMP-Abgleich dieser Bilder (Task 19: Watcher, Abgleich, Testhaken);
+    /// `done` wie bei `Check`.
+    CheckXmp {
+        ids: Vec<ImageId>,
+        done: Option<SyncSender<()>>,
+    },
 }
 
 /// Ziel eines Abgleichs (vom Writer: nur eingehaengte, nicht fehlende
@@ -289,6 +296,25 @@ fn handle(jobs: &Jobs, task: SidecarTask) {
                 orphan(jobs, &p);
             }
         }
+        SidecarTask::CheckXmp { ids, done } => {
+            check_xmp(jobs, ids);
+            if let Some(d) = done {
+                let _ = d.send(());
+            }
+        }
+    }
+}
+
+/// XMP-Abgleich: Ziele vom Writer, geaenderte fremde Dateien lesen, Ergebnis
+/// an den Writer (`ApplyXmp`).
+fn check_xmp(jobs: &Jobs, ids: Vec<ImageId>) {
+    let Some(targets) = crate::import::ask(jobs, |reply| CatalogCmd::XmpTargets { ids, reply })
+    else {
+        return;
+    };
+    let reads = crate::xmp::check(targets, &jobs.own, &jobs.xmp_stats);
+    if !reads.is_empty() {
+        let _ = jobs.writer.send(CatalogCmd::ApplyXmp(reads));
     }
 }
 

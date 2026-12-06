@@ -49,6 +49,7 @@ use lumen_raw::{DecoderRegistry, OpenOptions, RawError, SourceFormat, proxy_long
 use lumen_sidecar::{Fingerprint, Loaded, SidecarStore};
 
 use lumen_catalog::events::StoredSidecar;
+use lumen_catalog::xmp::LabelLang;
 use lumen_catalog::{CatalogEvent, ImageId, VolumeKind};
 use lumen_core::sched::CpuBudget;
 
@@ -608,6 +609,10 @@ impl<R: Renderer> LumenApp<R> {
         let cpu = if let Some(c) = &deps.catalog {
             let b = system_cpu_budget();
             c.set_cpu(b);
+            // XMP-Einstellungen (N6 Task 19); der Katalog startet mit „an“
+            // und Deutsch, gesendet wird trotzdem immer (eindeutig).
+            c.set_xmp_write(settings.import.xmp_write);
+            c.set_xmp_label_lang(settings.import.xmp_label_lang);
             b
         } else {
             CpuBudget::new(1, 1)
@@ -726,14 +731,45 @@ impl<R: Renderer> LumenApp<R> {
 
     /// Uebernimmt geladene Einstellungen; `path` = Ziel fuers Schreiben.
     pub fn set_settings(&mut self, s: Settings, path: Option<PathBuf>) {
+        let alt = (
+            self.settings.import.xmp_write,
+            self.settings.import.xmp_label_lang,
+        );
         self.settings = s;
         self.settings_writer = SettingsWriter::new(path, self.clock.clone());
+        self.sync_xmp_settings(alt);
     }
 
     /// Aendert die Einstellungen und merkt sie zum entprellten Schreiben vor.
     pub fn update_settings(&mut self, f: impl FnOnce(&mut Settings)) {
+        let alt = (
+            self.settings.import.xmp_write,
+            self.settings.import.xmp_label_lang,
+        );
         f(&mut self.settings);
         self.settings_writer.changed(&self.settings);
+        self.sync_xmp_settings(alt);
+    }
+
+    /// Reicht geaenderte XMP-Einstellungen (`import.xmp_write`,
+    /// `import.xmp_label_names`) an den Katalog weiter (N6 Task 19).
+    fn sync_xmp_settings(&self, alt: (bool, LabelLang)) {
+        let Some(c) = &self.catalog else {
+            return;
+        };
+        if alt.0 != self.settings.import.xmp_write {
+            c.set_xmp_write(self.settings.import.xmp_write);
+        }
+        if alt.1 != self.settings.import.xmp_label_lang {
+            c.set_xmp_label_lang(self.settings.import.xmp_label_lang);
+        }
+    }
+
+    /// Menue „Bibliothek → Bewertungen in XMP schreiben“ (Haekchen, O1 = b):
+    /// Einstellung umschalten, speichern, an den Katalog (aus verwirft offene
+    /// Auftraege, an schreibt nichts rueckwirkend, A74).
+    fn toggle_xmp_write(&mut self) {
+        self.update_settings(|s| s.import.xmp_write = !s.import.xmp_write);
     }
 
     /// Freischaltung der Befehle: `selection` = Bild offen (auch HE),
@@ -798,6 +834,7 @@ impl<R: Renderer> LumenApp<R> {
                 }
             }
             cmd::LIBRARY_RESCAN => self.rescan_source(),
+            cmd::LIBRARY_TOGGLE_XMP_WRITE => self.toggle_xmp_write(),
             cmd::LIBRARY_REMOVE_SELECTED => {
                 let ids: Vec<ImageId> = self
                     .library
@@ -4346,6 +4383,11 @@ impl<R: Renderer> LumenApp<R> {
                 can_undo: self.state.can_undo(),
                 can_redo: self.state.can_redo(),
             },
+        )
+        .with_checked(
+            cmd::LIBRARY_TOGGLE_XMP_WRITE,
+            self.settings.import.xmp_write,
+            ids::SETTINGS_XMP_WRITE,
         )
     }
 

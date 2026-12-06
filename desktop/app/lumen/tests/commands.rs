@@ -137,6 +137,7 @@ fn alle_builtins_registriert() {
         .chain(panel_cmd::ALL.iter())
         .chain(BIBLIOTHEK.iter())
         .chain(MENU_BIBLIOTHEK.iter())
+        .chain([cmd::LIBRARY_TOGGLE_XMP_WRITE].iter())
         .copied()
         .collect();
     for id in MENU_BIBLIOTHEK {
@@ -148,6 +149,11 @@ fn alle_builtins_registriert() {
         bus.get(cmd::IMPORT_ADD_FOLDER).unwrap().context,
         CommandContext::Global
     );
+    // XMP-Haekchen (Task 19): Einstellung im Menue „Bibliothek“, global.
+    let xmp = bus.get(cmd::LIBRARY_TOGGLE_XMP_WRITE).unwrap();
+    assert_eq!(xmp.context, CommandContext::Global);
+    assert_eq!(xmp.menu_path, Some(strings::MENU_LIBRARY));
+    assert_eq!(xmp.title, "Bewertungen in XMP schreiben");
     // Kamera-Import: global, aber nur mit erkannter Karte.
     assert_eq!(
         bus.get(cmd::IMPORT_CARD).unwrap().context,
@@ -323,7 +329,11 @@ fn menue_pfade() {
     // N6 Task 15: Menue „Bibliothek“.
     assert_eq!(
         menu(strings::MENU_LIBRARY),
-        [cmd::LIBRARY_RESCAN, cmd::LIBRARY_REMOVE_SELECTED]
+        [
+            cmd::LIBRARY_RESCAN,
+            cmd::LIBRARY_REMOVE_SELECTED,
+            cmd::LIBRARY_TOGGLE_XMP_WRITE
+        ]
     );
     assert!(menu(strings::MENU_PLUGINS).is_empty());
     assert_eq!(
@@ -351,7 +361,7 @@ fn menue_pfade() {
     assert_eq!(titel(cmd::VIEW_EDITOR), strings::CMD_VIEW_EDITOR);
     assert_eq!(titel(cmd::IMPORT_ADD_FOLDER), strings::MENU_FILE_ADD_FOLDER);
     assert_eq!(titel(cmd::IMPORT_CARD), strings::MENU_FILE_IMPORT_CARD);
-    assert_eq!(im_menue, 19);
+    assert_eq!(im_menue, 20);
 }
 
 #[test]
@@ -421,7 +431,7 @@ fn menue_folgt_dem_bus() {
                 erwartet.push((x.title, x.enabled));
             }
         }
-        assert_eq!(erwartet.len(), 19);
+        assert_eq!(erwartet.len(), 20);
         // Gezeichnet: genau diese Eintraege mit dieser Freischaltung.
         let mut harness = common::harness_ui(|ui| {
             for m in Menu::ALL {
