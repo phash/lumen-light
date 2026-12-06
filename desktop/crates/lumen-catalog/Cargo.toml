@@ -8,10 +8,12 @@ description = "Zentraler SQLite-Katalog der Desktop-App (N6): Schema, Oeffnen, S
 
 [dependencies]
 lumen-core.workspace = true
+lumen-raw.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
 insta.workspace = true
-sha2.workspace = true

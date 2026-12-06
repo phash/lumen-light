@@ -5,15 +5,37 @@
 //! Oeffnen, Sperre, Migrationen, Sicherung) in `db`, Kennungen in `ids`.
 //! Task 3: Spalten-Abbildungen und `ImageRow` in `schema`, Bibliotheks-
 //! Abfragen (Quelle, Filter, Sortierung, Sticky, Zeilen holen) in `query`.
+//! Task 4: `Catalog` (Schreib-Thread `lumen-catalog-w`, Lese-Thread
+//! `lumen-catalog-read`), Ereignisse in `events`, Edit-Hash in `edit_hash`.
 
 use std::path::PathBuf;
 
+mod catalog;
 pub mod db;
+pub mod edit_hash;
+pub mod events;
 pub mod ids;
 pub mod query;
+mod reader;
 pub mod schema;
+mod writer;
 
+pub use catalog::{Catalog, WriteHold};
+pub use db::{CatalogPaths, OpenInfo};
+pub use events::{CatalogEvent, FolderNode};
 pub use ids::{FolderId, ImageId, ImportId, JobId, VolumeId};
+/// Weck-Rueckruf der App, derselbe Typ wie bei `lumen_raw::open_staged`.
+pub use lumen_raw::Notify;
+
+/// Fehlertext bei `SQLITE_FULL` (die App zeigt „Änderung nicht gespeichert:
+/// <Text>“).
+pub const DISK_FULL_TEXT: &str = "Kein Platz auf dem Datenträger.";
+/// Fehlertext nach Laufzeit-Beschaedigung (keine Schreibvorgaenge mehr).
+pub const CORRUPT_TEXT: &str = "Der Katalog ist beschädigt.";
+/// Fehlertext, solange der Katalog nicht offen ist.
+pub const NOT_OPEN_TEXT: &str = "Der Katalog ist nicht geöffnet.";
+/// Fehlertext, wenn ein Bild eines Stapels nicht mehr im Katalog steht.
+pub const MISSING_IMAGE_TEXT: &str = "Ein Bild ist nicht mehr im Katalog.";
 
 /// Fehler beim Oeffnen des Katalogs (Spec „Start, Katalog öffnen,
 /// Migration“). Die App bildet jede Variante auf eine eigene Fehlerseite ab.

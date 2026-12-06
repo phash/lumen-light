@@ -315,12 +315,18 @@ fn zustand<T>(r: &Row<'_>, idx: usize, f: fn(&str) -> Option<T>) -> rusqlite::Re
     f(&s).ok_or_else(|| bad(idx, Type::Text, &s))
 }
 
-/// Absoluter Pfad: Einhaengepunkt + `rel_path` ('/'-getrennt) + Dateiname.
-fn absolut(mount: &str, rel: &str, name: &str) -> PathBuf {
+/// Absoluter Ordnerpfad: Einhaengepunkt + `rel_path` ('/'-getrennt).
+pub(crate) fn ordner_pfad(mount: &str, rel: &str) -> PathBuf {
     let mut p = PathBuf::from(mount);
     for teil in rel.split('/').filter(|t| !t.is_empty()) {
         p.push(teil);
     }
+    p
+}
+
+/// Absoluter Pfad: Einhaengepunkt + `rel_path` ('/'-getrennt) + Dateiname.
+fn absolut(mount: &str, rel: &str, name: &str) -> PathBuf {
+    let mut p = ordner_pfad(mount, rel);
     p.push(name);
     p
 }

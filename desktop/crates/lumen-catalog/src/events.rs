@@ -1,0 +1,108 @@
+//! Ereignisse des Katalogs an die App (`Catalog::poll`, nur aus `logic()`).
+//! Jedes Ereignis weckt die App ueber `Notify` (genau ein Aufruf je
+//! Ereignis).
+
+use std::path::PathBuf;
+use std::sync::mpsc::Sender;
+
+use lumen_core::edit_state::ImageEditState;
+
+use crate::Notify;
+use crate::OpenError;
+use crate::db::OpenInfo;
+use crate::ids::{FolderId, ImageId, VolumeId};
+use crate::query::QueryResult;
+use crate::schema::ImageRow;
+
+/// Spaetere Tasks ergaenzen Varianten (Jobs, Volumes, Karten, Vorschaubilder,
+/// Watcher). `generation` = Generation der Abfrage (Plan: `gen`, in Edition
+/// 2024 reserviert, Ruling Task 3).
+#[derive(Clone, Debug, PartialEq)]
+pub enum CatalogEvent {
+    /// Katalog offen (auch nach `restore_backup`/`recreate`).
+    Opened(OpenInfo),
+    /// Oeffnen gescheitert; nach `Corrupt` sind `restore_backup`/`recreate`
+    /// moeglich.
+    OpenFailed(OpenError),
+    QueryDone(QueryResult),
+    /// Abfrage oder Seitenabruf gescheitert (`library-retry`).
+    QueryFailed {
+        generation: u64,
+        msg: String,
+    },
+    /// Zeilen in der Reihenfolge der angefragten IDs (unbekannte fehlen).
+    Rows {
+        generation: u64,
+        rows: Vec<ImageRow>,
+    },
+    /// Antwort auf `set_meta` und `remove_images`; `Err` = Text fuer
+    /// „Änderung nicht gespeichert: <Grund>“.
+    MetaDone {
+        req: u64,
+        result: Result<(), String>,
+    },
+    EditStored {
+        req: u64,
+        id: ImageId,
+        revision: i64,
+        edit_hash: [u8; 32],
+    },
+    /// Antwort auf `load_edit`; `revision` 0 = keine Zeile. Stand als `Box`
+    /// (sonst waere jedes Ereignis > 500 Byte, clippy `large_enum_variant`).
+    Edit {
+        req: u64,
+        id: ImageId,
+        state: Option<Box<ImageEditState>>,
+        revision: i64,
+    },
+    /// Neue Bilder im Katalog (Import, ab Task 8).
+    ImagesAdded,
+    /// Meta oder Bearbeitung dieser Bilder geaendert (jede erfolgreiche
+    /// Schreibaenderung; N7-Stapel-Undo haengt sich daran).
+    ImagesChanged(Vec<ImageId>),
+    ImagesRemoved(Vec<ImageId>),
+    /// Ordnerbaum (nach dem Oeffnen und nach Aenderungen der Zaehler).
+    Folders(Vec<FolderNode>),
+    /// `SQLITE_CORRUPT`/`SQLITE_NOTADB` im Betrieb: der Writer schreibt nicht
+    /// mehr, die App zeigt `catalog-corrupt`.
+    Corrupt,
+    Error(String),
+}
+
+/// Ein Ordner der Quellenleiste.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderNode {
+    pub id: FolderId,
+    pub parent: Option<FolderId>,
+    pub volume_id: VolumeId,
+    pub rel_path: String,
+    pub abs_path: PathBuf,
+    /// Letzter Pfadteil; Volume-Wurzel: Label bzw. Einhaengepunkt.
+    pub name: String,
+    /// Bilder im Teilbaum auf demselben Volume (wie `Source::Folder {
+    /// recursive: true }`).
+    pub count_recursive: usize,
+    pub is_root: bool,
+    /// Volume nicht eingehaengt (ab Task 5; bis dahin `false`).
+    pub offline: bool,
+}
+
+/// Ereignis-Senke beider Threads: senden, dann wecken.
+#[derive(Clone)]
+pub(crate) struct Sink {
+    tx: Sender<CatalogEvent>,
+    notify: Notify,
+}
+
+impl Sink {
+    pub(crate) fn new(tx: Sender<CatalogEvent>, notify: Notify) -> Self {
+        Self { tx, notify }
+    }
+
+    pub(crate) fn send(&self, ev: CatalogEvent) {
+        // Handle schon fallen gelassen: niemand hoert mehr zu.
+        if self.tx.send(ev).is_ok() {
+            (self.notify)();
+        }
+    }
+}
