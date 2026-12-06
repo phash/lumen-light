@@ -364,6 +364,58 @@ fn label_none_entfernt() {
     assert!(s(&neu).contains("xmp:Label=\"Approved\""));
 }
 
+/// Eigenschaft ohne einfachen Textwert: `xmp:Rating` als CDATA.
+const RATING_CDATA: &[u8] = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+ <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/">
+  <xmp:Rating><![CDATA[3]]></xmp:Rating>
+ </rdf:Description>
+</rdf:RDF></x:xmpmeta>"#;
+
+/// `xmp:Label` als `rdf:Alt` (Sprachalternativen).
+const LABEL_ALT: &[u8] = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+ <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/">
+  <xmp:Label><rdf:Alt><rdf:li xml:lang="x-default">Red</rdf:li></rdf:Alt></xmp:Label>
+ </rdf:Description>
+</rdf:RDF></x:xmpmeta>"#;
+
+/// `xmp:Label` mit `rdf:parseType`.
+const LABEL_PARSETYPE: &[u8] = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+ <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/">
+  <xmp:Label rdf:parseType="Literal">Red</xmp:Label>
+ </rdf:Description>
+</rdf:RDF></x:xmpmeta>"#;
+
+/// Leeres `xmp:Rating` mit `rdf:parseType="Resource"`.
+const RATING_PARSETYPE_LEER: &[u8] = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+ <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/">
+  <xmp:Rating rdf:parseType="Resource"/>
+ </rdf:Description>
+</rdf:RDF></x:xmpmeta>"#;
+
+/// `xmp:Rating` doppelt am selben Description (Attribut und Element).
+const DOPPELT: &[u8] = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+ <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="2">
+  <xmp:Rating>4</xmp:Rating>
+ </rdf:Description>
+</rdf:RDF></x:xmpmeta>"#;
+
+/// Aeltere Adobe-/exiftool-Form: ein `rdf:Description` je Namensraum,
+/// `xmp:Rating` erst am zweiten (Attributform).
+const ZWEITE_DESC_ATTR: &[u8] = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+ <rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/">
+  <dc:format>image/x-nikon-nef</dc:format>
+ </rdf:Description>
+ <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="4"/>
+</rdf:RDF></x:xmpmeta>"#;
+
+/// Wie oben, `xmp:Label` am zweiten Description als Element.
+const ZWEITE_DESC_ELEM: &[u8] = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+ <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="1"/>
+ <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/">
+  <xmp:Label>Blue</xmp:Label>
+ </rdf:Description>
+</rdf:RDF></x:xmpmeta>"#;
+
 #[test]
 fn unerwartet_nie_schreiben() {
     let ohne_desc = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"></rdf:RDF></x:xmpmeta>"#;
@@ -374,6 +426,13 @@ fn unerwartet_nie_schreiben() {
         ("ohne_description", &ohne_desc[..]),
         ("kaputt", &kaputt[..]),
         ("leer", &b""[..]),
+        ("rating_cdata", RATING_CDATA),
+        ("label_alt", LABEL_ALT),
+        ("label_parsetype", LABEL_PARSETYPE),
+        ("rating_parsetype_leer", RATING_PARSETYPE_LEER),
+        ("doppelt_attr_element", DOPPELT),
+        ("zweite_description_attr", ZWEITE_DESC_ATTR),
+        ("zweite_description_element", ZWEITE_DESC_ELEM),
     ] {
         let w = write_xmp(
             Some(b),

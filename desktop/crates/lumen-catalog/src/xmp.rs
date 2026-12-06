@@ -359,6 +359,10 @@ fn scan(bytes: &[u8]) -> Result<Scan, XmpError> {
     // Tiefe des ersten `rdf:Description` (Stapelhoehe nach seinem Start).
     let mut desc_depth: Option<usize> = None;
     let mut desc_done = false;
+    // Tiefe des ersten `rdf:Description` (bleibt nach seinem Ende stehen)
+    // und Tiefe eines gerade offenen spaeteren Geschwister-Description.
+    let mut first_depth: Option<usize> = None;
+    let mut later_depth: Option<usize> = None;
     // Offenes Kind-Element des Description (Name, Beginn, Inhaltsbeginn,
     // Leerraum davor).
     let mut open_child: Option<(String, usize, usize, usize)> = None;
@@ -400,6 +404,9 @@ fn scan(bytes: &[u8]) -> Result<Scan, XmpError> {
                     }
                 }
                 let depth = stack.len();
+                // Erstes Description schon geschlossen (vor den Zweigen
+                // unten auswerten: ein leeres erstes setzt `desc_done` hier).
+                let first_closed = desc_done;
                 if desc.is_none() && !desc_done && ns == NS_RDF && local == "Description" {
                     let mut bound = Vec::new();
                     let mut xmp_prefix = None;
@@ -446,10 +453,15 @@ fn scan(bytes: &[u8]) -> Result<Scan, XmpError> {
                         match al {
                             "Rating" if s.rating.is_none() => s.rating = Some(prop),
                             "Label" if s.label.is_none() => s.label = Some(prop),
+                            // Zweites Praefix fuer denselben Namensraum.
+                            "Rating" | "Label" => {
+                                return Err(unexpected(format!("xmp:{al} doppelt")));
+                            }
                             _ => {}
                         }
                     }
                     desc = Some(s);
+                    first_depth = Some(depth);
                     if is_empty {
                         desc_done = true;
                     } else {
@@ -464,6 +476,9 @@ fn scan(bytes: &[u8]) -> Result<Scan, XmpError> {
                     let ws_start = ws_run_start.unwrap_or(before);
                     if ns == NS_XMP {
                         s.xmp_child = true;
+                        if is_prop(local) {
+                            check_prop_elem(local, &attrs, s)?;
+                        }
                     }
                     if is_empty {
                         record_child(
@@ -478,12 +493,47 @@ fn scan(bytes: &[u8]) -> Result<Scan, XmpError> {
                 } else {
                     ws_run_start = None;
                 }
+                // Spaetere Geschwister-Descriptions (aeltere Adobe-/exiftool-
+                // Form, ein Description je Namensraum): traegt eines
+                // `xmp:Rating`/`xmp:Label`, stuende nach dem Schreiben ein
+                // zweiter Wert in der Datei (A20).
+                if first_closed
+                    && Some(depth) == first_depth
+                    && ns == NS_RDF
+                    && local == "Description"
+                {
+                    for a in &attrs {
+                        let (ap, al) = split_name(&a.name);
+                        if !ap.is_empty()
+                            && ap != "xmlns"
+                            && is_prop(al)
+                            && resolve(&stack, ap) == Some(NS_XMP)
+                        {
+                            return Err(unexpected(format!(
+                                "xmp:{al} an spaeterem rdf:Description"
+                            )));
+                        }
+                    }
+                    if !is_empty {
+                        later_depth = Some(depth);
+                    }
+                } else if later_depth.is_some_and(|d| depth == d + 1)
+                    && ns == NS_XMP
+                    && is_prop(local)
+                {
+                    return Err(unexpected(format!(
+                        "xmp:{local} an spaeterem rdf:Description"
+                    )));
+                }
                 if is_empty {
                     stack.pop();
                 }
             }
             Event::End(_) => {
                 let depth = stack.len();
+                if later_depth == Some(depth) {
+                    later_depth = None;
+                }
                 if let (Some(dd), Some(s)) = (desc_depth, desc.as_mut())
                     && !desc_done
                 {
@@ -494,7 +544,15 @@ fn scan(bytes: &[u8]) -> Result<Scan, XmpError> {
                         let ns = resolve(&stack, pfx).unwrap_or("").to_owned();
                         let raw = &text[content_start..before];
                         let content = if raw.contains('<') {
-                            // Verschachtelt (z. B. rdf:Alt): kein einfacher Wert.
+                            // Verschachtelt (z. B. rdf:Alt) bzw. CDATA: kein
+                            // einfacher Wert. Bei `xmp:Rating`/`xmp:Label`
+                            // fuegte das Schreiben sonst einen zweiten Wert
+                            // hinzu (A20).
+                            if ns == NS_XMP && is_prop(local) {
+                                return Err(unexpected(format!(
+                                    "xmp:{local} ohne einfachen Textwert"
+                                )));
+                            }
                             None
                         } else {
                             Some(unescape(raw))
@@ -543,6 +601,32 @@ fn scan(bytes: &[u8]) -> Result<Scan, XmpError> {
         return Err(unexpected("Element nicht geschlossen"));
     }
     desc.ok_or_else(|| unexpected("kein rdf:Description"))
+}
+
+/// `Rating` bzw. `Label` (die beiden Eigenschaften, die Lumen schreibt).
+fn is_prop(local: &str) -> bool {
+    matches!(local, "Rating" | "Label")
+}
+
+/// Kind-Element `xmp:Rating`/`xmp:Label` am ersten Description pruefen:
+/// nur einfacher Textwert (Attribute ausser Namensraum-Deklarationen und
+/// `xml:lang`, z. B. `rdf:parseType`/`rdf:resource`, sind unerwartet) und
+/// nicht doppelt.
+fn check_prop_elem(local: &str, attrs: &[Attr], s: &Scan) -> Result<(), XmpError> {
+    for a in attrs {
+        if a.name == "xmlns" || a.name.starts_with("xmlns:") || a.name == "xml:lang" {
+            continue;
+        }
+        return Err(unexpected(format!("xmp:{local} mit Attribut {}", a.name)));
+    }
+    let dup = match local {
+        "Rating" => s.rating.is_some(),
+        _ => s.label.is_some(),
+    };
+    if dup {
+        return Err(unexpected(format!("xmp:{local} doppelt")));
+    }
+    Ok(())
 }
 
 /// Kind-Element `xmp:Rating`/`xmp:Label` merken (nur das erste).
@@ -958,7 +1042,20 @@ pub(crate) fn read_file(path: &Path) -> Option<(XmpRead, Vec<u8>)> {
 
 /// Import (Phase 2): Name und mtime merken; Werte nur fuer Felder, die im
 /// Katalog noch den Standardwert haben. `true` = Meta geaendert.
+///
+/// Die Standardwert-Regel gilt nur fuer Bilder, die Lumen nie bewertet hat
+/// (`meta_changed_at IS NULL`). Laeuft Phase 2 fuer ein schon geaendertes
+/// Bild erneut (A28: Inhalt geaendert, Bewertung/Label/Markierung bleiben),
+/// gilt „letzte Aenderung gewinnt“ wie beim Abgleich (`apply_sync`), sonst
+/// holte eine alte XMP bewusst entfernte Werte zurueck.
 pub(crate) fn apply_import(conn: &Connection, id: ImageId, x: &XmpRead) -> rusqlite::Result<bool> {
+    let mc: Option<Option<i64>> = conn
+        .prepare_cached("SELECT meta_changed_at FROM images WHERE id = ?1")?
+        .query_row([id.0], |r| r.get(0))
+        .optional()?;
+    if matches!(mc, Some(Some(_))) {
+        return apply_sync(conn, id, x);
+    }
     conn.prepare_cached("UPDATE images SET xmp_name = ?2, xmp_mtime_ns = ?3 WHERE id = ?1")?
         .execute(params![id.0, x.name, x.mtime_ns])?;
     let Some(m) = x.meta else {

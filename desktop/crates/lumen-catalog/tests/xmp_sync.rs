@@ -310,9 +310,10 @@ fn einschalten_nicht_rueckwirkend() {
 fn import_nur_standardwerte_uebernommen() {
     let t = TempDir::new("xmp-import");
     let root = t.0.join("fotos");
-    let f = fotos(&root, &["A.NEF", "B.NEF", "C.NEF"]);
+    let f = fotos(&root, &["A.NEF", "B.NEF", "C.NEF", "D.NEF"]);
     datei(&root.join("B.xmp"), MINUS_EINS);
     datei(&root.join("C.xmp"), &xmp_mit(4, "Blau"));
+    datei(&root.join("D.xmp"), MINUS_EINS);
     let (cat, _fake, mut rest) = katalog(&t, Vec::new());
     cat.__watch_enabled(false);
     cat.set_xmp_write(false);
@@ -328,26 +329,75 @@ fn import_nur_standardwerte_uebernommen() {
         "SELECT xmp_name FROM images WHERE file_name = 'C.NEF'",
     );
     assert_eq!(xn.as_deref(), Some("C.xmp"));
-    // A hat in Lumen 2 Sterne; danach taucht eine (alte) XMP mit 5 Sternen
-    // und Label auf, das Foto aendert sich → Phase 2 liest neu: nur das
-    // Label (noch Standard) wird uebernommen.
+    // A und D hat Lumen geaendert (A: 2 Sterne, Label entfernt; D: nicht
+    // mehr abgelehnt). Danach tauchen XMP-Dateien auf, die Fotos aendern
+    // sich (A28) → Phase 2 liest neu. Das ist kein Import mehr: es gilt
+    // „letzte Aenderung gewinnt“ (xmp_newer), nicht die Standardwert-Regel.
     let a = id_von(&t.paths(), "A.NEF");
-    setze(&cat, &mut rest, a, sterne(2));
+    let d = id_von(&t.paths(), "D.NEF");
+    setze(&cat, &mut rest, a, sterne_label(2, ColorLabel::Green));
+    setze(
+        &cat,
+        &mut rest,
+        a,
+        ImageMetaPatch {
+            color_label: Some(None),
+            ..ImageMetaPatch::default()
+        },
+    );
+    setze(
+        &cat,
+        &mut rest,
+        d,
+        ImageMetaPatch {
+            flag: Some(ImageFlag::None),
+            ..ImageMetaPatch::default()
+        },
+    );
+    assert_eq!(meta(&t.paths(), "D.NEF"), (0, None, "none".to_owned()));
+    // A: alte XMP (1 h vor der Lumen-Aenderung) → Katalog bleibt.
     let ax = root.join("A.xmp");
     datei(&ax, &xmp_mit(5, "Rot"));
     setze_mtime(&ax, SystemTime::now() - Duration::from_secs(3_600));
-    let mut neu = jpeg();
-    neu.extend_from_slice(&[0u8; 16]);
-    std::fs::write(&f[0], &neu).unwrap();
+    // D: alte XMP mit −1 → bleibt nicht abgelehnt.
+    let dx = root.join("D.xmp");
+    datei(&dx, MINUS_EINS);
+    setze_mtime(&dx, SystemTime::now() - Duration::from_secs(3_600));
+    // C: neuere XMP (10 s nach der Lumen-Aenderung) → gilt.
+    let c = id_von(&t.paths(), "C.NEF");
+    setze(&cat, &mut rest, c, sterne(1));
+    let mc_c = meta_changed_at(&t.paths(), "C.NEF");
+    let cx = root.join("C.xmp");
+    std::fs::write(&cx, xmp_mit(3, "Gelb")).unwrap();
+    setze_mtime(&cx, ms_zu_zeit(mc_c + 10_000));
+    for i in [0usize, 2, 3] {
+        let mut neu = jpeg();
+        neu.extend_from_slice(&[u8::try_from(i).unwrap() + 1; 16]);
+        std::fs::write(&f[i], &neu).unwrap();
+    }
     let folder = FolderId(wert(&t.paths(), "SELECT id FROM folders WHERE is_root = 1"));
     let job = cat.rescan_folder(folder);
     job_ende(&cat, &mut rest, job);
+    // Neu gelesen = neue Groesse, Phase 2 fertig, XMP gemerkt.
+    let neu_len = i64::try_from(jpeg().len() + 16).unwrap();
+    let fertig = |n: &str, x: &str| {
+        let (size, st, xn): (i64, String, Option<String>) = direkt(&t.paths())
+            .query_row(
+                "SELECT size, meta_state, xmp_name FROM images WHERE file_name = ?1",
+                [n],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        size == neu_len && st != "pending" && xn.as_deref() == Some(x)
+    };
     warte_db(&cat, &mut rest, || {
-        meta(&t.paths(), "A.NEF").1.as_deref() == Some("red")
+        fertig("A.NEF", "A.xmp") && fertig("C.NEF", "C.xmp") && fertig("D.NEF", "D.xmp")
     });
+    assert_eq!(meta(&t.paths(), "A.NEF"), (2, None, "none".to_owned()));
+    assert_eq!(meta(&t.paths(), "D.NEF"), (0, None, "none".to_owned()));
     assert_eq!(
-        meta(&t.paths(), "A.NEF"),
-        (2, Some("red".to_owned()), "none".to_owned())
+        meta(&t.paths(), "C.NEF"),
+        (3, Some("yellow".to_owned()), "none".to_owned())
     );
     ohne_fehler(&rest);
     cat.shutdown();

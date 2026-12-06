@@ -1382,7 +1382,8 @@ pub(crate) fn store_meta(
                     }
                 }
                 sidecar_sync::apply(&tx, m.id, &m.sidecar, false, now)?;
-                // XMP beim Import: nur Felder mit Katalog-Standardwert.
+                // XMP beim Import: nur Felder mit Katalog-Standardwert; schon
+                // von Lumen geaenderte Bilder: letzte Aenderung gewinnt.
                 if let Some(x) = &m.xmp {
                     xmp::apply_import(&tx, m.id, x)?;
                 }
