@@ -23,11 +23,16 @@ use lumen_catalog::{Catalog, ImageId, VolumeId};
 use lumen_core::util::natural::natural_key;
 use rusqlite::{Connection, params};
 
+/// mountinfo-Beilagen eingebettet (Task 22: in der Windows-VM gibt es den
+/// Crate-Pfad des Build-Rechners nicht).
 fn fixture(name: &str) -> String {
-    let p = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/mountinfo")
-        .join(name);
-    std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+    match name {
+        "bind.txt" => include_str!("fixtures/mountinfo/bind.txt"),
+        "cachytop.txt" => include_str!("fixtures/mountinfo/cachytop.txt"),
+        "escapes.txt" => include_str!("fixtures/mountinfo/escapes.txt"),
+        _ => panic!("unbekannte Beilage {name}"),
+    }
+    .to_owned()
 }
 
 fn eintrag<'a>(entries: &'a [MountEntry], mount: &str) -> &'a MountEntry {

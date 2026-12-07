@@ -201,7 +201,9 @@ fn bearbeitung_laden_mit_signatur() {
         None,
         "noch nie geschrieben"
     );
-    let mtime = std::time::UNIX_EPOCH + std::time::Duration::from_nanos(1_500_000_123);
+    // Vielfaches von 100 ns: `SystemTime` unter Windows hat 100-ns-Schritte
+    // (Task 22, sonst kommt 1_500_000_100 zurueck).
+    let mtime = std::time::UNIX_EPOCH + std::time::Duration::from_nanos(1_500_000_300);
     let sig = lumen_sidecar::DiskState {
         len: 42,
         mtime: Some(mtime),
@@ -214,7 +216,7 @@ fn bearbeitung_laden_mit_signatur() {
         Some(StoredSidecar {
             saved_at: Some("2026-12-06T10:00:00.000Z".to_owned()),
             len: 42,
-            mtime_ns: Some(1_500_000_123),
+            mtime_ns: Some(1_500_000_300),
             sha256: [7; 32],
         })
     );

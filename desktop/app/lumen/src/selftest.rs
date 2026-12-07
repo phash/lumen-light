@@ -21,6 +21,8 @@
 //! Ein Waechter-Thread schreibt nach `GESAMT_S` den Stand und beendet den
 //! Prozess (Fenster ohne Frames, haengendes Laden).
 
+pub mod catalog;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};

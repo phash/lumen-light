@@ -488,6 +488,17 @@ fn gleicher_name_gleiche_groesse_anderer_inhalt_minus_2() {
     assert_eq!(z[0].1.as_deref(), Some("DSC_0001.JPG"), "source_name");
 }
 
+/// Windows (NTFS im Temp-Ordner) kennt keine Gross/Klein-Zwillinge: die
+/// zweite Datei ueberschreibt schon auf der „Karte“ die erste (Task 22). Das
+/// Verhalten auf einem case-insensitiven Ziel prueft der Linux-Lauf
+/// (`ci = true`).
+#[cfg(windows)]
+#[test]
+fn kamera_import_gross_klein_zwillinge() {
+    eprintln!("SKIP kamera_import_gross_klein_zwillinge (Windows)");
+}
+
+#[cfg(unix)]
 #[test]
 fn kamera_import_gross_klein_zwillinge() {
     for ci in [false, true] {

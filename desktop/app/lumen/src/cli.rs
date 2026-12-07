@@ -1,5 +1,5 @@
-//! Kommandozeile: `lumen [PFAD]`, `--selftest PFAD`, `--version`, `--help`
-//! (Spec „Öffnen“, „Kommandozeile“).
+//! Kommandozeile: `lumen [PFAD]`, `--selftest PFAD`, `--selftest-catalog
+//! ORDNER` (N6), `--version`, `--help` (Spec „Öffnen“, „Kommandozeile“).
 
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
@@ -12,6 +12,9 @@ use crate::strings;
 pub struct Args {
     pub paths: Vec<PathBuf>,
     pub selftest: Option<PathBuf>,
+    /// `--selftest-catalog ORDNER` (N6 Task 22): Katalog-Selbsttest ohne
+    /// Fenster, `ORDNER` = Wurzel des Referenz-Imports.
+    pub selftest_catalog: Option<PathBuf>,
     pub version: bool,
     pub help: bool,
 }
@@ -36,6 +39,13 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Args, String> {
                 match pfad {
                     Some(p) => out.selftest = Some(PathBuf::from(p)),
                     None => return Err(strings::CLI_SELFTEST_NEEDS_PATH.to_owned()),
+                }
+            }
+            Some("--selftest-catalog") => {
+                let pfad = args.next_if(|n| !n.to_string_lossy().starts_with("--"));
+                match pfad {
+                    Some(p) => out.selftest_catalog = Some(PathBuf::from(p)),
+                    None => return Err(strings::CLI_SELFTEST_CATALOG_NEEDS_PATH.to_owned()),
                 }
             }
             Some(s) if s.starts_with('-') && s.len() > 1 => {

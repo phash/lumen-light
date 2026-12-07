@@ -44,10 +44,10 @@ fn manifest_namen() -> Vec<String> {
 }
 
 fn exiftool() -> BTreeMap<String, serde_json::Value> {
-    let pfad =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/exiftool-meta.json");
-    let text = std::fs::read_to_string(pfad).expect("exiftool-meta.json lesbar");
-    let json: serde_json::Value = serde_json::from_str(&text).expect("gueltig");
+    // Eingebettet (Task 22: in der Windows-VM gibt es den Crate-Pfad des
+    // Build-Rechners nicht).
+    let text = include_str!("fixtures/exiftool-meta.json");
+    let json: serde_json::Value = serde_json::from_str(text).expect("gueltig");
     json["files"]
         .as_array()
         .expect("files")

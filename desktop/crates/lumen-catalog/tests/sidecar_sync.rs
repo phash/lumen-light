@@ -642,6 +642,20 @@ fn schreibgeschuetzter_ordner_pending() {
     eprintln!("SKIP schreibgeschuetzter_ordner_pending (Windows)");
 }
 
+/// Windows: `C:\…` und `\\?\C:\…` (canonicalize) sind dieselbe Anmeldung,
+/// Gross/Klein zaehlt nicht (Task 22, Windows-VM).
+#[cfg(windows)]
+#[test]
+fn eigenes_schreiben_verbatim_pfad() {
+    let own = OwnWrites::new();
+    own.announce(PathBuf::from(r"C:\Fotos\a.jpg.lumen"), 10, [1; 32], 1_000);
+    assert!(own.is_own(Path::new(r"\\?\C:\Fotos\a.jpg.lumen"), 10, [1; 32], 1_500));
+    assert!(own.is_own(Path::new(r"c:\fotos\A.JPG.lumen"), 10, [1; 32], 1_500));
+    own.announce(PathBuf::from(r"\\?\UNC\nas\f\b.xmp"), 5, [2; 32], 1_000);
+    assert!(own.is_own(Path::new(r"\\nas\f\b.xmp"), 5, [2; 32], 1_500));
+    assert!(!own.is_own(Path::new(r"C:\Fotos\b.jpg.lumen"), 10, [1; 32], 1_500));
+}
+
 #[test]
 fn eigenes_schreiben_kein_abgleich() {
     let own = OwnWrites::new();

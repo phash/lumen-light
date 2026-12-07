@@ -215,7 +215,9 @@ fn oeffnen_per_e_enter_doppelklick_knopf() {
         assert_eq!(offen(l), Some(id));
         assert_eq!(
             l.a().session().unwrap().path,
-            PathBuf::from(format!("/fotos/b{id}.jpg"))
+            // `open_path` macht Pfade absolut (`cli::absolute`): unter
+            // Windows wird `/fotos` zu `C:\fotos` (Task 22, Windows-VM).
+            lumen::cli::absolute(PathBuf::from(format!("/fotos/b{id}.jpg")))
         );
         assert_eq!(lade_aufrufe(l, id), 1, "load_edit({id})");
     };

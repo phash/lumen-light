@@ -43,6 +43,9 @@ ui_strings! {
         \n\
         PFAD            Bild öffnen; bei einem Ordner das erste Bild darin\n\
         --selftest PFAD Selbsttest mit diesem Bild, Ergebnis in selftest.json\n\
+        --selftest-catalog ORDNER\n\
+        \x20               Katalog-Selbsttest (Import dieses Ordners, Karte,\n\
+        \x20               XMP, Watcher), Ergebnis in catalog-selftest.json\n\
         --version       Version anzeigen\n\
         --help          Diese Hilfe anzeigen\n";
     /// stderr: mehrere Pfade, danach der geoeffnete Pfad.
@@ -52,6 +55,7 @@ ui_strings! {
     /// Trenner in Aufzaehlungen.
     LIST_SEPARATOR = ", ";
     CLI_SELFTEST_NEEDS_PATH = "--selftest braucht einen Pfad zu einem Bild.";
+    CLI_SELFTEST_CATALOG_NEEDS_PATH = "--selftest-catalog braucht einen Ordner.";
     /// Unbekannte Option, danach die Option.
     CLI_UNKNOWN_OPTION_PREFIX = "Unbekannte Option: ";
     CLI_SEE_HELP = "Hilfe: lumen --help";

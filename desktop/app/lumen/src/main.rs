@@ -1,4 +1,5 @@
-//! `lumen [PFAD]`, `lumen --selftest PFAD` (Ruling 11: duenner Einstieg, alles in `lib.rs`).
+//! `lumen [PFAD]`, `lumen --selftest PFAD`, `lumen --selftest-catalog ORDNER`
+//! (Ruling 11: duenner Einstieg, alles in `lib.rs`).
 
 use std::process::ExitCode;
 
@@ -25,6 +26,15 @@ fn main() -> ExitCode {
         // Selbsttest (Ruling 8/18): `selftest.json` im aktuellen Ordner.
         let r = selftest::run(p, selftest::headless_from_env());
         return if r.ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        };
+    }
+    if let Some(p) = args.selftest_catalog.clone() {
+        // Katalog-Selbsttest (N6 Task 22): `catalog-selftest.json` im
+        // aktuellen Ordner, ohne Fenster.
+        return if selftest::catalog::run(p).ok {
             ExitCode::SUCCESS
         } else {
             ExitCode::from(1)

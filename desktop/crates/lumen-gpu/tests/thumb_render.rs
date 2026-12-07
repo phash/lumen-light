@@ -180,6 +180,16 @@ fn job(id: i64, params: Option<DevelopParams>) -> ThumbJob {
     }
 }
 
+/// Wartezeit fuer ein Ergebnis: `s` Sekunden auf echter Hardware, auf einem
+/// Software-Adapter (WARP, lavapipe) 180 s (Task 22, Windows-VM).
+fn frist(gpu: &Gpu, s: u64) -> Duration {
+    if gpu.adapter_info.device_type == wgpu::DeviceType::Cpu {
+        Duration::from_secs(180)
+    } else {
+        Duration::from_secs(s)
+    }
+}
+
 fn warte(r: &ThumbRenderer, max: Duration) -> ThumbOutput {
     let t = Instant::now();
     loop {
@@ -517,10 +527,16 @@ fn wartet_ohne_ui_frames() {
             w.fetch_add(1, Ordering::SeqCst);
         }),
     );
+    // Task 22 (Windows-VM): auf einem Software-Adapter (WARP) dauern Decode
+    // und Render laenger, und gemessene Passzeiten machten den Auftrag „zu
+    // teuer“. Geprueft wird hier nur, dass ohne UI-Frames ein Ergebnis kommt.
+    for p in ALLE_PAESSE {
+        r.__set_pass_ns_per_px(p, NS_KLEIN);
+    }
     let t = Instant::now();
     // Kein UI-Thread pollt das Geraet: der Render-Thread treibt es selbst.
     r.enqueue(job(1, Some(set("combo-pv2").params())));
-    let o = warte(&r, Duration::from_secs(5));
+    let o = warte(&r, frist(gpu, 5));
     eprintln!("Auftrag fertig nach {:?}", t.elapsed());
     assert_eq!(o.error, None);
     assert_eq!(o.image_id, 1);
@@ -546,10 +562,15 @@ fn rauschmodell_unskaliert() {
         Arc::new(DecoderRegistry::with_builtin()),
         Arc::new(|| {}),
     );
+    // Task 22: auf WARP machten die gemessenen Passzeiten von Auftrag 1 den
+    // zweiten „zu teuer“ (kein Render, `__last_params` blieb stehen).
+    for p in ALLE_PAESSE {
+        r.__set_pass_ns_per_px(p, NS_KLEIN);
+    }
     let mut a = Adjustments::new_image();
     a.noise_reduction = 0.5;
     r.enqueue(job(1, Some(DevelopParams::from_adjustments(&a))));
-    let o = warte(&r, Duration::from_secs(60));
+    let o = warte(&r, frist(gpu, 60));
     assert_eq!(o.error, None);
     let p = r.__last_params().expect("Parameter");
     assert_eq!(
@@ -558,8 +579,12 @@ fn rauschmodell_unskaliert() {
         "Modell des vollen Decodes, unveraendert"
     );
     // Ohne Entrauschen kein Modell.
+    for p in ALLE_PAESSE {
+        r.__set_pass_ns_per_px(p, NS_KLEIN);
+    }
     r.enqueue(job(2, None));
-    let _ = warte(&r, Duration::from_secs(60));
+    let o = warte(&r, frist(gpu, 60));
+    assert_eq!(o.error, None, "Auftrag 2");
     assert_eq!(r.__last_params().expect("Parameter").noise, None);
 }
 

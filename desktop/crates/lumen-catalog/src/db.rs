@@ -451,7 +451,9 @@ fn prepare_restore(backup: &Path, tmp: &Path) -> Result<(), OpenError> {
     conn.pragma_update(None, "synchronous", "FULL")?;
     write_meta(&conn, "clean_shutdown", "1")?;
     conn.close().map_err(|(_, e)| OpenError::from(e))?;
-    File::open(tmp)?.sync_all()?;
+    // Windows: `FlushFileBuffers` braucht Schreibrecht, mit `File::open`
+    // (nur Lesen) scheitert `sync_all` mit Zugriff verweigert (Task 22).
+    OpenOptions::new().write(true).open(tmp)?.sync_all()?;
     Ok(())
 }
 

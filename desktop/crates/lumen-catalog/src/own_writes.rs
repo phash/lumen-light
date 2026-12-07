@@ -5,6 +5,10 @@
 //! Datei findet, ist Lumens eigenes Schreiben und kein Fremdaenderung. Eine
 //! Anmeldung gilt `OWN_WRITE_TTL_MS` lang; sie wird beim Treffer nicht
 //! verbraucht (ein Schreiben kann mehrere Watcher-Ereignisse ausloesen).
+//!
+//! Pfade werden vor dem Vergleich angeglichen (`same_key`): unter Windows
+//! liefert `canonicalize` die Form `\\?\C:\…`, Dialog und Kommandozeile
+//! `C:\…`; beide sind dieselbe Datei (Task 22, Windows-VM).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -36,7 +40,7 @@ impl OwnWrites {
         let mut e = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         e.retain(|x| fresh(x, now_ms));
         e.push(Entry {
-            path,
+            path: same_key(&path),
             len,
             sha,
             at_ms: now_ms,
@@ -48,8 +52,31 @@ impl OwnWrites {
     pub fn is_own(&self, path: &Path, len: u64, sha: [u8; 32], now_ms: i64) -> bool {
         let mut e = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         e.retain(|x| fresh(x, now_ms));
+        let key = same_key(path);
         e.iter()
-            .any(|x| x.path == path && x.len == len && x.sha == sha)
+            .any(|x| x.path == key && x.len == len && x.sha == sha)
+    }
+}
+
+/// Vergleichsschluessel eines Pfades: unter Windows ohne Verbatim-Praefix
+/// (`\\?\C:\x` → `C:\x`, `\\?\UNC\srv\x` → `\\srv\x`) und in
+/// Kleinbuchstaben (NTFS vergleicht ohne Gross/Klein); sonst unveraendert.
+pub fn same_key(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        let s = if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{rest}")
+        } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+            rest.to_owned()
+        } else {
+            s.into_owned()
+        };
+        PathBuf::from(s.to_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
     }
 }
 
