@@ -94,6 +94,9 @@ pub struct Session {
     pub catalog_edit: CatalogEdit,
     /// mtime der Zeile beim Oeffnen (ns), nur Katalog-Bilder.
     pub row_mtime_ns: Option<i64>,
+    /// Quellsignatur der Zeile beim Oeffnen (Groesse ‖ mtime, `src_sig_stat`)
+    /// fuer das Editor-Vorschaubild (N6 Task 20), nur Katalog-Bilder.
+    pub src_sig: Option<[u8; 32]>,
 }
 
 impl Session {
@@ -117,6 +120,7 @@ impl Session {
             image_id: None,
             catalog_edit: CatalogEdit::None,
             row_mtime_ns: None,
+            src_sig: None,
         }
     }
 

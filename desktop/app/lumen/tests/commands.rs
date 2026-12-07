@@ -51,8 +51,12 @@ const ALLE: [&str; 34] = [
     cmd::IMPORT_CARD,
 ];
 
-/// Menue „Bibliothek“ (Plan N6 Task 15): Kontext Bibliothek.
-const MENU_BIBLIOTHEK: [&str; 2] = [cmd::LIBRARY_RESCAN, cmd::LIBRARY_REMOVE_SELECTED];
+/// Menue „Bibliothek“ (Plan N6 Task 15/20): Kontext Bibliothek.
+const MENU_BIBLIOTHEK: [&str; 3] = [
+    cmd::LIBRARY_RESCAN,
+    cmd::LIBRARY_REMOVE_SELECTED,
+    cmd::LIBRARY_REBUILD_THUMBS,
+];
 
 /// Bibliotheks-Befehle (Plan N6 Task 14): ohne Menue, Kontext Bibliothek.
 const BIBLIOTHEK: [&str; 16] = [
@@ -332,6 +336,7 @@ fn menue_pfade() {
         [
             cmd::LIBRARY_RESCAN,
             cmd::LIBRARY_REMOVE_SELECTED,
+            cmd::LIBRARY_REBUILD_THUMBS,
             cmd::LIBRARY_TOGGLE_XMP_WRITE
         ]
     );
@@ -361,7 +366,7 @@ fn menue_pfade() {
     assert_eq!(titel(cmd::VIEW_EDITOR), strings::CMD_VIEW_EDITOR);
     assert_eq!(titel(cmd::IMPORT_ADD_FOLDER), strings::MENU_FILE_ADD_FOLDER);
     assert_eq!(titel(cmd::IMPORT_CARD), strings::MENU_FILE_IMPORT_CARD);
-    assert_eq!(im_menue, 20);
+    assert_eq!(im_menue, 21);
 }
 
 #[test]
@@ -431,7 +436,7 @@ fn menue_folgt_dem_bus() {
                 erwartet.push((x.title, x.enabled));
             }
         }
-        assert_eq!(erwartet.len(), 20);
+        assert_eq!(erwartet.len(), 21);
         // Gezeichnet: genau diese Eintraege mit dieser Freischaltung.
         let mut harness = common::harness_ui(|ui| {
             for m in Menu::ALL {

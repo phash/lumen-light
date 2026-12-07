@@ -94,6 +94,23 @@ impl Gpu {
         }
     }
 
+    /// Zweiter Griff auf dasselbe Geraet (N6: `ThumbRenderer` auf dem
+    /// Geraet von eframe, A42). Klont `device`, `queue` und den Verlust-Platz,
+    /// setzt aber **keinen** neuen Device-lost-Callback: ein zweites
+    /// `from_parts` ersetzte den Callback des App-`Gpu`, und der N3-
+    /// Neustartpfad saehe nie `is_lost()`. Beide Griffe melden denselben
+    /// Verlust.
+    pub fn share(&self) -> Gpu {
+        Gpu {
+            device: self.device.clone(),
+            queue: self.queue.clone(),
+            adapter_info: self.adapter_info.clone(),
+            adapter_features: self.adapter_features,
+            limits: self.limits.clone(),
+            lost: Arc::clone(&self.lost),
+        }
+    }
+
     /// Ob wgpu den Verlust des Geraets gemeldet hat. Der Callback kommt
     /// erst bei einem `poll`/`submit` nach dem Verlust an.
     pub fn is_lost(&self) -> bool {

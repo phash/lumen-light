@@ -1859,8 +1859,9 @@ Nach Plugin-Spec, Zeile N6 („interne Registries, kein Plugin-Code läuft“):
   `render_to_rgba8` bei gleicher Größe und gleicher Quelle (≤ 2/255), auch mit
   Pass-weisem Einreichen. Editor-Thumb gegen Hintergrund-Thumb desselben
   Edit-Stands (verschiedene Quellen: Proxy vs. 1600er-Verkleinerung): für Sets
-  ohne auflösungsabhängige Stufen ΔE-Mittel ≤ 1,0 und max ≤ 8/255 (hart); für Sets
-  mit N5-Detail/Entrauschen nur berichtet (`LUMEN_DE_MODE`-Logik wie die Goldens,
+  ohne auflösungsabhängige Stufen ΔE-Mittel ≤ 1,0 und höchstens 0,1 % der Pixel mit
+  einer Kanalabweichung > 8/255 (hart, verglichen bei 400 px; das blanke max wird nur
+  berichtet, Manuel 2026-12-07); für Sets mit N5-Detail/Entrauschen nur berichtet (`LUMEN_DE_MODE`-Logik wie die Goldens,
   A54). `Developer::new_lazy` startet keinen Thread; Thumb-Render verändert den
   Masken-Wirkungs-Cache nicht (Treffer/Fehlschlag-Zähler vorher = nachher, A51).
 - **App (kittest)**: Raster-Tastatur (alle `next_grid_index`-Fälle, Scrollen zum
@@ -2096,8 +2097,14 @@ Spec-Autors**):
 - **A53** Keine OpenMP-Umgebungsvariablen beim Start (wirkungslos mit `libgomp`);
   Hintergrund-Decodes mit 1 Thread plus Vordergrund-Gate.
 - **A54** Thumb-Parität: Hintergrund vs. `render_to_rgba8` gleiche Quelle ≤ 2/255;
-  Editor- vs. Hintergrund-Thumb ΔE-Mittel ≤ 1,0 / max 8/255 ohne auflösungsabhängige
-  Stufen, mit N5-Stufen nur berichtet.
+  Editor- vs. Hintergrund-Thumb ohne auflösungsabhängige Stufen hart: ΔE-Mittel ≤ 1,0
+  und höchstens 0,1 % der Pixel mit einer Kanalabweichung > 8/255 (verglichen bei
+  400 px, D7100; Editor-Thumb = `render_uncached` auf dem 2560er-Proxy mit langer Kante
+  1600); das blanke max wird nur berichtet; mit N5-Stufen (Schärfen, lokaler Kontrast,
+  Entrauschen) nur berichtet. Nachtrag Manuel 2026-12-07 (Option B): vorher „max
+  8/255“ hart — riss an einzelnen Kantenpixeln diskontinuierlicher Stufen
+  (Lichterrettung, Dynamik, Drehung; schlechtester Fall 83 von 106 800 Pixeln =
+  0,078 %).
 - **A55** Entfernen-Texte: „Entfernen“, Name „„name“ aus dem Katalog entfernen“,
   Bestätigung „Aus Katalog entfernen?“ statt Web „Löschen“/„Endgültig löschen?“;
   Test-IDs bleiben die Web-IDs.

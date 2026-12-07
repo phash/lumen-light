@@ -292,6 +292,7 @@ fn deps(renderer: WgpuRenderer) -> AppDeps<WgpuRenderer> {
         // Selbsttest ohne Katalog (Editor wie N3).
         catalog: None,
         reveal: None,
+        thumbs: None,
     }
 }
 

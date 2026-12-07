@@ -14,6 +14,7 @@ use egui_kittest::kittest::{NodeT, Queryable, by};
 use lumen::app::{AppDeps, LumenApp};
 use lumen::clock::FakeClock;
 use lumen::render::FakeRenderer;
+use lumen::render::fake::FakeHandle;
 use lumen::settings::Settings;
 use lumen_catalog::db::OpenInfo;
 use lumen_catalog::query::QueryResult;
@@ -103,6 +104,8 @@ impl Default for Aufbau {
 
 pub struct L {
     pub h: Harness<'static, App>,
+    /// Griff auf den `FakeRenderer` der App (N6 Task 20).
+    pub render: FakeHandle,
     pub fake: FakeCatalog,
     pub uhr: Arc<FakeClock>,
     pub zeilen: HashMap<i64, ImageRow>,
@@ -131,13 +134,16 @@ pub fn bibliothek_ids(ids: Vec<ImageId>, a: Aufbau) -> L {
     let mut port = Some(fake.port());
     let mut deps_hook = Some(a.deps);
     let uhr2 = Arc::clone(&uhr);
+    let griff: Arc<std::sync::Mutex<Option<FakeHandle>>> = Arc::default();
+    let griff2 = Arc::clone(&griff);
     let h = Harness::builder()
         .with_size(a.groesse)
         .with_pixels_per_point(a.ppp)
         // Doppelklick braucht < 0,3 s zwischen den Klicks.
         .with_step_dt(1.0 / 60.0)
         .build_eframe(move |cc| {
-            let (r, _handle) = FakeRenderer::new(&cc.egui_ctx);
+            let (r, handle) = FakeRenderer::new(&cc.egui_ctx);
+            *griff2.lock().unwrap() = Some(handle);
             let mut deps = AppDeps::test(r, uhr2);
             deps.catalog = port.take();
             if let Some(f) = deps_hook.take() {
@@ -145,8 +151,10 @@ pub fn bibliothek_ids(ids: Vec<ImageId>, a: Aufbau) -> L {
             }
             LumenApp::new(cc, deps)
         });
+    let render = griff.lock().unwrap().take().expect("FakeRenderer angelegt");
     let mut l = L {
         h,
+        render,
         fake,
         uhr,
         zeilen: a.zeilen,

@@ -516,12 +516,18 @@ impl CommandBus {
             })
             .expect("eingebaute Befehle sind eindeutig");
         }
-        // Menue „Bibliothek“ (Plan N6 Task 15): F5 und Stapel-Entfernen.
+        // Menue „Bibliothek“ (Plan N6 Task 15/20): F5, Stapel-Entfernen,
+        // Vorschaubilder neu erzeugen.
         for (id, title) in [
             (cmd::LIBRARY_RESCAN, strings::CMD_LIBRARY_RESCAN),
             (
                 cmd::LIBRARY_REMOVE_SELECTED,
                 strings::CMD_LIBRARY_REMOVE_SELECTED,
+            ),
+            // N6 Task 20: Auswahl, sonst aktuelle Quelle.
+            (
+                cmd::LIBRARY_REBUILD_THUMBS,
+                strings::CMD_LIBRARY_REBUILD_THUMBS,
             ),
         ] {
             bus.register(Command {

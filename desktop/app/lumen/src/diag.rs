@@ -166,6 +166,48 @@ pub fn p95_ms(werte: &[Duration]) -> Option<f64> {
     Some(v[rang - 1].as_secs_f64() * 1_000.0)
 }
 
+/// Fenster fuer `interactive_p95` des GPU-Schedulers (N6 Task 20): GPU-
+/// Zeiten der letzten Editor-Frames.
+pub const INTERACTIVE_FRAMES: usize = 120;
+
+/// Gleitendes Fenster der GPU-Zeiten (ms) der letzten
+/// `INTERACTIVE_FRAMES` Editor-Frames; p95 nach naechstem Rang.
+#[derive(Debug, Default, Clone)]
+pub struct InteractiveWindow {
+    werte: std::collections::VecDeque<f64>,
+}
+
+impl InteractiveWindow {
+    /// Nimmt einen Messwert auf; nicht endliche oder negative fallen weg.
+    pub fn push(&mut self, ms: f64) {
+        if !ms.is_finite() || ms < 0.0 {
+            return;
+        }
+        if self.werte.len() >= INTERACTIVE_FRAMES {
+            self.werte.pop_front();
+        }
+        self.werte.push_back(ms);
+    }
+
+    /// p95 (naechster Rang); 0 ohne Werte.
+    pub fn p95(&self) -> f64 {
+        let werte: Vec<Duration> = self
+            .werte
+            .iter()
+            .map(|v| Duration::from_secs_f64(v / 1_000.0))
+            .collect();
+        p95_ms(&werte).unwrap_or(0.0)
+    }
+
+    pub fn len(&self) -> usize {
+        self.werte.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.werte.is_empty()
+    }
+}
+
 /// Ein Mess-Frame: Belichtung setzen, Drag an/aus.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FrameStep {
@@ -553,6 +595,19 @@ mod tests {
         let mut j = gut();
         j.core_p95_ms = Some(8.5);
         assert_eq!(check(&j).len(), 1);
+    }
+
+    #[test]
+    fn interaktives_fenster_120_frames() {
+        let mut w = InteractiveWindow::default();
+        assert_eq!(w.p95(), 0.0);
+        for i in 1..=200 {
+            w.push(f64::from(i));
+        }
+        w.push(f64::NAN);
+        assert_eq!(w.len(), INTERACTIVE_FRAMES);
+        // Fenster 81..=200, Rang ceil(120*0,95) = 114 -> 194.
+        assert!((w.p95() - 194.0).abs() < 1e-6, "{}", w.p95());
     }
 
     #[test]

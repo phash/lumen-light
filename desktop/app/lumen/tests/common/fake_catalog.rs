@@ -83,6 +83,8 @@ struct Inner {
     thumbs_path: PathBuf,
     next_job: u64,
     own: Arc<OwnWrites>,
+    /// `store_thumb` (N6 Task 20).
+    stored: Vec<(ImageId, RenderedThumb)>,
 }
 
 /// Geteilter Griff: die App haelt eine Kopie als `Box<dyn CatalogPort>`,
@@ -112,6 +114,7 @@ impl FakeCatalog {
                 thumbs_path,
                 next_job: 1,
                 own: Arc::new(OwnWrites::new()),
+                stored: Vec::new(),
             })),
         }
     }
@@ -158,6 +161,11 @@ impl FakeCatalog {
 
     pub fn clear_calls(&self) {
         self.lock().calls.clear();
+    }
+
+    /// N6 Task 20: alle `store_thumb`-Aufrufe samt Vorschaubild.
+    pub fn stored_thumbs(&self) -> Vec<(ImageId, RenderedThumb)> {
+        self.lock().stored.clone()
     }
 
     /// Als Port fuer `AppDeps::catalog`.
@@ -241,7 +249,8 @@ impl CatalogPort for FakeCatalog {
     fn sidecar_failed(&self, id: ImageId) {
         self.rec(Call::SidecarFailed(id));
     }
-    fn store_thumb(&self, id: ImageId, _t: RenderedThumb) {
+    fn store_thumb(&self, id: ImageId, t: RenderedThumb) {
+        self.lock().stored.push((id, t));
         self.rec(Call::StoreThumb(id));
     }
     fn want_1600(&self, id: ImageId) {

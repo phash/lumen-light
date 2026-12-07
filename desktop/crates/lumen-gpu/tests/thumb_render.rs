@@ -1,0 +1,552 @@
+//! N6 Task 20: Hintergrund-Renderer (`render_uncached`, `new_lazy`,
+//! `ThumbRenderer`) auf der D7100-Quelle aus dem Korpus.
+//!
+//! - `gleich_render_to_rgba8`: `render_uncached` == `render_to_rgba8` bei
+//!   gleicher Quelle und Groesse (max 2/255).
+//! - `editor_gegen_hintergrund`: Editor-Proxy (2560) gegen Hintergrund
+//!   (1600), beide auf 400 verkleinert; ohne N5-Ortsfilter (Schaerfen,
+//!   lokaler Kontrast, Entrauschen) hart dE-Mittel <= 1,0 und hoechstens
+//!   0,1 % der Pixel mit einer Kanalabweichung > 8/255 (A54, Manuel
+//!   2026-12-07 Option B; das blanke max nur berichtet), mit nur berichtet.
+//! - weitere: kein Pipeline-Thread, Cache-Zaehler unveraendert, Zielkante
+//!   sinkt, Geraeteverlust, Warten ohne UI-Frames, Rauschmodell unskaliert.
+
+#[path = "common/golden.rs"]
+mod golden;
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
+use std::time::{Duration, Instant};
+
+use golden::{GoldenSet, golden_root, gpu_fuer_test, load_sets, vergleiche};
+use lumen_core::adjustments::Adjustments;
+use lumen_gpu::sched::{GpuScheduler, SystemSchedClock};
+use lumen_gpu::thumb::{ThumbJob, ThumbOutput, ThumbRenderer, rgba8_auf_kante, thumb_noise};
+use lumen_gpu::{
+    DevelopParams, Developer, Gpu, PassKind, SourceTexture, denoise_active, detail_active,
+    output_size,
+};
+use lumen_raw::{DecodeMode, DecoderRegistry, Rgb16Image, box_downscale, decode, testutil};
+
+const DATEI: &str = "Nikon_D7100.NEF";
+const SETS_GLEICH: [&str; 4] = ["neutral-pv2", "combo-pv2", "geo-combo-pv1", "masks-max"];
+const EDITOR_KANTE: u32 = 2560;
+const MAX_DE_MITTEL: f64 = 1.0;
+const MAX_ABW_EDITOR: u8 = 8;
+/// Hoechstens dieser Anteil der Pixel darf eine Kanalabweichung > 8/255
+/// haben (0,1 %, A54 Option B).
+const MAX_ANTEIL_UEBER8_PROMILLE: usize = 1;
+
+/// Die Tests zaehlen Threads des Prozesses: nacheinander laufen lassen.
+fn sperre() -> MutexGuard<'static, ()> {
+    static L: Mutex<()> = Mutex::new(());
+    L.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn pfad() -> Option<PathBuf> {
+    testutil::fixture(DATEI)
+}
+
+/// Voller Decode der D7100 (einmal je Prozess).
+fn voll() -> Option<&'static Rgb16Image> {
+    static V: OnceLock<Option<Rgb16Image>> = OnceLock::new();
+    V.get_or_init(|| pfad().map(|p| decode(&p, DecodeMode::Full).expect("Decode").0))
+        .as_ref()
+}
+
+fn sets() -> Vec<GoldenSet> {
+    load_sets(&golden_root())
+}
+
+fn set(id: &str) -> GoldenSet {
+    sets()
+        .into_iter()
+        .find(|s| s.id == id)
+        .unwrap_or_else(|| panic!("Set {id} fehlt"))
+}
+
+/// RGBA8-Textur lesen (Testhilfe).
+fn lies(gpu: &Gpu, tex: &wgpu::Texture) -> Vec<u8> {
+    let (w, h) = (tex.width(), tex.height());
+    let row = w * 4;
+    let padded = row.div_ceil(256) * 256;
+    let buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("test-lies"),
+        size: u64::from(padded) * u64::from(h),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut enc = gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    enc.copy_texture_to_buffer(
+        tex.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buf,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded),
+                rows_per_image: Some(h),
+            },
+        },
+        tex.size(),
+    );
+    gpu.queue.submit([enc.finish()]);
+    let (tx, rx) = mpsc::channel();
+    buf.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+    rx.recv().expect("map").expect("map ok");
+    let m = buf.slice(..).get_mapped_range().expect("mapped");
+    let mut out = Vec::with_capacity((row * h) as usize);
+    for y in 0..h as usize {
+        let s = y * padded as usize;
+        out.extend_from_slice(&m[s..s + row as usize]);
+    }
+    out
+}
+
+/// `render_uncached` mit direktem `queue.submit` je Pass. Rueckgabe:
+/// RGBA8 und Anzahl Command-Buffer.
+fn uncached(
+    gpu: &Gpu,
+    dev: &Developer,
+    src: &SourceTexture,
+    p: &DevelopParams,
+) -> (Vec<u8>, usize) {
+    uncached_n(gpu, dev, src, p, output_size(src.width, src.height, p))
+}
+
+/// Lange Kante auf `edge` (wie `render::thumb_size` der App).
+fn kante(out: [u32; 2], edge: u32) -> [u32; 2] {
+    let lang = out[0].max(out[1]);
+    if lang <= edge {
+        return out;
+    }
+    let s = f64::from(edge) / f64::from(lang);
+    [
+        ((f64::from(out[0]) * s).round() as u32).max(1),
+        ((f64::from(out[1]) * s).round() as u32).max(1),
+    ]
+}
+
+/// `render_uncached` in Zielgroesse `ziel`.
+fn uncached_n(
+    gpu: &Gpu,
+    dev: &Developer,
+    src: &SourceTexture,
+    p: &DevelopParams,
+    ziel: [u32; 2],
+) -> (Vec<u8>, usize) {
+    let mut n = 0;
+    let tex = dev
+        .render_uncached(gpu, src, p, ziel, &mut |cmd, vorhergesagt| {
+            assert!(vorhergesagt.is_finite() && vorhergesagt >= 0.0);
+            n += 1;
+            gpu.queue.submit([cmd]);
+            None
+        })
+        .expect("render_uncached");
+    assert_eq!([tex.width(), tex.height()], ziel);
+    (lies(gpu, &tex), n)
+}
+
+fn system_sched() -> Arc<GpuScheduler> {
+    GpuScheduler::new(Arc::new(SystemSchedClock::new()))
+}
+
+fn job(id: i64, params: Option<DevelopParams>) -> ThumbJob {
+    ThumbJob {
+        image_id: id,
+        path: pfad().expect("Korpus"),
+        no_mmap: id % 2 == 0,
+        src_sig: [id as u8; 32],
+        params,
+        edit_hash: Some([7; 32]),
+    }
+}
+
+fn warte(r: &ThumbRenderer, max: Duration) -> ThumbOutput {
+    let t = Instant::now();
+    loop {
+        if let Some(o) = r.try_recv() {
+            return o;
+        }
+        assert!(t.elapsed() < max, "kein Ergebnis nach {max:?}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Flaechenmittel auf genau `tw x th` (Testhilfe, f64, beide Seiten gleich).
+fn flaeche(w: u32, h: u32, rgba: &[u8], tw: u32, th: u32) -> Vec<u8> {
+    let achse = |n: u32, t: u32| -> Vec<Vec<(usize, f64)>> {
+        let s = f64::from(n) / f64::from(t);
+        (0..t)
+            .map(|i| {
+                let a = f64::from(i) * s;
+                let b = (f64::from(i + 1) * s).min(f64::from(n));
+                (a.floor() as usize..(b.ceil() as usize).min(n as usize))
+                    .map(|j| (j, ((j + 1) as f64).min(b) - (j as f64).max(a)))
+                    .collect()
+            })
+            .collect()
+    };
+    let (xs, ys) = (achse(w, tw), achse(h, th));
+    let mut out = Vec::with_capacity((tw * th * 4) as usize);
+    for y in &ys {
+        for x in &xs {
+            let mut acc = [0.0f64; 3];
+            let mut sum = 0.0;
+            for &(yj, wy) in y {
+                for &(xj, wx) in x {
+                    let o = (yj * w as usize + xj) * 4;
+                    for c in 0..3 {
+                        acc[c] += f64::from(rgba[o + c]) * wx * wy;
+                    }
+                    sum += wx * wy;
+                }
+            }
+            out.extend(acc.map(|v| (v / sum).round() as u8));
+            out.push(255);
+        }
+    }
+    out
+}
+
+/// Threads dieses Prozesses mit diesem Namensanfang (Linux).
+fn threads_mit(praefix: &str) -> Option<usize> {
+    let dir = std::fs::read_dir("/proc/self/task").ok()?;
+    Some(
+        dir.filter_map(Result::ok)
+            .filter_map(|e| std::fs::read_to_string(e.path().join("comm")).ok())
+            .filter(|n| n.trim_end().starts_with(praefix))
+            .count(),
+    )
+}
+
+/// Regler mit allen N5-Vorpaessen plus Masken (`masks-max`).
+fn voller_vorpass() -> DevelopParams {
+    let mut a = set("masks-max").adjustments;
+    a.sharpness = 0.8;
+    a.local_contrast = 0.4;
+    a.noise_reduction = 0.6;
+    a.noise_reduction_color = 0.3;
+    let p = set("masks-max").params();
+    DevelopParams {
+        adjustments: a,
+        ..p
+    }
+}
+
+#[test]
+fn gleich_render_to_rgba8() {
+    let _l = sperre();
+    let Some(full) = voll() else {
+        return;
+    };
+    let gpu = gpu_fuer_test();
+    let dev = Developer::new(gpu, wgpu::TextureFormat::Rgba8Unorm);
+    dev.wait_variants();
+    let quelle = box_downscale(full, 1600);
+    let src = SourceTexture::upload(gpu, &quelle).expect("Upload");
+    let mut geprueft = 0;
+    for id in SETS_GLEICH {
+        let p = set(id).params();
+        let soll = dev.render_to_rgba8(gpu, &src, &p).expect("render_to_rgba8");
+        let (ist, n) = uncached(gpu, &dev, &src, &p);
+        let r = vergleiche("Nikon_D7100", id, &ist, &soll);
+        eprintln!(
+            "{id}: {n} Command-Buffer, max {} dE mittel {:.4}",
+            r.max, r.mean_de
+        );
+        assert!(r.max <= 2, "{id}: max {} > 2/255", r.max);
+        assert!(n >= 1);
+        geprueft += 1;
+    }
+    // Mit allen Vorpaessen: 11 Entrauschen + Detail + Masken + Develop.
+    let p = voller_vorpass().with_noise(Some(thumb_noise(full)));
+    let soll = dev.render_to_rgba8(gpu, &src, &p).expect("render_to_rgba8");
+    let (ist, n) = uncached(gpu, &dev, &src, &p);
+    let r = vergleiche("Nikon_D7100", "voller-vorpass", &ist, &soll);
+    eprintln!("voller-vorpass: {n} Command-Buffer, max {}", r.max);
+    assert_eq!(n, 14, "ein Command-Buffer je Pass");
+    assert!(r.max <= 2, "voller-vorpass: max {} > 2/255", r.max);
+    eprintln!("gleich_render_to_rgba8: geprueft {}", geprueft + 1);
+}
+
+#[test]
+fn editor_gegen_hintergrund() {
+    let _l = sperre();
+    let Some(full) = voll() else {
+        return;
+    };
+    let gpu = gpu_fuer_test();
+    let dev = Developer::new(gpu, wgpu::TextureFormat::Rgba8Unorm);
+    dev.wait_variants();
+    let modell = thumb_noise(full);
+    let editor = SourceTexture::upload(gpu, &box_downscale(full, EDITOR_KANTE)).expect("Upload");
+    let hinten = SourceTexture::upload(gpu, &box_downscale(full, 1600)).expect("Upload");
+    let (mut hart, mut info) = (0, 0);
+    let mut verletzt = Vec::new();
+    for s in sets() {
+        let p = s.params().with_noise(Some(modell));
+        // Editor-Thumb wie die App (`Renderer::request_thumb`): Proxy als
+        // Quelle, Ziel = output_size auf lange Kante 1600.
+        let [ew, eh] = kante(output_size(editor.width, editor.height, &p), 1600);
+        let e = uncached_n(gpu, &dev, &editor, &p, [ew, eh]).0;
+        let (h, _) = uncached(gpu, &dev, &hinten, &p);
+        let [hw, hh] = output_size(hinten.width, hinten.height, &p);
+        // Gemeinsame Zielgroesse: die 400er des Hintergrunds (die Editor-
+        // Ausgabe kann um 1 px abweichen, Rundung von output_size).
+        let (tw, th, _) = rgba8_auf_kante(hw, hh, &h, 400);
+        let e400 = flaeche(ew, eh, &e, tw, th);
+        let h400 = flaeche(hw, hh, &h, tw, th);
+        let r = vergleiche("Nikon_D7100", &s.id, &h400, &e400);
+        let ortsfilter = detail_active(&p.adjustments) || denoise_active(&p.adjustments);
+        let ueber8 = h400
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(e400.as_chunks::<4>().0)
+            .filter(|(a, b)| (0..3).any(|c| a[c].abs_diff(b[c]) > MAX_ABW_EDITOR))
+            .count();
+        eprintln!(
+            "{:<26} max {:>3} >8: {:>4} von {:>6} dE mittel {:.3} max {:.2} {}",
+            s.id,
+            r.max,
+            ueber8,
+            h400.len() / 4,
+            r.mean_de,
+            r.max_de,
+            if ortsfilter { "(nur Bericht)" } else { "" }
+        );
+        if ortsfilter {
+            info += 1;
+        } else {
+            hart += 1;
+            let pixel = h400.len() / 4;
+            // ueber8 / pixel <= 0,1 %, ganzzahlig ohne Rundung.
+            if ueber8 * 1000 > pixel * MAX_ANTEIL_UEBER8_PROMILLE || r.mean_de > MAX_DE_MITTEL {
+                verletzt.push(format!(
+                    "{} >8: {ueber8} von {pixel} (max {}) dE {:.3}",
+                    s.id, r.max, r.mean_de
+                ));
+            }
+        }
+    }
+    eprintln!("editor_gegen_hintergrund: hart {hart}, nur Bericht {info}");
+    assert!(verletzt.is_empty(), "verletzt: {verletzt:?}");
+    if testutil::require_fixtures() {
+        assert_eq!(hart + info, sets().len());
+    }
+}
+
+#[test]
+fn new_lazy_ohne_thread() {
+    let _l = sperre();
+    let gpu = gpu_fuer_test();
+    let vorher = threads_mit("lumen-pipeline");
+    let dev = Developer::new_lazy(gpu, wgpu::TextureFormat::Rgba8Unorm);
+    assert!(
+        !dev.__has_pipeline_thread(),
+        "new_lazy startet lumen-pipelines"
+    );
+    assert_eq!(threads_mit("lumen-pipeline"), vorher);
+    // Ein Render mit Masken und Linse braucht eine andere Variante: sie
+    // entsteht auf diesem Thread, das Bild stimmt mit `new` ueberein.
+    let img = Rgb16Image {
+        width: 64,
+        height: 48,
+        data: (0..64 * 48 * 3).map(|i| (i * 37 % 65536) as u16).collect(),
+    };
+    let src = SourceTexture::upload(gpu, &img).expect("Upload");
+    let p = set("masks-max").params();
+    let (ist, _) = uncached(gpu, &dev, &src, &p);
+    assert!(
+        dev.pipeline_notes().is_empty(),
+        "{:?}",
+        dev.pipeline_notes()
+    );
+    assert!(!dev.__has_pipeline_thread());
+    assert_eq!(threads_mit("lumen-pipeline"), vorher);
+    let voll = Developer::new(gpu, wgpu::TextureFormat::Rgba8Unorm);
+    voll.wait_variants();
+    let soll = voll.render_to_rgba8(gpu, &src, &p).expect("Rendern");
+    let r = vergleiche("synthetisch", "masks-max", &ist, &soll);
+    assert!(r.max <= 2, "max {}", r.max);
+}
+
+#[test]
+fn cache_zaehler_unveraendert() {
+    let _l = sperre();
+    let gpu = gpu_fuer_test();
+    let dev = Developer::new(gpu, wgpu::TextureFormat::Rgba8Unorm);
+    let img = Rgb16Image {
+        width: 320,
+        height: 200,
+        data: (0..320 * 200 * 3)
+            .map(|i| (i * 7919 % 65536) as u16)
+            .collect(),
+    };
+    let modell = thumb_noise(&img);
+    let src = SourceTexture::upload(gpu, &img).expect("Upload");
+    let p = voller_vorpass().with_noise(Some(modell));
+    dev.render_to_rgba8(gpu, &src, &p).expect("Editor-Render");
+    let c1 = dev.__cache_counters();
+    assert_eq!(
+        (c1.mask_misses, c1.denoise_misses, c1.detail_misses),
+        (1, 1, 1)
+    );
+    let (_, n) = uncached(gpu, &dev, &src, &p);
+    assert_eq!(n, 14);
+    assert_eq!(
+        dev.__cache_counters(),
+        c1,
+        "render_uncached aendert Zaehler"
+    );
+    // Die Editor-Eintraege sind noch da: der naechste Editor-Render trifft.
+    dev.render_to_rgba8(gpu, &src, &p).expect("Editor-Render 2");
+    let c2 = dev.__cache_counters();
+    assert_eq!(c2.mask_hits, c1.mask_hits + 1);
+    assert_eq!(c2.denoise_hits, c1.denoise_hits + 1);
+    assert_eq!(c2.detail_hits, c1.detail_hits + 1);
+    assert_eq!(
+        (c2.mask_misses, c2.denoise_misses, c2.detail_misses),
+        (1, 1, 1)
+    );
+}
+
+#[test]
+fn zielkante_sinkt_bei_budget() {
+    let _l = sperre();
+    if voll().is_none() {
+        return;
+    }
+    let gpu = gpu_fuer_test();
+    let r = ThumbRenderer::spawn(
+        gpu.share(),
+        system_sched(),
+        Arc::new(DecoderRegistry::with_builtin()),
+        Arc::new(|| {}),
+    );
+    // 1600x1063 = 1,70 Mpx: 3 ns/px = 5,1 ms > 4; 1280x850 = 3,3 ms.
+    r.__set_pass_ns_per_px(PassKind::Develop, 3.0);
+    r.enqueue(job(1, None));
+    let o = warte(&r, Duration::from_secs(60));
+    assert_eq!(o.error, None);
+    assert_eq!(o.reduced_edge, Some(1280));
+    assert!(o.rgba1600.is_none(), "kein 1600er bei gesenkter Kante");
+    assert_eq!(o.rgba400.0.max(o.rgba400.1), 400);
+    // Viel zu teuer: 1024 und 800 auch nicht -> eingebettete Vorschau.
+    r.__set_pass_ns_per_px(PassKind::Develop, 100.0);
+    r.enqueue(job(2, None));
+    let o = warte(&r, Duration::from_secs(60));
+    assert!(o.error.is_some());
+    assert_eq!(r.too_expensive(), 1);
+    // Mittel: 800 passt (0,43 Mpx), 1024 nicht (0,70 Mpx).
+    r.__set_pass_ns_per_px(PassKind::Develop, 7.0);
+    r.enqueue(job(3, None));
+    let o = warte(&r, Duration::from_secs(60));
+    assert_eq!(o.reduced_edge, Some(800));
+}
+
+#[test]
+fn geraeteverlust_auftraege_bleiben() {
+    let _l = sperre();
+    if voll().is_none() {
+        return;
+    }
+    let gpu = gpu_fuer_test();
+    let sched = system_sched();
+    // Vordergrund-Decode: nichts startet, bis der Verlust gemeldet ist.
+    sched.set_foreground_decode(true);
+    let r = ThumbRenderer::spawn(
+        gpu.share(),
+        Arc::clone(&sched),
+        Arc::new(DecoderRegistry::with_builtin()),
+        Arc::new(|| {}),
+    );
+    for id in 1..=3 {
+        r.enqueue(job(id, None));
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    r.device_lost();
+    let t = Instant::now();
+    while r.current().is_some() {
+        assert!(t.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    sched.set_foreground_decode(false);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        r.queued(),
+        vec![1, 2, 3],
+        "Auftraege bleiben in Reihenfolge"
+    );
+    assert!(r.try_recv().is_none(), "nach Verlust kein Ergebnis");
+}
+
+#[test]
+fn wartet_ohne_ui_frames() {
+    let _l = sperre();
+    if voll().is_none() {
+        return;
+    }
+    let gpu = gpu_fuer_test();
+    let weckrufe = Arc::new(AtomicUsize::new(0));
+    let w = Arc::clone(&weckrufe);
+    let r = ThumbRenderer::spawn(
+        gpu.share(),
+        system_sched(),
+        Arc::new(DecoderRegistry::with_builtin()),
+        Arc::new(move || {
+            w.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    let t = Instant::now();
+    // Kein UI-Thread pollt das Geraet: der Render-Thread treibt es selbst.
+    r.enqueue(job(1, Some(set("combo-pv2").params())));
+    let o = warte(&r, Duration::from_secs(5));
+    eprintln!("Auftrag fertig nach {:?}", t.elapsed());
+    assert_eq!(o.error, None);
+    assert_eq!(o.image_id, 1);
+    assert_eq!(o.src_sig, [1; 32]);
+    assert_eq!(o.edit_hash, Some([7; 32]));
+    let (w16, h16, px) = o.rgba1600.expect("1600er");
+    assert_eq!(w16.max(h16), 1600);
+    assert_eq!(px.len(), (w16 * h16 * 4) as usize);
+    assert_eq!(o.rgba400.0.max(o.rgba400.1), 400);
+    assert_eq!(weckrufe.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn rauschmodell_unskaliert() {
+    let _l = sperre();
+    let Some(full) = voll() else {
+        return;
+    };
+    let gpu = gpu_fuer_test();
+    let r = ThumbRenderer::spawn(
+        gpu.share(),
+        system_sched(),
+        Arc::new(DecoderRegistry::with_builtin()),
+        Arc::new(|| {}),
+    );
+    let mut a = Adjustments::new_image();
+    a.noise_reduction = 0.5;
+    r.enqueue(job(1, Some(DevelopParams::from_adjustments(&a))));
+    let o = warte(&r, Duration::from_secs(60));
+    assert_eq!(o.error, None);
+    let p = r.__last_params().expect("Parameter");
+    assert_eq!(
+        p.noise,
+        Some(thumb_noise(full)),
+        "Modell des vollen Decodes, unveraendert"
+    );
+    // Ohne Entrauschen kein Modell.
+    r.enqueue(job(2, None));
+    let _ = warte(&r, Duration::from_secs(60));
+    assert_eq!(r.__last_params().expect("Parameter").noise, None);
+}

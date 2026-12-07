@@ -284,6 +284,34 @@ pub trait Renderer: 'static {
     /// Grund eines Geraeteverlusts oder unbehandelten wgpu-Fehlers.
     fn lost(&self) -> Option<String>;
     fn adapter(&self) -> AdapterSummary;
+    /// N6: Editor-Vorschaubild des installierten Proxys mit `p` auf lange
+    /// Kante `long_edge` (ohne die Editor-Caches zu verdraengen,
+    /// `Developer::render_uncached`), danach asynchroner Readback; Ergebnis
+    /// per `poll_thumb`, auch nach `clear` (das Bild wurde vorher
+    /// gerendert). Hoechstens einer offen: ein neuer verwirft den alten.
+    fn request_thumb(&mut self, p: &DevelopParams, long_edge: u32) -> Result<(), RenderError>;
+    /// RGBA8 des zuletzt angeforderten Editor-Vorschaubilds, sobald fertig.
+    fn poll_thumb(&mut self) -> Option<(u32, u32, Vec<u8>)>;
+    /// N6: GPU-Zeiten (ms) der seit dem letzten Aufruf gemessenen Editor-
+    /// Frames (`Full` und `Drag`), fuer `interactive_p95` des GPU-
+    /// Schedulers. Ohne Zeitstempel leer.
+    fn drain_frame_ms(&mut self) -> Vec<f64> {
+        Vec::new()
+    }
+}
+
+/// Zielgroesse eines Editor-Vorschaubilds: `output_size` auf lange Kante
+/// `long_edge` verkleinert (nie vergroessert).
+pub fn thumb_size(out: [u32; 2], long_edge: u32) -> [u32; 2] {
+    let lang = out[0].max(out[1]);
+    if lang <= long_edge || lang == 0 {
+        return out;
+    }
+    let s = f64::from(long_edge) / f64::from(lang);
+    [
+        ((f64::from(out[0]) * s).round() as u32).max(1),
+        ((f64::from(out[1]) * s).round() as u32).max(1),
+    ]
 }
 
 /// Eine Textur samt View und Groesse.
@@ -405,6 +433,10 @@ pub struct WgpuRenderer {
     histogramm_verwerfen: bool,
     /// Unbehandelte wgpu-Fehler (`device::install_error_hook`).
     unbehandelt: Arc<Mutex<Option<String>>>,
+    /// N6: Readback des Editor-Vorschaubilds (eigener Puffer, unabhaengig
+    /// vom Readback fuer Auto-Ton/Pipette) samt Textur, bis er fertig ist.
+    thumb_readback: ReadbackPass,
+    thumb_tex: Option<wgpu::Texture>,
 }
 
 impl WgpuRenderer {
@@ -429,6 +461,8 @@ impl WgpuRenderer {
             developer: Developer::new(&gpu, TARGET_FORMAT),
             histogram: HistogramPass::new(&gpu),
             readback: ReadbackPass::new(&gpu),
+            thumb_readback: ReadbackPass::new(&gpu),
+            thumb_tex: None,
             full_timer: GpuTimer::new(&gpu),
             drag_timer: GpuTimer::new(&gpu),
             gpu,
@@ -933,5 +967,57 @@ impl Renderer for WgpuRenderer {
 
     fn adapter(&self) -> AdapterSummary {
         self.gpu.adapter_summary()
+    }
+
+    fn request_thumb(&mut self, p: &DevelopParams, long_edge: u32) -> Result<(), RenderError> {
+        let Some(satz) = self.proxy.as_deref() else {
+            return Err(RenderError::gpu("Vorschaubild ohne Proxy"));
+        };
+        // Ein offener Readback gehoert zum vorigen Auftrag: abholen und
+        // verwerfen (der Pass nimmt sonst keinen neuen an).
+        if self.thumb_readback.is_pending() {
+            let _ = self.thumb_readback.try_take();
+            if self.thumb_readback.is_pending() {
+                return Err(RenderError::gpu("Vorschaubild-Readback offen"));
+            }
+        }
+        let src = &satz.source;
+        let ziel = thumb_size(output_size(src.width, src.height, p), long_edge);
+        let gpu = &self.gpu;
+        let tex = self
+            .developer
+            .render_uncached(gpu, src, p, ziel, &mut |cmd, _| {
+                gpu.queue.submit([cmd]);
+                None
+            })?;
+        let _ = self.thumb_readback.request_whole(gpu, &tex)?;
+        self.thumb_tex = Some(tex);
+        Ok(())
+    }
+
+    fn poll_thumb(&mut self) -> Option<(u32, u32, Vec<u8>)> {
+        self.thumb_tex.as_ref()?;
+        match self.thumb_readback.try_take()? {
+            Ok(d) => {
+                self.thumb_tex = None;
+                Some((d.width, d.height, d.rgba))
+            }
+            Err(e) => {
+                eprintln!("lumen: Editor-Vorschaubild nicht lesbar: {e}");
+                self.thumb_tex = None;
+                None
+            }
+        }
+    }
+
+    fn drain_frame_ms(&mut self) -> Vec<f64> {
+        let mut v = Vec::new();
+        for t in [&mut self.full_timer, &mut self.drag_timer]
+            .into_iter()
+            .flatten()
+        {
+            v.extend(t.drain_recorded());
+        }
+        v
     }
 }

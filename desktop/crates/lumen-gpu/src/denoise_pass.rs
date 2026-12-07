@@ -328,7 +328,10 @@ fn pass(
 /// Zeichnet die elf Paesse von `src` (Quelle, sRGB) nach `ziel` (`denoised`)
 /// auf. Der Anfangs-Zeitstempel aus `timestamp_writes` geht an den ersten
 /// Pass, der End-Zeitstempel (falls gesetzt, `__time_denoise_only`) an
-/// `denoise-compose`. Rueckgabe: Labels in Reihenfolge.
+/// `denoise-compose`. `nach_pass` laeuft nach jedem Pass mit dessen Label
+/// (N6 `render_uncached`: ein Command-Buffer je Pass). Rueckgabe: Labels in
+/// Reihenfolge.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn encode(
     gpu: &Gpu,
     encoder: &mut wgpu::CommandEncoder,
@@ -337,6 +340,7 @@ pub(crate) fn encode(
     sc: &Scratch,
     ziel: &wgpu::TextureView,
     timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    nach_pass: &mut dyn FnMut(&mut wgpu::CommandEncoder, &'static str),
 ) -> Vec<&'static str> {
     let (mut timestamp_writes, mut ts_ende) = match timestamp_writes {
         Some(w) => (
@@ -377,6 +381,7 @@ pub(crate) fn encode(
             &[anhang(&sc.t.1, false)],
             timestamp_writes.take(),
         );
+        nach_pass(encoder, LABELS_H[i]);
         if i == 0 {
             pass(
                 gpu,
@@ -406,6 +411,7 @@ pub(crate) fn encode(
                 None,
             );
         }
+        nach_pass(encoder, LABELS_V[i]);
         labels.push(LABELS_H[i]);
         labels.push(LABELS_V[i]);
     }
@@ -420,6 +426,7 @@ pub(crate) fn encode(
         &[anhang(ziel, false)],
         ts_ende.take(),
     );
+    nach_pass(encoder, LABEL_COMPOSE);
     labels.push(LABEL_COMPOSE);
     labels
 }

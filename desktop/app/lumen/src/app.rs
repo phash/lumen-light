@@ -86,12 +86,14 @@ use crate::lifecycle::{
 };
 use crate::loader::{Loader, LoaderEvent};
 use crate::open_ui::{dialog_start_dir, drop_hint_visible, first_openable};
+use crate::params::params_for_state;
 use crate::render::{PreparedKind, PreparedValue, ReadbackRequest, RenderError, Renderer, Target};
 use crate::session::{
     Banner, BannerAction, BannerKind, CatalogEdit, OpenOrigin, RebuildTimer, Session, Stage,
     banner_cmd, proxy_rebuild_needed, raw_error_text,
 };
 use crate::settings::{LibrarySource, Settings, SettingsWriter};
+use crate::thumb_jobs::{EditorThumbReq, ThumbDeps, ThumbJobs, job_from_wanted};
 use crate::ui::mask_list::{MaskListAction, MaskListView};
 use crate::ui::overlay::{self, OverlayOutput};
 use crate::ui::panels::{Choice, CurveHost, CurveOps, Gesture, PanelHost, ParamView};
@@ -203,6 +205,9 @@ pub struct AppDeps<R> {
     pub catalog: Option<Box<dyn CatalogPort>>,
     /// „Im Dateimanager zeigen“; `None` = Menuepunkt tut nichts.
     pub reveal: Option<Arc<dyn FolderRevealPort>>,
+    /// GPU-Scheduler und Hintergrund-Renderer (N6 Task 20); `None` = keine
+    /// Hintergrund-Vorschaubilder, keine Pause (Tests, Selbsttest).
+    pub thumbs: Option<ThumbDeps>,
 }
 
 impl<R> AppDeps<R> {
@@ -224,6 +229,7 @@ impl<R> AppDeps<R> {
             diag: None,
             catalog: None,
             reveal: None,
+            thumbs: None,
         }
     }
 }
@@ -312,6 +318,8 @@ pub struct LumenApp<R: Renderer> {
     io: IoWorker,
     state: EditorState,
     session: Option<Session>,
+    /// Vorschaubild-Auftraege, Editor-Vorschaubild, GPU-Scheduler (N6 Task 20).
+    thumbs: ThumbJobs,
     banners: Vec<Banner>,
     folder: FolderNav,
     /// Startpfad: erst als Ordner versuchen, sonst als Datei oeffnen.
@@ -668,6 +676,7 @@ impl<R: Renderer> LumenApp<R> {
             restart_spawner: deps.restart_spawner,
             file_dialog: deps.file_dialog.map(Arc::from),
             reveal: deps.reveal,
+            thumbs: ThumbJobs::new(deps.thumbs),
             waker,
             open_tx,
             open_rx,
@@ -834,6 +843,7 @@ impl<R: Renderer> LumenApp<R> {
                 }
             }
             cmd::LIBRARY_RESCAN => self.rescan_source(),
+            cmd::LIBRARY_REBUILD_THUMBS => self.rebuild_thumbs(),
             cmd::LIBRARY_TOGGLE_XMP_WRITE => self.toggle_xmp_write(),
             cmd::LIBRARY_REMOVE_SELECTED => {
                 let ids: Vec<ImageId> = self
@@ -1092,6 +1102,29 @@ impl<R: Renderer> LumenApp<R> {
             self.update_settings(|s| s.library.source = src);
         }
         self.library_refilter();
+    }
+
+    /// „Vorschaubilder neu erzeugen“: die Auswahl, ohne Auswahl die
+    /// aktuelle Quelle (ohne Filter).
+    fn rebuild_thumbs(&mut self) {
+        let Some(port) = self.catalog.as_deref() else {
+            return;
+        };
+        let auswahl: Vec<ImageId> = self
+            .library
+            .selection()
+            .ids()
+            .into_iter()
+            .map(ImageId)
+            .collect();
+        let scope = if auswahl.is_empty() {
+            let mut q = crate::library::state::query_from(&self.settings);
+            q.filter = lumen_core::library::filter::LibraryFilter::default();
+            lumen_catalog::ThumbScope::Query(q)
+        } else {
+            lumen_catalog::ThumbScope::Images(auswahl)
+        };
+        port.rebuild_thumbs(scope);
     }
 
     /// F5 / `builtin.library.rescan`: Ordner-Quelle neu einlesen, sonst
@@ -1467,6 +1500,8 @@ impl<R: Renderer> LumenApp<R> {
             self.set_bypass(false);
             self.state.flush();
             self.note_edit(now);
+            // Verlassen: Editor-Vorschaubild des bearbeiteten Bildes.
+            self.request_editor_thumb();
             self.autosave.on_focus_lost(now);
             for o in self.autosave.due(now) {
                 self.send_write(o);
@@ -1519,6 +1554,24 @@ impl<R: Renderer> LumenApp<R> {
                 }
                 CatalogEvent::PendingWrites { sidecar } => {
                     self.on_pending_writes(sidecar);
+                    continue;
+                }
+                CatalogEvent::ThumbWanted {
+                    id,
+                    kind,
+                    path,
+                    no_mmap,
+                    src_sig,
+                    edit,
+                } => {
+                    self.thumbs.on_wanted(job_from_wanted(
+                        id,
+                        kind,
+                        path,
+                        no_mmap,
+                        src_sig,
+                        edit.as_deref(),
+                    ));
                     continue;
                 }
                 e => e,
@@ -2160,21 +2213,13 @@ impl<R: Renderer> LumenApp<R> {
     /// Regler, Geometrie und Masken; im Crop-Modus ist der Zuschnitt
     /// Identitaet (das ganze gedrehte Bild ist sichtbar).
     pub fn develop_params(&self, bypass: bool) -> DevelopParams {
-        let s = &self.state;
-        let crop = if self.view_ui.crop_mode {
-            CropRect::default()
-        } else {
-            s.crop_rect
-        };
-        DevelopParams::from_adjustments(&s.adjustments)
-            .with_noise(self.current_noise())
-            .with_bypass(bypass)
-            .with_geometry(Geometry {
-                crop,
-                straighten_angle: s.straighten_angle,
-                lens: s.lens_correction,
-            })
-            .with_masks(s.masks.clone())
+        // Dieselbe Abbildung wie der Hintergrund-Renderer (N6 Task 20).
+        let mut p =
+            params_for_state(&self.state.to_edit_state(), self.current_noise()).with_bypass(bypass);
+        if self.view_ui.crop_mode {
+            p.geometry.crop = CropRect::default();
+        }
+        p
     }
 
     /// Crop-Modus ein/aus (nicht im Verlauf). Einschalten nur mit
@@ -2740,6 +2785,7 @@ impl<R: Renderer> LumenApp<R> {
         };
         s.image_id = Some(row.id);
         s.row_mtime_ns = Some(row.mtime_ns);
+        s.src_sig = Some(lumen_catalog::thumbs::src_sig_stat(row.size, row.mtime_ns));
         s.catalog_edit = CatalogEdit::Waiting(req);
         let path = s.path.clone();
         self.catalog_photos
@@ -2779,6 +2825,11 @@ impl<R: Renderer> LumenApp<R> {
         }
         self.state.flush();
         self.note_edit(now);
+        // Bildwechsel: Editor-Vorschaubild des bearbeiteten Bildes, solange
+        // sein Proxy noch im Renderer liegt (N6 Task 20).
+        self.request_editor_thumb();
+        // Vordergrund-Decode beginnt: Hintergrund pausiert bis `Full`.
+        self.thumbs.set_foreground_decode(true);
         if let Some(s) = &self.session
             && s.fingerprint.is_none()
             && !s.finished
@@ -3065,6 +3116,7 @@ impl<R: Renderer> LumenApp<R> {
         self.start_readback();
         self.renderer.poll();
         self.take_gpu_results(now);
+        self.tick_thumbs(ctx, now);
         self.diag_finish();
         self.poll_quit(ctx, now);
         self.update_title(ctx);
@@ -3128,6 +3180,9 @@ impl<R: Renderer> LumenApp<R> {
     /// schreiben (hoechstens 3 s), dann neu starten (hoechstens einmal je
     /// 60 s) oder die Fehlerseite zeigen.
     fn on_device_lost(&mut self, ctx: &egui::Context, grund: &str) {
+        // Hintergrund-Renderer haelt an, seine Auftraege bleiben (Neubau mit
+        // dem N3-Neustart).
+        self.thumbs.device_lost();
         eprintln!(
             "{}{}{grund}{}",
             strings::DEVICE_LOST_RESTARTING,
@@ -3331,6 +3386,7 @@ impl<R: Renderer> LumenApp<R> {
                     }
                 }
             }
+            IoResult::Thumb { id, thumb } => self.on_thumb_encoded(id, thumb),
             IoResult::Stat {
                 id,
                 size,
@@ -3697,10 +3753,107 @@ impl<R: Renderer> LumenApp<R> {
 
     // ----- Autosave -----
 
+    // ----- Vorschaubilder (N6 Task 20) -----
+
+    /// Editor-Vorschaubild des offenen Katalog-Bildes beauftragen, wenn
+    /// seit dem letzten eine Edit-Aenderung kam und der Stand neu ist:
+    /// `render_uncached` auf dem UI-`Developer` (Editor-Caches unberuehrt),
+    /// lange Kante min(1600, Proxy-Kante), Readback in `logic()`.
+    fn request_editor_thumb(&mut self) {
+        if self.thumbs.editor_changed().is_none() {
+            return;
+        }
+        let Some((id, src_sig)) = self
+            .session
+            .as_ref()
+            .filter(|s| s.proxy_installed)
+            .and_then(|s| s.image_id.zip(s.src_sig))
+        else {
+            self.thumbs.editor_started(None);
+            return;
+        };
+        let stand = self.state.to_edit_state();
+        let hash = lumen_catalog::edit_hash::edit_hash(&stand);
+        if self.thumbs.editor_already(id, hash) {
+            return;
+        }
+        let p = params_for_state(&stand, self.current_noise());
+        match self
+            .renderer
+            .request_thumb(&p, lumen_gpu::thumb::THUMB_RENDER_EDGE)
+        {
+            Ok(()) => self.thumbs.editor_started(Some(EditorThumbReq {
+                id,
+                src_sig,
+                edit_hash: hash,
+            })),
+            Err(e) => {
+                eprintln!("lumen: Editor-Vorschaubild: {e}");
+                self.thumbs.editor_started(None);
+            }
+        }
+    }
+
+    /// Je `logic()`: Vordergrund-Decode und Frame-Zeiten an den Scheduler,
+    /// sichtbare Bilder zuerst, fertige Vorschaubilder an `lumen-io`,
+    /// Editor-Vorschaubild nach `EDITOR_THUMB_QUIET_MS` Ruhe (nie waehrend
+    /// eines Zugs oder einer Geste).
+    fn tick_thumbs(&mut self, ctx: &egui::Context, now: Millis) {
+        let decodiert = self.session.as_ref().is_some_and(|s| {
+            !s.full_available && !s.finished && !matches!(s.stage, Stage::Failed | Stage::Empty)
+        });
+        self.thumbs.set_foreground_decode(decodiert);
+        let frames = self.renderer.drain_frame_ms();
+        let editor_aktiv = self.view == MainView::Editor && self.editable();
+        self.thumbs.note_frames(&frames, editor_aktiv);
+        if self.library.is_open() {
+            let sichtbar = self.library.visible().to_vec();
+            self.thumbs.prioritize(&sichtbar);
+        }
+        for (id, raw) in self.thumbs.take_outputs() {
+            self.io.send(IoJob::EncodeThumb { id, raw });
+        }
+        if self.thumbs.editor_pending()
+            && let Some((w, h, px)) = self.renderer.poll_thumb()
+            && let Some((id, raw)) = self.thumbs.editor_finished(w, h, px)
+        {
+            self.io.send(IoJob::EncodeThumb { id, raw });
+        }
+        if self.thumbs.editor_pending() {
+            ctx.request_repaint();
+        }
+        if let Some(rest) = self.thumbs.editor_quiet_rest(now) {
+            let gesperrt = self.drag || self.events.interacting() || self.view != MainView::Editor;
+            if rest == 0 && !gesperrt {
+                self.request_editor_thumb();
+            } else if rest > 0 {
+                ctx.request_repaint_after(Duration::from_millis(rest));
+            }
+        }
+    }
+
+    /// `lumen-io` hat ein Vorschaubild kodiert: an den Katalog.
+    fn on_thumb_encoded(&mut self, id: ImageId, thumb: Option<lumen_catalog::RenderedThumb>) {
+        match (thumb, self.catalog.as_deref()) {
+            (Some(t), Some(port)) => port.store_thumb(id, t),
+            (None, _) => eprintln!("lumen: Vorschaubild {} nicht kodierbar", id.0),
+            _ => {}
+        }
+    }
+
     /// Reicht einen geaenderten Stand an den Autosave des offenen Bildes.
     fn note_edit(&mut self, now: Millis) {
+        if !std::mem::take(&mut self.edited) || !self.editable() {
+            return;
+        }
+        // N6 Task 20: jede Edit-Aenderung pausiert den Hintergrund; ein
+        // Katalog-Bild bekommt danach ein Editor-Vorschaubild (nicht in der
+        // Diagnose, die kuenstlich bearbeitet).
+        let katalog = self.session.as_ref().is_some_and(|s| s.image_id.is_some());
+        self.thumbs
+            .on_edit_change(now, katalog && self.diag.is_none());
         // Die Diagnose bearbeitet kuenstlich und schreibt nie.
-        if !std::mem::take(&mut self.edited) || !self.editable() || self.diag.is_some() {
+        if self.diag.is_some() {
             return;
         }
         let s = self.state.to_edit_state();

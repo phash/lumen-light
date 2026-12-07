@@ -625,6 +625,8 @@ ui_strings! {
     MENU_LIBRARY = "Bibliothek";
     MENU_FILE_ADD_FOLDER = "Ordner hinzufügen …";
     CMD_LIBRARY_RESCAN = "Neu einlesen";
+    /// Menue „Bibliothek → Vorschaubilder neu erzeugen“ (N6 Task 20).
+    CMD_LIBRARY_REBUILD_THUMBS = "Vorschaubilder neu erzeugen";
     /// Menue-Haekchen (N6 Task 19, `import.xmp_write`).
     CMD_LIBRARY_TOGGLE_XMP_WRITE = "Bewertungen in XMP schreiben";
     /// Ablegen von Bilddateien: „1 Ordner wird …“ / „2“ + Suffix.

@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::SystemTime;
 
-use lumen_catalog::{ImageId, OwnWrites};
+use lumen_catalog::{ImageId, OwnWrites, RenderedThumb};
 use lumen_core::edit_state::ImageEditState;
 use lumen_sidecar::{
     DiskState, Fingerprint, ImageRef, Loaded, Location, SidecarFile, SidecarStore, WriteError,
@@ -22,6 +22,7 @@ use lumen_sidecar::{
 use sha2::{Digest, Sha256};
 
 use crate::folder::{FolderList, list_folder};
+use crate::thumb_jobs::RawThumb;
 
 /// Weckruf nach jedem Ergebnis.
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
@@ -71,6 +72,9 @@ pub enum IoJob {
     /// Begleitdatei erneut lesen (Fokus-Rueckkehr, Spec „Konflikt“): wie
     /// `Load`, aber ohne Generation; die App vergleicht den Plattenstand.
     Recheck(PathBuf),
+    /// Gerendertes Vorschaubild zu JPEG kodieren (N6 Task 20; Editor bzw.
+    /// Hintergrund-Renderer), Ergebnis an `Catalog::store_thumb`.
+    EncodeThumb { id: ImageId, raw: RawThumb },
 }
 
 /// Ergebnis eines Auftrags.
@@ -105,6 +109,11 @@ pub enum IoResult {
         sha: [u8; 32],
         /// (Laenge, mtime in ns) bzw. `None`, wenn `stat` scheiterte.
         meta: Option<(u64, i64)>,
+    },
+    /// Kodiertes Vorschaubild; `None` = keine brauchbaren Pixel.
+    Thumb {
+        id: ImageId,
+        thumb: Option<RenderedThumb>,
     },
 }
 
@@ -339,6 +348,10 @@ fn ausfuehren(job: IoJob, store: &mut SidecarStore, data_dir: Option<&Path>) -> 
             let loaded = lumen_sidecar::load(&photo, data_dir);
             IoResult::Rechecked { photo, loaded }
         }
+        IoJob::EncodeThumb { id, raw } => IoResult::Thumb {
+            id,
+            thumb: raw.encode(),
+        },
     }
 }
 

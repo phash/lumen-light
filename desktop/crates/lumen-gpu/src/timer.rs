@@ -128,7 +128,13 @@ pub struct GpuTimer {
     periode_ns: f64,
     generation: u64,
     seq: u64,
+    /// Werte seit dem letzten `drain_recorded` (N6: Fenster `interactive_p95`
+    /// des GPU-Schedulers, 120 Frames), hoechstens `NEU_MAX`.
+    neu: Vec<f64>,
 }
+
+/// Hoechstens so viele ungelesene Werte haelt `GpuTimer::neu`.
+const NEU_MAX: usize = 240;
 
 impl GpuTimer {
     /// `None`, wenn das Geraet ohne `TIMESTAMP_QUERY` angelegt wurde.
@@ -171,7 +177,21 @@ impl GpuTimer {
             periode_ns: f64::from(gpu.queue.get_timestamp_period()),
             generation: 0,
             seq: 0,
+            neu: Vec::new(),
         })
+    }
+
+    /// Gibt die seit dem letzten Aufruf aufgenommenen Messwerte (ms) zurueck
+    /// und vergisst sie (N6: `interactive_p95` ueber 120 Frames).
+    pub fn drain_recorded(&mut self) -> Vec<f64> {
+        std::mem::take(&mut self.neu)
+    }
+
+    fn merke(&mut self, ms: f64) {
+        if self.neu.len() >= NEU_MAX {
+            self.neu.remove(0);
+        }
+        self.neu.push(ms);
     }
 
     /// Nimmt einen Messwert in Millisekunden ins Fenster auf.
@@ -216,6 +236,7 @@ impl GpuTimer {
                 && slot.generation == self.generation
             {
                 self.fenster.record(ms);
+                self.merke(ms);
                 aufgenommen += 1;
             }
         }
