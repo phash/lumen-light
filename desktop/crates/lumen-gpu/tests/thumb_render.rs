@@ -8,6 +8,12 @@
 //!   lokaler Kontrast, Entrauschen) hart dE-Mittel <= 1,0 und hoechstens
 //!   0,1 % der Pixel mit einer Kanalabweichung > 8/255 (A54, Manuel
 //!   2026-12-07 Option B; das blanke max nur berichtet), mit nur berichtet.
+//! - `renderer_gleich_render_to_rgba8`: echte `ThumbRenderer`-Auftraege
+//!   (Decode, `box_downscale`, Upload, Submits ueber den Scheduler, eigener
+//!   Readback) == `render_to_rgba8` (max 2/255), auch Hochformat mit
+//!   Zeilenbreite ungleich Vielfachem von 256 Byte.
+//! - `beenden_*`/`geraeteverlust_waehrend_submit_wartet`: ein im Scheduler-
+//!   Tor wartender Render-Thread haelt `Drop` bzw. den Verlust nicht auf.
 //! - weitere: kein Pipeline-Thread, Cache-Zaehler unveraendert, Zielkante
 //!   sinkt, Geraeteverlust, Warten ohne UI-Frames, Rauschmodell unskaliert.
 
@@ -21,6 +27,7 @@ use std::time::{Duration, Instant};
 
 use golden::{GoldenSet, golden_root, gpu_fuer_test, load_sets, vergleiche};
 use lumen_core::adjustments::Adjustments;
+use lumen_gpu::GpuError;
 use lumen_gpu::sched::{GpuScheduler, SystemSchedClock};
 use lumen_gpu::thumb::{ThumbJob, ThumbOutput, ThumbRenderer, rgba8_auf_kante, thumb_noise};
 use lumen_gpu::{
@@ -30,6 +37,11 @@ use lumen_gpu::{
 use lumen_raw::{DecodeMode, DecoderRegistry, Rgb16Image, box_downscale, decode, testutil};
 
 const DATEI: &str = "Nikon_D7100.NEF";
+const HOCHFORMAT: &str = "Nikon_1_S2_portrait.NEF";
+/// Alle Paesse mit diesen ns/px vorhersagen: Zielkante bleibt sicher 1600.
+const NS_KLEIN: f64 = 0.01;
+/// So schnell muss `Drop` bzw. der Verlust einen wartenden Thread beenden.
+const MAX_BEENDEN: Duration = Duration::from_secs(2);
 const SETS_GLEICH: [&str; 4] = ["neutral-pv2", "combo-pv2", "geo-combo-pv1", "masks-max"];
 const EDITOR_KANTE: u32 = 2560;
 const MAX_DE_MITTEL: f64 = 1.0;
@@ -549,4 +561,226 @@ fn rauschmodell_unskaliert() {
     r.enqueue(job(2, None));
     let _ = warte(&r, Duration::from_secs(60));
     assert_eq!(r.__last_params().expect("Parameter").noise, None);
+}
+
+const ALLE_PAESSE: [PassKind; 6] = [
+    PassKind::MaskEffect,
+    PassKind::DenoiseH,
+    PassKind::DenoiseV,
+    PassKind::DenoiseCompose,
+    PassKind::DetailCache,
+    PassKind::Develop,
+];
+
+fn renderer(sched: Arc<GpuScheduler>) -> ThumbRenderer {
+    ThumbRenderer::spawn(
+        gpu_fuer_test().share(),
+        sched,
+        Arc::new(DecoderRegistry::with_builtin()),
+        Arc::new(|| {}),
+    )
+}
+
+#[test]
+fn renderer_gleich_render_to_rgba8() {
+    let _l = sperre();
+    let (Some(quer), Some(hoch)) = (pfad(), testutil::fixture(HOCHFORMAT)) else {
+        return;
+    };
+    let gpu = gpu_fuer_test();
+    let dev = Developer::new(gpu, wgpu::TextureFormat::Rgba8Unorm);
+    dev.wait_variants();
+    let r = renderer(system_sched());
+    for p in ALLE_PAESSE {
+        r.__set_pass_ns_per_px(p, NS_KLEIN);
+    }
+    let faelle: Vec<(&str, PathBuf, String, DevelopParams)> = SETS_GLEICH
+        .iter()
+        .map(|id| {
+            (
+                "Nikon_D7100",
+                quer.clone(),
+                (*id).to_owned(),
+                set(id).params(),
+            )
+        })
+        .chain(std::iter::once((
+            "Nikon_D7100",
+            quer.clone(),
+            "voller-vorpass".to_owned(),
+            voller_vorpass(),
+        )))
+        .chain(["neutral-pv2", "geo-combo-pv1"].map(|id| {
+            (
+                "Nikon_1_S2_portrait",
+                hoch.clone(),
+                id.to_owned(),
+                set(id).params(),
+            )
+        }))
+        .collect();
+    let mut ungerade_zeile = false;
+    let mut geprueft = 0;
+    for (i, (fixture, datei, id, p)) in faelle.into_iter().enumerate() {
+        let id_job = i as i64 + 1;
+        r.enqueue(ThumbJob {
+            image_id: id_job,
+            path: datei.clone(),
+            no_mmap: false,
+            src_sig: [1; 32],
+            params: Some(p.clone()),
+            edit_hash: None,
+        });
+        let o = warte(&r, Duration::from_secs(120));
+        assert_eq!(o.error, None, "{fixture}/{id}");
+        assert_eq!(o.image_id, id_job);
+        assert_eq!(o.reduced_edge, None, "{fixture}/{id}: Zielkante gesenkt");
+        let (w, h, ist) = o.rgba1600.expect("1600er");
+        // Referenz: gleiche Quelle (voller Decode, box_downscale 1600) und
+        // gleiches Rauschmodell wie der Renderer (Ruling 5).
+        let full = decode(&datei, DecodeMode::Full).expect("Decode").0;
+        let p = if denoise_active(&p.adjustments) {
+            p.with_noise(Some(thumb_noise(&full)))
+        } else {
+            p
+        };
+        let src = SourceTexture::upload(gpu, &box_downscale(&full, 1600)).expect("Upload");
+        drop(full);
+        assert_eq!(
+            [w, h],
+            output_size(src.width, src.height, &p),
+            "{fixture}/{id}: Groesse"
+        );
+        let soll = dev.render_to_rgba8(gpu, &src, &p).expect("render_to_rgba8");
+        let v = vergleiche(fixture, &id, &ist, &soll);
+        eprintln!(
+            "{fixture}/{id}: {w}x{h} (Zeile {} B) max {} dE mittel {:.4}",
+            w * 4,
+            v.max,
+            v.mean_de
+        );
+        assert!(v.max <= 2, "{fixture}/{id}: max {} > 2/255", v.max);
+        ungerade_zeile |= (w * 4) % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT != 0;
+        geprueft += 1;
+    }
+    assert!(
+        ungerade_zeile,
+        "kein Fall mit Zeilenbreite ungleich Vielfachem von 256 Byte"
+    );
+    eprintln!("renderer_gleich_render_to_rgba8: geprueft {geprueft}");
+}
+
+/// Startet einen Auftrag und wartet, bis der Render-Thread im Scheduler-
+/// Tor haengt (Budget 0: `interactive_p95` 15 ms).
+fn im_tor_geparkt(sched: &Arc<GpuScheduler>) -> ThumbRenderer {
+    sched.set_interactive_p95(15.0);
+    assert_eq!(sched.budget_ms(), 0.0);
+    let r = renderer(Arc::clone(sched));
+    r.enqueue(job(1, Some(set("combo-pv2").params())));
+    let t = Instant::now();
+    while sched.__waiting() == 0 {
+        assert!(
+            t.elapsed() < Duration::from_secs(60),
+            "Render-Thread erreicht das Tor nicht"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(r.current(), Some(1));
+    r
+}
+
+/// `drop(r)` auf einem Hilfsthread, Rueckgabe: Dauer (None = haengt).
+fn drop_mit_frist(r: ThumbRenderer) -> Option<Duration> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let t = Instant::now();
+        drop(r);
+        let _ = tx.send(t.elapsed());
+    });
+    rx.recv_timeout(MAX_BEENDEN).ok()
+}
+
+#[test]
+fn beenden_waehrend_vordergrund_decode() {
+    let _l = sperre();
+    if voll().is_none() {
+        return;
+    }
+    let sched = system_sched();
+    let r = im_tor_geparkt(&sched);
+    // Fall (a): der Editor-Decode laeuft noch, als das Fenster schliesst;
+    // nur der Vordergrund-Decode haelt das Tor zu.
+    sched.set_foreground_decode(true);
+    sched.set_interactive_p95(0.0);
+    let d = drop_mit_frist(r);
+    assert!(d.is_some(), "Drop haengt im Scheduler-Tor");
+    eprintln!("Drop nach {d:?}");
+    assert_eq!(sched.__waiting(), 0);
+    assert!(!sched.in_flight());
+}
+
+#[test]
+fn beenden_bei_budget_null() {
+    let _l = sperre();
+    if voll().is_none() {
+        return;
+    }
+    let sched = system_sched();
+    // Fall (b): interactive_p95 >= 14,7 ms, Budget bleibt 0.
+    let r = im_tor_geparkt(&sched);
+    let d = drop_mit_frist(r);
+    assert!(d.is_some(), "Drop haengt im Scheduler-Tor");
+    eprintln!("Drop nach {d:?}");
+    assert_eq!(sched.__waiting(), 0);
+    assert!(!sched.in_flight());
+}
+
+#[test]
+fn geraeteverlust_waehrend_submit_wartet() {
+    let _l = sperre();
+    if voll().is_none() {
+        return;
+    }
+    let sched = system_sched();
+    let r = im_tor_geparkt(&sched);
+    r.device_lost();
+    let t = Instant::now();
+    while r.current().is_some() {
+        assert!(
+            t.elapsed() < MAX_BEENDEN,
+            "Verlust beendet das Warten nicht"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(r.queued(), vec![1], "Auftrag bleibt");
+    assert_eq!(sched.__waiting(), 0);
+    assert!(r.try_recv().is_none());
+    assert!(drop_mit_frist(r).is_some());
+}
+
+#[test]
+fn submit_abbruch_reicht_nicht_ein() {
+    let _l = sperre();
+    let gpu = gpu_fuer_test();
+    let sched = system_sched();
+    sched.set_foreground_decode(true);
+    let halt = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let h = Arc::clone(&halt);
+    let s = Arc::clone(&sched);
+    let device = gpu.device.clone();
+    let queue = gpu.queue.clone();
+    let cmd = gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None })
+        .finish();
+    let t = std::thread::spawn(move || {
+        s.submit_background_or_stop(&device, &queue, cmd, 1.0, &|| h.load(Ordering::SeqCst))
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(sched.__waiting(), 1);
+    halt.store(true, Ordering::SeqCst);
+    let e = t.join().expect("Thread");
+    assert_eq!(e, Err(GpuError::Cancelled));
+    assert!(!sched.in_flight(), "Platz nicht belegt");
+    assert_eq!(sched.__waiting(), 0);
 }

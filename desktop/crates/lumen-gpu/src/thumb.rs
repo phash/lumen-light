@@ -377,7 +377,10 @@ fn auftrag(
     let quelle = box_downscale(&full, kante);
     drop(full);
     g.sperre().last_params = Some(params.clone());
-    match rendern(gpu, dev, sched, &quelle, &params) {
+    // Beenden (`Drop`) oder Geraeteverlust beenden auch das Warten auf das
+    // Scheduler-Tor, sonst haengt `Drop` bei dauerhaft geschlossenem Tor.
+    let stop = || g.halt() || gpu.is_lost();
+    match rendern(gpu, dev, sched, &quelle, &params, &stop) {
         Ok((w, h, rgba)) => {
             let rgba400 = rgba8_auf_kante(w, h, &rgba, THUMB_SMALL_EDGE);
             let voll = kante == THUMB_RENDER_EDGE;
@@ -463,6 +466,7 @@ fn rendern(
     sched: &GpuScheduler,
     quelle: &Rgb16Image,
     params: &DevelopParams,
+    stop: &dyn Fn() -> bool,
 ) -> Result<(u32, u32, Vec<u8>), GpuError> {
     let src = SourceTexture::upload(gpu, quelle)?;
     let ziel = output_size(src.width, src.height, params);
@@ -471,7 +475,7 @@ fn rendern(
         if erster_fehler.is_some() {
             return None;
         }
-        match sched.submit_background(&gpu.device, &gpu.queue, cmd, vorhergesagt) {
+        match sched.submit_background_or_stop(&gpu.device, &gpu.queue, cmd, vorhergesagt, stop) {
             Ok(ms) => Some(ms),
             Err(e) => {
                 erster_fehler = Some(e);
@@ -482,13 +486,18 @@ fn rendern(
     if let Some(e) = erster_fehler {
         return Err(e);
     }
-    let rgba = lies_rgba8(gpu, sched, &tex)?;
+    let rgba = lies_rgba8(gpu, sched, &tex, stop)?;
     Ok((ziel[0], ziel[1], rgba))
 }
 
 /// Kopiert `tex` (RGBA8) ueber den Scheduler in einen Puffer und liest ihn
 /// auf diesem Thread (nie auf dem UI-Thread).
-fn lies_rgba8(gpu: &Gpu, sched: &GpuScheduler, tex: &wgpu::Texture) -> Result<Vec<u8>, GpuError> {
+fn lies_rgba8(
+    gpu: &Gpu,
+    sched: &GpuScheduler,
+    tex: &wgpu::Texture,
+    stop: &dyn Fn() -> bool,
+) -> Result<Vec<u8>, GpuError> {
     let (w, h) = (tex.width(), tex.height());
     let row = w * 4;
     let padded =
@@ -516,7 +525,7 @@ fn lies_rgba8(gpu: &Gpu, sched: &GpuScheduler, tex: &wgpu::Texture) -> Result<Ve
         },
         tex.size(),
     );
-    sched.submit_background(&gpu.device, &gpu.queue, encoder.finish(), KOPIE_MS)?;
+    sched.submit_background_or_stop(&gpu.device, &gpu.queue, encoder.finish(), KOPIE_MS, stop)?;
     let slice = buffer.slice(..);
     let (stx, srx) = mpsc::channel();
     slice.map_async(wgpu::MapMode::Read, move |r| {

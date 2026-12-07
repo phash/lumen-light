@@ -12,6 +12,7 @@
 //! nie auf dem UI-Thread; den Abschluss treibt `device.poll` dort selbst
 //! (haengt nicht an UI-Frames, KWin/DPMS ohne Frame-Callbacks).
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -90,6 +91,9 @@ struct Zustand {
 pub struct GpuScheduler {
     clock: Arc<dyn SchedClock>,
     z: Mutex<Zustand>,
+    /// Aufrufer, die gerade in `submit_background*` auf das Tor warten
+    /// (Testhaken `__waiting`).
+    wartend: AtomicUsize,
 }
 
 impl std::fmt::Debug for GpuScheduler {
@@ -111,6 +115,7 @@ impl GpuScheduler {
                 foreground_decode: false,
                 in_flight: false,
             }),
+            wartend: AtomicUsize::new(0),
         })
     }
 
@@ -248,11 +253,20 @@ impl GpuScheduler {
         self.freigeben();
     }
 
+    /// Nur Tests: wie viele Aufrufer warten gerade in
+    /// `submit_background*` auf das Tor.
+    #[doc(hidden)]
+    pub fn __waiting(&self) -> usize {
+        self.wartend.load(Ordering::SeqCst)
+    }
+
     /// Reicht `cmd` ein, sobald das Tor offen ist (blockiert den
     /// aufrufenden Hintergrund-Thread, nie den UI-Thread), und wartet per
     /// `device.poll(Wait)` auf genau diese Einreichung (hoechstens
     /// `BG_SUBMIT_TIMEOUT`). Rueckgabe: Wandzeit vom Submit bis fertig in
-    /// Millisekunden (Messwert fuer die ns/px-Vorhersage).
+    /// Millisekunden (Messwert fuer die ns/px-Vorhersage). Ohne
+    /// Abbruchmoeglichkeit: Hintergrund-Threads, die beendet werden koennen,
+    /// nutzen `submit_background_or_stop`.
     pub fn submit_background(
         &self,
         device: &wgpu::Device,
@@ -260,16 +274,23 @@ impl GpuScheduler {
         cmd: wgpu::CommandBuffer,
         predicted_ms: f64,
     ) -> Result<f64, GpuError> {
-        loop {
-            match self.belegen(predicted_ms) {
-                Admit::Go => break,
-                Admit::Wait(ms) => {
-                    std::thread::sleep(Duration::from_millis(ms.clamp(1, WAIT_SLICE_MS)));
-                }
-                // `belegen` klemmt auf MAX_BG_SUBMIT_MS, TooBig kommt nicht.
-                Admit::TooBig => std::thread::sleep(Duration::from_millis(BUDGET_RETRY_MS)),
-            }
-        }
+        self.submit_background_or_stop(device, queue, cmd, predicted_ms, &|| false)
+    }
+
+    /// Wie `submit_background`, aber das Warten auf das Tor endet, sobald
+    /// `stop()` true liefert (Beenden, Geraeteverlust): dann wird `cmd`
+    /// nicht eingereicht und `GpuError::Cancelled` kommt zurueck. Sonst
+    /// bliebe der Thread bei dauerhaft geschlossenem Tor (Vordergrund-
+    /// Decode ohne Ende, Budget 0) haengen und `Drop` des Besitzers mit.
+    pub fn submit_background_or_stop(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        cmd: wgpu::CommandBuffer,
+        predicted_ms: f64,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<f64, GpuError> {
+        self.warte_auf_tor(predicted_ms, stop)?;
         let start = Instant::now();
         let idx = queue.submit([cmd]);
         let poll = device.poll(wgpu::PollType::Wait {
@@ -285,6 +306,27 @@ impl GpuScheduler {
             )),
             Err(e) => Err(GpuError::Readback(format!("Warten auf die GPU: {e}"))),
         }
+    }
+
+    /// Wartet, bis `belegen` den Platz „in Arbeit“ vergibt, oder bricht bei
+    /// `stop()` mit `GpuError::Cancelled` ab (Platz dann nicht belegt).
+    fn warte_auf_tor(&self, predicted_ms: f64, stop: &dyn Fn() -> bool) -> Result<(), GpuError> {
+        self.wartend.fetch_add(1, Ordering::SeqCst);
+        let ergebnis = loop {
+            if stop() {
+                break Err(GpuError::Cancelled);
+            }
+            match self.belegen(predicted_ms) {
+                Admit::Go => break Ok(()),
+                Admit::Wait(ms) => {
+                    std::thread::sleep(Duration::from_millis(ms.clamp(1, WAIT_SLICE_MS)));
+                }
+                // `belegen` klemmt auf MAX_BG_SUBMIT_MS, TooBig kommt nicht.
+                Admit::TooBig => std::thread::sleep(Duration::from_millis(BUDGET_RETRY_MS)),
+            }
+        };
+        self.wartend.fetch_sub(1, Ordering::SeqCst);
+        ergebnis
     }
 }
 
