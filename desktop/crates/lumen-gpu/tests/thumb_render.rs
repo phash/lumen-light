@@ -530,13 +530,15 @@ fn wartet_ohne_ui_frames() {
     // Task 22 (Windows-VM): auf einem Software-Adapter (WARP) dauern Decode
     // und Render laenger, und gemessene Passzeiten machten den Auftrag „zu
     // teuer“. Geprueft wird hier nur, dass ohne UI-Frames ein Ergebnis kommt.
+    // Task 23: Frist 60 s wie die anderen Auftraege; mit 5 s riss der Test im
+    // vollen ci.sh auf belasteter testbox (Decode allein ~2,6 s auf einem Thread).
     for p in ALLE_PAESSE {
         r.__set_pass_ns_per_px(p, NS_KLEIN);
     }
     let t = Instant::now();
     // Kein UI-Thread pollt das Geraet: der Render-Thread treibt es selbst.
     r.enqueue(job(1, Some(set("combo-pv2").params())));
-    let o = warte(&r, frist(gpu, 5));
+    let o = warte(&r, frist(gpu, 60));
     eprintln!("Auftrag fertig nach {:?}", t.elapsed());
     assert_eq!(o.error, None);
     assert_eq!(o.image_id, 1);
