@@ -4,6 +4,9 @@
 //! Aufruf: `lumen-bench [--runs N] [--out bench.json] [--gate reference|testbox]
 //! [--allow-software] [--preview-only] <dateien...>`
 //!
+//! `lumen-bench catalog --gate reference|testbox [--quick] [--runs N]` misst
+//! die Katalog-Gates G1–G10 (N6, `catalog.rs`).
+//!
 //! `--allow-software` laesst die Frame-Gates (`core_p95`, `edit_p95`,
 //! `heavy_p95`, `heavy_drag_p95`, N5 `detail_p95`, `denoise_drag_ms`,
 //! `denoise_proxy_ms`) auf Software-Adaptern (WARP, lavapipe) oder ohne
@@ -17,6 +20,7 @@
 //! eingebettete Vorschau waehlen (`embedded_preview(_, 2560 | 1600 | groesste)`),
 //! dann `decode_preview_rgba8`, je Median aus 10 Laeufen.
 
+mod catalog;
 mod gate;
 mod measure;
 
@@ -278,7 +282,18 @@ fn run_gate(args: &Args, profile: GateProfile) -> ExitCode {
 }
 
 fn main() -> ExitCode {
-    let args = match parse_args(std::env::args().skip(1)) {
+    let mut roh = std::env::args().skip(1).peekable();
+    if roh.peek().map(String::as_str) == Some("catalog") {
+        roh.next();
+        return match catalog::parse_catalog_args(roh) {
+            Ok(a) => catalog::run_catalog(&a, host_json()),
+            Err(e) => {
+                eprintln!("Fehler: {e}\n{}", catalog::USAGE);
+                ExitCode::from(2)
+            }
+        };
+    }
+    let args = match parse_args(roh) {
         Ok(a) if !a.files.is_empty() => a,
         Ok(_) => {
             eprintln!("{USAGE}");

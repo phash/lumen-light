@@ -693,14 +693,20 @@ impl<T> LibraryState<T> {
         if self.ids.is_empty() {
             return;
         }
-        let (von, bis) = match (self.layout, self.visible.first(), self.visible.last()) {
+        // Sichtbarer Indexbereich und ein Bildschirm (Kacheln) fuer den
+        // Textur-Vorlauf.
+        let sicht = match (self.layout, self.visible.first(), self.visible.last()) {
             (Some(l), Some(a), Some(b)) => {
                 let a = self.index_of(*a).unwrap_or(0);
                 let b = self.index_of(*b).unwrap_or(a);
                 let schirm = ((l.view_h / l.row_h.max(1.0)).ceil() as usize + 1) * l.cols.max(1);
-                (a.saturating_sub(2 * schirm), b + 2 * schirm)
+                Some((a, b, schirm))
             }
-            _ => (0, PAGE_IDS),
+            _ => None,
+        };
+        let (von, bis) = match sicht {
+            Some((a, b, schirm)) => (a.saturating_sub(2 * schirm), b + 2 * schirm),
+            None => (0, PAGE_IDS),
         };
         let bis = bis.min(self.ids.len());
         let mut seite = von / PAGE_IDS * PAGE_IDS;
@@ -735,6 +741,23 @@ impl<T> LibraryState<T> {
             self.textures.set_visible_bytes(bytes);
             for id in sichtbar {
                 self.ensure_thumb(id, self.thumb_px);
+            }
+            // Vorlauf (Spec „Anzeige“, A50: Textur-LRU fuer „sichtbar ± die
+            // vorausgeholten Bildschirme“): je ein Bildschirm darunter und
+            // darueber, nach den sichtbaren angefordert. Kacheln, die beim
+            // Scrollen hereinkommen, haben ihre Textur dann meist schon.
+            if let Some((a, b, schirm)) = sicht {
+                let n = self.ids.len();
+                let unten = (b + 1).min(n)..(b + 1 + schirm).min(n);
+                let oben = a.saturating_sub(schirm)..a.min(n);
+                let vorlauf: Vec<ImageId> = self.ids[unten]
+                    .iter()
+                    .chain(self.ids[oben].iter().rev())
+                    .copied()
+                    .collect();
+                for id in vorlauf {
+                    self.ensure_thumb(id, self.thumb_px);
+                }
             }
         }
     }

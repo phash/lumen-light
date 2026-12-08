@@ -1965,9 +1965,11 @@ dependencies = [
 name = "lumen-bench"
 version = "0.1.0"
 dependencies = [
+ "lumen-catalog",
  "lumen-core",
  "lumen-gpu",
  "lumen-raw",
+ "rusqlite",
  "serde_json",
  "wgpu",
 ]

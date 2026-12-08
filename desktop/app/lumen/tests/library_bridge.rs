@@ -483,3 +483,46 @@ fn physische_kerne_aus_sysfs() {
     // Zwei Sockel mit gleichen core_id zaehlen doppelt.
     assert_eq!(physical_cores(&[(0, 0), (0, 1), (1, 0), (1, 1)]), 4);
 }
+
+// ----- Textur-Vorlauf (Task 21, Spec „Anzeige“, A50) -----
+
+/// Nach den sichtbaren Kacheln je ein Bildschirm darunter und darueber
+/// (G3b: hereinscrollende Kacheln haben ihre Textur schon).
+#[test]
+fn textur_vorlauf_ein_bildschirm() {
+    use lumen::library::state::GridLayout;
+    use lumen_catalog::query::QueryResult;
+    let fake = FakeCatalog::new();
+    let s = Settings::default();
+    let mut lib: LibraryState<()> = LibraryState::new();
+    lib.handle(geoeffnet(), &fake, &s);
+    lib.handle(
+        CatalogEvent::QueryDone(QueryResult {
+            generation: 1,
+            ids: (1..=100).map(ImageId).collect(),
+            filtered_total: 100,
+            source_total: 100,
+            hidden_last_import: 0,
+        }),
+        &fake,
+        &s,
+    );
+    // 4 Spalten, 2 sichtbare Zeilen ab Index 40: Bildschirm = (2 + 1) × 4.
+    let layout = GridLayout {
+        cols: 4,
+        row_h: 100.0,
+        view_h: 200.0,
+    };
+    let sichtbar: Vec<ImageId> = (41..=48).map(ImageId).collect();
+    lib.note_drawn(layout, 1_000.0, sichtbar.clone(), None, 200);
+    lib.tick_view(&fake, &s);
+    let angefragt: Vec<ImageId> = lib.queued_requests().iter().map(|(id, _)| *id).collect();
+    let mut erwartet = sichtbar;
+    erwartet.extend((49..=60).map(ImageId));
+    erwartet.extend((29..=40).rev().map(ImageId));
+    assert_eq!(angefragt, erwartet);
+    assert!(lib.queued_requests().iter().all(|(_, px)| *px == 200));
+    // Naechster Frame: nichts doppelt.
+    lib.tick_view(&fake, &s);
+    assert_eq!(lib.queued_requests().len(), 32);
+}

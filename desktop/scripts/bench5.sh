@@ -6,9 +6,19 @@
 # Seit N5 Task 8 die Gates detail_p95, denoise_drag_ms, denoise_proxy_ms,
 # die Vorpass-Diagnose denoise_pass_*, bearbeitbar mit Rauschschaetzung
 # (noise_estimate_proxy_ms) und denoise_passes/detail_passes je Serie.
+# Seit N6 Task 21 zusaetzlich G9/G9e/G9b aus /tmp/n6-catalog-bench-*.json.
+#
+# Messregel (Manuel 2026-12-07, G11 = Option 3): vor der Serie Vorbedingung
+# „ruhige testbox“ (scripts/ruhige-testbox.sh: kein fremder Slot, PSI cpu
+# avg300 < 5 %, bis 30 min warten, sonst UNGUELTIG mit Exit 3, nicht rot).
+# Ein roter Einzellauf (Exit != 0) wird sofort einmal wiederholt und zaehlt
+# nur rot, wenn auch die Wiederholung rot ist; der erste Lauf bleibt als
+# /tmp/n5-bench-rot-<i>.json erhalten, beide Werte stehen in der Ausgabe
+# (und gehoeren ins Ledger).
 #
 # Aufruf (auf testbox ueber tb-run, aus desktop/):  scripts/bench5.sh
-# Ergebnisdateien: /tmp/n5-bench-<i>.json (werden zu Beginn geloescht).
+# Ergebnisdateien: /tmp/n5-bench-<i>.json (zaehlend) und
+# /tmp/n5-bench-rot-<i>.json (wiederholte rote Laeufe), zu Beginn geloescht.
 # Ein roter Lauf bricht nicht ab: jeder Exit-Code wird ausgegeben.
 set -u
 
@@ -16,16 +26,32 @@ DESKTOP="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$DESKTOP" || exit 2
 NEF="../tests-fixtures/raw-samples/Nikon_Z6III_lossless.NEF"
 RUNS=5
+# shellcheck source=desktop/scripts/ruhige-testbox.sh
+. "$DESKTOP/scripts/ruhige-testbox.sh"
 
 rm -f /tmp/n5-bench-*.json
 
-for i in $(seq 1 "$RUNS"); do
+cargo build --release -p lumen-bench || exit 1
+ruhige_testbox bench5 || exit $?
+
+lauf() {
     LUMEN_REQUIRE_FIXTURES=1 cargo run --release -p lumen-bench -- \
-        --gate testbox --runs 5 --out "/tmp/n5-bench-$i.json" "$NEF"
-    echo "[bench5] Lauf $i: exit $?"
+        --gate testbox --runs 5 --out "$1" "$NEF"
+}
+
+for i in $(seq 1 "$RUNS"); do
+    lauf "/tmp/n5-bench-$i.json"
+    rc=$?
+    echo "[bench5] Lauf $i: exit $rc"
+    if [ "$rc" -ne 0 ]; then
+        mv -f "/tmp/n5-bench-$i.json" "/tmp/n5-bench-rot-$i.json" 2>/dev/null
+        lauf "/tmp/n5-bench-$i.json"
+        rc=$?
+        echo "[bench5] Lauf $i Wiederholung: exit $rc ($([ "$rc" -eq 0 ] && echo 'gruen, erster Lauf zaehlt nicht' || echo 'wieder rot, zaehlt rot'))"
+    fi
 done
 
-python3 -I - /tmp/n5-bench-*.json <<'PY'
+python3 -I - /tmp/n5-bench-[0-9]*.json <<'PY'
 import json
 import sys
 
@@ -73,4 +99,50 @@ for serie in ["edit", "heavy", "heavy_drag", "edit_maskpass", "heavy_maskpass",
 for i, l in enumerate(laeufe, 1):
     g = l.get("gate") or {}
     print(f"[bench5] Lauf {i}: bestanden={g.get('passed')} Fehler={g.get('failures')}")
+PY
+
+# Wiederholte rote Einzellaeufe (erster Versuch) mit ihren Gate-Werten.
+python3 -I - /tmp/n5-bench-rot-*.json <<'PY'
+import json
+import os
+import sys
+
+for pfad in sys.argv[1:]:
+    if not os.path.exists(pfad):
+        continue
+    with open(pfad, encoding="utf-8") as f:
+        l = json.load(f)
+    g = l.get("gate") or {}
+    werte = " ".join(
+        f"{k}={l.get(k):.2f}" for k in ["core_p95_ms", "edit_p95_ms", "heavy_p95_ms",
+                                       "heavy_drag_p95_ms", "detail_p95_ms", "denoise_drag_ms",
+                                       "denoise_proxy_ms", "editable_ms"]
+        if isinstance(l.get(k), (int, float))
+    )
+    print(f"[bench5] wiederholt {os.path.basename(pfad)}: Fehler={g.get('failures')} {werte}")
+PY
+
+# N6 Task 21: G9/G9e/G9b (Editor-Frames bei laufendem Hintergrund-Renderer) aus den
+# letzten Katalog-Laeufen (`scripts/bench-catalog.sh`), falls vorhanden.
+python3 -I - /tmp/n6-catalog-bench-[0-9]*.json <<'PY'
+import json
+import os
+import sys
+
+pfade = [p for p in sys.argv[1:] if os.path.exists(p)]
+if not pfade:
+    print("[bench5] G9/G9e/G9b: keine /tmp/n6-catalog-bench-*.json (scripts/bench-catalog.sh)")
+    sys.exit(0)
+for name in ["bg_core_p95", "bg_edit_p95", "bg_frame_latency_p95"]:
+    werte = []
+    for p in pfade:
+        with open(p, encoding="utf-8") as f:
+            e = (json.load(f).get("gates") or {}).get(name) or {}
+        werte.append(e.get("value"))
+    da = [w for w in werte if w is not None]
+    roh = " ".join("fehlt" if w is None else f"{w:.2f}" for w in werte)
+    if da:
+        print(f"[bench5] {name}: schlechtester {max(da):.2f} ms, Mittel {sum(da) / len(da):.2f} ms ({roh})")
+    else:
+        print(f"[bench5] {name}: fehlt ({roh})")
 PY

@@ -3,9 +3,10 @@
 
 use std::process::ExitCode;
 
-use lumen::{cli, device, lifecycle, selftest, strings};
+use lumen::{cli, device, diag, diag_headless, lifecycle, selftest, strings};
 
 fn main() -> ExitCode {
+    let main_start = std::time::Instant::now();
     let args = match cli::parse(std::env::args_os().skip(1)) {
         Ok(a) => a,
         Err(e) => {
@@ -39,6 +40,15 @@ fn main() -> ExitCode {
         } else {
             ExitCode::from(1)
         };
+    }
+    // LUMEN_DIAG=library (N6 Task 21): ohne eframe-Fenster messen.
+    match diag::LibraryDiag::from_env() {
+        Ok(Some(d)) => return diag_headless::run(d, main_start),
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
     }
     if let Some(w) = cli::warn_extra(&args) {
         eprintln!("{w}");

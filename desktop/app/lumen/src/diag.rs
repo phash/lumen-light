@@ -351,6 +351,212 @@ impl DiagRun {
     }
 }
 
+// ------------------------------------------------- LUMEN_DIAG=library (N6)
+
+/// Wert von `LUMEN_DIAG` fuer die Bibliotheks-Messung (N6 Task 21).
+pub const MODE_LIBRARY: &str = "library";
+/// Phase der Bibliotheks-Messung (`open5k|open10k|grid|cold|empty`).
+pub const ENV_DIAG_PHASE: &str = "LUMEN_DIAG_PHASE";
+/// Unix-ms kurz vor dem Start des Prozesses (setzt `lumen-bench`), fuer
+/// `app_start_ms` (G1c); fehlt sie, zaehlt der Beginn von `main`.
+pub const ENV_DIAG_SPAWN_MS: &str = "LUMEN_DIAG_SPAWN_MS";
+
+/// Phase von `LUMEN_DIAG=library` (Plan N6 Task 21).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LibraryPhase {
+    /// G1/G1c: Katalog mit 5 000 Bildern und warmem Cache oeffnen.
+    Open5k,
+    /// G1b: dasselbe mit 10 000 Bildern.
+    Open10k,
+    /// G2/G2b/G3b/G10: 10 000 Bilder, skriptgesteuert durchscrollen.
+    Grid,
+    /// G3: Kacheln ohne Cache-Eintrag bis zur eingebetteten Vorschau.
+    Cold,
+    /// G10: leere App (RSS-Basis).
+    Empty,
+}
+
+impl LibraryPhase {
+    pub const ALL: [LibraryPhase; 5] = [
+        LibraryPhase::Open5k,
+        LibraryPhase::Open10k,
+        LibraryPhase::Grid,
+        LibraryPhase::Cold,
+        LibraryPhase::Empty,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            LibraryPhase::Open5k => "open5k",
+            LibraryPhase::Open10k => "open10k",
+            LibraryPhase::Grid => "grid",
+            LibraryPhase::Cold => "cold",
+            LibraryPhase::Empty => "empty",
+        }
+    }
+
+    /// Fehlertext nennt alle erlaubten Phasen.
+    pub fn parse(s: &str) -> Result<LibraryPhase, String> {
+        let s = s.trim();
+        Self::ALL
+            .into_iter()
+            .find(|p| p.name() == s)
+            .ok_or_else(|| {
+                let alle: Vec<&str> = Self::ALL.iter().map(|p| p.name()).collect();
+                format!(
+                    "unbekannte Phase '{s}' in {ENV_DIAG_PHASE} (erlaubt: {})",
+                    alle.join(", ")
+                )
+            })
+    }
+}
+
+/// `LUMEN_DIAG=library` mit Phase.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LibraryDiag {
+    pub phase: LibraryPhase,
+    /// Ziel von `lumen-diag.json`.
+    pub out: PathBuf,
+}
+
+impl LibraryDiag {
+    /// Aus `LUMEN_DIAG` und `LUMEN_DIAG_PHASE`.
+    pub fn from_env() -> Result<Option<LibraryDiag>, String> {
+        Self::from_values(
+            std::env::var(ENV_DIAG).ok().as_deref(),
+            std::env::var(ENV_DIAG_PHASE).ok().as_deref(),
+        )
+    }
+
+    /// `Ok(None)` = kein Bibliotheks-Modus; `library` ohne gueltige Phase
+    /// ist ein Fehler.
+    pub fn from_values(
+        diag: Option<&str>,
+        phase: Option<&str>,
+    ) -> Result<Option<LibraryDiag>, String> {
+        if diag.map(str::trim) != Some(MODE_LIBRARY) {
+            return Ok(None);
+        }
+        let phase =
+            phase.ok_or_else(|| format!("{ENV_DIAG}={MODE_LIBRARY} braucht {ENV_DIAG_PHASE}"))?;
+        Ok(Some(LibraryDiag {
+            phase: LibraryPhase::parse(phase)?,
+            out: PathBuf::from(FILE_NAME),
+        }))
+    }
+}
+
+/// Inhalt von `lumen-diag.json` im Bibliotheks-Modus. Zeiten in ms,
+/// `grid_frame_*` = CPU `logic()` + `ui()` + `tessellate` je Frame.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LibraryDiagJson {
+    pub phase: String,
+    /// `Catalog::open` bis zum ersten Frame, in dem alle sichtbaren
+    /// Kacheln ihr Vorschaubild zeigen (G1/G1b).
+    pub catalog_open_ms: Option<f64>,
+    /// Prozessstart bis zu diesem Frame (G1c).
+    pub app_start_ms: Option<f64>,
+    pub grid_frame_p95_ms: Option<f64>,
+    pub grid_frame_max_ms: Option<f64>,
+    /// Kachel ohne Cache-Eintrag (RAW) sichtbar bis Vorschaubild gezeichnet (G3).
+    pub thumb_visible_p95_ms: Option<f64>,
+    /// Kachel mit Cache-Eintrag sichtbar bis Textur gezeichnet (G3b).
+    pub thumb_cached_p95_ms: Option<f64>,
+    /// `VmRSS` nach 200 Frames.
+    pub rss_mb: Option<f64>,
+    /// Bilder der Abfrage.
+    pub images: usize,
+    pub frames: u32,
+    pub samples_visible: usize,
+    pub samples_cached: usize,
+    pub adapter: String,
+    pub device_type: String,
+    pub software: bool,
+}
+
+/// Wartezeit je Kachel: vom ersten Frame, in dem sie ohne Textur sichtbar
+/// ist, bis zum ersten Frame, in dem sie mit Textur gezeichnet wird. Schon
+/// beim Sichtbarwerden fertige Kacheln zaehlen nicht.
+#[derive(Debug, Default, Clone)]
+pub struct TileProbe {
+    seit: std::collections::HashMap<i64, u64>,
+    fertig: std::collections::HashSet<i64>,
+    samples: Vec<f64>,
+}
+
+impl TileProbe {
+    /// Ein gezeichneter Frame: `(id, mit Textur)` je sichtbarer Kachel.
+    pub fn frame(&mut self, now_ms: u64, tiles: &[(i64, bool)]) {
+        for &(id, textur) in tiles {
+            if self.fertig.contains(&id) {
+                continue;
+            }
+            match (self.seit.get(&id).copied(), textur) {
+                (None, true) => {
+                    // Schon beim Sichtbarwerden fertig (Vorlauf): 0 ms.
+                    self.fertig.insert(id);
+                    self.samples.push(0.0);
+                }
+                (None, false) => {
+                    self.seit.insert(id, now_ms);
+                }
+                (Some(t), true) => {
+                    self.fertig.insert(id);
+                    self.samples.push(now_ms.saturating_sub(t) as f64);
+                }
+                (Some(_), false) => {}
+            }
+        }
+    }
+
+    /// Kacheln, die vor der Messung schon zu sehen waren (erster Bildschirm),
+    /// zaehlen nicht.
+    pub fn skip(&mut self, tiles: &[(i64, bool)]) {
+        self.fertig
+            .extend(tiles.iter().filter(|(_, t)| *t).map(|(id, _)| *id));
+    }
+
+    /// Gemessene Wartezeiten in ms (Reihenfolge des Fertigwerdens).
+    pub fn samples_ms(&self) -> Vec<f64> {
+        self.samples.clone()
+    }
+
+    /// Alle sichtbaren Kacheln haben eine Textur (und es gibt welche).
+    pub fn all_textured(&self, tiles: &[(i64, bool)]) -> bool {
+        !tiles.is_empty() && tiles.iter().all(|(_, t)| *t)
+    }
+}
+
+/// p95 (naechster Rang) von Millisekunden-Werten; `None` ohne Werte.
+pub fn p95_of_ms(v: &[f64]) -> Option<f64> {
+    let d: Vec<Duration> = v
+        .iter()
+        .filter(|x| x.is_finite() && **x >= 0.0)
+        .map(|x| Duration::from_secs_f64(x / 1_000.0))
+        .collect();
+    p95_ms(&d)
+}
+
+/// `VmRSS` des eigenen Prozesses in MB (nur Linux).
+pub fn rss_mb() -> Option<f64> {
+    let s = std::fs::read_to_string("/proc/self/status").ok()?;
+    let kb: f64 = s
+        .lines()
+        .find(|l| l.starts_with("VmRSS:"))?
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()?;
+    Some(kb / 1024.0)
+}
+
+/// Schreibt `lumen-diag.json` des Bibliotheks-Modus.
+pub fn write_library_json(path: &std::path::Path, j: &LibraryDiagJson) -> std::io::Result<()> {
+    let mut text = serde_json::to_string_pretty(j).map_err(std::io::Error::other)?;
+    text.push('\n');
+    std::fs::write(path, text)
+}
+
 /// Schreibt `lumen-diag.json` (lesbar formatiert).
 pub fn write_json(path: &std::path::Path, j: &DiagJson) -> std::io::Result<()> {
     let mut text = serde_json::to_string_pretty(j).map_err(std::io::Error::other)?;
@@ -512,6 +718,102 @@ mod tests {
         // Die Diagnose schreibt nie eine Begleitdatei.
         assert!(!lumen_sidecar::beside_path(&foto).exists());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn library_modus_parsen() {
+        let l = LibraryDiag::from_values(Some("library"), Some("grid"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(l.phase, LibraryPhase::Grid);
+        assert_eq!(l.out, PathBuf::from(FILE_NAME));
+        // `frames` bleibt der Editor-Modus, `library` schaltet ihn nicht ein.
+        assert_eq!(
+            LibraryDiag::from_values(Some("frames"), Some("grid")),
+            Ok(None)
+        );
+        assert_eq!(LibraryDiag::from_values(None, Some("grid")), Ok(None));
+        assert_eq!(DiagMode::from_value(Some("library")), None);
+        // Ohne Phase ist der Aufruf falsch (Exit statt still nichts messen).
+        let e = LibraryDiag::from_values(Some(" library "), None).unwrap_err();
+        assert!(e.contains(ENV_DIAG_PHASE), "{e}");
+    }
+
+    #[test]
+    fn library_phase_parsen() {
+        for (text, phase) in [
+            ("open5k", LibraryPhase::Open5k),
+            ("open10k", LibraryPhase::Open10k),
+            ("grid", LibraryPhase::Grid),
+            ("cold", LibraryPhase::Cold),
+            ("empty", LibraryPhase::Empty),
+        ] {
+            assert_eq!(LibraryPhase::parse(text), Ok(phase));
+            assert_eq!(phase.name(), text);
+        }
+        let e = LibraryPhase::parse("warm").unwrap_err();
+        for name in ["open5k", "open10k", "grid", "cold", "empty", "warm"] {
+            assert!(e.contains(name), "{e}");
+        }
+    }
+
+    #[test]
+    fn library_json_felder() {
+        let j = LibraryDiagJson {
+            phase: "grid".into(),
+            catalog_open_ms: Some(120.0),
+            app_start_ms: Some(640.0),
+            grid_frame_p95_ms: Some(1.5),
+            grid_frame_max_ms: Some(4.0),
+            thumb_visible_p95_ms: None,
+            thumb_cached_p95_ms: Some(18.0),
+            rss_mb: Some(512.0),
+            images: 10_000,
+            frames: 1_600,
+            samples_visible: 0,
+            samples_cached: 9_800,
+            adapter: "Intel(R) UHD Graphics 630 (CFL GT2)".into(),
+            device_type: "IntegratedGpu".into(),
+            software: false,
+        };
+        let v = serde_json::to_value(&j).unwrap();
+        for k in [
+            "phase",
+            "catalog_open_ms",
+            "app_start_ms",
+            "grid_frame_p95_ms",
+            "grid_frame_max_ms",
+            "thumb_visible_p95_ms",
+            "thumb_cached_p95_ms",
+            "rss_mb",
+            "images",
+            "frames",
+            "samples_visible",
+            "samples_cached",
+            "adapter",
+            "device_type",
+            "software",
+        ] {
+            assert!(v.get(k).is_some(), "{k} fehlt: {v}");
+        }
+        assert!(v["thumb_visible_p95_ms"].is_null());
+        let zurueck: LibraryDiagJson = serde_json::from_value(v).unwrap();
+        assert_eq!(zurueck, j);
+        // Probe: Kachel ab erstem Sichtbarwerden bis zum ersten Frame mit
+        // Textur; schon beim Sichtbarwerden fertige Kacheln (Vorlauf) zaehlen
+        // mit 0 ms, jede Kachel einmal.
+        let mut p = TileProbe::default();
+        p.frame(0, &[(1, false), (2, true)]);
+        p.frame(30, &[(1, false), (2, true), (3, false)]);
+        p.frame(70, &[(1, true), (3, true)]);
+        assert_eq!(p.samples_ms(), vec![0.0, 70.0, 40.0]);
+        let mut q = TileProbe::default();
+        q.skip(&[(5, true), (6, false)]);
+        q.frame(0, &[(5, true), (6, false)]);
+        q.frame(20, &[(5, true), (6, true)]);
+        assert_eq!(q.samples_ms(), vec![20.0]);
+        assert!(p.all_textured(&[(1, true), (3, true)]));
+        assert!(!p.all_textured(&[]));
     }
 
     #[test]

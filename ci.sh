@@ -41,6 +41,13 @@ desktop_ci() {
     if [ "$(hostname)" = testbox ]; then
         (cd "$ROOT/desktop" && LUMEN_REQUIRE_FIXTURES=1 cargo run --release -p lumen-bench -- \
             --gate testbox --runs 5 ../tests-fixtures/raw-samples/Nikon_Z6III_lossless.NEF) || return 1
+        # Katalog-Gates G1-G10 (N6 Task 21), --quick: G5 mit 1 000 Bildern; Bench-Daten
+        # unter ~/work/lumen-bench-data (idempotent, nie tmpfs), lumen-bench startet das
+        # Release-Binary lumen je App-Phase (LUMEN_DIAG=library, ohne Fenster).
+        bash "$ROOT/desktop/scripts/catalog-corpus.sh" || return 1
+        (cd "$ROOT/desktop" && cargo build --release -p lumen -p lumen-bench &&
+            cargo run --release -p lumen-bench -- catalog --gate testbox --quick \
+                --out /tmp/lumen-catalog-bench.json) || return 1
     fi
 }
 

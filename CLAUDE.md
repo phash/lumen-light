@@ -345,7 +345,19 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   `ci.sh` macht genau einen Lauf `lumen-bench --gate testbox --runs 5` (nicht den schlechtesten
   von 5); die Abnahme wertet zusaetzlich den schlechtesten von 5 Gate-Laeufen (`bench5.sh`, von Hand
   ueber TB). Gleiche SKIP/FEHLER-Regeln wie
-  `core_p95`. Stand 2026-12-01: testbox
+  `core_p95`. **Messregel Serien (Manuel 2026-12-07)**: `bench5.sh` und `bench-catalog.sh` starten
+  nur auf ruhiger testbox (`scripts/ruhige-testbox.sh`: kein fremder tb-run-Slot, PSI cpu avg300
+  < 5 %, wartet bis 30 min, sonst Exit 3 = Serie ungueltig, nicht rot); ein roter Einzellauf wird
+  sofort einmal wiederholt und zaehlt nur rot, wenn auch die Wiederholung rot ist (erster Versuch
+  bleibt als `/tmp/n5-bench-rot-<i>.json` bzw. `/tmp/n6-catalog-bench-rot-<i>.json`, beide Werte
+  ins Ledger). Gilt nicht fuer den Einzellauf in `ci.sh`. N6-Katalog-Gates: G6 auf testbox nur
+  BERICHT (Manuel 2026-12-08: `BERICHT G6 …` mit Lumen-MB/s, Vergleichskopie und Verhaeltnis, nie
+  Exit 1, fehlende Messung bleibt FEHLER; DRAM-lose testbox-SSD mit SLC-Cache-Einbruch nach ~2 GB,
+  Verhaeltnis schwankte 69-134 %), reference hart (Lumen >= 90 % der Vergleichskopie davor/danach im selben Lauf: dieselben Dateien je
+  Datei seriell mit demselben SHA-256 auf eigenem Thread, `fsync`, Warten auf den Hash, `rename` +
+  Verzeichnis-`fsync` wie Lumen; misst Lumens Mehraufwand, nicht den Hash: ohne SHA-NI begrenzt
+  `sha2` den Kamera-Import auf ~210 MB/s), reference zusaetzlich >= 600 MB/s; G7/G8 laufen je Lauf zuerst, vor der Importlast von G4/G5 (testbox-SSD); G9 `bg_core_p95` (Frame-Set `core_p95` unter Hintergrund-Last)
+  < 8 und G9e `bg_edit_p95` (`FRAME_EDIT` unter Last) < 8,8, beide hart. Stand 2026-12-01: testbox
   gruen (`core_p95` 7,42 ms, Marge zu 8 ms klein, F10 per `HslLut` + N3-Shader-Umformungen), reference
   gruen (bearbeitbar 1 177 ms, Grenze 1 250 ms nach F8, Warnziel 500 ms). Grenzen nicht lockern.
   `--allow-software` nur fuer WARP (Windows-VM).

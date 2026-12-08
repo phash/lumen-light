@@ -24,6 +24,7 @@ pub mod clock;
 pub mod commands;
 pub mod device;
 pub mod diag;
+pub mod diag_headless;
 pub mod events;
 pub mod folder;
 pub mod fonts;
@@ -80,7 +81,7 @@ fn open_catalog(ctx: &egui::Context) -> Option<Box<dyn catalog_bridge::CatalogPo
 /// GPU-Scheduler auf der Uhr der App und (mit Katalog) der Hintergrund-
 /// Renderer `lumen-thumb-gpu` auf dem Geraet von eframe (`Gpu::share`, kein
 /// zweiter Device-lost-Callback, N6 Task 20).
-fn thumb_deps(
+pub(crate) fn thumb_deps(
     renderer: &render::WgpuRenderer,
     clock: &Arc<dyn clock::Clock>,
     registry: &Arc<lumen_raw::DecoderRegistry>,

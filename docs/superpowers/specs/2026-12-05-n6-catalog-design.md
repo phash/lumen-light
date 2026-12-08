@@ -1640,13 +1640,27 @@ Referenz CachyTop (680M, NVMe), Gates auf testbox (UHD 630, i5-9400, SSD).
 | G3b `thumb_cached_p95` | Cache-Treffer bis Textur sichtbar | < 50 ms | < 33 ms | hart |
 | G4 `import_placeholders_ms` | Referenz-Import 10 000 Dateien bis alle Platzhalter im Katalog | < 2 000 ms | < 1 000 ms | hart |
 | G5 `import_thumbs_s` | Referenz-Import 5 000 RAWs bis alle 400er (eingebettet) fertig | < 360 s | < 180 s (Desktop-Spec ≤ 3 min) | hart |
-| G6 `card_copy_mb_s` | Kamera-Import Kopie + Hash (lokale SSD → SSD), 2 GB (A67) | ≥ 200 MB/s | ≥ 600 MB/s | hart |
+| G6 `card_copy_pct_of_baseline` | Kamera-Import Kopie + Hash (lokale SSD → SSD), 2 GB (A67), in Prozent der Vergleichskopie desselben Laufs (dieselben Dateien auf dieselbe Platte, je Datei seriell wie Lumen: schreiben + derselbe SHA-256 auf eigenem Thread + `fsync` + Warten auf den Hash + `rename` + Verzeichnis-`fsync`; Manuel 2026-12-07/08, G6 = A, zweite und dritte Runde; misst Lumens Mehraufwand über Hash + dauerhaftes Schreiben hinaus) | ≥ 90 % nur Bericht (`BERICHT G6 …` mit Lumen-MB/s, Vergleichskopie und Verhältnis, nie Exit 1; Manuel 2026-12-08, G6 Runde 4 = A) | ≥ 90 % | Bericht (testbox), hart (reference) |
+| G6 `card_copy_mb_s` | dasselbe absolut | — (nur Bericht; Manuel 2026-12-07: auf testbox entfallen) | ≥ 600 MB/s | hart (reference) |
 | G7 `query_p95_ms` | Filter + Sortierung über 10 000 Bilder (alle 4 Sortierungen, 6 Filterkombinationen) | < 10 ms | < 5 ms | hart |
-| G8 `meta_batch_ms` | Stapel-Bewertung 500 Bilder bis Bestätigung | < 50 ms | < 25 ms | hart |
-| G9 `bg_core_p95` | `core_p95` (GPU-Zeitstempel Kern-Pass) **während** der Hintergrund-Renderer ausgelastet ist | < 8 ms | < 8 ms | hart |
+| G8 `meta_batch_ms` | Stapel-Bewertung 500 Bilder bis Bestätigung, im Lauf vor der Importlast von G4/G5 gemessen (Manuel 2026-12-07, G8 = A) | < 50 ms | < 25 ms | hart |
+| G9 `bg_core_p95` | Frame-Set von `core_p95` (GPU-Zeitstempel Kern-Pass) **während** der Hintergrund-Renderer ausgelastet ist (Manuel 2026-12-07, G9 = C) | < 8 ms | < 8 ms | hart |
+| G9e `bg_edit_p95` | `FRAME_EDIT` (GPU-Zeitstempel) während der Hintergrund-Renderer ausgelastet ist, Grenze wie `edit_p95` (Manuel 2026-12-07, G9 = C) | < 8,8 ms | < 8,8 ms | hart |
 | G9b `bg_frame_latency_p95` | Editor-Frame Submit → fertig, bei laufendem Hintergrund | < 12 ms | < 10 ms | hart |
 | G10 | RSS-Zuwachs Bibliothek mit 10 000 Bildern ggü. leerer App | < 400 MB | < 400 MB | Warnung |
 | G11 | alle bestehenden Gates (`core_p95`, `edit_p95`, `heavy_*`, `detail_p95`, N5 `denoise_drag_ms`/`denoise_proxy_ms`, Öffnen bearbeitbar/voll) | unverändert | unverändert | hart |
+
+Messregel für Serien (Manuel 2026-12-07, G11 = Option 3; gilt für G11 und alle
+`bench5.sh`-/`bench-catalog.sh`-Serien, nicht für den Einzellauf in `ci.sh`):
+Vorbedingung „ruhige testbox“ vor dem Start einer Serie — in `tb-status` ist kein
+anderer Slot belegt und PSI cpu `avg300` < 5 %; die Skripte prüfen das
+(`scripts/ruhige-testbox.sh`) und warten bis 30 min, sonst ist die Serie
+ungültig (abgebrochen, nicht rot). Ein roter Einzellauf wird sofort einmal
+wiederholt und zählt nur rot, wenn auch die Wiederholung rot ist; beide Werte
+stehen im Ledger. G8 `meta_batch_ms` behält die Grenze (keine Leerlauf-Bedingung
+für die Platte); im Lauf wird G7/G8 zuerst gemessen, vor der Importlast von G4/G5
+(Manuel 2026-12-07, G8 = A: nach ~1 GB Importschreiben hängte die testbox-SSD die
+Katalog-Commits auf, 167/271 ms statt 15–20 ms).
 
 Schätzungen dahinter (nicht gemessen, in N6 zu bestätigen): Insert in einer
 Transaktion 200k–500k Zeilen/s; ID-Abfrage 10k mit Index 1–5 ms (auch `NameAsc`
@@ -1683,12 +1697,38 @@ langsamer ist).
 - G6: synthetische Karte auf der lokalen SSD
   (`~/work/lumen-bench-data/card/DCIM/100NIKON/`, 80 Kopien der 25-MB-Korpusdatei
   = 2 GB, einmal angelegt und wiederverwendet), Ziel `~/work/lumen-bench-data/target`
-  (nach jedem Lauf geleert). Kein tmpfs: 4 GB in `/dev/shm` auf der 14-GB-testbox
+  (nach jedem Lauf geleert). Vergleichskopie im selben Lauf (Manuel 2026-12-07,
+  G6 = A, zweite Runde): dieselben Dateien aus `card/DCIM` je Datei seriell nach
+  `target/vergleich` mit derselben Dauerhaftigkeit wie Lumen (lesen + schreiben in eine
+  Zwischendatei, Puffer 4 MiB, jeder Puffer zugleich an einen eigenen Hash-Thread mit
+  demselben SHA-256 wie Lumen (`sha2` über `lumen_raw::hash::StreamHasher`, Kanal 4),
+  `fsync`, Warten auf den Hash der Datei, `rename`, Verzeichnis-`fsync`, dann die nächste
+  Datei; Manuel 2026-12-08, G6 = A, dritte Runde) direkt vor und direkt nach
+  dem Kamera-Import (vor jeder Zeitmessung `sync`), G6 = Lumen-MB/s in Prozent des
+  Mittels beider Vergleichskopien (die zweite 2-GB-Schreibfolge auf derselben SSD
+  ist langsamer, sobald der SLC-Cache voll ist; das Einrahmen benachteiligt
+  keine Seite). G6 misst damit Lumens Mehraufwand über Hash und dauerhaftes
+  Schreiben hinaus, nicht ob der Hash bremst: auf CPUs ohne SHA-NI (testbox i5-9400,
+  `sha2` ~244 MB/s) begrenzt der Hash den Kamera-Import auf ~210 MB/s (Nebenbefund
+  Task 21; Hash von Datei n parallel zur Kopie von Datei n+1 = Backlog nach N7).
+  Die reference-Maschine behält zusätzlich die absolute Grenze ≥ 600 MB/s.
+  **Endgültig für G6 (Manuel 2026-12-08, Runde 4 = A):** auf der testbox wird G6 nur
+  berichtet (`BERICHT G6 card_copy_mb_s … MB/s, Vergleichskopie … MB/s, Verhaeltnis … %`,
+  kein Exit 1; fehlt die Messung, bleibt das ein Fehler); auf reference bleibt G6 hart
+  (≥ 600 MB/s absolut UND ≥ 90 % der Vergleichskopie im selben Lauf). Begründung: die
+  testbox-SSD (HP EX900, DRAM-los, 82–86 % voll) fällt nach ~2 GB aus dem SLC-Cache auf
+  115–165 MB/s; das Verhältnis schwankte in drei Runden zwischen 69 und 134 % (Mittel 96 %)
+  und misst den SSD-Zustand, nicht Lumen; der i5-9400 hat kein SHA-NI (`sha2` 244 MB/s). Kein tmpfs: 4 GB in `/dev/shm` auf der 14-GB-testbox
   neben anderen `tb-run`-Slots riskieren Speicherdruck (Exit 137). Die Karte ist
   per `LUMEN_CARD_ROOTS` gesetzt (A67).
-- G9: Editor-Frame-Set `FRAME_EDIT` messen, während `ThumbRenderer` eine
-  Warteschlange von 50 Aufträgen abarbeitet (Scheduler aktiv, Interaktions-Pause
-  ausgeschaltet, damit die Last wirklich gleichzeitig ist).
+- G9: Editor-Frame-Sets messen, während `ThumbRenderer` eine Warteschlange von
+  50 Aufträgen abarbeitet (Scheduler aktiv, Interaktions-Pause ausgeschaltet,
+  damit die Last wirklich gleichzeitig ist; Hintergrund-Aufträge mit
+  `FRAME_EDIT`): G9 = Frame-Set von `core_p95`, G9e = `FRAME_EDIT`, G9b = Wandzeit
+  der `FRAME_EDIT`-Serie; Frames direkt hintereinander wie `core_p95`/`edit_p95`
+  (Manuel 2026-12-07, G9 = C).
+- Serien nur auf ruhiger testbox, ein roter Einzellauf wird einmal wiederholt
+  (Messregel unter der Gate-Tabelle).
 - `ci.sh` ruft `lumen-bench catalog --gate testbox --quick` (1 000 Bilder, G5 auf
   1 000 Bilder skaliert: < 72 s; übrige Gates unskaliert), der volle Lauf
   `desktop/scripts/bench-catalog.sh` (5 Läufe, schlechtester je Gate wie
@@ -1887,7 +1927,8 @@ einschließlich Kamera-Import, Watcher, XMP, Hintergrund-Renderer und aller Gate
 
 1. `make -C desktop ci` und `ci.sh` grün auf testbox, inklusive
    `lumen-bench catalog --gate testbox --quick` und allen bestehenden Gates.
-2. `bench-catalog.sh` (5 Läufe) auf testbox: G1–G9 im schlechtesten Lauf grün;
+2. `bench-catalog.sh` (5 Läufe, Messregel unter der Gate-Tabelle) auf testbox:
+   G1–G9b (inkl. G9e) im schlechtesten Lauf grün;
    Reference-Gate auf CachyTop grün.
 3. Windows: `build-windows.sh` + `tb-win run` grün, `catalog-selftest.json`
    mit erwarteten Zahlen.
