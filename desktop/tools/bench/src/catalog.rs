@@ -33,8 +33,10 @@
 //!   Sortierungen × 6 Filter × 10 Abfragen bzw. 20 × Bewertung von 500
 //!   Bildern, je Aufruf bis Ergebnis-Ereignis.
 //! - G9/G9e/G9b: auf dem Proxy der Z6III-Datei, waehrend `ThumbRenderer`
-//!   (gleiches Geraet, Interaktions-Pause aus) 50 Auftraege abarbeitet:
-//!   G9 = Frame-Set von `core_p95` (GPU-Zeitstempel), G9e = `FRAME_EDIT`
+//!   (gleiches Geraet, Interaktions-Pause aus) eine Warteschlange von 50
+//!   Auftraegen abarbeitet, die 120 s lang voll bleibt (jeder fertige oder
+//!   abgelehnte Auftrag wird ersetzt; gerendert/abgelehnt getrennt gezaehlt,
+//!   Review Task 21): G9 = Frame-Set von `core_p95` (GPU-Zeitstempel), G9e = `FRAME_EDIT`
 //!   (GPU-Zeitstempel), G9b = Wandzeit Submit bis fertig der
 //!   `FRAME_EDIT`-Serie (Manuel 2026-12-07, G9 = C).
 
@@ -55,8 +57,8 @@ use lumen_core::library::meta::ImageMetaPatch;
 use lumen_core::util::natural::natural_key;
 use lumen_gpu::sched::SystemSchedClock;
 use lumen_gpu::{
-    DevelopParams, Developer, Gpu, GpuScheduler, GpuTimer, SourceTexture, ThumbJob, ThumbRenderer,
-    frame_sets, output_size,
+    DevelopParams, Developer, Gpu, GpuScheduler, GpuTimer, SourceTexture, ThumbJob, ThumbOutput,
+    ThumbRenderer, frame_sets, output_size,
 };
 use lumen_raw::{DecoderRegistry, Rgb16Image};
 use serde_json::{Value, json};
@@ -82,15 +84,17 @@ const SCHRITTE: [&str; 6] = ["g78", "g4", "g5", "g6", "g9", "app"];
 const AUS: &str = "Schritt abgewaehlt (LUMEN_BENCH_CATALOG_STEPS)";
 /// Datei fuer G9 (dieselbe wie das bestehende Gate) und der Kamera-Import.
 const G9_FILE: &str = "Nikon_Z6III_lossless.NEF";
-/// Auftraege des Hintergrund-Renderers waehrend G9.
+/// Laenge der Warteschlange des Hintergrund-Renderers waehrend G9.
 const G9_JOBS: usize = 50;
 /// Diagnose-Frames ohne Hintergrund (je Satz) und Aufwaerm-Frames.
 const G9_ALONE_FRAMES: usize = 300;
 const G9_WARMUP: usize = 5;
 /// Frame-Takt unter Last (60 Hz).
 const G9_FRAME: Duration = Duration::from_micros(16_667);
-/// Obergrenze fuer G9 (50 Auftraege mit Decode auf einem Thread).
-const G9_TIMEOUT: Duration = Duration::from_secs(600);
+/// Dauer jeder Serie unter Last (Review Task 21: Warteschlange die ganze
+/// Serie voll, statt bis 50 Auftraege fertig sind; frueher endeten die
+/// Serien nach 121-123 s).
+const G9_LOAD: Duration = Duration::from_secs(120);
 /// Abfragen je Kombination (G7) und Stapel (G8).
 const QUERY_REPS: usize = 10;
 const META_REPS: usize = 20;
@@ -860,10 +864,71 @@ fn measure_g7_g8(run: &Path) -> Result<(f64, f64, Value), String> {
 struct LastSerie {
     kern: Vec<f64>,
     wand: Vec<f64>,
-    fertig: usize,
+    last: Nachschub,
+    sekunden: f64,
+}
+
+/// Hintergrund-Last fuer G9: haelt die Warteschlange des
+/// `ThumbRenderer` voll. Jeder fertige Auftrag (gerendert oder abgelehnt,
+/// z. B. `ERR_TOO_EXPENSIVE`) wird durch einen neuen mit neuer ID und der
+/// naechsten Datei ersetzt; gerenderte (`ok`, je Zielkante) und abgelehnte
+/// (je Text) zaehlen getrennt (Review Task 21).
+struct Nachschub {
+    files: Vec<PathBuf>,
+    bg: DevelopParams,
+    naechste: usize,
+    ok: usize,
     fehlertexte: std::collections::BTreeMap<String, usize>,
     kanten: std::collections::BTreeMap<u32, usize>,
-    sekunden: f64,
+}
+
+impl Nachschub {
+    fn new(files: Vec<PathBuf>, bg: DevelopParams) -> Nachschub {
+        Nachschub {
+            files,
+            bg,
+            naechste: 0,
+            ok: 0,
+            fehlertexte: Default::default(),
+            kanten: Default::default(),
+        }
+    }
+
+    /// Naechster Auftrag (IDs ab 1, Dateien reihum).
+    fn job(&mut self) -> ThumbJob {
+        let i = self.naechste;
+        self.naechste += 1;
+        ThumbJob {
+            image_id: i as i64 + 1,
+            path: self.files[i % self.files.len()].clone(),
+            no_mmap: false,
+            src_sig: [i as u8; 32],
+            params: Some(self.bg.clone()),
+            edit_hash: Some([1; 32]),
+        }
+    }
+
+    /// Fertigen Auftrag zaehlen; liefert den Ersatz.
+    fn fertig(&mut self, o: &ThumbOutput) -> ThumbJob {
+        match &o.error {
+            Some(e) => *self.fehlertexte.entry(e.clone()).or_insert(0) += 1,
+            None => {
+                self.ok += 1;
+                *self
+                    .kanten
+                    .entry(
+                        o.reduced_edge
+                            .unwrap_or(lumen_gpu::thumb::THUMB_RENDER_EDGE),
+                    )
+                    .or_insert(0) += 1;
+            }
+        }
+        self.job()
+    }
+
+    fn fehler(&self) -> usize {
+        self.fehlertexte.values().sum()
+    }
 }
 
 /// Bench-Ziel in Groesse `size` (wie `measure::time_frames`).
@@ -934,11 +999,13 @@ impl G9Buehne<'_> {
         Ok((p95(&kern), p95(&wand).unwrap_or(0.0)))
     }
 
-    /// Frames von `p0`, bis der Hintergrund-Renderer `G9_JOBS` Auftraege
-    /// (`jobs`, Frame-Set `bg`) abgearbeitet hat; ohne Takt (Frames direkt
-    /// hintereinander wie `core_p95`/`edit_p95`) oder mit 60-Hz-Takt;
-    /// `interactive_p95` wie in der App aus den letzten 120 Frames, alle 30
-    /// Frames gesetzt.
+    /// Frames von `p0` fuer `G9_LOAD`, waehrend der Hintergrund-Renderer
+    /// eine Warteschlange von `G9_JOBS` Auftraegen (Frame-Set `bg`)
+    /// abarbeitet, die `Nachschub` die ganze Serie voll haelt; ohne Takt
+    /// (Frames direkt hintereinander wie `core_p95`/`edit_p95`) oder mit
+    /// 60-Hz-Takt; `interactive_p95` wie in der App aus den letzten 120
+    /// Frames, alle 30 Frames gesetzt. Kein gerenderter Auftrag in der Serie
+    /// = Messfehler (keine Last auf der GPU).
     fn unter_last(
         &self,
         registry: &Arc<DecoderRegistry>,
@@ -963,28 +1030,20 @@ impl G9Buehne<'_> {
             t.poll_results();
             t.drain_recorded();
         }
-        for i in 0..G9_JOBS {
-            renderer.enqueue(ThumbJob {
-                image_id: i as i64 + 1,
-                path: files[i % files.len()].clone(),
-                no_mmap: false,
-                src_sig: [i as u8; 32],
-                params: Some(bg.clone()),
-                edit_hash: Some([1; 32]),
-            });
+        let mut last = Nachschub::new(files.to_vec(), bg.clone());
+        for _ in 0..G9_JOBS {
+            renderer.enqueue(last.job());
         }
         let mut l = LastSerie {
             kern: Vec::new(),
             wand: Vec::new(),
-            fertig: 0,
-            fehlertexte: Default::default(),
-            kanten: Default::default(),
+            last,
             sekunden: 0.0,
         };
         let mut fenster = std::collections::VecDeque::new();
         let t0 = Instant::now();
         let mut i = 0usize;
-        while l.fertig < G9_JOBS && t0.elapsed() <= G9_TIMEOUT {
+        while t0.elapsed() < G9_LOAD {
             let t = Instant::now();
             self.frame(&zug(p0, i), timer.as_mut())?;
             l.wand.push(ms(t));
@@ -1009,19 +1068,17 @@ impl G9Buehne<'_> {
                 sched.set_interactive_p95(lumen_gpu::p95_nearest_rank(&f).unwrap_or(0.0));
             }
             while let Some(o) = renderer.try_recv() {
-                l.fertig += 1;
-                match o.error {
-                    Some(e) => *l.fehlertexte.entry(e).or_insert(0) += 1,
-                    None => *l.kanten.entry(o.reduced_edge.unwrap_or(1600)).or_insert(0) += 1,
-                }
+                renderer.enqueue(l.last.fertig(&o));
             }
         }
         l.sekunden = t0.elapsed().as_secs_f64();
         drop(renderer);
-        if l.fertig < G9_JOBS {
+        if l.last.ok == 0 {
             return Err(format!(
-                "Hintergrund-Renderer: {}/{G9_JOBS} Auftraege nach {G9_TIMEOUT:?}",
-                l.fertig
+                "Hintergrund-Renderer: kein Auftrag gerendert in {:.0} s ({} abgelehnt: {:?})",
+                l.sekunden,
+                l.last.fehler(),
+                l.last.fehlertexte
             ));
         }
         Ok(l)
@@ -1042,9 +1099,11 @@ fn serie_json(l: &LastSerie) -> Value {
         "core_max": l.kern.iter().copied().reduce(f64::max).map(round2),
         "wall_p95": p95(&l.wand).map(round2),
         "seconds": round2(l.sekunden),
-        "jobs_done": l.fertig,
-        "job_errors": l.fehlertexte,
-        "job_edges": l.kanten,
+        "jobs_done": l.last.ok + l.last.fehler(),
+        "jobs_rendered": l.last.ok,
+        "jobs_rejected": l.last.fehler(),
+        "job_errors": l.last.fehlertexte,
+        "job_edges": l.last.kanten,
     })
 }
 
@@ -1060,7 +1119,8 @@ struct G9Werte {
 }
 
 /// G9/G9e/G9b auf `proxy` (Belichtungszug), waehrend der Hintergrund-
-/// Renderer `G9_JOBS` Auftraege abarbeitet (Dateien aus `src` ohne Nikon
+/// Renderer `G9_LOAD` lang eine volle Warteschlange von `G9_JOBS` Auftraegen
+/// abarbeitet (Dateien aus `src` ohne Nikon
 /// HE/HE★, Hintergrund-Frame-Set `FRAME_EDIT` = eine typische Bearbeitung,
 /// Pause aus, gleiches Geraet), Frames direkt hintereinander wie die
 /// bestehenden `core_p95`/`edit_p95` (Manuel 2026-12-07, G9 = C): G9 = Grundsatz
@@ -1119,7 +1179,8 @@ fn measure_g9(
         details: json!({
             "set": "G9 Grundsatz core_p95, G9e/G9b FRAME_EDIT (Belichtungszug); Hintergrund: FRAME_EDIT, ohne Nikon HE/HE*",
             "background_files": files.len(),
-            "jobs": G9_JOBS,
+            "queue": G9_JOBS,
+            "load_seconds": G9_LOAD.as_secs(),
             "bg_core_p95": core.map(round2),
             "bg_edit_p95": edit_kern.map(round2),
             "bg_frame_latency_p95": round2(lat),
@@ -1798,6 +1859,52 @@ mod tests {
         assert_eq!(worst(Some(3.0), Some(5.0), false), Some(5.0));
         assert_eq!(worst(Some(300.0), Some(250.0), true), Some(250.0));
         assert_eq!(worst(Some(3.0), None, false), None);
+    }
+
+    /// Review Task 21: die Warteschlange des Hintergrund-Renderers bleibt
+    /// die ganze Serie voll; jeder fertige Auftrag (gerendert oder
+    /// abgelehnt) wird durch einen neuen ersetzt, gerenderte und
+    /// abgelehnte zaehlen getrennt.
+    #[test]
+    fn g9_warteschlange_bleibt_voll() {
+        let files = vec![PathBuf::from("a.NEF"), PathBuf::from("b.ARW")];
+        let bg =
+            DevelopParams::from_adjustments(&lumen_core::adjustments::Adjustments::new_image());
+        let mut n = Nachschub::new(files, bg.clone());
+        let start: Vec<ThumbJob> = (0..3).map(|_| n.job()).collect();
+        assert_eq!(
+            start.iter().map(|j| j.image_id).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert_eq!(start[2].path, PathBuf::from("a.NEF"));
+        assert_eq!(start[0].params, Some(bg));
+        let ausgang = |id: i64, error: Option<&str>, edge: Option<u32>| ThumbOutput {
+            image_id: id,
+            src_sig: [0; 32],
+            edit_hash: None,
+            rgba1600: None,
+            rgba400: (0, 0, Vec::new()),
+            reduced_edge: edge,
+            error: error.map(str::to_owned),
+        };
+        let neu = n.fertig(&ausgang(1, Some(lumen_gpu::thumb::ERR_TOO_EXPENSIVE), None));
+        assert_eq!(
+            (neu.image_id, neu.path.clone()),
+            (4, PathBuf::from("b.ARW"))
+        );
+        let neu = n.fertig(&ausgang(2, None, None));
+        assert_eq!(neu.image_id, 5);
+        n.fertig(&ausgang(3, None, Some(1024)));
+        assert_eq!(n.ok, 2);
+        assert_eq!(n.fehler(), 1);
+        assert_eq!(
+            n.kanten.iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>(),
+            vec![(1024, 1), (1600, 1)]
+        );
+        assert_eq!(
+            n.fehlertexte.get(lumen_gpu::thumb::ERR_TOO_EXPENSIVE),
+            Some(&1)
+        );
     }
 
     #[test]

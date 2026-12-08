@@ -458,9 +458,10 @@ pub struct LibraryDiagJson {
     pub app_start_ms: Option<f64>,
     pub grid_frame_p95_ms: Option<f64>,
     pub grid_frame_max_ms: Option<f64>,
-    /// Kachel ohne Cache-Eintrag (RAW) sichtbar bis Vorschaubild gezeichnet (G3).
+    /// Kachel ohne Cache-Eintrag (RAW) ohne Textur sichtbar bis Vorschaubild
+    /// gezeichnet (G3, `TileProbe`; Vorlauf-Kacheln zaehlen nicht).
     pub thumb_visible_p95_ms: Option<f64>,
-    /// Kachel mit Cache-Eintrag sichtbar bis Textur gezeichnet (G3b).
+    /// Anforderung eines Cache-Treffers bis Textur da (G3b, `RequestProbe`).
     pub thumb_cached_p95_ms: Option<f64>,
     /// `VmRSS` nach 200 Frames.
     pub rss_mb: Option<f64>,
@@ -469,19 +470,26 @@ pub struct LibraryDiagJson {
     pub frames: u32,
     pub samples_visible: usize,
     pub samples_cached: usize,
+    /// Kacheln, die beim ersten Sichtbarwerden schon eine Textur hatten
+    /// (Vorlauf): `cold` keine G3-Messung, `grid` nur zur Einordnung.
+    #[serde(default)]
+    pub prefetched_visible: usize,
     pub adapter: String,
     pub device_type: String,
     pub software: bool,
 }
 
-/// Wartezeit je Kachel: vom ersten Frame, in dem sie ohne Textur sichtbar
-/// ist, bis zum ersten Frame, in dem sie mit Textur gezeichnet wird. Schon
-/// beim Sichtbarwerden fertige Kacheln zaehlen nicht.
+/// G3: Wartezeit je Kachel vom ersten Frame, in dem sie ohne Textur
+/// sichtbar ist, bis zum ersten Frame, in dem sie mit Textur gezeichnet
+/// wird. Kacheln, die beim Sichtbarwerden schon eine Textur haben (Vorlauf),
+/// sind keine Messung: sie zaehlen nur in `prefetched()` (Review Task 21,
+/// frueher als 0 ms gezaehlt).
 #[derive(Debug, Default, Clone)]
 pub struct TileProbe {
     seit: std::collections::HashMap<i64, u64>,
     fertig: std::collections::HashSet<i64>,
     samples: Vec<f64>,
+    vorab: usize,
 }
 
 impl TileProbe {
@@ -493,9 +501,10 @@ impl TileProbe {
             }
             match (self.seit.get(&id).copied(), textur) {
                 (None, true) => {
-                    // Schon beim Sichtbarwerden fertig (Vorlauf): 0 ms.
+                    // Schon beim Sichtbarwerden fertig (Vorlauf): getrennt
+                    // gezaehlt, kein Messwert.
                     self.fertig.insert(id);
-                    self.samples.push(0.0);
+                    self.vorab += 1;
                 }
                 (None, false) => {
                     self.seit.insert(id, now_ms);
@@ -507,6 +516,11 @@ impl TileProbe {
                 (Some(_), false) => {}
             }
         }
+    }
+
+    /// Kacheln, die beim ersten Sichtbarwerden schon eine Textur hatten.
+    pub fn prefetched(&self) -> usize {
+        self.vorab
     }
 
     /// Kacheln, die vor der Messung schon zu sehen waren (erster Bildschirm),
@@ -524,6 +538,79 @@ impl TileProbe {
     /// Alle sichtbaren Kacheln haben eine Textur (und es gibt welche).
     pub fn all_textured(&self, tiles: &[(i64, bool)]) -> bool {
         !tiles.is_empty() && tiles.iter().all(|(_, t)| *t)
+    }
+}
+
+/// G3b (Spec: „Cache-Treffer bis Textur sichtbar“): Wartezeit je
+/// Anforderung eines Vorschaubilds, vom ersten Frame, in dem es wartet
+/// (von der Bibliothek angefordert, `ensure_thumb`, sichtbar oder Vorlauf,
+/// oder schon sichtbar ohne Textur), bis zum ersten Frame, in dem seine
+/// Textur da ist (eine sichtbare Kachel wird in diesem Frame gezeichnet). Jede Anforderung zaehlt, vorausgeholt oder nicht, auch eine
+/// erneute nach Raeumung; Anforderungen von vor `start` zaehlen nicht. In
+/// einem Frame angefordert und fertig = 0 ms (`same_frame()`). Frames sind
+/// die Aufloesung (Review Task 21; frueher ab Sichtbarwerden, Vorlauf = 0).
+#[derive(Debug, Default, Clone)]
+pub struct RequestProbe {
+    /// Unterwegs gesehen seit (ms).
+    seit: std::collections::HashMap<i64, u64>,
+    /// Vor dem Start unterwegs: keine Messung.
+    alt: std::collections::HashSet<i64>,
+    /// Mit Textur im letzten Frame.
+    textur: std::collections::HashSet<i64>,
+    samples: Vec<f64>,
+    gleich: usize,
+}
+
+impl RequestProbe {
+    /// Stand vor der Messung: `loading` = wartend, `textured` = mit Textur.
+    pub fn start(&mut self, loading: &[i64], textured: &[i64]) {
+        self.alt = loading.iter().copied().collect();
+        self.textur = textured.iter().copied().collect();
+        self.seit.clear();
+        self.samples.clear();
+        self.gleich = 0;
+    }
+
+    /// Stand nach einem Frame (Zeit `now_ms`).
+    pub fn frame(&mut self, now_ms: u64, loading: &[i64], textured: &[i64]) {
+        let unterwegs: std::collections::HashSet<i64> = loading.iter().copied().collect();
+        let jetzt: std::collections::HashSet<i64> = textured.iter().copied().collect();
+        for id in &unterwegs {
+            if !self.alt.contains(id) {
+                self.seit.entry(*id).or_insert(now_ms);
+            }
+        }
+        for id in textured {
+            if self.textur.contains(id) {
+                continue;
+            }
+            if self.alt.remove(id) {
+                continue;
+            }
+            match self.seit.remove(id) {
+                Some(t) => self.samples.push(now_ms.saturating_sub(t) as f64),
+                None => {
+                    self.samples.push(0.0);
+                    self.gleich += 1;
+                }
+            }
+        }
+        // Weder unterwegs noch mit Textur (z. B. kein Cache-Eintrag): weg.
+        self.seit
+            .retain(|id, _| unterwegs.contains(id) || jetzt.contains(id));
+        self.alt
+            .retain(|id| unterwegs.contains(id) || jetzt.contains(id));
+        self.textur = jetzt;
+    }
+
+    /// Gemessene Wartezeiten in ms (Reihenfolge des Fertigwerdens).
+    pub fn samples_ms(&self) -> Vec<f64> {
+        self.samples.clone()
+    }
+
+    /// Davon im selben Frame angefordert und fertig (0 ms).
+    pub fn same_frame(&self) -> usize {
+        self.gleich
     }
 }
 
@@ -772,6 +859,7 @@ mod tests {
             frames: 1_600,
             samples_visible: 0,
             samples_cached: 9_800,
+            prefetched_visible: 120,
             adapter: "Intel(R) UHD Graphics 630 (CFL GT2)".into(),
             device_type: "IntegratedGpu".into(),
             software: false,
@@ -790,6 +878,7 @@ mod tests {
             "frames",
             "samples_visible",
             "samples_cached",
+            "prefetched_visible",
             "adapter",
             "device_type",
             "software",
@@ -799,21 +888,48 @@ mod tests {
         assert!(v["thumb_visible_p95_ms"].is_null());
         let zurueck: LibraryDiagJson = serde_json::from_value(v).unwrap();
         assert_eq!(zurueck, j);
-        // Probe: Kachel ab erstem Sichtbarwerden bis zum ersten Frame mit
-        // Textur; schon beim Sichtbarwerden fertige Kacheln (Vorlauf) zaehlen
-        // mit 0 ms, jede Kachel einmal.
+        // Probe (G3): Kachel ab erstem Sichtbarwerden ohne Textur bis zum
+        // ersten Frame mit Textur, jede Kachel einmal. Schon beim
+        // Sichtbarwerden fertige Kacheln (Vorlauf) sind keine Messung (kein
+        // 0-ms-Wert), sie werden getrennt gezaehlt (Review Task 21).
         let mut p = TileProbe::default();
         p.frame(0, &[(1, false), (2, true)]);
         p.frame(30, &[(1, false), (2, true), (3, false)]);
         p.frame(70, &[(1, true), (3, true)]);
-        assert_eq!(p.samples_ms(), vec![0.0, 70.0, 40.0]);
+        assert_eq!(p.samples_ms(), vec![70.0, 40.0]);
+        assert_eq!(p.prefetched(), 1);
         let mut q = TileProbe::default();
         q.skip(&[(5, true), (6, false)]);
         q.frame(0, &[(5, true), (6, false)]);
         q.frame(20, &[(5, true), (6, true)]);
         assert_eq!(q.samples_ms(), vec![20.0]);
+        assert_eq!(q.prefetched(), 0);
         assert!(p.all_textured(&[(1, true), (3, true)]));
         assert!(!p.all_textured(&[]));
+    }
+
+    /// G3b: jede Anforderung (Cache-Treffer, sichtbar oder Vorlauf) vom
+    /// Frame der Anforderung bis zum ersten Frame mit Textur; vor dem Start
+    /// laufende oder fertige zaehlen nicht; nach Raeumung neu angeforderte
+    /// zaehlen erneut; in einem Frame angefordert und fertig = 0 ms.
+    #[test]
+    fn anforderungs_probe_misst_jede_anforderung() {
+        let mut p = RequestProbe::default();
+        // Start: 1 schon mit Textur, 2 schon unterwegs.
+        p.start(&[2], &[1]);
+        // Frame 0: 3 und 4 angefordert (4 = Vorlauf, nie sichtbar).
+        p.frame(0, &[2, 3, 4], &[1]);
+        // Frame 17: 2 fertig (vor dem Start angefordert: keine Messung).
+        p.frame(17, &[3, 4], &[1, 2]);
+        // Frame 33: 3 fertig; 5 in einem Frame angefordert und fertig.
+        p.frame(33, &[4], &[1, 2, 3, 5]);
+        // Frame 50: 4 fertig; 1 geraeumt.
+        p.frame(50, &[], &[2, 3, 4, 5]);
+        // Frame 67: 1 neu angefordert, Frame 84 fertig.
+        p.frame(67, &[1], &[2, 3, 4, 5]);
+        p.frame(84, &[], &[1, 2, 3, 4, 5]);
+        assert_eq!(p.samples_ms(), vec![33.0, 0.0, 50.0, 17.0]);
+        assert_eq!(p.same_frame(), 1);
     }
 
     #[test]

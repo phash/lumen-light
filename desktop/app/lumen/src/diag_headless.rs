@@ -34,8 +34,8 @@ use crate::app::{AppDeps, LumenApp};
 use crate::catalog_bridge::CatalogPort;
 use crate::clock::{Clock, SystemClock};
 use crate::diag::{
-    ENV_DIAG_SPAWN_MS, LibraryDiag, LibraryDiagJson, LibraryPhase, TileProbe, p95_of_ms, rss_mb,
-    write_library_json,
+    ENV_DIAG_SPAWN_MS, LibraryDiag, LibraryDiagJson, LibraryPhase, RequestProbe, TileProbe,
+    p95_of_ms, rss_mb, write_library_json,
 };
 use crate::render::WgpuRenderer;
 
@@ -238,6 +238,20 @@ fn kacheln<R: crate::render::Renderer>(app: &LumenApp<R>, nur_raw: bool) -> Vec<
         .collect()
 }
 
+/// G3b: wartende Bilder (angefordert ohne Textur oder sichtbar ohne
+/// Textur, `sichtbar` aus `kacheln`) und Bilder mit Textur. Eine sichtbare
+/// Kachel wird erst im naechsten `logic()` angefordert; ihre Wartezeit
+/// beginnt mit dem Sichtbarwerden.
+fn anforderungen<R: crate::render::Renderer>(
+    app: &LumenApp<R>,
+    sichtbar: &[(i64, bool)],
+) -> (Vec<i64>, Vec<i64>) {
+    let lib = app.library();
+    let mut wartend: Vec<i64> = lib.loading_ids().map(|id| id.0).collect();
+    wartend.extend(sichtbar.iter().filter(|(_, t)| !*t).map(|(id, _)| *id));
+    (wartend, lib.textures.ids().map(|id| id.0).collect())
+}
+
 /// RAW nach Endung (Bench-Korpus: alles ausser JPEG/PNG/TIFF).
 fn ist_raw(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
@@ -404,6 +418,7 @@ fn messen(diag: &LibraryDiag, main_start: Instant) -> Result<LibraryDiagJson, St
         frames: 0,
         samples_visible: 0,
         samples_cached: 0,
+        prefetched_visible: 0,
         adapter: adapter.name.clone(),
         device_type: format!("{:?}", adapter.device_type),
         software: adapter.software || adapter.device_type == wgpu::DeviceType::Cpu,
@@ -447,7 +462,9 @@ fn cold_settings(phase: LibraryPhase) -> Result<Option<std::path::PathBuf>, Stri
 }
 
 /// G2/G2b/G3b: nach dem ersten vollstaendigen Bildschirm 3 000 px/s bis
-/// zum Ende der Liste.
+/// zum Ende der Liste. G3b = `RequestProbe` (jede Anforderung bis Textur,
+/// auch Vorlauf); `TileProbe` zaehlt nur zur Einordnung, wie viele Kacheln
+/// beim Sichtbarwerden schon fertig waren.
 fn grid<R: crate::render::Renderer>(
     l: &mut Lauf<R>,
     j: &mut LibraryDiagJson,
@@ -460,6 +477,11 @@ fn grid<R: crate::render::Renderer>(
     let ende = (zeilen as f32 * layout.row_h - layout.view_h).max(0.0);
     let mut probe = TileProbe::default();
     probe.skip(&kacheln(&l.app, false));
+    let mut anf = RequestProbe::default();
+    {
+        let (laden, textur) = anforderungen(&l.app, &kacheln(&l.app, false));
+        anf.start(&laden, &textur);
+    }
     let mut cpu = Vec::new();
     let mut offset = l.app.library().scroll_offset();
     let bis = Instant::now() + SCROLL_TIMEOUT;
@@ -469,7 +491,11 @@ fn grid<R: crate::render::Renderer>(
         l.app.library_scroll_to(offset);
         let out = l.schritt()?;
         cpu.push(out.cpu.as_secs_f64() * 1_000.0);
-        probe.frame(t0.elapsed().as_millis() as u64, &kacheln(&l.app, false));
+        let now = t0.elapsed().as_millis() as u64;
+        let k = kacheln(&l.app, false);
+        probe.frame(now, &k);
+        let (laden, textur) = anforderungen(&l.app, &k);
+        anf.frame(now, &laden, &textur);
     }
     if offset < ende {
         eprintln!(
@@ -478,14 +504,25 @@ fn grid<R: crate::render::Renderer>(
     }
     j.grid_frame_p95_ms = p95_of_ms(&cpu);
     j.grid_frame_max_ms = cpu.iter().copied().reduce(f64::max);
-    let s = probe.samples_ms();
+    let s = anf.samples_ms();
     let mut hist = std::collections::BTreeMap::<u64, usize>::new();
     for v in &s {
         *hist.entry(*v as u64).or_insert(0) += 1;
     }
-    eprintln!("[diag library] Wartezeiten Cache (ms: Anzahl) {hist:?}");
+    eprintln!(
+        "[diag library] G3b Anforderung bis Textur (ms: Anzahl) {hist:?}, davon im selben Frame {}",
+        anf.same_frame()
+    );
+    let w = probe.samples_ms();
+    eprintln!(
+        "[diag library] beim Sichtbarwerden schon mit Textur {}, ohne Textur {} (p95 Wartezeit {:?} ms)",
+        probe.prefetched(),
+        w.len(),
+        p95_of_ms(&w)
+    );
     j.samples_cached = s.len();
     j.thumb_cached_p95_ms = p95_of_ms(&s);
+    j.prefetched_visible = probe.prefetched();
     Ok(())
 }
 
@@ -525,8 +562,15 @@ fn cold<R: crate::render::Renderer>(
         }
     }
     let s = probe.samples_ms();
+    eprintln!("[diag library] G3 Wartezeiten je Kachel (ms, Reihenfolge des Fertigwerdens) {s:?}");
+    eprintln!(
+        "[diag library] G3: {} RAW-Kacheln ohne Textur gemessen, {} beim Sichtbarwerden schon mit Textur (nicht gezaehlt)",
+        s.len(),
+        probe.prefetched()
+    );
     j.samples_visible = s.len();
     j.thumb_visible_p95_ms = p95_of_ms(&s);
+    j.prefetched_visible = probe.prefetched();
     Ok(())
 }
 

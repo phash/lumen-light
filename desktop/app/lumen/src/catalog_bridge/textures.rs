@@ -155,6 +155,11 @@ impl<T> TextureLru<T> {
         n
     }
 
+    /// Bilder mit Textur (Diagnose `LUMEN_DIAG=library`, G3b).
+    pub fn ids(&self) -> impl Iterator<Item = ImageId> + '_ {
+        self.entries.keys().copied()
+    }
+
     /// Textur ohne Befoerderung (`ui()`).
     pub fn get(&self, id: ImageId) -> Option<&TexEntry<T>> {
         self.entries.get(&id)

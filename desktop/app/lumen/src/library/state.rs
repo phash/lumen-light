@@ -801,6 +801,12 @@ impl<T> LibraryState<T> {
         }
     }
 
+    /// Angeforderte Vorschaubilder ohne Textur (Diagnose
+    /// `LUMEN_DIAG=library`, G3b).
+    pub fn loading_ids(&self) -> impl Iterator<Item = ImageId> + '_ {
+        self.loading.iter().copied()
+    }
+
     /// Sichtbare Kachel: Vorschaubild anfordern, falls weder geladen noch
     /// unterwegs noch bekannt fehlend.
     pub fn ensure_thumb(&mut self, id: ImageId, device_px: u32) {

@@ -114,6 +114,26 @@ for pfad in [("edit_alone_core_p95",), ("edit_alone_paced_core_p95",),
     if da:
         print(f"[bench-catalog] G9-Diagnose {'.'.join(pfad)}: schlechtester {max(da):.2f}, "
               f"Mittel {sum(da) / len(da):.2f} ({roh})")
+# G9-Last je Serie (Review Task 21): gerenderte und abgelehnte Auftraege des
+# Hintergrund-Renderers, Dauer; zeigt, wie viel Last „unter Last“ war.
+for i, l in enumerate(laeufe, 1):
+    for serie in ("edit_under_load", "base_under_load", "edit_under_load_paced"):
+        s = g9(l, serie) or {}
+        print(
+            f"[bench-catalog] G9-Last Lauf {i} {serie}: gerendert {s.get('jobs_rendered')} "
+            f"(Kanten {s.get('job_edges')}), abgelehnt {s.get('jobs_rejected')}, "
+            f"{s.get('seconds')} s, {s.get('frames')} Frames"
+        )
+# G3/G3b-Einordnung (Review Task 21): Messwerte und Vorlauf-Kacheln.
+for i, l in enumerate(laeufe, 1):
+    d = (l.get("per_run") or [{}])[0].get("details") or {}
+    grid = d.get("app_grid") or {}
+    cold = d.get("app_cold") or {}
+    print(
+        f"[bench-catalog] G3/G3b Lauf {i}: G3 {cold.get('samples_visible')} Kacheln gemessen, "
+        f"{cold.get('prefetched_visible')} schon mit Textur sichtbar; G3b {grid.get('samples_cached')} "
+        f"Anforderungen, {grid.get('prefetched_visible')} Kacheln schon mit Textur sichtbar"
+    )
 # G6 absolut und Vergleichskopien je Lauf (testbox: nur Bericht, Manuel
 # 2026-12-08).
 for i, l in enumerate(laeufe, 1):
