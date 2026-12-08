@@ -2206,3 +2206,114 @@ Spec-Autors**):
   nichts rückwirkend; Ausschalten verwirft offene XMP-Aufträge. Grund: Ein
   Massen-Schreiben Tausender `.xmp`-Dateien wäre eine überraschende
   Dateisystem-Last und ließe sich nicht zurücknehmen.
+
+## Nachtrag Umsetzung (2026-12-08)
+
+Umgesetzt nach Plan `docs/superpowers/plans/2026-12-05-n6-catalog.md`, Ledger
+`docs/superpowers/plans/2026-12-05-n6-ledger.md` (dort je Task „Interfaces as built“,
+Tests, Messungen und alle Builder-Rulings mit Begründung). Branch `feat/desktop-n6`,
+nicht gepusht; Abnahme als ein Block (O6 = a, Plan Task 24).
+
+### Builder-Rulings des Plans (umgesetzt)
+
+1. **Reihenfolge nach Abhängigkeit**: `util/natural.rs` und `library/query.rs`
+   (Referenz für SQL) schon mit dem Schema (Task 3), `sched::CpuBudget` mit dem
+   Job-Pool (Task 8), übrige lumen-core-Module in Task 11.
+2. **Spike nur zur Bestätigung** (Task 1): keine Messung machte ein hartes Gate
+   rechnerisch unerreichbar; Gate-Zahlen unverändert.
+3. **App spricht über einen Port**: `lumen::catalog_bridge::CatalogPort`, implementiert
+   von `lumen_catalog::Catalog` und `tests/common::FakeCatalog`; kittests der
+   Bibliothek gegen den Fake, echte Integration in `tests/library_catalog.rs`.
+4. **A51 für alle GPU-Caches**: Vorschaubild-Renders (Editor und Hintergrund) über
+   `Developer::render_uncached`, Treffer-/Fehlschlag-Zähler von Masken-Wirkungs-,
+   Entrauschen- und Detail-Cache vorher = nachher (Test).
+5. **Rauschmodell der Vorschaubilder**: `estimate_noise(&full, 2)` auf dem vollen
+   Decode, unverändert an `DevelopParams::with_noise`; der `Developer` skaliert.
+6. **XMP-Fixtures synthetisch** im Stil von Lightroom, Bridge und darktable; echte
+   Dateien liefert Manuel in der Abnahme (Plan Task 24 Punkt 11), danach Folgecommit.
+7. **Quellen-, Filterleiste, Raster und Liste als feste Blöcke**, kein `PanelDesc`;
+   Befehle trotzdem über den `CommandBus`.
+8. **Ein Lesepfad für Zeilen**: `catalog_bridge::RowCache` (LRU 2 000) ist die einzige
+   Quelle in `ui()`; fehlende Zeilen = Platzhalter, Seitenabruf in `logic()`.
+9. **Positionsansage** „Bild i von n“ nur bei Pos1/Ende und Hoch/Runter im Raster mit
+   `cols > 1`, nie bei Links/Rechts; Lesart von A40 im Ledger (Task 14) bestätigt.
+10. **`Catalog::open` asynchron**: statt `open(&CatalogPaths, Notify) -> Result<Catalog,
+    OpenError>` gilt `open(paths: CatalogPaths, notify: Notify) -> Catalog` mit Ergebnis
+    `CatalogEvent::Opened` bzw. `OpenFailed`; alle Zeitangaben als `at_ms: i64`
+    (Millisekunden UTC, wie `Millis` der App).
+11. **Tägliche Sicherung beim sauberen Schließen**: höchstens einmal je 24 h
+    `VACUUM INTO backups/catalog-v1-<ts>.sqlite` (gleiche Rotation, letzte 3), damit
+    „Letzte Sicherung wiederherstellen“ (Abschnitt „Start“ Schritt 6) auch ohne
+    Migration etwas anbietet. Gemessen 21,8–22,6 ms bei 10 000 Bildern (Ziel
+    < 300 ms). Von Manuel am 2026-12-05 angenommen.
+12. **`Enter` in der Bibliothek**: `library_key_action` meldet weiter
+    `LibraryKeyAction::Loupe` (vektorgeprüft, unverändert); N6 bildet `Editor` und
+    `Loupe` auf `builtin.library.open_editor` ab (A21), N7 bildet `Loupe` auf die Lupe ab.
+13. **1600er-Schwelle ≥ 480 Gerätepixel** (das Spec-Beispiel 320 px × 1,5 ergibt
+    genau 480; Spec-Stellen in Task 12 korrigiert, `HIRES_MIN_DEVICE_PX`).
+14. **Eindeutige Test-IDs**: Banner-Knopf `card-detected-import`, Quellenzeilen
+    `source-card-{n}` (0-basiert in Erkennungsreihenfolge); `card-import-open` nur der
+    Quellenleisten-Knopf; `ui_ids.rs` prüft Eindeutigkeit.
+15. **`lumen_core::formats::{SUPPORTED_EXT, RAW_EXT_COUNT}`** (RAW zuerst, Reihenfolge
+    unverändert); die App re-exportiert aus `folder.rs`.
+16. **Bibliotheks-Messung ohne Fenster**: `LUMEN_DIAG=library` (`diag_headless.rs`)
+    treibt `LumenApp` mit `egui::Context` + `egui_wgpu::Renderer` in eine
+    Offscreen-Textur 1600 × 1000 auf `Gpu::headless()` (dasselbe Gerät für
+    `ThumbRenderer` und `Developer`), Eingaben skriptgesteuert; `lumen-bench catalog`
+    startet das Release-`lumen` je Phase (`LUMEN_DIAG_PHASE`).
+
+### Abweichungen und Entscheidungen während der Umsetzung
+
+Alle mit Begründung im Ledger; die für Nutzer oder Folgemeilensteine wichtigen:
+
+- **Manuels Entscheidungen zu den Gates** (2026-12-07/08, oben in Tabelle und
+  „Messung“ eingearbeitet): G6 relativ zu einer Vergleichskopie mit demselben
+  SHA-256 im selben Lauf, auf testbox nur Bericht, reference hart (≥ 90 % und
+  ≥ 600 MB/s); G8 vor der Importlast gemessen; G9 = C (Frame-Sets `core_p95` und
+  `FRAME_EDIT` unter Last, G9e neu); A54 = B (Editor- gegen Hintergrund-Vorschaubild:
+  ΔE-Mittel ≤ 1,0 und höchstens 0,1 % Pixel mit Kanalabstand > 8/255); Messregel
+  „ruhige testbox“ für Serien (G11 = Option 3).
+- **Messmethode G3/G3b** (Review Task 21): G3 zählt nur Kacheln, die ohne Textur
+  sichtbar werden (vorausgeladene Kacheln getrennt, nicht als 0 ms); G3b misst jede
+  Anforderung vom ersten Frame, in dem das Bild wartet, bis die Textur da ist. Die
+  Bestätigung dieser Methode und die Folge für G3 sind offene Fragen an Manuel (Ledger
+  „Review Task 21“).
+- **G9-Last**: jede G9-Serie läuft fest 120 s mit voll gehaltener Warteschlange;
+  gerenderte und vom Scheduler abgelehnte (`ERR_TOO_EXPENSIVE`) Aufträge zählen getrennt.
+- **Threads** zusätzlich zur Spec: `lumen-sidecar` (alle `.lumen`-/XMP-Lesezugriffe
+  außerhalb von Phase 2, auch der XMP-Abgleich), `lumen-reconcile` (Abgleich-Stapel
+  außerhalb des Job-Pools), `lumen-card-scan`, `lumen-card-hash`, `lumen-tmp-clean`,
+  `lumen-free-space`, `lumen-photo-root`.
+- **Windows**: `canonicalize` liefert `\\?\C:\…`; eigene Schreibvorgänge werden über
+  `own_writes::same_key` verglichen. `prepare_restore` öffnet die Temp-Datei mit
+  Schreibrecht (`FlushFileBuffers` auf Nur-Lese-Handle = Zugriff verweigert).
+  `watcher_start_ms` in der Windows-VM 222 ms für 10 000 Dateien → `RecommendedCache`
+  bleibt (A72, kein `NoCache`).
+- **Test-IDs**: zusätzliche Desktop-IDs (`catalog-foreign`, `catalog-migration-failed`,
+  `library-banner`, `editor-menu-bibliothek`, `source-folder-{id}-toggle` u. a.) in
+  `ui/ids.rs`; `web-testids.sh` gleicht die Web-IDs (`data-testid=` und `testId=`) ab.
+
+### Gemessene Zahlen
+
+- **Spike (Plan Task 1, testbox)**: Insert 62 264 Zeilen/s, `walkdir` + `stat` 10 000 Dateien 22 ms,
+  Abfrage p95 4,04 ms, Vorschaubild-Pipeline je Bild im Mittel ~40 ms (CR2/CR3 bis 164 ms, kein skaliertes
+  JPEG-Dekodieren) → G5-Schätzung 50 s, Raster-Frame p95 1,01 ms. Keine Stop-Regel ausgelöst.
+- **Tägliche Sicherung** (`VACUUM INTO`, 10 000 Bilder): 21,8–22,6 ms, 8,7 MB.
+- **testbox, 5er-Serie `bench-catalog.sh` (`t21bench13`, ruhig, vor der Korrektur der G3/G3b-Methode)**:
+  worst G1 207,57 ms, G2 5,78 ms, G2b 9,91 ms, G4 413,95 ms, G5 57,0 s, G7 5,34 ms, G8 19,70 ms, G9 7,57,
+  G9e 8,63, G9b 9,05 ms, G10 18,2 MB, G6-Verhältnis 68,8–112,3 % (Bericht). G11 (`t21bench5`, ruhig) worst:
+  `core_p95` 7,68, `edit_p95` 8,56, `heavy_p95` 9,21, `heavy_drag_p95` 5,04, `detail_p95` 9,50,
+  `denoise_drag_ms` 11,75, `denoise_proxy_ms` 81,02, bearbeitbar 1 649 ms.
+- **Nach der Methodenkorrektur (Review Task 21) und im CI-Lauf von Task 23** (testbox belastet): G3
+  435–938 ms bzw. 508 ms, G3b 17–33 ms bzw. 1 278 ms — G3 und G3b rot, offene Fragen an Manuel.
+- **Reference (CachyTop, Radeon 680M, Ryzen 7 7735HS, Task 23, zwei Läufe)**: GPU-Gates alle grün
+  (`core_p95` 1,18, `edit_p95` 1,60, `heavy_p95` 1,58, `detail_p95` 1,88 ms, bearbeitbar 1 223 ms);
+  Katalog G1 135 ms, G2 2,4 ms, G3b 18 ms, G4 321–332 ms, G5 53–59 s, G7 3,6 ms, G8 14 ms, G9/G9e/G9b
+  1,9–2,8 ms grün; **G3 302 / 420 ms (< 150) und G6-Verhältnis 72 / 66 % (< 90 %) rot**, G6 absolut
+  833 / 747 MB/s (≥ 600) grün.
+- **Windows-VM (DX12-WARP)**: 135 Testbinaries, Goldens 76 geprüft / 2 ersetzt (max ΔE pixel 1,661),
+  Katalog-Selbsttest `ok`, `watcher_start_ms` 222 ms für 10 000 Dateien (Task 22 Lauf 2; Lauf auf dem
+  committeten Stand steht aus).
+
+Offen bis zur Abnahme: Entscheidungen zu G3, G3b, reference-G6 und zum GPU-Gate im CI-Einzellauf (Ledger
+Task 23), Windows-Lauf 3, echte XMP-Dateien (Builder-Ruling 6), Zweitmeinung.
