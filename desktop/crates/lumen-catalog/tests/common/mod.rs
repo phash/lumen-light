@@ -17,8 +17,14 @@ use lumen_core::edit_state::ImageEditState;
 use lumen_core::util::natural::natural_key;
 use rusqlite::{Connection, params};
 
-/// Grenze fuer jedes Warten auf ein Ereignis.
+/// Grenze fuer jedes Warten auf ein Ereignis. Nur eine Obergrenze gegen
+/// Haenger: in der Windows-VM (DX12-WARP, testbox mit fremden VMs) standen
+/// die Katalog-Threads einzeln laenger als 10 s (Task 22, Lauf 3/3b, jedes
+/// Mal andere Tests), darum dort 60 s wie die Frist der Renderer-Auftraege.
+#[cfg(not(windows))]
 pub const WARTEN: Duration = Duration::from_secs(10);
+#[cfg(windows)]
+pub const WARTEN: Duration = Duration::from_secs(60);
 
 pub struct TempDir(pub PathBuf);
 
