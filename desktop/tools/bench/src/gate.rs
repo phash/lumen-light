@@ -298,6 +298,72 @@ pub fn only_decode_failed(report: &GateReport, result: &BenchResult, limits: &Ga
     frame.is_empty()
 }
 
+/// `true`, wenn mindestens ein Frame-Gate verfehlt ist (Messwert ueber der
+/// Grenze, fehlender Wert oder gescheiterte Frame-Messung); SKIP mit
+/// `--allow-software` zaehlt nicht. Ausloeser der Wiederholung
+/// `--retry-red-frames` (Manuel 2026-12-09, 4C).
+pub fn frame_gate_failed(report: &GateReport, result: &BenchResult, limits: &GateLimits) -> bool {
+    if report.failures.is_empty() || frame_skips(result, limits).is_some() {
+        return false;
+    }
+    let mut frame = Vec::new();
+    frame_pruefen(&mut frame, result, limits);
+    !frame.is_empty()
+}
+
+/// Wiederholungsregel fuer die Frame-Gates im Einzellauf (`ci.sh`, Manuel
+/// 2026-12-09, 4C, wie die Serienregel): je Frame-Gate zaehlt der Wert des
+/// ersten Laufs, wenn er gruen war, sonst der der Wiederholung. Ein
+/// Frame-Gate ist damit nur rot, wenn es in beiden Laeufen rot ist.
+/// Decode-Werte, Diagnosewerte und Adapter bleiben vom ersten Lauf. Eine
+/// gescheiterte Frame-Messung der Wiederholung laesst den ersten Lauf
+/// stehen (rot bleibt rot); eine gescheiterte des ersten Laufs ersetzt die
+/// Wiederholung ganz.
+pub fn merge_frame_retry(
+    first: &BenchResult,
+    retry: &BenchResult,
+    limits: &GateLimits,
+) -> BenchResult {
+    if retry.frame_error.is_some() {
+        return first.clone();
+    }
+    if first.frame_error.is_some() {
+        return BenchResult {
+            preview_ms: first.preview_ms,
+            editable_ms: first.editable_ms,
+            full_ms: first.full_ms,
+            ..retry.clone()
+        };
+    }
+    let gruen = |wert: Option<f64>, grenze: f64| wert.is_some_and(|v| v < grenze);
+    let waehle = |a: Option<f64>, b: Option<f64>, grenze: f64| {
+        if gruen(a, grenze) { a } else { b }
+    };
+    let l = limits;
+    BenchResult {
+        core_p95_ms: waehle(first.core_p95_ms, retry.core_p95_ms, l.core_p95_ms),
+        edit_p95_ms: waehle(first.edit_p95_ms, retry.edit_p95_ms, l.edit_p95_ms),
+        heavy_p95_ms: waehle(first.heavy_p95_ms, retry.heavy_p95_ms, l.heavy_p95_ms),
+        heavy_drag_p95_ms: waehle(
+            first.heavy_drag_p95_ms,
+            retry.heavy_drag_p95_ms,
+            l.heavy_drag_p95_ms,
+        ),
+        detail_p95_ms: waehle(first.detail_p95_ms, retry.detail_p95_ms, l.detail_p95_ms),
+        denoise_drag_ms: waehle(
+            first.denoise_drag_ms,
+            retry.denoise_drag_ms,
+            l.denoise_drag_ms,
+        ),
+        denoise_proxy_ms: waehle(
+            first.denoise_proxy_ms,
+            retry.denoise_proxy_ms,
+            l.denoise_proxy_ms,
+        ),
+        ..first.clone()
+    }
+}
+
 // ------------------------------------------------------------ Katalog (N6)
 
 /// Grenzen von `lumen-bench catalog` (Spec N6 „Leistung“, Global
@@ -784,6 +850,61 @@ mod tests {
         {
             assert!(zeile.contains(wort), "{zeile}");
         }
+    }
+
+    /// Manuel 2026-12-09 (4C): ein rotes Frame-Gate im Einzellauf wird
+    /// einmal wiederholt und zaehlt nur rot, wenn auch die Wiederholung rot
+    /// ist; gruene Gates des ersten Laufs bleiben gruen.
+    #[test]
+    fn frame_gate_wiederholung_rot_nur_wenn_beide_rot() {
+        let l = GateProfile::Testbox.limits();
+        let mut erst = ergebnis(200.0, 1700.0, 1700.0, 7.3);
+        erst.edit_p95_ms = Some(8.88);
+        erst.heavy_p95_ms = Some(9.61);
+        erst.detail_p95_ms = Some(9.63);
+        assert!(frame_gate_failed(&check_gate(&erst, &l), &erst, &l));
+        let mut wdh = ergebnis(210.0, 1800.0, 1800.0, 8.4);
+        wdh.edit_p95_ms = Some(8.5);
+        wdh.heavy_p95_ms = Some(9.7);
+        wdh.detail_p95_ms = Some(9.2);
+        let m = merge_frame_retry(&erst, &wdh, &l);
+        // core_p95 war gruen: bleibt beim ersten Wert, auch wenn die
+        // Wiederholung rot waere.
+        assert_eq!(m.core_p95_ms, Some(7.3));
+        assert_eq!(m.edit_p95_ms, Some(8.5));
+        assert_eq!(m.heavy_p95_ms, Some(9.7));
+        assert_eq!(m.detail_p95_ms, Some(9.2));
+        // Decode-Werte bleiben vom ersten Lauf.
+        assert_eq!(m.editable_ms, Some(1700.0));
+        let r = check_gate(&m, &l);
+        assert_eq!(r.failures.len(), 1, "{:?}", r.failures);
+        assert!(
+            r.failures[0].starts_with("FEHLER heavy_p95 9.70"),
+            "{:?}",
+            r.failures
+        );
+    }
+
+    /// Nur Frame-Gates loesen die Wiederholung aus; reine Decode-Fehler,
+    /// gruene Laeufe und SKIP (Software mit Freigabe) nicht. Eine
+    /// gescheiterte Frame-Messung zaehlt als rot.
+    #[test]
+    fn frame_gate_rot_erkannt() {
+        let l = GateProfile::Testbox.limits();
+        let gruen = ergebnis(200.0, 1500.0, 1600.0, 7.0);
+        assert!(!frame_gate_failed(&check_gate(&gruen, &l), &gruen, &l));
+        let decode = ergebnis(400.0, 1500.0, 1600.0, 7.0);
+        assert!(!frame_gate_failed(&check_gate(&decode, &l), &decode, &l));
+        let mut fehler = ergebnis(200.0, 1500.0, 1600.0, 7.0);
+        fehler.frame_error = Some("weg".into());
+        assert!(frame_gate_failed(&check_gate(&fehler, &l), &fehler, &l));
+        let sw = GateLimits {
+            allow_software: true,
+            ..l
+        };
+        let mut cpu = ergebnis(200.0, 1500.0, 1600.0, 40.0);
+        cpu.adapter.software = true;
+        assert!(!frame_gate_failed(&check_gate(&cpu, &sw), &cpu, &sw));
     }
 
     #[test]

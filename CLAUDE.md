@@ -160,7 +160,8 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
 - **OpenMP ist Standard** (N2, Ruling 10): keine Cargo-Features, `LUMEN_OPENMP` (unset/1 = an, 0 = aus,
   sonst Build-Fehler) in `libraw-sys/build.rs`. Linux linkt System-`libgomp`. **Windows (MSVC) braucht
   `LUMEN_LIBOMP_DIR`** = Ordner mit LLVM-`libomp.lib` (`libomp.dll` in `../bin`, wird mit ausgeliefert;
-  testbox: conda `llvm-openmp` unter `~/work/libomp-win/dl/x/Library/lib`), sonst bricht der Build ab
+  testbox: conda `llvm-openmp` unter `/srv/tbdata/archive/work/libomp-win/dl/x/Library/lib`, von
+  `tb-cleanup` aus `~/work` archiviert, nur lesen), sonst bricht der Build ab
   statt still `libomp140` zu linken. Thread-Deckel pro Decode: `TaskCx::max_threads`.
 - **`lumen-raw` (N2)**: `RawSource` (mmap nur fuer Kopf + eingebettete Vorschau, Decode auf einer Kopie
   `read_all()`, kein SIGBUS bei gezogener SD-Karte, F7), Format per Magic Bytes + TIFF-Inhalt
@@ -394,15 +395,21 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   960er-Ziehbild) und `denoise_proxy_ms` <= 114 (auf dem Proxy, beim Loslassen); Grenzen vom Spike,
   beide Profile, nicht lockern. Auf Software-Adaptern werden die Entrauschen-Serien gar nicht gemessen
   (WARP-Bench sonst > 100 min). `editable_ms` enthaelt die Proxy-Schaetzung (+11–13 ms).
-  `ci.sh` macht genau einen Lauf `lumen-bench --gate testbox --runs 5` (nicht den schlechtesten
-  von 5); die Abnahme wertet zusaetzlich den schlechtesten von 5 Gate-Laeufen (`bench5.sh`, von Hand
-  ueber TB). Gleiche SKIP/FEHLER-Regeln wie
+  `ci.sh` macht genau einen Lauf `lumen-bench --gate testbox --retry-red-frames --runs 5` (nicht den
+  schlechtesten von 5); `--retry-red-frames` (nur mit `--gate`, Manuel 2026-12-09, 4C): ist ein
+  Frame-Gate rot, misst `lumen-bench` die Frames einmal neu, ein Frame-Gate zaehlt nur rot, wenn es auch
+  in der Wiederholung rot ist (je Gate; Erstversuch im JSON unter `gate.frame_first_attempt`); die
+  Abnahme wertet zusaetzlich den schlechtesten von 5 Gate-Laeufen (`bench5.sh`, von Hand ueber TB,
+  ohne den Schalter, dort gilt die Serienregel). Gleiche SKIP/FEHLER-Regeln wie
   `core_p95`. **Messregel Serien (Manuel 2026-12-07)**: `bench5.sh` und `bench-catalog.sh` starten
   nur auf ruhiger testbox (`scripts/ruhige-testbox.sh`: kein fremder tb-run-Slot, PSI cpu avg300
   < 5 %, wartet bis 30 min, sonst Exit 3 = Serie ungueltig, nicht rot); ein roter Einzellauf wird
   sofort einmal wiederholt und zaehlt nur rot, wenn auch die Wiederholung rot ist (erster Versuch
   bleibt als `/tmp/n5-bench-rot-<i>.json` bzw. `/tmp/n6-catalog-bench-rot-<i>.json`, beide Werte
-  ins Ledger). Gilt nicht fuer den Einzellauf in `ci.sh`. N6-Katalog-Gates: G6 auf testbox nur
+  ins Ledger). Fuer den Einzellauf in `ci.sh` gilt sie nur fuer die GPU-Frame-Gates
+  (`--retry-red-frames`, s. o.). N6-Katalog-Gates: G3 `thumb_visible_p95` zaehlt nur Kacheln, die ohne
+  Vorschaubild sichtbar werden (Vorlauf nicht als 0 ms, Manuel 2026-12-09, 1A), G3b `thumb_cached_p95`
+  nur Anforderungen sichtbarer Kacheln (Vorlauf-Anforderungen nicht, 2A); G6 auf testbox nur
   BERICHT (Manuel 2026-12-08: `BERICHT G6 …` mit Lumen-MB/s, Vergleichskopie und Verhaeltnis, nie
   Exit 1, fehlende Messung bleibt FEHLER; DRAM-lose testbox-SSD mit SLC-Cache-Einbruch nach ~2 GB,
   Verhaeltnis schwankte 69-134 %), reference hart (Lumen >= 90 % der Vergleichskopie davor/danach im selben Lauf: dieselben Dateien je
