@@ -462,8 +462,9 @@ fn cold_settings(phase: LibraryPhase) -> Result<Option<std::path::PathBuf>, Stri
 }
 
 /// G2/G2b/G3b: nach dem ersten vollstaendigen Bildschirm 3 000 px/s bis
-/// zum Ende der Liste. G3b = `RequestProbe` (jede Anforderung bis Textur,
-/// auch Vorlauf); `TileProbe` zaehlt nur zur Einordnung, wie viele Kacheln
+/// zum Ende der Liste. G3b = `RequestProbe` (Anforderung einer sichtbaren
+/// Kachel bis Textur, Vorlauf zaehlt nicht; Manuel 2026-12-09, 2A);
+/// `TileProbe` zaehlt nur zur Einordnung, wie viele Kacheln
 /// beim Sichtbarwerden schon fertig waren.
 fn grid<R: crate::render::Renderer>(
     l: &mut Lauf<R>,
@@ -495,7 +496,8 @@ fn grid<R: crate::render::Renderer>(
         let k = kacheln(&l.app, false);
         probe.frame(now, &k);
         let (laden, textur) = anforderungen(&l.app, &k);
-        anf.frame(now, &laden, &textur);
+        let sichtbar: Vec<i64> = k.iter().map(|(id, _)| *id).collect();
+        anf.frame(now, &laden, &textur, &sichtbar);
     }
     if offset < ende {
         eprintln!(
@@ -510,8 +512,8 @@ fn grid<R: crate::render::Renderer>(
         *hist.entry(*v as u64).or_insert(0) += 1;
     }
     eprintln!(
-        "[diag library] G3b Anforderung bis Textur (ms: Anzahl) {hist:?}, davon im selben Frame {}",
-        anf.same_frame()
+        "[diag library] G3b sichtbar wartend bis Textur (ms: Anzahl) {hist:?}, Vorlauf fertig vor dem Sichtbarwerden (nicht gezaehlt) {}",
+        anf.prefetched()
     );
     let w = probe.samples_ms();
     eprintln!(

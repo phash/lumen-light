@@ -461,7 +461,8 @@ pub struct LibraryDiagJson {
     /// Kachel ohne Cache-Eintrag (RAW) ohne Textur sichtbar bis Vorschaubild
     /// gezeichnet (G3, `TileProbe`; Vorlauf-Kacheln zaehlen nicht).
     pub thumb_visible_p95_ms: Option<f64>,
-    /// Anforderung eines Cache-Treffers bis Textur da (G3b, `RequestProbe`).
+    /// Sichtbare Kachel wartet auf einen Cache-Treffer bis Textur da (G3b,
+    /// `RequestProbe`, Vorlauf zaehlt nicht; Manuel 2026-12-09, 2A).
     pub thumb_cached_p95_ms: Option<f64>,
     /// `VmRSS` nach 200 Frames.
     pub rss_mb: Option<f64>,
@@ -541,24 +542,28 @@ impl TileProbe {
     }
 }
 
-/// G3b (Spec: „Cache-Treffer bis Textur sichtbar“): Wartezeit je
-/// Anforderung eines Vorschaubilds, vom ersten Frame, in dem es wartet
-/// (von der Bibliothek angefordert, `ensure_thumb`, sichtbar oder Vorlauf,
-/// oder schon sichtbar ohne Textur), bis zum ersten Frame, in dem seine
-/// Textur da ist (eine sichtbare Kachel wird in diesem Frame gezeichnet). Jede Anforderung zaehlt, vorausgeholt oder nicht, auch eine
-/// erneute nach Raeumung; Anforderungen von vor `start` zaehlen nicht. In
-/// einem Frame angefordert und fertig = 0 ms (`same_frame()`). Frames sind
-/// die Aufloesung (Review Task 21; frueher ab Sichtbarwerden, Vorlauf = 0).
+/// G3b (Spec: „Cache-Treffer bis Textur sichtbar“; Manuel 2026-12-09, 2A):
+/// Wartezeit je Anforderung einer **sichtbaren** Kachel, vom ersten Frame,
+/// in dem die Kachel sichtbar ist und wartet (von der Bibliothek angefordert,
+/// `ensure_thumb`, oder ohne Textur), bis zum ersten Frame, in dem ihre
+/// Textur da ist. Vorlauf-Anforderungen, die fertig werden, bevor ihre
+/// Kachel wartend sichtbar war, sind keine Messung (nur `prefetched()`,
+/// nicht als 0 ms); eine Vorlauf-Anforderung, deren Kachel noch wartend
+/// sichtbar wird, zaehlt ab dem Sichtbarwerden. Eine Messung laeuft weiter,
+/// wenn die Kachel vor dem Ende wieder verschwindet, solange die
+/// Anforderung unterwegs ist. Anforderungen von vor `start` zaehlen nicht;
+/// nach Raeumung erneut angeforderte zaehlen erneut. Frames sind die
+/// Aufloesung (Review Task 21: frueher jede Anforderung, auch Vorlauf).
 #[derive(Debug, Default, Clone)]
 pub struct RequestProbe {
-    /// Unterwegs gesehen seit (ms).
+    /// Wartend sichtbar gesehen seit (ms).
     seit: std::collections::HashMap<i64, u64>,
     /// Vor dem Start unterwegs: keine Messung.
     alt: std::collections::HashSet<i64>,
     /// Mit Textur im letzten Frame.
     textur: std::collections::HashSet<i64>,
     samples: Vec<f64>,
-    gleich: usize,
+    vorab: usize,
 }
 
 impl RequestProbe {
@@ -568,15 +573,16 @@ impl RequestProbe {
         self.textur = textured.iter().copied().collect();
         self.seit.clear();
         self.samples.clear();
-        self.gleich = 0;
+        self.vorab = 0;
     }
 
-    /// Stand nach einem Frame (Zeit `now_ms`).
-    pub fn frame(&mut self, now_ms: u64, loading: &[i64], textured: &[i64]) {
+    /// Stand nach einem Frame (Zeit `now_ms`): `loading` = angefordert
+    /// ohne Textur, `textured` = mit Textur, `visible` = sichtbare Kacheln.
+    pub fn frame(&mut self, now_ms: u64, loading: &[i64], textured: &[i64], visible: &[i64]) {
         let unterwegs: std::collections::HashSet<i64> = loading.iter().copied().collect();
         let jetzt: std::collections::HashSet<i64> = textured.iter().copied().collect();
-        for id in &unterwegs {
-            if !self.alt.contains(id) {
+        for id in visible {
+            if !jetzt.contains(id) && !self.alt.contains(id) {
                 self.seit.entry(*id).or_insert(now_ms);
             }
         }
@@ -589,15 +595,15 @@ impl RequestProbe {
             }
             match self.seit.remove(id) {
                 Some(t) => self.samples.push(now_ms.saturating_sub(t) as f64),
-                None => {
-                    self.samples.push(0.0);
-                    self.gleich += 1;
-                }
+                None if visible.contains(id) => self.vorab += 1,
+                None => {}
             }
         }
-        // Weder unterwegs noch mit Textur (z. B. kein Cache-Eintrag): weg.
+        let sichtbar: std::collections::HashSet<i64> = visible.iter().copied().collect();
+        // Weder unterwegs noch sichtbar noch mit Textur (z. B. kein
+        // Cache-Eintrag, weggescrollt vor der Anforderung): weg.
         self.seit
-            .retain(|id, _| unterwegs.contains(id) || jetzt.contains(id));
+            .retain(|id, _| unterwegs.contains(id) || jetzt.contains(id) || sichtbar.contains(id));
         self.alt
             .retain(|id| unterwegs.contains(id) || jetzt.contains(id));
         self.textur = jetzt;
@@ -608,9 +614,10 @@ impl RequestProbe {
         self.samples.clone()
     }
 
-    /// Davon im selben Frame angefordert und fertig (0 ms).
-    pub fn same_frame(&self) -> usize {
-        self.gleich
+    /// Kacheln, deren Textur beim Sichtbarwerden schon da war bzw. im
+    /// selben Frame kam (Vorlauf): keine Messung.
+    pub fn prefetched(&self) -> usize {
+        self.vorab
     }
 }
 
@@ -908,28 +915,39 @@ mod tests {
         assert!(!p.all_textured(&[]));
     }
 
-    /// G3b: jede Anforderung (Cache-Treffer, sichtbar oder Vorlauf) vom
-    /// Frame der Anforderung bis zum ersten Frame mit Textur; vor dem Start
-    /// laufende oder fertige zaehlen nicht; nach Raeumung neu angeforderte
-    /// zaehlen erneut; in einem Frame angefordert und fertig = 0 ms.
+    /// G3b (Manuel 2026-12-09, 2A): nur Anforderungen sichtbarer Kacheln
+    /// zaehlen, vom ersten Frame, in dem die Kachel sichtbar ist und wartet
+    /// (angefordert oder ohne Textur), bis zum ersten Frame mit Textur.
+    /// Vorlauf-Anforderungen, die fertig sind, bevor die Kachel sichtbar
+    /// wird, zaehlen nicht (auch nicht als 0 ms, nur in `prefetched()`);
+    /// eine Vorlauf-Anforderung, deren Kachel noch wartend sichtbar wird,
+    /// zaehlt ab dem Sichtbarwerden; vor dem Start laufende zaehlen nicht;
+    /// nach Raeumung erneut angeforderte sichtbare zaehlen erneut.
     #[test]
-    fn anforderungs_probe_misst_jede_anforderung() {
+    fn anforderungs_probe_nur_sichtbare() {
         let mut p = RequestProbe::default();
         // Start: 1 schon mit Textur, 2 schon unterwegs.
         p.start(&[2], &[1]);
-        // Frame 0: 3 und 4 angefordert (4 = Vorlauf, nie sichtbar).
-        p.frame(0, &[2, 3, 4], &[1]);
+        // Frame 0: 3 (sichtbar) und 4 (Vorlauf, nie sichtbar) angefordert.
+        p.frame(0, &[2, 3, 4], &[1], &[1, 2, 3]);
         // Frame 17: 2 fertig (vor dem Start angefordert: keine Messung).
-        p.frame(17, &[3, 4], &[1, 2]);
-        // Frame 33: 3 fertig; 5 in einem Frame angefordert und fertig.
-        p.frame(33, &[4], &[1, 2, 3, 5]);
-        // Frame 50: 4 fertig; 1 geraeumt.
-        p.frame(50, &[], &[2, 3, 4, 5]);
-        // Frame 67: 1 neu angefordert, Frame 84 fertig.
-        p.frame(67, &[1], &[2, 3, 4, 5]);
-        p.frame(84, &[], &[1, 2, 3, 4, 5]);
-        assert_eq!(p.samples_ms(), vec![33.0, 0.0, 50.0, 17.0]);
-        assert_eq!(p.same_frame(), 1);
+        p.frame(17, &[3, 4], &[1, 2], &[1, 2, 3]);
+        // Frame 33: 3 fertig; 5 fertig, ohne je wartend sichtbar gewesen
+        // zu sein (Vorlauf): kein Messwert.
+        p.frame(33, &[4], &[1, 2, 3, 5], &[1, 2, 3, 5]);
+        // Frame 50: 4 fertig, nie sichtbar: zaehlt nicht; 1 geraeumt.
+        p.frame(50, &[], &[2, 3, 4, 5], &[2, 3, 5]);
+        // Frame 67: 1 sichtbar neu angefordert, 6 als Vorlauf.
+        p.frame(67, &[1, 6], &[2, 3, 4, 5], &[1, 2]);
+        // Frame 84: 1 fertig; 6 wird wartend sichtbar; 7 sichtbar ohne
+        // Textur, noch nicht angefordert.
+        p.frame(84, &[6], &[1, 2, 3, 4, 5], &[1, 2, 6, 7]);
+        // Frame 101: 6 fertig; 7 jetzt angefordert.
+        p.frame(101, &[7], &[1, 2, 3, 4, 5, 6], &[6, 7]);
+        // Frame 118: 7 fertig.
+        p.frame(118, &[], &[1, 2, 3, 4, 5, 6, 7], &[7]);
+        assert_eq!(p.samples_ms(), vec![33.0, 17.0, 17.0, 34.0]);
+        assert_eq!(p.prefetched(), 1);
     }
 
     #[test]
