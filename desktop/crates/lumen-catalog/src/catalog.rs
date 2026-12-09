@@ -532,6 +532,12 @@ impl Catalog {
         self.jobs.set_hold2(on);
     }
 
+    /// Testhaken: Groessen der geschriebenen Phase-2-Buendel.
+    #[doc(hidden)]
+    pub fn __phase2_bundles(&self) -> Vec<usize> {
+        self.jobs.phase2_bundles()
+    }
+
     /// Testhaken: Reihenfolge, in der der Pool Bilder bearbeitet hat.
     #[doc(hidden)]
     pub fn __phase2_order(&self) -> Vec<ImageId> {

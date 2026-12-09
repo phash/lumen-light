@@ -73,6 +73,34 @@ fn nur_sichtbare_im_baum() {
     assert!(l.fake.count(|c| matches!(c, Call::Prioritize(_))) >= 1);
 }
 
+/// Manuel 2026-12-09 (1A): Phase 2 bekommt die sichtbaren Kacheln zuerst,
+/// danach den Vorlauf (ein Bildschirm darunter, dann darueber), damit die
+/// naechsten Kacheln vor dem Scrollen fertig werden.
+#[test]
+fn vorrang_sichtbare_dann_vorlauf() {
+    let l = bibliothek(10_000);
+    let sicht: Vec<ImageId> = l.a().library().visible().to_vec();
+    assert!(!sicht.is_empty());
+    let letzte = l
+        .fake
+        .calls()
+        .into_iter()
+        .rev()
+        .find_map(|c| match c {
+            Call::Prioritize(v) => Some(v),
+            _ => None,
+        })
+        .expect("prioritize");
+    assert_eq!(letzte[..sicht.len()], sicht[..]);
+    let alle = l.a().library().ids();
+    let i = alle
+        .iter()
+        .position(|x| Some(x) == sicht.last())
+        .expect("sichtbar in der Liste");
+    assert_eq!(letzte.get(sicht.len()), alle.get(i + 1), "Vorlauf danach");
+    assert!(letzte.len() >= 2 * sicht.len(), "{} IDs", letzte.len());
+}
+
 #[test]
 fn roving_tab_nur_aktive_kachel() {
     let mut l = bibliothek(40);

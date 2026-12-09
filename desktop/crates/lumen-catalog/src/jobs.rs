@@ -128,7 +128,8 @@ pub(crate) struct ThumbTask {
 
 /// Arbeit eines Pool-Threads.
 enum Work {
-    Meta(Queued),
+    /// Bild und ob es sichtbar ist (Vorrang).
+    Meta(Queued, bool),
     Thumb(ThumbTask),
     Xmp(XmpTask),
 }
@@ -163,17 +164,23 @@ struct MetaQueue {
 }
 
 impl MetaQueue {
-    fn pop(&mut self) -> Option<Queued> {
-        while let Some(id) = self.prio.pop_front() {
-            if let Some(seq) = self.by_id.remove(&id)
-                && let Some(q) = self.items.remove(&seq)
-            {
-                return Some(q);
-            }
+    /// Naechstes Bild; `true` = aus der Sichtbaren-Liste (sofort schreiben).
+    /// Sichtbare IDs, die (noch) nicht warten, bleiben vorgemerkt: die Liste
+    /// kommt beim Start oft, bevor die Wiederaufnahme ihre Bilder einstellt
+    /// (Manuel 2026-12-09, 1A; frueher verwarf ein leerer Blick sie).
+    fn pop(&mut self) -> Option<(Queued, bool)> {
+        let treffer = self.prio.iter().position(|id| self.by_id.contains_key(id));
+        if let Some(i) = treffer
+            && let Some(id) = self.prio.remove(i)
+            && let Some(seq) = self.by_id.remove(&id)
+            && let Some(q) = self.items.remove(&seq)
+        {
+            return Some((q, true));
         }
         let (_, q) = self.items.pop_first()?;
         self.by_id.remove(&q.item.id);
-        Some(q)
+        self.prio.retain(|id| *id != q.item.id);
+        Some((q, false))
     }
 }
 
@@ -206,6 +213,11 @@ pub(crate) struct Jobs {
     stop: AtomicBool,
     /// Ein Fortsetzen-Job laeuft.
     resuming: AtomicBool,
+    /// Ergebnisse sichtbarer Bilder, die Phase 2 sofort schreiben soll
+    /// (statt im 50-ms-Buendel; Manuel 2026-12-09, 1A).
+    urgent: AtomicUsize,
+    /// Testhaken: Groessen der geschriebenen Phase-2-Buendel.
+    bundles: Mutex<Vec<usize>>,
     /// Waehrend ein Fortsetzen-Job lief, kam neue Arbeit (Abgleich): danach
     /// noch einmal.
     resume_again: AtomicBool,
@@ -284,6 +296,8 @@ impl Jobs {
             hash_cv: Condvar::new(),
             stop: AtomicBool::new(false),
             resuming: AtomicBool::new(false),
+            urgent: AtomicUsize::new(0),
+            bundles: Mutex::new(Vec::new()),
             resume_again: AtomicBool::new(false),
             threads: Mutex::new(Vec::new()),
             writer,
@@ -602,6 +616,23 @@ impl Jobs {
         *lock(&self.budget)
     }
 
+    /// Wartet ein sichtbares Ergebnis auf sofortiges Schreiben? Nimmt eine
+    /// Marke (der Pool setzt je sichtbarem Ergebnis eine, vor dem Senden).
+    pub(crate) fn take_urgent(&self) -> bool {
+        self.urgent
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+    }
+
+    /// Testhaken: ein Phase-2-Buendel dieser Groesse wurde geschrieben.
+    pub(crate) fn note_bundle(&self, n: usize) {
+        lock(&self.bundles).push(n);
+    }
+
+    pub(crate) fn phase2_bundles(&self) -> Vec<usize> {
+        lock(&self.bundles).clone()
+    }
+
     /// Sichtbare Bilder zuerst (ersetzt die vorige Liste).
     pub(crate) fn prioritize(&self, visible: Vec<ImageId>) {
         let mut q = lock(&self.queue);
@@ -670,8 +701,8 @@ impl Jobs {
                         if let Some(t) = q.xmp.pop_front() {
                             break Work::Xmp(t);
                         }
-                        if let Some(job) = q.pop() {
-                            break Work::Meta(job);
+                        if let Some((job, vorrang)) = q.pop() {
+                            break Work::Meta(job, vorrang);
                         }
                         if let Some(t) = q.thumbs.pop_front() {
                             break Work::Thumb(t);
@@ -684,8 +715,8 @@ impl Jobs {
                         .0;
                 }
             };
-            let mut job = match work {
-                Work::Meta(job) => job,
+            let (mut job, vorrang) = match work {
+                Work::Meta(job, vorrang) => (job, vorrang),
                 Work::Thumb(t) => {
                     self.thumb_work(&t);
                     continue;
@@ -713,6 +744,10 @@ impl Jobs {
                 Arc::new(AtomicBool::new(false))
             };
             let outcome = import::process_item(&self.phase2, &job.item, &cancel);
+            if vorrang {
+                // Vor dem Senden: Phase 2 sieht die Marke mit dem Ergebnis.
+                self.urgent.fetch_add(1, Ordering::SeqCst);
+            }
             for s in &job.subs {
                 let _ = s.tx.send(outcome.clone());
             }
@@ -943,7 +978,57 @@ pub(crate) fn under(rel: &str, top: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::under;
+    use super::{ImageId, MetaItem, MetaQueue, Queued, VolumeKind, under};
+
+    fn rein(q: &mut MetaQueue, id: i64) {
+        q.seq += 1;
+        let seq = q.seq;
+        q.by_id.insert(ImageId(id), seq);
+        q.items.insert(
+            seq,
+            Queued {
+                item: MetaItem {
+                    id: ImageId(id),
+                    path: std::path::PathBuf::from(format!("{id}.jpg")),
+                    kind: VolumeKind::Fixed,
+                },
+                subs: Vec::new(),
+            },
+        );
+    }
+
+    /// Manuel 2026-12-09 (1A): sichtbare IDs, die (noch) nicht in der
+    /// Warteschlange stehen, bleiben vorgemerkt; Vorrang-Bilder werden als
+    /// solche gemeldet (sofort schreiben).
+    #[test]
+    fn vorrang_bleibt_vorgemerkt() {
+        let mut q = MetaQueue {
+            prio: vec![ImageId(5), ImageId(9), ImageId(3)].into(),
+            ..MetaQueue::default()
+        };
+        assert!(q.pop().is_none());
+        for id in 1..=6 {
+            rein(&mut q, id);
+        }
+        let reihe: Vec<(i64, bool)> = std::iter::from_fn(|| q.pop())
+            .map(|(it, vorrang)| (it.item.id.0, vorrang))
+            .collect();
+        assert_eq!(
+            reihe,
+            vec![
+                (5, true),
+                (3, true),
+                (1, false),
+                (2, false),
+                (4, false),
+                (6, false)
+            ]
+        );
+        // 9 kam nie: bleibt vorgemerkt, bis eine neue Liste kommt.
+        assert_eq!(q.prio, vec![ImageId(9)]);
+        rein(&mut q, 9);
+        assert_eq!(q.pop().map(|(it, v)| (it.item.id.0, v)), Some((9, true)));
+    }
 
     #[test]
     fn teilbaum() {

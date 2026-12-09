@@ -582,6 +582,67 @@ fn vorrang_sichtbare() {
     cat.shutdown();
 }
 
+/// Manuel 2026-12-09 (1A): die Sichtbaren-Liste kommt oft, bevor Phase 2
+/// ihre Bilder einstellt (erster Bildschirm nach dem Start, Wiederaufnahme
+/// liest erst die `pending`-Zeilen). Ein Pool-Thread, der in der Zwischenzeit
+/// nachschaut, darf sie nicht verwerfen.
+#[test]
+fn vorrang_vor_dem_einstellen() {
+    let t = TempDir::new("vorrang-frueh");
+    let root = t.0.join("fotos");
+    for i in 0..12 {
+        datei(&root.join(format!("{i:02}.jpg")), &jpeg());
+    }
+    let (cat, _fake, mut rest) = katalog(&t, Vec::new());
+    cat.set_cpu(CpuBudget::new(1, 1));
+    cat.__hold_phase1(true);
+    let job = cat.import_folder(root);
+    let t0 = std::time::Instant::now();
+    let ids = loop {
+        let ids = bild_ids(&t.paths());
+        if ids.len() == 12 {
+            break ids;
+        }
+        assert!(t0.elapsed() < std::time::Duration::from_secs(10), "Phase 1");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    let sichtbar: Vec<ImageId> = ids[9..].iter().rev().map(|&i| ImageId(i)).collect();
+    cat.prioritize(sichtbar.clone());
+    // Der Pool schaut alle 50 ms in die (noch leere) Warteschlange.
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    cat.__hold_phase1(false);
+    job_ende(&cat, &mut rest, job);
+    let reihe = cat.__phase2_order();
+    assert_eq!(reihe.len(), 12);
+    assert_eq!(reihe[..3], sichtbar[..], "{reihe:?}");
+    cat.shutdown();
+}
+
+/// Manuel 2026-12-09 (1A): ein sichtbares Bild wartet nicht auf das
+/// 50-ms-Buendel von Phase 2, sein Ergebnis geht sofort an den Writer.
+#[test]
+fn sichtbare_sofort_geschrieben() {
+    let t = TempDir::new("vorrang-sofort");
+    let root = t.0.join("fotos");
+    for i in 0..12 {
+        datei(&root.join(format!("{i:02}.jpg")), &jpeg());
+    }
+    let (cat, _fake, mut rest) = katalog(&t, Vec::new());
+    cat.set_cpu(CpuBudget::new(1, 1));
+    cat.__hold_phase2(true);
+    let job = cat.import_folder(root);
+    job_fortschritt(&cat, &mut rest, job, |p| p.phase == 2);
+    let ids = bild_ids(&t.paths());
+    let sichtbar: Vec<ImageId> = ids[9..].iter().rev().map(|&i| ImageId(i)).collect();
+    cat.prioritize(sichtbar);
+    cat.__hold_phase2(false);
+    job_ende(&cat, &mut rest, job);
+    let b = cat.__phase2_bundles();
+    assert_eq!(b.iter().sum::<usize>(), 12, "{b:?}");
+    assert_eq!(b[..3], [1, 1, 1], "je sichtbares Bild ein Buendel: {b:?}");
+    cat.shutdown();
+}
+
 #[test]
 fn ende_summary() {
     let t = TempDir::new("summe");

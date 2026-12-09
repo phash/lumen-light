@@ -129,7 +129,7 @@ pub struct LibraryState<T> {
     meta_seq: u64,
     /// Offene Seitenabrufe (erste ID der Seite -> Zeitpunkt).
     inflight: HashMap<usize, Millis>,
-    /// Zuletzt an `prioritize` gemeldete sichtbare IDs.
+    /// Zuletzt an `prioritize` gemeldete IDs (sichtbare, dann Vorlauf).
     prioritized: Vec<ImageId>,
     /// Aus `ui()`: Raster-Geometrie, Scroll-Position, sichtbare IDs.
     layout: Option<GridLayout>,
@@ -725,9 +725,28 @@ impl<T> LibraryState<T> {
             }
             seite = ende;
         }
-        if self.visible != self.prioritized {
-            self.prioritized = self.visible.clone();
-            port.prioritize(self.visible.clone());
+        // Vorlauf (Spec „Anzeige“, A50): je ein Bildschirm darunter und
+        // darueber, nach den sichtbaren.
+        let vorlauf: Vec<ImageId> = match sicht {
+            Some((a, b, schirm)) => {
+                let n = self.ids.len();
+                let unten = (b + 1).min(n)..(b + 1 + schirm).min(n);
+                let oben = a.saturating_sub(schirm)..a.min(n);
+                self.ids[unten]
+                    .iter()
+                    .chain(self.ids[oben].iter().rev())
+                    .copied()
+                    .collect()
+            }
+            None => Vec::new(),
+        };
+        // Phase 2 bekommt die sichtbaren zuerst, dann den Vorlauf (Manuel
+        // 2026-12-09, 1A): die naechsten Kacheln werden vor dem Scrollen
+        // fertig, die Wiederaufnahme der uebrigen `pending`-Zeilen kommt danach.
+        let vorrang: Vec<ImageId> = self.visible.iter().chain(&vorlauf).copied().collect();
+        if vorrang != self.prioritized {
+            port.prioritize(vorrang.clone());
+            self.prioritized = vorrang;
         }
         let sichtbar = self.visible.clone();
         self.rows.touch(&sichtbar);
@@ -743,21 +762,11 @@ impl<T> LibraryState<T> {
                 self.ensure_thumb(id, self.thumb_px);
             }
             // Vorlauf (Spec „Anzeige“, A50: Textur-LRU fuer „sichtbar ± die
-            // vorausgeholten Bildschirme“): je ein Bildschirm darunter und
-            // darueber, nach den sichtbaren angefordert. Kacheln, die beim
-            // Scrollen hereinkommen, haben ihre Textur dann meist schon.
-            if let Some((a, b, schirm)) = sicht {
-                let n = self.ids.len();
-                let unten = (b + 1).min(n)..(b + 1 + schirm).min(n);
-                let oben = a.saturating_sub(schirm)..a.min(n);
-                let vorlauf: Vec<ImageId> = self.ids[unten]
-                    .iter()
-                    .chain(self.ids[oben].iter().rev())
-                    .copied()
-                    .collect();
-                for id in vorlauf {
-                    self.ensure_thumb(id, self.thumb_px);
-                }
+            // vorausgeholten Bildschirme“), nach den sichtbaren angefordert.
+            // Kacheln, die beim Scrollen hereinkommen, haben ihre Textur dann
+            // meist schon.
+            for id in vorlauf {
+                self.ensure_thumb(id, self.thumb_px);
             }
         }
     }

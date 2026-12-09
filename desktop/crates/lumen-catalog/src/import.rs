@@ -888,6 +888,7 @@ pub(crate) fn phase2(
     progress.emit(2, 0, total, 0, true);
     let flush = |buffer: &mut Vec<MetaOutcome>, first: &mut Option<Instant>| {
         if !buffer.is_empty() {
+            jobs.note_bundle(buffer.len());
             let _ = jobs
                 .writer
                 .send(CatalogCmd::StoreMeta(std::mem::take(buffer)));
@@ -895,9 +896,14 @@ pub(crate) fn phase2(
         *first = None;
     };
     while done < total && !cancel.load(Ordering::SeqCst) {
+        // Sichtbares Bild (Vorrang) sofort schreiben, nicht im 50-ms-Buendel
+        // (Manuel 2026-12-09, 1A: erster Bildschirm nach dem Start). Je
+        // empfangenem Ergebnis hoechstens eine Marke.
+        let mut sofort = false;
         match rx.recv_timeout(BUNDLE_MS) {
             Ok(outcome) => {
                 done += 1;
+                sofort = jobs.take_urgent();
                 match &outcome {
                     MetaOutcome::Done(_) => buffer.push(outcome),
                     MetaOutcome::Failed { path, msg, .. } => {
@@ -913,7 +919,7 @@ pub(crate) fn phase2(
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
-        if buffer.len() >= BUNDLE || first.is_some_and(|t| t.elapsed() >= BUNDLE_MS) {
+        if sofort || buffer.len() >= BUNDLE || first.is_some_and(|t| t.elapsed() >= BUNDLE_MS) {
             flush(&mut buffer, &mut first);
         }
         progress.emit(2, done, total, failed, done == total);
