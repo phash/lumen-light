@@ -123,3 +123,29 @@ fn vordergrund_decode_pausiert() {
     assert_eq!(s.admit(0.1), Admit::Go);
     assert!(s.wait_decode_allowed(&|| false));
 }
+
+/// Manuel 2026-12-09 (5A): „Last“ = Editor-Frames (`interactive_p95` > 0),
+/// Interaktion in den letzten `PAUSE_AFTER_INTERACTION_MS` (auch bei
+/// abgeschalteter Pause) oder Vordergrund-Decode. Nur ohne Last gemessene
+/// Paesse fliessen in die Vorhersage, und nur ohne Last wird ein
+/// zurueckgestellter Auftrag erneut versucht.
+#[test]
+fn last_aus_editor_interaktion_und_decode() {
+    let (u, s) = neu();
+    assert!(!s.loaded());
+    s.set_interactive_p95(5.0);
+    assert!(s.loaded());
+    s.set_interactive_p95(0.0);
+    assert!(!s.loaded());
+    s.set_pause_enabled(false);
+    s.on_interaction();
+    assert!(s.loaded(), "Interaktion ist Last, auch ohne Pause");
+    u.setze(10_000 + PAUSE_AFTER_INTERACTION_MS - 1);
+    assert!(s.loaded());
+    u.setze(10_000 + PAUSE_AFTER_INTERACTION_MS);
+    assert!(!s.loaded());
+    s.set_foreground_decode(true);
+    assert!(s.loaded());
+    s.set_foreground_decode(false);
+    assert!(!s.loaded());
+}

@@ -157,6 +157,21 @@ impl GpuScheduler {
         self.sperre().foreground_decode
     }
 
+    /// Laeuft interaktive Last (Manuel 2026-12-09, 5A)? Editor-Frames
+    /// (`interactive_p95` > 0), eine Interaktion in den letzten
+    /// `PAUSE_AFTER_INTERACTION_MS` (auch bei abgeschalteter Pause) oder ein
+    /// Vordergrund-Decode. Unter Last gemessene Hintergrund-Paesse fliessen
+    /// nicht in die Vorhersage; unter Last zu teure Auftraege stellt der
+    /// Hintergrund-Renderer zurueck.
+    pub fn loaded(&self) -> bool {
+        let z = self.sperre();
+        if z.foreground_decode || z.interactive_p95 > 0.0 {
+            return true;
+        }
+        z.last_interaction
+            .is_some_and(|t| self.clock.now_ms() < t.saturating_add(PAUSE_AFTER_INTERACTION_MS))
+    }
+
     /// Ist ein Hintergrund-Submit in Arbeit?
     pub fn in_flight(&self) -> bool {
         self.sperre().in_flight

@@ -12,7 +12,10 @@
 //! Vorhersage fuer einen einzelnen Pass mehr als `MAX_BG_SUBMIT_MS` voraus,
 //! sinkt sie auf 1280 → 1024 → 800 (dann ohne 1600er, A52); passt nicht
 //! einmal 800 bzw. liegt die Summe ueber `MAX_PREDICTED_JOB_MS` auch bei 800,
-//! bleibt das eingebettete Vorschaubild (Fehlertext, Zaehler).
+//! bleibt das eingebettete Vorschaubild (Fehlertext, Zaehler) — aber nur
+//! ohne interaktive Last: unter Last (`GpuScheduler::loaded`) wird so ein
+//! Auftrag zurueckgestellt und nach der Last erneut versucht, und unter Last
+//! gemessene Paesse fliessen nicht in die Vorhersage (Manuel 2026-12-09, 5A).
 //! Ein Vordergrund-Decode des Editors pausiert Decode und Render. Bei
 //! Geraeteverlust (`device_lost` bzw. erkannt) haelt der Thread an; die
 //! Auftraege bleiben in der Warteschlange (Neubau mit dem N3-Neustart).
@@ -55,6 +58,9 @@ pub const THUMB_NOISE_STRIDE: u32 = 2;
 const KOPIE_MS: f64 = 0.5;
 /// Hoechstens so lange wartet der Readback auf das Abbilden.
 const READBACK_WARTEN: Duration = Duration::from_secs(5);
+/// So oft schaut der Thread nach, ob die Last vorbei ist, solange
+/// zurueckgestellte Auftraege warten.
+const LAST_PRUEFEN: Duration = Duration::from_millis(50);
 
 /// Fehlertext, wenn auch die kleinste Zielkante zu teuer ist.
 pub const ERR_TOO_EXPENSIVE: &str =
@@ -100,8 +106,13 @@ struct Warteschlange {
     ns_override: Vec<(PassKind, f64)>,
     /// Nur Tests: Parameter des letzten Renders.
     last_params: Option<DevelopParams>,
-    /// Auftraege, fuer die auch 800 zu teuer war.
+    /// Auftraege, fuer die auch 800 zu teuer war (ohne Last).
     too_expensive: u64,
+    /// Unter Last zu teure Auftraege: warten, bis die Last vorbei ist
+    /// (Manuel 2026-12-09, 5A).
+    zurueck: Vec<ThumbJob>,
+    /// Nur Tests: ns/px je Pass (`PassKind::ALL`) nach dem letzten Auftrag.
+    last_ns: Option<[f64; PassKind::COUNT]>,
     /// Auftrag in Arbeit (ID).
     current: Option<i64>,
 }
@@ -150,6 +161,8 @@ impl ThumbRenderer {
                 ns_override: Vec::new(),
                 last_params: None,
                 too_expensive: 0,
+                zurueck: Vec::new(),
+                last_ns: None,
                 current: None,
             }),
             cv: Condvar::new(),
@@ -169,10 +182,11 @@ impl ThumbRenderer {
         }
     }
 
-    /// Stellt einen Auftrag ein; ein wartender Auftrag desselben Bildes wird
-    /// ersetzt (neuester Stand gewinnt).
+    /// Stellt einen Auftrag ein; ein wartender (auch zurueckgestellter)
+    /// Auftrag desselben Bildes wird ersetzt (neuester Stand gewinnt).
     pub fn enqueue(&self, job: ThumbJob) {
         let mut q = self.geteilt.sperre();
+        q.zurueck.retain(|j| j.image_id != job.image_id);
         match q.jobs.iter_mut().find(|j| j.image_id == job.image_id) {
             Some(alt) => *alt = job,
             None => q.jobs.push_back(job),
@@ -220,6 +234,24 @@ impl ThumbRenderer {
         self.geteilt.sperre().too_expensive
     }
 
+    /// Unter Last zurueckgestellte Auftraege (IDs), siehe Modulkommentar.
+    pub fn deferred(&self) -> Vec<i64> {
+        self.geteilt
+            .sperre()
+            .zurueck
+            .iter()
+            .map(|j| j.image_id)
+            .collect()
+    }
+
+    /// Nur Tests: ns/px eines Passes im `Developer` des Threads nach dem
+    /// letzten Auftrag (`None` vor dem ersten).
+    #[doc(hidden)]
+    pub fn __ns_per_px(&self, pass: PassKind) -> Option<f64> {
+        let i = PassKind::ALL.iter().position(|p| *p == pass)?;
+        self.geteilt.sperre().last_ns.map(|t| t[i])
+    }
+
     /// Nur Tests: setzt vor jedem Auftrag die ns/px dieses Passes im
     /// `Developer` des Threads (z. B. kuenstlich hoch).
     #[doc(hidden)]
@@ -262,6 +294,8 @@ enum Ausgang {
     Fertig(ThumbOutput),
     /// Geraet verloren oder Abbruch: Auftrag zurueck in die Warteschlange.
     Zurueck,
+    /// Unter Last zu teuer: zurueckgestellt bis nach der Last (5A).
+    Zurueckgestellt,
 }
 
 fn lauf(
@@ -280,6 +314,14 @@ fn lauf(
                 if q.shutdown {
                     return;
                 }
+                // Last vorbei: zurueckgestellte Auftraege wieder vorn
+                // einreihen (in ihrer Reihenfolge).
+                if !q.stopped && !q.zurueck.is_empty() && !sched.loaded() {
+                    let alt = std::mem::take(&mut q.zurueck);
+                    for j in alt.into_iter().rev() {
+                        q.jobs.push_front(j);
+                    }
+                }
                 if !q.stopped
                     && let Some(j) = naechster(&mut q)
                 {
@@ -289,7 +331,13 @@ fn lauf(
                     }
                     break j;
                 }
-                q = g.cv.wait(q).unwrap_or_else(PoisonError::into_inner);
+                q = if q.zurueck.is_empty() {
+                    g.cv.wait(q).unwrap_or_else(PoisonError::into_inner)
+                } else {
+                    g.cv.wait_timeout(q, LAST_PRUEFEN)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0
+                };
             }
         };
         let ausgang = if sched.wait_decode_allowed(&|| g.halt()) {
@@ -299,12 +347,19 @@ fn lauf(
         };
         let mut q = g.sperre();
         q.current = None;
+        q.last_ns = Some(PassKind::ALL.map(|p| dev.predict_pass_ms(p, 1_000_000)));
         match ausgang {
             Ausgang::Zurueck => {
                 if gpu.is_lost() {
                     q.stopped = true;
                 }
                 q.jobs.push_front(job);
+            }
+            Ausgang::Zurueckgestellt => {
+                // Ein neuerer Auftrag desselben Bildes gewinnt.
+                if !q.jobs.iter().any(|j| j.image_id == job.image_id) {
+                    q.zurueck.push(job);
+                }
             }
             Ausgang::Fertig(out) => {
                 drop(q);
@@ -371,6 +426,9 @@ fn auftrag(
         params = params.with_noise(Some(estimate_noise(&full, THUMB_NOISE_STRIDE)));
     }
     let Some(kante) = zielkante(dev, &params, full.width, full.height) else {
+        if sched.loaded() {
+            return Ausgang::Zurueckgestellt;
+        }
         g.sperre().too_expensive += 1;
         return fehler(job, ERR_TOO_EXPENSIVE.to_owned());
     };
@@ -475,8 +533,11 @@ fn rendern(
         if erster_fehler.is_some() {
             return None;
         }
+        let belastet = sched.loaded();
         match sched.submit_background_or_stop(&gpu.device, &gpu.queue, cmd, vorhergesagt, stop) {
-            Ok(ms) => Some(ms),
+            // Nur unbelastete Paesse in die Vorhersage (5A): unter Last
+            // enthaelt die Wandzeit das Warten hinter den Editor-Frames.
+            Ok(ms) => (!belastet && !sched.loaded()).then_some(ms),
             Err(e) => {
                 erster_fehler = Some(e);
                 None

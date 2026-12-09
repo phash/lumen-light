@@ -474,6 +474,95 @@ fn zielkante_sinkt_bei_budget() {
     assert_eq!(o.reduced_edge, Some(800));
 }
 
+/// Manuel 2026-12-09 (5A): unter Last (Editor-Frames) mit
+/// `ERR_TOO_EXPENSIVE` abgelehnte Auftraege werden nicht verworfen, sondern
+/// zurueckgestellt (kein Ergebnis, Zaehler `too_expensive` bleibt) und ohne
+/// Last erneut versucht.
+#[test]
+fn zu_teuer_unter_last_zurueckgestellt() {
+    let _l = sperre();
+    if voll().is_none() {
+        return;
+    }
+    let gpu = gpu_fuer_test();
+    let sched = system_sched();
+    sched.set_interactive_p95(5.0);
+    let r = ThumbRenderer::spawn(
+        gpu.share(),
+        Arc::clone(&sched),
+        Arc::new(DecoderRegistry::with_builtin()),
+        Arc::new(|| {}),
+    );
+    r.__set_pass_ns_per_px(PassKind::Develop, 100.0);
+    r.enqueue(job(1, None));
+    let t = Instant::now();
+    while r.deferred() != vec![1] {
+        assert!(t.elapsed() < frist(gpu, 60), "nicht zurueckgestellt");
+        assert!(r.try_recv().is_none(), "unter Last kein Fehlerergebnis");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(r.too_expensive(), 0);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        r.try_recv().is_none(),
+        "bleibt zurueckgestellt, solange Last"
+    );
+    // Last vorbei (und guenstige Vorhersage): erneut versucht und gerendert.
+    for p in ALLE_PAESSE {
+        r.__set_pass_ns_per_px(p, NS_KLEIN);
+    }
+    sched.set_interactive_p95(0.0);
+    let o = warte(&r, frist(gpu, 60));
+    assert_eq!(o.image_id, 1);
+    assert_eq!(o.error, None);
+    assert!(r.deferred().is_empty());
+    // Ohne Last zu teuer: wie bisher Fehlerergebnis (eingebettete Vorschau).
+    r.__set_pass_ns_per_px(PassKind::Develop, 100.0);
+    r.enqueue(job(2, None));
+    let o = warte(&r, frist(gpu, 60));
+    assert!(o.error.is_some());
+    assert_eq!(r.too_expensive(), 1);
+}
+
+/// Manuel 2026-12-09 (5A): Kostenschaetzungen nur aus unbelasteten
+/// Paessen. Unter Last gemessene Passzeiten aendern die Vorhersage nicht.
+#[test]
+fn schaetzung_nur_aus_unbelasteten_paessen() {
+    let _l = sperre();
+    if voll().is_none() {
+        return;
+    }
+    let gpu = gpu_fuer_test();
+    let sched = system_sched();
+    sched.set_interactive_p95(5.0);
+    let r = ThumbRenderer::spawn(
+        gpu.share(),
+        Arc::clone(&sched),
+        Arc::new(DecoderRegistry::with_builtin()),
+        Arc::new(|| {}),
+    );
+    for p in ALLE_PAESSE {
+        r.__set_pass_ns_per_px(p, NS_KLEIN);
+    }
+    r.enqueue(job(1, None));
+    let o = warte(&r, frist(gpu, 60));
+    assert_eq!(o.error, None);
+    assert_eq!(
+        r.__ns_per_px(PassKind::Develop),
+        Some(NS_KLEIN),
+        "unter Last gemessen: Vorhersage unveraendert"
+    );
+    sched.set_interactive_p95(0.0);
+    r.enqueue(job(2, None));
+    let o = warte(&r, frist(gpu, 60));
+    assert_eq!(o.error, None);
+    let ns = r.__ns_per_px(PassKind::Develop).expect("ns/px");
+    assert!(
+        ns != NS_KLEIN,
+        "ohne Last gemessen: Vorhersage gleitet ({ns})"
+    );
+}
+
 #[test]
 fn geraeteverlust_auftraege_bleiben() {
     let _l = sperre();
