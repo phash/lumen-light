@@ -1,12 +1,13 @@
 //! Textur-LRU der Vorschaubilder (Spec N6 „Vorschaubild-Cache“, „Anzeige“,
 //! A31, A50): Groesse = Kachel × Pixeldichte, begrenzt ueber **Bytes**
 //! (`TEX_BUDGET`, angehoben bis `TEX_BUDGET_MAX`, wenn 3 × sichtbar nicht
-//! hineinpasst), hoechstens `UPLOADS_PER_FRAME` Uploads je Frame (aus
-//! `logic()`). Abgelehnte Bilder bekommen beim Hochladen einmal eine
+//! hineinpasst), hoechstens `UPLOADS_PER_FRAME` Uploads je Frame fuer den
+//! Vorlauf; sichtbare Kacheln zuerst und ohne diese Grenze (A31 nach Manuel
+//! 2026-12-10, G3b = A; aus `logic()`). Abgelehnte Bilder bekommen beim Hochladen einmal eine
 //! Graustufen-Variante. Generisch ueber den Texturtyp, damit die Logik ohne
 //! GPU testbar ist (App: `egui::TextureHandle`).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use lumen_catalog::{ImageId, ThumbKind};
 
@@ -17,7 +18,7 @@ const MIB: u64 = 1024 * 1024;
 pub const TEX_BUDGET: u64 = 192 * MIB;
 /// Obergrenze, wenn 3 × sichtbar nicht ins Grund-Budget passt.
 pub const TEX_BUDGET_MAX: u64 = 384 * MIB;
-/// Uploads je Frame.
+/// Uploads je Frame (Vorlauf; sichtbare Kacheln duerfen mehr, A31).
 pub const UPLOADS_PER_FRAME: usize = 8;
 
 /// Budget fuer `visible_bytes` (sichtbare Kacheln samt vorausgeholten
@@ -117,11 +118,44 @@ impl<T> TextureLru<T> {
         self.queue.push_back((l, grey));
     }
 
-    /// Hoechstens `UPLOADS_PER_FRAME` Texturen hochladen: `make(id, w, h,
-    /// rgba)` erzeugt die Textur. Liefert die Zahl der Uploads.
-    pub fn upload_frame(&mut self, mut make: impl FnMut(ImageId, u32, u32, &[u8]) -> T) -> usize {
+    /// Hoechstens `UPLOADS_PER_FRAME` Texturen hochladen (ohne sichtbare
+    /// Kacheln, siehe `upload_frame_with`).
+    pub fn upload_frame(&mut self, make: impl FnMut(ImageId, u32, u32, &[u8]) -> T) -> usize {
+        self.upload_frame_with(&[], make)
+    }
+
+    /// Ein Frame Uploads: wartende Texturen der sichtbaren Kacheln
+    /// (`visible`) zuerst und alle (ohne 8er-Grenze), danach Vorlauf in
+    /// alter Reihenfolge, bis der Frame `UPLOADS_PER_FRAME` Uploads hat
+    /// (A31, Manuel 2026-12-10, G3b = A). `make(id, w, h, rgba)` erzeugt die
+    /// Textur. Liefert die Zahl der Uploads.
+    pub fn upload_frame_with(
+        &mut self,
+        visible: &[ImageId],
+        mut make: impl FnMut(ImageId, u32, u32, &[u8]) -> T,
+    ) -> usize {
+        if !visible.is_empty() && !self.queue.is_empty() {
+            let sicht: HashSet<ImageId> = visible.iter().copied().collect();
+            let (mut vorn, rest): (VecDeque<_>, VecDeque<_>) = self
+                .queue
+                .drain(..)
+                .partition(|(l, _)| sicht.contains(&l.id));
+            let n_sicht = vorn.len();
+            vorn.extend(rest);
+            self.queue = vorn;
+            self.upload_n(n_sicht.max(UPLOADS_PER_FRAME), &mut make)
+        } else {
+            self.upload_n(UPLOADS_PER_FRAME, &mut make)
+        }
+    }
+
+    fn upload_n(
+        &mut self,
+        limit: usize,
+        make: &mut impl FnMut(ImageId, u32, u32, &[u8]) -> T,
+    ) -> usize {
         let mut n = 0;
-        while n < UPLOADS_PER_FRAME {
+        while n < limit {
             let Some((mut l, grey)) = self.queue.pop_front() else {
                 break;
             };

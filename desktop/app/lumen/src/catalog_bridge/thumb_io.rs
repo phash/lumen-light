@@ -1,5 +1,5 @@
-//! `lumen-thumb-io` (Spec N6 „Vorschaubild-Cache“, „Anzeige“): zwei
-//! Threads mit eigener Lese-Verbindung auf `thumbs.sqlite`
+//! `lumen-thumb-io` (Spec N6 „Vorschaubild-Cache“, „Anzeige“): vier
+//! Threads (Manuel 2026-12-10, G3b = A) mit eigener Lese-Verbindung auf `thumbs.sqlite`
 //! (`ThumbCache::open_reader`, keine Reparatur: der Katalog ist der einzige
 //! reparierende Oeffner). Je Auftrag: die 1600er-Datei, wenn die Kachel
 //! mindestens 480 Geraetepixel braucht (Builder-Ruling 13) und die Datei
@@ -19,8 +19,9 @@ use crate::io_worker::Waker;
 
 /// Ab so vielen Geraetepixeln (lange Kante der Kachel) zaehlt die 1600er.
 pub const HIRES_MIN_DEVICE_PX: u32 = 480;
-/// Zahl der Lese-Threads.
-pub const THREADS: usize = 2;
+/// Zahl der Lese-Threads (2 -> 4: Manuel 2026-12-10, G3b = A; nach einem
+/// Sprung dekodieren sie ~30 sichtbare 400er moeglichst in einem Frame).
+pub const THREADS: usize = 4;
 
 /// Kachel in logischen Pixeln × Pixeldichte ≥ 480?
 pub fn wants_1600(tile_logical: f32, dpr: f32) -> bool {

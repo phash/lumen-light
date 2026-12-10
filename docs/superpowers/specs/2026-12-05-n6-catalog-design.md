@@ -423,14 +423,14 @@ von `lumen-gpu` oder egui. Entwickelte Vorschaubilder gibt die App in Auftrag
 
 | Thread | Besitzer | Aufgabe | Weckt UI |
 |---|---|---|---|
-| UI (eframe) | App | `logic()`: Kanäle leeren, Texturen hochladen (≤ 8 je Frame), Zustand; `ui()`: nur zeichnen | – |
+| UI (eframe) | App | `logic()`: Kanäle leeren, Texturen hochladen (sichtbare zuerst und alle, Vorlauf ≤ 8 je Frame, A31), Zustand; `ui()`: nur zeichnen | – |
 | `lumen-catalog-w` | lumen-catalog | einzige Schreib-Verbindung; `CatalogCmd` der Reihe nach, Bündel je 256 Zeilen bzw. 50 ms | über Weckruf-Callback (`ctx.request_repaint`) |
 | `lumen-catalog-read` | lumen-catalog | Lese-Verbindung: ID-Listen, Seiten, Zähler, Ordnerbaum | ja |
 | `lumen-job-N` (Pool) | lumen-catalog | Hintergrund-Jobs: Metadaten, eingebettete Vorschaubilder, Hash, XMP, Abgleich; Größe aus `CpuBudget` | ja |
 | `lumen-card-copy` | lumen-catalog | Kamera-Import (lesen → schreiben), daneben `lumen-card-hash` (SHA-256 über dieselben Puffer) | ja |
 | `lumen-watch` | lumen-catalog | notify-Debouncer, Ereignisse → Abgleichsaufträge | über Writer |
 | `lumen-volumes` | lumen-catalog | mountinfo-`poll` (Linux) bzw. Laufwerksabfrage (Windows): Volumes online/offline, Karten | ja |
-| `lumen-thumb-io` (2) | App | JPEG aus Cache-DB lesen + dekodieren + auf Kachelgröße verkleinern (RGBA8) | ja |
+| `lumen-thumb-io` (4, A31) | App | JPEG aus Cache-DB lesen + dekodieren + auf Kachelgröße verkleinern (RGBA8) | ja |
 | `lumen-thumb-gpu` | lumen-gpu | `ThumbRenderer`: Decode (1 OpenMP-Thread) + Render über `GpuScheduler`, ein Submit je Pass (A52) | ja |
 | `lumen-gpu-bg` | lumen-gpu | Scheduler-Tor: Hintergrund-Submits, `on_submitted_work_done` | – |
 | bestehend: `lumen-open`, `lumen-prepare`, `lumen-io`, `lumen-hash`, `lumen-pipelines` | App/lumen-raw | wie N3–N5 | wie bisher |
@@ -1197,8 +1197,9 @@ Begleitdatei die portable Kopie.** Beide werden bei jedem Speichern geschrieben.
   140-px-Kacheln auf 4K ≈ 300 sichtbar, also ≥ 900 Einträge à ~60 KB). Reicht das
   Budget nicht für 3 × sichtbar, wird es bis 384 MiB angehoben (A50).
   `lumen-thumb-io` liest den BLOB (bzw. die 1600er-Datei, wenn Kachel × dpr ≥ 480),
-  dekodiert, verkleinert (Box) und schickt RGBA8; `logic()` lädt höchstens 8
-  Texturen je Frame hoch (A31).
+  dekodiert, verkleinert (Box) und schickt RGBA8; `logic()` lädt die wartenden
+  Texturen der sichtbaren Kacheln zuerst und alle hoch, Vorlauf höchstens bis 8
+  Uploads je Frame (A31, geändert 2026-12-10).
   Fehlt ein Eintrag: Platzhalter `image-thumb-placeholder-{id}` mit Formatkürzel
   `RAW|JPG|PNG|TIFF|BILD` (Web `ImageThumb.tsx:4-11`), sonst `image-thumb-{id}`.
 
@@ -1739,8 +1740,9 @@ langsamer ist).
 ### Mittel, die das tragen
 
 - Abfragen und Seiten auf `lumen-catalog-read`, nie in `logic()`.
-- Zeilen-Cache (LRU 2 000) und Textur-LRU nach Byte-Budget (A50); Upload ≤ 8
-  Texturen je Frame.
+- Zeilen-Cache (LRU 2 000) und Textur-LRU nach Byte-Budget (A50); sichtbare Kacheln
+  zuerst und ohne Upload-Grenze, Vorlauf ≤ 8 Texturen je Frame, 4 Lese-Threads (A31,
+  geändert 2026-12-10).
 - Writer bündelt (256 Zeilen / 50 ms), `synchronous=NORMAL`.
 - `CpuBudget`: Hintergrund-Pool = min(4, physische Kerne − 2), schrumpft auf 1
   bei Interaktion (`AppEvent::Interaction`), niedrige OS-Priorität; Hash ≤ 2
@@ -2078,7 +2080,13 @@ Antworten auf O1…O6 vom 2026-12-05 (bindend):
 - **A30** Liste ohne `egui_extras`, gleiche `show_rows`-Mechanik wie das Raster;
   keine Spaltensortierung per Kopfzeile (Web hat keine).
 - **A31** Textur-LRU (Byte-Budget, A50) und Zeilen-LRU selbst gebaut; Upload ≤ 8
-  Texturen je Frame.
+  Texturen je Frame **für den Vorlauf**; wartende Texturen sichtbarer Kacheln zuerst
+  und ohne diese Grenze, `lumen-thumb-io` mit 4 statt 2 Lese-Threads. *Geändert
+  2026-12-10 (Manuel, G3b = A):* nach einem Sprung im Raster warten ~30 sichtbare
+  Kacheln auf Cache-Treffer; mit FIFO-Warteschlange (Vorlauf vor den sichtbaren) und
+  „≤ 8 je Frame“ lag G3b auf ruhiger testbox bei p95 169–170 ms, rechnerisch ≥ 4
+  Upload-Frames ≈ 67 ms, die Grenze < 50 ms war unter der alten A31 unerreichbar.
+  Grenzen G3b/G2/G2b unverändert.
 - **A32** Ordner-Quelle zeigt Unterordner mit.
 - **A33** Kachelgröße als Regler (140..320 px) statt der Web-Breakpoints.
 - **A34** Sticky-Menge explizit, weil Import/Watcher auch Neuabfragen auslösen.

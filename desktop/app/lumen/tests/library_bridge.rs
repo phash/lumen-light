@@ -18,7 +18,7 @@ use lumen::catalog_bridge::row_cache::{ROW_CACHE_CAP, RowCache};
 use lumen::catalog_bridge::textures::{
     TEX_BUDGET, TEX_BUDGET_MAX, TextureLru, UPLOADS_PER_FRAME, budget_for,
 };
-use lumen::catalog_bridge::thumb_io::{ThumbIo, ThumbLoaded, wants_1600};
+use lumen::catalog_bridge::thumb_io::{THREADS, ThumbIo, ThumbLoaded, wants_1600};
 use lumen::library::state::LibraryState;
 use lumen::settings::Settings;
 use lumen_catalog::db::OpenInfo;
@@ -270,6 +270,95 @@ fn hoechstens_8_uploads_je_frame() {
     assert_eq!(gesehen[1], gesehen[2]);
     assert_eq!(gesehen[3], 255);
     assert!(lru.get(ImageId(50)).unwrap().grey);
+}
+
+/// G3b (Manuel 2026-12-10, A): sichtbare Kacheln ueberholen den Vorlauf in
+/// der Upload-Warteschlange; die 8er-Grenze gilt weiter fuer den Vorlauf.
+#[test]
+fn sichtbare_vor_dem_vorlauf_hochgeladen() {
+    let mut lru: TextureLru<u32> = TextureLru::new();
+    for i in 0..20 {
+        lru.queue(geladen(i, 10, 10), false);
+    }
+    for i in 100..105 {
+        lru.queue(geladen(i, 10, 10), false);
+    }
+    let sichtbar: Vec<ImageId> = (100..105).map(ImageId).collect();
+    let mut reihenfolge = Vec::new();
+    let n = lru.upload_frame_with(&sichtbar, |id, _, _, _| {
+        reihenfolge.push(id.0);
+        0
+    });
+    assert_eq!(n, 8, "5 sichtbare + 3 Vorlauf");
+    assert_eq!(reihenfolge, [100, 101, 102, 103, 104, 0, 1, 2]);
+    // Ohne sichtbare: Vorlauf weiter hoechstens 8 je Frame, alte Reihenfolge.
+    let mut reihenfolge = Vec::new();
+    assert_eq!(
+        lru.upload_frame_with(&sichtbar, |id, _, _, _| {
+            reihenfolge.push(id.0);
+            0
+        }),
+        8
+    );
+    assert_eq!(reihenfolge, (3..11).collect::<Vec<i64>>());
+}
+
+/// Alle wartenden sichtbaren Kacheln im selben Frame, auch mehr als 8; der
+/// Vorlauf faellt dann in diesem Frame weg (Grenze 8 je Frame fuer ihn).
+#[test]
+fn sichtbare_ohne_8er_grenze() {
+    let mut lru: TextureLru<u32> = TextureLru::new();
+    for i in 0..10 {
+        lru.queue(geladen(i, 10, 10), false);
+    }
+    for i in 100..130 {
+        lru.queue(geladen(i, 10, 10), false);
+    }
+    let sichtbar: Vec<ImageId> = (100..130).map(ImageId).collect();
+    assert_eq!(lru.upload_frame_with(&sichtbar, |_, _, _, _| 0), 30);
+    assert!((100..130).all(|i| lru.get(ImageId(i)).is_some()));
+    assert_eq!(lru.queued(), 10);
+    assert_eq!(lru.upload_frame_with(&sichtbar, |_, _, _, _| 0), 8);
+    assert_eq!(lru.upload_frame_with(&sichtbar, |_, _, _, _| 0), 2);
+    // `upload_frame` ohne Sichtbare = alte Regel (hoechstens 8).
+    for i in 200..230 {
+        lru.queue(geladen(i, 10, 10), false);
+    }
+    assert_eq!(lru.upload_frame(|_, _, _, _| 0), 8);
+}
+
+/// `LibraryState::tick` laedt die zuletzt gezeichneten sichtbaren Kacheln
+/// zuerst und ohne 8er-Grenze hoch.
+#[test]
+fn tick_sichtbare_zuerst() {
+    use lumen::library::state::GridLayout;
+    let fake = FakeCatalog::new();
+    let s = Settings::default();
+    let mut lib: LibraryState<()> = LibraryState::new();
+    lib.handle(geoeffnet(), &fake, &s);
+    for i in 1..=12 {
+        lib.on_thumb_loaded(geladen(i, 10, 10), &fake);
+    }
+    for i in 41..=60 {
+        lib.on_thumb_loaded(geladen(i, 10, 10), &fake);
+    }
+    let layout = GridLayout {
+        cols: 4,
+        row_h: 100.0,
+        view_h: 500.0,
+    };
+    let sichtbar: Vec<ImageId> = (41..=60).map(ImageId).collect();
+    lib.note_drawn(layout, 1_000.0, sichtbar.clone(), None, 200);
+    lib.tick(&fake, |_, _, _, _| ());
+    assert!(sichtbar.iter().all(|id| lib.textures.get(*id).is_some()));
+    assert!(lib.textures.get(ImageId(1)).is_none());
+    assert_eq!(lib.textures.queued(), 12);
+}
+
+/// Lese-Threads des Vorschaubild-Caches (Manuel 2026-12-10, G3b = A).
+#[test]
+fn vier_lese_threads() {
+    assert_eq!(THREADS, 4);
 }
 
 // ----- lumen-thumb-io -----

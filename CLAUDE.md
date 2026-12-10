@@ -257,7 +257,8 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   als `CatalogEvent::ImagesChanged`), `lumen-catalog-read`, Job-Pool (Groesse aus `lumen_core::sched::CpuBudget`,
   Kerne von der App injiziert), `lumen-volumes`, `lumen-hash`, `lumen-sidecar` (alle `.lumen`-/XMP-Lesezugriffe),
   `lumen-watch` (notify + Debouncer), `lumen-reconcile`, `lumen-card-scan`/`lumen-card-hash`, Kurzlaeufer
-  `lumen-tmp-clean`/`lumen-free-space`/`lumen-photo-root`; App `lumen-thumb-io-{i}` (JPEG-Dekodieren),
+  `lumen-tmp-clean`/`lumen-free-space`/`lumen-photo-root`; App `lumen-thumb-io-{i}` (4 Threads, JPEG-Dekodieren; Textur-Uploads: sichtbare Kacheln
+  zuerst und ohne Grenze, Vorlauf <= 8 je Frame, A31 geaendert Manuel 2026-12-10, G3b = A),
   GPU `lumen-thumb-gpu`. `Catalog::open(paths, notify)` ist asynchron (Ergebnis `CatalogEvent::Opened`/`OpenFailed`,
   Zeiten `at_ms` = ms UTC). **Die App spricht nur ueber `Catalog::poll()` aus `logic()`** und den Port
   `catalog_bridge::CatalogPort`; jede neue `Catalog`-Methode bzw. `CatalogEvent`-Variante erweitert im selben
@@ -409,7 +410,8 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   ins Ledger). Fuer den Einzellauf in `ci.sh` gilt sie nur fuer die GPU-Frame-Gates
   (`--retry-red-frames`, s. o.). N6-Katalog-Gates: G3 `thumb_visible_p95` zaehlt nur Kacheln, die ohne
   Vorschaubild sichtbar werden (Vorlauf nicht als 0 ms, Manuel 2026-12-09, 1A), G3b `thumb_cached_p95`
-  nur Anforderungen sichtbarer Kacheln (Vorlauf-Anforderungen nicht, 2A); G6 auf testbox nur
+  nur Anforderungen sichtbarer Kacheln (Vorlauf-Anforderungen nicht, 2A), gemessen in der Raster-Phase mit
+  12 Spruengen ausserhalb von Vorlauf und Textur-LRU (Manuel 2026-12-10, G3b = B; 0 Messwerte = FEHLER); G6 auf testbox nur
   BERICHT (Manuel 2026-12-08: `BERICHT G6 …` mit Lumen-MB/s, Vergleichskopie und Verhaeltnis, nie
   Exit 1, fehlende Messung bleibt FEHLER; DRAM-lose testbox-SSD mit SLC-Cache-Einbruch nach ~2 GB,
   Verhaeltnis schwankte 69-134 %), reference hart (Lumen >= 90 % der Vergleichskopie davor/danach im selben Lauf: dieselben Dateien je

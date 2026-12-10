@@ -1115,7 +1115,8 @@ impl<T> LibraryState<T> {
     }
 
     /// Ein Frame aus `logic()`: wartende Auftraege abschicken, geladene
-    /// Vorschaubilder abholen, hoechstens 8 Texturen hochladen.
+    /// Vorschaubilder abholen, Texturen hochladen: die zuletzt gezeichneten
+    /// sichtbaren Kacheln zuerst und alle, Vorlauf bis 8 je Frame (A31).
     pub fn tick(
         &mut self,
         port: &dyn CatalogPort,
@@ -1143,7 +1144,7 @@ impl<T> LibraryState<T> {
             self.loading.remove(id);
         }
         self.no_thumb.extend(fehlt);
-        self.textures.upload_frame(make);
+        self.textures.upload_frame_with(&self.visible, make);
         let t = &self.textures;
         self.loading.retain(|id| t.get(*id).is_none());
     }
