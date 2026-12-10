@@ -1273,6 +1273,14 @@ fn app_phase(run: &Path, phase: &str, cat_dir: &Path) -> Result<Value, String> {
     serde_json::from_str(&text).map_err(|e| format!("lumen {phase}: {e}"))
 }
 
+/// Fehlertext der Raster-Phase zu G3b (`g3b_error`: 0 Messwerte trotz
+/// Spruengen, Kacheln nach einem Sprung ohne Textur; Manuel 2026-12-10, B).
+fn g3b_fehler(v: &Value) -> Option<String> {
+    v.get("g3b_error")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
 /// Kalter Katalog fuer G3: Kopie von `cat10k` mit leerem Cache und allen
 /// Bildern in `meta_state='pending'` (Zustand nach Phase 1 eines Imports);
 /// beim Start setzt der Katalog Phase 2 fort, sichtbare Bilder zuerst.
@@ -1503,6 +1511,9 @@ fn app_phasen(
         r.grid_frame_max_ms = feld(&v, "grid_frame_max_ms");
         r.thumb_cached_p95_ms = feld(&v, "thumb_cached_p95_ms");
         r.rss_mb = feld(&v, "rss_mb");
+        if let Some(e) = g3b_fehler(&v) {
+            notiere("G3b", e);
+        }
     }
     match prepare_cold(run, cat10k) {
         Ok(dir) => {
@@ -1735,6 +1746,21 @@ pub fn run_catalog(args: &CatalogArgs, host: Value) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// G3b (Manuel 2026-12-10, B): meldet die Raster-Phase trotz Spruengen
+    /// keinen Messwert (`g3b_error`), liefert `g3b_fehler` den Text, den
+    /// `app_phasen` unter G3b notiert (kein Gruen); ohne Feld oder mit
+    /// `null` nichts.
+    #[test]
+    fn g3b_fehler_der_raster_phase_notiert() {
+        let v = json!({ "thumb_cached_p95_ms": null, "g3b_error": "G3b: 0 Messwerte trotz 12 Spruengen" });
+        assert_eq!(
+            g3b_fehler(&v).as_deref(),
+            Some("G3b: 0 Messwerte trotz 12 Spruengen")
+        );
+        assert_eq!(g3b_fehler(&json!({ "g3b_error": null })), None);
+        assert_eq!(g3b_fehler(&json!({ "thumb_cached_p95_ms": 18.0 })), None);
+    }
 
     #[test]
     fn catalog_argumente() {

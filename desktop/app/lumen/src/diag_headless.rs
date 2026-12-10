@@ -12,7 +12,10 @@
 //!   dahin (G1c, `LUMEN_DIAG_SPAWN_MS`).
 //! - `grid`: danach 3 000 px/s (50 px je Frame) bis zum Ende der Liste;
 //!   CPU-Zeit `logic()+ui()+tessellate` je Frame (G2/G2b), Kachel sichtbar
-//!   ohne Textur bis Textur (G3b, warmer Cache).
+//!   ohne Textur bis Textur (G3b, warmer Cache). Danach Spruenge (Anfang,
+//!   10 Spruenge, Ende) ausserhalb von Vorlauf und Textur-LRU, damit
+//!   sichtbare Kacheln echt auf Cache-Treffer warten (G3b, Manuel
+//!   2026-12-10, B); Sprung-Frames zaehlen nicht zu G2/G2b.
 //! - `cold`: Kacheln ohne Cache-Eintrag (RAW) bis zur eingebetteten Vorschau
 //!   (G3); erster Bildschirm und 5 weitere, je nachdem der vorige fertig ist.
 //! - `empty`: leere App.
@@ -35,7 +38,7 @@ use crate::catalog_bridge::CatalogPort;
 use crate::clock::{Clock, SystemClock};
 use crate::diag::{
     ENV_DIAG_SPAWN_MS, LibraryDiag, LibraryDiagJson, LibraryPhase, RequestProbe, TileProbe,
-    p95_of_ms, rss_mb, write_library_json,
+    g3b_ergebnis, p95_of_ms, rss_mb, write_library_json,
 };
 use crate::render::WgpuRenderer;
 
@@ -49,6 +52,11 @@ pub const SCROLL_PX_PER_FRAME: f32 = 50.0;
 pub const RSS_FRAMES: u32 = 200;
 /// `cold`: weitere Bildschirme nach dem ersten.
 pub const COLD_SCREENS: u32 = 5;
+/// G3b-Spruenge nach dem Durchscrollen (ohne Anfang und Ende).
+pub const SPRUENGE: usize = 10;
+/// Mindestabstand zweier Sprungziele in Bildschirmen (Vorlauf = je ein
+/// Bildschirm ueber und unter dem sichtbaren).
+pub const SPRUNG_MIN_SCREENS: f32 = 3.0;
 /// Hoechstens so lange auf vollstaendig gezeichnete Kacheln warten.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
 const SCREEN_TIMEOUT: Duration = Duration::from_secs(15);
@@ -252,6 +260,38 @@ fn anforderungen<R: crate::render::Renderer>(
     (wartend, lib.textures.ids().map(|id| id.0).collect())
 }
 
+/// G3b-Sprungziele (Scroll-Offsets, Manuel 2026-12-10, B): Anfang, dann
+/// `SPRUENGE` Ziele, dann Ende. `ende` = groesster Offset, `view_h` =
+/// Bildschirmhoehe, `lru_h` = Hoehe des Bereichs am Ende der Liste, den die
+/// Textur-LRU nach dem Durchscrollen noch haelt. Die mittleren Ziele liegen
+/// gleichmaessig zwischen 3 Bildschirmen und dem Beginn dieses Bereichs
+/// (ihr sichtbarer Teil ausserhalb), je zwei mindestens
+/// `SPRUNG_MIN_SCREENS` auseinander (kein Ziel im Vorlauf eines anderen)
+/// und abwechselnd vorn/hinten angesprungen (aufeinanderfolgende weit
+/// auseinander). Zu kurze Liste = Fehler statt weniger Messwerte.
+fn sprung_ziele(ende: f32, view_h: f32, lru_h: f32) -> Result<Vec<f32>, String> {
+    let min = SPRUNG_MIN_SCREENS * view_h;
+    let lo = min;
+    let hi = ende - (lru_h + view_h).max(min);
+    let schritt = (hi - lo) / (SPRUENGE - 1) as f32;
+    let passt = view_h > 0.0 && ende.is_finite() && lru_h.is_finite() && schritt >= min;
+    if !passt {
+        return Err(format!(
+            "Liste zu kurz fuer {SPRUENGE} G3b-Spruenge ausserhalb von Vorlauf und Textur-LRU (Ende {ende:.0} px, Bildschirm {view_h:.0} px, LRU {lru_h:.0} px)"
+        ));
+    }
+    // Reihenfolge 0, 5, 1, 6, …: aufeinanderfolgende Ziele >= 4 Schritte
+    // auseinander.
+    let halb = SPRUENGE / 2;
+    let mut z = vec![0.0];
+    z.extend((0..SPRUENGE).map(|i| {
+        let k = if i % 2 == 0 { i / 2 } else { halb + i / 2 };
+        (lo + k as f32 * schritt).min(hi)
+    }));
+    z.push(ende);
+    Ok(z)
+}
+
 /// RAW nach Endung (Bench-Korpus: alles ausser JPEG/PNG/TIFF).
 fn ist_raw(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
@@ -419,6 +459,9 @@ fn messen(diag: &LibraryDiag, main_start: Instant) -> Result<LibraryDiagJson, St
         samples_visible: 0,
         samples_cached: 0,
         prefetched_visible: 0,
+        jumps: 0,
+        samples_cached_jumps: 0,
+        g3b_error: None,
         adapter: adapter.name.clone(),
         device_type: format!("{:?}", adapter.device_type),
         software: adapter.software || adapter.device_type == wgpu::DeviceType::Cpu,
@@ -465,7 +508,7 @@ fn cold_settings(phase: LibraryPhase) -> Result<Option<std::path::PathBuf>, Stri
 /// zum Ende der Liste. G3b = `RequestProbe` (Anforderung einer sichtbaren
 /// Kachel bis Textur, Vorlauf zaehlt nicht; Manuel 2026-12-09, 2A);
 /// `TileProbe` zaehlt nur zur Einordnung, wie viele Kacheln
-/// beim Sichtbarwerden schon fertig waren.
+/// beim Sichtbarwerden schon fertig waren. Danach `spruenge` (G3b = B).
 fn grid<R: crate::render::Renderer>(
     l: &mut Lauf<R>,
     j: &mut LibraryDiagJson,
@@ -522,10 +565,120 @@ fn grid<R: crate::render::Renderer>(
         w.len(),
         p95_of_ms(&w)
     );
-    j.samples_cached = s.len();
-    j.thumb_cached_p95_ms = p95_of_ms(&s);
     j.prefetched_visible = probe.prefetched();
+    // G3b = B (Manuel 2026-12-10): Spruenge, eigene Probe; G2/G2b oben
+    // bleiben reine Scroll-Frames.
+    // Ende = tatsaechlicher groesster Offset nach dem Scrollen (der
+    // ScrollArea-Rand liegt eine Luecke vor `zeilen * row_h - view_h`).
+    let ende_ist = l.app.library().scroll_offset();
+    let (sprung_s, fehler) = spruenge(l, j, layout, ende_ist, t0)?;
+    let mut alle = s;
+    alle.extend_from_slice(&sprung_s);
+    j.samples_cached = alle.len();
+    j.samples_cached_jumps = sprung_s.len();
+    match (g3b_ergebnis(&alle, j.jumps), fehler) {
+        (Ok(p95), None) => j.thumb_cached_p95_ms = Some(p95),
+        (Ok(_), Some(e)) | (Err(e), _) => {
+            eprintln!("[diag library] FEHLER {e}");
+            j.thumb_cached_p95_ms = None;
+            j.g3b_error = Some(e);
+        }
+    }
     Ok(())
+}
+
+/// G3b-Spruenge nach dem Durchscrollen (Manuel 2026-12-10, B): Anfang,
+/// `SPRUENGE` Ziele ausserhalb von Vorlauf und Textur-LRU, Ende; nach jedem
+/// Sprung Frames, bis alle sichtbaren Kacheln ihre Textur haben. Gemessen
+/// mit eigener `RequestProbe` (sichtbar wartend bis Textur). Ergebnis:
+/// Messwerte und ggf. ein Fehler (Liste zu kurz, Kacheln nach einem Sprung
+/// ohne Textur).
+fn spruenge<R: crate::render::Renderer>(
+    l: &mut Lauf<R>,
+    j: &mut LibraryDiagJson,
+    layout: crate::library::state::GridLayout,
+    ende: f32,
+    t0: Instant,
+) -> Result<(Vec<f64>, Option<String>), String> {
+    // Bereich, den die Textur-LRU nach dem Scrollen haelt: ab der Zeile
+    // der fruehesten Kachel mit Textur.
+    let lru_h = {
+        let lib = l.app.library();
+        let mit: std::collections::HashSet<i64> = lib.textures.ids().map(|id| id.0).collect();
+        let erste = lib.ids().iter().position(|id| mit.contains(&id.0));
+        let cols = layout.cols.max(1);
+        erste.map_or(0.0, |i| {
+            (ende + layout.view_h - (i / cols) as f32 * layout.row_h).max(0.0)
+        })
+    };
+    let ziele = match sprung_ziele(ende, layout.view_h, lru_h) {
+        Ok(z) => z,
+        Err(e) => return Ok((Vec::new(), Some(e))),
+    };
+    j.jumps = ziele.len();
+    let mut anf = RequestProbe::default();
+    {
+        let (laden, textur) = anforderungen(&l.app, &kacheln(&l.app, false));
+        anf.start(&laden, &textur);
+    }
+    let mut haenger = Vec::new();
+    for (i, ziel) in ziele.iter().enumerate() {
+        l.app.library_scroll_to(*ziel);
+        let bis = Instant::now() + SCREEN_TIMEOUT;
+        let mut gelandet: Option<(usize, usize)> = None;
+        loop {
+            l.schritt()?;
+            let now = t0.elapsed().as_millis() as u64;
+            let k = kacheln(&l.app, false);
+            let (laden, textur) = anforderungen(&l.app, &k);
+            let sichtbar: Vec<i64> = k.iter().map(|(id, _)| *id).collect();
+            anf.frame(now, &laden, &textur, &sichtbar);
+            // Der Sprung wirkt im ersten Frame danach (`ui()` uebernimmt den
+            // Offset, die ScrollArea klemmt ihn an ihren Rand).
+            let da = !k.is_empty();
+            if da && gelandet.is_none() {
+                gelandet = Some((k.iter().filter(|(_, t)| *t).count(), k.len()));
+            }
+            if da && l.app.library().loaded() && k.iter().all(|(_, t)| *t) {
+                break;
+            }
+            if Instant::now() >= bis {
+                let lib = l.app.library();
+                let unterwegs: std::collections::HashSet<i64> =
+                    lib.loading_ids().map(|id| id.0).collect();
+                let ohne: Vec<i64> = k.iter().filter(|(_, t)| !*t).map(|(id, _)| *id).collect();
+                haenger.push(format!(
+                    "Sprung {i} auf {ziel:.0} px (Offset {:.0}): {} von {} Kacheln nach {SCREEN_TIMEOUT:?} ohne Textur, davon {} angefordert, {} ohne Vorschaubild, Upload-Warteschlange {}",
+                    lib.scroll_offset(),
+                    ohne.len(),
+                    k.len(),
+                    ohne.iter().filter(|id| unterwegs.contains(id)).count(),
+                    ohne.iter()
+                        .filter(|id| lib.no_thumb(lumen_catalog::ImageId(**id)))
+                        .count(),
+                    lib.textures.queued()
+                ));
+                break;
+            }
+        }
+        let (schon, n) = gelandet.unwrap_or((0, 0));
+        eprintln!(
+            "[diag library] G3b Sprung {i} auf {ziel:.0} px: {schon} von {n} sichtbaren Kacheln schon mit Textur"
+        );
+    }
+    let s = anf.samples_ms();
+    let mut hist = std::collections::BTreeMap::<u64, usize>::new();
+    for v in &s {
+        *hist.entry(*v as u64).or_insert(0) += 1;
+    }
+    eprintln!(
+        "[diag library] G3b Spruenge ({}, LRU nach dem Scrollen {lru_h:.0} px von {ende:.0} px): sichtbar wartend bis Textur (ms: Anzahl) {hist:?}, p95 {:?} ms, schon fertig {}",
+        ziele.len(),
+        p95_of_ms(&s),
+        anf.prefetched()
+    );
+    let fehler = (!haenger.is_empty()).then(|| format!("G3b: {}", haenger.join("; ")));
+    Ok((s, fehler))
 }
 
 /// G3: RAW-Kacheln ohne Cache-Eintrag bis zur eingebetteten Vorschau; der
@@ -587,6 +740,47 @@ mod tests {
     use crate::app::{AppDeps, LumenApp};
     use crate::catalog_bridge::CatalogPort;
     use crate::clock::SystemClock;
+
+    /// G3b-Spruenge (Manuel 2026-12-10, B): Anfang, 10 Spruenge, Ende; je
+    /// zwei Ziele (auch nicht aufeinanderfolgende) liegen >= 3 Bildschirme
+    /// auseinander, damit kein Ziel im Vorlauf eines anderen liegt; die 10
+    /// mittleren liegen vor dem Bereich, den die Textur-LRU nach dem
+    /// Durchscrollen noch haelt, und mindestens 3 Bildschirme hinter dem
+    /// Anfang.
+    #[test]
+    fn sprungziele_ausserhalb_vorlauf_und_lru() {
+        let (ende, vh, lru) = (256_000.0_f32, 1_000.0_f32, 65_000.0_f32);
+        let z = sprung_ziele(ende, vh, lru).expect("Ziele");
+        assert_eq!(z.len(), SPRUENGE + 2, "{z:?}");
+        assert_eq!(z[0], 0.0, "Anfang zuerst");
+        assert_eq!(*z.last().unwrap(), ende, "Ende zuletzt");
+        for (i, a) in z.iter().enumerate() {
+            for b in &z[i + 1..] {
+                assert!(
+                    (a - b).abs() >= SPRUNG_MIN_SCREENS * vh,
+                    "{a} und {b} zu nah: {z:?}"
+                );
+            }
+        }
+        for m in &z[1..=SPRUENGE] {
+            assert!(*m >= SPRUNG_MIN_SCREENS * vh, "{m} im Vorlauf des Anfangs");
+            assert!(*m + vh <= ende - lru, "{m} in der Textur-LRU des Scrollens");
+        }
+        // Aufeinanderfolgende Spruenge weit auseinander (nicht nur 3
+        // Bildschirme): kein Ziel liegt im Vorlauf des vorigen.
+        for w in z.windows(2) {
+            assert!((w[1] - w[0]).abs() >= SPRUNG_MIN_SCREENS * vh, "{w:?}");
+        }
+    }
+
+    /// Zu kurze Liste fuer 10 getrennte Spruenge ausserhalb der LRU: Fehler
+    /// statt still weniger (oder keiner) Messwerte.
+    #[test]
+    fn sprungziele_kurze_liste_ist_fehler() {
+        let e = sprung_ziele(40_000.0, 1_000.0, 20_000.0).unwrap_err();
+        assert!(e.contains("zu kurz"), "{e}");
+        assert!(sprung_ziele(0.0, 1_000.0, 0.0).is_err());
+    }
 
     /// Nach Setzen und Freigeben ist das `TexturesDelta` leer: sein Drop
     /// paniket in Debug-Bauten sonst (WARP-Lauf Task 22, Befund 6).

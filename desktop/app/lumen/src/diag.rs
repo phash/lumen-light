@@ -475,6 +475,18 @@ pub struct LibraryDiagJson {
     /// (Vorlauf): `cold` keine G3-Messung, `grid` nur zur Einordnung.
     #[serde(default)]
     pub prefetched_visible: usize,
+    /// `grid`: Spruenge nach dem Durchscrollen (Anfang, 10 Spruenge, Ende;
+    /// Manuel 2026-12-10, G3b = B).
+    #[serde(default)]
+    pub jumps: usize,
+    /// `grid`: davon G3b-Messwerte aus den Spruengen (in `samples_cached`
+    /// enthalten; der Rest kommt aus dem Scrollen).
+    #[serde(default)]
+    pub samples_cached_jumps: usize,
+    /// `grid`: G3b nicht messbar (0 Messwerte trotz Spruengen, Kacheln
+    /// nach einem Sprung ohne Textur): Fehler des Benches, kein Gruen.
+    #[serde(default)]
+    pub g3b_error: Option<String>,
     pub adapter: String,
     pub device_type: String,
     pub software: bool,
@@ -619,6 +631,17 @@ impl RequestProbe {
     pub fn prefetched(&self) -> usize {
         self.vorab
     }
+}
+
+/// G3b aus den Messwerten der Raster-Phase (Scrollen und Spruenge,
+/// Manuel 2026-12-10, B): p95 nach naechstem Rang. Ohne einen Messwert
+/// trotz `spruenge` Spruengen misst das Bench nichts: Fehler, kein Gruen.
+pub fn g3b_ergebnis(samples: &[f64], spruenge: usize) -> Result<f64, String> {
+    p95_of_ms(samples).ok_or_else(|| {
+        format!(
+            "G3b: 0 Messwerte trotz {spruenge} Spruenge (keine sichtbare Kachel wartete auf einen Cache-Treffer; Fehler des Benches)"
+        )
+    })
 }
 
 /// p95 (naechster Rang) von Millisekunden-Werten; `None` ohne Werte.
@@ -867,6 +890,9 @@ mod tests {
             samples_visible: 0,
             samples_cached: 9_800,
             prefetched_visible: 120,
+            jumps: 12,
+            samples_cached_jumps: 400,
+            g3b_error: None,
             adapter: "Intel(R) UHD Graphics 630 (CFL GT2)".into(),
             device_type: "IntegratedGpu".into(),
             software: false,
@@ -886,6 +912,9 @@ mod tests {
             "samples_visible",
             "samples_cached",
             "prefetched_visible",
+            "jumps",
+            "samples_cached_jumps",
+            "g3b_error",
             "adapter",
             "device_type",
             "software",
@@ -948,6 +977,19 @@ mod tests {
         p.frame(118, &[], &[1, 2, 3, 4, 5, 6, 7], &[7]);
         assert_eq!(p.samples_ms(), vec![33.0, 17.0, 17.0, 34.0]);
         assert_eq!(p.prefetched(), 1);
+    }
+
+    /// G3b (Manuel 2026-12-10, B): ohne einen einzigen Messwert trotz
+    /// Spruengen ist G3b ein Fehler des Benches, kein Gruen; mit Werten
+    /// das p95 (naechster Rang).
+    #[test]
+    fn g3b_ohne_messwerte_ist_fehler() {
+        let e = g3b_ergebnis(&[], 12).unwrap_err();
+        assert!(e.contains("0 Messwerte"), "{e}");
+        assert!(e.contains("12 Spruenge"), "{e}");
+        assert_eq!(g3b_ergebnis(&[17.0, 40.0, 18.0], 12), Ok(40.0));
+        // Nicht-endliche Werte allein sind ebenfalls keine Messung.
+        assert!(g3b_ergebnis(&[f64::NAN], 12).is_err());
     }
 
     #[test]
