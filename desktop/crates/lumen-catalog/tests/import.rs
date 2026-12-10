@@ -596,6 +596,10 @@ fn vorrang_vor_dem_einstellen() {
     let (cat, _fake, mut rest) = katalog(&t, Vec::new());
     cat.set_cpu(CpuBudget::new(1, 1));
     cat.__hold_phase1(true);
+    // Der Pool nimmt nichts, bevor die Liste da ist: in der Windows-VM
+    // stellte eine Wiederaufnahme die `pending`-Zeilen schon waehrend
+    // Phase 1 ein, und der Pool las 1 und 2 vor `prioritize`.
+    cat.__hold_phase2(true);
     let job = cat.import_folder(root);
     let t0 = std::time::Instant::now();
     let ids = loop {
@@ -608,7 +612,8 @@ fn vorrang_vor_dem_einstellen() {
     };
     let sichtbar: Vec<ImageId> = ids[9..].iter().rev().map(|&i| ImageId(i)).collect();
     cat.prioritize(sichtbar.clone());
-    // Der Pool schaut alle 50 ms in die (noch leere) Warteschlange.
+    cat.__hold_phase2(false);
+    // Der Pool schaut alle 50 ms in die (meist noch leere) Warteschlange.
     std::thread::sleep(std::time::Duration::from_millis(200));
     cat.__hold_phase1(false);
     job_ende(&cat, &mut rest, job);
