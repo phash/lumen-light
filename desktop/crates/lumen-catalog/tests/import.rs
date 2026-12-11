@@ -569,7 +569,13 @@ fn vorrang_sichtbare() {
     cat.__hold_phase2(false);
     job_ende(&cat, &mut rest, job);
     let reihe = cat.__phase2_order();
-    assert_eq!(reihe.len(), 12);
+    // Jedes Bild mindestens einmal; laeuft die Wiederaufnahme des Start-
+    // Abgleichs erst nach Phase 1 (Windows-VM unter Last: 14 statt 12),
+    // bearbeitet sie dieselben Bilder ein zweites Mal (wie
+    // `sichtbare_sofort_geschrieben`).
+    let verschieden: std::collections::HashSet<ImageId> = reihe.iter().copied().collect();
+    assert_eq!(verschieden.len(), 12, "{reihe:?}");
+    assert!(reihe.len() >= 12, "{reihe:?}");
     assert_eq!(reihe[..3], sichtbar[..], "{reihe:?}");
     let erledigt: i64 = wert(
         &t.paths(),

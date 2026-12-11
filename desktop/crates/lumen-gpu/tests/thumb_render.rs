@@ -892,7 +892,12 @@ fn submit_abbruch_reicht_nicht_ein() {
     let t = std::thread::spawn(move || {
         s.submit_background_or_stop(&device, &queue, cmd, 1.0, &|| h.load(Ordering::SeqCst))
     });
-    std::thread::sleep(Duration::from_millis(100));
+    // Warten, bis der Auftrag am Tor steht (Windows-VM: 100 ms reichten
+    // nicht immer).
+    let bis = Instant::now() + Duration::from_secs(10);
+    while sched.__waiting() == 0 && Instant::now() < bis {
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert_eq!(sched.__waiting(), 1);
     halt.store(true, Ordering::SeqCst);
     let e = t.join().expect("Thread");
