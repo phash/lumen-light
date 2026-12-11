@@ -6,7 +6,11 @@
 //! `alle_ui_texte_haben_glyphen` prueft jedes Zeichen gegen die eingebetteten
 //! Schriften. Reglernamen und -tooltips kommen aus
 //! `lumen_core::adjustments::AdjustmentDefinition`, Tastenbeschriftungen aus
-//! `lumen_core::editor::keys` (Single Source), nicht von hier.
+//! `lumen_core::editor::keys` (Single Source), nicht von hier. Einzige
+//! Ausnahme: `noiseReduction` heisst in der App „Luminanz“ mit eigenem
+//! Tooltip (`NR_LUMA`, `NR_LUMA_TOOLTIP`, N5 Builder-Ruling 7), weil der
+//! TS-Text („Rauschen“, Bilateral-Filter) das Desktop-Verfahren nicht
+//! beschreibt; `PanelHost::value` nimmt sie von hier.
 //!
 //! Texte mit Platzhalter sind als Vorder- und Hinterteil abgelegt
 //! (`*_PREFIX`/`*_SUFFIX`), die App setzt den Wert dazwischen.
@@ -175,6 +179,13 @@ ui_strings! {
     SECTION_COLOR = "Farbe";
     SECTION_HSL = "Farben (HSL)";
     SECTION_CURVE = "Tonkurve";
+    /// Detail (N5): Schaerfen, Klarheit, Entrauschen.
+    SECTION_DETAIL = "Detail";
+    /// Ueberschrift der drei Entrauschen-Regler im Panel Detail.
+    DETAIL_NOISE_HEADING = "Entrauschen";
+    /// App-Name des Reglers `noiseReduction` (statt TS „Rauschen“).
+    NR_LUMA = "Luminanz";
+    NR_LUMA_TOOLTIP = "Entrauscht die Helligkeit (Wavelet-Verfahren). Höher = glatter; mit „Detail“ feine Struktur zurückholen.";
     PV1_NOTICE = "Bearbeitet mit Prozessversion 1";
     PV1_UPGRADE = "Auf Version 2 aktualisieren";
     RESET_ALL = "Alles zurücksetzen";
@@ -305,13 +316,6 @@ ui_strings! {
     DECODING_IMAGE = "Bild wird geladen …";
     /// Wortgleich `lumen_raw::HE_UNSUPPORTED_MESSAGE`.
     HE_NOTICE = lumen_raw::HE_UNSUPPORTED_MESSAGE;
-    /// Liste der ausstehenden Stufen zwischen Vorder- und Hinterteil.
-    PENDING_STAGES_PREFIX = "Diese Bearbeitung nutzt Funktionen, die diese Version noch nicht anzeigt (";
-    PENDING_STAGES_SUFFIX = "). Das Bild kann anders aussehen.";
-    PENDING_SHARPENING = "Schärfe";
-    PENDING_NOISE_REDUCTION = "Rauschminderung";
-    PENDING_LOCAL_CONTRAST = "Lokaler Kontrast";
-    PENDING_HIGHLIGHT_RECOVERY = "Lichter retten";
     RESTART_NOTICE = "Lumen wurde nach einem Grafikfehler neu gestartet.";
     SOFTWARE_NOTICE = "Lumen läuft ohne Grafikbeschleunigung (Software-Rendering). Regler können träge reagieren.";
     /// stderr beim Software-Adapter, danach der Adaptername.

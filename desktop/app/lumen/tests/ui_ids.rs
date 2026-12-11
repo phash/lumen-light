@@ -61,6 +61,7 @@ const BEARBEITBAR: &[&str] = &[
     ids::SECTION_COLOR_TOGGLE,
     ids::SECTION_HSL_TOGGLE,
     ids::SECTION_CURVE_TOGGLE,
+    ids::SECTION_DETAIL_TOGGLE,
     ids::HSL_PANEL,
     ids::HSL_RESET,
     ids::TONE_CURVE_PANEL,
@@ -76,7 +77,6 @@ const BEARBEITBAR: &[&str] = &[
 
 const PV1: &[&str] = &[ids::PROCESS_VERSION_NOTICE, ids::PROCESS_VERSION_UPGRADE];
 const HE: &[&str] = &[ids::EDITOR_HE_NOTICE];
-const AUSSTEHEND: &[&str] = &[ids::EDITOR_PENDING_STAGES];
 const BEGLEITDATEI: &[&str] = &[
     ids::EDITOR_SIDECAR_NOTICE,
     ids::SIDECAR_APPLY_ANYWAY,
@@ -151,7 +151,6 @@ fn ids_vollstaendig_abgedeckt() {
         BEARBEITBAR,
         PV1,
         HE,
-        AUSSTEHEND,
         BEGLEITDATEI,
         FEHLER,
         DEKODIEREN,
@@ -463,8 +462,8 @@ fn ids_bearbeitbar() {
             .collect();
     assert_eq!(
         params.len(),
-        10 + 8 + 1 + 4,
-        "Licht, Farbe, HSL-Achse, Begradigen, Objektiv (Lokal leer): {params:?}"
+        11 + 8 + 5 + 1 + 4,
+        "Licht, Farbe, HSL-Achse, Detail, Begradigen, Objektiv (Lokal leer): {params:?}"
     );
     let mut alle: Vec<String> = BEARBEITBAR
         .iter()
@@ -483,6 +482,19 @@ fn ids_bearbeitbar() {
     alle.push(ids::tone_curve_point(0));
     alle.push(ids::tone_curve_point(1));
     assert!(alle.contains(&ids::slider(AdjustmentKey::Exposure)));
+    // N5: alle Detail-Regler und „Lichter retten“, auch die zwei Desktop-Regler.
+    for k in [
+        AdjustmentKey::HighlightRecovery,
+        AdjustmentKey::Sharpness,
+        AdjustmentKey::LocalContrast,
+        AdjustmentKey::NoiseReduction,
+        AdjustmentKey::NoiseReductionDetail,
+        AdjustmentKey::NoiseReductionColor,
+    ] {
+        for id in [ids::slider(k), ids::slider_value(k), ids::slider_thumb(k)] {
+            assert!(alle.contains(&id), "{id}");
+        }
+    }
     t.pruefe(&alle);
 }
 
@@ -516,27 +528,6 @@ fn ids_he() {
         assert_eq!(checked, 1, "LUMEN_REQUIRE_FIXTURES: geprueft");
     }
     eprintln!("ids_he: geprueft {checked}");
-}
-
-#[test]
-fn ids_ausstehend() {
-    let d = ordner("ausstehend", &["a.jpg"]);
-    let foto = d.join("a.jpg");
-    passend(
-        &foto,
-        stand(|v| {
-            v["adjustments"]["sharpness"] = json!(0.5);
-            v["masks"] = json!([{"type": "linear",
-                "mask": {"p1": {"u": 0.1, "v": 0.2}, "p2": {"u": 0.9, "v": 0.8}, "feather": 0.3},
-                "localAdj": {"exposure": 0.5, "contrast": 0, "saturation": 0, "temperature": 0}}]);
-        }),
-    );
-    let mut t = app();
-    t.app().open(foto.clone());
-    t.warte_offen(&foto);
-    t.warte("Banner", |a| a.banner(BannerKind::PendingStages).is_some());
-    t.step();
-    t.pruefe(AUSSTEHEND);
 }
 
 #[test]

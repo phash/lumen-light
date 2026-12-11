@@ -4,8 +4,6 @@
 
 use std::path::PathBuf;
 
-use lumen_core::editor::EditorState;
-use lumen_gpu::{PendingStage, pending_stages};
 use lumen_raw::{RawError, RawMeta, SourceFormat, proxy_long_edge};
 use lumen_sidecar::{Fingerprint, Loaded};
 
@@ -116,7 +114,6 @@ pub enum BannerKind {
     Decoding,
     CameraInfo,
     He,
-    PendingStages,
     Sidecar,
     Restart,
     Software,
@@ -219,43 +216,6 @@ pub fn raw_error_text(e: &RawError) -> Option<String> {
         RawError::UnsupportedCompression(c) => (strings::ERR_COMPRESSION, Some(format!("{c:?}"))),
     };
     Some(mit_details(basis, details))
-}
-
-fn stage_name(s: PendingStage) -> &'static str {
-    match s {
-        PendingStage::HighlightRecovery => strings::PENDING_HIGHLIGHT_RECOVERY,
-        PendingStage::Sharpening => strings::PENDING_SHARPENING,
-        PendingStage::LocalContrast => strings::PENDING_LOCAL_CONTRAST,
-        PendingStage::NoiseReduction => strings::PENDING_NOISE_REDUCTION,
-    }
-}
-
-/// Namen der Funktionen, die ein geladener Stand nutzt, die diese Version
-/// nicht anzeigt: nur noch die ausstehenden Shader-Stufen (N5). Masken,
-/// Zuschnitt, Begradigung und Objektivkorrektur rendert sie seit N4.
-pub fn pending_features(s: &EditorState) -> Vec<&'static str> {
-    pending_stages(&s.adjustments)
-        .into_iter()
-        .map(stage_name)
-        .collect()
-}
-
-/// Banner „Ausstehende Stufen“, `None` wenn nichts aussteht.
-pub fn pending_banner(s: &EditorState) -> Option<Banner> {
-    let f = pending_features(s);
-    if f.is_empty() {
-        return None;
-    }
-    Some(Banner::new(
-        BannerKind::PendingStages,
-        format!(
-            "{}{}{}",
-            strings::PENDING_STAGES_PREFIX,
-            f.join(strings::LIST_SEPARATOR),
-            strings::PENDING_STAGES_SUFFIX
-        ),
-        true,
-    ))
 }
 
 /// Proxy-Neuaufbau noetig: gebraucht groesser als vorhanden oder kleiner als

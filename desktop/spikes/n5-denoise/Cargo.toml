@@ -1,0 +1,25 @@
+[package]
+name = "n5-denoise"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+publish = false
+description = "Spike N5 Task 1: Starlet-Entrauschen auf der UHD 630 messen, Wegwerf"
+
+# Eigener Workspace: spikes/* ist aus desktop/Cargo.toml ausgeschlossen
+# (Ruling 12: Spike-Code bleibt zum Nachvollziehen, nicht in make ci).
+[workspace]
+
+[dependencies]
+lumen-core = { path = "../../crates/lumen-core" }
+lumen-raw = { path = "../../crates/lumen-raw" }
+lumen-gpu = { path = "../../crates/lumen-gpu" }
+# Nur fuer `raw --iso` (RawMeta hat kein ISO-Feld, Plan Task 1 Schritt 2).
+libraw-sys = { path = "../../crates/libraw-sys" }
+wgpu = "=30.0.2"
+bytemuck = { version = "=1.25.2", features = ["derive"] }
+png = "=0.18.1"
+serde_json = "=1.0.154"
+
+[profile.release]
+debug = false

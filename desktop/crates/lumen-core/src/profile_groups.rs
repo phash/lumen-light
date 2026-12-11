@@ -62,7 +62,7 @@ impl GroupKey {
     }
 }
 
-/// Jedes Feld, das eine Gruppe umfassen kann: 14 Regler, `processVersion`,
+/// Jedes Feld, das eine Gruppe umfassen kann: 16 Regler (14 Web + 2 Desktop), `processVersion`,
 /// `hsl`, `toneCurve` und die 6 Top-Level-Felder des Edit-States.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -83,6 +83,8 @@ pub enum EditField {
     ToneCurve,
     Sharpness,
     NoiseReduction,
+    NoiseReductionColor,
+    NoiseReductionDetail,
     LocalContrast,
     Masks,
     Crop,
@@ -94,7 +96,7 @@ pub enum EditField {
 
 impl EditField {
     /// Reihenfolge wie in edit-groups.json.
-    pub const ALL: [EditField; 23] = [
+    pub const ALL: [EditField; 25] = [
         Self::Exposure,
         Self::Contrast,
         Self::Highlights,
@@ -111,6 +113,8 @@ impl EditField {
         Self::ToneCurve,
         Self::Sharpness,
         Self::NoiseReduction,
+        Self::NoiseReductionColor,
+        Self::NoiseReductionDetail,
         Self::LocalContrast,
         Self::Masks,
         Self::Crop,
@@ -138,6 +142,8 @@ impl EditField {
             Self::ToneCurve => "toneCurve",
             Self::Sharpness => "sharpness",
             Self::NoiseReduction => "noiseReduction",
+            Self::NoiseReductionColor => "noiseReductionColor",
+            Self::NoiseReductionDetail => "noiseReductionDetail",
             Self::LocalContrast => "localContrast",
             Self::Masks => "masks",
             Self::Crop => "crop",

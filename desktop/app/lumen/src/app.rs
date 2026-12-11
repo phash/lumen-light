@@ -40,7 +40,7 @@ use lumen_core::lens::LensCorrection;
 use lumen_core::lens_profile::auto_lens;
 use lumen_core::mask::{LocalAdjKey, MaskId, MaskInstance, MaskKind, MaskShape, count_by_kind};
 use lumen_core::transform::{AspectRatio, CropRect};
-use lumen_gpu::{DevelopParams, Geometry, ReadbackData};
+use lumen_gpu::{DevelopParams, Geometry, NoiseModel, ReadbackData};
 use lumen_raw::{DecoderRegistry, OpenOptions, RawError, SourceFormat, proxy_long_edge};
 use lumen_sidecar::{Fingerprint, Loaded, SidecarStore};
 
@@ -66,10 +66,10 @@ use crate::lifecycle::{
 };
 use crate::loader::{Loader, LoaderEvent};
 use crate::open_ui::{dialog_start_dir, drop_hint_visible, first_openable};
-use crate::render::{PreparedKind, ReadbackRequest, RenderError, Renderer, Target};
+use crate::render::{PreparedKind, PreparedValue, ReadbackRequest, RenderError, Renderer, Target};
 use crate::session::{
     Banner, BannerAction, BannerKind, OpenOrigin, RebuildTimer, Session, Stage, banner_cmd,
-    pending_banner, proxy_rebuild_needed, raw_error_text,
+    proxy_rebuild_needed, raw_error_text,
 };
 use crate::settings::{Settings, SettingsWriter};
 use crate::ui::mask_list::{MaskListAction, MaskListView};
@@ -227,6 +227,15 @@ impl FolderNav {
     }
 }
 
+/// Rauschmodell des offenen Bildes (N5 Task 9, Ruling 3): aus dem Proxy
+/// (`full == false`) oder dem vollen Decode (`full == true`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NoiseState {
+    pub generation: u64,
+    pub model: NoiseModel,
+    pub full: bool,
+}
+
 pub struct LumenApp<R: Renderer> {
     /// Ablege-Hinweis im Leerzustand (Drag & Drop geht unter Wayland nicht).
     pub drop_hint: bool,
@@ -270,6 +279,11 @@ pub struct LumenApp<R: Renderer> {
     image_rect: Option<egui::Rect>,
     /// Ein Zeiger-Ziehen an einem Bearbeitungs-Widget laeuft (Drag-Proxy).
     drag: bool,
+    /// Das Ziehen bzw. die Tasten-Geste gilt einem Entrauschen-Regler:
+    /// Entrauschen-Ziehbild statt Drag-Proxy (Ruling 15).
+    drag_denoise: bool,
+    /// Rauschmodell des offenen Bildes (N5 Task 9).
+    noise: Option<NoiseState>,
     /// Tasten-Geste an Masken- oder Geometrie-Werten (Schubsen am Griff,
     /// Regler-Tasten): Drag-Proxy bis zu diesem Zeitpunkt, danach ein
     /// scharfer Render (`KEY_DRAG_MS` nach der letzten Taste).
@@ -458,6 +472,8 @@ impl<R: Renderer> LumenApp<R> {
             view_ui: ViewUi::default(),
             image_rect: None,
             drag: false,
+            drag_denoise: false,
+            noise: None,
             key_drag_until: None,
             before_dirty: false,
             last_render: None,
@@ -729,6 +745,39 @@ impl<R: Renderer> LumenApp<R> {
         &self.banners
     }
 
+    /// Rauschmodell, mit dem die App rendert (Proxy- bzw. volles Modell).
+    pub fn noise_state(&self) -> Option<&NoiseState> {
+        self.noise.as_ref()
+    }
+
+    /// Rauschmodell der laufenden Bildgeneration.
+    fn current_noise(&self) -> Option<NoiseModel> {
+        let g = self.session.as_ref()?.generation;
+        self.noise.filter(|n| n.generation == g).map(|n| n.model)
+    }
+
+    /// Neues Rauschmodell aus `lumen-prepare` (Ruling 3): nur fuer die
+    /// laufende Generation; ein Proxy-Modell setzt nur, wenn noch keins
+    /// (dieser Generation) da ist, das volle Modell ersetzt das Proxy-Modell,
+    /// nie umgekehrt. Jedes Setzen macht `dirty`.
+    fn set_noise(&mut self, generation: u64, model: NoiseModel, full: bool) {
+        if self.session.as_ref().map(|s| s.generation) != Some(generation) {
+            return;
+        }
+        if let Some(n) = self.noise
+            && n.generation == generation
+            && !full
+        {
+            return;
+        }
+        self.noise = Some(NoiseState {
+            generation,
+            model,
+            full,
+        });
+        self.dirty = true;
+    }
+
     pub fn banner(&self, kind: BannerKind) -> Option<&Banner> {
         self.banners.iter().find(|b| b.kind == kind)
     }
@@ -990,8 +1039,13 @@ impl<R: Renderer> LumenApp<R> {
     }
 
     /// Zeiger-Ziehen an Regler oder Kurvenpunkt beginnt/endet: rendert in
-    /// den Drag-Proxy bzw. danach wieder in den vollen Proxy.
+    /// den Drag-Proxy bzw. danach wieder in den vollen Proxy. Jedes Ende
+    /// einer Geste vergisst das Entrauschen-Ziehbild (Ruling 15: nur eine
+    /// Geste an den Entrauschen-Reglern nutzt es), auch ohne laufenden Zug.
     pub fn set_drag(&mut self, on: bool) {
+        if !on {
+            self.drag_denoise = false;
+        }
         if self.drag != on {
             self.drag = on;
             self.dirty = true;
@@ -1050,6 +1104,7 @@ impl<R: Renderer> LumenApp<R> {
             s.crop_rect
         };
         DevelopParams::from_adjustments(&s.adjustments)
+            .with_noise(self.current_noise())
             .with_bypass(bypass)
             .with_geometry(Geometry {
                 crop,
@@ -1160,6 +1215,10 @@ impl<R: Renderer> LumenApp<R> {
         }
         for e in o.edits {
             self.apply_overlay_edit(e);
+        }
+        // Griff-Zug und Griff-Tasten sind keine Entrauschen-Geste: N4-Ziehbild.
+        if o.dragging || o.nudged {
+            self.drag_denoise = false;
         }
         if o.nudged && !o.dragging {
             self.key_drag();
@@ -1546,6 +1605,8 @@ impl<R: Renderer> LumenApp<R> {
         self.histogram = None;
         self.histogram_wait = false;
         self.drag = false;
+        self.drag_denoise = false;
+        self.noise = None;
         self.key_drag_until = None;
         self.before_dirty = false;
         self.last_render = None;
@@ -2047,8 +2108,22 @@ impl<R: Renderer> LumenApp<R> {
                 if self.current(generation).is_none() {
                     return;
                 }
+                let modell = value.noise();
+                if kind == PreparedKind::Noise {
+                    // Volles Modell: kein `install`, das alte Bild bleibt,
+                    // wie es ist (kein `clear_stale`).
+                    if let Some((g, m)) = modell {
+                        self.set_noise(g, m, true);
+                    }
+                    return;
+                }
                 self.clear_stale();
                 self.renderer.install(value);
+                if kind == PreparedKind::Proxy
+                    && let Some((g, m)) = modell
+                {
+                    self.set_noise(g, m, false);
+                }
                 if let Some(s) = self.current(generation) {
                     match kind {
                         PreparedKind::Preview => {
@@ -2058,6 +2133,7 @@ impl<R: Renderer> LumenApp<R> {
                             }
                         }
                         PreparedKind::Proxy => s.proxy_installed = true,
+                        PreparedKind::Noise => {}
                     }
                 }
                 if kind == PreparedKind::Preview {
@@ -2071,7 +2147,18 @@ impl<R: Renderer> LumenApp<R> {
                     self.last_render = None;
                 }
             }
-            LoaderEvent::PrepareFailed { generation, error } => {
+            LoaderEvent::PrepareFailed {
+                generation,
+                kind,
+                error,
+            } => {
+                if kind == PreparedKind::Noise {
+                    // Kein Fehler des Bildes: das Proxy-Modell bleibt.
+                    if self.current(generation).is_some() {
+                        eprintln!("lumen-prepare: Rauschschaetzung: {}", error.text);
+                    }
+                    return;
+                }
                 let Some(s) = self.current(generation) else {
                     return;
                 };
@@ -2209,9 +2296,6 @@ impl<R: Renderer> LumenApp<R> {
         }
         self.remove_banner(BannerKind::Decoding);
         if let Some(b) = banner {
-            self.set_banner(b);
-        }
-        if let Some(b) = pending_banner(&self.state) {
             self.set_banner(b);
         }
         self.dirty = true;
@@ -2364,7 +2448,6 @@ impl<R: Renderer> LumenApp<R> {
                     e.set_baseline(&s);
                 }
                 self.dirty = true;
-                self.refresh_pending_banner();
                 self.set_banner(other_image_banner());
             }
             FingerprintOutcome::ForeignChanged => {
@@ -2420,13 +2503,6 @@ impl<R: Renderer> LumenApp<R> {
         match self.session.as_ref()?.sidecar.as_ref()? {
             Loaded::Ok { file, .. } => Some(file.edit_state.clone()),
             _ => None,
-        }
-    }
-
-    fn refresh_pending_banner(&mut self) {
-        match pending_banner(&self.state) {
-            Some(b) => self.set_banner(b),
-            None => self.remove_banner(BannerKind::PendingStages),
         }
     }
 
@@ -2527,7 +2603,6 @@ impl<R: Renderer> LumenApp<R> {
                     e.set_baseline(&s);
                 }
                 self.dirty = true;
-                self.refresh_pending_banner();
                 self.set_banner(Banner::new(
                     BannerKind::Sidecar,
                     strings::SIDECAR_CHANGED_RELOADED,
@@ -2561,7 +2636,6 @@ impl<R: Renderer> LumenApp<R> {
         self.dirty = true;
         self.edited = true;
         self.remove_banner(BannerKind::Sidecar);
-        self.refresh_pending_banner();
     }
 
     fn sidecar_keep_anyway(&mut self) {
@@ -2586,7 +2660,6 @@ impl<R: Renderer> LumenApp<R> {
         }
         self.dirty = true;
         self.sidecar_offer = self.loaded_sidecar_state();
-        self.refresh_pending_banner();
         self.set_banner(other_image_banner());
     }
 
@@ -2600,7 +2673,6 @@ impl<R: Renderer> LumenApp<R> {
         self.dirty = true;
         self.edited = true;
         self.remove_banner(BannerKind::Sidecar);
-        self.refresh_pending_banner();
     }
 
     /// Proxy-Neuaufbau bei Groessen- oder DPR-Wechsel (Review Focus 1).
@@ -2668,11 +2740,13 @@ impl<R: Renderer> LumenApp<R> {
         }
         let p = self.develop_params(self.state.bypass);
         // Beim Ziehen der Drag-Proxy (ohne eigene Textur misst der Renderer
-        // `out_full` im Drag-Fenster), sonst der volle Proxy.
-        let ziel = if self.drag {
-            Target::Drag
-        } else {
-            Target::Full
+        // `out_full` im Drag-Fenster), an einem Entrauschen-Regler das
+        // Entrauschen-Ziehbild (ohne eigene Textur wie Drag), sonst der volle
+        // Proxy.
+        let ziel = match (self.drag, self.drag_denoise) {
+            (true, true) => Target::DenoiseDrag,
+            (true, false) => Target::Drag,
+            (false, _) => Target::Full,
         };
         let groesse_vor = self.renderer.texture(Target::Full).map(|t| t.1);
         let mut fehler = None;
@@ -2899,10 +2973,15 @@ impl<R: Renderer> LumenApp<R> {
         let (after, layout_size) = match stage {
             Stage::Editable => {
                 let f = full?;
-                let a = if self.drag {
-                    self.renderer.texture(Target::Drag).unwrap_or(f)
-                } else {
-                    f
+                let drag = || self.renderer.texture(Target::Drag);
+                let a = match (self.drag, self.drag_denoise) {
+                    (true, true) => self
+                        .renderer
+                        .texture(Target::DenoiseDrag)
+                        .or_else(drag)
+                        .unwrap_or(f),
+                    (true, false) => drag().unwrap_or(f),
+                    (false, _) => f,
                 };
                 (a, f.1)
             }
@@ -2993,6 +3072,12 @@ impl<R: Renderer> PanelHost for LumenApp<R> {
         if let Some(k) = AdjustmentKey::from_wire(p) {
             let d = k.definition();
             let v = self.state.adjustments.get(k);
+            // Luminanz-Entrauschen: App-Text statt TS-Text (Ruling 7).
+            let (label, tooltip) = if k == AdjustmentKey::NoiseReduction {
+                (strings::NR_LUMA, strings::NR_LUMA_TOOLTIP)
+            } else {
+                (d.label, d.tooltip)
+            };
             return ParamView {
                 value: v,
                 spec: SliderSpec::from(d),
@@ -3001,8 +3086,8 @@ impl<R: Renderer> PanelHost for LumenApp<R> {
                 value_text: format_adjustment_value(k, v),
                 a11y_value: None,
                 choices: None,
-                label: Cow::Borrowed(d.label),
-                tooltip: Some(Cow::Borrowed(d.tooltip)),
+                label: Cow::Borrowed(label),
+                tooltip: Some(Cow::Borrowed(tooltip)),
             };
         }
         if let Some((a, c)) = parse_hsl_param(p) {
@@ -3118,11 +3203,21 @@ impl<R: Renderer> PanelHost for LumenApp<R> {
                 self.set_drag(false);
                 return;
             }
-            Gesture::Drag => self.set_drag(true),
-            // Tasten an Masken- und Geometrie-Reglern (gehalten: viele
-            // Frames) wie ein Zug: Drag-Proxy, danach scharf.
-            Gesture::Key if is_key_drag_param(p) => self.key_drag(),
-            Gesture::Press | Gesture::DoubleClick | Gesture::Key => {}
+            Gesture::Drag => {
+                self.drag_denoise = is_denoise_param(p);
+                self.set_drag(true);
+            }
+            // Tasten an Masken-, Geometrie- und Entrauschen-Reglern
+            // (gehalten: viele Frames) wie ein Zug: Drag-Proxy bzw.
+            // Entrauschen-Ziehbild, danach scharf. Andere Tasten waehrend
+            // einer laufenden Geste rendern auf den Drag-Proxy.
+            Gesture::Key => {
+                self.drag_denoise = is_denoise_param(p);
+                if is_key_drag_param(p) {
+                    self.key_drag();
+                }
+            }
+            Gesture::Press | Gesture::DoubleClick => {}
         }
         if let Some(k) = AdjustmentKey::from_wire(p) {
             self.set_adjustment(k, v);
@@ -3188,6 +3283,7 @@ impl<R: Renderer> PanelHost for LumenApp<R> {
             dirty,
             edited,
             drag,
+            drag_denoise,
             events,
             curve_view,
             ..
@@ -3200,6 +3296,7 @@ impl<R: Renderer> PanelHost for LumenApp<R> {
                 dirty,
                 edited,
                 drag,
+                drag_denoise,
                 events,
                 clock,
                 editable,
@@ -3209,9 +3306,26 @@ impl<R: Renderer> PanelHost for LumenApp<R> {
 }
 
 /// Regler, deren Tasten-Gesten in den Drag-Proxy rendern: Masken
-/// (lokale Werte, Weiche) und Geometrie (Begradigen, Objektiv).
+/// (lokale Werte, Weiche), Geometrie (Begradigen, Objektiv) und die drei
+/// Entrauschen-Regler (Entrauschen-Ziehbild, Ruling 15).
 fn is_key_drag_param(p: &str) -> bool {
-    p == param::STRAIGHTEN || lens_partial(p, 0.0).is_some() || parse_mask_param(p).is_some()
+    p == param::STRAIGHTEN
+        || lens_partial(p, 0.0).is_some()
+        || parse_mask_param(p).is_some()
+        || is_denoise_param(p)
+}
+
+/// Die drei Entrauschen-Regler (`noiseReduction`, `noiseReductionColor`,
+/// `noiseReductionDetail`).
+fn is_denoise_param(p: &str) -> bool {
+    matches!(
+        AdjustmentKey::from_wire(p),
+        Some(
+            AdjustmentKey::NoiseReduction
+                | AdjustmentKey::NoiseReductionColor
+                | AdjustmentKey::NoiseReductionDetail
+        )
+    )
 }
 
 /// Teilobjekt der Objektivkorrektur fuer einen Objektiv-Regler.
@@ -3235,13 +3349,17 @@ struct AppCurveOps<'a> {
     dirty: &'a mut bool,
     edited: &'a mut bool,
     drag: &'a mut bool,
+    drag_denoise: &'a mut bool,
     events: &'a mut EventBus,
     clock: Arc<dyn Clock>,
     editable: bool,
 }
 
 impl AppCurveOps<'_> {
+    /// Kurvenzug beginnt/endet; er ist nie eine Entrauschen-Geste und
+    /// rendert auf das N4-Ziehbild (Ruling 15).
     fn set_drag(&mut self, on: bool) {
+        *self.drag_denoise = false;
         if *self.drag != on {
             *self.drag = on;
             *self.dirty = true;

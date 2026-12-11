@@ -69,6 +69,22 @@ impl CoreWindow {
         p95_nearest_rank(&werte)
     }
 
+    /// `None`, bis 30 Werte da sind; dann der Median (Mittel der beiden
+    /// mittleren Werte). Nur Diagnose (Bench `denoise_pass_*`, N5 Task 8).
+    pub fn p50(&self) -> Option<f64> {
+        if self.werte.len() < CORE_WINDOW {
+            return None;
+        }
+        let mut v: Vec<f64> = self.werte.iter().copied().collect();
+        v.sort_by(f64::total_cmp);
+        let i = v.len() / 2;
+        Some(if v.len().is_multiple_of(2) {
+            (v[i - 1] + v[i]) / 2.0
+        } else {
+            v[i]
+        })
+    }
+
     /// Leert das Fenster (Stufe an/aus, Proxygroesse oder DPR geaendert).
     pub fn invalidate(&mut self) {
         self.werte.clear();
@@ -166,6 +182,11 @@ impl GpuTimer {
     /// `None`, bis 30 Werte da sind; p95 nach naechstem Rang ueber die letzten 30.
     pub fn core_p95(&self) -> Option<f64> {
         self.fenster.core_p95()
+    }
+
+    /// Median der letzten 30 Werte (`CoreWindow::p50`), nur Diagnose.
+    pub fn p50(&self) -> Option<f64> {
+        self.fenster.p50()
     }
 
     /// Leert das Fenster und verwirft Messungen, die noch unterwegs sind.

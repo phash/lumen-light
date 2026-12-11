@@ -364,3 +364,45 @@ fn n3_datei_mit_masken_unveraendert() {
     assert_eq!(gelesen, datei);
     assert_eq!(lumen_sidecar::to_bytes(&gelesen), bytes);
 }
+
+// --- N5: Entrauschen Farbe/Detail (optional, Ruling 6) ---
+
+#[test]
+fn n4_datei_ohne_desktop_felder() {
+    // Eine N4-Begleitdatei kennt die zwei Felder nicht: Standardwerte 0 / 0,5,
+    // weder defekt noch „neuer“.
+    let p = mit(|v| {
+        let adj = v["editState"]["adjustments"].as_object_mut().unwrap();
+        assert!(adj.remove("noiseReductionColor").is_some());
+        assert!(adj.remove("noiseReductionDetail").is_some());
+    });
+    let Parsed::Ok(f) = p else { panic!("{p:?}") };
+    assert_eq!(f.edit_state.adjustments.noise_reduction_color, 0.0);
+    assert_eq!(f.edit_state.adjustments.noise_reduction_detail, 0.5);
+    // Geschrieben wird mit beiden Feldern.
+    let wieder: Value = serde_json::from_slice(&lumen_sidecar::to_bytes(&f)).unwrap();
+    assert_eq!(
+        wieder["editState"]["adjustments"]["noiseReductionColor"],
+        0.0
+    );
+    assert_eq!(
+        wieder["editState"]["adjustments"]["noiseReductionDetail"],
+        0.5
+    );
+}
+
+#[test]
+fn desktop_felder_gelesen_und_geprueft() {
+    let p = mit(|v| {
+        v["editState"]["adjustments"]["noiseReductionColor"] = json!(0.7);
+        v["editState"]["adjustments"]["noiseReductionDetail"] = json!(0.2);
+    });
+    let Parsed::Ok(f) = p else { panic!("{p:?}") };
+    assert_eq!(f.edit_state.adjustments.noise_reduction_color, 0.7);
+    assert_eq!(f.edit_state.adjustments.noise_reduction_detail, 0.2);
+    // Ausserhalb 0..1 lehnt `validate` ab wie bei jedem Regler.
+    for bad in [1.5, -0.1] {
+        let p = mit(|v| v["editState"]["adjustments"]["noiseReductionDetail"] = json!(bad));
+        assert!(ist_defekt(&p), "{bad}: {p:?}");
+    }
+}

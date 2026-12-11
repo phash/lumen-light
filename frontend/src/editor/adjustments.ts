@@ -21,6 +21,11 @@ export type AdjustmentKey =
   | "highlightRecovery"
   | "localContrast";
 
+/** N5: Regler, die nur die Desktop-App rendert. Optional im Wire-Typ (alte
+ *  Edit-States/Presets bleiben gueltig), nie in `ADJUSTMENTS` (`webgl.ts`
+ *  sucht sonst Uniforms, die es nicht gibt). */
+export type DesktopAdjustmentKey = "noiseReductionColor" | "noiseReductionDetail";
+
 export type ScalarAdjustments = Record<AdjustmentKey, number>;
 
 // HSL: 8 Farbtonbereiche x 3 Achsen, Single Source of Truth fuer Backend +
@@ -96,6 +101,9 @@ export function explicitProcessVersion(value: unknown): ProcessVersion | undefin
 }
 
 export type Adjustments = ScalarAdjustments & {
+  // N5: nur Desktop; fehlend = Standard (0 bzw. 0.5).
+  readonly noiseReductionColor?: number;
+  readonly noiseReductionDetail?: number;
   readonly processVersion: ProcessVersion;
   // null = HSL inaktiv (Speicher-Optimierung im Backend-JSONB).
   readonly hsl: HslAdjustments | null;
@@ -105,8 +113,8 @@ export type Adjustments = ScalarAdjustments & {
 
 export type AdjustmentGroup = "Licht" | "Farbe" | "Detail";
 
-export interface AdjustmentDefinition {
-  readonly key: AdjustmentKey;
+export interface AdjustmentDefinition<K extends string = AdjustmentKey> {
+  readonly key: K;
   readonly label: string;
   readonly group: AdjustmentGroup;
   readonly min: number;
@@ -149,11 +157,22 @@ export const ADJUSTMENTS: ReadonlyArray<AdjustmentDefinition> = [
     tooltip: "Mid-Frequenz-Kontrast. Positiv hebt Hauttextur und Wolkenstruktur, negativ glättet (Soft-Look). RawTherapee-Clarity-äquivalent." },
 ] as const;
 
-const ADJUSTMENT_BY_KEY: ReadonlyMap<AdjustmentKey, AdjustmentDefinition> = new Map(
-  ADJUSTMENTS.map((a) => [a.key, a]),
-);
+/** N5: die zwei Desktop-Regler (Gruppe "Detail"). Das Web rendert sie nicht. */
+export const DESKTOP_ADJUSTMENTS: ReadonlyArray<AdjustmentDefinition<DesktopAdjustmentKey>> = [
+  { key: "noiseReductionColor",  label: "Farbe",  group: "Detail", min: 0, max: 1, step: 0.01, default: 0,
+    tooltip: "Entfernt Farbrauschen (bunte Flecken), ohne Kanten zu verschmieren." },
+  { key: "noiseReductionDetail", label: "Detail", group: "Detail", min: 0, max: 1, step: 0.01, default: 0.5,
+    tooltip: "Schützt feine Strukturen beim Luminanz-Entrauschen. Höher = mehr Detail, aber auch mehr Restrauschen. Wirkt nur mit Luminanz über 0." },
+] as const;
 
-export function getAdjustment(key: AdjustmentKey): AdjustmentDefinition {
+type AnyAdjustmentKey = AdjustmentKey | DesktopAdjustmentKey;
+
+const ADJUSTMENT_BY_KEY: ReadonlyMap<AnyAdjustmentKey, AdjustmentDefinition<AnyAdjustmentKey>> = new Map<
+  AnyAdjustmentKey,
+  AdjustmentDefinition<AnyAdjustmentKey>
+>([...ADJUSTMENTS, ...DESKTOP_ADJUSTMENTS].map((a) => [a.key, a]));
+
+export function getAdjustment(key: AnyAdjustmentKey): AdjustmentDefinition<AnyAdjustmentKey> {
   const def = ADJUSTMENT_BY_KEY.get(key);
   if (!def) throw new Error(`Unbekanntes Adjustment: ${key}`);
   return def;
@@ -164,8 +183,13 @@ export function defaultAdjustments(): Adjustments {
   for (const a of ADJUSTMENTS) {
     result[a.key] = a.default;
   }
+  const desktop = {} as Record<DesktopAdjustmentKey, number>;
+  for (const a of DESKTOP_ADJUSTMENTS) {
+    desktop[a.key] = a.default;
+  }
   return {
     ...result,
+    ...desktop,
     processVersion: CURRENT_PROCESS_VERSION,
     hsl: null,
     toneCurve: null,
@@ -213,17 +237,17 @@ export function isHslNeutral(hsl: HslAdjustments | null): boolean {
   return true;
 }
 
-export function clampAdjustment(key: AdjustmentKey, value: number): number {
+export function clampAdjustment(key: AnyAdjustmentKey, value: number): number {
   const def = getAdjustment(key);
   if (Number.isNaN(value)) return def.default;
   return Math.max(def.min, Math.min(def.max, value));
 }
 
-export function isAtDefault(key: AdjustmentKey, value: number): boolean {
+export function isAtDefault(key: AnyAdjustmentKey, value: number): boolean {
   return Math.abs(value - getAdjustment(key).default) < 1e-4;
 }
 
-export function formatAdjustmentValue(key: AdjustmentKey, value: number): string {
+export function formatAdjustmentValue(key: AnyAdjustmentKey, value: number): string {
   if (key === "exposure") {
     return (value >= 0 ? "+" : "") + value.toFixed(2);
   }

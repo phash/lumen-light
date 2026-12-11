@@ -9,12 +9,16 @@ use lumen_core::adjustments::Adjustments;
 use lumen_core::tone_curve::{TONE_CURVE_LUT_SIZE, compute_tone_curve_lut};
 use wgpu::util::DeviceExt;
 
+use crate::denoise::{DENOISE_LEVELS, DenoiseKey, level_uniforms};
+use crate::denoise_pass::{self, DenoisePipelines, SCRATCH_POOL, Scratch};
+use crate::detail::{DETAIL_CACHE_FORMAT, DetailFilter, DetailKey, detail_cache_size};
 use crate::device::{Gpu, SourceTexture};
 use crate::error::GpuError;
-use crate::mask_effect::{Lookup, MASK_EFFECT_FORMAT, MaskEffectCache, MaskEffectKey, half_to_f32};
+use crate::lru::{Lookup, Lru};
+use crate::mask_effect::{MASK_EFFECT_FORMAT, MaskEffectCache, MaskEffectKey, half_to_f32};
 use crate::masks::{Masks, pack_masks};
 use crate::params::{DevelopParams, Geo, HslLut, Uniforms, output_size};
-use crate::shader::{develop_wgsl, mask_effect_wgsl};
+use crate::shader::{detail_cache_wgsl, develop_wgsl_for, mask_effect_wgsl};
 use crate::timer::GpuTimer;
 use crate::variant::Variant;
 
@@ -133,8 +137,8 @@ fn develop_pipeline(
     })
 }
 
-/// Bind-Group-Layout-Eintraege von Develop (Bindungen 0..=8).
-fn develop_eintraege() -> [wgpu::BindGroupLayoutEntry; 9] {
+/// Bind-Group-Layout-Eintraege von Develop (Bindungen 0..=9).
+fn develop_eintraege(detail: DetailFilter) -> [wgpu::BindGroupLayoutEntry; 10] {
     let uniform = |binding, visibility, size: usize| wgpu::BindGroupLayoutEntry {
         binding,
         visibility,
@@ -176,7 +180,7 @@ fn develop_eintraege() -> [wgpu::BindGroupLayoutEntry; 9] {
             std::mem::size_of::<Geo>(),
         ),
         // Masken: nur der Masken-Pass liest sie; Develop prueft seit E3 (a)
-        // den Schalter `mask_effect_on` in Bindung 0 statt `counts`.
+        // das Bit `flag::MASK_EFFECT` in Bindung 0 statt `counts`.
         uniform(6, fragment, std::mem::size_of::<Masks>()),
         // Raster-Naht (N4): Platzhalter, nicht gelesen.
         textur(7, filterbar, wgpu::TextureViewDimension::D2Array),
@@ -186,13 +190,23 @@ fn develop_eintraege() -> [wgpu::BindGroupLayoutEntry; 9] {
             wgpu::TextureSampleType::Float { filterable: false },
             wgpu::TextureViewDimension::D2,
         ),
+        // Detail-Cache (N5 Task 3, Rgba32Float): filterbar nur mit
+        // FLOAT32_FILTERABLE (Hardware-Bilinear, Task 8b), sonst textureLoad
+        // mit eigener bilinearer Interpolation.
+        textur(
+            9,
+            wgpu::TextureSampleType::Float {
+                filterable: detail.filterable(),
+            },
+            wgpu::TextureViewDimension::D2,
+        ),
     ]
 }
 
 /// Eintraege des Masken-Passes: dieselben Bindungen 2, 5, 6, 7 wie Develop
 /// (gemeinsamer Deklarationsblock `shared.wgsl`).
 fn masken_eintraege() -> Vec<wgpu::BindGroupLayoutEntry> {
-    develop_eintraege()
+    develop_eintraege(DetailFilter::Load4)
         .into_iter()
         .filter(|e| matches!(e.binding, 2 | 5 | 6 | 7))
         .collect()
@@ -246,6 +260,105 @@ fn masken_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout) -> wgpu
     })
 }
 
+/// Layouts des Detail-Cache-Passes: Bindung 0 = Eingangstextur (Quelle,
+/// ab Task 6 auch das Entrauschen-Ergebnis), nur `textureLoad`.
+fn detail_layouts(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::PipelineLayout) {
+    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("detail-cache-bgl"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        }],
+    });
+    let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("detail-cache-pl"),
+        bind_group_layouts: &[Some(&bgl)],
+        immediate_size: 0,
+    });
+    (bgl, pl)
+}
+
+/// Pipeline `detail-cache` (`detail_cache_wgsl`, Ziel `DETAIL_CACHE_FORMAT`,
+/// ohne Blending). Eine je `Developer`, keine Variante.
+fn detail_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout) -> wgpu::RenderPipeline {
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("detail_cache.wgsl"),
+        source: wgpu::ShaderSource::Wgsl(detail_cache_wgsl().into()),
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("detail-cache"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: &module,
+            entry_point: Some("vs_detail"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &module,
+            entry_point: Some("fs_detail"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: DETAIL_CACHE_FORMAT,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+/// Nur fuer `tests/shader_stats.rs` (Variante `detail-cache`): baut genau
+/// die Pipeline des Detail-Cache-Passes, keine Develop-Pipeline.
+#[doc(hidden)]
+pub fn __build_detail_cache_pipeline(gpu: &Gpu) -> wgpu::RenderPipeline {
+    let (_, pl) = detail_layouts(&gpu.device);
+    detail_pipeline(&gpu.device, &pl)
+}
+
+/// Nur fuer `tests/shader_stats.rs` (Variante `denoise`): baut genau die
+/// fuenf Pipelines des Entrauschen-Vorpasses, keine Develop-Pipeline.
+#[doc(hidden)]
+pub fn __build_denoise_pipelines(gpu: &Gpu) {
+    let (_, pl) = denoise_pass::layouts(&gpu.device);
+    let _ = denoise_pass::pipelines(&gpu.device, &pl);
+}
+
+/// Detail-Cache-Textur zur Quellgroesse `size`, je Seite um `DETAIL_BORDER`
+/// erweitert (Task 8b; `RENDER_ATTACHMENT` fuer den Pass, `TEXTURE_BINDING`
+/// fuer Develop, `COPY_SRC` fuer den Test-Readback).
+fn detail_textur(gpu: &Gpu, size: [u32; 2]) -> (wgpu::Texture, wgpu::TextureView) {
+    let [w, h] = detail_cache_size(size);
+    let t = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("detail-cache"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: DETAIL_CACHE_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let v = t.create_view(&wgpu::TextureViewDescriptor::default());
+    (t, v)
+}
+
 /// Nur fuer `tests/shader_stats.rs` (Variante `mask-effect`): baut genau
 /// die Pipeline des Masken-Passes, keine Develop-Pipeline.
 #[doc(hidden)]
@@ -278,18 +391,19 @@ fn wirkungs_textur(gpu: &Gpu, size: [u32; 2]) -> (wgpu::Texture, wgpu::TextureVi
     (t, v)
 }
 
-/// Teilt die Zeitstempel eines Frames auf: laeuft der Masken-Pass, misst er
-/// den Anfang und Develop das Ende, sonst Develop beide (Task 10).
+/// Teilt die Zeitstempel eines Frames auf: laeuft ein Vorpass (Entrauschen,
+/// Detail-Cache, Masken-Pass), misst der erste aufgezeichnete den Anfang und
+/// Develop das Ende, sonst Develop beide (N4 Task 10, N5 Tasks 3 und 6).
 #[allow(clippy::type_complexity)]
 fn zeitstempel_teilen(
     writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
-    masken_pass: bool,
+    vorpass: bool,
 ) -> (
     Option<wgpu::RenderPassTimestampWrites<'_>>,
     Option<wgpu::RenderPassTimestampWrites<'_>>,
 ) {
     match writes {
-        Some(w) if masken_pass => (
+        Some(w) if vorpass => (
             Some(wgpu::RenderPassTimestampWrites {
                 query_set: w.query_set,
                 beginning_of_pass_write_index: w.beginning_of_pass_write_index,
@@ -452,6 +566,20 @@ struct LutState {
 /// Textur in Zielgroesse, nur wenn Masken, Crop/Begradigen oder Zielgroesse
 /// sich geaendert haben (`MaskEffectCache`, zwei Eintraege); der Develop-Pass
 /// liest sie an Bindung 8.
+///
+/// Detail (N5 Task 3): mit Schaerfen oder lokalem Kontrast rendert der Pass
+/// `detail-cache` vor dem Masken-Pass `avg4`/`gauss5x5(Y)` der Quelle in eine
+/// `Rgba32Float`-Textur in Quellgroesse plus 2 Texel Rand je Seite (Task 8b),
+/// nur bei neuer Quelle oder Groesse (`Lru<DetailKey, _>`, zwei Eintraege);
+/// Develop liest sie an Bindung 9 bilinear (Hardware mit
+/// `FLOAT32_FILTERABLE`, sonst 4 `textureLoad`, `DetailFilter`).
+///
+/// Entrauschen (N5 Task 6): mit aktivem Entrauschen und Rauschmodell rechnet
+/// der Starlet-Vorpass (`denoise-h1` … `denoise-compose`) vor allen anderen
+/// Paessen die Quelle in `denoised` (`Rgba16Float`, Quellgroesse), nur bei
+/// neuem Schluessel (`Lru<DenoiseKey, _>`, zwei Eintraege). `denoised`
+/// ersetzt die Quelle an Bindung 1 und im Detail-Cache; Bypass bindet immer
+/// die Quelle.
 pub struct Developer {
     /// Develop-Pipelines im Ausgabeformat, Index `Variant::index()`.
     /// `None` = (noch) nicht gebaut; dann rendert die Uber-Variante.
@@ -468,6 +596,10 @@ pub struct Developer {
     pipeline_layout: wgpu::PipelineLayout,
     /// Bindungsnummern des Layouts (`__layout_bindings`).
     layout_bindings: Vec<u32>,
+    /// Leseweg des Detail-Caches (Task 8b): Hardware-Bilinear mit
+    /// `FLOAT32_FILTERABLE`, sonst 4 `textureLoad`. Bestimmt Quelle und
+    /// Layout (Bindung 9 filterbar) aller Develop-Pipelines.
+    detail_filter: DetailFilter,
     /// Nur Tests/Statistik: immer genau diese Variante (`__with_variant`,
     /// `__with_overrides`, `__from_wgsl`).
     forced: Option<Variant>,
@@ -475,6 +607,9 @@ pub struct Developer {
     last_variant: AtomicUsize,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    /// `anisotropy_clamp` und `mipmap_filter` aus dem Deskriptor von
+    /// `sampler` (`__sampler_desc`; `wgpu::Sampler` gibt ihn nicht heraus).
+    sampler_desc: (u16, wgpu::MipmapFilterMode),
     uniforms: wgpu::Buffer,
     /// Geometrie (`Geo`, Binding 5, Vertex + Fragment).
     geo: wgpu::Buffer,
@@ -512,6 +647,34 @@ pub struct Developer {
     mask_cache: Mutex<MaskEffectCache<(wgpu::Texture, wgpu::TextureView)>>,
     /// Aufgezeichnete Masken-Paesse seit `new` (`__mask_passes`).
     mask_passes: AtomicU64,
+    /// Layout des Detail-Cache-Passes (Bindung 0 = Eingangstextur).
+    detail_bgl: wgpu::BindGroupLayout,
+    detail_pipeline_layout: wgpu::PipelineLayout,
+    /// Pipeline `detail-cache`; `new` baut sie sofort, die Test-
+    /// Konstruktoren beim ersten Fehlschlag (wie `mask_pipeline`).
+    detail_pipeline: OnceLock<wgpu::RenderPipeline>,
+    /// 1x1-`Rgba32Float`-Nullplatzhalter fuer Bindung 9 ohne Detail.
+    _detail_placeholder: wgpu::Texture,
+    detail_placeholder_view: wgpu::TextureView,
+    /// Detail-Cache-Texturen je Schluessel (LRU, zwei Eintraege).
+    detail_cache: Mutex<Lru<DetailKey, (wgpu::Texture, wgpu::TextureView)>>,
+    /// Aufgezeichnete Detail-Cache-Paesse seit `new` (`__detail_passes`).
+    detail_passes: AtomicU64,
+    /// Layout des Entrauschen-Vorpasses (Uniform + drei Texturen).
+    denoise_bgl: wgpu::BindGroupLayout,
+    denoise_pipeline_layout: wgpu::PipelineLayout,
+    /// Pipelines des Vorpasses; `new` baut sie sofort, die Test-
+    /// Konstruktoren beim ersten Fehlschlag (wie `mask_pipeline`).
+    denoise_pipelines: OnceLock<DenoisePipelines>,
+    /// Stufen-Uniforms (`DenoiseLevel`), je Stufe ein Puffer.
+    denoise_levels: [wgpu::Buffer; DENOISE_LEVELS],
+    /// Zwischenpuffer je Groesse, zuletzt benutzter hinten
+    /// (hoechstens `SCRATCH_POOL`).
+    denoise_pool: Mutex<Vec<Scratch>>,
+    /// `denoised` je Schluessel (LRU, zwei Eintraege).
+    denoise_cache: Mutex<Lru<DenoiseKey, (wgpu::Texture, wgpu::TextureView)>>,
+    /// Aufgezeichnete Vorpaesse (je elf Paesse) seit `new` (`__denoise_passes`).
+    denoise_passes: AtomicU64,
     /// Passes im Zeitbereich des letzten `render_timed`.
     last_pass_labels: Mutex<Vec<&'static str>>,
 }
@@ -545,6 +708,41 @@ impl Developer {
                 fail: None,
             },
         )
+    }
+
+    /// Nur Tests: wie `new` im Ausgabeformat `Rgba8Unorm` (alle Varianten),
+    /// aber mit erzwungenem Leseweg des Detail-Caches. `Hardware` verlangt
+    /// `FLOAT32_FILTERABLE` am Geraet (sonst Panik).
+    #[doc(hidden)]
+    pub fn __with_detail_filter(gpu: &Gpu, filter: DetailFilter) -> Developer {
+        Self::build_mit(
+            gpu,
+            READBACK_FORMAT,
+            Bau::Alle {
+                gate: None,
+                fail: None,
+            },
+            filter,
+        )
+    }
+
+    /// Nur Tests: wie `__from_wgsl`, mit erzwungenem Leseweg (Layout von
+    /// Bindung 9 passend zu `filter`).
+    #[doc(hidden)]
+    pub fn __from_wgsl_with_filter(gpu: &Gpu, wgsl: &str, filter: DetailFilter) -> Developer {
+        Self::build_mit(gpu, READBACK_FORMAT, Bau::Quelle(wgsl), filter)
+    }
+
+    /// Nur Tests: Leseweg des Detail-Caches.
+    #[doc(hidden)]
+    pub fn __detail_filter(&self) -> DetailFilter {
+        self.detail_filter
+    }
+
+    /// Nur Tests: ob Bindung 9 im Layout filterbar ist.
+    #[doc(hidden)]
+    pub fn __detail_cache_filterable(&self) -> bool {
+        self.detail_filter.filterable()
     }
 
     /// Nur Tests/Bench: wartet, bis der Thread `lumen-pipelines` fertig ist
@@ -663,17 +861,36 @@ impl Developer {
         Variant::ALL[self.last_variant.load(Ordering::Relaxed)]
     }
 
+    /// `build_mit` mit dem Leseweg nach den Geraete-Features.
     fn build(gpu: &Gpu, out_format: wgpu::TextureFormat, bau: Bau<'_>) -> Developer {
+        let filter = DetailFilter::for_features(gpu.device.features());
+        Self::build_mit(gpu, out_format, bau, filter)
+    }
+
+    fn build_mit(
+        gpu: &Gpu,
+        out_format: wgpu::TextureFormat,
+        bau: Bau<'_>,
+        detail_filter: DetailFilter,
+    ) -> Developer {
+        assert!(
+            detail_filter == DetailFilter::Load4
+                || gpu
+                    .device
+                    .features()
+                    .contains(wgpu::Features::FLOAT32_FILTERABLE),
+            "Hardware-Bilinear auf dem Detail-Cache braucht FLOAT32_FILTERABLE"
+        );
         let device = &gpu.device;
         let quelle = match bau {
             Bau::Quelle(wgsl) => wgsl.to_owned(),
-            _ => develop_wgsl(),
+            _ => develop_wgsl_for(detail_filter),
         };
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("develop.wgsl"),
             source: wgpu::ShaderSource::Wgsl(quelle.into()),
         });
-        let entries = develop_eintraege();
+        let entries = develop_eintraege(detail_filter);
         let layout_bindings = entries.iter().map(|e| e.binding).collect();
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("develop-bgl"),
@@ -690,9 +907,18 @@ impl Developer {
         let mut forced = None;
         let (mask_bgl, mask_pipeline_layout) = masken_layouts(device);
         let mask_pipeline = OnceLock::new();
+        let (detail_bgl, detail_pipeline_layout) = detail_layouts(device);
+        let detail_pipeline_slot = OnceLock::new();
+        let (denoise_bgl, denoise_pipeline_layout) = denoise_pass::layouts(device);
+        let denoise_pipelines = OnceLock::new();
         if matches!(bau, Bau::Alle { .. }) {
+            // Entrauschen ebenso synchron (Plan Task 6), keine Variante.
+            let _ =
+                denoise_pipelines.set(denoise_pass::pipelines(device, &denoise_pipeline_layout));
             // Eine Pipeline, billig: sofort wie Uber (Spec „Masken-Pass“).
             let _ = mask_pipeline.set(masken_pipeline(device, &mask_pipeline_layout));
+            // Detail-Cache ebenso synchron, keine Variante (Plan Task 3).
+            let _ = detail_pipeline_slot.set(detail_pipeline(device, &detail_pipeline_layout));
         }
         match bau {
             Bau::Alle { gate, fail } => {
@@ -750,8 +976,9 @@ impl Developer {
                 forced = Some(Variant::UBER);
             }
         }
-        // Wie WebGL: CLAMP_TO_EDGE, LINEAR fuer Min- und Mag-Filter, keine Mipmaps.
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        // Wie WebGL: CLAMP_TO_EDGE, LINEAR fuer Min- und Mag-Filter, keine
+        // Mipmaps, keine Anisotropie (Detail-Cache-Paritaet, N5 Task 3).
+        let sampler_deskriptor = wgpu::SamplerDescriptor {
             label: Some("develop-sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
@@ -760,13 +987,17 @@ impl Developer {
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
-        });
+        };
+        let sampler_desc = (
+            sampler_deskriptor.anisotropy_clamp,
+            sampler_deskriptor.mipmap_filter,
+        );
+        let sampler = device.create_sampler(&sampler_deskriptor);
         let uniforms = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("develop-uniforms"),
-            contents: bytemuck::bytes_of(&Uniforms::new(
-                &DevelopParams::from_adjustments(&Adjustments::new_image()),
-                [1, 1],
-            )),
+            contents: bytemuck::bytes_of(&Uniforms::new(&DevelopParams::from_adjustments(
+                &Adjustments::new_image(),
+            ))),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let geo = device.create_buffer(&wgpu::BufferDescriptor {
@@ -852,6 +1083,28 @@ impl Developer {
         );
         let effect_placeholder_view =
             effect_placeholder.create_view(&wgpu::TextureViewDescriptor::default());
+        // Detail-Cache ohne Detail: 1x1 Rgba32Float mit 0 (16 Byte).
+        let detail_placeholder = device.create_texture_with_data(
+            &gpu.queue,
+            &wgpu::TextureDescriptor {
+                label: Some("detail-cache-platzhalter"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: DETAIL_CACHE_FORMAT,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            &[0; 16],
+        );
+        let detail_placeholder_view =
+            detail_placeholder.create_view(&wgpu::TextureViewDescriptor::default());
         let mask_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("mask-effect-bg"),
             layout: &mask_bgl,
@@ -883,6 +1136,7 @@ impl Developer {
             module,
             pipeline_layout,
             layout_bindings,
+            detail_filter,
             upload_state: Mutex::new(UploadState::default()),
             _raster: raster,
             raster_view,
@@ -890,6 +1144,7 @@ impl Developer {
             last_variant: AtomicUsize::new(Variant::UBER.index()),
             layout,
             sampler,
+            sampler_desc,
             uniforms,
             geo,
             masks,
@@ -907,21 +1162,342 @@ impl Developer {
             effect_placeholder_view,
             mask_cache: Mutex::new(MaskEffectCache::default()),
             mask_passes: AtomicU64::new(0),
+            detail_bgl,
+            detail_pipeline_layout,
+            detail_pipeline: detail_pipeline_slot,
+            _detail_placeholder: detail_placeholder,
+            detail_placeholder_view,
+            detail_cache: Mutex::new(Lru::default()),
+            detail_passes: AtomicU64::new(0),
+            denoise_bgl,
+            denoise_pipeline_layout,
+            denoise_pipelines,
+            denoise_levels: denoise_pass::stufen_puffer(device),
+            denoise_pool: Mutex::new(Vec::new()),
+            denoise_cache: Mutex::new(Lru::default()),
+            denoise_passes: AtomicU64::new(0),
             last_pass_labels: Mutex::new(Vec::new()),
         }
     }
 
-    /// Verwirft alle Masken-Wirkungs-Texturen; der naechste Render mit
-    /// Masken rendert sie neu. Fuer die App nach der Neuanlage der Ziele
-    /// (OOM); bei Geraeteverlust leert `render*` den Cache selbst.
-    pub fn invalidate_mask_effects(&self) {
+    /// Verwirft alle gecachten Vorpass-Texturen (Masken-Wirkung,
+    /// Detail-Cache, `denoised`) und die Entrauschen-Zwischenpuffer; der
+    /// naechste Render rechnet sie neu. Fuer die App nach der Neuanlage der
+    /// Ziele (OOM); bei Geraeteverlust leert `render*` die Caches selbst.
+    pub fn invalidate_caches(&self) {
         sperre(&self.mask_cache).clear();
+        sperre(&self.detail_cache).clear();
+        sperre(&self.denoise_cache).clear();
+        sperre(&self.denoise_pool).clear();
     }
 
-    /// `check_lost`; bei Verlust auch den Masken-Cache leeren.
+    /// Nur Tests/Bench: aufgezeichnete Entrauschen-Vorpaesse seit `new`
+    /// (ein Vorpass = elf Paesse).
+    #[doc(hidden)]
+    pub fn __denoise_passes(&self) -> u64 {
+        self.denoise_passes.load(Ordering::Relaxed)
+    }
+
+    /// Nur Tests: belegte Eintraege des Entrauschen-Caches.
+    #[doc(hidden)]
+    pub fn __denoise_cache_entries(&self) -> usize {
+        sperre(&self.denoise_cache).len()
+    }
+
+    /// Nur Tests: liest `denoised` der Groesse `size` (juengster Eintrag) als
+    /// f32 zurueck, Zeilen von oben. `None` ohne Eintrag oder bei einem
+    /// Fehler. Wartet auf die GPU.
+    #[doc(hidden)]
+    pub fn __read_denoised(&self, gpu: &Gpu, size: [u32; 2]) -> Option<Vec<[f32; 4]>> {
+        let texture = sperre(&self.denoise_cache).newest_of_size(size)?.0.clone();
+        lies_half(gpu, &texture)
+    }
+
+    /// Nur Tests (Qualitaet, Paritaet): rechnet nur den Entrauschen-Vorpass
+    /// auf `src` mit `p` (ueber den Cache) und liest `denoised` zurueck.
+    /// `None`, wenn `p` kein Entrauschen verlangt (Bypass, Regler unter der
+    /// Schwelle, kein Rauschmodell) oder bei einem Fehler. Wartet auf die GPU.
+    #[doc(hidden)]
+    pub fn __denoise_only(
+        &self,
+        gpu: &Gpu,
+        src: &SourceTexture,
+        p: &DevelopParams,
+    ) -> Option<Vec<[f32; 4]>> {
+        let key = DenoiseKey::new(p, src)?;
+        let e = self.entrauschen_suchen(gpu, p, Some(key)).ok()??;
+        if e.fehlschlag {
+            let mut encoder = gpu
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("denoise-only"),
+                });
+            self.entrauschen_aufzeichnen(gpu, &mut encoder, src, &e.view, None);
+            gpu.queue.submit([encoder.finish()]);
+        }
+        lies_half(gpu, &e.texture)
+    }
+
+    /// Nur Bench (Diagnose `denoise_pass_*`, Plan Task 8): zeichnet nur den
+    /// Entrauschen-Vorpass von `src` mit `p` auf, mit Zeitstempeln im
+    /// naechsten freien Platz von `timer` (Anfang `denoise-h1`, Ende
+    /// `denoise-compose`). Gleiche Semantik wie `render_timed`: sind alle
+    /// Plaetze unterwegs, laeuft der Vorpass ungemessen; es wird nie
+    /// gewartet, das Ergebnis holt `GpuTimer::poll_results`. Rechnet den
+    /// Vorpass immer, auch wenn `denoised` fuer `p` schon im Cache liegt (dann
+    /// in denselben Eintrag, gleiche Pixel). Ohne Entrauschen (Bypass, Regler
+    /// unter der Schwelle, kein Rauschmodell) passiert nichts.
+    #[doc(hidden)]
+    pub fn __time_denoise_only(
+        &self,
+        gpu: &Gpu,
+        src: &SourceTexture,
+        p: &DevelopParams,
+        timer: &mut GpuTimer,
+    ) -> Result<(), GpuError> {
+        use crate::lru::CacheKey;
+        self.verlust_pruefen(gpu)?;
+        let Some(key) = DenoiseKey::new(p, src) else {
+            return Ok(());
+        };
+        let size = key.size();
+        let Some(e) = self.entrauschen_suchen(gpu, p, Some(key))? else {
+            return Ok(());
+        };
+        if !e.fehlschlag {
+            // Treffer: Stufen-Uniforms und Puffersatz trotzdem fuer genau
+            // diese Quelle und diese Regler.
+            self.puffersatz_sichern(gpu, size)?;
+            let Some(model) = p.noise.as_ref() else {
+                unreachable!("DenoiseKey ohne Rauschmodell")
+            };
+            let levels = level_uniforms(model, size[0].max(size[1]), &p.adjustments);
+            denoise_pass::schreibe_stufen(gpu, &self.denoise_levels, &levels);
+        }
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("denoise-timed"),
+            });
+        let platz = timer.freier_platz();
+        let writes = platz.map(|i| timer.timestamp_writes(i));
+        self.entrauschen_aufzeichnen(gpu, &mut encoder, src, &e.view, writes);
+        if let Some(i) = platz {
+            timer.resolve(i, &mut encoder);
+        }
+        gpu.queue.submit([encoder.finish()]);
+        if let Some(i) = platz {
+            timer.submitted(i);
+        }
+        Ok(())
+    }
+
+    /// Legt den Puffersatz der Groesse `size` an, falls er nicht im Pool
+    /// liegt (OOM-Bereich wie `entrauschen_suchen`), und schiebt ihn nach
+    /// hinten (zuletzt benutzt).
+    fn puffersatz_sichern(&self, gpu: &Gpu, size: [u32; 2]) -> Result<(), GpuError> {
+        let mut pool = sperre(&self.denoise_pool);
+        let sc = match pool.iter().position(|sc| sc.size == size) {
+            Some(j) => pool.remove(j),
+            None => {
+                let bereich = gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+                let sc = Scratch::new(gpu, size);
+                if let Some(e) = pollster::block_on(bereich.pop()) {
+                    return Err(GpuError::OutOfMemory(e.to_string()));
+                }
+                if pool.len() >= SCRATCH_POOL {
+                    pool.remove(0);
+                }
+                sc
+            }
+        };
+        pool.push(sc);
+        Ok(())
+    }
+
+    /// Sucht `denoised` fuer `key`. Bei einem Fehlschlag legt sie die Textur
+    /// (bzw. nimmt die verdraengte gleicher Groesse) und den Puffersatz der
+    /// Groesse an, beides in einem `OutOfMemory`-Bereich: scheitert die
+    /// Anlage, kommt `GpuError::OutOfMemory` und Cache und Pool bleiben wie
+    /// sie waren. Danach sind die Stufen-Uniforms beschrieben; der Aufrufer
+    /// zeichnet die Paesse mit `entrauschen_aufzeichnen` auf.
+    fn entrauschen_suchen(
+        &self,
+        gpu: &Gpu,
+        p: &DevelopParams,
+        key: Option<DenoiseKey>,
+    ) -> Result<Option<Entrauscht>, GpuError> {
+        use crate::lru::CacheKey;
+        let Some(key) = key else {
+            return Ok(None);
+        };
+        let mut cache = sperre(&self.denoise_cache);
+        let i = match cache.lookup(&key) {
+            Lookup::Hit(i) => {
+                let Some((texture, view)) = cache.value(i) else {
+                    unreachable!("Treffer ohne Eintrag")
+                };
+                return Ok(Some(Entrauscht {
+                    texture: texture.clone(),
+                    view: view.clone(),
+                    fehlschlag: false,
+                }));
+            }
+            Lookup::Miss(i) => i,
+        };
+        let size = key.size();
+        let wiederverwenden = cache.key(i).is_some_and(|k| k.size() == size);
+        let mut pool = sperre(&self.denoise_pool);
+        let im_pool = pool.iter().position(|sc| sc.size == size);
+        let (neu_textur, neu_satz) = if wiederverwenden && im_pool.is_some() {
+            (None, None)
+        } else {
+            let bereich = gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+            let t = (!wiederverwenden).then(|| denoise_pass::denoised_textur(gpu, size));
+            let sc = im_pool.is_none().then(|| Scratch::new(gpu, size));
+            if let Some(e) = pollster::block_on(bereich.pop()) {
+                return Err(GpuError::OutOfMemory(e.to_string()));
+            }
+            (t, sc)
+        };
+        // Zuletzt benutzter Puffersatz hinten, verdraengt wird vorne.
+        match (neu_satz, im_pool) {
+            (Some(sc), _) => {
+                if pool.len() >= SCRATCH_POOL {
+                    pool.remove(0);
+                }
+                pool.push(sc);
+            }
+            (None, Some(j)) => {
+                let sc = pool.remove(j);
+                pool.push(sc);
+            }
+            (None, None) => unreachable!("Puffersatz fehlt"),
+        }
+        drop(pool);
+        let (texture, view) = match neu_textur {
+            Some(tv) => tv,
+            None => match cache.take(i) {
+                Some((_, tv)) => tv,
+                None => unreachable!("wiederverwendbarer Platz leer"),
+            },
+        };
+        let Some(model) = p.noise.as_ref() else {
+            unreachable!("DenoiseKey ohne Rauschmodell")
+        };
+        let levels = level_uniforms(model, size[0].max(size[1]), &p.adjustments);
+        denoise_pass::schreibe_stufen(gpu, &self.denoise_levels, &levels);
+        cache.store(i, key, (texture.clone(), view.clone()));
+        Ok(Some(Entrauscht {
+            texture,
+            view,
+            fehlschlag: true,
+        }))
+    }
+
+    /// Zeichnet den Vorpass von `src` nach `ziel` auf (nach einem Fehlschlag
+    /// in `entrauschen_suchen`, Puffersatz der Quellgroesse im Pool).
+    fn entrauschen_aufzeichnen(
+        &self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        src: &SourceTexture,
+        ziel: &wgpu::TextureView,
+        timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) -> Vec<&'static str> {
+        let pipelines = self
+            .denoise_pipelines
+            .get_or_init(|| denoise_pass::pipelines(&gpu.device, &self.denoise_pipeline_layout));
+        let pool = sperre(&self.denoise_pool);
+        let Some(sc) = pool.iter().find(|sc| sc.size == [src.width, src.height]) else {
+            unreachable!("Puffersatz der Quellgroesse fehlt")
+        };
+        let res = denoise_pass::Ressourcen {
+            bgl: &self.denoise_bgl,
+            pipelines,
+            levels: &self.denoise_levels,
+            // 1x1 Rgba16Float (Masken-Platzhalter) fuer ungenutzte Bindungen.
+            platzhalter: &self.effect_placeholder_view,
+        };
+        let labels =
+            denoise_pass::encode(gpu, encoder, &res, &src.view, sc, ziel, timestamp_writes);
+        self.denoise_passes.fetch_add(1, Ordering::Relaxed);
+        labels
+    }
+
+    /// `check_lost`; bei Verlust auch die Caches leeren.
     fn verlust_pruefen(&self, gpu: &Gpu) -> Result<(), GpuError> {
-        gpu.check_lost()
-            .inspect_err(|_| self.invalidate_mask_effects())
+        gpu.check_lost().inspect_err(|_| self.invalidate_caches())
+    }
+
+    /// Nur Tests/Bench: aufgezeichnete Detail-Cache-Paesse seit `new`.
+    #[doc(hidden)]
+    pub fn __detail_passes(&self) -> u64 {
+        self.detail_passes.load(Ordering::Relaxed)
+    }
+
+    /// Nur Tests: belegte Eintraege des Detail-Caches.
+    #[doc(hidden)]
+    pub fn __detail_cache_entries(&self) -> usize {
+        sperre(&self.detail_cache).len()
+    }
+
+    /// Nur Tests: `anisotropy_clamp` und `mipmap_filter` des Develop-Samplers.
+    #[doc(hidden)]
+    pub fn __sampler_desc(&self) -> (u16, wgpu::MipmapFilterMode) {
+        self.sampler_desc
+    }
+
+    /// Nur Tests: liest den Detail-Cache zur Quellgroesse `size` (juengster
+    /// Eintrag; Textur `detail_cache_size(size)` mit Rand) als f32 zurueck,
+    /// Zeilen von oben. `None` ohne Eintrag oder
+    /// bei einem Fehler. Wartet auf die GPU.
+    #[doc(hidden)]
+    pub fn __read_detail_cache(&self, gpu: &Gpu, size: [u32; 2]) -> Option<Vec<[f32; 4]>> {
+        let texture = sperre(&self.detail_cache).newest_of_size(size)?.0.clone();
+        let bytes = lies_textur(gpu, &texture, 16)?;
+        Some(
+            bytes
+                .as_chunks::<16>()
+                .0
+                .iter()
+                .map(|t| {
+                    std::array::from_fn(|c| {
+                        f32::from_le_bytes([t[4 * c], t[4 * c + 1], t[4 * c + 2], t[4 * c + 3]])
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    /// Sicht des Detail-Caches fuer `key` (Bindung 9) und, bei einem
+    /// Fehlschlag, das Ziel des Detail-Passes. Ohne Schluessel der
+    /// Platzhalter. Eine verdraengte Textur gleicher Groesse wird
+    /// wiederverwendet.
+    fn detail_wirkung(
+        &self,
+        gpu: &Gpu,
+        key: Option<DetailKey>,
+    ) -> (wgpu::TextureView, Option<wgpu::TextureView>) {
+        use crate::lru::CacheKey;
+        let Some(key) = key else {
+            return (self.detail_placeholder_view.clone(), None);
+        };
+        let mut cache = sperre(&self.detail_cache);
+        match cache.lookup(&key) {
+            Lookup::Hit(i) => match cache.value(i) {
+                Some((_, view)) => (view.clone(), None),
+                None => unreachable!("Treffer ohne Eintrag"),
+            },
+            Lookup::Miss(i) => {
+                let (texture, view) = match cache.take(i) {
+                    Some((alt, wert)) if alt.size() == key.size() => wert,
+                    _ => detail_textur(gpu, key.size()),
+                };
+                cache.store(i, key, (texture, view.clone()));
+                (view.clone(), Some(view))
+            }
+        }
     }
 
     /// Nur Tests/Bench: aufgezeichnete Masken-Paesse seit `new`.
@@ -948,58 +1524,19 @@ impl Developer {
     #[doc(hidden)]
     pub fn __read_mask_effect(&self, gpu: &Gpu, size: [u32; 2]) -> Option<Vec<[f32; 4]>> {
         let texture = sperre(&self.mask_cache).newest_of_size(size)?.0.clone();
-        let [w, h] = size;
-        let row = w * 8;
-        let padded =
-            row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("mask-effect-readback"),
-            size: u64::from(padded) * u64::from(h),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut encoder = gpu
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("mask-effect-readback"),
-            });
-        encoder.copy_texture_to_buffer(
-            texture.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded),
-                    rows_per_image: Some(h),
-                },
-            },
-            texture.size(),
-        );
-        let submission = gpu.queue.submit([encoder.finish()]);
-        let slice = buffer.slice(..);
-        let (tx, rx) = mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
-        });
-        let poll = gpu.device.poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
-            timeout: Some(READBACK_TIMEOUT),
-        });
-        __warte_auf_abbildung(poll, &rx, READBACK_TIMEOUT).ok()?;
-        let mapped = slice.get_mapped_range().ok()?;
-        let mut out = Vec::with_capacity((w * h) as usize);
-        for y in 0..h as usize {
-            let start = y * padded as usize;
-            let zeile = &mapped[start..start + row as usize];
-            for texel in zeile.as_chunks::<8>().0 {
-                out.push(std::array::from_fn(|c| {
-                    half_to_f32(u16::from_le_bytes([texel[2 * c], texel[2 * c + 1]]))
-                }));
-            }
-        }
-        drop(mapped);
-        buffer.unmap();
-        Some(out)
+        let bytes = lies_textur(gpu, &texture, 8)?;
+        Some(
+            bytes
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|t| {
+                    std::array::from_fn(|c| {
+                        half_to_f32(u16::from_le_bytes([t[2 * c], t[2 * c + 1]]))
+                    })
+                })
+                .collect(),
+        )
     }
 
     /// Sicht der Masken-Wirkung fuer `key` (Bindung 8) und, bei einem
@@ -1079,7 +1616,8 @@ impl Developer {
     ///
     /// Mit Masken zeichnet der Aufruf vorher im selben Encoder den Masken-
     /// Pass auf, falls die Masken-Wirkung fuer Masken, UV-Matrix und `size`
-    /// nicht im Cache liegt (Bypass: nie).
+    /// nicht im Cache liegt (Bypass: nie); mit Schaerfen/lokalem Kontrast
+    /// davor den Detail-Cache-Pass, falls die Quelle nicht im Cache liegt.
     ///
     /// Wartet nicht auf die GPU. Ein Verlust des Geraets waehrend dieses
     /// Aufrufs faellt erst beim naechsten `render*`/`upload` auf.
@@ -1097,14 +1635,15 @@ impl Developer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("develop"),
             });
-        self.encode(gpu, None, &mut encoder, src, p, target, size, None);
+        self.encode(gpu, None, &mut encoder, src, p, target, size, None)?;
         gpu.queue.submit([encoder.finish()]);
         Ok(())
     }
 
     /// Wie `render`, misst aber mit Zeitstempeln im naechsten freien Platz
-    /// von `timer`: vom Anfang des Masken-Passes (falls er in diesem Frame
-    /// laeuft, sonst des Develop-Passes) bis zum Ende des Develop-Passes.
+    /// von `timer`: vom Anfang des ersten Vorpasses (Detail-Cache bzw.
+    /// Masken-Pass, falls einer in diesem Frame laeuft, sonst des Develop-
+    /// Passes) bis zum Ende des Develop-Passes.
     /// Sind alle Plaetze
     /// unterwegs, wird ungemessen gerendert; es wird nie gewartet. Das
     /// Ergebnis holt `GpuTimer::poll_results` nach einem `device.poll` ab.
@@ -1125,7 +1664,7 @@ impl Developer {
             });
         let platz = timer.freier_platz();
         let writes = platz.map(|i| timer.timestamp_writes(i));
-        let passes = self.encode(gpu, None, &mut encoder, src, p, target, size, writes);
+        let passes = self.encode(gpu, None, &mut encoder, src, p, target, size, writes)?;
         *sperre(&self.last_pass_labels) = if platz.is_some() { passes } else { Vec::new() };
         if let Some(i) = platz {
             timer.resolve(i, &mut encoder);
@@ -1198,7 +1737,7 @@ impl Developer {
                 )
             })
         });
-        self.encode(gpu, readback, &mut encoder, src, p, &view, [w, h], None);
+        self.encode(gpu, readback, &mut encoder, src, p, &view, [w, h], None)?;
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &target,
@@ -1253,10 +1792,10 @@ impl Developer {
     /// Pipeline fuer gepackte Parameter: die erzwungene Variante, sonst die
     /// spezifischste fertige (`Variant::for_params`), sonst Uber. Merkt
     /// sich die Wahl fuer `__last_variant`.
-    fn pipeline_fuer(&self, geo: &Geo, masks: &Masks) -> wgpu::RenderPipeline {
+    fn pipeline_fuer(&self, geo: &Geo, masks: &Masks, u: &Uniforms) -> wgpu::RenderPipeline {
         let wunsch = self
             .forced
-            .unwrap_or_else(|| Variant::for_params(geo, masks));
+            .unwrap_or_else(|| Variant::for_params(geo, masks, u));
         let slots = sperre(&self.pipelines);
         let (v, pipeline) = match &slots[wunsch.index()] {
             Some(p) => (wunsch, p.clone()),
@@ -1290,8 +1829,10 @@ impl Developer {
 
     /// `readback`: Uber-Pipeline im Readback-Format (`render_to_rgba8` bei
     /// abweichendem Ausgabeformat), sonst die Variante nach `pipeline_fuer`.
-    /// Bei einem Fehlschlag im Masken-Cache zuerst der Masken-Pass;
-    /// Rueckgabe: Labels der aufgezeichneten Passes in Reihenfolge.
+    /// Bei einem Fehlschlag im Entrauschen-, Detail- bzw. Masken-Cache zuerst
+    /// diese Paesse (in dieser Reihenfolge); Rueckgabe: Labels der
+    /// aufgezeichneten Passes in Reihenfolge. Fehler nur aus der Anlage des
+    /// Entrauschen-Puffers (`OutOfMemory`), dann ist nichts aufgezeichnet.
     #[allow(clippy::too_many_arguments)]
     fn encode(
         &self,
@@ -1303,7 +1844,13 @@ impl Developer {
         target: &wgpu::TextureView,
         size: [u32; 2],
         timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
-    ) -> Vec<&'static str> {
+    ) -> Result<Vec<&'static str>, GpuError> {
+        // Entrauschen (N5 Task 6): nur mit aktivem Regler und Rauschmodell,
+        // nie bei Bypass; vor allem anderen, damit eine gescheiterte Anlage
+        // keinen anderen Cache veraendert.
+        let denoise_key = DenoiseKey::new(p, src);
+        let detail_input = denoise_key.clone();
+        let entrauscht = self.entrauschen_suchen(gpu, p, denoise_key)?;
         let geo = Geo::new(p, src.width, src.height);
         let masks = pack_masks(&p.masks);
         self.upload_geo_masks(gpu, &geo, &masks);
@@ -1311,8 +1858,13 @@ impl Developer {
         let key = (!p.bypass)
             .then(|| MaskEffectKey::new(&geo, &masks, size))
             .flatten();
-        // Schalter fuer Develop (E3 a): Bindung 8 ist ein Cache-Eintrag.
-        let uniforms = Uniforms::new(p, size).mit_masken_wirkung(key.is_some());
+        // Detail-Cache (N5 Task 3): nur mit Schaerfen/lokalem Kontrast, nie
+        // bei Bypass; Schluessel = Eingang (Quell-ID bzw. `denoised`) + Groesse.
+        let detail_key = DetailKey::new(p, src, detail_input.as_ref());
+        // Schalter fuer Develop (E3 a): Bindung 8 bzw. 9 ist ein Cache-Eintrag.
+        let uniforms = Uniforms::new(p)
+            .mit_masken_wirkung(key.is_some())
+            .mit_detail_cache(detail_key.is_some());
         gpu.queue
             .write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&uniforms));
         let pipeline = match readback {
@@ -1321,7 +1873,7 @@ impl Developer {
                     .store(Variant::UBER.index(), Ordering::Relaxed);
                 r.clone()
             }
-            None => self.pipeline_fuer(&geo, &masks),
+            None => self.pipeline_fuer(&geo, &masks, &uniforms),
         };
         gpu.queue.write_buffer(
             &self.hsl_lut,
@@ -1330,8 +1882,61 @@ impl Developer {
         );
         self.upload_curve_lut(gpu, &p.adjustments);
         let (wirkung, masken_ziel) = self.masken_wirkung(gpu, key);
-        let (ts_maske, ts_develop) = zeitstempel_teilen(timestamp_writes, masken_ziel.is_some());
-        let mut labels = Vec::with_capacity(2);
+        let (detail, detail_ziel) = self.detail_wirkung(gpu, detail_key);
+        let entrauschen_neu = entrauscht.as_ref().is_some_and(|e| e.fehlschlag);
+        let (mut ts_vorpass, ts_develop) = zeitstempel_teilen(
+            timestamp_writes,
+            entrauschen_neu || masken_ziel.is_some() || detail_ziel.is_some(),
+        );
+        let mut labels = Vec::with_capacity(2 * DENOISE_LEVELS + 4);
+        // Entrauschen zuerst (Plan Task 6): Quelle -> `denoised`.
+        if let Some(e) = entrauscht.as_ref().filter(|e| e.fehlschlag) {
+            labels.extend(self.entrauschen_aufzeichnen(
+                gpu,
+                encoder,
+                src,
+                &e.view,
+                ts_vorpass.take(),
+            ));
+        }
+        // Eingang von Detail-Cache und Develop-Bindung 1.
+        let eingang = entrauscht.as_ref().map_or(&src.view, |e| &e.view);
+        // Detail-Cache vor dem Masken-Pass (Plan Task 3), aus dem Eingang.
+        if let Some(ziel) = detail_ziel {
+            let dp = self
+                .detail_pipeline
+                .get_or_init(|| detail_pipeline(&gpu.device, &self.detail_pipeline_layout));
+            let bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("detail-cache-bg"),
+                layout: &self.detail_bgl,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(eingang),
+                }],
+            });
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("detail-cache"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &ziel,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: ts_vorpass.take(),
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(dp);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.draw(0..3, 0..1);
+            drop(pass);
+            self.detail_passes.fetch_add(1, Ordering::Relaxed);
+            labels.push("detail-cache");
+        }
         if let Some(ziel) = masken_ziel {
             let mp = self
                 .mask_pipeline
@@ -1348,7 +1953,7 @@ impl Developer {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: ts_maske,
+                timestamp_writes: ts_vorpass.take(),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -1369,7 +1974,7 @@ impl Developer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&src.view),
+                    resource: wgpu::BindingResource::TextureView(eingang),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
@@ -1399,6 +2004,10 @@ impl Developer {
                     binding: 8,
                     resource: wgpu::BindingResource::TextureView(&wirkung),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: wgpu::BindingResource::TextureView(&detail),
+                },
             ],
         });
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1422,8 +2031,84 @@ impl Developer {
         pass.draw(0..3, 0..1);
         drop(pass);
         labels.push("develop");
-        labels
+        Ok(labels)
     }
+}
+
+/// `denoised` eines Renders (`Developer::entrauschen_suchen`).
+struct Entrauscht {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    /// `true`: neu angelegt bzw. neuer Schluessel, die Paesse muessen laufen.
+    fehlschlag: bool,
+}
+
+/// Nur Test-Readbacks: `Rgba16Float`-Textur als f32, Zeilen von oben.
+fn lies_half(gpu: &Gpu, texture: &wgpu::Texture) -> Option<Vec<[f32; 4]>> {
+    let bytes = lies_textur(gpu, texture, 8)?;
+    Some(
+        bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|t| {
+                std::array::from_fn(|c| half_to_f32(u16::from_le_bytes([t[2 * c], t[2 * c + 1]])))
+            })
+            .collect(),
+    )
+}
+
+/// Nur Test-Readbacks: kopiert `texture` (Mip 0, `texel` Byte je Texel) in
+/// einen abbildbaren Puffer und liefert die Bytes zeilenweise ohne Polster.
+/// `None` bei einem Fehler. Wartet auf die GPU.
+fn lies_textur(gpu: &Gpu, texture: &wgpu::Texture, texel: u32) -> Option<Vec<u8>> {
+    let (w, h) = (texture.width(), texture.height());
+    let row = w * texel;
+    let padded =
+        row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("cache-readback"),
+        size: u64::from(padded) * u64::from(h),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("cache-readback"),
+        });
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded),
+                rows_per_image: Some(h),
+            },
+        },
+        texture.size(),
+    );
+    let submission = gpu.queue.submit([encoder.finish()]);
+    let slice = buffer.slice(..);
+    let (tx, rx) = mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    let poll = gpu.device.poll(wgpu::PollType::Wait {
+        submission_index: Some(submission),
+        timeout: Some(READBACK_TIMEOUT),
+    });
+    __warte_auf_abbildung(poll, &rx, READBACK_TIMEOUT).ok()?;
+    let mapped = slice.get_mapped_range().ok()?;
+    let mut out = Vec::with_capacity((row * h) as usize);
+    for y in 0..h as usize {
+        let start = y * padded as usize;
+        out.extend_from_slice(&mapped[start..start + row as usize]);
+    }
+    drop(mapped);
+    buffer.unmap();
+    Some(out)
 }
 
 #[cfg(test)]

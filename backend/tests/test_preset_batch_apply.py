@@ -172,3 +172,47 @@ async def test_batch_apply_empty_groups_returns_422(client, user_a):
         json={"imageIds": [img], "groups": []},
     )
     assert r.status_code == 422
+
+
+async def test_apply_legacy_preset_without_desktop_fields(client, user_a, db_session):
+    """N5-Regression: gespeicherte Preset-JSONB ohne noiseReductionColor/
+    noiseReductionDetail (vor N5) mit Gruppe detail -> 200, das Bild bekommt die
+    Standardwerte 0 / 0.5 (Normalisierung per Adjustments.model_validate)."""
+    from uuid import UUID
+
+    from sqlalchemy import update
+
+    from app.models import Preset
+
+    img = await _make_ready_image(client, user_a["headers"])
+    put = await client.put(
+        f"/api/v1/images/{img}/edit?revision=0",
+        headers=user_a["headers"],
+        json={
+            "adjustments": {**ZERO_ADJ, "noiseReductionColor": 0.3, "noiseReductionDetail": 0.8},
+            "masks": [],
+        },
+    )
+    assert put.status_code == 200, put.text
+    preset_id = await _create_preset(client, user_a["headers"], "Alt-Detail")
+    # Rohe JSONB wie vor N5: die zwei Desktop-Felder fehlen ganz.
+    await db_session.execute(
+        update(Preset)
+        .where(Preset.id == UUID(preset_id))
+        .values(adjustments={**ZERO_ADJ, "sharpness": 0.4, "noiseReduction": 0.2})
+    )
+    await db_session.flush()
+    db_session.expire_all()
+    r = await client.post(
+        f"/api/v1/presets/{preset_id}/apply",
+        headers=user_a["headers"],
+        json={"imageIds": [img], "groups": ["detail"]},
+    )
+    assert r.status_code == 200, r.text
+    assert r.json() == {"applied": 1, "total": 1}
+    adj = (
+        await client.get(f"/api/v1/images/{img}/edit", headers=user_a["headers"])
+    ).json()["adjustments"]
+    assert adj["sharpness"] == 0.4
+    assert adj["noiseReductionColor"] == 0
+    assert adj["noiseReductionDetail"] == 0.5

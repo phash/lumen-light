@@ -1,5 +1,6 @@
 //! GPU-Geraet und Quelltextur.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use lumen_raw::Rgb16Image;
@@ -14,11 +15,21 @@ use crate::half::{HALF_ONE, unorm16_half_lut};
 pub const TIMER_FEATURES: wgpu::Features =
     wgpu::Features::TIMESTAMP_QUERY.union(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
 
+/// Alle optionalen Features, angefordert, soweit der Adapter sie hat:
+/// `TIMER_FEATURES` und `FLOAT32_FILTERABLE` (Hardware-Bilinear auf dem
+/// `Rgba32Float`-Detail-Cache, N5 Task 8b; ohne liest Develop selbst aus
+/// 4 `textureLoad`). Wer ein eigenes Geraet anlegt (eframe), fordert
+/// dieselben an.
+pub const OPTIONAL_FEATURES: wgpu::Features =
+    TIMER_FEATURES.union(wgpu::Features::FLOAT32_FILTERABLE);
+
 /// Geraet, Queue und die Eckdaten des gewaehlten Adapters.
 pub struct Gpu {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub adapter_info: wgpu::AdapterInfo,
+    /// Features, die der Adapter anbietet (nicht alle angefordert).
+    pub adapter_features: wgpu::Features,
     pub limits: wgpu::Limits,
     /// Grund des Geraeteverlusts, gesetzt vom Device-lost-Callback.
     lost: Arc<Mutex<Option<String>>>,
@@ -49,7 +60,7 @@ impl Gpu {
         .map_err(|_| GpuError::NoAdapter)?;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("lumen-gpu"),
-            required_features: adapter.features() & TIMER_FEATURES,
+            required_features: adapter.features() & OPTIONAL_FEATURES,
             required_limits: adapter.limits(),
             ..Default::default()
         }))
@@ -77,6 +88,7 @@ impl Gpu {
             device,
             queue,
             adapter_info: adapter.get_info(),
+            adapter_features: adapter.features(),
             limits,
             lost,
         }
@@ -105,8 +117,15 @@ impl Gpu {
     }
 }
 
+/// Naechste Quell-ID (`SourceTexture::id`), Start 1.
+static NAECHSTE_QUELLE: AtomicU64 = AtomicU64::new(1);
+
 /// Quellbild als `Rgba16Float`-Textur (Half-Bits wie `float16.ts`, Alpha 1).
 pub struct SourceTexture {
+    /// Eindeutig je `upload` (N5 Task 3): Teil der Schluessel von Detail-
+    /// Cache und Entrauschen, damit ein neues Bild gleicher Groesse nie die
+    /// Pixel des alten zeigt.
+    pub id: u64,
     pub texture: wgpu::Texture,
     pub view: wgpu::TextureView,
     pub width: u32,
@@ -182,10 +201,18 @@ impl SourceTexture {
         );
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         Ok(SourceTexture {
+            id: NAECHSTE_QUELLE.fetch_add(1, Ordering::Relaxed),
             texture,
             view,
             width: img.width,
             height: img.height,
         })
     }
+}
+
+/// Nur Tests: der Wert, den die Quelltextur fuer den unorm16-Wert `v`
+/// haelt (Half wie `float16.ts`, als f32), fuer CPU-Referenzen.
+#[doc(hidden)]
+pub fn __quelltexel(v: u16) -> f32 {
+    crate::mask_effect::half_to_f32(unorm16_half_lut()[v as usize])
 }

@@ -1916,6 +1916,7 @@ dependencies = [
  "pollster 1.0.3",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.21",
  "wgpu",
 ]

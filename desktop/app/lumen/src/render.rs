@@ -14,12 +14,19 @@
 //!
 //! Hochladen laeuft ueber `preparer()` auf `lumen-prepare` (Gpu ist
 //! `Send + Sync`); das Ergebnis tauscht `install` im naechsten `logic()` ein.
+//! N5 (Task 9): der Proxy-Auftrag schaetzt vor dem Upload das Rauschmodell
+//! (`estimate_noise`, Schrittweite 2), der `Noise`-Auftrag nach `Full`
+//! dasselbe auf dem vollen Decode (ohne GPU, kein `install`). Das
+//! Entrauschen-Ziehbild `out_denoise_drag` (Ruling 15) gibt es nur, wenn
+//! seine Kante kleiner als die des Drag-Proxys ist.
 //! `FakeRenderer` (Modul `fake`) zeichnet fuer kittest-Tests nur auf.
 
 pub mod fake;
 
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
+
+use lumen_gpu::{NoiseModel, estimate_noise};
 
 use egui::TextureId;
 use egui::mutex::RwLock;
@@ -47,6 +54,20 @@ pub enum Target {
     Drag,
     /// `out_before`, Vorher-Seite des Vergleichs (Bypass).
     Before,
+    /// `out_denoise_drag`, Entrauschen-Ziehbild `min(960, Drag-Kante)`
+    /// (Ruling 15); ohne eigene Textur wie `Drag`.
+    DenoiseDrag,
+}
+
+/// Lange Kante des Entrauschen-Ziehbilds hoechstens (Ruling 15).
+pub const DENOISE_DRAG_MAX_EDGE: u32 = 960;
+
+/// Schrittweite der Rauschschaetzung auf Proxy und vollem Decode (Ruling 3).
+pub const NOISE_STRIDE: u32 = 2;
+
+/// Kante des Entrauschen-Ziehbilds zur Drag-Kante.
+pub fn denoise_drag_edge(drag_edge: u32) -> u32 {
+    DENOISE_DRAG_MAX_EDGE.min(drag_edge)
 }
 
 /// Art eines aufbereiteten Bildes.
@@ -56,11 +77,16 @@ pub enum PreparedKind {
     Preview,
     /// Proxy samt Drag-Proxy und Ausgabezielen.
     Proxy,
+    /// Rauschmodell aus dem vollen Decode (kein `install`).
+    Noise,
 }
 
-/// Aufbereitetes Bild, das `Renderer::install` eintauscht.
+/// Aufbereitetes Bild, das `Renderer::install` eintauscht (`Noise` nie).
 pub trait PreparedValue {
     fn kind(&self) -> PreparedKind;
+    /// Rauschmodell samt Generation: Proxy = Schaetzung auf dem Proxy,
+    /// Noise = auf dem vollen Decode, Vorschau `None`.
+    fn noise(&self) -> Option<(u64, NoiseModel)>;
 }
 
 /// Auftrag an `lumen-prepare`.
@@ -75,10 +101,18 @@ pub enum PrepareJob {
     },
     /// Proxy; `drag_edge` = `drag_proxy_long_edge(proxy-kante)`. Gleich der
     /// Proxy-Kante: keine eigene Drag-Textur (Ruling 4).
+    /// `denoise_drag_edge` = `denoise_drag_edge(drag_edge)`; nicht kleiner
+    /// als `drag_edge`: kein eigenes Entrauschen-Ziehbild (Ruling 15).
     Proxy {
         generation: u64,
         proxy: Rgb16Image,
         drag_edge: u32,
+        denoise_drag_edge: u32,
+    },
+    /// Rauschschaetzung auf dem vollen Decode (nach `Full`, Ruling 3).
+    Noise {
+        generation: u64,
+        image: Arc<Rgb16Image>,
     },
 }
 
@@ -86,9 +120,9 @@ impl PrepareJob {
     /// Bildgeneration, fuer die der Auftrag gestellt wurde.
     pub fn generation(&self) -> u64 {
         match self {
-            PrepareJob::Preview { generation, .. } | PrepareJob::Proxy { generation, .. } => {
-                *generation
-            }
+            PrepareJob::Preview { generation, .. }
+            | PrepareJob::Proxy { generation, .. }
+            | PrepareJob::Noise { generation, .. } => *generation,
         }
     }
 
@@ -96,6 +130,7 @@ impl PrepareJob {
         match self {
             PrepareJob::Preview { .. } => PreparedKind::Preview,
             PrepareJob::Proxy { .. } => PreparedKind::Proxy,
+            PrepareJob::Noise { .. } => PreparedKind::Noise,
         }
     }
 }
@@ -210,7 +245,8 @@ pub trait Renderer: 'static {
     /// allein (Neuaufbau desselben Bildes) verwirft nichts.
     fn clear(&mut self);
     /// Rendert in `t`. `Drag` ohne eigene Textur rendert `Full` und misst im
-    /// Drag-Fenster; `Before` rendert immer mit Bypass.
+    /// Drag-Fenster, `DenoiseDrag` ohne eigene Textur rendert wie `Drag`;
+    /// `Before` rendert immer mit Bypass.
     ///
     /// Vorher passt es alle Ziele an `output_size(quelle, p)` an (`Full` und
     /// `Before` aus dem Proxy, `Drag` aus dem Drag-Proxy): bei Abweichung neue
@@ -294,18 +330,25 @@ impl Ziel {
     }
 }
 
-/// Proxy mit Drag-Proxy und den drei Ausgabezielen.
+/// Proxy mit Drag-Proxy, Entrauschen-Ziehbild und den Ausgabezielen.
 struct ProxySatz {
+    generation: u64,
+    /// Schaetzung auf dem Proxy (vor dem Upload).
+    noise: NoiseModel,
     source: SourceTexture,
     drag_source: Option<SourceTexture>,
+    denoise_drag_source: Option<SourceTexture>,
     full: Ziel,
     drag: Option<Ziel>,
+    denoise_drag: Option<Ziel>,
     before: Ziel,
 }
 
 enum Inhalt {
     Preview(Ziel),
     Proxy(Box<ProxySatz>),
+    /// Rauschmodell aus dem vollen Decode samt Generation.
+    Noise(u64, NoiseModel),
 }
 
 /// Ergebnis von `WgpuRenderer::preparer`.
@@ -316,6 +359,15 @@ impl PreparedValue for WgpuPrepared {
         match self.0 {
             Inhalt::Preview(_) => PreparedKind::Preview,
             Inhalt::Proxy(_) => PreparedKind::Proxy,
+            Inhalt::Noise(..) => PreparedKind::Noise,
+        }
+    }
+
+    fn noise(&self) -> Option<(u64, NoiseModel)> {
+        match &self.0 {
+            Inhalt::Preview(_) => None,
+            Inhalt::Proxy(s) => Some((s.generation, s.noise)),
+            Inhalt::Noise(g, m) => Some((*g, *m)),
         }
     }
 }
@@ -325,6 +377,7 @@ const ID_FULL: usize = 0;
 const ID_DRAG: usize = 1;
 const ID_BEFORE: usize = 2;
 const ID_PREVIEW: usize = 3;
+const ID_DENOISE_DRAG: usize = 4;
 
 /// Renderer auf dem wgpu-Geraet von eframe (oder headless in Tests).
 pub struct WgpuRenderer {
@@ -335,8 +388,9 @@ pub struct WgpuRenderer {
     readback: ReadbackPass,
     full_timer: Option<GpuTimer>,
     drag_timer: Option<GpuTimer>,
-    /// Full, Drag, Before, Vorschau: einmal registriert, danach umgehaengt.
-    ids: [TextureId; 4],
+    /// Full, Drag, Before, Vorschau, Entrauschen-Ziehbild: einmal
+    /// registriert, danach umgehaengt.
+    ids: [TextureId; 5],
     /// 1x1-Platzhalter fuer IDs ohne Inhalt (gibt alte Texturen frei).
     platzhalter: Ziel,
     proxy: Option<Box<ProxySatz>>,
@@ -430,17 +484,18 @@ impl WgpuRenderer {
             return Ok(());
         };
         let voll = output_size(satz.source.width, satz.source.height, p);
-        let drag = satz
-            .drag_source
-            .as_ref()
-            .map(|d| output_size(d.width, d.height, p));
+        let neue_groesse = |src: &Option<SourceTexture>, ziel: &Option<Ziel>| {
+            let s = src.as_ref().map(|d| output_size(d.width, d.height, p));
+            match (ziel, s) {
+                (Some(z), Some(s)) => (z.size != s).then_some(s),
+                _ => None,
+            }
+        };
         let full_neu = satz.full.size != voll;
         let before_neu = satz.before.size != voll;
-        let drag_neu = match (&satz.drag, drag) {
-            (Some(z), Some(s)) => (z.size != s).then_some(s),
-            _ => None,
-        };
-        if !full_neu && !before_neu && drag_neu.is_none() {
+        let drag_neu = neue_groesse(&satz.drag_source, &satz.drag);
+        let denoise_neu = neue_groesse(&satz.denoise_drag_source, &satz.denoise_drag);
+        if !full_neu && !before_neu && drag_neu.is_none() && denoise_neu.is_none() {
             return Ok(());
         }
         let gpu = &self.gpu;
@@ -448,6 +503,7 @@ impl WgpuRenderer {
         let full = full_neu.then(|| Ziel::ausgabe(gpu, voll, "lumen-out-full"));
         let before = before_neu.then(|| Ziel::ausgabe(gpu, voll, "lumen-out-before"));
         let drag = drag_neu.map(|s| Ziel::ausgabe(gpu, s, "lumen-out-drag"));
+        let denoise = denoise_neu.map(|s| Ziel::ausgabe(gpu, s, "lumen-out-denoise-drag"));
         if let Some(e) = pollster::block_on(bereich.pop()) {
             return Err(GpuError::OutOfMemory(e.to_string()).into());
         }
@@ -461,6 +517,9 @@ impl WgpuRenderer {
             if let Some(z) = drag {
                 satz.drag = Some(z);
             }
+            if let Some(z) = denoise {
+                satz.denoise_drag = Some(z);
+            }
         }
         if let Some(satz) = self.proxy.as_deref() {
             self.haenge_um(ID_FULL, &satz.full.view);
@@ -468,10 +527,14 @@ impl WgpuRenderer {
             if let Some(d) = &satz.drag {
                 self.haenge_um(ID_DRAG, &d.view);
             }
+            if let Some(d) = &satz.denoise_drag {
+                self.haenge_um(ID_DENOISE_DRAG, &d.view);
+            }
         }
-        // Masken-Wirkungen der alten Zielgroesse sind ab jetzt tot (Plan
-        // Task 10: Cache leeren bei Neuanlage der Ziele).
-        self.developer.invalidate_mask_effects();
+        // Masken-Wirkungen der alten Zielgroesse und Detail-Caches der alten
+        // Quellen sind ab jetzt tot (N4 Plan Task 10, N5 Task 3: Caches
+        // leeren bei Neuanlage der Ziele).
+        self.developer.invalidate_caches();
         self.timer_leeren();
         Ok(())
     }
@@ -496,11 +559,16 @@ impl WgpuRenderer {
             Some(timer) => dev.render_timed(gpu, src, p, &ziel.view, ziel.size, timer),
             None => dev.render(gpu, src, p, &ziel.view, ziel.size),
         };
+        let drag = |timer: Option<&mut GpuTimer>| match (&satz.drag_source, &satz.drag) {
+            (Some(src), Some(ziel)) => timed(src, ziel, timer),
+            _ => timed(&satz.source, &satz.full, timer),
+        };
         match t {
             Target::Full => timed(&satz.source, &satz.full, self.full_timer.as_mut())?,
-            Target::Drag => match (&satz.drag_source, &satz.drag) {
+            Target::Drag => drag(self.drag_timer.as_mut())?,
+            Target::DenoiseDrag => match (&satz.denoise_drag_source, &satz.denoise_drag) {
                 (Some(src), Some(ziel)) => timed(src, ziel, self.drag_timer.as_mut())?,
-                _ => timed(&satz.source, &satz.full, self.drag_timer.as_mut())?,
+                _ => drag(self.drag_timer.as_mut())?,
             },
             Target::Before => {
                 let bypass = p.clone().with_bypass(true);
@@ -518,12 +586,15 @@ impl WgpuRenderer {
 }
 
 /// Textur, die Histogramm und Readback fuer `t` lesen (Drag ohne eigene
-/// Textur = `out_full`, wie beim Rendern).
+/// Textur = `out_full`, Entrauschen-Ziehbild ohne eigene Textur = Drag, wie
+/// beim Rendern).
 fn lese_textur(proxy: Option<&ProxySatz>, t: Target) -> Option<&wgpu::Texture> {
     let p = proxy?;
+    let drag = p.drag.as_ref().unwrap_or(&p.full);
     Some(match t {
         Target::Full => &p.full.texture,
-        Target::Drag => &p.drag.as_ref().unwrap_or(&p.full).texture,
+        Target::Drag => &drag.texture,
+        Target::DenoiseDrag => &p.denoise_drag.as_ref().unwrap_or(drag).texture,
         Target::Before => &p.before.texture,
     })
 }
@@ -601,8 +672,13 @@ fn vorbereiten_ohne_bereich(gpu: &Gpu, job: PrepareJob) -> Result<WgpuPrepared, 
             Ok(WgpuPrepared(Inhalt::Preview(z)))
         }
         PrepareJob::Proxy {
-            proxy, drag_edge, ..
+            generation,
+            proxy,
+            drag_edge,
+            denoise_drag_edge,
         } => {
+            // Ruling 3: Schaetzung im selben Auftrag vor dem Upload.
+            let noise = estimate_noise(&proxy, NOISE_STRIDE);
             let source = SourceTexture::upload(gpu, &proxy)?;
             let kante = proxy.width.max(proxy.height);
             let drag_source = if drag_edge > 0 && drag_edge < kante {
@@ -613,18 +689,39 @@ fn vorbereiten_ohne_bereich(gpu: &Gpu, job: PrepareJob) -> Result<WgpuPrepared, 
             } else {
                 None
             };
+            let denoise_drag_source =
+                if denoise_drag_edge > 0 && denoise_drag_edge < drag_edge.min(kante) {
+                    Some(SourceTexture::upload(
+                        gpu,
+                        &box_downscale(&proxy, denoise_drag_edge),
+                    )?)
+                } else {
+                    None
+                };
             let size = [source.width, source.height];
-            let drag = drag_source
-                .as_ref()
-                .map(|d| Ziel::ausgabe(gpu, [d.width, d.height], "lumen-out-drag"));
+            let ausgabe = |s: &Option<SourceTexture>, label: &str| {
+                s.as_ref()
+                    .map(|d| Ziel::ausgabe(gpu, [d.width, d.height], label))
+            };
+            let drag = ausgabe(&drag_source, "lumen-out-drag");
+            let denoise_drag = ausgabe(&denoise_drag_source, "lumen-out-denoise-drag");
             Ok(WgpuPrepared(Inhalt::Proxy(Box::new(ProxySatz {
+                generation,
+                noise,
                 full: Ziel::ausgabe(gpu, size, "lumen-out-full"),
                 before: Ziel::ausgabe(gpu, size, "lumen-out-before"),
                 source,
                 drag_source,
+                denoise_drag_source,
                 drag,
+                denoise_drag,
             }))))
         }
+        // Schaetzung auf dem vollen Decode, ohne GPU (Ruling 3).
+        PrepareJob::Noise { generation, image } => Ok(WgpuPrepared(Inhalt::Noise(
+            generation,
+            estimate_noise(&image, NOISE_STRIDE),
+        ))),
     }
 }
 
@@ -647,14 +744,21 @@ impl Renderer for WgpuRenderer {
                 self.haenge_um(ID_BEFORE, &s.before.view);
                 let drag = s.drag.as_ref().map_or(&self.platzhalter.view, |d| &d.view);
                 self.haenge_um(ID_DRAG, drag);
+                let denoise = s
+                    .denoise_drag
+                    .as_ref()
+                    .map_or(&self.platzhalter.view, |d| &d.view);
+                self.haenge_um(ID_DENOISE_DRAG, denoise);
                 self.proxy = Some(s);
                 self.timer_leeren();
             }
+            // Die App tauscht kein Rauschmodell ein (sie liest `noise()`).
+            Inhalt::Noise(..) => {}
         }
     }
 
     fn clear(&mut self) {
-        for id in [ID_FULL, ID_DRAG, ID_BEFORE, ID_PREVIEW] {
+        for id in [ID_FULL, ID_DRAG, ID_BEFORE, ID_PREVIEW, ID_DENOISE_DRAG] {
             self.haenge_um(id, &self.platzhalter.view);
         }
         self.proxy = None;
@@ -689,7 +793,7 @@ impl Renderer for WgpuRenderer {
         let fehler_validation = pollster::block_on(validation.pop());
         let fehler_oom = pollster::block_on(oom.pop());
         if let Some(e) = fehler_oom {
-            self.developer.invalidate_mask_effects();
+            self.developer.invalidate_caches();
             return Err(GpuError::OutOfMemory(e.to_string()).into());
         }
         if let Some(e) = fehler_validation {
@@ -710,6 +814,10 @@ impl Renderer for WgpuRenderer {
         match t {
             Target::Full => Some((self.ids[ID_FULL], p.full.size)),
             Target::Drag => p.drag.as_ref().map(|d| (self.ids[ID_DRAG], d.size)),
+            Target::DenoiseDrag => p
+                .denoise_drag
+                .as_ref()
+                .map(|d| (self.ids[ID_DENOISE_DRAG], d.size)),
             Target::Before => Some((self.ids[ID_BEFORE], p.before.size)),
         }
     }

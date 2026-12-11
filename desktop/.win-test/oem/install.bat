@@ -111,10 +111,14 @@ for %%F in (%WORK%\bin\test_*.exe) do (
     set OUT=%WORK%\out\%%~nF.txt
     echo. >> %LOG%
     echo === %%~nF >> %LOG%
+    echo START %%~nF !TIME! >> %LOG%
     "%%F" --nocapture --test-threads=1 > "!OUT!" 2>&1
     set RC=!ERRORLEVEL!
     type "!OUT!" >> %LOG%
-    echo EXIT %%~nF !RC! >> %LOG%
+    echo EXIT %%~nF !RC! ENDE !TIME! >> %LOG%
+    rem N5: Zwischenstand nach jedem Binary auf den Share (Laufzeit je Binary
+    rem sichtbar, auch wenn tb-win vor install-result.txt aufgibt).
+    copy /y %LOG% %SHARE%\progress.log >nul
     if not "!RC!"=="0" set FAILED=1
     rem Ein Binary ohne Tests prueft nichts: das ist ein Fehler.
     findstr /r /c:"^running 0 tests" "!OUT!" >nul
@@ -148,7 +152,8 @@ if not "!RC!"=="0" set FAILED=1
 rem Selbsttest: Fenster, Laden, Render gegen Golden, Begleitdatei, Datenordner,
 rem Software-Adapter (Fallback auf Nutzersitzung bzw. ohne Fenster: Ruling 18).
 echo. >> %LOG%
-echo === lumen --selftest >> %LOG%
+echo === lumen --selftest START %TIME% >> %LOG%
+copy /y %LOG% %SHARE%\progress.log >nul
 copy /y "%~dp0selftest.ps1" %WORK%\selftest.ps1 >nul
 powershell -NoProfile -ExecutionPolicy Bypass -File %WORK%\selftest.ps1 -Work %WORK% >> %LOG% 2>&1
 set RC=!ERRORLEVEL!
@@ -158,7 +163,8 @@ if not exist %WORK%\selftest.json echo FEHLER: selftest.json fehlt >> %LOG%
 if not exist %WORK%\selftest.json set FAILED=1
 
 echo. >> %LOG%
-echo === lumen-bench >> %LOG%
+echo === lumen-bench START %TIME% >> %LOG%
+copy /y %LOG% %SHARE%\progress.log >nul
 rem Ohne Klammer-Block: eine ")" in echo/rem wuerde einen Block vorzeitig schliessen.
 if exist %WORK%\repo\tests-fixtures\raw-samples\ goto bench_run
 echo FEHLER: raw-samples fehlt, lumen-bench uebersprungen >> %LOG%
@@ -173,9 +179,10 @@ echo EXIT lumen-bench !RC! >> %LOG%
 if not "!RC!"=="0" set FAILED=1
 rem Gate auf WARP nur zur Information, Ruling 12: Software-Adapter gibt
 rem SKIP core_p95, Decode-Zeiten in der VM sind kein Ziel. Exit wird nicht gewertet.
-echo --- lumen-bench --gate testbox, nur Information >> %LOG%
+echo --- lumen-bench --gate testbox, nur Information, START %TIME% >> %LOG%
+copy /y %LOG% %SHARE%\progress.log >nul
 %WORK%\bin\lumen-bench.exe --gate testbox --allow-software --runs 3 --out %WORK%\bench-windows-gate.json Nikon_Z6III_lossless.NEF >> %LOG% 2>&1
-echo EXIT lumen-bench-gate !ERRORLEVEL! nicht gewertet >> %LOG%
+echo EXIT lumen-bench-gate !ERRORLEVEL! nicht gewertet, ENDE %TIME% >> %LOG%
 popd
 :bench_done
 if not exist %WORK%\bench-windows.json (

@@ -9,7 +9,7 @@ use lumen::commands::{CommandBus, CommandEnv};
 use lumen::session::{Banner, BannerAction, BannerKind, banner_cmd};
 use lumen::ui::ids;
 use lumen::{fonts, strings, ui};
-use lumen_core::adjustments::ADJUSTMENTS;
+use lumen_core::adjustments::{ADJUSTMENTS, DESKTOP_ADJUSTMENTS};
 use lumen_core::editor::keys::{RESERVED, shortcut_table};
 
 /// Symbole und Satzzeichen, die N3/N6 brauchen (Sterne, Markierung, Ablehnen,
@@ -49,7 +49,7 @@ fn familien() -> [FontFamily; 3] {
 fn texte() -> Vec<String> {
     let mut t: Vec<String> = strings::all().iter().map(|s| s.to_string()).collect();
     t.extend(ids::all_static().iter().map(|s| s.to_string()));
-    for d in ADJUSTMENTS.iter() {
+    for d in ADJUSTMENTS.iter().chain(DESKTOP_ADJUSTMENTS.iter()) {
         t.push(d.label.to_string());
         t.push(d.tooltip.to_string());
         t.push(d.group.label().to_string());
@@ -93,6 +93,26 @@ fn glyphen_n4() {
         strings::ANNOUNCE_CROP_OFF,
     ] {
         assert!(strings::all().contains(&s), "{s:?}");
+    }
+}
+
+/// N5: die Texte des Detail-Panels stehen in `strings`, die Desktop-Regler
+/// in `DESKTOP_ADJUSTMENTS`; alle sind in `texte()` (Glyphentest).
+#[test]
+fn texte_n5() {
+    let t = texte();
+    for s in [
+        strings::SECTION_DETAIL,
+        strings::DETAIL_NOISE_HEADING,
+        strings::NR_LUMA,
+        strings::NR_LUMA_TOOLTIP,
+    ] {
+        assert!(strings::all().contains(&s), "{s:?}");
+        assert!(t.iter().any(|x| x == s), "{s:?}");
+    }
+    for d in DESKTOP_ADJUSTMENTS.iter() {
+        assert!(t.iter().any(|x| x == d.label), "{}", d.label);
+        assert!(t.iter().any(|x| x == d.tooltip), "{}", d.tooltip);
     }
 }
 
@@ -188,7 +208,6 @@ fn widgets_zeichnen(ui: &mut egui::Ui) {
         BannerKind::Decoding,
         BannerKind::CameraInfo,
         BannerKind::He,
-        BannerKind::PendingStages,
         BannerKind::Sidecar,
         BannerKind::Restart,
         BannerKind::Software,

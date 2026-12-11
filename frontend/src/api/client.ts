@@ -77,6 +77,9 @@ export interface Adjustments {
   // tests/adjustments-wire-sync.test.ts).
   highlightRecovery: number;
   localContrast: number;
+  // N5: nur Desktop (Entrauschen Farbe/Detail), optional mit Default 0 / 0.5.
+  noiseReductionColor?: number;
+  noiseReductionDetail?: number;
   // H1: 1 = Display-Raum-Pipeline, 2 = szenenbezogen. null/fehlend =
   // nicht gesetzt (Lightroom-Semantik): Presets ohne Version lassen die
   // Version des Bildes unangetastet. Edit-States liefert das Backend immer

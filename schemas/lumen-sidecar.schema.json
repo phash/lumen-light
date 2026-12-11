@@ -2,7 +2,7 @@
   "$defs": {
     "Adjustments": {
       "additionalProperties": false,
-      "description": "Slider-Werte eines Presets bzw. Edit-States. Feldreihenfolge = Wire-\nReihenfolge (Pydantic). Fehlende Skalare sind 0, fehlende Optionen `None`;\n`None` wird als `null` geschrieben, nie weggelassen. Bewusst ohne\n`Default` (PV `None` oder `V2` waere mehrdeutig): `new_image()` nutzen.",
+      "description": "Slider-Werte eines Presets bzw. Edit-States. Feldreihenfolge = Wire-\nReihenfolge (Pydantic). Fehlende Skalare sind 0 (`noiseReductionDetail`\n0,5), fehlende Optionen `None`;\n`None` wird als `null` geschrieben, nie weggelassen. Bewusst ohne\n`Default` (PV `None` oder `V2` waere mehrdeutig): `new_image()` nutzen.",
       "properties": {
         "blacks": {
           "default": 0.0,
@@ -47,6 +47,18 @@
         },
         "noiseReduction": {
           "default": 0.0,
+          "format": "double",
+          "type": "number"
+        },
+        "noiseReductionColor": {
+          "default": 0.0,
+          "description": "Desktop (N5): Entrauschen Farbe, 0..1.",
+          "format": "double",
+          "type": "number"
+        },
+        "noiseReductionDetail": {
+          "default": 0.5,
+          "description": "Desktop (N5): Entrauschen Detail, 0..1, Standard 0,5.",
           "format": "double",
           "type": "number"
         },

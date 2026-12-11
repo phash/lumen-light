@@ -23,6 +23,7 @@ import Modal from "../components/Modal";
 import { useFocusRequest } from "../hooks/useFocusRequest";
 import { usePageMeta } from "../hooks/usePageMeta";
 import { CONTENT } from "../i18n/content";
+import { defaultAdjustments } from "../editor/adjustments";
 import { wireToMasks } from "../editor/maskSerializer";
 import { setPendingPreset } from "../editor/pendingPreset";
 import { useEditorStore } from "../editor/store";
@@ -361,7 +362,9 @@ function DetailModal({
           if (k === "hsl" || k === "toneCurve") return v !== null;
           // Prozessversion ist kein Regler, sondern Pipeline-Wahl.
           if (k === "processVersion") return false;
-          return typeof v === "number" && Math.abs(v) > 1e-4;
+          // N5: gegen den Standardwert (noiseReductionDetail = 0.5), nicht gegen 0.
+          const standard = (defaultAdjustments() as unknown as Record<string, unknown>)[k];
+          return typeof v === "number" && Math.abs(v - (typeof standard === "number" ? standard : 0)) > 1e-4;
         }));
       if (dirty && !force) {
         setConfirmOverwrite(true);

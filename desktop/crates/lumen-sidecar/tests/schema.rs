@@ -127,3 +127,20 @@ fn oben_und_bild_offen_fuer_zusaetze() {
         serde_json::json!(1)
     );
 }
+
+#[test]
+fn desktop_felder_optional_mit_standard() {
+    // N5 (Ruling 6): beide Felder optional, Standard 0 bzw. 0,5.
+    let s = lumen_sidecar::json_schema();
+    let adj = &s["$defs"]["Adjustments"];
+    let required: Vec<&str> = adj["required"]
+        .as_array()
+        .map(|r| r.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    for (name, default) in [("noiseReductionColor", 0.0), ("noiseReductionDetail", 0.5)] {
+        let p = &adj["properties"][name];
+        assert_eq!(p["type"], "number", "{name}");
+        assert_eq!(p["default"].as_f64(), Some(default), "{name}");
+        assert!(!required.contains(&name), "{name} darf nicht Pflicht sein");
+    }
+}

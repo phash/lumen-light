@@ -116,6 +116,11 @@ class Adjustments(BaseModel):
     # 5x5-Gauss-Kernel. Negative Werte = Soften. Inspiriert von
     # RawTherapee's iplocalcontrast.cc.
     localContrast: float = Field(default=0, ge=-1, le=1)  # noqa: N815
+    # N5 (Desktop-App): Entrauschen Farbe und Detailschutz. Das Web
+    # rendert sie nicht; optional mit Default, damit alte Edit-States und
+    # Presets gueltig bleiben (Schema: nicht in "required").
+    noiseReductionColor: float = Field(default=0, ge=0, le=1)  # noqa: N815
+    noiseReductionDetail: float = Field(default=0.5, ge=0, le=1)  # noqa: N815
     # H1: Prozessversion der Ton-Pipeline. 1 = Display-Raum (bis Phase G),
     # 2 = szenenbezogen. None = "nicht gesetzt" (Lightroom-Semantik):
     # - Preset ohne Version laesst beim Anwenden die Version des Bildes

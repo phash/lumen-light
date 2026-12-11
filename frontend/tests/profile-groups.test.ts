@@ -63,6 +63,27 @@ describe("profileGroups", () => {
     expect(merged.crop).toEqual({ x0: 0.1, y0: 0.1, x1: 0.9, y1: 0.9 });
     expect(merged.straightenAngle).toBe(0.05);
   });
+
+  test("fehlendes Desktop-Feld im Profil wird Standardwert", () => {
+    const base = baseEdit();
+    base.adjustments = { ...base.adjustments, noiseReductionColor: 0.3, noiseReductionDetail: 0.8 };
+    const ohne: Record<string, unknown> = { ...defaultAdjustments(), sharpness: 0.4 };
+    delete ohne.noiseReductionColor;
+    delete ohne.noiseReductionDetail;
+    const profile: ImageEditState = {
+      ...baseEdit(),
+      adjustments: ohne as unknown as ImageEditState["adjustments"],
+    };
+    expect("noiseReductionColor" in profile.adjustments).toBe(false);
+    const merged = mergeGroups(base, profile, new Set(["detail"]));
+    expect(merged.adjustments.sharpness).toBe(0.4);
+    expect(merged.adjustments.noiseReductionColor).toBe(0);
+    expect(merged.adjustments.noiseReductionDetail).toBe(0.5);
+    // Gruppe nicht angehakt: die Werte des Bildes bleiben.
+    const unberuehrt = mergeGroups(base, profile, new Set(["tone"]));
+    expect(unberuehrt.adjustments.noiseReductionColor).toBe(0.3);
+    expect(unberuehrt.adjustments.noiseReductionDetail).toBe(0.8);
+  });
 });
 
 describe("store.applyProfileGroups", () => {

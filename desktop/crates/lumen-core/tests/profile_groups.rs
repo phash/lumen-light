@@ -191,7 +191,7 @@ fn jedes_feld_genau_einmal() {
     let unique: BTreeSet<EditField> = all.iter().copied().collect();
     assert_eq!(all.len(), unique.len(), "Feld doppelt: {all:?}");
     assert_eq!(unique, EditField::ALL.into_iter().collect::<BTreeSet<_>>());
-    assert_eq!(EditField::ALL.len(), 23);
+    assert_eq!(EditField::ALL.len(), 25);
     for field in EditField::ALL {
         assert_eq!(EditField::from_wire(field.wire_name()), Some(field));
         assert_eq!(
@@ -249,7 +249,34 @@ fn zusammenfuehren_wie_ts() {
         assert_json(&enc(&merged), &patch(base, &c.output), &c.name);
         checked += 1;
     }
-    assert_eq!(checked, 36);
+    assert_eq!(checked, 42);
+}
+
+#[test]
+fn profil_ohne_desktop_felder() {
+    // N5 (Ruling 6): fehlt ein Desktop-Feld im Profil, gilt der Standardwert.
+    let f = fx();
+    let pairs = pairs(&f);
+    let (base, profile) = &pairs["profil_ohne_desktop_felder"];
+    let adj = profile["adjustments"].as_object().expect("adjustments");
+    assert!(!adj.contains_key("noiseReductionColor"));
+    assert!(!adj.contains_key("noiseReductionDetail"));
+    let detail: GroupSet = [GroupKey::Detail].into_iter().collect();
+    let merged = merge_groups(&edit(base), &edit(profile), &detail);
+    assert_eq!(merged.adjustments.noise_reduction_color, 0.0);
+    assert_eq!(merged.adjustments.noise_reduction_detail, 0.5);
+    let ohne = merge_groups(&edit(base), &edit(profile), &GroupSet::new());
+    assert_eq!(ohne.adjustments.noise_reduction_color, 0.3);
+    assert_eq!(ohne.adjustments.noise_reduction_detail, 0.8);
+    // Gleiches Ergebnis wie TS (Vektor-Fall).
+    let c = cases(&f, "mergeGroups")
+        .into_iter()
+        .find(|c| c.name == "profil_ohne_desktop_felder/detail")
+        .expect("Vektor-Fall");
+    assert_eq!(c.output["adjustments"]["noiseReductionColor"], json!(0));
+    assert_eq!(c.output["adjustments"]["noiseReductionDetail"], json!(0.5));
+    let (_, p2) = &pairs["detail_mit_farbe_und_detail"];
+    assert_eq!(p2["adjustments"]["noiseReductionColor"], json!(0.7));
 }
 
 #[test]
