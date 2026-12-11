@@ -145,15 +145,18 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
-fn exif_datetime(secs: i64) -> String {
+fn exif_datetime(secs: i64) -> Option<String> {
     let (y, mo, d) = civil_from_days(secs.div_euclid(86_400));
+    if !(0..=9999).contains(&y) {
+        return None;
+    }
     let t = secs.rem_euclid(86_400);
-    format!(
+    Some(format!(
         "{y:04}:{mo:02}:{d:02} {:02}:{:02}:{:02}",
         t / 3600,
         (t / 60) % 60,
         t % 60
-    )
+    ))
 }
 
 /// `1/250` -> (1, 250); `2.5` -> (25, 10); `30` -> (30, 1).
@@ -170,13 +173,17 @@ fn parse_exposure(s: &str) -> Option<(u32, u32)> {
                 return None;
             }
             let den = 10u32.pow(f.len() as u32);
-            let num = i.parse::<u32>().ok()?.checked_mul(den)? + f.parse::<u32>().ok()?;
+            let num = i
+                .parse::<u32>()
+                .ok()?
+                .checked_mul(den)?
+                .checked_add(f.parse::<u32>().ok()?)?;
             Some((num, den))
         }
     }
 }
 
-/// Ganzzahl -> n/1, sonst auf 1/10 gerundet (2.8 -> 28/10).
+/// Ganzzahl -> n/1, sonst auf 1/100 gerundet (2.8 -> 28/10, 1.85 -> 185/100).
 fn parse_float(v: f32) -> Option<(u32, u32)> {
     if !v.is_finite() || v <= 0.0 || v > 1.0e8 {
         return None;
@@ -184,7 +191,9 @@ fn parse_float(v: f32) -> Option<(u32, u32)> {
     if v.fract() == 0.0 {
         Some((v as u32, 1))
     } else {
-        Some(((v * 10.0).round() as u32, 10))
+        let n = (f64::from(v) * 100.0).round() as u32;
+        // Zehntel bleiben Zehntel (2.8 -> 28/10), sonst Hundertstel.
+        Some(if n % 10 == 0 { (n / 10, 10) } else { (n, 100) })
     }
 }
 
@@ -200,8 +209,8 @@ pub fn exif_bytes(m: &ExportMeta, software: &str) -> Vec<u8> {
     if let Some(iso) = m.iso {
         sub.push(short(0x8827, iso.min(u16::MAX as u32) as u16));
     }
-    if let Some(t) = m.captured_at {
-        sub.push(ascii(0x9003, &exif_datetime(t)));
+    if let Some(dt) = m.captured_at.and_then(exif_datetime) {
+        sub.push(ascii(0x9003, &dt));
     }
     if let Some((n, d)) = m.focal_len.and_then(parse_float) {
         sub.push(rational(0x920A, n, d));

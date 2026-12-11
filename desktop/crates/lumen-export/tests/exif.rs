@@ -115,3 +115,64 @@ fn icc_ist_srgb() {
     assert_eq!(&SRGB_ICC[20..24], b"XYZ ");
     assert!(SRGB_ICC.len() < 4096);
 }
+
+fn mit_zeit(t: i64) -> exif::Exif {
+    let mut m = meta();
+    m.captured_at = Some(t);
+    lesen(&m)
+}
+
+#[test]
+fn belichtung_exotisch_ohne_panik() {
+    for s in [
+        "",
+        "garbage",
+        "1/0",
+        "-1",
+        ".5",
+        "1e-3",
+        "4294.999999",
+        "4294967.999",
+        "99999999999",
+    ] {
+        let mut m = meta();
+        m.exposure_time = Some(s.into());
+        let _ = lesen(&m);
+    }
+    let mut m = meta();
+    m.exposure_time = Some("1/8000".into());
+    assert_eq!(rational(&lesen(&m), Tag::ExposureTime), (1, 8000));
+    m.exposure_time = Some("0.3".into());
+    assert_eq!(rational(&lesen(&m), Tag::ExposureTime), (3, 10));
+}
+
+#[test]
+fn zeit_grenzen() {
+    let e = mit_zeit(-86_400);
+    assert_eq!(text(&e, Tag::DateTimeOriginal), "1969:12:31 00:00:00");
+    let e = mit_zeit(951_782_400);
+    assert_eq!(text(&e, Tag::DateTimeOriginal), "2000:02:29 00:00:00");
+    for t in [i64::MAX, i64::MIN, 400_000_000_000_000] {
+        assert!(
+            mit_zeit(t)
+                .get_field(Tag::DateTimeOriginal, In::PRIMARY)
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn blende_brennweite_hundertstel() {
+    let mut m = meta();
+    m.f_number = Some(1.85);
+    m.focal_len = Some(24.5);
+    let e = lesen(&m);
+    assert_eq!(rational(&e, Tag::FNumber), (185, 100));
+    assert_eq!(rational(&e, Tag::FocalLength), (245, 10));
+}
+
+#[test]
+fn icc_groesse_stimmt() {
+    let n = u32::from_be_bytes(SRGB_ICC[0..4].try_into().unwrap());
+    assert_eq!(n as usize, SRGB_ICC.len());
+}
