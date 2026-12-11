@@ -573,6 +573,102 @@ fn physische_kerne_aus_sysfs() {
     assert_eq!(physical_cores(&[(0, 0), (0, 1), (1, 0), (1, 1)]), 4);
 }
 
+// ----- Anforderung im Sprung-Frame (Manuel 2026-12-11, G3b = A3) -----
+
+/// Bibliothek mit `n` Bildern, gezeichnet bei Offset 1 000 (4 Spalten,
+/// Zeile 100 px, Sicht 200 px, sichtbar 41..=48), Vorlauf schon angefordert.
+fn gezeichnet(n: i64) -> (FakeCatalog, Settings, LibraryState<()>) {
+    use lumen::library::state::GridLayout;
+    use lumen_catalog::query::QueryResult;
+    let fake = FakeCatalog::new();
+    let s = Settings::default();
+    let mut lib: LibraryState<()> = LibraryState::new();
+    lib.handle(geoeffnet(), &fake, &s);
+    lib.handle(
+        CatalogEvent::QueryDone(QueryResult {
+            generation: 1,
+            ids: (1..=n).map(ImageId).collect(),
+            filtered_total: n as usize,
+            source_total: n as usize,
+            hidden_last_import: 0,
+        }),
+        &fake,
+        &s,
+    );
+    let layout = GridLayout {
+        cols: 4,
+        row_h: 100.0,
+        view_h: 200.0,
+    };
+    lib.note_drawn(layout, 1_000.0, (41..=48).map(ImageId).collect(), None, 200);
+    lib.tick_view(&fake, &s);
+    (fake, s, lib)
+}
+
+fn angefragt(lib: &LibraryState<()>) -> Vec<ImageId> {
+    lib.queued_requests().iter().map(|(id, _)| *id).collect()
+}
+
+/// Sprung per Scroll-Anforderung: `tick_view` fordert die Kacheln des
+/// Sprungziels schon im Frame an, in dem `ui()` sie zum ersten Mal zeigt
+/// (gleiche Zeilenrechnung wie `ScrollArea::show_rows`: erste Zeile
+/// abgerundet, letzte aufgerundet plus eine); die Anforderung bleibt fuer
+/// `ui()` stehen.
+#[test]
+fn sprungziel_im_selben_frame_angefordert() {
+    let (fake, s, mut lib) = gezeichnet(1_000);
+    let vorher = angefragt(&lib).len();
+    lib.request_scroll(20_000.0);
+    lib.tick_view(&fake, &s);
+    let neu = angefragt(&lib)[vorher..].to_vec();
+    let erwartet: Vec<ImageId> = (801..=812).map(ImageId).collect();
+    assert_eq!(neu[..erwartet.len()], erwartet[..], "Sprungziel zuerst");
+    assert_eq!(
+        lib.take_scroll_request(),
+        Some(20_000.0),
+        "Anforderung bleibt"
+    );
+}
+
+/// Sprung hinter das Ende: Ziel wird wie in der ScrollArea an den Rand
+/// geklemmt (letzte Zeilen).
+#[test]
+fn sprungziel_am_ende_geklemmt() {
+    let (fake, s, mut lib) = gezeichnet(1_000);
+    let vorher = angefragt(&lib).len();
+    lib.request_scroll(1.0e9);
+    lib.tick_view(&fake, &s);
+    let neu = angefragt(&lib)[vorher..].to_vec();
+    let erwartet: Vec<ImageId> = (989..=1_000).map(ImageId).collect();
+    assert_eq!(neu[..erwartet.len()], erwartet[..]);
+}
+
+/// Scroll-Anker (A60) nach einer Neuabfrage: die Vorab-Anforderung liest
+/// die Anker-Position nur, `ui()` bekommt sie unveraendert.
+#[test]
+fn scroll_anker_bleibt_mit_vorab_anforderung() {
+    use lumen_catalog::query::QueryResult;
+    let (fake, s, mut lib) = gezeichnet(100);
+    lib.requery(&fake, &s);
+    // 8 neue Bilder vorn = 2 Zeilen: Anker 41 rutscht um 200 px.
+    let mut neu: Vec<ImageId> = (1_001..=1_008).map(ImageId).collect();
+    neu.extend((1..=100).map(ImageId));
+    lib.handle(
+        CatalogEvent::QueryDone(QueryResult {
+            generation: 2,
+            ids: neu,
+            filtered_total: 108,
+            source_total: 108,
+            hidden_last_import: 0,
+        }),
+        &fake,
+        &s,
+    );
+    lib.tick_view(&fake, &s);
+    assert_eq!(lib.take_scroll_request(), Some(1_200.0));
+    assert!(lib.visible().contains(&ImageId(41)));
+}
+
 // ----- Textur-Vorlauf (Task 21, Spec „Anzeige“, A50) -----
 
 /// Nach den sichtbaren Kacheln je ein Bildschirm darunter und darueber

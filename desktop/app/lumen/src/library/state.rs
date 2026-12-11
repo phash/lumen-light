@@ -657,6 +657,40 @@ impl<T> LibraryState<T> {
         }
     }
 
+    /// Sichtbare IDs bei Scroll-Position `offset`, vorausberechnet aus der
+    /// letzten Geometrie mit der Zeilenrechnung von `ScrollArea::show_rows`
+    /// (erste Zeile abgerundet, letzte aufgerundet plus eine, am Ende
+    /// zurueckgeschoben); der Offset wird wie in der ScrollArea an den Rand
+    /// geklemmt (ohne die Luecke nach der letzten Zeile: hoechstens eine
+    /// Zeile mehr als gezeichnet). Ohne Raster leer.
+    pub fn visible_at(&self, offset: f32) -> Vec<ImageId> {
+        let Some(l) = self.layout else {
+            return Vec::new();
+        };
+        let cols = l.cols.max(1);
+        let n = self.ids.len();
+        let zeilen = n.div_ceil(cols);
+        if zeilen == 0 || l.row_h.is_nan() || l.row_h <= 0.0 {
+            return Vec::new();
+        }
+        let rand = (zeilen as f32 * l.row_h - l.view_h).max(0.0);
+        let o = if offset.is_nan() {
+            0.0
+        } else {
+            offset.clamp(0.0, rand)
+        };
+        let mut erste = (o / l.row_h).floor() as usize;
+        let mut ende = ((o + l.view_h.max(0.0)) / l.row_h).ceil() as usize + 1;
+        if ende > zeilen {
+            let zahl = ende.saturating_sub(erste);
+            ende = zeilen;
+            erste = zeilen.saturating_sub(zahl);
+        }
+        let a = (erste * cols).min(n);
+        let b = (ende * cols).min(n);
+        self.ids[a..b].to_vec()
+    }
+
     /// Meta optimistisch setzen und an den Katalog schicken; Ansage wie im
     /// Web (`announce_patch`), Bild bleibt bis zum Filterwechsel sichtbar.
     pub fn set_meta(&mut self, port: &dyn CatalogPort, ids: Vec<ImageId>, patch: ImageMetaPatch) {
@@ -692,6 +726,17 @@ impl<T> LibraryState<T> {
         self.pump_requery(port, settings);
         if self.ids.is_empty() {
             return;
+        }
+        // Sprung (Scroll-Anforderung, Scroll-Anker): die Kacheln des Ziels
+        // im selben Frame anfordern, in dem `ui()` sie zum ersten Mal zeigt,
+        // nicht erst im Frame danach (Manuel 2026-12-11, G3b = A3). Die
+        // Anforderung selbst bleibt fuer `ui()` stehen.
+        if let Some(o) = self.scroll_request
+            && self.thumb_px > 0
+        {
+            for id in self.visible_at(o) {
+                self.ensure_thumb(id, self.thumb_px);
+            }
         }
         // Sichtbarer Indexbereich und ein Bildschirm (Kacheln) fuer den
         // Textur-Vorlauf.

@@ -467,6 +467,31 @@ fn abgelehnt_graustufen_textur() {
     assert!(!l.a().library().textures.get(ImageId(2)).unwrap().grey);
 }
 
+/// Manuel 2026-12-11 (G3b = A3): nach einem Sprung sind alle sichtbaren
+/// Kacheln schon im ersten Frame, der sie zeigt, angefordert (nicht erst im
+/// Frame danach).
+#[test]
+fn sprung_im_selben_frame_angefordert() {
+    let mut l = bibliothek(10_000);
+    let vorher = l.a().library().first_visible();
+    l.app().library_scroll_to(50_000.0);
+    l.h.step();
+    let lib = l.a().library();
+    assert_ne!(lib.first_visible(), vorher, "Sprung gezeichnet");
+    let unterwegs: BTreeSet<ImageId> = lib.loading_ids().collect();
+    let ohne: Vec<ImageId> = lib
+        .visible()
+        .iter()
+        .copied()
+        // Ohne Cache-Datei antworten die Lese-Threads sofort „fehlt“
+        // (`no_thumb`): auch das ist eine Anforderung in diesem Frame.
+        .filter(|id| {
+            lib.textures.get(*id).is_none() && !unterwegs.contains(id) && !lib.no_thumb(*id)
+        })
+        .collect();
+    assert!(ohne.is_empty(), "nicht angefordert: {ohne:?}");
+}
+
 #[test]
 fn scroll_anker_bei_neuabfrage() {
     let mut l = bibliothek(2_000);
