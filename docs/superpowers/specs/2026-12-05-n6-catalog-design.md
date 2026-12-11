@@ -2094,7 +2094,9 @@ Antworten auf O1…O6 vom 2026-12-05 (bindend):
   Grenzen G3b/G2/G2b unverändert. *Geändert 2026-12-11 (Manuel, G3b = A3):* danach
   lag G3b bei p95 50–51 ms, weil die Anforderung erst im Frame nach dem ersten
   Zeichnen des Sprungziels kam (`note_drawn` in `ui()`, Anforderung in `logic()`;
-  Untergrenze 2 Frames). Seitdem berechnet `logic()` bei offener Scroll-Anforderung
+  Untergrenze 2 Frames). Seitdem berechnet `logic()` bei offener Sprung-Anforderung (Tasten,
+  Scroll-Anker; fortlaufendes Scrollen per Mausrad/Rollbalken und im Bench-Treiber
+  ab `40fc661` ohne diesen Vorlauf)
   die sichtbaren Kacheln des Ziels voraus (`LibraryState::visible_at`, Zeilenrechnung
   von `ScrollArea::show_rows`, Offset an den Rand geklemmt) und fordert sie vor
   `ui()` an; die Scroll-Anforderung selbst bleibt für `ui()` stehen (Scroll-Anker
@@ -2342,6 +2344,14 @@ Alle mit Begründung im Ledger; die für Nutzer oder Folgemeilensteine wichtigen
   testbox-Serie `bench-catalog.sh` auf `5a03f94` (ruhig, 2026-12-11): G3 worst 369 ms (< 400), **G3b 34 ms in
   allen Läufen** (< 50; vorher 169–170 ms, nach A 50–51 ms), G2 6,32 ms, G2b 12,27 ms, G1 91 ms, G4 393 ms,
   G5 56,2 s, G7 4,7 ms, G8 21,1 ms, G9/G9e/G9b 7,55/8,62/9,06 ms, G10 18,4 MB; G6-Verhältnis 56–190 % (Bericht).
+  Das sind die schlechtesten Werte je Gate nach der Je-Gate-Lesart (Builder-Ruling 14, **nicht von Manuel
+  bestätigt**). Das Skript selbst wertet die Serie **rot**: in Lauf 1 war der erste Versuch rot in G3 (459 ms),
+  die Wiederholung rot in G4 (2 753 ms, < 2 000) und G8 (731 ms, < 50).
+  Diese Serie lief mit einem Bench-Treiber, der in der Scroll- und der G3-Kaltphase in jedem Frame den
+  A3-Sprung-Vorlauf auslöste (den Mausrad und Rollbalken nicht bekommen). Behoben in `40fc661`: fortlaufendes
+  Scrollen ohne Vorlauf, nur die G3b-Sprünge mit A3. Neue Serie auf `40fc661`: UNGÜLTIG (fremder Slot,
+  30 min). Ersatzweise 3 Einzelläufe ohne Vorbedingung (fremder Slot ohne Last, PSI 0 %), alle bestanden:
+  G2 6,26–6,29 ms, G3 335–354 ms, G3b 34/34/37 ms, G4 357–365 ms, G8 14–20 ms.
   Windows-VM auf `0270499`: `GESAMT FAILED=0` (1 514 Tests, 135 Binaries), `watcher_start_ms` 222 ms.
 
 Offen bis zur Abnahme: Reference-Katalog-Gate (G3 < 150, G3b < 33, G6) bei freiem Speicher auf CachyTop
