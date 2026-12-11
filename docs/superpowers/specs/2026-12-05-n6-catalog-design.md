@@ -1199,7 +1199,11 @@ Begleitdatei die portable Kopie.** Beide werden bei jedem Speichern geschrieben.
   `lumen-thumb-io` liest den BLOB (bzw. die 1600er-Datei, wenn Kachel × dpr ≥ 480),
   dekodiert, verkleinert (Box) und schickt RGBA8; `logic()` lädt die wartenden
   Texturen der sichtbaren Kacheln zuerst und alle hoch, Vorlauf höchstens bis 8
-  Uploads je Frame (A31, geändert 2026-12-10).
+  Uploads je Frame (A31, geändert 2026-12-10). Springt das Raster (Scroll-Anforderung:
+  Taste, Sprung, Scroll-Anker), fordert `logic()` die Vorschaubilder des Ziels schon in
+  dem Frame an, in dem `ui()` es zum ersten Mal zeichnet — die sichtbaren Kacheln des
+  Ziels werden aus der letzten Geometrie mit der Zeilenrechnung von `show_rows`
+  vorausberechnet (A31, geändert 2026-12-11).
   Fehlt ein Eintrag: Platzhalter `image-thumb-placeholder-{id}` mit Formatkürzel
   `RAW|JPG|PNG|TIFF|BILD` (Web `ImageThumb.tsx:4-11`), sonst `image-thumb-{id}`.
 
@@ -1742,7 +1746,8 @@ langsamer ist).
 - Abfragen und Seiten auf `lumen-catalog-read`, nie in `logic()`.
 - Zeilen-Cache (LRU 2 000) und Textur-LRU nach Byte-Budget (A50); sichtbare Kacheln
   zuerst und ohne Upload-Grenze, Vorlauf ≤ 8 Texturen je Frame, 4 Lese-Threads (A31,
-  geändert 2026-12-10).
+  geändert 2026-12-10); bei einem Sprung Anforderung im selben Frame wie das erste
+  Zeichnen des Ziels (A31, geändert 2026-12-11).
 - Writer bündelt (256 Zeilen / 50 ms), `synchronous=NORMAL`.
 - `CpuBudget`: Hintergrund-Pool = min(4, physische Kerne − 2), schrumpft auf 1
   bei Interaktion (`AppEvent::Interaction`), niedrige OS-Priorität; Hash ≤ 2
@@ -2086,7 +2091,16 @@ Antworten auf O1…O6 vom 2026-12-05 (bindend):
   Kacheln auf Cache-Treffer; mit FIFO-Warteschlange (Vorlauf vor den sichtbaren) und
   „≤ 8 je Frame“ lag G3b auf ruhiger testbox bei p95 169–170 ms, rechnerisch ≥ 4
   Upload-Frames ≈ 67 ms, die Grenze < 50 ms war unter der alten A31 unerreichbar.
-  Grenzen G3b/G2/G2b unverändert.
+  Grenzen G3b/G2/G2b unverändert. *Geändert 2026-12-11 (Manuel, G3b = A3):* danach
+  lag G3b bei p95 50–51 ms, weil die Anforderung erst im Frame nach dem ersten
+  Zeichnen des Sprungziels kam (`note_drawn` in `ui()`, Anforderung in `logic()`;
+  Untergrenze 2 Frames). Seitdem berechnet `logic()` bei offener Scroll-Anforderung
+  die sichtbaren Kacheln des Ziels voraus (`LibraryState::visible_at`, Zeilenrechnung
+  von `ScrollArea::show_rows`, Offset an den Rand geklemmt) und fordert sie vor
+  `ui()` an; die Scroll-Anforderung selbst bleibt für `ui()` stehen (Scroll-Anker
+  A60 unverändert). Untergrenze 1 Frame, G3b auf ruhiger testbox p95 34 ms in 5 von
+  5 Läufen. Die Zusatzmittel A2 (6 Lese-Threads, DCT-Skalierung der 400er) waren
+  damit nicht nötig.
 - **A32** Ordner-Quelle zeigt Unterordner mit.
 - **A33** Kachelgröße als Regler (140..320 px) statt der Web-Breakpoints.
 - **A34** Sticky-Menge explizit, weil Import/Watcher auch Neuabfragen auslösen.
@@ -2323,5 +2337,12 @@ Alle mit Begründung im Ledger; die für Nutzer oder Folgemeilensteine wichtigen
   Katalog-Selbsttest `ok`, `watcher_start_ms` 222 ms für 10 000 Dateien (Task 22 Lauf 2; Lauf auf dem
   committeten Stand steht aus).
 
-Offen bis zur Abnahme: Entscheidungen zu G3, G3b, reference-G6 und zum GPU-Gate im CI-Einzellauf (Ledger
-Task 23), Windows-Lauf 3, echte XMP-Dateien (Builder-Ruling 6), Zweitmeinung.
+- **Nach Manuels Entscheidungen 1A/2A/4C/5A (2026-12-09) und G3b = B/A/A3 (2026-12-10/11)**: G3 misst nur
+  sichtbar wartende Kacheln (Vorlauf nicht als 0 ms), G3b nur Sprünge außerhalb von Vorlauf und Textur-LRU.
+  testbox-Serie `bench-catalog.sh` auf `5a03f94` (ruhig, 2026-12-11): G3 worst 369 ms (< 400), **G3b 34 ms in
+  allen Läufen** (< 50; vorher 169–170 ms, nach A 50–51 ms), G2 6,32 ms, G2b 12,27 ms, G1 91 ms, G4 393 ms,
+  G5 56,2 s, G7 4,7 ms, G8 21,1 ms, G9/G9e/G9b 7,55/8,62/9,06 ms, G10 18,4 MB; G6-Verhältnis 56–190 % (Bericht).
+  Windows-VM auf `0270499`: `GESAMT FAILED=0` (1 514 Tests, 135 Binaries), `watcher_start_ms` 222 ms.
+
+Offen bis zur Abnahme: Reference-Katalog-Gate (G3 < 150, G3b < 33, G6) bei freiem Speicher auf CachyTop
+(Manuel 3C), echte XMP-Dateien (Builder-Ruling 6), Zweitmeinung (Kontingente erschöpft).
