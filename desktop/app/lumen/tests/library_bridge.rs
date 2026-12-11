@@ -630,6 +630,29 @@ fn sprungziel_im_selben_frame_angefordert() {
     );
 }
 
+/// Fortlaufendes Scrollen (Mausrad, Ziehen, Rollbalken; im Bench der
+/// Scroll-Treiber von `LUMEN_DIAG=library`) laeuft in egui ohne
+/// Sprung-Vorabanforderung: `request_scroll_continuous` setzt nur die
+/// Position, `tick_view` fordert fuer das Ziel nichts vorab an.
+#[test]
+fn fortlaufendes_scrollen_ohne_vorabanforderung() {
+    let (fake, s, mut lib) = gezeichnet(1_000);
+    let vorher = angefragt(&lib).len();
+    lib.request_scroll_continuous(20_000.0);
+    lib.tick_view(&fake, &s);
+    let neu = angefragt(&lib)[vorher..].to_vec();
+    assert!(
+        !neu.iter().any(|id| (801..=812).contains(&id.0)),
+        "kein Sprung-Vorlauf: {neu:?}"
+    );
+    assert_eq!(lib.take_scroll_request(), Some(20_000.0), "Position bleibt");
+    // Danach ist eine Sprung-Anforderung wieder ein Sprung.
+    lib.request_scroll(20_000.0);
+    lib.tick_view(&fake, &s);
+    let neu = angefragt(&lib)[vorher..].to_vec();
+    assert!(neu.contains(&ImageId(801)), "Sprung wieder mit Vorlauf");
+}
+
 /// Sprung hinter das Ende: Ziel wird wie in der ScrollArea an den Rand
 /// geklemmt (letzte Zeilen).
 #[test]

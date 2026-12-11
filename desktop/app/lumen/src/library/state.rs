@@ -137,6 +137,11 @@ pub struct LibraryState<T> {
     visible: Vec<ImageId>,
     /// Naechster Frame setzt die Scroll-Position (Anker, Tasten).
     scroll_request: Option<f32>,
+    /// `scroll_request` ist ein Sprung (Tasten, Anker, Tests): `tick_view`
+    /// fordert die Kacheln des Ziels vorab an. Fortlaufendes Scrollen
+    /// (`request_scroll_continuous`, Bench-Treiber) nicht, wie Mausrad und
+    /// Rollbalken in egui.
+    scroll_jump: bool,
     /// Kachel, die den Fokus bekommt, sobald sie gezeichnet ist.
     focus_request: Option<ImageId>,
     /// Farblabel-Menues je Kachel/Zeile.
@@ -250,6 +255,7 @@ impl<T> LibraryState<T> {
             scroll_offset: 0.0,
             visible: Vec::new(),
             scroll_request: None,
+            scroll_jump: false,
             focus_request: None,
             pickers: HashMap::new(),
             now: 0,
@@ -598,6 +604,14 @@ impl<T> LibraryState<T> {
     /// Scroll-Position fuer den naechsten Frame.
     pub fn request_scroll(&mut self, offset: f32) {
         self.scroll_request = Some(offset.max(0.0));
+        self.scroll_jump = true;
+    }
+
+    /// Scroll-Position fuer den naechsten Frame ohne Sprung-Vorabanforderung
+    /// (fortlaufendes Scrollen wie Mausrad/Rollbalken; `LUMEN_DIAG=library`).
+    pub fn request_scroll_continuous(&mut self, offset: f32) {
+        self.scroll_request = Some(offset.max(0.0));
+        self.scroll_jump = false;
     }
 
     pub fn take_scroll_request(&mut self) -> Option<f32> {
@@ -732,6 +746,7 @@ impl<T> LibraryState<T> {
         // nicht erst im Frame danach (Manuel 2026-12-11, G3b = A3). Die
         // Anforderung selbst bleibt fuer `ui()` stehen.
         if let Some(o) = self.scroll_request
+            && self.scroll_jump
             && self.thumb_px > 0
         {
             for id in self.visible_at(o) {
@@ -927,6 +942,7 @@ impl<T> LibraryState<T> {
                 {
                     let s = anchor_offset(&alt, &self.ids, a, l.cols, l.row_h, self.scroll_offset);
                     self.scroll_request = Some(s);
+                    self.scroll_jump = true;
                     self.scroll_offset = s;
                 }
                 let order = self.order();

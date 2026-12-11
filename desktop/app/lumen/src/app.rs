@@ -987,6 +987,12 @@ impl<R: Renderer> LumenApp<R> {
         self.library.request_scroll(offset);
     }
 
+    /// Fortlaufendes Scrollen des Rasters (Bench-Scrollphase): wie Mausrad
+    /// oder Rollbalken ohne Sprung-Vorabanforderung.
+    pub fn library_scroll_continuous(&mut self, offset: f32) {
+        self.library.request_scroll_continuous(offset);
+    }
+
     /// Ziel der Bibliotheks-Tasten: die fokussierte (aktive) Kachel, nie
     /// die Auswahl (Spec „Tastenbelegung“).
     fn library_target(&self) -> Option<ImageId> {

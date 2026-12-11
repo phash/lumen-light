@@ -532,7 +532,9 @@ fn grid<R: crate::render::Renderer>(
     let t0 = Instant::now();
     while offset < ende && Instant::now() < bis {
         offset = (offset + SCROLL_PX_PER_FRAME).min(ende);
-        l.app.library_scroll_to(offset);
+        // Fortlaufend wie Mausrad/Rollbalken: ohne Sprung-Vorabanforderung
+        // (die gilt nur fuer Spruenge, unten in `spruenge`).
+        l.app.library_scroll_continuous(offset);
         let out = l.schritt()?;
         cpu.push(out.cpu.as_secs_f64() * 1_000.0);
         let now = t0.elapsed().as_millis() as u64;
@@ -694,7 +696,11 @@ fn cold<R: crate::render::Renderer>(
         if bildschirm > 0 {
             let layout = l.app.library().layout().ok_or("kein Raster-Layout")?;
             let ziel = l.app.library().scroll_offset() + layout.view_h;
-            l.app.library_scroll_to(ziel);
+            // Ohne Sprung-Vorabanforderung (Review Task 23): G3 misst den
+            // Weg von Mausrad/Rollbalken, die in egui keine Anforderung
+            // vorab stellen; Bild-ab-Taste waere hoechstens einen Frame
+            // schneller.
+            l.app.library_scroll_continuous(ziel);
         }
         let bis = Instant::now() + SCREEN_TIMEOUT;
         loop {
