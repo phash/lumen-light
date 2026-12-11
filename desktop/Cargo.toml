@@ -18,6 +18,7 @@ lumen-plugin-api = { path = "crates/lumen-plugin-api" }
 lumen-core = { path = "crates/lumen-core" }
 lumen-sidecar = { path = "crates/lumen-sidecar" }
 lumen-catalog = { path = "crates/lumen-catalog" }
+lumen-export = { path = "crates/lumen-export" }
 thiserror = "=2.0.21"
 libc = "=0.2.191"
 memmap2 = "=0.9.12"
