@@ -1,4 +1,6 @@
-use lumen_export::{ExportError, write_new};
+#[cfg(unix)]
+use lumen_export::ExportError;
+use lumen_export::write_new;
 use std::fs;
 use std::path::Path;
 
