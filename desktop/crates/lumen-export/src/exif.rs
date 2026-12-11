@@ -193,7 +193,11 @@ fn parse_float(v: f32) -> Option<(u32, u32)> {
     } else {
         let n = (f64::from(v) * 100.0).round() as u32;
         // Zehntel bleiben Zehntel (2.8 -> 28/10), sonst Hundertstel.
-        Some(if n % 10 == 0 { (n / 10, 10) } else { (n, 100) })
+        Some(if n.is_multiple_of(10) {
+            (n / 10, 10)
+        } else {
+            (n, 100)
+        })
     }
 }
 
