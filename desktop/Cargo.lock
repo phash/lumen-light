@@ -2013,10 +2013,12 @@ dependencies = [
 name = "lumen-export"
 version = "0.1.0"
 dependencies = [
+ "image",
  "kamadak-exif",
  "libc",
  "lumen-raw",
  "thiserror 2.0.21",
+ "tiff",
  "windows-sys 0.61.2",
 ]
 

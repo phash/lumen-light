@@ -145,7 +145,7 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
-fn exif_datetime(secs: i64) -> Option<String> {
+pub(crate) fn exif_datetime(secs: i64) -> Option<String> {
     let (y, mo, d) = civil_from_days(secs.div_euclid(86_400));
     if !(0..=9999).contains(&y) {
         return None;
