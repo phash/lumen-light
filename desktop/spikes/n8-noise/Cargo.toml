@@ -1,0 +1,21 @@
+[package]
+name = "n8-noise"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+publish = false
+description = "Spike N8 Task 1: korreliertes Rauschen in voller Aufloesung, Wegwerf"
+
+# Eigener Workspace: spikes/* ist aus desktop/Cargo.toml ausgeschlossen
+# (nicht in make ci, wie spikes/n5-denoise).
+[workspace]
+
+[dependencies]
+lumen-core = { path = "../../crates/lumen-core" }
+lumen-raw = { path = "../../crates/lumen-raw" }
+lumen-gpu = { path = "../../crates/lumen-gpu" }
+wgpu = "=30.0.2"
+png = "=0.18.1"
+
+[profile.release]
+debug = false
