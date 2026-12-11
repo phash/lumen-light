@@ -9,8 +9,8 @@ description = "Export (JPEG/PNG/TIFF): Optionen, Dateinamen, atomares Schreiben"
 [dependencies]
 thiserror.workspace = true
 
-[target.'cfg(unix)'.dependencies]
-libc.workspace = true
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
 
-[target.'cfg(unix)'.dev-dependencies]
+[target.'cfg(unix)'.dependencies]
 libc.workspace = true

@@ -99,21 +99,63 @@ fn rename_noreplace(from: &Path, to: &Path) -> io::Result<Renamed> {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+fn rename_noreplace(from: &Path, to: &Path) -> io::Result<Renamed> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    const ERROR_FILE_EXISTS: i32 = 80;
+    const ERROR_ALREADY_EXISTS: i32 = 183;
+    let w = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain(Some(0)).collect() };
+    let (f, t) = (w(from), w(to));
+    // SAFETY: nullterminierte UTF-16-Pfade; ohne MOVEFILE_REPLACE_EXISTING (Flags 0).
+    let ok = unsafe { MoveFileExW(f.as_ptr(), t.as_ptr(), 0) };
+    if ok != 0 {
+        return Ok(Renamed::Done);
+    }
+    let e = io::Error::last_os_error();
+    match e.raw_os_error() {
+        Some(ERROR_FILE_EXISTS) | Some(ERROR_ALREADY_EXISTS) => Ok(Renamed::Exists),
+        _ => Err(e),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 fn rename_noreplace(from: &Path, to: &Path) -> io::Result<Renamed> {
     link_remove(from, to)
 }
 
-/// Rueckfall: harter Link scheitert bei vorhandenem Ziel, dann Temp entfernen.
+/// Rueckfall: harter Link scheitert bei vorhandenem Ziel (= Exists). Jeder andere
+/// Linkfehler (exFAT, SMB, EPERM): Kopie unter dem Endnamen per `create_new`.
+/// Ein fehlgeschlagenes Entfernen der Temp-Datei ist kein Fehler (Wachposten raeumt).
+#[cfg_attr(windows, allow(dead_code))]
 fn link_remove(from: &Path, to: &Path) -> io::Result<Renamed> {
     match fs::hard_link(from, to) {
         Ok(()) => {
-            fs::remove_file(from)?;
+            let _ = fs::remove_file(from);
             Ok(Renamed::Done)
         }
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(Renamed::Exists),
-        Err(e) => Err(e),
+        Err(_) => copy_create_new(from, to),
     }
+}
+
+/// Schreibt den Inhalt von `from` nach `to` mit `create_new` (nie ersetzen).
+#[cfg_attr(windows, allow(dead_code))]
+fn copy_create_new(from: &Path, to: &Path) -> io::Result<Renamed> {
+    let bytes = fs::read(from)?;
+    let mut f = match OpenOptions::new().write(true).create_new(true).open(to) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(Renamed::Exists),
+        Err(e) => return Err(e),
+    };
+    let r = f.write_all(&bytes).and_then(|()| f.sync_all());
+    drop(f);
+    if let Err(e) = r {
+        let _ = fs::remove_file(to);
+        return Err(e);
+    }
+    let _ = fs::remove_file(from);
+    Ok(Renamed::Done)
 }
 
 fn sync_dir(dir: &Path) {
@@ -157,11 +199,61 @@ pub fn write_new(dir: &Path, stem: &str, ext: &str, bytes: &[u8]) -> Result<Path
         let target = dir.join(name);
         match rename_noreplace(&tmp, &target).map_err(|e| map_io(&e, dir))? {
             Renamed::Done => {
-                guard.0 = None;
+                // Wachposten bleibt: entfernt eine uebrig gebliebene Temp-Datei.
                 sync_dir(dir);
                 return Ok(target);
             }
             Renamed::Exists => n += 1,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("lumen-export-u-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn link_weg_vorhandenes_ziel_ist_exists() {
+        let d = dir("link");
+        fs::write(d.join("t"), b"neu").unwrap();
+        fs::write(d.join("x.jpg"), b"alt").unwrap();
+        assert!(matches!(
+            link_remove(&d.join("t"), &d.join("x.jpg")).unwrap(),
+            Renamed::Exists
+        ));
+        assert_eq!(fs::read(d.join("x.jpg")).unwrap(), b"alt");
+        assert!(matches!(
+            link_remove(&d.join("t"), &d.join("x-2.jpg")).unwrap(),
+            Renamed::Done
+        ));
+        assert_eq!(fs::read(d.join("x-2.jpg")).unwrap(), b"neu");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn kopie_rueckfall_schreibt_und_ersetzt_nie() {
+        let d = dir("kopie");
+        fs::write(d.join("t"), b"neu").unwrap();
+        fs::write(d.join("x.jpg"), b"alt").unwrap();
+        assert!(matches!(
+            copy_create_new(&d.join("t"), &d.join("x.jpg")).unwrap(),
+            Renamed::Exists
+        ));
+        assert_eq!(fs::read(d.join("x.jpg")).unwrap(), b"alt");
+        assert!(d.join("t").exists());
+        assert!(matches!(
+            copy_create_new(&d.join("t"), &d.join("y.jpg")).unwrap(),
+            Renamed::Done
+        ));
+        assert_eq!(fs::read(d.join("y.jpg")).unwrap(), b"neu");
+        assert!(!d.join("t").exists());
+        fs::remove_dir_all(&d).unwrap();
     }
 }
