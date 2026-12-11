@@ -1,0 +1,117 @@
+use exif::{In, Reader, Tag, Value};
+use lumen_export::{ExportMeta, SRGB_ICC, exif_bytes};
+
+fn meta() -> ExportMeta {
+    ExportMeta {
+        make: "NIKON CORPORATION".into(),
+        model: "NIKON Z 6_3".into(),
+        lens: Some("NIKKOR Z 50mm f/1.8 S".into()),
+        // 2026-05-01 12:34:56
+        captured_at: Some(1_777_638_896),
+        exposure_time: Some("1/250".into()),
+        f_number: Some(2.8),
+        iso: Some(6400),
+        focal_len: Some(50.0),
+    }
+}
+
+fn lesen(m: &ExportMeta) -> exif::Exif {
+    Reader::new()
+        .read_raw(exif_bytes(m, "Lumen 0.1.0"))
+        .unwrap()
+}
+
+fn text(e: &exif::Exif, t: Tag) -> String {
+    match &e.get_field(t, In::PRIMARY).unwrap().value {
+        Value::Ascii(v) => String::from_utf8(v[0].clone()).unwrap(),
+        v => panic!("kein Text: {v:?}"),
+    }
+}
+
+fn rational(e: &exif::Exif, t: Tag) -> (u32, u32) {
+    match &e.get_field(t, In::PRIMARY).unwrap().value {
+        Value::Rational(v) => (v[0].num, v[0].denom),
+        v => panic!("kein Rational: {v:?}"),
+    }
+}
+
+#[test]
+fn kamera_objektiv_roundtrip() {
+    let e = lesen(&meta());
+    assert_eq!(text(&e, Tag::Make), "NIKON CORPORATION");
+    assert_eq!(text(&e, Tag::Model), "NIKON Z 6_3");
+    assert_eq!(text(&e, Tag::LensModel), "NIKKOR Z 50mm f/1.8 S");
+    assert_eq!(text(&e, Tag::DateTimeOriginal), "2026:05:01 12:34:56");
+    assert_eq!(text(&e, Tag::Software), "Lumen 0.1.0");
+    assert_eq!(rational(&e, Tag::ExposureTime), (1, 250));
+    assert_eq!(rational(&e, Tag::FNumber), (28, 10));
+    assert_eq!(rational(&e, Tag::FocalLength), (50, 1));
+    let iso = e
+        .get_field(Tag::PhotographicSensitivity, In::PRIMARY)
+        .unwrap();
+    assert_eq!(iso.value.get_uint(0), Some(6400));
+    let o = e.get_field(Tag::Orientation, In::PRIMARY).unwrap();
+    assert_eq!(o.value.get_uint(0), Some(1));
+    let c = e.get_field(Tag::ColorSpace, In::PRIMARY).unwrap();
+    assert_eq!(c.value.get_uint(0), Some(1));
+}
+
+#[test]
+fn belichtungszeit_dezimal_und_ganz() {
+    let mut m = meta();
+    m.exposure_time = Some("2.5".into());
+    let (n, d) = rational(&lesen(&m), Tag::ExposureTime);
+    assert_eq!(u64::from(n) * 2, u64::from(d) * 5);
+    m.exposure_time = Some("30".into());
+    let (n, d) = rational(&lesen(&m), Tag::ExposureTime);
+    assert_eq!(n / d, 30);
+    assert_eq!(n % d, 0);
+}
+
+#[test]
+fn fehlende_felder_fehlen() {
+    let m = ExportMeta {
+        make: "X".into(),
+        model: "Y".into(),
+        lens: None,
+        captured_at: None,
+        exposure_time: None,
+        f_number: None,
+        iso: None,
+        focal_len: None,
+    };
+    let e = lesen(&m);
+    for t in [
+        Tag::LensModel,
+        Tag::PhotographicSensitivity,
+        Tag::DateTimeOriginal,
+        Tag::ExposureTime,
+        Tag::FNumber,
+        Tag::FocalLength,
+    ] {
+        assert!(e.get_field(t, In::PRIMARY).is_none(), "{t} vorhanden");
+    }
+    assert_eq!(text(&e, Tag::Make), "X");
+}
+
+#[test]
+fn nie_gps_oder_seriennummer() {
+    let e = lesen(&meta());
+    for f in e.fields() {
+        assert_ne!(f.tag, Tag::GPSVersionID);
+        assert_ne!(f.tag, Tag::BodySerialNumber);
+        assert_ne!(f.tag, Tag::MakerNote);
+        assert_ne!(f.tag, Tag::CameraOwnerName);
+        assert_ne!(f.tag, Tag::LensSerialNumber);
+    }
+    let raw = exif_bytes(&meta(), "Lumen 0.1.0");
+    assert_eq!(&raw[..4], b"II*\0");
+}
+
+#[test]
+fn icc_ist_srgb() {
+    assert_eq!(&SRGB_ICC[36..40], b"acsp");
+    assert_eq!(&SRGB_ICC[16..20], b"RGB ");
+    assert_eq!(&SRGB_ICC[20..24], b"XYZ ");
+    assert!(SRGB_ICC.len() < 4096);
+}

@@ -8,6 +8,10 @@ description = "Export (JPEG/PNG/TIFF): Optionen, Dateinamen, atomares Schreiben"
 
 [dependencies]
 thiserror.workspace = true
+lumen-raw.workspace = true
+
+[dev-dependencies]
+kamadak-exif.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
