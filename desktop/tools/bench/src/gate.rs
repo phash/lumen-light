@@ -165,6 +165,8 @@ pub struct GateReport {
     pub failures: Vec<String>,
     pub warnings: Vec<String>,
     pub skips: Vec<String>,
+    /// Reine Berichtszeilen (`BERICHT …`), nie Exit 1 (G6 auf testbox).
+    pub reports: Vec<String>,
 }
 
 /// Prueft eine Stufe gegen ihre Grenze (strikt kleiner); `None` ist ein Fehler.
@@ -296,6 +298,504 @@ pub fn only_decode_failed(report: &GateReport, result: &BenchResult, limits: &Ga
     frame.is_empty()
 }
 
+/// `true`, wenn mindestens ein Frame-Gate verfehlt ist (Messwert ueber der
+/// Grenze, fehlender Wert oder gescheiterte Frame-Messung); SKIP mit
+/// `--allow-software` zaehlt nicht. Ausloeser der Wiederholung
+/// `--retry-red-frames` (Manuel 2026-12-09, 4C).
+pub fn frame_gate_failed(report: &GateReport, result: &BenchResult, limits: &GateLimits) -> bool {
+    if report.failures.is_empty() || frame_skips(result, limits).is_some() {
+        return false;
+    }
+    let mut frame = Vec::new();
+    frame_pruefen(&mut frame, result, limits);
+    !frame.is_empty()
+}
+
+/// Wiederholungsregel fuer die Frame-Gates im Einzellauf (`ci.sh`, Manuel
+/// 2026-12-09, 4C, wie die Serienregel): je Frame-Gate zaehlt der Wert des
+/// ersten Laufs, wenn er gruen war, sonst der der Wiederholung. Ein
+/// Frame-Gate ist damit nur rot, wenn es in beiden Laeufen rot ist.
+/// Decode-Werte, Diagnosewerte und Adapter bleiben vom ersten Lauf. Eine
+/// gescheiterte Frame-Messung der Wiederholung laesst den ersten Lauf
+/// stehen (rot bleibt rot); eine gescheiterte des ersten Laufs ersetzt die
+/// Wiederholung ganz.
+pub fn merge_frame_retry(
+    first: &BenchResult,
+    retry: &BenchResult,
+    limits: &GateLimits,
+) -> BenchResult {
+    if retry.frame_error.is_some() {
+        return first.clone();
+    }
+    if first.frame_error.is_some() {
+        return BenchResult {
+            preview_ms: first.preview_ms,
+            editable_ms: first.editable_ms,
+            full_ms: first.full_ms,
+            ..retry.clone()
+        };
+    }
+    let gruen = |wert: Option<f64>, grenze: f64| wert.is_some_and(|v| v < grenze);
+    let waehle = |a: Option<f64>, b: Option<f64>, grenze: f64| {
+        if gruen(a, grenze) { a } else { b }
+    };
+    let l = limits;
+    BenchResult {
+        core_p95_ms: waehle(first.core_p95_ms, retry.core_p95_ms, l.core_p95_ms),
+        edit_p95_ms: waehle(first.edit_p95_ms, retry.edit_p95_ms, l.edit_p95_ms),
+        heavy_p95_ms: waehle(first.heavy_p95_ms, retry.heavy_p95_ms, l.heavy_p95_ms),
+        heavy_drag_p95_ms: waehle(
+            first.heavy_drag_p95_ms,
+            retry.heavy_drag_p95_ms,
+            l.heavy_drag_p95_ms,
+        ),
+        detail_p95_ms: waehle(first.detail_p95_ms, retry.detail_p95_ms, l.detail_p95_ms),
+        denoise_drag_ms: waehle(
+            first.denoise_drag_ms,
+            retry.denoise_drag_ms,
+            l.denoise_drag_ms,
+        ),
+        denoise_proxy_ms: waehle(
+            first.denoise_proxy_ms,
+            retry.denoise_proxy_ms,
+            l.denoise_proxy_ms,
+        ),
+        ..first.clone()
+    }
+}
+
+// ------------------------------------------------------------ Katalog (N6)
+
+/// Grenzen von `lumen-bench catalog` (Spec N6 „Leistung“, Global
+/// Constraints des Plans; nie lockern). G6 ist eine Untergrenze (MB/s bzw.
+/// Prozent der Vergleichskopie, Messwert ≥ Grenze), alle anderen strikt
+/// darunter. G6/G9 nach Manuel 2026-12-07 (G6 = A, G9 = C); G6 auf testbox
+/// nur Bericht (Manuel 2026-12-08, G6 Runde 4 = A).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CatalogLimits {
+    /// G1, hart.
+    pub catalog_open_ms: f64,
+    /// G1b, Warnung.
+    pub catalog_open_10k_ms: f64,
+    /// G1c, Warnung.
+    pub app_start_ms: f64,
+    /// G2, hart.
+    pub grid_frame_p95_ms: f64,
+    /// G2b, Warnung.
+    pub grid_frame_max_ms: f64,
+    /// G3, hart (GPU: Software-Adapter → SKIP mit Freigabe).
+    pub thumb_visible_p95_ms: f64,
+    /// G3b, hart (GPU).
+    pub thumb_cached_p95_ms: f64,
+    /// G4, hart.
+    pub import_placeholders_ms: f64,
+    /// G5, hart; `--quick` (1 000 Bilder) ein Fuenftel.
+    pub import_thumbs_s: f64,
+    /// G6 absolut, hart, Untergrenze; `None` = kein absolutes Gate
+    /// (testbox, Manuel 2026-12-07: nur die Vergleichskopie zaehlt).
+    pub card_copy_mb_s: Option<f64>,
+    /// G6 relativ, Untergrenze: Lumen in Prozent der Vergleichskopie
+    /// (dieselbe Karte je Datei dauerhaft mit SHA-256 auf dieselbe Platte im
+    /// selben Lauf). Hart, ausser `card_copy_report_only`.
+    pub card_copy_pct_of_baseline: f64,
+    /// G6 nur berichten (`BERICHT G6 …`, nie Exit 1): testbox, Manuel
+    /// 2026-12-08 (Runde 4 = A) — die DRAM-lose testbox-SSD (SLC-Cache bricht
+    /// nach ~2 GB ein) bestimmt das Verhaeltnis, nicht Lumen. reference hart.
+    pub card_copy_report_only: bool,
+    /// G7, hart.
+    pub query_p95_ms: f64,
+    /// G8, hart.
+    pub meta_batch_ms: f64,
+    /// G9, hart (GPU-Zeitstempel): Frame-Set von `core_p95` unter Last.
+    pub bg_core_p95: f64,
+    /// G9e, hart (GPU-Zeitstempel): `FRAME_EDIT` unter Last.
+    pub bg_edit_p95: f64,
+    /// G9b, hart (GPU).
+    pub bg_frame_latency_p95: f64,
+    /// G10, Warnung: Zuwachs `rss_mb − rss_empty_mb`.
+    pub rss_delta_mb: f64,
+    /// `--allow-software`: G3/G3b/G9/G9b auf Software-Adaptern (bzw. G9 ohne
+    /// Zeitstempel) als gezaehlter SKIP, sonst Fehler (wie `core_p95`).
+    pub allow_software: bool,
+}
+
+/// Bilder im vollen G5-Lauf und mit `--quick`.
+pub const IMPORT_THUMBS_FULL: u32 = 5_000;
+pub const IMPORT_THUMBS_QUICK: u32 = 1_000;
+
+impl GateProfile {
+    /// Katalog-Grenzen je Profil; `quick` skaliert nur G5 (1 000 statt
+    /// 5 000 Bilder), alle anderen Grenzen bleiben.
+    pub fn catalog_limits(self, quick: bool) -> CatalogLimits {
+        let mut l = match self {
+            GateProfile::Testbox => CatalogLimits {
+                catalog_open_ms: 500.0,
+                catalog_open_10k_ms: 800.0,
+                app_start_ms: 1500.0,
+                grid_frame_p95_ms: 8.0,
+                grid_frame_max_ms: 16.0,
+                thumb_visible_p95_ms: 400.0,
+                thumb_cached_p95_ms: 50.0,
+                import_placeholders_ms: 2000.0,
+                import_thumbs_s: 360.0,
+                card_copy_mb_s: None,
+                card_copy_pct_of_baseline: 90.0,
+                card_copy_report_only: true,
+                query_p95_ms: 10.0,
+                meta_batch_ms: 50.0,
+                bg_core_p95: 8.0,
+                bg_edit_p95: 8.8,
+                bg_frame_latency_p95: 12.0,
+                rss_delta_mb: 400.0,
+                allow_software: false,
+            },
+            GateProfile::Reference => CatalogLimits {
+                catalog_open_ms: 200.0,
+                catalog_open_10k_ms: 300.0,
+                app_start_ms: 800.0,
+                grid_frame_p95_ms: 4.0,
+                grid_frame_max_ms: 10.0,
+                thumb_visible_p95_ms: 150.0,
+                thumb_cached_p95_ms: 33.0,
+                import_placeholders_ms: 1000.0,
+                import_thumbs_s: 180.0,
+                card_copy_mb_s: Some(600.0),
+                card_copy_pct_of_baseline: 90.0,
+                card_copy_report_only: false,
+                query_p95_ms: 5.0,
+                meta_batch_ms: 25.0,
+                bg_core_p95: 8.0,
+                bg_edit_p95: 8.8,
+                bg_frame_latency_p95: 10.0,
+                rss_delta_mb: 400.0,
+                allow_software: false,
+            },
+        };
+        if quick {
+            l.import_thumbs_s *= f64::from(IMPORT_THUMBS_QUICK) / f64::from(IMPORT_THUMBS_FULL);
+        }
+        l
+    }
+}
+
+/// Messwerte von `lumen-bench catalog`; `None` = nicht gemessen (Fehler).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CatalogResult {
+    pub catalog_open_ms: Option<f64>,
+    pub catalog_open_10k_ms: Option<f64>,
+    pub app_start_ms: Option<f64>,
+    pub grid_frame_p95_ms: Option<f64>,
+    pub grid_frame_max_ms: Option<f64>,
+    pub thumb_visible_p95_ms: Option<f64>,
+    pub thumb_cached_p95_ms: Option<f64>,
+    pub import_placeholders_ms: Option<f64>,
+    pub import_thumbs_s: Option<f64>,
+    pub card_copy_mb_s: Option<f64>,
+    /// Lumen in Prozent der Vergleichskopie desselben Laufs.
+    pub card_copy_pct_of_baseline: Option<f64>,
+    /// Vergleichskopie (Mittel davor/danach) in MB/s, fuer den G6-Bericht.
+    pub card_copy_baseline_mb_s: Option<f64>,
+    pub query_p95_ms: Option<f64>,
+    pub meta_batch_ms: Option<f64>,
+    pub bg_core_p95: Option<f64>,
+    pub bg_edit_p95: Option<f64>,
+    pub bg_frame_latency_p95: Option<f64>,
+    /// RSS der App mit 10 000-Bilder-Bibliothek nach 200 Frames.
+    pub rss_mb: Option<f64>,
+    /// RSS der leeren App nach 200 Frames.
+    pub rss_empty_mb: Option<f64>,
+    /// Geraet mit `TIMESTAMP_QUERY` (sonst kein `bg_core_p95`/`bg_edit_p95`).
+    pub timestamps: bool,
+    pub adapter: AdapterSummary,
+}
+
+impl CatalogResult {
+    /// G10: Zuwachs gegenueber der leeren App.
+    pub fn rss_delta_mb(&self) -> Option<f64> {
+        Some(self.rss_mb? - self.rss_empty_mb?)
+    }
+}
+
+/// Ein Gate-Eintrag fuer `catalog-bench.json` (`value`, `limit`, `hard`, `ok`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CatalogEntry {
+    pub name: &'static str,
+    pub value: Option<f64>,
+    pub limit: f64,
+    pub hard: bool,
+    /// Untergrenze (G6): ok bei `value >= limit`.
+    pub at_least: bool,
+    /// Nur Bericht (G6 auf testbox): `ok` zeigt den Vergleich, aber weder
+    /// Fehler noch Warnung.
+    pub report_only: bool,
+    pub ok: bool,
+    /// Gezaehlter SKIP (Software-Adapter mit Freigabe).
+    pub skipped: bool,
+    /// Grund, warum der Wert auf diesem Geraet nicht messbar ist.
+    pub unmeasurable: Option<&'static str>,
+}
+
+/// Grund, warum ein GPU-Wert nicht messbar ist: Software-Adapter (G3, G3b,
+/// G9, G9e, G9b) bzw. Geraet ohne Zeitstempel (nur G9, G9e).
+fn katalog_unmessbar(r: &CatalogResult, zeitstempel: bool) -> Option<&'static str> {
+    if r.adapter.software || r.adapter.device_type == wgpu::DeviceType::Cpu {
+        Some("Software-Adapter")
+    } else if zeitstempel && !r.timestamps {
+        Some("keine Zeitstempel")
+    } else {
+        None
+    }
+}
+
+/// (Name, Wert, Grenze, hart, Untergrenze, GPU, Zeitstempel).
+type RohEintrag = (&'static str, Option<f64>, f64, bool, bool, bool, bool);
+
+/// Alle Eintraege in Ausgabe-Reihenfolge (G1 … G10): 16 auf testbox, 17
+/// mit absolutem G6 (reference).
+pub fn catalog_entries(r: &CatalogResult, l: &CatalogLimits) -> Vec<CatalogEntry> {
+    let g6_absolut: Option<RohEintrag> = l.card_copy_mb_s.map(|g| {
+        (
+            "card_copy_mb_s",
+            r.card_copy_mb_s,
+            g,
+            true,
+            true,
+            false,
+            false,
+        )
+    });
+    let mut roh: Vec<RohEintrag> = vec![
+        (
+            "catalog_open_ms",
+            r.catalog_open_ms,
+            l.catalog_open_ms,
+            true,
+            false,
+            false,
+            false,
+        ),
+        (
+            "catalog_open_10k_ms",
+            r.catalog_open_10k_ms,
+            l.catalog_open_10k_ms,
+            false,
+            false,
+            false,
+            false,
+        ),
+        (
+            "app_start_ms",
+            r.app_start_ms,
+            l.app_start_ms,
+            false,
+            false,
+            false,
+            false,
+        ),
+        (
+            "grid_frame_p95_ms",
+            r.grid_frame_p95_ms,
+            l.grid_frame_p95_ms,
+            true,
+            false,
+            false,
+            false,
+        ),
+        (
+            "grid_frame_max_ms",
+            r.grid_frame_max_ms,
+            l.grid_frame_max_ms,
+            false,
+            false,
+            false,
+            false,
+        ),
+        (
+            "thumb_visible_p95_ms",
+            r.thumb_visible_p95_ms,
+            l.thumb_visible_p95_ms,
+            true,
+            false,
+            true,
+            false,
+        ),
+        (
+            "thumb_cached_p95_ms",
+            r.thumb_cached_p95_ms,
+            l.thumb_cached_p95_ms,
+            true,
+            false,
+            true,
+            false,
+        ),
+        (
+            "import_placeholders_ms",
+            r.import_placeholders_ms,
+            l.import_placeholders_ms,
+            true,
+            false,
+            false,
+            false,
+        ),
+        (
+            "import_thumbs_s",
+            r.import_thumbs_s,
+            l.import_thumbs_s,
+            true,
+            false,
+            false,
+            false,
+        ),
+        (
+            "card_copy_pct_of_baseline",
+            r.card_copy_pct_of_baseline,
+            l.card_copy_pct_of_baseline,
+            !l.card_copy_report_only,
+            true,
+            false,
+            false,
+        ),
+        (
+            "query_p95_ms",
+            r.query_p95_ms,
+            l.query_p95_ms,
+            true,
+            false,
+            false,
+            false,
+        ),
+        (
+            "meta_batch_ms",
+            r.meta_batch_ms,
+            l.meta_batch_ms,
+            true,
+            false,
+            false,
+            false,
+        ),
+        (
+            "bg_core_p95",
+            r.bg_core_p95,
+            l.bg_core_p95,
+            true,
+            false,
+            true,
+            true,
+        ),
+        (
+            "bg_edit_p95",
+            r.bg_edit_p95,
+            l.bg_edit_p95,
+            true,
+            false,
+            true,
+            true,
+        ),
+        (
+            "bg_frame_latency_p95",
+            r.bg_frame_latency_p95,
+            l.bg_frame_latency_p95,
+            true,
+            false,
+            true,
+            false,
+        ),
+        (
+            "rss_delta_mb",
+            r.rss_delta_mb(),
+            l.rss_delta_mb,
+            false,
+            false,
+            false,
+            false,
+        ),
+    ];
+    // G6 absolut (falls vorhanden) direkt vor G6 relativ.
+    let g6 = roh
+        .iter()
+        .position(|e| e.0 == "card_copy_pct_of_baseline")
+        .unwrap_or(roh.len());
+    if let Some(e) = g6_absolut {
+        roh.insert(g6, e);
+    }
+    roh.into_iter()
+        .map(|(name, value, limit, hard, at_least, gpu, zeitstempel)| {
+            let unmeasurable = if gpu {
+                katalog_unmessbar(r, zeitstempel)
+            } else {
+                None
+            };
+            let skipped = unmeasurable.is_some() && l.allow_software;
+            let ok = unmeasurable.is_none()
+                && value.is_some_and(|v| if at_least { v >= limit } else { v < limit });
+            let report_only = name == "card_copy_pct_of_baseline" && l.card_copy_report_only;
+            CatalogEntry {
+                name,
+                value,
+                limit,
+                hard,
+                at_least,
+                report_only,
+                ok,
+                skipped,
+                unmeasurable,
+            }
+        })
+        .collect()
+}
+
+/// Prueft die Katalog-Messung: fehlender Wert = Fehler (auch bei
+/// Warn-Gates), verfehltes hartes Gate = Fehler, verfehltes Warn-Gate =
+/// Warnung; unmessbare GPU-Werte wie `core_p95` (SKIP nur mit Freigabe).
+/// Ein Nur-Bericht-Eintrag (G6 auf testbox) mit Wert ergibt genau eine
+/// `BERICHT`-Zeile; ohne Wert bleibt er ein Fehler (die Messung muss laufen).
+pub fn check_catalog(r: &CatalogResult, l: &CatalogLimits) -> GateReport {
+    let mut rep = GateReport::default();
+    for e in catalog_entries(r, l) {
+        let einheit = match e.name {
+            "import_thumbs_s" => "s",
+            "card_copy_mb_s" => "MB/s",
+            "card_copy_pct_of_baseline" => "%",
+            "rss_delta_mb" => "MB",
+            _ => "ms",
+        };
+        let vergleich = if e.at_least { "<" } else { "≥" };
+        match (e.unmeasurable, e.value) {
+            (Some(grund), _) if e.skipped => rep.skips.push(format!("SKIP {} ({grund})", e.name)),
+            (Some(grund), _) => rep.failures.push(format!(
+                "FEHLER {} fehlt ({grund}, --allow-software nicht gesetzt)",
+                e.name
+            )),
+            (None, None) => rep.failures.push(format!(
+                "FEHLER {} fehlt (keine Messung, Grenze {:.1} {einheit})",
+                e.name, e.limit
+            )),
+            (None, Some(v)) if e.report_only => rep.reports.push(format!(
+                "BERICHT G6 card_copy_mb_s {} MB/s, Vergleichskopie {} MB/s, \
+                 Verhaeltnis {v:.2} % (Grenze {:.1} % nur Bericht)",
+                zahl(r.card_copy_mb_s),
+                zahl(r.card_copy_baseline_mb_s),
+                e.limit
+            )),
+            (None, Some(_)) if e.ok => {}
+            (None, Some(v)) if e.hard => rep.failures.push(format!(
+                "FEHLER {} {v:.2} {einheit} {vergleich} Grenze {:.1} {einheit}",
+                e.name, e.limit
+            )),
+            (None, Some(v)) => rep.warnings.push(format!(
+                "WARNUNG {} {v:.0} {einheit} {vergleich} Grenze {:.1} {einheit}",
+                e.name, e.limit
+            )),
+        }
+    }
+    rep
+}
+
+/// Zwei Nachkommastellen, fehlender Wert als `fehlt`.
+fn zahl(v: Option<f64>) -> String {
+    v.map_or_else(|| "fehlt".to_string(), |v| format!("{v:.2}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -350,6 +850,61 @@ mod tests {
         {
             assert!(zeile.contains(wort), "{zeile}");
         }
+    }
+
+    /// Manuel 2026-12-09 (4C): ein rotes Frame-Gate im Einzellauf wird
+    /// einmal wiederholt und zaehlt nur rot, wenn auch die Wiederholung rot
+    /// ist; gruene Gates des ersten Laufs bleiben gruen.
+    #[test]
+    fn frame_gate_wiederholung_rot_nur_wenn_beide_rot() {
+        let l = GateProfile::Testbox.limits();
+        let mut erst = ergebnis(200.0, 1700.0, 1700.0, 7.3);
+        erst.edit_p95_ms = Some(8.88);
+        erst.heavy_p95_ms = Some(9.61);
+        erst.detail_p95_ms = Some(9.63);
+        assert!(frame_gate_failed(&check_gate(&erst, &l), &erst, &l));
+        let mut wdh = ergebnis(210.0, 1800.0, 1800.0, 8.4);
+        wdh.edit_p95_ms = Some(8.5);
+        wdh.heavy_p95_ms = Some(9.7);
+        wdh.detail_p95_ms = Some(9.2);
+        let m = merge_frame_retry(&erst, &wdh, &l);
+        // core_p95 war gruen: bleibt beim ersten Wert, auch wenn die
+        // Wiederholung rot waere.
+        assert_eq!(m.core_p95_ms, Some(7.3));
+        assert_eq!(m.edit_p95_ms, Some(8.5));
+        assert_eq!(m.heavy_p95_ms, Some(9.7));
+        assert_eq!(m.detail_p95_ms, Some(9.2));
+        // Decode-Werte bleiben vom ersten Lauf.
+        assert_eq!(m.editable_ms, Some(1700.0));
+        let r = check_gate(&m, &l);
+        assert_eq!(r.failures.len(), 1, "{:?}", r.failures);
+        assert!(
+            r.failures[0].starts_with("FEHLER heavy_p95 9.70"),
+            "{:?}",
+            r.failures
+        );
+    }
+
+    /// Nur Frame-Gates loesen die Wiederholung aus; reine Decode-Fehler,
+    /// gruene Laeufe und SKIP (Software mit Freigabe) nicht. Eine
+    /// gescheiterte Frame-Messung zaehlt als rot.
+    #[test]
+    fn frame_gate_rot_erkannt() {
+        let l = GateProfile::Testbox.limits();
+        let gruen = ergebnis(200.0, 1500.0, 1600.0, 7.0);
+        assert!(!frame_gate_failed(&check_gate(&gruen, &l), &gruen, &l));
+        let decode = ergebnis(400.0, 1500.0, 1600.0, 7.0);
+        assert!(!frame_gate_failed(&check_gate(&decode, &l), &decode, &l));
+        let mut fehler = ergebnis(200.0, 1500.0, 1600.0, 7.0);
+        fehler.frame_error = Some("weg".into());
+        assert!(frame_gate_failed(&check_gate(&fehler, &l), &fehler, &l));
+        let sw = GateLimits {
+            allow_software: true,
+            ..l
+        };
+        let mut cpu = ergebnis(200.0, 1500.0, 1600.0, 40.0);
+        cpu.adapter.software = true;
+        assert!(!frame_gate_failed(&check_gate(&cpu, &sw), &cpu, &sw));
     }
 
     #[test]
@@ -767,5 +1322,495 @@ mod tests {
             "{e}"
         );
         assert_eq!(GateProfile::Testbox.to_string(), "testbox");
+    }
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::*;
+
+    /// Alle Werte gruen fuer beide Profile (unter den Reference-Grenzen).
+    fn gruen() -> CatalogResult {
+        CatalogResult {
+            catalog_open_ms: Some(150.0),
+            catalog_open_10k_ms: Some(250.0),
+            app_start_ms: Some(700.0),
+            grid_frame_p95_ms: Some(2.0),
+            grid_frame_max_ms: Some(6.0),
+            thumb_visible_p95_ms: Some(120.0),
+            thumb_cached_p95_ms: Some(20.0),
+            import_placeholders_ms: Some(400.0),
+            import_thumbs_s: Some(30.0),
+            card_copy_mb_s: Some(700.0),
+            card_copy_pct_of_baseline: Some(95.0),
+            card_copy_baseline_mb_s: Some(736.84),
+            query_p95_ms: Some(4.0),
+            meta_batch_ms: Some(10.0),
+            bg_core_p95: Some(7.0),
+            bg_edit_p95: Some(8.0),
+            bg_frame_latency_p95: Some(9.0),
+            rss_mb: Some(500.0),
+            rss_empty_mb: Some(300.0),
+            timestamps: true,
+            adapter: AdapterSummary {
+                name: "Intel(R) UHD Graphics 630 (CFL GT2)".to_string(),
+                device_type: wgpu::DeviceType::IntegratedGpu,
+                backend: wgpu::Backend::Vulkan,
+                software: false,
+            },
+        }
+    }
+
+    #[test]
+    fn catalog_profile_werte() {
+        let t = GateProfile::Testbox.catalog_limits(false);
+        assert_eq!(
+            (
+                t.catalog_open_ms,
+                t.catalog_open_10k_ms,
+                t.app_start_ms,
+                t.grid_frame_p95_ms,
+                t.grid_frame_max_ms,
+                t.thumb_visible_p95_ms,
+                t.thumb_cached_p95_ms,
+            ),
+            (500.0, 800.0, 1500.0, 8.0, 16.0, 400.0, 50.0)
+        );
+        assert_eq!(
+            (
+                t.import_placeholders_ms,
+                t.import_thumbs_s,
+                t.card_copy_pct_of_baseline,
+                t.query_p95_ms,
+                t.meta_batch_ms,
+                t.bg_core_p95,
+                t.bg_edit_p95,
+                t.bg_frame_latency_p95,
+                t.rss_delta_mb,
+            ),
+            (2000.0, 360.0, 90.0, 10.0, 50.0, 8.0, 8.8, 12.0, 400.0)
+        );
+        // G6 auf testbox nur relativ (Manuel 2026-12-07, G6 = A) und nur
+        // Bericht (Manuel 2026-12-08, Runde 4 = A); reference hart.
+        assert_eq!(t.card_copy_mb_s, None);
+        assert!(t.card_copy_report_only);
+        assert!(!t.allow_software);
+        let r = GateProfile::Reference.catalog_limits(false);
+        assert_eq!(
+            (
+                r.catalog_open_ms,
+                r.catalog_open_10k_ms,
+                r.app_start_ms,
+                r.grid_frame_p95_ms,
+                r.grid_frame_max_ms,
+                r.thumb_visible_p95_ms,
+                r.thumb_cached_p95_ms,
+            ),
+            (200.0, 300.0, 800.0, 4.0, 10.0, 150.0, 33.0)
+        );
+        assert_eq!(
+            (
+                r.import_placeholders_ms,
+                r.import_thumbs_s,
+                r.card_copy_mb_s,
+                r.card_copy_pct_of_baseline,
+                r.query_p95_ms,
+                r.meta_batch_ms,
+                r.bg_core_p95,
+                r.bg_edit_p95,
+                r.bg_frame_latency_p95,
+                r.rss_delta_mb,
+            ),
+            (
+                1000.0,
+                180.0,
+                Some(600.0),
+                90.0,
+                5.0,
+                25.0,
+                8.0,
+                8.8,
+                10.0,
+                400.0
+            )
+        );
+        assert!(!r.card_copy_report_only);
+        // Gruene Werte: kein Befund (testbox nur die G6-Berichtszeile), 16
+        // (testbox) bzw. 17 (reference, mit absolutem G6) Eintraege fuer
+        // catalog-bench.json.
+        for (p, n, berichte) in [
+            (GateProfile::Testbox, 16, 1),
+            (GateProfile::Reference, 17, 0),
+        ] {
+            let l = p.catalog_limits(false);
+            let rep = check_catalog(&gruen(), &l);
+            assert!(
+                rep.failures.is_empty() && rep.warnings.is_empty() && rep.skips.is_empty(),
+                "{rep:?}"
+            );
+            assert_eq!(rep.reports.len(), berichte, "{:?}", rep.reports);
+            let e = catalog_entries(&gruen(), &l);
+            assert_eq!(e.len(), n, "{e:?}");
+            assert!(e.iter().all(|e| e.ok && !e.skipped), "{e:?}");
+        }
+        let namen: Vec<&str> = catalog_entries(&gruen(), &r)
+            .iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(
+            namen,
+            [
+                "catalog_open_ms",
+                "catalog_open_10k_ms",
+                "app_start_ms",
+                "grid_frame_p95_ms",
+                "grid_frame_max_ms",
+                "thumb_visible_p95_ms",
+                "thumb_cached_p95_ms",
+                "import_placeholders_ms",
+                "import_thumbs_s",
+                "card_copy_mb_s",
+                "card_copy_pct_of_baseline",
+                "query_p95_ms",
+                "meta_batch_ms",
+                "bg_core_p95",
+                "bg_edit_p95",
+                "bg_frame_latency_p95",
+                "rss_delta_mb",
+            ]
+        );
+    }
+
+    #[test]
+    fn hart_vs_warnung() {
+        let l = GateProfile::Testbox.catalog_limits(false);
+        let mut r = gruen();
+        r.catalog_open_10k_ms = Some(900.0);
+        r.app_start_ms = Some(1600.0);
+        r.grid_frame_max_ms = Some(20.0);
+        r.rss_mb = Some(800.0);
+        let rep = check_catalog(&r, &l);
+        assert!(rep.failures.is_empty(), "{:?}", rep.failures);
+        assert_eq!(rep.warnings.len(), 4, "{:?}", rep.warnings);
+        for (w, name) in rep.warnings.iter().zip([
+            "catalog_open_10k_ms",
+            "app_start_ms",
+            "grid_frame_max_ms",
+            "rss_delta_mb",
+        ]) {
+            assert!(w.starts_with("WARNUNG ") && w.contains(name), "{w}");
+        }
+        let weich: Vec<&str> = catalog_entries(&r, &l)
+            .iter()
+            .filter(|e| !e.hard && !e.report_only)
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(
+            weich,
+            [
+                "catalog_open_10k_ms",
+                "app_start_ms",
+                "grid_frame_max_ms",
+                "rss_delta_mb"
+            ]
+        );
+        // Jedes harte Gate einzeln verfehlt -> genau ein Fehler (G6 auf
+        // testbox nur Bericht, siehe g6_testbox_nur_bericht).
+        type Setzen = fn(&mut CatalogResult);
+        let hart: [(&str, Setzen); 11] = [
+            ("catalog_open_ms", |r| r.catalog_open_ms = Some(500.0)),
+            ("grid_frame_p95_ms", |r| r.grid_frame_p95_ms = Some(8.0)),
+            ("thumb_visible_p95_ms", |r| {
+                r.thumb_visible_p95_ms = Some(400.0)
+            }),
+            ("thumb_cached_p95_ms", |r| {
+                r.thumb_cached_p95_ms = Some(50.0)
+            }),
+            ("import_placeholders_ms", |r| {
+                r.import_placeholders_ms = Some(2000.0)
+            }),
+            ("import_thumbs_s", |r| r.import_thumbs_s = Some(360.0)),
+            ("query_p95_ms", |r| r.query_p95_ms = Some(10.0)),
+            ("meta_batch_ms", |r| r.meta_batch_ms = Some(50.0)),
+            ("bg_core_p95", |r| r.bg_core_p95 = Some(8.0)),
+            ("bg_edit_p95", |r| r.bg_edit_p95 = Some(8.8)),
+            ("bg_frame_latency_p95", |r| {
+                r.bg_frame_latency_p95 = Some(12.0)
+            }),
+        ];
+        for (name, setze) in hart {
+            let mut r = gruen();
+            setze(&mut r);
+            let rep = check_catalog(&r, &l);
+            assert_eq!(rep.failures.len(), 1, "{name}: {:?}", rep.failures);
+            assert!(
+                rep.failures[0].starts_with("FEHLER ") && rep.failures[0].contains(name),
+                "{}",
+                rep.failures[0]
+            );
+        }
+        // G6 ist eine Untergrenze: genau 90 % sind gruen (reference hart).
+        let rf = GateProfile::Reference.catalog_limits(false);
+        let mut r = gruen();
+        r.card_copy_pct_of_baseline = Some(90.0);
+        assert!(check_catalog(&r, &rf).failures.is_empty());
+    }
+
+    #[test]
+    fn g6_testbox_nur_bericht() {
+        // Manuel 2026-12-08 (G6 Runde 4 = A): auf testbox misst das
+        // Verhaeltnis den SSD-Zustand (DRAM-lose SSD, SLC-Cache), nicht
+        // Lumen -> nur Bericht mit Wert, Vergleichswert und Verhaeltnis,
+        // nie Fehler oder Warnung, auch weit unter 90 %.
+        let t = GateProfile::Testbox.catalog_limits(false);
+        let mut r = gruen();
+        r.card_copy_mb_s = Some(120.86);
+        r.card_copy_baseline_mb_s = Some(174.85);
+        r.card_copy_pct_of_baseline = Some(69.12);
+        let rep = check_catalog(&r, &t);
+        assert!(
+            rep.failures.is_empty() && rep.warnings.is_empty() && rep.skips.is_empty(),
+            "{rep:?}"
+        );
+        assert_eq!(
+            rep.reports,
+            [
+                "BERICHT G6 card_copy_mb_s 120.86 MB/s, Vergleichskopie 174.85 MB/s, \
+                 Verhaeltnis 69.12 % (Grenze 90.0 % nur Bericht)"
+            ]
+        );
+        let e = catalog_entries(&r, &t);
+        let g6 = e
+            .iter()
+            .find(|e| e.name == "card_copy_pct_of_baseline")
+            .unwrap();
+        assert!(g6.report_only && !g6.hard && !g6.ok, "{g6:?}");
+        assert!(e.iter().all(|e| e.name != "card_copy_mb_s"));
+        assert_eq!(e.iter().filter(|e| e.report_only).count(), 1);
+        // Gruener Anteil: ebenfalls nur die Berichtszeile.
+        let rep = check_catalog(&gruen(), &t);
+        assert_eq!(
+            rep.reports,
+            [
+                "BERICHT G6 card_copy_mb_s 700.00 MB/s, Vergleichskopie 736.84 MB/s, \
+                 Verhaeltnis 95.00 % (Grenze 90.0 % nur Bericht)"
+            ]
+        );
+        // Ohne Messung kein Bericht, sondern Fehler: die Messung selbst
+        // (Kamera-Import + Vergleichskopien) muss laufen.
+        let mut r = gruen();
+        r.card_copy_pct_of_baseline = None;
+        let rep = check_catalog(&r, &t);
+        assert_eq!(rep.failures.len(), 1, "{:?}", rep.failures);
+        assert!(rep.failures[0].contains("card_copy_pct_of_baseline fehlt"));
+        assert!(rep.reports.is_empty(), "{:?}", rep.reports);
+    }
+
+    #[test]
+    fn g6_reference_hart() {
+        // reference: absolute Grenze 600 MB/s UND 90 %-Regel, beide hart,
+        // keine Berichtszeile (Manuel 2026-12-07/08).
+        let rf = GateProfile::Reference.catalog_limits(false);
+        let mut r = gruen();
+        r.card_copy_mb_s = Some(599.9);
+        let rep = check_catalog(&r, &rf);
+        assert_eq!(
+            rep.failures,
+            ["FEHLER card_copy_mb_s 599.90 MB/s < Grenze 600.0 MB/s"]
+        );
+        assert!(rep.reports.is_empty(), "{:?}", rep.reports);
+        r.card_copy_mb_s = Some(650.0);
+        r.card_copy_pct_of_baseline = Some(89.9);
+        let rep = check_catalog(&r, &rf);
+        assert_eq!(
+            rep.failures,
+            ["FEHLER card_copy_pct_of_baseline 89.90 % < Grenze 90.0 %"]
+        );
+        assert!(
+            catalog_entries(&r, &rf)
+                .iter()
+                .filter(|e| e.name.starts_with("card_copy"))
+                .all(|e| e.hard && !e.report_only)
+        );
+        r.card_copy_pct_of_baseline = None;
+        let rep = check_catalog(&r, &rf);
+        assert!(rep.failures[0].contains("card_copy_pct_of_baseline fehlt"));
+    }
+
+    #[test]
+    fn g9_zwei_saetze_unter_last() {
+        // G9 = Frame-Set von core_p95 unter Last (< 8), G9e = FRAME_EDIT unter
+        // Last (< 8,8), beide hart (Manuel 2026-12-07, G9 = C).
+        for p in [GateProfile::Testbox, GateProfile::Reference] {
+            let l = p.catalog_limits(false);
+            let mut r = gruen();
+            r.bg_core_p95 = Some(7.99);
+            r.bg_edit_p95 = Some(8.79);
+            let rep = check_catalog(&r, &l);
+            assert!(
+                rep.failures.is_empty() && rep.warnings.is_empty() && rep.skips.is_empty(),
+                "{p}: {rep:?}"
+            );
+            r.bg_edit_p95 = Some(8.8);
+            let rep = check_catalog(&r, &l);
+            assert_eq!(
+                rep.failures,
+                ["FEHLER bg_edit_p95 8.80 ms ≥ Grenze 8.8 ms"],
+                "{p}"
+            );
+            r.bg_edit_p95 = None;
+            let rep = check_catalog(&r, &l);
+            assert!(rep.failures[0].contains("bg_edit_p95 fehlt"), "{p}");
+        }
+    }
+
+    #[test]
+    fn quick_skaliert_nur_g5() {
+        for p in [GateProfile::Testbox, GateProfile::Reference] {
+            let voll = p.catalog_limits(false);
+            let quick = p.catalog_limits(true);
+            assert_eq!(quick.import_thumbs_s, voll.import_thumbs_s / 5.0);
+            assert_eq!(
+                CatalogLimits {
+                    import_thumbs_s: voll.import_thumbs_s,
+                    ..quick
+                },
+                voll
+            );
+        }
+        assert_eq!(
+            GateProfile::Testbox.catalog_limits(true).import_thumbs_s,
+            72.0
+        );
+    }
+
+    #[test]
+    fn fehlender_wert_ist_fehler() {
+        let l = GateProfile::Testbox.catalog_limits(false);
+        let mut r = gruen();
+        r.query_p95_ms = None;
+        r.import_thumbs_s = None;
+        let rep = check_catalog(&r, &l);
+        assert_eq!(rep.failures.len(), 2, "{:?}", rep.failures);
+        assert!(
+            rep.failures[0].contains("import_thumbs_s") && rep.failures[0].contains("fehlt"),
+            "{:?}",
+            rep.failures
+        );
+        assert!(
+            rep.failures[1].contains("query_p95_ms"),
+            "{:?}",
+            rep.failures
+        );
+        let e = catalog_entries(&r, &l);
+        let q = e.iter().find(|e| e.name == "query_p95_ms").unwrap();
+        assert!(!q.ok && q.value.is_none());
+    }
+
+    #[test]
+    fn software_adapter_g9_skip() {
+        let mut r = gruen();
+        r.adapter.name = "llvmpipe (LLVM 21.1.8, 256 bits)".to_string();
+        r.adapter.device_type = wgpu::DeviceType::Cpu;
+        r.adapter.software = true;
+        r.thumb_visible_p95_ms = None;
+        r.thumb_cached_p95_ms = None;
+        r.bg_core_p95 = None;
+        r.bg_edit_p95 = None;
+        r.bg_frame_latency_p95 = None;
+        // Ohne Freigabe: Fehler wie bei core_p95.
+        let l = GateProfile::Testbox.catalog_limits(false);
+        let rep = check_catalog(&r, &l);
+        assert!(rep.skips.is_empty(), "{:?}", rep.skips);
+        assert_eq!(rep.failures.len(), 5, "{:?}", rep.failures);
+        for f in &rep.failures {
+            assert!(
+                f.contains("Software-Adapter, --allow-software nicht gesetzt"),
+                "{f}"
+            );
+        }
+        // Mit Freigabe: fuenf gezaehlte SKIPs, keine Fehler.
+        let frei = CatalogLimits {
+            allow_software: true,
+            ..l
+        };
+        let rep = check_catalog(&r, &frei);
+        assert!(rep.failures.is_empty(), "{:?}", rep.failures);
+        assert_eq!(
+            rep.skips,
+            [
+                "SKIP thumb_visible_p95_ms (Software-Adapter)",
+                "SKIP thumb_cached_p95_ms (Software-Adapter)",
+                "SKIP bg_core_p95 (Software-Adapter)",
+                "SKIP bg_edit_p95 (Software-Adapter)",
+                "SKIP bg_frame_latency_p95 (Software-Adapter)",
+            ]
+        );
+        let e = catalog_entries(&r, &frei);
+        assert_eq!(e.iter().filter(|e| e.skipped).count(), 5);
+        // Hardware ohne Zeitstempel: nur bg_core_p95 und bg_edit_p95 sind
+        // unmessbar.
+        let mut ohne = gruen();
+        ohne.timestamps = false;
+        ohne.bg_core_p95 = None;
+        ohne.bg_edit_p95 = None;
+        let rep = check_catalog(&ohne, &frei);
+        assert_eq!(
+            rep.skips,
+            [
+                "SKIP bg_core_p95 (keine Zeitstempel)",
+                "SKIP bg_edit_p95 (keine Zeitstempel)"
+            ]
+        );
+        assert!(rep.failures.is_empty(), "{:?}", rep.failures);
+    }
+
+    #[test]
+    fn g1b_feld_pflicht() {
+        let l = GateProfile::Testbox.catalog_limits(false);
+        let mut r = gruen();
+        r.catalog_open_10k_ms = None;
+        let rep = check_catalog(&r, &l);
+        assert_eq!(rep.failures.len(), 1, "{:?}", rep.failures);
+        assert!(
+            rep.failures[0].contains("catalog_open_10k_ms fehlt"),
+            "{}",
+            rep.failures[0]
+        );
+        r.catalog_open_10k_ms = Some(5000.0);
+        let rep = check_catalog(&r, &l);
+        assert!(rep.failures.is_empty(), "{:?}", rep.failures);
+        assert_eq!(rep.warnings.len(), 1, "{:?}", rep.warnings);
+        assert!(rep.warnings[0].contains("catalog_open_10k_ms"));
+    }
+
+    #[test]
+    fn g10_ist_zuwachs() {
+        let l = GateProfile::Testbox.catalog_limits(false);
+        let mut r = gruen();
+        r.rss_empty_mb = Some(380.0);
+        r.rss_mb = Some(770.0);
+        assert_eq!(r.rss_delta_mb(), Some(390.0));
+        let rep = check_catalog(&r, &l);
+        assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+        let e = catalog_entries(&r, &l);
+        let g10 = e.iter().find(|e| e.name == "rss_delta_mb").unwrap();
+        assert_eq!(
+            (g10.value, g10.limit, g10.hard),
+            (Some(390.0), 400.0, false)
+        );
+        r.rss_mb = Some(781.0);
+        let rep = check_catalog(&r, &l);
+        assert_eq!(rep.warnings.len(), 1, "{:?}", rep.warnings);
+        assert!(
+            rep.warnings[0].contains("rss_delta_mb 401"),
+            "{:?}",
+            rep.warnings
+        );
+        r.rss_empty_mb = None;
+        assert_eq!(r.rss_delta_mb(), None);
+        let rep = check_catalog(&r, &l);
+        assert_eq!(rep.failures.len(), 1, "{:?}", rep.failures);
+        assert!(rep.failures[0].contains("rss_delta_mb fehlt"));
     }
 }

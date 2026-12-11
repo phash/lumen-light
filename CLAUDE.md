@@ -128,6 +128,10 @@ gesetzt — pytest läuft sonst gegen 429er.
 | `frontend/src/editor/consent.ts` | DSGVO Consent-Toggles (Modul-Cache + localStorage) |
 | `frontend/src/pages/Marketplace.tsx` | F1: Public-Preset-Browser mit Filter/Sort/Pagination + Detail-Modal |
 | `frontend/src/pages/Editor.tsx` | Orchestrator, ~640 Zeilen. Sidebar/Toolbar/Banners/OverlayCanvas extrahiert |
+| `desktop/crates/lumen-catalog/src/` | N6-Katalog: `db.rs` (Oeffnen, Sperre, Migration, Sicherung), `catalog.rs` (Handle, `poll`), `writer.rs`/`reader.rs` (Threads), `query.rs` (Abfragen = Web-API-Semantik), `import.rs`/`walk.rs`/`jobs.rs` (Referenz-Import, Job-Pool), `card.rs`/`card_import.rs` (Karte, Kamera-Import), `volumes.rs` (online/offline), `watch.rs`/`reconcile.rs`, `sidecar_sync.rs`/`own_writes.rs`/`pending.rs`, `xmp.rs`, `thumbs.rs` (`thumbs.sqlite`) |
+| `desktop/app/lumen/src/catalog_bridge.rs` + `catalog_bridge/` | `CatalogPort` (App ↔ Katalog, Fake in `tests/common/fake_catalog.rs`), `RowCache`, Textur-LRU, `lumen-thumb-io` |
+| `desktop/app/lumen/src/library/` | N6-Bibliothek: Raster/Liste (virtualisiert, Roving-Fokus, Scroll-Anker), Kachel-Widgets, Filter-/Quellen-/Stapel-/Jobleiste, Kamera-Import-Dialog, Entfernen |
+| `desktop/tools/bench/src/catalog.rs` | `lumen-bench catalog` (G1–G10), Gate-Grenzen in `gate.rs` |
 
 ## Desktop (Phase N)
 
@@ -135,8 +139,10 @@ Native App in `desktop/` (Cargo-Workspace, Rust 1.100.0 via `rust-toolchain.toml
 gepinnt). Crates: `libraw-sys` (LibRaw 0.22.3 statisch, LGPL-2.1 oder CDDL), `lumen-raw` (Decode in Stufen,
 `box_downscale`), `lumen-gpu` (wgpu 30, WGSL-Port aus `shaders.ts`), `lumen-core` (reine Editor- und
 Bibliothekslogik aus `frontend/src/{editor,library}`, kein I/O, kein GPU), `lumen-sidecar` (`.lumen`-Format,
-atomares Schreiben, Ausweichordner, `app_dirs`), `tools/bench` (`lumen-bench`), App `app/lumen` (eframe/egui 0.37,
-N3-Editor + N4 Geometrie/Masken, Binary `lumen`).
+atomares Schreiben, Ausweichordner, `app_dirs`), `lumen-catalog` (N6: SQLite-Katalog, Import, Kamera-Import,
+Watcher, XMP, Vorschaubild-Cache; nie an `lumen-gpu`/egui), `tools/bench` (`lumen-bench`, N6 zusaetzlich
+`lumen-bench catalog`), App `app/lumen` (eframe/egui 0.37, N3-Editor + N4 Geometrie/Masken + N5 Detail +
+N6 Bibliothek, Binary `lumen`).
 `spikes/ui-proto` = egui-Wegwerf-Prototyp, eigener Workspace, nicht in `make ci`.
 Decode-/Golden-Tests SKIPpen ohne `tests-fixtures/raw-samples`; `ci.sh` holt den Korpus
 (`scripts/fetch-test-images.sh`) und setzt `LUMEN_REQUIRE_FIXTURES=1` (dann Pflicht; jeder Korpus-Test
@@ -154,7 +160,8 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
 - **OpenMP ist Standard** (N2, Ruling 10): keine Cargo-Features, `LUMEN_OPENMP` (unset/1 = an, 0 = aus,
   sonst Build-Fehler) in `libraw-sys/build.rs`. Linux linkt System-`libgomp`. **Windows (MSVC) braucht
   `LUMEN_LIBOMP_DIR`** = Ordner mit LLVM-`libomp.lib` (`libomp.dll` in `../bin`, wird mit ausgeliefert;
-  testbox: conda `llvm-openmp` unter `~/work/libomp-win/dl/x/Library/lib`), sonst bricht der Build ab
+  testbox: conda `llvm-openmp` unter `/srv/tbdata/archive/work/libomp-win/dl/x/Library/lib`, von
+  `tb-cleanup` aus `~/work` archiviert, nur lesen), sonst bricht der Build ab
   statt still `libomp140` zu linken. Thread-Deckel pro Decode: `TaskCx::max_threads`.
 - **`lumen-raw` (N2)**: `RawSource` (mmap nur fuer Kopf + eingebettete Vorschau, Decode auf einer Kopie
   `read_all()`, kein SIGBUS bei gezogener SD-Karte, F7), Format per Magic Bytes + TIFF-Inhalt
@@ -238,6 +245,47 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   `DESKTOP_ADJUSTMENTS` (TS ebenso). **`webgl.ts` und `EditorSidebar.tsx` iterieren nur `ADJUSTMENTS`**
   (sonst wirft `webgl.ts` in Prod „Uniform … nicht gefunden“). Fehlendes Feld = Standard in
   `apply_adjustments`, TS `mergeGroups`, Python `merge_edit_state`.
+- **Katalog `lumen-catalog` (N6)**: `data_dir()/catalog.sqlite` + exklusive Sperre `catalog.lock` (zweite Instanz
+  = Fehlerseite) + `backups/catalog-v{alt}-{JJJJMMTT-hhmmss}.sqlite` (letzte 3). Schema 001, `KNOWN_VERSION` 1,
+  `application_id` 0x4C554D4E (fremde Datei wird nie angefasst), WAL/`synchronous=NORMAL`/`foreign_keys`, keine
+  Kollation (Sortierung per `lumen_core::util::natural`). Nie von aelterer Version migriert, nie ohne Sicherung
+  migriert; zusaetzlich beim sauberen Schliessen hoechstens einmal je 24 h `VACUUM INTO` (Ruling 11, von Manuel
+  angenommen, ~22 ms bei 10 000 Bildern). Vorschaubild-Cache getrennt: `cache_dir()/thumbs.sqlite` (400er,
+  eingebettete Kamera-Vorschau im Import, O5 = a: unbearbeitete RAWs nie selbst rendern) + `thumbs/ab/cd/<id>-<sig>-1600.jpg`
+  (bei Bedarf ab Kachel x dpr >= 480 Geraetepixel); Schluessel erst SHA-256(size, mtime_ns), nach dem Inhalts-Hash
+  umgeschluesselt (A70). **Threads**: `lumen-catalog-w` (einziger Schreiber, meldet jede Meta-/Edit-Aenderung
+  als `CatalogEvent::ImagesChanged`), `lumen-catalog-read`, Job-Pool (Groesse aus `lumen_core::sched::CpuBudget`,
+  Kerne von der App injiziert), `lumen-volumes`, `lumen-hash`, `lumen-sidecar` (alle `.lumen`-/XMP-Lesezugriffe),
+  `lumen-watch` (notify + Debouncer), `lumen-reconcile`, `lumen-card-scan`/`lumen-card-hash`, Kurzlaeufer
+  `lumen-tmp-clean`/`lumen-free-space`/`lumen-photo-root`; App `lumen-thumb-io-{i}` (4 Threads, JPEG-Dekodieren; Textur-Uploads: sichtbare Kacheln
+  zuerst und ohne Grenze, Vorlauf <= 8 je Frame, A31 geaendert Manuel 2026-12-10, G3b = A; bei offener
+  Sprung-Anforderung (`request_scroll`: Tasten, Scroll-Anker; nicht `request_scroll_continuous` = Bench-Scrollen
+  wie Mausrad/Rollbalken, Review Task 23) fordert `tick_view` die Kacheln des Ziels per `LibraryState::visible_at` schon vor `ui()` an,
+  die Anforderung bleibt fuer `ui()` stehen, Manuel 2026-12-11, G3b = A3),
+  GPU `lumen-thumb-gpu`. `Catalog::open(paths, notify)` ist asynchron (Ergebnis `CatalogEvent::Opened`/`OpenFailed`,
+  Zeiten `at_ms` = ms UTC). **Die App spricht nur ueber `Catalog::poll()` aus `logic()`** und den Port
+  `catalog_bridge::CatalogPort`; jede neue `Catalog`-Methode bzw. `CatalogEvent`-Variante erweitert im selben
+  Commit `app/lumen/src/catalog_bridge.rs` und `tests/common/fake_catalog.rs` (kittests der Bibliothek laufen
+  gegen den Fake, echte Integration `tests/library_catalog.rs`). Einziger Lesepfad fuer Zeilen in `ui()` ist
+  `RowCache` (LRU 2 000), Texturen in `catalog_bridge/textures.rs` (Budget bis 384 MiB). Testhaken
+  `Catalog::__*` (z. B. `__with_card_roots` statt `LUMEN_CARD_ROOTS` in Tests, prozessweite Env stoert parallele Tests).
+  **Lesemodus**: Dateien auf `Removable`/`Network`-Volumes nie mmap (`RawSource::open_read`), Kartendateien unter
+  Linux mit `O_NOATIME`. **Anti-Ziele**: nichts auf der Karte schreiben (auch keine `.lumen`/`.xmp` daneben, A47),
+  Kamera-Import kopiert mit SHA-256 im selben Durchgang nach `<Fotowurzel>/JJJJ/JJJJ-MM-TT/` (Temp-Name,
+  `fsync`, `rename`, Verzeichnis-`fsync`; nie unvollstaendig unter Endnamen), ausgehaengtes Laufwerk = offline,
+  nie „fehlt“; „Entfernen“ nimmt nur aus dem Katalog (O2 = a). **XMP (O1 = b)**: Lesen immer; Schreiben nur
+  `xmp:Rating`/`xmp:Label` nach `<base>.xmp` (`settings.toml` `[import] xmp_write`, Standard an,
+  `xmp_label_names` Standard `"de"`), nie `<name>.xmp` (darktable), nie andere Felder, nie bei unerwarteter
+  Struktur, Einschalten schreibt nichts rueckwirkend. **Lizenzen**: `notify` (CC0-1.0) und `xxhash-rust`
+  (BSL-1.0) als enge `[[licenses.exceptions]]` in `desktop/deny.toml`, `windows-sys@0.60.2` (nur ueber
+  `file-id`) als `[[bans.skip]]`. lumen-core N6: `formats::SUPPORTED_EXT`, `library::{query, selection,
+  shortcut_gate, view_prefs}`, `sched::CpuBudget`. GPU N6: `GpuScheduler` (Tor fuer Hintergrund-Submits, lehnt
+  zu teure Auftraege mit `ERR_TOO_EXPENSIVE` ab) und `ThumbRenderer` (`Developer::new_lazy`, `render_uncached`
+  an Masken-/Entrauschen-/Detail-Cache vorbei, A51). App: Bibliothek in `app/lumen/src/library/` (feste Bloecke,
+  kein `PanelDesc`), `Enter` oeffnet den Editor (Ruling 12, N7 bildet `Loupe` auf die Lupe ab), Desktop-IDs
+  `card-detected-import` und `source-card-{n}`. Windows: `canonicalize` liefert `\\?\C:\…` -> Pfadvergleiche
+  ueber `own_writes::same_key`. Plan + Ledger: `docs/superpowers/plans/2026-12-05-n6-catalog.md`,
+  `...-n6-ledger.md`, Spec `docs/superpowers/specs/2026-12-05-n6-catalog-design.md` (Nachtrag „Umsetzung“).
 - **Begleitdatei `.lumen`** (`lumen-sidecar`): `<exakter Dateiname>.lumen` neben dem Foto (z. B.
   `DSC_0001.NEF.lumen`), nie `.xmp`. Inhalt = `lumenSidecar: 1`, `writer`, `savedAt`, `image` (`path`, `fileName`,
   `size`, SHA-256-`fingerprint`), `editState` (Web-Edit-State); Schema `schemas/lumen-sidecar.schema.json` (Repo-Wurzel, Builder-Ruling 1,
@@ -256,7 +304,16 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   nie eine Begleitdatei (fuer Messungen trotzdem `LUMEN_CONFIG_DIR`/`LUMEN_DATA_DIR` auf
   Scratch-Ordner setzen). `LUMEN_RESTARTS` / `LUMEN_RESTART_AT` = Neustart-Zaehler nach Grafikfehler
   (zweiter Neustart binnen 60 s -> Fehlerseite). `lumen --selftest PFAD` schreibt `selftest.json`
-  (Windows-VM-Selbsttest, `LUMEN_SELFTEST_HEADLESS=1` ohne Fenster).
+  (Windows-VM-Selbsttest, `LUMEN_SELFTEST_HEADLESS=1` ohne Fenster). N6: `LUMEN_CACHE_DIR` lenkt den
+  Vorschaubild-Cache um (Standard Linux `$XDG_CACHE_HOME/lumen` bzw. `~/.cache/lumen`, Windows
+  `%LOCALAPPDATA%\Lumen\cache`); `LUMEN_CARD_ROOTS` (Pfadliste wie `PATH`) ersetzt die Kartenerkennung (Karte
+  = `path:<wurzel>`, Tests/Selbsttest); `LUMEN_DIAG=library` + `LUMEN_DIAG_PHASE=open5k|open10k|grid|cold|empty`
+  treibt `LumenApp` **ohne Fenster** (`diag_headless.rs`, Offscreen-Textur 1600 x 1000 auf `Gpu::headless()`,
+  Ruling 16) und schreibt `lumen-diag.json` (G1–G3b, G10); `lumen-bench catalog` startet das Release-`lumen`
+  so je Phase. `lumen --selftest-catalog ORDNER` schreibt `catalog-selftest.json` (Katalog im eigenen
+  Temp-Ordner, Referenz-Import, Karte, Kamera-Import, Duplikate, Bewertung, XMP, `watcher_start_ms` ueber
+  `LUMEN_SELFTEST_WATCH`). Echte App mit Testkatalog: `LUMEN_DATA_DIR`/`LUMEN_CACHE_DIR` auf frische Ordner,
+  sonst oeffnet `lumen` den Nutzerkatalog.
 - **Goldens** = Look-Referenz aus dem WebGL-Renderer: `frontend/golden/` + `cd frontend && pnpm golden`
   (Playwright/SwiftShader, deterministisch) schreibt `tests-fixtures/goldens/<fixture>/{source.rgb16,
   source.json,<set>.png}` + `sets.json`. Ruling R7: alle 23 Sets nur fuer Nikon_D7100 und
@@ -342,10 +399,34 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   960er-Ziehbild) und `denoise_proxy_ms` <= 114 (auf dem Proxy, beim Loslassen); Grenzen vom Spike,
   beide Profile, nicht lockern. Auf Software-Adaptern werden die Entrauschen-Serien gar nicht gemessen
   (WARP-Bench sonst > 100 min). `editable_ms` enthaelt die Proxy-Schaetzung (+11–13 ms).
-  `ci.sh` macht genau einen Lauf `lumen-bench --gate testbox --runs 5` (nicht den schlechtesten
-  von 5); die Abnahme wertet zusaetzlich den schlechtesten von 5 Gate-Laeufen (`bench5.sh`, von Hand
-  ueber TB). Gleiche SKIP/FEHLER-Regeln wie
-  `core_p95`. Stand 2026-12-01: testbox
+  `ci.sh` macht genau einen Lauf `lumen-bench --gate testbox --retry-red-frames --runs 5` (nicht den
+  schlechtesten von 5); `--retry-red-frames` (nur mit `--gate`, Manuel 2026-12-09, 4C): ist ein
+  Frame-Gate rot, misst `lumen-bench` die Frames einmal neu, ein Frame-Gate zaehlt nur rot, wenn es auch
+  in der Wiederholung rot ist (je Gate; Erstversuch im JSON unter `gate.frame_first_attempt`); die
+  Abnahme wertet zusaetzlich den schlechtesten von 5 Gate-Laeufen (`bench5.sh`, von Hand ueber TB,
+  ohne den Schalter, dort gilt die Serienregel). Gleiche SKIP/FEHLER-Regeln wie
+  `core_p95`. **Messregel Serien (Manuel 2026-12-07)**: `bench5.sh` und `bench-catalog.sh` starten
+  nur auf ruhiger testbox (`scripts/ruhige-testbox.sh`: kein fremder tb-run-Slot, PSI cpu avg300
+  < 5 %, wartet bis 30 min, sonst Exit 3 = Serie ungueltig, nicht rot); ein roter Einzellauf wird
+  sofort einmal wiederholt und zaehlt nur rot, wenn auch die Wiederholung rot ist (erster Versuch
+  bleibt als `/tmp/n5-bench-rot-<i>.json` bzw. `/tmp/n6-catalog-bench-rot-<i>.json`, beide Werte
+  ins Ledger). Fuer den Einzellauf in `ci.sh` gilt sie nur fuer die GPU-Frame-Gates
+  (`--retry-red-frames`, s. o.). N6-Katalog-Gates: G3 `thumb_visible_p95` zaehlt nur Kacheln, die ohne
+  Vorschaubild sichtbar werden (Vorlauf nicht als 0 ms, Manuel 2026-12-09, 1A), G3b `thumb_cached_p95`
+  nur Anforderungen sichtbarer Kacheln (Vorlauf-Anforderungen nicht, 2A), gemessen in der Raster-Phase mit
+  12 Spruengen ausserhalb von Vorlauf und Textur-LRU (Manuel 2026-12-10, G3b = B; 0 Messwerte = FEHLER); G6 auf testbox nur
+  BERICHT (Manuel 2026-12-08: `BERICHT G6 …` mit Lumen-MB/s, Vergleichskopie und Verhaeltnis, nie
+  Exit 1, fehlende Messung bleibt FEHLER; DRAM-lose testbox-SSD mit SLC-Cache-Einbruch nach ~2 GB,
+  Verhaeltnis schwankte 69-134 %), reference hart (Lumen >= 90 % der Vergleichskopie davor/danach im selben Lauf: dieselben Dateien je
+  Datei seriell mit demselben SHA-256 auf eigenem Thread, `fsync`, Warten auf den Hash, `rename` +
+  Verzeichnis-`fsync` wie Lumen; misst Lumens Mehraufwand, nicht den Hash: ohne SHA-NI begrenzt
+  `sha2` den Kamera-Import auf ~210 MB/s), reference zusaetzlich >= 600 MB/s; G7/G8 laufen je Lauf zuerst, vor der Importlast von G4/G5 (testbox-SSD); G9 `bg_core_p95` (Frame-Set `core_p95` unter Hintergrund-Last)
+  < 8 und G9e `bg_edit_p95` (`FRAME_EDIT` unter Last) < 8,8, beide hart. **Katalog-Bench**: `lumen-bench
+  catalog --gate testbox|reference [--quick] [--runs n] [--out datei]` (Schritte per
+  `LUMEN_BENCH_CATALOG_STEPS`, z. B. `app,g9`), Bench-Daten per `desktop/scripts/catalog-corpus.sh` nach
+  `LUMEN_BENCH_DATA` (Standard `~/work/lumen-bench-data`, ~2,7 GB: 10 000 Hardlinks, 2 GB Kartenkopien;
+  nie tmpfs, das Skript bricht dort ab), 5er-Serie `desktop/scripts/bench-catalog.sh` (worst/mean je Gate).
+  `ci.sh` laeuft `--quick` (G5 mit 1 000 Bildern). Stand 2026-12-01: testbox
   gruen (`core_p95` 7,42 ms, Marge zu 8 ms klein, F10 per `HslLut` + N3-Shader-Umformungen), reference
   gruen (bearbeitbar 1 177 ms, Grenze 1 250 ms nach F8, Warnziel 500 ms). Grenzen nicht lockern.
   `--allow-software` nur fuer WARP (Windows-VM).
@@ -367,7 +448,9 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   ganzen Korpus laut Manifest, Goldens, lumen-core-Beilagen, insta-Snapshots nach `share/repo/`), dann
   `ssh testbox "tb-win run lumen ~/work/lumen/desktop/.win-test --until install-result.txt --timeout 80"`
   (N4: 84 Testbinaries, kittests auf WARP ~10 min; mit 30 min kam kein Ergebnis; N5: 91 Testbinaries,
-  ~48 min gesamt, `install.bat` schreibt Zeiten je Binary nach `share/progress.log`). `build-windows.sh`
+  ~48 min gesamt, `install.bat` schreibt Zeiten je Binary nach `share/progress.log`; N6: 135 Testbinaries,
+  `lumen-catalog`-Tests dynamisch aus `crates/lumen-catalog/tests/*.rs`, Katalog-Selbsttest mit
+  `subst K: C:\lumen-card` als Karte und 10 000 Dateien in `C:\lumen-watch` fuer `watcher_start_ms`). `build-windows.sh`
   bricht ab, wenn ein Binary aus `PFLICHT_TESTS` fehlt, und schreibt `goldens-png.expected` (78 PNGs),
   das `install.bat` einzeln prueft. Build mit `CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0
   CARGO_PROFILE_TEST_DEBUG=0` (Platte).
@@ -687,7 +770,7 @@ GitHub Actions sind abgeschaltet. E2E nicht in der Pipeline (Stack-Compose dauer
 
 ## Aktueller Stand
 
-- **Phase N (Desktop, Rust)**: N5 Detail (Lichterrettung, Schaerfen, lokaler Kontrast 1:1 wie GLSL; Entrauschen neu als Starlet-Wavelet mit Garrote und kantengefuehrter Chroma-Schwelle, drei Regler; Detail-Cache und Entrauschen-Cache als Vorpaesse; Panel „Detail“) Umsetzung fertig 2026-12-05, Branch `feat/desktop-n5` (nicht gepusht); Goldens 76 auf anv/lavapipe/radv/DX12-WARP, testbox-Gates gruen (`detail_p95` Marge ~0,45 ms zur 9,6 ms-Grenze), offen bei Manuel: Handabnahme (Plan Task 13). N4 Geometrie und Masken (Crop, Begradigen/Auto, Linse/TCA/Vignette mit Profil-Automatik, 4+4 Masken mit Overlays, Masken-Wirkungs-Textur) Umsetzung fertig 2026-12-03, Branch `feat/desktop-n4`; voller `ci.sh` gruen (inkl. `audit` nach `react-router-dom` 7.18.7 im Branch), testbox-Gates gruen (`edit_p95` Marge zur 8,8 ms-Grenze nur ~0,2-0,5 ms), Reference-Gate gruen; offen bei Manuel: Handabnahme (Plan Task 20 Schritt 3). KI-Masken = eigener Meilenstein nach N9. N3 Editor-UI (`desktop/app/lumen`, `lumen-sidecar`) Umsetzung fertig 2026-12-01, voller `ci.sh` + Reference-Gate gruen; offen bei Manuel: Handabnahme (Plan Task 23 Schritt 3) und F9 im entsperrten eframe-Fenster (bisher nur gesperrte Sitzung). Branch `feat/desktop-n3`. N2 `lumen-raw` + `lumen-gpu` Umsetzung fertig 2026-11-29, testbox-Gate gruen nach F10-Fix (`HslLut`); F8 von Manuel angenommen (Reference-Grenze 1 250 ms), F9 -> N3. N1 `lumen-core` fertig (2026-11-29, Referenzvektoren gruen). N0-Spike fertig (S1 gruen mit offenem Handtest, S2/S4/S5 gruen, S3 gelb: voller Decode Z6III 1,76 s > 1,5 s), Go/No-Go liegt bei Manuel. Branch `feat/desktop-native`.
+- **Phase N (Desktop, Rust)**: N6 Katalog (`lumen-catalog`: SQLite-Katalog, Referenz- und Kamera-Import, Watcher/Abgleich, `.lumen`-Uebernahme, XMP Bewertung/Label, Vorschaubild-Cache mit Hintergrund-Renderer hinter `GpuScheduler`, Bibliothek mit Raster/Liste/Filtern/Auswahl) Umsetzung fertig 2026-12-11 (Tasks 1–23), gemergt 2026-12-11; voller `ci.sh` gruen in 1 von 3 gueltigen Laeufen (2026-12-11, `ci1211e`, ohne Vorbedingung ruhige testbox; dort Warnung G1c `app_start_ms` 2 360 ms > 1 500): die Leistungs-Gates reissen im CI-Einzellauf bei fremder Last weiter (`ci1211` Katalog G3 726 / G3b 106 ms, `ci1211d` GPU `detail_p95` 9,74/9,78 ms auch mit 4C-Wiederholung), testbox-Katalogserie `5a03f94` je Gate gruen (G3 worst 369 ms, G3b 34 ms nach Manuels Entscheidungen 1A/2A/4C/5A und G3b = B/A/A3), aber vom Skript als ganze rot gewertet (Lauf-1-Wiederholung G4 2 753 / G8 731 ms; Je-Gate-Lesart = Builder-Ruling 14, Frage an Manuel); Bench-Treiber scrollte bis `40fc661` mit Sprung-Vorlauf je Frame, neue Serie UNGUELTIG (fremder Slot), 3 Einzellaeufe auf `40fc661` bestanden (G2 6,26–6,29, G3 335–354, G3b 34–37 ms), Windows-VM `GESAMT FAILED=0`, Reference-GPU-Gate gruen; offen: Reference-Katalog-Gate (G3/G3b/G6) bei freiem Speicher auf CachyTop, echte XMP-Dateien, Zweitmeinung (Kontingente leer), Abnahme (Task 24). N5 Detail (Lichterrettung, Schaerfen, lokaler Kontrast 1:1 wie GLSL; Entrauschen neu als Starlet-Wavelet mit Garrote und kantengefuehrter Chroma-Schwelle, drei Regler; Detail-Cache und Entrauschen-Cache als Vorpaesse; Panel „Detail“) Umsetzung fertig 2026-12-05, gemergt 2026-12-11 (#83); Goldens 76 auf anv/lavapipe/radv/DX12-WARP, testbox-Gates gruen (`detail_p95` Marge ~0,45 ms zur 9,6 ms-Grenze), offen bei Manuel: Handabnahme (Plan Task 13). N4 Geometrie und Masken (Crop, Begradigen/Auto, Linse/TCA/Vignette mit Profil-Automatik, 4+4 Masken mit Overlays, Masken-Wirkungs-Textur) Umsetzung fertig 2026-12-03, Branch `feat/desktop-n4`; voller `ci.sh` gruen (inkl. `audit` nach `react-router-dom` 7.18.7 im Branch), testbox-Gates gruen (`edit_p95` Marge zur 8,8 ms-Grenze nur ~0,2-0,5 ms), Reference-Gate gruen; offen bei Manuel: Handabnahme (Plan Task 20 Schritt 3). KI-Masken = eigener Meilenstein nach N9. N3 Editor-UI (`desktop/app/lumen`, `lumen-sidecar`) Umsetzung fertig 2026-12-01, voller `ci.sh` + Reference-Gate gruen; offen bei Manuel: Handabnahme (Plan Task 23 Schritt 3) und F9 im entsperrten eframe-Fenster (bisher nur gesperrte Sitzung). Branch `feat/desktop-n3`. N2 `lumen-raw` + `lumen-gpu` Umsetzung fertig 2026-11-29, testbox-Gate gruen nach F10-Fix (`HslLut`); F8 von Manuel angenommen (Reference-Grenze 1 250 ms), F9 -> N3. N1 `lumen-core` fertig (2026-11-29, Referenzvektoren gruen). N0-Spike fertig (S1 gruen mit offenem Handtest, S2/S4/S5 gruen, S3 gelb: voller Decode Z6III 1,76 s > 1,5 s), Go/No-Go liegt bei Manuel. Branch `feat/desktop-native`.
 - **Phase H**: H1 Prozessversion 2, H1b 16-bit-RAW/Half-Float-Textur und H2 Lighttable komplett (H2a Vorschaubilder, H2b Raster/Sterne/Labels/Filter, H2c Lupe/Vergleich/Einzeltasten, H2d Zoom 1:1/Listen-Tasten/„Ohne Label"/Filter in der URL).
 - **Phase E komplett**: HSL (E1), Tonkurve (E2), Sharpening + Noise (E3), Face-Detection (E4, opt-in), Auto-Straighten (E5).
 - **Phase F1 komplett**: Preset-Marketplace mit Backend (Migration 005, 7 Endpunkte, Auto-Hide), Frontend (Marketplace-Page, Detail-Modal, PresetDialog-Publish-Toggle, Account-Profil + veroeffentlichte Presets).

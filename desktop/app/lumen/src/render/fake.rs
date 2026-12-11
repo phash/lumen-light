@@ -104,6 +104,14 @@ struct Zustand {
     noise_errors: VecDeque<RenderError>,
     /// Generationen der begonnenen `Noise`-Auftraege.
     noise_jobs: Vec<u64>,
+    /// N6: `request_thumb`-Aufrufe (Parameter, lange Kante).
+    thumb_requests: Vec<(DevelopParams, u32)>,
+    /// Ein Editor-Vorschaubild wartet auf `poll_thumb`.
+    thumb_offen: bool,
+    /// `poll_thumb` liefert erst, wenn freigegeben (Standard: sofort).
+    thumb_hold: bool,
+    /// Werte fuer das naechste `drain_frame_ms`.
+    frame_ms: Vec<f64>,
 }
 
 /// Zugriff des Tests auf die Attrappe, auch nachdem der Renderer in die App
@@ -205,7 +213,25 @@ impl FakeHandle {
     pub fn timing_resets(&self) -> usize {
         self.z().timing_resets
     }
+
+    /// N6: `request_thumb`-Aufrufe (Parameter, lange Kante).
+    pub fn thumb_requests(&self) -> Vec<(DevelopParams, u32)> {
+        self.z().thumb_requests.clone()
+    }
+
+    /// Haelt das Ergebnis von `request_thumb` zurueck, bis `hold_thumb(false)`.
+    pub fn hold_thumb(&self, on: bool) {
+        self.z().thumb_hold = on;
+    }
+
+    /// Werte, die das naechste `drain_frame_ms` liefert.
+    pub fn script_frame_ms(&self, v: Vec<f64>) {
+        self.z().frame_ms.extend(v);
+    }
 }
+
+/// Festes Editor-Vorschaubild der Attrappe (8x6, mittelgrau).
+pub const FAKE_THUMB: (u32, u32) = (8, 6);
 
 /// Readback-Ergebnis mit einem um `tilt_deg` geneigten Horizont (oben
 /// hell, unten dunkel, weiche Kante ueber etwa zwei Pixel) fuer die
@@ -509,6 +535,30 @@ impl Renderer for FakeRenderer {
 
     fn adapter(&self) -> AdapterSummary {
         self.handle.z().adapter.clone().unwrap_or_else(fake_adapter)
+    }
+
+    fn request_thumb(&mut self, p: &DevelopParams, long_edge: u32) -> Result<(), RenderError> {
+        if self.proxy.is_none() {
+            return Err(RenderError::gpu("Vorschaubild ohne Proxy"));
+        }
+        let mut z = self.handle.z();
+        z.thumb_requests.push((p.clone(), long_edge));
+        z.thumb_offen = true;
+        Ok(())
+    }
+
+    fn poll_thumb(&mut self) -> Option<(u32, u32, Vec<u8>)> {
+        let mut z = self.handle.z();
+        if !z.thumb_offen || z.thumb_hold {
+            return None;
+        }
+        z.thumb_offen = false;
+        let (w, h) = FAKE_THUMB;
+        Some((w, h, [128u8, 128, 128, 255].repeat((w * h) as usize)))
+    }
+
+    fn drain_frame_ms(&mut self) -> Vec<f64> {
+        std::mem::take(&mut self.handle.z().frame_ms)
     }
 }
 

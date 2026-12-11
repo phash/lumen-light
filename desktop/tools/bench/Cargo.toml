@@ -12,3 +12,7 @@ lumen-raw.workspace = true
 lumen-gpu.workspace = true
 wgpu.workspace = true
 serde_json.workspace = true
+# N6 Task 21: `lumen-bench catalog` (Katalog-Gates G1-G10).
+lumen-catalog.workspace = true
+# Synthetischer Katalog (G7/G8) und kalter Katalog (G3) direkt per SQL.
+rusqlite.workspace = true

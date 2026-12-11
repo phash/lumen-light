@@ -14,7 +14,7 @@
 //! Weckruf (`OpenOptions::notify`) kommt nach jedem gesendeten Ereignis und
 //! beim Ende jedes Threads; `poll()` unterscheidet „noch nichts“ von „fertig“.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{
     Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError, sync_channel,
@@ -22,11 +22,9 @@ use std::sync::mpsc::{
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use sha2::{Digest, Sha256};
-
 use crate::{
     DecodeMode, DecoderRegistry, PROXY_MAX_LONG_EDGE, RawError, RawMeta, RawSource, Rgb16Image,
-    SourceFormat, TaskCx, box_downscale, decode_preview_rgba8,
+    SourceFormat, TaskCx, box_downscale, decode_preview_rgba8, hash,
 };
 
 /// Kanal-Kapazitaet: Vorschau, Groesse, Fingerabdruck, Editable, Full und
@@ -53,6 +51,9 @@ pub struct OpenOptions {
     pub notify: Option<Notify>,
     /// SHA-256 ueber den ganzen Dateiinhalt als `StageEvent::Fingerprint`.
     pub fingerprint: bool,
+    /// Ohne mmap oeffnen (`RawSource::open_read`): Wechseldatentraeger und
+    /// Netzlaufwerke (F7/A43).
+    pub no_mmap: bool,
     /// Nur fuer Tests: `lumen-hash` wartet so lange vor dem Hashen.
     #[doc(hidden)]
     pub __hash_delay: Duration,
@@ -66,6 +67,7 @@ impl Default for OpenOptions {
             max_threads: None,
             notify: None,
             fingerprint: false,
+            no_mmap: false,
             __hash_delay: Duration::ZERO,
         }
     }
@@ -79,6 +81,7 @@ impl std::fmt::Debug for OpenOptions {
             .field("max_threads", &self.max_threads)
             .field("notify", &self.notify.as_ref().map(|_| "Fn"))
             .field("fingerprint", &self.fingerprint)
+            .field("no_mmap", &self.no_mmap)
             .field("__hash_delay", &self.__hash_delay)
             .finish()
     }
@@ -132,6 +135,11 @@ impl StageEvent {
 }
 
 /// Ergebnis von `StagedOpen::poll`.
+// N6: `RawMeta` (in `Editable`/`Full`) ist um ISO, Blende, Zeit und Masse
+// gewachsen, das Ereignis hat 208 statt unter 200 Bytes. `StagePoll` lebt nur
+// kurz auf dem Stack von `logic()`; ein Box je Ereignis braechte nichts und
+// aenderte jeden Aufrufer in der App.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub enum StagePoll {
     /// Naechstes Ereignis.
@@ -349,6 +357,22 @@ pub fn __open_staged_source(
     (open, src)
 }
 
+/// Oeffnet die Quelle so, wie der Worker es tut: `open_read` bei
+/// `opts.no_mmap`, sonst `open` (mmap).
+fn quelle_oeffnen(path: &Path, opts: &OpenOptions) -> Result<RawSource, RawError> {
+    if opts.no_mmap {
+        RawSource::open_read(path)
+    } else {
+        RawSource::open(path)
+    }
+}
+
+/// Nur fuer Tests: oeffnet `path` wie der Worker von `open_staged`.
+#[doc(hidden)]
+pub fn __staged_source(path: &Path, opts: &OpenOptions) -> Result<RawSource, RawError> {
+    quelle_oeffnen(path, opts)
+}
+
 /// Woher der Worker die Quelle nimmt.
 enum Quelle {
     Pfad(PathBuf),
@@ -448,7 +472,7 @@ impl Job {
         let geoeffnet;
         let src: &RawSource = match quelle {
             Quelle::Offen(s) => s,
-            Quelle::Pfad(path) => match RawSource::open(path) {
+            Quelle::Pfad(path) => match quelle_oeffnen(path, opts) {
                 Ok(s) => {
                     geoeffnet = s;
                     &geoeffnet
@@ -518,9 +542,13 @@ impl Job {
                 if !delay.is_zero() {
                     std::thread::sleep(delay);
                 }
-                let hash: [u8; 32] = Sha256::digest(&daten).into();
+                // Eigener Kontext ohne Abbruch: der Hash ist unabhaengig von
+                // `cancel` (Ruling 2). Aus dem Speicher kann nur Abbruch scheitern.
+                let ergebnis = hash::sha256_reader(&daten[..], &TaskCx::default());
                 drop(daten);
-                if senden_an(&tx, StageEvent::Fingerprint(hash)) {
+                if let Ok(hash) = ergebnis
+                    && senden_an(&tx, StageEvent::Fingerprint(hash))
+                {
                     wecken(notify.as_ref());
                 }
             });

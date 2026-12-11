@@ -1,0 +1,224 @@
+//! Bearbeitungen im Katalog: Revision, Edit-Hash, Laden (Plan N6 Task 4,
+//! A13, A71).
+
+mod common;
+
+use common::{TempDir, bilder, direkt, oeffnen, stand, warte};
+use lumen_catalog::edit_hash::edit_hash;
+use lumen_catalog::events::{CatalogEvent, StoredSidecar};
+use lumen_catalog::{Catalog, ImageId};
+use lumen_core::edit_state::ImageEditState;
+use sha2::{Digest, Sha256};
+
+/// (revision, edit_hash) aus `EditStored`.
+fn gespeichert(cat: &Catalog, rest: &mut Vec<CatalogEvent>, req: u64) -> (i64, [u8; 32]) {
+    warte(cat, rest, |e| match e {
+        CatalogEvent::EditStored {
+            req: r,
+            revision,
+            edit_hash,
+            ..
+        } if *r == req => Some((*revision, *edit_hash)),
+        CatalogEvent::Error(msg) => panic!("Fehler: {msg}"),
+        _ => None,
+    })
+}
+
+fn geladen(
+    cat: &Catalog,
+    rest: &mut Vec<CatalogEvent>,
+    req: u64,
+) -> (ImageId, Option<ImageEditState>, i64) {
+    warte(cat, rest, |e| match e {
+        CatalogEvent::Edit {
+            req: r,
+            id,
+            state,
+            revision,
+            ..
+        } if *r == req => Some((*id, state.as_deref().cloned(), *revision)),
+        _ => None,
+    })
+}
+
+/// Gemerkte Begleitdatei-Signatur aus `Edit`.
+fn geladen_signatur(
+    cat: &Catalog,
+    rest: &mut Vec<CatalogEvent>,
+    req: u64,
+) -> Option<StoredSidecar> {
+    warte(cat, rest, |e| match e {
+        CatalogEvent::Edit {
+            req: r, sidecar, ..
+        } if *r == req => Some(sidecar.clone()),
+        _ => None,
+    })
+}
+
+#[test]
+fn erste_zeile_revision_1() {
+    let t = TempDir::new("rev1");
+    let paths = t.paths();
+    let cat = oeffnen(&paths);
+    let mut ev = Vec::new();
+    let conn = direkt(&paths);
+    let ids = bilder(&conn, 1);
+    cat.upsert_edit(ids[0], &stand(0.5), 1_000, 1);
+    let (rev, hash) = gespeichert(&cat, &mut ev, 1);
+    assert_eq!(rev, 1);
+    let (db_rev, db_hash, at, prov): (i64, Vec<u8>, i64, i64) = conn
+        .query_row(
+            "SELECT revision, edit_hash, updated_at, provisional FROM edits WHERE image_id = ?1",
+            [ids[0].0],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (db_rev, db_hash.as_slice(), at, prov),
+        (1, &hash[..], 1_000, 0)
+    );
+    cat.shutdown();
+}
+
+#[test]
+fn revision_zaehlt_hoch() {
+    let t = TempDir::new("rev-hoch");
+    let paths = t.paths();
+    let cat = oeffnen(&paths);
+    let mut ev = Vec::new();
+    let conn = direkt(&paths);
+    let ids = bilder(&conn, 2);
+    // provisional = 1 (wie aus einer .lumen) wird beim Speichern 0.
+    for (i, e) in [0.1, 0.2, 0.3].into_iter().enumerate() {
+        cat.upsert_edit(ids[0], &stand(e), 1_000 + i as i64, i as u64);
+        assert_eq!(gespeichert(&cat, &mut ev, i as u64).0, i as i64 + 1);
+        conn.execute("UPDATE edits SET provisional = 1", [])
+            .unwrap();
+    }
+    cat.upsert_edit(ids[0], &stand(0.4), 2_000, 9);
+    assert_eq!(gespeichert(&cat, &mut ev, 9).0, 4);
+    let (at, prov): (i64, i64) = conn
+        .query_row(
+            "SELECT updated_at, provisional FROM edits WHERE image_id = ?1",
+            [ids[0].0],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((at, prov), (2_000, 0));
+    // Das andere Bild faengt bei 1 an.
+    cat.upsert_edit(ids[1], &stand(0.4), 2_000, 10);
+    assert_eq!(gespeichert(&cat, &mut ev, 10).0, 1);
+    cat.shutdown();
+}
+
+#[test]
+fn edit_hash_stabil() {
+    let a = stand(0.25);
+    let b = stand(0.25);
+    assert_eq!(edit_hash(&a), edit_hash(&b));
+    assert_eq!(edit_hash(&a), edit_hash(&a.clone()));
+    // Definition A13: SHA-256 ueber das kompakte JSON des normalisierten
+    // Stands, Feldreihenfolge der Structs.
+    let json = serde_json::to_vec(&a.clone().normalized()).unwrap();
+    assert!(
+        json.starts_with(b"{\"adjustments\":{"),
+        "{}",
+        String::from_utf8_lossy(&json)
+    );
+    assert!(!json.windows(2).any(|w| w == b": " || w == b", "));
+    let erwartet: [u8; 32] = Sha256::digest(&json).into();
+    assert_eq!(edit_hash(&a), erwartet);
+    // Normalisierung: fehlender Crop = Standard-Crop.
+    let mut c = stand(0.25);
+    c.crop = a.clone().normalized().crop;
+    assert_eq!(edit_hash(&a), edit_hash(&c));
+}
+
+#[test]
+fn edit_hash_aendert_sich() {
+    let a = stand(0.25);
+    let b = stand(0.26);
+    assert_ne!(edit_hash(&a), edit_hash(&b));
+    let mut c = stand(0.25);
+    c.manual_lens_override = true;
+    assert_ne!(edit_hash(&a), edit_hash(&c));
+}
+
+#[test]
+fn keine_zeile_beim_oeffnen() {
+    let t = TempDir::new("keine-zeile");
+    let paths = t.paths();
+    let cat = oeffnen(&paths);
+    let mut ev = Vec::new();
+    let conn = direkt(&paths);
+    let ids = bilder(&conn, 3);
+    cat.load_edit(ids[1], 1);
+    let (_, state, rev) = geladen(&cat, &mut ev, 1);
+    assert_eq!((state, rev), (None, 0));
+    cat.shutdown();
+    let conn = direkt(&paths);
+    let n: i64 = conn
+        .query_row("SELECT count(*) FROM edits", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 0);
+}
+
+#[test]
+fn bearbeitung_laden() {
+    let t = TempDir::new("laden");
+    let paths = t.paths();
+    let cat = oeffnen(&paths);
+    let mut ev = Vec::new();
+    let conn = direkt(&paths);
+    let ids = bilder(&conn, 1);
+    cat.load_edit(ids[0], 1);
+    assert_eq!(geladen(&cat, &mut ev, 1), (ids[0], None, 0));
+
+    let s = stand(-0.7);
+    // Direkt hintereinander: das Laden sieht das Speichern (gleicher Kanal).
+    cat.upsert_edit(ids[0], &s, 5, 2);
+    cat.load_edit(ids[0], 3);
+    let (id, state, rev) = geladen(&cat, &mut ev, 3);
+    assert_eq!((id, state, rev), (ids[0], Some(s), 1));
+    cat.shutdown();
+}
+
+/// Review Task 16: `Edit` traegt die gemerkte Signatur der Begleitdatei
+/// (`edits.sidecar_*`), damit der Editor beim Oeffnen Fremdaenderungen
+/// erkennt (Spec „Oeffnen im Editor … mit obiger Signaturpruefung“).
+#[test]
+fn bearbeitung_laden_mit_signatur() {
+    let t = TempDir::new("laden-sig");
+    let paths = t.paths();
+    let cat = oeffnen(&paths);
+    let mut ev = Vec::new();
+    let conn = direkt(&paths);
+    let ids = bilder(&conn, 1);
+    cat.upsert_edit(ids[0], &stand(0.4), 5, 1);
+    cat.load_edit(ids[0], 2);
+    assert_eq!(
+        geladen_signatur(&cat, &mut ev, 2),
+        None,
+        "noch nie geschrieben"
+    );
+    // Vielfaches von 100 ns: `SystemTime` unter Windows hat 100-ns-Schritte
+    // (Task 22, sonst kommt 1_500_000_100 zurueck).
+    let mtime = std::time::UNIX_EPOCH + std::time::Duration::from_nanos(1_500_000_300);
+    let sig = lumen_sidecar::DiskState {
+        len: 42,
+        mtime: Some(mtime),
+        sha256: [7; 32],
+    };
+    cat.sidecar_written(ids[0], sig, "2026-12-06T10:00:00.000Z".to_owned());
+    cat.load_edit(ids[0], 3);
+    assert_eq!(
+        geladen_signatur(&cat, &mut ev, 3),
+        Some(StoredSidecar {
+            saved_at: Some("2026-12-06T10:00:00.000Z".to_owned()),
+            len: 42,
+            mtime_ns: Some(1_500_000_300),
+            sha256: [7; 32],
+        })
+    );
+    cat.shutdown();
+}

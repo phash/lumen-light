@@ -89,6 +89,25 @@ fn warte(gpu: &Gpu) {
         .expect("poll");
 }
 
+/// Wartet auf das Ergebnis von `pass`. Das Geraet ist mit parallelen Tests
+/// geteilt (`gpu_fuer_test`): ein `poll` eines anderen Threads kann den
+/// Map-Rueckruf ausfuehren, waehrend unser `poll` schon zurueckkehrt. Darum
+/// erneut pollen, bis das Ergebnis da ist (hoechstens 10 s).
+fn abholen(gpu: &Gpu, pass: &mut ReadbackPass) -> Result<lumen_gpu::ReadbackData, GpuError> {
+    let start = std::time::Instant::now();
+    loop {
+        warte(gpu);
+        if let Some(r) = pass.try_take() {
+            return r;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "Ergebnis da (nach 10 s)"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 #[test]
 fn ganzbild_wie_render_to_rgba8() {
     let gpu = gpu_fuer_test();
@@ -100,10 +119,9 @@ fn ganzbild_wie_render_to_rgba8() {
         "angenommen"
     );
     assert!(pass.is_pending());
-    warte(gpu);
+    let daten = abholen(gpu, &mut pass).expect("lesbar");
     let fehler = pollster::block_on(scope.pop());
     assert!(fehler.is_none(), "wgpu-Validierungsfehler: {fehler:?}");
-    let daten = pass.try_take().expect("Ergebnis da").expect("lesbar");
     assert_eq!((daten.width, daten.height), (w, h));
     assert_eq!(
         daten.rgba.len(),
@@ -123,15 +141,13 @@ fn texel_wie_ganzbild() {
     let (tex, referenz, w, _) = entwickelt(gpu);
     let mut pass = ReadbackPass::new(gpu);
     assert!(pass.request_texel(gpu, &tex, 17, 200).expect("Anfrage"));
-    warte(gpu);
-    let daten = pass.try_take().expect("Ergebnis da").expect("lesbar");
+    let daten = abholen(gpu, &mut pass).expect("lesbar");
     assert_eq!((daten.width, daten.height), (1, 1));
     let i = ((200 * w + 17) * 4) as usize;
     assert_eq!(daten.rgba, referenz[i..i + 4].to_vec());
     // Danach ist der Pass wieder frei: Ganzbild mit demselben Pass.
     assert!(pass.request_whole(gpu, &tex).expect("Anfrage"));
-    warte(gpu);
-    let ganz = pass.try_take().expect("Ergebnis da").expect("lesbar");
+    let ganz = abholen(gpu, &mut pass).expect("lesbar");
     assert_eq!(ganz.rgba[i..i + 4], daten.rgba[..]);
 }
 
@@ -147,7 +163,7 @@ fn zweite_anfrage_waehrend_offen() {
     // Abgebildet, aber nicht abgeholt: weiterhin belegt.
     assert!(pass.is_pending());
     assert!(!pass.request_texel(gpu, &tex, 0, 0).expect("Texel-Anfrage"));
-    let daten = pass.try_take().expect("ein Ergebnis").expect("lesbar");
+    let daten = abholen(gpu, &mut pass).expect("lesbar");
     assert_eq!(daten.width, BREITE, "das erste (Ganzbild) gewinnt");
     assert!(pass.try_take().is_none(), "kein zweites Ergebnis");
     assert!(!pass.is_pending());

@@ -17,6 +17,7 @@ lumen-plugin-manifest = { path = "crates/lumen-plugin-manifest" }
 lumen-plugin-api = { path = "crates/lumen-plugin-api" }
 lumen-core = { path = "crates/lumen-core" }
 lumen-sidecar = { path = "crates/lumen-sidecar" }
+lumen-catalog = { path = "crates/lumen-catalog" }
 thiserror = "=2.0.21"
 libc = "=0.2.191"
 memmap2 = "=0.9.12"
@@ -39,13 +40,26 @@ serde = { version = "=1.0.229", features = ["derive"] }
 toml = "=1.2.3"
 semver = { version = "=1.0.28", features = ["serde"] }
 unicode-security = "=0.1.3"
-sha2 = "=0.11.2"
+sha2 = "=0.11.3"
 ed25519-dalek = "=3.0.0"
 base64 = "=0.23.1"
 wit-parser = "=0.263.0"
 schemars = "=1.2.3"
 # Nur unter Windows (app_dirs: SHGetKnownFolderPath, CoTaskMemFree).
-windows-sys = { version = "=0.61.2", features = ["Win32_UI_Shell", "Win32_System_Com", "Win32_Foundation"] }
+windows-sys = { version = "=0.61.2", features = [
+  "Win32_UI_Shell",
+  "Win32_System_Com",
+  "Win32_Foundation",
+  "Win32_Storage_FileSystem",
+  "Win32_System_WindowsProgramming",
+  "Win32_System_Diagnostics_Debug",
+  "Win32_NetworkManagement_WNet",
+  "Win32_System_Threading",
+  "Win32_System_Ioctl",
+  "Win32_System_IO",
+  "Win32_System_SystemInformation",
+  "Win32_Security",
+] }
 serde-saphyr = { version = "=2.1.1", default-features = false, features = ["serialize", "deserialize"] }
 # N3 Editor-App (Spec „Rahmenbedingungen“): eframe nur mit wgpu, wayland, x11,
 # accesskit; ohne default_fonts, clipboard, persistence, links, system_fonts.
@@ -61,6 +75,15 @@ rfd = "=0.17.2"
 winit = { version = "=0.30.13", default-features = false, features = ["wayland-csd-adwaita-notitle"] }
 # Test: Harness::new_eframe braucht das Feature eframe; ohne wgpu/snapshot.
 egui_kittest = { version = "=0.37.0", features = ["eframe"] }
+# N6 Katalog (A1): SQLite eingebaut, keine System-Bibliothek.
+rusqlite = { version = "=0.43.0", features = ["bundled"] }
+# N6 Referenz-Import: Verzeichnisbaum ohne Symlinks folgen.
+walkdir = "=2.5.1"
+# N6 Watcher (O4 = a): notify mit Entprellung; Lizenzausnahmen in deny.toml.
+notify = "=9.0.0"
+notify-debouncer-full = "=0.8.0"
+# N6 XMP (A17): Bewertung/Label lesen und schreiben, kein Adobe-SDK.
+quick-xml = "=0.42.0"
 
 # Abhaengigkeiten auch im Debug-Profil optimiert bauen (Decode-Tests sonst traege).
 [profile.dev.package."*"]

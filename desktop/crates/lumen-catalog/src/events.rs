@@ -1,0 +1,208 @@
+//! Ereignisse des Katalogs an die App (`Catalog::poll`, nur aus `logic()`).
+//! Jedes Ereignis weckt die App ueber `Notify` (genau ein Aufruf je
+//! Ereignis).
+
+use std::path::PathBuf;
+use std::sync::mpsc::Sender;
+
+use lumen_core::edit_state::ImageEditState;
+
+use crate::Notify;
+use crate::OpenError;
+use crate::card::{CardId, CardInfo};
+use crate::card_import::CardScanResult;
+use crate::db::OpenInfo;
+use crate::ids::{FolderId, ImageId, ImportId, JobId, VolumeId};
+use crate::jobs::{JobKind, JobProgress, JobSummary};
+use crate::query::QueryResult;
+use crate::schema::ImageRow;
+use crate::thumbs::ThumbKind;
+use crate::volumes::VolumeStatus;
+
+/// Spaetere Tasks ergaenzen Varianten (Jobs, Volumes, Karten, Vorschaubilder,
+/// Watcher). `generation` = Generation der Abfrage (Plan: `gen`, in Edition
+/// 2024 reserviert, Ruling Task 3).
+/// Gemerkte Signatur der Begleitdatei eines Bildes (`edits.sidecar_saved_at`,
+/// `sidecar_len`, `sidecar_mtime_ns`, `sidecar_sha256`). Verglichen wird
+/// Laenge + SHA-256 des Inhalts (wie `OwnWrites`); `mtime_ns` nur zur
+/// Auskunft.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredSidecar {
+    pub saved_at: Option<String>,
+    pub len: u64,
+    pub mtime_ns: Option<i64>,
+    pub sha256: [u8; 32],
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum CatalogEvent {
+    /// Katalog offen (auch nach `restore_backup`/`recreate`).
+    Opened(OpenInfo),
+    /// Oeffnen gescheitert; nach `Corrupt` sind `restore_backup`/`recreate`
+    /// moeglich.
+    OpenFailed(OpenError),
+    QueryDone(QueryResult),
+    /// Abfrage oder Seitenabruf gescheitert (`library-retry`).
+    QueryFailed {
+        generation: u64,
+        msg: String,
+    },
+    /// Zeilen in der Reihenfolge der angefragten IDs (unbekannte fehlen).
+    Rows {
+        generation: u64,
+        rows: Vec<ImageRow>,
+    },
+    /// Antwort auf `set_meta` und `remove_images`; `Err` = Text fuer
+    /// „Änderung nicht gespeichert: <Grund>“.
+    MetaDone {
+        req: u64,
+        result: Result<(), String>,
+    },
+    EditStored {
+        req: u64,
+        id: ImageId,
+        revision: i64,
+        edit_hash: [u8; 32],
+    },
+    /// Antwort auf `load_edit`; `revision` 0 = keine Zeile. Stand als `Box`
+    /// (sonst waere jedes Ereignis > 500 Byte, clippy `large_enum_variant`).
+    /// `sidecar` = gemerkte Signatur der zuletzt geschriebenen bzw.
+    /// uebernommenen Begleitdatei (`edits.sidecar_*`), `None` ohne Zeile oder
+    /// solange keine geschrieben wurde; der Editor vergleicht sie beim
+    /// Oeffnen mit der Datei (Spec „Oeffnen im Editor … Signaturpruefung“).
+    Edit {
+        req: u64,
+        id: ImageId,
+        state: Option<Box<ImageEditState>>,
+        revision: i64,
+        sidecar: Option<StoredSidecar>,
+    },
+    /// Neue Bilder im Katalog (Import: je geschriebenem Buendel mit neuen
+    /// Zeilen).
+    ImagesAdded,
+    /// Meta oder Bearbeitung dieser Bilder geaendert (jede erfolgreiche
+    /// Schreibaenderung; N7-Stapel-Undo haengt sich daran).
+    ImagesChanged(Vec<ImageId>),
+    ImagesRemoved(Vec<ImageId>),
+    /// Ordnerbaum (nach dem Oeffnen und nach Aenderungen der Zaehler).
+    Folders(Vec<FolderNode>),
+    /// Zustand aller Katalog-Volumes: nach dem Oeffnen und bei jeder
+    /// Aenderung (online/offline, Einhaengepunkt, Label, Art, Karte).
+    Volumes(Vec<VolumeStatus>),
+    /// Karte eingesteckt (oder an anderer Stelle neu eingehaengt). Nie fuer
+    /// eine ignorierte Karte vor ihrem Aushaengen.
+    CardDetected(CardInfo),
+    /// Karte ausgehaengt; ein `dismiss_card` verfaellt damit.
+    CardGone(CardId),
+    /// Ergebnis von `card_scan` (vor dem `JobDone { CardScan }`).
+    CardScan {
+        job: JobId,
+        result: Box<CardScanResult>,
+    },
+    /// Antwort auf `free_space`: freie Bytes am Pfad (bzw. naechsten
+    /// existierenden Vorfahren), `None` = nicht ermittelbar.
+    FreeSpace {
+        req: u64,
+        path: PathBuf,
+        bytes: Option<u64>,
+    },
+    /// Fortschritt eines Hintergrund-Jobs (gedrosselt).
+    Job(JobProgress),
+    /// Job beendet (auch abgebrochen). Die App leitet `AppEvent::ImportDone`
+    /// (Plugin-Ereignis + Ende-Ansage) nur aus `kind: Import | CardImport`
+    /// mit `summary.import_id: Some(_)` ab; ein Import eines schon
+    /// katalogisierten Ordners meldet `Rescan`, das Fortsetzen offener
+    /// Metadaten nach Start/Einhaengen `Reconcile` (ohne `import_id`).
+    JobDone {
+        job: JobId,
+        kind: JobKind,
+        summary: JobSummary,
+    },
+    /// Zahlen der Quellenleiste: nach dem Oeffnen und nach jeder Aenderung
+    /// einer Zahl. `last_import` = juengster Import mit Bildern und seine
+    /// heutige Bildzahl.
+    SourceCounts {
+        all: u64,
+        last_import: Option<(ImportId, u64)>,
+        missing: u64,
+    },
+    /// Liegengebliebene Begleitdateien (Neuversuch nach Start, Volume
+    /// online, `reconcile`): Bild, Foto-Pfad, Katalog-Stand. Die App schreibt
+    /// ueber `lumen-io` und meldet `sidecar_written` bzw. `sidecar_failed`.
+    PendingWrites {
+        sidecar: Vec<(ImageId, PathBuf, ImageEditState)>,
+    },
+    /// Vorschaubild dieses Bildes im Cache neu bzw. ersetzt (400er oder
+    /// 1600er): die App laedt die Textur neu. Nicht nach dem Umschluesseln
+    /// (A70).
+    ThumbStored(ImageId),
+    /// Vorschaubild, das nur die App (GPU) erzeugen kann: `Developed` (Bild
+    /// mit Bearbeitung ohne gueltiges entwickeltes Vorschaubild, `edit` =
+    /// Stand) bzw. `Decoded` (RAW ohne oder mit zu kleiner eingebetteter
+    /// Vorschau). Die App gibt es beim Renderer in Auftrag (Task 20) und
+    /// meldet das Ergebnis mit genau dieser `src_sig` ueber
+    /// `Catalog::store_thumb`. `no_mmap`: Volume `Removable`/`Network`, die
+    /// Datei nur mit `RawSource::open_read` lesen (A43). Stand als `Box`
+    /// (clippy `large_enum_variant`, wie `Edit`).
+    ThumbWanted {
+        id: ImageId,
+        kind: ThumbKind,
+        path: PathBuf,
+        no_mmap: bool,
+        src_sig: [u8; 32],
+        edit: Option<Box<ImageEditState>>,
+    },
+    /// Verschiebe-Erkennung ohne Umbenennungs-Ereignis (A24): so viele
+    /// fehlende Bilder per Inhalts-Hash am neuen Ort wiedergefunden und
+    /// umgehaengt (ID, Meta, Edit bleiben). Die App sagt „1 verschobenes
+    /// Bild wiedergefunden.“ bzw. „n verschobene Bilder wiedergefunden.“ an.
+    Moved {
+        count: u64,
+    },
+    /// Eine Ueberwachung liess sich nicht anlegen (inotify-Grenze, `ENOSPC`);
+    /// betroffene Wurzeln werden nur beim Fokus abgeglichen. Einmal je
+    /// Sitzung; die App zeigt das Banner `watch-limit`.
+    WatchLimit,
+    /// `SQLITE_CORRUPT`/`SQLITE_NOTADB` im Betrieb: der Writer schreibt nicht
+    /// mehr, die App zeigt `catalog-corrupt`.
+    Corrupt,
+    Error(String),
+}
+
+/// Ein Ordner der Quellenleiste.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderNode {
+    pub id: FolderId,
+    pub parent: Option<FolderId>,
+    pub volume_id: VolumeId,
+    pub rel_path: String,
+    pub abs_path: PathBuf,
+    /// Letzter Pfadteil; Volume-Wurzel: Label bzw. Einhaengepunkt.
+    pub name: String,
+    /// Bilder im Teilbaum auf demselben Volume (wie `Source::Folder {
+    /// recursive: true }`).
+    pub count_recursive: usize,
+    pub is_root: bool,
+    /// Volume nicht eingehaengt.
+    pub offline: bool,
+}
+
+/// Ereignis-Senke beider Threads: senden, dann wecken.
+#[derive(Clone)]
+pub(crate) struct Sink {
+    tx: Sender<CatalogEvent>,
+    notify: Notify,
+}
+
+impl Sink {
+    pub(crate) fn new(tx: Sender<CatalogEvent>, notify: Notify) -> Self {
+        Self { tx, notify }
+    }
+
+    pub(crate) fn send(&self, ev: CatalogEvent) {
+        // Handle schon fallen gelassen: niemand hoert mehr zu.
+        if self.tx.send(ev).is_ok() {
+            (self.notify)();
+        }
+    }
+}

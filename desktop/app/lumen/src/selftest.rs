@@ -21,6 +21,8 @@
 //! Ein Waechter-Thread schreibt nach `GESAMT_S` den Stand und beendet den
 //! Prozess (Fenster ohne Frames, haengendes Laden).
 
+pub mod catalog;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -289,6 +291,10 @@ fn deps(renderer: WgpuRenderer) -> AppDeps<WgpuRenderer> {
         restarted: None,
         restart_at: None,
         diag: None,
+        // Selbsttest ohne Katalog (Editor wie N3).
+        catalog: None,
+        reveal: None,
+        thumbs: None,
     }
 }
 

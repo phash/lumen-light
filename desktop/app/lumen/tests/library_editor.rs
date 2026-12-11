@@ -1,0 +1,944 @@
+//! Bibliothek ↔ Editor (Plan N6 Task 16, Spec „Bibliothek ↔ Editor“,
+//! „Begleitdatei `.lumen` und Katalog“): Oeffnen per `ImageId`, Startzustand
+//! aus dem Katalog, Blaettern ueber die Ergebnisliste, Autosave zuerst in den
+//! Katalog. `FakeCatalog` + `FakeRenderer`; Lesen und Schreiben der
+//! Begleitdateien laufen echt auf `lumen-io`.
+
+mod common;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use common::TempDir;
+use common::fake_catalog::Call;
+use common::library::{Aufbau, L, bibliothek, bibliothek_ids, bibliothek_mit, thumb_cache, zeile};
+use egui::{Key, Modifiers};
+use lumen::catalog_bridge::CatalogPort;
+use lumen::folder::NavDir;
+use lumen::session::{BannerKind, Stage};
+use lumen::strings;
+use lumen::ui::ids;
+use lumen::view::View as MainView;
+use lumen_catalog::events::StoredSidecar;
+use lumen_catalog::schema::ImageRow;
+use lumen_catalog::{CatalogEvent, ImageId, ThumbKind, VolumeId, VolumeKind, VolumeStatus};
+use lumen_core::adjustments::AdjustmentKey;
+use lumen_core::edit_state::ImageEditState;
+use lumen_core::editor::keys::cmd;
+use lumen_core::library::filter::ImageSort;
+use lumen_raw::OpenOptions;
+use lumen_sidecar::{Fingerprint, ImageRef, SidecarFile, beside_path, to_bytes};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+// ----- Helfer -----
+
+fn jpeg(path: &Path) {
+    let img = image::RgbImage::from_fn(40, 30, |x, y| {
+        image::Rgb([(x * 6) as u8, (y * 8) as u8, ((x + y) * 3) as u8])
+    });
+    img.save_with_format(path, image::ImageFormat::Jpeg)
+        .unwrap();
+}
+
+/// Zeilen mit echten JPEGs in `dir` (`b<id>.jpg`).
+fn echte_zeilen(dir: &Path, ids: &[i64]) -> HashMap<i64, ImageRow> {
+    ids.iter()
+        .map(|&id| {
+            let mut r = zeile(id);
+            r.path = dir.join(format!("b{id}.jpg"));
+            jpeg(&r.path);
+            (id, r)
+        })
+        .collect()
+}
+
+fn stand(e: f64) -> ImageEditState {
+    let mut adj = serde_json::to_value(lumen_core::adjustments::Adjustments::new_image()).unwrap();
+    adj["exposure"] = json!(e);
+    serde_json::from_value(json!({ "adjustments": adj })).unwrap()
+}
+
+fn fingerabdruck(p: &Path) -> Fingerprint {
+    Fingerprint(Sha256::digest(std::fs::read(p).unwrap()).into())
+}
+
+/// Passende Begleitdatei (Groesse und Fingerabdruck) neben `foto`.
+fn passende_begleitdatei(foto: &Path, e: f64) {
+    let size = std::fs::metadata(foto).unwrap().len();
+    let file = SidecarFile {
+        writer: "Lumen Test".into(),
+        saved_at: "2026-11-30T10:00:00.000Z".into(),
+        image: ImageRef::for_photo(foto, size, fingerabdruck(foto), None),
+        edit_state: stand(e),
+    };
+    std::fs::write(beside_path(foto), to_bytes(&file)).unwrap();
+}
+
+fn gelesen(p: &Path) -> Value {
+    serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap()
+}
+
+fn belichtung_in(p: &Path) -> f64 {
+    gelesen(p)["editState"]["adjustments"]["exposure"]
+        .as_f64()
+        .unwrap()
+}
+
+fn unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+fn vol(
+    id: i64,
+    label: Option<&str>,
+    online: bool,
+    kind: VolumeKind,
+    is_card: bool,
+    mount: &Path,
+) -> VolumeStatus {
+    VolumeStatus {
+        id: VolumeId(id),
+        label: label.map(str::to_owned),
+        online,
+        mount_path: mount.to_path_buf(),
+        kind,
+        is_card,
+    }
+}
+
+fn volumes(l: &mut L, v: Vec<VolumeStatus>) {
+    l.fake.push(CatalogEvent::Volumes(v));
+    l.laufen(1);
+}
+
+/// Katalog-ID des offenen Bildes.
+fn offen(l: &L) -> Option<i64> {
+    l.a().session().and_then(|s| s.image_id).map(|i| i.0)
+}
+
+fn lade_aufrufe(l: &L, id: i64) -> usize {
+    l.fake
+        .count(|c| matches!(c, Call::LoadEdit(i, _) if *i == ImageId(id)))
+}
+
+/// Letztes `load_edit(id)` beantworten.
+fn antworte_edit(l: &mut L, id: i64, state: Option<ImageEditState>, revision: i64) {
+    antworte_edit_sig(l, id, state, revision, None);
+}
+
+/// Wie `antworte_edit`, mit gemerkter Begleitdatei-Signatur.
+fn antworte_edit_sig(
+    l: &mut L,
+    id: i64,
+    state: Option<ImageEditState>,
+    revision: i64,
+    sidecar: Option<StoredSidecar>,
+) {
+    let req = l
+        .fake
+        .calls()
+        .iter()
+        .rev()
+        .find_map(|c| match c {
+            Call::LoadEdit(i, r) if *i == ImageId(id) => Some(*r),
+            _ => None,
+        })
+        .expect("kein load_edit");
+    l.fake.push(CatalogEvent::Edit {
+        req,
+        id: ImageId(id),
+        state: state.map(Box::new),
+        revision,
+        sidecar,
+    });
+    l.laufen(1);
+}
+
+/// Signatur der Datei `p`, wie der Katalog sie nach dem Schreiben merkt.
+fn signatur_von(p: &Path) -> StoredSidecar {
+    let b = std::fs::read(p).unwrap();
+    StoredSidecar {
+        saved_at: Some("2026-11-30T10:00:00.000Z".into()),
+        len: b.len() as u64,
+        mtime_ns: None,
+        sha256: Sha256::digest(&b).into(),
+    }
+}
+
+/// Bild `id` offen und bearbeitbar.
+fn warte_offen(l: &mut L, id: i64) {
+    l.warte(&format!("Bild {id} bearbeitbar"), |l| {
+        offen(l) == Some(id) && l.a().stage() == Stage::Editable
+    });
+}
+
+fn warte_fingerabdruck(l: &mut L) {
+    l.warte("Fingerabdruck", |l| {
+        l.a().session().is_some_and(|s| s.fingerprint.is_some())
+    });
+}
+
+fn oeffnen_und_bearbeitbar(l: &mut L, id: i64, state: Option<ImageEditState>) {
+    l.app().open_catalog_image(ImageId(id));
+    l.laufen(1);
+    antworte_edit(l, id, state, 0);
+    warte_offen(l, id);
+}
+
+fn zurueck(l: &mut L) {
+    l.app().dispatch(cmd::VIEW_LIBRARY);
+    l.laufen(2);
+    assert_eq!(l.a().view(), MainView::Library);
+}
+
+fn belichtung(l: &L) -> f64 {
+    l.a().state().adjustments.exposure
+}
+
+#[cfg(unix)]
+fn ist_root() -> bool {
+    unsafe { libc::geteuid() == 0 }
+}
+
+// ----- Oeffnen -----
+
+#[test]
+fn oeffnen_per_e_enter_doppelklick_knopf() {
+    let mut l = bibliothek(12);
+    let pruefe = |l: &L, id: i64| {
+        assert_eq!(l.a().view(), MainView::Editor, "Bild {id}");
+        assert_eq!(offen(l), Some(id));
+        assert_eq!(
+            l.a().session().unwrap().path,
+            // `open_path` macht Pfade absolut (`cli::absolute`): unter
+            // Windows wird `/fotos` zu `C:\fotos` (Task 22, Windows-VM).
+            lumen::cli::absolute(PathBuf::from(format!("/fotos/b{id}.jpg")))
+        );
+        assert_eq!(lade_aufrufe(l, id), 1, "load_edit({id})");
+    };
+    l.doppelklick_kachel(2);
+    pruefe(&l, 2);
+    zurueck(&mut l);
+    l.klick_kachel(3, Modifiers::NONE);
+    l.taste(Key::E, Modifiers::NONE);
+    pruefe(&l, 3);
+    zurueck(&mut l);
+    l.klick_kachel(4, Modifiers::NONE);
+    l.taste(Key::Enter, Modifiers::NONE);
+    pruefe(&l, 4);
+    zurueck(&mut l);
+    l.klick_id(&ids::image_edit(ImageId(5)));
+    pruefe(&l, 5);
+}
+
+#[test]
+fn offline_banner_kein_wechsel() {
+    let mut z = HashMap::new();
+    let mut r = zeile(3);
+    r.offline = true;
+    r.volume_id = VolumeId(2);
+    z.insert(3, r);
+    let mut r = zeile(4);
+    r.missing = true;
+    z.insert(4, r);
+    let mut l = bibliothek_mit(
+        6,
+        Aufbau {
+            zeilen: z,
+            ..Aufbau::default()
+        },
+    );
+    volumes(
+        &mut l,
+        vec![
+            vol(1, None, true, VolumeKind::Fixed, false, Path::new("/fotos")),
+            vol(
+                2,
+                Some("T7"),
+                false,
+                VolumeKind::Removable,
+                false,
+                Path::new("/run/media/m/T7"),
+            ),
+        ],
+    );
+    l.doppelklick_kachel(3);
+    assert_eq!(l.a().view(), MainView::Library);
+    assert_eq!(
+        l.text(ids::LIBRARY_BANNER),
+        "Das Laufwerk „T7“ ist nicht verbunden."
+    );
+    assert_eq!(lade_aufrufe(&l, 3), 0);
+    assert!(l.a().session().is_none());
+    // Knopf statt Doppelklick: ein zweiter Doppelklick ohne Zeitabstand
+    // zaehlt fuer egui als Dreifachklick.
+    l.klick_id(&ids::image_edit(ImageId(4)));
+    assert_eq!(l.a().view(), MainView::Library);
+    assert_eq!(l.text(ids::LIBRARY_BANNER), strings::FILE_MISSING);
+    assert_eq!(l.text(ids::LIBRARY_BANNER), "Die Datei fehlt.");
+    assert_eq!(lade_aufrufe(&l, 4), 0);
+    assert!(l.a().session().is_none());
+    // Ein verfuegbares Bild oeffnet und nimmt den Hinweis weg.
+    l.klick_id(&ids::image_edit(ImageId(1)));
+    assert_eq!(l.a().view(), MainView::Editor);
+    assert!(l.a().library_notice().is_none());
+}
+
+#[test]
+fn startzustand_aus_katalog() {
+    let d = TempDir::new("t16-start");
+    let z = echte_zeilen(d.path(), &[1, 2, 3]);
+    let (p1, p2) = (z[&1].path.clone(), z[&2].path.clone());
+    let mut l = bibliothek_ids(
+        vec![ImageId(1), ImageId(2), ImageId(3)],
+        Aufbau {
+            zeilen: z,
+            ..Aufbau::default()
+        },
+    );
+    // Zeile im Katalog: ihr Stand, auch gegen eine passende Begleitdatei,
+    // deren Signatur der Katalog gemerkt hat (keine Fremdaenderung, kein
+    // Banner).
+    passende_begleitdatei(&p1, 0.3);
+    let sig1 = signatur_von(&beside_path(&p1));
+    l.app().open_catalog_image(ImageId(1));
+    l.laufen(1);
+    l.warte("Proxy und Begleitdatei", |l| {
+        l.a()
+            .session()
+            .is_some_and(|s| s.proxy_installed && s.sidecar.is_some())
+    });
+    l.laufen(3);
+    assert_ne!(
+        l.a().stage(),
+        Stage::Editable,
+        "ohne Antwort auf load_edit nicht bearbeitbar"
+    );
+    antworte_edit_sig(&mut l, 1, Some(stand(0.8)), 3, Some(sig1));
+    warte_offen(&mut l, 1);
+    assert_eq!(belichtung(&l), 0.8);
+    assert!(l.a().banner(BannerKind::Sidecar).is_none());
+    // Ohne Zeile: Begleitdatei wie in N3.
+    passende_begleitdatei(&p2, 0.3);
+    oeffnen_und_bearbeitbar(&mut l, 2, None);
+    assert_eq!(belichtung(&l), 0.3);
+    // Ohne Zeile und ohne Begleitdatei: Standard.
+    oeffnen_und_bearbeitbar(&mut l, 3, None);
+    assert_eq!(belichtung(&l), 0.0);
+}
+
+/// Review Task 16 (Spec „Externe Aenderung … Oeffnen im Editor“): die
+/// Begleitdatei hat eine andere Signatur als die gemerkte → N3-Konflikt:
+/// die Sitzung (Katalog-Stand) gewinnt, Banner mit „Fremde Version
+/// übernehmen“, das den Stand der Datei anwendet.
+#[test]
+fn startzustand_katalog_fremde_begleitdatei_konflikt() {
+    let d = TempDir::new("t16-fremd");
+    let z = echte_zeilen(d.path(), &[1, 2]);
+    let (p1, p2) = (z[&1].path.clone(), z[&2].path.clone());
+    let mut l = bibliothek_ids(
+        vec![ImageId(1), ImageId(2)],
+        Aufbau {
+            zeilen: z,
+            ..Aufbau::default()
+        },
+    );
+    // Katalog merkte die Signatur eines frueheren Stands (0.5); die Datei
+    // wurde seitdem fremd auf 0.3 geaendert.
+    passende_begleitdatei(&p1, 0.5);
+    let alt = signatur_von(&beside_path(&p1));
+    passende_begleitdatei(&p1, 0.3);
+    l.app().open_catalog_image(ImageId(1));
+    l.laufen(1);
+    l.warte("Begleitdatei gelesen", |l| {
+        l.a().session().is_some_and(|s| s.sidecar.is_some())
+    });
+    antworte_edit_sig(&mut l, 1, Some(stand(0.8)), 3, Some(alt));
+    warte_offen(&mut l, 1);
+    l.laufen(2);
+    assert_eq!(belichtung(&l), 0.8, "Sitzung (Katalog) gewinnt");
+    let b = l.a().banner(BannerKind::Sidecar).expect("Konflikt-Banner");
+    assert_eq!(b.text, strings::SIDECAR_CHANGED_KEPT);
+    assert!(
+        b.actions
+            .iter()
+            .any(|a| a.test_id == ids::SIDECAR_TAKE_FOREIGN),
+        "„Fremde Version übernehmen“ fehlt"
+    );
+    l.klick_id(ids::SIDECAR_TAKE_FOREIGN);
+    l.laufen(2);
+    assert_eq!(belichtung(&l), 0.3, "fremde Version uebernommen");
+    assert!(l.a().banner(BannerKind::Sidecar).is_none());
+
+    // Zeile ohne gemerkte Signatur (nie geschrieben) gegen eine Datei mit
+    // anderem Stand: ebenfalls Konflikt.
+    passende_begleitdatei(&p2, 0.2);
+    l.app().open_catalog_image(ImageId(2));
+    l.laufen(1);
+    l.warte("Begleitdatei 2 gelesen", |l| {
+        l.a()
+            .session()
+            .is_some_and(|s| s.image_id == Some(ImageId(2)) && s.sidecar.is_some())
+    });
+    antworte_edit_sig(&mut l, 2, Some(stand(0.9)), 1, None);
+    warte_offen(&mut l, 2);
+    l.laufen(2);
+    assert_eq!(belichtung(&l), 0.9);
+    assert!(l.a().banner(BannerKind::Sidecar).is_some());
+}
+
+// ----- Blaettern -----
+
+#[test]
+fn blaettern_folgt_liste() {
+    let ids: Vec<ImageId> = [5, 2, 9, 1].into_iter().map(ImageId).collect();
+    let mut l = bibliothek_ids(
+        ids,
+        Aufbau {
+            einstellungen: Box::new(|s| {
+                s.library.filter.min_rating = 2;
+                s.library.filter.sort = ImageSort::RatingDesc;
+            }),
+            ..Aufbau::default()
+        },
+    );
+    let q = l.letzte_query();
+    assert_eq!(q.filter.sort, ImageSort::RatingDesc);
+    assert!(q.filter.is_active());
+    l.app().open_catalog_image(ImageId(5));
+    l.laufen(1);
+    assert_eq!(offen(&l), Some(5));
+    assert!(l.a().position_text().ends_with("1 von 4"));
+    for soll in [2, 9, 1] {
+        l.app().navigate(NavDir::Next, false);
+        l.laufen(1);
+        assert_eq!(offen(&l), Some(soll), "weiter");
+        assert_eq!(l.a().view(), MainView::Editor);
+    }
+    assert!(l.a().position_text().ends_with("4 von 4"));
+    for soll in [9, 2, 5] {
+        l.app().navigate(NavDir::Prev, false);
+        l.laufen(1);
+        assert_eq!(offen(&l), Some(soll), "zurueck");
+    }
+}
+
+#[test]
+fn blaettern_ueberspringt_fehlende_und_offline_mit_ansage() {
+    let mut z = HashMap::new();
+    let mut r = zeile(2);
+    r.missing = true;
+    z.insert(2, r);
+    let mut r = zeile(3);
+    r.volume_id = VolumeId(2);
+    z.insert(3, r);
+    let mut r = zeile(5);
+    r.missing = true;
+    z.insert(5, r);
+    let mut l = bibliothek_mit(
+        5,
+        Aufbau {
+            zeilen: z,
+            ..Aufbau::default()
+        },
+    );
+    volumes(
+        &mut l,
+        vec![
+            vol(1, None, true, VolumeKind::Fixed, false, Path::new("/fotos")),
+            vol(
+                2,
+                Some("T7"),
+                false,
+                VolumeKind::Removable,
+                false,
+                Path::new("/mnt/t7"),
+            ),
+        ],
+    );
+    l.app().open_catalog_image(ImageId(1));
+    l.laufen(1);
+    l.app().navigate(NavDir::Next, false);
+    l.laufen(1);
+    assert_eq!(offen(&l), Some(4));
+    assert_eq!(
+        l.a().announcement(),
+        "2 nicht verfügbare Bilder übersprungen."
+    );
+    // In dieser Richtung nur noch Fehlendes: stehen bleiben.
+    let g = l.a().generation();
+    l.app().navigate(NavDir::Next, false);
+    l.laufen(1);
+    assert_eq!(offen(&l), Some(4));
+    assert_eq!(l.a().generation(), g);
+    l.app().navigate(NavDir::Prev, false);
+    l.laufen(1);
+    assert_eq!(offen(&l), Some(1));
+    assert_eq!(
+        l.a().announcement(),
+        "2 nicht verfügbare Bilder übersprungen."
+    );
+}
+
+#[test]
+fn blaettern_ende_bleibt_stehen() {
+    let mut l = bibliothek(3);
+    l.app().open_catalog_image(ImageId(3));
+    l.laufen(1);
+    let g = l.a().generation();
+    l.app().navigate(NavDir::Next, false);
+    l.laufen(1);
+    assert_eq!(offen(&l), Some(3));
+    assert_eq!(l.a().generation(), g, "kein Umbruch am Ende");
+    l.app().open_catalog_image(ImageId(1));
+    l.laufen(1);
+    let g = l.a().generation();
+    l.app().navigate(NavDir::Prev, false);
+    l.laufen(1);
+    assert_eq!(offen(&l), Some(1));
+    assert_eq!(l.a().generation(), g, "kein Umbruch am Anfang");
+}
+
+#[test]
+fn zurueck_fokussiert_kachel() {
+    let mut l = bibliothek(200);
+    assert_eq!(l.a().library().scroll_offset(), 0.0);
+    l.app().open_catalog_image(ImageId(150));
+    l.laufen(1);
+    assert_eq!(l.a().view(), MainView::Editor);
+    assert_eq!(offen(&l), Some(150));
+    l.taste(Key::G, Modifiers::NONE);
+    assert_eq!(l.a().view(), MainView::Library);
+    l.laufen(4);
+    assert_eq!(l.a().library().active(), Some(ImageId(150)));
+    let kachel = ids::image_tile(ImageId(150));
+    assert_eq!(l.fokus_id().as_deref(), Some(kachel.as_str()));
+    let r = common::by_test_id(&l.h, &kachel).rect();
+    let raster = common::by_test_id(&l.h, ids::IMAGE_GRID).rect();
+    assert!(
+        r.min.y >= raster.min.y - 0.5 && r.max.y <= raster.max.y + 0.5,
+        "Kachel {r:?} im sichtbaren Raster {raster:?}"
+    );
+}
+
+// ----- Autosave zuerst in den Katalog -----
+
+#[test]
+fn autosave_katalog_vor_datei() {
+    let d = TempDir::new("t16-autosave");
+    let z = echte_zeilen(d.path(), &[1]);
+    let foto = z[&1].path.clone();
+    let neben = beside_path(&foto);
+    let mut l = bibliothek_ids(
+        vec![ImageId(1)],
+        Aufbau {
+            zeilen: z,
+            ..Aufbau::default()
+        },
+    );
+    let folge: Arc<Mutex<Vec<(&'static str, bool)>>> = Arc::default();
+    let (f2, n2) = (Arc::clone(&folge), neben.clone());
+    l.fake.set_probe(Arc::new(move |c| {
+        let name = match c {
+            Call::UpsertEdit(..) => "upsert_edit",
+            Call::SidecarWritten(_) => "sidecar_written",
+            _ => return,
+        };
+        f2.lock().unwrap().push((name, n2.exists()));
+    }));
+    oeffnen_und_bearbeitbar(&mut l, 1, None);
+    warte_fingerabdruck(&mut l);
+    l.app().set_adjustment(AdjustmentKey::Exposure, 0.5);
+    l.laufen(1);
+    l.uhr.advance(1_300);
+    l.warte("sidecar_written", |l| {
+        l.fake.count(|c| *c == Call::SidecarWritten(ImageId(1))) == 1
+    });
+    assert_eq!(
+        *folge.lock().unwrap(),
+        vec![("upsert_edit", false), ("sidecar_written", true)],
+        "erst der Katalog, dann die Datei"
+    );
+    assert_eq!(belichtung_in(&neben), 0.5);
+    // Die Datei war vor dem Schreiben als eigenes Schreiben angemeldet.
+    let b = std::fs::read(&neben).unwrap();
+    let sha: [u8; 32] = Sha256::digest(&b).into();
+    assert!(
+        l.fake
+            .own_writes()
+            .is_own(&neben, b.len() as u64, sha, unix_ms()),
+        "eigenes Schreiben angemeldet"
+    );
+    assert_eq!(l.fake.count(|c| matches!(c, Call::SidecarFailed(_))), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn autosave_fehler_pending() {
+    use std::os::unix::fs::PermissionsExt;
+    if ist_root() {
+        eprintln!("SKIP autosave_fehler_pending (root)");
+        return;
+    }
+    let d = TempDir::new("t16-fehler");
+    let ordner = d.join("fotos");
+    std::fs::create_dir_all(&ordner).unwrap();
+    let z = echte_zeilen(&ordner, &[1]);
+    let foto = z[&1].path.clone();
+    std::fs::set_permissions(&ordner, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let mut l = bibliothek_ids(
+        vec![ImageId(1)],
+        Aufbau {
+            zeilen: z,
+            ..Aufbau::default()
+        },
+    );
+    oeffnen_und_bearbeitbar(&mut l, 1, None);
+    warte_fingerabdruck(&mut l);
+    l.app().set_adjustment(AdjustmentKey::Exposure, 0.5);
+    l.laufen(1);
+    l.uhr.advance(1_300);
+    l.warte("sidecar_failed", |l| {
+        l.fake.count(|c| *c == Call::SidecarFailed(ImageId(1))) >= 1
+    });
+    assert_eq!(l.fake.count(|c| matches!(c, Call::UpsertEdit(..))), 1);
+    assert_eq!(l.fake.count(|c| matches!(c, Call::SidecarWritten(_))), 0);
+    assert!(!beside_path(&foto).exists());
+    std::fs::set_permissions(&ordner, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn autosave_fehler_pending() {
+    eprintln!("SKIP autosave_fehler_pending (Windows)");
+}
+
+#[test]
+fn karten_bild_ausweichordner() {
+    let d = TempDir::new("t16-karte");
+    let karte = d.join("karte");
+    let ordner = karte.join("DCIM/100NIKON");
+    std::fs::create_dir_all(&ordner).unwrap();
+    let daten = d.join("daten");
+    std::fs::create_dir_all(&daten).unwrap();
+    let foto = ordner.join("DSC_0001.JPG");
+    jpeg(&foto);
+    let mut r = zeile(1);
+    r.path = foto.clone();
+    r.volume_id = VolumeId(2);
+    let daten2 = daten.clone();
+    let mut l = bibliothek_ids(
+        vec![ImageId(1)],
+        Aufbau {
+            zeilen: HashMap::from([(1, r)]),
+            deps: Box::new(move |deps| deps.data_dir = Some(daten2)),
+            ..Aufbau::default()
+        },
+    );
+    volumes(
+        &mut l,
+        vec![vol(
+            2,
+            Some("NIKON"),
+            true,
+            VolumeKind::Removable,
+            true,
+            &karte,
+        )],
+    );
+    oeffnen_und_bearbeitbar(&mut l, 1, None);
+    assert_eq!(l.a().loader_no_mmap(), Some(true));
+    warte_fingerabdruck(&mut l);
+    l.app().set_adjustment(AdjustmentKey::Exposure, 0.4);
+    l.laufen(1);
+    l.uhr.advance(1_300);
+    l.warte("sidecar_written", |l| {
+        l.fake.count(|c| *c == Call::SidecarWritten(ImageId(1))) == 1
+    });
+    assert!(!beside_path(&foto).exists(), "nichts neben dem Kartenfoto");
+    let dateien: Vec<PathBuf> = std::fs::read_dir(daten.join("sidecars"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "lumen"))
+        .collect();
+    assert_eq!(dateien.len(), 1, "{dateien:?}");
+    assert_eq!(belichtung_in(&dateien[0]), 0.4);
+    let neben_auf_karte = std::fs::read_dir(&ordner).unwrap().count();
+    assert_eq!(neben_auf_karte, 1, "auf der Karte nur das Foto");
+}
+
+#[test]
+fn keine_zeile_beim_blossen_oeffnen() {
+    let d = TempDir::new("t16-nur-ansehen");
+    let z = echte_zeilen(d.path(), &[1, 2]);
+    let foto = z[&1].path.clone();
+    let mut l = bibliothek_ids(
+        vec![ImageId(1), ImageId(2)],
+        Aufbau {
+            zeilen: z,
+            ..Aufbau::default()
+        },
+    );
+    oeffnen_und_bearbeitbar(&mut l, 1, Some(stand(0.2)));
+    warte_fingerabdruck(&mut l);
+    l.uhr.advance(2_000);
+    l.laufen(5);
+    zurueck(&mut l);
+    oeffnen_und_bearbeitbar(&mut l, 2, None);
+    l.uhr.advance(2_000);
+    l.laufen(5);
+    assert_eq!(l.fake.count(|c| matches!(c, Call::UpsertEdit(..))), 0);
+    assert!(!beside_path(&foto).exists());
+}
+
+#[test]
+fn fingerprint_an_katalog() {
+    let d = TempDir::new("t16-fingerabdruck");
+    let z = echte_zeilen(d.path(), &[1]);
+    let mut l = bibliothek_ids(
+        vec![ImageId(1)],
+        Aufbau {
+            zeilen: z,
+            ..Aufbau::default()
+        },
+    );
+    l.app().open_catalog_image(ImageId(1));
+    l.laufen(1);
+    l.warte("take_fingerprint", |l| {
+        l.fake.count(|c| *c == Call::TakeFingerprint(ImageId(1))) == 1
+    });
+    // Lose Datei: kein Fingerabdruck an den Katalog.
+    let lose = d.join("lose.jpg");
+    jpeg(&lose);
+    l.app().open(lose);
+    l.warte("lose Datei", |l| {
+        l.a().session().is_some_and(|s| s.fingerprint.is_some())
+    });
+    l.laufen(3);
+    assert_eq!(l.fake.count(|c| matches!(c, Call::TakeFingerprint(_))), 1);
+}
+
+#[test]
+fn edit_changed_markiert_stale() {
+    let d = TempDir::new("t16-stale");
+    let mut z = echte_zeilen(d.path(), &[1, 2]);
+    z.get_mut(&1).unwrap().edit_hash = Some([9; 32]);
+    let db = thumb_cache(&d, &[(1, ThumbKind::Developed, Some([9; 32]))]);
+    let mut l = bibliothek_ids(
+        vec![ImageId(1), ImageId(2)],
+        Aufbau {
+            zeilen: z,
+            thumbs: Some(db),
+            ..Aufbau::default()
+        },
+    );
+    l.warte("Vorschau 1", |l| {
+        l.a().library().textures.get(ImageId(1)).is_some()
+    });
+    assert!(!l.gibt(&ids::image_stale(ImageId(1))));
+    oeffnen_und_bearbeitbar(&mut l, 1, Some(stand(0.0)));
+    // Der Katalog kennt nach dem Speichern einen neuen Edit-Hash.
+    l.zeilen.get_mut(&1).unwrap().edit_hash = Some([7; 32]);
+    let abrufe = |l: &L| {
+        l.fake
+            .count(|c| matches!(c, Call::FetchRows(v, _) if v == &vec![ImageId(1)]))
+    };
+    let vorher = abrufe(&l);
+    let _ = l.app().events();
+    l.app().set_adjustment(AdjustmentKey::Exposure, 0.3);
+    l.laufen(1);
+    l.uhr.advance(300);
+    l.laufen(2);
+    assert!(abrufe(&l) > vorher, "EditChanged laedt die Zeile neu");
+    let ev = l.app().events();
+    assert!(
+        ev.iter().any(|e| matches!(
+            e,
+            lumen::events::AppEvent::EditChanged(b) if b.id == Some(ImageId(1))
+        )),
+        "{ev:?}"
+    );
+    zurueck(&mut l);
+    assert!(l.gibt(&ids::image_stale(ImageId(1))));
+    assert_eq!(l.text(&ids::image_stale(ImageId(1))), strings::BADGE_STALE);
+}
+
+#[test]
+fn lose_datei_banner_und_aufnahme() {
+    let d = TempDir::new("t16-lose");
+    let ordner = d.join("lose");
+    std::fs::create_dir_all(&ordner).unwrap();
+    let foto = ordner.join("a.jpg");
+    jpeg(&foto);
+    let mut l = bibliothek(3);
+    l.app().open(foto.clone());
+    l.warte("lose Datei bearbeitbar", |l| {
+        l.a().stage() == Stage::Editable
+    });
+    assert_eq!(l.a().view(), MainView::Editor);
+    assert_eq!(
+        l.a()
+            .banner(BannerKind::CatalogAddFolder)
+            .map(|b| b.text.as_str()),
+        Some("Dieses Bild ist nicht im Katalog.")
+    );
+    assert_eq!(
+        l.text(ids::CATALOG_ADD_FOLDER_BANNER),
+        "Dieses Bild ist nicht im Katalog."
+    );
+    assert_eq!(
+        l.text(ids::CATALOG_ADD_FOLDER),
+        "Ordner in den Katalog aufnehmen"
+    );
+    l.klick_id(ids::CATALOG_ADD_FOLDER);
+    assert_eq!(
+        l.fake.count(|c| *c == Call::ImportFolder(ordner.clone())),
+        1,
+        "{:?}",
+        l.fake.calls()
+    );
+    assert!(l.a().banner(BannerKind::CatalogAddFolder).is_none());
+    // Katalog-Bild: kein solches Banner.
+    l.app().open_catalog_image(ImageId(1));
+    l.laufen(1);
+    assert!(l.a().banner(BannerKind::CatalogAddFolder).is_none());
+    assert!(!l.gibt(ids::CATALOG_ADD_FOLDER_BANNER));
+}
+
+#[test]
+fn editor_wechseldatentraeger_ohne_mmap() {
+    let mut z = HashMap::new();
+    for (id, v) in [(1, 1), (2, 2), (3, 3)] {
+        let mut r = zeile(id);
+        r.volume_id = VolumeId(v);
+        z.insert(id, r);
+    }
+    let mut l = bibliothek_mit(
+        3,
+        Aufbau {
+            zeilen: z,
+            ..Aufbau::default()
+        },
+    );
+    volumes(
+        &mut l,
+        vec![
+            vol(1, None, true, VolumeKind::Fixed, false, Path::new("/fotos")),
+            vol(
+                2,
+                Some("T7"),
+                true,
+                VolumeKind::Removable,
+                false,
+                Path::new("/fotos"),
+            ),
+            vol(
+                3,
+                Some("NAS"),
+                true,
+                VolumeKind::Network,
+                false,
+                Path::new("/fotos"),
+            ),
+        ],
+    );
+    for (id, soll) in [(1, false), (2, true), (3, true), (1, false)] {
+        l.app().open_catalog_image(ImageId(id));
+        l.laufen(1);
+        assert_eq!(offen(&l), Some(id));
+        assert_eq!(l.a().loader_no_mmap(), Some(soll), "Bild {id}");
+    }
+    // lumen-raw-Ebene: so geoeffnet wird nie gemappt.
+    let d = TempDir::new("t16-mmap");
+    let p = d.join("a.jpg");
+    jpeg(&p);
+    let opts = OpenOptions {
+        no_mmap: true,
+        ..OpenOptions::default()
+    };
+    let src = lumen_raw::__staged_source(&p, &opts).unwrap();
+    assert!(!src.is_mapped());
+}
+
+#[test]
+fn pending_writes_schreibt_ueber_io() {
+    let d = TempDir::new("t16-pending");
+    let foto = d.join("p.jpg");
+    jpeg(&foto);
+    let mut l = bibliothek(2);
+    l.fake.push(CatalogEvent::PendingWrites {
+        sidecar: vec![(ImageId(7), foto.clone(), stand(0.6))],
+    });
+    l.laufen(1);
+    l.warte("sidecar_written", |l| {
+        l.fake.count(|c| *c == Call::SidecarWritten(ImageId(7))) == 1
+    });
+    let neben = beside_path(&foto);
+    assert_eq!(belichtung_in(&neben), 0.6);
+    let v = gelesen(&neben);
+    assert_eq!(
+        v["image"]["size"].as_u64(),
+        Some(std::fs::metadata(&foto).unwrap().len())
+    );
+    let fp = fingerabdruck(&foto);
+    let hex: String = fp.0.iter().map(|b| format!("{b:02x}")).collect();
+    assert!(
+        v["image"]["fingerprint"]
+            .as_str()
+            .is_some_and(|s| s.contains(&hex)),
+        "{v}"
+    );
+    let b = std::fs::read(&neben).unwrap();
+    let sha: [u8; 32] = Sha256::digest(&b).into();
+    assert!(
+        l.fake
+            .own_writes()
+            .is_own(&neben, b.len() as u64, sha, unix_ms())
+    );
+    assert_eq!(l.fake.count(|c| matches!(c, Call::SidecarFailed(_))), 0);
+}
+
+/// Review Task 16: `PendingWrites` ueber einer inzwischen defekten `.lumen`
+/// schreibt nicht (Spec: nur „lesbar und Version 1“ wird neu geschrieben);
+/// der Inhalt bleibt, kein `sidecar_written`/`sidecar_failed`.
+#[test]
+fn pending_writes_defekte_datei_unberuehrt() {
+    let d = TempDir::new("t16-pending-defekt");
+    let (kaputt, gut) = (d.join("k.jpg"), d.join("g.jpg"));
+    jpeg(&kaputt);
+    jpeg(&gut);
+    let neben = beside_path(&kaputt);
+    let inhalt = b"{\"lumenSidecar\": 1, kaputt".to_vec();
+    std::fs::write(&neben, &inhalt).unwrap();
+    let mut l = bibliothek(2);
+    // `lumen-io` arbeitet der Reihe nach: ist `gut` geschrieben, ist `kaputt`
+    // entschieden.
+    l.fake.push(CatalogEvent::PendingWrites {
+        sidecar: vec![
+            (ImageId(7), kaputt.clone(), stand(0.6)),
+            (ImageId(8), gut.clone(), stand(0.4)),
+        ],
+    });
+    l.laufen(1);
+    l.warte("sidecar_written 8", |l| {
+        l.fake.count(|c| *c == Call::SidecarWritten(ImageId(8))) == 1
+    });
+    l.laufen(2);
+    assert_eq!(
+        std::fs::read(&neben).unwrap(),
+        inhalt,
+        "defekte Datei ueberschrieben"
+    );
+    assert_eq!(
+        l.fake.count(|c| matches!(
+            c,
+            Call::SidecarWritten(ImageId(7)) | Call::SidecarFailed(ImageId(7))
+        )),
+        0
+    );
+}

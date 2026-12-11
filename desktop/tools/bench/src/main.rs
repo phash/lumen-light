@@ -4,6 +4,9 @@
 //! Aufruf: `lumen-bench [--runs N] [--out bench.json] [--gate reference|testbox]
 //! [--allow-software] [--preview-only] <dateien...>`
 //!
+//! `lumen-bench catalog --gate reference|testbox [--quick] [--runs N]` misst
+//! die Katalog-Gates G1–G10 (N6, `catalog.rs`).
+//!
 //! `--allow-software` laesst die Frame-Gates (`core_p95`, `edit_p95`,
 //! `heavy_p95`, `heavy_drag_p95`, N5 `detail_p95`, `denoise_drag_ms`,
 //! `denoise_proxy_ms`) auf Software-Adaptern (WARP, lavapipe) oder ohne
@@ -13,10 +16,15 @@
 //! Exit 1, wenn ein Ziel verfehlt ist. Sind nur Decode-Ziele verfehlt, wird
 //! einmal mit `--runs` frischen Laeufen wiederholt.
 //!
+//! `--retry-red-frames` (nur mit `--gate`, `ci.sh`; Manuel 2026-12-09, 4C):
+//! ist ein Frame-Gate rot, wird die Frame-Messung einmal wiederholt; ein
+//! Frame-Gate zaehlt nur rot, wenn es auch in der Wiederholung rot ist.
+//!
 //! `--preview-only` misst nur Stufe 1 (Ruling 16): Quelle oeffnen und die
 //! eingebettete Vorschau waehlen (`embedded_preview(_, 2560 | 1600 | groesste)`),
 //! dann `decode_preview_rgba8`, je Median aus 10 Laeufen.
 
+mod catalog;
 mod gate;
 mod measure;
 
@@ -25,14 +33,14 @@ use std::sync::Arc;
 
 use gate::{
     BenchResult, GateLimits, GateProfile, GateReport, check_gate, device_timestamps,
-    only_decode_failed,
+    frame_gate_failed, merge_frame_retry, only_decode_failed,
 };
 use lumen_gpu::Gpu;
 use lumen_raw::DecoderRegistry;
 use measure::{FileMeasure, FrameMeasure, bench_frame, bench_preview, guarded, measure_file};
 use serde_json::{Value, json};
 
-const USAGE: &str = "Aufruf: lumen-bench [--runs N] [--out bench.json] [--gate reference|testbox] [--allow-software] [--preview-only] <dateien...>";
+const USAGE: &str = "Aufruf: lumen-bench [--runs N] [--out bench.json] [--gate reference|testbox [--retry-red-frames]] [--allow-software] [--preview-only] <dateien...>";
 
 /// Host-Felder aus `/proc` (Linux) bzw. der Umgebung (Windows:
 /// `COMPUTERNAME`, `PROCESSOR_IDENTIFIER`).
@@ -78,6 +86,7 @@ struct Args {
     preview_only: bool,
     gate: Option<GateProfile>,
     allow_software: bool,
+    retry_red_frames: bool,
     files: Vec<String>,
 }
 
@@ -88,6 +97,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, String> {
         preview_only: false,
         gate: None,
         allow_software: false,
+        retry_red_frames: false,
         files: Vec::new(),
     };
     let mut it = args;
@@ -109,12 +119,16 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, String> {
             }
             "--preview-only" => a.preview_only = true,
             "--allow-software" => a.allow_software = true,
+            "--retry-red-frames" => a.retry_red_frames = true,
             s if s.starts_with("--") => return Err(format!("unbekannte Option {s}")),
             _ => a.files.push(arg),
         }
     }
     if a.gate.is_some() && (a.files.len() != 1 || a.preview_only) {
         return Err("--gate braucht genau eine Datei und kein --preview-only".to_string());
+    }
+    if a.retry_red_frames && a.gate.is_none() {
+        return Err("--retry-red-frames gibt es nur mit --gate".to_string());
     }
     Ok(a)
 }
@@ -203,9 +217,33 @@ fn run_gate(args: &Args, profile: GateProfile) -> ExitCode {
         i.name, i.backend, i.device_type
     );
     let registry = Arc::new(DecoderRegistry::with_builtin());
-    let (mut file, frame, frame_json) = measure_with_frame(path, args.runs, Some(&gpu), &registry);
+    let (mut file, frame, mut frame_json) =
+        measure_with_frame(path, args.runs, Some(&gpu), &registry);
     let mut result = bench_result(&file, &frame, &gpu);
     let mut report = check_gate(&result, &limits);
+    let mut frame_first = None;
+    if args.retry_red_frames && frame_gate_failed(&report, &result, &limits) {
+        print_report(profile, &report);
+        eprintln!(
+            "[gate {profile}] Frame-Gate rot, Wiederholung der Frame-Messung (zählt nur rot, wenn auch die Wiederholung rot ist)"
+        );
+        let retry = match &file.proxy {
+            Some(proxy) => guarded(|| bench_frame(&gpu, proxy)),
+            None => Err("kein Proxy fuer die Frame-Messung".to_string()),
+        };
+        let wdh = bench_result(&file, &retry, &gpu);
+        let merged = merge_frame_retry(&result, &wdh, &limits);
+        frame_first = Some(json!({
+            "frame": frame_json.clone(),
+            "report": report_json(&report),
+            "retry_report": report_json(&check_gate(&wdh, &limits)),
+        }));
+        if let Ok(f) = &retry {
+            frame_json = f.json.clone();
+        }
+        result = merged;
+        report = check_gate(&result, &limits);
+    }
     let mut first = None;
     if only_decode_failed(&report, &result, &limits) {
         print_report(profile, &report);
@@ -215,7 +253,13 @@ fn run_gate(args: &Args, profile: GateProfile) -> ExitCode {
         );
         first = Some((file.json.clone(), report_json(&report)));
         file = measure_file(path, args.runs, Some(&gpu), &registry);
-        result = bench_result(&file, &frame, &gpu);
+        // Frame-Werte bleiben (ggf. nach `--retry-red-frames`).
+        result = BenchResult {
+            preview_ms: file.preview_ms,
+            editable_ms: file.editable_ms,
+            full_ms: file.full_ms,
+            ..result
+        };
         report = check_gate(&result, &limits);
     }
     print_report(profile, &report);
@@ -237,12 +281,16 @@ fn run_gate(args: &Args, profile: GateProfile) -> ExitCode {
         },
         "passed": report.failures.is_empty(),
         "retried": first.is_some(),
+        "frame_retried": frame_first.is_some(),
     });
     if let (Some(o), Value::Object(r)) = (gate.as_object_mut(), report_json(&report)) {
         o.extend(r);
     }
     if let Some((file_json, rep)) = first {
         gate["first_attempt"] = json!({ "file": file_json, "report": rep });
+    }
+    if let Some(f) = frame_first {
+        gate["frame_first_attempt"] = f;
     }
     let out = json!({
         "host": host_json(),
@@ -278,7 +326,18 @@ fn run_gate(args: &Args, profile: GateProfile) -> ExitCode {
 }
 
 fn main() -> ExitCode {
-    let args = match parse_args(std::env::args().skip(1)) {
+    let mut roh = std::env::args().skip(1).peekable();
+    if roh.peek().map(String::as_str) == Some("catalog") {
+        roh.next();
+        return match catalog::parse_catalog_args(roh) {
+            Ok(a) => catalog::run_catalog(&a, host_json()),
+            Err(e) => {
+                eprintln!("Fehler: {e}\n{}", catalog::USAGE);
+                ExitCode::from(2)
+            }
+        };
+    }
+    let args = match parse_args(roh) {
         Ok(a) if !a.files.is_empty() => a,
         Ok(_) => {
             eprintln!("{USAGE}");
@@ -387,6 +446,30 @@ mod tests {
         assert!(parse_args(["--gate"].into_iter().map(String::from)).is_err());
         let ohne = parse_args(["x.nef"].into_iter().map(String::from)).unwrap();
         assert_eq!(ohne.gate, None);
+    }
+
+    /// `--retry-red-frames` (nur `ci.sh`, Manuel 2026-12-09 4C) gibt es nur
+    /// mit `--gate`.
+    #[test]
+    fn cli_retry_red_frames() {
+        let a = parse_args(
+            ["--gate", "testbox", "--retry-red-frames", "x.nef"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap();
+        assert!(a.retry_red_frames);
+        let ohne =
+            parse_args(["--gate", "testbox", "x.nef"].into_iter().map(String::from)).unwrap();
+        assert!(!ohne.retry_red_frames);
+        assert!(
+            parse_args(
+                ["--retry-red-frames", "x.nef"]
+                    .into_iter()
+                    .map(String::from)
+            )
+            .is_err()
+        );
     }
 
     #[test]

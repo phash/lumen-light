@@ -4,8 +4,11 @@
 //! `lumen_sidecar::write_atomic` (Ruling 12). Keine eframe-`persistence`.
 //!
 //! Inhalt N3: `single_key_shortcuts` (true), `sections.<panelId>`
-//! (offen/zu), `last_folder`. Unbekannte Schluessel bleiben erhalten (privater
-//! `toml::Table`). Eine defekte Datei (kein TOML, oder ein bekannter Schluessel
+//! (offen/zu), `last_folder`. N6 (Spec „Einstellungen“): `[library]` (Ansicht,
+//! Kachelgroesse, Quelle, `[library.filter]` als `filter_to_pairs` ohne
+//! Standardwerte), `[import]` (Fotowurzel, Karten-Banner, XMP schreiben,
+//! Sprache der Labelnamen), `[cache]` (1600er-Grenze). Unbekannte Schluessel
+//! bleiben erhalten (privater `toml::Table`, auch in den N6-Tabellen). Eine defekte Datei (kein TOML, oder ein bekannter Schluessel
 //! mit falschem Typ) ergibt Standardwerte plus Warnung fuer stderr; das
 //! naechste Schreiben ersetzt sie.
 
@@ -14,6 +17,12 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+
+use lumen_catalog::xmp::LabelLang;
+use lumen_core::library::filter::{
+    FILTER_PARAM_KEYS, LibraryFilter, filter_from_pairs, filter_to_pairs,
+};
+use lumen_core::library::view_prefs::{LibraryView, TILE_DEFAULT, clamp_tile};
 
 use crate::clock::{Clock, Millis};
 use crate::strings;
@@ -26,16 +35,144 @@ pub const DEBOUNCE_MS: Millis = 1_000;
 const KEY_SINGLE: &str = "single_key_shortcuts";
 const KEY_SECTIONS: &str = "sections";
 const KEY_LAST_FOLDER: &str = "last_folder";
+const KEY_LIBRARY: &str = "library";
+const KEY_IMPORT: &str = "import";
+const KEY_CACHE: &str = "cache";
+const KEY_VIEW: &str = "view";
+const KEY_TILE_SIZE: &str = "tile_size";
+const KEY_SOURCE: &str = "source";
+const KEY_FILTER: &str = "filter";
+const KEY_PHOTO_ROOT: &str = "photo_root";
+const KEY_CARD_PROMPT: &str = "card_prompt";
+const KEY_XMP_WRITE: &str = "xmp_write";
+const KEY_XMP_LABEL_NAMES: &str = "xmp_label_names";
+const KEY_THUMBS_1600_MAX_MB: &str = "thumbs_1600_max_mb";
+/// Standard der 1600er-Grenze in MB.
+pub const THUMBS_1600_MAX_MB_DEFAULT: u64 = 2_048;
+/// Ordner unter dem Bilder-Ordner fuer den Kamera-Import (A11).
+const PHOTO_ROOT_SUBDIR: &str = "Fotos";
 
 /// Sektion, die ohne gespeicherten Wert offen ist (Spec „Seitenleiste“:
 /// Licht offen, Farbe/HSL/Tonkurve zu).
 const OPEN_BY_DEFAULT: &[&str] = &["builtin.light"];
+
+/// Quelle der Bibliothek (`library.source`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LibrarySource {
+    #[default]
+    All,
+    LastImport,
+    Missing,
+    /// Katalog-Ordner (inklusive Unterordner, A32).
+    Folder(i64),
+}
+
+impl LibrarySource {
+    /// "all" | "last-import" | "missing" | "folder:<id>".
+    pub fn wire_name(self) -> String {
+        match self {
+            LibrarySource::All => "all".into(),
+            LibrarySource::LastImport => "last-import".into(),
+            LibrarySource::Missing => "missing".into(),
+            LibrarySource::Folder(id) => format!("folder:{id}"),
+        }
+    }
+
+    pub fn from_wire(s: &str) -> Option<LibrarySource> {
+        match s {
+            "all" => Some(LibrarySource::All),
+            "last-import" => Some(LibrarySource::LastImport),
+            "missing" => Some(LibrarySource::Missing),
+            _ => s
+                .strip_prefix("folder:")
+                .and_then(|n| n.parse().ok())
+                .map(LibrarySource::Folder),
+        }
+    }
+}
+
+/// `[library]`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LibrarySettings {
+    pub view: LibraryView,
+    /// Kachelbreite in logischen Pixeln (`clamp_tile`).
+    pub tile_size: u32,
+    pub source: LibrarySource,
+    pub filter: LibraryFilter,
+    extra: toml::Table,
+    filter_extra: toml::Table,
+}
+
+impl Default for LibrarySettings {
+    fn default() -> Self {
+        LibrarySettings {
+            view: LibraryView::Grid,
+            tile_size: TILE_DEFAULT,
+            source: LibrarySource::All,
+            filter: LibraryFilter::default(),
+            extra: toml::Table::new(),
+            filter_extra: toml::Table::new(),
+        }
+    }
+}
+
+/// `[import]`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImportSettings {
+    /// Kamera-Import-Wurzel; `None` = Standard (`photo_root_or_default`).
+    pub photo_root: Option<PathBuf>,
+    /// Banner bei erkannter Karte.
+    pub card_prompt: bool,
+    /// „Bewertungen in XMP schreiben“ (O1 = b, Standard an).
+    pub xmp_write: bool,
+    /// Sprache neuer `xmp:Label`-Werte (TOML `xmp_label_names`, A62).
+    pub xmp_label_lang: LabelLang,
+    extra: toml::Table,
+}
+
+impl Default for ImportSettings {
+    fn default() -> Self {
+        ImportSettings {
+            photo_root: None,
+            card_prompt: true,
+            xmp_write: true,
+            xmp_label_lang: LabelLang::De,
+            extra: toml::Table::new(),
+        }
+    }
+}
+
+impl ImportSettings {
+    /// Gesetzte Wurzel, sonst der Standard der Plattform (A11).
+    pub fn photo_root_or_default(&self) -> Option<PathBuf> {
+        self.photo_root.clone().or_else(system_photo_root)
+    }
+}
+
+/// `[cache]`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CacheSettings {
+    pub thumbs_1600_max_mb: u64,
+    extra: toml::Table,
+}
+
+impl Default for CacheSettings {
+    fn default() -> Self {
+        CacheSettings {
+            thumbs_1600_max_mb: THUMBS_1600_MAX_MB_DEFAULT,
+            extra: toml::Table::new(),
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub single_key_shortcuts: bool,
     pub sections: BTreeMap<String, bool>,
     pub last_folder: Option<PathBuf>,
+    pub library: LibrarySettings,
+    pub import: ImportSettings,
+    pub cache: CacheSettings,
     /// Unbekannte Schluessel, unveraendert zurueckgeschrieben.
     extra: toml::Table,
 }
@@ -46,9 +183,233 @@ impl Default for Settings {
             single_key_shortcuts: true,
             sections: BTreeMap::new(),
             last_folder: None,
+            library: LibrarySettings::default(),
+            import: ImportSettings::default(),
+            cache: CacheSettings::default(),
             extra: toml::Table::new(),
         }
     }
+}
+
+/// Unterabschnitt `key` als Tabelle (fehlt → leer; anderer Typ → Fehler).
+fn take_table(t: &mut toml::Table, key: &str) -> Result<toml::Table, String> {
+    match t.remove(key) {
+        None => Ok(toml::Table::new()),
+        Some(toml::Value::Table(x)) => Ok(x),
+        Some(_) => Err(format!("{key}: Tabelle erwartet")),
+    }
+}
+
+fn take_str(t: &mut toml::Table, sec: &str, key: &str) -> Result<Option<String>, String> {
+    match t.remove(key) {
+        None => Ok(None),
+        Some(toml::Value::String(s)) => Ok(Some(s)),
+        Some(_) => Err(format!("{sec}.{key}: Text erwartet")),
+    }
+}
+
+fn take_bool(t: &mut toml::Table, sec: &str, key: &str) -> Result<Option<bool>, String> {
+    match t.remove(key) {
+        None => Ok(None),
+        Some(toml::Value::Boolean(b)) => Ok(Some(b)),
+        Some(_) => Err(format!("{sec}.{key}: bool erwartet")),
+    }
+}
+
+fn take_int(t: &mut toml::Table, sec: &str, key: &str) -> Result<Option<i64>, String> {
+    match t.remove(key) {
+        None => Ok(None),
+        Some(toml::Value::Integer(i)) => Ok(Some(i)),
+        Some(_) => Err(format!("{sec}.{key}: Zahl erwartet")),
+    }
+}
+
+impl LibrarySettings {
+    fn from_table(mut t: toml::Table) -> Result<LibrarySettings, String> {
+        let mut s = LibrarySettings::default();
+        if let Some(v) = take_str(&mut t, KEY_LIBRARY, KEY_VIEW)? {
+            s.view = LibraryView::from_wire(&v).unwrap_or_default();
+        }
+        if let Some(v) = take_int(&mut t, KEY_LIBRARY, KEY_TILE_SIZE)? {
+            s.tile_size = clamp_tile(u32::try_from(v.max(0)).unwrap_or(u32::MAX));
+        }
+        if let Some(v) = take_str(&mut t, KEY_LIBRARY, KEY_SOURCE)? {
+            s.source = LibrarySource::from_wire(&v).unwrap_or_default();
+        }
+        let mut f = take_table(&mut t, KEY_FILTER)?;
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        for key in FILTER_PARAM_KEYS {
+            match f.remove(key) {
+                Some(toml::Value::String(v)) => pairs.push((key.to_owned(), v)),
+                Some(toml::Value::Array(a)) => {
+                    pairs.extend(
+                        a.into_iter()
+                            .filter_map(|v| v.as_str().map(|v| (key.to_owned(), v.to_owned()))),
+                    );
+                }
+                Some(_) => return Err(format!("{KEY_LIBRARY}.{KEY_FILTER}.{key}: Text erwartet")),
+                None => {}
+            }
+        }
+        s.filter = filter_from_pairs(pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        s.filter_extra = f;
+        s.extra = t;
+        Ok(s)
+    }
+
+    fn to_table(&self) -> toml::Table {
+        let mut t = self.extra.clone();
+        t.insert(KEY_VIEW.into(), self.view.wire_name().into());
+        t.insert(KEY_TILE_SIZE.into(), i64::from(self.tile_size).into());
+        t.insert(KEY_SOURCE.into(), self.source.wire_name().into());
+        let mut f = self.filter_extra.clone();
+        for (k, v) in filter_to_pairs(&self.filter, &[]) {
+            if k == "colorLabel" {
+                let e = f.entry(k).or_insert_with(|| toml::Value::Array(Vec::new()));
+                if let toml::Value::Array(a) = e {
+                    a.push(v.into());
+                }
+            } else {
+                f.insert(k, v.into());
+            }
+        }
+        if !f.is_empty() {
+            t.insert(KEY_FILTER.into(), toml::Value::Table(f));
+        }
+        t
+    }
+}
+
+impl ImportSettings {
+    fn from_table(mut t: toml::Table) -> Result<ImportSettings, String> {
+        let mut s = ImportSettings::default();
+        if let Some(v) = take_str(&mut t, KEY_IMPORT, KEY_PHOTO_ROOT)? {
+            s.photo_root = (!v.is_empty()).then(|| PathBuf::from(v));
+        }
+        if let Some(v) = take_bool(&mut t, KEY_IMPORT, KEY_CARD_PROMPT)? {
+            s.card_prompt = v;
+        }
+        if let Some(v) = take_bool(&mut t, KEY_IMPORT, KEY_XMP_WRITE)? {
+            s.xmp_write = v;
+        }
+        if let Some(v) = take_str(&mut t, KEY_IMPORT, KEY_XMP_LABEL_NAMES)? {
+            s.xmp_label_lang = LabelLang::from_wire(&v).unwrap_or_default();
+        }
+        s.extra = t;
+        Ok(s)
+    }
+
+    fn to_table(&self) -> toml::Table {
+        let mut t = self.extra.clone();
+        if let Some(p) = self.photo_root.as_deref().and_then(Path::to_str) {
+            t.insert(KEY_PHOTO_ROOT.into(), p.into());
+        }
+        t.insert(KEY_CARD_PROMPT.into(), self.card_prompt.into());
+        t.insert(KEY_XMP_WRITE.into(), self.xmp_write.into());
+        t.insert(
+            KEY_XMP_LABEL_NAMES.into(),
+            self.xmp_label_lang.wire_name().into(),
+        );
+        t
+    }
+}
+
+impl CacheSettings {
+    fn from_table(mut t: toml::Table) -> Result<CacheSettings, String> {
+        let mut s = CacheSettings::default();
+        if let Some(v) = take_int(&mut t, KEY_CACHE, KEY_THUMBS_1600_MAX_MB)? {
+            s.thumbs_1600_max_mb = u64::try_from(v).unwrap_or(0);
+        }
+        s.extra = t;
+        Ok(s)
+    }
+
+    fn to_table(&self) -> toml::Table {
+        let mut t = self.extra.clone();
+        t.insert(
+            KEY_THUMBS_1600_MAX_MB.into(),
+            i64::try_from(self.thumbs_1600_max_mb)
+                .unwrap_or(i64::MAX)
+                .into(),
+        );
+        t
+    }
+}
+
+/// Standard-Fotowurzel unter Linux (A11): `XDG_PICTURES_DIR` aus dem Text
+/// von `~/.config/user-dirs.dirs` (`"$HOME/…"` oder absolut), sonst
+/// `~/Pictures`, jeweils plus `Fotos`. Rein (Windows: `system_photo_root`).
+pub fn default_photo_root(user_dirs: Option<&str>, home: &Path) -> PathBuf {
+    let bilder = user_dirs.and_then(|text| {
+        text.lines().find_map(|z| {
+            let wert = z.trim().strip_prefix("XDG_PICTURES_DIR=")?;
+            let wert = wert.trim().trim_matches('"');
+            if wert == "$HOME" {
+                Some(home.to_path_buf())
+            } else if let Some(rest) = wert.strip_prefix("$HOME/") {
+                Some(home.join(rest))
+            } else if wert.starts_with('/') {
+                Some(PathBuf::from(wert))
+            } else {
+                None
+            }
+        })
+    });
+    bilder
+        .unwrap_or_else(|| home.join("Pictures"))
+        .join(PHOTO_ROOT_SUBDIR)
+}
+
+/// Standard-Fotowurzel dieses Rechners; `None` ohne Benutzerordner.
+#[cfg(not(windows))]
+pub fn system_photo_root() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty())?;
+    let home = PathBuf::from(home);
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home.join(".config"));
+    let text = std::fs::read_to_string(config.join("user-dirs.dirs")).ok();
+    Some(default_photo_root(text.as_deref(), &home))
+}
+
+/// Windows: `FOLDERID_Pictures` (`SHGetKnownFolderPath`) plus `Fotos`.
+#[cfg(windows)]
+pub fn system_photo_root() -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{FOLDERID_Pictures, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+
+    let mut raw: windows_sys::core::PWSTR = std::ptr::null_mut();
+    // SAFETY: gueltige GUID, kein Token (aktueller Nutzer), `raw` ist ein
+    // Ausgabezeiger und wird unten freigegeben (CoTaskMemFree(NULL) erlaubt).
+    let hr = unsafe {
+        SHGetKnownFolderPath(
+            &FOLDERID_Pictures,
+            KF_FLAG_DEFAULT as u32,
+            std::ptr::null_mut(),
+            &mut raw,
+        )
+    };
+    let path = if hr >= 0 && !raw.is_null() {
+        // SAFETY: bei Erfolg ein nullterminierter UTF-16-String.
+        let wide = unsafe {
+            let mut len = 0usize;
+            while *raw.add(len) != 0 {
+                len += 1;
+            }
+            std::slice::from_raw_parts(raw, len)
+        };
+        Some(PathBuf::from(OsString::from_wide(wide)))
+    } else {
+        None
+    };
+    // SAFETY: `raw` stammt von SHGetKnownFolderPath (oder ist NULL).
+    unsafe { CoTaskMemFree(raw as *const core::ffi::c_void) };
+    path.filter(|p| p.is_absolute())
+        .map(|p| p.join(PHOTO_ROOT_SUBDIR))
 }
 
 impl Settings {
@@ -100,6 +461,9 @@ impl Settings {
                 .ok_or_else(|| format!("{KEY_LAST_FOLDER}: Text erwartet"))?;
             s.last_folder = Some(PathBuf::from(p));
         }
+        s.library = LibrarySettings::from_table(take_table(&mut extra, KEY_LIBRARY)?)?;
+        s.import = ImportSettings::from_table(take_table(&mut extra, KEY_IMPORT)?)?;
+        s.cache = CacheSettings::from_table(take_table(&mut extra, KEY_CACHE)?)?;
         s.extra = extra;
         Ok(s)
     }
@@ -124,6 +488,15 @@ impl Settings {
         if let Some(p) = self.last_folder.as_deref().and_then(Path::to_str) {
             t.insert(KEY_LAST_FOLDER.into(), toml::Value::String(p.into()));
         }
+        t.insert(
+            KEY_LIBRARY.into(),
+            toml::Value::Table(self.library.to_table()),
+        );
+        t.insert(
+            KEY_IMPORT.into(),
+            toml::Value::Table(self.import.to_table()),
+        );
+        t.insert(KEY_CACHE.into(), toml::Value::Table(self.cache.to_table()));
         toml::to_string(&t).unwrap_or_default()
     }
 

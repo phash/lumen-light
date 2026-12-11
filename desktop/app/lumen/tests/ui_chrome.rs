@@ -489,6 +489,7 @@ fn werkzeugleiste_n4_modell() {
         selection: 1,
         editable,
         mask_counts: [linear, radial],
+        card: false,
     };
     let modell = |e: CommandEnv, crop: bool| {
         ToolbarModel::new(

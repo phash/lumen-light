@@ -34,11 +34,23 @@ desktop_ci() {
         export LUMEN_CORPUS_DIR=/srv/tbdata/archive/work/lumen-raw-samples
     fi
     bash "$ROOT/scripts/fetch-test-images.sh" || return 1
+    # Web-Test-IDs der Bibliothek (N6 Task 15): eingecheckte Liste gegen frontend/src.
+    bash "$ROOT/desktop/scripts/web-testids.sh" --check || return 1
     LUMEN_REQUIRE_FIXTURES=1 make -C "$ROOT/desktop" ci || return 1
     # Leistungs-Gate (Ruling 12, Profil testbox = UHD 630); fehlt die Datei, ist das Gate rot.
+    # Ein rotes Frame-Gate wird einmal wiederholt und zaehlt nur rot, wenn auch die
+    # Wiederholung rot ist (Manuel 2026-12-09, 4C; wie die Regel der Serien).
     if [ "$(hostname)" = testbox ]; then
         (cd "$ROOT/desktop" && LUMEN_REQUIRE_FIXTURES=1 cargo run --release -p lumen-bench -- \
-            --gate testbox --runs 5 ../tests-fixtures/raw-samples/Nikon_Z6III_lossless.NEF) || return 1
+            --gate testbox --retry-red-frames --runs 5 \
+            ../tests-fixtures/raw-samples/Nikon_Z6III_lossless.NEF) || return 1
+        # Katalog-Gates G1-G10 (N6 Task 21), --quick: G5 mit 1 000 Bildern; Bench-Daten
+        # unter ~/work/lumen-bench-data (idempotent, nie tmpfs), lumen-bench startet das
+        # Release-Binary lumen je App-Phase (LUMEN_DIAG=library, ohne Fenster).
+        bash "$ROOT/desktop/scripts/catalog-corpus.sh" || return 1
+        (cd "$ROOT/desktop" && cargo build --release -p lumen -p lumen-bench &&
+            cargo run --release -p lumen-bench -- catalog --gate testbox --quick \
+                --out /tmp/lumen-catalog-bench.json) || return 1
     fi
 }
 

@@ -29,6 +29,8 @@ pub fn test_id(k: BannerKind) -> &'static str {
         BannerKind::Sidecar => ids::EDITOR_SIDECAR_NOTICE,
         BannerKind::Restart => ids::EDITOR_RESTART_NOTICE,
         BannerKind::Software => ids::EDITOR_SOFTWARE_NOTICE,
+        BannerKind::CatalogAddFolder => ids::CATALOG_ADD_FOLDER_BANNER,
+        BannerKind::VolumeOffline => ids::LIBRARY_BANNER,
     }
 }
 
@@ -223,5 +225,24 @@ pub fn show(ui: &mut Ui, area: Rect, v: &BannerView<'_>) -> BannerOutput {
                 });
         });
     }
+    out
+}
+
+/// Ein Hinweis der Bibliothek (N6, `library-banner`) unten mittig in `area`
+/// (ueber dem Raster gezeichnet).
+pub fn show_library(ui: &mut Ui, area: Rect, b: &Banner) -> BannerOutput {
+    let mut out = BannerOutput::default();
+    let innen = area.shrink(EDGE);
+    if !innen.is_positive() {
+        return out;
+    }
+    // Unten mittig: verdeckt nie die erste Rasterzeile (Kacheln bleiben
+    // klickbar, waehrend der Hinweis steht).
+    let mut unten = ui.new_child(
+        UiBuilder::new()
+            .max_rect(innen)
+            .layout(Layout::bottom_up(Align::Center)),
+    );
+    one(&mut unten, b, &mut out);
     out
 }

@@ -7,7 +7,9 @@ rem install-result.txt wird erst ganz am Ende geschrieben (tb-win wartet darauf)
 rem FAILED=1 bei: Kopierfehler, keinen Testbinaries, einem Testbinary mit
 rem Exit ungleich 0 oder mit 0 Tests, fehlendem Golden-Ordner, fehlender Bench-JSON,
 rem SKIP-Zeilen "(Windows)" ungleich windows-skips.expected (Ruling 17),
-rem fehlendem selftest.json oder einem Fehler darin (selftest.ps1, Ruling 18).
+rem fehlendem selftest.json oder einem Fehler darin (selftest.ps1, Ruling 18),
+rem N6 (Task 22): fehlendem catalog-selftest.json oder falschen Zahlen darin
+rem (selftest.ps1 -Catalog, Karte per subst K:).
 setlocal EnableDelayedExpansion
 
 set SHARE=\\host.lan\Data
@@ -162,6 +164,36 @@ if not "!RC!"=="0" set FAILED=1
 if not exist %WORK%\selftest.json echo FEHLER: selftest.json fehlt >> %LOG%
 if not exist %WORK%\selftest.json set FAILED=1
 
+rem N6 Katalog-Selbsttest: "Karte" K: = subst auf C:\lumen-card mit
+rem DCIM\100NIKON\ und 3 Korpus-Dateien (subst meldet DRIVE_FIXED wie ein
+rem CFexpress-Leser, A48). Referenz-Ordner, Watcher-Baum und Pruefung der
+rem Zahlen in selftest.ps1 -Catalog.
+echo. >> %LOG%
+echo === lumen --selftest-catalog START %TIME% >> %LOG%
+copy /y %LOG% %SHARE%\progress.log >nul
+set CARD=C:\lumen-card
+if exist %CARD% rmdir /s /q %CARD%
+mkdir %CARD%\DCIM\100NIKON
+set RAWS=%WORK%\repo\tests-fixtures\raw-samples
+copy /y %RAWS%\Nikon_1_S2_portrait.NEF %CARD%\DCIM\100NIKON\ >nul
+copy /y %RAWS%\Olympus_E-M5.ORF %CARD%\DCIM\100NIKON\ >nul
+copy /y %RAWS%\Canon_EOS_R.CR3 %CARD%\DCIM\100NIKON\ >nul
+dir /b %CARD%\DCIM\100NIKON >> %LOG% 2>&1
+subst K: /D >nul 2>&1
+subst K: %CARD%
+set RC=!ERRORLEVEL!
+echo subst K: Exit !RC! >> %LOG%
+subst >> %LOG% 2>&1
+if not "!RC!"=="0" set FAILED=1
+powershell -NoProfile -ExecutionPolicy Bypass -File %WORK%\selftest.ps1 -Work %WORK% -Catalog >> %LOG% 2>&1
+set RC=!ERRORLEVEL!
+echo EXIT selftest-catalog !RC! ENDE %TIME% >> %LOG%
+if not "!RC!"=="0" set FAILED=1
+if not exist %WORK%\catalog-selftest.json echo FEHLER: catalog-selftest.json fehlt >> %LOG%
+if not exist %WORK%\catalog-selftest.json set FAILED=1
+subst K: /D >nul 2>&1
+rmdir /s /q %CARD%
+
 echo. >> %LOG%
 echo === lumen-bench START %TIME% >> %LOG%
 copy /y %LOG% %SHARE%\progress.log >nul
@@ -200,5 +232,6 @@ echo GESAMT FAILED=!FAILED! >> %LOG%
 if exist %WORK%\bench-windows.json copy /y %WORK%\bench-windows.json %SHARE%\bench-windows.json >nul
 if exist %WORK%\bench-windows-gate.json copy /y %WORK%\bench-windows-gate.json %SHARE%\bench-windows-gate.json >nul
 if exist %WORK%\selftest.json copy /y %WORK%\selftest.json %SHARE%\selftest.json >nul
+if exist %WORK%\catalog-selftest.json copy /y %WORK%\catalog-selftest.json %SHARE%\catalog-selftest.json >nul
 copy /y %LOG% %SHARE%\install-result.txt >nul
 endlocal

@@ -1,0 +1,264 @@
+//! Bruecke App ↔ Katalog (Plan N6 Task 12, Builder-Ruling 3 und 8).
+//!
+//! Die App spricht den Katalog nur ueber `CatalogPort` an: `lumen_catalog::
+//! Catalog` im echten Lauf, `tests/common::FakeCatalog` in den kittests.
+//! Alle Methoden kehren sofort zurueck, Ergebnisse kommen ueber `poll()`
+//! (nur aus `logic()`). Tasks 17–19 erweitern Port und Fake um ihre
+//! Methoden (Task 19: `set_xmp_write`, `set_xmp_label_lang`).
+//!
+//! Dazu: `row_cache` (einziger Lesepfad fuer Zeilen in `ui()`), `textures`
+//! (Textur-LRU nach Bytes), `thumb_io` (`lumen-thumb-io`) und die
+//! Kernzahlen fuer `CpuBudget` (A68).
+
+pub mod row_cache;
+pub mod textures;
+pub mod thumb_io;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use lumen_catalog::query::LibraryQuery;
+use lumen_catalog::xmp::LabelLang;
+use lumen_catalog::{
+    CardId, CardImportPlan, Catalog, CatalogEvent, FolderId, ImageId, JobId, OwnWrites,
+    ReconcileReason, RenderedThumb, ThumbScope,
+};
+use lumen_core::edit_state::ImageEditState;
+use lumen_core::library::meta::ImageMetaPatch;
+use lumen_core::sched::CpuBudget;
+use lumen_sidecar::DiskState;
+
+/// Die `Catalog`-Methoden der Tasks 4–10 mit identischen Signaturen, plus
+/// `poll`. Testhaken (`__*`) gehoeren nicht dazu.
+pub trait CatalogPort {
+    fn load_edit(&self, id: ImageId, req: u64);
+    fn restore_backup(&self, backup: PathBuf);
+    fn recreate(&self);
+    fn query(&self, q: LibraryQuery, generation: u64);
+    fn fetch_rows(&self, ids: Vec<ImageId>, generation: u64);
+    fn set_meta(&self, ids: Vec<ImageId>, patch: ImageMetaPatch, req: u64);
+    fn upsert_edit(&self, id: ImageId, state: &ImageEditState, at_ms: i64, req: u64);
+    fn remove_images(&self, ids: Vec<ImageId>, req: u64);
+    fn dismiss_card(&self, card: CardId);
+    fn import_folder(&self, root: PathBuf) -> JobId;
+    fn rescan_folder(&self, id: FolderId) -> JobId;
+    fn remove_folder(&self, id: FolderId, req: u64);
+    fn prioritize(&self, visible: Vec<ImageId>);
+    fn set_cpu(&self, budget: CpuBudget);
+    fn cancel(&self, job: JobId);
+    fn take_fingerprint(&self, id: ImageId, size: u64, mtime_ns: i64, sha: [u8; 32]);
+    fn own_writes(&self) -> Arc<OwnWrites>;
+    fn reconcile(&self, reason: ReconcileReason);
+    fn sidecar_written(&self, id: ImageId, sig: DiskState, saved_at: String);
+    fn sidecar_failed(&self, id: ImageId);
+    fn store_thumb(&self, id: ImageId, t: RenderedThumb);
+    fn want_1600(&self, id: ImageId);
+    fn rebuild_thumbs(&self, scope: ThumbScope) -> JobId;
+    fn evict_1600(&self, max_bytes: u64);
+    fn thumbs_path(&self) -> PathBuf;
+    fn card_scan(&self, card: CardId, target_root: PathBuf) -> JobId;
+    fn card_import(&self, plan: CardImportPlan) -> JobId;
+    fn free_space(&self, path: PathBuf, req: u64);
+    fn set_photo_root(&self, root: PathBuf, req: u64);
+    fn set_xmp_write(&self, on: bool);
+    fn set_xmp_label_lang(&self, lang: LabelLang);
+    fn poll(&self) -> Vec<CatalogEvent>;
+}
+
+impl CatalogPort for Catalog {
+    fn load_edit(&self, id: ImageId, req: u64) {
+        Catalog::load_edit(self, id, req);
+    }
+    fn restore_backup(&self, backup: PathBuf) {
+        Catalog::restore_backup(self, backup);
+    }
+    fn recreate(&self) {
+        Catalog::recreate(self);
+    }
+    fn query(&self, q: LibraryQuery, generation: u64) {
+        Catalog::query(self, q, generation);
+    }
+    fn fetch_rows(&self, ids: Vec<ImageId>, generation: u64) {
+        Catalog::fetch_rows(self, ids, generation);
+    }
+    fn set_meta(&self, ids: Vec<ImageId>, patch: ImageMetaPatch, req: u64) {
+        Catalog::set_meta(self, ids, patch, req);
+    }
+    fn upsert_edit(&self, id: ImageId, state: &ImageEditState, at_ms: i64, req: u64) {
+        Catalog::upsert_edit(self, id, state, at_ms, req);
+    }
+    fn remove_images(&self, ids: Vec<ImageId>, req: u64) {
+        Catalog::remove_images(self, ids, req);
+    }
+    fn dismiss_card(&self, card: CardId) {
+        Catalog::dismiss_card(self, card);
+    }
+    fn import_folder(&self, root: PathBuf) -> JobId {
+        Catalog::import_folder(self, root)
+    }
+    fn rescan_folder(&self, id: FolderId) -> JobId {
+        Catalog::rescan_folder(self, id)
+    }
+    fn remove_folder(&self, id: FolderId, req: u64) {
+        Catalog::remove_folder(self, id, req);
+    }
+    fn prioritize(&self, visible: Vec<ImageId>) {
+        Catalog::prioritize(self, visible);
+    }
+    fn set_cpu(&self, budget: CpuBudget) {
+        Catalog::set_cpu(self, budget);
+    }
+    fn cancel(&self, job: JobId) {
+        Catalog::cancel(self, job);
+    }
+    fn take_fingerprint(&self, id: ImageId, size: u64, mtime_ns: i64, sha: [u8; 32]) {
+        Catalog::take_fingerprint(self, id, size, mtime_ns, sha);
+    }
+    fn own_writes(&self) -> Arc<OwnWrites> {
+        Catalog::own_writes(self)
+    }
+    fn reconcile(&self, reason: ReconcileReason) {
+        Catalog::reconcile(self, reason);
+    }
+    fn sidecar_written(&self, id: ImageId, sig: DiskState, saved_at: String) {
+        Catalog::sidecar_written(self, id, sig, saved_at);
+    }
+    fn sidecar_failed(&self, id: ImageId) {
+        Catalog::sidecar_failed(self, id);
+    }
+    fn store_thumb(&self, id: ImageId, t: RenderedThumb) {
+        Catalog::store_thumb(self, id, t);
+    }
+    fn want_1600(&self, id: ImageId) {
+        Catalog::want_1600(self, id);
+    }
+    fn rebuild_thumbs(&self, scope: ThumbScope) -> JobId {
+        Catalog::rebuild_thumbs(self, scope)
+    }
+    fn evict_1600(&self, max_bytes: u64) {
+        Catalog::evict_1600(self, max_bytes);
+    }
+    fn thumbs_path(&self) -> PathBuf {
+        Catalog::thumbs_path(self)
+    }
+    fn card_scan(&self, card: CardId, target_root: PathBuf) -> JobId {
+        Catalog::card_scan(self, card, target_root)
+    }
+    fn card_import(&self, plan: CardImportPlan) -> JobId {
+        Catalog::card_import(self, plan)
+    }
+    fn free_space(&self, path: PathBuf, req: u64) {
+        Catalog::free_space(self, path, req);
+    }
+    fn set_photo_root(&self, root: PathBuf, req: u64) {
+        Catalog::set_photo_root(self, root, req);
+    }
+    fn set_xmp_write(&self, on: bool) {
+        Catalog::set_xmp_write(self, on);
+    }
+    fn set_xmp_label_lang(&self, lang: LabelLang) {
+        Catalog::set_xmp_label_lang(self, lang);
+    }
+    fn poll(&self) -> Vec<CatalogEvent> {
+        Catalog::poll(self)
+    }
+}
+
+// ----- Kernzahlen (A68) -----
+
+/// Physische Kerne aus den Paaren (`physical_package_id`, `core_id`) aller
+/// logischen CPUs: jedes eindeutige Paar ist ein Kern (gleiche `core_id`
+/// auf zwei Sockeln zaehlt doppelt). Leer → 0.
+pub fn physical_cores(topology: &[(u32, u32)]) -> usize {
+    let mut paare = topology.to_vec();
+    paare.sort_unstable();
+    paare.dedup();
+    paare.len()
+}
+
+/// Logische und physische Kerne dieses Rechners als `CpuBudget`.
+/// Unbekannte physische Zahl → logische Zahl.
+pub fn system_cpu_budget() -> CpuBudget {
+    let logical = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let physical = match system_physical_cores() {
+        0 => logical,
+        n => n.min(logical),
+    };
+    CpuBudget::new(physical, logical)
+}
+
+/// Linux: `/sys/devices/system/cpu/cpu*/topology/{physical_package_id,
+/// core_id}`.
+#[cfg(target_os = "linux")]
+fn system_physical_cores() -> usize {
+    let lies = |p: PathBuf| -> Option<u32> { std::fs::read_to_string(p).ok()?.trim().parse().ok() };
+    let Ok(dir) = std::fs::read_dir("/sys/devices/system/cpu") else {
+        return 0;
+    };
+    let mut paare = Vec::new();
+    for e in dir.flatten() {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        let Some(nummer) = name.strip_prefix("cpu") else {
+            continue;
+        };
+        if nummer.is_empty() || !nummer.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let topo = e.path().join("topology");
+        if let (Some(pkg), Some(core)) = (
+            lies(topo.join("physical_package_id")),
+            lies(topo.join("core_id")),
+        ) {
+            paare.push((pkg, core));
+        }
+    }
+    physical_cores(&paare)
+}
+
+/// Windows: `GetLogicalProcessorInformationEx(RelationProcessorCore)`, ein
+/// Eintrag je physischem Kern.
+#[cfg(windows)]
+fn system_physical_cores() -> usize {
+    use windows_sys::Win32::System::SystemInformation::{
+        GetLogicalProcessorInformationEx, RelationProcessorCore,
+        SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+    };
+    let mut len: u32 = 0;
+    // SAFETY: erster Aufruf nur fuer die Laenge (Puffer NULL, Laenge 0).
+    unsafe {
+        GetLogicalProcessorInformationEx(RelationProcessorCore, std::ptr::null_mut(), &mut len)
+    };
+    if len == 0 {
+        return 0;
+    }
+    // u64-Puffer: ausreichend ausgerichtet fuer die Struktur.
+    let mut buf = vec![0u64; (len as usize).div_ceil(8)];
+    let ptr = buf
+        .as_mut_ptr()
+        .cast::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>();
+    // SAFETY: Puffer mit mindestens `len` Bytes.
+    let ok = unsafe { GetLogicalProcessorInformationEx(RelationProcessorCore, ptr, &mut len) };
+    if ok == 0 {
+        return 0;
+    }
+    let bytes = buf.as_ptr().cast::<u8>();
+    let mut off = 0usize;
+    let mut n = 0usize;
+    while off + std::mem::size_of::<u32>() * 2 <= len as usize {
+        // SAFETY: `off` liegt im beschriebenen Teil; jeder Eintrag beginnt
+        // mit `Relationship` und `Size` (u32).
+        let size = unsafe { std::ptr::read_unaligned(bytes.add(off + 4).cast::<u32>()) } as usize;
+        if size == 0 {
+            break;
+        }
+        n += 1;
+        off += size;
+    }
+    n
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn system_physical_cores() -> usize {
+    0
+}

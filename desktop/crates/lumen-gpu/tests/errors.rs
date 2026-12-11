@@ -165,6 +165,22 @@ fn geraet_verloren_wird_gemeldet() {
     }
 }
 
+/// N6 Task 20: `Gpu::share` setzt keinen zweiten Device-lost-Callback; der
+/// Verlust des Geraets zeigt sich in beiden Griffen (App-Neustartpfad und
+/// `lumen-thumb-gpu`).
+#[test]
+fn geteiltes_gpu_sieht_verlust() {
+    let gpu = gpu_fuer_test();
+    let geteilt = gpu.share();
+    assert!(!gpu.is_lost());
+    assert!(!geteilt.is_lost());
+    geteilt.device.destroy();
+    let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+    assert!(gpu.is_lost(), "Original sieht den Verlust nicht");
+    assert!(geteilt.is_lost(), "geteilter Griff sieht den Verlust nicht");
+    assert_eq!(gpu.lost_reason(), geteilt.lost_reason());
+}
+
 #[test]
 fn ohne_adapter_lesbarer_fehler() {
     let erwartet = "Kein passender GPU-Adapter gefunden (Vulkan-, DX12- oder GL-Treiber prüfen).";

@@ -47,7 +47,9 @@ mod masks;
 mod params;
 mod pipeline;
 mod readback;
+pub mod sched;
 pub mod shader;
+pub mod thumb;
 mod timer;
 mod variant;
 
@@ -68,8 +70,10 @@ pub use params::{
 };
 pub use pipeline::{
     __build_denoise_pipelines, __build_detail_cache_pipeline, __build_mask_effect_pipeline,
-    __warte_auf_abbildung, Developer, PipelineGate, READBACK_TIMEOUT,
+    __warte_auf_abbildung, CacheCounters, Developer, PassKind, PipelineGate, READBACK_TIMEOUT,
 };
 pub use readback::{ReadbackData, ReadbackPass};
+pub use sched::{Admit, GpuScheduler, MAX_BG_SUBMIT_MS, PAUSE_AFTER_INTERACTION_MS, SchedClock};
+pub use thumb::{ThumbJob, ThumbOutput, ThumbRenderer};
 pub use timer::{CORE_WINDOW, CoreWindow, GpuTimer, p95_nearest_rank};
 pub use variant::Variant;

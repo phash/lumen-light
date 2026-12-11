@@ -41,6 +41,7 @@ const LEERZUSTAND: &[&str] = &[
     ids::MENU_FILE,
     ids::MENU_EDIT,
     ids::MENU_VIEW,
+    ids::MENU_LIBRARY,
     ids::MENU_PLUGINS,
     ids::MENU_HELP,
     ids::EDITOR_DROP_ZONE,
@@ -142,6 +143,107 @@ const MASKEN_RADIAL: &[&str] = &[
 ];
 /// N4 Crop-Overlay (Crop-Modus an).
 const CROP: &[&str] = &[ids::CROP_OVERLAY, ids::CROP_MOVE];
+/// N6 Hauptansicht mit Katalog: laden, dann geoeffnet.
+const BIBLIOTHEK: &[&str] = &[
+    ids::VIEW_LIBRARY,
+    ids::VIEW_EDITOR,
+    ids::LIBRARY_LOADING,
+    ids::LIBRARY_HEADING,
+];
+/// N6 Raster mit Ansage und Fehlerzeile, Liste (Task 14).
+const RASTER_LISTE: &[&str] = &[
+    ids::IMAGE_GRID,
+    ids::LIBRARY_ANNOUNCE,
+    ids::LIBRARY_ERROR,
+    ids::IMAGE_LIST,
+];
+/// N6 Leisten der Bibliothek (Task 15): Filter-, Quellen-, Stapel- und
+/// Jobleiste, Hinweis nach Import.
+const LEISTEN: &[&str] = &[
+    ids::LIBRARY_FILTER_BAR,
+    ids::FILTER_MIN_RATING,
+    ids::FILTER_LABEL_NONE,
+    ids::FILTER_FLAG,
+    ids::FILTER_SORT,
+    ids::FILTER_RESET,
+    ids::LIBRARY_VIEW_GRID,
+    ids::LIBRARY_VIEW_LIST,
+    ids::LIBRARY_TILE_SIZE,
+    ids::LIBRARY_SHORTCUTS_OPEN,
+    ids::LIBRARY_SOURCES,
+    ids::LIBRARY_SOURCES_TOGGLE,
+    ids::SOURCE_ALL,
+    ids::SOURCE_LAST_IMPORT,
+    ids::SOURCE_MISSING,
+    ids::IMPORT_FOLDER_OPEN,
+    ids::CARD_IMPORT_OPEN,
+    ids::BATCH_META,
+    ids::BATCH_CLEAR_SELECTION,
+    ids::JOB_BAR,
+    ids::IMPORT_HIDDEN_NOTICE,
+];
+/// N6 Leer- und Fehlerzustaende (Task 15).
+const ZUSTAENDE: &[&str] = &[
+    ids::LIBRARY_EMPTY,
+    ids::LIBRARY_EMPTY_ADD_FOLDER,
+    ids::LIBRARY_EMPTY_CARD,
+    ids::LIBRARY_FILTER_EMPTY,
+    ids::LIBRARY_FILTER_EMPTY_RESET,
+    ids::LIBRARY_SOURCE_EMPTY,
+    ids::LIBRARY_RETRY,
+];
+/// N6 Dialoge der Bibliothek (Task 15).
+const BIB_DIALOGE: &[&str] = &[
+    ids::IMPORT_RESULT,
+    ids::IMPORT_RESULT_CLOSE,
+    ids::IMPORT_CARD_HINT,
+    ids::IMPORT_CARD_HINT_LINK,
+    ids::IMPORT_CARD_HINT_COPY,
+    ids::REMOVE_SELECTED_DIALOG,
+    ids::REMOVE_SELECTED_CONFIRM,
+    ids::REMOVE_SELECTED_CANCEL,
+];
+/// N6 Katalog-Fehlerseiten und der Dialog „beschädigt“.
+const KATALOG_SEITEN: &[&str] = &[
+    ids::CATALOG_LOCKED,
+    ids::CATALOG_QUIT,
+    ids::CATALOG_NEWER,
+    ids::CATALOG_FOREIGN,
+    ids::CATALOG_MIGRATION_FAILED,
+    ids::CATALOG_OPEN_FAILED,
+    ids::CATALOG_CORRUPT,
+    ids::CATALOG_RESTORE_BACKUP,
+    ids::CATALOG_RECREATE,
+];
+/// N6 Bibliothek und Editor (Task 16): Hinweis der Bibliothek (offline,
+/// Datei fehlt), Banner fuer lose Dateien mit Aufnahme-Knopf
+/// (`tests/library_editor.rs`).
+const BIB_EDITOR: &[&str] = &[
+    ids::LIBRARY_BANNER,
+    ids::CATALOG_ADD_FOLDER_BANNER,
+    ids::CATALOG_ADD_FOLDER,
+];
+/// N6 Kamera-Import (Task 17): Banner und Dialog (`tests/library_card.rs`).
+const KARTE: &[&str] = &[
+    ids::CARD_DETECTED,
+    ids::CARD_DETECTED_IMPORT,
+    ids::CARD_DISMISS,
+    ids::CARD_IMPORT_DIALOG,
+    ids::CARD_HEADER,
+    ids::CARD_TARGET,
+    ids::CARD_TARGET_CHANGE,
+    ids::CARD_GROUP_ALL,
+    ids::CARD_SELECTION,
+    ids::CARD_SPACE_WARNING,
+    ids::CARD_SCAN_PROGRESS,
+    ids::CARD_OTHER_FILES,
+    ids::CARD_IMPORT_START,
+    ids::CARD_IMPORT_CANCEL,
+];
+/// N6 Watcher (Task 18): Banner bei inotify-Grenze (`tests/library_states.rs`).
+const WATCHER: &[&str] = &[ids::WATCH_LIMIT];
+/// N6 XMP (Task 19): Menue-Haekchen (`tests/library_sources.rs`).
+const XMP: &[&str] = &[ids::SETTINGS_XMP_WRITE];
 
 #[test]
 fn ids_vollstaendig_abgedeckt() {
@@ -166,6 +268,16 @@ fn ids_vollstaendig_abgedeckt() {
         MASKEN_VERLAUF,
         MASKEN_RADIAL,
         CROP,
+        BIBLIOTHEK,
+        RASTER_LISTE,
+        KATALOG_SEITEN,
+        LEISTEN,
+        ZUSTAENDE,
+        BIB_DIALOGE,
+        BIB_EDITOR,
+        KARTE,
+        WATCHER,
+        XMP,
     ] {
         for id in liste {
             assert!(abgedeckt.insert(id), "{id} doppelt in den Szenarien");
@@ -705,6 +817,116 @@ fn ids_dialoge() {
     }
 }
 
+/// App mit `FakeCatalog` (N6): Bibliothek als Startansicht.
+fn app_mit_katalog() -> (T, common::fake_catalog::FakeCatalog) {
+    let fake = common::fake_catalog::FakeCatalog::new();
+    let port = std::cell::RefCell::new(Some(fake.port()));
+    let t = app_mit(|deps, _| deps.catalog = port.borrow_mut().take());
+    (t, fake)
+}
+
+fn geoeffnet() -> lumen_catalog::CatalogEvent {
+    lumen_catalog::CatalogEvent::Opened(lumen_catalog::db::OpenInfo {
+        catalog_uuid: "u".into(),
+        created: true,
+        migrated_from: None,
+        backup: None,
+        was_unclean: false,
+    })
+}
+
+#[test]
+fn ids_bibliothek() {
+    let (mut t, fake) = app_mit_katalog();
+    t.step();
+    t.pruefe(&[ids::VIEW_LIBRARY, ids::VIEW_EDITOR, ids::LIBRARY_LOADING]);
+    fake.push(geoeffnet());
+    t.step();
+    t.step();
+    t.pruefe(&[ids::VIEW_LIBRARY, ids::VIEW_EDITOR, ids::LIBRARY_HEADING]);
+}
+
+#[test]
+fn ids_raster_liste() {
+    use lumen_catalog::CatalogEvent;
+    use lumen_catalog::query::QueryResult;
+    let (mut t, fake) = app_mit_katalog();
+    t.step();
+    fake.push(geoeffnet());
+    t.step();
+    let generation = fake
+        .calls()
+        .iter()
+        .rev()
+        .find_map(|c| match c {
+            common::fake_catalog::Call::Query(_, g) => Some(*g),
+            _ => None,
+        })
+        .unwrap();
+    fake.push(CatalogEvent::QueryDone(QueryResult {
+        generation,
+        ids: vec![lumen_catalog::ImageId(1), lumen_catalog::ImageId(2)],
+        filtered_total: 2,
+        source_total: 2,
+        hidden_last_import: 0,
+    }));
+    // Fehlgeschlagene Meta-Aenderung: Fehlerzeile und Ansage.
+    fake.push(CatalogEvent::MetaDone {
+        req: 1,
+        result: Err("x".into()),
+    });
+    t.step();
+    t.step();
+    t.pruefe(&[ids::IMAGE_GRID, ids::LIBRARY_ANNOUNCE, ids::LIBRARY_ERROR]);
+    t.h.state_mut()
+        .update_settings(|s| s.library.view = lumen_core::library::view_prefs::LibraryView::List);
+    t.step();
+    t.step();
+    t.pruefe(&[ids::IMAGE_LIST]);
+}
+
+#[test]
+fn ids_katalog_seiten() {
+    use lumen_catalog::{CatalogEvent, OpenError};
+    let faelle: [(OpenError, &[&str]); 6] = [
+        (OpenError::Locked, &[ids::CATALOG_LOCKED, ids::CATALOG_QUIT]),
+        (
+            OpenError::Newer { found: 2, known: 1 },
+            &[ids::CATALOG_NEWER],
+        ),
+        (OpenError::Foreign, &[ids::CATALOG_FOREIGN]),
+        (
+            OpenError::Migration {
+                step: 2,
+                backup: "/d/backups/catalog-v1-20261205-101500.sqlite".into(),
+                cause: "x".into(),
+            },
+            &[ids::CATALOG_MIGRATION_FAILED],
+        ),
+        (
+            OpenError::Io("Zugriff verweigert".into()),
+            &[ids::CATALOG_OPEN_FAILED],
+        ),
+        (
+            OpenError::Corrupt {
+                backup: Some("/d/backups/catalog-v1-20261205-101500.sqlite".into()),
+            },
+            &[
+                ids::CATALOG_CORRUPT,
+                ids::CATALOG_RESTORE_BACKUP,
+                ids::CATALOG_RECREATE,
+            ],
+        ),
+    ];
+    for (fehler, liste) in faelle {
+        let (mut t, fake) = app_mit_katalog();
+        fake.push(CatalogEvent::OpenFailed(fehler));
+        t.step();
+        t.step();
+        t.pruefe(liste);
+    }
+}
+
 #[test]
 fn ids_neustart() {
     let mut t = app_mit(|deps, _| deps.restarted = Some(1));
@@ -820,4 +1042,446 @@ fn alle_neuen_ids_mit_label() {
     t.step();
     t.step();
     t.pruefe(ANSAGE);
+}
+
+// ----- N6 Task 15: Leisten, Zustaende, Dialoge, Eindeutigkeit, Web-IDs -----
+
+/// Bibliothek mit Katalog, geoeffnet, Abfrage mit `n` Bildern beantwortet.
+fn bibliothek_offen(
+    n: i64,
+    f: impl FnOnce(&mut AppDeps<FakeRenderer>),
+) -> (T, common::fake_catalog::FakeCatalog) {
+    let fake = common::fake_catalog::FakeCatalog::new();
+    let port = std::cell::RefCell::new(Some(fake.port()));
+    let mut t = app_mit(|deps, _| {
+        deps.catalog = port.borrow_mut().take();
+        f(deps);
+    });
+    t.step();
+    fake.push(geoeffnet());
+    t.step();
+    antworte(&mut t, &fake, n, 0);
+    (t, fake)
+}
+
+fn letzte_generation(fake: &common::fake_catalog::FakeCatalog) -> u64 {
+    fake.calls()
+        .iter()
+        .rev()
+        .find_map(|c| match c {
+            common::fake_catalog::Call::Query(_, g) => Some(*g),
+            _ => None,
+        })
+        .unwrap()
+}
+
+fn antworte(t: &mut T, fake: &common::fake_catalog::FakeCatalog, n: i64, versteckt: usize) {
+    use lumen_catalog::CatalogEvent;
+    use lumen_catalog::query::QueryResult;
+    fake.push(CatalogEvent::QueryDone(QueryResult {
+        generation: letzte_generation(fake),
+        ids: (1..=n).map(lumen_catalog::ImageId).collect(),
+        filtered_total: n as usize,
+        source_total: n as usize,
+        hidden_last_import: versteckt,
+    }));
+    t.step();
+    t.step();
+}
+
+fn karte(fake: &common::fake_catalog::FakeCatalog) {
+    fake.push(lumen_catalog::CatalogEvent::CardDetected(
+        lumen_catalog::CardInfo {
+            id: lumen_catalog::CardId("k".into()),
+            label: "NIKON".into(),
+            root: "/media/karte".into(),
+        },
+    ));
+}
+
+#[test]
+fn ids_leisten() {
+    use lumen_catalog::{CatalogEvent, ImportId, JobId, JobKind, JobProgress, JobSummary};
+    let (mut t, fake) = bibliothek_offen(3, |_| {});
+    fake.push(CatalogEvent::SourceCounts {
+        all: 3,
+        last_import: Some((ImportId(1), 3)),
+        missing: 1,
+    });
+    fake.push(CatalogEvent::Job(JobProgress {
+        job: JobId(1),
+        kind: JobKind::Import,
+        label: "Import „Fotos“".into(),
+        phase: 1,
+        done: 1,
+        total: 3,
+        failed: 0,
+        cancellable: true,
+    }));
+    fake.push(CatalogEvent::JobDone {
+        job: JobId(2),
+        kind: JobKind::Import,
+        summary: JobSummary {
+            import_id: Some(ImportId(1)),
+            added: 3,
+            ..JobSummary::default()
+        },
+    });
+    t.step();
+    t.step();
+    // Filter aktiv (Reset sichtbar), Antwort mit ausgeblendeten Bildern.
+    t.app().update_settings(|s| s.library.filter.min_rating = 1);
+    t.app().library_requery();
+    antworte(&mut t, &fake, 3, 2);
+    t.app().dispatch(cmd::LIBRARY_SELECT_ALL).unwrap();
+    t.step();
+    t.step();
+    t.pruefe(LEISTEN);
+}
+
+#[test]
+fn ids_zustaende() {
+    use lumen_catalog::CatalogEvent;
+    let (mut t, fake) = bibliothek_offen(0, |_| {});
+    karte(&fake);
+    t.step();
+    t.step();
+    t.pruefe(&[
+        ids::LIBRARY_EMPTY,
+        ids::LIBRARY_EMPTY_ADD_FOLDER,
+        ids::LIBRARY_EMPTY_CARD,
+    ]);
+    // Quelle leer: Katalog hat Bilder.
+    fake.push(CatalogEvent::SourceCounts {
+        all: 4,
+        last_import: None,
+        missing: 0,
+    });
+    t.step();
+    t.step();
+    t.pruefe(&[ids::LIBRARY_SOURCE_EMPTY]);
+    // Filter ohne Treffer.
+    t.app().update_settings(|s| s.library.filter.min_rating = 5);
+    t.app().library_requery();
+    antworte(&mut t, &fake, 0, 0);
+    t.pruefe(&[ids::LIBRARY_FILTER_EMPTY, ids::LIBRARY_FILTER_EMPTY_RESET]);
+    // Ladefehler.
+    t.app().library_requery();
+    fake.push(CatalogEvent::QueryFailed {
+        generation: letzte_generation(&fake),
+        msg: "x".into(),
+    });
+    t.step();
+    t.step();
+    t.pruefe(&[ids::LIBRARY_RETRY]);
+}
+
+/// Ordnerdialog mit fester Antwort.
+struct OrdnerDialog(std::path::PathBuf);
+
+impl lumen::app::FileDialogPort for OrdnerDialog {
+    fn pick(
+        &self,
+        _start: Option<std::path::PathBuf>,
+    ) -> Result<Option<std::path::PathBuf>, lumen::app::DialogMissing> {
+        Ok(None)
+    }
+    fn pick_folder(
+        &self,
+        _start: Option<std::path::PathBuf>,
+    ) -> Result<Option<std::path::PathBuf>, lumen::app::DialogMissing> {
+        Ok(Some(self.0.clone()))
+    }
+}
+
+#[test]
+fn ids_watcher() {
+    use lumen_catalog::CatalogEvent;
+    let (mut t, fake) = bibliothek_offen(2, |_| {});
+    fake.push(CatalogEvent::WatchLimit);
+    t.step();
+    t.step();
+    t.pruefe(WATCHER);
+}
+
+#[test]
+fn ids_xmp_haekchen() {
+    let (mut t, _fake) = bibliothek_offen(2, |_| {});
+    by_test_id(&t.h, Menu::Library.test_id()).click();
+    t.step();
+    t.step();
+    t.pruefe(XMP);
+}
+
+#[test]
+fn ids_kamera_import() {
+    use lumen_catalog::{
+        CardFile, CardGroup, CardId, CardInfo, CardScanResult, CatalogEvent, JobKind, JobProgress,
+        JobSummary,
+    };
+    let (mut t, fake) = bibliothek_offen(2, |_| {});
+    let k = CardInfo {
+        id: CardId("k".into()),
+        label: "NIKON".into(),
+        root: "/media/karte".into(),
+    };
+    fake.push(CatalogEvent::CardDetected(k.clone()));
+    t.step();
+    t.step();
+    t.pruefe(&[
+        ids::CARD_DETECTED,
+        ids::CARD_DETECTED_IMPORT,
+        ids::CARD_DISMISS,
+    ]);
+    t.pruefe(&[ids::source_card(0)]);
+    by_test_id(&t.h, ids::CARD_DETECTED_IMPORT).click();
+    t.warte("Dialog", |a| a.library().card_dialog().is_some());
+    let job = fake.last_job();
+    fake.push(CatalogEvent::Job(JobProgress {
+        job,
+        kind: JobKind::CardScan,
+        label: "x".into(),
+        phase: 1,
+        done: 1,
+        total: 2,
+        failed: 0,
+        cancellable: true,
+    }));
+    t.step();
+    t.step();
+    t.pruefe(&[
+        ids::CARD_IMPORT_DIALOG,
+        ids::CARD_HEADER,
+        ids::CARD_TARGET,
+        ids::CARD_TARGET_CHANGE,
+        ids::CARD_SCAN_PROGRESS,
+        ids::CARD_IMPORT_START,
+        ids::CARD_IMPORT_CANCEL,
+    ]);
+    let datei = CardFile {
+        rel: "DCIM/100NIKON/A.NEF".into(),
+        name: "A.NEF".into(),
+        size: 2_000_000_000,
+        mtime_ns: 0,
+        captured_at: None,
+    };
+    fake.push(CatalogEvent::CardScan {
+        job,
+        result: Box::new(CardScanResult {
+            card: k,
+            groups: vec![CardGroup {
+                date: (2026, 12, 4),
+                files: vec![datei],
+                bytes: 2_000_000_000,
+                likely_present: false,
+                from_mtime: 0,
+            }],
+            other_files: 3,
+            total_bytes: 2_000_000_000,
+            free_at_target: Some(1_000_000_000),
+        }),
+    });
+    fake.push(CatalogEvent::JobDone {
+        job,
+        kind: JobKind::CardScan,
+        summary: JobSummary::default(),
+    });
+    t.step();
+    t.step();
+    t.pruefe(&[
+        ids::CARD_GROUP_ALL,
+        ids::CARD_SELECTION,
+        ids::CARD_SPACE_WARNING,
+        ids::CARD_OTHER_FILES,
+    ]);
+    t.pruefe(&[ids::card_group("2026-12-04")]);
+}
+
+#[test]
+fn ids_bibliothek_dialoge() {
+    use lumen_catalog::{CatalogEvent, ImportId, JobId, JobKind, JobSummary};
+    let (mut t, fake) = bibliothek_offen(2, |d| {
+        d.file_dialog = Some(Box::new(OrdnerDialog("/media/karte/DCIM".into())));
+    });
+    // Import mit Fehlern.
+    let mut s = JobSummary {
+        import_id: Some(ImportId(1)),
+        added: 1,
+        failed: 1,
+        ..JobSummary::default()
+    };
+    s.errors.push(("/fotos/x.NEF".into(), "kaputt".into()));
+    fake.push(CatalogEvent::JobDone {
+        job: JobId(1),
+        kind: JobKind::Import,
+        summary: s,
+    });
+    t.step();
+    t.step();
+    t.pruefe(&[ids::IMPORT_RESULT, ids::IMPORT_RESULT_CLOSE]);
+    by_test_id(&t.h, ids::IMPORT_RESULT_CLOSE).click();
+    t.step();
+    t.step();
+    // Karten-Hinweis.
+    karte(&fake);
+    t.step();
+    t.app().dispatch(cmd::IMPORT_ADD_FOLDER).unwrap();
+    t.warte("Hinweis", |a| a.library().dialog().is_some());
+    t.step();
+    t.step();
+    t.pruefe(&[
+        ids::IMPORT_CARD_HINT,
+        ids::IMPORT_CARD_HINT_LINK,
+        ids::IMPORT_CARD_HINT_COPY,
+    ]);
+    t.app().dispatch(cmd::ESCAPE).unwrap();
+    t.step();
+    t.step();
+    // Stapel-Entfernen.
+    t.app().dispatch(cmd::LIBRARY_SELECT_ALL).unwrap();
+    t.app().dispatch(cmd::LIBRARY_REMOVE_SELECTED).unwrap();
+    t.step();
+    t.step();
+    t.pruefe(&[
+        ids::REMOVE_SELECTED_DIALOG,
+        ids::REMOVE_SELECTED_CONFIRM,
+        ids::REMOVE_SELECTED_CANCEL,
+    ]);
+}
+
+/// Alle IDs aus `ids.rs` (statisch und erzeugt mit Beispielwert).
+fn alle_ids() -> Vec<String> {
+    let mut v: Vec<String> = ids::all_static().iter().map(|s| s.to_string()).collect();
+    v.extend(ids::library_generated_examples());
+    v
+}
+
+#[test]
+fn ids_paarweise_verschieden() {
+    let mut gesehen = BTreeSet::new();
+    for id in alle_ids() {
+        assert!(gesehen.insert(id.clone()), "{id} doppelt");
+    }
+}
+
+/// Spec-Liste „Übernommen aus dem Web“ (Backtick-IDs bis zum Punkt).
+fn spec_web_ids() -> Vec<String> {
+    let spec = std::fs::read_to_string(
+        common::repo_root().join("docs/superpowers/specs/2026-12-05-n6-catalog-design.md"),
+    )
+    .unwrap();
+    let start = spec
+        .find("- Übernommen aus dem Web:")
+        .expect("Liste fehlt in der Spec");
+    let rest = &spec[start..];
+    let ende = rest.find("- Desktop-neu").expect("Ende der Liste");
+    rest[..ende]
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Passt die Web-Vorlage (`${…}` = beliebiger nicht leerer Teil) auf `s`?
+fn vorlage_passt(vorlage: &str, s: &str) -> bool {
+    match vorlage.find("${") {
+        None => vorlage == s,
+        Some(i) => {
+            let Some(fest) = s.strip_prefix(&vorlage[..i]) else {
+                return false;
+            };
+            let nach = vorlage[i..].find('}').map_or(vorlage.len(), |j| i + j + 1);
+            let rest = &vorlage[nach..];
+            // Mindestens ein Zeichen fuer den Platzhalter.
+            (1..=fest.len()).any(|k| fest.is_char_boundary(k) && vorlage_passt(rest, &fest[k..]))
+        }
+    }
+}
+
+#[test]
+fn web_ids_in_ids_rs() {
+    let fixture = std::fs::read_to_string(
+        common::repo_root().join("desktop/app/lumen/tests/fixtures/web-testids.txt"),
+    )
+    .unwrap();
+    let web: Vec<&str> = fixture.lines().filter(|l| !l.is_empty()).collect();
+    let alle = alle_ids();
+    let liste = spec_web_ids();
+    assert!(liste.len() > 30, "Spec-Liste zu kurz: {liste:?}");
+    for spec_id in &liste {
+        // `{id}` -> 7, `*` = beliebiger Rest.
+        let beispiel = spec_id.replace("{id}", "7");
+        let (praefix, stern) = match beispiel.strip_suffix('*') {
+            Some(p) => (p.to_owned(), true),
+            None => (beispiel.clone(), false),
+        };
+        let treffer: Vec<&String> = alle
+            .iter()
+            .filter(|i| {
+                if stern {
+                    i.starts_with(&praefix)
+                } else {
+                    **i == praefix
+                }
+            })
+            .collect();
+        assert!(!treffer.is_empty(), "{spec_id}: nicht in ids.rs");
+        assert!(
+            treffer
+                .iter()
+                .any(|i| web.iter().any(|w| vorlage_passt(w, i))),
+            "{spec_id}: nicht in web-testids.txt (Web hat die ID nicht mehr?)"
+        );
+    }
+}
+
+#[test]
+fn startzustand_mit_karte_ohne_doppelte_ids() {
+    use lumen_catalog::{CatalogEvent, FolderId, FolderNode, ImportId, VolumeId};
+    let (mut t, fake) = bibliothek_offen(4, |_| {});
+    karte(&fake);
+    fake.push(CatalogEvent::SourceCounts {
+        all: 4,
+        last_import: Some((ImportId(1), 4)),
+        missing: 1,
+    });
+    fake.push(CatalogEvent::Folders(vec![FolderNode {
+        id: FolderId(1),
+        parent: None,
+        volume_id: VolumeId(1),
+        rel_path: String::new(),
+        abs_path: "/fotos".into(),
+        name: "Fotos".into(),
+        count_recursive: 4,
+        is_root: true,
+        offline: false,
+    }]));
+    t.step();
+    t.step();
+    t.app().dispatch(cmd::LIBRARY_SELECT_ALL).unwrap();
+    t.step();
+    t.step();
+    use egui_kittest::kittest::Queryable as _;
+    let mut gesehen: HashMap<String, usize> = HashMap::new();
+    for n in
+        t.h.query_all(egui_kittest::kittest::by().predicate(|n| n.author_id().is_some()))
+    {
+        *gesehen
+            .entry(n.accesskit_node().author_id().unwrap().to_owned())
+            .or_default() += 1;
+    }
+    let doppelt: Vec<_> = gesehen.iter().filter(|(_, n)| **n > 1).collect();
+    assert!(doppelt.is_empty(), "doppelte Test-IDs: {doppelt:?}");
+    assert!(gesehen.contains_key(ids::CARD_IMPORT_OPEN));
+}
+
+#[test]
+fn vorlage_passt_beispiele() {
+    assert!(vorlage_passt("${tid}-label-bar", "tile-7-label-bar"));
+    assert!(vorlage_passt("library-view-${value}", "library-view-grid"));
+    assert!(vorlage_passt("${testId}-star-${n}", "batch-star-1"));
+    assert!(!vorlage_passt("${testId}-star-${n}", "batch-star-"));
+    assert!(vorlage_passt("filter-flag", "filter-flag"));
+    assert!(!vorlage_passt("image-tile-${img.id}", "image-tile-"));
 }

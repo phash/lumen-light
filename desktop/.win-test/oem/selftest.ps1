@@ -2,6 +2,10 @@
 #
 # Aus install.bat:              selftest.ps1 -Work C:\lumen-test
 # Ein Versuch (auch schtasks):  selftest.ps1 -Work C:\lumen-test -Run <Ordner> [-Headless]
+# Katalog (N6 Task 22):         selftest.ps1 -Work C:\lumen-test -Catalog
+#   (install.bat hat vorher K: per subst auf C:\lumen-card mit DCIM\100NIKON\
+#   gelegt; hier: Referenz-Ordner C:\lumen-ref, Watcher-Baum C:\lumen-watch mit
+#   10 000 leeren Dateien in 50 Unterordnern, Lauf, Pruefung der Zahlen.)
 #
 # Reihenfolge nach Ruling 18: (1) direkt im Kontext von install.bat; scheitert
 # dort der Schritt `window` (oder fehlt selftest.json), (2) in der Sitzung des
@@ -13,7 +17,8 @@
 param(
     [Parameter(Mandatory = $true)][string]$Work,
     [string]$Run = '',
-    [switch]$Headless
+    [switch]$Headless,
+    [switch]$Catalog
 )
 
 $Bild = Join-Path $Work 'repo\tests-fixtures\raw-samples\Nikon_D7100.NEF'
@@ -76,6 +81,88 @@ function Test-Bericht([string]$Dir) {
         $script:Rc = 1
     }
     Copy-Item -Force $f (Join-Path $Work 'selftest.json')
+}
+
+# N6 Katalog-Selbsttest ohne Fenster: Exit 0 = alle Schritte ok und die
+# erwarteten Zahlen (2 Referenz-Bilder, 3 kopiert, 3 beim zweiten Lauf
+# uebersprungen, 3 Sterne, Karte path:K:\, Watcher <= 5000 ms).
+function Invoke-Katalog {
+    $korpus = Join-Path $Work 'repo\tests-fixtures\raw-samples'
+    $ref = 'C:\lumen-ref'
+    $watch = 'C:\lumen-watch'
+    $dir = Join-Path $Work 'st-katalog'
+    foreach ($d in @($ref, $watch, $dir)) {
+        if (Test-Path $d) { Remove-Item -Recurse -Force $d }
+        New-Item -ItemType Directory -Force -Path $d | Out-Null
+    }
+    foreach ($n in @('Nikon_D7100.NEF', 'Sony_A7M3.ARW')) {
+        Copy-Item (Join-Path $korpus $n) $ref
+    }
+    $t0 = Get-Date
+    for ($i = 0; $i -lt 10000; $i++) {
+        $sub = Join-Path $watch ('{0:D2}' -f [int][math]::Floor($i / 200))
+        if (($i % 200) -eq 0) { New-Item -ItemType Directory -Force -Path $sub | Out-Null }
+        New-Item -ItemType File -Path (Join-Path $sub ('IMG_{0:D5}.JPG' -f ($i + 1))) | Out-Null
+    }
+    Write-Output ('  Watcher-Baum angelegt: ' + (Get-ChildItem -Recurse -File $watch).Count + ' Dateien in ' + [int]((Get-Date) - $t0).TotalSeconds + ' s')
+    $env:LUMEN_REPO_ROOT = Join-Path $Work 'repo'
+    $env:LUMEN_DATA_DIR = Join-Path $dir 'data'
+    $env:LUMEN_CACHE_DIR = Join-Path $dir 'cache'
+    $env:LUMEN_CONFIG_DIR = Join-Path $dir 'config'
+    $env:LUMEN_SELFTEST_WATCH = $watch
+    $env:RUST_BACKTRACE = '1'
+    Remove-Item Env:LUMEN_CARD_ROOTS -ErrorAction SilentlyContinue
+    Push-Location $dir
+    cmd /c "`"$Exe`" --selftest-catalog `"$ref`" > ausgabe.txt 2>&1"
+    $rc = $LASTEXITCODE
+    Pop-Location
+    Write-Output ('  Exit lumen.exe: ' + $rc)
+    Get-Content (Join-Path $dir 'ausgabe.txt') -Tail 40 | ForEach-Object { Write-Output ('    ' + $_) }
+    Write-Output '  XMP im Referenz-Ordner:'
+    Get-ChildItem $ref | ForEach-Object { Write-Output ('    ' + $_.Name) }
+    Remove-Item -Recurse -Force $watch, $ref -ErrorAction SilentlyContinue
+    $f = Join-Path $dir 'catalog-selftest.json'
+    if (-not (Test-Path $f)) {
+        Write-Output '  FEHLER: catalog-selftest.json fehlt'
+        $script:KatalogRc = 1
+        return
+    }
+    Copy-Item -Force $f (Join-Path $Work 'catalog-selftest.json')
+    $j = Get-Content $f -Raw | ConvertFrom-Json
+    $fehler = 0
+    foreach ($s in $j.steps) {
+        Write-Output ('    ' + $s.name + ' ok=' + $s.ok + ' value=' + $s.value + ' ' + $s.detail)
+        if (-not $s.ok) { $fehler = 1 }
+    }
+    $soll = @{ referenz_import = 2; kamera_import = 3; duplikat_zweiter_lauf = 3; bewertung = 3 }
+    foreach ($k in $soll.Keys) {
+        $s = $j.steps | Where-Object { $_.name -eq $k }
+        if ($s.value -ne $soll[$k]) {
+            Write-Output ('  FEHLER: ' + $k + ' = ' + $s.value + ', erwartet ' + $soll[$k])
+            $fehler = 1
+        }
+    }
+    $karte = ($j.steps | Where-Object { $_.name -eq 'karte_erkannt' }).detail
+    if ($karte -ne 'path:K:\') {
+        Write-Output ('  FEHLER: Karte ' + $karte + ', erwartet path:K:\')
+        $fehler = 1
+    }
+    $w = $j.steps | Where-Object { $_.name -eq 'watcher_start_ms' }
+    $ms = $w.value
+    if (-not ($w.detail -like '* fuer 10000 Dateien *')) {
+        Write-Output ('  FEHLER: Watcher-Baum nicht 10000 Dateien: ' + $w.detail)
+        $fehler = 1
+    }
+    Write-Output ('  watcher_start_ms=' + $ms + ' (A72: > 5000 -> NoCache)')
+    if ((-not $j.ok) -or ($rc -ne 0)) { $fehler = 1 }
+    if ($fehler -eq 0) { Write-Output 'Katalog-Selbsttest ok' } else { Write-Output 'FEHLER: Katalog-Selbsttest gescheitert' }
+    $script:KatalogRc = $fehler
+}
+
+if ($Catalog) {
+    $script:KatalogRc = 1
+    Invoke-Katalog
+    exit $script:KatalogRc
 }
 
 if ($Run -ne '') {

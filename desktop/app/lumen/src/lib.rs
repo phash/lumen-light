@@ -18,27 +18,33 @@
 pub mod app;
 pub mod autosave;
 pub mod builtin_panels;
+pub mod catalog_bridge;
 pub mod cli;
 pub mod clock;
 pub mod commands;
 pub mod device;
 pub mod diag;
+pub mod diag_headless;
 pub mod events;
 pub mod folder;
 pub mod fonts;
 pub mod input;
 pub mod io_worker;
 pub mod keymap;
+pub mod library;
 pub mod lifecycle;
 pub mod loader;
 pub mod open_ui;
+pub mod params;
 pub mod render;
 pub mod selftest;
 pub mod session;
 pub mod settings;
 pub mod strings;
 pub mod theme;
+pub mod thumb_jobs;
 pub mod ui;
+pub mod view;
 
 use std::sync::Arc;
 
@@ -60,6 +66,43 @@ pub fn renderer_from(cc: &eframe::CreationContext<'_>) -> Option<render::WgpuRen
     ))
 }
 
+/// Katalog im Datenordner oeffnen (asynchron, Ergebnis per `poll`); ohne
+/// Daten- oder Cache-Ordner laeuft die App ohne Bibliothek.
+fn open_catalog(ctx: &egui::Context) -> Option<Box<dyn catalog_bridge::CatalogPort>> {
+    let paths = lumen_catalog::CatalogPaths {
+        data_dir: lumen_sidecar::app_dirs::data_dir()?,
+        cache_dir: lumen_sidecar::app_dirs::cache_dir()?,
+    };
+    let ctx = ctx.clone();
+    let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || ctx.request_repaint());
+    Some(Box::new(lumen_catalog::Catalog::open(paths, notify)))
+}
+
+/// GPU-Scheduler auf der Uhr der App und (mit Katalog) der Hintergrund-
+/// Renderer `lumen-thumb-gpu` auf dem Geraet von eframe (`Gpu::share`, kein
+/// zweiter Device-lost-Callback, N6 Task 20).
+pub(crate) fn thumb_deps(
+    renderer: &render::WgpuRenderer,
+    clock: &Arc<dyn clock::Clock>,
+    registry: &Arc<lumen_raw::DecoderRegistry>,
+    ctx: &egui::Context,
+    with_catalog: bool,
+) -> thumb_jobs::ThumbDeps {
+    let sched =
+        lumen_gpu::GpuScheduler::new(Arc::new(thumb_jobs::AppSchedClock(Arc::clone(clock))));
+    let backend = with_catalog.then(|| {
+        let ctx = ctx.clone();
+        let notify: lumen_raw::Notify = Arc::new(move || ctx.request_repaint());
+        Box::new(lumen_gpu::ThumbRenderer::spawn(
+            renderer.gpu().share(),
+            Arc::clone(&sched),
+            Arc::clone(registry),
+            notify,
+        )) as Box<dyn thumb_jobs::ThumbBackend>
+    });
+    thumb_jobs::ThumbDeps { sched, backend }
+}
+
 /// Oeffnet das Fenster und laeuft bis zum Schliessen. `env` = Neustart-
 /// und Diagnosewerte aus der Umgebung (`lifecycle::StartEnv::from_env`).
 pub fn run(args: cli::Args, env: lifecycle::StartEnv) -> eframe::Result {
@@ -70,10 +113,20 @@ pub fn run(args: cli::Args, env: lifecycle::StartEnv) -> eframe::Result {
             let Some(renderer) = renderer_from(cc) else {
                 return Err(device::NO_RENDER_STATE.into());
             };
+            let clock: Arc<dyn clock::Clock> = Arc::new(clock::SystemClock::new());
+            let registry = Arc::new(lumen_raw::DecoderRegistry::with_builtin());
+            let catalog = open_catalog(&cc.egui_ctx);
+            let thumbs = Some(thumb_deps(
+                &renderer,
+                &clock,
+                &registry,
+                &cc.egui_ctx,
+                catalog.is_some(),
+            ));
             let deps = AppDeps {
                 renderer,
-                clock: Arc::new(clock::SystemClock::new()),
-                registry: Arc::new(lumen_raw::DecoderRegistry::with_builtin()),
+                clock,
+                registry,
                 data_dir: lumen_sidecar::app_dirs::data_dir(),
                 settings_path: settings::Settings::default_path(),
                 start: args,
@@ -84,6 +137,9 @@ pub fn run(args: cli::Args, env: lifecycle::StartEnv) -> eframe::Result {
                 restarted: env.restarted,
                 restart_at: env.restart_at,
                 diag: env.diag,
+                catalog,
+                reveal: Some(Arc::new(open_ui::SystemReveal)),
+                thumbs,
             };
             Ok(Box::new(LumenApp::new(cc, deps)))
         }),

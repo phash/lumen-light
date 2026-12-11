@@ -6,16 +6,18 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use egui::{Context, FontFamily, FontId, MissingGlyphPolicy, RawInput};
 use lumen::commands::{CommandBus, CommandEnv};
+use lumen::library::meta_controls;
 use lumen::session::{Banner, BannerAction, BannerKind, banner_cmd};
 use lumen::ui::ids;
 use lumen::{fonts, strings, ui};
 use lumen_core::adjustments::{ADJUSTMENTS, DESKTOP_ADJUSTMENTS};
-use lumen_core::editor::keys::{RESERVED, shortcut_table};
+use lumen_core::editor::keys::{RESERVED, Scope, shortcut_table};
+use lumen_core::library::meta::{ColorLabel, ImageFlag, MAX_RATING, rating_text};
 
 /// Symbole und Satzzeichen, die N3/N6 brauchen (Sterne, Markierung, Ablehnen,
 /// Schliessen) bzw. die typografischen Zeichen der Texte. ↶ ↷ zeichnet die
 /// Werkzeugleiste als Form (Ruling Task 11), daher nicht hier.
-const ZEICHEN_EXTRA: &str = "★⚑✖✕…–„“‚‘·×";
+const ZEICHEN_EXTRA: &str = "★☆⚑✖✕…–„“‚‘·×";
 
 /// Zeichen der N4-Texte (Spec „Barrierefreiheit und Test-IDs“): ✕ an den
 /// Loeschknoepfen der Maskenliste, · als Trenner, ° am Begradigen, ± in
@@ -54,17 +56,96 @@ fn texte() -> Vec<String> {
         t.push(d.tooltip.to_string());
         t.push(d.group.label().to_string());
     }
-    for r in shortcut_table() {
-        t.push(r.keys);
-        t.push(r.condition.to_string());
+    // N6: Hilfe-Tabellen beider Ansichten (Familienzeilen mit Halbgeviertstrich).
+    for view in [Scope::Editor, Scope::Library] {
+        for r in shortcut_table(view) {
+            t.push(r.keys);
+            t.push(r.condition.to_string());
+        }
     }
-    for (chord, grund) in RESERVED {
+    for (_, chord, grund) in RESERVED {
         t.push(chord.label_de());
         t.push(grund.to_string());
+    }
+    // N6 Bibliothek: Namen aus lumen-core (Farblabel, Markierung, Sterne).
+    for l in ColorLabel::ALL {
+        t.push(l.name().to_string());
+    }
+    for f in [ImageFlag::None, ImageFlag::Pick, ImageFlag::Reject] {
+        t.push(f.name().to_string());
+    }
+    for n in 0..=MAX_RATING {
+        t.push(rating_text(n));
     }
     t.push(ZEICHEN_EXTRA.to_string());
     t.push(ZEICHEN_N4.to_string());
     t
+}
+
+/// N6 Bibliothek (ab Task 13): die Texte der Bibliotheks-Tasks stehen in
+/// `strings` und damit im Glyphentest; ★ ☆ ⚑ ✖ haben Glyphen in jeder Familie.
+#[test]
+fn texte_n6_bibliothek() {
+    let t = texte();
+    for s in [
+        // Task 13: Meta-Steuerung.
+        strings::META_RATING_GROUP,
+        strings::META_STAR_FILLED,
+        strings::META_STAR_EMPTY,
+        strings::META_STAR_AGAIN_SUFFIX,
+        strings::META_STAR_CLEAR,
+        strings::META_LABEL_TRIGGER_PREFIX,
+        strings::META_LABEL_TRIGGER_NONE,
+        strings::META_LABEL_TOOLTIP_PREFIX,
+        strings::META_LABEL_CHOOSE,
+        strings::META_LABEL_NONE,
+        strings::META_FLAG_GROUP,
+        strings::META_FLAG_GLYPH,
+        strings::META_REJECT_GLYPH,
+        strings::META_PICK_TOOLTIP,
+        strings::META_REJECT_TOOLTIP,
+        strings::META_UNFLAG,
+        // Task 14: Raster und Liste.
+        strings::LIBRARY_GRID_LABEL,
+        strings::QUOTE_OPEN,
+        strings::IMAGE_SELECT_SUFFIX,
+        strings::IMAGE_EDIT_COMPACT,
+        strings::IMAGE_EDIT_NAME_SUFFIX,
+        strings::IMAGE_EDIT_FULL,
+        strings::IMAGE_DELETE,
+        strings::IMAGE_DELETE_NAME_SUFFIX,
+        strings::BADGE_MISSING,
+        strings::BADGE_OFFLINE,
+        strings::BADGE_STALE,
+        strings::BADGE_SIDECAR_NEWER,
+        strings::BADGE_SIDECAR_UNREADABLE,
+        strings::BADGE_FORMAT_UNKNOWN,
+        strings::BADGE_UNREADABLE,
+        strings::BADGE_META_PENDING,
+        strings::BADGE_HE,
+        strings::META_SAVE_FAILED_PREFIX,
+        strings::POSITION_PREFIX,
+        strings::NO_VALUE,
+        strings::LIST_SEP,
+        strings::COMPRESSION_LOSSLESS,
+        strings::COMPRESSION_HE_STAR,
+        strings::CMD_LIBRARY_TOGGLE_SELECT,
+        strings::CMD_LIBRARY_OPEN_EDITOR,
+    ] {
+        assert!(strings::all().contains(&s), "{s:?}");
+        assert!(t.iter().any(|x| x == s), "{s:?}");
+    }
+    let ctx = kontext();
+    for fam in familien() {
+        let font_id = FontId::new(14.0, fam.clone());
+        for c in "★☆⚑✖".chars() {
+            assert!(
+                ctx.fonts_mut(|f| f.has_glyph(&font_id, c)),
+                "{fam:?}: {c:?} (U+{:04X}) fehlt",
+                c as u32
+            );
+        }
+    }
 }
 
 #[test]
@@ -176,6 +257,7 @@ fn widgets_zeichnen(ui: &mut egui::Ui) {
         selection: 1,
         editable: true,
         mask_counts: [0; 2],
+        card: false,
     };
     let verlauf = ui::HistoryAvail {
         can_undo: true,
@@ -242,6 +324,14 @@ fn widgets_zeichnen(ui: &mut egui::Ui) {
         },
     );
     ui::drop_zone(ui, flaeche);
+    // N6 Meta-Steuerung mit offenem Farblabel-Menue.
+    let _ = meta_controls::star_rating(ui, "glyph", Some(2), true, true);
+    let mut offen = meta_controls::PickerState {
+        open: true,
+        return_focus: None,
+    };
+    let _ = meta_controls::color_label_picker(ui, "glyph", Some(None), true, &mut offen);
+    let _ = meta_controls::flag_buttons(ui, "glyph", Some(ImageFlag::Pick), true, false);
 }
 
 #[test]

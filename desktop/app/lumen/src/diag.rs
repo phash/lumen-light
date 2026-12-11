@@ -166,6 +166,48 @@ pub fn p95_ms(werte: &[Duration]) -> Option<f64> {
     Some(v[rang - 1].as_secs_f64() * 1_000.0)
 }
 
+/// Fenster fuer `interactive_p95` des GPU-Schedulers (N6 Task 20): GPU-
+/// Zeiten der letzten Editor-Frames.
+pub const INTERACTIVE_FRAMES: usize = 120;
+
+/// Gleitendes Fenster der GPU-Zeiten (ms) der letzten
+/// `INTERACTIVE_FRAMES` Editor-Frames; p95 nach naechstem Rang.
+#[derive(Debug, Default, Clone)]
+pub struct InteractiveWindow {
+    werte: std::collections::VecDeque<f64>,
+}
+
+impl InteractiveWindow {
+    /// Nimmt einen Messwert auf; nicht endliche oder negative fallen weg.
+    pub fn push(&mut self, ms: f64) {
+        if !ms.is_finite() || ms < 0.0 {
+            return;
+        }
+        if self.werte.len() >= INTERACTIVE_FRAMES {
+            self.werte.pop_front();
+        }
+        self.werte.push_back(ms);
+    }
+
+    /// p95 (naechster Rang); 0 ohne Werte.
+    pub fn p95(&self) -> f64 {
+        let werte: Vec<Duration> = self
+            .werte
+            .iter()
+            .map(|v| Duration::from_secs_f64(v / 1_000.0))
+            .collect();
+        p95_ms(&werte).unwrap_or(0.0)
+    }
+
+    pub fn len(&self) -> usize {
+        self.werte.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.werte.is_empty()
+    }
+}
+
 /// Ein Mess-Frame: Belichtung setzen, Drag an/aus.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FrameStep {
@@ -307,6 +349,329 @@ impl DiagRun {
             frames: self.frames,
         }
     }
+}
+
+// ------------------------------------------------- LUMEN_DIAG=library (N6)
+
+/// Wert von `LUMEN_DIAG` fuer die Bibliotheks-Messung (N6 Task 21).
+pub const MODE_LIBRARY: &str = "library";
+/// Phase der Bibliotheks-Messung (`open5k|open10k|grid|cold|empty`).
+pub const ENV_DIAG_PHASE: &str = "LUMEN_DIAG_PHASE";
+/// Unix-ms kurz vor dem Start des Prozesses (setzt `lumen-bench`), fuer
+/// `app_start_ms` (G1c); fehlt sie, zaehlt der Beginn von `main`.
+pub const ENV_DIAG_SPAWN_MS: &str = "LUMEN_DIAG_SPAWN_MS";
+
+/// Phase von `LUMEN_DIAG=library` (Plan N6 Task 21).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LibraryPhase {
+    /// G1/G1c: Katalog mit 5 000 Bildern und warmem Cache oeffnen.
+    Open5k,
+    /// G1b: dasselbe mit 10 000 Bildern.
+    Open10k,
+    /// G2/G2b/G3b/G10: 10 000 Bilder, skriptgesteuert durchscrollen.
+    Grid,
+    /// G3: Kacheln ohne Cache-Eintrag bis zur eingebetteten Vorschau.
+    Cold,
+    /// G10: leere App (RSS-Basis).
+    Empty,
+}
+
+impl LibraryPhase {
+    pub const ALL: [LibraryPhase; 5] = [
+        LibraryPhase::Open5k,
+        LibraryPhase::Open10k,
+        LibraryPhase::Grid,
+        LibraryPhase::Cold,
+        LibraryPhase::Empty,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            LibraryPhase::Open5k => "open5k",
+            LibraryPhase::Open10k => "open10k",
+            LibraryPhase::Grid => "grid",
+            LibraryPhase::Cold => "cold",
+            LibraryPhase::Empty => "empty",
+        }
+    }
+
+    /// Fehlertext nennt alle erlaubten Phasen.
+    pub fn parse(s: &str) -> Result<LibraryPhase, String> {
+        let s = s.trim();
+        Self::ALL
+            .into_iter()
+            .find(|p| p.name() == s)
+            .ok_or_else(|| {
+                let alle: Vec<&str> = Self::ALL.iter().map(|p| p.name()).collect();
+                format!(
+                    "unbekannte Phase '{s}' in {ENV_DIAG_PHASE} (erlaubt: {})",
+                    alle.join(", ")
+                )
+            })
+    }
+}
+
+/// `LUMEN_DIAG=library` mit Phase.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LibraryDiag {
+    pub phase: LibraryPhase,
+    /// Ziel von `lumen-diag.json`.
+    pub out: PathBuf,
+}
+
+impl LibraryDiag {
+    /// Aus `LUMEN_DIAG` und `LUMEN_DIAG_PHASE`.
+    pub fn from_env() -> Result<Option<LibraryDiag>, String> {
+        Self::from_values(
+            std::env::var(ENV_DIAG).ok().as_deref(),
+            std::env::var(ENV_DIAG_PHASE).ok().as_deref(),
+        )
+    }
+
+    /// `Ok(None)` = kein Bibliotheks-Modus; `library` ohne gueltige Phase
+    /// ist ein Fehler.
+    pub fn from_values(
+        diag: Option<&str>,
+        phase: Option<&str>,
+    ) -> Result<Option<LibraryDiag>, String> {
+        if diag.map(str::trim) != Some(MODE_LIBRARY) {
+            return Ok(None);
+        }
+        let phase =
+            phase.ok_or_else(|| format!("{ENV_DIAG}={MODE_LIBRARY} braucht {ENV_DIAG_PHASE}"))?;
+        Ok(Some(LibraryDiag {
+            phase: LibraryPhase::parse(phase)?,
+            out: PathBuf::from(FILE_NAME),
+        }))
+    }
+}
+
+/// Inhalt von `lumen-diag.json` im Bibliotheks-Modus. Zeiten in ms,
+/// `grid_frame_*` = CPU `logic()` + `ui()` + `tessellate` je Frame.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LibraryDiagJson {
+    pub phase: String,
+    /// `Catalog::open` bis zum ersten Frame, in dem alle sichtbaren
+    /// Kacheln ihr Vorschaubild zeigen (G1/G1b).
+    pub catalog_open_ms: Option<f64>,
+    /// Prozessstart bis zu diesem Frame (G1c).
+    pub app_start_ms: Option<f64>,
+    pub grid_frame_p95_ms: Option<f64>,
+    pub grid_frame_max_ms: Option<f64>,
+    /// Kachel ohne Cache-Eintrag (RAW) ohne Textur sichtbar bis Vorschaubild
+    /// gezeichnet (G3, `TileProbe`; Vorlauf-Kacheln zaehlen nicht).
+    pub thumb_visible_p95_ms: Option<f64>,
+    /// Sichtbare Kachel wartet auf einen Cache-Treffer bis Textur da (G3b,
+    /// `RequestProbe`, Vorlauf zaehlt nicht; Manuel 2026-12-09, 2A).
+    pub thumb_cached_p95_ms: Option<f64>,
+    /// `VmRSS` nach 200 Frames.
+    pub rss_mb: Option<f64>,
+    /// Bilder der Abfrage.
+    pub images: usize,
+    pub frames: u32,
+    pub samples_visible: usize,
+    pub samples_cached: usize,
+    /// Kacheln, die beim ersten Sichtbarwerden schon eine Textur hatten
+    /// (Vorlauf): `cold` keine G3-Messung, `grid` nur zur Einordnung.
+    #[serde(default)]
+    pub prefetched_visible: usize,
+    /// `grid`: Spruenge nach dem Durchscrollen (Anfang, 10 Spruenge, Ende;
+    /// Manuel 2026-12-10, G3b = B).
+    #[serde(default)]
+    pub jumps: usize,
+    /// `grid`: davon G3b-Messwerte aus den Spruengen (in `samples_cached`
+    /// enthalten; der Rest kommt aus dem Scrollen).
+    #[serde(default)]
+    pub samples_cached_jumps: usize,
+    /// `grid`: G3b nicht messbar (0 Messwerte trotz Spruengen, Kacheln
+    /// nach einem Sprung ohne Textur): Fehler des Benches, kein Gruen.
+    #[serde(default)]
+    pub g3b_error: Option<String>,
+    pub adapter: String,
+    pub device_type: String,
+    pub software: bool,
+}
+
+/// G3: Wartezeit je Kachel vom ersten Frame, in dem sie ohne Textur
+/// sichtbar ist, bis zum ersten Frame, in dem sie mit Textur gezeichnet
+/// wird. Kacheln, die beim Sichtbarwerden schon eine Textur haben (Vorlauf),
+/// sind keine Messung: sie zaehlen nur in `prefetched()` (Review Task 21,
+/// frueher als 0 ms gezaehlt).
+#[derive(Debug, Default, Clone)]
+pub struct TileProbe {
+    seit: std::collections::HashMap<i64, u64>,
+    fertig: std::collections::HashSet<i64>,
+    samples: Vec<f64>,
+    vorab: usize,
+}
+
+impl TileProbe {
+    /// Ein gezeichneter Frame: `(id, mit Textur)` je sichtbarer Kachel.
+    pub fn frame(&mut self, now_ms: u64, tiles: &[(i64, bool)]) {
+        for &(id, textur) in tiles {
+            if self.fertig.contains(&id) {
+                continue;
+            }
+            match (self.seit.get(&id).copied(), textur) {
+                (None, true) => {
+                    // Schon beim Sichtbarwerden fertig (Vorlauf): getrennt
+                    // gezaehlt, kein Messwert.
+                    self.fertig.insert(id);
+                    self.vorab += 1;
+                }
+                (None, false) => {
+                    self.seit.insert(id, now_ms);
+                }
+                (Some(t), true) => {
+                    self.fertig.insert(id);
+                    self.samples.push(now_ms.saturating_sub(t) as f64);
+                }
+                (Some(_), false) => {}
+            }
+        }
+    }
+
+    /// Kacheln, die beim ersten Sichtbarwerden schon eine Textur hatten.
+    pub fn prefetched(&self) -> usize {
+        self.vorab
+    }
+
+    /// Kacheln, die vor der Messung schon zu sehen waren (erster Bildschirm),
+    /// zaehlen nicht.
+    pub fn skip(&mut self, tiles: &[(i64, bool)]) {
+        self.fertig
+            .extend(tiles.iter().filter(|(_, t)| *t).map(|(id, _)| *id));
+    }
+
+    /// Gemessene Wartezeiten in ms (Reihenfolge des Fertigwerdens).
+    pub fn samples_ms(&self) -> Vec<f64> {
+        self.samples.clone()
+    }
+
+    /// Alle sichtbaren Kacheln haben eine Textur (und es gibt welche).
+    pub fn all_textured(&self, tiles: &[(i64, bool)]) -> bool {
+        !tiles.is_empty() && tiles.iter().all(|(_, t)| *t)
+    }
+}
+
+/// G3b (Spec: „Cache-Treffer bis Textur sichtbar“; Manuel 2026-12-09, 2A):
+/// Wartezeit je Anforderung einer **sichtbaren** Kachel, vom ersten Frame,
+/// in dem die Kachel sichtbar ist und wartet (von der Bibliothek angefordert,
+/// `ensure_thumb`, oder ohne Textur), bis zum ersten Frame, in dem ihre
+/// Textur da ist. Vorlauf-Anforderungen, die fertig werden, bevor ihre
+/// Kachel wartend sichtbar war, sind keine Messung (nur `prefetched()`,
+/// nicht als 0 ms); eine Vorlauf-Anforderung, deren Kachel noch wartend
+/// sichtbar wird, zaehlt ab dem Sichtbarwerden. Eine Messung laeuft weiter,
+/// wenn die Kachel vor dem Ende wieder verschwindet, solange die
+/// Anforderung unterwegs ist. Anforderungen von vor `start` zaehlen nicht;
+/// nach Raeumung erneut angeforderte zaehlen erneut. Frames sind die
+/// Aufloesung (Review Task 21: frueher jede Anforderung, auch Vorlauf).
+#[derive(Debug, Default, Clone)]
+pub struct RequestProbe {
+    /// Wartend sichtbar gesehen seit (ms).
+    seit: std::collections::HashMap<i64, u64>,
+    /// Vor dem Start unterwegs: keine Messung.
+    alt: std::collections::HashSet<i64>,
+    /// Mit Textur im letzten Frame.
+    textur: std::collections::HashSet<i64>,
+    samples: Vec<f64>,
+    vorab: usize,
+}
+
+impl RequestProbe {
+    /// Stand vor der Messung: `loading` = wartend, `textured` = mit Textur.
+    pub fn start(&mut self, loading: &[i64], textured: &[i64]) {
+        self.alt = loading.iter().copied().collect();
+        self.textur = textured.iter().copied().collect();
+        self.seit.clear();
+        self.samples.clear();
+        self.vorab = 0;
+    }
+
+    /// Stand nach einem Frame (Zeit `now_ms`): `loading` = angefordert
+    /// ohne Textur, `textured` = mit Textur, `visible` = sichtbare Kacheln.
+    pub fn frame(&mut self, now_ms: u64, loading: &[i64], textured: &[i64], visible: &[i64]) {
+        let unterwegs: std::collections::HashSet<i64> = loading.iter().copied().collect();
+        let jetzt: std::collections::HashSet<i64> = textured.iter().copied().collect();
+        for id in visible {
+            if !jetzt.contains(id) && !self.alt.contains(id) {
+                self.seit.entry(*id).or_insert(now_ms);
+            }
+        }
+        for id in textured {
+            if self.textur.contains(id) {
+                continue;
+            }
+            if self.alt.remove(id) {
+                continue;
+            }
+            match self.seit.remove(id) {
+                Some(t) => self.samples.push(now_ms.saturating_sub(t) as f64),
+                None if visible.contains(id) => self.vorab += 1,
+                None => {}
+            }
+        }
+        let sichtbar: std::collections::HashSet<i64> = visible.iter().copied().collect();
+        // Weder unterwegs noch sichtbar noch mit Textur (z. B. kein
+        // Cache-Eintrag, weggescrollt vor der Anforderung): weg.
+        self.seit
+            .retain(|id, _| unterwegs.contains(id) || jetzt.contains(id) || sichtbar.contains(id));
+        self.alt
+            .retain(|id| unterwegs.contains(id) || jetzt.contains(id));
+        self.textur = jetzt;
+    }
+
+    /// Gemessene Wartezeiten in ms (Reihenfolge des Fertigwerdens).
+    pub fn samples_ms(&self) -> Vec<f64> {
+        self.samples.clone()
+    }
+
+    /// Kacheln, deren Textur beim Sichtbarwerden schon da war bzw. im
+    /// selben Frame kam (Vorlauf): keine Messung.
+    pub fn prefetched(&self) -> usize {
+        self.vorab
+    }
+}
+
+/// G3b aus den Messwerten der Raster-Phase (Scrollen und Spruenge,
+/// Manuel 2026-12-10, B): p95 nach naechstem Rang. Ohne einen Messwert
+/// trotz `spruenge` Spruengen misst das Bench nichts: Fehler, kein Gruen.
+pub fn g3b_ergebnis(samples: &[f64], spruenge: usize) -> Result<f64, String> {
+    p95_of_ms(samples).ok_or_else(|| {
+        format!(
+            "G3b: 0 Messwerte trotz {spruenge} Spruenge (keine sichtbare Kachel wartete auf einen Cache-Treffer; Fehler des Benches)"
+        )
+    })
+}
+
+/// p95 (naechster Rang) von Millisekunden-Werten; `None` ohne Werte.
+pub fn p95_of_ms(v: &[f64]) -> Option<f64> {
+    let d: Vec<Duration> = v
+        .iter()
+        .filter(|x| x.is_finite() && **x >= 0.0)
+        .map(|x| Duration::from_secs_f64(x / 1_000.0))
+        .collect();
+    p95_ms(&d)
+}
+
+/// `VmRSS` des eigenen Prozesses in MB (nur Linux).
+pub fn rss_mb() -> Option<f64> {
+    let s = std::fs::read_to_string("/proc/self/status").ok()?;
+    let kb: f64 = s
+        .lines()
+        .find(|l| l.starts_with("VmRSS:"))?
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()?;
+    Some(kb / 1024.0)
+}
+
+/// Schreibt `lumen-diag.json` des Bibliotheks-Modus.
+pub fn write_library_json(path: &std::path::Path, j: &LibraryDiagJson) -> std::io::Result<()> {
+    let mut text = serde_json::to_string_pretty(j).map_err(std::io::Error::other)?;
+    text.push('\n');
+    std::fs::write(path, text)
 }
 
 /// Schreibt `lumen-diag.json` (lesbar formatiert).
@@ -473,6 +838,161 @@ mod tests {
     }
 
     #[test]
+    fn library_modus_parsen() {
+        let l = LibraryDiag::from_values(Some("library"), Some("grid"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(l.phase, LibraryPhase::Grid);
+        assert_eq!(l.out, PathBuf::from(FILE_NAME));
+        // `frames` bleibt der Editor-Modus, `library` schaltet ihn nicht ein.
+        assert_eq!(
+            LibraryDiag::from_values(Some("frames"), Some("grid")),
+            Ok(None)
+        );
+        assert_eq!(LibraryDiag::from_values(None, Some("grid")), Ok(None));
+        assert_eq!(DiagMode::from_value(Some("library")), None);
+        // Ohne Phase ist der Aufruf falsch (Exit statt still nichts messen).
+        let e = LibraryDiag::from_values(Some(" library "), None).unwrap_err();
+        assert!(e.contains(ENV_DIAG_PHASE), "{e}");
+    }
+
+    #[test]
+    fn library_phase_parsen() {
+        for (text, phase) in [
+            ("open5k", LibraryPhase::Open5k),
+            ("open10k", LibraryPhase::Open10k),
+            ("grid", LibraryPhase::Grid),
+            ("cold", LibraryPhase::Cold),
+            ("empty", LibraryPhase::Empty),
+        ] {
+            assert_eq!(LibraryPhase::parse(text), Ok(phase));
+            assert_eq!(phase.name(), text);
+        }
+        let e = LibraryPhase::parse("warm").unwrap_err();
+        for name in ["open5k", "open10k", "grid", "cold", "empty", "warm"] {
+            assert!(e.contains(name), "{e}");
+        }
+    }
+
+    #[test]
+    fn library_json_felder() {
+        let j = LibraryDiagJson {
+            phase: "grid".into(),
+            catalog_open_ms: Some(120.0),
+            app_start_ms: Some(640.0),
+            grid_frame_p95_ms: Some(1.5),
+            grid_frame_max_ms: Some(4.0),
+            thumb_visible_p95_ms: None,
+            thumb_cached_p95_ms: Some(18.0),
+            rss_mb: Some(512.0),
+            images: 10_000,
+            frames: 1_600,
+            samples_visible: 0,
+            samples_cached: 9_800,
+            prefetched_visible: 120,
+            jumps: 12,
+            samples_cached_jumps: 400,
+            g3b_error: None,
+            adapter: "Intel(R) UHD Graphics 630 (CFL GT2)".into(),
+            device_type: "IntegratedGpu".into(),
+            software: false,
+        };
+        let v = serde_json::to_value(&j).unwrap();
+        for k in [
+            "phase",
+            "catalog_open_ms",
+            "app_start_ms",
+            "grid_frame_p95_ms",
+            "grid_frame_max_ms",
+            "thumb_visible_p95_ms",
+            "thumb_cached_p95_ms",
+            "rss_mb",
+            "images",
+            "frames",
+            "samples_visible",
+            "samples_cached",
+            "prefetched_visible",
+            "jumps",
+            "samples_cached_jumps",
+            "g3b_error",
+            "adapter",
+            "device_type",
+            "software",
+        ] {
+            assert!(v.get(k).is_some(), "{k} fehlt: {v}");
+        }
+        assert!(v["thumb_visible_p95_ms"].is_null());
+        let zurueck: LibraryDiagJson = serde_json::from_value(v).unwrap();
+        assert_eq!(zurueck, j);
+        // Probe (G3): Kachel ab erstem Sichtbarwerden ohne Textur bis zum
+        // ersten Frame mit Textur, jede Kachel einmal. Schon beim
+        // Sichtbarwerden fertige Kacheln (Vorlauf) sind keine Messung (kein
+        // 0-ms-Wert), sie werden getrennt gezaehlt (Review Task 21).
+        let mut p = TileProbe::default();
+        p.frame(0, &[(1, false), (2, true)]);
+        p.frame(30, &[(1, false), (2, true), (3, false)]);
+        p.frame(70, &[(1, true), (3, true)]);
+        assert_eq!(p.samples_ms(), vec![70.0, 40.0]);
+        assert_eq!(p.prefetched(), 1);
+        let mut q = TileProbe::default();
+        q.skip(&[(5, true), (6, false)]);
+        q.frame(0, &[(5, true), (6, false)]);
+        q.frame(20, &[(5, true), (6, true)]);
+        assert_eq!(q.samples_ms(), vec![20.0]);
+        assert_eq!(q.prefetched(), 0);
+        assert!(p.all_textured(&[(1, true), (3, true)]));
+        assert!(!p.all_textured(&[]));
+    }
+
+    /// G3b (Manuel 2026-12-09, 2A): nur Anforderungen sichtbarer Kacheln
+    /// zaehlen, vom ersten Frame, in dem die Kachel sichtbar ist und wartet
+    /// (angefordert oder ohne Textur), bis zum ersten Frame mit Textur.
+    /// Vorlauf-Anforderungen, die fertig sind, bevor die Kachel sichtbar
+    /// wird, zaehlen nicht (auch nicht als 0 ms, nur in `prefetched()`);
+    /// eine Vorlauf-Anforderung, deren Kachel noch wartend sichtbar wird,
+    /// zaehlt ab dem Sichtbarwerden; vor dem Start laufende zaehlen nicht;
+    /// nach Raeumung erneut angeforderte sichtbare zaehlen erneut.
+    #[test]
+    fn anforderungs_probe_nur_sichtbare() {
+        let mut p = RequestProbe::default();
+        // Start: 1 schon mit Textur, 2 schon unterwegs.
+        p.start(&[2], &[1]);
+        // Frame 0: 3 (sichtbar) und 4 (Vorlauf, nie sichtbar) angefordert.
+        p.frame(0, &[2, 3, 4], &[1], &[1, 2, 3]);
+        // Frame 17: 2 fertig (vor dem Start angefordert: keine Messung).
+        p.frame(17, &[3, 4], &[1, 2], &[1, 2, 3]);
+        // Frame 33: 3 fertig; 5 fertig, ohne je wartend sichtbar gewesen
+        // zu sein (Vorlauf): kein Messwert.
+        p.frame(33, &[4], &[1, 2, 3, 5], &[1, 2, 3, 5]);
+        // Frame 50: 4 fertig, nie sichtbar: zaehlt nicht; 1 geraeumt.
+        p.frame(50, &[], &[2, 3, 4, 5], &[2, 3, 5]);
+        // Frame 67: 1 sichtbar neu angefordert, 6 als Vorlauf.
+        p.frame(67, &[1, 6], &[2, 3, 4, 5], &[1, 2]);
+        // Frame 84: 1 fertig; 6 wird wartend sichtbar; 7 sichtbar ohne
+        // Textur, noch nicht angefordert.
+        p.frame(84, &[6], &[1, 2, 3, 4, 5], &[1, 2, 6, 7]);
+        // Frame 101: 6 fertig; 7 jetzt angefordert.
+        p.frame(101, &[7], &[1, 2, 3, 4, 5, 6], &[6, 7]);
+        // Frame 118: 7 fertig.
+        p.frame(118, &[], &[1, 2, 3, 4, 5, 6, 7], &[7]);
+        assert_eq!(p.samples_ms(), vec![33.0, 17.0, 17.0, 34.0]);
+        assert_eq!(p.prefetched(), 1);
+    }
+
+    /// G3b (Manuel 2026-12-10, B): ohne einen einzigen Messwert trotz
+    /// Spruengen ist G3b ein Fehler des Benches, kein Gruen; mit Werten
+    /// das p95 (naechster Rang).
+    #[test]
+    fn g3b_ohne_messwerte_ist_fehler() {
+        let e = g3b_ergebnis(&[], 12).unwrap_err();
+        assert!(e.contains("0 Messwerte"), "{e}");
+        assert!(e.contains("12 Spruenge"), "{e}");
+        assert_eq!(g3b_ergebnis(&[17.0, 40.0, 18.0], 12), Ok(40.0));
+        // Nicht-endliche Werte allein sind ebenfalls keine Messung.
+        assert!(g3b_ergebnis(&[f64::NAN], 12).is_err());
+    }
+
+    #[test]
     fn modus_aus_umgebung() {
         assert_eq!(
             DiagMode::from_value(Some("frames")),
@@ -553,6 +1073,19 @@ mod tests {
         let mut j = gut();
         j.core_p95_ms = Some(8.5);
         assert_eq!(check(&j).len(), 1);
+    }
+
+    #[test]
+    fn interaktives_fenster_120_frames() {
+        let mut w = InteractiveWindow::default();
+        assert_eq!(w.p95(), 0.0);
+        for i in 1..=200 {
+            w.push(f64::from(i));
+        }
+        w.push(f64::NAN);
+        assert_eq!(w.len(), INTERACTIVE_FRAMES);
+        // Fenster 81..=200, Rang ceil(120*0,95) = 114 -> 194.
+        assert!((w.p95() - 194.0).abs() < 1e-6, "{}", w.p95());
     }
 
     #[test]

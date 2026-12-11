@@ -29,4 +29,8 @@ pub enum GpuError {
     /// einen Fehler (N4: Neuanlage der Ausgabeziele bei Groessenwechsel).
     #[error("Zu wenig Grafikspeicher: {0}")]
     OutOfMemory(String),
+    /// Hintergrundarbeit vor dem Einreichen abgebrochen (Beenden,
+    /// Geraeteverlust; N6 `GpuScheduler::submit_background_or_stop`).
+    #[error("Hintergrundarbeit abgebrochen.")]
+    Cancelled,
 }

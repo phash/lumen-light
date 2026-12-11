@@ -1,4 +1,5 @@
-//! Menueleiste (Spec „Layout“, „Plugin-Nahtstellen“): fuenf Menues, die
+//! Menueleiste (Spec „Layout“, „Plugin-Nahtstellen“): sechs Menues (N6:
+//! „Bibliothek“), die
 //! Eintraege kommen aus dem Befehlsbus (`MenuModel`), Klicks liefern die
 //! Befehls-ID, die die App ueber `CommandBus::dispatch` ausloest.
 
@@ -9,21 +10,24 @@ use super::{a11y, ids};
 use crate::commands::{CommandBus, CommandEnv};
 use crate::strings;
 
-/// Die fuenf Menues der Menueleiste (Spec „Layout“).
+/// Die Menues der Menueleiste (Spec „Layout“, N6 „Bibliothek“).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Menu {
     File,
     Edit,
     View,
+    /// N6: Menue „Bibliothek“ (Spec „Bibliothek: Aufbau“).
+    Library,
     Plugins,
     Help,
 }
 
 impl Menu {
-    pub const ALL: [Menu; 5] = [
+    pub const ALL: [Menu; 6] = [
         Menu::File,
         Menu::Edit,
         Menu::View,
+        Menu::Library,
         Menu::Plugins,
         Menu::Help,
     ];
@@ -33,6 +37,7 @@ impl Menu {
             Menu::File => strings::MENU_FILE,
             Menu::Edit => strings::MENU_EDIT,
             Menu::View => strings::MENU_VIEW,
+            Menu::Library => strings::MENU_LIBRARY,
             Menu::Plugins => strings::MENU_PLUGINS,
             Menu::Help => strings::MENU_HELP,
         }
@@ -43,6 +48,7 @@ impl Menu {
             Menu::File => ids::MENU_FILE,
             Menu::Edit => ids::MENU_EDIT,
             Menu::View => ids::MENU_VIEW,
+            Menu::Library => ids::MENU_LIBRARY,
             Menu::Plugins => ids::MENU_PLUGINS,
             Menu::Help => ids::MENU_HELP,
         }
@@ -65,13 +71,18 @@ pub struct MenuEntry {
     pub shortcut: Option<String>,
     pub enabled: bool,
     pub separator_before: bool,
+    /// Haekchen-Eintrag (`Some(an)`), sonst `None` (N6 Task 19).
+    pub checked: Option<bool>,
+    /// Test-ID des Eintrags (nur Haekchen-Eintraege, `settings-xmp-write`).
+    pub test_id: Option<&'static str>,
 }
 
 /// Vor diesen Eintraegen steht eine Trennlinie (nur Optik).
-const SEPARATOR_BEFORE: [&str; 3] = [
+const SEPARATOR_BEFORE: [&str; 4] = [
     cmd::FILE_QUIT,
     cmd::EDIT_RESET_ALL,
     cmd::GEOMETRY_CROP_TOGGLE,
+    cmd::LIBRARY_TOGGLE_XMP_WRITE,
 ];
 
 /// Menueleiste aus dem Befehlsbus (Spec „Plugin-Nahtstellen“): Eintraege,
@@ -80,7 +91,7 @@ const SEPARATOR_BEFORE: [&str; 3] = [
 /// plus Verlauf. Es gibt keine zweite Liste der Menueeintraege.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MenuModel {
-    menus: [Vec<MenuEntry>; 5],
+    menus: [Vec<MenuEntry>; 6],
 }
 
 impl MenuModel {
@@ -100,11 +111,24 @@ impl MenuModel {
                         shortcut: bus.shortcut_label(c.id),
                         enabled: verlauf && bus.is_enabled(c.id, env),
                         separator_before: SEPARATOR_BEFORE.contains(&c.id),
+                        checked: None,
+                        test_id: None,
                     }
                 })
                 .collect()
         });
         MenuModel { menus }
+    }
+
+    /// Macht den Eintrag `id` zum Haekchen-Eintrag mit Zustand `on` und
+    /// Test-ID `test_id` (der Zustand kommt aus den Einstellungen, nicht aus
+    /// dem Befehlsbus).
+    pub fn with_checked(mut self, id: &str, on: bool, test_id: &'static str) -> Self {
+        for e in self.menus.iter_mut().flatten().filter(|e| e.id == id) {
+            e.checked = Some(on);
+            e.test_id = Some(test_id);
+        }
+        self
     }
 
     /// Eintraege eines Menues in Reihenfolge.
@@ -116,6 +140,19 @@ impl MenuModel {
 
 /// Ein Menueeintrag mit Kuerzel; liefert die Befehls-ID beim Klick.
 fn entry(ui: &mut Ui, e: &MenuEntry) -> Option<&'static str> {
+    if let Some(on) = e.checked {
+        // Haekchen: Klick schaltet ueber den Befehl, nicht ueber `on`.
+        let mut v = on;
+        let r = ui.add_enabled(e.enabled, egui::Checkbox::new(&mut v, e.title));
+        if let Some(t) = e.test_id {
+            a11y::set_test_id(ui.ctx(), r.id, t);
+        }
+        if r.clicked() {
+            ui.close();
+            return Some(e.id);
+        }
+        return None;
+    }
     let mut b = Button::new(e.title);
     if let Some(k) = &e.shortcut {
         b = b.shortcut_text(k.as_str());
@@ -147,7 +184,7 @@ pub fn menu_items(ui: &mut Ui, menu: Menu, model: &MenuModel) -> Option<&'static
     out
 }
 
-/// Menueleiste mit allen fuenf Menues; liefert die Befehls-ID des geklickten
+/// Menueleiste mit allen Menues; liefert die Befehls-ID des geklickten
 /// Eintrags.
 pub fn show(ui: &mut Ui, model: &MenuModel) -> Option<&'static str> {
     egui::MenuBar::new()

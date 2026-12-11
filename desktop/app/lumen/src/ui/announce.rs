@@ -71,3 +71,17 @@ pub fn show(ui: &mut Ui, area: Rect, text: &str) {
     a11y::set_test_id(ui.ctx(), r.id, ids::EDITOR_ANNOUNCE);
     a11y::set_live(ui.ctx(), r.id, Live::Polite);
 }
+
+/// Zweite Region `library-announce` (Bibliothek, `Library.tsx:374`): gleiche
+/// Bauart, eigene Kennung.
+pub fn show_library(ui: &mut Ui, area: Rect, text: &str) {
+    let r = ui.interact(
+        Rect::from_min_size(area.min, vec2(1.0, 1.0)),
+        Id::unique("lumen-library-announce"),
+        Sense::hover(),
+    );
+    let t = text.to_owned();
+    r.widget_info(move || WidgetInfo::labeled(Role::Label, true, t.as_str()));
+    a11y::set_test_id(ui.ctx(), r.id, ids::LIBRARY_ANNOUNCE);
+    a11y::set_live(ui.ctx(), r.id, Live::Polite);
+}

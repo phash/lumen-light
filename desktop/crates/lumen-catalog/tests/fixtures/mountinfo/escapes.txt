@@ -1,0 +1,1 @@
+1400 53 8:33 /a\134b\011c /run/media/manuel/My\040Card rw,nosuid shared:1100 master:7 - exfat /dev/disk\040x rw

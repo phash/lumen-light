@@ -6,9 +6,11 @@
 //! `lumen_core::editor::keys::cmd` (Builder-Ruling 6).
 //!
 //! Freischaltung (`is_enabled`), in dieser Reihenfolge:
-//! 1. Kontext `Editor` braucht die Editor-Ansicht (`CommandEnv::editor`).
+//! 1. Kontext `Editor` braucht die Editor-Ansicht (`CommandEnv::editor`),
+//!    Kontext `Library` die Bibliothek (`CommandEnv::library`, N6).
 //! 2. `needs_editable` (nur eingebaute Befehle, Ruling 14) braucht ein
 //!    bearbeitbares Bild; bei HE ist `selection = 1`, aber `editable = false`.
+//!    `builtin.import.card` braucht eine erkannte Karte (`CommandEnv::card`).
 //! 3. Masken-Kontingent (nur eingebaute Add-Befehle, Spec „Tastenbelegung“):
 //!    aus, wenn die Art schon `max_count` Masken hat.
 //! 4. `enabled_when` ueber den Ausdrucks-Auswerter aus
@@ -33,6 +35,8 @@ pub enum CommandContext {
     Global,
     /// Braucht die Editor-Ansicht.
     Editor,
+    /// Braucht die Bibliothek (N6); ausserhalb der Bibliothek aus.
+    Library,
 }
 
 /// Herkunft eines Befehls.
@@ -69,6 +73,9 @@ pub struct CommandEnv {
     /// Masken je Art in Reihenfolge `MaskKind::ALL` (`mask_index`), nur fuer
     /// die eingebauten Add-Befehle, nicht Teil von `EvalEnv`.
     pub mask_counts: [usize; MaskKind::ALL.len()],
+    /// Eine Karte ist erkannt (`builtin.import.card`, N6 Task 17), nicht
+    /// Teil von `EvalEnv`.
+    pub card: bool,
 }
 
 impl CommandEnv {
@@ -139,10 +146,30 @@ impl CommandBus {
     pub fn builtin() -> Self {
         use CommandContext::{Editor, Global};
         // (id, Titel, Menue, Kontext, braucht Bild, braucht bearbeitbares Bild)
-        let tabelle: [Zeile; 35] = [
+        let tabelle: [Zeile; 40] = [
             (
                 cmd::FILE_OPEN,
                 strings::MENU_FILE_OPEN,
+                Some(strings::MENU_FILE),
+                Global,
+                false,
+                false,
+            ),
+            // N6 Task 15: „Datei → Ordner hinzufügen …“ (Strg+Umschalt+I);
+            // ohne Katalog tut der Befehl nichts.
+            (
+                cmd::IMPORT_ADD_FOLDER,
+                strings::MENU_FILE_ADD_FOLDER,
+                Some(strings::MENU_FILE),
+                Global,
+                false,
+                false,
+            ),
+            // N6 Task 17: „Datei → Von Karte importieren …“
+            // (Strg+Umschalt+K), nur mit erkannter Karte.
+            (
+                cmd::IMPORT_CARD,
+                strings::MENU_FILE_IMPORT_CARD,
                 Some(strings::MENU_FILE),
                 Global,
                 false,
@@ -247,6 +274,24 @@ impl CommandBus {
                 false,
             ),
             (cmd::ESCAPE, strings::CMD_ESCAPE, None, Global, false, false),
+            // N6: Ansichtswechsel (Taste `G` im Editor), Menue „Ansicht“
+            // (Plan N6 Task 12).
+            (
+                cmd::VIEW_LIBRARY,
+                strings::CMD_VIEW_LIBRARY,
+                Some(strings::MENU_VIEW),
+                Global,
+                false,
+                false,
+            ),
+            (
+                cmd::VIEW_EDITOR,
+                strings::CMD_VIEW_EDITOR,
+                Some(strings::MENU_VIEW),
+                Global,
+                true,
+                false,
+            ),
             (
                 cmd::VIEW_BYPASS_ON,
                 strings::CMD_BYPASS_ON,
@@ -420,6 +465,16 @@ impl CommandBus {
                 true,
                 true,
             ),
+            // Banner „Dieses Bild ist nicht im Katalog.“ (N6 Task 16): Bild
+            // offen, auch nicht bearbeitbar.
+            (
+                banner_cmd::CATALOG_ADD_FOLDER,
+                strings::CATALOG_ADD_FOLDER,
+                None,
+                Editor,
+                true,
+                false,
+            ),
         ];
         let mit_bild = parse_expr(MIT_BILD).expect("eingebauter Ausdruck");
         let mut bus = CommandBus::new();
@@ -435,6 +490,69 @@ impl CommandBus {
             })
             .expect("eingebaute Befehle sind eindeutig");
         }
+        // Bibliothek (Plan N6 Task 14): ohne Menue, nur in der Bibliothek.
+        let mut bibliothek: Vec<(&'static str, &'static str)> = vec![
+            (
+                cmd::LIBRARY_TOGGLE_SELECT,
+                strings::CMD_LIBRARY_TOGGLE_SELECT,
+            ),
+            (cmd::LIBRARY_SELECT_ALL, strings::CMD_LIBRARY_SELECT_ALL),
+            (cmd::LIBRARY_OPEN_EDITOR, strings::CMD_LIBRARY_OPEN_EDITOR),
+            (cmd::LIBRARY_FLAG_PICK, strings::CMD_LIBRARY_FLAG_PICK),
+            (cmd::LIBRARY_FLAG_REJECT, strings::CMD_LIBRARY_FLAG_REJECT),
+            (cmd::LIBRARY_FLAG_NONE, strings::CMD_LIBRARY_FLAG_NONE),
+        ];
+        bibliothek.extend(cmd::LIBRARY_RATE.map(|c| (c, strings::CMD_LIBRARY_RATE)));
+        bibliothek.extend(cmd::LIBRARY_LABEL.map(|c| (c, strings::CMD_LIBRARY_LABEL)));
+        for (id, title) in bibliothek {
+            bus.register(Command {
+                id,
+                title,
+                menu_path: None,
+                context: CommandContext::Library,
+                enabled_when: None,
+                needs_editable: false,
+                source: CommandSource::Builtin,
+            })
+            .expect("eingebaute Befehle sind eindeutig");
+        }
+        // Menue „Bibliothek“ (Plan N6 Task 15/20): F5, Stapel-Entfernen,
+        // Vorschaubilder neu erzeugen.
+        for (id, title) in [
+            (cmd::LIBRARY_RESCAN, strings::CMD_LIBRARY_RESCAN),
+            (
+                cmd::LIBRARY_REMOVE_SELECTED,
+                strings::CMD_LIBRARY_REMOVE_SELECTED,
+            ),
+            // N6 Task 20: Auswahl, sonst aktuelle Quelle.
+            (
+                cmd::LIBRARY_REBUILD_THUMBS,
+                strings::CMD_LIBRARY_REBUILD_THUMBS,
+            ),
+        ] {
+            bus.register(Command {
+                id,
+                title,
+                menu_path: Some(strings::MENU_LIBRARY),
+                context: CommandContext::Library,
+                enabled_when: None,
+                needs_editable: false,
+                source: CommandSource::Builtin,
+            })
+            .expect("eingebaute Befehle sind eindeutig");
+        }
+        // Menue „Bibliothek“ (Plan N6 Task 19): Haekchen „Bewertungen in XMP
+        // schreiben“; eine Einstellung, darum auch ausserhalb der Bibliothek.
+        bus.register(Command {
+            id: cmd::LIBRARY_TOGGLE_XMP_WRITE,
+            title: strings::CMD_LIBRARY_TOGGLE_XMP_WRITE,
+            menu_path: Some(strings::MENU_LIBRARY),
+            context: CommandContext::Global,
+            enabled_when: None,
+            needs_editable: false,
+            source: CommandSource::Builtin,
+        })
+        .expect("eingebaute Befehle sind eindeutig");
         bus
     }
 
@@ -494,7 +612,13 @@ impl CommandBus {
         if c.context == CommandContext::Editor && !env.editor {
             return false;
         }
+        if c.context == CommandContext::Library && !env.library {
+            return false;
+        }
         if c.source == CommandSource::Builtin && c.needs_editable && !env.editable {
+            return false;
+        }
+        if c.id == cmd::IMPORT_CARD && !env.card {
             return false;
         }
         if c.source == CommandSource::Builtin

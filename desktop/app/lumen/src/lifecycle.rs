@@ -262,7 +262,14 @@ pub fn write_pending_sync(
     let mut fehler = Vec::new();
     for o in orders {
         let file = o.to_file();
-        match write_sidecar(&o.photo, &file, o.expected, o.backup_first, store) {
+        match write_sidecar(
+            &o.photo,
+            &file,
+            o.expected,
+            o.backup_first,
+            o.fallback_only,
+            store,
+        ) {
             Ok(_) => {}
             Err(WriteError::Io(e)) => fehler.push(e),
             Err(e) => fehler.push(io::Error::other(e.to_string())),
@@ -391,6 +398,7 @@ mod tests {
             image: ImageRef::for_photo(&foto, 20, Fingerprint([3; 32]), None),
             expected: None,
             backup_first: false,
+            fallback_only: false,
         };
         let pfad = d.join("konfig").join("settings.toml");
         let mut w = SettingsWriter::new(Some(pfad.clone()), Arc::new(FakeClock::new(0)));

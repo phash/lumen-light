@@ -76,6 +76,46 @@ fn alte_temp_dateien_geloescht() {
     }
 }
 
+/// N6 Task 19 (A62): auch XMP-Temp-Dateien (`.<name>.xmp.<pid>.<n>.tmp`)
+/// werden geraeumt; andere Endungen bleiben.
+#[test]
+fn alte_xmp_temp_dateien_geloescht() {
+    let dir = TempDir::new("atomic-xmp-aufraeumen");
+    let jetzt = SystemTime::now();
+    let setze = |name: &str, alter_min: u64| {
+        let p = dir.join(name);
+        let f = std::fs::File::create(&p).unwrap();
+        f.set_modified(jetzt - Duration::from_secs(alter_min * 60))
+            .unwrap();
+        p
+    };
+    let alt = setze(".DSC_0001.xmp.12.3.tmp", 11);
+    let jung = setze(".DSC_0002.xmp.12.4.tmp", 9);
+    let nur_xmp = setze(".xmp.12.5.tmp", 60);
+    let fremd = setze(".DSC_0003.jpg.12.6.tmp", 60);
+    let echte_xmp = setze("DSC_0001.xmp", 60);
+    assert_eq!(cleanup_temp(dir.path(), jetzt), 1);
+    assert!(!alt.exists());
+    for p in [jung, nur_xmp, fremd, echte_xmp] {
+        assert!(p.exists(), "{p:?}");
+    }
+    // Der Temp-Name von write_atomic fuer eine XMP-Datei passt zum Muster.
+    let ziel = dir.join("DSC_0004.xmp");
+    let mut temp = None;
+    write_atomic(&ziel, b"x", |t| {
+        temp = Some(t.to_path_buf());
+        Ok(())
+    })
+    .unwrap();
+    let name = temp
+        .unwrap()
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert!(name.starts_with(".DSC_0004.xmp."), "{name}");
+}
+
 #[test]
 fn schreibschutz_fehler_erkannt() {
     use std::io::{Error, ErrorKind};

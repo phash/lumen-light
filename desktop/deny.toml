@@ -16,6 +16,15 @@ allow = [
 ]
 confidence-threshold = 0.9
 
+# N6 Watcher (O4 = a): nur diese zwei Crates, keine globale Freigabe.
+[[licenses.exceptions]]
+crate = "notify"
+allow = ["CC0-1.0"]
+
+[[licenses.exceptions]]
+crate = "xxhash-rust"
+allow = ["BSL-1.0"]
+
 [licenses.private]
 ignore = false
 
@@ -23,3 +32,8 @@ ignore = false
 multiple-versions = "warn"
 wildcards = "deny"
 allow-wildcard-paths = true
+
+# windows-sys 0.60.2 kommt nur ueber file-id (notify-debouncer-full).
+[[bans.skip]]
+crate = "windows-sys@0.60.2"
+reason = "file-id 0.2.3 (notify-debouncer-full)"

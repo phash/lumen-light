@@ -1,0 +1,658 @@
+//! `Catalog`: Handle der App auf Schreib- und Lese-Thread. Alle Methoden
+//! kehren sofort zurueck; Ergebnisse kommen als `CatalogEvent` ueber `poll()`
+//! (nur aus `logic()`), jedes Ereignis weckt die App ueber `Notify`.
+
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::{Receiver, Sender, channel, sync_channel};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use lumen_core::edit_state::ImageEditState;
+use lumen_core::library::meta::ImageMetaPatch;
+use lumen_core::sched::CpuBudget;
+use lumen_sidecar::DiskState;
+use rusqlite::ErrorCode;
+
+use crate::Notify;
+use crate::card::{CARD_ROOTS_ENV, CardId, card_roots_override};
+use crate::card_import::{CardImportPlan, CardReadStats, free_bytes};
+use crate::db::CatalogPaths;
+use crate::events::{CatalogEvent, Sink};
+use crate::hooks::HookRegistry;
+use crate::ids::{FolderId, ImageId, JobId};
+use crate::import::Target;
+use crate::jobs::{JobKind, Jobs};
+use crate::own_writes::OwnWrites;
+use crate::pending::ReconcileReason;
+use crate::query::LibraryQuery;
+use crate::reader::{Reader, ReaderCmd};
+use crate::sidecar_sync::SidecarTask;
+use crate::thumbs::{RenderedThumb, ThumbScope};
+use crate::volumes::{SystemVolumes, VolCmd, VolumeSource, VolumeWatch};
+use crate::writer::{CatalogCmd, Writer};
+use crate::xmp::{LabelLang, XmpStats};
+
+pub struct Catalog {
+    cmd: Sender<CatalogCmd>,
+    read: Sender<ReaderCmd>,
+    vol: Sender<VolCmd>,
+    events: Mutex<Receiver<CatalogEvent>>,
+    threads: Vec<JoinHandle<()>>,
+    /// `lumen-volumes` getrennt: beim Beenden nur begrenzt warten.
+    volumes: Option<JoinHandle<()>>,
+    /// Job-System (Pool, Import-Steuer-Threads, Hash-Job, `lumen-sidecar`).
+    jobs: Arc<Jobs>,
+    /// Angemeldete eigene Schreibvorgaenge (A61), geteilt mit der App.
+    own: Arc<OwnWrites>,
+    /// `cache_dir/thumbs.sqlite`.
+    thumbs_db: PathBuf,
+}
+
+/// So lange wartet das Beenden hoechstens auf `lumen-volumes`. Eine
+/// Abfrage kann auf einem haengenden Laufwerk (Netz, defekte Karte) im
+/// Systemaufruf stehen; danach laeuft der Thread losgeloest weiter (haelt
+/// weder Datenbank noch Sperre) und endet mit dem Prozess.
+const VOLUMES_JOIN: Duration = Duration::from_secs(1);
+
+/// Testhaken `__hold_write`: solange der Wert lebt, haelt der Writer seine
+/// Transaktion offen.
+#[doc(hidden)]
+pub struct WriteHold {
+    _release: Sender<()>,
+}
+
+impl Catalog {
+    /// Oeffnet asynchron auf `lumen-catalog-w` (Builder-Ruling 10): Ergebnis
+    /// `CatalogEvent::Opened` bzw. `OpenFailed`. Auftraege davor werden
+    /// danach abgearbeitet.
+    /// Volumes kommen vom System (`SystemVolumes`), Karten bei gesetztem
+    /// `LUMEN_CARD_ROOTS` aus dieser Liste.
+    pub fn open(paths: CatalogPaths, notify: Notify) -> Catalog {
+        Self::new_with_volumes(paths, notify, Box::new(SystemVolumes::new()))
+    }
+
+    /// Wie `open`, aber mit eigener Volume-Quelle (Tests: `FakeVolumes`).
+    #[doc(hidden)]
+    pub fn new_with_volumes(
+        paths: CatalogPaths,
+        notify: Notify,
+        volumes: Box<dyn VolumeSource>,
+    ) -> Catalog {
+        let roots = card_roots_override(std::env::var_os(CARD_ROOTS_ENV));
+        Self::build(paths, notify, volumes, roots)
+    }
+
+    /// Wie `new_with_volumes`, Karten aus dieser Liste (gleicher Pfad wie
+    /// `LUMEN_CARD_ROOTS`, ohne prozessweite Variable in parallelen Tests).
+    #[doc(hidden)]
+    pub fn __with_card_roots(
+        paths: CatalogPaths,
+        notify: Notify,
+        volumes: Box<dyn VolumeSource>,
+        card_roots: Vec<PathBuf>,
+    ) -> Catalog {
+        Self::build(paths, notify, volumes, Some(card_roots))
+    }
+
+    fn build(
+        paths: CatalogPaths,
+        notify: Notify,
+        volumes: Box<dyn VolumeSource>,
+        card_roots: Option<Vec<PathBuf>>,
+    ) -> Catalog {
+        let (ev_tx, ev_rx) = channel();
+        let sink = Sink::new(ev_tx, notify);
+        let (cmd, cmd_rx) = channel();
+        let (read, read_rx) = channel();
+        let corrupt = Arc::new(AtomicBool::new(false));
+        let mut threads = Vec::with_capacity(2);
+
+        let hooks = Arc::new(HookRegistry::default());
+        let own = Arc::new(OwnWrites::new());
+        let jobs = Arc::new(Jobs::new(
+            cmd.clone(),
+            sink.clone(),
+            hooks,
+            paths.data_dir.clone(),
+            Arc::clone(&own),
+        ));
+
+        let thumbs_db = paths.thumbs_db();
+        let reader = Reader::new(sink.clone(), Arc::clone(&corrupt));
+        match std::thread::Builder::new()
+            .name("lumen-catalog-read".to_owned())
+            .spawn(move || reader.run(read_rx))
+        {
+            Ok(h) => threads.push(h),
+            Err(e) => sink.send(CatalogEvent::Error(format!("Lese-Thread: {e}"))),
+        }
+        let writer = Writer::new(
+            paths,
+            sink.clone(),
+            read.clone(),
+            corrupt,
+            Arc::clone(&jobs),
+        );
+        let watch = VolumeWatch::new(
+            volumes,
+            card_roots,
+            sink.clone(),
+            cmd.clone(),
+            Arc::clone(&jobs.cards),
+        );
+        match std::thread::Builder::new()
+            .name("lumen-catalog-w".to_owned())
+            .spawn(move || writer.run(cmd_rx))
+        {
+            Ok(h) => threads.push(h),
+            Err(e) => sink.send(CatalogEvent::OpenFailed(crate::OpenError::Io(format!(
+                "Schreib-Thread: {e}"
+            )))),
+        }
+        let (vol, vol_rx) = channel();
+        let volumes = match std::thread::Builder::new()
+            .name("lumen-volumes".to_owned())
+            .spawn(move || watch.run(vol_rx))
+        {
+            Ok(h) => Some(h),
+            Err(e) => {
+                sink.send(CatalogEvent::Error(format!("Volume-Thread: {e}")));
+                None
+            }
+        };
+        jobs.start();
+        Catalog {
+            cmd,
+            read,
+            vol,
+            events: Mutex::new(ev_rx),
+            threads,
+            volumes,
+            jobs,
+            own,
+            thumbs_db,
+        }
+    }
+
+    fn send(&self, c: CatalogCmd) {
+        // Writer beendet: Auftrag verfaellt (nur nach shutdown/Panik).
+        let _ = self.cmd.send(c);
+    }
+
+    /// Bearbeitung laden → `CatalogEvent::Edit` (ueber den Writer: sieht
+    /// jedes vorher abgeschickte `upsert_edit`).
+    pub fn load_edit(&self, id: ImageId, req: u64) {
+        self.send(CatalogCmd::LoadEdit { id, req });
+    }
+
+    /// Nur nach `OpenFailed(Corrupt)` bzw. `Corrupt`: Sicherung einsetzen
+    /// (`db::restore_backup`), dann erneut oeffnen.
+    pub fn restore_backup(&self, backup: PathBuf) {
+        self.send(CatalogCmd::RestoreBackup(backup));
+    }
+
+    /// Nur nach `OpenFailed(Corrupt)` bzw. `Corrupt`: beschaedigten Katalog
+    /// beiseitelegen (`db::quarantine_and_recreate`), neu anlegen.
+    pub fn recreate(&self) {
+        self.send(CatalogCmd::Recreate);
+    }
+
+    /// Abfrage → `QueryDone`/`QueryFailed` mit dieser Generation.
+    pub fn query(&self, q: LibraryQuery, generation: u64) {
+        let _ = self.read.send(ReaderCmd::Query { q, generation });
+    }
+
+    /// Zeilen → `Rows`/`QueryFailed` mit dieser Generation.
+    pub fn fetch_rows(&self, ids: Vec<ImageId>, generation: u64) {
+        let _ = self.read.send(ReaderCmd::Rows { ids, generation });
+    }
+
+    /// Meta-Stapel → `MetaDone`, bei Erfolg `ImagesChanged`.
+    pub fn set_meta(&self, ids: Vec<ImageId>, patch: ImageMetaPatch, req: u64) {
+        self.send(CatalogCmd::SetMeta { ids, patch, req });
+    }
+
+    /// Bearbeitung speichern → `EditStored` + `ImagesChanged`, sonst `Error`.
+    pub fn upsert_edit(&self, id: ImageId, state: &ImageEditState, at_ms: i64, req: u64) {
+        self.send(CatalogCmd::UpsertEdit {
+            id,
+            state: Box::new(state.clone()),
+            at_ms,
+            req,
+        });
+    }
+
+    /// Nur aus dem Katalog (O2 = a) → `MetaDone`, `ImagesRemoved`, `Folders`.
+    pub fn remove_images(&self, ids: Vec<ImageId>, req: u64) {
+        self.send(CatalogCmd::RemoveImages { ids, req });
+    }
+
+    /// Karte bis zu ihrem Aushaengen ignorieren: kein weiteres
+    /// `CardDetected` fuer sie (auch nicht nach Neu-Einhaengen an anderer
+    /// Stelle), bis `CardGone` kam. Unbekannte Karten: ohne Wirkung.
+    pub fn dismiss_card(&self, card: CardId) {
+        let _ = self.vol.send(VolCmd::Dismiss(card));
+    }
+
+    /// Karten-Scan fuer den Import-Dialog → `Job` („Aufnahmedaten werden
+    /// gelesen …“), `CardScan`, `JobDone { CardScan }`.
+    pub fn card_scan(&self, card: CardId, target_root: PathBuf) -> JobId {
+        self.jobs.spawn_card_scan(card, target_root)
+    }
+
+    /// Kamera-Import der gewaehlten Tage → `Job`, `ImagesAdded`,
+    /// `JobDone { CardImport }` (mit `import_id`).
+    pub fn card_import(&self, plan: CardImportPlan) -> JobId {
+        self.jobs.spawn_card_import(plan)
+    }
+
+    /// Freier Platz am Pfad (bzw. naechsten existierenden Vorfahren) →
+    /// `FreeSpace { req, path, bytes }`.
+    pub fn free_space(&self, path: PathBuf, req: u64) {
+        let sink = self.jobs.sink.clone();
+        self.jobs.spawn_task("lumen-free-space", move || {
+            let bytes = free_bytes(&path);
+            sink.send(CatalogEvent::FreeSpace { req, path, bytes });
+        });
+    }
+
+    /// Fotos-Wurzel des Kamera-Imports setzen: Ordner anlegen (auf einem
+    /// Thread) → `MetaDone { req }`; die Wurzel zaehlt fuer das
+    /// Temp-Aufraeumen.
+    pub fn set_photo_root(&self, root: PathBuf, req: u64) {
+        let sink = self.jobs.sink.clone();
+        let jobs = Arc::clone(&self.jobs);
+        self.jobs.spawn_task("lumen-photo-root", move || {
+            let result = std::fs::create_dir_all(&root)
+                .map(|()| {
+                    *jobs
+                        .photo_root
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(root.clone());
+                })
+                .map_err(|e| format!("Ordner nicht anlegbar: {e}"));
+            sink.send(CatalogEvent::MetaDone { req, result });
+        });
+    }
+
+    /// Ordner in den Katalog aufnehmen (Referenz-Import, drei Phasen) →
+    /// `Job`-Fortschritt, `ImagesAdded`, `JobDone`. Liegt der kanonische
+    /// Ordner schon im Katalog, wird daraus ein Neu-Einlesen: alle Ereignisse
+    /// dieses Jobs tragen `JobKind::Rescan`.
+    pub fn import_folder(&self, root: PathBuf) -> JobId {
+        self.jobs.spawn_import(Target::Path(root), JobKind::Import)
+    }
+
+    /// Katalog-Ordner neu einlesen (neue, geaenderte, fehlende Dateien).
+    pub fn rescan_folder(&self, id: FolderId) -> JobId {
+        self.jobs.spawn_import(Target::Folder(id), JobKind::Rescan)
+    }
+
+    /// Ordner samt Teilbaum nur aus dem Katalog nehmen (O2 = a): laufende
+    /// Jobs dieses Teilbaums werden abgebrochen → `MetaDone`,
+    /// `ImagesRemoved`, `Folders`, `SourceCounts`.
+    pub fn remove_folder(&self, id: FolderId, req: u64) {
+        self.send(CatalogCmd::RemoveFolder { id, req });
+    }
+
+    /// Sichtbare Bilder zuerst in Phase 2 (ersetzt die vorige Liste).
+    pub fn prioritize(&self, visible: Vec<ImageId>) {
+        self.jobs.prioritize(visible);
+    }
+
+    /// CPU-Budget (Kernzahlen und Interaktion aus der App, A68).
+    pub fn set_cpu(&self, budget: CpuBudget) {
+        self.jobs.set_budget(budget);
+    }
+
+    /// Job abbrechen (unbekannte Kennung: ohne Wirkung) → `JobDone` mit
+    /// `cancelled`.
+    pub fn cancel(&self, job: JobId) {
+        self.jobs.cancel(job);
+    }
+
+    /// Fingerabdruck aus dem Editor (`StageEvent::Fingerprint`): uebernommen,
+    /// wenn Groesse und mtime zur Zeile passen.
+    pub fn take_fingerprint(&self, id: ImageId, size: u64, mtime_ns: i64, sha: [u8; 32]) {
+        self.send(CatalogCmd::TakeFingerprint {
+            id,
+            size,
+            mtime_ns,
+            sha,
+        });
+    }
+
+    /// Angemeldete eigene Schreibvorgaenge: die App meldet dort jede
+    /// `.lumen` an, bevor `lumen-io` sie schreibt (Pfad, Laenge, SHA-256 des
+    /// Inhalts, A61); ein Abgleich, der genau diese Datei findet, aendert
+    /// nichts.
+    pub fn own_writes(&self) -> Arc<OwnWrites> {
+        Arc::clone(&self.own)
+    }
+
+    /// Abgleich ausloesen: Neuversuch der `pending_writes` im Bereich (Fokus:
+    /// alle eingehaengten Volumes, `VolumeOnline`: das Volume, `Rescan`:
+    /// Teilbaum des Ordners) → `PendingWrites`, wenn es etwas zu schreiben
+    /// gibt; danach Auflisten + `diff` (Task 18) auf `lumen-reconcile`:
+    /// `Focus` = Wurzeln ohne gesunden Watcher (Wechseldatentraeger, Netz,
+    /// Watcher-Fehler), hoechstens alle 60 s (A29); `VolumeOnline` = Wurzeln
+    /// des Volumes; `Rescan` = Teilbaum des Ordners → `ImagesChanged`,
+    /// `ImagesAdded`, `Moved`. `Start` tut nichts: Neuversuch und Abgleich
+    /// beim Start (erster Volume-Stand) und beim Einhaengen macht der
+    /// Katalog selbst.
+    pub fn reconcile(&self, reason: ReconcileReason) {
+        self.send(CatalogCmd::Reconcile(reason));
+    }
+
+    /// Die App hat die Begleitdatei geschrieben (`lumen-io`): Signatur und
+    /// `savedAt` merken, Neuversuch erledigt.
+    pub fn sidecar_written(&self, id: ImageId, sig: DiskState, saved_at: String) {
+        self.send(CatalogCmd::SidecarWritten { id, sig, saved_at });
+    }
+
+    /// Die App konnte die Begleitdatei nicht schreiben (ausser „neuere
+    /// Version“/„nicht lesbar“, die nie schreiben): Eintrag in
+    /// `pending_writes` (nie auf Karten-Volumes, A47).
+    pub fn sidecar_failed(&self, id: ImageId) {
+        self.send(CatalogCmd::SidecarFailed(id));
+    }
+
+    /// „Bewertungen in XMP schreiben“ (`import.xmp_write`, Standard an, O1 =
+    /// b): aus verwirft offene XMP-Auftraege, an schreibt nichts
+    /// rueckwirkend (erst die naechste Meta-Aenderung eines Bildes, A74).
+    /// Ohne Aufruf gilt an.
+    pub fn set_xmp_write(&self, on: bool) {
+        self.send(CatalogCmd::SetXmpWrite(on));
+    }
+
+    /// Sprache neuer `xmp:Label`-Werte (`import.xmp_label_names`, A62; eine
+    /// Datei mit erkanntem Label behaelt ihre Schreibweise).
+    pub fn set_xmp_label_lang(&self, lang: LabelLang) {
+        self.send(CatalogCmd::SetXmpLabelLang(lang));
+    }
+
+    /// Vom Editor bzw. Hintergrund-Renderer erzeugtes Vorschaubild
+    /// speichern → `ThumbStored`. Passt `t.src_sig` nicht mehr zur
+    /// Dateiversion, die der Katalog kennt (Datei inzwischen geaendert),
+    /// wird es verworfen und neu beauftragt (`ThumbWanted`).
+    pub fn store_thumb(&self, id: ImageId, t: RenderedThumb) {
+        self.send(CatalogCmd::StoreRendered {
+            id,
+            thumb: Box::new(t),
+        });
+    }
+
+    /// 1600er gewuenscht (Kachel × dpr >= 480, Builder-Ruling 13, bzw.
+    /// N7-Lupe): aus der eingebetteten Vorschau im Pool (nie hochskaliert),
+    /// fuer Bilder mit Bearbeitung als `ThumbWanted { Developed }` → danach
+    /// `ThumbStored`.
+    pub fn want_1600(&self, id: ImageId) {
+        self.send(CatalogCmd::Want1600(id));
+    }
+
+    /// „Vorschaubilder neu erzeugen“ fuer Auswahl bzw. Quelle → `Job`
+    /// (`JobKind::Thumbs`), `ThumbStored`/`ThumbWanted`, `JobDone`.
+    pub fn rebuild_thumbs(&self, scope: ThumbScope) -> JobId {
+        self.jobs.spawn_rebuild(scope)
+    }
+
+    /// 1600er-Dateien auf hoechstens `max_bytes` raeumen (LRU nach
+    /// `last_used_at`); die Grenze gilt danach auch fuer jeden neuen 1600er
+    /// (`[cache] thumbs_1600_max_mb`).
+    pub fn evict_1600(&self, max_bytes: u64) {
+        self.send(CatalogCmd::Evict1600(max_bytes));
+    }
+
+    /// Cache-Datei fuer die lesenden App-Threads (`ThumbCache::open_reader`).
+    pub fn thumbs_path(&self) -> PathBuf {
+        self.thumbs_db.clone()
+    }
+
+    /// Testhaken: andere Decoder fuer Phase 2 und Vorschaubild-Auftraege.
+    #[doc(hidden)]
+    pub fn __set_decoders(&self, reg: lumen_raw::DecoderRegistry) {
+        self.jobs.phase2.set_decoders(reg);
+    }
+
+    /// Testhaken: Begleitdateien dieser Bilder gegen den Katalog abgleichen
+    /// (externe Aenderung; Watcher und Abgleich schicken denselben Auftrag). Kehrt
+    /// zurueck, wenn der Writer das Ergebnis geschrieben hat.
+    #[doc(hidden)]
+    pub fn __check_sidecars(&self, ids: Vec<ImageId>) {
+        let (done, wait) = sync_channel(1);
+        self.jobs.sidecar(SidecarTask::Check {
+            ids,
+            done: Some(done),
+        });
+        let _ = wait.recv();
+        self.__writer_barrier();
+    }
+
+    /// Testhaken: XMP-Dateien dieser Bilder gegen den Katalog abgleichen
+    /// (Watcher und Abgleich schicken denselben Auftrag). Kehrt zurueck, wenn
+    /// der Writer das Ergebnis geschrieben hat.
+    #[doc(hidden)]
+    pub fn __check_xmp(&self, ids: Vec<ImageId>) {
+        let (done, wait) = sync_channel(1);
+        self.jobs.sidecar(SidecarTask::CheckXmp {
+            ids,
+            done: Some(done),
+        });
+        let _ = wait.recv();
+        self.__writer_barrier();
+    }
+
+    /// Testhaken: Zaehler von XMP-Schreiben und -Abgleich.
+    #[doc(hidden)]
+    pub fn __xmp_stats(&self) -> XmpStats {
+        self.jobs.xmp_stats()
+    }
+
+    /// Testhaken: ueberwachte Wurzeln (kanonische Pfade).
+    #[doc(hidden)]
+    pub fn __watched_roots(&self) -> Vec<PathBuf> {
+        self.jobs.watched()
+    }
+
+    /// Testhaken: Watcher an/aus (aus = alle Ueberwachungen weg, Ereignisse
+    /// verworfen; an = Wurzeln neu anlegen).
+    #[doc(hidden)]
+    pub fn __watch_enabled(&self, on: bool) {
+        self.jobs.watch(crate::watch::WatchMsg::Enabled(on));
+    }
+
+    /// Testhaken: Rescan-/Ueberlauf-Ereignis fuer die Wurzel dieses Pfades.
+    #[doc(hidden)]
+    pub fn __watch_inject_rescan(&self, path: PathBuf) {
+        self.jobs.watch(crate::watch::WatchMsg::Inject(path));
+    }
+
+    /// Testhaken: das Hinzufuegen einer Ueberwachung scheitert mit der
+    /// inotify-Grenze (`ENOSPC`), solange gesetzt.
+    #[doc(hidden)]
+    pub fn __watch_fail_limit(&self, on: bool) {
+        self.jobs.set_watch_fail_limit(on);
+    }
+
+    /// Testhaken: Zaehler des Watchers.
+    #[doc(hidden)]
+    pub fn __watch_stats(&self) -> crate::WatchStats {
+        self.jobs.watch_stats()
+    }
+
+    /// Selbsttest (A72): Dauer des letzten Hinzufuegens von Ueberwachungen
+    /// in ms (unter Windows inklusive Datei-ID-Cache), `None` = noch keins.
+    #[doc(hidden)]
+    pub fn __watch_start_ms(&self) -> Option<i64> {
+        self.jobs.watch_start_ms()
+    }
+
+    /// Alle angefallenen Ereignisse (nur aus `logic()`).
+    pub fn poll(&self) -> Vec<CatalogEvent> {
+        match self.events.lock() {
+            Ok(rx) => rx.try_iter().collect(),
+            Err(p) => p.into_inner().try_iter().collect(),
+        }
+    }
+
+    /// Warteschlange abarbeiten, sauber schliessen (`db::close`), Threads
+    /// beenden. Blockiert bis dahin (auf `lumen-volumes` hoechstens
+    /// `VOLUMES_JOIN`).
+    pub fn shutdown(self) {
+        drop(self);
+    }
+
+    /// Testhaken: `Writer::volume_for_path` (Volume-Zeile finden oder
+    /// anlegen). Blockiert bis zur Antwort; Fehler → `None`.
+    #[doc(hidden)]
+    pub fn __volume_for_path(&self, path: PathBuf) -> Option<(crate::VolumeId, String)> {
+        let (reply, answer) = sync_channel(1);
+        self.send(CatalogCmd::VolumeForPath { path, reply });
+        answer.recv().ok().and_then(Result::ok).flatten()
+    }
+
+    /// Interne Hook-Registries (Tests).
+    #[doc(hidden)]
+    pub fn __hooks(&self) -> &HookRegistry {
+        &self.jobs.hooks
+    }
+
+    /// Testhaken: Phase 1 wartet nach jedem geschriebenen Buendel, solange
+    /// gesetzt.
+    #[doc(hidden)]
+    pub fn __hold_phase1(&self, on: bool) {
+        self.jobs.set_hold1(on);
+    }
+
+    /// Testhaken: der Pool nimmt keine Phase-2-Arbeit, solange gesetzt.
+    #[doc(hidden)]
+    pub fn __hold_phase2(&self, on: bool) {
+        self.jobs.set_hold2(on);
+    }
+
+    /// Testhaken: Groessen der geschriebenen Phase-2-Buendel.
+    #[doc(hidden)]
+    pub fn __phase2_bundles(&self) -> Vec<usize> {
+        self.jobs.phase2_bundles()
+    }
+
+    /// Testhaken: Reihenfolge, in der der Pool Bilder bearbeitet hat.
+    #[doc(hidden)]
+    pub fn __phase2_order(&self) -> Vec<ImageId> {
+        self.jobs.phase2_order()
+    }
+
+    /// Testhaken: laeuft im Hash-Job nach der ersten Groessenpruefung, vor
+    /// dem Hashen.
+    #[doc(hidden)]
+    #[allow(clippy::type_complexity)]
+    pub fn __on_hash(&self, f: Option<Box<dyn Fn(&std::path::Path) + Send + Sync>>) {
+        self.jobs.set_on_hash(f.map(Arc::from));
+    }
+
+    /// Testhaken: die n-te Kopie (0-basiert) des naechsten Kamera-Imports
+    /// scheitert vor dem `rename` (Temp geloescht, Job bricht ab).
+    #[doc(hidden)]
+    pub fn __fail_before_rename(&self, n: usize) {
+        self.jobs.card_hooks_mut().fail_before_rename = Some(n);
+    }
+
+    /// Testhaken: vor jeder Kartendatei (Index, Quellpfad).
+    #[doc(hidden)]
+    #[allow(clippy::type_complexity)]
+    pub fn __on_card_copy(&self, f: Option<Arc<dyn Fn(usize, &std::path::Path) + Send + Sync>>) {
+        self.jobs.card_hooks_mut().before_copy = f;
+    }
+
+    /// Testhaken: direkt nach dem `rename` einer Kopie (Endname).
+    #[doc(hidden)]
+    #[allow(clippy::type_complexity)]
+    pub fn __after_card_rename(&self, f: Option<Arc<dyn Fn(&std::path::Path) + Send + Sync>>) {
+        self.jobs.card_hooks_mut().after_rename = f;
+    }
+
+    /// Testhaken: Zugriffe auf Kartendateien beim Kamera-Import.
+    #[doc(hidden)]
+    pub fn __card_read_stats(&self) -> CardReadStats {
+        self.jobs
+            .card_reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Testhaken: Aufrufe des Umschluesselns nach einem Hash (A70).
+    #[doc(hidden)]
+    pub fn __rekey_count(&self) -> usize {
+        self.jobs.rekeys.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Testhaken: `insert_from_watcher` fuer einen kanonischen Pfad (A44).
+    /// Blockiert bis zur Antwort.
+    #[doc(hidden)]
+    pub fn __insert_from_watcher(&self, path: PathBuf) -> Option<ImageId> {
+        let (reply, answer) = sync_channel(1);
+        self.send(CatalogCmd::InsertFromWatcher { path, reply });
+        answer.recv().ok().flatten()
+    }
+
+    /// Testhaken: kehrt zurueck, sobald der Writer alles davor erledigt hat.
+    #[doc(hidden)]
+    pub fn __writer_barrier(&self) {
+        let (reply, answer) = sync_channel(1);
+        self.send(CatalogCmd::Barrier(reply));
+        let _ = answer.recv();
+    }
+
+    /// Testhaken: der naechste Schreibvorgang scheitert mit `SQLITE_FULL`.
+    #[doc(hidden)]
+    pub fn __inject_sqlite_full(&self) {
+        self.send(CatalogCmd::InjectFault(ErrorCode::DiskFull));
+    }
+
+    /// Testhaken: der naechste Schreibvorgang scheitert mit `SQLITE_CORRUPT`.
+    #[doc(hidden)]
+    pub fn __inject_sqlite_corrupt(&self) {
+        self.send(CatalogCmd::InjectFault(ErrorCode::DatabaseCorrupt));
+    }
+
+    /// Testhaken: Writer fuegt `rows` Zeilen in eine Transaktion ein und haelt
+    /// sie offen, bis der Rueckgabewert fallen gelassen wird (dann Rollback).
+    /// Kehrt zurueck, sobald die Zeilen eingefuegt sind.
+    #[doc(hidden)]
+    pub fn __hold_write(&self, rows: usize) -> WriteHold {
+        let (ready, is_ready) = sync_channel(1);
+        let (release, wait) = channel();
+        self.send(CatalogCmd::Hold {
+            rows,
+            ready,
+            release: wait,
+        });
+        let _ = is_ready.recv();
+        WriteHold { _release: release }
+    }
+}
+
+impl Drop for Catalog {
+    fn drop(&mut self) {
+        // Jobs zuerst (sie warten ggf. auf Antworten des Writers), dann die
+        // Warteschlange des Writers abarbeiten und schliessen.
+        self.jobs.shutdown();
+        let _ = self.cmd.send(CatalogCmd::Shutdown);
+        let _ = self.vol.send(VolCmd::Stop);
+        for h in self.threads.drain(..) {
+            let _ = h.join();
+        }
+        if let Some(h) = self.volumes.take() {
+            let end = Instant::now() + VOLUMES_JOIN;
+            while !h.is_finished() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if h.is_finished() {
+                let _ = h.join();
+            }
+        }
+    }
+}

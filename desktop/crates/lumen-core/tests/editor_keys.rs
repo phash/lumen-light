@@ -4,9 +4,10 @@
 use std::collections::BTreeSet;
 
 use lumen_core::editor::keys::{
-    BINDINGS, Chord, EdKey, EscStep, KeyContext, KeyEvent, Mods, Need, RESERVED, Trigger, cmd,
-    editor_key_action, escape_step, shortcut_table,
+    BINDINGS, Binding, Chord, EdKey, EscStep, KeyContext, KeyEvent, Mods, Need, RESERVED, Scope,
+    Trigger, cmd, escape_step, help_family, key_action, shortcut_table,
 };
+use lumen_core::library::keys::{KeyInput, LibraryKeyAction, library_key_action};
 
 /// Kontext ohne jede Sperre, mit bearbeitbarem Bild und fokussiertem Viewport.
 fn frei() -> KeyContext {
@@ -19,6 +20,8 @@ fn frei() -> KeyContext {
         has_image: true,
         editable: true,
         viewport_focused: true,
+        tile_focused: false,
+        view: Scope::Editor,
     }
 }
 
@@ -101,6 +104,32 @@ fn kontext_fuer(need: Need) -> KeyContext {
             editable: false,
             ..frei()
         },
+        Need::TileFocused => KeyContext {
+            tile_focused: true,
+            ..leer()
+        },
+    }
+}
+
+/// Ansicht, in der eine Bindung gilt (Global: Editor genuegt).
+fn ansicht_fuer(b: &Binding) -> Scope {
+    match b.scope {
+        Scope::Library => Scope::Library,
+        Scope::Global | Scope::Editor => Scope::Editor,
+    }
+}
+
+fn gilt_in(b: &Binding, view: Scope) -> bool {
+    b.scope == Scope::Global || b.scope == view
+}
+
+/// Bibliothek ohne jede Sperre (Einzeltasten an, kein Bild im Editor noetig),
+/// eine Kachel hat den Fokus.
+fn bib() -> KeyContext {
+    KeyContext {
+        view: Scope::Library,
+        tile_focused: true,
+        ..leer()
     }
 }
 
@@ -115,9 +144,12 @@ fn ereignis_fuer(chord: Chord, trigger: Trigger) -> KeyEvent {
 fn jede_zeile_loest_auf() {
     for b in BINDINGS {
         let e = ereignis_fuer(b.chord, b.trigger);
-        let c = kontext_fuer(b.gate.need);
+        let c = KeyContext {
+            view: ansicht_fuer(b),
+            ..kontext_fuer(b.gate.need)
+        };
         assert_eq!(
-            editor_key_action(&e, &c),
+            key_action(&e, &c),
             Some(b.command),
             "Zeile {:?} {:?}",
             b.chord,
@@ -128,21 +160,40 @@ fn jede_zeile_loest_auf() {
 
 #[test]
 fn tabelle_aus_bindungen() {
-    // Erwartung von Hand aus BINDINGS gebaut: Druck-Zeilen nach Befehl
-    // gruppiert (Reihenfolge des ersten Auftretens), Loslassen-Zeilen gefaltet.
-    let mut erwartet: Vec<(&'static str, Vec<String>, &'static str)> = Vec::new();
-    for b in BINDINGS.iter().filter(|b| b.trigger != Trigger::Release) {
-        match erwartet.iter_mut().find(|(c, _, _)| *c == b.command) {
-            Some((_, keys, _)) => keys.push(b.chord.label_de()),
-            None => erwartet.push((b.command, vec![b.chord.label_de()], b.condition_de)),
+    for view in [Scope::Editor, Scope::Library] {
+        // Erwartung von Hand aus BINDINGS gebaut: Druck-Zeilen der Ansicht
+        // nach Befehl gruppiert (Reihenfolge des ersten Auftretens),
+        // Loslassen-Zeilen gefaltet, Familien (0-5, 6-9) zu einer Zeile.
+        let mut erwartet: Vec<(&'static str, Vec<String>, &'static str)> = Vec::new();
+        for b in BINDINGS
+            .iter()
+            .filter(|b| b.trigger != Trigger::Release && gilt_in(b, view))
+        {
+            let schluessel = help_family(b.command).map_or(b.command, |f| f[0]);
+            match erwartet.iter_mut().find(|(c, _, _)| *c == schluessel) {
+                Some((_, keys, _)) => {
+                    let l = b.chord.label_de();
+                    if !keys.contains(&l) {
+                        keys.push(l);
+                    }
+                }
+                None => erwartet.push((schluessel, vec![b.chord.label_de()], b.condition_de)),
+            }
         }
-    }
-    let tabelle = shortcut_table();
-    assert_eq!(tabelle.len(), erwartet.len());
-    for (row, (command, keys, condition)) in tabelle.iter().zip(&erwartet) {
-        assert_eq!(row.command, *command);
-        assert_eq!(row.keys, keys.join(" oder "));
-        assert_eq!(row.condition, *condition);
+        let tabelle = shortcut_table(view);
+        assert_eq!(tabelle.len(), erwartet.len(), "{view:?}");
+        for (row, (command, keys, condition)) in tabelle.iter().zip(&erwartet) {
+            assert_eq!(row.command, *command, "{view:?}");
+            if help_family(command).is_some() {
+                assert_eq!(
+                    row.keys,
+                    format!("{}\u{2013}{}", keys[0], keys[keys.len() - 1])
+                );
+            } else {
+                assert_eq!(row.keys, keys.join(" oder "), "{view:?}");
+            }
+            assert_eq!(row.condition, *condition, "{view:?}");
+        }
     }
     // Jede Loslassen-Zeile hat eine Druck-Zeile mit gleicher Taste.
     for b in BINDINGS.iter().filter(|b| b.trigger == Trigger::Release) {
@@ -168,7 +219,7 @@ fn beschriftungen_deutsch() {
     assert_eq!(Chord::plain(EdKey::Escape).label_de(), "Esc");
     assert_eq!(Chord::plain(EdKey::Backslash).label_de(), "\\");
     assert_eq!(Chord::ctrl(EdKey::Num0).label_de(), "Strg+0");
-    let redo = shortcut_table()
+    let redo = shortcut_table(Scope::Editor)
         .into_iter()
         .find(|r| r.command == cmd::EDIT_REDO)
         .expect("Redo-Zeile");
@@ -184,21 +235,18 @@ fn esc_immer() {
         single_keys_enabled: false,
         ..leer()
     };
+    assert_eq!(key_action(&plain(EdKey::Escape), &c), Some(cmd::ESCAPE));
     assert_eq!(
-        editor_key_action(&plain(EdKey::Escape), &c),
+        key_action(&plain(EdKey::Escape), &frei()),
         Some(cmd::ESCAPE)
     );
     assert_eq!(
-        editor_key_action(&plain(EdKey::Escape), &frei()),
-        Some(cmd::ESCAPE)
-    );
-    assert_eq!(
-        editor_key_action(&plain(EdKey::Escape), &leer()),
+        key_action(&plain(EdKey::Escape), &leer()),
         Some(cmd::ESCAPE)
     );
     // Modifikatoren egal (Web: e.key === "Escape").
     assert_eq!(
-        editor_key_action(&umschalt(EdKey::Escape), &frei()),
+        key_action(&umschalt(EdKey::Escape), &frei()),
         Some(cmd::ESCAPE)
     );
 }
@@ -206,22 +254,22 @@ fn esc_immer() {
 #[test]
 fn null_setzt_zurueck() {
     assert_eq!(
-        editor_key_action(&plain(EdKey::Num0), &frei()),
+        key_action(&plain(EdKey::Num0), &frei()),
         Some(cmd::EDIT_RESET_ALL)
     );
     let he = KeyContext {
         editable: false,
         ..frei()
     };
-    assert_eq!(editor_key_action(&plain(EdKey::Num0), &he), None);
-    assert_eq!(editor_key_action(&plain(EdKey::Num0), &leer()), None);
+    assert_eq!(key_action(&plain(EdKey::Num0), &he), None);
+    assert_eq!(key_action(&plain(EdKey::Num0), &leer()), None);
 }
 
 #[test]
 fn umschalt_null_kein_reset() {
-    assert_eq!(editor_key_action(&umschalt(EdKey::Num0), &frei()), None);
+    assert_eq!(key_action(&umschalt(EdKey::Num0), &frei()), None);
     assert_eq!(
-        editor_key_action(&druck(EdKey::Num0, mods(false, false, true)), &frei()),
+        key_action(&druck(EdKey::Num0, mods(false, false, true)), &frei()),
         None
     );
 }
@@ -230,19 +278,19 @@ fn umschalt_null_kein_reset() {
 fn backslash_mit_altgr() {
     let altgr = mods(true, false, true);
     assert_eq!(
-        editor_key_action(&druck(EdKey::Backslash, altgr), &frei()),
+        key_action(&druck(EdKey::Backslash, altgr), &frei()),
         Some(cmd::VIEW_BYPASS_ON)
     );
     assert_eq!(
-        editor_key_action(&plain(EdKey::Backslash), &frei()),
+        key_action(&plain(EdKey::Backslash), &frei()),
         Some(cmd::VIEW_BYPASS_ON)
     );
     assert_eq!(
-        editor_key_action(&wiederholt(EdKey::Backslash, altgr), &frei()),
+        key_action(&wiederholt(EdKey::Backslash, altgr), &frei()),
         None
     );
     assert_eq!(
-        editor_key_action(&wiederholt(EdKey::Backslash, Mods::default()), &frei()),
+        key_action(&wiederholt(EdKey::Backslash, Mods::default()), &frei()),
         None
     );
 }
@@ -258,31 +306,25 @@ fn backslash_loslassen_nie_gesperrt() {
         ..leer()
     };
     assert_eq!(
-        editor_key_action(&los(EdKey::Backslash, Mods::default()), &alles),
+        key_action(&los(EdKey::Backslash, Mods::default()), &alles),
         Some(cmd::VIEW_BYPASS_OFF)
     );
     assert_eq!(
-        editor_key_action(&los(EdKey::Backslash, mods(true, false, true)), &alles),
+        key_action(&los(EdKey::Backslash, mods(true, false, true)), &alles),
         Some(cmd::VIEW_BYPASS_OFF)
     );
     // Andere Tasten loslassen loest nichts aus.
     assert_eq!(
-        editor_key_action(&los(EdKey::Num0, Mods::default()), &frei()),
+        key_action(&los(EdKey::Num0, Mods::default()), &frei()),
         None
     );
 }
 
 #[test]
 fn strg_o() {
-    assert_eq!(
-        editor_key_action(&strg(EdKey::O), &leer()),
-        Some(cmd::FILE_OPEN)
-    );
-    assert_eq!(
-        editor_key_action(&strg(EdKey::O), &frei()),
-        Some(cmd::FILE_OPEN)
-    );
-    assert_eq!(editor_key_action(&plain(EdKey::O), &frei()), None);
+    assert_eq!(key_action(&strg(EdKey::O), &leer()), Some(cmd::FILE_OPEN));
+    assert_eq!(key_action(&strg(EdKey::O), &frei()), Some(cmd::FILE_OPEN));
+    assert_eq!(key_action(&plain(EdKey::O), &frei()), None);
 }
 
 #[test]
@@ -291,8 +333,8 @@ fn strg_z_bei_regler_fokus() {
         slider_focused: true,
         ..frei()
     };
-    assert_eq!(editor_key_action(&strg(EdKey::Z), &c), Some(cmd::EDIT_UNDO));
-    assert_eq!(editor_key_action(&plain(EdKey::Z), &c), None);
+    assert_eq!(key_action(&strg(EdKey::Z), &c), Some(cmd::EDIT_UNDO));
+    assert_eq!(key_action(&plain(EdKey::Z), &c), None);
 }
 
 #[test]
@@ -302,15 +344,9 @@ fn redo_beide_kuerzel() {
         ..frei()
     };
     let strg_umschalt_z = druck(EdKey::Z, mods(true, true, false));
-    assert_eq!(
-        editor_key_action(&strg_umschalt_z, &c),
-        Some(cmd::EDIT_REDO)
-    );
-    assert_eq!(editor_key_action(&strg(EdKey::Y), &c), Some(cmd::EDIT_REDO));
-    assert_eq!(
-        editor_key_action(&strg_umschalt_z, &frei()),
-        Some(cmd::EDIT_REDO)
-    );
+    assert_eq!(key_action(&strg_umschalt_z, &c), Some(cmd::EDIT_REDO));
+    assert_eq!(key_action(&strg(EdKey::Y), &c), Some(cmd::EDIT_REDO));
+    assert_eq!(key_action(&strg_umschalt_z, &frei()), Some(cmd::EDIT_REDO));
 }
 
 #[test]
@@ -319,22 +355,19 @@ fn fragezeichen_einzeltaste_f1_nicht() {
         slider_focused: true,
         ..frei()
     };
-    assert_eq!(editor_key_action(&umschalt(EdKey::Questionmark), &c), None);
-    assert_eq!(
-        editor_key_action(&plain(EdKey::F1), &c),
-        Some(cmd::HELP_SHORTCUTS)
-    );
+    assert_eq!(key_action(&umschalt(EdKey::Questionmark), &c), None);
+    assert_eq!(key_action(&plain(EdKey::F1), &c), Some(cmd::HELP_SHORTCUTS));
     // Ohne Fokus: ? mit und ohne Umschalt (Layout-abhaengig).
     assert_eq!(
-        editor_key_action(&umschalt(EdKey::Questionmark), &leer()),
+        key_action(&umschalt(EdKey::Questionmark), &leer()),
         Some(cmd::HELP_SHORTCUTS)
     );
     assert_eq!(
-        editor_key_action(&plain(EdKey::Questionmark), &leer()),
+        key_action(&plain(EdKey::Questionmark), &leer()),
         Some(cmd::HELP_SHORTCUTS)
     );
     assert_eq!(
-        editor_key_action(&plain(EdKey::F1), &leer()),
+        key_action(&plain(EdKey::F1), &leer()),
         Some(cmd::HELP_SHORTCUTS)
     );
 }
@@ -342,26 +375,23 @@ fn fragezeichen_einzeltaste_f1_nicht() {
 #[test]
 fn plus_gleich_minus_ohne_strg() {
     let c = frei();
-    assert_eq!(
-        editor_key_action(&plain(EdKey::Plus), &c),
-        Some(cmd::VIEW_ZOOM_IN)
-    );
+    assert_eq!(key_action(&plain(EdKey::Plus), &c), Some(cmd::VIEW_ZOOM_IN));
     // US-Layout: + = Umschalt+=; logische Taste Plus mit Umschalt.
     assert_eq!(
-        editor_key_action(&umschalt(EdKey::Plus), &c),
+        key_action(&umschalt(EdKey::Plus), &c),
         Some(cmd::VIEW_ZOOM_IN)
     );
     assert_eq!(
-        editor_key_action(&plain(EdKey::Equals), &c),
+        key_action(&plain(EdKey::Equals), &c),
         Some(cmd::VIEW_ZOOM_IN)
     );
     assert_eq!(
-        editor_key_action(&plain(EdKey::Minus), &c),
+        key_action(&plain(EdKey::Minus), &c),
         Some(cmd::VIEW_ZOOM_OUT)
     );
-    assert_eq!(editor_key_action(&strg(EdKey::Plus), &c), None);
-    assert_eq!(editor_key_action(&strg(EdKey::Equals), &c), None);
-    assert_eq!(editor_key_action(&strg(EdKey::Minus), &c), None);
+    assert_eq!(key_action(&strg(EdKey::Plus), &c), None);
+    assert_eq!(key_action(&strg(EdKey::Equals), &c), None);
+    assert_eq!(key_action(&strg(EdKey::Minus), &c), None);
 }
 
 #[test]
@@ -370,18 +400,15 @@ fn strg_null_mit_bild() {
         editable: false,
         ..frei()
     };
-    assert_eq!(
-        editor_key_action(&strg(EdKey::Num0), &he),
-        Some(cmd::VIEW_RESET)
-    );
-    assert_eq!(editor_key_action(&strg(EdKey::Num0), &leer()), None);
+    assert_eq!(key_action(&strg(EdKey::Num0), &he), Some(cmd::VIEW_RESET));
+    assert_eq!(key_action(&strg(EdKey::Num0), &leer()), None);
     // Strg-Kuerzel bleiben bei Regler-Fokus aktiv.
     let regler = KeyContext {
         slider_focused: true,
         ..frei()
     };
     assert_eq!(
-        editor_key_action(&strg(EdKey::Num0), &regler),
+        key_action(&strg(EdKey::Num0), &regler),
         Some(cmd::VIEW_RESET)
     );
 }
@@ -389,28 +416,28 @@ fn strg_null_mit_bild() {
 #[test]
 fn pfeile_blaettern() {
     assert_eq!(
-        editor_key_action(&plain(EdKey::ArrowLeft), &frei()),
+        key_action(&plain(EdKey::ArrowLeft), &frei()),
         Some(cmd::NAV_PREV)
     );
     assert_eq!(
-        editor_key_action(&plain(EdKey::ArrowRight), &frei()),
+        key_action(&plain(EdKey::ArrowRight), &frei()),
         Some(cmd::NAV_NEXT)
     );
     let regler = KeyContext {
         slider_focused: true,
         ..frei()
     };
-    assert_eq!(editor_key_action(&plain(EdKey::ArrowLeft), &regler), None);
-    assert_eq!(editor_key_action(&plain(EdKey::ArrowRight), &regler), None);
+    assert_eq!(key_action(&plain(EdKey::ArrowLeft), &regler), None);
+    assert_eq!(key_action(&plain(EdKey::ArrowRight), &regler), None);
     let popup = KeyContext {
         popup_open: true,
         ..frei()
     };
-    assert_eq!(editor_key_action(&plain(EdKey::ArrowLeft), &popup), None);
-    assert_eq!(editor_key_action(&plain(EdKey::ArrowRight), &popup), None);
+    assert_eq!(key_action(&plain(EdKey::ArrowLeft), &popup), None);
+    assert_eq!(key_action(&plain(EdKey::ArrowRight), &popup), None);
     // Gehaltene Taste blaettert weiter (Verzoegerung macht die App).
     assert_eq!(
-        editor_key_action(&wiederholt(EdKey::ArrowRight, Mods::default()), &frei()),
+        key_action(&wiederholt(EdKey::ArrowRight, Mods::default()), &frei()),
         Some(cmd::NAV_NEXT)
     );
     // Blaettern ist keine Einzeltaste (Regel 4 nennt nur 0 \ ? + = -).
@@ -419,52 +446,46 @@ fn pfeile_blaettern() {
         ..frei()
     };
     assert_eq!(
-        editor_key_action(&plain(EdKey::ArrowRight), &aus),
+        key_action(&plain(EdKey::ArrowRight), &aus),
         Some(cmd::NAV_NEXT)
     );
     // Hoch/Runter bleiben egui-Fokusnavigation.
-    assert_eq!(editor_key_action(&plain(EdKey::ArrowUp), &frei()), None);
-    assert_eq!(editor_key_action(&plain(EdKey::ArrowDown), &frei()), None);
+    assert_eq!(key_action(&plain(EdKey::ArrowUp), &frei()), None);
+    assert_eq!(key_action(&plain(EdKey::ArrowDown), &frei()), None);
     // Strg+Pfeil ist nicht belegt.
-    assert_eq!(editor_key_action(&strg(EdKey::ArrowRight), &frei()), None);
+    assert_eq!(key_action(&strg(EdKey::ArrowRight), &frei()), None);
 }
 
 #[test]
 fn umschalt_pfeile_schwenken_nur_viewport() {
     let c = frei();
     assert_eq!(
-        editor_key_action(&umschalt(EdKey::ArrowRight), &c),
+        key_action(&umschalt(EdKey::ArrowRight), &c),
         Some(cmd::VIEW_PAN_RIGHT)
     );
     assert_eq!(
-        editor_key_action(&umschalt(EdKey::ArrowLeft), &c),
+        key_action(&umschalt(EdKey::ArrowLeft), &c),
         Some(cmd::VIEW_PAN_LEFT)
     );
     assert_eq!(
-        editor_key_action(&umschalt(EdKey::ArrowUp), &c),
+        key_action(&umschalt(EdKey::ArrowUp), &c),
         Some(cmd::VIEW_PAN_UP)
     );
     assert_eq!(
-        editor_key_action(&umschalt(EdKey::ArrowDown), &c),
+        key_action(&umschalt(EdKey::ArrowDown), &c),
         Some(cmd::VIEW_PAN_DOWN)
     );
     let ohne_fokus = KeyContext {
         viewport_focused: false,
         ..frei()
     };
-    assert_eq!(
-        editor_key_action(&umschalt(EdKey::ArrowRight), &ohne_fokus),
-        None
-    );
+    assert_eq!(key_action(&umschalt(EdKey::ArrowRight), &ohne_fokus), None);
     let ohne_bild = KeyContext {
         has_image: false,
         editable: false,
         ..frei()
     };
-    assert_eq!(
-        editor_key_action(&umschalt(EdKey::ArrowRight), &ohne_bild),
-        None
-    );
+    assert_eq!(key_action(&umschalt(EdKey::ArrowRight), &ohne_bild), None);
 }
 
 #[test]
@@ -484,10 +505,10 @@ fn sperre_texteingabe() {
         umschalt(EdKey::ArrowRight),
         strg(EdKey::Num0),
     ] {
-        assert_eq!(editor_key_action(&e, &c), None, "{e:?}");
+        assert_eq!(key_action(&e, &c), None, "{e:?}");
     }
     assert_eq!(
-        editor_key_action(&los(EdKey::Backslash, Mods::default()), &c),
+        key_action(&los(EdKey::Backslash, Mods::default()), &c),
         Some(cmd::VIEW_BYPASS_OFF)
     );
 }
@@ -498,10 +519,7 @@ fn sperre_dialog() {
         modal_open: true,
         ..frei()
     };
-    assert_eq!(
-        editor_key_action(&plain(EdKey::Escape), &c),
-        Some(cmd::ESCAPE)
-    );
+    assert_eq!(key_action(&plain(EdKey::Escape), &c), Some(cmd::ESCAPE));
     for e in [
         plain(EdKey::Num0),
         plain(EdKey::Backslash),
@@ -515,7 +533,7 @@ fn sperre_dialog() {
         umschalt(EdKey::ArrowLeft),
         strg(EdKey::Num0),
     ] {
-        assert_eq!(editor_key_action(&e, &c), None, "{e:?}");
+        assert_eq!(key_action(&e, &c), None, "{e:?}");
     }
 }
 
@@ -525,10 +543,7 @@ fn sperre_popup() {
         popup_open: true,
         ..frei()
     };
-    assert_eq!(
-        editor_key_action(&plain(EdKey::Escape), &c),
-        Some(cmd::ESCAPE)
-    );
+    assert_eq!(key_action(&plain(EdKey::Escape), &c), Some(cmd::ESCAPE));
     for e in [
         plain(EdKey::Num0),
         plain(EdKey::Backslash),
@@ -541,7 +556,7 @@ fn sperre_popup() {
         umschalt(EdKey::ArrowRight),
         strg(EdKey::Num0),
     ] {
-        assert_eq!(editor_key_action(&e, &c), None, "{e:?}");
+        assert_eq!(key_action(&e, &c), None, "{e:?}");
     }
 }
 
@@ -552,7 +567,7 @@ fn einzeltasten_bei_regler_fokus_gesperrt() {
         ..frei()
     };
     for e in einzeltasten() {
-        assert_eq!(editor_key_action(&e, &c), None, "{e:?}");
+        assert_eq!(key_action(&e, &c), None, "{e:?}");
     }
 }
 
@@ -563,24 +578,15 @@ fn einzeltasten_abschaltbar() {
         ..frei()
     };
     for e in einzeltasten() {
-        assert_eq!(editor_key_action(&e, &c), None, "{e:?}");
+        assert_eq!(key_action(&e, &c), None, "{e:?}");
     }
-    assert_eq!(editor_key_action(&strg(EdKey::Z), &c), Some(cmd::EDIT_UNDO));
-    assert_eq!(
-        editor_key_action(&strg(EdKey::Num0), &c),
-        Some(cmd::VIEW_RESET)
-    );
-    assert_eq!(
-        editor_key_action(&plain(EdKey::F1), &c),
-        Some(cmd::HELP_SHORTCUTS)
-    );
-    assert_eq!(
-        editor_key_action(&plain(EdKey::Escape), &c),
-        Some(cmd::ESCAPE)
-    );
+    assert_eq!(key_action(&strg(EdKey::Z), &c), Some(cmd::EDIT_UNDO));
+    assert_eq!(key_action(&strg(EdKey::Num0), &c), Some(cmd::VIEW_RESET));
+    assert_eq!(key_action(&plain(EdKey::F1), &c), Some(cmd::HELP_SHORTCUTS));
+    assert_eq!(key_action(&plain(EdKey::Escape), &c), Some(cmd::ESCAPE));
     // Gegenprobe: eingeschaltet loesen alle sieben aus.
     for e in einzeltasten() {
-        assert!(editor_key_action(&e, &frei()).is_some(), "{e:?}");
+        assert!(key_action(&e, &frei()).is_some(), "{e:?}");
     }
 }
 
@@ -627,18 +633,18 @@ fn alle_mods() -> Vec<Mods> {
 
 #[test]
 fn tabelle_vollstaendig() {
-    // Alles, was editor_key_action ueber irgendeine Taste liefern kann.
+    // Alles, was key_action ueber irgendeine Taste liefern kann.
     let mut moeglich = BTreeSet::new();
     for &key in EdKey::ALL {
         for m in alle_mods() {
             for e in [druck(key, m), wiederholt(key, m), los(key, m)] {
-                if let Some(c) = editor_key_action(&e, &frei()) {
+                if let Some(c) = key_action(&e, &frei()) {
                     moeglich.insert(c);
                 }
             }
         }
     }
-    let tabelle = shortcut_table();
+    let tabelle = shortcut_table(Scope::Editor);
     let in_tabelle: BTreeSet<&str> = tabelle.iter().map(|r| r.command).collect();
     // Loslassen-Zeilen sind in ihre Druck-Zeile gefaltet.
     let gefaltet: BTreeSet<&str> = BINDINGS
@@ -719,28 +725,9 @@ fn befehls_ids() {
 }
 
 #[test]
-fn reservierte_kein_befehl() {
-    assert_eq!(editor_key_action(&plain(EdKey::P), &frei()), None);
-    assert_eq!(editor_key_action(&strg(EdKey::E), &frei()), None);
-    assert_eq!(RESERVED.len(), 2);
-    assert_eq!(RESERVED[0], (Chord::plain(EdKey::P), "N7 Presets"));
-    assert_eq!(RESERVED[1], (Chord::ctrl(EdKey::E), "N8 Export"));
-    for (chord, _) in RESERVED {
-        assert!(
-            BINDINGS.iter().all(|b| b.chord != chord),
-            "{chord:?} ist reserviert, steht aber in BINDINGS"
-        );
-        for m in alle_mods() {
-            let e = druck(chord.key, m);
-            assert_eq!(editor_key_action(&e, &frei()), None, "{e:?}");
-        }
-    }
-}
-
-#[test]
 fn andere_taste_nichts() {
     for m in alle_mods() {
-        assert_eq!(editor_key_action(&druck(EdKey::Other, m), &frei()), None);
+        assert_eq!(key_action(&druck(EdKey::Other, m), &frei()), None);
     }
 }
 
@@ -749,37 +736,30 @@ fn andere_taste_nichts() {
 #[test]
 fn r_schaltet_crop() {
     assert_eq!(
-        editor_key_action(&plain(EdKey::R), &frei()),
+        key_action(&plain(EdKey::R), &frei()),
         Some(cmd::GEOMETRY_CROP_TOGGLE)
     );
     // Nur ohne Modifikator: Strg/Umschalt/Alt+R loesen nichts aus.
     for m in alle_mods().into_iter().filter(|m| *m != Mods::default()) {
-        assert_eq!(
-            editor_key_action(&druck(EdKey::R, m), &frei()),
-            None,
-            "{m:?}"
-        );
+        assert_eq!(key_action(&druck(EdKey::R, m), &frei()), None, "{m:?}");
     }
     // Einzeltaste: abschaltbar und bei Regler-Fokus gesperrt (Sperrregel 4).
     let aus = KeyContext {
         single_keys_enabled: false,
         ..frei()
     };
-    assert_eq!(editor_key_action(&plain(EdKey::R), &aus), None);
+    assert_eq!(key_action(&plain(EdKey::R), &aus), None);
     let regler = KeyContext {
         slider_focused: true,
         ..frei()
     };
-    assert_eq!(editor_key_action(&plain(EdKey::R), &regler), None);
+    assert_eq!(key_action(&plain(EdKey::R), &regler), None);
     // Ein Umschalter feuert nicht bei Tastenwiederholung, Loslassen tut nichts.
     assert_eq!(
-        editor_key_action(&wiederholt(EdKey::R, Mods::default()), &frei()),
+        key_action(&wiederholt(EdKey::R, Mods::default()), &frei()),
         None
     );
-    assert_eq!(
-        editor_key_action(&los(EdKey::R, Mods::default()), &frei()),
-        None
-    );
+    assert_eq!(key_action(&los(EdKey::R, Mods::default()), &frei()), None);
 }
 
 #[test]
@@ -788,7 +768,7 @@ fn r_nicht_bei_texteingabe() {
         text_input: true,
         ..frei()
     };
-    assert_eq!(editor_key_action(&plain(EdKey::R), &c), None);
+    assert_eq!(key_action(&plain(EdKey::R), &c), None);
     for c in [
         KeyContext {
             modal_open: true,
@@ -799,25 +779,25 @@ fn r_nicht_bei_texteingabe() {
             ..frei()
         },
     ] {
-        assert_eq!(editor_key_action(&plain(EdKey::R), &c), None, "{c:?}");
+        assert_eq!(key_action(&plain(EdKey::R), &c), None, "{c:?}");
     }
 }
 
 #[test]
 fn r_nicht_ohne_bearbeitbares_bild() {
-    assert_eq!(editor_key_action(&plain(EdKey::R), &leer()), None);
+    assert_eq!(key_action(&plain(EdKey::R), &leer()), None);
     let he = KeyContext {
         editable: false,
         ..frei()
     };
-    assert_eq!(editor_key_action(&plain(EdKey::R), &he), None);
+    assert_eq!(key_action(&plain(EdKey::R), &he), None);
     // Viewport-Fokus ist kein Tor.
     let ohne_fokus = KeyContext {
         viewport_focused: false,
         ..frei()
     };
     assert_eq!(
-        editor_key_action(&plain(EdKey::R), &ohne_fokus),
+        key_action(&plain(EdKey::R), &ohne_fokus),
         Some(cmd::GEOMETRY_CROP_TOGGLE)
     );
 }
@@ -825,10 +805,10 @@ fn r_nicht_ohne_bearbeitbares_bild() {
 #[test]
 fn r_nicht_reserviert() {
     assert!(
-        RESERVED.iter().all(|(c, _)| c.key != EdKey::R),
+        RESERVED.iter().all(|(_, c, _)| c.key != EdKey::R),
         "R steht noch in RESERVED"
     );
-    assert!(RESERVED.iter().all(|(_, grund)| !grund.contains("N4")));
+    assert!(RESERVED.iter().all(|(_, _, grund)| !grund.contains("N4")));
     let r: Vec<_> = BINDINGS
         .iter()
         .filter(|b| b.chord == Chord::plain(EdKey::R))
@@ -854,11 +834,512 @@ fn esc_reihenfolge_mit_crop() {
 
 #[test]
 fn hilfe_zeigt_r() {
-    let tabelle = shortcut_table();
+    let tabelle = shortcut_table(Scope::Editor);
     let zeile = tabelle
         .iter()
         .find(|r| r.command == cmd::GEOMETRY_CROP_TOGGLE)
         .expect("Zeile fuer Beschneiden fehlt");
     assert_eq!(zeile.keys, "R");
     assert!(zeile.condition.contains("Einzeltaste"), "{zeile:?}");
+}
+
+// ----- N6: Scopes Editor/Bibliothek (Spec N6 „Tastenbelegung“, Plan Task 11) -----
+
+#[test]
+fn bibliothek_tasten() {
+    let c = bib();
+    let erwartet: [(KeyEvent, &str); 23] = [
+        (plain(EdKey::Num0), cmd::LIBRARY_RATE_0),
+        (plain(EdKey::Num1), cmd::LIBRARY_RATE_1),
+        (plain(EdKey::Num2), cmd::LIBRARY_RATE_2),
+        (plain(EdKey::Num3), cmd::LIBRARY_RATE_3),
+        (plain(EdKey::Num4), cmd::LIBRARY_RATE_4),
+        (plain(EdKey::Num5), cmd::LIBRARY_RATE_5),
+        (plain(EdKey::Num6), cmd::LIBRARY_LABEL_RED),
+        (plain(EdKey::Num7), cmd::LIBRARY_LABEL_YELLOW),
+        (plain(EdKey::Num8), cmd::LIBRARY_LABEL_GREEN),
+        (plain(EdKey::Num9), cmd::LIBRARY_LABEL_BLUE),
+        (plain(EdKey::P), cmd::LIBRARY_FLAG_PICK),
+        (plain(EdKey::X), cmd::LIBRARY_FLAG_REJECT),
+        (plain(EdKey::U), cmd::LIBRARY_FLAG_NONE),
+        (plain(EdKey::E), cmd::LIBRARY_OPEN_EDITOR),
+        (plain(EdKey::Enter), cmd::LIBRARY_OPEN_EDITOR),
+        (plain(EdKey::Space), cmd::LIBRARY_TOGGLE_SELECT),
+        (strg(EdKey::A), cmd::LIBRARY_SELECT_ALL),
+        (plain(EdKey::F5), cmd::LIBRARY_RESCAN),
+        (
+            druck(EdKey::I, mods(true, true, false)),
+            cmd::IMPORT_ADD_FOLDER,
+        ),
+        (druck(EdKey::K, mods(true, true, false)), cmd::IMPORT_CARD),
+        (plain(EdKey::Escape), cmd::ESCAPE),
+        (umschalt(EdKey::Questionmark), cmd::HELP_SHORTCUTS),
+        (plain(EdKey::F1), cmd::HELP_SHORTCUTS),
+    ];
+    for (e, id) in erwartet {
+        assert_eq!(key_action(&e, &c), Some(id), "{e:?}");
+    }
+    // Taste 3 setzt die Bewertung (kein Umschalten, das macht die App nie).
+    assert_eq!(
+        key_action(&plain(EdKey::Num3), &c),
+        Some("builtin.library.rate_3")
+    );
+    // Web: key.toLowerCase(), Umschalt+P ist auch „Ausgewählt“; Umschalt+3
+    // liefert im Web ein anderes Zeichen (§ bzw. #) und damit nichts.
+    assert_eq!(
+        key_action(&umschalt(EdKey::P), &c),
+        Some(cmd::LIBRARY_FLAG_PICK)
+    );
+    assert_eq!(key_action(&umschalt(EdKey::Num3), &c), None);
+    assert_eq!(key_action(&strg(EdKey::P), &c), None);
+    assert_eq!(
+        key_action(&druck(EdKey::Num3, mods(false, false, true)), &c),
+        None
+    );
+    // Z (und C, keine eigene Taste) bleiben in der Bibliothek frei (N7), G gilt nur im Editor.
+    for k in [EdKey::Z, EdKey::G, EdKey::R, EdKey::Backslash, EdKey::Other] {
+        assert_eq!(key_action(&plain(k), &c), None, "{k:?}");
+    }
+    // Editor-Befehle wirken in der Bibliothek nicht.
+    for e in [
+        strg(EdKey::Z),
+        strg(EdKey::Num0),
+        plain(EdKey::ArrowLeft),
+        umschalt(EdKey::ArrowLeft),
+        plain(EdKey::Plus),
+    ] {
+        assert_eq!(
+            key_action(
+                &e,
+                &KeyContext {
+                    view: Scope::Library,
+                    ..frei()
+                }
+            ),
+            None,
+            "{e:?}"
+        );
+    }
+    // Im Editor-Scope: 0 = alles zuruecksetzen, 3 nichts, G zur Bibliothek.
+    assert_eq!(
+        key_action(&plain(EdKey::Num0), &frei()),
+        Some(cmd::EDIT_RESET_ALL)
+    );
+    assert_eq!(key_action(&plain(EdKey::Num3), &frei()), None);
+    assert_eq!(
+        key_action(&plain(EdKey::G), &frei()),
+        Some(cmd::VIEW_LIBRARY)
+    );
+    assert_eq!(key_action(&plain(EdKey::Enter), &frei()), None);
+    assert_eq!(key_action(&plain(EdKey::Space), &frei()), None);
+    assert_eq!(key_action(&strg(EdKey::A), &frei()), None);
+    assert_eq!(key_action(&plain(EdKey::F5), &frei()), None);
+    // Strg+O gilt in beiden Ansichten.
+    assert_eq!(key_action(&strg(EdKey::O), &c), Some(cmd::FILE_OPEN));
+}
+
+#[test]
+fn bibliothek_wirkung_wie_library_key_action() {
+    // Jede Einzeltaste der Bibliothek liefert nur dann eine ID, wenn die
+    // vektorgepruefte Zuordnung dieselbe Wirkung meldet.
+    let c = bib();
+    for b in BINDINGS
+        .iter()
+        .filter(|b| b.scope == Scope::Library && b.gate.single_key)
+    {
+        let e = ereignis_fuer(b.chord, b.trigger);
+        assert_eq!(key_action(&e, &c), Some(b.command), "{:?}", b.chord);
+        let key = match b.chord.key {
+            EdKey::Enter => "Enter".to_string(),
+            k => k.label_de().to_lowercase(),
+        };
+        let wirkung = library_key_action(&KeyInput {
+            key: &key,
+            alt: false,
+            ctrl: false,
+            meta: false,
+        })
+        .unwrap_or_else(|| panic!("{key}: library_key_action ohne Wirkung"));
+        assert!(
+            !matches!(wirkung, LibraryKeyAction::Compare | LibraryKeyAction::Zoom),
+            "{key}: N7"
+        );
+    }
+}
+
+#[test]
+fn enter_durch_sperre() {
+    let aus = KeyContext {
+        single_keys_enabled: false,
+        ..bib()
+    };
+    for k in [EdKey::Enter, EdKey::E, EdKey::Num3, EdKey::P, EdKey::Num6] {
+        assert_eq!(key_action(&plain(k), &aus), None, "{k:?}");
+    }
+    assert_eq!(key_action(&umschalt(EdKey::Questionmark), &aus), None);
+    for c in [
+        KeyContext {
+            popup_open: true,
+            ..bib()
+        },
+        KeyContext {
+            modal_open: true,
+            ..bib()
+        },
+        KeyContext {
+            text_input: true,
+            ..bib()
+        },
+    ] {
+        assert_eq!(key_action(&plain(EdKey::Enter), &c), None, "{c:?}");
+    }
+    // Regler, Knopf, Checkbox sperren nicht (`isTypingTarget`).
+    let regler = KeyContext {
+        slider_focused: true,
+        ..bib()
+    };
+    assert_eq!(
+        key_action(&plain(EdKey::Enter), &regler),
+        Some(cmd::LIBRARY_OPEN_EDITOR)
+    );
+    // Leertaste ist wie im Web keine Einzeltaste (`onTileKey` vor `onImageKey`).
+    assert_eq!(
+        key_action(&plain(EdKey::Space), &aus),
+        Some(cmd::LIBRARY_TOGGLE_SELECT)
+    );
+    // Kein Doppel-Oeffnen bei gehaltener Taste.
+    assert_eq!(
+        key_action(&wiederholt(EdKey::Enter, Mods::default()), &bib()),
+        None
+    );
+}
+
+#[test]
+fn bibliothek_tasten_nur_mit_kachelfokus() {
+    // Web `LibraryGrid.tsx:85`: `event.target !== event.currentTarget` -> return.
+    // Leertaste/Enter auf Knopf, Checkbox oder Filter behalten ihre eigene
+    // Wirkung, Ziffern auf einem anderen Widget bewerten kein Bild.
+    let ohne = KeyContext {
+        tile_focused: false,
+        ..bib()
+    };
+    for k in [
+        EdKey::Space,
+        EdKey::Enter,
+        EdKey::E,
+        EdKey::Num0,
+        EdKey::Num3,
+        EdKey::Num6,
+        EdKey::P,
+        EdKey::X,
+        EdKey::U,
+    ] {
+        assert_eq!(key_action(&plain(k), &ohne), None, "{k:?}");
+    }
+    // Mit Kachelfokus der Befehl.
+    assert_eq!(
+        key_action(&plain(EdKey::Space), &bib()),
+        Some(cmd::LIBRARY_TOGGLE_SELECT)
+    );
+    assert_eq!(
+        key_action(&plain(EdKey::Enter), &bib()),
+        Some(cmd::LIBRARY_OPEN_EDITOR)
+    );
+    assert_eq!(
+        key_action(&plain(EdKey::Num3), &bib()),
+        Some(cmd::LIBRARY_RATE_3)
+    );
+    assert_eq!(
+        key_action(&plain(EdKey::P), &bib()),
+        Some(cmd::LIBRARY_FLAG_PICK)
+    );
+    // Ohne Fokusbedingung (Spec-Tabelle): Esc, Strg+A, F5, Import, Hilfe.
+    for (e, id) in [
+        (plain(EdKey::Escape), cmd::ESCAPE),
+        (strg(EdKey::A), cmd::LIBRARY_SELECT_ALL),
+        (plain(EdKey::F5), cmd::LIBRARY_RESCAN),
+        (
+            druck(EdKey::I, mods(true, true, false)),
+            cmd::IMPORT_ADD_FOLDER,
+        ),
+        (umschalt(EdKey::Questionmark), cmd::HELP_SHORTCUTS),
+        (plain(EdKey::F1), cmd::HELP_SHORTCUTS),
+    ] {
+        assert_eq!(key_action(&e, &ohne), Some(id), "{e:?}");
+    }
+    // Die Hilfe-Bedingung dieser Zeilen nennt den Fokus.
+    for b in BINDINGS.iter().filter(|b| b.gate.need == Need::TileFocused) {
+        assert_eq!(b.scope, Scope::Library, "{:?}", b.chord);
+        assert!(b.condition_de.contains("fokussiert"), "{:?}", b.chord);
+    }
+    let anzahl = BINDINGS
+        .iter()
+        .filter(|b| b.gate.need == Need::TileFocused)
+        .count();
+    // Leertaste, 0-9, P/X/U, E, Enter.
+    assert_eq!(anzahl, 16);
+}
+
+#[test]
+fn strg_a_nicht_in_texteingabe() {
+    let text = KeyContext {
+        text_input: true,
+        ..bib()
+    };
+    assert_eq!(key_action(&strg(EdKey::A), &text), None);
+    let aus = KeyContext {
+        single_keys_enabled: false,
+        ..bib()
+    };
+    assert_eq!(
+        key_action(&strg(EdKey::A), &aus),
+        Some(cmd::LIBRARY_SELECT_ALL)
+    );
+    assert_eq!(key_action(&plain(EdKey::A), &bib()), None);
+    assert_eq!(key_action(&strg(EdKey::A), &frei()), None);
+}
+
+#[test]
+fn konfliktfrei_je_scope() {
+    // Je Ansicht passt auf jede Taste mit jeden Modifikatoren hoechstens ein
+    // Befehl (Druck-Zeilen), und kein reservierter Akkord ist belegt.
+    for view in [Scope::Editor, Scope::Library] {
+        for &key in EdKey::ALL {
+            for m in alle_mods() {
+                let befehle: BTreeSet<&str> = BINDINGS
+                    .iter()
+                    .filter(|b| b.trigger != Trigger::Release && gilt_in(b, view))
+                    .filter(|b| b.chord.matches(key, m))
+                    .map(|b| b.command)
+                    .collect();
+                assert!(befehle.len() <= 1, "{view:?} {key:?} {m:?}: {befehle:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn hilfe_je_ansicht() {
+    let bib_tab = shortcut_table(Scope::Library);
+    let ed_tab = shortcut_table(Scope::Editor);
+    let keys = |t: &[lumen_core::editor::keys::ShortcutRow]| -> Vec<String> {
+        t.iter().map(|r| r.keys.clone()).collect()
+    };
+    let b = keys(&bib_tab);
+    let e = keys(&ed_tab);
+    for k in [
+        "0\u{2013}5",
+        "6\u{2013}9",
+        "P",
+        "X",
+        "U",
+        "E oder Enter",
+        "Esc",
+        "Leertaste",
+        "Strg+A",
+        "F5",
+    ] {
+        assert!(b.iter().any(|x| x == k), "Bibliothek ohne {k}: {b:?}");
+    }
+    assert!(!b.iter().any(|x| x == "G"), "G in der Bibliothek: {b:?}");
+    assert!(e.iter().any(|x| x == "G"), "G fehlt im Editor: {e:?}");
+    assert!(e.iter().any(|x| x == "0"), "0 fehlt im Editor: {e:?}");
+    assert!(!e.iter().any(|x| x.contains('\u{2013}')), "{e:?}");
+    // Familienzeile: Befehl = erstes Mitglied, Familie bekannt.
+    let r = bib_tab.iter().find(|r| r.keys == "0\u{2013}5").unwrap();
+    assert_eq!(r.command, cmd::LIBRARY_RATE_0);
+    assert_eq!(help_family(r.command).unwrap().len(), 6);
+    assert_eq!(help_family(cmd::LIBRARY_LABEL_BLUE).unwrap().len(), 4);
+    assert_eq!(help_family(cmd::LIBRARY_FLAG_PICK), None);
+    // Esc: je Ansicht eigene Bedingung.
+    let esc_b = bib_tab.iter().find(|r| r.command == cmd::ESCAPE).unwrap();
+    let esc_e = ed_tab.iter().find(|r| r.command == cmd::ESCAPE).unwrap();
+    assert_eq!(esc_b.keys, "Esc");
+    assert_eq!(esc_e.keys, "Esc");
+    assert_ne!(esc_b.condition, esc_e.condition);
+    // Hilfe ist in beiden Ansichten erreichbar.
+    assert!(bib_tab.iter().any(|r| r.command == cmd::HELP_SHORTCUTS));
+    assert!(ed_tab.iter().any(|r| r.command == cmd::HELP_SHORTCUTS));
+}
+
+#[test]
+fn tabelle_vollstaendig_bibliothek() {
+    let mut moeglich = BTreeSet::new();
+    for &key in EdKey::ALL {
+        for m in alle_mods() {
+            for e in [druck(key, m), wiederholt(key, m), los(key, m)] {
+                if let Some(c) = key_action(&e, &bib()) {
+                    moeglich.insert(c);
+                }
+            }
+        }
+    }
+    let tabelle = shortcut_table(Scope::Library);
+    for c in &moeglich {
+        let schluessel = help_family(c).map_or(*c, |f| f[0]);
+        assert!(
+            tabelle.iter().any(|r| r.command == schluessel) || *c == cmd::VIEW_BYPASS_OFF,
+            "{c} fehlt in der Bibliotheks-Hilfe"
+        );
+    }
+    for c in [
+        cmd::LIBRARY_TOGGLE_SELECT,
+        cmd::LIBRARY_RATE_0,
+        cmd::LIBRARY_RATE_5,
+        cmd::LIBRARY_LABEL_RED,
+        cmd::LIBRARY_LABEL_BLUE,
+        cmd::LIBRARY_FLAG_PICK,
+        cmd::LIBRARY_FLAG_REJECT,
+        cmd::LIBRARY_FLAG_NONE,
+        cmd::LIBRARY_OPEN_EDITOR,
+        cmd::LIBRARY_SELECT_ALL,
+        cmd::LIBRARY_RESCAN,
+        cmd::IMPORT_ADD_FOLDER,
+        cmd::IMPORT_CARD,
+        cmd::ESCAPE,
+        cmd::HELP_SHORTCUTS,
+    ] {
+        assert!(moeglich.contains(c), "{c} ueber keine Taste erreichbar");
+    }
+}
+
+#[test]
+fn enter_ist_loupe_wird_editor() {
+    // Ruling 12: die vektorgepruefte Zuordnung bleibt (Enter = Lupe), N6
+    // bildet Lupe auf den Editor ab (A21).
+    let enter = KeyInput {
+        key: "Enter",
+        alt: false,
+        ctrl: false,
+        meta: false,
+    };
+    assert_eq!(library_key_action(&enter), Some(LibraryKeyAction::Loupe));
+    assert_eq!(
+        key_action(&plain(EdKey::Enter), &bib()),
+        Some(cmd::LIBRARY_OPEN_EDITOR)
+    );
+}
+
+#[test]
+fn esc_ohne_fokusbedingung() {
+    for c in [
+        bib(),
+        KeyContext {
+            slider_focused: true,
+            ..bib()
+        },
+        KeyContext {
+            viewport_focused: true,
+            has_image: true,
+            ..bib()
+        },
+        KeyContext {
+            popup_open: true,
+            ..bib()
+        },
+        KeyContext {
+            modal_open: true,
+            ..bib()
+        },
+        KeyContext {
+            single_keys_enabled: false,
+            ..bib()
+        },
+    ] {
+        assert_eq!(
+            key_action(&plain(EdKey::Escape), &c),
+            Some(cmd::ESCAPE),
+            "{c:?}"
+        );
+    }
+}
+
+#[test]
+fn reserviert_je_scope() {
+    assert_eq!(RESERVED.len(), 2);
+    assert_eq!(
+        RESERVED[0],
+        (Scope::Editor, Chord::plain(EdKey::P), "N7 Presets")
+    );
+    assert_eq!(
+        RESERVED[1],
+        (Scope::Global, Chord::ctrl(EdKey::E), "N8 Export")
+    );
+    // P: im Editor reserviert, in der Bibliothek „Ausgewählt“.
+    assert_eq!(key_action(&plain(EdKey::P), &frei()), None);
+    assert_eq!(
+        key_action(&plain(EdKey::P), &bib()),
+        Some(cmd::LIBRARY_FLAG_PICK)
+    );
+    for &(scope, chord, _) in RESERVED {
+        for view in [Scope::Editor, Scope::Library] {
+            if scope != Scope::Global && scope != view {
+                continue;
+            }
+            assert!(
+                BINDINGS
+                    .iter()
+                    .filter(|b| gilt_in(b, view))
+                    .all(|b| !b.chord.matches(chord.key, chord.mods)),
+                "{chord:?} ist in {view:?} reserviert, steht aber in BINDINGS"
+            );
+            let c = KeyContext { view, ..frei() };
+            assert_eq!(
+                key_action(&druck(chord.key, chord.mods), &c),
+                None,
+                "{view:?} {chord:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn befehls_ids_n6() {
+    assert_eq!(cmd::LIBRARY_TOGGLE_SELECT, "builtin.library.toggle_select");
+    assert_eq!(cmd::LIBRARY_RATE_0, "builtin.library.rate_0");
+    assert_eq!(cmd::LIBRARY_RATE_5, "builtin.library.rate_5");
+    assert_eq!(cmd::LIBRARY_LABEL_RED, "builtin.library.label_red");
+    assert_eq!(cmd::LIBRARY_LABEL_YELLOW, "builtin.library.label_yellow");
+    assert_eq!(cmd::LIBRARY_LABEL_GREEN, "builtin.library.label_green");
+    assert_eq!(cmd::LIBRARY_LABEL_BLUE, "builtin.library.label_blue");
+    assert_eq!(cmd::LIBRARY_FLAG_PICK, "builtin.library.flag_pick");
+    assert_eq!(cmd::LIBRARY_FLAG_REJECT, "builtin.library.flag_reject");
+    assert_eq!(cmd::LIBRARY_FLAG_NONE, "builtin.library.flag_none");
+    assert_eq!(cmd::LIBRARY_OPEN_EDITOR, "builtin.library.open_editor");
+    assert_eq!(cmd::LIBRARY_SELECT_ALL, "builtin.library.select_all");
+    assert_eq!(cmd::LIBRARY_RESCAN, "builtin.library.rescan");
+    assert_eq!(
+        cmd::LIBRARY_REMOVE_SELECTED,
+        "builtin.library.remove_selected"
+    );
+    assert_eq!(
+        cmd::LIBRARY_REBUILD_THUMBS,
+        "builtin.library.rebuild_thumbs"
+    );
+    assert_eq!(
+        cmd::LIBRARY_TOGGLE_XMP_WRITE,
+        "builtin.library.toggle_xmp_write"
+    );
+    assert_eq!(cmd::IMPORT_ADD_FOLDER, "builtin.import.add_folder");
+    assert_eq!(cmd::IMPORT_CARD, "builtin.import.card");
+    assert_eq!(cmd::VIEW_LIBRARY, "builtin.view.library");
+    assert_eq!(cmd::VIEW_EDITOR, "builtin.view.editor");
+    assert_eq!(cmd::ESCAPE, "builtin.escape");
+    assert_eq!(
+        cmd::LIBRARY_RATE,
+        [
+            "builtin.library.rate_0",
+            "builtin.library.rate_1",
+            "builtin.library.rate_2",
+            "builtin.library.rate_3",
+            "builtin.library.rate_4",
+            "builtin.library.rate_5",
+        ]
+    );
+}
+
+#[test]
+fn kontext_standard_ist_editor() {
+    assert_eq!(KeyContext::default().view, Scope::Editor);
+    assert_eq!(Scope::default(), Scope::Editor);
 }

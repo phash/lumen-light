@@ -43,6 +43,9 @@ ui_strings! {
         \n\
         PFAD            Bild öffnen; bei einem Ordner das erste Bild darin\n\
         --selftest PFAD Selbsttest mit diesem Bild, Ergebnis in selftest.json\n\
+        --selftest-catalog ORDNER\n\
+        \x20               Katalog-Selbsttest (Import dieses Ordners, Karte,\n\
+        \x20               XMP, Watcher), Ergebnis in catalog-selftest.json\n\
         --version       Version anzeigen\n\
         --help          Diese Hilfe anzeigen\n";
     /// stderr: mehrere Pfade, danach der geoeffnete Pfad.
@@ -52,6 +55,7 @@ ui_strings! {
     /// Trenner in Aufzaehlungen.
     LIST_SEPARATOR = ", ";
     CLI_SELFTEST_NEEDS_PATH = "--selftest braucht einen Pfad zu einem Bild.";
+    CLI_SELFTEST_CATALOG_NEEDS_PATH = "--selftest-catalog braucht einen Ordner.";
     /// Unbekannte Option, danach die Option.
     CLI_UNKNOWN_OPTION_PREFIX = "Unbekannte Option: ";
     CLI_SEE_HELP = "Hilfe: lumen --help";
@@ -76,6 +80,8 @@ ui_strings! {
     // ----- Befehlstitel (Befehlsbus, Hilfe-Dialog) -----
     // Befehle mit Menueeintrag tragen dessen Text (MENU_*) als Titel.
     CMD_ESCAPE = "Schließen";
+    CMD_VIEW_LIBRARY = "Zur Bibliothek";
+    CMD_VIEW_EDITOR = "Zum Editor";
     CMD_BYPASS_ON = "Original anzeigen";
     CMD_BYPASS_OFF = "Original ausblenden";
     CMD_ZOOM_IN = "Vergrößern";
@@ -371,6 +377,8 @@ ui_strings! {
 
     // ----- Dateidialog -----
     DIALOG_TITLE = "Bild öffnen";
+    /// Ordnerwahl „Ordner hinzufügen …“ (N6 Task 15).
+    DIALOG_FOLDER_TITLE = "Ordner zum Katalog hinzufügen";
     DIALOG_FILTER_IMAGES = "Bilder";
     DIALOG_FILTER_ALL = "Alle Dateien";
 
@@ -404,4 +412,322 @@ ui_strings! {
     ABOUT_LIBRAW = "RAW-Dekodierung: LibRaw (LGPL-2.1)";
     ABOUT_FONTS = "Schriften: Noto Sans, Noto Sans Mono, Noto Sans Symbols und Noto Sans Symbols 2 \
         (SIL Open Font License 1.1, Lizenztext in OFL.txt)";
+
+    // ----- Hauptansicht und Katalog (N6) -----
+    /// Umschalter oben (`view-library`/`view-editor`).
+    VIEW_TAB_LIBRARY = "Bibliothek";
+    VIEW_TAB_EDITOR = "Editor";
+    /// Ueberschrift der Bibliothek (`library-heading`).
+    LIBRARY_HEADING = "Bibliothek";
+    /// Bis zur ersten Antwort des Katalogs (`library-loading`).
+    LIBRARY_LOADING = "Lädt …";
+    CATALOG_LOCKED = "Lumen läuft bereits mit diesem Katalog. Bitte das andere Fenster verwenden.";
+    CATALOG_NEWER = "Der Katalog stammt aus einer neueren Lumen-Version und kann nicht geöffnet werden.";
+    CATALOG_FOREIGN = "Die Datei ist kein Lumen-Katalog.";
+    /// „… Sicherung: /pfad/catalog-v1-….sqlite“, danach der Pfad.
+    CATALOG_MIGRATION_FAILED_PREFIX = "Die Aktualisierung des Katalogs ist gescheitert und wurde zurückgenommen. Sicherung: ";
+    /// Andere Fehler beim Öffnen, danach der Grund.
+    CATALOG_OPEN_FAILED_PREFIX = "Der Katalog konnte nicht geöffnet werden: ";
+    CATALOG_CORRUPT = "Der Katalog ist beschädigt.";
+    CATALOG_CORRUPT_HINT = "Bearbeitungen kommen beim erneuten Import aus den .lumen-Dateien zurück.";
+    CATALOG_RESTORE_BACKUP = "Letzte Sicherung wiederherstellen";
+    CATALOG_RECREATE = "Neuen Katalog anlegen";
+
+    // ----- Meta-Steuerung der Bibliothek (N6 Task 13, `MetaControls.tsx`) -----
+    /// Gruppe der Sterne.
+    META_RATING_GROUP = "Bewertung";
+    META_STAR_FILLED = "★";
+    META_STAR_EMPTY = "☆";
+    /// Tooltip am aktuellen Stern: „3 Sterne – erneut klicken entfernt“.
+    META_STAR_AGAIN_SUFFIX = " – erneut klicken entfernt";
+    /// Null-Knopf der Stapelleiste (`{prefix}-star-0`).
+    META_STAR_CLEAR = "Keine Sterne";
+    /// Name des Ausloesers „Farblabel: Rot“, danach der Labelname.
+    META_LABEL_TRIGGER_PREFIX = "Farblabel: ";
+    META_LABEL_TRIGGER_NONE = "Farblabel: keins";
+    /// Tooltip „Farblabel Rot“, danach der Labelname.
+    META_LABEL_TOOLTIP_PREFIX = "Farblabel ";
+    /// Tooltip ohne Label und Name des Menues.
+    META_LABEL_CHOOSE = "Farblabel wählen";
+    META_LABEL_NONE = "Keins";
+    /// Gruppe der Markierungs-Knoepfe.
+    META_FLAG_GROUP = "Markierung";
+    META_FLAG_GLYPH = "⚑";
+    META_REJECT_GLYPH = "✖";
+    META_PICK_TOOLTIP = "Als ausgewählt markieren";
+    META_REJECT_TOOLTIP = "Als abgelehnt markieren";
+    /// Knopf der Stapelleiste (`{prefix}-unflag`).
+    META_UNFLAG = "Markierung entfernen";
+
+    // ----- Raster und Liste (N6 Task 14, `LibraryGrid.tsx`, `LibraryList.tsx`) -----
+    /// Name von `image-grid` und `image-list`.
+    LIBRARY_GRID_LABEL = "Bilder";
+    /// Dateiname in Anfuehrungszeichen: „ + Name + Suffix.
+    QUOTE_OPEN = "„";
+    /// „„name“ auswählen“ (Checkbox).
+    IMAGE_SELECT_SUFFIX = "“ auswählen";
+    /// Knopf der Kachel (`image-edit-{id}`, kompakt).
+    IMAGE_EDIT_COMPACT = "Bearbeiten";
+    /// Name des kompakten Knopfs: „„name“ im Editor öffnen“.
+    IMAGE_EDIT_NAME_SUFFIX = "“ im Editor öffnen";
+    /// Knopf der Listenzeile (`image-edit-{id}`).
+    IMAGE_EDIT_FULL = "Im Editor öffnen";
+    /// `image-delete-{id}` (O2 = a: nur aus dem Katalog).
+    IMAGE_DELETE = "Entfernen";
+    /// Name: „„name“ aus dem Katalog entfernen“.
+    IMAGE_DELETE_NAME_SUFFIX = "“ aus dem Katalog entfernen";
+    // Abzeichen der Kachel/Zeile.
+    BADGE_MISSING = "Fehlt";
+    BADGE_OFFLINE = "Offline";
+    BADGE_STALE = "Vorschau veraltet";
+    BADGE_SIDECAR_NEWER = "Bearbeitung aus neuerer Version";
+    BADGE_SIDECAR_UNREADABLE = "Bearbeitung nicht lesbar";
+    BADGE_FORMAT_UNKNOWN = "Format nicht erkannt";
+    BADGE_UNREADABLE = "Datei nicht lesbar";
+    BADGE_META_PENDING = "Metadaten folgen";
+    /// Kurztext bei Nikon HE/HE★, Name und Tooltip = `HE_NOTICE`.
+    BADGE_HE = "HE nicht unterstützt";
+    // Formatkuerzel des Platzhalters (`ImageThumb.tsx:4-11`).
+    THUMB_RAW = "RAW";
+    THUMB_JPG = "JPG";
+    THUMB_PNG = "PNG";
+    THUMB_TIFF = "TIFF";
+    THUMB_OTHER = "BILD";
+    /// „Änderung nicht gespeichert: <Grund>“ (`library-error`).
+    META_SAVE_FAILED_PREFIX = "Änderung nicht gespeichert: ";
+    /// Positionsansage „Bild 312 von 10 412“: Teile.
+    POSITION_PREFIX = "Bild ";
+    POSITION_MIDDLE = " von ";
+    /// Fehlender Wert in der Liste (`formatSize`).
+    NO_VALUE = "—";
+    /// Trenner der Listenangaben („25 MB · RAW“).
+    LIST_SEP = " · ";
+    LIST_ISO_PREFIX = "ISO ";
+    LIST_APERTURE_PREFIX = "f/";
+    LIST_EXPOSURE_SUFFIX = " s";
+    // Kompression in der Liste (Plugin-Spec Anhang, Kamera-Menue).
+    COMPRESSION_LOSSLESS = "Verlustfrei komprimiert";
+    COMPRESSION_LOSSY = "Verlustbehaftet komprimiert";
+    COMPRESSION_UNCOMPRESSED = "Unkomprimiert";
+    COMPRESSION_HE = "High Efficiency";
+    COMPRESSION_HE_STAR = "High Efficiency★";
+    // Befehle der Bibliothek (Hilfe-Tabelle, Bus).
+    CMD_LIBRARY_TOGGLE_SELECT = "Auswahl umschalten";
+    CMD_LIBRARY_RATE = "Bewertung setzen";
+    CMD_LIBRARY_LABEL = "Farblabel setzen";
+    CMD_LIBRARY_FLAG_PICK = "Als ausgewählt markieren";
+    CMD_LIBRARY_FLAG_REJECT = "Als abgelehnt markieren";
+    CMD_LIBRARY_FLAG_NONE = "Markierung entfernen";
+    CMD_LIBRARY_OPEN_EDITOR = "Im Editor öffnen";
+    CMD_LIBRARY_SELECT_ALL = "Alle auswählen";
+
+    // ----- Bibliothek: Leisten, Zustaende, Import (N6 Task 15) -----
+    // Filterleiste (`FilterBar.tsx`, Texte exakt wie im Web).
+    /// Name von `library-filter-bar`.
+    FILTER_BAR_LABEL = "Filter";
+    FILTER_RATING_CAPTION = "Bewertung";
+    FILTER_RATING_ALL = "Alle";
+    FILTER_RATING_1 = "ab 1 Stern";
+    FILTER_RATING_2 = "ab 2 Sternen";
+    FILTER_RATING_3 = "ab 3 Sternen";
+    FILTER_RATING_4 = "ab 4 Sternen";
+    FILTER_RATING_5 = "5 Sterne";
+    FILTER_LABEL_CAPTION = "Farblabel";
+    FILTER_LABEL_NONE = "Ohne Label";
+    FILTER_LABEL_NONE_TOOLTIP = "Bilder ohne Farblabel";
+    FILTER_FLAG_CAPTION = "Markierung";
+    FILTER_FLAG_ALL = "Alle";
+    FILTER_FLAG_PICK = "Ausgewählt";
+    FILTER_FLAG_NONE = "Ohne Markierung";
+    FILTER_FLAG_REJECT = "Abgelehnt";
+    FILTER_SORT_CAPTION = "Sortierung";
+    SORT_CREATED_DESC = "Neueste zuerst";
+    SORT_CREATED_ASC = "Älteste zuerst";
+    SORT_RATING_DESC = "Beste Bewertung";
+    SORT_NAME_ASC = "Dateiname A–Z";
+    FILTER_RESET = "Filter zurücksetzen";
+    /// Gruppe Raster/Liste.
+    VIEW_GROUP = "Ansicht";
+    VIEW_GRID = "Raster";
+    VIEW_LIST = "Liste";
+    /// Regler `library-tile-size` (A33).
+    TILE_SIZE = "Kachelgröße";
+    // Kopf der Bibliothek.
+    /// Zaehler: „1 Bild“ bzw. „10 412“ + „ Bilder“, gefiltert „37“ + „ von “ + „10 412“.
+    COUNT_ONE = "1 Bild";
+    COUNT_SUFFIX = " Bilder";
+    COUNT_OF = " von ";
+    /// Knopf `library-shortcuts-open` (`Library.tsx:394-407`).
+    SHORTCUTS_OPEN = "Tastenkürzel";
+    SHORTCUTS_KEY = "?";
+    // Quellenleiste.
+    SOURCES_TITLE = "Quellen";
+    /// Name von `library-sources-toggle`.
+    SOURCES_TOGGLE = "Quellen ein- oder ausblenden";
+    SOURCE_ALL = "Alle Fotos";
+    SOURCE_LAST_IMPORT = "Letzter Import";
+    SOURCE_MISSING = "Fehlende Dateien";
+    SOURCES_FOLDERS = "Ordner";
+    /// Hinter dem Ordnernamen bei ausgehaengtem Laufwerk.
+    FOLDER_OFFLINE_SUFFIX = " (offline)";
+    FOLDER_EXPAND = "Aufklappen";
+    FOLDER_COLLAPSE = "Zuklappen";
+    /// Menueknopf je Ordner: Zeichen und Name „Aktionen für „Fotos““.
+    FOLDER_MENU_GLYPH = "…";
+    FOLDER_MENU_PREFIX = "Aktionen für „";
+    QUOTE_CLOSE = "“";
+    FOLDER_RESCAN = "Neu einlesen";
+    FOLDER_REVEAL = "Im Dateimanager zeigen";
+    FOLDER_REMOVE = "Aus Katalog entfernen …";
+    /// Bestaetigung: „Ordner „Fotos“ mit 10 300 Bildern aus dem Katalog entfernen? …“.
+    FOLDER_REMOVE_PREFIX = "Ordner „";
+    FOLDER_REMOVE_MIDDLE = "“ mit ";
+    FOLDER_REMOVE_ONE_IMAGE = "1 Bild";
+    FOLDER_REMOVE_IMAGES_SUFFIX = " Bildern";
+    FOLDER_REMOVE_SUFFIX = " aus dem Katalog entfernen? Dateien und Bearbeitungsdateien bleiben auf der Platte. Bewertungen gehen verloren, wenn sie nicht in XMP stehen.";
+    REMOVE_CONFIRM = "Entfernen";
+    REMOVE_CANCEL = "Abbrechen";
+    IMPORT_FOLDER_OPEN = "Ordner hinzufügen …";
+    CARD_IMPORT_OPEN = "Von Karte importieren …";
+    // Stapelleiste (`Library.tsx`, `batch-meta`).
+    /// Gruppe „Auswahl (12) bewerten“.
+    BATCH_GROUP_PREFIX = "Auswahl (";
+    BATCH_GROUP_SUFFIX = ") bewerten";
+    BATCH_CAPTION = "Auswahl:";
+    BATCH_LABEL_TRIGGER = "Farblabel für Auswahl";
+    BATCH_CLEAR = "Auswahl aufheben";
+    /// Ansage nach Esc bzw. „Auswahl aufheben“.
+    SELECTION_CLEARED = "Auswahl aufgehoben";
+    // Leer-, Lade- und Fehlerzustaende.
+    LIBRARY_EMPTY = "Noch keine Bilder im Katalog.";
+    LIBRARY_FILTER_EMPTY = "Keine Bilder passen zu diesem Filter.";
+    LIBRARY_SOURCE_EMPTY = "In diesem Ordner sind keine Bilder.";
+    LIBRARY_RETRY = "Erneut versuchen";
+    /// Ladefehler (`library-error`), danach der Grund.
+    LIBRARY_LOAD_FAILED_PREFIX = "Bilder konnten nicht geladen werden: ";
+    HIDDEN_NOTICE_ONE = "1 importiertes Bild ist durch den Filter ausgeblendet.";
+    /// „12“ + dieser Text.
+    HIDDEN_NOTICE_SUFFIX = " importierte Bilder sind durch den Filter ausgeblendet.";
+    // Jobleiste.
+    /// Name von `job-bar`.
+    JOB_BAR_LABEL = "Laufende Aufgaben";
+    JOB_CANCEL = "Abbrechen";
+    /// Fortschritt „312/1 000“: Trenner.
+    JOB_PROGRESS_SEP = "/";
+    /// Fortschritt ohne bekannte Gesamtzahl.
+    JOB_PROGRESS_UNKNOWN = " …";
+    // Entfernen (O2 = a, A55).
+    IMAGE_DELETE_CONFIRM = "Aus Katalog entfernen?";
+    IMAGE_DELETE_CANCEL = "Abbrechen";
+    /// Menue „Bibliothek → Auswahl aus Katalog entfernen …“.
+    CMD_LIBRARY_REMOVE_SELECTED = "Auswahl aus Katalog entfernen …";
+    REMOVE_SELECTED_ONE = "1 Bild aus dem Katalog entfernen?";
+    /// „12“ + dieser Text.
+    REMOVE_SELECTED_SUFFIX = " Bilder aus dem Katalog entfernen?";
+    REMOVE_SELECTED_HINT = "Dateien, .lumen- und .xmp-Dateien bleiben auf der Platte.";
+    // Menue „Bibliothek“ und Import.
+    MENU_LIBRARY = "Bibliothek";
+    MENU_FILE_ADD_FOLDER = "Ordner hinzufügen …";
+    CMD_LIBRARY_RESCAN = "Neu einlesen";
+    /// Menue „Bibliothek → Vorschaubilder neu erzeugen“ (N6 Task 20).
+    CMD_LIBRARY_REBUILD_THUMBS = "Vorschaubilder neu erzeugen";
+    /// Menue-Haekchen (N6 Task 19, `import.xmp_write`).
+    CMD_LIBRARY_TOGGLE_XMP_WRITE = "Bewertungen in XMP schreiben";
+    /// Ablegen von Bilddateien: „1 Ordner wird …“ / „2“ + Suffix.
+    IMPORT_FOLDERS_ONE = "1 Ordner wird in den Katalog aufgenommen.";
+    IMPORT_FOLDERS_SUFFIX = " Ordner werden in den Katalog aufgenommen.";
+    IMPORT_ALREADY = "Dieser Ordner ist schon im Katalog. Er wird neu eingelesen.";
+    IMPORT_CARD_HINT = "Dateien auf der Karte werden nur verknüpft, nicht kopiert. Zum Kopieren „Von Karte importieren“ verwenden.";
+    IMPORT_CARD_LINK = "Trotzdem verknüpfen";
+    IMPORT_CARD_COPY = "Von Karte importieren";
+    /// „Import fertig: 1 000 Bilder, 3 übersprungen, 1 Fehler.“ in Teilen.
+    IMPORT_DONE_PREFIX = "Import fertig: ";
+    IMPORT_DONE_SKIPPED_SUFFIX = " übersprungen";
+    IMPORT_DONE_FAILED_SUFFIX = " Fehler";
+    IMPORT_DONE_END = ".";
+    IMPORT_UNSUPPORTED_ONE = "1 Datei mit nicht unterstütztem Namen übersprungen";
+    /// „3“ + dieser Text.
+    IMPORT_UNSUPPORTED_SUFFIX = " Dateien mit nicht unterstütztem Namen übersprungen";
+    /// Dialog `import-result`.
+    IMPORT_RESULT_TITLE = "Import: nicht alle Dateien gelesen";
+    /// „… und 12“ + „ weitere“.
+    IMPORT_RESULT_MORE_PREFIX = "… und ";
+    IMPORT_RESULT_MORE_SUFFIX = " weitere";
+    /// Trenner Pfad – Grund.
+    IMPORT_RESULT_SEP = " – ";
+    /// Ansage nach dem Entfernen: „1 Bild aus dem Katalog entfernt.“ / „12“ + Suffix.
+    REMOVED_ONE = "1 Bild aus dem Katalog entfernt.";
+    REMOVED_SUFFIX = " Bilder aus dem Katalog entfernt.";
+    // Bibliothek <-> Editor (N6 Task 16).
+    /// „Das Laufwerk „T7“ ist nicht verbunden.“ in Teilen.
+    VOLUME_OFFLINE_PREFIX = "Das Laufwerk „";
+    VOLUME_OFFLINE_SUFFIX = "“ ist nicht verbunden.";
+    /// Laufwerk ohne bekannten Namen.
+    VOLUME_UNKNOWN = "unbekannt";
+    FILE_MISSING = "Die Datei fehlt.";
+    /// Blaettern im Editor: „1 nicht verfügbares Bild übersprungen.“ /
+    /// „2“ + Suffix (A65).
+    NAV_SKIPPED_ONE = "1 nicht verfügbares Bild übersprungen.";
+    /// Watcher (N6 Task 18): Banner `watch-limit`.
+    WATCH_LIMIT = "Lumen kann nicht alle Ordner überwachen (Systemgrenze erreicht). Änderungen werden beim Zurückkehren ins Fenster abgeglichen.";
+    /// Verschiebe-Erkennung: „1 verschobenes Bild wiedergefunden.“ / „2“ +
+    /// Suffix.
+    MOVED_ONE = "1 verschobenes Bild wiedergefunden.";
+    MOVED_SUFFIX = " verschobene Bilder wiedergefunden.";
+    NAV_SKIPPED_SUFFIX = " nicht verfügbare Bilder übersprungen.";
+    CATALOG_ADD_FOLDER_NOTICE = "Dieses Bild ist nicht im Katalog.";
+    CATALOG_ADD_FOLDER = "Ordner in den Katalog aufnehmen";
+    // Kamera-Import (N6 Task 17).
+    /// Menue „Datei → Von Karte importieren …“ (`builtin.import.card`).
+    MENU_FILE_IMPORT_CARD = "Von Karte importieren …";
+    /// Banner „Speicherkarte „NIKON Z6_3“ erkannt.“ in Teilen.
+    CARD_DETECTED_PREFIX = "Speicherkarte „";
+    CARD_DETECTED_SUFFIX = "“ erkannt.";
+    CARD_DETECTED_IMPORT = "Importieren …";
+    CARD_DISMISS = "Ignorieren";
+    /// Quellenzeile „Karte (E:)“ / „Karte (NIKON Z6_3)“ in Teilen.
+    CARD_SOURCE_PREFIX = "Karte (";
+    CARD_SOURCE_SUFFIX = ")";
+    /// Dialog `card-import-dialog`.
+    CARD_DIALOG_TITLE = "Von Karte importieren";
+    /// Kopf „Karte: NIKON Z6_3 (E:) · 1 234 Fotos · 41,2 GB“ in Teilen.
+    CARD_HEADER_PREFIX = "Karte: ";
+    CARD_PLACE_PREFIX = " (";
+    CARD_PLACE_SUFFIX = ")";
+    /// Trenner der Zeilen (Mittelpunkt).
+    CARD_SEP = " · ";
+    /// „1 Foto“ / „12“ + „ Fotos“.
+    CARD_PHOTOS_ONE = "1 Foto";
+    CARD_PHOTOS_SUFFIX = " Fotos";
+    /// „41,2“ + „ GB“.
+    CARD_GB_SUFFIX = " GB";
+    CARD_TARGET_LABEL = "Ziel:";
+    CARD_TARGET_CHANGE = "Ändern …";
+    CARD_TARGET_NONE = "kein Zielordner";
+    CARD_FOLDER_PATTERN = "Ordner: JJJJ/JJJJ-MM-TT (nach Aufnahmedatum)";
+    CARD_GROUP_ALL = "Alle";
+    CARD_LIKELY_PRESENT = "vermutlich schon da";
+    CARD_FROM_MTIME = "Datum aus Dateizeit";
+    /// „Ausgewählt: 1 210 Fotos · 39,9 GB · frei am Ziel: 412 GB“ in Teilen.
+    CARD_SELECTED_PREFIX = "Ausgewählt: ";
+    CARD_FREE_PREFIX = "frei am Ziel: ";
+    /// Freier Platz noch unbekannt.
+    CARD_FREE_PENDING = "…";
+    CARD_FREE_UNKNOWN = "unbekannt";
+    CARD_SPACE_WARNING = "Am Ziel ist nicht genug Platz frei.";
+    /// „Aufnahmedaten werden gelesen“ + „ … “ + „312“ + „ von “ + „1 234“.
+    CARD_SCAN_LABEL = "Aufnahmedaten werden gelesen";
+    CARD_SCAN_DOTS = " … ";
+    /// „27“ + dieser Text; eine Datei: eigener Text.
+    CARD_OTHER_ONE = "1 andere Datei wird nicht importiert.";
+    CARD_OTHER_SUFFIX = " andere Dateien werden nicht importiert.";
+    CARD_START = "Importieren";
+    CARD_CANCEL = "Abbrechen";
+    /// „Die Karte wurde entfernt. “ + „312“ + „ Fotos sind importiert.“
+    CARD_REMOVED_PREFIX = "Die Karte wurde entfernt. ";
+    CARD_REMOVED_ONE = "1 Foto ist importiert.";
+    CARD_REMOVED_SUFFIX = " Fotos sind importiert.";
+    /// „2“ + dieser Text (A59).
+    CARD_DUP_UNCHECKED_ONE = "1 Foto kopiert, Duplikatprüfung nicht möglich (Laufwerk nicht verbunden).";
+    CARD_DUP_UNCHECKED_SUFFIX = " Fotos kopiert, Duplikatprüfung nicht möglich (Laufwerk nicht verbunden).";
 }

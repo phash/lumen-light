@@ -67,6 +67,31 @@ fn selftest_braucht_pfad() {
     assert!(a.paths.is_empty());
 }
 
+/// N6 Task 22: `--selftest-catalog ORDNER` (Katalog-Selbsttest ohne Fenster).
+#[test]
+fn selftest_catalog_argument() {
+    assert_eq!(
+        args(&["--selftest-catalog"]).unwrap_err(),
+        strings::CLI_SELFTEST_CATALOG_NEEDS_PATH
+    );
+    assert_eq!(
+        args(&["--selftest-catalog", "--version"]).unwrap_err(),
+        strings::CLI_SELFTEST_CATALOG_NEEDS_PATH
+    );
+    let a = args(&["--selftest-catalog", "C:\\lumen-ref"]).unwrap();
+    assert_eq!(a.selftest_catalog, Some(PathBuf::from("C:\\lumen-ref")));
+    assert_eq!(a.selftest, None);
+    assert!(a.paths.is_empty());
+    // Bild-Selbsttest und Katalog-Selbsttest getrennt.
+    let a = args(&["--selftest", "x.NEF"]).unwrap();
+    assert_eq!(a.selftest_catalog, None);
+    assert!(
+        strings::HELP_TEXT.contains("--selftest-catalog ORDNER"),
+        "{}",
+        strings::HELP_TEXT
+    );
+}
+
 /// Final-Review 2. Runde: `..` faellt weg, damit `lumen ../x.NEF` denselben
 /// Pfad (Sitzung, Autosave-Schluessel) hat wie derselbe Ordner im Dialog.
 #[test]

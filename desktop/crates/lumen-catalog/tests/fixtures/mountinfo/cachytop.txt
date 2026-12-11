@@ -1,0 +1,14 @@
+22 42 0:21 / /proc rw,nosuid,nodev,noexec,relatime shared:5 - proc proc rw
+23 42 0:22 / /sys rw,nosuid,nodev,noexec,relatime shared:6 - sysfs sysfs rw
+42 1 0:36 /@ / rw,noatime shared:1 - btrfs /dev/nvme0n1p2 rw,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=256,subvol=/@
+41 42 0:9 / /dev rw,nosuid shared:2 - devtmpfs devtmpfs rw,size=4096k,mode=755,inode64
+53 42 0:30 / /run rw,nosuid,nodev shared:12 - tmpfs tmpfs rw,size=2795104k,mode=755,inode64
+59 42 0:36 /@home /home rw,noatime shared:158 - btrfs /dev/nvme0n1p2 rw,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=257,subvol=/@home
+69 42 0:36 /@srv /srv rw,noatime shared:163 - btrfs /dev/nvme0n1p2 rw,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=259,subvol=/@srv
+74 42 0:57 / /tmp rw,noatime shared:168 - tmpfs tmpfs rw,inode64,huge=advise
+224 42 259:1 / /boot rw,relatime shared:188 - vfat /dev/nvme0n1p1 rw,fmask=0077,dmask=0077,codepage=437,iocharset=ascii,shortname=mixed,utf8,errors=remount-ro
+1189 53 0:7 net:[4026532984] /run/docker/netns/15705f11ef00 rw shared:1005 - nsfs nsfs rw
+1400 53 8:33 / /run/media/manuel/My\040Card rw,nosuid,nodev,relatime shared:1100 - exfat /dev/sdc1 rw,fmask=0022,dmask=0022,iocharset=utf8,errors=remount-ro
+1410 42 8:17 / /mnt/t7 rw,relatime shared:1110 - ext4 /dev/sdb1 rw
+1420 42 0:60 / /mnt/nas rw,relatime shared:1120 - nfs4 nas:/fotos rw,vers=4.2,rsize=1048576,wsize=1048576,hard,proto=tcp
+1430 42 0:61 / /mnt/smb rw,relatime shared:1130 - cifs //nas/fotos rw,vers=3.1.1

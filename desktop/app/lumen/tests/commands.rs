@@ -11,7 +11,7 @@ use lumen::ui::{self, HistoryAvail, Menu, MenuModel};
 use lumen_core::editor::keys::cmd;
 
 /// Alle `cmd`-Konstanten (lumen-core, Builder-Ruling 6).
-const ALLE: [&str; 30] = [
+const ALLE: [&str; 34] = [
     cmd::ESCAPE,
     cmd::EDIT_RESET_ALL,
     cmd::VIEW_BYPASS_ON,
@@ -42,6 +42,40 @@ const ALLE: [&str; 30] = [
     cmd::MASK_ADD_LINEAR,
     cmd::MASK_ADD_RADIAL,
     cmd::MASK_REMOVE_SELECTED,
+    // N6 (Plan N6 Task 11): Ansichtswechsel, Taste G.
+    cmd::VIEW_LIBRARY,
+    cmd::VIEW_EDITOR,
+    // N6 Task 15: „Datei → Ordner hinzufügen …“.
+    cmd::IMPORT_ADD_FOLDER,
+    // N6 Task 17: „Datei → Von Karte importieren …“.
+    cmd::IMPORT_CARD,
+];
+
+/// Menue „Bibliothek“ (Plan N6 Task 15/20): Kontext Bibliothek.
+const MENU_BIBLIOTHEK: [&str; 3] = [
+    cmd::LIBRARY_RESCAN,
+    cmd::LIBRARY_REMOVE_SELECTED,
+    cmd::LIBRARY_REBUILD_THUMBS,
+];
+
+/// Bibliotheks-Befehle (Plan N6 Task 14): ohne Menue, Kontext Bibliothek.
+const BIBLIOTHEK: [&str; 16] = [
+    cmd::LIBRARY_TOGGLE_SELECT,
+    cmd::LIBRARY_SELECT_ALL,
+    cmd::LIBRARY_OPEN_EDITOR,
+    cmd::LIBRARY_FLAG_PICK,
+    cmd::LIBRARY_FLAG_REJECT,
+    cmd::LIBRARY_FLAG_NONE,
+    cmd::LIBRARY_RATE_0,
+    cmd::LIBRARY_RATE_1,
+    cmd::LIBRARY_RATE_2,
+    cmd::LIBRARY_RATE_3,
+    cmd::LIBRARY_RATE_4,
+    cmd::LIBRARY_RATE_5,
+    cmd::LIBRARY_LABEL_RED,
+    cmd::LIBRARY_LABEL_YELLOW,
+    cmd::LIBRARY_LABEL_GREEN,
+    cmd::LIBRARY_LABEL_BLUE,
 ];
 
 /// Die N4-Befehle (Spec „Tastenbelegung“): ID, Titel, Menue.
@@ -81,6 +115,7 @@ fn env(selection: u32, editable: bool) -> CommandEnv {
         selection,
         editable,
         mask_counts: [0; 2],
+        card: false,
     }
 }
 
@@ -104,8 +139,39 @@ fn alle_builtins_registriert() {
         .iter()
         .chain(banner_cmd::ALL.iter())
         .chain(panel_cmd::ALL.iter())
+        .chain(BIBLIOTHEK.iter())
+        .chain(MENU_BIBLIOTHEK.iter())
+        .chain([cmd::LIBRARY_TOGGLE_XMP_WRITE].iter())
         .copied()
         .collect();
+    for id in MENU_BIBLIOTHEK {
+        let c = bus.get(id).unwrap();
+        assert_eq!(c.context, CommandContext::Library, "{id}");
+        assert_eq!(c.menu_path, Some(strings::MENU_LIBRARY), "{id}");
+    }
+    assert_eq!(
+        bus.get(cmd::IMPORT_ADD_FOLDER).unwrap().context,
+        CommandContext::Global
+    );
+    // XMP-Haekchen (Task 19): Einstellung im Menue „Bibliothek“, global.
+    let xmp = bus.get(cmd::LIBRARY_TOGGLE_XMP_WRITE).unwrap();
+    assert_eq!(xmp.context, CommandContext::Global);
+    assert_eq!(xmp.menu_path, Some(strings::MENU_LIBRARY));
+    assert_eq!(xmp.title, "Bewertungen in XMP schreiben");
+    // Kamera-Import: global, aber nur mit erkannter Karte.
+    assert_eq!(
+        bus.get(cmd::IMPORT_CARD).unwrap().context,
+        CommandContext::Global
+    );
+    let ohne = env(0, false);
+    let mit = CommandEnv { card: true, ..ohne };
+    assert!(!bus.is_enabled(cmd::IMPORT_CARD, &ohne));
+    assert!(bus.is_enabled(cmd::IMPORT_CARD, &mit));
+    for id in BIBLIOTHEK {
+        let c = bus.get(id).unwrap();
+        assert_eq!(c.context, CommandContext::Library, "{id}");
+        assert_eq!(c.menu_path, None, "{id}");
+    }
     for id in alle.iter().copied() {
         assert_eq!(
             ids.iter().filter(|i| **i == id).count(),
@@ -233,7 +299,15 @@ fn globale_befehle_ohne_bild() {
 fn menue_pfade() {
     let bus = CommandBus::builtin();
     let menu = |m: &str| bus.menu(m).iter().map(|c| c.id).collect::<Vec<_>>();
-    assert_eq!(menu(strings::MENU_FILE), [cmd::FILE_OPEN, cmd::FILE_QUIT]);
+    assert_eq!(
+        menu(strings::MENU_FILE),
+        [
+            cmd::FILE_OPEN,
+            cmd::IMPORT_ADD_FOLDER,
+            cmd::IMPORT_CARD,
+            cmd::FILE_QUIT
+        ]
+    );
     assert_eq!(
         menu(strings::MENU_EDIT),
         [
@@ -246,9 +320,25 @@ fn menue_pfade() {
             cmd::MASK_ADD_RADIAL,
         ]
     );
+    // N6: Ansichtswechsel im Menue „Ansicht“ (Spec „Bibliothek ↔ Editor“).
     assert_eq!(
         menu(strings::MENU_VIEW),
-        [cmd::VIEW_RESET, cmd::VIEW_COMPARE]
+        [
+            cmd::VIEW_RESET,
+            cmd::VIEW_COMPARE,
+            cmd::VIEW_LIBRARY,
+            cmd::VIEW_EDITOR
+        ]
+    );
+    // N6 Task 15: Menue „Bibliothek“.
+    assert_eq!(
+        menu(strings::MENU_LIBRARY),
+        [
+            cmd::LIBRARY_RESCAN,
+            cmd::LIBRARY_REMOVE_SELECTED,
+            cmd::LIBRARY_REBUILD_THUMBS,
+            cmd::LIBRARY_TOGGLE_XMP_WRITE
+        ]
     );
     assert!(menu(strings::MENU_PLUGINS).is_empty());
     assert_eq!(
@@ -272,7 +362,11 @@ fn menue_pfade() {
         .iter()
         .filter(|c| c.menu_path.is_some())
         .count();
-    assert_eq!(im_menue, 13);
+    assert_eq!(titel(cmd::VIEW_LIBRARY), strings::CMD_VIEW_LIBRARY);
+    assert_eq!(titel(cmd::VIEW_EDITOR), strings::CMD_VIEW_EDITOR);
+    assert_eq!(titel(cmd::IMPORT_ADD_FOLDER), strings::MENU_FILE_ADD_FOLDER);
+    assert_eq!(titel(cmd::IMPORT_CARD), strings::MENU_FILE_IMPORT_CARD);
+    assert_eq!(im_menue, 21);
 }
 
 #[test]
@@ -342,7 +436,7 @@ fn menue_folgt_dem_bus() {
                 erwartet.push((x.title, x.enabled));
             }
         }
-        assert_eq!(erwartet.len(), 13);
+        assert_eq!(erwartet.len(), 21);
         // Gezeichnet: genau diese Eintraege mit dieser Freischaltung.
         let mut harness = common::harness_ui(|ui| {
             for m in Menu::ALL {
@@ -394,6 +488,7 @@ fn maskenbefehle_bei_vollem_kontingent_aus() {
     let mut bus = CommandBus::builtin();
     let mit = |linear: usize, radial: usize| CommandEnv {
         mask_counts: [linear, radial],
+        card: false,
         ..env(1, true)
     };
     for n in 0..MaskKind::Linear.max_count() {
@@ -419,4 +514,35 @@ fn maskenbefehle_bei_vollem_kontingent_aus() {
         "Reihenfolge von MaskKind::ALL"
     );
     assert_eq!(CommandEnv::mask_index(MaskKind::Radial), 1);
+}
+
+/// N6: Befehle mit Kontext `Library` sind ausserhalb der Bibliothek aus.
+#[test]
+fn bibliotheks_kontext_nur_in_bibliothek() {
+    let mut bus = CommandBus::builtin();
+    let mut b = plugin_befehl("x.lib");
+    b.context = CommandContext::Library;
+    bus.register(b).unwrap();
+    let editor = env(1, true);
+    let bibliothek = CommandEnv {
+        editor: false,
+        library: true,
+        ..env(1, true)
+    };
+    assert!(!bus.is_enabled("x.lib", &editor));
+    assert!(bus.is_enabled("x.lib", &bibliothek));
+    assert_eq!(bus.dispatch("x.lib", &editor), None);
+    assert_eq!(bus.dispatch("x.lib", &bibliothek), Some("x.lib"));
+    // Editor-Befehle sind in der Bibliothek aus, globale in beiden an.
+    assert!(!bus.is_enabled(cmd::EDIT_UNDO, &bibliothek));
+    assert!(bus.is_enabled(cmd::HELP_SHORTCUTS, &bibliothek));
+    // Ansichtswechsel: G-Befehl global, „Zum Editor“ nur mit Bild.
+    assert_eq!(
+        bus.get(cmd::VIEW_LIBRARY).unwrap().title,
+        strings::CMD_VIEW_LIBRARY
+    );
+    assert!(bus.is_enabled(cmd::VIEW_LIBRARY, &env(0, false)));
+    assert!(!bus.is_enabled(cmd::VIEW_EDITOR, &env(0, false)));
+    assert!(bus.is_enabled(cmd::VIEW_EDITOR, &bibliothek));
+    assert_eq!(bus.shortcut_label(cmd::VIEW_LIBRARY).as_deref(), Some("G"));
 }

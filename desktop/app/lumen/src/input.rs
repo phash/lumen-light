@@ -3,7 +3,7 @@
 //! `LumenApp::raw_input_hook` ruft `preprocess` mit dem Fokus des vorigen
 //! Frames auf, bevor egui die Eingabe sieht. Die Zuordnung Taste -> Befehl
 //! und die Sperrlogik kommen allein aus `lumen_core::editor::keys`
-//! (`editor_key_action`, `escape_step`, Builder-Ruling 15); hier steht nur,
+//! (`key_action`, `escape_step`, Builder-Ruling 15); hier steht nur,
 //! welche Ereignisse egui danach noch bekommt:
 //!
 //! - ←/→ ohne Modifikator, die zu `builtin.nav.*` werden, fallen weg
@@ -24,7 +24,7 @@
 
 use egui::{Event, Id, Key, Modifiers, RawInput};
 use lumen_core::editor::keys::{
-    EdKey, EscStep, KeyContext, KeyEvent, Mods, cmd, editor_key_action, escape_step,
+    EdKey, EscStep, KeyContext, KeyEvent, Mods, Scope, cmd, escape_step, key_action,
 };
 
 /// Zustand der App fuer die Tasten, je Frame aus `LumenApp` gebaut.
@@ -76,6 +76,25 @@ pub fn map_key(k: Key) -> EdKey {
         Key::R => EdKey::R,
         Key::P => EdKey::P,
         Key::E => EdKey::E,
+        // N6 (Bibliothek und `G` im Editor).
+        Key::G => EdKey::G,
+        Key::X => EdKey::X,
+        Key::U => EdKey::U,
+        Key::I => EdKey::I,
+        Key::K => EdKey::K,
+        Key::A => EdKey::A,
+        Key::Num1 => EdKey::Num1,
+        Key::Num2 => EdKey::Num2,
+        Key::Num3 => EdKey::Num3,
+        Key::Num4 => EdKey::Num4,
+        Key::Num5 => EdKey::Num5,
+        Key::Num6 => EdKey::Num6,
+        Key::Num7 => EdKey::Num7,
+        Key::Num8 => EdKey::Num8,
+        Key::Num9 => EdKey::Num9,
+        Key::F5 => EdKey::F5,
+        Key::Enter => EdKey::Enter,
+        Key::Space => EdKey::Space,
         _ => EdKey::Other,
     }
 }
@@ -143,6 +162,10 @@ pub fn context_from(ctx: &egui::Context, app: &AppFlags) -> KeyContext {
         has_image: app.has_image,
         editable: app.editable,
         viewport_focused: app.viewport_focused,
+        // Kachel-/Zeilenfokus (Plan N6 Task 14, `note_tile_focus`).
+        tile_focused: crate::library::navigation::tile_focused(ctx),
+        // Bis zur Hauptansicht (Plan N6 Task 12) gibt es nur den Editor.
+        view: Scope::Editor,
     }
 }
 
@@ -191,7 +214,7 @@ pub fn preprocess_keys(
                 command,
                 repeat: *repeat,
             };
-            match editor_key_action(&ev, kc) {
+            match key_action(&ev, kc) {
                 None => true,
                 Some(cmd::ESCAPE) => {
                     match escape_step(kc.popup_open, kc.modal_open, picker_active, crop_mode) {
@@ -201,11 +224,22 @@ pub fn preprocess_keys(
                             out.push(befehl(cmd::ESCAPE));
                             false
                         }
+                        // Bibliothek: Auswahl aufheben (N6 Task 14).
+                        EscStep::Nothing if kc.view == Scope::Library => {
+                            out.push(befehl(cmd::ESCAPE));
+                            false
+                        }
                         // Ohne Wirkung: egui wuerde sonst den Fokus loeschen.
                         EscStep::Nothing => false,
                     }
                 }
                 Some(c @ (cmd::NAV_PREV | cmd::NAV_NEXT)) => {
+                    out.push(befehl(c));
+                    false
+                }
+                // Bibliotheks-Befehle verbrauchen die Taste (sonst klickt
+                // egui die fokussierte Kachel per Leertaste/Enter an).
+                Some(c) if c.starts_with("builtin.library.") => {
                     out.push(befehl(c));
                     false
                 }
@@ -258,6 +292,8 @@ mod tests {
             has_image: true,
             editable: true,
             viewport_focused: false,
+            tile_focused: false,
+            view: Scope::Editor,
         }
     }
 
@@ -436,7 +472,14 @@ mod tests {
         assert_eq!(map_key(Key::Backslash), EdKey::Backslash);
         assert_eq!(map_key(Key::Num0), EdKey::Num0);
         assert_eq!(map_key(Key::F1), EdKey::F1);
-        assert_eq!(map_key(Key::Space), EdKey::Other);
+        // N6: Leertaste, Enter, Ziffern und Bibliotheks-Buchstaben sind belegt.
+        assert_eq!(map_key(Key::Space), EdKey::Space);
+        assert_eq!(map_key(Key::Enter), EdKey::Enter);
+        assert_eq!(map_key(Key::Num3), EdKey::Num3);
+        assert_eq!(map_key(Key::G), EdKey::G);
+        assert_eq!(map_key(Key::F5), EdKey::F5);
+        assert_eq!(map_key(Key::Tab), EdKey::Other);
+        assert_eq!(map_key(Key::C), EdKey::Other);
         let m = mods_from(Modifiers::COMMAND | Modifiers::SHIFT);
         assert!(m.ctrl && m.shift && !m.alt);
         assert!(mods_from(Modifiers::CTRL).ctrl);

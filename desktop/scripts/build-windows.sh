@@ -17,6 +17,10 @@
 # N3 (Task 21): zusaetzlich lumen.exe (Selbsttest) samt Schriftlizenz und die
 # Testbinaries von lumen-sidecar und der App; windows-skips.expected listet
 # die SKIP-Zeilen, die unter Windows erwartet sind (Ruling 17).
+# N6 (Task 22): Testbinaries von lumen-catalog (alle Pflicht), Katalog-
+# Snapshots, gradient.png, die N6-Spec (ui_ids.rs liest die Web-ID-Liste)
+# und app/lumen/tests/fixtures; lumen.exe laeuft zusaetzlich mit
+# --selftest-catalog (selftest.ps1 -Catalog).
 set -euo pipefail
 
 TARGET=x86_64-pc-windows-msvc
@@ -50,12 +54,12 @@ fi
 echo "== lumen-bench + lumen (release)"
 cargo xwin build --release --target "$TARGET" -p lumen-bench -p lumen
 
-echo "== Testbinaries lumen-raw + lumen-gpu + lumen-core + lumen-sidecar + lumen"
+echo "== Testbinaries lumen-raw + lumen-gpu + lumen-core + lumen-sidecar + lumen-catalog + lumen"
 # Erst in eine Datei, damit ein Build-Fehler das Skript abbricht (set -e).
 JSON="$(mktemp)"
 trap 'rm -f "$JSON"' EXIT
 cargo xwin test --no-run --target "$TARGET" -p lumen-raw -p lumen-gpu -p lumen-core \
-    -p lumen-sidecar -p lumen --message-format=json >"$JSON"
+    -p lumen-sidecar -p lumen-catalog -p lumen --message-format=json >"$JSON"
 mapfile -t TEST_EXES < <(
     python3 -c '
 import json, sys
@@ -80,7 +84,15 @@ for line in sys.stdin:
 PFLICHT_TESTS=(lumen-gpu_variants lumen-gpu_masks_stage lumen-gpu_mask_coeffs lumen-gpu_mask_effect
     lumen-gpu_goldens lumen_selftest_run
     lumen-gpu_regler_null lumen-gpu_detail_cache lumen-gpu_denoise lumen-gpu_denoise_quality
-    lumen-gpu_denoise_parity lumen-gpu_denoise_sicht)
+    lumen-gpu_denoise_parity lumen-gpu_denoise_sicht
+    lumen-raw_meta_registry lumen-raw_read_meta_rss lumen-raw_head lumen-raw_read_meta lumen-raw_hash
+    lumen-gpu_sched lumen-gpu_thumb_render lumen_cli lumen_library_catalog lumen_library_card
+    lumen-catalog_lumen_catalog)
+# N6: jede Testdatei von lumen-catalog ist Pflicht (Volumes, Kartenerkennung,
+# Watcher, XMP und Kamera-Import laufen unter Windows anders als unter Linux).
+for f in crates/lumen-catalog/tests/*.rs; do
+    PFLICHT_TESTS+=("lumen-catalog_$(basename "$f" .rs)")
+done
 for t in "${PFLICHT_TESTS[@]}"; do
     da=0
     for line in "${TEST_EXES[@]}"; do
@@ -128,7 +140,7 @@ find "$FIX/goldens" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort \
 # auf WARP, die PNGs liegen trotzdem bei (gleicher Repo-Spiegel wie testbox).
 [ -d "$FIX/goldens-desktop" ] || { echo "goldens-desktop fehlt" >&2; exit 1; }
 cp -r "$FIX/goldens-desktop" "$SHARE/repo/tests-fixtures/"
-cp "$FIX/test-samples/gradient.jpg" "$SHARE/repo/tests-fixtures/test-samples/"
+cp "$FIX/test-samples/gradient.jpg" "$FIX/test-samples/gradient.png" "$SHARE/repo/tests-fixtures/test-samples/"
 # Ganzer Korpus laut Manifest (inkl. Nikon_Z6III_lossless/HE/HEstar): die
 # Korpus-Tests pruefen exakte Anzahlen. Fehlt eine Datei, bricht der Build ab,
 # statt dass Windows still SKIPpt.
@@ -153,10 +165,17 @@ cp -r crates/lumen-gpu/tests/snapshots "$SHARE/repo/desktop/crates/lumen-gpu/tes
 cp -r crates/lumen-gpu/tests/fixtures "$SHARE/repo/desktop/crates/lumen-gpu/tests/"
 mkdir -p "$SHARE/repo/desktop/crates/lumen-sidecar/tests"
 cp -r crates/lumen-sidecar/tests/snapshots "$SHARE/repo/desktop/crates/lumen-sidecar/tests/"
+# N6: insta-Snapshot des Katalog-Schemas (tests/db.rs).
+mkdir -p "$SHARE/repo/desktop/crates/lumen-catalog/tests"
+cp -r crates/lumen-catalog/tests/snapshots "$SHARE/repo/desktop/crates/lumen-catalog/tests/"
 # lumen-sidecar tests/schema.rs liest das Schema ueber repo_root().
 cp "$REPO/schemas/lumen-sidecar.schema.json" "$SHARE/repo/schemas/"
 # App tests/strings_only.rs liest die Quellen ueber repo_root().
 cp -r app/lumen/src "$SHARE/repo/desktop/app/lumen/"
+# N6: ui_ids.rs liest tests/fixtures/web-testids.txt und die Web-ID-Liste der N6-Spec.
+mkdir -p "$SHARE/repo/desktop/app/lumen/tests" "$SHARE/repo/docs/superpowers/specs"
+cp -r app/lumen/tests/fixtures "$SHARE/repo/desktop/app/lumen/tests/"
+cp "$REPO/docs/superpowers/specs/2026-12-05-n6-catalog-design.md" "$SHARE/repo/docs/superpowers/specs/"
 # Erwartete SKIP-Zeilen unter Windows (Ruling 17): jede Zeile genau einmal,
 # install.bat vergleicht die gezaehlten Zeilen damit.
 grep -rhoE 'SKIP [A-Za-z0-9_/]+ \(Windows\)' crates app | sort >"$SHARE/repo/windows-skips.expected"

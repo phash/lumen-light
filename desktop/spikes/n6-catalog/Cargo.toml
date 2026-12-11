@@ -1,0 +1,29 @@
+[package]
+name = "n6-catalog"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+publish = false
+description = "Spike N6 Task 1: Katalog-Insert, Abfragen, Vorschaubild-Pipeline, Raster-Frame messen, Wegwerf"
+
+# Eigener Workspace: spikes/* ist aus desktop/Cargo.toml ausgeschlossen
+# (nicht in make ci, wie spikes/ui-proto und spikes/n5-denoise).
+[workspace]
+
+[dependencies]
+lumen-raw = { path = "../../crates/lumen-raw" }
+lumen-gpu = { path = "../../crates/lumen-gpu" }
+# Nur fuer `lumen::setup_context` (eingebettete Schriften inkl. Symbolschrift
+# fuer die Sterne, Theme wie die App).
+lumen = { path = "../../app/lumen" }
+# Versionen aus A1 (Spec N6), auf testbox per cargo search bestaetigt.
+rusqlite = { version = "=0.43.0", features = ["bundled"] }
+walkdir = "=2.5.1"
+image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png", "tiff"] }
+egui = { version = "=0.37.0", default-features = false }
+egui-wgpu = { version = "=0.37.0", default-features = false }
+wgpu = "=30.0.2"
+pollster = "=1.0.3"
+
+[profile.release]
+debug = false

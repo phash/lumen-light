@@ -1,0 +1,4 @@
+42 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw
+1400 42 8:17 / /run/media/manuel/T7 rw,nosuid,nodev,relatime shared:1100 - ext4 /dev/sdb1 rw
+1401 42 8:17 / /mnt/t7 rw,relatime shared:1100 - ext4 /dev/sdb1 rw
+1402 42 8:17 /Fotos /home/manuel/fotos rw,relatime shared:1100 - ext4 /dev/sdb1 rw

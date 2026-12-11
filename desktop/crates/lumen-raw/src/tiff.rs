@@ -1,6 +1,6 @@
 //! Eigener, kleiner TIFF-Leser fuer Kopf-Fragen: JPEG-Vorschauen, Nikon-
-//! Makernote, DNG-Kennung. Arbeitet auf dem mmap der Quelle (kurze Zugriffe,
-//! Ruling 18).
+//! Makernote, DNG-Kennung, Aufnahmedatum (`head.rs`). Arbeitet auf dem mmap
+//! der Quelle (kurze Zugriffe, Ruling 18) bzw. auf dem Praefix des Kopf-Lesers.
 //!
 //! Feindliche Dateien: hoechstens 64 IFDs pro Lauf, 4096 Eintraege pro IFD,
 //! jeder IFD-Offset wird nur einmal besucht (Schleifenschutz), jeder Zugriff
@@ -82,6 +82,29 @@ impl<'a> Tiff<'a> {
             _ => return None,
         };
         Some(Tiff { buf, basis, le })
+    }
+
+    /// Wie `bei`, kennt zusaetzlich die Kopf-Varianten der RAW-Formate mit
+    /// eigener Kennung statt 42: Olympus ORF (`IIRO`, `IIRS`, `MMOR`) und
+    /// Panasonic RW2 (`IIU\0`). Nur fuer den Kopf-Leser (`head.rs`); die
+    /// Vorschau-Suche bleibt bei `bei`.
+    pub(crate) fn bei_roh(buf: &'a [u8], basis: usize) -> Option<Tiff<'a>> {
+        let kopf = buf.get(basis..basis.checked_add(4)?)?;
+        let le = match kopf {
+            b"II*\0" | b"IIRO" | b"IIRS" | b"IIU\0" => true,
+            b"MM\0*" | b"MMOR" => false,
+            _ => return None,
+        };
+        Some(Tiff { buf, basis, le })
+    }
+
+    /// Bytes eines ASCII-Eintrags (Typ 2, auch UNDEFINED 7 wie LibRaw), samt
+    /// abschliessendem NUL, wie gespeichert.
+    pub(crate) fn ascii(&self, e: &Eintrag) -> Option<&'a [u8]> {
+        if !matches!(e.typ, 2 | 7) {
+            return None;
+        }
+        self.buf.get(self.daten(e)?)
     }
 
     pub fn u16_bei(&self, pos: usize) -> Option<u16> {
