@@ -11,6 +11,10 @@
 //!    Quelle geklemmt.
 //! 2. Upload nur dieses Ausschnitts (`SourceTexture::upload` eines Teil-
 //!    `Rgb16Image`).
+//!    Der Upload (`queue.write_texture`) laeuft bewusst NICHT durch den
+//!    `GpuScheduler`: Er ist ein einzelner Kopierauftrag je Kachel ohne
+//!    Shader-Last; das Gate `export_bg_core_p95` misst, dass er die
+//!    Editor-Frames nicht stoert (N8 Final-Review Minor 12).
 //! 3. `Developer::render_uncached_ref` in Kachelgroesse, jeder Pass einzeln
 //!    ueber `GpuScheduler::submit_background_or_stop`.
 //! 4. Readback `Rgba16Float` -> `u16` (`(f.clamp(0, 1) * 65535).round()`),

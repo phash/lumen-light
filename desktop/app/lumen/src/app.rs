@@ -5588,9 +5588,6 @@ impl<R: Renderer> PanelHost for LumenApp<R> {
     }
 }
 
-/// Regler, deren Tasten-Gesten in den Drag-Proxy rendern: Masken
-/// (lokale Werte, Weiche), Geometrie (Begradigen, Objektiv) und die drei
-/// Entrauschen-Regler (Entrauschen-Ziehbild, Ruling 15).
 /// Ende-Meldung, die nicht still verschwinden darf: Fehler, Hinweise
 /// (Liste `export-errors`) oder vorzeitiger Abbruch (Review Minor 1).
 fn export_needs_attention(j: &crate::export_worker::ExportJob) -> bool {
@@ -5603,6 +5600,9 @@ fn export_needs_attention(j: &crate::export_worker::ExportJob) -> bool {
         || (j.cancelled && p.done + p.failed < p.total)
 }
 
+/// Regler, deren Tasten-Gesten in den Drag-Proxy rendern: Masken
+/// (lokale Werte, Weiche), Geometrie (Begradigen, Objektiv) und die drei
+/// Entrauschen-Regler (Entrauschen-Ziehbild, Ruling 15).
 fn is_key_drag_param(p: &str) -> bool {
     p == param::STRAIGHTEN
         || lens_partial(p, 0.0).is_some()
