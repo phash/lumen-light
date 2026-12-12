@@ -52,11 +52,16 @@ pub const EXPORT_DECODE_THREAD: &str = "lumen-export-decode";
 /// (Abweichung zum Plan: `StoredSidecar` statt `DiskState`, Task 7);
 /// `live` = Bild ist im Editor offen: dessen Stand im Speicher, volles Bild,
 /// volles Rauschmodell (falls schon da) und Metadaten.
+/// `state` = Stand im Speicher ohne volles Bild (offenes Bild, das vor
+/// seinem Vollbild gewechselt wurde, N8 Task 9): gewinnt vor Katalog und
+/// Begleitdatei, kein Hinweis; die Begleitdatei wird nicht gelesen (ihr
+/// Schreiben kann noch laufen).
 #[derive(Clone)]
 pub struct ExportItem {
     pub path: PathBuf,
     pub catalog: Option<(Box<ImageEditState>, Option<StoredSidecar>)>,
     pub live: Option<(ImageEditState, Arc<Rgb16Image>, Option<NoiseModel>, RawMeta)>,
+    pub state: Option<Box<ImageEditState>>,
 }
 
 impl ExportItem {
@@ -66,6 +71,7 @@ impl ExportItem {
             path,
             catalog: None,
             live: None,
+            state: None,
         }
     }
 }
@@ -90,6 +96,9 @@ pub enum ExportEvent {
         path: PathBuf,
         out: PathBuf,
         hint: StartHint,
+        /// Startstand kam aus dem Katalog (Hinweistext „Katalogstand“ statt
+        /// „Standardeinstellungen“, E14).
+        catalog: bool,
     },
     ItemFailed {
         job: ExportJobId,
@@ -515,6 +524,8 @@ struct Vorbereitet {
     state: ImageEditState,
     noise: Option<NoiseModel>,
     hint: StartHint,
+    /// Startstand aus dem Katalog.
+    catalog: bool,
     dir: PathBuf,
 }
 
@@ -602,12 +613,12 @@ fn stapel_ausfuehren(
                 }
                 let item = &stapel.items[i];
                 let ergebnis = r.and_then(|v| {
-                    let hint = v.hint;
+                    let (hint, catalog) = (v.hint, v.catalog);
                     bild_exportieren(u, g, renderer, item, v, &stapel.opts, &stop)
-                        .map(|out| (out, hint))
+                        .map(|out| (out, hint, catalog))
                 });
                 match ergebnis {
-                    Ok((out, hint)) => {
+                    Ok((out, hint, catalog)) => {
                         if let Some(d) = out.parent()
                             && !out_dirs.iter().any(|x| x == d)
                         {
@@ -618,6 +629,7 @@ fn stapel_ausfuehren(
                             path: item.path.clone(),
                             out,
                             hint,
+                            catalog,
                         });
                     }
                     // Abbruch: das laufende Bild wird verworfen, ohne Fehler.
@@ -700,6 +712,7 @@ fn vorbereiten(
             state: state.clone(),
             noise: *noise,
             hint: StartHint::None,
+            catalog: false,
             dir,
         });
     }
@@ -729,11 +742,23 @@ fn vorbereiten(
         Err(e) => return Err(ExportError::Decode(e.to_string())),
     };
     drop(src);
+    if let Some(state) = &item.state {
+        return Ok(Vorbereitet {
+            bild: Arc::new(bild),
+            meta,
+            state: state.as_ref().clone(),
+            noise: None,
+            hint: StartHint::None,
+            catalog: false,
+            dir,
+        });
+    }
     let sidecar = lumen_sidecar::load(&item.path, u.data_dir.as_deref());
     let (state, sig) = match &item.catalog {
         Some((s, sig)) => (Some(s.as_ref()), sig.as_ref()),
         None => (None, None),
     };
+    let catalog = state.is_some();
     let (state, hint) = start_state(
         state,
         sig,
@@ -747,6 +772,7 @@ fn vorbereiten(
         state,
         noise: None,
         hint,
+        catalog,
         dir,
     })
 }
@@ -801,6 +827,15 @@ fn bild_exportieren(
     )
 }
 
+/// Hinweis zu einem exportierten Bild (E14).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExportNote {
+    pub path: PathBuf,
+    pub hint: StartHint,
+    /// Startstand aus dem Katalog (sonst Begleitdatei bzw. Standard).
+    pub catalog: bool,
+}
+
 /// Stand eines Stapels aus Sicht der App (Jobleiste, Fehlerliste und
 /// Beenden-Rueckfrage zeichnet Task 9).
 #[derive(Clone, Debug, PartialEq)]
@@ -809,7 +844,7 @@ pub struct ExportJob {
     /// Gescheiterte Bilder mit Grund.
     pub failures: Vec<(PathBuf, ExportError)>,
     /// Exportierte Bilder mit Hinweis (z. B. Begleitdatei neuer).
-    pub notes: Vec<(PathBuf, StartHint)>,
+    pub notes: Vec<ExportNote>,
     /// Zielordner der fertigen Dateien („Ordner oeffnen“).
     pub out_dirs: Vec<PathBuf>,
     pub finished: bool,
@@ -851,9 +886,18 @@ impl ExportJobs {
         };
         match e {
             ExportEvent::Progress(p) => j.progress = p,
-            ExportEvent::ItemDone { path, hint, .. } => {
+            ExportEvent::ItemDone {
+                path,
+                hint,
+                catalog,
+                ..
+            } => {
                 if hint != StartHint::None {
-                    j.notes.push((path, hint));
+                    j.notes.push(ExportNote {
+                        path,
+                        hint,
+                        catalog,
+                    });
                 }
             }
             ExportEvent::ItemFailed { path, error, .. } => j.failures.push((path, error)),
@@ -920,6 +964,7 @@ mod tests {
             path: "a".into(),
             out: "o/a.jpg".into(),
             hint: StartHint::SidecarNewer,
+            catalog: true,
         });
         js.on_event(ExportEvent::ItemFailed {
             job: id,
@@ -948,7 +993,14 @@ mod tests {
         });
         let j = js.get(id).unwrap();
         assert!(j.finished);
-        assert_eq!(j.notes, vec![(PathBuf::from("a"), StartHint::SidecarNewer)]);
+        assert_eq!(
+            j.notes,
+            vec![ExportNote {
+                path: PathBuf::from("a"),
+                hint: StartHint::SidecarNewer,
+                catalog: true,
+            }]
+        );
         assert_eq!(j.failures, vec![(PathBuf::from("b"), ExportError::Offline)]);
         assert_eq!(js.open_progress(), None);
         js.dismiss(id);

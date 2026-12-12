@@ -186,7 +186,7 @@ fn export_done(ui: &mut Ui, j: &ExportJob) -> Option<DoneAction> {
     let liste = !j.failures.is_empty()
         || j.notes
             .iter()
-            .any(|(_, h)| crate::ui::export_dialog::hint_text(*h).is_some());
+            .any(|n| crate::ui::export_dialog::hint_text(n).is_some());
     let r = if liste {
         ui.button(RichText::new(text).small().color(farbe))
     } else {

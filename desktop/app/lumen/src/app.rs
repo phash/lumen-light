@@ -297,12 +297,18 @@ struct PendingExport {
 /// Ein Bild eines wartenden Exports.
 enum PendingEntry {
     /// Das offene Bild: wartet auf sein volles Bild (`live_export_item`).
-    /// Wechselt das Bild oder scheitert es, gilt der Katalog- bzw.
+    /// `state` = sein Stand im Speicher (je Frame nachgefuehrt, solange es
+    /// bearbeitbar offen ist). Wechselt das Bild vorher, geht genau dieser
+    /// Stand in den Stapel (`ExportItem::state`), nie ein neu gelesener:
+    /// der Autosave des Wechsels kann noch laufen (Begleitdatei auf
+    /// `lumen-io`, Katalog bei laufendem Schreibauftrag ohne neues
+    /// `upsert_edit`). Ohne Stand (nie bearbeitbar) gilt der Katalog- bzw.
     /// Dateiweg.
     Live {
         generation: u64,
         path: PathBuf,
         id: Option<ImageId>,
+        state: Option<Box<ImageEditState>>,
     },
     /// Katalogbild: wartet auf seine Zeile.
     Row(ImageId),
@@ -1788,6 +1794,7 @@ impl<R: Renderer> LumenApp<R> {
                         path,
                         catalog: state.map(|st| (st, sidecar)),
                         live: None,
+                        state: None,
                     }));
                     return;
                 }
@@ -3442,6 +3449,7 @@ impl<R: Renderer> LumenApp<R> {
                     generation,
                     path,
                     id,
+                    state: None,
                 }],
                 None => return,
             },
@@ -3452,6 +3460,7 @@ impl<R: Renderer> LumenApp<R> {
                         generation: *generation,
                         path: path.clone(),
                         id: Some(id),
+                        state: None,
                     },
                     _ => PendingEntry::Row(id),
                 })
@@ -3552,6 +3561,7 @@ impl<R: Renderer> LumenApp<R> {
                     generation,
                     path,
                     id,
+                    state,
                 } = e
                 {
                     let gleich = self.session.as_ref().is_some_and(|s| {
@@ -3561,14 +3571,22 @@ impl<R: Renderer> LumenApp<R> {
                     if gleich {
                         if let Some(item) = self.live_export_item() {
                             *e = PendingEntry::Ready(Box::new(item));
+                        } else if self.stage() == Stage::Editable {
+                            *state = Some(Box::new(self.state.to_edit_state()));
                         }
                         continue;
                     }
-                    // Bild gewechselt oder gescheitert: Katalog- bzw.
-                    // Dateiweg (der Wechsel hat den Autosave geflusht).
-                    *e = match id {
-                        Some(id) => PendingEntry::Row(*id),
-                        None => {
+                    // Bild gewechselt oder gescheitert: der zuletzt gesehene
+                    // Stand im Speicher; ohne ihn Katalog- bzw. Dateiweg.
+                    *e = match (state.take(), id) {
+                        (Some(st), _) => PendingEntry::Ready(Box::new(ExportItem {
+                            path: std::mem::take(path),
+                            catalog: None,
+                            live: None,
+                            state: Some(st),
+                        })),
+                        (None, Some(id)) => PendingEntry::Row(*id),
+                        (None, None) => {
                             PendingEntry::Ready(Box::new(ExportItem::file(std::mem::take(path))))
                         }
                     };
@@ -3715,6 +3733,13 @@ impl<R: Renderer> LumenApp<R> {
         self.export_quit_ask = false;
     }
 
+    /// Testhaken: das offene Bild hat (wieder) kein Vollbild (Export-
+    /// Rueckfall nach Bildwechsel, N8 Task 9).
+    #[doc(hidden)]
+    pub fn __forget_full_image(&mut self) {
+        self.loader.__forget_full();
+    }
+
     /// Das offene Bild als Export-Eintrag: Stand im Speicher, volles Bild,
     /// volles Rauschmodell (falls schon da, sonst schaetzt der Export es auf
     /// dem vollen Bild). `None`, solange das volle Bild fehlt.
@@ -3730,6 +3755,7 @@ impl<R: Renderer> LumenApp<R> {
             path: s.path.clone(),
             catalog: None,
             live: Some((self.state.to_edit_state(), full, noise, meta)),
+            state: None,
         })
     }
 

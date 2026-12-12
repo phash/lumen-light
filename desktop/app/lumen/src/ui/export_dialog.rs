@@ -14,7 +14,7 @@ use lumen_export::{ExportError, ExportOptions, Format, MetaMode, Preset, Size, T
 
 use super::help::card_frame;
 use super::{a11y, ids};
-use crate::export_worker::ExportJob;
+use crate::export_worker::{ExportJob, ExportNote};
 use crate::library::states::format_count_de;
 use crate::settings::{ExportFormatKind, ExportSettings};
 use crate::start_state::StartHint;
@@ -281,19 +281,21 @@ pub fn error_text(e: &ExportError) -> String {
 }
 
 /// Hinweis je exportiertem Bild (E14): Begleitdatei weicht vom Katalog ab
-/// bzw. stammt aus einer neueren Version, exportiert wurde der Stand, den
-/// der Editor oeffnen wuerde. Andere Hinweise (defekt, unlesbar, anderes
-/// Bild) zeigt die Liste nicht, der Export nahm dort denselben Stand wie
-/// der Editor.
-pub fn hint_text(h: StartHint) -> Option<&'static str> {
-    match h {
+/// bzw. stammt aus einer neueren Version (exportiert wurde der Katalogstand),
+/// oder sie ist defekt/unlesbar (exportiert wurde der Katalogstand bzw. ohne
+/// Katalogzeile der Standard). Begleitdatei eines anderen Bildes: kein
+/// Hinweis, der Editor ignoriert sie ebenso.
+pub fn hint_text(n: &ExportNote) -> Option<&'static str> {
+    match n.hint {
         StartHint::SidecarForeign | StartHint::SidecarNewer => {
             Some(strings::EXPORT_HINT_SIDECAR_NEWER)
         }
-        StartHint::None
-        | StartHint::SidecarBroken
-        | StartHint::SidecarUnreadable
-        | StartHint::SidecarOtherImage => None,
+        StartHint::SidecarBroken | StartHint::SidecarUnreadable => Some(if n.catalog {
+            strings::EXPORT_HINT_SIDECAR_BROKEN_CATALOG
+        } else {
+            strings::EXPORT_HINT_SIDECAR_BROKEN_DEFAULT
+        }),
+        StartHint::None | StartHint::SidecarOtherImage => None,
     }
 }
 
@@ -321,9 +323,9 @@ pub fn result_dialog(ctx: &egui::Context, j: &ExportJob) -> bool {
                             let z = result_line(p, &error_text(e));
                             ui.label(RichText::new(z).small().color(theme::RED_300));
                         }
-                        for (p, h) in &j.notes {
-                            if let Some(t) = hint_text(*h) {
-                                let z = result_line(p, t);
+                        for n in &j.notes {
+                            if let Some(t) = hint_text(n) {
+                                let z = result_line(&n.path, t);
                                 ui.label(RichText::new(z).small().color(theme::STONE_200));
                             }
                         }

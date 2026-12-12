@@ -267,6 +267,13 @@ impl<P: PreparedValue + Send + 'static> Loader<P> {
         self.full.as_ref().is_some_and(|(g, _)| *g == generation)
     }
 
+    /// Testhaken: Vollbild vergessen (offenes Bild „noch ohne Vollbild“,
+    /// Export-Rueckfall N8 Task 9).
+    #[doc(hidden)]
+    pub fn __forget_full(&mut self) {
+        self.full = None;
+    }
+
     /// Vollbild der Generation (Export des offenen Bildes, N8).
     pub fn full_image(&self, generation: u64) -> Option<Arc<Rgb16Image>> {
         self.full

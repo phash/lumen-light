@@ -337,6 +337,7 @@ fn begleitdatei_neuer_nur_hinweis() {
                 path: b.clone(),
                 catalog: Some((Box::new(k), None)),
                 live: None,
+                state: None,
             },
         ],
         opts(Target::Folder(aus.clone())),

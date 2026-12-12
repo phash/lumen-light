@@ -788,6 +788,9 @@ ui_strings! {
     EXPORT_QUIT_SUFFIX = "). Beenden bricht ihn ab.";
     /// Hinweis je Bild (E14).
     EXPORT_HINT_SIDECAR_NEWER = "Begleitdatei neuer als Katalog, Katalogstand exportiert";
+    EXPORT_HINT_SIDECAR_BROKEN_CATALOG = "Begleitdatei defekt oder unlesbar, Katalogstand exportiert";
+    EXPORT_HINT_SIDECAR_BROKEN_DEFAULT =
+        "Begleitdatei defekt oder unlesbar, Standardeinstellungen exportiert";
     /// Gruende je `ExportError`.
     EXPORT_ERR_IO = "Lese- oder Schreibfehler";
     EXPORT_ERR_DISK_FULL = "Kein Platz mehr am Ziel";

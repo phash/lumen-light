@@ -266,6 +266,12 @@ fn offenes_bild_live_katalog_erst_nach_flush() {
     m.l.laufen(1);
     m.l.app().dispatch(cmd::VIEW_LIBRARY);
     m.l.laufen(2);
+    // Der Wechsel in die Bibliothek hat geschrieben; erst nach dessen Ende
+    // wieder bearbeiten, damit beim Bestaetigen ein Autosave aussteht.
+    m.l.warte("Begleitdatei geschrieben", |l| {
+        l.fake.count(|c| *c == Call::SidecarWritten(ImageId(1))) == 1
+    });
+    m.l.app().set_adjustment(AdjustmentKey::Exposure, 0.9);
     auswahl_leeren(&mut m.l);
     waehle(&mut m.l, &[1, 2]);
     strg_e(&mut m.l);
@@ -273,10 +279,11 @@ fn offenes_bild_live_katalog_erst_nach_flush() {
     m.l.klick_id(ids::EXPORT_CONFIRM);
     m.l.laufen(1);
     let calls = m.l.fake.calls();
-    let upsert = calls
+    let upsert = calls[vorher..]
         .iter()
-        .rposition(|c| matches!(c, Call::UpsertEdit(i, _) if *i == ImageId(1)))
-        .expect("Autosave im Katalog");
+        .position(|c| matches!(c, Call::UpsertEdit(i, _) if *i == ImageId(1)))
+        .map(|p| p + vorher)
+        .expect("Autosave beim Bestaetigen im Katalog");
     let laden = calls[vorher..]
         .iter()
         .position(|c| matches!(c, Call::LoadEdit(i, _) if *i == ImageId(2)))
@@ -291,7 +298,7 @@ fn offenes_bild_live_katalog_erst_nach_flush() {
     assert_eq!(items.len(), 2);
     assert_eq!(
         items[0].live.as_ref().expect("live").0.adjustments.exposure,
-        0.7
+        0.9
     );
     assert_eq!(items[1].path, d.path().join("b2.jpg"));
     assert!(items[1].live.is_none());
@@ -467,6 +474,43 @@ fn enter_exportiert_esc_schliesst() {
     assert_eq!(gestartet(&m.export), vec![fotos(&[1])]);
 }
 
+/// Review Fixrunde 1: Live wartet auf das Vollbild; wechselt das Bild
+/// vorher (Autosave laeuft noch), geht der letzte Stand im Speicher in den
+/// Stapel, nicht ein neu gelesener.
+#[test]
+fn wechsel_vor_vollbild_exportiert_stand_im_speicher() {
+    let d = TempDir::new("n8-export-wechsel");
+    let mut m = mit(3, echte_zeilen(d.path(), &[1, 2, 3]), None);
+    im_editor(&mut m.l, 1);
+    m.l.app().set_adjustment(AdjustmentKey::Exposure, 0.4);
+    m.l.laufen(1);
+    m.l.app().__forget_full_image();
+    strg_e(&mut m.l);
+    m.l.klick_id(ids::EXPORT_CONFIRM);
+    m.l.laufen(2);
+    assert_eq!(m.l.a().export_waiting(), 1, "wartet auf das Vollbild");
+    assert!(gestartet(&m.export).is_empty());
+    // Autosave faellig: Schreibauftrag laeuft, dann weiter bearbeiten.
+    m.l.uhr.advance(1_300);
+    m.l.laufen(1);
+    m.l.app().set_adjustment(AdjustmentKey::Exposure, 0.8);
+    m.l.laufen(1);
+    assert!(gestartet(&m.export).is_empty());
+    // Bildwechsel vor dem Vollbild.
+    m.l.app().open_catalog_image(ImageId(2));
+    m.l.laufen(1);
+    m.l.warte("gestartet", |l| l.a().export_waiting() == 0);
+    assert_eq!(lade_aufrufe(&m.l, 1), 1, "Stand nicht neu gelesen");
+    let s = m.export.0.lock().unwrap();
+    let item = &s.items[0][0];
+    assert_eq!(item.path, d.path().join("b1.jpg"));
+    assert!(item.live.is_none() && item.catalog.is_none());
+    assert_eq!(
+        item.state.as_ref().expect("Stand").adjustments.exposure,
+        0.8
+    );
+}
+
 // ----- Jobleiste, Ende, Beenden -----
 
 #[test]
@@ -524,6 +568,7 @@ fn fehlerliste_nach_ende() {
         path: PathBuf::from("/fotos/b2.jpg"),
         out: PathBuf::from("/fotos/Export/b2.jpg"),
         hint: StartHint::SidecarNewer,
+        catalog: true,
     });
     m.export.push(ExportEvent::Finished {
         job,
@@ -557,6 +602,52 @@ fn fehlerliste_nach_ende() {
     m.l.laufen(1);
     assert!(!m.l.gibt(ids::EXPORT_DONE));
     assert!(m.l.a().export_jobs().jobs().is_empty());
+}
+
+/// E14: defekte bzw. unlesbare Begleitdatei = Hinweis, Text je nach
+/// Startstand (Katalog oder Standard); fremdes Bild ohne Hinweis.
+#[test]
+fn hinweis_begleitdatei_defekt() {
+    let mut m = mit(2, HashMap::new(), None);
+    let job = ein_export(&mut m);
+    for (n, hint, catalog) in [
+        (1, StartHint::SidecarBroken, true),
+        (2, StartHint::SidecarUnreadable, false),
+        (3, StartHint::SidecarOtherImage, true),
+    ] {
+        m.export.push(ExportEvent::ItemDone {
+            job,
+            path: PathBuf::from(format!("/fotos/b{n}.jpg")),
+            out: PathBuf::from(format!("/fotos/Export/b{n}.jpg")),
+            hint,
+            catalog,
+        });
+    }
+    m.export.push(ExportEvent::Finished {
+        job,
+        done: 3,
+        failed: 0,
+        out_dirs: vec![PathBuf::from("/fotos/Export")],
+        cancelled: false,
+    });
+    m.l.laufen(1);
+    assert_eq!(m.l.text(ids::EXPORT_DONE), "3 Bilder exportiert");
+    m.l.klick_id(ids::EXPORT_DONE);
+    m.l.laufen(1);
+    assert_eq!(m.l.a().export_result_open(), Some(job));
+    assert!(
+        m.l.hat_text("/fotos/b1.jpg – Begleitdatei defekt oder unlesbar, Katalogstand exportiert")
+    );
+    assert!(m.l.hat_text(
+        "/fotos/b2.jpg – Begleitdatei defekt oder unlesbar, Standardeinstellungen exportiert"
+    ));
+    assert_eq!(
+        m.l.texte_in(ids::EXPORT_ERRORS)
+            .iter()
+            .filter(|t| t.starts_with("/fotos/b3.jpg"))
+            .count(),
+        0
+    );
 }
 
 #[test]
