@@ -732,6 +732,15 @@ fn vorbereiten(
     if matches!(opts.target, Target::Folder(_)) && !dir.is_dir() {
         return Err(ExportError::TargetMissing(dir));
     }
+    // „Neben dem Original“: Ordner des Originals weg = ausgehaengt, auch
+    // fuer ein im Editor offenes Bild (Review r1 EB-2; `write_new_in`
+    // prueft beim Schreiben noch einmal, das Laufwerk kann waehrend Decode
+    // und Rendern abgezogen werden).
+    if matches!(opts.target, Target::BesideOriginal)
+        && !item.path.parent().is_some_and(Path::is_dir)
+    {
+        return Err(ExportError::Offline);
+    }
     if let Some((state, bild, noise, meta)) = &item.live {
         return Ok(Vorbereitet {
             bild: Arc::clone(bild),

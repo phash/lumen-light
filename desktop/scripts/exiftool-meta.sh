@@ -23,6 +23,10 @@ for n in "${NAMES[@]}"; do
 done
 
 VER="$(exiftool -ver)"
+# Erst in eine Temp-Datei, bei Erfolg ersetzen: ein Fehler von exiftool oder
+# Python laesst die eingecheckte Erwartungsdatei unberuehrt (Review r1 EB-13).
+TMP="$(mktemp "$OUT.XXXXXX")"
+trap 'rm -f "$TMP"' EXIT
 exiftool -j -n -FileName -Make -Model -LensModel -Lens -ISO -FNumber -ExposureTime \
     -DateTimeOriginal -ImageWidth -ImageHeight -ImageSize -Orientation -FocalLength "${FILES[@]}" |
     python3 -c '
@@ -34,5 +38,8 @@ for r in rows:
 rows.sort(key=lambda r: r["FileName"])
 json.dump({"exiftool": ver, "files": rows}, sys.stdout, indent=1, sort_keys=True, ensure_ascii=False)
 print()
-' "$VER" > "$OUT"
+' "$VER" > "$TMP"
+chmod 644 "$TMP"
+mv "$TMP" "$OUT"
+trap - EXIT
 echo "exiftool $VER: ${#FILES[@]} Dateien -> $OUT"

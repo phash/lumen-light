@@ -487,6 +487,11 @@ pub struct LibraryDiagJson {
     /// nach einem Sprung ohne Textur): Fehler des Benches, kein Gruen.
     #[serde(default)]
     pub g3b_error: Option<String>,
+    /// `cold`: sichtbare Kacheln bekamen bis zum Bildschirm-Timeout kein
+    /// Vorschaubild (zensiert in `thumb_visible_p95_ms` gezaehlt): Fehler des
+    /// Benches, kein Gruen (Review r1 EB-3).
+    #[serde(default)]
+    pub g3_error: Option<String>,
     pub adapter: String,
     pub device_type: String,
     pub software: bool,
@@ -503,6 +508,7 @@ pub struct TileProbe {
     fertig: std::collections::HashSet<i64>,
     samples: Vec<f64>,
     vorab: usize,
+    haengend: usize,
 }
 
 impl TileProbe {
@@ -534,6 +540,30 @@ impl TileProbe {
     /// Kacheln, die beim ersten Sichtbarwerden schon eine Textur hatten.
     pub fn prefetched(&self) -> usize {
         self.vorab
+    }
+
+    /// Bildschirm-Timeout (Review r1 EB-3): jede noch wartende Kachel zaehlt
+    /// als zensierter Messwert (`now_ms - seit`, also mindestens die
+    /// Wartezeit bis hier) und als haengend. Liefert die Zahl dieser Kacheln.
+    pub fn timeout(&mut self, now_ms: u64) -> usize {
+        let mut offen: Vec<(i64, u64)> = self
+            .seit
+            .iter()
+            .filter(|(id, _)| !self.fertig.contains(id))
+            .map(|(&id, &t)| (id, t))
+            .collect();
+        offen.sort_unstable();
+        for &(id, t) in &offen {
+            self.fertig.insert(id);
+            self.samples.push(now_ms.saturating_sub(t) as f64);
+        }
+        self.haengend += offen.len();
+        offen.len()
+    }
+
+    /// Kacheln, die bis zu einem Timeout kein Vorschaubild bekamen.
+    pub fn hung(&self) -> usize {
+        self.haengend
     }
 
     /// Kacheln, die vor der Messung schon zu sehen waren (erster Bildschirm),
@@ -893,6 +923,7 @@ mod tests {
             jumps: 12,
             samples_cached_jumps: 400,
             g3b_error: None,
+            g3_error: None,
             adapter: "Intel(R) UHD Graphics 630 (CFL GT2)".into(),
             device_type: "IntegratedGpu".into(),
             software: false,
@@ -915,6 +946,7 @@ mod tests {
             "jumps",
             "samples_cached_jumps",
             "g3b_error",
+            "g3_error",
             "adapter",
             "device_type",
             "software",
@@ -942,6 +974,23 @@ mod tests {
         assert_eq!(q.prefetched(), 0);
         assert!(p.all_textured(&[(1, true), (3, true)]));
         assert!(!p.all_textured(&[]));
+    }
+
+    /// EB-3: eine Kachel, die bis zum Timeout kein Vorschaubild bekommt,
+    /// zaehlt zensiert (Wartezeit bis zum Timeout) und als haengend; vorher
+    /// gab es fuer sie keinen Messwert (falsch gruen).
+    #[test]
+    fn tile_probe_zaehlt_haengende_kacheln() {
+        let mut p = TileProbe::default();
+        p.frame(0, &[(1, false), (2, false)]);
+        p.frame(100, &[(1, true), (2, false)]);
+        assert_eq!(p.timeout(15_000), 1);
+        assert_eq!(p.samples_ms(), vec![100.0, 15_000.0]);
+        assert_eq!(p.hung(), 1);
+        // Spaeter fertig: kein zweiter Messwert.
+        p.frame(16_000, &[(2, true)]);
+        assert_eq!(p.samples_ms().len(), 2);
+        assert_eq!(p.timeout(20_000), 0);
     }
 
     /// G3b (Manuel 2026-12-09, 2A): nur Anforderungen sichtbarer Kacheln

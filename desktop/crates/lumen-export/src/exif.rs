@@ -5,7 +5,14 @@
 //! `set_exif_metadata` erwartet also genau diese Bytes. Geschrieben werden nur
 //! Make, Model, LensModel, DateTimeOriginal, ExposureTime, FNumber, ISO,
 //! FocalLength, Orientation = 1, Software, ColorSpace = 1; nie GPS,
-//! Seriennummern, MakerNotes oder Besitzer.
+//! Seriennummern, MakerNotes oder Besitzer. Leere Texte fehlen in der Datei
+//! (Spec „Fehlende Werte fehlen“). ISO ueber 65 535 zusaetzlich als
+//! `SensitivityType` 3 + `ISOSpeed` (LONG, EXIF 2.3).
+//!
+//! Das JPEG-APP1-Segment fasst hoechstens `MAX_APP1_EXIF` Byte (Laenge als
+//! u16 inkl. 2 Byte Laenge und 6 Byte `Exif\0\0`). Wird es laenger (z. B.
+//! ueberlange Texte einer TIFF-Quelle), fallen Objektiv, Modell, Hersteller
+//! in dieser Reihenfolge weg (Review r1 EB-1), nie wird das Segment zu lang.
 
 use lumen_raw::RawMeta;
 
@@ -38,6 +45,10 @@ impl From<&RawMeta> for ExportMeta {
         }
     }
 }
+
+/// Hoechstlaenge der TIFF-Bytes fuer `set_exif_metadata`: 65 535 (u16)
+/// minus 2 Byte Segmentlaenge minus 6 Byte `Exif\0\0`.
+pub const MAX_APP1_EXIF: usize = 65_535 - 2 - 6;
 
 const ASCII: u16 = 2;
 const SHORT: u16 = 3;
@@ -76,6 +87,15 @@ fn short(tag: u16, v: u16) -> Entry {
     Entry {
         tag,
         typ: SHORT,
+        count: 1,
+        data: v.to_le_bytes().to_vec(),
+    }
+}
+
+fn long(tag: u16, v: u32) -> Entry {
+    Entry {
+        tag,
+        typ: LONG,
         count: 1,
         data: v.to_le_bytes().to_vec(),
     }
@@ -201,8 +221,33 @@ fn parse_float(v: f32) -> Option<(u32, u32)> {
     }
 }
 
-/// TIFF-Bytes (`II*\0`, IFD0 + Exif-IFD) fuer `set_exif_metadata`.
+/// TIFF-Bytes (`II*\0`, IFD0 + Exif-IFD) fuer `set_exif_metadata`; nie
+/// laenger als `MAX_APP1_EXIF` (optionale Texte fallen sonst weg).
 pub fn exif_bytes(m: &ExportMeta, software: &str) -> Vec<u8> {
+    let mut m = m.clone();
+    loop {
+        let out = exif_bytes_roh(&m, software);
+        if out.len() <= MAX_APP1_EXIF {
+            return out;
+        }
+        if m.lens.take().is_some() {
+            continue;
+        }
+        if !m.model.is_empty() {
+            m.model.clear();
+            continue;
+        }
+        if !m.make.is_empty() {
+            m.make.clear();
+            continue;
+        }
+        // Ohne Texte bleiben nur Felder fester Groesse plus `software`
+        // (eigener, kurzer Text); laenger geht nicht.
+        return out;
+    }
+}
+
+fn exif_bytes_roh(m: &ExportMeta, software: &str) -> Vec<u8> {
     let mut sub: Vec<Entry> = Vec::new();
     if let Some((n, d)) = m.exposure_time.as_deref().and_then(parse_exposure) {
         sub.push(rational(0x829A, n, d));
@@ -212,6 +257,11 @@ pub fn exif_bytes(m: &ExportMeta, software: &str) -> Vec<u8> {
     }
     if let Some(iso) = m.iso {
         sub.push(short(0x8827, iso.min(u16::MAX as u32) as u16));
+        if iso > u32::from(u16::MAX) {
+            // EXIF 2.3: SHORT klemmt, echter Wert als ISOSpeed (LONG).
+            sub.push(short(0x8830, 3));
+            sub.push(long(0x8833, iso));
+        }
     }
     if let Some(dt) = m.captured_at.and_then(exif_datetime) {
         sub.push(ascii(0x9003, &dt));
@@ -224,12 +274,15 @@ pub fn exif_bytes(m: &ExportMeta, software: &str) -> Vec<u8> {
         sub.push(ascii(0xA434, l));
     }
 
-    let mut ifd0 = vec![
-        ascii(0x010F, &m.make),
-        ascii(0x0110, &m.model),
-        short(0x0112, 1),
-        ascii(0x0131, software),
-    ];
+    let mut ifd0 = Vec::new();
+    if !m.make.is_empty() {
+        ifd0.push(ascii(0x010F, &m.make));
+    }
+    if !m.model.is_empty() {
+        ifd0.push(ascii(0x0110, &m.model));
+    }
+    ifd0.push(short(0x0112, 1));
+    ifd0.push(ascii(0x0131, software));
     // Zeiger auf die Exif-IFD: Offset haengt nur von der Groesse der IFD0 ab.
     ifd0.push(Entry {
         tag: 0x8769,

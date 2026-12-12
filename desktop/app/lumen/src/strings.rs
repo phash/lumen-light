@@ -811,6 +811,8 @@ ui_strings! {
     EXPORT_ERR_GPU = "Grafikfehler";
     EXPORT_ERR_CANCELLED = "Abgebrochen";
     EXPORT_ERR_INTERNAL = "Interner Fehler";
+    /// Zielname zu lang oder auf dem Ziel-Dateisystem ungueltig (ENAMETOOLONG/EINVAL).
+    EXPORT_ERR_BAD_NAME = "Dateiname ist für das Ziel zu lang oder ungültig";
     /// Detail zu `EXPORT_ERR_INTERNAL`, wenn der Export-Thread abstuerzt.
     EXPORT_ERR_THREAD_PANIC = "Export-Thread abgestürzt";
 }
