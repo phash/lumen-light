@@ -38,14 +38,13 @@ use lumen_core::editor::{AdjustmentsInput, EditorState, LensPartial, LensSource,
 use lumen_core::histogram::HistogramBins;
 use lumen_core::history::Millis as CoreMillis;
 use lumen_core::lens::LensCorrection;
-use lumen_core::lens_profile::auto_lens;
 use lumen_core::library::meta::{ColorLabel, ImageFlag, ImageMetaPatch, next_grid_index};
 use lumen_core::library::selection::selection_announce;
 use lumen_core::library::view_prefs::{LibraryView, clamp_tile};
 use lumen_core::mask::{LocalAdjKey, MaskId, MaskInstance, MaskKind, MaskShape, count_by_kind};
 use lumen_core::transform::{AspectRatio, CropRect};
 use lumen_gpu::{DevelopParams, Geometry, NoiseModel, ReadbackData};
-use lumen_raw::{DecoderRegistry, OpenOptions, RawError, SourceFormat, proxy_long_edge};
+use lumen_raw::{DecoderRegistry, OpenOptions, RawError, proxy_long_edge};
 use lumen_sidecar::{Fingerprint, Loaded, SidecarStore};
 
 use lumen_catalog::events::StoredSidecar;
@@ -539,20 +538,6 @@ fn foreign_banner() -> Banner {
         test_id: ids::SIDECAR_TAKE_FOREIGN,
     });
     b
-}
-
-/// Begleitdatei fremd geaendert gegenueber der im Katalog gemerkten
-/// Signatur (Spec „Externe Aenderung … Oeffnen im Editor“): Laenge +
-/// SHA-256 wie `OwnWrites`; keine gemerkte Signatur zaehlt als fremd. Ein
-/// Stand gleich dem des Katalogs ist kein Konflikt (nichts zu uebernehmen).
-fn sidecar_foreign_to_catalog(
-    disk: &lumen_sidecar::DiskState,
-    file_state: &ImageEditState,
-    catalog_state: &ImageEditState,
-    stored: Option<&StoredSidecar>,
-) -> bool {
-    let gleich = stored.is_some_and(|g| g.len == disk.len && g.sha256 == disk.sha256);
-    !gleich && file_state != catalog_state
 }
 
 /// Meta-Aenderung eines Bibliotheks-Befehls (Taste 0–5, 6–9, P/X/U).
@@ -3662,13 +3647,12 @@ impl<R: Renderer> LumenApp<R> {
                 disk: None,
                 size: file_size,
             });
-        let mut banner = None;
-        let mut start = Some(standard);
         // Katalog-Bild mit Bearbeitungszeile: deren Stand ist der Start (der
         // Katalog ist zur Laufzeit die Quelle, Spec „Begleitdatei und
         // Katalog“); die Begleitdatei laeuft danach wie in N3 (Banner,
         // Konflikt, Fingerabdruck) mit Signaturpruefung gegen die gemerkte
-        // Signatur, ihr Stand gilt nur ohne Zeile.
+        // Signatur, ihr Stand gilt nur ohne Zeile. Regel geteilt mit dem
+        // Export (`start_state`).
         let (katalog_stand, katalog_sig) = match &s.catalog_edit {
             CatalogEdit::Loaded {
                 state: Some(st),
@@ -3677,57 +3661,51 @@ impl<R: Renderer> LumenApp<R> {
             } => (Some((**st).clone()), sidecar.clone()),
             _ => (None, None),
         };
-        match &s.sidecar {
-            Some(Loaded::Ok { file, disk, .. }) if Some(file.image.size) == file_size => {
-                // Passende Datei: ihr Stand, ohne Automatik.
-                start = Some(file.edit_state.clone());
-                // Katalog-Zeile und Datei mit anderer Signatur als der
-                // gemerkten: N3-Konflikt, die Sitzung (Katalog-Stand)
-                // gewinnt, die Datei bleibt uebernehmbar (Review Task 16).
-                if let Some(k) = &katalog_stand
-                    && sidecar_foreign_to_catalog(disk, &file.edit_state, k, katalog_sig.as_ref())
-                {
-                    self.foreign = Some(file.edit_state.clone());
-                    banner = Some(foreign_banner());
-                }
+        let (start, hint) = crate::start_state::start_state(
+            katalog_stand.as_ref(),
+            katalog_sig.as_ref(),
+            s.sidecar.as_ref(),
+            file_size,
+            standard,
+        );
+        let datei_stand = match &s.sidecar {
+            Some(Loaded::Ok { file, .. }) => Some(file.edit_state.clone()),
+            _ => None,
+        };
+        use crate::start_state::StartHint;
+        let banner = match hint {
+            StartHint::None => None,
+            StartHint::SidecarForeign => {
+                // Die Sitzung (Katalog-Stand) gewinnt, die Datei bleibt
+                // uebernehmbar (Review Task 16).
+                self.foreign = datei_stand;
+                Some(foreign_banner())
             }
-            Some(Loaded::Ok { file, .. }) => {
-                self.sidecar_offer = Some(file.edit_state.clone());
-                banner = Some(other_image_banner());
+            StartHint::SidecarOtherImage => {
+                self.sidecar_offer = datei_stand;
+                Some(other_image_banner())
             }
-            Some(Loaded::Newer { .. }) => {
-                banner = Some(Banner::new(
-                    BannerKind::Sidecar,
-                    strings::SIDECAR_NEWER,
-                    false,
-                ));
-            }
-            Some(Loaded::Corrupt { .. }) => {
-                banner = Some(Banner::new(
-                    BannerKind::Sidecar,
-                    format!(
-                        "{}{name}{}",
-                        strings::SIDECAR_CORRUPT_PREFIX,
-                        strings::SIDECAR_CORRUPT_SUFFIX
-                    ),
-                    true,
-                ));
-            }
-            Some(Loaded::Unreadable { .. }) => {
-                banner = Some(Banner::new(
-                    BannerKind::Sidecar,
-                    strings::SIDECAR_UNREADABLE,
-                    false,
-                ));
-            }
-            Some(Loaded::Missing) | None => {}
-        }
-        if let Some(k) = katalog_stand {
-            start = Some(k);
-        }
-        if let Some(st) = start.take() {
-            self.state.apply_edit_state(st);
-        }
+            StartHint::SidecarNewer => Some(Banner::new(
+                BannerKind::Sidecar,
+                strings::SIDECAR_NEWER,
+                false,
+            )),
+            StartHint::SidecarBroken => Some(Banner::new(
+                BannerKind::Sidecar,
+                format!(
+                    "{}{name}{}",
+                    strings::SIDECAR_CORRUPT_PREFIX,
+                    strings::SIDECAR_CORRUPT_SUFFIX
+                ),
+                true,
+            )),
+            StartHint::SidecarUnreadable => Some(Banner::new(
+                BannerKind::Sidecar,
+                strings::SIDECAR_UNREADABLE,
+                false,
+            )),
+        };
+        self.state.apply_edit_state(start);
         // Ein noch nicht geschriebener Stand dieses Bildes (erneut geoeffnet)
         // gilt vor dem gelesenen.
         if let Some(eigen) = self
@@ -4065,24 +4043,10 @@ impl<R: Renderer> LumenApp<R> {
     /// genutzt genau an den drei Stellen der Spec („Ablauf in der
     /// Ereignisfolge“). Die Profilsuche laeuft in `logic()`.
     pub fn default_state_for_open_image(&self) -> ImageEditState {
-        let mut st = EditorState::new().to_edit_state();
-        let Some(s) = self.session.as_ref() else {
-            return st;
-        };
-        if !matches!(s.format, Some(SourceFormat::Raw(_))) {
-            return st;
+        match self.session.as_ref() {
+            Some(s) => crate::start_state::default_state_for(s.format, s.meta.as_ref()),
+            None => EditorState::new().to_edit_state(),
         }
-        let Some(m) = s.meta.as_ref() else {
-            return st;
-        };
-        if let Some((korrektur, id)) =
-            auto_lens(Some(&m.make), Some(&m.model), m.focal_len.map(f64::from))
-        {
-            st.lens_correction = Some(korrektur);
-            st.lens_profile_id = Some(id.to_owned());
-            st.manual_lens_override = false;
-        }
-        st
     }
 
     /// Stand der gelesenen Begleitdatei des offenen Bildes, falls gueltig.

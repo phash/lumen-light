@@ -40,6 +40,7 @@ pub mod render;
 pub mod selftest;
 pub mod session;
 pub mod settings;
+pub mod start_state;
 pub mod strings;
 pub mod theme;
 pub mod thumb_jobs;
