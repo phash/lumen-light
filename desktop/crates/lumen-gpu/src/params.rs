@@ -8,7 +8,9 @@ use bytemuck::{Pod, Zeroable};
 use lumen_core::adjustments::{Adjustments, HSL_SIGMA, HslAxis, normalize_process_version};
 use lumen_core::lens::{LensCorrection, clamp_lens};
 use lumen_core::mask::MaskInstance;
-use lumen_core::transform::{CropRect, crop_output_size, uv_transform_matrix};
+use lumen_core::transform::{
+    CropRect, crop_output_size, uv_transform_matrix, uv_transform_matrix_f64,
+};
 
 /// Geometrie eines Render-Durchlaufs (N4): Zuschnitt, Begradigung und
 /// Objektivkorrektur. `Default` = Identitaet (kein Zuschnitt, Winkel 0,
@@ -89,14 +91,88 @@ pub fn output_size(src_w: u32, src_h: u32, p: &DevelopParams) -> [u32; 2] {
 /// TCA-Schwelle des Web-Shaders (`abs(u_lensTcaR) > 0.001`).
 const TCA_THRESHOLD: f64 = 0.001;
 
+/// Bezug eines Renders (N8 Task 5): welcher Ausschnitt der Quelle
+/// hochgeladen ist und welche Kachel der Ausgabe gerendert wird. Alle
+/// aufloesungsabhaengigen Groessen (Seitenverhaeltnis, UV-Matrix,
+/// Entrauschen-Stufen) kommen aus der ganzen Quelle bzw. Ausgabe, nie aus
+/// Fenster oder Kachel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RenderRef {
+    /// Groesse der ganzen Quelle in Pixeln.
+    pub src_size: [u32; 2],
+    /// x, y, w, h des hochgeladenen Quell-Ausschnitts in der ganzen Quelle
+    /// (= Groesse der `SourceTexture`).
+    pub window: [u32; 4],
+    /// Groesse der ganzen Ausgabe in Pixeln.
+    pub out_size: [u32; 2],
+    /// x, y, w, h der Kachel in der ganzen Ausgabe (= Groesse des Ziels).
+    pub out_tile: [u32; 4],
+}
+
+impl RenderRef {
+    /// Ganze Quelle `src_w` x `src_h`, ganze Ausgabe `out` (Editor,
+    /// Vorschaubilder).
+    pub fn whole(src_w: u32, src_h: u32, out: [u32; 2]) -> RenderRef {
+        RenderRef {
+            src_size: [src_w, src_h],
+            window: [0, 0, src_w, src_h],
+            out_size: out,
+            out_tile: [0, 0, out[0], out[1]],
+        }
+    }
+
+    /// Fenster = ganze Quelle.
+    pub fn window_is_whole(&self) -> bool {
+        self.window == [0, 0, self.src_size[0], self.src_size[1]]
+    }
+
+    /// Kachel = ganze Ausgabe.
+    pub fn tile_is_whole(&self) -> bool {
+        self.out_tile == [0, 0, self.out_size[0], self.out_size[1]]
+    }
+
+    /// Lange Kante der ganzen Quelle (Bezug der Entrauschen-Stufen).
+    pub fn src_long_edge(&self) -> u32 {
+        self.src_size[0].max(self.src_size[1])
+    }
+
+    /// Prueft Fenster und Kachel: nicht leer, ganz innerhalb von Quelle
+    /// bzw. Ausgabe. `Err` mit einer Beschreibung sonst.
+    pub fn check(&self) -> Result<(), String> {
+        let innen = |r: [u32; 4], ganz: [u32; 2]| {
+            r[2] > 0
+                && r[3] > 0
+                && u64::from(r[0]) + u64::from(r[2]) <= u64::from(ganz[0])
+                && u64::from(r[1]) + u64::from(r[3]) <= u64::from(ganz[1])
+        };
+        if !innen(self.window, self.src_size) {
+            return Err(format!(
+                "Fenster {:?} liegt nicht in der Quelle {:?}",
+                self.window, self.src_size
+            ));
+        }
+        if !innen(self.out_tile, self.out_size) {
+            return Err(format!(
+                "Kachel {:?} liegt nicht in der Ausgabe {:?}",
+                self.out_tile, self.out_size
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Geometrie-Uniform fuer `develop.wgsl` (`struct Geo`, Bindung 5,
-/// `VERTEX | FRAGMENT`), 80 Byte.
+/// `VERTEX | FRAGMENT`), 96 Byte.
 ///
-/// `uv_c0..c2` = Spalten der UV-Matrix (Ausgabe-UV -> Quell-UV,
-/// `uv_transform_matrix`, column-major, w = 0); `lens` = (distortion,
+/// `uv_c0..c2` = Spalten der UV-Matrix (Ziel-UV -> Quell-UV der ganzen
+/// Quelle, `uv_transform_matrix`, column-major, w = 0; bei einer Kachel
+/// vorne mit Kachel-UV -> Ausgabe-UV multipliziert); `lens` = (distortion,
 /// vignette, tca_r, tca_b) nach `clamp_lens`; `flags` = (Verzeichnung
-/// rechnen, Vignette, TCA, 0) als 0/1. Der Test `geo_layout_wie_wgsl`
-/// vergleicht jeden Offset per naga mit dem Shader.
+/// rechnen, Vignette, TCA, 0) als 0/1; `src_win` = (offset_u, offset_v,
+/// scale_u, scale_v) des hochgeladenen Fensters (N8 Task 5): Quell-Texturen
+/// werden bei `src_win.xy + uv * src_win.zw` gelesen, Identitaet
+/// `(0, 0, 1, 1)`. Der Test `geo_layout_wie_wgsl` vergleicht jeden Offset
+/// per naga mit dem Shader.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct Geo {
@@ -105,9 +181,13 @@ pub struct Geo {
     pub uv_c2: [f32; 4],
     pub lens: [f32; 4],
     pub flags: [u32; 4],
+    pub src_win: [f32; 4],
 }
 
-const _: () = assert!(std::mem::size_of::<Geo>() == 80);
+const _: () = assert!(std::mem::size_of::<Geo>() == 96);
+
+/// Fenster-Identitaet von `Geo::src_win`.
+pub const SRC_WIN_IDENTITY: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 
 impl Geo {
     /// Aus der Geometrie von `p` fuer eine Quelle `src_w` x `src_h`
@@ -136,7 +216,45 @@ impl Geo {
                 u32::from(tca),
                 0,
             ],
+            src_win: SRC_WIN_IDENTITY,
         }
+    }
+
+    /// Wie `new` fuer den Bezug `r` (N8 Task 5): Seitenverhaeltnis aus der
+    /// ganzen Quelle; bei einer Kachel UV-Matrix der ganzen Ausgabe (f64)
+    /// mal Kachel-UV -> Ausgabe-UV, erst danach auf f32 gerundet; `src_win`
+    /// aus Fenster und Quellgroesse. Ganze Kachel und ganzes Fenster sind
+    /// bytegleich `new(p, src_w, src_h)`.
+    pub fn for_ref(p: &DevelopParams, r: &RenderRef) -> Geo {
+        let [sw, sh] = r.src_size;
+        let mut geo = Geo::new(p, sw, sh);
+        if !r.tile_is_whole() {
+            let g = &p.geometry;
+            let aspect = f64::from(sw) / f64::from(sh);
+            let m = uv_transform_matrix_f64(&g.crop, g.straighten_angle, aspect);
+            let [ow, oh] = r.out_size.map(f64::from);
+            let [tx, ty, tw, th] = r.out_tile.map(f64::from);
+            // Kachel-UV -> Ausgabe-UV: (tx + u * tw) / ow, (ty + v * th) / oh.
+            let (sx, sy, ox, oy) = (tw / ow, th / oh, tx / ow, ty / oh);
+            let c0 = [m[0] * sx, m[1] * sx, m[2] * sx];
+            let c1 = [m[3] * sy, m[4] * sy, m[5] * sy];
+            let c2: [f64; 3] = std::array::from_fn(|i| ox * m[i] + oy * m[3 + i] + m[6 + i]);
+            geo.uv_c0 = [c0[0] as f32, c0[1] as f32, c0[2] as f32, 0.0];
+            geo.uv_c1 = [c1[0] as f32, c1[1] as f32, c1[2] as f32, 0.0];
+            geo.uv_c2 = [c2[0] as f32, c2[1] as f32, c2[2] as f32, 0.0];
+        }
+        if !r.window_is_whole() {
+            let [x, y, w, h] = r.window.map(f64::from);
+            let [sw, sh] = [f64::from(sw), f64::from(sh)];
+            // Fenster-UV = (uv * Quelle - xy) / wh.
+            geo.src_win = [
+                (0.0 - x / w) as f32,
+                (0.0 - y / h) as f32,
+                (sw / w) as f32,
+                (sh / h) as f32,
+            ];
+        }
+        geo
     }
 }
 
@@ -495,6 +613,7 @@ mod tests {
             ("uv_c2", offset_of!(Geo, uv_c2)),
             ("lens", offset_of!(Geo, lens)),
             ("flags", offset_of!(Geo, flags)),
+            ("src_win", offset_of!(Geo, src_win)),
         ]
         .into_iter()
         .map(|(n, o)| (n.to_owned(), o))
@@ -525,7 +644,7 @@ mod tests {
             .collect();
         assert_eq!(wgsl, geo_offsets());
         assert_eq!(*span as usize, size_of::<Geo>());
-        assert_eq!(size_of::<Geo>(), 80);
+        assert_eq!(size_of::<Geo>(), 96);
     }
 
     #[test]
@@ -620,6 +739,118 @@ mod tests {
         assert_eq!(id.uv_c1, [0.0, 1.0, 0.0, 0.0]);
         assert_eq!(id.uv_c2, [0.0, 0.0, 1.0, 0.0]);
         assert_eq!(id.flags, [0; 4]);
+    }
+
+    #[test]
+    fn bezug_ganz_wie_new() {
+        let crop = CropRect {
+            x0: 0.1,
+            y0: 0.15,
+            x1: 0.85,
+            y1: 0.9,
+        };
+        let p =
+            DevelopParams::from_adjustments(&Adjustments::new_image()).with_geometry(Geometry {
+                crop,
+                straighten_angle: 0.07,
+                ..Geometry::default()
+            });
+        let out = output_size(3000, 2000, &p);
+        let g = Geo::for_ref(&p, &RenderRef::whole(3000, 2000, out));
+        assert_eq!(
+            bytemuck::bytes_of(&g),
+            bytemuck::bytes_of(&Geo::new(&p, 3000, 2000))
+        );
+        assert_eq!(g.src_win, SRC_WIN_IDENTITY);
+    }
+
+    /// Wendet die Spalten von `g` auf (u, v, 1) an (f64).
+    fn abbilden(g: &Geo, u: f64, v: f64) -> [f64; 2] {
+        let c = |a: [f32; 4], i: usize| f64::from(a[i]);
+        [
+            c(g.uv_c0, 0) * u + c(g.uv_c1, 0) * v + c(g.uv_c2, 0),
+            c(g.uv_c0, 1) * u + c(g.uv_c1, 1) * v + c(g.uv_c2, 1),
+        ]
+    }
+
+    #[test]
+    fn kachel_matrix_wie_ausgabe() {
+        let crop = CropRect {
+            x0: 0.05,
+            y0: 0.1,
+            x1: 0.95,
+            y1: 0.8,
+        };
+        let p =
+            DevelopParams::from_adjustments(&Adjustments::new_image()).with_geometry(Geometry {
+                crop,
+                straighten_angle: -0.12,
+                ..Geometry::default()
+            });
+        let out = output_size(4000, 3000, &p);
+        let ganz = Geo::new(&p, 4000, 3000);
+        let r = RenderRef {
+            src_size: [4000, 3000],
+            window: [0, 0, 4000, 3000],
+            out_size: out,
+            out_tile: [512, 300, 700, 400],
+        };
+        assert!(r.check().is_ok());
+        let k = Geo::for_ref(&p, &r);
+        for (u, v) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (0.37, 0.81), (1.0, 1.0)] {
+            let ou = (512.0 + u * 700.0) / f64::from(out[0]);
+            let ov = (300.0 + v * 400.0) / f64::from(out[1]);
+            let a = abbilden(&k, u, v);
+            let b = abbilden(&ganz, ou, ov);
+            assert!(
+                (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6,
+                "{a:?} {b:?}"
+            );
+        }
+        assert_eq!(k.src_win, SRC_WIN_IDENTITY);
+    }
+
+    #[test]
+    fn fenster_bildet_auf_textur_ab() {
+        let p = DevelopParams::from_adjustments(&Adjustments::new_image());
+        let r = RenderRef {
+            src_size: [6000, 4000],
+            window: [1000, 500, 2000, 1500],
+            out_size: [6000, 4000],
+            out_tile: [1064, 564, 1872, 1372],
+        };
+        assert!(r.check().is_ok());
+        assert_eq!(r.src_long_edge(), 6000);
+        let g = Geo::for_ref(&p, &r);
+        let win = |u: f64, v: f64| {
+            [
+                f64::from(g.src_win[0]) + u * f64::from(g.src_win[2]),
+                f64::from(g.src_win[1]) + v * f64::from(g.src_win[3]),
+            ]
+        };
+        // Fensterecken in Quell-UV -> 0 bzw. 1 in Fenster-UV.
+        let a = win(1000.0 / 6000.0, 500.0 / 4000.0);
+        let b = win(3000.0 / 6000.0, 2000.0 / 4000.0);
+        for (x, s) in a
+            .into_iter()
+            .zip([0.0, 0.0])
+            .chain(b.into_iter().zip([1.0, 1.0]))
+        {
+            assert!((x - s).abs() < 1e-6, "{x} != {s}");
+        }
+    }
+
+    #[test]
+    fn bezug_ausserhalb_abgelehnt() {
+        let mut r = RenderRef::whole(100, 80, [100, 80]);
+        assert!(r.check().is_ok());
+        r.window = [10, 0, 91, 80];
+        assert!(r.check().is_err());
+        r = RenderRef::whole(100, 80, [100, 80]);
+        r.out_tile = [0, 0, 0, 80];
+        assert!(r.check().is_err());
+        r.out_tile = [50, 40, 50, 41];
+        assert!(r.check().is_err());
     }
 
     #[test]
