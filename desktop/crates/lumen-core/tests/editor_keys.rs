@@ -1256,14 +1256,10 @@ fn esc_ohne_fokusbedingung() {
 
 #[test]
 fn reserviert_je_scope() {
-    assert_eq!(RESERVED.len(), 2);
+    assert_eq!(RESERVED.len(), 1);
     assert_eq!(
         RESERVED[0],
         (Scope::Editor, Chord::plain(EdKey::P), "N7 Presets")
-    );
-    assert_eq!(
-        RESERVED[1],
-        (Scope::Global, Chord::ctrl(EdKey::E), "N8 Export")
     );
     // P: im Editor reserviert, in der Bibliothek „Ausgewählt“.
     assert_eq!(key_action(&plain(EdKey::P), &frei()), None);
@@ -1324,6 +1320,7 @@ fn befehls_ids_n6() {
     assert_eq!(cmd::IMPORT_CARD, "builtin.import.card");
     assert_eq!(cmd::VIEW_LIBRARY, "builtin.view.library");
     assert_eq!(cmd::VIEW_EDITOR, "builtin.view.editor");
+    assert_eq!(cmd::FILE_EXPORT, "builtin.file.export");
     assert_eq!(cmd::ESCAPE, "builtin.escape");
     assert_eq!(
         cmd::LIBRARY_RATE,
@@ -1342,4 +1339,33 @@ fn befehls_ids_n6() {
 fn kontext_standard_ist_editor() {
     assert_eq!(KeyContext::default().view, Scope::Editor);
     assert_eq!(Scope::default(), Scope::Editor);
+}
+
+#[test]
+fn strg_e_exportiert_in_beiden_ansichten() {
+    // N8: Strg+E ist echte Belegung (frueher `RESERVED`), Scope Global.
+    assert!(RESERVED.iter().all(|(_, c, _)| *c != Chord::ctrl(EdKey::E)));
+    let b = BINDINGS
+        .iter()
+        .find(|b| b.command == cmd::FILE_EXPORT)
+        .expect("Strg+E fehlt in BINDINGS");
+    assert_eq!(b.scope, Scope::Global);
+    assert_eq!(b.chord, Chord::ctrl(EdKey::E));
+    assert_eq!(key_action(&strg(EdKey::E), &frei()), Some(cmd::FILE_EXPORT));
+    assert_eq!(key_action(&strg(EdKey::E), &bib()), Some(cmd::FILE_EXPORT));
+    // Dialog offen: gesperrt wie jede Taste ausser Esc.
+    let modal = KeyContext {
+        modal_open: true,
+        ..frei()
+    };
+    assert_eq!(key_action(&strg(EdKey::E), &modal), None);
+    // Hilfe zeigt Strg+E in beiden Ansichten.
+    for view in [Scope::Editor, Scope::Library] {
+        assert!(
+            shortcut_table(view)
+                .iter()
+                .any(|r| r.command == cmd::FILE_EXPORT && r.keys == "Strg+E"),
+            "{view:?}"
+        );
+    }
 }

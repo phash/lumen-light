@@ -7,7 +7,8 @@
 //! (offen/zu), `last_folder`. N6 (Spec „Einstellungen“): `[library]` (Ansicht,
 //! Kachelgroesse, Quelle, `[library.filter]` als `filter_to_pairs` ohne
 //! Standardwerte), `[import]` (Fotowurzel, Karten-Banner, XMP schreiben,
-//! Sprache der Labelnamen), `[cache]` (1600er-Grenze). Unbekannte Schluessel
+//! Sprache der Labelnamen), `[cache]` (1600er-Grenze). N8: `[export]`
+//! (zuletzt benutzte Export-Werte, Spec N8 „Dialog“). Unbekannte Schluessel
 //! bleiben erhalten (privater `toml::Table`, auch in den N6-Tabellen). Eine defekte Datei (kein TOML, oder ein bekannter Schluessel
 //! mit falschem Typ) ergibt Standardwerte plus Warnung fuer stderr; das
 //! naechste Schreiben ersetzt sie.
@@ -47,6 +48,14 @@ const KEY_CARD_PROMPT: &str = "card_prompt";
 const KEY_XMP_WRITE: &str = "xmp_write";
 const KEY_XMP_LABEL_NAMES: &str = "xmp_label_names";
 const KEY_THUMBS_1600_MAX_MB: &str = "thumbs_1600_max_mb";
+const KEY_EXPORT: &str = "export";
+const KEY_FORMAT: &str = "format";
+const KEY_QUALITY: &str = "quality";
+const KEY_TIFF_DEFLATE: &str = "tiff_deflate";
+const KEY_SIZE: &str = "size";
+const KEY_META: &str = "meta";
+const KEY_TARGET: &str = "target";
+const KEY_FOLDER: &str = "folder";
 /// Standard der 1600er-Grenze in MB.
 pub const THUMBS_1600_MAX_MB_DEFAULT: u64 = 2_048;
 /// Ordner unter dem Bilder-Ordner fuer den Kamera-Import (A11).
@@ -165,6 +174,203 @@ impl Default for CacheSettings {
     }
 }
 
+/// Format im Export-Dialog (ohne Qualitaet bzw. Kompression).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportFormatKind {
+    Jpeg,
+    Png,
+    Tiff,
+}
+
+impl ExportFormatKind {
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            ExportFormatKind::Jpeg => "jpeg",
+            ExportFormatKind::Png => "png",
+            ExportFormatKind::Tiff => "tiff",
+        }
+    }
+
+    pub fn from_wire(s: &str) -> Option<ExportFormatKind> {
+        match s {
+            "jpeg" => Some(ExportFormatKind::Jpeg),
+            "png" => Some(ExportFormatKind::Png),
+            "tiff" => Some(ExportFormatKind::Tiff),
+            _ => None,
+        }
+    }
+
+    pub fn of(f: lumen_export::Format) -> ExportFormatKind {
+        match f {
+            lumen_export::Format::Jpeg { .. } => ExportFormatKind::Jpeg,
+            lumen_export::Format::Png => ExportFormatKind::Png,
+            lumen_export::Format::Tiff { .. } => ExportFormatKind::Tiff,
+        }
+    }
+}
+
+/// `[export]`: zuletzt benutzte Werte des Export-Dialogs (Spec N8 „Dialog“).
+/// `quality`, `tiff_deflate` und `long_edge` bleiben auch gemerkt, wenn das
+/// Format bzw. die Groesse gerade anders steht; `folder` auch bei Ziel
+/// „neben dem Original“. TOML: `size` = `"original"` oder Zahl,
+/// `meta` = `"camera"`/`"none"`, `target` = `"beside"`/`"folder"`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExportSettings {
+    pub format: ExportFormatKind,
+    pub quality: u8,
+    pub tiff_deflate: bool,
+    /// `None` = Original.
+    pub size: Option<u32>,
+    /// Gemerkte lange Kante (auch bei „Original“).
+    pub long_edge: u32,
+    pub meta: lumen_export::MetaMode,
+    /// Fester Ordner gewaehlt (sonst `Export/` neben dem Original).
+    pub fixed: bool,
+    pub folder: Option<PathBuf>,
+    extra: toml::Table,
+}
+
+/// Standard-Qualitaet und -Kante = Vorgabe „Web“.
+const EXPORT_DEFAULT_QUALITY: u8 = 85;
+const EXPORT_DEFAULT_LONG_EDGE: u32 = 2048;
+
+impl Default for ExportSettings {
+    fn default() -> Self {
+        ExportSettings {
+            format: ExportFormatKind::Jpeg,
+            quality: EXPORT_DEFAULT_QUALITY,
+            tiff_deflate: true,
+            size: Some(EXPORT_DEFAULT_LONG_EDGE),
+            long_edge: EXPORT_DEFAULT_LONG_EDGE,
+            meta: lumen_export::MetaMode::CameraLens,
+            fixed: false,
+            folder: None,
+            extra: toml::Table::new(),
+        }
+    }
+}
+
+impl ExportSettings {
+    /// Export-Optionen aus den gemerkten Werten. Fester Ordner ohne Ordner =
+    /// neben dem Original.
+    pub fn options(&self) -> lumen_export::ExportOptions {
+        use lumen_export::{Format, Size, Target};
+        let format = match self.format {
+            ExportFormatKind::Jpeg => Format::Jpeg {
+                quality: self.quality,
+            },
+            ExportFormatKind::Png => Format::Png,
+            ExportFormatKind::Tiff => Format::Tiff {
+                deflate: self.tiff_deflate,
+            },
+        };
+        let size = self.size.map_or(Size::Original, Size::long_edge);
+        let target = match (&self.folder, self.fixed) {
+            (Some(f), true) => Target::Folder(f.clone()),
+            _ => Target::BesideOriginal,
+        };
+        lumen_export::ExportOptions {
+            format,
+            size,
+            meta: self.meta,
+            target,
+        }
+    }
+
+    /// Uebernimmt Optionen (Bestaetigen im Dialog); gemerkte Werte anderer
+    /// Formate bleiben.
+    pub fn take_options(&mut self, o: &lumen_export::ExportOptions) {
+        use lumen_export::{Format, Size, Target};
+        self.format = ExportFormatKind::of(o.format);
+        match o.format {
+            Format::Jpeg { quality } => self.quality = quality,
+            Format::Tiff { deflate } => self.tiff_deflate = deflate,
+            Format::Png => {}
+        }
+        match o.size {
+            Size::Original => self.size = None,
+            Size::LongEdge(n) => {
+                self.size = Some(n);
+                self.long_edge = n;
+            }
+        }
+        self.meta = o.meta;
+        match &o.target {
+            Target::BesideOriginal => self.fixed = false,
+            Target::Folder(f) => {
+                self.fixed = true;
+                self.folder = Some(f.clone());
+            }
+        }
+    }
+
+    fn from_table(mut t: toml::Table) -> Result<ExportSettings, String> {
+        let mut s = ExportSettings::default();
+        if let Some(v) = take_str(&mut t, KEY_EXPORT, KEY_FORMAT)? {
+            s.format = ExportFormatKind::from_wire(&v).unwrap_or(s.format);
+        }
+        if let Some(v) = take_int(&mut t, KEY_EXPORT, KEY_QUALITY)? {
+            s.quality = u8::try_from(v.clamp(1, 100)).unwrap_or(EXPORT_DEFAULT_QUALITY);
+        }
+        if let Some(v) = take_bool(&mut t, KEY_EXPORT, KEY_TIFF_DEFLATE)? {
+            s.tiff_deflate = v;
+        }
+        match t.remove(KEY_SIZE) {
+            None => {}
+            Some(toml::Value::String(v)) if v == "original" => s.size = None,
+            Some(toml::Value::Integer(n)) => {
+                let n = u32::try_from(n.max(0)).unwrap_or(u32::MAX).clamp(
+                    lumen_export::Size::MIN_LONG_EDGE,
+                    lumen_export::Size::MAX_LONG_EDGE,
+                );
+                s.size = Some(n);
+                s.long_edge = n;
+            }
+            Some(_) => {
+                return Err(format!(
+                    "{KEY_EXPORT}.{KEY_SIZE}: \"original\" oder Zahl erwartet"
+                ));
+            }
+        }
+        if let Some(v) = take_str(&mut t, KEY_EXPORT, KEY_META)? {
+            s.meta = match v.as_str() {
+                "none" => lumen_export::MetaMode::None,
+                _ => lumen_export::MetaMode::CameraLens,
+            };
+        }
+        if let Some(v) = take_str(&mut t, KEY_EXPORT, KEY_TARGET)? {
+            s.fixed = v == "folder";
+        }
+        if let Some(v) = take_str(&mut t, KEY_EXPORT, KEY_FOLDER)? {
+            s.folder = (!v.is_empty()).then(|| PathBuf::from(v));
+        }
+        s.extra = t;
+        Ok(s)
+    }
+
+    fn to_table(&self) -> toml::Table {
+        let mut t = self.extra.clone();
+        t.insert(KEY_FORMAT.into(), self.format.wire_name().into());
+        t.insert(KEY_QUALITY.into(), i64::from(self.quality).into());
+        t.insert(KEY_TIFF_DEFLATE.into(), self.tiff_deflate.into());
+        match self.size {
+            None => t.insert(KEY_SIZE.into(), "original".into()),
+            Some(n) => t.insert(KEY_SIZE.into(), i64::from(n).into()),
+        };
+        let meta = match self.meta {
+            lumen_export::MetaMode::CameraLens => "camera",
+            lumen_export::MetaMode::None => "none",
+        };
+        t.insert(KEY_META.into(), meta.into());
+        let target = if self.fixed { "folder" } else { "beside" };
+        t.insert(KEY_TARGET.into(), target.into());
+        if let Some(p) = self.folder.as_deref().and_then(Path::to_str) {
+            t.insert(KEY_FOLDER.into(), p.into());
+        }
+        t
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub single_key_shortcuts: bool,
@@ -173,6 +379,7 @@ pub struct Settings {
     pub library: LibrarySettings,
     pub import: ImportSettings,
     pub cache: CacheSettings,
+    pub export: ExportSettings,
     /// Unbekannte Schluessel, unveraendert zurueckgeschrieben.
     extra: toml::Table,
 }
@@ -186,6 +393,7 @@ impl Default for Settings {
             library: LibrarySettings::default(),
             import: ImportSettings::default(),
             cache: CacheSettings::default(),
+            export: ExportSettings::default(),
             extra: toml::Table::new(),
         }
     }
@@ -464,6 +672,7 @@ impl Settings {
         s.library = LibrarySettings::from_table(take_table(&mut extra, KEY_LIBRARY)?)?;
         s.import = ImportSettings::from_table(take_table(&mut extra, KEY_IMPORT)?)?;
         s.cache = CacheSettings::from_table(take_table(&mut extra, KEY_CACHE)?)?;
+        s.export = ExportSettings::from_table(take_table(&mut extra, KEY_EXPORT)?)?;
         s.extra = extra;
         Ok(s)
     }
@@ -497,6 +706,10 @@ impl Settings {
             toml::Value::Table(self.import.to_table()),
         );
         t.insert(KEY_CACHE.into(), toml::Value::Table(self.cache.to_table()));
+        t.insert(
+            KEY_EXPORT.into(),
+            toml::Value::Table(self.export.to_table()),
+        );
         toml::to_string(&t).unwrap_or_default()
     }
 

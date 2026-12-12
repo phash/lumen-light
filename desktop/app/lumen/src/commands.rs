@@ -10,7 +10,8 @@
 //!    Kontext `Library` die Bibliothek (`CommandEnv::library`, N6).
 //! 2. `needs_editable` (nur eingebaute Befehle, Ruling 14) braucht ein
 //!    bearbeitbares Bild; bei HE ist `selection = 1`, aber `editable = false`.
-//!    `builtin.import.card` braucht eine erkannte Karte (`CommandEnv::card`).
+//!    `builtin.import.card` braucht eine erkannte Karte (`CommandEnv::card`),
+//!    `builtin.file.export` ein exportierbares Ziel (`CommandEnv::export`, N8).
 //! 3. Masken-Kontingent (nur eingebaute Add-Befehle, Spec „Tastenbelegung“):
 //!    aus, wenn die Art schon `max_count` Masken hat.
 //! 4. `enabled_when` ueber den Ausdrucks-Auswerter aus
@@ -76,6 +77,10 @@ pub struct CommandEnv {
     /// Eine Karte ist erkannt (`builtin.import.card`, N6 Task 17), nicht
     /// Teil von `EvalEnv`.
     pub card: bool,
+    /// Export moeglich (`builtin.file.export`, N8): Export-Thread da und im
+    /// Editor ein bearbeitbares Bild bzw. in der Bibliothek Bilder in der
+    /// Ergebnisliste (Auswahl oder aktives Bild). Nicht Teil von `EvalEnv`.
+    pub export: bool,
 }
 
 impl CommandEnv {
@@ -146,7 +151,7 @@ impl CommandBus {
     pub fn builtin() -> Self {
         use CommandContext::{Editor, Global};
         // (id, Titel, Menue, Kontext, braucht Bild, braucht bearbeitbares Bild)
-        let tabelle: [Zeile; 40] = [
+        let tabelle: [Zeile; 41] = [
             (
                 cmd::FILE_OPEN,
                 strings::MENU_FILE_OPEN,
@@ -170,6 +175,15 @@ impl CommandBus {
             (
                 cmd::IMPORT_CARD,
                 strings::MENU_FILE_IMPORT_CARD,
+                Some(strings::MENU_FILE),
+                Global,
+                false,
+                false,
+            ),
+            // N8: „Datei → Exportieren …“ (Strg+E), Editor und Bibliothek.
+            (
+                cmd::FILE_EXPORT,
+                strings::MENU_FILE_EXPORT,
                 Some(strings::MENU_FILE),
                 Global,
                 false,
@@ -619,6 +633,9 @@ impl CommandBus {
             return false;
         }
         if c.id == cmd::IMPORT_CARD && !env.card {
+            return false;
+        }
+        if c.id == cmd::FILE_EXPORT && !env.export {
             return false;
         }
         if c.source == CommandSource::Builtin

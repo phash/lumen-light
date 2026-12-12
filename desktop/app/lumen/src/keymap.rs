@@ -249,27 +249,32 @@ mod tests {
 
     #[test]
     fn reservierte_tasten_bekannt() {
-        for (chord, grund) in [
-            (Chord::plain(EdKey::P), "N7 Presets"),
-            (Chord::ctrl(EdKey::E), "N8 Export"),
-        ] {
-            let mut km = Keymap::builtin();
-            assert_eq!(km.resolve(Scope::Editor, &chord), None);
-            km.propose(chord, "plugin.x.foo".into(), "x".into());
-            let k = km.conflicts();
-            assert_eq!(k.len(), 1, "{chord:?}");
-            assert_eq!(k[0].reason, grund);
-            assert!(!km.accept(&chord, "plugin.x.foo"));
-            assert_eq!(km.resolve(Scope::Editor, &chord), None);
-        }
-        // N6: P ist nur im Editor reserviert, in der Bibliothek „Ausgewählt“;
-        // Strg+E (N8) ist in beiden Ansichten reserviert.
-        let km = Keymap::builtin();
+        let chord = Chord::plain(EdKey::P);
+        let mut km = Keymap::builtin();
+        assert_eq!(km.resolve(Scope::Editor, &chord), None);
+        km.propose(chord, "plugin.x.foo".into(), "x".into());
+        let k = km.conflicts();
+        assert_eq!(k.len(), 1, "{chord:?}");
+        assert_eq!(k[0].reason, "N7 Presets");
+        assert!(!km.accept(&chord, "plugin.x.foo"));
+        assert_eq!(km.resolve(Scope::Editor, &chord), None);
+        // N6: P ist nur im Editor reserviert, in der Bibliothek „Ausgewählt“.
+        // N8: Strg+E ist nicht mehr reserviert, sondern Export in beiden
+        // Ansichten; ein Plugin bekommt die Taste nicht.
+        let mut km = Keymap::builtin();
         assert_eq!(
             km.resolve(Scope::Library, &Chord::plain(EdKey::P)),
             Some(cmd::LIBRARY_FLAG_PICK)
         );
-        assert_eq!(km.resolve(Scope::Library, &Chord::ctrl(EdKey::E)), None);
+        let e = Chord::ctrl(EdKey::E);
+        for view in ANSICHTEN {
+            assert_eq!(km.resolve(view, &e), Some(cmd::FILE_EXPORT));
+        }
+        km.propose(e, "plugin.x.foo".into(), "x".into());
+        let k = km.conflicts();
+        assert_eq!(k.len(), 1);
+        assert_eq!(k[0].reason, cmd::FILE_EXPORT);
+        assert!(!km.accept(&e, "plugin.x.foo"));
         // N4: R ist echte Belegung statt Reservierung.
         let r = Chord::plain(EdKey::R);
         let mut km = Keymap::builtin();

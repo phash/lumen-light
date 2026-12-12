@@ -55,3 +55,49 @@ pub fn show(ctx: &egui::Context, file_name: &str) -> Answer {
     }
     antwort
 }
+
+/// „Export läuft (5 / 12). Beenden bricht ihn ab.“
+pub fn export_text(done: u64, total: u64) -> String {
+    format!(
+        "{}{done}{}{total}{}",
+        strings::EXPORT_QUIT_PREFIX,
+        strings::EXPORT_QUIT_SEP,
+        strings::EXPORT_QUIT_SUFFIX
+    )
+}
+
+/// Rueckfrage beim Beenden mit laufendem Export (Spec N8 „Fortschritt,
+/// Abbruch, Fehler“): „Trotzdem beenden“ bricht den Export ab, „Abbrechen“
+/// (auch Esc und Klick daneben) laesst ihn weiterlaufen.
+pub fn show_export(ctx: &egui::Context, done: u64, total: u64) -> Answer {
+    let mut antwort = Answer::None;
+    let m = egui::Modal::new(Id::unique("lumen-export-quit"))
+        .frame(card_frame())
+        .show(ctx, |ui| {
+            ui.set_max_width(460.0);
+            dialog_body(
+                ui,
+                strings::QUIT_DIALOG_TITLE,
+                ids::EXPORT_QUIT_DIALOG,
+                |ui| {
+                    ui.label(RichText::new(export_text(done, total)).color(theme::STONE_200));
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        let weiter = ui.button(strings::QUIT_ANYWAY);
+                        a11y::set_test_id(ui.ctx(), weiter.id, ids::EXPORT_QUIT_ANYWAY);
+                        let ab = ui.button(strings::QUIT_CANCEL);
+                        a11y::set_test_id(ui.ctx(), ab.id, ids::EXPORT_QUIT_CANCEL);
+                        if weiter.clicked() {
+                            antwort = Answer::QuitAnyway;
+                        } else if ab.clicked() {
+                            antwort = Answer::Cancel;
+                        }
+                    });
+                },
+            );
+        });
+    if antwort == Answer::None && m.should_close() {
+        antwort = Answer::Cancel;
+    }
+    antwort
+}

@@ -206,6 +206,8 @@ test_ids! {
     // Stapelleiste (`Library.tsx`, Web-IDs).
     BATCH_META = "batch-meta";
     BATCH_CLEAR_SELECTION = "batch-clear-selection";
+    /// Builder-ID: „Exportieren …“ in der Stapelleiste (N8).
+    BATCH_EXPORT = "batch-export";
     // Zustaende (`library-*` Web, Rest Desktop-neu).
     LIBRARY_EMPTY = "library-empty";
     LIBRARY_EMPTY_ADD_FOLDER = "library-empty-add-folder";
@@ -258,6 +260,42 @@ test_ids! {
     CARD_OTHER_FILES = "card-other-files";
     CARD_IMPORT_START = "card-import-start";
     CARD_IMPORT_CANCEL = "card-import-cancel";
+    // Export (N8 Task 9): Web-IDs (`ExportDialog.tsx`) plus Spec-IDs.
+    EXPORT_DIALOG = "export-dialog";
+    EXPORT_FORMAT = "export-format";
+    EXPORT_QUALITY = "export-quality";
+    /// Lange Kante (Web: Breite).
+    EXPORT_WIDTH = "export-width";
+    EXPORT_CONFIRM = "export-confirm";
+    EXPORT_CANCEL = "export-cancel";
+    EXPORT_PRESET_WEB = "export-preset-web";
+    EXPORT_PRESET_FULL = "export-preset-full";
+    EXPORT_PRESET_TIFF = "export-preset-tiff";
+    EXPORT_SIZE_ORIGINAL = "export-size-original";
+    /// Builder-ID: Auswahl „Lange Kante“.
+    EXPORT_SIZE_LONG_EDGE = "export-size-long-edge";
+    EXPORT_META_CAMERA = "export-meta-camera";
+    EXPORT_META_NONE = "export-meta-none";
+    EXPORT_TARGET_BESIDE = "export-target-beside";
+    EXPORT_TARGET_FIXED = "export-target-fixed";
+    EXPORT_TARGET_FOLDER = "export-target-folder";
+    /// Builder-ID: Knopf „…“ (Ordnerdialog).
+    EXPORT_TARGET_PICK = "export-target-pick";
+    EXPORT_TIFF_COMPRESSION = "export-tiff-compression";
+    /// Builder-IDs: Hinweise im Dialog.
+    EXPORT_OFFLINE = "export-offline";
+    EXPORT_CARD_TARGET = "export-card-target";
+    /// Builder-IDs: Ende-Meldung in der Jobleiste.
+    EXPORT_DONE = "export-done";
+    EXPORT_DONE_CLOSE = "export-done-close";
+    EXPORT_OPEN_FOLDER = "export-open-folder";
+    /// Liste Datei + Grund (Spec-ID) und ihr „Schließen“.
+    EXPORT_ERRORS = "export-errors";
+    EXPORT_ERRORS_CLOSE = "export-errors-close";
+    /// Builder-IDs: Rueckfrage beim Beenden mit laufendem Export.
+    EXPORT_QUIT_DIALOG = "export-quit-dialog";
+    EXPORT_QUIT_ANYWAY = "export-quit-anyway";
+    EXPORT_QUIT_CANCEL = "export-quit-cancel";
 }
 
 /// Quellenzeile einer erkannten Karte (`source-card-{n}`, n = 0-basierte
@@ -530,6 +568,15 @@ pub fn job_cancel(id: lumen_catalog::JobId) -> String {
     format!("job-cancel-{}", id.0)
 }
 
+/// Export-Stapel in der Jobleiste (N8, Builder-ID).
+pub fn export_job(id: crate::export_worker::ExportJobId) -> String {
+    format!("export-job-{}", id.0)
+}
+
+pub fn export_job_cancel(id: crate::export_worker::ExportJobId) -> String {
+    format!("export-job-cancel-{}", id.0)
+}
+
 /// Alle erzeugten Bibliotheks-IDs mit Beispielwert 7 (bzw. jedem Label),
 /// fuer die Eindeutigkeits- und Web-Pruefung in `tests/ui_ids.rs`.
 pub fn library_generated_examples() -> Vec<String> {
@@ -568,6 +615,8 @@ pub fn library_generated_examples() -> Vec<String> {
         job_cancel(j),
         source_card(0),
         card_group("2026-12-04"),
+        export_job(crate::export_worker::ExportJobId(7)),
+        export_job_cancel(crate::export_worker::ExportJobId(7)),
     ];
     v.extend(ColorLabel::ALL.map(filter_label));
     for p in [tile_prefix(i), row_prefix(i), BATCH_PREFIX.to_owned()] {

@@ -730,4 +730,73 @@ ui_strings! {
     /// „2“ + dieser Text (A59).
     CARD_DUP_UNCHECKED_ONE = "1 Foto kopiert, Duplikatprüfung nicht möglich (Laufwerk nicht verbunden).";
     CARD_DUP_UNCHECKED_SUFFIX = " Fotos kopiert, Duplikatprüfung nicht möglich (Laufwerk nicht verbunden).";
+
+    // ----- Export (N8 Task 9, Spec N8 „Einstieg“, „Dialog“, „Fortschritt“) -----
+    /// Menue „Datei → Exportieren …“ (`builtin.file.export`, Strg+E).
+    MENU_FILE_EXPORT = "Exportieren …";
+    /// Titel „Exportieren — 12 Bilder“ in Teilen; ein Bild: eigener Text.
+    EXPORT_TITLE_PREFIX = "Exportieren — ";
+    EXPORT_TITLE_SUFFIX = " Bilder";
+    EXPORT_TITLE_ONE = "Exportieren — 1 Bild";
+    EXPORT_PRESET = "Vorgabe";
+    EXPORT_PRESET_WEB = "Web";
+    EXPORT_PRESET_FULL = "Voll";
+    EXPORT_PRESET_TIFF = "TIFF 16";
+    EXPORT_FORMAT = "Format";
+    EXPORT_FORMAT_JPEG = "JPEG";
+    EXPORT_FORMAT_PNG = "PNG";
+    EXPORT_FORMAT_TIFF = "TIFF";
+    EXPORT_QUALITY = "Qualität";
+    /// TIFF-Kompression (Name des Auswahlfelds) und ihre Werte.
+    EXPORT_COMPRESSION = "Kompression";
+    EXPORT_COMPRESSION_NONE = "Keine";
+    EXPORT_COMPRESSION_DEFLATE = "Deflate";
+    EXPORT_SIZE = "Größe";
+    EXPORT_SIZE_ORIGINAL = "Original";
+    EXPORT_SIZE_LONG_EDGE = "Lange Kante";
+    EXPORT_PX = "px";
+    EXPORT_META = "Metadaten";
+    EXPORT_META_CAMERA = "Kamera und Objektiv";
+    EXPORT_META_NONE = "Keine";
+    EXPORT_TARGET = "Ziel";
+    EXPORT_TARGET_BESIDE = "Ordner „Export“ neben dem Original";
+    EXPORT_TARGET_FIXED = "Fester Ordner";
+    /// Knopf neben dem festen Ordner (Ordnerdialog).
+    EXPORT_TARGET_PICK = "…";
+    /// Fester Ordner noch nicht gewaehlt.
+    EXPORT_TARGET_NONE = "kein Ordner gewählt";
+    /// „2“ + „ Bilder offline, werden übersprungen.“; ein Bild: eigener Text.
+    EXPORT_OFFLINE_ONE = "1 Bild offline, wird übersprungen.";
+    EXPORT_OFFLINE_SUFFIX = " Bilder offline, werden übersprungen.";
+    EXPORT_CARD_TARGET = "Exportieren auf die Speicherkarte ist nicht möglich.";
+    EXPORT_CANCEL = "Abbrechen";
+    EXPORT_CONFIRM = "Exportieren";
+    /// Jobleiste: „Export“ + „ 5/12“.
+    EXPORT_JOB = "Export";
+    /// Ende: „12“ + „ Bilder exportiert“ bzw. „12“ + „ exportiert, “ + „1“ +
+    /// „ Fehler“.
+    EXPORT_DONE_ONE = "1 Bild exportiert";
+    EXPORT_DONE_SUFFIX = " Bilder exportiert";
+    EXPORT_DONE_FAILED_MID = " exportiert, ";
+    EXPORT_DONE_FAILED_SUFFIX = " Fehler";
+    EXPORT_OPEN_FOLDER = "Ordner öffnen";
+    /// Dialog `export-errors` (Datei + Grund, danach Hinweise).
+    EXPORT_RESULT_TITLE = "Export: Fehler und Hinweise";
+    /// Beenden: „Export läuft (“ + „5“ + „ / “ + „12“ + „). Beenden bricht ihn ab.“
+    EXPORT_QUIT_PREFIX = "Export läuft (";
+    EXPORT_QUIT_SEP = " / ";
+    EXPORT_QUIT_SUFFIX = "). Beenden bricht ihn ab.";
+    /// Hinweis je Bild (E14).
+    EXPORT_HINT_SIDECAR_NEWER = "Begleitdatei neuer als Katalog, Katalogstand exportiert";
+    /// Gruende je `ExportError`.
+    EXPORT_ERR_IO = "Lese- oder Schreibfehler";
+    EXPORT_ERR_DISK_FULL = "Kein Platz mehr am Ziel";
+    EXPORT_ERR_NOT_WRITABLE = "Zielordner ist nicht beschreibbar";
+    EXPORT_ERR_ENCODE = "Datei konnte nicht erzeugt werden";
+    EXPORT_ERR_OFFLINE = "Laufwerk nicht verbunden";
+    EXPORT_ERR_ON_CARD = "Ziel liegt auf der Speicherkarte";
+    EXPORT_ERR_DECODE = "Bild konnte nicht gelesen werden";
+    EXPORT_ERR_GPU = "Grafikfehler";
+    EXPORT_ERR_CANCELLED = "Abgebrochen";
+    EXPORT_ERR_INTERNAL = "Interner Fehler";
 }

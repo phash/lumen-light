@@ -179,6 +179,7 @@ const LEISTEN: &[&str] = &[
     ids::CARD_IMPORT_OPEN,
     ids::BATCH_META,
     ids::BATCH_CLEAR_SELECTION,
+    ids::BATCH_EXPORT,
     ids::JOB_BAR,
     ids::IMPORT_HIDDEN_NOTICE,
 ];
@@ -244,6 +245,38 @@ const KARTE: &[&str] = &[
 const WATCHER: &[&str] = &[ids::WATCH_LIMIT];
 /// N6 XMP (Task 19): Menue-Haekchen (`tests/library_sources.rs`).
 const XMP: &[&str] = &[ids::SETTINGS_XMP_WRITE];
+/// N8 Export (Task 9): Dialog, Jobleiste, Ende-Meldung, Liste, Rueckfrage
+/// (Szenario `tests/export_ui.rs` `testids_vollstaendig`).
+const EXPORT: &[&str] = &[
+    ids::EXPORT_DIALOG,
+    ids::EXPORT_PRESET_WEB,
+    ids::EXPORT_PRESET_FULL,
+    ids::EXPORT_PRESET_TIFF,
+    ids::EXPORT_FORMAT,
+    ids::EXPORT_QUALITY,
+    ids::EXPORT_TIFF_COMPRESSION,
+    ids::EXPORT_SIZE_ORIGINAL,
+    ids::EXPORT_SIZE_LONG_EDGE,
+    ids::EXPORT_WIDTH,
+    ids::EXPORT_META_CAMERA,
+    ids::EXPORT_META_NONE,
+    ids::EXPORT_TARGET_BESIDE,
+    ids::EXPORT_TARGET_FIXED,
+    ids::EXPORT_TARGET_FOLDER,
+    ids::EXPORT_TARGET_PICK,
+    ids::EXPORT_OFFLINE,
+    ids::EXPORT_CARD_TARGET,
+    ids::EXPORT_CANCEL,
+    ids::EXPORT_CONFIRM,
+    ids::EXPORT_DONE,
+    ids::EXPORT_DONE_CLOSE,
+    ids::EXPORT_OPEN_FOLDER,
+    ids::EXPORT_ERRORS,
+    ids::EXPORT_ERRORS_CLOSE,
+    ids::EXPORT_QUIT_DIALOG,
+    ids::EXPORT_QUIT_ANYWAY,
+    ids::EXPORT_QUIT_CANCEL,
+];
 
 #[test]
 fn ids_vollstaendig_abgedeckt() {
@@ -278,6 +311,7 @@ fn ids_vollstaendig_abgedeckt() {
         KARTE,
         WATCHER,
         XMP,
+        EXPORT,
     ] {
         for id in liste {
             assert!(abgedeckt.insert(id), "{id} doppelt in den Szenarien");

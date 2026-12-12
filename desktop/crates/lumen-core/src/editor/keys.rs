@@ -103,6 +103,8 @@ pub mod cmd {
     pub const IMPORT_CARD: &str = "builtin.import.card";
     pub const VIEW_LIBRARY: &str = "builtin.view.library";
     pub const VIEW_EDITOR: &str = "builtin.view.editor";
+    // N8 (Spec N8 „Einstieg“).
+    pub const FILE_EXPORT: &str = "builtin.file.export";
 }
 
 /// Wo eine Bindung gilt (A39: eine Tabelle fuer Editor und Bibliothek).
@@ -377,12 +379,11 @@ impl Chord {
 }
 
 /// Reservierte Tasten je Scope (Konfliktschicht), noch ohne Befehl. `R` ist
-/// seit N4 echte Belegung (`cmd::GEOMETRY_CROP_TOGGLE`); `P` ist nur im
-/// Editor reserviert, in der Bibliothek „Ausgewählt“ (Spec N6).
-pub const RESERVED: &[(Scope, Chord, &str)] = &[
-    (Scope::Editor, Chord::plain(EdKey::P), "N7 Presets"),
-    (Scope::Global, Chord::ctrl(EdKey::E), "N8 Export"),
-];
+/// seit N4 echte Belegung (`cmd::GEOMETRY_CROP_TOGGLE`), Strg+E seit N8
+/// (`cmd::FILE_EXPORT`); `P` ist nur im Editor reserviert, in der
+/// Bibliothek „Ausgewählt“ (Spec N6).
+pub const RESERVED: &[(Scope, Chord, &str)] =
+    &[(Scope::Editor, Chord::plain(EdKey::P), "N7 Presets")];
 
 /// Ein Tastenereignis (gedrueckt mit/ohne Wiederholung oder losgelassen).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -520,6 +521,8 @@ const COND_LIB_RESCAN: &str = "Bibliothek";
 const COND_IMPORT_FOLDER: &str = "außer Texteingabe und Dialog";
 const COND_IMPORT_CARD: &str = "Karte erkannt";
 const COND_VIEW_LIBRARY: &str = "Einzeltaste";
+// N8 Export (Spec N8 „Einstieg“).
+const COND_EXPORT: &str = "Editor: bearbeitbares Bild; Bibliothek: Auswahl oder aktives Bild";
 
 /// Bibliotheks-Bindung auf der fokussierten Kachel/Zeile (Leertaste,
 /// Meta-Tasten, E/Enter; Spec N6 „Tastenbelegung“).
@@ -621,6 +624,16 @@ pub const BINDINGS: &[Binding] = &[
         Need::Always,
         false,
         COND_OPEN,
+    ),
+    // N8: Strg+E in beiden Ansichten (frueher in `RESERVED`); ob der Befehl
+    // aktiv ist, entscheidet der Befehlsbus (Bild bearbeitbar bzw. Auswahl).
+    global(
+        Chord::ctrl(EdKey::E),
+        Trigger::PressNoRepeat,
+        cmd::FILE_EXPORT,
+        Need::Always,
+        false,
+        COND_EXPORT,
     ),
     bind(
         Chord::ctrl(EdKey::Z),

@@ -2,7 +2,8 @@
 //! `batch-meta`): erscheint ab einem ausgewaehlten Bild, Gruppe „Auswahl (n)
 //! bewerten“ mit Sternen inkl. `batch-star-0`, Markierung inkl.
 //! `batch-unflag`, Farblabel „Farblabel für Auswahl“ (Menue darunter) und
-//! „Auswahl aufheben“. Gemischte Werte zeigen nichts gedrueckt.
+//! „Auswahl aufheben“. Gemischte Werte zeigen nichts gedrueckt. N8: Knopf
+//! „Exportieren …“ (`batch-export`, `builtin.file.export`).
 
 use egui::accesskit::Role;
 use egui::{RichText, Ui};
@@ -51,6 +52,8 @@ pub fn common<T>(lib: &LibraryState<T>, ids: &[ImageId]) -> Common {
 pub enum BatchAction {
     Meta(ImageMetaPatch),
     Clear,
+    /// „Exportieren …“ (N8).
+    Export,
 }
 
 /// Zeichnet die Leiste fuer `n` ausgewaehlte Bilder.
@@ -89,6 +92,12 @@ pub fn show(ui: &mut Ui, n: usize, c: Common, picker: &mut PickerState) -> Optio
                 color_label: Some(l),
                 ..Default::default()
             }));
+        }
+        ui.add_space(8.0);
+        let e = ui.button(RichText::new(strings::MENU_FILE_EXPORT).small());
+        a11y::set_test_id(ui.ctx(), e.id, ids::BATCH_EXPORT);
+        if e.clicked() {
+            out = Some(BatchAction::Export);
         }
         ui.add_space(8.0);
         let k = ui.button(RichText::new(strings::BATCH_CLEAR).small());

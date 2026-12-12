@@ -10,6 +10,7 @@ pub mod badge;
 pub mod banners;
 pub mod compare;
 pub mod curve;
+pub mod export_dialog;
 pub mod help;
 pub mod histogram;
 pub mod ids;

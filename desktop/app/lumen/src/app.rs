@@ -12,7 +12,7 @@
 //! Fokus-Rueckkehr liest die Begleitdatei neu (Konflikt).
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -94,6 +94,7 @@ use crate::session::{
 };
 use crate::settings::{LibrarySource, Settings, SettingsWriter};
 use crate::thumb_jobs::{EditorThumbReq, ThumbDeps, ThumbJobs, job_from_wanted};
+use crate::ui::export_dialog::{self, ExportDialog, ExportDialogAction};
 use crate::ui::mask_list::{MaskListAction, MaskListView};
 use crate::ui::overlay::{self, OverlayOutput};
 use crate::ui::panels::{Choice, CurveHost, CurveOps, Gesture, PanelHost, ParamView};
@@ -257,6 +258,63 @@ enum OpenUiResult {
     DropFolders(import_ui::DropFolders),
     /// Zielwahl im Kamera-Import („Ändern …“).
     CardTarget(Result<Option<PathBuf>, DialogMissing>),
+    /// Fester Zielordner im Export-Dialog („…“, N8).
+    ExportFolder(Result<Option<PathBuf>, DialogMissing>),
+}
+
+/// Generation der `fetch_rows`-Anfragen des Exports: ihre `Rows` gehen an
+/// den Export, nicht an die Bibliothek (deren Generationen zaehlen von 1).
+const EXPORT_ROWS_GENERATION: u64 = u64::MAX;
+/// Hoechstens so viele Zeilen je Anfrage des Exports.
+const EXPORT_ROWS_BATCH: usize = 1_000;
+
+/// Offener Export-Dialog (N8 Task 9) und woher die Bilder kommen.
+struct ExportRequest {
+    dialog: ExportDialog,
+    /// `None` = das offene Bild (Editor); sonst Katalog-IDs der Auswahl bzw.
+    /// des aktiven Bildes (Bibliothek).
+    ids: Option<Vec<ImageId>>,
+}
+
+/// Zeilen fuer Dialog (Offline-Zaehlung) und Stapel (Pfade): aus dem Cache
+/// oder per eigener `fetch_rows`-Anfrage (`EXPORT_ROWS_GENERATION`).
+#[derive(Default)]
+struct ExportRows {
+    rows: HashMap<ImageId, lumen_catalog::schema::ImageRow>,
+    /// Angefragt, Antwort steht aus (eine Anfrage zur Zeit).
+    in_flight: Option<Vec<ImageId>>,
+    /// Vom Katalog nicht geliefert (inzwischen entfernt).
+    unknown: HashSet<ImageId>,
+}
+
+/// Bestaetigter Export, der noch auf Zeilen, Katalogstaende oder das volle
+/// Bild wartet (Reihenfolge der Bilder bleibt).
+struct PendingExport {
+    opts: lumen_export::ExportOptions,
+    entries: Vec<PendingEntry>,
+}
+
+/// Ein Bild eines wartenden Exports.
+enum PendingEntry {
+    /// Das offene Bild: wartet auf sein volles Bild (`live_export_item`).
+    /// Wechselt das Bild oder scheitert es, gilt der Katalog- bzw.
+    /// Dateiweg.
+    Live {
+        generation: u64,
+        path: PathBuf,
+        id: Option<ImageId>,
+    },
+    /// Katalogbild: wartet auf seine Zeile.
+    Row(ImageId),
+    /// Wartet auf die Antwort auf `load_edit` (gestellt nach dem
+    /// Autosave-Flush, ueber den Writer also nach jedem `upsert_edit`).
+    Edit {
+        req: u64,
+        path: PathBuf,
+    },
+    Ready(Box<ExportItem>),
+    /// Offline oder nicht mehr im Katalog: uebersprungen.
+    Skip,
 }
 
 /// Ordner des offenen Bildes und Position darin.
@@ -476,6 +534,14 @@ pub struct LumenApp<R: Renderer> {
     export_quit_ask: bool,
     /// Rueckfrage bestaetigt: Beenden bricht den Export ab.
     export_quit_confirmed: bool,
+    /// Offener Export-Dialog (N8 Task 9).
+    export_request: Option<ExportRequest>,
+    /// Zeilen fuer Dialog und wartende Stapel.
+    export_rows: ExportRows,
+    /// Bestaetigte Exporte, die noch warten.
+    export_pending: Vec<PendingExport>,
+    /// Offene Liste `export-errors` dieses Stapels.
+    export_result: Option<ExportJobId>,
 }
 
 /// Ein im Editor geoeffnetes Katalog-Bild.
@@ -711,6 +777,10 @@ impl<R: Renderer> LumenApp<R> {
             export_jobs: ExportJobs::default(),
             export_quit_ask: false,
             export_quit_confirmed: false,
+            export_request: None,
+            export_rows: ExportRows::default(),
+            export_pending: Vec::new(),
+            export_result: None,
         };
         if deps.restarted.is_some() {
             app.set_banner(Banner::new(
@@ -797,6 +867,11 @@ impl<R: Renderer> LumenApp<R> {
             editable: stage == Stage::Editable,
             mask_counts: CommandEnv::count_masks(&self.state.masks),
             card: !self.library.cards().is_empty(),
+            export: self.export.is_some()
+                && match self.view {
+                    MainView::Editor => stage == Stage::Editable,
+                    MainView::Library => self.library.is_open() && !self.library.ids().is_empty(),
+                },
         }
     }
 
@@ -808,6 +883,7 @@ impl<R: Renderer> LumenApp<R> {
         self.dispatch_log.push(c);
         match c {
             cmd::FILE_OPEN => self.start_dialog(),
+            cmd::FILE_EXPORT => self.open_export_dialog(),
             cmd::FILE_QUIT => self.begin_quit(),
             cmd::VIEW_LIBRARY => self.set_view(MainView::Library),
             cmd::VIEW_EDITOR => self.set_view(MainView::Editor),
@@ -870,6 +946,12 @@ impl<R: Renderer> LumenApp<R> {
                 if let (Some(id), Some(p)) = (self.library_target(), library_patch(c)) {
                     self.library_set_meta(vec![id], p);
                 }
+            }
+            // Export (N8): Rueckfrage, Liste, Dialog vor allem anderen.
+            cmd::ESCAPE if self.export_quit_ask => self.keep_export_running(),
+            cmd::ESCAPE if self.export_result.is_some() => self.export_result = None,
+            cmd::ESCAPE if self.export_request.is_some() => {
+                self.on_export_dialog_action(ExportDialogAction::Cancel);
             }
             cmd::ESCAPE if self.library.dialog_open() => self.close_library_dialog(),
             cmd::ESCAPE
@@ -962,6 +1044,9 @@ impl<R: Renderer> LumenApp<R> {
             || self.quit.dialog().is_some()
             || matches!(self.library.phase(), CatalogPhase::Corrupt { .. })
             || self.library.dialog_open()
+            || self.export_request.is_some()
+            || self.export_quit_ask
+            || self.export_result.is_some()
     }
 
     // ----- Hauptansicht und Katalog (N6) -----
@@ -1400,6 +1485,9 @@ impl<R: Renderer> LumenApp<R> {
                 self.library.announce(strings::SELECTION_CLEARED.to_owned());
                 self.selection_changed();
             }
+            BatchAction::Export => {
+                self.dispatch(cmd::FILE_EXPORT);
+            }
         }
     }
 
@@ -1560,6 +1648,10 @@ impl<R: Renderer> LumenApp<R> {
                     self.on_catalog_edit(req, id, state, revision, sidecar);
                     continue;
                 }
+                CatalogEvent::Rows { generation, rows } if generation == EXPORT_ROWS_GENERATION => {
+                    self.on_export_rows(rows);
+                    continue;
+                }
                 CatalogEvent::PendingWrites { sidecar } => {
                     self.on_pending_writes(sidecar);
                     continue;
@@ -1685,6 +1777,22 @@ impl<R: Renderer> LumenApp<R> {
         revision: i64,
         sidecar: Option<StoredSidecar>,
     ) {
+        // Antwort fuer einen wartenden Export (N8)?
+        for p in &mut self.export_pending {
+            for e in &mut p.entries {
+                if let PendingEntry::Edit { req: r, path } = e
+                    && *r == req
+                {
+                    let path = std::mem::take(path);
+                    *e = PendingEntry::Ready(Box::new(ExportItem {
+                        path,
+                        catalog: state.map(|st| (st, sidecar)),
+                        live: None,
+                    }));
+                    return;
+                }
+            }
+        }
         if let Some(s) = self.session.as_mut()
             && s.image_id == Some(id)
             && matches!(s.catalog_edit, CatalogEdit::Waiting(r) if r == req)
@@ -2689,6 +2797,20 @@ impl<R: Renderer> LumenApp<R> {
                     Err(DialogMissing) => self.dialog_missing(),
                 }
             }
+            OpenUiResult::ExportFolder(r) => {
+                self.dialog_open = false;
+                match r {
+                    Ok(Some(p)) => {
+                        let roots = self.card_roots();
+                        if let Some(req) = self.export_request.as_mut() {
+                            req.dialog.set_folder(p);
+                            req.dialog.update_card_target(&roots);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(DialogMissing) => self.dialog_missing(),
+                }
+            }
             OpenUiResult::DropFolders(d) => {
                 if d.from_files > 0 {
                     self.library
@@ -3098,6 +3220,8 @@ impl<R: Renderer> LumenApp<R> {
             self.on_loader(e);
         }
         self.try_become_editable();
+        // Export (N8): Dialog-Zeilen, wartende Stapel (volles Bild da?).
+        self.tick_export_requests();
         if let Some(t) = self.folder.open_due
             && now >= t
         {
@@ -3174,6 +3298,381 @@ impl<R: Renderer> LumenApp<R> {
         Some(id)
     }
 
+    /// Wurzeln der erkannten Karten (N6).
+    fn card_roots(&self) -> Vec<PathBuf> {
+        self.library
+            .cards()
+            .iter()
+            .map(|c| c.root.clone())
+            .collect()
+    }
+
+    /// Ausstehenden Autosave sofort ausloesen (wie Fokusverlust): danach
+    /// gestellte `load_edit` sehen jedes damit geschickte `upsert_edit`
+    /// (beide laufen ueber den Writer des Katalogs).
+    fn flush_autosave_now(&mut self) {
+        if self.session.is_none() {
+            return;
+        }
+        let now = self.clock.now();
+        self.state.flush();
+        self.note_edit(now);
+        self.autosave.on_focus_lost(now);
+        for o in self.autosave.due(now) {
+            self.send_write(o);
+        }
+    }
+
+    /// Ist das Katalogbild offline (Volume nicht eingehaengt)?
+    fn row_offline(&self, row: &lumen_catalog::schema::ImageRow) -> bool {
+        self.library
+            .volumes()
+            .iter()
+            .find(|v| v.id == row.volume_id)
+            .map_or(row.offline, |v| !v.online)
+    }
+
+    /// `builtin.file.export` (Strg+E, Menue, Stapelleiste): Dialog oeffnen.
+    /// Editor: das offene Bild; Bibliothek: die Auswahl, ohne Auswahl das
+    /// aktive Bild (Spec N8 „Einstieg“).
+    fn open_export_dialog(&mut self) {
+        if self.export_request.is_some() || self.export.is_none() {
+            return;
+        }
+        let ids = match self.view {
+            MainView::Editor => {
+                if self.stage() != Stage::Editable {
+                    return;
+                }
+                None
+            }
+            MainView::Library => {
+                let mut v: Vec<ImageId> = self
+                    .library
+                    .selection()
+                    .ids()
+                    .into_iter()
+                    .map(ImageId)
+                    .collect();
+                if v.is_empty() {
+                    v.extend(self.library.active());
+                }
+                if v.is_empty() {
+                    return;
+                }
+                // Reihenfolge der Ergebnisliste.
+                v.sort_by_key(|id| self.library.index_of(*id).unwrap_or(usize::MAX));
+                Some(v)
+            }
+        };
+        let count = ids.as_ref().map_or(1, Vec::len);
+        let mut dialog = ExportDialog::new(&self.settings.export, count, 0);
+        dialog.update_card_target(&self.card_roots());
+        self.export_request = Some(ExportRequest { dialog, ids });
+        self.tick_export_requests();
+    }
+
+    /// Aktion aus dem Export-Dialog (nur `logic()`/nach dem Zeichnen).
+    pub fn on_export_dialog_action(&mut self, a: ExportDialogAction) {
+        match a {
+            ExportDialogAction::Cancel => self.export_request = None,
+            ExportDialogAction::Confirm => self.confirm_export(),
+            ExportDialogAction::PickFolder => self.start_export_folder_dialog(),
+            a => {
+                let roots = self.card_roots();
+                let Some(req) = self.export_request.as_mut() else {
+                    return;
+                };
+                let effect = req.dialog.apply(&a);
+                req.dialog.update_card_target(&roots);
+                if effect == export_dialog::Effect::PickFolder {
+                    self.start_export_folder_dialog();
+                }
+            }
+        }
+    }
+
+    /// Ordnerwahl „…“ des Export-Dialogs auf einem eigenen Thread.
+    fn start_export_folder_dialog(&mut self) {
+        if self.dialog_open {
+            return;
+        }
+        let start = self
+            .export_request
+            .as_ref()
+            .and_then(|r| r.dialog.folder.clone());
+        let gestartet = match self.file_dialog.clone() {
+            Some(d) => self.spawn_open_ui("lumen-dialog", move || {
+                let r =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| d.pick_folder(start)));
+                OpenUiResult::ExportFolder(r.unwrap_or(Err(DialogMissing)))
+            }),
+            None => false,
+        };
+        if gestartet {
+            self.dialog_open = true;
+        } else {
+            self.dialog_missing();
+        }
+    }
+
+    /// „Exportieren“: Werte nach `[export]`, Autosave sofort, dann den
+    /// Stapel aufbauen. Das offene Bild nimmt seinen Stand im Speicher und
+    /// wartet auf sein volles Bild; Katalogbilder holen ihren Stand per
+    /// `load_edit` erst nach dem Flush; Offline-Bilder fallen weg.
+    fn confirm_export(&mut self) {
+        let Some(req) = self.export_request.take() else {
+            return;
+        };
+        if !req.dialog.can_confirm() {
+            self.export_request = Some(req);
+            return;
+        }
+        let d = req.dialog;
+        self.update_settings(|s| d.store(&mut s.export));
+        self.flush_autosave_now();
+        let offen = self
+            .session
+            .as_ref()
+            .filter(|s| !matches!(s.stage, Stage::Failed | Stage::He | Stage::Empty))
+            .map(|s| (s.generation, s.path.clone(), s.image_id));
+        let entries = match req.ids {
+            None => match offen {
+                Some((generation, path, id)) => vec![PendingEntry::Live {
+                    generation,
+                    path,
+                    id,
+                }],
+                None => return,
+            },
+            Some(ids) => ids
+                .into_iter()
+                .map(|id| match &offen {
+                    Some((generation, path, Some(o))) if *o == id => PendingEntry::Live {
+                        generation: *generation,
+                        path: path.clone(),
+                        id: Some(id),
+                    },
+                    _ => PendingEntry::Row(id),
+                })
+                .collect(),
+        };
+        self.export_pending.push(PendingExport {
+            opts: d.opts,
+            entries,
+        });
+        self.tick_export_requests();
+    }
+
+    /// Zeilen der Export-Anfrage (`EXPORT_ROWS_GENERATION`): fehlende IDs
+    /// sind nicht mehr im Katalog.
+    fn on_export_rows(&mut self, rows: Vec<lumen_catalog::schema::ImageRow>) {
+        let gefragt = self.export_rows.in_flight.take().unwrap_or_default();
+        for r in rows {
+            self.export_rows.rows.insert(r.id, r);
+        }
+        for id in gefragt {
+            if !self.export_rows.rows.contains_key(&id) {
+                self.export_rows.unknown.insert(id);
+            }
+        }
+    }
+
+    /// Je Frame (`logic()`): Zeilen fuer Dialog und wartende Stapel holen,
+    /// Offline-Zahl und Kartenpruefung des Dialogs, wartende Stapel
+    /// weiterschalten und fertige starten.
+    fn tick_export_requests(&mut self) {
+        if self.export_request.is_none() && self.export_pending.is_empty() {
+            self.export_rows = ExportRows::default();
+            return;
+        }
+        // Gebrauchte Zeilen: Dialog-IDs und wartende `Row`-Eintraege.
+        let mut wanted: Vec<ImageId> = Vec::new();
+        if let Some(ids) = self.export_request.as_ref().and_then(|r| r.ids.as_ref()) {
+            wanted.extend(ids.iter().copied());
+        }
+        for p in &self.export_pending {
+            for e in &p.entries {
+                match e {
+                    PendingEntry::Row(id) => wanted.push(*id),
+                    PendingEntry::Live { id: Some(id), .. } => wanted.push(*id),
+                    _ => {}
+                }
+            }
+        }
+        let mut fehlt = Vec::new();
+        for id in wanted {
+            if self.export_rows.rows.contains_key(&id) || self.export_rows.unknown.contains(&id) {
+                continue;
+            }
+            if let Some(r) = self.library.rows.peek(id) {
+                self.export_rows.rows.insert(id, r.clone());
+            } else if fehlt.len() < EXPORT_ROWS_BATCH && !fehlt.contains(&id) {
+                fehlt.push(id);
+            }
+        }
+        if self.export_rows.in_flight.is_none()
+            && !fehlt.is_empty()
+            && let Some(port) = self.catalog.as_deref()
+        {
+            port.fetch_rows(fehlt.clone(), EXPORT_ROWS_GENERATION);
+            self.export_rows.in_flight = Some(fehlt);
+        }
+        // Dialog: Offline-Zahl und Kartenziel.
+        let roots = self.card_roots();
+        if let Some(ids) = self.export_request.as_ref().and_then(|r| r.ids.clone()) {
+            let offen = self.session.as_ref().and_then(|s| s.image_id);
+            let offline = ids
+                .iter()
+                .filter(|id| Some(**id) != offen)
+                .filter_map(|id| self.export_rows.rows.get(id))
+                .filter(|r| self.row_offline(r))
+                .count();
+            if let Some(req) = self.export_request.as_mut() {
+                req.dialog.offline = offline;
+            }
+        }
+        if let Some(req) = self.export_request.as_mut() {
+            req.dialog.update_card_target(&roots);
+        }
+        self.advance_pending_exports();
+    }
+
+    /// Wartende Stapel weiterschalten; ein Stapel, dessen Bilder alle fertig
+    /// oder uebersprungen sind, geht an den Export-Thread.
+    fn advance_pending_exports(&mut self) {
+        if self.export_pending.is_empty() {
+            return;
+        }
+        let mut pending = std::mem::take(&mut self.export_pending);
+        let mut flushed = false;
+        for p in &mut pending {
+            for e in &mut p.entries {
+                if let PendingEntry::Live {
+                    generation,
+                    path,
+                    id,
+                } = e
+                {
+                    let gleich = self.session.as_ref().is_some_and(|s| {
+                        s.generation == *generation
+                            && !matches!(s.stage, Stage::Failed | Stage::He | Stage::Empty)
+                    });
+                    if gleich {
+                        if let Some(item) = self.live_export_item() {
+                            *e = PendingEntry::Ready(Box::new(item));
+                        }
+                        continue;
+                    }
+                    // Bild gewechselt oder gescheitert: Katalog- bzw.
+                    // Dateiweg (der Wechsel hat den Autosave geflusht).
+                    *e = match id {
+                        Some(id) => PendingEntry::Row(*id),
+                        None => {
+                            PendingEntry::Ready(Box::new(ExportItem::file(std::mem::take(path))))
+                        }
+                    };
+                }
+                if let PendingEntry::Row(id) = e {
+                    if self.export_rows.unknown.contains(id) {
+                        *e = PendingEntry::Skip;
+                        continue;
+                    }
+                    let Some(row) = self.export_rows.rows.get(id).cloned() else {
+                        continue;
+                    };
+                    if self.row_offline(&row) {
+                        *e = PendingEntry::Skip;
+                        continue;
+                    }
+                    if self.catalog.is_none() {
+                        *e = PendingEntry::Ready(Box::new(ExportItem::file(row.path)));
+                        continue;
+                    }
+                    if !flushed {
+                        // Reihenfolge: erst Autosave (upsert_edit), dann
+                        // load_edit, sonst kaeme ein veralteter Stand.
+                        self.flush_autosave_now();
+                        flushed = true;
+                    }
+                    let req = self.library.next_req();
+                    if let Some(port) = self.catalog.as_deref() {
+                        port.load_edit(*id, req);
+                    }
+                    *e = PendingEntry::Edit {
+                        req,
+                        path: row.path,
+                    };
+                }
+            }
+        }
+        let mut rest = Vec::new();
+        for p in pending {
+            let fertig = p
+                .entries
+                .iter()
+                .all(|e| matches!(e, PendingEntry::Ready(_) | PendingEntry::Skip));
+            if !fertig {
+                rest.push(p);
+                continue;
+            }
+            let items: Vec<ExportItem> = p
+                .entries
+                .into_iter()
+                .filter_map(|e| match e {
+                    PendingEntry::Ready(i) => Some(*i),
+                    _ => None,
+                })
+                .collect();
+            self.start_export(items, p.opts);
+        }
+        // Waehrend des Startens kann kein neuer Stapel entstehen.
+        rest.append(&mut self.export_pending);
+        self.export_pending = rest;
+    }
+
+    /// Offener Export-Dialog (Tests).
+    pub fn export_dialog(&self) -> Option<&ExportDialog> {
+        self.export_request.as_ref().map(|r| &r.dialog)
+    }
+
+    /// Zahl der bestaetigten, noch wartenden Exporte (Tests).
+    pub fn export_waiting(&self) -> usize {
+        self.export_pending.len()
+    }
+
+    /// Offene Liste `export-errors` (Tests).
+    pub fn export_result_open(&self) -> Option<ExportJobId> {
+        self.export_result
+    }
+
+    /// Aktion der Ende-Meldung eines Exports in der Jobleiste.
+    fn on_export_done(&mut self, job: ExportJobId, a: job_bar::DoneAction) {
+        match a {
+            job_bar::DoneAction::ShowList => self.export_result = Some(job),
+            job_bar::DoneAction::OpenFolder => {
+                let dir = self
+                    .export_jobs
+                    .get(job)
+                    .and_then(|j| j.out_dirs.first().cloned());
+                if let (Some(r), Some(d)) = (self.reveal.as_deref(), dir) {
+                    r.reveal(&d);
+                }
+            }
+            job_bar::DoneAction::Close => {
+                if self.export_result == Some(job) {
+                    self.export_result = None;
+                }
+                self.dismiss_export(job);
+            }
+        }
+    }
+
+    /// Zuletzt fertiger, nicht geschlossener Stapel (Ende-Meldung).
+    fn export_done_job(&self) -> Option<&crate::export_worker::ExportJob> {
+        self.export_jobs.jobs().iter().rev().find(|j| j.finished)
+    }
+
     /// Bricht einen Stapel ab (Jobleiste).
     pub fn cancel_export(&mut self, job: ExportJobId) {
         if let Some(e) = &self.export {
@@ -3239,8 +3738,28 @@ impl<R: Renderer> LumenApp<R> {
         let Some(e) = &self.export else {
             return;
         };
+        let mut fertig = false;
         for ev in e.poll() {
+            fertig |= matches!(ev, crate::export_worker::ExportEvent::Finished { .. });
             self.export_jobs.on_event(ev);
+        }
+        // Hoechstens eine Ende-Meldung: aeltere fertige Stapel schliessen
+        // (ausser dem, dessen Liste gerade offen ist).
+        if fertig {
+            let fertige: Vec<ExportJobId> = self
+                .export_jobs
+                .jobs()
+                .iter()
+                .filter(|j| j.finished)
+                .map(|j| j.progress.job)
+                .collect();
+            if let Some((_, alt)) = fertige.split_last() {
+                for id in alt {
+                    if self.export_result != Some(*id) {
+                        self.export_jobs.dismiss(*id);
+                    }
+                }
+            }
         }
         // Export inzwischen fertig: die Rueckfrage erledigt sich.
         if self.export_quit_ask && self.export_jobs.open_progress().is_none() {
@@ -5185,6 +5704,64 @@ impl<R: Renderer> LumenApp<R> {
                 self.on_page_action(a);
             }
         }
+        self.draw_export_dialogs(ui.ctx());
+    }
+
+    /// Export (N8): Dialog, Liste `export-errors`, Rueckfrage beim Beenden.
+    fn draw_export_dialogs(&mut self, ctx: &egui::Context) {
+        if let Some(req) = self.export_request.as_mut() {
+            let a = export_dialog::show(ctx, &req.dialog);
+            req.dialog.focus_confirm = false;
+            if let Some(a) = a {
+                self.on_export_dialog_action(a);
+            }
+        }
+        if let Some(job) = self.export_result {
+            match self.export_jobs.get(job) {
+                Some(j) => {
+                    if export_dialog::result_dialog(ctx, j) {
+                        self.export_result = None;
+                    }
+                }
+                None => self.export_result = None,
+            }
+        }
+        if let Some((done, total)) = self.export_quit_question() {
+            match quit::show_export(ctx, done, total) {
+                quit::Answer::QuitAnyway => self.confirm_quit_export(),
+                quit::Answer::Cancel => self.keep_export_running(),
+                quit::Answer::None => {}
+            }
+        }
+    }
+
+    /// Jobleiste im Editor: nur Export-Stapel und ihre Ende-Meldung (die
+    /// Katalog-Jobs zeigt die Bibliothek).
+    fn draw_editor_job_bar(&mut self, ui: &mut egui::Ui) {
+        let laufend: Vec<crate::export_worker::ExportProgress> =
+            self.export_jobs.open().map(|j| j.progress).collect();
+        let fertig = self.export_done_job().cloned();
+        if laufend.is_empty() && fertig.is_none() {
+            return;
+        }
+        let (out, aktion) = egui::Panel::bottom("lumen-export-bar")
+            .exact_size(job_bar::BAR_H)
+            .resizable(false)
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::STONE_900)
+                    .inner_margin(egui::Margin::symmetric(16, 4)),
+            )
+            .show(ui, |ui| {
+                job_bar::show(ui, std::iter::empty(), &laufend, fertig.as_ref())
+            })
+            .inner;
+        for j in out.export {
+            self.cancel_export(j);
+        }
+        if let (Some(a), Some(j)) = (aktion, fertig) {
+            self.on_export_done(j.progress.job, a);
+        }
     }
 
     /// Bibliotheks-Ansicht: Jobleiste unten, Quellenleiste links, Kopf,
@@ -5208,8 +5785,17 @@ impl<R: Renderer> LumenApp<R> {
         let fenster_w = ui.ctx().content_rect().width();
         let notiz = self.library_notice.clone();
         let mut notiz_aus = banners::BannerOutput::default();
+        let export_laufend: Vec<crate::export_worker::ExportProgress> =
+            self.export_jobs.open().map(|j| j.progress).collect();
+        let export_fertig = self.export_done_job().cloned();
+        let mut export_abbruch = Vec::new();
+        let mut export_aktion = None;
         let lib = &mut self.library;
-        if offen && lib.jobs().next().is_some() {
+        if offen
+            && (lib.jobs().next().is_some()
+                || !export_laufend.is_empty()
+                || export_fertig.is_some())
+        {
             egui::Panel::bottom("lumen-job-bar")
                 .exact_size(job_bar::BAR_H)
                 .resizable(false)
@@ -5218,7 +5804,13 @@ impl<R: Renderer> LumenApp<R> {
                         .fill(theme::STONE_900)
                         .inner_margin(egui::Margin::symmetric(16, 4)),
                 )
-                .show(ui, |ui| job_abbruch = job_bar::show(ui, lib.jobs()));
+                .show(ui, |ui| {
+                    let (out, a) =
+                        job_bar::show(ui, lib.jobs(), &export_laufend, export_fertig.as_ref());
+                    job_abbruch = out.catalog;
+                    export_abbruch = out.export;
+                    export_aktion = a;
+                });
         }
         if offen && lib.sources_open && fenster_w >= sources::MIN_WINDOW_W {
             egui::Panel::left("lumen-sources")
@@ -5377,6 +5969,12 @@ impl<R: Renderer> LumenApp<R> {
                 port.cancel(j);
             }
         }
+        for j in export_abbruch {
+            self.cancel_export(j);
+        }
+        if let (Some(a), Some(j)) = (export_aktion, &export_fertig) {
+            self.on_export_done(j.progress.job, a);
+        }
         if let Some(a) = quelle {
             self.on_source_action(a);
         }
@@ -5516,6 +6114,7 @@ impl<R: Renderer> LumenApp<R> {
             self.draw_library(ui, menu);
             return;
         }
+        self.draw_editor_job_bar(ui);
         let eingabe = self.viewport_input();
         // Tab-Reihenfolge: Viewport vor der Seitenleiste (angemeldet im
         // Platz des zentralen Bereichs).
