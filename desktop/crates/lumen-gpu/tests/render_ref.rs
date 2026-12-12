@@ -287,4 +287,9 @@ fn bezug_falsch_abgelehnt() {
     r.out_tile = [10, 10, src.width, 20];
     let e = dev.render_uncached_ref(gpu, &src, &p, r, &mut einreichen(gpu));
     assert!(matches!(e, Err(GpuError::BadRenderRef(_))), "{e:?}");
+    // Teil-Kachel mit Ausgabe ungleich output_size (N8 Task 6).
+    let mut r = RenderRef::whole(src.width, src.height, [src.width - 2, src.height]);
+    r.out_tile = [0, 0, 100, 100];
+    let e = dev.render_uncached_ref(gpu, &src, &p, r, &mut einreichen(gpu));
+    assert!(matches!(e, Err(GpuError::BadRenderRef(_))), "{e:?}");
 }

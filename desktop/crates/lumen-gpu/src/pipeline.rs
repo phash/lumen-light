@@ -2429,10 +2429,16 @@ impl Developer {
     /// abhaengiges aus dem Ganzen: Entrauschen-Stufen aus der langen Kante
     /// von `src_size`, UV-Matrix der ganzen Ausgabe mal Kachel-UV ->
     /// Ausgabe-UV, Seitenverhaeltnis der ganzen Quelle. Entrauschen und
-    /// Detail-Cache laufen auf dem Fenster (Nachbarschaften in Quelltexeln);
-    /// der Aufrufer laesst um die Kachel genug Rand (>= 64 Texel), damit
-    /// die Filter innen wie im Ganzen rechnen. Fehler `BadRenderRef`, wenn
-    /// Fenster oder Kachel nicht passen.
+    /// Detail-Cache laufen auf dem Fenster (Nachbarschaften in Quelltexeln).
+    /// Das Fenster muss alle Lesepunkte der Kachel mit Rand umschliessen:
+    /// Bild der Kachel in der Quelle unter UV-Matrix und Linse
+    /// (Verzeichnung, TCA; Crop und Winkel verschieben und drehen es), plus
+    /// mindestens 64 Texel, damit die Filter innen wie im Ganzen rechnen; bei
+    /// Identitaets-Geometrie ist das Kachel + 64 (`export::source_window`).
+    /// Fehler `BadRenderRef`, wenn Fenster oder Kachel nicht passen oder bei
+    /// Teil-Fenster bzw. Teil-Kachel `out_size` nicht
+    /// `output_size(src_size, params)` ist (die Kachelmatrix verzerrte sonst
+    /// still).
     pub fn render_uncached_ref(
         &self,
         gpu: &Gpu,
@@ -2447,6 +2453,15 @@ impl Developer {
             return Err(GpuError::EmptyImage);
         }
         r.check().map_err(GpuError::BadRenderRef)?;
+        if !(r.window_is_whole() && r.tile_is_whole()) {
+            let soll = output_size(r.src_size[0], r.src_size[1], params);
+            if r.out_size != soll {
+                return Err(GpuError::BadRenderRef(format!(
+                    "Ausgabe {:?} ist nicht output_size {:?} der Quelle",
+                    r.out_size, soll
+                )));
+            }
+        }
         if [r.window[2], r.window[3]] != [src.width, src.height] {
             return Err(GpuError::BadRenderRef(format!(
                 "Fenster {:?} passt nicht zur Textur {}x{}",
