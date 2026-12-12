@@ -425,3 +425,141 @@ fn offline_wird_uebersprungen() {
     assert_eq!(finished(&ev).0, 1);
     assert_eq!(dateien(&aus), ["a.jpg"]);
 }
+
+#[test]
+fn geraeteverlust_ist_fehler_kein_abbruch() {
+    let tmp = TempDir::new("export-geraet");
+    let quellen: Vec<PathBuf> = ["a", "b", "c"]
+        .iter()
+        .map(|n| jpeg_nach(&tmp.join(format!("q/{n}.jpg"))))
+        .collect();
+    let aus = tmp.join("aus");
+    let w = worker();
+    w.__lose_device_after(1);
+    let job = w.start(
+        quellen.iter().cloned().map(ExportItem::file).collect(),
+        opts(Target::Folder(aus.clone())),
+    );
+    let ev = bis_fertig(&w, job);
+    let (done, failed, _, cancelled) = finished(&ev);
+    assert_eq!((done, failed, cancelled), (1, 2, false), "{ev:?}");
+    let f = fehler(&ev);
+    assert_eq!(
+        f.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>(),
+        quellen[1..].to_vec()
+    );
+    assert!(
+        f.iter().all(|(_, e)| matches!(e, ExportError::Gpu(_))),
+        "{f:?}"
+    );
+    assert_eq!(dateien(&aus), ["a.jpg"]);
+    // Spaeterer Stapel: kein leerer Erfolg, jedes Bild scheitert.
+    let job2 = w.start(
+        quellen.iter().cloned().map(ExportItem::file).collect(),
+        opts(Target::Folder(aus.clone())),
+    );
+    let ev2 = bis_fertig(&w, job2);
+    let (done, failed, _, cancelled) = finished(&ev2);
+    assert_eq!((done, failed, cancelled), (0, 3, false), "{ev2:?}");
+    assert!(
+        fehler(&ev2)
+            .iter()
+            .all(|(_, e)| matches!(e, ExportError::Gpu(_)))
+    );
+    assert!(!w.running());
+}
+
+#[test]
+fn panik_im_thread_beendet_running() {
+    let tmp = TempDir::new("export-panik");
+    let quellen: Vec<PathBuf> = ["a", "b"]
+        .iter()
+        .map(|n| jpeg_nach(&tmp.join(format!("q/{n}.jpg"))))
+        .collect();
+    let w = worker();
+    w.__panic_at(1);
+    let job = w.start(
+        quellen.iter().cloned().map(ExportItem::file).collect(),
+        opts(Target::Folder(tmp.join("aus"))),
+    );
+    let warten = w.start(
+        vec![ExportItem::file(quellen[0].clone())],
+        opts(Target::Folder(tmp.join("aus2"))),
+    );
+    // Beide Stapel enden im selben Schwung: alles sammeln.
+    let bis = Instant::now() + Duration::from_secs(120);
+    let mut ev = Vec::new();
+    while ev
+        .iter()
+        .filter(|e| matches!(e, ExportEvent::Finished { .. }))
+        .count()
+        < 2
+    {
+        ev.extend(w.poll());
+        assert!(Instant::now() < bis, "{ev:?}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let eigene: Vec<ExportEvent> = ev.iter().filter(|e| e.job() == job).cloned().collect();
+    let (done, failed, _, cancelled) = finished(&eigene);
+    assert_eq!((done, failed, cancelled), (1, 1, false), "{ev:?}");
+    assert!(matches!(fehler(&eigene)[0].1, ExportError::Internal(_)));
+    // Wartender Stapel scheitert ebenfalls, `running()` wird falsch.
+    let ev2: Vec<ExportEvent> = ev.iter().filter(|e| e.job() == warten).cloned().collect();
+    assert_eq!(finished(&ev2).1, 1, "{ev2:?}");
+    assert!(!w.running());
+    // Neuer Stapel nach der Panik: sofort gescheitert.
+    let neu = w.start(
+        vec![ExportItem::file(quellen[0].clone())],
+        opts(Target::Folder(tmp.join("aus3"))),
+    );
+    let ev3 = bis_fertig(&w, neu);
+    assert_eq!(finished(&ev3).1, 1, "{ev3:?}");
+    assert!(!w.running());
+}
+
+#[test]
+fn wartenden_stapel_abbrechen_weckt_app() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    let tmp = TempDir::new("export-wecken");
+    let a = jpeg_nach(&tmp.join("q/a.jpg"));
+    let geweckt = Arc::new(AtomicU32::new(0));
+    let gw = Arc::clone(&geweckt);
+    let notify: Notify = Arc::new(move || {
+        gw.fetch_add(1, Ordering::SeqCst);
+    });
+    let sched = GpuScheduler::new(Arc::new(SystemSchedClock::new()));
+    // Interaktion haelt den ersten Stapel im Decode-Tor fest.
+    sched.on_interaction();
+    let w = ExportWorker::spawn(
+        gpu().share(),
+        Arc::clone(&sched),
+        Arc::new(DecoderRegistry::with_builtin()),
+        CpuBudget::new(4, 4),
+        None,
+        notify,
+    );
+    let erster = w.start(
+        vec![ExportItem::file(a.clone())],
+        opts(Target::Folder(tmp.join("aus"))),
+    );
+    let zweiter = w.start(
+        vec![ExportItem::file(a)],
+        opts(Target::Folder(tmp.join("aus2"))),
+    );
+    let vorher = geweckt.load(Ordering::SeqCst);
+    w.cancel(zweiter);
+    assert!(geweckt.load(Ordering::SeqCst) > vorher, "App nicht geweckt");
+    let ev = w.poll();
+    assert!(
+        ev.contains(&ExportEvent::Finished {
+            job: zweiter,
+            done: 0,
+            failed: 0,
+            out_dirs: Vec::new(),
+            cancelled: true
+        }),
+        "{ev:?}"
+    );
+    let ev = bis_fertig(&w, erster);
+    assert_eq!(finished(&ev).0, 1);
+}

@@ -25,6 +25,9 @@ pub enum ExportError {
     Gpu(String),
     #[error("cancelled")]
     Cancelled,
+    /// Interner Fehler des Export-Ablaufs (z. B. Thread abgestuerzt).
+    #[error("internal: {0}")]
+    Internal(String),
 }
 
 fn map_io(e: &io::Error, dir: &Path) -> ExportError {

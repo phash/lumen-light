@@ -139,12 +139,24 @@ struct Stapel {
     opts: ExportOptions,
 }
 
+/// Buchfuehrung des laufenden Stapels (fuer den Panik-Fall).
+struct Laufend {
+    id: ExportJobId,
+    paths: Vec<PathBuf>,
+    /// Schon gemeldete Bilder (ItemDone/ItemFailed, in Stapel-Reihenfolge).
+    reported: usize,
+    done: u64,
+    failed: u64,
+}
+
 struct Zustand {
     stapel: VecDeque<Stapel>,
-    current: Option<ExportJobId>,
+    current: Option<Laufend>,
     /// Der laufende Stapel wurde abgebrochen.
     cancel_current: bool,
     shutdown: bool,
+    /// Der Thread ist (nach einer Panik) beendet.
+    dead: bool,
     next_id: u64,
     events: Vec<ExportEvent>,
     card_roots: Vec<PathBuf>,
@@ -153,19 +165,87 @@ struct Zustand {
     fail_write: Option<(u32, ExportError)>,
     write_attempts: u32,
     tiles: u64,
+    /// Testhaken: Geraeteverlust nach so vielen fertigen Bildern.
+    lose_after: Option<u64>,
+    /// Testhaken: Panik beim Bild mit diesem Index (je Stapel).
+    panic_at: Option<usize>,
+    done_total: u64,
 }
 
 struct Geteilt {
     z: Mutex<Zustand>,
     cv: Condvar,
-    /// Abbruch des laufenden Stapels (auch Decode, `TaskCx`) bzw. Beenden.
-    stop: Arc<AtomicBool>,
+    /// Abbruch des laufenden Stapels bzw. Beenden.
+    stop: AtomicBool,
+    /// Decode des laufenden Stapels abbrechen (`TaskCx`): Abbruch, Beenden,
+    /// Platte voll, Geraeteverlust.
+    decode_cancel: Arc<AtomicBool>,
+    /// Testhaken: Geraeteverlust simuliert.
+    sim_lost: AtomicBool,
+    notify: Notify,
 }
 
 impl Geteilt {
     fn sperre(&self) -> MutexGuard<'_, Zustand> {
         self.z.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// Ereignis ablegen (zaehlt fuer den laufenden Stapel mit) und die App
+    /// wecken.
+    fn melden(&self, e: ExportEvent) {
+        let mut z = self.sperre();
+        if let Some(l) = z.current.as_mut()
+            && l.id == e.job()
+        {
+            match &e {
+                ExportEvent::ItemDone { .. } => {
+                    l.reported += 1;
+                    l.done += 1;
+                }
+                ExportEvent::ItemFailed { .. } => {
+                    l.reported += 1;
+                    l.failed += 1;
+                }
+                _ => {}
+            }
+        }
+        if matches!(e, ExportEvent::ItemDone { .. }) {
+            z.done_total += 1;
+            if z.lose_after.is_some_and(|n| z.done_total >= n) {
+                self.sim_lost.store(true, Ordering::SeqCst);
+            }
+        }
+        z.events.push(e);
+        drop(z);
+        (self.notify)();
+    }
+}
+
+/// Alle Bilder scheitern mit `error`, dann `Finished` (ohne Lock-Halter).
+fn alle_scheitern(
+    events: &mut Vec<ExportEvent>,
+    id: ExportJobId,
+    paths: impl IntoIterator<Item = PathBuf>,
+    done: u64,
+    failed: u64,
+    error: &ExportError,
+) {
+    let mut failed = failed;
+    for path in paths {
+        failed += 1;
+        events.push(ExportEvent::ItemFailed {
+            job: id,
+            path,
+            error: error.clone(),
+        });
+    }
+    events.push(ExportEvent::Finished {
+        job: id,
+        done,
+        failed,
+        out_dirs: Vec::new(),
+        cancelled: false,
+    });
 }
 
 /// Echter Export-Thread, siehe Modulkommentar.
@@ -181,8 +261,10 @@ struct Umgebung {
     registry: Arc<DecoderRegistry>,
     budget: CpuBudget,
     data_dir: Option<PathBuf>,
-    notify: Notify,
 }
+
+/// Fehlertext, wenn der Export-Thread abgestuerzt ist.
+const ERR_THREAD_PANIC: &str = "lumen-export abgestuerzt";
 
 impl ExportWorker {
     /// Startet `lumen-export`. `gpu` = `share()` des App-`Gpu`, `sched` =
@@ -204,15 +286,22 @@ impl ExportWorker {
                 current: None,
                 cancel_current: false,
                 shutdown: false,
+                dead: false,
                 next_id: 1,
                 events: Vec::new(),
                 card_roots: Vec::new(),
                 fail_write: None,
                 write_attempts: 0,
                 tiles: 0,
+                lose_after: None,
+                panic_at: None,
+                done_total: 0,
             }),
             cv: Condvar::new(),
-            stop: Arc::new(AtomicBool::new(false)),
+            stop: AtomicBool::new(false),
+            decode_cancel: Arc::new(AtomicBool::new(false)),
+            sim_lost: AtomicBool::new(false),
+            notify,
         });
         let g = Arc::clone(&geteilt);
         let umgebung = Umgebung {
@@ -221,13 +310,18 @@ impl ExportWorker {
             registry,
             budget,
             data_dir,
-            notify,
         };
         let handle = std::thread::Builder::new()
             .name(EXPORT_THREAD.into())
-            .spawn(move || lauf(umgebung, g))
+            .spawn(move || {
+                let _wache = Wache(Arc::clone(&g));
+                lauf(umgebung, g);
+            })
             .map_err(|e| eprintln!("lumen: Thread {EXPORT_THREAD} nicht gestartet: {e}"))
             .ok();
+        if handle.is_none() {
+            geteilt.sperre().dead = true;
+        }
         ExportWorker { geteilt, handle }
     }
 
@@ -251,6 +345,51 @@ impl ExportWorker {
     pub fn __tiles(&self) -> u64 {
         self.geteilt.sperre().tiles
     }
+
+    /// Nur Tests: das Geraet gilt nach `n` fertigen Bildern als verloren
+    /// (wie `Gpu::is_lost`).
+    #[doc(hidden)]
+    pub fn __lose_device_after(&self, n: u64) {
+        let mut z = self.geteilt.sperre();
+        z.lose_after = Some(n);
+        if z.done_total >= n {
+            self.geteilt.sim_lost.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Nur Tests: `lumen-export` geraet beim Bild mit Index `i` in Panik.
+    #[doc(hidden)]
+    pub fn __panic_at(&self, i: usize) {
+        self.geteilt.sperre().panic_at = Some(i);
+    }
+}
+
+/// Raeumt nach einer Panik von `lumen-export` auf: laufender und wartende
+/// Stapel enden mit `Internal`, `running()` wird falsch, spaetere Stapel
+/// scheitern sofort.
+struct Wache(Arc<Geteilt>);
+
+impl Drop for Wache {
+    fn drop(&mut self) {
+        let mut z = self.0.sperre();
+        z.dead = true;
+        if !std::thread::panicking() {
+            return;
+        }
+        let error = ExportError::Internal(ERR_THREAD_PANIC.to_owned());
+        let mut events = Vec::new();
+        if let Some(l) = z.current.take() {
+            let rest = l.paths.into_iter().skip(l.reported);
+            alle_scheitern(&mut events, l.id, rest, l.done, l.failed, &error);
+        }
+        for s in std::mem::take(&mut z.stapel) {
+            let paths = s.items.into_iter().map(|i| i.path);
+            alle_scheitern(&mut events, s.id, paths, 0, 0, &error);
+        }
+        z.events.extend(events);
+        drop(z);
+        (self.0.notify)();
+    }
 }
 
 impl ExportBackend for ExportWorker {
@@ -258,6 +397,15 @@ impl ExportBackend for ExportWorker {
         let mut z = self.geteilt.sperre();
         let id = ExportJobId(z.next_id);
         z.next_id += 1;
+        if z.dead {
+            // Thread weg (Panik): jedes Bild scheitert sofort.
+            let error = ExportError::Internal(ERR_THREAD_PANIC.to_owned());
+            let paths = items.into_iter().map(|i| i.path);
+            alle_scheitern(&mut z.events, id, paths, 0, 0, &error);
+            drop(z);
+            (self.geteilt.notify)();
+            return id;
+        }
         z.stapel.push_back(Stapel { id, items, opts });
         drop(z);
         self.geteilt.cv.notify_all();
@@ -266,9 +414,10 @@ impl ExportBackend for ExportWorker {
 
     fn cancel(&self, job: ExportJobId) {
         let mut z = self.geteilt.sperre();
-        if z.current == Some(job) {
+        if z.current.as_ref().is_some_and(|l| l.id == job) {
             z.cancel_current = true;
             self.geteilt.stop.store(true, Ordering::SeqCst);
+            self.geteilt.decode_cancel.store(true, Ordering::SeqCst);
             return;
         }
         let vorher = z.stapel.len();
@@ -281,6 +430,8 @@ impl ExportBackend for ExportWorker {
                 out_dirs: Vec::new(),
                 cancelled: true,
             });
+            drop(z);
+            (self.geteilt.notify)();
         }
     }
 
@@ -290,7 +441,7 @@ impl ExportBackend for ExportWorker {
 
     fn running(&self) -> bool {
         let z = self.geteilt.sperre();
-        z.current.is_some() || !z.stapel.is_empty()
+        !z.dead && (z.current.is_some() || !z.stapel.is_empty())
     }
 
     fn set_card_roots(&self, roots: Vec<PathBuf>) {
@@ -306,6 +457,7 @@ impl Drop for ExportWorker {
             z.stapel.clear();
         }
         self.geteilt.stop.store(true, Ordering::SeqCst);
+        self.geteilt.decode_cancel.store(true, Ordering::SeqCst);
         self.geteilt.cv.notify_all();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
@@ -323,35 +475,37 @@ fn lauf(u: Umgebung, g: Arc<Geteilt>) {
                     return;
                 }
                 if let Some(s) = z.stapel.pop_front() {
-                    z.current = Some(s.id);
+                    z.current = Some(Laufend {
+                        id: s.id,
+                        paths: s.items.iter().map(|i| i.path.clone()).collect(),
+                        reported: 0,
+                        done: 0,
+                        failed: 0,
+                    });
                     z.cancel_current = false;
                     g.stop.store(false, Ordering::SeqCst);
+                    g.decode_cancel.store(false, Ordering::SeqCst);
                     break (s, z.card_roots.clone());
                 }
                 z = g.cv.wait(z).unwrap_or_else(PoisonError::into_inner);
             }
         };
-        let ende = stapel_ausfuehren(&u, &g, &renderer, &stapel, &card_roots);
+        let out_dirs = stapel_ausfuehren(&u, &g, &renderer, &stapel, &card_roots);
         let mut z = g.sperre();
-        z.current = None;
+        let l = z.current.take();
         let cancelled = z.cancel_current || z.shutdown;
         z.cancel_current = false;
+        let (done, failed) = l.map_or((0, 0), |l| (l.done, l.failed));
         z.events.push(ExportEvent::Finished {
             job: stapel.id,
-            done: ende.done,
-            failed: ende.failed,
-            out_dirs: ende.out_dirs,
+            done,
+            failed,
+            out_dirs,
             cancelled,
         });
         drop(z);
-        (u.notify)();
+        (g.notify)();
     }
-}
-
-struct Ende {
-    done: u64,
-    failed: u64,
-    out_dirs: Vec<PathBuf>,
 }
 
 /// Ein dekodiertes, fuer den Render vorbereitetes Bild.
@@ -364,134 +518,152 @@ struct Vorbereitet {
     dir: PathBuf,
 }
 
-fn melden(g: &Geteilt, u: &Umgebung, e: ExportEvent) {
-    g.sperre().events.push(e);
-    (u.notify)();
+/// Grund bei Geraeteverlust (echt oder Testhaken).
+fn geraet_weg(u: &Umgebung, g: &Geteilt) -> Option<ExportError> {
+    if g.sim_lost.load(Ordering::SeqCst) {
+        return Some(ExportError::Gpu(
+            GpuError::DeviceLost("simuliert".into()).to_string(),
+        ));
+    }
+    u.gpu
+        .lost_reason()
+        .map(|r| ExportError::Gpu(GpuError::DeviceLost(r).to_string()))
 }
 
+/// Fuehrt einen Stapel aus; liefert die Zielordner der fertigen Dateien.
+/// Zaehler stehen in `Zustand::current` (`Geteilt::melden`).
+///
+/// Geraeteverlust ist ein Fehler, kein Abbruch: das betroffene und alle
+/// weiteren Bilder scheitern mit `Gpu` (spaetere Stapel ebenso). Die App
+/// startet nach einem Geraeteverlust ohnehin neu (N3), der Worker baut
+/// kein neues Geraet.
 fn stapel_ausfuehren(
     u: &Umgebung,
     g: &Geteilt,
     renderer: &ExportRenderer,
     stapel: &Stapel,
     card_roots: &[PathBuf],
-) -> Ende {
+) -> Vec<PathBuf> {
     let job = stapel.id;
     let total = stapel.items.len() as u64;
-    let mut ende = Ende {
-        done: 0,
-        failed: 0,
-        out_dirs: Vec::new(),
-    };
-    let fortschritt = |ende: &Ende| {
+    let fortschritt = || {
+        let z = g.sperre();
+        let (done, failed) = z.current.as_ref().map_or((0, 0), |l| (l.done, l.failed));
         ExportEvent::Progress(ExportProgress {
             job,
-            done: ende.done,
+            done,
             total,
-            failed: ende.failed,
+            failed,
         })
     };
-    melden(g, u, fortschritt(&ende));
-    let stop = || g.stop.load(Ordering::SeqCst) || u.gpu.is_lost();
-    // Platte voll: der Rest wird nicht mehr versucht.
-    let abbruch = AtomicBool::new(false);
-    let decode_stop = || stop() || abbruch.load(Ordering::SeqCst);
-    std::thread::scope(|s| {
-        let (tx, rx) = mpsc::sync_channel::<(usize, Result<Vorbereitet, ExportError>)>(0);
-        let decoder = std::thread::Builder::new()
-            .name(EXPORT_DECODE_THREAD.into())
-            .spawn_scoped(s, || {
-                for (i, item) in stapel.items.iter().enumerate() {
-                    if decode_stop() {
-                        break;
+    g.melden(fortschritt());
+    let mut out_dirs: Vec<PathBuf> = Vec::new();
+    // Abbruch durch den Nutzer bzw. Beenden.
+    let stop = || g.stop.load(Ordering::SeqCst);
+    let decode_stop = || g.decode_cancel.load(Ordering::SeqCst);
+    // Rest des Stapels scheitert mit diesem Grund (Platte voll,
+    // Geraeteverlust), ab diesem Index.
+    let mut rest: Option<(usize, ExportError)> = None;
+    if let Some(e) = geraet_weg(u, g) {
+        rest = Some((0, e));
+    }
+    if rest.is_none() {
+        std::thread::scope(|s| {
+            let (tx, rx) = mpsc::sync_channel::<(usize, Result<Vorbereitet, ExportError>)>(0);
+            let decoder = std::thread::Builder::new()
+                .name(EXPORT_DECODE_THREAD.into())
+                .spawn_scoped(s, || {
+                    for (i, item) in stapel.items.iter().enumerate() {
+                        if decode_stop() {
+                            break;
+                        }
+                        let r = vorbereiten(u, g, item, &stapel.opts, card_roots, &decode_stop);
+                        if tx.send((i, r)).is_err() {
+                            break;
+                        }
                     }
-                    let r = vorbereiten(u, g, item, &stapel.opts, card_roots, &decode_stop);
-                    if tx.send((i, r)).is_err() {
-                        break;
-                    }
-                }
-                drop(tx);
-            });
-        if let Err(e) = decoder {
-            eprintln!("lumen: Thread {EXPORT_DECODE_THREAD} nicht gestartet: {e}");
-            return;
-        }
-        let mut letzter = None;
-        for (i, r) in rx {
-            letzter = Some(i);
-            if stop() {
-                break;
+                    drop(tx);
+                });
+            if let Err(e) = decoder {
+                eprintln!("lumen: Thread {EXPORT_DECODE_THREAD} nicht gestartet: {e}");
+                rest = Some((0, ExportError::Internal(e.to_string())));
+                return;
             }
-            let item = &stapel.items[i];
-            let ergebnis = r.and_then(|v| {
-                let hint = v.hint;
-                bild_exportieren(u, g, renderer, item, v, &stapel.opts, &stop)
-                    .map(|out| (out, hint))
-            });
-            match ergebnis {
-                Ok((out, hint)) => {
-                    ende.done += 1;
-                    if let Some(d) = out.parent()
-                        && !ende.out_dirs.iter().any(|x| x == d)
-                    {
-                        ende.out_dirs.push(d.to_path_buf());
-                    }
-                    melden(
-                        g,
-                        u,
-                        ExportEvent::ItemDone {
+            for (i, r) in rx {
+                if stop() {
+                    break;
+                }
+                if g.sperre().panic_at == Some(i) {
+                    panic!("Testhaken: Panik bei Bild {i}");
+                }
+                if let Some(e) = geraet_weg(u, g) {
+                    rest = Some((i, e));
+                    break;
+                }
+                let item = &stapel.items[i];
+                let ergebnis = r.and_then(|v| {
+                    let hint = v.hint;
+                    bild_exportieren(u, g, renderer, item, v, &stapel.opts, &stop)
+                        .map(|out| (out, hint))
+                });
+                match ergebnis {
+                    Ok((out, hint)) => {
+                        if let Some(d) = out.parent()
+                            && !out_dirs.iter().any(|x| x == d)
+                        {
+                            out_dirs.push(d.to_path_buf());
+                        }
+                        g.melden(ExportEvent::ItemDone {
                             job,
                             path: item.path.clone(),
                             out,
                             hint,
-                        },
-                    );
-                }
-                // Abbruch: das laufende Bild wird verworfen, ohne Fehler.
-                Err(ExportError::Cancelled) if stop() => break,
-                Err(error) => {
-                    ende.failed += 1;
-                    let voll = error == ExportError::DiskFull;
-                    melden(
-                        g,
-                        u,
-                        ExportEvent::ItemFailed {
+                        });
+                    }
+                    // Abbruch: das laufende Bild wird verworfen, ohne Fehler.
+                    Err(ExportError::Cancelled) if stop() => break,
+                    // Geraet waehrend des Bildes verloren: dieses und der Rest.
+                    Err(_) if geraet_weg(u, g).is_some() => {
+                        rest = geraet_weg(u, g).map(|e| (i, e));
+                        break;
+                    }
+                    Err(ExportError::DiskFull) => {
+                        rest = Some((i, ExportError::DiskFull));
+                        break;
+                    }
+                    Err(error) => {
+                        g.melden(ExportEvent::ItemFailed {
                             job,
                             path: item.path.clone(),
                             error,
-                        },
-                    );
-                    if voll {
-                        abbruch.store(true, Ordering::SeqCst);
-                        melden(g, u, fortschritt(&ende));
-                        break;
+                        });
                     }
                 }
+                g.melden(fortschritt());
             }
-            melden(g, u, fortschritt(&ende));
-        }
-        // Platte voll: alle weiteren Bilder scheitern ungeprueft mit
-        // `DiskFull` (Spec: „alle weiteren wuerden auch scheitern“).
-        if abbruch.load(Ordering::SeqCst)
-            && !stop()
-            && let Some(i) = letzter
-        {
-            for item in &stapel.items[i + 1..] {
-                ende.failed += 1;
-                melden(
-                    g,
-                    u,
-                    ExportEvent::ItemFailed {
-                        job,
-                        path: item.path.clone(),
-                        error: ExportError::DiskFull,
-                    },
-                );
+            // Laufenden Decode beenden (Platte voll, Geraeteverlust); der
+            // Decode-Thread sieht danach den geschlossenen Kanal.
+            if rest.is_some() {
+                g.decode_cancel.store(true, Ordering::SeqCst);
             }
-            melden(g, u, fortschritt(&ende));
+        });
+    }
+    // Platte voll bzw. Geraeteverlust: alle weiteren Bilder scheitern
+    // ungeprueft mit demselben Grund (Spec: „alle weiteren wuerden auch
+    // scheitern“).
+    if let Some((ab, error)) = rest
+        && !stop()
+    {
+        for item in &stapel.items[ab..] {
+            g.melden(ExportEvent::ItemFailed {
+                job,
+                path: item.path.clone(),
+                error: error.clone(),
+            });
         }
-    });
-    ende
+        g.melden(fortschritt());
+    }
+    out_dirs
 }
 
 /// Liegt `dir` unter einer erkannten Kartenwurzel?
@@ -548,7 +720,7 @@ fn vorbereiten(
     let format = detect_format(src.head(), &src.ext()).map(|f| refine_format(f, &src));
     let file_size = std::fs::metadata(&item.path).ok().map(|m| m.len());
     let cx = TaskCx {
-        cancel: Arc::clone(&g.stop),
+        cancel: Arc::clone(&g.decode_cancel),
         max_threads: Some(u.budget.background_workers().max(1) as u32),
     };
     let (bild, meta) = match u.registry.decode(&src, DecodeMode::Full, &cx) {
@@ -638,7 +810,7 @@ pub struct ExportJob {
     pub failures: Vec<(PathBuf, ExportError)>,
     /// Exportierte Bilder mit Hinweis (z. B. Begleitdatei neuer).
     pub notes: Vec<(PathBuf, StartHint)>,
-    /// Zielordner der fertigen Dateien („Ordner öffnen“).
+    /// Zielordner der fertigen Dateien („Ordner oeffnen“).
     pub out_dirs: Vec<PathBuf>,
     pub finished: bool,
     pub cancelled: bool,

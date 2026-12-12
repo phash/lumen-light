@@ -472,7 +472,7 @@ pub struct LumenApp<R: Renderer> {
     export: Option<Box<dyn ExportBackend>>,
     /// Stapel dieser Sitzung (Jobleiste, Fehlerliste).
     export_jobs: ExportJobs,
-    /// Beenden wartet auf die Rueckfrage „Export läuft …“.
+    /// Beenden wartet auf die Rueckfrage „Export laeuft …“.
     export_quit_ask: bool,
     /// Rueckfrage bestaetigt: Beenden bricht den Export ab.
     export_quit_confirmed: bool,
@@ -3192,7 +3192,7 @@ impl<R: Renderer> LumenApp<R> {
     }
 
     /// Beenden wartet auf die Rueckfrage: (bearbeitet, gesamt) der offenen
-    /// Stapel fuer „Export läuft ({d} / {t}). Beenden bricht ihn ab.“
+    /// Stapel fuer „Export laeuft ({d} / {t}). Beenden bricht ihn ab.“
     pub fn export_quit_question(&self) -> Option<(u64, u64)> {
         if !self.export_quit_ask {
             return None;
