@@ -495,6 +495,7 @@ ui_strings! {
     THUMB_OTHER = "BILD";
     /// „Änderung nicht gespeichert: <Grund>“ (`library-error`).
     META_SAVE_FAILED_PREFIX = "Änderung nicht gespeichert: ";
+    REMOVE_FAILED_PREFIX = "Entfernen aus dem Katalog fehlgeschlagen: ";
     /// Positionsansage „Bild 312 von 10 412“: Teile.
     POSITION_PREFIX = "Bild ";
     POSITION_MIDDLE = " von ";
@@ -715,6 +716,8 @@ ui_strings! {
     CARD_FREE_PENDING = "…";
     CARD_FREE_UNKNOWN = "unbekannt";
     CARD_SPACE_WARNING = "Am Ziel ist nicht genug Platz frei.";
+    CARD_TARGET_ON_CARD = "Der Zielordner liegt auf der Speicherkarte. Bitte einen Ordner auf einem anderen Laufwerk wählen.";
+    CARD_TARGET_FAILED_PREFIX = "Zielordner nicht anlegbar: ";
     /// „Aufnahmedaten werden gelesen“ + „ … “ + „312“ + „ von “ + „1 234“.
     CARD_SCAN_LABEL = "Aufnahmedaten werden gelesen";
     CARD_SCAN_DOTS = " … ";

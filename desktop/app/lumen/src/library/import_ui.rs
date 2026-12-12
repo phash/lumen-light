@@ -90,6 +90,56 @@ pub fn card_root_for(path: &Path, cards: &[CardInfo], volumes: &[VolumeStatus]) 
         .find(|root| path.starts_with(root))
 }
 
+/// Wie `card_root_for`, zusaetzlich kanonisch verglichen (Symlinks, `..`,
+/// unter Windows Verbatim-Praefix und Gross/Klein ueber `same_key`): fuer
+/// Schreibziele (Kamera-Import, A47). Fehlende Endstuecke des Pfades
+/// haengen am kanonischen naechsten existierenden Vorfahren. Liest das
+/// Dateisystem, nur aus `logic()`.
+pub fn card_root_for_target(
+    path: &Path,
+    cards: &[CardInfo],
+    volumes: &[VolumeStatus],
+) -> Option<PathBuf> {
+    if let Some(r) = card_root_for(path, cards, volumes) {
+        return Some(r);
+    }
+    let ziel = canonical_key(path);
+    cards
+        .iter()
+        .map(|c| c.root.clone())
+        .chain(
+            volumes
+                .iter()
+                .filter(|v| v.is_card && v.online)
+                .map(|v| v.mount_path.clone()),
+        )
+        .find(|root| ziel.starts_with(canonical_key(root)))
+}
+
+/// Vergleichsschluessel: naechster existierender Vorfahr kanonisch, Rest
+/// lexikalisch angehaengt, dann `same_key`.
+fn canonical_key(path: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut p = path;
+    let basis = loop {
+        if let Ok(k) = p.canonicalize() {
+            break k;
+        }
+        match (p.parent(), p.file_name()) {
+            (Some(eltern), Some(name)) => {
+                rest.push(name.to_owned());
+                p = eltern;
+            }
+            _ => break p.to_path_buf(),
+        }
+    };
+    let mut voll = basis;
+    for n in rest.into_iter().rev() {
+        voll.push(n);
+    }
+    lumen_catalog::own_writes::same_key(&voll)
+}
+
 /// „Import fertig: 1 000 Bilder, 3 übersprungen, 1 Fehler.“ (Spec
 /// „Referenz-Import“), plus „n Dateien mit nicht unterstütztem Namen
 /// übersprungen“, wenn es solche gab. Null-Teile entfallen.

@@ -76,7 +76,7 @@ use crate::library::filter_bar::{self, FilterAction};
 use crate::library::pages::{self, PageAction};
 use crate::library::sources::{self, SourceAction, SourcesView};
 use crate::library::state::LibraryDialog;
-use crate::library::state::{CatalogPhase, LibraryState};
+use crate::library::state::{CatalogPhase, LibraryState, ReqKind};
 use crate::library::states::{self, StateAction};
 use crate::library::tile::TileAction;
 use crate::library::{grid, import_ui, job_bar, list, navigation, remove};
@@ -934,7 +934,14 @@ impl<R: Renderer> LumenApp<R> {
             }
             cmd::IMPORT_ADD_FOLDER => self.start_folder_dialog(),
             cmd::IMPORT_CARD => {
-                if let Some(c) = self.library.cards().first().cloned() {
+                // Dieselbe Karte wie im Banner (zuletzt erkannte, nicht
+                // ausgeblendete), sonst die zuletzt erkannte.
+                let karte = self
+                    .library
+                    .banner_card()
+                    .or_else(|| self.library.cards().last())
+                    .cloned();
+                if let Some(c) = karte {
                     self.open_card_dialog(c);
                 }
             }
@@ -1187,7 +1194,7 @@ impl<R: Renderer> LumenApp<R> {
             return;
         }
         let n = ids.len();
-        let req = self.library.next_req();
+        let req = self.library.next_req_for(ReqKind::Remove);
         port.remove_images(ids, req);
         self.library.announce(remove::removed_text(n));
     }
@@ -1367,9 +1374,15 @@ impl<R: Renderer> LumenApp<R> {
             .import
             .photo_root_or_default()
             .unwrap_or_default();
+        // Gespeichertes Ziel auf einer Karte (A47): zeigen, nie importieren.
+        let auf_karte =
+            !target.as_os_str().is_empty() && self.library.card_root_for_target(&target).is_some();
         let job = port.card_scan(card.id.clone(), target.clone());
-        self.library
-            .set_card_dialog(Some(CardDialog::new(card, target, job)));
+        let mut d = CardDialog::new(card, target.clone(), job);
+        if auf_karte {
+            d.reject_target(target);
+        }
+        self.library.set_card_dialog(Some(d));
     }
 
     /// Aktion aus Banner oder Dialog.
@@ -1397,7 +1410,9 @@ impl<R: Renderer> LumenApp<R> {
                 let Some(d) = self.library.card_dialog().cloned() else {
                     return;
                 };
-                if !d.can_start() {
+                // Zweite Sperre direkt vor dem Start: Ziel kanonisch nicht auf
+                // einer Karte (A47).
+                if !d.can_start() || self.library.card_root_for_target(&d.target).is_some() {
                     return;
                 }
                 let Some(port) = self.catalog.as_deref() else {
@@ -1452,9 +1467,20 @@ impl<R: Renderer> LumenApp<R> {
         if self.library.card_dialog().is_none() {
             return;
         }
+        // Ziel auf einer Karte (auch ueber Symlink): nichts speichern, nichts
+        // anlegen, nichts erfragen (A47, Anti-Ziel „nichts auf der Karte
+        // schreiben“).
+        if self.library.card_root_for_target(&p).is_some() {
+            if let Some(d) = self.library.card_dialog_mut() {
+                d.reject_target(p);
+            }
+            self.library
+                .announce(strings::CARD_TARGET_ON_CARD.to_owned());
+            return;
+        }
         self.update_settings(|s| s.import.photo_root = Some(p.clone()));
         let req = self.library.next_req();
-        let root_req = self.library.next_req();
+        let root_req = self.library.next_req_for(ReqKind::PhotoRoot);
         if let Some(d) = self.library.card_dialog_mut() {
             d.set_target(p.clone(), req);
         }
@@ -1668,6 +1694,15 @@ impl<R: Renderer> LumenApp<R> {
                 }
                 CatalogEvent::Rows { generation, rows } if generation == EXPORT_ROWS_GENERATION => {
                     self.on_export_rows(rows);
+                    continue;
+                }
+                // Fehler des Export-Zeilenabrufs: die gefragten Bilder gelten
+                // als nicht lieferbar (der Export meldet sie), die Bibliothek
+                // bleibt unberuehrt.
+                CatalogEvent::QueryFailed { generation, .. }
+                    if generation == EXPORT_ROWS_GENERATION =>
+                {
+                    self.on_export_rows(Vec::new());
                     continue;
                 }
                 CatalogEvent::PendingWrites { sidecar } => {
@@ -6151,7 +6186,7 @@ impl<R: Renderer> LumenApp<R> {
                     Some(true) => {
                         self.library.set_dialog(None);
                         if let Some(port) = self.catalog.as_deref() {
-                            let req = self.library.next_req();
+                            let req = self.library.next_req_for(ReqKind::Remove);
                             port.remove_folder(id, req);
                         }
                         if self.settings.library.source == LibrarySource::Folder(id.0) {

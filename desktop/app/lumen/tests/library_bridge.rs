@@ -355,10 +355,25 @@ fn tick_sichtbare_zuerst() {
     assert_eq!(lib.textures.queued(), 12);
 }
 
-/// Lese-Threads des Vorschaubild-Caches (Manuel 2026-12-10, G3b = A).
+/// Lese-Threads des Vorschaubild-Caches (Manuel 2026-12-10, G3b = A):
+/// `ThumbIo::new` startet wirklich vier benannte Threads (APPLIBRARY-18).
+#[cfg(target_os = "linux")]
 #[test]
 fn vier_lese_threads() {
     assert_eq!(THREADS, 4);
+    let dir = TempDir::new("thumbio-threads");
+    let zaehle = || {
+        std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .filter_map(|e| std::fs::read_to_string(e.ok()?.path().join("comm")).ok())
+            .filter(|n| n.trim().starts_with("lumen-thumb-io-"))
+            .count()
+    };
+    let vorher = zaehle();
+    let io = ThumbIo::new(cache(&dir), Arc::new(|| {}));
+    // Parallele Tests koennen eigene ThumbIo haben: mindestens vier mehr.
+    assert!(zaehle() >= vorher + 4, "{} -> {}", vorher, zaehle());
+    drop(io);
 }
 
 // ----- lumen-thumb-io -----
@@ -733,4 +748,540 @@ fn textur_vorlauf_ein_bildschirm() {
     // Naechster Frame: nichts doppelt.
     lib.tick_view(&fake, &s);
     assert_eq!(lib.queued_requests().len(), 32);
+}
+
+// ----- Review r1 (APPLIBRARY-2 ... -18) -----
+
+fn abfrage(lib: &mut LibraryState<()>, fake: &FakeCatalog, s: &Settings, n: i64) {
+    use lumen_catalog::query::QueryResult;
+    let generation = fake
+        .calls()
+        .iter()
+        .rev()
+        .find_map(|c| match c {
+            Call::Query(_, g) => Some(*g),
+            _ => None,
+        })
+        .expect("Query");
+    lib.handle(
+        CatalogEvent::QueryDone(QueryResult {
+            generation,
+            ids: (1..=n).map(ImageId).collect(),
+            filtered_total: n as usize,
+            source_total: n as usize,
+            hidden_last_import: 0,
+        }),
+        fake,
+        s,
+    );
+}
+
+fn letzte_meta_req(fake: &FakeCatalog) -> u64 {
+    fake.calls()
+        .iter()
+        .rev()
+        .find_map(|c| match c {
+            Call::SetMeta(_, _, r) => Some(*r),
+            _ => None,
+        })
+        .expect("SetMeta")
+}
+
+fn abgerufen(fake: &FakeCatalog) -> Vec<Vec<ImageId>> {
+    fake.calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            Call::FetchRows(ids, _) => Some(ids),
+            _ => None,
+        })
+        .collect()
+}
+
+fn reject() -> ImageMetaPatch {
+    ImageMetaPatch {
+        flag: Some(ImageFlag::Reject),
+        ..Default::default()
+    }
+}
+
+/// APPLIBRARY-2: groessere Kachel (Liste -> Raster, Kachelgroesse,
+/// Pixeldichte) laedt das Vorschaubild groesser nach; ab 480 Geraetepixeln
+/// genau ein `want_1600`.
+#[test]
+fn groessere_kachel_laedt_neu() {
+    use lumen::library::state::GridLayout;
+    let fake = FakeCatalog::new();
+    let s = Settings::default();
+    let mut lib: LibraryState<()> = LibraryState::new();
+    lib.handle(geoeffnet(), &fake, &s);
+    abfrage(&mut lib, &fake, &s, 8);
+    let layout = GridLayout {
+        cols: 4,
+        row_h: 100.0,
+        view_h: 200.0,
+    };
+    let sicht: Vec<ImageId> = (1..=8).map(ImageId).collect();
+    lib.note_drawn(layout, 0.0, sicht.clone(), None, 48);
+    lib.tick_view(&fake, &s);
+    assert!(lib.queued_requests().contains(&(ImageId(1), 48)));
+    lib.on_thumb_loaded(geladen(1, 48, 32), &fake);
+    lib.tick(&fake, |_, _, _, _| ());
+    assert_eq!(lib.textures.get(ImageId(1)).unwrap().w, 48);
+    lib.note_drawn(layout, 0.0, sicht.clone(), None, 200);
+    lib.tick_view(&fake, &s);
+    assert!(
+        lib.queued_requests().contains(&(ImageId(1), 200)),
+        "{:?}",
+        lib.queued_requests()
+    );
+    // Die alte Textur bleibt bis zur neuen stehen.
+    assert!(lib.textures.get(ImageId(1)).is_some());
+    lib.on_thumb_loaded(geladen(1, 200, 133), &fake);
+    lib.tick(&fake, |_, _, _, _| ());
+    assert_eq!(lib.textures.get(ImageId(1)).unwrap().w, 200);
+    // Kleiner werden laedt nicht neu.
+    lib.note_drawn(layout, 0.0, sicht.clone(), None, 100);
+    lib.tick_view(&fake, &s);
+    assert!(!lib.queued_requests().contains(&(ImageId(1), 100)));
+    // Ab 480 Geraetepixeln: neu anfordern und einmal die 1600er.
+    lib.note_drawn(layout, 0.0, sicht, None, 500);
+    lib.tick_view(&fake, &s);
+    assert!(lib.queued_requests().contains(&(ImageId(1), 500)));
+    lib.on_thumb_loaded(geladen(1, 400, 300), &fake);
+    assert_eq!(fake.count(|c| *c == Call::Want1600(ImageId(1))), 1);
+}
+
+/// APPLIBRARY-3: Fehler eines Seitenabrufs, einer alten Generation oder des
+/// Export-Zeilenabrufs blendet das Raster nicht aus; nur eine unbeantwortete
+/// aktuelle Abfrage zaehlt als Ladefehler.
+#[test]
+fn seitenfehler_laesst_raster_stehen() {
+    let (fake, s, mut lib) = gezeichnet(100);
+    for generation in [1, 0, u64::MAX] {
+        lib.handle(
+            CatalogEvent::QueryFailed {
+                generation,
+                msg: "Lesefehler".into(),
+            },
+            &fake,
+            &s,
+        );
+        assert!(!lib.load_failed(), "Generation {generation}");
+    }
+    assert_eq!(lib.ids().len(), 100);
+    lib.requery(&fake, &s);
+    lib.handle(
+        CatalogEvent::QueryFailed {
+            generation: 2,
+            msg: "Platte weg".into(),
+        },
+        &fake,
+        &s,
+    );
+    assert!(lib.load_failed(), "unbeantwortete Abfrage");
+}
+
+/// APPLIBRARY-4: nach „Neu anlegen“/„Wiederherstellen“ keine Zeilen,
+/// Texturen, Sticky-IDs oder Auswahl des alten Katalogs.
+#[test]
+fn neu_anlegen_leert_zeilen_und_texturen() {
+    use lumen::library::state::GridLayout;
+    let (fake, s, mut lib) = gezeichnet(100);
+    // 41 ist sichtbar (`gezeichnet`): seine Textur wird hochgeladen.
+    lib.rows.insert_page(vec![zeile(41, ImageMeta::default())]);
+    lib.on_thumb_loaded(geladen(41, 200, 150), &fake);
+    lib.tick(&fake, |_, _, _, _| ());
+    assert!(lib.textures.get(ImageId(41)).is_some());
+    lib.set_meta(&fake, vec![ImageId(41)], rating(3));
+    lib.selection_mut().select_all(&[41, 42]);
+    assert!(!lib.sticky().is_empty());
+    lib.handle(CatalogEvent::Corrupt, &fake, &s);
+    lib.set_loading();
+    lib.handle(geoeffnet(), &fake, &s);
+    abfrage(&mut lib, &fake, &s, 1);
+    assert!(
+        lib.rows.peek(ImageId(41)).is_none(),
+        "Zeile des alten Katalogs"
+    );
+    assert!(
+        lib.textures.get(ImageId(41)).is_none(),
+        "Textur des alten Katalogs"
+    );
+    assert!(lib.sticky().is_empty());
+    assert!(lib.selection().is_empty());
+    assert!(!lib.no_thumb(ImageId(41)));
+    let layout = GridLayout {
+        cols: 4,
+        row_h: 100.0,
+        view_h: 200.0,
+    };
+    fake.clear_calls();
+    lib.note_drawn(layout, 0.0, vec![ImageId(1)], None, 200);
+    lib.tick_view(&fake, &s);
+    assert!(abgerufen(&fake).iter().any(|ids| ids.contains(&ImageId(1))));
+    assert!(lib.queued_requests().contains(&(ImageId(1), 200)));
+}
+
+/// APPLIBRARY-5: `ImagesChanged` fuer eine Zeile, deren Seite gerade
+/// abgerufen wird: nach der Antwort wird sie erneut geholt.
+#[test]
+fn geaendert_waehrend_seitenabruf() {
+    let (fake, s, mut lib) = gezeichnet(100);
+    assert!(!abgerufen(&fake).is_empty(), "Seitenabruf unterwegs");
+    fake.clear_calls();
+    lib.handle(CatalogEvent::ImagesChanged(vec![ImageId(45)]), &fake, &s);
+    lib.handle(
+        CatalogEvent::Rows {
+            generation: 1,
+            rows: (1..=100).map(|i| zeile(i, ImageMeta::default())).collect(),
+        },
+        &fake,
+        &s,
+    );
+    assert!(
+        abgerufen(&fake)
+            .iter()
+            .any(|ids| ids.contains(&ImageId(45))),
+        "{:?}",
+        fake.calls()
+    );
+    // Nur einmal.
+    fake.clear_calls();
+    lib.handle(
+        CatalogEvent::Rows {
+            generation: 1,
+            rows: vec![zeile(45, meta(3, None, ImageFlag::None))],
+        },
+        &fake,
+        &s,
+    );
+    assert!(abgerufen(&fake).is_empty());
+}
+
+/// APPLIBRARY-6: `lumen-thumb-io` verwirft Auftraege fuer Bilder ausserhalb
+/// von Sicht und Vorlauf.
+#[test]
+fn thumb_io_verwirft_veraltete_auftraege() {
+    let dir = TempDir::new("thumbio-veraltet");
+    let io = ThumbIo::new(cache(&dir), Arc::new(|| {}));
+    io.keep_only(Some([ImageId(2)].into_iter().collect()));
+    for _ in 0..200 {
+        io.request(ImageId(1), 400);
+    }
+    io.request(ImageId(2), 400);
+    let l = warte(&io);
+    assert_eq!(l.id, ImageId(2));
+    let bis = Instant::now() + Duration::from_millis(300);
+    let mut verworfen = 0;
+    while Instant::now() < bis {
+        assert!(io.try_recv().is_none(), "veralteter Auftrag geladen");
+        while io.try_recv_dropped().is_some() {
+            verworfen += 1;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(verworfen, 200, "jeder verworfene Auftrag wird gemeldet");
+}
+
+/// APPLIBRARY-6: wartende Uploads ausserhalb von Sicht und Vorlauf
+/// verfallen (Speicher), die Bilder werden bei Bedarf neu angefordert.
+#[test]
+fn upload_warteschlange_nur_sicht_und_vorlauf() {
+    let (fake, s, mut lib) = gezeichnet(1_000);
+    for i in 500..1_000 {
+        lib.on_thumb_loaded(geladen(i, 200, 150), &fake);
+    }
+    lib.on_thumb_loaded(geladen(50, 200, 150), &fake);
+    lib.tick(&fake, |_, _, _, _| ());
+    assert_eq!(lib.textures.queued(), 0, "nur Vorlauf bleibt");
+    assert!(
+        lib.textures.get(ImageId(50)).is_some(),
+        "Vorlauf hochgeladen"
+    );
+    assert!(lib.textures.get(ImageId(700)).is_none());
+    let _ = s;
+}
+
+/// APPLIBRARY-7: `Drop` wartet nicht, bis der ganze Rueckstand dekodiert ist.
+#[test]
+fn drop_wartet_nicht_auf_rueckstand() {
+    let dir = TempDir::new("thumbio-drop");
+    let io = ThumbIo::new(cache(&dir), Arc::new(|| {}));
+    for _ in 0..5_000 {
+        io.request(ImageId(1), 480);
+    }
+    std::thread::sleep(Duration::from_millis(20));
+    let t = Instant::now();
+    drop(io);
+    assert!(
+        t.elapsed() < Duration::from_millis(1_000),
+        "Drop dauerte {:?}",
+        t.elapsed()
+    );
+}
+
+/// APPLIBRARY-8: gescheitertes „Abgelehnt“ stellt die farbige Textur wieder
+/// her.
+#[test]
+fn ablehnen_fehler_stellt_farbe_wieder_her() {
+    let (fake, s, mut lib) = gezeichnet(100);
+    lib.rows.insert_page(vec![zeile(41, ImageMeta::default())]);
+    lib.on_thumb_loaded(geladen(41, 200, 150), &fake);
+    lib.tick(&fake, |_, _, _, _| ());
+    assert!(!lib.textures.get(ImageId(41)).unwrap().grey);
+    lib.set_meta(&fake, vec![ImageId(41)], reject());
+    lib.on_thumb_loaded(geladen(41, 200, 150), &fake);
+    lib.tick(&fake, |_, _, _, _| ());
+    assert!(lib.textures.get(ImageId(41)).unwrap().grey);
+    let req = letzte_meta_req(&fake);
+    lib.handle(
+        CatalogEvent::MetaDone {
+            req,
+            result: Err("Platte voll".into()),
+        },
+        &fake,
+        &s,
+    );
+    assert_eq!(
+        lib.rows.peek(ImageId(41)).unwrap().meta.flag,
+        ImageFlag::None
+    );
+    assert!(
+        lib.textures.get(ImageId(41)).is_none_or(|t| !t.grey),
+        "graue Textur bleibt"
+    );
+    assert!(
+        lib.loading_ids().any(|i| i == ImageId(41)),
+        "neu angefordert"
+    );
+    lib.on_thumb_loaded(geladen(41, 200, 150), &fake);
+    lib.tick(&fake, |_, _, _, _| ());
+    assert!(!lib.textures.get(ImageId(41)).unwrap().grey);
+}
+
+/// APPLIBRARY-9: Cache-Datei (noch) nicht lesbar: kein dauerhaftes „ohne
+/// Vorschaubild“, spaeter wird erneut geladen.
+#[test]
+fn leser_fehler_nicht_dauerhaft() {
+    let dir = TempDir::new("thumbio-leser");
+    let db = dir.join("thumbs.sqlite");
+    let io = ThumbIo::new(db, Arc::new(|| {}));
+    io.request(ImageId(1), 400);
+    let bis = Instant::now() + Duration::from_secs(20);
+    loop {
+        assert!(io.try_recv_missing().is_none(), "als fehlend gemeldet");
+        if let Some(id) = io.try_recv_retry() {
+            assert_eq!(id, ImageId(1));
+            break;
+        }
+        assert!(Instant::now() < bis, "keine Antwort");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    cache(&dir);
+    io.request(ImageId(1), 400);
+    assert_eq!(warte(&io).id, ImageId(1));
+    // Bibliothek: nach einem Leserfehler nicht in `no_thumb`, spaeter neu.
+    let (fake, s, mut lib) = gezeichnet(100);
+    lib.on_thumb_retry(ImageId(41));
+    assert!(!lib.no_thumb(ImageId(41)));
+    assert!(!lib.loading_ids().any(|i| i == ImageId(41)));
+    lib.set_now(500);
+    lib.tick_view(&fake, &s);
+    assert!(!lib.loading_ids().any(|i| i == ImageId(41)), "Wartezeit");
+    lib.set_now(10_000);
+    lib.tick_view(&fake, &s);
+    assert!(
+        lib.loading_ids().any(|i| i == ImageId(41)),
+        "erneut angefordert"
+    );
+}
+
+/// APPLIBRARY-10: Fehlermeldung verschwindet nach der naechsten
+/// erfolgreichen Speicherung; Fotowurzel-Fehler erscheint im Kamera-Dialog,
+/// nicht als „Änderung nicht gespeichert“.
+#[test]
+fn fehler_verschwindet_nach_erfolg() {
+    use lumen::library::card_dialog::CardDialog;
+    use lumen::library::state::ReqKind;
+    use lumen_catalog::{CardId, CardInfo, JobId};
+    let (fake, s, mut lib) = gezeichnet(100);
+    lib.rows.insert_page(vec![zeile(41, ImageMeta::default())]);
+    lib.set_meta(&fake, vec![ImageId(41)], rating(2));
+    let req = letzte_meta_req(&fake);
+    lib.handle(
+        CatalogEvent::MetaDone {
+            req,
+            result: Err("voll".into()),
+        },
+        &fake,
+        &s,
+    );
+    assert!(lib.last_error().is_some());
+    lib.set_meta(&fake, vec![ImageId(41)], rating(3));
+    let req = letzte_meta_req(&fake);
+    lib.handle(
+        CatalogEvent::MetaDone {
+            req,
+            result: Ok(()),
+        },
+        &fake,
+        &s,
+    );
+    assert!(lib.last_error().is_none(), "{:?}", lib.last_error());
+    // Fotowurzel.
+    let karte = CardInfo {
+        id: CardId("k".into()),
+        label: "K".into(),
+        root: PathBuf::from("/media/K"),
+    };
+    lib.set_card_dialog(Some(CardDialog::new(
+        karte,
+        PathBuf::from("/ziel"),
+        JobId(1),
+    )));
+    let req = lib.next_req_for(ReqKind::PhotoRoot);
+    lib.handle(
+        CatalogEvent::MetaDone {
+            req,
+            result: Err("Ordner nicht anlegbar: /ziel".into()),
+        },
+        &fake,
+        &s,
+    );
+    assert!(lib.last_error().is_none(), "{:?}", lib.last_error());
+    let d = lib.card_dialog().unwrap();
+    assert!(
+        d.target_error
+            .as_deref()
+            .is_some_and(|t| t.contains("/ziel"))
+    );
+    assert!(!d.can_start());
+}
+
+/// APPLIBRARY-11: entferntes Bild bekommt keine Textur aus einem laufenden
+/// Ladeauftrag mehr.
+#[test]
+fn entferntes_bild_keine_textur() {
+    let (fake, s, mut lib) = gezeichnet(100);
+    lib.request_thumb(ImageId(7), 200);
+    lib.handle(CatalogEvent::ImagesRemoved(vec![ImageId(7)]), &fake, &s);
+    lib.on_thumb_loaded(geladen(7, 200, 150), &fake);
+    lib.tick(&fake, |_, _, _, _| ());
+    assert!(lib.textures.get(ImageId(7)).is_none());
+    assert!(!lib.loading_ids().any(|id| id == ImageId(7)));
+}
+
+/// APPLIBRARY-12: Stapel-Meta auf grosser Auswahl ohne quadratischen
+/// Aufwand.
+#[test]
+fn stapel_20000_schnell() {
+    let (fake, _s, mut lib) = gezeichnet(100);
+    let ids: Vec<ImageId> = (1..=20_000).map(ImageId).collect();
+    let t = Instant::now();
+    lib.set_meta(&fake, ids.clone(), rating(3));
+    lib.set_meta(&fake, ids, rating(4));
+    assert_eq!(lib.sticky().len(), 20_000);
+    assert!(
+        t.elapsed() < Duration::from_millis(400),
+        "{:?}",
+        t.elapsed()
+    );
+}
+
+/// APPLIBRARY-13: Seiten-Vorlauf passt in den Zeilen-Cache (kein
+/// Dauer-Nachladen bei grossen Fenstern mit kleinen Kacheln).
+#[test]
+fn vorlauf_passt_in_zeilencache() {
+    use lumen::library::state::GridLayout;
+    let fake = FakeCatalog::new();
+    let s = Settings::default();
+    let mut lib: LibraryState<()> = LibraryState::new();
+    lib.handle(geoeffnet(), &fake, &s);
+    abfrage(&mut lib, &fake, &s, 10_000);
+    let layout = GridLayout {
+        cols: 32,
+        row_h: 100.0,
+        view_h: 1_500.0,
+    };
+    let sicht: Vec<ImageId> = (4_801..=5_280).map(ImageId).collect();
+    let mut t = 0;
+    for _ in 0..10 {
+        lib.set_now(t);
+        lib.note_drawn(layout, 15_000.0, sicht.clone(), None, 140);
+        fake.clear_calls();
+        lib.tick_view(&fake, &s);
+        for ids in abgerufen(&fake) {
+            let rows = ids
+                .iter()
+                .map(|i| zeile(i.0, ImageMeta::default()))
+                .collect();
+            lib.handle(
+                CatalogEvent::Rows {
+                    generation: 1,
+                    rows,
+                },
+                &fake,
+                &s,
+            );
+        }
+        t += 5_000;
+    }
+    assert!(
+        abgerufen(&fake).is_empty(),
+        "Dauer-Nachladen: {} Abrufe",
+        abgerufen(&fake).len()
+    );
+    assert!(lib.rows.len() <= ROW_CACHE_CAP);
+}
+
+/// APPLIBRARY-17: fehlt eine Zeile in der Antwort (Bild inzwischen weg),
+/// fragt die Bibliothek neu ab statt die Seite endlos nachzuladen.
+#[test]
+fn fehlende_zeile_loest_neuabfrage_aus() {
+    let (fake, s, mut lib) = gezeichnet(100);
+    let queries = |f: &FakeCatalog| f.count(|c| matches!(c, Call::Query(..)));
+    let q0 = queries(&fake);
+    fake.clear_calls();
+    lib.handle(
+        CatalogEvent::Rows {
+            generation: 1,
+            rows: (1..=100)
+                .filter(|i| *i != 3)
+                .map(|i| zeile(i, ImageMeta::default()))
+                .collect(),
+        },
+        &fake,
+        &s,
+    );
+    let _ = q0;
+    lib.set_now(2_500);
+    lib.tick_view(&fake, &s);
+    assert!(abgerufen(&fake).is_empty(), "Seite erneut geholt");
+    assert_eq!(queries(&fake), 1, "eine Neuabfrage");
+}
+
+/// APPLIBRARY-18: sichtbare (beruehrte) Texturen werden nicht verdraengt,
+/// solange nicht sichtbare da sind, auch ueber dem Grund-Budget.
+#[test]
+fn textur_budget_sichtbar_ueber_budget() {
+    let mut lru: TextureLru<u32> = TextureLru::new();
+    for i in 0..100 {
+        lru.queue(geladen(i, 1024, 1024), false);
+    }
+    while lru.queued() > 0 {
+        lru.upload_frame(|_, _, _, _| 0);
+    }
+    let sicht: Vec<ImageId> = (60..100).map(ImageId).collect();
+    lru.touch(&sicht);
+    let mut alle = sicht.clone();
+    for i in 200..220 {
+        lru.queue(geladen(i, 1024, 1024), false);
+        alle.push(ImageId(i));
+    }
+    lru.set_visible_bytes(alle.len() as u64 * 4 * MIB);
+    lru.upload_frame_with(&alle, |_, _, _, _| 0);
+    for id in &alle {
+        assert!(lru.get(*id).is_some(), "sichtbare {id:?} verdraengt");
+    }
+    assert!(lru.bytes() <= lru.budget());
 }

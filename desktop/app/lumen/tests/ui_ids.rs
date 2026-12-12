@@ -236,6 +236,7 @@ const KARTE: &[&str] = &[
     ids::CARD_GROUP_ALL,
     ids::CARD_SELECTION,
     ids::CARD_SPACE_WARNING,
+    ids::CARD_TARGET_PROBLEM,
     ids::CARD_SCAN_PROGRESS,
     ids::CARD_OTHER_FILES,
     ids::CARD_IMPORT_START,
@@ -1253,7 +1254,9 @@ fn ids_kamera_import() {
         CardFile, CardGroup, CardId, CardInfo, CardScanResult, CatalogEvent, JobKind, JobProgress,
         JobSummary,
     };
-    let (mut t, fake) = bibliothek_offen(2, |_| {});
+    let (mut t, fake) = bibliothek_offen(2, |d| {
+        d.file_dialog = Some(Box::new(OrdnerDialog("/media/karte/DCIM".into())));
+    });
     let k = CardInfo {
         id: CardId("k".into()),
         label: "NIKON".into(),
@@ -1329,6 +1332,13 @@ fn ids_kamera_import() {
         ids::CARD_OTHER_FILES,
     ]);
     t.pruefe(&[ids::card_group("2026-12-04")]);
+    // Ziel auf der Karte (A47).
+    by_test_id(&t.h, ids::CARD_TARGET_CHANGE).click();
+    t.warte("Hinweis", |a| {
+        a.library().card_dialog().is_some_and(|d| d.target_on_card)
+    });
+    t.step();
+    t.pruefe(&[ids::CARD_TARGET_PROBLEM]);
 }
 
 #[test]

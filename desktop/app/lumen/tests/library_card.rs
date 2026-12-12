@@ -480,3 +480,160 @@ fn zwei_karten_eindeutige_ids() {
             .any(|c| matches!(c, Call::CardScan(k, _) if k == &CardId("k2".into())))
     );
 }
+
+// ----- Review r1: Ziel auf der Karte, Ziel fehlt, Banner-Karte, Scan-Abbruch -----
+
+/// Bibliothek mit Fotowurzel `/fotos` und einem Ordnerdialog, der `ziel`
+/// liefert.
+fn mit_ziel(ziel: PathBuf) -> L {
+    bibliothek_mit(
+        2,
+        Aufbau {
+            einstellungen: Box::new(|s| s.import.photo_root = Some(PathBuf::from("/fotos"))),
+            deps: Box::new(move |d| {
+                d.file_dialog = Some(Box::new(OrdnerDialog(Mutex::new(Some(ziel)))))
+            }),
+            ..Aufbau::default()
+        },
+    )
+}
+
+/// Dialog fuer Karte `k` oeffnen und den Scan mit reichlich Platz beenden.
+fn dialog_mit_scan(l: &mut L, k: CardInfo) {
+    karte(l, k.clone());
+    let job = oeffne(l);
+    scan_fertig(
+        l,
+        job,
+        ergebnis(
+            k,
+            vec![gruppe((2026, 12, 4), 2, GB, false, 0)],
+            Some(400 * GB),
+        ),
+    );
+}
+
+fn schreibt_ziel(l: &L, p: &std::path::Path) -> bool {
+    l.fake.calls().iter().any(|c| match c {
+        Call::SetPhotoRoot(q, _) | Call::FreeSpace(q, _) => q.starts_with(p),
+        _ => false,
+    })
+}
+
+/// APPLIBRARY-1: ein Ziel auf der Karte wird nie gespeichert, nie angelegt
+/// und nie importiert (A47).
+#[test]
+fn ziel_auf_karte_abgelehnt() {
+    let mut l = mit_ziel(PathBuf::from("/media/NIKON/DCIM/x"));
+    dialog_mit_scan(&mut l, info("k1", "NIKON", "/media/NIKON"));
+    assert!(!l.aus(ids::CARD_IMPORT_START), "vorher startbar");
+    l.klick_id(ids::CARD_TARGET_CHANGE);
+    l.warte("Hinweis", |l| l.gibt(ids::CARD_TARGET_PROBLEM));
+    assert!(l.hat_text(
+        "Der Zielordner liegt auf der Speicherkarte. Bitte einen Ordner auf einem anderen Laufwerk wählen."
+    ));
+    assert!(
+        !schreibt_ziel(&l, std::path::Path::new("/media/NIKON")),
+        "{:?}",
+        l.fake.calls()
+    );
+    assert_eq!(
+        l.a().settings.import.photo_root,
+        Some(PathBuf::from("/fotos"))
+    );
+    assert!(l.aus(ids::CARD_IMPORT_START));
+    l.klick_id(ids::CARD_IMPORT_START);
+    assert!(importe(&l).is_empty());
+}
+
+/// APPLIBRARY-1: auch ueber einen Symlink auf die Karte (kanonischer
+/// Vergleich).
+#[cfg(unix)]
+#[test]
+fn ziel_auf_karte_ueber_symlink_abgelehnt() {
+    let tmp = common::TempDir::new("karte-symlink");
+    let karte_root = tmp.join("NIKON");
+    std::fs::create_dir_all(karte_root.join("DCIM")).unwrap();
+    std::os::unix::fs::symlink(karte_root.join("DCIM"), tmp.join("link")).unwrap();
+    let mut l = mit_ziel(tmp.join("link/neu"));
+    dialog_mit_scan(&mut l, info("k1", "NIKON", karte_root.to_str().unwrap()));
+    l.klick_id(ids::CARD_TARGET_CHANGE);
+    l.warte("Hinweis", |l| l.gibt(ids::CARD_TARGET_PROBLEM));
+    assert!(
+        !schreibt_ziel(&l, &tmp.join("link")),
+        "{:?}",
+        l.fake.calls()
+    );
+    assert!(!tmp.join("NIKON/DCIM/neu").exists());
+    assert!(l.aus(ids::CARD_IMPORT_START));
+}
+
+/// APPLIBRARY-1: gespeicherte Fotowurzel auf der Karte (aelterer Stand):
+/// Hinweis, Importieren aus.
+#[test]
+fn gespeichertes_ziel_auf_karte_startet_nicht() {
+    let mut l = mit(|s| s.import.photo_root = Some(PathBuf::from("/media/NIKON/Fotos")));
+    dialog_mit_scan(&mut l, info("k1", "NIKON", "/media/NIKON"));
+    assert!(l.gibt(ids::CARD_TARGET_PROBLEM));
+    assert!(l.aus(ids::CARD_IMPORT_START));
+    l.klick_id(ids::CARD_IMPORT_START);
+    assert!(importe(&l).is_empty());
+    // Ein gueltiges Ziel hebt die Sperre auf.
+    l.klick_id(ids::CARD_TARGET_CHANGE);
+    l.warte("Ziel", |l| l.text(ids::CARD_TARGET) == "/neu/ziel");
+    assert!(!l.gibt(ids::CARD_TARGET_PROBLEM));
+}
+
+/// APPLIBRARY-14: ohne (absolutes) Ziel kein Import.
+#[test]
+fn ohne_ziel_kein_start() {
+    use lumen::library::card_dialog::{CardDialog, FreeSpace};
+    let k = info("k1", "NIKON", "/media/NIKON");
+    let r = ergebnis(
+        k.clone(),
+        vec![gruppe((2026, 12, 4), 2, GB, false, 0)],
+        None,
+    );
+    for ziel in ["", "relativ/fotos"] {
+        let mut d = CardDialog::new(k.clone(), PathBuf::from(ziel), JobId(1));
+        d.take_scan(r.clone());
+        assert_eq!(d.free, FreeSpace::Known(None));
+        assert!(!d.can_start(), "Ziel {ziel:?}");
+    }
+    let mut d = CardDialog::new(k, PathBuf::from("/fotos"), JobId(1));
+    d.take_scan(r);
+    assert!(d.can_start());
+}
+
+/// APPLIBRARY-15: Menue/Leerzustand oeffnen dieselbe Karte wie das Banner.
+#[test]
+fn menue_oeffnet_banner_karte() {
+    let mut l = mit(|_| {});
+    karte(&mut l, info("a", "A", "/media/A"));
+    karte(&mut l, info("b", "B", "/media/B"));
+    assert!(l.hat_text("Speicherkarte „B“ erkannt."));
+    assert!(l.app().dispatch(cmd::IMPORT_CARD).is_some());
+    l.laufen(2);
+    let scans: Vec<CardId> = l
+        .fake
+        .calls()
+        .iter()
+        .filter_map(|c| match c {
+            Call::CardScan(k, _) => Some(k.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(scans, vec![CardId("b".into())]);
+}
+
+/// APPLIBRARY-16: Karte gezogen, waehrend der Scan laeuft: Scan abbrechen.
+#[test]
+fn karte_weg_bricht_scan_ab() {
+    let mut l = mit(|_| {});
+    karte(&mut l, info("k1", "NIKON", "/media/NIKON"));
+    let job = oeffne(&mut l);
+    l.fake.push(CatalogEvent::CardGone(CardId("k1".into())));
+    l.laufen(2);
+    assert!(!l.gibt(ids::CARD_IMPORT_DIALOG));
+    assert_eq!(l.fake.count(|c| *c == Call::Cancel(job)), 1);
+}
