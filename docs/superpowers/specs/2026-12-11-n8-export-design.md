@@ -344,3 +344,34 @@ Darstellung, Verkleinerungs-Implementierung (Zeit messen), 16-bit-Toleranz der K
   unter dem Endnamen (ganz atomar geht es auf solchen Dateisystemen nicht).
 - **E21** Eigene Temp-Dateien (`.<stamm>.<hex>.lumen-tmp`) aelter als 1 h raeumt der naechste Export
   in denselben Ordner (einmal je Prozess und Ordner).
+
+## Nachtrag „Umsetzung“ (2026-12-12)
+
+Umgesetzt auf Branch `feat/desktop-n8` nach Plan `docs/superpowers/plans/2026-12-12-n8-export.md`, Messungen und
+Rulings im Ledger `docs/superpowers/plans/2026-12-12-n8-ledger.md`.
+
+- **Crates/Module:** `lumen-export` (`options`, `naming`, `resize`, `encode`, `exif`, `icc`, `write`); `lumen-gpu::export`
+  (`ExportRenderer`, `source_window`, `RenderRef` in `params.rs`); App `export_worker.rs`, `start_state.rs`,
+  `ui/export_dialog.rs`; `lumen-catalog` hängt nur wegen `EXPORT_DIR` von `lumen-export` ab (E17).
+- **Rauschen (E11):** Spike `desktop/spikes/n8-noise/`: Der volle Render entrauscht auf Proxy-Größe gleich bis leicht
+  stärker als die Vorschau (Rest-Std Y 0,89–0,99 ×), das Stufenmodell mit Hülle bricht die Parität (Luma 1,3–1,9×, Chroma
+  6–20× mehr entfernt). Manuel 2026-12-12: N5-Modell bleibt.
+- **Kachel-Parität (Abweichung von „bitgleich“, Builder-Ruling):** 16 bit, nach 8-Bit-Rundung höchstens 0,01 % der Werte
+  > 1/255, je Kachelkante höchstens 2 (Naht). Ist: anv 3/2/5 Werte, lavapipe 0. Auf Software-Adaptern (WARP,
+  `DeviceType::Cpu`) 0,1 % (gemessen 0,024–0,038 %); Ursache Sampler-Rundung zwischen Texeln bei Crop/Winkel/Linse,
+  Identitätsgeometrie bitgleich. **Offen bei Manuel: Bestätigung der 0,1 %-Software-Toleranz.**
+- **Leistung (testbox UHD 630, Mesa 26.2.4):** Export Voll Z6III ~6,0–6,3 s (Decode 1,3 s, Rauschmodell 0,1 s, Rendern
+  3,7–4,0 s, JPEG 92 0,86 s), `export_web_ms` ~6,1–6,3 s; JPEG allein < 1 500 ms, also kein `jpeg-encoder` (E3).
+  `export_bg_core_p95` 7,74–7,87 ms (Grenze 8, hart, mit 4C-Wiederholung). **Reference `export_ms` (harte Grenze 3 000 ms)
+  ungemessen**, Erwartung 3,0–4,2 s; Hebel wäre das Rendern (Kachelbudget je Submit, `EXPORT_TILE_START`), nicht der
+  Encoder. Messung durch Manuel auf dem Referenz-PC (keine Release-Läufe auf CachyTop).
+- **Kartenwurzeln (E15):** Die Prüfung „fester Zielordner auf einer Karte“ kennt nur die Wurzeln aus dem Katalog; vor einem
+  geöffneten Katalog („Datei öffnen“) greift sie nicht. Entscheidung offen (Removable-Volumes ohne Kartenliste ablehnen?).
+- **E17 Nebenwirkung:** Ein Nutzerordner namens `Export` unterhalb einer Wurzel wird ebenfalls nie importiert; Altzeilen
+  dort frieren ein. Ein fester Zielordner direkt in der Katalogwurzel (nicht `Export`) wird vom Watcher importiert.
+- **Zurückgestellt (Minor):** GPU-Test Vorschau-Parität ohne Proxy/Verkleinern (ΔE-Kette Box+Lanczos gegen Proxy); alle
+  Bilder zwischen Bestätigen und Start verworfen ohne Hinweis (braucht Fake-Katalog mit verspäteten Zeilen); Jobleiste der
+  Bibliothek nur bei offenem Katalog; leerer Mountpunkt zählt als vorhandenes Ziel; `CLEANED` ohne Grenze; Topologie im
+  Bench (SMT-Rechner); Selbsttest-`export` nach gescheitertem `open`; Mesa-Ursache der 0,05–0,2 ms Frame-Gate-Verschlechterung.
+- **Abnahme (Plan Task 11 Schritt 4, bei Manuel):** Export eines echten Fototags (Web + Voll + TIFF) ansehen, Editor 1:1
+  gegen Export vergleichen.
