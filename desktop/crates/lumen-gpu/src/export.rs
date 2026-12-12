@@ -75,6 +75,8 @@ pub struct ExportStats {
     pub predicted_ms: Vec<f64>,
     /// Quellfenster je Kachel (x, y, w, h).
     pub windows: Vec<[u32; 4]>,
+    /// Kacheln der Ausgabe (x, y, w, h) in Render-Reihenfolge.
+    pub rects: Vec<[u32; 4]>,
 }
 
 /// Export-Renderer, siehe Modulkommentar.
@@ -227,6 +229,7 @@ impl ExportRenderer {
             stats.max_edge = stats.max_edge.max(t[2].max(t[3]));
             stats.min_edge = stats.min_edge.min(t[2].max(t[3]));
             stats.windows.push(window);
+            stats.rects.push(t);
             fertig += 1;
             progress(fertig, gesamt);
         }
@@ -405,8 +408,16 @@ pub fn source_window(
     let ys = stuetzen(tile[1], tile[3]);
     let [ow, oh] = out.map(f64::from);
     let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+    let mut nan = false;
+    // Lesepunkte zuerst an die Quelle klemmen (der Sampler klemmt an den
+    // Kantentexel, `ClampToEdge`), erst danach den Rand aufschlagen: auch
+    // der Kantentexel braucht seine 64 Texel Nachbarschaft im Fenster.
     let mut nimm = |u: f64, v: f64| {
-        let (px, py) = (u * sw, v * sh);
+        if u.is_nan() || v.is_nan() {
+            nan = true;
+            return;
+        }
+        let (px, py) = ((u * sw).clamp(0.0, sw), (v * sh).clamp(0.0, sh));
         x0 = x0.min(px);
         y0 = y0.min(py);
         x1 = x1.max(px);
@@ -428,13 +439,13 @@ pub fn source_window(
     }
     let (sw_u, sh_u) = (src_size[0], src_size[1]);
     // Nicht endliche Geometrie (NaN-Winkel): ganze Quelle.
-    if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
+    if nan || !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
         return [0, 0, sw_u, sh_u];
     }
     let rand = f64::from(EXPORT_TILE_BORDER) + 1.0;
     let klemme = |p: f64, max: u32| -> u32 { p.clamp(0.0, f64::from(max)) as u32 };
-    // Ganz ausserhalb der Quelle (der Sampler klemmt an die Kante): ein
-    // Streifen an der Kante, mindestens 1 Texel.
+    // Mindestens 1 Texel breit (nur Absicherung, die geklemmten Lesepunkte
+    // liegen immer in der Quelle).
     let ax = klemme((x0 - rand).floor(), sw_u).min(sw_u - 1);
     let ay = klemme((y0 - rand).floor(), sh_u).min(sh_u - 1);
     let bx = klemme((x1 + rand).ceil(), sw_u).max(ax + 1);
@@ -589,13 +600,13 @@ mod tests {
         assert_eq!(half_to_u16(0x4000), 65535); // 2.0
     }
 
-    fn geo_params(angle_deg: f64, distortion: f64, tca: f64) -> DevelopParams {
+    fn geo_params(angle_deg: f64, distortion: f64, tca: f64, rand: f64) -> DevelopParams {
         DevelopParams::from_adjustments(&Adjustments::new_image()).with_geometry(Geometry {
             crop: CropRect {
-                x0: 0.1,
-                y0: 0.1,
-                x1: 0.9,
-                y1: 0.9,
+                x0: rand,
+                y0: rand,
+                x1: 1.0 - rand,
+                y1: 1.0 - rand,
             },
             straighten_angle: angle_deg.to_radians(),
             lens: LensCorrection {
@@ -609,29 +620,39 @@ mod tests {
 
     /// Jeder Lesepunkt jedes Pixelzentrums der Kachel (alle drei Faktoren)
     /// samt bilinearem Nachbar liegt mit `EXPORT_TILE_BORDER` Abstand im
-    /// Fenster (bzw. das Fenster reicht bis an die Quellkante).
+    /// Fenster, soweit die Nachbarn in der Quelle liegen (Lesepunkte
+    /// ausserhalb wie der Sampler an die Quelle geklemmt).
     #[test]
     fn fenster_umschliesst_alle_lesepunkte() {
         let src = [3000u32, 2000];
-        for (angle, dist, tca) in [
-            (7.0, 0.4, 0.5),
-            (7.0, -1.0, -1.0),
-            (-12.0, 1.0, 1.0),
-            (0.0, 0.0, 0.0),
+        // Crop 0..1 mit Verzeichnung +1: die Randkacheln lesen ganz
+        // ausserhalb der Quelle (Review Task 6, I1); Kante 296 laesst eine
+        // 40 px schmale Restkachel (3000 = 10 * 296 + 40).
+        for (angle, dist, tca, rand, kante) in [
+            (7.0, 0.4, 0.5, 0.1, 300),
+            (7.0, -1.0, -1.0, 0.1, 300),
+            (-12.0, 1.0, 1.0, 0.1, 300),
+            (0.0, 0.0, 0.0, 0.1, 300),
+            (0.0, 1.0, 0.0, 0.0, 296),
+            (3.0, 1.0, 1.0, 0.0, 296),
         ] {
-            let p = geo_params(angle, dist, tca);
+            let p = geo_params(angle, dist, tca, rand);
             let out = output_size(src[0], src[1], &p);
             let g = &p.geometry;
             let m = uv_transform_matrix_f64(&g.crop, g.straighten_angle, 1.5);
             let lens = clamp_lens(g.lens);
             let kg = lens.distortion * DISTORTION_GAIN;
             let ks = [kg, kg + lens.tca_r * TCA_GAIN, kg + lens.tca_b * TCA_GAIN];
-            for t in raster(out, 300) {
+            for t in raster(out, kante) {
                 let f = source_window(&p, src, out, t);
+                // Der Sampler klemmt an den Kantentexel; jeder gelesene
+                // Texel braucht 1 (bilinear) + EXPORT_TILE_BORDER Nachbarn
+                // im Fenster, soweit es sie in der Quelle gibt.
                 let innen = |px: f64, a: u32, n: u32, ganz: u32| {
-                    let lo = f64::from(a) + f64::from(EXPORT_TILE_BORDER);
-                    let hi = f64::from(a + n) - f64::from(EXPORT_TILE_BORDER);
-                    (a == 0 || px - 1.0 >= lo) && (a + n == ganz || px + 1.0 <= hi)
+                    let ganz = f64::from(ganz);
+                    let px = px.clamp(0.0, ganz);
+                    let r = 1.0 + f64::from(EXPORT_TILE_BORDER);
+                    (px - r).max(0.0) >= f64::from(a) && (px + r).min(ganz) <= f64::from(a + n)
                 };
                 for y in t[1]..t[1] + t[3] {
                     for x in t[0]..t[0] + t[2] {

@@ -3,8 +3,10 @@
 //! - `kachel_paritaet_alle_stufen`: alle Stufen (Ton, Kurve, HSL,
 //!   Lichterrettung, Schaerfen, Klarheit, Entrauschen, Winkel 7 Grad, Crop,
 //!   Verzeichnung, TCA, Vignette, Verlauf + Radial), Kachel 256 und 128
-//!   gegen eine Kachel = ganzes Bild, nach 8-bit-Rundung max. 2/255 je
-//!   Kanal und hoechstens 0,01 % der Werte ueber 1/255. Die Kacheln
+//!   gegen eine Kachel = ganzes Bild, nach 8-bit-Rundung hoechstens 0,01 %
+//!   der Werte ueber 1/255 und je innerer Kachelkante hoechstens 2.
+//! - `kachel_paritaet_ausserhalb_der_quelle`: ohne Crop, Verzeichnung +1,
+//!   Kante 100 (12 px Restkachel): Lesepunkte ausserhalb der Quelle. Die Kacheln
 //!   liegen auch an den Bildecken, wo Verzeichnung und TCA am staerksten
 //!   sind.
 //! - `export_wie_render_to_rgba8`: ganze Ausgabe auf 8 bit gerundet gegen
@@ -201,25 +203,105 @@ fn max_abw16(a: &Rgb16Image, b: &Rgb16Image) -> (u16, usize) {
     (max, anders)
 }
 
-/// RGB16 -> RGBA8 (`round(v * 255 / 65535)`).
+/// 16 -> 8 bit: `(v / 65535 * 255).round()` (einzige Rundung dieser Datei).
+fn acht(v: u16) -> u8 {
+    (f64::from(v) / 65535.0 * 255.0).round() as u8
+}
+
+/// RGB16 -> RGBA8 ueber `acht`.
 fn auf_rgba8(img: &Rgb16Image) -> Vec<u8> {
     let mut out = Vec::with_capacity(img.data.len() / 3 * 4);
     for px in img.data.as_chunks::<3>().0 {
         for c in px {
-            out.push(((u32::from(*c) * 255 + 32767) / 65535) as u8);
+            out.push(acht(*c));
         }
         out.push(255);
     }
     out
 }
 
-/// Grenze nach 8-bit-Rundung (Ruling Task 6, Option A; die Spec ueberlaesst
-/// die 16-bit-Toleranz dem Builder): bitgleich sind Kachel und Ganzes nicht,
-/// weil die Kachel-UV-Matrix und `src_win` je Kachel in f32 neu gerechnet
-/// werden (wenige ULP Abstand), anv bilinear nur mit 8 Bit Subtexel-
-/// Genauigkeit filtert (ein ULP kann die Gewichte um 1/256 springen lassen)
-/// und die Lichterrettung unstetig ist (einzelne Ausreisser). Die 16-bit-
-/// Abweichung wird nur gedruckt (Ledger).
+/// Hoechstens so viele Kanalwerte > 1/255 je Kachelkante (Naht-Pruefung).
+const NAHT_MAX: usize = 2;
+
+/// Paritaetsregel (Ruling Task 6, Option A und Fixrunde 1; die Spec
+/// ueberlaesst die 16-bit-Toleranz dem Builder). Bitgleich sind Kachel und
+/// Ganzes nicht: die Kachel-UV-Matrix und `src_win` werden je Kachel in f32
+/// neu gerechnet (wenige ULP Abstand), anv filtert bilinear nur mit 8 Bit
+/// Subtexel-Genauigkeit (ein ULP kann die Gewichte um 1/256 springen lassen),
+/// und die Lichterrettung ist unstetig (einzelne Ausreisser beliebiger
+/// Groesse, deshalb keine harte Obergrenze; ein einzelner roter Wert ist
+/// zuerst dort zu suchen). Nach 8-bit-Rundung gilt:
+/// - hoechstens 0,01 % aller Kanalwerte weichen um mehr als 1/255 ab;
+/// - Naht: an jeder inneren Kachelkante (die anliegende Zeile bzw. Spalte
+///   der Kachel, also beide Seiten jeder Grenze) hoechstens `NAHT_MAX`
+///   Werte > 1/255.
+///
+/// Gedruckt werden max 16 bit, max 8 bit und die Ausreisser (Ledger).
+fn pruefe_paritaet(name: &str, ganz: &Rgb16Image, k: &Rgb16Image, rects: &[[u32; 4]]) {
+    let (max16, anders) = max_abw16(ganz, k);
+    let w = ganz.width as usize;
+    let (bw, bh) = (ganz.width, ganz.height);
+    let abw = |x: u32, y: u32, c: usize| {
+        let i = (y as usize * w + x as usize) * 3 + c;
+        acht(ganz.data[i]).abs_diff(acht(k.data[i]))
+    };
+    let mut max8 = 0u8;
+    let mut ausreisser = 0usize;
+    for (a, b) in ganz.data.iter().zip(&k.data) {
+        let d = acht(*a).abs_diff(acht(*b));
+        max8 = max8.max(d);
+        if d > 1 {
+            ausreisser += 1;
+        }
+    }
+    let mut naht_max = 0usize;
+    let mut naehte = Vec::new();
+    for t in rects {
+        let [x, y, tw, th] = *t;
+        // (Name, Pixel der Kante) je innerer Kante der Kachel.
+        let mut kanten: Vec<(&str, Vec<(u32, u32)>)> = Vec::new();
+        if x > 0 {
+            kanten.push(("links", (y..y + th).map(|j| (x, j)).collect()));
+        }
+        if x + tw < bw {
+            kanten.push(("rechts", (y..y + th).map(|j| (x + tw - 1, j)).collect()));
+        }
+        if y > 0 {
+            kanten.push(("oben", (x..x + tw).map(|i| (i, y)).collect()));
+        }
+        if y + th < bh {
+            kanten.push(("unten", (x..x + tw).map(|i| (i, y + th - 1)).collect()));
+        }
+        for (seite, px) in kanten {
+            let n = px
+                .iter()
+                .flat_map(|&(i, j)| (0..3).map(move |c| (i, j, c)))
+                .filter(|&(i, j, c)| abw(i, j, c) > 1)
+                .count();
+            naht_max = naht_max.max(n);
+            if n > NAHT_MAX {
+                naehte.push(format!("{t:?} {seite}: {n}"));
+            }
+        }
+    }
+    let n = ganz.data.len();
+    eprintln!(
+        "{name}: {} Kacheln; max |d| 16 bit = {max16}/65535, {anders} Werte ungleich; \
+         max |d| 8 bit = {max8}/255, {ausreisser} von {n} Werten > 1/255, \
+         max je Kachelkante {naht_max}",
+        rects.len()
+    );
+    assert!(
+        ausreisser * 10_000 <= n,
+        "{name}: {ausreisser} von {n} Werten > 1/255 (Grenze 0,01 %)"
+    );
+    assert!(
+        naehte.is_empty(),
+        "{name}: Kachelkanten mit mehr als {NAHT_MAX} Werten > 1/255: {}",
+        naehte.join(", ")
+    );
+}
+
 #[test]
 fn kachel_paritaet_alle_stufen() {
     let gpu = gpu_fuer_test();
@@ -237,31 +319,49 @@ fn kachel_paritaet_alle_stufen() {
         let st = ex.__last_stats();
         // Kacheln an allen vier Bildecken dabei.
         assert!(st.tiles >= 4, "Kante {kante}: {} Kacheln", st.tiles);
-        let (max16, anders) = max_abw16(&ganz, &k);
-        let acht = |v: u16| (f64::from(v) / 65535.0 * 255.0).round() as u8;
-        let mut max8 = 0u8;
-        let mut ausreisser = 0usize;
-        for (a, b) in ganz.data.iter().zip(&k.data) {
-            let d = acht(*a).abs_diff(acht(*b));
-            max8 = max8.max(d);
-            if d > 1 {
-                ausreisser += 1;
-            }
-        }
-        let n = ganz.data.len();
-        eprintln!(
-            "Kachel {kante} ({} Kacheln, Fenster {:?}): max |d| 16 bit = {max16}/65535, \
-             {anders} Werte ungleich; max |d| 8 bit = {max8}/255, \
-             {ausreisser} von {n} Werten > 1/255",
-            st.tiles, st.windows
-        );
-        assert!(max8 <= 2, "Kachel {kante}: max |d| 8 bit {max8}/255 > 2");
-        // Hoechstens 0,01 % der Kanalwerte ueber 1/255.
-        assert!(
-            ausreisser * 10_000 <= n,
-            "Kachel {kante}: {ausreisser} von {n} Werten > 1/255 (Grenze 0,01 %)"
-        );
+        pruefe_paritaet(&format!("Kachel {kante}"), &ganz, &k, &st.rects);
     }
+}
+
+/// Review Task 6, I1: ohne Crop mit Verzeichnung +1 lesen die Randkacheln
+/// ganz ausserhalb der Quelle (der Sampler klemmt an den Kantentexel); mit
+/// Kante 100 bleibt rechts eine 12 px schmale Restkachel (512 = 5 * 100 +
+/// 12). Das Fenster muss auch dort 64 Texel um den Kantentexel enthalten.
+#[test]
+fn kachel_paritaet_ausserhalb_der_quelle() {
+    let gpu = gpu_fuer_test();
+    let img = quelle();
+    let mut p = alle_stufen(&img);
+    p.geometry = Geometry {
+        lens: LensCorrection {
+            distortion: 1.0,
+            vignette: 0.3,
+            tca_r: 0.5,
+            tca_b: -0.5,
+        },
+        ..Geometry::default()
+    };
+    let out = output_size(img.width, img.height, &p);
+    assert_eq!(out, [512, 341]);
+    let ex = ExportRenderer::new(gpu, sched());
+    ex.__export_tile_size(Some(1 << 20));
+    let ganz = exportieren(gpu, &ex, &img, &p);
+    assert_eq!(ex.__last_stats().tiles, 1);
+    ex.__export_tile_size(Some(100));
+    let k = exportieren(gpu, &ex, &img, &p);
+    let st = ex.__last_stats();
+    assert!(
+        st.rects.iter().any(|t| t[2] == 12),
+        "schmale Restkachel fehlt"
+    );
+    // Restkachel rechts: Fenster mindestens 64 Texel breit an der Kante.
+    for (t, f) in st.rects.iter().zip(&st.windows) {
+        if t[0] + t[2] == out[0] {
+            assert_eq!(f[0] + f[2], img.width, "{t:?} {f:?}");
+            assert!(f[2] > 64, "{t:?}: Fenster {f:?} zu schmal");
+        }
+    }
+    pruefe_paritaet("Kachel 100 ausserhalb", &ganz, &k, &st.rects);
 }
 
 #[test]
