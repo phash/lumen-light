@@ -13,7 +13,7 @@
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use memmap2::Mmap;
@@ -24,6 +24,40 @@ use crate::RawError;
 const HEAD_LEN: usize = 4096;
 /// So viele Bytes liest `open_read` beim Oeffnen.
 pub(crate) const READ_PREFIX: usize = 256 * 1024;
+/// Groesste Datei, die `read_all()` ganz in den Speicher liest (Review r1
+/// RAW-2): LibRaw nimmt ohnehin hoechstens 2 GiB (DNG 4 GiB) als Puffer.
+/// Groesser = `Unsupported` ohne zu lesen; sonst bricht eine riesige Datei
+/// (Video als `.NEF`, BigTIFF-Scan) den Prozess per Allokationsfehler bzw.
+/// OOM-Killer ab.
+pub const MAX_SOURCE_BYTES: u64 = 4 << 30;
+/// Stueckgroesse beim Ganz-Lesen; dazwischen wird der Abbruch geprueft.
+const READ_CHUNK: usize = 8 << 20;
+
+/// Fehler beim Ganz-Lesen, gemerkt fuer `open_read` (Review r1 RAW-6).
+#[derive(Debug, Clone)]
+enum Gemerkt {
+    Io(std::io::ErrorKind, String),
+    ZuGross(u64),
+}
+
+impl Gemerkt {
+    fn fehler(&self) -> RawError {
+        match self {
+            Gemerkt::Io(k, m) => RawError::Io(std::io::Error::new(*k, m.clone())),
+            Gemerkt::ZuGross(n) => zu_gross(*n),
+        }
+    }
+}
+
+fn zu_gross(len: u64) -> RawError {
+    RawError::Unsupported {
+        detail: format!(
+            "Datei zu groß: {} MiB (höchstens {} MiB)",
+            len >> 20,
+            MAX_SOURCE_BYTES >> 20
+        ),
+    }
+}
 
 /// Oeffnet eine Datei nur lesend. Linux: mit `O_NOATIME` (A63); verweigert
 /// das System es (`EPERM`, fremde Datei), still ohne.
@@ -61,12 +95,14 @@ enum Backing {
     /// Puffer aus dem Speicher (Tests, spaeter Plugins).
     Owned(Arc<[u8]>),
     /// Datei ohne mmap (`open_read`): Kopf-Praefix sofort, der ganze Inhalt
-    /// beim ersten `bytes()`/`read_all()`, danach zwischengespeichert.
+    /// beim ersten `bytes()`/`read_all()`, danach zwischengespeichert. Ein
+    /// Lesefehler wird ebenfalls gemerkt und nicht bei jedem Aufruf neu
+    /// versucht (Review r1 RAW-6); ein Abbruch wird nicht gemerkt.
     Read {
         file: File,
         len: u64,
         prefix: Box<[u8]>,
-        full: OnceLock<Arc<[u8]>>,
+        full: OnceLock<Result<Arc<[u8]>, Gemerkt>>,
     },
 }
 
@@ -148,7 +184,10 @@ impl RawSource {
             Backing::Mapped { map, .. } => map.len() as u64,
             Backing::Empty => 0,
             Backing::Owned(buf) => buf.len() as u64,
-            Backing::Read { len, full, .. } => full.get().map_or(*len, |f| f.len() as u64),
+            Backing::Read { len, full, .. } => match full.get() {
+                Some(Ok(f)) => f.len() as u64,
+                _ => *len,
+            },
         }
     }
 
@@ -165,8 +204,10 @@ impl RawSource {
     /// Sicht auf den gesamten Inhalt. Bei Dateien ist das das mmap: nur fuer
     /// Kopf- und Vorschau-Zugriffe verwenden, nicht fuer den Decode (Ruling 18).
     /// Bei `open_read` liest der erste Aufruf die Datei ganz (wie
-    /// `read_all()`); schlaegt das fehl, bleibt es beim Kopf-Praefix (der
-    /// Decoder meldet dann `Corrupt`, `read_all()` den Lesefehler).
+    /// `read_all()`); schlaegt das fehl (oder ist die Datei groesser als
+    /// `MAX_SOURCE_BYTES`), bleibt es beim Kopf-Praefix, ohne erneuten
+    /// Leseversuch (der Decoder meldet dann `Corrupt`, `read_all()` den
+    /// gemerkten Fehler).
     pub fn bytes(&self) -> &[u8] {
         match &self.backing {
             Backing::Mapped { map, .. } => map,
@@ -176,7 +217,10 @@ impl RawSource {
                 if full.get().is_none() {
                     let _ = self.read_all();
                 }
-                full.get().map_or(prefix, |f| f)
+                match full.get() {
+                    Some(Ok(f)) => f,
+                    _ => prefix,
+                }
             }
         }
     }
@@ -184,8 +228,17 @@ impl RawSource {
     /// Eigene Kopie des Inhalts fuer Half/Full-Decode. Wird beim ersten Aufruf
     /// aus der offenen Datei gelesen und danach zwischengespeichert. Eine
     /// inzwischen gekuerzte Datei liefert eine kuerzere Kopie (dann meldet der
-    /// Decoder `Corrupt`), nie SIGBUS.
+    /// Decoder `Corrupt`), nie SIGBUS. Dateien ueber `MAX_SOURCE_BYTES`
+    /// ergeben `Unsupported`, ohne gelesen zu werden.
     pub fn read_all(&self) -> Result<Arc<[u8]>, RawError> {
+        self.read_all_cancellable(&AtomicBool::new(false))
+    }
+
+    /// Wie `read_all`, liest aber in Stuecken und bricht mit
+    /// `RawError::Cancelled` ab, sobald `cancel` gesetzt ist (Review r1
+    /// RAW-10: grosse Dateien auf langsamen Laufwerken). Ein Abbruch wird
+    /// nicht zwischengespeichert, ein spaeterer Aufruf liest erneut.
+    pub fn read_all_cancellable(&self, cancel: &AtomicBool) -> Result<Arc<[u8]>, RawError> {
         match &self.backing {
             Backing::Owned(buf) => Ok(Arc::clone(buf)),
             Backing::Empty => Ok(Arc::from(Vec::new())),
@@ -193,16 +246,24 @@ impl RawSource {
                 file, len, full, ..
             } => {
                 if let Some(f) = full.get() {
-                    return Ok(Arc::clone(f));
+                    return f.clone().map_err(|g| g.fehler());
                 }
                 // Das Mutex verhindert, dass zwei Aufrufer gleichzeitig lesen.
                 let _slot = self.copy.lock().unwrap_or_else(|p| p.into_inner());
                 if let Some(f) = full.get() {
-                    return Ok(Arc::clone(f));
+                    return f.clone().map_err(|g| g.fehler());
                 }
-                self.disk_reads.fetch_add(1, Ordering::Relaxed);
-                let copy = ganz_lesen(file, usize::try_from(*len).unwrap_or(0))?;
-                Ok(Arc::clone(full.get_or_init(|| copy)))
+                if *len <= MAX_SOURCE_BYTES {
+                    self.disk_reads.fetch_add(1, Ordering::Relaxed);
+                }
+                let gemerkt = match ganz_lesen(file, *len, cancel) {
+                    Ok(copy) => Ok(copy),
+                    Err(RawError::Cancelled) => return Err(RawError::Cancelled),
+                    Err(RawError::Io(e)) => Err(Gemerkt::Io(e.kind(), e.to_string())),
+                    Err(RawError::Unsupported { .. }) => Err(Gemerkt::ZuGross(*len)),
+                    Err(e) => return Err(e),
+                };
+                full.get_or_init(|| gemerkt).clone().map_err(|g| g.fehler())
             }
             Backing::Mapped { map, file } => {
                 // Ein vergiftetes Mutex haelt nur ein Option<Arc>; der Inhalt bleibt gueltig.
@@ -210,11 +271,74 @@ impl RawSource {
                 if let Some(copy) = slot.as_ref() {
                     return Ok(Arc::clone(copy));
                 }
+                if map.len() as u64 > MAX_SOURCE_BYTES {
+                    return Err(zu_gross(map.len() as u64));
+                }
                 self.disk_reads.fetch_add(1, Ordering::Relaxed);
-                let copy = ganz_lesen(file, map.len())?;
+                let copy = ganz_lesen(file, map.len() as u64, cancel)?;
                 *slot = Some(Arc::clone(&copy));
                 Ok(copy)
             }
+        }
+    }
+
+    /// Liest `buf.len()` Bytes ab `offset` ohne das mmap (positionelles
+    /// Lesen auf der offenen Datei bzw. aus dem Speicher). Fuer Metadaten-
+    /// Zugriffe ueber die ganze Datei (`read_meta`, Review r1 RAW-3): eine
+    /// inzwischen gekuerzte Datei ergibt `UnexpectedEof` statt SIGBUS.
+    pub(crate) fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        fn aus_speicher(b: &[u8], offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+            let start = usize::try_from(offset).map_err(|_| eof())?;
+            let ende = start.checked_add(buf.len()).ok_or_else(eof)?;
+            buf.copy_from_slice(b.get(start..ende).ok_or_else(eof)?);
+            Ok(())
+        }
+        match &self.backing {
+            Backing::Mapped { file, .. } => datei_lesen_bei(file, offset, buf),
+            Backing::Empty => aus_speicher(&[], offset, buf),
+            Backing::Owned(b) => aus_speicher(b, offset, buf),
+            Backing::Read {
+                file, prefix, full, ..
+            } => {
+                if let Some(Ok(f)) = full.get() {
+                    return aus_speicher(f, offset, buf);
+                }
+                let ende = offset.saturating_add(buf.len() as u64);
+                if ende <= prefix.len() as u64 {
+                    aus_speicher(prefix, offset, buf)
+                } else {
+                    datei_lesen_bei(file, offset, buf)
+                }
+            }
+        }
+    }
+
+    /// Groesse fuer `read_at`-Leser (bei `open_read` beim Oeffnen).
+    pub(crate) fn source_len(&self) -> u64 {
+        self.len()
+    }
+
+    /// `Read + Seek` ueber `read_at` (ohne mmap), fuer Kopfleser fremder
+    /// Crates (`image`, kamadak-exif).
+    pub(crate) fn reader(&self) -> SourceReader<'_> {
+        SourceReader { src: self, pos: 0 }
+    }
+
+    /// Nur fuer Tests (Review r1 RAW-6): `open_read`-Quelle mit fremder
+    /// Datei (z. B. ein Verzeichnis, dessen Lesen scheitert), vorgegebenem
+    /// Kopf-Praefix und vorgegebener Groesse.
+    #[doc(hidden)]
+    pub fn __open_read_parts(name: &str, file: File, len: u64, prefix: Vec<u8>) -> RawSource {
+        RawSource {
+            name: name.to_string(),
+            backing: Backing::Read {
+                file,
+                len,
+                prefix: prefix.into_boxed_slice(),
+                full: OnceLock::new(),
+            },
+            copy: Mutex::new(None),
+            disk_reads: AtomicUsize::new(0),
         }
     }
 
@@ -248,11 +372,97 @@ impl RawSource {
     }
 }
 
-/// Liest `file` ab Anfang ganz; `groesse` ist nur die Kapazitaetsschaetzung.
-fn ganz_lesen(file: &File, groesse: usize) -> Result<Arc<[u8]>, RawError> {
+fn eof() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::UnexpectedEof,
+        "Datei kuerzer als erwartet",
+    )
+}
+
+/// Positionelles Lesen ohne den gemeinsamen Dateizeiger.
+fn datei_lesen_bei(file: &File, mut offset: u64, mut buf: &mut [u8]) -> std::io::Result<()> {
+    while !buf.is_empty() {
+        #[cfg(unix)]
+        let n = std::os::unix::fs::FileExt::read_at(file, buf, offset)?;
+        #[cfg(windows)]
+        let n = std::os::windows::fs::FileExt::seek_read(file, buf, offset)?;
+        if n == 0 {
+            return Err(eof());
+        }
+        buf = &mut buf[n..];
+        offset += n as u64;
+    }
+    Ok(())
+}
+
+/// `Read + Seek` ueber `RawSource::read_at`.
+pub(crate) struct SourceReader<'a> {
+    src: &'a RawSource,
+    pos: u64,
+}
+
+impl Read for SourceReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let rest = self.src.source_len().saturating_sub(self.pos);
+        let n = usize::try_from(rest).unwrap_or(usize::MAX).min(buf.len());
+        if n == 0 {
+            return Ok(0);
+        }
+        self.src.read_at(self.pos, &mut buf[..n])?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for SourceReader<'_> {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        let ziel = match to {
+            SeekFrom::Start(p) => Some(p),
+            SeekFrom::End(d) => self.src.source_len().checked_add_signed(d),
+            SeekFrom::Current(d) => self.pos.checked_add_signed(d),
+        };
+        self.pos = ziel.ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "Position vor Dateianfang")
+        })?;
+        Ok(self.pos)
+    }
+}
+
+/// Liest `file` ab Anfang ganz, hoechstens `MAX_SOURCE_BYTES`; `groesse` ist
+/// die Groesse beim Oeffnen (Kapazitaet, Vorpruefung). Liest in Stuecken
+/// und prueft dazwischen `cancel`. Reservieren ist fehlbar (`OutOfMemory`
+/// statt Prozessabbruch).
+fn ganz_lesen(file: &File, groesse: u64, cancel: &AtomicBool) -> Result<Arc<[u8]>, RawError> {
+    if groesse > MAX_SOURCE_BYTES {
+        return Err(zu_gross(groesse));
+    }
     let mut reader: &File = file;
     reader.seek(SeekFrom::Start(0))?;
-    let mut buf = Vec::with_capacity(groesse);
-    reader.read_to_end(&mut buf)?;
+    let mut buf: Vec<u8> = Vec::new();
+    buf.try_reserve_exact(usize::try_from(groesse).map_err(|_| RawError::OutOfMemory)?)
+        .map_err(|_| RawError::OutOfMemory)?;
+    // Datei kann seit dem Oeffnen gewachsen sein: hoechstens ein Byte ueber
+    // der Grenze lesen, dann ablehnen.
+    let mut begrenzt = reader.take(MAX_SOURCE_BYTES + 1);
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(RawError::Cancelled);
+        }
+        if buf.len() == buf.capacity() {
+            buf.try_reserve(READ_CHUNK)
+                .map_err(|_| RawError::OutOfMemory)?;
+        }
+        let alt = buf.len();
+        let n = (&mut begrenzt)
+            .take(READ_CHUNK as u64)
+            .read_to_end(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        debug_assert_eq!(buf.len(), alt + n);
+    }
+    if buf.len() as u64 > MAX_SOURCE_BYTES {
+        return Err(zu_gross(buf.len() as u64));
+    }
     Ok(buf.into())
 }

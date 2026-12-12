@@ -200,6 +200,23 @@ pub(crate) struct ExifMeta {
     pub exposure_time: Option<String>,
 }
 
+/// Hoechstlaenge von Make, Model und LensModel in Bytes (Review r1 EB-1):
+/// EXIF-ASCII kann beliebig lang sein und landet sonst ungekuerzt im
+/// Katalog und im Export-EXIF.
+pub const MAX_META_TEXT_BYTES: usize = 256;
+
+/// Kuerzt `s` auf hoechstens `max` Bytes, an einer Zeichengrenze.
+pub(crate) fn kuerzen(mut s: String, max: usize) -> String {
+    if s.len() > max {
+        let mut ende = max;
+        while !s.is_char_boundary(ende) {
+            ende -= 1;
+        }
+        s.truncate(ende);
+    }
+    s
+}
+
 fn ascii(exif: &exif::Exif, tag: exif::Tag) -> Option<String> {
     let f = exif.get_field(tag, exif::In::PRIMARY)?;
     let exif::Value::Ascii(teile) = &f.value else {
@@ -208,6 +225,7 @@ fn ascii(exif: &exif::Exif, tag: exif::Tag) -> Option<String> {
     let roh = teile.first()?;
     let ende = roh.iter().position(|b| *b == 0).unwrap_or(roh.len());
     let text = String::from_utf8_lossy(&roh[..ende]).trim().to_owned();
+    let text = kuerzen(text, MAX_META_TEXT_BYTES).trim_end().to_owned();
     (!text.is_empty()).then_some(text)
 }
 
@@ -237,10 +255,49 @@ fn zeit(exif: &exif::Exif, tag: exif::Tag) -> Option<i64> {
     )
 }
 
-/// Liest EXIF aus einem JPEG/TIFF/PNG. Fehlendes oder kaputtes EXIF ergibt
-/// leere Felder, nie einen Fehler.
+/// Liest EXIF aus einem JPEG/TIFF/PNG im Speicher. Fehlendes oder kaputtes
+/// EXIF ergibt leere Felder, nie einen Fehler.
 pub(crate) fn exif_meta(bytes: &[u8]) -> ExifMeta {
-    let Ok(exif) = exif::Reader::new().read_from_container(&mut std::io::Cursor::new(bytes)) else {
+    let lesen = |off: u64, len: usize| -> Option<Vec<u8>> {
+        let start = usize::try_from(off).ok()?;
+        bytes
+            .get(start..start.checked_add(len)?)
+            .map(<[u8]>::to_vec)
+    };
+    if let Some(mini) = mini_tiff(&lesen) {
+        return exif_aus(exif::Reader::new().read_raw(mini));
+    }
+    if ist_tiff(bytes) {
+        return ExifMeta::default();
+    }
+    exif_aus(exif::Reader::new().read_from_container(&mut std::io::Cursor::new(bytes)))
+}
+
+/// Wie `exif_meta`, liest aber ueber `RawSource::read_at` (positionell, kein
+/// mmap, Review r1 RAW-3) und bei TIFF nur die benoetigten Eintraege statt
+/// der ganzen Datei (Review r1 RAW-5).
+pub(crate) fn exif_meta_src(src: &RawSource) -> ExifMeta {
+    let lesen = |off: u64, len: usize| -> Option<Vec<u8>> {
+        let mut buf = vec![0; len];
+        src.read_at(off, &mut buf).ok()?;
+        Some(buf)
+    };
+    if let Some(mini) = mini_tiff(&lesen) {
+        return exif_aus(exif::Reader::new().read_raw(mini));
+    }
+    if ist_tiff(src.head()) {
+        return ExifMeta::default();
+    }
+    let mut r = std::io::BufReader::new(src.reader());
+    exif_aus(exif::Reader::new().read_from_container(&mut r))
+}
+
+fn ist_tiff(kopf: &[u8]) -> bool {
+    kopf.starts_with(b"II*\0") || kopf.starts_with(b"MM\0*")
+}
+
+fn exif_aus(r: Result<exif::Exif, exif::Error>) -> ExifMeta {
+    let Ok(exif) = r else {
         return ExifMeta::default();
     };
     let focal_len = rational(&exif, exif::Tag::FocalLength).map(|f| f as f32);
@@ -260,6 +317,152 @@ pub(crate) fn exif_meta(bytes: &[u8]) -> ExifMeta {
         captured_at: zeit(&exif, exif::Tag::DateTimeOriginal)
             .or_else(|| zeit(&exif, exif::Tag::DateTime)),
     }
+}
+
+/// IFD0-Tags, die `exif_aus` braucht: Make, Model, DateTime, ExifIFD-Zeiger.
+const IFD0_TAGS: [u16; 4] = [0x010F, 0x0110, 0x0132, 0x8769];
+/// ExifIFD-Tags: ExposureTime, FNumber, ISO, DateTimeOriginal, FocalLength,
+/// LensModel.
+const EXIF_TAGS: [u16; 6] = [0x829A, 0x829D, 0x8827, 0x9003, 0x920A, 0xA434];
+/// Obergrenzen fuer den Mini-TIFF-Leser.
+const MINI_MAX_EINTRAEGE: usize = 4096;
+const MINI_MAX_WERT: usize = 64 * 1024;
+
+/// Bytes je Wert eines TIFF-Typs.
+fn typ_groesse(typ: u16) -> Option<usize> {
+    Some(match typ {
+        1 | 2 | 6 | 7 => 1,
+        3 | 8 => 2,
+        4 | 9 | 11 | 13 => 4,
+        5 | 10 | 12 => 8,
+        _ => return None,
+    })
+}
+
+/// Ein kopierter IFD-Eintrag: Tag, Typ, Anzahl, Wertbytes (Byte-Reihenfolge
+/// der Quelle).
+type MiniEintrag = (u16, u16, u32, Vec<u8>);
+
+/// Baut aus einer TIFF-Quelle ein kleines TIFF nur mit den Eintraegen aus
+/// `IFD0_TAGS`/`EXIF_TAGS` (Werte unveraendert, gleiche Byte-Reihenfolge).
+/// `lesen(offset, laenge)` liest einen Ausschnitt der Quelle. `None`, wenn
+/// die Quelle kein TIFF ist oder IFD0 nicht lesbar ist. Ersetzt
+/// `read_from_container`, das bei TIFF die ganze Datei kopiert (Review r1
+/// RAW-5).
+fn mini_tiff(lesen: &dyn Fn(u64, usize) -> Option<Vec<u8>>) -> Option<Vec<u8>> {
+    let kopf = lesen(0, 8)?;
+    let le = match &kopf[..4] {
+        b"II*\0" => true,
+        b"MM\0*" => false,
+        _ => return None,
+    };
+    let u16_ = |b: &[u8]| {
+        let a = [b[0], b[1]];
+        if le {
+            u16::from_le_bytes(a)
+        } else {
+            u16::from_be_bytes(a)
+        }
+    };
+    let u32_ = |b: &[u8]| {
+        let a = [b[0], b[1], b[2], b[3]];
+        if le {
+            u32::from_le_bytes(a)
+        } else {
+            u32::from_be_bytes(a)
+        }
+    };
+    let lies_ifd = |off: u32, tags: &[u16]| -> Option<Vec<MiniEintrag>> {
+        let n = usize::from(u16_(&lesen(u64::from(off), 2)?));
+        if n == 0 || n > MINI_MAX_EINTRAEGE {
+            return None;
+        }
+        let roh = lesen(u64::from(off) + 2, n * 12)?;
+        let mut out = Vec::new();
+        for e in roh.as_chunks::<12>().0 {
+            let tag = u16_(&e[0..2]);
+            if !tags.contains(&tag) {
+                continue;
+            }
+            let typ = u16_(&e[2..4]);
+            let count = u32_(&e[4..8]);
+            let Some(groesse) = typ_groesse(typ)
+                .and_then(|g| g.checked_mul(usize::try_from(count).ok()?))
+                .filter(|g| *g > 0 && *g <= MINI_MAX_WERT)
+            else {
+                continue;
+            };
+            let wert = if groesse <= 4 {
+                e[8..8 + groesse].to_vec()
+            } else {
+                match lesen(u64::from(u32_(&e[8..12])), groesse) {
+                    Some(w) => w,
+                    None => continue,
+                }
+            };
+            out.push((tag, typ, count, wert));
+        }
+        Some(out)
+    };
+    let mut ifd0 = lies_ifd(u32_(&kopf[4..8]), &IFD0_TAGS)?;
+    let exif_off = ifd0
+        .iter()
+        .find(|e| e.0 == 0x8769 && matches!(e.1, 4 | 13) && e.2 == 1)
+        .map(|e| u32_(&e.3));
+    let exif_ifd = exif_off
+        .and_then(|o| lies_ifd(o, &EXIF_TAGS))
+        .unwrap_or_default();
+    ifd0.retain(|e| e.0 != 0x8769);
+
+    let w16 = |v: u16| if le { v.to_le_bytes() } else { v.to_be_bytes() };
+    let w32 = |v: u32| if le { v.to_le_bytes() } else { v.to_be_bytes() };
+    let ifd_len = |n: usize| 2 + 12 * n + 4;
+    let n0 = ifd0.len() + usize::from(!exif_ifd.is_empty());
+    let exif_start = 8 + ifd_len(n0);
+    let mut daten_pos = exif_start
+        + if exif_ifd.is_empty() {
+            0
+        } else {
+            ifd_len(exif_ifd.len())
+        };
+    let mut daten = Vec::new();
+    let mut schreibe_ifd =
+        |out: &mut Vec<u8>, eintraege: &[MiniEintrag], exif_zeiger: Option<u32>| {
+            let mut alle: Vec<(u16, u16, u32, Vec<u8>)> = eintraege.to_vec();
+            if let Some(z) = exif_zeiger {
+                alle.push((0x8769, 4, 1, w32(z).to_vec()));
+            }
+            alle.sort_by_key(|e| e.0);
+            out.extend_from_slice(&w16(alle.len() as u16));
+            for (tag, typ, count, wert) in &alle {
+                out.extend_from_slice(&w16(*tag));
+                out.extend_from_slice(&w16(*typ));
+                out.extend_from_slice(&w32(*count));
+                if wert.len() <= 4 {
+                    let mut feld = [0u8; 4];
+                    feld[..wert.len()].copy_from_slice(wert);
+                    out.extend_from_slice(&feld);
+                } else {
+                    out.extend_from_slice(&w32(daten_pos as u32));
+                    daten.extend_from_slice(wert);
+                    daten_pos += wert.len();
+                    if wert.len() % 2 == 1 {
+                        daten.push(0);
+                        daten_pos += 1;
+                    }
+                }
+            }
+            out.extend_from_slice(&w32(0));
+        };
+    let mut out = kopf[..4].to_vec();
+    out.extend_from_slice(&w32(8));
+    let zeiger = (!exif_ifd.is_empty()).then_some(exif_start as u32);
+    schreibe_ifd(&mut out, &ifd0, zeiger);
+    if !exif_ifd.is_empty() {
+        schreibe_ifd(&mut out, &exif_ifd, None);
+    }
+    out.extend_from_slice(&daten);
+    Some(out)
 }
 
 #[cfg(test)]

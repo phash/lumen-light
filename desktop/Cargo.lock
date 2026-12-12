@@ -2079,6 +2079,7 @@ dependencies = [
  "kamadak-exif",
  "libc",
  "libraw-sys",
+ "lumen-core",
  "lumen-sidecar",
  "memmap2",
  "serde_json",

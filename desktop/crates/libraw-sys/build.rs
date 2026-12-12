@@ -132,6 +132,26 @@ fn build_libraw(vendor: &Path) {
             .flag_if_supported("/EHsc");
     }
 
+    // Haertung (Review r1 RAW-8): LibRaw parst fremde Dateien im App-Prozess.
+    // Nicht jeder Compiler setzt das per Standard; `flag_if_supported`, damit
+    // ein Compiler ohne die Option den Build nicht bricht.
+    if target_env == "msvc" {
+        build
+            .flag_if_supported("/GS")
+            .flag_if_supported("/guard:cf");
+    } else {
+        build
+            .flag_if_supported("-fstack-protector-strong")
+            .flag_if_supported("-fstack-clash-protection");
+        if target_os == "linux" {
+            // Distributionen setzen teils schon _FORTIFY_SOURCE=3: erst
+            // aufheben, dann festlegen (sonst Warnung „redefined“).
+            build
+                .flag_if_supported("-U_FORTIFY_SOURCE")
+                .define("_FORTIFY_SOURCE", Some("2"));
+        }
+    }
+
     // OpenMP (Ruling 10): standardmaessig an, `LUMEN_OPENMP=0` schaltet ab.
     // LibRaw parallelisiert dann AHD/X-Trans-Demosaic und einige Decoder;
     // `_OPENMP` schaltet in `libraw_types.h` LIBRAW_USE_OPENMP ein. Ueber die

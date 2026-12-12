@@ -980,3 +980,28 @@ fn open_staged_no_mmap() {
     };
     assert_eq!(proxy(&a), proxy(&b), "gleiche Pixel");
 }
+
+/// Review r1 RAW-7: zu breite RAWs werden vor `unpack` abgelehnt (bei
+/// `Half` zaehlt die halbe Kante).
+#[test]
+fn riesen_dng_vor_unpack_abgelehnt() {
+    use lumen_raw::__unpacks_on_this_thread;
+    let reg = DecoderRegistry::with_builtin();
+    for (w, mode) in [(20_000u16, DecodeMode::Full), (40_000, DecodeMode::Half)] {
+        let src = RawSource::from_bytes("riesig.dng", bayer_dng(w, 64));
+        let vorher = __unpacks_on_this_thread();
+        let r = reg.decode(&src, mode, &TaskCx::default());
+        assert!(
+            matches!(r, Err(RawError::TooLarge { .. })),
+            "{w} {mode:?}: {:?}",
+            r.as_ref().map(|(i, _)| (i.width, i.height))
+        );
+        assert_eq!(__unpacks_on_this_thread(), vorher, "{w}: kein unpack");
+    }
+    // Halbe Kante unter der Grenze: wird dekodiert.
+    let src = RawSource::from_bytes("breit.dng", bayer_dng(20_000, 64));
+    let vorher = __unpacks_on_this_thread();
+    let r = reg.decode(&src, DecodeMode::Half, &TaskCx::default());
+    assert!(r.is_ok(), "{:?}", r.err());
+    assert_eq!(__unpacks_on_this_thread(), vorher + 1);
+}
