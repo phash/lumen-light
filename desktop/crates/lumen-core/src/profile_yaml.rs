@@ -339,6 +339,20 @@ fn is_js_space(c: char) -> bool {
     )
 }
 
+/// Hoechstlaenge des Namens in Zeichen (Codepunkte). Grobe Schutzgrenze
+/// gegen Riesen-Namen (Budget von serde-saphyr erlaubt 64 MiB); Pydantic
+/// `PresetIn.name` begrenzt auf 80, der TS-Vektor `name_lang` (107 Zeichen)
+/// muss aber lesbar bleiben (Review r1 CORE-3, Entscheidung offen).
+pub const MAX_NAME_CHARS: usize = 1024;
+
+/// Name hoechstens `MAX_NAME_CHARS` Zeichen, ohne C0-Steuerzeichen und DEL
+/// (Zeilenumbruch, Tab, BEL ...). Strenger als TS (Review r1 CORE-3): TS
+/// ueberliess das dem Backend. C1 (z. B. U+0085) bleibt wie im Vektor
+/// `name_nel` erlaubt.
+fn name_erlaubt(s: &str) -> bool {
+    s.chars().count() <= MAX_NAME_CHARS && !s.chars().any(|c| c < ' ' || c == '\u{7f}')
+}
+
 /// `parseProfileYaml`: TS-Pruefungen in TS-Reihenfolge, dann typisiert und
 /// validiert (Anpassungen, Masken, Geometrie). Der Name wird nicht getrimmt.
 pub fn parse_profile_yaml(text: &str) -> Result<ProfileFile, ProfileYamlError> {
@@ -352,7 +366,7 @@ pub fn parse_profile_yaml(text: &str) -> Result<ProfileFile, ProfileYamlError> {
         return Err(ProfileYamlError::UnsupportedVersion);
     }
     let name = match root.get("name") {
-        Some(Node::Str(s)) if !s.chars().all(is_js_space) => s.clone(),
+        Some(Node::Str(s)) if !s.chars().all(is_js_space) && name_erlaubt(s) => s.clone(),
         _ => return Err(ProfileYamlError::InvalidName),
     };
     let adjustments = match root.get("adjustments") {

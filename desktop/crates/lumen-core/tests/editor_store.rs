@@ -126,6 +126,95 @@ fn lokal(v: &Value) -> LocalAdjKey {
     LocalAdjKey::from_wire(s).unwrap_or_else(|| panic!("unbekannter lokaler Schluessel {s}"))
 }
 
+/// Wire-Form wie `serde_json::to_value`, aber nicht endliche Zahlen als
+/// String "NaN"/"Infinity"/"-Infinity" wie `common::num` in der Fixture
+/// (serde_json schriebe alle drei als `null`, Review r1 CORE-6). Weg ueber
+/// YAML (serde-saphyr kennt `.nan`/`.inf`).
+fn treu<T: serde::Serialize>(x: &T) -> Value {
+    let yaml = serde_saphyr::to_string(x).expect("YAML");
+    let opts = serde_saphyr::options! {
+        non_finite_float_policy: serde_saphyr::options::NonFiniteFloatPolicy::PassThrough,
+    };
+    serde_saphyr::from_str_with_options::<Treu>(&yaml, opts)
+        .expect("YAML zurueck")
+        .0
+}
+
+struct Treu(Value);
+
+impl<'de> serde::Deserialize<'de> for Treu {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(TreuVisitor).map(Treu)
+    }
+}
+
+struct TreuVisitor;
+
+impl<'de> serde::de::Visitor<'de> for TreuVisitor {
+    type Value = Value;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("Wert")
+    }
+    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+        Ok(Value::Bool(v))
+    }
+    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+        Ok(json!(v))
+    }
+    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+        Ok(json!(v))
+    }
+    fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
+        Ok(if v.is_nan() {
+            json!("NaN")
+        } else if v == f64::INFINITY {
+            json!("Infinity")
+        } else if v == f64::NEG_INFINITY {
+            json!("-Infinity")
+        } else {
+            Value::Number(serde_json::Number::from_f64(v).expect("endlich"))
+        })
+    }
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+        Ok(Value::String(v.to_owned()))
+    }
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_none<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_some<D: serde::Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+        d.deserialize_any(TreuVisitor)
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut a: A) -> Result<Value, A::Error> {
+        let mut v = Vec::new();
+        while let Some(Treu(x)) = a.next_element()? {
+            v.push(x);
+        }
+        Ok(Value::Array(v))
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut a: A) -> Result<Value, A::Error> {
+        let mut m = serde_json::Map::new();
+        while let Some((k, Treu(x))) = a.next_entry::<String, Treu>()? {
+            m.insert(k, x);
+        }
+        Ok(Value::Object(m))
+    }
+}
+
+/// Review r1 CORE-6: der Vergleich unterscheidet die drei Sonderwerte.
+#[test]
+fn vergleich_unterscheidet_sonderwerte() {
+    assert_eq!(treu(&f64::NAN), json!("NaN"));
+    assert_eq!(treu(&f64::INFINITY), json!("Infinity"));
+    assert_eq!(treu(&f64::NEG_INFINITY), json!("-Infinity"));
+    assert!(!gleich(&treu(&f64::INFINITY), &json!("NaN")));
+    assert!(!gleich(&treu(&f64::NAN), &json!("-Infinity")));
+    assert!(gleich(&treu(&f64::NAN), &json!("NaN")));
+    assert!(gleich(&treu(&-0.0_f64), &json!("-0")));
+}
+
 /// Grundstand aus der Fixture (`toEditState` eines frischen Stores).
 fn grundstand(f: &Fixture) -> Value {
     let c = cases(f, "grundstand");
@@ -134,10 +223,9 @@ fn grundstand(f: &Fixture) -> Value {
 }
 
 /// Gleichheit wie `same` im Exporter: Zahlen bitgenau (-0 ist nicht 0),
-/// Sonderwerte der Fixture als String (serde_json schreibt sie als `null`).
+/// Sonderwerte auf beiden Seiten als String (`treu`).
 fn gleich(got: &Value, want: &Value) -> bool {
     match (got, want) {
-        (Value::Null, Value::String(s)) => matches!(s.as_str(), "NaN" | "Infinity" | "-Infinity"),
         (Value::Number(g), Value::String(s)) if s == "-0" => g
             .as_f64()
             .is_some_and(|g| g.to_bits() == (-0.0_f64).to_bits()),
@@ -275,7 +363,7 @@ fn spiele(steps: &[Value], base: &Value) -> Vec<Value> {
             "clearMasks" => st.clear_masks(t),
             other => panic!("unbekannter Befehl {other}"),
         }
-        let wire = serde_json::to_value(st.to_edit_state()).expect("Wire serialisierbar");
+        let wire = treu(&st.to_edit_state());
         let gewaehlt = st.selected_mask().map(|m| m.id.clone());
         out.push(json!([
             differenz(&wire, base),
@@ -291,13 +379,10 @@ fn spiele(steps: &[Value], base: &Value) -> Vec<Value> {
 
 /// Strenger Vergleich der Wire-Form: Zahlen bitgenau (TS-Ganzzahlen sind
 /// dieselben f64), Objekte ohne Ruecksicht auf die Schluesselreihenfolge.
-/// Sonderwerte stehen in der Fixture als String; serde_json schreibt nicht
-/// endliche Zahlen als `null`, "-0" bleibt eine Zahl.
+/// Sonderwerte stehen in Fixture und `treu` als String ("NaN", "Infinity",
+/// "-Infinity") und werden exakt verglichen; "-0" bleibt eine Zahl.
 fn vergleiche(got: &Value, want: &Value, pfad: &str) {
     match (got, want) {
-        (_, Value::String(s)) if matches!(s.as_str(), "NaN" | "Infinity" | "-Infinity") => {
-            assert!(got.is_null(), "{pfad}: erwartet {s}, bekommen {got}");
-        }
         (Value::Number(g), Value::String(s)) if s == "-0" => {
             let g = g.as_f64().expect("f64");
             assert_eq!(
@@ -337,7 +422,7 @@ fn vergleiche(got: &Value, want: &Value, pfad: &str) {
 #[test]
 fn grundstand_wie_ts() {
     let f = fx();
-    let got = serde_json::to_value(EditorState::new().to_edit_state()).expect("Wire");
+    let got = treu(&EditorState::new().to_edit_state());
     vergleiche(&got, &grundstand(&f), "grundstand");
 }
 
@@ -392,4 +477,106 @@ fn fixture_klein() {
         len <= MAX_FIXTURE_BYTES,
         "editor_store.json ist {len} Bytes, Ziel {MAX_FIXTURE_BYTES}"
     );
+}
+
+/// Review r1 CORE-1 (Ruling der Koordination, Abweichung vom TS-Orakel):
+/// ein verschobener innerer Punkt bleibt echt zwischen seinen Nachbarn mit
+/// mindestens 1/255 Abstand; liegen die Nachbarn naeher als 2/255, bewegt er
+/// sich nicht (kein Edit, kein Undo-Schritt).
+#[test]
+fn kurvenpunkt_bleibt_sortiert_bei_engen_nachbarn() {
+    use lumen_core::adjustments::{ToneCurve, ToneCurvePoint};
+    use lumen_core::validate::Validate;
+    let p = |x: f64, y: f64| ToneCurvePoint { x, y };
+    let xs = |st: &EditorState| -> Vec<f64> {
+        st.to_edit_state()
+            .adjustments
+            .tone_curve
+            .as_ref()
+            .expect("Kurve")
+            .points
+            .iter()
+            .map(|q| q.x)
+            .collect()
+    };
+    let mut s = EditorState::new().to_edit_state();
+    s.adjustments.tone_curve = Some(ToneCurve {
+        points: vec![
+            p(0.0, 0.0),
+            p(0.5, 0.4),
+            p(0.5, 0.5),
+            p(0.5, 0.6),
+            p(1.0, 1.0),
+        ],
+    });
+    assert!(s.validate().is_ok(), "Ausgangskurve gueltig");
+    let mut st = EditorState::new();
+    st.apply_edit_state(s);
+    // Offenen Schub der Einfuegungen abschliessen, dann zaehlen.
+    st.tick(Millis(5_000));
+    let vorher = st.to_edit_state();
+    let verlauf = st.past_len();
+    st.set_tone_curve_point(2, 0.9, 0.9, Millis(10_000));
+    st.tick(Millis(20_000));
+    assert_eq!(st.to_edit_state(), vorher, "Nachbarn < 2/255: kein Edit");
+    assert_eq!(st.past_len(), verlauf, "kein Undo-Schritt");
+
+    // Genug Platz: echt zwischen den Nachbarn mit 1/255 Abstand.
+    let mut st = EditorState::new();
+    st.add_tone_curve_point(0.3, 0.3, Millis(0));
+    st.add_tone_curve_point(0.6, 0.6, Millis(10));
+    for (i, x) in [(1, 0.9), (2, 0.1), (1, 0.0), (2, 1.0)] {
+        st.set_tone_curve_point(i, x, 0.5, Millis(20));
+        let v = xs(&st);
+        for w in v.windows(2) {
+            assert!(
+                w[1] - w[0] >= 1.0 / 255.0 - 1e-12,
+                "Punkt {i} -> {x}: {v:?}"
+            );
+        }
+        assert!(st.to_edit_state().validate().is_ok());
+    }
+}
+
+/// Review r1 CORE-1: wiederholtes Hinzufuegen am selben x (wie TS
+/// erlaubt) und danach Ziehen haelt die Kurve sortiert; der Punkt zwischen
+/// gleichen Nachbarn bewegt sich nicht.
+#[test]
+fn kurvenpunkt_doppeltes_x_bleibt_gueltig() {
+    use lumen_core::validate::Validate;
+    let mut st = EditorState::new();
+    st.add_tone_curve_point(0.5, 0.6, Millis(0));
+    st.add_tone_curve_point(0.5, 0.4, Millis(10));
+    st.add_tone_curve_point(0.5, 0.5, Millis(20));
+    // Offenen Schub der Einfuegungen abschliessen, dann zaehlen.
+    st.tick(Millis(5_000));
+    let vorher = st.to_edit_state();
+    let verlauf = st.past_len();
+    st.set_tone_curve_point(2, 0.9, 0.9, Millis(10_000));
+    st.tick(Millis(20_000));
+    assert_eq!(
+        st.to_edit_state(),
+        vorher,
+        "eingeklemmter Punkt bewegt sich nicht"
+    );
+    assert_eq!(st.past_len(), verlauf);
+    for (i, x) in [(1, 0.9), (3, 0.1), (1, 0.0), (3, 1.0)] {
+        st.set_tone_curve_point(i, x, 0.5, Millis(20_000));
+        let w = st.to_edit_state();
+        assert!(w.validate().is_ok(), "Punkt {i} -> {x}: {:?}", w.validate());
+    }
+}
+
+/// Review r1 CORE-2: NaN aus einer Aktion bleibt (TS-Orakel), `validate`
+/// erkennt den Stand vor dem Schreiben als ungueltig.
+#[test]
+fn nan_winkel_wird_von_validate_erkannt() {
+    use lumen_core::validate::Validate;
+    let mut st = EditorState::new();
+    st.set_straighten_angle(f64::NAN, Millis(0));
+    assert!(st.to_edit_state().validate().is_err());
+    let mut st = EditorState::new();
+    let id = st.add_mask(MaskKind::Radial, Millis(0)).expect("Maske");
+    st.set_mask_feather(&id, f64::NAN, Millis(10));
+    assert!(st.to_edit_state().validate().is_err());
 }
