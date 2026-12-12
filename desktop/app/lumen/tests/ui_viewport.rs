@@ -1195,3 +1195,21 @@ fn oom_banner_bei_zielanlage() {
         )
     );
 }
+
+/// APPEDITOR-8: Handaenderung, waehrend der Auto-Ton-Readback laeuft: das
+/// veraltete Ergebnis wird verworfen.
+#[test]
+fn auto_ton_nach_handaenderung_verworfen() {
+    let (mut t, _d) = bearbeitbar("vp-auto-veraltet");
+    t.app().dispatch(cmd::EDIT_AUTO_TONE).unwrap();
+    t.step();
+    t.step();
+    assert_eq!(t.fake.readback_requests().len(), 1);
+    t.app().set_adjustment(AdjustmentKey::Exposure, 0.7);
+    t.step();
+    t.fake
+        .script_readback(Ok(readback(16, 16, [40, 40, 40, 255])));
+    t.ruhe();
+    assert_eq!(t.h.state().state().adjustments.exposure, 0.7);
+    assert!(!t.h.state().auto_busy());
+}

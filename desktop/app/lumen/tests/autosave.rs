@@ -538,3 +538,102 @@ fn wiederoeffnen_behaelt_ungespeicherten_stand() {
     assert_eq!(v.len(), 1);
     assert_eq!(v[0].edit_state, stand(0.5));
 }
+
+// ----- Review r1 (APPEDITOR-1, -2, -7) -----
+
+/// APPEDITOR-1: Beenden vor dem Fingerabdruck wartet (der Hash kann noch
+/// kommen), statt den ungespeicherten Stand zu verwerfen.
+#[test]
+fn beenden_ohne_fingerabdruck_wartet() {
+    use lumen::autosave::QuitProgress;
+    let mut a = neu(LoadKind::Missing);
+    a.on_change(&stand(0.5), 100);
+    assert!(a.on_quit(200).is_empty(), "ohne Fingerabdruck kein Auftrag");
+    assert!(
+        matches!(a.quit_progress(), QuitProgress::Waiting { .. }),
+        "{:?}",
+        a.quit_progress()
+    );
+    // Fingerabdruck kommt: der Auftrag geht raus.
+    a.on_fingerprint(FP, true);
+    assert!(a.due(300).is_some());
+    // Kommt er nie (Hash gescheitert): Fehler statt still fertig.
+    let mut b = neu(LoadKind::Missing);
+    b.on_change(&stand(0.5), 100);
+    b.on_hash_missing();
+    assert!(matches!(b.quit_progress(), QuitProgress::Failed { .. }));
+    // Ohne Aenderung: fertig.
+    let c = neu(LoadKind::Missing);
+    assert_eq!(c.quit_progress(), QuitProgress::Done);
+}
+
+/// APPEDITOR-2: Wiederoeffnen eines Bildes mit offener Arbeit setzt die
+/// `.bak`-Pflicht nicht zurueck; die Wiederholung sichert weiter.
+#[test]
+fn wiederoeffnen_nach_fehler_sichert_weiter() {
+    let mut q = AutosaveQueue::new();
+    let (a, b) = (PathBuf::from("/fotos/A.jpg"), PathBuf::from("/fotos/B.jpg"));
+    q.switch_to(a.clone(), 0);
+    let s = LoadInfo {
+        kind: LoadKind::Matching(FP_FREMD),
+        disk: Some(platte(4)),
+        size: Some(1_000),
+    };
+    q.loaded(&a, s, &grund());
+    q.entry(&a).unwrap().on_change(&stand(0.5), 100);
+    assert_eq!(
+        q.entry(&a).unwrap().on_fingerprint(FP, true),
+        FingerprintOutcome::ForeignChanged
+    );
+    let o = q.switch_to(b.clone(), 200).expect("Auftrag fuer A");
+    assert!(o.backup_first);
+    q.loaded(&b, info(LoadKind::Missing), &grund());
+    q.on_write_result(o.ticket, io_fehler(), 300);
+    q.switch_to(a.clone(), 400);
+    q.loaded(&a, s, &grund());
+    let v = q.due(300 + RETRY_MS[0]);
+    assert_eq!(v.len(), 1, "Wiederholung");
+    assert!(
+        v[0].backup_first,
+        "Sicherung vor dem ersten Schreiben bleibt"
+    );
+}
+
+/// APPEDITOR-2: wieder gelesene fremde Begleitdatei mit bekanntem, anderem
+/// Fingerabdruck: sofort `.bak`-Pflicht.
+#[test]
+fn wiederoeffnen_fremder_abdruck_sofort_erkannt() {
+    let mut q = AutosaveQueue::new();
+    let a = PathBuf::from("/fotos/A.jpg");
+    q.switch_to(a.clone(), 0);
+    q.loaded(&a, info(LoadKind::Missing), &grund());
+    q.entry(&a).unwrap().on_fingerprint(FP, false);
+    q.entry(&a).unwrap().on_change(&stand(0.5), 100);
+    // Auftrag scheitert, Wiederholung geplant.
+    let o = q.due(100 + AUTOSAVE_DEBOUNCE_MS).pop().unwrap();
+    q.on_write_result(o.ticket, io_fehler(), 1_400);
+    q.switch_to(a.clone(), 1_500);
+    q.loaded(
+        &a,
+        LoadInfo {
+            kind: LoadKind::Matching(FP_FREMD),
+            disk: Some(platte(5)),
+            size: Some(1_000),
+        },
+        &grund(),
+    );
+    assert!(q.entry(&a).unwrap().backup_before_first_write());
+}
+
+/// APPEDITOR-7: `on_hash_missing` hebt „nie schreiben“ nicht auf.
+#[test]
+fn hash_fehlt_behaelt_neuere_version() {
+    let mut a = neu(LoadKind::Newer);
+    a.on_change(&stand(0.5), 100);
+    a.on_hash_missing();
+    assert_eq!(a.blocked(), Some(Block::Newer));
+    assert!(!a.has_pending_work());
+    let mut b = neu(LoadKind::Unreadable);
+    b.on_hash_missing();
+    assert_eq!(b.blocked(), Some(Block::Unreadable));
+}

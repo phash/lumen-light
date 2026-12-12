@@ -1871,3 +1871,43 @@ fn n4_begleitdatei_bleibt_bis_aenderung() {
     assert_eq!(adj["noiseReductionColor"].as_f64(), Some(0.0), "{adj}");
     assert_eq!(adj["noiseReductionDetail"].as_f64(), Some(0.5), "{adj}");
 }
+
+/// APPEDITOR-6: Winkel seit der Anforderung geaendert: das Ergebnis wird
+/// verworfen (kein weiterer Undo-Schritt).
+#[test]
+fn auto_begradigen_nach_winkelaenderung_verworfen() {
+    let (mut t, _d) = bearbeitbar("sb-auto-veraltet");
+    t.app().dispatch(cmd::GEOMETRY_AUTO_STRAIGHTEN).unwrap();
+    t.step();
+    t.step();
+    assert_eq!(t.fake.readback_requests().len(), 1);
+    t.app().set_straighten_angle(0.02);
+    // Verlaufsschritt der Handaenderung abwarten (entprellt).
+    t.ruhe();
+    assert!(t.h.state().auto_busy(), "Readback laeuft noch");
+    let p = t.past();
+    t.fake.script_readback(Ok(tilted_horizon(600, 400, 3.0)));
+    t.ruhe();
+    assert_eq!(winkel(&t), 0.02);
+    assert_eq!(t.past(), p, "kein weiterer Undo-Schritt");
+}
+
+/// APPEDITOR-6: Bildwechsel zwischen Anforderung und Ergebnis: der Winkel
+/// des neuen Bildes bleibt.
+#[test]
+fn auto_begradigen_nach_bildwechsel_verworfen() {
+    let (mut t, d) = bearbeitbar("sb-auto-wechsel");
+    t.app().dispatch(cmd::GEOMETRY_AUTO_STRAIGHTEN).unwrap();
+    t.step();
+    t.step();
+    assert_eq!(t.fake.readback_requests().len(), 1);
+    let b = d.join("b.jpg");
+    t.app().open(b.clone());
+    t.warte("b bearbeitbar", move |a| {
+        a.stage() == Stage::Editable && a.session().is_some_and(|s| s.path == b)
+    });
+    t.fake.script_readback(Ok(tilted_horizon(600, 400, 3.0)));
+    t.ruhe();
+    assert_eq!(winkel(&t), 0.0);
+    assert_eq!(t.past(), 0);
+}

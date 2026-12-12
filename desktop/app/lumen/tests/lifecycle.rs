@@ -248,6 +248,41 @@ fn beenden_schreibt_offene_auftraege() {
     assert!(!b.contains(&ViewportCommand::CancelClose), "{b:?}");
 }
 
+/// APPEDITOR-1: Beenden, solange der Fingerabdruck noch rechnet: `Close`
+/// kommt erst nach dem Fingerabdruck, die Bearbeitung ist geschrieben.
+#[test]
+fn beenden_vor_fingerabdruck_schreibt() {
+    let d = ordner("beenden-hash", &["a.jpg"]);
+    let a = d.join("a.jpg");
+    fn hash_1500(o: &mut lumen_raw::OpenOptions) {
+        o.__hash_delay = Duration::from_millis(1_500);
+    }
+    let mut t = app_mit(|deps, _| deps.open_tweak = Some(hash_1500));
+    t.app().open(a.clone());
+    let p = a.clone();
+    t.warte("bearbeitbar", move |app| {
+        app.stage() == Stage::Editable && app.session().is_some_and(|s| s.path == p)
+    });
+    assert!(
+        t.app().session().is_some_and(|s| s.fingerprint.is_none()),
+        "Fingerabdruck schon da: Test prueft nichts"
+    );
+    t.app().set_adjustment(AdjustmentKey::Exposure, 0.5);
+    t.step();
+    let b = t.schliessen();
+    assert!(b.contains(&ViewportCommand::CancelClose), "{b:?}");
+    t.bis_close(b);
+    assert!(
+        t.app().session().is_some_and(|s| s.fingerprint.is_some()),
+        "Close vor dem Fingerabdruck"
+    );
+    let f = lumen_sidecar::load(&a, None);
+    let lumen_sidecar::Loaded::Ok { file, .. } = f else {
+        panic!("{f:?}");
+    };
+    assert_eq!(file.edit_state.adjustments.exposure, 0.5);
+}
+
 #[test]
 fn menue_beenden_wie_fenster_schliessen() {
     let d = ordner("menue", &["a.jpg"]);

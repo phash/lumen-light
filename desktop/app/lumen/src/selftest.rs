@@ -306,6 +306,7 @@ fn deps(renderer: WgpuRenderer) -> AppDeps<WgpuRenderer> {
         file_dialog: None,
         restarted: None,
         restart_at: None,
+        restart_view: Default::default(),
         diag: None,
         // Selbsttest ohne Katalog (Editor wie N3).
         catalog: None,

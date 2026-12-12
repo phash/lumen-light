@@ -370,8 +370,12 @@ ui_strings! {
     DEVICE_LOST_NO_RESTART_PREFIX = "Lumen konnte nach einem Grafikfehler nicht neu starten. Ursache: ";
     /// Fehlerseite nach dem zweiten Neustart in 60 s, danach die Ursache.
     DEVICE_LOST_GIVE_UP_PREFIX = "Lumen ist nach einem Grafikfehler schon einmal neu gestartet und startet nicht erneut. Ursache: ";
+    /// stderr bei unbehandeltem GPU-Speichermangel (kein Neustart), danach die Ursache.
+    GPU_UNCAPTURED_OOM_PREFIX = "GPU-Speicher reichte für einen Auftrag nicht: ";
     /// stderr bei defekter settings.toml, danach die Ursache.
     SETTINGS_DEFECT_PREFIX = "Einstellungen sind beschädigt und werden beim nächsten Speichern ersetzt: ";
+    /// stderr bei nicht lesbarer settings.toml (Rechte, E/A-Fehler), danach die Ursache.
+    SETTINGS_UNREADABLE_PREFIX = "Einstellungen konnten nicht gelesen werden; in dieser Sitzung wird nichts gespeichert: ";
     /// stderr, wenn settings.toml nicht geschrieben werden kann, danach die Ursache.
     SETTINGS_WRITE_FAILED_PREFIX = "Einstellungen konnten nicht gespeichert werden: ";
 

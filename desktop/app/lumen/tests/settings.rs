@@ -210,3 +210,46 @@ fn app_bestellt_frame_zum_schreiben() {
     // Ohne Aenderung bestellt tick_logic nichts.
     assert!(schritt(5_000).is_empty());
 }
+
+/// APPEDITOR-10: nicht lesbare Datei (Rechte) wird in dieser Sitzung nicht
+/// durch Standardwerte ersetzt. Als root laesst sich die Datei immer lesen:
+/// dann gezaehlter SKIP.
+#[cfg(unix)]
+#[test]
+fn unlesbar_wird_nicht_ueberschrieben() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new("settings-unlesbar");
+    let p = dir.join("settings.toml");
+    let inhalt = "single_key_shortcuts = false\n\n[plugin]\nbar = \"baz\"\n";
+    std::fs::write(&p, inhalt).unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&p).is_ok() {
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        println!("SKIP unlesbar_wird_nicht_ueberschrieben (root)");
+        return;
+    }
+    let (s, w, beschreibbar) = Settings::load_checked(Some(&p));
+    assert_eq!(s, Settings::default());
+    let w = w.expect("Warnung");
+    assert!(w.starts_with(strings::SETTINGS_UNREADABLE_PREFIX), "{w}");
+    assert!(!beschreibbar);
+    // Ueber die App: Aenderung + Beenden schreibt nichts.
+    let uhr = Arc::new(FakeClock::new(10_000));
+    let u = uhr.clone();
+    let p2 = p.clone();
+    let mut h = egui_kittest::Harness::new_eframe(move |cc| {
+        let (r, _) = FakeRenderer::new(&cc.egui_ctx);
+        let mut deps = AppDeps::test(r, u);
+        deps.settings_path = Some(p2);
+        LumenApp::new(cc, deps)
+    });
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    app.update_settings(|s| s.set_section("builtin.hsl", true));
+    uhr.advance(5_000);
+    app.tick_logic(&ctx);
+    let _ = app.exit_sync();
+    drop(h);
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), inhalt);
+}

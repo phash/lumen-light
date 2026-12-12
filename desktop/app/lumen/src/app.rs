@@ -81,7 +81,7 @@ use crate::library::states::{self, StateAction};
 use crate::library::tile::TileAction;
 use crate::library::{grid, import_ui, job_bar, list, navigation, remove};
 use crate::lifecycle::{
-    LostPage, QUIT_WAIT_MS, QuitFlow, RestartDecision, decide, restart_env, unix_ms,
+    LostPage, QUIT_WAIT_MS, QuitFlow, RestartDecision, decide, restart_env_with, unix_ms,
     write_pending_sync,
 };
 use crate::loader::{Loader, LoaderEvent};
@@ -109,8 +109,17 @@ use crate::{START_WINDOW_SIZE, cli, device, strings, theme};
 /// „WB-Pipette“).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReadbackPurpose {
-    AutoTone,
-    AutoWb,
+    /// Auto-Ton bzw. Auto-WB: Bild-Generation und Schluessel des
+    /// Regler-Standes bei der Anforderung (`adjustments_key`); weicht einer
+    /// ab, gehoert die Statistik zu einem anderen Stand und wird verworfen.
+    AutoTone {
+        generation: u64,
+        adjustments_key: u64,
+    },
+    AutoWb {
+        generation: u64,
+        adjustments_key: u64,
+    },
     Picker,
     /// Auto-Begradigen (Spec „Begradigen“): Bild-Generation und
     /// `f64::to_bits` des Winkels bei der Anforderung. Weicht eines davon beim
@@ -120,6 +129,15 @@ pub enum ReadbackPurpose {
         generation: u64,
         angle_at_request_bits: u64,
     },
+}
+
+/// Schluessel eines Regler-Standes (Auto-Ton/-WB verwerfen veraltete
+/// Ergebnisse): Hash der serialisierten Werte.
+fn adjustments_key(a: &lumen_core::adjustments::Adjustments) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    serde_json::to_vec(a).unwrap_or_default().hash(&mut h);
+    h.finish()
 }
 
 /// Eingang von `analyze_straighten_angle`: der Readback flaechig auf
@@ -199,6 +217,8 @@ pub struct AppDeps<R> {
     pub restarted: Option<u32>,
     /// Zeitpunkt des letzten Neustarts in Unix-ms (`LUMEN_RESTART_AT`).
     pub restart_at: Option<u64>,
+    /// Nach einem Neustart wieder zu oeffnen (Katalog-Bild, Ansicht).
+    pub restart_view: crate::lifecycle::RestartView,
     /// `LUMEN_DIAG=frames`.
     pub diag: Option<crate::diag::DiagMode>,
     /// Katalog (N6); `None` = ohne Bibliothek (Tests, Selbsttest), die App
@@ -230,6 +250,7 @@ impl<R> AppDeps<R> {
             file_dialog: None,
             restarted: None,
             restart_at: None,
+            restart_view: Default::default(),
             diag: None,
             catalog: None,
             reveal: None,
@@ -505,6 +526,9 @@ pub struct LumenApp<R: Renderer> {
     lost: Option<LostPage>,
     restarted: Option<u32>,
     restart_at: Option<u64>,
+    /// Nach einem Neustart: dieses Katalog-Bild oeffnen, sobald der Katalog
+    /// offen ist.
+    restart_open: Option<ImageId>,
     /// `LUMEN_DIAG=frames`.
     diag: Option<DiagRun>,
     /// `logic()`-Zeit des laufenden Mess-Frames (ohne Render-Submit), `ui()`
@@ -675,19 +699,28 @@ impl<R: Renderer> LumenApp<R> {
             // Fortfahren ohne Begleitdateien waere stiller Datenverlust.
             Err(e) => panic!("lumen-io: {e}"),
         };
-        let (settings, warnung) = Settings::load(deps.settings_path.as_deref());
+        let (settings, warnung, beschreibbar) =
+            Settings::load_checked(deps.settings_path.as_deref());
         if let Some(w) = warnung {
             eprintln!("{w}");
         }
+        // Nicht lesbar: in dieser Sitzung nur im Speicher (APPEDITOR-10).
+        let settings_path = deps.settings_path.clone().filter(|_| beschreibbar);
         let (vp, dpr) = viewport_of(&ctx);
         let (open_tx, open_rx) = mpsc::channel();
         // Startansicht (A22): Bibliothek, mit Pfad auf der Kommandozeile der
         // Editor; ohne Katalog immer der Editor.
-        let view = if deps.catalog.is_some() && deps.start.paths.is_empty() {
-            MainView::Library
-        } else {
-            MainView::Editor
-        };
+        let restart_open = deps
+            .restart_view
+            .image_id
+            .filter(|_| deps.restarted.is_some() && deps.catalog.is_some())
+            .map(ImageId);
+        let view =
+            if deps.catalog.is_some() && deps.start.paths.is_empty() && restart_open.is_none() {
+                MainView::Library
+            } else {
+                MainView::Editor
+            };
         // Kernzahlen fuer das CPU-Budget (A68), einmal beim Start.
         let cpu = if let Some(c) = &deps.catalog {
             let b = system_cpu_budget();
@@ -705,7 +738,7 @@ impl<R: Renderer> LumenApp<R> {
             last_command: None,
             commands: CommandBus::builtin(),
             settings,
-            settings_writer: SettingsWriter::new(deps.settings_path, deps.clock.clone()),
+            settings_writer: SettingsWriter::new(settings_path, deps.clock.clone()),
             events: EventBus::new(),
             clock: deps.clock,
             renderer: deps.renderer,
@@ -771,6 +804,7 @@ impl<R: Renderer> LumenApp<R> {
             lost: None,
             restarted: deps.restarted,
             restart_at: deps.restart_at,
+            restart_open,
             diag: deps.diag.map(DiagRun::new),
             diag_logic: None,
             catalog: deps.catalog,
@@ -1036,8 +1070,14 @@ impl<R: Renderer> LumenApp<R> {
                 self.help_open = false;
                 self.about_open = true;
             }
-            cmd::EDIT_AUTO_TONE => self.request_auto(ReadbackPurpose::AutoTone),
-            cmd::EDIT_AUTO_WB => self.request_auto(ReadbackPurpose::AutoWb),
+            cmd::EDIT_AUTO_TONE => self.request_auto(ReadbackPurpose::AutoTone {
+                generation: self.generation,
+                adjustments_key: adjustments_key(&self.state.adjustments),
+            }),
+            cmd::EDIT_AUTO_WB => self.request_auto(ReadbackPurpose::AutoWb {
+                generation: self.generation,
+                adjustments_key: adjustments_key(&self.state.adjustments),
+            }),
             cmd::EDIT_UPGRADE_PROCESS_VERSION => self.set_process_version(ProcessVersion::V2),
             panel_cmd::RESET_HSL => self.reset_hsl(),
             cmd::VIEW_BYPASS_ON => self.set_bypass(true),
@@ -1795,6 +1835,11 @@ impl<R: Renderer> LumenApp<R> {
     fn tick_catalog_open(&mut self, now: Millis) {
         if self.catalog.is_none() {
             return;
+        }
+        if self.library.is_open()
+            && let Some(id) = self.restart_open.take()
+        {
+            self.open_catalog_image(id);
         }
         if let Some(id) = self.library.take_open_request() {
             self.open_catalog_image(id);
@@ -3804,6 +3849,28 @@ impl<R: Renderer> LumenApp<R> {
         self.export_quit_ask = false;
     }
 
+    /// Testhaken: Panik in `lumen-io` ausloesen.
+    #[doc(hidden)]
+    pub fn __io_panic(&mut self) {
+        self.io.send(IoJob::__Panic);
+    }
+
+    /// Testhaken: beliebigen Auftrag an `lumen-io` schicken (Review r1
+    /// APPEDITOR-14: Thread mit einem haengenden Auftrag belegen).
+    #[doc(hidden)]
+    pub fn __io_send(&mut self, job: IoJob) -> bool {
+        self.io.send(job)
+    }
+
+    /// Testhaken: Panik des Lade-Workers fuer das offene Bild melden
+    /// (`LoaderEvent::PanicEnd` der aktuellen Generation).
+    #[doc(hidden)]
+    pub fn __loader_panic_end(&mut self) {
+        if let Some(generation) = self.session.as_ref().map(|s| s.generation) {
+            self.on_loader(LoaderEvent::PanicEnd { generation });
+        }
+    }
+
     /// Testhaken: das offene Bild hat (wieder) kein Vollbild (Export-
     /// Rueckfall nach Bildwechsel, N8 Task 9).
     #[doc(hidden)]
@@ -3957,13 +4024,27 @@ impl<R: Renderer> LumenApp<R> {
         self.lost = Some(match entscheidung {
             RestartDecision::ErrorPage => LostPage::GaveUp(grund.to_owned()),
             RestartDecision::Restart { n } => {
+                // Katalog vor dem Start der neuen Instanz schliessen: sie
+                // traefe sonst auf die eigene Sperre (`OpenError::Locked`).
+                // Dieser Prozess endet ohnehin.
+                self.library = LibraryState::new();
+                self.catalog = None;
+                // Katalog-Kontext (Review r1): ein Katalog-Bild per ID statt
+                // als lose Datei, die Bibliothek als Ansicht.
+                let bibliothek = self.view == MainView::Library;
+                let katalog_bild = self.session.as_ref().and_then(|s| s.image_id);
+                let ansicht = crate::lifecycle::RestartView {
+                    image_id: katalog_bild.filter(|_| !bibliothek).map(|i| i.0),
+                    library: bibliothek,
+                };
                 let args: Vec<OsString> = self
                     .session
                     .iter()
+                    .filter(|_| !bibliothek && katalog_bild.is_none())
                     .map(|s| s.path.clone().into_os_string())
                     .collect();
                 match &self.restart_spawner {
-                    Some(sp) => match sp.spawn(&args, &restart_env(n, jetzt)) {
+                    Some(sp) => match sp.spawn(&args, &restart_env_with(n, jetzt, ansicht)) {
                         Ok(()) => LostPage::Restarting,
                         Err(e) => LostPage::NoRestart(format!("{grund}; {e}")),
                     },
@@ -4360,7 +4441,11 @@ impl<R: Renderer> LumenApp<R> {
 
     /// Bild gescheitert: Fehlerbanner, eine gezeigte Vorschau bleibt.
     fn fail(&mut self, text: Option<String>) {
-        if let Some(s) = self.session.as_mut() {
+        // Schon bearbeitbar (Fehler/Panik nach `Editable`): Bearbeitung und
+        // Autosave bleiben, nur der Hinweis kommt.
+        if let Some(s) = self.session.as_mut()
+            && s.stage != Stage::Editable
+        {
             s.stage = Stage::Failed;
         }
         self.clear_stale();
@@ -4745,8 +4830,9 @@ impl<R: Renderer> LumenApp<R> {
             return;
         };
         s.finished = true;
-        if s.stage == Stage::Editable
-            && s.fingerprint.is_none()
+        // Ohne Fingerabdruck kommt keiner mehr: auch nach einem Fehler oder
+        // einer Panik (sonst wartet das Beenden auf ihn).
+        if s.fingerprint.is_none()
             && let Some(e) = self.autosave.open_entry()
         {
             e.on_hash_missing();
@@ -5173,7 +5259,19 @@ impl<R: Renderer> LumenApp<R> {
                 self.set_adjustment_at(AdjustmentKey::Temperature, wb.temperature, now);
                 self.set_adjustment_at(AdjustmentKey::Tint, wb.tint, now);
             }
-            ReadbackPurpose::AutoTone | ReadbackPurpose::AutoWb => {
+            ReadbackPurpose::AutoTone {
+                generation,
+                adjustments_key: key,
+            }
+            | ReadbackPurpose::AutoWb {
+                generation,
+                adjustments_key: key,
+            } => {
+                // Bild gewechselt oder Regler seit der Anforderung geaendert:
+                // Statistik passt zu keinem Stand mehr, verwerfen.
+                if generation != self.generation || key != adjustments_key(&aktuell) {
+                    return;
+                }
                 let klein = area_average_rgba(
                     &daten.rgba,
                     daten.width,
@@ -5186,7 +5284,7 @@ impl<R: Renderer> LumenApp<R> {
                     return;
                 };
                 let mut neu = aktuell.clone();
-                if zweck == ReadbackPurpose::AutoTone {
+                if matches!(zweck, ReadbackPurpose::AutoTone { .. }) {
                     compute_auto_tone(&stats, &aktuell).apply_to(&mut neu);
                 } else {
                     compute_auto_wb(&stats, &aktuell).apply_to(&mut neu);

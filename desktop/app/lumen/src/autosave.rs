@@ -265,11 +265,13 @@ impl Autosave {
     }
 
     /// Ergebnis eines (erneuten) Lesens uebernehmen; laufende Arbeit bleibt.
+    /// Eine schon bestehende `.bak`-Pflicht bleibt bis zum ersten
+    /// erfolgreichen Schreiben (eine Wiederholung kann sonst vor dem neuen
+    /// Fingerabdruck ohne Sicherung schreiben).
     fn reload(&mut self, info: LoadInfo) {
         self.size = info.size;
         self.expected = info.disk;
         self.sidecar_fp = None;
-        self.backup_before_first_write = false;
         self.open = true;
         self.blocked = match info.kind {
             LoadKind::Newer => Some(Block::Newer),
@@ -277,7 +279,15 @@ impl Autosave {
             _ => None,
         };
         match info.kind {
-            LoadKind::Matching(fp) => self.sidecar_fp = Some(fp),
+            LoadKind::Matching(fp) => {
+                // Fingerabdruck des Fotos schon bekannt (wieder geoeffnet):
+                // sofort vergleichen; die Frage kommt wie bisher mit dem
+                // Fingerabdruck der neuen Ladung.
+                if self.fingerprint.is_some_and(|f| f != fp) {
+                    self.backup_before_first_write = true;
+                }
+                self.sidecar_fp = Some(fp);
+            }
             LoadKind::OtherImage | LoadKind::Corrupt => self.backup_before_first_write = true,
             _ => {}
         }
@@ -421,8 +431,11 @@ impl Autosave {
         self.changed_at = None;
         self.now_due = false;
         // Ohne Fingerabdruck kann es keinen Auftrag geben; der ungespeicherte
-        // Stand bleibt fuer den Speicherstatus stehen.
-        self.blocked = Some(Block::AwaitingFingerprint);
+        // Stand bleibt fuer den Speicherstatus stehen. „Nie schreiben“
+        // (neuere Version, unlesbar) bleibt.
+        if matches!(self.blocked, None | Some(Block::AwaitingFingerprint)) {
+            self.blocked = Some(Block::AwaitingFingerprint);
+        }
     }
 
     /// „Trotzdem behalten“: alte Datei sichern, dann sofort schreiben.
@@ -489,7 +502,9 @@ impl Autosave {
                 file_name: self.file_name.clone(),
             };
         }
-        if self.unsaved() && self.blocked.is_none() {
+        // Ohne Fingerabdruck kann der Hash noch kommen (danach schreibt
+        // `due`); scheitert er, setzt `on_hash_missing` den Fehler.
+        if self.unsaved() && matches!(self.blocked, None | Some(Block::AwaitingFingerprint)) {
             return QuitProgress::Waiting {
                 file_name: self.file_name.clone(),
             };

@@ -426,6 +426,7 @@ fn messen(diag: &LibraryDiag, main_start: Instant) -> Result<LibraryDiagJson, St
         file_dialog: None,
         restarted: None,
         restart_at: None,
+        restart_view: Default::default(),
         diag: None,
         catalog: Some(Box::new(catalog) as Box<dyn CatalogPort>),
         reveal: None,
