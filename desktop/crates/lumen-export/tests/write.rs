@@ -90,3 +90,51 @@ fn legt_export_ordner_an() {
     assert_eq!(p, d.join("Export").join("x.png"));
     fs::remove_dir_all(&d).unwrap();
 }
+
+/// N8 Review Minor 7: ein fehlender fester Zielordner (z. B. abgezogenes
+/// Laufwerk unter einem Mountpunkt) wird nie still angelegt.
+#[test]
+fn fester_ordner_fehlt_wird_nicht_angelegt() {
+    use lumen_export::{DirMode, ExportError, write_new_in};
+    let d = tmp_dir("fehlt");
+    let ziel = d.join("usb/Bilder");
+    let r = write_new_in(&ziel, "x", "jpg", b"a", DirMode::MustExist);
+    assert_eq!(r, Err(ExportError::TargetMissing(ziel.clone())));
+    assert!(!d.join("usb").exists());
+    // Vorhanden: normal geschrieben.
+    fs::create_dir_all(&ziel).unwrap();
+    let p = write_new_in(&ziel, "x", "jpg", b"a", DirMode::MustExist).unwrap();
+    assert_eq!(p, ziel.join("x.jpg"));
+    fs::remove_dir_all(&d).unwrap();
+}
+
+/// N8 Review Minor 6: liegengebliebene eigene Temp-Dateien (Absturz) raeumt
+/// der naechste Export in denselben Ordner, wenn sie aelter als eine Stunde
+/// sind; fremde Dateien und frische Temp-Dateien bleiben.
+#[test]
+fn alte_eigene_temp_dateien_aufgeraeumt() {
+    use std::time::{Duration, SystemTime};
+    let d = tmp_dir("alttemp");
+    let alt = d.join(".DSC_0001.1a2b3c.lumen-tmp");
+    let frisch = d.join(".DSC_0002.4d5e6f.lumen-tmp");
+    let fremd_import = d.join(".lumen-tmp-0123456789abcdef-z.jpg");
+    let fremd = d.join(".notiz.lumen-tmp.txt");
+    for p in [&alt, &frisch, &fremd_import, &fremd] {
+        fs::write(p, b"x").unwrap();
+    }
+    let vor_2h = SystemTime::now() - Duration::from_secs(2 * 3600);
+    for p in [&alt, &fremd_import, &fremd] {
+        fs::File::options()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_modified(vor_2h)
+            .unwrap();
+    }
+    write_new(&d, "y", "jpg", b"a").unwrap();
+    assert!(!alt.exists(), "alte eigene Temp-Datei bleibt");
+    assert!(frisch.exists());
+    assert!(fremd_import.exists());
+    assert!(fremd.exists());
+    fs::remove_dir_all(&d).unwrap();
+}

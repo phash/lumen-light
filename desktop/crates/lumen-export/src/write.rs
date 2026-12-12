@@ -3,7 +3,9 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ExportError {
@@ -25,6 +27,10 @@ pub enum ExportError {
     Gpu(String),
     #[error("cancelled")]
     Cancelled,
+    /// Fester Zielordner fehlt (z. B. abgezogenes Laufwerk); er wird nie
+    /// still angelegt (`DirMode::MustExist`).
+    #[error("target missing: {0}")]
+    TargetMissing(PathBuf),
     /// Interner Fehler des Export-Ablaufs (z. B. Thread abgestuerzt).
     #[error("internal: {0}")]
     Internal(String),
@@ -128,7 +134,7 @@ fn rename_noreplace(from: &Path, to: &Path) -> io::Result<Renamed> {
 }
 
 /// Rueckfall: harter Link scheitert bei vorhandenem Ziel (= Exists). Jeder andere
-/// Linkfehler (exFAT, SMB, EPERM): Kopie unter dem Endnamen per `create_new`.
+/// Linkfehler (exFAT, SMB, EPERM): Platzhalter + `rename` (`reserve_rename`).
 /// Ein fehlgeschlagenes Entfernen der Temp-Datei ist kein Fehler (Wachposten raeumt).
 #[cfg_attr(windows, allow(dead_code))]
 fn link_remove(from: &Path, to: &Path) -> io::Result<Renamed> {
@@ -138,26 +144,30 @@ fn link_remove(from: &Path, to: &Path) -> io::Result<Renamed> {
             Ok(Renamed::Done)
         }
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(Renamed::Exists),
-        Err(_) => copy_create_new(from, to),
+        Err(_) => reserve_rename(from, to),
     }
 }
 
-/// Schreibt den Inhalt von `from` nach `to` mit `create_new` (nie ersetzen).
+/// Letzter Rueckfall ohne `RENAME_NOREPLACE` und ohne harte Links: den
+/// Endnamen per `create_new` als leeren Platzhalter reservieren (nie ein
+/// fremdes Ziel ersetzen), dann die fertige Temp-Datei per `rename` darueber
+/// legen. Der Inhalt erscheint so atomar, nie halb (frueher: Kopie unter
+/// dem Endnamen). Was bleibt: stirbt der Prozess genau zwischen Platzhalter
+/// und `rename`, steht eine leere Datei unter dem Endnamen. Ganz atomar
+/// geht es auf solchen Dateisystemen nicht, weil „anlegen, falls frei“ und
+/// „Inhalt tauschen“ dort zwei Aufrufe sind.
 #[cfg_attr(windows, allow(dead_code))]
-fn copy_create_new(from: &Path, to: &Path) -> io::Result<Renamed> {
-    let bytes = fs::read(from)?;
-    let mut f = match OpenOptions::new().write(true).create_new(true).open(to) {
-        Ok(f) => f,
+fn reserve_rename(from: &Path, to: &Path) -> io::Result<Renamed> {
+    match OpenOptions::new().write(true).create_new(true).open(to) {
+        Ok(f) => drop(f),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(Renamed::Exists),
         Err(e) => return Err(e),
-    };
-    let r = f.write_all(&bytes).and_then(|()| f.sync_all());
-    drop(f);
-    if let Err(e) = r {
+    }
+    // Der Platzhalter gehoert uns: `rename` ersetzt nur ihn.
+    if let Err(e) = fs::rename(from, to) {
         let _ = fs::remove_file(to);
         return Err(e);
     }
-    let _ = fs::remove_file(from);
     Ok(Renamed::Done)
 }
 
@@ -170,10 +180,91 @@ fn sync_dir(dir: &Path) {
     let _ = dir;
 }
 
-/// Schreibt `bytes` nach `<dir>/<stem>.<ext>`, bei Kollision `<stem>-2.<ext>`, `-3`, ...
-/// Ueberschreibt nie; legt `dir` an.
+/// Ab diesem Alter gilt eine eigene Temp-Datei als liegengeblieben
+/// (Absturz, SIGKILL); juenger kann sie zu einem laufenden Export gehoeren.
+pub const STALE_TEMP_AGE: Duration = Duration::from_secs(3600);
+
+/// Ordner, deren alte Temp-Dateien dieser Prozess schon geraeumt hat.
+static CLEANED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Eigenes Temp-Muster `.<stamm>.<hex>.lumen-tmp` (siehe `write_new_in`);
+/// nicht das `.lumen-tmp-*` des Kamera-Imports.
+fn is_own_temp(name: &str) -> bool {
+    let Some(rest) = name
+        .strip_prefix('.')
+        .and_then(|n| n.strip_suffix(".lumen-tmp"))
+    else {
+        return false;
+    };
+    rest.rsplit_once('.')
+        .is_some_and(|(_, token)| !token.is_empty() && token.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Entfernt einmal je Prozess und Ordner eigene Temp-Dateien aelter als
+/// `STALE_TEMP_AGE`. Fehler sind egal (nur Aufraeumen).
+fn clean_stale_temps(dir: &Path) {
+    {
+        let mut done = CLEANED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if done.iter().any(|d| d == dir) {
+            return;
+        }
+        done.push(dir.to_path_buf());
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for e in rd.flatten() {
+        let name = e.file_name();
+        if !name.to_str().is_some_and(is_own_temp) {
+            continue;
+        }
+        let alt = e
+            .metadata()
+            .ok()
+            .filter(fs::Metadata::is_file)
+            .and_then(|m| m.modified().ok().and_then(|t| now.duration_since(t).ok()));
+        if alt.is_some_and(|a| a >= STALE_TEMP_AGE) {
+            let _ = fs::remove_file(e.path());
+        }
+    }
+}
+
+/// Zielordner anlegen oder vorhanden verlangen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirMode {
+    /// Bei Bedarf anlegen (`Export/` neben dem Original).
+    Create,
+    /// Muss existieren (fester Ordner), sonst `TargetMissing`.
+    MustExist,
+}
+
+/// Wie `write_new_in` mit `DirMode::Create`.
 pub fn write_new(dir: &Path, stem: &str, ext: &str, bytes: &[u8]) -> Result<PathBuf, ExportError> {
-    fs::create_dir_all(dir).map_err(|e| map_io(&e, dir))?;
+    write_new_in(dir, stem, ext, bytes, DirMode::Create)
+}
+
+/// Schreibt `bytes` nach `<dir>/<stem>.<ext>`, bei Kollision `<stem>-2.<ext>`, `-3`, ...
+/// Ueberschreibt nie; legt `dir` je nach `mode` an. Raeumt vorher alte
+/// eigene Temp-Dateien im Ordner (`clean_stale_temps`).
+pub fn write_new_in(
+    dir: &Path,
+    stem: &str,
+    ext: &str,
+    bytes: &[u8],
+    mode: DirMode,
+) -> Result<PathBuf, ExportError> {
+    match mode {
+        DirMode::Create => fs::create_dir_all(dir).map_err(|e| map_io(&e, dir))?,
+        DirMode::MustExist => {
+            if !dir.is_dir() {
+                return Err(ExportError::TargetMissing(dir.to_path_buf()));
+            }
+        }
+    }
+    clean_stale_temps(dir);
 
     let mut guard = TempGuard(None);
     let mut file = loop {
@@ -241,22 +332,36 @@ mod tests {
     }
 
     #[test]
-    fn kopie_rueckfall_schreibt_und_ersetzt_nie() {
+    fn platzhalter_rueckfall_atomar_und_ersetzt_nie() {
         let d = dir("kopie");
         fs::write(d.join("t"), b"neu").unwrap();
         fs::write(d.join("x.jpg"), b"alt").unwrap();
         assert!(matches!(
-            copy_create_new(&d.join("t"), &d.join("x.jpg")).unwrap(),
+            reserve_rename(&d.join("t"), &d.join("x.jpg")).unwrap(),
             Renamed::Exists
         ));
         assert_eq!(fs::read(d.join("x.jpg")).unwrap(), b"alt");
         assert!(d.join("t").exists());
+        let laenge = |p: &Path| fs::metadata(p).map(|m| m.len()).unwrap();
+        let groesse = laenge(&d.join("t"));
         assert!(matches!(
-            copy_create_new(&d.join("t"), &d.join("y.jpg")).unwrap(),
+            reserve_rename(&d.join("t"), &d.join("y.jpg")).unwrap(),
             Renamed::Done
         ));
+        // Die Temp-Datei selbst wurde umbenannt (keine zweite Kopie).
         assert_eq!(fs::read(d.join("y.jpg")).unwrap(), b"neu");
+        assert_eq!(laenge(&d.join("y.jpg")), groesse);
         assert!(!d.join("t").exists());
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn eigenes_temp_muster() {
+        assert!(is_own_temp(".DSC_0001.1a2b.lumen-tmp"));
+        assert!(is_own_temp(".a.b.ff.lumen-tmp"));
+        assert!(!is_own_temp(".lumen-tmp-0123-z.jpg"));
+        assert!(!is_own_temp("DSC.ff.lumen-tmp"));
+        assert!(!is_own_temp(".DSC.zz.lumen-tmp"));
+        assert!(!is_own_temp(".DSC.lumen-tmp"));
     }
 }
