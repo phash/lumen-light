@@ -195,6 +195,12 @@ Auf dem Proxy ist das Rauschen fast weiss, in voller Aufloesung durch Demosaik k
 3. **Manuel entscheidet** anhand der PNG-Ausschnitte, bevor der Plan weiterbaut (wie N5-Spike).
    Bis dahin exportiert N8 mit dem N5-Modell unveraendert.
 
+**Entscheidung (Manuel 2026-12-12): N5-Modell bleibt (E11), keine Huelle.** Spike
+(`desktop/spikes/n8-noise/`, Panasonic DC-G9 ISO 3200, Nikon 1 S2 ISO 720, Sony A7M3 ISO 400):
+Restrauschen Export voll / Proxy-Vorschau in flachen Bereichen Y 0,89–0,99, Cb 0,99, Cr 0,95–0,99,
+also nicht schwaecher; Sichtvergleich ohne Unterschied. Die Huelle (b) entrauscht 1,3–1,9× Luma und
+6–20× Chroma staerker und bricht die Paritaet Vorschau/Export. Plan Task 5 Step 4 entfaellt.
+
 ### Verkleinern
 
 - Auf der CPU aus dem 16-bit-Ergebnis in voller Aufloesung (wie das Web: erst voll rendern, dann
