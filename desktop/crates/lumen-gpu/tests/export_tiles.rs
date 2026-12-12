@@ -718,3 +718,74 @@ fn diagnose_software() {
         eprintln!("DIAG2 {name} Export 1 Kachel gegen render_to_rgba8: max {max}, >1/255 {ueber}");
     }
 }
+
+/// Review r1 GPU-2: scheitert der Upload des Quellfensters (OOM), halbiert
+/// der Export die Kachel statt abzubrechen.
+#[test]
+fn export_halbiert_bei_upload_oom() {
+    let gpu = gpu_fuer_test();
+    let img = quelle();
+    let p = alle_stufen(&img);
+    let ex = ExportRenderer::new(gpu, sched());
+    let ganz = exportieren(gpu, &ex, &img, &p);
+    let kante = ex.__last_stats().max_edge;
+    ex.__fail_next_alloc(1);
+    let halb = exportieren(gpu, &ex, &img, &p);
+    let st = ex.__last_stats();
+    assert!(st.tiles > 1, "nicht halbiert");
+    assert!(st.max_edge < kante, "{} >= {kante}", st.max_edge);
+    assert_eq!([halb.width, halb.height], [ganz.width, ganz.height]);
+}
+
+/// Review r1 GPU-9: mehrere OOM hintereinander halbieren bis unter die
+/// Startkante; der letzte Fortschritt ist `(tiles, tiles)`.
+#[test]
+fn oom_halbiert_bis_min() {
+    let gpu = gpu_fuer_test();
+    let img = quelle();
+    let p = alle_stufen(&img);
+    let ex = ExportRenderer::new(gpu, sched());
+    // Zwei Anlagen scheitern: die ganze Kachel und die erste Haelfte.
+    ex.__fail_next_alloc(2);
+    let mut schritte = Vec::new();
+    let e = ex
+        .render(gpu, &img, &p, &|| false, &mut |f, g| schritte.push((f, g)))
+        .expect("Export");
+    let st = ex.__last_stats();
+    eprintln!(
+        "oom_halbiert_bis_min: {} Kacheln, Kante {}..{}",
+        st.tiles, st.min_edge, st.max_edge
+    );
+    assert!(st.min_edge < EXPORT_TILE_START);
+    assert!(st.min_edge < st.max_edge, "zweimal halbiert");
+    assert_eq!(schritte.last().copied(), Some((st.tiles, st.tiles)));
+    assert_eq!([e.width, e.height], output_size(img.width, img.height, &p));
+}
+
+/// Review r1 GPU-9: Abbruch zwischen zwei Paessen einer Kachel: `Cancelled`,
+/// niemand wartet mehr am Tor, kein Platz in Arbeit.
+#[test]
+fn abbruch_mitten_in_kachel() {
+    let gpu = gpu_fuer_test();
+    let img = quelle();
+    let p = alle_stufen(&img);
+    let s = sched();
+    let ex = ExportRenderer::new(gpu, Arc::clone(&s));
+    let fragen = AtomicU32::new(0);
+    // Frage 1 = vor der Kachel, 2 = vor dem ersten Pass, 3 = vor dem zweiten.
+    let e = ex.render(
+        gpu,
+        &img,
+        &p,
+        &|| fragen.fetch_add(1, Ordering::SeqCst) >= 2,
+        &mut |_, _| {},
+    );
+    assert!(matches!(e, Err(GpuError::Cancelled)), "{:?}", e.err());
+    assert_eq!(ex.__last_stats().tiles, 0);
+    assert!(
+        ex.__last_stats().predicted_ms.len() >= 2,
+        "mitten in der Kachel"
+    );
+    assert_eq!(s.__waiting(), 0);
+    assert!(!s.in_flight());
+}

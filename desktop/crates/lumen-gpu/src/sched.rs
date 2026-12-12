@@ -29,6 +29,10 @@ pub const RESERVE_MS: f64 = 2.0;
 /// Hoechstens so lange wartet `submit_background` nach dem Submit auf die
 /// GPU.
 pub const BG_SUBMIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Nach `BG_SUBMIT_TIMEOUT` wartet der Scheduler noch so lange auf die
+/// Einreichung, bevor er den Platz „in Arbeit“ freigibt (Review r1 GPU-5 a).
+pub const BG_SUBMIT_NACHLAUF: Duration = Duration::from_secs(60);
 /// Laengster Schlaf zwischen zwei Pruefungen des Tors (`Admit::Wait`).
 const WAIT_SLICE_MS: u64 = 20;
 /// Wartezeit, wenn nur das Budget fehlt (der naechste Editor-Frame
@@ -309,10 +313,24 @@ impl GpuScheduler {
         let start = Instant::now();
         let idx = queue.submit([cmd]);
         let poll = device.poll(wgpu::PollType::Wait {
-            submission_index: Some(idx),
+            submission_index: Some(idx.clone()),
             timeout: Some(BG_SUBMIT_TIMEOUT),
         });
         let ms = start.elapsed().as_secs_f64() * 1e3;
+        let poll = match poll {
+            // Die Einreichung laeuft noch: der Platz „in Arbeit“ bleibt
+            // belegt, bis sie fertig ist (Review r1 GPU-5 a), sonst liefe
+            // der naechste Hintergrund-Submit parallel an. Nachlauf mit
+            // langer Grenze, damit ein haengender Treiber den Platz nicht
+            // fuer immer haelt.
+            Err(wgpu::PollError::Timeout) => device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: Some(idx),
+                    timeout: Some(BG_SUBMIT_NACHLAUF),
+                })
+                .and(Err(wgpu::PollError::Timeout)),
+            anders => anders,
+        };
         self.freigeben();
         match poll {
             Ok(_) => Ok(ms),

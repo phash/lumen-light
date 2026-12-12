@@ -123,6 +123,13 @@ impl ExportRenderer {
             .store(edge.map_or(0, |e| e.max(1)), Ordering::Relaxed);
     }
 
+    /// Nur Tests (Review r1 GPU-2/9): die naechsten `n` GPU-Anlagen
+    /// (Fenster, Vorpass-Texturen, Readback-Puffer) melden `OutOfMemory`.
+    #[doc(hidden)]
+    pub fn __fail_next_alloc(&self, n: u32) {
+        self.dev.__fail_next_alloc(n);
+    }
+
     /// Nur Diagnose: ganze Quelle statt Quellfenster hochladen.
     #[doc(hidden)]
     pub fn __full_window(&self, on: bool) {
@@ -215,7 +222,9 @@ impl ExportRenderer {
             };
             let kachel = match self.kachel(gpu, src, &params, r, stop, &mut stats) {
                 Ok(k) => k,
-                Err(GpuError::OutOfMemory(_)) if teilbar => {
+                // Speichermangel oder Fenster ueber dem Texturlimit (Review
+                // r1 GPU-2): mit kleineren Kacheln weiter.
+                Err(GpuError::OutOfMemory(_) | GpuError::TextureTooLarge { .. }) if teilbar => {
                     let teile = halbieren(t);
                     gesamt += teile.len() as u32 - 1;
                     for k in teile.into_iter().rev() {
@@ -289,7 +298,13 @@ impl ExportRenderer {
         stop: &dyn Fn() -> bool,
         stats: &mut ExportStats,
     ) -> Result<Vec<u16>, GpuError> {
-        let fenster = SourceTexture::upload(gpu, &ausschnitt(src, r.window))?;
+        // Im OOM-Bereich (Review r1 GPU-2): ein OOM des Fenster-Uploads wird
+        // `OutOfMemory` (Halbieren) statt eines unbehandelten Fehlers.
+        let teil = ausschnitt(src, r.window);
+        let fenster = self
+            .dev
+            .anlegen(gpu, || SourceTexture::upload(gpu, &teil))??;
+        drop(teil);
         let messen = sperre(&self.ns_override).is_empty();
         let mut erster_fehler: Option<GpuError> = None;
         let sched = &self.sched;
@@ -318,10 +333,12 @@ impl ExportRenderer {
                     }
                 })?;
         if let Some(e) = erster_fehler {
-            return Err(e);
+            // Geraeteverlust gewinnt vor dem Fehlertext des Schedulers
+            // (Review r1 GPU-5 b).
+            return Err(gpu.check_lost().err().unwrap_or(e));
         }
         stats.predicted_ms.push(KOPIE_MS);
-        lies_rgb16(gpu, sched, &tex, stop)
+        lies_rgb16(gpu, &self.dev, sched, &tex, stop)
     }
 }
 
@@ -497,6 +514,7 @@ pub fn half_to_u16(bits: u16) -> u16 {
 /// ihn auf diesem Thread und liefert RGB16 (Alpha faellt weg).
 fn lies_rgb16(
     gpu: &Gpu,
+    dev: &Developer,
     sched: &GpuScheduler,
     tex: &wgpu::Texture,
     stop: &dyn Fn() -> bool,
@@ -505,12 +523,15 @@ fn lies_rgb16(
     let row = w * 8;
     let padded =
         row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-    let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("export-readback"),
-        size: u64::from(padded) * u64::from(h),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
+    // Im OOM-Bereich (Review r1 GPU-2).
+    let buffer = dev.anlegen(gpu, || {
+        gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("export-readback"),
+            size: u64::from(padded) * u64::from(h),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+    })?;
     let mut encoder = gpu
         .device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -528,7 +549,9 @@ fn lies_rgb16(
         },
         tex.size(),
     );
-    sched.submit_background_or_stop(&gpu.device, &gpu.queue, encoder.finish(), KOPIE_MS, stop)?;
+    sched
+        .submit_background_or_stop(&gpu.device, &gpu.queue, encoder.finish(), KOPIE_MS, stop)
+        .map_err(|e| gpu.check_lost().err().unwrap_or(e))?;
     let slice = buffer.slice(..);
     let (stx, srx) = mpsc::channel();
     slice.map_async(wgpu::MapMode::Read, move |r| {
