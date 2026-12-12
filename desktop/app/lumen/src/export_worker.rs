@@ -11,7 +11,7 @@
 //! mit Begleitdatei (`start_state`, dieselbe Regel wie der Editor, E14) →
 //! `params_for_state` (Rauschmodell schaetzt `ExportRenderer` auf der ganzen
 //! Quelle, `estimate_noise(voll, 2)`) → `ExportRenderer::render` (jeder Pass
-//! ueber den `GpuScheduler`) → `resize_to` → `encode` → `write_new`.
+//! ueber den `GpuScheduler`) → `resize_to` → `encode` → `write_new_in`.
 //!
 //! Hoechstens 2 Bilder in der Pipeline: der Decode-Thread dekodiert das
 //! naechste Bild, waehrend `lumen-export` das aktuelle rendert, und gibt es
@@ -30,8 +30,8 @@ use lumen_catalog::events::StoredSidecar;
 use lumen_core::edit_state::ImageEditState;
 use lumen_core::sched::CpuBudget;
 use lumen_export::{
-    ExportError, ExportMeta, ExportOptions, MetaMode, encode, resize_to, stem_of, target_dir,
-    write_new,
+    DirMode, ExportError, ExportMeta, ExportOptions, MetaMode, Target, encode, resize_to, stem_of,
+    target_dir, write_new_in,
 };
 use lumen_gpu::{ExportRenderer, Gpu, GpuError, GpuScheduler, NoiseModel};
 use lumen_raw::{
@@ -272,8 +272,9 @@ struct Umgebung {
     data_dir: Option<PathBuf>,
 }
 
-/// Fehlertext, wenn der Export-Thread abgestuerzt ist.
-const ERR_THREAD_PANIC: &str = "lumen-export abgestuerzt";
+/// Fehlertext, wenn der Export-Thread abgestuerzt ist (Detail in
+/// `export-errors`, daher aus `strings.rs`).
+const ERR_THREAD_PANIC: &str = crate::strings::EXPORT_ERR_THREAD_PANIC;
 
 impl ExportWorker {
     /// Startet `lumen-export`. `gpu` = `share()` des App-`Gpu`, `sched` =
@@ -678,13 +679,34 @@ fn stapel_ausfuehren(
     out_dirs
 }
 
-/// Liegt `dir` unter einer erkannten Kartenwurzel?
+/// Kanonischer Pfad ueber den naechsten existierenden Vorfahren: `Export/`
+/// neben dem Original gibt es vor dem ersten Export noch nicht, der Ordner
+/// des Originals aber schon (Symlinks aufgeloest). `None`, wenn kein
+/// Vorfahr existiert.
+fn kanonisch_ueber_vorfahr(dir: &Path) -> Option<PathBuf> {
+    let mut rest: Vec<&std::ffi::OsStr> = Vec::new();
+    let mut cur = dir;
+    loop {
+        if let Ok(k) = std::fs::canonicalize(cur) {
+            return Some(rest.iter().rev().fold(k, |p, c| p.join(c)));
+        }
+        rest.push(cur.file_name()?);
+        cur = cur.parent()?;
+    }
+}
+
+/// Liegt `dir` unter einer erkannten Kartenwurzel? Lexikalisch und
+/// kanonisch (Symlink bzw. andere Schreibweise unter Windows), verglichen
+/// wie `own_writes::same_key` (N6 A47).
 fn auf_karte(dir: &Path, card_roots: &[PathBuf]) -> bool {
-    let kanon = std::fs::canonicalize(dir).ok();
+    use lumen_catalog::own_writes::same_key;
+    let kanon = kanonisch_ueber_vorfahr(dir).map(|d| same_key(&d));
+    let lexikalisch = same_key(dir);
     card_roots.iter().any(|root| {
-        dir.starts_with(root)
+        lexikalisch.starts_with(same_key(root))
             || std::fs::canonicalize(root)
                 .ok()
+                .map(|r| same_key(&r))
                 .zip(kanon.as_ref())
                 .is_some_and(|(r, d)| d.starts_with(r))
     })
@@ -704,6 +726,11 @@ fn vorbereiten(
     // Original auf der Karte liegt selbst auf der Karte.
     if auf_karte(&dir, card_roots) {
         return Err(ExportError::OnCard);
+    }
+    // Fester Ordner fehlt (Laufwerk abgezogen): nie still anlegen, sonst
+    // landen die Dateien unter dem leeren Mountpunkt (Review Minor 7).
+    if matches!(opts.target, Target::Folder(_)) && !dir.is_dir() {
+        return Err(ExportError::TargetMissing(dir));
     }
     if let Some((state, bild, noise, meta)) = &item.live {
         return Ok(Vorbereitet {
@@ -819,11 +846,16 @@ fn bild_exportieren(
             return Err(e.clone());
         }
     }
-    write_new(
+    let mode = match opts.target {
+        Target::BesideOriginal => DirMode::Create,
+        Target::Folder(_) => DirMode::MustExist,
+    };
+    write_new_in(
         &v.dir,
         &stem_of(&item.path),
         opts.format.extension(),
         &bytes,
+        mode,
     )
 }
 
@@ -952,6 +984,29 @@ impl ExportJobs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Original ueber einen Symlink auf die Karte erreicht: `Export/` gibt es
+    /// noch nicht, trotzdem gilt das Ziel als Karte (N8 Review Minor 3).
+    #[cfg(unix)]
+    #[test]
+    fn karte_ueber_symlink_erkannt() {
+        let basis = std::env::temp_dir().join(format!("lumen-n8-karte-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&basis);
+        let karte = basis.join("NIKON");
+        std::fs::create_dir_all(karte.join("DCIM")).unwrap();
+        std::fs::write(karte.join("DCIM/a.jpg"), b"x").unwrap();
+        let link = basis.join("karte-link");
+        std::os::unix::fs::symlink(&karte, &link).unwrap();
+        let original = link.join("DCIM/a.jpg");
+        let ziel = target_dir(&original, &lumen_export::Target::BesideOriginal);
+        assert!(!ziel.exists());
+        assert!(auf_karte(&ziel, std::slice::from_ref(&karte)));
+        // Ordner neben der Karte: kein Treffer.
+        let fremd = basis.join("fotos/Export");
+        std::fs::create_dir_all(basis.join("fotos")).unwrap();
+        assert!(!auf_karte(&fremd, std::slice::from_ref(&karte)));
+        std::fs::remove_dir_all(&basis).unwrap();
+    }
 
     #[test]
     fn jobs_sammeln_fehler_hinweise_und_ende() {

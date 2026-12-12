@@ -270,6 +270,10 @@ pub fn error_text(e: &ExportError) -> String {
         ExportError::NotWritable(dir) => {
             mit(strings::EXPORT_ERR_NOT_WRITABLE, &dir.display().to_string())
         }
+        ExportError::TargetMissing(dir) => mit(
+            strings::EXPORT_ERR_TARGET_MISSING,
+            &dir.display().to_string(),
+        ),
         ExportError::Encode(d) => mit(strings::EXPORT_ERR_ENCODE, d),
         ExportError::Offline => strings::EXPORT_ERR_OFFLINE.to_owned(),
         ExportError::OnCard => strings::EXPORT_ERR_ON_CARD.to_owned(),

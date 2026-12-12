@@ -254,6 +254,21 @@ fn ohne_auswahl_aktives_bild() {
     assert!(s.items[0][0].live.is_none());
 }
 
+/// Spec „Einstieg“ (Review Minor 2): ohne Auswahl und ohne aktives Bild ist
+/// Strg+E bzw. der Menuepunkt aus; mit aktivem Bild an.
+#[test]
+fn strg_e_bibliothek_ohne_bild_inaktiv() {
+    let mut leer = mit(0, HashMap::new(), None);
+    assert!(leer.l.a().library().active().is_none());
+    assert!(!leer.l.a().command_env().export);
+    assert_eq!(leer.l.app().dispatch(cmd::FILE_EXPORT), None);
+    strg_e(&mut leer.l);
+    assert!(leer.l.a().export_dialog().is_none());
+    let m = mit(2, HashMap::new(), None);
+    assert!(m.l.a().library().selection().ids().is_empty());
+    assert!(m.l.a().command_env().export, "aktives Bild");
+}
+
 /// Ledger Task 9 Punkt 1: das offene Bild geht live in den Stapel (erst mit
 /// vollem Bild), andere Bilder holen ihren Katalogstand erst nach dem
 /// Autosave-Flush (`upsert_edit` vor `load_edit`).
@@ -700,6 +715,167 @@ fn beenden_fragt_bei_laufendem_export() {
     m.l.klick_id(ids::EXPORT_QUIT_ANYWAY);
     m.l.laufen(1);
     assert_eq!(m.export.0.lock().unwrap().cancelled, vec![job]);
+}
+
+/// N8 I3: ein bestaetigter Stapel, der noch auf den Katalogstand bzw. das
+/// Vollbild wartet, steht als „Export wartet“ in der Jobleiste (mit
+/// Abbrechen) und haelt das Beenden mit der Rueckfrage auf.
+#[test]
+fn wartender_export_sichtbar_und_beenden_fragt() {
+    let mut m = mit(2, HashMap::new(), None);
+    strg_e(&mut m.l);
+    m.l.klick_id(ids::EXPORT_CONFIRM);
+    m.l.laufen(1);
+    assert_eq!(m.l.a().export_waiting(), 1);
+    assert!(gestartet(&m.export).is_empty(), "wartet auf load_edit");
+    assert!(m.l.gibt(ids::JOB_BAR));
+    assert_eq!(m.l.text(&ids::export_waiting(1)), "Export wartet 0/1");
+    // Beenden fragt, obwohl der Export-Thread noch nichts hat.
+    m.l.app().dispatch(cmd::FILE_QUIT);
+    m.l.laufen(1);
+    assert!(m.l.gibt(ids::EXPORT_QUIT_DIALOG));
+    assert!(m.l.hat_text("Export läuft (0 / 1). Beenden bricht ihn ab."));
+    m.l.klick_id(ids::EXPORT_QUIT_CANCEL);
+    m.l.laufen(1);
+    assert_eq!(m.l.a().export_waiting(), 1, "weiter warten");
+    // Abbrechen in der Jobleiste verwirft den Stapel; eine spaete Antwort
+    // startet nichts.
+    m.l.klick_id(&ids::export_waiting_cancel(1));
+    m.l.laufen(1);
+    assert_eq!(m.l.a().export_waiting(), 0);
+    assert!(!m.l.gibt(&ids::export_waiting(1)));
+    antworte_edit(&mut m.l, 1);
+    m.l.laufen(1);
+    assert!(gestartet(&m.export).is_empty());
+    // „Trotzdem beenden“ verwirft wartende Stapel.
+    strg_e(&mut m.l);
+    m.l.klick_id(ids::EXPORT_CONFIRM);
+    m.l.laufen(1);
+    assert_eq!(m.l.a().export_waiting(), 1);
+    m.l.app().dispatch(cmd::FILE_QUIT);
+    m.l.laufen(1);
+    m.l.klick_id(ids::EXPORT_QUIT_ANYWAY);
+    m.l.laufen(1);
+    assert_eq!(m.l.a().export_waiting(), 0);
+}
+
+/// N8 I3 im Editor: Strg+E direkt nach dem Oeffnen (Vollbild fehlt noch).
+#[test]
+fn wartender_export_im_editor_sichtbar() {
+    let d = TempDir::new("n8-export-wartet-editor");
+    let mut m = mit(1, echte_zeilen(d.path(), &[1]), None);
+    im_editor(&mut m.l, 1);
+    m.l.app().__forget_full_image();
+    strg_e(&mut m.l);
+    m.l.klick_id(ids::EXPORT_CONFIRM);
+    m.l.laufen(1);
+    assert_eq!(m.l.a().export_waiting(), 1, "wartet auf das Vollbild");
+    assert_eq!(m.l.a().view(), MainView::Editor);
+    assert_eq!(m.l.text(&ids::export_waiting(1)), "Export wartet 0/1");
+    m.l.app().dispatch(cmd::FILE_QUIT);
+    m.l.laufen(1);
+    assert!(m.l.gibt(ids::EXPORT_QUIT_DIALOG));
+}
+
+/// Review Minor 1: endet ein neuer Stapel, verschwindet die Meldung eines
+/// aelteren mit Fehlern nicht still; sie erscheint nach dem Schliessen der
+/// neueren. Reine Erfolgsmeldungen aelterer Stapel schliessen weiter.
+#[test]
+fn aeltere_fehlermeldung_bleibt() {
+    let mut m = mit(2, HashMap::new(), None);
+    let erster = ein_export(&mut m);
+    strg_e(&mut m.l);
+    m.l.klick_id(ids::EXPORT_CONFIRM);
+    m.l.laufen(1);
+    antworte_edit(&mut m.l, 1);
+    m.l.laufen(1);
+    assert_eq!(gestartet(&m.export).len(), 2);
+    let zweiter = ExportJobId(2);
+    m.export.push(ExportEvent::ItemFailed {
+        job: erster,
+        path: PathBuf::from("/fotos/b1.jpg"),
+        error: ExportError::DiskFull,
+    });
+    m.export.push(ExportEvent::Finished {
+        job: erster,
+        done: 0,
+        failed: 1,
+        out_dirs: Vec::new(),
+        cancelled: false,
+    });
+    m.l.laufen(1);
+    m.export.push(ExportEvent::Finished {
+        job: zweiter,
+        done: 1,
+        failed: 0,
+        out_dirs: vec![PathBuf::from("/fotos/Export")],
+        cancelled: false,
+    });
+    m.l.laufen(1);
+    assert!(
+        m.l.a().export_jobs().get(erster).is_some(),
+        "Fehlerbericht weg"
+    );
+    assert_eq!(m.l.text(ids::EXPORT_DONE), "1 Bild exportiert");
+    m.l.klick_id(ids::EXPORT_DONE_CLOSE);
+    m.l.laufen(1);
+    assert_eq!(m.l.text(ids::EXPORT_DONE), "0 exportiert, 1 Fehler");
+    m.l.klick_id(ids::EXPORT_DONE);
+    m.l.laufen(1);
+    assert!(m.l.hat_text("/fotos/b1.jpg – Kein Platz mehr am Ziel"));
+    // Erfolgsmeldung eines aelteren Stapels schliesst beim naechsten Ende.
+    let mut e = mit(2, HashMap::new(), None);
+    let a = ein_export(&mut e);
+    strg_e(&mut e.l);
+    e.l.klick_id(ids::EXPORT_CONFIRM);
+    e.l.laufen(1);
+    antworte_edit(&mut e.l, 1);
+    e.l.laufen(1);
+    for job in [a, ExportJobId(2)] {
+        e.export.push(ExportEvent::Finished {
+            job,
+            done: 1,
+            failed: 0,
+            out_dirs: Vec::new(),
+            cancelled: false,
+        });
+        e.l.laufen(1);
+    }
+    assert!(e.l.a().export_jobs().get(a).is_none());
+}
+
+/// Review Minor 8: ein vorzeitig abgebrochener Stapel meldet sich nicht wie
+/// ein erfolgreicher; Abbruch nach dem letzten Bild schon.
+#[test]
+fn abbruch_meldet_abgebrochen() {
+    let mut m = mit(2, HashMap::new(), None);
+    let job = ein_export(&mut m);
+    m.export.push(ExportEvent::Progress(ExportProgress {
+        job,
+        done: 3,
+        total: 12,
+        failed: 0,
+    }));
+    m.export.push(ExportEvent::Finished {
+        job,
+        done: 3,
+        failed: 0,
+        out_dirs: vec![PathBuf::from("/fotos/Export")],
+        cancelled: true,
+    });
+    m.l.laufen(1);
+    assert_eq!(
+        m.l.text(ids::EXPORT_DONE),
+        "Abgebrochen: 3 von 12 exportiert"
+    );
+    assert_eq!(
+        lumen::library::job_bar::export_done_text(3, 1, 12, true),
+        "Abgebrochen: 3 von 12 exportiert, 1 Fehler"
+    );
+    assert_eq!(
+        lumen::library::job_bar::export_done_text(12, 0, 12, true),
+        "12 Bilder exportiert"
+    );
 }
 
 // ----- Test-IDs -----

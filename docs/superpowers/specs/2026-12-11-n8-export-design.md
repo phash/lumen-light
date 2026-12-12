@@ -328,3 +328,19 @@ Darstellung, Verkleinerungs-Implementierung (Zeit messen), 16-bit-Toleranz der K
 - **E15** Fester Zielordner auf einer erkannten Karte wird im Dialog abgelehnt (N6 A47).
 - **E16** Detail-Stufen (Schaerfen, Klarheit, lokaler Kontrast, Entrauschen) sind im verkleinerten
   Export schwaecher als in der Vorschau, wie heute im Web (Desktop-Spec 11); keine Korrektur in N8.
+
+## Nachtrag Final-Review (2026-12-12)
+
+- **E17** (Ruling Final-Review I1) Ordner namens `Export` (`lumen_export::EXPORT_DIR`) unterhalb einer
+  Katalog-Wurzel betreten Import, Watcher und Abgleich nie: Exporte kommen nie von selbst in den
+  Katalog. Eine Wurzel, die selbst so heisst, wird normal importiert.
+- **E18** Ein bestaetigter Stapel, der noch auf Vollbild bzw. Katalogstand wartet, steht als
+  „Export wartet 0/n“ (mit Abbrechen) in der Jobleiste und zaehlt fuer die Beenden-Rueckfrage.
+- **E19** Ein fehlender fester Zielordner wird nie angelegt; das Bild scheitert mit „Zielordner
+  nicht gefunden“. `Export/` neben dem Original wird weiter bei Bedarf angelegt.
+- **E20** Letzter Schreib-Rueckfall (weder `RENAME_NOREPLACE` noch harter Link): Endname per
+  `create_new` als leerer Platzhalter, dann `rename` der fertigen Temp-Datei darueber. Der Inhalt
+  erscheint nie halb; stirbt der Prozess genau zwischen beiden Aufrufen, bleibt eine leere Datei
+  unter dem Endnamen (ganz atomar geht es auf solchen Dateisystemen nicht).
+- **E21** Eigene Temp-Dateien (`.<stamm>.<hex>.lumen-tmp`) aelter als 1 h raeumt der naechste Export
+  in denselben Ordner (einmal je Prozess und Ordner).

@@ -290,6 +290,8 @@ struct ExportRows {
 /// Bestaetigter Export, der noch auf Zeilen, Katalogstaende oder das volle
 /// Bild wartet (Reihenfolge der Bilder bleibt).
 struct PendingExport {
+    /// Laufende Nummer (Jobleiste `export-waiting-{n}`).
+    seq: u64,
     opts: lumen_export::ExportOptions,
     entries: Vec<PendingEntry>,
 }
@@ -544,8 +546,11 @@ pub struct LumenApp<R: Renderer> {
     export_request: Option<ExportRequest>,
     /// Zeilen fuer Dialog und wartende Stapel.
     export_rows: ExportRows,
-    /// Bestaetigte Exporte, die noch warten.
+    /// Bestaetigte Exporte, die noch warten (Jobleiste „Export wartet“,
+    /// Beenden-Rueckfrage, N8 I3).
     export_pending: Vec<PendingExport>,
+    /// Naechste Nummer eines wartenden Stapels.
+    export_pending_seq: u64,
     /// Offene Liste `export-errors` dieses Stapels.
     export_result: Option<ExportJobId>,
 }
@@ -786,6 +791,7 @@ impl<R: Renderer> LumenApp<R> {
             export_request: None,
             export_rows: ExportRows::default(),
             export_pending: Vec::new(),
+            export_pending_seq: 1,
             export_result: None,
         };
         if deps.restarted.is_some() {
@@ -876,7 +882,13 @@ impl<R: Renderer> LumenApp<R> {
             export: self.export.is_some()
                 && match self.view {
                     MainView::Editor => stage == Stage::Editable,
-                    MainView::Library => self.library.is_open() && !self.library.ids().is_empty(),
+                    // Spec N8 „Einstieg“: Auswahl, sonst aktives Bild,
+                    // ohne beides deaktiviert.
+                    MainView::Library => {
+                        self.library.is_open()
+                            && (!self.library.selection().ids().is_empty()
+                                || self.library.active().is_some())
+                    }
                 },
         }
     }
@@ -3466,7 +3478,10 @@ impl<R: Renderer> LumenApp<R> {
                 })
                 .collect(),
         };
+        let seq = self.export_pending_seq;
+        self.export_pending_seq += 1;
         self.export_pending.push(PendingExport {
+            seq,
             opts: d.opts,
             entries,
         });
@@ -3659,6 +3674,20 @@ impl<R: Renderer> LumenApp<R> {
         self.export_pending.len()
     }
 
+    /// Wartende Stapel fuer die Jobleiste: (Nummer, Bilder).
+    fn export_waiting_bar(&self) -> Vec<(u64, u64)> {
+        self.export_pending
+            .iter()
+            .map(|p| (p.seq, p.entries.len() as u64))
+            .collect()
+    }
+
+    /// Wartenden Stapel verwerfen (Jobleiste „Abbrechen“); spaete Antworten
+    /// auf seine `load_edit` finden ihn nicht mehr und verfallen.
+    pub fn cancel_waiting_export(&mut self, seq: u64) {
+        self.export_pending.retain(|p| p.seq != seq);
+    }
+
     /// Offene Liste `export-errors` (Tests).
     pub fn export_result_open(&self) -> Option<ExportJobId> {
         self.export_result
@@ -3714,7 +3743,13 @@ impl<R: Renderer> LumenApp<R> {
         if !self.export_quit_ask {
             return None;
         }
-        Some(self.export_jobs.open_progress().unwrap_or((0, 0)))
+        let (mut d, mut t) = self.export_jobs.open_progress().unwrap_or((0, 0));
+        // Wartende Stapel zaehlen mit (0 bearbeitet), N8 I3.
+        for p in &self.export_pending {
+            t += p.entries.len() as u64;
+        }
+        d = d.min(t);
+        Some((d, t))
     }
 
     /// Rueckfrage bestaetigt: alle offenen Stapel abbrechen und beenden.
@@ -3725,6 +3760,7 @@ impl<R: Renderer> LumenApp<R> {
         for id in offen {
             self.cancel_export(id);
         }
+        self.export_pending.clear();
         self.begin_quit();
     }
 
@@ -3769,26 +3805,36 @@ impl<R: Renderer> LumenApp<R> {
             fertig |= matches!(ev, crate::export_worker::ExportEvent::Finished { .. });
             self.export_jobs.on_event(ev);
         }
-        // Hoechstens eine Ende-Meldung: aeltere fertige Stapel schliessen
-        // (ausser dem, dessen Liste gerade offen ist).
+        // Eine Ende-Meldung zur Zeit (die neueste): aeltere fertige Stapel
+        // schliessen, aber nur reine Erfolgsmeldungen. Meldungen mit Fehlern,
+        // Hinweisen oder Abbruch bleiben und erscheinen nach dem Schliessen
+        // der neueren (Review Minor 1); ebenso der Stapel mit offener Liste.
         if fertig {
             let fertige: Vec<ExportJobId> = self
                 .export_jobs
                 .jobs()
                 .iter()
-                .filter(|j| j.finished)
+                .filter(|j| j.finished && !export_needs_attention(j))
                 .map(|j| j.progress.job)
                 .collect();
-            if let Some((_, alt)) = fertige.split_last() {
-                for id in alt {
-                    if self.export_result != Some(*id) {
-                        self.export_jobs.dismiss(*id);
-                    }
+            let neuester = self
+                .export_jobs
+                .jobs()
+                .iter()
+                .rev()
+                .find(|j| j.finished)
+                .map(|j| j.progress.job);
+            for id in fertige {
+                if Some(id) != neuester && self.export_result != Some(id) {
+                    self.export_jobs.dismiss(id);
                 }
             }
         }
         // Export inzwischen fertig: die Rueckfrage erledigt sich.
-        if self.export_quit_ask && self.export_jobs.open_progress().is_none() {
+        if self.export_quit_ask
+            && self.export_jobs.open_progress().is_none()
+            && self.export_pending.is_empty()
+        {
             self.export_quit_ask = false;
             self.begin_quit();
         }
@@ -3824,7 +3870,8 @@ impl<R: Renderer> LumenApp<R> {
         // Fehler“); die Rueckfrage zeichnet Task 9.
         if !self.export_quit_confirmed
             && *self.quit.phase() == crate::lifecycle::QuitPhase::Idle
-            && self.export.as_ref().is_some_and(|e| e.running())
+            && (self.export.as_ref().is_some_and(|e| e.running())
+                || !self.export_pending.is_empty())
         {
             self.export_quit_ask = true;
             return;
@@ -5544,6 +5591,18 @@ impl<R: Renderer> PanelHost for LumenApp<R> {
 /// Regler, deren Tasten-Gesten in den Drag-Proxy rendern: Masken
 /// (lokale Werte, Weiche), Geometrie (Begradigen, Objektiv) und die drei
 /// Entrauschen-Regler (Entrauschen-Ziehbild, Ruling 15).
+/// Ende-Meldung, die nicht still verschwinden darf: Fehler, Hinweise
+/// (Liste `export-errors`) oder vorzeitiger Abbruch (Review Minor 1).
+fn export_needs_attention(j: &crate::export_worker::ExportJob) -> bool {
+    let p = &j.progress;
+    p.failed > 0
+        || !j.failures.is_empty()
+        || j.notes
+            .iter()
+            .any(|n| export_dialog::hint_text(n).is_some())
+        || (j.cancelled && p.done + p.failed < p.total)
+}
+
 fn is_key_drag_param(p: &str) -> bool {
     p == param::STRAIGHTEN
         || lens_partial(p, 0.0).is_some()
@@ -5766,8 +5825,9 @@ impl<R: Renderer> LumenApp<R> {
     fn draw_editor_job_bar(&mut self, ui: &mut egui::Ui) {
         let laufend: Vec<crate::export_worker::ExportProgress> =
             self.export_jobs.open().map(|j| j.progress).collect();
+        let wartend = self.export_waiting_bar();
         let fertig = self.export_done_job().cloned();
-        if laufend.is_empty() && fertig.is_none() {
+        if laufend.is_empty() && wartend.is_empty() && fertig.is_none() {
             return;
         }
         let (out, aktion) = egui::Panel::bottom("lumen-export-bar")
@@ -5779,11 +5839,14 @@ impl<R: Renderer> LumenApp<R> {
                     .inner_margin(egui::Margin::symmetric(16, 4)),
             )
             .show(ui, |ui| {
-                job_bar::show(ui, std::iter::empty(), &laufend, fertig.as_ref())
+                job_bar::show(ui, std::iter::empty(), &laufend, &wartend, fertig.as_ref())
             })
             .inner;
         for j in out.export {
             self.cancel_export(j);
+        }
+        for n in out.waiting {
+            self.cancel_waiting_export(n);
         }
         if let (Some(a), Some(j)) = (aktion, fertig) {
             self.on_export_done(j.progress.job, a);
@@ -5813,13 +5876,16 @@ impl<R: Renderer> LumenApp<R> {
         let mut notiz_aus = banners::BannerOutput::default();
         let export_laufend: Vec<crate::export_worker::ExportProgress> =
             self.export_jobs.open().map(|j| j.progress).collect();
+        let export_wartend = self.export_waiting_bar();
         let export_fertig = self.export_done_job().cloned();
         let mut export_abbruch = Vec::new();
+        let mut wartend_abbruch = Vec::new();
         let mut export_aktion = None;
         let lib = &mut self.library;
         if offen
             && (lib.jobs().next().is_some()
                 || !export_laufend.is_empty()
+                || !export_wartend.is_empty()
                 || export_fertig.is_some())
         {
             egui::Panel::bottom("lumen-job-bar")
@@ -5831,10 +5897,16 @@ impl<R: Renderer> LumenApp<R> {
                         .inner_margin(egui::Margin::symmetric(16, 4)),
                 )
                 .show(ui, |ui| {
-                    let (out, a) =
-                        job_bar::show(ui, lib.jobs(), &export_laufend, export_fertig.as_ref());
+                    let (out, a) = job_bar::show(
+                        ui,
+                        lib.jobs(),
+                        &export_laufend,
+                        &export_wartend,
+                        export_fertig.as_ref(),
+                    );
                     job_abbruch = out.catalog;
                     export_abbruch = out.export;
+                    wartend_abbruch = out.waiting;
                     export_aktion = a;
                 });
         }
@@ -5997,6 +6069,9 @@ impl<R: Renderer> LumenApp<R> {
         }
         for j in export_abbruch {
             self.cancel_export(j);
+        }
+        for n in wartend_abbruch {
+            self.cancel_waiting_export(n);
         }
         if let (Some(a), Some(j)) = (export_aktion, &export_fertig) {
             self.on_export_done(j.progress.job, a);

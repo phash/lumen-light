@@ -577,6 +577,16 @@ pub fn export_job_cancel(id: crate::export_worker::ExportJobId) -> String {
     format!("export-job-cancel-{}", id.0)
 }
 
+/// Bestaetigter, noch wartender Export-Stapel in der Jobleiste (N8 I3,
+/// Builder-ID); `n` = laufende Nummer des wartenden Stapels.
+pub fn export_waiting(n: u64) -> String {
+    format!("export-waiting-{n}")
+}
+
+pub fn export_waiting_cancel(n: u64) -> String {
+    format!("export-waiting-cancel-{n}")
+}
+
 /// Alle erzeugten Bibliotheks-IDs mit Beispielwert 7 (bzw. jedem Label),
 /// fuer die Eindeutigkeits- und Web-Pruefung in `tests/ui_ids.rs`.
 pub fn library_generated_examples() -> Vec<String> {
@@ -617,6 +627,8 @@ pub fn library_generated_examples() -> Vec<String> {
         card_group("2026-12-04"),
         export_job(crate::export_worker::ExportJobId(7)),
         export_job_cancel(crate::export_worker::ExportJobId(7)),
+        export_waiting(7),
+        export_waiting_cancel(7),
     ];
     v.extend(ColorLabel::ALL.map(filter_label));
     for p in [tile_prefix(i), row_prefix(i), BATCH_PREFIX.to_owned()] {

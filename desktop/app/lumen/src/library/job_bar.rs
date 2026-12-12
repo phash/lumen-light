@@ -7,7 +7,9 @@
 //! derselben Leiste: „Export 5/12“ (`export-job-{n}`) mit „Abbrechen“
 //! (`export-job-cancel-{n}`); ein fertiger Stapel als Meldung
 //! `export-done` („12 Bilder exportiert“ mit „Ordner öffnen“ bzw.
-//! „12 exportiert, 1 Fehler“, Klick zeigt die Liste).
+//! „12 exportiert, 1 Fehler“, Klick zeigt die Liste). Bestaetigte Stapel,
+//! die noch auf Vollbild bzw. Katalogstand warten: „Export wartet 0/12“
+//! (`export-waiting-{n}`, `export-waiting-cancel-{n}`).
 
 use egui::accesskit::Role;
 use egui::{ProgressBar, RichText, Ui};
@@ -57,8 +59,39 @@ pub fn export_text(p: &ExportProgress) -> String {
     )
 }
 
-/// „12 Bilder exportiert“ bzw. „12 exportiert, 1 Fehler“.
-pub fn export_done_text(done: u64, failed: u64) -> String {
+/// „Export wartet 0/12“ (bestaetigt, wartet auf Vollbild bzw.
+/// Katalogstand).
+pub fn export_waiting_text(total: u64) -> String {
+    format!(
+        "{} {}{}{}",
+        strings::EXPORT_JOB_WAITING,
+        format_count_de(0),
+        strings::JOB_PROGRESS_SEP,
+        format_count_de(total)
+    )
+}
+
+/// „12 Bilder exportiert“ bzw. „12 exportiert, 1 Fehler“; vorzeitig
+/// abgebrochen „Abgebrochen: 3 von 12 exportiert“ (ggf. „, 1 Fehler“). Ein
+/// Abbruch nach dem letzten Bild zaehlt nicht als Abbruch.
+pub fn export_done_text(done: u64, failed: u64, total: u64, cancelled: bool) -> String {
+    if cancelled && done + failed < total {
+        let mut t = format!(
+            "{}{}{}{}",
+            strings::EXPORT_DONE_CANCELLED_PREFIX,
+            format_count_de(done),
+            strings::EXPORT_DONE_CANCELLED_MID,
+            format_count_de(total)
+        );
+        if failed > 0 {
+            t.push_str(strings::EXPORT_DONE_FAILED_MID);
+            t.push_str(&format_count_de(failed));
+            t.push_str(strings::EXPORT_DONE_FAILED_SUFFIX);
+        } else {
+            t.push_str(strings::EXPORT_DONE_CANCELLED_SUFFIX);
+        }
+        return t;
+    }
     if failed > 0 {
         format!(
             "{}{}{}{}",
@@ -79,6 +112,8 @@ pub fn export_done_text(done: u64, failed: u64) -> String {
 pub struct JobBarOut {
     pub catalog: Vec<JobId>,
     pub export: Vec<ExportJobId>,
+    /// Wartende Export-Stapel (laufende Nummer).
+    pub waiting: Vec<u64>,
 }
 
 /// Was die Ende-Meldung eines Exports ausloest.
@@ -127,12 +162,14 @@ fn line(
 }
 
 /// Zeichnet die Leiste: Katalog-Jobs, dann laufende Export-Stapel, dann
-/// hoechstens eine Ende-Meldung eines Exports (`done`). Ergebnis =
-/// abzubrechende Jobs und die Aktion der Ende-Meldung.
+/// wartende Export-Stapel (`waiting` = (Nummer, Bilder)), dann hoechstens
+/// eine Ende-Meldung eines Exports (`done`). Ergebnis = abzubrechende Jobs
+/// und die Aktion der Ende-Meldung.
 pub fn show<'a>(
     ui: &mut Ui,
     jobs: impl Iterator<Item = &'a JobProgress>,
     export: &[ExportProgress],
+    waiting: &[(u64, u64)],
     done: Option<&ExportJob>,
 ) -> (JobBarOut, Option<DoneAction>) {
     let mut out = JobBarOut::default();
@@ -163,6 +200,18 @@ pub fn show<'a>(
                 out.export.push(p.job);
             }
         }
+        for &(n, total) in waiting {
+            let cancel = ids::export_waiting_cancel(n);
+            if line(
+                ui,
+                &export_waiting_text(total),
+                (0, total),
+                &ids::export_waiting(n),
+                Some(cancel.as_str()),
+            ) {
+                out.waiting.push(n);
+            }
+        }
         if let Some(j) = done {
             aktion = export_done(ui, j);
         }
@@ -177,7 +226,12 @@ pub fn show<'a>(
 /// Zielordner; „Schließen“.
 fn export_done(ui: &mut Ui, j: &ExportJob) -> Option<DoneAction> {
     let mut out = None;
-    let text = export_done_text(j.progress.done, j.progress.failed);
+    let text = export_done_text(
+        j.progress.done,
+        j.progress.failed,
+        j.progress.total,
+        j.cancelled,
+    );
     let farbe = if j.progress.failed > 0 {
         theme::RED_300
     } else {

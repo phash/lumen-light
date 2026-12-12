@@ -773,6 +773,14 @@ ui_strings! {
     EXPORT_CONFIRM = "Exportieren";
     /// Jobleiste: „Export“ + „ 5/12“.
     EXPORT_JOB = "Export";
+    /// Bestaetigter Stapel wartet (Vollbild, Katalogstand): „Export wartet“ +
+    /// „ 0/12“.
+    EXPORT_JOB_WAITING = "Export wartet";
+    /// Abgebrochen: „Abgebrochen: “ + „3“ + „ von “ + „12“ + „ exportiert“
+    /// (mit Fehlern „ exportiert, “ + „1“ + „ Fehler“).
+    EXPORT_DONE_CANCELLED_PREFIX = "Abgebrochen: ";
+    EXPORT_DONE_CANCELLED_MID = " von ";
+    EXPORT_DONE_CANCELLED_SUFFIX = " exportiert";
     /// Ende: „12“ + „ Bilder exportiert“ bzw. „12“ + „ exportiert, “ + „1“ +
     /// „ Fehler“.
     EXPORT_DONE_ONE = "1 Bild exportiert";
@@ -795,6 +803,7 @@ ui_strings! {
     EXPORT_ERR_IO = "Lese- oder Schreibfehler";
     EXPORT_ERR_DISK_FULL = "Kein Platz mehr am Ziel";
     EXPORT_ERR_NOT_WRITABLE = "Zielordner ist nicht beschreibbar";
+    EXPORT_ERR_TARGET_MISSING = "Zielordner nicht gefunden (Laufwerk nicht verbunden?)";
     EXPORT_ERR_ENCODE = "Datei konnte nicht erzeugt werden";
     EXPORT_ERR_OFFLINE = "Laufwerk nicht verbunden";
     EXPORT_ERR_ON_CARD = "Ziel liegt auf der Speicherkarte";
@@ -802,4 +811,6 @@ ui_strings! {
     EXPORT_ERR_GPU = "Grafikfehler";
     EXPORT_ERR_CANCELLED = "Abgebrochen";
     EXPORT_ERR_INTERNAL = "Interner Fehler";
+    /// Detail zu `EXPORT_ERR_INTERNAL`, wenn der Export-Thread abstuerzt.
+    EXPORT_ERR_THREAD_PANIC = "Export-Thread abgestürzt";
 }

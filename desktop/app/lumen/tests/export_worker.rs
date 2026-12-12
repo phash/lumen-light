@@ -164,6 +164,7 @@ fn stapel_drei_fixtures() {
     let tmp = TempDir::new("export-stapel");
     let jpg = jpeg_nach(&tmp.join("quelle/Verlauf.jpg"));
     let aus = tmp.join("aus");
+    std::fs::create_dir_all(&aus).unwrap();
     let w = worker();
     let quellen = [d7100, s2, jpg];
     let items = quellen.iter().cloned().map(ExportItem::file).collect();
@@ -232,6 +233,7 @@ fn zwei_gleichnamige_in_festen_ordner() {
     let a = jpeg_nach(&tmp.join("a/IMG_0001.jpg"));
     let b = jpeg_nach(&tmp.join("b/IMG_0001.JPG"));
     let aus = tmp.join("aus");
+    std::fs::create_dir_all(&aus).unwrap();
     let w = worker();
     let job = w.start(
         vec![ExportItem::file(a), ExportItem::file(b)],
@@ -254,6 +256,7 @@ fn abbruch_mitten_im_stapel() {
     let tmp = TempDir::new("export-abbruch");
     let jpg = jpeg_nach(&tmp.join("q/a.jpg"));
     let aus = tmp.join("aus");
+    std::fs::create_dir_all(&aus).unwrap();
     let w = worker();
     let job = w.start(
         vec![
@@ -295,6 +298,7 @@ fn platte_voll_bricht_rest_ab() {
         .map(|n| jpeg_nach(&tmp.join(format!("q/{n}.jpg"))))
         .collect();
     let aus = tmp.join("aus");
+    std::fs::create_dir_all(&aus).unwrap();
     let w = worker();
     w.__fail_write(1, ExportError::DiskFull);
     let job = w.start(
@@ -329,6 +333,7 @@ fn begleitdatei_neuer_nur_hinweis() {
     let mut k = EditorState::new().to_edit_state();
     k.adjustments.exposure = 0.5;
     let aus = tmp.join("aus");
+    std::fs::create_dir_all(&aus).unwrap();
     let w = worker();
     let job = w.start(
         vec![
@@ -365,6 +370,7 @@ fn pausiert_bei_interaktion() {
     let sched = GpuScheduler::new(Arc::new(SystemSchedClock::new()));
     sched.on_interaction();
     let w = worker_mit(Arc::clone(&sched));
+    std::fs::create_dir_all(tmp.join("aus")).unwrap();
     let job = w.start(
         quellen.iter().cloned().map(ExportItem::file).collect(),
         opts(Target::Folder(tmp.join("aus"))),
@@ -403,6 +409,7 @@ fn karte_wird_nie_beschrieben() {
     assert!(!karte.join("DCIM/100NIKON/Export").exists());
     // Von der Karte in einen festen Ordner auf der Platte: erlaubt.
     let aus = tmp.join("aus");
+    std::fs::create_dir_all(&aus).unwrap();
     let job = w.start(vec![ExportItem::file(a)], opts(Target::Folder(aus.clone())));
     let ev = bis_fertig(&w, job);
     assert_eq!(finished(&ev).0, 1, "{ev:?}");
@@ -416,6 +423,7 @@ fn offline_wird_uebersprungen() {
     let a = jpeg_nach(&tmp.join("q/a.jpg"));
     let weg = tmp.join("ausgehaengt/b.jpg");
     let aus = tmp.join("aus");
+    std::fs::create_dir_all(&aus).unwrap();
     let w = worker();
     let job = w.start(
         vec![ExportItem::file(weg.clone()), ExportItem::file(a)],
@@ -435,6 +443,7 @@ fn geraeteverlust_ist_fehler_kein_abbruch() {
         .map(|n| jpeg_nach(&tmp.join(format!("q/{n}.jpg"))))
         .collect();
     let aus = tmp.join("aus");
+    std::fs::create_dir_all(&aus).unwrap();
     let w = worker();
     w.__lose_device_after(1);
     let job = w.start(
@@ -479,6 +488,7 @@ fn panik_im_thread_beendet_running() {
         .collect();
     let w = worker();
     w.__panic_at(1);
+    std::fs::create_dir_all(tmp.join("aus")).unwrap();
     let job = w.start(
         quellen.iter().cloned().map(ExportItem::file).collect(),
         opts(Target::Folder(tmp.join("aus"))),
@@ -539,6 +549,7 @@ fn wartenden_stapel_abbrechen_weckt_app() {
         None,
         notify,
     );
+    std::fs::create_dir_all(tmp.join("aus")).unwrap();
     let erster = w.start(
         vec![ExportItem::file(a.clone())],
         opts(Target::Folder(tmp.join("aus"))),
@@ -563,4 +574,23 @@ fn wartenden_stapel_abbrechen_weckt_app() {
     );
     let ev = bis_fertig(&w, erster);
     assert_eq!(finished(&ev).0, 1);
+}
+
+/// Review Minor 7: fehlender fester Zielordner = Fehler je Bild mit Grund,
+/// der Ordner wird nicht angelegt.
+#[test]
+fn fester_ordner_fehlt_nicht_angelegt() {
+    let tmp = TempDir::new("export-ordner-fehlt");
+    let a = jpeg_nach(&tmp.join("q/a.jpg"));
+    let ziel = tmp.join("usb/Bilder");
+    let w = worker();
+    let job = w.start(
+        vec![ExportItem::file(a)],
+        opts(Target::Folder(ziel.clone())),
+    );
+    let ev = bis_fertig(&w, job);
+    let (done, failed, _, _) = finished(&ev);
+    assert_eq!((done, failed), (0, 1), "{ev:?}");
+    assert_eq!(fehler(&ev)[0].1, ExportError::TargetMissing(ziel));
+    assert!(!tmp.join("usb").exists());
 }
