@@ -38,6 +38,15 @@ pub struct GateLimits {
     pub denoise_drag_ms: f64,
     /// Dasselbe auf dem vollen Proxy (einmal beim Loslassen).
     pub denoise_proxy_ms: f64,
+    /// N8: Export eines Bildes, Vorgabe Voll (Decode voll bis Datei
+    /// geschrieben). reference hart, testbox nur Bericht
+    /// (`export_report_only`).
+    pub export_ms: f64,
+    /// `export_ms` nur berichten (`BERICHT export_ms …`, nie Exit 1): testbox.
+    pub export_report_only: bool,
+    /// N8: Frame-Set von `core_p95`, waehrend ein Stapel exportiert wird;
+    /// hart auf beiden Profilen.
+    pub export_bg_core_p95_ms: f64,
     /// `--allow-software`: Software-Adapter oder Geraet ohne Zeitstempel
     /// ueberspringt `core_p95` (nur WARP in der Windows-VM). Ohne Freigabe
     /// ist ein fehlendes `core_p95` ein Fehler (Final-Review N2). Gilt fuer
@@ -52,7 +61,8 @@ impl GateProfile {
     /// N4 (Manuel 1b/2b, E2 = A): `edit_p95` 8,8, `heavy_p95` 9,6,
     /// `heavy_drag_p95` 8 auf beiden Profilen. N5 (Manuel 2, Spike Task 1d):
     /// `detail_p95` 9,6, `denoise_drag_ms` 16, `denoise_proxy_ms` 114 auf
-    /// beiden Profilen.
+    /// beiden Profilen. N8: `export_ms` < 3 000 hart auf reference, auf
+    /// testbox Bericht; `export_bg_core_p95` < 8 hart auf beiden.
     pub fn limits(self) -> GateLimits {
         match self {
             GateProfile::Reference => GateLimits {
@@ -67,6 +77,9 @@ impl GateProfile {
                 detail_p95_ms: 9.6,
                 denoise_drag_ms: 16.0,
                 denoise_proxy_ms: 114.0,
+                export_ms: 3000.0,
+                export_report_only: false,
+                export_bg_core_p95_ms: 8.0,
                 allow_software: false,
             },
             GateProfile::Testbox => GateLimits {
@@ -81,6 +94,9 @@ impl GateProfile {
                 detail_p95_ms: 9.6,
                 denoise_drag_ms: 16.0,
                 denoise_proxy_ms: 114.0,
+                export_ms: 3000.0,
+                export_report_only: true,
+                export_bg_core_p95_ms: 8.0,
                 allow_software: false,
             },
         }
@@ -150,6 +166,14 @@ pub struct BenchResult {
     pub denoise_pass_proxy_ms: Option<f64>,
     /// Dasselbe auf dem Entrauschen-Ziehbild. Nur Diagnose.
     pub denoise_pass_drag_ms: Option<f64>,
+    /// N8: Median Export Vorgabe Voll (Gate `export_ms`).
+    pub export_ms: Option<f64>,
+    /// N8: Median Export Vorgabe Web. Nur Bericht im JSON.
+    pub export_web_ms: Option<f64>,
+    /// N8: `core_p95` unter Export-Last (Gate `export_bg_core_p95`).
+    pub export_bg_core_p95_ms: Option<f64>,
+    /// Grund, wenn die Export-Messung gescheitert ist.
+    pub export_error: Option<String>,
     /// Adapter, auf dem `core_p95` gemessen wurde.
     pub adapter: AdapterSummary,
 }
@@ -361,6 +385,74 @@ pub fn merge_frame_retry(
             l.denoise_proxy_ms,
         ),
         ..first.clone()
+    }
+}
+
+/// N8-Export-Gates (eigener Bericht, `run_gate` haengt ihn an den von
+/// `check_gate`; die Wiederholungen fuer Decode- und Frame-Gates betreffen
+/// ihn nicht). Gleiche SKIP/FEHLER-Regeln wie `core_p95`: Software-Adapter
+/// oder keine Zeitstempel = SKIP nur mit `allow_software`, sonst Fehler;
+/// gescheiterte Messung oder fehlender Wert = Fehler. `export_ms`: reference
+/// hart, testbox `BERICHT` (fehlender Wert bleibt Fehler);
+/// `export_bg_core_p95` hart auf beiden. `export_web_ms` ist nur Bericht im
+/// JSON.
+pub fn check_export(result: &BenchResult, limits: &GateLimits) -> GateReport {
+    let mut r = GateReport::default();
+    let gates = [
+        ("export_ms", result.export_ms, limits.export_ms),
+        (
+            "export_bg_core_p95",
+            result.export_bg_core_p95_ms,
+            limits.export_bg_core_p95_ms,
+        ),
+    ];
+    if let Some(grund) = core_unmessbar(result) {
+        for (name, _, _) in gates {
+            if limits.allow_software {
+                r.skips.push(format!("SKIP {name} ({grund})"));
+            } else {
+                r.failures.push(format!(
+                    "FEHLER {name} fehlt ({grund}, --allow-software nicht gesetzt)"
+                ));
+            }
+        }
+        return r;
+    }
+    if let Some(e) = &result.export_error {
+        for (name, _, _) in gates {
+            r.failures
+                .push(format!("FEHLER {name} fehlt (Export-Messung: {e})"));
+        }
+        return r;
+    }
+    match (limits.export_report_only, result.export_ms) {
+        (true, Some(ms)) => r.reports.push(format!(
+            "BERICHT export_ms {ms:.0} ms (Grenze reference {:.0} ms, hier nur Bericht)",
+            limits.export_ms
+        )),
+        _ => stufe(
+            &mut r.failures,
+            "export_ms",
+            result.export_ms,
+            limits.export_ms,
+        ),
+    }
+    stufe(
+        &mut r.failures,
+        "export_bg_core_p95",
+        result.export_bg_core_p95_ms,
+        limits.export_bg_core_p95_ms,
+    );
+    r
+}
+
+impl GateReport {
+    /// Haengt alle Zeilen von `other` an.
+    pub fn extend(&mut self, other: GateReport) {
+        self.failures.extend(other.failures);
+        self.warnings.extend(other.warnings);
+        self.skips.extend(other.skips);
+        self.reports.extend(other.reports);
     }
 }
 
@@ -819,6 +911,10 @@ mod tests {
             denoise_proxy_ms: Some(90.0),
             denoise_pass_proxy_ms: None,
             denoise_pass_drag_ms: None,
+            export_ms: Some(2000.0),
+            export_web_ms: Some(900.0),
+            export_bg_core_p95_ms: Some(6.0),
+            export_error: None,
             adapter: AdapterSummary {
                 name: "AMD Radeon 680M (RADV REMBRANDT)".to_string(),
                 device_type: wgpu::DeviceType::IntegratedGpu,
@@ -1059,6 +1155,143 @@ mod tests {
         FRAME_GATES.map(|g| format!("SKIP {g} ({grund})")).to_vec()
     }
 
+    /// N8: `export_ms` auf reference hart < 3 000 ms; fehlt die Messung
+    /// oder ist sie gescheitert, ist das ein Fehler; Software-Adapter wie
+    /// `core_p95` (SKIP nur mit Freigabe).
+    #[test]
+    fn export_reference_hart() {
+        let l = GateProfile::Reference.limits();
+        let mut e = ergebnis(100.0, 400.0, 1200.0, 5.0);
+        e.export_ms = Some(2999.0);
+        assert_eq!(check_export(&e, &l), GateReport::default());
+        e.export_ms = Some(3000.0);
+        let r = check_export(&e, &l);
+        assert_eq!(
+            r.failures,
+            vec!["FEHLER export_ms 3000.00 ms ≥ Grenze 3000.0 ms".to_string()]
+        );
+        assert!(r.reports.is_empty(), "{:?}", r.reports);
+        e.export_ms = None;
+        let r = check_export(&e, &l);
+        assert_eq!(r.failures.len(), 1, "{:?}", r.failures);
+        assert!(
+            r.failures[0].starts_with("FEHLER export_ms fehlt"),
+            "{:?}",
+            r.failures
+        );
+        e.export_error = Some("Decode kaputt".into());
+        let r = check_export(&e, &l);
+        assert_eq!(
+            r.failures,
+            vec![
+                "FEHLER export_ms fehlt (Export-Messung: Decode kaputt)".to_string(),
+                "FEHLER export_bg_core_p95 fehlt (Export-Messung: Decode kaputt)".to_string(),
+            ]
+        );
+        // Software-Adapter: ohne Freigabe Fehler, mit Freigabe SKIP.
+        let mut sw = ergebnis(100.0, 400.0, 1200.0, 40.0);
+        sw.adapter.software = true;
+        sw.export_ms = None;
+        sw.export_bg_core_p95_ms = None;
+        let r = check_export(&sw, &l);
+        assert_eq!(
+            r.failures,
+            vec![
+                "FEHLER export_ms fehlt (Software-Adapter, --allow-software nicht gesetzt)"
+                    .to_string(),
+                "FEHLER export_bg_core_p95 fehlt (Software-Adapter, --allow-software nicht gesetzt)"
+                    .to_string(),
+            ]
+        );
+        let frei = GateLimits {
+            allow_software: true,
+            ..l
+        };
+        let r = check_export(&sw, &frei);
+        assert!(r.failures.is_empty(), "{:?}", r.failures);
+        assert_eq!(
+            r.skips,
+            vec![
+                "SKIP export_ms (Software-Adapter)".to_string(),
+                "SKIP export_bg_core_p95 (Software-Adapter)".to_string(),
+            ]
+        );
+        // Der Bericht von check_gate bleibt unberuehrt (eigene Pruefung).
+        let mut rot = ergebnis(100.0, 400.0, 1200.0, 5.0);
+        rot.export_ms = Some(5000.0);
+        assert_eq!(check_gate(&rot, &l), GateReport::default());
+    }
+
+    /// N8: auf testbox ist `export_ms` nur Bericht (nie Exit 1), ein
+    /// fehlender Wert bleibt Fehler.
+    #[test]
+    fn export_testbox_bericht() {
+        let l = GateProfile::Testbox.limits();
+        let mut e = ergebnis(100.0, 400.0, 1200.0, 5.0);
+        e.export_ms = Some(4321.4);
+        let r = check_export(&e, &l);
+        assert!(r.failures.is_empty(), "{:?}", r.failures);
+        assert_eq!(
+            r.reports,
+            vec![
+                "BERICHT export_ms 4321 ms (Grenze reference 3000 ms, hier nur Bericht)"
+                    .to_string()
+            ]
+        );
+        e.export_ms = None;
+        let r = check_export(&e, &l);
+        assert!(r.reports.is_empty(), "{:?}", r.reports);
+        assert_eq!(r.failures.len(), 1, "{:?}", r.failures);
+        assert!(
+            r.failures[0].starts_with("FEHLER export_ms fehlt"),
+            "{:?}",
+            r.failures
+        );
+        // export_web_ms ist nie ein Gate.
+        let mut w = ergebnis(100.0, 400.0, 1200.0, 5.0);
+        w.export_web_ms = Some(99_999.0);
+        assert!(check_export(&w, &l).failures.is_empty());
+        // Zusammenfuehren mit check_gate.
+        let mut g = check_gate(&w, &l);
+        g.extend(check_export(&w, &l));
+        assert!(g.failures.is_empty(), "{:?}", g.failures);
+        assert_eq!(g.reports.len(), 1, "{:?}", g.reports);
+    }
+
+    /// N8: `export_bg_core_p95` < 8 ms hart auf beiden Profilen.
+    #[test]
+    fn export_bg_hart_beide() {
+        for profil in [GateProfile::Testbox, GateProfile::Reference] {
+            let l = profil.limits();
+            let mut e = ergebnis(100.0, 400.0, 1200.0, 5.0);
+            e.export_bg_core_p95_ms = Some(7.99);
+            assert!(check_export(&e, &l).failures.is_empty(), "{profil}");
+            e.export_bg_core_p95_ms = Some(8.0);
+            let r = check_export(&e, &l);
+            assert_eq!(
+                r.failures,
+                vec!["FEHLER export_bg_core_p95 8.00 ms ≥ Grenze 8.0 ms".to_string()],
+                "{profil}"
+            );
+            e.export_bg_core_p95_ms = None;
+            let r = check_export(&e, &l);
+            assert_eq!(r.failures.len(), 1, "{:?}", r.failures);
+            assert!(r.failures[0].starts_with("FEHLER export_bg_core_p95 fehlt"));
+            // Keine Zeitstempel: wie core_p95.
+            let mut ohne = ergebnis(100.0, 400.0, 1200.0, 0.0);
+            ohne.timestamps = false;
+            let r = check_export(&ohne, &l);
+            assert!(
+                r.failures
+                    .iter()
+                    .all(|z| z.contains("keine Zeitstempel, --allow-software nicht gesetzt")),
+                "{:?}",
+                r.failures
+            );
+            assert_eq!(r.failures.len(), 2, "{:?}", r.failures);
+        }
+    }
+
     #[test]
     fn heavy_mit_toleranz() {
         let l = GateProfile::Testbox.limits();
@@ -1290,6 +1523,9 @@ mod tests {
                 detail_p95_ms: 9.6,
                 denoise_drag_ms: 16.0,
                 denoise_proxy_ms: 114.0,
+                export_ms: 3000.0,
+                export_report_only: false,
+                export_bg_core_p95_ms: 8.0,
                 allow_software: false,
             }
         );
@@ -1307,6 +1543,9 @@ mod tests {
                 detail_p95_ms: 9.6,
                 denoise_drag_ms: 16.0,
                 denoise_proxy_ms: 114.0,
+                export_ms: 3000.0,
+                export_report_only: true,
+                export_bg_core_p95_ms: 8.0,
                 allow_software: false,
             }
         );

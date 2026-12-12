@@ -25,6 +25,7 @@
 //! dann `decode_preview_rgba8`, je Median aus 10 Laeufen.
 
 mod catalog;
+mod export;
 mod gate;
 mod measure;
 
@@ -32,7 +33,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use gate::{
-    BenchResult, GateLimits, GateProfile, GateReport, check_gate, device_timestamps,
+    BenchResult, GateLimits, GateProfile, GateReport, check_export, check_gate, device_timestamps,
     frame_gate_failed, merge_frame_retry, only_decode_failed,
 };
 use lumen_gpu::Gpu;
@@ -159,6 +160,10 @@ fn bench_result(
         denoise_proxy_ms: frame.as_ref().ok().and_then(|f| f.denoise_proxy_ms),
         denoise_pass_proxy_ms: frame.as_ref().ok().and_then(|f| f.denoise_pass_proxy_ms),
         denoise_pass_drag_ms: frame.as_ref().ok().and_then(|f| f.denoise_pass_drag_ms),
+        export_ms: None,
+        export_web_ms: None,
+        export_bg_core_p95_ms: None,
+        export_error: None,
         adapter: gpu.adapter_summary(),
     }
 }
@@ -185,11 +190,17 @@ fn measure_with_frame(
 }
 
 fn report_json(r: &GateReport) -> Value {
-    json!({ "failures": r.failures, "warnings": r.warnings, "skips": r.skips })
+    json!({ "failures": r.failures, "warnings": r.warnings, "skips": r.skips, "reports": r.reports })
 }
 
 fn print_report(profile: GateProfile, r: &GateReport) {
-    for l in r.failures.iter().chain(&r.warnings).chain(&r.skips) {
+    for l in r
+        .failures
+        .iter()
+        .chain(&r.warnings)
+        .chain(&r.skips)
+        .chain(&r.reports)
+    {
         eprintln!("[gate {profile}] {l}");
     }
     if r.failures.is_empty() {
@@ -262,6 +273,18 @@ fn run_gate(args: &Args, profile: GateProfile) -> ExitCode {
         };
         report = check_gate(&result, &limits);
     }
+    // N8: Export-Gates (eigene Messung nach Datei und Frames, nicht
+    // wiederholt).
+    eprintln!("[gate {profile}] Export-Messung");
+    let ex = export::measure_export(&gpu, path, file.proxy.as_ref(), &registry, args.runs);
+    result = BenchResult {
+        export_ms: ex.export_ms,
+        export_web_ms: ex.export_web_ms,
+        export_bg_core_p95_ms: ex.export_bg_core_p95_ms,
+        export_error: ex.error.clone(),
+        ..result
+    };
+    report.extend(check_export(&result, &limits));
     print_report(profile, &report);
     let l = limits;
     let mut gate = json!({
@@ -278,6 +301,9 @@ fn run_gate(args: &Args, profile: GateProfile) -> ExitCode {
             "detail_p95_ms": l.detail_p95_ms,
             "denoise_drag_ms": l.denoise_drag_ms,
             "denoise_proxy_ms": l.denoise_proxy_ms,
+            "export_ms": l.export_ms,
+            "export_report_only": l.export_report_only,
+            "export_bg_core_p95": l.export_bg_core_p95_ms,
         },
         "passed": report.failures.is_empty(),
         "retried": first.is_some(),
@@ -313,6 +339,10 @@ fn run_gate(args: &Args, profile: GateProfile) -> ExitCode {
         "denoise_pass_drag_ms": result.denoise_pass_drag_ms.map(measure::round2),
         "noise_estimate_proxy_ms": file.json.get("noise_estimate_proxy_ms").cloned().unwrap_or(Value::Null),
         "drag_edge": frame_json.get("drag_edge").cloned().unwrap_or(Value::Null),
+        "export_ms": result.export_ms.map(measure::round2),
+        "export_web_ms": result.export_web_ms.map(measure::round2),
+        "export_bg_core_p95": result.export_bg_core_p95_ms.map(measure::round2),
+        "export": ex.json,
         "files": [file.json],
         "frame": frame_json,
         "gate": gate,

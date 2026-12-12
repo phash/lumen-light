@@ -1969,6 +1969,7 @@ version = "0.1.0"
 dependencies = [
  "lumen-catalog",
  "lumen-core",
+ "lumen-export",
  "lumen-gpu",
  "lumen-raw",
  "rusqlite",

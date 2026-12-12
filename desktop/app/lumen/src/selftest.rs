@@ -18,6 +18,10 @@
 //! `LUMEN_SELFTEST_HEADLESS=1` (Ruling 18) laufen dieselben Schritte ueber
 //! `Gpu::headless` + `WgpuRenderer` ohne eframe; `window` ist dann
 //! `ok: false`, „nicht pruefbar“, und zaehlt nicht gegen den Bericht.
+//! N8 (Task 10, Schritt `export`): danach exportiert der echte
+//! `ExportWorker` die Bildkopie (Stand aus ihrer Begleitdatei) mit der
+//! Vorgabe Web nach `<Temp-Ordner>/Export/` und prueft Datei (JPEG, Name),
+//! sRGB-ICC, EXIF und die lange Kante.
 //! Ein Waechter-Thread schreibt nach `GESAMT_S` den Stand und beendet den
 //! Prozess (Fenster ohne Frames, haengendes Laden).
 
@@ -31,13 +35,16 @@ use std::time::{Duration, Instant};
 use lumen_core::edit_state::ImageEditState;
 use lumen_core::editor::AdjustmentsInput;
 use lumen_core::editor::keys::cmd;
-use lumen_gpu::{Gpu, ReadbackData};
+use lumen_export::{EXPORT_DIR, Preset, Size, Target as ExportTarget};
+use lumen_gpu::sched::SystemSchedClock;
+use lumen_gpu::{Gpu, GpuScheduler, ReadbackData};
 use lumen_raw::DecoderRegistry;
 use lumen_sidecar::{Loaded, Location, SidecarFile, app_dirs};
 use serde::Serialize;
 
 use crate::app::{AppDeps, LumenApp};
 use crate::clock::SystemClock;
+use crate::export_worker::{ExportBackend, ExportEvent, ExportItem, ExportWorker};
 use crate::render::{ReadbackRequest, Renderer, Target, WgpuRenderer};
 use crate::session::{BannerKind, Stage};
 use crate::{cli, device, renderer_from, strings};
@@ -47,7 +54,7 @@ pub const FILE_NAME: &str = "selftest.json";
 /// Umgebungsvariable fuer den Lauf ohne Fenster (Ruling 18).
 pub const ENV_HEADLESS: &str = "LUMEN_SELFTEST_HEADLESS";
 /// Schritte in dieser Reihenfolge.
-pub const STEPS: [&str; 9] = [
+pub const STEPS: [&str; 10] = [
     "window",
     "open",
     "editable",
@@ -57,6 +64,7 @@ pub const STEPS: [&str; 9] = [
     "geometry_sidecar",
     "data_dir_localappdata",
     "software_adapter",
+    "export",
 ];
 /// Detail des Schritts `window` ohne eframe (zaehlt nicht als Fehler).
 pub const NICHT_PRUEFBAR: &str = "nicht pruefbar";
@@ -76,8 +84,11 @@ pub const EDITABLE_S: u64 = 120;
 pub const SIDECAR_S: u64 = 60;
 /// Hoechstens so lange auf einen Readback.
 pub const READBACK_S: u64 = 30;
-/// Waechter: danach Bericht schreiben und den Prozess beenden.
-pub const GESAMT_S: u64 = 300;
+/// Hoechstens so lange auf den Export (N8, Vorgabe Web; WARP ist langsam).
+pub const EXPORT_S: u64 = 240;
+/// Waechter: danach Bericht schreiben und den Prozess beenden (N8: plus
+/// `EXPORT_S`).
+pub const GESAMT_S: u64 = 300 + EXPORT_S;
 
 /// Ein Schritt im Bericht.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -165,6 +176,7 @@ pub fn run(path: PathBuf, headless: bool) -> SelftestReport {
         Ok(t) => Ablauf::new(&path, t, Arc::clone(&report)),
         Err(e) => Err(format!("Temp-Ordner: {e}")),
     };
+    let photo = ablauf.as_ref().ok().map(|a| a.photo.clone());
     match ablauf {
         Ok(ablauf) => {
             if headless {
@@ -175,6 +187,10 @@ pub fn run(path: PathBuf, headless: bool) -> SelftestReport {
             }
         }
         Err(e) => lock(&report).set("open", false, e),
+    }
+    if let Some(photo) = photo.filter(|p| p.is_file()) {
+        let (ok, detail) = pruefe_export(&photo);
+        lock(&report).set("export", ok, detail);
     }
     fertig.store(true, Ordering::SeqCst);
     let mut r = lock(&report).clone();
@@ -739,6 +755,106 @@ pub fn geometry_edit_state() -> Result<ImageEditState, String> {
     serde_json::from_value(v).map_err(|e| format!("{GEOMETRY_SET}: {e}"))
 }
 
+/// Schritt `export` (N8): exportiert `photo` ueber den echten
+/// `ExportWorker` (eigenes headless-Geraet, eigener Scheduler) mit der
+/// Vorgabe Web neben das Original und prueft die Datei.
+fn pruefe_export(photo: &Path) -> (bool, String) {
+    let gpu = match Gpu::headless() {
+        Ok(g) => g,
+        Err(e) => return (false, format!("keine GPU: {e}")),
+    };
+    let sched = GpuScheduler::new(Arc::new(SystemSchedClock::new()));
+    let notify: lumen_raw::Notify = Arc::new(|| {});
+    let w = ExportWorker::spawn(
+        gpu,
+        sched,
+        Arc::new(DecoderRegistry::with_builtin()),
+        crate::catalog_bridge::system_cpu_budget(),
+        app_dirs::data_dir(),
+        notify,
+    );
+    let start = Instant::now();
+    let job = w.start(
+        vec![ExportItem::file(photo.to_path_buf())],
+        Preset::Web.options(ExportTarget::BesideOriginal),
+    );
+    let mut out = None;
+    let mut fehler = None;
+    loop {
+        let mut fertig = false;
+        for e in w.poll() {
+            match e {
+                ExportEvent::ItemDone { out: o, .. } => out = Some(o),
+                ExportEvent::ItemFailed { error, .. } => fehler = Some(format!("{error:?}")),
+                ExportEvent::Finished { .. } => fertig = true,
+                ExportEvent::Progress(_) => {}
+            }
+        }
+        if fertig {
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(EXPORT_S) {
+            w.cancel(job);
+            return (false, format!("Zeitueberschreitung nach {EXPORT_S} s"));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let ms = start.elapsed().as_millis();
+    match out {
+        Some(o) => match pruefe_export_datei(photo, &o) {
+            Ok(d) => (true, format!("{d} nach {ms} ms")),
+            Err(e) => (false, e),
+        },
+        None => (
+            false,
+            fehler.unwrap_or_else(|| "keine Datei exportiert".to_owned()),
+        ),
+    }
+}
+
+/// Prueft eine Web-Export-Datei von `photo`: liegt in `<Ordner>/Export/`,
+/// Endung `jpg`, JPEG mit sRGB-ICC und EXIF, lange Kante = Vorgabe Web.
+pub fn pruefe_export_datei(photo: &Path, out: &Path) -> Result<String, String> {
+    let soll = photo.parent().map(|p| p.join(EXPORT_DIR));
+    if out.parent() != soll.as_deref() {
+        return Err(format!("{}: nicht in {EXPORT_DIR}/", out.display()));
+    }
+    if out.extension().and_then(|e| e.to_str()) != Some("jpg") {
+        return Err(format!("{}: Endung nicht jpg", out.display()));
+    }
+    let bytes = std::fs::read(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let enthaelt = |nadel: &[u8]| bytes.windows(nadel.len()).any(|w| w == nadel);
+    if !bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Err(format!("{}: kein JPEG", out.display()));
+    }
+    if !enthaelt(b"ICC_PROFILE\0") {
+        return Err(format!("{}: ohne ICC-Profil", out.display()));
+    }
+    if !enthaelt(b"Exif\0\0") {
+        return Err(format!("{}: ohne EXIF", out.display()));
+    }
+    let (w, h) = image::ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?
+        .into_dimensions()
+        .map_err(|e| format!("{}: {e}", out.display()))?;
+    let kante = match Preset::Web.options(ExportTarget::BesideOriginal).size {
+        Size::LongEdge(n) => n,
+        Size::Original => w.max(h),
+    };
+    if w.max(h) != kante {
+        return Err(format!(
+            "{}: {w}x{h}, lange Kante nicht {kante}",
+            out.display()
+        ));
+    }
+    Ok(format!(
+        "{} ({w}x{h}, {} KiB, ICC, EXIF)",
+        out.display(),
+        bytes.len() / 1024
+    ))
+}
+
 /// Name des DX12-WARP-Adapters (Windows-VM ohne GPU).
 pub const WARP_NAME: &str = "Microsoft Basic Render Driver";
 
@@ -898,9 +1014,10 @@ mod tests {
                 "geometry_sidecar",
                 "data_dir_localappdata",
                 "software_adapter",
+                "export",
             ]
         );
-        assert_eq!(STEPS.len(), 9);
+        assert_eq!(STEPS.len(), 10);
         assert!(r.steps.iter().all(|s| !s.ok), "anfangs nichts ok");
     }
 
@@ -977,6 +1094,74 @@ mod tests {
         r.set("window", false, "kein Frame");
         r.finish();
         assert!(!r.ok);
+    }
+
+    /// N8: Schritt `export` prueft Ordner, Endung, JPEG, ICC, EXIF und die
+    /// lange Kante der Vorgabe Web.
+    #[test]
+    fn export_datei_pruefung() {
+        let basis =
+            std::env::temp_dir().join(format!("lumen-selftest-export-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&basis);
+        let export = basis.join(EXPORT_DIR);
+        std::fs::create_dir_all(&export).unwrap();
+        let photo = basis.join("bild.nef");
+        let meta = lumen_export::ExportMeta {
+            make: "Nikon".into(),
+            model: "D7100".into(),
+            lens: None,
+            captured_at: None,
+            exposure_time: None,
+            f_number: None,
+            iso: None,
+            focal_len: None,
+        };
+        let bild = |w: u32, h: u32| lumen_raw::Rgb16Image {
+            width: w,
+            height: h,
+            data: vec![30_000; (w * h * 3) as usize],
+        };
+        let jpeg = |w, h, m: Option<&lumen_export::ExportMeta>| {
+            lumen_export::encode(&bild(w, h), lumen_export::Format::Jpeg { quality: 85 }, m)
+                .unwrap()
+        };
+        let gut = export.join("bild.jpg");
+        std::fs::write(&gut, jpeg(2048, 16, Some(&meta))).unwrap();
+        let d = pruefe_export_datei(&photo, &gut).unwrap();
+        assert!(d.contains("2048x16") && d.contains("ICC, EXIF"), "{d}");
+        // Falsche Groesse, ohne EXIF, kein JPEG, falscher Ordner/Endung.
+        let klein = export.join("klein.jpg");
+        std::fs::write(&klein, jpeg(1000, 16, Some(&meta))).unwrap();
+        assert!(
+            pruefe_export_datei(&photo, &klein)
+                .unwrap_err()
+                .contains("lange Kante")
+        );
+        let ohne = export.join("ohne.jpg");
+        std::fs::write(&ohne, jpeg(2048, 16, None)).unwrap();
+        assert!(
+            pruefe_export_datei(&photo, &ohne)
+                .unwrap_err()
+                .contains("EXIF")
+        );
+        let kaputt = export.join("kaputt.jpg");
+        std::fs::write(&kaputt, b"PNG").unwrap();
+        assert!(
+            pruefe_export_datei(&photo, &kaputt)
+                .unwrap_err()
+                .contains("kein JPEG")
+        );
+        let daneben = basis.join("bild.jpg");
+        std::fs::write(&daneben, jpeg(2048, 16, Some(&meta))).unwrap();
+        assert!(pruefe_export_datei(&photo, &daneben).is_err());
+        let png = export.join("bild.png");
+        std::fs::write(&png, jpeg(2048, 16, Some(&meta))).unwrap();
+        assert!(
+            pruefe_export_datei(&photo, &png)
+                .unwrap_err()
+                .contains("Endung")
+        );
+        let _ = std::fs::remove_dir_all(&basis);
     }
 
     /// Final-Review 4: nie ein vorhandener Pfad (Ordner oder Symlink), nur

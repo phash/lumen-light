@@ -17,6 +17,8 @@
 # N3 (Task 21): zusaetzlich lumen.exe (Selbsttest) samt Schriftlizenz und die
 # Testbinaries von lumen-sidecar und der App; windows-skips.expected listet
 # die SKIP-Zeilen, die unter Windows erwartet sind (Ruling 17).
+# N8 (Task 10): Testbinaries von lumen-export (alle Pflicht), export_tiles,
+# export_worker, export_ui; der Selbsttest exportiert zusaetzlich (Schritt export).
 # N6 (Task 22): Testbinaries von lumen-catalog (alle Pflicht), Katalog-
 # Snapshots, gradient.png, die N6-Spec (ui_ids.rs liest die Web-ID-Liste)
 # und app/lumen/tests/fixtures; lumen.exe laeuft zusaetzlich mit
@@ -54,12 +56,12 @@ fi
 echo "== lumen-bench + lumen (release)"
 cargo xwin build --release --target "$TARGET" -p lumen-bench -p lumen
 
-echo "== Testbinaries lumen-raw + lumen-gpu + lumen-core + lumen-sidecar + lumen-catalog + lumen"
+echo "== Testbinaries lumen-raw + lumen-gpu + lumen-core + lumen-sidecar + lumen-catalog + lumen-export + lumen"
 # Erst in eine Datei, damit ein Build-Fehler das Skript abbricht (set -e).
 JSON="$(mktemp)"
 trap 'rm -f "$JSON"' EXIT
 cargo xwin test --no-run --target "$TARGET" -p lumen-raw -p lumen-gpu -p lumen-core \
-    -p lumen-sidecar -p lumen-catalog -p lumen --message-format=json >"$JSON"
+    -p lumen-sidecar -p lumen-catalog -p lumen-export -p lumen --message-format=json >"$JSON"
 mapfile -t TEST_EXES < <(
     python3 -c '
 import json, sys
@@ -87,11 +89,17 @@ PFLICHT_TESTS=(lumen-gpu_variants lumen-gpu_masks_stage lumen-gpu_mask_coeffs lu
     lumen-gpu_denoise_parity lumen-gpu_denoise_sicht
     lumen-raw_meta_registry lumen-raw_read_meta_rss lumen-raw_head lumen-raw_read_meta lumen-raw_hash
     lumen-gpu_sched lumen-gpu_thumb_render lumen_cli lumen_library_catalog lumen_library_card
-    lumen-catalog_lumen_catalog)
+    lumen-catalog_lumen_catalog
+    lumen-gpu_export_tiles lumen_export_worker lumen_export_ui lumen-export_lumen_export)
 # N6: jede Testdatei von lumen-catalog ist Pflicht (Volumes, Kartenerkennung,
 # Watcher, XMP und Kamera-Import laufen unter Windows anders als unter Linux).
 for f in crates/lumen-catalog/tests/*.rs; do
     PFLICHT_TESTS+=("lumen-catalog_$(basename "$f" .rs)")
+done
+# N8: jede Testdatei von lumen-export ist Pflicht (Schreiben ohne Ersetzen,
+# Kollisionen und Rechte laufen unter Windows anders).
+for f in crates/lumen-export/tests/*.rs; do
+    PFLICHT_TESTS+=("lumen-export_$(basename "$f" .rs)")
 done
 for t in "${PFLICHT_TESTS[@]}"; do
     da=0
