@@ -388,6 +388,41 @@ fn versteckte_alte_wurzel_nicht_fehlend() {
     cat.shutdown();
 }
 
+/// N8 I1: Exporte neben dem Original (`<ordner>/Export/`) kommen nie in den
+/// Katalog; eine Wurzel, die selbst so heisst, wird normal importiert.
+#[test]
+fn export_unterordner_nicht_importiert() {
+    let t = TempDir::new("export-ordner");
+    let root = t.0.join("fotos");
+    let ex = lumen_export::EXPORT_DIR;
+    datei(&root.join("a/b.jpg"), &jpeg());
+    datei(&root.join(format!("a/{ex}/b.jpg")), &jpeg());
+    datei(&root.join(format!("{ex}/c.jpg")), &jpeg());
+    datei(&root.join(format!("{ex}/tiefer/d.jpg")), &jpeg());
+    let (cat, _fake, mut rest) = katalog(&t, Vec::new());
+    let job = cat.import_folder(root.clone());
+    let (_, s) = job_ende(&cat, &mut rest, job);
+    assert_eq!(s.added, 1);
+    assert_eq!(
+        namen_zustand(&t.paths())
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect::<Vec<_>>(),
+        vec!["b.jpg".to_owned()]
+    );
+    // Ordner: Wurzel und a, kein Export.
+    let n: i64 = wert(&t.paths(), "SELECT count(*) FROM folders");
+    assert_eq!(n, 2);
+    // Eine Wurzel, die selbst so heisst, ist ein normaler Import.
+    let root2 = t.0.join(ex);
+    datei(&root2.join("x.jpg"), &jpeg());
+    let job = cat.import_folder(root2);
+    let (_, s) = job_ende(&cat, &mut rest, job);
+    assert_eq!(s.added, 1);
+    ohne_fehler(&rest);
+    cat.shutdown();
+}
+
 #[test]
 fn wiederholung_idempotent() {
     let t = TempDir::new("idempotent");

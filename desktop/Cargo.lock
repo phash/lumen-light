@@ -1985,6 +1985,7 @@ dependencies = [
  "insta",
  "libc",
  "lumen-core",
+ "lumen-export",
  "lumen-raw",
  "lumen-sidecar",
  "notify",

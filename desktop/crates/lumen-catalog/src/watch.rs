@@ -15,7 +15,8 @@
 //!   kein Abgleich, A61), sonst `.lumen` → Begleitdatei-Abgleich des Bildes
 //!   (`SidecarTask::Check`), `.xmp` → XMP-Abgleich der Bilder dieses
 //!   Basis- bzw. Dateinamens (`SidecarTask::CheckXmp`, Task 19).
-//!   `.lumen-tmp-*` wird ignoriert.
+//!   `.lumen-tmp-*` wird ignoriert, ebenso alles in Export-Unterordnern
+//!   (`walk::is_export_dir`, N8).
 //! - Ueberlauf/Rescan-Ereignis → Abgleich des ganzen Wurzelbaums.
 //! - `ENOSPC` (inotify-Grenze, `ErrorKind::MaxFilesWatch`) beim Hinzufuegen
 //!   → `CatalogEvent::WatchLimit` (einmal je Sitzung); betroffene Wurzeln
@@ -41,7 +42,7 @@ use crate::import::ask;
 use crate::jobs::Jobs;
 use crate::reconcile::ReconcileReq;
 use crate::sidecar_sync::SidecarTask;
-use crate::walk::{Candidate, is_candidate};
+use crate::walk::{Candidate, in_export_dir, is_candidate};
 use crate::writer::{CatalogCmd, now_ms};
 
 /// Entprellung (Spec: 750 ms).
@@ -314,6 +315,22 @@ fn on_events(jobs: &Arc<Jobs>, st: &State, events: Vec<DebouncedEvent>) {
             trees.extend(roots_of(st, &ev.paths));
             continue;
         }
+        // Exporte neben dem Original (N8 I1): nie abgleichen.
+        let paths: Vec<PathBuf> = ev
+            .paths
+            .iter()
+            .filter(|p| !in_export(st, p))
+            .cloned()
+            .collect();
+        if paths.is_empty() {
+            continue;
+        }
+        if paths.len() != ev.paths.len() {
+            for p in &paths {
+                classify(jobs, &mut dirs, &mut trees, p, &ev.kind);
+            }
+            continue;
+        }
         if let EventKind::Modify(ModifyKind::Name(RenameMode::Both)) = ev.kind
             && let [from, to] = ev.paths.as_slice()
         {
@@ -336,6 +353,11 @@ fn on_events(jobs: &Arc<Jobs>, st: &State, events: Vec<DebouncedEvent>) {
         }
     }
     submit(jobs, dirs, trees);
+}
+
+/// Liegt `p` in einem Export-Unterordner einer gewuenschten Wurzel?
+fn in_export(st: &State, p: &Path) -> bool {
+    st.desired.iter().any(|r| in_export_dir(&r.path, p))
 }
 
 /// `.lumen-tmp-*` und versteckte Namen.

@@ -145,6 +145,22 @@ fn versteckte_und_temp_ignoriert() {
     assert!(diff(&liste, &[], true).is_empty());
 }
 
+/// N8 I1: der Export-Unterordner (`lumen_export::EXPORT_DIR`) wird nie
+/// ein neuer Unterordner im Katalog.
+#[test]
+fn export_ordner_kein_neuer_unterordner() {
+    let liste = vec![
+        ordner(lumen_export::EXPORT_DIR),
+        ordner("2026-12-04"),
+        datei("A.NEF", 10, 1),
+    ];
+    let bekannt = vec![zeile(1, "A.NEF", 10, 1, false)];
+    assert_eq!(
+        diff(&liste, &bekannt, false),
+        vec![Change::NewDir("2026-12-04".to_owned())]
+    );
+}
+
 #[test]
 fn verschiebe_kandidaten_nur_bei_gleicher_groesse() {
     let neu = vec![

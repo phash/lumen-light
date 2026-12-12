@@ -37,7 +37,7 @@ use crate::ids::{FolderId, ImageId, VolumeId};
 use crate::import::{self, NewRow, ask, sort_time_from_mtime};
 use crate::jobs::{Jobs, under};
 use crate::sidecar_sync::SidecarTask;
-use crate::walk::{Candidate, is_candidate, mtime_ns};
+use crate::walk::{Candidate, is_candidate, is_export_dir, mtime_ns};
 use crate::writer::CatalogCmd;
 
 /// Fokus-Abgleich hoechstens so oft (A29).
@@ -148,7 +148,7 @@ pub fn diff(listing: &[ListingEntry], known: &[KnownRow], case_insensitive: bool
         }
     }
     for e in listing {
-        if e.is_dir && !e.name.starts_with('.') {
+        if e.is_dir && !e.name.starts_with('.') && !is_export_dir(&e.name) {
             out.push(Change::NewDir(e.name.clone()));
         }
     }
@@ -224,7 +224,9 @@ pub(crate) fn list_dir(dir: &Path) -> std::io::Result<DirListing> {
         };
         let hidden = hidden_attr(&m);
         if ft.is_dir() {
-            if !hidden && !name.starts_with('.') {
+            // Export-Unterordner (N8 I1) nie betreten; er bleibt in
+            // `present`, faellt also nicht als „verschwunden“ auf.
+            if !hidden && !name.starts_with('.') && !is_export_dir(&name) {
                 out.entries.push(ListingEntry {
                     name,
                     size: 0,
