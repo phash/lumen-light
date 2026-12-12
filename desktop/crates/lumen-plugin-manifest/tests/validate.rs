@@ -1015,3 +1015,63 @@ fn verweise_muessen_aufloesen() {
         );
     }
 }
+
+/// Review r1 CORE-8: ein Eintrag zugleich Datei und Ordner eines anderen
+/// (auch ohne Gross-/Kleinschreibung) wird abgelehnt.
+#[test]
+fn datei_und_ordner_gleichnamig() {
+    use PathRejection::*;
+    assert_eq!(
+        check_path_set(["a", "a/b.wgsl"]),
+        Err(FileDirConflict("a".into(), "a/b.wgsl".into()))
+    );
+    assert_eq!(
+        check_path_set(["a/b.wgsl", "A"]),
+        Err(FileDirConflict("A".into(), "a/b.wgsl".into()))
+    );
+    assert_eq!(
+        check_path_set(["shaders/x", "Shaders/x/y.wgsl"]),
+        Err(FileDirConflict(
+            "shaders/x".into(),
+            "Shaders/x/y.wgsl".into()
+        ))
+    );
+    assert_eq!(check_path_set(["a/b.wgsl", "a/c.wgsl", "ab"]), Ok(()));
+    let mut m = example();
+    let h = "0".repeat(64);
+    m.files.insert("shaders".into(), h.clone());
+    m.files.insert("shaders/x.wgsl".into(), h);
+    let e = errs(&m, Origin::Dev);
+    assert!(
+        e.iter().any(|x| matches!(
+            x,
+            ManifestError::Path {
+                why: FileDirConflict(..),
+                ..
+            }
+        )),
+        "{e:?}"
+    );
+}
+
+/// Review r1 CORE-7: die Zeichenpruefung laeuft fuer alle Texte; das
+/// Beispiel laesst sich als TOML-Baum darstellen (sonst greift fail closed).
+#[test]
+fn texte_werden_immer_geprueft() {
+    let m = example();
+    assert!(toml::Value::try_from(&m).is_ok());
+    let mut m = example();
+    let p = m.params.values_mut().next().expect("Param im Beispiel");
+    p.label.de = Some("Sta\u{202E}erke".to_string());
+    let e = errs(&m, Origin::Dev);
+    assert!(
+        e.iter().any(|x| matches!(
+            x,
+            ManifestError::Invisible {
+                codepoint: 0x202E,
+                ..
+            }
+        )),
+        "{e:?}"
+    );
+}

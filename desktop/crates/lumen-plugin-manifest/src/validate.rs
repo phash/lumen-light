@@ -136,10 +136,23 @@ fn walk_strings(field: &'static str, v: &toml::Value, e: &mut Vec<ManifestError>
 
 /// Prueft jede Zeichenkette (auch Schluessel und Rechte-Werte) auf unsichtbare Zeichen.
 fn check_texts(m: &Manifest, e: &mut Vec<ManifestError>) {
-    if let Ok(toml::Value::Table(t)) = toml::Value::try_from(m) {
-        for (k, v) in &t {
-            walk_strings(field_name(k), v, e);
+    // Fail closed (Review r1 CORE-7): laesst sich das Modell nicht als
+    // TOML-Baum darstellen, gilt das Manifest als ungueltig, statt die
+    // Zeichenpruefung still zu ueberspringen.
+    match toml::Value::try_from(m) {
+        Ok(toml::Value::Table(t)) => {
+            for (k, v) in &t {
+                walk_strings(field_name(k), v, e);
+            }
         }
+        Ok(_) => e.push(ManifestError::Toml {
+            msg: "Manifest ist keine Tabelle".to_owned(),
+            hint: None,
+        }),
+        Err(x) => e.push(ManifestError::Toml {
+            msg: format!("Texte nicht pruefbar: {x}"),
+            hint: None,
+        }),
     }
     for t in std::iter::once(&m.name.en).chain(m.name.de.iter()) {
         if let Some(w) = confusable_with_reserved(t) {
@@ -170,8 +183,11 @@ fn check_files(m: &Manifest, e: &mut Vec<ManifestError>) {
         }
     }
     // Einzelpfade sind oben gemeldet; hier nur Mengenregeln.
-    if let Err(why @ (PathRejection::CaseDuplicate(..) | PathRejection::TooMany)) =
-        check_path_set(m.files.keys().map(String::as_str))
+    if let Err(
+        why @ (PathRejection::CaseDuplicate(..)
+        | PathRejection::FileDirConflict(..)
+        | PathRejection::TooMany),
+    ) = check_path_set(m.files.keys().map(String::as_str))
     {
         e.push(ManifestError::Path {
             path: String::new(),

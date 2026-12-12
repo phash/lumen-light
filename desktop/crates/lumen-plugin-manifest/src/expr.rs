@@ -345,21 +345,29 @@ fn value(e: &Expr, env: &EvalEnv) -> Option<Value> {
             "library" => Value::Bool(env.library),
             p => return (env.params)(p),
         },
-        other => Value::Bool(eval(other, env)),
+        other => Value::Bool(eval3(other, env)?),
     })
 }
 
-/// Wertet einen (typgeprueften) Ausdruck aus. Fehlende Werte ergeben `false`.
-pub fn eval(e: &Expr, env: &EvalEnv) -> bool {
+/// Dreiwertig (Kleene): `None` = ein benoetigter Wert fehlt. `!` und
+/// Vergleiche mit fehlendem Wert bleiben `None`; `||`/`&&` entscheiden nur,
+/// wenn ein Teil allein reicht (Review r1 CORE-9).
+fn eval3(e: &Expr, env: &EvalEnv) -> Option<bool> {
     match e {
-        Expr::Or(a, b) => eval(a, env) || eval(b, env),
-        Expr::And(a, b) => eval(a, env) && eval(b, env),
-        Expr::Not(a) => !eval(a, env),
+        Expr::Or(a, b) => match (eval3(a, env), eval3(b, env)) {
+            (Some(true), _) | (_, Some(true)) => Some(true),
+            (Some(false), Some(false)) => Some(false),
+            _ => None,
+        },
+        Expr::And(a, b) => match (eval3(a, env), eval3(b, env)) {
+            (Some(false), _) | (_, Some(false)) => Some(false),
+            (Some(true), Some(true)) => Some(true),
+            _ => None,
+        },
+        Expr::Not(a) => eval3(a, env).map(|v| !v),
         Expr::Cmp(op, a, b) => {
-            let (Some(x), Some(y)) = (value(a, env), value(b, env)) else {
-                return false;
-            };
-            match (x, y) {
+            let (x, y) = (value(a, env)?, value(b, env)?);
+            Some(match (x, y) {
                 (Value::Num(x), Value::Num(y)) => match op {
                     CmpOp::Eq => x == y,
                     CmpOp::Ne => x != y,
@@ -373,8 +381,17 @@ pub fn eval(e: &Expr, env: &EvalEnv) -> bool {
                     CmpOp::Ne => x != y,
                     _ => false,
                 },
-            }
+            })
         }
-        other => matches!(value(other, env), Some(Value::Bool(true))),
+        other => match value(other, env)? {
+            Value::Bool(b) => Some(b),
+            _ => None,
+        },
     }
+}
+
+/// Wertet einen (typgeprueften) Ausdruck aus. Fehlt ein benoetigter Wert,
+/// ist das Ergebnis `false`, auch unter `!` (dreiwertig, `eval3`).
+pub fn eval(e: &Expr, env: &EvalEnv) -> bool {
+    eval3(e, env).unwrap_or(false)
 }
