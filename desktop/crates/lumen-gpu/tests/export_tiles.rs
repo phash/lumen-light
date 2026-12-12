@@ -4,13 +4,14 @@
 //!   Lichterrettung, Schaerfen, Klarheit, Entrauschen, Winkel 7 Grad, Crop,
 //!   Verzeichnung, TCA, Vignette, Verlauf + Radial), Kachel 256 und 128
 //!   gegen eine Kachel = ganzes Bild, nach 8-bit-Rundung hoechstens 0,01 %
-//!   der Werte ueber 1/255 und je innerer Kachelkante hoechstens 2.
+//!   der Werte ueber 1/255 (Software-Adapter 0,1 %, siehe `ANTEIL_SW`) und
+//!   je innerer Kachelkante hoechstens 2.
 //! - `kachel_paritaet_ausserhalb_der_quelle`: ohne Crop, Verzeichnung +1,
 //!   Kante 100 (12 px Restkachel): Lesepunkte ausserhalb der Quelle. Die Kacheln
 //!   liegen auch an den Bildecken, wo Verzeichnung und TCA am staerksten
 //!   sind.
-//! - `export_wie_render_to_rgba8`: ganze Ausgabe auf 8 bit gerundet gegen
-//!   `Developer::render_to_rgba8`, max. 1/255.
+//! - `export_wie_render_to_rgba8`: ganze Ausgabe (eine Kachel) auf 8 bit
+//!   gerundet gegen `Developer::render_to_rgba8`, max. 1/255.
 //! - `goldens_export`: beide Voll-Fixtures, alle Sets aus `UMSETZBAR_N5` ohne
 //!   Detail-Stufen (Schaerfen/Klarheit), Export gegen die Golden-PNGs
 //!   (2/255, dE nach `LUMEN_DE_MODE`).
@@ -223,6 +224,16 @@ fn auf_rgba8(img: &Rgb16Image) -> Vec<u8> {
 /// Hoechstens so viele Kanalwerte > 1/255 je Kachelkante (Naht-Pruefung).
 const NAHT_MAX: usize = 2;
 
+/// Anteil der Kanalwerte > 1/255 in 1/10 000: Hardware 1 (0,01 %).
+const ANTEIL_HW: usize = 1;
+/// Software-Adapter (WARP, lavapipe): 10 (0,1 %). Fixrunde Task 10,
+/// `diagnose_software`: WARP rundet die Lesepunkte des Samplers anders
+/// (Subtexel-Genauigkeit), gemessen 0,0375 % (Kachel 256) und 0,0244 %
+/// (Kachel 100 ausserhalb); bei Identitaets-Geometrie sind Kacheln und
+/// Ganzes auf WARP bitgleich (alle Stufen), die Abweichung kommt nur aus
+/// Lesepunkten zwischen Texeln. lavapipe misst 0.
+const ANTEIL_SW: usize = 10;
+
 /// Paritaetsregel (Ruling Task 6, Option A und Fixrunde 1; die Spec
 /// ueberlaesst die 16-bit-Toleranz dem Builder). Bitgleich sind Kachel und
 /// Ganzes nicht: die Kachel-UV-Matrix und `src_win` werden je Kachel in f32
@@ -236,8 +247,17 @@ const NAHT_MAX: usize = 2;
 ///   der Kachel, also beide Seiten jeder Grenze) hoechstens `NAHT_MAX`
 ///   Werte > 1/255.
 ///
+/// Software-Adapter: hoechstens 0,1 % statt 0,01 % (`ANTEIL_SW`), die
+/// Naht-Pruefung bleibt.
+///
 /// Gedruckt werden max 16 bit, max 8 bit und die Ausreisser (Ledger).
-fn pruefe_paritaet(name: &str, ganz: &Rgb16Image, k: &Rgb16Image, rects: &[[u32; 4]]) {
+fn pruefe_paritaet(
+    gpu: &lumen_gpu::Gpu,
+    name: &str,
+    ganz: &Rgb16Image,
+    k: &Rgb16Image,
+    rects: &[[u32; 4]],
+) {
     let (max16, anders) = max_abw16(ganz, k);
     let w = ganz.width as usize;
     let (bw, bh) = (ganz.width, ganz.height);
@@ -291,9 +311,11 @@ fn pruefe_paritaet(name: &str, ganz: &Rgb16Image, k: &Rgb16Image, rects: &[[u32;
          max je Kachelkante {naht_max}",
         rects.len()
     );
+    let software = gpu.adapter_info.device_type == wgpu::DeviceType::Cpu;
+    let anteil = if software { ANTEIL_SW } else { ANTEIL_HW };
     assert!(
-        ausreisser * 10_000 <= n,
-        "{name}: {ausreisser} von {n} Werten > 1/255 (Grenze 0,01 %)"
+        ausreisser * 10_000 <= n * anteil,
+        "{name}: {ausreisser} von {n} Werten > 1/255 (Grenze {anteil}/10 000, Software {software})"
     );
     assert!(
         naehte.is_empty(),
@@ -319,7 +341,7 @@ fn kachel_paritaet_alle_stufen() {
         let st = ex.__last_stats();
         // Kacheln an allen vier Bildecken dabei.
         assert!(st.tiles >= 4, "Kante {kante}: {} Kacheln", st.tiles);
-        pruefe_paritaet(&format!("Kachel {kante}"), &ganz, &k, &st.rects);
+        pruefe_paritaet(gpu, &format!("Kachel {kante}"), &ganz, &k, &st.rects);
     }
 }
 
@@ -361,7 +383,7 @@ fn kachel_paritaet_ausserhalb_der_quelle() {
             assert!(f[2] > 64, "{t:?}: Fenster {f:?} zu schmal");
         }
     }
-    pruefe_paritaet("Kachel 100 ausserhalb", &ganz, &k, &st.rects);
+    pruefe_paritaet(gpu, "Kachel 100 ausserhalb", &ganz, &k, &st.rects);
 }
 
 #[test]
@@ -370,6 +392,11 @@ fn export_wie_render_to_rgba8() {
     let img = quelle();
     let p = alle_stufen(&img);
     let ex = ExportRenderer::new(gpu, sched());
+    // Eine Kachel auf jedem Adapter: verglichen wird der Exportpfad mit dem
+    // Editor-Render, die Kachel-Paritaet pruefen die Tests oben. Ohne
+    // Festlegung halbiert der Scheduler auf langsamen Adaptern (WARP: 16
+    // Kacheln) und der Test wuerde still zur Kachelpruefung (Fixrunde Task 10).
+    ex.__export_tile_size(Some(1 << 20));
     // Erster Lauf baut die Pipelines (new_lazy), gemessen wird der zweite.
     exportieren(gpu, &ex, &img, &p);
     let t0 = std::time::Instant::now();
@@ -381,6 +408,7 @@ fn export_wie_render_to_rgba8() {
         ex.__last_stats().tiles,
         t0.elapsed().as_secs_f64() * 1e3
     );
+    assert_eq!(ex.__last_stats().tiles, 1);
     let dev = Developer::new(gpu, wgpu::TextureFormat::Rgba8Unorm);
     let src = SourceTexture::upload(gpu, &img).expect("Upload");
     let ref8 = dev.render_to_rgba8(gpu, &src, &p).expect("render_to_rgba8");
@@ -584,5 +612,109 @@ fn diagnose_paritaet() {
                 }
             }
         }
+    }
+}
+
+/// Nur Diagnose (Fixrunde Task 10): Kachel gegen Ganzes je Fall, mit
+/// 8-bit-Kennzahlen, und Export (1 Kachel) gegen `render_to_rgba8`.
+/// Trennt Rasterizer-/Filter-Genauigkeit (nur bei Lesepunkten zwischen
+/// Texeln) von Codepfad-Unterschieden (auch bei Identitaets-Geometrie).
+#[test]
+#[ignore]
+fn diagnose_software() {
+    let gpu = gpu_fuer_test();
+    eprintln!(
+        "DIAG2 Adapter {:?} {:?}, FLOAT32_FILTERABLE {}",
+        gpu.adapter_info.name,
+        gpu.adapter_info.device_type,
+        gpu.device
+            .features()
+            .contains(wgpu::Features::FLOAT32_FILTERABLE)
+    );
+    let img = quelle();
+    let alle = alle_stufen(&img);
+    let neutral =
+        DevelopParams::from_adjustments(&lumen_core::adjustments::Adjustments::new_image());
+    let mut crop = neutral.clone();
+    crop.geometry.crop = CropRect {
+        x0: 0.1,
+        y0: 0.1,
+        x1: 0.9,
+        y1: 0.9,
+    };
+    let mut winkel = neutral.clone();
+    winkel.geometry.straighten_angle = 7f64.to_radians();
+    let mut ohne_geo = alle.clone();
+    ohne_geo.geometry = Geometry::default();
+    let mut ohne_geo_hr = ohne_geo.clone();
+    ohne_geo_hr.adjustments.highlight_recovery = 0.0;
+    let mut alle_ohne_hr = alle.clone();
+    alle_ohne_hr.adjustments.highlight_recovery = 0.0;
+    let faelle = [
+        ("neutral", neutral),
+        ("neutral-crop", crop),
+        ("neutral-winkel", winkel),
+        ("alle-ohne-geometrie", ohne_geo),
+        ("alle-ohne-geometrie-ohne-hr", ohne_geo_hr),
+        ("alle-ohne-hr", alle_ohne_hr),
+        ("alle", alle.clone()),
+    ];
+    let ex = ExportRenderer::new(gpu, sched());
+    let kennzahlen = |a: &Rgb16Image, b: &Rgb16Image| {
+        let (max16, anders) = max_abw16(a, b);
+        let mut max8 = 0u8;
+        let mut ueber = 0usize;
+        for (x, y) in a.data.iter().zip(&b.data) {
+            let d = acht(*x).abs_diff(acht(*y));
+            max8 = max8.max(d);
+            if d > 1 {
+                ueber += 1;
+            }
+        }
+        format!(
+            "max16 {max16}, ungleich {anders} von {}, max8 {max8}, >1/255 {ueber}",
+            a.data.len()
+        )
+    };
+    for (name, p) in &faelle {
+        for voll in [true, false] {
+            ex.__full_window(voll);
+            ex.__export_tile_size(Some(1 << 20));
+            let ganz = exportieren(gpu, &ex, &img, p);
+            ex.__export_tile_size(Some(256));
+            let k = exportieren(gpu, &ex, &img, p);
+            eprintln!(
+                "DIAG2 {name} ganzes-fenster={voll} Kachel 256 ({} Kacheln): {}",
+                ex.__last_stats().tiles,
+                kennzahlen(&ganz, &k)
+            );
+            // Zweimal dasselbe: ist der Export ueberhaupt deterministisch?
+            let k2 = exportieren(gpu, &ex, &img, p);
+            eprintln!(
+                "DIAG2 {name} ganzes-fenster={voll} Wiederholung: {}",
+                kennzahlen(&k, &k2)
+            );
+        }
+    }
+    ex.__full_window(false);
+    let dev = Developer::new(gpu, wgpu::TextureFormat::Rgba8Unorm);
+    let src = SourceTexture::upload(gpu, &img).expect("Upload");
+    for (name, p) in &faelle {
+        ex.__export_tile_size(Some(1 << 20));
+        let e = exportieren(gpu, &ex, &img, p);
+        let ref8 = dev.render_to_rgba8(gpu, &src, p).expect("render_to_rgba8");
+        let e8 = auf_rgba8(&e);
+        let mut max = 0u8;
+        let mut ueber = 0usize;
+        for (a, b) in e8.as_chunks::<4>().0.iter().zip(ref8.as_chunks::<4>().0) {
+            for c in 0..3 {
+                let d = a[c].abs_diff(b[c]);
+                max = max.max(d);
+                if d > 1 {
+                    ueber += 1;
+                }
+            }
+        }
+        eprintln!("DIAG2 {name} Export 1 Kachel gegen render_to_rgba8: max {max}, >1/255 {ueber}");
     }
 }

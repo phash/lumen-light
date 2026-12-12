@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use lumen_core::sched::CpuBudget;
 use lumen_export::{
     ExportMeta, ExportOptions, Preset, Target, encode, resize_to, stem_of, write_new,
 };
@@ -46,6 +47,17 @@ pub struct ExportMeasure {
     pub export_ms: Option<f64>,
     pub export_web_ms: Option<f64>,
     pub export_bg_core_p95_ms: Option<f64>,
+    /// Gescheiterte Serie Voll/Web (dann laeuft auch die Last-Messung nicht).
+    pub error: Option<String>,
+    /// Gescheiterte Last-Messung `export_bg_core_p95` allein.
+    pub bg_error: Option<String>,
+    pub json: Value,
+}
+
+/// Ergebnis einer Last-Messung `export_bg_core_p95` allein (Wiederholung
+/// unter `--retry-red-frames`).
+pub struct BgMeasure {
+    pub p95: Option<f64>,
     pub error: Option<String>,
     pub json: Value,
 }
@@ -68,12 +80,13 @@ fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1000.0
 }
 
-/// Decode-Threads wie der Export-Thread der App (`CpuBudget::
-/// background_workers` = max(1, min(4, physisch − 2))); ohne Topologie
-/// gilt `available_parallelism` als physisch.
+/// Decode-Threads wie der Export-Thread der App:
+/// `CpuBudget::background_workers`. Die Topologie (physische Kerne) liest
+/// nur die App (`catalog_bridge::system_cpu_budget`); hier gilt
+/// `available_parallelism` als physisch (testbox ohne SMT: gleich).
 fn decode_threads() -> u32 {
     let n = std::thread::available_parallelism().map_or(1, usize::from);
-    n.saturating_sub(2).clamp(1, 4) as u32
+    CpuBudget::new(n, n).background_workers() as u32
 }
 
 /// Export-Parameter mit Rauschmodell `noise`.
@@ -336,6 +349,7 @@ pub fn measure_export(
         export_bg_core_p95_ms: None,
         json: json!({ "error": e }),
         error: Some(e),
+        bg_error: None,
     };
     let a = gpu.adapter_summary();
     if a.software || a.device_type == wgpu::DeviceType::Cpu {
@@ -344,6 +358,7 @@ pub fn measure_export(
             export_web_ms: None,
             export_bg_core_p95_ms: None,
             error: None,
+            bg_error: None,
             json: json!({ "skipped": "Software-Adapter, nicht gemessen" }),
         };
     }
@@ -359,16 +374,24 @@ pub fn measure_export(
         let sched = GpuScheduler::new(Arc::new(SystemSchedClock::new()));
         sched.set_pause_enabled(false);
         let renderer = ExportRenderer::new(gpu, sched);
+        // Aufwaermen: Pipelines dieses Renderers, Page-Cache der Datei. Der
+        // Renderer im Stapel-Thread von `bg_core` ist ein eigener und baut
+        // seine Pipelines erst unter Last (der Treiber-Cache hilft; sonst
+        // faellt das nur gegen den Export aus, nie gegen die Frames).
         let warm = guarded(|| export_once(gpu, &renderer, registry, path, Preset::Full, &dir))?;
         let (voll, voll_json) = serie(gpu, &renderer, registry, path, Preset::Full, &dir, runs)?;
         let (web, web_json) = serie(gpu, &renderer, registry, path, Preset::Web, &dir, runs)?;
         drop(renderer);
-        let (bg, bg_json) = bg_core(gpu, proxy, registry, path, &dir)?;
+        let (bg, bg_error, bg_json) = match bg_core(gpu, proxy, registry, path, &dir) {
+            Ok((p, j)) => (p, None, j),
+            Err(e) => (None, Some(e.clone()), json!({ "error": e })),
+        };
         Ok(ExportMeasure {
             export_ms: Some(voll),
             export_web_ms: Some(web),
             export_bg_core_p95_ms: bg,
             error: None,
+            bg_error,
             json: json!({
                 "set": EXPORT_SET_DESC,
                 "decode_threads": decode_threads(),
@@ -385,4 +408,37 @@ pub fn measure_export(
     })();
     let _ = std::fs::remove_dir_all(&dir);
     r.unwrap_or_else(fehler)
+}
+
+/// Nur die Last-Messung `export_bg_core_p95` (Wiederholung unter
+/// `--retry-red-frames`, Fixrunde Task 10): eigener Temp-Ordner, die Serien
+/// Voll/Web laufen nicht noch einmal.
+pub fn measure_export_bg(
+    gpu: &Gpu,
+    path: &str,
+    proxy: Option<&Rgb16Image>,
+    registry: &Arc<DecoderRegistry>,
+) -> BgMeasure {
+    let fehler = |e: String| BgMeasure {
+        p95: None,
+        json: json!({ "error": e }),
+        error: Some(e),
+    };
+    let Some(proxy) = proxy else {
+        return fehler("kein Proxy fuer export_bg_core_p95".to_string());
+    };
+    let dir = match temp_dir() {
+        Ok(d) => d,
+        Err(e) => return fehler(e),
+    };
+    let r = guarded(|| bg_core(gpu, proxy, registry, Path::new(path), &dir));
+    let _ = std::fs::remove_dir_all(&dir);
+    match r {
+        Ok((p95, json)) => BgMeasure {
+            p95,
+            error: None,
+            json,
+        },
+        Err(e) => fehler(e),
+    }
 }

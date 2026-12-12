@@ -172,8 +172,11 @@ pub struct BenchResult {
     pub export_web_ms: Option<f64>,
     /// N8: `core_p95` unter Export-Last (Gate `export_bg_core_p95`).
     pub export_bg_core_p95_ms: Option<f64>,
-    /// Grund, wenn die Export-Messung gescheitert ist.
+    /// Grund, wenn die Export-Serie (Voll/Web) gescheitert ist; dann fehlen
+    /// beide Export-Gates.
     pub export_error: Option<String>,
+    /// Grund, wenn nur die Last-Messung `export_bg_core_p95` gescheitert ist.
+    pub export_bg_error: Option<String>,
     /// Adapter, auf dem `core_p95` gemessen wurde.
     pub adapter: AdapterSummary,
 }
@@ -437,13 +440,60 @@ pub fn check_export(result: &BenchResult, limits: &GateLimits) -> GateReport {
             limits.export_ms,
         ),
     }
-    stufe(
-        &mut r.failures,
-        "export_bg_core_p95",
-        result.export_bg_core_p95_ms,
-        limits.export_bg_core_p95_ms,
-    );
+    match &result.export_bg_error {
+        Some(e) => r.failures.push(format!(
+            "FEHLER export_bg_core_p95 fehlt (Last-Messung: {e})"
+        )),
+        None => stufe(
+            &mut r.failures,
+            "export_bg_core_p95",
+            result.export_bg_core_p95_ms,
+            limits.export_bg_core_p95_ms,
+        ),
+    }
     r
+}
+
+/// `true`, wenn `export_bg_core_p95` verfehlt ist (Wert ab der Grenze,
+/// fehlender Wert oder gescheiterte Last-Messung). Ausloeser der
+/// Wiederholung unter `--retry-red-frames` (Fixrunde Task 10: GPU-Frame-Gate
+/// unter 4C). Nicht bei gescheiterter Serie Voll/Web (die Last-Messung lief
+/// dann nicht) und nicht, wenn `core_p95` hier nicht messbar ist
+/// (Software-Adapter, keine Zeitstempel: SKIP bzw. Fehler unabhaengig vom
+/// Messwert).
+pub fn export_bg_failed(result: &BenchResult, limits: &GateLimits) -> bool {
+    if core_unmessbar(result).is_some() || result.export_error.is_some() {
+        return false;
+    }
+    result.export_bg_error.is_some()
+        || !result
+            .export_bg_core_p95_ms
+            .is_some_and(|v| v < limits.export_bg_core_p95_ms)
+}
+
+/// 4C fuer `export_bg_core_p95` (wie `merge_frame_retry`): der erste Wert
+/// zaehlt, wenn er gruen war, sonst der der Wiederholung (`retry_p95`). Eine
+/// gescheiterte Wiederholung (`retry_error`) laesst den ersten Lauf stehen;
+/// eine gescheiterte Last-Messung des ersten Laufs ersetzt die
+/// Wiederholung. Alle anderen Werte bleiben vom ersten Lauf.
+pub fn merge_export_bg_retry(
+    first: &BenchResult,
+    retry_p95: Option<f64>,
+    retry_error: Option<String>,
+    limits: &GateLimits,
+) -> BenchResult {
+    let gruen = first.export_bg_error.is_none()
+        && first
+            .export_bg_core_p95_ms
+            .is_some_and(|v| v < limits.export_bg_core_p95_ms);
+    if gruen || retry_error.is_some() {
+        return first.clone();
+    }
+    BenchResult {
+        export_bg_core_p95_ms: retry_p95,
+        export_bg_error: None,
+        ..first.clone()
+    }
 }
 
 impl GateReport {
@@ -915,6 +965,7 @@ mod tests {
             export_web_ms: Some(900.0),
             export_bg_core_p95_ms: Some(6.0),
             export_error: None,
+            export_bg_error: None,
             adapter: AdapterSummary {
                 name: "AMD Radeon 680M (RADV REMBRANDT)".to_string(),
                 device_type: wgpu::DeviceType::IntegratedGpu,
@@ -1290,6 +1341,75 @@ mod tests {
             );
             assert_eq!(r.failures.len(), 2, "{:?}", r.failures);
         }
+    }
+
+    /// Fixrunde Task 10 (Ruling: `export_bg_core_p95` ist ein GPU-Frame-Gate
+    /// unter 4C): rot oder fehlend loest unter `--retry-red-frames` genau
+    /// eine Wiederholung der Last-Messung aus; je Gate zaehlt der erste Wert,
+    /// wenn er gruen war, sonst der der Wiederholung. Rot nur, wenn beide rot.
+    #[test]
+    fn export_bg_wiederholung_rot_nur_wenn_beide_rot() {
+        let l = GateProfile::Testbox.limits();
+        let mut erst = ergebnis(200.0, 1700.0, 1700.0, 7.3);
+        assert!(!export_bg_failed(&erst, &l), "gruen");
+        erst.export_bg_core_p95_ms = Some(8.05);
+        assert!(export_bg_failed(&erst, &l));
+        // Wiederholung gruen: zaehlt, Serie Voll/Web bleibt vom ersten Lauf.
+        let m = merge_export_bg_retry(&erst, Some(7.8), None, &l);
+        assert_eq!(m.export_bg_core_p95_ms, Some(7.8));
+        assert_eq!(m.export_ms, erst.export_ms);
+        assert!(check_export(&m, &l).failures.is_empty());
+        // Wiederholung auch rot: rot (Wert der Wiederholung).
+        let m = merge_export_bg_retry(&erst, Some(8.2), None, &l);
+        let r = check_export(&m, &l);
+        assert_eq!(
+            r.failures,
+            vec!["FEHLER export_bg_core_p95 8.20 ms ≥ Grenze 8.0 ms".to_string()]
+        );
+        // Gescheiterte Wiederholung laesst den ersten Lauf stehen.
+        let m = merge_export_bg_retry(&erst, None, Some("weg".into()), &l);
+        assert_eq!(m.export_bg_core_p95_ms, Some(8.05));
+        assert_eq!(m.export_bg_error, None);
+        // Gruener erster Lauf bleibt, auch wenn die Wiederholung rot waere.
+        let mut gruen = erst.clone();
+        gruen.export_bg_core_p95_ms = Some(7.9);
+        let m = merge_export_bg_retry(&gruen, Some(9.0), None, &l);
+        assert_eq!(m.export_bg_core_p95_ms, Some(7.9));
+        // Gescheiterte Last-Messung des ersten Laufs: rot, die Wiederholung
+        // ersetzt sie; nur export_bg_core_p95 ist betroffen.
+        let mut kaputt = erst.clone();
+        kaputt.export_bg_core_p95_ms = None;
+        kaputt.export_bg_error = Some("nur 150 gemessene Frames".into());
+        let r = check_export(&kaputt, &l);
+        assert_eq!(
+            r.failures,
+            vec![
+                "FEHLER export_bg_core_p95 fehlt (Last-Messung: nur 150 gemessene Frames)"
+                    .to_string()
+            ]
+        );
+        assert_eq!(
+            r.reports.len(),
+            1,
+            "export_ms bleibt Bericht: {:?}",
+            r.reports
+        );
+        assert!(export_bg_failed(&kaputt, &l));
+        let m = merge_export_bg_retry(&kaputt, Some(7.7), None, &l);
+        assert_eq!(m.export_bg_core_p95_ms, Some(7.7));
+        assert_eq!(m.export_bg_error, None);
+        assert!(check_export(&m, &l).failures.is_empty());
+        // Keine Wiederholung: Serie gescheitert, Software-Adapter (mit und
+        // ohne Freigabe), keine Zeitstempel.
+        let mut serie = erst.clone();
+        serie.export_error = Some("Decode kaputt".into());
+        assert!(!export_bg_failed(&serie, &l));
+        let mut sw = erst.clone();
+        sw.adapter.software = true;
+        assert!(!export_bg_failed(&sw, &l));
+        let mut ohne = erst.clone();
+        ohne.timestamps = false;
+        assert!(!export_bg_failed(&ohne, &l));
     }
 
     #[test]

@@ -805,7 +805,9 @@ fn im_tor_geparkt(sched: &Arc<GpuScheduler>) -> ThumbRenderer {
     r
 }
 
-/// `drop(r)` auf einem Hilfsthread, Rueckgabe: Dauer (None = haengt).
+/// `drop(r)` auf einem Hilfsthread, Rueckgabe: Dauer (None = haengt
+/// laenger als `MAX_BEENDEN`). Haengt es, wartet die Diagnose bis 60 s
+/// weiter und druckt die wirkliche Dauer.
 fn drop_mit_frist(r: ThumbRenderer) -> Option<Duration> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -813,7 +815,14 @@ fn drop_mit_frist(r: ThumbRenderer) -> Option<Duration> {
         drop(r);
         let _ = tx.send(t.elapsed());
     });
-    rx.recv_timeout(MAX_BEENDEN).ok()
+    match rx.recv_timeout(MAX_BEENDEN) {
+        Ok(d) => Some(d),
+        Err(_) => {
+            let spaeter = rx.recv_timeout(Duration::from_secs(60)).ok();
+            eprintln!("DIAG Drop ueber {MAX_BEENDEN:?}, fertig nach {spaeter:?} (None = > 60 s)");
+            None
+        }
+    }
 }
 
 #[test]
