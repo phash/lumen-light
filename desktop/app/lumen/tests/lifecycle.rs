@@ -473,3 +473,74 @@ fn software_banner() {
     t.step();
     assert!(t.h.state().banner(BannerKind::Software).is_none());
 }
+
+// ----- Export (N8 Task 8) -----
+
+fn export_app() -> (T, common::fake_export::FakeExport) {
+    let fake = common::fake_export::FakeExport::default();
+    let f2 = fake.clone();
+    let t = app_mit(move |deps, _| deps.export = Some(Box::new(f2)));
+    (t, fake)
+}
+
+#[test]
+fn beenden_wartet_auf_export_rueckfrage() {
+    use lumen::export_worker::{ExportEvent, ExportItem, ExportJobId, ExportProgress};
+    let (mut t, fake) = export_app();
+    let opts = lumen_export::Preset::Web.options(lumen_export::Target::BesideOriginal);
+    let items = ["a.NEF", "b.NEF", "c.NEF"]
+        .iter()
+        .map(|n| ExportItem::file(PathBuf::from("/x").join(n)))
+        .collect();
+    let id = t
+        .app()
+        .start_export(items, opts.clone())
+        .expect("gestartet");
+    assert_eq!(id, ExportJobId(1));
+    assert_eq!(fake.0.lock().unwrap().started[0].2, opts);
+    fake.push(ExportEvent::Progress(ExportProgress {
+        job: id,
+        done: 1,
+        total: 3,
+        failed: 0,
+    }));
+    t.step();
+    // Schliessen: aufgehalten, Rueckfrage statt Beenden.
+    let b = t.schliessen();
+    assert!(b.contains(&ViewportCommand::CancelClose), "{b:?}");
+    assert!(!b.contains(&ViewportCommand::Close), "{b:?}");
+    assert_eq!(t.app().export_quit_question(), Some((1, 3)));
+    // Weiter exportieren.
+    t.app().keep_export_running();
+    assert_eq!(t.app().export_quit_question(), None);
+    assert!(!t.step().contains(&ViewportCommand::Close));
+    // Nochmal, jetzt bestaetigt: Abbruch und Beenden.
+    t.schliessen();
+    assert!(t.app().export_quit_question().is_some());
+    t.app().confirm_quit_export();
+    assert_eq!(fake.0.lock().unwrap().cancelled, vec![id]);
+    t.warte_befehl(&ViewportCommand::Close);
+}
+
+#[test]
+fn export_fertig_waehrend_rueckfrage_beendet() {
+    use lumen::export_worker::{ExportEvent, ExportItem};
+    let (mut t, fake) = export_app();
+    let opts = lumen_export::Preset::Full.options(lumen_export::Target::BesideOriginal);
+    let id = t
+        .app()
+        .start_export(vec![ExportItem::file(PathBuf::from("/x/a.NEF"))], opts)
+        .unwrap();
+    t.schliessen();
+    assert!(t.app().export_quit_question().is_some());
+    fake.set_running(false);
+    fake.push(ExportEvent::Finished {
+        job: id,
+        done: 1,
+        failed: 0,
+        out_dirs: vec![PathBuf::from("/x/Export")],
+        cancelled: false,
+    });
+    t.warte_befehl(&ViewportCommand::Close);
+    assert!(fake.0.lock().unwrap().cancelled.is_empty());
+}

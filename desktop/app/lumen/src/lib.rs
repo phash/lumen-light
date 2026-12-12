@@ -26,6 +26,7 @@ pub mod device;
 pub mod diag;
 pub mod diag_headless;
 pub mod events;
+pub mod export_worker;
 pub mod folder;
 pub mod fonts;
 pub mod input;
@@ -117,13 +118,28 @@ pub fn run(args: cli::Args, env: lifecycle::StartEnv) -> eframe::Result {
             let clock: Arc<dyn clock::Clock> = Arc::new(clock::SystemClock::new());
             let registry = Arc::new(lumen_raw::DecoderRegistry::with_builtin());
             let catalog = open_catalog(&cc.egui_ctx);
-            let thumbs = Some(thumb_deps(
+            let thumbs = thumb_deps(
                 &renderer,
                 &clock,
                 &registry,
                 &cc.egui_ctx,
                 catalog.is_some(),
-            ));
+            );
+            // Export-Thread `lumen-export` (N8): geteiltes Geraet, derselbe
+            // Scheduler wie die Vorschaubilder.
+            let export = {
+                let ctx = cc.egui_ctx.clone();
+                let notify: lumen_raw::Notify = Arc::new(move || ctx.request_repaint());
+                Box::new(export_worker::ExportWorker::spawn(
+                    renderer.gpu().share(),
+                    Arc::clone(&thumbs.sched),
+                    Arc::clone(&registry),
+                    catalog_bridge::system_cpu_budget(),
+                    lumen_sidecar::app_dirs::data_dir(),
+                    notify,
+                )) as Box<dyn export_worker::ExportBackend>
+            };
+            let thumbs = Some(thumbs);
             let deps = AppDeps {
                 renderer,
                 clock,
@@ -141,6 +157,7 @@ pub fn run(args: cli::Args, env: lifecycle::StartEnv) -> eframe::Result {
                 catalog,
                 reveal: Some(Arc::new(open_ui::SystemReveal)),
                 thumbs,
+                export: Some(export),
             };
             Ok(Box::new(LumenApp::new(cc, deps)))
         }),

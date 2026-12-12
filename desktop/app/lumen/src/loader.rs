@@ -267,6 +267,14 @@ impl<P: PreparedValue + Send + 'static> Loader<P> {
         self.full.as_ref().is_some_and(|(g, _)| *g == generation)
     }
 
+    /// Vollbild der Generation (Export des offenen Bildes, N8).
+    pub fn full_image(&self, generation: u64) -> Option<Arc<Rgb16Image>> {
+        self.full
+            .as_ref()
+            .filter(|(g, _)| *g == generation)
+            .map(|(_, f)| Arc::clone(f))
+    }
+
     /// Proxy mit langer Kante `edge` aus dem Vollbild neu bauen. `false`,
     /// solange `Full` fehlt; der Wunsch bleibt dann stehen und laeuft bei
     /// `Full` (ein spaeterer Wunsch ersetzt ihn).

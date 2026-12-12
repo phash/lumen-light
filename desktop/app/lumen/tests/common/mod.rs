@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 
 pub mod fake_catalog;
+pub mod fake_export;
 pub mod library;
 
 use std::path::PathBuf;

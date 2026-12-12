@@ -66,6 +66,7 @@ use crate::clock::{Clock, FakeClock, Millis};
 use crate::commands::{CommandBus, CommandEnv};
 use crate::diag::DiagRun;
 use crate::events::{AppEvent, EventBus, OpenedImage};
+use crate::export_worker::{ExportBackend, ExportItem, ExportJobId, ExportJobs};
 use crate::folder::{FolderList, NavDir, is_raw_ext};
 use crate::input::{self, AppFlags};
 use crate::io_worker::{IoJob, IoResult, IoWorker, PendingOutcome, Waker, beside_signature};
@@ -207,6 +208,9 @@ pub struct AppDeps<R> {
     /// GPU-Scheduler und Hintergrund-Renderer (N6 Task 20); `None` = keine
     /// Hintergrund-Vorschaubilder, keine Pause (Tests, Selbsttest).
     pub thumbs: Option<ThumbDeps>,
+    /// Export-Thread `lumen-export` (N8 Task 8); `None` = kein Export
+    /// (Tests, Selbsttest).
+    pub export: Option<Box<dyn ExportBackend>>,
 }
 
 impl<R> AppDeps<R> {
@@ -229,6 +233,7 @@ impl<R> AppDeps<R> {
             catalog: None,
             reveal: None,
             thumbs: None,
+            export: None,
         }
     }
 }
@@ -463,6 +468,14 @@ pub struct LumenApp<R: Renderer> {
     library_open_wait: Option<ImageId>,
     /// Blaettern in der Ergebnisliste (gehaltene Taste bzw. Zeilen fehlen).
     catalog_nav: CatalogNav,
+    /// Export-Thread (N8 Task 8), `None` = kein Export.
+    export: Option<Box<dyn ExportBackend>>,
+    /// Stapel dieser Sitzung (Jobleiste, Fehlerliste).
+    export_jobs: ExportJobs,
+    /// Beenden wartet auf die Rueckfrage „Export läuft …“.
+    export_quit_ask: bool,
+    /// Rueckfrage bestaetigt: Beenden bricht den Export ab.
+    export_quit_confirmed: bool,
 }
 
 /// Ein im Editor geoeffnetes Katalog-Bild.
@@ -694,6 +707,10 @@ impl<R: Renderer> LumenApp<R> {
             library_notice: None,
             library_open_wait: None,
             catalog_nav: CatalogNav::default(),
+            export: deps.export,
+            export_jobs: ExportJobs::default(),
+            export_quit_ask: false,
+            export_quit_confirmed: false,
         };
         if deps.restarted.is_some() {
             app.set_banner(Banner::new(
@@ -3062,6 +3079,7 @@ impl<R: Renderer> LumenApp<R> {
         }
         self.events.tick(now);
         self.poll_catalog(ctx, now);
+        self.poll_export();
         self.tick_catalog_open(now);
         self.note_edit(now);
         self.refresh_sidebar_model();
@@ -3119,6 +3137,118 @@ impl<R: Renderer> LumenApp<R> {
         }
     }
 
+    // ----- Export (N8 Task 8) -----
+
+    /// Startet einen Export-Stapel. Vorher wird ein ausstehender Autosave
+    /// sofort ausgeloest (Spec „Quelle und Edit-State“) und die Wurzeln der
+    /// erkannten Karten weitergereicht. `None` ohne Export-Thread oder ohne
+    /// Bilder.
+    pub fn start_export(
+        &mut self,
+        items: Vec<ExportItem>,
+        opts: lumen_export::ExportOptions,
+    ) -> Option<ExportJobId> {
+        if items.is_empty() {
+            return None;
+        }
+        let now = self.clock.now();
+        if self.session.is_some() {
+            self.state.flush();
+            self.note_edit(now);
+            self.autosave.on_focus_lost(now);
+            for o in self.autosave.due(now) {
+                self.send_write(o);
+            }
+        }
+        let export = self.export.as_ref()?;
+        export.set_card_roots(
+            self.library
+                .cards()
+                .iter()
+                .map(|c| c.root.clone())
+                .collect(),
+        );
+        let total = items.len() as u64;
+        let id = export.start(items, opts);
+        self.export_jobs.started(id, total);
+        Some(id)
+    }
+
+    /// Bricht einen Stapel ab (Jobleiste).
+    pub fn cancel_export(&mut self, job: ExportJobId) {
+        if let Some(e) = &self.export {
+            e.cancel(job);
+        }
+    }
+
+    /// Stapel dieser Sitzung (Jobleiste, Fehlerliste).
+    pub fn export_jobs(&self) -> &ExportJobs {
+        &self.export_jobs
+    }
+
+    /// Meldung eines fertigen Stapels schliessen.
+    pub fn dismiss_export(&mut self, job: ExportJobId) {
+        self.export_jobs.dismiss(job);
+    }
+
+    /// Beenden wartet auf die Rueckfrage: (bearbeitet, gesamt) der offenen
+    /// Stapel fuer „Export läuft ({d} / {t}). Beenden bricht ihn ab.“
+    pub fn export_quit_question(&self) -> Option<(u64, u64)> {
+        if !self.export_quit_ask {
+            return None;
+        }
+        Some(self.export_jobs.open_progress().unwrap_or((0, 0)))
+    }
+
+    /// Rueckfrage bestaetigt: alle offenen Stapel abbrechen und beenden.
+    pub fn confirm_quit_export(&mut self) {
+        self.export_quit_ask = false;
+        self.export_quit_confirmed = true;
+        let offen: Vec<ExportJobId> = self.export_jobs.open().map(|j| j.progress.job).collect();
+        for id in offen {
+            self.cancel_export(id);
+        }
+        self.begin_quit();
+    }
+
+    /// Rueckfrage verneint: weiter exportieren, nicht beenden.
+    pub fn keep_export_running(&mut self) {
+        self.export_quit_ask = false;
+    }
+
+    /// Das offene Bild als Export-Eintrag: Stand im Speicher, volles Bild,
+    /// volles Rauschmodell (falls schon da, sonst schaetzt der Export es auf
+    /// dem vollen Bild). `None`, solange das volle Bild fehlt.
+    pub fn live_export_item(&self) -> Option<ExportItem> {
+        let s = self.session.as_ref()?;
+        let full = self.loader.full_image(s.generation)?;
+        let noise = self
+            .noise
+            .filter(|n| n.full && n.generation == s.generation)
+            .map(|n| n.model);
+        let meta = s.meta.clone().unwrap_or_default();
+        Some(ExportItem {
+            path: s.path.clone(),
+            catalog: None,
+            live: Some((self.state.to_edit_state(), full, noise, meta)),
+        })
+    }
+
+    /// Ereignisse des Export-Threads abholen (nur aus `logic()`).
+    fn poll_export(&mut self) {
+        let Some(e) = &self.export else {
+            return;
+        };
+        for ev in e.poll() {
+            self.export_jobs.on_event(ev);
+        }
+        // Export inzwischen fertig: die Rueckfrage erledigt sich.
+        if self.export_quit_ask && self.export_jobs.open_progress().is_none() {
+            self.export_quit_ask = false;
+            self.begin_quit();
+        }
+    }
+
     // ----- Beenden und Grafikfehler -----
 
     /// Fenster-Schliessen (Titelleiste, Alt+F4): aufhalten und das Beenden
@@ -3145,6 +3275,15 @@ impl<R: Renderer> LumenApp<R> {
     }
 
     fn begin_quit_at(&mut self, now: Millis) {
+        // Laufender Export: erst fragen (Spec „Fortschritt, Abbruch,
+        // Fehler“); die Rueckfrage zeichnet Task 9.
+        if !self.export_quit_confirmed
+            && *self.quit.phase() == crate::lifecycle::QuitPhase::Idle
+            && self.export.as_ref().is_some_and(|e| e.running())
+        {
+            self.export_quit_ask = true;
+            return;
+        }
         if !self.quit.start(now) {
             return;
         }

@@ -43,6 +43,8 @@ sha2.workspace = true
 # N6: Katalog (Bibliothek), Vorschaubilder dekodieren (`lumen-thumb-io`).
 lumen-catalog.workspace = true
 image.workspace = true
+# N8: Export (Optionen, Encoder, Schreiben ohne Ueberschreiben).
+lumen-export.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
@@ -53,6 +55,8 @@ winit.workspace = true
 
 [dev-dependencies]
 egui_kittest.workspace = true
+# N8: EXIF der Export-Dateien pruefen.
+kamadak-exif.workspace = true
 insta.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]

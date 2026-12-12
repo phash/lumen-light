@@ -295,6 +295,7 @@ fn deps(renderer: WgpuRenderer) -> AppDeps<WgpuRenderer> {
         catalog: None,
         reveal: None,
         thumbs: None,
+        export: None,
     }
 }
 

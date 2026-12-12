@@ -178,6 +178,45 @@ mod tests {
     }
 
     #[test]
+    fn begleitdatei_neuer_defekt_unlesbar_nur_hinweis() {
+        let k = zustand(1.0);
+        let faelle = [
+            (
+                Loaded::Newer {
+                    at: Location::Beside,
+                    disk: disk(1),
+                },
+                StartHint::SidecarNewer,
+            ),
+            (
+                Loaded::Corrupt {
+                    at: Location::Beside,
+                    disk: disk(1),
+                    reason: "kaputt".into(),
+                },
+                StartHint::SidecarBroken,
+            ),
+            (
+                Loaded::Unreadable {
+                    at: Location::Beside,
+                    error: std::io::Error::other("weg"),
+                },
+                StartHint::SidecarUnreadable,
+            ),
+        ];
+        for (l, erwartet) in &faelle {
+            // Mit Katalog: Katalogstand, Hinweis.
+            let (st, h) = start_state(Some(&k), None, Some(l), Some(100), zustand(0.0));
+            assert_eq!(st, k);
+            assert_eq!(h, *erwartet);
+            // Ohne Katalog: Standard, Hinweis.
+            let (st, h) = start_state(None, None, Some(l), Some(100), zustand(0.0));
+            assert_eq!(st, zustand(0.0));
+            assert_eq!(h, *erwartet);
+        }
+    }
+
+    #[test]
     fn raw_ohne_alles_mit_linsenautomatik() {
         let m = RawMeta {
             make: "Nikon".into(),
