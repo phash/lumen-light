@@ -18,11 +18,14 @@ lumen-plugin-api = { path = "crates/lumen-plugin-api" }
 lumen-core = { path = "crates/lumen-core" }
 lumen-sidecar = { path = "crates/lumen-sidecar" }
 lumen-catalog = { path = "crates/lumen-catalog" }
+lumen-export = { path = "crates/lumen-export" }
 thiserror = "=2.0.21"
 libc = "=0.2.191"
 memmap2 = "=0.9.12"
 # Nicht-RAW-Quellen (Ruling 13/15): nur jpeg/png/tiff.
 image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png", "tiff"] }
+# TIFF 16 bit direkt (Export N8); gleiche Version wie image sie zieht.
+tiff = { version = "=0.11.3", default-features = false, features = ["deflate"] }
 # EXIF fuer JPEG/TIFF/PNG (Ruling 11).
 kamadak-exif = "=0.6.2"
 serde_json = { version = "=1.0.154", features = ["float_roundtrip"] }

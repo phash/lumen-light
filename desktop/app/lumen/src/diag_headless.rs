@@ -430,6 +430,7 @@ fn messen(diag: &LibraryDiag, main_start: Instant) -> Result<LibraryDiagJson, St
         catalog: Some(Box::new(catalog) as Box<dyn CatalogPort>),
         reveal: None,
         thumbs: Some(thumbs),
+        export: None,
     };
     let cc = off.creation_context();
     let app = LumenApp::new(&cc, deps);

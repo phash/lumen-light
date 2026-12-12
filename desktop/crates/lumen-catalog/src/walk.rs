@@ -2,6 +2,7 @@
 //! „Referenz-Import“, Regeln). Rekursiv mit `walkdir`, symbolische Links (und
 //! unter Windows Junctions) werden nie verfolgt, versteckte Eintraege und
 //! `.lumen-tmp-*` uebersprungen, Namen ausserhalb von UTF-8 gezaehlt (A10).
+//! Export-Unterordner (`is_export_dir`, N8) werden nicht betreten.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -45,6 +46,28 @@ pub fn is_candidate(name: &str, is_hidden_attr: bool) -> Candidate {
     } else {
         Candidate::Skip
     }
+}
+
+/// Export-Unterordner (`lumen_export::EXPORT_DIR`, N8 I1): Exporte „neben
+/// dem Original“ kommen nie von selbst in den Katalog. Import, Watcher und
+/// Abgleich ueberspringen Ordner dieses Namens unterhalb einer Wurzel (eine
+/// Wurzel, die selbst so heisst, wird normal importiert). Unter Windows ohne
+/// Gross/Klein wie NTFS.
+pub fn is_export_dir(name: &str) -> bool {
+    if cfg!(windows) {
+        name.eq_ignore_ascii_case(lumen_export::EXPORT_DIR)
+    } else {
+        name == lumen_export::EXPORT_DIR
+    }
+}
+
+/// Liegt `path` in einem Export-Unterordner von `root` (`is_export_dir` fuer
+/// einen Teil zwischen `root` und `path`, `path` selbst eingeschlossen)?
+pub fn in_export_dir(root: &Path, path: &Path) -> bool {
+    path.strip_prefix(root).is_ok_and(|rel| {
+        rel.components()
+            .any(|c| c.as_os_str().to_str().is_some_and(is_export_dir))
+    })
 }
 
 /// Ein Fund im Baum.
@@ -183,7 +206,7 @@ pub(crate) fn walk(
             continue;
         };
         if ft.is_dir() {
-            if hidden || name.starts_with('.') {
+            if hidden || name.starts_with('.') || is_export_dir(name) {
                 it.skip_current_dir();
                 if let Some(rel) = rel_of(root, root_rel, e.path())
                     && !f(WalkEvent::Skipped { rel })

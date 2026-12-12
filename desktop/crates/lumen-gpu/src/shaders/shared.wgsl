@@ -9,15 +9,19 @@
 // spaeter fuer Rastermasken (KI-Masken nach N9).
 @group(0) @binding(2) var src_sampler: sampler;
 
-// Geometrie (N4, `Geo` in params.rs): UV-Matrix Ausgabe-UV -> Quell-UV
-// (Spalten, w = 0), Linse (distortion, vignette, tca_r, tca_b) und Flags
-// (x: Verzeichnung rechnen, y: Vignette, z: TCA ueber der Web-Schwelle).
+// Geometrie (N4, `Geo` in params.rs): UV-Matrix Ziel-UV -> Quell-UV der
+// ganzen Quelle (Spalten, w = 0), Linse (distortion, vignette, tca_r, tca_b),
+// Flags (x: Verzeichnung rechnen, y: Vignette, z: TCA ueber der
+// Web-Schwelle) und Quell-Fenster (N8 Task 5): Quell-Texturen werden bei
+// src_win.xy + uv * src_win.zw gelesen, Identitaet (0, 0, 1, 1). v_uv,
+// Masken, Linse und Vignette bleiben in UV der ganzen Quelle.
 struct Geo {
   uv_c0: vec4<f32>,
   uv_c1: vec4<f32>,
   uv_c2: vec4<f32>,
   lens: vec4<f32>,
   flags: vec4<u32>,
+  src_win: vec4<f32>,
 }
 @group(0) @binding(5) var<uniform> geo: Geo;
 

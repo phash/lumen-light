@@ -10,6 +10,8 @@ description = "Messung der Decode-Stufen und der GPU-Zeit, Leistungs-Gate (Rulin
 lumen-core.workspace = true
 lumen-raw.workspace = true
 lumen-gpu.workspace = true
+# N8 Task 10: Export-Gates (export_ms, export_bg_core_p95).
+lumen-export.workspace = true
 wgpu.workspace = true
 serde_json.workspace = true
 # N6 Task 21: `lumen-bench catalog` (Katalog-Gates G1-G10).

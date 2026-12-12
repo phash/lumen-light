@@ -1941,9 +1941,11 @@ dependencies = [
  "egui_kittest",
  "image",
  "insta",
+ "kamadak-exif",
  "libc",
  "lumen-catalog",
  "lumen-core",
+ "lumen-export",
  "lumen-gpu",
  "lumen-plugin-api",
  "lumen-plugin-manifest",
@@ -1967,6 +1969,7 @@ version = "0.1.0"
 dependencies = [
  "lumen-catalog",
  "lumen-core",
+ "lumen-export",
  "lumen-gpu",
  "lumen-raw",
  "rusqlite",
@@ -1982,6 +1985,7 @@ dependencies = [
  "insta",
  "libc",
  "lumen-core",
+ "lumen-export",
  "lumen-raw",
  "lumen-sidecar",
  "notify",
@@ -2007,6 +2011,19 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "lumen-export"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "kamadak-exif",
+ "libc",
+ "lumen-raw",
+ "thiserror 2.0.21",
+ "tiff",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

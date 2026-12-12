@@ -7,6 +7,9 @@
 # die Vorpass-Diagnose denoise_pass_*, bearbeitbar mit Rauschschaetzung
 # (noise_estimate_proxy_ms) und denoise_passes/detail_passes je Serie.
 # Seit N6 Task 21 zusaetzlich G9/G9e/G9b aus /tmp/n6-catalog-bench-*.json.
+# Seit N8 Task 10 export_ms, export_web_ms, export_bg_core_p95 und die
+# Export-Schritte (Decode, Rauschmodell, Rendern, Verkleinern, Kodieren,
+# Schreiben) der Vorgabe Voll.
 #
 # Messregel (Manuel 2026-12-07, G11 = Option 3): vor der Serie Vorbedingung
 # „ruhige testbox“ (scripts/ruhige-testbox.sh: kein fremder Slot, PSI cpu
@@ -80,8 +83,13 @@ for gate in ["core_p95_ms", "edit_p95_ms", "heavy_p95_ms", "heavy_drag_p95_ms",
              "detail_p95_ms", "denoise_drag_ms", "denoise_proxy_ms", "drag_p95_ms",
              "edit_maskpass_p95_ms", "heavy_maskpass_p95_ms",
              "denoise_pass_proxy_ms", "denoise_pass_drag_ms",
-             "editable_ms", "noise_estimate_proxy_ms"]:
+             "editable_ms", "noise_estimate_proxy_ms",
+             "export_ms", "export_web_ms", "export_bg_core_p95"]:
     zeile(gate, [l.get(gate) for l in laeufe])
+
+exporte = [(l.get("export") or {}).get("full") or {} for l in laeufe]
+for schritt in ["decode_ms", "noise_ms", "render_ms", "resize_ms", "encode_ms", "write_ms"]:
+    zeile(f"export voll {schritt}", [e.get(schritt) for e in exporte])
 
 frames = [l.get("frame") or {} for l in laeufe]
 zeile("core gpu_wall_ms_p50", [f.get("gpu_wall_ms_p50") for f in frames])

@@ -623,7 +623,7 @@ fn develop_liest_bindung_9() {
         !code.contains("fn detail_at("),
         "detail_at kommt per Codegen"
     );
-    assert_eq!(code.matches("detail_at(src_uv)").count(), 1);
+    assert_eq!(code.matches("detail_at(win_uv(src_uv))").count(), 1);
     for alt in ["DETAIL_DIRECT", "detail_direkt", "bilinear_load", "rand"] {
         assert!(
             !code

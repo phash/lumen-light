@@ -31,6 +31,8 @@
 //! `shaders/denoise.wgsl`, elf Fragment-Paesse) die Quelle in `denoised`, das
 //! die Quelle an Develop-Bindung 1 und im Detail-Cache ersetzt (nicht bei
 //! Bypass).
+//! Seit N8 Task 6 rendert `ExportRenderer` (`export`) ganze Bilder in
+//! Kacheln mit Quellfenster und 16-bit-Readback ueber den `GpuScheduler`.
 
 pub mod adapter;
 pub mod denoise;
@@ -38,6 +40,7 @@ mod denoise_pass;
 mod detail;
 mod device;
 mod error;
+mod export;
 pub mod frame_sets;
 mod half;
 mod histogram;
@@ -61,12 +64,16 @@ pub use denoise::{
 pub use detail::{DETAIL_BORDER, DETAIL_CACHE_FORMAT, DetailFilter, detail_cache_size};
 pub use device::{__quelltexel, Gpu, OPTIONAL_FEATURES, SourceTexture, TIMER_FEATURES};
 pub use error::GpuError;
+pub use export::{
+    EXPORT_FORMAT, EXPORT_NOISE_STRIDE, EXPORT_TILE_BORDER, EXPORT_TILE_MIN, EXPORT_TILE_START,
+    ExportRenderer, ExportStats, WINDOW_SAMPLE_STEP, half_to_u16, source_window,
+};
 pub use histogram::{GPU_HISTOGRAM_BINS, GPU_HISTOGRAM_BYTES, GpuHistogram, HistogramPass};
 pub use mask_effect::{MASK_EFFECT_ENTRIES, MASK_EFFECT_FORMAT};
 pub use masks::{LINEAR_BASE, MASK_SLOTS, MaskSlot, Masks, RADIAL_BASE, RASTER_BASE, pack_masks};
 pub use params::{
-    DevelopParams, Geo, Geometry, HSL_CENTERS, HSL_LUT_SIZE, HslLut, STAGE_THRESHOLD, Uniforms,
-    denoise_active, detail_active, flag, output_size,
+    DevelopParams, Geo, Geometry, HSL_CENTERS, HSL_LUT_SIZE, HslLut, RenderRef, SRC_WIN_IDENTITY,
+    STAGE_THRESHOLD, Uniforms, denoise_active, detail_active, flag, output_size,
 };
 pub use pipeline::{
     __build_denoise_pipelines, __build_detail_cache_pipeline, __build_mask_effect_pipeline,

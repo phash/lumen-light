@@ -11,7 +11,7 @@ use lumen::ui::{self, HistoryAvail, Menu, MenuModel};
 use lumen_core::editor::keys::cmd;
 
 /// Alle `cmd`-Konstanten (lumen-core, Builder-Ruling 6).
-const ALLE: [&str; 34] = [
+const ALLE: [&str; 35] = [
     cmd::ESCAPE,
     cmd::EDIT_RESET_ALL,
     cmd::VIEW_BYPASS_ON,
@@ -49,6 +49,8 @@ const ALLE: [&str; 34] = [
     cmd::IMPORT_ADD_FOLDER,
     // N6 Task 17: „Datei → Von Karte importieren …“.
     cmd::IMPORT_CARD,
+    // N8: „Datei → Exportieren …“ (Strg+E).
+    cmd::FILE_EXPORT,
 ];
 
 /// Menue „Bibliothek“ (Plan N6 Task 15/20): Kontext Bibliothek.
@@ -116,6 +118,7 @@ fn env(selection: u32, editable: bool) -> CommandEnv {
         editable,
         mask_counts: [0; 2],
         card: false,
+        export: false,
     }
 }
 
@@ -167,6 +170,17 @@ fn alle_builtins_registriert() {
     let mit = CommandEnv { card: true, ..ohne };
     assert!(!bus.is_enabled(cmd::IMPORT_CARD, &ohne));
     assert!(bus.is_enabled(cmd::IMPORT_CARD, &mit));
+    // Export (N8): global, nur mit exportierbarem Ziel.
+    assert_eq!(
+        bus.get(cmd::FILE_EXPORT).unwrap().context,
+        CommandContext::Global
+    );
+    let mit = CommandEnv {
+        export: true,
+        ..ohne
+    };
+    assert!(!bus.is_enabled(cmd::FILE_EXPORT, &ohne));
+    assert!(bus.is_enabled(cmd::FILE_EXPORT, &mit));
     for id in BIBLIOTHEK {
         let c = bus.get(id).unwrap();
         assert_eq!(c.context, CommandContext::Library, "{id}");
@@ -305,6 +319,7 @@ fn menue_pfade() {
             cmd::FILE_OPEN,
             cmd::IMPORT_ADD_FOLDER,
             cmd::IMPORT_CARD,
+            cmd::FILE_EXPORT,
             cmd::FILE_QUIT
         ]
     );
@@ -366,7 +381,8 @@ fn menue_pfade() {
     assert_eq!(titel(cmd::VIEW_EDITOR), strings::CMD_VIEW_EDITOR);
     assert_eq!(titel(cmd::IMPORT_ADD_FOLDER), strings::MENU_FILE_ADD_FOLDER);
     assert_eq!(titel(cmd::IMPORT_CARD), strings::MENU_FILE_IMPORT_CARD);
-    assert_eq!(im_menue, 21);
+    assert_eq!(titel(cmd::FILE_EXPORT), strings::MENU_FILE_EXPORT);
+    assert_eq!(im_menue, 22);
 }
 
 #[test]
@@ -436,7 +452,7 @@ fn menue_folgt_dem_bus() {
                 erwartet.push((x.title, x.enabled));
             }
         }
-        assert_eq!(erwartet.len(), 21);
+        assert_eq!(erwartet.len(), 22);
         // Gezeichnet: genau diese Eintraege mit dieser Freischaltung.
         let mut harness = common::harness_ui(|ui| {
             for m in Menu::ALL {

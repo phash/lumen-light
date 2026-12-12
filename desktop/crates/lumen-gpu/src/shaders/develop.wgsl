@@ -251,6 +251,12 @@ fn tone_process_v2(lin_in: vec3<f32>, eff_contrast: f32) -> vec3<f32> {
   return clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+// Quell-UV der ganzen Quelle -> UV der hochgeladenen Fenster-Textur
+// (N8 Task 5). Identitaet (0, 0, 1, 1) ist exakt: 0 + uv * 1 = uv.
+fn win_uv(uv: vec2<f32>) -> vec2<f32> {
+  return geo.src_win.xy + uv * geo.src_win.zw;
+}
+
 @fragment
 fn fs_main(vin: VsOut) -> @location(0) vec4<f32> {
   // v_uv aus dem Vertex-Shader: Crop und Rotation stecken in der UV-Matrix.
@@ -273,12 +279,12 @@ fn fs_main(vin: VsOut) -> @location(0) vec4<f32> {
     let kb = kg + geo.lens.w * TCA_GAIN;
     let src_uv_r = dc * (1.0 + kr * dr2) + 0.5;
     let src_uv_b = dc * (1.0 + kb * dr2) + 0.5;
-    let ga = textureSampleLevel(src_tex, src_sampler, src_uv, 0.0);
-    let r_ch = textureSampleLevel(src_tex, src_sampler, src_uv_r, 0.0).r;
-    let b_ch = textureSampleLevel(src_tex, src_sampler, src_uv_b, 0.0).b;
+    let ga = textureSampleLevel(src_tex, src_sampler, win_uv(src_uv), 0.0);
+    let r_ch = textureSampleLevel(src_tex, src_sampler, win_uv(src_uv_r), 0.0).r;
+    let b_ch = textureSampleLevel(src_tex, src_sampler, win_uv(src_uv_b), 0.0).b;
     src = vec4<f32>(r_ch, ga.g, b_ch, ga.a);
   } else {
-    src = textureSampleLevel(src_tex, src_sampler, src_uv, 0.0);
+    src = textureSampleLevel(src_tex, src_sampler, win_uv(src_uv), 0.0);
   }
 
   // N5: Noise-Reduction (3x3 bilateral).
@@ -390,7 +396,7 @@ fn fs_main(vin: VsOut) -> @location(0) vec4<f32> {
   // Variante DETAIL_STAGE, uniformer Zweig ueber FLAG_DETAIL (Cache
   // gebunden); jede Stufe nur ueber ihrer GLSL-Schwelle.
   if (DETAIL_STAGE && (u.flags & FLAG_DETAIL) != 0u) {
-    let det = detail_at(src_uv);
+    let det = detail_at(win_uv(src_uv));
     // 7d. Unsharp-Mask mit 4-Tap-Laplacian (avg4).
     if (u.sharpness > 0.001) {
       let hf = src.rgb - det.rgb;

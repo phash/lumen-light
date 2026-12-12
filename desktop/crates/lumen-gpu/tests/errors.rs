@@ -129,6 +129,10 @@ fn fehlertexte_deutsch() {
             GpuError::OutOfMemory("x".into()),
             "Zu wenig Grafikspeicher: x",
         ),
+        (
+            GpuError::BadRenderRef("x".into()),
+            "Ungültiger Kachel-Bezug: x",
+        ),
     ];
     for (err, text) in cases {
         assert_eq!(err.to_string(), text, "{err:?}");

@@ -33,4 +33,8 @@ pub enum GpuError {
     /// Geraeteverlust; N6 `GpuScheduler::submit_background_or_stop`).
     #[error("Hintergrundarbeit abgebrochen.")]
     Cancelled,
+    /// `render_uncached_ref`: Fenster oder Kachel liegen nicht in Quelle
+    /// bzw. Ausgabe oder passen nicht zur Textur (N8 Task 5).
+    #[error("Ungültiger Kachel-Bezug: {0}")]
+    BadRenderRef(String),
 }

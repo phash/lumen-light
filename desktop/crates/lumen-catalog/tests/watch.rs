@@ -386,6 +386,46 @@ fn ueberlauf_rescan() {
     cat.shutdown();
 }
 
+/// N8 I1: Exporte neben dem Original (`<ordner>/Export/`) werden weder vom
+/// Watcher noch vom Abgleich (Rescan) zu Katalogzeilen.
+#[test]
+fn export_ordner_nie_im_katalog() {
+    let t = TempDir::new("w-export");
+    let ex = lumen_export::EXPORT_DIR;
+    let root = wurzel(&t, &[("A.JPG", jpeg()), ("sub/B.JPG", jpeg_variante(1))]);
+    let (cat, _f, mut rest) = katalog(&t, vec![]);
+    importiere(&cat, &mut rest, &root);
+    warte_ueberwacht(&cat, &mut rest, &root);
+    let p = t.paths();
+    datei(&root.join(format!("{ex}/A.jpg")), &jpeg_variante(2));
+    datei(&root.join(format!("sub/{ex}/B.jpg")), &jpeg_variante(3));
+    datei(
+        &root.join(format!("sub/{ex}/tiefer/E.jpg")),
+        &jpeg_variante(4),
+    );
+    // Kontrolle: eine normale neue Datei erscheint.
+    datei(&root.join("C.JPG"), &jpeg_variante(5));
+    warte_db(&cat, &mut rest, || id_von(&p, "C.JPG").is_some());
+    ruhe(&cat, &mut rest, 1500);
+    assert_eq!(anzahl(&p), 3, "{:?}", namen_zustand(&p));
+    // Abgleich des ganzen Baums (Ueberlauf) ebenso.
+    cat.__watch_enabled(false);
+    warte_db(&cat, &mut rest, || cat.__watched_roots().is_empty());
+    datei(&root.join(format!("{ex}/F.jpg")), &jpeg_variante(6));
+    datei(&root.join("sub/D.JPG"), &jpeg_variante(7));
+    cat.__watch_inject_rescan(root.clone());
+    warte_db(&cat, &mut rest, || id_von(&p, "D.JPG").is_some());
+    ruhe(&cat, &mut rest, 300);
+    assert_eq!(anzahl(&p), 4, "{:?}", namen_zustand(&p));
+    let export_ordner: i64 = wert(
+        &p,
+        &format!("SELECT count(*) FROM folders WHERE rel_path LIKE '%{ex}%'"),
+    );
+    assert_eq!(export_ordner, 0);
+    ohne_fehler(&rest);
+    cat.shutdown();
+}
+
 #[test]
 fn eigene_schreibvorgaenge_ignoriert() {
     let t = TempDir::new("w-eigen");

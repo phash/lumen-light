@@ -9,6 +9,7 @@ description = "Zentraler SQLite-Katalog der Desktop-App (N6): Schema, Oeffnen, S
 [dependencies]
 image.workspace = true
 lumen-core.workspace = true
+lumen-export.workspace = true
 lumen-raw.workspace = true
 lumen-sidecar.workspace = true
 notify.workspace = true

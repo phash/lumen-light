@@ -526,10 +526,10 @@ fn cache_gleich_direkt_rand() {
     assert_eq!(faelle, wege.len() * 3 * 5 * 4);
 }
 
-/// Sonde: Develop gibt `detail_at(src_uv)` direkt aus (rgb = avg4, a =
+/// Sonde: Develop gibt `detail_at(win_uv(src_uv))` direkt aus (rgb = avg4, a =
 /// gauss5x5(Y)); `if` mit Laufzeit-Bedingung, damit der Rest gueltig bleibt.
 fn sonde(gpu: &Gpu, weg: DetailFilter) -> Developer {
-    let alt = "let det = detail_at(src_uv);";
+    let alt = "let det = detail_at(win_uv(src_uv));";
     let src = develop_wgsl_for(weg);
     assert_eq!(src.matches(alt).count(), 1, "{alt} fehlt im Shader");
     let neu = format!("{alt}\n    if (u.sharpness > -1.0) {{ return det; }}");

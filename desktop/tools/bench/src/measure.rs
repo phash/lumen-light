@@ -907,6 +907,11 @@ mod tests {
             denoise_proxy_ms: Some(90.0),
             denoise_pass_proxy_ms: None,
             denoise_pass_drag_ms: None,
+            export_ms: None,
+            export_web_ms: None,
+            export_bg_core_p95_ms: None,
+            export_error: None,
+            export_bg_error: None,
             adapter: lumen_gpu::AdapterSummary {
                 name: "Intel(R) UHD Graphics 630 (CFL GT2)".to_string(),
                 device_type: wgpu::DeviceType::IntegratedGpu,

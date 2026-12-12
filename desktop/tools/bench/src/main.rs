@@ -25,6 +25,7 @@
 //! dann `decode_preview_rgba8`, je Median aus 10 Laeufen.
 
 mod catalog;
+mod export;
 mod gate;
 mod measure;
 
@@ -32,8 +33,9 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use gate::{
-    BenchResult, GateLimits, GateProfile, GateReport, check_gate, device_timestamps,
-    frame_gate_failed, merge_frame_retry, only_decode_failed,
+    BenchResult, GateLimits, GateProfile, GateReport, check_export, check_gate, device_timestamps,
+    export_bg_failed, frame_gate_failed, merge_export_bg_retry, merge_frame_retry,
+    only_decode_failed,
 };
 use lumen_gpu::Gpu;
 use lumen_raw::DecoderRegistry;
@@ -159,6 +161,11 @@ fn bench_result(
         denoise_proxy_ms: frame.as_ref().ok().and_then(|f| f.denoise_proxy_ms),
         denoise_pass_proxy_ms: frame.as_ref().ok().and_then(|f| f.denoise_pass_proxy_ms),
         denoise_pass_drag_ms: frame.as_ref().ok().and_then(|f| f.denoise_pass_drag_ms),
+        export_ms: None,
+        export_web_ms: None,
+        export_bg_core_p95_ms: None,
+        export_error: None,
+        export_bg_error: None,
         adapter: gpu.adapter_summary(),
     }
 }
@@ -185,11 +192,17 @@ fn measure_with_frame(
 }
 
 fn report_json(r: &GateReport) -> Value {
-    json!({ "failures": r.failures, "warnings": r.warnings, "skips": r.skips })
+    json!({ "failures": r.failures, "warnings": r.warnings, "skips": r.skips, "reports": r.reports })
 }
 
 fn print_report(profile: GateProfile, r: &GateReport) {
-    for l in r.failures.iter().chain(&r.warnings).chain(&r.skips) {
+    for l in r
+        .failures
+        .iter()
+        .chain(&r.warnings)
+        .chain(&r.skips)
+        .chain(&r.reports)
+    {
         eprintln!("[gate {profile}] {l}");
     }
     if r.failures.is_empty() {
@@ -262,6 +275,47 @@ fn run_gate(args: &Args, profile: GateProfile) -> ExitCode {
         };
         report = check_gate(&result, &limits);
     }
+    // N8: Export-Gates (eigene Messung nach Datei und Frames). Die Serie
+    // Voll/Web wird nie wiederholt; `export_bg_core_p95` ist ein GPU-Frame-
+    // Gate und faellt unter `--retry-red-frames` (Fixrunde Task 10, 4C):
+    // nur die Last-Messung laeuft einmal neu.
+    eprintln!("[gate {profile}] Export-Messung");
+    let mut ex = export::measure_export(&gpu, path, file.proxy.as_ref(), &registry, args.runs);
+    result = BenchResult {
+        export_ms: ex.export_ms,
+        export_web_ms: ex.export_web_ms,
+        export_bg_core_p95_ms: ex.export_bg_core_p95_ms,
+        export_error: ex.error.clone(),
+        export_bg_error: ex.bg_error.clone(),
+        ..result
+    };
+    let mut export_report = check_export(&result, &limits);
+    let mut export_bg_first = None;
+    if args.retry_red_frames && export_bg_failed(&result, &limits) {
+        print_report(profile, &export_report);
+        eprintln!(
+            "[gate {profile}] export_bg_core_p95 rot, Wiederholung der Last-Messung (zählt nur rot, wenn auch die Wiederholung rot ist)"
+        );
+        let bg = export::measure_export_bg(&gpu, path, file.proxy.as_ref(), &registry);
+        let merged = merge_export_bg_retry(&result, bg.p95, bg.error.clone(), &limits);
+        export_bg_first = Some(json!({
+            "export_bg_core_p95": result.export_bg_core_p95_ms.map(measure::round2),
+            "error": result.export_bg_error,
+            "report": report_json(&export_report),
+            "retry_export_bg_core_p95": bg.p95.map(measure::round2),
+            "retry_error": bg.error,
+            "retry_bg": bg.json,
+        }));
+        if let Value::Object(o) = &mut ex.json {
+            o.insert(
+                "export_bg_core_p95".into(),
+                json!(merged.export_bg_core_p95_ms.map(measure::round2)),
+            );
+        }
+        result = merged;
+        export_report = check_export(&result, &limits);
+    }
+    report.extend(export_report);
     print_report(profile, &report);
     let l = limits;
     let mut gate = json!({
@@ -278,10 +332,14 @@ fn run_gate(args: &Args, profile: GateProfile) -> ExitCode {
             "detail_p95_ms": l.detail_p95_ms,
             "denoise_drag_ms": l.denoise_drag_ms,
             "denoise_proxy_ms": l.denoise_proxy_ms,
+            "export_ms": l.export_ms,
+            "export_report_only": l.export_report_only,
+            "export_bg_core_p95": l.export_bg_core_p95_ms,
         },
         "passed": report.failures.is_empty(),
         "retried": first.is_some(),
         "frame_retried": frame_first.is_some(),
+        "export_bg_retried": export_bg_first.is_some(),
     });
     if let (Some(o), Value::Object(r)) = (gate.as_object_mut(), report_json(&report)) {
         o.extend(r);
@@ -291,6 +349,14 @@ fn run_gate(args: &Args, profile: GateProfile) -> ExitCode {
     }
     if let Some(f) = frame_first {
         gate["frame_first_attempt"] = f;
+    }
+    // Erstversuch der Last-Messung unter `frame_first_attempt.export_bg`
+    // (auch wenn die Frame-Gates selbst gruen waren).
+    if let Some(b) = export_bg_first {
+        if !gate["frame_first_attempt"].is_object() {
+            gate["frame_first_attempt"] = json!({});
+        }
+        gate["frame_first_attempt"]["export_bg"] = b;
     }
     let out = json!({
         "host": host_json(),
@@ -313,6 +379,10 @@ fn run_gate(args: &Args, profile: GateProfile) -> ExitCode {
         "denoise_pass_drag_ms": result.denoise_pass_drag_ms.map(measure::round2),
         "noise_estimate_proxy_ms": file.json.get("noise_estimate_proxy_ms").cloned().unwrap_or(Value::Null),
         "drag_edge": frame_json.get("drag_edge").cloned().unwrap_or(Value::Null),
+        "export_ms": result.export_ms.map(measure::round2),
+        "export_web_ms": result.export_web_ms.map(measure::round2),
+        "export_bg_core_p95": result.export_bg_core_p95_ms.map(measure::round2),
+        "export": ex.json,
         "files": [file.json],
         "frame": frame_json,
         "gate": gate,

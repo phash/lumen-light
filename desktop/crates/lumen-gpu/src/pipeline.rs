@@ -17,7 +17,7 @@ use crate::error::GpuError;
 use crate::lru::{Lookup, Lru};
 use crate::mask_effect::{MASK_EFFECT_FORMAT, MaskEffectCache, MaskEffectKey, half_to_f32};
 use crate::masks::{Masks, pack_masks};
-use crate::params::{DevelopParams, Geo, HslLut, Uniforms, output_size};
+use crate::params::{DevelopParams, Geo, HslLut, RenderRef, Uniforms, output_size};
 use crate::shader::{detail_cache_wgsl, develop_wgsl_for, mask_effect_wgsl};
 use crate::timer::GpuTimer;
 use crate::variant::Variant;
@@ -1844,7 +1844,8 @@ impl Developer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("develop"),
             });
-        self.encode(gpu, None, &mut encoder, src, p, target, size, None, None)?;
+        let r = RenderRef::whole(src.width, src.height, size);
+        self.encode(gpu, None, &mut encoder, src, p, target, &r, None, None)?;
         gpu.queue.submit([encoder.finish()]);
         Ok(())
     }
@@ -1873,7 +1874,8 @@ impl Developer {
             });
         let platz = timer.freier_platz();
         let writes = platz.map(|i| timer.timestamp_writes(i));
-        let passes = self.encode(gpu, None, &mut encoder, src, p, target, size, writes, None)?;
+        let r = RenderRef::whole(src.width, src.height, size);
+        let passes = self.encode(gpu, None, &mut encoder, src, p, target, &r, writes, None)?;
         *sperre(&self.last_pass_labels) = if platz.is_some() { passes } else { Vec::new() };
         if let Some(i) = platz {
             timer.resolve(i, &mut encoder);
@@ -1953,7 +1955,7 @@ impl Developer {
             src,
             p,
             &view,
-            [w, h],
+            &RenderRef::whole(src.width, src.height, [w, h]),
             None,
             None,
         )?;
@@ -2086,6 +2088,10 @@ impl Developer {
     /// diese Paesse (in dieser Reihenfolge); Rueckgabe: Labels der
     /// aufgezeichneten Passes in Reihenfolge. Fehler nur aus der Anlage des
     /// Entrauschen-Puffers (`OutOfMemory`), dann ist nichts aufgezeichnet.
+    ///
+    /// `r` (N8 Task 5): `src` ist das Fenster `r.window` der ganzen Quelle,
+    /// `target` die Kachel `r.out_tile` (Groesse = Kachelgroesse) der ganzen
+    /// Ausgabe. Gecachte Pfade rufen nur mit `RenderRef::whole`.
     #[allow(clippy::too_many_arguments)]
     fn encode(
         &self,
@@ -2095,7 +2101,7 @@ impl Developer {
         src: &SourceTexture,
         p: &DevelopParams,
         target: &wgpu::TextureView,
-        size: [u32; 2],
+        r: &RenderRef,
         timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
         mut frisch: Option<NachPass<'_>>,
     ) -> Result<Vec<&'static str>, GpuError> {
@@ -2106,14 +2112,24 @@ impl Developer {
         let denoise_key = DenoiseKey::new(p, src);
         let detail_input = denoise_key.clone();
         let detail_key = DetailKey::new(p, src, detail_input.as_ref());
-        let geo = Geo::new(p, src.width, src.height);
+        let size = [r.out_tile[2], r.out_tile[3]];
+        // UV-Matrix und Seitenverhaeltnis der ganzen Ausgabe/Quelle, Fenster
+        // ueber `src_win` (Identitaet ohne Fenster: bytegleich N7).
+        let geo = Geo::for_ref(p, r);
         let masks = pack_masks(&p.masks);
         // Bypass liest keine Masken: kein Pass, Cache bleibt.
         let key = (!p.bypass)
             .then(|| MaskEffectKey::new(&geo, &masks, size))
             .flatten();
         let (entrauscht, eigen_satz, frische) = if frisch.is_some() {
-            let f = self.frisch_anlegen(gpu, p, denoise_key, detail_key.as_ref(), key.as_ref())?;
+            let f = self.frisch_anlegen(
+                gpu,
+                p,
+                r.src_long_edge(),
+                denoise_key,
+                detail_key.as_ref(),
+                key.as_ref(),
+            )?;
             (f.entrauscht, f.satz, Some((f.detail, f.wirkung)))
         } else {
             (self.entrauschen_suchen(gpu, p, denoise_key)?, None, None)
@@ -2331,11 +2347,13 @@ impl Developer {
     /// `render_uncached`: legt `denoised` samt Puffersatz, Detail-Cache und
     /// Masken-Wirkung nur fuer diesen Render an (in einem `OutOfMemory`-
     /// Bereich), Caches, Pool und Zaehler bleiben unberuehrt. Schreibt die
-    /// Stufen-Uniforms fuer `denoised`.
+    /// Stufen-Uniforms fuer `denoised` mit der langen Kante `long_edge` der
+    /// ganzen Quelle (N8 Task 5: nie die des Fensters).
     fn frisch_anlegen(
         &self,
         gpu: &Gpu,
         p: &DevelopParams,
+        long_edge: u32,
         denoise: Option<DenoiseKey>,
         detail: Option<&DetailKey>,
         maske: Option<&MaskEffectKey>,
@@ -2355,12 +2373,11 @@ impl Developer {
             return Err(GpuError::OutOfMemory(e.to_string()));
         }
         let (entrauscht, satz) = match (dn, denoise) {
-            (Some(((texture, view), sc)), Some(k)) => {
+            (Some(((texture, view), sc)), Some(_)) => {
                 let Some(model) = p.noise.as_ref() else {
                     unreachable!("DenoiseKey ohne Rauschmodell")
                 };
-                let size = k.size();
-                let levels = level_uniforms(model, size[0].max(size[1]), &p.adjustments);
+                let levels = level_uniforms(model, long_edge, &p.adjustments);
                 denoise_pass::schreibe_stufen(gpu, &self.denoise_levels, &levels);
                 (
                     Some(Entrauscht {
@@ -2392,6 +2409,7 @@ impl Developer {
     /// gibt `encoders` die gemessene Zeit zurueck, fliesst sie in die
     /// Vorhersage ein. Der Aufrufer reicht die Buffer in Reihenfolge ein
     /// (`GpuScheduler::submit_background` bzw. direkt `queue.submit`).
+    /// = `render_uncached_ref` mit `RenderRef::whole`.
     pub fn render_uncached(
         &self,
         gpu: &Gpu,
@@ -2400,9 +2418,55 @@ impl Developer {
         target: [u32; 2],
         encoders: &mut dyn FnMut(wgpu::CommandBuffer, f64) -> Option<f64>,
     ) -> Result<wgpu::Texture, GpuError> {
+        let r = RenderRef::whole(src.width, src.height, target);
+        self.render_uncached_ref(gpu, src, params, r, encoders)
+    }
+
+    /// Wie `render_uncached`, aber fuer eine Kachel (N8 Task 5, Export):
+    /// `src` ist der Ausschnitt `r.window` der ganzen Quelle `r.src_size`
+    /// (Textur genau `window.wh`), die Rueckgabe die Kachel `r.out_tile` der
+    /// ganzen Ausgabe `r.out_size` (Textur `out_tile.wh`). Aufloesungs-
+    /// abhaengiges aus dem Ganzen: Entrauschen-Stufen aus der langen Kante
+    /// von `src_size`, UV-Matrix der ganzen Ausgabe mal Kachel-UV ->
+    /// Ausgabe-UV, Seitenverhaeltnis der ganzen Quelle. Entrauschen und
+    /// Detail-Cache laufen auf dem Fenster (Nachbarschaften in Quelltexeln).
+    /// Das Fenster muss alle Lesepunkte der Kachel mit Rand umschliessen:
+    /// Bild der Kachel in der Quelle unter UV-Matrix und Linse
+    /// (Verzeichnung, TCA; Crop und Winkel verschieben und drehen es), plus
+    /// mindestens 64 Texel, damit die Filter innen wie im Ganzen rechnen; bei
+    /// Identitaets-Geometrie ist das Kachel + 64 (`export::source_window`).
+    /// Fehler `BadRenderRef`, wenn Fenster oder Kachel nicht passen oder bei
+    /// Teil-Fenster bzw. Teil-Kachel `out_size` nicht
+    /// `output_size(src_size, params)` ist (die Kachelmatrix verzerrte sonst
+    /// still).
+    pub fn render_uncached_ref(
+        &self,
+        gpu: &Gpu,
+        src: &SourceTexture,
+        params: &DevelopParams,
+        r: RenderRef,
+        encoders: &mut dyn FnMut(wgpu::CommandBuffer, f64) -> Option<f64>,
+    ) -> Result<wgpu::Texture, GpuError> {
         self.verlust_pruefen(gpu)?;
+        let target = [r.out_tile[2], r.out_tile[3]];
         if target[0] == 0 || target[1] == 0 {
             return Err(GpuError::EmptyImage);
+        }
+        r.check().map_err(GpuError::BadRenderRef)?;
+        if !(r.window_is_whole() && r.tile_is_whole()) {
+            let soll = output_size(r.src_size[0], r.src_size[1], params);
+            if r.out_size != soll {
+                return Err(GpuError::BadRenderRef(format!(
+                    "Ausgabe {:?} ist nicht output_size {:?} der Quelle",
+                    r.out_size, soll
+                )));
+            }
+        }
+        if [r.window[2], r.window[3]] != [src.width, src.height] {
+            return Err(GpuError::BadRenderRef(format!(
+                "Fenster {:?} passt nicht zur Textur {}x{}",
+                r.window, src.width, src.height
+            )));
         }
         let bereich = gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
@@ -2446,7 +2510,7 @@ impl Developer {
             src,
             params,
             &view,
-            target,
+            &r,
             None,
             Some(&mut nach),
         )?;

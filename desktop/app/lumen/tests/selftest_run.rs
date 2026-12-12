@@ -12,7 +12,7 @@ mod common;
 use std::process::Command;
 
 #[cfg(unix)]
-const STEPS: [&str; 9] = [
+const STEPS: [&str; 10] = [
     "window",
     "open",
     "editable",
@@ -22,6 +22,7 @@ const STEPS: [&str; 9] = [
     "geometry_sidecar",
     "data_dir_localappdata",
     "software_adapter",
+    "export",
 ];
 
 #[cfg(not(unix))]
@@ -68,6 +69,12 @@ fn selbsttest_ohne_fenster_d7100() {
     assert_eq!(steps[0]["detail"], "nicht pruefbar", "{text}");
     let geo = steps[6]["detail"].as_str().unwrap();
     assert!(geo.contains("geo-combo-pv1.png"), "{geo}");
+    // N8: Web-Export der Bildkopie mit Datei-, ICC-, EXIF- und Groessenpruefung.
+    let export = steps[9]["detail"].as_str().unwrap();
+    assert!(
+        export.contains("ICC, EXIF") && export.contains(".jpg"),
+        "{export}"
+    );
     assert_eq!(j["ok"], true, "{text}\n{stderr}");
     assert!(out.status.success(), "Exit {:?}\n{stderr}", out.status);
 }
