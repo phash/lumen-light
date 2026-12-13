@@ -293,6 +293,10 @@ pub(crate) struct Apply {
     pub dirs: Vec<String>,
     /// `rel_path` verschwundener Unterordner (Teilbaum „fehlt“).
     pub vanished: Vec<String>,
+    /// Geraetenummer des Einhaengepunkts vor dem Lesen des Ordners
+    /// (`Jobs::mount_record`); der Writer prueft damit ohne Dateizugriff,
+    /// ob inzwischen ausgehaengt wurde (CATB-2, R2-CATALOGB-1/2).
+    pub mount_dev: Option<u64>,
 }
 
 /// Eine neue Datei (noch ohne Zeile).
@@ -381,14 +385,24 @@ fn batch(jobs: &Arc<Jobs>, dirs: BTreeSet<PathBuf>, trees: BTreeSet<PathBuf>) {
             false
         };
         // Leerer Einhaengepunkt eines eben ausgehaengten Volumes: wie
-        // offline, nichts als „fehlt“ werten (CATB-2).
-        if !info.online || !jobs.mount_intact(&info.mount) {
+        // offline, nichts als „fehlt“ werten (CATB-2). Die Geraetenummer
+        // von jetzt geht mit dem Apply an den Writer.
+        let mount_dev = jobs.mount_record(&info.mount);
+        if !info.online || !jobs.mount_intact(&info.mount, mount_dev) {
             continue;
         }
         let Ok(listing) = list_dir(&info.path) else {
             // Nicht lesbar: nichts als „fehlt“ markieren.
             continue;
         };
+        let hook = jobs
+            .after_reconcile_list
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(h) = hook {
+            h(&info.path);
+        }
         // XMP-Abgleich (Task 19) fuer bekannte Bilder mit einer XMP-Datei im
         // Ordner; `xmp::check` liest nur geaenderte Dateien.
         let xmp_ids = xmp_candidates(&info, &listing);
@@ -398,7 +412,8 @@ fn batch(jobs: &Arc<Jobs>, dirs: BTreeSet<PathBuf>, trees: BTreeSet<PathBuf>) {
                 done: None,
             });
         }
-        let (apply, new) = plan_dir(&info, &listing);
+        let (mut apply, new) = plan_dir(&info, &listing);
+        apply.mount_dev = mount_dev;
         let has_changes = !apply.missing.is_empty()
             || !apply.returned.is_empty()
             || !apply.modified.is_empty()

@@ -631,3 +631,45 @@ fn ausweichdatei_ohne_eigentuemer_bleibt() {
 fn ausweichdatei_ohne_eigentuemer_bleibt() {
     eprintln!("SKIP ausweichdatei_ohne_eigentuemer_bleibt (Windows)");
 }
+
+/// CORE-2 / CATALOGB-3: ein ungueltiger Stand (NaN) wird nie geschrieben,
+/// weder neben das Foto noch in den Ausweichordner; die vorhandene Datei
+/// bleibt bytegleich, keine Temp-Datei.
+#[test]
+fn ungueltiger_stand_wird_nie_geschrieben() {
+    let dir = TempDir::new("store-nan");
+    let data = dir.join("daten");
+    let photo = foto(&dir, "DSC_0001.NEF");
+    let mut store = SidecarStore::new(Some(data.clone()));
+    let w = store
+        .write(&photo, &datei("2026-11-30T14:03:12.345Z", 0.5, None), None)
+        .unwrap();
+    let neben = beside_path(&photo);
+    let vorher = std::fs::read(&neben).unwrap();
+    let mut kaputt = datei("2026-11-30T14:03:13.000Z", 0.6, None);
+    kaputt.edit_state.straighten_angle = f64::NAN;
+    let r = store.write(&photo, &kaputt, Some(&w.disk));
+    assert!(matches!(r, Err(WriteError::Invalid(_))), "{r:?}");
+    let r = store.write_fallback(&photo, &kaputt, Some(&w.disk));
+    assert!(matches!(r, Err(WriteError::Invalid(_))), "{r:?}");
+    kaputt.edit_state.straighten_angle = 0.0;
+    kaputt.edit_state.adjustments.exposure = f64::INFINITY;
+    let r = store.write(&photo, &kaputt, Some(&w.disk));
+    assert!(matches!(r, Err(WriteError::Invalid(_))), "{r:?}");
+    assert_eq!(std::fs::read(&neben).unwrap(), vorher);
+    // Kein Ausweichordner angelegt, nichts darin.
+    let sidecars = data.join("sidecars");
+    assert!(
+        !sidecars.exists() || inventory(&sidecars).is_empty(),
+        "Ausweichdatei geschrieben"
+    );
+    let namen: Vec<String> = inventory(&dir.0)
+        .keys()
+        .map(|n| n.to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        namen.iter().all(|n| !n.contains("tmp")),
+        "Temp uebrig: {namen:?}"
+    );
+    assert!(matches!(load(&photo, Some(&data)), Loaded::Ok { .. }));
+}

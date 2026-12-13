@@ -258,12 +258,17 @@ pub(crate) struct Jobs {
     /// Letzte Volume-Liste von `lumen-volumes` (`None` = noch keine), fuer
     /// die Schreibsperre auf Karten-Volumes (A47).
     pub(crate) card_vols: Arc<Mutex<Option<Vec<VolumeInfo>>>>,
-    /// Geraetenummer (`st_dev`) je Einhaengepunkt beim letzten Volume-Scan
-    /// (Unix): ein leerer Einhaengepunkt nach dem Aushaengen hat eine
-    /// andere (CATB-2).
+    /// Geraetenummer je Einhaengepunkt beim letzten Volume-Scan (Linux aus
+    /// mountinfo, ohne Dateizugriff): ein leerer Einhaengepunkt nach dem
+    /// Aushaengen hat eine andere (CATB-2).
     pub(crate) mount_devs: Arc<Mutex<HashMap<PathBuf, u64>>>,
-    /// Testhaken: `st_dev` eines Einhaengepunkts vortaeuschen.
+    /// Testhaken: aktuelle Geraetenummer eines Einhaengepunkts vortaeuschen.
     mount_dev_fake: Mutex<HashMap<PathBuf, u64>>,
+    /// Testhaken: `RestoreBackup` scheitert beim letzten Umbenennen.
+    pub(crate) restore_fail_final: AtomicBool,
+    /// Testhaken: laeuft im Abgleich direkt nach dem Lesen eines Ordners.
+    #[allow(clippy::type_complexity)]
+    pub(crate) after_reconcile_list: Mutex<Option<Arc<dyn Fn(&Path) + Send + Sync>>>,
     /// Letzter Karten-Scan je Karte (Ziel, Dateien): der Kamera-Import liest
     /// die Koepfe nicht erneut.
     pub(crate) last_scan: Mutex<HashMap<CardId, (PathBuf, Vec<CardFile>)>>,
@@ -338,6 +343,8 @@ impl Jobs {
             card_vols: Arc::new(Mutex::new(None)),
             mount_devs: Arc::new(Mutex::new(HashMap::new())),
             mount_dev_fake: Mutex::new(HashMap::new()),
+            restore_fail_final: AtomicBool::new(false),
+            after_reconcile_list: Mutex::new(None),
             last_scan: Mutex::new(HashMap::new()),
             photo_root: Mutex::new(None),
             card_hooks: Mutex::new(CardHooks::default()),
@@ -393,20 +400,36 @@ impl Jobs {
         }
     }
 
-    /// Ist am Einhaengepunkt noch dasselbe Dateisystem wie beim letzten
-    /// Volume-Scan? Ein ausgehaengtes Volume hinterlaesst oft einen leeren
-    /// Ordner (fstab/autofs), der „eingehaengt“ aussieht, bis der naechste
-    /// Scan kommt: dort nie „fehlt“ setzen (Anti-Ziel „offline, nie
-    /// fehlt“, CATB-2). Ohne gemerkten Wert (vor dem ersten Scan, Windows):
-    /// `true`.
-    pub(crate) fn mount_intact(&self, mount: &Path) -> bool {
-        let Some(rec) = lock(&self.mount_devs).get(mount).copied() else {
+    /// Geraetenummer des Einhaengepunkts beim letzten Volume-Scan (`None` =
+    /// keine: Windows, noch kein Scan, Netz-Volume ausserhalb Linux, nicht
+    /// mehr gelistet).
+    pub(crate) fn mount_record(&self, mount: &Path) -> Option<u64> {
+        lock(&self.mount_devs).get(mount).copied()
+    }
+
+    /// Ist am Einhaengepunkt noch dasselbe Dateisystem wie beim Merken von
+    /// `expected` (`mount_record`)? Ein ausgehaengtes Volume hinterlaesst
+    /// oft einen leeren Ordner (fstab/autofs), der „eingehaengt“ aussieht,
+    /// bis der naechste Scan kommt: dort nie „fehlt“ setzen (Anti-Ziel
+    /// „offline, nie fehlt“, CATB-2). Nie ein `stat` (haengender `hard`-
+    /// NFS-Mount, R2-CATALOGB-1): Linux liest mountinfo. Gibt es schon eine
+    /// Volume-Liste, muss der Einhaengepunkt darin noch stehen (ein Scan
+    /// nach dem Aushaengen raeumt ihn, bevor der Writer den neuen Stand
+    /// kennt, R2-CATALOGB-2). Ohne Volume-Liste und ohne `expected`: `true`.
+    pub(crate) fn mount_intact(&self, mount: &Path, expected: Option<u64>) -> bool {
+        let listed = lock(&self.card_vols)
+            .as_ref()
+            .is_none_or(|v| v.iter().any(|v| v.mount_path == mount));
+        if !listed {
+            return false;
+        }
+        let Some(rec) = expected else {
             return true;
         };
         let now = lock(&self.mount_dev_fake)
             .get(mount)
             .copied()
-            .or_else(|| crate::volumes::mount_dev(mount));
+            .or_else(|| crate::volumes::mount_dev_now(mount));
         now == Some(rec)
     }
 

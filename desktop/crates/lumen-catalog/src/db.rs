@@ -429,7 +429,7 @@ pub fn latest_backup(paths: &CatalogPaths) -> Option<PathBuf> {
 /// Scheitert etwas vor dem Umbenennen, bleibt der alte Katalog unberuehrt
 /// und die Zwischendatei wird entfernt. Die Sperre haelt der Aufrufer.
 pub fn restore_backup(paths: &CatalogPaths, backup: &Path, now_ms: i64) -> Result<(), OpenError> {
-    restore_inner(paths, backup, now_ms, false)
+    restore_inner(paths, backup, now_ms, Fault::None)
 }
 
 /// Testhaken: wie `restore_backup`, das letzte `rename` scheitert.
@@ -439,14 +439,33 @@ pub fn __restore_backup_fail_final(
     backup: &Path,
     now_ms: i64,
 ) -> Result<(), OpenError> {
-    restore_inner(paths, backup, now_ms, true)
+    restore_inner(paths, backup, now_ms, Fault::Final)
+}
+
+/// Testhaken: wie `__restore_backup_fail_final`, auch das Zurueckholen des
+/// alten Katalogs scheitert (danach liegt keine `catalog.sqlite` mehr da;
+/// ein Neu-Oeffnen legte still einen leeren Katalog an, CATALOGA-5).
+#[doc(hidden)]
+pub fn __restore_backup_fail_final_no_rollback(
+    paths: &CatalogPaths,
+    backup: &Path,
+    now_ms: i64,
+) -> Result<(), OpenError> {
+    restore_inner(paths, backup, now_ms, Fault::FinalNoRollback)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    None,
+    Final,
+    FinalNoRollback,
 }
 
 fn restore_inner(
     paths: &CatalogPaths,
     backup: &Path,
     now_ms: i64,
-    fail_final: bool,
+    fault: Fault,
 ) -> Result<(), OpenError> {
     let tmp = paths.data_dir.join(RESTORE_TMP);
     remove_restore_tmp(&tmp);
@@ -466,7 +485,7 @@ fn restore_inner(
             return Err(e);
         }
     };
-    let placed = if fail_final {
+    let placed = if fault != Fault::None {
         Err(std::io::Error::other("Testhaken: Umbenennen gescheitert"))
     } else {
         std::fs::rename(&tmp, paths.catalog())
@@ -474,7 +493,9 @@ fn restore_inner(
     if let Err(e) = placed {
         // Alten Katalog zurueckholen: nie still einen leeren anlegen
         // lassen (CATALOGA-5).
-        rollback(&moved);
+        if fault != Fault::FinalNoRollback {
+            rollback(&moved);
+        }
         remove_restore_tmp(&tmp);
         return Err(e.into());
     }

@@ -89,8 +89,19 @@ enum Renamed {
     Exists,
 }
 
+/// Umbenennen, ohne ein vorhandenes Ziel je zu ersetzen: `Ok(true)` =
+/// umbenannt, `Ok(false)` = Name belegt (Datei, Ordner, Link; auf faltenden
+/// Dateisystemen auch ein Gross/Klein-Zwilling), Quelle unberuehrt. Linux
+/// `renameat2(RENAME_NOREPLACE)`, Windows `MoveFileExW` ohne
+/// `MOVEFILE_REPLACE_EXISTING`; nur wo das Dateisystem es nicht kann
+/// (`EINVAL`/`ENOSYS`) harter Link bzw. Platzhalter + `rename`. Nie
+/// „pruefen, dann umbenennen“. Auch fuer den Kamera-Import (CATALOGA-2).
+pub fn rename_noreplace(from: &Path, to: &Path) -> io::Result<bool> {
+    Ok(matches!(rename_os(from, to)?, Renamed::Done))
+}
+
 #[cfg(target_os = "linux")]
-fn rename_noreplace(from: &Path, to: &Path) -> io::Result<Renamed> {
+fn rename_os(from: &Path, to: &Path) -> io::Result<Renamed> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     let c = |p: &Path| CString::new(p.as_os_str().as_bytes()).map_err(io::Error::other);
@@ -117,7 +128,7 @@ fn rename_noreplace(from: &Path, to: &Path) -> io::Result<Renamed> {
 }
 
 #[cfg(windows)]
-fn rename_noreplace(from: &Path, to: &Path) -> io::Result<Renamed> {
+fn rename_os(from: &Path, to: &Path) -> io::Result<Renamed> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
     const ERROR_FILE_EXISTS: i32 = 80;
@@ -137,7 +148,7 @@ fn rename_noreplace(from: &Path, to: &Path) -> io::Result<Renamed> {
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
-fn rename_noreplace(from: &Path, to: &Path) -> io::Result<Renamed> {
+fn rename_os(from: &Path, to: &Path) -> io::Result<Renamed> {
     link_remove(from, to)
 }
 
@@ -316,7 +327,7 @@ pub fn write_new_in(
             format!("{stem}-{n}.{ext}")
         };
         let target = dir.join(name);
-        match rename_noreplace(&tmp, &target).map_err(|e| map_io(&e, dir))? {
+        match rename_os(&tmp, &target).map_err(|e| map_io(&e, dir))? {
             Renamed::Done => {
                 // Wachposten bleibt: entfernt eine uebrig gebliebene Temp-Datei.
                 sync_dir(dir);

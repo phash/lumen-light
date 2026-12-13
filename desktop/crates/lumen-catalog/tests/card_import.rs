@@ -1218,6 +1218,81 @@ fn rename_versuche_begrenzt() {
     assert!(zeilen(&a.t.paths()).is_empty());
 }
 
+/// CATALOGA-7: belegt etwas den Namen, das die Ordnerliste nicht zeigt
+/// (gleichnamiger Ordner, Gross/Klein-Zwilling in einem casefold-Ordner),
+/// geht es mit dem naechsten Suffix weiter statt 32-mal denselben Namen zu
+/// versuchen.
+#[test]
+fn belegt_ohne_sichtbaren_namen_naechster_suffix() {
+    let _w = Waechter::neu(
+        "belegt_ohne_sichtbaren_namen_naechster_suffix",
+        Duration::from_secs(120),
+    );
+    let a = aufbau("rename-unsichtbar");
+    let p = a.dcim.join("DSC_0001.JPG");
+    datei(&p, &exif_jpeg(Some("2026:12:04 10:00:00"), b"u"));
+    let (cat, _f, mut rest, card) = katalog_karte(&a, vec![]);
+    let einmal = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    cat.__before_card_rename(Some(Arc::new(move |dst: &Path| {
+        if !einmal.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            std::fs::create_dir(dst).unwrap();
+        }
+    })));
+    let s = importiere(&cat, &mut rest, &card, &a.ziel);
+    assert_eq!(s.failed, 0, "{s:?}");
+    assert_eq!(s.added, 1, "{s:?}");
+    let ordner = tag(&a.ziel, 2026, 12, 4);
+    assert!(ordner.join("DSC_0001.JPG").is_dir());
+    assert_eq!(sha(&ordner.join("DSC_0001-2.JPG")), sha(&p));
+    assert!(temps(&a.ziel).is_empty(), "{:?}", temps(&a.ziel));
+}
+
+/// CATALOGA-2: Ziel auf einem Dateisystem ohne harte Links (vfat/exFAT):
+/// eine fremde Datei unter dem Endnamen wird nie ersetzt, die Kopie landet
+/// unter `-2`. Laeuft nur mit `LUMEN_TEST_VFAT` = beschreibbarer Ordner auf
+/// einem vfat-Mount (sonst gezaehlter SKIP).
+#[test]
+fn ziel_ohne_harte_links_ersetzt_nie() {
+    let Some(vfat) = std::env::var_os("LUMEN_TEST_VFAT").map(PathBuf::from) else {
+        eprintln!("SKIP ziel_ohne_harte_links_ersetzt_nie (LUMEN_TEST_VFAT fehlt)");
+        return;
+    };
+    let _w = Waechter::neu(
+        "ziel_ohne_harte_links_ersetzt_nie",
+        Duration::from_secs(120),
+    );
+    let mut a = aufbau("rename-vfat");
+    let ziel = kanonisch(&vfat).join(format!("lumen-vfat-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&ziel);
+    std::fs::create_dir_all(&ziel).unwrap();
+    // Wirklich ohne harte Links (sonst prueft der Test nichts).
+    std::fs::write(ziel.join("probe"), b"p").unwrap();
+    assert!(std::fs::hard_link(ziel.join("probe"), ziel.join("probe2")).is_err());
+    std::fs::remove_file(ziel.join("probe")).unwrap();
+    a.ziel = ziel.clone();
+    let p = a.dcim.join("DSC_0001.JPG");
+    datei(&p, &exif_jpeg(Some("2026:12:04 10:00:00"), b"v"));
+    let extra = volume("uuid:vfat:/", &ziel, VolumeKind::Removable);
+    let (cat, _f, mut rest, card) = katalog_karte(&a, vec![extra]);
+    let fremd = b"fremder Inhalt auf vfat".to_vec();
+    let fremd2 = fremd.clone();
+    let einmal = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    cat.__before_card_rename(Some(Arc::new(move |dst: &Path| {
+        if !einmal.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            std::fs::write(dst, &fremd2).unwrap();
+        }
+    })));
+    let s = importiere(&cat, &mut rest, &card, &a.ziel);
+    let ordner = tag(&a.ziel, 2026, 12, 4);
+    assert_eq!(std::fs::read(ordner.join("DSC_0001.JPG")).unwrap(), fremd);
+    assert_eq!(s.failed, 0, "{s:?}");
+    assert_eq!(s.added, 1, "{s:?}");
+    assert_eq!(sha(&ordner.join("DSC_0001-2.JPG")), sha(&p));
+    assert!(temps(&a.ziel).is_empty(), "{:?}", temps(&a.ziel));
+    cat.shutdown();
+    let _ = std::fs::remove_dir_all(&ziel);
+}
+
 #[test]
 fn abbruch_mitten_in_kopie() {
     let a = aufbau("abbruch-mitte");

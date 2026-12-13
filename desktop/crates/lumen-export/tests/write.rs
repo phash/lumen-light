@@ -201,3 +201,25 @@ fn platte_voll_temp_weg() {
     assert!(!d.join("x.tif").exists());
     fs::remove_dir_all(&d).unwrap();
 }
+
+/// CATALOGA-2: `rename_noreplace` ist oeffentlich (Kamera-Import) und
+/// ersetzt nie ein vorhandenes Ziel, auch keinen Ordner.
+#[test]
+fn rename_noreplace_oeffentlich_ersetzt_nie() {
+    let d = tmp_dir("rn-pub");
+    fs::write(d.join("t"), b"neu").unwrap();
+    fs::write(d.join("x.jpg"), b"alt").unwrap();
+    assert!(!lumen_export::rename_noreplace(&d.join("t"), &d.join("x.jpg")).unwrap());
+    assert_eq!(fs::read(d.join("x.jpg")).unwrap(), b"alt");
+    assert_eq!(fs::read(d.join("t")).unwrap(), b"neu");
+    #[cfg(unix)]
+    {
+        fs::create_dir(d.join("ordner.jpg")).unwrap();
+        assert!(!lumen_export::rename_noreplace(&d.join("t"), &d.join("ordner.jpg")).unwrap());
+        assert!(d.join("ordner.jpg").is_dir());
+    }
+    assert!(lumen_export::rename_noreplace(&d.join("t"), &d.join("x-2.jpg")).unwrap());
+    assert_eq!(fs::read(d.join("x-2.jpg")).unwrap(), b"neu");
+    assert!(!d.join("t").exists());
+    fs::remove_dir_all(&d).unwrap();
+}
