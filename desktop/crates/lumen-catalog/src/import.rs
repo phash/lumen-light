@@ -233,6 +233,9 @@ pub(crate) fn format_sql(f: SourceFormat) -> String {
                 RawFormat::Raf => "raf",
                 RawFormat::Rw2 => "rw2",
                 RawFormat::Orf => "orf",
+                RawFormat::Nrw => "nrw",
+                RawFormat::Pef => "pef",
+                RawFormat::Srw => "srw",
             };
             format!("raw:{n}")
         }
@@ -1477,4 +1480,31 @@ pub(crate) fn remove_folder(
     tx.commit()?;
     removed.sort();
     Ok(removed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Jede RAW-Endung aus `SUPPORTED_EXT` landet als `raw:<endung>` in der
+    /// Formatspalte (NRW/PEF/SRW kamen in Review-Runde 1 dazu).
+    #[test]
+    fn formatspalte_kennt_alle_raw_endungen() {
+        use RawFormat::*;
+        for (f, n) in [
+            (Cr2, "cr2"),
+            (Cr3, "cr3"),
+            (Nef, "nef"),
+            (Nrw, "nrw"),
+            (Arw, "arw"),
+            (Dng, "dng"),
+            (Raf, "raf"),
+            (Rw2, "rw2"),
+            (Orf, "orf"),
+            (Pef, "pef"),
+            (Srw, "srw"),
+        ] {
+            assert_eq!(format_sql(SourceFormat::Raw(f)), format!("raw:{n}"));
+        }
+    }
 }
