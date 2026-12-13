@@ -69,6 +69,28 @@ const ERWARTET: Option<[[u32; 8]; 3]> = Some([
     ],
 ]);
 
+/// Vergleicht das Modell mit den unter Linux aufgenommenen Bits. Linux
+/// (glibc-`powf` in der Linearisierungs-LUT): bitgleich. Andere Plattformen
+/// (Review r2 GPU-5: MSVC-`powf` darf um 1 ulp abweichen, das verschiebt
+/// einzelne LUT-Werte und damit Blockwahl/Klassen minimal): relativ 1e-3.
+fn modell_pruefen(sigma: &[[f32; 8]; 3], erwartet: &[[u32; 8]; 3]) {
+    let bits = sigma.map(|ch| ch.map(f32::to_bits));
+    if cfg!(target_os = "linux") {
+        assert_eq!(&bits, erwartet, "Modell nicht bitgleich");
+        return;
+    }
+    for (ch, (ist, soll)) in sigma.iter().zip(erwartet).enumerate() {
+        for (k, (i, s)) in ist.iter().zip(soll).enumerate() {
+            let s = f32::from_bits(*s);
+            let rel = ((i - s) / s).abs();
+            assert!(
+                rel <= 1e-3,
+                "Kanal {ch} Klasse {k}: {i} statt {s} (rel {rel})"
+            );
+        }
+    }
+}
+
 #[test]
 fn estimate_noise_speicher_begrenzt() {
     let img = bild(3000, 2000);
@@ -80,7 +102,7 @@ fn estimate_noise_speicher_begrenzt() {
     eprintln!("Modell-Bits: {bits:?}");
     eprintln!("Spitze waehrend estimate_noise: {} KiB", zuwachs / 1024);
     if let Some(e) = ERWARTET {
-        assert_eq!(bits, e, "Modell nicht bitgleich");
+        modell_pruefen(&m.sigma, &e);
     }
     // Ganzes Bild als f32-YCbCr waeren 3000*2000*12 B = 68,7 MiB.
     assert!(zuwachs < 8 << 20, "Spitze {} KiB", zuwachs / 1024);

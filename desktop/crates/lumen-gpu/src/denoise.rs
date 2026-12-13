@@ -483,8 +483,17 @@ pub(crate) struct DenoiseKey {
 /// [0, 1], nicht endlich = 0 (Review r1 GPU-7: `DevelopParams` ist
 /// oeffentlich, ein Detail ueber 1,25 machte den Luma-Faktor negativ und
 /// die Garrote teilte durch 0).
+///
+/// Review r2 GPU-2: auch `nr`/`nrc` nur endlich und in [0, 1] (Reglerbereich),
+/// sonst ergab +inf mit einer Rauschklasse sigma 0 eine NaN-Schwelle.
 fn wirksame_regler(a: &Adjustments) -> (f64, f64, f64) {
-    let an = |v: f64| if v > STAGE_THRESHOLD { v } else { 0.0 };
+    let an = |v: f64| {
+        if v.is_finite() && v > STAGE_THRESHOLD {
+            v.min(1.0)
+        } else {
+            0.0
+        }
+    };
     let nr = an(a.noise_reduction);
     let nrc = an(a.noise_reduction_color);
     let detail = if nr > 0.0 && a.noise_reduction_detail.is_finite() {
@@ -624,6 +633,54 @@ mod tests {
         assert_eq!(
             l[0].gains[0],
             (0.8 * DENOISE_LUMA_GAIN * (1.0 - DENOISE_DETAIL_GAIN * 0.5)) as f32
+        );
+    }
+
+    /// Review r2 GPU-2: nicht endliche oder riesige `nr`/`nrc` geben nie
+    /// eine unendliche Schwelle (mit einer Klasse sigma 0 waere sie NaN).
+    #[test]
+    fn garrote_nicht_endliche_regler() {
+        let model = NoiseModel {
+            sigma: [[0.0; NOISE_CLASSES]; 3],
+            ref_long_edge: 1000,
+        };
+        for v in [f64::INFINITY, 1e300, f64::NAN, -1.0, f64::NEG_INFINITY, 5.0] {
+            for luma in [true, false] {
+                let mut a = Adjustments::new_image();
+                if luma {
+                    a.noise_reduction = v;
+                    a.noise_reduction_color = 0.5;
+                } else {
+                    a.noise_reduction = 0.5;
+                    a.noise_reduction_color = v;
+                }
+                for l in level_uniforms(&model, 1000, &a) {
+                    for g in &l.gains[..2] {
+                        assert!(g.is_finite() && *g >= 0.0, "{v} luma {luma}: {:?}", l.gains);
+                    }
+                    // Schwelle wie im Shader: gains * sigma bleibt endlich.
+                    for c in &l.sigma {
+                        assert!((l.gains[0] * c[0]).is_finite());
+                        assert!((l.gains[1] * c[1]).is_finite());
+                    }
+                }
+            }
+            // Nur ein nicht endlicher Regler schaltet das Entrauschen nicht
+            // ein.
+            let mut a = Adjustments::new_image();
+            a.noise_reduction = v;
+            if !v.is_finite() {
+                assert!(!crate::params::denoise_active(&a), "{v}");
+            }
+        }
+        // Ueber 1 wie 1 (Reglerbereich).
+        let mut a = Adjustments::new_image();
+        a.noise_reduction = 5.0;
+        let mut b = Adjustments::new_image();
+        b.noise_reduction = 1.0;
+        assert_eq!(
+            level_uniforms(&model, 1000, &a),
+            level_uniforms(&model, 1000, &b)
         );
     }
 

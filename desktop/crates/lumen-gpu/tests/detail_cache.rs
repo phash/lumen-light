@@ -891,3 +891,59 @@ fn detail_oom_meldet_out_of_memory() {
         .poll(wgpu::PollType::wait_indefinitely())
         .expect("poll");
 }
+
+/// Review r2 GPU-3: das Texturlimit des Detail-Caches wird vor jeder
+/// anderen Anlage geprueft; `TextureTooLarge` laesst gueltige Eintraege
+/// anderer Groessen stehen und legt keine Masken-Wirkung an.
+#[test]
+fn texturlimit_vor_anlagen() {
+    use lumen_core::adjustments::Adjustments;
+    use lumen_core::mask::{
+        LocalAdjustments, MaskId, MaskInstance, MaskShape, PointUv, RadialMask,
+    };
+    use lumen_gpu::GpuError;
+    let gpu = gpu_fuer_test();
+    let maske = MaskInstance {
+        id: MaskId("m0".into()),
+        shape: MaskShape::Radial(RadialMask {
+            center: PointUv { u: 0.5, v: 0.5 },
+            rx: 0.3,
+            ry: 0.2,
+            feather: 0.4,
+        }),
+        local_adj: LocalAdjustments {
+            exposure: 0.5,
+            ..LocalAdjustments::default()
+        },
+    };
+    let dev = entwickler(gpu);
+    // Kleine Quelle nur mit Maske: ein Eintrag der Masken-Wirkung.
+    let klein = box_downscale(&golden_bild(), 256);
+    let src_klein = hochladen(gpu, &klein);
+    let p_klein =
+        DevelopParams::from_adjustments(&Adjustments::new_image()).with_masks(vec![maske.clone()]);
+    let size = output_size(klein.width, klein.height, &p_klein);
+    dev.render(gpu, &src_klein, &p_klein, &ziel(gpu, size), size)
+        .expect("kleiner Render");
+    assert_eq!(dev.__mask_effect_entries(), 1);
+    let passes = dev.__mask_passes();
+    // Quelle am Texturlimit mit Maske und Schaerfen.
+    let max = gpu.limits.max_texture_dimension_2d;
+    let gross = Rgb16Image {
+        width: max - 1,
+        height: 4,
+        data: vec![0x6000; (max as usize - 1) * 4 * 3],
+    };
+    let src_gross = hochladen(gpu, &gross);
+    let mut a = Adjustments::new_image();
+    a.sharpness = 0.5;
+    let p = DevelopParams::from_adjustments(&a).with_masks(vec![maske]);
+    let size = output_size(gross.width, gross.height, &p);
+    let r = dev.render(gpu, &src_gross, &p, &ziel(gpu, size), size);
+    assert!(matches!(r, Err(GpuError::TextureTooLarge { .. })), "{r:?}");
+    assert_eq!(dev.__mask_effect_entries(), 1, "gueltiger Eintrag bleibt");
+    assert_eq!(dev.__mask_passes(), passes, "keine neue Masken-Wirkung");
+    gpu.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .expect("poll");
+}

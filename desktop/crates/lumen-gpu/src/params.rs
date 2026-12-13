@@ -443,7 +443,10 @@ pub fn detail_active(a: &Adjustments) -> bool {
 /// wie die Detail-Stufen, `> 0.001`); `noiseReductionDetail` allein
 /// schaltet nichts ein (N5 Task 5).
 pub fn denoise_active(a: &Adjustments) -> bool {
-    a.noise_reduction > STAGE_THRESHOLD || a.noise_reduction_color > STAGE_THRESHOLD
+    // Nicht endliche Regler zaehlen als 0 wie in `wirksame_regler` (Review
+    // r2 GPU-2).
+    let an = |v: f64| v.is_finite() && v > STAGE_THRESHOLD;
+    an(a.noise_reduction) || an(a.noise_reduction_color)
 }
 
 #[cfg(test)]
