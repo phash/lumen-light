@@ -270,6 +270,8 @@ pub(crate) struct DirInfo {
     pub rel: String,
     /// Absoluter Pfad des Ordners (letzter Einhaengepunkt).
     pub path: PathBuf,
+    /// Einhaengepunkt des Volumes (Pruefung `Jobs::mount_intact`).
+    pub mount: PathBuf,
     pub online: bool,
     pub case_insensitive: bool,
     pub rows: Vec<KnownRow>,
@@ -378,7 +380,9 @@ fn batch(jobs: &Arc<Jobs>, dirs: BTreeSet<PathBuf>, trees: BTreeSet<PathBuf>) {
             }
             false
         };
-        if !info.online {
+        // Leerer Einhaengepunkt eines eben ausgehaengten Volumes: wie
+        // offline, nichts als „fehlt“ werten (CATB-2).
+        if !info.online || !jobs.mount_intact(&info.mount) {
             continue;
         }
         let Ok(listing) = list_dir(&info.path) else {
@@ -452,13 +456,23 @@ fn batch(jobs: &Arc<Jobs>, dirs: BTreeSet<PathBuf>, trees: BTreeSet<PathBuf>) {
 /// Bekannte, nicht fehlende Bilder, zu denen `<base>.xmp` oder `<name>.xmp`
 /// im Ordner liegt.
 fn xmp_candidates(info: &DirInfo, listing: &DirListing) -> Vec<ImageId> {
+    // Stamm jeder XMP-Datei im Ordner, Endung ohne Gross/Klein (CATB-3).
+    let stems: HashSet<&str> = listing
+        .present
+        .iter()
+        .filter_map(|n| n.rsplit_once('.'))
+        .filter(|(_, ext)| ext.eq_ignore_ascii_case("xmp"))
+        .map(|(s, _)| s)
+        .collect();
+    if stems.is_empty() {
+        return Vec::new();
+    }
     info.rows
         .iter()
         .filter(|r| !r.missing)
         .filter(|r| {
-            listing.present.contains(&format!("{}.xmp", r.name))
-                || crate::xmp::base_name(&r.name)
-                    .is_some_and(|b| listing.present.contains(&format!("{b}.xmp")))
+            stems.contains(r.name.as_str())
+                || crate::xmp::base_name(&r.name).is_some_and(|b| stems.contains(b))
         })
         .map(|r| r.id)
         .collect()
@@ -953,6 +967,50 @@ pub(crate) fn image_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CATB-12: `apply` mit `online = false` setzt nie „fehlt“, weder fuer
+    /// Bilder des Ordners noch fuer verschwundene Unterordner; mit `true`
+    /// schon (Gegenprobe).
+    #[test]
+    fn apply_offline_setzt_kein_missing() {
+        let d = std::env::temp_dir().join(format!("lumen-reconcile-u-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let paths = crate::db::CatalogPaths {
+            data_dir: d.join("data"),
+            cache_dir: d.join("cache"),
+        };
+        let (conn, _) = crate::db::open_db(&paths, 0).unwrap();
+        conn.execute_batch(
+            "INSERT INTO volumes (id, kind, identity, last_mount_path, last_seen_at)
+               VALUES (1, 'fixed', 'path:/', '/', 0);
+             INSERT INTO folders (id, volume_id, rel_path, is_root) VALUES (1, 1, 'f', 1);
+             INSERT INTO folders (id, volume_id, rel_path) VALUES (2, 1, 'f/u');
+             INSERT INTO images (id, folder_id, file_name, name_key, size, mtime_ns, sort_time,
+               imported_at) VALUES (1, 1, 'A.JPG', x'41', 1, 0, 0, 0),
+               (2, 2, 'B.JPG', x'42', 1, 0, 0, 0);",
+        )
+        .unwrap();
+        let a = Apply {
+            folder: Some(FolderId(1)),
+            volume: Some(VolumeId(1)),
+            rel: "f".to_owned(),
+            missing: vec![ImageId(1)],
+            vanished: vec!["f/u".to_owned()],
+            ..Apply::default()
+        };
+        let fehlt = |c: &Connection| -> i64 {
+            c.query_row("SELECT count(*) FROM images WHERE missing = 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        };
+        apply(&conn, &a, false).unwrap();
+        assert_eq!(fehlt(&conn), 0);
+        apply(&conn, &a, true).unwrap();
+        assert_eq!(fehlt(&conn), 2);
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn eltern_und_kind() {

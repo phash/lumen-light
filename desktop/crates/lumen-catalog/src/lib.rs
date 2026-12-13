@@ -50,7 +50,7 @@ mod watch;
 mod writer;
 pub mod xmp;
 
-pub use card::{CardId, CardInfo};
+pub use card::{CardId, CardInfo, TARGET_ON_CARD_TEXT, TargetError};
 pub use card_import::{CardFile, CardGroup, CardImportPlan, CardScanResult};
 pub use catalog::{Catalog, WriteHold};
 pub use db::{CatalogPaths, OpenInfo};

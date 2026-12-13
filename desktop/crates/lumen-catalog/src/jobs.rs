@@ -10,6 +10,7 @@
 //! sie ab. Der Hash-Job (`hash_job.rs`) ist ein eigener Dauer-Thread.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel};
@@ -29,7 +30,7 @@ use crate::own_writes::OwnWrites;
 use crate::reconcile::ReconcileReq;
 use crate::sidecar_sync::SidecarTask;
 use crate::thumbs::ThumbScope;
-use crate::volumes::VolumeKind;
+use crate::volumes::{VolumeInfo, VolumeKind};
 use crate::watch::{WatchMsg, WatchStats};
 use crate::writer::CatalogCmd;
 use crate::xmp::{XmpStats, XmpTask};
@@ -63,6 +64,12 @@ pub struct JobProgress {
     pub cancellable: bool,
 }
 
+/// Fehlertext einer Panik beim Lesen einer Datei im Pool (CATALOGA-3).
+pub(crate) const PANIC_TEXT: &str = "Interner Fehler beim Lesen der Datei.";
+
+/// Fehlertext: noch keine Volume-Liste (Laufwerk nicht erkannt).
+pub(crate) const NO_VOLUMES_TEXT: &str = "Das Laufwerk wurde nicht erkannt.";
+
 /// Hoechstens so viele Eintraege in `JobSummary::errors`.
 pub const MAX_JOB_ERRORS: usize = 200;
 
@@ -86,6 +93,9 @@ pub struct JobSummary {
     pub dup_unchecked: u64,
     /// Kamera-Import abgebrochen, weil die Karte entfernt wurde.
     pub card_removed: bool,
+    /// Kamera-Import abgelehnt: das Ziel liegt auf einer Speicherkarte
+    /// (A47, `card::TargetError::OnCard`); nichts wurde angelegt.
+    pub target_on_card: bool,
 }
 
 impl JobSummary {
@@ -243,6 +253,17 @@ pub(crate) struct Jobs {
     /// Erkannte Karten (`lumen-volumes` aktualisiert die Liste vor jedem
     /// `CardDetected`/`CardGone`).
     pub(crate) cards: Arc<Mutex<Vec<CardInfo>>>,
+    /// `LUMEN_CARD_ROOTS` bzw. `__with_card_roots` (Schreibsperre A47).
+    pub(crate) card_override: Mutex<Option<Vec<PathBuf>>>,
+    /// Letzte Volume-Liste von `lumen-volumes` (`None` = noch keine), fuer
+    /// die Schreibsperre auf Karten-Volumes (A47).
+    pub(crate) card_vols: Arc<Mutex<Option<Vec<VolumeInfo>>>>,
+    /// Geraetenummer (`st_dev`) je Einhaengepunkt beim letzten Volume-Scan
+    /// (Unix): ein leerer Einhaengepunkt nach dem Aushaengen hat eine
+    /// andere (CATB-2).
+    pub(crate) mount_devs: Arc<Mutex<HashMap<PathBuf, u64>>>,
+    /// Testhaken: `st_dev` eines Einhaengepunkts vortaeuschen.
+    mount_dev_fake: Mutex<HashMap<PathBuf, u64>>,
     /// Letzter Karten-Scan je Karte (Ziel, Dateien): der Kamera-Import liest
     /// die Koepfe nicht erneut.
     pub(crate) last_scan: Mutex<HashMap<CardId, (PathBuf, Vec<CardFile>)>>,
@@ -313,6 +334,10 @@ impl Jobs {
             orphans: Mutex::new(HashMap::new()),
             sidecar_tx: Mutex::new(None),
             cards: Arc::new(Mutex::new(Vec::new())),
+            card_override: Mutex::new(None),
+            card_vols: Arc::new(Mutex::new(None)),
+            mount_devs: Arc::new(Mutex::new(HashMap::new())),
+            mount_dev_fake: Mutex::new(HashMap::new()),
             last_scan: Mutex::new(HashMap::new()),
             photo_root: Mutex::new(None),
             card_hooks: Mutex::new(CardHooks::default()),
@@ -332,6 +357,69 @@ impl Jobs {
 
     pub(crate) fn card_hooks_mut(&self) -> std::sync::MutexGuard<'_, CardHooks> {
         lock(&self.card_hooks)
+    }
+
+    /// Wurzeln, unter denen nie geschrieben wird (`card::guard_roots`);
+    /// `None` = noch keine Volume-Liste.
+    pub(crate) fn guard_roots(&self) -> Option<Vec<PathBuf>> {
+        let vols = lock(&self.card_vols).clone()?;
+        let over = lock(&self.card_override).clone();
+        Some(crate::card::guard_roots(
+            over.as_deref(),
+            &lock(&self.cards),
+            &vols,
+        ))
+    }
+
+    /// Schreibsperre fuer Kamera-Import-Ziele (A47, CATALOGA-1): `Err` mit
+    /// `TARGET_ON_CARD_TEXT`, wenn `path` auf einer Karte liegt. Wartet
+    /// hoechstens `wait` auf die erste Volume-Liste; ohne sie wird
+    /// abgelehnt (unbekannt ist nicht „sicher“).
+    pub(crate) fn check_target(&self, path: &Path, wait: Duration) -> Result<(), String> {
+        let end = std::time::Instant::now() + wait;
+        let roots = loop {
+            if let Some(r) = self.guard_roots() {
+                break r;
+            }
+            if std::time::Instant::now() >= end || self.stop.load(Ordering::SeqCst) {
+                return Err(NO_VOLUMES_TEXT.to_owned());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        if crate::card::on_card(path, &roots) {
+            Err(crate::card::TARGET_ON_CARD_TEXT.to_owned())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Ist am Einhaengepunkt noch dasselbe Dateisystem wie beim letzten
+    /// Volume-Scan? Ein ausgehaengtes Volume hinterlaesst oft einen leeren
+    /// Ordner (fstab/autofs), der „eingehaengt“ aussieht, bis der naechste
+    /// Scan kommt: dort nie „fehlt“ setzen (Anti-Ziel „offline, nie
+    /// fehlt“, CATB-2). Ohne gemerkten Wert (vor dem ersten Scan, Windows):
+    /// `true`.
+    pub(crate) fn mount_intact(&self, mount: &Path) -> bool {
+        let Some(rec) = lock(&self.mount_devs).get(mount).copied() else {
+            return true;
+        };
+        let now = lock(&self.mount_dev_fake)
+            .get(mount)
+            .copied()
+            .or_else(|| crate::volumes::mount_dev(mount));
+        now == Some(rec)
+    }
+
+    pub(crate) fn fake_mount_dev(&self, mount: PathBuf, dev: Option<u64>) {
+        let mut m = lock(&self.mount_dev_fake);
+        match dev {
+            Some(d) => {
+                m.insert(mount, d);
+            }
+            None => {
+                m.remove(&mount);
+            }
+        }
     }
 
     /// Erkannte Karte mit dieser Kennung.
@@ -722,7 +810,12 @@ impl Jobs {
                     continue;
                 }
                 Work::Xmp(t) => {
-                    let outcome = crate::xmp::run_write(&t, &self.own, &self.xmp_write);
+                    // Panik beim Lesen/Schreiben fremder Dateien beendet nie
+                    // den Pool-Thread (CATALOGA-3).
+                    let outcome = catch_unwind(AssertUnwindSafe(|| {
+                        crate::xmp::run_write(&t, &self.own, &self.xmp_write)
+                    }))
+                    .unwrap_or(crate::xmp::XmpOutcome::Unexpected);
                     let _ = self.writer.send(CatalogCmd::XmpDone {
                         id: t.id,
                         created_at: t.created_at,
@@ -743,7 +836,15 @@ impl Jobs {
             } else {
                 Arc::new(AtomicBool::new(false))
             };
-            let outcome = import::process_item(&self.phase2, &job.item, &cancel);
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                import::process_item(&self.phase2, &job.item, &cancel)
+            }))
+            .unwrap_or_else(|_| MetaOutcome::Failed {
+                id: job.item.id,
+                path: job.item.path.clone(),
+                format: None,
+                msg: PANIC_TEXT.to_owned(),
+            });
             if vorrang {
                 // Vor dem Senden: Phase 2 sieht die Marke mit dem Ergebnis.
                 self.urgent.fetch_add(1, Ordering::SeqCst);
@@ -762,7 +863,9 @@ impl Jobs {
             |(_, c, _)| Arc::clone(c),
         );
         if !cancel.load(Ordering::SeqCst)
-            && let Some(r) = import::process_thumb(&self.phase2, t, &cancel)
+            && let Ok(Some(r)) = catch_unwind(AssertUnwindSafe(|| {
+                import::process_thumb(&self.phase2, t, &cancel)
+            }))
         {
             let _ = self.writer.send(CatalogCmd::StoreThumbs(vec![r]));
         }

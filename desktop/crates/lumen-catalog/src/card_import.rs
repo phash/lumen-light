@@ -23,9 +23,14 @@
 //!    gleich grossen Datei (gleich → ueberspringen, A46).
 //! 3. `.lumen-tmp-<16 hex>-<name>` (`create_new`), Quelle nur lesend (Linux
 //!    `O_NOATIME`, `EPERM` → still ohne), Puffer 4 MiB an Schreiben und
-//!    Hash-Kanal, `sync_all`, mtime der Quelle, Existenzpruefung, `rename`,
-//!    Linux Verzeichnis-`fsync`; zwischen zwei Dateien bleibt kein Handle
-//!    offen.
+//!    Hash-Kanal, `sync_all`, mtime der Quelle, Umbenennen ohne Ersetzen
+//!    (`rename_noreplace`; belegt → naechster Suffix), Linux
+//!    Verzeichnis-`fsync`; zwischen zwei Dateien bleibt kein Handle offen.
+//!    Namen mit Katalogzeile (auch „fehlt“) gelten als belegt.
+//!
+//! Ziel auf einer Karte (erkannte Karte, `LUMEN_CARD_ROOTS`, Volume mit
+//! `DCIM/`) → abgelehnt, bevor etwas angelegt wird (A47,
+//! `card::TargetError::OnCard`).
 //! 4. Erst dann die Zeile (Importer-Upsert, A44) mit `content_sha256`,
 //!    `hash_state='done'`, `source_name`, Aufnahmedatum aus dem Scan,
 //!    `meta_state='pending'`; Phase 2 liest danach die Metadaten der lokalen
@@ -140,6 +145,13 @@ pub(crate) struct CardHooks {
     pub after_rename: Option<Arc<dyn Fn(&Path) + Send + Sync>>,
     /// Die n-te Kopie (0-basiert) scheitert vor dem `rename` → Abbruch.
     pub fail_before_rename: Option<usize>,
+    /// Direkt vor jedem Umbenennungsversuch (Endname).
+    pub before_rename: Option<Arc<dyn Fn(&Path) + Send + Sync>>,
+    /// Nach jedem geschriebenen Kopierpuffer (Quellpfad, Bytes bisher).
+    pub after_buffer: Option<Arc<dyn Fn(&Path, u64) + Send + Sync>>,
+    /// Das Schreiben der n-ten Kopie (0-basiert) scheitert mit
+    /// `StorageFull` (Platte voll ohne echtes volles Dateisystem).
+    pub fail_write_full: Option<usize>,
 }
 
 /// Zugriffe auf Kartendateien beim Kamera-Import (Testhaken; nur die Kopie
@@ -296,29 +308,6 @@ fn rel_join(a: &str, b: &str) -> String {
     }
 }
 
-/// Kanonischer Pfad; existiert er (noch) nicht, der kanonische naechste
-/// Vorfahr plus der Rest.
-fn canonical_lenient(p: &Path) -> PathBuf {
-    let mut rest = Vec::new();
-    let mut cur = p;
-    loop {
-        if let Ok(c) = std::fs::canonicalize(cur) {
-            let mut out = c;
-            for teil in rest.iter().rev() {
-                out.push(teil);
-            }
-            return out;
-        }
-        match (cur.parent(), cur.file_name()) {
-            (Some(parent), Some(name)) => {
-                rest.push(name.to_owned());
-                cur = parent;
-            }
-            _ => return p.to_path_buf(),
-        }
-    }
-}
-
 // ------------------------------------------------------------ Dateizugriffe
 
 /// Kartendatei nur lesend oeffnen (Linux `O_NOATIME`, `EPERM` → still
@@ -456,7 +445,16 @@ fn copy_to_temp(
     name: &str,
     cancel: &AtomicBool,
     hash: &SyncSender<HashMsg>,
+    index: usize,
 ) -> Result<(PathBuf, [u8; 32]), CopyError> {
+    let (after_buffer, fail_full) = {
+        let h = jobs
+            .card_hooks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        (h.after_buffer.clone(), h.fail_write_full == Some(index))
+    };
+    let mut written = 0u64;
     let mut f = open_card(jobs, src).map_err(CopyError::Source)?;
     let src_meta = f.metadata().map_err(CopyError::Source)?;
     let tmp = dir.join(format!("{TMP_PREFIX}{}-{name}", hex16()));
@@ -482,7 +480,14 @@ fn copy_to_temp(
             if hash.send(HashMsg::Data(Arc::clone(&buf))).is_err() {
                 return Err(CopyError::Target("Hash-Thread beendet".to_owned()));
             }
+            if fail_full {
+                return Err(target_err(&std::io::Error::from(ErrorKind::StorageFull)));
+            }
             out.write_all(&buf).map_err(|e| target_err(&e))?;
+            written += buf.len() as u64;
+            if let Some(h) = &after_buffer {
+                h(src, written);
+            }
         }
         out.sync_all().map_err(|e| target_err(&e))?;
         if let Ok(m) = src_meta.modified() {
@@ -507,6 +512,34 @@ fn copy_to_temp(
         None => {
             let _ = std::fs::remove_file(&tmp);
             Err(CopyError::Target("Hash-Thread beendet".to_owned()))
+        }
+    }
+}
+
+/// Umbenennen ohne ein vorhandenes Ziel zu ersetzen: `Ok(true)` =
+/// umbenannt, `Ok(false)` = Name belegt (auch als Gross/Klein-Zwilling auf
+/// faltenden Dateisystemen). Harter Link + Entfernen der Temp-Datei ist
+/// atomar „anlegen, falls frei“. Dateisysteme ohne harte Links (FAT/exFAT,
+/// manche SMB-Freigaben): Existenzpruefung + `rename` mit kleinem
+/// Restfenster wie bisher.
+///
+/// Uebergang (CATALOGA-2): `lumen_export::write` hat dieselbe Operation
+/// mit `renameat2(RENAME_NOREPLACE)` bzw. `MoveFileExW` ohne
+/// `MOVEFILE_REPLACE_EXISTING` (privat `rename_noreplace`); sobald sie
+/// oeffentlich ist, diese Funktion durch sie ersetzen.
+fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<bool> {
+    match std::fs::hard_link(from, to) {
+        Ok(()) => {
+            // Fehlschlag laesst nur eine Temp-Datei zurueck (Start raeumt).
+            let _ = std::fs::remove_file(from);
+            Ok(true)
+        }
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
+        Err(_) => {
+            if std::fs::symlink_metadata(to).is_ok() {
+                return Ok(false);
+            }
+            std::fs::rename(from, to).map(|()| true)
         }
     }
 }
@@ -562,6 +595,11 @@ fn occupied<'a>(listing: &'a [DirEntry], cand: &str, ci: bool) -> Option<&'a Dir
 fn list_card(root: &Path, cancel: &AtomicBool) -> (Vec<(PathBuf, CardFile)>, u64) {
     let mut out = Vec::new();
     let mut other = 0u64;
+    // `DCIM` selbst als Link (praeparierte Karte, Ziel z. B. der
+    // Home-Ordner) wird nicht verfolgt (CATALOGA-11).
+    if !crate::card::is_card_root(root) {
+        return (out, other);
+    }
     let mut stapel = vec![(root.join("DCIM"), "DCIM".to_owned())];
     while let Some((dir, rel)) = stapel.pop() {
         if cancel.load(Ordering::SeqCst) {
@@ -670,7 +708,7 @@ pub(crate) fn run_scan(
         summary.cancelled = true;
         return ende(summary);
     };
-    let target_c = canonical_lenient(target);
+    let target_c = crate::card::resolve_lenient(target);
     let wanted: Vec<(String, u64)> = files.iter().map(|f| (f.name.clone(), f.size)).collect();
     let (im_katalog, ci) = ask(jobs, |reply| CatalogCmd::CardPresence {
         target: target_c.clone(),
@@ -755,6 +793,21 @@ pub(crate) struct Candidate {
     pub reachable: bool,
 }
 
+/// Hoechstzahl Umbenennungsversuche je Datei, wenn der gewaehlte Name
+/// immer wieder belegt ist.
+const MAX_RENAME_TRIES: u32 = 32;
+
+/// Meldung nach `MAX_RENAME_TRIES` belegten Namen.
+const NO_FREE_NAME_TEXT: &str = "Kein freier Zielname gefunden.";
+
+/// Namenswahl ohne freien Namen.
+enum PickErr {
+    /// Gleicher Inhalt liegt schon unter einer Stufe (A46).
+    Skip,
+    /// Kartendatei nicht hashbar.
+    Hash(CopyError),
+}
+
 /// Wie eine Datei endet.
 enum FileOutcome {
     Copied,
@@ -818,6 +871,14 @@ pub(crate) fn run_import(
         .filter(|f| plan.dates.contains(&f.date()))
         .collect();
     files.sort_by(|a, b| (a.time(), &a.name).cmp(&(b.time(), &b.name)));
+    // Nie auf eine Karte schreiben (A47): pruefen, bevor irgendetwas
+    // angelegt wird.
+    if let Err(msg) = jobs.check_target(&plan.target_root, Duration::from_secs(5)) {
+        summary.failed += 1;
+        summary.target_on_card = msg == crate::card::TARGET_ON_CARD_TEXT;
+        summary.push_error(plan.target_root.clone(), msg);
+        return ende(summary);
+    }
     if let Err(e) = std::fs::create_dir_all(&plan.target_root) {
         summary.failed += 1;
         let msg = if is_disk_full(&e) {
@@ -841,6 +902,7 @@ pub(crate) fn run_import(
         Ok(cs) => cs,
         Err(Some(msg)) => {
             summary.failed += 1;
+            summary.target_on_card = msg == crate::card::TARGET_ON_CARD_TEXT;
             summary.push_error(root, msg);
             return ende(summary);
         }
@@ -1093,26 +1155,21 @@ impl Copier<'_> {
                 }
             }
         }
-        // 2. Name: `-2`, `-3` … mit Inhaltsvergleich vor jeder Stufe.
-        let mut n = 1u32;
-        let name = loop {
-            let cand = suffix_name(&f.name, n);
-            match occupied(&listing, &cand, ci) {
-                None => break cand,
-                Some(e) if e.size == f.size => {
-                    let theirs = match hashes.get(&e.path) {
-                        Some(h) => Some(*h),
-                        None => lumen_raw::hash::sha256_file(&e.path, &self.cx()).ok(),
-                    };
-                    if let Some(h) = theirs
-                        && h == card_hash!()
-                    {
-                        return FileOutcome::Skipped;
-                    }
-                }
-                Some(_) => {}
-            }
-            n += 1;
+        // 2. Name: `-2`, `-3` … mit Inhaltsvergleich vor jeder Stufe. Namen
+        // mit Katalogzeile (auch „fehlt“) gelten als belegt: das Upsert
+        // traefe sonst die alte Zeile samt Bewertung/Bearbeitung
+        // (CATALOGA-6).
+        let rel_tag = rel_join(&self.cs.start.root_rel, &format!("{jahr}/{tag}"));
+        let taken = ask(self.jobs, |reply| CatalogCmd::CardDirNames {
+            volume: self.cs.start.volume,
+            rel: rel_tag.clone(),
+            reply,
+        })
+        .unwrap_or_default();
+        let mut picked = match self.pick_name(f, src, &listing, &taken, 1, &hashes, &mut card_sha) {
+            Ok(v) => v,
+            Err(PickErr::Skip) => return FileOutcome::Skipped,
+            Err(PickErr::Hash(e)) => return self.map_err(e, src, &dir, s),
         };
         if self.cancel.load(Ordering::SeqCst) {
             return FileOutcome::Abort;
@@ -1123,7 +1180,7 @@ impl Copier<'_> {
         }
         let folder = match self
             .folder(&rel_join(&self.cs.start.root_rel, &jahr))
-            .and_then(|_| self.folder(&rel_join(&self.cs.start.root_rel, &format!("{jahr}/{tag}"))))
+            .and_then(|_| self.folder(&rel_tag))
         {
             Ok(id) => id,
             Err(msg) => {
@@ -1135,7 +1192,15 @@ impl Copier<'_> {
         };
         let index = self.copies;
         self.copies += 1;
-        let (tmp, sha) = match copy_to_temp(self.jobs, src, &dir, &name, self.cancel, &self.hash) {
+        let (tmp, sha) = match copy_to_temp(
+            self.jobs,
+            src,
+            &dir,
+            &picked.1,
+            self.cancel,
+            &self.hash,
+            index,
+        ) {
             Ok(v) => v,
             Err(e) => return self.map_err(e, src, &dir, s),
         };
@@ -1151,18 +1216,67 @@ impl Copier<'_> {
             s.push_error(src.to_path_buf(), INJECTED_TEXT.to_owned());
             return FileOutcome::Abort;
         }
-        let dst = dir.join(&name);
-        // Existenzpruefung direkt vor dem `rename` (Windows ersetzt sonst).
-        if occupied(&list_dir(&dir), &name, ci).is_some() {
-            let _ = std::fs::remove_file(&tmp);
-            s.failed += 1;
-            s.push_error(dst, "Der Zielname ist inzwischen vergeben.".to_owned());
-            return FileOutcome::Failed;
-        }
-        if let Err(e) = std::fs::rename(&tmp, &dst) {
-            let _ = std::fs::remove_file(&tmp);
-            return self.map_err(target_err(&e), src, &dst, s);
-        }
+        // Umbenennen ohne Ersetzen (CATALOGA-2): ist der Name inzwischen
+        // belegt (zweiter Import, fremder Prozess, Gross/Klein-Zwilling),
+        // naechsten Suffix waehlen; gleicher Inhalt dort = uebersprungen.
+        card_sha = Some(sha);
+        let mut tries = 0u32;
+        let dst = loop {
+            let dst = dir.join(&picked.1);
+            // Obergrenze: ein Prozess, der jeden gewaehlten Namen sofort
+            // belegt, darf den Kopierfaden nie endlos festhalten.
+            tries += 1;
+            if tries > MAX_RENAME_TRIES {
+                let _ = std::fs::remove_file(&tmp);
+                s.failed += 1;
+                s.push_error(dst, NO_FREE_NAME_TEXT.to_owned());
+                return FileOutcome::Failed;
+            }
+            let hook = self
+                .jobs
+                .card_hooks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .before_rename
+                .clone();
+            if let Some(h) = hook {
+                h(&dst);
+            }
+            match rename_noreplace(&tmp, &dst) {
+                Ok(true) => break dst,
+                Ok(false) => {}
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    return self.map_err(target_err(&e), src, &dst, s);
+                }
+            }
+            let listing = list_dir(&dir);
+            let without_tmp: Vec<DirEntry> =
+                listing.into_iter().filter(|e| e.path != tmp).collect();
+            // Ab dem eben verlorenen Namen neu waehlen (nicht dahinter):
+            // liegt dort jetzt derselbe Inhalt, ist die Datei uebersprungen
+            // (A46), sonst geht es mit dem naechsten Suffix weiter.
+            match self.pick_name(
+                f,
+                src,
+                &without_tmp,
+                &taken,
+                picked.0,
+                &hashes,
+                &mut card_sha,
+            ) {
+                Ok(v) => picked = v,
+                Err(PickErr::Skip) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    return FileOutcome::Skipped;
+                }
+                Err(PickErr::Hash(e)) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    return self.map_err(e, src, &dir, s);
+                }
+            }
+        };
+        let name = picked.1;
         fsync_dir(&dir);
         let hook = self
             .jobs
@@ -1175,11 +1289,14 @@ impl Copier<'_> {
             h(&dst);
         }
         // 4. Zeile (Importer-Upsert, A44).
-        let mtime = std::fs::metadata(&dst).map_or(f.mtime_ns, |m| mtime_ns(&m));
+        // Groesse und mtime der Kopie, nicht des (evtl. veralteten) Scans
+        // (CATALOGA-12).
+        let (size, mtime) =
+            std::fs::metadata(&dst).map_or((f.size, f.mtime_ns), |m| (m.len(), mtime_ns(&m)));
         let row = NewRow {
             folder,
             name: name.clone(),
-            size: f.size,
+            size,
             mtime_ns: mtime,
             sort_time: f.time(),
         };
@@ -1213,6 +1330,54 @@ impl Copier<'_> {
                 FileOutcome::Abort
             }
             None => FileOutcome::Abort,
+        }
+    }
+
+    /// Freien Namen ab Stufe `start` waehlen (`DSC_0001.NEF`, `-2`, …):
+    /// belegt durch eine Datei im Ordner (gefaltet auf ci-Volumes) oder
+    /// eine Katalogzeile. Gleich grosse Datei mit gleichem Inhalt =
+    /// `Skip` (A46).
+    #[allow(clippy::too_many_arguments)]
+    fn pick_name(
+        &self,
+        f: &CardFile,
+        src: &Path,
+        listing: &[DirEntry],
+        taken: &[String],
+        start: u32,
+        hashes: &HashMap<PathBuf, [u8; 32]>,
+        card_sha: &mut Option<[u8; 32]>,
+    ) -> Result<(u32, String), PickErr> {
+        let ci = self.cs.case_insensitive;
+        let mut n = start.max(1);
+        loop {
+            let cand = suffix_name(&f.name, n);
+            match occupied(listing, &cand, ci) {
+                None if !taken.iter().any(|t| names_equal(t, &cand, ci)) => return Ok((n, cand)),
+                None => {}
+                Some(e) if e.size == f.size => {
+                    let theirs = match hashes.get(&e.path) {
+                        Some(h) => Some(*h),
+                        None => lumen_raw::hash::sha256_file(&e.path, &self.cx()).ok(),
+                    };
+                    if let Some(h) = theirs {
+                        let mine = match *card_sha {
+                            Some(m) => m,
+                            None => {
+                                let m = hash_card_file(self.jobs, src, self.cancel)
+                                    .map_err(PickErr::Hash)?;
+                                *card_sha = Some(m);
+                                m
+                            }
+                        };
+                        if h == mine {
+                            return Err(PickErr::Skip);
+                        }
+                    }
+                }
+                Some(_) => {}
+            }
+            n += 1;
         }
     }
 
@@ -1296,6 +1461,20 @@ pub(crate) fn candidates(
         });
     }
     Ok(out)
+}
+
+/// Dateinamen aller Zeilen im Ordner `rel` des Volumes (auch „fehlt“).
+pub(crate) fn dir_names(
+    conn: &Connection,
+    volume: VolumeId,
+    rel: &str,
+) -> rusqlite::Result<Vec<String>> {
+    let mut st = conn.prepare_cached(
+        "SELECT i.file_name FROM images i JOIN folders f ON f.id = i.folder_id
+         WHERE f.volume_id = ?1 AND f.rel_path = ?2",
+    )?;
+    let rows = st.query_map(params![volume.0, rel], |r| r.get(0))?;
+    rows.collect()
 }
 
 /// Je Datei: gibt es eine Katalog-Zeile mit Name+Groesse (A46)?
