@@ -712,6 +712,15 @@ fn auf_karte(dir: &Path, card_roots: &[PathBuf]) -> bool {
     })
 }
 
+/// „Neben dem Original“: Ordner des Originals und das Original selbst
+/// bestehen. Der Ordner allein genuegt nicht: liegt das Original direkt in
+/// der Wurzel eines festen Mountpunkts, besteht nach dem Abziehen der leere
+/// Mountpunkt weiter, und `Export/` laege auf der Systemplatte (Review r2
+/// EXPORTBENCH-2).
+fn original_da(path: &Path) -> bool {
+    path.parent().is_some_and(Path::is_dir) && std::fs::symlink_metadata(path).is_ok()
+}
+
 /// Pruefen, dekodieren und Startzustand bestimmen (Decode-Thread).
 fn vorbereiten(
     u: &Umgebung,
@@ -736,9 +745,7 @@ fn vorbereiten(
     // fuer ein im Editor offenes Bild (Review r1 EB-2; `write_new_in`
     // prueft beim Schreiben noch einmal, das Laufwerk kann waehrend Decode
     // und Rendern abgezogen werden).
-    if matches!(opts.target, Target::BesideOriginal)
-        && !item.path.parent().is_some_and(Path::is_dir)
-    {
+    if matches!(opts.target, Target::BesideOriginal) && !original_da(&item.path) {
         return Err(ExportError::Offline);
     }
     if let Some((state, bild, noise, meta)) = &item.live {
@@ -859,6 +866,10 @@ fn bild_exportieren(
         Target::BesideOriginal => DirMode::Create,
         Target::Folder(_) => DirMode::MustExist,
     };
+    // Laufwerk waehrend Decode/Rendern abgezogen (EXPORTBENCH-2).
+    if mode == DirMode::Create && !original_da(&item.path) {
+        return Err(ExportError::Offline);
+    }
     write_new_in(
         &v.dir,
         &stem_of(&item.path),

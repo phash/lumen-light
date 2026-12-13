@@ -624,6 +624,36 @@ fn live_bild_offline_legt_nichts_an() {
     assert!(!tmp.join("ausgehaengt").exists());
 }
 
+/// R2-EXPORTBENCH-2: Original direkt in der Wurzel eines festen
+/// Mountpunkts, Laufwerk abgezogen: der leere Mountpunkt besteht, das
+/// Original nicht. Kein `Export/` auf der Systemplatte.
+#[test]
+fn live_bild_wurzel_offline_legt_nichts_an() {
+    let tmp = TempDir::new("export-live-wurzel");
+    let a = tmp.join("a.jpg");
+    let bild = Arc::new(lumen_raw::Rgb16Image {
+        width: 32,
+        height: 24,
+        data: vec![30_000; 32 * 24 * 3],
+    });
+    let item = ExportItem {
+        path: a.clone(),
+        catalog: None,
+        live: Some((
+            EditorState::new().to_edit_state(),
+            bild,
+            None,
+            lumen_raw::RawMeta::default(),
+        )),
+        state: None,
+    };
+    let w = worker();
+    let job = w.start(vec![item], opts(Target::BesideOriginal));
+    let ev = bis_fertig(&w, job);
+    assert_eq!(fehler(&ev), vec![(a, ExportError::Offline)]);
+    assert!(!tmp.join("Export").exists());
+}
+
 /// EB-12: fester Zielordner auf der Karte (direkt bzw. ueber Symlink): der
 /// Worker lehnt ab, die Karte bleibt unveraendert.
 #[test]

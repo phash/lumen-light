@@ -12,8 +12,27 @@
 #   scripts/n6-loopfs.sh down "$ordner"
 set -euo pipefail
 
+# Teilfehler in `up` (Review r2 EXPORTBENCH-4): der Aufrufer bekommt keinen
+# Ordner und kann nicht `down` rufen, also raeumt `up` selbst auf (eigenes
+# Geraet abhaengen, Ordner weg).
+up_aufraeumen() {
+    if [ -n "${mnt:-}" ] && mountpoint -q "$mnt" 2>/dev/null; then
+        sudo umount "$mnt" || true
+    fi
+    if [ -n "${dev:-}" ]; then
+        sudo losetup -d "$dev" || true
+    fi
+    if [ -n "${basis:-}" ]; then
+        rm -rf "$basis"
+    fi
+    echo "[n6-loopfs] up gescheitert, aufgeraeumt" >&2
+}
+
 up() {
     basis="$(mktemp -d "${TMPDIR:-/tmp}/n6-loop.XXXXXXXX")"
+    dev=""
+    mnt=""
+    trap up_aufraeumen ERR
     abbild="$basis/fs.img"
     mnt="$basis/mnt"
     mkdir "$mnt"
@@ -23,6 +42,7 @@ up() {
     printf '%s\n' "$dev" >"$basis/dev"
     sudo mount "$dev" "$mnt"
     sudo chown "$(id -u):$(id -g)" "$mnt"
+    trap - ERR
     echo "[n6-loopfs] $mnt auf $dev" >&2
     printf '%s\n' "$basis"
 }

@@ -184,11 +184,17 @@ fn zu_langer_name_eigener_fehler() {
 
 /// EB-11: echtes volles Dateisystem (`LUMEN_TEST_FULL_FS`, siehe
 /// `scripts/n6-loopfs.sh`, 64 MiB): `DiskFull`, keine Temp-Datei, keine
-/// Zieldatei.
+/// Zieldatei. Mit `LUMEN_REQUIRE_FULL_FS=1` (setzt
+/// `scripts/n6-card-tests.sh`) ist SKIP ein Fehler (Review r2
+/// EXPORTBENCH-5).
 #[test]
 fn platte_voll_temp_weg() {
     use lumen_export::ExportError;
     let Some(voll) = std::env::var_os("LUMEN_TEST_FULL_FS") else {
+        assert!(
+            std::env::var_os("LUMEN_REQUIRE_FULL_FS").is_none_or(|v| v != "1"),
+            "LUMEN_REQUIRE_FULL_FS=1, aber LUMEN_TEST_FULL_FS fehlt"
+        );
         println!("SKIP platte_voll_temp_weg (LUMEN_TEST_FULL_FS nicht gesetzt)");
         return;
     };
