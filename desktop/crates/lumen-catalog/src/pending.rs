@@ -252,13 +252,16 @@ pub(crate) fn retry(
 
 /// XMP-Auftrag fuer diese Bilder anlegen bzw. die Entprellung neu starten
 /// (`created_at = now`); nie fuer Bilder auf Karten-Volumes (A47).
+/// Neue Aenderung = neuer Auftrag: der Versuchszaehler beginnt von vorn
+/// (CATB-8).
 pub(crate) fn mark_xmp(conn: &Connection, ids: &[ImageId], now: i64) -> rusqlite::Result<()> {
     let mut st = conn.prepare_cached(
         "INSERT INTO pending_writes (image_id, kind, created_at)
          SELECT i.id, 'xmp', ?2 FROM images i
          JOIN folders f ON f.id = i.folder_id JOIN volumes v ON v.id = f.volume_id
          WHERE i.id = ?1 AND v.is_card = 0
-         ON CONFLICT (image_id, kind) DO UPDATE SET created_at = excluded.created_at",
+         ON CONFLICT (image_id, kind) DO UPDATE SET created_at = excluded.created_at,
+           attempts = 0",
     )?;
     for id in ids {
         st.execute(params![id.0, now])?;
@@ -407,4 +410,53 @@ pub(crate) fn xmp_targets(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn katalog(name: &str) -> (std::path::PathBuf, Connection) {
+        let d = std::env::temp_dir().join(format!("lumen-pending-u-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let paths = crate::db::CatalogPaths {
+            data_dir: d.join("data"),
+            cache_dir: d.join("cache"),
+        };
+        let (conn, _) = crate::db::open_db(&paths, 0).unwrap();
+        conn.execute_batch(
+            "INSERT INTO volumes (id, kind, identity, last_mount_path, last_seen_at)
+               VALUES (1, 'fixed', 'path:/', '/', 0);
+             INSERT INTO folders (id, volume_id, rel_path) VALUES (1, 1, '');
+             INSERT INTO images (id, folder_id, file_name, name_key, size, mtime_ns, sort_time,
+               imported_at) VALUES (1, 1, 'A.NEF', x'41', 1, 0, 0, 0);",
+        )
+        .unwrap();
+        (d, conn)
+    }
+
+    /// CATB-8: eine neue Aenderung setzt den Versuchszaehler zurueck; ein
+    /// spaeterer voruebergehender Fehler verwirft den Auftrag nicht sofort.
+    #[test]
+    fn neue_aenderung_setzt_versuche_zurueck() {
+        let (d, conn) = katalog("versuche");
+        let id = ImageId(1);
+        mark_xmp(&conn, &[id], 10).unwrap();
+        for _ in 0..crate::xmp::XMP_MAX_ATTEMPTS {
+            xmp_attempt(&conn, id).unwrap();
+        }
+        mark_xmp(&conn, &[id], 20).unwrap();
+        xmp_attempt(&conn, id).unwrap();
+        assert!(!xmp_retry_later(&conn, id, 20, 30).unwrap());
+        let n: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM pending_writes WHERE kind = 'xmp'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+        drop(conn);
+        let _ = std::fs::remove_dir_all(d);
+    }
 }

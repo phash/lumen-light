@@ -967,6 +967,9 @@ pub struct XmpStats {
     pub not_owner: u64,
     /// Fremd geaenderte XMP-Dateien, die der Abgleich gelesen hat.
     pub foreign: u64,
+    /// Vom Abgleich gelesene XMP-Dateien (unveraenderte werden nur per
+    /// `stat` geprueft, CATB-1).
+    pub files_read: u64,
 }
 
 /// Gelesene XMP-Datei eines Bildes.
@@ -992,42 +995,76 @@ pub(crate) fn dir_names(dir: &Path) -> std::io::Result<Vec<String>> {
     Ok(out)
 }
 
-/// XMP-Datei eines Fotos (A45): `<base>.xmp`, wenn das Foto ihr
-/// Eigentuemer ist, sonst `<name>.xmp`. `names` liefert den Inhalt des
-/// Ordners (nur gerufen, wenn `<base>.xmp` existiert).
+/// Vorhandene `<stem>.xmp` im Ordner, Endung ohne Gross/Klein (`.xmp`,
+/// `.XMP`, `.Xmp`; Photo Mechanic, von FAT kopiert, CATB-3). `Ok(None)` =
+/// keine, `Err(())` = mehrere Schreibweisen (Gross/Klein-Dateisystem): nie
+/// lesen oder schreiben.
+pub(crate) fn find_xmp(names: &[String], stem: &str) -> Result<Option<String>, ()> {
+    let mut found: Option<&String> = None;
+    for n in names {
+        let Some((s, ext)) = n.rsplit_once('.') else {
+            continue;
+        };
+        if s == stem && ext.eq_ignore_ascii_case("xmp") {
+            if found.is_some() {
+                return Err(());
+            }
+            found = Some(n);
+        }
+    }
+    Ok(found.cloned())
+}
+
+/// XMP-Datei eines Fotos (A45): `<base>.xmp` (Endung ohne Gross/Klein),
+/// wenn das Foto ihr Eigentuemer ist, sonst `<name>.xmp`. `names` liefert
+/// den Inhalt des Ordners. Mehrere Schreibweisen derselben Datei: keine.
 pub(crate) fn locate(
     photo: &Path,
     names: &mut dyn FnMut(&Path) -> Option<Arc<Vec<String>>>,
 ) -> Option<PathBuf> {
     let dir = photo.parent()?;
     let name = photo.file_name()?.to_str()?;
-    if let Some(base) = base_name(name) {
-        let b = dir.join(format!("{base}.xmp"));
-        if b.is_file()
-            && let Some(list) = names(dir)
-            && xmp_owner(&list, base).as_deref() == Some(name)
-        {
-            return Some(b);
+    if let Some(base) = base_name(name)
+        && let Some(list) = names(dir)
+        && xmp_owner(&list, base).as_deref() == Some(name)
+    {
+        match find_xmp(&list, base) {
+            Err(()) => return None,
+            Ok(Some(f)) => {
+                let p = dir.join(f);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+            Ok(None) => {
+                // Liste aelter als die Datei (zwischengespeichert im Import).
+                let b = dir.join(format!("{base}.xmp"));
+                if b.is_file() {
+                    return Some(b);
+                }
+            }
         }
     }
     let n = dir.join(format!("{name}.xmp"));
     n.is_file().then_some(n)
 }
 
-/// Liest eine XMP-Datei (Groesse, mtime, Inhalt). `None` = weg.
+/// Liest eine XMP-Datei (Groesse, mtime, Inhalt). `None` = weg. Gelesen wird
+/// nur eine regulaere Datei ohne Symlink und ohne an einem FIFO zu haengen
+/// (`lumen_sidecar::read_regular`, CATB-5); sonst bleibt `meta` leer
+/// (unerwartet, nie angewandt).
 pub(crate) fn read_file(path: &Path) -> Option<(XmpRead, Vec<u8>)> {
-    let m = std::fs::metadata(path).ok()?;
-    if !m.is_file() {
-        return None;
-    }
     let name = path.file_name()?.to_str()?.to_owned();
-    let mtime_ns = crate::walk::mtime_ns(&m);
-    let mtime_ms = mtime_ns.div_euclid(1_000_000);
-    let bytes = if m.len() > XMP_MAX_BYTES {
-        None
-    } else {
-        std::fs::read(path).ok()
+    let (bytes, mtime_ns) = match lumen_sidecar::read_regular(path, XMP_MAX_BYTES)? {
+        Ok((b, m)) => (Some(b), crate::walk::mtime_ns(&m)),
+        Err(_) => (
+            None,
+            std::fs::symlink_metadata(path)
+                .ok()
+                .map_or(0, |m| crate::walk::mtime_ns(&m)),
+        ),
     };
+    let mtime_ms = mtime_ns.div_euclid(1_000_000);
     let meta = bytes.as_deref().and_then(|b| read_xmp(b).ok());
     Some((
         XmpRead {
@@ -1177,6 +1214,17 @@ pub(crate) enum XmpOutcome {
 /// vorhandene Datei lesen, `write_xmp`, atomar ueber
 /// `lumen_sidecar::write_atomic`, eigenes Schreiben vorher anmelden (A61).
 pub(crate) fn run_write(task: &XmpTask, own: &OwnWrites, enabled: &AtomicBool) -> XmpOutcome {
+    run_write_with(task, own, enabled, &|_| {})
+}
+
+/// Wie `run_write`; `between` laeuft direkt vor der Konfliktpruefung vor dem
+/// Umbenennen (Testnaht).
+pub(crate) fn run_write_with(
+    task: &XmpTask,
+    own: &OwnWrites,
+    enabled: &AtomicBool,
+    between: &dyn Fn(&Path),
+) -> XmpOutcome {
     let (Some(dir), Some(name)) = (
         task.photo.parent(),
         task.photo.file_name().and_then(|n| n.to_str()),
@@ -1193,16 +1241,19 @@ pub(crate) fn run_write(task: &XmpTask, own: &OwnWrites, enabled: &AtomicBool) -
     if xmp_owner(&names, base).as_deref() != Some(name) {
         return XmpOutcome::NotOwner;
     }
-    let file_name = format!("{base}.xmp");
+    // Vorhandene Schreibweise wiederverwenden (`A.XMP`), nie eine zweite
+    // Datei daneben anlegen (CATB-3).
+    let file_name = match find_xmp(&names, base) {
+        Err(()) => return XmpOutcome::Unexpected,
+        Ok(Some(f)) => f,
+        Ok(None) => format!("{base}.xmp"),
+    };
     let target = dir.join(&file_name);
-    let existing = match std::fs::metadata(&target) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(_) => return XmpOutcome::Unexpected,
-        Ok(m) if !m.is_file() || m.len() > XMP_MAX_BYTES => return XmpOutcome::Unexpected,
-        Ok(_) => match std::fs::read(&target) {
-            Ok(b) => Some(b),
-            Err(_) => return XmpOutcome::Unexpected,
-        },
+    // Symlink, FIFO, zu gross, nicht lesbar: nie ersetzen (CATB-5/6).
+    let (existing, perms) = match lumen_sidecar::read_regular(&target, XMP_MAX_BYTES) {
+        None => (None, None),
+        Some(Ok((b, m))) => (Some(b), Some(m.permissions())),
+        Some(Err(_)) => return XmpOutcome::Unexpected,
     };
     let Ok(bytes) = write_xmp(
         existing.as_deref(),
@@ -1228,7 +1279,27 @@ pub(crate) fn run_write(task: &XmpTask, own: &OwnWrites, enabled: &AtomicBool) -
     }
     let sha: [u8; 32] = Sha256::digest(&bytes).into();
     let len = bytes.len() as u64;
-    let r = lumen_sidecar::write_atomic(&target, &bytes, |_| {
+    let conflict = std::cell::Cell::new(false);
+    let r = lumen_sidecar::write_atomic(&target, &bytes, |tmp| {
+        between(&target);
+        // Fremde Aenderung seit dem Lesen (Lightroom, Sync-Dienst): nicht
+        // ueberschreiben, spaeter neu lesen und neu mischen (CATB-4).
+        let now = match lumen_sidecar::read_regular(&target, XMP_MAX_BYTES) {
+            None => None,
+            Some(Ok((b, _))) => Some(b),
+            Some(Err(e)) => {
+                conflict.set(true);
+                return Err(e);
+            }
+        };
+        if now != existing {
+            conflict.set(true);
+            return Err(std::io::Error::other("XMP inzwischen fremd geaendert"));
+        }
+        // Rechte der alten Datei behalten (geteilte Ordner, CATB-6).
+        if let Some(p) = &perms {
+            std::fs::set_permissions(tmp, p.clone())?;
+        }
         own.announce(target.clone(), len, sha, crate::writer::now_ms());
         Ok(())
     });
@@ -1240,6 +1311,7 @@ pub(crate) fn run_write(task: &XmpTask, own: &OwnWrites, enabled: &AtomicBool) -
             },
             None => XmpOutcome::Retry,
         },
+        Err(_) if conflict.get() => XmpOutcome::Retry,
         Err(e) if lumen_sidecar::is_readonly_error(&e) => XmpOutcome::Unwritable,
         Err(_) => XmpOutcome::Retry,
     }
@@ -1274,9 +1346,27 @@ pub(crate) fn check(
         let Some(path) = locate(&t.photo, &mut names) else {
             continue;
         };
+        // Erst Name + mtime: unveraenderte Dateien nie lesen und hashen
+        // (CATB-1, jeder Abgleich schickt alle XMP eines Ordners).
+        let (Some(fname), Ok(m)) = (
+            path.file_name().and_then(|n| n.to_str()),
+            std::fs::symlink_metadata(&path),
+        ) else {
+            continue;
+        };
+        if t.known
+            .as_ref()
+            .is_some_and(|(n, mt)| n == fname && *mt == crate::walk::mtime_ns(&m))
+        {
+            continue;
+        }
         let Some((read, bytes)) = read_file(&path) else {
             continue;
         };
+        stats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .files_read += 1;
         if t.known.as_ref() == Some(&(read.name.clone(), read.mtime_ns)) {
             continue;
         }
@@ -1332,5 +1422,169 @@ mod tests {
         assert!(xmp_newer(5_000, None));
         assert!(!xmp_newer(3_000, Some(1_000)));
         assert!(xmp_newer(3_001, Some(1_000)));
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new(name: &str) -> Self {
+            let p = std::env::temp_dir().join(format!("lumen-xmp-u-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn xmp(rating: i8, crs: &str) -> Vec<u8> {
+        format!(
+            "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF \
+             xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description \
+             rdf:about=\"\" xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" \
+             xmlns:crs=\"http://ns.adobe.com/camera-raw-settings/1.0/\" \
+             xmp:Rating=\"{rating}\" crs:Exposure2012=\"{crs}\"/></rdf:RDF></x:xmpmeta>"
+        )
+        .into_bytes()
+    }
+
+    fn task(photo: PathBuf) -> XmpTask {
+        XmpTask {
+            id: ImageId(1),
+            created_at: 0,
+            photo,
+            rating: 4,
+            flag: ImageFlag::None,
+            label: None,
+            lang: LabelLang::De,
+        }
+    }
+
+    /// CATB-4: aendert ein anderes Programm die Datei zwischen Lesen und
+    /// Umbenennen, bleibt dessen Stand erhalten; Ergebnis `Retry`.
+    #[test]
+    fn fremde_aenderung_vor_rename_bleibt() {
+        let d = Dir::new("konflikt");
+        let photo = d.0.join("A.NEF");
+        std::fs::write(&photo, b"raw").unwrap();
+        let ziel = d.0.join("A.xmp");
+        std::fs::write(&ziel, xmp(1, "+0.50")).unwrap();
+        let fremd = xmp(2, "+1.25");
+        let f2 = fremd.clone();
+        let out = run_write_with(
+            &task(photo),
+            &OwnWrites::new(),
+            &AtomicBool::new(true),
+            &|p| std::fs::write(p, &f2).unwrap(),
+        );
+        assert_eq!(out, XmpOutcome::Retry);
+        assert_eq!(std::fs::read(&ziel).unwrap(), fremd);
+    }
+
+    /// Gegenprobe: ohne fremde Aenderung wird geschrieben.
+    #[test]
+    fn ohne_fremde_aenderung_geschrieben() {
+        let d = Dir::new("ohne-konflikt");
+        let photo = d.0.join("A.NEF");
+        std::fs::write(&photo, b"raw").unwrap();
+        let ziel = d.0.join("A.xmp");
+        std::fs::write(&ziel, xmp(1, "+0.50")).unwrap();
+        let out = run_write(&task(photo), &OwnWrites::new(), &AtomicBool::new(true));
+        assert!(matches!(out, XmpOutcome::Written { .. }), "{out:?}");
+        let b = std::fs::read(&ziel).unwrap();
+        assert_eq!(read_xmp(&b).unwrap().rating, Some(4));
+        assert!(String::from_utf8(b).unwrap().contains("+0.50"));
+    }
+
+    /// CATB-6: ein Symlink wird nie durch eine Datei ersetzt.
+    #[cfg(unix)]
+    #[test]
+    fn xmp_symlink_wird_nicht_ersetzt() {
+        let d = Dir::new("symlink");
+        let photo = d.0.join("A.NEF");
+        std::fs::write(&photo, b"raw").unwrap();
+        std::fs::create_dir_all(d.0.join("xmp")).unwrap();
+        std::fs::write(d.0.join("xmp/A.xmp"), xmp(1, "0")).unwrap();
+        let ziel = d.0.join("A.xmp");
+        std::os::unix::fs::symlink(d.0.join("xmp/A.xmp"), &ziel).unwrap();
+        let out = run_write(&task(photo), &OwnWrites::new(), &AtomicBool::new(true));
+        assert_eq!(out, XmpOutcome::Unexpected);
+        assert!(
+            std::fs::symlink_metadata(&ziel)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read(d.0.join("xmp/A.xmp")).unwrap(), xmp(1, "0"));
+    }
+
+    /// CATB-6: Rechte der alten Datei bleiben.
+    #[cfg(unix)]
+    #[test]
+    fn xmp_rechte_bleiben() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = Dir::new("rechte");
+        let photo = d.0.join("A.NEF");
+        std::fs::write(&photo, b"raw").unwrap();
+        let ziel = d.0.join("A.xmp");
+        std::fs::write(&ziel, xmp(1, "0")).unwrap();
+        std::fs::set_permissions(&ziel, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let out = run_write(&task(photo), &OwnWrites::new(), &AtomicBool::new(true));
+        assert!(matches!(out, XmpOutcome::Written { .. }), "{out:?}");
+        let mode = std::fs::metadata(&ziel).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    /// CATB-5: ein Symlink wird beim Lesen nicht verfolgt, ein FIFO haengt
+    /// nicht; beides gilt als unerwartet (nie angewandt).
+    #[cfg(unix)]
+    #[test]
+    fn xmp_lesen_folgt_keinem_link_und_haengt_nicht() {
+        use std::os::unix::ffi::OsStrExt;
+        let d = Dir::new("lesen");
+        std::fs::write(d.0.join("echt.xmp"), xmp(3, "0")).unwrap();
+        let link = d.0.join("A.xmp");
+        std::os::unix::fs::symlink(d.0.join("echt.xmp"), &link).unwrap();
+        let (r, _) = read_file(&link).unwrap();
+        assert_eq!(r.meta, None);
+        let fifo = d.0.join("B.xmp");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: gueltiger C-String.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let f = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_file(&f).map(|(r, _)| r.meta));
+        });
+        let r = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("FIFO haengt");
+        assert_eq!(r, Some(None));
+    }
+
+    /// CATB-3: Schreibweisen der Endung.
+    #[test]
+    fn xmp_endung_ohne_gross_klein() {
+        let n = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            find_xmp(&n(&["A.NEF", "A.XMP"]), "A"),
+            Ok(Some("A.XMP".to_owned()))
+        );
+        assert_eq!(
+            find_xmp(&n(&["A.NEF", "A.Xmp"]), "A"),
+            Ok(Some("A.Xmp".to_owned()))
+        );
+        assert_eq!(find_xmp(&n(&["A.NEF"]), "A"), Ok(None));
+        assert_eq!(find_xmp(&n(&["A.xmp", "A.XMP"]), "A"), Err(()));
+        assert_eq!(find_xmp(&n(&["a.xmp"]), "A"), Ok(None));
     }
 }

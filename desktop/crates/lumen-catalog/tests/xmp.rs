@@ -470,3 +470,56 @@ fn eigentuemer_raw_jpeg() {
     assert!(xmp_newer(10_001, Some(8_000)));
     assert!(xmp_newer(0, None));
 }
+
+/// CATB-11: eine DTD mit eigenen Entities wird nie ausgewertet (kein
+/// Billion-Laughs); Schreiben laesst den DOCTYPE bytegleich stehen.
+#[test]
+fn doctype_entities_nicht_expandiert() {
+    let doctype = "<!DOCTYPE x [<!ENTITY a \"Rot\"><!ENTITY b \"&a;&a;&a;&a;&a;&a;&a;&a;\">]>";
+    let xml = format!(
+        "{doctype}<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF \
+         xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description \
+         rdf:about=\"\" xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" \
+         xmp:Label=\"&b;\"/></rdf:RDF></x:xmpmeta>"
+    );
+    let m = read_xmp(xml.as_bytes()).unwrap();
+    assert_eq!(m.label, None);
+    let out = write_xmp(
+        Some(xml.as_bytes()),
+        0,
+        ImageFlag::None,
+        Some(ColorLabel::Red),
+        LabelLang::De,
+    )
+    .unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.starts_with(doctype), "{out}");
+    assert!(out.contains("xmp:Label=\"Rot\""), "{out}");
+    assert!(!out.contains("RotRot"), "{out}");
+}
+
+/// CATB-11: Elementform mit dem XMP-Namensraum als Standard-Namensraum
+/// (`<Rating>` ohne Praefix) wird gelesen und beim Schreiben ersetzt, nicht
+/// doppelt angelegt.
+#[test]
+fn standard_namensraum_elementform() {
+    let xml = "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF \
+               xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description \
+               rdf:about=\"\"><Rating xmlns=\"http://ns.adobe.com/xap/1.0/\">2</Rating>\
+               </rdf:Description></rdf:RDF></x:xmpmeta>";
+    let m = read_xmp(xml.as_bytes()).unwrap();
+    assert_eq!(m.rating, Some(2));
+    let out = write_xmp(
+        Some(xml.as_bytes()),
+        4,
+        ImageFlag::None,
+        None,
+        LabelLang::De,
+    )
+    .unwrap();
+    let neu = read_xmp(&out).unwrap();
+    assert_eq!(neu.rating, Some(4));
+    let out = String::from_utf8(out).unwrap();
+    assert_eq!(out.matches("Rating").count(), 2, "{out}");
+    assert!(!out.contains("xmp:Rating"), "{out}");
+}

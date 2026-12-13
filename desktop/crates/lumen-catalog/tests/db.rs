@@ -739,3 +739,98 @@ fn wiederherstellen_atomar() {
     let (_conn, info) = open_db(&paths, T0 + STUNDE).unwrap();
     assert!(!info.was_unclean);
 }
+
+/// CATALOGA-5: scheitert das letzte Umbenennen, liegt der alte Katalog
+/// wieder bytegleich an seinem Platz (nichts beiseitegelegt, keine
+/// Zwischendatei), `open_db` legt keinen neuen an.
+#[test]
+fn wiederherstellen_rename_scheitert_kein_neuer_katalog() {
+    let t = TempDir::new("restore-rename");
+    let paths = t.paths();
+    close(neu(&paths), &paths, T0);
+    let backup = latest_backup(&paths).unwrap();
+    let (conn, _) = open_db(&paths, T0 + STUNDE).unwrap();
+    mit_bild(&conn, "DSC_0002.NEF");
+    close(conn, &paths, T0 + STUNDE);
+    let vorher = sha(&paths.catalog());
+    assert!(
+        lumen_catalog::db::__restore_backup_fail_final(&paths, &backup, T0 + 2 * STUNDE).is_err()
+    );
+    assert_eq!(sha(&paths.catalog()), vorher);
+    let rest: Vec<String> = std::fs::read_dir(&paths.data_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains("corrupt") || n.contains("restore"))
+        .collect();
+    assert!(rest.is_empty(), "{rest:?}");
+    let (_conn, info) = open_db(&paths, T0 + 2 * STUNDE).unwrap();
+    assert!(!info.created);
+}
+
+/// CATALOGA-9: nach dem Einsetzen einer Sicherung vergibt der Katalog keine
+/// Id erneut, die nach der Sicherung schon vergeben war.
+#[test]
+fn wiederherstellen_ids_nicht_wiederverwendet() {
+    let t = TempDir::new("restore-ids");
+    let paths = t.paths();
+    let conn = neu(&paths);
+    assert_eq!(mit_bild(&conn, "DSC_0001.NEF"), 1);
+    close(conn, &paths, T0);
+    let backup = latest_backup(&paths).unwrap();
+    let (conn, _) = open_db(&paths, T0 + STUNDE).unwrap();
+    assert_eq!(mit_bild(&conn, "DSC_0002.NEF"), 2);
+    assert_eq!(mit_bild(&conn, "DSC_0003.NEF"), 3);
+    drop(conn);
+    restore_backup(&paths, &backup, T0 + 2 * STUNDE).unwrap();
+    let (conn, _) = open_db(&paths, T0 + 2 * STUNDE).unwrap();
+    let neu_id = mit_bild(&conn, "DSC_0004.NEF");
+    assert!(neu_id > 3, "{neu_id}");
+}
+
+/// CATALOGA-9: ist der alte Katalog unlesbar, werden die Zaehler grosszuegig
+/// erhoeht.
+#[test]
+fn wiederherstellen_unlesbar_ids_erhoeht() {
+    let t = TempDir::new("restore-ids-kaputt");
+    let paths = t.paths();
+    let conn = neu(&paths);
+    mit_bild(&conn, "DSC_0001.NEF");
+    close(conn, &paths, T0);
+    let backup = latest_backup(&paths).unwrap();
+    std::fs::write(paths.catalog(), vec![0x5Au8; 8192]).unwrap();
+    restore_backup(&paths, &backup, T0 + STUNDE).unwrap();
+    let (conn, _) = open_db(&paths, T0 + STUNDE).unwrap();
+    assert!(mit_bild(&conn, "DSC_0002.NEF") > 1_000);
+}
+
+/// CATALOGA-10: eine liegengebliebene `-wal` ohne Hauptdatei fliesst nie in
+/// einen neu angelegten Katalog ein.
+#[test]
+fn neuer_katalog_ignoriert_alte_wal() {
+    let t = TempDir::new("alte-wal");
+    let paths = t.paths();
+    let conn = neu(&paths);
+    conn.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+    for i in 0..20 {
+        mit_bild(&conn, &format!("DSC_{i:04}.NEF"));
+    }
+    // WAL mit Daten sichern, dann Verbindung schliessen (Checkpoint) und
+    // den Stand vor dem Schliessen wiederherstellen.
+    let wal = paths.data_dir.join("catalog.sqlite-wal");
+    let wal_bytes = std::fs::read(&wal).unwrap();
+    assert!(!wal_bytes.is_empty());
+    drop(conn);
+    std::fs::remove_file(paths.catalog()).unwrap();
+    let _ = std::fs::remove_file(paths.data_dir.join("catalog.sqlite-shm"));
+    std::fs::write(&wal, &wal_bytes).unwrap();
+    let (conn, info) = open_db(&paths, T0 + STUNDE).unwrap();
+    assert!(info.created);
+    let n: i64 = conn
+        .query_row("SELECT count(*) FROM images", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 0);
+    let ok: String = conn
+        .query_row("PRAGMA quick_check", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(ok, "ok");
+}

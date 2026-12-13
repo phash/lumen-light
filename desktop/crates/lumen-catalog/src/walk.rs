@@ -254,9 +254,14 @@ pub(crate) fn walk(
                 size: m.len(),
                 mtime_ns: mtime_ns(&m),
             },
+            // Nur „gibt es nicht“ darf die Zeile als fehlend werten; jeder
+            // andere Fehler (EIO/EACCES auf Netz-/FUSE-Laufwerken) laesst den
+            // ganzen Ordner unbewertet (CATALOGA-8).
             Err(err) => WalkEvent::Error {
                 path: e.path().to_path_buf(),
-                dir_rel: None,
+                dir_rel: (err.io_error().map(std::io::Error::kind)
+                    != Some(std::io::ErrorKind::NotFound))
+                .then(|| dir_rel.clone()),
                 msg: err
                     .io_error()
                     .map_or_else(|| err.to_string(), ToString::to_string),

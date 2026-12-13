@@ -283,6 +283,21 @@ pub fn dedupe_identities(vols: &[VolumeInfo]) -> Vec<VolumeInfo> {
     out
 }
 
+/// Geraetenummer des Dateisystems am Pfad (Unix `st_dev`); Windows `None`
+/// (dort verschwindet ein ausgehaengtes Laufwerk samt Pfad).
+pub(crate) fn mount_dev(p: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(p).ok().map(|m| m.dev())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = p;
+        None
+    }
+}
+
 /// Auftraege an `lumen-volumes`.
 pub(crate) enum VolCmd {
     Dismiss(CardId),
@@ -313,6 +328,10 @@ pub(crate) struct VolumeWatch {
     /// Gemeinsame Kartenliste (Kamera-Import, `Jobs::cards`); vor jedem
     /// `CardDetected`/`CardGone` aktualisiert.
     shared: Arc<Mutex<Vec<CardInfo>>>,
+    /// Gemeinsame Volume-Liste (Schreibsperre auf Karten, `Jobs::card_vols`).
+    shared_vols: Arc<Mutex<Option<Vec<VolumeInfo>>>>,
+    /// `st_dev` je Einhaengepunkt (`Jobs::mount_devs`).
+    shared_devs: Arc<Mutex<HashMap<PathBuf, u64>>>,
 }
 
 impl VolumeWatch {
@@ -322,8 +341,12 @@ impl VolumeWatch {
         sink: Sink,
         writer: Sender<CatalogCmd>,
         shared: Arc<Mutex<Vec<CardInfo>>>,
+        shared_vols: Arc<Mutex<Option<Vec<VolumeInfo>>>>,
+        shared_devs: Arc<Mutex<HashMap<PathBuf, u64>>>,
     ) -> Self {
         Self {
+            shared_vols,
+            shared_devs,
             source,
             card_roots,
             sink,
@@ -374,6 +397,24 @@ impl VolumeWatch {
             Some(roots) => cards_from_roots(roots),
             None => self.source.cards(&vols),
         };
+        // Kartenliste vor der Volume-Liste: wer eine Volume-Liste sieht,
+        // sieht auch die Karten dieses Stands (Schreibsperre A47).
+        *self
+            .shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = cards.clone();
+        let devs: HashMap<PathBuf, u64> = vols
+            .iter()
+            .filter_map(|v| mount_dev(&v.mount_path).map(|d| (v.mount_path.clone(), d)))
+            .collect();
+        *self
+            .shared_devs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = devs;
+        *self
+            .shared_vols
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(vols.clone());
         if self.last.as_ref() != Some(&vols) {
             // Writer beendet: Katalog wird geschlossen, nichts mehr zu tun.
             let _ = self.writer.send(CatalogCmd::Volumes(vols.clone()));

@@ -661,3 +661,44 @@ fn kamera_import_und_watcher_gleiches_ziel() {
     ohne_fehler(&rest);
     cat.shutdown();
 }
+
+/// CATB-2: ein ausgehaengtes Volume hinterlaesst einen leeren Ordner am
+/// Einhaengepunkt; solange der Volume-Stand noch „eingehaengt“ sagt, setzt
+/// der Abgleich trotzdem kein „fehlt“ (anderes `st_dev` = nicht mehr
+/// eingehaengt). Gegenprobe mit echtem `st_dev`: wirklich geloescht = fehlt.
+#[test]
+fn leerer_einhaengepunkt_ist_nicht_fehlt() {
+    let t = TempDir::new("w-leerer-mount");
+    // Import-Wurzel = Einhaengepunkt: nach dem Aushaengen bleibt dort ein
+    // leerer, lesbarer Ordner.
+    let platte = kanonisch(&t.0).join("nas");
+    datei(&platte.join("A.JPG"), &jpeg());
+    datei(&platte.join("unter/B.JPG"), &jpeg_variante(2));
+    let extra = volume("uuid:nas:/", &platte, VolumeKind::Network);
+    let (cat, _fake, mut rest) = katalog(&t, vec![extra]);
+    importiere(&cat, &mut rest, &platte);
+    let p = t.paths();
+    let a = id_von(&p, "A.JPG").unwrap();
+    let b = id_von(&p, "B.JPG").unwrap();
+    let folder = FolderId(spalte::<i64>(&p, a, "folder_id"));
+    // Aushaengen: Inhalt weg, leerer Einhaengepunkt bleibt, Volume-Stand
+    // noch „eingehaengt“, anderes `st_dev`.
+    let weg = kanonisch(&t.0).join("woanders");
+    std::fs::rename(&platte, &weg).unwrap();
+    std::fs::create_dir_all(&platte).unwrap();
+    cat.__fake_mount_dev(platte.clone(), Some(u64::MAX - 7));
+    cat.reconcile(ReconcileReason::Focus);
+    cat.reconcile(ReconcileReason::Rescan(folder));
+    ruhe(&cat, &mut rest, 1500);
+    cat.__writer_barrier();
+    assert!(
+        !spalte::<bool>(&p, a, "missing"),
+        "leerer Einhaengepunkt ist nicht fehlt"
+    );
+    assert!(!spalte::<bool>(&p, b, "missing"), "Teilbaum ebenso");
+    // Gegenprobe: gleiches Dateisystem, Dateien wirklich weg = fehlt.
+    cat.__fake_mount_dev(platte.clone(), None);
+    cat.reconcile(ReconcileReason::Rescan(folder));
+    warte_db(&cat, &mut rest, || spalte::<bool>(&p, a, "missing"));
+    cat.shutdown();
+}

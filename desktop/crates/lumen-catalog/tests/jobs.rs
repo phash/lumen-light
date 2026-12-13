@@ -184,3 +184,76 @@ fn hook_filtert() {
     assert_eq!(*mitschrift.meta.lock().unwrap(), ids[..2]);
     cat.shutdown();
 }
+
+/// Decoder, der fuer `IIU\0`-Dateien beim Metadaten-Lesen panikt.
+struct Panikmacher;
+
+impl lumen_raw::Decoder for Panikmacher {
+    fn id(&self) -> &str {
+        "panik"
+    }
+    fn probe(&self, head: &[u8], _ext: &str) -> lumen_raw::Claim {
+        if head.starts_with(b"IIU\0") {
+            lumen_raw::Claim::Primary
+        } else {
+            lumen_raw::Claim::No
+        }
+    }
+    fn embedded_preview(
+        &self,
+        _src: &lumen_raw::RawSource,
+        _min_long_edge: u32,
+    ) -> Result<Option<Vec<u8>>, lumen_raw::RawError> {
+        panic!("Testpanik Vorschau");
+    }
+    fn read_meta(
+        &self,
+        _src: &lumen_raw::RawSource,
+        _cx: &lumen_raw::TaskCx,
+    ) -> Result<lumen_raw::RawMeta, lumen_raw::RawError> {
+        panic!("Testpanik Metadaten");
+    }
+    fn decode(
+        &self,
+        _src: &lumen_raw::RawSource,
+        _mode: lumen_raw::DecodeMode,
+        _cx: &lumen_raw::TaskCx,
+        _out: &mut dyn lumen_raw::ImageSink,
+    ) -> Result<lumen_raw::RawMeta, lumen_raw::RawError> {
+        panic!("Testpanik Decode");
+    }
+}
+
+/// CATALOGA-3: eine Panik beim Lesen einer Datei beendet keinen Pool-Thread;
+/// mit nur einem Hintergrund-Worker laeuft der Import trotzdem zu Ende.
+#[test]
+fn pool_ueberlebt_panik() {
+    let t = TempDir::new("pool-panik");
+    let root = t.0.join("fotos");
+    datei(&root.join("a.jpg"), &jpeg());
+    let mut kaputt = b"IIU\0".to_vec();
+    kaputt.resize(4096, 0);
+    datei(&root.join("b.rw2"), &kaputt);
+    datei(&root.join("c.jpg"), &jpeg());
+    let (cat, _fake, mut rest) = katalog(&t, Vec::new());
+    let mut reg = lumen_raw::DecoderRegistry::empty();
+    reg.register(Arc::new(Panikmacher), 0);
+    reg.register(Arc::new(lumen_raw::ImageDecoder), 0);
+    cat.__set_decoders(reg);
+    cat.set_cpu(lumen_core::sched::CpuBudget::new(1, 1));
+    let job = cat.import_folder(root.clone());
+    let (_, s) = job_ende(&cat, &mut rest, job);
+    assert_eq!(s.added, 3, "{s:?}");
+    assert_eq!(s.failed, 1, "{s:?}");
+    let fertig: i64 = wert(
+        &t.paths(),
+        "SELECT count(*) FROM images WHERE meta_state = 'done'",
+    );
+    assert_eq!(fertig, 2);
+    // Der Pool lebt weiter: ein zweiter Import laeuft ebenfalls durch.
+    datei(&root.join("d.jpg"), &jpeg());
+    let job = cat.import_folder(root);
+    let (_, s) = job_ende(&cat, &mut rest, job);
+    assert_eq!(s.added, 1, "{s:?}");
+    cat.shutdown();
+}

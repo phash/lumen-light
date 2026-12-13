@@ -282,6 +282,12 @@ pub(crate) enum CatalogCmd {
         size: u64,
         reply: SyncSender<Vec<Candidate>>,
     },
+    /// Dateinamen aller Katalogzeilen eines Ordners (auch „fehlt“).
+    CardDirNames {
+        volume: VolumeId,
+        rel: String,
+        reply: SyncSender<Vec<String>>,
+    },
     /// Zeile einer fertigen Kopie (A44).
     CardRow {
         import: ImportId,
@@ -481,6 +487,11 @@ impl Writer {
     pub(crate) fn run(mut self, rx: Receiver<CatalogCmd>) {
         self.open();
         loop {
+            // Faellig ist faellig, auch wenn der Kanal nie leer wird (grosser
+            // Import): sonst verhungern XMP-Auftraege (CATB-7).
+            if self.xmp_next_due.is_some_and(|d| d <= now_ms()) {
+                self.xmp_dirty = true;
+            }
             if self.xmp_dirty {
                 self.dispatch_xmp();
             }
@@ -715,6 +726,13 @@ impl Writer {
                 let out = match &self.conn {
                     Some(c) => card_import::candidates(c, &name, size, &|v| online.contains(&v))
                         .unwrap_or_default(),
+                    None => Vec::new(),
+                };
+                let _ = reply.send(out);
+            }
+            CatalogCmd::CardDirNames { volume, rel, reply } => {
+                let out = match &self.conn {
+                    Some(c) => card_import::dir_names(c, volume, &rel).unwrap_or_default(),
                     None => Vec::new(),
                 };
                 let _ = reply.send(out);
@@ -1203,7 +1221,14 @@ impl Writer {
         self.close_reader();
         drop(self.conn.take());
         if let Err(e) = op(&self.paths, now_ms()) {
+            // Nicht neu oeffnen: lag die Hauptdatei nicht mehr an ihrem
+            // Platz, entstuende still ein leerer Katalog (CATALOGA-5).
+            // Die Fehlerseite bleibt mit Sicherung und Neu-Anlegen.
             self.sink.send(CatalogEvent::Error(e.to_string()));
+            self.open_failed(OpenError::Corrupt {
+                backup: crate::db::latest_backup(&self.paths),
+            });
+            return;
         }
         self.open();
     }
@@ -1390,6 +1415,28 @@ impl Writer {
     ) -> Result<CardStart, BeginError> {
         if self.scanned.is_none() && self.conn.is_some() {
             return Err(BeginError::NoVolumes);
+        }
+        // Nie auf eine Karte schreiben (A47): gegen die Volume-Liste des
+        // Writers, Karten und Pfadliste, bevor eine Zeile entsteht.
+        let vols = self.scanned.as_deref().unwrap_or_default();
+        let on_card_volume = resolve_path(root, vols).is_some_and(|(info, _)| info.is_card);
+        let over = self
+            .jobs
+            .card_override
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let cards = self
+            .jobs
+            .cards
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let roots = crate::card::guard_roots(over.as_deref(), &cards, vols);
+        if on_card_volume || crate::card::on_card(root, &roots) {
+            return Err(BeginError::Text(
+                crate::card::TARGET_ON_CARD_TEXT.to_owned(),
+            ));
         }
         let (volume, rel) = match self.volume_for_path(root) {
             Ok(Some(v)) => v,
@@ -1925,11 +1972,19 @@ impl Writer {
         };
         let (rows, children) = reconcile::dir_rows(conn, folder).ok()?;
         let (dir, _) = import::folder_path(conn, folder).ok()??;
+        let mount = self
+            .status
+            .iter()
+            .flatten()
+            .find(|s| s.id == volume)
+            .map(|s| s.mount_path.clone())
+            .unwrap_or_default();
         Some(DirInfo {
             folder,
             volume,
             rel: cur,
             path: dir,
+            mount,
             online: self.volume_is_online(volume),
             case_insensitive: ci,
             rows,
@@ -1943,7 +1998,14 @@ impl Writer {
         let (Some(folder), Some(volume)) = (a.folder, a.volume) else {
             return Vec::new();
         };
-        let online = self.volume_is_online(volume);
+        let mount = self
+            .status
+            .iter()
+            .flatten()
+            .find(|s| s.id == volume)
+            .map(|s| s.mount_path.clone());
+        let online = self.volume_is_online(volume)
+            && mount.as_deref().is_none_or(|m| self.jobs.mount_intact(m));
         let base = self
             .conn
             .as_ref()
