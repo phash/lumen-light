@@ -466,6 +466,20 @@ struct RawFile {
 /// `MAX_SIDECAR_BYTES`; alles andere ist ein Fehler, also `Unreadable` und
 /// nie ueberschrieben (Final-Review 3).
 fn read_file(p: &Path) -> Option<io::Result<RawFile>> {
+    read_regular(p, MAX_SIDECAR_BYTES).map(|r| {
+        r.map(|(bytes, meta)| {
+            let disk = DiskState::of(&bytes, meta.modified().ok());
+            RawFile { bytes, disk }
+        })
+    })
+}
+
+/// Liest eine regulaere Datei sicher (auch fuer XMP-Dateien des Katalogs):
+/// `None` = fehlt. Kein Symlink (auch nicht zwischen Pruefung und Oeffnen
+/// untergeschoben, `O_NOFOLLOW`), kein FIFO/Geraet (`O_NONBLOCK`, Typ am
+/// Handle geprueft), hoechstens `max` Byte (sonst `FileTooLarge`). Liefert
+/// Inhalt und die Metadaten des Handles.
+pub fn read_regular(p: &Path, max: u64) -> Option<io::Result<(Vec<u8>, std::fs::Metadata)>> {
     match std::fs::symlink_metadata(p) {
         Ok(m) if !m.file_type().is_file() => return Some(Err(not_regular())),
         Ok(_) => {}
@@ -477,27 +491,25 @@ fn read_file(p: &Path) -> Option<io::Result<RawFile>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
         Err(e) => return Some(Err(e)),
     };
-    Some(read_open(f))
+    Some(read_open(f, max))
 }
 
 /// Liest ein offenes Handle. Zwischen Pruefung und Oeffnen ausgetauscht:
 /// am Handle nochmals pruefen.
-fn read_open(f: std::fs::File) -> io::Result<RawFile> {
+fn read_open(f: std::fs::File, max: u64) -> io::Result<(Vec<u8>, std::fs::Metadata)> {
     let meta = f.metadata()?;
     if !meta.file_type().is_file() {
         return Err(not_regular());
     }
-    let mtime = meta.modified().ok();
     let mut bytes = Vec::new();
-    f.take(MAX_SIDECAR_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_SIDECAR_BYTES {
+    f.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max {
         return Err(io::Error::new(
             io::ErrorKind::FileTooLarge,
-            format!("Begleitdatei groesser als {MAX_SIDECAR_BYTES} Byte"),
+            format!("Datei groesser als {max} Byte"),
         ));
     }
-    let disk = DiskState::of(&bytes, mtime);
-    Ok(RawFile { bytes, disk })
+    Ok((bytes, meta))
 }
 
 fn not_regular() -> io::Error {
@@ -609,10 +621,14 @@ fn choose(beside: Loaded, fallback: Loaded) -> Loaded {
     }
     match (&beside, &fallback) {
         (Loaded::Ok { file: bf, .. }, Loaded::Ok { file: ff, .. }) => {
-            if parse_rfc3339_millis(&ff.saved_at) > parse_rfc3339_millis(&bf.saved_at) {
-                fallback
-            } else {
-                beside
+            // Nur vergleichbare Zeitstempel entscheiden; ist einer nicht
+            // lesbar, gilt wie beim Gleichstand die Datei daneben (CATB-10).
+            match (
+                parse_rfc3339_millis(&ff.saved_at),
+                parse_rfc3339_millis(&bf.saved_at),
+            ) {
+                (Some(f), Some(b)) if f > b => fallback,
+                _ => beside,
             }
         }
         (Loaded::Corrupt { .. }, Loaded::Ok { .. }) => fallback,
@@ -651,7 +667,7 @@ mod tests {
         let d = Dir::new("nofollow");
         std::fs::write(d.0.join("ziel"), b"{}").unwrap();
         std::os::unix::fs::symlink(d.0.join("ziel"), d.0.join("link")).unwrap();
-        let r = open_no_follow(&d.0.join("link")).and_then(read_open);
+        let r = open_no_follow(&d.0.join("link")).and_then(|f| read_open(f, MAX_SIDECAR_BYTES));
         assert!(r.is_err(), "Symlink verfolgt");
     }
 
@@ -666,7 +682,7 @@ mod tests {
         let c = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
         let f = open_no_follow(&p).expect("oeffnet ohne zu warten");
-        let Err(e) = read_open(f) else {
+        let Err(e) = read_open(f, MAX_SIDECAR_BYTES) else {
             panic!("FIFO gelesen");
         };
         assert_eq!(e.kind(), io::ErrorKind::InvalidInput);

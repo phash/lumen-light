@@ -244,3 +244,26 @@ fn nie_xmp() {
         .collect();
     assert_eq!(neu, [std::ffi::OsStr::new("DSC_0001.NEF.lumen")]);
 }
+
+/// CATB-10: ein nicht lesbares `savedAt` daneben verliert nicht gegen eine
+/// alte Ausweichdatei; nicht vergleichbar gilt wie Gleichstand (daneben).
+#[test]
+fn ungueltiges_savedat_daneben_gewinnt() {
+    let dir = TempDir::new("loc-ungueltig");
+    let data = dir.join("data");
+    let photo = foto(&dir, "DSC_0001.NEF");
+    std::fs::write(
+        beside_path(&photo),
+        to_bytes(&datei("2026-12-12 10:00", 0.1, None)),
+    )
+    .unwrap();
+    ausweich_schreiben(
+        &data,
+        &photo,
+        &datei("2026-07-01T08:00:00.000Z", 0.2, Some(kanonisch_str(&photo))),
+    );
+    assert_eq!(
+        exposure(&load(&photo, Some(&data))),
+        (Location::Beside, 0.1)
+    );
+}
