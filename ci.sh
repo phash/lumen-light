@@ -36,6 +36,8 @@ desktop_ci() {
     bash "$ROOT/scripts/fetch-test-images.sh" || return 1
     # Web-Test-IDs der Bibliothek (N6 Task 15): eingecheckte Liste gegen frontend/src.
     bash "$ROOT/desktop/scripts/web-testids.sh" --check || return 1
+    # Aufraeum-Test von n6-loopfs.sh mit Fake-sudo/-mount (Review r2 EXPORTBENCH-4), ohne Root.
+    (cd "$ROOT/desktop" && bash scripts/n6-loopfs-test.sh) || return 1
     LUMEN_REQUIRE_FIXTURES=1 make -C "$ROOT/desktop" ci || return 1
     # Leistungs-Gate (Ruling 12, Profil testbox = UHD 630); fehlt die Datei, ist das Gate rot.
     # Ein rotes Frame-Gate wird einmal wiederholt und zaehlt nur rot, wenn auch die
@@ -57,6 +59,9 @@ desktop_ci() {
         local rc=$?
         rm -f "$katalog_json"
         [ "$rc" -eq 0 ] || return 1
+        # Kamera-Import und Export gegen ein echtes volles Dateisystem (Loop-ext4, sudo;
+        # Review r1 EB-11, r2 EXPORTBENCH-5): `platte_voll*` duerfen hier nicht SKIPpen.
+        (cd "$ROOT/desktop" && bash scripts/n6-card-tests.sh) || return 1
         # Haertung der ausgelieferten Binary (Review r2 RAW-4, RAW-8-Rest): LibRaw mit
         # Stack-Schutz und _FORTIFY_SOURCE, geprueft an den gelinkten Symbolen.
         local syms
