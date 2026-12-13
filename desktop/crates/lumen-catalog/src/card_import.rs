@@ -518,30 +518,11 @@ fn copy_to_temp(
 
 /// Umbenennen ohne ein vorhandenes Ziel zu ersetzen: `Ok(true)` =
 /// umbenannt, `Ok(false)` = Name belegt (auch als Gross/Klein-Zwilling auf
-/// faltenden Dateisystemen). Harter Link + Entfernen der Temp-Datei ist
-/// atomar „anlegen, falls frei“. Dateisysteme ohne harte Links (FAT/exFAT,
-/// manche SMB-Freigaben): Existenzpruefung + `rename` mit kleinem
-/// Restfenster wie bisher.
-///
-/// Uebergang (CATALOGA-2): `lumen_export::write` hat dieselbe Operation
-/// mit `renameat2(RENAME_NOREPLACE)` bzw. `MoveFileExW` ohne
-/// `MOVEFILE_REPLACE_EXISTING` (privat `rename_noreplace`); sobald sie
-/// oeffentlich ist, diese Funktion durch sie ersetzen.
+/// faltenden Dateisystemen). `lumen_export::rename_noreplace`:
+/// `renameat2(RENAME_NOREPLACE)` bzw. `MoveFileExW` ohne Ersetzen, auch auf
+/// FAT/exFAT; nie „pruefen, dann umbenennen“ (CATALOGA-2).
 fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<bool> {
-    match std::fs::hard_link(from, to) {
-        Ok(()) => {
-            // Fehlschlag laesst nur eine Temp-Datei zurueck (Start raeumt).
-            let _ = std::fs::remove_file(from);
-            Ok(true)
-        }
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
-        Err(_) => {
-            if std::fs::symlink_metadata(to).is_ok() {
-                return Ok(false);
-            }
-            std::fs::rename(from, to).map(|()| true)
-        }
-    }
+    lumen_export::rename_noreplace(from, to)
 }
 
 /// Linux: Verzeichnis-Eintrag dauerhaft machen.
@@ -1255,8 +1236,11 @@ impl Copier<'_> {
                 listing.into_iter().filter(|e| e.path != tmp).collect();
             // Ab dem eben verlorenen Namen neu waehlen (nicht dahinter):
             // liegt dort jetzt derselbe Inhalt, ist die Datei uebersprungen
-            // (A46), sonst geht es mit dem naechsten Suffix weiter.
-            match self.pick_name(
+            // (A46), sonst geht es mit dem naechsten Suffix weiter. Zeigt die
+            // Liste den Belegenden nicht (Ordner, kaputter Link, casefold-
+            // Ordner auf einem Volume ohne Faltung), kaeme derselbe Name
+            // zurueck: dann ab dem naechsten Suffix (CATALOGA-7).
+            let mut again = self.pick_name(
                 f,
                 src,
                 &without_tmp,
@@ -1264,7 +1248,19 @@ impl Copier<'_> {
                 picked.0,
                 &hashes,
                 &mut card_sha,
-            ) {
+            );
+            if matches!(&again, Ok((n, _)) if *n == picked.0) {
+                again = self.pick_name(
+                    f,
+                    src,
+                    &without_tmp,
+                    &taken,
+                    picked.0 + 1,
+                    &hashes,
+                    &mut card_sha,
+                );
+            }
+            match again {
                 Ok(v) => picked = v,
                 Err(PickErr::Skip) => {
                     let _ = std::fs::remove_file(&tmp);

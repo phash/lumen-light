@@ -14,4 +14,4 @@ pub use icc::SRGB_ICC;
 pub use naming::{EXPORT_DIR, stem_of, target_dir};
 pub use options::{ExportOptions, Format, MetaMode, Preset, Size, Target};
 pub use resize::resize_to;
-pub use write::{DirMode, ExportError, write_new, write_new_in};
+pub use write::{DirMode, ExportError, rename_noreplace, write_new, write_new_in};
