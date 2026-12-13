@@ -746,3 +746,98 @@ fn reject_ohne_sterne_schreibt_null() {
     ohne_fehler(&rest);
     cat.shutdown();
 }
+
+// ------------------------------------------------------------ Review r1 (CATB-1/3/7)
+
+/// CATB-1: der Abgleich liest eine unveraenderte XMP-Datei (Name + mtime wie
+/// gemerkt) nicht; eine geaenderte schon.
+#[test]
+fn xmp_check_liest_unveraenderte_datei_nicht() {
+    let t = TempDir::new("xmp-unveraendert");
+    let root = t.0.join("fotos");
+    fotos(&root, &["A.NEF"]);
+    let ax = root.join("A.xmp");
+    std::fs::write(&ax, xmp_mit(3, "Rot")).unwrap();
+    let (cat, _fake, mut rest) = katalog(&t, Vec::new());
+    import(&cat, &mut rest, &root);
+    let a = id_von(&t.paths(), "A.NEF");
+    assert_eq!(meta(&t.paths(), "A.NEF").0, 3);
+    let vorher = cat.__xmp_stats().files_read;
+    cat.__check_xmp(vec![a]);
+    cat.__check_xmp(vec![a]);
+    assert_eq!(cat.__xmp_stats().files_read, vorher);
+    std::fs::write(&ax, xmp_mit(5, "Rot")).unwrap();
+    setze_mtime(&ax, SystemTime::now() + Duration::from_secs(10));
+    cat.__check_xmp(vec![a]);
+    assert_eq!(cat.__xmp_stats().files_read, vorher + 1);
+    assert_eq!(meta(&t.paths(), "A.NEF").0, 5);
+    cat.shutdown();
+}
+
+/// CATB-3: `A.XMP` (Endung gross) wird gelesen und beim Schreiben
+/// wiederverwendet; es entsteht keine zweite `A.xmp`.
+#[test]
+fn grossgeschriebene_xmp_wird_gelesen_und_beschrieben() {
+    let t = TempDir::new("xmp-gross");
+    let root = t.0.join("fotos");
+    fotos(&root, &["A.NEF"]);
+    let gross = root.join("A.XMP");
+    std::fs::write(&gross, xmp_mit(3, "")).unwrap();
+    let (cat, _fake, mut rest) = katalog(&t, Vec::new());
+    import(&cat, &mut rest, &root);
+    assert_eq!(meta(&t.paths(), "A.NEF").0, 3);
+    let a = id_von(&t.paths(), "A.NEF");
+    setze(&cat, &mut rest, a, sterne(5));
+    warte_db(&cat, &mut rest, || xmp_pending(&t.paths()) == 0);
+    let xmps: Vec<String> = std::fs::read_dir(&root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.to_ascii_lowercase().ends_with(".xmp"))
+        .collect();
+    assert_eq!(xmps, ["A.XMP"]);
+    let m = read_xmp(&std::fs::read(&gross).unwrap()).unwrap();
+    assert_eq!(m.rating, Some(5));
+    assert_eq!(cat.__xmp_stats().written, 1);
+    cat.shutdown();
+}
+
+/// CATB-7: ein faelliger XMP-Auftrag wird auch geschrieben, solange der
+/// Writer-Kanal nie leer wird (Dauerlast wie bei einem grossen Import).
+#[test]
+fn xmp_faellig_trotz_dauerlast() {
+    let t = TempDir::new("xmp-dauerlast");
+    let root = t.0.join("fotos");
+    fotos(&root, &["A.NEF"]);
+    let (cat, _fake, mut rest) = katalog(&t, Vec::new());
+    import(&cat, &mut rest, &root);
+    let a = id_von(&t.paths(), "A.NEF");
+    let ax = root.join("A.xmp");
+    setze(&cat, &mut rest, a, sterne(4));
+    let start = Instant::now();
+    // Immer mindestens 500 unbeantwortete Auftraege im Kanal.
+    let mut gesendet = 0u64;
+    let mut beantwortet = 0u64;
+    let mut gesehen = false;
+    while start.elapsed() < nach_entprellung() + Duration::from_secs(1) {
+        while gesendet < beantwortet + 1_000 {
+            gesendet += 1;
+            cat.load_edit(a, 1_000_000 + gesendet);
+        }
+        for e in cat.poll() {
+            if let CatalogEvent::Edit { req, .. } = e
+                && req > 1_000_000
+            {
+                beantwortet = beantwortet.max(req - 1_000_000);
+            }
+        }
+        if ax.is_file() {
+            gesehen = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(gesehen, "XMP unter Dauerlast nicht geschrieben");
+    assert!(gesendet > beantwortet, "Kanal war leer gelaufen");
+    rest.clear();
+    cat.shutdown();
+}
