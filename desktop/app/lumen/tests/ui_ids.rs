@@ -98,6 +98,7 @@ const DIALOGE: &[&str] = &[
 ];
 const NEUSTART: &[&str] = &[ids::EDITOR_RESTART_NOTICE];
 const SOFTWARE: &[&str] = &[ids::EDITOR_SOFTWARE_NOTICE];
+const EINSTELLUNGEN: &[&str] = &[ids::EDITOR_SETTINGS_NOTICE];
 const BEENDEN: &[&str] = &[ids::QUIT_DIALOG, ids::QUIT_ANYWAY, ids::QUIT_CANCEL];
 /// N4 Werkzeugleiste (Crop-Knopf, Gruppe 2).
 const N4_LEISTE: &[&str] = &[
@@ -295,6 +296,7 @@ fn ids_vollstaendig_abgedeckt() {
         DIALOGE,
         NEUSTART,
         SOFTWARE,
+        EINSTELLUNGEN,
         BEENDEN,
         N4_LEISTE,
         ANSAGE,
@@ -981,6 +983,18 @@ fn ids_software() {
     });
     t.step();
     t.pruefe(SOFTWARE);
+}
+
+/// R2-APPEDITOR-3: nicht lesbare `settings.toml` (hier ein Ordner, auch
+/// als root nicht lesbar) zeigt einen Hinweis in der UI.
+#[test]
+fn ids_einstellungen_unlesbar() {
+    let d = TempDir::new("ids-einstellungen");
+    let p = d.join("settings.toml");
+    std::fs::create_dir_all(&p).unwrap();
+    let mut t = app_mit(|deps, _| deps.settings_path = Some(p.clone()));
+    t.step();
+    t.pruefe(EINSTELLUNGEN);
 }
 
 #[test]

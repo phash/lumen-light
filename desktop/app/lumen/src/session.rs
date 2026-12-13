@@ -162,12 +162,18 @@ pub enum BannerKind {
     /// In der Bibliothek: Laufwerk nicht verbunden bzw. Datei fehlt (N6,
     /// Oeffnen im Editor ging nicht).
     VolumeOffline,
+    /// `settings.toml` nicht lesbar: in dieser Sitzung wird nichts
+    /// gespeichert (Review r2 APPEDITOR-3).
+    Settings,
 }
 
 impl BannerKind {
     /// Gehoert zum Bild und verschwindet beim Bildwechsel.
     pub fn per_image(self) -> bool {
-        !matches!(self, BannerKind::Restart | BannerKind::Software)
+        !matches!(
+            self,
+            BannerKind::Restart | BannerKind::Software | BannerKind::Settings
+        )
     }
 }
 

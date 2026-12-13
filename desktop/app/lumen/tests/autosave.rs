@@ -637,3 +637,40 @@ fn hash_fehlt_behaelt_neuere_version() {
     b.on_hash_missing();
     assert_eq!(b.blocked(), Some(Block::Unreadable));
 }
+
+/// Review r2 CORE-2 (g2-Variante `WriteError::Invalid`): ungueltiger Stand
+/// wird nicht mit Rueckzug wiederholt, nur gemeldet; erst eine neue
+/// Aenderung schreibt wieder.
+#[test]
+fn ungueltig_wird_nicht_wiederholt() {
+    let mut a = bereit();
+    a.on_change(&stand(0.5), 0);
+    let (_, o) = erster_auftrag(&mut a, 0, 5_000).expect("Auftrag");
+    let r = a.on_write_result(
+        o.ticket,
+        Err(WriteError::Invalid(
+            lumen_core::validate::ValidationError::NotFinite {
+                field: "exposure".into(),
+            },
+        )),
+        2_000,
+    );
+    assert_eq!(r, Some(WriteOutcome::Invalid));
+    assert_eq!(a.next_deadline(), None);
+    assert!(
+        erster_auftrag(&mut a, 2_000, 120_000).is_none(),
+        "keine Wiederholung"
+    );
+    a.on_focus_lost(130_000);
+    assert!(a.on_quit(130_100).is_empty(), "auch nicht beim Beenden");
+    assert!(matches!(a.status(), SaveStatus::Failed { .. }));
+    assert!(matches!(
+        a.quit_progress(),
+        lumen::autosave::QuitProgress::Failed { .. }
+    ));
+    // Neue Aenderung: wieder geschrieben.
+    a.on_change(&stand(0.6), 140_000);
+    let (_, o2) = erster_auftrag(&mut a, 140_000, 150_000).expect("neuer Auftrag");
+    assert_eq!(ok(&mut a, &o2, 142_000), Some(WriteOutcome::Saved));
+    assert_eq!(a.status(), SaveStatus::Idle);
+}

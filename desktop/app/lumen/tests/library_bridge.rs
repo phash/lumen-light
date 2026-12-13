@@ -357,22 +357,21 @@ fn tick_sichtbare_zuerst() {
 
 /// Lese-Threads des Vorschaubild-Caches (Manuel 2026-12-10, G3b = A):
 /// `ThumbIo::new` startet wirklich vier benannte Threads (APPLIBRARY-18).
-#[cfg(target_os = "linux")]
+/// Review r2 APPLIBRARY-7: gezaehlt werden nur die eigenen (frueher alle
+/// des Prozesses, flakig bei parallelen Tests mit eigenem ThumbIo).
 #[test]
 fn vier_lese_threads() {
     assert_eq!(THREADS, 4);
     let dir = TempDir::new("thumbio-threads");
-    let zaehle = || {
-        std::fs::read_dir("/proc/self/task")
-            .unwrap()
-            .filter_map(|e| std::fs::read_to_string(e.ok()?.path().join("comm")).ok())
-            .filter(|n| n.trim().starts_with("lumen-thumb-io-"))
-            .count()
-    };
-    let vorher = zaehle();
     let io = ThumbIo::new(cache(&dir), Arc::new(|| {}));
-    // Parallele Tests koennen eigene ThumbIo haben: mindestens vier mehr.
-    assert!(zaehle() >= vorher + 4, "{} -> {}", vorher, zaehle());
+    let mut namen = io.__live_threads();
+    namen.sort();
+    assert_eq!(
+        namen,
+        (0..4)
+            .map(|i| format!("lumen-thumb-io-{i}"))
+            .collect::<Vec<_>>()
+    );
     drop(io);
 }
 
@@ -643,6 +642,43 @@ fn sprungziel_im_selben_frame_angefordert() {
         Some(20_000.0),
         "Anforderung bleibt"
     );
+}
+
+/// Review r2 APPLIBRARY-2: mit echtem `lumen-thumb-io` und gesetztem
+/// `keep`-Filter verwirft der Leser die Sprungziele nicht (sonst nimmt
+/// `on_thumb_dropped` sie aus `loading` und die Vorabanforderung ist
+/// wirkungslos).
+#[test]
+fn sprungziel_wird_nicht_verworfen() {
+    use lumen::library::state::GridLayout;
+    let dir = TempDir::new("thumbio-sprung");
+    let (fake, s, mut lib) = gezeichnet(1_000);
+    lib.start_thumb_io(cache(&dir), Arc::new(|| {}));
+    let layout = GridLayout {
+        cols: 4,
+        row_h: 100.0,
+        view_h: 200.0,
+    };
+    // Andere Sicht: `keep` wird auf Sicht + Vorlauf gesetzt.
+    lib.note_drawn(layout, 1_100.0, (45..=52).map(ImageId).collect(), None, 200);
+    lib.tick_view(&fake, &s);
+    lib.tick(&fake, |_, _, _, _| ());
+    lib.request_scroll(20_000.0);
+    lib.tick_view(&fake, &s);
+    let ziele: Vec<ImageId> = (801..=812).map(ImageId).collect();
+    let bis = Instant::now() + Duration::from_secs(20);
+    while ziele.iter().any(|id| lib.loading_ids().any(|l| l == *id)) {
+        assert!(Instant::now() < bis, "keine Antwort");
+        lib.tick(&fake, |_, _, _, _| ());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Leerer Cache: jedes Ziel wurde gelesen („fehlt“), keins verworfen.
+    let verworfen: Vec<ImageId> = ziele
+        .iter()
+        .copied()
+        .filter(|id| !lib.no_thumb(*id))
+        .collect();
+    assert!(verworfen.is_empty(), "verworfen: {verworfen:?}");
 }
 
 /// Fortlaufendes Scrollen (Mausrad, Ziehen, Rollbalken; im Bench der
@@ -1096,6 +1132,29 @@ fn leser_fehler_nicht_dauerhaft() {
     );
 }
 
+/// Review r2 APPLIBRARY-3: erneute Versuche (Vorschaubild, Seitenabruf)
+/// bestellen einen Frame; ohne Eingabe liefe `logic()` sonst nicht.
+#[test]
+fn retry_bestellt_frame() {
+    let (fake, s, mut lib) = gezeichnet(100);
+    // Seitenabruf bei now 0 unterwegs: Wiederholung bei PAGE_RETRY_MS.
+    assert_eq!(
+        lib.next_deadline(),
+        Some(lumen::library::state::PAGE_RETRY_MS)
+    );
+    lib.on_thumb_retry(ImageId(41));
+    assert_eq!(
+        lib.next_deadline(),
+        Some(lumen::library::state::THUMB_RETRY_MS)
+    );
+    lib.set_now(1_500);
+    lib.tick_view(&fake, &s);
+    assert_eq!(
+        lib.next_deadline(),
+        Some(lumen::library::state::PAGE_RETRY_MS)
+    );
+}
+
 /// APPLIBRARY-10: Fehlermeldung verschwindet nach der naechsten
 /// erfolgreichen Speicherung; Fotowurzel-Fehler erscheint im Kamera-Dialog,
 /// nicht als „Änderung nicht gespeichert“.
@@ -1140,6 +1199,8 @@ fn fehler_verschwindet_nach_erfolg() {
         JobId(1),
     )));
     let req = lib.next_req_for(ReqKind::PhotoRoot);
+    // Anfrage des aktuellen Ziels (meldet die App in `set_card_target`).
+    lib.note_photo_root_req(req, PathBuf::from("/ziel"));
     lib.handle(
         CatalogEvent::MetaDone {
             req,
@@ -1156,6 +1217,62 @@ fn fehler_verschwindet_nach_erfolg() {
             .is_some_and(|t| t.contains("/ziel"))
     );
     assert!(!d.can_start());
+}
+
+/// Review r2 APPLIBRARY-4: eine spaete Antwort auf ein frueheres Ziel
+/// setzt bzw. loescht den Fehler des aktuellen Ziels nicht.
+#[test]
+fn alte_fotowurzel_antwort_ignoriert() {
+    use lumen::library::card_dialog::CardDialog;
+    use lumen::library::state::ReqKind;
+    use lumen_catalog::{CardId, CardInfo, JobId};
+    let (fake, s, mut lib) = gezeichnet(10);
+    let karte = CardInfo {
+        id: CardId("k".into()),
+        label: "K".into(),
+        root: PathBuf::from("/media/K"),
+    };
+    lib.set_card_dialog(Some(CardDialog::new(karte, PathBuf::from("/a"), JobId(1))));
+    // Ziel A (r1), dann Ziel B (r2), wie `set_card_target`.
+    let r1 = lib.next_req_for(ReqKind::PhotoRoot);
+    let f1 = lib.next_req();
+    {
+        let d = lib.card_dialog_mut().unwrap();
+        d.set_target(PathBuf::from("/a"), f1);
+    }
+    lib.note_photo_root_req(r1, PathBuf::from("/a"));
+    let r2 = lib.next_req_for(ReqKind::PhotoRoot);
+    let f2 = lib.next_req();
+    {
+        let d = lib.card_dialog_mut().unwrap();
+        d.set_target(PathBuf::from("/b"), f2);
+    }
+    lib.note_photo_root_req(r2, PathBuf::from("/b"));
+    for (req, result) in [(r2, Ok(())), (r1, Err("Ordner nicht anlegbar: /a".into()))] {
+        lib.handle(CatalogEvent::MetaDone { req, result }, &fake, &s);
+    }
+    assert_eq!(lib.card_dialog().unwrap().target_error, None);
+    // Umgekehrt: Fehler von B bleibt trotz spaetem Ok von A.
+    let r3 = lib.next_req_for(ReqKind::PhotoRoot);
+    let r4 = lib.next_req_for(ReqKind::PhotoRoot);
+    lib.note_photo_root_req(r4, PathBuf::from("/b"));
+    lib.handle(
+        CatalogEvent::MetaDone {
+            req: r4,
+            result: Err("Ordner nicht anlegbar: /b".into()),
+        },
+        &fake,
+        &s,
+    );
+    lib.handle(
+        CatalogEvent::MetaDone {
+            req: r3,
+            result: Ok(()),
+        },
+        &fake,
+        &s,
+    );
+    assert!(lib.card_dialog().unwrap().target_error.is_some());
 }
 
 /// APPLIBRARY-11: entferntes Bild bekommt keine Textur aus einem laufenden
@@ -1258,6 +1375,74 @@ fn fehlende_zeile_loest_neuabfrage_aus() {
     lib.tick_view(&fake, &s);
     assert!(abgerufen(&fake).is_empty(), "Seite erneut geholt");
     assert_eq!(queries(&fake), 1, "eine Neuabfrage");
+}
+
+/// Review r2 APPLIBRARY-1: eine Teilantwort (Auffrischen nach
+/// `ImagesChanged`) wertet eine vom Zeilen-Cache verdraengte Zeile nicht
+/// als verschwundenes Bild: keine Neuabfrage, und die Seite wird spaeter
+/// wieder geholt (nie dauerhaft gesperrt).
+#[test]
+fn teilantwort_sperrt_keine_seite() {
+    use lumen::library::state::GridLayout;
+    let (fake, s, mut lib) = gezeichnet(1_000);
+    let queries = |f: &FakeCatalog| f.count(|c| matches!(c, Call::Query(..)));
+    // Alle Seitenabrufe beantworten.
+    for ids in abgerufen(&fake) {
+        lib.handle(
+            CatalogEvent::Rows {
+                generation: 1,
+                rows: ids
+                    .iter()
+                    .map(|i| zeile(i.0, ImageMeta::default()))
+                    .collect(),
+            },
+            &fake,
+            &s,
+        );
+    }
+    // Zeile 200 verdraengt (LRU), dann Aenderung an 41 aufgefrischt.
+    lib.rows.remove(&[ImageId(200)]);
+    fake.clear_calls();
+    lib.handle(CatalogEvent::ImagesChanged(vec![ImageId(41)]), &fake, &s);
+    for c in fake.calls() {
+        if let Call::FetchRows(ids, g) = c {
+            lib.handle(
+                CatalogEvent::Rows {
+                    generation: g,
+                    rows: ids
+                        .iter()
+                        .map(|i| zeile(i.0, ImageMeta::default()))
+                        .collect(),
+                },
+                &fake,
+                &s,
+            );
+        }
+    }
+    assert_eq!(queries(&fake), 0, "Neuabfrage wegen verdraengter Zeile");
+    // Spaeter ist 200 sichtbar: die Seite wird geholt.
+    fake.clear_calls();
+    lib.set_now(2_500);
+    let layout = GridLayout {
+        cols: 4,
+        row_h: 100.0,
+        view_h: 200.0,
+    };
+    lib.note_drawn(
+        layout,
+        4_900.0,
+        (197..=204).map(ImageId).collect(),
+        None,
+        200,
+    );
+    lib.tick_view(&fake, &s);
+    assert!(
+        abgerufen(&fake)
+            .iter()
+            .any(|ids| ids.contains(&ImageId(200))),
+        "{:?}",
+        fake.calls()
+    );
 }
 
 /// APPLIBRARY-18: sichtbare (beruehrte) Texturen werden nicht verdraengt,

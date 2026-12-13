@@ -145,6 +145,11 @@ pub struct Loader<P: Send + 'static> {
     prepare_thread: Option<JoinHandle<()>>,
     /// `OpenOptions::no_mmap` des zuletzt gestarteten Oeffnens (Tests).
     last_no_mmap: Option<bool>,
+    /// Testhaken: solange `false`, haelt `poll` Fingerabdruecke (und ein
+    /// danach kommendes `Finished`) zurueck (Review r2 APPEDITOR-4: Tor
+    /// statt fester Hash-Verzoegerung).
+    fp_gate: Option<Arc<std::sync::atomic::AtomicBool>>,
+    fp_held: Vec<LoaderEvent<P>>,
 }
 
 impl<P: PreparedValue + Send + 'static> Loader<P> {
@@ -218,6 +223,8 @@ impl<P: PreparedValue + Send + 'static> Loader<P> {
             pending_rebuild: None,
             prepare_thread,
             last_no_mmap: None,
+            fp_gate: None,
+            fp_held: Vec::new(),
         }
     }
 
@@ -494,7 +501,35 @@ impl<P: PreparedValue + Send + 'static> Loader<P> {
                 },
             });
         }
-        out
+        self.gate_fingerprints(out)
+    }
+
+    /// Testhaken: Fingerabdruecke erst nach `gate = true` ausliefern.
+    #[doc(hidden)]
+    pub fn __set_fingerprint_gate(&mut self, gate: Arc<std::sync::atomic::AtomicBool>) {
+        self.fp_gate = Some(gate);
+    }
+
+    fn gate_fingerprints(&mut self, out: Vec<LoaderEvent<P>>) -> Vec<LoaderEvent<P>> {
+        let Some(gate) = &self.fp_gate else {
+            return out;
+        };
+        if gate.load(Ordering::Acquire) {
+            let mut alle = std::mem::take(&mut self.fp_held);
+            alle.extend(out);
+            return alle;
+        }
+        let mut rest = Vec::with_capacity(out.len());
+        for e in out {
+            let halten = matches!(e, LoaderEvent::Fingerprint { .. })
+                || (matches!(e, LoaderEvent::Finished { .. }) && !self.fp_held.is_empty());
+            if halten {
+                self.fp_held.push(e);
+            } else {
+                rest.push(e);
+            }
+        }
+        rest
     }
 }
 

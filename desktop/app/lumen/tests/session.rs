@@ -1312,3 +1312,37 @@ fn alte_begleitdatei_nach_wechsel_ignoriert() {
     );
     assert_eq!(app.state().adjustments.exposure, 0.0, "Stand von a auf b");
 }
+
+/// R2-APPEDITOR-7 (Ruling CORE-2): nicht endliche Werte an der
+/// Aktionsgrenze verwerfen: Stand unveraendert, kein Verlaufsschritt.
+#[test]
+fn nan_wird_nicht_uebernommen() {
+    let d = ordner("sitzung-nan", &["a.jpg"]);
+    let mut t = app();
+    t.app().open(d.join("a.jpg"));
+    t.warte_stufe(Stage::Editable);
+    t.step();
+    assert!(!t.h.state().state().can_undo());
+    t.app().set_straighten_angle(f64::NAN);
+    t.app()
+        .set_adjustment(AdjustmentKey::Exposure, f64::INFINITY);
+    t.app().set_crop_rect(lumen_core::transform::CropRect {
+        x0: f64::NAN,
+        y0: 0.0,
+        x1: 1.0,
+        y1: 1.0,
+    });
+    t.app()
+        .set_lens_correction(lumen_core::editor::LensPartial {
+            distortion: Some(f64::NEG_INFINITY),
+            ..Default::default()
+        });
+    t.step();
+    let s = t.h.state().state();
+    assert_eq!(s.straighten_angle, 0.0);
+    assert_eq!(s.adjustments.exposure, 0.0);
+    assert_eq!(s.crop_rect.x0, 0.0);
+    assert_eq!(s.lens_correction.distortion, 0.0);
+    assert!(!s.can_undo(), "Verlaufsschritt fuer NaN");
+    assert!(lumen_core::validate::Validate::validate(&s.to_edit_state()).is_ok());
+}

@@ -339,6 +339,7 @@ ui_strings! {
     SIDECAR_CORRUPT_PREFIX = "Die Bearbeitungsdatei ist beschädigt und wird bei der nächsten Änderung ersetzt (Sicherung: ";
     SIDECAR_CORRUPT_SUFFIX = ".lumen.bak).";
     SIDECAR_UNREADABLE = "Die Bearbeitungsdatei kann nicht gelesen werden. Änderungen an diesem Bild werden nicht gespeichert.";
+    SIDECAR_INVALID = "Der Bearbeitungsstand ist ungültig und wurde nicht gespeichert. Die nächste Änderung wird wieder gespeichert.";
     SIDECAR_CHANGED_RELOADED = "Die Bearbeitung wurde außerhalb von Lumen geändert und neu geladen.";
     SIDECAR_CHANGED_KEPT = "Die Bearbeitung wurde auch außerhalb von Lumen geändert. Deine Version wurde gespeichert.";
     SIDECAR_TAKE_FOREIGN = "Fremde Version übernehmen";
@@ -780,6 +781,8 @@ ui_strings! {
     EXPORT_CONFIRM = "Exportieren";
     /// Jobleiste: „Export“ + „ 5/12“.
     EXPORT_JOB = "Export";
+    /// Zusatz in der Jobleiste: Hintergrund bekommt kein GPU-Budget.
+    EXPORT_GPU_BUDGET_WAIT = " – wartet auf GPU-Budget";
     /// Bestaetigter Stapel wartet (Vollbild, Katalogstand): „Export wartet“ +
     /// „ 0/12“.
     EXPORT_JOB_WAITING = "Export wartet";

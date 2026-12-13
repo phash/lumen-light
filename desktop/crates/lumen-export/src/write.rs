@@ -62,6 +62,18 @@ fn map_io(e: &io::Error, dir: &Path) -> ExportError {
     }
 }
 
+/// Wie `map_io`, aber fuer Daten-E/A (`write_all`, `sync_all`): `EINVAL`
+/// hat dort nichts mit dem Namen zu tun (z. B. `fsync` auf FUSE-/Netz-
+/// Dateisystemen) und wird nicht als `BadName` gemeldet (Review r2
+/// EXPORTBENCH-3).
+fn map_io_data(e: &io::Error, dir: &Path) -> ExportError {
+    #[cfg(unix)]
+    if e.raw_os_error() == Some(libc::EINVAL) {
+        return ExportError::Io(io::ErrorKind::InvalidInput);
+    }
+    map_io(e, dir)
+}
+
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn random_token() -> String {
@@ -314,8 +326,8 @@ pub fn write_new_in(
             Err(e) => return Err(map_io(&e, dir)),
         }
     };
-    file.write_all(bytes).map_err(|e| map_io(&e, dir))?;
-    file.sync_all().map_err(|e| map_io(&e, dir))?;
+    file.write_all(bytes).map_err(|e| map_io_data(&e, dir))?;
+    file.sync_all().map_err(|e| map_io_data(&e, dir))?;
     drop(file);
     let tmp = guard.0.clone().unwrap_or_default();
 
@@ -389,6 +401,21 @@ mod tests {
         assert_eq!(laenge(&d.join("y.jpg")), groesse);
         assert!(!d.join("t").exists());
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn einval_beim_schreiben_kein_namensfehler() {
+        let e = io::Error::from_raw_os_error(libc::EINVAL);
+        let d = Path::new("/x");
+        assert_eq!(
+            map_io_data(&e, d),
+            ExportError::Io(io::ErrorKind::InvalidInput)
+        );
+        assert!(matches!(map_io(&e, d), ExportError::BadName(_)));
+        // Andere Fehler bleiben gleich abgebildet.
+        let voll = io::Error::from_raw_os_error(libc::ENOSPC);
+        assert_eq!(map_io_data(&voll, d), ExportError::DiskFull);
     }
 
     #[test]

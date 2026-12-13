@@ -169,6 +169,10 @@ pub enum WriteOutcome {
     },
     /// Die Datei ist jetzt neuer bzw. nicht lesbar: nie mehr schreiben.
     Blocked(Block),
+    /// Stand ungueltig (`WriteError::Invalid`, CORE-2): nichts geschrieben,
+    /// keine Wiederholung mit demselben Stand; erst eine neue Aenderung
+    /// wird wieder geschrieben.
+    Invalid,
 }
 
 /// Stand der Schreibauftraege beim Beenden (`AutosaveQueue::quit_progress`).
@@ -222,6 +226,9 @@ pub struct Autosave {
     retry_at: Option<Millis>,
     /// Reihenfolgenummer des letzten Fehlers (fuer „neuester Fehler“).
     failed: Option<u64>,
+    /// Bytes eines vom Schreiber als ungueltig abgelehnten Standes: dieser
+    /// Stand wird nie wiederholt (CORE-2, Review r2).
+    invalid: Option<Vec<u8>>,
     /// Das Bild ist offen (eine offene Frage bleibt nur dann offen).
     open: bool,
     /// Liegt auf einem Karten-Volume: nur Ausweichordner (N6 A47).
@@ -257,6 +264,7 @@ impl Autosave {
             failures: 0,
             retry_at: None,
             failed: None,
+            invalid: None,
             open: true,
             fallback_only: false,
         };
@@ -517,6 +525,9 @@ impl Autosave {
         if self.in_flight.is_some() || self.blocked.is_some() {
             return None;
         }
+        if self.invalid.as_deref() == Some(self.latest_bytes.as_slice()) {
+            return None;
+        }
         if let Some(t) = self.retry_at {
             return Some(t);
         }
@@ -583,9 +594,22 @@ impl Autosave {
                 self.failures = 0;
                 self.retry_at = None;
                 self.failed = None;
+                self.invalid = None;
                 WriteOutcome::Saved
             }
             Err(WriteError::Conflict { current }) => self.on_conflict(current),
+            Err(WriteError::Invalid(e)) => {
+                // Gleicher Stand scheitert immer wieder: nie wiederholen,
+                // aber als Fehler melden (Speicherstatus, Beenden).
+                eprintln!(
+                    "lumen: Begleitdatei {} nicht geschrieben: {e}",
+                    self.photo.display()
+                );
+                self.invalid = Some(written);
+                self.retry_at = None;
+                self.failed = Some(self.tickets.next());
+                WriteOutcome::Invalid
+            }
             Err(_) => {
                 self.failures += 1;
                 let i = (self.failures - 1).min(RETRY_MS.len() - 1);

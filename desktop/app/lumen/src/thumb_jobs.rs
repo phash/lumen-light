@@ -33,6 +33,14 @@ use crate::params::params_for_state;
 /// Editor-Vorschaubild nach so langer Ruhe ohne Edit-Aenderung.
 pub const EDITOR_THUMB_QUIET_MS: u64 = 2_000;
 
+/// Editor-Frames aelter als das zaehlen nicht mehr fuer das Budget
+/// (Review r2 GPU-6 App-Teil, APPEDITOR-8/APPLIBRARY-6): ruht der Editor,
+/// gilt p95 = 0, sonst sperrte ein alter Wert den Hintergrund unbegrenzt.
+pub const EDITOR_FRAMES_MAX_AGE_MS: u64 = 1_000;
+
+/// So lange Budget 0, dann zeigt die Jobleiste „wartet auf GPU-Budget“.
+pub const GPU_WAIT_HINT_MS: u64 = 2_000;
+
 /// Hintergrund-Renderer aus Sicht der App (`ThumbRenderer`, in Tests eine
 /// Attrappe).
 pub trait ThumbBackend: Send {
@@ -191,6 +199,10 @@ pub struct ThumbJobs {
     /// Edit-Hash des zuletzt beauftragten Editor-Vorschaubilds je Bild.
     editor_done: HashMap<ImageId, [u8; 32]>,
     editor_pending: Option<EditorThumbReq>,
+    /// Zeitpunkt des letzten Editor-Frames mit GPU-Zeit.
+    last_frame_at: Option<Millis>,
+    /// Seit wann das Hintergrund-Budget 0 ist.
+    budget_zero_since: Option<Millis>,
 }
 
 impl ThumbJobs {
@@ -207,6 +219,8 @@ impl ThumbJobs {
             editor_changed: None,
             editor_done: HashMap::new(),
             editor_pending: None,
+            last_frame_at: None,
+            budget_zero_since: None,
         }
     }
 
@@ -231,18 +245,57 @@ impl ThumbJobs {
         }
     }
 
-    /// GPU-Zeiten neuer Editor-Frames; ohne Editor-Sitzung zaehlt 0.
-    pub fn note_frames(&mut self, ms: &[f64], editor_active: bool) {
+    /// GPU-Zeiten neuer Editor-Frames; ohne Editor-Sitzung zaehlt 0,
+    /// ebenso nach `EDITOR_FRAMES_MAX_AGE_MS` ohne neuen Frame (das
+    /// Fenster wird dann geleert).
+    pub fn note_frames(&mut self, ms: &[f64], editor_active: bool, now: Millis) {
+        if !ms.is_empty() {
+            self.last_frame_at = Some(now);
+        }
         for v in ms {
             self.frames.push(*v);
         }
-        if let Some(s) = &self.sched {
-            s.set_interactive_p95(if editor_active {
-                self.frames.p95()
-            } else {
-                0.0
-            });
+        let frisch = self
+            .last_frame_at
+            .is_some_and(|t| now.saturating_sub(t) <= EDITOR_FRAMES_MAX_AGE_MS);
+        if !frisch && !self.frames.is_empty() {
+            self.frames = InteractiveWindow::default();
         }
+        let Some(s) = &self.sched else {
+            return;
+        };
+        s.set_interactive_p95(if editor_active && frisch {
+            self.frames.p95()
+        } else {
+            0.0
+        });
+        if s.budget_ms() <= 0.0 {
+            self.budget_zero_since.get_or_insert(now);
+        } else {
+            self.budget_zero_since = None;
+        }
+    }
+
+    /// Wann das p95 altert (`logic()` muss dann laufen, sonst bliebe das
+    /// Budget bis zur naechsten Eingabe 0). `None` = nichts zu altern.
+    pub fn p95_deadline(&self) -> Option<Millis> {
+        if self.frames.is_empty() {
+            return None;
+        }
+        self.last_frame_at
+            .map(|t| t.saturating_add(EDITOR_FRAMES_MAX_AGE_MS + 1))
+    }
+
+    /// Hintergrund wartet seit `GPU_WAIT_HINT_MS` auf Budget (Jobleiste).
+    pub fn gpu_budget_waiting(&self, now: Millis) -> bool {
+        self.budget_zero_since
+            .is_some_and(|t| now.saturating_sub(t) >= GPU_WAIT_HINT_MS)
+    }
+
+    /// Restzeit, bis `gpu_budget_waiting` wahr wird (Frame bestellen).
+    pub fn gpu_wait_hint_deadline(&self) -> Option<Millis> {
+        self.budget_zero_since
+            .map(|t| t.saturating_add(GPU_WAIT_HINT_MS))
     }
 
     /// `ThumbWanted` → Auftrag an den Hintergrund-Renderer.
@@ -378,6 +431,49 @@ mod tests {
         .unwrap();
         assert_eq!((t.w400, t.h400), (400, 267));
         assert!(t.jpeg1600.is_none());
+    }
+
+    fn mit_sched() -> (ThumbJobs, Arc<GpuScheduler>) {
+        let uhr = Arc::new(crate::clock::FakeClock::new(0));
+        let sched = GpuScheduler::new(Arc::new(AppSchedClock(uhr)));
+        let t = ThumbJobs::new(Some(ThumbDeps {
+            sched: Arc::clone(&sched),
+            backend: None,
+        }));
+        (t, sched)
+    }
+
+    /// GPU-6 App-Teil: ruht der Editor > 1 s, zaehlt sein p95 nicht mehr.
+    #[test]
+    fn p95_altert_nach_ruhe() {
+        let (mut t, sched) = mit_sched();
+        t.note_frames(&[15.0; 120], true, 0);
+        assert_eq!(sched.budget_ms(), 0.0);
+        assert_eq!(t.p95_deadline(), Some(EDITOR_FRAMES_MAX_AGE_MS + 1));
+        t.note_frames(&[], true, 900);
+        assert_eq!(sched.budget_ms(), 0.0, "noch frisch");
+        t.note_frames(&[], true, 1_500);
+        assert!(sched.budget_ms() > 0.0, "altes p95 sperrt weiter");
+        assert_eq!(t.p95_deadline(), None);
+        // Neue Frames zaehlen wieder, ohne die alten.
+        t.note_frames(&[1.0; 10], true, 1_600);
+        assert!(sched.budget_ms() > 0.0);
+    }
+
+    /// Budget 0 ueber 2 s: Hinweis „wartet auf GPU-Budget“.
+    #[test]
+    fn hinweis_nach_zwei_sekunden_budget_null() {
+        let (mut t, _sched) = mit_sched();
+        t.note_frames(&[15.0; 120], true, 0);
+        assert!(!t.gpu_budget_waiting(0));
+        t.note_frames(&[15.0], true, 800);
+        t.note_frames(&[15.0], true, 1_600);
+        assert!(!t.gpu_budget_waiting(1_600));
+        t.note_frames(&[15.0], true, 2_000);
+        assert!(t.gpu_budget_waiting(2_000));
+        assert_eq!(t.gpu_wait_hint_deadline(), Some(GPU_WAIT_HINT_MS));
+        t.note_frames(&[], false, 2_100);
+        assert!(!t.gpu_budget_waiting(2_100));
     }
 
     #[test]

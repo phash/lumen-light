@@ -85,6 +85,8 @@ struct Inner {
     own: Arc<OwnWrites>,
     /// `store_thumb` (N6 Task 20).
     stored: Vec<(ImageId, RenderedThumb)>,
+    /// Pfade, die `target_on_card` als Karte meldet (Praefix).
+    card_targets: Vec<PathBuf>,
 }
 
 /// Geteilter Griff: die App haelt eine Kopie als `Box<dyn CatalogPort>`,
@@ -115,8 +117,15 @@ impl FakeCatalog {
                 next_job: 1,
                 own: Arc::new(OwnWrites::new()),
                 stored: Vec::new(),
+                card_targets: Vec::new(),
             })),
         }
+    }
+
+    /// `target_on_card` meldet `p` und alles darunter als Karte (Urteil
+    /// des Katalogs, unabhaengig von der App-Pruefung).
+    pub fn set_card_target(&self, p: PathBuf) {
+        self.lock().card_targets.push(p);
     }
 
     /// Cache-Datei fuer `thumbs_path` (Tests mit echtem `thumbs.sqlite`).
@@ -279,6 +288,9 @@ impl CatalogPort for FakeCatalog {
     }
     fn set_photo_root(&self, root: PathBuf, req: u64) {
         self.rec(Call::SetPhotoRoot(root, req));
+    }
+    fn target_on_card(&self, path: &std::path::Path) -> bool {
+        self.lock().card_targets.iter().any(|k| path.starts_with(k))
     }
     fn set_xmp_write(&self, on: bool) {
         self.rec(Call::SetXmpWrite(on));

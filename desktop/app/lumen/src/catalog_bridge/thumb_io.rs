@@ -168,6 +168,17 @@ impl ThumbIo {
         }
     }
 
+    /// Testhaken: Namen der eigenen, noch laufenden Lese-Threads (Review r2
+    /// APPLIBRARY-7: unabhaengig von ThumbIo paralleler Tests).
+    #[doc(hidden)]
+    pub fn __live_threads(&self) -> Vec<String> {
+        self.threads
+            .iter()
+            .filter(|h| !h.is_finished())
+            .map(|h| h.thread().name().unwrap_or_default().to_owned())
+            .collect()
+    }
+
     /// Nur noch Auftraege fuer diese Bilder laden (Sicht und Vorlauf);
     /// andere werden verworfen und ueber `try_recv_dropped` gemeldet.
     /// `None` = alle laden.

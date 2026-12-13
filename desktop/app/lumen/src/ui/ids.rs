@@ -90,6 +90,8 @@ test_ids! {
     SIDECAR_TAKE_FOREIGN = "editor-sidecar-take-foreign";
     EDITOR_RESTART_NOTICE = "editor-restart-notice";
     EDITOR_SOFTWARE_NOTICE = "editor-software-notice";
+    /// Desktop: `settings.toml` nicht lesbar (Review r2 APPEDITOR-3).
+    EDITOR_SETTINGS_NOTICE = "editor-settings-notice";
     /// Knopf „Datei öffnen …“ im Leerzustand.
     EDITOR_OPEN_FILE = "editor-open-file";
     EDITOR_FOLDER_POSITION = "editor-folder-position";

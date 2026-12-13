@@ -56,6 +56,23 @@ fi
 echo "== lumen-bench + lumen (release)"
 cargo xwin build --release --target "$TARGET" -p lumen-bench -p lumen
 
+# Control Flow Guard (rustflags in desktop/.cargo/config.toml): ohne
+# CF_INSTRUMENTED im Load-Config-Verzeichnis ist die Haertung still weg.
+readobj=""
+for c in llvm-readobj llvm-readobj-21; do
+    if command -v "$c" >/dev/null; then
+        readobj="$c"
+        break
+    fi
+done
+[ -n "$readobj" ] || { echo "llvm-readobj fehlt (Paket llvm-21)" >&2; exit 1; }
+# Erst ganz lesen: `grep -q` mit pipefail meldete sonst SIGPIPE als Fehler.
+load_config="$("$readobj" --coff-load-config "target/$TARGET/release/lumen.exe")"
+if ! grep -q CF_INSTRUMENTED <<<"$load_config"; then
+    echo "lumen.exe ohne Control Flow Guard (CF_INSTRUMENTED fehlt)" >&2
+    exit 1
+fi
+
 echo "== Testbinaries lumen-raw + lumen-gpu + lumen-core + lumen-sidecar + lumen-catalog + lumen-export + lumen"
 # Erst in eine Datei, damit ein Build-Fehler das Skript abbricht (set -e).
 JSON="$(mktemp)"

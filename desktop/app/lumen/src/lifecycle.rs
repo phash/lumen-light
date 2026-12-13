@@ -155,11 +155,25 @@ impl StartEnv {
 /// neue Prozess laeuft unabhaengig weiter.
 pub struct ProcessSpawner;
 
+/// Befehl fuer den Neustart. Der Kontext eines frueheren Neustarts
+/// (`LUMEN_RESTART_IMAGE_ID`/`LUMEN_RESTART_VIEW`) wird nie vererbt: nur
+/// was `env` traegt, gilt (Review r2 APPEDITOR-2).
+pub fn restart_command(
+    exe: &std::path::Path,
+    args: &[OsString],
+    env: &[(String, String)],
+) -> Command {
+    let mut c = Command::new(exe);
+    c.args(args)
+        .env_remove(ENV_RESTART_IMAGE_ID)
+        .env_remove(ENV_RESTART_VIEW)
+        .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    c
+}
+
 impl RestartSpawner for ProcessSpawner {
     fn spawn(&self, args: &[OsString], env: &[(String, String)]) -> io::Result<()> {
-        Command::new(std::env::current_exe()?)
-            .args(args)
-            .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        restart_command(&std::env::current_exe()?, args, env)
             .spawn()
             .map(drop)
     }
@@ -404,6 +418,48 @@ mod tests {
                 (ENV_RESTARTS.to_owned(), "2".to_owned()),
                 (ENV_RESTART_AT.to_owned(), "7".to_owned())
             ]
+        );
+    }
+
+    /// R2-APPEDITOR-2: der zweite Neustart erbt Bild bzw. Ansicht des
+    /// ersten nicht.
+    #[test]
+    fn neustart_umgebung_ohne_alten_kontext() {
+        let envs = |v: RestartView| -> Vec<(String, Option<String>)> {
+            restart_command(
+                std::path::Path::new("lumen"),
+                &[],
+                &restart_env_with(2, 7, v),
+            )
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect()
+        };
+        let ohne = envs(RestartView::default());
+        assert!(
+            ohne.contains(&(ENV_RESTART_IMAGE_ID.to_owned(), None)),
+            "{ohne:?}"
+        );
+        assert!(
+            ohne.contains(&(ENV_RESTART_VIEW.to_owned(), None)),
+            "{ohne:?}"
+        );
+        let mit = envs(RestartView {
+            image_id: Some(42),
+            library: false,
+        });
+        assert!(
+            mit.contains(&(ENV_RESTART_IMAGE_ID.to_owned(), Some("42".to_owned()))),
+            "{mit:?}"
+        );
+        assert!(
+            mit.contains(&(ENV_RESTART_VIEW.to_owned(), None)),
+            "{mit:?}"
         );
     }
 
