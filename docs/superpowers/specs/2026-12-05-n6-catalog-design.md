@@ -2317,6 +2317,27 @@ Alle mit Begründung im Ledger; die für Nutzer oder Folgemeilensteine wichtigen
   `library-banner`, `editor-menu-bibliothek`, `source-folder-{id}-toggle` u. a.) in
   `ui/ids.rs`; `web-testids.sh` gleicht die Web-IDs (`data-testid=` und `testId=`) ab.
 
+### Nachtrag Code-Review Runde 2 (2026-12-13)
+
+- **Bekannte Grenze CATB-9 (Ruling G2, 2026-12-13)**: der XMP-Abgleich erkennt eine
+  fremde Änderung nur an Name + `xmp_mtime_ns`. Ändert ein anderes Programm die
+  `<base>.xmp`, ohne dass sich die mtime ändert (FAT/exFAT mit 2-s-Auflösung,
+  `rsync -t`/`cp -p`, Wiederherstellen aus einer Sicherung mit alter mtime), bleibt
+  die Änderung unbemerkt, bis sich die mtime ändert. Ein sicherer Fix braucht Größe
+  oder Hash je XMP im Katalog, also Schema 002; Schema 001 ist festgeschrieben, und
+  jedes XMP je Abgleich zu hashen verbietet CATB-1. Wiedervorlage mit der nächsten
+  Schema-Migration (Spalten `xmp_size` und/oder `xmp_sha256`).
+- **Verlinkte XMP-Dateien** (R2-CATALOGB-5): eine als Symlink abgelegte `<base>.xmp`
+  wird gelesen (Ziel muss eine reguläre Datei sein, kein FIFO, höchstens
+  `XMP_MAX_BYTES`), aber nie ersetzt; Schreiben zählt sie als „unerwartet“. Die
+  Regel „Symlinks werden nicht verfolgt“ gilt für den Ordner-Durchlauf.
+- **Einhängepunkt-Prüfung ohne Dateizugriff** (R2-CATALOGA-1/B-1/B-2): die
+  Gerätenummer eines Einhängepunkts kommt unter Linux aus `/proc/self/mountinfo`
+  (längster enthaltender Einhängepunkt), nie per `stat` (hängender `hard`-NFS-Mount);
+  der Abgleich gibt die Nummer von vor dem Lesen im Apply mit, der Writer vergleicht
+  sie mit mountinfo und verlangt, dass der Einhängepunkt noch in der letzten
+  Volume-Liste steht.
+
 ### Gemessene Zahlen
 
 - **Spike (Plan Task 1, testbox)**: Insert 62 264 Zeilen/s, `walkdir` + `stat` 10 000 Dateien 22 ms,
