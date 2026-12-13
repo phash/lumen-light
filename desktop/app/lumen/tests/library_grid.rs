@@ -472,7 +472,20 @@ fn abgelehnt_graustufen_textur() {
 /// Frame danach).
 #[test]
 fn sprung_im_selben_frame_angefordert() {
-    let mut l = bibliothek(10_000);
+    // Echte, leere Cache-Datei: jede Anforderung endet entweder noch
+    // unterwegs (`loading`) oder mit „fehlt“ (`no_thumb`). Ohne Datei
+    // (Fake-Pfad `…-fehlt`) antworten die Lese-Threads „nicht lesbar“
+    // (`on_thumb_retry`: weder `loading` noch `no_thumb`), und ob das noch im
+    // selben `logic()` abgeholt wird, entschied das Rennen mit
+    // `lumen-thumb-io`.
+    let d = TempDir::new("t14-sprung");
+    let mut l = bibliothek_mit(
+        10_000,
+        Aufbau {
+            thumbs: Some(thumb_cache(&d, &[])),
+            ..Aufbau::default()
+        },
+    );
     let vorher = l.a().library().first_visible();
     l.app().library_scroll_to(50_000.0);
     l.h.step();
@@ -483,8 +496,8 @@ fn sprung_im_selben_frame_angefordert() {
         .visible()
         .iter()
         .copied()
-        // Ohne Cache-Datei antworten die Lese-Threads sofort „fehlt“
-        // (`no_thumb`): auch das ist eine Anforderung in diesem Frame.
+        // Leerer Cache: die Lese-Threads antworten „fehlt“ (`no_thumb`),
+        // auch das ist eine Anforderung in diesem Frame.
         .filter(|id| {
             lib.textures.get(*id).is_none() && !unterwegs.contains(id) && !lib.no_thumb(*id)
         })

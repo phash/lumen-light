@@ -408,6 +408,9 @@ fn letzte_werte_in_settings() {
     let mut m = mit(2, HashMap::new(), None);
     let s = m.l.a().settings.clone();
     m.l.app().set_settings(s, Some(pfad.clone()));
+    // Langsames Schreiben (fsync auf voller Platte) nachstellen: der Test
+    // darf die Datei erst nach dem Schreiber lesen.
+    m.l.app().settings_writer.__set_write_delay(200);
     strg_e(&mut m.l);
     m.l.klick_id(ids::EXPORT_PRESET_TIFF);
     m.l.klick_id(ids::EXPORT_META_NONE);
@@ -415,6 +418,14 @@ fn letzte_werte_in_settings() {
     m.l.laufen(1);
     m.l.spaeter(1_100);
     m.l.laufen(2);
+    // `tick` hat den Stand an `lumen-settings` abgegeben; geschrieben wird
+    // dort asynchron (APPEDITOR-12) -> auf den Schreiber warten.
+    let w = &m.l.a().settings_writer;
+    assert!(
+        w.wait_idle(std::time::Duration::from_secs(10)),
+        "settings.toml nicht geschrieben"
+    );
+    assert!(!w.pending(), "Stand nicht abgegeben");
     let text = std::fs::read_to_string(&pfad).expect("settings.toml");
     assert!(text.contains("[export]"), "{text}");
     let (geladen, fehler) = Settings::load(Some(&pfad));
