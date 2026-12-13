@@ -182,6 +182,20 @@ impl RawSource {
         matches!(self.backing, Backing::Mapped { .. })
     }
 
+    /// Pfad, ueber den LibRaw denselben Inode wie das Mapping mit eigenen
+    /// Lesezugriffen oeffnen kann (`libraw_open_file`), ohne mmap und ohne
+    /// Ganzkopie: Linux `/proc/self/fd/<n>` der offenen Datei, also kein
+    /// Wettlauf mit einer umbenannten oder ersetzten Datei. `None` (andere
+    /// Systeme, `open_read`, Speicherquelle): `read_all()` verwenden.
+    pub(crate) fn libraw_reopen_path(&self) -> Option<std::ffi::CString> {
+        #[cfg(target_os = "linux")]
+        if let Backing::Mapped { file, .. } = &self.backing {
+            use std::os::fd::AsRawFd;
+            return std::ffi::CString::new(format!("/proc/self/fd/{}", file.as_raw_fd())).ok();
+        }
+        None
+    }
+
     /// Groesse in Bytes (bei `open_read` die Dateigroesse beim Oeffnen).
     fn len(&self) -> u64 {
         match &self.backing {

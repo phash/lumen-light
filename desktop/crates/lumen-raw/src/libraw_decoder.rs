@@ -96,14 +96,27 @@ impl Decoder for LibRawDecoder {
     /// loeste auf dem Mapping SIGBUS aus (Review r1 RAW-3, Ruling 18 erlaubt
     /// das mmap nur fuer kurze Kopf-/Vorschau-Zugriffe). Die Kopie bleibt in
     /// der Quelle fuer einen folgenden Decode.
+    ///
+    /// Gemappte Dateien (Linux): LibRaw oeffnet denselben Inode selbst
+    /// (`Handle::open_file`) und liest nur, was der Kopf-Parser braucht.
+    /// Die Ganzkopie kostete im Import je Bild die volle Dateigroesse an
+    /// Lesen und Speicher (Review r2 perf: G3 und RSS). Die Kopie gibt es
+    /// nur noch, wenn sie gebraucht wird: Nikon-Kompression ohne LibRaw-Wert
+    /// und jeder Fehler (HE-Erkennung `he_statt`, gleicher Fehler wie zuvor).
     fn read_meta(&self, src: &RawSource, cx: &TaskCx) -> Result<RawMeta, RawError> {
         if cx.is_cancelled() {
             return Err(RawError::Cancelled);
         }
+        if let Some(pfad) = src.libraw_reopen_path()
+            && let Ok(handle) = Handle::open_file(&pfad)
+        {
+            let size = handle.size();
+            return meta_aus(&handle, || src.read_all_cancellable(&cx.cancel), size);
+        }
         let bytes = src.read_all_cancellable(&cx.cancel)?;
         let handle = Handle::open(&bytes, false).map_err(|e| he_statt(e, &bytes))?;
         let size = handle.size();
-        Ok(meta_aus(&handle, &bytes, size))
+        meta_aus(&handle, || Ok(&bytes[..]), size)
     }
 
     fn decode(
@@ -230,16 +243,21 @@ fn ausgeben(
         *z = u16::from_ne_bytes(*c);
     }
     drop(mem);
-    Ok(meta_aus(handle, bytes, size))
+    meta_aus(handle, || Ok(bytes), size)
 }
 
-/// Metadaten aus dem Handle; `size` = sichtbare Groesse nach `open_buffer`
-/// (vor der Drehung), 0 = unbekannt.
-fn meta_aus(handle: &Handle<'_>, bytes: &[u8], size: (u32, u32)) -> RawMeta {
+/// Metadaten aus dem Handle; `size` = sichtbare Groesse nach dem Oeffnen
+/// (vor der Drehung), 0 = unbekannt. `bytes` liefert den Dateiinhalt nur,
+/// wenn LibRaw fuer ein Nikon-RAW keine Kompression kennt.
+fn meta_aus<B: AsRef<[u8]>>(
+    handle: &Handle<'_>,
+    bytes: impl FnOnce() -> Result<B, RawError>,
+    size: (u32, u32),
+) -> Result<RawMeta, RawError> {
     let make = handle.make();
     let compression = if make.eq_ignore_ascii_case("nikon") {
         match handle.nef_compression() {
-            0 => nikon_compression(bytes),
+            0 => nikon_compression(bytes()?.as_ref()),
             v => Some(RawCompression::from_nikon(v)),
         }
     } else {
@@ -253,7 +271,7 @@ fn meta_aus(handle: &Handle<'_>, bytes: &[u8], size: (u32, u32)) -> RawMeta {
             (Some(w), Some(h))
         }
     };
-    RawMeta {
+    Ok(RawMeta {
         model: handle.model(),
         focal_len: handle.focal_len(),
         orientation_applied: handle.flip() != 0,
@@ -267,7 +285,7 @@ fn meta_aus(handle: &Handle<'_>, bytes: &[u8], size: (u32, u32)) -> RawMeta {
         exposure_time: handle.shutter().and_then(format_exposure),
         width,
         height,
-    }
+    })
 }
 
 #[cfg(test)]
