@@ -57,6 +57,13 @@ desktop_ci() {
         local rc=$?
         rm -f "$katalog_json"
         [ "$rc" -eq 0 ] || return 1
+        # Haertung der ausgelieferten Binary (Review r2 RAW-4, RAW-8-Rest): LibRaw mit
+        # Stack-Schutz und _FORTIFY_SOURCE, geprueft an den gelinkten Symbolen.
+        local syms
+        syms="$(readelf -Ws "$ROOT/desktop/target/release/lumen")" || return 1
+        grep -q '__stack_chk_fail' <<<"$syms" &&
+            grep -qE '__(memcpy|memmove|memset|sprintf|snprintf|vsnprintf|fprintf|strcpy|strncpy|strcat|fread)_chk' <<<"$syms" ||
+            { echo "lumen: Haertung fehlt (readelf: __stack_chk_fail / __*_chk)" >&2; return 1; }
     fi
 }
 

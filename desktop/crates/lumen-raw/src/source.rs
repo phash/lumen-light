@@ -38,6 +38,9 @@ const READ_CHUNK: usize = 8 << 20;
 enum Gemerkt {
     Io(std::io::ErrorKind, String),
     ZuGross(u64),
+    /// Reservieren scheiterte (Review r2 RAW-3): nicht bei jedem `bytes()`
+    /// erneut die ganze Datei lesen.
+    OutOfMemory,
 }
 
 impl Gemerkt {
@@ -45,6 +48,7 @@ impl Gemerkt {
         match self {
             Gemerkt::Io(k, m) => RawError::Io(std::io::Error::new(*k, m.clone())),
             Gemerkt::ZuGross(n) => zu_gross(*n),
+            Gemerkt::OutOfMemory => RawError::OutOfMemory,
         }
     }
 }
@@ -261,6 +265,7 @@ impl RawSource {
                     Err(RawError::Cancelled) => return Err(RawError::Cancelled),
                     Err(RawError::Io(e)) => Err(Gemerkt::Io(e.kind(), e.to_string())),
                     Err(RawError::Unsupported { .. }) => Err(Gemerkt::ZuGross(*len)),
+                    Err(RawError::OutOfMemory) => Err(Gemerkt::OutOfMemory),
                     Err(e) => return Err(e),
                 };
                 full.get_or_init(|| gemerkt).clone().map_err(|g| g.fehler())
@@ -428,22 +433,92 @@ impl Seek for SourceReader<'_> {
     }
 }
 
+thread_local! {
+    /// Testhaken: das naechste Reservieren in `ganz_lesen` auf diesem Thread
+    /// scheitert (Review r2 RAW-3).
+    static RESERVE_SCHEITERT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Nur fuer Tests: laesst das naechste Reservieren beim Ganz-Lesen auf dem
+/// aufrufenden Thread mit `OutOfMemory` scheitern.
+#[doc(hidden)]
+pub fn __fail_next_reserve_on_this_thread() {
+    RESERVE_SCHEITERT.with(|f| f.set(true));
+}
+
+/// Prueft fehlbar, ob `n` Bytes zu haben sind (unter Windows zaehlt die
+/// Commit-Grenze), ohne sie zu behalten.
+fn reserve_pruefen(n: usize) -> Result<(), RawError> {
+    if RESERVE_SCHEITERT.with(|f| f.replace(false)) {
+        return Err(RawError::OutOfMemory);
+    }
+    let mut probe: Vec<u8> = Vec::new();
+    probe
+        .try_reserve_exact(n)
+        .map_err(|_| RawError::OutOfMemory)
+}
+
 /// Liest `file` ab Anfang ganz, hoechstens `MAX_SOURCE_BYTES`; `groesse` ist
-/// die Groesse beim Oeffnen (Kapazitaet, Vorpruefung). Liest in Stuecken
-/// und prueft dazwischen `cancel`. Reservieren ist fehlbar (`OutOfMemory`
-/// statt Prozessabbruch).
+/// die Groesse beim Oeffnen (Vorpruefung). Liest in Stuecken und prueft
+/// dazwischen `cancel`. Reservieren ist fehlbar (`OutOfMemory` statt
+/// Prozessabbruch).
+///
+/// Review r2 RAW-3: liest direkt in den `Arc` (eine Allokation in
+/// Dateigroesse, keine Kopie danach); das Dateiende wird mit einem kleinen
+/// Stapelpuffer geprueft statt durch Vergroessern des Puffers (das
+/// verdoppelte die Kapazitaet). Nur wenn die Datei seit dem Oeffnen
+/// gewachsen oder geschrumpft ist, folgt eine Kopie.
 fn ganz_lesen(file: &File, groesse: u64, cancel: &AtomicBool) -> Result<Arc<[u8]>, RawError> {
     if groesse > MAX_SOURCE_BYTES {
         return Err(zu_gross(groesse));
     }
+    let n = usize::try_from(groesse).map_err(|_| RawError::OutOfMemory)?;
     let mut reader: &File = file;
     reader.seek(SeekFrom::Start(0))?;
+    reserve_pruefen(n)?;
+    let genullt = Arc::<[u8]>::new_zeroed_slice(n);
+    // SAFETY: der Speicher ist genullt, und Null ist ein gueltiges u8.
+    let mut arc: Arc<[u8]> = unsafe { genullt.assume_init() };
+    // Frisch angelegt, also einziger Besitzer.
+    let ziel = Arc::get_mut(&mut arc).ok_or(RawError::OutOfMemory)?;
+    let mut gelesen = 0usize;
+    while gelesen < n {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(RawError::Cancelled);
+        }
+        let ende = n.min(gelesen + READ_CHUNK);
+        match reader.read(&mut ziel[gelesen..ende]) {
+            Ok(0) => break,
+            Ok(k) => gelesen += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    // Dateiende pruefen: ein Byte mehr bedeutet, die Datei ist gewachsen.
+    let mut probe = [0u8; 1];
+    let mehr = loop {
+        match reader.read(&mut probe) {
+            Ok(k) => break k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.into()),
+        }
+    };
+    if mehr == 0 {
+        if gelesen == n {
+            return Ok(arc);
+        }
+        // Geschrumpft: kuerzere Kopie (selten).
+        return Ok(Arc::from(&arc[..gelesen]));
+    }
+    // Gewachsen (selten): weiter in einen Vec, hoechstens ein Byte ueber der
+    // Grenze, dann ablehnen.
     let mut buf: Vec<u8> = Vec::new();
-    buf.try_reserve_exact(usize::try_from(groesse).map_err(|_| RawError::OutOfMemory)?)
+    buf.try_reserve_exact(gelesen + 1 + READ_CHUNK)
         .map_err(|_| RawError::OutOfMemory)?;
-    // Datei kann seit dem Oeffnen gewachsen sein: hoechstens ein Byte ueber
-    // der Grenze lesen, dann ablehnen.
-    let mut begrenzt = reader.take(MAX_SOURCE_BYTES + 1);
+    buf.extend_from_slice(&arc[..gelesen]);
+    drop(arc);
+    buf.push(probe[0]);
+    let mut begrenzt = reader.take((MAX_SOURCE_BYTES + 1).saturating_sub(buf.len() as u64));
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err(RawError::Cancelled);
@@ -452,14 +527,12 @@ fn ganz_lesen(file: &File, groesse: u64, cancel: &AtomicBool) -> Result<Arc<[u8]
             buf.try_reserve(READ_CHUNK)
                 .map_err(|_| RawError::OutOfMemory)?;
         }
-        let alt = buf.len();
-        let n = (&mut begrenzt)
+        let k = (&mut begrenzt)
             .take(READ_CHUNK as u64)
             .read_to_end(&mut buf)?;
-        if n == 0 {
+        if k == 0 {
             break;
         }
-        debug_assert_eq!(buf.len(), alt + n);
     }
     if buf.len() as u64 > MAX_SOURCE_BYTES {
         return Err(zu_gross(buf.len() as u64));
