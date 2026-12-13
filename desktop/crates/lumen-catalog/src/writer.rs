@@ -661,7 +661,13 @@ impl Writer {
                 }
             }
             CatalogCmd::RestoreBackup(backup) => {
-                self.reset_file(|paths, now| db::restore_backup(paths, &backup, now));
+                if self.jobs.restore_fail_final.swap(false, Ordering::SeqCst) {
+                    self.reset_file(|paths, now| {
+                        db::__restore_backup_fail_final_no_rollback(paths, &backup, now)
+                    });
+                } else {
+                    self.reset_file(|paths, now| db::restore_backup(paths, &backup, now));
+                }
             }
             CatalogCmd::Recreate => self.reset_file(db::quarantine_and_recreate),
             CatalogCmd::Volumes(vols) => {
@@ -2004,8 +2010,12 @@ impl Writer {
             .flatten()
             .find(|s| s.id == volume)
             .map(|s| s.mount_path.clone());
+        // Nur mountinfo bzw. Speicher, nie ein `stat` auf dem einzigen
+        // Schreib-Thread (R2-CATALOGB-1).
         let online = self.volume_is_online(volume)
-            && mount.as_deref().is_none_or(|m| self.jobs.mount_intact(m));
+            && mount
+                .as_deref()
+                .is_none_or(|m| self.jobs.mount_intact(m, a.mount_dev));
         let base = self
             .conn
             .as_ref()

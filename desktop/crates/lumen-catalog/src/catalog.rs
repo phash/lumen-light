@@ -637,6 +637,28 @@ impl Catalog {
         self.jobs.fake_mount_dev(mount, dev);
     }
 
+    /// Testhaken: der naechste `restore_backup` scheitert beim letzten
+    /// Umbenennen, und auch das Zurueckholen des alten Katalogs scheitert
+    /// (CATALOGA-5/9: kein Neu-Oeffnen, `OpenFailed(Corrupt)`).
+    #[doc(hidden)]
+    pub fn __fail_restore_final(&self) {
+        self.jobs
+            .restore_fail_final
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Testhaken: laeuft im Abgleich direkt nach dem Lesen eines Ordners,
+    /// vor dem Apply an den Writer.
+    #[doc(hidden)]
+    #[allow(clippy::type_complexity)]
+    pub fn __after_reconcile_list(&self, f: Option<Arc<dyn Fn(&std::path::Path) + Send + Sync>>) {
+        *self
+            .jobs
+            .after_reconcile_list
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = f;
+    }
+
     /// Testhaken: Zugriffe auf Kartendateien beim Kamera-Import.
     #[doc(hidden)]
     pub fn __card_read_stats(&self) -> CardReadStats {

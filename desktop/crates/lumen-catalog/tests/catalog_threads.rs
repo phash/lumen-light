@@ -367,6 +367,69 @@ fn wiederherstellen_nach_corrupt() {
     assert!(quarantaene >= 1);
 }
 
+/// R2-CATALOGA-9: scheitert das Wiederherstellen beim letzten Umbenennen
+/// (und liegt danach keine Hauptdatei mehr da), oeffnet der Writer nicht
+/// neu, sonst entstuende still ein leerer Katalog: `OpenFailed(Corrupt)`
+/// mit Sicherung, kein `Opened`, keine neue `catalog.sqlite`, die
+/// beschaedigte Datei liegt bytegleich in der Quarantaene.
+#[test]
+fn restore_scheitert_meldet_open_failed() {
+    let t = TempDir::new("restore-scheitert");
+    let paths = t.paths();
+    let cat = oeffnen(&paths);
+    cat.shutdown();
+    let backup = latest_backup(&paths).expect("Sicherung beim Schliessen");
+    let root: i64 = Connection::open(paths.catalog())
+        .unwrap()
+        .query_row(
+            "SELECT rootpage FROM sqlite_schema WHERE name = 'catalog_meta'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    seite_zerstoeren(&paths.catalog(), root as usize);
+    let vorher = std::fs::read(paths.catalog()).unwrap();
+
+    let cat = Catalog::open(paths.clone(), still());
+    let mut rest = Vec::new();
+    warte(&cat, &mut rest, |e| match e {
+        CatalogEvent::OpenFailed(_) => Some(()),
+        CatalogEvent::Opened(_) => panic!("beschaedigter Katalog geoeffnet"),
+        _ => None,
+    });
+    cat.__fail_restore_final();
+    cat.restore_backup(backup);
+    let err = warte(&cat, &mut rest, |e| match e {
+        CatalogEvent::OpenFailed(err) => Some(err.clone()),
+        CatalogEvent::Opened(info) => panic!("neu geoeffnet: {info:?}"),
+        _ => None,
+    });
+    assert!(
+        matches!(&err, OpenError::Corrupt { backup: Some(_) }),
+        "{err:?}"
+    );
+    // Kein spaetes `Opened`.
+    let ende = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < ende {
+        for e in cat.poll() {
+            assert!(!matches!(e, CatalogEvent::Opened(_)), "spaetes Opened");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    cat.shutdown();
+    assert!(!paths.catalog().exists(), "still neuer Katalog angelegt");
+    let quarantaene: Vec<Vec<u8>> = std::fs::read_dir(&paths.data_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.starts_with("catalog.sqlite.corrupt-") && !n.ends_with("-wal") && !n.ends_with("-shm")
+        })
+        .map(|e| std::fs::read(e.path()).unwrap())
+        .collect();
+    assert!(quarantaene.contains(&vorher), "Quarantaene fehlt");
+}
+
 #[test]
 fn bilder_entfernen_und_ordnerbaum() {
     let t = TempDir::new("entfernen");
