@@ -232,6 +232,44 @@ fn open_read_mappt_nie() {
     }
 }
 
+/// LibRaw-Metadaten einer gemappten Datei ohne Ganzkopie (Review r2 perf:
+/// die Kopie je Bild kostete im Import die volle Dateigroesse an Lesen und
+/// Speicher, G3 rot) und mit denselben Werten wie aus dem Speicher.
+#[cfg(target_os = "linux")]
+#[test]
+fn gemappt_ohne_ganzkopie() {
+    let reg = DecoderRegistry::with_builtin();
+    let namen = manifest_namen();
+    let mut checked = 0;
+    for name in &namen {
+        let Some(path) = testutil::fixture(name) else {
+            continue;
+        };
+        let src = RawSource::open(&path).expect("open");
+        let a = read_meta(&src, &reg, &TaskCx::default());
+        let speicher = RawSource::from_bytes(name, std::fs::read(&path).expect("lesbar"));
+        let b = read_meta(&speicher, &reg, &TaskCx::default());
+        match (&a, &b) {
+            (Ok(x), Ok(y)) => assert_eq!(x, y, "{name}: gemappt != Speicher"),
+            (Err(x), Err(y)) => assert_eq!(x.to_string(), y.to_string(), "{name}: Fehler"),
+            _ => panic!("{name}: gemappt {a:?}, Speicher {b:?}"),
+        }
+        eprintln!("{name}: Ganzkopien {}", src.__disk_reads());
+        // Ganzkopie nur noch fuer Fehler (HE-Erkennung) und Nikon-RAWs ohne
+        // LibRaw-Kompressionswert.
+        if let Ok(m) = &a
+            && !(m.make.eq_ignore_ascii_case("nikon") && m.compression.is_none())
+        {
+            assert_eq!(src.__disk_reads(), 0, "{name}: Datei ganz gelesen");
+        }
+        checked += 1;
+    }
+    eprintln!("gemappt ohne Ganzkopie: {checked} Dateien");
+    if testutil::require_fixtures() {
+        assert_eq!(checked, namen.len(), "geprueft");
+    }
+}
+
 /// Masse aus `read_meta` = Masse des vollen Decodes (nach Orientierung).
 #[test]
 fn masse_wie_decode() {
