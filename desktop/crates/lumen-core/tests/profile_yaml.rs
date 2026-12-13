@@ -500,3 +500,65 @@ fn minus_null_ueber_alias() {
     assert_eq!(p.adjustments.exposure.to_bits(), (-0.0_f64).to_bits());
     assert_eq!(p.adjustments.contrast.to_bits(), (-0.0_f64).to_bits());
 }
+
+/// Review r2 CORE-4: Bidi-Steuer-, Nullbreiten- und Private-Use-Zeichen im
+/// Namen werden abgelehnt (Abweichung von TS); Emoji mit ZWJ und
+/// Variantenwahl bleiben erlaubt.
+#[test]
+fn name_mit_unsichtbaren_zeichen_abgelehnt() {
+    // YAML-Escapes statt roher Zeichen: geprueft wird der Name, nicht der
+    // YAML-Leser.
+    let doc = |name: &str| {
+        let esc: String = name
+            .chars()
+            .map(|c| {
+                if c.is_ascii() {
+                    c.to_string()
+                } else {
+                    format!("\\U{:08X}", c as u32)
+                }
+            })
+            .collect();
+        format!("lumenProfile: 1\nname: \"{esc}\"\nadjustments: {{}}\n")
+    };
+    for bad in [
+        "A\u{202E}b",
+        "\u{200B}",
+        "a\u{FEFF}",
+        "x\u{2066}y\u{2069}",
+        "\u{200F}abc",
+        "a\u{E000}",
+        "\u{200D}",
+        "\u{200C}\u{FE0F}",
+    ] {
+        assert_eq!(
+            parse_profile_yaml(&doc(bad)),
+            Err(ProfileYamlError::InvalidName),
+            "{:?}",
+            bad.chars()
+                .map(|c| format!("U+{:04X}", c as u32))
+                .collect::<Vec<_>>()
+        );
+    }
+    for gut in [
+        "Familie \u{1F468}\u{200D}\u{1F469}",
+        "Herz \u{2764}\u{FE0F}",
+        "Sonne",
+    ] {
+        assert!(parse_profile_yaml(&doc(gut)).is_ok(), "{gut}");
+    }
+}
+
+/// Review r2 CORE-5: die Namensgrenze zaehlt Zeichen, nicht Bytes.
+#[test]
+fn namensgrenze_zaehlt_zeichen() {
+    use lumen_core::profile_yaml::MAX_NAME_CHARS;
+    let doc = |name: &str| format!("lumenProfile: 1\nname: {name}\nadjustments: {{}}\n");
+    // 1024 Umlaute = 2048 Bytes: erlaubt.
+    assert!(parse_profile_yaml(&doc(&"ä".repeat(MAX_NAME_CHARS))).is_ok());
+    // 1025 ASCII-Zeichen: abgelehnt.
+    assert_eq!(
+        parse_profile_yaml(&doc(&"x".repeat(MAX_NAME_CHARS + 1))),
+        Err(ProfileYamlError::InvalidName)
+    );
+}

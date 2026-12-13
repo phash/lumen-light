@@ -18,7 +18,9 @@
 use super::LinearPoint;
 use super::view::Rect;
 use crate::js;
-use crate::mask::{LinearMask, MaskId, MaskInstance, MaskShape, PointUv, RadialMask, clamp_uv};
+use crate::mask::{
+    LinearMask, MaskId, MaskInstance, MaskShape, PointUv, RadialMask, clamp_radius, clamp_uv,
+};
 use crate::overlay_keys::{NudgeKey, nudge_delta};
 use crate::transform::{
     AspectRatio, CropDrag, CropHandle, CropRect, DEFAULT_MIN_CROP_SIZE, UvMat3F64, apply_uv_f64,
@@ -33,12 +35,16 @@ pub const HANDLE_HIT_PX: f64 = 24.0;
 /// Punkte des gezeichneten Radial-Umrisses (Spec "Masken", Overlays).
 pub const RADIAL_OUTLINE_POINTS: usize = 64;
 
-/// Kleinster Radius eines Tasten-Nudges. Web (`RadialMaskOverlay.tsx:96-103`)
-/// nimmt 0,01 und die Aktion klemmt danach auf 0,02; das ergab am Minimum
-/// einen leeren Undo-Schritt. Desktop nimmt die Grenze der Aktion
-/// (`clamp_radius`) und liefert ohne Aenderung keinen Edit (Review r1 CORE-11,
-/// Abweichung von Spec N4 "Web-Eigenheit bleibt").
-const NUDGE_MIN_RADIUS: f64 = 0.02;
+/// Radien eines Tasten-Nudges. Web (`RadialMaskOverlay.tsx:96-103`) nimmt
+/// `max(0,01, r + Delta)` und die Aktion klemmt danach auf [0,02, 1]; das
+/// ergab an beiden Grenzen einen leeren Undo-Schritt. Desktop klemmt wie die
+/// Aktion (`clamp_radius`) und liefert ohne Aenderung keinen Edit (Review r1
+/// CORE-11, r2 CORE-1; Nachtrag Spec N4).
+///
+/// Punkte und Zentrum: ein Nudge, der nach dem Klemmen am Bildrand nichts
+/// aendert, ist ebenfalls kein Edit. Rundungsrest der Hin- und Rueckrechnung
+/// (inverse/forward) bis `NUDGE_UNVERAENDERT` gilt als unveraendert.
+const NUDGE_UNVERAENDERT: f64 = 1e-9;
 
 /// Alles, was die Overlay-Rechnung ueber das Bild wissen muss.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -464,9 +470,10 @@ fn nudge_point(ctx: &OverlayCtx, p: PointUv, d: (f64, f64)) -> PointUv {
 /// Pfeiltaste auf Griff `h` (Spec "Tasten"): Schritt aus `nudge_delta`
 /// (±0,01, Umschalt ±0,05, dy nach unten positiv). Crop wie ein Zug um den
 /// Schritt (nur im Crop-Modus); Punkte/Zentrum ueber `nudge_point`; rx: dx, sonst
-/// -dy; ry: dy, sonst dx; Radien mindestens 0,01. Rechnet mit dem aktuellen
-/// Crop (`ctx.crop`) bzw. der aktuellen Maske `m`. `None` fuer andere Tasten
-/// oder unpassende Griffe.
+/// -dy; ry: dy, sonst dx; Radien geklemmt wie `clamp_radius` (0,02 bis 1).
+/// Rechnet mit dem aktuellen Crop (`ctx.crop`) bzw. der aktuellen Maske `m`.
+/// `None` fuer andere Tasten, unpassende Griffe und Nudges ohne Aenderung
+/// (am Rand bzw. an einer Radiusgrenze, Review r2 CORE-1).
 pub fn nudge(
     ctx: &OverlayCtx,
     h: HandleId,
@@ -490,18 +497,20 @@ pub fn nudge(
             } else {
                 (LinearPoint::P2, l.p2)
             };
-            Some(OverlayEdit::LinearPoint {
+            let uv = nudge_point(ctx, p, (dx, dy));
+            punkt_geaendert(p, uv).then(|| OverlayEdit::LinearPoint {
                 id: m.id.clone(),
                 which,
-                uv: nudge_point(ctx, p, (dx, dy)),
+                uv,
             })
         }
         HandleId::RadialCenter => {
             let m = m?;
             let r = radial_of(m)?;
-            Some(OverlayEdit::RadialCenter {
+            let uv = nudge_point(ctx, r.center, (dx, dy));
+            punkt_geaendert(r.center, uv).then(|| OverlayEdit::RadialCenter {
                 id: m.id.clone(),
-                uv: nudge_point(ctx, r.center, (dx, dy)),
+                uv,
             })
         }
         HandleId::RadialRx => {
@@ -509,7 +518,7 @@ pub fn nudge(
             let r = radial_of(m)?;
             // Rechts/hoch vergroessert, links/runter verkleinert.
             let delta = if dx != 0.0 { dx } else { -dy };
-            let rx = js::max(NUDGE_MIN_RADIUS, r.rx + delta);
+            let rx = clamp_radius(r.rx + delta);
             (rx != r.rx).then(|| OverlayEdit::RadialRadii {
                 id: m.id.clone(),
                 rx,
@@ -521,7 +530,7 @@ pub fn nudge(
             let r = radial_of(m)?;
             // Runter/rechts vergroessert (Griff sitzt unten).
             let delta = if dy != 0.0 { dy } else { dx };
-            let ry = js::max(NUDGE_MIN_RADIUS, r.ry + delta);
+            let ry = clamp_radius(r.ry + delta);
             (ry != r.ry).then(|| OverlayEdit::RadialRadii {
                 id: m.id.clone(),
                 rx: r.rx,
@@ -529,6 +538,11 @@ pub fn nudge(
             })
         }
     }
+}
+
+/// Hat ein Nudge den Punkt merklich bewegt?
+fn punkt_geaendert(alt: PointUv, neu: PointUv) -> bool {
+    (neu.u - alt.u).abs() > NUDGE_UNVERAENDERT || (neu.v - alt.v).abs() > NUDGE_UNVERAENDERT
 }
 
 fn point_pct(u: f64, v: f64) -> PositionValue {
