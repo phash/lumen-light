@@ -22,6 +22,11 @@ gate() {
 }
 
 desktop_ci() {
+    # Ohne Debuginfo und Inkrement: target/debug ~2,4 GB statt ~20 GB (geteilte testbox-Platte;
+    # der tb-ci-Lauf auf 52012c1 lief daran voll). Prueft dasselbe.
+    export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
+    export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}"
+    export CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}"
     # LibRaw kommt als Submodule; ein frischer Clone (tb-ci) hat es noch nicht.
     if [ ! -f "$ROOT/desktop/crates/libraw-sys/vendor/LibRaw/libraw/libraw.h" ]; then
         git -C "$ROOT" submodule update --init || return 1
