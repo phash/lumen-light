@@ -9,7 +9,12 @@
 //!
 //! Vorrang: `Load`, `Write`, `Recheck`, `List` und `Stat` (Oeffnen,
 //! Autosave, Beenden) laufen vor wartenden `WritePending` und
-//! `EncodeThumb` (die das ganze Foto hashen bzw. JPEG kodieren); jeder
+//! `EncodeThumb` (die das ganze Foto hashen bzw. JPEG kodieren). Je Foto
+//! bleibt die Reihenfolge erhalten (Review r2 APPEDITOR-1): vor einem
+//! eiligen Auftrag, der die Begleitdatei von Foto P liest oder schreibt,
+//! laufen zuerst die wartenden `WritePending` fuer P; sonst ueberholt
+//! `Load` den alten Katalog-Stand und der ueberschreibt danach den
+//! neueren Autosave. Jeder
 //! Auftrag laeuft hinter `catch_unwind`, eine Panik liefert ein
 //! Fehlerergebnis statt den Thread zu beenden.
 
@@ -86,6 +91,9 @@ pub enum IoJob {
     /// Testhaken: Panik im Thread (kein Ergebnis).
     #[doc(hidden)]
     __Panic,
+    /// Testhaken: Thread beenden (`IoWorker::__stop_thread`).
+    #[doc(hidden)]
+    __Stop,
 }
 
 impl IoJob {
@@ -93,6 +101,21 @@ impl IoJob {
     /// JPEG-Kodierung).
     fn is_background(&self) -> bool {
         matches!(self, IoJob::WritePending { .. } | IoJob::EncodeThumb { .. })
+    }
+
+    /// Foto, dessen Begleitdatei ein eiliger Auftrag liest oder schreibt.
+    fn sidecar_photo(&self) -> Option<&Path> {
+        match self {
+            IoJob::Load { photo, .. } | IoJob::Write { photo, .. } | IoJob::Recheck(photo) => {
+                Some(photo)
+            }
+            _ => None,
+        }
+    }
+
+    /// Wartende liegengebliebene Begleitdatei fuer `photo`?
+    fn is_pending_for(&self, photo: &Path) -> bool {
+        matches!(self, IoJob::WritePending { photo: p, .. } if p == photo)
     }
 
     /// Ergebnis fuer den Fall einer Panik (vorher gemerkt, der Auftrag ist
@@ -138,7 +161,7 @@ impl IoJob {
                 id: *id,
                 thumb: None,
             },
-            IoJob::__Panic => return None,
+            IoJob::__Panic | IoJob::__Stop => return None,
         })
     }
 }
@@ -246,6 +269,8 @@ fn foto_signatur(photo: &Path) -> io::Result<(u64, Fingerprint)> {
 /// Auftrag.
 pub struct IoWorker {
     tx: Sender<IoJob>,
+    /// Nur fuer den Testhaken `__stop_thread`.
+    handle: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
     rx: Receiver<IoResult>,
     /// Ergebnisse fuer Auftraege, die den Thread nicht mehr erreichten
     /// (Thread weg): Fehler statt still verlorener Auftraege.
@@ -353,6 +378,15 @@ fn schreibe_liegengebliebene(
             saved_at: file.saved_at,
         },
         Err(WriteError::Conflict { .. }) => PendingOutcome::Skipped,
+        // Ungueltiger Stand im Katalog: Wiederholen scheitert immer wieder
+        // (CORE-2), nur melden.
+        Err(WriteError::Invalid(e)) => {
+            eprintln!(
+                "lumen: Begleitdatei {} nicht nachgetragen: {e}",
+                photo.display()
+            );
+            PendingOutcome::Skipped
+        }
         Err(_) => PendingOutcome::Failed,
     }
 }
@@ -422,7 +456,42 @@ fn ausfuehren(job: IoJob, store: &mut SidecarStore, data_dir: Option<&Path>) -> 
             thumb: raw.encode(),
         },
         IoJob::__Panic => panic!("lumen-io: Testhaken-Panik"),
+        IoJob::__Stop => unreachable!("__Stop wird in der Schleife behandelt"),
     }
+}
+
+/// Einen Auftrag hinter `catch_unwind` ausfuehren und das Ergebnis
+/// abliefern. `false` = Thread beenden (Empfaenger weg bzw. Testhaken).
+fn einzeln(
+    job: IoJob,
+    store: &mut SidecarStore,
+    data_dir: &Option<PathBuf>,
+    results: &Sender<IoResult>,
+    waker: &Waker,
+) -> bool {
+    if matches!(job, IoJob::__Stop) {
+        return false;
+    }
+    let ersatz = job.panic_result();
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        ausfuehren(job, store, data_dir.as_deref())
+    }));
+    let r = match r {
+        Ok(r) => r,
+        Err(_) => {
+            // Zustand des Stores kann halb sein: neu.
+            *store = SidecarStore::new(data_dir.clone());
+            match ersatz {
+                Some(e) => e,
+                None => return true,
+            }
+        }
+    };
+    if results.send(r).is_err() {
+        return false;
+    }
+    waker();
+    true
 }
 
 /// Neue Auftraege aus dem Kanal in die zwei Warteschlangen; `blockieren`:
@@ -457,7 +526,7 @@ impl IoWorker {
     pub fn new(data_dir: Option<PathBuf>, waker: Waker) -> io::Result<IoWorker> {
         let (tx, jobs) = channel::<IoJob>();
         let (results, rx) = channel::<IoResult>();
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("lumen-io".to_owned())
             .spawn(move || {
                 let mut store = SidecarStore::new(data_dir.clone());
@@ -471,29 +540,33 @@ impl IoWorker {
                     let Some(job) = eilig.pop_front().or_else(|| hinten.pop_front()) else {
                         continue;
                     };
-                    let ersatz = job.panic_result();
-                    let r = catch_unwind(AssertUnwindSafe(|| {
-                        ausfuehren(job, &mut store, data_dir.as_deref())
-                    }));
-                    let r = match r {
-                        Ok(r) => r,
-                        Err(_) => {
-                            // Zustand des Stores kann halb sein: neu.
-                            store = SidecarStore::new(data_dir.clone());
-                            match ersatz {
-                                Some(e) => e,
-                                None => continue,
+                    // Reihenfolge je Foto: wartende liegengebliebene
+                    // Begleitdateien desselben Fotos zuerst.
+                    if let Some(p) = job.sidecar_photo() {
+                        let mut vorher = Vec::new();
+                        let mut rest = VecDeque::with_capacity(hinten.len());
+                        for j in hinten.drain(..) {
+                            if j.is_pending_for(p) {
+                                vorher.push(j);
+                            } else {
+                                rest.push_back(j);
                             }
                         }
-                    };
-                    if results.send(r).is_err() {
+                        hinten = rest;
+                        for v in vorher {
+                            if !einzeln(v, &mut store, &data_dir, &results, &waker) {
+                                return;
+                            }
+                        }
+                    }
+                    if !einzeln(job, &mut store, &data_dir, &results, &waker) {
                         return;
                     }
-                    waker();
                 }
             })?;
         Ok(IoWorker {
             tx,
+            handle: std::sync::Mutex::new(Some(handle)),
             rx,
             lost: std::sync::Mutex::new(VecDeque::new()),
         })
@@ -510,6 +583,20 @@ impl IoWorker {
                 }
                 false
             }
+        }
+    }
+
+    /// Testhaken: beendet den Thread und wartet darauf (Pfad „Thread weg“).
+    #[doc(hidden)]
+    pub fn __stop_thread(&self) {
+        let _ = self.tx.send(IoJob::__Stop);
+        let h = self
+            .handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(h) = h {
+            let _ = h.join();
         }
     }
 
