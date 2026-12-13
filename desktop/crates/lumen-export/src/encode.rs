@@ -103,8 +103,13 @@ fn encode_tiff(
         dir.extend([(Tag::IccProfile, entry)]);
         d.extend_from(&dir);
         if let Some(m) = meta {
-            d.write_tag(Tag::Make, m.make.as_str()).map_err(enc)?;
-            d.write_tag(Tag::Model, m.model.as_str()).map_err(enc)?;
+            // Leere Texte fehlen (Spec „Fehlende Werte fehlen“).
+            if !m.make.is_empty() {
+                d.write_tag(Tag::Make, m.make.as_str()).map_err(enc)?;
+            }
+            if !m.model.is_empty() {
+                d.write_tag(Tag::Model, m.model.as_str()).map_err(enc)?;
+            }
             if let Some(dt) = m.captured_at.and_then(exif_datetime) {
                 d.write_tag(Tag::DateTime, dt.as_str()).map_err(enc)?;
             }

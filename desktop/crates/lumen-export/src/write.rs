@@ -34,12 +34,19 @@ pub enum ExportError {
     /// Interner Fehler des Export-Ablaufs (z. B. Thread abgestuerzt).
     #[error("internal: {0}")]
     Internal(String),
+    /// Zielname auf diesem Dateisystem zu lang oder ungueltig
+    /// (`ENAMETOOLONG`/`EINVAL`, z. B. `:` auf exFAT).
+    #[error("bad name: {0}")]
+    BadName(String),
 }
 
 fn map_io(e: &io::Error, dir: &Path) -> ExportError {
     #[cfg(unix)]
     match e.raw_os_error() {
         Some(libc::ENOSPC) => return ExportError::DiskFull,
+        Some(libc::ENAMETOOLONG) | Some(libc::EINVAL) => {
+            return ExportError::BadName(e.to_string());
+        }
         Some(libc::EACCES) | Some(libc::EROFS) | Some(libc::EPERM) => {
             return ExportError::NotWritable(dir.to_path_buf());
         }
@@ -50,6 +57,7 @@ fn map_io(e: &io::Error, dir: &Path) -> ExportError {
             ExportError::NotWritable(dir.to_path_buf())
         }
         io::ErrorKind::StorageFull => ExportError::DiskFull,
+        io::ErrorKind::InvalidFilename => ExportError::BadName(e.to_string()),
         k => ExportError::Io(k),
     }
 }
@@ -187,8 +195,10 @@ pub const STALE_TEMP_AGE: Duration = Duration::from_secs(3600);
 /// Ordner, deren alte Temp-Dateien dieser Prozess schon geraeumt hat.
 static CLEANED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
-/// Eigenes Temp-Muster `.<stamm>.<hex>.lumen-tmp` (siehe `write_new_in`);
-/// nicht das `.lumen-tmp-*` des Kamera-Imports.
+/// Eigenes Temp-Muster `.lumen-<hex>.lumen-tmp` (siehe `write_new_in`, kurz
+/// und unabhaengig vom Stamm, Review r1 EB-4) bzw. das alte
+/// `.<stamm>.<hex>.lumen-tmp` (Reste aelterer Versionen); nicht das
+/// `.lumen-tmp-*` des Kamera-Imports.
 fn is_own_temp(name: &str) -> bool {
     let Some(rest) = name
         .strip_prefix('.')
@@ -196,8 +206,11 @@ fn is_own_temp(name: &str) -> bool {
     else {
         return false;
     };
-    rest.rsplit_once('.')
-        .is_some_and(|(_, token)| !token.is_empty() && token.bytes().all(|b| b.is_ascii_hexdigit()))
+    let hex = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_hexdigit());
+    if let Some(token) = rest.strip_prefix("lumen-") {
+        return hex(token);
+    }
+    rest.rsplit_once('.').is_some_and(|(_, token)| hex(token))
 }
 
 /// Entfernt einmal je Prozess und Ordner eigene Temp-Dateien aelter als
@@ -235,7 +248,10 @@ fn clean_stale_temps(dir: &Path) {
 /// Zielordner anlegen oder vorhanden verlangen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DirMode {
-    /// Bei Bedarf anlegen (`Export/` neben dem Original).
+    /// Bei Bedarf anlegen (`Export/` neben dem Original): nur der Ordner
+    /// selbst, sein Elternordner muss bestehen, sonst `Offline` (ein
+    /// ausgehaengtes Laufwerk legt nie die Kette auf der Systemplatte an,
+    /// Review r1 EB-2).
     Create,
     /// Muss existieren (fester Ordner), sonst `TargetMissing`.
     MustExist,
@@ -257,7 +273,16 @@ pub fn write_new_in(
     mode: DirMode,
 ) -> Result<PathBuf, ExportError> {
     match mode {
-        DirMode::Create => fs::create_dir_all(dir).map_err(|e| map_io(&e, dir))?,
+        DirMode::Create => {
+            if !dir.parent().is_some_and(Path::is_dir) {
+                return Err(ExportError::Offline);
+            }
+            match fs::create_dir(dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => {}
+                Err(e) => return Err(map_io(&e, dir)),
+            }
+        }
         DirMode::MustExist => {
             if !dir.is_dir() {
                 return Err(ExportError::TargetMissing(dir.to_path_buf()));
@@ -268,7 +293,7 @@ pub fn write_new_in(
 
     let mut guard = TempGuard(None);
     let mut file = loop {
-        let tmp = dir.join(format!(".{stem}.{}.lumen-tmp", random_token()));
+        let tmp = dir.join(format!(".lumen-{}.lumen-tmp", random_token()));
         match OpenOptions::new().write(true).create_new(true).open(&tmp) {
             Ok(f) => {
                 guard.0 = Some(tmp);
@@ -357,6 +382,9 @@ mod tests {
 
     #[test]
     fn eigenes_temp_muster() {
+        assert!(is_own_temp(".lumen-1a2b.lumen-tmp"));
+        assert!(!is_own_temp(".lumen-.lumen-tmp"));
+        assert!(!is_own_temp(".lumen-zz.lumen-tmp"));
         assert!(is_own_temp(".DSC_0001.1a2b.lumen-tmp"));
         assert!(is_own_temp(".a.b.ff.lumen-tmp"));
         assert!(!is_own_temp(".lumen-tmp-0123-z.jpg"));

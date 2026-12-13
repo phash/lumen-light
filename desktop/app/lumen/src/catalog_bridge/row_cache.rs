@@ -159,9 +159,9 @@ impl RowCache {
 
     /// Erfolg (`MetaDone` Ok): der Katalog hat den Patch; Felder ohne
     /// neuere Eingabe gelten als bestaetigt.
-    pub fn confirm(&mut self, req: u64) {
+    pub fn confirm(&mut self, req: u64) -> Vec<ImageId> {
         let Some(r) = self.requests.remove(&req) else {
-            return;
+            return Vec::new();
         };
         for id in &r.ids {
             if let Some(s) = self.rows.get_mut(id) {
@@ -169,17 +169,20 @@ impl RowCache {
             }
             self.settle(*id, req);
         }
+        r.ids
     }
 
     /// Fehler (`MetaDone` Err): nur die Felder dieses Patches, fuer die
     /// keine neuere Eingabe aussteht, gehen auf den bestaetigten Stand.
-    pub fn rollback(&mut self, req: u64) {
+    /// Liefert die IDs des Patches (Graustufen-Abgleich der Texturen).
+    pub fn rollback(&mut self, req: u64) -> Vec<ImageId> {
         let Some(r) = self.requests.remove(&req) else {
-            return;
+            return Vec::new();
         };
         for id in &r.ids {
             self.settle(*id, req);
         }
+        r.ids
     }
 
     /// Ausstehende Felder mit Sequenz `req` loesen und die Anzeige aus

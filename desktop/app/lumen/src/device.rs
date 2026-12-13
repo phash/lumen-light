@@ -59,12 +59,25 @@ pub fn install_error_hook(device: &wgpu::Device) -> Arc<Mutex<Option<String>>> {
     let slot = Arc::new(Mutex::new(None));
     let ziel = Arc::clone(&slot);
     device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
-        let mut s = ziel.lock().unwrap_or_else(PoisonError::into_inner);
-        if s.is_none() {
-            *s = Some(e.to_string());
-        }
+        record_uncaptured(&ziel, &e);
     }));
     slot
+}
+
+/// Ein unbehandelter Fehler: `OutOfMemory` ist kein Geraeteverlust (das
+/// Geraet wird mit `lumen-thumb-gpu` und `lumen-export` geteilt, ein
+/// gescheiterter Hintergrundauftrag darf die App nicht neu starten; die
+/// Vordergrund-Pfade fangen ihr OOM selbst in Fehlerbereichen), nur stderr.
+/// Alles andere gilt weiter als Verlust (Review r1 APPEDITOR-13).
+pub fn record_uncaptured(slot: &Mutex<Option<String>>, e: &wgpu::Error) {
+    if matches!(e, wgpu::Error::OutOfMemory { .. }) {
+        eprintln!("{}{e}", strings::GPU_UNCAPTURED_OOM_PREFIX);
+        return;
+    }
+    let mut s = slot.lock().unwrap_or_else(PoisonError::into_inner);
+    if s.is_none() {
+        *s = Some(e.to_string());
+    }
 }
 
 /// stderr-Text und Exit-Code, wenn `run_native` keinen Adapter bzw. kein
@@ -144,6 +157,24 @@ mod tests {
         );
         a.software = false;
         assert_eq!(software_stderr(&a), None);
+    }
+
+    /// APPEDITOR-13: OOM eines Hintergrundauftrags ohne Fehlerbereich gilt
+    /// nicht als Geraeteverlust, ein Validierungsfehler weiter schon.
+    #[test]
+    fn oom_im_hintergrund_kein_neustart() {
+        let slot = Mutex::new(None);
+        let oom = wgpu::Error::OutOfMemory {
+            source: Box::new(std::io::Error::other("oom")),
+        };
+        record_uncaptured(&slot, &oom);
+        assert_eq!(*slot.lock().unwrap(), None);
+        let v = wgpu::Error::Validation {
+            source: Box::new(std::io::Error::other("v")),
+            description: "kaputt".into(),
+        };
+        record_uncaptured(&slot, &v);
+        assert!(slot.lock().unwrap().is_some());
     }
 
     #[test]

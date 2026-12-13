@@ -256,6 +256,9 @@ test_ids! {
     CARD_GROUP_ALL = "card-group-all";
     CARD_SELECTION = "card-selection";
     CARD_SPACE_WARNING = "card-space-warning";
+    /// Desktop-ID: Problem mit dem Ziel (liegt auf der Karte, A47, bzw.
+    /// Ordner nicht anlegbar).
+    CARD_TARGET_PROBLEM = "card-target-problem";
     CARD_SCAN_PROGRESS = "card-scan-progress";
     CARD_OTHER_FILES = "card-other-files";
     CARD_IMPORT_START = "card-import-start";

@@ -11,7 +11,9 @@
 //! (zuletzt benutzte Export-Werte, Spec N8 „Dialog“). Unbekannte Schluessel
 //! bleiben erhalten (privater `toml::Table`, auch in den N6-Tabellen). Eine defekte Datei (kein TOML, oder ein bekannter Schluessel
 //! mit falschem Typ) ergibt Standardwerte plus Warnung fuer stderr; das
-//! naechste Schreiben ersetzt sie.
+//! naechste Schreiben ersetzt sie. Eine nicht lesbare Datei (Rechte, E/A-Fehler,
+//! nicht `NotFound`) ergibt ebenfalls Standardwerte, wird in dieser Sitzung aber
+//! nie beschrieben (`load_checked`, Review r1 APPEDITOR-10).
 
 use std::collections::BTreeMap;
 use std::io;
@@ -630,17 +632,30 @@ impl Settings {
     /// Liest die Einstellungen. `None` oder fehlende Datei: Standard ohne
     /// Warnung. Unlesbar oder defekt: Standard plus Warnung fuer stderr.
     pub fn load(path: Option<&Path>) -> (Settings, Option<String>) {
+        let (s, w, _) = Settings::load_checked(path);
+        (s, w)
+    }
+
+    /// Wie `load`, dazu: darf die Datei in dieser Sitzung geschrieben
+    /// werden? `false` nur bei einem Lesefehler ausser `NotFound` (die
+    /// intakte Datei samt unbekannter Schluessel bliebe sonst nicht erhalten).
+    pub fn load_checked(path: Option<&Path>) -> (Settings, Option<String>, bool) {
         let Some(path) = path else {
-            return (Settings::default(), None);
+            return (Settings::default(), None, true);
         };
         let text = match std::fs::read_to_string(path) {
             Ok(t) => t,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return (Settings::default(), None),
-            Err(e) => return (Settings::default(), Some(warning(path, &e.to_string()))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return (Settings::default(), None, true);
+            }
+            Err(e) => {
+                let w = warning_with(strings::SETTINGS_UNREADABLE_PREFIX, path, &e.to_string());
+                return (Settings::default(), Some(w), false);
+            }
         };
         match Settings::from_toml(&text) {
-            Ok(s) => (s, None),
-            Err(e) => (Settings::default(), Some(warning(path, &e))),
+            Ok(s) => (s, None, true),
+            Err(e) => (Settings::default(), Some(warning(path, &e)), true),
         }
     }
 
@@ -731,9 +746,13 @@ impl Settings {
 }
 
 fn warning(path: &Path, detail: &str) -> String {
+    warning_with(strings::SETTINGS_DEFECT_PREFIX, path, detail)
+}
+
+fn warning_with(prefix: &str, path: &Path, detail: &str) -> String {
     format!(
         "{}{}{}{}{}",
-        strings::SETTINGS_DEFECT_PREFIX,
+        prefix,
         path.display(),
         strings::DETAILS_PREFIX,
         detail,

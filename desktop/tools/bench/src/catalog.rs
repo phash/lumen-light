@@ -1281,6 +1281,12 @@ fn g3b_fehler(v: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Fehlertext der kalten Phase zu G3 (`g3_error`: Kacheln bis zum
+/// Bildschirm-Timeout ohne Vorschaubild; Review r1 EB-3): FEHLER, kein Gruen.
+fn g3_fehler(v: &Value) -> Option<String> {
+    v.get("g3_error").and_then(Value::as_str).map(str::to_owned)
+}
+
 /// Kalter Katalog fuer G3: Kopie von `cat10k` mit leerem Cache und allen
 /// Bildern in `meta_state='pending'` (Zustand nach Phase 1 eines Imports);
 /// beim Start setzt der Katalog Phase 2 fort, sichtbare Bilder zuerst.
@@ -1519,6 +1525,9 @@ fn app_phasen(
         Ok(dir) => {
             if let Some(v) = phase("cold", &dir, notiere) {
                 r.thumb_visible_p95_ms = feld(&v, "thumb_visible_p95_ms");
+                if let Some(e) = g3_fehler(&v) {
+                    notiere("G3", e);
+                }
             }
         }
         Err(e) => notiere("cold", e),
@@ -1760,6 +1769,16 @@ mod tests {
         );
         assert_eq!(g3b_fehler(&json!({ "g3b_error": null })), None);
         assert_eq!(g3b_fehler(&json!({ "thumb_cached_p95_ms": 18.0 })), None);
+    }
+
+    /// EB-3: haengende Kacheln der kalten Phase (`g3_error`) werden unter G3
+    /// notiert (FEHLER), ohne Feld nichts.
+    #[test]
+    fn g3_fehler_der_kalten_phase_notiert() {
+        let v = json!({ "thumb_visible_p95_ms": 300.0, "g3_error": "G3: 2 Kacheln" });
+        assert_eq!(g3_fehler(&v).as_deref(), Some("G3: 2 Kacheln"));
+        assert_eq!(g3_fehler(&json!({ "g3_error": null })), None);
+        assert_eq!(g3_fehler(&json!({ "thumb_visible_p95_ms": 1.0 })), None);
     }
 
     #[test]

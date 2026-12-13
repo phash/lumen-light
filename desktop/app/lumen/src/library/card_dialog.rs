@@ -47,6 +47,12 @@ pub struct CardDialog {
     pub free: FreeSpace,
     /// Kennung der ausstehenden `free_space`-Anfrage.
     pub free_req: Option<u64>,
+    /// Ziel liegt auf einer Karte (die App prueft kanonisch gegen alle
+    /// erkannten Karten, A47): Hinweis, Importieren aus.
+    pub target_on_card: bool,
+    /// Zielordner nicht anlegbar (`set_photo_root` scheiterte): Text im
+    /// Dialog, Importieren aus bis zum naechsten Ziel.
+    pub target_error: Option<String>,
 }
 
 impl CardDialog {
@@ -60,6 +66,8 @@ impl CardDialog {
             selected: BTreeSet::new(),
             free: FreeSpace::Pending,
             free_req: None,
+            target_on_card: false,
+            target_error: None,
         }
     }
 
@@ -81,8 +89,30 @@ impl CardDialog {
     /// Neues Ziel: Platz bis zur Antwort auf `req` unbekannt.
     pub fn set_target(&mut self, target: PathBuf, req: u64) {
         self.target = target;
+        self.target_on_card = false;
+        self.target_error = None;
         self.free = FreeSpace::Pending;
         self.free_req = Some(req);
+    }
+
+    /// Gewaehltes Ziel liegt auf einer Karte: zeigen, aber nichts
+    /// erfragen und nicht importieren (A47).
+    pub fn reject_target(&mut self, target: PathBuf) {
+        self.target = target;
+        self.target_on_card = true;
+        self.target_error = None;
+        self.free = FreeSpace::Known(None);
+        self.free_req = None;
+    }
+
+    /// Ziel brauchbar: nicht leer, absolut, nicht auf der Karte (lexikalisch
+    /// gegen die eigene Karte, kanonisch ueber `target_on_card`).
+    pub fn target_ok(&self) -> bool {
+        !self.target.as_os_str().is_empty()
+            && self.target.is_absolute()
+            && !self.target_on_card
+            && self.target_error.is_none()
+            && !self.target.starts_with(&self.card.root)
     }
 
     /// Antwort auf `free_space`; andere Kennungen zaehlen nicht.
@@ -146,7 +176,7 @@ impl CardDialog {
 
     /// „Importieren“ moeglich?
     pub fn can_start(&self) -> bool {
-        self.scan.is_some() && !self.selected.is_empty() && self.space_ok()
+        self.target_ok() && self.scan.is_some() && !self.selected.is_empty() && self.space_ok()
     }
 }
 
@@ -440,6 +470,19 @@ pub fn show(ctx: &egui::Context, d: &CardDialog) -> Option<CardAction> {
                         out = Some(CardAction::ChangeTarget);
                     }
                 });
+                if d.target_on_card || d.target.starts_with(&d.card.root) {
+                    label(
+                        ui,
+                        RichText::new(strings::CARD_TARGET_ON_CARD).color(theme::RED_300),
+                        ids::CARD_TARGET_PROBLEM,
+                    );
+                } else if let Some(t) = &d.target_error {
+                    label(
+                        ui,
+                        RichText::new(t).color(theme::RED_300),
+                        ids::CARD_TARGET_PROBLEM,
+                    );
+                }
                 ui.label(
                     RichText::new(strings::CARD_FOLDER_PATTERN)
                         .small()

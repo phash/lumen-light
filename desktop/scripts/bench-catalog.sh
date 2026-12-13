@@ -18,7 +18,9 @@
 # Ergebnisdateien: /tmp/n6-catalog-bench-<i>.json (zaehlend) und
 # /tmp/n6-catalog-bench-rot-<i>.json, zu Beginn geloescht.
 # `$LUMEN_BENCH_DATA/target/` wird nach jedem Lauf und beim Abbruch geleert.
-# Ein roter Lauf bricht nicht ab: jeder Exit-Code wird ausgegeben.
+# Ein roter Lauf bricht nicht ab: jeder Exit-Code wird ausgegeben. Exit-Code
+# des Skripts: 0 = alle Laeufe gruen (ggf. nach Wiederholung), 1 = mindestens
+# ein Lauf auch in der Wiederholung rot (Review r1 EB-8), 3 = UNGUELTIG.
 set -u
 
 DESKTOP="$(cd "$(dirname "$0")/.." && pwd)"
@@ -48,6 +50,7 @@ lauf() {
     cargo run --release -p lumen-bench -- catalog --gate "$PROFIL" --out "$1"
 }
 
+rot=0
 for i in $(seq 1 "$RUNS"); do
     lauf "/tmp/n6-catalog-bench-$i.json"
     rc=$?
@@ -59,6 +62,9 @@ for i in $(seq 1 "$RUNS"); do
         rc=$?
         echo "[bench-catalog] Lauf $i Wiederholung: exit $rc ($([ "$rc" -eq 0 ] && echo 'gruen, erster Lauf zaehlt nicht' || echo 'wieder rot, zaehlt rot'))"
         leeren
+        if [ "$rc" -ne 0 ]; then
+            rot=$((rot + 1))
+        fi
     fi
 done
 
@@ -167,3 +173,10 @@ for pfad in sys.argv[1:]:
     )
     print(f"[bench-catalog] wiederholt {os.path.basename(pfad)}: Fehler={l.get('failures')} {werte}")
 PY
+
+if [ "$rot" -gt 0 ]; then
+    echo "[bench-catalog] ROT: $rot von $RUNS Laeufen auch in der Wiederholung rot"
+    exit 1
+fi
+echo "[bench-catalog] alle $RUNS Laeufe gruen"
+exit 0

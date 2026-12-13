@@ -6,9 +6,11 @@
 //! existiert, sonst der 400er-BLOB; dekodieren, per Box-Filter auf die
 //! Anzeigegroesse verkleinern (nie vergroessern), RGBA8 an `logic()`.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
 use lumen_catalog::thumbs::{THUMB_EDGE, THUMB_PREVIEW_EDGE, ThumbEntry};
@@ -59,24 +61,42 @@ struct Request {
 
 enum Answer {
     Loaded(ThumbLoaded),
+    /// Kein Eintrag im Cache (bzw. nicht dekodierbar): Platzhalter.
     Missing(ImageId),
+    /// Cache-Datei nicht lesbar: spaeter erneut versuchen.
+    Unavailable(ImageId),
+    /// Verworfen (ausserhalb von Sicht und Vorlauf).
+    Dropped(ImageId),
 }
+
+/// Gemeinsamer Filter der Threads: nur diese Bilder laden (`None` = alle).
+type Keep = Arc<Mutex<Option<HashSet<ImageId>>>>;
 
 pub struct ThumbIo {
     tx: Option<Sender<Request>>,
     loaded: Receiver<ThumbLoaded>,
     missing: Receiver<ImageId>,
+    retry: Receiver<ImageId>,
+    dropped: Receiver<ImageId>,
+    keep: Keep,
+    /// `Drop`: wartende Auftraege nicht mehr abarbeiten.
+    stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
 }
 
 impl ThumbIo {
     /// Startet die Threads; die Cache-Datei wird erst beim ersten Auftrag
-    /// geoeffnet (und nach einem Fehler beim naechsten erneut versucht).
+    /// geoeffnet (und nach einem Fehler beim naechsten erneut versucht; der
+    /// gescheiterte Auftrag kommt ueber `try_recv_retry` zurueck).
     pub fn new(db: PathBuf, waker: Waker) -> ThumbIo {
         let (tx, rx) = mpsc::channel::<Request>();
         let rx = Arc::new(Mutex::new(rx));
         let (loaded_tx, loaded) = mpsc::channel();
         let (missing_tx, missing) = mpsc::channel();
+        let (retry_tx, retry) = mpsc::channel();
+        let (dropped_tx, dropped) = mpsc::channel();
+        let keep: Keep = Arc::new(Mutex::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
         let mut threads = Vec::with_capacity(THREADS);
         for i in 0..THREADS {
             let rx = Arc::clone(&rx);
@@ -84,6 +104,10 @@ impl ThumbIo {
             let waker = Arc::clone(&waker);
             let loaded_tx = loaded_tx.clone();
             let missing_tx = missing_tx.clone();
+            let retry_tx = retry_tx.clone();
+            let dropped_tx = dropped_tx.clone();
+            let keep = Arc::clone(&keep);
+            let stop = Arc::clone(&stop);
             let h = std::thread::Builder::new()
                 .name(format!("lumen-thumb-io-{i}"))
                 .spawn(move || {
@@ -96,16 +120,30 @@ impl ThumbIo {
                         let Ok(req) = req else {
                             return;
                         };
-                        if reader.is_none() {
-                            reader = ThumbCache::open_reader(&db).ok();
+                        if stop.load(Ordering::Relaxed) {
+                            return;
                         }
-                        let answer = match reader.as_ref() {
-                            Some(r) => load(r, req.id, req.size_px),
-                            None => Answer::Missing(req.id),
+                        let gewollt = keep
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .as_ref()
+                            .is_none_or(|k| k.contains(&req.id));
+                        let answer = if !gewollt {
+                            Answer::Dropped(req.id)
+                        } else {
+                            if reader.is_none() {
+                                reader = ThumbCache::open_reader(&db).ok();
+                            }
+                            match reader.as_ref() {
+                                Some(r) => load(r, req.id, req.size_px),
+                                None => Answer::Unavailable(req.id),
+                            }
                         };
                         let sent = match answer {
                             Answer::Loaded(l) => loaded_tx.send(l).is_ok(),
                             Answer::Missing(id) => missing_tx.send(id).is_ok(),
+                            Answer::Unavailable(id) => retry_tx.send(id).is_ok(),
+                            Answer::Dropped(id) => dropped_tx.send(id).is_ok(),
                         };
                         if !sent {
                             return;
@@ -122,8 +160,19 @@ impl ThumbIo {
             tx: Some(tx),
             loaded,
             missing,
+            retry,
+            dropped,
+            keep,
+            stop,
             threads,
         }
+    }
+
+    /// Nur noch Auftraege fuer diese Bilder laden (Sicht und Vorlauf);
+    /// andere werden verworfen und ueber `try_recv_dropped` gemeldet.
+    /// `None` = alle laden.
+    pub fn keep_only(&self, ids: Option<HashSet<ImageId>>) {
+        *self.keep.lock().unwrap_or_else(PoisonError::into_inner) = ids;
     }
 
     /// Vorschaubild fuer eine Kachel mit `size_px_device` Geraetepixeln
@@ -141,14 +190,27 @@ impl ThumbIo {
         self.loaded.try_recv().ok()
     }
 
-    /// Bild ohne Eintrag im Cache (bzw. Cache nicht lesbar): Platzhalter.
+    /// Bild ohne Eintrag im Cache: Platzhalter.
     pub fn try_recv_missing(&self) -> Option<ImageId> {
         self.missing.try_recv().ok()
+    }
+
+    /// Cache-Datei nicht lesbar (noch nicht da, gesperrt): spaeter erneut.
+    pub fn try_recv_retry(&self) -> Option<ImageId> {
+        self.retry.try_recv().ok()
+    }
+
+    /// Auftrag verworfen (`keep_only`).
+    pub fn try_recv_dropped(&self) -> Option<ImageId> {
+        self.dropped.try_recv().ok()
     }
 }
 
 impl Drop for ThumbIo {
+    /// Wartet nur auf die gerade laufenden Auftraege, nicht auf den
+    /// Rueckstand (Beenden, Katalog neu).
     fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
         self.tx = None;
         for h in self.threads.drain(..) {
             let _ = h.join();

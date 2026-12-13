@@ -47,10 +47,16 @@ desktop_ci() {
         # Katalog-Gates G1-G10 (N6 Task 21), --quick: G5 mit 1 000 Bildern; Bench-Daten
         # unter ~/work/lumen-bench-data (idempotent, nie tmpfs), lumen-bench startet das
         # Release-Binary lumen je App-Phase (LUMEN_DIAG=library, ohne Fenster).
+        # Ergebnisdatei per mktemp (parallele tb-ci-Laeufe, Review r1 EB-9), danach weg.
         bash "$ROOT/desktop/scripts/catalog-corpus.sh" || return 1
+        local katalog_json
+        katalog_json="$(mktemp "${TMPDIR:-/tmp}/lumen-catalog-bench.XXXXXXXX.json")" || return 1
         (cd "$ROOT/desktop" && cargo build --release -p lumen -p lumen-bench &&
             cargo run --release -p lumen-bench -- catalog --gate testbox --quick \
-                --out /tmp/lumen-catalog-bench.json) || return 1
+                --out "$katalog_json")
+        local rc=$?
+        rm -f "$katalog_json"
+        [ "$rc" -eq 0 ] || return 1
     fi
 }
 

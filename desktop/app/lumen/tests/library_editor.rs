@@ -942,3 +942,95 @@ fn pending_writes_defekte_datei_unberuehrt() {
         0
     );
 }
+
+// ----- Review r1 APPEDITOR-11: Neustart behaelt den Katalog-Kontext -----
+
+type Aufrufe = Arc<Mutex<Vec<(Vec<std::ffi::OsString>, Vec<(String, String)>)>>>;
+
+struct MerkSpawner(Aufrufe);
+
+impl lumen::app::RestartSpawner for MerkSpawner {
+    fn spawn(&self, args: &[std::ffi::OsString], env: &[(String, String)]) -> std::io::Result<()> {
+        self.0.lock().unwrap().push((args.to_vec(), env.to_vec()));
+        Ok(())
+    }
+}
+
+fn mit_spawner(a: &Aufrufe) -> L {
+    let a = Arc::clone(a);
+    bibliothek_mit(
+        3,
+        Aufbau {
+            deps: Box::new(move |d| d.restart_spawner = Some(Box::new(MerkSpawner(a)))),
+            ..Aufbau::default()
+        },
+    )
+}
+
+/// Katalog-Bild im Editor: der Neustart bekommt die ID, nicht den Pfad.
+#[test]
+fn neustart_katalogbild_behaelt_id() {
+    let aufrufe: Aufrufe = Arc::default();
+    let mut l = mit_spawner(&aufrufe);
+    l.app().open_catalog_image(ImageId(2));
+    l.laufen(3);
+    l.app().dispatch(cmd::VIEW_EDITOR);
+    l.laufen(1);
+    assert_eq!(l.a().session().and_then(|s| s.image_id), Some(ImageId(2)));
+    l.render.set_lost("Geraet weg".into());
+    l.step();
+    let v = aufrufe.lock().unwrap().clone();
+    assert_eq!(v.len(), 1);
+    assert!(v[0].0.is_empty(), "kein Pfad: {:?}", v[0].0);
+    assert!(
+        v[0].1
+            .contains(&("LUMEN_RESTART_IMAGE_ID".to_owned(), "2".to_owned())),
+        "{:?}",
+        v[0].1
+    );
+}
+
+/// Bibliothek offen: der Neustart startet wieder in der Bibliothek.
+#[test]
+fn neustart_bibliothek_bleibt_bibliothek() {
+    let aufrufe: Aufrufe = Arc::default();
+    let mut l = mit_spawner(&aufrufe);
+    l.render.set_lost("Geraet weg".into());
+    l.step();
+    let v = aufrufe.lock().unwrap().clone();
+    assert_eq!(v.len(), 1);
+    assert!(v[0].0.is_empty());
+    assert!(
+        v[0].1
+            .contains(&("LUMEN_RESTART_VIEW".to_owned(), "library".to_owned())),
+        "{:?}",
+        v[0].1
+    );
+}
+
+/// Start nach einem Neustart mit Katalog-Bild: es wird geoeffnet, sobald
+/// der Katalog offen ist.
+#[test]
+fn start_nach_neustart_oeffnet_katalogbild() {
+    let mut l = bibliothek_mit(
+        3,
+        Aufbau {
+            deps: Box::new(|d| {
+                d.restarted = Some(1);
+                d.restart_view = lumen::lifecycle::RestartView {
+                    image_id: Some(3),
+                    library: false,
+                };
+            }),
+            ..Aufbau::default()
+        },
+    );
+    l.laufen(3);
+    assert_eq!(l.a().session().and_then(|s| s.image_id), Some(ImageId(3)));
+    assert!(
+        l.fake
+            .calls()
+            .iter()
+            .any(|c| matches!(c, Call::LoadEdit(ImageId(3), _)))
+    );
+}

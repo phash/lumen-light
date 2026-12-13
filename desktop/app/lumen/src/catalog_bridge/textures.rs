@@ -111,6 +111,19 @@ impl<T> TextureLru<T> {
         self.queue.len()
     }
 
+    /// Wartende Uploads ausserhalb von `keep` verwerfen; liefert deren IDs.
+    pub fn retain_queued(&mut self, keep: &HashSet<ImageId>) -> Vec<ImageId> {
+        let mut weg = Vec::new();
+        self.queue.retain(|(l, _)| {
+            let bleibt = keep.contains(&l.id);
+            if !bleibt {
+                weg.push(l.id);
+            }
+            bleibt
+        });
+        weg
+    }
+
     /// Geladenes Vorschaubild zum Hochladen einreihen; ein wartendes fuer
     /// dasselbe Bild wird ersetzt. `grey` = abgelehnt.
     pub fn queue(&mut self, l: ThumbLoaded, grey: bool) {

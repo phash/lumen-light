@@ -370,8 +370,12 @@ ui_strings! {
     DEVICE_LOST_NO_RESTART_PREFIX = "Lumen konnte nach einem Grafikfehler nicht neu starten. Ursache: ";
     /// Fehlerseite nach dem zweiten Neustart in 60 s, danach die Ursache.
     DEVICE_LOST_GIVE_UP_PREFIX = "Lumen ist nach einem Grafikfehler schon einmal neu gestartet und startet nicht erneut. Ursache: ";
+    /// stderr bei unbehandeltem GPU-Speichermangel (kein Neustart), danach die Ursache.
+    GPU_UNCAPTURED_OOM_PREFIX = "GPU-Speicher reichte für einen Auftrag nicht: ";
     /// stderr bei defekter settings.toml, danach die Ursache.
     SETTINGS_DEFECT_PREFIX = "Einstellungen sind beschädigt und werden beim nächsten Speichern ersetzt: ";
+    /// stderr bei nicht lesbarer settings.toml (Rechte, E/A-Fehler), danach die Ursache.
+    SETTINGS_UNREADABLE_PREFIX = "Einstellungen konnten nicht gelesen werden; in dieser Sitzung wird nichts gespeichert: ";
     /// stderr, wenn settings.toml nicht geschrieben werden kann, danach die Ursache.
     SETTINGS_WRITE_FAILED_PREFIX = "Einstellungen konnten nicht gespeichert werden: ";
 
@@ -495,6 +499,7 @@ ui_strings! {
     THUMB_OTHER = "BILD";
     /// „Änderung nicht gespeichert: <Grund>“ (`library-error`).
     META_SAVE_FAILED_PREFIX = "Änderung nicht gespeichert: ";
+    REMOVE_FAILED_PREFIX = "Entfernen aus dem Katalog fehlgeschlagen: ";
     /// Positionsansage „Bild 312 von 10 412“: Teile.
     POSITION_PREFIX = "Bild ";
     POSITION_MIDDLE = " von ";
@@ -715,6 +720,8 @@ ui_strings! {
     CARD_FREE_PENDING = "…";
     CARD_FREE_UNKNOWN = "unbekannt";
     CARD_SPACE_WARNING = "Am Ziel ist nicht genug Platz frei.";
+    CARD_TARGET_ON_CARD = "Der Zielordner liegt auf der Speicherkarte. Bitte einen Ordner auf einem anderen Laufwerk wählen.";
+    CARD_TARGET_FAILED_PREFIX = "Zielordner nicht anlegbar: ";
     /// „Aufnahmedaten werden gelesen“ + „ … “ + „312“ + „ von “ + „1 234“.
     CARD_SCAN_LABEL = "Aufnahmedaten werden gelesen";
     CARD_SCAN_DOTS = " … ";
@@ -811,6 +818,8 @@ ui_strings! {
     EXPORT_ERR_GPU = "Grafikfehler";
     EXPORT_ERR_CANCELLED = "Abgebrochen";
     EXPORT_ERR_INTERNAL = "Interner Fehler";
+    /// Zielname zu lang oder auf dem Ziel-Dateisystem ungueltig (ENAMETOOLONG/EINVAL).
+    EXPORT_ERR_BAD_NAME = "Dateiname ist für das Ziel zu lang oder ungültig";
     /// Detail zu `EXPORT_ERR_INTERNAL`, wenn der Export-Thread abstuerzt.
     EXPORT_ERR_THREAD_PANIC = "Export-Thread abgestürzt";
 }
