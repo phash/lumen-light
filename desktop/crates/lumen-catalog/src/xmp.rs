@@ -1049,13 +1049,15 @@ pub(crate) fn locate(
     n.is_file().then_some(n)
 }
 
-/// Liest eine XMP-Datei (Groesse, mtime, Inhalt). `None` = weg. Gelesen wird
-/// nur eine regulaere Datei ohne Symlink und ohne an einem FIFO zu haengen
-/// (`lumen_sidecar::read_regular`, CATB-5); sonst bleibt `meta` leer
-/// (unerwartet, nie angewandt).
+/// Liest eine XMP-Datei (Groesse, mtime, Inhalt). `None` = weg. Ein Symlink
+/// wird zum Lesen verfolgt (CATB-5 r2: als Link abgelegte XMP-Dateien galten
+/// frueher als gelesen und angewandt); das Ziel muss eine regulaere Datei
+/// sein, ein FIFO haengt nicht (`lumen_sidecar::read_regular_follow`), sonst
+/// bleibt `meta` leer (unerwartet, nie angewandt). Ersetzt wird ein Link nie
+/// (`run_write`). mtime = die des Ziels (wie `check`).
 pub(crate) fn read_file(path: &Path) -> Option<(XmpRead, Vec<u8>)> {
     let name = path.file_name()?.to_str()?.to_owned();
-    let (bytes, mtime_ns) = match lumen_sidecar::read_regular(path, XMP_MAX_BYTES)? {
+    let (bytes, mtime_ns) = match lumen_sidecar::read_regular_follow(path, XMP_MAX_BYTES)? {
         Ok((b, m)) => (Some(b), crate::walk::mtime_ns(&m)),
         Err(_) => (
             None,
@@ -1296,9 +1298,12 @@ pub(crate) fn run_write_with(
             conflict.set(true);
             return Err(std::io::Error::other("XMP inzwischen fremd geaendert"));
         }
-        // Rechte der alten Datei behalten (geteilte Ordner, CATB-6).
+        // Rechte der alten Datei behalten (geteilte Ordner, CATB-6), nur
+        // nach Moeglichkeit: lehnt das Dateisystem `chmod` ab (sshfs ohne
+        // SETSTAT, vfat), wird trotzdem geschrieben, sonst wuerde jede
+        // Bewertung als „nicht beschreibbar“ verworfen (CATB-6 r2).
         if let Some(p) = &perms {
-            std::fs::set_permissions(tmp, p.clone())?;
+            let _ = copy_permissions(tmp, p);
         }
         own.announce(target.clone(), len, sha, crate::writer::now_ms());
         Ok(())
@@ -1315,6 +1320,16 @@ pub(crate) fn run_write_with(
         Err(e) if lumen_sidecar::is_readonly_error(&e) => XmpOutcome::Unwritable,
         Err(_) => XmpOutcome::Retry,
     }
+}
+
+/// Rechte auf die Temp-Datei uebertragen. Testnaht: `FAIL_PERMS` laesst den
+/// Aufruf mit `PermissionDenied` scheitern.
+fn copy_permissions(tmp: &Path, p: &std::fs::Permissions) -> std::io::Result<()> {
+    #[cfg(test)]
+    if tests::FAIL_PERMS.with(std::cell::Cell::get) {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    std::fs::set_permissions(tmp, p.clone())
 }
 
 /// Ein Ziel des XMP-Abgleichs (vom Writer: eingehaengt, nicht fehlend).
@@ -1348,9 +1363,11 @@ pub(crate) fn check(
         };
         // Erst Name + mtime: unveraenderte Dateien nie lesen und hashen
         // (CATB-1, jeder Abgleich schickt alle XMP eines Ordners).
+        // mtime des Link-Ziels wie in `read_file` (sonst wuerde ein
+        // verlinktes XMP bei jedem Abgleich neu gelesen).
         let (Some(fname), Ok(m)) = (
             path.file_name().and_then(|n| n.to_str()),
-            std::fs::symlink_metadata(&path),
+            std::fs::metadata(&path),
         ) else {
             continue;
         };
@@ -1392,6 +1409,11 @@ pub(crate) fn check(
 mod tests {
     use super::*;
 
+    thread_local! {
+        /// `copy_permissions` scheitert (CATB-6 r2).
+        pub(super) static FAIL_PERMS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
     #[test]
     fn wire_rundreise() {
         for l in [LabelLang::De, LabelLang::En] {
@@ -1427,6 +1449,7 @@ mod tests {
 
 #[cfg(test)]
 mod review_tests {
+    use super::tests::FAIL_PERMS;
     use super::*;
 
     struct Dir(PathBuf);
@@ -1544,18 +1567,36 @@ mod review_tests {
         assert_eq!(mode, 0o600);
     }
 
-    /// CATB-5: ein Symlink wird beim Lesen nicht verfolgt, ein FIFO haengt
-    /// nicht; beides gilt als unerwartet (nie angewandt).
+    /// CATB-6 r2: lehnt das Dateisystem das Uebertragen der Rechte ab, wird
+    /// trotzdem geschrieben (nicht „nicht beschreibbar“).
+    #[test]
+    fn rechte_nicht_uebertragbar_trotzdem_geschrieben() {
+        let d = Dir::new("rechte-fehlschlag");
+        let photo = d.0.join("A.NEF");
+        std::fs::write(&photo, b"raw").unwrap();
+        let ziel = d.0.join("A.xmp");
+        std::fs::write(&ziel, xmp(1, "+0.50")).unwrap();
+        FAIL_PERMS.with(|f| f.set(true));
+        let out = run_write(&task(photo), &OwnWrites::new(), &AtomicBool::new(true));
+        FAIL_PERMS.with(|f| f.set(false));
+        assert!(matches!(out, XmpOutcome::Written { .. }), "{out:?}");
+        let b = std::fs::read(&ziel).unwrap();
+        assert_eq!(read_xmp(&b).unwrap().rating, Some(4));
+    }
+
+    /// CATB-5: ein Symlink wird beim Lesen verfolgt (r2: verlinkte XMP-
+    /// Dateien werden wieder gelesen), ein FIFO haengt nicht und gilt als
+    /// unerwartet (nie angewandt); ein Link auf einen FIFO ebenso.
     #[cfg(unix)]
     #[test]
-    fn xmp_lesen_folgt_keinem_link_und_haengt_nicht() {
+    fn xmp_lesen_folgt_link_und_haengt_nicht() {
         use std::os::unix::ffi::OsStrExt;
         let d = Dir::new("lesen");
         std::fs::write(d.0.join("echt.xmp"), xmp(3, "0")).unwrap();
         let link = d.0.join("A.xmp");
         std::os::unix::fs::symlink(d.0.join("echt.xmp"), &link).unwrap();
         let (r, _) = read_file(&link).unwrap();
-        assert_eq!(r.meta, None);
+        assert_eq!(r.meta.and_then(|m| m.rating), Some(3));
         let fifo = d.0.join("B.xmp");
         let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
         // SAFETY: gueltiger C-String.
@@ -1568,6 +1609,17 @@ mod review_tests {
         let r = rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("FIFO haengt");
+        assert_eq!(r, Some(None));
+        // Link auf den FIFO: verfolgt, haengt trotzdem nicht.
+        let fifo_link = d.0.join("C.xmp");
+        std::os::unix::fs::symlink(&fifo, &fifo_link).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_file(&fifo_link).map(|(r, _)| r.meta));
+        });
+        let r = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("Link auf FIFO haengt");
         assert_eq!(r, Some(None));
     }
 

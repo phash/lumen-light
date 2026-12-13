@@ -17,6 +17,11 @@ pub enum WriteError {
     /// Ordner nicht beschreibbar und kein Datenordner zum Ausweichen.
     #[error("Ordner nicht beschreibbar und kein Ausweichordner vorhanden")]
     NoFallbackDir,
+    /// Bearbeitungsstand ungueltig (nicht endlich, ausserhalb des Bereichs):
+    /// nichts geschrieben, keine Datei angefasst. Eine Wiederholung mit
+    /// demselben Stand scheitert wieder (CORE-2, Ruling).
+    #[error("Bearbeitungsstand ungültig, nicht gespeichert: {0}")]
+    Invalid(#[from] lumen_core::validate::ValidationError),
     /// Echter E/A-Fehler (voll, Netz weg, ...): Wiederholung beim Aufrufer.
     #[error(transparent)]
     Io(#[from] io::Error),

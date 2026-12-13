@@ -560,6 +560,48 @@ fn schreibgeschuetzt_nur_zaehler() {
     eprintln!("SKIP schreibgeschuetzt_nur_zaehler (Windows)");
 }
 
+/// CATB-5 r2: eine als Symlink abgelegte `<base>.xmp` wird beim Import
+/// gelesen und angewandt; beim Setzen der Sterne bleibt der Link ein Link
+/// und sein Ziel unveraendert (nie ersetzt, nur Zaehler).
+#[cfg(unix)]
+#[test]
+fn xmp_symlink_wird_gelesen_aber_nicht_ersetzt() {
+    let t = TempDir::new("xmp-link");
+    let root = t.0.join("fotos");
+    fotos(&root, &["DSC.NEF"]);
+    let ablage = t.0.join("xmp");
+    std::fs::create_dir_all(&ablage).unwrap();
+    let ziel = ablage.join("DSC.xmp");
+    std::fs::write(&ziel, xmp_mit(4, "")).unwrap();
+    let link = root.join("DSC.xmp");
+    std::os::unix::fs::symlink(&ziel, &link).unwrap();
+    let (cat, _fake, mut rest) = katalog(&t, Vec::new());
+    import(&cat, &mut rest, &root);
+    assert_eq!(meta(&t.paths(), "DSC.NEF").0, 4, "Bewertung aus dem Link");
+    // Unveraendert: der Abgleich liest das verlinkte XMP nicht erneut.
+    let a = id_von(&t.paths(), "DSC.NEF");
+    let gelesen = cat.__xmp_stats().files_read;
+    cat.__check_xmp(vec![a]);
+    assert_eq!(cat.__xmp_stats().files_read, gelesen);
+    setze(&cat, &mut rest, a, sterne(2));
+    warte_db(&cat, &mut rest, || cat.__xmp_stats().unexpected == 1);
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(std::fs::read(&ziel).unwrap(), xmp_mit(4, ""));
+    assert_eq!(meta(&t.paths(), "DSC.NEF").0, 2);
+    cat.shutdown();
+}
+
+#[cfg(windows)]
+#[test]
+fn xmp_symlink_wird_gelesen_aber_nicht_ersetzt() {
+    eprintln!("SKIP xmp_symlink_wird_gelesen_aber_nicht_ersetzt (Windows)");
+}
+
 /// Alle `.xmp` unter einem Ordner.
 fn walk_xmp(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
