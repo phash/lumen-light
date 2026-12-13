@@ -127,7 +127,11 @@ fn entprellt_eine_sekunde() {
     assert!(!p.exists());
     uhr.advance(1);
     assert_eq!(uhr.now(), 11_500);
-    assert!(w.tick().unwrap(), "nach 1000 ms nicht geschrieben");
+    assert!(w.tick().unwrap(), "nach 1000 ms nicht abgegeben");
+    assert!(
+        w.wait_idle(Duration::from_secs(10)),
+        "lumen-settings fertig"
+    );
     assert_eq!(w.writes(), 1);
     assert!(!w.pending());
     let (geladen, _) = Settings::load(Some(&p));
@@ -149,6 +153,71 @@ fn entprellt_eine_sekunde() {
         .map(|e| e.unwrap().path())
         .collect();
     assert_eq!(rest, std::slice::from_ref(&p));
+}
+
+/// R2-APPEDITOR-6: `tick` (UI-Thread) gibt nur ab; das Schreiben mit
+/// fsync laeuft auf `lumen-settings`. `flush_now` wartet und schreibt den
+/// neuesten Stand.
+#[test]
+fn schreiben_blockiert_tick_nicht() {
+    let dir = TempDir::new("settings-thread");
+    let p = dir.join("settings.toml");
+    let uhr = Arc::new(FakeClock::new(0));
+    let mut w = SettingsWriter::new(Some(p.clone()), uhr.clone());
+    w.__set_write_delay(500);
+    let mut s = Settings::default();
+    s.set_section("builtin.hsl", true);
+    w.changed(&s);
+    uhr.advance(1_000);
+    let t0 = std::time::Instant::now();
+    assert!(w.tick().unwrap());
+    let dauer = t0.elapsed();
+    assert!(
+        dauer < Duration::from_millis(100),
+        "tick blockierte {dauer:?}"
+    );
+    // Neuerer Stand, sofort beim Beenden: gewinnt.
+    s.single_key_shortcuts = false;
+    w.changed(&s);
+    w.flush_now().unwrap();
+    assert!(!w.pending());
+    assert_eq!(Settings::load(Some(&p)).0, s);
+    // Der aeltere Hintergrund-Stand ueberholt ihn nicht mehr.
+    assert!(w.wait_idle(Duration::from_secs(10)));
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(Settings::load(Some(&p)).0, s);
+}
+
+/// R2-APPEDITOR-3: ungueltiges UTF-8 ist defekt, nicht unlesbar:
+/// Standardwerte, Warnung „beschaedigt“, Schreiben erlaubt; vorher `.bak`.
+#[test]
+fn ungueltiges_utf8_gilt_als_defekt() {
+    let dir = TempDir::new("settings-utf8");
+    let p = dir.join("settings.toml");
+    std::fs::write(&p, [0xFF, 0xFE, b'a']).unwrap();
+    let (s, w, beschreibbar) = Settings::load_checked(Some(&p));
+    assert_eq!(s, Settings::default());
+    let w = w.expect("Warnung");
+    assert!(w.starts_with(strings::SETTINGS_DEFECT_PREFIX), "{w}");
+    assert!(beschreibbar);
+    // Ueber die App: Aenderung + Beenden schreibt, die alte Datei liegt
+    // als `.bak` daneben.
+    let uhr = Arc::new(FakeClock::new(10_000));
+    let u = uhr.clone();
+    let p2 = p.clone();
+    let mut h = egui_kittest::Harness::new_eframe(move |cc| {
+        let (r, _) = FakeRenderer::new(&cc.egui_ctx);
+        let mut deps = AppDeps::test(r, u);
+        deps.settings_path = Some(p2);
+        LumenApp::new(cc, deps)
+    });
+    let app = h.state_mut();
+    app.update_settings(|s| s.set_section("builtin.hsl", true));
+    let _ = app.exit_sync();
+    drop(h);
+    assert!(Settings::load(Some(&p)).0.section_open("builtin.hsl"));
+    let bak = lumen::settings::backup_path(&p);
+    assert_eq!(std::fs::read(&bak).unwrap(), vec![0xFF, 0xFE, b'a']);
 }
 
 #[test]
@@ -185,30 +254,34 @@ fn app_bestellt_frame_zum_schreiben() {
     app.update_settings(|s| s.set_section("builtin.hsl", true));
     assert!(app.settings.section_open("builtin.hsl"));
 
-    let mut schritt = |vor: u64| {
-        uhr.advance(vor);
-        wuensche.lock().unwrap().clear();
-        app.tick_logic(&ctx);
-        std::mem::take(&mut *wuensche.lock().unwrap())
-    };
-    let w0 = schritt(0);
+    // Makro statt Closure: zwischen den Schritten wird `app` gelesen.
+    macro_rules! schritt {
+        ($vor:expr) => {{
+            uhr.advance($vor);
+            wuensche.lock().unwrap().clear();
+            app.tick_logic(&ctx);
+            std::mem::take(&mut *wuensche.lock().unwrap())
+        }};
+    }
+    let w0 = schritt!(0);
     assert!(!p.exists(), "zu frueh geschrieben");
     assert!(
         w0.contains(&Duration::from_millis(1_000)),
         "kein Frame zum Schreiben bestellt: {w0:?}"
     );
-    let w1 = schritt(400);
+    let w1 = schritt!(400);
     assert!(!p.exists());
     assert!(
         w1.contains(&Duration::from_millis(600)),
         "Restzeit nicht bestellt: {w1:?}"
     );
-    let w2 = schritt(600);
+    let w2 = schritt!(600);
+    assert!(app.settings_writer.wait_idle(Duration::from_secs(10)));
     assert!(p.exists(), "nach 1000 ms nicht geschrieben");
     assert!(w2.is_empty(), "nach dem Schreiben weiter geweckt: {w2:?}");
     assert!(Settings::load(Some(&p)).0.section_open("builtin.hsl"));
     // Ohne Aenderung bestellt tick_logic nichts.
-    assert!(schritt(5_000).is_empty());
+    assert!(schritt!(5_000).is_empty());
 }
 
 /// APPEDITOR-10: nicht lesbare Datei (Rechte) wird in dieser Sitzung nicht

@@ -31,6 +31,7 @@ pub fn test_id(k: BannerKind) -> &'static str {
         BannerKind::Software => ids::EDITOR_SOFTWARE_NOTICE,
         BannerKind::CatalogAddFolder => ids::CATALOG_ADD_FOLDER_BANNER,
         BannerKind::VolumeOffline => ids::LIBRARY_BANNER,
+        BannerKind::Settings => ids::EDITOR_SETTINGS_NOTICE,
     }
 }
 

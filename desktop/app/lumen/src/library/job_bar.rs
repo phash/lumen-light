@@ -48,6 +48,18 @@ pub fn job_text(p: &JobProgress) -> String {
     }
 }
 
+/// „Export 5/12 – wartet auf GPU-Budget“, wenn der Hintergrund seit
+/// `thumb_jobs::GPU_WAIT_HINT_MS` kein GPU-Budget bekommt (Review r2
+/// GPU-6 App-Teil).
+pub fn export_text_with(p: &ExportProgress, gpu_wartet: bool) -> String {
+    let t = export_text(p);
+    if gpu_wartet {
+        format!("{t}{}", strings::EXPORT_GPU_BUDGET_WAIT)
+    } else {
+        t
+    }
+}
+
 /// „Export 5/12“ (bearbeitet = exportiert + gescheitert).
 pub fn export_text(p: &ExportProgress) -> String {
     format!(
@@ -169,6 +181,7 @@ pub fn show<'a>(
     ui: &mut Ui,
     jobs: impl Iterator<Item = &'a JobProgress>,
     export: &[ExportProgress],
+    gpu_wartet: bool,
     waiting: &[(u64, u64)],
     done: Option<&ExportJob>,
 ) -> (JobBarOut, Option<DoneAction>) {
@@ -192,7 +205,7 @@ pub fn show<'a>(
             let cancel = ids::export_job_cancel(p.job);
             if line(
                 ui,
-                &export_text(p),
+                &export_text_with(p, gpu_wartet),
                 (p.done + p.failed, p.total),
                 &ids::export_job(p.job),
                 Some(cancel.as_str()),
@@ -263,4 +276,23 @@ fn export_done(ui: &mut Ui, j: &ExportJob) -> Option<DoneAction> {
         out = Some(DoneAction::Close);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_zeile_zeigt_gpu_wartet() {
+        let p = ExportProgress {
+            job: crate::export_worker::ExportJobId(1),
+            done: 0,
+            total: 12,
+            failed: 0,
+        };
+        assert_eq!(export_text_with(&p, false), export_text(&p));
+        let t = export_text_with(&p, true);
+        assert!(t.starts_with(&export_text(&p)), "{t}");
+        assert!(t.ends_with(strings::EXPORT_GPU_BUDGET_WAIT), "{t}");
+    }
 }

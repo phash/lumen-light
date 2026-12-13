@@ -10,6 +10,7 @@ mod common;
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -250,14 +251,15 @@ fn beenden_schreibt_offene_auftraege() {
 
 /// APPEDITOR-1: Beenden, solange der Fingerabdruck noch rechnet: `Close`
 /// kommt erst nach dem Fingerabdruck, die Bearbeitung ist geschrieben.
+/// Review r2 APPEDITOR-4: Tor statt fester Hash-Verzoegerung (sonst rot auf
+/// langsamen Laeufern, wenn das Oeffnen laenger als die Verzoegerung dauert).
 #[test]
 fn beenden_vor_fingerabdruck_schreibt() {
     let d = ordner("beenden-hash", &["a.jpg"]);
     let a = d.join("a.jpg");
-    fn hash_1500(o: &mut lumen_raw::OpenOptions) {
-        o.__hash_delay = Duration::from_millis(1_500);
-    }
-    let mut t = app_mit(|deps, _| deps.open_tweak = Some(hash_1500));
+    let tor = Arc::new(AtomicBool::new(false));
+    let mut t = app();
+    t.app().__hold_fingerprints(Arc::clone(&tor));
     t.app().open(a.clone());
     let p = a.clone();
     t.warte("bearbeitbar", move |app| {
@@ -265,12 +267,16 @@ fn beenden_vor_fingerabdruck_schreibt() {
     });
     assert!(
         t.app().session().is_some_and(|s| s.fingerprint.is_none()),
-        "Fingerabdruck schon da: Test prueft nichts"
+        "Fingerabdruck trotz geschlossenem Tor"
     );
     t.app().set_adjustment(AdjustmentKey::Exposure, 0.5);
     t.step();
     let b = t.schliessen();
     assert!(b.contains(&ViewportCommand::CancelClose), "{b:?}");
+    for _ in 0..3 {
+        assert!(!t.step().contains(&ViewportCommand::Close));
+    }
+    tor.store(true, Ordering::Release);
     t.bis_close(b);
     assert!(
         t.app().session().is_some_and(|s| s.fingerprint.is_some()),
@@ -281,6 +287,31 @@ fn beenden_vor_fingerabdruck_schreibt() {
         panic!("{f:?}");
     };
     assert_eq!(file.edit_state.adjustments.exposure, 0.5);
+}
+
+/// Review r2 APPEDITOR-4: kommt der Fingerabdruck nie, zeigt das Beenden
+/// nach der Frist den Fehlerdialog statt zu schliessen.
+#[test]
+fn beenden_ohne_fingerabdruck_dialog_nach_frist() {
+    let d = ordner("beenden-hash-zu", &["a.jpg"]);
+    let a = d.join("a.jpg");
+    let tor = Arc::new(AtomicBool::new(false));
+    let mut t = app();
+    t.app().__hold_fingerprints(Arc::clone(&tor));
+    t.app().open(a.clone());
+    let p = a.clone();
+    t.warte("bearbeitbar", move |app| {
+        app.stage() == Stage::Editable && app.session().is_some_and(|s| s.path == p)
+    });
+    t.app().set_adjustment(AdjustmentKey::Exposure, 0.5);
+    t.step();
+    let b = t.schliessen();
+    assert!(b.contains(&ViewportCommand::CancelClose), "{b:?}");
+    t.uhr.advance(lumen::lifecycle::QUIT_WAIT_MS);
+    t.warte("Dialog", |a| a.quit_dialog().is_some());
+    assert!(!t.step().contains(&ViewportCommand::Close));
+    assert_eq!(t.h.state().quit_dialog(), Some("a.jpg"));
+    tor.store(true, Ordering::Release);
 }
 
 #[test]

@@ -36,6 +36,11 @@ const MIB: u64 = 1024 * 1024;
 pub const PAGE_IDS: usize = 256;
 /// Unbeantworteter Seitenabruf wird nach so vielen ms erneut gestellt.
 pub const PAGE_RETRY_MS: Millis = 2_000;
+/// Generation der Auffrisch-Abrufe (`fetch_rows` einzelner Zeilen nach
+/// `ImagesChanged`, Oeffnen, Blaettern): ihre `Rows` aktualisieren nur den
+/// Zeilen-Cache und zaehlen nie als Antwort eines Seitenabrufs (Review r2
+/// APPLIBRARY-1; der Export nutzt `u64::MAX`).
+pub const REFRESH_ROWS_GENERATION: u64 = u64::MAX - 1;
 /// Cache-Leser nicht verfuegbar: so lange warten, bevor dasselbe
 /// Vorschaubild erneut angefordert wird.
 pub const THUMB_RETRY_MS: Millis = 1_000;
@@ -171,8 +176,15 @@ pub struct LibraryState<T> {
     /// Dieselben IDs als Menge (Stapel-Meta ohne quadratischen Aufwand).
     sticky_set: HashSet<ImageId>,
     meta_seq: u64,
-    /// Offene Seitenabrufe (erste ID der Seite -> Zeitpunkt).
+    /// Seitenabrufe (erste ID der Seite -> Zeitpunkt des letzten Abrufs,
+    /// Wiederholung fruehestens nach `PAGE_RETRY_MS`; `Millis::MAX` = bis
+    /// zur Antwort der Neuabfrage nicht).
     inflight: HashMap<usize, Millis>,
+    /// Noch unbeantwortete Seitenabrufe der aktuellen Generation mit den
+    /// angefragten IDs (Review r2 APPLIBRARY-1: nur deren Antwort zaehlt,
+    /// und eine Luecke ist eine angefragte ID, die in der Antwort fehlt,
+    /// nicht eine vom Zeilen-Cache verdraengte Zeile).
+    pending_pages: HashMap<usize, Vec<ImageId>>,
     /// Zuletzt an `prioritize` gemeldete IDs (sichtbare, dann Vorlauf).
     prioritized: Vec<ImageId>,
     /// Aus `ui()`: Raster-Geometrie, Scroll-Position, sichtbare IDs.
@@ -231,8 +243,16 @@ pub struct LibraryState<T> {
     card_dialog: Option<CardDialog>,
     /// Banner „Speicherkarte … erkannt“ fuer diese Karten ausgeblendet.
     card_dismissed: HashSet<CardId>,
-    /// Kamera-Importe aus dem Dialog: geplante Fotos (Ende-Ansage).
-    card_imports: HashMap<JobId, u64>,
+    /// Kamera-Importe aus dem Dialog: geplante Fotos (Ende-Ansage) und
+    /// Ziel (Ablehnung „auf Karte“, Review r2 CATALOGA-4).
+    card_imports: HashMap<JobId, (u64, PathBuf)>,
+    /// Vom Katalog als „auf Karte“ abgelehnte Fotowurzel: die App nimmt
+    /// sie aus den Einstellungen (`take_rejected_photo_root`).
+    rejected_photo_root: Option<PathBuf>,
+    /// Letzte `set_photo_root`-Anfrage (Kennung, Pfad): nur ihre Antwort
+    /// zaehlt, spaete Antworten frueherer Ziele nicht (Review r2
+    /// APPLIBRARY-4).
+    photo_root_req: Option<(u64, PathBuf)>,
     /// Nach einem Kamera-Import auf „Letzter Import“ wechseln (einmal).
     switch_last_import: bool,
     /// Quellenleiste eingeblendet.
@@ -302,6 +322,7 @@ impl<T> LibraryState<T> {
             sticky_set: HashSet::new(),
             meta_seq: 0,
             inflight: HashMap::new(),
+            pending_pages: HashMap::new(),
             prioritized: Vec::new(),
             layout: None,
             scroll_offset: 0.0,
@@ -323,6 +344,8 @@ impl<T> LibraryState<T> {
             card_dialog: None,
             card_dismissed: HashSet::new(),
             card_imports: HashMap::new(),
+            rejected_photo_root: None,
+            photo_root_req: None,
             switch_last_import: false,
             jobs: BTreeMap::new(),
             loaded: false,
@@ -387,6 +410,7 @@ impl<T> LibraryState<T> {
         self.sticky.clear();
         self.sticky_set.clear();
         self.inflight.clear();
+        self.pending_pages.clear();
         self.prioritized.clear();
         self.visible.clear();
         self.scroll_request = None;
@@ -565,9 +589,21 @@ impl<T> LibraryState<T> {
         self.card_dismissed.insert(id);
     }
 
-    /// Kamera-Import aus dem Dialog gestartet (geplante Fotos).
-    pub fn note_card_import(&mut self, job: JobId, planned: u64) {
-        self.card_imports.insert(job, planned);
+    /// Kamera-Import aus dem Dialog gestartet (geplante Fotos, Ziel).
+    pub fn note_card_import(&mut self, job: JobId, planned: u64, target: PathBuf) {
+        self.card_imports.insert(job, (planned, target));
+    }
+
+    /// Die App schickt `set_photo_root(path, req)`: nur die Antwort auf die
+    /// zuletzt gemeldete Anfrage aendert Dialog und Einstellungen.
+    pub fn note_photo_root_req(&mut self, req: u64, path: PathBuf) {
+        self.photo_root_req = Some((req, path));
+    }
+
+    /// Fotowurzel, die der Katalog als „auf Karte“ ablehnte (einmal); die
+    /// App entfernt sie aus `import.photo_root` (Review r2 APPLIBRARY-5).
+    pub fn take_rejected_photo_root(&mut self) -> Option<PathBuf> {
+        self.rejected_photo_root.take()
     }
 
     /// Nach einem Kamera-Import: einmal `true` (die App wechselt auf
@@ -617,7 +653,7 @@ impl<T> LibraryState<T> {
     /// das Oeffnen und Blaettern im Editor oder nach `EditChanged`.
     pub fn fetch_rows(&mut self, port: &dyn CatalogPort, ids: Vec<ImageId>) {
         if !ids.is_empty() {
-            port.fetch_rows(ids, self.generation);
+            port.fetch_rows(ids, REFRESH_ROWS_GENERATION);
         }
     }
 
@@ -862,11 +898,25 @@ impl<T> LibraryState<T> {
         // im selben Frame anfordern, in dem `ui()` sie zum ersten Mal zeigt,
         // nicht erst im Frame danach (Manuel 2026-12-11, G3b = A3). Die
         // Anforderung selbst bleibt fuer `ui()` stehen.
+        // Die Ziele gehoeren fuer diesen Frame zur Vorrang-Menge, sonst
+        // verwirft `lumen-thumb-io` sie gegen den alten `keep`-Filter
+        // (Review r2 APPLIBRARY-2): erst `keep` erweitern, dann anfordern.
+        let mut sprung: Vec<ImageId> = Vec::new();
         if let Some(o) = self.scroll_request
             && self.scroll_jump
             && self.thumb_px > 0
         {
-            for id in self.visible_at(o) {
+            sprung = self.visible_at(o);
+            if let Some(io) = &self.thumb_io {
+                io.keep_only(Some(
+                    sprung
+                        .iter()
+                        .chain(self.prioritized.iter())
+                        .copied()
+                        .collect(),
+                ));
+            }
+            for id in sprung.clone() {
                 self.ensure_thumb(id, self.thumb_px);
             }
         }
@@ -906,7 +956,9 @@ impl<T> LibraryState<T> {
                 .is_some_and(|t| self.now.saturating_sub(*t) < PAGE_RETRY_MS);
             if fehlt && !offen {
                 self.inflight.insert(seite, self.now);
-                port.fetch_rows(self.ids[seite..ende].to_vec(), self.generation);
+                let ids = self.ids[seite..ende].to_vec();
+                self.pending_pages.insert(seite, ids.clone());
+                port.fetch_rows(ids, self.generation);
             }
             seite = ende;
         }
@@ -928,7 +980,12 @@ impl<T> LibraryState<T> {
         // Phase 2 bekommt die sichtbaren zuerst, dann den Vorlauf (Manuel
         // 2026-12-09, 1A): die naechsten Kacheln werden vor dem Scrollen
         // fertig, die Wiederaufnahme der uebrigen `pending`-Zeilen kommt danach.
-        let vorrang: Vec<ImageId> = self.visible.iter().chain(&vorlauf).copied().collect();
+        let vorrang: Vec<ImageId> = sprung
+            .iter()
+            .chain(self.visible.iter())
+            .chain(&vorlauf)
+            .copied()
+            .collect();
         if vorrang != self.prioritized {
             port.prioritize(vorrang.clone());
             // `lumen-thumb-io` verwirft Auftraege ausserhalb von Sicht und
@@ -981,14 +1038,32 @@ impl<T> LibraryState<T> {
         }
     }
 
-    /// Naechster Zeitpunkt, zu dem `pump_requery` feuern kann.
+    /// Naechster Zeitpunkt, zu dem `logic()` laufen muss: `pump_requery`,
+    /// erneuter Versuch eines Vorschaubilds (`THUMB_RETRY_MS`) bzw. eines
+    /// Seitenabrufs (`PAGE_RETRY_MS`; Review r2 APPLIBRARY-3, ohne Eingabe
+    /// laeuft `logic()` sonst nicht).
     pub fn next_deadline(&self) -> Option<Millis> {
-        let seit = self.added_since?;
-        let takt = self.last_query_at + REQUERY_MIN_MS;
-        let ruhig = self
-            .last_user_scroll
-            .map_or(0, |t| (t + SCROLL_QUIET_MS).min(seit + SCROLL_HOLD_MAX_MS));
-        Some(takt.max(ruhig).max(self.now + 1))
+        let requery = self.added_since.map(|seit| {
+            let takt = self.last_query_at + REQUERY_MIN_MS;
+            let ruhig = self
+                .last_user_scroll
+                .map_or(0, |t| (t + SCROLL_QUIET_MS).min(seit + SCROLL_HOLD_MAX_MS));
+            takt.max(ruhig).max(self.now + 1)
+        });
+        let vorschau = self
+            .thumb_retry_at
+            .values()
+            .copied()
+            .filter(|t| *t > self.now)
+            .min();
+        let seite = self
+            .inflight
+            .values()
+            .filter(|t| **t != Millis::MAX)
+            .map(|t| t.saturating_add(PAGE_RETRY_MS))
+            .filter(|t| *t > self.now)
+            .min();
+        [requery, vorschau, seite].into_iter().flatten().min()
     }
 
     /// Vorschaubild fuer eine Kachel mit `device_px` Geraetepixeln laden.
@@ -1125,6 +1200,7 @@ impl<T> LibraryState<T> {
                     .map(|(i, id)| (*id, i))
                     .collect();
                 self.inflight.clear();
+                self.pending_pages.clear();
                 // Scroll-Anker (A60): aktive Kachel, wenn sichtbar, sonst
                 // die erste sichtbare.
                 let anker = self
@@ -1158,6 +1234,13 @@ impl<T> LibraryState<T> {
             // Generation laesst das Raster stehen (die Seite wird nach
             // `PAGE_RETRY_MS` erneut gestellt); alte Generationen und der
             // Export-Zeilenabruf (eigene Generation) zaehlen nicht.
+            // Gescheiterter Auffrisch-Abruf: wie ein Seitenfehler.
+            CatalogEvent::QueryFailed { generation, msg }
+                if generation == REFRESH_ROWS_GENERATION && self.answered == self.generation =>
+            {
+                let text = format!("{}{msg}", strings::LIBRARY_LOAD_FAILED_PREFIX);
+                self.set_error(ErrSource::Page, text);
+            }
             CatalogEvent::QueryFailed { generation, msg } if generation == self.generation => {
                 let text = format!("{}{msg}", strings::LIBRARY_LOAD_FAILED_PREFIX);
                 if self.answered == self.generation {
@@ -1176,16 +1259,28 @@ impl<T> LibraryState<T> {
                 if generation == self.generation {
                     self.clear_error(ErrSource::Page);
                     self.after_rows(&ids, port, settings);
+                } else if generation == REFRESH_ROWS_GENERATION {
+                    self.clear_error(ErrSource::Page);
                 }
             }
             CatalogEvent::MetaDone { req, result } => {
                 let kind = self.req_kinds.remove(&req).unwrap_or(ReqKind::Meta);
+                // Antwort auf ein frueheres Ziel: aendert den Dialog des
+                // aktuellen nicht (Review r2 APPLIBRARY-4).
+                let aktuelles_ziel = kind == ReqKind::PhotoRoot
+                    && self.photo_root_req.as_ref().is_some_and(|(r, _)| *r == req);
+                let ziel_pfad = if aktuelles_ziel {
+                    self.photo_root_req.take().map(|(_, p)| p)
+                } else {
+                    None
+                };
                 match result {
                     Ok(()) => {
                         let ids = self.rows.confirm(req);
                         self.sync_grey(&ids);
                         self.clear_error(ErrSource::Req(kind));
                         if kind == ReqKind::PhotoRoot
+                            && aktuelles_ziel
                             && let Some(d) = &mut self.card_dialog
                         {
                             d.target_error = None;
@@ -1195,6 +1290,17 @@ impl<T> LibraryState<T> {
                         let ids = self.rows.rollback(req);
                         self.sync_grey(&ids);
                         match kind {
+                            ReqKind::PhotoRoot if !aktuelles_ziel => {}
+                            ReqKind::PhotoRoot if msg == lumen_catalog::TARGET_ON_CARD_TEXT => {
+                                // Urteil des Katalogs (A47): wie die eigene
+                                // Pruefung, Ziel aus den Einstellungen.
+                                self.announcement = strings::CARD_TARGET_ON_CARD.to_owned();
+                                if let Some(d) = &mut self.card_dialog {
+                                    let t = d.target.clone();
+                                    d.reject_target(t);
+                                }
+                                self.rejected_photo_root = ziel_pfad;
+                            }
                             ReqKind::PhotoRoot => {
                                 let text = format!("{}{msg}", strings::CARD_TARGET_FAILED_PREFIX);
                                 self.announcement = text.clone();
@@ -1222,7 +1328,7 @@ impl<T> LibraryState<T> {
                     if self.rows.peek(id).is_some() {
                         cached.push(id);
                     } else if let Some(i) = self.index_of(id)
-                        && self.inflight.contains_key(&(i / PAGE_IDS * PAGE_IDS))
+                        && self.pending_pages.contains_key(&(i / PAGE_IDS * PAGE_IDS))
                     {
                         // Seite unterwegs: ihre Antwort kann den alten Stand
                         // tragen.
@@ -1230,7 +1336,7 @@ impl<T> LibraryState<T> {
                     }
                 }
                 if !cached.is_empty() {
-                    port.fetch_rows(cached, self.generation);
+                    port.fetch_rows(cached, REFRESH_ROWS_GENERATION);
                 }
             }
             CatalogEvent::ImagesRemoved(ids) => {
@@ -1366,7 +1472,10 @@ impl<T> LibraryState<T> {
                 {
                     d.scan_job = None;
                 }
-                let geplant = self.card_imports.remove(&job);
+                let (geplant, ziel) = match self.card_imports.remove(&job) {
+                    Some((n, z)) => (Some(n), Some(z)),
+                    None => (None, None),
+                };
                 self.note_rescan(job, kind);
                 let eigen = self.started_imports.remove(&job).is_some();
                 let import = matches!(kind, JobKind::Import | JobKind::CardImport);
@@ -1384,6 +1493,17 @@ impl<T> LibraryState<T> {
                     // Endstand fuer `import-hidden-notice` und Zaehler.
                     self.requery(port, settings);
                 }
+                // Katalog lehnte das Ziel ab (A47, Review r2 CATALOGA-4):
+                // Grund ansagen, Dialog sperren, Ziel aus den Einstellungen.
+                if kind == JobKind::CardImport && summary.target_on_card {
+                    self.announcement = strings::CARD_TARGET_ON_CARD.to_owned();
+                    if let Some(d) = &mut self.card_dialog {
+                        let t = d.target.clone();
+                        d.reject_target(t);
+                    }
+                    self.rejected_photo_root = ziel;
+                    return out;
+                }
                 let fehler = !summary.errors.is_empty() || summary.errors_more > 0;
                 if fehler && (import || eigen) && self.dialog.is_none() {
                     self.dialog = Some(LibraryDialog::ImportResult(summary));
@@ -1394,10 +1514,12 @@ impl<T> LibraryState<T> {
         out
     }
 
-    /// Nach `Rows` der aktuellen Generation: in der Zwischenzeit geaenderte
-    /// Zeilen erneut holen; fehlen Zeilen einer abgerufenen Seite (Bild
-    /// inzwischen weg), einmal je Generation neu abfragen statt die Seite
-    /// endlos nachzuladen.
+    /// Nach `Rows` der aktuellen Generation (Antwort eines Seitenabrufs):
+    /// in der Zwischenzeit geaenderte Zeilen erneut holen; fehlen in der
+    /// Antwort angefragte Zeilen (Bild inzwischen weg), einmal je
+    /// Generation neu abfragen statt die Seite endlos nachzuladen. Ein vom
+    /// Zeilen-Cache verdraengter Eintrag ist keine Luecke (Review r2
+    /// APPLIBRARY-1).
     fn after_rows(&mut self, ids: &[ImageId], port: &dyn CatalogPort, settings: &Settings) {
         let nochmal: Vec<ImageId> = ids
             .iter()
@@ -1405,32 +1527,36 @@ impl<T> LibraryState<T> {
             .filter(|id| self.changed_inflight.remove(id))
             .collect();
         if !nochmal.is_empty() {
-            port.fetch_rows(nochmal, self.generation);
+            port.fetch_rows(nochmal, REFRESH_ROWS_GENERATION);
         }
-        let mut seiten: Vec<usize> = ids
+        let antwort: HashSet<ImageId> = ids.iter().copied().collect();
+        let seiten: Vec<usize> = self
+            .pending_pages
             .iter()
-            .filter_map(|id| self.index_of(*id))
-            .map(|i| i / PAGE_IDS * PAGE_IDS)
+            .filter(|(_, angefragt)| angefragt.iter().any(|id| antwort.contains(id)))
+            .map(|(p, _)| *p)
             .collect();
-        seiten.sort_unstable();
-        seiten.dedup();
-        let mut fehlt = false;
+        let mut luecken = Vec::new();
         for p in seiten {
-            let luecke = self.inflight.contains_key(&p)
-                && self.ids[p..(p + PAGE_IDS).min(self.ids.len())]
-                    .iter()
-                    .any(|id| self.rows.peek(*id).is_none());
-            if luecke {
-                // Bis zur Antwort der Neuabfrage nicht erneut holen
-                // (`QueryDone` leert `inflight`).
-                self.inflight.insert(p, Millis::MAX);
-                fehlt = true;
+            let angefragt = self.pending_pages.remove(&p).unwrap_or_default();
+            if angefragt.iter().any(|id| !antwort.contains(id)) {
+                luecken.push(p);
             }
         }
-        if fehlt && self.missing_requery_gen != self.generation {
+        if luecken.is_empty() {
+            return;
+        }
+        if self.missing_requery_gen != self.generation {
             self.requery(port, settings);
             self.missing_requery_gen = self.generation;
+            // Bis zur Antwort der Neuabfrage nicht erneut holen
+            // (`QueryDone` leert `inflight`).
+            for p in luecken {
+                self.inflight.insert(p, Millis::MAX);
+            }
         }
+        // Sonst (schon neu abgefragt): die Seite folgt der normalen
+        // Wiederholung nach `PAGE_RETRY_MS`, nie dauerhaft gesperrt.
     }
 
     fn remove_card(&mut self, id: &CardId) {

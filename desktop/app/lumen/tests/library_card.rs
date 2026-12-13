@@ -637,3 +637,81 @@ fn karte_weg_bricht_scan_ab() {
     assert!(!l.gibt(ids::CARD_IMPORT_DIALOG));
     assert_eq!(l.fake.count(|c| *c == Call::Cancel(job)), 1);
 }
+
+// ----- Review r2: Urteil des Katalogs (CATALOGA-4/APPLIBRARY-5) -----
+
+/// Der Katalog meldet das neue Ziel als Karte (`target_on_card`, auch wenn
+/// die App-Pruefung es nicht erkennt): nicht speichern, nicht anlegen.
+#[test]
+fn katalog_lehnt_ziel_ab_app_reagiert() {
+    let mut l = mit_ziel(PathBuf::from("/neu/ziel"));
+    l.fake.set_card_target(PathBuf::from("/neu"));
+    dialog_mit_scan(&mut l, info("k1", "NIKON", "/media/NIKON"));
+    l.klick_id(ids::CARD_TARGET_CHANGE);
+    l.warte("Hinweis", |l| l.gibt(ids::CARD_TARGET_PROBLEM));
+    assert!(
+        !schreibt_ziel(&l, std::path::Path::new("/neu")),
+        "{:?}",
+        l.fake.calls()
+    );
+    assert_eq!(
+        l.a().settings.import.photo_root,
+        Some(PathBuf::from("/fotos"))
+    );
+    assert!(l.aus(ids::CARD_IMPORT_START));
+}
+
+/// Kamera-Import vom Katalog abgelehnt (`JobSummary.target_on_card`):
+/// Ansage nennt den Grund, die Fotowurzel bleibt nicht gespeichert.
+#[test]
+fn kamera_import_ziel_auf_karte_meldet_grund() {
+    let mut l = mit(|_| {});
+    standard(&mut l);
+    l.klick_id(ids::CARD_IMPORT_START);
+    let import_job = l.fake.last_job();
+    l.fake.push(CatalogEvent::JobDone {
+        job: import_job,
+        kind: JobKind::CardImport,
+        summary: JobSummary {
+            target_on_card: true,
+            errors: vec![(PathBuf::from("/fotos"), "Karte".into())],
+            ..JobSummary::default()
+        },
+    });
+    l.laufen(3);
+    assert_eq!(l.ansage(), lumen::strings::CARD_TARGET_ON_CARD);
+    assert_eq!(l.a().settings.import.photo_root, None);
+}
+
+/// `set_photo_root` antwortet mit `TARGET_ON_CARD_TEXT`: Dialog gesperrt,
+/// Ziel aus den Einstellungen.
+#[test]
+fn fotowurzel_vom_katalog_abgelehnt() {
+    let mut l = mit(|_| {});
+    standard(&mut l);
+    l.klick_id(ids::CARD_TARGET_CHANGE);
+    l.warte("Ziel", |l| l.text(ids::CARD_TARGET) == "/neu/ziel");
+    assert_eq!(
+        l.a().settings.import.photo_root,
+        Some(PathBuf::from("/neu/ziel"))
+    );
+    let req = l
+        .fake
+        .calls()
+        .iter()
+        .rev()
+        .find_map(|c| match c {
+            Call::SetPhotoRoot(_, r) => Some(*r),
+            _ => None,
+        })
+        .expect("SetPhotoRoot");
+    l.fake.push(CatalogEvent::MetaDone {
+        req,
+        result: Err(lumen_catalog::TARGET_ON_CARD_TEXT.to_owned()),
+    });
+    l.laufen(3);
+    assert!(l.gibt(ids::CARD_TARGET_PROBLEM));
+    assert!(l.aus(ids::CARD_IMPORT_START));
+    assert_eq!(l.ansage(), lumen::strings::CARD_TARGET_ON_CARD);
+    assert_eq!(l.a().settings.import.photo_root, None);
+}

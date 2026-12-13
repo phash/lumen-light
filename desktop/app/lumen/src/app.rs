@@ -286,6 +286,9 @@ enum OpenUiResult {
 /// Generation der `fetch_rows`-Anfragen des Exports: ihre `Rows` gehen an
 /// den Export, nicht an die Bibliothek (deren Generationen zaehlen von 1).
 const EXPORT_ROWS_GENERATION: u64 = u64::MAX;
+/// Versuche des Export-Zeilenabrufs, bevor Bilder als nicht lieferbar
+/// gelten.
+const EXPORT_ROWS_TRIES: u32 = 3;
 /// Hoechstens so viele Zeilen je Anfrage des Exports.
 const EXPORT_ROWS_BATCH: usize = 1_000;
 
@@ -304,6 +307,9 @@ struct ExportRows {
     rows: HashMap<ImageId, lumen_catalog::schema::ImageRow>,
     /// Angefragt, Antwort steht aus (eine Anfrage zur Zeit).
     in_flight: Option<Vec<ImageId>>,
+    /// Gescheiterte Abrufe in Folge (Review r2 APPLIBRARY-8: ein
+    /// voruebergehender Lesefehler streicht die Bilder nicht sofort).
+    failures: u32,
     /// Vom Katalog nicht geliefert (inzwischen entfernt).
     unknown: HashSet<ImageId>,
 }
@@ -701,9 +707,13 @@ impl<R: Renderer> LumenApp<R> {
         };
         let (settings, warnung, beschreibbar) =
             Settings::load_checked(deps.settings_path.as_deref());
-        if let Some(w) = warnung {
+        if let Some(w) = &warnung {
             eprintln!("{w}");
         }
+        // Defekt: vor dem Ersetzen nach `.bak` (APPEDITOR-3 r2); nicht
+        // lesbar: Hinweis auch in der UI (nach dem Aufbau unten).
+        let defekt = warnung.is_some() && beschreibbar;
+        let settings_hinweis = warnung.filter(|_| !beschreibbar);
         // Nicht lesbar: in dieser Sitzung nur im Speicher (APPEDITOR-10).
         let settings_path = deps.settings_path.clone().filter(|_| beschreibbar);
         let (vp, dpr) = viewport_of(&ctx);
@@ -828,6 +838,14 @@ impl<R: Renderer> LumenApp<R> {
             export_pending_seq: 1,
             export_result: None,
         };
+        if defekt {
+            app.settings_writer.backup_before_first_write();
+        }
+        if let Some(w) = settings_hinweis {
+            // Sichtbar in beiden Ansichten (Review r2 APPEDITOR-3).
+            app.set_banner(Banner::new(BannerKind::Settings, w.clone(), true));
+            app.library_notice = Some(Banner::new(BannerKind::Settings, w, true));
+        }
         if deps.restarted.is_some() {
             app.set_banner(Banner::new(
                 BannerKind::Restart,
@@ -1415,8 +1433,10 @@ impl<R: Renderer> LumenApp<R> {
             .photo_root_or_default()
             .unwrap_or_default();
         // Gespeichertes Ziel auf einer Karte (A47): zeigen, nie importieren.
-        let auf_karte =
-            !target.as_os_str().is_empty() && self.library.card_root_for_target(&target).is_some();
+        // App-Pruefung und Urteil des Katalogs (Review r2 CATALOGA-4).
+        let auf_karte = !target.as_os_str().is_empty()
+            && (self.library.card_root_for_target(&target).is_some()
+                || port.target_on_card(&target));
         let job = port.card_scan(card.id.clone(), target.clone());
         let mut d = CardDialog::new(card, target.clone(), job);
         if auf_karte {
@@ -1452,18 +1472,22 @@ impl<R: Renderer> LumenApp<R> {
                 };
                 // Zweite Sperre direkt vor dem Start: Ziel kanonisch nicht auf
                 // einer Karte (A47).
-                if !d.can_start() || self.library.card_root_for_target(&d.target).is_some() {
-                    return;
-                }
                 let Some(port) = self.catalog.as_deref() else {
                     return;
                 };
+                if !d.can_start()
+                    || self.library.card_root_for_target(&d.target).is_some()
+                    || port.target_on_card(&d.target)
+                {
+                    return;
+                }
                 let job = port.card_import(lumen_catalog::CardImportPlan {
                     card: d.card.id.clone(),
                     target_root: d.target.clone(),
                     dates: d.chosen_days(),
                 });
-                self.library.note_card_import(job, d.selection().0);
+                self.library
+                    .note_card_import(job, d.selection().0, d.target.clone());
                 self.library.set_card_dialog(None);
             }
             CardAction::Cancel => {
@@ -1510,7 +1534,11 @@ impl<R: Renderer> LumenApp<R> {
         // Ziel auf einer Karte (auch ueber Symlink): nichts speichern, nichts
         // anlegen, nichts erfragen (A47, Anti-Ziel „nichts auf der Karte
         // schreiben“).
-        if self.library.card_root_for_target(&p).is_some() {
+        let katalog_sagt_karte = self
+            .catalog
+            .as_deref()
+            .is_some_and(|port| port.target_on_card(&p));
+        if self.library.card_root_for_target(&p).is_some() || katalog_sagt_karte {
             if let Some(d) = self.library.card_dialog_mut() {
                 d.reject_target(p);
             }
@@ -1524,6 +1552,7 @@ impl<R: Renderer> LumenApp<R> {
         if let Some(d) = self.library.card_dialog_mut() {
             d.set_target(p.clone(), req);
         }
+        self.library.note_photo_root_req(root_req, p.clone());
         if let Some(port) = self.catalog.as_deref() {
             port.free_space(p.clone(), req);
             port.set_photo_root(p, root_req);
@@ -1742,7 +1771,7 @@ impl<R: Renderer> LumenApp<R> {
                 CatalogEvent::QueryFailed { generation, .. }
                     if generation == EXPORT_ROWS_GENERATION =>
                 {
-                    self.on_export_rows(Vec::new());
+                    self.on_export_rows_failed();
                     continue;
                 }
                 CatalogEvent::PendingWrites { sidecar } => {
@@ -1789,6 +1818,14 @@ impl<R: Renderer> LumenApp<R> {
         if self.library.take_switch_last_import() {
             // Kamera-Import fertig: „Letzter Import“ zeigen.
             self.set_library_source(LibrarySource::LastImport);
+        }
+        if let Some(p) = self.library.take_rejected_photo_root()
+            && self.settings.import.photo_root.as_deref() == Some(p.as_path())
+        {
+            // Katalog: Fotowurzel liegt auf einer Karte (A47). Nicht
+            // gespeichert lassen, sonst endet jeder Import im Fehler
+            // (Review r2 APPLIBRARY-5); danach gilt der Standard.
+            self.update_settings(|s| s.import.photo_root = None);
         }
         if self.library.take_source_reset() {
             // Gespeicherter Ordner fehlt: „Alle Fotos“, Einstellung ueberschrieben.
@@ -1951,6 +1988,20 @@ impl<R: Renderer> LumenApp<R> {
                 }
             }
         }
+    }
+
+    /// Testhaken: Fingerabdruecke des Loaders erst nach `gate = true`
+    /// (Review r2 APPEDITOR-4).
+    #[doc(hidden)]
+    pub fn __hold_fingerprints(&mut self, gate: Arc<std::sync::atomic::AtomicBool>) {
+        self.loader.__set_fingerprint_gate(gate);
+    }
+
+    /// Testhaken: Bibliotheks-Zustand veraendern (z. B. Zeilen aus dem
+    /// Cache nehmen).
+    #[doc(hidden)]
+    pub fn __library_mut(&mut self) -> &mut LibraryState<egui::TextureHandle> {
+        &mut self.library
     }
 
     pub fn help_open(&self) -> bool {
@@ -2255,7 +2306,7 @@ impl<R: Renderer> LumenApp<R> {
 
     /// `set_adjustment` mit festem `now` (Pipette: zwei Regler, ein Schritt).
     fn set_adjustment_at(&mut self, key: AdjustmentKey, v: f64, now: Millis) {
-        if !self.editable() {
+        if !self.editable() || !endlich(&[v]) {
             return;
         }
         self.state.set_adjustment(key, v, CoreMillis(now));
@@ -2270,7 +2321,14 @@ impl<R: Renderer> LumenApp<R> {
     }
 
     pub fn apply_adjustments(&mut self, input: &AdjustmentsInput) {
-        if !self.editable() {
+        let werte: Vec<f64> = input
+            .values
+            .iter()
+            .chain(input.desktop.iter())
+            .flatten()
+            .copied()
+            .collect();
+        if !self.editable() || !endlich(&werte) {
             return;
         }
         let now = self.clock.now();
@@ -2281,7 +2339,7 @@ impl<R: Renderer> LumenApp<R> {
 
     /// Ein HSL-Regler (`set_hsl_channel`).
     pub fn set_hsl_channel(&mut self, axis: HslAxisKind, ch: HslChannel, v: f64) {
-        if !self.editable() {
+        if !self.editable() || !endlich(&[v]) {
             return;
         }
         let now = self.clock.now();
@@ -2495,6 +2553,9 @@ impl<R: Renderer> LumenApp<R> {
 
     /// Zuschnitt in Quell-UV (`set_crop_rect`, klemmt auf Mindestgroesse).
     pub fn set_crop_rect(&mut self, r: CropRect) {
+        if !endlich(&[r.x0, r.y0, r.x1, r.y1]) {
+            return;
+        }
         self.edit(|s, now| s.set_crop_rect(r, now));
     }
 
@@ -2514,6 +2575,16 @@ impl<R: Renderer> LumenApp<R> {
     /// Wendet eine Overlay-Aenderung als Aktion an (Verlaufsschritt wie ein
     /// Regler: 250 ms gebuendelt).
     pub fn apply_overlay_edit(&mut self, e: OverlayEdit) {
+        let ok = match &e {
+            OverlayEdit::Crop(_) => true,
+            OverlayEdit::LinearPoint { uv, .. } | OverlayEdit::RadialCenter { uv, .. } => {
+                endlich(&[uv.u, uv.v])
+            }
+            OverlayEdit::RadialRadii { rx, ry, .. } => endlich(&[*rx, *ry]),
+        };
+        if !ok {
+            return;
+        }
         match e {
             OverlayEdit::Crop(r) => self.set_crop_rect(r),
             OverlayEdit::LinearPoint { id, which, uv } => {
@@ -2564,11 +2635,26 @@ impl<R: Renderer> LumenApp<R> {
 
     /// Begradigungswinkel in Radiant (`set_straighten_angle`, +-10 Grad).
     pub fn set_straighten_angle(&mut self, a: f64) {
+        if !endlich(&[a]) {
+            return;
+        }
         self.edit(|s, now| s.set_straighten_angle(a, now));
     }
 
     /// Objektivkorrektur von Hand (`LensSource::Manual`).
     pub fn set_lens_correction(&mut self, partial: LensPartial) {
+        let werte: Vec<f64> = [
+            partial.distortion,
+            partial.vignette,
+            partial.tca_r,
+            partial.tca_b,
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if !endlich(&werte) {
+            return;
+        }
         self.edit(|s, now| s.set_lens_correction(partial, LensSource::Manual, now));
     }
 
@@ -2678,11 +2764,17 @@ impl<R: Renderer> LumenApp<R> {
 
     /// Lokaler Regler einer Maske.
     pub fn set_mask_local_adjustment(&mut self, id: &MaskId, key: LocalAdjKey, v: f64) {
+        if !endlich(&[v]) {
+            return;
+        }
         self.edit(|s, now| s.set_mask_local_adjustment(id, key, v, now));
     }
 
     /// Uebergang einer Maske (`set_mask_feather`).
     pub fn set_mask_feather(&mut self, id: &MaskId, f: f64) {
+        if !endlich(&[f]) {
+            return;
+        }
         self.edit(|s, now| s.set_mask_feather(id, f, now));
     }
 
@@ -3571,6 +3663,7 @@ impl<R: Renderer> LumenApp<R> {
     /// Zeilen der Export-Anfrage (`EXPORT_ROWS_GENERATION`): fehlende IDs
     /// sind nicht mehr im Katalog.
     fn on_export_rows(&mut self, rows: Vec<lumen_catalog::schema::ImageRow>) {
+        self.export_rows.failures = 0;
         let gefragt = self.export_rows.in_flight.take().unwrap_or_default();
         for r in rows {
             self.export_rows.rows.insert(r.id, r);
@@ -3579,6 +3672,19 @@ impl<R: Renderer> LumenApp<R> {
             if !self.export_rows.rows.contains_key(&id) {
                 self.export_rows.unknown.insert(id);
             }
+        }
+    }
+
+    /// Export-Zeilenabruf gescheitert (z. B. `SQLITE_BUSY`): bis zu
+    /// `EXPORT_ROWS_TRIES` Versuche, erst dann gelten die Bilder als nicht
+    /// lieferbar (der Export meldet sie).
+    fn on_export_rows_failed(&mut self) {
+        self.export_rows.failures += 1;
+        if self.export_rows.failures >= EXPORT_ROWS_TRIES {
+            self.on_export_rows(Vec::new());
+        } else {
+            // Naechster `tick_export_requests` fragt erneut.
+            self.export_rows.in_flight = None;
         }
     }
 
@@ -4202,7 +4308,12 @@ impl<R: Renderer> LumenApp<R> {
                 {
                     match &result {
                         Ok(w) => port.sidecar_written(id, w.disk, saved_at),
-                        Err(lumen_sidecar::WriteError::Conflict { .. }) => {}
+                        // Ungueltiger Stand: nicht als „ausstehend“ merken,
+                        // eine Wiederholung scheitert immer wieder (CORE-2).
+                        Err(
+                            lumen_sidecar::WriteError::Conflict { .. }
+                            | lumen_sidecar::WriteError::Invalid(_),
+                        ) => {}
                         Err(_) => port.sidecar_failed(id),
                     }
                 }
@@ -4640,7 +4751,7 @@ impl<R: Renderer> LumenApp<R> {
         self.thumbs.set_foreground_decode(decodiert);
         let frames = self.renderer.drain_frame_ms();
         let editor_aktiv = self.view == MainView::Editor && self.editable();
-        self.thumbs.note_frames(&frames, editor_aktiv);
+        self.thumbs.note_frames(&frames, editor_aktiv, now);
         if self.library.is_open() {
             let sichtbar = self.library.visible().to_vec();
             self.thumbs.prioritize(&sichtbar);
@@ -4928,6 +5039,11 @@ impl<R: Renderer> LumenApp<R> {
             }
             WriteOutcome::Conflict { foreign: None } => {}
             WriteOutcome::Blocked(b) => self.blocked_banner(b),
+            WriteOutcome::Invalid => self.set_banner(Banner::new(
+                BannerKind::Sidecar,
+                strings::SIDECAR_INVALID,
+                false,
+            )),
         }
     }
 
@@ -5343,6 +5459,12 @@ impl<R: Renderer> LumenApp<R> {
         ];
         if self.session.is_some() {
             fristen.push(self.rebuild.next_deadline());
+        }
+        // GPU-6: Editor-p95 altert, Hinweis „wartet auf GPU-Budget“ (nur
+        // kuenftige Fristen, sonst Dauerschleife).
+        fristen.push(self.thumbs.p95_deadline().filter(|&t| t > now));
+        if self.export_jobs.open().next().is_some() {
+            fristen.push(self.thumbs.gpu_wait_hint_deadline().filter(|&t| t > now));
         }
         // Offene GPU-Ergebnisse und ein Nach-Render (gehaltener Bypass nach
         // einem Readback) brauchen den naechsten Frame.
@@ -5783,6 +5905,14 @@ struct AppCurveOps<'a> {
     editable: bool,
 }
 
+/// Aktionsgrenze (Ruling CORE-2, Review r2 APPEDITOR-7): nicht endliche
+/// Werte (NaN, +-Unendlich) werden verworfen, nie uebernommen (kein
+/// Verlaufsschritt, kein Autosave). `lumen_core` reicht NaN nach JS-
+/// Semantik durch, die Begleitdatei saehe sonst `null` und gaelte als defekt.
+fn endlich(werte: &[f64]) -> bool {
+    werte.iter().all(|v| v.is_finite())
+}
+
 impl AppCurveOps<'_> {
     /// Kurvenzug beginnt/endet; er ist nie eine Entrauschen-Geste und
     /// rendert auf das N4-Ziehbild (Ruling 15).
@@ -5804,7 +5934,7 @@ impl AppCurveOps<'_> {
 
 impl CurveOps for AppCurveOps<'_> {
     fn set_point(&mut self, i: usize, x: f64, y: f64, g: Gesture) {
-        if !self.editable {
+        if !self.editable || (g != Gesture::Release && !endlich(&[x, y])) {
             return;
         }
         match g {
@@ -5821,7 +5951,7 @@ impl CurveOps for AppCurveOps<'_> {
     }
 
     fn add_point(&mut self, x: f64, y: f64) -> Option<usize> {
-        if !self.editable {
+        if !self.editable || !endlich(&[x, y]) {
             return None;
         }
         let now = self.clock.now();
@@ -5963,6 +6093,7 @@ impl<R: Renderer> LumenApp<R> {
         if laufend.is_empty() && wartend.is_empty() && fertig.is_none() {
             return;
         }
+        let gpu_wartet = self.thumbs.gpu_budget_waiting(self.clock.now());
         let (out, aktion) = egui::Panel::bottom("lumen-export-bar")
             .exact_size(job_bar::BAR_H)
             .resizable(false)
@@ -5972,7 +6103,14 @@ impl<R: Renderer> LumenApp<R> {
                     .inner_margin(egui::Margin::symmetric(16, 4)),
             )
             .show(ui, |ui| {
-                job_bar::show(ui, std::iter::empty(), &laufend, &wartend, fertig.as_ref())
+                job_bar::show(
+                    ui,
+                    std::iter::empty(),
+                    &laufend,
+                    gpu_wartet,
+                    &wartend,
+                    fertig.as_ref(),
+                )
             })
             .inner;
         for j in out.export {
@@ -6009,6 +6147,7 @@ impl<R: Renderer> LumenApp<R> {
         let mut notiz_aus = banners::BannerOutput::default();
         let export_laufend: Vec<crate::export_worker::ExportProgress> =
             self.export_jobs.open().map(|j| j.progress).collect();
+        let gpu_wartet = self.thumbs.gpu_budget_waiting(now);
         let export_wartend = self.export_waiting_bar();
         let export_fertig = self.export_done_job().cloned();
         let mut export_abbruch = Vec::new();
@@ -6034,6 +6173,7 @@ impl<R: Renderer> LumenApp<R> {
                         ui,
                         lib.jobs(),
                         &export_laufend,
+                        gpu_wartet,
                         &export_wartend,
                         export_fertig.as_ref(),
                     );

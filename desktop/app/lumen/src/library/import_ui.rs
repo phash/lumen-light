@@ -4,7 +4,7 @@
 //! Dateisystem-Zugriffe (`folders_for_drop`) laufen nur auf einem
 //! Hilfs-Thread der App, nie in `ui()`.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use egui::accesskit::Role;
 use egui::{Id, RichText, ScrollArea, WidgetInfo};
@@ -125,17 +125,31 @@ fn canonical_key(path: &Path) -> PathBuf {
         if let Ok(k) = p.canonicalize() {
             break k;
         }
-        match (p.parent(), p.file_name()) {
-            (Some(eltern), Some(name)) => {
+        // `..` am Ende (hinter einem fehlenden Teil): `file_name` ist dann
+        // `None`; mitnehmen und unten aufloesen (Review r2 APPLIBRARY-5).
+        let letzte = p.components().next_back();
+        match (p.parent(), letzte) {
+            (Some(eltern), Some(Component::Normal(name))) => {
                 rest.push(name.to_owned());
                 p = eltern;
             }
+            (Some(eltern), Some(Component::ParentDir)) => {
+                rest.push(std::ffi::OsString::from(".."));
+                p = eltern;
+            }
+            (Some(eltern), Some(Component::CurDir)) => p = eltern,
             _ => break p.to_path_buf(),
         }
     };
+    // `basis` ist kanonisch, der Rest existiert nicht (keine Symlinks):
+    // `..` darin lexikalisch aufloesen ist exakt.
     let mut voll = basis;
     for n in rest.into_iter().rev() {
-        voll.push(n);
+        if n == ".." {
+            voll.pop();
+        } else {
+            voll.push(n);
+        }
     }
     lumen_catalog::own_writes::same_key(&voll)
 }
@@ -270,4 +284,33 @@ pub fn import_result(ctx: &egui::Context, s: &JobSummary) -> bool {
             });
         });
     zu || m.should_close()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Review r2 APPLIBRARY-5: `..` hinter einem fehlenden Teil bricht den
+    /// kanonischen Vergleich nicht ab.
+    #[test]
+    fn dotdot_hinter_fehlendem_teil() {
+        let tmp = std::env::temp_dir().join(format!("lumen-dotdot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let karte = tmp.join("NIKON");
+        std::fs::create_dir_all(karte.join("DCIM")).unwrap();
+        let cards = vec![CardInfo {
+            id: lumen_catalog::CardId("k".into()),
+            label: "NIKON".into(),
+            root: karte.clone(),
+        }];
+        let ziel = tmp.join("fehlt/x/../../NIKON/Fotos");
+        assert!(
+            card_root_for_target(&ziel, &cards, &[]).is_some(),
+            "{ziel:?}"
+        );
+        // Daneben, nicht auf der Karte.
+        let daneben = tmp.join("fehlt/../anders/Fotos");
+        assert!(card_root_for_target(&daneben, &cards, &[]).is_none());
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
 }
