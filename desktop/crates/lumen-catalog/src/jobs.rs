@@ -144,11 +144,21 @@ enum Work {
     Xmp(XmpTask),
 }
 
+/// Ergebnis eines Bildes fuer einen Phase-2-Job; `vorrang` = sichtbares
+/// Bild, sofort schreiben statt im 50-ms-Buendel (Manuel 2026-12-09, 1A).
+/// Die Marke reist mit dem Ergebnis: ein gemeinsamer Zaehler im Pool ordnete
+/// sie dem Job zu, der zuerst irgendein Ergebnis empfing (zwei Abonnenten
+/// desselben Bildes oder ein paralleler Job), nicht dem sichtbaren Bild.
+pub(crate) struct Phase2Result {
+    pub(crate) outcome: MetaOutcome,
+    pub(crate) vorrang: bool,
+}
+
 /// Ein Job, der auf das Ergebnis eines Bildes wartet.
 struct Sub {
     job: JobId,
     cancel: Arc<AtomicBool>,
-    tx: Sender<MetaOutcome>,
+    tx: Sender<Phase2Result>,
 }
 
 /// Ein Bild in der Warteschlange und alle Jobs, die es wollen.
@@ -223,9 +233,6 @@ pub(crate) struct Jobs {
     stop: AtomicBool,
     /// Ein Fortsetzen-Job laeuft.
     resuming: AtomicBool,
-    /// Ergebnisse sichtbarer Bilder, die Phase 2 sofort schreiben soll
-    /// (statt im 50-ms-Buendel; Manuel 2026-12-09, 1A).
-    urgent: AtomicUsize,
     /// Testhaken: Groessen der geschriebenen Phase-2-Buendel.
     bundles: Mutex<Vec<usize>>,
     /// Waehrend ein Fortsetzen-Job lief, kam neue Arbeit (Abgleich): danach
@@ -322,7 +329,6 @@ impl Jobs {
             hash_cv: Condvar::new(),
             stop: AtomicBool::new(false),
             resuming: AtomicBool::new(false),
-            urgent: AtomicUsize::new(0),
             bundles: Mutex::new(Vec::new()),
             resume_again: AtomicBool::new(false),
             threads: Mutex::new(Vec::new()),
@@ -727,14 +733,6 @@ impl Jobs {
         *lock(&self.budget)
     }
 
-    /// Wartet ein sichtbares Ergebnis auf sofortiges Schreiben? Nimmt eine
-    /// Marke (der Pool setzt je sichtbarem Ergebnis eine, vor dem Senden).
-    pub(crate) fn take_urgent(&self) -> bool {
-        self.urgent
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .is_ok()
-    }
-
     /// Testhaken: ein Phase-2-Buendel dieser Groesse wurde geschrieben.
     pub(crate) fn note_bundle(&self, n: usize) {
         lock(&self.bundles).push(n);
@@ -760,7 +758,7 @@ impl Jobs {
         job: JobId,
         cancel: &Arc<AtomicBool>,
         items: Vec<MetaItem>,
-        tx: &Sender<MetaOutcome>,
+        tx: &Sender<Phase2Result>,
     ) -> u64 {
         let mut q = lock(&self.queue);
         let mut n = 0;
@@ -868,12 +866,12 @@ impl Jobs {
                 format: None,
                 msg: PANIC_TEXT.to_owned(),
             });
-            if vorrang {
-                // Vor dem Senden: Phase 2 sieht die Marke mit dem Ergebnis.
-                self.urgent.fetch_add(1, Ordering::SeqCst);
-            }
+            // Jeder Abonnent bekommt die Vorrang-Marke mit seinem Ergebnis.
             for s in &job.subs {
-                let _ = s.tx.send(outcome.clone());
+                let _ = s.tx.send(Phase2Result {
+                    outcome: outcome.clone(),
+                    vorrang,
+                });
             }
         }
     }

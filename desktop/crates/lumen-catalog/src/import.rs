@@ -900,13 +900,13 @@ pub(crate) fn phase2(
     };
     while done < total && !cancel.load(Ordering::SeqCst) {
         // Sichtbares Bild (Vorrang) sofort schreiben, nicht im 50-ms-Buendel
-        // (Manuel 2026-12-09, 1A: erster Bildschirm nach dem Start). Je
-        // empfangenem Ergebnis hoechstens eine Marke.
+        // (Manuel 2026-12-09, 1A: erster Bildschirm nach dem Start). Die
+        // Marke kommt mit dem Ergebnis (`Phase2Result`).
         let mut sofort = false;
         match rx.recv_timeout(BUNDLE_MS) {
-            Ok(outcome) => {
+            Ok(crate::jobs::Phase2Result { outcome, vorrang }) => {
                 done += 1;
-                sofort = jobs.take_urgent();
+                sofort = vorrang;
                 match &outcome {
                     MetaOutcome::Done(_) => buffer.push(outcome),
                     MetaOutcome::Failed { path, msg, .. } => {

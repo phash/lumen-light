@@ -120,10 +120,21 @@ fn einstellungen_entprellt_geschrieben() {
     let mut l = bibliothek(3);
     let s = l.a().settings.clone();
     l.app().set_settings(s, Some(pfad.clone()));
+    // Langsames Schreiben (fsync auf voller Platte) nachstellen: der Test
+    // darf die Datei erst nach dem Schreiber lesen.
+    l.app().settings_writer.__set_write_delay(200);
     l.waehle(ids::FILTER_FLAG, "Ohne Markierung");
     assert!(!pfad.exists(), "entprellt, nicht sofort");
     l.spaeter(1_100);
     l.laufen(2);
+    // `tick` hat den Stand an `lumen-settings` abgegeben; geschrieben wird
+    // dort asynchron (APPEDITOR-12) -> auf den Schreiber warten.
+    let w = &l.a().settings_writer;
+    assert!(
+        w.wait_idle(std::time::Duration::from_secs(10)),
+        "settings.toml nicht geschrieben"
+    );
+    assert!(!w.pending(), "Stand nicht abgegeben");
     let text = std::fs::read_to_string(&pfad).expect("settings.toml");
     assert!(text.contains("none"), "{text}");
 }
