@@ -666,6 +666,15 @@ fn kamera_import_und_watcher_gleiches_ziel() {
 /// Einhaengepunkt; solange der Volume-Stand noch „eingehaengt“ sagt, setzt
 /// der Abgleich trotzdem kein „fehlt“ (anderes `st_dev` = nicht mehr
 /// eingehaengt). Gegenprobe mit echtem `st_dev`: wirklich geloescht = fehlt.
+// Geraetenummer-Pruefung gibt es nur unter Unix: unter Windows
+// verschwindet ein ausgehaengtes Laufwerk samt Pfad.
+#[cfg(windows)]
+#[test]
+fn leerer_einhaengepunkt_ist_nicht_fehlt() {
+    eprintln!("SKIP leerer_einhaengepunkt_ist_nicht_fehlt (Windows)");
+}
+
+#[cfg(unix)]
 #[test]
 fn leerer_einhaengepunkt_ist_nicht_fehlt() {
     let t = TempDir::new("w-leerer-mount");
@@ -729,6 +738,15 @@ fn halt_nach_liste(
 /// R2-CATALOGB-7: aushaengen zwischen dem Lesen des Ordners und dem Apply
 /// im Writer: der Writer prueft die Geraetenummer selbst und setzt kein
 /// „fehlt“ (rot ohne die Pruefung in `Writer::reconcile_apply`).
+// Geraetenummer-Pruefung gibt es nur unter Unix: unter Windows
+// verschwindet ein ausgehaengtes Laufwerk samt Pfad.
+#[cfg(windows)]
+#[test]
+fn aushaengen_zwischen_liste_und_apply_nicht_fehlt() {
+    eprintln!("SKIP aushaengen_zwischen_liste_und_apply_nicht_fehlt (Windows)");
+}
+
+#[cfg(unix)]
 #[test]
 fn aushaengen_zwischen_liste_und_apply_nicht_fehlt() {
     let t = TempDir::new("w-aushaengen-apply");
