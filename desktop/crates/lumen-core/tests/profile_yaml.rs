@@ -433,3 +433,70 @@ fn name_wird_nicht_getrimmt_und_js_leerraum() {
     let p = parse_profile_yaml(&format!("{head}\" a \"\n")).expect("Name");
     assert_eq!(p.name, " a ");
 }
+
+/// Review r1 CORE-3: Steuerzeichen und Riesen-Namen werden abgelehnt.
+#[test]
+fn name_mit_steuerzeichen_oder_zu_lang_wird_abgelehnt() {
+    use lumen_core::profile_yaml::MAX_NAME_CHARS;
+    let doc = |name: &str| format!("lumenProfile: 1\nname: {name}\nadjustments: {{}}\n");
+    for bad in ["\"a\\u0007b\"", "\"a\\nb\"", "\"a\\tb\"", "\"a\\x7fb\""] {
+        assert_eq!(
+            parse_profile_yaml(&doc(bad)),
+            Err(ProfileYamlError::InvalidName),
+            "{bad}"
+        );
+    }
+    let lang = "x".repeat(MAX_NAME_CHARS);
+    assert!(parse_profile_yaml(&doc(&lang)).is_ok());
+    let zu_lang = "ä".repeat(MAX_NAME_CHARS + 1);
+    assert_eq!(
+        parse_profile_yaml(&doc(&zu_lang)),
+        Err(ProfileYamlError::InvalidName)
+    );
+}
+
+/// Review r1 CORE-4: klassische Alias-Bombe (nicht rekursiv, exponentiell)
+/// bricht schnell ab.
+#[test]
+fn alias_bombe_bricht_schnell_ab() {
+    let mut t = String::from("lumenProfile: 1\nname: x\n");
+    t.push_str("a0: &a0 [x,x,x,x,x,x,x,x,x,x]\n");
+    for i in 1..9 {
+        let refs = vec![format!("*a{}", i - 1); 10].join(",");
+        t.push_str(&format!("a{i}: &a{i} [{refs}]\n"));
+    }
+    t.push_str("adjustments: {}\n");
+    let start = std::time::Instant::now();
+    assert_eq!(parse_profile_yaml(&t), Err(ProfileYamlError::InvalidYaml));
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(1),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+/// Review r1 CORE-4: Tiefe 16 erlaubt, 17 abgelehnt (`MAX_DEPTH`), unter
+/// einem unbekannten Wurzelschluessel.
+#[test]
+fn tiefe_17_abgelehnt_16_erlaubt() {
+    let doc = |tiefe: usize| {
+        // Wurzel-Map = Ebene 1; `extra` oeffnet tiefe - 1 weitere Maps.
+        let mut v = String::from("1");
+        for _ in 1..tiefe {
+            v = format!("{{a: {v}}}");
+        }
+        format!("lumenProfile: 1\nname: x\nadjustments: {{}}\nextra: {v}\n")
+    };
+    let tief = |n: usize| parse_profile_yaml(&doc(n));
+    assert_ne!(tief(16), Err(ProfileYamlError::InvalidYaml), "16 Ebenen");
+    assert_eq!(tief(17), Err(ProfileYamlError::InvalidYaml), "17 Ebenen");
+}
+
+/// Review r1 CORE-5 (Verdacht): `-0` ueber einen Alias bleibt -0 wie in yaml@2.
+#[test]
+fn minus_null_ueber_alias() {
+    let t = "lumenProfile: 1\nname: x\nadjustments: {exposure: &z -0, contrast: *z}\n";
+    let p = parse_profile_yaml(t).expect("gueltig");
+    assert_eq!(p.adjustments.exposure.to_bits(), (-0.0_f64).to_bits());
+    assert_eq!(p.adjustments.contrast.to_bits(), (-0.0_f64).to_bits());
+}

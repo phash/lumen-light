@@ -44,11 +44,13 @@ pub use downscale::box_downscale;
 pub use error::{HE_UNSUPPORTED_MESSAGE, RawError};
 pub use head::{HEAD_MAX, HEAD_PREFIX, HeadInfo, read_head, read_head_path};
 pub use image_decoder::ImageDecoder;
+#[doc(hidden)]
+pub use libraw_decoder::__unpacks_on_this_thread;
 pub use libraw_decoder::LibRawDecoder;
-pub use meta::{RawMeta, local_wall_clock, read_meta};
+pub use meta::{MAX_META_TEXT_BYTES, RawMeta, local_wall_clock, read_meta};
 pub use probe::{RawFormat, SourceFormat, detect_format, refine_format};
 pub use proxy::{DRAG_PROXY_MIN_EDGE, PROXY_MAX_LONG_EDGE, drag_proxy_long_edge, proxy_long_edge};
-pub use source::RawSource;
+pub use source::{MAX_SOURCE_BYTES, RawSource};
 #[doc(hidden)]
 pub use staged::{__open_staged_source, __staged_source};
 pub use staged::{Notify, OpenOptions, StageEvent, StagePoll, StagedOpen, open_staged};
@@ -56,6 +58,11 @@ pub use staged::{Notify, OpenOptions, StageEvent, StagePoll, StagedOpen, open_st
 pub use threads::__with_thread_cap;
 pub use threads::decode_threads;
 pub use thumb::{ThumbPixels, embedded_preview, embedded_preview_path, thumb_rgba8};
+/// Nur fuer Tests (Review r1 RAW-4): EXIF-Orientierung aus IFD0.
+#[doc(hidden)]
+pub fn __ifd0_orientation(bytes: &[u8]) -> Option<u8> {
+    tiff::ifd0_orientation(bytes)
+}
 pub use tiff::{JpegPreview, is_dng, jpeg_previews, largest_jpeg_preview, pick_preview};
 
 /// 16-bit-RGB-Bild, `width * height * 3` Werte (RGB verschachtelt, kein Alpha).

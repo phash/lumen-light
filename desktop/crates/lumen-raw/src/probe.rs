@@ -13,6 +13,13 @@ pub enum RawFormat {
     Raf,
     Rw2,
     Orf,
+    /// Nikon Coolpix (TIFF-Kopf, nur per Endung).
+    Nrw,
+    /// Pentax (TIFF-Kopf, nur per Endung; Pentax-DNG wird per `refine_format`
+    /// nicht umgedeutet, Endung `dng` gilt).
+    Pef,
+    /// Samsung (TIFF-Kopf, nur per Endung).
+    Srw,
 }
 
 /// Art der Bildquelle.
@@ -64,6 +71,11 @@ pub fn detect_format(head: &[u8], ext: &str) -> Option<SourceFormat> {
             "nef" => Some(Raw(Nef)),
             "arw" => Some(Raw(Arw)),
             "dng" => Some(Raw(Dng)),
+            // Review r1 RAW-1: alle TIFF-basierten RAW-Endungen aus
+            // `lumen_core::formats::SUPPORTED_EXT` (Test prueft den Abgleich).
+            "nrw" => Some(Raw(Nrw)),
+            "pef" => Some(Raw(Pef)),
+            "srw" => Some(Raw(Srw)),
             "tif" | "tiff" => Some(Tiff),
             _ => None,
         };

@@ -226,3 +226,55 @@ fn unbekannter_schluessel_in_signatures() {
         Err(SigError::Format(_))
     ));
 }
+
+/// Review r1 CORE-10: neue Installation nach Ablauf des Zertifikats wird
+/// abgelehnt; ein Zertifikat mit leerem Fenster ist nie gueltig.
+#[test]
+fn neue_installation_nach_ablauf_abgelehnt() {
+    let m = spec_toml_block(SPEC, FIRST);
+    let (p, root, counter) = (
+        SigningKey::from_bytes(&[7u8; 32]),
+        SigningKey::from_bytes(&[9u8; 32]),
+        SigningKey::from_bytes(&[11u8; 32]),
+    );
+    let rootpk = *root.verifying_key().as_bytes();
+    let na = "2027-03-01T00:00:00Z";
+    let s = parse_signatures(
+        marketplace_toml(
+            m.as_bytes(),
+            &p,
+            &counter,
+            &root,
+            "2026-12-01T10:00:00Z",
+            na,
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let na_t = parse_time(na).unwrap();
+    assert_eq!(
+        verify_marketplace_install(m.as_bytes(), ID, VER, "shader", &s, &rootpk, na_t),
+        Ok(())
+    );
+    assert_eq!(
+        verify_marketplace_install(m.as_bytes(), ID, VER, "shader", &s, &rootpk, na_t + 1),
+        Err(SigError::CertExpiredAt(na_t))
+    );
+
+    // Vertauschtes Fenster, korrekt vom Root signiert.
+    let (nb, na2) = ("2027-01-01T00:00:00Z", "2026-01-01T00:00:00Z");
+    let sig = root.sign(&cert_message(
+        "countersign",
+        counter.verifying_key().as_bytes(),
+        parse_time(nb).unwrap(),
+        parse_time(na2).unwrap(),
+    ));
+    let c = Cert {
+        role: "countersign".into(),
+        key: b64(counter.verifying_key().as_bytes()),
+        not_before: nb.into(),
+        not_after: na2.into(),
+        root_sig: b64(&sig.to_bytes()),
+    };
+    assert!(matches!(verify_cert(&c, &rootpk), Err(SigError::Format(_))));
+}

@@ -14,6 +14,8 @@ fn leere_datei_gibt_fehler() {
 #[test]
 fn abgeschnittene_datei_gibt_fehler_ohne_absturz() {
     let Some(path) = testutil::fixture("Nikon_D7100.NEF") else {
+        // Review r1 RAW-9: mit LUMEN_REQUIRE_FIXTURES=1 kein stiller SKIP.
+        assert!(!testutil::require_fixtures(), "Nikon_D7100.NEF fehlt");
         return;
     };
     let bytes = std::fs::read(path).expect("Fixture lesbar");

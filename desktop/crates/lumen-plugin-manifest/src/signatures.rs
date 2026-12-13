@@ -242,12 +242,14 @@ pub fn verify_cert(c: &Cert, root: &[u8; 32]) -> Result<(), SigError> {
             c.role
         )));
     }
-    let msg = cert_message(
-        &c.role,
-        &key,
-        parse_time(&c.not_before)?,
-        parse_time(&c.not_after)?,
-    );
+    let (nb, na) = (parse_time(&c.not_before)?, parse_time(&c.not_after)?);
+    // Leeres Fenster (Review r1 CORE-10): nie gueltig, auch wenn signiert.
+    if nb > na {
+        return Err(SigError::Format(
+            "cert: not-before liegt nach not-after".into(),
+        ));
+    }
+    let msg = cert_message(&c.role, &key, nb, na);
     verify(root, &msg, &sig)
 }
 
@@ -292,4 +294,29 @@ pub fn verify_marketplace(
         &marketplace_message(manifest, id, version, tier, &mk.review_id, published, &psig),
         &sig,
     )
+}
+
+/// Neue Marketplace-Installation (Spec "Signaturen": abgelehnt, wenn jetzt >
+/// `not-after`): `verify_marketplace` plus Ablaufpruefung gegen `now`
+/// (Unix-Sekunden). Bereits installierte Plugins pruefen nur
+/// `verify_marketplace` (`published-at` im Fenster). Review r1 CORE-10.
+pub fn verify_marketplace_install(
+    manifest: &[u8],
+    id: &str,
+    version: &str,
+    tier: &str,
+    s: &Signatures,
+    root: &[u8; 32],
+    now: u64,
+) -> Result<(), SigError> {
+    verify_marketplace(manifest, id, version, tier, s, root)?;
+    let mk = s
+        .marketplace
+        .as_ref()
+        .ok_or(SigError::Format("[marketplace] fehlt".into()))?;
+    let na = parse_time(&mk.cert.not_after)?;
+    if now > na {
+        return Err(SigError::CertExpiredAt(na));
+    }
+    Ok(())
 }

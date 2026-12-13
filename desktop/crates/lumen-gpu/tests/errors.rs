@@ -199,3 +199,106 @@ fn ohne_adapter_lesbarer_fehler() {
         assert_eq!(err.to_string(), erwartet, "{backends:?}");
     }
 }
+
+/// Parameter mit Entrauschen, Schaerfen und einer Radialmaske (alle drei
+/// Vorpass-Caches).
+fn vorpass_params(img: &Rgb16Image) -> DevelopParams {
+    use lumen_core::mask::{
+        LocalAdjustments, MaskId, MaskInstance, MaskShape, PointUv, RadialMask,
+    };
+    let mut a = Adjustments::new_image();
+    a.noise_reduction = 0.5;
+    a.sharpness = 0.5;
+    DevelopParams::from_adjustments(&a)
+        .with_masks(vec![MaskInstance {
+            id: MaskId("m0".into()),
+            shape: MaskShape::Radial(RadialMask {
+                center: PointUv { u: 0.5, v: 0.5 },
+                rx: 0.3,
+                ry: 0.2,
+                feather: 0.4,
+            }),
+            local_adj: LocalAdjustments {
+                exposure: 0.5,
+                ..LocalAdjustments::default()
+            },
+        }])
+        .with_noise(Some(lumen_gpu::estimate_noise(img, 2)))
+}
+
+/// Review r1 GPU-8: Geraeteverlust liefert `DeviceLost` und leert alle drei
+/// Vorpass-Caches.
+#[test]
+fn geraeteverlust_leert_vorpass_caches() {
+    let gpu = gpu_fuer_test();
+    let dev = Developer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm);
+    let img = Rgb16Image {
+        width: 64,
+        height: 48,
+        data: (0..64 * 48 * 3)
+            .map(|i| (i * 977 % 65_536) as u16)
+            .collect(),
+    };
+    let src = SourceTexture::upload(&gpu, &img).expect("Upload");
+    let p = vorpass_params(&img);
+    dev.render_to_rgba8(&gpu, &src, &p)
+        .expect("Rendern vor dem Verlust");
+    assert_eq!(dev.__denoise_cache_entries(), 1);
+    assert_eq!(dev.__detail_cache_entries(), 1);
+    assert_eq!(dev.__mask_effect_entries(), 1);
+
+    gpu.device.destroy();
+    let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+    assert!(gpu.is_lost());
+    let r = dev.render_to_rgba8(&gpu, &src, &p);
+    assert!(matches!(r, Err(GpuError::DeviceLost(_))), "{:?}", r.err());
+    assert_eq!(dev.__denoise_cache_entries(), 0, "Entrauschen-Cache");
+    assert_eq!(dev.__detail_cache_entries(), 0, "Detail-Cache");
+    assert_eq!(dev.__mask_effect_entries(), 0, "Masken-Cache");
+}
+
+/// Review r1 GPU-5 (b): Geraeteverlust mitten im Export (zwischen zwei
+/// Scheduler-Einreichungen) kommt als `DeviceLost`, nicht als Lesefehler;
+/// danach ist kein Hintergrund-Submit mehr „in Arbeit“.
+#[test]
+fn geraeteverlust_im_export_ist_device_lost() {
+    use lumen_gpu::{ExportRenderer, GpuScheduler, SchedClock};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+    struct Uhr(AtomicU64);
+    impl SchedClock for Uhr {
+        fn now_ms(&self) -> u64 {
+            self.0.fetch_add(1, Ordering::SeqCst)
+        }
+    }
+    let gpu = gpu_fuer_test();
+    let img = Rgb16Image {
+        width: 96,
+        height: 64,
+        data: (0..96 * 64 * 3)
+            .map(|i| (i * 613 % 65_536) as u16)
+            .collect(),
+    };
+    let p = vorpass_params(&img);
+    let sched = GpuScheduler::new(Arc::new(Uhr(AtomicU64::new(0))));
+    let ex = ExportRenderer::new(&gpu, Arc::clone(&sched));
+    ex.__export_tile_size(Some(32));
+    // Der dritte Blick auf `stop` (vor dem dritten Pass der ersten Kachel)
+    // zerstoert das Geraet und laesst den Export weiterlaufen.
+    let fragen = AtomicU32::new(0);
+    let r = ex.render(
+        &gpu,
+        &img,
+        &p,
+        &|| {
+            if fragen.fetch_add(1, Ordering::SeqCst) == 3 {
+                gpu.device.destroy();
+                let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+            }
+            false
+        },
+        &mut |_, _| {},
+    );
+    assert!(matches!(r, Err(GpuError::DeviceLost(_))), "{:?}", r.err());
+    assert!(!sched.in_flight(), "Platz in Arbeit belegt");
+}

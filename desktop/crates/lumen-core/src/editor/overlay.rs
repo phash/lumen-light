@@ -33,9 +33,12 @@ pub const HANDLE_HIT_PX: f64 = 24.0;
 /// Punkte des gezeichneten Radial-Umrisses (Spec "Masken", Overlays).
 pub const RADIAL_OUTLINE_POINTS: usize = 64;
 
-/// Kleinster Radius eines Tasten-Nudges (`RadialMaskOverlay.tsx:96-103`); die
-/// Aktion klemmt danach auf 0,02 (Web-Eigenheit, bleibt).
-const NUDGE_MIN_RADIUS: f64 = 0.01;
+/// Kleinster Radius eines Tasten-Nudges. Web (`RadialMaskOverlay.tsx:96-103`)
+/// nimmt 0,01 und die Aktion klemmt danach auf 0,02; das ergab am Minimum
+/// einen leeren Undo-Schritt. Desktop nimmt die Grenze der Aktion
+/// (`clamp_radius`) und liefert ohne Aenderung keinen Edit (Review r1 CORE-11,
+/// Abweichung von Spec N4 "Web-Eigenheit bleibt").
+const NUDGE_MIN_RADIUS: f64 = 0.02;
 
 /// Alles, was die Overlay-Rechnung ueber das Bild wissen muss.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -506,9 +509,10 @@ pub fn nudge(
             let r = radial_of(m)?;
             // Rechts/hoch vergroessert, links/runter verkleinert.
             let delta = if dx != 0.0 { dx } else { -dy };
-            Some(OverlayEdit::RadialRadii {
+            let rx = js::max(NUDGE_MIN_RADIUS, r.rx + delta);
+            (rx != r.rx).then(|| OverlayEdit::RadialRadii {
                 id: m.id.clone(),
-                rx: js::max(NUDGE_MIN_RADIUS, r.rx + delta),
+                rx,
                 ry: r.ry,
             })
         }
@@ -517,10 +521,11 @@ pub fn nudge(
             let r = radial_of(m)?;
             // Runter/rechts vergroessert (Griff sitzt unten).
             let delta = if dy != 0.0 { dy } else { dx };
-            Some(OverlayEdit::RadialRadii {
+            let ry = js::max(NUDGE_MIN_RADIUS, r.ry + delta);
+            (ry != r.ry).then(|| OverlayEdit::RadialRadii {
                 id: m.id.clone(),
                 rx: r.rx,
-                ry: js::max(NUDGE_MIN_RADIUS, r.ry + delta),
+                ry,
             })
         }
     }

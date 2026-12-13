@@ -511,3 +511,42 @@ fn vorschau_hochformat_gedreht() {
     assert_eq!((w, h), (p.height, p.width), "gedreht");
     assert_eq!(rgba.len(), w as usize * h as usize * 4);
 }
+
+/// Review r1 RAW-1: eine PEF/SRW/NRW-Quelle mit TIFF-Kopf geht an LibRaw.
+#[test]
+fn pef_srw_nrw_gehen_an_libraw() {
+    let reg = DecoderRegistry::with_builtin();
+    for (name, kopf) in [
+        ("x.pef", b"MM\0*\0\0\0\x08".to_vec()),
+        ("x.SRW", b"II*\0\x08\0\0\0".to_vec()),
+        ("x.nrw", b"II*\0\x08\0\0\0".to_vec()),
+    ] {
+        let mut daten = kopf;
+        daten.resize(64, 0);
+        assert_eq!(
+            reg.__candidates(&RawSource::from_bytes(name, daten)),
+            ["libraw"],
+            "{name}"
+        );
+    }
+}
+
+/// Review r1 RAW-4: IFD0-Orientierung auch bei ORF- und RW2-Kopf.
+#[test]
+fn ifd0_orientierung_bei_orf_und_rw2_kopf() {
+    for (kopf, le) in [
+        (b"IIRO", true),
+        (b"IIRS", true),
+        (b"IIU\0", true),
+        (b"MMOR", false),
+    ] {
+        let mut t = tiff(le, &Ifd::neu(vec![(0x0112, Wert::Short(6))]));
+        t[..4].copy_from_slice(kopf);
+        assert_eq!(
+            lumen_raw::__ifd0_orientation(&t),
+            Some(6),
+            "{}",
+            String::from_utf8_lossy(kopf)
+        );
+    }
+}

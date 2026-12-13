@@ -388,9 +388,11 @@ pub fn is_dng(bytes: &[u8]) -> bool {
 }
 
 /// EXIF-Orientierung (Tag 0x0112) aus IFD0, nur Werte 1..8.
+/// Kennt auch die ORF-/RW2-Kopfvarianten (`bei_roh`, Review r1 RAW-4).
 pub(crate) fn ifd0_orientation(bytes: &[u8]) -> Option<u8> {
     let mut besuch = Besuch::default();
-    let (t, e, _) = ifd0(bytes, &mut besuch)?;
+    let t = Tiff::bei_roh(bytes, 0)?;
+    let (e, _) = t.ifd(t.ifd0()?, &mut besuch)?;
     let o = t.zahl(finde(&e, TAG_ORIENTATION)?)?;
     u8::try_from(o).ok().filter(|o| (1..=8).contains(o))
 }

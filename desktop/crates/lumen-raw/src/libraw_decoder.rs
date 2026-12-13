@@ -2,7 +2,7 @@
 
 use libraw_sys as sys;
 
-use crate::decoder::{Claim, Decoder, ImageSink, PixelFormat, TaskCx};
+use crate::decoder::{Claim, Decoder, ImageSink, MAX_EDGE, PixelFormat, TaskCx};
 use crate::handle::Handle;
 use crate::meta::{flip_to_exif, format_exposure, oriented_size, wall_clock_from_mktime};
 use crate::threads::with_thread_cap;
@@ -62,16 +62,28 @@ impl Decoder for LibRawDecoder {
         }
     }
 
+    /// Orientierung aus LibRaw (`sizes.flip`) fuer eine Vorschau ohne
+    /// eigenes Tag (CR3, RAF ohne EXIF im JPEG). Kopf-Zugriff wie die
+    /// LibRaw-Vorschau (`libraw_thumb`) auf dem mmap.
+    fn preview_orientation(&self, src: &RawSource) -> Option<u8> {
+        let handle = Handle::open(src.bytes(), false).ok()?;
+        Some(flip_to_exif(handle.flip()))
+    }
+
     /// `open_buffer` ohne `unpack`: Kopf und Makernote, nie Pixel. Liest auf
-    /// dem mmap bzw. dem Speicher der Quelle (bei `open_read` einmal ganz).
+    /// der eigenen Kopie (`read_all`), nicht auf dem mmap: LibRaw folgt
+    /// Offsets durch die ganze Datei, und eine waehrenddessen gekuerzte Datei
+    /// loeste auf dem Mapping SIGBUS aus (Review r1 RAW-3, Ruling 18 erlaubt
+    /// das mmap nur fuer kurze Kopf-/Vorschau-Zugriffe). Die Kopie bleibt in
+    /// der Quelle fuer einen folgenden Decode.
     fn read_meta(&self, src: &RawSource, cx: &TaskCx) -> Result<RawMeta, RawError> {
         if cx.is_cancelled() {
             return Err(RawError::Cancelled);
         }
-        let bytes = src.bytes();
-        let handle = Handle::open(bytes, false).map_err(|e| he_statt(e, bytes))?;
+        let bytes = src.read_all_cancellable(&cx.cancel)?;
+        let handle = Handle::open(&bytes, false).map_err(|e| he_statt(e, &bytes))?;
         let size = handle.size();
-        Ok(meta_aus(&handle, bytes, size))
+        Ok(meta_aus(&handle, &bytes, size))
     }
 
     fn decode(
@@ -85,7 +97,7 @@ impl Decoder for LibRawDecoder {
             return Err(RawError::Cancelled);
         }
         // Ruling 18: Decode auf eigener Kopie, nicht auf dem mmap.
-        let bytes = src.read_all()?;
+        let bytes = src.read_all_cancellable(&cx.cancel)?;
         with_thread_cap(cx.max_threads, || {
             decode_libraw(&bytes, mode, cx, out).map_err(|e| he_statt(e, &bytes))
         })
@@ -130,7 +142,21 @@ fn decode_libraw(
     let mut handle = Handle::open(bytes, mode == DecodeMode::Half)?;
     // Groesse nach `open_buffer` (voll, auch bei `half_size`), wie `read_meta`.
     let size = handle.size();
+    // Riesige Kanten vor `unpack`/`dcraw_process` ablehnen (Review r1 RAW-7),
+    // nicht erst beim Ausgabepuffer nach Sekunden Demosaic und GB Spitze.
+    let (aw, ah) = if mode == DecodeMode::Half {
+        (size.0.div_ceil(2), size.1.div_ceil(2))
+    } else {
+        size
+    };
+    if aw > MAX_EDGE || ah > MAX_EDGE {
+        return Err(RawError::TooLarge {
+            width: aw,
+            height: ah,
+        });
+    }
     handle.set_cancel(&cx.cancel);
+    UNPACKS.with(|n| n.set(n.get() + 1));
     handle.unpack()?;
     handle.dcraw_process()?;
     ausgeben(&mut handle, bytes, size, out)
@@ -255,4 +281,15 @@ mod tests {
         decode_libraw(&bytes, DecodeMode::Half, &cx, &mut sink).expect("ohne Abbruch");
         assert!(sink.into_image().is_some());
     }
+}
+
+thread_local! {
+    /// Anzahl `unpack`-Aufrufe auf diesem Thread (Testhaken, Review r1 RAW-7).
+    static UNPACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Nur fuer Tests: `unpack`-Aufrufe von LibRaw auf dem aufrufenden Thread.
+#[doc(hidden)]
+pub fn __unpacks_on_this_thread() -> usize {
+    UNPACKS.with(std::cell::Cell::get)
 }

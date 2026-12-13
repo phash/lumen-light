@@ -128,6 +128,13 @@ pub trait Decoder: Send + Sync {
             ),
         })
     }
+    /// EXIF-Orientierung 1..8 fuer die eingebettete Vorschau, wenn weder
+    /// IFD0 noch das Vorschau-JPEG eine tragen (LibRaw: `sizes.flip`,
+    /// Review r1 RAW-4). Standard: `None`.
+    fn preview_orientation(&self, src: &RawSource) -> Option<u8> {
+        let _ = src;
+        None
+    }
     /// Dekodiert in den Puffer des Hosts.
     fn decode(
         &self,
@@ -240,6 +247,9 @@ fn endung_fuer(f: SourceFormat) -> Option<&'static str> {
         SourceFormat::Raw(Nef) => Some("nef"),
         SourceFormat::Raw(Cr2) => Some("cr2"),
         SourceFormat::Raw(Arw) => Some("arw"),
+        SourceFormat::Raw(Nrw) => Some("nrw"),
+        SourceFormat::Raw(Pef) => Some("pef"),
+        SourceFormat::Raw(Srw) => Some("srw"),
         _ => None,
     }
 }
@@ -397,6 +407,7 @@ impl DecoderRegistry {
             }
             let orientation = tiff::ifd0_orientation(src.bytes())
                 .or_else(|| jpeg_orientation(&jpeg))
+                .or_else(|| e.decoder.preview_orientation(src))
                 .unwrap_or(1);
             return Ok(Some(EmbeddedPreview {
                 width,

@@ -501,6 +501,8 @@ impl Job {
     /// haengt es am Zufall, ob ein `cancel()` direkt nach `FileSize` den
     /// Hash noch bekommt.
     fn lesen(&self, src: &RawSource, opts: &OpenOptions) -> bool {
+        // Bewusst ohne Abbruch (Ruling 2: Groesse und Fingerabdruck kommen
+        // auch nach `cancel()`, ein Schreibauftrag wartet darauf).
         let daten = match src.read_all() {
             Ok(d) => d,
             Err(e) => {
