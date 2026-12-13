@@ -876,6 +876,15 @@ Griff-Position = `inverse(Quellpunkt)` auf das Bildrechteck abgebildet.
   - ry: Delta = dy, wenn dy ≠ 0, sonst dx (runter/rechts wächst);
     `max(0,01, ry + Delta)`. Die Aktion klemmt danach auf ≥ 0,02 (Web-Eigenheit
     0,01 vs. 0,02 bleibt).
+  - *Nachtrag Review 2026-12 (CORE-11 Runde 1, CORE-1/CORE-3 Runde 2, ersetzt
+    die zwei Punkte darüber für Desktop):* Radien per Taste werden wie die
+    Aktion geklemmt, `clamp_radius(r + Delta)` = 0,02 bis 1 (Untergrenze 0,02
+    statt 0,01, dazu Obergrenze 1). Ändert ein Tasten-Nudge nichts (Radius an
+    0,02 bzw. 1, Punkt/Zentrum am Bildrand nach dem Klemmen, Rundungsrest
+    ≤ 1e-9), liefert `nudge` keinen Edit: kein leerer Undo-Schritt, kein
+    Autosave. Abweichung vom Web (dort entsteht an den Grenzen ein leerer
+    Undo-Schritt); der kleinste Radius 0,01 ist per Taste nicht erreichbar,
+    die Aktion hätte ihn ohnehin auf 0,02 geklemmt.
 - Keine Auswahl per Klick ins Bild, kein Abwählen per Klick daneben, keine
   Entf-/Esc-Wirkung auf Masken (Web).
 
@@ -1487,7 +1496,9 @@ nicht das lumen-core-Budget).
   (Schwelle, additiv); `auto_lens` (Treffer, kein Make, Brennweite fehlt,
   Grenzen inklusiv, erster Treffer); `overlay` (Griff-Positionen mit Drehung,
   Treffer-Priorität, Fläche verschieben mit Klemmen, Radius-Tasten-Semantik
-  inkl. dx/dy-Rückfall und 0,01-Untergrenze, Zeiger außerhalb des Bildes
+  inkl. dx/dy-Rückfall und Klemmen auf 0,02..1 ohne Edit an den Grenzen
+  (Nachtrag Review 2026-12: `radius_am_minimum_kein_edit`,
+  `radius_am_maximum_kein_edit`, `punkt_am_rand_kein_edit`), Zeiger außerhalb des Bildes
   geklemmt); `keys` (`R`, Esc-Stufe 4, R nicht bei Texteingabe, R nicht in
   `RESERVED`); `count_by_kind`, `max_count`.
 - **lumen-gpu:** Goldens 70/70 (anv, llvmpipe, radv, DX12-WARP); Layout-Tests

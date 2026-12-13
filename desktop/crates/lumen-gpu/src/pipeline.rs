@@ -2191,8 +2191,16 @@ impl Developer {
                 };
                 (f.entrauscht, f.satz, (w, d))
             } else {
-                // Alle Anlagen vor dem ersten Schreiben; scheitert eine,
-                // sind die Caches geleert (Review r1 GPU-1).
+                // Texturlimit des Detail-Caches vor jeder Anlage (Review r2
+                // GPU-3): sonst wuerden Entrauschen und Masken-Wirkung erst
+                // angelegt und gespeichert, dann verworfen.
+                if let Some(k) = &detail_key {
+                    use crate::lru::CacheKey;
+                    detail_textur_pruefen(gpu, k.size())?;
+                }
+                // Alle Anlagen vor dem ersten Schreiben; scheitert eine, sind
+                // die Caches geleert (Review r1 GPU-1), ausser beim
+                // Texturlimit: das laesst gueltige Eintraege stehen.
                 let gecacht = self.entrauschen_suchen(gpu, p, denoise_key).and_then(|e| {
                     let w = self.masken_wirkung(gpu, key)?;
                     let d = self.detail_wirkung(gpu, detail_key)?;
@@ -2201,7 +2209,9 @@ impl Developer {
                 match gecacht {
                     Ok((e, w, d)) => (e, None, (w, d)),
                     Err(e) => {
-                        self.invalidate_caches();
+                        if !matches!(e, GpuError::TextureTooLarge { .. }) {
+                            self.invalidate_caches();
+                        }
                         return Err(e);
                     }
                 }

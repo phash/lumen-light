@@ -133,24 +133,41 @@ fn build_libraw(vendor: &Path) {
     }
 
     // Haertung (Review r1 RAW-8): LibRaw parst fremde Dateien im App-Prozess.
-    // Nicht jeder Compiler setzt das per Standard; `flag_if_supported`, damit
-    // ein Compiler ohne die Option den Build nicht bricht.
+    // Nicht jeder Compiler setzt das per Standard; nur unterstuetzte Optionen,
+    // damit ein Compiler ohne die Option den Build nicht bricht. Gesetzte
+    // Optionen stehen in `OUT_DIR/haertung.txt` (Review r2 RAW-4, geprueft in
+    // `tests/haertung.rs`, auch wo der Compiler sie ohnehin per Standard
+    // setzt).
+    let mut haertung: Vec<String> = Vec::new();
+    let mut flag_wenn_moeglich = |build: &mut cc::Build, flag: &str| {
+        if build.is_flag_supported(flag).unwrap_or(false) {
+            build.flag(flag);
+            haertung.push(flag.to_owned());
+        }
+    };
     if target_env == "msvc" {
-        build
-            .flag_if_supported("/GS")
-            .flag_if_supported("/guard:cf");
+        // /guard:cf wirkt nur mit /GUARD:CF beim Linken: das setzt
+        // `-C control-flow-guard=yes` in `desktop/.cargo/config.toml`
+        // (Review r2 RAW-5).
+        flag_wenn_moeglich(&mut build, "/GS");
+        flag_wenn_moeglich(&mut build, "/guard:cf");
     } else {
-        build
-            .flag_if_supported("-fstack-protector-strong")
-            .flag_if_supported("-fstack-clash-protection");
+        flag_wenn_moeglich(&mut build, "-fstack-protector-strong");
+        flag_wenn_moeglich(&mut build, "-fstack-clash-protection");
         if target_os == "linux" {
-            // Distributionen setzen teils schon _FORTIFY_SOURCE=3: erst
-            // aufheben, dann festlegen (sonst Warnung „redefined“).
-            build
-                .flag_if_supported("-U_FORTIFY_SOURCE")
-                .define("_FORTIFY_SOURCE", Some("2"));
+            // Stufe 3 (Review r2 RAW-5: nie unter den Standard von Ubuntu/
+            // Fedora senken); glibc nimmt von sich aus 2, wenn der Compiler 3
+            // nicht kann (GCC < 12, clang < 9). Erst aufheben, dann festlegen
+            // (sonst Warnung „redefined“).
+            flag_wenn_moeglich(&mut build, "-U_FORTIFY_SOURCE");
+            build.define("_FORTIFY_SOURCE", Some("3"));
+            haertung.push("-D_FORTIFY_SOURCE=3".to_owned());
         }
     }
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+    let mut text = haertung.join("\n");
+    text.push('\n');
+    fs::write(out_dir.join("haertung.txt"), text).expect("haertung.txt schreiben");
 
     // OpenMP (Ruling 10): standardmaessig an, `LUMEN_OPENMP=0` schaltet ab.
     // LibRaw parallelisiert dann AHD/X-Trans-Demosaic und einige Decoder;

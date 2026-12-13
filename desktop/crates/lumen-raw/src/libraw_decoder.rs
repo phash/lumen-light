@@ -2,7 +2,9 @@
 
 use libraw_sys as sys;
 
-use crate::decoder::{Claim, Decoder, ImageSink, MAX_EDGE, PixelFormat, TaskCx};
+use crate::decoder::{
+    Claim, Decoder, ImageSink, MAX_EDGE, OrientedPreview, PixelFormat, TaskCx, jpeg_orientation,
+};
 use crate::handle::Handle;
 use crate::meta::{flip_to_exif, format_exposure, oriented_size, wall_clock_from_mktime};
 use crate::threads::with_thread_cap;
@@ -37,37 +39,55 @@ impl Decoder for LibRawDecoder {
         src: &RawSource,
         min_long_edge: u32,
     ) -> Result<Option<Vec<u8>>, RawError> {
+        Ok(self
+            .embedded_preview_oriented(src, min_long_edge)?
+            .map(|(jpeg, _)| jpeg))
+    }
+
+    /// Wie `embedded_preview`; Orientierung aus `sizes.flip` des Handles,
+    /// das LibRaw fuer die Vorschau ohnehin oeffnet (CR3, RAF ohne EXIF im
+    /// JPEG), ohne zweites `open_buffer` (Review r2 RAW-6).
+    fn embedded_preview_oriented(
+        &self,
+        src: &RawSource,
+        min_long_edge: u32,
+    ) -> Result<Option<OrientedPreview>, RawError> {
         let bytes = src.bytes();
         let previews = jpeg_previews(bytes);
         let eigene = pick_preview(&previews, min_long_edge);
+        let eigene_jpeg = |p: &crate::JpegPreview| bytes.get(p.range.clone()).map(<[u8]>::to_vec);
         if let Some(p) = eigene
             && p.width.max(p.height) >= min_long_edge
         {
-            return Ok(bytes.get(p.range.clone()).map(<[u8]>::to_vec));
+            let Some(j) = eigene_jpeg(p) else {
+                return Ok(None);
+            };
+            // LibRaw nur fragen, wenn weder IFD0 noch das JPEG eine
+            // Orientierung tragen (selten, ein Oeffnen ohne `unpack_thumb`).
+            let flip = if tiff::ifd0_orientation(bytes).is_none() && jpeg_orientation(&j).is_none()
+            {
+                Handle::open(bytes, false)
+                    .ok()
+                    .map(|h| flip_to_exif(h.flip()))
+            } else {
+                None
+            };
+            return Ok(Some((j, flip)));
         }
-        let libraw = match libraw_thumb(src) {
-            Ok(t) => t,
+        let (libraw, flip) = match libraw_thumb(src) {
+            Ok((t, flip)) => (t, Some(flip)),
             // LibRaw lehnt die Datei ab (z. B. HE): die eigene Vorschau reicht.
-            Err(_) if eigene.is_some() => None,
+            Err(_) if eigene.is_some() => (None, None),
             Err(e) => return Err(e),
         };
         let lange = |j: &[u8]| tiff::jpeg_masse(j).map_or(0, |(w, h)| w.max(h));
-        match (eigene, libraw) {
-            (Some(p), Some(t)) if lange(&t) <= p.width.max(p.height) => {
-                Ok(bytes.get(p.range.clone()).map(<[u8]>::to_vec))
-            }
-            (_, Some(t)) => Ok(Some(t)),
-            (Some(p), None) => Ok(bytes.get(p.range.clone()).map(<[u8]>::to_vec)),
-            (None, None) => Ok(None),
-        }
-    }
-
-    /// Orientierung aus LibRaw (`sizes.flip`) fuer eine Vorschau ohne
-    /// eigenes Tag (CR3, RAF ohne EXIF im JPEG). Kopf-Zugriff wie die
-    /// LibRaw-Vorschau (`libraw_thumb`) auf dem mmap.
-    fn preview_orientation(&self, src: &RawSource) -> Option<u8> {
-        let handle = Handle::open(src.bytes(), false).ok()?;
-        Some(flip_to_exif(handle.flip()))
+        let jpeg = match (eigene, libraw) {
+            (Some(p), Some(t)) if lange(&t) <= p.width.max(p.height) => eigene_jpeg(p),
+            (_, Some(t)) => Some(t),
+            (Some(p), None) => eigene_jpeg(p),
+            (None, None) => None,
+        };
+        Ok(jpeg.map(|j| (j, flip)))
     }
 
     /// `open_buffer` ohne `unpack`: Kopf und Makernote, nie Pixel. Liest auf
@@ -119,16 +139,19 @@ fn he_statt(e: RawError, bytes: &[u8]) -> RawError {
 }
 
 /// LibRaw-Vorschau (nur JPEG) aus dem mmap; `None` ohne JPEG-Vorschau.
-fn libraw_thumb(src: &RawSource) -> Result<Option<Vec<u8>>, RawError> {
+/// LibRaw-Vorschau (nur JPEG) und die EXIF-Orientierung aus `sizes.flip`
+/// desselben Handles.
+fn libraw_thumb(src: &RawSource) -> Result<(Option<Vec<u8>>, u8), RawError> {
     let mut handle = Handle::open(src.bytes(), false)?;
+    let flip = flip_to_exif(handle.flip());
     if !handle.unpack_thumb()? {
-        return Ok(None);
+        return Ok((None, flip));
     }
     let mem = handle.make_mem_thumb()?;
     if mem.kind() != sys::LIBRAW_IMAGE_JPEG {
-        return Ok(None);
+        return Ok((None, flip));
     }
-    Ok(Some(mem.bytes().to_vec()))
+    Ok((Some(mem.bytes().to_vec()), flip))
 }
 
 /// Decode ohne die Vorpruefung des Abbruch-Flags (Abbruch nur ueber den

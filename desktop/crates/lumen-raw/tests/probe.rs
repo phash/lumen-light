@@ -336,3 +336,23 @@ fn ganz_lesen_abbrechbar() {
     }
     std::fs::remove_file(&path).expect("Temp-Datei loeschen");
 }
+
+/// Review r2 RAW-3: `OutOfMemory` beim Ganz-Lesen einer `open_read`-Quelle
+/// wird gemerkt, nicht bei jedem `bytes()` neu versucht.
+#[test]
+fn oom_bei_open_read_gemerkt() {
+    use lumen_raw::{__fail_next_reserve_on_this_thread, RawError};
+    let path = temp_datei("oom.nef");
+    let mut inhalt = tiff_ii();
+    inhalt.resize(512 * 1024, 7);
+    std::fs::write(&path, &inhalt).expect("schreiben");
+    let src = RawSource::open_read(&path).expect("open_read");
+    __fail_next_reserve_on_this_thread();
+    for _ in 0..3 {
+        assert!(src.bytes().len() <= 256 * 1024, "Praefix");
+    }
+    assert!(matches!(src.read_all(), Err(RawError::OutOfMemory)));
+    assert_eq!(src.__disk_reads(), 1, "genau ein Leseversuch");
+    drop(src);
+    std::fs::remove_file(&path).expect("Temp-Datei loeschen");
+}

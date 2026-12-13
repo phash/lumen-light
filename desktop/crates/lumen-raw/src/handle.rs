@@ -46,6 +46,7 @@ impl<'a> Handle<'a> {
                 detail: "leere Datei".to_owned(),
             });
         }
+        OPENS.with(|n| n.set(n.get() + 1));
         // SAFETY: libraw_init allokiert ein neues Handle oder liefert NULL.
         let raw = unsafe { sys::libraw_init(0) };
         let ptr = NonNull::new(raw).ok_or(RawError::OutOfMemory)?;
@@ -366,4 +367,16 @@ mod tests {
         };
         let _ = handle.error_for(sys::LIBRAW_SUCCESS, "test");
     }
+}
+
+thread_local! {
+    /// Anzahl `Handle::open` auf diesem Thread (Testhaken, Review r2 RAW-6).
+    static OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Nur fuer Tests: LibRaw-Oeffnungen (`Handle::open`) auf dem aufrufenden
+/// Thread.
+#[doc(hidden)]
+pub fn __libraw_opens_on_this_thread() -> usize {
+    OPENS.with(std::cell::Cell::get)
 }

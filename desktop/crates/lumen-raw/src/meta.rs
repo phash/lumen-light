@@ -327,6 +327,14 @@ const EXIF_TAGS: [u16; 6] = [0x829A, 0x829D, 0x8827, 0x9003, 0x920A, 0xA434];
 /// Obergrenzen fuer den Mini-TIFF-Leser.
 const MINI_MAX_EINTRAEGE: usize = 4096;
 const MINI_MAX_WERT: usize = 64 * 1024;
+/// ASCII-Werte (Make, Model, LensModel, Zeiten) werden nur bis hierhin
+/// gelesen; `ascii` kuerzt ohnehin auf `MAX_META_TEXT_BYTES` (Review r2
+/// RAW-1).
+const MINI_MAX_ASCII: usize = 1024;
+/// Gesamtbudget aller kopierten Wertbytes ueber IFD0 und ExifIFD (Review r2
+/// RAW-1: ohne Budget erzeugten 4096 gleiche Tags auf denselben Offset
+/// GiB-Allokationen aus einer winzigen Datei).
+const MINI_BUDGET: usize = 256 * 1024;
 
 /// Bytes je Wert eines TIFF-Typs.
 fn typ_groesse(typ: u16) -> Option<usize> {
@@ -372,34 +380,53 @@ fn mini_tiff(lesen: &dyn Fn(u64, usize) -> Option<Vec<u8>>) -> Option<Vec<u8>> {
             u32::from_be_bytes(a)
         }
     };
+    // Verbleibendes Budget fuer Wertbytes, gemeinsam fuer beide IFDs.
+    let budget = std::cell::Cell::new(MINI_BUDGET);
     let lies_ifd = |off: u32, tags: &[u16]| -> Option<Vec<MiniEintrag>> {
         let n = usize::from(u16_(&lesen(u64::from(off), 2)?));
         if n == 0 || n > MINI_MAX_EINTRAEGE {
             return None;
         }
         let roh = lesen(u64::from(off) + 2, n * 12)?;
-        let mut out = Vec::new();
+        let mut out: Vec<MiniEintrag> = Vec::new();
         for e in roh.as_chunks::<12>().0 {
             let tag = u16_(&e[0..2]);
-            if !tags.contains(&tag) {
+            // Je Tag nur das erste Vorkommen (wie kamadak-exif beim Lesen).
+            if !tags.contains(&tag) || out.iter().any(|m| m.0 == tag) {
                 continue;
             }
             let typ = u16_(&e[2..4]);
-            let count = u32_(&e[4..8]);
-            let Some(groesse) = typ_groesse(typ)
+            let mut count = u32_(&e[4..8]);
+            let Some(mut groesse) = typ_groesse(typ)
                 .and_then(|g| g.checked_mul(usize::try_from(count).ok()?))
                 .filter(|g| *g > 0 && *g <= MINI_MAX_WERT)
             else {
                 continue;
             };
+            // Lange ASCII-Werte gekuerzt lesen, mit NUL abgeschlossen.
+            let ascii_gekuerzt = typ == 2 && groesse > MINI_MAX_ASCII;
+            if ascii_gekuerzt {
+                groesse = MINI_MAX_ASCII;
+                count = MINI_MAX_ASCII as u32;
+            }
+            if groesse > budget.get() {
+                break;
+            }
             let wert = if groesse <= 4 {
                 e[8..8 + groesse].to_vec()
             } else {
-                match lesen(u64::from(u32_(&e[8..12])), groesse) {
-                    Some(w) => w,
+                let laenge = if ascii_gekuerzt { groesse - 1 } else { groesse };
+                match lesen(u64::from(u32_(&e[8..12])), laenge) {
+                    Some(mut w) => {
+                        if ascii_gekuerzt {
+                            w.push(0);
+                        }
+                        w
+                    }
                     None => continue,
                 }
             };
+            budget.set(budget.get() - groesse);
             out.push((tag, typ, count, wert));
         }
         Some(out)
@@ -427,8 +454,8 @@ fn mini_tiff(lesen: &dyn Fn(u64, usize) -> Option<Vec<u8>>) -> Option<Vec<u8>> {
         };
     let mut daten = Vec::new();
     let mut schreibe_ifd =
-        |out: &mut Vec<u8>, eintraege: &[MiniEintrag], exif_zeiger: Option<u32>| {
-            let mut alle: Vec<(u16, u16, u32, Vec<u8>)> = eintraege.to_vec();
+        |out: &mut Vec<u8>, eintraege: Vec<MiniEintrag>, exif_zeiger: Option<u32>| {
+            let mut alle = eintraege;
             if let Some(z) = exif_zeiger {
                 alle.push((0x8769, 4, 1, w32(z).to_vec()));
             }
@@ -457,9 +484,10 @@ fn mini_tiff(lesen: &dyn Fn(u64, usize) -> Option<Vec<u8>>) -> Option<Vec<u8>> {
     let mut out = kopf[..4].to_vec();
     out.extend_from_slice(&w32(8));
     let zeiger = (!exif_ifd.is_empty()).then_some(exif_start as u32);
-    schreibe_ifd(&mut out, &ifd0, zeiger);
-    if !exif_ifd.is_empty() {
-        schreibe_ifd(&mut out, &exif_ifd, None);
+    let mit_exif = !exif_ifd.is_empty();
+    schreibe_ifd(&mut out, ifd0, zeiger);
+    if mit_exif {
+        schreibe_ifd(&mut out, exif_ifd, None);
     }
     out.extend_from_slice(&daten);
     Some(out)
@@ -499,6 +527,118 @@ mod tests {
         assert_eq!(format_exposure(0.066_666_67).as_deref(), Some("1/15"));
         assert_eq!(format_exposure(0.0), None);
         assert_eq!(format_exposure(f64::NAN), None);
+    }
+
+    /// Baut ein little-endian TIFF: IFD0 mit `n` Make-Eintraegen (ASCII,
+    /// 65536 Bytes, alle auf denselben Offset) und ExifIFD mit `n`
+    /// LensModel-Eintraegen auf denselben Offset.
+    fn bomben_tiff(n: u16) -> Vec<u8> {
+        let wert_len = 65_536u32;
+        let ifd0 = 8u32;
+        let ifd_len = |k: u32| 2 + 12 * k + 4;
+        let exif = ifd0 + ifd_len(u32::from(n) + 1);
+        let daten = exif + ifd_len(u32::from(n));
+        let mut out = b"II*\0".to_vec();
+        out.extend_from_slice(&ifd0.to_le_bytes());
+        let eintrag = |out: &mut Vec<u8>, tag: u16, typ: u16, count: u32, wert: u32| {
+            out.extend_from_slice(&tag.to_le_bytes());
+            out.extend_from_slice(&typ.to_le_bytes());
+            out.extend_from_slice(&count.to_le_bytes());
+            out.extend_from_slice(&wert.to_le_bytes());
+        };
+        out.extend_from_slice(&(n + 1).to_le_bytes());
+        eintrag(&mut out, 0x8769, 4, 1, exif);
+        for _ in 0..n {
+            eintrag(&mut out, 0x010F, 2, wert_len, daten);
+        }
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&n.to_le_bytes());
+        for _ in 0..n {
+            eintrag(&mut out, 0xA434, 2, wert_len, daten);
+        }
+        out.extend_from_slice(&0u32.to_le_bytes());
+        let mut text = vec![b'M'; wert_len as usize];
+        text[wert_len as usize - 1] = 0;
+        out.extend_from_slice(&text);
+        out
+    }
+
+    /// Zaehlt die Eintraege je Tag im ersten IFD eines (little-endian)
+    /// Mini-TIFFs.
+    fn tags_im_ifd(t: &[u8], off: usize) -> Vec<u16> {
+        let n = usize::from(u16::from_le_bytes([t[off], t[off + 1]]));
+        (0..n)
+            .map(|i| {
+                let e = off + 2 + 12 * i;
+                u16::from_le_bytes([t[e], t[e + 1]])
+            })
+            .collect()
+    }
+
+    #[test]
+    fn mini_tiff_hoechstens_ein_eintrag_je_tag() {
+        let bombe = bomben_tiff(1000);
+        let lesen = |off: u64, len: usize| -> Option<Vec<u8>> {
+            let start = usize::try_from(off).ok()?;
+            bombe
+                .get(start..start.checked_add(len)?)
+                .map(<[u8]>::to_vec)
+        };
+        let mini = mini_tiff(&lesen).expect("Mini-TIFF");
+        let ifd0 = tags_im_ifd(&mini, 8);
+        assert_eq!(ifd0, vec![0x010F, 0x8769], "IFD0 {ifd0:x?}");
+        let exif_off = 8 + 2 + 12 * ifd0.len() + 4;
+        assert_eq!(tags_im_ifd(&mini, exif_off), vec![0xA434]);
+        assert!(
+            mini.len() <= 2 * MINI_MAX_ASCII + 256,
+            "{} Bytes",
+            mini.len()
+        );
+        // Gekuerzter Wert, NUL-terminiert, gelesen wie bisher.
+        let m = exif_meta(&bombe);
+        assert_eq!(m.make, "M".repeat(MAX_META_TEXT_BYTES));
+        assert_eq!(m.lens, Some("M".repeat(MAX_META_TEXT_BYTES)));
+    }
+
+    #[test]
+    fn mini_tiff_gesamtbudget() {
+        // Alle sechs ExifIFD-Tags mit je 64 KiB (zusammen 384 KiB): nie mehr
+        // als MINI_BUDGET Wertbytes.
+        let mut t = b"II*\0".to_vec();
+        t.extend_from_slice(&8u32.to_le_bytes());
+        let tags = EXIF_TAGS;
+        let exif = 8u32 + 2 + 12 + 4;
+        let daten = exif + 2 + 12 * tags.len() as u32 + 4;
+        t.extend_from_slice(&1u16.to_le_bytes());
+        for v in [
+            0x8769u16.to_le_bytes().as_slice(),
+            &4u16.to_le_bytes(),
+            &1u32.to_le_bytes(),
+            &exif.to_le_bytes(),
+        ] {
+            t.extend_from_slice(v);
+        }
+        t.extend_from_slice(&0u32.to_le_bytes());
+        t.extend_from_slice(&(tags.len() as u16).to_le_bytes());
+        for tag in tags {
+            // RATIONAL, 8192 Werte = 64 KiB.
+            for v in [
+                tag.to_le_bytes().as_slice(),
+                &5u16.to_le_bytes(),
+                &8192u32.to_le_bytes(),
+                &daten.to_le_bytes(),
+            ] {
+                t.extend_from_slice(v);
+            }
+        }
+        t.extend_from_slice(&0u32.to_le_bytes());
+        t.extend(std::iter::repeat_n(1u8, 65_536));
+        let lesen = |off: u64, len: usize| -> Option<Vec<u8>> {
+            let start = usize::try_from(off).ok()?;
+            t.get(start..start.checked_add(len)?).map(<[u8]>::to_vec)
+        };
+        let mini = mini_tiff(&lesen).expect("Mini-TIFF");
+        assert!(mini.len() <= MINI_BUDGET + 1024, "{} Bytes", mini.len());
     }
 
     #[test]

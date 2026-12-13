@@ -932,3 +932,81 @@ fn radius_am_minimum_kein_edit() {
         );
     }
 }
+
+/// Review r2 CORE-1: am Maximum (1,0) liefert Vergroessern keinen Edit;
+/// knapp darunter wird auf 1 geklemmt.
+#[test]
+fn radius_am_maximum_kein_edit() {
+    let o = ctx(CropRect::default(), 0.0, false);
+    let m = radial("r", pt(0.5, 0.5), 1.0, 1.0);
+    for (h, k) in [
+        (HandleId::RadialRx, "ArrowRight"),
+        (HandleId::RadialRx, "ArrowUp"),
+        (HandleId::RadialRy, "ArrowDown"),
+        (HandleId::RadialRy, "ArrowRight"),
+    ] {
+        assert_eq!(
+            nudge(&o, h, &key(k, false), AspectRatio::Free, Some(&m)),
+            None,
+            "{h:?} {k}"
+        );
+    }
+    let m = radial("r", pt(0.5, 0.5), 0.98, 0.98);
+    let e = nudge(
+        &o,
+        HandleId::RadialRx,
+        &key("ArrowRight", true),
+        AspectRatio::Free,
+        Some(&m),
+    );
+    assert_eq!(
+        e,
+        Some(OverlayEdit::RadialRadii {
+            id: MaskId("r".into()),
+            rx: 1.0,
+            ry: 0.98
+        })
+    );
+}
+
+/// Review r2 CORE-1: ein Punkt bzw. Zentrum am Bildrand liefert beim
+/// Schieben ueber den Rand keinen Edit.
+#[test]
+fn punkt_am_rand_kein_edit() {
+    let o = ctx(CropRect::default(), 0.0, false);
+    let r = radial("r", pt(1.0, 0.5), 0.2, 0.2);
+    assert_eq!(
+        nudge(
+            &o,
+            HandleId::RadialCenter,
+            &key("ArrowRight", false),
+            AspectRatio::Free,
+            Some(&r)
+        ),
+        None
+    );
+    let l = linear("l", pt(0.0, 0.0), pt(1.0, 1.0));
+    for (h, k) in [
+        (HandleId::LinearP1, "ArrowLeft"),
+        (HandleId::LinearP1, "ArrowUp"),
+        (HandleId::LinearP2, "ArrowRight"),
+        (HandleId::LinearP2, "ArrowDown"),
+    ] {
+        assert_eq!(
+            nudge(&o, h, &key(k, false), AspectRatio::Free, Some(&l)),
+            None,
+            "{h:?} {k}"
+        );
+    }
+    // Vom Rand weg bleibt ein Edit.
+    assert!(
+        nudge(
+            &o,
+            HandleId::RadialCenter,
+            &key("ArrowLeft", false),
+            AspectRatio::Free,
+            Some(&r)
+        )
+        .is_some()
+    );
+}

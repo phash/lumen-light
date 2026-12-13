@@ -789,3 +789,82 @@ fn abbruch_mitten_in_kachel() {
     assert_eq!(s.__waiting(), 0);
     assert!(!s.in_flight());
 }
+
+/// Review r2 GPU-4: anhaltender Speichermangel endet an der Mindestkachel
+/// mit `OutOfMemory`, ohne Kachel und in endlicher Zeit.
+#[test]
+fn oom_an_mindestkachel_endet_mit_fehler() {
+    let gpu = gpu_fuer_test();
+    let img = quelle();
+    let p = alle_stufen(&img);
+    let ex = ExportRenderer::new(gpu, sched());
+    ex.__fail_next_alloc(u32::MAX);
+    let t = std::time::Instant::now();
+    let r = ex.render(gpu, &img, &p, &|| false, &mut |_, _| {});
+    ex.__fail_next_alloc(0);
+    let st = ex.__last_stats();
+    eprintln!(
+        "OOM bis Mindestkachel: {} Versuche, {:?}",
+        st.attempts,
+        t.elapsed()
+    );
+    assert!(
+        matches!(r, Err(lumen_gpu::GpuError::OutOfMemory(_))),
+        "{:?}",
+        r.err()
+    );
+    assert_eq!(st.tiles, 0);
+    assert!(st.attempts > 1, "halbiert vor dem Fehler");
+}
+
+/// Review r2 GPU-4: ein Quellfenster ueber dem Texturlimit halbiert die
+/// Kachel; der Export gelingt mit kleineren Kacheln.
+#[test]
+fn texture_too_large_halbiert() {
+    let gpu = gpu_fuer_test();
+    let img = quelle();
+    let p = alle_stufen(&img);
+    let ex = ExportRenderer::new(gpu, sched());
+    let ganz = exportieren(gpu, &ex, &img, &p);
+    let st = ex.__last_stats();
+    let fenster = st
+        .windows
+        .iter()
+        .map(|w| w[2].max(w[3]))
+        .max()
+        .expect("Fenster");
+    ex.__window_limit(Some(fenster - 1));
+    let halb = exportieren(gpu, &ex, &img, &p);
+    ex.__window_limit(None);
+    let st2 = ex.__last_stats();
+    assert!(st2.tiles > st.tiles, "nicht halbiert");
+    assert!(
+        st2.max_edge < st.max_edge,
+        "{} >= {}",
+        st2.max_edge,
+        st.max_edge
+    );
+    assert!(st2.max_edge < EXPORT_TILE_START);
+    assert_eq!([halb.width, halb.height], [ganz.width, ganz.height]);
+}
+
+/// Review r2 GPU-4: mit dem ganzen Quellfenster (`__full_window`) macht
+/// Halbieren das Fenster nicht kleiner: `TextureTooLarge` sofort, ohne
+/// weitere Versuche.
+#[test]
+fn texture_too_large_ganzes_fenster_sofort() {
+    let gpu = gpu_fuer_test();
+    let img = quelle();
+    let p = alle_stufen(&img);
+    let ex = ExportRenderer::new(gpu, sched());
+    ex.__full_window(true);
+    ex.__window_limit(Some(img.width.max(img.height) - 1));
+    let r = ex.render(gpu, &img, &p, &|| false, &mut |_, _| {});
+    let st = ex.__last_stats();
+    assert!(
+        matches!(r, Err(lumen_gpu::GpuError::TextureTooLarge { .. })),
+        "{:?}",
+        r.err()
+    );
+    assert_eq!((st.tiles, st.attempts), (0, 1));
+}
