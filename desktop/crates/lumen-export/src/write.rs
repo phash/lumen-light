@@ -52,6 +52,13 @@ fn map_io(e: &io::Error, dir: &Path) -> ExportError {
         }
         _ => {}
     }
+    // Windows: Name zu lang bzw. ungueltig (ERROR_INVALID_NAME,
+    // ERROR_BAD_PATHNAME, ERROR_FILENAME_EXCED_RANGE), unabhaengig davon,
+    // wie die Standardbibliothek sie einordnet.
+    #[cfg(windows)]
+    if matches!(e.raw_os_error(), Some(123 | 161 | 206)) {
+        return ExportError::BadName(e.to_string());
+    }
     match e.kind() {
         io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
             ExportError::NotWritable(dir.to_path_buf())
@@ -139,14 +146,39 @@ fn rename_os(from: &Path, to: &Path) -> io::Result<Renamed> {
     }
 }
 
+/// Pfad fuer einen direkten Win32-Aufruf ohne `MAX_PATH`-Grenze, wie es
+/// die Standardbibliothek fuer ihre eigenen Aufrufe macht: absolut machen
+/// (`GetFullPathNameW`: `/` -> `\`, `.`/`..` aufgeloest), dann `\\?\`
+/// bzw. `\\?\UNC\` davor; schon woertliche Pfade (`\\?\`, `\\.\`)
+/// bleiben. Ohne das scheiterte `MoveFileExW` bei mehr als 260 Zeichen mit
+/// `ERROR_PATH_NOT_FOUND` (langer Stamm in tiefem Ordner: `Io(NotFound)`
+/// statt einer Datei bzw. `BadName`). Nullterminiert.
+#[cfg(windows)]
+fn woertlich_utf16(p: &Path) -> io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::{Component, Prefix};
+    let abs = std::path::absolute(p)?;
+    let breit: Vec<u16> = abs.as_os_str().encode_wide().collect();
+    let utf16 = |s: &str| -> Vec<u16> { s.encode_utf16().collect() };
+    let mut out = match abs.components().next() {
+        Some(Component::Prefix(pre)) => match pre.kind() {
+            Prefix::Disk(_) => [utf16(r"\\?\"), breit].concat(),
+            // `\\server\share\…` -> `\\?\UNC\server\share\…`
+            Prefix::UNC(..) => [utf16(r"\\?\UNC\"), breit[2..].to_vec()].concat(),
+            _ => breit,
+        },
+        _ => breit,
+    };
+    out.push(0);
+    Ok(out)
+}
+
 #[cfg(windows)]
 fn rename_os(from: &Path, to: &Path) -> io::Result<Renamed> {
-    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
     const ERROR_FILE_EXISTS: i32 = 80;
     const ERROR_ALREADY_EXISTS: i32 = 183;
-    let w = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain(Some(0)).collect() };
-    let (f, t) = (w(from), w(to));
+    let (f, t) = (woertlich_utf16(from)?, woertlich_utf16(to)?);
     // SAFETY: nullterminierte UTF-16-Pfade; ohne MOVEFILE_REPLACE_EXISTING (Flags 0).
     let ok = unsafe { MoveFileExW(f.as_ptr(), t.as_ptr(), 0) };
     if ok != 0 {
@@ -429,5 +461,23 @@ mod tests {
         assert!(!is_own_temp("DSC.ff.lumen-tmp"));
         assert!(!is_own_temp(".DSC.zz.lumen-tmp"));
         assert!(!is_own_temp(".DSC.lumen-tmp"));
+    }
+
+    /// Windows: Pfade fuer `MoveFileExW` werden woertlich (`\\?\`), damit
+    /// lange Pfade nicht an `MAX_PATH` scheitern.
+    #[cfg(windows)]
+    #[test]
+    fn woertlicher_pfad_unter_windows() {
+        let s = |p: &str| {
+            let v = woertlich_utf16(Path::new(p)).unwrap();
+            assert_eq!(v.last(), Some(&0));
+            String::from_utf16(&v[..v.len() - 1]).unwrap()
+        };
+        assert_eq!(s(r"C:\a\b.jpg"), r"\\?\C:\a\b.jpg");
+        assert_eq!(s("C:/a/./x/../b.jpg"), r"\\?\C:\a\b.jpg");
+        assert_eq!(s(r"\\srv\share\a.jpg"), r"\\?\UNC\srv\share\a.jpg");
+        assert_eq!(s(r"\\?\C:\a.jpg"), r"\\?\C:\a.jpg");
+        // Relativ: absolut zum aktuellen Verzeichnis.
+        assert!(s("rel.jpg").starts_with(r"\\?\"));
     }
 }

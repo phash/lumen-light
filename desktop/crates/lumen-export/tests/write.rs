@@ -1,4 +1,3 @@
-#[cfg(unix)]
 use lumen_export::ExportError;
 use lumen_export::write_new;
 use std::fs;
@@ -158,7 +157,8 @@ fn neben_original_ohne_ordner_des_originals_ist_offline() {
 }
 
 /// EB-4: der Temp-Name haengt nicht am Stamm; ein langer Stamm, dessen
-/// Endname passt, wird geschrieben.
+/// Endname passt, wird geschrieben. Unter Windows liegt der Gesamtpfad
+/// dabei ueber `MAX_PATH` (260).
 #[test]
 fn langer_stamm_wird_geschrieben() {
     let d = tmp_dir("langer-stamm");
@@ -171,8 +171,8 @@ fn langer_stamm_wird_geschrieben() {
 }
 
 /// EB-4: Endname zu lang fuer das Dateisystem: eigener Fehler, keine
-/// Temp-Datei bleibt.
-#[cfg(unix)]
+/// Temp-Datei bleibt. Auch unter Windows (NTFS: 255 UTF-16-Einheiten je
+/// Name), dort mit langem Gesamtpfad nie `Io(NotFound)`.
 #[test]
 fn zu_langer_name_eigener_fehler() {
     let d = tmp_dir("zu-lang");
