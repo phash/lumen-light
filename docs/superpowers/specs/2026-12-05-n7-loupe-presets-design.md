@@ -1,7 +1,7 @@
 # Lumen Desktop · N7 Lupe, Vergleich, 1:1-Zoom, Tasten, lokale Presets, YAML, Batch-Apply
 
-Stand: 2026-12-05 · Entwurf · Branch `feat/desktop-n7` (gestapelt auf `feat/desktop-n6`, das auf
-`feat/desktop-n5` liegt) · Meilenstein N7 aus `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`
+Stand: 2026-12-05, Nachtrag Schärfe-Overlay 2026-12-14 · Entwurf · Branch `feat/desktop-n7` (ab `main`;
+N5, N6 und N8 sind gemergt) · Meilenstein N7 aus `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`
 („Desktop-Spec“, Meilenstein-Tabelle: „Lupe, Vergleich, 1:1-Zoom, Tasten, lokale Presets + 20 Defaults,
 YAML, Batch-Apply“). Grundlagen: N3-Spec `2026-11-30-n3-editor-ui-design.md`, N4-Spec
 `2026-12-01-n4-geometry-masks-design.md`, N5-Spec `2026-12-04-n5-detail-design.md`, N6-Spec
@@ -88,8 +88,11 @@ N5-Spec Hinweis zu `noiseReduction`.)
     Menüeintrag ohne Zeitgrenze (Manuel O3 = b).
 11. **Smart-Suggestion-Banner** im Editor (N3 hatte es auf N7 verschoben): „Sieht aus wie Portrait —
     Preset anwenden?“ mit den Genre-Presets.
-12. **Leistung**: alle bestehenden Gates bleiben hart; neue Grenzen für Vorab-Entwickeln, Zoom-Kachel
-    und Batch-Apply (Abschnitt „Leistung“).
+12. **Leistung**: alle bestehenden Gates bleiben hart; neue Grenzen für Vorab-Entwickeln, Zoom-Kachel,
+    Schärfe-Messung und Batch-Apply (Abschnitt „Leistung“).
+13. **Schärfe-Overlay** in Lupe und Vergleich (Nachtrag 2026-12-14): Kanten (Peaking) oder Heatmap,
+    Taste `S` schaltet reihum, gemessen auf dem unbearbeiteten Original, Schwelle automatisch aus dem
+    Rauschmodell (Abschnitt „Schärfe-Overlay“).
 
 ## Nicht-Ziele (N7)
 
@@ -945,6 +948,162 @@ Port `library/CompareView.tsx`:
   in die Spalte; gleiches Klemmen und Speicherbudget, nur zwei Bilder ohne Nachbarn);
   kein Zoom, keine Einzeltasten; die Ansage-Region liegt im Dialog.
 
+### Schärfe-Overlay (Nachtrag 2026-12-14, Manuel)
+
+**Warum**: Die Lupe dient vor allem zum Aussortieren nach Schärfe (Manuel 2026-12-12). Ob ein Bild
+wirklich scharf ist, sieht man in der eingepassten Ansicht kaum, und 1:1 an jeder Stelle zu prüfen
+ist langsam. Das Overlay zeigt auf einen Blick, **wo** das Bild scharf ist. Manuel hat am 2026-12-14
+entschieden (Option C): Overlay in N7; ein Schärfewert je Bild (Sortieren, Filtern, schärfstes Bild
+einer Serie) folgt als eigener Schritt nach N7. Beide Darstellungen, umschaltbar (Manuel 2026-12-14).
+
+**Zwei Darstellungen aus einer Messung**:
+- **Kanten** (Peaking): scharfe Kanten leuchten grün, alles andere bleibt unverändert. Zum Prüfen,
+  ob genau das Auge, die Schrift, das Blatt scharf ist.
+- **Heatmap**: halbtransparente Farbfläche in Blöcken, Farbskala von „unscharf“ bis „scharf“. Zum
+  schnellen Erkennen der Schärfeebene und von Verwacklung (alles gleich schwach).
+- Beide stammen aus **einer** Kantenmessung je Bild; die zweite Darstellung kostet fast nichts extra.
+
+**Bedienung**:
+- Taste `S` (Einzeltaste, Scope `Loupe` und neuer Scope `Compare`) schaltet reihum: Aus → Kanten → Heatmap → Aus.
+  Knopf `loupe-sharpness` in der Kopfzeile der Lupe bzw. `compare-sharpness` im Vergleich, gleiche
+  Wirkung; Name „Schärfe: Aus|Kanten|Heatmap“, Titel „Schärfe-Anzeige umschalten (S)“. Menü „Ansicht →
+  Schärfe-Anzeige“ mit drei Radio-Einträgen (Befehl `builtin.loupe.sharpness_cycle` bzw.
+  `builtin.loupe.sharpness_set_{off|edges|heatmap}`).
+- `S` im Vergleich ist eine Desktop-Ausnahme von „Vergleich ohne Einzeltasten“ (Entscheidung des
+  Spec-Autors: Schärfe vergleichen ist der Hauptzweck des Vergleichs). Umsetzung: `BINDINGS` bekommt
+  den Scope `Compare` mit genau dieser einen Zeile; Tastenregel 4 wird „`Overlay::Compare` → nur
+  Bindungen mit Scope `Compare`“, der Test „Vergleich nichts“ wird „Vergleich nur `S`“; Hilfe-Dialog
+  zeigt sie unter „Vergleich“. `EdKey` bekommt `S`. Es gelten dieselben Sperrregeln
+  wie für alle Einzeltasten (`shortcut_gate`, Einstellung „Einzeltasten“).
+- Ansage über `library-announce`: „Schärfe: Kanten“ / „Schärfe: Heatmap“ / „Schärfe aus“.
+- **Ein** Zustand für Lupe und Vergleich. Er bleibt beim Blättern, beim Zoomen und beim Wechsel
+  Lupe ↔ Vergleich an (Manuel 2026-12-14: beim Aussortieren einer Serie braucht man ihn auf jedem
+  Bild). Nach Neustart der App ist er aus; er wird nicht in `settings.toml` gespeichert.
+- Im Vergleich gilt das Overlay für beide Bilder, mit derselben Farbskala, damit man nebeneinander
+  sieht, welches schärfer ist.
+- Heatmap an → kleine Legende `loupe-sharpness-legend` (bzw. `compare-sharpness-legend`) unten rechts
+  in der Bildfläche: Farbverlauf mit „unscharf“ … „scharf“, plus graues Feld „keine Struktur“.
+
+```
+┌───────────────────────────────────────────────────────────────────────────┐
+│ DSC_0042.NEF                    12 / 87   [S Schärfe: Kanten] [1:1] [✕]  │
+├───────────────────────────────────────────────────────────────────────────┤
+│                                                                           │
+│  [‹]        Bild, scharfe Kanten leuchten grün                       [›] │
+│                                                   ┌──────────────────┐   │
+│                                                   │unscharf ▒▒▓▓██ scharf│ (nur Heatmap)
+│                                                   └──────────────────┘   │
+├───────────────────────────────────────────────────────────────────────────┤
+│ ☆☆☆☆☆ …                                                                    │
+└───────────────────────────────────────────────────────────────────────────┘
+```
+
+**Was gemessen wird** (Manuel 2026-12-14):
+- Das **unbearbeitete** Bild aus dem vollen Decode (`Full`), nicht das entwickelte. Sonst würde ein
+  Schärfen- oder Klarheits-Regler Unschärfe verdecken bzw. Rauschen als Kanten zeigen. Gemessen wird
+  **lineares** Y (BT.709 auf linearem RGB), dieselbe Größe, für die `NoiseModel.sigma` gilt; die
+  Helligkeitsklasse kommt wie in `estimate_noise` über `class_of(y_lin)`.
+- Nie aus eingebetteten Vorschauen, dem Cache-Bild oder dem Proxy: deren Kanten sagen über die
+  Schärfe des Originals nichts Verlässliches. Solange `Full` fehlt, zeigt die Lupe **kein** Overlay,
+  sondern den Hinweis `loupe-sharpness-status` „Schärfe wird gemessen …“ (Status-Region). Kein
+  falsches Overlay, auch nicht kurz.
+- Kann das Original nicht dekodiert werden oder fehlt die Datei: Hinweis „Schärfe nicht messbar –
+  Original nicht verfügbar“; Knopf bleibt bedienbar (Zustand gilt für die nächsten Bilder).
+
+**Messverfahren** (Entscheidung des Spec-Autors; Kalibrierwerte legt Plan-Task 1 fest):
+- **Ort**: CPU in `lumen-prepare`, direkt nach der sigma-Schätzung auf `Full` (gleicher Zeitpunkt,
+  gleicher Speicher; der dritte Nachbar misst, **bevor** er `Full` verwirft, wie bei sigma). Neue reine
+  Funktion `lumen_gpu::sharpness::measure(img: &Rgb16Image, noise: &NoiseModel) -> SharpnessMap`
+  (neben `denoise::estimate_noise`, ohne GPU), parallel über Bildstreifen.
+- **Kantenstärke** je Pixel: Sobel-Gradientenbetrag auf linearem Y in voller Auflösung (gleiche
+  Einheit wie sigma, sonst läge die Schwelle je nach Helligkeit um bis zu Faktor ~25 daneben).
+- **Schwelle** aus dem vollen Rauschmodell des Bildes (N5), je Helligkeitsklasse:
+  `T(Y) = K_EDGE · sigma_Y(Klasse(Y)) · SOBEL_NOISE_GAIN`. `SOBEL_NOISE_GAIN` = Verstärkung von
+  weißem Rauschen durch den Sobel-Operator (analytisch, im Test geprüft); `K_EDGE` legt Task 1 am
+  Korpus fest (Startwert 4). Kein Regler (Manuel: automatisch). Damit leuchtet bei ISO 12 800 nicht
+  das Rauschen.
+- **Untergrenze**: `estimate_noise` liefert sigma = 0 für Klassen ohne genug Proben. Deshalb gilt
+  `sigma_eff = max(sigma_Y(Klasse), SIGMA_FLOOR)`, `SIGMA_FLOOR` aus Task 1 (Startwert = 1 Stufe
+  8-bit-Quantisierung, linearisiert an der Klassenmitte). Sonst wäre T = 0 und das ganze Bild grün.
+- **Alle Formate**: Das Overlay gilt auch für JPEG/PNG/TIFF in der Lupe. Das Rauschmodell wird dort
+  genauso auf dem vollen Decode geschätzt (es erfasst Kompressionsrauschen); die Untergrenze schützt
+  saubere Bilder. Korpus-Test je Format (Entscheidung des Spec-Autors).
+- **Kanten-Maske** (Peaking): Pixel mit Gradient > T. Gespeichert verkleinert auf die
+  **Proxy-Quellgröße** (lange Kante wie der Proxy, ≤ 2560) per **Max-Pooling**, damit keine feine
+  Kante beim Verkleinern verschwindet: `R8Unorm`, Wert = `min(1, max(Gradient/T) − 1)` im Block
+  (0 = keine Kante), Z6III ≈ 4,4 MB.
+- **Heatmap**: Blöcke von 64 × 64 Quellpixeln. Je Block Wert = 90. Perzentil des Gradienten der
+  Pixel über T, geteilt durch T (Kantenschärfe relativ zum Rauschen). Blöcke mit weniger als
+  `MIN_EDGE_FRACTION` (Task 1, Start 2 %) Pixeln über T = **„keine Struktur“** (grau, nicht „unscharf“:
+  Himmel und glatte Wände sind nicht unscharf, sie haben nur nichts zu messen). Z6III 95 × 63 Blöcke,
+  `R16Float`. Die Farbskala ist **absolut** (feste Abbildung, logarithmisch, Grenzen aus Task 1), nicht
+  je Bild normiert, damit zwei Bilder im Vergleich und beim Blättern vergleichbar sind.
+- Ergebnis `SharpnessMap { edges: R8-Puffer, edges_size, heat: Vec<f16>, heat_grid, block_px }`
+  in Quellkoordinaten (vor Crop/Drehung/Linse), gehalten wie der CPU-Proxy je Bild im Lupen-Fenster
+  (aktuell + zwei Nachbarn) und im Vergleich (zwei Bilder).
+
+**Zeichnen** (Entscheidung des Spec-Autors):
+- Eigener kleiner GPU-Pass `sharpness-overlay` (`shaders/sharpness_overlay.wgsl`) **nach** dem
+  Develop, in eine eigene RGBA8-Textur in Ausgabegröße, die egui über dem Bild zeichnet. `develop.wgsl`
+  bleibt unverändert; die Editor-Gates sind nicht berührt.
+- Der Pass rechnet Ausgabepixel → Quell-UV mit derselben Geometrie wie Develop (Bindung 5 `Geo`:
+  UV-Matrix, Linse; TCA nicht, gemessen wird Y). Dafür wandert die Linsen-Abbildung aus
+  `develop.wgsl` (ab „`let dc = v_uv - 0.5`“) als Funktion nach `shared.wgsl`; Develop ruft sie auf.
+  Bedingung: Goldens bytegleich, `shader-stats.sh` je Variante ≤ Stand `main` (nach N8) + 0 Befehle
+  (reine Verschiebung).
+- **Hinweis Kachelpfad**: N8 hat die Quellausschnitt-Naht schon gebaut (`RenderRef { src_size, window,
+  out_size, out_tile }`, `Geo::for_ref`, `Geo` 96 B). Wo diese Spec `ViewWindow` oder `Geo` 112 B
+  nennt, gilt für N7 die N8-Naht; der 1:1-Zoom und das Overlay nutzen sie.
+- Kanten: Grün `#33FF66`, Deckkraft = Maskenwert, mit 1 px dunklem Saum (für helle Flächen).
+  Heatmap: Farbskala „cividis“ (farbfehlsichtig lesbar), 45 % Deckkraft, bilinear zwischen
+  Blockmitten; „keine Struktur“ = neutrales Grau 25 %.
+- Das Overlay entsteht nur bei Bedarf: Umschalten, Bildwechsel, Größenänderung der Ausgabe,
+  Geometrie-Änderung (Batch). Blättern zu einem vorbereiteten Bild mit eingeschaltetem Overlay =
+  Texturtausch + ein Overlay-Pass, **kein** Develop. Nachbarn bekommen ihr Overlay beim
+  Vorab-Entwickeln mit, sobald ihre Messung fertig ist (nur bei eingeschaltetem Overlay).
+- **1:1-Zoom**: Kanten in voller Auflösung, nicht aus der verkleinerten Maske. `lumen-prepare` misst
+  beim Kachelschnitt den Kachel-Quellausschnitt (+ 1 Pixel Rand für Sobel) mit derselben Schwelle
+  T aus der Bild-Messung und liefert eine R8-Maske in Kachel-Quellgröße mit; der Overlay-Pass nutzt
+  sie mit dem N8-Fenster (`RenderRef`, `Geo` 96 B mit `src_win`, WGSL `win_uv()`; N7 baut kein
+  eigenes `ViewWindow`, siehe Hinweis unten). Heatmap im Zoom: dieselben Blöcke, nur größer gezeichnet. Bis die
+  Kachel-Maske da ist, gilt die verkleinerte Maske (hochskaliert), nie keine.
+
+**Leistung** (Vorschläge, Task 1 legt fest; Regeln wie übrige N7-Messpunkte):
+- `sharpness_ms` und `sharpness_overlay_ms` sind **harte** Gates in `lumen-bench --gate` (gleiche
+  Regeln wie die übrigen N7-Gates, Teil von `ci.sh` und `bench5.sh`); `sharpness_tile_ms` steckt in
+  `zoom_tile_ms` und wird zusätzlich berichtet.
+- `sharpness_ms`: `measure` auf Z6III `Full` (24 MP), CPU, testbox < 150 ms, Reference < 80 ms.
+  Läuft im Hintergrund nach sigma und verzögert weder Sofortbild noch Live-Bild.
+- `sharpness_tile_ms`: Kachel-Maske (R ≈ 3840 × 2160 Quelle) < 30 ms testbox; zählt zu `zoom_tile_ms`.
+- `sharpness_overlay_ms`: Overlay-Pass in Ausgabegröße, GPU < 1,5 ms testbox (Bericht in
+  `LUMEN_DIAG=loupe`, Gate in `lumen-bench --gate`).
+- Speicher: + ≈ 4,5 MB je Bild im Fenster (CPU), + eine RGBA8-Overlay-Textur in Ausgabegröße
+  (≈ 17,5 MB) nur bei eingeschaltetem Overlay.
+
+**Tests** (zusätzlich zur Teststrategie):
+- `sharpness::measure` mit synthetischen Bildern: harte Stufenkante → Maske an der Kante, dieselbe
+  Kante gaußgefiltert (sigma 3 px) → keine Maske, Heatmap-Wert deutlich kleiner; reines Rauschen mit
+  bekanntem sigma (ISO-12 800-Niveau aus dem Korpus-Modell) → Anteil Maskenpixel < 0,1 %; Fläche
+  ohne Struktur → Block „keine Struktur“; Max-Pooling verliert keine 1-px-Kante.
+- Rauschmodell mit sigma = 0 in allen Klassen (sauberes synthetisches Bild mit leichtem Verlauf) →
+  Untergrenze greift, kein Vollflächen-Grün; JPEG aus dem Korpus → Maske nur an Kanten.
+- `SOBEL_NOISE_GAIN` gegen gemessenes Rauschen eines synthetischen Rauschbildes (± 2 %).
+- Korpus (`LUMEN_REQUIRE_FIXTURES`): je Datei läuft `measure`, Anzahl geprüfter Dateien exakt; ein
+  bekannt unscharfes und ein scharfes Korpusbild (Task 1 wählt sie aus) ergeben eine Heatmap-Mitte in
+  der erwarteten Reihenfolge.
+- GPU: Overlay-Pass gegen eine CPU-Referenz der Abbildung (Crop, Winkel, Linse D7100-Profil):
+  Maskenkanten liegen höchstens 1 Ausgabepixel neben der Referenz. `develop`-Goldens bytegleich nach
+  dem Verschieben der Linsenfunktion.
+- kittest: `S` schaltet Aus → Kanten → Heatmap → Aus, Knopfname und Ansage stimmen; Zustand bleibt
+  beim Blättern und Lupe ↔ Vergleich; nach neuem `LumenApp` aus; vor `Full` kein Overlay, Hinweis
+  sichtbar; Datei fehlt → Hinweis „nicht messbar“; Blätter-Frame zu vorbereitetem Bild mit Overlay an:
+  kein Develop-Aufruf; Legende nur bei Heatmap; `S` im Preset-Namensfeld löst nichts aus.
+
+**Nicht-Ziele des Overlays**: Schärfewert je Bild, Sortieren/Filtern nach Schärfe, schärfstes Bild
+einer Serie (eigener Schritt nach N7, braucht Katalog-Migration); Overlay im Editor; einstellbare
+Schwelle oder Farbe; Fokuspunkt aus den Kamera-Metadaten; KI-Unschärfeerkennung (Bewegungsunschärfe
+vs. Fokus wird nicht unterschieden).
+
 ### Ansage-Region `library-announce`
 
 - Genau eine Region (`role=status`, Live `Polite`, unsichtbar 1 × 1 px), Muster `ui/announce.rs` (N3).
@@ -1157,6 +1316,7 @@ Port `pages/BatchApplyModal.tsx` + `presets.py:366-486`:
 | Loupe | `E` | `builtin.library.open_editor` (N6-ID) | Einzeltaste |
 | Loupe | ← / → | `builtin.loupe.prev` / `builtin.loupe.next` (neu) | **immer** |
 | Loupe | `Z` | `builtin.loupe.zoom_toggle` (neu) | Einzeltaste |
+| Loupe, Compare (neuer Scope) | `S` | `builtin.loupe.sharpness_cycle` (neu, Nachtrag 2026-12-14) | Einzeltaste |
 | Loupe, Vergleich, Dialoge | Esc | Esc-Stapel (`escape_step`) | immer |
 | Editor | `P` | `builtin.presets.open` (neu) | Einzeltaste, mit Bild (war `RESERVED`) |
 
@@ -1178,7 +1338,9 @@ Web-Namen:
   `loupe-placeholder`, `loupe-star-0`…`5`, `loupe-pick`, `loupe-reject`, `loupe-unflag`,
   `loupe-label`, `loupe-label-menu`, `loupe-label-<red|yellow|green|blue|purple>`, `loupe-label-none`,
   `loupe-edit`, `loupe-auto-advance`, `loupe-zoom-viewport`, `loupe-zoom-image`, `loupe-zoom-hint`,
-  `loupe-zoom-loading`. (`loupe-zoom-original-loader` entfällt, es gibt kein verstecktes Lade-Bild.)
+  `loupe-zoom-loading`. Schärfe-Overlay (Desktop-IDs, Nachtrag 2026-12-14): `loupe-sharpness`,
+  `loupe-sharpness-status`, `loupe-sharpness-legend`, `compare-sharpness`, `compare-sharpness-legend`.
+  (`loupe-zoom-original-loader` entfällt, es gibt kein verstecktes Lade-Bild.)
   Desktop-ID ohne Web-Vorbild: `loupe-sidecar` (Begleitdatei-Hinweis).
 - Vergleich: `compare`, `compare-dialog`, `compare-title`, `compare-close`, `compare-open`,
   `compare-<id>`, `compare-<id>-image|-placeholder|-stale|-edit`, `compare-<id>-star-1..5`,
@@ -1249,6 +1411,7 @@ Manuel dran, bevor weitergebaut wird.
 | `zoom_first_ms`: erster Zoom bei vorhandenem `Full`, inkl. sigma-Schätzung falls noch offen | Bericht | Bericht | `LUMEN_DIAG=loupe` |
 | Verschieben im Zoom innerhalb R: UI-CPU je Frame p95 | < 4 ms, kein Develop | < 2 ms | `LUMEN_DIAG=loupe` (`ui_cpu_p95_ms`) |
 | Lupe öffnen → erstes Bild | ≤ 1 Frame nach Klick mit der 400er-Kachel-Textur (unscharf), wenn sie in der Kachel-LRU liegt; 1600er wie oben | dto. | kittest |
+| `sharpness_ms` / `sharpness_tile_ms` / `sharpness_overlay_ms` (Schärfe-Overlay, Nachtrag 2026-12-14) | < 150 / < 30 / < 1,5 ms | < 80 / < 15 / < 0,8 ms | `lumen-bench --gate` (neu) |
 | `batch_apply_1000_ms`: 1000 Bilder, Gruppen Default, Katalog auf NVMe/SSD; misst die Transaktion inkl. `pending_writes`-Zeilen, **ohne** Dateischreiben (1000 × fsync) und Vorschaubilder | < 1500 ms | < 600 ms | `lumen-bench catalog-batch` (neu, synthetischer Katalog) |
 | Default-Presets anlegen | < 50 ms | < 20 ms | Test mit Zeitgrenze (weich, nur Bericht) |
 | YAML-Import 256 KB | < 50 ms | < 20 ms | Test (Bericht) |
@@ -1429,7 +1592,8 @@ Editor bei 100 %, der den Proxy vergrößert), Windows-Selbsttest.
 - [ ] `make -C desktop ci` und `ci.sh` grün auf testbox (inkl. Backend-Sync-Test der Default-Presets);
       Goldens unverändert grün inkl. DX12-WARP.
 - [ ] `lumen-bench --gate testbox` und `--gate reference`: alle N3–N5-Gates wie vorher, neu
-      `prefetch_render_ms`, `zoom_tile_ms`, `zoom_tile_denoise_ms` unter den in Task 1 festgelegten
+      `prefetch_render_ms`, `zoom_tile_ms`, `zoom_tile_denoise_ms`, `sharpness_ms`,
+      `sharpness_overlay_ms` unter den in Task 1 festgelegten
       Grenzen; `bench5.sh` schlechtester von 5 grün.
 - [ ] `lumen-bench catalog-batch`: 1000 Bilder unter der Grenze.
 - [ ] Lupe (auf der **Reference-Maschine** CachyTop 680M, Ordner auf NVMe, nachdem Hash-Job und
@@ -1442,6 +1606,9 @@ Editor bei 100 %, der den Proxy vergrößert), Windows-Selbsttest.
       (Sichtvergleich + `view_window_parity`), auch bei 125 %/150 % Skalierung pixelgenau; Verschieben
       flüssig, beim Verlassen von R keine Leerfläche; kein OOM-Rückfall auf testbox beim Gate-Set.
 - [ ] Vergleich zweier Bilder mit eigener Bewertung je Bild.
+- [ ] Schärfe-Overlay: in einer Serie mit Fehlfokus zeigen Kanten und Heatmap das scharfe Bild auf
+      einen Blick; bei ISO 12 800 leuchtet kein Rauschen; Umschalten mit `S` ohne spürbare Wartezeit;
+      im Vergleich gleiche Farbskala für beide Bilder.
 - [ ] Alle Einzeltasten wie im Web; Einstellung aus → nur Pfeile in der Lupe; nichts löst im
       Preset-Namensfeld aus.
 - [ ] Neuer Katalog hat die 20 Default-Presets (Namen und Werte = Anhang A); gelöschtes Default kommt
@@ -1495,6 +1662,13 @@ Antworten auf O1…O4 vom 2026-12-05 (bindend):
    Lupe 1:1 prüfen“ (`builtin.view.loupe_1to1`). Folgen: kein Editor-Kachelpfad in N7 (frühestens N8),
    Editor-Gates unberührt, Abschnitt „Editor: Zoom ab 100 %“; die Abnahme vergleicht 1:1 mit einem
    Vollauflösungs-Render, nicht mit dem Editor.
+
+Nachtrag vom 2026-12-14 (bindend):
+
+10. **Schärfe-Overlay in der Lupe (Option C)**: Kanten (Peaking) **und** Heatmap, umschaltbar
+    (`S`: Aus → Kanten → Heatmap); gemessen auf dem unbearbeiteten vollen Decode, Schwelle automatisch
+    aus dem Rauschmodell; Zustand bleibt beim Blättern, nach Neustart aus; im Vergleich für beide
+    Bilder. Ein Schärfewert je Bild ist ein eigener Schritt nach N7. Abschnitt „Schärfe-Overlay“.
 
 ## Entscheidungen des Spec-Autors (zum Gegenlesen)
 
@@ -1600,7 +1774,8 @@ Entscheidet der Builder und trägt es im N7-Ledger ein:
    N6-Bausteine vorhanden (`BINDINGS` mit `scope`, `shortcut_gate`, `upsert_edit`, `pending_writes`,
    `thumbs.sqlite`, `GpuScheduler`, `--selftest-catalog`); sonst stoppen und melden.
 1. **Messung (Wegwerf)**: `prefetch_render_ms`, `prefetch_render_denoise_ms`, `zoom_tile_ms`,
-   `zoom_tile_denoise_ms` (R 6 MP) und die GPU-Spitze im Zoom mit einer provisorischen
+   `zoom_tile_denoise_ms` (R 6 MP), `sharpness_ms` samt Kalibrierung `K_EDGE`/`MIN_EDGE_FRACTION`/
+   Heatmap-Skala am Korpus und die GPU-Spitze im Zoom mit einer provisorischen
    `ViewWindow`-Variante auf UHD 630 und 680M; Grenzen festlegen; > 25 % über Vorschlag oder
    OOM-Rückfall beim Gate-Set → Manuel.
 2. lumen-core: `presets`, Default-JSON + Backend-Sync-Test, `batch`, `editor::defaults`
@@ -1611,7 +1786,8 @@ Entscheidet der Builder und trägt es im N7-Ledger ein:
 5. lumen-core: Tasten (Scope `Loupe`, `overlay`, Umschalt-Regel, Hilfe), `escape_step`, `loupe`,
    `compare`, `view_window`.
 6. App: Esc-Stapel, `CommandEnv.surface`, Tastentabelle/Hilfe, `library-announce`-Platzierung.
-7. App: Lupe (Cache, Live, Prefetch), dann Zoom, dann Vergleich.
+7. App: Lupe (Cache, Live, Prefetch), dann Zoom, dann Vergleich, dann Schärfe-Overlay
+   (`sharpness::measure`, Linsenfunktion nach `shared.wgsl`, Pass `sharpness-overlay`, Zoom-Maske).
 8. App: Preset-Dialog, Schritt-Checkboxen, YAML (FileDialogPort), Suggestion-Banner.
 9. App: Batch-Dialog, Toast, Rückgängig (O3 = b, inkl. `batch_undo`-Tabellen aus Migration 002),
    Editor-Abzeichen „Vorschau“ + `builtin.view.loupe_1to1` (O4 = a).
