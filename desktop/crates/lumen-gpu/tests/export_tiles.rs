@@ -719,6 +719,17 @@ fn diagnose_software() {
     }
 }
 
+/// Alle Paesse so billig vorhersagen, dass das Budget nie teilt; gemessene
+/// Zeiten fliessen dann nicht in die Vorhersage. Sonst teilt nach dem
+/// ersten Export auf langsamen Adaptern (WARP) schon das Budget bis zur
+/// Mindestkachel, und Halbieren wegen OOM bzw. Texturlimit waere nicht
+/// mehr zu sehen.
+fn ohne_budget_teilung(ex: &ExportRenderer) {
+    for pass in PassKind::ALL {
+        ex.__set_pass_ns_per_px(pass, 1e-6);
+    }
+}
+
 /// Review r1 GPU-2: scheitert der Upload des Quellfensters (OOM), halbiert
 /// der Export die Kachel statt abzubrechen.
 #[test]
@@ -727,8 +738,10 @@ fn export_halbiert_bei_upload_oom() {
     let img = quelle();
     let p = alle_stufen(&img);
     let ex = ExportRenderer::new(gpu, sched());
+    ohne_budget_teilung(&ex);
     let ganz = exportieren(gpu, &ex, &img, &p);
     let kante = ex.__last_stats().max_edge;
+    assert_eq!(ex.__last_stats().tiles, 1, "ohne OOM eine Kachel");
     ex.__fail_next_alloc(1);
     let halb = exportieren(gpu, &ex, &img, &p);
     let st = ex.__last_stats();
@@ -825,6 +838,7 @@ fn texture_too_large_halbiert() {
     let img = quelle();
     let p = alle_stufen(&img);
     let ex = ExportRenderer::new(gpu, sched());
+    ohne_budget_teilung(&ex);
     let ganz = exportieren(gpu, &ex, &img, &p);
     let st = ex.__last_stats();
     let fenster = st
