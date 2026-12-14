@@ -32,11 +32,22 @@ impl FileDialogPort for OrdnerDialog {
     }
 }
 
+/// Absoluter Testpfad: unter Windows braucht ein absoluter Pfad ein
+/// Laufwerk (`/fotos` waere dort relativ und als Ziel ungueltig), deshalb
+/// dort `C:/fotos`.
+fn abs(p: &str) -> PathBuf {
+    if cfg!(windows) && p.starts_with('/') {
+        PathBuf::from(format!("C:{p}"))
+    } else {
+        PathBuf::from(p)
+    }
+}
+
 fn info(id: &str, label: &str, root: &str) -> CardInfo {
     CardInfo {
         id: CardId(id.into()),
         label: label.into(),
-        root: PathBuf::from(root),
+        root: abs(root),
     }
 }
 
@@ -50,13 +61,11 @@ fn mit(einstellungen: impl FnOnce(&mut lumen::settings::Settings) + 'static) -> 
         2,
         Aufbau {
             einstellungen: Box::new(|s| {
-                s.import.photo_root = Some(PathBuf::from("/fotos"));
+                s.import.photo_root = Some(abs("/fotos"));
                 einstellungen(s);
             }),
             deps: Box::new(|d| {
-                d.file_dialog = Some(Box::new(OrdnerDialog(Mutex::new(Some(PathBuf::from(
-                    "/neu/ziel",
-                ))))))
+                d.file_dialog = Some(Box::new(OrdnerDialog(Mutex::new(Some(abs("/neu/ziel"))))))
             }),
             ..Aufbau::default()
         },
@@ -186,7 +195,10 @@ fn dialog_gruppen_und_auswahl() {
         "Karte: NIKON Z6_3 · 1 234 Fotos · 40,9 GB"
     );
     assert!(l.hat_text("Ordner: JJJJ/JJJJ-MM-TT (nach Aufnahmedatum)"));
-    assert_eq!(l.text(ids::CARD_TARGET), "/fotos");
+    assert_eq!(
+        l.text(ids::CARD_TARGET),
+        abs("/fotos").display().to_string()
+    );
     // Absteigend.
     let a = oben(&l, "2026-12-04");
     let b = oben(&l, "2026-12-03");
@@ -232,7 +244,7 @@ fn vermutlich_schon_da_abgewaehlt() {
     let p = importe(&l);
     assert_eq!(p.len(), 1);
     assert_eq!(p[0].dates, vec![(2026, 12, 4), (2026, 12, 3)]);
-    assert_eq!(p[0].target_root, PathBuf::from("/fotos"));
+    assert_eq!(p[0].target_root, abs("/fotos"));
     assert_eq!(p[0].card, CardId("k1".into()));
     assert!(!l.gibt(ids::CARD_IMPORT_DIALOG));
 }
@@ -293,16 +305,15 @@ fn ziel_aendern_speichert() {
     let mut l = mit(|_| {});
     standard(&mut l);
     l.klick_id(ids::CARD_TARGET_CHANGE);
-    l.warte("Ziel", |l| l.text(ids::CARD_TARGET) == "/neu/ziel");
-    assert_eq!(
-        l.a().settings.import.photo_root,
-        Some(PathBuf::from("/neu/ziel"))
-    );
+    l.warte("Ziel", |l| {
+        l.text(ids::CARD_TARGET) == abs("/neu/ziel").display().to_string()
+    });
+    assert_eq!(l.a().settings.import.photo_root, Some(abs("/neu/ziel")));
     assert!(
         l.fake
             .calls()
             .iter()
-            .any(|c| matches!(c, Call::SetPhotoRoot(p, _) if p == &PathBuf::from("/neu/ziel")))
+            .any(|c| matches!(c, Call::SetPhotoRoot(p, _) if p == &abs("/neu/ziel")))
     );
 }
 
@@ -311,13 +322,15 @@ fn ziel_aendern_platz_neu() {
     let mut l = mit(|_| {});
     standard(&mut l);
     l.klick_id(ids::CARD_TARGET_CHANGE);
-    l.warte("Ziel", |l| l.text(ids::CARD_TARGET) == "/neu/ziel");
+    l.warte("Ziel", |l| {
+        l.text(ids::CARD_TARGET) == abs("/neu/ziel").display().to_string()
+    });
     let req = l
         .fake
         .calls()
         .iter()
         .find_map(|c| match c {
-            Call::FreeSpace(p, r) if p == &PathBuf::from("/neu/ziel") => Some(*r),
+            Call::FreeSpace(p, r) if p == &abs("/neu/ziel") => Some(*r),
             _ => None,
         })
         .expect("free_space");
@@ -327,14 +340,14 @@ fn ziel_aendern_platz_neu() {
     // Antwort auf eine alte Anfrage zaehlt nicht.
     l.fake.push(CatalogEvent::FreeSpace {
         req: req + 100,
-        path: PathBuf::from("/fotos"),
+        path: abs("/fotos"),
         bytes: Some(GB),
     });
     l.laufen(2);
     assert!(l.aus(ids::CARD_IMPORT_START));
     l.fake.push(CatalogEvent::FreeSpace {
         req,
-        path: PathBuf::from("/neu/ziel"),
+        path: abs("/neu/ziel"),
         bytes: Some(2_000 * GB),
     });
     l.laufen(2);
@@ -344,7 +357,7 @@ fn ziel_aendern_platz_neu() {
             .ends_with("frei am Ziel: 2 000,0 GB")
     );
     l.klick_id(ids::CARD_IMPORT_START);
-    assert_eq!(importe(&l)[0].target_root, PathBuf::from("/neu/ziel"));
+    assert_eq!(importe(&l)[0].target_root, abs("/neu/ziel"));
 }
 
 #[test]
@@ -489,7 +502,7 @@ fn mit_ziel(ziel: PathBuf) -> L {
     bibliothek_mit(
         2,
         Aufbau {
-            einstellungen: Box::new(|s| s.import.photo_root = Some(PathBuf::from("/fotos"))),
+            einstellungen: Box::new(|s| s.import.photo_root = Some(abs("/fotos"))),
             deps: Box::new(move |d| {
                 d.file_dialog = Some(Box::new(OrdnerDialog(Mutex::new(Some(ziel)))))
             }),
@@ -524,7 +537,7 @@ fn schreibt_ziel(l: &L, p: &std::path::Path) -> bool {
 /// und nie importiert (A47).
 #[test]
 fn ziel_auf_karte_abgelehnt() {
-    let mut l = mit_ziel(PathBuf::from("/media/NIKON/DCIM/x"));
+    let mut l = mit_ziel(abs("/media/NIKON/DCIM/x"));
     dialog_mit_scan(&mut l, info("k1", "NIKON", "/media/NIKON"));
     assert!(!l.aus(ids::CARD_IMPORT_START), "vorher startbar");
     l.klick_id(ids::CARD_TARGET_CHANGE);
@@ -533,14 +546,11 @@ fn ziel_auf_karte_abgelehnt() {
         "Der Zielordner liegt auf der Speicherkarte. Bitte einen Ordner auf einem anderen Laufwerk wählen."
     ));
     assert!(
-        !schreibt_ziel(&l, std::path::Path::new("/media/NIKON")),
+        !schreibt_ziel(&l, &abs("/media/NIKON")),
         "{:?}",
         l.fake.calls()
     );
-    assert_eq!(
-        l.a().settings.import.photo_root,
-        Some(PathBuf::from("/fotos"))
-    );
+    assert_eq!(l.a().settings.import.photo_root, Some(abs("/fotos")));
     assert!(l.aus(ids::CARD_IMPORT_START));
     l.klick_id(ids::CARD_IMPORT_START);
     assert!(importe(&l).is_empty());
@@ -572,7 +582,7 @@ fn ziel_auf_karte_ueber_symlink_abgelehnt() {
 /// Hinweis, Importieren aus.
 #[test]
 fn gespeichertes_ziel_auf_karte_startet_nicht() {
-    let mut l = mit(|s| s.import.photo_root = Some(PathBuf::from("/media/NIKON/Fotos")));
+    let mut l = mit(|s| s.import.photo_root = Some(abs("/media/NIKON/Fotos")));
     dialog_mit_scan(&mut l, info("k1", "NIKON", "/media/NIKON"));
     assert!(l.gibt(ids::CARD_TARGET_PROBLEM));
     assert!(l.aus(ids::CARD_IMPORT_START));
@@ -580,7 +590,9 @@ fn gespeichertes_ziel_auf_karte_startet_nicht() {
     assert!(importe(&l).is_empty());
     // Ein gueltiges Ziel hebt die Sperre auf.
     l.klick_id(ids::CARD_TARGET_CHANGE);
-    l.warte("Ziel", |l| l.text(ids::CARD_TARGET) == "/neu/ziel");
+    l.warte("Ziel", |l| {
+        l.text(ids::CARD_TARGET) == abs("/neu/ziel").display().to_string()
+    });
     assert!(!l.gibt(ids::CARD_TARGET_PROBLEM));
 }
 
@@ -600,7 +612,7 @@ fn ohne_ziel_kein_start() {
         assert_eq!(d.free, FreeSpace::Known(None));
         assert!(!d.can_start(), "Ziel {ziel:?}");
     }
-    let mut d = CardDialog::new(k, PathBuf::from("/fotos"), JobId(1));
+    let mut d = CardDialog::new(k, abs("/fotos"), JobId(1));
     d.take_scan(r);
     assert!(d.can_start());
 }
@@ -644,20 +656,13 @@ fn karte_weg_bricht_scan_ab() {
 /// die App-Pruefung es nicht erkennt): nicht speichern, nicht anlegen.
 #[test]
 fn katalog_lehnt_ziel_ab_app_reagiert() {
-    let mut l = mit_ziel(PathBuf::from("/neu/ziel"));
-    l.fake.set_card_target(PathBuf::from("/neu"));
+    let mut l = mit_ziel(abs("/neu/ziel"));
+    l.fake.set_card_target(abs("/neu"));
     dialog_mit_scan(&mut l, info("k1", "NIKON", "/media/NIKON"));
     l.klick_id(ids::CARD_TARGET_CHANGE);
     l.warte("Hinweis", |l| l.gibt(ids::CARD_TARGET_PROBLEM));
-    assert!(
-        !schreibt_ziel(&l, std::path::Path::new("/neu")),
-        "{:?}",
-        l.fake.calls()
-    );
-    assert_eq!(
-        l.a().settings.import.photo_root,
-        Some(PathBuf::from("/fotos"))
-    );
+    assert!(!schreibt_ziel(&l, &abs("/neu")), "{:?}", l.fake.calls());
+    assert_eq!(l.a().settings.import.photo_root, Some(abs("/fotos")));
     assert!(l.aus(ids::CARD_IMPORT_START));
 }
 
@@ -674,7 +679,7 @@ fn kamera_import_ziel_auf_karte_meldet_grund() {
         kind: JobKind::CardImport,
         summary: JobSummary {
             target_on_card: true,
-            errors: vec![(PathBuf::from("/fotos"), "Karte".into())],
+            errors: vec![(abs("/fotos"), "Karte".into())],
             ..JobSummary::default()
         },
     });
@@ -690,11 +695,10 @@ fn fotowurzel_vom_katalog_abgelehnt() {
     let mut l = mit(|_| {});
     standard(&mut l);
     l.klick_id(ids::CARD_TARGET_CHANGE);
-    l.warte("Ziel", |l| l.text(ids::CARD_TARGET) == "/neu/ziel");
-    assert_eq!(
-        l.a().settings.import.photo_root,
-        Some(PathBuf::from("/neu/ziel"))
-    );
+    l.warte("Ziel", |l| {
+        l.text(ids::CARD_TARGET) == abs("/neu/ziel").display().to_string()
+    });
+    assert_eq!(l.a().settings.import.photo_root, Some(abs("/neu/ziel")));
     let req = l
         .fake
         .calls()
