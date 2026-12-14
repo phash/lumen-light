@@ -20,6 +20,8 @@
 //! (`fs_detail`); der Develop-Render mit neutralen Reglern loest keinen
 //! Detail-Pass aus. `denoise` (N5 Task 6) baut nur die fuenf Pipelines des
 //! Entrauschen-Vorpasses (`fs_h1`, `fs_h`, `fs_v1`, `fs_v`, `fs_compose`).
+//! Seit N7 Task 1 auch jede der 16 Develop-Varianten ueber ihr Label
+//! (`Variant::label`, z. B. `develop-m1-t0-l1-d1`).
 
 use lumen_core::adjustments::Adjustments;
 use lumen_gpu::shader::develop_wgsl;
@@ -56,6 +58,11 @@ fn codegen_plain() -> String {
     out
 }
 
+/// Variante zum Label (`Variant::label`, N4/N5-Pipeline-Labels).
+fn variante_aus_label(label: &str) -> Option<Variant> {
+    Variant::ALL.into_iter().find(|v| v.label() == label)
+}
+
 /// Genau eine Develop-Pipeline der Variante `name`.
 fn developer(gpu: &Gpu, name: &str) -> Developer {
     let v = |masks, tca, lens, detail| {
@@ -78,7 +85,12 @@ fn developer(gpu: &Gpu, name: &str) -> Developer {
         "tca" => v(false, true, true, false),
         "detail" => v(false, false, false, true),
         "codegen-plain" => Developer::__from_wgsl(gpu, &codegen_plain()),
-        other => panic!("unbekannte Variante {other:?}"),
+        // N7 Task 1: jede der 16 Varianten ueber ihr Label
+        // (`Variant::label`, z. B. `develop-m1-t0-l1-d1`).
+        other => match variante_aus_label(other) {
+            Some(v) => Developer::__with_variant(gpu, v),
+            None => panic!("unbekannte Variante {other:?}"),
+        },
     }
 }
 
@@ -105,8 +117,8 @@ fn develop_pipeline_einer_variante() {
     let variante = std::env::var("LUMEN_SHADER_VARIANT")
         .unwrap_or_else(|_| panic!("LUMEN_SHADER_VARIANT fehlt (erlaubt: {VARIANTEN:?})"));
     assert!(
-        VARIANTEN.contains(&variante.as_str()),
-        "unbekannte Variante {variante:?} (erlaubt: {VARIANTEN:?})"
+        VARIANTEN.contains(&variante.as_str()) || variante_aus_label(&variante).is_some(),
+        "unbekannte Variante {variante:?} (erlaubt: {VARIANTEN:?} oder ein Variant::label)"
     );
     let gpu = Gpu::headless().expect("GPU fuer die Shader-Statistik noetig");
     eprintln!(

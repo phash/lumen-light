@@ -1,0 +1,24 @@
+[package]
+name = "n7-viewwindow"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+publish = false
+description = "Spike N7 Task 1: Vorab-Render, Zoom-Kachel ueber die N8-Naht, GPU-Spitze, Paritaet, Schaerfemessung, Wegwerf"
+
+# Eigener Workspace: spikes/* ist aus desktop/Cargo.toml ausgeschlossen
+# (wie spikes/n5-denoise; nicht in make ci).
+[workspace]
+
+[dependencies]
+lumen-core = { path = "../../crates/lumen-core" }
+lumen-raw = { path = "../../crates/lumen-raw" }
+lumen-gpu = { path = "../../crates/lumen-gpu" }
+wgpu = "=30.0.2"
+serde_json = { version = "=1.0.154", features = ["float_roundtrip"] }
+pollster = "=1.0.3"
+bytemuck = "=1.25.2"
+png = "=0.18.1"
+
+[profile.release]
+debug = false
