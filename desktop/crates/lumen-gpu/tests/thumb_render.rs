@@ -190,6 +190,22 @@ fn frist(gpu: &Gpu, s: u64) -> Duration {
     }
 }
 
+/// Scheduler fuer Tests, die per `NS_KLEIN` am Budget vorbei ganze Paesse
+/// in voller Vorschaubildgroesse einreichen (auch Entrauschen). Auf einem
+/// Software-Adapter dauert so ein einzelner Submit (samt erstem Einsatz der
+/// Pipelines) mehrere Sekunden und reisst je nach Last der VM die
+/// Haenger-Grenze `BG_SUBMIT_TIMEOUT` (5 s, fuer echte GPUs; in der App
+/// teilt das Budget solche Paesse vorher, `zielkante`). Dort gilt hier
+/// dieselbe Frist wie fuer das ganze Ergebnis (`frist`), auf echter
+/// Hardware bleibt es bei 5 s.
+fn sched_fuer_volle_paesse(gpu: &Gpu) -> Arc<GpuScheduler> {
+    let s = system_sched();
+    if gpu.adapter_info.device_type == wgpu::DeviceType::Cpu {
+        s.__set_submit_timeout(frist(gpu, 5));
+    }
+    s
+}
+
 fn warte(r: &ThumbRenderer, max: Duration) -> ThumbOutput {
     let t = Instant::now();
     loop {
@@ -706,7 +722,7 @@ fn renderer_gleich_render_to_rgba8() {
     let gpu = gpu_fuer_test();
     let dev = Developer::new(gpu, wgpu::TextureFormat::Rgba8Unorm);
     dev.wait_variants();
-    let r = renderer(system_sched());
+    let r = renderer(sched_fuer_volle_paesse(gpu));
     for p in ALLE_PAESSE {
         r.__set_pass_ns_per_px(p, NS_KLEIN);
     }
