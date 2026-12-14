@@ -202,7 +202,8 @@ fn open_inner(
     // Erst der Kopf: neuere oder fremde Dateien oeffnet SQLite gar nicht
     // (kein -wal, keine -shm, Datei bytegleich).
     match read_header(&path)? {
-        Header::Missing | Header::Empty => {}
+        Header::Missing => set_aside_stale_sidecars(paths, now_ms)?,
+        Header::Empty => {}
         Header::NotSqlite => return Err(OpenError::Foreign),
         Header::Sqlite {
             user_version,
@@ -428,32 +429,151 @@ pub fn latest_backup(paths: &CatalogPaths) -> Option<PathBuf> {
 /// Scheitert etwas vor dem Umbenennen, bleibt der alte Katalog unberuehrt
 /// und die Zwischendatei wird entfernt. Die Sperre haelt der Aufrufer.
 pub fn restore_backup(paths: &CatalogPaths, backup: &Path, now_ms: i64) -> Result<(), OpenError> {
+    restore_inner(paths, backup, now_ms, Fault::None)
+}
+
+/// Testhaken: wie `restore_backup`, das letzte `rename` scheitert.
+#[doc(hidden)]
+pub fn __restore_backup_fail_final(
+    paths: &CatalogPaths,
+    backup: &Path,
+    now_ms: i64,
+) -> Result<(), OpenError> {
+    restore_inner(paths, backup, now_ms, Fault::Final)
+}
+
+/// Testhaken: wie `__restore_backup_fail_final`, auch das Zurueckholen des
+/// alten Katalogs scheitert (danach liegt keine `catalog.sqlite` mehr da;
+/// ein Neu-Oeffnen legte still einen leeren Katalog an, CATALOGA-5).
+#[doc(hidden)]
+pub fn __restore_backup_fail_final_no_rollback(
+    paths: &CatalogPaths,
+    backup: &Path,
+    now_ms: i64,
+) -> Result<(), OpenError> {
+    restore_inner(paths, backup, now_ms, Fault::FinalNoRollback)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    None,
+    Final,
+    FinalNoRollback,
+}
+
+fn restore_inner(
+    paths: &CatalogPaths,
+    backup: &Path,
+    now_ms: i64,
+    fault: Fault,
+) -> Result<(), OpenError> {
     let tmp = paths.data_dir.join(RESTORE_TMP);
     remove_restore_tmp(&tmp);
-    let prepared = prepare_restore(backup, &tmp);
+    // Id-Stand des beschaedigten Katalogs (soweit lesbar): Ids, die nach der
+    // Sicherung vergeben wurden, duerfen nie wieder vergeben werden
+    // (`folder:<id>`, Ereignisse, Vorschaubild-Cache; CATALOGA-9).
+    let old_seq = read_sequences(&paths.catalog());
+    let prepared = prepare_restore(backup, &tmp, old_seq.as_ref());
     if prepared.is_err() {
         remove_restore_tmp(&tmp);
         return prepared;
     }
-    if let Err(e) = quarantine(paths, now_ms) {
+    let moved = match quarantine(paths, now_ms) {
+        Ok(m) => m,
+        Err(e) => {
+            remove_restore_tmp(&tmp);
+            return Err(e);
+        }
+    };
+    let placed = if fault != Fault::None {
+        Err(std::io::Error::other("Testhaken: Umbenennen gescheitert"))
+    } else {
+        std::fs::rename(&tmp, paths.catalog())
+    };
+    if let Err(e) = placed {
+        // Alten Katalog zurueckholen: nie still einen leeren anlegen
+        // lassen (CATALOGA-5).
+        if fault != Fault::FinalNoRollback {
+            rollback(&moved);
+        }
         remove_restore_tmp(&tmp);
-        return Err(e);
+        return Err(e.into());
     }
-    std::fs::rename(&tmp, paths.catalog())?;
     sync_dir(&paths.data_dir)
 }
 
-fn prepare_restore(backup: &Path, tmp: &Path) -> Result<(), OpenError> {
+/// Zuschlag je Tabelle, wenn der Id-Stand des beschaedigten Katalogs nicht
+/// lesbar ist.
+const SEQ_MARGIN: i64 = 1_000_000;
+
+/// `sqlite_sequence` einer Katalog-Datei (nur lesen); `None` = nicht lesbar.
+fn read_sequences(path: &Path) -> Option<Vec<(String, i64)>> {
+    if !path.exists() {
+        return None;
+    }
+    let conn =
+        Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    let mut st = conn.prepare("SELECT name, seq FROM sqlite_sequence").ok()?;
+    let rows = st
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+        .ok()?;
+    rows.collect::<Result<Vec<_>, _>>().ok()
+}
+
+fn prepare_restore(
+    backup: &Path,
+    tmp: &Path,
+    old_seq: Option<&Vec<(String, i64)>>,
+) -> Result<(), OpenError> {
     std::fs::copy(backup, tmp)?;
     let conn = Connection::open(tmp)?;
     let _mode: String =
         conn.pragma_update_and_check(None, "journal_mode", "DELETE", |r| r.get(0))?;
     conn.pragma_update(None, "synchronous", "FULL")?;
     write_meta(&conn, "clean_shutdown", "1")?;
+    raise_sequences(&conn, old_seq)?;
     conn.close().map_err(|(_, e)| OpenError::from(e))?;
     // Windows: `FlushFileBuffers` braucht Schreibrecht, mit `File::open`
     // (nur Lesen) scheitert `sync_all` mit Zugriff verweigert (Task 22).
     OpenOptions::new().write(true).open(tmp)?.sync_all()?;
+    Ok(())
+}
+
+/// Id-Zaehler der Sicherung mindestens auf den Stand des alten Katalogs
+/// heben; ohne lesbaren Stand um `SEQ_MARGIN`.
+fn raise_sequences(conn: &Connection, old: Option<&Vec<(String, i64)>>) -> Result<(), OpenError> {
+    let has_seq: i64 = conn.query_row(
+        "SELECT count(*) FROM sqlite_schema WHERE name = 'sqlite_sequence'",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_seq == 0 {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction()?;
+    match old {
+        Some(old) => {
+            for (name, seq) in old {
+                let n = tx.execute(
+                    "UPDATE sqlite_sequence SET seq = max(seq, ?2) WHERE name = ?1",
+                    params![name, seq],
+                )?;
+                if n == 0 {
+                    tx.execute(
+                        "INSERT INTO sqlite_sequence (name, seq) VALUES (?1, ?2)",
+                        params![name, seq],
+                    )?;
+                }
+            }
+        }
+        None => {
+            tx.execute(
+                "UPDATE sqlite_sequence SET seq = seq + ?1",
+                params![SEQ_MARGIN],
+            )?;
+        }
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -486,25 +606,54 @@ fn sync_dir(_dir: &Path) -> Result<(), OpenError> {
 /// Beschaedigten Katalog wie bei `restore_backup` beiseitelegen; das naechste
 /// `open_db` legt einen neuen an.
 pub fn quarantine_and_recreate(paths: &CatalogPaths, now_ms: i64) -> Result<(), OpenError> {
-    quarantine(paths, now_ms)
+    quarantine(paths, now_ms).map(|_| ())
 }
 
-fn quarantine(paths: &CatalogPaths, now_ms: i64) -> Result<(), OpenError> {
-    let catalog = paths.catalog();
+/// Katalog samt `-wal`/`-shm` nach `catalog.sqlite.corrupt-<stamp>`
+/// verschieben: erst die Nebendateien, dann die Hauptdatei (bleibt eine
+/// Nebendatei liegen, sieht `open` sie nie neben einem neuen Katalog,
+/// CATALOGA-10). Scheitert ein Schritt, werden die schon verschobenen
+/// Dateien zurueckbenannt. Liefert die Verschiebungen (von, nach).
+fn quarantine(paths: &CatalogPaths, now_ms: i64) -> Result<Vec<(PathBuf, PathBuf)>, OpenError> {
     let base = format!("{CATALOG_FILE}{CORRUPT_INFIX}{}", stamp(now_ms));
     let target = free_name(&paths.data_dir, &base, "");
-    match std::fs::rename(&catalog, paths.data_dir.join(&target)) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
-    }
-    for suffix in ["-wal", "-shm"] {
+    let mut moved = Vec::new();
+    for suffix in ["-wal", "-shm", ""] {
         let from = paths.data_dir.join(format!("{CATALOG_FILE}{suffix}"));
-        match std::fs::rename(&from, paths.data_dir.join(format!("{target}{suffix}"))) {
-            Ok(()) => {}
+        let to = paths.data_dir.join(format!("{target}{suffix}"));
+        match std::fs::rename(&from, &to) {
+            Ok(()) => moved.push((from, to)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
+            Err(e) => {
+                rollback(&moved);
+                return Err(e.into());
+            }
         }
+    }
+    Ok(moved)
+}
+
+/// Verschiebungen rueckwaerts zuruecknehmen (beste Muehe).
+fn rollback(moved: &[(PathBuf, PathBuf)]) {
+    for (from, to) in moved.iter().rev() {
+        if let Err(e) = std::fs::rename(to, from) {
+            eprintln!("lumen-catalog: Zuruecknehmen gescheitert: {e}");
+        }
+    }
+}
+
+/// Liegengebliebene `-wal`/`-shm` ohne Hauptdatei beiseitelegen, bevor ein
+/// neuer Katalog entsteht: SQLite wuerde sonst Seiten des alten Katalogs
+/// in die neue Datei uebernehmen (CATALOGA-10).
+fn set_aside_stale_sidecars(paths: &CatalogPaths, now_ms: i64) -> Result<(), OpenError> {
+    let base = format!("{CATALOG_FILE}{CORRUPT_INFIX}{}", stamp(now_ms));
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let from = paths.data_dir.join(format!("{CATALOG_FILE}{suffix}"));
+        if std::fs::symlink_metadata(&from).is_err() {
+            continue;
+        }
+        let target = free_name(&paths.data_dir, &base, suffix);
+        std::fs::rename(&from, paths.data_dir.join(target))?;
     }
     Ok(())
 }

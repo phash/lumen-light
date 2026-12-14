@@ -339,6 +339,43 @@ fn is_js_space(c: char) -> bool {
     )
 }
 
+/// Hoechstlaenge des Namens in Zeichen (Codepunkte). Grobe Schutzgrenze
+/// gegen Riesen-Namen (Budget von serde-saphyr erlaubt 64 MiB); Pydantic
+/// `PresetIn.name` begrenzt auf 80, der TS-Vektor `name_lang` (107 Zeichen)
+/// muss aber lesbar bleiben (Review r1 CORE-3, Entscheidung offen).
+pub const MAX_NAME_CHARS: usize = 1024;
+
+/// Bidi-Steuerzeichen, Nullbreiten-Zeichen und private Nutzung (Review r2
+/// CORE-4, Auswahl aus `lumen-plugin-manifest::text::is_invisible`): ein
+/// Name damit erscheint gespiegelt oder unsichtbar. ZWNJ/ZWJ (U+200C/D)
+/// und Variantenwahl (U+FE00..FE0F) bleiben erlaubt: Schriften und Emoji
+/// brauchen sie.
+fn name_zeichen_verboten(c: char) -> bool {
+    matches!(c as u32,
+        0x061C | 0x200B | 0x200E | 0x200F | 0x202A..=0x202E | 0x2060..=0x2064
+        | 0x2066..=0x2069 | 0xFEFF | 0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD)
+}
+
+/// Zeichen ohne eigene Glyphe, die erlaubt sind, aber allein keinen
+/// sichtbaren Namen ergeben.
+fn name_zeichen_unsichtbar(c: char) -> bool {
+    is_js_space(c) || matches!(c as u32, 0x200C | 0x200D | 0xFE00..=0xFE0F)
+}
+
+/// Name hoechstens `MAX_NAME_CHARS` Zeichen, ohne C0-Steuerzeichen und DEL
+/// (Zeilenumbruch, Tab, BEL ...). Strenger als TS (Review r1 CORE-3): TS
+/// ueberliess das dem Backend. C1 (z. B. U+0085) bleibt wie im Vektor
+/// `name_nel` erlaubt. Review r2 CORE-4 (Abweichung von TS): auch ohne
+/// Bidi-/Nullbreiten-/Private-Use-Zeichen und mit mindestens einem
+/// sichtbaren Zeichen.
+fn name_erlaubt(s: &str) -> bool {
+    s.chars().count() <= MAX_NAME_CHARS
+        && !s
+            .chars()
+            .any(|c| c < ' ' || c == '\u{7f}' || name_zeichen_verboten(c))
+        && !s.chars().all(name_zeichen_unsichtbar)
+}
+
 /// `parseProfileYaml`: TS-Pruefungen in TS-Reihenfolge, dann typisiert und
 /// validiert (Anpassungen, Masken, Geometrie). Der Name wird nicht getrimmt.
 pub fn parse_profile_yaml(text: &str) -> Result<ProfileFile, ProfileYamlError> {
@@ -352,7 +389,7 @@ pub fn parse_profile_yaml(text: &str) -> Result<ProfileFile, ProfileYamlError> {
         return Err(ProfileYamlError::UnsupportedVersion);
     }
     let name = match root.get("name") {
-        Some(Node::Str(s)) if !s.chars().all(is_js_space) => s.clone(),
+        Some(Node::Str(s)) if !s.chars().all(is_js_space) && name_erlaubt(s) => s.clone(),
         _ => return Err(ProfileYamlError::InvalidName),
     };
     let adjustments = match root.get("adjustments") {

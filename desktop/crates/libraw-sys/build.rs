@@ -132,6 +132,43 @@ fn build_libraw(vendor: &Path) {
             .flag_if_supported("/EHsc");
     }
 
+    // Haertung (Review r1 RAW-8): LibRaw parst fremde Dateien im App-Prozess.
+    // Nicht jeder Compiler setzt das per Standard; nur unterstuetzte Optionen,
+    // damit ein Compiler ohne die Option den Build nicht bricht. Gesetzte
+    // Optionen stehen in `OUT_DIR/haertung.txt` (Review r2 RAW-4, geprueft in
+    // `tests/haertung.rs`, auch wo der Compiler sie ohnehin per Standard
+    // setzt).
+    let mut haertung: Vec<String> = Vec::new();
+    let mut flag_wenn_moeglich = |build: &mut cc::Build, flag: &str| {
+        if build.is_flag_supported(flag).unwrap_or(false) {
+            build.flag(flag);
+            haertung.push(flag.to_owned());
+        }
+    };
+    if target_env == "msvc" {
+        // /guard:cf wirkt nur mit /GUARD:CF beim Linken: das setzt
+        // `-C control-flow-guard=yes` in `desktop/.cargo/config.toml`
+        // (Review r2 RAW-5).
+        flag_wenn_moeglich(&mut build, "/GS");
+        flag_wenn_moeglich(&mut build, "/guard:cf");
+    } else {
+        flag_wenn_moeglich(&mut build, "-fstack-protector-strong");
+        flag_wenn_moeglich(&mut build, "-fstack-clash-protection");
+        if target_os == "linux" {
+            // Stufe 3 (Review r2 RAW-5: nie unter den Standard von Ubuntu/
+            // Fedora senken); glibc nimmt von sich aus 2, wenn der Compiler 3
+            // nicht kann (GCC < 12, clang < 9). Erst aufheben, dann festlegen
+            // (sonst Warnung „redefined“).
+            flag_wenn_moeglich(&mut build, "-U_FORTIFY_SOURCE");
+            build.define("_FORTIFY_SOURCE", Some("3"));
+            haertung.push("-D_FORTIFY_SOURCE=3".to_owned());
+        }
+    }
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+    let mut text = haertung.join("\n");
+    text.push('\n');
+    fs::write(out_dir.join("haertung.txt"), text).expect("haertung.txt schreiben");
+
     // OpenMP (Ruling 10): standardmaessig an, `LUMEN_OPENMP=0` schaltet ab.
     // LibRaw parallelisiert dann AHD/X-Trans-Demosaic und einige Decoder;
     // `_OPENMP` schaltet in `libraw_types.h` LIBRAW_USE_OPENMP ein. Ueber die

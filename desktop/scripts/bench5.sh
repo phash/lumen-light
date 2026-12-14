@@ -22,7 +22,9 @@
 # Aufruf (auf testbox ueber tb-run, aus desktop/):  scripts/bench5.sh
 # Ergebnisdateien: /tmp/n5-bench-<i>.json (zaehlend) und
 # /tmp/n5-bench-rot-<i>.json (wiederholte rote Laeufe), zu Beginn geloescht.
-# Ein roter Lauf bricht nicht ab: jeder Exit-Code wird ausgegeben.
+# Ein roter Lauf bricht nicht ab: jeder Exit-Code wird ausgegeben. Exit-Code
+# des Skripts: 0 = alle Laeufe gruen (ggf. nach Wiederholung), 1 = mindestens
+# ein Lauf auch in der Wiederholung rot (Review r1 EB-8), 3 = UNGUELTIG.
 set -u
 
 DESKTOP="$(cd "$(dirname "$0")/.." && pwd)"
@@ -42,6 +44,7 @@ lauf() {
         --gate testbox --runs 5 --out "$1" "$NEF"
 }
 
+rot=0
 for i in $(seq 1 "$RUNS"); do
     lauf "/tmp/n5-bench-$i.json"
     rc=$?
@@ -51,6 +54,9 @@ for i in $(seq 1 "$RUNS"); do
         lauf "/tmp/n5-bench-$i.json"
         rc=$?
         echo "[bench5] Lauf $i Wiederholung: exit $rc ($([ "$rc" -eq 0 ] && echo 'gruen, erster Lauf zaehlt nicht' || echo 'wieder rot, zaehlt rot'))"
+        if [ "$rc" -ne 0 ]; then
+            rot=$((rot + 1))
+        fi
     fi
 done
 
@@ -154,3 +160,10 @@ for name in ["bg_core_p95", "bg_edit_p95", "bg_frame_latency_p95"]:
     else:
         print(f"[bench5] {name}: fehlt ({roh})")
 PY
+
+if [ "$rot" -gt 0 ]; then
+    echo "[bench5] ROT: $rot von $RUNS Laeufen auch in der Wiederholung rot"
+    exit 1
+fi
+echo "[bench5] alle $RUNS Laeufe gruen"
+exit 0

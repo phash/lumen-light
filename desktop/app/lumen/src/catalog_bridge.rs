@@ -60,6 +60,10 @@ pub trait CatalogPort {
     fn card_import(&self, plan: CardImportPlan) -> JobId;
     fn free_space(&self, path: PathBuf, req: u64);
     fn set_photo_root(&self, root: PathBuf, req: u64);
+    /// Liegt `path` auf einer Speicherkarte (A47, gleiche Pruefung wie
+    /// `set_photo_root` und der Kamera-Import)? Liest das Dateisystem: nur
+    /// aus `logic()`, nie aus `ui()`.
+    fn target_on_card(&self, path: &std::path::Path) -> bool;
     fn set_xmp_write(&self, on: bool);
     fn set_xmp_label_lang(&self, lang: LabelLang);
     fn poll(&self) -> Vec<CatalogEvent>;
@@ -152,6 +156,9 @@ impl CatalogPort for Catalog {
     }
     fn set_photo_root(&self, root: PathBuf, req: u64) {
         Catalog::set_photo_root(self, root, req);
+    }
+    fn target_on_card(&self, path: &std::path::Path) -> bool {
+        Catalog::target_on_card(self, path)
     }
     fn set_xmp_write(&self, on: bool) {
         Catalog::set_xmp_write(self, on);

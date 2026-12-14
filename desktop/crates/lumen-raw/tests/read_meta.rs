@@ -232,6 +232,44 @@ fn open_read_mappt_nie() {
     }
 }
 
+/// LibRaw-Metadaten einer gemappten Datei ohne Ganzkopie (Review r2 perf:
+/// die Kopie je Bild kostete im Import die volle Dateigroesse an Lesen und
+/// Speicher, G3 rot) und mit denselben Werten wie aus dem Speicher.
+#[cfg(target_os = "linux")]
+#[test]
+fn gemappt_ohne_ganzkopie() {
+    let reg = DecoderRegistry::with_builtin();
+    let namen = manifest_namen();
+    let mut checked = 0;
+    for name in &namen {
+        let Some(path) = testutil::fixture(name) else {
+            continue;
+        };
+        let src = RawSource::open(&path).expect("open");
+        let a = read_meta(&src, &reg, &TaskCx::default());
+        let speicher = RawSource::from_bytes(name, std::fs::read(&path).expect("lesbar"));
+        let b = read_meta(&speicher, &reg, &TaskCx::default());
+        match (&a, &b) {
+            (Ok(x), Ok(y)) => assert_eq!(x, y, "{name}: gemappt != Speicher"),
+            (Err(x), Err(y)) => assert_eq!(x.to_string(), y.to_string(), "{name}: Fehler"),
+            _ => panic!("{name}: gemappt {a:?}, Speicher {b:?}"),
+        }
+        eprintln!("{name}: Ganzkopien {}", src.__disk_reads());
+        // Ganzkopie nur noch fuer Fehler (HE-Erkennung) und Nikon-RAWs ohne
+        // LibRaw-Kompressionswert.
+        if let Ok(m) = &a
+            && !(m.make.eq_ignore_ascii_case("nikon") && m.compression.is_none())
+        {
+            assert_eq!(src.__disk_reads(), 0, "{name}: Datei ganz gelesen");
+        }
+        checked += 1;
+    }
+    eprintln!("gemappt ohne Ganzkopie: {checked} Dateien");
+    if testutil::require_fixtures() {
+        assert_eq!(checked, namen.len(), "geprueft");
+    }
+}
+
 /// Masse aus `read_meta` = Masse des vollen Decodes (nach Orientierung).
 #[test]
 fn masse_wie_decode() {
@@ -481,4 +519,218 @@ fn thumb_rgba8_je_format() {
         .expect("JPEG")
         .expect("JPEG");
     assert_eq!((t.w, t.h), (16, 32));
+}
+
+/// Review r1 EB-1: Make, Model und LensModel werden auf 256 Bytes gekuerzt,
+/// an einer Zeichengrenze.
+#[test]
+fn lange_exif_texte_gekuerzt() {
+    use lumen_raw::MAX_META_TEXT_BYTES;
+    // 255 ASCII + "ä" (2 Bytes) ueber der Grenze: Schnitt vor dem "ä".
+    let make = format!("{}ä{}", "M".repeat(255), "x".repeat(5000));
+    let model = "Ö".repeat(1000);
+    let lens = "L".repeat(70_000);
+    let exif = tiff(
+        true,
+        &Ifd::neu(vec![
+            (0x010F, Wert::Ascii(make)),
+            (0x0110, Wert::Ascii(model)),
+            (
+                0x8769,
+                Wert::Ifd(Ifd::neu(vec![(0xA434, Wert::Ascii("L".repeat(300)))])),
+            ),
+        ]),
+    );
+    let bild: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::from_pixel(8, 8, Rgb([1, 2, 3]));
+    let jpeg = jpeg_patch::mit_exif(&jpeg_patch::rgb_jpeg(bild), &exif);
+    let reg = DecoderRegistry::with_builtin();
+    let m = read_meta(
+        &RawSource::from_bytes("lang.jpg", jpeg),
+        &reg,
+        &TaskCx::default(),
+    )
+    .expect("JPEG");
+    assert_eq!(m.make, "M".repeat(255));
+    assert_eq!(m.model, "Ö".repeat(MAX_META_TEXT_BYTES / 2));
+    assert_eq!(m.lens.as_deref(), Some("L".repeat(256).as_str()));
+    // Im TIFF: auch ueber 64 KiB langes LensModel bleibt ohne Fehler.
+    let tif = tiff(
+        true,
+        &Ifd::neu(vec![
+            (0x0100, Wert::Long(1)),
+            (0x0101, Wert::Long(1)),
+            (0x0102, Wert::Short(8)),
+            (0x0103, Wert::Short(1)),
+            (0x0106, Wert::Short(1)),
+            (0x0110, Wert::Ascii("Ö".repeat(1000))),
+            (
+                0x0111,
+                Wert::Roh {
+                    typ: 4,
+                    count: 1,
+                    daten: vec![0, 0, 0, 0],
+                },
+            ),
+            (0x0115, Wert::Short(1)),
+            (0x0116, Wert::Long(1)),
+            (0x0117, Wert::Long(1)),
+            (
+                0x8769,
+                Wert::Ifd(Ifd::neu(vec![(0xA434, Wert::Ascii(lens))])),
+            ),
+        ]),
+    );
+    let m = read_meta(
+        &RawSource::from_bytes("lang.tif", tif),
+        &reg,
+        &TaskCx::default(),
+    );
+    let m = m.expect("TIFF");
+    assert_eq!(m.model, "Ö".repeat(128));
+}
+
+/// Synthetisches 8-bit-RGB-TIFF `w`x`h` mit EXIF; Strip-Daten vor den IFDs.
+fn tiff_mit_exif(le: bool, w: u32, h: u32) -> Vec<u8> {
+    let exif_ifd = Ifd::neu(vec![
+        (0x829A, rational_le(le, 1, 250)),
+        (0x8827, Wert::Short(800)),
+        (0x9003, Wert::Ascii("2024:07:15 13:45:30".to_owned())),
+        (0xA434, Wert::Ascii("Testobjektiv 35 mm".to_owned())),
+    ]);
+    let n = (w * h * 3) as usize;
+    let bps: Vec<u8> = [8u16, 8, 8]
+        .iter()
+        .flat_map(|v| if le { v.to_le_bytes() } else { v.to_be_bytes() })
+        .collect();
+    tiff(
+        le,
+        &Ifd::neu(vec![
+            (0x0100, Wert::Long(w)),
+            (0x0101, Wert::Long(h)),
+            (
+                0x0102,
+                Wert::Roh {
+                    typ: 3,
+                    count: 3,
+                    daten: bps,
+                },
+            ),
+            (0x0103, Wert::Short(1)),
+            (0x0106, Wert::Short(2)),
+            (0x010F, Wert::Ascii("Lumen".to_owned())),
+            (0x0110, Wert::Ascii("Scanner X".to_owned())),
+            (
+                0x0111,
+                Wert::Roh {
+                    typ: 4,
+                    count: 1,
+                    daten: vec![0x55; n],
+                },
+            ),
+            (0x0115, Wert::Short(3)),
+            (0x0116, Wert::Long(h)),
+            (0x0117, Wert::Long(n as u32)),
+            (0x8769, Wert::Ifd(exif_ifd)),
+        ]),
+    )
+}
+
+fn rational_le(le: bool, z: u32, n: u32) -> Wert {
+    let b = |v: u32| if le { v.to_le_bytes() } else { v.to_be_bytes() };
+    Wert::Roh {
+        typ: 5,
+        count: 1,
+        daten: [b(z), b(n)].concat(),
+    }
+}
+
+/// Review r1 RAW-5: EXIF aus TIFF (beide Byte-Reihenfolgen) ueber den
+/// Mini-TIFF-Leser, gleich in `read_meta` und Decode.
+#[test]
+fn tiff_exif_felder() {
+    let reg = DecoderRegistry::with_builtin();
+    for le in [true, false] {
+        let tif = tiff_mit_exif(le, 6, 4);
+        let m = read_meta(
+            &RawSource::from_bytes("scan.tif", tif.clone()),
+            &reg,
+            &TaskCx::default(),
+        )
+        .expect("TIFF");
+        assert_eq!(m.make, "Lumen", "le {le}");
+        assert_eq!(m.model, "Scanner X");
+        assert_eq!(m.iso, Some(800));
+        assert_eq!(m.exposure_time.as_deref(), Some("1/250"));
+        assert_eq!(m.lens.as_deref(), Some("Testobjektiv 35 mm"));
+        assert_eq!(m.captured_at, Some(1_721_051_130));
+        assert_eq!((m.width, m.height), (Some(6), Some(4)));
+        let (_, voll) = reg
+            .decode(
+                &RawSource::from_bytes("scan.tif", tif),
+                DecodeMode::Full,
+                &TaskCx::default(),
+            )
+            .expect("decode");
+        assert_eq!(voll, m, "le {le}");
+    }
+}
+
+/// Review r1 RAW-3: `read_meta` auf einer gemappten Datei, die danach
+/// gekuerzt wird, liefert einen Fehler bzw. leere Felder statt SIGBUS
+/// (ohne Fix stirbt dieses Testbinary).
+#[cfg(unix)]
+#[test]
+fn read_meta_ueberlebt_kuerzen() {
+    let reg = DecoderRegistry::with_builtin();
+    let pfad =
+        |n: &str| std::env::temp_dir().join(format!("lumen-kuerzen-{}-{n}", std::process::id()));
+    // TIFF: EXIF-IFD liegt hinter 4 MiB Bilddaten.
+    let tif = tiff_mit_exif(true, 1024, 1366);
+    let p = pfad("scan.tif");
+    std::fs::write(&p, &tif).expect("schreiben");
+    let src = RawSource::open(&p).expect("open");
+    assert!(src.is_mapped());
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&p)
+        .expect("oeffnen")
+        .set_len(4096)
+        .expect("kuerzen");
+    let r = read_meta(&src, &reg, &TaskCx::default());
+    eprintln!("TIFF gekuerzt: {r:?}");
+    if let Ok(m) = &r {
+        assert!(m.lens.is_none(), "EXIF hinter dem Ende gelesen: {m:?}");
+    }
+    drop(src);
+    std::fs::remove_file(&p).ok();
+
+    let Some(nef) = testutil::fixture("Nikon_D7100.NEF") else {
+        assert!(!testutil::require_fixtures(), "Nikon_D7100.NEF fehlt");
+        return;
+    };
+    let p = pfad("D7100.NEF");
+    std::fs::copy(&nef, &p).expect("kopieren");
+    let src = RawSource::open(&p).expect("open");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&p)
+        .expect("oeffnen")
+        .set_len(4096)
+        .expect("kuerzen");
+    let r = read_meta(&src, &reg, &TaskCx::default());
+    assert!(
+        matches!(
+            r,
+            Err(RawError::Corrupt { .. } | RawError::Io(_) | RawError::Unsupported { .. })
+        ),
+        "{r:?}"
+    );
+    drop(src);
+    std::fs::remove_file(&p).ok();
+}
+
+#[cfg(windows)]
+#[test]
+fn read_meta_ueberlebt_kuerzen() {
+    eprintln!("SKIP read_meta_ueberlebt_kuerzen (Windows)");
 }

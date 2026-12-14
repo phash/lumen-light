@@ -21,6 +21,6 @@ pub use locate::{beside_path, fallback_name, fallback_path};
 pub use read::{Parsed, parse};
 pub use store::{
     DiskState, Loaded, Location, MAX_SIDECAR_BYTES, SidecarStore, Written, cleanup_temp,
-    ensure_fallback_dir, load,
+    ensure_fallback_dir, load, read_regular, read_regular_follow,
 };
 pub use time::{parse_rfc3339_millis, rfc3339_utc_millis};

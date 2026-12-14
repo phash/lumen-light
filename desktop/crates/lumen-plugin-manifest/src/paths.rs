@@ -11,6 +11,9 @@ pub enum PathRejection {
     TrailingDotOrSpace,
     DeviceName(String),
     CaseDuplicate(String, String),
+    /// Ein Eintrag ist zugleich Datei und Ordner eines anderen (ohne
+    /// Gross-/Kleinschreibung), z. B. `shaders` und `Shaders/a.wgsl`.
+    FileDirConflict(String, String),
     TooLong,
     TooDeep,
     TooMany,
@@ -67,12 +70,32 @@ pub fn check_package_path(p: &str) -> Result<(), PathRejection> {
 }
 
 /// Prueft eine Menge von Paketpfaden: jeder einzeln, keine Dubletten ohne
-/// Gross-/Kleinschreibung, hoechstens `MAX_FILES`.
+/// Gross-/Kleinschreibung, kein Eintrag zugleich Datei und Ordner,
+/// hoechstens `MAX_FILES`.
 pub fn check_path_set<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<(), PathRejection> {
     let mut seen: HashMap<String, &'a str> = HashMap::new();
+    // Ordner-Praefixe (klein) -> ein Pfad darunter (Review r1 CORE-8).
+    let mut dirs: HashMap<String, &'a str> = HashMap::new();
     for p in paths {
         check_package_path(p)?;
-        if let Some(prev) = seen.insert(p.to_ascii_lowercase(), p) {
+        let lower = p.to_ascii_lowercase();
+        if let Some(below) = dirs.get(&lower) {
+            return Err(PathRejection::FileDirConflict(
+                p.to_string(),
+                below.to_string(),
+            ));
+        }
+        for (i, _) in lower.match_indices('/') {
+            let dir = &lower[..i];
+            if let Some(file) = seen.get(dir) {
+                return Err(PathRejection::FileDirConflict(
+                    file.to_string(),
+                    p.to_string(),
+                ));
+            }
+            dirs.entry(dir.to_owned()).or_insert(p);
+        }
+        if let Some(prev) = seen.insert(lower, p) {
             return Err(PathRejection::CaseDuplicate(
                 prev.to_string(),
                 p.to_string(),

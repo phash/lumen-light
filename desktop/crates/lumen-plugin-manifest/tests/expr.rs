@@ -130,3 +130,22 @@ fn typpruefung_und_auswertung_einig_bei_host_namen() {
     let none = |_: &str| Some(Value::Num(1.0));
     assert!(eval(&e, &env(&none)));
 }
+
+/// Review r1 CORE-9: fehlender Wert bleibt `false`, auch negiert.
+#[test]
+fn fehlender_wert_auch_negiert_false() {
+    let nichts = |_: &str| None;
+    for t in [
+        "!(x == 1)",
+        "!b",
+        "x != 1",
+        "!(x != 1)",
+        "!!b",
+        "!(b && true)",
+    ] {
+        assert!(!eval(&parse_expr(t).unwrap(), &env(&nichts)), "{t}");
+    }
+    // Ein Teil reicht allein: wahr bzw. falsch unabhaengig vom fehlenden Wert.
+    assert!(eval(&parse_expr("!b || true").unwrap(), &env(&nichts)));
+    assert!(eval(&parse_expr("!(b && false)").unwrap(), &env(&nichts)));
+}

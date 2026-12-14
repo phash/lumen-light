@@ -221,3 +221,138 @@ fn korpus_erkannt() {
         assert_eq!(checked, samples.len(), "nicht alle Korpus-Dateien geprueft");
     }
 }
+
+/// Review r1 RAW-1: jede RAW-Endung aus `SUPPORTED_EXT` wird bei einem
+/// TIFF-Kopf als RAW erkannt (nrw/pef/srw fehlten).
+#[test]
+fn tiff_raw_endungen_wie_supported_ext() {
+    use lumen_core::formats::{RAW_EXT_COUNT, SUPPORTED_EXT};
+    for ext in &SUPPORTED_EXT[..RAW_EXT_COUNT] {
+        // CR3/RAF/RW2/ORF haben eigene Kennungen; ein TIFF-Kopf mit dieser
+        // Endung ist kein gueltiges RAW dieser Art.
+        if matches!(*ext, "cr3" | "raf" | "rw2" | "orf") {
+            continue;
+        }
+        for kopf in [tiff_ii(), tiff_mm()] {
+            assert!(
+                matches!(detect_format(&kopf, ext), Some(SourceFormat::Raw(_))),
+                "{ext}: {:?}",
+                detect_format(&kopf, ext)
+            );
+            let gross = ext.to_ascii_uppercase();
+            assert!(
+                matches!(detect_format(&kopf, &gross), Some(SourceFormat::Raw(_))),
+                "{gross}"
+            );
+        }
+    }
+    assert_eq!(
+        detect_format(&tiff_mm(), "pef"),
+        Some(SourceFormat::Raw(RawFormat::Pef))
+    );
+    assert_eq!(
+        detect_format(&tiff_ii(), "srw"),
+        Some(SourceFormat::Raw(RawFormat::Srw))
+    );
+    assert_eq!(
+        detect_format(&tiff_ii(), "nrw"),
+        Some(SourceFormat::Raw(RawFormat::Nrw))
+    );
+}
+
+/// Review r1 RAW-2: Dateien ueber `MAX_SOURCE_BYTES` werden abgelehnt, ohne
+/// gelesen zu werden (sparse Datei).
+#[test]
+fn uebergrosse_datei_wird_abgelehnt() {
+    use lumen_raw::{DecodeMode, DecoderRegistry, MAX_SOURCE_BYTES, RawError, TaskCx, read_meta};
+    let path = temp_datei("riesig.nef");
+    {
+        let f = std::fs::File::create(&path).expect("anlegen");
+        std::io::Write::write_all(&mut &f, &tiff_ii()).expect("Kopf");
+        f.set_len(MAX_SOURCE_BYTES + 1).expect("set_len");
+    }
+    let reg = DecoderRegistry::with_builtin();
+    let cx = TaskCx::default();
+    let zu_gross =
+        |r: &RawError| matches!(r, RawError::Unsupported { detail } if detail.contains("zu groß"));
+
+    let src = RawSource::open(&path).expect("open");
+    let r = reg.decode(&src, DecodeMode::Half, &cx);
+    assert!(r.as_ref().is_err_and(zu_gross), "{:?}", r.err());
+    assert!(src.read_all().is_err_and(|e| zu_gross(&e)));
+    assert_eq!(src.__disk_reads(), 0, "nicht gelesen");
+    drop(src);
+
+    let src = RawSource::open_read(&path).expect("open_read");
+    let r = read_meta(&src, &reg, &cx);
+    assert!(r.as_ref().is_err_and(zu_gross), "{:?}", r.err());
+    // bytes() bleibt beim Kopf-Praefix, ohne erneuten Leseversuch.
+    assert!(src.bytes().len() <= 256 * 1024);
+    let _ = src.bytes();
+    assert_eq!(src.__disk_reads(), 0, "nicht gelesen");
+    drop(src);
+    std::fs::remove_file(&path).expect("Temp-Datei loeschen");
+}
+
+/// Review r1 RAW-6: ein Lesefehler bei `open_read` wird gemerkt, nicht bei
+/// jedem `bytes()` neu versucht, und `read_all` meldet `Io`.
+#[cfg(unix)]
+#[test]
+fn open_read_fehler_bleibt_io() {
+    use lumen_raw::{DecoderRegistry, RawError, TaskCx, read_meta};
+    // Ein Verzeichnis laesst sich oeffnen, aber nicht lesen (EISDIR).
+    let ordner = std::fs::File::open(std::env::temp_dir()).expect("Verzeichnis");
+    let src = RawSource::__open_read_parts("karte.nef", ordner, 1 << 20, tiff_ii());
+    for _ in 0..3 {
+        assert_eq!(src.bytes().len(), tiff_ii().len(), "Praefix");
+    }
+    assert!(matches!(src.read_all(), Err(RawError::Io(_))));
+    let r = read_meta(&src, &DecoderRegistry::with_builtin(), &TaskCx::default());
+    assert!(matches!(r, Err(RawError::Io(_))), "{r:?}");
+    assert_eq!(src.__disk_reads(), 1, "genau ein Leseversuch");
+}
+
+#[cfg(windows)]
+#[test]
+fn open_read_fehler_bleibt_io() {
+    eprintln!("SKIP open_read_fehler_bleibt_io (Windows)");
+}
+
+/// Review r1 RAW-10: `read_all_cancellable` bricht bei gesetztem Abbruch ab
+/// und merkt sich den Abbruch nicht.
+#[test]
+fn ganz_lesen_abbrechbar() {
+    use lumen_raw::RawError;
+    use std::sync::atomic::AtomicBool;
+    let path = temp_datei("abbruch.nef");
+    std::fs::write(&path, vec![7u8; 64 * 1024]).expect("schreiben");
+    for src in [
+        RawSource::open(&path).expect("open"),
+        RawSource::open_read(&path).expect("open_read"),
+    ] {
+        let r = src.read_all_cancellable(&AtomicBool::new(true));
+        assert!(matches!(r, Err(RawError::Cancelled)), "{r:?}");
+        assert_eq!(src.read_all().expect("danach lesbar").len(), 64 * 1024);
+    }
+    std::fs::remove_file(&path).expect("Temp-Datei loeschen");
+}
+
+/// Review r2 RAW-3: `OutOfMemory` beim Ganz-Lesen einer `open_read`-Quelle
+/// wird gemerkt, nicht bei jedem `bytes()` neu versucht.
+#[test]
+fn oom_bei_open_read_gemerkt() {
+    use lumen_raw::{__fail_next_reserve_on_this_thread, RawError};
+    let path = temp_datei("oom.nef");
+    let mut inhalt = tiff_ii();
+    inhalt.resize(512 * 1024, 7);
+    std::fs::write(&path, &inhalt).expect("schreiben");
+    let src = RawSource::open_read(&path).expect("open_read");
+    __fail_next_reserve_on_this_thread();
+    for _ in 0..3 {
+        assert!(src.bytes().len() <= 256 * 1024, "Praefix");
+    }
+    assert!(matches!(src.read_all(), Err(RawError::OutOfMemory)));
+    assert_eq!(src.__disk_reads(), 1, "genau ein Leseversuch");
+    drop(src);
+    std::fs::remove_file(&path).expect("Temp-Datei loeschen");
+}

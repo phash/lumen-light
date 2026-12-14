@@ -215,15 +215,25 @@ impl EditorState {
     /// Identitaet -> `None`.
     pub fn set_tone_curve_point(&mut self, i: usize, x: f64, y: f64, now: Millis) {
         self.tick_before(now);
-        self.snapshot_before(now);
         let mut points = match &self.adjustments.tone_curve {
             Some(c) => c.points.clone(),
             None => ToneCurve::identity().points,
         };
         if i >= points.len() {
+            self.snapshot_before(now);
             return;
         }
         let last = points.len() - 1;
+        // Abweichung vom TS-Orakel (Review r1 CORE-1, Ruling der
+        // Koordination): ein innerer Punkt bleibt immer echt zwischen seinen
+        // Nachbarn, mit mindestens 1/255 Abstand zu jeder Seite. Liegen die
+        // Nachbarn naeher als 2/255, bewegt sich der Punkt gar nicht (kein
+        // Edit, kein Undo-Schritt). TS klemmte hier hinter den Nachfolger
+        // (unsortierte Kurve, Begleitdatei danach "defekt").
+        if i != 0 && i != last && points[i + 1].x - points[i - 1].x < 2.0 / 255.0 {
+            return;
+        }
+        self.snapshot_before(now);
         let next_y = clamp_nan0(y, 0.0, 1.0);
         let next_x = if i == 0 {
             0.0
@@ -231,10 +241,8 @@ impl EditorState {
             1.0
         } else {
             let x = clamp_nan0(x, 0.0, 1.0);
-            js::max(
-                points[i - 1].x + 1.0 / 255.0,
-                js::min(points[i + 1].x - 1.0 / 255.0, x),
-            )
+            let (lo, hi) = (points[i - 1].x + 1.0 / 255.0, points[i + 1].x - 1.0 / 255.0);
+            js::max(lo, js::min(hi, x))
         };
         points[i] = ToneCurvePoint {
             x: next_x,
@@ -281,6 +289,10 @@ impl EditorState {
                 i
             }
         };
+        // Gleiches x wie ein Nachbar bleibt wie in TS moeglich (Vektor
+        // `kurve_punkte` fuegt bei x = 1 ein); gueltig, weil `validate` nur
+        // Sortierung verlangt, und `set_tone_curve_point` bewegt einen Punkt
+        // zwischen gleichen Nachbarn nicht (Review r1 CORE-1).
         self.snapshot_before(now);
         self.adjustments.tone_curve = Some(ToneCurve { points });
         Some(idx)
@@ -374,7 +386,9 @@ impl EditorState {
     }
 
     /// `setStraightenAngle` (344): Snapshot, +-10 Grad; NaN bleibt wie in TS
-    /// (`normalized()` beim Speichern macht daraus 0).
+    /// (Vektoren). `to_edit_state` normalisiert nicht: ein NaN-Stand ist fuer
+    /// `Validate` ungueltig (`NotFinite`), wer ihn schreibt, muss vorher
+    /// `validate()` pruefen (Review r1 CORE-2).
     pub fn set_straighten_angle(&mut self, a: f64, now: Millis) {
         self.tick_before(now);
         self.snapshot_before(now);

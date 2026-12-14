@@ -408,6 +408,9 @@ fn letzte_werte_in_settings() {
     let mut m = mit(2, HashMap::new(), None);
     let s = m.l.a().settings.clone();
     m.l.app().set_settings(s, Some(pfad.clone()));
+    // Langsames Schreiben (fsync auf voller Platte) nachstellen: der Test
+    // darf die Datei erst nach dem Schreiber lesen.
+    m.l.app().settings_writer.__set_write_delay(200);
     strg_e(&mut m.l);
     m.l.klick_id(ids::EXPORT_PRESET_TIFF);
     m.l.klick_id(ids::EXPORT_META_NONE);
@@ -415,6 +418,14 @@ fn letzte_werte_in_settings() {
     m.l.laufen(1);
     m.l.spaeter(1_100);
     m.l.laufen(2);
+    // `tick` hat den Stand an `lumen-settings` abgegeben; geschrieben wird
+    // dort asynchron (APPEDITOR-12) -> auf den Schreiber warten.
+    let w = &m.l.a().settings_writer;
+    assert!(
+        w.wait_idle(std::time::Duration::from_secs(10)),
+        "settings.toml nicht geschrieben"
+    );
+    assert!(!w.pending(), "Stand nicht abgegeben");
     let text = std::fs::read_to_string(&pfad).expect("settings.toml");
     assert!(text.contains("[export]"), "{text}");
     let (geladen, fehler) = Settings::load(Some(&pfad));
@@ -1023,4 +1034,46 @@ fn ein_export_weiterer(m: &mut Mit) -> ExportJobId {
     m.l.laufen(1);
     assert_eq!(gestartet(&m.export).len(), vorher + 1);
     ExportJobId(vorher as u64 + 1)
+}
+
+/// Review r2 APPLIBRARY-8: ein gescheiterter Export-Zeilenabruf (z. B.
+/// `SQLITE_BUSY`) streicht die Bilder nicht sofort; erst nach drei
+/// Fehlversuchen gelten sie als nicht lieferbar.
+#[test]
+fn export_zeilen_fehler_wiederholt() {
+    let mut m = mit(600, HashMap::new(), None);
+    m.l.export_zeilen_selbst = true;
+    let alle: Vec<i64> = (1..=600).collect();
+    m.l.app().__library_mut().selection_mut().select_all(&alle);
+    strg_e(&mut m.l);
+    assert_eq!(m.l.a().export_dialog().unwrap().count, 600);
+    let abrufe = |l: &L| -> Vec<Vec<ImageId>> {
+        l.fake
+            .calls()
+            .iter()
+            .filter_map(|c| match c {
+                Call::FetchRows(ids, g) if *g == u64::MAX => Some(ids.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let erst = abrufe(&m.l);
+    assert_eq!(erst.len(), 1, "ein Abruf zur Zeit");
+    let ziel = *erst[0].last().expect("nicht gecachte Zeile gefragt");
+    for versuch in 1..=3 {
+        m.l.fake.push(CatalogEvent::QueryFailed {
+            generation: u64::MAX,
+            msg: "database is locked".into(),
+        });
+        m.l.laufen(2);
+        let n = abrufe(&m.l)
+            .iter()
+            .filter(|ids| ids.contains(&ziel))
+            .count();
+        if versuch < 3 {
+            assert_eq!(n, versuch + 1, "Versuch {versuch}: erneut gefragt");
+        } else {
+            assert_eq!(n, 3, "nach drei Fehlern nicht mehr gefragt");
+        }
+    }
 }

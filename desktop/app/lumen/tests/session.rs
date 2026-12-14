@@ -1211,3 +1211,138 @@ fn interaction_je_schritt() {
     schritt(&mut t, &|a| a.reset_adjustment(AdjustmentKey::Exposure));
     assert_eq!(t.h.state().state().adjustments.exposure, 0.0);
 }
+
+/// APPEDITOR-9: Panik des Lade-Workers nach `Editable` laesst das Bild
+/// bearbeitbar (Hinweis statt Fehlerzustand).
+#[test]
+fn panik_nach_bearbeitbar_bleibt_bearbeitbar() {
+    let d = TempDir::new("sitzung-panik-spaet");
+    jpeg(&d.join("a.jpg"), 64, 48);
+    let mut t = app();
+    t.app().open(d.join("a.jpg"));
+    t.warte_stufe(Stage::Editable);
+    t.app().__loader_panic_end();
+    t.step();
+    assert_eq!(t.h.state().stage(), Stage::Editable);
+    assert_eq!(
+        t.banner_text(BannerKind::Error).as_deref(),
+        Some(strings::ERR_WORKER_PANIC)
+    );
+    t.app().set_adjustment(AdjustmentKey::Exposure, 0.4);
+    t.step();
+    assert_eq!(t.h.state().state().adjustments.exposure, 0.4);
+}
+
+/// APPEDITOR-4: nach einer Panik in `lumen-io` werden Bilder weiter
+/// bearbeitbar (die Begleitdatei kommt).
+#[test]
+fn io_panik_oeffnen_geht_weiter() {
+    let d = TempDir::new("sitzung-io-panik");
+    jpeg(&d.join("a.jpg"), 64, 48);
+    let mut t = app();
+    t.app().__io_panic();
+    t.step();
+    t.app().open(d.join("a.jpg"));
+    t.warte_stufe(Stage::Editable);
+}
+
+/// APPEDITOR-14: ein `Load`-Ergebnis einer alten Generation (verzoegertes
+/// Lesen von `a`) kommt erst nach dem Wechsel zu `b` an; die App verwirft es
+/// anhand der Generation. `b` ist eine Kopie von `a` (gleicher
+/// Fingerabdruck), die Begleitdatei von `a` passte sonst auch zu `b`.
+#[test]
+fn alte_begleitdatei_nach_wechsel_ignoriert() {
+    use lumen_sidecar::{Fingerprint, ImageRef, SidecarFile, beside_path};
+    use sha2::{Digest, Sha256};
+    let d = TempDir::new("sitzung-alte-begleitdatei");
+    let a = d.join("a.jpg");
+    let b = d.join("b.jpg");
+    jpeg(&a, 40, 30);
+    std::fs::copy(&a, &b).unwrap();
+    let inhalt = std::fs::read(&a).unwrap();
+    let mut stand = lumen_core::editor::EditorState::new();
+    stand.adjustments.exposure = 1.0;
+    let file = SidecarFile {
+        writer: "Lumen Test".into(),
+        saved_at: "2026-12-01T10:00:00.000Z".into(),
+        image: ImageRef::for_photo(
+            &a,
+            inhalt.len() as u64,
+            Fingerprint(Sha256::digest(&inhalt).into()),
+            None,
+        ),
+        edit_state: stand.to_edit_state(),
+    };
+    std::fs::write(beside_path(&a), lumen_sidecar::to_bytes(&file)).unwrap();
+    let mut t = app();
+    t.app().open(a.clone());
+    t.warte_stufe(Stage::Editable);
+    let alt = t.h.state().generation();
+    let b2 = b.clone();
+    t.app().open(b.clone());
+    t.warte(
+        "b bearbeitbar mit Begleitdatei-Antwort",
+        Duration::from_secs(10),
+        move |a| {
+            a.stage() == Stage::Editable
+                && a.session()
+                    .is_some_and(|s| s.path == b2 && s.sidecar.is_some())
+        },
+    );
+    for _ in 0..10 {
+        t.step();
+    }
+    let vorher = format!("{:?}", t.h.state().session().unwrap().sidecar);
+    // Verzoegertes Ergebnis fuer `a` (alte Generation) trifft jetzt ein.
+    assert!(t.app().__io_send(lumen::io_worker::IoJob::Load {
+        generation: alt,
+        photo: a.clone(),
+    }));
+    for _ in 0..40 {
+        t.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let app = t.h.state();
+    let s = app.session().unwrap();
+    assert!(s.path.ends_with("b.jpg"));
+    assert_eq!(
+        format!("{:?}", s.sidecar),
+        vorher,
+        "Begleitdatei von a uebernommen"
+    );
+    assert_eq!(app.state().adjustments.exposure, 0.0, "Stand von a auf b");
+}
+
+/// R2-APPEDITOR-7 (Ruling CORE-2): nicht endliche Werte an der
+/// Aktionsgrenze verwerfen: Stand unveraendert, kein Verlaufsschritt.
+#[test]
+fn nan_wird_nicht_uebernommen() {
+    let d = ordner("sitzung-nan", &["a.jpg"]);
+    let mut t = app();
+    t.app().open(d.join("a.jpg"));
+    t.warte_stufe(Stage::Editable);
+    t.step();
+    assert!(!t.h.state().state().can_undo());
+    t.app().set_straighten_angle(f64::NAN);
+    t.app()
+        .set_adjustment(AdjustmentKey::Exposure, f64::INFINITY);
+    t.app().set_crop_rect(lumen_core::transform::CropRect {
+        x0: f64::NAN,
+        y0: 0.0,
+        x1: 1.0,
+        y1: 1.0,
+    });
+    t.app()
+        .set_lens_correction(lumen_core::editor::LensPartial {
+            distortion: Some(f64::NEG_INFINITY),
+            ..Default::default()
+        });
+    t.step();
+    let s = t.h.state().state();
+    assert_eq!(s.straighten_angle, 0.0);
+    assert_eq!(s.adjustments.exposure, 0.0);
+    assert_eq!(s.crop_rect.x0, 0.0);
+    assert_eq!(s.lens_correction.distortion, 0.0);
+    assert!(!s.can_undo(), "Verlaufsschritt fuer NaN");
+    assert!(lumen_core::validate::Validate::validate(&s.to_edit_state()).is_ok());
+}

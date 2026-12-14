@@ -1006,3 +1006,442 @@ fn temp_aelter_1h_beim_start_geloescht() {
     assert!(jung.exists(), "juenger als 1 h");
     assert!(fremd.exists(), "nicht unter Katalog-Ordnern");
 }
+
+// ------------------------------------------------------------ Nie auf die Karte (CATALOGA-1)
+
+/// `set_photo_root` → Ergebnis von `MetaDone { req }`.
+fn photo_root(
+    cat: &Catalog,
+    rest: &mut Vec<CatalogEvent>,
+    root: &Path,
+    req: u64,
+) -> Result<(), String> {
+    cat.set_photo_root(root.to_path_buf(), req);
+    warte(cat, rest, |e| match e {
+        CatalogEvent::MetaDone { req: r, result } if *r == req => Some(result.clone()),
+        _ => None,
+    })
+}
+
+#[test]
+fn ziel_auf_karte_abgelehnt() {
+    let a = aufbau("ziel-karte");
+    datei(
+        &a.dcim.join("DSC_0001.JPG"),
+        &exif_jpeg(Some("2026:12:04 10:00:00"), b"a"),
+    );
+    let vorher = inventar(&a.karte);
+    let (cat, _f, mut rest, card) = katalog_karte(&a, vec![]);
+    let ziel = a.karte.join("Fotos");
+    let s = importiere(&cat, &mut rest, &card, &ziel);
+    assert_eq!(s.added, 0, "{s:?}");
+    assert!(s.target_on_card, "{s:?}");
+    assert!(
+        s.errors
+            .iter()
+            .any(|(_, m)| m == lumen_catalog::TARGET_ON_CARD_TEXT),
+        "{s:?}"
+    );
+    assert!(!ziel.exists());
+    assert_eq!(inventar(&a.karte), vorher);
+    assert!(zeilen(&a.t.paths()).is_empty());
+    assert!(cat.target_on_card(&ziel));
+    assert!(!cat.target_on_card(&a.ziel));
+}
+
+#[test]
+fn photo_root_auf_karte_abgelehnt() {
+    let a = aufbau("wurzel-karte");
+    let (cat, _f, mut rest, _card) = katalog_karte(&a, vec![]);
+    let ziel = a.karte.join("Fotos");
+    let r = photo_root(&cat, &mut rest, &ziel, 41);
+    assert_eq!(r, Err(lumen_catalog::TARGET_ON_CARD_TEXT.to_owned()));
+    assert!(!ziel.exists());
+    // Ueber `..` aus einem noch fehlenden Ordner heraus auf die Karte.
+    let umweg = a
+        .ziel
+        .join("neu")
+        .join("..")
+        .join("..")
+        .join("karte")
+        .join("X");
+    let r = photo_root(&cat, &mut rest, &umweg, 42);
+    assert_eq!(r, Err(lumen_catalog::TARGET_ON_CARD_TEXT.to_owned()));
+    assert!(!a.karte.join("X").exists());
+    assert!(!a.ziel.exists());
+    // Gegenprobe: normales Ziel wird angelegt.
+    assert_eq!(photo_root(&cat, &mut rest, &a.ziel, 43), Ok(()));
+    assert!(a.ziel.is_dir());
+}
+
+#[test]
+fn ziel_auf_karten_volume_abgelehnt() {
+    let a = aufbau("ziel-kartenvolume");
+    datei(
+        &a.dcim.join("DSC_0001.JPG"),
+        &exif_jpeg(Some("2026:12:04 10:00:00"), b"a"),
+    );
+    // Zweite Karte, die nicht in der Pfadliste steht: nur das Volume traegt
+    // `is_card` (Wechseldatentraeger mit `DCIM/`).
+    let zweite = kanonisch(&a.t.0).join("sd2");
+    std::fs::create_dir_all(zweite.join("DCIM")).unwrap();
+    let mut v = volume("uuid:sd2:/", &zweite, VolumeKind::Removable);
+    v.is_card = true;
+    let (cat, _f, mut rest, card) = katalog_karte(&a, vec![v]);
+    let ziel = zweite.join("Fotos");
+    let s = importiere(&cat, &mut rest, &card, &ziel);
+    assert_eq!(s.added, 0, "{s:?}");
+    assert!(s.target_on_card, "{s:?}");
+    assert!(!ziel.exists());
+    assert_eq!(
+        photo_root(&cat, &mut rest, &ziel, 7),
+        Err(lumen_catalog::TARGET_ON_CARD_TEXT.to_owned())
+    );
+    assert!(!ziel.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn ziel_ueber_link_auf_karte_abgelehnt() {
+    let a = aufbau("ziel-link-karte");
+    let (cat, _f, mut rest, _card) = katalog_karte(&a, vec![]);
+    let link = kanonisch(&a.t.0).join("link");
+    std::os::unix::fs::symlink(&a.karte, &link).unwrap();
+    let ziel = link.join("Fotos");
+    assert_eq!(
+        photo_root(&cat, &mut rest, &ziel, 9),
+        Err(lumen_catalog::TARGET_ON_CARD_TEXT.to_owned())
+    );
+    assert!(!a.karte.join("Fotos").exists());
+}
+
+// ------------------------------------------------------------ Umbenennen, Abbruch, Groesse (CATALOGA-2/6/7/12/13)
+
+/// Waechter gegen Endlosschleifen: bricht den Testprozess ab, wenn der
+/// Test nicht binnen `frist` fertig ist (Abbruch statt Haengen).
+struct Waechter(Option<std::sync::mpsc::Sender<()>>);
+
+impl Waechter {
+    fn neu(name: &'static str, frist: Duration) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(frist) {
+                eprintln!("{name}: Frist {frist:?} ueberschritten (Endlosschleife?)");
+                std::process::abort();
+            }
+        });
+        Self(Some(tx))
+    }
+}
+
+impl Drop for Waechter {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+#[test]
+fn rename_ersetzt_nie_vorhandene_datei() {
+    let _w = Waechter::neu(
+        "rename_ersetzt_nie_vorhandene_datei",
+        Duration::from_secs(120),
+    );
+    let a = aufbau("rename-noreplace");
+    let p = a.dcim.join("DSC_0001.JPG");
+    datei(&p, &exif_jpeg(Some("2026:12:04 10:00:00"), b"k"));
+    let (cat, _f, mut rest, card) = katalog_karte(&a, vec![]);
+    let fremd = b"fremder Inhalt, nie ueberschreiben".to_vec();
+    let fremd2 = fremd.clone();
+    let einmal = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    cat.__before_card_rename(Some(Arc::new(move |dst: &Path| {
+        if !einmal.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            std::fs::write(dst, &fremd2).unwrap();
+        }
+    })));
+    let s = importiere(&cat, &mut rest, &card, &a.ziel);
+    let ordner = tag(&a.ziel, 2026, 12, 4);
+    assert_eq!(std::fs::read(ordner.join("DSC_0001.JPG")).unwrap(), fremd);
+    assert_eq!(s.added, 1, "{s:?}");
+    assert_eq!(s.failed, 0, "{s:?}");
+    let kopie = ordner.join("DSC_0001-2.JPG");
+    assert_eq!(sha(&kopie), sha(&p));
+    assert!(temps(&a.ziel).is_empty(), "{:?}", temps(&a.ziel));
+    let z = zeilen(&a.t.paths());
+    assert_eq!(z.len(), 1, "{z:?}");
+    assert_eq!(z[0].0, "DSC_0001-2.JPG");
+    assert_eq!(z[0].4.as_deref(), Some(&sha(&kopie)[..]));
+}
+
+#[test]
+fn zielname_inzwischen_vergeben_gleicher_inhalt_uebersprungen() {
+    let _w = Waechter::neu(
+        "zielname_inzwischen_vergeben_gleicher_inhalt_uebersprungen",
+        Duration::from_secs(120),
+    );
+    let a = aufbau("rename-gleich");
+    let p = a.dcim.join("DSC_0001.JPG");
+    datei(&p, &exif_jpeg(Some("2026:12:04 10:00:00"), b"g"));
+    let (cat, _f, mut rest, card) = katalog_karte(&a, vec![]);
+    let quelle = p.clone();
+    cat.__before_card_rename(Some(Arc::new(move |dst: &Path| {
+        if !dst.exists() {
+            std::fs::copy(&quelle, dst).unwrap();
+        }
+    })));
+    let s = importiere(&cat, &mut rest, &card, &a.ziel);
+    assert_eq!(s.added, 0, "{s:?}");
+    assert_eq!(s.skipped, 1, "{s:?}");
+    assert_eq!(dateien(&a.ziel), ["2026/2026-12-04/DSC_0001.JPG"]);
+}
+
+/// Jeder gewaehlte Name wird direkt vor dem Umbenennen fremd belegt: der
+/// Import gibt nach einer festen Zahl Versuche auf (Fehler, keine
+/// Temp-Datei), statt endlos zu suchen.
+#[test]
+fn rename_versuche_begrenzt() {
+    let _w = Waechter::neu("rename_versuche_begrenzt", Duration::from_secs(120));
+    let a = aufbau("rename-grenze");
+    let p = a.dcim.join("DSC_0001.JPG");
+    datei(&p, &exif_jpeg(Some("2026:12:04 10:00:00"), b"b"));
+    let (cat, _f, mut rest, card) = katalog_karte(&a, vec![]);
+    cat.__before_card_rename(Some(Arc::new(move |dst: &Path| {
+        if !dst.exists() {
+            std::fs::write(dst, b"fremd").unwrap();
+        }
+    })));
+    let s = importiere(&cat, &mut rest, &card, &a.ziel);
+    assert_eq!(s.added, 0, "{s:?}");
+    assert_eq!(s.failed, 1, "{s:?}");
+    assert!(temps(&a.ziel).is_empty(), "{:?}", temps(&a.ziel));
+    assert!(zeilen(&a.t.paths()).is_empty());
+}
+
+/// CATALOGA-7: belegt etwas den Namen, das die Ordnerliste nicht zeigt
+/// (gleichnamiger Ordner, Gross/Klein-Zwilling in einem casefold-Ordner),
+/// geht es mit dem naechsten Suffix weiter statt 32-mal denselben Namen zu
+/// versuchen.
+#[test]
+fn belegt_ohne_sichtbaren_namen_naechster_suffix() {
+    let _w = Waechter::neu(
+        "belegt_ohne_sichtbaren_namen_naechster_suffix",
+        Duration::from_secs(120),
+    );
+    let a = aufbau("rename-unsichtbar");
+    let p = a.dcim.join("DSC_0001.JPG");
+    datei(&p, &exif_jpeg(Some("2026:12:04 10:00:00"), b"u"));
+    let (cat, _f, mut rest, card) = katalog_karte(&a, vec![]);
+    let einmal = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    cat.__before_card_rename(Some(Arc::new(move |dst: &Path| {
+        if !einmal.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            std::fs::create_dir(dst).unwrap();
+        }
+    })));
+    let s = importiere(&cat, &mut rest, &card, &a.ziel);
+    assert_eq!(s.failed, 0, "{s:?}");
+    assert_eq!(s.added, 1, "{s:?}");
+    let ordner = tag(&a.ziel, 2026, 12, 4);
+    assert!(ordner.join("DSC_0001.JPG").is_dir());
+    assert_eq!(sha(&ordner.join("DSC_0001-2.JPG")), sha(&p));
+    assert!(temps(&a.ziel).is_empty(), "{:?}", temps(&a.ziel));
+}
+
+/// CATALOGA-2: Ziel auf einem Dateisystem ohne harte Links (vfat/exFAT):
+/// eine fremde Datei unter dem Endnamen wird nie ersetzt, die Kopie landet
+/// unter `-2`. Laeuft nur mit `LUMEN_TEST_VFAT` = beschreibbarer Ordner auf
+/// einem vfat-Mount (sonst gezaehlter SKIP).
+#[test]
+fn ziel_ohne_harte_links_ersetzt_nie() {
+    let Some(vfat) = std::env::var_os("LUMEN_TEST_VFAT").map(PathBuf::from) else {
+        eprintln!("SKIP ziel_ohne_harte_links_ersetzt_nie (LUMEN_TEST_VFAT fehlt)");
+        return;
+    };
+    let _w = Waechter::neu(
+        "ziel_ohne_harte_links_ersetzt_nie",
+        Duration::from_secs(120),
+    );
+    let mut a = aufbau("rename-vfat");
+    let ziel = kanonisch(&vfat).join(format!("lumen-vfat-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&ziel);
+    std::fs::create_dir_all(&ziel).unwrap();
+    // Wirklich ohne harte Links (sonst prueft der Test nichts).
+    std::fs::write(ziel.join("probe"), b"p").unwrap();
+    assert!(std::fs::hard_link(ziel.join("probe"), ziel.join("probe2")).is_err());
+    std::fs::remove_file(ziel.join("probe")).unwrap();
+    a.ziel = ziel.clone();
+    let p = a.dcim.join("DSC_0001.JPG");
+    datei(&p, &exif_jpeg(Some("2026:12:04 10:00:00"), b"v"));
+    let extra = volume("uuid:vfat:/", &ziel, VolumeKind::Removable);
+    let (cat, _f, mut rest, card) = katalog_karte(&a, vec![extra]);
+    let fremd = b"fremder Inhalt auf vfat".to_vec();
+    let fremd2 = fremd.clone();
+    let einmal = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    cat.__before_card_rename(Some(Arc::new(move |dst: &Path| {
+        if !einmal.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            std::fs::write(dst, &fremd2).unwrap();
+        }
+    })));
+    let s = importiere(&cat, &mut rest, &card, &a.ziel);
+    let ordner = tag(&a.ziel, 2026, 12, 4);
+    assert_eq!(std::fs::read(ordner.join("DSC_0001.JPG")).unwrap(), fremd);
+    assert_eq!(s.failed, 0, "{s:?}");
+    assert_eq!(s.added, 1, "{s:?}");
+    assert_eq!(sha(&ordner.join("DSC_0001-2.JPG")), sha(&p));
+    assert!(temps(&a.ziel).is_empty(), "{:?}", temps(&a.ziel));
+    cat.shutdown();
+    let _ = std::fs::remove_dir_all(&ziel);
+}
+
+#[test]
+fn abbruch_mitten_in_kopie() {
+    let a = aufbau("abbruch-mitte");
+    let mut b = exif_jpeg(Some("2026:12:04 10:00:00"), b"m");
+    b.resize(9 << 20, 7);
+    datei(&a.dcim.join("GROSS.JPG"), &b);
+    let (cat, _f, mut rest, card) = katalog_karte(&a, vec![]);
+    let (h, f) = halt();
+    let einmal = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    cat.__after_card_buffer(Some(Arc::new(move |p: &Path, _n: u64| {
+        if !einmal.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            f(p);
+        }
+    })));
+    let s = scan(&cat, &mut rest, &card, &a.ziel);
+    let job = cat.card_import(CardImportPlan {
+        card: card.clone(),
+        target_root: a.ziel.clone(),
+        dates: s.groups.iter().map(|g| g.date).collect(),
+    });
+    h.an.recv_timeout(WARTEN).unwrap();
+    // Die Temp-Datei ist angelegt und teilweise geschrieben.
+    assert_eq!(temps(&a.ziel).len(), 1, "{:?}", dateien(&a.ziel));
+    cat.cancel(job);
+    h.los.send(()).unwrap();
+    let (_, sum) = job_ende(&cat, &mut rest, job);
+    assert!(sum.cancelled);
+    assert_eq!(sum.added, 0);
+    assert!(dateien(&a.ziel).is_empty(), "{:?}", dateien(&a.ziel));
+    assert!(zeilen(&a.t.paths()).is_empty());
+}
+
+#[test]
+fn platte_voll_injiziert() {
+    let a = aufbau("platte-voll-inj");
+    for i in 0..2u8 {
+        datei(
+            &a.dcim.join(format!("DSC_000{i}.JPG")),
+            &exif_jpeg(Some("2026:12:04 10:00:00"), &[i]),
+        );
+    }
+    let (cat, _f, mut rest, card) = katalog_karte(&a, vec![]);
+    cat.__fail_card_write_full(0);
+    let s = importiere(&cat, &mut rest, &card, &a.ziel);
+    assert_eq!(s.added, 0, "{s:?}");
+    assert!(
+        s.errors
+            .iter()
+            .any(|(_, m)| m == lumen_catalog::DISK_FULL_TEXT),
+        "{s:?}"
+    );
+    // Abbruch nach der ersten Datei: keine Temp-Datei, keine Kopie, keine Zeile.
+    assert!(dateien(&a.ziel).is_empty(), "{:?}", dateien(&a.ziel));
+    assert!(zeilen(&a.t.paths()).is_empty());
+}
+
+#[test]
+fn kamera_import_fehlende_zeile_gleicher_name_neue_zeile() {
+    let a = aufbau("fehlende-zeile");
+    let p = a.dcim.join("DSC_0001.JPG");
+    datei(&p, &exif_jpeg(Some("2026:12:04 10:00:00"), b"a"));
+    let (cat, _f, mut rest, card) = katalog_karte(&a, vec![]);
+    assert_eq!(importiere(&cat, &mut rest, &card, &a.ziel).added, 1);
+    let alt = ImageId(wert::<i64>(&a.t.paths(), "SELECT id FROM images"));
+    cat.set_meta(
+        vec![alt],
+        ImageMetaPatch {
+            rating: Some(5),
+            ..ImageMetaPatch::default()
+        },
+        3,
+    );
+    warte(&cat, &mut rest, |e| match e {
+        CatalogEvent::MetaDone { req: 3, result } => {
+            result.clone().unwrap();
+            Some(())
+        }
+        _ => None,
+    });
+    // Kopie ausserhalb von Lumen geloescht, neue Karte gleichen Namens.
+    let ordner = tag(&a.ziel, 2026, 12, 4);
+    std::fs::remove_file(ordner.join("DSC_0001.JPG")).unwrap();
+    datei(&p, &exif_jpeg(Some("2026:12:04 10:00:00"), b"b"));
+    let s = importiere(&cat, &mut rest, &card, &a.ziel);
+    assert_eq!(s.added, 1, "{s:?}");
+    let c = direkt(&a.t.paths());
+    let neu: (String, i64) = c
+        .query_row(
+            "SELECT file_name, rating FROM images WHERE id <> ?1",
+            [alt.0],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(neu, ("DSC_0001-2.JPG".to_owned(), 0));
+    let alt_rating: i64 = c
+        .query_row("SELECT rating FROM images WHERE id = ?1", [alt.0], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(alt_rating, 5);
+    assert_eq!(sha(&ordner.join("DSC_0001-2.JPG")), sha(&p));
+}
+
+#[test]
+fn zeilengroesse_aus_kopie() {
+    let a = aufbau("groesse-kopie");
+    let p = a.dcim.join("DSC_0001.JPG");
+    datei(&p, &exif_jpeg(Some("2026:12:04 10:00:00"), b"s"));
+    let (cat, _f, mut rest, card) = katalog_karte(&a, vec![]);
+    let s = scan(&cat, &mut rest, &card, &a.ziel);
+    // Kartendatei nach dem Scan verlaengert (gleiche Identitaet).
+    let mut b = std::fs::read(&p).unwrap();
+    b.extend_from_slice(&[0u8; 1000]);
+    std::fs::write(&p, &b).unwrap();
+    let job = cat.card_import(CardImportPlan {
+        card: card.clone(),
+        target_root: a.ziel.clone(),
+        dates: s.groups.iter().map(|g| g.date).collect(),
+    });
+    let (_, sum) = job_ende(&cat, &mut rest, job);
+    assert_eq!(sum.added, 1, "{sum:?}");
+    let kopie = tag(&a.ziel, 2026, 12, 4).join("DSC_0001.JPG");
+    let groesse: i64 = wert(&a.t.paths(), "SELECT size FROM images");
+    assert_eq!(groesse as u64, std::fs::metadata(&kopie).unwrap().len());
+}
+
+#[cfg(unix)]
+#[test]
+fn dcim_link_keine_karte() {
+    let t = TempDir::new("dcim-link");
+    let basis = kanonisch(&t.0);
+    let fremd = basis.join("home/100NIKON");
+    std::fs::create_dir_all(&fremd).unwrap();
+    datei(
+        &fremd.join("PRIVAT.JPG"),
+        &exif_jpeg(Some("2026:12:04 10:00:00"), b"p"),
+    );
+    let karte = basis.join("karte");
+    std::fs::create_dir_all(&karte).unwrap();
+    std::os::unix::fs::symlink(basis.join("home"), karte.join("DCIM")).unwrap();
+    assert!(!lumen_catalog::card::is_card_root(&karte));
+    let a = Aufbau {
+        karte,
+        dcim: fremd,
+        ziel: basis.join("fotos"),
+        t,
+    };
+    let (cat, _f, mut rest, card) = katalog_karte(&a, vec![]);
+    let s = scan(&cat, &mut rest, &card, &a.ziel);
+    assert!(s.groups.is_empty(), "{s:?}");
+    assert_eq!(s.total_bytes, 0);
+}

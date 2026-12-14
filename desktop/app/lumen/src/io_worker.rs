@@ -6,8 +6,21 @@
 //!
 //! Ergebnisse gehen ueber einen Kanal zurueck; danach ruft der Thread den
 //! Weckruf (`ctx.request_repaint()` in der App, in Tests beliebig).
+//!
+//! Vorrang: `Load`, `Write`, `Recheck`, `List` und `Stat` (Oeffnen,
+//! Autosave, Beenden) laufen vor wartenden `WritePending` und
+//! `EncodeThumb` (die das ganze Foto hashen bzw. JPEG kodieren). Je Foto
+//! bleibt die Reihenfolge erhalten (Review r2 APPEDITOR-1): vor einem
+//! eiligen Auftrag, der die Begleitdatei von Foto P liest oder schreibt,
+//! laufen zuerst die wartenden `WritePending` fuer P; sonst ueberholt
+//! `Load` den alten Katalog-Stand und der ueberschreibt danach den
+//! neueren Autosave. Jeder
+//! Auftrag laeuft hinter `catch_unwind`, eine Panik liefert ein
+//! Fehlerergebnis statt den Thread zu beenden.
 
+use std::collections::VecDeque;
 use std::io::{self, Read};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -75,6 +88,82 @@ pub enum IoJob {
     /// Gerendertes Vorschaubild zu JPEG kodieren (N6 Task 20; Editor bzw.
     /// Hintergrund-Renderer), Ergebnis an `Catalog::store_thumb`.
     EncodeThumb { id: ImageId, raw: RawThumb },
+    /// Testhaken: Panik im Thread (kein Ergebnis).
+    #[doc(hidden)]
+    __Panic,
+    /// Testhaken: Thread beenden (`IoWorker::__stop_thread`).
+    #[doc(hidden)]
+    __Stop,
+}
+
+impl IoJob {
+    /// Laeuft hinter den eiligen Auftraegen (Hash des ganzen Fotos bzw.
+    /// JPEG-Kodierung).
+    fn is_background(&self) -> bool {
+        matches!(self, IoJob::WritePending { .. } | IoJob::EncodeThumb { .. })
+    }
+
+    /// Foto, dessen Begleitdatei ein eiliger Auftrag liest oder schreibt.
+    fn sidecar_photo(&self) -> Option<&Path> {
+        match self {
+            IoJob::Load { photo, .. } | IoJob::Write { photo, .. } | IoJob::Recheck(photo) => {
+                Some(photo)
+            }
+            _ => None,
+        }
+    }
+
+    /// Wartende liegengebliebene Begleitdatei fuer `photo`?
+    fn is_pending_for(&self, photo: &Path) -> bool {
+        matches!(self, IoJob::WritePending { photo: p, .. } if p == photo)
+    }
+
+    /// Ergebnis fuer den Fall einer Panik (vorher gemerkt, der Auftrag ist
+    /// danach verbraucht). `None` = kein Ergebnis (Testhaken).
+    fn panic_result(&self) -> Option<IoResult> {
+        let fehler = || io::Error::other("Interner Fehler in lumen-io");
+        Some(match self {
+            IoJob::List(dir) => IoResult::List {
+                dir: dir.clone(),
+                result: Err(fehler()),
+            },
+            IoJob::Load { generation, photo } => IoResult::Loaded {
+                generation: *generation,
+                photo: photo.clone(),
+                loaded: Loaded::Unreadable {
+                    at: Location::Beside,
+                    error: fehler(),
+                },
+            },
+            IoJob::Write { photo, ticket, .. } => IoResult::Written {
+                ticket: *ticket,
+                photo: photo.clone(),
+                result: Err(WriteError::Io(fehler())),
+            },
+            IoJob::WritePending { ticket, .. } => IoResult::PendingWritten {
+                ticket: *ticket,
+                outcome: PendingOutcome::Failed,
+            },
+            IoJob::Stat { id, size, sha, .. } => IoResult::Stat {
+                id: *id,
+                size: *size,
+                sha: *sha,
+                meta: None,
+            },
+            IoJob::Recheck(photo) => IoResult::Rechecked {
+                photo: photo.clone(),
+                loaded: Loaded::Unreadable {
+                    at: Location::Beside,
+                    error: fehler(),
+                },
+            },
+            IoJob::EncodeThumb { id, .. } => IoResult::Thumb {
+                id: *id,
+                thumb: None,
+            },
+            IoJob::__Panic | IoJob::__Stop => return None,
+        })
+    }
 }
 
 /// Ergebnis eines Auftrags.
@@ -180,7 +269,12 @@ fn foto_signatur(photo: &Path) -> io::Result<(u64, Fingerprint)> {
 /// Auftrag.
 pub struct IoWorker {
     tx: Sender<IoJob>,
+    /// Nur fuer den Testhaken `__stop_thread`.
+    handle: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
     rx: Receiver<IoResult>,
+    /// Ergebnisse fuer Auftraege, die den Thread nicht mehr erreichten
+    /// (Thread weg): Fehler statt still verlorener Auftraege.
+    lost: std::sync::Mutex<VecDeque<IoResult>>,
 }
 
 fn sichern(sidecar: &Path, store: &SidecarStore) -> io::Result<()> {
@@ -284,6 +378,15 @@ fn schreibe_liegengebliebene(
             saved_at: file.saved_at,
         },
         Err(WriteError::Conflict { .. }) => PendingOutcome::Skipped,
+        // Ungueltiger Stand im Katalog: Wiederholen scheitert immer wieder
+        // (CORE-2), nur melden.
+        Err(WriteError::Invalid(e)) => {
+            eprintln!(
+                "lumen: Begleitdatei {} nicht nachgetragen: {e}",
+                photo.display()
+            );
+            PendingOutcome::Skipped
+        }
         Err(_) => PendingOutcome::Failed,
     }
 }
@@ -352,7 +455,70 @@ fn ausfuehren(job: IoJob, store: &mut SidecarStore, data_dir: Option<&Path>) -> 
             id,
             thumb: raw.encode(),
         },
+        IoJob::__Panic => panic!("lumen-io: Testhaken-Panik"),
+        IoJob::__Stop => unreachable!("__Stop wird in der Schleife behandelt"),
     }
+}
+
+/// Einen Auftrag hinter `catch_unwind` ausfuehren und das Ergebnis
+/// abliefern. `false` = Thread beenden (Empfaenger weg bzw. Testhaken).
+fn einzeln(
+    job: IoJob,
+    store: &mut SidecarStore,
+    data_dir: &Option<PathBuf>,
+    results: &Sender<IoResult>,
+    waker: &Waker,
+) -> bool {
+    if matches!(job, IoJob::__Stop) {
+        return false;
+    }
+    let ersatz = job.panic_result();
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        ausfuehren(job, store, data_dir.as_deref())
+    }));
+    let r = match r {
+        Ok(r) => r,
+        Err(_) => {
+            // Zustand des Stores kann halb sein: neu.
+            *store = SidecarStore::new(data_dir.clone());
+            match ersatz {
+                Some(e) => e,
+                None => return true,
+            }
+        }
+    };
+    if results.send(r).is_err() {
+        return false;
+    }
+    waker();
+    true
+}
+
+/// Neue Auftraege aus dem Kanal in die zwei Warteschlangen; `blockieren`:
+/// auf den ersten warten. `false` = Kanal zu und nichts mehr da.
+fn einsammeln(
+    jobs: &Receiver<IoJob>,
+    eilig: &mut VecDeque<IoJob>,
+    hinten: &mut VecDeque<IoJob>,
+    blockieren: bool,
+) -> bool {
+    let mut ablegen = |j: IoJob| {
+        if j.is_background() {
+            hinten.push_back(j);
+        } else {
+            eilig.push_back(j);
+        }
+    };
+    if blockieren {
+        match jobs.recv() {
+            Ok(j) => ablegen(j),
+            Err(_) => return false,
+        }
+    }
+    while let Ok(j) = jobs.try_recv() {
+        ablegen(j);
+    }
+    true
 }
 
 impl IoWorker {
@@ -360,35 +526,100 @@ impl IoWorker {
     pub fn new(data_dir: Option<PathBuf>, waker: Waker) -> io::Result<IoWorker> {
         let (tx, jobs) = channel::<IoJob>();
         let (results, rx) = channel::<IoResult>();
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("lumen-io".to_owned())
             .spawn(move || {
                 let mut store = SidecarStore::new(data_dir.clone());
-                for job in jobs {
-                    let r = ausfuehren(job, &mut store, data_dir.as_deref());
-                    if results.send(r).is_err() {
-                        break;
+                let mut eilig = VecDeque::new();
+                let mut hinten = VecDeque::new();
+                loop {
+                    let leer = eilig.is_empty() && hinten.is_empty();
+                    if !einsammeln(&jobs, &mut eilig, &mut hinten, leer) {
+                        return;
                     }
-                    waker();
+                    let Some(job) = eilig.pop_front().or_else(|| hinten.pop_front()) else {
+                        continue;
+                    };
+                    // Reihenfolge je Foto: wartende liegengebliebene
+                    // Begleitdateien desselben Fotos zuerst.
+                    if let Some(p) = job.sidecar_photo() {
+                        let mut vorher = Vec::new();
+                        let mut rest = VecDeque::with_capacity(hinten.len());
+                        for j in hinten.drain(..) {
+                            if j.is_pending_for(p) {
+                                vorher.push(j);
+                            } else {
+                                rest.push_back(j);
+                            }
+                        }
+                        hinten = rest;
+                        for v in vorher {
+                            if !einzeln(v, &mut store, &data_dir, &results, &waker) {
+                                return;
+                            }
+                        }
+                    }
+                    if !einzeln(job, &mut store, &data_dir, &results, &waker) {
+                        return;
+                    }
                 }
             })?;
-        Ok(IoWorker { tx, rx })
+        Ok(IoWorker {
+            tx,
+            handle: std::sync::Mutex::new(Some(handle)),
+            rx,
+            lost: std::sync::Mutex::new(VecDeque::new()),
+        })
     }
 
-    /// Reiht einen Auftrag ein. Ist der Thread weg (Panik), geht der
-    /// Auftrag verloren; `false` meldet das.
+    /// Reiht einen Auftrag ein. Ist der Thread weg, kommt sofort ein
+    /// Fehlerergebnis (wie nach einer Panik); `false` meldet das.
     pub fn send(&self, job: IoJob) -> bool {
-        self.tx.send(job).is_ok()
+        match self.tx.send(job) {
+            Ok(()) => true,
+            Err(e) => {
+                if let Some(r) = e.0.panic_result() {
+                    self.lost_queue().push_back(r);
+                }
+                false
+            }
+        }
+    }
+
+    /// Testhaken: beendet den Thread und wartet darauf (Pfad „Thread weg“).
+    #[doc(hidden)]
+    pub fn __stop_thread(&self) {
+        let _ = self.tx.send(IoJob::__Stop);
+        let h = self
+            .handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(h) = h {
+            let _ = h.join();
+        }
+    }
+
+    fn lost_queue(&self) -> std::sync::MutexGuard<'_, VecDeque<IoResult>> {
+        self.lost
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Naechstes Ergebnis, falls da.
     pub fn try_recv(&self) -> Option<IoResult> {
+        if let Some(r) = self.lost_queue().pop_front() {
+            return Some(r);
+        }
         self.rx.try_recv().ok()
     }
 
     /// Naechstes Ergebnis, hoechstens `d` blockierend gewartet (Beenden,
     /// Grafikfehler).
     pub fn recv_timeout(&self, d: std::time::Duration) -> Option<IoResult> {
+        if let Some(r) = self.lost_queue().pop_front() {
+            return Some(r);
+        }
         self.rx.recv_timeout(d).ok()
     }
 }

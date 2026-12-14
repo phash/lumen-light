@@ -281,6 +281,7 @@ pub fn error_text(e: &ExportError) -> String {
         ExportError::Gpu(d) => mit(strings::EXPORT_ERR_GPU, d),
         ExportError::Cancelled => strings::EXPORT_ERR_CANCELLED.to_owned(),
         ExportError::Internal(d) => mit(strings::EXPORT_ERR_INTERNAL, d),
+        ExportError::BadName(d) => mit(strings::EXPORT_ERR_BAD_NAME, d),
     }
 }
 

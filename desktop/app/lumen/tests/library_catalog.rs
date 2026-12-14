@@ -356,3 +356,70 @@ fn entfernen_laesst_dateien() {
         assert!(p.is_file(), "{} muss bleiben", p.display());
     }
 }
+
+// ----- Review r1 APPEDITOR-5: Neustart nach Grafikfehler -----
+
+/// Spawner, der beim Start der neuen Instanz prueft, ob die Katalog-Sperre
+/// frei ist (wie die neue Instanz es taete).
+struct SperrPruefer {
+    lock: PathBuf,
+    frei: Arc<std::sync::Mutex<Vec<bool>>>,
+}
+
+impl lumen::app::RestartSpawner for SperrPruefer {
+    fn spawn(
+        &self,
+        _args: &[std::ffi::OsString],
+        _env: &[(String, String)],
+    ) -> std::io::Result<()> {
+        let f = std::fs::OpenOptions::new().write(true).open(&self.lock)?;
+        let frei = f.try_lock().is_ok();
+        self.frei.lock().unwrap().push(frei);
+        Ok(())
+    }
+}
+
+/// Der Neustart nach Device lost startet die neue Instanz erst, wenn dieser
+/// Prozess die Katalog-Sperre freigegeben hat.
+#[test]
+fn neustart_gibt_katalogsperre_vorher_frei() {
+    let dir = TempDir::new("neustart-sperre");
+    let mut cat = Some(katalog(dir.path()));
+    let frei: Arc<std::sync::Mutex<Vec<bool>>> = Arc::default();
+    let f2 = Arc::clone(&frei);
+    let lock = dir.join("daten").join("catalog.lock");
+    let griff: Arc<std::sync::Mutex<Option<lumen::render::FakeHandle>>> = Arc::default();
+    let g2 = Arc::clone(&griff);
+    let uhr = Arc::new(FakeClock::new(1_000));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1420.0, 760.0))
+        .with_step_dt(1.0 / 60.0)
+        .build_eframe(move |cc| {
+            let (r, handle) = FakeRenderer::new(&cc.egui_ctx);
+            *g2.lock().unwrap() = Some(handle);
+            let mut deps = AppDeps::test(r, uhr.clone());
+            deps.catalog = cat
+                .take()
+                .map(|c| Box::new(c) as Box<dyn lumen::catalog_bridge::CatalogPort>);
+            deps.restart_spawner = Some(Box::new(SperrPruefer {
+                lock: lock.clone(),
+                frei: Arc::clone(&f2),
+            }));
+            LumenApp::new(cc, deps)
+        });
+    h.step();
+    let bis = Instant::now() + Duration::from_secs(30);
+    while !h.state().library().is_open() {
+        assert!(Instant::now() < bis, "Katalog nicht offen");
+        h.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let handle = griff.lock().unwrap().take().unwrap();
+    handle.set_lost("Geraet weg".into());
+    h.step();
+    assert_eq!(
+        *frei.lock().unwrap(),
+        vec![true],
+        "Sperre beim Neustart frei"
+    );
+}

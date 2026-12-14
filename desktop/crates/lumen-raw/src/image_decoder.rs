@@ -10,7 +10,7 @@ use std::io::Cursor;
 use image::ImageDecoder as _;
 
 use crate::decoder::{Claim, Decoder, ImageSink, MAX_EDGE, MAX_IMAGE_PIXELS, PixelFormat, TaskCx};
-use crate::meta::{ExifMeta, exif_meta, oriented_size};
+use crate::meta::{ExifMeta, exif_meta, exif_meta_src, oriented_size};
 use crate::{DecodeMode, RawError, RawMeta, RawSource, SourceFormat, detect_format, tiff};
 
 /// `image`-Crate mit den Formaten jpeg, png, tiff.
@@ -98,8 +98,10 @@ impl Decoder for ImageDecoder {
         let format = bildformat(src.head(), &src.ext()).ok_or_else(|| RawError::Unsupported {
             detail: format!("{} ist kein JPEG/PNG/TIFF", src.name()),
         })?;
-        let bytes = src.bytes();
-        let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
+        // Positionell ueber die offene Datei statt auf dem mmap (Review r1
+        // RAW-3: eine waehrenddessen gekuerzte Datei gibt `Io`, kein SIGBUS).
+        let quelle = std::io::BufReader::new(src.reader());
+        let mut reader = image::ImageReader::with_format(quelle, format);
         let mut limits = image::Limits::default();
         limits.max_alloc = Some(64 << 20);
         reader.limits(limits);
@@ -115,7 +117,7 @@ impl Decoder for ImageDecoder {
             .orientation()
             .unwrap_or(image::metadata::Orientation::NoTransforms);
         let (w, h) = oriented_size(w, h, orientation.to_exif());
-        Ok(meta_aus(exif_meta(bytes), orientation, w, h))
+        Ok(meta_aus(exif_meta_src(src), orientation, w, h))
     }
 
     fn decode(
@@ -161,7 +163,7 @@ fn dekodieren(src: &RawSource, cx: &TaskCx) -> Result<(Dekodiert, std::sync::Arc
     let format = bildformat(src.head(), &src.ext()).ok_or_else(|| RawError::Unsupported {
         detail: format!("{} ist kein JPEG/PNG/TIFF", src.name()),
     })?;
-    let bytes = src.read_all()?;
+    let bytes = src.read_all_cancellable(&cx.cancel)?;
     if format == image::ImageFormat::Jpeg {
         // CMYK/YCCK (4 Komponenten) wuerde zune still umrechnen: vorher ablehnen.
         match tiff::jpeg_sof(&bytes) {

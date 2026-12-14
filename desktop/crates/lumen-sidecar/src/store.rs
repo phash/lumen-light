@@ -27,6 +27,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use lumen_core::validate::Validate;
 use sha2::{Digest, Sha256};
 
 use crate::atomic::{Step, is_readonly_error, write_atomic_steps};
@@ -231,6 +232,10 @@ impl SidecarStore {
         file: &SidecarFile,
         expected: Option<&DiskState>,
     ) -> Result<Written, WriteError> {
+        // Nie einen Stand schreiben, den der Leser als defekt verwirft
+        // (`null` fuer NaN): sonst ginge beim naechsten Oeffnen die ganze
+        // Bearbeitung verloren (CORE-2). Vor jedem Zugriff auf die Platte.
+        file.edit_state.validate()?;
         let canonical = std::fs::canonicalize(photo)?;
         let folder = canonical
             .parent()
@@ -272,6 +277,7 @@ impl SidecarStore {
         file: &SidecarFile,
         expected: Option<&DiskState>,
     ) -> Result<Written, WriteError> {
+        file.edit_state.validate()?;
         let canonical = std::fs::canonicalize(photo)?;
         self.write_fallback_canonical(photo, &canonical, file.clone(), expected)
     }
@@ -284,6 +290,7 @@ impl SidecarStore {
         mut file: SidecarFile,
         expected: Option<&DiskState>,
     ) -> Result<Written, WriteError> {
+        file.edit_state.validate()?;
         let data = self.data_dir.as_deref().ok_or(WriteError::NoFallbackDir)?;
         let dir = ensure_fallback_dir(data)?;
         let target = dir.join(fallback_name(canonical));
@@ -466,6 +473,20 @@ struct RawFile {
 /// `MAX_SIDECAR_BYTES`; alles andere ist ein Fehler, also `Unreadable` und
 /// nie ueberschrieben (Final-Review 3).
 fn read_file(p: &Path) -> Option<io::Result<RawFile>> {
+    read_regular(p, MAX_SIDECAR_BYTES).map(|r| {
+        r.map(|(bytes, meta)| {
+            let disk = DiskState::of(&bytes, meta.modified().ok());
+            RawFile { bytes, disk }
+        })
+    })
+}
+
+/// Liest eine regulaere Datei sicher (auch fuer XMP-Dateien des Katalogs):
+/// `None` = fehlt. Kein Symlink (auch nicht zwischen Pruefung und Oeffnen
+/// untergeschoben, `O_NOFOLLOW`), kein FIFO/Geraet (`O_NONBLOCK`, Typ am
+/// Handle geprueft), hoechstens `max` Byte (sonst `FileTooLarge`). Liefert
+/// Inhalt und die Metadaten des Handles.
+pub fn read_regular(p: &Path, max: u64) -> Option<io::Result<(Vec<u8>, std::fs::Metadata)>> {
     match std::fs::symlink_metadata(p) {
         Ok(m) if !m.file_type().is_file() => return Some(Err(not_regular())),
         Ok(_) => {}
@@ -477,27 +498,54 @@ fn read_file(p: &Path) -> Option<io::Result<RawFile>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
         Err(e) => return Some(Err(e)),
     };
-    Some(read_open(f))
+    Some(read_open(f, max))
+}
+
+/// Wie `read_regular`, folgt aber einem Symlink (nur zum Lesen, z. B. eine
+/// als Link abgelegte XMP-Datei, CATB-5): das Ziel muss eine regulaere
+/// Datei sein (am Handle geprueft), ein FIFO haengt nicht (`O_NONBLOCK`),
+/// hoechstens `max` Byte. `None` = fehlt (auch ein Link ins Leere).
+/// Schreiben ersetzt einen Link nie; dafuer bleibt `read_regular`.
+pub fn read_regular_follow(p: &Path, max: u64) -> Option<io::Result<(Vec<u8>, std::fs::Metadata)>> {
+    let f = match open_follow(p) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        Err(e) => return Some(Err(e)),
+    };
+    Some(read_open(f, max))
+}
+
+/// Oeffnet zum Lesen (folgt Links), ohne an einem FIFO zu warten.
+#[cfg(unix)]
+fn open_follow(p: &Path) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(p)
+}
+
+#[cfg(not(unix))]
+fn open_follow(p: &Path) -> io::Result<std::fs::File> {
+    std::fs::File::open(p)
 }
 
 /// Liest ein offenes Handle. Zwischen Pruefung und Oeffnen ausgetauscht:
 /// am Handle nochmals pruefen.
-fn read_open(f: std::fs::File) -> io::Result<RawFile> {
+fn read_open(f: std::fs::File, max: u64) -> io::Result<(Vec<u8>, std::fs::Metadata)> {
     let meta = f.metadata()?;
     if !meta.file_type().is_file() {
         return Err(not_regular());
     }
-    let mtime = meta.modified().ok();
     let mut bytes = Vec::new();
-    f.take(MAX_SIDECAR_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_SIDECAR_BYTES {
+    f.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max {
         return Err(io::Error::new(
             io::ErrorKind::FileTooLarge,
-            format!("Begleitdatei groesser als {MAX_SIDECAR_BYTES} Byte"),
+            format!("Datei groesser als {max} Byte"),
         ));
     }
-    let disk = DiskState::of(&bytes, mtime);
-    Ok(RawFile { bytes, disk })
+    Ok((bytes, meta))
 }
 
 fn not_regular() -> io::Error {
@@ -609,10 +657,14 @@ fn choose(beside: Loaded, fallback: Loaded) -> Loaded {
     }
     match (&beside, &fallback) {
         (Loaded::Ok { file: bf, .. }, Loaded::Ok { file: ff, .. }) => {
-            if parse_rfc3339_millis(&ff.saved_at) > parse_rfc3339_millis(&bf.saved_at) {
-                fallback
-            } else {
-                beside
+            // Nur vergleichbare Zeitstempel entscheiden; ist einer nicht
+            // lesbar, gilt wie beim Gleichstand die Datei daneben (CATB-10).
+            match (
+                parse_rfc3339_millis(&ff.saved_at),
+                parse_rfc3339_millis(&bf.saved_at),
+            ) {
+                (Some(f), Some(b)) if f > b => fallback,
+                _ => beside,
             }
         }
         (Loaded::Corrupt { .. }, Loaded::Ok { .. }) => fallback,
@@ -651,7 +703,7 @@ mod tests {
         let d = Dir::new("nofollow");
         std::fs::write(d.0.join("ziel"), b"{}").unwrap();
         std::os::unix::fs::symlink(d.0.join("ziel"), d.0.join("link")).unwrap();
-        let r = open_no_follow(&d.0.join("link")).and_then(read_open);
+        let r = open_no_follow(&d.0.join("link")).and_then(|f| read_open(f, MAX_SIDECAR_BYTES));
         assert!(r.is_err(), "Symlink verfolgt");
     }
 
@@ -666,7 +718,7 @@ mod tests {
         let c = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
         let f = open_no_follow(&p).expect("oeffnet ohne zu warten");
-        let Err(e) = read_open(f) else {
+        let Err(e) = read_open(f, MAX_SIDECAR_BYTES) else {
             panic!("FIFO gelesen");
         };
         assert_eq!(e.kind(), io::ErrorKind::InvalidInput);

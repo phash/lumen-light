@@ -142,7 +142,9 @@ pub fn points_text(n: usize, max: usize) -> String {
 /// Lokale Arbeitskopie nach einer Tastenbewegung nachfuehren (mehrere Tasten
 /// in einem Frame): Endpunkte behalten x, innere bleiben 1/255 von den
 /// Nachbarn (wie `set_tone_curve_point`); den echten Stand liefert der
-/// naechste Frame.
+/// naechste Frame. Liegen die Nachbarn naeher als 2/255 beieinander, ist
+/// kein Platz: der Punkt bleibt unveraendert (Review r1 CORE-1; die alte
+/// TS-Formel schob ihn sonst hinter den Nachfolger, die Kurve war unsortiert).
 fn move_local(work: &mut ToneCurve, i: usize, x: f64, y: f64) {
     let n = work.points.len();
     if i >= n {
@@ -153,10 +155,12 @@ fn move_local(work: &mut ToneCurve, i: usize, x: f64, y: f64) {
     } else if i + 1 == n {
         1.0
     } else {
-        js::max(
-            work.points[i - 1].x + 1.0 / 255.0,
-            js::min(work.points[i + 1].x - 1.0 / 255.0, x),
-        )
+        let unten = work.points[i - 1].x + 1.0 / 255.0;
+        let oben = work.points[i + 1].x - 1.0 / 255.0;
+        if unten > oben {
+            return;
+        }
+        js::max(unten, js::min(oben, x))
     };
     work.points[i] = ToneCurvePoint { x: nx, y };
 }
@@ -624,6 +628,31 @@ impl CurveEditor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn kurve(xs: &[f64]) -> ToneCurve {
+        ToneCurve {
+            points: xs.iter().map(|&x| ToneCurvePoint { x, y: x }).collect(),
+        }
+    }
+
+    /// CORE-1 (App-Teil): enge Nachbarn, kein Platz: der Punkt bleibt, die
+    /// Kurve bleibt sortiert.
+    #[test]
+    fn kurvenpunkt_bleibt_sortiert_bei_engen_nachbarn() {
+        let mut k = kurve(&[0.0, 0.5, 0.5, 0.5, 1.0]);
+        move_local(&mut k, 2, 0.9, 0.7);
+        let xs: Vec<f64> = k.points.iter().map(|p| p.x).collect();
+        assert_eq!(xs, [0.0, 0.5, 0.5, 0.5, 1.0]);
+        assert_eq!(k.points[2].y, 0.5, "Bewegung nicht erlaubt");
+        // Mit Platz: streng zwischen den Nachbarn geklemmt.
+        let mut k = kurve(&[0.0, 0.4, 0.5, 0.6, 1.0]);
+        move_local(&mut k, 2, 0.9, 0.7);
+        assert_eq!(k.points[2].x, 0.6 - 1.0 / 255.0);
+        assert_eq!(k.points[2].y, 0.7);
+        assert!(k.points[2].x < k.points[3].x);
+        move_local(&mut k, 2, 0.0, 0.7);
+        assert_eq!(k.points[2].x, 0.4 + 1.0 / 255.0);
+    }
 
     #[test]
     fn texte_wie_im_web() {

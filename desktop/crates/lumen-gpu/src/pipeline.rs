@@ -1,6 +1,6 @@
 //! Render-Pipeline fuer `develop.wgsl`.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -411,6 +411,23 @@ pub fn __build_denoise_pipelines(gpu: &Gpu) {
     let _ = denoise_pass::pipelines(&gpu.device, &pl);
 }
 
+/// Detail-Cache zur Quellgroesse `size` passt ins Texturlimit (Review r1
+/// GPU-4: er ist 2 * `DETAIL_BORDER` groesser als die Quelle, die bis genau
+/// zum Limit gross sein darf). Sonst `TextureTooLarge` statt eines
+/// unbehandelten Validierungsfehlers.
+fn detail_textur_pruefen(gpu: &Gpu, size: [u32; 2]) -> Result<(), GpuError> {
+    let [w, h] = detail_cache_size(size);
+    let max = gpu.limits.max_texture_dimension_2d;
+    if w > max || h > max {
+        return Err(GpuError::TextureTooLarge {
+            width: w,
+            height: h,
+            max,
+        });
+    }
+    Ok(())
+}
+
 /// Detail-Cache-Textur zur Quellgroesse `size`, je Seite um `DETAIL_BORDER`
 /// erweitert (Task 8b; `RENDER_ATTACHMENT` fuer den Pass, `TEXTURE_BINDING`
 /// fuer Develop, `COPY_SRC` fuer den Test-Readback).
@@ -758,6 +775,9 @@ pub struct Developer {
     denoise_passes: AtomicU64,
     /// Passes im Zeitbereich des letzten `render_timed`.
     last_pass_labels: Mutex<Vec<&'static str>>,
+    /// Testhaken (`__fail_next_alloc`): so viele naechste Anlagen in
+    /// `anlegen` melden `OutOfMemory`, ohne anzulegen.
+    fail_allocs: AtomicU32,
     /// `new_lazy` (N6): kein Thread `lumen-pipelines`; fehlende Varianten
     /// baut `pipeline_fuer` beim ersten Bedarf auf dem aufrufenden Thread.
     lazy: bool,
@@ -1327,6 +1347,7 @@ impl Developer {
             denoise_cache: Mutex::new(Lru::default()),
             denoise_passes: AtomicU64::new(0),
             last_pass_labels: Mutex::new(Vec::new()),
+            fail_allocs: AtomicU32::new(0),
             lazy,
             lazy_tried: Mutex::new([false; Variant::COUNT]),
             counters: Mutex::new(CacheCounters::default()),
@@ -1343,6 +1364,34 @@ impl Developer {
         sperre(&self.detail_cache).clear();
         sperre(&self.denoise_cache).clear();
         sperre(&self.denoise_pool).clear();
+    }
+
+    /// Nur Tests (Review r1 GPU-1/2/9): die naechsten `n` Anlagen ueber
+    /// `anlegen` (Vorpass-Texturen, Puffersatz, Export-Fenster und
+    /// -Readback-Puffer) melden `GpuError::OutOfMemory`, ohne anzulegen.
+    #[doc(hidden)]
+    pub fn __fail_next_alloc(&self, n: u32) {
+        self.fail_allocs.store(n, Ordering::Relaxed);
+    }
+
+    /// Fuehrt `f` (GPU-Anlagen) in einem `ErrorFilter::OutOfMemory`-Bereich
+    /// aus; meldet der Bereich einen Fehler, kommt `GpuError::OutOfMemory`
+    /// (Review r1 GPU-1/2: sonst ein unbehandelter wgpu-Fehler, in der App =
+    /// Geraeteverlust).
+    pub(crate) fn anlegen<T>(&self, gpu: &Gpu, f: impl FnOnce() -> T) -> Result<T, GpuError> {
+        if self
+            .fail_allocs
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Err(GpuError::OutOfMemory("Testhaken __fail_next_alloc".into()));
+        }
+        let bereich = gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let t = f();
+        match pollster::block_on(bereich.pop()) {
+            Some(e) => Err(GpuError::OutOfMemory(e.to_string())),
+            None => Ok(t),
+        }
     }
 
     /// Nur Tests/Bench: aufgezeichnete Entrauschen-Vorpaesse seit `new`
@@ -1470,11 +1519,7 @@ impl Developer {
         let sc = match pool.iter().position(|sc| sc.size == size) {
             Some(j) => pool.remove(j),
             None => {
-                let bereich = gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-                let sc = Scratch::new(gpu, size);
-                if let Some(e) = pollster::block_on(bereich.pop()) {
-                    return Err(GpuError::OutOfMemory(e.to_string()));
-                }
+                let sc = self.anlegen(gpu, || Scratch::new(gpu, size))?;
                 if pool.len() >= SCRATCH_POOL {
                     pool.remove(0);
                 }
@@ -1530,13 +1575,11 @@ impl Developer {
         let (neu_textur, neu_satz) = if wiederverwenden && im_pool.is_some() {
             (None, None)
         } else {
-            let bereich = gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-            let t = (!wiederverwenden).then(|| denoise_pass::denoised_textur(gpu, size));
-            let sc = im_pool.is_none().then(|| Scratch::new(gpu, size));
-            if let Some(e) = pollster::block_on(bereich.pop()) {
-                return Err(GpuError::OutOfMemory(e.to_string()));
-            }
-            (t, sc)
+            self.anlegen(gpu, || {
+                let t = (!wiederverwenden).then(|| denoise_pass::denoised_textur(gpu, size));
+                let sc = im_pool.is_none().then(|| Scratch::new(gpu, size));
+                (t, sc)
+            })?
         };
         // Zuletzt benutzter Puffersatz hinten, verdraengt wird vorne.
         match (neu_satz, im_pool) {
@@ -1666,16 +1709,18 @@ impl Developer {
     /// Sicht des Detail-Caches fuer `key` (Bindung 9) und, bei einem
     /// Fehlschlag, das Ziel des Detail-Passes. Ohne Schluessel der
     /// Platzhalter. Eine verdraengte Textur gleicher Groesse wird
-    /// wiederverwendet.
+    /// wiederverwendet, sonst wird im OOM-Bereich angelegt (Review r1
+    /// GPU-1); scheitert das, kommt `OutOfMemory` und der Platz bleibt leer.
     fn detail_wirkung(
         &self,
         gpu: &Gpu,
         key: Option<DetailKey>,
-    ) -> (wgpu::TextureView, Option<wgpu::TextureView>) {
+    ) -> Result<(wgpu::TextureView, Option<wgpu::TextureView>), GpuError> {
         use crate::lru::CacheKey;
         let Some(key) = key else {
-            return (self.detail_placeholder_view.clone(), None);
+            return Ok((self.detail_placeholder_view.clone(), None));
         };
+        detail_textur_pruefen(gpu, key.size())?;
         let mut cache = sperre(&self.detail_cache);
         let antwort = cache.lookup(&key);
         {
@@ -1687,16 +1732,16 @@ impl Developer {
         }
         match antwort {
             Lookup::Hit(i) => match cache.value(i) {
-                Some((_, view)) => (view.clone(), None),
+                Some((_, view)) => Ok((view.clone(), None)),
                 None => unreachable!("Treffer ohne Eintrag"),
             },
             Lookup::Miss(i) => {
                 let (texture, view) = match cache.take(i) {
                     Some((alt, wert)) if alt.size() == key.size() => wert,
-                    _ => detail_textur(gpu, key.size()),
+                    _ => self.anlegen(gpu, || detail_textur(gpu, key.size()))?,
                 };
                 cache.store(i, key, (texture, view.clone()));
-                (view.clone(), Some(view))
+                Ok((view.clone(), Some(view)))
             }
         }
     }
@@ -1748,9 +1793,9 @@ impl Developer {
         &self,
         gpu: &Gpu,
         key: Option<MaskEffectKey>,
-    ) -> (wgpu::TextureView, Option<wgpu::TextureView>) {
+    ) -> Result<(wgpu::TextureView, Option<wgpu::TextureView>), GpuError> {
         let Some(key) = key else {
-            return (self.effect_placeholder_view.clone(), None);
+            return Ok((self.effect_placeholder_view.clone(), None));
         };
         let mut cache = sperre(&self.mask_cache);
         let antwort = cache.lookup(&key);
@@ -1763,16 +1808,16 @@ impl Developer {
         }
         match antwort {
             Lookup::Hit(i) => match cache.value(i) {
-                Some((_, view)) => (view.clone(), None),
+                Some((_, view)) => Ok((view.clone(), None)),
                 None => unreachable!("Treffer ohne Eintrag"),
             },
             Lookup::Miss(i) => {
                 let (texture, view) = match cache.take(i) {
                     Some((alt, wert)) if alt.size == key.size => wert,
-                    _ => wirkungs_textur(gpu, key.size),
+                    _ => self.anlegen(gpu, || wirkungs_textur(gpu, key.size))?,
                 };
                 cache.store(i, key, (texture, view.clone()));
-                (view.clone(), Some(view))
+                Ok((view.clone(), Some(view)))
             }
         }
     }
@@ -2086,8 +2131,12 @@ impl Developer {
     /// abweichendem Ausgabeformat), sonst die Variante nach `pipeline_fuer`.
     /// Bei einem Fehlschlag im Entrauschen-, Detail- bzw. Masken-Cache zuerst
     /// diese Paesse (in dieser Reihenfolge); Rueckgabe: Labels der
-    /// aufgezeichneten Passes in Reihenfolge. Fehler nur aus der Anlage des
-    /// Entrauschen-Puffers (`OutOfMemory`), dann ist nichts aufgezeichnet.
+    /// aufgezeichneten Passes in Reihenfolge. Fehler nur aus der Anlage der
+    /// Vorpass-Texturen (Entrauschen samt Puffersatz, Detail-Cache, Masken-
+    /// Wirkung: `OutOfMemory`; Detail-Cache ueber dem Texturlimit:
+    /// `TextureTooLarge`, Review r1 GPU-1/4). Dann ist nichts aufgezeichnet
+    /// und Geo, Masken und Uniforms sind nicht beschrieben; im gecachten Pfad sind die Caches
+    /// geleert (ein schon angelegter Eintrag waere ungerechnet).
     ///
     /// `r` (N8 Task 5): `src` ist das Fenster `r.window` der ganzen Quelle,
     /// `target` die Kachel `r.out_tile` (Groesse = Kachelgroesse) der ganzen
@@ -2121,26 +2170,59 @@ impl Developer {
         let key = (!p.bypass)
             .then(|| MaskEffectKey::new(&geo, &masks, size))
             .flatten();
-        let (entrauscht, eigen_satz, frische) = if frisch.is_some() {
-            let f = self.frisch_anlegen(
-                gpu,
-                p,
-                r.src_long_edge(),
-                denoise_key,
-                detail_key.as_ref(),
-                key.as_ref(),
-            )?;
-            (f.entrauscht, f.satz, Some((f.detail, f.wirkung)))
-        } else {
-            (self.entrauschen_suchen(gpu, p, denoise_key)?, None, None)
-        };
+        let (masken_an, detail_an) = (key.is_some(), detail_key.is_some());
+        let (entrauscht, eigen_satz, ((wirkung, masken_ziel), (detail, detail_ziel))) =
+            if frisch.is_some() {
+                let f = self.frisch_anlegen(
+                    gpu,
+                    p,
+                    r.src_long_edge(),
+                    denoise_key,
+                    detail_key.as_ref(),
+                    key.as_ref(),
+                )?;
+                let w = match f.wirkung {
+                    Some(v) => (v.clone(), Some(v)),
+                    None => (self.effect_placeholder_view.clone(), None),
+                };
+                let d = match f.detail {
+                    Some(v) => (v.clone(), Some(v)),
+                    None => (self.detail_placeholder_view.clone(), None),
+                };
+                (f.entrauscht, f.satz, (w, d))
+            } else {
+                // Texturlimit des Detail-Caches vor jeder Anlage (Review r2
+                // GPU-3): sonst wuerden Entrauschen und Masken-Wirkung erst
+                // angelegt und gespeichert, dann verworfen.
+                if let Some(k) = &detail_key {
+                    use crate::lru::CacheKey;
+                    detail_textur_pruefen(gpu, k.size())?;
+                }
+                // Alle Anlagen vor dem ersten Schreiben; scheitert eine, sind
+                // die Caches geleert (Review r1 GPU-1), ausser beim
+                // Texturlimit: das laesst gueltige Eintraege stehen.
+                let gecacht = self.entrauschen_suchen(gpu, p, denoise_key).and_then(|e| {
+                    let w = self.masken_wirkung(gpu, key)?;
+                    let d = self.detail_wirkung(gpu, detail_key)?;
+                    Ok((e, w, d))
+                });
+                match gecacht {
+                    Ok((e, w, d)) => (e, None, (w, d)),
+                    Err(e) => {
+                        if !matches!(e, GpuError::TextureTooLarge { .. }) {
+                            self.invalidate_caches();
+                        }
+                        return Err(e);
+                    }
+                }
+            };
         self.upload_geo_masks(gpu, &geo, &masks);
         // Detail-Cache (N5 Task 3): nur mit Schaerfen/lokalem Kontrast, nie
         // bei Bypass; Schluessel = Eingang (Quell-ID bzw. `denoised`) + Groesse.
         // Schalter fuer Develop (E3 a): Bindung 8 bzw. 9 ist ein Cache-Eintrag.
         let uniforms = Uniforms::new(p)
-            .mit_masken_wirkung(key.is_some())
-            .mit_detail_cache(detail_key.is_some());
+            .mit_masken_wirkung(masken_an)
+            .mit_detail_cache(detail_an);
         gpu.queue
             .write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&uniforms));
         let pipeline = match readback {
@@ -2157,23 +2239,6 @@ impl Developer {
             bytemuck::bytes_of(&HslLut::new(&uniforms)),
         );
         self.upload_curve_lut(gpu, &p.adjustments);
-        let ((wirkung, masken_ziel), (detail, detail_ziel)) = match frische {
-            Some((d, w)) => {
-                let w = match w {
-                    Some(v) => (v.clone(), Some(v)),
-                    None => (self.effect_placeholder_view.clone(), None),
-                };
-                let d = match d {
-                    Some(v) => (v.clone(), Some(v)),
-                    None => (self.detail_placeholder_view.clone(), None),
-                };
-                (w, d)
-            }
-            None => (
-                self.masken_wirkung(gpu, key),
-                self.detail_wirkung(gpu, detail_key),
-            ),
-        };
         let src_px = u64::from(src.width) * u64::from(src.height);
         let ziel_px = u64::from(size[0]) * u64::from(size[1]);
         let entrauschen_neu = entrauscht.as_ref().is_some_and(|e| e.fehlschlag);
@@ -2359,19 +2424,21 @@ impl Developer {
         maske: Option<&MaskEffectKey>,
     ) -> Result<Frisch, GpuError> {
         use crate::lru::CacheKey;
-        let bereich = gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        let dn = denoise.as_ref().map(|k| {
-            let size = k.size();
-            (
-                denoise_pass::denoised_textur(gpu, size),
-                Scratch::new(gpu, size),
-            )
-        });
-        let dt = detail.map(|k| detail_textur(gpu, k.size()));
-        let mw = maske.map(|k| wirkungs_textur(gpu, k.size));
-        if let Some(e) = pollster::block_on(bereich.pop()) {
-            return Err(GpuError::OutOfMemory(e.to_string()));
+        if let Some(k) = detail {
+            detail_textur_pruefen(gpu, k.size())?;
         }
+        let (dn, dt, mw) = self.anlegen(gpu, || {
+            let dn = denoise.as_ref().map(|k| {
+                let size = k.size();
+                (
+                    denoise_pass::denoised_textur(gpu, size),
+                    Scratch::new(gpu, size),
+                )
+            });
+            let dt = detail.map(|k| detail_textur(gpu, k.size()));
+            let mw = maske.map(|k| wirkungs_textur(gpu, k.size));
+            (dn, dt, mw)
+        })?;
         let (entrauscht, satz) = match (dn, denoise) {
             (Some(((texture, view), sc)), Some(_)) => {
                 let Some(model) = p.noise.as_ref() else {

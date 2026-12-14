@@ -268,3 +268,59 @@ fn messung_encode_24mp() {
         b.len() / 1024 / 1024
     );
 }
+
+/// EB-1: ueberlange EXIF-Texte (TIFF-Quelle ohne Laengengrenze) sprengen das
+/// APP1-Segment nicht: der Export gelingt, das JPEG dekodiert, das EXIF
+/// parst, die ueberlangen Texte fehlen.
+#[test]
+fn exif_ueberlange_texte_bleiben_im_segment() {
+    let img = rauschen(32, 24);
+    let m = ExportMeta {
+        make: "A".repeat(70_000),
+        model: "B".repeat(70_000),
+        lens: Some("C".repeat(70_000)),
+        ..meta()
+    };
+    let bytes = encode(&img, Format::Jpeg { quality: 85 }, Some(&m)).unwrap();
+    let mut d = JpegDecoder::new(Cursor::new(&bytes)).unwrap();
+    assert_eq!(d.dimensions(), (32, 24));
+    let roh = d.exif_metadata().unwrap().expect("EXIF da");
+    assert!(roh.len() <= lumen_export::exif::MAX_APP1_EXIF + 6);
+    let e = exif::Reader::new().read_raw(roh).unwrap();
+    for t in [exif::Tag::Make, exif::Tag::Model, exif::Tag::LensModel] {
+        if let Some(f) = e.get_field(t, exif::In::PRIMARY) {
+            assert!(f.value.display_as(t).to_string().len() <= 255, "{t}");
+        }
+    }
+    let mut pixel = vec![0u8; d.total_bytes() as usize];
+    d.read_image(&mut pixel).unwrap();
+    // Kurze Texte bleiben, nur der zu lange faellt weg.
+    let m2 = ExportMeta {
+        lens: Some("C".repeat(70_000)),
+        ..meta()
+    };
+    let roh = lumen_export::exif_bytes(&m2, "Lumen 0.1.0");
+    assert!(roh.len() <= lumen_export::exif::MAX_APP1_EXIF);
+    let e = exif::Reader::new().read_raw(roh).unwrap();
+    assert!(
+        e.get_field(exif::Tag::LensModel, exif::In::PRIMARY)
+            .is_none()
+    );
+    assert!(e.get_field(exif::Tag::Make, exif::In::PRIMARY).is_some());
+}
+
+/// EB-5 (TIFF): leere Make/Model fehlen.
+#[test]
+fn tiff_leere_kamera_fehlt() {
+    let img = rauschen(16, 16);
+    let m = ExportMeta {
+        make: String::new(),
+        model: String::new(),
+        ..meta()
+    };
+    let bytes = encode(&img, Format::Tiff { deflate: true }, Some(&m)).unwrap();
+    let mut dec = tiff::decoder::Decoder::new(Cursor::new(&bytes)).unwrap();
+    assert!(dec.get_tag_ascii_string(tiff::tags::Tag::Make).is_err());
+    assert!(dec.get_tag_ascii_string(tiff::tags::Tag::Model).is_err());
+    assert!(dec.get_tag_ascii_string(tiff::tags::Tag::Software).is_ok());
+}

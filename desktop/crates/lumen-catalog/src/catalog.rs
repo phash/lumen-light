@@ -63,6 +63,9 @@ pub struct WriteHold {
     _release: Sender<()>,
 }
 
+/// So lange warten Ziel-Pruefungen hoechstens auf die erste Volume-Liste.
+const TARGET_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 impl Catalog {
     /// Oeffnet asynchron auf `lumen-catalog-w` (Builder-Ruling 10): Ergebnis
     /// `CatalogEvent::Opened` bzw. `OpenFailed`. Auftraege davor werden
@@ -119,6 +122,10 @@ impl Catalog {
             Arc::clone(&own),
         ));
 
+        *jobs
+            .card_override
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = card_roots.clone();
         let thumbs_db = paths.thumbs_db();
         let reader = Reader::new(sink.clone(), Arc::clone(&corrupt));
         match std::thread::Builder::new()
@@ -141,6 +148,8 @@ impl Catalog {
             sink.clone(),
             cmd.clone(),
             Arc::clone(&jobs.cards),
+            Arc::clone(&jobs.card_vols),
+            Arc::clone(&jobs.mount_devs),
         );
         match std::thread::Builder::new()
             .name("lumen-catalog-w".to_owned())
@@ -260,21 +269,49 @@ impl Catalog {
 
     /// Fotos-Wurzel des Kamera-Imports setzen: Ordner anlegen (auf einem
     /// Thread) → `MetaDone { req }`; die Wurzel zaehlt fuer das
-    /// Temp-Aufraeumen.
+    /// Temp-Aufraeumen. Liegt `root` auf einer Karte (A47), wird nichts
+    /// angelegt und `MetaDone` traegt `Err(card::TARGET_ON_CARD_TEXT)`.
     pub fn set_photo_root(&self, root: PathBuf, req: u64) {
         let sink = self.jobs.sink.clone();
         let jobs = Arc::clone(&self.jobs);
         self.jobs.spawn_task("lumen-photo-root", move || {
-            let result = std::fs::create_dir_all(&root)
+            let result = jobs
+                .check_target(&root, TARGET_WAIT)
+                .and_then(|()| {
+                    std::fs::create_dir_all(&root)
+                        .map_err(|e| format!("Ordner nicht anlegbar: {e}"))
+                })
                 .map(|()| {
                     *jobs
                         .photo_root
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(root.clone());
-                })
-                .map_err(|e| format!("Ordner nicht anlegbar: {e}"));
+                });
             sink.send(CatalogEvent::MetaDone { req, result });
         });
+    }
+
+    /// Liegt `path` auf einer Speicherkarte (A47)? Gleiche Pruefung wie
+    /// `set_photo_root` und der Kamera-Import, gegen den aktuellen Stand
+    /// (ohne Warten; vor der ersten Volume-Liste nur Pfadliste und Karten).
+    /// Loest Pfade kanonisch auf (Dateizugriffe): nicht aus `ui()` rufen.
+    pub fn target_on_card(&self, path: &std::path::Path) -> bool {
+        let roots = self.jobs.guard_roots().unwrap_or_else(|| {
+            let over = self
+                .jobs
+                .card_override
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let cards = self
+                .jobs
+                .cards
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            crate::card::guard_roots(over.as_deref(), &cards, &[])
+        });
+        crate::card::on_card(path, &roots)
     }
 
     /// Ordner in den Katalog aufnehmen (Referenz-Import, drei Phasen) →
@@ -571,6 +608,55 @@ impl Catalog {
     #[allow(clippy::type_complexity)]
     pub fn __after_card_rename(&self, f: Option<Arc<dyn Fn(&std::path::Path) + Send + Sync>>) {
         self.jobs.card_hooks_mut().after_rename = f;
+    }
+
+    /// Testhaken: direkt vor jedem Umbenennungsversuch des Kamera-Imports.
+    #[doc(hidden)]
+    #[allow(clippy::type_complexity)]
+    pub fn __before_card_rename(&self, f: Option<Arc<dyn Fn(&std::path::Path) + Send + Sync>>) {
+        self.jobs.card_hooks_mut().before_rename = f;
+    }
+
+    /// Testhaken: nach jedem geschriebenen Kopierpuffer (Quelle, Bytes).
+    #[doc(hidden)]
+    #[allow(clippy::type_complexity)]
+    pub fn __after_card_buffer(&self, f: Option<Arc<dyn Fn(&std::path::Path, u64) + Send + Sync>>) {
+        self.jobs.card_hooks_mut().after_buffer = f;
+    }
+
+    /// Testhaken: Schreiben der n-ten Kopie scheitert mit „Platte voll“.
+    #[doc(hidden)]
+    pub fn __fail_card_write_full(&self, n: usize) {
+        self.jobs.card_hooks_mut().fail_write_full = Some(n);
+    }
+
+    /// Testhaken: `st_dev` eines Einhaengepunkts vortaeuschen (`None` =
+    /// echter Wert), z. B. „ausgehaengt, leerer Ordner bleibt“.
+    #[doc(hidden)]
+    pub fn __fake_mount_dev(&self, mount: PathBuf, dev: Option<u64>) {
+        self.jobs.fake_mount_dev(mount, dev);
+    }
+
+    /// Testhaken: der naechste `restore_backup` scheitert beim letzten
+    /// Umbenennen, und auch das Zurueckholen des alten Katalogs scheitert
+    /// (CATALOGA-5/9: kein Neu-Oeffnen, `OpenFailed(Corrupt)`).
+    #[doc(hidden)]
+    pub fn __fail_restore_final(&self) {
+        self.jobs
+            .restore_fail_final
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Testhaken: laeuft im Abgleich direkt nach dem Lesen eines Ordners,
+    /// vor dem Apply an den Writer.
+    #[doc(hidden)]
+    #[allow(clippy::type_complexity)]
+    pub fn __after_reconcile_list(&self, f: Option<Arc<dyn Fn(&std::path::Path) + Send + Sync>>) {
+        *self
+            .jobs
+            .after_reconcile_list
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = f;
     }
 
     /// Testhaken: Zugriffe auf Kartendateien beim Kamera-Import.

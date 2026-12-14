@@ -409,11 +409,11 @@ fn classify(
 /// Angemeldetes eigenes Schreiben (zaehlt den Treffer)? Fehlt die Datei,
 /// `None`.
 fn is_own(jobs: &Jobs, p: &Path) -> Option<bool> {
-    let meta = std::fs::metadata(p).ok()?;
-    if !meta.is_file() || meta.len() > SIDE_MAX {
-        return Some(false);
-    }
-    let bytes = std::fs::read(p).ok()?;
+    // Sicher lesen: Symlink/FIFO haengt `lumen-watch` nie auf (CATB-5).
+    let bytes = match lumen_sidecar::read_regular(p, SIDE_MAX)? {
+        Ok((b, _)) => b,
+        Err(_) => return Some(false),
+    };
     let sha: [u8; 32] = Sha256::digest(&bytes).into();
     let own = jobs.own.is_own(p, bytes.len() as u64, sha, now_ms());
     if own {
@@ -464,8 +464,9 @@ fn on_xmp(jobs: &Jobs, p: &Path) {
         p.parent(),
         p.file_name()
             .and_then(|n| n.to_str())
-            .and_then(|n| n.strip_suffix(".xmp").or_else(|| n.strip_suffix(".XMP")))
-            .filter(|s| !s.is_empty()),
+            .and_then(|n| n.rsplit_once('.'))
+            .filter(|(s, ext)| !s.is_empty() && ext.eq_ignore_ascii_case("xmp"))
+            .map(|(s, _)| s),
     ) else {
         return;
     };

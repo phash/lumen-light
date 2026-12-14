@@ -153,6 +153,7 @@ pub fn run(args: cli::Args, env: lifecycle::StartEnv) -> eframe::Result {
                 file_dialog: Some(Box::new(open_ui::RfdDialog::new(cc))),
                 restarted: env.restarted,
                 restart_at: env.restart_at,
+                restart_view: env.restart_view,
                 diag: env.diag,
                 catalog,
                 reveal: Some(Arc::new(open_ui::SystemReveal)),

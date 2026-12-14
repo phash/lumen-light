@@ -22,6 +22,11 @@ gate() {
 }
 
 desktop_ci() {
+    # Ohne Debuginfo und Inkrement: target/debug ~2,4 GB statt ~20 GB (geteilte testbox-Platte;
+    # der tb-ci-Lauf auf 52012c1 lief daran voll). Prueft dasselbe.
+    export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
+    export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}"
+    export CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}"
     # LibRaw kommt als Submodule; ein frischer Clone (tb-ci) hat es noch nicht.
     if [ ! -f "$ROOT/desktop/crates/libraw-sys/vendor/LibRaw/libraw/libraw.h" ]; then
         git -C "$ROOT" submodule update --init || return 1
@@ -36,6 +41,8 @@ desktop_ci() {
     bash "$ROOT/scripts/fetch-test-images.sh" || return 1
     # Web-Test-IDs der Bibliothek (N6 Task 15): eingecheckte Liste gegen frontend/src.
     bash "$ROOT/desktop/scripts/web-testids.sh" --check || return 1
+    # Aufraeum-Test von n6-loopfs.sh mit Fake-sudo/-mount (Review r2 EXPORTBENCH-4), ohne Root.
+    (cd "$ROOT/desktop" && bash scripts/n6-loopfs-test.sh) || return 1
     LUMEN_REQUIRE_FIXTURES=1 make -C "$ROOT/desktop" ci || return 1
     # Leistungs-Gate (Ruling 12, Profil testbox = UHD 630); fehlt die Datei, ist das Gate rot.
     # Ein rotes Frame-Gate wird einmal wiederholt und zaehlt nur rot, wenn auch die
@@ -47,10 +54,26 @@ desktop_ci() {
         # Katalog-Gates G1-G10 (N6 Task 21), --quick: G5 mit 1 000 Bildern; Bench-Daten
         # unter ~/work/lumen-bench-data (idempotent, nie tmpfs), lumen-bench startet das
         # Release-Binary lumen je App-Phase (LUMEN_DIAG=library, ohne Fenster).
+        # Ergebnisdatei per mktemp (parallele tb-ci-Laeufe, Review r1 EB-9), danach weg.
         bash "$ROOT/desktop/scripts/catalog-corpus.sh" || return 1
+        local katalog_json
+        katalog_json="$(mktemp "${TMPDIR:-/tmp}/lumen-catalog-bench.XXXXXXXX.json")" || return 1
         (cd "$ROOT/desktop" && cargo build --release -p lumen -p lumen-bench &&
             cargo run --release -p lumen-bench -- catalog --gate testbox --quick \
-                --out /tmp/lumen-catalog-bench.json) || return 1
+                --out "$katalog_json")
+        local rc=$?
+        rm -f "$katalog_json"
+        [ "$rc" -eq 0 ] || return 1
+        # Kamera-Import und Export gegen ein echtes volles Dateisystem (Loop-ext4, sudo;
+        # Review r1 EB-11, r2 EXPORTBENCH-5): `platte_voll*` duerfen hier nicht SKIPpen.
+        (cd "$ROOT/desktop" && bash scripts/n6-card-tests.sh) || return 1
+        # Haertung der ausgelieferten Binary (Review r2 RAW-4, RAW-8-Rest): LibRaw mit
+        # Stack-Schutz und _FORTIFY_SOURCE, geprueft an den gelinkten Symbolen.
+        local syms
+        syms="$(readelf -Ws "$ROOT/desktop/target/release/lumen")" || return 1
+        grep -q '__stack_chk_fail' <<<"$syms" &&
+            grep -qE '__(memcpy|memmove|memset|sprintf|snprintf|vsnprintf|fprintf|strcpy|strncpy|strcat|fread)_chk' <<<"$syms" ||
+            { echo "lumen: Haertung fehlt (readelf: __stack_chk_fail / __*_chk)" >&2; return 1; }
     fi
 }
 

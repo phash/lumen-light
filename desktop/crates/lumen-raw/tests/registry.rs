@@ -12,8 +12,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use image::{DynamicImage, GrayImage, ImageBuffer, ImageFormat, Rgb, RgbImage, RgbaImage};
 use lumen_raw::{
     Claim, DecodeMode, Decoder, DecoderRegistry, HE_UNSUPPORTED_MESSAGE, ImageSink, LibRawDecoder,
-    MAX_EDGE, MAX_IMAGE_PIXELS, PixelFormat, RawCompression, RawError, RawMeta, RawSource,
-    Rgb16Image, TaskCx, check_answer, decode_preview_rgba8, jpeg_previews, pick_preview, testutil,
+    MAX_EDGE, MAX_IMAGE_PIXELS, OrientedPreview, PixelFormat, RawCompression, RawError, RawMeta,
+    RawSource, Rgb16Image, TaskCx, check_answer, decode_preview_rgba8, jpeg_previews, pick_preview,
+    testutil,
 };
 use tiff_builder::{Ifd, Wert, tiff};
 
@@ -510,4 +511,181 @@ fn vorschau_hochformat_gedreht() {
     let (w, h, rgba) = decode_preview_rgba8(&p).expect("Vorschau dekodiert");
     assert_eq!((w, h), (p.height, p.width), "gedreht");
     assert_eq!(rgba.len(), w as usize * h as usize * 4);
+}
+
+/// Review r1 RAW-1: eine PEF/SRW/NRW-Quelle mit TIFF-Kopf geht an LibRaw.
+#[test]
+fn pef_srw_nrw_gehen_an_libraw() {
+    let reg = DecoderRegistry::with_builtin();
+    for (name, kopf) in [
+        ("x.pef", b"MM\0*\0\0\0\x08".to_vec()),
+        ("x.SRW", b"II*\0\x08\0\0\0".to_vec()),
+        ("x.nrw", b"II*\0\x08\0\0\0".to_vec()),
+    ] {
+        let mut daten = kopf;
+        daten.resize(64, 0);
+        assert_eq!(
+            reg.__candidates(&RawSource::from_bytes(name, daten)),
+            ["libraw"],
+            "{name}"
+        );
+    }
+}
+
+/// Review r1 RAW-4: IFD0-Orientierung auch bei ORF- und RW2-Kopf.
+#[test]
+fn ifd0_orientierung_bei_orf_und_rw2_kopf() {
+    for (kopf, le) in [
+        (b"IIRO", true),
+        (b"IIRS", true),
+        (b"IIU\0", true),
+        (b"MMOR", false),
+    ] {
+        let mut t = tiff(le, &Ifd::neu(vec![(0x0112, Wert::Short(6))]));
+        t[..4].copy_from_slice(kopf);
+        assert_eq!(
+            lumen_raw::__ifd0_orientation(&t),
+            Some(6),
+            "{}",
+            String::from_utf8_lossy(kopf)
+        );
+    }
+}
+
+/// Nur ein JPEG-Kopf (SOI, SOF0, SOS) mit den gegebenen Massen, ein paar
+/// Bytes Muell als Scan: ein Decoder, der es versucht, scheitert oder
+/// allokiert das volle Bild.
+fn jpeg_kopf(w: u16, h: u16, komponenten: u8) -> Vec<u8> {
+    let mut j = vec![0xFF, 0xD8, 0xFF, 0xC0];
+    let len = 8 + 3 * u16::from(komponenten);
+    j.extend_from_slice(&len.to_be_bytes());
+    j.push(8);
+    j.extend_from_slice(&h.to_be_bytes());
+    j.extend_from_slice(&w.to_be_bytes());
+    j.push(komponenten);
+    for k in 1..=komponenten {
+        j.extend_from_slice(&[k, 0x11, 0]);
+    }
+    j.extend_from_slice(&[0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 0x3F, 0]);
+    j.extend_from_slice(&[0x55; 4096]);
+    j.extend_from_slice(&[0xFF, 0xD9]);
+    j
+}
+
+/// Review r2 RAW-2: eine Vorschau ueber MAX_PREVIEW_PIXELS (Kanten unter
+/// MAX_EDGE) wird vor dem Decode abgelehnt, schnell.
+#[test]
+fn vorschau_bombe_abgelehnt() {
+    use lumen_raw::{EmbeddedPreview, MAX_PREVIEW_PIXELS};
+    for (w, h, k) in [
+        (16384u16, 12000u16, 3u8),
+        (13000, 13000, 3),
+        (16384, 16384, 1),
+    ] {
+        assert!(u64::from(w) * u64::from(h) > MAX_PREVIEW_PIXELS);
+        let p = EmbeddedPreview {
+            width: u32::from(w),
+            height: u32::from(h),
+            orientation: 6,
+            jpeg: jpeg_kopf(w, h, k),
+        };
+        let t = std::time::Instant::now();
+        let res = decode_preview_rgba8(&p);
+        let ms = t.elapsed().as_millis();
+        assert!(
+            matches!(res, Err(RawError::TooLarge { .. })),
+            "{w}x{h}: {:?}",
+            res.map(|(w, h, _)| (w, h))
+        );
+        // Abgelehnt vor jedem Decode (die Zeit deckt eine Allokation in
+        // Bildgroesse auf; VmHWM ist in diesem Binary nicht aussagekraeftig,
+        // andere Tests dekodieren parallel).
+        assert!(ms < 100, "{w}x{h}: {ms} ms");
+    }
+}
+
+/// Liefert eine Vorschau ohne EXIF und eine eigene Orientierung (wie LibRaw
+/// `sizes.flip` bei CR3/RAF).
+struct OrientierungsDecoder {
+    jpeg: Vec<u8>,
+}
+
+impl Decoder for OrientierungsDecoder {
+    fn id(&self) -> &str {
+        "orientierung"
+    }
+
+    fn probe(&self, _head: &[u8], _ext: &str) -> Claim {
+        Claim::Primary
+    }
+
+    fn embedded_preview(
+        &self,
+        _src: &RawSource,
+        _min_long_edge: u32,
+    ) -> Result<Option<Vec<u8>>, RawError> {
+        Ok(Some(self.jpeg.clone()))
+    }
+
+    fn embedded_preview_oriented(
+        &self,
+        _src: &RawSource,
+        _min_long_edge: u32,
+    ) -> Result<Option<OrientedPreview>, RawError> {
+        Ok(Some((self.jpeg.clone(), Some(6))))
+    }
+
+    fn decode(
+        &self,
+        _src: &RawSource,
+        _mode: DecodeMode,
+        _cx: &TaskCx,
+        _out: &mut dyn ImageSink,
+    ) -> Result<RawMeta, RawError> {
+        Err(RawError::Unsupported {
+            detail: "test".to_owned(),
+        })
+    }
+}
+
+/// Review r2 RAW-6: die Orientierung, die der Decoder mit der Vorschau
+/// liefert, kommt an, wenn weder IFD0 noch das JPEG eine tragen.
+#[test]
+fn vorschau_orientierung_aus_decoder() {
+    let mut jpeg = Vec::new();
+    DynamicImage::ImageRgb8(gestreift(8, 4))
+        .write_to(&mut std::io::Cursor::new(&mut jpeg), ImageFormat::Jpeg)
+        .expect("JPEG");
+    let mut reg = DecoderRegistry::with_builtin();
+    reg.register(Arc::new(OrientierungsDecoder { jpeg }), 100);
+    let p = reg
+        .embedded_preview(&unbekannte_quelle(), 0)
+        .expect("Vorschau")
+        .expect("Vorschau vorhanden");
+    assert_eq!((p.width, p.height, p.orientation), (8, 4, 6));
+    let (w, h, _) = decode_preview_rgba8(&p).expect("dekodiert");
+    assert_eq!((w, h), (4, 8), "gedreht");
+}
+
+/// Review r2 RAW-6: eine CR3-Vorschau (LibRaw `unpack_thumb`, Orientierung
+/// aus `sizes.flip`) oeffnet LibRaw genau einmal.
+#[test]
+fn cr3_vorschau_eine_libraw_oeffnung() {
+    use lumen_raw::__libraw_opens_on_this_thread;
+    let Some(path) = testutil::fixture("Canon_EOS_R.CR3") else {
+        assert!(!testutil::require_fixtures(), "Canon_EOS_R.CR3 fehlt");
+        return;
+    };
+    let src = RawSource::open(&path).expect("oeffnen");
+    let vorher = __libraw_opens_on_this_thread();
+    let p = DecoderRegistry::with_builtin()
+        .embedded_preview(&src, 0)
+        .expect("Vorschau")
+        .expect("Vorschau vorhanden");
+    assert!((1..=8).contains(&p.orientation));
+    assert_eq!(
+        __libraw_opens_on_this_thread() - vorher,
+        1,
+        "LibRaw-Oeffnungen"
+    );
 }

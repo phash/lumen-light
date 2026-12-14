@@ -795,3 +795,155 @@ fn bindung_9_im_layout() {
     let fehler = pollster::block_on(scope.pop());
     assert!(fehler.is_none(), "wgpu-Validierungsfehler: {fehler:?}");
 }
+
+/// Review r1 GPU-4: Quelle am Texturlimit mit Schaerfen: der um 4 Texel
+/// groessere Detail-Cache ergibt `TextureTooLarge` statt eines
+/// unbehandelten Validierungsfehlers (Panik im Standard-Handler).
+#[test]
+fn detail_cache_am_texturlimit() {
+    use lumen_core::adjustments::Adjustments;
+    use lumen_gpu::GpuError;
+    let gpu = gpu_fuer_test();
+    let max = gpu.limits.max_texture_dimension_2d;
+    let img = Rgb16Image {
+        width: max - 1,
+        height: 4,
+        data: vec![0x6000; (max as usize - 1) * 4 * 3],
+    };
+    let src = hochladen(gpu, &img);
+    let mut a = Adjustments::new_image();
+    a.sharpness = 0.5;
+    let p = DevelopParams::from_adjustments(&a);
+    let dev = Developer::new_lazy(gpu, FORMAT);
+    let size = output_size(img.width, img.height, &p);
+    let r = dev.render(gpu, &src, &p, &ziel(gpu, size), size);
+    assert!(
+        matches!(r, Err(GpuError::TextureTooLarge { .. })),
+        "gecacht: {r:?}"
+    );
+    let r = dev.render_uncached(gpu, &src, &p, size, &mut |cmd, _| {
+        gpu.queue.submit([cmd]);
+        None
+    });
+    assert!(
+        matches!(r, Err(GpuError::TextureTooLarge { .. })),
+        "frisch: {:?}",
+        r.err()
+    );
+}
+
+/// Review r1 GPU-1: scheitert die Anlage des Detail-Caches bzw. der
+/// Masken-Wirkung, kommt `OutOfMemory`, die Caches sind leer und der
+/// naechste Render gelingt.
+#[test]
+fn detail_oom_meldet_out_of_memory() {
+    use lumen_core::adjustments::Adjustments;
+    use lumen_core::mask::{
+        LocalAdjustments, MaskId, MaskInstance, MaskShape, PointUv, RadialMask,
+    };
+    use lumen_gpu::GpuError;
+    let gpu = gpu_fuer_test();
+    let img = box_downscale(&golden_bild(), 256);
+    let src = hochladen(gpu, &img);
+    let mut a = Adjustments::new_image();
+    a.sharpness = 0.5;
+    let maske = MaskInstance {
+        id: MaskId("m0".into()),
+        shape: MaskShape::Radial(RadialMask {
+            center: PointUv { u: 0.5, v: 0.5 },
+            rx: 0.3,
+            ry: 0.2,
+            feather: 0.4,
+        }),
+        local_adj: LocalAdjustments {
+            exposure: 0.5,
+            ..LocalAdjustments::default()
+        },
+    };
+    let p = DevelopParams::from_adjustments(&a).with_masks(vec![maske]);
+    let size = output_size(img.width, img.height, &p);
+    let t = ziel(gpu, size);
+    let dev = entwickler(gpu);
+    // Die erste Anlage (Masken-Wirkung, vor dem Detail-Cache) scheitert.
+    dev.__fail_next_alloc(1);
+    let r = dev.render(gpu, &src, &p, &t, size);
+    assert!(matches!(r, Err(GpuError::OutOfMemory(_))), "{r:?}");
+    assert_eq!(dev.__detail_cache_entries(), 0);
+    assert_eq!(dev.__mask_effect_entries(), 0);
+    // Ohne Haken: beide Caches gefuellt.
+    let r = dev.render(gpu, &src, &p, &t, size);
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(
+        (dev.__detail_cache_entries(), dev.__mask_effect_entries()),
+        (1, 1)
+    );
+    // Neue Quelle ohne Masken: die Anlage des Detail-Caches scheitert.
+    let p2 = p.clone().with_masks(vec![]);
+    let src2 = hochladen(gpu, &img);
+    dev.__fail_next_alloc(1);
+    let r = dev.render(gpu, &src2, &p2, &t, size);
+    assert!(matches!(r, Err(GpuError::OutOfMemory(_))), "{r:?}");
+    assert_eq!(dev.__detail_cache_entries(), 0, "geleert");
+    // Danach wieder normal.
+    dev.render(gpu, &src2, &p2, &t, size)
+        .expect("Render nach OOM");
+    gpu.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .expect("poll");
+}
+
+/// Review r2 GPU-3: das Texturlimit des Detail-Caches wird vor jeder
+/// anderen Anlage geprueft; `TextureTooLarge` laesst gueltige Eintraege
+/// anderer Groessen stehen und legt keine Masken-Wirkung an.
+#[test]
+fn texturlimit_vor_anlagen() {
+    use lumen_core::adjustments::Adjustments;
+    use lumen_core::mask::{
+        LocalAdjustments, MaskId, MaskInstance, MaskShape, PointUv, RadialMask,
+    };
+    use lumen_gpu::GpuError;
+    let gpu = gpu_fuer_test();
+    let maske = MaskInstance {
+        id: MaskId("m0".into()),
+        shape: MaskShape::Radial(RadialMask {
+            center: PointUv { u: 0.5, v: 0.5 },
+            rx: 0.3,
+            ry: 0.2,
+            feather: 0.4,
+        }),
+        local_adj: LocalAdjustments {
+            exposure: 0.5,
+            ..LocalAdjustments::default()
+        },
+    };
+    let dev = entwickler(gpu);
+    // Kleine Quelle nur mit Maske: ein Eintrag der Masken-Wirkung.
+    let klein = box_downscale(&golden_bild(), 256);
+    let src_klein = hochladen(gpu, &klein);
+    let p_klein =
+        DevelopParams::from_adjustments(&Adjustments::new_image()).with_masks(vec![maske.clone()]);
+    let size = output_size(klein.width, klein.height, &p_klein);
+    dev.render(gpu, &src_klein, &p_klein, &ziel(gpu, size), size)
+        .expect("kleiner Render");
+    assert_eq!(dev.__mask_effect_entries(), 1);
+    let passes = dev.__mask_passes();
+    // Quelle am Texturlimit mit Maske und Schaerfen.
+    let max = gpu.limits.max_texture_dimension_2d;
+    let gross = Rgb16Image {
+        width: max - 1,
+        height: 4,
+        data: vec![0x6000; (max as usize - 1) * 4 * 3],
+    };
+    let src_gross = hochladen(gpu, &gross);
+    let mut a = Adjustments::new_image();
+    a.sharpness = 0.5;
+    let p = DevelopParams::from_adjustments(&a).with_masks(vec![maske]);
+    let size = output_size(gross.width, gross.height, &p);
+    let r = dev.render(gpu, &src_gross, &p, &ziel(gpu, size), size);
+    assert!(matches!(r, Err(GpuError::TextureTooLarge { .. })), "{r:?}");
+    assert_eq!(dev.__mask_effect_entries(), 1, "gueltiger Eintrag bleibt");
+    assert_eq!(dev.__mask_passes(), passes, "keine neue Masken-Wirkung");
+    gpu.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .expect("poll");
+}

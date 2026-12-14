@@ -169,6 +169,10 @@ pub enum WriteOutcome {
     },
     /// Die Datei ist jetzt neuer bzw. nicht lesbar: nie mehr schreiben.
     Blocked(Block),
+    /// Stand ungueltig (`WriteError::Invalid`, CORE-2): nichts geschrieben,
+    /// keine Wiederholung mit demselben Stand; erst eine neue Aenderung
+    /// wird wieder geschrieben.
+    Invalid,
 }
 
 /// Stand der Schreibauftraege beim Beenden (`AutosaveQueue::quit_progress`).
@@ -222,6 +226,9 @@ pub struct Autosave {
     retry_at: Option<Millis>,
     /// Reihenfolgenummer des letzten Fehlers (fuer „neuester Fehler“).
     failed: Option<u64>,
+    /// Bytes eines vom Schreiber als ungueltig abgelehnten Standes: dieser
+    /// Stand wird nie wiederholt (CORE-2, Review r2).
+    invalid: Option<Vec<u8>>,
     /// Das Bild ist offen (eine offene Frage bleibt nur dann offen).
     open: bool,
     /// Liegt auf einem Karten-Volume: nur Ausweichordner (N6 A47).
@@ -257,6 +264,7 @@ impl Autosave {
             failures: 0,
             retry_at: None,
             failed: None,
+            invalid: None,
             open: true,
             fallback_only: false,
         };
@@ -265,11 +273,13 @@ impl Autosave {
     }
 
     /// Ergebnis eines (erneuten) Lesens uebernehmen; laufende Arbeit bleibt.
+    /// Eine schon bestehende `.bak`-Pflicht bleibt bis zum ersten
+    /// erfolgreichen Schreiben (eine Wiederholung kann sonst vor dem neuen
+    /// Fingerabdruck ohne Sicherung schreiben).
     fn reload(&mut self, info: LoadInfo) {
         self.size = info.size;
         self.expected = info.disk;
         self.sidecar_fp = None;
-        self.backup_before_first_write = false;
         self.open = true;
         self.blocked = match info.kind {
             LoadKind::Newer => Some(Block::Newer),
@@ -277,7 +287,15 @@ impl Autosave {
             _ => None,
         };
         match info.kind {
-            LoadKind::Matching(fp) => self.sidecar_fp = Some(fp),
+            LoadKind::Matching(fp) => {
+                // Fingerabdruck des Fotos schon bekannt (wieder geoeffnet):
+                // sofort vergleichen; die Frage kommt wie bisher mit dem
+                // Fingerabdruck der neuen Ladung.
+                if self.fingerprint.is_some_and(|f| f != fp) {
+                    self.backup_before_first_write = true;
+                }
+                self.sidecar_fp = Some(fp);
+            }
             LoadKind::OtherImage | LoadKind::Corrupt => self.backup_before_first_write = true,
             _ => {}
         }
@@ -421,8 +439,11 @@ impl Autosave {
         self.changed_at = None;
         self.now_due = false;
         // Ohne Fingerabdruck kann es keinen Auftrag geben; der ungespeicherte
-        // Stand bleibt fuer den Speicherstatus stehen.
-        self.blocked = Some(Block::AwaitingFingerprint);
+        // Stand bleibt fuer den Speicherstatus stehen. „Nie schreiben“
+        // (neuere Version, unlesbar) bleibt.
+        if matches!(self.blocked, None | Some(Block::AwaitingFingerprint)) {
+            self.blocked = Some(Block::AwaitingFingerprint);
+        }
     }
 
     /// „Trotzdem behalten“: alte Datei sichern, dann sofort schreiben.
@@ -489,7 +510,9 @@ impl Autosave {
                 file_name: self.file_name.clone(),
             };
         }
-        if self.unsaved() && self.blocked.is_none() {
+        // Ohne Fingerabdruck kann der Hash noch kommen (danach schreibt
+        // `due`); scheitert er, setzt `on_hash_missing` den Fehler.
+        if self.unsaved() && matches!(self.blocked, None | Some(Block::AwaitingFingerprint)) {
             return QuitProgress::Waiting {
                 file_name: self.file_name.clone(),
             };
@@ -500,6 +523,9 @@ impl Autosave {
     /// Frist, ab der `due` einen Auftrag liefert.
     pub fn next_deadline(&self) -> Option<Millis> {
         if self.in_flight.is_some() || self.blocked.is_some() {
+            return None;
+        }
+        if self.invalid.as_deref() == Some(self.latest_bytes.as_slice()) {
             return None;
         }
         if let Some(t) = self.retry_at {
@@ -568,9 +594,22 @@ impl Autosave {
                 self.failures = 0;
                 self.retry_at = None;
                 self.failed = None;
+                self.invalid = None;
                 WriteOutcome::Saved
             }
             Err(WriteError::Conflict { current }) => self.on_conflict(current),
+            Err(WriteError::Invalid(e)) => {
+                // Gleicher Stand scheitert immer wieder: nie wiederholen,
+                // aber als Fehler melden (Speicherstatus, Beenden).
+                eprintln!(
+                    "lumen: Begleitdatei {} nicht geschrieben: {e}",
+                    self.photo.display()
+                );
+                self.invalid = Some(written);
+                self.retry_at = None;
+                self.failed = Some(self.tickets.next());
+                WriteOutcome::Invalid
+            }
             Err(_) => {
                 self.failures += 1;
                 let i = (self.failures - 1).min(RETRY_MS.len() - 1);

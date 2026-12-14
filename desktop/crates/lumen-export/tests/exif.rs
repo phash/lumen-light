@@ -176,3 +176,38 @@ fn icc_groesse_stimmt() {
     let n = u32::from_be_bytes(SRGB_ICC[0..4].try_into().unwrap());
     assert_eq!(n as usize, SRGB_ICC.len());
 }
+
+/// EB-5: leere Make/Model fehlen in IFD0.
+#[test]
+fn leere_kamera_fehlt() {
+    let m = ExportMeta {
+        make: String::new(),
+        model: String::new(),
+        ..meta()
+    };
+    let e = lesen(&m);
+    assert!(e.get_field(Tag::Make, In::PRIMARY).is_none());
+    assert!(e.get_field(Tag::Model, In::PRIMARY).is_none());
+    assert_eq!(text(&e, Tag::Software), "Lumen 0.1.0");
+}
+
+/// EB-6: ISO ueber 65 535 als ISOSpeed (LONG) mit SensitivityType 3.
+#[test]
+fn iso_ueber_short() {
+    let m = ExportMeta {
+        iso: Some(102_400),
+        ..meta()
+    };
+    let e = lesen(&m);
+    let iso = e.get_field(Tag::ISOSpeed, In::PRIMARY).expect("ISOSpeed");
+    assert_eq!(iso.value.get_uint(0), Some(102_400));
+    let st = e.get_field(Tag::SensitivityType, In::PRIMARY).unwrap();
+    assert_eq!(st.value.get_uint(0), Some(3));
+    let ps = e
+        .get_field(Tag::PhotographicSensitivity, In::PRIMARY)
+        .unwrap();
+    assert_eq!(ps.value.get_uint(0), Some(65_535));
+    // Bis 65 535 keine Zusatzfelder.
+    let e = lesen(&meta());
+    assert!(e.get_field(Tag::ISOSpeed, In::PRIMARY).is_none());
+}

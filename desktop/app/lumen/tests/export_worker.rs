@@ -594,3 +594,93 @@ fn fester_ordner_fehlt_nicht_angelegt() {
     assert_eq!(fehler(&ev)[0].1, ExportError::TargetMissing(ziel));
     assert!(!tmp.join("usb").exists());
 }
+
+/// EB-2: ein im Editor offenes Bild, dessen Laufwerk ausgehaengt ist, legt
+/// mit „Neben dem Original“ keine Ordnerkette an.
+#[test]
+fn live_bild_offline_legt_nichts_an() {
+    let tmp = TempDir::new("export-live-offline");
+    let a = tmp.join("ausgehaengt/2026/a.jpg");
+    let bild = Arc::new(lumen_raw::Rgb16Image {
+        width: 32,
+        height: 24,
+        data: vec![30_000; 32 * 24 * 3],
+    });
+    let item = ExportItem {
+        path: a.clone(),
+        catalog: None,
+        live: Some((
+            EditorState::new().to_edit_state(),
+            bild,
+            None,
+            lumen_raw::RawMeta::default(),
+        )),
+        state: None,
+    };
+    let w = worker();
+    let job = w.start(vec![item], opts(Target::BesideOriginal));
+    let ev = bis_fertig(&w, job);
+    assert_eq!(fehler(&ev), vec![(a, ExportError::Offline)]);
+    assert!(!tmp.join("ausgehaengt").exists());
+}
+
+/// R2-EXPORTBENCH-2: Original direkt in der Wurzel eines festen
+/// Mountpunkts, Laufwerk abgezogen: der leere Mountpunkt besteht, das
+/// Original nicht. Kein `Export/` auf der Systemplatte.
+#[test]
+fn live_bild_wurzel_offline_legt_nichts_an() {
+    let tmp = TempDir::new("export-live-wurzel");
+    let a = tmp.join("a.jpg");
+    let bild = Arc::new(lumen_raw::Rgb16Image {
+        width: 32,
+        height: 24,
+        data: vec![30_000; 32 * 24 * 3],
+    });
+    let item = ExportItem {
+        path: a.clone(),
+        catalog: None,
+        live: Some((
+            EditorState::new().to_edit_state(),
+            bild,
+            None,
+            lumen_raw::RawMeta::default(),
+        )),
+        state: None,
+    };
+    let w = worker();
+    let job = w.start(vec![item], opts(Target::BesideOriginal));
+    let ev = bis_fertig(&w, job);
+    assert_eq!(fehler(&ev), vec![(a, ExportError::Offline)]);
+    assert!(!tmp.join("Export").exists());
+}
+
+/// EB-12: fester Zielordner auf der Karte (direkt bzw. ueber Symlink): der
+/// Worker lehnt ab, die Karte bleibt unveraendert.
+#[test]
+fn fester_ordner_auf_karte_abgelehnt() {
+    let tmp = TempDir::new("export-karte-fest");
+    let karte = tmp.join("KARTE");
+    std::fs::create_dir_all(karte.join("DCIM")).unwrap();
+    let a = jpeg_nach(&tmp.join("platte/a.jpg"));
+    let w = worker();
+    w.set_card_roots(vec![karte.clone()]);
+    let job = w.start(
+        vec![ExportItem::file(a.clone())],
+        opts(Target::Folder(karte.join("DCIM"))),
+    );
+    let ev = bis_fertig(&w, job);
+    assert_eq!(fehler(&ev), vec![(a.clone(), ExportError::OnCard)]);
+    assert!(dateien(&karte.join("DCIM")).is_empty());
+    #[cfg(unix)]
+    {
+        let link = tmp.join("link");
+        std::os::unix::fs::symlink(karte.join("DCIM"), &link).unwrap();
+        let job = w.start(
+            vec![ExportItem::file(a.clone())],
+            opts(Target::Folder(link)),
+        );
+        let ev = bis_fertig(&w, job);
+        assert_eq!(fehler(&ev), vec![(a, ExportError::OnCard)]);
+        assert!(dateien(&karte.join("DCIM")).is_empty());
+    }
+}

@@ -283,6 +283,88 @@ pub fn dedupe_identities(vols: &[VolumeInfo]) -> Vec<VolumeInfo> {
     out
 }
 
+/// Geraetenummer des Dateisystems, auf dem `path` laut mountinfo liegt:
+/// der laengste Einhaengepunkt, der `path` enthaelt (bei gleichem der
+/// spaetere, er verdeckt den frueheren). Reine Funktion, kein Dateizugriff.
+pub fn dev_from_mountinfo(entries: &[MountEntry], path: &Path) -> Option<u64> {
+    let mut best: Option<&MountEntry> = None;
+    for e in entries {
+        if !path.starts_with(&e.mount_point) {
+            continue;
+        }
+        let len = e.mount_point.components().count();
+        if best.is_none_or(|b| len >= b.mount_point.components().count()) {
+            best = Some(e);
+        }
+    }
+    best.map(|e| (u64::from(e.dev.0) << 32) | u64::from(e.dev.1))
+}
+
+#[cfg(target_os = "linux")]
+fn mountinfo_entries() -> Option<Vec<MountEntry>> {
+    std::fs::read_to_string("/proc/self/mountinfo")
+        .ok()
+        .map(|t| parse_mountinfo(&t))
+}
+
+/// `st_dev` per `stat` (nur Unix ausserhalb Linux, nie fuer Netz-Volumes).
+#[cfg(all(unix, not(target_os = "linux")))]
+fn stat_dev(p: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    #[cfg(test)]
+    tests::STATS.with(|s| s.borrow_mut().push(p.to_path_buf()));
+    std::fs::metadata(p).ok().map(|m| m.dev())
+}
+
+/// Geraetenummern der Einhaengepunkte beim Volume-Scan. Nie ein `stat` auf
+/// ein Netz-Volume (ein haengender `hard`-NFS-Mount hielte `lumen-volumes`
+/// fest, R2-CATALOGA-1): Linux liest nur mountinfo, andere Unix-Systeme
+/// lassen Netz-Volumes aus. Windows: leer (dort verschwindet ein
+/// ausgehaengtes Laufwerk samt Pfad).
+pub(crate) fn mount_dev_table(vols: &[VolumeInfo]) -> HashMap<PathBuf, u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let Some(entries) = mountinfo_entries() else {
+            return HashMap::new();
+        };
+        vols.iter()
+            .filter_map(|v| {
+                dev_from_mountinfo(&entries, &v.mount_path).map(|d| (v.mount_path.clone(), d))
+            })
+            .collect()
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        vols.iter()
+            .filter(|v| v.kind != VolumeKind::Network)
+            .filter_map(|v| stat_dev(&v.mount_path).map(|d| (v.mount_path.clone(), d)))
+            .collect()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = vols;
+        HashMap::new()
+    }
+}
+
+/// Aktuelle Geraetenummer am Einhaengepunkt (Gegenstueck zu
+/// `mount_dev_table`; Linux nur mountinfo, kein `stat`).
+pub(crate) fn mount_dev_now(p: &Path) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        dev_from_mountinfo(&mountinfo_entries()?, p)
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        stat_dev(p)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = p;
+        None
+    }
+}
+
 /// Auftraege an `lumen-volumes`.
 pub(crate) enum VolCmd {
     Dismiss(CardId),
@@ -313,6 +395,10 @@ pub(crate) struct VolumeWatch {
     /// Gemeinsame Kartenliste (Kamera-Import, `Jobs::cards`); vor jedem
     /// `CardDetected`/`CardGone` aktualisiert.
     shared: Arc<Mutex<Vec<CardInfo>>>,
+    /// Gemeinsame Volume-Liste (Schreibsperre auf Karten, `Jobs::card_vols`).
+    shared_vols: Arc<Mutex<Option<Vec<VolumeInfo>>>>,
+    /// Geraetenummer je Einhaengepunkt (`Jobs::mount_devs`).
+    shared_devs: Arc<Mutex<HashMap<PathBuf, u64>>>,
 }
 
 impl VolumeWatch {
@@ -322,8 +408,12 @@ impl VolumeWatch {
         sink: Sink,
         writer: Sender<CatalogCmd>,
         shared: Arc<Mutex<Vec<CardInfo>>>,
+        shared_vols: Arc<Mutex<Option<Vec<VolumeInfo>>>>,
+        shared_devs: Arc<Mutex<HashMap<PathBuf, u64>>>,
     ) -> Self {
         Self {
+            shared_vols,
+            shared_devs,
             source,
             card_roots,
             sink,
@@ -374,6 +464,21 @@ impl VolumeWatch {
             Some(roots) => cards_from_roots(roots),
             None => self.source.cards(&vols),
         };
+        // Kartenliste vor der Volume-Liste: wer eine Volume-Liste sieht,
+        // sieht auch die Karten dieses Stands (Schreibsperre A47).
+        *self
+            .shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = cards.clone();
+        let devs = mount_dev_table(&vols);
+        *self
+            .shared_devs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = devs;
+        *self
+            .shared_vols
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(vols.clone());
         if self.last.as_ref() != Some(&vols) {
             // Writer beendet: Katalog wird geschlossen, nichts mehr zu tun.
             let _ = self.writer.send(CatalogCmd::Volumes(vols.clone()));
@@ -414,5 +519,103 @@ impl VolumeWatch {
             }
         }
         self.cards = next;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::sync::mpsc::channel;
+
+    thread_local! {
+        /// Pfade, auf die dieser Thread ein `stat` fuer die Geraetenummer
+        /// gemacht hat (nur Unix ausserhalb Linux; Linux macht keins).
+        pub(super) static STATS: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+    }
+
+    const MOUNTINFO: &str = "\
+22 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw
+40 22 0:52 / /mnt/nas rw,relatime shared:9 - nfs4 server:/export rw
+41 22 8:17 / /mnt/nasx rw,relatime shared:10 - ext4 /dev/sdb1 rw
+";
+
+    /// R2-CATALOGB-1: Geraetenummer aus mountinfo, ohne `stat`.
+    #[test]
+    fn mount_intact_aus_mountinfo() {
+        let e = parse_mountinfo(MOUNTINFO);
+        let nas = (u64::from(0u32) << 32) | 52;
+        let wurzel = (8u64 << 32) | 2;
+        assert_eq!(dev_from_mountinfo(&e, Path::new("/mnt/nas")), Some(nas));
+        assert_eq!(
+            dev_from_mountinfo(&e, Path::new("/mnt/nas/2026/a")),
+            Some(nas)
+        );
+        assert_eq!(
+            dev_from_mountinfo(&e, Path::new("/mnt/nasx")),
+            Some((8u64 << 32) | 17)
+        );
+        assert_eq!(dev_from_mountinfo(&e, Path::new("/home")), Some(wurzel));
+        // Ausgehaengt: der leere Ordner liegt auf der Wurzel.
+        let ohne: Vec<MountEntry> = e
+            .iter()
+            .filter(|m| m.mount_point != Path::new("/mnt/nas"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            dev_from_mountinfo(&ohne, Path::new("/mnt/nas")),
+            Some(wurzel)
+        );
+        // Darueber eingehaengt: der spaetere Eintrag gilt.
+        let mut doppelt = e.clone();
+        doppelt.push(MountEntry {
+            dev: (0, 99),
+            ..e[1].clone()
+        });
+        assert_eq!(
+            dev_from_mountinfo(&doppelt, Path::new("/mnt/nas")),
+            Some(99)
+        );
+    }
+
+    /// R2-CATALOGA-1: der Volume-Scan fasst ein Netz-Volume nie per `stat`
+    /// an (haengender `hard`-NFS-Mount).
+    #[test]
+    fn netz_volume_ohne_stat() {
+        let dir = std::env::temp_dir().join(format!("lumen-vol-netz-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vol = VolumeInfo {
+            identity: "net:server:/export".to_owned(),
+            kind: VolumeKind::Network,
+            is_card: false,
+            case_insensitive: false,
+            label: None,
+            mount_path: dir.clone(),
+        };
+        let (wtx, _wrx) = channel();
+        let (etx, _erx) = channel();
+        let devs = Arc::new(Mutex::new(HashMap::new()));
+        let mut w = VolumeWatch::new(
+            Box::new(FakeVolumes::new(vec![vol])),
+            None,
+            Sink::new(etx, Arc::new(|| {})),
+            wtx,
+            Arc::new(Mutex::new(Vec::new())),
+            Arc::new(Mutex::new(None)),
+            Arc::clone(&devs),
+        );
+        STATS.with(|s| s.borrow_mut().clear());
+        w.scan();
+        let gestatet = STATS.with(|s| s.borrow().clone());
+        assert!(gestatet.is_empty(), "{gestatet:?}");
+        // Gegenwert ohne Dateizugriff: Linux kennt die Geraetenummer aus
+        // mountinfo, also auch die Pruefung „noch eingehaengt“.
+        #[cfg(target_os = "linux")]
+        assert!(devs.lock().unwrap().contains_key(&dir));
+        assert!(STATS.with(|s| s.borrow().is_empty()));
+        let _ = mount_dev_now(&dir);
+        #[cfg(target_os = "linux")]
+        assert!(STATS.with(|s| s.borrow().is_empty()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

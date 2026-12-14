@@ -46,6 +46,18 @@ impl<'a> Handle<'a> {
                 detail: "leere Datei".to_owned(),
             });
         }
+        let handle = Self::init(half_size)?;
+        // SAFETY: Puffer lebt laut PhantomData mindestens so lange wie das Handle.
+        let code = unsafe {
+            sys::libraw_open_buffer(handle.ptr.as_ptr(), bytes.as_ptr().cast(), bytes.len())
+        };
+        handle.check(code, "open_buffer")?;
+        Ok(handle)
+    }
+
+    /// `libraw_init(0)` mit den Decode-Einstellungen, noch ohne Eingabe.
+    fn init(half_size: bool) -> Result<Self, RawError> {
+        OPENS.with(|n| n.set(n.get() + 1));
         // SAFETY: libraw_init allokiert ein neues Handle oder liefert NULL.
         let raw = unsafe { sys::libraw_init(0) };
         let ptr = NonNull::new(raw).ok_or(RawError::OutOfMemory)?;
@@ -64,11 +76,6 @@ impl<'a> Handle<'a> {
             params.no_auto_bright = 0;
             params.half_size = c_int::from(half_size);
         }
-        // SAFETY: Puffer lebt laut PhantomData mindestens so lange wie das Handle.
-        let code = unsafe {
-            sys::libraw_open_buffer(handle.ptr.as_ptr(), bytes.as_ptr().cast(), bytes.len())
-        };
-        handle.check(code, "open_buffer")?;
         Ok(handle)
     }
 
@@ -238,6 +245,23 @@ impl<'a> Handle<'a> {
     }
 }
 
+impl Handle<'static> {
+    /// `libraw_init(0)`, dann `libraw_open_file`: LibRaw liest die Datei
+    /// selbst ueber ein gepuffertes `FILE*` und nur die Stellen, die der
+    /// Kopf-Parser braucht. Kein mmap (eine gekuerzte Datei ergibt einen
+    /// Lesefehler statt SIGBUS) und keine Ganzkopie (Leistung, Review r2
+    /// perf). Nur fuer Kopf/Metadaten, nicht fuer den Decode (Ruling 18).
+    pub(crate) fn open_file(path: &CStr) -> Result<Self, RawError> {
+        let handle = Self::init(false)?;
+        // SAFETY: gueltiges Handle; `path` ist eine nullterminierte
+        // Zeichenkette, die LibRaw nur waehrend des Aufrufs liest (der
+        // Datenstrom oeffnet die Datei selbst und gehoert dem Handle).
+        let code = unsafe { sys::libraw_open_file(handle.ptr.as_ptr(), path.as_ptr()) };
+        handle.check(code, "open_file")?;
+        Ok(handle)
+    }
+}
+
 impl Drop for Handle<'_> {
     fn drop(&mut self) {
         // SAFETY: ptr stammt aus libraw_init und wird genau einmal freigegeben.
@@ -366,4 +390,16 @@ mod tests {
         };
         let _ = handle.error_for(sys::LIBRAW_SUCCESS, "test");
     }
+}
+
+thread_local! {
+    /// Anzahl `Handle::open` auf diesem Thread (Testhaken, Review r2 RAW-6).
+    static OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Nur fuer Tests: LibRaw-Oeffnungen (`Handle::open`) auf dem aufrufenden
+/// Thread.
+#[doc(hidden)]
+pub fn __libraw_opens_on_this_thread() -> usize {
+    OPENS.with(std::cell::Cell::get)
 }

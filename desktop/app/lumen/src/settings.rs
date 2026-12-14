@@ -11,7 +11,10 @@
 //! (zuletzt benutzte Export-Werte, Spec N8 „Dialog“). Unbekannte Schluessel
 //! bleiben erhalten (privater `toml::Table`, auch in den N6-Tabellen). Eine defekte Datei (kein TOML, oder ein bekannter Schluessel
 //! mit falschem Typ) ergibt Standardwerte plus Warnung fuer stderr; das
-//! naechste Schreiben ersetzt sie.
+//! naechste Schreiben ersetzt sie (vorher Kopie nach `settings.toml.bak`,
+//! Review r2 APPEDITOR-3; ungueltiges UTF-8 zaehlt als defekt). Eine nicht lesbare Datei (Rechte, E/A-Fehler,
+//! nicht `NotFound`) ergibt ebenfalls Standardwerte, wird in dieser Sitzung aber
+//! nie beschrieben (`load_checked`, Review r1 APPEDITOR-10).
 
 use std::collections::BTreeMap;
 use std::io;
@@ -630,17 +633,40 @@ impl Settings {
     /// Liest die Einstellungen. `None` oder fehlende Datei: Standard ohne
     /// Warnung. Unlesbar oder defekt: Standard plus Warnung fuer stderr.
     pub fn load(path: Option<&Path>) -> (Settings, Option<String>) {
+        let (s, w, _) = Settings::load_checked(path);
+        (s, w)
+    }
+
+    /// Wie `load`, dazu: darf die Datei in dieser Sitzung geschrieben
+    /// werden? `false` nur bei einem Lesefehler ausser `NotFound` (die
+    /// intakte Datei samt unbekannter Schluessel bliebe sonst nicht erhalten).
+    /// Ungueltiges UTF-8 (`InvalidData`) ist inhaltlich defekt, nicht
+    /// unlesbar: Standardwerte, Schreiben erlaubt (Review r2 APPEDITOR-3;
+    /// die App sichert vorher nach `.bak`).
+    pub fn load_checked(path: Option<&Path>) -> (Settings, Option<String>, bool) {
         let Some(path) = path else {
-            return (Settings::default(), None);
+            return (Settings::default(), None, true);
         };
         let text = match std::fs::read_to_string(path) {
             Ok(t) => t,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return (Settings::default(), None),
-            Err(e) => return (Settings::default(), Some(warning(path, &e.to_string()))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return (Settings::default(), None, true);
+            }
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                return (
+                    Settings::default(),
+                    Some(warning(path, &e.to_string())),
+                    true,
+                );
+            }
+            Err(e) => {
+                let w = warning_with(strings::SETTINGS_UNREADABLE_PREFIX, path, &e.to_string());
+                return (Settings::default(), Some(w), false);
+            }
         };
         match Settings::from_toml(&text) {
-            Ok(s) => (s, None),
-            Err(e) => (Settings::default(), Some(warning(path, &e))),
+            Ok(s) => (s, None, true),
+            Err(e) => (Settings::default(), Some(warning(path, &e)), true),
         }
     }
 
@@ -731,9 +757,13 @@ impl Settings {
 }
 
 fn warning(path: &Path, detail: &str) -> String {
+    warning_with(strings::SETTINGS_DEFECT_PREFIX, path, detail)
+}
+
+fn warning_with(prefix: &str, path: &Path, detail: &str) -> String {
     format!(
         "{}{}{}{}{}",
-        strings::SETTINGS_DEFECT_PREFIX,
+        prefix,
         path.display(),
         strings::DETAILS_PREFIX,
         detail,
@@ -741,15 +771,90 @@ fn warning(path: &Path, detail: &str) -> String {
     )
 }
 
+/// Zustand zwischen `SettingsWriter` und Thread `lumen-settings`.
+#[derive(Default)]
+struct Shared {
+    /// Abgegebener, noch nicht begonnener Stand (neuester gewinnt).
+    latest: Option<String>,
+    /// Der Thread schreibt gerade.
+    busy: bool,
+    /// Fehler des letzten Hintergrund-Schreibens (meldet `tick`).
+    err: Option<io::Error>,
+    writes: u64,
+    /// Vor dem ersten Schreiben die vorhandene Datei nach `.bak`.
+    backup: bool,
+    /// Writer weg: nach dem letzten Stand enden.
+    stop: bool,
+    /// Testhaken: Verzoegerung vor jedem Hintergrund-Schreiben.
+    delay_ms: u64,
+}
+
+type SharedPair = Arc<(std::sync::Mutex<Shared>, std::sync::Condvar)>;
+
+fn sperre(p: &SharedPair) -> std::sync::MutexGuard<'_, Shared> {
+    p.0.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Pfad der Sicherung einer defekten Datei.
+pub fn backup_path(path: &Path) -> PathBuf {
+    let mut n = path.as_os_str().to_owned();
+    n.push(".bak");
+    PathBuf::from(n)
+}
+
+/// Ein Schreibvorgang (Thread oder `flush_now`).
+fn schreibe(path: &Path, text: &str, backup: bool) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    if backup {
+        match std::fs::rename(path, backup_path(path)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    lumen_sidecar::write_atomic(path, text.as_bytes(), |_| Ok(()))
+}
+
+/// Erledigt ein Schreiben: Zaehler, Fehler, `.bak` nur einmal.
+fn fertig(z: &mut Shared, r: io::Result<()>, backup: bool) -> io::Result<()> {
+    match r {
+        Ok(()) => {
+            z.writes += 1;
+            if backup {
+                z.backup = false;
+            }
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Schreibt `settings.toml` entprellt: `DEBOUNCE_MS` nach der letzten
-/// Aenderung (`tick` aus `logic()`), sofort mit `flush_now` (Beenden).
-/// Ohne Pfad bleibt alles im Speicher.
+/// Aenderung gibt `tick` (aus `logic()`) den Stand an den Kurzlaeufer
+/// `lumen-settings` ab, der `create_dir_all` + `write_atomic` (fsync) nie
+/// auf dem UI-Thread macht (Review r2 APPEDITOR-6, Ruling APPEDITOR-12;
+/// neuester Stand gewinnt, Fehler meldet der naechste `tick`).
+/// `flush_now` (Beenden, Grafikfehler) schreibt synchron, nachdem ein
+/// laufendes Hintergrund-Schreiben fertig ist. Ohne Pfad bleibt alles im
+/// Speicher.
 pub struct SettingsWriter {
     path: Option<PathBuf>,
     clock: Arc<dyn Clock>,
     pending: Option<String>,
     due: Millis,
-    writes: u64,
+    shared: SharedPair,
+    thread: bool,
+}
+
+impl Drop for SettingsWriter {
+    fn drop(&mut self) {
+        // Ein abgegebener Stand wird noch geschrieben, danach endet der
+        // Thread; kein Warten auf dem UI-Thread.
+        sperre(&self.shared).stop = true;
+        self.shared.1.notify_all();
+    }
 }
 
 impl SettingsWriter {
@@ -759,8 +864,22 @@ impl SettingsWriter {
             clock,
             pending: None,
             due: 0,
-            writes: 0,
+            shared: Arc::default(),
+            thread: false,
         }
+    }
+
+    /// Die geladene Datei war defekt (kein TOML, ungueltiges UTF-8): vor
+    /// dem ersten Schreiben nach `settings.toml.bak` sichern (Review r2
+    /// APPEDITOR-3).
+    pub fn backup_before_first_write(&mut self) {
+        sperre(&self.shared).backup = true;
+    }
+
+    /// Testhaken: jedes Hintergrund-Schreiben wartet `ms` vorher.
+    #[doc(hidden)]
+    pub fn __set_write_delay(&mut self, ms: u64) {
+        sperre(&self.shared).delay_ms = ms;
     }
 
     /// Merkt den neuen Stand; geschrieben wird `DEBOUNCE_MS` nach der letzten
@@ -773,34 +892,91 @@ impl SettingsWriter {
         self.due = self.clock.now().saturating_add(DEBOUNCE_MS);
     }
 
-    /// Schreibt, wenn die Entprellzeit um ist. `Ok(true)` = geschrieben.
-    /// Bei einem Fehler wird der Stand verworfen (naechste Aenderung oder
-    /// `flush_now` versucht es neu), damit kein Fehler je Sekunde entsteht.
+    /// Gibt den Stand ab, wenn die Entprellzeit um ist. `Ok(true)` =
+    /// abgegeben (geschrieben wird auf `lumen-settings`). `Err` = das
+    /// letzte Hintergrund-Schreiben scheiterte (der Stand ist verworfen,
+    /// die naechste Aenderung oder `flush_now` versucht es neu).
     pub fn tick(&mut self) -> io::Result<bool> {
+        if let Some(e) = sperre(&self.shared).err.take() {
+            return Err(e);
+        }
         if self.pending.is_none() || self.clock.now() < self.due {
             return Ok(false);
         }
-        self.write().map(|()| true)
+        let (Some(path), Some(text)) = (self.path.clone(), self.pending.take()) else {
+            return Ok(false);
+        };
+        if !self.thread {
+            let shared = Arc::clone(&self.shared);
+            let gestartet = std::thread::Builder::new()
+                .name("lumen-settings".to_owned())
+                .spawn(move || schreib_thread(&path, &shared))
+                .is_ok();
+            if !gestartet {
+                // Ohne Thread: synchron wie frueher (besser als verlieren).
+                self.pending = Some(text);
+                return self.write().map(|()| true);
+            }
+            self.thread = true;
+        }
+        sperre(&self.shared).latest = Some(text);
+        self.shared.1.notify_all();
+        Ok(true)
     }
 
-    /// Schreibt einen offenen Stand sofort.
+    /// Schreibt einen offenen Stand sofort (synchron). Wartet vorher auf
+    /// ein laufendes Hintergrund-Schreiben, damit kein aelterer Stand den
+    /// neuen ueberholt.
     pub fn flush_now(&mut self) -> io::Result<()> {
+        let alt_fehler = {
+            let mut z = sperre(&self.shared);
+            // Eigener offener Stand ist neuer als ein abgegebener.
+            let abgegeben = z.latest.take();
+            if self.pending.is_none() {
+                self.pending = abgegeben;
+            }
+            while z.busy {
+                z = self
+                    .shared
+                    .1
+                    .wait(z)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            z.err.take()
+        };
         if self.pending.is_none() {
-            return Ok(());
+            return alt_fehler.map_or(Ok(()), Err);
         }
         self.write()
     }
 
     fn write(&mut self) -> io::Result<()> {
-        let (Some(path), Some(text)) = (self.path.as_deref(), self.pending.take()) else {
+        let (Some(path), Some(text)) = (self.path.clone(), self.pending.take()) else {
             return Ok(());
         };
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+        let backup = sperre(&self.shared).backup;
+        let r = schreibe(&path, &text, backup);
+        fertig(&mut sperre(&self.shared), r, backup)
+    }
+
+    /// Wartet hoechstens `max`, bis kein abgegebener Stand mehr offen ist
+    /// (Tests). `true` = fertig.
+    pub fn wait_idle(&self, max: Duration) -> bool {
+        let bis = std::time::Instant::now() + max;
+        let mut z = sperre(&self.shared);
+        while z.busy || z.latest.is_some() {
+            let rest = bis.saturating_duration_since(std::time::Instant::now());
+            if rest.is_zero() {
+                return false;
+            }
+            z = self
+                .shared
+                .1
+                .wait_timeout(z, rest)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
         }
-        lumen_sidecar::write_atomic(path, text.as_bytes(), |_| Ok(()))?;
-        self.writes += 1;
-        Ok(())
+        true
     }
 
     /// Restzeit bis zum entprellten Schreiben (`Duration::ZERO`, wenn
@@ -814,13 +990,45 @@ impl SettingsWriter {
         ))
     }
 
-    /// Ein Stand wartet aufs Schreiben.
+    /// Ein Stand wartet aufs Schreiben (auch abgegeben, aber noch nicht
+    /// fertig).
     pub fn pending(&self) -> bool {
-        self.pending.is_some()
+        let z = sperre(&self.shared);
+        self.pending.is_some() || z.latest.is_some() || z.busy
     }
 
     /// Anzahl erfolgreicher Schreibvorgaenge (Tests).
     pub fn writes(&self) -> u64 {
-        self.writes
+        sperre(&self.shared).writes
+    }
+}
+
+/// Thread `lumen-settings`: schreibt den jeweils neuesten abgegebenen Stand.
+fn schreib_thread(path: &Path, shared: &SharedPair) {
+    let mut z = sperre(shared);
+    loop {
+        if let Some(text) = z.latest.take() {
+            z.busy = true;
+            let (delay, backup) = (z.delay_ms, z.backup);
+            drop(z);
+            if delay > 0 {
+                std::thread::sleep(Duration::from_millis(delay));
+            }
+            let r = schreibe(path, &text, backup);
+            z = sperre(shared);
+            z.busy = false;
+            if let Err(e) = fertig(&mut z, r, backup) {
+                z.err = Some(e);
+            }
+            shared.1.notify_all();
+            continue;
+        }
+        if z.stop {
+            return;
+        }
+        z = shared
+            .1
+            .wait(z)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
     }
 }

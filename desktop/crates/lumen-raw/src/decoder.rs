@@ -18,6 +18,13 @@ pub const MAX_EDGE: u32 = 16384;
 /// Sicherheits-Review N2: eine Datei nahe MAX_EDGE^2 braeuchte mehrere GiB
 /// (dekodiertes Bild + RGB16 + Ausgabe). 100 MP = 600 MB als RGB16.
 pub const MAX_IMAGE_PIXELS: u64 = 100_000_000;
+/// Hoechstens so viele Pixel darf eine eingebettete Vorschau haben (Review
+/// r2 RAW-2): ein paar KB JPEG mit 16384x16384 im Kopf ergaeben sonst ueber
+/// 1 GiB je Vorschaubild-Job. 64 MP deckt volle Kamera-Vorschauen bis
+/// 60-MP-Sensoren; groessere Vorschauen sind `TooLarge`.
+pub const MAX_PREVIEW_PIXELS: u64 = 64_000_000;
+/// Reserve ueber dem dekodierten Bild fuer den JPEG-Decoder selbst.
+const PREVIEW_ALLOC_RESERVE: u64 = 32 << 20;
 /// Hoechstens so viele Bytes Text (Hersteller, Modell, Objektiv) in `RawMeta`.
 pub const MAX_META_BYTES: usize = 65536;
 
@@ -103,6 +110,10 @@ impl ImageSink for VecSink {
     }
 }
 
+/// Eingebettete JPEG-Vorschau und die EXIF-Orientierung 1..8, die der
+/// Decoder dazu kennt (`None` = keine eigene).
+pub type OrientedPreview = (Vec<u8>, Option<u8>);
+
 /// Ein Decoder (eingebaut oder spaeter Plugin).
 pub trait Decoder: Send + Sync {
     /// Stabile Kennung (`libraw`, `image`, Plugin-ID).
@@ -127,6 +138,21 @@ pub trait Decoder: Send + Sync {
                 src.name()
             ),
         })
+    }
+    /// Wie `embedded_preview`, dazu die EXIF-Orientierung 1..8, die der
+    /// Decoder beim Lesen der Vorschau ohnehin kennt (LibRaw: `sizes.flip`
+    /// des Vorschau-Handles, Review r1 RAW-4). Die Registry nimmt sie nur,
+    /// wenn weder IFD0 noch das Vorschau-JPEG eine tragen. Ein eigenes
+    /// zweites Oeffnen der Datei nur fuer die Orientierung entfaellt damit
+    /// (Review r2 RAW-6). Standard: `embedded_preview` ohne Orientierung.
+    fn embedded_preview_oriented(
+        &self,
+        src: &RawSource,
+        min_long_edge: u32,
+    ) -> Result<Option<OrientedPreview>, RawError> {
+        Ok(self
+            .embedded_preview(src, min_long_edge)?
+            .map(|jpeg| (jpeg, None)))
     }
     /// Dekodiert in den Puffer des Hosts.
     fn decode(
@@ -240,6 +266,9 @@ fn endung_fuer(f: SourceFormat) -> Option<&'static str> {
         SourceFormat::Raw(Nef) => Some("nef"),
         SourceFormat::Raw(Cr2) => Some("cr2"),
         SourceFormat::Raw(Arw) => Some("arw"),
+        SourceFormat::Raw(Nrw) => Some("nrw"),
+        SourceFormat::Raw(Pef) => Some("pef"),
+        SourceFormat::Raw(Srw) => Some("srw"),
         _ => None,
     }
 }
@@ -383,12 +412,13 @@ impl DecoderRegistry {
         min_long_edge: u32,
     ) -> Result<Option<EmbeddedPreview>, RawError> {
         for e in self.kandidaten(src) {
-            let jpeg = match e.decoder.embedded_preview(src, min_long_edge) {
-                Ok(Some(j)) => j,
-                Ok(None) => continue,
-                Err(e) if weiter_versuchen(&e) => continue,
-                Err(e) => return Err(e),
-            };
+            let (jpeg, decoder_orientation) =
+                match e.decoder.embedded_preview_oriented(src, min_long_edge) {
+                    Ok(Some(j)) => j,
+                    Ok(None) => continue,
+                    Err(e) if weiter_versuchen(&e) => continue,
+                    Err(e) => return Err(e),
+                };
             let Some((width, height)) = tiff::jpeg_masse(&jpeg) else {
                 continue;
             };
@@ -397,6 +427,7 @@ impl DecoderRegistry {
             }
             let orientation = tiff::ifd0_orientation(src.bytes())
                 .or_else(|| jpeg_orientation(&jpeg))
+                .or_else(|| decoder_orientation.filter(|o| (1..=8).contains(o)))
                 .unwrap_or(1);
             return Ok(Some(EmbeddedPreview {
                 width,
@@ -432,7 +463,7 @@ fn kein_decoder(src: &RawSource) -> RawError {
 }
 
 /// EXIF-Orientierung im JPEG selbst (z. B. RAF: Vorschau mit vollem EXIF).
-fn jpeg_orientation(jpeg: &[u8]) -> Option<u8> {
+pub(crate) fn jpeg_orientation(jpeg: &[u8]) -> Option<u8> {
     let exif = exif::Reader::new()
         .read_from_container(&mut std::io::Cursor::new(jpeg))
         .ok()?;
@@ -449,7 +480,7 @@ pub fn decode_preview_rgba8(p: &EmbeddedPreview) -> Result<(u32, u32, Vec<u8>), 
     let Some((w, h, komponenten)) = tiff::jpeg_sof(&p.jpeg) else {
         return Err(corrupt("Vorschau ohne lesbaren JPEG-Kopf".to_owned()));
     };
-    if w > MAX_EDGE || h > MAX_EDGE {
+    if w > MAX_EDGE || h > MAX_EDGE || u64::from(w) * u64::from(h) > MAX_PREVIEW_PIXELS {
         return Err(RawError::TooLarge {
             width: w,
             height: h,
@@ -460,11 +491,28 @@ pub fn decode_preview_rgba8(p: &EmbeddedPreview) -> Result<(u32, u32, Vec<u8>), 
             detail: format!("JPEG-Vorschau mit {komponenten} Komponenten"),
         });
     }
-    let mut img = image::load_from_memory_with_format(&p.jpeg, image::ImageFormat::Jpeg)
-        .map_err(|e| corrupt(format!("Vorschau: {e}")))?;
+    // Decoder mit Grenzen: die Masse aus dem eigenen SOF-Leser koennen von
+    // denen abweichen, die der Decoder liest (zweites SOF o. ae.).
+    let mut reader =
+        image::ImageReader::with_format(std::io::Cursor::new(&p.jpeg), image::ImageFormat::Jpeg);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(w);
+    limits.max_image_height = Some(h);
+    limits.max_alloc =
+        Some(u64::from(w) * u64::from(h) * u64::from(komponenten) + PREVIEW_ALLOC_RESERVE);
+    reader.limits(limits);
+    let mut img = reader.decode().map_err(|e| match e {
+        image::ImageError::Limits(_) => RawError::TooLarge {
+            width: w,
+            height: h,
+        },
+        e => corrupt(format!("Vorschau: {e}")),
+    })?;
+    // Drehen auf dem kleineren Quellbild, dann verbrauchend nach RGBA:
+    // Spitze hoechstens 2x Quelle bzw. Quelle + RGBA (<= 7 Bytes/Pixel).
     if let Some(o) = image::metadata::Orientation::from_exif(p.orientation) {
         img.apply_orientation(o);
     }
-    let rgba = img.to_rgba8();
+    let rgba = img.into_rgba8();
     Ok((rgba.width(), rgba.height(), rgba.into_raw()))
 }

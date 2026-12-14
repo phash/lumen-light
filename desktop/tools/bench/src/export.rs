@@ -104,6 +104,7 @@ fn export_once(
     path: &Path,
     preset: Preset,
     dir: &Path,
+    rendering: Option<&AtomicBool>,
 ) -> Result<Schritte, String> {
     let opts: ExportOptions = preset.options(Target::Folder(dir.to_path_buf()));
     let mut s = Schritte::default();
@@ -123,9 +124,14 @@ fn export_once(
     s.noise = ms(t);
     let params = export_params(noise)?;
     let t = Instant::now();
-    let voll = renderer
-        .render(gpu, &bild, &params, &|| false, &mut |_, _| {})
-        .map_err(|e| format!("Rendern: {e}"))?;
+    if let Some(r) = rendering {
+        r.store(true, Ordering::SeqCst);
+    }
+    let voll = renderer.render(gpu, &bild, &params, &|| false, &mut |_, _| {});
+    if let Some(r) = rendering {
+        r.store(false, Ordering::SeqCst);
+    }
+    let voll = voll.map_err(|e| format!("Rendern: {e}"))?;
     s.render = ms(t);
     drop(bild);
     let t = Instant::now();
@@ -180,18 +186,64 @@ fn serie(
     let mut laeufe = Vec::with_capacity(runs);
     for _ in 0..runs {
         laeufe.push(guarded(|| {
-            export_once(gpu, renderer, registry, path, preset, dir)
+            export_once(gpu, renderer, registry, path, preset, dir, None)
         })?);
     }
     let total = median(&laeufe.iter().map(|s| s.total).collect::<Vec<_>>());
     Ok((total, schritte_json(&laeufe)))
 }
 
-/// Temp-Ordner der Messung (wird am Ende geloescht).
+/// Temp-Ordner der Messung (wird am Ende geloescht): neu angelegt mit
+/// Zufallsnamen und 0700 (`DirBuilder::create` folgt keinem vorab gelegten
+/// Symlink und scheitert an jedem vorhandenen Eintrag; Review r1 EB-9).
 fn temp_dir() -> Result<PathBuf, String> {
-    let d = std::env::temp_dir().join(format!("lumen-bench-export-{}", std::process::id()));
-    std::fs::create_dir_all(&d).map_err(|e| format!("Temp-Ordner {}: {e}", d.display()))?;
-    Ok(d)
+    temp_dir_in(&std::env::temp_dir())
+}
+
+fn temp_dir_in(basis: &std::path::Path) -> Result<PathBuf, String> {
+    use std::hash::{BuildHasher, Hasher};
+    let mut b = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        b.mode(0o700);
+    }
+    for i in 0..8u32 {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u32(i);
+        let d = basis.join(format!(
+            "lumen-bench-export-{}-{:016x}",
+            std::process::id(),
+            h.finish()
+        ));
+        match b.create(&d) {
+            Ok(()) => return Ok(d),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Temp-Ordner {}: {e}", d.display())),
+        }
+    }
+    Err(format!(
+        "Temp-Ordner in {}: kein freier Name",
+        basis.display()
+    ))
+}
+
+/// Frames unter Stapel-Last: alle bzw. nur die, die ganz in einem
+/// Render-Abschnitt des Stapels lagen (Decode, Encode und Schreiben haben
+/// keine GPU-Konkurrenz).
+#[derive(Default)]
+struct BgSamples {
+    all: Vec<f64>,
+    rendering: Vec<f64>,
+}
+
+impl BgSamples {
+    fn add(&mut self, v: f64, rendering: bool) {
+        self.all.push(v);
+        if rendering {
+            self.rendering.push(v);
+        }
+    }
 }
 
 /// Belichtungszug wie `Jitter::Exposure`.
@@ -250,7 +302,9 @@ fn bg_core(
     let sched = GpuScheduler::new(Arc::new(SystemSchedClock::new()));
     sched.set_pause_enabled(false);
     let fertig = Arc::new(AtomicBool::new(false));
+    let rendert = Arc::new(AtomicBool::new(false));
     let stapel = {
+        let rendert = Arc::clone(&rendert);
         let gpu = gpu.share();
         let sched = Arc::clone(&sched);
         let registry = Arc::clone(registry);
@@ -264,7 +318,15 @@ fn bg_core(
                 let r: Vec<Result<Schritte, String>> = (0..BG_STACK)
                     .map(|_| {
                         guarded(|| {
-                            export_once(&gpu, &renderer, &registry, &path, Preset::Full, &dir)
+                            export_once(
+                                &gpu,
+                                &renderer,
+                                &registry,
+                                &path,
+                                Preset::Full,
+                                &dir,
+                                Some(&rendert),
+                            )
                         })
                     })
                     .collect();
@@ -273,18 +335,21 @@ fn bg_core(
             })
             .map_err(|e| e.to_string())?
     };
-    let mut kern = Vec::new();
+    let mut proben = BgSamples::default();
     let mut fenster = std::collections::VecDeque::new();
     let t0 = Instant::now();
     let mut i = 0usize;
     let mut fehler = None;
     while !fertig.load(Ordering::SeqCst) {
+        let vorher = rendert.load(Ordering::SeqCst);
         if let Err(e) = frame(&zug(&base, i), &mut timer) {
             fehler = Some(e);
             break;
         }
+        // Frame lag ganz im Rendern des Stapels (GPU-Konkurrenz).
+        let unter_last = vorher && rendert.load(Ordering::SeqCst);
         for v in timer.drain_recorded() {
-            kern.push(v);
+            proben.add(v, unter_last);
             fenster.push_back(v);
             if fenster.len() > BG_WINDOW {
                 fenster.pop_front();
@@ -311,13 +376,14 @@ fn bg_core(
     if let Some(Err(e)) = exporte.iter().find(|r| r.is_err()) {
         return Err(format!("Export im Stapel: {e}"));
     }
+    let kern = &proben.all;
     if kern.len() < BG_MIN_FRAMES {
         return Err(format!(
             "nur {} gemessene Frames unter Last (mindestens {BG_MIN_FRAMES})",
             kern.len()
         ));
     }
-    let p95 = p95_nearest_rank(&kern);
+    let p95 = p95_nearest_rank(kern);
     Ok((
         p95,
         json!({
@@ -328,6 +394,10 @@ fn bg_core(
             "seconds": round2(sekunden),
             "core_p95": p95.map(round2),
             "core_max": kern.iter().copied().reduce(f64::max).map(round2),
+            // Nur Frames, waehrend der Stapel-Renderer rendert (Review r1
+            // EB-10, berichtet, kein Gate; Entscheidung bei Manuel).
+            "rendering_frames": proben.rendering.len(),
+            "core_p95_rendering": p95_nearest_rank(&proben.rendering).map(round2),
             "exports": schritte_json(&ok),
         }),
     ))
@@ -378,7 +448,8 @@ pub fn measure_export(
         // Renderer im Stapel-Thread von `bg_core` ist ein eigener und baut
         // seine Pipelines erst unter Last (der Treiber-Cache hilft; sonst
         // faellt das nur gegen den Export aus, nie gegen die Frames).
-        let warm = guarded(|| export_once(gpu, &renderer, registry, path, Preset::Full, &dir))?;
+        let warm =
+            guarded(|| export_once(gpu, &renderer, registry, path, Preset::Full, &dir, None))?;
         let (voll, voll_json) = serie(gpu, &renderer, registry, path, Preset::Full, &dir, runs)?;
         let (web, web_json) = serie(gpu, &renderer, registry, path, Preset::Web, &dir, runs)?;
         drop(renderer);
@@ -440,5 +511,41 @@ pub fn measure_export_bg(
             json,
         },
         Err(e) => fehler(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// EB-10: Frames ausserhalb des Renderns zaehlen nicht in die
+    /// Render-Reihe.
+    #[test]
+    fn nur_render_frames_in_render_reihe() {
+        let mut p = BgSamples::default();
+        p.add(1.0, false);
+        p.add(9.0, true);
+        p.add(2.0, false);
+        p.add(8.0, true);
+        assert_eq!(p.all, [1.0, 9.0, 2.0, 8.0]);
+        assert_eq!(p.rendering, [9.0, 8.0]);
+    }
+
+    /// EB-9: jeder Temp-Ordner ist neu, eigener Name, nur fuer den Nutzer.
+    #[test]
+    fn temp_ordner_neu_und_privat() {
+        let basis = std::env::temp_dir();
+        let a = temp_dir_in(&basis).unwrap();
+        let b = temp_dir_in(&basis).unwrap();
+        assert_ne!(a, b);
+        assert!(a.is_dir() && b.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let m = std::fs::metadata(&a).unwrap().permissions().mode();
+            assert_eq!(m & 0o777, 0o700);
+        }
+        std::fs::remove_dir(&a).unwrap();
+        std::fs::remove_dir(&b).unwrap();
     }
 }

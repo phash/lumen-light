@@ -233,6 +233,9 @@ pub(crate) fn format_sql(f: SourceFormat) -> String {
                 RawFormat::Raf => "raf",
                 RawFormat::Rw2 => "rw2",
                 RawFormat::Orf => "orf",
+                RawFormat::Nrw => "nrw",
+                RawFormat::Pef => "pef",
+                RawFormat::Srw => "srw",
             };
             format!("raw:{n}")
         }
@@ -897,13 +900,13 @@ pub(crate) fn phase2(
     };
     while done < total && !cancel.load(Ordering::SeqCst) {
         // Sichtbares Bild (Vorrang) sofort schreiben, nicht im 50-ms-Buendel
-        // (Manuel 2026-12-09, 1A: erster Bildschirm nach dem Start). Je
-        // empfangenem Ergebnis hoechstens eine Marke.
+        // (Manuel 2026-12-09, 1A: erster Bildschirm nach dem Start). Die
+        // Marke kommt mit dem Ergebnis (`Phase2Result`).
         let mut sofort = false;
         match rx.recv_timeout(BUNDLE_MS) {
-            Ok(outcome) => {
+            Ok(crate::jobs::Phase2Result { outcome, vorrang }) => {
                 done += 1;
-                sofort = jobs.take_urgent();
+                sofort = vorrang;
                 match &outcome {
                     MetaOutcome::Done(_) => buffer.push(outcome),
                     MetaOutcome::Failed { path, msg, .. } => {
@@ -1477,4 +1480,31 @@ pub(crate) fn remove_folder(
     tx.commit()?;
     removed.sort();
     Ok(removed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Jede RAW-Endung aus `SUPPORTED_EXT` landet als `raw:<endung>` in der
+    /// Formatspalte (NRW/PEF/SRW kamen in Review-Runde 1 dazu).
+    #[test]
+    fn formatspalte_kennt_alle_raw_endungen() {
+        use RawFormat::*;
+        for (f, n) in [
+            (Cr2, "cr2"),
+            (Cr3, "cr3"),
+            (Nef, "nef"),
+            (Nrw, "nrw"),
+            (Arw, "arw"),
+            (Dng, "dng"),
+            (Raf, "raf"),
+            (Rw2, "rw2"),
+            (Orf, "orf"),
+            (Pef, "pef"),
+            (Srw, "srw"),
+        ] {
+            assert_eq!(format_sql(SourceFormat::Raw(f)), format!("raw:{n}"));
+        }
+    }
 }

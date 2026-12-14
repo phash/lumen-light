@@ -111,6 +111,9 @@ pub struct L {
     pub zeilen: HashMap<i64, ImageRow>,
     /// Bis hierher sind die aufgezeichneten Aufrufe beantwortet.
     beantwortet: usize,
+    /// `bediene` beantwortet Export-Zeilenabrufe (`u64::MAX`) nicht (der
+    /// Test antwortet selbst, z. B. mit einem Fehler).
+    pub export_zeilen_selbst: bool,
     /// (Uhrzeit, Zahl der `Query`-Aufrufe) nach jedem `spaeter`.
     protokoll: Vec<(u64, usize)>,
 }
@@ -159,6 +162,7 @@ pub fn bibliothek_ids(ids: Vec<ImageId>, a: Aufbau) -> L {
         uhr,
         zeilen: a.zeilen,
         beantwortet: 0,
+        export_zeilen_selbst: false,
         protokoll: Vec::new(),
     };
     l.h.step();
@@ -198,7 +202,9 @@ impl L {
     pub fn bediene(&mut self) {
         let calls = self.fake.calls();
         for c in &calls[self.beantwortet.min(calls.len())..] {
-            if let Call::FetchRows(ids, generation) = c {
+            if let Call::FetchRows(ids, generation) = c
+                && !(self.export_zeilen_selbst && *generation == u64::MAX)
+            {
                 let rows = ids
                     .iter()
                     .map(|id| {

@@ -718,3 +718,167 @@ fn diagnose_software() {
         eprintln!("DIAG2 {name} Export 1 Kachel gegen render_to_rgba8: max {max}, >1/255 {ueber}");
     }
 }
+
+/// Alle Paesse so billig vorhersagen, dass das Budget nie teilt; gemessene
+/// Zeiten fliessen dann nicht in die Vorhersage. Sonst teilt nach dem
+/// ersten Export auf langsamen Adaptern (WARP) schon das Budget bis zur
+/// Mindestkachel, und Halbieren wegen OOM bzw. Texturlimit waere nicht
+/// mehr zu sehen.
+fn ohne_budget_teilung(ex: &ExportRenderer) {
+    for pass in PassKind::ALL {
+        ex.__set_pass_ns_per_px(pass, 1e-6);
+    }
+}
+
+/// Review r1 GPU-2: scheitert der Upload des Quellfensters (OOM), halbiert
+/// der Export die Kachel statt abzubrechen.
+#[test]
+fn export_halbiert_bei_upload_oom() {
+    let gpu = gpu_fuer_test();
+    let img = quelle();
+    let p = alle_stufen(&img);
+    let ex = ExportRenderer::new(gpu, sched());
+    ohne_budget_teilung(&ex);
+    let ganz = exportieren(gpu, &ex, &img, &p);
+    let kante = ex.__last_stats().max_edge;
+    assert_eq!(ex.__last_stats().tiles, 1, "ohne OOM eine Kachel");
+    ex.__fail_next_alloc(1);
+    let halb = exportieren(gpu, &ex, &img, &p);
+    let st = ex.__last_stats();
+    assert!(st.tiles > 1, "nicht halbiert");
+    assert!(st.max_edge < kante, "{} >= {kante}", st.max_edge);
+    assert_eq!([halb.width, halb.height], [ganz.width, ganz.height]);
+}
+
+/// Review r1 GPU-9: mehrere OOM hintereinander halbieren bis unter die
+/// Startkante; der letzte Fortschritt ist `(tiles, tiles)`.
+#[test]
+fn oom_halbiert_bis_min() {
+    let gpu = gpu_fuer_test();
+    let img = quelle();
+    let p = alle_stufen(&img);
+    let ex = ExportRenderer::new(gpu, sched());
+    // Zwei Anlagen scheitern: die ganze Kachel und die erste Haelfte.
+    ex.__fail_next_alloc(2);
+    let mut schritte = Vec::new();
+    let e = ex
+        .render(gpu, &img, &p, &|| false, &mut |f, g| schritte.push((f, g)))
+        .expect("Export");
+    let st = ex.__last_stats();
+    eprintln!(
+        "oom_halbiert_bis_min: {} Kacheln, Kante {}..{}",
+        st.tiles, st.min_edge, st.max_edge
+    );
+    assert!(st.min_edge < EXPORT_TILE_START);
+    assert!(st.min_edge < st.max_edge, "zweimal halbiert");
+    assert_eq!(schritte.last().copied(), Some((st.tiles, st.tiles)));
+    assert_eq!([e.width, e.height], output_size(img.width, img.height, &p));
+}
+
+/// Review r1 GPU-9: Abbruch zwischen zwei Paessen einer Kachel: `Cancelled`,
+/// niemand wartet mehr am Tor, kein Platz in Arbeit.
+#[test]
+fn abbruch_mitten_in_kachel() {
+    let gpu = gpu_fuer_test();
+    let img = quelle();
+    let p = alle_stufen(&img);
+    let s = sched();
+    let ex = ExportRenderer::new(gpu, Arc::clone(&s));
+    let fragen = AtomicU32::new(0);
+    // Frage 1 = vor der Kachel, 2 = vor dem ersten Pass, 3 = vor dem zweiten.
+    let e = ex.render(
+        gpu,
+        &img,
+        &p,
+        &|| fragen.fetch_add(1, Ordering::SeqCst) >= 2,
+        &mut |_, _| {},
+    );
+    assert!(matches!(e, Err(GpuError::Cancelled)), "{:?}", e.err());
+    assert_eq!(ex.__last_stats().tiles, 0);
+    assert!(
+        ex.__last_stats().predicted_ms.len() >= 2,
+        "mitten in der Kachel"
+    );
+    assert_eq!(s.__waiting(), 0);
+    assert!(!s.in_flight());
+}
+
+/// Review r2 GPU-4: anhaltender Speichermangel endet an der Mindestkachel
+/// mit `OutOfMemory`, ohne Kachel und in endlicher Zeit.
+#[test]
+fn oom_an_mindestkachel_endet_mit_fehler() {
+    let gpu = gpu_fuer_test();
+    let img = quelle();
+    let p = alle_stufen(&img);
+    let ex = ExportRenderer::new(gpu, sched());
+    ex.__fail_next_alloc(u32::MAX);
+    let t = std::time::Instant::now();
+    let r = ex.render(gpu, &img, &p, &|| false, &mut |_, _| {});
+    ex.__fail_next_alloc(0);
+    let st = ex.__last_stats();
+    eprintln!(
+        "OOM bis Mindestkachel: {} Versuche, {:?}",
+        st.attempts,
+        t.elapsed()
+    );
+    assert!(
+        matches!(r, Err(lumen_gpu::GpuError::OutOfMemory(_))),
+        "{:?}",
+        r.err()
+    );
+    assert_eq!(st.tiles, 0);
+    assert!(st.attempts > 1, "halbiert vor dem Fehler");
+}
+
+/// Review r2 GPU-4: ein Quellfenster ueber dem Texturlimit halbiert die
+/// Kachel; der Export gelingt mit kleineren Kacheln.
+#[test]
+fn texture_too_large_halbiert() {
+    let gpu = gpu_fuer_test();
+    let img = quelle();
+    let p = alle_stufen(&img);
+    let ex = ExportRenderer::new(gpu, sched());
+    ohne_budget_teilung(&ex);
+    let ganz = exportieren(gpu, &ex, &img, &p);
+    let st = ex.__last_stats();
+    let fenster = st
+        .windows
+        .iter()
+        .map(|w| w[2].max(w[3]))
+        .max()
+        .expect("Fenster");
+    ex.__window_limit(Some(fenster - 1));
+    let halb = exportieren(gpu, &ex, &img, &p);
+    ex.__window_limit(None);
+    let st2 = ex.__last_stats();
+    assert!(st2.tiles > st.tiles, "nicht halbiert");
+    assert!(
+        st2.max_edge < st.max_edge,
+        "{} >= {}",
+        st2.max_edge,
+        st.max_edge
+    );
+    assert!(st2.max_edge < EXPORT_TILE_START);
+    assert_eq!([halb.width, halb.height], [ganz.width, ganz.height]);
+}
+
+/// Review r2 GPU-4: mit dem ganzen Quellfenster (`__full_window`) macht
+/// Halbieren das Fenster nicht kleiner: `TextureTooLarge` sofort, ohne
+/// weitere Versuche.
+#[test]
+fn texture_too_large_ganzes_fenster_sofort() {
+    let gpu = gpu_fuer_test();
+    let img = quelle();
+    let p = alle_stufen(&img);
+    let ex = ExportRenderer::new(gpu, sched());
+    ex.__full_window(true);
+    ex.__window_limit(Some(img.width.max(img.height) - 1));
+    let r = ex.render(gpu, &img, &p, &|| false, &mut |_, _| {});
+    let st = ex.__last_stats();
+    assert!(
+        matches!(r, Err(lumen_gpu::GpuError::TextureTooLarge { .. })),
+        "{:?}",
+        r.err()
+    );
+    assert_eq!((st.tiles, st.attempts), (0, 1));
+}

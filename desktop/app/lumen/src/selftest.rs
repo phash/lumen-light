@@ -306,6 +306,7 @@ fn deps(renderer: WgpuRenderer) -> AppDeps<WgpuRenderer> {
         file_dialog: None,
         restarted: None,
         restart_at: None,
+        restart_view: Default::default(),
         diag: None,
         // Selbsttest ohne Katalog (Editor wie N3).
         catalog: None,
@@ -813,7 +814,9 @@ fn pruefe_export(photo: &Path) -> (bool, String) {
 }
 
 /// Prueft eine Web-Export-Datei von `photo`: liegt in `<Ordner>/Export/`,
-/// Endung `jpg`, JPEG mit sRGB-ICC und EXIF, lange Kante = Vorgabe Web.
+/// Endung `jpg`, JPEG mit genau dem sRGB-ICC von `lumen-export` und EXIF
+/// (lesbar, `Orientation` 1, kein GPS, `Software` „Lumen …“; Review r1
+/// EB-7, frueher nur Bytesuche), lange Kante = Vorgabe Web.
 pub fn pruefe_export_datei(photo: &Path, out: &Path) -> Result<String, String> {
     let soll = photo.parent().map(|p| p.join(EXPORT_DIR));
     if out.parent() != soll.as_deref() {
@@ -833,11 +836,22 @@ pub fn pruefe_export_datei(photo: &Path, out: &Path) -> Result<String, String> {
     if !enthaelt(b"Exif\0\0") {
         return Err(format!("{}: ohne EXIF", out.display()));
     }
-    let (w, h) = image::ImageReader::new(std::io::Cursor::new(&bytes))
-        .with_guessed_format()
-        .map_err(|e| e.to_string())?
-        .into_dimensions()
-        .map_err(|e| format!("{}: {e}", out.display()))?;
+    use image::ImageDecoder;
+    let fehler = |e: image::ImageError| format!("{}: {e}", out.display());
+    let mut dec =
+        image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(&bytes)).map_err(fehler)?;
+    if dec.icc_profile().map_err(fehler)?.as_deref() != Some(lumen_export::SRGB_ICC) {
+        return Err(format!(
+            "{}: ICC-Profil nicht das sRGB-Profil",
+            out.display()
+        ));
+    }
+    let roh = dec
+        .exif_metadata()
+        .map_err(fehler)?
+        .ok_or_else(|| format!("{}: ohne EXIF", out.display()))?;
+    pruefe_export_exif(roh).map_err(|e| format!("{}: EXIF {e}", out.display()))?;
+    let (w, h) = dec.dimensions();
     let kante = match Preset::Web.options(ExportTarget::BesideOriginal).size {
         Size::LongEdge(n) => n,
         Size::Original => w.max(h),
@@ -853,6 +867,33 @@ pub fn pruefe_export_datei(photo: &Path, out: &Path) -> Result<String, String> {
         out.display(),
         bytes.len() / 1024
     ))
+}
+
+/// EXIF einer Export-Datei: lesbar, `Orientation` 1, keine GPS-Felder,
+/// `Software` beginnt mit „Lumen “.
+fn pruefe_export_exif(roh: Vec<u8>) -> Result<(), String> {
+    let e = exif::Reader::new()
+        .read_raw(roh)
+        .map_err(|e| format!("nicht lesbar ({e})"))?;
+    let o = e
+        .get_field(exif::Tag::Orientation, exif::In::PRIMARY)
+        .and_then(|f| f.value.get_uint(0));
+    if o != Some(1) {
+        return Err(format!("Orientation {o:?} statt 1"));
+    }
+    if e.fields()
+        .any(|f| f.tag.context() == exif::Context::Gps || f.tag == exif::Tag::GPSInfoIFDPointer)
+    {
+        return Err("mit GPS".into());
+    }
+    let software = e
+        .get_field(exif::Tag::Software, exif::In::PRIMARY)
+        .map(|f| f.display_value().to_string())
+        .unwrap_or_default();
+    if !software.trim_matches('"').starts_with("Lumen ") {
+        return Err(format!("Software {software:?}"));
+    }
+    Ok(())
 }
 
 /// Name des DX12-WARP-Adapters (Windows-VM ohne GPU).
@@ -1161,6 +1202,36 @@ mod tests {
                 .unwrap_err()
                 .contains("Endung")
         );
+        // EB-7: falsches ICC-Profil bzw. fremdes EXIF (Software, GPS).
+        let fremd = |icc: Vec<u8>, exif: Vec<u8>| {
+            use image::ImageEncoder;
+            let mut out = Vec::new();
+            let mut e = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85);
+            e.set_icc_profile(icc).unwrap();
+            e.set_exif_metadata(exif).unwrap();
+            e.write_image(
+                &vec![128u8; 2048 * 16 * 3],
+                2048,
+                16,
+                image::ExtendedColorType::Rgb8,
+            )
+            .unwrap();
+            out
+        };
+        let lumen_exif = lumen_export::exif_bytes(&meta, "Lumen 0.1.0");
+        let icc = export.join("icc.jpg");
+        std::fs::write(&icc, fremd(vec![0; 200], lumen_exif.clone())).unwrap();
+        let f = pruefe_export_datei(&photo, &icc).unwrap_err();
+        assert!(f.contains("ICC"), "{f}");
+        let sw = export.join("software.jpg");
+        let fremd_exif = lumen_export::exif_bytes(&meta, "Fremd 1.0");
+        std::fs::write(&sw, fremd(lumen_export::SRGB_ICC.to_vec(), fremd_exif)).unwrap();
+        let f = pruefe_export_datei(&photo, &sw).unwrap_err();
+        assert!(f.contains("Software"), "{f}");
+        // Gegenprobe: gleiche Bauart mit Lumen-EXIF und sRGB besteht.
+        let ok = export.join("ok.jpg");
+        std::fs::write(&ok, fremd(lumen_export::SRGB_ICC.to_vec(), lumen_exif)).unwrap();
+        pruefe_export_datei(&photo, &ok).unwrap();
         let _ = std::fs::remove_dir_all(&basis);
     }
 

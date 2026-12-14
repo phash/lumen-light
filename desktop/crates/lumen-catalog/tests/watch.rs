@@ -661,3 +661,162 @@ fn kamera_import_und_watcher_gleiches_ziel() {
     ohne_fehler(&rest);
     cat.shutdown();
 }
+
+/// CATB-2: ein ausgehaengtes Volume hinterlaesst einen leeren Ordner am
+/// Einhaengepunkt; solange der Volume-Stand noch „eingehaengt“ sagt, setzt
+/// der Abgleich trotzdem kein „fehlt“ (anderes `st_dev` = nicht mehr
+/// eingehaengt). Gegenprobe mit echtem `st_dev`: wirklich geloescht = fehlt.
+// Geraetenummer-Pruefung gibt es nur unter Unix: unter Windows
+// verschwindet ein ausgehaengtes Laufwerk samt Pfad.
+#[cfg(windows)]
+#[test]
+fn leerer_einhaengepunkt_ist_nicht_fehlt() {
+    eprintln!("SKIP leerer_einhaengepunkt_ist_nicht_fehlt (Windows)");
+}
+
+#[cfg(unix)]
+#[test]
+fn leerer_einhaengepunkt_ist_nicht_fehlt() {
+    let t = TempDir::new("w-leerer-mount");
+    // Import-Wurzel = Einhaengepunkt: nach dem Aushaengen bleibt dort ein
+    // leerer, lesbarer Ordner.
+    let platte = kanonisch(&t.0).join("nas");
+    datei(&platte.join("A.JPG"), &jpeg());
+    datei(&platte.join("unter/B.JPG"), &jpeg_variante(2));
+    let extra = volume("uuid:nas:/", &platte, VolumeKind::Network);
+    let (cat, _fake, mut rest) = katalog(&t, vec![extra]);
+    importiere(&cat, &mut rest, &platte);
+    let p = t.paths();
+    let a = id_von(&p, "A.JPG").unwrap();
+    let b = id_von(&p, "B.JPG").unwrap();
+    let folder = FolderId(spalte::<i64>(&p, a, "folder_id"));
+    // Aushaengen: Inhalt weg, leerer Einhaengepunkt bleibt, Volume-Stand
+    // noch „eingehaengt“, anderes `st_dev`.
+    let weg = kanonisch(&t.0).join("woanders");
+    std::fs::rename(&platte, &weg).unwrap();
+    std::fs::create_dir_all(&platte).unwrap();
+    cat.__fake_mount_dev(platte.clone(), Some(u64::MAX - 7));
+    cat.reconcile(ReconcileReason::Focus);
+    cat.reconcile(ReconcileReason::Rescan(folder));
+    ruhe(&cat, &mut rest, 1500);
+    cat.__writer_barrier();
+    assert!(
+        !spalte::<bool>(&p, a, "missing"),
+        "leerer Einhaengepunkt ist nicht fehlt"
+    );
+    assert!(!spalte::<bool>(&p, b, "missing"), "Teilbaum ebenso");
+    // Gegenprobe: gleiches Dateisystem, Dateien wirklich weg = fehlt.
+    cat.__fake_mount_dev(platte.clone(), None);
+    cat.reconcile(ReconcileReason::Rescan(folder));
+    warte_db(&cat, &mut rest, || spalte::<bool>(&p, a, "missing"));
+    cat.shutdown();
+}
+
+/// Haken nach dem Lesen von `ordner` (einmal): meldet sich und wartet auf
+/// das Weiter des Tests (hoechstens 20 s, dann geht es von selbst weiter).
+fn halt_nach_liste(
+    cat: &Catalog,
+    ordner: PathBuf,
+) -> (
+    std::sync::mpsc::Receiver<()>,
+    std::sync::mpsc::SyncSender<()>,
+) {
+    let (an_tx, an_rx) = std::sync::mpsc::sync_channel(1);
+    let (los_tx, los_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let los_rx = std::sync::Mutex::new(los_rx);
+    let einmal = std::sync::atomic::AtomicBool::new(false);
+    cat.__after_reconcile_list(Some(std::sync::Arc::new(move |p: &Path| {
+        if p != ordner || einmal.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let _ = an_tx.send(());
+        let _ = los_rx.lock().unwrap().recv_timeout(Duration::from_secs(20));
+    })));
+    (an_rx, los_tx)
+}
+
+/// R2-CATALOGB-7: aushaengen zwischen dem Lesen des Ordners und dem Apply
+/// im Writer: der Writer prueft die Geraetenummer selbst und setzt kein
+/// „fehlt“ (rot ohne die Pruefung in `Writer::reconcile_apply`).
+// Geraetenummer-Pruefung gibt es nur unter Unix: unter Windows
+// verschwindet ein ausgehaengtes Laufwerk samt Pfad.
+#[cfg(windows)]
+#[test]
+fn aushaengen_zwischen_liste_und_apply_nicht_fehlt() {
+    eprintln!("SKIP aushaengen_zwischen_liste_und_apply_nicht_fehlt (Windows)");
+}
+
+#[cfg(unix)]
+#[test]
+fn aushaengen_zwischen_liste_und_apply_nicht_fehlt() {
+    let t = TempDir::new("w-aushaengen-apply");
+    let platte = kanonisch(&t.0).join("nas");
+    datei(&platte.join("A.JPG"), &jpeg());
+    let extra = volume("uuid:nas:/", &platte, VolumeKind::Network);
+    let (cat, _fake, mut rest) = katalog(&t, vec![extra]);
+    importiere(&cat, &mut rest, &platte);
+    cat.__watch_enabled(false);
+    let p = t.paths();
+    let a = id_von(&p, "A.JPG").unwrap();
+    let folder = FolderId(spalte::<i64>(&p, a, "folder_id"));
+    let (an, los) = halt_nach_liste(&cat, platte.clone());
+    // Leerer Ordner, noch dasselbe Dateisystem: die Pruefung vor dem Lesen
+    // laesst den Abgleich durch.
+    let weg = kanonisch(&t.0).join("woanders");
+    std::fs::rename(&platte, &weg).unwrap();
+    std::fs::create_dir_all(&platte).unwrap();
+    cat.reconcile(ReconcileReason::Rescan(folder));
+    an.recv_timeout(WARTEN)
+        .expect("Abgleich liest den Ordner nicht");
+    // Jetzt ausgehaengt (andere Geraetenummer am Einhaengepunkt).
+    cat.__fake_mount_dev(platte.clone(), Some(u64::MAX - 7));
+    los.send(()).unwrap();
+    ruhe(&cat, &mut rest, 500);
+    cat.__writer_barrier();
+    assert!(
+        !spalte::<bool>(&p, a, "missing"),
+        "ausgehaengt ist nicht fehlt"
+    );
+    cat.__after_reconcile_list(None);
+    cat.shutdown();
+}
+
+/// R2-CATALOGB-2: der Volume-Scan nach dem Aushaengen raeumt den
+/// Einhaengepunkt, bevor der Writer die neue Volume-Liste kennt; ein schon
+/// wartendes Apply setzt trotzdem kein „fehlt“.
+#[test]
+fn aushaengen_vor_apply_nicht_fehlt() {
+    let t = TempDir::new("w-aushaengen-scan");
+    let platte = kanonisch(&t.0).join("nas");
+    datei(&platte.join("A.JPG"), &jpeg());
+    let extra = volume("uuid:nas:/", &platte, VolumeKind::Network);
+    let (cat, fake, mut rest) = katalog(&t, vec![extra]);
+    importiere(&cat, &mut rest, &platte);
+    cat.__watch_enabled(false);
+    let p = t.paths();
+    let a = id_von(&p, "A.JPG").unwrap();
+    let folder = FolderId(spalte::<i64>(&p, a, "folder_id"));
+    let (an, los) = halt_nach_liste(&cat, platte.clone());
+    let weg = kanonisch(&t.0).join("woanders");
+    std::fs::rename(&platte, &weg).unwrap();
+    std::fs::create_dir_all(&platte).unwrap();
+    cat.reconcile(ReconcileReason::Rescan(folder));
+    an.recv_timeout(WARTEN)
+        .expect("Abgleich liest den Ordner nicht");
+    // Writer festhalten: das Apply wartet hinter dem Halt, die neue
+    // Volume-Liste dahinter.
+    let halt = cat.__hold_write(0);
+    los.send(()).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    fake.set(vec![volume("uuid:test:/", &t.0, VolumeKind::Fixed)]);
+    std::thread::sleep(Duration::from_millis(500));
+    drop(halt);
+    ruhe(&cat, &mut rest, 500);
+    cat.__writer_barrier();
+    assert!(
+        !spalte::<bool>(&p, a, "missing"),
+        "ausgehaengt ist nicht fehlt"
+    );
+    cat.__after_reconcile_list(None);
+    cat.shutdown();
+}

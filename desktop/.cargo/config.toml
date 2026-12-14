@@ -1,0 +1,7 @@
+# Control Flow Guard fuer Windows (Review r2 RAW-5): libraw-sys kompiliert
+# LibRaw mit /guard:cf, wirksam wird es erst, wenn der Linker /GUARD:CF
+# bekommt; das setzt rustc mit `-C control-flow-guard`. cargo-xwin uebernimmt
+# diese rustflags und haengt seine eigenen an. Achtung: eine gesetzte
+# Umgebungsvariable RUSTFLAGS ersetzt diese Liste.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "control-flow-guard=yes"]

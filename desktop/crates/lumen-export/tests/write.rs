@@ -1,4 +1,3 @@
-#[cfg(unix)]
 use lumen_export::ExportError;
 use lumen_export::write_new;
 use std::fs;
@@ -136,5 +135,97 @@ fn alte_eigene_temp_dateien_aufgeraeumt() {
     assert!(frisch.exists());
     assert!(fremd_import.exists());
     assert!(fremd.exists());
+    fs::remove_dir_all(&d).unwrap();
+}
+
+/// EB-2: „Neben dem Original“ legt nur `Export/` an; fehlt schon der Ordner
+/// des Originals (ausgehaengtes Laufwerk), entsteht nichts.
+#[test]
+fn neben_original_ohne_ordner_des_originals_ist_offline() {
+    use lumen_export::{DirMode, ExportError, write_new_in};
+    let d = tmp_dir("ohne-original");
+    let r = write_new_in(&d.join("weg/sub/Export"), "x", "jpg", b"a", DirMode::Create);
+    assert_eq!(r, Err(ExportError::Offline));
+    assert!(!d.join("weg").exists());
+    // Ordner des Originals da: `Export/` wird angelegt.
+    fs::create_dir_all(d.join("weg/sub")).unwrap();
+    let p = write_new_in(&d.join("weg/sub/Export"), "x", "jpg", b"a", DirMode::Create).unwrap();
+    assert_eq!(p, d.join("weg/sub/Export/x.jpg"));
+    // Vorhandenes `Export/` ist kein Fehler.
+    write_new_in(&d.join("weg/sub/Export"), "x", "jpg", b"b", DirMode::Create).unwrap();
+    fs::remove_dir_all(&d).unwrap();
+}
+
+/// EB-4: der Temp-Name haengt nicht am Stamm; ein langer Stamm, dessen
+/// Endname passt, wird geschrieben. Unter Windows liegt der Gesamtpfad
+/// dabei ueber `MAX_PATH` (260).
+#[test]
+fn langer_stamm_wird_geschrieben() {
+    let d = tmp_dir("langer-stamm");
+    let stamm = "a".repeat(240);
+    let p = write_new(&d, &stamm, "jpg", b"x").unwrap();
+    assert_eq!(p, d.join(format!("{stamm}.jpg")));
+    assert_eq!(fs::read(&p).unwrap(), b"x");
+    no_temp_left(&d);
+    fs::remove_dir_all(&d).unwrap();
+}
+
+/// EB-4: Endname zu lang fuer das Dateisystem: eigener Fehler, keine
+/// Temp-Datei bleibt. Auch unter Windows (NTFS: 255 UTF-16-Einheiten je
+/// Name), dort mit langem Gesamtpfad nie `Io(NotFound)`.
+#[test]
+fn zu_langer_name_eigener_fehler() {
+    let d = tmp_dir("zu-lang");
+    let r = write_new(&d, &"a".repeat(300), "jpg", b"x");
+    assert!(matches!(r, Err(ExportError::BadName(_))), "{r:?}");
+    no_temp_left(&d);
+    fs::remove_dir_all(&d).unwrap();
+}
+
+/// EB-11: echtes volles Dateisystem (`LUMEN_TEST_FULL_FS`, siehe
+/// `scripts/n6-loopfs.sh`, 64 MiB): `DiskFull`, keine Temp-Datei, keine
+/// Zieldatei. Mit `LUMEN_REQUIRE_FULL_FS=1` (setzt
+/// `scripts/n6-card-tests.sh`) ist SKIP ein Fehler (Review r2
+/// EXPORTBENCH-5).
+#[test]
+fn platte_voll_temp_weg() {
+    use lumen_export::ExportError;
+    let Some(voll) = std::env::var_os("LUMEN_TEST_FULL_FS") else {
+        assert!(
+            std::env::var_os("LUMEN_REQUIRE_FULL_FS").is_none_or(|v| v != "1"),
+            "LUMEN_REQUIRE_FULL_FS=1, aber LUMEN_TEST_FULL_FS fehlt"
+        );
+        println!("SKIP platte_voll_temp_weg (LUMEN_TEST_FULL_FS nicht gesetzt)");
+        return;
+    };
+    let d = Path::new(&voll).join(format!("export-voll-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&d);
+    fs::create_dir_all(&d).unwrap();
+    let r = write_new(&d, "x", "tif", &vec![0u8; 80 << 20]);
+    assert_eq!(r, Err(ExportError::DiskFull));
+    no_temp_left(&d);
+    assert!(!d.join("x.tif").exists());
+    fs::remove_dir_all(&d).unwrap();
+}
+
+/// CATALOGA-2: `rename_noreplace` ist oeffentlich (Kamera-Import) und
+/// ersetzt nie ein vorhandenes Ziel, auch keinen Ordner.
+#[test]
+fn rename_noreplace_oeffentlich_ersetzt_nie() {
+    let d = tmp_dir("rn-pub");
+    fs::write(d.join("t"), b"neu").unwrap();
+    fs::write(d.join("x.jpg"), b"alt").unwrap();
+    assert!(!lumen_export::rename_noreplace(&d.join("t"), &d.join("x.jpg")).unwrap());
+    assert_eq!(fs::read(d.join("x.jpg")).unwrap(), b"alt");
+    assert_eq!(fs::read(d.join("t")).unwrap(), b"neu");
+    #[cfg(unix)]
+    {
+        fs::create_dir(d.join("ordner.jpg")).unwrap();
+        assert!(!lumen_export::rename_noreplace(&d.join("t"), &d.join("ordner.jpg")).unwrap());
+        assert!(d.join("ordner.jpg").is_dir());
+    }
+    assert!(lumen_export::rename_noreplace(&d.join("t"), &d.join("x-2.jpg")).unwrap());
+    assert_eq!(fs::read(d.join("x-2.jpg")).unwrap(), b"neu");
+    assert!(!d.join("t").exists());
     fs::remove_dir_all(&d).unwrap();
 }

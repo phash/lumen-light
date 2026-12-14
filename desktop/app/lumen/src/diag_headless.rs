@@ -426,6 +426,7 @@ fn messen(diag: &LibraryDiag, main_start: Instant) -> Result<LibraryDiagJson, St
         file_dialog: None,
         restarted: None,
         restart_at: None,
+        restart_view: Default::default(),
         diag: None,
         catalog: Some(Box::new(catalog) as Box<dyn CatalogPort>),
         reveal: None,
@@ -463,6 +464,7 @@ fn messen(diag: &LibraryDiag, main_start: Instant) -> Result<LibraryDiagJson, St
         jumps: 0,
         samples_cached_jumps: 0,
         g3b_error: None,
+        g3_error: None,
         adapter: adapter.name.clone(),
         device_type: format!("{:?}", adapter.device_type),
         software: adapter.software || adapter.device_type == wgpu::DeviceType::Cpu,
@@ -712,6 +714,9 @@ fn cold<R: crate::render::Renderer>(
                 break;
             }
             if Instant::now() >= bis {
+                // Wartende Kacheln zensiert zaehlen (EB-3), sonst fehlten sie
+                // im p95 und G3 waere falsch gruen.
+                probe.timeout(t0.elapsed().as_millis() as u64);
                 eprintln!(
                     "[diag library] Bildschirm {bildschirm}: Kacheln nach {SCREEN_TIMEOUT:?} ohne Vorschau ({} von {} RAW-Kacheln mit Textur, {} sichtbar, geladen {})",
                     k.iter().filter(|(_, t)| *t).count(),
@@ -733,6 +738,12 @@ fn cold<R: crate::render::Renderer>(
     j.samples_visible = s.len();
     j.thumb_visible_p95_ms = p95_of_ms(&s);
     j.prefetched_visible = probe.prefetched();
+    if probe.hung() > 0 {
+        j.g3_error = Some(format!(
+            "G3: {} Kacheln nach {SCREEN_TIMEOUT:?} ohne Vorschaubild (zensiert gezaehlt)",
+            probe.hung()
+        ));
+    }
     Ok(())
 }
 

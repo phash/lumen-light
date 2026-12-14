@@ -867,3 +867,34 @@ fn wechseldatentraeger_liest_ohne_mmap() {
     assert_eq!((m.as_str(), kind.as_str()), ("done", "removable"));
     cat.shutdown();
 }
+
+/// CATALOGA-8: scheitert `stat` einer Bilddatei mit einem anderen Fehler als
+/// „gibt es nicht“ (hier `EACCES`: Ordner ohne x-Recht), wird sie beim
+/// Neu-Einlesen nicht als fehlend markiert.
+#[cfg(unix)]
+#[test]
+fn stat_fehler_nicht_fehlt() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = TempDir::new("stat-fehler");
+    let root = t.0.join("fotos");
+    let sub = root.join("sub");
+    datei(&sub.join("a.jpg"), &jpeg());
+    let (cat, _fake, mut rest) = katalog(&t, Vec::new());
+    let job = cat.import_folder(root.clone());
+    let (_, s) = job_ende(&cat, &mut rest, job);
+    assert_eq!(s.added, 1, "{s:?}");
+    std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o444)).unwrap();
+    // Root sieht alles: dann prueft der Test nichts.
+    let gesperrt = std::fs::metadata(sub.join("a.jpg")).is_err();
+    let job = cat.import_folder(root);
+    let (_, s) = job_ende(&cat, &mut rest, job);
+    std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if !gesperrt {
+        eprintln!("SKIP stat_fehler_nicht_fehlt (laeuft als root)");
+        return;
+    }
+    assert_eq!(s.failed, 1, "{s:?}");
+    let fehlt: i64 = wert(&t.paths(), "SELECT count(*) FROM images WHERE missing = 1");
+    assert_eq!(fehlt, 0);
+    cat.shutdown();
+}

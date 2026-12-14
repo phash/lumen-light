@@ -286,6 +286,11 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   `card-detected-import` und `source-card-{n}`. Windows: `canonicalize` liefert `\\?\C:\…` -> Pfadvergleiche
   ueber `own_writes::same_key`. Plan + Ledger: `docs/superpowers/plans/2026-12-05-n6-catalog.md`,
   `...-n6-ledger.md`, Spec `docs/superpowers/specs/2026-12-05-n6-catalog-design.md` (Nachtrag „Umsetzung“).
+- **Volles Dateisystem (Tests `platte_voll`, `platte_voll_temp_weg`)**: `desktop/scripts/n6-loopfs.sh up|down`
+  legt per sudo ein kleines ext4-Loop-Dateisystem an (bei Fehler in `up` raeumt eine ERR-Falle Mount, Loop-Geraet
+  und Ordner wieder weg; Selbsttest ohne sudo `desktop/scripts/n6-loopfs-test.sh`). `desktop/scripts/n6-card-tests.sh`
+  (nur testbox, NOPASSWD-sudo) setzt `LUMEN_TEST_FULL_FS` auf den Mount und `LUMEN_REQUIRE_FULL_FS=1`: dann ist
+  ein SKIP von `platte_voll_temp_weg` ein Fehler. Ohne die Variablen SKIPpen beide Tests gezaehlt.
 - **Export `lumen-export` (N8)**: Crate ohne GPU/egui/Katalog (nur `lumen-export → image/tiff`, `lumen-catalog → lumen-export`
   fuer `EXPORT_DIR`): `ExportOptions` (3 Vorgaben Web/Voll/TIFF + zuletzt benutzte Werte), `naming` (Stamm, Kollision `-2`, `-3`,
   nie ueberschreiben), `resize_to` (sRGB-Werte, Box bis 2x dann Lanczos3, E5), `encode` (JPEG/PNG/TIFF16 Deflate, EXIF aus

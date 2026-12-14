@@ -161,11 +161,12 @@ pub fn index_fallback(data_dir: &Path) -> HashMap<PathBuf, PathBuf> {
         let p = e.path();
         if !e.file_type().is_ok_and(|t| t.is_file())
             || p.extension().and_then(|x| x.to_str()) != Some("lumen")
-            || e.metadata().is_ok_and(|m| m.len() > MAX_SIDECAR_BYTES)
         {
             continue;
         }
-        let Ok(bytes) = std::fs::read(&p) else {
+        // Zwischen `readdir` und Lesen gegen FIFO/Symlink getauscht: nie
+        // haengen (CATB-5).
+        let Some(Ok((bytes, _))) = lumen_sidecar::read_regular(&p, MAX_SIDECAR_BYTES) else {
             continue;
         };
         let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else {

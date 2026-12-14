@@ -12,7 +12,7 @@
 //! nie auf dem UI-Thread; den Abschluss treibt `device.poll` dort selbst
 //! (haengt nicht an UI-Frames, KWin/DPMS ohne Frame-Callbacks).
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -29,6 +29,15 @@ pub const RESERVE_MS: f64 = 2.0;
 /// Hoechstens so lange wartet `submit_background` nach dem Submit auf die
 /// GPU.
 pub const BG_SUBMIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Nach `BG_SUBMIT_TIMEOUT` wartet der Scheduler noch so lange auf die
+/// Einreichung, bevor er den Platz „in Arbeit“ freigibt (Review r1 GPU-5 a).
+pub const BG_SUBMIT_NACHLAUF: Duration = Duration::from_secs(60);
+/// Laengstes einzelnes `device.poll(Wait)` (Review r2 GPU-1): wgpu haelt
+/// waehrend des Wartens eine Lesesperre, die `SurfaceTexture::present` und
+/// `Texture::destroy` auf dem UI-Thread brauchen; in kurzen Scheiben
+/// gewartet, kommt der UI-Thread zwischendurch dran.
+pub const BG_POLL_SLICE: Duration = Duration::from_millis(50);
 /// Laengster Schlaf zwischen zwei Pruefungen des Tors (`Admit::Wait`).
 const WAIT_SLICE_MS: u64 = 20;
 /// Wartezeit, wenn nur das Budget fehlt (der naechste Editor-Frame
@@ -82,7 +91,6 @@ struct Zustand {
     last_interaction: Option<u64>,
     pause_enabled: bool,
     foreground_decode: bool,
-    in_flight: bool,
 }
 
 /// Tor fuer Hintergrund-Submits, siehe Modulkommentar. Geteilt per `Arc`
@@ -94,6 +102,13 @@ pub struct GpuScheduler {
     /// Aufrufer, die gerade in `submit_background*` auf das Tor warten
     /// (Testhaken `__waiting`).
     wartend: AtomicUsize,
+    /// Platz „in Arbeit“. Gesetzt nur unter der Sperre `z` (`belegen`);
+    /// geteilt, damit nach einem Abbruch im Nachlauf der Abschluss-Callback
+    /// der Einreichung ihn freigeben kann (Review r2 GPU-1).
+    in_flight: Arc<AtomicBool>,
+    /// Grenze bis zum Nachlauf in Millisekunden (`BG_SUBMIT_TIMEOUT`,
+    /// Testhaken `__set_submit_timeout`).
+    submit_timeout_ms: AtomicU64,
 }
 
 impl std::fmt::Debug for GpuScheduler {
@@ -113,9 +128,10 @@ impl GpuScheduler {
                 last_interaction: None,
                 pause_enabled: true,
                 foreground_decode: false,
-                in_flight: false,
             }),
             wartend: AtomicUsize::new(0),
+            in_flight: Arc::new(AtomicBool::new(false)),
+            submit_timeout_ms: AtomicU64::new(BG_SUBMIT_TIMEOUT.as_millis() as u64),
         })
     }
 
@@ -174,7 +190,7 @@ impl GpuScheduler {
 
     /// Ist ein Hintergrund-Submit in Arbeit?
     pub fn in_flight(&self) -> bool {
-        self.sperre().in_flight
+        self.in_flight.load(Ordering::SeqCst)
     }
 
     /// Darf jetzt ein Hintergrund-Submit mit `predicted_ms` laufen?
@@ -190,7 +206,7 @@ impl GpuScheduler {
         if let Some(rest) = self.pause_rest(z) {
             return Admit::Wait(rest);
         }
-        if z.in_flight {
+        if self.in_flight.load(Ordering::SeqCst) {
             return Admit::Wait(1);
         }
         if predicted_ms > budget_aus(z.interactive_p95) {
@@ -238,7 +254,7 @@ impl GpuScheduler {
     /// weiter teilbar) laeuft nur bei vollem Budget wie einer mit genau
     /// `MAX_BG_SUBMIT_MS`.
     fn belegen(&self, predicted_ms: f64) -> Admit {
-        let mut z = self.sperre();
+        let z = self.sperre();
         let p = if predicted_ms.is_finite() {
             predicted_ms.min(MAX_BG_SUBMIT_MS)
         } else {
@@ -246,13 +262,22 @@ impl GpuScheduler {
         };
         let a = self.pruefe(&z, p);
         if a == Admit::Go {
-            z.in_flight = true;
+            self.in_flight.store(true, Ordering::SeqCst);
         }
         a
     }
 
     fn freigeben(&self) {
-        self.sperre().in_flight = false;
+        self.in_flight.store(false, Ordering::SeqCst);
+    }
+
+    /// Nur Tests: Grenze bis zum Nachlauf statt `BG_SUBMIT_TIMEOUT`.
+    #[doc(hidden)]
+    pub fn __set_submit_timeout(&self, d: Duration) {
+        self.submit_timeout_ms.store(
+            u64::try_from(d.as_millis()).unwrap_or(u64::MAX),
+            Ordering::SeqCst,
+        );
     }
 
     /// Nur Tests: belegt den Platz „in Arbeit“ wie `submit_background`
@@ -297,6 +322,9 @@ impl GpuScheduler {
     /// nicht eingereicht und `GpuError::Cancelled` kommt zurueck. Sonst
     /// bliebe der Thread bei dauerhaft geschlossenem Tor (Vordergrund-
     /// Decode ohne Ende, Budget 0) haengen und `Drop` des Besitzers mit.
+    /// Auch im Nachlauf nach `BG_SUBMIT_TIMEOUT` wird `stop()` je Poll-Scheibe
+    /// gefragt (`Cancelled`; der Platz „in Arbeit“ wird frei, sobald die
+    /// Einreichung fertig ist, Review r2 GPU-1).
     pub fn submit_background_or_stop(
         &self,
         device: &wgpu::Device,
@@ -308,19 +336,44 @@ impl GpuScheduler {
         self.warte_auf_tor(predicted_ms, stop)?;
         let start = Instant::now();
         let idx = queue.submit([cmd]);
-        let poll = device.poll(wgpu::PollType::Wait {
-            submission_index: Some(idx),
-            timeout: Some(BG_SUBMIT_TIMEOUT),
-        });
-        let ms = start.elapsed().as_secs_f64() * 1e3;
+        let timeout = Duration::from_millis(self.submit_timeout_ms.load(Ordering::SeqCst));
+        // Bis `timeout` normal warten, danach Nachlauf bis `BG_SUBMIT_NACHLAUF`:
+        // die Einreichung laeuft noch, der Platz „in Arbeit“ bleibt belegt,
+        // bis sie fertig ist (Review r1 GPU-5 a), sonst liefe der naechste
+        // Hintergrund-Submit parallel an. Beides in kurzen Scheiben (Review
+        // r2 GPU-1), im Nachlauf mit `stop()` je Scheibe.
+        let mut im_nachlauf = false;
+        let ergebnis = loop {
+            match device.poll(wgpu::PollType::Wait {
+                submission_index: Some(idx.clone()),
+                timeout: Some(BG_POLL_SLICE),
+            }) {
+                // Fertig erst im Nachlauf: wie bisher als Zeitueberschreitung.
+                Ok(_) if im_nachlauf => break Err(zu_lang()),
+                Ok(_) => break Ok(start.elapsed().as_secs_f64() * 1e3),
+                Err(wgpu::PollError::Timeout) => {}
+                Err(e) => break Err(GpuError::Readback(format!("Warten auf die GPU: {e}"))),
+            }
+            let vergangen = start.elapsed();
+            if vergangen < timeout {
+                continue;
+            }
+            im_nachlauf = true;
+            if vergangen >= timeout + BG_SUBMIT_NACHLAUF {
+                // Haengender Treiber: Platz nach dem Nachlauf freigeben.
+                break Err(zu_lang());
+            }
+            if stop() {
+                // Abbruch im Nachlauf: nicht weiter warten, den Platz gibt
+                // der Abschluss der Einreichung frei (naechster Poll eines
+                // beliebigen Threads).
+                let platz = Arc::clone(&self.in_flight);
+                queue.on_submitted_work_done(move || platz.store(false, Ordering::SeqCst));
+                return Err(GpuError::Cancelled);
+            }
+        };
         self.freigeben();
-        match poll {
-            Ok(_) => Ok(ms),
-            Err(wgpu::PollError::Timeout) => Err(GpuError::Readback(
-                "Hintergrund-Submit nach 5 s nicht fertig".into(),
-            )),
-            Err(e) => Err(GpuError::Readback(format!("Warten auf die GPU: {e}"))),
-        }
+        ergebnis
     }
 
     /// Wartet, bis `belegen` den Platz „in Arbeit“ vergibt, oder bricht bei
@@ -343,6 +396,10 @@ impl GpuScheduler {
         self.wartend.fetch_sub(1, Ordering::SeqCst);
         ergebnis
     }
+}
+
+fn zu_lang() -> GpuError {
+    GpuError::Readback("Hintergrund-Submit nach 5 s nicht fertig".into())
 }
 
 /// Budget-Formel (A18).

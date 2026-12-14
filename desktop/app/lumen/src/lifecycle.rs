@@ -31,6 +31,10 @@ use crate::strings;
 pub const ENV_RESTARTS: &str = "LUMEN_RESTARTS";
 /// Umgebungsvariable mit dem Zeitpunkt des letzten Neustarts (Unix-ms).
 pub const ENV_RESTART_AT: &str = "LUMEN_RESTART_AT";
+/// Katalog-Bild, das nach dem Neustart wieder im Editor geoeffnet wird.
+pub const ENV_RESTART_IMAGE_ID: &str = "LUMEN_RESTART_IMAGE_ID";
+/// Ansicht nach dem Neustart (`library`).
+pub const ENV_RESTART_VIEW: &str = "LUMEN_RESTART_VIEW";
 /// Ein weiterer Grafikfehler innerhalb dieser Zeit nach einem Neustart
 /// zeigt die Fehlerseite statt eines Neustarts.
 pub const RESTART_WINDOW_MS: u64 = 60_000;
@@ -92,12 +96,33 @@ pub fn unix_ms(t: SystemTime) -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
+/// Was nach dem Neustart wieder offen sein soll.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RestartView {
+    /// Offenes Katalog-Bild (Editor).
+    pub image_id: Option<i64>,
+    /// Bibliothek war die Ansicht.
+    pub library: bool,
+}
+
 /// Umgebung des neuen Prozesses.
 pub fn restart_env(n: u32, now_ms: u64) -> Vec<(String, String)> {
-    vec![
+    restart_env_with(n, now_ms, RestartView::default())
+}
+
+/// Umgebung des neuen Prozesses samt Katalog-Kontext (Bild bzw. Ansicht).
+pub fn restart_env_with(n: u32, now_ms: u64, v: RestartView) -> Vec<(String, String)> {
+    let mut env = vec![
         (ENV_RESTARTS.to_owned(), n.to_string()),
         (ENV_RESTART_AT.to_owned(), now_ms.to_string()),
-    ]
+    ];
+    if let Some(id) = v.image_id {
+        env.push((ENV_RESTART_IMAGE_ID.to_owned(), id.to_string()));
+    }
+    if v.library {
+        env.push((ENV_RESTART_VIEW.to_owned(), "library".to_owned()));
+    }
+    env
 }
 
 /// Werte aus der Umgebung beim Start (`main.rs`).
@@ -105,6 +130,9 @@ pub fn restart_env(n: u32, now_ms: u64) -> Vec<(String, String)> {
 pub struct StartEnv {
     pub restarted: Option<u32>,
     pub restart_at: Option<u64>,
+    /// Nach einem Neustart wieder zu oeffnen (`LUMEN_RESTART_IMAGE_ID`,
+    /// `LUMEN_RESTART_VIEW`); nur mit `restarted`.
+    pub restart_view: RestartView,
     pub diag: Option<crate::diag::DiagMode>,
 }
 
@@ -114,6 +142,10 @@ impl StartEnv {
         StartEnv {
             restarted: parse_restarts(var(ENV_RESTARTS).as_deref()),
             restart_at: parse_restart_at(var(ENV_RESTART_AT).as_deref()),
+            restart_view: RestartView {
+                image_id: var(ENV_RESTART_IMAGE_ID).and_then(|s| s.trim().parse().ok()),
+                library: var(ENV_RESTART_VIEW).as_deref() == Some("library"),
+            },
             diag: crate::diag::DiagMode::from_env(),
         }
     }
@@ -123,11 +155,25 @@ impl StartEnv {
 /// neue Prozess laeuft unabhaengig weiter.
 pub struct ProcessSpawner;
 
+/// Befehl fuer den Neustart. Der Kontext eines frueheren Neustarts
+/// (`LUMEN_RESTART_IMAGE_ID`/`LUMEN_RESTART_VIEW`) wird nie vererbt: nur
+/// was `env` traegt, gilt (Review r2 APPEDITOR-2).
+pub fn restart_command(
+    exe: &std::path::Path,
+    args: &[OsString],
+    env: &[(String, String)],
+) -> Command {
+    let mut c = Command::new(exe);
+    c.args(args)
+        .env_remove(ENV_RESTART_IMAGE_ID)
+        .env_remove(ENV_RESTART_VIEW)
+        .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    c
+}
+
 impl RestartSpawner for ProcessSpawner {
     fn spawn(&self, args: &[OsString], env: &[(String, String)]) -> io::Result<()> {
-        Command::new(std::env::current_exe()?)
-            .args(args)
-            .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        restart_command(&std::env::current_exe()?, args, env)
             .spawn()
             .map(drop)
     }
@@ -372,6 +418,48 @@ mod tests {
                 (ENV_RESTARTS.to_owned(), "2".to_owned()),
                 (ENV_RESTART_AT.to_owned(), "7".to_owned())
             ]
+        );
+    }
+
+    /// R2-APPEDITOR-2: der zweite Neustart erbt Bild bzw. Ansicht des
+    /// ersten nicht.
+    #[test]
+    fn neustart_umgebung_ohne_alten_kontext() {
+        let envs = |v: RestartView| -> Vec<(String, Option<String>)> {
+            restart_command(
+                std::path::Path::new("lumen"),
+                &[],
+                &restart_env_with(2, 7, v),
+            )
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect()
+        };
+        let ohne = envs(RestartView::default());
+        assert!(
+            ohne.contains(&(ENV_RESTART_IMAGE_ID.to_owned(), None)),
+            "{ohne:?}"
+        );
+        assert!(
+            ohne.contains(&(ENV_RESTART_VIEW.to_owned(), None)),
+            "{ohne:?}"
+        );
+        let mit = envs(RestartView {
+            image_id: Some(42),
+            library: false,
+        });
+        assert!(
+            mit.contains(&(ENV_RESTART_IMAGE_ID.to_owned(), Some("42".to_owned()))),
+            "{mit:?}"
+        );
+        assert!(
+            mit.contains(&(ENV_RESTART_VIEW.to_owned(), None)),
+            "{mit:?}"
         );
     }
 

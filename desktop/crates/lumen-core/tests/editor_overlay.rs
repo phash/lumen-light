@@ -674,11 +674,11 @@ fn radius_tasten_rueckfall() {
         n(HandleId::RadialRy, "ArrowUp", true, &m),
         radii(0.25, 0.3 - 0.05)
     );
-    // Untergrenze 0,01 (die Aktion klemmt danach auf 0,02).
-    let klein = radial("r", pt(0.5, 0.5), 0.012, 0.3);
+    // Untergrenze 0,02 = Grenze der Aktion (Review r1 CORE-11).
+    let klein = radial("r", pt(0.5, 0.5), 0.032, 0.3);
     assert_eq!(
         n(HandleId::RadialRx, "ArrowLeft", true, &klein),
-        radii(0.01, 0.3)
+        radii(0.02, 0.3)
     );
     // Keine Pfeiltaste: nichts.
     assert_eq!(n(HandleId::RadialRx, "a", false, &m), None);
@@ -911,4 +911,102 @@ fn nicht_endliche_griffe_fehlen() {
     assert!(mask_handles(&o, &m).is_empty());
     assert!(radial_outline(&o, &radial_of(&m)).is_empty());
     assert_eq!(hit_test(&o, screen((0.5, 0.5)), Some(&m)), None);
+}
+
+/// Review r1 CORE-11: am Minimum (0,02) liefert Pfeil-links keinen Edit
+/// (sonst leerer Undo-Schritt und Autosave).
+#[test]
+fn radius_am_minimum_kein_edit() {
+    let o = ctx(CropRect::default(), 0.0, false);
+    let m = radial("r", pt(0.5, 0.5), 0.02, 0.02);
+    for (h, k) in [
+        (HandleId::RadialRx, "ArrowLeft"),
+        (HandleId::RadialRx, "ArrowDown"),
+        (HandleId::RadialRy, "ArrowUp"),
+        (HandleId::RadialRy, "ArrowLeft"),
+    ] {
+        assert_eq!(
+            nudge(&o, h, &key(k, false), AspectRatio::Free, Some(&m)),
+            None,
+            "{h:?} {k}"
+        );
+    }
+}
+
+/// Review r2 CORE-1: am Maximum (1,0) liefert Vergroessern keinen Edit;
+/// knapp darunter wird auf 1 geklemmt.
+#[test]
+fn radius_am_maximum_kein_edit() {
+    let o = ctx(CropRect::default(), 0.0, false);
+    let m = radial("r", pt(0.5, 0.5), 1.0, 1.0);
+    for (h, k) in [
+        (HandleId::RadialRx, "ArrowRight"),
+        (HandleId::RadialRx, "ArrowUp"),
+        (HandleId::RadialRy, "ArrowDown"),
+        (HandleId::RadialRy, "ArrowRight"),
+    ] {
+        assert_eq!(
+            nudge(&o, h, &key(k, false), AspectRatio::Free, Some(&m)),
+            None,
+            "{h:?} {k}"
+        );
+    }
+    let m = radial("r", pt(0.5, 0.5), 0.98, 0.98);
+    let e = nudge(
+        &o,
+        HandleId::RadialRx,
+        &key("ArrowRight", true),
+        AspectRatio::Free,
+        Some(&m),
+    );
+    assert_eq!(
+        e,
+        Some(OverlayEdit::RadialRadii {
+            id: MaskId("r".into()),
+            rx: 1.0,
+            ry: 0.98
+        })
+    );
+}
+
+/// Review r2 CORE-1: ein Punkt bzw. Zentrum am Bildrand liefert beim
+/// Schieben ueber den Rand keinen Edit.
+#[test]
+fn punkt_am_rand_kein_edit() {
+    let o = ctx(CropRect::default(), 0.0, false);
+    let r = radial("r", pt(1.0, 0.5), 0.2, 0.2);
+    assert_eq!(
+        nudge(
+            &o,
+            HandleId::RadialCenter,
+            &key("ArrowRight", false),
+            AspectRatio::Free,
+            Some(&r)
+        ),
+        None
+    );
+    let l = linear("l", pt(0.0, 0.0), pt(1.0, 1.0));
+    for (h, k) in [
+        (HandleId::LinearP1, "ArrowLeft"),
+        (HandleId::LinearP1, "ArrowUp"),
+        (HandleId::LinearP2, "ArrowRight"),
+        (HandleId::LinearP2, "ArrowDown"),
+    ] {
+        assert_eq!(
+            nudge(&o, h, &key(k, false), AspectRatio::Free, Some(&l)),
+            None,
+            "{h:?} {k}"
+        );
+    }
+    // Vom Rand weg bleibt ein Edit.
+    assert!(
+        nudge(
+            &o,
+            HandleId::RadialCenter,
+            &key("ArrowLeft", false),
+            AspectRatio::Free,
+            Some(&r)
+        )
+        .is_some()
+    );
 }

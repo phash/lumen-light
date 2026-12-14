@@ -283,17 +283,23 @@ where
                     let nbr = part.len() / bcols;
                     let sy0 = br0 * WT_BLOCK;
                     let sy1 = ((br0 + nbr) * WT_BLOCK).min(ys.len());
-                    let r0 = ys[sy0] - 2;
-                    let r1 = ys[sy1 - 1] + 2;
-                    let mut rows: Vec<Vec<[f32; 3]>> = Vec::with_capacity(r1 - r0 + 1);
-                    for r in r0..=r1 {
-                        let mut v = Vec::with_capacity(w);
-                        row(r, &mut v);
-                        assert_eq!(v.len(), w, "Zeile {r}: Laenge");
-                        rows.push(v);
-                    }
-                    let at = |x: usize, y: usize| rows[y - r0][x];
+                    // Ringpuffer aus 5 Zeilen (y-2..=y+2), Zeile r in Platz
+                    // r % 5 (Review r1 GPU-3: frueher alle Zeilen des Bandes,
+                    // zusammen 12 B/px). Gleiche Zeilenwerte, gleiche
+                    // Akkumulationsreihenfolge: Ergebnis bitgleich.
+                    let mut ring: [(usize, Vec<[f32; 3]>); 5] =
+                        std::array::from_fn(|_| (usize::MAX, Vec::with_capacity(w)));
                     for (si, &y) in ys.iter().enumerate().take(sy1).skip(sy0) {
+                        for r in y - 2..=y + 2 {
+                            let platz = &mut ring[r % 5];
+                            if platz.0 != r {
+                                row(r, &mut platz.1);
+                                assert_eq!(platz.1.len(), w, "Zeile {r}: Laenge");
+                                platz.0 = r;
+                            }
+                        }
+                        let ring = &ring;
+                        let at = |x: usize, y: usize| ring[y % 5].1[x];
                         let brow = si / WT_BLOCK - br0;
                         for (sj, &x) in xs.iter().enumerate() {
                             let b = &mut part[brow * bcols + sj / WT_BLOCK];
@@ -473,13 +479,25 @@ pub(crate) struct DenoiseKey {
 }
 
 /// Wirksame Regler `(nr, nrc, detail)`: unter der Stufenschwelle (`> 0.001`
-/// wie im GLSL) 0; `detail` wirkt nur mit aktiver Luminanz.
+/// wie im GLSL) 0; `detail` wirkt nur mit aktiver Luminanz und liegt in
+/// [0, 1], nicht endlich = 0 (Review r1 GPU-7: `DevelopParams` ist
+/// oeffentlich, ein Detail ueber 1,25 machte den Luma-Faktor negativ und
+/// die Garrote teilte durch 0).
+///
+/// Review r2 GPU-2: auch `nr`/`nrc` nur endlich und in [0, 1] (Reglerbereich),
+/// sonst ergab +inf mit einer Rauschklasse sigma 0 eine NaN-Schwelle.
 fn wirksame_regler(a: &Adjustments) -> (f64, f64, f64) {
-    let an = |v: f64| if v > STAGE_THRESHOLD { v } else { 0.0 };
+    let an = |v: f64| {
+        if v.is_finite() && v > STAGE_THRESHOLD {
+            v.min(1.0)
+        } else {
+            0.0
+        }
+    };
     let nr = an(a.noise_reduction);
     let nrc = an(a.noise_reduction_color);
-    let detail = if nr > 0.0 {
-        a.noise_reduction_detail
+    let detail = if nr > 0.0 && a.noise_reduction_detail.is_finite() {
+        a.noise_reduction_detail.clamp(0.0, 1.0)
     } else {
         0.0
     };
@@ -558,8 +576,10 @@ pub(crate) fn level_uniforms(
         DenoiseLevel {
             sigma: table[i],
             gains: [
-                (nr * DENOISE_LUMA_GAIN * detail_faktor) as f32,
-                (nrc * DENOISE_CHROMA_GAIN) as f32,
+                // Nie negativ (Review r1 GPU-7): eine negative Schwelle
+                // liesse `thresh` durch 0 teilen.
+                (nr * DENOISE_LUMA_GAIN * detail_faktor).max(0.0) as f32,
+                (nrc * DENOISE_CHROMA_GAIN).max(0.0) as f32,
                 (k[i] / g[i]) as f32,
                 DENOISE_GUIDE_E0 as f32,
             ],
@@ -582,6 +602,87 @@ pub(crate) fn garrote(d: f32, t: f32) -> f32 {
 mod tests {
     use super::*;
     use lumen_core::tonemap::{linear_to_srgb, srgb_to_linear};
+
+    /// Review r1 GPU-7: Regler ausserhalb des Bereichs geben nie eine
+    /// negative oder nicht endliche Schwelle.
+    #[test]
+    fn garrote_negative_schwelle_ohne_nan() {
+        let model = NoiseModel {
+            sigma: [[0.01; NOISE_CLASSES]; 3],
+            ref_long_edge: 1000,
+        };
+        for detail in [5.0, 1.3, -2.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut a = Adjustments::new_image();
+            a.noise_reduction = 0.8;
+            a.noise_reduction_color = 0.5;
+            a.noise_reduction_detail = detail;
+            for l in level_uniforms(&model, 1000, &a) {
+                assert!(
+                    l.gains[0].is_finite() && l.gains[0] >= 0.0,
+                    "{detail}: {:?}",
+                    l.gains
+                );
+                assert!(l.gains[1].is_finite() && l.gains[1] >= 0.0);
+            }
+        }
+        // Gueltige Werte unveraendert.
+        let mut a = Adjustments::new_image();
+        a.noise_reduction = 0.8;
+        a.noise_reduction_detail = 0.5;
+        let l = level_uniforms(&model, 1000, &a);
+        assert_eq!(
+            l[0].gains[0],
+            (0.8 * DENOISE_LUMA_GAIN * (1.0 - DENOISE_DETAIL_GAIN * 0.5)) as f32
+        );
+    }
+
+    /// Review r2 GPU-2: nicht endliche oder riesige `nr`/`nrc` geben nie
+    /// eine unendliche Schwelle (mit einer Klasse sigma 0 waere sie NaN).
+    #[test]
+    fn garrote_nicht_endliche_regler() {
+        let model = NoiseModel {
+            sigma: [[0.0; NOISE_CLASSES]; 3],
+            ref_long_edge: 1000,
+        };
+        for v in [f64::INFINITY, 1e300, f64::NAN, -1.0, f64::NEG_INFINITY, 5.0] {
+            for luma in [true, false] {
+                let mut a = Adjustments::new_image();
+                if luma {
+                    a.noise_reduction = v;
+                    a.noise_reduction_color = 0.5;
+                } else {
+                    a.noise_reduction = 0.5;
+                    a.noise_reduction_color = v;
+                }
+                for l in level_uniforms(&model, 1000, &a) {
+                    for g in &l.gains[..2] {
+                        assert!(g.is_finite() && *g >= 0.0, "{v} luma {luma}: {:?}", l.gains);
+                    }
+                    // Schwelle wie im Shader: gains * sigma bleibt endlich.
+                    for c in &l.sigma {
+                        assert!((l.gains[0] * c[0]).is_finite());
+                        assert!((l.gains[1] * c[1]).is_finite());
+                    }
+                }
+            }
+            // Nur ein nicht endlicher Regler schaltet das Entrauschen nicht
+            // ein.
+            let mut a = Adjustments::new_image();
+            a.noise_reduction = v;
+            if !v.is_finite() {
+                assert!(!crate::params::denoise_active(&a), "{v}");
+            }
+        }
+        // Ueber 1 wie 1 (Reglerbereich).
+        let mut a = Adjustments::new_image();
+        a.noise_reduction = 5.0;
+        let mut b = Adjustments::new_image();
+        b.noise_reduction = 1.0;
+        assert_eq!(
+            level_uniforms(&model, 1000, &a),
+            level_uniforms(&model, 1000, &b)
+        );
+    }
 
     const NOISE_A: f64 = 0.002;
     const NOISE_B: f64 = 1e-5;
