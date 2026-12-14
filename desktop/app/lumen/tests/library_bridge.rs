@@ -619,6 +619,38 @@ fn gezeichnet(n: i64) -> (FakeCatalog, Settings, LibraryState<()>) {
     (fake, s, lib)
 }
 
+/// Neue Reihenfolge nach dem Zeichnen (Import, Sortierung): die sichtbaren
+/// IDs des letzten Frames stehen jetzt absteigend in `ids`. `tick_view`
+/// darf daran nicht scheitern (Windows-VM: Ueberlauf bei `b - a` in
+/// `ordner_hinzufuegen_bis_kacheln`) und fordert die Seiten um die
+/// sichtbaren Bilder an.
+#[test]
+fn neue_reihenfolge_vor_dem_naechsten_frame() {
+    use lumen_catalog::query::QueryResult;
+    let (fake, s, mut lib) = gezeichnet(1_000);
+    lib.handle(
+        CatalogEvent::QueryDone(QueryResult {
+            generation: 1,
+            ids: (1..=1_000).rev().map(ImageId).collect(),
+            filtered_total: 1_000,
+            source_total: 1_000,
+            hidden_last_import: 0,
+        }),
+        &fake,
+        &s,
+    );
+    let erste = lib.index_of(ImageId(41)).expect("41");
+    let letzte = lib.index_of(ImageId(48)).expect("48");
+    assert!(erste > letzte, "Testvoraussetzung: {erste} > {letzte}");
+    let vorher = fake.calls().len();
+    lib.tick_view(&fake, &s);
+    let seiten = fake.calls()[vorher..]
+        .iter()
+        .filter(|c| matches!(c, Call::FetchRows(ids, _) if ids.contains(&ImageId(41))))
+        .count();
+    assert!(seiten > 0, "{:?}", fake.calls());
+}
+
 fn angefragt(lib: &LibraryState<()>) -> Vec<ImageId> {
     lib.queued_requests().iter().map(|(id, _)| *id).collect()
 }

@@ -926,6 +926,11 @@ impl<T> LibraryState<T> {
             (Some(l), Some(a), Some(b)) => {
                 let a = self.index_of(*a).unwrap_or(0);
                 let b = self.index_of(*b).unwrap_or(a);
+                // `visible` stammt aus dem letzten Frame; hat sich `ids`
+                // seitdem geaendert (Import, neue Sortierung), kann das
+                // erste sichtbare Bild jetzt hinter dem letzten stehen
+                // (sonst Ueberlauf bei `b - a`, Windows-VM).
+                let (a, b) = (a.min(b), a.max(b));
                 let schirm = ((l.view_h / l.row_h.max(1.0)).ceil() as usize + 1) * l.cols.max(1);
                 Some((a, b, schirm))
             }
