@@ -17,9 +17,9 @@ use std::time::{Duration, Instant};
 
 use image::{ImageFormat, Rgb, RgbImage};
 use lumen_raw::{
-    Claim, DRAG_PROXY_MIN_EDGE, DecodeMode, Decoder, DecoderRegistry, ImageSink, OpenOptions,
-    PROXY_MAX_LONG_EDGE, PixelFormat, RawCompression, RawError, RawFormat, RawMeta, RawSource,
-    Rgb16Image, SourceFormat, StageEvent, StagedOpen, TaskCx, box_downscale, decode,
+    Claim, DRAG_PROXY_MIN_EDGE, DecodeMode, Decoder, DecoderRegistry, HashGate, ImageSink,
+    OpenOptions, PROXY_MAX_LONG_EDGE, PixelFormat, RawCompression, RawError, RawFormat, RawMeta,
+    RawSource, Rgb16Image, SourceFormat, StageEvent, StagedOpen, TaskCx, box_downscale, decode,
     drag_proxy_long_edge, open_staged, proxy_long_edge, testutil,
 };
 use tiff_builder::{Ifd, Wert, tiff};
@@ -660,6 +660,17 @@ fn mit_hash(w: &Wecker, delay: Duration) -> OpenOptions {
     }
 }
 
+/// Optionen mit Weckruf, Fingerabdruck und Hash-Tor: `lumen-hash` rechnet
+/// erst, wenn der Test `tor.open()` ruft (kein Wettlauf gegen die Uhr).
+fn mit_tor(w: &Wecker, tor: &HashGate) -> OpenOptions {
+    OpenOptions {
+        notify: Some(w.notify()),
+        fingerprint: true,
+        __hash_gate: Some(tor.clone()),
+        ..OpenOptions::default()
+    }
+}
+
 fn index(v: &[StageEvent], was: &str) -> Option<usize> {
     v.iter().position(|e| art(e) == was)
 }
@@ -761,14 +772,25 @@ fn notify_auch_nach_panik() {
 fn finished_erst_nach_hash() {
     let path = temp_jpeg("hash-spaet.jpg");
     let w = Wecker::default();
-    let open = open_staged(
-        path.clone(),
-        mit_hash(&w, Duration::from_millis(200)),
-        registry(),
-    );
-    let ev = bis_ende(&open, &w, STUFE_MAX);
+    let tor = HashGate::default();
+    let open = open_staged(path.clone(), mit_tor(&w, &tor), registry());
+    let (worker_tx, worker_rx) = mpsc::channel();
+    open.__on_worker_exit(Box::new(move || {
+        let _ = worker_tx.send(());
+    }));
+    let ev = bis_ende_mit(&open, &w, STUFE_MAX, |e| {
+        if matches!(e, StageEvent::Full { .. }) {
+            // Worker ist durch, der Hash steht noch vor dem Tor: nicht fertig.
+            worker_rx
+                .recv_timeout(STUFE_MAX)
+                .expect("Worker endet nicht");
+            assert!(!open.is_finished(), "fertig vor dem Hash");
+            tor.open();
+        }
+    });
     std::fs::remove_file(&path).ok();
     let a = arten(&ev);
+    assert!(tor.is_open(), "kein Full: {a:?}");
     let fp = index(&ev, "Fingerprint").unwrap_or_else(|| panic!("kein Fingerprint: {a:?}"));
     let ed = index(&ev, "Editable").unwrap_or_else(|| panic!("kein Editable: {a:?}"));
     assert!(ed < fp, "Editable vor dem verzoegerten Hash: {a:?}");
@@ -784,16 +806,15 @@ fn abbruch_laesst_hash_fertig_rechnen() {
         sha2::Sha256::digest(std::fs::read(&path).expect("lesbar")).into()
     };
     let w = Wecker::default();
-    let open = open_staged(
-        path.clone(),
-        mit_hash(&w, Duration::from_millis(200)),
-        registry(),
-    );
+    let tor = HashGate::default();
+    let open = open_staged(path.clone(), mit_tor(&w, &tor), registry());
     let mut abgebrochen = false;
     let ev = bis_ende_mit(&open, &w, STUFE_MAX, |e| {
         if matches!(e, StageEvent::FileSize(_)) {
             open.cancel();
             abgebrochen = true;
+            // Erst nach dem Abbruch hashen: der Hash rechnet trotzdem fertig.
+            tor.open();
         }
     });
     std::fs::remove_file(&path).ok();
@@ -812,13 +833,11 @@ fn abbruch_laesst_hash_fertig_rechnen() {
 fn is_finished_oeffentlich() {
     let path = temp_jpeg("hash-ende.jpg");
     let w = Wecker::default();
-    let open = open_staged(
-        path.clone(),
-        mit_hash(&w, Duration::from_millis(200)),
-        registry(),
-    );
-    // Der Hash wartet 200 ms: so frueh kann nichts zu Ende sein.
+    let tor = HashGate::default();
+    let open = open_staged(path.clone(), mit_tor(&w, &tor), registry());
+    // Der Hash wartet vor dem Tor: so frueh kann nichts zu Ende sein.
     assert!(!open.is_finished());
+    tor.open();
     let ev = bis_ende_mit(&open, &w, STUFE_MAX, |_| {});
     std::fs::remove_file(&path).ok();
     assert!(index(&ev, "Fingerprint").is_some(), "{:?}", arten(&ev));
