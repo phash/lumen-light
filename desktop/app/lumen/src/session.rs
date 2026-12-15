@@ -120,6 +120,25 @@ pub struct Session {
     pub row_focal_len: Option<f64>,
     /// Smart-Suggestion dieser Sitzung (einmal je Oeffnen).
     pub suggest: SuggestPhase,
+    /// N7 Task 14: das laufende Neuladen (`catalog_reload`) loest einen
+    /// Konflikt (Banner, eigener Stand als Undo-Schritt).
+    pub reload_conflict: bool,
+    /// N7 Task 14: Antwort eines Neuladens, die waehrend einer Geste kam;
+    /// angewandt, sobald die Geste endet (nur `logic()`).
+    pub reload_waiting: Option<ReloadAnswer>,
+    /// N7 Task 14: ein `ImagesChanged` dieses Bildes kam, waehrend die
+    /// Sitzung ruhte (Bibliothek): beim Zurueckwechseln neu laden, wenn die
+    /// Revision abweicht (Spec „Editor-Sitzung und Revision“).
+    pub catalog_touched: bool,
+}
+
+/// Antwort von `load_edit` fuer ein Neuladen (N7 Task 14).
+#[derive(Clone, Debug)]
+pub struct ReloadAnswer {
+    pub state: Option<Box<ImageEditState>>,
+    pub revision: i64,
+    pub sidecar: Option<StoredSidecar>,
+    pub conflict: bool,
 }
 
 /// Ablauf der Smart-Suggestion je Sitzung (Spec „Smart-Suggestion im
@@ -166,6 +185,9 @@ impl Session {
             loaded_preset_id: None,
             row_focal_len: None,
             suggest: SuggestPhase::Waiting,
+            reload_conflict: false,
+            reload_waiting: None,
+            catalog_touched: false,
         }
     }
 
@@ -213,6 +235,12 @@ pub enum BannerKind {
     /// N7 Task 12: Smart-Suggestion `preset-suggestion` (bis zum naechsten
     /// Bild ausblendbar).
     Suggestion,
+    /// N7 Task 14: Katalogstand nach Konflikt neu geladen, eigener Stand
+    /// liegt als Undo-Schritt davor (`editor-conflict-notice`).
+    Conflict,
+    /// N7 Task 14: Katalog-Schreibfehler beim Speichern (`EditFailed`),
+    /// zeigt wie ein Fehler (`editor-error`).
+    CatalogWrite,
 }
 
 impl BannerKind {

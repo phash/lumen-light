@@ -1688,13 +1688,14 @@ fn verworfener_eigener_stand_bleibt_abrufbar() {
     antworte_edit(&mut l, 1, Some(stand(-1.0)), 4);
     warte_offen(&mut l, 1);
     assert_eq!(belichtung(&l), -1.0);
-    let verloren = l.a().lost_own_state(ImageId(1)).expect("abrufbar");
-    assert_eq!(verloren.adjustments.exposure, 0.5);
-    assert!(l.a().lost_own_state(ImageId(2)).is_none());
-    // Fix-Runde 2: Schliessen (anderes Bild) leert den Eintrag.
-    l.app().open_catalog_image(ImageId(2));
+    // N7 Task 14: der verworfene Stand ist ein Undo-Schritt vor dem
+    // Katalog-Stand (mit Banner); der Eintrag ist danach leer.
+    assert!(l.a().lost_own_state(ImageId(1)).is_none(), "angeboten");
+    assert!(l.gibt(ids::EDITOR_CONFLICT_NOTICE));
+    l.app().undo();
     l.laufen(1);
-    assert!(l.a().lost_own_state(ImageId(1)).is_none());
+    assert_eq!(belichtung(&l), 0.5, "eigener Stand per Strg+Z");
+    assert!(l.a().lost_own_state(ImageId(2)).is_none());
 }
 
 /// Bild 1 offen mit Katalog-Stand (Revision 1) und von Lumen geschriebener
@@ -1881,8 +1882,26 @@ fn neuladen_mitten_im_ziehen_behaelt_geste() {
     bis_neuladen(&mut l, &foto);
     l.app().set_drag(true);
     l.app().set_adjustment(AdjustmentKey::Exposure, 0.3);
-    antworte_edit(&mut l, 1, None, 0);
-    l.laufen(1);
+    // N7 Task 14: die Antwort wartet bis zum Ende der Geste. Im Test endet
+    // sie im naechsten `ui()` (kein Regler gezogen), darum genau ein Frame.
+    let req = l
+        .fake
+        .calls()
+        .iter()
+        .rev()
+        .find_map(|c| match c {
+            Call::LoadEdit(i, r) if *i == ImageId(1) => Some(*r),
+            _ => None,
+        })
+        .unwrap();
+    l.fake.push(CatalogEvent::Edit {
+        req,
+        id: ImageId(1),
+        state: None,
+        revision: 0,
+        sidecar: None,
+    });
+    l.step();
     assert_eq!(belichtung(&l), 0.3, "Geste bleibt");
     let eigen = l
         .a()
@@ -1890,6 +1909,13 @@ fn neuladen_mitten_im_ziehen_behaelt_geste() {
         .expect("ueberholt, abrufbar");
     assert_eq!(eigen.adjustments.exposure, 0.3);
     l.app().set_drag(false);
+    l.laufen(1);
+    // Nach der Geste gilt der Katalogstand; Strg+Z holt die Geste.
+    assert_eq!(belichtung(&l), 0.0);
+    assert!(l.a().lost_own_state(ImageId(1)).is_none());
+    l.app().undo();
+    l.laufen(1);
+    assert_eq!(belichtung(&l), 0.3);
 }
 
 /// Review Minor: Rueckgaengig, waehrend das Bild noch laedt (Katalog-Antwort

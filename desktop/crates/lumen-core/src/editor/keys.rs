@@ -136,6 +136,11 @@ pub mod cmd {
     // Bibliothek, Export fuer das geladene Preset der Editor-Sitzung.
     pub const PRESETS_IMPORT_YAML: &str = "builtin.presets.import_yaml";
     pub const PRESETS_EXPORT_YAML: &str = "builtin.presets.export_yaml";
+    // N7 Task 14: Batch-Apply (Knopf `batch-apply-open`, Menue „Bibliothek →
+    // Preset auf Auswahl anwenden …“) und Rueckgaengig der letzten
+    // Anwendung (Menue „Bearbeiten“, Toast `batch-toast-undo`); keine Taste.
+    pub const PRESETS_BATCH_APPLY: &str = "builtin.presets.batch_apply";
+    pub const PRESETS_BATCH_UNDO: &str = "builtin.presets.batch_undo";
 }
 
 /// Oberste Flaeche ueber der Hauptansicht (N7): Lupe, Vergleich oder ein

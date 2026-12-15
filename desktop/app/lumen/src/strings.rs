@@ -1031,4 +1031,46 @@ ui_strings! {
     GENRE_NATURE = "Natur";
     GENRE_ANIMALS = "Tiere";
     GENRE_SPORT = "Sport";
+
+    // ----- N7 Batch-Apply (Task 14, Spec „Batch-Apply“, `BatchApplyModal.tsx`) -----
+    /// Knopf `batch-apply-open`: „Preset anwenden (n)“.
+    BATCH_APPLY_OPEN_PREFIX = "Preset anwenden (";
+    BATCH_APPLY_OPEN_SUFFIX = ")";
+    /// Menue „Bibliothek → Preset auf Auswahl anwenden …“.
+    CMD_PRESETS_BATCH_APPLY = "Preset auf Auswahl anwenden …";
+    /// Menue „Bearbeiten → Preset-Anwendung rückgängig“.
+    CMD_PRESETS_BATCH_UNDO = "Preset-Anwendung rückgängig";
+    /// Titel des Menueeintrags: „„<Preset>“ auf N Bilder rückgängig machen“.
+    BATCH_UNDO_TITLE_MIDDLE = "“ auf ";
+    BATCH_UNDO_TITLE_SUFFIX_ONE = " Bild rückgängig machen";
+    BATCH_UNDO_TITLE_SUFFIX = " Bilder rückgängig machen";
+    /// Dialogtitel.
+    BATCH_TITLE_ONE = "Preset auf 1 Bild anwenden";
+    BATCH_TITLE_PREFIX = "Preset auf ";
+    BATCH_TITLE_SUFFIX = " Bilder anwenden";
+    /// Erster Eintrag von `batch-preset-select`.
+    BATCH_PRESET_PLACEHOLDER = "Preset wählen …";
+    /// Name von `batch-preset-select`.
+    BATCH_PRESET_LABEL = "Preset";
+    BATCH_APPLY_CONFIRM = "Anwenden";
+    BATCH_CANCEL = "Abbrechen";
+    /// Fortschritt (`batch-progress`, ab 300 ms).
+    BATCH_PROGRESS = "Wird angewendet …";
+    /// Toast und Ansage: „N von N angewendet“.
+    BATCH_APPLIED_MIDDLE = " von ";
+    BATCH_APPLIED_SUFFIX = " angewendet";
+    /// Knopf `batch-toast-undo`.
+    BATCH_TOAST_UNDO = "Rückgängig";
+    /// „Preset-Anwendung rückgängig gemacht (N Bilder)“.
+    BATCH_UNDONE_PREFIX = "Preset-Anwendung rückgängig gemacht (";
+    BATCH_UNDONE_SUFFIX_ONE = " Bild)";
+    BATCH_UNDONE_SUFFIX = " Bilder)";
+    /// Banner nach Neuladen des Katalogstands (Konflikt, Spec
+    /// „Editor-Sitzung und Revision“).
+    EDIT_RELOADED_CONFLICT = "Bearbeitung wurde in der Bibliothek geändert – neu geladen (Rückgängig stellt deine Version wieder her).";
+    /// Undo-Schritt bzw. Ansage beim Neuladen nach einem Batch.
+    HISTORY_PRESET_FROM_LIBRARY = "Preset aus der Bibliothek";
+    /// Katalog-Schreibfehler beim Speichern einer Bearbeitung (`EditFailed`,
+    /// Spec „Fehlerbehandlung“: Katalog gesperrt / Schreibfehler).
+    EDIT_CATALOG_WRITE_FAILED = "Katalog ist gerade nicht beschreibbar – bitte erneut versuchen.";
 }

@@ -106,6 +106,12 @@ pub struct CommandEnv {
     /// Die Editor-Sitzung hat ein geladenes Preset
     /// (`builtin.presets.export_yaml`). Nicht Teil von `EvalEnv`.
     pub loaded_preset: bool,
+    /// Batch-Apply moeglich (N7 Task 14): Bibliothek mit Katalog, Auswahl,
+    /// keine andere Ebene. Nicht Teil von `EvalEnv`.
+    pub batch_apply: bool,
+    /// Eine Preset-Anwendung laesst sich zuruecknehmen (letzte
+    /// `batch_undo_status`-Antwort, Ruling 18). Nicht Teil von `EvalEnv`.
+    pub batch_undo: bool,
 }
 
 impl CommandEnv {
@@ -176,7 +182,7 @@ impl CommandBus {
     pub fn builtin() -> Self {
         use CommandContext::{Editor, Global};
         // (id, Titel, Menue, Kontext, braucht Bild, braucht bearbeitbares Bild)
-        let tabelle: [Zeile; 45] = [
+        let tabelle: [Zeile; 46] = [
             (
                 cmd::FILE_OPEN,
                 strings::MENU_FILE_OPEN,
@@ -279,6 +285,16 @@ impl CommandBus {
                 Editor,
                 true,
                 true,
+            ),
+            // N7 Task 14: letzte Preset-Anwendung zuruecknehmen (auch im
+            // Editor; Titel im Menue mit Preset und Anzahl).
+            (
+                cmd::PRESETS_BATCH_UNDO,
+                strings::CMD_PRESETS_BATCH_UNDO,
+                Some(strings::MENU_EDIT),
+                Global,
+                false,
+                false,
             ),
             (
                 cmd::VIEW_RESET,
@@ -603,6 +619,8 @@ impl CommandBus {
                 cmd::LIBRARY_REBUILD_THUMBS,
                 strings::CMD_LIBRARY_REBUILD_THUMBS,
             ),
+            // N7 Task 14: Batch-Apply auf die Auswahl.
+            (cmd::PRESETS_BATCH_APPLY, strings::CMD_PRESETS_BATCH_APPLY),
         ] {
             bus.register(Command {
                 id,
@@ -824,6 +842,12 @@ impl CommandBus {
             return false;
         }
         if c.id == cmd::PRESETS_EXPORT_YAML && !(env.catalog && env.loaded_preset) {
+            return false;
+        }
+        if c.id == cmd::PRESETS_BATCH_APPLY && !env.batch_apply {
+            return false;
+        }
+        if c.id == cmd::PRESETS_BATCH_UNDO && !env.batch_undo {
             return false;
         }
         // Lupe (N7 Task 4): Oeffnen nur mit Ziel und ohne andere Ebene,

@@ -22,7 +22,9 @@ const EDGE: f32 = 12.0;
 /// Test-ID des Banner-Textes je Art.
 pub fn test_id(k: BannerKind) -> &'static str {
     match k {
-        BannerKind::Error | BannerKind::DialogMissing => ids::EDITOR_ERROR,
+        BannerKind::Error | BannerKind::DialogMissing | BannerKind::CatalogWrite => {
+            ids::EDITOR_ERROR
+        }
         BannerKind::Decoding => ids::EDITOR_DECODING,
         BannerKind::CameraInfo => ids::EDITOR_CAMERA_INFO,
         BannerKind::He => ids::EDITOR_HE_NOTICE,
@@ -33,12 +35,16 @@ pub fn test_id(k: BannerKind) -> &'static str {
         BannerKind::VolumeOffline => ids::LIBRARY_BANNER,
         BannerKind::Settings => ids::EDITOR_SETTINGS_NOTICE,
         BannerKind::Suggestion => ids::PRESET_SUGGESTION,
+        BannerKind::Conflict => ids::EDITOR_CONFLICT_NOTICE,
     }
 }
 
 /// Fehler-Arten (rot, `Assertive`).
 pub fn is_error(k: BannerKind) -> bool {
-    matches!(k, BannerKind::Error | BannerKind::DialogMissing)
+    matches!(
+        k,
+        BannerKind::Error | BannerKind::DialogMissing | BannerKind::CatalogWrite
+    )
 }
 
 /// Live-Region je Art.

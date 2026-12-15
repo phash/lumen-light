@@ -87,6 +87,9 @@ pub struct MenuEntry {
     /// Menue); aufeinanderfolgende Eintraege mit gleichem Titel bilden ein
     /// Untermenue.
     pub submenu: Option<&'static str>,
+    /// Ausfuehrlicher Titel als Tooltip und Barrierefreiheits-Beschreibung
+    /// (N7 Task 14: „„<Preset>“ auf N Bilder rückgängig machen“).
+    pub hover: Option<String>,
 }
 
 /// Eintraege in einem Untermenue (Befehl, Titel des Untermenues).
@@ -136,6 +139,7 @@ impl MenuModel {
                         test_id: None,
                         radio: None,
                         submenu: SUBMENU.iter().find(|(id, _)| *id == c.id).map(|(_, t)| *t),
+                        hover: None,
                     }
                 })
                 .collect()
@@ -159,6 +163,14 @@ impl MenuModel {
     pub fn with_radio(mut self, id: &str, on: bool) -> Self {
         for e in self.menus.iter_mut().flatten().filter(|e| e.id == id) {
             e.radio = Some(on);
+        }
+        self
+    }
+
+    /// Ausfuehrlicher Titel des Eintrags `id` (Tooltip, Beschreibung).
+    pub fn with_hover(mut self, id: &str, text: Option<String>) -> Self {
+        for e in self.menus.iter_mut().flatten().filter(|e| e.id == id) {
+            e.hover.clone_from(&text);
         }
         self
     }
@@ -197,7 +209,15 @@ fn entry(ui: &mut Ui, e: &MenuEntry) -> Option<&'static str> {
     if let Some(k) = &e.shortcut {
         b = b.shortcut_text(k.as_str());
     }
-    let clicked = ui.add_enabled(e.enabled, b).clicked();
+    let mut r = ui.add_enabled(e.enabled, b);
+    if let Some(h) = &e.hover {
+        ui.ctx()
+            .accesskit_node_builder(r.id, |n| n.set_description(h.clone()));
+        r = r
+            .on_hover_text(h.as_str())
+            .on_disabled_hover_text(h.as_str());
+    }
+    let clicked = r.clicked();
     if clicked {
         ui.close();
         Some(e.id)

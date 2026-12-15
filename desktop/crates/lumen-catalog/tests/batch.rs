@@ -1109,3 +1109,48 @@ fn undo_auf_karte_meldet_karte() {
     assert!(karte);
     cat.shutdown();
 }
+
+// ------------------------------------------------------------ N7 Task 14
+
+/// Uebertrag Task 11 (5): Rueckgaengig waehrend des Schreibens, danach ist
+/// das Bild entfernt. `sidecar_written` findet weder Stand noch Bild: nichts
+/// vormerken (der Fremdschluessel auf `images` fehlt), kein `Error`, kein
+/// `SidecarObsolete` (es gibt keinen Ort mehr).
+#[test]
+fn sidecar_written_nach_entfernen_still() {
+    let t = TempDir::new("batch-entfernt-schreiben");
+    let (cat, mut rest, ids) = katalog_mit(&t, &["a.jpg"]);
+    let p = preset_direkt(&t.paths(), "Look", &look());
+    batch_async(&cat, &mut rest, ids.clone(), p, 1);
+    let auftrag = warte(&cat, &mut rest, |e| match e {
+        CatalogEvent::PendingWrites { sidecar } => Some(sidecar.clone()),
+        _ => None,
+    });
+    let (id, _, _, r): (ImageId, PathBuf, ImageEditState, i64) = auftrag[0].clone();
+    assert_eq!(undo_async(&cat, &mut rest, 2), Ok(1));
+    cat.remove_images(vec![id], 3);
+    warte(&cat, &mut rest, |e| match e {
+        CatalogEvent::ImagesRemoved(i) if *i == vec![id] => Some(()),
+        _ => None,
+    });
+    rest.clear();
+    cat.sidecar_written(id, r, platte(6), "2026-12-15T10:00:00.000Z".into());
+    cat.__writer_barrier();
+    // Ereignisse nach der Schranke einsammeln.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    rest.extend(cat.poll());
+    ohne_fehler(&rest);
+    assert!(
+        !rest
+            .iter()
+            .any(|e| matches!(e, CatalogEvent::SidecarObsolete { .. })),
+        "{rest:?}"
+    );
+    let c = direkt(&t.paths());
+    assert_eq!(
+        zahl(&c, "SELECT count(*) FROM pending_deletes"),
+        0,
+        "nichts vorgemerkt"
+    );
+    cat.shutdown();
+}

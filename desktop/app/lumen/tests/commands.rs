@@ -11,7 +11,7 @@ use lumen::ui::{self, HistoryAvail, Menu, MenuModel};
 use lumen_core::editor::keys::{Overlay, cmd};
 
 /// Alle `cmd`-Konstanten (lumen-core, Builder-Ruling 6).
-const ALLE: [&str; 38] = [
+const ALLE: [&str; 39] = [
     cmd::ESCAPE,
     cmd::EDIT_RESET_ALL,
     cmd::VIEW_BYPASS_ON,
@@ -56,13 +56,17 @@ const ALLE: [&str; 38] = [
     // N7 Task 13: „Presets → Profil importieren …“ / „Als YAML exportieren …“.
     cmd::PRESETS_IMPORT_YAML,
     cmd::PRESETS_EXPORT_YAML,
+    // N7 Task 14: „Bearbeiten → Preset-Anwendung rückgängig“.
+    cmd::PRESETS_BATCH_UNDO,
 ];
 
 /// Menue „Bibliothek“ (Plan N6 Task 15/20): Kontext Bibliothek.
-const MENU_BIBLIOTHEK: [&str; 3] = [
+const MENU_BIBLIOTHEK: [&str; 4] = [
     cmd::LIBRARY_RESCAN,
     cmd::LIBRARY_REMOVE_SELECTED,
     cmd::LIBRARY_REBUILD_THUMBS,
+    // N7 Task 14: „Bibliothek → Preset auf Auswahl anwenden …“.
+    cmd::PRESETS_BATCH_APPLY,
 ];
 
 /// Bibliotheks-Befehle (Plan N6 Task 14): ohne Menue, Kontext Bibliothek.
@@ -152,6 +156,8 @@ fn env(selection: u32, editable: bool) -> CommandEnv {
         has_presets: false,
         catalog: false,
         loaded_preset: false,
+        batch_apply: false,
+        batch_undo: false,
     }
 }
 
@@ -424,6 +430,8 @@ fn menue_pfade() {
             cmd::GEOMETRY_RESET,
             cmd::MASK_ADD_LINEAR,
             cmd::MASK_ADD_RADIAL,
+            // N7 Task 14.
+            cmd::PRESETS_BATCH_UNDO,
         ]
     );
     // N6: Ansichtswechsel im Menue „Ansicht“ (Spec „Bibliothek ↔ Editor“).
@@ -449,6 +457,7 @@ fn menue_pfade() {
             cmd::LIBRARY_RESCAN,
             cmd::LIBRARY_REMOVE_SELECTED,
             cmd::LIBRARY_REBUILD_THUMBS,
+            cmd::PRESETS_BATCH_APPLY,
             cmd::LIBRARY_TOGGLE_XMP_WRITE
         ]
     );
@@ -492,7 +501,17 @@ fn menue_pfade() {
     // Task 13 „Presets → Profil importieren …“ und „Als YAML exportieren …“.
     assert_eq!(titel(cmd::PRESETS_IMPORT_YAML), "Profil importieren …");
     assert_eq!(titel(cmd::PRESETS_EXPORT_YAML), "Als YAML exportieren …");
-    assert_eq!(im_menue, 29);
+    // Task 14: „Bearbeiten → Preset-Anwendung rückgängig“ und „Bibliothek →
+    // Preset auf Auswahl anwenden …“.
+    assert_eq!(
+        titel(cmd::PRESETS_BATCH_UNDO),
+        "Preset-Anwendung rückgängig"
+    );
+    assert_eq!(
+        titel(cmd::PRESETS_BATCH_APPLY),
+        "Preset auf Auswahl anwenden …"
+    );
+    assert_eq!(im_menue, 31);
 }
 
 #[test]
@@ -571,8 +590,8 @@ fn menue_folgt_dem_bus() {
                 gesamt += 1;
             }
         }
-        assert_eq!(gesamt, 29);
-        assert_eq!(erwartet.len(), 27);
+        assert_eq!(gesamt, 31);
+        assert_eq!(erwartet.len(), 29);
         // Gezeichnet: genau diese Eintraege mit dieser Freischaltung.
         let mut harness = common::harness_ui(|ui| {
             for m in Menu::ALL {
@@ -788,4 +807,45 @@ fn vergleich_befehle_ohne_menue() {
             "{ebene:?}"
         );
     }
+}
+
+/// N7 Task 14: Batch-Apply nur mit Freigabe der App (Bibliothek, Auswahl,
+/// Katalog), Rueckgaengig nur mit gueltigem Datensatz (auch im Editor).
+#[test]
+fn batch_befehle_folgen_der_freigabe() {
+    let bus = CommandBus::builtin();
+    let bib = CommandEnv {
+        editor: false,
+        library: true,
+        ..env(2, false)
+    };
+    assert!(!bus.is_enabled(cmd::PRESETS_BATCH_APPLY, &bib));
+    assert!(bus.is_enabled(
+        cmd::PRESETS_BATCH_APPLY,
+        &CommandEnv {
+            batch_apply: true,
+            ..bib
+        }
+    ));
+    assert!(
+        !bus.is_enabled(
+            cmd::PRESETS_BATCH_APPLY,
+            &CommandEnv {
+                batch_apply: true,
+                ..env(1, true)
+            }
+        ),
+        "nicht im Editor"
+    );
+    let a = bus.get(cmd::PRESETS_BATCH_UNDO).unwrap();
+    assert_eq!(a.context, CommandContext::Global);
+    assert_eq!(a.menu_path, Some(strings::MENU_EDIT));
+    assert!(!bus.is_enabled(cmd::PRESETS_BATCH_UNDO, &env(1, true)));
+    assert!(bus.is_enabled(
+        cmd::PRESETS_BATCH_UNDO,
+        &CommandEnv {
+            batch_undo: true,
+            ..env(1, true)
+        }
+    ));
 }

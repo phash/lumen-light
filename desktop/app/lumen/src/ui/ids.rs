@@ -368,6 +368,23 @@ test_ids! {
     PRESET_SUGGESTION = "preset-suggestion";
     PRESET_SUGGESTION_APPLY = "preset-suggestion-apply";
     PRESET_SUGGESTION_DISMISS = "preset-suggestion-dismiss";
+
+    // N7 Task 14: Batch-Apply (`BatchApplyModal.tsx`, `Library.tsx`).
+    BATCH_APPLY_OPEN = "batch-apply-open";
+    BATCH_APPLY_MODAL = "batch-apply-modal";
+    BATCH_PRESET_SELECT = "batch-preset-select";
+    BATCH_APPLY_CONFIRM = "batch-apply-confirm";
+    BATCH_ERROR = "batch-error";
+    BATCH_TOAST = "batch-toast";
+    /// Desktop-ID (ohne Web-Vorbild): „Abbrechen“ im Batch-Dialog.
+    BATCH_CANCEL = "batch-cancel";
+    /// Desktop-ID: Fortschritt ab 300 ms.
+    BATCH_PROGRESS = "batch-progress";
+    /// Desktop-ID: „Rückgängig“ im Toast.
+    BATCH_TOAST_UNDO = "batch-toast-undo";
+    /// Desktop-ID: Banner „Bearbeitung wurde in der Bibliothek geändert –
+    /// neu geladen …“ (Konflikt, Spec „Editor-Sitzung und Revision“).
+    EDITOR_CONFLICT_NOTICE = "editor-conflict-notice";
 }
 
 // ----- N7 Task 12: Presets -----

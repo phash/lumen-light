@@ -8,6 +8,7 @@ pub mod about;
 pub mod announce;
 pub mod badge;
 pub mod banners;
+pub mod batch_apply;
 pub mod compare;
 pub mod curve;
 pub mod export_dialog;

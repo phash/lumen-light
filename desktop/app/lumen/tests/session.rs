@@ -474,6 +474,8 @@ fn he_bild_nichts_bearbeitbar() {
                 has_presets: false,
                 catalog: false,
                 loaded_preset: false,
+                batch_apply: false,
+                batch_undo: false,
             }
         );
         let vor = t.h.state().state().adjustments.clone();

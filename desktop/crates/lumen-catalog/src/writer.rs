@@ -1854,15 +1854,18 @@ impl Writer {
                 batch::note_sidecar(&tx, id, revision, &sig.sha256)?;
                 Ergebnis::Gestempelt(changed)
             } else {
+                let place = pending::image_place(&tx, id)?;
                 if aktuell > 0 {
                     pending::mark(&tx, id, now_ms())?;
-                } else {
+                } else if place.is_some() {
                     // Kein Katalog-Stand mehr (Rueckgaengig waehrend des
                     // Schreibens): Loeschen dauerhaft vormerken, sonst holt
                     // der Abgleich die Datei nach einem Absturz zurueck.
+                    // Bild entfernt (N7 Task 14): nichts vorzumerken, die
+                    // Zeile fuer den Fremdschluessel fehlt; kein Fehler.
                     pending::mark_delete(&tx, id, &sig.sha256, now_ms())?;
                 }
-                Ergebnis::Veraltet(pending::image_place(&tx, id)?)
+                Ergebnis::Veraltet(place)
             };
             tx.commit()?;
             Ok(e)

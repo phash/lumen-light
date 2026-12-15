@@ -794,3 +794,26 @@ fn veraltete_begleitdatei_kein_regulaere_datei_ist_erledigt() {
     });
     assert!(lumen_sidecar::beside_path(&a).is_dir());
 }
+
+/// N7 Task 14: wird die Baseline waehrend eines laufenden Auftrags neu
+/// gesetzt (Katalogstand neu geladen), wird dessen Ergebnis nicht zur
+/// Baseline. Strg+Z zurueck auf den geschriebenen eigenen Stand muss wieder
+/// gespeichert werden (sonst bliebe der Katalog auf dem neu geladenen Stand).
+#[test]
+fn neue_baseline_waehrend_auftrag_bleibt() {
+    let mut a = bereit();
+    a.on_change(&stand(0.5), 0);
+    let o = a.due(AUTOSAVE_DEBOUNCE_MS).unwrap();
+    a.set_baseline(&stand(-1.0));
+    assert_eq!(ok(&mut a, &o, 1_300), Some(WriteOutcome::Saved));
+    assert!(!a.unsaved(), "neu geladener Stand gilt");
+    a.on_change(&stand(0.5), 2_000);
+    assert!(a.unsaved(), "eigener Stand wieder ungespeichert");
+    let o2 = a
+        .due(2_000 + AUTOSAVE_DEBOUNCE_MS)
+        .expect("wird geschrieben");
+    assert_eq!(o2.edit_state, stand(0.5));
+    // Ohne neue Baseline wird das Ergebnis wie bisher zur Baseline.
+    assert_eq!(ok(&mut a, &o2, 3_300), Some(WriteOutcome::Saved));
+    assert!(!a.unsaved());
+}

@@ -121,6 +121,8 @@ use crate::ui::{
 use crate::view::View as MainView;
 use crate::{START_WINDOW_SIZE, cli, device, strings, theme};
 
+mod batch;
+
 /// Wofuer ein Readback von `out_full` laeuft (Spec „Auto-Ton und Auto-WB“,
 /// „WB-Pipette“).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -563,6 +565,8 @@ pub struct LumenApp<R: Renderer> {
     readback_wanted: Option<(ReadbackPurpose, ReadbackRequest)>,
     /// Readback unterwegs.
     readback_pending: Option<ReadbackPurpose>,
+    /// N7 Task 14: Batch-Apply, Toast und Rueckgaengig (`app/batch.rs`).
+    batch: batch::BatchUi,
     /// N7 Task 12: offener Preset-Dialog.
     preset_dialog: Option<PresetDialog>,
     /// Laufender Schreibauftrag des Dialogs (Speichern, Ueberschreiben,
@@ -1048,6 +1052,7 @@ impl<R: Renderer> LumenApp<R> {
             announcement: String::new(),
             readback_wanted: None,
             readback_pending: None,
+            batch: batch::BatchUi::default(),
             preset_dialog: None,
             preset_write: None,
             preset_actions: Vec::new(),
@@ -1255,6 +1260,8 @@ impl<R: Renderer> LumenApp<R> {
             has_presets: self.has_presets(),
             catalog: self.catalog.is_some() && self.library.is_open(),
             loaded_preset: self.view == MainView::Editor && self.loaded_preset_id().is_some(),
+            batch_apply: self.batch_apply_enabled(),
+            batch_undo: self.batch_undo_enabled(),
         }
     }
 
@@ -1456,6 +1463,8 @@ impl<R: Renderer> LumenApp<R> {
                 self.start_profile_import(dialog);
             }
             cmd::PRESETS_EXPORT_YAML => self.request_loaded_export(),
+            cmd::PRESETS_BATCH_APPLY => self.open_batch_dialog(),
+            cmd::PRESETS_BATCH_UNDO => self.start_batch_undo(),
             banner_cmd::SUGGESTION_APPLY => self.apply_suggestion(),
             _ => {}
         }
@@ -1497,7 +1506,9 @@ impl<R: Renderer> LumenApp<R> {
     /// -Dialog, Bibliotheks-Dialoge, Beenden, Hilfe/Info) vor Lupe und
     /// Vergleich.
     fn close_top_layer(&mut self) {
-        if self.preset_dialog.is_some() {
+        if self.batch.dialog.is_some() {
+            self.close_batch_dialog();
+        } else if self.preset_dialog.is_some() {
             self.preset_dialog = None;
         } else if self.export_quit_ask {
             self.keep_export_running();
@@ -1562,6 +1573,7 @@ impl<R: Renderer> LumenApp<R> {
             || self.export_quit_ask
             || self.export_result.is_some()
             || self.preset_dialog.is_some()
+            || self.batch.dialog.is_some()
     }
 
     /// Ebene fuer Tasten und Esc: ein Dialog liegt immer oben (auch ueber
@@ -2063,6 +2075,8 @@ impl<R: Renderer> LumenApp<R> {
             BatchAction::Command(c) => {
                 self.dispatch(c);
             }
+            // N7 Task 14: oeffnet in `logic()` (Liste anfragen).
+            BatchAction::ApplyPreset => self.batch.open_wanted = true,
         }
     }
 
@@ -2221,6 +2235,15 @@ impl<R: Renderer> LumenApp<R> {
             // Editor-Ereignisse (Startzustand, liegengebliebene Dateien)
             // gehoeren der App, nicht der Bibliothek.
             let e = match e {
+                // N7 Task 14: Batch-Apply und Rueckgaengig.
+                e @ (CatalogEvent::BatchApplied { .. }
+                | CatalogEvent::BatchFailed { .. }
+                | CatalogEvent::BatchUndoStatus { .. }
+                | CatalogEvent::BatchUndone { .. }
+                | CatalogEvent::BatchUndoFailed { .. }) => {
+                    self.on_batch_event(e, now);
+                    continue;
+                }
                 // N7 Task 12: Preset-Dialog und Smart-Suggestion.
                 e @ (CatalogEvent::PresetsListed { .. }
                 | CatalogEvent::PresetCreated { .. }
@@ -2310,6 +2333,8 @@ impl<R: Renderer> LumenApp<R> {
                 }
                 e => e,
             };
+            // N7 Task 14: Statusabfrage, ruhende Sitzung, Dialog-Ziele.
+            self.peek_batch_event(&e, now);
             let Some(port) = self.catalog.as_deref() else {
                 return;
             };
@@ -2424,13 +2449,20 @@ impl<R: Renderer> LumenApp<R> {
         revision: i64,
         sidecar: Option<StoredSidecar>,
     ) {
-        // Neuladen nach geloeschter veralteter Begleitdatei (Task 11).
+        // Neuladen (veraltete Begleitdatei geloescht, Task 11; ruhende
+        // Sitzung nach Batch, Konflikt, Task 14).
         if let Some(s) = self.session.as_mut()
             && s.image_id == Some(id)
             && s.catalog_reload == Some(req)
         {
             s.catalog_reload = None;
-            self.on_catalog_reload(state, revision, sidecar);
+            let conflict = std::mem::take(&mut s.reload_conflict);
+            self.on_catalog_reload(crate::session::ReloadAnswer {
+                state,
+                revision,
+                sidecar,
+                conflict,
+            });
             return;
         }
         // Eigener, vom Katalog noch nicht bestaetigter Stand dieses Bildes
@@ -2555,6 +2587,7 @@ impl<R: Renderer> LumenApp<R> {
             UpsertReply::Stored(revision) => {
                 self.on_edit_stored(id, revision);
                 self.stamp_stored(lane.ticket, revision);
+                self.clear_edit_failed(id);
                 Some(revision)
             }
             UpsertReply::Conflict(current) => {
@@ -2562,10 +2595,26 @@ impl<R: Renderer> LumenApp<R> {
                 self.keep_lost_own(id, lane.at_ms, &lane.state);
                 self.on_edit_conflict(id, current);
                 self.stamp_never(lane.ticket);
+                // Offenes Bild (N7 Task 14, Spec „Editor-Sitzung und
+                // Revision“): Katalog-Stand neu laden, der eigene Stand wird
+                // Undo-Schritt davor, mit Banner; danach gilt die neue
+                // Revision und die Sitzung speichert normal weiter. Ein
+                // wartender Stand geht nicht mit der alten Revision raus (er
+                // liegt im Verlauf).
+                if self.session.as_ref().and_then(|s| s.image_id) == Some(id) {
+                    if let Some(w) = lane.waiting {
+                        self.stamp_never(w.ticket);
+                        self.keep_lost_own(id, w.at_ms, &w.state);
+                    }
+                    self.request_reload(true);
+                    self.unpark_if_idle(id);
+                    return;
+                }
                 self.expected_revision(id)
             }
             UpsertReply::Failed => {
                 self.edit_counters.failures += 1;
+                self.show_edit_failed(id);
                 // Ein Writer-Fehler aendert die Revision nicht: Basis des
                 // liegengebliebenen Standes = erwartete Revision des Versuchs.
                 let juengster = match lane.waiting {
@@ -2668,6 +2717,8 @@ impl<R: Renderer> LumenApp<R> {
         self.parked_revisions.clear();
         self.catalog_tickets.clear();
         self.deferred_catalog.clear();
+        // Sitzungsende gegenueber dem Katalog: ueberholte Staende verfallen.
+        self.lost_own.clear();
     }
 
     /// `upsert_edit` des Auftrags gespeichert: Signatur stempeln, sobald die
@@ -2711,8 +2762,8 @@ impl<R: Renderer> LumenApp<R> {
         }
     }
 
-    /// `EditConflict`: bis Task 14 nur gezaehlt (nichts geschrieben, der
-    /// Stand des Editors bleibt).
+    /// `EditConflict`: gezaehlt (Diagnose); das offene Bild laedt danach den
+    /// Katalog-Stand neu (`on_upsert_answer`, N7 Task 14).
     fn on_edit_conflict(&mut self, id: ImageId, current_revision: i64) {
         self.edit_counters.conflicts += 1;
         eprintln!(
@@ -2871,65 +2922,19 @@ impl<R: Renderer> LumenApp<R> {
         }
     }
 
-    /// Antwort auf das Neuladen (`on_obsolete_checked`): Katalog-Stand bzw.
-    /// Standard als neue Baseline, ohne Autosave; mit inzwischen offener
-    /// Autosave-Arbeit bleibt der Editor-Stand (Konflikt beim Speichern).
-    fn on_catalog_reload(
-        &mut self,
-        state: Option<Box<ImageEditState>>,
-        revision: i64,
-        sidecar: Option<StoredSidecar>,
-    ) {
-        let Some((path, id)) = self
-            .session
-            .as_ref()
-            .and_then(|s| Some((s.path.clone(), s.image_id?)))
-        else {
-            return;
-        };
-        let now = self.clock.now();
-        // Inzwischen weiter bearbeitet (Autosave-Arbeit, Aenderung aus dem
-        // letzten Frame, laufende Geste): nicht neu laden; der eigene Stand
-        // gilt als ueberholt (wie `lost_own`) und endet beim Speichern im
-        // Konflikt (Fix-Runde 2).
-        if self.edited
-            || self.drag
-            || self
-                .autosave
-                .get(&path)
-                .is_some_and(|e| e.has_pending_work())
-        {
-            let eigen = self.state.to_edit_state();
-            let at = i64::try_from(unix_ms(SystemTime::now())).unwrap_or(i64::MAX);
-            self.keep_lost_own(id, at, &eigen);
-            return;
-        }
-        let start = match &state {
-            Some(st) => (**st).clone(),
-            None => self.default_state_for_open_image(),
-        };
-        // Undo-Schritt wie „Preset aus der Bibliothek“ (Spec): Strg+Z holt den
-        // Stand davor zurueck.
-        self.state.apply_external_edit(start, CoreMillis(now));
-        let neu = self.state.to_edit_state();
-        if let Some(e) = self.autosave.entry(&path) {
-            e.set_baseline(&neu);
-        }
-        if let Some(s) = self.session.as_mut() {
-            s.catalog_edit = CatalogEdit::Loaded { state, sidecar };
-            s.edit_revision = revision;
-        }
-        self.dirty = true;
-    }
-
     /// Eigener Stand, den ein Katalog-Konflikt ueberholt hat (Task 14 bietet
     /// ihn an; Tests).
     pub fn lost_own_state(&self, id: ImageId) -> Option<&ImageEditState> {
         self.lost_own.get(&id).map(|(_, s)| s)
     }
 
-    /// Eigenen Stand als verloren merken (juengster je Bild).
+    /// Eigenen Stand als verloren merken (juengster je Bild). Nur fuer das
+    /// offene Bild: nach dem Schliessen bietet ihn niemand mehr an (N7 Task
+    /// 14, ein spaeter Konflikt legt keinen Eintrag mehr an).
     fn keep_lost_own(&mut self, id: ImageId, at_ms: i64, state: &ImageEditState) {
+        if self.session.as_ref().and_then(|s| s.image_id) != Some(id) {
+            return;
+        }
         let neuer = self.lost_own.get(&id).is_none_or(|(t, _)| at_ms >= *t);
         if neuer {
             self.lost_own.insert(id, (at_ms, state.clone()));
@@ -3239,8 +3244,10 @@ impl<R: Renderer> LumenApp<R> {
             k == b.kind
                 || matches!(
                     (k, b.kind),
-                    (BannerKind::Error, BannerKind::DialogMissing)
-                        | (BannerKind::DialogMissing, BannerKind::Error)
+                    (
+                        BannerKind::Error | BannerKind::DialogMissing | BannerKind::CatalogWrite,
+                        BannerKind::Error | BannerKind::DialogMissing | BannerKind::CatalogWrite
+                    )
                 )
         };
         self.banners.retain(|x| !gleich(x.kind));
@@ -4400,6 +4407,8 @@ impl<R: Renderer> LumenApp<R> {
         self.events.tick(now);
         self.poll_catalog(ctx, now);
         self.run_preset_actions();
+        self.run_batch_actions(now);
+        self.tick_batch(now);
         if self.preset_dialog.is_some() && !self.has_presets() {
             self.preset_dialog = None;
         }
@@ -4423,6 +4432,8 @@ impl<R: Renderer> LumenApp<R> {
             self.on_loader(e);
         }
         self.try_become_editable();
+        // N7 Task 14: ruhende Sitzung neu laden, Neuladen nach einer Geste.
+        self.tick_reload();
         // Export (N8): Dialog-Zeilen, wartende Stapel (volles Bild da?).
         self.tick_export_requests();
         if let Some(t) = self.folder.open_due
@@ -4628,6 +4639,7 @@ impl<R: Renderer> LumenApp<R> {
     fn on_preset_event(&mut self, e: CatalogEvent) {
         match e {
             CatalogEvent::PresetsListed { req, presets } => {
+                self.on_batch_presets(req, &presets);
                 if let Some((r, genre, generation)) = self.suggest_req
                     && r == req
                 {
@@ -4735,6 +4747,7 @@ impl<R: Renderer> LumenApp<R> {
                 }
             }
             CatalogEvent::PresetFailed { req, err } => {
+                self.on_batch_preset_failed(req, err.text().to_owned());
                 if let Some((r, _, _)) = self.suggest_req
                     && r == req
                 {
@@ -6581,6 +6594,8 @@ impl<R: Renderer> LumenApp<R> {
         } else if finished && let Some(e) = self.autosave.open_entry() {
             e.on_hash_missing();
         }
+        // N7 Task 14: beim Oeffnen verworfener eigener Stand als Undo-Schritt.
+        self.offer_lost_own();
     }
 
     // ----- Autosave -----
@@ -7382,6 +7397,8 @@ impl<R: Renderer> LumenApp<R> {
         // GPU-6: Editor-p95 altert, Hinweis „wartet auf GPU-Budget“ (nur
         // kuenftige Fristen, sonst Dauerschleife).
         fristen.push(self.thumbs.p95_deadline().filter(|&t| t > now));
+        // N7 Task 14: Statusabfrage, Toast, Fortschritt.
+        fristen.push(self.batch_deadline(now));
         if self.export_jobs.open().next().is_some() {
             fristen.push(self.thumbs.gpu_wait_hint_deadline().filter(|&t| t > now));
         }
@@ -7431,6 +7448,7 @@ impl<R: Renderer> LumenApp<R> {
             cmd::LOUPE_SHARPNESS_SET_HEATMAP,
             self.sharpness == crate::loupe::SharpnessView::Heatmap,
         )
+        .with_hover(cmd::PRESETS_BATCH_UNDO, self.batch_undo_title())
     }
 
     // ----- Zeichnen -----
@@ -7993,6 +8011,7 @@ impl<R: Renderer> LumenApp<R> {
         }
         self.draw_export_dialogs(ui.ctx());
         self.draw_preset_dialog(ui.ctx());
+        self.draw_batch_dialog(ui.ctx());
     }
 
     /// Export (N8): Dialog, Liste `export-errors`, Rueckfrage beim Beenden.
@@ -8088,6 +8107,7 @@ impl<R: Renderer> LumenApp<R> {
         let fenster_w = ui.ctx().content_rect().width();
         let notiz = self.library_notice.clone();
         let mut notiz_aus = banners::BannerOutput::default();
+        let mut toast_flaeche = None;
         let export_laufend: Vec<crate::export_worker::ExportProgress> =
             self.export_jobs.open().map(|j| j.progress).collect();
         let gpu_wartet = self.thumbs.gpu_budget_waiting(now);
@@ -8211,6 +8231,15 @@ impl<R: Renderer> LumenApp<R> {
                                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
                             );
                             stapel = batch_bar::show(&mut zeile, n, c, &mut lib.batch_picker, paar);
+                        } else if lib.loaded() && !lib.ids().is_empty() {
+                            // N7 Task 14: „Preset anwenden (0)“ steht aus da
+                            // (Web: Knopf ohne Auswahl deaktiviert).
+                            let mut zeile = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(rect)
+                                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                            );
+                            batch_bar::apply_button(&mut zeile, 0);
                         }
                         if let Some(h) = lib.hidden_notice() {
                             states::hidden_notice(ui, h);
@@ -8265,7 +8294,12 @@ impl<R: Renderer> LumenApp<R> {
                 if let Some(b) = &notiz {
                     notiz_aus = banners::show_library(ui, ganz, b);
                 }
+                toast_flaeche = Some(ganz);
             });
+        // N7 Task 14: Toast nach Anwenden bzw. Rueckgaengig.
+        if let Some(f) = toast_flaeche {
+            self.draw_batch_toast(ui, f);
+        }
         if notiz_aus.dismiss.is_some() {
             self.library_notice = None;
         }

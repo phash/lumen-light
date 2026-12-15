@@ -228,6 +228,10 @@ pub struct Autosave {
     expected: Option<DiskState>,
     /// Ticket und Bytes des laufenden Auftrags.
     in_flight: Option<(u64, Vec<u8>)>,
+    /// Die Baseline wurde waehrend des laufenden Auftrags neu gesetzt (N7
+    /// Task 14, Katalogstand neu geladen): dessen Ergebnis wird nicht zur
+    /// Baseline, sonst gaelte ein ueberholter eigener Stand als gespeichert.
+    rebased: bool,
     failures: usize,
     retry_at: Option<Millis>,
     /// Reihenfolgenummer des letzten Fehlers (fuer „neuester Fehler“).
@@ -267,6 +271,7 @@ impl Autosave {
             backup_before_first_write: false,
             expected: None,
             in_flight: None,
+            rebased: false,
             failures: 0,
             retry_at: None,
             failed: None,
@@ -378,6 +383,7 @@ impl Autosave {
         self.baseline = self.latest_bytes.clone();
         self.changed_at = None;
         self.now_due = false;
+        self.rebased = self.in_flight.is_some();
     }
 
     /// Die Begleitdatei wurde geloescht (veraltet, N7 Task 11): das naechste
@@ -573,6 +579,7 @@ impl Autosave {
         let (size, fingerprint) = (self.size?, self.fingerprint?);
         let ticket = self.tickets.next();
         self.in_flight = Some((ticket, self.latest_bytes.clone()));
+        self.rebased = false;
         self.changed_at = None;
         self.now_due = false;
         self.retry_at = None;
@@ -599,9 +606,12 @@ impl Autosave {
             self.in_flight = Some((t, written));
             return None;
         }
+        let rebased = std::mem::take(&mut self.rebased);
         Some(match result {
             Ok(w) => {
-                self.baseline = written;
+                if !rebased {
+                    self.baseline = written;
+                }
                 self.expected = Some(w.disk);
                 self.backup_before_first_write = false;
                 self.failures = 0;

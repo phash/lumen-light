@@ -60,6 +60,19 @@ pub enum BatchAction {
     Compare,
     /// Eintrag „Weitere Aktionen“ (Befehls-ID, N7-Slot).
     Command(&'static str),
+    /// „Preset anwenden (n)“ (`batch-apply-open`, N7 Task 14).
+    ApplyPreset,
+}
+
+/// Knopf `batch-apply-open` „Preset anwenden (n)“ (Web `Library.tsx`); aus
+/// ohne Auswahl. `true` beim Klick.
+pub fn apply_button(ui: &mut Ui, n: usize) -> bool {
+    let k = ui.add_enabled(
+        n > 0,
+        egui::Button::new(RichText::new(crate::ui::batch_apply::open_label(n)).small()),
+    );
+    a11y::set_test_id(ui.ctx(), k.id, ids::BATCH_APPLY_OPEN);
+    k.clicked() && n > 0
 }
 
 /// Zeichnet die Leiste fuer `n` ausgewaehlte Bilder; `pair` = genau zwei
@@ -74,6 +87,10 @@ pub fn show(
     let mut out = None;
     let caption = format!("{} {n}", strings::BATCH_CAPTION);
     let r = ui.horizontal(|ui| {
+        if apply_button(ui, n) {
+            out = Some(BatchAction::ApplyPreset);
+        }
+        ui.add_space(8.0);
         ui.label(RichText::new(caption).small().color(theme::STONE_400));
         let p = ids::BATCH_PREFIX;
         if let Some(v) = meta_controls::star_rating(ui, p, c.rating, true, true) {

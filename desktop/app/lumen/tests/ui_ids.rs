@@ -357,6 +357,23 @@ const VORSCHLAG: &[&str] = &[
     ids::PRESET_SUGGESTION_DISMISS,
 ];
 
+/// N7 Task 14 Batch-Apply: Szenarien in `tests/batch_apply.rs`
+/// (`knopf_aus_ohne_auswahl`, `bestaetigen_aus_ohne_preset_gruppe_bilder_oder_laufend`,
+/// `preset_unterwegs_geloescht_text`, `fortschritt_ab_300ms`,
+/// `erfolg_toast_ansage_auswahl_leer`, `edit_conflict_katalog_gewinnt_eigener_stand_undo`).
+const BATCH: &[&str] = &[
+    ids::BATCH_APPLY_OPEN,
+    ids::BATCH_APPLY_MODAL,
+    ids::BATCH_PRESET_SELECT,
+    ids::BATCH_APPLY_CONFIRM,
+    ids::BATCH_CANCEL,
+    ids::BATCH_ERROR,
+    ids::BATCH_PROGRESS,
+    ids::BATCH_TOAST,
+    ids::BATCH_TOAST_UNDO,
+    ids::EDITOR_CONFLICT_NOTICE,
+];
+
 #[test]
 fn ids_vollstaendig_abgedeckt() {
     let mut abgedeckt: BTreeSet<&str> = BTreeSet::new();
@@ -397,6 +414,7 @@ fn ids_vollstaendig_abgedeckt() {
         SCHAERFE,
         PRESETS,
         VORSCHLAG,
+        BATCH,
     ] {
         for id in liste {
             assert!(abgedeckt.insert(id), "{id} doppelt in den Szenarien");

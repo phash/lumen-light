@@ -273,6 +273,8 @@ fn widgets_zeichnen(ui: &mut egui::Ui) {
         has_presets: false,
         catalog: false,
         loaded_preset: false,
+        batch_apply: false,
+        batch_undo: false,
     };
     let verlauf = ui::HistoryAvail {
         can_undo: true,

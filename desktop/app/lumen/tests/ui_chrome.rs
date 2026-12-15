@@ -500,6 +500,8 @@ fn werkzeugleiste_n4_modell() {
         has_presets: false,
         catalog: false,
         loaded_preset: false,
+        batch_apply: false,
+        batch_undo: false,
     };
     let modell = |e: CommandEnv, crop: bool| {
         ToolbarModel::new(
