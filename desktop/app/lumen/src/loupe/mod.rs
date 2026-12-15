@@ -45,6 +45,9 @@ pub enum LoupeReq {
     Action(ui::LoupeAction),
     /// Kachel- bzw. Zeilenaktion „Lupe“; `true` = Doppelklick.
     Tile(lumen_catalog::ImageId, bool),
+    /// Wechsel in den Editor (`set_view`): offene Lupe schliessen (ohne
+    /// Fokus-Rueckgabe), GPU-Mittel des Editors neu aufbauen.
+    EnterEditor,
 }
 
 /// Platz des aktuellen Bildes (Task 5 ergaenzt die Nachbarn).

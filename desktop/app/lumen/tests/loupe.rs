@@ -968,10 +968,13 @@ fn auffrischen_weckt_ohne_eingabe() {
     t.l.spaeter(1_500);
     t.l.laufen(2);
     assert!(t.l.render.thumb_slot_requests().is_empty(), "vor 2 s nicht");
-    assert_eq!(
-        repaint_delay(&t.l),
-        std::time::Duration::from_millis(500),
-        "Weckruf zur 2-s-Frist"
+    // Hoechstens bis zur Frist warten; kuerzer nur, wenn ein Thread der
+    // Bibliothek gerade weckt (Waker, 0 ns). Ohne Frist: 1 s.
+    let rest = repaint_delay(&t.l);
+    assert!(
+        rest <= std::time::Duration::from_millis(500),
+        "Weckruf zur 2-s-Frist: {rest:?} {:?}",
+        t.l.h.ctx.repaint_causes()
     );
     // Genau ein Frame zur Frist reicht.
     t.l.uhr.advance(500);
@@ -1270,4 +1273,63 @@ fn lupen_arbeit_erst_in_logic() {
     t.l.step();
     assert!(!t.offen());
     assert!(t.l.render.slot_drops().len() > drops);
+}
+
+#[test]
+fn ui_anforderung_bestellt_naechsten_frame() {
+    // Klick auf „Lupe“ in `ui()` merkt nur vor; ohne weitere Eingabe muss
+    // ein Folgeframe bestellt sein, in dem `logic()` die Lupe oeffnet.
+    let mut t = lupe(3);
+    let p = common::by_test_id(&t.l.h, &ids::image_loupe(ImageId(2)))
+        .rect()
+        .center();
+    t.l.schritt(|i| i.events.push(Event::PointerMoved(p)));
+    for gedrueckt in [true, false] {
+        t.l.schritt(|i| {
+            i.events.push(Event::PointerButton {
+                pos: p,
+                button: egui::PointerButton::Primary,
+                pressed: gedrueckt,
+                modifiers: Modifiers::NONE,
+            })
+        });
+    }
+    assert!(!t.offen(), "erst im naechsten logic()");
+    assert_eq!(
+        repaint_delay(&t.l),
+        std::time::Duration::ZERO,
+        "Folgeframe bestellt: {:?}",
+        t.l.h.ctx.repaint_causes()
+    );
+    t.l.step();
+    assert!(t.offen());
+}
+
+#[test]
+fn editor_wechsel_schliesst_lupe_in_logic() {
+    // `set_view(Editor)` (auch aus `ui()`) schliesst die Lupe erst in
+    // `logic()`; die Plaetze werden dort frei.
+    let dir = TempDir::new("lupe-wechsel");
+    let mut z = HashMap::new();
+    let mut r = zeile(1);
+    r.path = testbild(&dir);
+    r.file_name = "bild.jpg".into();
+    z.insert(1, r);
+    let mut t = lupe_mit(3, mit_zeilen(z));
+    editor_mit_bild_1(&mut t);
+    t.l.app().dispatch(cmd::VIEW_LIBRARY);
+    t.l.laufen(30);
+    t.l.klick_id(&ids::image_loupe(ImageId(2)));
+    t.l.laufen(1);
+    assert!(t.offen());
+    let drops = t.l.render.slot_drops().len();
+    t.l.app().set_view(MainView::Editor);
+    assert!(t.offen(), "set_view merkt nur vor");
+    assert_eq!(t.l.render.slot_drops().len(), drops);
+    t.l.step();
+    assert!(!t.offen());
+    assert!(t.l.render.slot_drops().len() > drops);
+    t.l.warte("Editor neu aufgebaut", |l| {
+        l.a().session().is_some_and(|s| s.proxy_installed)
+    });
 }

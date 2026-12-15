@@ -1800,10 +1800,10 @@ impl<R: Renderer> LumenApp<R> {
         }
         self.view = v;
         // In den Editor: eine offene Lupe schliesst (ohne Fokus-Rueckgabe),
-        // die GPU-Mittel des Editors kommen zurueck (N7 Task 4).
+        // die GPU-Mittel des Editors kommen zurueck (N7 Task 4) — in
+        // `logic()`, `set_view` kommt auch aus `ui()`.
         if v == MainView::Editor {
-            self.close_loupe(false);
-            self.rebuild_editor_gpu();
+            self.loupe_reqs.push(crate::loupe::LoupeReq::EnterEditor);
         }
         // Zurueck in die Bibliothek: das zuletzt gezeigte Bild wird die
         // aktive Kachel, fokussiert und sichtbar gescrollt.
@@ -5587,8 +5587,10 @@ impl<R: Renderer> LumenApp<R> {
             fristen.push(self.thumbs.gpu_wait_hint_deadline().filter(|&t| t > now));
         }
         // Offene GPU-Ergebnisse und ein Nach-Render (gehaltener Bypass nach
-        // einem Readback) brauchen den naechsten Frame.
+        // einem Readback) brauchen den naechsten Frame, ebenso noch offene
+        // Lupen-Anforderungen.
         if (self.dirty && self.render_ready())
+            || !self.loupe_reqs.is_empty()
             || self.readback_pending.is_some()
             || self.histogram_wait
         {
@@ -6113,6 +6115,12 @@ impl<R: Renderer> eframe::App for LumenApp<R> {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let start = Instant::now();
         self.draw(ui);
+        // In `ui()` vorgemerkte Lupen-Anforderungen fuehrt erst `logic()`
+        // aus: den naechsten Frame bestellen (sonst erst bei der naechsten
+        // Eingabe).
+        if !self.loupe_reqs.is_empty() {
+            ui.ctx().request_repaint();
+        }
         if let Some(l) = self.diag_logic.take()
             && let Some(d) = self.diag.as_mut()
         {

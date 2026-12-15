@@ -26,6 +26,10 @@ use crate::strings;
 use crate::thumb_jobs::EditorThumbReq;
 use crate::ui::ids;
 
+/// Runden je `take_loupe_reqs` (heute ist die laengste Kette 3: Aktion ->
+/// Befehl -> `EnterEditor`).
+const LOUPE_REQ_ROUNDS: usize = 8;
+
 /// Alle Plaetze, die die Lupe belegen kann (Task 5 nutzt 1 und 2).
 const LOUPE_SLOTS: [RenderSlot; 4] = [
     RenderSlot::Loupe(0),
@@ -754,10 +758,14 @@ impl<R: Renderer> LumenApp<R> {
     }
 
     /// Offene Anforderungen ausfuehren (Anfang von `tick_loupe`). Eine
-    /// Aktion kann ueber `dispatch` einen Befehl nachreichen; der laeuft
-    /// im selben Durchgang.
+    /// Anforderung kann eine weitere nachreichen (Aktion -> `dispatch` ->
+    /// Befehl, „Im Editor öffnen“ -> `set_view` -> `EnterEditor`); die laufen
+    /// im selben Durchgang. Hoechstens `LOUPE_REQ_ROUNDS` Runden als Schutz
+    /// gegen eine Schleife, die sich selbst immer neu anfordert; was dann
+    /// noch offen ist, bleibt in der Liste und `schedule()` bestellt den
+    /// naechsten Frame.
     fn take_loupe_reqs(&mut self) {
-        for _ in 0..4 {
+        for _ in 0..LOUPE_REQ_ROUNDS {
             let reqs = std::mem::take(&mut self.loupe_reqs);
             if reqs.is_empty() {
                 return;
@@ -767,6 +775,10 @@ impl<R: Renderer> LumenApp<R> {
                     LoupeReq::Command(c) => self.loupe_command(c),
                     LoupeReq::Action(a) => self.on_loupe_action(a),
                     LoupeReq::Tile(id, double) => self.loupe_from_tile(id, double),
+                    LoupeReq::EnterEditor => {
+                        self.close_loupe(false);
+                        self.rebuild_editor_gpu();
+                    }
                 }
             }
         }
