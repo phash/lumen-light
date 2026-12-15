@@ -17,7 +17,9 @@ use lumen::render::{
 };
 use lumen_core::adjustments::Adjustments;
 use lumen_core::histogram::{HistogramBins, compute_histogram};
-use lumen_gpu::{CORE_WINDOW, DevelopParams, Developer, Gpu, ReadbackData, SourceTexture};
+use lumen_gpu::{
+    CORE_WINDOW, DevelopParams, Developer, Gpu, OverlayMode, ReadbackData, SourceTexture,
+};
 use lumen_raw::Rgb16Image;
 use serde_json::Value;
 
@@ -726,6 +728,7 @@ fn kachel_platz_nearest_und_ausschnitt() {
         generation: 9,
         full: Arc::clone(&voll),
         r: rr,
+        thresholds: None,
     })
     .expect("Kachel aufbereiten");
     assert_eq!(p.kind(), PreparedKind::Tile);
@@ -746,5 +749,104 @@ fn kachel_platz_nearest_und_ausschnitt() {
     assert!(r.render_slot(RenderSlot::Tile, &params).is_err());
     r.drop_slot(RenderSlot::Tile);
     assert_eq!(r.slot_texture(RenderSlot::Tile), None);
+    kein_fehler(&r);
+}
+
+/// N7 Task 7c: Schaerfemessung als reiner CPU-Auftrag, Overlay je Platz in
+/// Ausgabegroesse (Lupe) bzw. Kachelgroesse (Kachel, mit Kachel-Maske), das
+/// Overlay wandert mit `swap_slots` und faellt mit `drop_slot` bzw.
+/// `drop_overlay_slot` weg.
+#[test]
+fn schaerfe_overlay_je_platz() {
+    let _sperre = exklusiv();
+    let mut r = renderer();
+    let prepare = r.preparer();
+    let voll = Arc::new(verlauf(600, 400));
+    let rauschen = lumen_gpu::NoiseModel {
+        sigma: [[0.0; 8]; 3],
+        ref_long_edge: 600,
+    };
+    let m = prepare(PrepareJob::Sharpness {
+        full: Arc::clone(&voll),
+        noise: rauschen,
+        edges_long_edge: 300,
+    })
+    .expect("Messung");
+    assert_eq!(m.kind(), PreparedKind::Sharpness);
+    let map = m.sharpness().expect("Messung im Ergebnis");
+    assert_eq!(map.src_size, [600, 400]);
+    assert_eq!(map.edges_size, [300, 200]);
+    assert!(m.sharpness_ms().is_some());
+    let params = DevelopParams::from_adjustments(&Adjustments::new_image());
+    // Ohne Ausgabe kein Overlay.
+    assert!(
+        r.render_overlay_slot(RenderSlot::Loupe(0), &map, &params, OverlayMode::Edges)
+            .is_err()
+    );
+    let proxy = |w: u32, h: u32| PrepareJob::Proxy {
+        generation: 5,
+        proxy: Arc::new(verlauf(w, h)),
+        drag_edge: 0,
+        denoise_drag_edge: 0,
+    };
+    r.install_slot(RenderSlot::Loupe(0), prepare(proxy(300, 200)).expect("a"));
+    r.install_slot(RenderSlot::Loupe(1), prepare(proxy(240, 160)).expect("b"));
+    r.render_slot(RenderSlot::Loupe(0), &params).expect("a");
+    r.render_slot(RenderSlot::Loupe(1), &params).expect("b");
+    r.release_slot_source(RenderSlot::Loupe(0));
+    assert_eq!(r.overlay_texture(RenderSlot::Loupe(0)), None);
+    // Ohne Quelle (nach dem Render frei) geht das Overlay trotzdem.
+    r.render_overlay_slot(RenderSlot::Loupe(0), &map, &params, OverlayMode::Edges)
+        .expect("Overlay a");
+    r.render_overlay_slot(RenderSlot::Loupe(1), &map, &params, OverlayMode::Heatmap)
+        .expect("Overlay b");
+    let oa = r.overlay_texture(RenderSlot::Loupe(0)).expect("a");
+    let ob = r.overlay_texture(RenderSlot::Loupe(1)).expect("b");
+    assert_eq!(oa.1, [300, 200]);
+    assert_eq!(ob.1, [240, 160]);
+    assert_ne!(oa.0, r.slot_texture(RenderSlot::Loupe(0)).unwrap().0);
+    // Gleiche egui-ID beim zweiten Pass.
+    r.render_overlay_slot(RenderSlot::Loupe(0), &map, &params, OverlayMode::Heatmap)
+        .expect("Overlay a2");
+    assert_eq!(r.overlay_texture(RenderSlot::Loupe(0)), Some(oa));
+    r.swap_slots(RenderSlot::Loupe(0), RenderSlot::Loupe(1));
+    assert_eq!(r.overlay_texture(RenderSlot::Loupe(0)), Some(ob));
+    assert_eq!(r.overlay_texture(RenderSlot::Loupe(1)), Some(oa));
+    r.drop_overlay_slot(RenderSlot::Loupe(0));
+    assert_eq!(r.overlay_texture(RenderSlot::Loupe(0)), None);
+    assert!(
+        r.slot_texture(RenderSlot::Loupe(0)).is_some(),
+        "Ausgabe bleibt"
+    );
+    r.drop_slot(RenderSlot::Loupe(1));
+    assert_eq!(r.overlay_texture(RenderSlot::Loupe(1)), None);
+    // Kachel mit Kachel-Maske in voller Aufloesung.
+    let out = lumen_gpu::output_size(600, 400, &params);
+    let tile = [100, 50, 200, 120];
+    let rr = lumen_gpu::RenderRef {
+        src_size: [600, 400],
+        window: lumen_gpu::source_window(&params, [600, 400], out, tile),
+        out_size: out,
+        out_tile: tile,
+    };
+    let k = prepare(PrepareJob::Tile {
+        generation: 6,
+        full: Arc::clone(&voll),
+        r: rr,
+        thresholds: Some(map.thresholds),
+    })
+    .expect("Kachel");
+    r.install_slot(RenderSlot::Tile, k);
+    r.render_slot(RenderSlot::Tile, &params)
+        .expect("Kachel rendern");
+    r.release_slot_source(RenderSlot::Tile);
+    r.render_overlay_slot(RenderSlot::Tile, &map, &params, OverlayMode::Edges)
+        .expect("Overlay Kachel");
+    assert_eq!(
+        r.overlay_texture(RenderSlot::Tile).map(|t| t.1),
+        Some([200, 120])
+    );
+    r.drop_slot(RenderSlot::Tile);
+    assert_eq!(r.overlay_texture(RenderSlot::Tile), None);
     kein_fehler(&r);
 }

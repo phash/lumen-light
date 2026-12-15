@@ -901,6 +901,28 @@ ui_strings! {
     COMPARE_CLOSE = "Vergleich schließen";
     /// Tooltip von `compare-close` (Web `title`).
     COMPARE_CLOSE_TOOLTIP = "Schließen (Esc)";
+    // ----- N7 Schaerfe-Overlay (Task 7c, Spec „Schärfe-Overlay“) -----
+    /// Name von `loupe-sharpness`/`compare-sharpness` und Radio-Eintrag
+    /// `builtin.loupe.sharpness_set_off` je Zustand.
+    SHARPNESS_OFF = "Schärfe: Aus";
+    /// Dto. Kanten; auch die Ansage beim Einschalten.
+    SHARPNESS_EDGES = "Schärfe: Kanten";
+    /// Dto. Heatmap; auch die Ansage.
+    SHARPNESS_HEATMAP = "Schärfe: Heatmap";
+    /// Titel der Knoepfe und Name von `builtin.loupe.sharpness_cycle`.
+    SHARPNESS_TOGGLE_TITLE = "Schärfe-Anzeige umschalten (S)";
+    /// Untermenue „Ansicht → Schärfe-Anzeige“.
+    SHARPNESS_MENU = "Schärfe-Anzeige";
+    /// `loupe-sharpness-status`: Messung auf `Full` steht noch aus.
+    SHARPNESS_MEASURING = "Schärfe wird gemessen …";
+    /// `loupe-sharpness-status`: Original nicht dekodierbar bzw. Datei fehlt.
+    SHARPNESS_UNAVAILABLE = "Schärfe nicht messbar – Original nicht verfügbar";
+    /// Legende der Heatmap: linkes und rechtes Ende, graues Feld.
+    SHARPNESS_LEGEND_LOW = "unscharf";
+    SHARPNESS_LEGEND_HIGH = "scharf";
+    SHARPNESS_LEGEND_NONE = "keine Struktur";
+    /// Ansage beim Ausschalten.
+    SHARPNESS_ANNOUNCE_OFF = "Schärfe aus";
     /// Slot „Weitere Aktionen“ in Auswahlleiste und Kachel-Kontextmenü
     /// (Plugin-Bibliotheksaktionen, leer bis N11).
     MORE_ACTIONS = "Weitere Aktionen";

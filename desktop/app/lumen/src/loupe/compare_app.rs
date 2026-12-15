@@ -6,7 +6,8 @@
 //! Vorschaubild-Auffrischen. Speicherbudget wie die Lupe: hoechstens eine
 //! GPU-Quelle zugleich, nach dem Render frei (der CPU-Proxy bleibt), ein
 //! Develop je Frame. Alle Arbeit in `logic()` (`tick_compare`), `ui()`
-//! merkt nur `LoupeReq`s vor.
+//! merkt nur `LoupeReq`s vor. Schaerfe (Task 7c): Messung nach sigma wie in
+//! der Lupe, Overlay je Bild mit derselben absoluten Farbskala.
 
 use std::sync::Arc;
 
@@ -138,6 +139,7 @@ impl<R: Renderer> LumenApp<R> {
         self.compare_decode_events(ctx);
         self.loupe_cache_thumbs(ctx);
         let gerendert = self.compare_render();
+        self.compare_overlays();
         let Some(c) = self.compare.as_ref() else {
             return;
         };
@@ -283,6 +285,11 @@ impl<R: Renderer> LumenApp<R> {
                 }
                 LoupeOpenEvent::Full { full, .. } => {
                     i.full_seen = true;
+                    // Fuer die Schaerfemessung nach sigma (Task 7c); sonst
+                    // wird `Full` im Vergleich nicht behalten.
+                    if !i.sharp.sent {
+                        i.sharp.full = Some(Arc::clone(&full));
+                    }
                     let job = LoupePrepJob {
                         slot: i.slot,
                         generation: i.generation,
@@ -384,6 +391,10 @@ impl<R: Renderer> LumenApp<R> {
                 self.dispatch(lumen_core::editor::keys::cmd::COMPARE_CLOSE);
                 return;
             }
+            CompareAction::SharpnessCycle => {
+                self.dispatch(lumen_core::editor::keys::cmd::LOUPE_SHARPNESS_CYCLE);
+                return;
+            }
             CompareAction::Edit(id) => {
                 self.compare_edit(id);
                 return;
@@ -405,7 +416,9 @@ impl<R: Renderer> LumenApp<R> {
             CompareAction::Rate(id, _)
             | CompareAction::Flag(id, _)
             | CompareAction::Label(id, _) => id,
-            CompareAction::Close | CompareAction::Edit(_) => return,
+            CompareAction::Close | CompareAction::Edit(_) | CompareAction::SharpnessCycle => {
+                return;
+            }
         };
         // Nur Bilder des Vergleichs, eigene Bewertung je Bild (N6-Pfad,
         // optimistisch, Ansage, XMP nach N6 O1 = b).
@@ -476,6 +489,7 @@ impl<R: Renderer> LumenApp<R> {
                 hint,
                 meta: i.row.as_ref().map(|r| r.meta),
                 edit_off,
+                overlay: self.overlay_for(i),
             }
         };
         let announce = self.library.announcement().to_owned();
@@ -483,6 +497,7 @@ impl<R: Renderer> LumenApp<R> {
             panes: [pane(&c.images[0]), pane(&c.images[1])],
             announce: &announce,
             focus_close: c.focus_close,
+            sharpness: self.sharpness,
         };
         let out = library_compare::show(ctx, &model, &mut self.compare_pickers);
         if out.pane_px > 0 {

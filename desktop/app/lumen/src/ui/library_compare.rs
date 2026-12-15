@@ -9,8 +9,9 @@
 //! gibt Aktionen an `logic()` zurueck.
 //!
 //! Das Bild eines Feldes zeichnet `pane_image` aus der Textur seines
-//! Render-Platzes (`Loupe(0)` links/oben, `Loupe(1)` rechts/unten); dort
-//! haengt sich spaeter das Schaerfe-Overlay je Bild ein (Task 7b/7c).
+//! Render-Platzes (`Loupe(0)` links/oben, `Loupe(1)` rechts/unten), darueber
+//! das Schaerfe-Overlay des Platzes (Task 7c, Knopf `compare-sharpness`,
+//! Legende `compare-sharpness-legend` bei Heatmap).
 
 use egui::accesskit::Role;
 use egui::{Align, Color32, Id, Layout, Rect, Sense, Ui, UiBuilder, WidgetInfo, pos2, vec2};
@@ -19,6 +20,7 @@ use lumen_core::library::meta::{ColorLabel, ImageFlag, ImageMeta};
 
 use crate::library::meta_controls::{self, PickerState};
 use crate::library::tile_widgets::{self, Spec};
+use crate::loupe::sharpness::{self, SharpnessView};
 use crate::loupe::ui::fit_rect;
 use crate::ui::{a11y, announce, ids};
 use crate::{strings, theme};
@@ -57,6 +59,8 @@ pub struct PaneModel {
     pub meta: Option<ImageMeta>,
     /// `compare-<id>-edit` aus; Titel = Grund.
     pub edit_off: Option<&'static str>,
+    /// Schaerfe-Overlay ueber dem Live-Bild.
+    pub overlay: Option<egui::TextureId>,
 }
 
 /// Was der Vergleich zeigt.
@@ -66,6 +70,8 @@ pub struct CompareModel<'a> {
     pub announce: &'a str,
     /// Fokus auf `compare-close`, bis er dort ist.
     pub focus_close: bool,
+    /// Schaerfe-Anzeige (derselbe Zustand wie in der Lupe).
+    pub sharpness: SharpnessView,
 }
 
 /// Aktion aus dem Frame.
@@ -76,6 +82,8 @@ pub enum CompareAction {
     Rate(ImageId, u8),
     Flag(ImageId, ImageFlag),
     Label(ImageId, Option<ColorLabel>),
+    /// Knopf `compare-sharpness`.
+    SharpnessCycle,
 }
 
 /// Ergebnis eines Frames.
@@ -130,7 +138,7 @@ fn inhalt(
 ) {
     let ganz = ui.max_rect();
     let karte = ui.scope_builder(UiBuilder::new().sense(Sense::hover()), |ui| {
-        kopf(ui, ganz.width(), m.focus_close, out);
+        kopf(ui, ganz.width(), m, out);
         // Zwei Felder: Spalten ab 640 Punkten, sonst Zeilen.
         let rest = Rect::from_min_max(ui.cursor().min, ganz.max);
         let gap = if breit { GAP_WIDE } else { GAP_NARROW };
@@ -160,6 +168,12 @@ fn inhalt(
             out.pane_px = out.pane_px.max(lang.round() as u32);
             feld(ui, rect, p, picker, out);
         }
+        // Legende einmal, unten rechts in der Bildflaeche des zweiten Feldes.
+        if m.sharpness == SharpnessView::Heatmap {
+            let r = felder[1];
+            let bild = Rect::from_min_size(r.min, vec2(r.width(), (r.height() - BAR_H).max(1.0)));
+            sharpness::legend(ui, bild, ids::COMPARE_SHARPNESS_LEGEND);
+        }
         ui.advance_cursor_after_rect(rest);
         // Ansage-Region im Dialog (Spec „Ansage-Region“).
         announce::show_library(ui, ganz, m.announce);
@@ -171,7 +185,8 @@ fn inhalt(
 }
 
 /// Kopfzeile: Titel `compare-title`, Schliessen `compare-close`.
-fn kopf(ui: &mut Ui, breite: f32, focus_close: bool, out: &mut CompareOut) {
+fn kopf(ui: &mut Ui, breite: f32, m: &CompareModel<'_>, out: &mut CompareOut) {
+    let focus_close = m.focus_close;
     ui.allocate_ui_with_layout(
         vec2(breite, HEAD_H),
         Layout::left_to_right(Align::Center),
@@ -210,6 +225,9 @@ fn kopf(ui: &mut Ui, breite: f32, focus_close: bool, out: &mut CompareOut) {
                 }
                 if r.clicked() {
                     out.actions.push(CompareAction::Close);
+                }
+                if sharpness::button(ui, ids::COMPARE_SHARPNESS, m.sharpness) {
+                    out.actions.push(CompareAction::SharpnessCycle);
                 }
             });
         },
@@ -325,18 +343,17 @@ fn feld_inhalt(
 }
 
 /// Bild des Feldes, eingepasst und zentriert (egui skaliert die
-/// Proxy-Ausgabe); ohne Bild der Platzhalter. Hier haengt spaeter das
-/// Schaerfe-Overlay des Platzes ein.
+/// Proxy-Ausgabe), darueber das Schaerfe-Overlay des Platzes; ohne Bild der
+/// Platzhalter.
 fn pane_image(ui: &mut Ui, area: Rect, p: &PaneModel) {
     match p.image {
         Some((tex, size)) => {
             let rect = fit_rect(area, size);
-            ui.painter().image(
-                tex,
-                rect,
-                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                Color32::WHITE,
-            );
+            let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+            ui.painter().image(tex, rect, uv, Color32::WHITE);
+            if let Some(ov) = p.overlay {
+                sharpness::paint_overlay(ui, area, ov, rect, uv);
+            }
             let r = ui.interact(
                 rect,
                 Id::unique(("lumen-compare-image", p.id.0)),

@@ -313,6 +313,16 @@ const VERGLEICH: &[&str] = &[
     ids::COMPARE_OPEN,
 ];
 
+/// N7 Schaerfe-Overlay: Szenario `tests/loupe_sharpness.rs`
+/// `testids_vollstaendig` (Task 7c).
+const SCHAERFE: &[&str] = &[
+    ids::LOUPE_SHARPNESS,
+    ids::LOUPE_SHARPNESS_STATUS,
+    ids::LOUPE_SHARPNESS_LEGEND,
+    ids::COMPARE_SHARPNESS,
+    ids::COMPARE_SHARPNESS_LEGEND,
+];
+
 #[test]
 fn ids_vollstaendig_abgedeckt() {
     let mut abgedeckt: BTreeSet<&str> = BTreeSet::new();
@@ -350,6 +360,7 @@ fn ids_vollstaendig_abgedeckt() {
         EXPORT,
         LUPE,
         VERGLEICH,
+        SCHAERFE,
     ] {
         for id in liste {
             assert!(abgedeckt.insert(id), "{id} doppelt in den Szenarien");

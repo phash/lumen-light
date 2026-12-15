@@ -19,6 +19,7 @@ use crate::library::tile_widgets::{self, Spec};
 use crate::ui::{a11y, announce, ids};
 use crate::{strings, theme};
 
+use super::sharpness::{self, SharpnessView};
 use super::zoom::{DRAG_THRESHOLD_PX, ZoomDrawn, layout, layout_scroll, scroll_box};
 use super::{SWIPE_GAP_S, SWIPE_MIN_PX};
 
@@ -58,6 +59,12 @@ pub struct LoupeModel<'a> {
     pub can_zoom: bool,
     /// 1:1-Zoom an.
     pub zoom: Option<ZoomModel>,
+    /// Schaerfe-Anzeige (Knopf `loupe-sharpness`, Legende bei Heatmap).
+    pub sharpness: SharpnessView,
+    /// `loupe-sharpness-status` (Messung steht aus bzw. nicht moeglich).
+    pub sharpness_status: Option<&'static str>,
+    /// Schaerfe-Overlay ueber dem Live-Bild (eingepasst).
+    pub overlay: Option<egui::TextureId>,
 }
 
 /// Was der Zoom zeigt (aus `logic()` vorbereitet).
@@ -73,6 +80,10 @@ pub struct ZoomModel {
     pub hint: Option<&'static str>,
     /// `loupe-zoom-loading` (Status-Region).
     pub loading: Option<&'static str>,
+    /// Schaerfe-Overlay des Basisbildes (verkleinerte Maske).
+    pub base_overlay: Option<egui::TextureId>,
+    /// Schaerfe-Overlay der Kachel (ueber `tile`).
+    pub tile_overlay: Option<egui::TextureId>,
 }
 
 /// Aktion aus dem Frame.
@@ -94,6 +105,8 @@ pub enum LoupeAction {
     ZoomPan(ZoomAnchor),
     /// Klick ohne Ziehen im Zoom: eingepasst.
     ZoomOut,
+    /// Knopf `loupe-sharpness` (wie Taste `S` ab Task 8).
+    SharpnessCycle,
 }
 
 /// Ergebnis eines Frames.
@@ -106,6 +119,9 @@ pub struct LoupeOut {
     pub view_px: [u32; 2],
     /// Im Zoom: was gezeichnet wurde.
     pub drawn: Option<ZoomDrawn>,
+    /// Schaerfe-Overlay gezeichnet: ueber dem Bild (eingepasst bzw.
+    /// Basisbild im Zoom) und ueber der Kachel.
+    pub overlay_drawn: [bool; 2],
 }
 
 /// Rechteck des Bildes `size`, eingepasst und zentriert in `area`.
@@ -315,6 +331,9 @@ fn inhalt(
                     }
                     label(ui, ids::LOUPE_POSITION, &m.position, theme::STONE_400);
                     zoom_knopf(ui, m, out);
+                    if sharpness::button(ui, ids::LOUPE_SHARPNESS, m.sharpness) {
+                        out.actions.push(LoupeAction::SharpnessCycle);
+                    }
                 });
             },
         );
@@ -332,12 +351,12 @@ fn inhalt(
             }
             (None, Some((tex, size))) => {
                 let rect = fit_rect(bereich, size);
-                ui.painter().image(
-                    tex,
-                    rect,
-                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                    Color32::WHITE,
-                );
+                let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                ui.painter().image(tex, rect, uv, Color32::WHITE);
+                if let Some(ov) = m.overlay {
+                    sharpness::paint_overlay(ui, bereich, ov, rect, uv);
+                    out.overlay_drawn[0] = true;
+                }
                 // Klick (ohne Ziehen) zoomt; nicht fokussierbar wie zuvor.
                 let r = ui.interact(rect, Id::unique("lumen-loupe-image"), Sense::CLICK);
                 let name = m.file_name.clone();
@@ -372,6 +391,19 @@ fn inhalt(
                     theme::STONE_400,
                 );
             }
+        }
+        // Schaerfe: Status oben links (unter einem Hinweis), Legende unten
+        // rechts nur bei Heatmap.
+        if let Some(t) = m.sharpness_status {
+            let zeile = if m.hint.is_some() || m.zoom.is_some() {
+                1.0
+            } else {
+                0.0
+            };
+            sharpness::status_label(ui, bereich, ids::LOUPE_SHARPNESS_STATUS, t, zeile);
+        }
+        if m.sharpness == SharpnessView::Heatmap {
+            sharpness::legend(ui, bereich, ids::LOUPE_SHARPNESS_LEGEND);
         }
         if let Some(h) = m.hint.filter(|_| m.zoom.is_none()) {
             let mut kind = ui.new_child(
@@ -634,6 +666,37 @@ fn zoom_flaeche(
         painter.image(tex, k, uv, Color32::WHITE);
         k
     });
+    // Schaerfe-Overlay: Basis-Overlay (verkleinerte Maske) um die Kachel
+    // herum, ueber der Kachel deren eigenes (sonst doppelte Deckkraft);
+    // ohne Kachel-Overlay das Basis-Overlay ganz (nie keins).
+    let kachel_ov = z.tile_overlay.zip(kachel);
+    if let Some(ov) = z.base_overlay {
+        match kachel_ov {
+            Some((_, k)) => {
+                for r in streifen_um(bild, k) {
+                    let uv_r = Rect::from_min_max(
+                        pos2(
+                            (r.min.x - bild.min.x) / bild.width(),
+                            (r.min.y - bild.min.y) / bild.height(),
+                        ),
+                        pos2(
+                            (r.max.x - bild.min.x) / bild.width(),
+                            (r.max.y - bild.min.y) / bild.height(),
+                        ),
+                    );
+                    painter.image(ov, r, uv_r, Color32::WHITE);
+                }
+            }
+            None => {
+                painter.image(ov, bild, uv, Color32::WHITE);
+            }
+        }
+        out.overlay_drawn[0] = true;
+    }
+    if let Some((ov, k)) = kachel_ov {
+        painter.image(ov, k, uv, Color32::WHITE);
+        out.overlay_drawn[1] = true;
+    }
     let sichtbar = bild.intersect(bereich);
     if sichtbar.is_positive() {
         let b = ui.interact(
@@ -675,4 +738,22 @@ fn zoom_flaeche(
         base: z.base.is_some(),
         tile: kachel,
     }
+}
+
+/// Bis zu vier Streifen von `bild` ausserhalb von `k` (oben, unten, links,
+/// rechts), ohne leere.
+fn streifen_um(bild: Rect, k: Rect) -> Vec<Rect> {
+    let k = k.intersect(bild);
+    if !k.is_positive() {
+        return vec![bild];
+    }
+    [
+        Rect::from_min_max(bild.min, pos2(bild.max.x, k.min.y)),
+        Rect::from_min_max(pos2(bild.min.x, k.max.y), bild.max),
+        Rect::from_min_max(pos2(bild.min.x, k.min.y), pos2(k.min.x, k.max.y)),
+        Rect::from_min_max(pos2(k.max.x, k.min.y), pos2(bild.max.x, k.max.y)),
+    ]
+    .into_iter()
+    .filter(|r| r.is_positive())
+    .collect()
 }

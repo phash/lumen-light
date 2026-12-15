@@ -33,8 +33,9 @@ use egui::TextureId;
 use egui::mutex::RwLock;
 use lumen_core::histogram::{HISTOGRAM_BIN_COUNT, HistogramBins};
 use lumen_gpu::{
-    AdapterSummary, DevelopParams, Developer, Gpu, GpuError, GpuTimer, HistogramPass, ReadbackData,
-    ReadbackPass, RenderRef, SourceTexture, output_size,
+    AdapterSummary, DevelopParams, Developer, Gpu, GpuError, GpuTimer, HistogramPass, OverlayMode,
+    ReadbackData, ReadbackPass, RenderRef, SharpnessMap, SharpnessTextures, SourceTexture,
+    Thresholds, output_size,
 };
 use lumen_raw::{Rgb16Image, box_downscale};
 
@@ -105,6 +106,9 @@ pub enum PreparedKind {
     /// Zoom-Kachel der Lupe: Quellfenster samt `RenderRef` (nur
     /// `install_slot(RenderSlot::Tile, …)`, N7 Task 6).
     Tile,
+    /// Schaerfemessung auf dem vollen Decode (N7 Task 7c, kein `install`);
+    /// die Messung liefert `PreparedValue::sharpness`.
+    Sharpness,
 }
 
 /// Aufbereitetes Bild, das `Renderer::install` eintauscht (`Noise` nie).
@@ -113,6 +117,12 @@ pub trait PreparedValue {
     /// Rauschmodell samt Generation: Proxy = Schaetzung auf dem Proxy,
     /// Noise = auf dem vollen Decode, Vorschau `None`.
     fn noise(&self) -> Option<(u64, NoiseModel)>;
+    /// Schaerfemessung (nur `PreparedKind::Sharpness`, N7 Task 7c).
+    fn sharpness(&self) -> Option<Arc<SharpnessMap>>;
+    /// Dauer der Schaerfemessung in ms (Diagnose `sharpness_ms`).
+    fn sharpness_ms(&self) -> Option<f64> {
+        None
+    }
 }
 
 /// Auftrag an `lumen-prepare`.
@@ -144,22 +154,36 @@ pub enum PrepareJob {
     /// Zoom-Kachel der Lupe (N7 Ruling 5, C-M7): `r.window` wird als eigenes
     /// `Rgb16Image` aus `full` geschnitten und ueber `SourceTexture::upload`
     /// hochgeladen; `render_slot(RenderSlot::Tile, …)` liest `r` aus dem
-    /// installierten Platz.
+    /// installierten Platz. `thresholds` = `Some` nur bei aktivem
+    /// Schaerfe-Overlay: dann misst der Auftrag zusaetzlich die Kanten in
+    /// voller Aufloesung fuer `r.window` (`measure_tile`, Task 7c).
     Tile {
         generation: u64,
         full: Arc<Rgb16Image>,
         r: RenderRef,
+        thresholds: Option<Thresholds>,
+    },
+    /// Schaerfemessung auf dem unbearbeiteten vollen Decode (N7 Task 7c,
+    /// Spec „Schärfe-Overlay“): `lumen_gpu::sharpness::measure` mit dem
+    /// vollen Rauschmodell, Kanten-Maske auf `edges_long_edge` (Proxy-Kante).
+    /// Platz und Generation traegt der Auftrag `LoupePrepJob` (Ruling 4).
+    Sharpness {
+        full: Arc<Rgb16Image>,
+        noise: NoiseModel,
+        edges_long_edge: u32,
     },
 }
 
 impl PrepareJob {
-    /// Bildgeneration, fuer die der Auftrag gestellt wurde.
+    /// Bildgeneration, fuer die der Auftrag gestellt wurde (`Sharpness`
+    /// traegt keine: 0, die Generation steht im `LoupePrepJob`).
     pub fn generation(&self) -> u64 {
         match self {
             PrepareJob::Preview { generation, .. }
             | PrepareJob::Proxy { generation, .. }
             | PrepareJob::Noise { generation, .. }
             | PrepareJob::Tile { generation, .. } => *generation,
+            PrepareJob::Sharpness { .. } => 0,
         }
     }
 
@@ -169,6 +193,7 @@ impl PrepareJob {
             PrepareJob::Proxy { .. } => PreparedKind::Proxy,
             PrepareJob::Noise { .. } => PreparedKind::Noise,
             PrepareJob::Tile { .. } => PreparedKind::Tile,
+            PrepareJob::Sharpness { .. } => PreparedKind::Sharpness,
         }
     }
 }
@@ -367,6 +392,24 @@ pub trait Renderer: 'static {
     /// Quelle, Ziele und Caches des Editors frei (Lupe offen); die
     /// eingebettete Vorschau bleibt.
     fn release_editor_gpu(&mut self);
+    /// Schaerfe-Overlay des Platzes (N7 Task 7c, Pass `sharpness-overlay`)
+    /// in der Groesse seiner Ausgabe (`Loupe(_)`) bzw. Kachel (`Tile`, mit
+    /// der Kachel-Maske aus `PrepareJob::Tile`, sonst der verkleinerten
+    /// Maske) aus der Messung `map` mit der Geometrie von `p`. Braucht keine
+    /// Quelle, nur eine Ausgabe; die Overlay-Textur zieht mit `swap_slots`
+    /// mit und faellt mit `drop_slot` weg.
+    fn render_overlay_slot(
+        &mut self,
+        s: RenderSlot,
+        map: &SharpnessMap,
+        p: &DevelopParams,
+        mode: OverlayMode,
+    ) -> Result<(), RenderError>;
+    /// Overlay-Textur des Platzes samt Groesse (`None` ohne Overlay).
+    fn overlay_texture(&self, s: RenderSlot) -> Option<(TextureId, [u32; 2])>;
+    /// Overlay des Platzes frei (Schaerfe-Anzeige aus); Quelle und Ausgabe
+    /// bleiben.
+    fn drop_overlay_slot(&mut self, s: RenderSlot);
     /// N6: GPU-Zeiten (ms) der seit dem letzten Aufruf gemessenen Editor-
     /// Frames (`Full` und `Drag`), fuer `interactive_p95` des GPU-
     /// Schedulers. Ohne Zeitstempel leer.
@@ -452,8 +495,11 @@ enum Inhalt {
     Proxy(Box<ProxySatz>),
     /// Rauschmodell aus dem vollen Decode samt Generation.
     Noise(u64, NoiseModel),
-    /// Quellfenster der Zoom-Kachel samt Bezug.
-    Tile(SourceTexture, RenderRef),
+    /// Quellfenster der Zoom-Kachel samt Bezug und Kachel-Maske
+    /// (`measure_tile`, nur bei aktivem Schaerfe-Overlay).
+    Tile(SourceTexture, RenderRef, Option<Vec<u8>>),
+    /// Schaerfemessung samt Dauer (ms).
+    Sharpness(Arc<SharpnessMap>, f64),
 }
 
 /// Ergebnis von `WgpuRenderer::preparer`.
@@ -466,14 +512,29 @@ impl PreparedValue for WgpuPrepared {
             Inhalt::Proxy(_) => PreparedKind::Proxy,
             Inhalt::Noise(..) => PreparedKind::Noise,
             Inhalt::Tile(..) => PreparedKind::Tile,
+            Inhalt::Sharpness(..) => PreparedKind::Sharpness,
         }
     }
 
     fn noise(&self) -> Option<(u64, NoiseModel)> {
         match &self.0 {
-            Inhalt::Preview(_) | Inhalt::Tile(..) => None,
+            Inhalt::Preview(_) | Inhalt::Tile(..) | Inhalt::Sharpness(..) => None,
             Inhalt::Proxy(s) => Some((s.generation, s.noise)),
             Inhalt::Noise(g, m) => Some((*g, *m)),
+        }
+    }
+
+    fn sharpness(&self) -> Option<Arc<SharpnessMap>> {
+        match &self.0 {
+            Inhalt::Sharpness(m, _) => Some(Arc::clone(m)),
+            _ => None,
+        }
+    }
+
+    fn sharpness_ms(&self) -> Option<f64> {
+        match &self.0 {
+            Inhalt::Sharpness(_, ms) => Some(*ms),
+            _ => None,
         }
     }
 }
@@ -488,6 +549,42 @@ struct SlotSatz {
     out: Option<Ziel>,
     /// Bezug der Kachel (nur `RenderSlot::Tile`).
     tile: Option<RenderRef>,
+    /// Kachel-Maske (`measure_tile`) der eingesetzten Kachel.
+    tile_edges: Option<Vec<u8>>,
+    /// Hochgeladene Messung (Kennung `map_key`) fuer das Overlay.
+    sharp: Option<(MapKey, SharpnessTextures)>,
+    /// Schaerfe-Overlay und seine feste egui-ID (einmal angemeldet).
+    overlay: Option<Ziel>,
+    overlay_id: Option<TextureId>,
+}
+
+/// Kennung einer Messung im Renderer: Adresse und Kanten-Puffer. Die App
+/// haelt jede Messung als `Arc` je Bild, eine neue Messung liegt an einer
+/// anderen Adresse (`drop_slot` vergisst die alte vorher).
+type MapKey = (usize, usize, [u32; 2]);
+
+fn map_key(map: &SharpnessMap) -> MapKey {
+    (
+        std::ptr::from_ref(map) as usize,
+        map.edges.as_ptr() as usize,
+        map.src_size,
+    )
+}
+
+impl SlotSatz {
+    fn leer(id: TextureId, filter: wgpu::FilterMode) -> SlotSatz {
+        SlotSatz {
+            id,
+            filter,
+            source: None,
+            out: None,
+            tile: None,
+            tile_edges: None,
+            sharp: None,
+            overlay: None,
+            overlay_id: None,
+        }
+    }
 }
 
 /// Indizes in `WgpuRenderer::ids`.
@@ -697,27 +794,28 @@ impl WgpuRenderer {
                 .write()
                 .register_native_texture(&self.gpu.device, &out.view, filter),
         };
-        self.slots.insert(
-            s,
-            SlotSatz {
-                id,
-                filter,
-                source: Some(source),
-                out: Some(out),
-                tile: None,
-            },
-        );
+        let mut satz = self
+            .slots
+            .remove(&s)
+            .unwrap_or_else(|| SlotSatz::leer(id, filter));
+        satz.id = id;
+        satz.filter = filter;
+        satz.source = Some(source);
+        satz.out = Some(out);
+        satz.tile = None;
+        self.slots.insert(s, satz);
     }
 
     /// Kachel-Quelle in den Platz `Tile`; eine vorhandene Ausgabe bleibt bis
     /// zum naechsten `render_slot` sichtbar.
-    fn kachel_einsetzen(&mut self, source: SourceTexture, r: RenderRef) {
+    fn kachel_einsetzen(&mut self, source: SourceTexture, r: RenderRef, edges: Option<Vec<u8>>) {
         let s = RenderSlot::Tile;
         if let Some(x) = self.slots.get_mut(&s) {
             if let Some(alt) = x.source.replace(source) {
                 self.developer.evict_source(alt.id);
             }
             x.tile = Some(r);
+            x.tile_edges = edges;
             return;
         }
         let filter = s.filter();
@@ -726,16 +824,124 @@ impl WgpuRenderer {
             &self.platzhalter.view,
             filter,
         );
-        self.slots.insert(
-            s,
-            SlotSatz {
-                id,
-                filter,
-                source: Some(source),
-                out: None,
-                tile: Some(r),
-            },
-        );
+        let mut satz = SlotSatz::leer(id, filter);
+        satz.source = Some(source);
+        satz.tile = Some(r);
+        satz.tile_edges = edges;
+        self.slots.insert(s, satz);
+    }
+
+    /// Messung `map` fuer den Platz `s` als Texturen: schon hochgeladen in
+    /// irgendeinem Platz (gleiche Kennung) -> geteilt, sonst neu.
+    fn messung_texturen(
+        &mut self,
+        s: RenderSlot,
+        map: &SharpnessMap,
+    ) -> Result<SharpnessTextures, RenderError> {
+        let k = map_key(map);
+        let vorhanden = self
+            .slots
+            .values()
+            .filter_map(|x| x.sharp.as_ref())
+            .find(|(kk, _)| *kk == k)
+            .map(|(_, t)| t.clone());
+        let t = match vorhanden {
+            Some(t) => t,
+            None => SharpnessTextures::upload(&self.gpu, map)?,
+        };
+        if let Some(x) = self.slots.get_mut(&s) {
+            x.sharp = Some((k, t.clone()));
+        }
+        Ok(t)
+    }
+
+    /// Overlay-Pass fuer den Platz in OOM-/Validation-Bereichen.
+    fn overlay_rendern(
+        &mut self,
+        s: RenderSlot,
+        map: &SharpnessMap,
+        p: &DevelopParams,
+        mode: OverlayMode,
+    ) -> Result<(), RenderError> {
+        let Some(satz) = self.slots.get(&s) else {
+            return Err(RenderError::gpu("Overlay ohne Platz"));
+        };
+        // Bezug = die gemessene volle Quelle (die Messung kennt ihre
+        // Groesse), die Geometrie arbeitet in UV.
+        let r = match (s, satz.tile, satz.out.as_ref()) {
+            (RenderSlot::Tile, Some(r), _) => r,
+            (RenderSlot::Loupe(_), _, Some(out)) => {
+                RenderRef::whole(map.src_size[0], map.src_size[1], out.size)
+            }
+            _ => return Err(RenderError::gpu("Overlay ohne Ausgabe")),
+        };
+        let kanten = satz.tile_edges.clone();
+        let ganz = self.messung_texturen(s, map)?;
+        let tex = match (&kanten, s) {
+            (Some(k), RenderSlot::Tile) => ganz.with_tile_edges(&self.gpu, k, r.window)?,
+            _ => ganz,
+        };
+        let gpu = &self.gpu;
+        let oom = gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let validation = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let ergebnis =
+            self.developer
+                .render_sharpness_overlay(gpu, &tex, p, r, mode, &mut |cmd, _| {
+                    gpu.queue.submit([cmd]);
+                    None
+                });
+        let fehler_validation = pollster::block_on(validation.pop());
+        let fehler_oom = pollster::block_on(oom.pop());
+        if let Some(e) = fehler_oom {
+            return Err(GpuError::OutOfMemory(e.to_string()).into());
+        }
+        if let Some(e) = fehler_validation {
+            return Err(RenderError::gpu(e));
+        }
+        let texture = ergebnis?;
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let size = [texture.width(), texture.height()];
+        let filter = s.filter();
+        let alt_id = self.slots.get(&s).and_then(|x| x.overlay_id);
+        let id = match alt_id {
+            Some(id) => {
+                self.egui.write().update_egui_texture_from_wgpu_texture(
+                    &self.gpu.device,
+                    &view,
+                    filter,
+                    id,
+                );
+                id
+            }
+            None => self
+                .egui
+                .write()
+                .register_native_texture(&self.gpu.device, &view, filter),
+        };
+        if let Some(x) = self.slots.get_mut(&s) {
+            x.overlay_id = Some(id);
+            x.overlay = Some(Ziel {
+                texture,
+                view,
+                size,
+            });
+        }
+        Ok(())
+    }
+
+    /// Overlay des Platzes frei, die egui-ID zeigt auf den Platzhalter.
+    fn overlay_weg(&mut self, s: RenderSlot) {
+        if let Some(x) = self.slots.get_mut(&s) {
+            x.overlay = None;
+            if let Some(id) = x.overlay_id {
+                self.egui.write().update_egui_texture_from_wgpu_texture(
+                    &self.gpu.device,
+                    &self.platzhalter.view,
+                    s.filter(),
+                    id,
+                );
+            }
+        }
     }
 
     /// Rendert die Kachel ueber den ungecachten Weg (`render_uncached_ref`,
@@ -920,6 +1126,20 @@ fn lese_textur(proxy: Option<&ProxySatz>, t: Target) -> Option<&wgpu::Texture> {
 /// (OutOfMemory, Validation, Spec „Fehlerbehandlung“). Die Bereiche gelten
 /// je Thread, hier also fuer `lumen-prepare`.
 fn vorbereiten(gpu: &Gpu, job: PrepareJob) -> Result<WgpuPrepared, RenderError> {
+    // Reine CPU-Arbeit (N7 Task 7c): ohne Fehlerbereiche und ohne Geraet.
+    let job = match job {
+        PrepareJob::Sharpness {
+            full,
+            noise,
+            edges_long_edge,
+        } => {
+            let start = std::time::Instant::now();
+            let map = lumen_gpu::sharpness::measure(&full, &noise, edges_long_edge);
+            let ms = start.elapsed().as_secs_f64() * 1_000.0;
+            return Ok(WgpuPrepared(Inhalt::Sharpness(Arc::new(map), ms)));
+        }
+        andere => andere,
+    };
     let kachel = job.kind() == PreparedKind::Tile;
     let oom = gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     let validation = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -1048,7 +1268,12 @@ fn vorbereiten_ohne_bereich(gpu: &Gpu, job: PrepareJob) -> Result<WgpuPrepared, 
             generation,
             estimate_noise(&image, NOISE_STRIDE),
         ))),
-        PrepareJob::Tile { full, r, .. } => {
+        PrepareJob::Tile {
+            full,
+            r,
+            thresholds,
+            ..
+        } => {
             r.check().map_err(GpuError::BadRenderRef)?;
             if r.src_size != [full.width, full.height] {
                 return Err(GpuError::BadRenderRef(format!(
@@ -1059,8 +1284,13 @@ fn vorbereiten_ohne_bereich(gpu: &Gpu, job: PrepareJob) -> Result<WgpuPrepared, 
             }
             let teil = ausschnitt(&full, r.window);
             let source = SourceTexture::upload(gpu, &teil)?;
-            Ok(WgpuPrepared(Inhalt::Tile(source, r)))
+            // Kanten in voller Aufloesung mit der Schwelle der Bild-Messung
+            // (Spec „1:1-Zoom“ beim Overlay).
+            let kanten =
+                thresholds.map(|t| lumen_gpu::sharpness::measure_tile(&full, r.window, &t));
+            Ok(WgpuPrepared(Inhalt::Tile(source, r, kanten)))
         }
+        PrepareJob::Sharpness { .. } => Err(RenderError::gpu("Schaerfemessung ohne Kurzweg")),
     }
 }
 
@@ -1107,9 +1337,10 @@ impl Renderer for WgpuRenderer {
                 self.proxy = Some(s);
                 self.timer_leeren();
             }
-            // Die App tauscht kein Rauschmodell ein (sie liest `noise()`),
-            // eine Kachel gehoert nur in den Platz `Tile`.
-            Inhalt::Noise(..) | Inhalt::Tile(..) => {}
+            // Die App tauscht kein Rauschmodell und keine Messung ein (sie
+            // liest `noise()`/`sharpness()`), eine Kachel gehoert nur in den
+            // Platz `Tile`.
+            Inhalt::Noise(..) | Inhalt::Tile(..) | Inhalt::Sharpness(..) => {}
         }
     }
 
@@ -1329,8 +1560,8 @@ impl Renderer for WgpuRenderer {
         }
         let satz = match p.0 {
             Inhalt::Proxy(satz) if s != RenderSlot::Tile => satz,
-            Inhalt::Tile(source, r) if s == RenderSlot::Tile => {
-                self.kachel_einsetzen(source, r);
+            Inhalt::Tile(source, r, edges) if s == RenderSlot::Tile => {
+                self.kachel_einsetzen(source, r, edges);
                 return;
             }
             // Vorschau und Rauschmodell haben keinen Platz; Kachel und Proxy
@@ -1413,9 +1644,12 @@ impl Renderer for WgpuRenderer {
             return;
         }
         self.release_slot_source(s);
+        self.overlay_weg(s);
         if let Some(x) = self.slots.get_mut(&s) {
             x.out = None;
             x.tile = None;
+            x.tile_edges = None;
+            x.sharp = None;
             let id = x.id;
             self.egui.write().update_egui_texture_from_wgpu_texture(
                 &self.gpu.device,
@@ -1463,6 +1697,28 @@ impl Renderer for WgpuRenderer {
         self.histogramm_verwerfen = self.histogram.is_pending();
         self.readback_verwerfen = self.readback.is_pending();
         self.timer_leeren();
+    }
+
+    fn render_overlay_slot(
+        &mut self,
+        s: RenderSlot,
+        map: &SharpnessMap,
+        p: &DevelopParams,
+        mode: OverlayMode,
+    ) -> Result<(), RenderError> {
+        if s == RenderSlot::Editor {
+            return Err(RenderError::gpu("Overlay im Editor"));
+        }
+        self.overlay_rendern(s, map, p, mode)
+    }
+
+    fn overlay_texture(&self, s: RenderSlot) -> Option<(TextureId, [u32; 2])> {
+        let x = self.slots.get(&s)?;
+        Some((x.overlay_id?, x.overlay.as_ref()?.size))
+    }
+
+    fn drop_overlay_slot(&mut self, s: RenderSlot) {
+        self.overlay_weg(s);
     }
 
     fn drain_frame_ms(&mut self) -> Vec<f64> {

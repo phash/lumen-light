@@ -653,6 +653,43 @@ impl CommandBus {
             })
             .expect("eingebaute Befehle sind eindeutig");
         }
+        // Schaerfe-Overlay (N7 Task 7c): ein Zustand fuer Lupe und
+        // Vergleich, darum global und immer an (der Knopf bleibt bedienbar,
+        // auch wenn nicht gemessen werden kann). Umschalten ohne Menue, die
+        // drei Zustaende als Radio in „Ansicht → Schärfe-Anzeige“.
+        for (id, title, menu_path) in [
+            (
+                cmd::LOUPE_SHARPNESS_CYCLE,
+                strings::SHARPNESS_TOGGLE_TITLE,
+                None,
+            ),
+            (
+                cmd::LOUPE_SHARPNESS_SET_OFF,
+                strings::SHARPNESS_OFF,
+                Some(strings::MENU_VIEW),
+            ),
+            (
+                cmd::LOUPE_SHARPNESS_SET_EDGES,
+                strings::SHARPNESS_EDGES,
+                Some(strings::MENU_VIEW),
+            ),
+            (
+                cmd::LOUPE_SHARPNESS_SET_HEATMAP,
+                strings::SHARPNESS_HEATMAP,
+                Some(strings::MENU_VIEW),
+            ),
+        ] {
+            bus.register(Command {
+                id,
+                title,
+                menu_path,
+                context: CommandContext::Global,
+                enabled_when: None,
+                needs_editable: false,
+                source: CommandSource::Builtin,
+            })
+            .expect("eingebaute Befehle sind eindeutig");
+        }
         // Menue „Bibliothek“ (Plan N6 Task 19): Haekchen „Bewertungen in XMP
         // schreiben“; eine Einstellung, darum auch ausserhalb der Bibliothek.
         bus.register(Command {

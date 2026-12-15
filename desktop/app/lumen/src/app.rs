@@ -645,6 +645,13 @@ pub struct LumenApp<R: Renderer> {
     /// Ausloeser des naechsten `builtin.library.compare_open` (Knopf
     /// `compare-open`); `None` = Befehl (Taste, Menue).
     compare_trigger: Option<crate::loupe::compare::CompareTrigger>,
+    /// Schaerfe-Anzeige (N7 Task 7c): ein Zustand fuer Lupe und Vergleich,
+    /// bewusst nicht in `settings.toml` (nach Neustart aus).
+    sharpness: crate::loupe::SharpnessView,
+    /// Messzeiten der Schaerfemessung je Bild (Diagnose).
+    sharpness_diag: crate::diag::SharpnessDiag,
+    /// Was der letzte Frame der Lupe vom Overlay zeichnete (Basis, Kachel).
+    loupe_sharp_drawn: [bool; 2],
 }
 
 /// Ein im Editor geoeffnetes Katalog-Bild.
@@ -927,6 +934,9 @@ impl<R: Renderer> LumenApp<R> {
             compare_px: LOUPE_PX_START,
             compare_pickers: Default::default(),
             compare_trigger: None,
+            sharpness: crate::loupe::SharpnessView::Off,
+            sharpness_diag: crate::diag::SharpnessDiag::default(),
+            loupe_sharp_drawn: [false; 2],
             editor_gpu_released: false,
         };
         if defekt {
@@ -1102,7 +1112,13 @@ impl<R: Renderer> LumenApp<R> {
             | cmd::LOUPE_CLOSE
             | cmd::LOUPE_ZOOM_TOGGLE
             | cmd::LIBRARY_AUTO_ADVANCE
-            | cmd::COMPARE_CLOSE => self.loupe_reqs.push(crate::loupe::LoupeReq::Command(c)),
+            | cmd::COMPARE_CLOSE
+            | cmd::LOUPE_SHARPNESS_CYCLE
+            | cmd::LOUPE_SHARPNESS_SET_OFF
+            | cmd::LOUPE_SHARPNESS_SET_EDGES
+            | cmd::LOUPE_SHARPNESS_SET_HEATMAP => {
+                self.loupe_reqs.push(crate::loupe::LoupeReq::Command(c));
+            }
             // Vergleich (N7 Task 7): Ausloeser merken (Fokus-Rueckgabe),
             // ohne Paar sagt `open_compare` nur an.
             cmd::LIBRARY_COMPARE_OPEN => {
@@ -5705,6 +5721,18 @@ impl<R: Renderer> LumenApp<R> {
             cmd::LIBRARY_TOGGLE_XMP_WRITE,
             self.settings.import.xmp_write,
             ids::SETTINGS_XMP_WRITE,
+        )
+        .with_radio(
+            cmd::LOUPE_SHARPNESS_SET_OFF,
+            self.sharpness == crate::loupe::SharpnessView::Off,
+        )
+        .with_radio(
+            cmd::LOUPE_SHARPNESS_SET_EDGES,
+            self.sharpness == crate::loupe::SharpnessView::Edges,
+        )
+        .with_radio(
+            cmd::LOUPE_SHARPNESS_SET_HEATMAP,
+            self.sharpness == crate::loupe::SharpnessView::Heatmap,
         )
     }
 

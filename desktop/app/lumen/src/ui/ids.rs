@@ -331,6 +331,13 @@ test_ids! {
     COMPARE_CLOSE = "compare-close";
     /// Knopf „Vergleichen“ in der Auswahlleiste.
     COMPARE_OPEN = "compare-open";
+
+    // N7 Task 7c: Schaerfe-Overlay (Knopf, Status, Legende).
+    LOUPE_SHARPNESS = "loupe-sharpness";
+    LOUPE_SHARPNESS_STATUS = "loupe-sharpness-status";
+    LOUPE_SHARPNESS_LEGEND = "loupe-sharpness-legend";
+    COMPARE_SHARPNESS = "compare-sharpness";
+    COMPARE_SHARPNESS_LEGEND = "compare-sharpness-legend";
 }
 
 /// Praefix der Meta-Leiste der Lupe (`loupe-star-0..5`, `loupe-pick`, …).

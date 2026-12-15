@@ -1,14 +1,16 @@
 //! Hochladen fuer die Lupe (N7 Ruling 4): Thread `lumen-loupe-prep` fuehrt
 //! `PrepareJob`s fuer einen Render-Platz aus (Proxy der Lupe, Neuaufbau des
-//! Editors nach der Lupe, Zoom-Kachel `PrepareJob::Tile`). `logic()`
-//! installiert ein Ergebnis nur, wenn Platz-Belegung und Generation noch
-//! passen.
+//! Editors nach der Lupe, Zoom-Kachel `PrepareJob::Tile` samt Kachel-Maske,
+//! sigma auf `Full`, danach die Schaerfemessung `PrepareJob::Sharpness`,
+//! Task 7c). `logic()` installiert ein Ergebnis nur, wenn Platz-Belegung
+//! und Generation noch passen. Das Ergebnis traegt die Art des Auftrags,
+//! damit ein Fehler der Messung nicht als GPU-Fehler zaehlt.
 
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
 
 use crate::io_worker::Waker;
-use crate::render::{PrepareJob, Preparer, RenderError, RenderSlot};
+use crate::render::{PrepareJob, PreparedKind, Preparer, RenderError, RenderSlot};
 
 /// Auftrag an `lumen-loupe-prep`.
 #[derive(Debug, Clone, PartialEq)]
@@ -18,8 +20,8 @@ pub struct LoupePrepJob {
     pub job: PrepareJob,
 }
 
-/// Ergebnis: Platz, Generation, aufbereitetes Bild.
-pub type LoupePrepResult<P> = (RenderSlot, u64, Result<P, RenderError>);
+/// Ergebnis: Platz, Generation, Art des Auftrags, aufbereitetes Bild.
+pub type LoupePrepResult<P> = (RenderSlot, u64, PreparedKind, Result<P, RenderError>);
 
 /// Thread und Kanaele.
 pub struct LoupePrep<P> {
@@ -36,8 +38,9 @@ impl<P: Send + 'static> LoupePrep<P> {
             .name("lumen-loupe-prep".to_owned())
             .spawn(move || {
                 for j in jobs {
+                    let kind = j.job.kind();
                     let r = preparer(j.job);
-                    if results.send((j.slot, j.generation, r)).is_err() {
+                    if results.send((j.slot, j.generation, kind, r)).is_err() {
                         return;
                     }
                     waker();

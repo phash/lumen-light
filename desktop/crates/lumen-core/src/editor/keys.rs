@@ -117,6 +117,12 @@ pub mod cmd {
     // Task 8).
     pub const LIBRARY_COMPARE_OPEN: &str = "builtin.library.compare_open";
     pub const COMPARE_CLOSE: &str = "builtin.compare.close";
+    // N7 Task 7c: Schaerfe-Overlay in Lupe und Vergleich (Taste `S` bringt
+    // Task 8); die drei `set`-Befehle stehen als Radio im Menue „Ansicht“.
+    pub const LOUPE_SHARPNESS_CYCLE: &str = "builtin.loupe.sharpness_cycle";
+    pub const LOUPE_SHARPNESS_SET_OFF: &str = "builtin.loupe.sharpness_set_off";
+    pub const LOUPE_SHARPNESS_SET_EDGES: &str = "builtin.loupe.sharpness_set_edges";
+    pub const LOUPE_SHARPNESS_SET_HEATMAP: &str = "builtin.loupe.sharpness_set_heatmap";
 }
 
 /// Oberste Flaeche ueber der Hauptansicht (N7): Lupe, Vergleich oder ein

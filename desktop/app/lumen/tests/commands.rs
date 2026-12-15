@@ -93,6 +93,14 @@ const LUPE: [&str; 6] = [
 /// Vergleich (N7 Task 7).
 const VERGLEICH: [&str; 2] = [cmd::LIBRARY_COMPARE_OPEN, cmd::COMPARE_CLOSE];
 
+/// N7 Task 7c: Schaerfe-Overlay (global, immer an).
+const SCHAERFE: [&str; 4] = [
+    cmd::LOUPE_SHARPNESS_CYCLE,
+    cmd::LOUPE_SHARPNESS_SET_OFF,
+    cmd::LOUPE_SHARPNESS_SET_EDGES,
+    cmd::LOUPE_SHARPNESS_SET_HEATMAP,
+];
+
 /// Die N4-Befehle (Spec „Tastenbelegung“): ID, Titel, Menue.
 const N4: [(&str, &str, Option<&str>); 6] = [
     (
@@ -164,6 +172,7 @@ fn alle_builtins_registriert() {
         .chain([cmd::LIBRARY_TOGGLE_XMP_WRITE].iter())
         .chain(LUPE.iter())
         .chain(VERGLEICH.iter())
+        .chain(SCHAERFE.iter())
         .copied()
         .collect();
     for id in MENU_BIBLIOTHEK {
@@ -200,6 +209,11 @@ fn alle_builtins_registriert() {
     };
     assert!(!bus.is_enabled(cmd::FILE_EXPORT, &ohne));
     assert!(bus.is_enabled(cmd::FILE_EXPORT, &mit));
+    // Schaerfe (N7 Task 7c): global und ohne Bedingung an.
+    for id in SCHAERFE {
+        assert_eq!(bus.get(id).unwrap().context, CommandContext::Global, "{id}");
+        assert!(bus.is_enabled(id, &ohne), "{id}");
+    }
     for id in BIBLIOTHEK {
         let c = bus.get(id).unwrap();
         assert_eq!(c.context, CommandContext::Library, "{id}");
@@ -363,7 +377,11 @@ fn menue_pfade() {
             cmd::VIEW_LIBRARY,
             cmd::VIEW_EDITOR,
             // N7 Task 4: „Ansicht → Lupe“.
-            cmd::LIBRARY_LOUPE_OPEN
+            cmd::LIBRARY_LOUPE_OPEN,
+            // N7 Task 7c: „Ansicht → Schärfe-Anzeige“ (Radio).
+            cmd::LOUPE_SHARPNESS_SET_OFF,
+            cmd::LOUPE_SHARPNESS_SET_EDGES,
+            cmd::LOUPE_SHARPNESS_SET_HEATMAP,
         ]
     );
     // N6 Task 15: Menue „Bibliothek“.
@@ -403,8 +421,9 @@ fn menue_pfade() {
     assert_eq!(titel(cmd::IMPORT_ADD_FOLDER), strings::MENU_FILE_ADD_FOLDER);
     assert_eq!(titel(cmd::IMPORT_CARD), strings::MENU_FILE_IMPORT_CARD);
     assert_eq!(titel(cmd::FILE_EXPORT), strings::MENU_FILE_EXPORT);
-    // N7 Task 4: „Ansicht → Lupe“ dazu.
-    assert_eq!(im_menue, 23);
+    // N7 Task 4: „Ansicht → Lupe“ dazu, Task 7c die drei Radio-Eintraege
+    // „Ansicht → Schärfe-Anzeige“.
+    assert_eq!(im_menue, 26);
 }
 
 #[test]
@@ -452,6 +471,7 @@ fn menue_folgt_dem_bus() {
     for (e, verlauf) in faelle {
         let modell = MenuModel::new(&bus, &e, verlauf);
         let mut erwartet = Vec::new();
+        let mut gesamt = 0;
         for m in Menu::ALL {
             let ids: Vec<&str> = modell.entries(m).iter().map(|x| x.id).collect();
             let vom_bus: Vec<&str> = bus.menu(m.label()).iter().map(|c| c.id).collect();
@@ -471,10 +491,19 @@ fn menue_folgt_dem_bus() {
                     "{} bei {e:?}/{verlauf:?}",
                     x.id
                 );
-                erwartet.push((x.title, x.enabled));
+                // Eintraege eines Untermenues (Schaerfe-Anzeige, Task 7c)
+                // sind erst nach dem Aufklappen gezeichnet; geprueft wird
+                // der Untermenue-Knopf.
+                match x.submenu {
+                    None => erwartet.push((x.title, x.enabled)),
+                    Some(t) if !erwartet.contains(&(t, true)) => erwartet.push((t, true)),
+                    Some(_) => {}
+                }
+                gesamt += 1;
             }
         }
-        assert_eq!(erwartet.len(), 23);
+        assert_eq!(gesamt, 26);
+        assert_eq!(erwartet.len(), 24);
         // Gezeichnet: genau diese Eintraege mit dieser Freischaltung.
         let mut harness = common::harness_ui(|ui| {
             for m in Menu::ALL {

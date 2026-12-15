@@ -178,6 +178,29 @@ pub struct LoupeCounters {
     pub shown_oom: u64,
 }
 
+/// Hoechstens so viele Messzeiten haelt `SharpnessDiag` (die juengsten).
+pub const SHARPNESS_DIAG_MAX: usize = 64;
+
+/// Diagnose der Schaerfemessung (N7 Task 7c): `sharpness_ms` je gemessenem
+/// Bild (CPU-Zeit von `lumen_gpu::sharpness::measure` auf `Full`), in
+/// Reihenfolge der Ergebnisse. Die Ausgabe in `LUMEN_DIAG=loupe` baut
+/// Task 16. Laeuft immer mit, auch ohne Diagnose.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct SharpnessDiag {
+    /// (Katalog-ID, ms) je Messung, hoechstens `SHARPNESS_DIAG_MAX`.
+    pub sharpness_ms: Vec<(i64, f64)>,
+}
+
+impl SharpnessDiag {
+    /// Eine Messung merken (aelteste faellt bei vollem Puffer weg).
+    pub fn push(&mut self, id: i64, ms: f64) {
+        if self.sharpness_ms.len() >= SHARPNESS_DIAG_MAX {
+            self.sharpness_ms.remove(0);
+        }
+        self.sharpness_ms.push((id, ms));
+    }
+}
+
 /// Fenster fuer `interactive_p95` des GPU-Schedulers (N6 Task 20): GPU-
 /// Zeiten der letzten Editor-Frames.
 pub const INTERACTIVE_FRAMES: usize = 120;

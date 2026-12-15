@@ -6,7 +6,9 @@
 //! 1:1-Zoom (`loupe_zoom_tick`, Kachel ueber `RenderSlot::Tile`). Task 7:
 //! der Vergleich (`compare_app`) teilt Decode, Upload, Vorschaubild-Lesen
 //! und Edit-Lesen; die Wege hier finden seine Bilder ueber
-//! `overlay_image_mut`.
+//! `overlay_image_mut`. Task 7c: Schaerfemessung nach sigma
+//! (`sharp_request`), Overlay je Platz nur bei Bedarf (`loupe_overlays`,
+//! Nachbarn in Vorab-Frames), Kachel-Maske im Zoom.
 
 use std::sync::Arc;
 
@@ -27,11 +29,13 @@ use crate::clock::Millis;
 use crate::loupe::compare::CompareView;
 use crate::loupe::open::WindowEntry;
 use crate::loupe::prefetch;
+use crate::loupe::sharpness::{self, OverlayKey, SharpnessView};
 use crate::loupe::ui::{self as loupe_ui, LoupeAction, LoupeModel, ZoomModel};
 use crate::loupe::zoom::{OomStage, TileKey, ZoomView, layout, upscaled_total};
 use crate::loupe::{
-    CURRENT_SLOT, EditWait, Instant, InstantSource, LoupeImage, LoupeOpenEvent, LoupePrepJob,
-    LoupeReq, LoupeView, NEIGHBOR_SLOTS, OpenedFrom, Reach, THUMB_REFRESH_MS, sidecar_text,
+    CURRENT_SLOT, EditWait, Instant, InstantSource, LoupeImage, LoupeOpenEvent, LoupePrep,
+    LoupePrepJob, LoupeReq, LoupeView, NEIGHBOR_SLOTS, OpenedFrom, Reach, THUMB_REFRESH_MS,
+    sidecar_text,
 };
 use crate::params::params_for_state;
 use crate::render::{
@@ -697,13 +701,23 @@ impl<R: Renderer> LumenApp<R> {
         self.loupe_cache_thumbs(ctx);
         self.loupe_zoom_tick();
         let eigener = self.loupe_render();
+        // Overlay des aktuellen Bildes und der Kachel nur bei Bedarf.
+        self.loupe_overlay_current();
+        self.loupe_overlay_tile();
         self.loupe_prefetch_at = None;
         // Vorab nur in Frames ohne eigenen Render und nie im Blaetter-Frame.
-        let wartet = if eigener || self.loupe_stepped {
+        let mut wartet = if eigener || self.loupe_stepped {
             self.loupe_prefetch_ready(now)
         } else {
             self.loupe_prefetch(now)
         };
+        // Overlays der Nachbarn ebenso nur in Vorab-Frames (Spec „Zeichnen“:
+        // beim Vorab-Entwickeln, sobald ihre Messung fertig ist).
+        if !eigener && !self.loupe_stepped {
+            wartet |= self.loupe_overlay_neighbor();
+        } else if self.loupe_overlay_neighbor_due() {
+            wartet = true;
+        }
         if wartet {
             ctx.request_repaint();
         }
@@ -723,7 +737,7 @@ impl<R: Renderer> LumenApp<R> {
     fn loupe_prep_results(&mut self) {
         let mut oom_angezeigt = false;
         let mut oom_nachbar = false;
-        for (slot, generation, r) in self.loupe_prep.poll() {
+        for (slot, generation, kind, r) in self.loupe_prep.poll() {
             if slot == RenderSlot::Editor {
                 match r {
                     Ok(p) => {
@@ -759,14 +773,41 @@ impl<R: Renderer> LumenApp<R> {
             let Some(i) = bild else {
                 continue;
             };
-            match r {
-                Ok(p) if p.kind() == PreparedKind::Noise => {
-                    // Volles Modell ersetzt das Proxy-Modell (N5 Ruling 3).
-                    if let Some((_, m)) = p.noise() {
-                        i.noise = Some(m);
+            // Schaerfemessung (Task 7c): Ergebnis bzw. Fehler gehoeren nur
+            // der Messung, nie dem Bild auf der GPU.
+            if kind == PreparedKind::Sharpness {
+                match r.map(|p| (p.sharpness(), p.sharpness_ms())) {
+                    Ok((Some(map), ms)) => {
+                        i.sharp.map = Some(map);
+                        if let Some(ms) = ms {
+                            self.sharpness_diag.push(i.id, ms);
+                        }
                     }
+                    Ok((None, _)) => i.sharp.failed = true,
+                    Err(e) => {
+                        eprintln!("lumen: Schaerfemessung: {e}");
+                        i.sharp.failed = true;
+                    }
+                }
+                continue;
+            }
+            if kind == PreparedKind::Noise {
+                // Nach sigma misst `lumen-loupe-prep` die Schaerfe (auch
+                // ohne Modell: dann greift die Untergrenze der Messung).
+                if let Ok(p) = &r
+                    && let Some((_, m)) = p.noise()
+                {
+                    // Volles Modell ersetzt das Proxy-Modell (N5 Ruling 3).
+                    i.noise = Some(m);
+                }
+                if r.is_ok() {
                     i.noise_full = true;
                 }
+                let noise = if i.noise_full { i.noise } else { None };
+                Self::sharp_request(&self.loupe_prep, i, noise);
+            }
+            match r {
+                Ok(p) if p.kind() == PreparedKind::Noise => {}
                 Ok(p) => {
                     i.uploading = false;
                     if !i.noise_full {
@@ -936,6 +977,11 @@ impl<R: Renderer> LumenApp<R> {
                             image: Arc::clone(&full),
                         },
                     };
+                    // Die Schaerfemessung folgt nach sigma; bis dahin haelt
+                    // das Bild `Full` dafuer fest (auch der dritte Nachbar).
+                    if !i.sharp.sent {
+                        i.sharp.full = Some(Arc::clone(&full));
+                    }
                     if i.id == aktuell || Some(i.id) == richtung {
                         i.full = Some(full);
                     }
@@ -1384,6 +1430,9 @@ impl<R: Renderer> LumenApp<R> {
                     self.dispatch(lumen_core::editor::keys::cmd::LOUPE_ZOOM_TOGGLE);
                 }
             }
+            LoupeAction::SharpnessCycle => {
+                self.dispatch(lumen_core::editor::keys::cmd::LOUPE_SHARPNESS_CYCLE);
+            }
             LoupeAction::ZoomPan(a) => {
                 // Verschieben ist kein Wechsel: keine Ansage.
                 if let Some(v) = self.loupe.as_mut()
@@ -1452,6 +1501,7 @@ impl<R: Renderer> LumenApp<R> {
     /// Kachel-Auftrag unterwegs.
     fn loupe_zoom_tick(&mut self) {
         let live_size = self.renderer.slot_texture(CURRENT_SLOT).map(|t| t.1);
+        let anzeige = self.sharpness;
         let Some(v) = self.loupe.as_mut() else {
             return;
         };
@@ -1464,6 +1514,7 @@ impl<R: Renderer> LumenApp<R> {
                 view_px: v.zoom.view_px,
                 ..ZoomView::default()
             };
+            v.zoom_sharp = sharpness::ZoomSharpness::default();
             self.renderer.drop_slot(RenderSlot::Tile);
             if gleich && frei {
                 // Ein Develop aus dem CPU-Proxy.
@@ -1534,10 +1585,23 @@ impl<R: Renderer> LumenApp<R> {
             out_tile: plan.visible.to_array(),
         };
         v.zoom.visible = Some(sichtbar.clone());
+        // Kachel-Maske (Task 7c): bei eingeschalteter Anzeige und fertiger
+        // Messung misst der Kachel-Auftrag die Kanten in voller Aufloesung
+        // mit; eine Kachel ohne Maske wird dann neu angefordert (bis dahin
+        // gilt die verkleinerte Maske).
+        let schwellen = v
+            .img
+            .sharp
+            .map
+            .as_ref()
+            .filter(|_| anzeige != SharpnessView::Off)
+            .map(|m| m.thresholds);
         if v.zoom.failed
             || v.zoom.oom == OomStage::Preview
             || v.zoom.pending.is_some()
-            || v.zoom.cache.get().is_some_and(|k| k.covers_key(&sichtbar))
+            || v.zoom.cache.get().is_some_and(|k| {
+                k.covers_key(&sichtbar) && (schwellen.is_none() || v.zoom_sharp.mask)
+            })
         {
             return;
         }
@@ -1562,6 +1626,7 @@ impl<R: Renderer> LumenApp<R> {
                 ..sichtbar
             },
         ));
+        v.zoom_sharp.pending_mask = schwellen.is_some();
         let job = LoupePrepJob {
             slot: RenderSlot::Tile,
             generation,
@@ -1569,6 +1634,7 @@ impl<R: Renderer> LumenApp<R> {
                 generation,
                 full,
                 r: rr,
+                thresholds: schwellen,
             },
         };
         if let Err(e) = self.loupe_prep.send(job) {
@@ -1617,6 +1683,10 @@ impl<R: Renderer> LumenApp<R> {
                 match ergebnis {
                     Ok(()) => {
                         v.zoom.cache.put(key);
+                        // Neue Kachel: ihr Overlay entsteht im selben Frame
+                        // (`loupe_overlay_tile`).
+                        v.zoom_sharp.mask = v.zoom_sharp.pending_mask;
+                        v.zoom_sharp.overlay = None;
                         return;
                     }
                     Err(e) => e,
@@ -1631,12 +1701,14 @@ impl<R: Renderer> LumenApp<R> {
             };
             if v.zoom.oom == OomStage::Preview {
                 v.zoom.cache.clear();
+                v.zoom_sharp = sharpness::ZoomSharpness::default();
                 self.renderer.drop_slot(RenderSlot::Tile);
             }
         } else {
             eprintln!("lumen: Lupe Kachel: {}", fehler.text);
             v.zoom.failed = true;
             v.zoom.cache.clear();
+            v.zoom_sharp = sharpness::ZoomSharpness::default();
             self.renderer.drop_slot(RenderSlot::Tile);
         }
     }
@@ -1666,6 +1738,11 @@ impl<R: Renderer> LumenApp<R> {
                 self.update_settings(|s| s.library.auto_advance = an);
             }
             cmd::COMPARE_CLOSE => self.close_compare(true),
+            c if sharpness::is_command(c) => {
+                if let Some(v) = self.sharpness.after_command(c) {
+                    self.set_sharpness(v);
+                }
+            }
             _ => {}
         }
     }
@@ -1714,6 +1791,7 @@ impl<R: Renderer> LumenApp<R> {
         let announce = self.library.announcement().to_owned();
         let zoom = self.loupe_zoom_model(v, image);
         let can_zoom = v.live || v.instant.is_some();
+        let overlay = self.overlay_for(&v.img);
         let model = LoupeModel {
             file_name: v.file_name(),
             position: v.state.position_text(n),
@@ -1731,6 +1809,9 @@ impl<R: Renderer> LumenApp<R> {
             focus_close: v.focus_close,
             can_zoom,
             zoom,
+            sharpness: self.sharpness,
+            sharpness_status: sharpness::status(self.sharpness, &v.img),
+            overlay,
         };
         let mut swipe = v.swipe;
         let out = loupe_ui::show(ctx, &model, &mut self.loupe_picker, &mut swipe);
@@ -1739,6 +1820,7 @@ impl<R: Renderer> LumenApp<R> {
         let rect = ctx.content_rect();
         self.loupe_px = (rect.width().max(rect.height()) * ppp) as u32;
         self.loupe_zoom_drawn = out.drawn;
+        self.loupe_sharp_drawn = out.overlay_drawn;
         if let Some(v) = self.loupe.as_mut() {
             v.swipe = swipe;
             v.zoom.view_px = out.view_px;
@@ -1788,6 +1870,18 @@ impl<R: Renderer> LumenApp<R> {
             _ => None,
         };
         let loading = (hint.is_none() && tile.is_none()).then_some(strings::LOUPE_ZOOM_LOADING);
+        // Overlay ueber dem Basisbild (verkleinerte Maske, nur ueber dem
+        // Live-Bild) und ueber der Kachel (Kachel-Maske).
+        let base_overlay = self.overlay_for(&v.img);
+        let tile_overlay = tile
+            .filter(|_| self.sharpness != SharpnessView::Off && v.img.sharp.map.is_some())
+            .filter(|(_, t)| {
+                v.zoom_sharp
+                    .overlay
+                    .as_ref()
+                    .is_some_and(|(_, ot)| ot == t && !v.zoom_sharp.mask_err)
+            })
+            .and_then(|_| self.renderer.overlay_texture(RenderSlot::Tile).map(|t| t.0));
         Some(ZoomModel {
             anchor,
             total,
@@ -1795,6 +1889,8 @@ impl<R: Renderer> LumenApp<R> {
             tile,
             hint,
             loading,
+            base_overlay,
+            tile_overlay,
         })
     }
 
@@ -1831,5 +1927,289 @@ impl<R: Renderer> LumenApp<R> {
                 }
             }
         }
+    }
+}
+
+/// Schaerfe-Overlay (Task 7c): Zustand, Messauftrag, Overlays je Platz.
+impl<R: Renderer> LumenApp<R> {
+    /// Schaerfe-Anzeige (ein Zustand fuer Lupe und Vergleich).
+    pub fn sharpness_view(&self) -> SharpnessView {
+        self.sharpness
+    }
+
+    /// Messzeiten der Schaerfemessung je Bild (Diagnose `sharpness_ms`).
+    pub fn sharpness_diag(&self) -> &crate::diag::SharpnessDiag {
+        &self.sharpness_diag
+    }
+
+    /// Testhaken: Overlay-Textur eines Platzes.
+    #[doc(hidden)]
+    pub fn __overlay_texture(&self, s: RenderSlot) -> Option<(egui::TextureId, [u32; 2])> {
+        self.renderer.overlay_texture(s)
+    }
+
+    /// Testhaken: was der letzte Frame der Lupe vom Overlay zeichnete
+    /// (Basis = Overlay des Live-Bildes, Kachel = Overlay der Zoom-Kachel).
+    #[doc(hidden)]
+    pub fn __loupe_sharpness_drawn(&self) -> [bool; 2] {
+        self.loupe_sharp_drawn
+    }
+
+    /// Neuer Zustand (Befehl, Knopf, Menue); Ansage nur bei einem Wechsel.
+    /// Aus gibt alle Overlay-Texturen frei (Speicher nur bei eingeschaltetem
+    /// Overlay, Spec „Leistung“).
+    pub(super) fn set_sharpness(&mut self, v: SharpnessView) {
+        if v == self.sharpness {
+            return;
+        }
+        self.sharpness = v;
+        self.library.announce(v.announcement().to_owned());
+        if v != SharpnessView::Off {
+            return;
+        }
+        for s in LOUPE_SLOTS {
+            self.renderer.drop_overlay_slot(s);
+        }
+        if let Some(lv) = self.loupe.as_mut() {
+            lv.zoom_sharp.overlay = None;
+        }
+        let bilder: Vec<&mut LoupeImage> = match (self.loupe.as_mut(), self.compare.as_mut()) {
+            (Some(lv), _) => lv.images_mut().collect(),
+            (None, Some(c)) => c.images.iter_mut().collect(),
+            (None, None) => Vec::new(),
+        };
+        for i in bilder {
+            i.sharp.overlay = None;
+            i.sharp.overlay_err = false;
+        }
+    }
+
+    /// Messauftrag nach sigma (Spec „Messverfahren“: gleicher Zeitpunkt,
+    /// gleicher Speicher; hoechstens einer je Bild im Fenster): auf dem
+    /// gehaltenen `Full`, mit dem vollen Rauschmodell (ohne Modell die
+    /// Untergrenze), Kanten-Maske auf die Proxy-Kante (<= 2560).
+    pub(super) fn sharp_request(
+        prep: &LoupePrep<R::Prepared>,
+        i: &mut LoupeImage,
+        noise: Option<lumen_gpu::NoiseModel>,
+    ) {
+        if i.sharp.sent {
+            return;
+        }
+        let Some(full) = i.sharp.full.take().or_else(|| i.full.clone()) else {
+            return;
+        };
+        let lang = full.width.max(full.height);
+        let noise = noise.unwrap_or_else(|| sharpness::floor_noise(lang));
+        let edges_long_edge = i
+            .proxy
+            .as_ref()
+            .map_or(lumen_raw::PROXY_MAX_LONG_EDGE, |p| p.width.max(p.height))
+            .min(lumen_raw::PROXY_MAX_LONG_EDGE)
+            .min(lang);
+        let job = LoupePrepJob {
+            slot: i.slot,
+            generation: i.generation,
+            job: PrepareJob::Sharpness {
+                full,
+                noise,
+                edges_long_edge,
+            },
+        };
+        i.sharp.sent = true;
+        if let Err(e) = prep.send(job) {
+            eprintln!("lumen: Schaerfemessung: {e}");
+            i.sharp.failed = true;
+        }
+    }
+
+    /// Schluessel und Parameter des Overlays eines Bildes, wenn es eins
+    /// haben soll: Anzeige an, Live-Bild, Messung da. Geometrie aus dem
+    /// zuletzt entwickelten Stand (das Overlay liegt ueber genau diesem
+    /// Bild).
+    fn overlay_wanted(
+        view: SharpnessView,
+        i: &LoupeImage,
+        out: Option<[u32; 2]>,
+    ) -> Option<(OverlayKey, DevelopParams, Arc<lumen_gpu::SharpnessMap>)> {
+        let mode = view.mode()?;
+        if !i.live {
+            return None;
+        }
+        let map = i.sharp.map.clone()?;
+        let out = out?;
+        let p = match &i.rendered {
+            Some(stand) => params_for_state(stand, i.noise),
+            None => Self::loupe_stand(i)?.1,
+        };
+        let key = OverlayKey::new(mode, out, &p.geometry, &map);
+        Some((key, p, map))
+    }
+
+    /// Braucht der Platz ein neues Overlay? Anderer Schluessel, oder die
+    /// Textur fehlt (Platz frei geworden) und der letzte Versuch scheiterte
+    /// nicht.
+    fn overlay_due(&self, i: &LoupeImage, key: &OverlayKey) -> bool {
+        i.sharp.overlay.as_ref() != Some(key)
+            || (!i.sharp.overlay_err && self.renderer.overlay_texture(i.slot).is_none())
+    }
+
+    /// Overlay-Pass fuer ein Bild; merkt den Schluessel auch bei einem
+    /// Fehler (kein neuer Versuch je Frame, erst bei neuem Schluessel).
+    fn overlay_render(
+        renderer: &mut R,
+        i: &mut LoupeImage,
+        key: OverlayKey,
+        p: &DevelopParams,
+        map: &lumen_gpu::SharpnessMap,
+    ) {
+        let r = renderer.render_overlay_slot(i.slot, map, p, key.mode);
+        if let Err(e) = &r {
+            eprintln!("lumen: Schaerfe-Overlay: {e}");
+        }
+        i.sharp.overlay_err = r.is_err();
+        i.sharp.overlay = Some(key);
+    }
+
+    /// Overlay des aktuellen Lupenbildes (auch im Zoom ueber dem Basisbild).
+    fn loupe_overlay_current(&mut self) {
+        let out = self.renderer.slot_texture(CURRENT_SLOT).map(|t| t.1);
+        let Some(v) = self.loupe.as_ref() else {
+            return;
+        };
+        let Some((key, p, map)) = Self::overlay_wanted(self.sharpness, &v.img, out) else {
+            return;
+        };
+        if !self.overlay_due(&v.img, &key) {
+            return;
+        }
+        if let Some(v) = self.loupe.as_mut() {
+            Self::overlay_render(&mut self.renderer, &mut v.img, key, &p, &map);
+        }
+    }
+
+    /// Overlay der Zoom-Kachel: mit Kachel-Maske, sobald sie da ist, sonst
+    /// aus der verkleinerten Maske (nie keins).
+    fn loupe_overlay_tile(&mut self) {
+        let Some(mode) = self.sharpness.mode() else {
+            return;
+        };
+        let tile_tex = self.renderer.overlay_texture(RenderSlot::Tile).is_some();
+        let kachel = self.renderer.slot_texture(RenderSlot::Tile).is_some();
+        let Some(v) = self.loupe.as_mut() else {
+            return;
+        };
+        if !v.zoom.active() || !kachel {
+            return;
+        }
+        let (Some(map), Some(k)) = (v.img.sharp.map.clone(), v.zoom.cache.get().cloned()) else {
+            return;
+        };
+        if k.image != v.img.id {
+            return;
+        }
+        let Some((_, p)) = Self::loupe_stand(&v.img) else {
+            return;
+        };
+        let key = (
+            OverlayKey::new(mode, k.out_size, &p.geometry, &map),
+            k.out_tile,
+        );
+        if v.zoom_sharp.overlay.as_ref() == Some(&key) && tile_tex {
+            return;
+        }
+        if v.zoom_sharp.overlay.as_ref() == Some(&key) && v.zoom_sharp.mask_err {
+            return;
+        }
+        let r = self
+            .renderer
+            .render_overlay_slot(RenderSlot::Tile, &map, &p, mode);
+        if let Err(e) = &r {
+            eprintln!("lumen: Schaerfe-Overlay Kachel: {e}");
+        }
+        v.zoom_sharp.mask_err = r.is_err();
+        v.zoom_sharp.overlay = Some(key);
+    }
+
+    /// Wartet ein Nachbar auf sein Overlay?
+    fn loupe_overlay_neighbor_due(&self) -> bool {
+        let Some(v) = self.loupe.as_ref() else {
+            return false;
+        };
+        v.neighbors.iter().flatten().any(|n| {
+            let out = self.renderer.slot_texture(n.slot).map(|t| t.1);
+            Self::overlay_wanted(self.sharpness, n, out)
+                .is_some_and(|(k, _, _)| self.overlay_due(n, &k))
+        })
+    }
+
+    /// Hoechstens ein Nachbar-Overlay je Vorab-Frame (Richtung zuerst).
+    /// `true` = ein weiterer wartet.
+    fn loupe_overlay_neighbor(&mut self) -> bool {
+        let Some(v) = self.loupe.as_ref() else {
+            return false;
+        };
+        let want = prefetch::window_ids(&self.loupe_ids, v.state.index, v.state.direction);
+        let mut offen: Vec<(
+            usize,
+            OverlayKey,
+            DevelopParams,
+            Arc<lumen_gpu::SharpnessMap>,
+        )> = Vec::new();
+        for id in want[1..].iter().flatten() {
+            let Some(k) = v
+                .neighbors
+                .iter()
+                .position(|n| n.as_ref().is_some_and(|n| n.id == *id))
+            else {
+                continue;
+            };
+            let Some(n) = v.neighbors[k].as_ref() else {
+                continue;
+            };
+            let out = self.renderer.slot_texture(n.slot).map(|t| t.1);
+            if let Some((key, p, map)) = Self::overlay_wanted(self.sharpness, n, out)
+                && self.overlay_due(n, &key)
+            {
+                offen.push((k, key, p, map));
+            }
+        }
+        let mut it = offen.into_iter();
+        let Some((k, key, p, map)) = it.next() else {
+            return false;
+        };
+        if let Some(n) = self.loupe.as_mut().and_then(|v| v.neighbors[k].as_mut()) {
+            Self::overlay_render(&mut self.renderer, n, key, &p, &map);
+        }
+        it.next().is_some()
+    }
+
+    /// Overlays beider Vergleichsbilder (dieselbe absolute Farbskala, keine
+    /// Normierung je Bild).
+    pub(super) fn compare_overlays(&mut self) {
+        for k in 0..2 {
+            let Some(c) = self.compare.as_ref() else {
+                return;
+            };
+            let i = &c.images[k];
+            let out = self.renderer.slot_texture(i.slot).map(|t| t.1);
+            let Some((key, p, map)) = Self::overlay_wanted(self.sharpness, i, out) else {
+                continue;
+            };
+            if !self.overlay_due(i, &key) {
+                continue;
+            }
+            if let Some(c) = self.compare.as_mut() {
+                Self::overlay_render(&mut self.renderer, &mut c.images[k], key, &p, &map);
+            }
+        }
+    }
+
+    /// Overlay-Textur eines Bildes zum Zeichnen (nur ueber dem Live-Bild).
+    pub(super) fn overlay_for(&self, i: &LoupeImage) -> Option<egui::TextureId> {
+        if self.sharpness == SharpnessView::Off || !i.live || i.sharp.map.is_none() {
+            return None;
+        }
+        self.renderer.overlay_texture(i.slot).map(|t| t.0)
     }
 }

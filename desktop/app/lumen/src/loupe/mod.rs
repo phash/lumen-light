@@ -18,6 +18,7 @@ pub mod compare;
 pub mod open;
 pub mod prefetch;
 pub mod prep;
+pub mod sharpness;
 pub mod ui;
 pub mod zoom;
 
@@ -38,6 +39,7 @@ use crate::strings;
 pub use open::{FakeLoupeOpen, LoupeOpenEvent, LoupeOpenPort, LoupeOpener};
 pub use prefetch::{HEAVY_RENDER_MS, NEIGHBOR_SLOTS, PREFETCH_IDLE_MS};
 pub use prep::{LoupePrep, LoupePrepJob};
+pub use sharpness::SharpnessView;
 
 /// Anforderung an die Lupe aus `ui()` bzw. `dispatch` (Menue, Tasten,
 /// Kachel, Leiste). `logic()` (`tick_loupe`) fuehrt sie aus: Plaetze
@@ -179,6 +181,8 @@ pub struct LoupeImage {
     /// Versuch und kein Warten mehr, bis ein neuer Proxy kommt; das Bild
     /// bleibt beim Sofortbild bzw. Platzhalter.
     pub gpu_failed: bool,
+    /// Schaerfemessung und Overlay des Platzes (Task 7c).
+    pub sharp: sharpness::Sharpness,
 }
 
 impl LoupeImage {
@@ -205,6 +209,7 @@ impl LoupeImage {
             rendered_full_noise: false,
             decoding: false,
             gpu_failed: false,
+            sharp: sharpness::Sharpness::default(),
         }
     }
 
@@ -289,6 +294,8 @@ pub struct LoupeView {
     /// 1:1-Zoom des aktuellen Bildes (Task 6); der Anker liegt in
     /// `state.zoom`.
     pub zoom: zoom::ZoomView,
+    /// Schaerfe-Overlay der Zoom-Kachel (Task 7c).
+    pub zoom_sharp: sharpness::ZoomSharpness,
 }
 
 impl std::ops::Deref for LoupeView {
@@ -319,6 +326,7 @@ impl LoupeView {
             focus_close: true,
             swipe: ([0.0, 0.0], 0.0),
             zoom: zoom::ZoomView::default(),
+            zoom_sharp: sharpness::ZoomSharpness::default(),
         }
     }
 

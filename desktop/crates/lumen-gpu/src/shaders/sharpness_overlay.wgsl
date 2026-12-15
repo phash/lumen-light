@@ -89,11 +89,12 @@ fn fs_heat(vin: VsOut) -> @location(0) vec4<f32> {
   // bei Identitaet bitgleich.
   let pos = (floor(uv * ov.src_px) + 0.5) * ov.inv_block;
   let rg = textureSampleLevel(heat, src_sampler, pos / vec2<f32>(textureDimensions(heat)), 0.0).rg;
-  let gueltig = rg.g;
+  // Half-Interpolation kann knapp ueber 1 bzw. r knapp ueber g liefern.
+  let gueltig = min(rg.g, 1.0);
   let grau = vec4<f32>(vec3<f32>(OV_GRAY * OV_GRAY_ALPHA), OV_GRAY_ALPHA);
   if (gueltig <= 0.0) {
     return grau;
   }
-  let farbe = vec4<f32>(cividis(rg.r / gueltig) * OV_HEAT_ALPHA, OV_HEAT_ALPHA);
+  let farbe = vec4<f32>(cividis(clamp(rg.r / gueltig, 0.0, 1.0)) * OV_HEAT_ALPHA, OV_HEAT_ALPHA);
   return farbe * gueltig + grau * (1.0 - gueltig);
 }

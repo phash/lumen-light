@@ -75,7 +75,20 @@ pub struct MenuEntry {
     pub checked: Option<bool>,
     /// Test-ID des Eintrags (nur Haekchen-Eintraege, `settings-xmp-write`).
     pub test_id: Option<&'static str>,
+    /// Radio-Eintrag (`Some(gewaehlt)`), sonst `None` (N7 Task 7c).
+    pub radio: Option<bool>,
+    /// Titel des Untermenues, in dem der Eintrag steht (`None` = direkt im
+    /// Menue); aufeinanderfolgende Eintraege mit gleichem Titel bilden ein
+    /// Untermenue.
+    pub submenu: Option<&'static str>,
 }
+
+/// Eintraege in einem Untermenue (Befehl, Titel des Untermenues).
+const SUBMENU: [(&str, &str); 3] = [
+    (cmd::LOUPE_SHARPNESS_SET_OFF, strings::SHARPNESS_MENU),
+    (cmd::LOUPE_SHARPNESS_SET_EDGES, strings::SHARPNESS_MENU),
+    (cmd::LOUPE_SHARPNESS_SET_HEATMAP, strings::SHARPNESS_MENU),
+];
 
 /// Vor diesen Eintraegen steht eine Trennlinie (nur Optik).
 const SEPARATOR_BEFORE: [&str; 4] = [
@@ -113,6 +126,8 @@ impl MenuModel {
                         separator_before: SEPARATOR_BEFORE.contains(&c.id),
                         checked: None,
                         test_id: None,
+                        radio: None,
+                        submenu: SUBMENU.iter().find(|(id, _)| *id == c.id).map(|(_, t)| *t),
                     }
                 })
                 .collect()
@@ -131,6 +146,15 @@ impl MenuModel {
         self
     }
 
+    /// Macht den Eintrag `id` zum Radio-Eintrag, `on` = gewaehlt (Zustand
+    /// der App, nicht des Befehlsbusses).
+    pub fn with_radio(mut self, id: &str, on: bool) -> Self {
+        for e in self.menus.iter_mut().flatten().filter(|e| e.id == id) {
+            e.radio = Some(on);
+        }
+        self
+    }
+
     /// Eintraege eines Menues in Reihenfolge.
     pub fn entries(&self, menu: Menu) -> &[MenuEntry] {
         let i = Menu::ALL.iter().position(|m| *m == menu).unwrap_or(0);
@@ -140,6 +164,14 @@ impl MenuModel {
 
 /// Ein Menueeintrag mit Kuerzel; liefert die Befehls-ID beim Klick.
 fn entry(ui: &mut Ui, e: &MenuEntry) -> Option<&'static str> {
+    if let Some(on) = e.radio {
+        let r = ui.add_enabled(e.enabled, egui::RadioButton::new(on, e.title));
+        if r.clicked() {
+            ui.close();
+            return Some(e.id);
+        }
+        return None;
+    }
     if let Some(on) = e.checked {
         // Haekchen: Klick schaltet ueber den Befehl, nicht ueber `on`.
         let mut v = on;
@@ -175,11 +207,31 @@ pub fn menu_items(ui: &mut Ui, menu: Menu, model: &MenuModel) -> Option<&'static
         return None;
     }
     let mut out = None;
-    for e in eintraege {
+    let mut k = 0;
+    while let Some(e) = eintraege.get(k) {
         if e.separator_before {
             ui.separator();
         }
-        out = out.or(entry(ui, e));
+        let Some(titel) = e.submenu else {
+            out = out.or(entry(ui, e));
+            k += 1;
+            continue;
+        };
+        // Untermenue aus allen folgenden Eintraegen mit gleichem Titel.
+        let n = eintraege[k..]
+            .iter()
+            .take_while(|x| x.submenu == Some(titel))
+            .count();
+        let gruppe = &eintraege[k..k + n];
+        let r = ui.menu_button(titel, |ui| {
+            let mut o = None;
+            for x in gruppe {
+                o = o.or(entry(ui, x));
+            }
+            o
+        });
+        out = out.or(r.inner.flatten());
+        k += n;
     }
     out
 }
