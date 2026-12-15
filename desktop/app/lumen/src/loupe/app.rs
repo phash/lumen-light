@@ -171,16 +171,27 @@ impl<R: Renderer> LumenApp<R> {
             return;
         }
         let anker = self.editor_visible_anchor();
-        let now = self.clock.now();
-        self.flush_editor_edits(now);
-        let stand = self.state.to_edit_state();
+        // Vor `Editable` haelt der Editor noch den Standardstand (der
+        // Katalog-Edit liegt erst in `CatalogEdit::Loaded`): dann nichts
+        // flushen, die Lupe zeigt den Katalog-Stand wie aus der Bibliothek
+        // (Fix-Runde 1, Important 1).
+        let bearbeitbar = self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.stage == crate::session::Stage::Editable);
+        let stand = if bearbeitbar {
+            self.flush_editor_edits(self.clock.now());
+            Some(self.state.to_edit_state())
+        } else {
+            None
+        };
         let in_liste = self.library.index_of(id).is_some();
         let ids = if in_liste {
             self.library.ids().iter().map(|i| i.0).collect()
         } else {
             vec![id.0]
         };
-        self.loupe_own = Some((id.0, stand));
+        self.loupe_own = stand.map(|s| (id.0, s));
         if !self.open_loupe_in(id, OpenedFrom::Editor, ids, !in_liste) {
             self.loupe_own = None;
             return;
@@ -232,11 +243,11 @@ impl<R: Renderer> LumenApp<R> {
         self.loupe_own = None;
         // Aus dem Editor geoeffnet (Task 15): zurueck in den Editor, seine
         // GPU-Mittel kommen zurueck; Sitzung und Verlauf blieben unberuehrt.
+        // Der Fokus geht immer auf den Viewport (auch nach leerer Liste,
+        // `close_loupe(false)`): sonst haette niemand den Fokus.
         if v.opened_from == OpenedFrom::Editor {
             self.rebuild_editor_gpu();
-            if focus {
-                self.focus_viewport = true;
-            }
+            self.focus_viewport = true;
             return;
         }
         if !focus {
@@ -593,9 +604,36 @@ impl<R: Renderer> LumenApp<R> {
             return;
         }
         let id = ImageId(v.state.current);
+        // Aus dem Editor am Bild der Sitzung: zurueck wie Schliessen, nicht
+        // neu oeffnen (sonst neuer Decode und Verlauf weg; Fix-Runde 1,
+        // Important 2). Ein anderes (geblaettertes) Bild oeffnet normal.
+        let eigenes = v.opened_from == OpenedFrom::Editor
+            && self.session.as_ref().and_then(|s| s.image_id) == Some(id);
+        if eigenes {
+            self.close_loupe(true);
+            return;
+        }
         self.close_loupe(false);
         self.library.set_active(id);
         self.open_catalog_image(id);
+    }
+
+    /// Der Editor hat den Stand von `id` neu geladen (`apply_reload`): eine
+    /// aus dem Editor geoeffnete Lupe zeigt ihn (Fix-Runde 1, Minor); der
+    /// Render folgt ueber den geaenderten Stand.
+    pub(crate) fn loupe_follow_editor(&mut self, id: ImageId, stand: &ImageEditState) {
+        let Some((own_id, own)) = self.loupe_own.as_mut() else {
+            return;
+        };
+        if *own_id != id.0 {
+            return;
+        }
+        *own = stand.clone();
+        if let Some(v) = self.loupe.as_mut() {
+            for i in v.images_mut().filter(|i| i.id == id.0) {
+                i.own = Some(stand.clone());
+            }
+        }
     }
 
     /// Antwort auf `read_edit` (Lesethread des Katalogs), fuer jedes Bild

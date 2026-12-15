@@ -18,12 +18,14 @@ use lumen::session::Stage;
 use lumen::strings;
 use lumen::ui::{Menu, ids};
 use lumen::view::View as MainView;
+use lumen_catalog::EditRow;
 use lumen_catalog::schema::ImageRow;
 use lumen_catalog::{CatalogEvent, ImageId};
 use lumen_core::adjustments::AdjustmentKey;
+use lumen_core::editor::EditorState;
 use lumen_core::editor::keys::cmd;
 use lumen_core::editor::view::{self, visible_center_out_uv};
-use lumen_core::library::zoom::ZoomAnchor;
+use lumen_core::transform::CropRect;
 
 // ----- Helfer -----
 
@@ -335,6 +337,7 @@ fn esc_kehrt_in_editor_zurueck() {
                 .session()
                 .is_some_and(|s| s.proxy_installed && s.stage == Stage::Editable)
         });
+        fokus_auf_viewport(&mut t.l, &format!("{schliessen:?}"));
     }
     assert_eq!(t.l.render.editor_releases(), 2);
     assert_eq!(proxy_installs(&t), installs_vorher + 2);
@@ -431,7 +434,7 @@ fn editor_frame_nicht_teurer() {
 }
 
 #[test]
-fn anker_und_lupe_folgen_dem_zoom() {
+fn ohne_schwenk_anker_in_der_bildmitte() {
     // Gegenprobe zum Anker: ohne Schwenk ist die Mitte die Bildmitte.
     let mut t = aufbau("t15-mitte", 2, true);
     t.l.oeffne_editor(1);
@@ -444,7 +447,6 @@ fn anker_und_lupe_folgen_dem_zoom() {
         (z.x - 0.5).abs() < 1e-6 && (z.y - 0.5).abs() < 1e-6,
         "{z:?}"
     );
-    let _: ZoomAnchor = z;
 }
 
 fn proxy_installs(t: &T) -> usize {
@@ -457,4 +459,325 @@ fn proxy_installs(t: &T) -> usize {
 
 fn view_rect(r: egui::Rect) -> view::Rect {
     lumen::ui::viewport::to_core(r)
+}
+
+// ----- Fix-Runde 1 -----
+
+/// Katalog-Edit mit Belichtung `ev`.
+fn katalog_stand(ev: f64) -> lumen_core::edit_state::ImageEditState {
+    let mut st = EditorState::new().to_edit_state();
+    st.adjustments.exposure = ev;
+    st
+}
+
+/// Der Viewport bekommt den Fokus, sobald er ohne Modal darueber gezeichnet
+/// ist (der Neuaufbau der Editor-GPU laeuft auf einem eigenen Thread).
+fn fokus_auf_viewport(l: &mut L, was: &str) {
+    l.warte(&format!("{was}: Fokus auf dem Viewport"), |l| {
+        l.fokus_id().as_deref() == Some(ids::EDITOR_CANVAS)
+    });
+}
+
+/// Letzte `load_edit`-Anfrage fuer `id`.
+fn letztes_load_edit(l: &L, id: i64) -> Option<u64> {
+    l.fake.calls().iter().rev().find_map(|c| match c {
+        Call::LoadEdit(i, r) if *i == ImageId(id) => Some(*r),
+        _ => None,
+    })
+}
+
+fn load_edits(l: &L, id: i64) -> usize {
+    l.fake
+        .count(|c| matches!(c, Call::LoadEdit(i, _) if *i == ImageId(id)))
+}
+
+/// Decoder, der eine Vorschau liefert und den Decode bis zum Abbruch
+/// anhaelt (Bild bleibt in `Stage::Preview`), wie in `preset_dialog.rs`.
+struct HalteDecoder;
+
+const HALTE_KENNUNG: &[u8] = b"LUMENT15HALT";
+
+impl lumen_raw::Decoder for HalteDecoder {
+    fn id(&self) -> &str {
+        "lumen-t15-halt"
+    }
+
+    fn probe(&self, head: &[u8], _ext: &str) -> lumen_raw::Claim {
+        if head.len() > 4 + HALTE_KENNUNG.len()
+            && &head[4..4 + HALTE_KENNUNG.len()] == HALTE_KENNUNG
+        {
+            lumen_raw::Claim::Primary
+        } else {
+            lumen_raw::Claim::No
+        }
+    }
+
+    fn embedded_preview(
+        &self,
+        _src: &lumen_raw::RawSource,
+        _min: u32,
+    ) -> Result<Option<Vec<u8>>, lumen_raw::RawError> {
+        let img =
+            image::RgbImage::from_fn(32, 24, |x, y| image::Rgb([x as u8 * 8, y as u8 * 8, 90]));
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Jpeg).unwrap();
+        Ok(Some(out.into_inner()))
+    }
+
+    fn decode(
+        &self,
+        _src: &lumen_raw::RawSource,
+        _mode: lumen_raw::DecodeMode,
+        cx: &lumen_raw::TaskCx,
+        _out: &mut dyn lumen_raw::ImageSink,
+    ) -> Result<lumen_raw::RawMeta, lumen_raw::RawError> {
+        while !cx.is_cancelled() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        Err(lumen_raw::RawError::Cancelled)
+    }
+}
+
+/// Review Important 1: vor `Editable` hat der Editor noch den Standardstand;
+/// die Lupe zeigt dann den Katalog-Stand (wie aus der Bibliothek).
+#[test]
+fn vorschau_zeigt_katalog_stand() {
+    let d = TempDir::new("t15-vorschau");
+    let mut z = zeile(1);
+    z.path = d.join("halt.NEF");
+    let mut b = b"II*\0".to_vec();
+    b.extend_from_slice(HALTE_KENNUNG);
+    b.resize(256, 0);
+    std::fs::write(&z.path, b).unwrap();
+    let open = FakeLoupeOpen::default();
+    let o2 = open.clone();
+    let mut l = bibliothek_ids(
+        vec![ImageId(1)],
+        Aufbau {
+            zeilen: [(1, z)].into_iter().collect(),
+            deps: Box::new(move |d| {
+                let mut r = lumen_raw::DecoderRegistry::with_builtin();
+                r.register(std::sync::Arc::new(HalteDecoder), 10);
+                d.registry = std::sync::Arc::new(r);
+                d.loupe_open = Some(Box::new(o2));
+            }),
+            ..Aufbau::default()
+        },
+    );
+    l.app().open_catalog_image(ImageId(1));
+    l.laufen(1);
+    let req = letztes_load_edit(&l, 1).expect("kein load_edit");
+    l.fake.push(CatalogEvent::Edit {
+        req,
+        id: ImageId(1),
+        state: Some(Box::new(katalog_stand(0.7))),
+        revision: 3,
+        sidecar: None,
+    });
+    l.laufen(1);
+    l.warte("Bild 1 Vorschau", |l| l.a().stage() == Stage::Preview);
+    assert_eq!(
+        l.a().state().adjustments.exposure,
+        0.0,
+        "noch Standardstand"
+    );
+    let vorher = l.fake.calls().len();
+    l.app().dispatch(cmd::VIEW_LOUPE_1TO1);
+    l.laufen(2);
+    assert!(l.a().loupe_is_open());
+    let (id, req) = read_edit_nach(&l, vorher).expect("Lupe liest den Stand");
+    l.fake.push(CatalogEvent::EditRead {
+        req,
+        id,
+        row: Some(Box::new(EditRow {
+            state: katalog_stand(0.7),
+            revision: 3,
+            edit_hash: [7; 32],
+            provisional: false,
+        })),
+    });
+    l.laufen(2);
+    let stand = l.a().loupe().unwrap().img.edit_state().unwrap();
+    assert_eq!(stand.adjustments.exposure, 0.7, "Katalog-Stand");
+    assert!(
+        !l.fake.calls()[vorher..]
+            .iter()
+            .any(|c| matches!(c, Call::UpsertEdit(..))),
+        "vor Editable nichts gespeichert"
+    );
+    drop(open);
+}
+
+/// Review Important 2: „Bearbeiten“ am Bild der Editor-Sitzung kehrt zurueck
+/// wie Schliessen (kein Neuoeffnen, kein Decode, Verlauf bleibt); an einem
+/// anderen Bild oeffnet es dieses.
+#[test]
+fn bearbeiten_am_eigenen_bild_kehrt_zurueck() {
+    let mut t = aufbau("t15-bearbeiten", 2, true);
+    t.l.oeffne_editor(1);
+    t.l.laufen(2);
+    t.l.app().set_adjustment(AdjustmentKey::Exposure, 0.3);
+    t.l.laufen(1);
+    t.l.uhr.advance(300);
+    t.l.laufen(1);
+    let past = t.l.a().state().past_len();
+    assert!(past > 0);
+    let laden = load_edits(&t.l, 1);
+    let installs = proxy_installs(&t);
+    t.l.app().dispatch(cmd::VIEW_LOUPE_1TO1);
+    t.l.laufen(2);
+    assert!(t.lupe_offen());
+    t.l.klick_id(ids::LOUPE_EDIT);
+    t.l.laufen(2);
+    assert!(!t.lupe_offen());
+    assert_eq!(t.l.a().view(), MainView::Editor);
+    assert_eq!(load_edits(&t.l, 1), laden, "nicht neu geoeffnet");
+    assert_eq!(t.l.a().state().past_len(), past, "Verlauf bleibt");
+    assert_eq!(t.l.a().state().adjustments.exposure, 0.3);
+    t.l.warte("Editor-GPU neu aufgebaut", |l| {
+        l.a()
+            .session()
+            .is_some_and(|s| s.proxy_installed && s.stage == Stage::Editable)
+    });
+    assert_eq!(
+        proxy_installs(&t),
+        installs + 1,
+        "nur der Neuaufbau, kein Decode"
+    );
+    fokus_auf_viewport(&mut t.l, "Bearbeiten");
+    // Anderes Bild (geblaettert): oeffnet dieses im Editor.
+    t.l.app().dispatch(cmd::VIEW_LOUPE_1TO1);
+    t.l.laufen(2);
+    t.l.app().dispatch(cmd::LOUPE_NEXT);
+    t.l.laufen(2);
+    assert_eq!(t.l.a().loupe().unwrap().state.current, 2);
+    t.l.klick_id(ids::LOUPE_EDIT);
+    t.l.laufen(2);
+    assert!(!t.lupe_offen());
+    assert!(load_edits(&t.l, 2) >= 1, "Bild 2 geoeffnet");
+    assert_eq!(t.l.a().session().and_then(|s| s.image_id), Some(ImageId(2)));
+}
+
+/// Review Minor: leert sich die Liste der Bibliothek, schliesst die Lupe und
+/// der Fokus geht auf den Viewport.
+#[test]
+fn leere_liste_fokus_auf_viewport() {
+    let mut t = aufbau("t15-leer", 2, true);
+    t.l.oeffne_editor(1);
+    t.l.laufen(2);
+    t.l.app().dispatch(cmd::VIEW_LOUPE_1TO1);
+    t.l.laufen(2);
+    assert!(t.lupe_offen());
+    t.l.antworte_query(vec![]);
+    t.l.laufen(3);
+    assert!(!t.lupe_offen(), "leere Liste schliesst");
+    assert_eq!(t.l.a().view(), MainView::Editor);
+    fokus_auf_viewport(&mut t.l, "leere Liste");
+}
+
+/// Review Minor: laedt der Editor bei offener Lupe neu (Konflikt), zeigt die
+/// Lupe den neuen Stand.
+#[test]
+fn neuladen_des_editors_folgt_in_der_lupe() {
+    let mut t = aufbau("t15-neuladen", 2, true);
+    t.l.oeffne_editor(1);
+    t.l.laufen(2);
+    t.l.app().set_adjustment(AdjustmentKey::Exposure, 0.4);
+    t.l.laufen(1);
+    t.l.fake.set_auto_edit_answer(false);
+    let vorher = t.l.fake.calls().len();
+    t.l.app().dispatch(cmd::VIEW_LOUPE_1TO1);
+    t.l.laufen(2);
+    assert!(t.lupe_offen());
+    let upsert = t.l.fake.calls()[vorher..]
+        .iter()
+        .find_map(|c| match c {
+            Call::UpsertEdit(ImageId(1), _, r) => Some(*r),
+            _ => None,
+        })
+        .expect("geflusht");
+    let (id, req) = read_edit_nach(&t.l, vorher).unwrap();
+    t.l.fake.push(CatalogEvent::EditRead { req, id, row: None });
+    t.l.laufen(1);
+    assert_eq!(
+        t.l.a()
+            .loupe()
+            .unwrap()
+            .img
+            .edit_state()
+            .unwrap()
+            .adjustments
+            .exposure,
+        0.4
+    );
+    let laden = load_edits(&t.l, 1);
+    t.l.fake.push(CatalogEvent::EditConflict {
+        req: upsert,
+        id: ImageId(1),
+        current_revision: 4,
+    });
+    t.l.laufen(1);
+    assert_eq!(load_edits(&t.l, 1), laden + 1, "Katalogstand angefragt");
+    let req = letztes_load_edit(&t.l, 1).unwrap();
+    t.l.fake.push(CatalogEvent::Edit {
+        req,
+        id: ImageId(1),
+        state: Some(Box::new(katalog_stand(-1.0))),
+        revision: 4,
+        sidecar: None,
+    });
+    t.l.laufen(2);
+    assert_eq!(
+        t.l.a().state().adjustments.exposure,
+        -1.0,
+        "Editor neu geladen"
+    );
+    assert!(t.lupe_offen());
+    assert_eq!(
+        t.l.a()
+            .loupe()
+            .unwrap()
+            .img
+            .edit_state()
+            .unwrap()
+            .adjustments
+            .exposure,
+        -1.0,
+        "Lupe folgt"
+    );
+}
+
+/// Review Minor: im Crop-Modus zeigt der Viewport den Identitaets-Crop; der
+/// Anker wird ueber das Crop-Rechteck in Ausgabe-UV umgerechnet.
+#[test]
+fn crop_modus_anker_in_ausgabe_uv() {
+    let mut t = aufbau("t15-crop", 2, true);
+    t.l.oeffne_editor(1);
+    t.l.laufen(2);
+    t.l.app().set_crop_rect(CropRect {
+        x0: 0.5,
+        y0: 0.0,
+        x1: 1.0,
+        y1: 1.0,
+    });
+    t.l.laufen(1);
+    t.l.app().dispatch(cmd::GEOMETRY_CROP_TOGGLE);
+    t.l.laufen(2);
+    assert!(t.l.a().view_ui().crop_mode);
+    t.zoom_auf(1.2);
+    let vp = view_rect(t.l.a().viewport_rect().unwrap());
+    let bild = view_rect(t.l.a().image_rect().unwrap());
+    let [ax, ay] = visible_center_out_uv(vp, bild);
+    // Winkel 0: Crop in Anzeige-UV = Crop-Rechteck.
+    let ex = ((ax - 0.5) / 0.5).clamp(0.0, 1.0);
+    t.l.app().dispatch(cmd::VIEW_LOUPE_1TO1);
+    t.l.laufen(2);
+    let z = t.l.a().loupe().unwrap().state.zoom.expect("1:1");
+    assert!(
+        (z.x - ex).abs() < 1e-9,
+        "x {} statt {ex} (Anzeige {ax})",
+        z.x
+    );
+    assert!((z.y - ay).abs() < 1e-9, "y {} statt {ay}", z.y);
+    assert!((z.x - ax).abs() > 0.01, "umgerechnet, nicht Anzeige-UV");
 }

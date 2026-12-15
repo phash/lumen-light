@@ -8607,9 +8607,14 @@ impl<R: Renderer> LumenApp<R> {
             );
             viewport::register(ui, zentral)
         });
+        // Liegt noch ein Modal (Lupe aus dem Editor, bis zum Ende ihres
+        // letzten Frames) darueber, verwirft egui die Fokusanfrage: dann im
+        // naechsten Frame (N7 Task 15).
         if let Some(r) = &flaeche_vp
-            && std::mem::take(&mut self.focus_viewport)
+            && self.focus_viewport
+            && ui.ctx().memory(|m| m.is_above_modal_layer(r.layer_id))
         {
+            self.focus_viewport = false;
             r.request_focus();
         }
         // Overlays direkt nach dem Viewport anmelden (Tab-Reihenfolge,

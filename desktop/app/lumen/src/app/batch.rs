@@ -494,6 +494,8 @@ impl<R: Renderer> LumenApp<R> {
         }
         let verworfen = self.discard_own_queue(id);
         self.lost_own.remove(&id);
+        // Lupe aus dem Editor zeigt den neuen Stand (N7 Task 15).
+        self.loupe_follow_editor(id, &neu);
         if let Some(s) = self.session.as_mut() {
             s.catalog_edit = CatalogEdit::Loaded {
                 state: a.state,
