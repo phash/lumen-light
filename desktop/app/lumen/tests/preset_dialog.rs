@@ -999,3 +999,168 @@ fn preset_ohne_pv_laesst_bild_pv() {
         Some(ProcessVersion::V1)
     );
 }
+
+// ----- Fix-Runde 2: Zuordnung der Antworten, Doppel-Speichern, Warteschlange -----
+
+fn neu_22() -> PresetRow {
+    zeile_preset(
+        22,
+        "Neu",
+        PresetOrigin::Own,
+        None,
+        PresetBodyState::Ok(eigener_body()),
+    )
+}
+
+#[test]
+fn speicher_antwort_nach_bildwechsel_laedt_nichts() {
+    let mut t = editor("t12-speicher-wechsel", 2);
+    t.dialog();
+    t.namensfeld("Neu");
+    t.l.klick_id(ids::PRESET_SAVE_CONFIRM);
+    let req = letzter_create(&t);
+    t.oeffne(2);
+    t.l.fake.push(CatalogEvent::PresetCreated {
+        req,
+        preset: neu_22(),
+    });
+    t.l.laufen(2);
+    assert_eq!(
+        t.l.a().loaded_preset_id(),
+        None,
+        "neues Bild: nichts geladen"
+    );
+    if !t.l.a().preset_dialog_open() {
+        t.l.taste(Key::P, Modifiers::NONE);
+    }
+    let mut v = presets();
+    v.push(neu_22());
+    t.antworte_liste(v);
+    assert!(t.l.gibt(&ids::preset_item(PresetId(22))), "Preset angelegt");
+    assert!(!t.l.gibt(ids::PRESET_UPDATE), "kein Ueberschreiben");
+}
+
+/// Ein Frame mit Enter im Namensfeld und Klick auf „Speichern“.
+fn enter_und_klick(t: &mut T) {
+    let p = by_test_id(&t.l.h, ids::PRESET_SAVE_CONFIRM).rect().center();
+    t.l.schritt(|i| i.events.push(Event::PointerMoved(p)));
+    t.l.schritt(|i| {
+        i.events.push(Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+        for gedrueckt in [true, false] {
+            i.events.push(Event::PointerButton {
+                pos: p,
+                button: egui::PointerButton::Primary,
+                pressed: gedrueckt,
+                modifiers: Modifiers::NONE,
+            });
+        }
+    });
+    t.l.laufen(2);
+}
+
+#[test]
+fn enter_und_klick_ein_preset() {
+    let mut t = editor("t12-doppelt", 1);
+    t.dialog();
+    t.namensfeld("Neu");
+    enter_und_klick(&mut t);
+    assert_eq!(
+        t.l.fake.count(|c| matches!(c, Call::CreatePreset(..))),
+        1,
+        "genau ein Auftrag"
+    );
+    let req = letzter_create(&t);
+    t.l.fake.push(CatalogEvent::PresetCreated {
+        req,
+        preset: neu_22(),
+    });
+    t.l.laufen(2);
+    assert_eq!(t.l.a().loaded_preset_id(), Some(PresetId(22)));
+}
+
+/// Klick auf `id` bis zum Loslassen; die Aktion ist eingereiht, aber
+/// `logic()` lief noch nicht.
+fn klick_ohne_logic(t: &mut T, id: &str) {
+    let p = by_test_id(&t.l.h, id).rect().center();
+    t.l.schritt(|i| i.events.push(Event::PointerMoved(p)));
+    for gedrueckt in [true, false] {
+        t.l.schritt(|i| {
+            i.events.push(Event::PointerButton {
+                pos: p,
+                button: egui::PointerButton::Primary,
+                pressed: gedrueckt,
+                modifiers: Modifiers::NONE,
+            })
+        });
+    }
+}
+
+#[test]
+fn eingereihte_aktion_verfaellt_bei_bildwechsel_und_schliessen() {
+    for schliessen in [false, true] {
+        let mut t = editor("t12-queue", 2);
+        t.dialog();
+        // Erste (sichtbare) Zeile.
+        let erste = presets()[0].id;
+        t.l.klick_id(&ids::preset_delete(erste));
+        klick_ohne_logic(&mut t, &ids::preset_delete_confirm(erste));
+        if schliessen {
+            t.l.app().dispatch(cmd::PRESETS_OPEN);
+            assert!(!t.l.a().preset_dialog_open());
+        } else {
+            t.l.app().open_catalog_image(lumen_catalog::ImageId(2));
+        }
+        t.l.laufen(2);
+        assert_eq!(
+            t.l.fake.count(|c| matches!(c, Call::DeletePreset(..))),
+            0,
+            "schliessen={schliessen}"
+        );
+    }
+}
+
+#[test]
+fn fehler_aus_altem_dialog_faerbt_neuen_nicht() {
+    let mut t = editor("t12-alt", 1);
+    t.dialog();
+    t.namensfeld("Neu");
+    t.l.klick_id(ids::PRESET_SAVE_CONFIRM);
+    let req = letzter_create(&t);
+    t.l.klick_id(ids::PRESET_CLOSE);
+    t.dialog();
+    t.l.fake.push(CatalogEvent::PresetFailed {
+        req,
+        err: PresetDbError::NameTaken,
+    });
+    t.l.laufen(2);
+    assert!(!t.l.gibt(ids::PRESET_ERROR), "neuer Dialog ohne Fehler");
+    assert!(
+        t.l.a()
+            .banners()
+            .iter()
+            .any(|b| b.kind == lumen::session::BannerKind::Error
+                && b.text == PresetDbError::NameTaken.text())
+    );
+}
+
+#[test]
+fn lange_liste_scrollt_letzte_zeile_erreichbar() {
+    let mut t = editor("t12-scroll", 1);
+    t.dialog();
+    let letzte = presets().last().unwrap().id;
+    let fuss = by_test_id(&t.l.h, ids::PRESET_IMPORT_INPUT).rect().top();
+    let vorher = by_test_id(&t.l.h, &ids::preset_apply(letzte)).rect();
+    assert!(vorher.center().y > fuss, "letzte Zeile zunaechst verdeckt");
+    by_test_id(&t.l.h, &ids::preset_apply(letzte)).scroll_to_me();
+    t.l.laufen(3);
+    let nachher = by_test_id(&t.l.h, &ids::preset_apply(letzte)).rect();
+    assert!(nachher.bottom() <= fuss, "{nachher:?} vor {fuss}");
+    t.l.klick_id(&ids::preset_apply(letzte));
+    assert!(t.l.gibt(ids::APPLY_STEP_PANEL));
+}

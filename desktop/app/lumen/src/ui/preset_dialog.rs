@@ -70,6 +70,8 @@ pub struct PresetDialog {
     pub list_rows: usize,
     /// Die Listenabfrage scheiterte (kein „Keine Presets gespeichert.“).
     pub list_failed: bool,
+    /// Laufende Nummer (App), ordnet Antworten und Aktionen zu.
+    pub serial: u64,
 }
 
 impl PresetDialog {
@@ -87,6 +89,7 @@ impl PresetDialog {
             items: step_checkboxes::builtin_items(),
             list_rows: 1,
             list_failed: false,
+            serial: 0,
         }
     }
 
