@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{
     Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError, sync_channel,
 };
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::{
@@ -57,6 +57,39 @@ pub struct OpenOptions {
     /// Nur fuer Tests: `lumen-hash` wartet so lange vor dem Hashen.
     #[doc(hidden)]
     pub __hash_delay: Duration,
+    /// Nur fuer Tests: `lumen-hash` wartet vor dem Hashen, bis der Test das
+    /// Tor oeffnet (`HashGate::open`). Reihenfolge ohne Uhr-Wettlauf.
+    #[doc(hidden)]
+    pub __hash_gate: Option<HashGate>,
+}
+
+/// Nur fuer Tests: Tor, vor dem `lumen-hash` wartet (`OpenOptions::__hash_gate`).
+/// Klone teilen den Zustand; einmal offen bleibt es offen.
+#[doc(hidden)]
+#[derive(Clone, Default)]
+pub struct HashGate(Arc<(Mutex<bool>, Condvar)>);
+
+impl HashGate {
+    /// Oeffnet das Tor und weckt den wartenden Hash-Thread.
+    pub fn open(&self) {
+        let (m, c) = &*self.0;
+        *m.lock().unwrap_or_else(|p| p.into_inner()) = true;
+        c.notify_all();
+    }
+
+    /// Ist das Tor schon offen?
+    pub fn is_open(&self) -> bool {
+        *self.0.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Blockiert, bis das Tor offen ist.
+    fn wait(&self) {
+        let (m, c) = &*self.0;
+        let mut offen = m.lock().unwrap_or_else(|p| p.into_inner());
+        while !*offen {
+            offen = c.wait(offen).unwrap_or_else(|p| p.into_inner());
+        }
+    }
 }
 
 impl Default for OpenOptions {
@@ -69,6 +102,7 @@ impl Default for OpenOptions {
             fingerprint: false,
             no_mmap: false,
             __hash_delay: Duration::ZERO,
+            __hash_gate: None,
         }
     }
 }
@@ -83,6 +117,10 @@ impl std::fmt::Debug for OpenOptions {
             .field("fingerprint", &self.fingerprint)
             .field("no_mmap", &self.no_mmap)
             .field("__hash_delay", &self.__hash_delay)
+            .field(
+                "__hash_gate",
+                &self.__hash_gate.as_ref().map(HashGate::is_open),
+            )
             .finish()
     }
 }
@@ -517,14 +555,14 @@ impl Job {
             return false;
         }
         if opts.fingerprint {
-            self.hash_starten(daten, opts.__hash_delay);
+            self.hash_starten(daten, opts.__hash_delay, opts.__hash_gate.clone());
         }
         !self.cancelled()
     }
 
     /// Startet `lumen-hash`: SHA-256 ueber `daten`, unabhaengig von
     /// `cancel` (ein ausstehender Schreibauftrag braucht den Hash).
-    fn hash_starten(&self, daten: Arc<[u8]>, delay: Duration) {
+    fn hash_starten(&self, daten: Arc<[u8]>, delay: Duration, gate: Option<HashGate>) {
         let tx = self.tx.clone();
         let notify = self.notify.clone();
         // Vor dem Start und damit vor dem `fertig` des Workers setzen.
@@ -541,6 +579,9 @@ impl Job {
                 // Der Sender faellt vor dem Waechter (Locals rueckwaerts).
                 let _waechter = waechter;
                 let tx = tx;
+                if let Some(gate) = gate {
+                    gate.wait();
+                }
                 if !delay.is_zero() {
                     std::thread::sleep(delay);
                 }

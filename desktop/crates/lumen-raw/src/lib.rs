@@ -54,7 +54,7 @@ pub use probe::{RawFormat, SourceFormat, detect_format, refine_format};
 pub use proxy::{DRAG_PROXY_MIN_EDGE, PROXY_MAX_LONG_EDGE, drag_proxy_long_edge, proxy_long_edge};
 pub use source::{__fail_next_reserve_on_this_thread, MAX_SOURCE_BYTES, RawSource};
 #[doc(hidden)]
-pub use staged::{__open_staged_source, __staged_source};
+pub use staged::{__open_staged_source, __staged_source, HashGate};
 pub use staged::{Notify, OpenOptions, StageEvent, StagePoll, StagedOpen, open_staged};
 #[doc(hidden)]
 pub use threads::__with_thread_cap;
