@@ -334,6 +334,24 @@ fn unbekanntes_feld_newer() {
     );
 }
 
+/// N7 Task 10 (Fix 3): IDs werden nie wiederverwendet (AUTOINCREMENT wie
+/// N6 A66), sonst traefe eine veraltete `PresetId` ein neues Preset.
+#[test]
+fn preset_id_nie_wiederverwendet() {
+    let t = TempDir::new("p-id-neu");
+    let conn = neu(&t.paths());
+    let a = anlegen(&conn, "A", &body(0.1)).unwrap();
+    let b = anlegen(&conn, "B", &body(0.2)).unwrap();
+    let max = liste(&conn).iter().map(|p| p.id.0).max().unwrap();
+    assert_eq!(b.0, max, "B ist das juengste Preset");
+    let tx = conn.unchecked_transaction().unwrap();
+    presets::delete(&tx, b, T0).unwrap();
+    tx.commit().unwrap();
+    let c = anlegen(&conn, "C", &body(0.3)).unwrap();
+    assert!(c.0 > max, "neue ID {} > bisherige {max}", c.0);
+    assert!(c.0 > a.0);
+}
+
 #[test]
 fn ueberschreiben_behaelt_builtin_key() {
     let t = TempDir::new("p-ueber");

@@ -609,13 +609,187 @@ fn revision_offen(l: &L) -> i64 {
     l.a().session().map_or(-1, |s| s.edit_revision)
 }
 
-/// N7 Task 10: der Autosave schickt die Revision aus `load_edit` bzw. dem
-/// letzten `EditStored` als erwartete Revision; ein `EditConflict` aendert
-/// nichts am Stand und wird gezaehlt (Konfliktbehandlung: Task 14).
+/// Katalog-Bild 1 mit Revision 3 offen, `upsert_edit` blockiert (der Test
+/// antwortet). Liefert den Pfad der Begleitdatei.
+fn offen_rev3_blockiert(l: &mut L) {
+    l.fake.set_auto_edit_answer(false);
+    l.app().open_catalog_image(ImageId(1));
+    l.laufen(1);
+    antworte_edit(l, 1, Some(stand(0.1)), 3);
+    warte_offen(l, 1);
+    warte_fingerabdruck(l);
+    assert_eq!(revision_offen(l), 3);
+}
+
+/// Belichtung setzen, Autosave faellig machen, warten bis die Datei sie
+/// enthaelt.
+fn speichern_bis_datei(l: &mut L, neben: &Path, e: f64) {
+    l.app().set_adjustment(AdjustmentKey::Exposure, e);
+    l.laufen(1);
+    l.uhr.advance(1_300);
+    let n = neben.to_path_buf();
+    l.warte("Datei geschrieben", move |_| {
+        n.exists() && belichtung_in(&n) == e
+    });
+    l.laufen(2);
+}
+
+fn upserts(l: &L) -> usize {
+    l.fake.count(|c| matches!(c, Call::UpsertEdit(..)))
+}
+
+fn stempel(l: &L) -> usize {
+    l.fake.count(|c| *c == Call::SidecarWritten(ImageId(1)))
+}
+
+/// N7 Task 10 (Fix 1): Writer blockiert, mehrere Autosaves hintereinander.
+/// Hoechstens ein `upsert_edit` je Bild unterwegs; der juengste Stand geht
+/// nach `EditStored` mit dessen Revision raus, kein Konflikt; gestempelt
+/// wird nur die Datei eines gespeicherten Standes.
 #[test]
-fn autosave_schickt_erwartete_revision() {
-    let d = TempDir::new("t10-revision");
+fn zwei_autosaves_vor_editstored_ohne_konflikt() {
+    let d = TempDir::new("t10-zwei");
     let z = echte_zeilen(d.path(), &[1]);
+    let neben = beside_path(&z[&1].path);
+    let mut l = bibliothek_ids(
+        vec![ImageId(1)],
+        Aufbau {
+            zeilen: z,
+            ..Aufbau::default()
+        },
+    );
+    offen_rev3_blockiert(&mut l);
+
+    speichern_bis_datei(&mut l, &neben, 0.5);
+    assert_eq!(upserts(&l), 1);
+    let (erwartet, req1) = letztes_upsert(&l);
+    assert_eq!(erwartet, Some(3));
+    assert_eq!(stempel(&l), 0, "vor EditStored nie gestempelt");
+    // Zwei weitere Staende, die Dateien gehen sofort raus, der Katalog
+    // wartet; der juengste gewinnt.
+    speichern_bis_datei(&mut l, &neben, 0.7);
+    speichern_bis_datei(&mut l, &neben, 0.9);
+    assert_eq!(upserts(&l), 1, "{:?}", l.fake.calls());
+
+    l.fake.push(CatalogEvent::EditStored {
+        req: req1,
+        id: ImageId(1),
+        revision: 4,
+        edit_hash: [0; 32],
+    });
+    l.laufen(2);
+    assert_eq!(upserts(&l), 2);
+    let (erwartet, req2) = letztes_upsert(&l);
+    assert_eq!(erwartet, Some(4));
+    let (_, _, letzter) = l.fake.upserted().pop().unwrap();
+    assert_eq!(letzter.adjustments.exposure, 0.9, "juengster Stand");
+    assert_eq!(revision_offen(&l), 4);
+    assert_eq!(stempel(&l), 0, "Datei von Stand 1 ist ueberschrieben");
+
+    l.fake.push(CatalogEvent::EditStored {
+        req: req2,
+        id: ImageId(1),
+        revision: 5,
+        edit_hash: [0; 32],
+    });
+    l.laufen(2);
+    assert_eq!(revision_offen(&l), 5);
+    assert_eq!(stempel(&l), 1);
+    assert_eq!(l.a().edit_counters().conflicts, 0);
+    assert_eq!(upserts(&l), 2);
+}
+
+/// N7 Task 10 (Fix 1): Beenden (`exit_sync`) wartet mit der Frist des
+/// Beendens auf die Antwort des Katalogs und schickt danach den juengsten
+/// Stand mit der neuen Revision.
+#[test]
+fn beenden_wartet_auf_upsert_antwort() {
+    let d = TempDir::new("t10-beenden");
+    let z = echte_zeilen(d.path(), &[1]);
+    let neben = beside_path(&z[&1].path);
+    let mut l = bibliothek_ids(
+        vec![ImageId(1)],
+        Aufbau {
+            zeilen: z,
+            ..Aufbau::default()
+        },
+    );
+    offen_rev3_blockiert(&mut l);
+    speichern_bis_datei(&mut l, &neben, 0.5);
+    let (_, req1) = letztes_upsert(&l);
+    // Neuer Stand, noch nicht faellig; die Antwort auf das erste
+    // `upsert_edit` liegt bereit, wenn das Beenden beginnt.
+    l.app().set_adjustment(AdjustmentKey::Exposure, 0.7);
+    l.laufen(1);
+    l.fake.push(CatalogEvent::EditStored {
+        req: req1,
+        id: ImageId(1),
+        revision: 4,
+        edit_hash: [0; 32],
+    });
+    let start = std::time::Instant::now();
+    let fehler = l.app().exit_sync();
+    assert!(fehler.is_empty(), "{fehler:?}");
+    assert_eq!(belichtung_in(&neben), 0.7);
+    assert_eq!(upserts(&l), 2, "{:?}", l.fake.calls());
+    let (erwartet, _) = letztes_upsert(&l);
+    assert_eq!(erwartet, Some(4));
+    assert_eq!(l.a().edit_counters().conflicts, 0);
+    // Ohne zweite Antwort endet das Warten an der Frist (3 s).
+    assert!(start.elapsed() >= std::time::Duration::from_millis(2_900));
+}
+
+/// N7 Task 10 (Fix 1): bei `EditConflict` wird die Datei nie gestempelt,
+/// Revision und Editor-Stand bleiben, der Konflikt wird gezaehlt.
+#[test]
+fn konflikt_stempelt_nie() {
+    let d = TempDir::new("t10-konflikt");
+    let z = echte_zeilen(d.path(), &[1]);
+    let neben = beside_path(&z[&1].path);
+    let mut l = bibliothek_ids(
+        vec![ImageId(1)],
+        Aufbau {
+            zeilen: z,
+            ..Aufbau::default()
+        },
+    );
+    offen_rev3_blockiert(&mut l);
+    speichern_bis_datei(&mut l, &neben, 0.5);
+    let (erwartet, req) = letztes_upsert(&l);
+    assert_eq!(erwartet, Some(3));
+    l.fake.push(CatalogEvent::EditConflict {
+        req,
+        id: ImageId(1),
+        current_revision: 6,
+    });
+    l.laufen(2);
+    assert_eq!(l.a().edit_counters().conflicts, 1);
+    assert_eq!(stempel(&l), 0);
+    assert_eq!(revision_offen(&l), 3, "Konflikt aendert die Revision nicht");
+    assert_eq!(belichtung(&l), 0.5, "Stand des Editors bleibt");
+    // Auch ein spaeteres fremdes `EditStored` mit derselben req stempelt
+    // nichts mehr.
+    l.fake.push(CatalogEvent::EditStored {
+        req,
+        id: ImageId(1),
+        revision: 4,
+        edit_hash: [0; 32],
+    });
+    l.laufen(2);
+    assert_eq!(stempel(&l), 0);
+    assert_eq!(revision_offen(&l), 3);
+}
+
+/// N7 Task 10 (Fix 2): ein Katalog-Foto, spaeter lose geoeffnet (Dialog,
+/// Kommandozeile), hat keinen Katalog-Bezug (A22): kein `upsert_edit` (also
+/// kein Konflikt), die Datei wird geschrieben und nicht als eigenes
+/// Schreiben angemeldet, damit der Abgleich sie uebernimmt.
+#[test]
+fn katalog_foto_lose_geoeffnet_ohne_konflikt() {
+    let d = TempDir::new("t10-lose");
+    let z = echte_zeilen(d.path(), &[1]);
+    let foto = z[&1].path.clone();
+    let neben = beside_path(&foto);
     let mut l = bibliothek_ids(
         vec![ImageId(1)],
         Aufbau {
@@ -628,45 +802,31 @@ fn autosave_schickt_erwartete_revision() {
     antworte_edit(&mut l, 1, Some(stand(0.1)), 3);
     warte_offen(&mut l, 1);
     warte_fingerabdruck(&mut l);
-    assert_eq!(revision_offen(&l), 3);
+    speichern_bis_datei(&mut l, &neben, 0.5);
+    l.warte("gestempelt", |l| stempel(l) == 1);
+    assert_eq!(upserts(&l), 1);
 
-    l.app().set_adjustment(AdjustmentKey::Exposure, 0.5);
-    l.laufen(1);
-    l.uhr.advance(1_300);
-    l.warte("erstes upsert_edit", |l| {
-        l.fake.count(|c| matches!(c, Call::UpsertEdit(..))) == 1
+    l.app().open(foto.clone());
+    l.warte("lose bearbeitbar", |l| {
+        l.a().stage() == Stage::Editable && l.a().session().is_some_and(|s| s.image_id.is_none())
     });
-    let (erwartet, req) = letztes_upsert(&l);
-    assert_eq!(erwartet, Some(3));
-    l.fake.push(CatalogEvent::EditStored {
-        req,
-        id: ImageId(1),
-        revision: 4,
-        edit_hash: [0; 32],
-    });
-    l.laufen(1);
-    assert_eq!(revision_offen(&l), 4);
-    l.warte("sidecar_written", |l| {
-        l.fake.count(|c| *c == Call::SidecarWritten(ImageId(1))) == 1
-    });
-
-    l.app().set_adjustment(AdjustmentKey::Exposure, 0.7);
-    l.laufen(1);
-    l.uhr.advance(1_300);
-    l.warte("zweites upsert_edit", |l| {
-        l.fake.count(|c| matches!(c, Call::UpsertEdit(..))) == 2
-    });
-    let (erwartet, req) = letztes_upsert(&l);
-    assert_eq!(erwartet, Some(4));
-    l.fake.push(CatalogEvent::EditConflict {
-        req,
-        id: ImageId(1),
-        current_revision: 6,
-    });
-    l.laufen(1);
-    assert_eq!(l.a().edit_counters().conflicts, 1);
-    assert_eq!(revision_offen(&l), 4, "Konflikt aendert die Revision nicht");
-    assert_eq!(belichtung(&l), 0.7, "Stand des Editors bleibt");
+    warte_fingerabdruck(&mut l);
+    speichern_bis_datei(&mut l, &neben, 0.8);
+    assert_eq!(upserts(&l), 1, "lose Sitzung schreibt nicht in den Katalog");
+    assert_eq!(l.a().edit_counters().conflicts, 0);
+    assert_eq!(stempel(&l), 1);
+    let b = std::fs::read(&neben).unwrap();
+    let sha: [u8; 32] = Sha256::digest(&b).into();
+    let jetzt = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    assert!(
+        !l.fake
+            .own_writes()
+            .is_own(&neben, b.len() as u64, sha, jetzt),
+        "nicht als eigenes Schreiben angemeldet"
+    );
 }
 
 #[cfg(unix)]

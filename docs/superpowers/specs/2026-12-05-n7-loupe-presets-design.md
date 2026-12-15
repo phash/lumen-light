@@ -566,7 +566,7 @@ mehr Einträgen und Plugin-Kacheln dahinter hängen kann; N7 baut keine Plugin-T
 
 ```sql
 CREATE TABLE presets (
-  id           INTEGER PRIMARY KEY,
+  id           INTEGER PRIMARY KEY AUTOINCREMENT, -- nie wiederverwendet (N6 A66; Task 10 Fix-Runde)
   name         TEXT    NOT NULL UNIQUE,          -- getrimmt, 1..80 Zeichen, exakter Vergleich (BINARY)
   body         TEXT    NOT NULL,                 -- JSON {adjustments, masks, geometry}, camelCase
   body_version INTEGER NOT NULL DEFAULT 1,       -- Format des body; 1 = lumenProfile 1 ohne name

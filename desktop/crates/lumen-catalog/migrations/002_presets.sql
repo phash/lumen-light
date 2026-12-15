@@ -1,7 +1,8 @@
 -- Migration 2 (N7): Spec N7 "Datenmodell", Abweichung (Plan Task 10): batch_undo_items.prev_hash und
--- new_sidecar_sha256 als BLOB(32) wie edits.edit_hash.
+-- new_sidecar_sha256 als BLOB(32) wie edits.edit_hash; presets.id mit AUTOINCREMENT wie N6 A66 (nie
+-- wiederverwendet, Fix-Runde Task 10).
 CREATE TABLE presets (
-  id           INTEGER PRIMARY KEY,
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
   name         TEXT    NOT NULL UNIQUE,          -- getrimmt, 1..80 Zeichen, exakter Vergleich (BINARY)
   body         TEXT    NOT NULL,                 -- JSON {adjustments, masks, geometry}, camelCase
   body_version INTEGER NOT NULL DEFAULT 1,       -- Format des body; 1 = lumenProfile 1 ohne name

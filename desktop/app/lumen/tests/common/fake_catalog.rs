@@ -96,6 +96,12 @@ struct Inner {
     stored: Vec<(ImageId, RenderedThumb)>,
     /// Pfade, die `target_on_card` als Karte meldet (Praefix).
     card_targets: Vec<PathBuf>,
+    /// `upsert_edit` beantwortet sich selbst mit `EditStored` (Revision =
+    /// erwartete + 1) wie ein freier Writer; aus = Writer blockiert, der
+    /// Test antwortet per `push` (N7 Task 10).
+    auto_edit_answer: bool,
+    /// Alle `upsert_edit` samt Stand.
+    upserted: Vec<(ImageId, Option<i64>, ImageEditState)>,
 }
 
 /// Geteilter Griff: die App haelt eine Kopie als `Box<dyn CatalogPort>`,
@@ -127,6 +133,8 @@ impl FakeCatalog {
                 own: Arc::new(OwnWrites::new()),
                 stored: Vec::new(),
                 card_targets: Vec::new(),
+                auto_edit_answer: true,
+                upserted: Vec::new(),
             })),
         }
     }
@@ -160,6 +168,16 @@ impl FakeCatalog {
     }
 
     /// Ereignis fuer das naechste `poll`.
+    /// `upsert_edit` selbst beantworten (Standard an) oder blockieren.
+    pub fn set_auto_edit_answer(&self, on: bool) {
+        self.lock().auto_edit_answer = on;
+    }
+
+    /// Alle `upsert_edit` (Bild, erwartete Revision, Stand).
+    pub fn upserted(&self) -> Vec<(ImageId, Option<i64>, ImageEditState)> {
+        self.lock().upserted.clone()
+    }
+
     pub fn push(&self, e: CatalogEvent) {
         self.lock().events.push_back(e);
     }
@@ -229,12 +247,22 @@ impl CatalogPort for FakeCatalog {
     fn upsert_edit(
         &self,
         id: ImageId,
-        _state: &ImageEditState,
+        state: &ImageEditState,
         _at_ms: i64,
         expected_revision: Option<i64>,
         req: u64,
     ) {
         self.rec(Call::UpsertEdit(id, expected_revision, req));
+        let mut g = self.lock();
+        g.upserted.push((id, expected_revision, state.clone()));
+        if g.auto_edit_answer {
+            g.events.push_back(CatalogEvent::EditStored {
+                req,
+                id,
+                revision: expected_revision.unwrap_or(0) + 1,
+                edit_hash: [0; 32],
+            });
+        }
     }
     fn list_presets(&self, req: u64) {
         self.rec(Call::ListPresets(req));

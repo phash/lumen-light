@@ -564,8 +564,13 @@ pub struct LumenApp<R: Renderer> {
     /// Im Editor geoeffnete Katalog-Bilder dieser Sitzung (Foto -> ID,
     /// Karte): Autosave schreibt zuerst in den Katalog (N6 Task 16).
     catalog_photos: HashMap<PathBuf, CatalogPhoto>,
-    /// Autosave-Auftrag eines Katalog-Bildes -> (ID, `savedAt`).
-    catalog_tickets: HashMap<u64, (ImageId, String)>,
+    /// Autosave-Auftrag eines Katalog-Bildes -> Katalog-Teil (ID,
+    /// `savedAt`, Antwort auf sein `upsert_edit`, Ergebnis der Datei).
+    catalog_tickets: HashMap<u64, CatalogTicket>,
+    /// Je Katalog-Bild hoechstens ein `upsert_edit` unterwegs; der naechste
+    /// Stand wartet (der juengste gewinnt) und geht mit der Revision der
+    /// Antwort raus (N7 Task 10, Fix 1).
+    upserts: HashMap<ImageId, UpsertLane>,
     /// Edit-Revision von Katalog-Bildern, die nicht mehr offen sind, deren
     /// Autosave aber noch arbeitet (Wiederholung, Fingerabdruck, Beenden):
     /// beim Bildwechsel aus `Session::edit_revision` hierher verschoben, beim
@@ -669,6 +674,37 @@ struct CatalogPhoto {
     id: ImageId,
     /// Karten-Volume: Begleitdatei nur in den Ausweichordner (A47).
     card: bool,
+}
+
+/// Katalog-Teil eines Autosave-Auftrags (N7 Task 10, Fix 1).
+#[derive(Debug)]
+struct CatalogTicket {
+    id: ImageId,
+    /// `savedAt` der Datei (fuer `sidecar_written`).
+    saved_at: String,
+    upsert: UpsertAnswer,
+    /// Datei geschrieben, Stempel wartet auf `EditStored`.
+    written: Option<lumen_sidecar::DiskState>,
+}
+
+/// Stand des `upsert_edit` eines Auftrags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpsertAnswer {
+    /// Unterwegs oder wartend.
+    Pending,
+    /// `EditStored`: Datei darf gestempelt werden.
+    Stored,
+    /// Konflikt oder von einem neueren Stand ersetzt: nie stempeln.
+    Never,
+}
+
+/// Ein `upsert_edit` unterwegs je Bild, dahinter hoechstens ein wartender
+/// Stand (der juengste).
+#[derive(Debug)]
+struct UpsertLane {
+    req: u64,
+    ticket: u64,
+    waiting: Option<(Box<ImageEditState>, u64)>,
 }
 
 /// Blaettern im Editor ueber die Ergebnisliste der Bibliothek.
@@ -921,6 +957,7 @@ impl<R: Renderer> LumenApp<R> {
             cpu,
             catalog_photos: HashMap::new(),
             catalog_tickets: HashMap::new(),
+            upserts: HashMap::new(),
             parked_revisions: HashMap::new(),
             edit_counters: crate::diag::EditCounters::default(),
             pending_tickets: HashMap::new(),
@@ -2023,16 +2060,18 @@ impl<R: Renderer> LumenApp<R> {
                     continue;
                 }
                 // Revision der eigenen Speicherung (N7 Task 10).
-                CatalogEvent::EditStored { id, revision, .. } => {
-                    self.on_edit_stored(id, revision);
+                CatalogEvent::EditStored {
+                    req, id, revision, ..
+                } => {
+                    self.on_upsert_answer(id, req, Ok(revision));
                     continue;
                 }
                 CatalogEvent::EditConflict {
+                    req,
                     id,
                     current_revision,
-                    ..
                 } => {
-                    self.on_edit_conflict(id, current_revision);
+                    self.on_upsert_answer(id, req, Err(current_revision));
                     continue;
                 }
                 // Edit-Stand fuer die Lupe (N7, Lesethread).
@@ -2214,6 +2253,102 @@ impl<R: Renderer> LumenApp<R> {
         {
             s.catalog_edit = CatalogEdit::Loaded { state, sidecar };
             s.edit_revision = revision;
+        }
+    }
+
+    /// Antwort auf das `upsert_edit` der Spur `id` (`Ok` = neue Revision,
+    /// `Err` = Revision des Katalogs bei Konflikt). Fremde `req` (keine
+    /// Spur, andere Anfrage) bleiben ohne Wirkung. Danach geht der
+    /// wartende Stand raus.
+    fn on_upsert_answer(&mut self, id: ImageId, req: u64, answer: Result<i64, i64>) {
+        if self.upserts.get(&id).is_none_or(|l| l.req != req) {
+            return;
+        }
+        let Some(lane) = self.upserts.remove(&id) else {
+            return;
+        };
+        match answer {
+            Ok(revision) => {
+                self.on_edit_stored(id, revision);
+                self.stamp_stored(lane.ticket);
+            }
+            Err(current) => {
+                self.on_edit_conflict(id, current);
+                self.stamp_never(lane.ticket);
+            }
+        }
+        if let Some((state, ticket)) = lane.waiting {
+            let expected = match answer {
+                Ok(revision) => Some(revision),
+                Err(_) => self.expected_revision(id),
+            };
+            self.send_upsert(id, &state, expected, ticket);
+        }
+    }
+
+    /// `upsert_edit` fuer `id` einreihen: ohne Spur sofort, sonst als
+    /// wartender Stand (ersetzt einen aelteren; dessen Datei wird nie
+    /// gestempelt, die neuere ueberschreibt sie).
+    fn queue_upsert(&mut self, id: ImageId, state: &ImageEditState, ticket: u64) {
+        if let Some(lane) = self.upserts.get_mut(&id) {
+            if let Some((_, alt)) = lane.waiting.replace((Box::new(state.clone()), ticket)) {
+                self.stamp_never(alt);
+            }
+            return;
+        }
+        let expected = self.expected_revision(id);
+        self.send_upsert(id, state, expected, ticket);
+    }
+
+    fn send_upsert(
+        &mut self,
+        id: ImageId,
+        state: &ImageEditState,
+        expected: Option<i64>,
+        ticket: u64,
+    ) {
+        let Some(port) = self.catalog.as_deref() else {
+            return;
+        };
+        let req = self.library.next_req();
+        port.upsert_edit(id, state, crate::io_worker::unix_ms(), expected, req);
+        self.upserts.insert(
+            id,
+            UpsertLane {
+                req,
+                ticket,
+                waiting: None,
+            },
+        );
+    }
+
+    /// `upsert_edit` des Auftrags gespeichert: Signatur stempeln, sobald die
+    /// Datei geschrieben ist (ggf. sofort).
+    fn stamp_stored(&mut self, ticket: u64) {
+        let Some(t) = self.catalog_tickets.get_mut(&ticket) else {
+            return;
+        };
+        match t.written {
+            Some(disk) => {
+                let t = self.catalog_tickets.remove(&ticket).expect("eben gelesen");
+                if let Some(port) = self.catalog.as_deref() {
+                    port.sidecar_written(t.id, disk, t.saved_at);
+                }
+            }
+            None => t.upsert = UpsertAnswer::Stored,
+        }
+    }
+
+    /// Konflikt oder ersetzt: die Datei dieses Auftrags nie stempeln (der
+    /// Katalog haelt einen anderen Stand).
+    fn stamp_never(&mut self, ticket: u64) {
+        let Some(t) = self.catalog_tickets.get_mut(&ticket) else {
+            return;
+        };
+        if t.written.is_some() {
+            self.catalog_tickets.remove(&ticket);
+        } else {
+            t.upsert = UpsertAnswer::Never;
         }
     }
 
@@ -3472,6 +3607,14 @@ impl<R: Renderer> LumenApp<R> {
         if let Some(o) = self.autosave.switch_to(path.clone(), now) {
             self.send_write(o);
         }
+        // Lose geoeffnet (Dialog, Ablegen, Kommandozeile, Ordner-Blaettern):
+        // N3-Verhalten ohne Katalog-Bezug (A22), auch wenn das Foto frueher
+        // aus der Bibliothek offen war. Kein `upsert_edit`, kein eigenes
+        // Schreiben angemeldet: der Abgleich uebernimmt die `.lumen` als
+        // externe Aenderung (N7 Task 10, Fix 2).
+        if !katalog {
+            self.catalog_photos.remove(&path);
+        }
         self.sidecar_offer = None;
         self.foreign = None;
         // Oeffnen per Dialog, Ablegen oder Kommandozeile zeigt den Editor
@@ -4424,6 +4567,14 @@ impl<R: Renderer> LumenApp<R> {
             return;
         }
         let progress = self.autosave.quit_progress();
+        // Antworten auf `upsert_edit` abwarten (Frist des Beendens; danach
+        // uebernimmt der Abgleich beim naechsten Start die Dateien).
+        if progress == QuitProgress::Done
+            && !self.upserts.is_empty()
+            && self.quit.deadline().is_some_and(|d| now < d)
+        {
+            return;
+        }
         if self.quit.poll(&progress, now) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -4517,7 +4668,10 @@ impl<R: Renderer> LumenApp<R> {
             for o in self.autosave.due(now) {
                 self.send_write(o);
             }
-            if !matches!(self.autosave.quit_progress(), QuitProgress::Waiting { .. }) {
+            self.poll_upsert_answers();
+            if !matches!(self.autosave.quit_progress(), QuitProgress::Waiting { .. })
+                && self.upserts.is_empty()
+            {
                 return;
             }
             let rest = bis.saturating_duration_since(Instant::now());
@@ -4526,6 +4680,27 @@ impl<R: Renderer> LumenApp<R> {
             }
             if let Some(r) = self.io.recv_timeout(rest.min(Duration::from_millis(10))) {
                 self.on_io(r, now);
+            }
+        }
+    }
+
+    /// Nur Antworten auf `upsert_edit` abholen (blockierendes Schreiben);
+    /// andere Katalog-Ereignisse verfallen wie die Ladeereignisse dort.
+    fn poll_upsert_answers(&mut self) {
+        let Some(port) = self.catalog.as_deref() else {
+            return;
+        };
+        for e in port.poll() {
+            match e {
+                CatalogEvent::EditStored {
+                    req, id, revision, ..
+                } => self.on_upsert_answer(id, req, Ok(revision)),
+                CatalogEvent::EditConflict {
+                    req,
+                    id,
+                    current_revision,
+                } => self.on_upsert_answer(id, req, Err(current_revision)),
+                _ => {}
             }
         }
     }
@@ -4628,18 +4803,34 @@ impl<R: Renderer> LumenApp<R> {
             IoResult::Written { ticket, result, .. } => {
                 // Katalog-Bild: Ergebnis der Datei an den Katalog (Signatur
                 // bzw. `pending_writes`); ein Konflikt loest der Autosave.
-                if let Some((id, saved_at)) = self.catalog_tickets.remove(&ticket)
+                if let Some(mut t) = self.catalog_tickets.remove(&ticket)
                     && let Some(port) = self.catalog.as_deref()
                 {
+                    // Eine neuere Datei dieses Bildes macht aeltere, noch
+                    // nicht gestempelte ungueltig (nur die zuletzt
+                    // geschriebene Datei darf ihre Signatur bekommen).
+                    if result.is_ok() {
+                        self.catalog_tickets
+                            .retain(|_, o| !(o.id == t.id && o.written.is_some()));
+                    }
                     match &result {
-                        Ok(w) => port.sidecar_written(id, w.disk, saved_at),
+                        // Stempeln nur fuer einen gespeicherten Stand (N7
+                        // Task 10, Fix 1); sonst nach `EditStored` bzw. nie.
+                        Ok(w) => match t.upsert {
+                            UpsertAnswer::Stored => port.sidecar_written(t.id, w.disk, t.saved_at),
+                            UpsertAnswer::Never => {}
+                            UpsertAnswer::Pending => {
+                                t.written = Some(w.disk);
+                                self.catalog_tickets.insert(ticket, t);
+                            }
+                        },
                         // Ungueltiger Stand: nicht als „ausstehend“ merken,
                         // eine Wiederholung scheitert immer wieder (CORE-2).
                         Err(
                             lumen_sidecar::WriteError::Conflict { .. }
                             | lumen_sidecar::WriteError::Invalid(_),
                         ) => {}
-                        Err(_) => port.sidecar_failed(id),
+                        Err(_) => port.sidecar_failed(t.id),
                     }
                 }
                 if let Some((photo, outcome)) = self.autosave.on_write_result(ticket, result, now) {
@@ -5165,22 +5356,13 @@ impl<R: Renderer> LumenApp<R> {
     }
 
     /// Auftrag an `lumen-io`; `savedAt` = jetzt (beim Einreihen). Katalog-
-    /// Bild (N6): zuerst `upsert_edit` (Writer), dann das eigene Schreiben
-    /// anmelden (Pfad, Laenge, SHA-256, A61), dann die Datei.
+    /// Bild (N6): das eigene Schreiben anmelden (Pfad, Laenge, SHA-256, A61),
+    /// `upsert_edit` einreihen (N7: eins je Bild unterwegs), dann die Datei.
     fn send_write(&mut self, o: WriteOrder) {
         let file = o.to_file();
         if let Some(cp) = self.catalog_photos.get(&o.photo).copied()
             && let Some(port) = self.catalog.as_deref()
         {
-            let req = self.library.next_req();
-            let expected = self.expected_revision(cp.id);
-            port.upsert_edit(
-                cp.id,
-                &o.edit_state,
-                crate::io_worker::unix_ms(),
-                expected,
-                req,
-            );
             // Im Ausweichordner (Karte) beobachtet kein Watcher.
             if !o.fallback_only {
                 let (len, sha) = beside_signature(&file);
@@ -5191,8 +5373,18 @@ impl<R: Renderer> LumenApp<R> {
                     crate::io_worker::unix_ms(),
                 );
             }
-            self.catalog_tickets
-                .insert(o.ticket, (cp.id, file.saved_at.clone()));
+            self.catalog_tickets.insert(
+                o.ticket,
+                CatalogTicket {
+                    id: cp.id,
+                    saved_at: file.saved_at.clone(),
+                    upsert: UpsertAnswer::Pending,
+                    written: None,
+                },
+            );
+            // Die Datei geht sofort raus, das `upsert_edit` hoechstens eins
+            // je Bild (Fix 1); gestempelt wird erst nach `EditStored`.
+            self.queue_upsert(cp.id, &o.edit_state, o.ticket);
         }
         self.io.send(IoJob::Write {
             photo: o.photo,
