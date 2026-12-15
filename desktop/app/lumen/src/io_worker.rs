@@ -179,7 +179,10 @@ impl IoJob {
                 id: *id,
                 photo: photo.clone(),
                 sha256: *sha256,
-                outcome: ObsoleteOutcome::Retry,
+                outcome: ObsoleteOutcome {
+                    deleted: false,
+                    retry: true,
+                },
             },
             IoJob::__Panic | IoJob::__Stop => return None,
         })
@@ -234,14 +237,14 @@ pub enum IoResult {
 }
 
 /// Ergebnis eines `DeleteObsolete`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ObsoleteOutcome {
-    /// Mindestens eine Datei mit dieser SHA-256 geloescht.
-    Deleted,
-    /// Keine Datei mit dieser SHA-256 (fehlt oder neu geschrieben).
-    Kept,
-    /// Lesen oder Loeschen gescheitert: spaeter erneut.
-    Retry,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ObsoleteOutcome {
+    /// Mindestens eine Datei mit dieser SHA-256 geloescht (das offene Bild
+    /// laedt neu).
+    pub deleted: bool,
+    /// Lesen oder Loeschen voruebergehend gescheitert (z. B. Ordner
+    /// schreibgeschuetzt): Vormerkung bleibt, kein `sidecar_delete_done`.
+    pub retry: bool,
 }
 
 /// Ergebnis eines `WritePending`.
@@ -530,13 +533,16 @@ fn loesche_veraltete(
     if let (Some(dir), Ok(kanonisch)) = (data_dir, std::fs::canonicalize(photo)) {
         ziele.push(lumen_sidecar::fallback_path(&kanonisch, dir));
     }
-    let mut out = ObsoleteOutcome::Kept;
+    let mut out = ObsoleteOutcome::default();
     for p in ziele {
         let bytes = match lumen_sidecar::read_regular(&p, lumen_sidecar::MAX_SIDECAR_BYTES) {
             None => continue,
             Some(Ok((b, _))) => b,
+            // Keine regulaere Datei (Symlink, Ordner) oder zu gross: dauerhaft
+            // nicht die eigene Batch-Datei, nichts zu loeschen (Fix-Runde 2).
+            Some(Err(e)) if dauerhaft_fremd(&e) => continue,
             Some(Err(_)) => {
-                out = ObsoleteOutcome::Retry;
+                out.retry = true;
                 continue;
             }
         };
@@ -545,12 +551,19 @@ fn loesche_veraltete(
             continue;
         }
         match std::fs::remove_file(&p) {
-            Ok(()) if out != ObsoleteOutcome::Retry => out = ObsoleteOutcome::Deleted,
-            Ok(()) => {}
-            Err(_) => out = ObsoleteOutcome::Retry,
+            Ok(()) => out.deleted = true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => out.retry = true,
         }
     }
     out
+}
+
+/// Lesefehler, die sich nicht von selbst geben: an diesem Pfad liegt keine
+/// von Lumen geschriebene Begleitdatei.
+fn dauerhaft_fremd(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::FileTooLarge)
 }
 
 /// Einen Auftrag hinter `catch_unwind` ausfuehren und das Ergebnis

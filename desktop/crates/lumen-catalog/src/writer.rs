@@ -1856,6 +1856,11 @@ impl Writer {
             } else {
                 if aktuell > 0 {
                     pending::mark(&tx, id, now_ms())?;
+                } else {
+                    // Kein Katalog-Stand mehr (Rueckgaengig waehrend des
+                    // Schreibens): Loeschen dauerhaft vormerken, sonst holt
+                    // der Abgleich die Datei nach einem Absturz zurueck.
+                    pending::mark_delete(&tx, id, &sig.sha256, now_ms())?;
                 }
                 Ergebnis::Veraltet(pending::image_place(&tx, id)?)
             };

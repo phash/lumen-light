@@ -971,6 +971,15 @@ fn undo_waehrend_sidecar_schreiben() {
     assert_eq!(zeile(&c, id), None);
     assert_eq!(zahl(&c, "SELECT count(*) FROM batch_undo_items"), 0);
     assert_eq!(zahl(&c, "SELECT count(*) FROM pending_writes"), 0);
+    // Fix-Runde 2: auch hier dauerhaft vorgemerkt (Absturz vor dem Loeschen).
+    let gemerkt: Vec<u8> = c
+        .query_row(
+            "SELECT sha256 FROM pending_deletes WHERE image_id = ?1",
+            [id.0],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(gemerkt, vec![5u8; 32]);
     ohne_fehler(&rest);
     cat.shutdown();
 }

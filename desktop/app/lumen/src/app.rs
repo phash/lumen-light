@@ -2689,14 +2689,12 @@ impl<R: Renderer> LumenApp<R> {
         sha256: [u8; 32],
         outcome: crate::io_worker::ObsoleteOutcome,
     ) {
-        use crate::io_worker::ObsoleteOutcome;
-        if outcome == ObsoleteOutcome::Retry {
-            return;
-        }
-        if let Some(port) = self.catalog.as_deref() {
+        if !outcome.retry
+            && let Some(port) = self.catalog.as_deref()
+        {
             port.sidecar_delete_done(id, sha256);
         }
-        if outcome != ObsoleteOutcome::Deleted {
+        if !outcome.deleted {
             return;
         }
         let Some(s) = self.session.as_mut() else {
@@ -2706,8 +2704,18 @@ impl<R: Renderer> LumenApp<R> {
             return;
         }
         if s.stage != Stage::Editable {
+            // Noch beim Laden (Fix-Runde 2): die schon geladene Katalog-Antwort
+            // kann der rueckgaengig gemachte Stand sein -> neu anfragen, der
+            // Editor startet mit dem Stand danach.
             if s.sidecar.is_some() {
                 s.sidecar = Some(Loaded::Missing);
+            }
+            let req = self.library.next_req();
+            if let Some(s) = self.session.as_mut() {
+                s.catalog_edit = CatalogEdit::Waiting(req);
+            }
+            if let Some(port) = self.catalog.as_deref() {
+                port.load_edit(id, req);
             }
             return;
         }
@@ -2737,21 +2745,37 @@ impl<R: Renderer> LumenApp<R> {
         revision: i64,
         sidecar: Option<StoredSidecar>,
     ) {
-        let Some(path) = self.session.as_ref().map(|s| s.path.clone()) else {
+        let Some((path, id)) = self
+            .session
+            .as_ref()
+            .and_then(|s| Some((s.path.clone(), s.image_id?)))
+        else {
             return;
         };
-        if self
-            .autosave
-            .get(&path)
-            .is_some_and(|e| e.has_pending_work())
+        let now = self.clock.now();
+        // Inzwischen weiter bearbeitet (Autosave-Arbeit, Aenderung aus dem
+        // letzten Frame, laufende Geste): nicht neu laden; der eigene Stand
+        // gilt als ueberholt (wie `lost_own`) und endet beim Speichern im
+        // Konflikt (Fix-Runde 2).
+        if self.edited
+            || self.drag
+            || self
+                .autosave
+                .get(&path)
+                .is_some_and(|e| e.has_pending_work())
         {
+            let eigen = self.state.to_edit_state();
+            let at = i64::try_from(unix_ms(SystemTime::now())).unwrap_or(i64::MAX);
+            self.keep_lost_own(id, at, &eigen);
             return;
         }
         let start = match &state {
             Some(st) => (**st).clone(),
             None => self.default_state_for_open_image(),
         };
-        self.state.apply_edit_state(start);
+        // Undo-Schritt wie „Preset aus der Bibliothek“ (Spec): Strg+Z holt den
+        // Stand davor zurueck.
+        self.state.apply_external_edit(start, CoreMillis(now));
         let neu = self.state.to_edit_state();
         if let Some(e) = self.autosave.entry(&path) {
             e.set_baseline(&neu);
@@ -4062,6 +4086,11 @@ impl<R: Renderer> LumenApp<R> {
         // Revision des alten Katalog-Bildes parken, solange sein Autosave
         // noch arbeitet oder ein eigener Stand unbestaetigt ist (unterwegs,
         // liegengeblieben; N7 Task 10, Task 11 R1): bis zur Bestaetigung.
+        // Ueberholte eigene Staende gelten nur fuer die offene Sitzung (Task
+        // 14 bietet sie dort an).
+        if let Some(id) = self.session.as_ref().and_then(|s| s.image_id) {
+            self.lost_own.remove(&id);
+        }
         if let Some(old) = self.session.as_ref()
             && let Some(id) = old.image_id
             && (self

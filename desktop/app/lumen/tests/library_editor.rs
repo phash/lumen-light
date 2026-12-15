@@ -1691,6 +1691,10 @@ fn verworfener_eigener_stand_bleibt_abrufbar() {
     let verloren = l.a().lost_own_state(ImageId(1)).expect("abrufbar");
     assert_eq!(verloren.adjustments.exposure, 0.5);
     assert!(l.a().lost_own_state(ImageId(2)).is_none());
+    // Fix-Runde 2: Schliessen (anderes Bild) leert den Eintrag.
+    l.app().open_catalog_image(ImageId(2));
+    l.laufen(1);
+    assert!(l.a().lost_own_state(ImageId(1)).is_none());
 }
 
 /// Bild 1 offen mit Katalog-Stand (Revision 1) und von Lumen geschriebener
@@ -1802,4 +1806,149 @@ fn undo_wartet_auf_autosave_und_laesst_neuen_stand() {
     });
     assert!(neben.exists(), "eigener neuer Stand bleibt");
     assert_eq!(belichtung(&l), 0.9);
+}
+
+// ----- N7 Task 11, Fix-Runde 2 -----
+
+/// Bis zum Neuladen nach geloeschter Batch-Datei (Bild 1 offen, Stand 0.8);
+/// liefert den Pfad der Begleitdatei.
+fn bis_neuladen(l: &mut L, foto: &Path) -> PathBuf {
+    let neben = beside_path(foto);
+    let sha: [u8; 32] = Sha256::digest(std::fs::read(&neben).unwrap()).into();
+    l.fake.push(CatalogEvent::SidecarObsolete {
+        id: ImageId(1),
+        photo: foto.to_path_buf(),
+        sha256: sha,
+        on_card: false,
+    });
+    l.laufen(1);
+    let n = neben.clone();
+    l.warte("Datei geloescht", move |_| !n.exists());
+    l.warte("neu angefragt", |l| {
+        l.fake
+            .count(|c| matches!(c, Call::LoadEdit(i, _) if *i == ImageId(1)))
+            == 2
+    });
+    neben
+}
+
+/// Review Important A: das Neuladen nach Rueckgaengig ist ein Undo-Schritt;
+/// Strg+Z im Editor stellt den Stand davor (Batch-Stand) wieder her.
+#[test]
+fn neuladen_nach_undo_ist_undo_schritt() {
+    let d = TempDir::new("t11-neuladen-undo");
+    let z = echte_zeilen(d.path(), &[1]);
+    let foto = z[&1].path.clone();
+    let neben = beside_path(&foto);
+    let mut l = bibliothek_ids(
+        vec![ImageId(1)],
+        Aufbau {
+            zeilen: z,
+            ..Aufbau::default()
+        },
+    );
+    offen_mit_datei(&mut l, &neben);
+    bis_neuladen(&mut l, &foto);
+    antworte_edit(&mut l, 1, None, 0);
+    l.laufen(2);
+    assert_eq!(belichtung(&l), 0.0);
+    l.app().undo();
+    l.laufen(1);
+    assert_eq!(
+        belichtung(&l),
+        0.8,
+        "Strg+Z holt den Stand vor dem Neuladen"
+    );
+}
+
+/// Review Important A: trifft die Antwort mitten in einer Geste ein (Aenderung
+/// aus dem letzten Frame, dem Autosave noch unbekannt), bleibt der Editor-
+/// Stand; der eigene Stand ist als ueberholt abrufbar.
+#[test]
+fn neuladen_mitten_im_ziehen_behaelt_geste() {
+    let d = TempDir::new("t11-neuladen-zug");
+    let z = echte_zeilen(d.path(), &[1]);
+    let foto = z[&1].path.clone();
+    let neben = beside_path(&foto);
+    let mut l = bibliothek_ids(
+        vec![ImageId(1)],
+        Aufbau {
+            zeilen: z,
+            ..Aufbau::default()
+        },
+    );
+    offen_mit_datei(&mut l, &neben);
+    bis_neuladen(&mut l, &foto);
+    l.app().set_drag(true);
+    l.app().set_adjustment(AdjustmentKey::Exposure, 0.3);
+    antworte_edit(&mut l, 1, None, 0);
+    l.laufen(1);
+    assert_eq!(belichtung(&l), 0.3, "Geste bleibt");
+    let eigen = l
+        .a()
+        .lost_own_state(ImageId(1))
+        .expect("ueberholt, abrufbar");
+    assert_eq!(eigen.adjustments.exposure, 0.3);
+    l.app().set_drag(false);
+}
+
+/// Review Minor: Rueckgaengig, waehrend das Bild noch laedt (Katalog-Antwort
+/// mit dem Batch-Stand schon da): der Editor fragt neu an und startet mit dem
+/// Stand nach dem Rueckgaengig.
+#[test]
+fn undo_waehrend_laden_startet_mit_stand_danach() {
+    let d = TempDir::new("t11-undo-laden");
+    let z = echte_zeilen(d.path(), &[1, 2]);
+    let foto = z[&1].path.clone();
+    let neben = beside_path(&foto);
+    let mut l = bibliothek_ids(
+        vec![ImageId(1), ImageId(2)],
+        Aufbau {
+            zeilen: z,
+            ..Aufbau::default()
+        },
+    );
+    let sha = offen_mit_datei(&mut l, &neben);
+    l.app().open_catalog_image(ImageId(2));
+    l.laufen(1);
+    antworte_edit(&mut l, 2, None, 0);
+    warte_offen(&mut l, 2);
+    // Wieder oeffnen; die Katalog-Antwort (Batch-Stand) ist da, die
+    // Sitzung aber noch nicht bearbeitbar.
+    l.app().open_catalog_image(ImageId(1));
+    l.fake.push(CatalogEvent::SidecarObsolete {
+        id: ImageId(1),
+        photo: foto.clone(),
+        sha256: sha,
+        on_card: false,
+    });
+    let req = l
+        .fake
+        .calls()
+        .iter()
+        .rev()
+        .find_map(|c| match c {
+            Call::LoadEdit(i, r) if *i == ImageId(1) => Some(*r),
+            _ => None,
+        })
+        .unwrap();
+    l.fake.push(CatalogEvent::Edit {
+        req,
+        id: ImageId(1),
+        state: Some(Box::new(stand(0.8))),
+        revision: 1,
+        sidecar: None,
+    });
+    l.laufen(1);
+    let n = neben.clone();
+    l.warte("Datei geloescht", move |_| !n.exists());
+    l.warte("neu angefragt", |l| {
+        l.fake
+            .count(|c| matches!(c, Call::LoadEdit(i, _) if *i == ImageId(1)))
+            == 3
+    });
+    antworte_edit(&mut l, 1, None, 0);
+    warte_offen(&mut l, 1);
+    assert_eq!(belichtung(&l), 0.0, "Stand nach dem Rueckgaengig");
+    assert_eq!(revision_offen(&l), 0);
 }

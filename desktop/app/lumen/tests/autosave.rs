@@ -767,3 +767,30 @@ fn veraltete_begleitdatei_auf_karte_bleibt() {
     l.warte("Marker geloescht", move |_| !pa.exists());
     assert!(nk.exists(), "nie neben einem Kartenfoto loeschen");
 }
+
+/// Review Minor (Fix-Runde 2): liegt unter dem `.lumen`-Namen keine
+/// regulaere Datei (Ordner), ist dort nichts Eigenes zu loeschen: erledigt
+/// melden statt endlos wiederholen.
+#[test]
+fn veraltete_begleitdatei_kein_regulaere_datei_ist_erledigt() {
+    use lumen_catalog::{CatalogEvent, ImageId};
+
+    let d = common::TempDir::new("t11-obsolet-ordner");
+    let a = d.join("a.jpg");
+    std::fs::write(&a, b"foto").unwrap();
+    std::fs::create_dir(lumen_sidecar::beside_path(&a)).unwrap();
+    let mut l = common::library::bibliothek(1);
+    l.fake.push(CatalogEvent::SidecarObsolete {
+        id: ImageId(1),
+        photo: a.clone(),
+        sha256: [3; 32],
+        on_card: false,
+    });
+    l.laufen(1);
+    l.warte("erledigt gemeldet", |l| {
+        l.fake
+            .count(|c| matches!(c, common::fake_catalog::Call::SidecarDeleteDone(..)))
+            == 1
+    });
+    assert!(lumen_sidecar::beside_path(&a).is_dir());
+}
