@@ -3,7 +3,8 @@
 //! (auch beim dritten Nachbarn, einmal je Bild), Overlay nur bei Bedarf,
 //! beim Blaettern ohne Develop, Legende, Kachel-Maske im Zoom, gleiche Skala
 //! im Vergleich, Zustand nicht in `settings.toml`. `FakeCatalog`,
-//! `FakeRenderer`, `FakeLoupeOpen`; die Taste `S` kommt mit Task 8.
+//! `FakeRenderer`, `FakeLoupeOpen`; Taste `S` und Status je Fehlerursache
+//! seit Task 8.
 
 mod common;
 
@@ -13,7 +14,7 @@ use std::sync::Arc;
 use common::TempDir;
 use common::fake_catalog::Call;
 use common::library::{Aufbau, L, bibliothek_mit, zeile};
-use egui::Modifiers;
+use egui::{Key, Modifiers};
 use egui_kittest::kittest::{NodeT, Queryable};
 use lumen::loupe::{FakeLoupeOpen, LoupeImage, LoupeOpenEvent, OpenedFrom, SharpnessView};
 use lumen::render::fake::fake_sharpness_map;
@@ -880,17 +881,116 @@ fn kein_messen_nach_noise_fehler() {
             || l.a()
                 .loupe()
                 .and_then(|v| v.image(1))
-                .is_some_and(|i| i.sharp.failed)
+                .is_some_and(|i| i.sharp.failed.is_some())
     });
     t.l.laufen(3);
     assert!(t.l.render.sharpness_jobs().is_empty(), "keine Messung");
+    // Task 8: eigener Text je Ursache (das Original ist ja verfuegbar).
     assert_eq!(
         t.l.text(ids::LOUPE_SHARPNESS_STATUS),
-        "Schärfe nicht messbar – Original nicht verfügbar"
+        "Schärfe nicht messbar – Rauschschätzung fehlgeschlagen"
     );
     assert_eq!(t.bild(1, |i| i.gpu_failed), Some(false), "kein GPU-Fehler");
     assert_eq!(t.bild(1, |i| i.live), Some(true));
     assert_eq!(t.overlays_alle(), 0);
+}
+
+/// Scheitert die Messung selbst (GPU), sagt der Status das und nicht
+/// „Original nicht verfügbar“ (Task 8); das Bild bleibt heil.
+#[test]
+fn messfehler_eigener_status() {
+    let mut t = lupe(1);
+    t.ansicht(cmd::LOUPE_SHARPNESS_SET_EDGES);
+    t.oeffne(1);
+    t.edit(1, None);
+    t.proxy(1);
+    t.l.render.hold_sharpness(true);
+    t.full(1);
+    t.l.warte("Messauftrag gestellt", |l| {
+        !l.render.sharpness_jobs().is_empty()
+    });
+    t.l.render
+        .script_prepare_error(lumen::render::RenderError::new("Messung kaputt"));
+    t.l.render.hold_sharpness(false);
+    t.l.warte("Messfehler verarbeitet", |l| {
+        l.a()
+            .loupe()
+            .and_then(|v| v.image(1))
+            .is_some_and(|i| i.sharp.failed.is_some())
+    });
+    t.l.laufen(2);
+    assert_eq!(
+        t.l.text(ids::LOUPE_SHARPNESS_STATUS),
+        "Schärfe nicht messbar – Messung fehlgeschlagen"
+    );
+    assert_eq!(t.bild(1, |i| i.gpu_failed), Some(false), "Bild heil");
+    assert_eq!(t.bild(1, |i| i.live), Some(true));
+    assert_eq!(t.overlays_alle(), 0);
+}
+
+// ----- Taste S (Task 8) -----
+
+#[test]
+fn taste_s_schaltet_in_lupe_und_vergleich() {
+    let mut t = lupe(4);
+    t.oeffne(1);
+    assert_eq!(t.l.a().sharpness_view(), SharpnessView::Off);
+    t.l.taste(Key::S, Modifiers::NONE);
+    assert_eq!(t.l.a().sharpness_view(), SharpnessView::Edges);
+    assert_eq!(t.l.ansage(), "Schärfe: Kanten");
+    // Umschalt bzw. Feststelltaste egal.
+    t.l.taste(Key::S, Modifiers::SHIFT);
+    assert_eq!(t.l.a().sharpness_view(), SharpnessView::Heatmap);
+    assert_eq!(t.l.text(ids::LOUPE_SHARPNESS), "Schärfe: Heatmap");
+    // Strg+S ist keine Einzeltaste.
+    t.l.taste(Key::S, Modifiers::COMMAND);
+    assert_eq!(t.l.a().sharpness_view(), SharpnessView::Heatmap);
+    t.l.taste(Key::S, Modifiers::NONE);
+    assert_eq!(t.l.a().sharpness_view(), SharpnessView::Off);
+    t.l.taste(Key::Escape, Modifiers::NONE);
+    t.l.laufen(1);
+    assert!(!t.l.a().loupe_is_open());
+    // In der Bibliothek ist S frei.
+    t.l.taste(Key::S, Modifiers::NONE);
+    assert_eq!(t.l.a().sharpness_view(), SharpnessView::Off);
+    // Vergleich: S ist die einzige Einzeltaste.
+    t.l.klick_kachel(1, Modifiers::COMMAND);
+    t.l.klick_kachel(3, Modifiers::COMMAND);
+    t.l.laufen(1);
+    t.l.klick_id(ids::COMPARE_OPEN);
+    t.l.laufen(2);
+    assert!(t.l.a().library_compare().is_some());
+    t.l.taste(Key::S, Modifiers::NONE);
+    assert_eq!(t.l.a().sharpness_view(), SharpnessView::Edges);
+    assert_eq!(t.l.text(ids::COMPARE_SHARPNESS), "Schärfe: Kanten");
+    assert_eq!(t.l.ansage(), "Schärfe: Kanten");
+    // Einstellung „Einzeltasten“ aus: S tut nichts (Lupe und Vergleich).
+    t.l.app()
+        .update_settings(|s| s.single_key_shortcuts = false);
+    t.l.taste(Key::S, Modifiers::NONE);
+    assert_eq!(t.l.a().sharpness_view(), SharpnessView::Edges);
+}
+
+/// Ein fokussiertes Textfeld (spaeter das Namensfeld des Preset-Dialogs,
+/// Task 12) sperrt S in Lupe und Vergleich.
+#[test]
+fn s_im_preset_namensfeld_nichts() {
+    let mut t = lupe(2);
+    t.oeffne(1);
+    t.l.textfeld_fokus();
+    t.l.taste(Key::S, Modifiers::NONE);
+    assert_eq!(t.l.a().sharpness_view(), SharpnessView::Off);
+    t.l.app().dispatch(cmd::LOUPE_CLOSE);
+    t.l.laufen(2);
+    t.l.klick_kachel(1, Modifiers::COMMAND);
+    t.l.klick_kachel(2, Modifiers::COMMAND);
+    t.l.laufen(1);
+    t.l.klick_id(ids::COMPARE_OPEN);
+    t.l.laufen(2);
+    assert!(t.l.a().library_compare().is_some());
+    t.l.textfeld_fokus();
+    t.l.taste(Key::S, Modifiers::NONE);
+    assert_eq!(t.l.a().sharpness_view(), SharpnessView::Off);
 }
 
 /// Die Messung ist im Preparer hochgeladen; ein Moduswechsel (auch im Zoom

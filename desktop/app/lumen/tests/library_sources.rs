@@ -13,7 +13,7 @@ use lumen::settings::{LibrarySource, Settings};
 use lumen::ui::ids;
 use lumen_catalog::query::Source;
 use lumen_catalog::{CardId, CardInfo, CatalogEvent, FolderId, ImportId};
-use lumen_core::editor::keys::{Scope, shortcut_table};
+use lumen_core::editor::keys::library_help_rows;
 
 /// Merkt sich die gezeigten Ordner.
 #[derive(Default)]
@@ -204,12 +204,10 @@ fn kopf_tastenkuerzel_oeffnet_hilfe() {
     assert_eq!(l.text(ids::LIBRARY_SHORTCUTS_OPEN), "Tastenkürzel");
     l.klick_id(ids::LIBRARY_SHORTCUTS_OPEN);
     assert!(l.a().dispatch_log().contains(&"builtin.help.shortcuts"));
-    // Bibliotheks-Zeilen: Sterne 0–5, Markierung P/X/U, Esc.
-    let tabelle: Vec<String> = shortcut_table(Scope::Library)
-        .into_iter()
-        .map(|r| r.keys)
-        .collect();
-    for zeile in ["0–5", "P", "X", "U", "Esc"] {
+    // Bibliotheks-Zeilen (N7: Abschnitt „Bibliothek“ wie im Web): Sterne
+    // 0 – 5, Markierung P/X/U, Esc.
+    let tabelle: Vec<String> = library_help_rows().into_iter().map(|r| r.keys).collect();
+    for zeile in ["0 – 5", "P", "X", "U", "Esc"] {
         assert!(
             tabelle.iter().any(|k| k == zeile),
             "{zeile:?} nicht in {tabelle:?}"

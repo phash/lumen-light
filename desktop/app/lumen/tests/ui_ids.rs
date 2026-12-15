@@ -93,6 +93,9 @@ const DIALOGE: &[&str] = &[
     ids::HELP_DIALOG,
     ids::HELP_CLOSE,
     ids::HELP_SINGLE_KEYS,
+    ids::HELP_SECTION_LIBRARY,
+    ids::HELP_SECTION_COMPARE,
+    ids::HELP_SECTION_EDITOR,
     ids::ABOUT_DIALOG,
     ids::ABOUT_CLOSE,
 ];
@@ -889,7 +892,14 @@ fn ids_dialoge() {
     t.app().dispatch(cmd::HELP_SHORTCUTS).unwrap();
     t.step();
     t.step();
-    t.pruefe(&[ids::HELP_DIALOG, ids::HELP_CLOSE, ids::HELP_SINGLE_KEYS]);
+    t.pruefe(&[
+        ids::HELP_DIALOG,
+        ids::HELP_CLOSE,
+        ids::HELP_SINGLE_KEYS,
+        ids::HELP_SECTION_LIBRARY,
+        ids::HELP_SECTION_COMPARE,
+        ids::HELP_SECTION_EDITOR,
+    ]);
     t.app().dispatch(cmd::ESCAPE).unwrap();
     t.app().dispatch(cmd::HELP_ABOUT).unwrap();
     t.step();

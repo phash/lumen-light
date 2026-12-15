@@ -111,6 +111,10 @@ test_ids! {
     HELP_CLOSE = "shortcut-close";
     /// Schalter „Einzeltasten-Kürzel aktiv“.
     HELP_SINGLE_KEYS = "shortcut-single-keys";
+    /// Abschnitte der Hilfe (N7, Desktop): Bibliothek, Vergleich, Editor.
+    HELP_SECTION_LIBRARY = "shortcut-section-library";
+    HELP_SECTION_COMPARE = "shortcut-section-compare";
+    HELP_SECTION_EDITOR = "shortcut-section-editor";
     ABOUT_DIALOG = "about-dialog";
     /// Knopf „Schließen“ im Dialog „Über Lumen“.
     ABOUT_CLOSE = "about-close";

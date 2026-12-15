@@ -13,10 +13,11 @@
 //!   `note_handle_focus`), gehoeren alle Pfeile (auch mit Umschalt) dem
 //!   Widget: kein Befehl, das Ereignis bleibt fuer das Schubsen. Einzeltasten
 //!   wie `R` sperrt der Griff nicht (Spec „Fokus und Pfeile“).
-//! - Esc: Stufe 1 (Menue/Popup offen) bleibt bei egui, das es schliesst;
-//!   Stufen 2–4 (Dialog, Pipette, Crop-Modus) werden `builtin.escape` und
-//!   fallen weg;
-//!   Esc ohne Wirkung faellt ebenfalls weg (egui loescht sonst den Fokus).
+//! - Esc (Esc-Stapel, Builder-Ruling 17): Stufe 1 (Menue/Popup offen)
+//!   bleibt bei egui, das es schliesst; jede andere Stufe (Feld, Zoom,
+//!   Lupe/Vergleich/Dialog, Dialog, Pipette, Crop-Modus, Auswahl) wird
+//!   `builtin.escape` und faellt weg; Esc ohne Wirkung faellt ebenfalls weg
+//!   (egui loescht sonst den Fokus).
 //! - Alle anderen Tasten bleiben in der Eingabe; ihr Befehl wird trotzdem
 //!   ausgeloest (Fokus-Widgets verbrauchen ihre eigenen Tasten selbst, die
 //!   Sperrregeln 4/5 sorgen dafuer, dass sich das nicht ueberschneidet).
@@ -24,14 +25,18 @@
 
 use egui::{Event, Id, Key, Modifiers, RawInput};
 use lumen_core::editor::keys::{
-    EdKey, EscStep, KeyContext, KeyEvent, Mods, Scope, cmd, escape_step, key_action,
+    EdKey, EscInput, EscStep, KeyContext, KeyEvent, Mods, Overlay, Scope, cmd, escape_step,
+    key_action,
 };
 
 /// Zustand der App fuer die Tasten, je Frame aus `LumenApp` gebaut.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AppFlags {
-    /// Hilfe, „Über Lumen“ (spaeter Beenden-Dialog) offen.
+    /// Hilfe, „Über Lumen“, Beenden-, Export- oder Bibliotheks-Dialog offen
+    /// (N7: Lupe und Vergleich nicht, die stehen in `overlay`).
     pub modal_open: bool,
+    /// Ebene ueber der Ansicht (N7): Lupe, Vergleich, Dialog.
+    pub overlay: Overlay,
     /// Ein egui-Menue oder -Popup ist offen.
     pub popup_open: bool,
     pub picker_active: bool,
@@ -95,6 +100,11 @@ pub fn map_key(k: Key) -> EdKey {
         Key::F5 => EdKey::F5,
         Key::Enter => EdKey::Enter,
         Key::Space => EdKey::Space,
+        // N7: Vergleich, Schaerfe; Pos1/Ende (auch Ziffernblock ohne NumLock).
+        Key::C => EdKey::C,
+        Key::S => EdKey::S,
+        Key::Home => EdKey::Home,
+        Key::End => EdKey::End,
         _ => EdKey::Other,
     }
 }
@@ -164,20 +174,25 @@ pub fn context_from(ctx: &egui::Context, app: &AppFlags) -> KeyContext {
         viewport_focused: app.viewport_focused,
         // Kachel-/Zeilenfokus (Plan N6 Task 14, `note_tile_focus`).
         tile_focused: crate::library::navigation::tile_focused(ctx),
-        // Bis zur Hauptansicht (Plan N6 Task 12) gibt es nur den Editor.
+        // Die App setzt die Ansicht (`MainView::scope`).
         view: Scope::Editor,
+        overlay: app.overlay,
     }
 }
 
-/// Wie `preprocess`, mit Wiederholungs-Flag je Befehl; `handle_focused` =
-/// ein Overlay-Griff hat den Fokus (Pfeile bleiben ohne Befehl bei egui).
+/// Wie `preprocess`, mit Wiederholungs-Flag je Befehl; `esc` = Zustand des
+/// Esc-Stapels (das Popup kommt aus `kc`), `handle_focused` = ein
+/// Overlay-Griff hat den Fokus (Pfeile bleiben ohne Befehl bei egui).
 pub fn preprocess_keys(
     raw: &mut RawInput,
     kc: &KeyContext,
-    picker_active: bool,
-    crop_mode: bool,
+    esc: &EscInput,
     handle_focused: bool,
 ) -> Vec<KeyCommand> {
+    let esc = EscInput {
+        popup_open: esc.popup_open || kc.popup_open,
+        ..*esc
+    };
     let mut out = Vec::new();
     raw.events.retain(|e| match e {
         Event::WindowFocused(false) => {
@@ -216,30 +231,25 @@ pub fn preprocess_keys(
             };
             match key_action(&ev, kc) {
                 None => true,
-                Some(cmd::ESCAPE) => {
-                    match escape_step(kc.popup_open, kc.modal_open, picker_active, crop_mode) {
-                        // egui schliesst das Menue selbst.
-                        EscStep::ClosePopup => true,
-                        EscStep::CloseModal | EscStep::EndPicker | EscStep::LeaveCrop => {
-                            out.push(befehl(cmd::ESCAPE));
-                            false
-                        }
-                        // Bibliothek: Auswahl aufheben (N6 Task 14).
-                        EscStep::Nothing if kc.view == Scope::Library => {
-                            out.push(befehl(cmd::ESCAPE));
-                            false
-                        }
-                        // Ohne Wirkung: egui wuerde sonst den Fokus loeschen.
-                        EscStep::Nothing => false,
+                Some(cmd::ESCAPE) => match escape_step(&esc) {
+                    // egui schliesst das Menue selbst.
+                    EscStep::ClosePopup => true,
+                    // Ohne Wirkung: egui wuerde sonst den Fokus loeschen.
+                    EscStep::Nothing => false,
+                    // Jede andere Stufe verbraucht die Taste.
+                    _ => {
+                        out.push(befehl(cmd::ESCAPE));
+                        false
                     }
-                }
+                },
                 Some(c @ (cmd::NAV_PREV | cmd::NAV_NEXT)) => {
                     out.push(befehl(c));
                     false
                 }
-                // Bibliotheks-Befehle verbrauchen die Taste (sonst klickt
-                // egui die fokussierte Kachel per Leertaste/Enter an).
-                Some(c) if c.starts_with("builtin.library.") => {
+                // Bibliotheks- und Lupen-Befehle verbrauchen die Taste (sonst
+                // klickt egui die fokussierte Kachel per Leertaste/Enter an
+                // bzw. wandert der Fokus mit den Pfeilen).
+                Some(c) if c.starts_with("builtin.library.") || c.starts_with("builtin.loupe.") => {
                     out.push(befehl(c));
                     false
                 }
@@ -262,7 +272,15 @@ pub fn preprocess(
     picker_active: bool,
     crop_mode: bool,
 ) -> Vec<&'static str> {
-    preprocess_keys(raw, kc, picker_active, crop_mode, false)
+    let esc = EscInput {
+        popup_open: kc.popup_open,
+        overlay: kc.overlay,
+        modal_open: kc.modal_open,
+        picker_active,
+        crop_mode,
+        ..EscInput::default()
+    };
+    preprocess_keys(raw, kc, &esc, false)
         .into_iter()
         .map(|k| k.command)
         .collect()
@@ -294,6 +312,7 @@ mod tests {
             viewport_focused: false,
             tile_focused: false,
             view: Scope::Editor,
+            overlay: Overlay::None,
         }
     }
 
@@ -398,7 +417,11 @@ mod tests {
             taste(Key::ArrowLeft, true, false, Modifiers::SHIFT),
             taste(Key::R, true, false, Modifiers::NONE),
         ]);
-        let k: Vec<&str> = preprocess_keys(&mut raw, &kontext(), false, true, true)
+        let esc = EscInput {
+            crop_mode: true,
+            ..EscInput::default()
+        };
+        let k: Vec<&str> = preprocess_keys(&mut raw, &kontext(), &esc, true)
             .into_iter()
             .map(|k| k.command)
             .collect();
@@ -449,7 +472,7 @@ mod tests {
                 Modifiers::CTRL | Modifiers::ALT,
             ),
         ]);
-        let k = preprocess_keys(&mut raw, &kontext(), false, false, false);
+        let k = preprocess_keys(&mut raw, &kontext(), &EscInput::default(), false);
         assert_eq!(
             k,
             vec![
@@ -479,10 +502,65 @@ mod tests {
         assert_eq!(map_key(Key::G), EdKey::G);
         assert_eq!(map_key(Key::F5), EdKey::F5);
         assert_eq!(map_key(Key::Tab), EdKey::Other);
-        assert_eq!(map_key(Key::C), EdKey::Other);
+        // N7: C, S, Pos1, Ende.
+        assert_eq!(map_key(Key::C), EdKey::C);
+        assert_eq!(map_key(Key::S), EdKey::S);
+        assert_eq!(map_key(Key::Home), EdKey::Home);
+        assert_eq!(map_key(Key::End), EdKey::End);
+        assert_eq!(map_key(Key::Q), EdKey::Other);
         let m = mods_from(Modifiers::COMMAND | Modifiers::SHIFT);
         assert!(m.ctrl && m.shift && !m.alt);
         assert!(mods_from(Modifiers::CTRL).ctrl);
+    }
+
+    #[test]
+    fn lupe_esc_stapel_und_tasten_verbraucht() {
+        let lupe = KeyContext {
+            view: Scope::Library,
+            overlay: Overlay::Loupe { zoomed: true },
+            ..kontext()
+        };
+        let esc = EscInput {
+            overlay: lupe.overlay,
+            selection_nonempty: true,
+            ..EscInput::default()
+        };
+        let mut raw = eingabe(vec![
+            taste(Key::ArrowRight, true, false, Modifiers::NONE),
+            taste(Key::Z, true, false, Modifiers::NONE),
+            taste(Key::Num3, true, false, Modifiers::NONE),
+            taste(Key::Escape, true, false, Modifiers::NONE),
+        ]);
+        let k: Vec<&str> = preprocess_keys(&mut raw, &lupe, &esc, false)
+            .into_iter()
+            .map(|k| k.command)
+            .collect();
+        assert_eq!(
+            k,
+            vec![
+                cmd::LOUPE_NEXT,
+                cmd::LOUPE_ZOOM_TOGGLE,
+                cmd::LIBRARY_RATE_3,
+                cmd::ESCAPE
+            ]
+        );
+        assert!(raw.events.is_empty(), "alles verbraucht: {:?}", raw.events);
+        // Offenes Popup in der Lupe: Esc bleibt bei egui.
+        let mut raw = eingabe(vec![taste(Key::Escape, true, false, Modifiers::NONE)]);
+        let popup = KeyContext {
+            popup_open: true,
+            ..lupe
+        };
+        assert!(preprocess_keys(&mut raw, &popup, &esc, false).is_empty());
+        assert!(hat_taste(&raw, Key::Escape));
+        // Bibliothek ohne Auswahl: Esc ohne Wirkung faellt weg.
+        let bib = KeyContext {
+            view: Scope::Library,
+            ..kontext()
+        };
+        let mut raw = eingabe(vec![taste(Key::Escape, true, false, Modifiers::NONE)]);
+        assert!(preprocess_keys(&mut raw, &bib, &EscInput::default(), false).is_empty());
+        assert!(raw.events.is_empty());
     }
 
     #[test]

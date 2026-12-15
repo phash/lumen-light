@@ -30,7 +30,7 @@ use lumen_core::auto_straighten::{
     ANALYSIS_SIZE as STRAIGHTEN_ANALYSIS_SIZE, analyze_straighten_angle, next_straighten_angle,
 };
 use lumen_core::edit_state::ImageEditState;
-use lumen_core::editor::keys::{EscStep, KeyContext, Overlay, cmd, escape_step};
+use lumen_core::editor::keys::{EscInput, EscStep, KeyContext, Overlay, cmd, escape_step};
 use lumen_core::editor::overlay::{OverlayCtx, OverlayEdit};
 use lumen_core::editor::slider_keys::SliderSpec;
 use lumen_core::editor::view::{PAN_STEP_PX, View, uv_to_texel};
@@ -730,6 +730,18 @@ fn foreign_banner() -> Banner {
 }
 
 /// Meta-Aenderung eines Bibliotheks-Befehls (Taste 0–5, 6–9, P/X/U).
+/// Lupen-Aktion zu einem Meta-Patch einer Taste (Sterne, Label, Markierung).
+fn loupe_meta_action(p: &ImageMetaPatch) -> Option<crate::loupe::ui::LoupeAction> {
+    use crate::loupe::ui::LoupeAction;
+    if let Some(r) = p.rating {
+        Some(LoupeAction::Rate(r))
+    } else if let Some(l) = p.color_label {
+        Some(LoupeAction::Label(l))
+    } else {
+        p.flag.map(LoupeAction::Flag)
+    }
+}
+
 fn library_patch(c: &str) -> Option<ImageMetaPatch> {
     let mut p = ImageMetaPatch::default();
     if let Some(r) = cmd::LIBRARY_RATE.iter().position(|x| *x == c) {
@@ -1128,6 +1140,10 @@ impl<R: Renderer> LumenApp<R> {
                     .unwrap_or(crate::loupe::compare::CompareTrigger::Command);
                 self.loupe_reqs.push(crate::loupe::LoupeReq::CompareOpen(t));
             }
+            // In der Lupe wirkt E auf das gezeigte Bild (wie der Knopf).
+            cmd::LIBRARY_OPEN_EDITOR if self.loupe.is_some() => self.loupe_reqs.push(
+                crate::loupe::LoupeReq::Action(crate::loupe::ui::LoupeAction::Edit),
+            ),
             cmd::LIBRARY_OPEN_EDITOR => {
                 if let Some(id) = self.library_target() {
                     self.library.request_open(id);
@@ -1169,68 +1185,25 @@ impl<R: Renderer> LumenApp<R> {
                     cmd::LIBRARY_FLAG_PICK | cmd::LIBRARY_FLAG_REJECT | cmd::LIBRARY_FLAG_NONE
                 ) =>
             {
-                if let (Some(id), Some(p)) = (self.library_target(), library_patch(c)) {
-                    self.library_set_meta(vec![id], p);
-                }
-            }
-            // Export (N8): Rueckfrage, Liste, Dialog vor allem anderen.
-            cmd::ESCAPE if self.export_quit_ask => self.keep_export_running(),
-            cmd::ESCAPE if self.export_result.is_some() => self.export_result = None,
-            cmd::ESCAPE if self.export_request.is_some() => {
-                self.on_export_dialog_action(ExportDialogAction::Cancel);
-            }
-            cmd::ESCAPE if self.library.dialog_open() => self.close_library_dialog(),
-            // Lupe: Esc verlaesst zuerst den Zoom (Task 6; den ganzen Esc-Stapel
-            // bringt Task 8), sonst schliesst es die Lupe.
-            cmd::ESCAPE if self.loupe.as_ref().is_some_and(|v| v.state.zoom.is_some()) => {
-                self.loupe_reqs.push(crate::loupe::LoupeReq::Action(
-                    crate::loupe::ui::LoupeAction::ZoomOut,
-                ))
-            }
-            cmd::ESCAPE if self.loupe.is_some() => self
-                .loupe_reqs
-                .push(crate::loupe::LoupeReq::Command(cmd::LOUPE_CLOSE)),
-            // Vergleich: Esc schliesst (offenes Farblabel-Menue schliesst
-            // egui vorher selbst, `EscStep::ClosePopup`).
-            cmd::ESCAPE if self.compare.is_some() => self
-                .loupe_reqs
-                .push(crate::loupe::LoupeReq::Command(cmd::COMPARE_CLOSE)),
-            cmd::ESCAPE
-                if self.view == MainView::Library
-                    && !self.modal_open()
-                    && self.library.confirm_delete().is_some() =>
-            {
-                if let Some(id) = self.library.confirm_delete() {
-                    self.on_tile_action(TileAction::CancelRemove(id));
-                }
-            }
-            cmd::ESCAPE if self.view == MainView::Library && !self.modal_open() => {
-                if !self.library.selection().is_empty() {
-                    self.library.selection_mut().clear();
-                    self.library.announce(strings::SELECTION_CLEARED.to_owned());
-                    self.selection_changed();
-                }
-            }
-            cmd::ESCAPE => match escape_step(
-                false,
-                self.modal_open(),
-                self.view_ui.wb_picker,
-                self.view_ui.crop_mode,
-            ) {
-                EscStep::CloseModal => {
-                    if self.quit.dialog().is_some() {
-                        self.quit.cancel();
-                    } else if self.library.card_dialog().is_some() {
-                        self.on_card_action(CardAction::Cancel);
-                    } else {
-                        self.help_open = false;
-                        self.about_open = false;
+                // In der Lupe: das gezeigte Bild, danach Auto-Weiter (wie
+                // die Knoepfe der Lupe).
+                match (self.loupe.is_some(), library_patch(c)) {
+                    (true, Some(p)) => {
+                        if let Some(a) = loupe_meta_action(&p) {
+                            self.loupe_reqs.push(crate::loupe::LoupeReq::Action(a));
+                        }
                     }
+                    (false, Some(p)) => {
+                        if let Some(id) = self.library_target() {
+                            self.library_set_meta(vec![id], p);
+                        }
+                    }
+                    (_, None) => {}
                 }
-                EscStep::EndPicker => self.view_ui.wb_picker = false,
-                EscStep::LeaveCrop => self.set_crop_mode(false),
-                EscStep::ClosePopup | EscStep::Nothing => {}
-            },
+            }
+            // Esc-Stapel (Builder-Ruling 17); ein offenes Popup schliesst
+            // egui vorher selbst (`EscStep::ClosePopup`).
+            cmd::ESCAPE => self.escape(),
             cmd::GEOMETRY_CROP_TOGGLE => self.set_crop_mode(!self.view_ui.crop_mode),
             cmd::GEOMETRY_RESET => self.reset_geometry(),
             cmd::MASK_ADD_LINEAR => {
@@ -1283,12 +1256,80 @@ impl<R: Renderer> LumenApp<R> {
 
     // ----- Tasten -----
 
-    /// Ein modaler Dialog ist offen (Sperrregel 2, Esc-Stufe 2), auch der
-    /// Dialog „Katalog beschädigt“.
-    pub fn modal_open(&self) -> bool {
-        self.loupe.is_some()
-            || self.compare.is_some()
-            || self.help_open
+    /// Eine Esc-Stufe ausfuehren (Builder-Ruling 17). Jede Stufe wirkt
+    /// einmal; die Stufe rechnet die App aus ihrem Zustand (Esc kommt auch
+    /// ohne Taste, etwa aus Tests oder Plugins).
+    fn escape(&mut self) {
+        match escape_step(&self.esc_input()) {
+            EscStep::ClosePanel => {
+                if let Some(id) = self.library.confirm_delete() {
+                    self.on_tile_action(TileAction::CancelRemove(id));
+                }
+            }
+            EscStep::LeaveZoom => self.loupe_reqs.push(crate::loupe::LoupeReq::Action(
+                crate::loupe::ui::LoupeAction::ZoomOut,
+            )),
+            EscStep::CloseOverlay | EscStep::CloseModal => self.close_top_layer(),
+            EscStep::EndPicker => self.view_ui.wb_picker = false,
+            EscStep::LeaveCrop => self.set_crop_mode(false),
+            EscStep::ClearSelection => {
+                self.library.selection_mut().clear();
+                self.library.announce(strings::SELECTION_CLEARED.to_owned());
+                self.selection_changed();
+            }
+            EscStep::ClosePopup | EscStep::Nothing => {}
+        }
+    }
+
+    /// Oberste Ebene schliessen: Dialoge (Export-Rueckfrage, -Liste,
+    /// -Dialog, Bibliotheks-Dialoge, Beenden, Hilfe/Info) vor Lupe und
+    /// Vergleich.
+    fn close_top_layer(&mut self) {
+        if self.export_quit_ask {
+            self.keep_export_running();
+        } else if self.export_result.is_some() {
+            self.export_result = None;
+        } else if self.export_request.is_some() {
+            self.on_export_dialog_action(ExportDialogAction::Cancel);
+        } else if self.library.dialog_open() {
+            self.close_library_dialog();
+        } else if self.quit.dialog().is_some() {
+            self.quit.cancel();
+        } else if self.help_open || self.about_open {
+            self.help_open = false;
+            self.about_open = false;
+        } else if self.loupe.is_some() {
+            self.loupe_reqs
+                .push(crate::loupe::LoupeReq::Command(cmd::LOUPE_CLOSE));
+        } else if self.compare.is_some() {
+            self.loupe_reqs
+                .push(crate::loupe::LoupeReq::Command(cmd::COMPARE_CLOSE));
+        }
+    }
+
+    /// Eingang des Esc-Stapels aus dem App-Zustand (ohne Popup: das kennt
+    /// nur egui, `input::preprocess_keys` setzt es).
+    pub fn esc_input(&self) -> EscInput {
+        let overlay = self.key_surface();
+        let library = self.view == MainView::Library;
+        let editor = self.view == MainView::Editor;
+        EscInput {
+            popup_open: false,
+            panel_open: library
+                && overlay == Overlay::None
+                && self.library.confirm_delete().is_some(),
+            overlay,
+            modal_open: self.dialog_open(),
+            picker_active: editor && self.view_ui.wb_picker,
+            crop_mode: editor && self.view_ui.crop_mode,
+            selection_nonempty: library && !self.library.selection().is_empty(),
+        }
+    }
+
+    /// Ein Dialog ausser Lupe und Vergleich ist offen (Sperrregel 2 fuer
+    /// Tasten; Lupe und Vergleich haben eigene Tasten).
+    pub fn dialog_open(&self) -> bool {
+        self.help_open
             || self.about_open
             || self.quit.dialog().is_some()
             || matches!(self.library.phase(), CatalogPhase::Corrupt { .. })
@@ -1296,6 +1337,22 @@ impl<R: Renderer> LumenApp<R> {
             || self.export_request.is_some()
             || self.export_quit_ask
             || self.export_result.is_some()
+    }
+
+    /// Ebene fuer Tasten und Esc: ein Dialog liegt immer oben (auch ueber
+    /// der Lupe), sonst `surface()`.
+    pub fn key_surface(&self) -> Overlay {
+        if self.dialog_open() {
+            Overlay::Dialog
+        } else {
+            self.surface()
+        }
+    }
+
+    /// Ein modaler Dialog ist offen (Sperrregel 2, Esc-Stufe 2), auch der
+    /// Dialog „Katalog beschädigt“.
+    pub fn modal_open(&self) -> bool {
+        self.loupe.is_some() || self.compare.is_some() || self.dialog_open()
     }
 
     // ----- Hauptansicht und Katalog (N6) -----
@@ -1790,6 +1847,7 @@ impl<R: Renderer> LumenApp<R> {
     fn library_navigate(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, kc: &KeyContext) {
         if self.view != MainView::Library
             || !kc.tile_focused
+            || kc.overlay != Overlay::None
             || kc.modal_open
             || kc.popup_open
             || kc.text_input
@@ -2224,7 +2282,9 @@ impl<R: Renderer> LumenApp<R> {
     pub fn app_flags(&self, ctx: &egui::Context) -> AppFlags {
         let env = self.command_env();
         AppFlags {
-            modal_open: self.modal_open(),
+            // Lupe und Vergleich sind kein Dialog fuer die Tasten (`overlay`).
+            modal_open: self.dialog_open(),
+            overlay: self.key_surface(),
             popup_open: egui::Popup::is_any_open(ctx),
             picker_active: self.view_ui.wb_picker,
             crop_mode: self.view_ui.crop_mode,
@@ -2245,13 +2305,8 @@ impl<R: Renderer> LumenApp<R> {
         let mut kc = input::context_from(ctx, &flags);
         kc.view = self.view.scope();
         self.library_navigate(ctx, raw, &kc);
-        for k in input::preprocess_keys(
-            raw,
-            &kc,
-            flags.picker_active,
-            flags.crop_mode,
-            flags.handle_focused,
-        ) {
+        let esc = self.esc_input();
+        for k in input::preprocess_keys(raw, &kc, &esc, flags.handle_focused) {
             self.nav_held = k.repeat;
             self.dispatch(k.command);
             self.nav_held = false;

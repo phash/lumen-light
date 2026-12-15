@@ -10,6 +10,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use common::library::{Aufbau, L, bibliothek, bibliothek_mit};
 use common::{TempDir, by_test_id, query_by_test_id, step_with_hook};
 use egui::{Event, Key, Modifiers, Pos2, RawInput, vec2};
 use egui_kittest::kittest::{AccessKitNode, NodeT, Queryable, by};
@@ -20,8 +21,13 @@ use lumen::render::{FakeHandle, FakeRenderer, Target};
 use lumen::session::Stage;
 use lumen::strings;
 use lumen::ui::{Menu, ids};
+use lumen_catalog::ImageId;
 use lumen_core::adjustments::AdjustmentKey;
-use lumen_core::editor::keys::{Scope, cmd, shortcut_table};
+use lumen_core::editor::keys::{
+    LIBRARY_HELP_WEB, Scope, cmd, compare_help_rows, library_help_rows, shortcut_table,
+};
+use lumen_core::library::meta::ImageFlag;
+use lumen_core::library::view_prefs::LibraryView;
 
 type App = LumenApp<FakeRenderer>;
 
@@ -604,23 +610,31 @@ fn hilfe_aus_bindungen() {
         dialog.accesskit_node().label().as_deref(),
         Some(strings::HELP_TITLE)
     );
+    // N7: Abschnitt „Editor“ = Tabelle aus `BINDINGS` (Taste | Befehl |
+    // Wann); „Bibliothek“ und „Vergleich“ pruefen die Bibliotheks-Tests.
+    let editor = by_test_id(&t.h, ids::HELP_SECTION_EDITOR);
+    assert_eq!(
+        editor.accesskit_node().label().as_deref(),
+        Some(strings::HELP_SECTION_EDITOR)
+    );
     let zeilen = shortcut_table(Scope::Editor);
     assert!(zeilen.len() >= 10);
     for z in &zeilen {
-        assert!(hat_text(&dialog, &z.keys), "Taste {:?} fehlt", z.keys);
+        assert!(hat_text(&editor, &z.keys), "Taste {:?} fehlt", z.keys);
         assert!(
-            hat_text(&dialog, z.condition),
+            hat_text(&editor, z.condition),
             "Bedingung {:?}",
             z.condition
         );
         let titel = t.a().commands.get(z.command).unwrap().title;
-        assert!(hat_text(&dialog, titel), "Befehl {titel:?} fehlt");
+        assert!(hat_text(&editor, titel), "Befehl {titel:?} fehlt");
     }
     // Spec „Tastenbelegung“: genau die Tabelle plus Einzeltasten-Schalter,
-    // keine Platzhalter fuer spaetere Meilensteine (Anti-Ziele).
+    // keine Platzhalter fuer spaetere Meilensteine (Anti-Ziele). Reserviert
+    // ist `P` nur im Editor (in der Bibliothek „Ausgewählt“).
     for (_, chord, _) in lumen_core::editor::keys::RESERVED {
         assert!(
-            !hat_text(&dialog, &chord.label_de()),
+            !hat_text(&editor, &chord.label_de()),
             "reservierte Taste {chord:?} sichtbar"
         );
     }
@@ -762,4 +776,271 @@ fn bildwechsel_beendet_crop() {
         text(&by_test_id(&t.h, ids::EDITOR_CROP_TOGGLE)),
         strings::TOOLBAR_CROP
     );
+}
+
+// ----- Bibliothek, Lupe, Vergleich (N7 Task 8) -----
+
+/// Strg-Klick auf Kachel bzw. Zeile (Auswahl umschalten).
+fn klick_strg(l: &mut L, id: i64, liste: bool) {
+    if liste {
+        let r = by_test_id(&l.h, &ids::image_row(ImageId(id))).rect();
+        l.klick_mit(egui::pos2(r.min.x + 120.0, r.center().y), STRG, false);
+    } else {
+        l.klick_kachel(id, STRG);
+    }
+}
+
+fn bild_id(id: i64, liste: bool) -> String {
+    if liste {
+        ids::image_row(ImageId(id))
+    } else {
+        ids::image_tile(ImageId(id))
+    }
+}
+
+/// Kachel `id` per Klick fokussieren (Raster) bzw. Zeile (Liste).
+fn fokus_bild(l: &mut L, id: i64, liste: bool) {
+    if liste {
+        let zeile = ids::image_row(ImageId(id));
+        let r = by_test_id(&l.h, &zeile).rect();
+        l.klick_mit(
+            egui::pos2(r.min.x + 120.0, r.center().y),
+            Modifiers::NONE,
+            false,
+        );
+        assert_eq!(l.fokus_id(), Some(zeile));
+    } else {
+        l.klick_kachel(id, Modifiers::NONE);
+        assert_eq!(l.fokus_id(), Some(ids::image_tile(ImageId(id))));
+    }
+}
+
+fn liste_oder_raster(liste: bool) -> L {
+    bibliothek_mit(
+        8,
+        Aufbau {
+            einstellungen: Box::new(move |s| {
+                s.library.view = if liste {
+                    LibraryView::List
+                } else {
+                    LibraryView::Grid
+                }
+            }),
+            ..Aufbau::default()
+        },
+    )
+}
+
+#[test]
+fn bibliothek_tasten_auf_kachel_und_zeile() {
+    for liste in [false, true] {
+        let mut l = liste_oder_raster(liste);
+        fokus_bild(&mut l, 2, liste);
+        // Enter oeffnet die Lupe, Esc schliesst sie.
+        l.taste(Key::Enter, Modifiers::NONE);
+        assert_eq!(l.a().loupe().map(|v| v.state.current), Some(2), "{liste}");
+        l.taste(Key::Escape, Modifiers::NONE);
+        l.laufen(2);
+        assert!(!l.a().loupe_is_open());
+        // Fokus zurueck auf Kachel bzw. Zeile (ein neuer Klick waere hier ein
+        // Doppelklick und oeffnete die Lupe).
+        assert_eq!(l.fokus_id(), Some(bild_id(2, liste)));
+        // Ziffern und Umschalt+P auf das fokussierte Bild.
+        l.taste(Key::Num3, Modifiers::NONE);
+        l.taste(Key::P, Modifiers::SHIFT);
+        let meta = &l.a().library().rows.peek(ImageId(2)).unwrap().meta;
+        assert_eq!(meta.rating, 3);
+        assert_eq!(meta.flag, ImageFlag::Pick);
+        // Umschalt+3 ist im deutschen Layout „§“: nichts.
+        l.taste(Key::Num5, Modifiers::SHIFT);
+        assert_eq!(
+            l.a().library().rows.peek(ImageId(2)).unwrap().meta.rating,
+            3
+        );
+        // C ohne Paar: nur die Ansage.
+        l.taste(Key::C, Modifiers::NONE);
+        assert!(l.a().library_compare().is_none());
+        assert_eq!(l.ansage(), strings::COMPARE_NEED_TWO);
+        // ? oeffnet die Hilfe, Esc schliesst sie.
+        l.taste(Key::Questionmark, Modifiers::SHIFT);
+        assert!(l.a().help_open());
+        l.taste(Key::Escape, Modifiers::NONE);
+        assert!(!l.a().help_open());
+        // C mit Paar: Vergleich.
+        klick_strg(&mut l, 4, liste);
+        klick_strg(&mut l, 6, liste);
+        fokus_bild(&mut l, 2, liste);
+        assert_eq!(l.a().library().selection().len(), 2);
+        l.taste(Key::C, Modifiers::NONE);
+        assert!(l.a().library_compare().is_some(), "Vergleich {liste}");
+        l.taste(Key::Escape, Modifiers::NONE);
+        l.laufen(2);
+        assert!(l.a().library_compare().is_none());
+        assert_eq!(l.fokus_id(), Some(bild_id(2, liste)), "Fokus zurueck");
+        // E oeffnet den Editor.
+        l.taste(Key::E, Modifiers::NONE);
+        assert_eq!(
+            l.a().session().and_then(|s| s.image_id),
+            Some(ImageId(2)),
+            "{liste}"
+        );
+    }
+}
+
+#[test]
+fn einstellung_aus_nur_pfeile_und_enter() {
+    let mut l = bibliothek_mit(
+        8,
+        Aufbau {
+            einstellungen: Box::new(|s| s.single_key_shortcuts = false),
+            ..Aufbau::default()
+        },
+    );
+    fokus_bild(&mut l, 2, false);
+    let vorher = l.a().dispatch_log().len();
+    for (k, m) in [
+        (Key::Num3, Modifiers::NONE),
+        (Key::P, Modifiers::NONE),
+        (Key::E, Modifiers::NONE),
+        (Key::C, Modifiers::NONE),
+        (Key::Questionmark, Modifiers::SHIFT),
+    ] {
+        l.taste(k, m);
+    }
+    assert!(l.a().dispatch_log()[vorher..].is_empty());
+    assert!(!l.a().help_open());
+    // Pfeile wandern weiter.
+    l.taste(Key::ArrowRight, Modifiers::NONE);
+    assert_eq!(l.fokus_id(), Some(ids::image_tile(ImageId(3))));
+    // Enter oeffnet die Lupe (Builder-Ruling 1), Pfeile blaettern dort.
+    l.taste(Key::Enter, Modifiers::NONE);
+    assert_eq!(l.a().loupe().map(|v| v.state.current), Some(3));
+    l.taste(Key::ArrowRight, Modifiers::NONE);
+    assert_eq!(l.a().loupe().map(|v| v.state.current), Some(4));
+    l.taste(Key::Z, Modifiers::NONE);
+    assert!(
+        l.a().loupe().is_some_and(|v| v.state.zoom.is_none()),
+        "Z aus"
+    );
+}
+
+#[test]
+fn textfeld_fokussiert_nichts() {
+    let mut l = bibliothek(8);
+    fokus_bild(&mut l, 2, false);
+    l.klick_kachel(3, Modifiers::COMMAND);
+    fokus_bild(&mut l, 2, false);
+    let auswahl = l.a().library().selection().len();
+    l.textfeld_fokus();
+    let vorher = l.a().dispatch_log().len();
+    for (k, m) in [
+        (Key::Num3, Modifiers::NONE),
+        (Key::Enter, Modifiers::NONE),
+        (Key::Space, Modifiers::NONE),
+        (Key::C, Modifiers::NONE),
+        (Key::E, Modifiers::SHIFT),
+        (Key::Escape, Modifiers::NONE),
+    ] {
+        l.textfeld_fokus();
+        l.taste(k, m);
+    }
+    assert!(
+        l.a().dispatch_log()[vorher..].is_empty(),
+        "{:?}",
+        &l.a().dispatch_log()[vorher..]
+    );
+    assert!(!l.a().loupe_is_open());
+    assert_eq!(l.a().library().selection().len(), auswahl);
+}
+
+#[test]
+fn label_palette_esc_schliesst_nur_sie() {
+    let mut l = bibliothek(8);
+    l.klick_kachel(1, Modifiers::COMMAND);
+    l.klick_kachel(2, Modifiers::COMMAND);
+    l.laufen(1);
+    assert_eq!(l.a().library().selection().len(), 2);
+    l.klick_id(&ids::meta_label("tile-2"));
+    assert!(l.gibt(&ids::meta_label_menu("tile-2")));
+    l.taste(Key::Escape, Modifiers::NONE);
+    assert!(!l.gibt(&ids::meta_label_menu("tile-2")), "Palette zu");
+    assert_eq!(l.a().library().selection().len(), 2, "Auswahl bleibt");
+    l.taste(Key::Escape, Modifiers::NONE);
+    assert!(l.a().library().selection().is_empty(), "zweites Esc");
+}
+
+/// Test-IDs der drei Abschnitte in Baumreihenfolge.
+fn abschnitte(h: &Harness<'static, App>) -> Vec<String> {
+    h.query_all(by().predicate(|n| {
+        n.author_id()
+            .is_some_and(|i| i.starts_with("shortcut-section-"))
+    }))
+    .filter_map(|n| n.accesskit_node().author_id().map(str::to_owned))
+    .collect()
+}
+
+#[test]
+fn hilfe_bibliothek_zuerst_editor_zuletzt() {
+    let mut l = bibliothek(4);
+    l.app().dispatch(cmd::HELP_SHORTCUTS).unwrap();
+    l.laufen(2);
+    assert_eq!(
+        abschnitte(&l.h),
+        [
+            ids::HELP_SECTION_LIBRARY,
+            ids::HELP_SECTION_COMPARE,
+            ids::HELP_SECTION_EDITOR
+        ]
+    );
+    let bib = by_test_id(&l.h, ids::HELP_SECTION_LIBRARY);
+    assert_eq!(
+        bib.accesskit_node().label().as_deref(),
+        Some(strings::HELP_SECTION_LIBRARY)
+    );
+    for (k, d) in LIBRARY_HELP_WEB {
+        assert!(hat_text(&bib, k), "Taste {k:?}");
+        assert!(hat_text(&bib, d), "Beschreibung {d:?}");
+    }
+    for z in library_help_rows() {
+        assert!(hat_text(&bib, &z.keys), "Taste {:?}", z.keys);
+        assert!(hat_text(&bib, z.condition), "{:?}", z.condition);
+    }
+    let vgl = by_test_id(&l.h, ids::HELP_SECTION_COMPARE);
+    for z in compare_help_rows() {
+        assert!(hat_text(&vgl, &z.keys), "Taste {:?}", z.keys);
+        assert!(hat_text(&vgl, z.condition), "{:?}", z.condition);
+    }
+    l.taste(Key::Escape, Modifiers::NONE);
+    assert!(!l.a().help_open());
+    // Im Editor: Editor zuerst, Bibliothek zuletzt.
+    let mut t = app();
+    assert_eq!(t.a().view(), lumen::view::View::Editor);
+    t.app().dispatch(cmd::HELP_SHORTCUTS).unwrap();
+    t.step();
+    t.step();
+    assert_eq!(
+        abschnitte(&t.h),
+        [
+            ids::HELP_SECTION_EDITOR,
+            ids::HELP_SECTION_COMPARE,
+            ids::HELP_SECTION_LIBRARY
+        ]
+    );
+}
+
+#[test]
+fn esc_hebt_auswahl_auf() {
+    let mut l = bibliothek(8);
+    for id in [1, 3, 5] {
+        l.klick_kachel(id, Modifiers::COMMAND);
+    }
+    l.laufen(1);
+    assert_eq!(l.a().library().selection().len(), 3);
+    l.taste(Key::Escape, Modifiers::NONE);
+    assert!(l.a().library().selection().is_empty());
+    assert_eq!(l.ansage(), strings::SELECTION_CLEARED);
+    // Ohne Auswahl: Esc ohne Wirkung, keine neue Ansage.
+    let log = l.a().dispatch_log().len();
+    l.taste(Key::Escape, Modifiers::NONE);
+    assert_eq!(l.a().dispatch_log().len(), log, "Esc ohne Wirkung");
 }

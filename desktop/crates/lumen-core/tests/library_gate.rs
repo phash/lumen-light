@@ -58,3 +58,23 @@ fn regler_fokus_sperrt_nicht() {
     };
     assert!(!is_shortcut_blocked(&c));
 }
+
+#[test]
+fn dialog_ebene_sperrt_lupe_und_vergleich_nicht() {
+    use lumen_core::editor::keys::Overlay;
+    let frei = KeyContext {
+        single_keys_enabled: true,
+        view: Scope::Library,
+        ..KeyContext::default()
+    };
+    for (overlay, gesperrt) in [
+        (Overlay::None, false),
+        (Overlay::Loupe { zoomed: false }, false),
+        (Overlay::Loupe { zoomed: true }, false),
+        (Overlay::Compare, false),
+        (Overlay::Dialog, true),
+    ] {
+        let c = KeyContext { overlay, ..frei };
+        assert_eq!(is_shortcut_blocked(&c), gesperrt, "{overlay:?}");
+    }
+}

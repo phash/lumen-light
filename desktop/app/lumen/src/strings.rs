@@ -406,6 +406,14 @@ ui_strings! {
     HELP_COL_COMMAND = "Befehl";
     HELP_COL_CONDITION = "Wann";
     HELP_SINGLE_KEYS = "Einzeltasten-Kürzel aktiv";
+    /// Abschnitte der Hilfe (N7): in der Bibliothek zuerst „Bibliothek“,
+    /// im Editor zuerst „Editor“.
+    HELP_SECTION_LIBRARY = "Bibliothek";
+    HELP_SECTION_COMPARE = "Vergleich";
+    HELP_SECTION_EDITOR = "Editor";
+    /// Spalte der Bibliotheks- und Vergleichs-Abschnitte (Web: Tasten |
+    /// Beschreibung).
+    HELP_COL_DESCRIPTION = "Beschreibung";
     DIALOG_CLOSE = "Schließen";
 
     // ----- Ueber Lumen -----
@@ -917,6 +925,10 @@ ui_strings! {
     SHARPNESS_MEASURING = "Schärfe wird gemessen …";
     /// `loupe-sharpness-status`: Original nicht dekodierbar bzw. Datei fehlt.
     SHARPNESS_UNAVAILABLE = "Schärfe nicht messbar – Original nicht verfügbar";
+    /// `loupe-sharpness-status`: sigma-Schaetzung gescheitert (N7 Task 8).
+    SHARPNESS_NOISE_FAILED = "Schärfe nicht messbar – Rauschschätzung fehlgeschlagen";
+    /// `loupe-sharpness-status`: Messung (GPU) gescheitert (N7 Task 8).
+    SHARPNESS_MEASURE_FAILED = "Schärfe nicht messbar – Messung fehlgeschlagen";
     /// Legende der Heatmap: linkes und rechtes Ende, graues Feld.
     SHARPNESS_LEGEND_LOW = "unscharf";
     SHARPNESS_LEGEND_HIGH = "scharf";

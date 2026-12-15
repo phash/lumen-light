@@ -4,8 +4,8 @@
 use std::collections::BTreeSet;
 
 use lumen_core::editor::keys::{
-    BINDINGS, Binding, Chord, EdKey, EscStep, KeyContext, KeyEvent, Mods, Need, RESERVED, Scope,
-    Trigger, cmd, escape_step, help_family, key_action, shortcut_table,
+    BINDINGS, Binding, Chord, EdKey, EscInput, EscStep, KeyContext, KeyEvent, Mods, Need, Overlay,
+    RESERVED, Scope, ScopeSet, Trigger, cmd, escape_step, help_family, key_action, shortcut_table,
 };
 use lumen_core::library::keys::{KeyInput, LibraryKeyAction, library_key_action};
 
@@ -22,6 +22,7 @@ fn frei() -> KeyContext {
         viewport_focused: true,
         tile_focused: false,
         view: Scope::Editor,
+        overlay: Overlay::None,
     }
 }
 
@@ -111,16 +112,22 @@ fn kontext_fuer(need: Need) -> KeyContext {
     }
 }
 
-/// Ansicht, in der eine Bindung gilt (Global: Editor genuegt).
-fn ansicht_fuer(b: &Binding) -> Scope {
-    match b.scope {
-        Scope::Library => Scope::Library,
-        Scope::Global | Scope::Editor => Scope::Editor,
+/// Flaeche, in der eine Bindung gilt (Global: Editor genuegt), als
+/// Ansicht plus Ebene (N7: Lupe und Vergleich liegen ueber der Bibliothek).
+fn ansicht_fuer(b: &Binding) -> (Scope, Overlay) {
+    if b.applies_in(Scope::Editor) {
+        (Scope::Editor, Overlay::None)
+    } else if b.applies_in(Scope::Library) {
+        (Scope::Library, Overlay::None)
+    } else if b.applies_in(Scope::Loupe) {
+        (Scope::Library, Overlay::Loupe { zoomed: false })
+    } else {
+        (Scope::Library, Overlay::Compare)
     }
 }
 
 fn gilt_in(b: &Binding, view: Scope) -> bool {
-    b.scope == Scope::Global || b.scope == view
+    b.applies_in(view)
 }
 
 /// Bibliothek ohne jede Sperre (Einzeltasten an, kein Bild im Editor noetig),
@@ -144,8 +151,10 @@ fn ereignis_fuer(chord: Chord, trigger: Trigger) -> KeyEvent {
 fn jede_zeile_loest_auf() {
     for b in BINDINGS {
         let e = ereignis_fuer(b.chord, b.trigger);
+        let (view, overlay) = ansicht_fuer(b);
         let c = KeyContext {
-            view: ansicht_fuer(b),
+            view,
+            overlay,
             ..kontext_fuer(b.gate.need)
         };
         assert_eq!(
@@ -607,8 +616,15 @@ fn esc_reihenfolge() {
                     } else {
                         EscStep::Nothing
                     };
+                    let e = EscInput {
+                        popup_open: popup,
+                        modal_open: modal,
+                        picker_active: picker,
+                        crop_mode: crop,
+                        ..EscInput::default()
+                    };
                     assert_eq!(
-                        escape_step(popup, modal, picker, crop),
+                        escape_step(&e),
                         erwartet,
                         "popup={popup} modal={modal} picker={picker} crop={crop}"
                     );
@@ -821,15 +837,27 @@ fn r_nicht_reserviert() {
     assert!(b.gate.single_key);
 }
 
+/// N3/N4-Teil des Esc-Stapels (popup, modal, picker, crop); N7 erweitert
+/// die Eingabe (`EscInput`), die alten Stufen bleiben in dieser Reihenfolge.
+fn esc_alt(popup: bool, modal: bool, picker: bool, crop: bool) -> EscStep {
+    escape_step(&EscInput {
+        popup_open: popup,
+        modal_open: modal,
+        picker_active: picker,
+        crop_mode: crop,
+        ..EscInput::default()
+    })
+}
+
 #[test]
 fn esc_reihenfolge_mit_crop() {
     // Pipette und Crop: erst die Pipette, beim naechsten Druck der Crop-Modus.
-    assert_eq!(escape_step(false, false, true, true), EscStep::EndPicker);
-    assert_eq!(escape_step(false, false, false, true), EscStep::LeaveCrop);
-    assert_eq!(escape_step(false, false, false, false), EscStep::Nothing);
+    assert_eq!(esc_alt(false, false, true, true), EscStep::EndPicker);
+    assert_eq!(esc_alt(false, false, false, true), EscStep::LeaveCrop);
+    assert_eq!(esc_alt(false, false, false, false), EscStep::Nothing);
     // Dialog und Popup gehen dem Crop-Modus vor.
-    assert_eq!(escape_step(false, true, false, true), EscStep::CloseModal);
-    assert_eq!(escape_step(true, false, false, true), EscStep::ClosePopup);
+    assert_eq!(esc_alt(false, true, false, true), EscStep::CloseModal);
+    assert_eq!(esc_alt(true, false, false, true), EscStep::ClosePopup);
 }
 
 #[test]
@@ -848,7 +876,7 @@ fn hilfe_zeigt_r() {
 #[test]
 fn bibliothek_tasten() {
     let c = bib();
-    let erwartet: [(KeyEvent, &str); 23] = [
+    let erwartet: [(KeyEvent, &str); 24] = [
         (plain(EdKey::Num0), cmd::LIBRARY_RATE_0),
         (plain(EdKey::Num1), cmd::LIBRARY_RATE_1),
         (plain(EdKey::Num2), cmd::LIBRARY_RATE_2),
@@ -863,7 +891,8 @@ fn bibliothek_tasten() {
         (plain(EdKey::X), cmd::LIBRARY_FLAG_REJECT),
         (plain(EdKey::U), cmd::LIBRARY_FLAG_NONE),
         (plain(EdKey::E), cmd::LIBRARY_OPEN_EDITOR),
-        (plain(EdKey::Enter), cmd::LIBRARY_OPEN_EDITOR),
+        // N7: Enter oeffnet die Lupe (statt des Editors), C vergleicht.
+        (plain(EdKey::Enter), cmd::LIBRARY_LOUPE_OPEN),
         (plain(EdKey::Space), cmd::LIBRARY_TOGGLE_SELECT),
         (strg(EdKey::A), cmd::LIBRARY_SELECT_ALL),
         (plain(EdKey::F5), cmd::LIBRARY_RESCAN),
@@ -875,6 +904,7 @@ fn bibliothek_tasten() {
         (plain(EdKey::Escape), cmd::ESCAPE),
         (umschalt(EdKey::Questionmark), cmd::HELP_SHORTCUTS),
         (plain(EdKey::F1), cmd::HELP_SHORTCUTS),
+        (plain(EdKey::C), cmd::LIBRARY_COMPARE_OPEN),
     ];
     for (e, id) in erwartet {
         assert_eq!(key_action(&e, &c), Some(id), "{e:?}");
@@ -896,7 +926,7 @@ fn bibliothek_tasten() {
         key_action(&druck(EdKey::Num3, mods(false, false, true)), &c),
         None
     );
-    // Z (und C, keine eigene Taste) bleiben in der Bibliothek frei (N7), G gilt nur im Editor.
+    // Z gilt nur in der Lupe (N7), G nur im Editor.
     for k in [EdKey::Z, EdKey::G, EdKey::R, EdKey::Backslash, EdKey::Other] {
         assert_eq!(key_action(&plain(k), &c), None, "{k:?}");
     }
@@ -945,7 +975,7 @@ fn bibliothek_wirkung_wie_library_key_action() {
     let c = bib();
     for b in BINDINGS
         .iter()
-        .filter(|b| b.scope == Scope::Library && b.gate.single_key)
+        .filter(|b| b.scopes.contains(ScopeSet::LIBRARY) && b.gate.single_key)
     {
         let e = ereignis_fuer(b.chord, b.trigger);
         assert_eq!(key_action(&e, &c), Some(b.command), "{:?}", b.chord);
@@ -960,20 +990,27 @@ fn bibliothek_wirkung_wie_library_key_action() {
             meta: false,
         })
         .unwrap_or_else(|| panic!("{key}: library_key_action ohne Wirkung"));
+        // N7: Vergleich ist belegt, Zoom gilt nur in der Lupe.
         assert!(
-            !matches!(wirkung, LibraryKeyAction::Compare | LibraryKeyAction::Zoom),
-            "{key}: N7"
+            !matches!(wirkung, LibraryKeyAction::Zoom),
+            "{key}: Zoom in der Bibliothek"
         );
     }
 }
 
+/// Builder-Ruling 1 (N7): Enter oeffnet die Lupe auch bei ausgeschalteten
+/// Einzeltasten (N6 `enter_durch_sperre` sperrte es).
 #[test]
-fn enter_durch_sperre() {
+fn enter_immer_auch_ohne_einzeltasten() {
     let aus = KeyContext {
         single_keys_enabled: false,
         ..bib()
     };
-    for k in [EdKey::Enter, EdKey::E, EdKey::Num3, EdKey::P, EdKey::Num6] {
+    assert_eq!(
+        key_action(&plain(EdKey::Enter), &aus),
+        Some(cmd::LIBRARY_LOUPE_OPEN)
+    );
+    for k in [EdKey::E, EdKey::Num3, EdKey::P, EdKey::Num6, EdKey::C] {
         assert_eq!(key_action(&plain(k), &aus), None, "{k:?}");
     }
     assert_eq!(key_action(&umschalt(EdKey::Questionmark), &aus), None);
@@ -1000,7 +1037,7 @@ fn enter_durch_sperre() {
     };
     assert_eq!(
         key_action(&plain(EdKey::Enter), &regler),
-        Some(cmd::LIBRARY_OPEN_EDITOR)
+        Some(cmd::LIBRARY_LOUPE_OPEN)
     );
     // Leertaste ist wie im Web keine Einzeltaste (`onTileKey` vor `onImageKey`).
     assert_eq!(
@@ -1010,6 +1047,10 @@ fn enter_durch_sperre() {
     // Kein Doppel-Oeffnen bei gehaltener Taste.
     assert_eq!(
         key_action(&wiederholt(EdKey::Enter, Mods::default()), &bib()),
+        None
+    );
+    assert_eq!(
+        key_action(&wiederholt(EdKey::Enter, Mods::default()), &aus),
         None
     );
 }
@@ -1033,6 +1074,7 @@ fn bibliothek_tasten_nur_mit_kachelfokus() {
         EdKey::P,
         EdKey::X,
         EdKey::U,
+        EdKey::C,
     ] {
         assert_eq!(key_action(&plain(k), &ohne), None, "{k:?}");
     }
@@ -1043,7 +1085,7 @@ fn bibliothek_tasten_nur_mit_kachelfokus() {
     );
     assert_eq!(
         key_action(&plain(EdKey::Enter), &bib()),
-        Some(cmd::LIBRARY_OPEN_EDITOR)
+        Some(cmd::LIBRARY_LOUPE_OPEN)
     );
     assert_eq!(
         key_action(&plain(EdKey::Num3), &bib()),
@@ -1069,15 +1111,15 @@ fn bibliothek_tasten_nur_mit_kachelfokus() {
     }
     // Die Hilfe-Bedingung dieser Zeilen nennt den Fokus.
     for b in BINDINGS.iter().filter(|b| b.gate.need == Need::TileFocused) {
-        assert_eq!(b.scope, Scope::Library, "{:?}", b.chord);
+        assert!(b.scopes.contains(ScopeSet::LIBRARY), "{:?}", b.chord);
         assert!(b.condition_de.contains("fokussiert"), "{:?}", b.chord);
     }
     let anzahl = BINDINGS
         .iter()
         .filter(|b| b.gate.need == Need::TileFocused)
         .count();
-    // Leertaste, 0-9, P/X/U, E, Enter.
-    assert_eq!(anzahl, 16);
+    // Leertaste, 0-9, P/X/U, E, Enter, C (N7).
+    assert_eq!(anzahl, 17);
 }
 
 #[test]
@@ -1109,7 +1151,7 @@ fn konfliktfrei_je_scope() {
                 let befehle: BTreeSet<&str> = BINDINGS
                     .iter()
                     .filter(|b| b.trigger != Trigger::Release && gilt_in(b, view))
-                    .filter(|b| b.chord.matches(key, m))
+                    .filter(|b| b.matches(key, m))
                     .map(|b| b.command)
                     .collect();
                 assert!(befehle.len() <= 1, "{view:?} {key:?} {m:?}: {befehle:?}");
@@ -1133,7 +1175,9 @@ fn hilfe_je_ansicht() {
         "P",
         "X",
         "U",
-        "E oder Enter",
+        "E",
+        "Enter",
+        "C",
         "Esc",
         "Leertaste",
         "Strg+A",
@@ -1192,6 +1236,8 @@ fn tabelle_vollstaendig_bibliothek() {
         cmd::LIBRARY_FLAG_REJECT,
         cmd::LIBRARY_FLAG_NONE,
         cmd::LIBRARY_OPEN_EDITOR,
+        cmd::LIBRARY_LOUPE_OPEN,
+        cmd::LIBRARY_COMPARE_OPEN,
         cmd::LIBRARY_SELECT_ALL,
         cmd::LIBRARY_RESCAN,
         cmd::IMPORT_ADD_FOLDER,
@@ -1204,9 +1250,9 @@ fn tabelle_vollstaendig_bibliothek() {
 }
 
 #[test]
-fn enter_ist_loupe_wird_editor() {
-    // Ruling 12: die vektorgepruefte Zuordnung bleibt (Enter = Lupe), N6
-    // bildet Lupe auf den Editor ab (A21).
+fn enter_ist_lupe() {
+    // Die vektorgepruefte Zuordnung bleibt (Enter = Lupe); N6 bildete sie
+    // auf den Editor ab (Ruling 12, A21), N7 oeffnet die Lupe.
     let enter = KeyInput {
         key: "Enter",
         alt: false,
@@ -1216,7 +1262,7 @@ fn enter_ist_loupe_wird_editor() {
     assert_eq!(library_key_action(&enter), Some(LibraryKeyAction::Loupe));
     assert_eq!(
         key_action(&plain(EdKey::Enter), &bib()),
-        Some(cmd::LIBRARY_OPEN_EDITOR)
+        Some(cmd::LIBRARY_LOUPE_OPEN)
     );
 }
 
@@ -1276,7 +1322,7 @@ fn reserviert_je_scope() {
                 BINDINGS
                     .iter()
                     .filter(|b| gilt_in(b, view))
-                    .all(|b| !b.chord.matches(chord.key, chord.mods)),
+                    .all(|b| !b.matches(chord.key, chord.mods)),
                 "{chord:?} ist in {view:?} reserviert, steht aber in BINDINGS"
             );
             let c = KeyContext { view, ..frei() };
@@ -1349,7 +1395,7 @@ fn strg_e_exportiert_in_beiden_ansichten() {
         .iter()
         .find(|b| b.command == cmd::FILE_EXPORT)
         .expect("Strg+E fehlt in BINDINGS");
-    assert_eq!(b.scope, Scope::Global);
+    assert_eq!(b.scopes, ScopeSet::GLOBAL);
     assert_eq!(b.chord, Chord::ctrl(EdKey::E));
     assert_eq!(key_action(&strg(EdKey::E), &frei()), Some(cmd::FILE_EXPORT));
     assert_eq!(key_action(&strg(EdKey::E), &bib()), Some(cmd::FILE_EXPORT));

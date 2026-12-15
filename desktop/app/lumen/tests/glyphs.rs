@@ -11,7 +11,9 @@ use lumen::session::{Banner, BannerAction, BannerKind, banner_cmd};
 use lumen::ui::ids;
 use lumen::{fonts, strings, ui};
 use lumen_core::adjustments::{ADJUSTMENTS, DESKTOP_ADJUSTMENTS};
-use lumen_core::editor::keys::{RESERVED, Scope, shortcut_table};
+use lumen_core::editor::keys::{
+    RESERVED, Scope, compare_help_rows, library_help_rows, shortcut_table,
+};
 use lumen_core::library::meta::{ColorLabel, ImageFlag, MAX_RATING, rating_text};
 
 /// Symbole und Satzzeichen, die N3/N6 brauchen (Sterne, Markierung, Ablehnen,
@@ -62,6 +64,11 @@ fn texte() -> Vec<String> {
             t.push(r.keys);
             t.push(r.condition.to_string());
         }
+    }
+    // N7: Abschnitte „Bibliothek“ (Web-Zeilen mit Pfeilen) und „Vergleich“.
+    for r in library_help_rows().into_iter().chain(compare_help_rows()) {
+        t.push(r.keys);
+        t.push(r.condition.to_string());
     }
     for (_, chord, grund) in RESERVED {
         t.push(chord.label_de());

@@ -207,8 +207,11 @@ fn ist_root() -> bool {
 
 // ----- Oeffnen -----
 
+/// N6 „Oeffnen per E, Enter, Doppelklick, Knopf“ -> N7 Task 8: Editor per
+/// Knopf und E; Enter (und Doppelklick, `tests/loupe.rs`) oeffnet die Lupe,
+/// aus der E den Editor oeffnet.
 #[test]
-fn oeffnen_per_e_enter_doppelklick_knopf() {
+fn oeffnen_per_e_knopf_enter_lupe() {
     let mut l = bibliothek(12);
     let pruefe = |l: &L, id: i64| {
         assert_eq!(l.a().view(), MainView::Editor, "Bild {id}");
@@ -221,8 +224,6 @@ fn oeffnen_per_e_enter_doppelklick_knopf() {
         );
         assert_eq!(lade_aufrufe(l, id), 1, "load_edit({id})");
     };
-    // Seit N7 Task 4 oeffnet der Doppelklick die Lupe (`tests/loupe.rs`);
-    // Task 8 schreibt diesen Test fuer `E`/Enter neu.
     l.klick_id(&ids::image_edit(ImageId(2)));
     pruefe(&l, 2);
     zurueck(&mut l);
@@ -230,8 +231,16 @@ fn oeffnen_per_e_enter_doppelklick_knopf() {
     l.taste(Key::E, Modifiers::NONE);
     pruefe(&l, 3);
     zurueck(&mut l);
+    // Enter oeffnet die Lupe, nicht den Editor; E in der Lupe dann den
+    // Editor mit dem gezeigten Bild.
     l.klick_kachel(4, Modifiers::NONE);
     l.taste(Key::Enter, Modifiers::NONE);
+    assert_eq!(l.a().view(), MainView::Library);
+    assert_eq!(l.a().loupe().map(|v| v.state.current), Some(4));
+    assert_eq!(lade_aufrufe(&l, 4), 0, "Enter oeffnet keinen Editor");
+    l.taste(Key::E, Modifiers::NONE);
+    l.laufen(2);
+    assert!(!l.a().loupe_is_open(), "Lupe zu");
     pruefe(&l, 4);
     zurueck(&mut l);
     l.klick_id(&ids::image_edit(ImageId(5)));

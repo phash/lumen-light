@@ -254,6 +254,17 @@ impl L {
         step_with_hook(&mut self.h, f);
     }
 
+    /// Ein Textfeld hat den Fokus (wie ein fokussiertes `TextEdit`:
+    /// gespeicherter `TextEditState` + Fokus). Die App hat bis Task 12
+    /// (Preset-Dialog mit Namensfeld) kein eigenes Textfeld; die Sperrlogik
+    /// liest nur `Context::text_edit_focused` (`input::context_from`).
+    pub fn textfeld_fokus(&mut self) {
+        let id = egui::Id::unique("test-textfeld");
+        egui::text_edit::TextEditState::default().store(&self.h.ctx, id);
+        self.h.ctx.memory_mut(|m| m.request_focus(id));
+        assert!(self.h.ctx.text_edit_focused(), "Textfeld fokussiert");
+    }
+
     /// Taste druecken und loslassen (ueber den `raw_input_hook`).
     pub fn taste(&mut self, key: Key, modifiers: Modifiers) {
         for pressed in [true, false] {

@@ -29,7 +29,7 @@ use crate::clock::Millis;
 use crate::loupe::compare::CompareView;
 use crate::loupe::open::WindowEntry;
 use crate::loupe::prefetch;
-use crate::loupe::sharpness::{self, OverlayKey, SharpnessView};
+use crate::loupe::sharpness::{self, OverlayKey, SharpFail, SharpnessView};
 use crate::loupe::ui::{self as loupe_ui, LoupeAction, LoupeModel, ZoomModel};
 use crate::loupe::zoom::{OomStage, TileKey, ZoomView, layout, upscaled_total};
 use crate::loupe::{
@@ -787,10 +787,10 @@ impl<R: Renderer> LumenApp<R> {
                         let s = i.slot;
                         self.renderer.install_sharpness(s, p);
                     }
-                    Ok((None, _, _)) => i.sharp.failed = true,
+                    Ok((None, _, _)) => i.sharp.failed = Some(SharpFail::Measure),
                     Err(e) => {
                         eprintln!("lumen: Schaerfemessung: {e}");
-                        i.sharp.failed = true;
+                        i.sharp.failed = Some(SharpFail::Measure);
                     }
                 }
                 continue;
@@ -815,7 +815,7 @@ impl<R: Renderer> LumenApp<R> {
                     Err(e) => {
                         eprintln!("lumen: Rauschschaetzung: {e}");
                         i.sharp.full = None;
-                        i.sharp.failed = true;
+                        i.sharp.failed = Some(SharpFail::Noise);
                     }
                 }
                 continue;
@@ -2034,7 +2034,7 @@ impl<R: Renderer> LumenApp<R> {
         i.sharp.sent = true;
         if let Err(e) = prep.send(job) {
             eprintln!("lumen: Schaerfemessung: {e}");
-            i.sharp.failed = true;
+            i.sharp.failed = Some(SharpFail::Measure);
         }
     }
 

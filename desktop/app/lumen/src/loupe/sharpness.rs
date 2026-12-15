@@ -140,8 +140,8 @@ pub struct Sharpness {
     pub full: Option<Arc<Rgb16Image>>,
     /// Messauftrag gestellt (hoechstens einer je Bild im Fenster).
     pub sent: bool,
-    /// Messung bzw. sigma-Schaetzung scheiterte.
-    pub failed: bool,
+    /// Messung bzw. sigma-Schaetzung scheiterte (Ursache fuer den Status).
+    pub failed: Option<SharpFail>,
     /// Overlay im Platz des Bildes (wandert mit `swap_slots`).
     pub overlay: Option<OverlayKey>,
     /// Der Overlay-Pass zu `overlay` scheiterte (kein neuer Versuch, bis
@@ -171,18 +171,29 @@ pub fn floor_noise(long_edge: u32) -> NoiseModel {
     }
 }
 
+/// Warum ein Bild keine Schaerfemessung hat (Status-Text je Ursache).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SharpFail {
+    /// Die sigma-Schaetzung auf `Full` scheiterte.
+    Noise,
+    /// Die Messung selbst (GPU) scheiterte bzw. lieferte nichts.
+    Measure,
+}
+
 /// Status `loupe-sharpness-status` eines Bildes bei eingeschalteter
-/// Anzeige: `None` = Overlay da bzw. kommt gleich.
+/// Anzeige: `None` = Overlay da bzw. kommt gleich. Original nicht
+/// dekodierbar bzw. Datei fehlt gewinnt vor den Messfehlern.
 pub fn status(view: SharpnessView, i: &LoupeImage) -> Option<&'static str> {
     if view == SharpnessView::Off || i.sharp.map.is_some() {
         return None;
     }
-    let weg =
-        i.failed.is_some() || i.sharp.failed || matches!(i.reach, Reach::Missing | Reach::Offline);
-    Some(if weg {
-        strings::SHARPNESS_UNAVAILABLE
-    } else {
-        strings::SHARPNESS_MEASURING
+    if i.failed.is_some() || matches!(i.reach, Reach::Missing | Reach::Offline) {
+        return Some(strings::SHARPNESS_UNAVAILABLE);
+    }
+    Some(match i.sharp.failed {
+        Some(SharpFail::Noise) => strings::SHARPNESS_NOISE_FAILED,
+        Some(SharpFail::Measure) => strings::SHARPNESS_MEASURE_FAILED,
+        None => strings::SHARPNESS_MEASURING,
     })
 }
 

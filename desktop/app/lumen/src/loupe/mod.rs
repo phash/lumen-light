@@ -39,7 +39,7 @@ use crate::strings;
 pub use open::{FakeLoupeOpen, LoupeOpenEvent, LoupeOpenPort, LoupeOpener};
 pub use prefetch::{HEAVY_RENDER_MS, NEIGHBOR_SLOTS, PREFETCH_IDLE_MS};
 pub use prep::{LoupePrep, LoupePrepJob};
-pub use sharpness::SharpnessView;
+pub use sharpness::{SharpFail, SharpnessView};
 
 /// Anforderung an die Lupe aus `ui()` bzw. `dispatch` (Menue, Tasten,
 /// Kachel, Leiste). `logic()` (`tick_loupe`) fuehrt sie aus: Plaetze

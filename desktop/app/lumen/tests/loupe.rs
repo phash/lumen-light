@@ -282,7 +282,17 @@ fn menue_ansicht_lupe() {
     assert_eq!(eintrag(&t), Some(("Lupe", true)));
     t.l.klick_id(ids::MENU_VIEW);
     t.l.laufen(1);
-    let p = t.l.h.get_by_label("Lupe").rect().center();
+    // N7 Task 8: der Eintrag zeigt das Kuerzel „Enter“ (Label „Lupe“ +
+    // Kuerzeltext).
+    let p =
+        t.l.h
+            .query(by().predicate(|n| {
+                n.label()
+                    .is_some_and(|l| l.starts_with("Lupe") && l.contains("Enter"))
+            }))
+            .expect("Menueeintrag Lupe")
+            .rect()
+            .center();
     t.l.klick_mit(p, Modifiers::NONE, false);
     t.l.laufen(2);
     // Ohne aktives Bild: das erste der Liste.
@@ -1420,4 +1430,126 @@ fn upload_fehler_ein_versuch_kein_dauerwecken() {
         "kein Dauerwecken nach Render-Fehler: {rest:?} {:?}",
         t.l.h.ctx.repaint_causes()
     );
+}
+
+// ----- Tasten (Task 8) -----
+
+/// Einzeltasten der Lupe: Bewertung, Label, Markierung auf das gezeigte
+/// Bild (mit Auto-Weiter), Pfeile blaettern, Enter/C/? tun nichts.
+#[test]
+fn lupe_tasten_bewerten_und_blaettern() {
+    let mut t = lupe(4);
+    t.l.klick_id(&ids::image_loupe(ImageId(2)));
+    t.l.laufen(2);
+    t.l.fake.clear_calls();
+    t.l.taste(Key::Num4, Modifiers::NONE);
+    t.l.taste(Key::Num6, Modifiers::NONE);
+    t.l.taste(Key::P, Modifiers::SHIFT);
+    let metas: Vec<_> =
+        t.l.fake
+            .calls()
+            .into_iter()
+            .filter_map(|c| match c {
+                Call::SetMeta(ids, p, _) => Some((ids, p)),
+                _ => None,
+            })
+            .collect();
+    assert_eq!(metas.len(), 3, "{metas:?}");
+    assert!(metas.iter().all(|(ids, _)| ids == &vec![ImageId(2)]));
+    assert_eq!(metas[0].1.rating, Some(4));
+    assert_eq!(
+        metas[1].1.color_label,
+        Some(Some(lumen_core::library::meta::ColorLabel::Red))
+    );
+    assert_eq!(
+        metas[2].1.flag,
+        Some(lumen_core::library::meta::ImageFlag::Pick)
+    );
+    assert_eq!(t.aktuell(), Some(2), "ohne Auto-Weiter bleibt das Bild");
+    // Pfeile blaettern, auch bei abgeschalteten Einzeltasten.
+    t.l.taste(Key::ArrowRight, Modifiers::NONE);
+    assert_eq!(t.aktuell(), Some(3));
+    t.l.app()
+        .update_settings(|s| s.single_key_shortcuts = false);
+    t.l.taste(Key::ArrowLeft, Modifiers::NONE);
+    assert_eq!(t.aktuell(), Some(2));
+    t.l.fake.clear_calls();
+    t.l.taste(Key::Num3, Modifiers::NONE);
+    assert!(
+        !t.l.fake
+            .calls()
+            .iter()
+            .any(|c| matches!(c, Call::SetMeta(..))),
+        "Einzeltaste aus"
+    );
+    t.l.app().update_settings(|s| s.single_key_shortcuts = true);
+    // C und ? tun in der Lupe nichts; die Lupe bleibt offen. (Enter
+    // loest wie im Web den fokussierten Knopf aus, hier `loupe-close`;
+    // dass Enter selbst keinen Befehl hat, prueft `keys_library.rs`.)
+    let vorher = t.l.a().dispatch_log().len();
+    t.l.taste(Key::C, Modifiers::NONE);
+    t.l.taste(Key::Questionmark, Modifiers::SHIFT);
+    t.l.taste(Key::F1, Modifiers::NONE);
+    let neu: Vec<&str> = t.l.a().dispatch_log()[vorher..].to_vec();
+    assert!(neu.is_empty(), "{neu:?}");
+    assert!(t.offen());
+    assert!(!t.l.gibt(ids::HELP_DIALOG));
+    // Auto-Weiter: die Taste bewertet und blaettert weiter.
+    t.l.klick_id(ids::LOUPE_AUTO_ADVANCE);
+    t.l.taste(Key::Num2, Modifiers::NONE);
+    assert_eq!(t.aktuell(), Some(3));
+}
+
+/// Esc-Stapel in der Lupe (Builder-Ruling 17): erst der Zoom, dann die
+/// Lupe, dann die Auswahl.
+#[test]
+fn esc_erst_zoom_dann_dialog() {
+    let mut t = lupe(4);
+    t.l.klick_kachel(1, Modifiers::COMMAND);
+    t.l.klick_kachel(3, Modifiers::COMMAND);
+    t.l.laufen(1);
+    assert_eq!(t.l.a().library().selection().len(), 2);
+    t.l.klick_id(&ids::image_loupe(ImageId(2)));
+    t.l.laufen(2);
+    t.antworte_edit(None);
+    t.proxy(2);
+    t.l.taste(Key::Z, Modifiers::NONE);
+    assert!(
+        t.l.a().loupe().is_some_and(|v| v.state.zoom.is_some()),
+        "Z zoomt"
+    );
+    t.l.taste(Key::Escape, Modifiers::NONE);
+    assert!(t.offen(), "Esc verlaesst nur den Zoom");
+    assert!(t.l.a().loupe().is_some_and(|v| v.state.zoom.is_none()));
+    t.l.taste(Key::Escape, Modifiers::NONE);
+    assert!(!t.offen(), "zweites Esc schliesst die Lupe");
+    assert_eq!(t.l.a().library().selection().len(), 2, "Auswahl bleibt");
+    t.l.taste(Key::Escape, Modifiers::NONE);
+    assert!(t.l.a().library().selection().is_empty(), "drittes Esc");
+}
+
+/// Enter auf einer Listenzeile oeffnet die Lupe; Esc gibt den Fokus an die
+/// Zeile zurueck.
+#[test]
+fn enter_aus_liste_fokus_zurueck_zeile() {
+    let mut t = lupe_mit(
+        4,
+        Aufbau {
+            einstellungen: Box::new(|s| {
+                s.library.view = lumen_core::library::view_prefs::LibraryView::List
+            }),
+            ..Aufbau::default()
+        },
+    );
+    let zeile = ids::image_row(ImageId(3));
+    let r = common::by_test_id(&t.l.h, &zeile).rect();
+    t.l.klick_mit(pos2(r.min.x + 120.0, r.center().y), Modifiers::NONE, false);
+    assert_eq!(t.l.fokus_id().as_deref(), Some(zeile.as_str()));
+    t.l.taste(Key::Enter, Modifiers::NONE);
+    t.l.laufen(1);
+    assert_eq!(t.aktuell(), Some(3));
+    t.l.taste(Key::Escape, Modifiers::NONE);
+    t.l.laufen(2);
+    assert!(!t.offen());
+    assert_eq!(t.l.fokus_id().as_deref(), Some(zeile.as_str()));
 }

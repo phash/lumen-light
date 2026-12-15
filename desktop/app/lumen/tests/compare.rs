@@ -450,6 +450,37 @@ fn schreibt_nie_begleitdatei() {
 
 // ----- Schliessen, Fokus, Layout -----
 
+/// Esc-Stapel im Vergleich (Task 8): Esc schliesst den Vergleich, das
+/// naechste Esc hebt die Auswahl auf; andere Tasten als S und Esc tun im
+/// Vergleich nichts.
+#[test]
+fn esc_schliesst() {
+    let mut t = vergleich();
+    t.oeffne_per_knopf();
+    t.l.laufen(2);
+    let vorher = t.l.a().dispatch_log().len();
+    // Ohne Enter: das loest wie im Web den fokussierten Knopf aus.
+    for (k, m) in [
+        (Key::C, Modifiers::NONE),
+        (Key::E, Modifiers::NONE),
+        (Key::Z, Modifiers::NONE),
+        (Key::ArrowRight, Modifiers::NONE),
+        (Key::Questionmark, Modifiers::SHIFT),
+        (Key::A, Modifiers::COMMAND),
+    ] {
+        t.l.taste(k, m);
+    }
+    let neu: Vec<&str> = t.l.a().dispatch_log()[vorher..].to_vec();
+    assert!(neu.is_empty(), "{neu:?}");
+    assert!(t.offen());
+    t.l.taste(Key::Escape, Modifiers::NONE);
+    assert!(!t.offen(), "Esc schliesst den Vergleich");
+    assert_eq!(t.l.a().library().selection().len(), 2, "Auswahl bleibt");
+    t.l.taste(Key::Escape, Modifiers::NONE);
+    assert!(t.l.a().library().selection().is_empty(), "dann die Auswahl");
+    assert_eq!(t.l.ansage(), "Auswahl aufgehoben");
+}
+
 #[test]
 fn esc_schliesst_fokus_zurueck() {
     // Per Knopf: Fokus zurueck auf `compare-open`.
