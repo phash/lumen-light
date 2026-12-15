@@ -13,7 +13,8 @@
 //!   hoechstens 0,01 % der Werte > 1/255 (Software-Adapter 0,1 %) und je
 //!   Kachelkante hoechstens 2.
 //! - Farben: `heatmap_keine_struktur_grau`, `heatmap_skala_monoton`,
-//!   `kanten_aus_keine_farbe`, `kanten_rand_dunkel`.
+//!   `kanten_aus_keine_farbe`, `kanten_rand_dunkel`; Fix-Runde 1:
+//!   `ausserhalb_der_quelle_durchsichtig`, `heatmap_mischt_grau_und_farbe`.
 
 #[path = "common/golden.rs"]
 mod golden;
@@ -509,4 +510,70 @@ fn kanten_rand_dunkel() {
             assert_eq!(px(&ov, src[0], x, y), soll, "Pixel {x},{y}");
         }
     }
+}
+
+#[test]
+fn ausserhalb_der_quelle_durchsichtig() {
+    // 10 Grad ohne Zuschnitt: die Ecken der Ausgabe liegen ausserhalb der
+    // Quelle; Kanten ueberall 255, Heatmap ueberall gueltig.
+    let src = [128u32, 128];
+    let map = karte(
+        src,
+        vec![255; (src[0] * src[1]) as usize],
+        vec![HEAT_HI; 4],
+        [2, 2],
+    );
+    let mut p = neutral();
+    p.geometry.straighten_angle = 10f64.to_radians();
+    let out = output_size(src[0], src[1], &p);
+    let g = &p.geometry;
+    let m = uv_transform_matrix_f64(&g.crop, g.straighten_angle, 1.0);
+    let (u, v) = apply_uv_f64(&m, 0.5 / f64::from(out[0]), 0.5 / f64::from(out[1]));
+    assert!(
+        !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v),
+        "Ecke liegt in der Quelle: {u}, {v}"
+    );
+    let gpu = gpu_fuer_test();
+    let dev = Developer::new_lazy(gpu, OVERLAY_FORMAT);
+    let tex = SharpnessTextures::upload(gpu, &map).expect("upload");
+    for mode in [OverlayMode::Edges, OverlayMode::Heatmap] {
+        let ov = overlay(&dev, &tex, &p, RenderRef::whole(src[0], src[1], out), mode);
+        assert_eq!(px(&ov, out[0], 0, 0), [0, 0, 0, 0], "{mode:?}: Ecke");
+        assert_ne!(
+            px(&ov, out[0], out[0] / 2, out[1] / 2)[3],
+            0,
+            "{mode:?}: Mitte ohne Overlay"
+        );
+    }
+}
+
+#[test]
+fn heatmap_mischt_grau_und_farbe() {
+    // Links gueltig (HEAT_HI), rechts keine Struktur.
+    let src = [2 * HEAT_BLOCK_PX, HEAT_BLOCK_PX];
+    let map = karte(
+        src,
+        vec![0; (src[0] * src[1]) as usize],
+        vec![HEAT_HI, HEAT_NO_STRUCTURE],
+        [2, 1],
+    );
+    let ov = overlay_1zu1(&map, OverlayMode::Heatmap);
+    let y = src[1] / 2;
+    // Aussenkanten: Clamp-to-Edge, nur der eigene Block wirkt.
+    let links = px(&ov, src[0], 0, y);
+    let mitte = px(&ov, src[0], HEAT_BLOCK_PX, y);
+    let rechts = px(&ov, src[0], src[0] - 1, y);
+    assert_eq!(links[3], b(HEAT_ALPHA), "links {links:?}");
+    let g = b(NO_STRUCTURE_GRAY * NO_STRUCTURE_ALPHA);
+    assert_eq!(rechts, [g, g, g, b(NO_STRUCTURE_ALPHA)], "rechts");
+    // Zwischen den Blockmitten: Alpha und Farbe zwischen Grau und cividis.
+    assert!(
+        mitte[3] > rechts[3] && mitte[3] < links[3],
+        "Alpha {mitte:?} nicht zwischen {rechts:?} und {links:?}"
+    );
+    assert!(
+        mitte[1] > rechts[1] && mitte[1] < links[1],
+        "Gruen {mitte:?}"
+    );
+    assert_ne!(mitte[0], mitte[2], "Mitte ist reines Grau: {mitte:?}");
 }

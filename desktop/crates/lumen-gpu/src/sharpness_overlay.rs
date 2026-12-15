@@ -3,7 +3,8 @@
 //!
 //! `SharpnessTextures` haelt die Messung aus `sharpness::measure` als Texturen
 //! (Kanten `R8Unorm` in `edges_size`, Maskenformat aus Task 7a; Heatmap
-//! `R16Float` in `heat_grid`); `with_tile_edges` ersetzt die Kanten fuer eine
+//! `Rg16Float` in `heat_grid`, r = gueltig * t, g = gueltig, Fix-Runde 1
+//! statt `R16Float`); `with_tile_edges` ersetzt die Kanten fuer eine
 //! Zoom-Kachel durch die ungepoolte Maske aus `sharpness::measure_tile`
 //! (Heatmap geteilt). `Developer::render_sharpness_overlay` zeichnet daraus
 //! in einem eigenen Pass `sharpness-overlay` eine RGBA8-Textur in
@@ -24,7 +25,7 @@ use crate::error::GpuError;
 use crate::half::f64_to_half_bits;
 use crate::params::Geo;
 use crate::shader::sharpness_overlay_wgsl;
-use crate::sharpness::SharpnessMap;
+use crate::sharpness::{HEAT_HI, HEAT_LO, SharpnessMap};
 
 /// Kantenfarbe `#33FF66` (sRGB-Bytes).
 pub const EDGE_RGB: [u8; 3] = [0x33, 0xFF, 0x66];
@@ -64,10 +65,13 @@ pub enum OverlayMode {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub(crate) struct OvUniform {
-    /// Kanten-Textur-UV = `xy + uv * zw` (uv = UV der ganzen Quelle).
-    pub edge_win: [f32; 4],
     /// Quellgroesse in Pixeln.
     pub src_px: [f32; 2],
+    /// Ursprung der Kanten-Textur in Quellpixeln (Fenster x, y).
+    pub edge_origin: [f32; 2],
+    /// Kanten-Texel je Quellpixel (`edges_size / Fenstergroesse`; 1 bei der
+    /// Kachelmaske und der ungepoolten Maske).
+    pub edge_scale: [f32; 2],
     /// 1 / Blockgroesse.
     pub inv_block: f32,
     pub _reserve: f32,
@@ -92,7 +96,7 @@ pub struct SharpnessTextures {
 
 impl SharpnessTextures {
     /// Laedt `map` hoch: Kanten `R8Unorm` in `edges_size`, Heatmap
-    /// `R16Float` in `heat_grid`.
+    /// `Rg16Float` in `heat_grid` (`heat_texel`: t auf der CPU, gueltig 0/1).
     pub fn upload(gpu: &Gpu, map: &SharpnessMap) -> Result<SharpnessTextures, GpuError> {
         gpu.check_lost()?;
         let [sw, sh] = map.src_size;
@@ -110,15 +114,19 @@ impl SharpnessTextures {
         let heat_bytes: Vec<u8> = map
             .heat
             .iter()
-            .flat_map(|h| f64_to_half_bits(f64::from(*h)).to_le_bytes())
+            .flat_map(|h| {
+                let (rg, g) = heat_texel(*h);
+                [rg, g].map(|v| f64_to_half_bits(f64::from(v)).to_le_bytes())
+            })
+            .flatten()
             .collect();
         let (heat, heat_view) = textur(
             gpu,
             "sharpness-heat",
             map.heat_grid,
-            wgpu::TextureFormat::R16Float,
+            HEAT_FORMAT,
             &heat_bytes,
-            2,
+            4,
         )?;
         Ok(SharpnessTextures {
             _edges: edges,
@@ -196,18 +204,32 @@ impl SharpnessTextures {
     pub(crate) fn uniform(&self) -> OvUniform {
         let [sw, sh] = self.src_size.map(f64::from);
         let [x, y, w, h] = self.edges_window.map(f64::from);
+        let [ew, eh] = self.edges_size.map(f64::from);
         let b = f64::from(self.block_px);
         OvUniform {
-            edge_win: [
-                (0.0 - x / w) as f32,
-                (0.0 - y / h) as f32,
-                (sw / w) as f32,
-                (sh / h) as f32,
-            ],
             src_px: [sw as f32, sh as f32],
+            edge_origin: [x as f32, y as f32],
+            edge_scale: [(ew / w) as f32, (eh / h) as f32],
             inv_block: (1.0 / b) as f32,
             _reserve: 0.0,
         }
+    }
+}
+
+/// Format der Heatmap-Textur: r = gueltig * t, g = gueltig (Fix-Runde 1,
+/// ein bilinearer Lesezugriff im Shader).
+pub(crate) const HEAT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
+
+/// Heatmap-Texel zu einem Blockwert `h` (Gradient/T): gueltig (`h > 0`) ->
+/// (t, 1) mit t = logarithmische Skala `HEAT_LO..HEAT_HI`, geklemmt auf
+/// 0..1; sonst („keine Struktur“) (0, 0).
+pub(crate) fn heat_texel(h: f32) -> (f32, f32) {
+    if h > 0.0 {
+        let (lo, hi) = (f64::from(HEAT_LO).ln(), f64::from(HEAT_HI).ln());
+        let t = ((f64::from(h).ln() - lo) / (hi - lo)).clamp(0.0, 1.0);
+        (t as f32, 1.0)
+    } else {
+        (0.0, 0.0)
     }
 }
 
@@ -236,12 +258,12 @@ impl OverlayPipelines {
             },
             count: None,
         };
-        // Nur textureLoad, nie gefiltert.
-        let textur = |binding| wgpu::BindGroupLayoutEntry {
+        // Kanten nur textureLoad; Heatmap linear gesampelt (Bindung 2).
+        let textur = |binding, filterable| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
             ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                sample_type: wgpu::TextureSampleType::Float { filterable },
                 view_dimension: wgpu::TextureViewDimension::D2,
                 multisampled: false,
             },
@@ -261,8 +283,14 @@ impl OverlayPipelines {
                     wgpu::ShaderStages::FRAGMENT,
                     std::mem::size_of::<OvUniform>(),
                 ),
-                textur(11),
-                textur(12),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                textur(11, false),
+                textur(12, true),
             ],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {

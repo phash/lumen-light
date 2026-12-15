@@ -2692,6 +2692,10 @@ impl Developer {
                     resource: geo_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
                     binding: 10,
                     resource: ov_buf.as_entire_binding(),
                 },

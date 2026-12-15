@@ -206,7 +206,7 @@ pub fn denoise_wgsl() -> String {
 /// Konstantenblock des Schaerfe-Overlays (`OV_*`) aus den Rust-Konstanten in
 /// `sharpness` und `sharpness_overlay` (eine Quelle fuer Shader und Tests).
 fn overlay_consts() -> String {
-    use crate::sharpness::{EDGE_MIN, EDGE_RAND, HEAT_HI, HEAT_LO};
+    use crate::sharpness::{EDGE_MIN, EDGE_RAND};
     use crate::sharpness_overlay::{
         CIVIDIS, EDGE_RAND_ALPHA, EDGE_RGB, HEAT_ALPHA, NO_STRUCTURE_ALPHA, NO_STRUCTURE_GRAY,
     };
@@ -229,8 +229,6 @@ fn overlay_consts() -> String {
         "const OV_GRAY_ALPHA: f32 = {};\n",
         f(NO_STRUCTURE_ALPHA)
     ));
-    s.push_str(&format!("const OV_LOG_LO: f32 = {};\n", f(HEAT_LO.ln())));
-    s.push_str(&format!("const OV_LOG_HI: f32 = {};\n", f(HEAT_HI.ln())));
     for (i, c) in CIVIDIS.iter().enumerate() {
         s.push_str(&format!("const OV_CIVIDIS_{i}: vec3<f32> = {};\n", v3(*c)));
     }
