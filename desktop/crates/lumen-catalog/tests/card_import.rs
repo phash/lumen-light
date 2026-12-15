@@ -652,7 +652,7 @@ fn keine_lumen_oder_xmp_auf_karte() {
     rest.extend(cat.poll());
     for e in &rest {
         if let CatalogEvent::PendingWrites { sidecar } = e {
-            assert!(sidecar.iter().all(|(i, _, _)| *i != id), "{sidecar:?}");
+            assert!(sidecar.iter().all(|(i, ..)| *i != id), "{sidecar:?}");
         }
     }
     let n: i64 = wert(

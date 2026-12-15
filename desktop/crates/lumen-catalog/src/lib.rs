@@ -27,6 +27,7 @@
 
 use std::path::PathBuf;
 
+pub mod batch;
 pub mod card;
 pub mod card_import;
 mod catalog;
@@ -55,6 +56,7 @@ mod watch;
 mod writer;
 pub mod xmp;
 
+pub use batch::{BatchDbError, BatchOutcome, BatchUndoInfo, UndoError, UndoOutcome};
 pub use card::{CardId, CardInfo, TARGET_ON_CARD_TEXT, TargetError};
 pub use card_import::{CardFile, CardGroup, CardImportPlan, CardScanResult};
 pub use catalog::{Catalog, WriteHold};

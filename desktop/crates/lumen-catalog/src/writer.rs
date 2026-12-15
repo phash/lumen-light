@@ -75,11 +75,15 @@ use std::time::Duration;
 use lumen_core::edit_state::ImageEditState;
 use lumen_core::library::meta::ImageMetaPatch;
 use lumen_core::presets::{PresetBody, default_presets};
+use lumen_core::profile_groups::GroupSet;
 use lumen_core::util::natural::natural_key;
 use lumen_sidecar::DiskState;
 use rusqlite::types::Value;
-use rusqlite::{Connection, ErrorCode, OptionalExtension, params, params_from_iter};
+use rusqlite::{
+    Connection, ErrorCode, OptionalExtension, TransactionBehavior, params, params_from_iter,
+};
 
+use crate::batch::{self, BatchDbError, UndoError};
 use crate::card_import::{self, Candidate, CardStart};
 use crate::db::{self, CatalogLock, CatalogPaths};
 use crate::edit_hash::edit_hash;
@@ -226,11 +230,26 @@ pub(crate) enum CatalogCmd {
         mtime_ns: i64,
         sha: [u8; 32],
     },
-    /// Begleitdatei erfolgreich geschrieben (App, `lumen-io`).
+    /// Begleitdatei erfolgreich geschrieben (App, `lumen-io`), Stand mit
+    /// Revision `revision` (Ruling 10).
     SidecarWritten {
         id: ImageId,
+        revision: i64,
         sig: DiskState,
         saved_at: String,
+    },
+    /// N7 Task 11: Batch-Apply.
+    ApplyBatch {
+        ids: Vec<ImageId>,
+        preset: PresetId,
+        groups: GroupSet,
+        req: u64,
+    },
+    BatchUndoStatus {
+        req: u64,
+    },
+    UndoBatch {
+        req: u64,
     },
     /// Begleitdatei konnte nicht geschrieben werden.
     SidecarFailed(ImageId),
@@ -1007,16 +1026,20 @@ impl Writer {
                     Err(msg) => self.sink.send(CatalogEvent::Error(msg)),
                 }
             }
-            CatalogCmd::SidecarWritten { id, sig, saved_at } => {
-                match self.write(|c, f| {
-                    check_fault(f)?;
-                    Ok(pending::written(c, id, &sig, &saved_at)?)
-                }) {
-                    Ok(true) => self.sink.send(CatalogEvent::ImagesChanged(vec![id])),
-                    Ok(false) => {}
-                    Err(msg) => self.sink.send(CatalogEvent::Error(msg)),
-                }
-            }
+            CatalogCmd::SidecarWritten {
+                id,
+                revision,
+                sig,
+                saved_at,
+            } => self.sidecar_written(id, revision, &sig, &saved_at),
+            CatalogCmd::ApplyBatch {
+                ids,
+                preset,
+                groups,
+                req,
+            } => self.apply_batch(&ids, preset, &groups, req),
+            CatalogCmd::BatchUndoStatus { req } => self.batch_undo_status(req),
+            CatalogCmd::UndoBatch { req } => self.undo_batch(req),
             CatalogCmd::SidecarFailed(id) => {
                 if let Err(msg) = self.write(|c, f| {
                     check_fault(f)?;
@@ -1796,6 +1819,163 @@ impl Writer {
             }
             Ok(false) => {}
             Err(msg) => self.sink.send(CatalogEvent::Error(msg)),
+        }
+    }
+
+    /// Ruling 10: `sidecar_written(id, revision, …)`. Passt die Revision:
+    /// Signatur stempeln, Neuversuch erledigt, SHA-256 im
+    /// Rueckgaengig-Datensatz merken. Sonst nichts stempeln; gibt es die
+    /// Zeile noch (neuere Revision), bleibt bzw. entsteht ein Neuversuch; in
+    /// jedem Fall `SidecarObsolete` (die App loescht die Datei nur bei
+    /// gleicher SHA-256).
+    fn sidecar_written(&mut self, id: ImageId, revision: i64, sig: &DiskState, saved_at: &str) {
+        enum Ergebnis {
+            Gestempelt(bool),
+            Veraltet(Option<PathBuf>),
+        }
+        let r = self.write(|c, f| {
+            check_fault(f)?;
+            let tx = c.unchecked_transaction()?;
+            let aktuell = edits::revision(&tx, id)?;
+            let e = if aktuell == revision && aktuell > 0 {
+                let changed = pending::written(&tx, id, sig, saved_at)?;
+                batch::note_sidecar(&tx, id, revision, &sig.sha256)?;
+                Ergebnis::Gestempelt(changed)
+            } else {
+                if aktuell > 0 {
+                    pending::mark(&tx, id, now_ms())?;
+                }
+                Ergebnis::Veraltet(pending::image_path(&tx, id)?)
+            };
+            tx.commit()?;
+            Ok(e)
+        });
+        match r {
+            Ok(Ergebnis::Gestempelt(true)) => self.sink.send(CatalogEvent::ImagesChanged(vec![id])),
+            Ok(Ergebnis::Gestempelt(false)) => {}
+            Ok(Ergebnis::Veraltet(photo)) => {
+                if let Some(photo) = photo {
+                    self.sink.send(CatalogEvent::SidecarObsolete {
+                        id,
+                        photo,
+                        sha256: sig.sha256,
+                    });
+                }
+            }
+            Err(msg) => self.sink.send(CatalogEvent::Error(msg)),
+        }
+    }
+
+    /// Batch-Schreibvorgang in einer `BEGIN IMMEDIATE`-Transaktion (Commit
+    /// nur bei Erfolg); `CORRUPT_TEXT` setzt die Laufzeit-Beschaedigung.
+    fn batch_tx<T, E>(
+        &mut self,
+        not_open: impl FnOnce(String) -> E,
+        op: impl FnOnce(&Connection) -> Result<T, E>,
+    ) -> Result<T, E>
+    where
+        E: From<rusqlite::Error>,
+    {
+        if self.corrupt.load(Ordering::SeqCst) {
+            return Err(not_open(CORRUPT_TEXT.to_owned()));
+        }
+        let fault = if self.conn.is_some() {
+            self.fault.take()
+        } else {
+            None
+        };
+        let Some(conn) = &self.conn else {
+            return Err(not_open(self.not_open_text()));
+        };
+        let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        check_fault(fault)?;
+        let t = op(&tx)?;
+        tx.commit()?;
+        Ok(t)
+    }
+
+    /// Text eines Batch-Fehlers: bei Beschaedigung einmal `Corrupt`.
+    fn batch_corrupt(&self, text: &str) {
+        if text == CORRUPT_TEXT && !self.corrupt.swap(true, Ordering::SeqCst) {
+            self.sink.send(CatalogEvent::Corrupt);
+        }
+    }
+
+    fn apply_batch(&mut self, ids: &[ImageId], preset: PresetId, groups: &GroupSet, req: u64) {
+        let r = self.batch_tx(BatchDbError::Db, |tx| {
+            batch::apply_batch(tx, ids, preset, groups, now_ms())
+        });
+        match r {
+            Ok(outcome) => {
+                let changed: Vec<ImageId> = outcome.revisions.iter().map(|(i, _)| *i).collect();
+                self.sink.send(CatalogEvent::BatchApplied { req, outcome });
+                if !changed.is_empty() {
+                    self.sink.send(CatalogEvent::ImagesChanged(changed.clone()));
+                    self.retry_pending(&Scope::Images(changed.into_iter().collect()));
+                }
+            }
+            Err(err) => {
+                if let BatchDbError::Db(t) = &err {
+                    self.batch_corrupt(t);
+                }
+                self.sink.send(CatalogEvent::BatchFailed { req, err });
+            }
+        }
+    }
+
+    fn batch_undo_status(&mut self, req: u64) {
+        let r = self.batch_tx(UndoError::Db, |tx| {
+            batch::batch_undo_status(tx).map_err(UndoError::from)
+        });
+        match r {
+            Ok(info) => self.sink.send(CatalogEvent::BatchUndoStatus { req, info }),
+            Err(e) => {
+                if let UndoError::Db(t) = &e {
+                    self.batch_corrupt(t);
+                }
+                self.sink.send(CatalogEvent::Error(e.text()));
+                self.sink
+                    .send(CatalogEvent::BatchUndoStatus { req, info: None });
+            }
+        }
+    }
+
+    fn undo_batch(&mut self, req: u64) {
+        // Pfade der zu loeschenden Begleitdateien in derselben Transaktion.
+        let r = self.batch_tx(UndoError::Db, |tx| {
+            let out = batch::undo_batch(tx, now_ms())?;
+            let mut weg = Vec::with_capacity(out.sidecars_to_delete.len());
+            for (id, sha) in &out.sidecars_to_delete {
+                if let Some(p) = pending::image_path(tx, *id)? {
+                    weg.push((*id, p, *sha));
+                }
+            }
+            Ok((out, weg))
+        });
+        match r {
+            Ok((out, weg)) => {
+                let mut ids: Vec<ImageId> =
+                    out.restored.iter().chain(&out.cleared).copied().collect();
+                ids.sort();
+                self.sink
+                    .send(CatalogEvent::BatchUndone { req, n: ids.len() });
+                if !ids.is_empty() {
+                    self.sink.send(CatalogEvent::ImagesChanged(ids));
+                }
+                if !out.restored.is_empty() {
+                    self.retry_pending(&Scope::Images(out.restored.iter().copied().collect()));
+                }
+                for (id, photo, sha256) in weg {
+                    self.sink
+                        .send(CatalogEvent::SidecarObsolete { id, photo, sha256 });
+                }
+            }
+            Err(err) => {
+                if let UndoError::Db(t) = &err {
+                    self.batch_corrupt(t);
+                }
+                self.sink.send(CatalogEvent::BatchUndoFailed { req, err });
+            }
         }
     }
 

@@ -586,8 +586,9 @@ pub struct LumenApp<R: Renderer> {
     /// Zaehler der Katalog-Edits (N7 Task 10: Revisionskonflikte bis zur
     /// Konfliktbehandlung im Editor, Task 14).
     edit_counters: crate::diag::EditCounters,
-    /// Auftraege aus `CatalogEvent::PendingWrites` -> ID.
-    pending_tickets: HashMap<u64, ImageId>,
+    /// Auftraege aus `CatalogEvent::PendingWrites` -> (ID, Revision des
+    /// Standes, Ruling 10).
+    pending_tickets: HashMap<u64, (ImageId, i64)>,
     /// Groesse und Fingerabdruck geoeffneter Katalog-Fotos (spart beim
     /// Neuversuch liegengebliebener Begleitdateien das Lesen des Fotos).
     known_fp: HashMap<PathBuf, (u64, Fingerprint)>,
@@ -698,8 +699,9 @@ struct CatalogTicket {
 enum UpsertAnswer {
     /// Unterwegs oder wartend.
     Pending,
-    /// `EditStored`: Datei darf gestempelt werden.
-    Stored,
+    /// `EditStored` mit dieser Revision: Datei darf gestempelt werden
+    /// (`sidecar_written` traegt sie, Ruling 10).
+    Stored(i64),
     /// Konflikt oder von einem neueren Stand ersetzt: nie stempeln.
     Never,
 }
@@ -709,6 +711,9 @@ enum UpsertAnswer {
 #[derive(Debug)]
 struct UpsertLane {
     req: u64,
+    /// Erwartete Revision des unterwegs befindlichen `upsert_edit` (Basis
+    /// der eigenen Kette, N7 Task 11).
+    expected: Option<i64>,
     ticket: u64,
     state: Box<ImageEditState>,
     at_ms: i64,
@@ -716,12 +721,15 @@ struct UpsertLane {
 }
 
 /// Ein Stand fuer `upsert_edit`: `at_ms` = Entstehung (= `savedAt` seiner
-/// Datei), `ticket` = sein Autosave-Auftrag.
+/// Datei), `ticket` = sein Autosave-Auftrag. `base` = Revision, auf der er
+/// aufbaut (nur fuer liegengebliebene Staende gesetzt: die erwartete
+/// Revision des gescheiterten Versuchs, N7 Task 11).
 #[derive(Debug)]
 struct PendingUpsert {
     state: Box<ImageEditState>,
     at_ms: i64,
     ticket: u64,
+    base: Option<i64>,
 }
 
 /// Antwort des Writers auf ein `upsert_edit`.
@@ -2128,6 +2136,10 @@ impl<R: Renderer> LumenApp<R> {
                     self.on_pending_writes(sidecar);
                     continue;
                 }
+                CatalogEvent::SidecarObsolete { photo, sha256, .. } => {
+                    self.on_sidecar_obsolete(photo, sha256);
+                    continue;
+                }
                 CatalogEvent::ThumbWanted {
                     id,
                     kind,
@@ -2262,7 +2274,19 @@ impl<R: Renderer> LumenApp<R> {
         revision: i64,
         sidecar: Option<StoredSidecar>,
     ) {
-        // Antwort fuer einen wartenden Export (N8)?
+        // Eigener, vom Katalog noch nicht bestaetigter Stand dieses Bildes
+        // (wartend, unterwegs, liegengeblieben) gilt vor der Antwort: sie
+        // kann ihn ueberholt haben (Review N2). Das gilt nur, solange die
+        // Antwort auf seiner Kette liegt (Revision = seine Basis): hat ein
+        // anderer Schreiber (Batch, „Datei gewinnt“) das Bild seitdem
+        // geaendert, gewinnt der Katalog, der eigene Stand endet als
+        // Konflikt (N7 Task 11).
+        let eigen = self
+            .unconfirmed_on_chain(id, revision)
+            .cloned()
+            .map(Box::new);
+        // Antwort fuer einen wartenden Export (N8)? Gleiche Regel wie der
+        // Editor (Task 10 R2).
         for p in &mut self.export_pending {
             for e in &mut p.entries {
                 if let PendingEntry::Edit { req: r, path } = e
@@ -2271,7 +2295,7 @@ impl<R: Renderer> LumenApp<R> {
                     let path = std::mem::take(path);
                     *e = PendingEntry::Ready(Box::new(ExportItem {
                         path,
-                        catalog: state.map(|st| (st, sidecar)),
+                        catalog: eigen.or(state).map(|st| (st, sidecar)),
                         live: None,
                         state: None,
                     }));
@@ -2279,18 +2303,80 @@ impl<R: Renderer> LumenApp<R> {
                 }
             }
         }
-        // Eigener, vom Katalog noch nicht bestaetigter Stand dieses Bildes
-        // (wartend, unterwegs, liegengeblieben) gilt vor der Antwort: sie
-        // kann ihn ueberholt haben (Review N2). Die Revision folgt mit dessen
-        // `EditStored`.
-        let eigen = self.newest_unconfirmed(id).cloned().map(Box::new);
         if let Some(s) = self.session.as_mut()
             && s.image_id == Some(id)
             && matches!(s.catalog_edit, CatalogEdit::Waiting(r) if r == req)
         {
+            let verloren = eigen.is_none();
             let state = eigen.or(state);
             s.catalog_edit = CatalogEdit::Loaded { state, sidecar };
             s.edit_revision = revision;
+            if verloren {
+                self.drop_unconfirmed(id, revision);
+            }
+        }
+    }
+
+    /// Juengster unbestaetigter eigener Stand von `id`, wenn er auf der
+    /// Katalog-Revision `revision` aufbaut (sonst `None`).
+    fn unconfirmed_on_chain(&self, id: ImageId, revision: i64) -> Option<&ImageEditState> {
+        let base = if let Some(l) = self.upserts.get(&id) {
+            l.expected
+        } else {
+            self.upsert_retry.get(&id)?.base
+        };
+        if base.unwrap_or(0) == revision {
+            self.newest_unconfirmed(id)
+        } else {
+            None
+        }
+    }
+
+    /// Der Katalog hat `id` ausserhalb der eigenen Kette geaendert: wartende
+    /// und liegengebliebene eigene Staende verwerfen (nie stempeln, nie
+    /// senden; gezaehlt als Konflikt). Ein unterwegs befindliches
+    /// `upsert_edit` beantwortet der Writer selbst mit `EditConflict`.
+    fn drop_unconfirmed(&mut self, id: ImageId, revision: i64) {
+        let mut weg = Vec::new();
+        if let Some(l) = self.upserts.get_mut(&id)
+            && let Some(w) = l.waiting.take()
+        {
+            weg.push(w.ticket);
+        }
+        if let Some(p) = self.upsert_retry.remove(&id) {
+            weg.push(p.ticket);
+        }
+        if weg.is_empty() {
+            return;
+        }
+        for t in weg {
+            self.stamp_never(t);
+        }
+        self.on_edit_conflict(id, revision);
+    }
+
+    /// Geparkte Revision von `id` verwerfen, sobald nichts mehr an ihr
+    /// haengt: nicht offen, keine Spur, kein liegengebliebener Stand, kein
+    /// offener Autosave (N7 Task 11, R1).
+    fn unpark_if_idle(&mut self, id: ImageId) {
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.image_id == Some(id))
+            || self.upserts.contains_key(&id)
+            || self.upsert_retry.contains_key(&id)
+        {
+            return;
+        }
+        let arbeit = self.catalog_photos.iter().any(|(photo, cp)| {
+            cp.id == id
+                && self
+                    .autosave
+                    .get(photo)
+                    .is_some_and(|e| e.has_pending_work())
+        });
+        if !arbeit {
+            self.parked_revisions.remove(&id);
         }
     }
 
@@ -2308,7 +2394,7 @@ impl<R: Renderer> LumenApp<R> {
         let expected = match answer {
             UpsertReply::Stored(revision) => {
                 self.on_edit_stored(id, revision);
-                self.stamp_stored(lane.ticket);
+                self.stamp_stored(lane.ticket, revision);
                 Some(revision)
             }
             UpsertReply::Conflict(current) => {
@@ -2318,15 +2404,21 @@ impl<R: Renderer> LumenApp<R> {
             }
             UpsertReply::Failed => {
                 self.edit_counters.failures += 1;
+                // Ein Writer-Fehler aendert die Revision nicht: Basis des
+                // liegengebliebenen Standes = erwartete Revision des Versuchs.
                 let juengster = match lane.waiting {
                     Some(w) => {
                         self.stamp_never(lane.ticket);
-                        w
+                        PendingUpsert {
+                            base: lane.expected,
+                            ..w
+                        }
                     }
                     None => PendingUpsert {
                         state: lane.state,
                         at_ms: lane.at_ms,
                         ticket: lane.ticket,
+                        base: lane.expected,
                     },
                 };
                 self.upsert_retry.insert(id, juengster);
@@ -2335,6 +2427,8 @@ impl<R: Renderer> LumenApp<R> {
         };
         if let Some(w) = lane.waiting {
             self.send_upsert(id, w, expected);
+        } else {
+            self.unpark_if_idle(id);
         }
     }
 
@@ -2369,6 +2463,7 @@ impl<R: Renderer> LumenApp<R> {
             id,
             UpsertLane {
                 req,
+                expected,
                 ticket: p.ticket,
                 state: p.state,
                 at_ms: p.at_ms,
@@ -2415,7 +2510,7 @@ impl<R: Renderer> LumenApp<R> {
 
     /// `upsert_edit` des Auftrags gespeichert: Signatur stempeln, sobald die
     /// Datei geschrieben ist (ggf. sofort).
-    fn stamp_stored(&mut self, ticket: u64) {
+    fn stamp_stored(&mut self, ticket: u64, revision: i64) {
         let Some(t) = self.catalog_tickets.get_mut(&ticket) else {
             return;
         };
@@ -2423,10 +2518,10 @@ impl<R: Renderer> LumenApp<R> {
             Some(disk) => {
                 let t = self.catalog_tickets.remove(&ticket).expect("eben gelesen");
                 if let Some(port) = self.catalog.as_deref() {
-                    port.sidecar_written(t.id, disk, t.saved_at);
+                    port.sidecar_written(t.id, revision, disk, t.saved_at);
                 }
             }
-            None => t.upsert = UpsertAnswer::Stored,
+            None => t.upsert = UpsertAnswer::Stored(revision),
         }
     }
 
@@ -2482,9 +2577,9 @@ impl<R: Renderer> LumenApp<R> {
     /// `lumen-io` mit Foto-Pfad und Katalog-Stand. Das offene Bild und
     /// Bilder mit offener Autosave-Arbeit schreibt der Autosave selbst
     /// (meldet danach `sidecar_written`).
-    fn on_pending_writes(&mut self, list: Vec<(ImageId, PathBuf, ImageEditState)>) {
+    fn on_pending_writes(&mut self, list: Vec<(ImageId, PathBuf, ImageEditState, i64)>) {
         let own = self.catalog.as_deref().map(|p| p.own_writes());
-        for (id, photo, edit_state) in list {
+        for (id, photo, edit_state, revision) in list {
             let offen = self.session.as_ref().is_some_and(|s| s.path == photo);
             let arbeit = self
                 .autosave
@@ -2494,7 +2589,7 @@ impl<R: Renderer> LumenApp<R> {
                 continue;
             }
             let ticket = self.autosave.next_ticket();
-            self.pending_tickets.insert(ticket, id);
+            self.pending_tickets.insert(ticket, (id, revision));
             let known = self.known_fp.get(&photo).copied();
             self.io.send(IoJob::WritePending {
                 ticket,
@@ -2504,6 +2599,22 @@ impl<R: Renderer> LumenApp<R> {
                 own: own.clone(),
             });
         }
+    }
+
+    /// Ruling 10: die Begleitdatei `photo` gehoert zu keinem Katalog-Stand
+    /// mehr; `lumen-io` loescht sie nur bei gleicher SHA-256. Ist das Foto
+    /// offen oder arbeitet sein Autosave noch, schreibt der Autosave die
+    /// Datei ohnehin neu (und erwartet die vorhandene): dann nichts loeschen.
+    fn on_sidecar_obsolete(&mut self, photo: PathBuf, sha256: [u8; 32]) {
+        let offen = self.session.as_ref().is_some_and(|s| s.path == photo);
+        let arbeit = self
+            .autosave
+            .get(&photo)
+            .is_some_and(|e| e.has_pending_work());
+        if offen || arbeit {
+            return;
+        }
+        self.io.send(IoJob::DeleteObsolete { photo, sha256 });
     }
 
     /// Knopf einer Katalog-Seite ausfuehren.
@@ -3789,13 +3900,16 @@ impl<R: Renderer> LumenApp<R> {
             self.folder.follow_name();
         }
         // Revision des alten Katalog-Bildes parken, solange sein Autosave
-        // noch arbeitet (N7 Task 10).
+        // noch arbeitet oder ein eigener Stand unbestaetigt ist (unterwegs,
+        // liegengeblieben; N7 Task 10, Task 11 R1): bis zur Bestaetigung.
         if let Some(old) = self.session.as_ref()
             && let Some(id) = old.image_id
-            && self
+            && (self
                 .autosave
                 .get(&old.path)
                 .is_some_and(|e| e.has_pending_work())
+                || self.upserts.contains_key(&id)
+                || self.upsert_retry.contains_key(&id))
         {
             self.parked_revisions.insert(id, old.edit_revision);
         }
@@ -4914,7 +5028,9 @@ impl<R: Renderer> LumenApp<R> {
                         // Stempeln nur fuer einen gespeicherten Stand (N7
                         // Task 10, Fix 1); sonst nach `EditStored` bzw. nie.
                         Ok(w) => match t.upsert {
-                            UpsertAnswer::Stored => port.sidecar_written(t.id, w.disk, t.saved_at),
+                            UpsertAnswer::Stored(rev) => {
+                                port.sidecar_written(t.id, rev, w.disk, t.saved_at)
+                            }
                             UpsertAnswer::Never => {}
                             UpsertAnswer::Pending => {
                                 t.written = Some(w.disk);
@@ -4932,27 +5048,20 @@ impl<R: Renderer> LumenApp<R> {
                 }
                 if let Some((photo, outcome)) = self.autosave.on_write_result(ticket, result, now) {
                     // Geparkte Revision ohne offene Arbeit faellt weg.
-                    let offen = self.session.as_ref().is_some_and(|s| s.path == photo);
-                    if !offen
-                        && !self
-                            .autosave
-                            .get(&photo)
-                            .is_some_and(|e| e.has_pending_work())
-                        && let Some(cp) = self.catalog_photos.get(&photo)
-                    {
-                        self.parked_revisions.remove(&cp.id);
+                    if let Some(id) = self.catalog_photos.get(&photo).map(|cp| cp.id) {
+                        self.unpark_if_idle(id);
                     }
                     self.on_write_outcome(&photo, outcome);
                 }
             }
             IoResult::Rechecked { photo, loaded } => self.on_recheck(&photo, loaded, now),
             IoResult::PendingWritten { ticket, outcome } => {
-                if let Some(id) = self.pending_tickets.remove(&ticket)
+                if let Some((id, revision)) = self.pending_tickets.remove(&ticket)
                     && let Some(port) = self.catalog.as_deref()
                 {
                     match outcome {
                         PendingOutcome::Written { disk, saved_at } => {
-                            port.sidecar_written(id, disk, saved_at)
+                            port.sidecar_written(id, revision, disk, saved_at)
                         }
                         PendingOutcome::Failed => port.sidecar_failed(id),
                         PendingOutcome::Skipped => {}
@@ -4960,6 +5069,7 @@ impl<R: Renderer> LumenApp<R> {
                 }
             }
             IoResult::Thumb { id, thumb } => self.on_thumb_encoded(id, thumb),
+            IoResult::ObsoleteChecked { .. } => {}
             IoResult::Stat {
                 id,
                 size,
@@ -5489,6 +5599,7 @@ impl<R: Renderer> LumenApp<R> {
                     state: Box::new(o.edit_state.clone()),
                     at_ms: i64::try_from(unix_ms(entstanden)).unwrap_or(i64::MAX),
                     ticket: o.ticket,
+                    base: None,
                 },
             );
         }

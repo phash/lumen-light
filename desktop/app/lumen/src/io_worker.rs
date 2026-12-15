@@ -74,6 +74,11 @@ pub enum IoJob {
         known: Option<(u64, Fingerprint)>,
         own: Option<Arc<OwnWrites>>,
     },
+    /// Veraltete Begleitdatei (N7 Task 11, `CatalogEvent::SidecarObsolete`):
+    /// die Datei neben dem Foto bzw. die eigene Ausweichdatei loeschen, nur
+    /// wenn ihre SHA-256 gleich `sha256` ist (sonst hat sie inzwischen
+    /// jemand neu geschrieben).
+    DeleteObsolete { photo: PathBuf, sha256: [u8; 32] },
     /// Groesse und mtime des Fotos (N6: Fingerabdruck an den Katalog, der
     /// ihn nur zur bekannten Dateiversion uebernimmt).
     Stat {
@@ -106,9 +111,10 @@ impl IoJob {
     /// Foto, dessen Begleitdatei ein eiliger Auftrag liest oder schreibt.
     fn sidecar_photo(&self) -> Option<&Path> {
         match self {
-            IoJob::Load { photo, .. } | IoJob::Write { photo, .. } | IoJob::Recheck(photo) => {
-                Some(photo)
-            }
+            IoJob::Load { photo, .. }
+            | IoJob::Write { photo, .. }
+            | IoJob::Recheck(photo)
+            | IoJob::DeleteObsolete { photo, .. } => Some(photo),
             _ => None,
         }
     }
@@ -161,6 +167,10 @@ impl IoJob {
                 id: *id,
                 thumb: None,
             },
+            IoJob::DeleteObsolete { photo, .. } => IoResult::ObsoleteChecked {
+                photo: photo.clone(),
+                deleted: 0,
+            },
             IoJob::__Panic | IoJob::__Stop => return None,
         })
     }
@@ -191,6 +201,11 @@ pub enum IoResult {
     PendingWritten {
         ticket: u64,
         outcome: PendingOutcome,
+    },
+    /// `DeleteObsolete` erledigt: Zahl der geloeschten Dateien.
+    ObsoleteChecked {
+        photo: PathBuf,
+        deleted: usize,
     },
     Stat {
         id: ImageId,
@@ -455,9 +470,36 @@ fn ausfuehren(job: IoJob, store: &mut SidecarStore, data_dir: Option<&Path>) -> 
             id,
             thumb: raw.encode(),
         },
+        IoJob::DeleteObsolete { photo, sha256 } => {
+            let deleted = loesche_veraltete(&photo, &sha256, data_dir);
+            IoResult::ObsoleteChecked { photo, deleted }
+        }
         IoJob::__Panic => panic!("lumen-io: Testhaken-Panik"),
         IoJob::__Stop => unreachable!("__Stop wird in der Schleife behandelt"),
     }
+}
+
+/// Begleitdatei(en) von `photo` mit genau dieser SHA-256 loeschen (neben
+/// dem Foto, eigene Ausweichdatei). Eine andere Datei (neu geschrieben,
+/// fremd, nicht lesbar) bleibt unberuehrt.
+fn loesche_veraltete(photo: &Path, sha256: &[u8; 32], data_dir: Option<&Path>) -> usize {
+    let mut ziele = vec![lumen_sidecar::beside_path(photo)];
+    if let (Some(dir), Ok(kanonisch)) = (data_dir, std::fs::canonicalize(photo)) {
+        ziele.push(lumen_sidecar::fallback_path(&kanonisch, dir));
+    }
+    let mut n = 0;
+    for p in ziele {
+        let Some(Ok((bytes, _))) =
+            lumen_sidecar::read_regular(&p, lumen_sidecar::MAX_SIDECAR_BYTES)
+        else {
+            continue;
+        };
+        let sha: [u8; 32] = Sha256::digest(&bytes).into();
+        if sha == *sha256 && std::fs::remove_file(&p).is_ok() {
+            n += 1;
+        }
+    }
+    n
 }
 
 /// Einen Auftrag hinter `catch_unwind` ausfuehren und das Ergebnis

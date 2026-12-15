@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use lumen_core::edit_state::ImageEditState;
 use lumen_core::library::meta::ImageMetaPatch;
 use lumen_core::presets::PresetBody;
+use lumen_core::profile_groups::GroupSet;
 use lumen_core::sched::CpuBudget;
 use lumen_sidecar::DiskState;
 use rusqlite::ErrorCode;
@@ -436,10 +437,45 @@ impl Catalog {
         self.send(CatalogCmd::Reconcile(reason));
     }
 
-    /// Die App hat die Begleitdatei geschrieben (`lumen-io`): Signatur und
-    /// `savedAt` merken, Neuversuch erledigt.
-    pub fn sidecar_written(&self, id: ImageId, sig: DiskState, saved_at: String) {
-        self.send(CatalogCmd::SidecarWritten { id, sig, saved_at });
+    /// Die App hat die Begleitdatei des Standes mit Revision `revision`
+    /// geschrieben (`lumen-io`). Ruling 10: passt die Revision, Signatur und
+    /// `savedAt` merken, Neuversuch erledigt, beim Rueckgaengig-Datensatz die
+    /// SHA-256 merken (`new_sidecar_sha256`). Sonst (Zeile weg oder neuere
+    /// Revision) nichts stempeln, bei vorhandener Zeile neuen Neuversuch
+    /// anlegen und `SidecarObsolete` melden.
+    pub fn sidecar_written(&self, id: ImageId, revision: i64, sig: DiskState, saved_at: String) {
+        self.send(CatalogCmd::SidecarWritten {
+            id,
+            revision,
+            sig,
+            saved_at,
+        });
+    }
+
+    /// Preset `preset` mit den Gruppen `groups` auf `ids` anwenden (Spec
+    /// „Batch-Apply“, eine Transaktion, alles oder nichts) →
+    /// `BatchApplied` + `ImagesChanged(ids)` + ggf. `PendingWrites`, sonst
+    /// `BatchFailed` (nichts geschrieben).
+    pub fn apply_batch(&self, ids: Vec<ImageId>, preset: PresetId, groups: GroupSet, req: u64) {
+        self.send(CatalogCmd::ApplyBatch {
+            ids,
+            preset,
+            groups,
+            req,
+        });
+    }
+
+    /// Gibt es eine rueckgaengig zu machende Anwendung? →
+    /// `BatchUndoStatus` (ein ungueltiger Datensatz wird dabei geloescht,
+    /// Ruling 19; ueber den Writer).
+    pub fn batch_undo_status(&self, req: u64) {
+        self.send(CatalogCmd::BatchUndoStatus { req });
+    }
+
+    /// Letzte Anwendung zuruecknehmen → `BatchUndone` + `ImagesChanged` +
+    /// ggf. `PendingWrites`/`SidecarObsolete`, sonst `BatchUndoFailed`.
+    pub fn undo_batch(&self, req: u64) {
+        self.send(CatalogCmd::UndoBatch { req });
     }
 
     /// Die App konnte die Begleitdatei nicht schreiben (ausser „neuere

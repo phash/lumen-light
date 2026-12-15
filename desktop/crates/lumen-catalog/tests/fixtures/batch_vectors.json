@@ -1,0 +1,1399 @@
+{
+ "cases": [
+  {
+   "base": null,
+   "expected": {
+    "adjustments": {
+     "blacks": 0.0,
+     "contrast": 0.2,
+     "exposure": 0.5,
+     "highlightRecovery": 0.0,
+     "highlights": 0.0,
+     "hsl": null,
+     "localContrast": 0.0,
+     "noiseReduction": 0.0,
+     "noiseReductionColor": 0.0,
+     "noiseReductionDetail": 0.5,
+     "processVersion": 2,
+     "saturation": 0.0,
+     "shadows": 0.0,
+     "sharpness": 0.0,
+     "temperature": 0.1,
+     "tint": 0.0,
+     "toneCurve": null,
+     "vibrance": 0.0,
+     "whites": 0.0
+    },
+    "crop": null,
+    "lensCorrection": null,
+    "lensProfileId": null,
+    "manualLensOverride": false,
+    "masks": [],
+    "straightenAngle": 0.0
+   },
+   "groups": [
+    "tone",
+    "color",
+    "hsl",
+    "curve",
+    "detail",
+    "masks"
+   ],
+   "name": "ohne_pv_default_ohne_edit",
+   "preset": {
+    "adjustments": {
+     "blacks": 0.0,
+     "contrast": 0.2,
+     "exposure": 0.5,
+     "highlights": 0.0,
+     "saturation": 0.0,
+     "shadows": 0.0,
+     "temperature": 0.1,
+     "tint": 0.0,
+     "vibrance": 0.0,
+     "whites": 0.0
+    }
+   }
+  },
+  {
+   "base": {
+    "adjustments": {
+     "blacks": 0.0,
+     "contrast": 0.0,
+     "exposure": 1.0,
+     "highlights": 0.0,
+     "processVersion": 2,
+     "saturation": 0.0,
+     "shadows": 0.0,
+     "temperature": 0.3,
+     "tint": 0.0,
+     "vibrance": 0.0,
+     "whites": 0.0
+    },
+    "masks": []
+   },
+   "expected": {
+    "adjustments": {
+     "blacks": 0.0,
+     "contrast": 0.2,
+     "exposure": 0.5,
+     "highlightRecovery": 0.0,
+     "highlights": 0.0,
+     "hsl": null,
+     "localContrast": 0.0,
+     "noiseReduction": 0.0,
+     "noiseReductionColor": 0.0,
+     "noiseReductionDetail": 0.5,
+     "processVersion": 2,
+     "saturation": 0.0,
+     "shadows": 0.0,
+     "sharpness": 0.0,
+     "temperature": 0.1,
+     "tint": 0.0,
+     "toneCurve": null,
+     "vibrance": 0.0,
+     "whites": 0.0
+    },
+    "crop": null,
+    "lensCorrection": null,
+    "lensProfileId": null,
+    "manualLensOverride": false,
+    "masks": [],
+    "straightenAngle": 0.0
+   },
+   "groups": [
+    "tone",
+    "color",
+    "hsl",
+    "curve",
+    "detail",
+    "masks"
+   ],
+   "name": "ohne_pv_default_basis_pv2",
+   "preset": {
+    "adjustments": {
+     "blacks": 0.0,
+     "contrast": 0.2,
+     "exposure": 0.5,
+     "highlights": 0.0,
+     "saturation": 0.0,
+     "shadows": 0.0,
+     "temperature": 0.1,
+     "tint": 0.0,
+     "vibrance": 0.0,
+     "whites": 0.0
+    }
+   }
+  },
+  {
+   "base": {
+    "adjustments": {
+     "blacks": 0.0,
+     "contrast": 0.0,
+     "exposure": -0.4,
+     "highlights": 0.0,
+     "saturation": 0.2,
+     "shadows": 0.0,
+     "temperature": 0.0,
+     "tint": 0.0,
+     "vibrance": 0.0,
+     "whites": 0.0
+    },
+    "masks": []
+   },
+   "expected": {
+    "adjustments": {
+     "blacks": 0.0,
+     "contrast": 0.2,
+     "exposure": 0.5,
+     "highlightRecovery": 0.0,
+     "highlights": 0.0,
+     "hsl": null,
+     "localContrast": 0.0,
+     "noiseReduction": 0.0,
+     "noiseReductionColor": 0.0,
+     "noiseReductionDetail": 0.5,
+     "processVersion": 1,
+     "saturation": 0.0,
+     "shadows": 0.0,
+     "sharpness": 0.0,
+     "temperature": 0.1,
+     "tint": 0.0,
+     "toneCurve": null,
+     "vibrance": 0.0,
+     "whites": 0.0
+    },
+    "crop": null,
+    "lensCorrection": null,
+    "lensProfileId": null,
+    "manualLensOverride": false,
+    "masks": [],
+    "straightenAngle": 0.0
+   },
+   "groups": [
+    "tone",
+    "color",
+    "hsl",
+    "curve",
+    "detail",
+    "masks"
+   ],
+   "name": "ohne_pv_default_basis_ohne_pv",
+   "preset": {
+    "adjustments": {
+     "blacks": 0.0,
+     "contrast": 0.2,
+     "exposure": 0.5,
+     "highlights": 0.0,
+     "saturation": 0.0,
+     "shadows": 0.0,
+     "temperature": 0.1,
+     "tint": 0.0,
+     "vibrance": 0.0,
+     "whites": 0.0
+    }
+   }
+  },
+  {
+   "base": {
+    "adjustments": {
+     "blacks": 0.0,
+     "contrast": 0.4,
+     "exposure": 0.0,
+     "highlights": 0.0,
+     "processVersion": 2,
+     "saturation": 0.0,
+     "shadows": 0.0,
+     "temperature": 0.0,
+     "tint": 0.0,
+     "vibrance": 0.0,
+     "whites": 0.0
+    },
+    "masks": []
+   },
+   "expected": {
+    "adjustments": {
+     "blacks": 0.0,
+     "contrast": 0.0,
+     "exposure": 0.3,
+     "highlightRecovery": 0.0,
+     "highlights": 0.0,
+     "hsl": null,
+     "localContrast": 0.0,
+     "noiseReduction": 0.0,
+     "noiseReductionColor": 0.0,
+     "noiseReductionDetail": 0.5,
+     "processVersion": 1,
+     "saturation": 0.0,
+     "shadows": 0.0,
+     "sharpness": 0.0,
+     "temperature": 0.0,
+     "tint": 0.0,
+     "toneCurve": null,
+     "vibrance": 0.0,
+     "whites": 0.0
+    },
+    "crop": null,
+    "lensCorrection": null,
+    "lensProfileId": null,
+    "manualLensOverride": false,
+    "masks": [],
+    "straightenAngle": 0.0
+   },
+   "groups": [
+    "tone",
+    "color",
+    "hsl",
+    "curve",
+    "detail",
+    "masks"
+   ],
+   "name": "pv1_default_basis_pv2",
+   "preset": {
+    "adjustments": {
+     "blacks": 0.0,
+     "contrast": 0.0,
+     "exposure": 0.3,
+     "highlights": 0.0,
+     "processVersion": 1,
+     "saturation": 0.0,
+     "shadows": 0.0,
+     "temperature": 0.0,
+     "tint": 0.0,
+     "vibrance": 0.0,
+     "whites": 0.0
+    }
+   }
+  },
+  {
+   "base": {
+    "adjustments": {
+     "blacks": 0.0,
+     "contrast": 0.4,
+     "exposure": 0.0,
+     "highlights": 0.0,
+     "processVersion": 2,
+     "saturation": 0.0,
+     "shadows": 0.0,
+     "temperature": 0.5,
+     "tint": 0.0,
+     "vibrance": 0.0,
+     "whites": 0.0
+    },
+    "masks": []
+   },
+   "expected": {
+    "adjustments": {
+     "blacks": 0.0,
+     "contrast": 0.4,
+     "exposure": 0.0,
+     "highlightRecovery": 0.0,
+     "highlights": 0.0,
+     "hsl": null,
+     "localContrast": 0.0,
+     "noiseReduction": 0.0,
+     "noiseReductionColor": 0.0,
+     "noiseReductionDetail": 0.5,
+     "processVersion": 2,
+     "saturation": 0.0,
+     "shadows": 0.0,
+     "sharpness": 0.0,
+     "temperature": -0.2,
+     "tint": 0.1,
+     "toneCurve": null,
+     "vibrance": 0.0,
+     "whites": 0.0
+    },
+    "crop": null,
+    "lensCorrection": null,
+    "lensProfileId": null,
+    "manualLensOverride": false,
+    "masks": [],
+    "straightenAngle": 0.0
+   },
+   "groups": [
+    "color"
+   ],
+   "name": "pv1_nur_color_basis_pv2",
+   "preset": {
+    "adjustments": {
+     "blacks": 0.0,
+     "contrast": 0.0,
+     "exposure": 0.0,
+     "highlights": 0.0,
+     "processVersion": 1,
+     "saturation": 0.0,
+     "shadows": 0.0,
+     "temperature": -0.2,
+     "tint": 0.1,
+     "vibrance": 0.0,
+     "whites": 0.0
+    }
+   }
+  },
+  {
+   "base": {
+    "adjustments": {
+     "blacks": 0.0,
+     "contrast": 0.0,
+     "exposure": 0.3,
+     "highlights": 0.0,
+     "processVersion": 2,
+     "saturation": 0.0,
+     "shadows": 0.0,
+     "temperature": 0.0,
+     "tint": 0.0,
+     "vibrance": 0.0,
+     "whites": 0.0
+    },
+    "crop": {
+     "x0": 0.2,
+     "x1": 0.8,
+     "y0": 0.2,
+     "y1": 0.9
+    },
+    "lensCorrection": {
+     "distortion": -0.1,
+     "tcaB": 0.0,
+     "tcaR": 0.0,
+     "vignette": 0.2
+    },
+    "lensProfileId": "canon-eos-600d-kit-wide",
+    "manualLensOverride": false,
+    "masks": [],
+    "straightenAngle": -0.5
+   },
+   "expected": {
+    "adjustments": {
+     "blacks": 0.0,
+     "contrast": 0.0,
+     "exposure": 0.7,
+     "highlightRecovery": 0.0,
+     "highlights": 0.0,
+     "hsl": null,
+     "localContrast": 0.2,
+     "noiseReduction": 0.3,
+     "noiseReductionColor": 0.0,
+     "noiseReductionDetail": 0.5,
+     "processVersion": 2,
+     "saturation": 0.0,
+     "shadows": 0.0,
+     "sharpness": 0.4,
+     "temperature": 0.0,
+     "tint": 0.0,
+     "toneCurve": {
+      "points": [
+       {
+        "x": 0.0,
+        "y": 0.0
+       },
+       {
+        "x": 0.5,
+        "y": 0.6
+       },
+       {
+        "x": 1.0,
+        "y": 1.0
+       }
+      ]
+     },
+     "vibrance": 0.0,
+     "whites": 0.0
+    },
+    "crop": {
+     "x0": 0.05,
+     "x1": 0.95,
+     "y0": 0.1,
+     "y1": 0.85
+    },
+    "lensCorrection": {
+     "distortion": 0.2,
+     "tcaB": -0.02,
+     "tcaR": 0.01,
+     "vignette": -0.3
+    },
+    "lensProfileId": "canon-eos-600d-kit-wide",
+    "manualLensOverride": true,
+    "masks": [
+     {
+      "localAdj": {
+       "contrast": -0.1,
+       "exposure": 0.25,
+       "saturation": 0.0,
+       "temperature": 0.0
+      },
+      "mask": {
+       "feather": 0.3,
+       "p1": {
+        "u": 0.1,
+        "v": 0.2
+       },
+       "p2": {
+        "u": 0.9,
+        "v": 0.7
+       }
+      },
+      "type": "linear"
+     },
+     {
+      "localAdj": {
+       "contrast": 0.0,
+       "exposure": 0.0,
+       "saturation": 0.2,
+       "temperature": 0.0
+      },
+      "mask": {
+       "center": {
+        "u": 0.3,
+        "v": 0.5
+       },
+       "feather": 0.4,
+       "rx": 0.25,
+       "ry": 0.15
+      },
+      "type": "radial"
+     }
+    ],
+    "straightenAngle": 0.12
+   },
+   "groups": [
+    "tone",
+    "color",
+    "hsl",
+    "curve",
+    "detail",
+    "masks",
+    "crop",
+    "lens"
+   ],
+   "name": "pv2_alle_gruppen_basis_geometrie",
+   "preset": {
+    "adjustments": {
+     "blacks": 0.0,
+     "contrast": 0.0,
+     "exposure": 0.7,
+     "highlights": 0.0,
+     "localContrast": 0.2,
+     "noiseReduction": 0.3,
+     "processVersion": 2,
+     "saturation": 0.0,
+     "shadows": 0.0,
+     "sharpness": 0.4,
+     "temperature": 0.0,
+     "tint": 0.0,
+     "toneCurve": {
+      "points": [
+       {
+        "x": 0,
+        "y": 0
+       },
+       {
+        "x": 0.5,
+        "y": 0.6
+       },
+       {
+        "x": 1,
+        "y": 1
+       }
+      ]
+     },
+     "vibrance": 0.0,
+     "whites": 0.0
+    },
+    "geometry": {
+     "crop": {
+      "x0": 0.05,
+      "x1": 0.95,
+      "y0": 0.1,
+      "y1": 0.85
+     },
+     "lensCorrection": {
+      "distortion": 0.2,
+      "tcaB": -0.02,
+      "tcaR": 0.01,
+      "vignette": -0.3
+     },
+     "lensProfileId": "canon-eos-600d-kit-wide",
+     "manualLensOverride": true,
+     "straightenAngle": 0.12
+    },
+    "masks": [
+     {
+      "localAdj": {
+       "contrast": -0.1,
+       "exposure": 0.25,
+       "saturation": 0.0,
+       "temperature": 0.0
+      },
+      "mask": {
+       "feather": 0.3,
+       "p1": {
+        "u": 0.1,
+        "v": 0.2
+       },
+       "p2": {
+        "u": 0.9,
+        "v": 0.7
+       }
+      },
+      "type": "linear"
+     },
+     {
+      "localAdj": {
+       "contrast": 0.0,
+       "exposure": 0.0,
+       "saturation": 0.2,
+       "temperature": -0.0
+      },
+      "mask": {
+       "center": {
+        "u": 0.3,
+        "v": 0.5
+       },
+       "feather": 0.4,
+       "rx": 0.25,
+       "ry": 0.15
+      },
+      "type": "radial"
+     }
+    ]
+   }
+  },
+  {
+   "base": {
+    "adjustments": {
+     "blacks": 0.0,
+     "contrast": 0.0,
+     "exposure": 0.0,
+     "highlights": 0.0,
+     "processVersion": 2,
+     "saturation": 0.0,
+     "shadows": 0.0,
+     "temperature": 0.25,
+     "tint": 0.0,
+     "vibrance": -0.1,
+     "whites": 0.0
+    },
+    "masks": []
+   },
+   "expected": {
+    "adjustments": {
+     "blacks": 0.0,
+     "contrast": 0.0,
+     "exposure": -0.6,
+     "highlightRecovery": 0.0,
+     "highlights": -0.3,
+     "hsl": null,
+     "localContrast": 0.0,
+     "noiseReduction": 0.0,
+     "noiseReductionColor": 0.0,
+     "noiseReductionDetail": 0.5,
+     "processVersion": 2,
+     "saturation": 0.0,
+     "shadows": 0.0,
+     "sharpness": 0.0,
+     "temperature": 0.25,
+     "tint": 0.0,
+     "toneCurve": null,
+     "vibrance": -0.1,
+     "whites": 0.0
+    },
+    "crop": null,
+    "lensCorrection": null,
+    "lensProfileId": null,
+    "manualLensOverride": false,
+    "masks": [],
+    "straightenAngle": 0.0
+   },
+   "groups": [
+    "tone"
+   ],
+   "name": "nur_tone",
+   "preset": {
+    "adjustments": {
+     "blacks": 0.0,
+     "contrast": 0.0,
+     "exposure": -0.6,
+     "highlights": -0.3,
+     "saturation": 0.0,
+     "shadows": 0.0,
+     "temperature": 0.4,
+     "tint": 0.0,
+     "vibrance": 0.3,
+     "whites": 0.0
+    }
+   }
+  },
+  {
+   "base": {
+    "adjustments": {
+     "blacks": 0.0,
+     "contrast": 0.0,
+     "exposure": 0.1,
+     "highlights": 0.0,
+     "processVersion": 2,
+     "saturation": 0.0,
+     "shadows": 0.0,
+     "temperature": 0.0,
+     "tint": 0.0,
+     "vibrance": 0.0,
+     "whites": 0.0
+    },
+    "masks": [
+     {
+      "localAdj": {
+       "contrast": -0.1,
+       "exposure": 0.5,
+       "saturation": 0.0,
+       "temperature": 0.0
+      },
+      "mask": {
+       "feather": 0.3,
+       "p1": {
+        "u": 0.15000000000000002,
+        "v": 0.2
+       },
+       "p2": {
+        "u": 0.9,
+        "v": 0.6499999999999999
+       }
+      },
+      "type": "linear"
+     },
+     {
+      "localAdj": {
+       "contrast": 0.0,
+       "exposure": 0.0,
+       "saturation": 0.2,
+       "temperature": -0.1
+      },
+      "mask": {
+       "center": {
+        "u": 0.4,
+        "v": 0.5
+       },
+       "feather": 0.4,
+       "rx": 0.25,
+       "ry": 0.2
+      },
+      "type": "radial"
+     }
+    ]
+   },
+   "expected": {
+    "adjustments": {
+     "blacks": 0.0,
+     "contrast": 0.0,
+     "exposure": 0.1,
+     "highlightRecovery": 0.0,
+     "highlights": 0.0,
+     "hsl": null,
+     "localContrast": 0.0,
+     "noiseReduction": 0.0,
+     "noiseReductionColor": 0.0,
+     "noiseReductionDetail": 0.5,
+     "processVersion": 2,
+     "saturation": 0.0,
+     "shadows": 0.0,
+     "sharpness": 0.0,
+     "temperature": 0.0,
+     "tint": 0.0,
+     "toneCurve": null,
+     "vibrance": 0.0,
+     "whites": 0.0
+    },
+    "crop": null,
+    "lensCorrection": null,
+    "lensProfileId": null,
+    "manualLensOverride": false,
+    "masks": [],
+    "straightenAngle": 0.0
+   },
+   "groups": [
+    "masks"
+   ],
+   "name": "nur_masks_preset_ohne_masken",
+   "preset": {
+    "adjustments": {
+     "blacks": 0.0,
+     "contrast": 0.0,
+     "exposure": 0.9,
+     "highlights": 0.0,
+     "saturation": 0.0,
+     "shadows": 0.0,
+     "temperature": 0.0,
+     "tint": 0.0,
+     "vibrance": 0.0,
+     "whites": 0.0
+    }
+   }
+  },
+  {
+   "base": {
+    "adjustments": {
+     "blacks": 0.0,
+     "contrast": 0.0,
+     "exposure": 0.2,
+     "highlights": 0.0,
+     "processVersion": 2,
+     "saturation": 0.0,
+     "shadows": 0.0,
+     "temperature": 0.0,
+     "tint": 0.0,
+     "vibrance": 0.0,
+     "whites": 0.0
+    },
+    "masks": [
+     {
+      "localAdj": {
+       "contrast": 0.0,
+       "exposure": 0.0,
+       "saturation": 0.2,
+       "temperature": -0.2
+      },
+      "mask": {
+       "center": {
+        "u": 0.5,
+        "v": 0.5
+       },
+       "feather": 0.4,
+       "rx": 0.25,
+       "ry": 0.25
+      },
+      "type": "radial"
+     }
+    ]
+   },
+   "expected": {
+    "adjustments": {
+     "blacks": 0.0,
+     "contrast": 0.0,
+     "exposure": 0.2,
+     "highlightRecovery": 0.0,
+     "highlights": 0.0,
+     "hsl": null,
+     "localContrast": 0.0,
+     "noiseReduction": 0.0,
+     "noiseReductionColor": 0.0,
+     "noiseReductionDetail": 0.5,
+     "processVersion": 2,
+     "saturation": 0.0,
+     "shadows": 0.0,
+     "sharpness": 0.0,
+     "temperature": 0.0,
+     "tint": 0.0,
+     "toneCurve": null,
+     "vibrance": 0.0,
+     "whites": 0.0
+    },
+    "crop": null,
+    "lensCorrection": null,
+    "lensProfileId": null,
+    "manualLensOverride": false,
+    "masks": [
+     {
+      "localAdj": {
+       "contrast": -0.1,
+       "exposure": 0.25,
+       "saturation": 0.0,
+       "temperature": 0.0
+      },
+      "mask": {
+       "feather": 0.3,
+       "p1": {
+        "u": 0.1,
+        "v": 0.2
+       },
+       "p2": {
+        "u": 0.9,
+        "v": 0.7
+       }
+      },
+      "type": "linear"
+     },
+     {
+      "localAdj": {
+       "contrast": -0.1,
+       "exposure": 0.5,
+       "saturation": 0.0,
+       "temperature": 0.0
+      },
+      "mask": {
+       "feather": 0.3,
+       "p1": {
+        "u": 0.15000000000000002,
+        "v": 0.2
+       },
+       "p2": {
+        "u": 0.9,
+        "v": 0.6499999999999999
+       }
+      },
+      "type": "linear"
+     },
+     {
+      "localAdj": {
+       "contrast": -0.1,
+       "exposure": 0.75,
+       "saturation": 0.0,
+       "temperature": 0.0
+      },
+      "mask": {
+       "feather": 0.3,
+       "p1": {
+        "u": 0.2,
+        "v": 0.2
+       },
+       "p2": {
+        "u": 0.9,
+        "v": 0.6
+       }
+      },
+      "type": "linear"
+     },
+     {
+      "localAdj": {
+       "contrast": -0.1,
+       "exposure": 1.0,
+       "saturation": 0.0,
+       "temperature": 0.0
+      },
+      "mask": {
+       "feather": 0.3,
+       "p1": {
+        "u": 0.25,
+        "v": 0.2
+       },
+       "p2": {
+        "u": 0.9,
+        "v": 0.5499999999999999
+       }
+      },
+      "type": "linear"
+     },
+     {
+      "localAdj": {
+       "contrast": 0.0,
+       "exposure": 0.0,
+       "saturation": 0.2,
+       "temperature": 0.0
+      },
+      "mask": {
+       "center": {
+        "u": 0.3,
+        "v": 0.5
+       },
+       "feather": 0.4,
+       "rx": 0.25,
+       "ry": 0.15
+      },
+      "type": "radial"
+     },
+     {
+      "localAdj": {
+       "contrast": 0.0,
+       "exposure": 0.0,
+       "saturation": 0.2,
+       "temperature": -0.1
+      },
+      "mask": {
+       "center": {
+        "u": 0.4,
+        "v": 0.5
+       },
+       "feather": 0.4,
+       "rx": 0.25,
+       "ry": 0.2
+      },
+      "type": "radial"
+     },
+     {
+      "localAdj": {
+       "contrast": 0.0,
+       "exposure": 0.0,
+       "saturation": 0.2,
+       "temperature": -0.2
+      },
+      "mask": {
+       "center": {
+        "u": 0.5,
+        "v": 0.5
+       },
+       "feather": 0.4,
+       "rx": 0.25,
+       "ry": 0.25
+      },
+      "type": "radial"
+     },
+     {
+      "localAdj": {
+       "contrast": 0.0,
+       "exposure": 0.0,
+       "saturation": 0.2,
+       "temperature": -0.30000000000000004
+      },
+      "mask": {
+       "center": {
+        "u": 0.6000000000000001,
+        "v": 0.5
+       },
+       "feather": 0.4,
+       "rx": 0.25,
+       "ry": 0.30000000000000004
+      },
+      "type": "radial"
+     }
+    ],
+    "straightenAngle": 0.0
+   },
+   "groups": [
+    "masks"
+   ],
+   "name": "nur_masks_preset_4_plus_4",
+   "preset": {
+    "adjustments": {
+     "blacks": 0.0,
+     "contrast": 0.0,
+     "exposure": 0.0,
+     "highlights": 0.0,
+     "saturation": 0.0,
+     "shadows": 0.0,
+     "temperature": 0.0,
+     "tint": 0.0,
+     "vibrance": 0.0,
+     "whites": 0.0
+    },
+    "masks": [
+     {
+      "localAdj": {
+       "contrast": -0.1,
+       "exposure": 0.25,
+       "saturation": 0.0,
+       "temperature": 0.0
+      },
+      "mask": {
+       "feather": 0.3,
+       "p1": {
+        "u": 0.1,
+        "v": 0.2
+       },
+       "p2": {
+        "u": 0.9,
+        "v": 0.7
+       }
+      },
+      "type": "linear"
+     },
+     {
+      "localAdj": {
+       "contrast": -0.1,
+       "exposure": 0.5,
+       "saturation": 0.0,
+       "temperature": 0.0
+      },
+      "mask": {
+       "feather": 0.3,
+       "p1": {
+        "u": 0.15000000000000002,
+        "v": 0.2
+       },
+       "p2": {
+        "u": 0.9,
+        "v": 0.6499999999999999
+       }
+      },
+      "type": "linear"
+     },
+     {
+      "localAdj": {
+       "contrast": -0.1,
+       "exposure": 0.75,
+       "saturation": 0.0,
+       "temperature": 0.0
+      },
+      "mask": {
+       "feather": 0.3,
+       "p1": {
+        "u": 0.2,
+        "v": 0.2
+       },
+       "p2": {
+        "u": 0.9,
+        "v": 0.6
+       }
+      },
+      "type": "linear"
+     },
+     {
+      "localAdj": {
+       "contrast": -0.1,
+       "exposure": 1.0,
+       "saturation": 0.0,
+       "temperature": 0.0
+      },
+      "mask": {
+       "feather": 0.3,
+       "p1": {
+        "u": 0.25,
+        "v": 0.2
+       },
+       "p2": {
+        "u": 0.9,
+        "v": 0.5499999999999999
+       }
+      },
+      "type": "linear"
+     },
+     {
+      "localAdj": {
+       "contrast": 0.0,
+       "exposure": 0.0,
+       "saturation": 0.2,
+       "temperature": -0.0
+      },
+      "mask": {
+       "center": {
+        "u": 0.3,
+        "v": 0.5
+       },
+       "feather": 0.4,
+       "rx": 0.25,
+       "ry": 0.15
+      },
+      "type": "radial"
+     },
+     {
+      "localAdj": {
+       "contrast": 0.0,
+       "exposure": 0.0,
+       "saturation": 0.2,
+       "temperature": -0.1
+      },
+      "mask": {
+       "center": {
+        "u": 0.4,
+        "v": 0.5
+       },
+       "feather": 0.4,
+       "rx": 0.25,
+       "ry": 0.2
+      },
+      "type": "radial"
+     },
+     {
+      "localAdj": {
+       "contrast": 0.0,
+       "exposure": 0.0,
+       "saturation": 0.2,
+       "temperature": -0.2
+      },
+      "mask": {
+       "center": {
+        "u": 0.5,
+        "v": 0.5
+       },
+       "feather": 0.4,
+       "rx": 0.25,
+       "ry": 0.25
+      },
+      "type": "radial"
+     },
+     {
+      "localAdj": {
+       "contrast": 0.0,
+       "exposure": 0.0,
+       "saturation": 0.2,
+       "temperature": -0.30000000000000004
+      },
+      "mask": {
+       "center": {
+        "u": 0.6000000000000001,
+        "v": 0.5
+       },
+       "feather": 0.4,
+       "rx": 0.25,
+       "ry": 0.30000000000000004
+      },
+      "type": "radial"
+     }
+    ]
+   }
+  },
+  {
+   "base": {
+    "adjustments": {
+     "blacks": 0.0,
+     "contrast": 0.0,
+     "exposure": 0.05,
+     "highlights": 0.0,
+     "hsl": null,
+     "processVersion": 2,
+     "saturation": 0.0,
+     "shadows": 0.0,
+     "temperature": 0.0,
+     "tint": 0.0,
+     "vibrance": 0.0,
+     "whites": 0.0
+    },
+    "masks": []
+   },
+   "expected": {
+    "adjustments": {
+     "blacks": 0.0,
+     "contrast": 0.0,
+     "exposure": 0.0,
+     "highlightRecovery": 0.0,
+     "highlights": 0.0,
+     "hsl": {
+      "hue": {
+       "aqua": 0.0,
+       "blue": 0.25,
+       "green": 0.15000000000000002,
+       "magenta": 0.35000000000000003,
+       "orange": 0.05,
+       "red": 0.0,
+       "violet": 0.0,
+       "yellow": 0.0
+      },
+      "luminance": {
+       "aqua": 0.0,
+       "blue": 0.0,
+       "green": 0.0,
+       "magenta": 0.0,
+       "orange": 0.2,
+       "red": 0.0,
+       "violet": 0.0,
+       "yellow": 0.0
+      },
+      "saturation": {
+       "aqua": 0.0,
+       "blue": -0.1,
+       "green": 0.0,
+       "magenta": 0.0,
+       "orange": 0.0,
+       "red": 0.0,
+       "violet": 0.0,
+       "yellow": 0.0
+      }
+     },
+     "localContrast": 0.0,
+     "noiseReduction": 0.0,
+     "noiseReductionColor": 0.0,
+     "noiseReductionDetail": 0.5,
+     "processVersion": 2,
+     "saturation": 0.0,
+     "shadows": 0.0,
+     "sharpness": 0.0,
+     "temperature": 0.0,
+     "tint": 0.0,
+     "toneCurve": null,
+     "vibrance": 0.15,
+     "whites": 0.0
+    },
+    "crop": null,
+    "lensCorrection": null,
+    "lensProfileId": null,
+    "manualLensOverride": false,
+    "masks": [],
+    "straightenAngle": 0.0
+   },
+   "groups": [
+    "tone",
+    "color",
+    "hsl",
+    "curve",
+    "detail",
+    "masks"
+   ],
+   "name": "default_preset_hsl_basis_ohne_hsl",
+   "preset": {
+    "adjustments": {
+     "blacks": 0.0,
+     "contrast": 0.0,
+     "exposure": 0.0,
+     "highlights": 0.0,
+     "hsl": {
+      "hue": {
+       "aqua": 0.0,
+       "blue": 0.25,
+       "green": 0.15000000000000002,
+       "magenta": 0.35000000000000003,
+       "orange": 0.05,
+       "red": 0.0,
+       "violet": 0.0,
+       "yellow": 0.0
+      },
+      "luminance": {
+       "aqua": 0.0,
+       "blue": 0.0,
+       "green": 0.0,
+       "magenta": 0.0,
+       "orange": 0.2,
+       "red": 0.0,
+       "violet": 0.0,
+       "yellow": 0.0
+      },
+      "saturation": {
+       "aqua": 0.0,
+       "blue": -0.1,
+       "green": 0.0,
+       "magenta": 0.0,
+       "orange": 0.0,
+       "red": 0.0,
+       "violet": 0.0,
+       "yellow": 0.0
+      }
+     },
+     "saturation": 0.0,
+     "shadows": 0.0,
+     "temperature": 0.0,
+     "tint": 0.0,
+     "vibrance": 0.15,
+     "whites": 0.0
+    }
+   }
+  },
+  {
+   "base": {
+    "adjustments": {
+     "blacks": 0.0,
+     "contrast": 0.0,
+     "exposure": 0.3,
+     "highlights": 0.0,
+     "processVersion": 2,
+     "saturation": 0.0,
+     "shadows": 0.0,
+     "temperature": 0.0,
+     "tint": 0.0,
+     "vibrance": 0.0,
+     "whites": 0.0
+    },
+    "crop": {
+     "x0": 0.2,
+     "x1": 0.8,
+     "y0": 0.2,
+     "y1": 0.9
+    },
+    "lensCorrection": {
+     "distortion": -0.1,
+     "tcaB": 0.0,
+     "tcaR": 0.0,
+     "vignette": 0.2
+    },
+    "lensProfileId": "canon-eos-600d-kit-wide",
+    "manualLensOverride": false,
+    "masks": [],
+    "straightenAngle": -0.5
+   },
+   "expected": {
+    "adjustments": {
+     "blacks": 0.0,
+     "contrast": -0.25,
+     "exposure": 0.0,
+     "highlightRecovery": 0.0,
+     "highlights": 0.0,
+     "hsl": null,
+     "localContrast": 0.0,
+     "noiseReduction": 0.0,
+     "noiseReductionColor": 0.0,
+     "noiseReductionDetail": 0.5,
+     "processVersion": 2,
+     "saturation": 0.0,
+     "shadows": 0.0,
+     "sharpness": 0.0,
+     "temperature": 0.0,
+     "tint": 0.0,
+     "toneCurve": null,
+     "vibrance": 0.0,
+     "whites": 0.0
+    },
+    "crop": null,
+    "lensCorrection": null,
+    "lensProfileId": null,
+    "manualLensOverride": false,
+    "masks": [],
+    "straightenAngle": 0.0
+   },
+   "groups": [
+    "tone",
+    "color",
+    "hsl",
+    "curve",
+    "detail",
+    "masks",
+    "crop",
+    "lens"
+   ],
+   "name": "alle_gruppen_preset_ohne_geometrie",
+   "preset": {
+    "adjustments": {
+     "blacks": 0.0,
+     "contrast": -0.25,
+     "exposure": 0.0,
+     "highlights": 0.0,
+     "saturation": 0.0,
+     "shadows": 0.0,
+     "temperature": 0.0,
+     "tint": 0.0,
+     "vibrance": 0.0,
+     "whites": 0.0
+    }
+   }
+  },
+  {
+   "base": null,
+   "expected": {
+    "adjustments": {
+     "blacks": -0.1,
+     "contrast": 0.0,
+     "exposure": 0.0,
+     "highlightRecovery": 0.0,
+     "highlights": 0.0,
+     "hsl": null,
+     "localContrast": 0.0,
+     "noiseReduction": 0.0,
+     "noiseReductionColor": 0.0,
+     "noiseReductionDetail": 0.5,
+     "processVersion": 2,
+     "saturation": 0.2,
+     "shadows": 0.35,
+     "sharpness": 0.0,
+     "temperature": 0.0,
+     "tint": 0.0,
+     "toneCurve": null,
+     "vibrance": 0.0,
+     "whites": 0.0
+    },
+    "crop": null,
+    "lensCorrection": null,
+    "lensProfileId": null,
+    "manualLensOverride": false,
+    "masks": [],
+    "straightenAngle": 0.0
+   },
+   "groups": [
+    "tone",
+    "color",
+    "hsl",
+    "curve",
+    "detail",
+    "masks"
+   ],
+   "name": "default_zwei_bilder_ohne_edit",
+   "preset": {
+    "adjustments": {
+     "blacks": -0.1,
+     "contrast": 0.0,
+     "exposure": 0.0,
+     "highlights": 0.0,
+     "saturation": 0.2,
+     "shadows": 0.35,
+     "temperature": 0.0,
+     "tint": 0.0,
+     "vibrance": 0.0,
+     "whites": 0.0
+    }
+   }
+  }
+ ]
+}

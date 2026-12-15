@@ -1081,3 +1081,45 @@ fn export_zeilen_fehler_wiederholt() {
         }
     }
 }
+
+// ----- N7 Task 11 (R2 aus Task 10) -----
+
+/// Export eines weggeblaetterten Katalogbildes, dessen eigener Stand noch
+/// unbestaetigt liegt (Writer-Fehler): exportiert wird dieser Stand, nicht
+/// die (aeltere) Antwort von `load_edit`, genau wie der Editor beim
+/// erneuten Oeffnen.
+#[test]
+fn export_nimmt_eigenen_unbestaetigten_stand() {
+    let d = TempDir::new("t11-export-eigen");
+    let mut m = mit(3, echte_zeilen(d.path(), &[1, 2, 3]), None);
+    m.l.fake.set_fail_edits(true);
+    im_editor(&mut m.l, 1);
+    m.l.app().set_adjustment(AdjustmentKey::Exposure, 0.7);
+    m.l.laufen(1);
+    // Wechsel schreibt die Datei; `upsert_edit` scheitert, der Stand bleibt
+    // liegen.
+    m.l.app().open_catalog_image(ImageId(2));
+    m.l.laufen(1);
+    antworte_edit(&mut m.l, 2);
+    m.l.warte("Bild 2 bearbeitbar", |l| {
+        l.a().session().and_then(|s| s.image_id) == Some(ImageId(2))
+            && l.a().stage() == Stage::Editable
+    });
+    m.l.warte("upsert 1 gescheitert", |l| {
+        l.a().edit_counters().failures == 1
+    });
+    m.l.app().dispatch(cmd::VIEW_LIBRARY);
+    m.l.laufen(2);
+    auswahl_leeren(&mut m.l);
+    waehle(&mut m.l, &[1]);
+    strg_e(&mut m.l);
+    m.l.klick_id(ids::EXPORT_CONFIRM);
+    m.l.laufen(1);
+    antworte_edit(&mut m.l, 1);
+    m.l.laufen(1);
+    assert_eq!(gestartet(&m.export).len(), 1);
+    let s = m.export.0.lock().unwrap();
+    let item = &s.items[0][0];
+    let (state, _) = item.catalog.as_ref().expect("eigener Stand");
+    assert_eq!(state.adjustments.exposure, 0.7);
+}

@@ -1,6 +1,9 @@
 //! Autosave-Zustandsmaschine (Plan Task 15, Spec „Wann geschrieben wird“,
 //! „Fingerabdruck später prüfen“, „Lesen, Prüfen, Ausnahmen“): rein, mit
-//! Zeitstempeln statt Uhr, ohne Dateien.
+//! Zeitstempeln statt Uhr, ohne Dateien. Ausnahme (N7 Task 11): das
+//! Loeschen veralteter Begleitdateien ueber `lumen-io` mit `FakeCatalog`.
+
+mod common;
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -673,4 +676,46 @@ fn ungueltig_wird_nicht_wiederholt() {
     let (_, o2) = erster_auftrag(&mut a, 140_000, 150_000).expect("neuer Auftrag");
     assert_eq!(ok(&mut a, &o2, 142_000), Some(WriteOutcome::Saved));
     assert_eq!(a.status(), SaveStatus::Idle);
+}
+
+// ----- N7 Task 11: veraltete Begleitdatei (Ruling 10) -----
+
+/// `CatalogEvent::SidecarObsolete`: `lumen-io` loescht die Begleitdatei
+/// neben dem Foto nur, wenn ihre SHA-256 der gemeldeten gleicht; eine
+/// inzwischen geaenderte Datei bleibt unberuehrt.
+#[test]
+fn veraltete_begleitdatei_geloescht_nur_bei_gleicher_sha() {
+    use lumen_catalog::{CatalogEvent, ImageId};
+    use sha2::{Digest, Sha256};
+
+    let d = common::TempDir::new("t11-obsolet");
+    let (a, b) = (d.join("a.jpg"), d.join("b.jpg"));
+    for f in [&a, &b] {
+        std::fs::write(f, b"foto").unwrap();
+    }
+    let (na, nb) = (
+        lumen_sidecar::beside_path(&a),
+        lumen_sidecar::beside_path(&b),
+    );
+    std::fs::write(&na, b"{\"lumenSidecar\": 1, \"a\": 1}").unwrap();
+    std::fs::write(&nb, b"{\"lumenSidecar\": 1, \"b\": 1}").unwrap();
+    let sha_a: [u8; 32] = Sha256::digest(std::fs::read(&na).unwrap()).into();
+    let mut l = common::library::bibliothek(2);
+    // Andere SHA-256 (Datei inzwischen neu geschrieben): bleibt.
+    l.fake.push(CatalogEvent::SidecarObsolete {
+        id: ImageId(2),
+        photo: b.clone(),
+        sha256: [9; 32],
+    });
+    l.fake.push(CatalogEvent::SidecarObsolete {
+        id: ImageId(1),
+        photo: a.clone(),
+        sha256: sha_a,
+    });
+    l.laufen(1);
+    // `lumen-io` arbeitet der Reihe nach: ist a geloescht, ist b geprueft.
+    let pa = na.clone();
+    l.warte("Begleitdatei a geloescht", move |_| !pa.exists());
+    assert!(nb.exists(), "fremder Stand bleibt");
+    assert!(a.exists() && b.exists(), "Fotos bleiben");
 }

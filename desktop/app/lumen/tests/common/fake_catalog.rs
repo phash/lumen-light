@@ -17,6 +17,7 @@ use lumen_catalog::{
 use lumen_core::edit_state::ImageEditState;
 use lumen_core::library::meta::ImageMetaPatch;
 use lumen_core::presets::PresetBody;
+use lumen_core::profile_groups::GroupSet;
 use lumen_core::sched::CpuBudget;
 use lumen_sidecar::DiskState;
 
@@ -48,6 +49,10 @@ pub enum Call {
     Reconcile(ReconcileReason),
     SidecarWritten(ImageId),
     SidecarFailed(ImageId),
+    /// N7 Task 11: (Bilder, Preset, Gruppen, req).
+    ApplyBatch(Vec<ImageId>, PresetId, GroupSet, u64),
+    BatchUndoStatus(u64),
+    UndoBatch(u64),
     StoreThumb(ImageId),
     Want1600(ImageId),
     RebuildThumbs(ThumbScope),
@@ -68,6 +73,7 @@ impl Call {
             Call::LoadEdit(..)
                 | Call::ReadEdit(..)
                 | Call::ListPresets(_)
+                | Call::BatchUndoStatus(_)
                 | Call::Query(..)
                 | Call::FetchRows(..)
                 | Call::DismissCard(_)
@@ -113,6 +119,8 @@ struct Inner {
     fail_edits: bool,
     /// Alle `upsert_edit` samt Stand.
     upserted: Vec<Upserted>,
+    /// `sidecar_written` je (Bild, Revision) (Ruling 10).
+    written_revisions: Vec<(ImageId, i64)>,
 }
 
 /// Geteilter Griff: die App haelt eine Kopie als `Box<dyn CatalogPort>`,
@@ -147,6 +155,7 @@ impl FakeCatalog {
                 auto_edit_answer: true,
                 fail_edits: false,
                 upserted: Vec::new(),
+                written_revisions: Vec::new(),
             })),
         }
     }
@@ -188,6 +197,11 @@ impl FakeCatalog {
     /// Selbst-Antworten als Writer-Fehler (`Error` + `EditFailed`).
     pub fn set_fail_edits(&self, on: bool) {
         self.lock().fail_edits = on;
+    }
+
+    /// Alle `sidecar_written` als (Bild, Revision).
+    pub fn written_revisions(&self) -> Vec<(ImageId, i64)> {
+        self.lock().written_revisions.clone()
     }
 
     /// Alle `upsert_edit`.
@@ -341,8 +355,18 @@ impl CatalogPort for FakeCatalog {
     fn reconcile(&self, reason: ReconcileReason) {
         self.rec(Call::Reconcile(reason));
     }
-    fn sidecar_written(&self, id: ImageId, _sig: DiskState, _saved_at: String) {
+    fn sidecar_written(&self, id: ImageId, revision: i64, _sig: DiskState, _saved_at: String) {
+        self.lock().written_revisions.push((id, revision));
         self.rec(Call::SidecarWritten(id));
+    }
+    fn apply_batch(&self, ids: Vec<ImageId>, preset: PresetId, groups: GroupSet, req: u64) {
+        self.rec(Call::ApplyBatch(ids, preset, groups, req));
+    }
+    fn batch_undo_status(&self, req: u64) {
+        self.rec(Call::BatchUndoStatus(req));
+    }
+    fn undo_batch(&self, req: u64) {
+        self.rec(Call::UndoBatch(req));
     }
     fn sidecar_failed(&self, id: ImageId) {
         self.rec(Call::SidecarFailed(id));

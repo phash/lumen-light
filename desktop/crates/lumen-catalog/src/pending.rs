@@ -19,6 +19,7 @@
 //! (`xmp::run_write`); offline bleiben sie liegen und laufen, sobald das
 //! Volume zurueck ist. Ausschalten loescht alle (A74).
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use lumen_core::edit_state::ImageEditState;
@@ -55,17 +56,24 @@ pub(crate) enum Scope {
     All,
     Volumes(Vec<VolumeId>),
     Subtree(VolumeId, String),
+    /// Nur diese Bilder (N7 Task 11: nach Batch und Rueckgaengig).
+    Images(HashSet<ImageId>),
 }
 
 impl Scope {
-    fn covers(&self, volume: VolumeId, rel: &str) -> bool {
+    fn covers(&self, id: ImageId, volume: VolumeId, rel: &str) -> bool {
         match self {
             Scope::All => true,
             Scope::Volumes(v) => v.contains(&volume),
             Scope::Subtree(v, top) => *v == volume && under(rel, top),
+            Scope::Images(ids) => ids.contains(&id),
         }
     }
 }
+
+/// Ein liegengebliebener Begleitdatei-Auftrag: Bild, Foto-Pfad, Katalog-
+/// Stand und dessen Revision (Ruling 10, `Catalog::sidecar_written`).
+pub type PendingSidecar = (ImageId, PathBuf, ImageEditState, i64);
 
 /// Darf fuer dieses Bild ein Eintrag entstehen? (`None` = Bild unbekannt.)
 fn eligible(conn: &Connection, id: ImageId) -> rusqlite::Result<bool> {
@@ -116,14 +124,14 @@ pub(crate) fn clear(conn: &Connection, id: ImageId) -> rusqlite::Result<()> {
 }
 
 /// Erfolgreich geschrieben (`Catalog::sidecar_written`): Signatur merken,
-/// Eintrag weg, `sidecar_state='ok'`. `true` = Zustand geaendert.
+/// Eintrag weg, `sidecar_state='ok'` (in der Transaktion des Aufrufers).
+/// `true` = Zustand geaendert.
 pub(crate) fn written(
-    conn: &Connection,
+    tx: &Connection,
     id: ImageId,
     sig: &DiskState,
     saved_at: &str,
 ) -> rusqlite::Result<bool> {
-    let tx = conn.unchecked_transaction()?;
     let mtime = sig.mtime.and_then(|t| {
         t.duration_since(std::time::UNIX_EPOCH)
             .ok()
@@ -140,14 +148,13 @@ pub(crate) fn written(
         mtime,
         &sig.sha256[..]
     ])?;
-    clear(&tx, id)?;
+    clear(tx, id)?;
     let changed = tx
         .prepare_cached(
             "UPDATE images SET sidecar_state = 'ok' WHERE id = ?1 AND sidecar_state <> 'ok'",
         )?
         .execute([id.0])?
         > 0;
-    tx.commit()?;
     Ok(changed)
 }
 
@@ -178,14 +185,15 @@ pub(crate) fn image_path(conn: &Connection, id: ImageId) -> rusqlite::Result<Opt
 }
 
 /// Neuversuch: Eintraege im Bereich auf eingehaengten Volumes (ohne
-/// fehlende Fotos) mit Pfad und Katalog-Stand; zaehlt ihre Versuche hoch.
+/// fehlende Fotos) mit Pfad, Katalog-Stand und dessen Revision; zaehlt ihre
+/// Versuche hoch.
 /// Eintraege, die nie geschrieben werden duerfen (Karte, neuere/unlesbare
 /// Datei, keine Bearbeitung mehr), werden entfernt.
 pub(crate) fn retry(
     conn: &Connection,
     scope: &Scope,
     online: &dyn Fn(VolumeId) -> bool,
-) -> rusqlite::Result<Vec<(ImageId, PathBuf, ImageEditState)>> {
+) -> rusqlite::Result<Vec<PendingSidecar>> {
     struct Row {
         id: ImageId,
         volume: VolumeId,
@@ -195,11 +203,12 @@ pub(crate) fn retry(
         path: PathBuf,
         rel: String,
         json: Option<String>,
+        revision: Option<i64>,
     }
     let rows: Vec<Row> = conn
         .prepare_cached(
             "SELECT p.image_id, v.id, v.is_card, i.sidecar_state, i.missing, v.last_mount_path,
-                    f.rel_path, i.file_name, e.state_json
+                    f.rel_path, i.file_name, e.state_json, e.revision
              FROM pending_writes p JOIN images i ON i.id = p.image_id
              JOIN folders f ON f.id = i.folder_id JOIN volumes v ON v.id = f.volume_id
              LEFT JOIN edits e ON e.image_id = p.image_id
@@ -220,6 +229,7 @@ pub(crate) fn retry(
                 path,
                 rel,
                 json: r.get(8)?,
+                revision: r.get(9)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -235,14 +245,14 @@ pub(crate) fn retry(
             clear(&tx, row.id)?;
             continue;
         };
-        if !scope.covers(row.volume, &row.rel) || !online(row.volume) || row.missing {
+        if !scope.covers(row.id, row.volume, &row.rel) || !online(row.volume) || row.missing {
             continue;
         }
         tx.prepare_cached(
             "UPDATE pending_writes SET attempts = attempts + 1 WHERE image_id = ?1 AND kind = 'sidecar'",
         )?
         .execute([row.id.0])?;
-        out.push((row.id, row.path, state));
+        out.push((row.id, row.path, state, row.revision.unwrap_or(0)));
     }
     tx.commit()?;
     Ok(out)

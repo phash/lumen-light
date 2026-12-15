@@ -215,7 +215,7 @@ fn bearbeitung_laden_mit_signatur() {
         mtime: Some(mtime),
         sha256: [7; 32],
     };
-    cat.sidecar_written(ids[0], sig, "2026-12-06T10:00:00.000Z".to_owned());
+    cat.sidecar_written(ids[0], 1, sig, "2026-12-06T10:00:00.000Z".to_owned());
     cat.load_edit(ids[0], 3);
     assert_eq!(
         geladen_signatur(&cat, &mut ev, 3),

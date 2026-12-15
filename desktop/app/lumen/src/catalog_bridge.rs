@@ -26,6 +26,7 @@ use lumen_catalog::{
 use lumen_core::edit_state::ImageEditState;
 use lumen_core::library::meta::ImageMetaPatch;
 use lumen_core::presets::PresetBody;
+use lumen_core::profile_groups::GroupSet;
 use lumen_core::sched::CpuBudget;
 use lumen_sidecar::DiskState;
 
@@ -70,7 +71,15 @@ pub trait CatalogPort {
     fn take_fingerprint(&self, id: ImageId, size: u64, mtime_ns: i64, sha: [u8; 32]);
     fn own_writes(&self) -> Arc<OwnWrites>;
     fn reconcile(&self, reason: ReconcileReason);
-    fn sidecar_written(&self, id: ImageId, sig: DiskState, saved_at: String);
+    /// Begleitdatei des Standes mit Revision `revision` geschrieben
+    /// (Ruling 10; veraltet → `SidecarObsolete`).
+    fn sidecar_written(&self, id: ImageId, revision: i64, sig: DiskState, saved_at: String);
+    /// N7 Task 11: Preset auf `ids` anwenden → `BatchApplied`/`BatchFailed`.
+    fn apply_batch(&self, ids: Vec<ImageId>, preset: PresetId, groups: GroupSet, req: u64);
+    /// → `BatchUndoStatus`.
+    fn batch_undo_status(&self, req: u64);
+    /// → `BatchUndone`/`BatchUndoFailed`.
+    fn undo_batch(&self, req: u64);
     fn sidecar_failed(&self, id: ImageId);
     fn store_thumb(&self, id: ImageId, t: RenderedThumb);
     fn want_1600(&self, id: ImageId);
@@ -167,8 +176,17 @@ impl CatalogPort for Catalog {
     fn reconcile(&self, reason: ReconcileReason) {
         Catalog::reconcile(self, reason);
     }
-    fn sidecar_written(&self, id: ImageId, sig: DiskState, saved_at: String) {
-        Catalog::sidecar_written(self, id, sig, saved_at);
+    fn sidecar_written(&self, id: ImageId, revision: i64, sig: DiskState, saved_at: String) {
+        Catalog::sidecar_written(self, id, revision, sig, saved_at);
+    }
+    fn apply_batch(&self, ids: Vec<ImageId>, preset: PresetId, groups: GroupSet, req: u64) {
+        Catalog::apply_batch(self, ids, preset, groups, req);
+    }
+    fn batch_undo_status(&self, req: u64) {
+        Catalog::batch_undo_status(self, req);
+    }
+    fn undo_batch(&self, req: u64) {
+        Catalog::undo_batch(self, req);
     }
     fn sidecar_failed(&self, id: ImageId) {
         Catalog::sidecar_failed(self, id);

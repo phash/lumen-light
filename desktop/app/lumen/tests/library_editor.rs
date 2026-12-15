@@ -695,6 +695,8 @@ fn zwei_autosaves_vor_editstored_ohne_konflikt() {
     l.laufen(2);
     assert_eq!(revision_offen(&l), 5);
     assert_eq!(stempel(&l), 1);
+    // Ruling 10: gestempelt mit der Revision der Bestaetigung.
+    assert_eq!(l.fake.written_revisions(), vec![(ImageId(1), 5)]);
     assert_eq!(l.a().edit_counters().conflicts, 0);
     assert_eq!(upserts(&l), 2);
 }
@@ -1295,12 +1297,14 @@ fn pending_writes_schreibt_ueber_io() {
     jpeg(&foto);
     let mut l = bibliothek(2);
     l.fake.push(CatalogEvent::PendingWrites {
-        sidecar: vec![(ImageId(7), foto.clone(), stand(0.6))],
+        sidecar: vec![(ImageId(7), foto.clone(), stand(0.6), 7)],
     });
     l.laufen(1);
     l.warte("sidecar_written", |l| {
         l.fake.count(|c| *c == Call::SidecarWritten(ImageId(7))) == 1
     });
+    // Ruling 10: die Revision des Auftrags geht mit zurueck.
+    assert_eq!(l.fake.written_revisions(), vec![(ImageId(7), 7)]);
     let neben = beside_path(&foto);
     assert_eq!(belichtung_in(&neben), 0.6);
     let v = gelesen(&neben);
@@ -1343,8 +1347,8 @@ fn pending_writes_defekte_datei_unberuehrt() {
     // entschieden.
     l.fake.push(CatalogEvent::PendingWrites {
         sidecar: vec![
-            (ImageId(7), kaputt.clone(), stand(0.6)),
-            (ImageId(8), gut.clone(), stand(0.4)),
+            (ImageId(7), kaputt.clone(), stand(0.6), 1),
+            (ImageId(8), gut.clone(), stand(0.4), 1),
         ],
     });
     l.laufen(1);
@@ -1456,4 +1460,191 @@ fn start_nach_neustart_oeffnet_katalogbild() {
             .iter()
             .any(|c| matches!(c, Call::LoadEdit(ImageId(3), _)))
     );
+}
+
+// ----- N7 Task 11: Batch und Upsert-Warteschlange, R1 -----
+
+/// N7 Task 11 (R1 aus Task 10): ein liegengebliebener Stand eines
+/// weggeblaetterten Bildes behaelt seine Revision bis zur Bestaetigung;
+/// der Neuversuch geht mit ihr raus (nicht mit `None` = sicherer Konflikt).
+#[test]
+fn wiederholung_nach_wegblaettern_behaelt_revision() {
+    let d = TempDir::new("t11-r1");
+    let z = echte_zeilen(d.path(), &[1, 2]);
+    let neben = beside_path(&z[&1].path);
+    let mut l = bibliothek_ids(
+        vec![ImageId(1), ImageId(2)],
+        Aufbau {
+            zeilen: z,
+            ..Aufbau::default()
+        },
+    );
+    l.fake.set_fail_edits(true);
+    l.app().open_catalog_image(ImageId(1));
+    l.laufen(1);
+    antworte_edit(&mut l, 1, Some(stand(0.1)), 3);
+    warte_offen(&mut l, 1);
+    warte_fingerabdruck(&mut l);
+    speichern_bis_datei(&mut l, &neben, 0.5);
+    assert_eq!(l.a().edit_counters().failures, 1);
+    // Wegblaettern: die Datei ist geschrieben, nur der Katalog fehlt.
+    l.app().open_catalog_image(ImageId(2));
+    l.laufen(1);
+    antworte_edit(&mut l, 2, None, 0);
+    warte_offen(&mut l, 2);
+    l.laufen(2);
+    l.fake.set_fail_edits(false);
+    l.schritt(|i| i.events.push(egui::Event::WindowFocused(true)));
+    l.laufen(2);
+    let u = l.fake.upserted();
+    let letzter = u.iter().rev().find(|u| u.id == ImageId(1)).unwrap();
+    assert_eq!(u.iter().filter(|u| u.id == ImageId(1)).count(), 2);
+    assert_eq!(letzter.state.adjustments.exposure, 0.5);
+    assert_eq!(letzter.expected, Some(3), "Revision bis zur Bestaetigung");
+    assert_eq!(l.a().edit_counters().conflicts, 0);
+}
+
+/// N7 Task 11: zwischen eigenem bestaetigten und eigenem unterwegs
+/// befindlichem Stand hat ein Batch das Bild geaendert. Beim erneuten
+/// Oeffnen gewinnt der Katalog (Revision passt nicht zur Kette des eigenen
+/// Standes): der Editor zeigt den Batch-Stand, der eigene Stand endet als
+/// gezaehlter Konflikt und ueberschreibt den Batch nie.
+#[test]
+fn batch_zwischen_eigenen_staenden_gewinnt_katalog() {
+    let d = TempDir::new("t11-batch-spur");
+    let z = echte_zeilen(d.path(), &[1, 2]);
+    let neben = beside_path(&z[&1].path);
+    let mut l = bibliothek_ids(
+        vec![ImageId(1), ImageId(2)],
+        Aufbau {
+            zeilen: z,
+            ..Aufbau::default()
+        },
+    );
+    offen_rev3_blockiert(&mut l);
+    speichern_bis_datei(&mut l, &neben, 0.5);
+    let (_, req1) = letztes_upsert(&l);
+    l.app().set_adjustment(AdjustmentKey::Exposure, 0.7);
+    l.laufen(1);
+    l.app().open_catalog_image(ImageId(2));
+    l.laufen(1);
+    antworte_edit(&mut l, 2, None, 0);
+    warte_offen(&mut l, 2);
+    let n = neben.clone();
+    l.warte("Datei 0.7", move |_| belichtung_in(&n) == 0.7);
+    l.laufen(2);
+    // Zurueck: upsert 1 gespeichert (4), der wartende Stand geht mit 4 raus;
+    // danach (Batch: 5) beantwortet der Writer `load_edit`.
+    l.app().open_catalog_image(ImageId(1));
+    l.laufen(1);
+    l.fake.push(CatalogEvent::EditStored {
+        req: req1,
+        id: ImageId(1),
+        revision: 4,
+        edit_hash: [0; 32],
+    });
+    l.laufen(1);
+    assert_eq!(upserts(&l), 2);
+    let (erwartet, req2) = letztes_upsert(&l);
+    assert_eq!(erwartet, Some(4));
+    antworte_edit(&mut l, 1, Some(stand(-1.0)), 5);
+    warte_offen(&mut l, 1);
+    assert_eq!(belichtung(&l), -1.0, "Batch-Stand, nicht der eigene");
+    assert_eq!(revision_offen(&l), 5);
+    l.fake.push(CatalogEvent::EditConflict {
+        req: req2,
+        id: ImageId(1),
+        current_revision: 5,
+    });
+    l.laufen(2);
+    assert_eq!(l.a().edit_counters().conflicts, 1);
+    assert_eq!(revision_offen(&l), 5);
+    assert_eq!(belichtung(&l), -1.0);
+    assert_eq!(
+        upserts(&l),
+        2,
+        "kein weiterer Versuch: {:?}",
+        l.fake.calls()
+    );
+}
+
+/// N7 Task 11: ein liegengebliebener eigener Stand (Writer-Fehler, Basis
+/// Revision 3) trifft beim erneuten Oeffnen auf Revision 4 (Batch): der
+/// Katalog gewinnt, der eigene Stand wird verworfen und gezaehlt, der
+/// naechste Ausloeser sendet ihn nicht mehr.
+#[test]
+fn liegengebliebener_stand_verliert_gegen_batch() {
+    let d = TempDir::new("t11-batch-retry");
+    let z = echte_zeilen(d.path(), &[1, 2]);
+    let neben = beside_path(&z[&1].path);
+    let mut l = bibliothek_ids(
+        vec![ImageId(1), ImageId(2)],
+        Aufbau {
+            zeilen: z,
+            ..Aufbau::default()
+        },
+    );
+    l.fake.set_fail_edits(true);
+    l.app().open_catalog_image(ImageId(1));
+    l.laufen(1);
+    antworte_edit(&mut l, 1, Some(stand(0.1)), 3);
+    warte_offen(&mut l, 1);
+    warte_fingerabdruck(&mut l);
+    speichern_bis_datei(&mut l, &neben, 0.5);
+    assert_eq!(upserts(&l), 1);
+    l.app().open_catalog_image(ImageId(2));
+    l.laufen(1);
+    antworte_edit(&mut l, 2, None, 0);
+    warte_offen(&mut l, 2);
+    l.app().open_catalog_image(ImageId(1));
+    l.laufen(1);
+    antworte_edit(&mut l, 1, Some(stand(-1.0)), 4);
+    warte_offen(&mut l, 1);
+    assert_eq!(belichtung(&l), -1.0);
+    assert_eq!(revision_offen(&l), 4);
+    assert_eq!(l.a().edit_counters().conflicts, 1);
+    l.fake.set_fail_edits(false);
+    l.schritt(|i| i.events.push(egui::Event::WindowFocused(true)));
+    l.laufen(2);
+    assert_eq!(upserts(&l), 1, "verworfen: {:?}", l.fake.calls());
+}
+
+/// N7 Task 11: ohne Batch dazwischen gewinnt der liegengebliebene eigene
+/// Stand weiter (Revision = seine Basis) und geht beim Ausloeser mit ihr raus.
+#[test]
+fn liegengebliebener_stand_gewinnt_ohne_batch() {
+    let d = TempDir::new("t11-retry-gleich");
+    let z = echte_zeilen(d.path(), &[1, 2]);
+    let neben = beside_path(&z[&1].path);
+    let mut l = bibliothek_ids(
+        vec![ImageId(1), ImageId(2)],
+        Aufbau {
+            zeilen: z,
+            ..Aufbau::default()
+        },
+    );
+    l.fake.set_fail_edits(true);
+    l.app().open_catalog_image(ImageId(1));
+    l.laufen(1);
+    antworte_edit(&mut l, 1, Some(stand(0.1)), 3);
+    warte_offen(&mut l, 1);
+    warte_fingerabdruck(&mut l);
+    speichern_bis_datei(&mut l, &neben, 0.5);
+    l.app().open_catalog_image(ImageId(2));
+    l.laufen(1);
+    antworte_edit(&mut l, 2, None, 0);
+    warte_offen(&mut l, 2);
+    l.app().open_catalog_image(ImageId(1));
+    l.laufen(1);
+    antworte_edit(&mut l, 1, Some(stand(0.1)), 3);
+    warte_offen(&mut l, 1);
+    assert_eq!(belichtung(&l), 0.5, "eigener Stand");
+    l.fake.set_fail_edits(false);
+    l.schritt(|i| i.events.push(egui::Event::WindowFocused(true)));
+    l.laufen(2);
+    let u = l.fake.upserted();
+    assert_eq!(u.len(), 2);
+    assert_eq!(u[1].expected, Some(3));
+    assert_eq!(u[1].state.adjustments.exposure, 0.5);
+    assert_eq!(l.a().edit_counters().conflicts, 0);
 }

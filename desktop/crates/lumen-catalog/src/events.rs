@@ -9,6 +9,7 @@ use lumen_core::edit_state::ImageEditState;
 
 use crate::Notify;
 use crate::OpenError;
+use crate::batch::{BatchDbError, BatchOutcome, BatchUndoInfo, UndoError};
 use crate::card::{CardId, CardInfo};
 use crate::card_import::CardScanResult;
 use crate::db::OpenInfo;
@@ -177,10 +178,49 @@ pub enum CatalogEvent {
         missing: u64,
     },
     /// Liegengebliebene Begleitdateien (Neuversuch nach Start, Volume
-    /// online, `reconcile`): Bild, Foto-Pfad, Katalog-Stand. Die App schreibt
-    /// ueber `lumen-io` und meldet `sidecar_written` bzw. `sidecar_failed`.
+    /// online, `reconcile`, Batch): Bild, Foto-Pfad, Katalog-Stand und dessen
+    /// Revision (Ruling 10). Die App schreibt ueber `lumen-io` und meldet
+    /// `sidecar_written(id, revision, …)` bzw. `sidecar_failed`.
     PendingWrites {
-        sidecar: Vec<(ImageId, PathBuf, ImageEditState)>,
+        sidecar: Vec<(ImageId, PathBuf, ImageEditState, i64)>,
+    },
+    /// Eine geschriebene Begleitdatei gehoert zu keinem Katalog-Stand mehr
+    /// (Ruling 10: `sidecar_written` mit veralteter Revision bzw. ohne
+    /// Zeile; Rueckgaengig eines Batch fuer Bilder ohne vorherigen Stand).
+    /// `photo` = Foto-Pfad (letzter Einhaengepunkt); die App loescht die
+    /// Begleitdatei ueber `lumen-io` nur, wenn ihre SHA-256 gleich ist.
+    SidecarObsolete {
+        id: ImageId,
+        photo: PathBuf,
+        sha256: [u8; 32],
+    },
+    /// `Catalog::apply_batch` gespeichert (eine Transaktion); danach
+    /// `ImagesChanged(ids)` und ggf. `PendingWrites`.
+    BatchApplied {
+        req: u64,
+        outcome: BatchOutcome,
+    },
+    /// `Catalog::apply_batch` gescheitert: nichts geschrieben.
+    BatchFailed {
+        req: u64,
+        err: BatchDbError,
+    },
+    /// Antwort auf `Catalog::batch_undo_status`: `None` = nichts
+    /// rueckgaengig zu machen (ein ungueltiger Datensatz ist dann geloescht).
+    BatchUndoStatus {
+        req: u64,
+        info: Option<BatchUndoInfo>,
+    },
+    /// `Catalog::undo_batch`: `n` Bilder zurueckgesetzt; danach
+    /// `ImagesChanged`, ggf. `PendingWrites` und `SidecarObsolete`.
+    BatchUndone {
+        req: u64,
+        n: usize,
+    },
+    /// `Catalog::undo_batch` gescheitert: nichts geaendert.
+    BatchUndoFailed {
+        req: u64,
+        err: UndoError,
     },
     /// Vorschaubild dieses Bildes im Cache neu bzw. ersetzt (400er oder
     /// 1600er): die App laedt die Textur neu. Nicht nach dem Umschluesseln

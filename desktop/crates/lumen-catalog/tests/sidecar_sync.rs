@@ -119,7 +119,7 @@ fn import(cat: &Catalog, rest: &mut Vec<CatalogEvent>, root: &Path) {
 fn pending_ereignis(
     cat: &Catalog,
     rest: &mut Vec<CatalogEvent>,
-) -> Vec<(ImageId, PathBuf, ImageEditState)> {
+) -> Vec<(ImageId, PathBuf, ImageEditState, i64)> {
     warte(cat, rest, |e| match e {
         CatalogEvent::PendingWrites { sidecar } => Some(sidecar.clone()),
         _ => None,
@@ -625,7 +625,7 @@ fn schreibgeschuetzter_ordner_pending() {
     drop(store);
     let mut store = SidecarStore::new(None);
     let w = store.write(&p[0].1, &file, None).unwrap();
-    cat.sidecar_written(id, w.disk, file.saved_at.clone());
+    cat.sidecar_written(id, p[0].3, w.disk, file.saved_at.clone());
     cat.__writer_barrier();
     assert_eq!(pending_zahl(&t.paths()), 0);
     let (saved, len, s) = signatur(&t.paths(), "a.jpg");
@@ -774,7 +774,7 @@ fn pending_sidecar_nach_volume_online() {
     let mut file = begleit(&foto, 0.35, "2026-12-01T00:00:00.000Z");
     file.edit_state = p[0].2.clone();
     let w = store.write(&p[0].1, &file, None).unwrap();
-    cat.sidecar_written(id, w.disk, file.saved_at.clone());
+    cat.sidecar_written(id, p[0].3, w.disk, file.saved_at.clone());
     cat.__writer_barrier();
     assert_eq!(pending_zahl(&t.paths()), 0);
     ohne_fehler(&rest);
