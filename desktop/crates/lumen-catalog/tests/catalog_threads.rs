@@ -275,6 +275,12 @@ fn laufzeit_korrupt_meldet() {
         CatalogEvent::Edit { req: 4, .. } => Some(()),
         _ => None,
     });
+    // N7 Task 10: der Fehler kommt als Antwort mit req und id.
+    assert!(
+        ev.iter()
+            .any(|e| matches!(e, CatalogEvent::EditFailed { req: 3, id, .. } if *id == ids[0])),
+        "{ev:?}"
+    );
     assert!(
         !ev.iter()
             .any(|e| matches!(e, CatalogEvent::EditStored { .. }))

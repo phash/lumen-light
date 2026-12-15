@@ -184,6 +184,8 @@ pub struct EditCounters {
     /// `upsert_edit` mit veralteter Revision abgelehnt (`EditConflict`);
     /// die Konfliktbehandlung im Editor kommt mit Task 14.
     pub conflicts: u64,
+    /// `upsert_edit` vom Writer nicht geschrieben (`EditFailed`).
+    pub failures: u64,
 }
 
 /// Hoechstens so viele Messzeiten haelt `SharpnessDiag` (die juengsten).

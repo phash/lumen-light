@@ -82,6 +82,15 @@ impl Call {
     }
 }
 
+/// Ein aufgezeichnetes `upsert_edit`.
+#[derive(Clone, Debug)]
+pub struct Upserted {
+    pub id: ImageId,
+    pub expected: Option<i64>,
+    pub state: ImageEditState,
+    pub at_ms: i64,
+}
+
 /// Wird bei jedem aufgezeichneten Aufruf gerufen (Reihenfolge-Pruefungen).
 pub type Probe = Arc<dyn Fn(&Call) + Send + Sync>;
 
@@ -100,8 +109,10 @@ struct Inner {
     /// erwartete + 1) wie ein freier Writer; aus = Writer blockiert, der
     /// Test antwortet per `push` (N7 Task 10).
     auto_edit_answer: bool,
+    /// Selbst-Antwort ist ein Writer-Fehler (`Error` + `EditFailed`).
+    fail_edits: bool,
     /// Alle `upsert_edit` samt Stand.
-    upserted: Vec<(ImageId, Option<i64>, ImageEditState)>,
+    upserted: Vec<Upserted>,
 }
 
 /// Geteilter Griff: die App haelt eine Kopie als `Box<dyn CatalogPort>`,
@@ -134,6 +145,7 @@ impl FakeCatalog {
                 stored: Vec::new(),
                 card_targets: Vec::new(),
                 auto_edit_answer: true,
+                fail_edits: false,
                 upserted: Vec::new(),
             })),
         }
@@ -173,8 +185,13 @@ impl FakeCatalog {
         self.lock().auto_edit_answer = on;
     }
 
-    /// Alle `upsert_edit` (Bild, erwartete Revision, Stand).
-    pub fn upserted(&self) -> Vec<(ImageId, Option<i64>, ImageEditState)> {
+    /// Selbst-Antworten als Writer-Fehler (`Error` + `EditFailed`).
+    pub fn set_fail_edits(&self, on: bool) {
+        self.lock().fail_edits = on;
+    }
+
+    /// Alle `upsert_edit`.
+    pub fn upserted(&self) -> Vec<Upserted> {
         self.lock().upserted.clone()
     }
 
@@ -248,14 +265,27 @@ impl CatalogPort for FakeCatalog {
         &self,
         id: ImageId,
         state: &ImageEditState,
-        _at_ms: i64,
+        at_ms: i64,
         expected_revision: Option<i64>,
         req: u64,
     ) {
         self.rec(Call::UpsertEdit(id, expected_revision, req));
         let mut g = self.lock();
-        g.upserted.push((id, expected_revision, state.clone()));
-        if g.auto_edit_answer {
+        g.upserted.push(Upserted {
+            id,
+            expected: expected_revision,
+            state: state.clone(),
+            at_ms,
+        });
+        if g.auto_edit_answer && g.fail_edits {
+            g.events
+                .push_back(CatalogEvent::Error("Katalog belegt".into()));
+            g.events.push_back(CatalogEvent::EditFailed {
+                req,
+                id,
+                msg: "Katalog belegt".into(),
+            });
+        } else if g.auto_edit_answer {
             g.events.push_back(CatalogEvent::EditStored {
                 req,
                 id,

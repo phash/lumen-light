@@ -681,8 +681,8 @@ fn zwei_autosaves_vor_editstored_ohne_konflikt() {
     assert_eq!(upserts(&l), 2);
     let (erwartet, req2) = letztes_upsert(&l);
     assert_eq!(erwartet, Some(4));
-    let (_, _, letzter) = l.fake.upserted().pop().unwrap();
-    assert_eq!(letzter.adjustments.exposure, 0.9, "juengster Stand");
+    let letzter = l.fake.upserted().pop().unwrap();
+    assert_eq!(letzter.state.adjustments.exposure, 0.9, "juengster Stand");
     assert_eq!(revision_offen(&l), 4);
     assert_eq!(stempel(&l), 0, "Datei von Stand 1 ist ueberschrieben");
 
@@ -737,6 +737,177 @@ fn beenden_wartet_auf_upsert_antwort() {
     assert_eq!(l.a().edit_counters().conflicts, 0);
     // Ohne zweite Antwort endet das Warten an der Frist (3 s).
     assert!(start.elapsed() >= std::time::Duration::from_millis(2_900));
+}
+
+fn jetzt_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+/// N7 Task 10 Fix-Runde 2 (N1): ein Writer-Fehler (`EditFailed`) gibt die
+/// Spur frei, stempelt nicht und haelt den juengsten Stand fuer den
+/// naechsten Ausloeser (Fokus zurueck); der naechste Stand geht sofort
+/// raus, Beenden wartet nicht auf eine Antwort, die nie kommt.
+#[test]
+fn upsert_fehler_gibt_spur_frei() {
+    let d = TempDir::new("t10-fehler");
+    let z = echte_zeilen(d.path(), &[1]);
+    let neben = beside_path(&z[&1].path);
+    let mut l = bibliothek_ids(
+        vec![ImageId(1)],
+        Aufbau {
+            zeilen: z,
+            ..Aufbau::default()
+        },
+    );
+    l.fake.set_fail_edits(true);
+    l.app().open_catalog_image(ImageId(1));
+    l.laufen(1);
+    antworte_edit(&mut l, 1, Some(stand(0.1)), 3);
+    warte_offen(&mut l, 1);
+    warte_fingerabdruck(&mut l);
+
+    speichern_bis_datei(&mut l, &neben, 0.5);
+    assert_eq!(upserts(&l), 1);
+    assert_eq!(l.a().edit_counters().failures, 1);
+    assert_eq!(stempel(&l), 0);
+
+    // Naechster Stand: sofort, mit unveraenderter Revision.
+    l.fake.set_fail_edits(false);
+    speichern_bis_datei(&mut l, &neben, 0.7);
+    assert_eq!(upserts(&l), 2, "{:?}", l.fake.calls());
+    let u = l.fake.upserted();
+    assert_eq!(u[1].expected, Some(3));
+    assert_eq!(u[1].state.adjustments.exposure, 0.7);
+    assert_eq!(revision_offen(&l), 4);
+    l.warte("gestempelt", |l| stempel(l) == 1);
+
+    // Wieder ein Fehler; Fokus zurueck sendet den liegengebliebenen Stand.
+    l.fake.set_fail_edits(true);
+    speichern_bis_datei(&mut l, &neben, 0.9);
+    assert_eq!(upserts(&l), 3);
+    assert_eq!(l.a().edit_counters().failures, 2);
+    l.fake.set_fail_edits(false);
+    l.schritt(|i| i.events.push(egui::Event::WindowFocused(true)));
+    l.laufen(2);
+    let u = l.fake.upserted();
+    assert_eq!(u.len(), 4, "{:?}", l.fake.calls());
+    assert_eq!(u[3].state.adjustments.exposure, 0.9);
+    assert_eq!(u[3].expected, Some(4));
+
+    // Wieder ein Fehler: Beenden wartet nicht die Frist ab.
+    l.fake.set_fail_edits(true);
+    speichern_bis_datei(&mut l, &neben, 1.1);
+    let start = std::time::Instant::now();
+    assert!(l.app().exit_sync().is_empty());
+    assert!(
+        start.elapsed() < std::time::Duration::from_millis(1_500),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+/// N7 Task 10 Fix-Runde 2 (N2): Writer belegt, Bild 1 bearbeiten,
+/// wegblaettern, zurueck: der Editor zeigt den juengsten eigenen Stand,
+/// nicht die (ueberholte) Antwort von `load_edit`.
+#[test]
+fn zurueckblaettern_zeigt_wartenden_stand() {
+    let d = TempDir::new("t10-zurueck");
+    let z = echte_zeilen(d.path(), &[1, 2]);
+    let neben = beside_path(&z[&1].path);
+    let mut l = bibliothek_ids(
+        vec![ImageId(1), ImageId(2)],
+        Aufbau {
+            zeilen: z,
+            ..Aufbau::default()
+        },
+    );
+    offen_rev3_blockiert(&mut l);
+    speichern_bis_datei(&mut l, &neben, 0.5);
+    let (_, req1) = letztes_upsert(&l);
+    // Neuer Stand, Bildwechsel schreibt ihn sofort; der Katalog wartet.
+    l.app().set_adjustment(AdjustmentKey::Exposure, 0.7);
+    l.laufen(1);
+    l.app().open_catalog_image(ImageId(2));
+    l.laufen(1);
+    antworte_edit(&mut l, 2, None, 0);
+    warte_offen(&mut l, 2);
+    let n = neben.clone();
+    l.warte("Datei 0.7", move |_| belichtung_in(&n) == 0.7);
+    l.laufen(2);
+    assert_eq!(upserts(&l), 1);
+
+    // Zurueck: der Writer beantwortet erst upsert 1, dann `load_edit` mit
+    // dem Stand 0.5 (FIFO); der wartende Stand 0.7 ist inzwischen unterwegs.
+    l.app().open_catalog_image(ImageId(1));
+    l.laufen(1);
+    l.fake.push(CatalogEvent::EditStored {
+        req: req1,
+        id: ImageId(1),
+        revision: 4,
+        edit_hash: [0; 32],
+    });
+    antworte_edit(&mut l, 1, Some(stand(0.5)), 4);
+    warte_offen(&mut l, 1);
+    assert_eq!(belichtung(&l), 0.7, "juengster eigener Stand");
+    assert_eq!(upserts(&l), 2);
+    let (erwartet, req2) = letztes_upsert(&l);
+    assert_eq!(erwartet, Some(4));
+    l.fake.push(CatalogEvent::EditStored {
+        req: req2,
+        id: ImageId(1),
+        revision: 5,
+        edit_hash: [0; 32],
+    });
+    l.laufen(2);
+    assert_eq!(revision_offen(&l), 5);
+    assert_eq!(l.a().edit_counters().conflicts, 0);
+}
+
+/// N7 Task 10 Fix-Runde 2 (N3): ein wartender Stand traegt beim Senden
+/// den Zeitpunkt seiner Entstehung (= `savedAt` seiner Datei), nicht die
+/// Sendezeit; eine zwischendurch fremd geschriebene `.lumen` bleibt
+/// juenger und gewinnt beim Abgleich (`external_change`).
+#[test]
+fn wartender_stand_behaelt_entstehungszeit() {
+    let d = TempDir::new("t10-zeit");
+    let z = echte_zeilen(d.path(), &[1]);
+    let neben = beside_path(&z[&1].path);
+    let mut l = bibliothek_ids(
+        vec![ImageId(1)],
+        Aufbau {
+            zeilen: z,
+            ..Aufbau::default()
+        },
+    );
+    offen_rev3_blockiert(&mut l);
+    speichern_bis_datei(&mut l, &neben, 0.5);
+    let (_, req1) = letztes_upsert(&l);
+    let vor_b = jetzt_ms();
+    speichern_bis_datei(&mut l, &neben, 0.7);
+    let nach_b = jetzt_ms();
+    assert_eq!(upserts(&l), 1);
+    // Fremde Datei danach (spaeteres `savedAt`), dann antwortet der Writer.
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let fremd = jetzt_ms();
+    l.fake.push(CatalogEvent::EditStored {
+        req: req1,
+        id: ImageId(1),
+        revision: 4,
+        edit_hash: [0; 32],
+    });
+    l.laufen(2);
+    let u = l.fake.upserted();
+    assert_eq!(u.len(), 2);
+    assert_eq!(u[1].state.adjustments.exposure, 0.7);
+    assert!(
+        (vor_b..=nach_b).contains(&u[1].at_ms),
+        "at_ms {} nicht in [{vor_b}, {nach_b}]",
+        u[1].at_ms
+    );
+    assert!(u[1].at_ms < fremd, "fremde Datei bleibt juenger");
 }
 
 /// N7 Task 10 (Fix 1): bei `EditConflict` wird die Datei nie gestempelt,

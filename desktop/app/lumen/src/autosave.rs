@@ -144,9 +144,15 @@ pub struct WriteOrder {
 impl WriteOrder {
     /// Inhalt der Begleitdatei; `savedAt` = jetzt (beim Einreihen).
     pub fn to_file(&self) -> SidecarFile {
+        self.to_file_at(SystemTime::now())
+    }
+
+    /// Wie `to_file` mit festem `savedAt` (der Katalog bekommt denselben
+    /// Zeitpunkt als `at_ms`, N7 Task 10).
+    pub fn to_file_at(&self, t: SystemTime) -> SidecarFile {
         SidecarFile {
             writer: WRITER.to_owned(),
-            saved_at: rfc3339_utc_millis(SystemTime::now()),
+            saved_at: rfc3339_utc_millis(t),
             image: self.image.clone(),
             edit_state: self.edit_state.clone(),
         }

@@ -73,6 +73,14 @@ pub enum CatalogEvent {
         id: ImageId,
         current_revision: i64,
     },
+    /// Antwort auf `upsert_edit`, wenn der Writer nicht schreiben konnte
+    /// (BUSY, voll, beschaedigt, nicht offen; N7 Task 10): nichts
+    /// geschrieben. Zusaetzlich kommt wie bisher `Error(msg)`.
+    EditFailed {
+        req: u64,
+        id: ImageId,
+        msg: String,
+    },
     /// Antwort auf `list_presets` (N7, Lese-Thread), sortiert.
     PresetsListed {
         req: u64,

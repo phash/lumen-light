@@ -677,7 +677,10 @@ impl Writer {
                             current_revision,
                         });
                     }
-                    Err(msg) => self.sink.send(CatalogEvent::Error(msg)),
+                    Err(msg) => {
+                        self.sink.send(CatalogEvent::Error(msg.clone()));
+                        self.sink.send(CatalogEvent::EditFailed { req, id, msg });
+                    }
                 }
             }
             CatalogCmd::CreatePreset {

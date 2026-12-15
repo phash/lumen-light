@@ -41,7 +41,8 @@ pub trait CatalogPort {
     fn fetch_rows(&self, ids: Vec<ImageId>, generation: u64);
     fn set_meta(&self, ids: Vec<ImageId>, patch: ImageMetaPatch, req: u64);
     /// N7: `expected_revision` = Revision beim Oeffnen bzw. letzten
-    /// Speichern (`None` = keine Zeile); falsch → `EditConflict`.
+    /// Speichern (`None` = keine Zeile); falsch → `EditConflict`,
+    /// Writer-Fehler → `Error` + `EditFailed` (Task 10 Fix-Runde 2).
     fn upsert_edit(
         &self,
         id: ImageId,
