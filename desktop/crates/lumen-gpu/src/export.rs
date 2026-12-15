@@ -30,7 +30,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
 use std::time::Duration;
 
 use lumen_core::lens::{DISTORTION_GAIN, TCA_GAIN, clamp_lens};
@@ -559,6 +559,42 @@ pub fn half_to_u16(bits: u16) -> u16 {
     (f.clamp(0.0, 1.0) * 65535.0).round() as u16
 }
 
+/// LUT Half-Bits -> `half_to_u16` (einmal gebaut, 128 KB). Der Readback
+/// wandelt je Export ~73 Mio. Werte; einzeln gerechnet kostete das auf
+/// einem Zen-3-Kern ~850 ms je 24-MP-Bild.
+fn half_u16_lut() -> &'static [u16; 65536] {
+    static LUT: OnceLock<Box<[u16; 65536]>> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut lut = Box::new([0u16; 65536]);
+        for (bits, slot) in (0..=u16::MAX).zip(lut.iter_mut()) {
+            *slot = half_to_u16(bits);
+        }
+        lut
+    })
+}
+
+/// Gelesener `Rgba16Float`-Puffer (`h` Zeilen zu `padded` Bytes, je Zeile
+/// `w` Texel) -> RGB16 (Alpha und Polsterung fallen weg), Werte wie
+/// `half_to_u16`.
+fn rgba16f_zu_rgb16(mapped: &[u8], w: u32, h: u32, padded: u32) -> Vec<u16> {
+    let lut = half_u16_lut();
+    let (w, h) = (w as usize, h as usize);
+    let mut out = vec![0u16; w * h * 3];
+    if w == 0 {
+        return out;
+    }
+    let zeilen = mapped.chunks(padded as usize).take(h);
+    for (zeile, ziel) in zeilen.zip(out.chunks_exact_mut(w * 3)) {
+        let texel = zeile[..w * 8].as_chunks::<8>().0;
+        for (t, d) in texel.iter().zip(ziel.as_chunks_mut::<3>().0) {
+            for (c, v) in d.iter_mut().enumerate() {
+                *v = lut[usize::from(u16::from_le_bytes([t[2 * c], t[2 * c + 1]]))];
+            }
+        }
+    }
+    out
+}
+
 /// Kopiert `tex` (`Rgba16Float`) ueber den Scheduler in einen Puffer, liest
 /// ihn auf diesem Thread und liefert RGB16 (Alpha faellt weg).
 fn lies_rgb16(
@@ -615,15 +651,7 @@ fn lies_rgb16(
     let mapped = slice
         .get_mapped_range()
         .map_err(|e| GpuError::Readback(format!("Puffer nicht lesbar: {e}")))?;
-    let mut out = Vec::with_capacity(w as usize * h as usize * 3);
-    for y in 0..h as usize {
-        let start = y * padded as usize;
-        for t in mapped[start..start + row as usize].as_chunks::<8>().0 {
-            for c in 0..3 {
-                out.push(half_to_u16(u16::from_le_bytes([t[2 * c], t[2 * c + 1]])));
-            }
-        }
-    }
+    let out = rgba16f_zu_rgb16(&mapped, w, h, padded);
     drop(mapped);
     buffer.unmap();
     Ok(out)
@@ -674,6 +702,33 @@ mod tests {
         assert_eq!(half_to_u16(0x3800), 32768); // 0.5 -> 32767.5 -> 32768
         assert_eq!(half_to_u16(0x7e00), 0); // NaN
         assert_eq!(half_to_u16(0x4000), 65535); // 2.0
+    }
+
+    /// Die Readback-Umwandlung liefert fuer jedes der 65 536 Half-Bitmuster
+    /// genau `half_to_u16`, laesst Alpha und die Zeilenpolsterung weg und
+    /// haelt die Kanalreihenfolge.
+    #[test]
+    fn readback_umwandlung_wie_half_to_u16() {
+        // 2 * 65 536 Pixel: jedes Bitmuster einmal in R, G und B (versetzt),
+        // Alpha und Polsterung mit Muell gefuellt.
+        let (w, h) = (512u32, 256u32);
+        let row = w as usize * 8;
+        let padded = row + 256;
+        let mut mapped = vec![0xABu8; padded * h as usize];
+        let mut erwartet = Vec::with_capacity(w as usize * h as usize * 3);
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let i = (y * w as usize + x) as u32;
+                let kanaele = [i as u16, (i + 21_845) as u16, (i + 43_690) as u16];
+                let p = y * padded + x * 8;
+                for (c, bits) in kanaele.iter().enumerate() {
+                    mapped[p + 2 * c..p + 2 * c + 2].copy_from_slice(&bits.to_le_bytes());
+                    erwartet.push(half_to_u16(*bits));
+                }
+                mapped[p + 6..p + 8].copy_from_slice(&0x7e00u16.to_le_bytes());
+            }
+        }
+        assert_eq!(rgba16f_zu_rgb16(&mapped, w, h, padded as u32), erwartet);
     }
 
     fn geo_params(angle_deg: f64, distortion: f64, tca: f64, rand: f64) -> DevelopParams {
