@@ -6,7 +6,7 @@
 # Basis-Images per Tag UND Digest gepinnt (Audit 2026-11-28, A08).
 # Aktualisieren: docker buildx imagetools inspect <image>:<tag> \
 #   --format '{{json .Manifest.Digest}}'  -> Tag + Digest gemeinsam ersetzen.
-FROM node:22.23.5-alpine@sha256:1314fb30ec37592d5845e5a160d522c0e680972aa534549940b8d73bde88481a AS build
+FROM node:26.15.0-alpine@sha256:86e5f875d14818ce8131f24a3e8936c20694140045b8f03b645e60534852424e AS build
 WORKDIR /app/frontend
 
 # Projekt nutzt pnpm (pnpm-lock.yaml ist Single Source of Truth, npm-Lockfile
@@ -41,7 +41,7 @@ RUN pnpm build
 # compose: cap_drop ALL ohne cap_add). Caddy routet auf lumen-web:8080.
 # read_only-Rootfs in Prod: nginx-unprivileged schreibt PID + Temp-Dateien
 # nach /tmp (compose: tmpfs).
-FROM nginxinc/nginx-unprivileged:1.30.6-alpine@sha256:f5116ed4606f3eb015dd4a8e28cb9b351476dc0ad4bc6e9f93b19cec130cdf03
+FROM nginxinc/nginx-unprivileged:1.31.7-alpine@sha256:b5047b9b76845eac124358373c6852377c52e4b05834a47647e955dd91cb8f1e
 
 COPY --from=build /app/frontend/dist /usr/share/nginx/html
 COPY frontend/nginx.conf /etc/nginx/conf.d/default.conf

@@ -68,7 +68,7 @@ services:
   # Layout + Key + Bucket ueber die Admin-API (gleiches Script wie Prod/pytest).
   # Dev-Key bekommt Owner-Recht, damit s3-cors die Bucket-CORS setzen darf.
   s3-init:
-    image: python:3.12-alpine
+    image: python:3.15-alpine
     depends_on:
       - s3
     command: ["python", "/garage_init.py"]
@@ -86,7 +86,7 @@ services:
   # Eine Regel pro Origin: Garage gibt bei mehreren Origins in EINER Regel alle
   # komma-getrennt in Access-Control-Allow-Origin zurueck -> Browser blockt.
   s3-cors:
-    image: amazon/aws-cli:2.38.5
+    image: amazon/aws-cli:2.39.6
     depends_on:
       s3-init:
         condition: service_completed_successfully
