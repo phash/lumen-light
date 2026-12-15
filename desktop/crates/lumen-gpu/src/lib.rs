@@ -36,6 +36,9 @@
 //! Seit N7 Task 2 gibt `Developer::evict_source` die Entrauschen- und
 //! Detail-Cache-Eintraege einer Quelle frei (Lupe im Zoom); die
 //! quellunabhaengige Masken-Wirkung bleibt.
+//! Seit N7 Task 7a misst `sharpness::measure` (CPU, rein) auf dem vollen
+//! Decode Kanten und Heatmap fuer das Schaerfe-Overlay der Lupe;
+//! `measure_tile` liefert die Kantenmaske einer Zoom-Kachel.
 
 pub mod adapter;
 pub mod denoise;
@@ -55,6 +58,7 @@ mod pipeline;
 mod readback;
 pub mod sched;
 pub mod shader;
+pub mod sharpness;
 pub mod thumb;
 mod timer;
 mod variant;
@@ -84,6 +88,10 @@ pub use pipeline::{
 };
 pub use readback::{ReadbackData, ReadbackPass};
 pub use sched::{Admit, GpuScheduler, MAX_BG_SUBMIT_MS, PAUSE_AFTER_INTERACTION_MS, SchedClock};
+pub use sharpness::{
+    EDGE_MIN, EDGE_RAND, HEAT_BLOCK_PX, HEAT_HI, HEAT_LO, HEAT_NO_STRUCTURE, K_EDGE,
+    MIN_EDGE_FRACTION, SIGMA_FLOOR, SOBEL_NOISE_GAIN, SharpnessMap, Thresholds, edge_code,
+};
 pub use thumb::{ThumbJob, ThumbOutput, ThumbRenderer};
 pub use timer::{CORE_WINDOW, CoreWindow, GpuTimer, p95_nearest_rank};
 pub use variant::Variant;
