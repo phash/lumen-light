@@ -180,6 +180,15 @@ fn editor_mit_bild_1(t: &mut T) {
     t.l.laufen(2);
 }
 
+/// Von `logic()` bestellte Wartezeit bis zum naechsten Frame (letzter
+/// Schritt).
+fn repaint_delay(l: &L) -> std::time::Duration {
+    l.h.output()
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .map_or(std::time::Duration::MAX, |v| v.repaint_delay)
+}
+
 fn proxy_installs(t: &T) -> usize {
     t.l.render
         .installs()
@@ -302,8 +311,10 @@ fn sofortbild_aus_kachel_lru_im_naechsten_frame() {
             .get(ImageId(2))
             .map(|e| (e.w, e.h));
     t.l.klick_kachel(2, Modifiers::NONE);
-    // Sofort beim Oeffnen: die Kachel-Textur, gezeichnet im naechsten Frame.
+    // Sofort beim Oeffnen (erstes `logic()` nach dem Befehl): die
+    // Kachel-Textur, gezeichnet im naechsten Frame.
     t.l.app().dispatch(cmd::LIBRARY_LOUPE_OPEN);
+    t.l.step();
     assert_eq!(t.quelle(), Some(InstantSource::TileLru));
     assert_eq!(
         t.l.a()
@@ -914,8 +925,9 @@ fn vorschaubild_auffrischen_nach_2s() {
     t.proxy(1);
     t.l.spaeter(1_500);
     assert!(t.l.render.thumb_slot_requests().is_empty(), "vor 2 s nicht");
-    t.l.spaeter(600);
-    t.l.laufen(1);
+    // Zur Frist genau ein Frame (Weckruf: `auffrischen_weckt_ohne_eingabe`).
+    t.l.uhr.advance(500);
+    t.l.step();
     assert_eq!(
         t.l.render.thumb_slot_requests(),
         vec![(RenderSlot::Loupe(0), 1600)]
@@ -931,6 +943,43 @@ fn vorschaubild_auffrischen_nach_2s() {
     t.proxy(2);
     t.l.spaeter(3_000);
     assert_eq!(t.l.render.thumb_slot_requests().len(), 1);
+}
+
+#[test]
+fn auffrischen_weckt_ohne_eingabe() {
+    // Ohne Eingabe laeuft `logic()` nur auf Bestellung: die 2-s-Frist muss
+    // als Wartezeit bis zum naechsten Frame bestellt sein. Bild 1 erst
+    // spaeter zeigen, damit die Frist nicht mit den Wiederholungen der
+    // Bibliothek (Seiten, Vorschaubilder) zusammenfaellt.
+    let mut z = HashMap::new();
+    let mut r = zeile(1);
+    r.edit_hash = Some([3; 32]);
+    z.insert(1, r);
+    let mut t = lupe_mit(3, mit_zeilen(z));
+    t.l.klick_id(&ids::image_loupe(ImageId(2)));
+    t.l.laufen(1);
+    t.antworte_edit(None);
+    t.l.spaeter(1_500);
+    t.l.app().dispatch(cmd::LOUPE_PREV);
+    t.l.laufen(1);
+    assert_eq!(t.aktuell(), Some(1));
+    t.antworte_edit(Some(edit_row(3)));
+    t.proxy(1);
+    t.l.spaeter(1_500);
+    t.l.laufen(2);
+    assert!(t.l.render.thumb_slot_requests().is_empty(), "vor 2 s nicht");
+    assert_eq!(
+        repaint_delay(&t.l),
+        std::time::Duration::from_millis(500),
+        "Weckruf zur 2-s-Frist"
+    );
+    // Genau ein Frame zur Frist reicht.
+    t.l.uhr.advance(500);
+    t.l.step();
+    assert_eq!(
+        t.l.render.thumb_slot_requests(),
+        vec![(RenderSlot::Loupe(0), 1600)]
+    );
 }
 
 #[test]
@@ -1154,4 +1203,71 @@ fn editor_neuaufbau_nach_fenstergroesse_aus_full() {
         !t.l.render.slot_installs().contains(&RenderSlot::Editor),
         "kein Neuaufbau aus dem veralteten Proxy"
     );
+}
+
+#[test]
+fn vergleich_vorher_seite_nach_lupe_neu() {
+    // Vergleich an, Editor -> Bibliothek -> Lupe -> Editor: der Neuaufbau
+    // installiert eine frische Vorher-Textur und muss sie neu rendern.
+    let dir = TempDir::new("lupe-vorher");
+    let mut z = HashMap::new();
+    let mut r = zeile(1);
+    r.path = testbild(&dir);
+    r.file_name = "bild.jpg".into();
+    z.insert(1, r);
+    let mut t = lupe_mit(3, mit_zeilen(z));
+    editor_mit_bild_1(&mut t);
+    let vorher_renders = |t: &T| {
+        t.l.render
+            .calls()
+            .iter()
+            .filter(|c| c.target == lumen::render::Target::Before)
+            .count()
+    };
+    t.l.app().dispatch(cmd::VIEW_COMPARE);
+    t.l.laufen(3);
+    assert!(
+        vorher_renders(&t) >= 1,
+        "Vergleich rendert die Vorher-Seite"
+    );
+    t.l.app().dispatch(cmd::VIEW_LIBRARY);
+    t.l.laufen(30);
+    t.l.klick_id(&ids::image_loupe(ImageId(2)));
+    t.l.laufen(1);
+    assert!(t.offen());
+    t.l.app().dispatch(cmd::LOUPE_CLOSE);
+    t.l.laufen(1);
+    let n = vorher_renders(&t);
+    t.l.app().dispatch(cmd::VIEW_EDITOR);
+    t.l.warte("Editor neu aufgebaut", |l| {
+        l.a().session().is_some_and(|s| s.proxy_installed)
+    });
+    t.l.laufen(3);
+    assert!(
+        vorher_renders(&t) > n,
+        "Vorher-Seite nach dem Neuaufbau leer"
+    );
+}
+
+#[test]
+fn lupen_arbeit_erst_in_logic() {
+    // `dispatch` (auch aus dem Menue in `ui()`) und Aktionen der Leiste
+    // merken sich nur die Anforderung; Plaetze, Editor-GPU und Decode
+    // fasst erst `logic()` an.
+    let mut t = lupe(3);
+    t.l.app().dispatch(cmd::LIBRARY_LOUPE_OPEN);
+    assert!(!t.offen(), "dispatch merkt sich nur");
+    assert!(t.l.render.slot_drops().is_empty());
+    assert!(t.open.calls().is_empty());
+    t.l.step();
+    assert!(t.offen());
+    assert!(t.l.render.slot_drops().contains(&RenderSlot::Loupe(0)));
+    t.l.laufen(2);
+    let drops = t.l.render.slot_drops().len();
+    t.l.app().dispatch(cmd::LOUPE_CLOSE);
+    assert!(t.offen());
+    assert_eq!(t.l.render.slot_drops().len(), drops);
+    t.l.step();
+    assert!(!t.offen());
+    assert!(t.l.render.slot_drops().len() > drops);
 }

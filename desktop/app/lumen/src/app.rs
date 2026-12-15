@@ -90,7 +90,9 @@ use crate::loader::{Loader, LoaderEvent};
 use crate::loupe::{FakeLoupeOpen, LoupeOpenPort, LoupeOpener, LoupePrep, LoupeView};
 use crate::open_ui::{dialog_start_dir, drop_hint_visible, first_openable};
 use crate::params::params_for_state;
-use crate::render::{PreparedKind, PreparedValue, ReadbackRequest, RenderError, Renderer, Target};
+use crate::render::{
+    PreparedKind, PreparedValue, ReadbackRequest, RenderError, RenderSlot, Renderer, Target,
+};
 use crate::session::{
     Banner, BannerAction, BannerKind, CatalogEdit, OpenOrigin, RebuildTimer, Session, Stage,
     banner_cmd, proxy_rebuild_needed, raw_error_text,
@@ -607,6 +609,9 @@ pub struct LumenApp<R: Renderer> {
     loupe_refresh_at: Option<Millis>,
     /// Die GPU-Mittel des Editors sind seit dem Oeffnen der Lupe frei.
     editor_gpu_released: bool,
+    /// Offene Lupen-Anforderungen aus `ui()`/`dispatch`, `tick_loupe` fuehrt
+    /// sie aus.
+    loupe_reqs: Vec<crate::loupe::LoupeReq>,
 }
 
 /// Ein im Editor geoeffnetes Katalog-Bild.
@@ -878,6 +883,7 @@ impl<R: Renderer> LumenApp<R> {
             loupe_picker: PickerState::default(),
             loupe_px: 1600,
             loupe_refresh_at: None,
+            loupe_reqs: Vec::new(),
             editor_gpu_released: false,
         };
         if defekt {
@@ -1043,7 +1049,7 @@ impl<R: Renderer> LumenApp<R> {
             | cmd::LOUPE_PREV
             | cmd::LOUPE_NEXT
             | cmd::LOUPE_CLOSE
-            | cmd::LIBRARY_AUTO_ADVANCE => self.loupe_command(c),
+            | cmd::LIBRARY_AUTO_ADVANCE => self.loupe_reqs.push(crate::loupe::LoupeReq::Command(c)),
             cmd::LIBRARY_OPEN_EDITOR => {
                 if let Some(id) = self.library_target() {
                     self.library.request_open(id);
@@ -1097,7 +1103,9 @@ impl<R: Renderer> LumenApp<R> {
             }
             cmd::ESCAPE if self.library.dialog_open() => self.close_library_dialog(),
             // Lupe: Esc schliesst sie (Zoom verlassen kommt mit Task 6).
-            cmd::ESCAPE if self.loupe.is_some() => self.close_loupe(true),
+            cmd::ESCAPE if self.loupe.is_some() => self
+                .loupe_reqs
+                .push(crate::loupe::LoupeReq::Command(cmd::LOUPE_CLOSE)),
             cmd::ESCAPE
                 if self.view == MainView::Library
                     && !self.modal_open()
@@ -1281,8 +1289,12 @@ impl<R: Renderer> LumenApp<R> {
                 self.library.set_active(id);
                 self.dispatch(cmd::LIBRARY_OPEN_EDITOR);
             }
-            TileAction::Loupe(id) => self.loupe_from_tile(id, false),
-            TileAction::LoupeDouble(id) => self.loupe_from_tile(id, true),
+            TileAction::Loupe(id) => self
+                .loupe_reqs
+                .push(crate::loupe::LoupeReq::Tile(id, false)),
+            TileAction::LoupeDouble(id) => {
+                self.loupe_reqs.push(crate::loupe::LoupeReq::Tile(id, true));
+            }
             TileAction::ToggleSelect(id) => {
                 self.library.selection_mut().toggle(id.0);
                 self.selection_changed();
@@ -4490,6 +4502,29 @@ impl<R: Renderer> LumenApp<R> {
         }
     }
 
+    /// Proxy in den Editor-Platz: aus `lumen-prepare` (N3) und beim
+    /// Neuaufbau nach der Lupe (N7) derselbe Ablauf. Neuer Proxy = auch die
+    /// Vorher-Seite neu (Spec „Vergleich“), der letzte Render gilt nicht mehr.
+    /// `platz`: ueber `install_slot(Editor)` (Neuaufbau aus `lumen-loupe-prep`).
+    fn install_editor_proxy(&mut self, generation: u64, value: R::Prepared, platz: bool) {
+        let modell = value.noise();
+        self.clear_stale();
+        if platz {
+            self.renderer.install_slot(RenderSlot::Editor, value);
+        } else {
+            self.renderer.install(value);
+        }
+        if let Some((g, m)) = modell {
+            self.set_noise(g, m, false);
+        }
+        if let Some(s) = self.current(generation) {
+            s.proxy_installed = true;
+        }
+        self.dirty = true;
+        self.before_dirty = true;
+        self.last_render = None;
+    }
+
     fn on_loader(&mut self, e: LoaderEvent<R::Prepared>) {
         match e {
             LoaderEvent::Preview { .. } => {}
@@ -4559,35 +4594,19 @@ impl<R: Renderer> LumenApp<R> {
                     }
                     return;
                 }
+                if kind == PreparedKind::Proxy {
+                    self.install_editor_proxy(generation, value, false);
+                    return;
+                }
                 self.clear_stale();
                 self.renderer.install(value);
-                if kind == PreparedKind::Proxy
-                    && let Some((g, m)) = modell
-                {
-                    self.set_noise(g, m, false);
-                }
                 if let Some(s) = self.current(generation) {
-                    match kind {
-                        PreparedKind::Preview => {
-                            s.preview_installed = true;
-                            if s.stage == Stage::Opening {
-                                s.stage = Stage::Preview;
-                            }
-                        }
-                        PreparedKind::Proxy => s.proxy_installed = true,
-                        PreparedKind::Noise => {}
+                    s.preview_installed = true;
+                    if s.stage == Stage::Opening {
+                        s.stage = Stage::Preview;
                     }
                 }
-                if kind == PreparedKind::Preview {
-                    self.remember_folder();
-                }
-                if kind == PreparedKind::Proxy {
-                    // Neuer Proxy: auch die Vorher-Seite neu (Spec „Vergleich“),
-                    // der letzte Render gilt nicht mehr.
-                    self.dirty = true;
-                    self.before_dirty = true;
-                    self.last_render = None;
-                }
+                self.remember_folder();
             }
             LoaderEvent::PrepareFailed {
                 generation,
@@ -5545,7 +5564,7 @@ impl<R: Renderer> LumenApp<R> {
     }
 
     /// Bestellt einen Frame zur naechsten Frist (Verlauf, gehaltene Taste,
-    /// Neuaufbau, Einstellungen); ohne sie liefe `logic()` erst bei der
+    /// Neuaufbau, Einstellungen, Lupen-Vorschaubild); ohne sie liefe `logic()` erst bei der
     /// naechsten Eingabe wieder.
     fn schedule(&self, ctx: &egui::Context, now: Millis) {
         let mut fristen = vec![
@@ -5559,6 +5578,8 @@ impl<R: Renderer> LumenApp<R> {
         if self.session.is_some() {
             fristen.push(self.rebuild.next_deadline());
         }
+        // Lupe: Vorschaubild nach 2 s auf demselben Bild auffrischen.
+        fristen.push(self.loupe_refresh_at.filter(|&t| t > now));
         // GPU-6: Editor-p95 altert, Hinweis „wartet auf GPU-Budget“ (nur
         // kuenftige Fristen, sonst Dauerschleife).
         fristen.push(self.thumbs.p95_deadline().filter(|&t| t > now));

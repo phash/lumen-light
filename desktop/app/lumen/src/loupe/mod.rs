@@ -32,6 +32,21 @@ use crate::strings;
 pub use open::{FakeLoupeOpen, LoupeOpenEvent, LoupeOpenPort, LoupeOpener};
 pub use prep::{LoupePrep, LoupePrepJob};
 
+/// Anforderung an die Lupe aus `ui()` bzw. `dispatch` (Menue, Tasten,
+/// Kachel, Leiste). `logic()` (`tick_loupe`) fuehrt sie aus: Plaetze
+/// freigeben, Editor-GPU freigeben, Decode und Lesezugriffe starten
+/// (N3-Regel „Arbeit nur in `logic()`“, wie `request_open` in N6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoupeReq {
+    /// Lupen-Befehl aus `dispatch` (`builtin.library.loupe_open`,
+    /// `builtin.loupe.*`, Auto-Weiter).
+    Command(&'static str),
+    /// Aktion aus dem Lupen-Frame.
+    Action(ui::LoupeAction),
+    /// Kachel- bzw. Zeilenaktion „Lupe“; `true` = Doppelklick.
+    Tile(lumen_catalog::ImageId, bool),
+}
+
 /// Platz des aktuellen Bildes (Task 5 ergaenzt die Nachbarn).
 pub const CURRENT_SLOT: RenderSlot = RenderSlot::Loupe(0);
 

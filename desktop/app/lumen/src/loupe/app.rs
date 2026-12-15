@@ -1,6 +1,7 @@
 //! Verdrahtung der Lupe in `LumenApp` (Teilmodul von `app`, damit es die
 //! Felder der App lesen darf). Alle Arbeit laeuft in `logic()`
-//! (`tick_loupe`); `draw_loupe` zeichnet nur und reicht Aktionen zurueck.
+//! (`tick_loupe`); `draw_loupe`, Kachel-Aktionen und `dispatch` merken sich
+//! nur eine `LoupeReq`.
 
 use std::sync::Arc;
 
@@ -16,8 +17,8 @@ use crate::catalog_bridge::thumb_io::ThumbIo;
 use crate::clock::Millis;
 use crate::loupe::ui::{self as loupe_ui, LoupeAction, LoupeModel};
 use crate::loupe::{
-    CURRENT_SLOT, EditWait, Instant, InstantSource, LoupeOpenEvent, LoupePrepJob, LoupeView,
-    OpenedFrom, Reach, THUMB_REFRESH_MS, sidecar_text,
+    CURRENT_SLOT, EditWait, Instant, InstantSource, LoupeOpenEvent, LoupePrepJob, LoupeReq,
+    LoupeView, OpenedFrom, Reach, THUMB_REFRESH_MS, sidecar_text,
 };
 use crate::params::params_for_state;
 use crate::render::{PrepareJob, PreparedValue, RenderSlot, Renderer, denoise_drag_edge};
@@ -99,6 +100,7 @@ impl<R: Renderer> LumenApp<R> {
             self.renderer.drop_slot(s);
         }
         self.loupe_io = None;
+        self.loupe_refresh_at = None;
         if !focus {
             return;
         }
@@ -336,6 +338,7 @@ impl<R: Renderer> LumenApp<R> {
     /// Je `logic()`: Ereignisse von Decode, Upload und Vorschaubild-Lesen,
     /// Zeile nachholen, Live-Bild rendern, Vorschaubild auffrischen.
     pub(super) fn tick_loupe(&mut self, ctx: &egui::Context, now: Millis) {
+        self.take_loupe_reqs();
         // Upload-Ergebnisse (auch der Editor-Neuaufbau nach der Lupe).
         for (slot, generation, r) in self.loupe_prep.poll() {
             match (slot, r) {
@@ -347,12 +350,9 @@ impl<R: Renderer> LumenApp<R> {
                         && !self.editor_gpu_released
                         && self.loupe.is_none();
                     if passt {
-                        self.renderer.install_slot(RenderSlot::Editor, p);
-                        if let Some(s) = self.session.as_mut() {
-                            s.proxy_installed = true;
-                        }
-                        self.last_render = None;
-                        self.dirty = true;
+                        // Gleicher Ablauf wie der Proxy aus `lumen-prepare`:
+                        // Vorher-Seite neu, `clear_stale`, Rauschmodell.
+                        self.install_editor_proxy(generation, p, true);
                     }
                 }
                 (s, Ok(p)) => {
@@ -569,6 +569,9 @@ impl<R: Renderer> LumenApp<R> {
     /// ein Vorschaubild aus dem Platz der Lupe (Spec „Vorschaubild
     /// auffrischen“). Unbearbeitete Bilder schreiben nie in den Cache.
     fn loupe_refresh_thumb(&mut self, now: Millis) {
+        // Frist nur, solange ein Auffrischen wirklich aussteht (`schedule`
+        // weckt `logic()` dann ohne Eingabe).
+        self.loupe_refresh_at = None;
         let Some(v) = self.loupe.as_mut() else {
             return;
         };
@@ -745,8 +748,27 @@ impl<R: Renderer> LumenApp<R> {
                 v.focus_close = false;
             }
         }
-        for a in out.actions {
-            self.on_loupe_action(a);
+        // Nur merken: ausgefuehrt in `logic()` (`tick_loupe`).
+        self.loupe_reqs
+            .extend(out.actions.into_iter().map(LoupeReq::Action));
+    }
+
+    /// Offene Anforderungen ausfuehren (Anfang von `tick_loupe`). Eine
+    /// Aktion kann ueber `dispatch` einen Befehl nachreichen; der laeuft
+    /// im selben Durchgang.
+    fn take_loupe_reqs(&mut self) {
+        for _ in 0..4 {
+            let reqs = std::mem::take(&mut self.loupe_reqs);
+            if reqs.is_empty() {
+                return;
+            }
+            for r in reqs {
+                match r {
+                    LoupeReq::Command(c) => self.loupe_command(c),
+                    LoupeReq::Action(a) => self.on_loupe_action(a),
+                    LoupeReq::Tile(id, double) => self.loupe_from_tile(id, double),
+                }
+            }
         }
     }
 }
