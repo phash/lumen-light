@@ -669,34 +669,56 @@ fn scope_menge() {
 
 // ----- Esc-Stapel (Ruling 17) -----
 
-/// Erwartete Stufe nach Ruling 17, von Hand.
-fn stufe(e: &EscInput) -> EscStep {
-    if e.popup_open {
-        return EscStep::ClosePopup;
-    }
-    if e.panel_open {
-        return EscStep::ClosePanel;
-    }
-    match e.overlay {
-        Overlay::Loupe { zoomed: true } => return EscStep::LeaveZoom,
-        Overlay::Loupe { zoomed: false } | Overlay::Compare | Overlay::Dialog => {
-            return EscStep::CloseOverlay;
-        }
-        Overlay::None => {}
-    }
-    if e.modal_open {
-        EscStep::CloseModal
-    } else if e.picker_active {
-        EscStep::EndPicker
-    } else if e.crop_mode {
-        EscStep::LeaveCrop
-    } else if e.selection_nonempty {
-        EscStep::ClearSelection
-    } else {
-        EscStep::Nothing
+/// Wirkung einer Esc-Stufe auf den Zustand (was die App dann schliesst).
+fn anwenden(e: &mut EscInput, s: EscStep) {
+    match s {
+        EscStep::ClosePopup => e.popup_open = false,
+        EscStep::ClosePanel => e.panel_open = false,
+        EscStep::LeaveZoom => e.overlay = Overlay::Loupe { zoomed: false },
+        EscStep::CloseOverlay => e.overlay = Overlay::None,
+        EscStep::CloseModal => e.modal_open = false,
+        EscStep::EndPicker => e.picker_active = false,
+        EscStep::LeaveCrop => e.crop_mode = false,
+        EscStep::ClearSelection => e.selection_nonempty = false,
+        EscStep::Nothing => {}
     }
 }
 
+/// Was offen ist, als Liste in der Schliess-Reihenfolge von Ruling 17
+/// (Popup, Feld, Zoom, Ebene, Dialog, Pipette, Crop, Auswahl).
+fn offen_ruling_17(e: &EscInput) -> Vec<EscStep> {
+    let mut v = Vec::new();
+    if e.popup_open {
+        v.push(EscStep::ClosePopup);
+    }
+    if e.panel_open {
+        v.push(EscStep::ClosePanel);
+    }
+    if e.overlay == (Overlay::Loupe { zoomed: true }) {
+        v.push(EscStep::LeaveZoom);
+    }
+    if e.overlay != Overlay::None {
+        v.push(EscStep::CloseOverlay);
+    }
+    if e.modal_open {
+        v.push(EscStep::CloseModal);
+    }
+    if e.picker_active {
+        v.push(EscStep::EndPicker);
+    }
+    if e.crop_mode {
+        v.push(EscStep::LeaveCrop);
+    }
+    if e.selection_nonempty {
+        v.push(EscStep::ClearSelection);
+    }
+    v
+}
+
+/// Verhalten statt Spiegel: je Zustand Esc druecken, bis nichts mehr
+/// geschieht. Jeder Druck schliesst genau das Oberste (eine Wirkung je
+/// Druck, verbraucht), die Folge ist die Ruling-17-Reihenfolge des Offenen,
+/// danach `Nothing`.
 #[test]
 fn escape_reihenfolge() {
     let overlays = [
@@ -711,7 +733,7 @@ fn escape_reihenfolge() {
     for bits in 0u8..64 {
         let b = |i: u8| bits & (1 << i) != 0;
         for overlay in overlays {
-            let e = EscInput {
+            let start = EscInput {
                 popup_open: b(0),
                 panel_open: b(1),
                 overlay,
@@ -720,46 +742,44 @@ fn escape_reihenfolge() {
                 crop_mode: b(4),
                 selection_nonempty: b(5),
             };
-            let s = escape_step(&e);
-            assert_eq!(s, stufe(&e), "{e:?}");
-            // Jede Stufe verbraucht: es gibt genau dann keine Wirkung, wenn
-            // nichts offen ist.
-            let nichts = !bits_gesetzt(&e) && overlay == Overlay::None;
-            assert_eq!(s == EscStep::Nothing, nichts, "{e:?}");
-            gesehen.insert(format!("{s:?}"));
+            let mut e = start;
+            let mut folge = Vec::new();
+            loop {
+                let s = escape_step(&e);
+                if s == EscStep::Nothing {
+                    break;
+                }
+                assert!(folge.len() < 9, "Esc endet nicht: {start:?}");
+                gesehen.insert(format!("{s:?}"));
+                folge.push(s);
+                let vorher = e;
+                anwenden(&mut e, s);
+                assert_ne!(e, vorher, "Stufe {s:?} ohne Wirkung: {start:?}");
+            }
+            assert_eq!(folge, offen_ruling_17(&start), "{start:?}");
+            assert_eq!(e, EscInput::default(), "alles zu: {start:?}");
             n += 1;
         }
     }
+    gesehen.insert(format!("{:?}", escape_step(&EscInput::default())));
     assert_eq!(n, 320);
     assert_eq!(gesehen.len(), 9, "alle Stufen erreichbar: {gesehen:?}");
-    // Reihenfolge an Beispielen.
-    let leer = EscInput::default();
-    assert_eq!(escape_step(&leer), EscStep::Nothing);
-    let z = EscInput {
+    // Beispiele aus der Spec: Lupe gezoomt mit Auswahl -> Zoom, Lupe,
+    // Auswahl.
+    let e = EscInput {
         overlay: Overlay::Loupe { zoomed: true },
         selection_nonempty: true,
-        ..leer
+        ..EscInput::default()
     };
-    assert_eq!(escape_step(&z), EscStep::LeaveZoom);
-    let z = EscInput {
-        overlay: Overlay::Loupe { zoomed: false },
-        ..z
-    };
-    assert_eq!(escape_step(&z), EscStep::CloseOverlay);
-    let z = EscInput {
-        overlay: Overlay::None,
-        ..z
-    };
-    assert_eq!(escape_step(&z), EscStep::ClearSelection);
-}
-
-fn bits_gesetzt(e: &EscInput) -> bool {
-    e.popup_open
-        || e.panel_open
-        || e.modal_open
-        || e.picker_active
-        || e.crop_mode
-        || e.selection_nonempty
+    assert_eq!(
+        offen_ruling_17(&e),
+        [
+            EscStep::LeaveZoom,
+            EscStep::CloseOverlay,
+            EscStep::ClearSelection
+        ]
+    );
+    assert_eq!(escape_step(&e), EscStep::LeaveZoom);
 }
 
 // ----- Hilfe -----

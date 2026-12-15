@@ -729,7 +729,6 @@ fn foreign_banner() -> Banner {
     b
 }
 
-/// Meta-Aenderung eines Bibliotheks-Befehls (Taste 0–5, 6–9, P/X/U).
 /// Lupen-Aktion zu einem Meta-Patch einer Taste (Sterne, Label, Markierung).
 fn loupe_meta_action(p: &ImageMetaPatch) -> Option<crate::loupe::ui::LoupeAction> {
     use crate::loupe::ui::LoupeAction;
@@ -742,6 +741,7 @@ fn loupe_meta_action(p: &ImageMetaPatch) -> Option<crate::loupe::ui::LoupeAction
     }
 }
 
+/// Meta-Aenderung eines Bibliotheks-Befehls (Taste 0–5, 6–9, P/X/U).
 fn library_patch(c: &str) -> Option<ImageMetaPatch> {
     let mut p = ImageMetaPatch::default();
     if let Some(r) = cmd::LIBRARY_RATE.iter().position(|x| *x == c) {
@@ -1291,7 +1291,10 @@ impl<R: Renderer> LumenApp<R> {
             self.export_result = None;
         } else if self.export_request.is_some() {
             self.on_export_dialog_action(ExportDialogAction::Cancel);
-        } else if self.library.dialog_open() {
+        } else if self.library.card_dialog().is_some() {
+            // Kamera-Import wie „Abbrechen“ (laufender Scan wird abgebrochen).
+            self.on_card_action(CardAction::Cancel);
+        } else if self.library.dialog().is_some() {
             self.close_library_dialog();
         } else if self.quit.dialog().is_some() {
             self.quit.cancel();
@@ -1308,7 +1311,10 @@ impl<R: Renderer> LumenApp<R> {
     }
 
     /// Eingang des Esc-Stapels aus dem App-Zustand (ohne Popup: das kennt
-    /// nur egui, `input::preprocess_keys` setzt es).
+    /// nur egui, `input::preprocess_keys` setzt es). Jeder offene Dialog
+    /// steht als `overlay = Dialog` darin; `EscStep::CloseModal` erreicht die
+    /// App darum nie (`CloseOverlay` greift vorher), `escape()` behandelt
+    /// beide gleich ueber `close_top_layer`.
     pub fn esc_input(&self) -> EscInput {
         let overlay = self.key_surface();
         let library = self.view == MainView::Library;

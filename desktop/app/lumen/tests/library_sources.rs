@@ -126,6 +126,14 @@ fn entfernen_bestaetigung_text_mit_zahl() {
     l.klick_id(&ids::folder_remove_cancel(FolderId(1)));
     assert!(!l.gibt(&ids::folder_remove_confirm(FolderId(1))));
     assert_eq!(l.fake.count(|c| matches!(c, Call::RemoveFolder(..))), 0);
+    // Esc ebenso (Esc-Stapel, Task 8).
+    l.klick_id(&ids::folder_menu(FolderId(1)));
+    l.klick_id(&ids::folder_remove(FolderId(1)));
+    assert!(l.gibt(&ids::folder_remove_confirm(FolderId(1))));
+    l.taste(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(!l.gibt(&ids::folder_remove_confirm(FolderId(1))));
+    assert!(l.a().library().dialog().is_none());
+    assert_eq!(l.fake.count(|c| matches!(c, Call::RemoveFolder(..))), 0);
     // Bestaetigen.
     l.klick_id(&ids::folder_menu(FolderId(1)));
     l.klick_id(&ids::folder_remove(FolderId(1)));

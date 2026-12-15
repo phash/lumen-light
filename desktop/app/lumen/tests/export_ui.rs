@@ -674,6 +674,10 @@ fn hinweis_begleitdatei_defekt() {
             .count(),
         0
     );
+    // Esc schliesst die Liste (Esc-Stapel, Task 8).
+    m.l.taste(Key::Escape, Modifiers::NONE);
+    assert_eq!(m.l.a().export_result_open(), None);
+    assert!(!m.l.gibt(ids::EXPORT_ERRORS));
 }
 
 #[test]

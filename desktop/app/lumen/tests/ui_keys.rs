@@ -1044,3 +1044,59 @@ fn esc_hebt_auswahl_auf() {
     l.taste(Key::Escape, Modifiers::NONE);
     assert_eq!(l.a().dispatch_log().len(), log, "Esc ohne Wirkung");
 }
+
+/// Esc schliesst jeden Dialog unter `dialog_open` (Fix-Runde Task 8):
+/// Import-Ergebnis, Stapel-Entfernen, Karten-Hinweis, „Über Lumen“; die
+/// Auswahl bleibt dabei. (Hilfe: `esc_reihenfolge_ui`; Export, Rueckfrage,
+/// Ergebnisliste: `export_ui.rs`; Ordner entfernen: `library_sources.rs`;
+/// Kartendialog: `library_card.rs`; Beenden: `lifecycle.rs`.)
+#[test]
+fn esc_schliesst_bibliotheks_dialoge() {
+    use lumen::library::state::LibraryDialog;
+    use lumen_catalog::{CatalogEvent, ImportId, JobId, JobKind, JobSummary};
+    let mut l = bibliothek(3);
+    // Import mit Fehlern.
+    let mut s = JobSummary {
+        import_id: Some(ImportId(1)),
+        added: 1,
+        failed: 1,
+        ..JobSummary::default()
+    };
+    s.errors.push(("/fotos/x.NEF".into(), "kaputt".into()));
+    l.fake.push(CatalogEvent::JobDone {
+        job: JobId(1),
+        kind: JobKind::Import,
+        summary: s,
+    });
+    l.laufen(2);
+    assert!(l.gibt(ids::IMPORT_RESULT));
+    l.taste(Key::Escape, Modifiers::NONE);
+    assert!(!l.gibt(ids::IMPORT_RESULT), "Import-Ergebnis");
+    // Stapel-Entfernen: Esc schliesst nur den Dialog.
+    l.app().dispatch(cmd::LIBRARY_SELECT_ALL).unwrap();
+    l.app().dispatch(cmd::LIBRARY_REMOVE_SELECTED).unwrap();
+    l.laufen(2);
+    assert!(l.gibt(ids::REMOVE_SELECTED_DIALOG));
+    l.taste(Key::Escape, Modifiers::NONE);
+    assert!(!l.gibt(ids::REMOVE_SELECTED_DIALOG), "Stapel-Entfernen");
+    assert_eq!(l.a().library().selection().len(), 3, "Auswahl bleibt");
+    // Karten-Hinweis.
+    l.app()
+        .__library_mut()
+        .set_dialog(Some(LibraryDialog::CardHint("/media/karte/DCIM".into())));
+    l.laufen(2);
+    assert!(l.gibt(ids::IMPORT_CARD_HINT));
+    l.taste(Key::Escape, Modifiers::NONE);
+    assert!(!l.gibt(ids::IMPORT_CARD_HINT), "Karten-Hinweis");
+    assert!(l.a().library().dialog().is_none());
+    // „Über Lumen“.
+    l.app().dispatch(cmd::HELP_ABOUT).unwrap();
+    l.laufen(1);
+    assert!(l.a().about_open());
+    l.taste(Key::Escape, Modifiers::NONE);
+    assert!(!l.a().about_open(), "Über Lumen");
+    assert_eq!(l.a().library().selection().len(), 3, "Auswahl bleibt");
+    // Erst jetzt hebt Esc die Auswahl auf.
+    l.taste(Key::Escape, Modifiers::NONE);
+    assert!(l.a().library().selection().is_empty());
+}
