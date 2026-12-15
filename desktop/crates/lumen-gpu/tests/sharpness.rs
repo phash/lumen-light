@@ -442,6 +442,40 @@ fn tile_wie_ganzes() {
     }
 }
 
+/// 7a-Review: `edges_long_edge == 0` panikte (leere Maskenzeile); jetzt
+/// gilt mindestens 1.
+#[test]
+fn pooling_ziel_null_wird_eins() {
+    let img = grau(130, 70, |x, _| if x < 65 { 0.05 } else { 0.6 });
+    let m = measure(&img, &modell([0.0; NOISE_CLASSES], 130), 0);
+    assert_eq!(m.edges_size, [1, 1]);
+    assert_eq!(m.edges.len(), 1);
+    assert!(m.edges[0] >= EDGE_MIN, "Kante geht beim Pooling verloren");
+}
+
+/// 7a-Review: `wx + ww` lief ueber und liess ein Fenster ausserhalb der
+/// Quelle durch (Release); jetzt die klare Meldung.
+#[test]
+#[should_panic(expected = "ausserhalb der Quelle")]
+fn tile_fenster_ueberlauf_klare_meldung() {
+    let img = grau(16, 16, |_, _| 0.2);
+    let th = Thresholds {
+        t: [1.0; NOISE_CLASSES],
+    };
+    let _ = measure_tile(&img, [u32::MAX - 1, 0, 2, 4], &th);
+}
+
+/// Wie `tile_fenster_ueberlauf_klare_meldung` fuer die Hoehe.
+#[test]
+#[should_panic(expected = "ausserhalb der Quelle")]
+fn tile_fenster_ueberlauf_hoehe_klare_meldung() {
+    let img = grau(16, 16, |_, _| 0.2);
+    let th = Thresholds {
+        t: [1.0; NOISE_CLASSES],
+    };
+    let _ = measure_tile(&img, [0, u32::MAX - 1, 4, 2], &th);
+}
+
 // ---------------------------------------------------------------- Korpus
 
 #[test]

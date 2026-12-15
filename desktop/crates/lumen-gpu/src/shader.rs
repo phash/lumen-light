@@ -8,7 +8,9 @@
 //! den Block `shaders/shared.wgsl` (Bindungen 2, 5, 6, 7 und `vs_main`).
 //! Der Detail-Cache-Pass (`detail_cache_wgsl`, N5 Task 3) und der
 //! Entrauschen-Vorpass (`denoise_wgsl`, N5 Task 6) haben eigene
-//! Vertex-Shader.
+//! Vertex-Shader. Das Schaerfe-Overlay (`sharpness_overlay_wgsl`, N7 Task
+//! 7b) nutzt `shared.wgsl` (Geo, `vs_main`, `lens_uv`) und eigene Konstanten
+//! `OV_*` aus `sharpness_overlay`.
 
 use lumen_core::adjustments::{
     HSL_HUE_GAIN, HSL_LUM_GAIN, HSL_SIGMA, HslChannel, LOCAL_CONTRAST_GAIN,
@@ -38,6 +40,8 @@ const DETAIL_CACHE_BODY: &str = include_str!("shaders/detail_cache.wgsl");
 /// Starlet-Entrauschen (`vs_denoise`, `fs_h1`, `fs_h`, `fs_v1`, `fs_v`,
 /// `fs_compose`, N5 Task 6).
 const DENOISE_BODY: &str = include_str!("shaders/denoise.wgsl");
+/// Schaerfe-Overlay (`fs_edges`, `fs_heat`, N7 Task 7b).
+const SHARPNESS_OVERLAY_BODY: &str = include_str!("shaders/sharpness_overlay.wgsl");
 
 /// Eine Konstante des Prelude: Name und Wert aus lumen-core.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -196,5 +200,53 @@ pub fn detail_cache_wgsl() -> String {
 pub fn denoise_wgsl() -> String {
     let mut s = wgsl_prelude();
     s.push_str(DENOISE_BODY);
+    s
+}
+
+/// Konstantenblock des Schaerfe-Overlays (`OV_*`) aus den Rust-Konstanten in
+/// `sharpness` und `sharpness_overlay` (eine Quelle fuer Shader und Tests).
+fn overlay_consts() -> String {
+    use crate::sharpness::{EDGE_MIN, EDGE_RAND, HEAT_HI, HEAT_LO};
+    use crate::sharpness_overlay::{
+        CIVIDIS, EDGE_RAND_ALPHA, EDGE_RGB, HEAT_ALPHA, NO_STRUCTURE_ALPHA, NO_STRUCTURE_GRAY,
+    };
+    let f = |x: f32| f32_literal(f64::from(x));
+    let v3 = |c: [f32; 3]| format!("vec3<f32>({}, {}, {})", f(c[0]), f(c[1]), f(c[2]));
+    let rgb = EDGE_RGB.map(|c| f32::from(c) / 255.0);
+    let mut s = String::from(
+        "// Generiert von lumen_gpu::shader (Schaerfe-Overlay). Nicht von Hand aendern.\n",
+    );
+    s.push_str(&format!("const OV_EDGE_RAND: u32 = {EDGE_RAND}u;\n"));
+    s.push_str(&format!("const OV_EDGE_MIN: u32 = {EDGE_MIN}u;\n"));
+    s.push_str(&format!("const OV_EDGE_RGB: vec3<f32> = {};\n", v3(rgb)));
+    s.push_str(&format!(
+        "const OV_RAND_ALPHA: f32 = {};\n",
+        f(EDGE_RAND_ALPHA)
+    ));
+    s.push_str(&format!("const OV_HEAT_ALPHA: f32 = {};\n", f(HEAT_ALPHA)));
+    s.push_str(&format!("const OV_GRAY: f32 = {};\n", f(NO_STRUCTURE_GRAY)));
+    s.push_str(&format!(
+        "const OV_GRAY_ALPHA: f32 = {};\n",
+        f(NO_STRUCTURE_ALPHA)
+    ));
+    s.push_str(&format!("const OV_LOG_LO: f32 = {};\n", f(HEAT_LO.ln())));
+    s.push_str(&format!("const OV_LOG_HI: f32 = {};\n", f(HEAT_HI.ln())));
+    for (i, c) in CIVIDIS.iter().enumerate() {
+        s.push_str(&format!("const OV_CIVIDIS_{i}: vec3<f32> = {};\n", v3(*c)));
+    }
+    s.push('\n');
+    s
+}
+
+/// Vollstaendiges Modul des Schaerfe-Overlays (`vs_main` + `fs_edges` /
+/// `fs_heat`, N7 Task 7b): Prelude, `shared.wgsl` (Geo, `vs_main`,
+/// `lens_uv` textgleich mit Develop), Overlay-Konstanten,
+/// `sharpness_overlay.wgsl`.
+pub fn sharpness_overlay_wgsl() -> String {
+    let mut s = wgsl_prelude();
+    s.push_str(SHARED_DECLS);
+    s.push('\n');
+    s.push_str(&overlay_consts());
+    s.push_str(SHARPNESS_OVERLAY_BODY);
     s
 }

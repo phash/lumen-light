@@ -39,6 +39,10 @@
 //! Seit N7 Task 7a misst `sharpness::measure` (CPU, rein) auf dem vollen
 //! Decode Kanten und Heatmap fuer das Schaerfe-Overlay der Lupe;
 //! `measure_tile` liefert die Kantenmaske einer Zoom-Kachel.
+//! Seit N7 Task 7b zeichnet `Developer::render_sharpness_overlay` (Pass
+//! `sharpness-overlay`, `shaders/sharpness_overlay.wgsl`) die Messung aus
+//! `SharpnessTextures` als Kanten oder Heatmap mit der Develop-Geometrie;
+//! die Linsenabbildung `lens_uv` liegt dafuer in `shared.wgsl`.
 
 pub mod adapter;
 pub mod denoise;
@@ -59,6 +63,7 @@ mod readback;
 pub mod sched;
 pub mod shader;
 pub mod sharpness;
+mod sharpness_overlay;
 pub mod thumb;
 mod timer;
 mod variant;
@@ -91,6 +96,10 @@ pub use sched::{Admit, GpuScheduler, MAX_BG_SUBMIT_MS, PAUSE_AFTER_INTERACTION_M
 pub use sharpness::{
     EDGE_MIN, EDGE_RAND, HEAT_BLOCK_PX, HEAT_HI, HEAT_LO, HEAT_NO_STRUCTURE, K_EDGE,
     MIN_EDGE_FRACTION, SIGMA_FLOOR, SOBEL_NOISE_GAIN, SharpnessMap, Thresholds, edge_code,
+};
+pub use sharpness_overlay::{
+    CIVIDIS, EDGE_RAND_ALPHA, EDGE_RGB, HEAT_ALPHA, NO_STRUCTURE_ALPHA, NO_STRUCTURE_GRAY,
+    OVERLAY_FORMAT, OVERLAY_LABEL, OverlayMode, SharpnessTextures,
 };
 pub use thumb::{ThumbJob, ThumbOutput, ThumbRenderer};
 pub use timer::{CORE_WINDOW, CoreWindow, GpuTimer, p95_nearest_rank};

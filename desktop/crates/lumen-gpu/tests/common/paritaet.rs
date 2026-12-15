@@ -119,16 +119,49 @@ impl ParitaetBericht {
 /// `ganz`-Koordinaten fuer die Naht-Pruefung (nur innere Kanten).
 pub fn paritaet_bericht(ganz: &Rgb16Image, k: &Rgb16Image, rects: &[[u32; 4]]) -> ParitaetBericht {
     let (max16, ungleich) = max_abw16(ganz, k);
-    let w = ganz.width as usize;
-    let (bw, bh) = (ganz.width, ganz.height);
+    let a8: Vec<u8> = ganz.data.iter().map(|v| acht(*v)).collect();
+    let b8: Vec<u8> = k.data.iter().map(|v| acht(*v)).collect();
+    let mut b = bericht_8(&a8, &b8, [ganz.width, ganz.height], 3, rects);
+    b.max16 = max16;
+    b.ungleich = ungleich;
+    b
+}
+
+/// Wie `paritaet_bericht` fuer 8-bit-Bilder mit 4 Kanaelen (RGBA8, z. B.
+/// das Schaerfe-Overlay, N7 Task 7b): alle vier Kanaele zaehlen, `max16` =
+/// `max8`, `ungleich` = ungleiche 8-bit-Werte.
+pub fn paritaet_bericht_rgba8(
+    ganz: &[u8],
+    k: &[u8],
+    size: [u32; 2],
+    rects: &[[u32; 4]],
+) -> ParitaetBericht {
+    assert_eq!(ganz.len(), k.len());
+    let mut b = bericht_8(ganz, k, size, 4, rects);
+    b.max16 = u16::from(b.max8);
+    b.ungleich = ganz.iter().zip(k).filter(|(x, y)| x != y).count();
+    b
+}
+
+/// Regel auf 8-bit-Werten (`kanaele` je Pixel); `max16`/`ungleich` setzt
+/// der Aufrufer.
+fn bericht_8(
+    ganz: &[u8],
+    k: &[u8],
+    size: [u32; 2],
+    kanaele: usize,
+    rects: &[[u32; 4]],
+) -> ParitaetBericht {
+    let [bw, bh] = size;
+    let w = bw as usize;
     let abw = |x: u32, y: u32, c: usize| {
-        let i = (y as usize * w + x as usize) * 3 + c;
-        acht(ganz.data[i]).abs_diff(acht(k.data[i]))
+        let i = (y as usize * w + x as usize) * kanaele + c;
+        ganz[i].abs_diff(k[i])
     };
     let mut max8 = 0u8;
     let mut ausreisser = 0usize;
-    for (a, b) in ganz.data.iter().zip(&k.data) {
-        let d = acht(*a).abs_diff(acht(*b));
+    for (a, b) in ganz.iter().zip(k) {
+        let d = a.abs_diff(*b);
         max8 = max8.max(d);
         if d > 1 {
             ausreisser += 1;
@@ -155,7 +188,7 @@ pub fn paritaet_bericht(ganz: &Rgb16Image, k: &Rgb16Image, rects: &[[u32; 4]]) -
         for (seite, px) in kanten {
             let n = px
                 .iter()
-                .flat_map(|&(i, j)| (0..3).map(move |c| (i, j, c)))
+                .flat_map(|&(i, j)| (0..kanaele).map(move |c| (i, j, c)))
                 .filter(|&(i, j, c)| abw(i, j, c) > 1)
                 .count();
             naht_max = naht_max.max(n);
@@ -165,9 +198,9 @@ pub fn paritaet_bericht(ganz: &Rgb16Image, k: &Rgb16Image, rects: &[[u32; 4]]) -
         }
     }
     ParitaetBericht {
-        werte: ganz.data.len(),
-        max16,
-        ungleich,
+        werte: ganz.len(),
+        max16: 0,
+        ungleich: 0,
         max8,
         ausreisser,
         naht_max,

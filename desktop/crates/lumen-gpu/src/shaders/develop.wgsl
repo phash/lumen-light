@@ -262,15 +262,14 @@ fn fs_main(vin: VsOut) -> @location(0) vec4<f32> {
   // v_uv aus dem Vertex-Shader: Crop und Rotation stecken in der UV-Matrix.
   let v_uv = vin.uv;
 
-  // Verzeichnung (Brown-Conrady 1-Term) vor dem Texture-Fetch. Uniformer
-  // Zweig: ohne Verzeichnung und ohne TCA ist src_uv = v_uv.
+  // Verzeichnung (Brown-Conrady 1-Term) vor dem Texture-Fetch ueber
+  // lens_uv aus shared.wgsl (N7 Task 7b, dieselbe Abbildung nutzt das
+  // Schaerfe-Overlay). Uniformer Zweig: ohne Verzeichnung und ohne TCA ist
+  // src_uv = v_uv. dc, dr2 und kg brauchen TCA und Vignette weiter.
   let dc = v_uv - 0.5;
   let dr2 = dot(dc, dc);
   let kg = geo.lens.x * DISTORTION_GAIN;
-  var src_uv = v_uv;
-  if (LENS_STAGE && geo.flags.x != 0u) {
-    src_uv = dc * (1.0 + kg * dr2) + 0.5;
-  }
+  let src_uv = lens_uv(v_uv, LENS_STAGE);
   // TCA: R und B mit eigenem Verzeichnungsfaktor, G und A bei src_uv
   // (drei Fetches); sonst ein Fetch. Variante TCA_STAGE und Web-Schwelle.
   var src: vec4<f32>;

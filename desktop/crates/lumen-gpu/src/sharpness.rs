@@ -266,7 +266,7 @@ struct Band {
 
 /// Misst ein volles Decode: Schwellen aus `noise` fuer die lange Kante von
 /// `img`, Sobel auf linearem Y in voller Aufloesung, Kanten-Maske per
-/// Max-Pooling auf die lange Kante `edges_long_edge` (Proxy-Quellgroesse;
+/// Max-Pooling auf die lange Kante `edges_long_edge` (mindestens 1; Proxy-Quellgroesse;
 /// kleinere Bilder ungepoolt), Heatmap je `HEAT_BLOCK_PX`-Block (90.
 /// Perzentil von Gradient/T der Pixel ueber T, `HEAT_NO_STRUCTURE` unter
 /// `MIN_EDGE_FRACTION`). Streifen aus ganzen Blockzeilen parallel ueber
@@ -275,7 +275,8 @@ struct Band {
 pub fn measure(img: &Rgb16Image, noise: &NoiseModel, edges_long_edge: u32) -> SharpnessMap {
     let th = Thresholds::from_noise(noise, img.width.max(img.height));
     let (w, h) = (img.width as usize, img.height as usize);
-    let [ew, eh] = pooled_size(img.width, img.height, edges_long_edge);
+    // Mindestens 1 (7a-Review: 0 ergab eine leere Maskenzeile, Panik).
+    let [ew, eh] = pooled_size(img.width, img.height, edges_long_edge.max(1));
     let (ew, eh) = (ew as usize, eh as usize);
     let ox: Vec<u32> = (0..w).map(|x| (x * ew / w) as u32).collect();
     let bp = HEAT_BLOCK_PX as usize;
@@ -385,7 +386,8 @@ pub fn measure(img: &Rgb16Image, noise: &NoiseModel, edges_long_edge: u32) -> Sh
 pub fn measure_tile(img: &Rgb16Image, window: [u32; 4], thresholds: &Thresholds) -> Vec<u8> {
     let [wx, wy, ww, wh] = window;
     assert!(
-        wx + ww <= img.width && wy + wh <= img.height,
+        wx.checked_add(ww).is_some_and(|e| e <= img.width)
+            && wy.checked_add(wh).is_some_and(|e| e <= img.height),
         "Fenster {window:?} ausserhalb der Quelle {}x{}",
         img.width,
         img.height

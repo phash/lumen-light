@@ -19,6 +19,9 @@ use crate::mask_effect::{MASK_EFFECT_FORMAT, MaskEffectCache, MaskEffectKey, hal
 use crate::masks::{Masks, pack_masks};
 use crate::params::{DevelopParams, Geo, HslLut, RenderRef, Uniforms, output_size};
 use crate::shader::{detail_cache_wgsl, develop_wgsl_for, mask_effect_wgsl};
+use crate::sharpness_overlay::{
+    OVERLAY_FORMAT, OVERLAY_LABEL, OverlayMode, OverlayPipelines, SharpnessTextures, predict_ms,
+};
 use crate::timer::GpuTimer;
 use crate::variant::Variant;
 
@@ -788,6 +791,9 @@ pub struct Developer {
     counters: Mutex<CacheCounters>,
     /// ns je Pixel je `PassKind` (`predict_pass_ms`), gleitend gemittelt.
     ns_per_px: Mutex<[f64; PassKind::COUNT]>,
+    /// Schaerfe-Overlay (N7 Task 7b, `render_sharpness_overlay`); `new`
+    /// baut es sofort, die uebrigen Konstruktoren beim ersten Bedarf.
+    overlay: OnceLock<OverlayPipelines>,
 }
 
 /// Was `build` an Pipelines anlegt.
@@ -1070,6 +1076,7 @@ impl Developer {
         let detail_pipeline_slot = OnceLock::new();
         let (denoise_bgl, denoise_pipeline_layout) = denoise_pass::layouts(device);
         let denoise_pipelines = OnceLock::new();
+        let overlay = OnceLock::new();
         let lazy = matches!(bau, Bau::Lazy);
         if matches!(bau, Bau::Alle { .. }) {
             // Entrauschen ebenso synchron (Plan Task 6), keine Variante.
@@ -1079,6 +1086,8 @@ impl Developer {
             let _ = mask_pipeline.set(masken_pipeline(device, &mask_pipeline_layout));
             // Detail-Cache ebenso synchron, keine Variante (Plan Task 3).
             let _ = detail_pipeline_slot.set(detail_pipeline(device, &detail_pipeline_layout));
+            // Schaerfe-Overlay: zwei kleine Pipelines, sofort (N7 Task 7b).
+            let _ = overlay.set(OverlayPipelines::new(device));
         }
         match bau {
             Bau::Alle { gate, fail } => {
@@ -1352,6 +1361,7 @@ impl Developer {
             lazy_tried: Mutex::new([false; Variant::COUNT]),
             counters: Mutex::new(CacheCounters::default()),
             ns_per_px: Mutex::new(PassKind::ALL.map(PassKind::start_ns_per_px)),
+            overlay,
         }
     }
 
@@ -2595,6 +2605,133 @@ impl Developer {
             Some(&mut nach),
         )?;
         Ok(tex)
+    }
+}
+
+impl Developer {
+    /// Schaerfe-Overlay (N7 Task 7b, Pass `sharpness-overlay`): zeichnet die
+    /// Messung `tex` in der Darstellung `mode` in eine neue RGBA8-Textur
+    /// (`OVERLAY_FORMAT`, vormultipliziertes Alpha, sRGB-kodiert; Usage
+    /// `RENDER_ATTACHMENT | TEXTURE_BINDING | COPY_SRC`) in der Groesse
+    /// `r.out_tile`. Geometrie wie `render_uncached_ref`: `Geo::for_ref(params,
+    /// r)` (UV-Matrix der ganzen Ausgabe, bei einer Kachel mal Kachel-UV,
+    /// Verzeichnung ueber `lens_uv`, TCA nicht). `r.window` und `r.src_size`
+    /// bestimmen nur die Geometrie; welche Kanten gelesen werden, sagt
+    /// `tex` (`edges_window`, `with_tile_edges`). Quell-UV ausserhalb der
+    /// Quelle bleibt durchsichtig. Ein Command-Buffer an `encoders` mit der
+    /// vorhergesagten GPU-Zeit (Zeitmess-Haken wie bei `render_uncached_ref`;
+    /// die Rueckgabe wird nicht in `predict_pass_ms` verrechnet). Uniforms
+    /// liegen in eigenen Puffern je Aufruf, ein spaeter eingereichter Buffer
+    /// sieht also seine eigenen Werte.
+    /// Fehler `BadRenderRef` wie `render_uncached_ref` (Kachel ausserhalb
+    /// oder bei Teil-Kachel `out_size` nicht `output_size(src_size, params)`).
+    pub fn render_sharpness_overlay(
+        &self,
+        gpu: &Gpu,
+        tex: &SharpnessTextures,
+        params: &DevelopParams,
+        r: RenderRef,
+        mode: OverlayMode,
+        encoders: &mut dyn FnMut(wgpu::CommandBuffer, f64) -> Option<f64>,
+    ) -> Result<wgpu::Texture, GpuError> {
+        self.verlust_pruefen(gpu)?;
+        let target = [r.out_tile[2], r.out_tile[3]];
+        if target[0] == 0 || target[1] == 0 {
+            return Err(GpuError::EmptyImage);
+        }
+        r.check().map_err(GpuError::BadRenderRef)?;
+        if !r.tile_is_whole() {
+            let soll = output_size(r.src_size[0], r.src_size[1], params);
+            if r.out_size != soll {
+                return Err(GpuError::BadRenderRef(format!(
+                    "Ausgabe {:?} ist nicht output_size {:?} der Quelle",
+                    r.out_size, soll
+                )));
+            }
+        }
+        let device = &gpu.device;
+        let pipes = self.overlay.get_or_init(|| OverlayPipelines::new(device));
+        let bereich = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let out = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(OVERLAY_LABEL),
+            size: wgpu::Extent3d {
+                width: target[0],
+                height: target[1],
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: OVERLAY_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        if let Some(e) = pollster::block_on(bereich.pop()) {
+            return Err(GpuError::OutOfMemory(e.to_string()));
+        }
+        let view = out.create_view(&wgpu::TextureViewDescriptor::default());
+        let geo = Geo::for_ref(params, &r);
+        let geo_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("sharpness-overlay-geo"),
+            contents: bytemuck::bytes_of(&geo),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let ov_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("sharpness-overlay-ov"),
+            contents: bytemuck::bytes_of(&tex.uniform()),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sharpness-overlay-bg"),
+            layout: &pipes.bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: geo_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 10,
+                    resource: ov_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 11,
+                    resource: wgpu::BindingResource::TextureView(tex.edges_view()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 12,
+                    resource: wgpu::BindingResource::TextureView(tex.heat_view()),
+                },
+            ],
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some(OVERLAY_LABEL),
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some(OVERLAY_LABEL),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(pipes.for_mode(mode));
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        let px = u64::from(target[0]) * u64::from(target[1]);
+        let _ = encoders(encoder.finish(), predict_ms(px));
+        Ok(out)
     }
 }
 
