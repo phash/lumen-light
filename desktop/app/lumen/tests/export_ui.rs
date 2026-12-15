@@ -296,7 +296,7 @@ fn offenes_bild_live_katalog_erst_nach_flush() {
     let calls = m.l.fake.calls();
     let upsert = calls[vorher..]
         .iter()
-        .position(|c| matches!(c, Call::UpsertEdit(i, _) if *i == ImageId(1)))
+        .position(|c| matches!(c, Call::UpsertEdit(i, ..) if *i == ImageId(1)))
         .map(|p| p + vorher)
         .expect("Autosave beim Bestaetigen im Katalog");
     let laden = calls[vorher..]

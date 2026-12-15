@@ -271,7 +271,7 @@ fn neuere_version_nie_angefasst() {
     assert_eq!(zustand(&t.paths(), "a.jpg"), "newer");
     // Auch ein gescheiterter Schreibversuch erzeugt keinen Neuversuch.
     let id = id_von(&t.paths(), "a.jpg");
-    cat.upsert_edit(id, &stand(0.3), jetzt_ms(), 1);
+    cat.upsert_edit(id, &stand(0.3), jetzt_ms(), None, 1);
     cat.sidecar_failed(id);
     cat.__writer_barrier();
     assert_eq!(pending_zahl(&t.paths()), 0);
@@ -502,7 +502,7 @@ fn externe_aenderung_katalog_gewinnt() {
         bearbeitung(&t.paths(), "a.jpg").is_some()
     });
     let id = id_von(&t.paths(), "a.jpg");
-    cat.upsert_edit(id, &stand(0.9), jetzt_ms(), 7);
+    cat.upsert_edit(id, &stand(0.9), jetzt_ms(), Some(1), 7);
     // Aeltere fremde Datei: der Katalog gewinnt und schreibt sie neu.
     let alt = begleit(&foto, 0.2, "2020-01-01T00:00:00.000Z");
     let bytes = schreib_begleit(&foto, &alt);
@@ -568,7 +568,7 @@ fn karten_volume_keine_pending_writes() {
     import(&cat, &mut rest, &karte);
     let id = id_von(&t.paths(), "a.jpg");
     // Online: gescheitertes Schreiben merkt nichts vor.
-    cat.upsert_edit(id, &stand(0.4), jetzt_ms(), 1);
+    cat.upsert_edit(id, &stand(0.4), jetzt_ms(), None, 1);
     cat.sidecar_failed(id);
     cat.__writer_barrier();
     assert_eq!(pending_zahl(&t.paths()), 0);
@@ -578,7 +578,7 @@ fn karten_volume_keine_pending_writes() {
         CatalogEvent::Volumes(v) if v.iter().any(|s| s.is_card && !s.online) => Some(()),
         _ => None,
     });
-    cat.upsert_edit(id, &stand(0.5), jetzt_ms(), 2);
+    cat.upsert_edit(id, &stand(0.5), jetzt_ms(), Some(1), 2);
     cat.__writer_barrier();
     assert_eq!(pending_zahl(&t.paths()), 0);
     ohne_fehler(&rest);
@@ -605,7 +605,7 @@ fn schreibgeschuetzter_ordner_pending() {
     let (cat, _fake, mut rest) = katalog(&t, Vec::new());
     import(&cat, &mut rest, &root);
     let id = id_von(&t.paths(), "a.jpg");
-    cat.upsert_edit(id, &stand(0.3), jetzt_ms(), 1);
+    cat.upsert_edit(id, &stand(0.3), jetzt_ms(), None, 1);
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o555)).unwrap();
     let mut store = SidecarStore::new(None);
     let mut file = begleit(&foto, 0.3, "2026-12-01T00:00:00.000Z");
@@ -678,7 +678,7 @@ fn eigenes_schreiben_kein_abgleich() {
     let (cat, _fake, mut rest) = katalog(&t, Vec::new());
     import(&cat, &mut rest, &root);
     let id = id_von(&t.paths(), "a.jpg");
-    cat.upsert_edit(id, &stand(0.7), jetzt_ms(), 1);
+    cat.upsert_edit(id, &stand(0.7), jetzt_ms(), None, 1);
     cat.__writer_barrier();
     let mut file = begleit(&foto, 0.7, "2020-01-01T00:00:00.000Z");
     file.edit_state = stand(0.7);
@@ -722,7 +722,7 @@ fn pending_neuversuch_start() {
         let (cat, _fake, mut rest) = katalog(&t, Vec::new());
         import(&cat, &mut rest, &root);
         let id = id_von(&t.paths(), "a.jpg");
-        cat.upsert_edit(id, &stand(0.25), jetzt_ms(), 1);
+        cat.upsert_edit(id, &stand(0.25), jetzt_ms(), None, 1);
         cat.sidecar_failed(id);
         cat.__writer_barrier();
         assert_eq!(pending_zahl(&t.paths()), 1);
@@ -753,7 +753,7 @@ fn pending_sidecar_nach_volume_online() {
         CatalogEvent::Volumes(v) if v.iter().any(|s| !s.online) => Some(()),
         _ => None,
     });
-    cat.upsert_edit(id, &stand(0.35), jetzt_ms(), 1);
+    cat.upsert_edit(id, &stand(0.35), jetzt_ms(), None, 1);
     cat.__writer_barrier();
     assert_eq!(pending_zahl(&t.paths()), 1);
     assert_eq!(
@@ -790,7 +790,7 @@ fn reconcile_fokus_ruft_neuversuch() {
     let (cat, _fake, mut rest) = katalog(&t, Vec::new());
     import(&cat, &mut rest, &root);
     let id = id_von(&t.paths(), "a.jpg");
-    cat.upsert_edit(id, &stand(0.15), jetzt_ms(), 1);
+    cat.upsert_edit(id, &stand(0.15), jetzt_ms(), None, 1);
     cat.sidecar_failed(id);
     cat.__writer_barrier();
     assert_eq!(
@@ -840,7 +840,7 @@ fn inventar_fremder_dateien_unveraendert() {
         .map(|(_, i)| ImageId(i))
         .collect();
     for id in &ids {
-        cat.upsert_edit(*id, &stand(0.5), jetzt_ms(), 1);
+        cat.upsert_edit(*id, &stand(0.5), jetzt_ms(), None, 1);
         cat.sidecar_failed(*id);
     }
     cat.__check_sidecars(ids.clone());
@@ -912,7 +912,7 @@ fn reconcile_vor_erstem_volume_stand_kein_neuversuch() {
         CatalogEvent::Volumes(v) if v.iter().any(|s| !s.online) => Some(()),
         _ => None,
     });
-    cat.upsert_edit(id, &stand(0.45), jetzt_ms(), 1);
+    cat.upsert_edit(id, &stand(0.45), jetzt_ms(), None, 1);
     cat.__writer_barrier();
     assert_eq!(pending_zahl(&t.paths()), 1);
     cat.shutdown();
@@ -966,7 +966,7 @@ fn reconcile_start_doppelt_nicht_den_automatischen_neuversuch() {
     let (cat, _fake, mut rest) = katalog(&t, Vec::new());
     import(&cat, &mut rest, &root);
     let id = id_von(&t.paths(), "a.jpg");
-    cat.upsert_edit(id, &stand(0.55), jetzt_ms(), 1);
+    cat.upsert_edit(id, &stand(0.55), jetzt_ms(), None, 1);
     cat.sidecar_failed(id);
     cat.__writer_barrier();
     cat.shutdown();
@@ -981,6 +981,138 @@ fn reconcile_start_doppelt_nicht_den_automatischen_neuversuch() {
         1,
         "genau ein Start-Neuversuch"
     );
+    ohne_fehler(&rest);
+    cat.shutdown();
+}
+
+// ------------------------------------------- Revisionen (N7 Task 10)
+
+/// Jede Ersetzung durch eine Begleitdatei zaehlt die Revision hoch (Ruling
+/// 19): nach zwei Editor-Speicherungen (Revision 3) gewinnt eine neuere
+/// fremde Datei → Revision 4.
+#[test]
+fn externe_aenderung_datei_gewinnt_revision_plus_1() {
+    let t = TempDir::new("sc-rev-ext");
+    let root = t.0.join("fotos");
+    let foto = root.join("a.jpg");
+    datei(&foto, &jpeg());
+    schreib_begleit(&foto, &begleit(&foto, 0.1, "2026-01-01T00:00:00.000Z"));
+    let (cat, _fake, mut rest) = katalog(&t, Vec::new());
+    import(&cat, &mut rest, &root);
+    warte_db(&cat, &mut rest, || {
+        bearbeitung(&t.paths(), "a.jpg").is_some_and(|(_, _, p)| !p)
+    });
+    let id = id_von(&t.paths(), "a.jpg");
+    cat.upsert_edit(id, &stand(0.2), jetzt_ms(), Some(1), 1);
+    cat.upsert_edit(id, &stand(0.3), jetzt_ms(), Some(2), 2);
+    cat.__writer_barrier();
+    assert_eq!(bearbeitung(&t.paths(), "a.jpg").unwrap().1, 3);
+    let neu = begleit(&foto, 0.5, "2099-01-01T00:00:00.000Z");
+    schreib_begleit(&foto, &neu);
+    rest.clear();
+    cat.__check_sidecars(vec![id]);
+    warte(&cat, &mut rest, |e| match e {
+        CatalogEvent::ImagesChanged(ids) if ids.contains(&id) => Some(()),
+        _ => None,
+    });
+    let (state, revision, provisional) = bearbeitung(&t.paths(), "a.jpg").unwrap();
+    assert_eq!(state, neu.edit_state);
+    assert_eq!(revision, 4);
+    assert!(!provisional);
+    ohne_fehler(&rest);
+    cat.shutdown();
+}
+
+/// `.lumen`-Uebernahme ohne Zeile = Revision 0 + 1; auch nach einem
+/// verworfenen Stand (Fingerabdruck falsch) beginnt die neue Zeile bei 1.
+#[test]
+fn uebernahme_revision_plus_1() {
+    let t = TempDir::new("sc-rev-neu");
+    let root = t.0.join("fotos");
+    let foto = root.join("a.jpg");
+    datei(&foto, &jpeg());
+    let mut falsch = begleit(&foto, 0.42, "2026-11-30T14:03:12.345Z");
+    falsch.image.fingerprint = Fingerprint([0xab; 32]);
+    schreib_begleit(&foto, &falsch);
+    let (cat, _fake, mut rest) = katalog(&t, Vec::new());
+    import(&cat, &mut rest, &root);
+    warte_db(&cat, &mut rest, || {
+        zustand(&t.paths(), "a.jpg") == "mismatch"
+    });
+    assert_eq!(bearbeitung(&t.paths(), "a.jpg"), None);
+    let id = id_von(&t.paths(), "a.jpg");
+    let richtig = begleit(&foto, 0.6, "2026-12-01T10:00:00.000Z");
+    schreib_begleit(&foto, &richtig);
+    cat.__check_sidecars(vec![id]);
+    warte_db(&cat, &mut rest, || {
+        bearbeitung(&t.paths(), "a.jpg").is_some()
+    });
+    let (state, revision, provisional) = bearbeitung(&t.paths(), "a.jpg").unwrap();
+    assert_eq!(state, richtig.edit_state);
+    assert_eq!(revision, 1);
+    assert!(!provisional);
+    ohne_fehler(&rest);
+    cat.shutdown();
+}
+
+/// Ruling 19: `HashVerdict::Drop` loescht die vorlaeufige Zeile und in
+/// derselben Transaktion die `batch_undo_items`-Zeilen dieses Bildes; die
+/// des anderen Bildes und der Datensatz bleiben (die Anzahlpruefung macht
+/// ihn danach ungueltig, Task 11).
+#[test]
+fn drop_loescht_batch_undo_items() {
+    let t = TempDir::new("sc-drop-undo");
+    let root = t.0.join("usb").join("fotos");
+    let a = root.join("a.jpg");
+    let b = root.join("b.jpg");
+    datei(&a, &jpeg());
+    datei(&b, &png());
+    let mut f = begleit(&a, 0.42, "2026-11-30T14:03:12.345Z");
+    f.image.fingerprint = Fingerprint([0xab; 32]);
+    schreib_begleit(&a, &f);
+    let (cat, _fake, mut rest) = katalog(&t, vec![usb(&t)]);
+    import(&cat, &mut rest, &root);
+    let (_, _, provisional) = bearbeitung(&t.paths(), "a.jpg").expect("vorlaeufig");
+    assert!(provisional);
+    let ia = id_von(&t.paths(), "a.jpg");
+    let ib = id_von(&t.paths(), "b.jpg");
+    cat.upsert_edit(ib, &stand(0.3), jetzt_ms(), None, 1);
+    cat.__writer_barrier();
+    let c = direkt(&t.paths());
+    c.execute_batch(&format!(
+        "INSERT INTO batch_undo (id, preset_name, image_count, created_at)
+           VALUES (1, 'Portrait', 2, 0);
+         INSERT INTO batch_undo_items (image_id, prev_state, new_revision) VALUES ({}, NULL, 1);
+         INSERT INTO batch_undo_items (image_id, prev_state, new_revision) VALUES ({}, NULL, 1);",
+        ia.0, ib.0
+    ))
+    .unwrap();
+    let (size, mtime): (i64, i64) = c
+        .query_row(
+            "SELECT size, mtime_ns FROM images WHERE id = ?1",
+            [ia.0],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    cat.take_fingerprint(ia, size as u64, mtime, sha(&jpeg()));
+    warte_db(&cat, &mut rest, || {
+        zustand(&t.paths(), "a.jpg") == "mismatch"
+    });
+    cat.__writer_barrier();
+    assert_eq!(bearbeitung(&t.paths(), "a.jpg"), None, "Zeile von A weg");
+    let items: Vec<i64> = c
+        .prepare("SELECT image_id FROM batch_undo_items ORDER BY image_id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(items, vec![ib.0], "nur die Zeile von B bleibt");
+    let n: i64 = c
+        .query_row("SELECT count(*) FROM batch_undo", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 1);
+    assert!(bearbeitung(&t.paths(), "b.jpg").is_some());
     ohne_fehler(&rest);
     cat.shutdown();
 }

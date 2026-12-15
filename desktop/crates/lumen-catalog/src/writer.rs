@@ -7,7 +7,10 @@
 //! - `set_meta` = eine Transaktion, Statements zu je 500 IDs, setzt
 //!   `meta_changed_at`; fehlt eine ID, wird alles zurueckgerollt.
 //! - `upsert_edit`: erste Zeile `revision = 1`, sonst `revision + 1`,
-//!   `updated_at`, `provisional = 0`.
+//!   `updated_at`, `provisional = 0`; N7: nur bei passender erwarteter
+//!   Revision (`edits::upsert`), sonst `EditConflict`.
+//! - Presets (N7 Task 10): Seeding im Startablauf, `create`/`replace_body`/
+//!   `delete` je eine Transaktion (`presets`).
 //! - Jede erfolgreiche Aenderung meldet `ImagesChanged(ids)`.
 //! - `SQLITE_FULL` → `DISK_FULL_TEXT`; `SQLITE_CORRUPT`/`SQLITE_NOTADB` →
 //!   einmal `CatalogEvent::Corrupt`, danach kein Schreibversuch mehr (auch
@@ -71,6 +74,7 @@ use std::time::Duration;
 
 use lumen_core::edit_state::ImageEditState;
 use lumen_core::library::meta::ImageMetaPatch;
+use lumen_core::presets::{PresetBody, default_presets};
 use lumen_core::util::natural::natural_key;
 use lumen_sidecar::DiskState;
 use rusqlite::types::Value;
@@ -79,12 +83,14 @@ use rusqlite::{Connection, ErrorCode, OptionalExtension, params, params_from_ite
 use crate::card_import::{self, Candidate, CardStart};
 use crate::db::{self, CatalogLock, CatalogPaths};
 use crate::edit_hash::edit_hash;
+use crate::edits::{self, EditConflict};
 use crate::events::{CatalogEvent, Sink, StoredSidecar};
 use crate::hash_job::{self, HashItem, HashOutcome};
 use crate::ids::{FolderId, ImageId, ImportId, JobId, VolumeId};
 use crate::import::{self, BeginError, ImportStart, MetaOutcome, NewRow, RowsOut};
 use crate::jobs::{JobSummary, Jobs, MetaItem};
 use crate::pending::{self, ReconcileReason, Scope};
+use crate::presets::{self, PresetDbError, PresetId, PresetOrigin, PresetRow};
 use crate::reader::ReaderCmd;
 use crate::reconcile::{self, Apply, DirInfo, ReconcileReq};
 use crate::schema::{flag_sql, label_sql};
@@ -112,6 +118,22 @@ pub(crate) enum CatalogCmd {
         id: ImageId,
         state: Box<ImageEditState>,
         at_ms: i64,
+        expected: Option<i64>,
+        req: u64,
+    },
+    CreatePreset {
+        name: String,
+        body: Box<PresetBody>,
+        origin: PresetOrigin,
+        req: u64,
+    },
+    ReplacePresetBody {
+        id: PresetId,
+        body: Box<PresetBody>,
+        req: u64,
+    },
+    DeletePreset {
+        id: PresetId,
         req: u64,
     },
     LoadEdit {
@@ -531,6 +553,15 @@ impl Writer {
         }
         match db::open_db(&self.paths, now_ms()) {
             Ok((conn, info)) => {
+                // Default-Presets nachtragen (N7, Spec C3): nach der
+                // Migration, vor `Opened` und vor dem Lese-Thread, also vor
+                // der ersten Preset-Abfrage. Scheitert es, bleibt der Katalog
+                // offen; der naechste Start versucht es erneut.
+                if let Err(e) = seed_presets(&conn) {
+                    self.sink.send(CatalogEvent::Error(format!(
+                        "Standard-Presets nicht angelegt: {e}"
+                    )));
+                }
                 self.catalog_uuid.clone_from(&info.catalog_uuid);
                 self.thumbs = Some(ThumbCache::open(
                     &self.paths.thumbs_db(),
@@ -607,6 +638,7 @@ impl Writer {
                 id,
                 state,
                 at_ms,
+                expected,
                 req,
             } => {
                 let hash = edit_hash(&state);
@@ -619,14 +651,17 @@ impl Writer {
                     .is_some_and(|v| !self.volume_online(v));
                 match self.write(|c, f| {
                     let tx = c.unchecked_transaction()?;
-                    let revision = upsert_edit(&tx, f, id, &state, &hash, at_ms)?;
-                    if offline {
-                        pending::mark(&tx, id, now_ms())?;
+                    check_fault(f)?;
+                    let r = edits::upsert(&tx, id, &state, at_ms, expected)?;
+                    if r.is_ok() {
+                        if offline {
+                            pending::mark(&tx, id, now_ms())?;
+                        }
+                        tx.commit()?;
                     }
-                    tx.commit()?;
-                    Ok(revision)
+                    Ok(r)
                 }) {
-                    Ok(revision) => {
+                    Ok(Ok(revision)) => {
                         self.sink.send(CatalogEvent::EditStored {
                             req,
                             id,
@@ -635,7 +670,39 @@ impl Writer {
                         });
                         self.sink.send(CatalogEvent::ImagesChanged(vec![id]));
                     }
+                    Ok(Err(EditConflict { current_revision })) => {
+                        self.sink.send(CatalogEvent::EditConflict {
+                            req,
+                            id,
+                            current_revision,
+                        });
+                    }
                     Err(msg) => self.sink.send(CatalogEvent::Error(msg)),
+                }
+            }
+            CatalogCmd::CreatePreset {
+                name,
+                body,
+                origin,
+                req,
+            } => {
+                let r = self.preset_write(|c| {
+                    let id = presets::create(c, &name, &body, origin, now_ms())?;
+                    Ok(id)
+                });
+                self.preset_answer(req, r, |preset| CatalogEvent::PresetCreated { req, preset });
+            }
+            CatalogCmd::ReplacePresetBody { id, body, req } => {
+                let r = self.preset_write(|c| {
+                    presets::replace_body(c, id, &body, now_ms())?;
+                    Ok(id)
+                });
+                self.preset_answer(req, r, |preset| CatalogEvent::PresetChanged { req, preset });
+            }
+            CatalogCmd::DeletePreset { id, req } => {
+                match self.preset_write(|c| presets::delete(c, id, now_ms())) {
+                    Ok(()) => self.sink.send(CatalogEvent::PresetDeleted { req, id }),
+                    Err(err) => self.sink.send(CatalogEvent::PresetFailed { req, err }),
                 }
             }
             CatalogCmd::LoadEdit { id, req } => self.load_edit(id, req),
@@ -1165,6 +1232,54 @@ impl Writer {
         }
     }
 
+    /// Preset-Schreibvorgang in einer Transaktion (Commit nur bei Erfolg)
+    /// mit Abbildung auf `PresetDbError` (N7 Task 10); nach Laufzeit-
+    /// Beschaedigung (`corrupt`) wird nichts mehr versucht.
+    fn preset_write<T>(
+        &mut self,
+        op: impl FnOnce(&Connection) -> Result<T, PresetDbError>,
+    ) -> Result<T, PresetDbError> {
+        if self.corrupt.load(Ordering::SeqCst) {
+            return Err(PresetDbError::Db(CORRUPT_TEXT.to_owned()));
+        }
+        let fault = if self.conn.is_some() {
+            self.fault.take()
+        } else {
+            None
+        };
+        let Some(conn) = &self.conn else {
+            return Err(PresetDbError::Db(self.not_open_text()));
+        };
+        let run = || -> Result<T, PresetDbError> {
+            let tx = conn.unchecked_transaction()?;
+            check_fault(fault)?;
+            let t = op(&tx)?;
+            tx.commit()?;
+            Ok(t)
+        };
+        run()
+    }
+
+    /// Antwort mit der geschriebenen Zeile bzw. `PresetFailed`.
+    fn preset_answer(
+        &mut self,
+        req: u64,
+        r: Result<PresetId, PresetDbError>,
+        ok: impl FnOnce(PresetRow) -> CatalogEvent,
+    ) {
+        let row = r.and_then(|id| {
+            let conn = self
+                .conn
+                .as_ref()
+                .ok_or_else(|| PresetDbError::Db(NOT_OPEN_TEXT.to_owned()))?;
+            presets::get(conn, id)?.ok_or(PresetDbError::NotFound)
+        });
+        match row {
+            Ok(preset) => self.sink.send(ok(preset)),
+            Err(err) => self.sink.send(CatalogEvent::PresetFailed { req, err }),
+        }
+    }
+
     fn not_open_text(&self) -> String {
         match &self.failed {
             Some(OpenError::Corrupt { .. }) => CORRUPT_TEXT.to_owned(),
@@ -1666,7 +1781,11 @@ impl Writer {
         let now = now_ms();
         match self.write(|c, f| {
             check_fault(f)?;
-            Ok(sidecar_sync::apply(c, id, read, true, now)?)
+            // Stand und Signatur in einer Transaktion (zwei Statements).
+            let tx = c.unchecked_transaction()?;
+            let changed = sidecar_sync::apply(&tx, id, read, true, now)?;
+            tx.commit()?;
+            Ok(changed)
         }) {
             Ok(true) => {
                 self.want_developed(&[id]);
@@ -2677,31 +2796,13 @@ fn set_meta(
     Ok(true)
 }
 
-fn upsert_edit(
-    conn: &Connection,
-    fault: Option<ErrorCode>,
-    id: ImageId,
-    state: &ImageEditState,
-    hash: &[u8; 32],
-    at_ms: i64,
-) -> Result<i64, WriteError> {
-    let json = serde_json::to_string(state)
-        .map_err(|e| WriteError::Text(format!("Bearbeitung nicht lesbar: {e}")))?;
-    check_fault(fault)?;
-    let revision = conn
-        .prepare_cached(
-            "INSERT INTO edits (image_id, state_json, edit_hash, revision, updated_at, provisional)
-             VALUES (?1, ?2, ?3, 1, ?4, 0)
-             ON CONFLICT (image_id) DO UPDATE SET
-               state_json = excluded.state_json,
-               edit_hash = excluded.edit_hash,
-               revision = edits.revision + 1,
-               updated_at = excluded.updated_at,
-               provisional = 0
-             RETURNING revision",
-        )?
-        .query_row(params![id.0, json, &hash[..], at_ms], |r| r.get(0))?;
-    Ok(revision)
+/// `presets::seed_defaults` mit den eingebetteten Defaults in einer
+/// Transaktion.
+fn seed_presets(conn: &Connection) -> rusqlite::Result<u32> {
+    let tx = conn.unchecked_transaction()?;
+    let n = presets::seed_defaults(&tx, default_presets(), now_ms())?;
+    tx.commit()?;
+    Ok(n)
 }
 
 /// Stand und Revision; keine Zeile → `(None, 0)`.

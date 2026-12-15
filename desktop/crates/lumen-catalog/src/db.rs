@@ -29,11 +29,15 @@ use rusqlite::{Connection, OpenFlags, params};
 use crate::OpenError;
 
 /// Schema-Version, die dieser Stand kennt (`PRAGMA user_version`).
-pub const KNOWN_VERSION: u32 = 1;
+pub const KNOWN_VERSION: u32 = 2;
 /// `PRAGMA application_id` = „LUMN“.
 pub const APPLICATION_ID: i32 = 0x4C55_4D4E;
 /// Migrationen `(Zielversion, SQL)`, aufsteigend und lueckenlos ab 1.
-pub const MIGRATIONS: &[(u32, &str)] = &[(1, include_str!("../migrations/001_init.sql"))];
+pub const MIGRATIONS: &[(u32, &str)] = &[
+    (1, include_str!("../migrations/001_init.sql")),
+    // N7: Presets, Tombstones, Batch-Rueckgaengig.
+    (2, include_str!("../migrations/002_presets.sql")),
+];
 /// So viele Sicherungen bleiben in `backups/`.
 pub const BACKUPS_KEPT: usize = 3;
 /// `catalog_meta.created_by`.
@@ -345,7 +349,7 @@ fn common_pragmas(conn: &Connection) -> rusqlite::Result<()> {
     conn.pragma_update(None, "cache_size", -16000)
 }
 
-fn read_meta(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
+pub(crate) fn read_meta(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
     let mut stmt =
         conn.prepare_cached("SELECT value FROM catalog_meta NOT INDEXED WHERE key = ?1")?;
     let mut rows = stmt.query([key])?;
@@ -355,7 +359,7 @@ fn read_meta(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
     }
 }
 
-fn write_meta(conn: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
+pub(crate) fn write_meta(conn: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
     let n = conn.execute(
         "UPDATE catalog_meta NOT INDEXED SET value = ?2 WHERE key = ?1",
         params![key, value],

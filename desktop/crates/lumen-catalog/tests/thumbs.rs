@@ -785,7 +785,7 @@ fn neu_erzeugen_und_entwickelt() {
     job_ende(&cat, &mut rest, job);
     let (a, b) = (id_von(&t, "a.jpg"), id_von(&t, "b.jpg"));
     warte_gespeichert(&cat, &mut rest, &[a, b]);
-    cat.upsert_edit(b, &stand(0.5), jetzt_ms(), 1);
+    cat.upsert_edit(b, &stand(0.5), jetzt_ms(), None, 1);
     let hash = warte(&cat, &mut rest, |e| match e {
         CatalogEvent::EditStored { id, edit_hash, .. } if *id == b => Some(*edit_hash),
         _ => None,
@@ -885,7 +885,7 @@ fn spaeter_render_ersetzt_entwickelt_nicht() {
         let (s, m) = groesse_mtime(&t, b);
         src_sig_stat(s, m)
     };
-    cat.upsert_edit(b, &stand(0.5), jetzt_ms(), 1);
+    cat.upsert_edit(b, &stand(0.5), jetzt_ms(), None, 1);
     let h1 = warte(&cat, &mut rest, |e| match e {
         CatalogEvent::EditStored { id, edit_hash, .. } if *id == b => Some(*edit_hash),
         _ => None,
@@ -914,7 +914,7 @@ fn spaeter_render_ersetzt_entwickelt_nicht() {
     );
 
     // Neuere Bearbeitung, ihr Render zuerst, der aeltere danach.
-    cat.upsert_edit(b, &stand(0.8), jetzt_ms(), 2);
+    cat.upsert_edit(b, &stand(0.8), jetzt_ms(), Some(1), 2);
     let h2 = warte(&cat, &mut rest, |e| match e {
         CatalogEvent::EditStored { id, edit_hash, .. } if *id == b => Some(*edit_hash),
         _ => None,
@@ -945,7 +945,7 @@ fn spaeter_render_ersetzt_entwickelt_nicht() {
 
     // Nur ein veralteter Render, kein gueltiges entwickeltes: verworfen und
     // neu beauftragt.
-    cat.upsert_edit(b, &stand(1.1), jetzt_ms(), 3);
+    cat.upsert_edit(b, &stand(1.1), jetzt_ms(), Some(2), 3);
     warte(&cat, &mut rest, |e| match e {
         CatalogEvent::EditStored { id, .. } if *id == b => Some(()),
         _ => None,

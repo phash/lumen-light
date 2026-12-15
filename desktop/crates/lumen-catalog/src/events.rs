@@ -15,6 +15,7 @@ use crate::db::OpenInfo;
 use crate::edits::EditRow;
 use crate::ids::{FolderId, ImageId, ImportId, JobId, VolumeId};
 use crate::jobs::{JobKind, JobProgress, JobSummary};
+use crate::presets::{PresetDbError, PresetId, PresetRow};
 use crate::query::QueryResult;
 use crate::schema::ImageRow;
 use crate::thumbs::ThumbKind;
@@ -64,6 +65,38 @@ pub enum CatalogEvent {
         id: ImageId,
         revision: i64,
         edit_hash: [u8; 32],
+    },
+    /// Antwort auf `upsert_edit`, wenn die erwartete Revision nicht passt
+    /// (N7): nichts geschrieben; `current_revision` 0 = keine Zeile.
+    EditConflict {
+        req: u64,
+        id: ImageId,
+        current_revision: i64,
+    },
+    /// Antwort auf `list_presets` (N7, Lese-Thread), sortiert.
+    PresetsListed {
+        req: u64,
+        presets: Vec<PresetRow>,
+    },
+    /// Antwort auf `create_preset`.
+    PresetCreated {
+        req: u64,
+        preset: PresetRow,
+    },
+    /// Antwort auf `replace_preset_body`.
+    PresetChanged {
+        req: u64,
+        preset: PresetRow,
+    },
+    /// Antwort auf `delete_preset`.
+    PresetDeleted {
+        req: u64,
+        id: PresetId,
+    },
+    /// Ein Preset-Befehl ist gescheitert (Text: `PresetDbError::text`).
+    PresetFailed {
+        req: u64,
+        err: PresetDbError,
     },
     /// Antwort auf `load_edit`; `revision` 0 = keine Zeile. Stand als `Box`
     /// (sonst waere jedes Ereignis > 500 Byte, clippy `large_enum_variant`).

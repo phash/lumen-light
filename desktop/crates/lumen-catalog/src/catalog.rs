@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use lumen_core::edit_state::ImageEditState;
 use lumen_core::library::meta::ImageMetaPatch;
+use lumen_core::presets::PresetBody;
 use lumen_core::sched::CpuBudget;
 use lumen_sidecar::DiskState;
 use rusqlite::ErrorCode;
@@ -26,6 +27,7 @@ use crate::import::Target;
 use crate::jobs::{JobKind, Jobs};
 use crate::own_writes::OwnWrites;
 use crate::pending::ReconcileReason;
+use crate::presets::{PresetId, PresetOrigin};
 use crate::query::LibraryQuery;
 use crate::reader::{Reader, ReaderCmd};
 use crate::sidecar_sync::SidecarTask;
@@ -230,14 +232,58 @@ impl Catalog {
         self.send(CatalogCmd::SetMeta { ids, patch, req });
     }
 
-    /// Bearbeitung speichern → `EditStored` + `ImagesChanged`, sonst `Error`.
-    pub fn upsert_edit(&self, id: ImageId, state: &ImageEditState, at_ms: i64, req: u64) {
+    /// Bearbeitung speichern (N7: nur bei passender erwarteter Revision,
+    /// `None` = es darf noch keine Zeile geben) → `EditStored` +
+    /// `ImagesChanged`, bei falscher Revision `EditConflict` (nichts
+    /// geschrieben), sonst `Error`.
+    pub fn upsert_edit(
+        &self,
+        id: ImageId,
+        state: &ImageEditState,
+        at_ms: i64,
+        expected_revision: Option<i64>,
+        req: u64,
+    ) {
         self.send(CatalogCmd::UpsertEdit {
             id,
             state: Box::new(state.clone()),
             at_ms,
+            expected: expected_revision,
             req,
         });
+    }
+
+    /// Presets lesen (N7, `lumen-catalog-read`) → `PresetsListed` bzw.
+    /// `PresetFailed`.
+    pub fn list_presets(&self, req: u64) {
+        let _ = self.read.send(ReaderCmd::ListPresets { req });
+    }
+
+    /// Preset anlegen (Name wird getrimmt) → `PresetCreated` bzw.
+    /// `PresetFailed` (`NameTaken`, …).
+    pub fn create_preset(&self, name: String, body: PresetBody, origin: PresetOrigin, req: u64) {
+        self.send(CatalogCmd::CreatePreset {
+            name,
+            body: Box::new(body),
+            origin,
+            req,
+        });
+    }
+
+    /// Body ersetzen (Name, Herkunft, `builtin_key` bleiben) →
+    /// `PresetChanged` bzw. `PresetFailed`.
+    pub fn replace_preset_body(&self, id: PresetId, body: PresetBody, req: u64) {
+        self.send(CatalogCmd::ReplacePresetBody {
+            id,
+            body: Box::new(body),
+            req,
+        });
+    }
+
+    /// Preset loeschen (Default: Tombstone) → `PresetDeleted` bzw.
+    /// `PresetFailed`.
+    pub fn delete_preset(&self, id: PresetId, req: u64) {
+        self.send(CatalogCmd::DeletePreset { id, req });
     }
 
     /// Nur aus dem Katalog (O2 = a) → `MetaDone`, `ImagesRemoved`, `Folders`.

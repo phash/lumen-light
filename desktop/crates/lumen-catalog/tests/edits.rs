@@ -63,7 +63,7 @@ fn erste_zeile_revision_1() {
     let mut ev = Vec::new();
     let conn = direkt(&paths);
     let ids = bilder(&conn, 1);
-    cat.upsert_edit(ids[0], &stand(0.5), 1_000, 1);
+    cat.upsert_edit(ids[0], &stand(0.5), 1_000, None, 1);
     let (rev, hash) = gespeichert(&cat, &mut ev, 1);
     assert_eq!(rev, 1);
     let (db_rev, db_hash, at, prov): (i64, Vec<u8>, i64, i64) = conn
@@ -90,12 +90,18 @@ fn revision_zaehlt_hoch() {
     let ids = bilder(&conn, 2);
     // provisional = 1 (wie aus einer .lumen) wird beim Speichern 0.
     for (i, e) in [0.1, 0.2, 0.3].into_iter().enumerate() {
-        cat.upsert_edit(ids[0], &stand(e), 1_000 + i as i64, i as u64);
+        cat.upsert_edit(
+            ids[0],
+            &stand(e),
+            1_000 + i as i64,
+            (i > 0).then_some(i as i64),
+            i as u64,
+        );
         assert_eq!(gespeichert(&cat, &mut ev, i as u64).0, i as i64 + 1);
         conn.execute("UPDATE edits SET provisional = 1", [])
             .unwrap();
     }
-    cat.upsert_edit(ids[0], &stand(0.4), 2_000, 9);
+    cat.upsert_edit(ids[0], &stand(0.4), 2_000, Some(3), 9);
     assert_eq!(gespeichert(&cat, &mut ev, 9).0, 4);
     let (at, prov): (i64, i64) = conn
         .query_row(
@@ -106,7 +112,7 @@ fn revision_zaehlt_hoch() {
         .unwrap();
     assert_eq!((at, prov), (2_000, 0));
     // Das andere Bild faengt bei 1 an.
-    cat.upsert_edit(ids[1], &stand(0.4), 2_000, 10);
+    cat.upsert_edit(ids[1], &stand(0.4), 2_000, None, 10);
     assert_eq!(gespeichert(&cat, &mut ev, 10).0, 1);
     cat.shutdown();
 }
@@ -176,7 +182,7 @@ fn bearbeitung_laden() {
 
     let s = stand(-0.7);
     // Direkt hintereinander: das Laden sieht das Speichern (gleicher Kanal).
-    cat.upsert_edit(ids[0], &s, 5, 2);
+    cat.upsert_edit(ids[0], &s, 5, None, 2);
     cat.load_edit(ids[0], 3);
     let (id, state, rev) = geladen(&cat, &mut ev, 3);
     assert_eq!((id, state, rev), (ids[0], Some(s), 1));
@@ -194,7 +200,7 @@ fn bearbeitung_laden_mit_signatur() {
     let mut ev = Vec::new();
     let conn = direkt(&paths);
     let ids = bilder(&conn, 1);
-    cat.upsert_edit(ids[0], &stand(0.4), 5, 1);
+    cat.upsert_edit(ids[0], &stand(0.4), 5, None, 1);
     cat.load_edit(ids[0], 2);
     assert_eq!(
         geladen_signatur(&cat, &mut ev, 2),
@@ -236,8 +242,8 @@ fn read_edit_liefert_zeile_oder_none() {
     let mut ev = Vec::new();
     let conn = direkt(&paths);
     let ids = bilder(&conn, 2);
-    cat.upsert_edit(ids[0], &stand(0.5), 1_000, 1);
-    cat.upsert_edit(ids[0], &stand(0.75), 1_001, 2);
+    cat.upsert_edit(ids[0], &stand(0.5), 1_000, None, 1);
+    cat.upsert_edit(ids[0], &stand(0.75), 1_001, Some(1), 2);
     let (rev, hash) = gespeichert(&cat, &mut ev, 2);
     assert_eq!(rev, 2);
     conn.execute("UPDATE edits SET provisional = 1", [])
@@ -270,4 +276,173 @@ fn read_edit_liefert_zeile_oder_none() {
     assert_eq!(edits::load(&conn, ids[1]).unwrap(), None);
     assert_eq!(edits::load(&conn, ImageId(9_999)).unwrap(), None);
     cat.shutdown();
+}
+
+// ------------------------------------------- Edit-Revisionen (N7 Task 10)
+
+/// (state, revision, edit_hash, updated_at, provisional) der Zeile.
+fn zeile(
+    conn: &rusqlite::Connection,
+    id: ImageId,
+) -> Option<(ImageEditState, i64, Vec<u8>, i64, i64)> {
+    use rusqlite::OptionalExtension;
+    conn.query_row(
+        "SELECT state_json, revision, edit_hash, updated_at, provisional FROM edits
+         WHERE image_id = ?1",
+        [id.0],
+        |r| {
+            let json: String = r.get(0)?;
+            Ok((
+                serde_json::from_str(&json).unwrap(),
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+            ))
+        },
+    )
+    .optional()
+    .unwrap()
+}
+
+fn katalog_mit_bildern(name: &str, n: usize) -> (TempDir, rusqlite::Connection, Vec<ImageId>) {
+    let t = TempDir::new(name);
+    let paths = t.paths();
+    let (conn, _) = lumen_catalog::db::open_db(&paths, 1).unwrap();
+    let ids = bilder(&conn, n);
+    (t, conn, ids)
+}
+
+fn upsert(
+    conn: &rusqlite::Connection,
+    id: ImageId,
+    s: &ImageEditState,
+    at: i64,
+    expected: Option<i64>,
+) -> Result<i64, EditConflict> {
+    let tx = conn.unchecked_transaction().unwrap();
+    let r = edits::upsert(&tx, id, s, at, expected).unwrap();
+    tx.commit().unwrap();
+    r
+}
+
+use lumen_catalog::edits::{self, EditConflict};
+
+#[test]
+fn upsert_revision_passt() {
+    let (_t, conn, ids) = katalog_mit_bildern("up-passt", 1);
+    assert_eq!(upsert(&conn, ids[0], &stand(0.1), 10, None), Ok(1));
+    conn.execute("UPDATE edits SET provisional = 1", [])
+        .unwrap();
+    assert_eq!(upsert(&conn, ids[0], &stand(0.2), 20, Some(1)), Ok(2));
+    let (s, rev, hash, at, prov) = zeile(&conn, ids[0]).unwrap();
+    assert_eq!((s, rev, at, prov), (stand(0.2), 2, 20, 0));
+    assert_eq!(hash, edit_hash(&stand(0.2)).to_vec());
+    assert_eq!(upsert(&conn, ids[0], &stand(0.3), 30, Some(2)), Ok(3));
+}
+
+#[test]
+fn upsert_revision_veraltet_konflikt() {
+    let (_t, conn, ids) = katalog_mit_bildern("up-alt", 1);
+    upsert(&conn, ids[0], &stand(0.1), 10, None).unwrap();
+    upsert(&conn, ids[0], &stand(0.2), 20, Some(1)).unwrap();
+    let vorher = zeile(&conn, ids[0]);
+    assert_eq!(
+        upsert(&conn, ids[0], &stand(0.9), 30, Some(1)),
+        Err(EditConflict {
+            current_revision: 2
+        })
+    );
+    assert_eq!(zeile(&conn, ids[0]), vorher, "nichts geschrieben");
+    assert_eq!(
+        upsert(&conn, ids[0], &stand(0.9), 30, Some(3)),
+        Err(EditConflict {
+            current_revision: 2
+        })
+    );
+    assert_eq!(zeile(&conn, ids[0]), vorher);
+}
+
+#[test]
+fn upsert_none_zeile_fehlt_insert_1() {
+    let (_t, conn, ids) = katalog_mit_bildern("up-neu", 2);
+    assert_eq!(upsert(&conn, ids[1], &stand(0.4), 40, None), Ok(1));
+    let (s, rev, _, at, prov) = zeile(&conn, ids[1]).unwrap();
+    assert_eq!((s, rev, at, prov), (stand(0.4), 1, 40, 0));
+    assert_eq!(zeile(&conn, ids[0]), None);
+    // Erwartete Revision ohne Zeile: Konflikt mit 0.
+    assert_eq!(
+        upsert(&conn, ids[0], &stand(0.4), 40, Some(1)),
+        Err(EditConflict {
+            current_revision: 0
+        })
+    );
+    assert_eq!(zeile(&conn, ids[0]), None);
+}
+
+#[test]
+fn upsert_none_zeile_existiert_konflikt() {
+    let (_t, conn, ids) = katalog_mit_bildern("up-da", 1);
+    upsert(&conn, ids[0], &stand(0.1), 10, None).unwrap();
+    upsert(&conn, ids[0], &stand(0.2), 20, Some(1)).unwrap();
+    let vorher = zeile(&conn, ids[0]);
+    assert_eq!(
+        upsert(&conn, ids[0], &stand(0.5), 50, None),
+        Err(EditConflict {
+            current_revision: 2
+        })
+    );
+    assert_eq!(zeile(&conn, ids[0]), vorher);
+}
+
+#[test]
+fn replace_unchecked_zaehlt_hoch() {
+    let (_t, conn, ids) = katalog_mit_bildern("up-unchecked", 1);
+    let tx = conn.unchecked_transaction().unwrap();
+    assert_eq!(
+        edits::replace_unchecked(&tx, ids[0], &stand(0.1), 10).unwrap(),
+        1
+    );
+    tx.execute("UPDATE edits SET provisional = 1", []).unwrap();
+    assert_eq!(
+        edits::replace_unchecked(&tx, ids[0], &stand(0.2), 20).unwrap(),
+        2
+    );
+    assert_eq!(
+        edits::replace_unchecked(&tx, ids[0], &stand(0.3), 30).unwrap(),
+        3
+    );
+    tx.commit().unwrap();
+    let (s, rev, hash, at, prov) = zeile(&conn, ids[0]).unwrap();
+    assert_eq!((s, rev, at, prov), (stand(0.3), 3, 30, 0));
+    assert_eq!(hash, edit_hash(&stand(0.3)).to_vec());
+}
+
+/// Ueber den Writer: veraltete Revision → `EditConflict`, kein
+/// `EditStored`, kein `ImagesChanged`.
+#[test]
+fn upsert_konflikt_ereignis() {
+    let t = TempDir::new("up-ereignis");
+    let paths = t.paths();
+    let cat = oeffnen(&paths);
+    let mut ev = Vec::new();
+    let conn = direkt(&paths);
+    let ids = bilder(&conn, 1);
+    cat.upsert_edit(ids[0], &stand(0.1), 1, None, 1);
+    assert_eq!(gespeichert(&cat, &mut ev, 1).0, 1);
+    cat.upsert_edit(ids[0], &stand(0.2), 2, None, 2);
+    let k = warte(&cat, &mut ev, |e| match e {
+        CatalogEvent::EditConflict {
+            req: 2,
+            id,
+            current_revision,
+        } => Some((*id, *current_revision)),
+        CatalogEvent::EditStored { req: 2, .. } => panic!("trotz Konflikt gespeichert"),
+        _ => None,
+    });
+    assert_eq!(k, (ids[0], 1));
+    cat.upsert_edit(ids[0], &stand(0.3), 3, Some(1), 3);
+    assert_eq!(gespeichert(&cat, &mut ev, 3).0, 2);
+    cat.shutdown();
+    assert_eq!(zeile(&direkt(&paths), ids[0]).unwrap().0, stand(0.3));
 }

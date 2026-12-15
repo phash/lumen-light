@@ -11,11 +11,12 @@ use lumen::catalog_bridge::CatalogPort;
 use lumen_catalog::query::LibraryQuery;
 use lumen_catalog::xmp::LabelLang;
 use lumen_catalog::{
-    CardId, CardImportPlan, CatalogEvent, FolderId, ImageId, JobId, OwnWrites, ReconcileReason,
-    RenderedThumb, ThumbScope,
+    CardId, CardImportPlan, CatalogEvent, FolderId, ImageId, JobId, OwnWrites, PresetId,
+    PresetOrigin, ReconcileReason, RenderedThumb, ThumbScope,
 };
 use lumen_core::edit_state::ImageEditState;
 use lumen_core::library::meta::ImageMetaPatch;
+use lumen_core::presets::PresetBody;
 use lumen_core::sched::CpuBudget;
 use lumen_sidecar::DiskState;
 
@@ -29,7 +30,12 @@ pub enum Call {
     Query(LibraryQuery, u64),
     FetchRows(Vec<ImageId>, u64),
     SetMeta(Vec<ImageId>, ImageMetaPatch, u64),
-    UpsertEdit(ImageId, u64),
+    /// (Bild, erwartete Revision, req).
+    UpsertEdit(ImageId, Option<i64>, u64),
+    ListPresets(u64),
+    CreatePreset(String, PresetOrigin, u64),
+    ReplacePresetBody(PresetId, u64),
+    DeletePreset(PresetId, u64),
     RemoveImages(Vec<ImageId>, u64),
     DismissCard(CardId),
     ImportFolder(PathBuf),
@@ -61,6 +67,7 @@ impl Call {
             self,
             Call::LoadEdit(..)
                 | Call::ReadEdit(..)
+                | Call::ListPresets(_)
                 | Call::Query(..)
                 | Call::FetchRows(..)
                 | Call::DismissCard(_)
@@ -219,8 +226,27 @@ impl CatalogPort for FakeCatalog {
     fn set_meta(&self, ids: Vec<ImageId>, patch: ImageMetaPatch, req: u64) {
         self.rec(Call::SetMeta(ids, patch, req));
     }
-    fn upsert_edit(&self, id: ImageId, _state: &ImageEditState, _at_ms: i64, req: u64) {
-        self.rec(Call::UpsertEdit(id, req));
+    fn upsert_edit(
+        &self,
+        id: ImageId,
+        _state: &ImageEditState,
+        _at_ms: i64,
+        expected_revision: Option<i64>,
+        req: u64,
+    ) {
+        self.rec(Call::UpsertEdit(id, expected_revision, req));
+    }
+    fn list_presets(&self, req: u64) {
+        self.rec(Call::ListPresets(req));
+    }
+    fn create_preset(&self, name: String, _body: PresetBody, origin: PresetOrigin, req: u64) {
+        self.rec(Call::CreatePreset(name, origin, req));
+    }
+    fn replace_preset_body(&self, id: PresetId, _body: PresetBody, req: u64) {
+        self.rec(Call::ReplacePresetBody(id, req));
+    }
+    fn delete_preset(&self, id: PresetId, req: u64) {
+        self.rec(Call::DeletePreset(id, req));
     }
     fn remove_images(&self, ids: Vec<ImageId>, req: u64) {
         self.rec(Call::RemoveImages(ids, req));

@@ -32,7 +32,6 @@ use lumen_sidecar::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::edit_hash::edit_hash;
 use crate::ids::ImageId;
 use crate::jobs::Jobs;
 use crate::writer::CatalogCmd;
@@ -464,51 +463,38 @@ pub(crate) fn apply(
     } else {
         set_state(conn, id, "ok")?
     };
-    let json = serde_json::to_string(state).unwrap_or_default();
-    let hash = edit_hash(state);
     let len = i64::try_from(sig.len).unwrap_or(i64::MAX);
     let mtime = mtime_ns(sig);
+    let at = saved_ms(saved_at).unwrap_or(now);
+    // Stand ersetzen (Revision + 1, neue Zeile 1, Ruling 19), dann
+    // `provisional` und die Signatur der uebernommenen Datei.
+    let take = |conn: &Connection| -> rusqlite::Result<()> {
+        crate::edits::replace_unchecked(conn, id, state, at)?;
+        conn.prepare_cached(
+            "UPDATE edits SET provisional = ?2, sidecar_saved_at = ?3, sidecar_len = ?4,
+               sidecar_mtime_ns = ?5, sidecar_sha256 = ?6
+             WHERE image_id = ?1",
+        )?
+        .execute(params![
+            id.0,
+            provisional,
+            saved_at,
+            len,
+            mtime,
+            &sig.sha256[..]
+        ])?;
+        Ok(())
+    };
     match &cur.edit {
         None => {
-            conn.prepare_cached(
-                "INSERT INTO edits (image_id, state_json, edit_hash, revision, updated_at,
-                   provisional, sidecar_saved_at, sidecar_len, sidecar_mtime_ns, sidecar_sha256)
-                 VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7, ?8, ?9)",
-            )?
-            .execute(params![
-                id.0,
-                json,
-                &hash[..],
-                saved_ms(saved_at).unwrap_or(now),
-                provisional,
-                saved_at,
-                len,
-                mtime,
-                &sig.sha256[..]
-            ])?;
+            take(conn)?;
             Ok(true)
         }
         // Dieselbe Datei wie zuletzt gelesen/geschrieben: nichts zu tun.
         Some((_, Some(known))) if known.as_slice() == sig.sha256 => Ok(state_changed),
         Some((updated_at, _)) => match external_change(saved_at, *updated_at) {
             Winner::File => {
-                conn.prepare_cached(
-                    "UPDATE edits SET state_json = ?2, edit_hash = ?3, revision = revision + 1,
-                       updated_at = ?4, provisional = ?5, sidecar_saved_at = ?6, sidecar_len = ?7,
-                       sidecar_mtime_ns = ?8, sidecar_sha256 = ?9
-                     WHERE image_id = ?1",
-                )?
-                .execute(params![
-                    id.0,
-                    json,
-                    &hash[..],
-                    saved_ms(saved_at).unwrap_or(now),
-                    provisional,
-                    saved_at,
-                    len,
-                    mtime,
-                    &sig.sha256[..]
-                ])?;
+                take(conn)?;
                 // Der Katalog-Stand ist ueberholt: kein Neuschreiben mehr.
                 crate::pending::clear(conn, id)?;
                 Ok(true)
@@ -548,6 +534,11 @@ pub(crate) fn apply_verdict(
             if n == 0 {
                 return Ok(false);
             }
+            // Ruling 19: ein Rueckgaengig-Datensatz mit diesem Bild wird
+            // ungueltig (Anzahlpruefung), auch wenn spaeter wieder eine
+            // Zeile mit Revision 1 entsteht.
+            conn.prepare_cached("DELETE FROM batch_undo_items WHERE image_id = ?1")?
+                .execute([id.0])?;
             crate::pending::clear(conn, id)?;
             set_state(conn, id, "mismatch")?;
             Ok(true)

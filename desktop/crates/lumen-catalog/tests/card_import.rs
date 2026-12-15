@@ -637,7 +637,7 @@ fn keine_lumen_oder_xmp_auf_karte() {
          JOIN volumes v ON v.id = f.volume_id WHERE v.is_card = 1",
     );
     let id = ImageId(id);
-    cat.upsert_edit(id, &stand(0.5), jetzt_ms(), 1);
+    cat.upsert_edit(id, &stand(0.5), jetzt_ms(), None, 1);
     cat.set_meta(
         vec![id],
         ImageMetaPatch {

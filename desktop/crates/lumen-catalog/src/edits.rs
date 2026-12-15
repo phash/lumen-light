@@ -3,11 +3,22 @@
 //! `Catalog::read_edit` auf `lumen-catalog-read` und wartet damit nie hinter
 //! Import oder Stapel auf dem Writer. Das N6-`load_edit` (Writer, mit
 //! Begleitdatei-Signatur) bleibt fuer den Editor.
+//!
+//! N7 Task 10: Schreiben mit Revision. `upsert` schreibt nur, wenn die
+//! erwartete Revision stimmt (`None`/`Some(0)` = es darf noch keine Zeile
+//! geben), sonst `EditConflict` und nichts geschrieben (Spec „lumen-catalog
+//! im Detail“). Writer-interne Stellen ohne Erwartung (`.lumen`-Uebernahme,
+//! externe Aenderung „Datei gewinnt“) nutzen `replace_unchecked`; beide
+//! zaehlen `revision` hoch (Ruling 19), setzen `edit_hash`, `updated_at`,
+//! `provisional = 0` und lassen die `sidecar_*`-Spalten stehen. Wer eine
+//! `edits`-Zeile loescht, loescht in derselben Transaktion die
+//! `batch_undo_items` des Bildes (Ruling 19).
 
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use lumen_core::edit_state::ImageEditState;
 
+use crate::edit_hash::edit_hash;
 use crate::ids::ImageId;
 
 /// Eine Zeile aus `edits`.
@@ -43,4 +54,85 @@ pub fn load(conn: &Connection, id: ImageId) -> rusqlite::Result<Option<EditRow>>
         edit_hash,
         provisional,
     }))
+}
+
+/// Erwartete Revision passt nicht; `current_revision` 0 = keine Zeile.
+#[derive(Debug, PartialEq, Eq)]
+pub struct EditConflict {
+    pub current_revision: i64,
+}
+
+fn state_json(state: &ImageEditState) -> rusqlite::Result<String> {
+    serde_json::to_string(state).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+}
+
+/// Revision der Zeile, 0 ohne Zeile.
+pub fn revision(conn: &Connection, id: ImageId) -> rusqlite::Result<i64> {
+    Ok(conn
+        .prepare_cached("SELECT revision FROM edits WHERE image_id = ?1")?
+        .query_row([id.0], |r| r.get(0))
+        .optional()?
+        .unwrap_or(0))
+}
+
+/// Speichern mit erwarteter Revision (in der Transaktion des Aufrufers):
+/// passt sie (`None` bzw. `Some(0)` = keine Zeile), wird geschrieben und die
+/// neue Revision geliefert (neue Zeile 1, sonst + 1); sonst
+/// `Err(EditConflict)` ohne Schreiben. Aeusseres `Err` = SQLite.
+pub fn upsert(
+    tx: &Connection,
+    id: ImageId,
+    state: &ImageEditState,
+    at: i64,
+    expected: Option<i64>,
+) -> rusqlite::Result<Result<i64, EditConflict>> {
+    let current = revision(tx, id)?;
+    if expected.unwrap_or(0) != current {
+        return Ok(Err(EditConflict {
+            current_revision: current,
+        }));
+    }
+    let json = state_json(state)?;
+    let hash = edit_hash(state);
+    if current == 0 {
+        tx.prepare_cached(
+            "INSERT INTO edits (image_id, state_json, edit_hash, revision, updated_at, provisional)
+             VALUES (?1, ?2, ?3, 1, ?4, 0)",
+        )?
+        .execute(params![id.0, json, &hash[..], at])?;
+        return Ok(Ok(1));
+    }
+    let n = tx
+        .prepare_cached(
+            "UPDATE edits SET state_json = ?2, edit_hash = ?3, revision = revision + 1,
+               updated_at = ?4, provisional = 0
+             WHERE image_id = ?1 AND revision = ?5",
+        )?
+        .execute(params![id.0, json, &hash[..], at, current])?;
+    debug_assert_eq!(n, 1);
+    Ok(Ok(current + 1))
+}
+
+/// Ersetzen ohne Erwartung (Writer-intern): neue Zeile mit Revision 1,
+/// sonst + 1. Liefert die neue Revision.
+pub fn replace_unchecked(
+    tx: &Connection,
+    id: ImageId,
+    state: &ImageEditState,
+    at: i64,
+) -> rusqlite::Result<i64> {
+    let json = state_json(state)?;
+    let hash = edit_hash(state);
+    tx.prepare_cached(
+        "INSERT INTO edits (image_id, state_json, edit_hash, revision, updated_at, provisional)
+         VALUES (?1, ?2, ?3, 1, ?4, 0)
+         ON CONFLICT (image_id) DO UPDATE SET
+           state_json = excluded.state_json,
+           edit_hash = excluded.edit_hash,
+           revision = edits.revision + 1,
+           updated_at = excluded.updated_at,
+           provisional = 0
+         RETURNING revision",
+    )?
+    .query_row(params![id.0, json, &hash[..], at], |r| r.get(0))
 }

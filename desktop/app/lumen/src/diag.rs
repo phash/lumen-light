@@ -178,6 +178,14 @@ pub struct LoupeCounters {
     pub shown_oom: u64,
 }
 
+/// Zaehler der Katalog-Edits (N7 Task 10). Laufen immer mit.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct EditCounters {
+    /// `upsert_edit` mit veralteter Revision abgelehnt (`EditConflict`);
+    /// die Konfliktbehandlung im Editor kommt mit Task 14.
+    pub conflicts: u64,
+}
+
 /// Hoechstens so viele Messzeiten haelt `SharpnessDiag` (die juengsten).
 pub const SHARPNESS_DIAG_MAX: usize = 64;
 

@@ -566,6 +566,15 @@ pub struct LumenApp<R: Renderer> {
     catalog_photos: HashMap<PathBuf, CatalogPhoto>,
     /// Autosave-Auftrag eines Katalog-Bildes -> (ID, `savedAt`).
     catalog_tickets: HashMap<u64, (ImageId, String)>,
+    /// Edit-Revision von Katalog-Bildern, die nicht mehr offen sind, deren
+    /// Autosave aber noch arbeitet (Wiederholung, Fingerabdruck, Beenden):
+    /// beim Bildwechsel aus `Session::edit_revision` hierher verschoben, beim
+    /// erneuten Oeffnen bzw. ohne offene Arbeit entfernt. Ein Bild steht nie
+    /// zugleich hier und in der Sitzung (N7 Task 10).
+    parked_revisions: HashMap<ImageId, i64>,
+    /// Zaehler der Katalog-Edits (N7 Task 10: Revisionskonflikte bis zur
+    /// Konfliktbehandlung im Editor, Task 14).
+    edit_counters: crate::diag::EditCounters,
     /// Auftraege aus `CatalogEvent::PendingWrites` -> ID.
     pending_tickets: HashMap<u64, ImageId>,
     /// Groesse und Fingerabdruck geoeffneter Katalog-Fotos (spart beim
@@ -912,6 +921,8 @@ impl<R: Renderer> LumenApp<R> {
             cpu,
             catalog_photos: HashMap::new(),
             catalog_tickets: HashMap::new(),
+            parked_revisions: HashMap::new(),
+            edit_counters: crate::diag::EditCounters::default(),
             pending_tickets: HashMap::new(),
             known_fp: HashMap::new(),
             library_notice: None,
@@ -2011,6 +2022,19 @@ impl<R: Renderer> LumenApp<R> {
                     self.on_catalog_edit(req, id, state, revision, sidecar);
                     continue;
                 }
+                // Revision der eigenen Speicherung (N7 Task 10).
+                CatalogEvent::EditStored { id, revision, .. } => {
+                    self.on_edit_stored(id, revision);
+                    continue;
+                }
+                CatalogEvent::EditConflict {
+                    id,
+                    current_revision,
+                    ..
+                } => {
+                    self.on_edit_conflict(id, current_revision);
+                    continue;
+                }
                 // Edit-Stand fuer die Lupe (N7, Lesethread).
                 CatalogEvent::EditRead { req, row, .. } => {
                     self.on_loupe_edit_read(req, row);
@@ -2188,12 +2212,44 @@ impl<R: Renderer> LumenApp<R> {
             && s.image_id == Some(id)
             && matches!(s.catalog_edit, CatalogEdit::Waiting(r) if r == req)
         {
-            s.catalog_edit = CatalogEdit::Loaded {
-                state,
-                revision,
-                sidecar,
-            };
+            s.catalog_edit = CatalogEdit::Loaded { state, sidecar };
+            s.edit_revision = revision;
         }
+    }
+
+    /// `EditStored`: neue Revision des offenen bzw. geparkten Bildes.
+    fn on_edit_stored(&mut self, id: ImageId, revision: i64) {
+        if let Some(s) = self.session.as_mut()
+            && s.image_id == Some(id)
+        {
+            s.edit_revision = revision;
+        } else if let Some(r) = self.parked_revisions.get_mut(&id) {
+            *r = revision;
+        }
+    }
+
+    /// `EditConflict`: bis Task 14 nur gezaehlt (nichts geschrieben, der
+    /// Stand des Editors bleibt).
+    fn on_edit_conflict(&mut self, id: ImageId, current_revision: i64) {
+        self.edit_counters.conflicts += 1;
+        eprintln!(
+            "lumen: Bearbeitung von Bild {} nicht gespeichert, Katalog hat Revision {current_revision}",
+            id.0
+        );
+    }
+
+    /// Erwartete Revision fuer `upsert_edit` (0 = keine Zeile = `None`).
+    fn expected_revision(&self, id: ImageId) -> Option<i64> {
+        let r = match self.session.as_ref() {
+            Some(s) if s.image_id == Some(id) => s.edit_revision,
+            _ => self.parked_revisions.get(&id).copied().unwrap_or(0),
+        };
+        (r > 0).then_some(r)
+    }
+
+    /// Zaehler der Katalog-Edits (Tests, Diagnose).
+    pub fn edit_counters(&self) -> crate::diag::EditCounters {
+        self.edit_counters
     }
 
     /// Liegengebliebene Begleitdateien: je Eintrag ein Auftrag an
@@ -3360,7 +3416,10 @@ impl<R: Renderer> LumenApp<R> {
         s.row_mtime_ns = Some(row.mtime_ns);
         s.src_sig = Some(lumen_catalog::thumbs::src_sig_stat(row.size, row.mtime_ns));
         s.catalog_edit = CatalogEdit::Waiting(req);
+        // Die Revision kommt mit `load_edit` (Writer, nach allen frueheren
+        // `upsert_edit`).
         let path = s.path.clone();
+        self.parked_revisions.remove(&row.id);
         self.catalog_photos
             .insert(path, CatalogPhoto { id: row.id, card });
         if let Some(port) = self.catalog.as_deref() {
@@ -3492,6 +3551,17 @@ impl<R: Renderer> LumenApp<R> {
                 self.request_relist();
             }
             self.folder.follow_name();
+        }
+        // Revision des alten Katalog-Bildes parken, solange sein Autosave
+        // noch arbeitet (N7 Task 10).
+        if let Some(old) = self.session.as_ref()
+            && let Some(id) = old.image_id
+            && self
+                .autosave
+                .get(&old.path)
+                .is_some_and(|e| e.has_pending_work())
+        {
+            self.parked_revisions.insert(id, old.edit_revision);
         }
         self.session = Some(Session::new(generation, path, origin, edge));
     }
@@ -4573,6 +4643,17 @@ impl<R: Renderer> LumenApp<R> {
                     }
                 }
                 if let Some((photo, outcome)) = self.autosave.on_write_result(ticket, result, now) {
+                    // Geparkte Revision ohne offene Arbeit faellt weg.
+                    let offen = self.session.as_ref().is_some_and(|s| s.path == photo);
+                    if !offen
+                        && !self
+                            .autosave
+                            .get(&photo)
+                            .is_some_and(|e| e.has_pending_work())
+                        && let Some(cp) = self.catalog_photos.get(&photo)
+                    {
+                        self.parked_revisions.remove(&cp.id);
+                    }
                     self.on_write_outcome(&photo, outcome);
                 }
             }
@@ -4851,9 +4932,9 @@ impl<R: Renderer> LumenApp<R> {
         if !katalog_offen && matches!(s.catalog_edit, CatalogEdit::Waiting(_)) {
             s.catalog_edit = CatalogEdit::Loaded {
                 state: None,
-                revision: 0,
                 sidecar: None,
             };
+            s.edit_revision = 0;
         }
         if !s.ready_for_editing() {
             return;
@@ -5092,7 +5173,14 @@ impl<R: Renderer> LumenApp<R> {
             && let Some(port) = self.catalog.as_deref()
         {
             let req = self.library.next_req();
-            port.upsert_edit(cp.id, &o.edit_state, crate::io_worker::unix_ms(), req);
+            let expected = self.expected_revision(cp.id);
+            port.upsert_edit(
+                cp.id,
+                &o.edit_state,
+                crate::io_worker::unix_ms(),
+                expected,
+                req,
+            );
             // Im Ausweichordner (Karte) beobachtet kein Watcher.
             if !o.fallback_only {
                 let (len, sha) = beside_signature(&file);

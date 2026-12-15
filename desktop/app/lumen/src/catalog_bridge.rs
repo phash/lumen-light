@@ -20,16 +20,17 @@ use std::sync::Arc;
 use lumen_catalog::query::LibraryQuery;
 use lumen_catalog::xmp::LabelLang;
 use lumen_catalog::{
-    CardId, CardImportPlan, Catalog, CatalogEvent, FolderId, ImageId, JobId, OwnWrites,
-    ReconcileReason, RenderedThumb, ThumbScope,
+    CardId, CardImportPlan, Catalog, CatalogEvent, FolderId, ImageId, JobId, OwnWrites, PresetId,
+    PresetOrigin, ReconcileReason, RenderedThumb, ThumbScope,
 };
 use lumen_core::edit_state::ImageEditState;
 use lumen_core::library::meta::ImageMetaPatch;
+use lumen_core::presets::PresetBody;
 use lumen_core::sched::CpuBudget;
 use lumen_sidecar::DiskState;
 
-/// Die `Catalog`-Methoden der Tasks 4–10 mit identischen Signaturen, plus
-/// `poll`. Testhaken (`__*`) gehoeren nicht dazu.
+/// Die `Catalog`-Methoden der Tasks 4–10 (N7: Presets, Revision am
+/// `upsert_edit`) mit identischen Signaturen, plus `poll`. Testhaken (`__*`) gehoeren nicht dazu.
 pub trait CatalogPort {
     fn load_edit(&self, id: ImageId, req: u64);
     /// N7 Lupe: Bearbeitung auf dem Lese-Thread → `CatalogEvent::EditRead`.
@@ -39,7 +40,24 @@ pub trait CatalogPort {
     fn query(&self, q: LibraryQuery, generation: u64);
     fn fetch_rows(&self, ids: Vec<ImageId>, generation: u64);
     fn set_meta(&self, ids: Vec<ImageId>, patch: ImageMetaPatch, req: u64);
-    fn upsert_edit(&self, id: ImageId, state: &ImageEditState, at_ms: i64, req: u64);
+    /// N7: `expected_revision` = Revision beim Oeffnen bzw. letzten
+    /// Speichern (`None` = keine Zeile); falsch → `EditConflict`.
+    fn upsert_edit(
+        &self,
+        id: ImageId,
+        state: &ImageEditState,
+        at_ms: i64,
+        expected_revision: Option<i64>,
+        req: u64,
+    );
+    /// N7 Presets: Liste (Lese-Thread) → `PresetsListed`.
+    fn list_presets(&self, req: u64);
+    /// → `PresetCreated` bzw. `PresetFailed`.
+    fn create_preset(&self, name: String, body: PresetBody, origin: PresetOrigin, req: u64);
+    /// → `PresetChanged` bzw. `PresetFailed`.
+    fn replace_preset_body(&self, id: PresetId, body: PresetBody, req: u64);
+    /// → `PresetDeleted` bzw. `PresetFailed`.
+    fn delete_preset(&self, id: PresetId, req: u64);
     fn remove_images(&self, ids: Vec<ImageId>, req: u64);
     fn dismiss_card(&self, card: CardId);
     fn import_folder(&self, root: PathBuf) -> JobId;
@@ -93,8 +111,27 @@ impl CatalogPort for Catalog {
     fn set_meta(&self, ids: Vec<ImageId>, patch: ImageMetaPatch, req: u64) {
         Catalog::set_meta(self, ids, patch, req);
     }
-    fn upsert_edit(&self, id: ImageId, state: &ImageEditState, at_ms: i64, req: u64) {
-        Catalog::upsert_edit(self, id, state, at_ms, req);
+    fn upsert_edit(
+        &self,
+        id: ImageId,
+        state: &ImageEditState,
+        at_ms: i64,
+        expected_revision: Option<i64>,
+        req: u64,
+    ) {
+        Catalog::upsert_edit(self, id, state, at_ms, expected_revision, req);
+    }
+    fn list_presets(&self, req: u64) {
+        Catalog::list_presets(self, req);
+    }
+    fn create_preset(&self, name: String, body: PresetBody, origin: PresetOrigin, req: u64) {
+        Catalog::create_preset(self, name, body, origin, req);
+    }
+    fn replace_preset_body(&self, id: PresetId, body: PresetBody, req: u64) {
+        Catalog::replace_preset_body(self, id, body, req);
+    }
+    fn delete_preset(&self, id: PresetId, req: u64) {
+        Catalog::delete_preset(self, id, req);
     }
     fn remove_images(&self, ids: Vec<ImageId>, req: u64) {
         Catalog::remove_images(self, ids, req);
