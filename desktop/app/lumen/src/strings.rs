@@ -952,6 +952,7 @@ ui_strings! {
     PRESET_CLOSE = "Schließen";
     PRESET_LOADING = "Lädt …";
     PRESET_EMPTY = "Keine Presets gespeichert.";
+    PRESET_NOT_EDITABLE = "Anwenden und Speichern geht erst, wenn das Bild bearbeitbar ist.";
     /// „1 Maske“ bzw. „N Masken“ (Zahl davor).
     PRESET_ONE_MASK = "1 Maske";
     PRESET_MASKS_SUFFIX = " Masken";

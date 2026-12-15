@@ -567,6 +567,12 @@ impl L {
     /// Bild `id` im Editor oeffnen (Katalog ohne Stand) und warten, bis es
     /// bearbeitbar ist.
     pub fn oeffne_editor(&mut self, id: i64) {
+        self.oeffne_editor_bis(id, lumen::session::Stage::Editable);
+    }
+
+    /// Wie `oeffne_editor`, wartet aber nur bis zur Stufe `stufe` (z. B.
+    /// `Preview` mit angehaltenem Decoder).
+    pub fn oeffne_editor_bis(&mut self, id: i64, stufe: lumen::session::Stage) {
         self.app().open_catalog_image(ImageId(id));
         self.laufen(1);
         let req = self
@@ -587,9 +593,8 @@ impl L {
             sidecar: None,
         });
         self.laufen(1);
-        self.warte(&format!("Bild {id} bearbeitbar"), |l| {
-            l.a().session().and_then(|s| s.image_id) == Some(ImageId(id))
-                && l.a().stage() == lumen::session::Stage::Editable
+        self.warte(&format!("Bild {id} {stufe:?}"), |l| {
+            l.a().session().and_then(|s| s.image_id) == Some(ImageId(id)) && l.a().stage() == stufe
         });
     }
 

@@ -511,6 +511,11 @@ pub struct LumenApp<R: Renderer> {
     readback_pending: Option<ReadbackPurpose>,
     /// N7 Task 12: offener Preset-Dialog.
     preset_dialog: Option<PresetDialog>,
+    /// Laufender Schreibauftrag des Dialogs (Speichern, Ueberschreiben,
+    /// Loeschen); die Antwort zaehlt auch, wenn der Dialog schon zu ist.
+    preset_write: Option<u64>,
+    /// In `ui()` gesammelte Dialog-Aktionen, abgearbeitet in `logic()`.
+    preset_actions: Vec<PresetAction>,
     /// Liste fuer „Anwenden“ der Smart-Suggestion: (Anfrage, Genre,
     /// Bild-Generation).
     suggest_req: Option<(u64, Genre, u64)>,
@@ -981,6 +986,8 @@ impl<R: Renderer> LumenApp<R> {
             readback_wanted: None,
             readback_pending: None,
             preset_dialog: None,
+            preset_write: None,
+            preset_actions: Vec::new(),
             suggest_req: None,
             stderr_lines: Vec::new(),
             histogram: None,
@@ -4312,6 +4319,7 @@ impl<R: Renderer> LumenApp<R> {
         }
         self.events.tick(now);
         self.poll_catalog(ctx, now);
+        self.run_preset_actions();
         if self.preset_dialog.is_some() && !self.has_presets() {
             self.preset_dialog = None;
         }
@@ -4490,34 +4498,36 @@ impl<R: Renderer> LumenApp<R> {
                     && d.list_req == Some(req)
                 {
                     d.list_req = None;
-                    d.rows = Some(presets);
+                    d.set_rows(presets);
                 }
             }
             CatalogEvent::PresetCreated { req, preset } => {
-                let Some(d) = self.preset_dialog.as_mut() else {
-                    return;
-                };
-                if d.busy != Some(req) {
+                if self.preset_write != Some(req) {
                     return;
                 }
-                d.busy = None;
-                d.error = None;
-                d.name.clear();
+                self.preset_write = None;
                 let id = preset.id;
-                let rows = d.rows.get_or_insert_with(Vec::new);
-                rows.retain(|r| r.id != id);
-                rows.push(preset);
-                rows.sort_by(lumen_catalog::presets::order);
                 self.set_loaded_preset(Some(id));
+                if let Some(d) = self.preset_dialog.as_mut() {
+                    d.busy = None;
+                    d.error = None;
+                    d.name.clear();
+                    let mut rows = d.rows.take().unwrap_or_default();
+                    rows.retain(|r| r.id != id);
+                    rows.push(preset);
+                    rows.sort_by(lumen_catalog::presets::order);
+                    d.set_rows(rows);
+                }
                 self.relist_presets();
             }
             CatalogEvent::PresetChanged { req, preset } => {
+                if self.preset_write != Some(req) {
+                    return;
+                }
+                self.preset_write = None;
                 let Some(d) = self.preset_dialog.as_mut() else {
                     return;
                 };
-                if d.busy != Some(req) {
-                    return;
-                }
                 d.busy = None;
                 d.error = None;
                 if let Some(rows) = d.rows.as_mut() {
@@ -4527,21 +4537,22 @@ impl<R: Renderer> LumenApp<R> {
                 }
             }
             CatalogEvent::PresetDeleted { req, id } => {
+                if self.preset_write != Some(req) {
+                    return;
+                }
+                self.preset_write = None;
+                if self.loaded_preset_id() == Some(id) {
+                    self.set_loaded_preset(None);
+                }
                 let Some(d) = self.preset_dialog.as_mut() else {
                     return;
                 };
-                if d.busy != Some(req) {
-                    return;
-                }
                 d.busy = None;
                 d.confirm_delete = None;
                 if let Some(rows) = d.rows.as_mut() {
                     rows.retain(|r| r.id != id);
                 }
                 d.focus = Some(preset_dialog::Focus::Title);
-                if self.loaded_preset_id() == Some(id) {
-                    self.set_loaded_preset(None);
-                }
             }
             CatalogEvent::PresetFailed { req, err } => {
                 if let Some((r, _, _)) = self.suggest_req
@@ -4550,16 +4561,25 @@ impl<R: Renderer> LumenApp<R> {
                     self.suggest_req = None;
                     self.set_banner(Banner::error(err.text()));
                 }
-                let Some(d) = self.preset_dialog.as_mut() else {
-                    return;
-                };
-                if d.list_req == Some(req) {
-                    d.list_req = None;
-                    d.rows.get_or_insert_with(Vec::new);
-                    d.error = Some(err.text().to_owned());
+                if self.preset_write == Some(req) {
+                    self.preset_write = None;
+                    match self.preset_dialog.as_mut() {
+                        Some(d) => {
+                            d.busy = None;
+                            d.error = Some(err.text().to_owned());
+                        }
+                        // Dialog schon zu: Fehler nicht still verwerfen.
+                        None => self.set_banner(Banner::error(err.text())),
+                    }
                 }
-                if d.busy == Some(req) {
-                    d.busy = None;
+                if let Some(d) = self.preset_dialog.as_mut()
+                    && d.list_req == Some(req)
+                {
+                    d.list_req = None;
+                    if d.rows.is_none() {
+                        d.rows = Some(Vec::new());
+                        d.list_failed = true;
+                    }
                     d.error = Some(err.text().to_owned());
                 }
             }
@@ -4588,12 +4608,23 @@ impl<R: Renderer> LumenApp<R> {
         }
     }
 
+    /// Zeichnet den Dialog; die Aktionen arbeitet `logic()` ab
+    /// (`run_preset_actions`), `ui()` zeichnet nur.
     fn draw_preset_dialog(&mut self, ctx: &egui::Context) {
         let loaded = self.loaded_preset_id();
+        let editable = self.editable();
         let Some(d) = self.preset_dialog.as_mut() else {
             return;
         };
-        for a in preset_dialog::show(ctx, d, loaded) {
+        let aktionen = preset_dialog::show(ctx, d, loaded, editable);
+        if !aktionen.is_empty() {
+            self.preset_actions.extend(aktionen);
+            ctx.request_repaint();
+        }
+    }
+
+    fn run_preset_actions(&mut self) {
+        for a in std::mem::take(&mut self.preset_actions) {
             self.on_preset_action(a);
         }
     }
@@ -4609,10 +4640,14 @@ impl<R: Renderer> LumenApp<R> {
                 if let Some(port) = self.catalog.as_deref() {
                     port.delete_preset(id, req);
                 }
+                self.preset_write = Some(req);
                 if let Some(d) = self.preset_dialog.as_mut() {
                     d.busy = Some(req);
                 }
             }
+            // Ohne bearbeitbares Bild sind die Knoepfe aus; doppelt
+            // abgesichert, damit nie der Stand eines Vorschaubilds landet.
+            PresetAction::Save | PresetAction::Update if !self.editable() => {}
             PresetAction::Save => {
                 let name = self
                     .preset_dialog
@@ -4631,6 +4666,7 @@ impl<R: Renderer> LumenApp<R> {
                         if let Some(port) = self.catalog.as_deref() {
                             port.create_preset(name, body, PresetOrigin::Own, req);
                         }
+                        self.preset_write = Some(req);
                         if let Some(d) = self.preset_dialog.as_mut() {
                             d.busy = Some(req);
                             d.error = None;
@@ -4647,6 +4683,7 @@ impl<R: Renderer> LumenApp<R> {
                 if let Some(port) = self.catalog.as_deref() {
                     port.replace_preset_body(id, body, req);
                 }
+                self.preset_write = Some(req);
                 if let Some(d) = self.preset_dialog.as_mut() {
                     d.busy = Some(req);
                     d.error = None;

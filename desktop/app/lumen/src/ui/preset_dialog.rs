@@ -20,6 +20,18 @@ use crate::{strings, theme};
 /// Hoechstlaenge des Namens (Web `maxLength={80}`).
 pub const NAME_MAX_CHARS: usize = 80;
 
+/// Feste Hoehe einer Listenzeile samt Trennlinie (Zeilen werden darauf
+/// aufgefuellt): die Liste ist `Zeilen x ROW_STEP` hoch und steht damit im
+/// ersten Frame nach der Antwort fest (keine wandernden Knoepfe).
+pub const ROW_STEP: f32 = 44.0;
+
+/// Hoehe der Liste: auf den Inhalt geschrumpft, hoechstens Fenster − 300
+/// (mindestens 160, Web `max-h-[80vh]`).
+pub fn list_height(rows: usize, window_h: f32) -> f32 {
+    let max = (window_h - 300.0).max(160.0);
+    (rows.max(1) as f32 * ROW_STEP).min(max)
+}
+
 /// Wohin der Fokus im naechsten Frame soll.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Focus {
@@ -54,6 +66,10 @@ pub struct PresetDialog {
     pub focus: Option<Focus>,
     /// Schritt-Checkboxen (eingebaute Gruppen).
     pub items: Vec<StepItem>,
+    /// Zeilenzahl fuer die Listenhoehe; bleibt beim Neuladen stehen.
+    pub list_rows: usize,
+    /// Die Listenabfrage scheiterte (kein „Keine Presets gespeichert.“).
+    pub list_failed: bool,
 }
 
 impl PresetDialog {
@@ -69,6 +85,8 @@ impl PresetDialog {
             busy: None,
             focus: Some(Focus::Close),
             items: step_checkboxes::builtin_items(),
+            list_rows: 1,
+            list_failed: false,
         }
     }
 
@@ -105,6 +123,13 @@ impl PresetDialog {
 
     pub fn row(&self, id: PresetId) -> Option<&PresetRow> {
         self.rows.as_ref()?.iter().find(|r| r.id == id)
+    }
+
+    /// Neue Liste; ihre Laenge bestimmt die Hoehe.
+    pub fn set_rows(&mut self, rows: Vec<PresetRow>) {
+        self.list_rows = rows.len();
+        self.list_failed = false;
+        self.rows = Some(rows);
     }
 }
 
@@ -165,14 +190,16 @@ fn knopf(
 }
 
 /// Zeichnet den Dialog (und darueber das Anwenden-Panel); `loaded` ist das
-/// geladene Preset der Editor-Sitzung.
+/// geladene Preset der Editor-Sitzung. Ohne `editable` (Vorschau, HE,
+/// Fehler) sind Anwenden, Speichern und Ueberschreiben aus, mit Hinweis.
 pub fn show(
     ctx: &egui::Context,
     d: &mut PresetDialog,
     loaded: Option<PresetId>,
+    editable: bool,
 ) -> Vec<PresetAction> {
     let mut out = Vec::new();
-    let liste_h = (ctx.content_rect().height() - 300.0).max(160.0);
+    let liste_h = list_height(d.list_rows, ctx.content_rect().height());
     egui::Modal::new(Id::unique("lumen-preset-dialog"))
         .frame(card_frame())
         .show(ctx, |ui| {
@@ -180,9 +207,9 @@ pub fn show(
             let r = ui.scope_builder(UiBuilder::new().sense(Sense::hover()), |ui| {
                 kopf(ui, d, &mut out);
                 ui.add_space(8.0);
-                liste(ui, d, loaded, liste_h, &mut out);
+                liste(ui, d, loaded, liste_h, editable, &mut out);
                 ui.add_space(8.0);
-                fuss(ui, d, loaded, &mut out);
+                fuss(ui, d, loaded, editable, &mut out);
             });
             r.response
                 .widget_info(|| WidgetInfo::labeled(Role::Dialog, true, strings::PRESETS_TITLE));
@@ -191,7 +218,7 @@ pub fn show(
                 .accesskit_node_builder(r.response.id, egui::accesskit::Node::set_modal);
         });
     if d.apply.is_some() {
-        panel(ctx, d, &mut out);
+        panel(ctx, d, editable, &mut out);
     }
     out
 }
@@ -232,12 +259,16 @@ fn liste(
     d: &mut PresetDialog,
     loaded: Option<PresetId>,
     hoehe: f32,
+    editable: bool,
     out: &mut Vec<PresetAction>,
 ) {
-    // Feste Hoehe (auch beim Laden), damit der Dialog nicht ueber mehrere
-    // Frames waechst und Knoepfe unter dem Zeiger wandern.
+    // Hoehe aus Zeilenzahl x `ROW_STEP` (beim Laden die alte), damit der
+    // Dialog nicht ueber mehrere Frames waechst und Knoepfe wandern.
     ScrollArea::vertical()
         .max_height(hoehe)
+        // Auch die Mindesthoehe fest: sonst waechst die Liste im Modal ueber
+        // mehrere Frames (verfuegbare Hoehe = Groesse des Vorframes).
+        .min_scrolled_height(hoehe)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             let Some(rows) = d.rows.clone() else {
@@ -250,7 +281,7 @@ fn liste(
                 a11y::set_live(ui.ctx(), r.id, egui::accesskit::Live::Polite);
                 return;
             };
-            if rows.is_empty() {
+            if rows.is_empty() && !d.list_failed {
                 ui.label(
                     RichText::new(strings::PRESET_EMPTY)
                         .italics()
@@ -259,8 +290,13 @@ fn liste(
             }
             let r = ui.scope_builder(UiBuilder::new().sense(Sense::hover()), |ui| {
                 for p in &rows {
-                    zeile(ui, d, p, loaded == Some(p.id), out);
+                    let oben = ui.cursor().top();
+                    zeile(ui, d, p, loaded == Some(p.id), editable, out);
                     ui.separator();
+                    let rest = ROW_STEP - (ui.cursor().top() - oben);
+                    if rest > 0.0 {
+                        ui.add_space(rest);
+                    }
                 }
             });
             r.response
@@ -274,6 +310,7 @@ fn zeile(
     d: &mut PresetDialog,
     p: &PresetRow,
     geladen: bool,
+    editable: bool,
     out: &mut Vec<PresetAction>,
 ) {
     let busy = d.busy.is_some();
@@ -341,9 +378,10 @@ fn zeile(
                         d.focus = Some(Focus::DeleteConfirm(p.id));
                     }
                 }
+                // YAML-Export kommt mit Task 13; bis dahin aus.
                 let y = knopf(
                     ui,
-                    !busy,
+                    false,
                     strings::PRESET_EXPORT,
                     None,
                     &ids::preset_export(p.id),
@@ -353,7 +391,7 @@ fn zeile(
                 }
                 let a = knopf(
                     ui,
-                    ok && !busy,
+                    ok && !busy && editable,
                     strings::PRESET_APPLY,
                     None,
                     &ids::preset_apply(p.id),
@@ -372,8 +410,24 @@ fn zeile(
         .accesskit_node_builder(r.response.id, |n| n.set_selected(geladen));
 }
 
-fn fuss(ui: &mut Ui, d: &mut PresetDialog, loaded: Option<PresetId>, out: &mut Vec<PresetAction>) {
+fn fuss(
+    ui: &mut Ui,
+    d: &mut PresetDialog,
+    loaded: Option<PresetId>,
+    editable: bool,
+    out: &mut Vec<PresetAction>,
+) {
     let busy = d.busy.is_some();
+    if !editable {
+        ui.add(
+            Label::new(
+                RichText::new(strings::PRESET_NOT_EDITABLE)
+                    .small()
+                    .color(theme::STONE_400),
+            )
+            .wrap(),
+        );
+    }
     if let Some(e) = &d.error {
         let r = ui.add(Label::new(RichText::new(e).small().color(theme::RED_300)).wrap());
         a11y::set_test_id(ui.ctx(), r.id, ids::PRESET_ERROR);
@@ -381,14 +435,15 @@ fn fuss(ui: &mut Ui, d: &mut PresetDialog, loaded: Option<PresetId>, out: &mut V
     }
     if let Some(p) = loaded.and_then(|id| d.row(id)) {
         let text = quoted(&p.name, strings::PRESET_UPDATE_SUFFIX);
-        let u = knopf(ui, !busy, &text, None, ids::PRESET_UPDATE);
+        let u = knopf(ui, !busy && editable, &text, None, ids::PRESET_UPDATE);
         if u.clicked() {
             out.push(PresetAction::Update);
         }
     }
+    // YAML-Import kommt mit Task 13; bis dahin aus.
     let i = knopf(
         ui,
-        !busy,
+        false,
         strings::PRESET_IMPORT,
         None,
         ids::PRESET_IMPORT_INPUT,
@@ -406,12 +461,12 @@ fn fuss(ui: &mut Ui, d: &mut PresetDialog, loaded: Option<PresetId>, out: &mut V
         a11y::set_test_id(ui.ctx(), feld.id, ids::PRESET_SAVE_NAME);
         // Enter im Feld speichert (Web `onKeyDown`), auch bei leerem Namen
         // (dann Fehlertext).
-        if feld.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !busy {
+        if feld.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !busy && editable {
             out.push(PresetAction::Save);
         }
         let s = knopf(
             ui,
-            !busy && !d.name.trim().is_empty(),
+            !busy && editable && !d.name.trim().is_empty(),
             strings::PRESET_SAVE,
             None,
             ids::PRESET_SAVE_CONFIRM,
@@ -423,7 +478,7 @@ fn fuss(ui: &mut Ui, d: &mut PresetDialog, loaded: Option<PresetId>, out: &mut V
 }
 
 /// Anwenden-Panel (eigenes Modal ueber dem Dialog, Web `ApplyStepPanel`).
-fn panel(ctx: &egui::Context, d: &mut PresetDialog, out: &mut Vec<PresetAction>) {
+fn panel(ctx: &egui::Context, d: &mut PresetDialog, editable: bool, out: &mut Vec<PresetAction>) {
     let Some((id, _)) = d.apply.clone() else {
         return;
     };
@@ -449,7 +504,7 @@ fn panel(ctx: &egui::Context, d: &mut PresetDialog, out: &mut Vec<PresetAction>)
                 }
                 ui.add_space(6.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let leer = d.apply.as_ref().is_none_or(|(_, g)| g.is_empty());
+                    let leer = !editable || d.apply.as_ref().is_none_or(|(_, g)| g.is_empty());
                     let k = knopf(ui, !leer, strings::PRESET_APPLY, None, ids::APPLY_CONFIRM);
                     if k.clicked() && !leer {
                         out.push(PresetAction::ApplyConfirm);

@@ -676,8 +676,10 @@ fn beschaedigte_zeile_nur_loeschen_export() {
                 .accesskit_node()
                 .is_disabled()
         );
+        // YAML-Export bleibt fuer solche Zeilen vorgesehen, ist aber bis
+        // Task 13 ueberall aus (Fix-Runde 1).
         assert!(
-            !by_test_id(&t.l.h, &ids::preset_export(p))
+            by_test_id(&t.l.h, &ids::preset_export(p))
                 .accesskit_node()
                 .is_disabled()
         );
@@ -719,4 +721,281 @@ fn hilfe_editor_zeile_p() {
         .expect("Zeile P");
     assert_eq!(zeile.keys, "P");
     assert_eq!(zeile.condition, "Preset-Dialog ein/aus");
+}
+
+// ----- Fix-Runde 1: nicht bearbeitbares Bild, YAML aus, Hoehe, Antworten -----
+
+/// Decoder, der eine Vorschau liefert und den Decode bis zum Abbruch
+/// anhaelt (Bild bleibt in `Stage::Preview`).
+struct HalteDecoder;
+
+const HALTE_KENNUNG: &[u8] = b"LUMENT12HALT";
+
+impl lumen_raw::Decoder for HalteDecoder {
+    fn id(&self) -> &str {
+        "lumen-t12-halt"
+    }
+
+    fn probe(&self, head: &[u8], _ext: &str) -> lumen_raw::Claim {
+        if head.len() > 4 + HALTE_KENNUNG.len()
+            && &head[4..4 + HALTE_KENNUNG.len()] == HALTE_KENNUNG
+        {
+            lumen_raw::Claim::Primary
+        } else {
+            lumen_raw::Claim::No
+        }
+    }
+
+    fn embedded_preview(
+        &self,
+        _src: &lumen_raw::RawSource,
+        _min: u32,
+    ) -> Result<Option<Vec<u8>>, lumen_raw::RawError> {
+        let img =
+            image::RgbImage::from_fn(32, 24, |x, y| image::Rgb([x as u8 * 8, y as u8 * 8, 90]));
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Jpeg).unwrap();
+        Ok(Some(out.into_inner()))
+    }
+
+    fn decode(
+        &self,
+        _src: &lumen_raw::RawSource,
+        _mode: lumen_raw::DecodeMode,
+        cx: &lumen_raw::TaskCx,
+        _out: &mut dyn lumen_raw::ImageSink,
+    ) -> Result<lumen_raw::RawMeta, lumen_raw::RawError> {
+        while !cx.is_cancelled() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        Err(lumen_raw::RawError::Cancelled)
+    }
+}
+
+/// Editor mit Bild 1 als angehaltenem RAW (nur Vorschau).
+fn editor_vorschau(name: &str) -> T {
+    let dir = TempDir::new(name);
+    let mut z = common::library::zeile(1);
+    z.path = dir.join("halt.NEF");
+    let mut b = b"II*\0".to_vec();
+    b.extend_from_slice(HALTE_KENNUNG);
+    b.resize(256, 0);
+    std::fs::write(&z.path, b).unwrap();
+    let mut l = common::library::bibliothek_ids(
+        vec![lumen_catalog::ImageId(1)],
+        common::library::Aufbau {
+            zeilen: [(1, z)].into_iter().collect(),
+            deps: Box::new(|d| {
+                let mut r = lumen_raw::DecoderRegistry::with_builtin();
+                r.register(std::sync::Arc::new(HalteDecoder), 10);
+                d.registry = std::sync::Arc::new(r);
+            }),
+            ..Default::default()
+        },
+    );
+    l.oeffne_editor_bis(1, lumen::session::Stage::Preview);
+    T { l, _dir: dir }
+}
+
+fn aus(t: &T, id: &str) -> bool {
+    by_test_id(&t.l.h, id).accesskit_node().is_disabled()
+}
+
+#[test]
+fn vorschau_anwenden_und_speichern_aus() {
+    let mut t = editor_vorschau("t12-vorschau");
+    let vorher = t.l.a().state().to_edit_state();
+    t.dialog();
+    assert_eq!(t.l.a().stage(), lumen::session::Stage::Preview);
+    assert!(t.l.hat_text(strings::PRESET_NOT_EDITABLE), "Hinweis");
+    assert!(aus(&t, &ids::preset_apply(PresetId(21))));
+    // Liste und Loeschen bleiben.
+    assert!(!aus(&t, &ids::preset_delete(PresetId(21))));
+    t.l.klick_id(&ids::preset_apply(PresetId(21)));
+    assert!(!t.l.gibt(ids::APPLY_STEP_PANEL), "kein Anwenden-Panel");
+    t.namensfeld("Neu");
+    assert!(aus(&t, ids::PRESET_SAVE_CONFIRM));
+    t.l.klick_id(ids::PRESET_SAVE_CONFIRM);
+    t.l.taste(Key::Enter, Modifiers::NONE);
+    assert_eq!(t.l.fake.count(|c| matches!(c, Call::CreatePreset(..))), 0);
+    assert!(erstellt(&t).is_empty(), "kein Preset");
+    assert_eq!(t.l.a().state().to_edit_state(), vorher, "kein Edit");
+    assert_eq!(t.l.a().loaded_preset_id(), None);
+    // Ohne geladenes Preset gibt es kein Ueberschreiben; der Knopf waere
+    // ebenso aus (gleiche Bedingung).
+    assert!(!t.l.gibt(ids::PRESET_UPDATE));
+}
+
+#[test]
+fn yaml_knoepfe_aus_bis_task_13() {
+    let mut t = editor("t12-yaml", 1);
+    t.dialog();
+    assert!(aus(&t, &ids::preset_export(PresetId(21))));
+    assert!(aus(&t, ids::PRESET_IMPORT_INPUT));
+    assert!(
+        !aus(&t, &ids::preset_apply(PresetId(21))),
+        "bearbeitbar: an"
+    );
+    assert!(!t.l.hat_text(strings::PRESET_NOT_EDITABLE));
+}
+
+#[test]
+fn liste_schrumpft_auf_inhalt_und_steht() {
+    let mut t = editor("t12-hoehe", 1);
+    t.l.taste(Key::P, Modifiers::NONE);
+    let zwei: Vec<PresetRow> = presets().into_iter().take(2).collect();
+    t.antworte_liste(zwei);
+    let klein = by_test_id(&t.l.h, ids::PRESET_DIALOG).rect();
+    t.l.laufen(1);
+    assert_eq!(
+        by_test_id(&t.l.h, ids::PRESET_DIALOG).rect(),
+        klein,
+        "steht"
+    );
+    t.l.klick_id(ids::PRESET_CLOSE);
+    t.dialog();
+    let gross = by_test_id(&t.l.h, ids::PRESET_DIALOG).rect();
+    assert!(
+        klein.height() + 100.0 < gross.height(),
+        "{klein:?} {gross:?}"
+    );
+    assert!(
+        gross.height() <= 760.0 - 300.0 + 200.0,
+        "gedeckelt: {gross:?}"
+    );
+    t.l.laufen(1);
+    assert_eq!(
+        by_test_id(&t.l.h, ids::PRESET_DIALOG).rect(),
+        gross,
+        "steht"
+    );
+}
+
+#[test]
+fn neu_laden_haelt_hoehe() {
+    let mut t = editor("t12-hoehe-neu", 1);
+    t.l.taste(Key::P, Modifiers::NONE);
+    let zwei: Vec<PresetRow> = presets().into_iter().take(2).collect();
+    t.antworte_liste(zwei.clone());
+    let vorher = by_test_id(&t.l.h, ids::PRESET_DIALOG).rect();
+    t.namensfeld("Neu");
+    t.l.klick_id(ids::PRESET_SAVE_CONFIRM);
+    let req = letzter_create(&t);
+    let neu = zeile_preset(
+        22,
+        "Neu",
+        PresetOrigin::Own,
+        None,
+        PresetBodyState::Ok(eigener_body()),
+    );
+    t.l.fake.push(CatalogEvent::PresetCreated {
+        req,
+        preset: neu.clone(),
+    });
+    t.l.laufen(2);
+    // Liste neu angefragt; bis zur Antwort steht der Dialog (3 Zeilen).
+    let waehrend = by_test_id(&t.l.h, ids::PRESET_DIALOG).rect();
+    assert!(waehrend.height() > vorher.height());
+    t.l.laufen(1);
+    assert_eq!(by_test_id(&t.l.h, ids::PRESET_DIALOG).rect(), waehrend);
+    let mut drei = zwei;
+    drei.push(neu);
+    t.antworte_liste(drei);
+    assert_eq!(by_test_id(&t.l.h, ids::PRESET_DIALOG).rect(), waehrend);
+}
+
+#[test]
+fn listenfehler_ohne_leer_hinweis() {
+    let mut t = editor("t12-listfehler", 1);
+    t.l.taste(Key::P, Modifiers::NONE);
+    let req = t.listen_req().unwrap();
+    t.l.fake.push(CatalogEvent::PresetFailed {
+        req,
+        err: PresetDbError::Busy,
+    });
+    t.l.laufen(2);
+    assert_eq!(t.l.text(ids::PRESET_ERROR), PresetDbError::Busy.text());
+    assert!(!t.l.hat_text(strings::PRESET_EMPTY));
+}
+
+fn letzter_create(t: &T) -> u64 {
+    t.l.fake
+        .calls()
+        .iter()
+        .rev()
+        .find_map(|c| match c {
+            Call::CreatePreset(_, _, r) => Some(*r),
+            _ => None,
+        })
+        .unwrap()
+}
+
+#[test]
+fn antwort_nach_schliessen_geht_nicht_verloren() {
+    // Fehler: Banner statt stillem Verwerfen.
+    let mut t = editor("t12-zu-fehler", 1);
+    t.dialog();
+    t.namensfeld("Neu");
+    t.l.klick_id(ids::PRESET_SAVE_CONFIRM);
+    let req = letzter_create(&t);
+    t.l.klick_id(ids::PRESET_CLOSE);
+    assert!(!t.l.a().preset_dialog_open());
+    t.l.fake.push(CatalogEvent::PresetFailed {
+        req,
+        err: PresetDbError::NameTaken,
+    });
+    t.l.laufen(2);
+    assert!(
+        t.l.a()
+            .banners()
+            .iter()
+            .any(|b| b.kind == lumen::session::BannerKind::Error
+                && b.text == PresetDbError::NameTaken.text()),
+        "{:?}",
+        t.l.a().banners()
+    );
+    // Erfolg: das neue Preset gilt als geladen.
+    let mut t = editor("t12-zu-ok", 1);
+    t.dialog();
+    t.namensfeld("Neu");
+    t.l.klick_id(ids::PRESET_SAVE_CONFIRM);
+    let req = letzter_create(&t);
+    t.l.klick_id(ids::PRESET_CLOSE);
+    t.l.fake.push(CatalogEvent::PresetCreated {
+        req,
+        preset: zeile_preset(
+            22,
+            "Neu",
+            PresetOrigin::Own,
+            None,
+            PresetBodyState::Ok(eigener_body()),
+        ),
+    });
+    t.l.laufen(2);
+    assert_eq!(t.l.a().loaded_preset_id(), Some(PresetId(22)));
+}
+
+#[test]
+fn preset_ohne_pv_laesst_bild_pv() {
+    // Web: Preset-PV null laesst die PV des Bildes unangetastet.
+    let mut t = editor("t12-pv", 1);
+    t.l.app().set_process_version(ProcessVersion::V1);
+    t.l.laufen(1);
+    t.dialog();
+    // Erste (sichtbare) Zeile der Liste.
+    let erste = presets().into_iter().next().unwrap();
+    let PresetBodyState::Ok(b) = &erste.body else {
+        unreachable!()
+    };
+    assert_eq!(
+        b.adjustments.process_version, None,
+        "Default-Preset ohne PV"
+    );
+    t.l.klick_id(&ids::preset_apply(erste.id));
+    t.l.klick_id(ids::APPLY_CONFIRM);
+    assert_eq!(t.l.a().loaded_preset_id(), Some(erste.id));
+    assert_eq!(
+        t.l.a().state().adjustments.process_version,
+        Some(ProcessVersion::V1)
+    );
 }
