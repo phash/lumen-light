@@ -1245,7 +1245,12 @@ impl<R: Renderer> LumenApp<R> {
                     self.loupe_set_zoom(Some(a));
                 }
             }
-            LoupeAction::ZoomOut => self.loupe_set_zoom(None),
+            // Klick im Zoom bzw. Esc: wie der Knopf ueber den Befehl.
+            LoupeAction::ZoomOut => {
+                if self.loupe.as_ref().is_some_and(|v| v.state.zoom.is_some()) {
+                    self.dispatch(lumen_core::editor::keys::cmd::LOUPE_ZOOM_TOGGLE);
+                }
+            }
             LoupeAction::ZoomPan(a) => {
                 // Verschieben ist kein Wechsel: keine Ansage.
                 if let Some(v) = self.loupe.as_mut()
@@ -1364,7 +1369,12 @@ impl<R: Renderer> LumenApp<R> {
         };
         let stand = Self::loupe_stand(&v.img);
         let p = stand.as_ref().map(|x| &x.1);
-        v.zoom.total = Self::loupe_zoom_total(&v.img, if v.live { live_size } else { None }, p);
+        // Mit `Full`, aber Edit wird gerade neu gelesen: Groesse halten (sonst
+        // spraenge das Bild kurz auf die Naeherung ohne `Full`).
+        let halten = v.img.full.is_some() && p.is_none() && v.zoom.total.is_some();
+        if !halten {
+            v.zoom.total = Self::loupe_zoom_total(&v.img, if v.live { live_size } else { None }, p);
+        }
         v.zoom.visible = None;
         let (Some(full), Some((_, p)), Some(anker)) = (v.img.full.clone(), stand, v.state.zoom)
         else {
@@ -1466,11 +1476,14 @@ impl<R: Renderer> LumenApp<R> {
                     return;
                 };
                 self.renderer.install_slot(RenderSlot::Tile, p);
-                match self.renderer.render_slot(RenderSlot::Tile, &params) {
+                let ergebnis = self.renderer.render_slot(RenderSlot::Tile, &params);
+                // Quelle in jedem Fall frei: nach Erfolg bleibt die Kachel
+                // sichtbar, nach einem Fehler laedt der Rueckfall nie, solange
+                // die gescheiterte Quelle noch auf der GPU liegt.
+                self.renderer.release_slot_source(RenderSlot::Tile);
+                match ergebnis {
                     Ok(()) => {
                         v.zoom.cache.put(key);
-                        // Quelle frei, die Kachel bleibt sichtbar.
-                        self.renderer.release_slot_source(RenderSlot::Tile);
                         return;
                     }
                     Err(e) => e,
@@ -1618,6 +1631,14 @@ impl<R: Renderer> LumenApp<R> {
             .cache
             .get()
             .filter(|k| k.image == v.img.id && k.out_size == total)
+            // Anderer Edit-Stand (z. B. Batch, `.lumen`-Uebernahme): alte
+            // Kachel weg, darunter bleibt das Basisbild bis zur neuen.
+            .filter(|k| {
+                v.zoom
+                    .visible
+                    .as_ref()
+                    .is_some_and(|s| s.edit_hash == k.edit_hash)
+            })
             .filter(|_| v.zoom.oom != OomStage::Preview)
             .and_then(|k| {
                 self.renderer

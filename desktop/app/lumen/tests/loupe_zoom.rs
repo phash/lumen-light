@@ -15,7 +15,7 @@ use egui_kittest::kittest::NodeT;
 use lumen::loupe::open::FakeOpenCall;
 use lumen::loupe::zoom::{DRAG_THRESHOLD_PX, ZoomDrawn};
 use lumen::loupe::{FakeLoupeOpen, LoupeOpenEvent, OpenedFrom};
-use lumen::render::{PreparedKind, RenderSlot};
+use lumen::render::RenderSlot;
 use lumen::ui::ids;
 use lumen_catalog::{CatalogEvent, EditRow, ImageId, ThumbKind};
 use lumen_core::editor::EditorState;
@@ -389,6 +389,37 @@ fn verlassen_von_r_neue_kachel_ohne_leerflaeche() {
     let r = t.jobs().last().unwrap().out_tile;
     assert!(enthaelt(r, t.sichtbar([8000, 6000], false)));
     assert!(t.gezeichnet().tile.is_some());
+}
+
+/// Review Task 6, Minor 1: neuer `edit_hash` im Zoom blendet die alte Kachel
+/// aus (Basisbild bleibt), bis die neue Kachel steht.
+#[test]
+fn edit_wechsel_verbirgt_alte_kachel() {
+    let mut t = lupe(3);
+    t.bereit(2, 6000, 4000, None);
+    t.zoom_knopf();
+    t.warte_kachel(1);
+    assert!(t.gezeichnet().tile.is_some());
+    t.l.zeilen.entry(2).or_insert_with(|| zeile(2)).edit_hash = Some([9; 32]);
+    t.l.fake.push(CatalogEvent::ImagesChanged(vec![ImageId(2)]));
+    t.l.laufen(3);
+    let d = t.gezeichnet();
+    assert!(d.base && d.tile.is_none(), "alte Kachel verborgen");
+    assert_eq!(d.image.width() * d.ppp, 6000.0, "Groesse bleibt");
+    assert!(!t.l.gibt(ids::LOUPE_ZOOM_HINT));
+    // Neuer Stand da, neue Kachel noch unterwegs: alte bleibt verborgen.
+    t.l.render.hold_tile(true);
+    t.edit(2, Some(bearbeitet(0.0)));
+    t.l.warte("neuer Auftrag", |l| l.render.tile_jobs().len() >= 2);
+    t.l.laufen(2);
+    assert!(
+        t.gezeichnet().tile.is_none(),
+        "alter Edit-Stand nicht sichtbar"
+    );
+    t.l.render.hold_tile(false);
+    t.warte_kachel(2);
+    assert!(t.gezeichnet().tile.is_some());
+    assert_eq!(t.l.text(ids::LOUPE_ZOOM_HINT), "1:1 – mit Bearbeitung");
 }
 
 // ----- Original, Fehler, fehlende Datei -----
@@ -798,6 +829,12 @@ fn oom_kachel_halb_dann_vorschau() {
     assert_ne!(jobs[0].out_tile, v.to_array(), "erster mit Erweiterung");
     assert_eq!(jobs[1].out_tile, v.to_array(), "zweiter ohne Erweiterung");
     assert_eq!(t.kachel_renders(), 0);
+    // Die gescheiterte Quelle ist vor dem Rueckfall frei (nie zwei
+    // Kachel-Quellen zugleich auf der GPU).
+    assert!(
+        t.l.render.slot_releases().contains(&RenderSlot::Tile),
+        "Quelle nach OOM frei"
+    );
     let d = t.gezeichnet();
     assert!(d.base && d.tile.is_none(), "hochskaliert");
 }
@@ -880,5 +917,4 @@ fn sigma_wartet_vor_kachel() {
     t.warte_kachel(1);
     assert_eq!(t.jobs().len(), 1);
     assert!(t.l.render.slot_installs().contains(&RenderSlot::Tile));
-    let _ = PreparedKind::Tile;
 }
