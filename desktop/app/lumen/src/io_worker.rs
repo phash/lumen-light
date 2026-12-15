@@ -78,7 +78,13 @@ pub enum IoJob {
     /// die Datei neben dem Foto bzw. die eigene Ausweichdatei loeschen, nur
     /// wenn ihre SHA-256 gleich `sha256` ist (sonst hat sie inzwischen
     /// jemand neu geschrieben).
-    DeleteObsolete { photo: PathBuf, sha256: [u8; 32] },
+    /// `on_card`: Karten-Volume, nie neben dem Foto loeschen (A47).
+    DeleteObsolete {
+        id: ImageId,
+        photo: PathBuf,
+        sha256: [u8; 32],
+        on_card: bool,
+    },
     /// Groesse und mtime des Fotos (N6: Fingerabdruck an den Katalog, der
     /// ihn nur zur bekannten Dateiversion uebernimmt).
     Stat {
@@ -167,9 +173,13 @@ impl IoJob {
                 id: *id,
                 thumb: None,
             },
-            IoJob::DeleteObsolete { photo, .. } => IoResult::ObsoleteChecked {
+            IoJob::DeleteObsolete {
+                id, photo, sha256, ..
+            } => IoResult::ObsoleteChecked {
+                id: *id,
                 photo: photo.clone(),
-                deleted: 0,
+                sha256: *sha256,
+                outcome: ObsoleteOutcome::Retry,
             },
             IoJob::__Panic | IoJob::__Stop => return None,
         })
@@ -202,10 +212,12 @@ pub enum IoResult {
         ticket: u64,
         outcome: PendingOutcome,
     },
-    /// `DeleteObsolete` erledigt: Zahl der geloeschten Dateien.
+    /// `DeleteObsolete` erledigt.
     ObsoleteChecked {
+        id: ImageId,
         photo: PathBuf,
-        deleted: usize,
+        sha256: [u8; 32],
+        outcome: ObsoleteOutcome,
     },
     Stat {
         id: ImageId,
@@ -219,6 +231,17 @@ pub enum IoResult {
         id: ImageId,
         thumb: Option<RenderedThumb>,
     },
+}
+
+/// Ergebnis eines `DeleteObsolete`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObsoleteOutcome {
+    /// Mindestens eine Datei mit dieser SHA-256 geloescht.
+    Deleted,
+    /// Keine Datei mit dieser SHA-256 (fehlt oder neu geschrieben).
+    Kept,
+    /// Lesen oder Loeschen gescheitert: spaeter erneut.
+    Retry,
 }
 
 /// Ergebnis eines `WritePending`.
@@ -470,9 +493,19 @@ fn ausfuehren(job: IoJob, store: &mut SidecarStore, data_dir: Option<&Path>) -> 
             id,
             thumb: raw.encode(),
         },
-        IoJob::DeleteObsolete { photo, sha256 } => {
-            let deleted = loesche_veraltete(&photo, &sha256, data_dir);
-            IoResult::ObsoleteChecked { photo, deleted }
+        IoJob::DeleteObsolete {
+            id,
+            photo,
+            sha256,
+            on_card,
+        } => {
+            let outcome = loesche_veraltete(&photo, &sha256, on_card, data_dir);
+            IoResult::ObsoleteChecked {
+                id,
+                photo,
+                sha256,
+                outcome,
+            }
         }
         IoJob::__Panic => panic!("lumen-io: Testhaken-Panik"),
         IoJob::__Stop => unreachable!("__Stop wird in der Schleife behandelt"),
@@ -480,26 +513,44 @@ fn ausfuehren(job: IoJob, store: &mut SidecarStore, data_dir: Option<&Path>) -> 
 }
 
 /// Begleitdatei(en) von `photo` mit genau dieser SHA-256 loeschen (neben
-/// dem Foto, eigene Ausweichdatei). Eine andere Datei (neu geschrieben,
-/// fremd, nicht lesbar) bleibt unberuehrt.
-fn loesche_veraltete(photo: &Path, sha256: &[u8; 32], data_dir: Option<&Path>) -> usize {
-    let mut ziele = vec![lumen_sidecar::beside_path(photo)];
+/// dem Foto, ausser auf einer Karte (A47), und die eigene Ausweichdatei).
+/// Eine andere Datei (neu geschrieben, fremd) bleibt unberuehrt. Zwischen
+/// Lesen und `remove_file` liegt ein enges Fenster: eine genau dann fremd
+/// neu geschriebene Datei wuerde geloescht (bekannt, Review Task 11).
+fn loesche_veraltete(
+    photo: &Path,
+    sha256: &[u8; 32],
+    on_card: bool,
+    data_dir: Option<&Path>,
+) -> ObsoleteOutcome {
+    let mut ziele = Vec::new();
+    if !on_card {
+        ziele.push(lumen_sidecar::beside_path(photo));
+    }
     if let (Some(dir), Ok(kanonisch)) = (data_dir, std::fs::canonicalize(photo)) {
         ziele.push(lumen_sidecar::fallback_path(&kanonisch, dir));
     }
-    let mut n = 0;
+    let mut out = ObsoleteOutcome::Kept;
     for p in ziele {
-        let Some(Ok((bytes, _))) =
-            lumen_sidecar::read_regular(&p, lumen_sidecar::MAX_SIDECAR_BYTES)
-        else {
-            continue;
+        let bytes = match lumen_sidecar::read_regular(&p, lumen_sidecar::MAX_SIDECAR_BYTES) {
+            None => continue,
+            Some(Ok((b, _))) => b,
+            Some(Err(_)) => {
+                out = ObsoleteOutcome::Retry;
+                continue;
+            }
         };
         let sha: [u8; 32] = Sha256::digest(&bytes).into();
-        if sha == *sha256 && std::fs::remove_file(&p).is_ok() {
-            n += 1;
+        if sha != *sha256 {
+            continue;
+        }
+        match std::fs::remove_file(&p) {
+            Ok(()) if out != ObsoleteOutcome::Retry => out = ObsoleteOutcome::Deleted,
+            Ok(()) => {}
+            Err(_) => out = ObsoleteOutcome::Retry,
         }
     }
-    n
+    out
 }
 
 /// Einen Auftrag hinter `catch_unwind` ausfuehren und das Ergebnis

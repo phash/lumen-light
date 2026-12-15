@@ -706,11 +706,13 @@ fn veraltete_begleitdatei_geloescht_nur_bei_gleicher_sha() {
         id: ImageId(2),
         photo: b.clone(),
         sha256: [9; 32],
+        on_card: false,
     });
     l.fake.push(CatalogEvent::SidecarObsolete {
         id: ImageId(1),
         photo: a.clone(),
         sha256: sha_a,
+        on_card: false,
     });
     l.laufen(1);
     // `lumen-io` arbeitet der Reihe nach: ist a geloescht, ist b geprueft.
@@ -718,4 +720,50 @@ fn veraltete_begleitdatei_geloescht_nur_bei_gleicher_sha() {
     l.warte("Begleitdatei a geloescht", move |_| !pa.exists());
     assert!(nb.exists(), "fremder Stand bleibt");
     assert!(a.exists() && b.exists(), "Fotos bleiben");
+    // Beide erledigt an den Katalog (auch die nicht passende: die Datei ist
+    // nicht mehr die vorgemerkte).
+    l.warte("erledigt gemeldet", |l| {
+        l.fake
+            .count(|c| matches!(c, common::fake_catalog::Call::SidecarDeleteDone(..)))
+            == 2
+    });
+}
+
+/// Review Minor (A47): auf einer Karte loescht `lumen-io` nie neben dem
+/// Foto, auch bei gleicher SHA-256.
+#[test]
+fn veraltete_begleitdatei_auf_karte_bleibt() {
+    use lumen_catalog::{CatalogEvent, ImageId};
+    use sha2::{Digest, Sha256};
+
+    let d = common::TempDir::new("t11-obsolet-karte");
+    let (k, a) = (d.join("k.jpg"), d.join("a.jpg"));
+    for f in [&k, &a] {
+        std::fs::write(f, b"foto").unwrap();
+    }
+    let (nk, na) = (
+        lumen_sidecar::beside_path(&k),
+        lumen_sidecar::beside_path(&a),
+    );
+    std::fs::write(&nk, b"{\"k\": 1}").unwrap();
+    std::fs::write(&na, b"{\"a\": 1}").unwrap();
+    let sha =
+        |p: &std::path::Path| -> [u8; 32] { Sha256::digest(std::fs::read(p).unwrap()).into() };
+    let mut l = common::library::bibliothek(2);
+    l.fake.push(CatalogEvent::SidecarObsolete {
+        id: ImageId(1),
+        photo: k.clone(),
+        sha256: sha(&nk),
+        on_card: true,
+    });
+    l.fake.push(CatalogEvent::SidecarObsolete {
+        id: ImageId(2),
+        photo: a.clone(),
+        sha256: sha(&na),
+        on_card: false,
+    });
+    l.laufen(1);
+    let pa = na.clone();
+    l.warte("Marker geloescht", move |_| !pa.exists());
+    assert!(nk.exists(), "nie neben einem Kartenfoto loeschen");
 }

@@ -817,8 +817,16 @@ fn undo_loescht_nur_eigene_lumen() {
     erwartet.sort();
     assert_eq!(undo.cleared, erwartet);
     drop(conn);
-    // Ueber den Writer: `SidecarObsolete` mit Pfad je Datei.
+    // Die synchrone Loeschung ist vorgemerkt: der Start meldet sie (Fix-Runde
+    // 1, Absturz-Fall); die App erledigt sie.
     let (cat, _fake, mut rest) = katalog(&t, Vec::new());
+    let start = warte(&cat, &mut rest, |e| match e {
+        CatalogEvent::SidecarObsolete { id, sha256, .. } => Some((*id, *sha256)),
+        _ => None,
+    });
+    assert_eq!(start, (ids[0], [7u8; 32]));
+    cat.sidecar_delete_done(ids[0], [7u8; 32]);
+    // Ueber den Writer: `SidecarObsolete` mit Pfad je Datei.
     let out = batch_async(&cat, &mut rest, ids.clone(), p, 2);
     cat.sidecar_written(
         ids[1],
@@ -828,7 +836,9 @@ fn undo_loescht_nur_eigene_lumen() {
     );
     assert_eq!(undo_async(&cat, &mut rest, 3), Ok(2));
     let weg = warte(&cat, &mut rest, |e| match e {
-        CatalogEvent::SidecarObsolete { id, sha256, photo } => Some((*id, *sha256, photo.clone())),
+        CatalogEvent::SidecarObsolete {
+            id, sha256, photo, ..
+        } => Some((*id, *sha256, photo.clone())),
         _ => None,
     });
     assert_eq!(weg.0, ids[1]);
@@ -950,7 +960,9 @@ fn undo_waehrend_sidecar_schreiben() {
     assert_eq!(undo_async(&cat, &mut rest, 2), Ok(1));
     cat.sidecar_written(id, r, platte(5), "2026-12-15T10:00:00.000Z".into());
     let weg = warte(&cat, &mut rest, |e| match e {
-        CatalogEvent::SidecarObsolete { id, sha256, photo } => Some((*id, *sha256, photo.clone())),
+        CatalogEvent::SidecarObsolete {
+            id, sha256, photo, ..
+        } => Some((*id, *sha256, photo.clone())),
         _ => None,
     });
     assert_eq!(weg, (id, [5u8; 32], pfad));
@@ -983,5 +995,108 @@ fn batch_ueber_writer_meldet() {
         _ => None,
     });
     ohne_fehler(&rest);
+    cat.shutdown();
+}
+
+// ------------------------------------------------------------ Fix-Runde 1
+
+/// Review Important 1: Rueckgaengig merkt das Loeschen der vom Batch
+/// geschriebenen `.lumen` dauerhaft (`pending_deletes`, dieselbe
+/// Transaktion). Absturz vor dem Loeschen: der naechste Start meldet sie
+/// erneut; bis zur Erledigung uebernimmt der Abgleich die Datei nicht
+/// (der Katalog-Stand „kein Edit“ bleibt). Erst `sidecar_delete_done` gibt
+/// sie frei.
+#[test]
+fn undo_loeschung_ueberlebt_absturz_und_sperrt_uebernahme() {
+    let t = TempDir::new("batch-undo-absturz");
+    let (cat, mut rest, ids) = katalog_mit(&t, &["a.jpg"]);
+    let p = preset_direkt(&t.paths(), "Look", &look());
+    let out = batch_async(&cat, &mut rest, ids.clone(), p, 1);
+    let foto = t.0.join("fotos").join("a.jpg");
+    // Die App hat die Batch-Datei geschrieben und gestempelt.
+    let mut datei = begleit(&foto, 0.5, "2026-12-15T10:00:00.000Z");
+    let (state, ..) = zeile(&direkt(&t.paths()), ids[0]).unwrap();
+    datei.edit_state = state;
+    let bytes = schreib_begleit(&foto, &datei);
+    let sig = DiskState {
+        len: bytes.len() as u64,
+        mtime: None,
+        sha256: sha(&bytes),
+    };
+    cat.sidecar_written(ids[0], out.revisions[0].1, sig, datei.saved_at.clone());
+    assert_eq!(undo_async(&cat, &mut rest, 2), Ok(1));
+    let erste = warte(&cat, &mut rest, |e| match e {
+        CatalogEvent::SidecarObsolete { id, sha256, .. } => Some((*id, *sha256)),
+        _ => None,
+    });
+    assert_eq!(erste, (ids[0], sha(&bytes)));
+    // Absturz: die App hat nicht geloescht.
+    cat.shutdown();
+    let paths = t.paths();
+    assert_eq!(
+        wert::<i64>(&paths, "SELECT count(*) FROM pending_deletes"),
+        1
+    );
+    let (cat, _fake, mut rest) = katalog(&t, Vec::new());
+    let nach_start = warte(&cat, &mut rest, |e| match e {
+        CatalogEvent::SidecarObsolete {
+            id,
+            sha256,
+            photo,
+            on_card,
+        } => Some((*id, *sha256, photo.clone(), *on_card)),
+        _ => None,
+    });
+    assert_eq!(nach_start.0, ids[0]);
+    assert_eq!(nach_start.1, sha(&bytes));
+    assert!(nach_start.2.ends_with("fotos/a.jpg"));
+    assert!(!nach_start.3);
+    // Abgleich: die Datei liegt noch, wird aber nicht uebernommen.
+    cat.__check_sidecars(ids.clone());
+    let c = direkt(&paths);
+    assert_eq!(zeile(&c, ids[0]), None, "Batch-Datei nicht zurueckgeholt");
+    // Eine andere SHA-256 gibt nichts frei.
+    cat.sidecar_delete_done(ids[0], [1; 32]);
+    cat.__writer_barrier();
+    assert_eq!(
+        wert::<i64>(&paths, "SELECT count(*) FROM pending_deletes"),
+        1
+    );
+    // Erledigt (die App hat geloescht bzw. die Datei passt nicht mehr).
+    cat.sidecar_delete_done(ids[0], sha(&bytes));
+    cat.__writer_barrier();
+    assert_eq!(
+        wert::<i64>(&paths, "SELECT count(*) FROM pending_deletes"),
+        0
+    );
+    ohne_fehler(&rest);
+    cat.shutdown();
+}
+
+/// Review Minor (A47): ein Bild auf einer Karte meldet die veraltete Datei
+/// mit `on_card = true` (die App loescht dann nur die eigene
+/// Ausweichdatei, nie neben dem Foto).
+#[test]
+fn undo_auf_karte_meldet_karte() {
+    let t = TempDir::new("batch-undo-karte");
+    let (cat, mut rest, ids) = katalog_mit(&t, &["a.jpg"]);
+    let p = preset_direkt(&t.paths(), "Look", &look());
+    let out = batch_async(&cat, &mut rest, ids.clone(), p, 1);
+    cat.sidecar_written(
+        ids[0],
+        out.revisions[0].1,
+        platte(6),
+        "2026-12-15T10:00:00.000Z".into(),
+    );
+    cat.__writer_barrier();
+    direkt(&t.paths())
+        .execute("UPDATE volumes SET is_card = 1", [])
+        .unwrap();
+    assert_eq!(undo_async(&cat, &mut rest, 2), Ok(1));
+    let karte = warte(&cat, &mut rest, |e| match e {
+        CatalogEvent::SidecarObsolete { on_card, .. } => Some(*on_card),
+        _ => None,
+    });
+    assert!(karte);
     cat.shutdown();
 }

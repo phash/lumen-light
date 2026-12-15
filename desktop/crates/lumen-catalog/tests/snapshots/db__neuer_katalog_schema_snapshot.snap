@@ -124,6 +124,13 @@ CREATE INDEX ix_images_size        ON images (size)
 index ix_images_sort
 CREATE INDEX ix_images_sort        ON images (sort_time, id)
 
+table pending_deletes
+CREATE TABLE pending_deletes (                 -- N7 Task 11: vom Batch geschriebene .lumen nach Rueckgaengig loeschen
+  image_id   INTEGER PRIMARY KEY REFERENCES images(id) ON DELETE CASCADE,
+  sha256     BLOB NOT NULL CHECK (length(sha256) = 32), -- nur loeschen (und nie uebernehmen), solange die Datei diese SHA-256 hat
+  created_at INTEGER NOT NULL
+)
+
 table pending_writes
 CREATE TABLE pending_writes (
   image_id   INTEGER NOT NULL REFERENCES images(id) ON DELETE CASCADE,

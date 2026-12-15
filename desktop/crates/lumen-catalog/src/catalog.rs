@@ -452,6 +452,13 @@ impl Catalog {
         });
     }
 
+    /// Die App hat eine veraltete Begleitdatei (`SidecarObsolete`)
+    /// behandelt: geloescht oder sie hat nicht mehr diese SHA-256. Die
+    /// vorgemerkte Loeschung mit genau dieser SHA-256 entfaellt.
+    pub fn sidecar_delete_done(&self, id: ImageId, sha256: [u8; 32]) {
+        self.send(CatalogCmd::SidecarDeleteDone { id, sha256 });
+    }
+
     /// Preset `preset` mit den Gruppen `groups` auf `ids` anwenden (Spec
     /// „Batch-Apply“, eine Transaktion, alles oder nichts) →
     /// `BatchApplied` + `ImagesChanged(ids)` + ggf. `PendingWrites`, sonst

@@ -444,6 +444,11 @@ pub(crate) fn apply(
     if orphan && cur.edit.is_some() {
         return Ok(false);
     }
+    // Nach Rueckgaengig zum Loeschen vorgemerkte eigene Batch-Datei: nie
+    // uebernehmen (N7 Task 11, Fix-Runde 1).
+    if crate::pending::delete_pending(conn, id, &sig.sha256)? {
+        return Ok(false);
+    }
     // Inhalts-Hash schon bekannt: sofort pruefen (kein vorlaeufiger Stand).
     let provisional = match cur.content {
         Some(c) => {

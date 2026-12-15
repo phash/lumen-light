@@ -32,3 +32,8 @@ CREATE TABLE batch_undo_items (
   new_sidecar_sha256 BLOB CHECK (new_sidecar_sha256 IS NULL OR length(new_sidecar_sha256) = 32)
                                                -- vom Batch geschriebene .lumen (nach dem Schreiben)
 );
+CREATE TABLE pending_deletes (                 -- N7 Task 11: vom Batch geschriebene .lumen nach Rueckgaengig loeschen
+  image_id   INTEGER PRIMARY KEY REFERENCES images(id) ON DELETE CASCADE,
+  sha256     BLOB NOT NULL CHECK (length(sha256) = 32), -- nur loeschen (und nie uebernehmen), solange die Datei diese SHA-256 hat
+  created_at INTEGER NOT NULL
+);

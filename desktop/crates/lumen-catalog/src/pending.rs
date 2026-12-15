@@ -258,6 +258,114 @@ pub(crate) fn retry(
     Ok(out)
 }
 
+// ------------------------------------------------------------ Loeschungen (N7 Task 11)
+
+/// Vorgemerkte Loeschung einer veralteten Begleitdatei (Rueckgaengig eines
+/// Batch, dieselbe Transaktion).
+pub(crate) fn mark_delete(
+    conn: &Connection,
+    id: ImageId,
+    sha256: &[u8; 32],
+    now: i64,
+) -> rusqlite::Result<()> {
+    conn.prepare_cached(
+        "INSERT INTO pending_deletes (image_id, sha256, created_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT (image_id) DO UPDATE SET sha256 = excluded.sha256,
+           created_at = excluded.created_at",
+    )?
+    .execute(params![id.0, &sha256[..], now])?;
+    Ok(())
+}
+
+/// Loeschung erledigt (nur mit genau dieser SHA-256).
+pub(crate) fn delete_done(
+    conn: &Connection,
+    id: ImageId,
+    sha256: &[u8; 32],
+) -> rusqlite::Result<()> {
+    conn.prepare_cached("DELETE FROM pending_deletes WHERE image_id = ?1 AND sha256 = ?2")?
+        .execute(params![id.0, &sha256[..]])?;
+    Ok(())
+}
+
+/// Ist die Datei mit dieser SHA-256 zum Loeschen vorgemerkt? Dann darf der
+/// Abgleich sie nicht uebernehmen.
+pub(crate) fn delete_pending(
+    conn: &Connection,
+    id: ImageId,
+    sha256: &[u8; 32],
+) -> rusqlite::Result<bool> {
+    Ok(conn
+        .prepare_cached("SELECT 1 FROM pending_deletes WHERE image_id = ?1 AND sha256 = ?2")?
+        .query_row(params![id.0, &sha256[..]], |_| Ok(()))
+        .optional()?
+        .is_some())
+}
+
+/// Ein Loesch-Auftrag: Bild, Foto-Pfad, SHA-256, Karten-Volume.
+pub type PendingDelete = (ImageId, PathBuf, [u8; 32], bool);
+
+/// Vorgemerkte Loeschungen im Bereich auf eingehaengten Volumes.
+pub(crate) fn retry_deletes(
+    conn: &Connection,
+    scope: &Scope,
+    online: &dyn Fn(VolumeId) -> bool,
+) -> rusqlite::Result<Vec<PendingDelete>> {
+    let mut st = conn.prepare_cached(
+        "SELECT d.image_id, v.id, v.is_card, v.last_mount_path, f.rel_path, i.file_name, d.sha256
+         FROM pending_deletes d JOIN images i ON i.id = d.image_id
+         JOIN folders f ON f.id = i.folder_id JOIN volumes v ON v.id = f.volume_id
+         ORDER BY d.image_id",
+    )?;
+    let rows = st.query_map([], |r| {
+        let mount: String = r.get(3)?;
+        let rel: String = r.get(4)?;
+        let name: String = r.get(5)?;
+        let mut path = ordner_pfad(&mount, &rel);
+        path.push(name);
+        let sha: Vec<u8> = r.get(6)?;
+        Ok((
+            ImageId(r.get(0)?),
+            VolumeId(r.get(1)?),
+            r.get::<_, bool>(2)?,
+            rel,
+            path,
+            sha,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (id, volume, card, rel, path, sha) = row?;
+        let Ok(sha) = <[u8; 32]>::try_from(sha.as_slice()) else {
+            continue;
+        };
+        if scope.covers(id, volume, &rel) && online(volume) {
+            out.push((id, path, sha, card));
+        }
+    }
+    Ok(out)
+}
+
+/// Pfad und Karten-Flag eines Bildes.
+pub(crate) fn image_place(
+    conn: &Connection,
+    id: ImageId,
+) -> rusqlite::Result<Option<(PathBuf, bool)>> {
+    conn.prepare_cached(
+        "SELECT v.last_mount_path, f.rel_path, i.file_name, v.is_card FROM images i
+         JOIN folders f ON f.id = i.folder_id JOIN volumes v ON v.id = f.volume_id WHERE i.id = ?1",
+    )?
+    .query_row([id.0], |r| {
+        let mount: String = r.get(0)?;
+        let rel: String = r.get(1)?;
+        let name: String = r.get(2)?;
+        let mut p = ordner_pfad(&mount, &rel);
+        p.push(name);
+        Ok((p, r.get::<_, bool>(3)?))
+    })
+    .optional()
+}
+
 // ------------------------------------------------------------ XMP (Task 19)
 
 /// XMP-Auftrag fuer diese Bilder anlegen bzw. die Entprellung neu starten

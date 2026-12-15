@@ -74,6 +74,9 @@ pub trait CatalogPort {
     /// Begleitdatei des Standes mit Revision `revision` geschrieben
     /// (Ruling 10; veraltet → `SidecarObsolete`).
     fn sidecar_written(&self, id: ImageId, revision: i64, sig: DiskState, saved_at: String);
+    /// Veraltete Begleitdatei behandelt (`SidecarObsolete`): vorgemerkte
+    /// Loeschung mit dieser SHA-256 entfaellt.
+    fn sidecar_delete_done(&self, id: ImageId, sha256: [u8; 32]);
     /// N7 Task 11: Preset auf `ids` anwenden → `BatchApplied`/`BatchFailed`.
     fn apply_batch(&self, ids: Vec<ImageId>, preset: PresetId, groups: GroupSet, req: u64);
     /// → `BatchUndoStatus`.
@@ -178,6 +181,9 @@ impl CatalogPort for Catalog {
     }
     fn sidecar_written(&self, id: ImageId, revision: i64, sig: DiskState, saved_at: String) {
         Catalog::sidecar_written(self, id, revision, sig, saved_at);
+    }
+    fn sidecar_delete_done(&self, id: ImageId, sha256: [u8; 32]) {
+        Catalog::sidecar_delete_done(self, id, sha256);
     }
     fn apply_batch(&self, ids: Vec<ImageId>, preset: PresetId, groups: GroupSet, req: u64) {
         Catalog::apply_batch(self, ids, preset, groups, req);

@@ -53,6 +53,7 @@ pub enum Call {
     ApplyBatch(Vec<ImageId>, PresetId, GroupSet, u64),
     BatchUndoStatus(u64),
     UndoBatch(u64),
+    SidecarDeleteDone(ImageId),
     StoreThumb(ImageId),
     Want1600(ImageId),
     RebuildThumbs(ThumbScope),
@@ -358,6 +359,9 @@ impl CatalogPort for FakeCatalog {
     fn sidecar_written(&self, id: ImageId, revision: i64, _sig: DiskState, _saved_at: String) {
         self.lock().written_revisions.push((id, revision));
         self.rec(Call::SidecarWritten(id));
+    }
+    fn sidecar_delete_done(&self, id: ImageId, _sha256: [u8; 32]) {
+        self.rec(Call::SidecarDeleteDone(id));
     }
     fn apply_batch(&self, ids: Vec<ImageId>, preset: PresetId, groups: GroupSet, req: u64) {
         self.rec(Call::ApplyBatch(ids, preset, groups, req));

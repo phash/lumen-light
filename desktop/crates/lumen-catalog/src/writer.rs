@@ -248,6 +248,10 @@ pub(crate) enum CatalogCmd {
     BatchUndoStatus {
         req: u64,
     },
+    SidecarDeleteDone {
+        id: ImageId,
+        sha256: [u8; 32],
+    },
     UndoBatch {
         req: u64,
     },
@@ -1039,6 +1043,14 @@ impl Writer {
                 req,
             } => self.apply_batch(&ids, preset, &groups, req),
             CatalogCmd::BatchUndoStatus { req } => self.batch_undo_status(req),
+            CatalogCmd::SidecarDeleteDone { id, sha256 } => {
+                if let Err(msg) = self.write(|c, f| {
+                    check_fault(f)?;
+                    Ok(pending::delete_done(c, id, &sha256)?)
+                }) {
+                    self.sink.send(CatalogEvent::Error(msg));
+                }
+            }
             CatalogCmd::UndoBatch { req } => self.undo_batch(req),
             CatalogCmd::SidecarFailed(id) => {
                 if let Err(msg) = self.write(|c, f| {
@@ -1831,7 +1843,7 @@ impl Writer {
     fn sidecar_written(&mut self, id: ImageId, revision: i64, sig: &DiskState, saved_at: &str) {
         enum Ergebnis {
             Gestempelt(bool),
-            Veraltet(Option<PathBuf>),
+            Veraltet(Option<(PathBuf, bool)>),
         }
         let r = self.write(|c, f| {
             check_fault(f)?;
@@ -1845,7 +1857,7 @@ impl Writer {
                 if aktuell > 0 {
                     pending::mark(&tx, id, now_ms())?;
                 }
-                Ergebnis::Veraltet(pending::image_path(&tx, id)?)
+                Ergebnis::Veraltet(pending::image_place(&tx, id)?)
             };
             tx.commit()?;
             Ok(e)
@@ -1853,12 +1865,13 @@ impl Writer {
         match r {
             Ok(Ergebnis::Gestempelt(true)) => self.sink.send(CatalogEvent::ImagesChanged(vec![id])),
             Ok(Ergebnis::Gestempelt(false)) => {}
-            Ok(Ergebnis::Veraltet(photo)) => {
-                if let Some(photo) = photo {
+            Ok(Ergebnis::Veraltet(place)) => {
+                if let Some((photo, on_card)) = place {
                     self.sink.send(CatalogEvent::SidecarObsolete {
                         id,
                         photo,
                         sha256: sig.sha256,
+                        on_card,
                     });
                 }
             }
@@ -1941,33 +1954,19 @@ impl Writer {
     }
 
     fn undo_batch(&mut self, req: u64) {
-        // Pfade der zu loeschenden Begleitdateien in derselben Transaktion.
-        let r = self.batch_tx(UndoError::Db, |tx| {
-            let out = batch::undo_batch(tx, now_ms())?;
-            let mut weg = Vec::with_capacity(out.sidecars_to_delete.len());
-            for (id, sha) in &out.sidecars_to_delete {
-                if let Some(p) = pending::image_path(tx, *id)? {
-                    weg.push((*id, p, *sha));
-                }
-            }
-            Ok((out, weg))
-        });
+        let r = self.batch_tx(UndoError::Db, |tx| batch::undo_batch(tx, now_ms()));
         match r {
-            Ok((out, weg)) => {
+            Ok(out) => {
                 let mut ids: Vec<ImageId> =
                     out.restored.iter().chain(&out.cleared).copied().collect();
                 ids.sort();
                 self.sink
                     .send(CatalogEvent::BatchUndone { req, n: ids.len() });
                 if !ids.is_empty() {
-                    self.sink.send(CatalogEvent::ImagesChanged(ids));
-                }
-                if !out.restored.is_empty() {
-                    self.retry_pending(&Scope::Images(out.restored.iter().copied().collect()));
-                }
-                for (id, photo, sha256) in weg {
-                    self.sink
-                        .send(CatalogEvent::SidecarObsolete { id, photo, sha256 });
+                    self.sink.send(CatalogEvent::ImagesChanged(ids.clone()));
+                    // Neue Begleitdateien der wiederhergestellten Bilder und
+                    // die vorgemerkten Loeschungen (`pending_deletes`).
+                    self.retry_pending(&Scope::Images(ids.into_iter().collect()));
                 }
             }
             Err(err) => {
@@ -2002,6 +2001,22 @@ impl Writer {
                 self.sink.send(CatalogEvent::PendingWrites { sidecar });
             }
             Ok(_) => {}
+            Err(e) => {
+                let msg = self.sqlite_text(&e);
+                self.sink.send(CatalogEvent::Error(msg));
+            }
+        }
+        match pending::retry_deletes(conn, scope, &is_online) {
+            Ok(list) => {
+                for (id, photo, sha256, on_card) in list {
+                    self.sink.send(CatalogEvent::SidecarObsolete {
+                        id,
+                        photo,
+                        sha256,
+                        on_card,
+                    });
+                }
+            }
             Err(e) => {
                 let msg = self.sqlite_text(&e);
                 self.sink.send(CatalogEvent::Error(msg));

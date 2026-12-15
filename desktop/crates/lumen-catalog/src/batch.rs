@@ -484,6 +484,9 @@ pub fn undo_batch(tx: &Connection, now: i64) -> Result<UndoOutcome, UndoError> {
                     .as_deref()
                     .and_then(|s| <[u8; 32]>::try_from(s).ok())
                 {
+                    // Dauerhaft vorgemerkt (Review Fix-Runde 1): die App
+                    // loescht spaeter, auch nach einem Absturz.
+                    pending::mark_delete(tx, item.id, &sha, now)?;
                     out.sidecars_to_delete.push((item.id, sha));
                 }
                 out.cleared.push(item.id);

@@ -1566,6 +1566,12 @@ fn batch_zwischen_eigenen_staenden_gewinnt_katalog() {
         "kein weiterer Versuch: {:?}",
         l.fake.calls()
     );
+    // Fix-Runde 1 (Review Important 2): nichts geht verloren.
+    let verloren = l
+        .a()
+        .lost_own_state(ImageId(1))
+        .expect("eigener Stand abrufbar");
+    assert_eq!(verloren.adjustments.exposure, 0.7);
 }
 
 /// N7 Task 11: ein liegengebliebener eigener Stand (Writer-Fehler, Basis
@@ -1647,4 +1653,153 @@ fn liegengebliebener_stand_gewinnt_ohne_batch() {
     assert_eq!(u[1].expected, Some(3));
     assert_eq!(u[1].state.adjustments.exposure, 0.5);
     assert_eq!(l.a().edit_counters().conflicts, 0);
+}
+
+// ----- N7 Task 11, Fix-Runde 1 -----
+
+/// Review Important 2: ein liegengebliebener eigener Stand, den ein Batch
+/// ueberholt hat, wird beim erneuten Oeffnen nicht gesendet, bleibt aber
+/// fuer die Konfliktbehandlung abrufbar (Spec: „nichts geht verloren“).
+#[test]
+fn verworfener_eigener_stand_bleibt_abrufbar() {
+    let d = TempDir::new("t11-verloren");
+    let z = echte_zeilen(d.path(), &[1, 2]);
+    let neben = beside_path(&z[&1].path);
+    let mut l = bibliothek_ids(
+        vec![ImageId(1), ImageId(2)],
+        Aufbau {
+            zeilen: z,
+            ..Aufbau::default()
+        },
+    );
+    l.fake.set_fail_edits(true);
+    l.app().open_catalog_image(ImageId(1));
+    l.laufen(1);
+    antworte_edit(&mut l, 1, Some(stand(0.1)), 3);
+    warte_offen(&mut l, 1);
+    warte_fingerabdruck(&mut l);
+    speichern_bis_datei(&mut l, &neben, 0.5);
+    l.app().open_catalog_image(ImageId(2));
+    l.laufen(1);
+    antworte_edit(&mut l, 2, None, 0);
+    warte_offen(&mut l, 2);
+    l.app().open_catalog_image(ImageId(1));
+    l.laufen(1);
+    antworte_edit(&mut l, 1, Some(stand(-1.0)), 4);
+    warte_offen(&mut l, 1);
+    assert_eq!(belichtung(&l), -1.0);
+    let verloren = l.a().lost_own_state(ImageId(1)).expect("abrufbar");
+    assert_eq!(verloren.adjustments.exposure, 0.5);
+    assert!(l.a().lost_own_state(ImageId(2)).is_none());
+}
+
+/// Bild 1 offen mit Katalog-Stand (Revision 1) und von Lumen geschriebener
+/// Begleitdatei 0.8; liefert deren SHA-256.
+fn offen_mit_datei(l: &mut L, neben: &Path) -> [u8; 32] {
+    l.app().open_catalog_image(ImageId(1));
+    l.laufen(1);
+    antworte_edit(l, 1, Some(stand(0.1)), 1);
+    warte_offen(l, 1);
+    warte_fingerabdruck(l);
+    speichern_bis_datei(l, neben, 0.8);
+    l.warte("gestempelt", |l| stempel(l) == 1);
+    Sha256::digest(std::fs::read(neben).unwrap()).into()
+}
+
+/// Review Important 1: Rueckgaengig trifft das offene Bild (ohne offene
+/// Autosave-Arbeit). Die Batch-Datei wird geloescht, der Editor zeigt den
+/// wiederhergestellten Stand „ohne Bearbeitung“, ohne neuen Autosave; nach
+/// dem Schliessen bleibt die Datei weg und der Katalog bekommt nichts.
+#[test]
+fn undo_bei_offenem_bild_loescht_und_zeigt_ohne_bearbeitung() {
+    let d = TempDir::new("t11-undo-offen");
+    let z = echte_zeilen(d.path(), &[1, 2]);
+    let foto = z[&1].path.clone();
+    let neben = beside_path(&foto);
+    let mut l = bibliothek_ids(
+        vec![ImageId(1), ImageId(2)],
+        Aufbau {
+            zeilen: z,
+            ..Aufbau::default()
+        },
+    );
+    let sha = offen_mit_datei(&mut l, &neben);
+    let vorher = upserts(&l);
+    l.fake.push(CatalogEvent::SidecarObsolete {
+        id: ImageId(1),
+        photo: foto.clone(),
+        sha256: sha,
+        on_card: false,
+    });
+    l.laufen(1);
+    let n = neben.clone();
+    l.warte("Datei geloescht", move |_| !n.exists());
+    // Der Editor laedt den Katalog-Stand neu (nach Rueckgaengig: kein Edit).
+    l.warte("neu geladen", |l| {
+        l.fake
+            .count(|c| matches!(c, Call::LoadEdit(i, _) if *i == ImageId(1)))
+            == 2
+    });
+    antworte_edit(&mut l, 1, None, 0);
+    l.laufen(2);
+    assert_eq!(belichtung(&l), 0.0, "Stand ohne Bearbeitung");
+    assert_eq!(revision_offen(&l), 0);
+    l.uhr.advance(5_000);
+    l.laufen(3);
+    assert_eq!(upserts(&l), vorher, "kein Autosave des Batch-Stands");
+    assert!(!neben.exists());
+    assert_eq!(
+        l.fake
+            .count(|c| matches!(c, Call::SidecarDeleteDone(i) if *i == ImageId(1))),
+        1
+    );
+    // Schliessen (anderes Bild): Datei bleibt weg, nichts geschrieben.
+    l.app().open_catalog_image(ImageId(2));
+    l.laufen(1);
+    antworte_edit(&mut l, 2, None, 0);
+    warte_offen(&mut l, 2);
+    l.uhr.advance(5_000);
+    l.laufen(3);
+    assert!(!neben.exists());
+    assert_eq!(upserts(&l), vorher);
+}
+
+/// Review Important 1: arbeitet der Autosave des Bildes noch, wartet das
+/// Loeschen; danach passt die SHA-256 nicht mehr (neuer eigener Stand) und
+/// die Datei bleibt, erledigt wird trotzdem gemeldet.
+#[test]
+fn undo_wartet_auf_autosave_und_laesst_neuen_stand() {
+    let d = TempDir::new("t11-undo-autosave");
+    let z = echte_zeilen(d.path(), &[1]);
+    let foto = z[&1].path.clone();
+    let neben = beside_path(&foto);
+    let mut l = bibliothek_ids(
+        vec![ImageId(1)],
+        Aufbau {
+            zeilen: z,
+            ..Aufbau::default()
+        },
+    );
+    let sha = offen_mit_datei(&mut l, &neben);
+    l.app().set_adjustment(AdjustmentKey::Exposure, 0.9);
+    l.laufen(1);
+    l.fake.push(CatalogEvent::SidecarObsolete {
+        id: ImageId(1),
+        photo: foto.clone(),
+        sha256: sha,
+        on_card: false,
+    });
+    l.laufen(3);
+    assert!(neben.exists(), "wartet auf den Autosave");
+    assert_eq!(belichtung_in(&neben), 0.8);
+    l.uhr.advance(1_300);
+    let n = neben.clone();
+    l.warte("neuer Stand geschrieben", move |_| belichtung_in(&n) == 0.9);
+    l.warte("erledigt", |l| {
+        l.fake
+            .count(|c| matches!(c, Call::SidecarDeleteDone(i) if *i == ImageId(1)))
+            == 1
+    });
+    assert!(neben.exists(), "eigener neuer Stand bleibt");
+    assert_eq!(belichtung(&l), 0.9);
 }

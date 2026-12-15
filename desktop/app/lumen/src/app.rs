@@ -583,6 +583,14 @@ pub struct LumenApp<R: Renderer> {
     /// erneuten Oeffnen bzw. ohne offene Arbeit entfernt. Ein Bild steht nie
     /// zugleich hier und in der Sitzung (N7 Task 10).
     parked_revisions: HashMap<ImageId, i64>,
+    /// Eigene Staende, die ein Katalog-Konflikt ueberholt hat (Batch, fremde
+    /// Aenderung): nichts geht verloren, die Konfliktbehandlung (Task 14)
+    /// bietet sie an. Je Bild der juengste (`at_ms`).
+    lost_own: HashMap<ImageId, (i64, ImageEditState)>,
+    /// Veraltete Begleitdateien, deren Loeschen wartet, bis der Autosave
+    /// des Fotos ruht (N7 Task 11, Fix-Runde 1): Foto -> (Bild, SHA-256,
+    /// Karte).
+    obsolete_waiting: HashMap<PathBuf, (ImageId, [u8; 32], bool)>,
     /// Zaehler der Katalog-Edits (N7 Task 10: Revisionskonflikte bis zur
     /// Konfliktbehandlung im Editor, Task 14).
     edit_counters: crate::diag::EditCounters,
@@ -994,6 +1002,8 @@ impl<R: Renderer> LumenApp<R> {
             upsert_retry: HashMap::new(),
             deferred_catalog: Vec::new(),
             parked_revisions: HashMap::new(),
+            lost_own: HashMap::new(),
+            obsolete_waiting: HashMap::new(),
             edit_counters: crate::diag::EditCounters::default(),
             pending_tickets: HashMap::new(),
             known_fp: HashMap::new(),
@@ -2136,8 +2146,13 @@ impl<R: Renderer> LumenApp<R> {
                     self.on_pending_writes(sidecar);
                     continue;
                 }
-                CatalogEvent::SidecarObsolete { photo, sha256, .. } => {
-                    self.on_sidecar_obsolete(photo, sha256);
+                CatalogEvent::SidecarObsolete {
+                    id,
+                    photo,
+                    sha256,
+                    on_card,
+                } => {
+                    self.on_sidecar_obsolete(id, photo, sha256, on_card);
                     continue;
                 }
                 CatalogEvent::ThumbWanted {
@@ -2274,6 +2289,15 @@ impl<R: Renderer> LumenApp<R> {
         revision: i64,
         sidecar: Option<StoredSidecar>,
     ) {
+        // Neuladen nach geloeschter veralteter Begleitdatei (Task 11).
+        if let Some(s) = self.session.as_mut()
+            && s.image_id == Some(id)
+            && s.catalog_reload == Some(req)
+        {
+            s.catalog_reload = None;
+            self.on_catalog_reload(state, revision, sidecar);
+            return;
+        }
         // Eigener, vom Katalog noch nicht bestaetigter Stand dieses Bildes
         // (wartend, unterwegs, liegengeblieben) gilt vor der Antwort: sie
         // kann ihn ueberholt haben (Review N2). Das gilt nur, solange die
@@ -2341,16 +2365,17 @@ impl<R: Renderer> LumenApp<R> {
         if let Some(l) = self.upserts.get_mut(&id)
             && let Some(w) = l.waiting.take()
         {
-            weg.push(w.ticket);
+            weg.push(w);
         }
         if let Some(p) = self.upsert_retry.remove(&id) {
-            weg.push(p.ticket);
+            weg.push(p);
         }
         if weg.is_empty() {
             return;
         }
-        for t in weg {
-            self.stamp_never(t);
+        for p in weg {
+            self.stamp_never(p.ticket);
+            self.keep_lost_own(id, p.at_ms, &p.state);
         }
         self.on_edit_conflict(id, revision);
     }
@@ -2398,6 +2423,8 @@ impl<R: Renderer> LumenApp<R> {
                 Some(revision)
             }
             UpsertReply::Conflict(current) => {
+                // Nichts geht verloren: der abgelehnte Stand bleibt abrufbar.
+                self.keep_lost_own(id, lane.at_ms, &lane.state);
                 self.on_edit_conflict(id, current);
                 self.stamp_never(lane.ticket);
                 self.expected_revision(id)
@@ -2601,20 +2628,153 @@ impl<R: Renderer> LumenApp<R> {
         }
     }
 
-    /// Ruling 10: die Begleitdatei `photo` gehoert zu keinem Katalog-Stand
-    /// mehr; `lumen-io` loescht sie nur bei gleicher SHA-256. Ist das Foto
-    /// offen oder arbeitet sein Autosave noch, schreibt der Autosave die
-    /// Datei ohnehin neu (und erwartet die vorhandene): dann nichts loeschen.
-    fn on_sidecar_obsolete(&mut self, photo: PathBuf, sha256: [u8; 32]) {
-        let offen = self.session.as_ref().is_some_and(|s| s.path == photo);
+    /// Ruling 10 / Rueckgaengig: die Begleitdatei `photo` gehoert zu keinem
+    /// Katalog-Stand mehr; `lumen-io` loescht sie nur bei gleicher SHA-256
+    /// (auf einer Karte nie neben dem Foto) und meldet danach
+    /// `sidecar_delete_done`. Arbeitet der Autosave des Fotos noch (er
+    /// schreibt mit der vorhandenen Datei als Erwartung), wartet das Loeschen
+    /// in `obsolete_waiting`, bis er ruht.
+    fn on_sidecar_obsolete(
+        &mut self,
+        id: ImageId,
+        photo: PathBuf,
+        sha256: [u8; 32],
+        on_card: bool,
+    ) {
         let arbeit = self
             .autosave
             .get(&photo)
             .is_some_and(|e| e.has_pending_work());
-        if offen || arbeit {
+        if arbeit {
+            self.obsolete_waiting.insert(photo, (id, sha256, on_card));
             return;
         }
-        self.io.send(IoJob::DeleteObsolete { photo, sha256 });
+        self.obsolete_waiting.remove(&photo);
+        self.io.send(IoJob::DeleteObsolete {
+            id,
+            photo,
+            sha256,
+            on_card,
+        });
+    }
+
+    /// Wartende Loeschungen, deren Autosave jetzt ruht, an `lumen-io`.
+    fn flush_obsolete(&mut self) {
+        if self.obsolete_waiting.is_empty() {
+            return;
+        }
+        let frei: Vec<PathBuf> = self
+            .obsolete_waiting
+            .keys()
+            .filter(|p| !self.autosave.get(p).is_some_and(|e| e.has_pending_work()))
+            .cloned()
+            .collect();
+        for photo in frei {
+            if let Some((id, sha256, on_card)) = self.obsolete_waiting.remove(&photo) {
+                self.on_sidecar_obsolete(id, photo, sha256, on_card);
+            }
+        }
+    }
+
+    /// `lumen-io` hat eine veraltete Begleitdatei behandelt. Erledigt (auch
+    /// „passt nicht mehr“) an den Katalog. Geloescht beim offenen Bild: der
+    /// Editor laedt den Katalog-Stand neu (Rueckgaengig: „ohne Bearbeitung“),
+    /// als neue Baseline ohne Autosave; hat der Nutzer inzwischen weiter
+    /// bearbeitet, bleibt sein Stand (das naechste Speichern erwartet keine
+    /// Datei mehr).
+    fn on_obsolete_checked(
+        &mut self,
+        id: ImageId,
+        photo: PathBuf,
+        sha256: [u8; 32],
+        outcome: crate::io_worker::ObsoleteOutcome,
+    ) {
+        use crate::io_worker::ObsoleteOutcome;
+        if outcome == ObsoleteOutcome::Retry {
+            return;
+        }
+        if let Some(port) = self.catalog.as_deref() {
+            port.sidecar_delete_done(id, sha256);
+        }
+        if outcome != ObsoleteOutcome::Deleted {
+            return;
+        }
+        let Some(s) = self.session.as_mut() else {
+            return;
+        };
+        if s.path != photo || s.image_id != Some(id) {
+            return;
+        }
+        if s.stage != Stage::Editable {
+            if s.sidecar.is_some() {
+                s.sidecar = Some(Loaded::Missing);
+            }
+            return;
+        }
+        s.sidecar = Some(Loaded::Missing);
+        let Some(e) = self.autosave.entry(&photo) else {
+            return;
+        };
+        e.forget_disk();
+        if e.has_pending_work() {
+            return;
+        }
+        let req = self.library.next_req();
+        if let Some(s) = self.session.as_mut() {
+            s.catalog_reload = Some(req);
+        }
+        if let Some(port) = self.catalog.as_deref() {
+            port.load_edit(id, req);
+        }
+    }
+
+    /// Antwort auf das Neuladen (`on_obsolete_checked`): Katalog-Stand bzw.
+    /// Standard als neue Baseline, ohne Autosave; mit inzwischen offener
+    /// Autosave-Arbeit bleibt der Editor-Stand (Konflikt beim Speichern).
+    fn on_catalog_reload(
+        &mut self,
+        state: Option<Box<ImageEditState>>,
+        revision: i64,
+        sidecar: Option<StoredSidecar>,
+    ) {
+        let Some(path) = self.session.as_ref().map(|s| s.path.clone()) else {
+            return;
+        };
+        if self
+            .autosave
+            .get(&path)
+            .is_some_and(|e| e.has_pending_work())
+        {
+            return;
+        }
+        let start = match &state {
+            Some(st) => (**st).clone(),
+            None => self.default_state_for_open_image(),
+        };
+        self.state.apply_edit_state(start);
+        let neu = self.state.to_edit_state();
+        if let Some(e) = self.autosave.entry(&path) {
+            e.set_baseline(&neu);
+        }
+        if let Some(s) = self.session.as_mut() {
+            s.catalog_edit = CatalogEdit::Loaded { state, sidecar };
+            s.edit_revision = revision;
+        }
+        self.dirty = true;
+    }
+
+    /// Eigener Stand, den ein Katalog-Konflikt ueberholt hat (Task 14 bietet
+    /// ihn an; Tests).
+    pub fn lost_own_state(&self, id: ImageId) -> Option<&ImageEditState> {
+        self.lost_own.get(&id).map(|(_, s)| s)
+    }
+
+    /// Eigenen Stand als verloren merken (juengster je Bild).
+    fn keep_lost_own(&mut self, id: ImageId, at_ms: i64, state: &ImageEditState) {
+        let neuer = self.lost_own.get(&id).is_none_or(|(t, _)| at_ms >= *t);
+        if neuer {
+            self.lost_own.insert(id, (at_ms, state.clone()));
+        }
     }
 
     /// Knopf einer Katalog-Seite ausfuehren.
@@ -4105,6 +4265,7 @@ impl<R: Renderer> LumenApp<R> {
         for o in self.autosave.due(now) {
             self.send_write(o);
         }
+        self.flush_obsolete();
         self.check_rebuild(ctx, now);
         self.end_key_drag(ctx, now);
         let vor_render = Instant::now();
@@ -5069,7 +5230,12 @@ impl<R: Renderer> LumenApp<R> {
                 }
             }
             IoResult::Thumb { id, thumb } => self.on_thumb_encoded(id, thumb),
-            IoResult::ObsoleteChecked { .. } => {}
+            IoResult::ObsoleteChecked {
+                id,
+                photo,
+                sha256,
+                outcome,
+            } => self.on_obsolete_checked(id, photo, sha256, outcome),
             IoResult::Stat {
                 id,
                 size,

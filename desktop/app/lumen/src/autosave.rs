@@ -380,6 +380,13 @@ impl Autosave {
         self.now_due = false;
     }
 
+    /// Die Begleitdatei wurde geloescht (veraltet, N7 Task 11): das naechste
+    /// Schreiben erwartet keine Datei.
+    pub fn forget_disk(&mut self) {
+        self.expected = None;
+        self.sidecar_fp = None;
+    }
+
     /// Die Datei ist jetzt neuer oder nicht lesbar (Fokus-Rueckkehr).
     pub fn set_blocked(&mut self, b: Block) {
         self.blocked = Some(b);

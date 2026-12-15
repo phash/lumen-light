@@ -101,6 +101,9 @@ pub struct Session {
     /// (`Some(r)`, bei 0 `None`). Einziger Speicherort, solange das Bild
     /// offen ist.
     pub edit_revision: i64,
+    /// Neuladen des Katalog-Stands nach geloeschter veralteter Begleitdatei
+    /// (N7 Task 11, Fix-Runde 1): `req` des `load_edit`.
+    pub catalog_reload: Option<u64>,
     /// mtime der Zeile beim Oeffnen (ns), nur Katalog-Bilder.
     pub row_mtime_ns: Option<i64>,
     /// Quellsignatur der Zeile beim Oeffnen (Groesse ‖ mtime, `src_sig_stat`)
@@ -133,6 +136,7 @@ impl Session {
             image_id: None,
             catalog_edit: CatalogEdit::None,
             edit_revision: 0,
+            catalog_reload: None,
             row_mtime_ns: None,
             src_sig: None,
             proxy: None,

@@ -188,11 +188,16 @@ pub enum CatalogEvent {
     /// (Ruling 10: `sidecar_written` mit veralteter Revision bzw. ohne
     /// Zeile; Rueckgaengig eines Batch fuer Bilder ohne vorherigen Stand).
     /// `photo` = Foto-Pfad (letzter Einhaengepunkt); die App loescht die
-    /// Begleitdatei ueber `lumen-io` nur, wenn ihre SHA-256 gleich ist.
+    /// Begleitdatei ueber `lumen-io` nur, wenn ihre SHA-256 gleich ist, und
+    /// meldet danach `sidecar_delete_done`. Nach Rueckgaengig ist das Loeschen
+    /// dauerhaft vorgemerkt (`pending_deletes`) und kommt nach jedem Start
+    /// bzw. Volume-online erneut. `on_card`: Karten-Volume, nie neben dem
+    /// Foto loeschen (A47), nur die eigene Ausweichdatei.
     SidecarObsolete {
         id: ImageId,
         photo: PathBuf,
         sha256: [u8; 32],
+        on_card: bool,
     },
     /// `Catalog::apply_batch` gespeichert (eine Transaktion); danach
     /// `ImagesChanged(ids)` und ggf. `PendingWrites`.
