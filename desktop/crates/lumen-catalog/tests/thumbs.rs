@@ -8,6 +8,8 @@ mod common;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use common::*;
 use lumen_catalog::ImageId;
@@ -73,6 +75,22 @@ fn jpeg_masse(jpeg: &[u8]) -> (u32, u32) {
 
 fn leser(t: &TempDir) -> ThumbReader {
     ThumbCache::open_reader(&t.paths().thumbs_db()).expect("Cache lesbar")
+}
+
+/// Haelt jeden Hash-Job vor dem Hashen an, bis das gelieferte Flag gesetzt
+/// ist (hoechstens `WARTEN`). Ohne diese Sperre schluesselt ein schneller
+/// Rechner die 400er schon um (A70), bevor der Test die Signatur vor dem
+/// Hash prueft.
+fn hash_anhalten(cat: &Catalog) -> Arc<AtomicBool> {
+    let frei = Arc::new(AtomicBool::new(false));
+    let f2 = Arc::clone(&frei);
+    cat.__on_hash(Some(Box::new(move |_| {
+        let ende = Instant::now() + WARTEN;
+        while !f2.load(Ordering::SeqCst) && Instant::now() < ende {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    })));
+    frei
 }
 
 /// Wartet, bis fuer alle `ids` ein `ThumbStored` kam.
@@ -466,6 +484,7 @@ fn import_erzeugt_400er() {
     let raws: Vec<PathBuf> = namen.iter().filter_map(|n| korpus(n, &root)).collect();
     datei(&root.join("bild.jpg"), &jpeg());
     let (cat, _fake, mut rest) = katalog(&t, Vec::new());
+    let frei = hash_anhalten(&cat);
     let job = cat.import_folder(root.clone());
     let (_, s) = job_ende(&cat, &mut rest, job);
     assert_eq!(s.failed, 0, "{:?}", s.errors);
@@ -495,6 +514,7 @@ fn import_erzeugt_400er() {
         assert_eq!(e.edit_hash, None);
         geprueft += 1;
     }
+    frei.store(true, Ordering::SeqCst);
     if lumen_raw::testutil::require_fixtures() {
         assert_eq!(geprueft, namen.len());
     }
@@ -699,14 +719,7 @@ fn hash_fertig_schluesselt_um_ohne_neu() {
     datei(&root.join("a.jpg"), &jpeg());
     let (cat, _fake, mut rest) = katalog(&t, Vec::new());
     // Hash erst nach der Pruefung des 400ers freigeben.
-    let frei = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let f2 = Arc::clone(&frei);
-    cat.__on_hash(Some(Box::new(move |_| {
-        let ende = std::time::Instant::now() + WARTEN;
-        while !f2.load(std::sync::atomic::Ordering::SeqCst) && std::time::Instant::now() < ende {
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-    })));
+    let frei = hash_anhalten(&cat);
     let job = cat.import_folder(root);
     job_ende(&cat, &mut rest, job);
     let id = id_von(&t, "a.jpg");
