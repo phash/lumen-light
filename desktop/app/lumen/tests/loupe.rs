@@ -1345,14 +1345,18 @@ fn editor_wechsel_schliesst_lupe_in_logic() {
 
 /// Review Task 7, Important 1: ein gescheiterter Upload des aktuellen Bildes
 /// wird nicht alle 50 ms wiederholt; OOM schaltet das Vorab-Entwickeln aus.
+/// Re-Review 1: nach dem Freigeben der Nachbarn genau ein weiterer Versuch;
+/// scheitert auch der, bleibt das Bild gesperrt.
 #[test]
 fn upload_fehler_ein_versuch_kein_dauerwecken() {
     let mut t = lupe(3);
     t.l.klick_id(&ids::image_loupe(ImageId(2)));
     t.l.laufen(2);
     t.antworte_edit(None);
-    t.l.render
-        .script_prepare_error(lumen::render::RenderError::oom("voll"));
+    for _ in 0..2 {
+        t.l.render
+            .script_prepare_error(lumen::render::RenderError::oom("voll"));
+    }
     let generation = t.open.generation_of(2).expect("Decode beauftragt");
     let ereignis = || LoupeOpenEvent::Editable {
         id: 2,
@@ -1376,14 +1380,17 @@ fn upload_fehler_ein_versuch_kein_dauerwecken() {
             .iter()
             .filter(|g| **g == bild)
             .count();
-    assert_eq!(versuche, 1, "genau ein Upload-Versuch");
+    assert_eq!(
+        versuche, 2,
+        "ein Versuch plus genau einer nach der Freigabe"
+    );
     assert_eq!(t.l.render.develop_calls(RenderSlot::Loupe(0)), 0);
     assert!(
         t.l.gibt(ids::LOUPE_PLACEHOLDER),
         "Rueckfall auf den Platzhalter"
     );
     let z = t.l.a().loupe_counters();
-    assert_eq!(z.shown_oom, 1);
+    assert_eq!(z.shown_oom, 2);
     assert_eq!(z.prefetch_disabled_oom, 1, "Vorab-Entwickeln aus");
     let rest = repaint_delay(&t.l);
     assert!(
@@ -1406,7 +1413,7 @@ fn upload_fehler_ein_versuch_kein_dauerwecken() {
         0,
         "kein zweiter Versuch"
     );
-    assert_eq!(t.l.a().loupe_counters().shown_oom, 2);
+    assert_eq!(t.l.a().loupe_counters().shown_oom, 3);
     let rest = repaint_delay(&t.l);
     assert!(
         rest > std::time::Duration::from_millis(50),

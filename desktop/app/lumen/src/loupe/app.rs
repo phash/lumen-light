@@ -259,6 +259,11 @@ impl<R: Renderer> LumenApp<R> {
             Some(k) => {
                 self.renderer.swap_slots(CURRENT_SLOT, slot(k));
                 platz.swap(0, k);
+                // Ein Fehlschlag als Nachbar sperrt nicht dauerhaft: als
+                // aktuelles Bild genau ein frischer Versuch (Re-Review 1).
+                if let Some(i) = platz[0].as_mut() {
+                    Self::loupe_gpu_retry(i);
+                }
             }
             None => {
                 if platz[0].is_some()
@@ -744,6 +749,7 @@ impl<R: Renderer> LumenApp<R> {
                 self.loupe_tile_result(generation, r);
                 continue;
             }
+            let im_vergleich = self.compare.is_some();
             // Bild der Lupe bzw. des Vergleichs mit genau dieser Generation.
             let bild = match (self.loupe.as_mut(), self.compare.as_mut()) {
                 (Some(v), _) => v.images_mut().find(|i| i.generation == generation),
@@ -777,9 +783,9 @@ impl<R: Renderer> LumenApp<R> {
                     i.gpu_failed = true;
                     eprintln!("lumen: Lupe hochladen: {e}");
                     if e.oom {
-                        // Vergleichsbilder und das aktuelle Bild liegen in
-                        // `Loupe(0)`/`Loupe(1)` bzw. `CURRENT_SLOT`.
-                        let angezeigt = self.compare.is_some() || slot == CURRENT_SLOT;
+                        // Angezeigt = Vergleichsbild oder das Bild, das
+                        // jetzt (nicht beim Auftrag) im aktuellen Platz liegt.
+                        let angezeigt = im_vergleich || i.slot == CURRENT_SLOT;
                         if angezeigt {
                             oom_angezeigt = true;
                         } else {
@@ -1101,6 +1107,21 @@ impl<R: Renderer> LumenApp<R> {
         self.loupe_counters.shown_oom += 1;
         if self.loupe.as_ref().is_some_and(|v| !v.prefetch_off) {
             self.loupe_prefetch_disable();
+            // Nachbar-Plaetze frei: das aktuelle Bild bekommt genau einen
+            // weiteren Versuch; scheitert auch der, bleibt es gesperrt
+            // (Vorab-Entwickeln ist dann schon aus, Re-Review 1).
+            if let Some(v) = self.loupe.as_mut() {
+                Self::loupe_gpu_retry(&mut v.img);
+            }
+        }
+    }
+
+    /// Hebt die Sperre nach einem GPU-Fehler fuer genau einen neuen Versuch
+    /// auf (Upload bzw. Render des aktuellen Stands).
+    fn loupe_gpu_retry(i: &mut LoupeImage) {
+        if i.gpu_failed {
+            i.gpu_failed = false;
+            i.rendered = None;
         }
     }
 
@@ -1216,6 +1237,9 @@ impl<R: Renderer> LumenApp<R> {
                     eprintln!("lumen: Lupe vorab entwickeln: {e}");
                     self.renderer.release_slot_source(slot);
                     if let Some(n) = self.loupe.as_mut().and_then(|v| v.neighbors[k].as_mut()) {
+                        // Als aktuelles Bild bekommt es einen frischen
+                        // Versuch (`loupe_gpu_retry` beim Tausch).
+                        n.gpu_failed = true;
                         n.installed = false;
                         n.rendered = Some(stand);
                         n.rendered_full_noise = voll;

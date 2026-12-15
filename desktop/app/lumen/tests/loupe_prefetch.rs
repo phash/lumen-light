@@ -17,7 +17,7 @@ use lumen::loupe::open::{FakeOpenCall, WindowEntry};
 use lumen::loupe::{
     FakeLoupeOpen, LoupeImage, LoupeOpenEvent, LoupeOpenPort, LoupeOpener, OpenedFrom,
 };
-use lumen::render::{PreparedKind, RenderSlot};
+use lumen::render::{PreparedKind, RenderError, RenderSlot};
 use lumen::thumb_jobs::{AppSchedClock, ThumbDeps};
 use lumen_catalog::{CatalogEvent, EditRow, ImageId};
 use lumen_core::editor::EditorState;
@@ -825,4 +825,75 @@ fn echter_oeffner_neuer_pfad_neu_dekodiert() {
     o.request([Some((1, b, false)), None, None], NavDir::Forward, 2);
     let ev = sammle(&o, Vec::new(), |e| e.iter().any(|x| ist_full(x, 1)));
     assert!(ev.iter().all(|e| e.generation() == 2));
+}
+
+// ----- Re-Review 1 zu Task 7: Wiederaufnahme nach GPU-Fehler -----
+
+/// Upload-Versuche (Proxy-Auftraege) fuer das Fensterbild `id`.
+fn upload_versuche(t: &T, id: i64) -> usize {
+    let g = t.bild(id, |i| i.generation).expect("Bild im Fenster");
+    t.l.render.proxy_jobs().iter().filter(|x| **x == g).count()
+}
+
+#[test]
+fn oom_aktuell_nach_freigabe_ein_weiterer_versuch() {
+    let mut t = lupe(9);
+    t.oeffne(5);
+    t.edit(5, None);
+    // Der erste Upload scheitert am Grafikspeicher; nach dem Freigeben der
+    // Nachbarn gelingt der eine weitere Versuch.
+    t.l.render.script_prepare_error(RenderError::oom("voll"));
+    let generation = t.generation(5);
+    t.open.push(LoupeOpenEvent::Editable {
+        id: 5,
+        generation,
+        proxy: bild_rgb(),
+        meta: RawMeta::default(),
+    });
+    t.l.warte("aktuelles Bild live nach Wiederaufnahme", |l| {
+        l.a().loupe().is_some_and(|v| v.live)
+    });
+    t.l.laufen(4);
+    assert_eq!(upload_versuche(&t, 5), 2, "genau ein weiterer Versuch");
+    let v = t.l.a().loupe().unwrap();
+    assert!(v.prefetch_off && !v.gpu_failed);
+    assert_eq!(t.develop(RenderSlot::Loupe(0)), 1);
+    assert_eq!(t.l.a().loupe_counters().shown_oom, 1);
+}
+
+#[test]
+fn nachbar_fehler_frischer_versuch_als_aktuelles() {
+    let mut t = lupe(9);
+    t.oeffne(5);
+    t.proxy(5);
+    t.edit(5, None);
+    t.l.warte("aktuelles Bild live", |l| {
+        l.a().loupe().is_some_and(|v| v.live)
+    });
+    // Upload des Nachbarn 6 scheitert (kein OOM): Nachbar gesperrt.
+    t.l.render.script_prepare_error(RenderError::new("kaputt"));
+    t.proxy(6);
+    t.edit(6, None);
+    t.l.warte("Nachbar gescheitert", |l| {
+        l.a()
+            .loupe()
+            .and_then(|v| v.image(6))
+            .is_some_and(|i| i.gpu_failed)
+    });
+    t.l.laufen(4);
+    assert_eq!(
+        upload_versuche(&t, 6),
+        1,
+        "als Nachbar kein zweiter Versuch"
+    );
+    assert!(!t.l.a().loupe().unwrap().prefetch_off, "kein OOM");
+    // Weiterblaettern: als aktuelles Bild genau ein frischer Versuch.
+    t.l.app().dispatch(cmd::LOUPE_NEXT);
+    t.l.laufen(1);
+    assert_eq!(t.aktuell(), Some(6));
+    t.l.warte("6 live als aktuelles Bild", |l| {
+        l.a().loupe().is_some_and(|v| v.live)
+    });
+    t.l.laufen(4);
+    assert_eq!(upload_versuche(&t, 6), 2);
 }
