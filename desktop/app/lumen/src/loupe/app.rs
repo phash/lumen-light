@@ -297,6 +297,20 @@ impl<R: Renderer> LumenApp<R> {
             self.editor_gpu_released = false;
             return;
         };
+        // Fenstergroesse geaendert, seit der behaltene Proxy dekodiert wurde
+        // (`check_rebuild` setzt `proxy_edge`): aus `Full` in der aktuellen
+        // Kante neu bauen (`lumen-prepare`, wie der N3-Neuaufbau). Ohne `Full`
+        // bleibt der Wunsch im Loader stehen; bis dahin der behaltene Proxy.
+        let (generation, edge) = (s.generation, s.proxy_edge);
+        if s.proxy_open_edge != edge {
+            self.editor_gpu_released = false;
+            if self.loader.rebuild(generation, edge) {
+                return;
+            }
+        }
+        let Some(s) = self.session.as_ref() else {
+            return;
+        };
         let Some(proxy) = s.proxy.as_ref() else {
             // Noch kein Proxy: der Loader installiert ihn selbst.
             self.editor_gpu_released = false;

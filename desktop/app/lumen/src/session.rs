@@ -89,6 +89,9 @@ pub struct Session {
     pub full_available: bool,
     /// Lange Kante, mit der der aktuelle Proxy bestellt wurde.
     pub proxy_edge: u32,
+    /// Lange Kante beim Oeffnen = Kante des behaltenen `proxy` (N7); weicht
+    /// sie von `proxy_edge` ab, ist der behaltene Proxy veraltet.
+    pub proxy_open_edge: u32,
     /// Katalog-ID (N6); `None` = lose Datei.
     pub image_id: Option<ImageId>,
     /// Bearbeitung aus dem Katalog (Startzustand, N6).
@@ -121,6 +124,7 @@ impl Session {
             preview_installed: false,
             full_available: false,
             proxy_edge,
+            proxy_open_edge: proxy_edge,
             image_id: None,
             catalog_edit: CatalogEdit::None,
             row_mtime_ns: None,

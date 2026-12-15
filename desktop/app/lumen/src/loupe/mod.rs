@@ -241,6 +241,7 @@ pub fn sidecar_text(s: SidecarState) -> Option<&'static str> {
     match s {
         SidecarState::Newer => Some(strings::BADGE_SIDECAR_NEWER),
         SidecarState::Corrupt | SidecarState::Unreadable => Some(strings::BADGE_SIDECAR_UNREADABLE),
+        SidecarState::Mismatch => Some(strings::BADGE_SIDECAR_MISMATCH),
         _ => None,
     }
 }

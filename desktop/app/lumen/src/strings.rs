@@ -487,6 +487,8 @@ ui_strings! {
     BADGE_STALE = "Vorschau veraltet";
     BADGE_SIDECAR_NEWER = "Bearbeitung aus neuerer Version";
     BADGE_SIDECAR_UNREADABLE = "Bearbeitung nicht lesbar";
+    // N7 Task 4: `loupe-sidecar` bei `mismatch` (N6 zeigt dafuer kein Abzeichen).
+    BADGE_SIDECAR_MISMATCH = "Begleitdatei gehört zu einer anderen Datei";
     BADGE_FORMAT_UNKNOWN = "Format nicht erkannt";
     BADGE_UNREADABLE = "Datei nicht lesbar";
     BADGE_META_PENDING = "Metadaten folgen";

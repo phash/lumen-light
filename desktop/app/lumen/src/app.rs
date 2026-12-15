@@ -4550,6 +4550,15 @@ impl<R: Renderer> LumenApp<R> {
                     }
                     return;
                 }
+                if kind == PreparedKind::Proxy && self.editor_gpu_released {
+                    // Die Lupe haelt die GPU-Mittel des Editors frei (N7):
+                    // kein Proxy in den Editor; `rebuild_editor_gpu` baut ihn
+                    // beim Zurueckwechseln in der dann gueltigen Kante.
+                    if let Some((g, m)) = modell {
+                        self.set_noise(g, m, false);
+                    }
+                    return;
+                }
                 self.clear_stale();
                 self.renderer.install(value);
                 if kind == PreparedKind::Proxy

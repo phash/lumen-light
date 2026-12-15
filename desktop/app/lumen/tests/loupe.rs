@@ -144,6 +144,50 @@ fn mit_zeilen(z: HashMap<i64, ImageRow>) -> Aufbau {
     }
 }
 
+fn testbild_gross(dir: &TempDir, w: u32, h: u32) -> PathBuf {
+    let p = dir.join("gross.jpg");
+    let img = image::RgbImage::from_fn(w, h, |x, y| {
+        image::Rgb([(x % 251) as u8, (y % 241) as u8, ((x + y) % 239) as u8])
+    });
+    img.save(&p).unwrap();
+    p
+}
+
+/// Bild 1 im Editor oeffnen und warten, bis Proxy und Vollbild da sind.
+fn editor_mit_bild_1(t: &mut T) {
+    t.l.klick_id(&ids::image_edit(ImageId(1)));
+    let req =
+        t.l.fake
+            .calls()
+            .iter()
+            .find_map(|c| match c {
+                Call::LoadEdit(ImageId(1), r) => Some(*r),
+                _ => None,
+            })
+            .expect("load_edit");
+    t.l.fake.push(CatalogEvent::Edit {
+        req,
+        id: ImageId(1),
+        state: None,
+        revision: 0,
+        sidecar: None,
+    });
+    t.l.warte("Editor bearbeitbar mit Vollbild", |l| {
+        l.a()
+            .session()
+            .is_some_and(|s| s.stage == Stage::Editable && s.proxy_installed && s.full_available)
+    });
+    t.l.laufen(2);
+}
+
+fn proxy_installs(t: &T) -> usize {
+    t.l.render
+        .installs()
+        .iter()
+        .filter(|k| **k == lumen::render::PreparedKind::Proxy)
+        .count()
+}
+
 fn testbild(dir: &TempDir) -> PathBuf {
     let p = dir.join("bild.jpg");
     let img = image::RgbImage::from_fn(48, 32, |x, y| {
@@ -546,22 +590,44 @@ fn loupe_stale_nur_bei_anderem_edit_hash() {
 
 #[test]
 fn loupe_sidecar_hinweis() {
+    // Alle vier Zustaende ohne Katalog-Edit: N6-Abzeichentext, Standard-Stand.
+    let faelle = [
+        (SidecarState::Newer, Some("Bearbeitung aus neuerer Version")),
+        (SidecarState::Corrupt, Some("Bearbeitung nicht lesbar")),
+        (SidecarState::Unreadable, Some("Bearbeitung nicht lesbar")),
+        (
+            SidecarState::Mismatch,
+            Some("Begleitdatei gehört zu einer anderen Datei"),
+        ),
+        (SidecarState::None, None),
+    ];
     let mut z = HashMap::new();
-    let mut r = zeile(1);
-    r.sidecar_state = SidecarState::Newer;
-    z.insert(1, r);
-    let mut t = lupe_mit(2, mit_zeilen(z));
+    for (i, (zustand, _)) in faelle.iter().enumerate() {
+        let mut r = zeile(i as i64 + 1);
+        r.sidecar_state = *zustand;
+        z.insert(i as i64 + 1, r);
+    }
+    let mut t = lupe_mit(faelle.len() as i64, mit_zeilen(z));
     t.l.klick_id(&ids::image_loupe(ImageId(1)));
     t.l.laufen(1);
-    assert!(t.l.gibt(ids::LOUPE_SIDECAR));
-    t.antworte_edit(Some(edit_row(3)));
-    t.proxy(1);
-    // Neuere Begleitdatei: Standard statt Katalog-Stand.
-    let (_, p) = t.l.render.slot_calls().last().cloned().unwrap();
-    assert_eq!(p.adjustments.exposure, 0.0);
-    t.l.app().dispatch(cmd::LOUPE_NEXT);
-    t.l.laufen(2);
-    assert!(!t.l.gibt(ids::LOUPE_SIDECAR));
+    for (i, (zustand, text)) in faelle.iter().enumerate() {
+        let id = i as i64 + 1;
+        if i > 0 {
+            t.l.app().dispatch(cmd::LOUPE_NEXT);
+            t.l.laufen(2);
+        }
+        assert_eq!(t.aktuell(), Some(id));
+        match text {
+            Some(text) => assert_eq!(t.l.text(ids::LOUPE_SIDECAR), *text, "{zustand:?}"),
+            None => assert!(!t.l.gibt(ids::LOUPE_SIDECAR), "{zustand:?}"),
+        }
+        t.antworte_edit(Some(edit_row(3)));
+        t.proxy(id);
+        // Fremde Begleitdatei: Standard statt Katalog-Stand.
+        let (_, p) = t.l.render.slot_calls().last().cloned().unwrap();
+        let erwartet = if text.is_some() { 0.0 } else { 0.5 };
+        assert_eq!(p.adjustments.exposure, erwartet, "{zustand:?}");
+    }
 }
 
 // ----- Blaettern, Leiste, Ansagen -----
@@ -1040,4 +1106,52 @@ fn echter_oeffner_liefert_proxy() {
     }
     let p = proxy.unwrap();
     assert_eq!((p.width, p.height), (48, 32));
+}
+
+#[test]
+fn editor_neuaufbau_nach_fenstergroesse_aus_full() {
+    let dir = TempDir::new("lupe-neuaufbau");
+    let mut z = HashMap::new();
+    let mut r = zeile(1);
+    r.path = testbild_gross(&dir, 2400, 1600);
+    r.file_name = "gross.jpg".into();
+    z.insert(1, r);
+    let mut t = lupe_mit(3, mit_zeilen(z));
+    editor_mit_bild_1(&mut t);
+    let kante_vorher = t.l.a().session().unwrap().proxy_edge;
+    let installs_vorher = proxy_installs(&t);
+    t.l.app().dispatch(cmd::VIEW_LIBRARY);
+    t.l.laufen(30);
+    t.l.klick_id(&ids::image_loupe(ImageId(2)));
+    t.l.laufen(1);
+    assert!(t.offen());
+    // Fenster kleiner, waehrend die Lupe offen ist: der Neuaufbau aus `Full`
+    // laeuft, landet aber nicht im Editor (GPU-Mittel bleiben frei).
+    t.l.h.set_size(vec2(700.0, 500.0));
+    t.l.step();
+    t.l.spaeter(400);
+    t.l.warte("neue Proxy-Kante", |l| {
+        l.a().session().unwrap().proxy_edge != kante_vorher
+    });
+    for _ in 0..40 {
+        t.l.laufen(0);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(proxy_installs(&t), installs_vorher, "nichts in den Editor");
+    assert!(!t.l.a().session().unwrap().proxy_installed);
+    assert!(t.l.a().session().unwrap().proxy_edge < kante_vorher);
+    // Zurueck in den Editor: Neuaufbau aus `Full` in der neuen Kante, nicht
+    // der behaltene Proxy der alten Fenstergroesse.
+    t.l.app().dispatch(cmd::LOUPE_CLOSE);
+    t.l.laufen(1);
+    t.l.app().dispatch(cmd::VIEW_EDITOR);
+    t.l.warte("Editor neu aufgebaut", |l| {
+        l.a().session().is_some_and(|s| s.proxy_installed)
+    });
+    t.l.laufen(3);
+    assert_eq!(proxy_installs(&t), installs_vorher + 1);
+    assert!(
+        !t.l.render.slot_installs().contains(&RenderSlot::Editor),
+        "kein Neuaufbau aus dem veralteten Proxy"
+    );
 }
