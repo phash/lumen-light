@@ -607,6 +607,22 @@ pub struct LumenApp<R: Renderer> {
     loupe_px: u32,
     /// Naechster Zeitpunkt fuer „Vorschaubild auffrischen“.
     loupe_refresh_at: Option<Millis>,
+    /// Naechster Zeitpunkt, ab dem ein schwerer Vorab-Render starten darf
+    /// (250 ms Ruhe, Task 5).
+    loupe_prefetch_at: Option<Millis>,
+    /// Zuletzt an `lumen-loupe-open` gesendetes Fenster (nur bei Aenderung
+    /// neu senden).
+    loupe_sent: Option<(
+        [Option<crate::loupe::open::WindowEntry>; 3],
+        lumen_core::library::loupe::NavDir,
+    )>,
+    /// In diesem `logic()` wechselte das aktuelle Bild (Blaetter-Frame: kein
+    /// Vorab-Render).
+    loupe_stepped: bool,
+    /// Vorschaubild-Anfragen der Lupe an ihren `ThumbIo` (Tests).
+    loupe_thumb_log: Vec<(ImageId, u32)>,
+    /// Diagnosezaehler der Lupe (N7 Task 5).
+    loupe_counters: crate::diag::LoupeCounters,
     /// Die GPU-Mittel des Editors sind seit dem Oeffnen der Lupe frei.
     editor_gpu_released: bool,
     /// Offene Lupen-Anforderungen aus `ui()`/`dispatch`, `tick_loupe` fuehrt
@@ -883,6 +899,11 @@ impl<R: Renderer> LumenApp<R> {
             loupe_picker: PickerState::default(),
             loupe_px: 1600,
             loupe_refresh_at: None,
+            loupe_prefetch_at: None,
+            loupe_sent: None,
+            loupe_stepped: false,
+            loupe_thumb_log: Vec::new(),
+            loupe_counters: crate::diag::LoupeCounters::default(),
             loupe_reqs: Vec::new(),
             editor_gpu_released: false,
         };
@@ -4862,7 +4883,9 @@ impl<R: Renderer> LumenApp<R> {
         let decodiert = self.session.as_ref().is_some_and(|s| {
             !s.full_available && !s.finished && !matches!(s.stage, Stage::Failed | Stage::Empty)
         });
-        self.thumbs.set_foreground_decode(decodiert);
+        // Lupen-Decode des aktuellen Bildes zaehlt wie der Editor (N7 Task 5).
+        self.thumbs
+            .set_foreground_decode(decodiert || self.loupe_foreground_decode());
         let frames = self.renderer.drain_frame_ms();
         let editor_aktiv = self.view == MainView::Editor && self.editable();
         self.thumbs.note_frames(&frames, editor_aktiv, now);
@@ -5580,6 +5603,8 @@ impl<R: Renderer> LumenApp<R> {
         }
         // Lupe: Vorschaubild nach 2 s auf demselben Bild auffrischen.
         fristen.push(self.loupe_refresh_at.filter(|&t| t > now));
+        // Lupe: schwerer Vorab-Render nach 250 ms Ruhe.
+        fristen.push(self.loupe_prefetch_at.filter(|&t| t > now));
         // GPU-6: Editor-p95 altert, Hinweis „wartet auf GPU-Budget“ (nur
         // kuenftige Fristen, sonst Dauerschleife).
         fristen.push(self.thumbs.p95_deadline().filter(|&t| t > now));

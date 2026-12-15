@@ -5,6 +5,7 @@
 //!
 //! - `open`: Decode auf `lumen-loupe-open` (`LoupeOpenPort`).
 //! - `prep`: Hochladen auf `lumen-loupe-prep` (`LoupePrepJob`).
+//! - `prefetch`: Fenster, Vorab-Entwickeln der Nachbarn (Regeln, Konstanten).
 //! - `ui`: Zeichnen (nur Zeichnen, Aktionen gehen an `logic()` zurueck).
 //! - `app`: Verdrahtung in `LumenApp` (Teilmodul von `app`).
 //!
@@ -12,6 +13,7 @@
 //! in `lumen_core::library::loupe`.
 
 pub mod open;
+pub mod prefetch;
 pub mod prep;
 pub mod ui;
 
@@ -30,6 +32,7 @@ use crate::render::RenderSlot;
 use crate::strings;
 
 pub use open::{FakeLoupeOpen, LoupeOpenEvent, LoupeOpenPort, LoupeOpener};
+pub use prefetch::{HEAVY_RENDER_MS, NEIGHBOR_SLOTS, PREFETCH_IDLE_MS};
 pub use prep::{LoupePrep, LoupePrepJob};
 
 /// Anforderung an die Lupe aus `ui()` bzw. `dispatch` (Menue, Tasten,
@@ -50,7 +53,8 @@ pub enum LoupeReq {
     EnterEditor,
 }
 
-/// Platz des aktuellen Bildes (Task 5 ergaenzt die Nachbarn).
+/// Platz des aktuellen Bildes; die Nachbarn liegen in `NEIGHBOR_SLOTS`,
+/// beim Blaettern tauscht `Renderer::swap_slots` die Plaetze.
 pub const CURRENT_SLOT: RenderSlot = RenderSlot::Loupe(0);
 
 /// Ruhezeit auf einem Bild, bevor ein veraltetes Vorschaubild erneuert wird
@@ -119,84 +123,77 @@ pub enum OpenedFrom {
     Tile,
 }
 
-/// Zustand der offenen Lupe.
-pub struct LoupeView {
-    pub state: LoupeState,
-    pub opened_from: OpenedFrom,
-    /// Generation des aktuellen Bildes (je Bildwechsel neu).
+/// Ein Bild des Lupen-Fensters {aktuell, naechster, voriger} (Spec „Vorab
+/// laden und vorab entwickeln“): Zeile, Sofortbild, Decode-Stufen, CPU-Proxy,
+/// Vollbild, Rauschmodell, Edit-Stand und Render-Platz.
+pub struct LoupeImage {
+    /// Katalog-ID.
+    pub id: i64,
+    /// Generation, mit der das Bild ins Fenster kam (eindeutig je Eintrag):
+    /// Decode-Ereignisse zaehlen ab dieser Generation, Upload-Ergebnisse nur
+    /// mit genau ihr.
     pub generation: u64,
+    /// Render-Platz: aktuelles Bild immer `CURRENT_SLOT`, Nachbarn
+    /// `Loupe(1)`/`Loupe(2)`.
+    pub slot: RenderSlot,
     pub row: Option<ImageRow>,
     pub reach: Reach,
     pub instant: Option<Instant>,
-    /// Live-Bild im Platz `CURRENT_SLOT` gerendert.
+    /// Ausgabe des Platzes gilt (entwickeltes Bild).
     pub live: bool,
-    /// Proxy im Platz installiert.
+    /// Quelle im Platz hochgeladen.
     pub installed: bool,
+    /// Upload auf `lumen-loupe-prep` unterwegs.
+    pub uploading: bool,
+    /// CPU-Proxy (bleibt, auch wenn die GPU-Quelle frei ist).
     pub proxy: Option<Arc<Rgb16Image>>,
+    /// Voller Decode; nur aktuelles Bild und Nachbar in Blaetterrichtung
+    /// behalten ihn (Spec „Speicherbudget“).
+    pub full: Option<Arc<Rgb16Image>>,
+    /// `Full` kam an (auch wenn er schon wieder verworfen ist).
+    pub full_seen: bool,
     pub meta: Option<RawMeta>,
     pub noise: Option<NoiseModel>,
+    /// Rauschmodell aus dem vollen Decode (ersetzt das Proxy-Modell).
+    pub noise_full: bool,
     pub edit: EditWait,
     /// Decode-Fehler (Detail aus `lumen-raw`).
     pub failed: Option<String>,
     /// Edit-Stand des letzten Renders.
     pub rendered: Option<ImageEditState>,
-    /// Seit wann das Bild gezeigt wird (Auffrischen nach 2 s).
-    pub since: Millis,
-    /// Auffrischen schon beauftragt.
-    pub refreshed: bool,
-    /// Fokus beim ersten Frame auf `loupe-close`.
-    pub focus_close: bool,
+    /// Der letzte Render nutzte das volle Rauschmodell.
+    pub rendered_full_noise: bool,
     /// Ein Decode laeuft (Platzhaltertext).
     pub decoding: bool,
-    /// Summe des laufenden Touchpad-Wischers und Zeit des letzten Ereignisses.
-    pub swipe: ([f32; 2], f64),
 }
 
-impl LoupeView {
-    pub fn new(state: LoupeState, opened_from: OpenedFrom, generation: u64, now: Millis) -> Self {
-        LoupeView {
-            state,
-            opened_from,
+impl LoupeImage {
+    pub fn new(id: i64, generation: u64, slot: RenderSlot) -> Self {
+        LoupeImage {
+            id,
             generation,
+            slot,
             row: None,
             reach: Reach::Unknown,
             instant: None,
             live: false,
             installed: false,
+            uploading: false,
             proxy: None,
+            full: None,
+            full_seen: false,
             meta: None,
             noise: None,
+            noise_full: false,
             edit: EditWait::None,
             failed: None,
             rendered: None,
-            since: now,
-            refreshed: false,
-            focus_close: true,
+            rendered_full_noise: false,
             decoding: false,
-            swipe: ([0.0, 0.0], 0.0),
         }
     }
 
-    /// Alles, was am Bild haengt, fuer ein neues Bild zuruecksetzen.
-    pub fn reset_image(&mut self, generation: u64, now: Millis) {
-        self.generation = generation;
-        self.row = None;
-        self.reach = Reach::Unknown;
-        self.instant = None;
-        self.live = false;
-        self.installed = false;
-        self.proxy = None;
-        self.meta = None;
-        self.noise = None;
-        self.edit = EditWait::None;
-        self.failed = None;
-        self.rendered = None;
-        self.since = now;
-        self.refreshed = false;
-        self.decoding = false;
-    }
-
-    /// Dateiname des aktuellen Bildes (leer, solange die Zeile fehlt).
+    /// Dateiname (leer, solange die Zeile fehlt).
     pub fn file_name(&self) -> String {
         self.row
             .as_ref()
@@ -250,6 +247,93 @@ impl LoupeView {
             return false;
         };
         i.kind == Some(ThumbKind::Developed) && i.edit_hash != self.catalog_edit_hash()
+    }
+}
+
+/// Zustand der offenen Lupe. Die Felder des aktuellen Bildes liegen in
+/// `img` und sind ueber `Deref` direkt lesbar (`v.live`, `v.instant` …);
+/// die Nachbarn in `neighbors` (Platz `Loupe(1)` bzw. `Loupe(2)`).
+pub struct LoupeView {
+    pub state: LoupeState,
+    pub opened_from: OpenedFrom,
+    /// Aktuelles Bild (Platz `CURRENT_SLOT`).
+    pub img: LoupeImage,
+    /// Nachbarn in den Plaetzen `Loupe(1)` (Index 0) und `Loupe(2)`.
+    pub neighbors: [Option<LoupeImage>; 2],
+    /// Vorab-Entwickeln aus (Grafikspeicher voll, nur noch das aktuelle
+    /// Bild).
+    pub prefetch_off: bool,
+    /// Seit wann das aktuelle Bild gezeigt wird (Auffrischen nach 2 s).
+    pub since: Millis,
+    /// Auffrischen schon beauftragt.
+    pub refreshed: bool,
+    /// Fokus beim ersten Frame auf `loupe-close`.
+    pub focus_close: bool,
+    /// Summe des laufenden Touchpad-Wischers und Zeit des letzten Ereignisses.
+    pub swipe: ([f32; 2], f64),
+}
+
+impl std::ops::Deref for LoupeView {
+    type Target = LoupeImage;
+
+    fn deref(&self) -> &LoupeImage {
+        &self.img
+    }
+}
+
+impl std::ops::DerefMut for LoupeView {
+    fn deref_mut(&mut self) -> &mut LoupeImage {
+        &mut self.img
+    }
+}
+
+impl LoupeView {
+    pub fn new(state: LoupeState, opened_from: OpenedFrom, generation: u64, now: Millis) -> Self {
+        let id = state.current;
+        LoupeView {
+            state,
+            opened_from,
+            img: LoupeImage::new(id, generation, CURRENT_SLOT),
+            neighbors: [None, None],
+            prefetch_off: false,
+            since: now,
+            refreshed: false,
+            focus_close: true,
+            swipe: ([0.0, 0.0], 0.0),
+        }
+    }
+
+    /// Alle Bilder des Fensters (aktuell zuerst).
+    pub fn images(&self) -> impl Iterator<Item = &LoupeImage> {
+        std::iter::once(&self.img).chain(self.neighbors.iter().flatten())
+    }
+
+    /// Alle Bilder des Fensters, veraenderlich.
+    pub fn images_mut(&mut self) -> impl Iterator<Item = &mut LoupeImage> {
+        std::iter::once(&mut self.img).chain(self.neighbors.iter_mut().flatten())
+    }
+
+    /// Bild des Fensters mit dieser ID.
+    pub fn image(&self, id: i64) -> Option<&LoupeImage> {
+        self.images().find(|i| i.id == id)
+    }
+
+    /// Bild des Fensters mit dieser ID, veraenderlich.
+    pub fn image_mut(&mut self, id: i64) -> Option<&mut LoupeImage> {
+        self.images_mut().find(|i| i.id == id)
+    }
+
+    /// Render-Platz des Bildes (Tests).
+    pub fn slot_of(&self, id: i64) -> Option<RenderSlot> {
+        self.image(id).map(|i| i.slot)
+    }
+
+    /// IDs der Bilder, deren `Full` gerade behalten wird (Tests, Budget).
+    pub fn kept_full(&self) -> Vec<i64> {
+        self.images()
+            .filter(|i| i.full.is_some())
+            .map(|i| i.id)
+            .collect()
     }
 }
 

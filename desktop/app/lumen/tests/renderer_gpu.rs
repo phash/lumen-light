@@ -667,3 +667,39 @@ fn lupen_platz_eigene_textur() {
     assert_eq!(r.texture(Target::Full), None);
     kein_fehler(&r);
 }
+
+/// N7 Task 5: `swap_slots` tauscht Ausgabe und egui-ID zweier Lupen-Plaetze
+/// (Blaettern ohne Develop); ein erneuter Upload in einen Platz mit Ausgabe
+/// laesst die Ausgabe stehen, bis neu gerendert wird.
+#[test]
+fn lupen_plaetze_tauschen_und_ausgabe_bleibt() {
+    let _sperre = exklusiv();
+    let mut r = renderer();
+    let prepare = r.preparer();
+    let job = |w: u32, h: u32| PrepareJob::Proxy {
+        generation: 4,
+        proxy: Arc::new(verlauf(w, h)),
+        drag_edge: 0,
+        denoise_drag_edge: 0,
+    };
+    let params = DevelopParams::from_adjustments(&Adjustments::new_image());
+    r.install_slot(RenderSlot::Loupe(0), prepare(job(300, 200)).expect("a"));
+    r.install_slot(RenderSlot::Loupe(1), prepare(job(240, 160)).expect("b"));
+    r.render_slot(RenderSlot::Loupe(0), &params).expect("a");
+    r.render_slot(RenderSlot::Loupe(1), &params).expect("b");
+    let a = r.slot_texture(RenderSlot::Loupe(0)).expect("a");
+    let b = r.slot_texture(RenderSlot::Loupe(1)).expect("b");
+    r.swap_slots(RenderSlot::Loupe(0), RenderSlot::Loupe(1));
+    assert_eq!(r.slot_texture(RenderSlot::Loupe(0)), Some(b));
+    assert_eq!(r.slot_texture(RenderSlot::Loupe(1)), Some(a));
+    // Kachel-Platz tauscht nie (anderer Filter).
+    r.swap_slots(RenderSlot::Loupe(0), RenderSlot::Tile);
+    assert_eq!(r.slot_texture(RenderSlot::Loupe(0)), Some(b));
+    // Quelle frei, neu hochgeladen: Ausgabe bleibt bis zum Render.
+    r.release_slot_source(RenderSlot::Loupe(0));
+    r.install_slot(RenderSlot::Loupe(0), prepare(job(240, 160)).expect("b2"));
+    assert_eq!(r.slot_texture(RenderSlot::Loupe(0)), Some(b));
+    r.render_slot(RenderSlot::Loupe(0), &params)
+        .expect("nach neuem Upload");
+    kein_fehler(&r);
+}

@@ -320,6 +320,8 @@ pub trait Renderer: 'static {
     // ----- N7 Render-Plaetze (Ruling 6) -----
 
     /// Aufbereitetes Bild in den Platz `s` eintauschen (`Editor` = `install`).
+    /// Hat der Platz schon eine Ausgabe, bleibt sie bis zum naechsten
+    /// `render_slot` sichtbar (Neu-Upload nach freigegebener Quelle, Task 5).
     fn install_slot(&mut self, s: RenderSlot, p: Self::Prepared);
     /// Rendert den Platz in Proxy-Ausgabegroesse (`output_size` der
     /// Parameter) bzw. Kachelgroesse (`Tile`, `RenderRef` aus dem Platz).
@@ -339,6 +341,15 @@ pub trait Renderer: 'static {
     fn release_slot_source(&mut self, s: RenderSlot);
     /// Quelle und Ausgabe des Platzes frei.
     fn drop_slot(&mut self, s: RenderSlot);
+    /// Tauscht Quelle, Ausgabe und egui-ID zweier Lupen-Plaetze (Blaettern
+    /// ohne Develop, Task 5); andere Plaetze bleiben unberuehrt.
+    fn swap_slots(&mut self, a: RenderSlot, b: RenderSlot);
+    /// Vorhergesagte GPU-Zeit (ms) eines Renders in den Platz (Vorab-
+    /// Entwickeln, Spec „GPU und Hintergrundarbeit“). Standard ist die
+    /// Regel der Spec (`prefetch::rule_predict_ms`).
+    fn predict_slot_ms(&self, _s: RenderSlot, p: &DevelopParams) -> f64 {
+        crate::loupe::prefetch::rule_predict_ms(p)
+    }
     /// Quelle, Ziele und Caches des Editors frei (Lupe offen); die
     /// eingebettete Vorschau bleibt.
     fn release_editor_gpu(&mut self);
@@ -1181,6 +1192,15 @@ impl Renderer for WgpuRenderer {
             Inhalt::Preview(_) | Inhalt::Noise(..) => return,
         };
         let ProxySatz { source, full, .. } = *satz;
+        // Vorhandene Ausgabe bleibt sichtbar, bis neu gerendert wird.
+        if let Some(x) = self.slots.get_mut(&s)
+            && x.out.is_some()
+        {
+            if let Some(alt) = x.source.replace(source) {
+                self.developer.evict_source(alt.id);
+            }
+            return;
+        }
         self.platz_neu(s, source, full);
     }
 
@@ -1253,6 +1273,21 @@ impl Renderer for WgpuRenderer {
                 s.filter(),
                 id,
             );
+        }
+    }
+
+    fn swap_slots(&mut self, a: RenderSlot, b: RenderSlot) {
+        if a == b || !matches!((a, b), (RenderSlot::Loupe(_), RenderSlot::Loupe(_))) {
+            return;
+        }
+        // Gleicher Filter (`Linear`) in beiden: die egui-IDs wandern mit.
+        let x = self.slots.remove(&a);
+        let y = self.slots.remove(&b);
+        if let Some(y) = y {
+            self.slots.insert(a, y);
+        }
+        if let Some(x) = x {
+            self.slots.insert(b, x);
         }
     }
 

@@ -166,6 +166,15 @@ pub fn p95_ms(werte: &[Duration]) -> Option<f64> {
     Some(v[rang - 1].as_secs_f64() * 1_000.0)
 }
 
+/// Diagnosezaehler der Lupe (N7 Task 5; `LUMEN_DIAG=loupe` schreibt sie ab
+/// Task 16 nach `lumen-diag.json`). Laufen immer mit, auch ohne Diagnose.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct LoupeCounters {
+    /// Wie oft ein Grafikspeicher-Fehler beim Vorab-Entwickeln das
+    /// Vorab-Entwickeln abschaltete (Spec „Vorab laden …“, kein Banner).
+    pub prefetch_disabled_oom: u64,
+}
+
 /// Fenster fuer `interactive_p95` des GPU-Schedulers (N6 Task 20): GPU-
 /// Zeiten der letzten Editor-Frames.
 pub const INTERACTIVE_FRAMES: usize = 120;

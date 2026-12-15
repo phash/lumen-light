@@ -2,7 +2,8 @@
 //! auf, Ergebnisse (Histogramm, Readback, Aufbereitungsfehler, Verlust,
 //! Adapter) gibt der Test ueber `FakeHandle` vor. Die Zielgroessen folgen wie
 //! beim `WgpuRenderer` `lumen_gpu::output_size` der gerenderten Parameter;
-//! `FakeHandle::script_target_oom` laesst die naechste Neuanlage scheitern.
+//! `FakeHandle::script_target_oom` laesst die naechste Neuanlage scheitern
+//! (bzw. den naechsten `render_slot` eines Lupen-Platzes).
 //! Rauschmodelle (N5 Task 9) liefert sie nur, wenn der Test eine Funktion
 //! setzt (`FakeHandle::set_noise`); `hold_noise` haelt `Noise`-Auftraege auf
 //! `lumen-prepare` an, `script_noise_error` laesst den naechsten scheitern.
@@ -122,6 +123,13 @@ struct Zustand {
     slot_installs: Vec<RenderSlot>,
     /// N7: Aufrufe von `release_editor_gpu`.
     editor_releases: usize,
+    /// N7 Task 5: `release_slot_source`-Aufrufe der Plaetze ausser `Editor`.
+    slot_releases: Vec<RenderSlot>,
+    /// N7 Task 5: `swap_slots`-Aufrufe.
+    slot_swaps: Vec<(RenderSlot, RenderSlot)>,
+    /// N7 Task 5: vorgegebene Vorhersage fuer `predict_slot_ms` (sonst die
+    /// Regel der Spec).
+    predict_ms: Option<f64>,
 }
 
 /// Zugriff des Tests auf die Attrappe, auch nachdem der Renderer in die App
@@ -277,6 +285,21 @@ impl FakeHandle {
     /// N7: Aufrufe von `release_editor_gpu`.
     pub fn editor_releases(&self) -> usize {
         self.z().editor_releases
+    }
+
+    /// N7: `release_slot_source`-Aufrufe (ohne `Editor`) in Reihenfolge.
+    pub fn slot_releases(&self) -> Vec<RenderSlot> {
+        self.z().slot_releases.clone()
+    }
+
+    /// N7: `swap_slots`-Aufrufe in Reihenfolge.
+    pub fn slot_swaps(&self) -> Vec<(RenderSlot, RenderSlot)> {
+        self.z().slot_swaps.clone()
+    }
+
+    /// N7: `predict_slot_ms` liefert diesen Wert (`None` = Regel der Spec).
+    pub fn script_predict_ms(&self, ms: Option<f64>) {
+        self.z().predict_ms = ms;
     }
 }
 
@@ -645,7 +668,10 @@ impl Renderer for FakeRenderer {
             ),
         });
         e.source = Some(p.size);
-        e.out = Some(p.size);
+        // Wie `WgpuRenderer`: eine vorhandene Ausgabe bleibt sichtbar.
+        if e.out.is_none() {
+            e.out = Some(p.size);
+        }
     }
 
     fn render_slot(&mut self, s: RenderSlot, p: &DevelopParams) -> Result<(), RenderError> {
@@ -659,8 +685,12 @@ impl Renderer for FakeRenderer {
                 let Some(src) = x.source else {
                     return Err(RenderError::gpu("render ohne Quelle"));
                 };
+                let mut z = self.handle.z();
+                if std::mem::take(&mut z.target_oom) {
+                    return Err(RenderError::oom("Attrappe"));
+                }
                 x.out = Some(output_size(src[0], src[1], p));
-                self.handle.z().slot_calls.push((s, p.clone()));
+                z.slot_calls.push((s, p.clone()));
                 Ok(())
             }
         }
@@ -692,9 +722,32 @@ impl Renderer for FakeRenderer {
             self.release_editor_gpu();
             return;
         }
+        self.handle.z().slot_releases.push(s);
         if let Some(x) = self.slots.get_mut(&s) {
             x.source = None;
         }
+    }
+
+    fn swap_slots(&mut self, a: RenderSlot, b: RenderSlot) {
+        if a == b || !matches!((a, b), (RenderSlot::Loupe(_), RenderSlot::Loupe(_))) {
+            return;
+        }
+        self.handle.z().slot_swaps.push((a, b));
+        let x = self.slots.remove(&a);
+        let y = self.slots.remove(&b);
+        if let Some(y) = y {
+            self.slots.insert(a, y);
+        }
+        if let Some(x) = x {
+            self.slots.insert(b, x);
+        }
+    }
+
+    fn predict_slot_ms(&self, _s: RenderSlot, p: &DevelopParams) -> f64 {
+        self.handle
+            .z()
+            .predict_ms
+            .unwrap_or_else(|| crate::loupe::prefetch::rule_predict_ms(p))
     }
 
     fn drop_slot(&mut self, s: RenderSlot) {

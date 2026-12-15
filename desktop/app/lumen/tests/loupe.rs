@@ -62,8 +62,10 @@ impl T {
         self.l.a().loupe().map(|v| v.state.current)
     }
 
-    /// Antwort des Lesethreads auf das letzte `read_edit`.
+    /// Antwort des Lesethreads auf das letzte `read_edit` des aktuellen
+    /// Bildes (seit Task 5 fragen auch die Nachbarn).
     fn antworte_edit(&mut self, row: Option<EditRow>) {
+        let aktuell = self.aktuell().expect("Lupe offen");
         let (id, req) = self
             .l
             .fake
@@ -71,7 +73,7 @@ impl T {
             .iter()
             .rev()
             .find_map(|c| match c {
-                Call::ReadEdit(id, r) => Some((*id, *r)),
+                Call::ReadEdit(id, r) if id.0 == aktuell => Some((*id, *r)),
                 _ => None,
             })
             .expect("read_edit gestellt");
@@ -466,7 +468,14 @@ fn offline_bild_hinweis() {
     t.l.klick_id(&ids::image_loupe(ImageId(2)));
     t.l.laufen(2);
     assert!(t.l.hat_text("Laufwerk nicht verbunden"));
-    assert!(t.open.requests().is_empty(), "kein Decode offline");
+    // Kein Decode fuer das Offline-Bild (Nachbar 1 wird vorab geladen).
+    let ohne = |t: &T, id: i64| {
+        t.open
+            .requests()
+            .iter()
+            .all(|(w, _)| w.iter().flatten().all(|e| e.0 != id))
+    };
+    assert!(ohne(&t, 2), "kein Decode offline");
     assert!(t.l.aus(ids::LOUPE_EDIT));
     t.l.app().dispatch(cmd::LOUPE_NEXT);
     t.l.laufen(2);
@@ -475,7 +484,7 @@ fn offline_bild_hinweis() {
         t.l.text(ids::LOUPE_PLACEHOLDER),
         "Datei fehlt – keine Vorschau vorhanden."
     );
-    assert!(t.open.requests().is_empty());
+    assert!(ohne(&t, 3), "kein Decode fuer fehlende Datei");
     assert!(t.l.aus(ids::LOUPE_EDIT));
 }
 

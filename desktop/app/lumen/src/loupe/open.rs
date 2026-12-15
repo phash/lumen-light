@@ -1,12 +1,19 @@
 //! Decode der Lupe (N7 Ruling 4): Thread `lumen-loupe-open` oeffnet die Bilder
-//! des Fensters {aktuell, naechster, voriger} mit `open_staged` (ein Decode
-//! zugleich) und meldet Vorschau, Proxy, Vollbild oder Fehler je Bild und
-//! Generation. Task 4 bedient nur `window[0]` (das aktuelle Bild); Task 5
-//! ergaenzt das Vorab-Laden der Nachbarn.
+//! des Fensters {aktuell, Nachbar in Blaetterrichtung, anderer} mit
+//! `open_staged` (ein Decode zugleich, in dieser Reihenfolge) und meldet
+//! Vorschau, Proxy, Vollbild oder Fehler je Bild und Generation (Task 5).
+//!
+//! Regeln des Threads: ein fertig dekodiertes Bild wird nicht erneut
+//! dekodiert, solange es im Fenster bleibt; ein Bild, das das Fenster
+//! verlaesst, wird abgebrochen und vergessen; ein laufender Nachbar-Decode
+//! weicht, wenn das aktuelle Bild noch nicht dekodiert ist (er beginnt
+//! spaeter von vorn). `cancel(id)` bricht ab und vergisst das Bild (ein
+//! folgendes `request` dekodiert es erneut).
 //!
 //! Die App spricht nur ueber `LoupeOpenPort` (echt `LoupeOpener`, in Tests
 //! `FakeLoupeOpen`).
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -137,10 +144,18 @@ impl LoupeOpener {
             .name("lumen-loupe-open".to_owned())
             .spawn(move || {
                 let mut laufend: Option<Laufend> = None;
+                // Fenster und schon fertig dekodierte Bilder darin.
+                let mut fenster: [Option<WindowEntry>; 3] = [None, None, None];
+                let mut fenster_gen = 0u64;
+                let mut fertig_ids: HashSet<i64> = HashSet::new();
+                // Ein Decode endete: das naechste Bild ohne Warten starten.
+                let mut sofort = false;
                 loop {
                     // Ohne Decode warten bis zum naechsten Befehl, sonst
                     // hoechstens kurz (Weckruf kommt ueber `notify`).
-                    let c = if laufend.is_some() {
+                    let c = if std::mem::take(&mut sofort) {
+                        cmds.try_recv().ok()
+                    } else if laufend.is_some() {
                         match cmds.recv_timeout(Duration::from_millis(50)) {
                             Ok(c) => Some(c),
                             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
@@ -154,40 +169,60 @@ impl LoupeOpener {
                     };
                     match c {
                         Some(Cmd::Request { window, generation }) => {
-                            let ziel = window[0].clone();
-                            match (ziel, laufend.as_mut()) {
-                                (Some((id, path, _)), Some(l)) if l.id == id && l.path == path => {
+                            let drin = |id: i64| window.iter().flatten().any(|e| e.0 == id);
+                            fertig_ids.retain(|id| drin(*id));
+                            // Laufender Decode: weiter, wenn er im Fenster
+                            // bleibt und nicht dem ungelesenen aktuellen Bild
+                            // im Weg steht; sonst abbrechen.
+                            let aktuell = window[0].as_ref().map(|e| e.0);
+                            if let Some(l) = laufend.as_mut() {
+                                let gleich = window
+                                    .iter()
+                                    .flatten()
+                                    .any(|e| e.0 == l.id && e.1 == l.path);
+                                let weicht =
+                                    aktuell.is_some_and(|a| a != l.id && !fertig_ids.contains(&a));
+                                if gleich && !weicht {
                                     l.generation = generation;
+                                } else {
+                                    laufend = None;
                                 }
-                                (Some((id, path, no_mmap)), _) => {
-                                    let opts = OpenOptions {
-                                        proxy_long_edge: kante.load(Ordering::Relaxed).max(1),
-                                        full: true,
-                                        max_threads: None,
-                                        notify: Some(Arc::clone(&notify)),
-                                        fingerprint: false,
-                                        no_mmap,
-                                        ..OpenOptions::default()
-                                    };
-                                    let open =
-                                        open_staged(path.clone(), opts, Arc::clone(&registry));
-                                    laufend = Some(Laufend {
-                                        id,
-                                        path,
-                                        generation,
-                                        open,
-                                    });
-                                }
-                                (None, _) => laufend = None,
                             }
+                            fenster = window;
+                            fenster_gen = generation;
                         }
                         Some(Cmd::Cancel(id)) => {
                             if laufend.as_ref().is_some_and(|l| l.id == id) {
                                 laufend = None;
                             }
+                            fertig_ids.remove(&id);
                         }
                         Some(Cmd::Stop) => return,
                         Some(Cmd::Wake) | None => {}
+                    }
+                    if laufend.is_none()
+                        && let Some((id, path, no_mmap)) = fenster
+                            .iter()
+                            .flatten()
+                            .find(|e| !fertig_ids.contains(&e.0))
+                            .cloned()
+                    {
+                        let opts = OpenOptions {
+                            proxy_long_edge: kante.load(Ordering::Relaxed).max(1),
+                            full: true,
+                            max_threads: None,
+                            notify: Some(Arc::clone(&notify)),
+                            fingerprint: false,
+                            no_mmap,
+                            ..OpenOptions::default()
+                        };
+                        let open = open_staged(path.clone(), opts, Arc::clone(&registry));
+                        laufend = Some(Laufend {
+                            id,
+                            path,
+                            generation: fenster_gen,
+                            open,
+                        });
                     }
                     let mut fertig = false;
                     if let Some(l) = laufend.as_mut() {
@@ -210,7 +245,10 @@ impl LoupeOpener {
                         }
                     }
                     if fertig {
-                        laufend = None;
+                        if let Some(l) = laufend.take() {
+                            fertig_ids.insert(l.id);
+                        }
+                        sofort = true;
                     }
                 }
             });
