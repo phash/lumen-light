@@ -1366,6 +1366,19 @@ impl Developer {
         sperre(&self.denoise_pool).clear();
     }
 
+    /// Gibt die gecachten Vorpass-Texturen einer Quelle frei (N7 Lupe:
+    /// Proxy-Quelle im Zoom freigeben): nur die Entrauschen- (`denoised`)
+    /// und Detail-Cache-Eintraege mit dieser `SourceTexture::id` (auch
+    /// Detail aus `denoised` dieser Quelle); Eintraege anderer Quellen
+    /// bleiben samt Alter. Die Masken-Wirkung ist quellunabhaengig
+    /// (`MaskEffectKey` ohne Quell-ID) und bleibt, ebenso die
+    /// Entrauschen-Zwischenpuffer (nach Groesse). Alles leert
+    /// `invalidate_caches`.
+    pub fn evict_source(&self, source_id: u64) {
+        sperre(&self.denoise_cache).remove_where(|k| k.source() == source_id);
+        sperre(&self.detail_cache).remove_where(|k| k.source() == source_id);
+    }
+
     /// Nur Tests (Review r1 GPU-1/2/9): die naechsten `n` Anlagen ueber
     /// `anlegen` (Vorpass-Texturen, Puffersatz, Export-Fenster und
     /// -Readback-Puffer) melden `GpuError::OutOfMemory`, ohne anzulegen.

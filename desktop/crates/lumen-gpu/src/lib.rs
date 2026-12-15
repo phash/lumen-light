@@ -33,6 +33,9 @@
 //! Bypass).
 //! Seit N8 Task 6 rendert `ExportRenderer` (`export`) ganze Bilder in
 //! Kacheln mit Quellfenster und 16-bit-Readback ueber den `GpuScheduler`.
+//! Seit N7 Task 2 gibt `Developer::evict_source` die Entrauschen- und
+//! Detail-Cache-Eintraege einer Quelle frei (Lupe im Zoom); die
+//! quellunabhaengige Masken-Wirkung bleibt.
 
 pub mod adapter;
 pub mod denoise;
