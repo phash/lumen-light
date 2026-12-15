@@ -355,9 +355,16 @@ impl<R: Renderer> LumenApp<R> {
                 1,
             ));
         }
+        // Lupe und Vergleich merken ihre Bildflaeche getrennt (Review
+        // Task 7: die halbe Vergleichsflaeche soll die Lupe nicht stoeren).
+        let px = if self.compare.is_some() {
+            self.compare_px
+        } else {
+            self.loupe_px
+        };
         if let Some(io) = &self.loupe_io {
-            io.request(iid, self.loupe_px);
-            self.loupe_thumb_log.push((iid, self.loupe_px));
+            io.request(iid, px);
+            self.loupe_thumb_log.push((iid, px));
         }
         match self.library.rows.peek(iid).cloned() {
             Some(row) => self.loupe_row(row),
@@ -696,11 +703,9 @@ impl<R: Renderer> LumenApp<R> {
             ctx.request_repaint();
         }
         self.loupe_refresh_thumb(now);
-        if self
-            .loupe
-            .as_ref()
-            .is_some_and(|v| v.decoding || (!v.installed && !v.live) || v.zoom.pending.is_some())
-        {
+        if self.loupe.as_ref().is_some_and(|v| {
+            v.decoding || (!v.installed && !v.live && !v.gpu_failed) || v.zoom.pending.is_some()
+        }) {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
     }
@@ -711,6 +716,8 @@ impl<R: Renderer> LumenApp<R> {
     /// wandert das Bild in einen anderen Platz); ohne passendes Bild wird es
     /// verworfen.
     fn loupe_prep_results(&mut self) {
+        let mut oom_angezeigt = false;
+        let mut oom_nachbar = false;
         for (slot, generation, r) in self.loupe_prep.poll() {
             if slot == RenderSlot::Editor {
                 match r {
@@ -764,10 +771,29 @@ impl<R: Renderer> LumenApp<R> {
                     self.renderer.install_slot(s, p);
                 }
                 Err(e) => {
+                    // Kein neuer Versuch mit derselben Quelle (sonst alle
+                    // 50 ms ein neuer Upload, gerade bei vollem Speicher).
                     i.uploading = false;
+                    i.gpu_failed = true;
                     eprintln!("lumen: Lupe hochladen: {e}");
+                    if e.oom {
+                        // Vergleichsbilder und das aktuelle Bild liegen in
+                        // `Loupe(0)`/`Loupe(1)` bzw. `CURRENT_SLOT`.
+                        let angezeigt = self.compare.is_some() || slot == CURRENT_SLOT;
+                        if angezeigt {
+                            oom_angezeigt = true;
+                        } else {
+                            oom_nachbar = true;
+                        }
+                    }
                 }
             }
+        }
+        if oom_angezeigt {
+            self.loupe_shown_oom();
+        } else if oom_nachbar && self.loupe.as_ref().is_some_and(|v| !v.prefetch_off) {
+            // Wie ein OOM beim Vorab-Entwickeln (Spec „Vorab laden …“).
+            self.loupe_prefetch_disable();
         }
     }
 
@@ -880,6 +906,8 @@ impl<R: Renderer> LumenApp<R> {
                     }
                     i.installed = false;
                     i.uploading = false;
+                    // Neuer Proxy: neuer Versuch nach einem GPU-Fehler.
+                    i.gpu_failed = false;
                     // Nachbarn laden ihre Quelle erst hoch, wenn sie als
                     // naechste rendern duerfen (`loupe_prefetch`); im Zoom
                     // (neuer Decode fuer die Kachel) bleibt das Live-Bild
@@ -933,7 +961,8 @@ impl<R: Renderer> LumenApp<R> {
         let Some(i) = v.image_mut(id) else {
             return;
         };
-        if i.installed || i.uploading || (i.slot != CURRENT_SLOT && anderer_nachbar) {
+        if i.installed || i.uploading || i.gpu_failed || (i.slot != CURRENT_SLOT && anderer_nachbar)
+        {
             return;
         }
         let Some(proxy) = i.proxy.as_ref() else {
@@ -1015,8 +1044,10 @@ impl<R: Renderer> LumenApp<R> {
         stand: &ImageEditState,
         p: &DevelopParams,
     ) -> bool {
-        i.rendered.as_ref() != Some(stand)
-            || (i.noise_full && !i.rendered_full_noise && denoise_active(&p.adjustments))
+        // Nach einem GPU-Fehler kein neuer Versuch bis zum naechsten Proxy.
+        !i.gpu_failed
+            && (i.rendered.as_ref() != Some(stand)
+                || (i.noise_full && !i.rendered_full_noise && denoise_active(&p.adjustments)))
     }
 
     /// Live-Bild des aktuellen Bildes rendern, sobald Proxy und Edit-Stand
@@ -1044,13 +1075,33 @@ impl<R: Renderer> LumenApp<R> {
             return false;
         }
         let voll = v.noise_full;
-        match self.renderer.render_slot(CURRENT_SLOT, &p) {
-            Ok(()) => v.live = true,
-            Err(e) => eprintln!("lumen: Lupe rendern: {e}"),
-        }
+        let oom = match self.renderer.render_slot(CURRENT_SLOT, &p) {
+            Ok(()) => {
+                v.live = true;
+                false
+            }
+            Err(e) => {
+                eprintln!("lumen: Lupe rendern: {e}");
+                v.img.gpu_failed = true;
+                e.oom
+            }
+        };
         v.rendered = Some(stand);
         v.rendered_full_noise = voll;
+        if oom {
+            self.loupe_shown_oom();
+        }
         true
+    }
+
+    /// Grafikspeicher voll beim angezeigten Bild (Lupe oder Vergleich):
+    /// Zaehler; in der Lupe zusaetzlich Vorab-Entwickeln aus (Spec „Vorab
+    /// laden …“: nur noch das aktuelle Bild, kein Banner).
+    pub(super) fn loupe_shown_oom(&mut self) {
+        self.loupe_counters.shown_oom += 1;
+        if self.loupe.as_ref().is_some_and(|v| !v.prefetch_off) {
+            self.loupe_prefetch_disable();
+        }
     }
 
     /// Nachbar, der als naechster vorab entwickelt wird (Richtung zuerst):

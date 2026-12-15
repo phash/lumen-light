@@ -89,6 +89,8 @@ struct Zustand {
     readbacks: VecDeque<Result<ReadbackData, RenderError>>,
     histograms: VecDeque<HistogramBins>,
     prepare_errors: VecDeque<RenderError>,
+    /// Generationen der begonnenen `Proxy`-Auftraege (N7 Task 7, Fix 1).
+    proxy_jobs: Vec<u64>,
     /// Ein Histogramm-Lauf ist unterwegs.
     histogramm_offen: bool,
     /// Anfrage waehrend eines Laufs: wird nach dessen Abholung neu gestellt
@@ -204,6 +206,12 @@ impl FakeHandle {
         } else {
             false
         }
+    }
+
+    /// N7 Task 7: Generationen der begonnenen `Proxy`-Auftraege (auch
+    /// gescheiterte).
+    pub fn proxy_jobs(&self) -> Vec<u64> {
+        self.z().proxy_jobs.clone()
     }
 
     /// N7 Task 6: Bezuege der begonnenen Kachel-Auftraege.
@@ -481,8 +489,14 @@ impl Renderer for FakeRenderer {
                 if let Some(e) = handle.z().prepare_errors.pop_front() {
                     return Err(e);
                 }
-            } else if let Some(e) = handle.z().prepare_errors.pop_front() {
-                return Err(e);
+            } else {
+                let mut z = handle.z();
+                if kind == PreparedKind::Proxy {
+                    z.proxy_jobs.push(generation);
+                }
+                if let Some(e) = z.prepare_errors.pop_front() {
+                    return Err(e);
+                }
             }
             let modell = handle.z().noise.clone().map(|f| f(kind, generation));
             Ok(match job {

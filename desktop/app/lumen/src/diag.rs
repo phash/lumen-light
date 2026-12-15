@@ -173,6 +173,9 @@ pub struct LoupeCounters {
     /// Wie oft ein Grafikspeicher-Fehler beim Vorab-Entwickeln das
     /// Vorab-Entwickeln abschaltete (Spec „Vorab laden …“, kein Banner).
     pub prefetch_disabled_oom: u64,
+    /// Grafikspeicher-Fehler beim Hochladen oder Entwickeln eines
+    /// angezeigten Bildes (aktuelles Lupenbild oder Vergleichsbild).
+    pub shown_oom: u64,
 }
 
 /// Fenster fuer `interactive_p95` des GPU-Schedulers (N6 Task 20): GPU-

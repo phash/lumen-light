@@ -16,7 +16,7 @@ use common::{TempDir, by_test_id};
 use egui::{Key, Modifiers, vec2};
 use egui_kittest::kittest::{NodeT, Queryable, by};
 use lumen::loupe::{FakeLoupeOpen, LoupeOpenEvent};
-use lumen::render::RenderSlot;
+use lumen::render::{RenderError, RenderSlot};
 use lumen::ui::ids;
 use lumen::ui::library_compare::{COMPARE_STACK_BELOW_PT, stacked};
 use lumen::view::View as MainView;
@@ -129,6 +129,13 @@ impl T {
             meta: RawMeta::default(),
         });
         self.l.laufen(1);
+    }
+
+    /// Wartet, bis das Bild an Position `k` live entwickelt ist.
+    fn warte_bild(&mut self, k: usize) {
+        self.l.warte("Bild live", |l| {
+            l.a().library_compare().is_some_and(|c| c.images[k].live)
+        });
     }
 
     /// Wartet, bis beide Bilder live entwickelt sind.
@@ -627,4 +634,133 @@ fn testids_vollstaendig() {
     }
     t.l.taste(Key::Escape, Modifiers::NONE);
     assert!(t.l.gibt(ids::COMPARE_OPEN));
+}
+
+// ----- Fix-Runde 1: GPU-Fehler, Paarwechsel, spaete Ergebnisse -----
+
+/// Von `logic()` bestellte Wartezeit bis zum naechsten Frame.
+fn repaint_delay(l: &L) -> std::time::Duration {
+    l.h.output()
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .map_or(std::time::Duration::MAX, |v| v.repaint_delay)
+}
+
+fn proxy_ereignis(id: i64, generation: u64) -> LoupeOpenEvent {
+    LoupeOpenEvent::Editable {
+        id,
+        generation,
+        proxy: Arc::new(Rgb16Image {
+            width: 300,
+            height: 200,
+            data: vec![30_000; 300 * 200 * 3],
+        }),
+        meta: RawMeta::default(),
+    }
+}
+
+#[test]
+fn gpu_fehler_ein_versuch_kein_dauerwecken() {
+    let mut t = vergleich();
+    t.oeffne_per_knopf();
+    t.antworte_edit(3, None);
+    t.antworte_edit(7, None);
+    // Upload von Bild 3 scheitert am Grafikspeicher.
+    t.l.render.script_prepare_error(RenderError::oom("voll"));
+    t.proxy(3);
+    t.l.warte("Upload 3 gescheitert", |l| {
+        l.a()
+            .library_compare()
+            .is_some_and(|c| c.images[0].gpu_failed)
+    });
+    t.proxy(7);
+    t.warte_bild(1);
+    t.l.laufen(8);
+    let gen3 = t.l.a().library_compare().unwrap().images[0].generation;
+    let versuche =
+        t.l.render
+            .proxy_jobs()
+            .iter()
+            .filter(|g| **g == gen3)
+            .count();
+    assert_eq!(versuche, 1, "genau ein Upload-Versuch");
+    assert_eq!(t.l.render.develop_calls(RenderSlot::Loupe(0)), 0);
+    assert_eq!(t.l.render.develop_calls(RenderSlot::Loupe(1)), 1);
+    assert!(t.l.gibt(&ids::compare_placeholder(ImageId(3))), "Rueckfall");
+    assert_eq!(t.l.a().loupe_counters().shown_oom, 1);
+    let rest = repaint_delay(&t.l);
+    assert!(
+        rest > std::time::Duration::from_millis(50),
+        "kein Dauerwecken nach Upload-Fehler: {rest:?} {:?}",
+        t.l.h.ctx.repaint_causes()
+    );
+    // Neuer Proxy: neuer Versuch; diesmal scheitert der Render.
+    t.l.render.script_target_oom();
+    let generation = t.open.generation_in_window(3).unwrap();
+    t.open.push(proxy_ereignis(3, generation));
+    t.l.warte("Render 3 gescheitert", |l| {
+        l.a()
+            .library_compare()
+            .is_some_and(|c| c.images[0].gpu_failed && c.images[0].rendered.is_some())
+    });
+    t.l.laufen(8);
+    assert_eq!(
+        t.l.render.develop_calls(RenderSlot::Loupe(0)),
+        0,
+        "kein zweiter Versuch"
+    );
+    assert_eq!(t.l.a().loupe_counters().shown_oom, 2);
+    let c = t.l.a().library_compare().unwrap();
+    assert!(c.images.iter().all(|i| !i.installed), "Quelle frei");
+    let rest = repaint_delay(&t.l);
+    assert!(
+        rest > std::time::Duration::from_millis(50),
+        "kein Dauerwecken nach Render-Fehler: {rest:?} {:?}",
+        t.l.h.ctx.repaint_causes()
+    );
+}
+
+#[test]
+fn paarwechsel_schliesst_ohne_panik() {
+    let mut t = vergleich();
+    t.oeffne_per_knopf();
+    t.antworte_edit(3, None);
+    t.antworte_edit(7, None);
+    t.proxy(3);
+    // Neues Ergebnis ohne Bild 7 (Abgleich, Entfernen anderswo).
+    t.l.app().dispatch(cmd::LIBRARY_RESCAN);
+    t.l.laufen(1);
+    t.l.antworte_query(vec![ImageId(3), ImageId(5)]);
+    t.l.laufen(3);
+    assert!(!t.offen(), "Bild weg: Vergleich zu");
+    assert_eq!(t.l.fokus_id().as_deref(), Some(ids::LIBRARY_HEADING));
+    for s in [RenderSlot::Loupe(0), RenderSlot::Loupe(1)] {
+        assert!(t.l.render.slot_drops().contains(&s), "{s:?} frei");
+    }
+    // Spaete Ergebnisse des geschlossenen Vergleichs stoeren nicht.
+    t.open.push(proxy_ereignis(7, u64::MAX));
+    t.l.laufen(3);
+    assert!(!t.offen());
+}
+
+#[test]
+fn spaete_ergebnisse_nach_neuoeffnen_verworfen() {
+    let mut t = vergleich();
+    t.oeffne_per_knopf();
+    let alt = t.open.generation_in_window(3).unwrap();
+    let alt_bild = t.l.a().library_compare().unwrap().images[0].generation;
+    t.l.taste(Key::Escape, Modifiers::NONE);
+    assert!(!t.offen());
+    // Gleiches Paar wieder offen: neue Generationen.
+    t.l.app().dispatch(cmd::LIBRARY_COMPARE_OPEN).unwrap();
+    t.l.laufen(3);
+    assert!(t.offen());
+    let neu_bild = t.l.a().library_compare().unwrap().images[0].generation;
+    assert!(neu_bild > alt_bild);
+    // Proxy des alten Auftrags kommt spaet an: nicht uebernommen.
+    t.open.push(proxy_ereignis(3, alt));
+    t.l.laufen(3);
+    let c = t.l.a().library_compare().unwrap();
+    assert!(c.images[0].proxy.is_none(), "alter Proxy verworfen");
+    assert!(!c.images[0].installed && !c.images[0].uploading);
 }

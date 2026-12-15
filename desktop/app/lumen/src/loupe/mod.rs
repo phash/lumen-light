@@ -175,6 +175,10 @@ pub struct LoupeImage {
     pub rendered_full_noise: bool,
     /// Ein Decode laeuft (Platzhaltertext).
     pub decoding: bool,
+    /// GPU-Upload oder Render scheiterte (z. B. Grafikspeicher): kein neuer
+    /// Versuch und kein Warten mehr, bis ein neuer Proxy kommt; das Bild
+    /// bleibt beim Sofortbild bzw. Platzhalter.
+    pub gpu_failed: bool,
 }
 
 impl LoupeImage {
@@ -200,6 +204,7 @@ impl LoupeImage {
             rendered: None,
             rendered_full_noise: false,
             decoding: false,
+            gpu_failed: false,
         }
     }
 

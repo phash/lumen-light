@@ -152,6 +152,7 @@ impl<R: Renderer> LumenApp<R> {
                 || i.uploading
                 || (!i.live
                     && i.failed.is_none()
+                    && !i.gpu_failed
                     && matches!(i.reach, Reach::Ok { .. } | Reach::Unknown))
         };
         if c.images.iter().any(wartet) {
@@ -226,13 +227,10 @@ impl<R: Renderer> LumenApp<R> {
         };
         let fenster: [Option<WindowEntry>; 3] =
             [eintrag(&c.images[0]), eintrag(&c.images[1]), None];
-        for e in fenster.iter().flatten() {
-            if let Some(i) = c.image_mut(e.0)
-                && i.proxy.is_none()
-                && i.failed.is_none()
-            {
-                i.decoding = true;
-            }
+        // Bild ohne Eintrag (Datei fehlt, Laufwerk offline): der Thread
+        // verwirft dessen Decode ohne Ereignis, also wartet es nicht mehr.
+        for (i, e) in c.images.iter_mut().zip(&fenster) {
+            i.decoding = e.is_some() && i.proxy.is_none() && i.failed.is_none();
         }
         let neu = (fenster, NavDir::Forward);
         if self.loupe_sent.as_ref() == Some(&neu) {
@@ -279,8 +277,9 @@ impl<R: Renderer> LumenApp<R> {
                     }
                     i.installed = false;
                     i.uploading = false;
-                    // Neuer Proxy: neu entwickeln.
+                    // Neuer Proxy: neu entwickeln, auch nach einem GPU-Fehler.
                     i.rendered = None;
+                    i.gpu_failed = false;
                 }
                 LoupeOpenEvent::Full { full, .. } => {
                     i.full_seen = true;
@@ -314,6 +313,9 @@ impl<R: Renderer> LumenApp<R> {
             return;
         }
         let i = &mut c.images[k];
+        if i.gpu_failed {
+            return;
+        }
         let Some(proxy) = i.proxy.as_ref() else {
             return;
         };
@@ -354,19 +356,21 @@ impl<R: Renderer> LumenApp<R> {
                 continue;
             }
             let (slot, voll) = (i.slot, i.noise_full);
-            let ok = match self.renderer.render_slot(slot, &p) {
-                Ok(()) => true,
-                Err(e) => {
-                    eprintln!("lumen: Vergleich rendern: {e}");
-                    false
-                }
-            };
+            let fehler = self.renderer.render_slot(slot, &p).err();
             self.renderer.release_slot_source(slot);
+            if let Some(e) = &fehler {
+                eprintln!("lumen: Vergleich rendern: {e}");
+            }
             if let Some(i) = self.compare.as_mut().map(|c| &mut c.images[k]) {
-                i.live |= ok;
+                i.live |= fehler.is_none();
+                // Kein neuer Versuch bis zum naechsten Proxy.
+                i.gpu_failed |= fehler.is_some();
                 i.installed = false;
                 i.rendered = Some(stand);
                 i.rendered_full_noise = voll;
+            }
+            if fehler.is_some_and(|e| e.oom) {
+                self.loupe_shown_oom();
             }
             return true;
         }
@@ -482,7 +486,7 @@ impl<R: Renderer> LumenApp<R> {
         };
         let out = library_compare::show(ctx, &model, &mut self.compare_pickers);
         if out.pane_px > 0 {
-            self.loupe_px = out.pane_px;
+            self.compare_px = out.pane_px;
         }
         if out.focused
             && let Some(c) = self.compare.as_mut()

@@ -163,6 +163,10 @@ pub const CPU_INTERACTION_MS: Millis = 250;
 /// Hoechstzahl gemerkter stderr-Zeilen (`LumenApp::stderr_lines`).
 const STDERR_KEEP: usize = 32;
 
+/// Lange Kante (Geraetepixel) der Vorschaubild-Anforderungen von Lupe und
+/// Vergleich bis zum ersten gezeichneten Frame (danach die Bildflaeche).
+const LOUPE_PX_START: u32 = 1600;
+
 /// Verzoegerung beim Blaettern mit gehaltener Taste.
 pub const HELD_NAV_DELAY_MS: Millis = 150;
 
@@ -633,6 +637,9 @@ pub struct LumenApp<R: Renderer> {
     /// Offener Vergleich zweier Bilder (N7 Task 7); nie zugleich mit der
     /// Lupe.
     compare: Option<crate::loupe::compare::CompareView>,
+    /// Lange Kante (Geraetepixel) einer Vergleichsflaeche (Vorschaubilder;
+    /// getrennt von `loupe_px`).
+    compare_px: u32,
     /// Farblabel-Menues der beiden Vergleichsbilder.
     compare_pickers: [PickerState; 2],
     /// Ausloeser des naechsten `builtin.library.compare_open` (Knopf
@@ -907,7 +914,7 @@ impl<R: Renderer> LumenApp<R> {
             loupe_gen: 0,
             loupe_ids: Vec::new(),
             loupe_picker: PickerState::default(),
-            loupe_px: 1600,
+            loupe_px: LOUPE_PX_START,
             loupe_refresh_at: None,
             loupe_prefetch_at: None,
             loupe_sent: None,
@@ -917,6 +924,7 @@ impl<R: Renderer> LumenApp<R> {
             loupe_reqs: Vec::new(),
             loupe_zoom_drawn: None,
             compare: None,
+            compare_px: LOUPE_PX_START,
             compare_pickers: Default::default(),
             compare_trigger: None,
             editor_gpu_released: false,
@@ -1030,8 +1038,10 @@ impl<R: Renderer> LumenApp<R> {
                 && self.library.is_open()
                 && self.loupe_target().is_some(),
             loupe_can_zoom: self.loupe_can_zoom(),
+            // Erst die Anzahl (billig), dann die Reihenfolge der Liste.
             pair: self.view == MainView::Library
                 && self.library.is_open()
+                && self.library.selection().len() == 2
                 && self.compare_pair_ids().is_some(),
         }
     }

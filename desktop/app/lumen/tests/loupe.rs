@@ -1342,3 +1342,75 @@ fn editor_wechsel_schliesst_lupe_in_logic() {
         l.a().session().is_some_and(|s| s.proxy_installed)
     });
 }
+
+/// Review Task 7, Important 1: ein gescheiterter Upload des aktuellen Bildes
+/// wird nicht alle 50 ms wiederholt; OOM schaltet das Vorab-Entwickeln aus.
+#[test]
+fn upload_fehler_ein_versuch_kein_dauerwecken() {
+    let mut t = lupe(3);
+    t.l.klick_id(&ids::image_loupe(ImageId(2)));
+    t.l.laufen(2);
+    t.antworte_edit(None);
+    t.l.render
+        .script_prepare_error(lumen::render::RenderError::oom("voll"));
+    let generation = t.open.generation_of(2).expect("Decode beauftragt");
+    let ereignis = || LoupeOpenEvent::Editable {
+        id: 2,
+        generation,
+        proxy: Arc::new(Rgb16Image {
+            width: 300,
+            height: 200,
+            data: vec![30_000; 300 * 200 * 3],
+        }),
+        meta: RawMeta::default(),
+    };
+    t.open.push(ereignis());
+    t.l.warte("Upload gescheitert", |l| {
+        l.a().loupe().is_some_and(|v| v.gpu_failed)
+    });
+    t.l.laufen(8);
+    let bild = t.l.a().loupe().unwrap().generation;
+    let versuche =
+        t.l.render
+            .proxy_jobs()
+            .iter()
+            .filter(|g| **g == bild)
+            .count();
+    assert_eq!(versuche, 1, "genau ein Upload-Versuch");
+    assert_eq!(t.l.render.develop_calls(RenderSlot::Loupe(0)), 0);
+    assert!(
+        t.l.gibt(ids::LOUPE_PLACEHOLDER),
+        "Rueckfall auf den Platzhalter"
+    );
+    let z = t.l.a().loupe_counters();
+    assert_eq!(z.shown_oom, 1);
+    assert_eq!(z.prefetch_disabled_oom, 1, "Vorab-Entwickeln aus");
+    let rest = repaint_delay(&t.l);
+    assert!(
+        rest > std::time::Duration::from_millis(50),
+        "kein Dauerwecken: {rest:?} {:?}",
+        t.l.h.ctx.repaint_causes()
+    );
+    // Neuer Proxy: neuer Versuch; der Render scheitert einmal und wird
+    // nicht wiederholt.
+    t.l.render.script_target_oom();
+    t.open.push(ereignis());
+    t.l.warte("Render gescheitert", |l| {
+        l.a()
+            .loupe()
+            .is_some_and(|v| v.gpu_failed && v.rendered.is_some())
+    });
+    t.l.laufen(8);
+    assert_eq!(
+        t.l.render.develop_calls(RenderSlot::Loupe(0)),
+        0,
+        "kein zweiter Versuch"
+    );
+    assert_eq!(t.l.a().loupe_counters().shown_oom, 2);
+    let rest = repaint_delay(&t.l);
+    assert!(
+        rest > std::time::Duration::from_millis(50),
+        "kein Dauerwecken nach Render-Fehler: {rest:?} {:?}",
+        t.l.h.ctx.repaint_causes()
+    );
+}
