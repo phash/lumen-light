@@ -9,6 +9,8 @@
 #   scripts/n7-measure.sh parity ../tests-fixtures/raw-samples/Nikon_D7100.NEF
 #   scripts/n7-measure.sh calib ../tests-fixtures/raw-samples
 #   scripts/n7-measure.sh noisecheck ../tests-fixtures/raw-samples (SHARP/BLURRY mit Rauschen)
+#   scripts/n7-measure.sh jpegcheck ../tests-fixtures/raw-samples (Kantenanteil RAW gegen JPEG Q90)
+#   scripts/n7-measure.sh tilecheck ../tests-fixtures/raw-samples/Nikon_D7100.NEF (Kachel = Vollmaske)
 #   scripts/n7-measure.sh shot ../tests-fixtures/raw-samples/<datei>
 # Pfade gelten relativ zu desktop/. Ergebnis-JSON n7-<modus>.json im
 # aktuellen Verzeichnis (desktop/), Bildschirmfotos (shot) unter
@@ -20,11 +22,11 @@
 set -euo pipefail
 
 if [ "$#" -ne 2 ]; then
-    echo "Aufruf: scripts/n7-measure.sh <prefetch|tile|peak|sharp|parity|calib|noisecheck|shot> <datei>" >&2
+    echo "Aufruf: scripts/n7-measure.sh <prefetch|tile|peak|sharp|parity|calib|noisecheck|jpegcheck|tilecheck|shot> <datei>" >&2
     exit 2
 fi
 case "$1" in
-    prefetch | tile | peak | sharp | parity | calib | noisecheck | shot) ;;
+    prefetch | tile | peak | sharp | parity | calib | noisecheck | jpegcheck | tilecheck | shot) ;;
     *)
         echo "[n7-measure] unbekannter Modus: $1" >&2
         exit 2

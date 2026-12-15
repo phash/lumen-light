@@ -1524,6 +1524,88 @@ fn mode_noisecheck(dir: &Path) -> Value {
     json!({ "mode": "noisecheck", "calib": format!("{calib:?}"), "files": out })
 }
 
+/// RAW -> 8 bit -> JPEG Qualitaet 90 (`image`-Crate) -> wieder 16 bit, wie
+/// Plan Task 7a `jpeg_nur_kanten` (Preflight C-M9).
+fn als_jpeg(img: &Rgb16Image) -> Rgb16Image {
+    use image::ImageEncoder;
+    let rgb8: Vec<u8> = img
+        .data
+        .iter()
+        .map(|v| ((u32::from(*v) * 255 + 32767) / 65535) as u8)
+        .collect();
+    let mut buf = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 90)
+        .write_image(&rgb8, img.width, img.height, image::ExtendedColorType::Rgb8)
+        .expect("JPEG");
+    let dec = image::load_from_memory_with_format(&buf, image::ImageFormat::Jpeg)
+        .expect("JPEG lesen")
+        .to_rgb8();
+    Rgb16Image {
+        width: dec.width(),
+        height: dec.height(),
+        data: dec.as_raw().iter().map(|v| u16::from(*v) * 257).collect(),
+    }
+}
+
+/// Plan Task 7a `jpeg_nur_kanten`: Kantenanteil RAW gegen JPEG Q90 aus
+/// demselben Decode (Modell je Quelle neu geschaetzt), alle Korpusdateien.
+fn mode_jpegcheck(dir: &Path) -> Value {
+    let calib = Calib::from_env();
+    let mut out = Vec::new();
+    for name in decodable_files() {
+        let (proxy, full) = decode(&dir.join(&name));
+        let pool = proxy.width.max(proxy.height);
+        let noise = estimate_noise(&full, NOISE_STRIDE);
+        let m = sharp::measure(&full, &noise, pool, &calib);
+        let jpg = als_jpeg(&full);
+        let nj = estimate_noise(&jpg, NOISE_STRIDE);
+        let mj = sharp::measure(&jpg, &nj, pool, &calib);
+        let e = json!({
+            "file": name,
+            "raw_edges_prozent": r4(m.edges_fraction * 100.0),
+            "jpeg_edges_prozent": r4(mj.edges_fraction * 100.0),
+            "differenz_punkte": r4((mj.edges_fraction - m.edges_fraction) * 100.0),
+            "raw_heat_median": sharp::heat_median(&m).map(|v| r2(f64::from(v))),
+            "jpeg_heat_median": sharp::heat_median(&mj).map(|v| r2(f64::from(v))),
+        });
+        println!("[n7] jpegcheck {e}");
+        out.push(e);
+    }
+    json!({ "mode": "jpegcheck", "calib": format!("{calib:?}"), "files": out })
+}
+
+/// Plan Task 7a `tile_wie_ganzes`: `measure_tile` auf Fenstern (Mitte,
+/// Ecke, Rand) = Ausschnitt der ungepoolten Vollmaske, bitgleich (inkl.
+/// `EDGE_RAND`).
+fn mode_tilecheck(path: &Path) -> Value {
+    let calib = Calib::from_env();
+    let (_proxy, full) = decode(path);
+    let noise = estimate_noise(&full, NOISE_STRIDE);
+    let th = Thresholds::from_noise(&noise, full.width.max(full.height), &calib);
+    let (w, h) = (full.width, full.height);
+    let ganz = sharp::measure_tile(&full, [0, 0, w, h], &th);
+    let mut out = Vec::new();
+    for win in [
+        [w / 3, h / 3, 1000, 700],
+        [0, 0, 900, 600],
+        [w - 800, h - 500, 800, 500],
+        [w / 2, 0, 777, 333],
+    ] {
+        let t = sharp::measure_tile(&full, win, &th);
+        let mut abw = 0usize;
+        for r in 0..win[3] as usize {
+            let a = (win[1] as usize + r) * w as usize + win[0] as usize;
+            let g = &ganz[a..a + win[2] as usize];
+            let k = &t[r * win[2] as usize..(r + 1) * win[2] as usize];
+            abw += g.iter().zip(k).filter(|(x, y)| x != y).count();
+        }
+        let e = json!({ "window": win, "abweichungen": abw });
+        println!("[n7] tilecheck {e}");
+        out.push(e);
+    }
+    json!({ "mode": "tilecheck", "files": out })
+}
+
 fn mode_calib(dir: &Path) -> Value {
     let calib = Calib::from_env();
     let mut files = Vec::new();
@@ -1762,7 +1844,7 @@ fn main() {
         [m, p] => (m.as_str(), PathBuf::from(p)),
         _ => {
             eprintln!(
-                "Aufruf: n7-viewwindow <prefetch|tile|peak|sharp|parity|calib|shot> <datei|ordner>"
+                "Aufruf: n7-viewwindow <prefetch|tile|peak|sharp|parity|calib|noisecheck|jpegcheck|tilecheck|shot> <datei|ordner>"
             );
             std::process::exit(2);
         }
@@ -1771,6 +1853,10 @@ fn main() {
         mode_calib(&pfad)
     } else if modus == "noisecheck" {
         mode_noisecheck(&pfad)
+    } else if modus == "jpegcheck" {
+        mode_jpegcheck(&pfad)
+    } else if modus == "tilecheck" {
+        mode_tilecheck(&pfad)
     } else {
         let gpu = Gpu::headless().expect("GPU");
         println!(

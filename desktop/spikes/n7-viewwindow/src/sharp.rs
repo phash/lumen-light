@@ -44,7 +44,7 @@ pub struct Calib {
 }
 
 impl Calib {
-    /// Startwerte der Spec, ueberschreibbar per `N7_K_EDGE`,
+    /// Endwerte aus Task 1 (K 7, Boden 1, 2 %, Heat 3,1..5), ueberschreibbar per `N7_K_EDGE`,
     /// `N7_SIGMA_FLOOR`, `N7_MIN_EDGE_FRACTION`, `N7_HEAT_LO`, `N7_HEAT_HI`.
     pub fn from_env() -> Calib {
         let f = |k: &str, d: f32| {
@@ -54,11 +54,11 @@ impl Calib {
                 .unwrap_or(d)
         };
         Calib {
-            k_edge: f("N7_K_EDGE", 4.0),
+            k_edge: f("N7_K_EDGE", 7.0),
             sigma_floor: f("N7_SIGMA_FLOOR", 1.0),
             min_edge_fraction: f("N7_MIN_EDGE_FRACTION", 0.02),
-            heat_lo: f("N7_HEAT_LO", 2.0),
-            heat_hi: f("N7_HEAT_HI", 20.0),
+            heat_lo: f("N7_HEAT_LO", 3.1),
+            heat_hi: f("N7_HEAT_HI", 5.0),
         }
     }
 }
@@ -418,8 +418,30 @@ pub fn measure_with(
 
 /// Kachel-Maske (Prototyp `measure_tile`): R8 in Fenstergroesse (Format wie
 /// `edges`, mit Rand), Sobel mit 1 Pixel Rand aus `img`, an der Quelle
-/// geklemmt.
+/// geklemmt. Der Rand (`EDGE_RAND`) wird auf dem um 1 Pixel erweiterten
+/// Fenster (an der Quelle geklemmt) bestimmt und dann zugeschnitten: so ist
+/// die Kachelmaske bitgleich zum Ausschnitt der ungepoolten Vollmaske, auch
+/// wenn die Kante, die den Rand ausloest, knapp ausserhalb liegt.
 pub fn measure_tile(img: &Rgb16Image, window: [u32; 4], th: &Thresholds) -> Vec<u8> {
+    let [wx, wy, ww, wh] = window;
+    let x0 = wx.saturating_sub(1);
+    let y0 = wy.saturating_sub(1);
+    let x1 = (wx + ww + 1).min(img.width);
+    let y1 = (wy + wh + 1).min(img.height);
+    let (ew, eh) = ((x1 - x0) as usize, (y1 - y0) as usize);
+    let mut ext = tile_kanten(img, [x0, y0, x1 - x0, y1 - y0], th);
+    add_rand(&mut ext, ew, eh);
+    let (dx, dy) = ((wx - x0) as usize, (wy - y0) as usize);
+    let mut out = Vec::with_capacity(ww as usize * wh as usize);
+    for r in 0..wh as usize {
+        let a = (dy + r) * ew + dx;
+        out.extend_from_slice(&ext[a..a + ww as usize]);
+    }
+    out
+}
+
+/// Kantenwerte ohne Rand im Fenster `window`.
+fn tile_kanten(img: &Rgb16Image, window: [u32; 4], th: &Thresholds) -> Vec<u8> {
     let [wx, wy, ww, wh] = window.map(|v| v as usize);
     let w = img.width as usize;
     let t2: [f32; NOISE_CLASSES] = th.t.map(|t| t * t);
@@ -449,7 +471,6 @@ pub fn measure_tile(img: &Rgb16Image, window: [u32; 4], th: &Thresholds) -> Vec<
             });
         }
     });
-    add_rand(&mut out, ww, wh);
     out
 }
 

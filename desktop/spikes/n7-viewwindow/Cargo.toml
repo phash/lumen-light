@@ -19,6 +19,7 @@ serde_json = { version = "=1.0.154", features = ["float_roundtrip"] }
 pollster = "=1.0.3"
 bytemuck = "=1.25.2"
 png = "=0.18.1"
+image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png", "tiff"] }
 
 [profile.release]
 debug = false
