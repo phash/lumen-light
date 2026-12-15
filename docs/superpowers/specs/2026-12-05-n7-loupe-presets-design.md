@@ -1059,7 +1059,8 @@ einer Serie) folgt als eigener Schritt nach N7. Beide Darstellungen, umschaltbar
   Blockmitten; „keine Struktur“ = neutrales Grau 25 %.
 - Das Overlay entsteht nur bei Bedarf: Umschalten, Bildwechsel, Größenänderung der Ausgabe,
   Geometrie-Änderung (Batch). Blättern zu einem vorbereiteten Bild mit eingeschaltetem Overlay =
-  Texturtausch + ein Overlay-Pass, **kein** Develop. Nachbarn bekommen ihr Overlay beim
+  Texturtausch + **höchstens** ein Overlay-Pass (keiner, wenn das Overlay schon beim Vorab-Entwickeln
+  entstand; Nachtrag Task 7c), **kein** Develop. Nachbarn bekommen ihr Overlay beim
   Vorab-Entwickeln mit, sobald ihre Messung fertig ist (nur bei eingeschaltetem Overlay).
 - **1:1-Zoom**: Kanten in voller Auflösung, nicht aus der verkleinerten Maske. `lumen-prepare` misst
   beim Kachelschnitt den Kachel-Quellausschnitt (+ 1 Pixel Rand für Sobel) mit derselben Schwelle

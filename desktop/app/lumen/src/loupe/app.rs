@@ -776,14 +776,18 @@ impl<R: Renderer> LumenApp<R> {
             // Schaerfemessung (Task 7c): Ergebnis bzw. Fehler gehoeren nur
             // der Messung, nie dem Bild auf der GPU.
             if kind == PreparedKind::Sharpness {
-                match r.map(|p| (p.sharpness(), p.sharpness_ms())) {
-                    Ok((Some(map), ms)) => {
+                match r.map(|p| (p.sharpness(), p.sharpness_ms(), p)) {
+                    Ok((Some(map), ms, p)) => {
                         i.sharp.map = Some(map);
                         if let Some(ms) = ms {
                             self.sharpness_diag.push(i.id, ms);
                         }
+                        // Texturen sind im Preparer hochgeladen; sie haengen
+                        // am Platz des Bildes (jetzt, nicht beim Auftrag).
+                        let s = i.slot;
+                        self.renderer.install_sharpness(s, p);
                     }
-                    Ok((None, _)) => i.sharp.failed = true,
+                    Ok((None, _, _)) => i.sharp.failed = true,
                     Err(e) => {
                         eprintln!("lumen: Schaerfemessung: {e}");
                         i.sharp.failed = true;
@@ -792,22 +796,31 @@ impl<R: Renderer> LumenApp<R> {
                 continue;
             }
             if kind == PreparedKind::Noise {
-                // Nach sigma misst `lumen-loupe-prep` die Schaerfe (auch
-                // ohne Modell: dann greift die Untergrenze der Messung).
-                if let Ok(p) = &r
-                    && let Some((_, m)) = p.noise()
-                {
-                    // Volles Modell ersetzt das Proxy-Modell (N5 Ruling 3).
-                    i.noise = Some(m);
+                // sigma ist reine CPU-Schaetzung: ein Fehler ist kein
+                // GPU-Fehler des Bildes. Gemessen wird nur mit dem vollen
+                // Modell (Spec „Messverfahren“); scheitert die Schaetzung,
+                // gibt es keine Messung und kein Overlay („nicht messbar“).
+                match r {
+                    Ok(p) => {
+                        // Volles Modell ersetzt das Proxy-Modell (N5
+                        // Ruling 3). Ohne Modell (keine Klasse mit genug
+                        // Proben) = sigma 0, die Untergrenze greift.
+                        let voll = p.noise().map(|(_, m)| m);
+                        if let Some(m) = voll {
+                            i.noise = Some(m);
+                        }
+                        i.noise_full = true;
+                        Self::sharp_request(&self.loupe_prep, i, voll);
+                    }
+                    Err(e) => {
+                        eprintln!("lumen: Rauschschaetzung: {e}");
+                        i.sharp.full = None;
+                        i.sharp.failed = true;
+                    }
                 }
-                if r.is_ok() {
-                    i.noise_full = true;
-                }
-                let noise = if i.noise_full { i.noise } else { None };
-                Self::sharp_request(&self.loupe_prep, i, noise);
+                continue;
             }
             match r {
-                Ok(p) if p.kind() == PreparedKind::Noise => {}
                 Ok(p) => {
                     i.uploading = false;
                     if !i.noise_full {
@@ -1169,6 +1182,8 @@ impl<R: Renderer> LumenApp<R> {
             i.gpu_failed = false;
             i.rendered = None;
         }
+        // Frischer Versuch auch fuer das Schaerfe-Overlay (Task 7c).
+        i.sharp.overlay_err = false;
     }
 
     /// Nachbar, der als naechster vorab entwickelt wird (Richtung zuerst):
@@ -2061,11 +2076,13 @@ impl<R: Renderer> LumenApp<R> {
         i: &mut LoupeImage,
         key: OverlayKey,
         p: &DevelopParams,
-        map: &lumen_gpu::SharpnessMap,
+        map: &Arc<lumen_gpu::SharpnessMap>,
     ) {
         let r = renderer.render_overlay_slot(i.slot, map, p, key.mode);
         if let Err(e) = &r {
+            // Kein altes Overlay (alte Darstellung/Geometrie) ueber dem Bild.
             eprintln!("lumen: Schaerfe-Overlay: {e}");
+            renderer.drop_overlay_slot(i.slot);
         }
         i.sharp.overlay_err = r.is_err();
         i.sharp.overlay = Some(key);
@@ -2126,6 +2143,7 @@ impl<R: Renderer> LumenApp<R> {
             .render_overlay_slot(RenderSlot::Tile, &map, &p, mode);
         if let Err(e) = &r {
             eprintln!("lumen: Schaerfe-Overlay Kachel: {e}");
+            self.renderer.drop_overlay_slot(RenderSlot::Tile);
         }
         v.zoom_sharp.mask_err = r.is_err();
         v.zoom_sharp.overlay = Some(key);

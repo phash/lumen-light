@@ -16,8 +16,8 @@ use common::library::{Aufbau, L, bibliothek_mit, zeile};
 use egui::Modifiers;
 use egui_kittest::kittest::{NodeT, Queryable};
 use lumen::loupe::{FakeLoupeOpen, LoupeImage, LoupeOpenEvent, OpenedFrom, SharpnessView};
-use lumen::render::RenderSlot;
 use lumen::render::fake::fake_sharpness_map;
+use lumen::render::{PreparedKind, RenderSlot};
 use lumen::ui::ids;
 use lumen_catalog::{CatalogEvent, EditRow, ImageId};
 use lumen_core::editor::keys::cmd;
@@ -807,4 +807,133 @@ fn testids_vollstaendig() {
     for id in [ids::COMPARE_SHARPNESS, ids::COMPARE_SHARPNESS_LEGEND] {
         assert!(t.l.gibt(id), "{id}");
     }
+}
+
+// ----- Fix-Runde 1 (Review Task 7c) -----
+
+/// Eine laufende Messung haelt den Proxy des naechsten Bildes nicht auf
+/// (Spec „Leistung“: verzoegert weder Sofortbild noch Live-Bild).
+#[test]
+fn messung_blockiert_proxy_nicht() {
+    let mut t = lupe(9);
+    t.oeffne(5);
+    t.edit(5, None);
+    t.proxy(5);
+    t.l.render.hold_sharpness(true);
+    t.full(5);
+    t.l.warte("Messung begonnen", |l| {
+        !l.render.sharpness_jobs().is_empty()
+    });
+    t.l.app().dispatch(cmd::LOUPE_NEXT);
+    t.l.laufen(2);
+    assert_eq!(t.aktuell(), Some(6));
+    t.edit(6, None);
+    t.proxy_event(6);
+    let bis = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !t.bild(6, |i| i.live).unwrap_or(false) {
+        assert!(
+            std::time::Instant::now() < bis,
+            "Live-Bild wartet auf die Messung"
+        );
+        t.l.laufen(0);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(
+        t.bild(5, |i| i.sharp.map.is_none()).unwrap(),
+        "Messung laeuft noch"
+    );
+    t.l.render.hold_sharpness(false);
+    t.warte_messung(5);
+}
+
+/// Die Messung bekommt das volle Rauschmodell (`PreparedKind::Noise`), nicht
+/// das Proxy-Modell und nicht die Untergrenze.
+#[test]
+fn messung_mit_vollem_modell() {
+    let mut t = lupe(1);
+    t.l.render.set_noise(|k, _| lumen_gpu::NoiseModel {
+        sigma: [[if k == PreparedKind::Noise { 0.05 } else { 0.02 }; 8]; 3],
+        ref_long_edge: 3000,
+    });
+    t.bereit(1);
+    let jobs = t.l.render.sharpness_jobs();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].noise.sigma, [[0.05; 8]; 3], "volles Modell");
+    assert_eq!(jobs[0].noise.ref_long_edge, 3000);
+}
+
+/// Scheitert die sigma-Schaetzung, wird nicht gemessen (kein Overlay mit
+/// falscher Schwelle); der Status sagt „nicht messbar“, das Bild bleibt
+/// auf der GPU heil (CPU-Schaetzung, kein GPU-Fehler).
+#[test]
+fn kein_messen_nach_noise_fehler() {
+    let mut t = lupe(1);
+    t.ansicht(cmd::LOUPE_SHARPNESS_SET_EDGES);
+    t.l.render
+        .script_noise_error(lumen::render::RenderError::new("Schaetzung kaputt"));
+    t.oeffne(1);
+    t.edit(1, None);
+    t.proxy(1);
+    t.full(1);
+    t.l.warte("Noise-Ergebnis verarbeitet", |l| {
+        !l.render.sharpness_jobs().is_empty()
+            || l.a()
+                .loupe()
+                .and_then(|v| v.image(1))
+                .is_some_and(|i| i.sharp.failed)
+    });
+    t.l.laufen(3);
+    assert!(t.l.render.sharpness_jobs().is_empty(), "keine Messung");
+    assert_eq!(
+        t.l.text(ids::LOUPE_SHARPNESS_STATUS),
+        "Schärfe nicht messbar – Original nicht verfügbar"
+    );
+    assert_eq!(t.bild(1, |i| i.gpu_failed), Some(false), "kein GPU-Fehler");
+    assert_eq!(t.bild(1, |i| i.live), Some(true));
+    assert_eq!(t.overlays_alle(), 0);
+}
+
+/// Die Messung ist im Preparer hochgeladen; ein Moduswechsel (auch im Zoom
+/// mit Kachel-Maske) laedt nichts auf dem UI-Thread hoch.
+#[test]
+fn moduswechsel_ohne_upload() {
+    let mut t = lupe(1);
+    t.ansicht(cmd::LOUPE_SHARPNESS_SET_EDGES);
+    t.bereit(1);
+    t.l.laufen(3);
+    assert_eq!(t.overlays(RenderSlot::Loupe(0)), 1);
+    assert_eq!(t.l.render.overlay_uploads(), 0, "Messung im Preparer");
+    t.ansicht(cmd::LOUPE_SHARPNESS_SET_HEATMAP);
+    t.l.laufen(2);
+    assert_eq!(t.overlays(RenderSlot::Loupe(0)), 2);
+    assert_eq!(t.l.render.overlay_uploads(), 0, "Moduswechsel");
+    t.l.klick_id(ids::LOUPE_ZOOM_TOGGLE);
+    t.l.laufen(2);
+    t.l.warte("Kachel-Overlay mit Maske", |l| {
+        l.render
+            .overlay_log()
+            .iter()
+            .any(|c| c.slot == RenderSlot::Tile && c.tile_mask)
+    });
+    t.ansicht(cmd::LOUPE_SHARPNESS_SET_EDGES);
+    t.l.laufen(2);
+    assert_eq!(t.overlays(RenderSlot::Tile), 2);
+    assert_eq!(t.l.render.overlay_uploads(), 0, "Kachel-Maske im Preparer");
+}
+
+/// Scheitert ein neuer Overlay-Pass, zeigt die Lupe kein altes Overlay mit
+/// alter Darstellung bzw. Geometrie.
+#[test]
+fn overlay_fehler_zeigt_kein_altes_overlay() {
+    let mut t = lupe(1);
+    t.ansicht(cmd::LOUPE_SHARPNESS_SET_EDGES);
+    t.bereit(1);
+    t.l.laufen(3);
+    assert_eq!(t.l.a().__loupe_sharpness_drawn(), [true, false]);
+    t.l.render.script_target_oom();
+    t.ansicht(cmd::LOUPE_SHARPNESS_SET_HEATMAP);
+    t.l.laufen(3);
+    assert_eq!(t.overlays(RenderSlot::Loupe(0)), 1, "Pass gescheitert");
+    assert_eq!(t.l.a().__loupe_sharpness_drawn(), [false, false]);
+    assert!(t.l.a().__overlay_texture(RenderSlot::Loupe(0)).is_none());
 }

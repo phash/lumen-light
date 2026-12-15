@@ -94,6 +94,43 @@ pub struct SharpnessTextures {
     block_px: u32,
 }
 
+/// Kachel-Maske (`measure_tile`) als `R8Unorm`-Textur fuer das Quellfenster
+/// `window = [x, y, w, h]`; ohne Heatmap, damit sie ohne die Bild-Messung
+/// hochgeladen werden kann (N7 Task 7c, im Preparer der Zoom-Kachel).
+#[derive(Debug, Clone)]
+pub struct TileEdges {
+    tex: wgpu::Texture,
+    view: wgpu::TextureView,
+    window: [u32; 4],
+}
+
+impl TileEdges {
+    /// Laedt `edges` (Laenge `w * h`) hoch.
+    pub fn upload(gpu: &Gpu, edges: &[u8], window: [u32; 4]) -> Result<TileEdges, GpuError> {
+        gpu.check_lost()?;
+        let [_, _, w, h] = window;
+        if w == 0 || h == 0 {
+            return Err(GpuError::BadRenderRef(format!(
+                "Kanten-Fenster {window:?} ist leer"
+            )));
+        }
+        let (tex, view) = textur(
+            gpu,
+            "sharpness-tile-edges",
+            [w, h],
+            wgpu::TextureFormat::R8Unorm,
+            edges,
+            1,
+        )?;
+        Ok(TileEdges { tex, view, window })
+    }
+
+    /// Fenster der Maske in der ganzen Quelle.
+    pub fn window(&self) -> [u32; 4] {
+        self.window
+    }
+}
+
 impl SharpnessTextures {
     /// Laedt `map` hoch: Kanten `R8Unorm` in `edges_size`, Heatmap
     /// `Rg16Float` in `heat_grid` (`heat_texel`: t auf der CPU, gueltig 0/1).
@@ -149,6 +186,28 @@ impl SharpnessTextures {
         window: [u32; 4],
     ) -> Result<SharpnessTextures, GpuError> {
         gpu.check_lost()?;
+        self.fenster_pruefen(window)?;
+        self.with_tile(&TileEdges::upload(gpu, edges, window)?)
+    }
+
+    /// Gleiche Heatmap, Kanten aus der schon hochgeladenen Kachel-Maske
+    /// `t` (kein Upload, nur Verweise; N7 Task 7c: die App laedt die Maske
+    /// im Preparer hoch).
+    pub fn with_tile(&self, t: &TileEdges) -> Result<SharpnessTextures, GpuError> {
+        self.fenster_pruefen(t.window)?;
+        Ok(SharpnessTextures {
+            _edges: t.tex.clone(),
+            edges_view: t.view.clone(),
+            edges_size: [t.window[2], t.window[3]],
+            edges_window: t.window,
+            heat: self.heat.clone(),
+            heat_view: self.heat_view.clone(),
+            src_size: self.src_size,
+            block_px: self.block_px,
+        })
+    }
+
+    fn fenster_pruefen(&self, window: [u32; 4]) -> Result<(), GpuError> {
         let [x, y, w, h] = window;
         let innen = |a: u32, b: u32, ganz: u32| a.checked_add(b).is_some_and(|e| e <= ganz);
         if w == 0 || h == 0 || !innen(x, w, self.src_size[0]) || !innen(y, h, self.src_size[1]) {
@@ -157,24 +216,7 @@ impl SharpnessTextures {
                 self.src_size
             )));
         }
-        let (edges_tex, edges_view) = textur(
-            gpu,
-            "sharpness-tile-edges",
-            [w, h],
-            wgpu::TextureFormat::R8Unorm,
-            edges,
-            1,
-        )?;
-        Ok(SharpnessTextures {
-            _edges: edges_tex,
-            edges_view,
-            edges_size: [w, h],
-            edges_window: window,
-            heat: self.heat.clone(),
-            heat_view: self.heat_view.clone(),
-            src_size: self.src_size,
-            block_px: self.block_px,
-        })
+        Ok(())
     }
 
     /// Groesse der gemessenen Quelle.

@@ -1,11 +1,12 @@
 //! Hochladen fuer die Lupe (N7 Ruling 4): Thread `lumen-loupe-prep` fuehrt
 //! `PrepareJob`s fuer einen Render-Platz aus (Proxy der Lupe, Neuaufbau des
 //! Editors nach der Lupe, Zoom-Kachel `PrepareJob::Tile` samt Kachel-Maske,
-//! sigma auf `Full`, danach die Schaerfemessung `PrepareJob::Sharpness`,
-//! Task 7c). `logic()` installiert ein Ergebnis nur, wenn Platz-Belegung
+//! sigma auf `Full`); die Schaerfemessung `PrepareJob::Sharpness` (Task 7c)
+//! laeuft auf dem eigenen Thread `lumen-loupe-sharp`. `logic()` installiert ein Ergebnis nur, wenn Platz-Belegung
 //! und Generation noch passen. Das Ergebnis traegt die Art des Auftrags,
 //! damit ein Fehler der Messung nicht als GPU-Fehler zaehlt.
 
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
 
@@ -23,50 +24,82 @@ pub struct LoupePrepJob {
 /// Ergebnis: Platz, Generation, Art des Auftrags, aufbereitetes Bild.
 pub type LoupePrepResult<P> = (RenderSlot, u64, PreparedKind, Result<P, RenderError>);
 
-/// Thread und Kanaele.
+/// Threads und Kanaele: `lumen-loupe-prep` (Proxy, Kachel, sigma, Editor)
+/// und `lumen-loupe-sharp` nur fuer die Schaerfemessung (Spec „Leistung“:
+/// die Messung verzoegert weder Sofortbild noch Live-Bild; ein laufender
+/// Messauftrag haelt keinen Upload auf).
 pub struct LoupePrep<P> {
     tx: Option<Sender<LoupePrepJob>>,
+    tx_sharp: Option<Sender<LoupePrepJob>>,
     rx: Receiver<LoupePrepResult<P>>,
-    thread: Option<JoinHandle<()>>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+fn arbeiter<P: Send + 'static>(
+    name: &str,
+    preparer: Preparer<P>,
+    results: Sender<LoupePrepResult<P>>,
+    waker: Waker,
+) -> Option<(Sender<LoupePrepJob>, JoinHandle<()>)> {
+    let (tx, jobs) = channel::<LoupePrepJob>();
+    let thread = std::thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(move || {
+            for j in jobs {
+                let kind = j.job.kind();
+                let r = preparer(j.job);
+                if results.send((j.slot, j.generation, kind, r)).is_err() {
+                    return;
+                }
+                waker();
+            }
+        });
+    match thread {
+        Ok(h) => Some((tx, h)),
+        Err(e) => {
+            eprintln!("{name}: {e}");
+            None
+        }
+    }
 }
 
 impl<P: Send + 'static> LoupePrep<P> {
     pub fn new(preparer: Preparer<P>, waker: Waker) -> LoupePrep<P> {
-        let (tx, jobs) = channel::<LoupePrepJob>();
         let (results, rx) = channel::<LoupePrepResult<P>>();
-        let thread = std::thread::Builder::new()
-            .name("lumen-loupe-prep".to_owned())
-            .spawn(move || {
-                for j in jobs {
-                    let kind = j.job.kind();
-                    let r = preparer(j.job);
-                    if results.send((j.slot, j.generation, kind, r)).is_err() {
-                        return;
-                    }
-                    waker();
-                }
-            });
-        let thread = match thread {
-            Ok(h) => Some(h),
-            Err(e) => {
-                eprintln!("lumen-loupe-prep: {e}");
-                None
-            }
-        };
+        let mut threads = Vec::new();
+        let tx = arbeiter(
+            "lumen-loupe-prep",
+            Arc::clone(&preparer),
+            results.clone(),
+            Arc::clone(&waker),
+        )
+        .map(|(tx, h)| {
+            threads.push(h);
+            tx
+        });
+        let tx_sharp = arbeiter("lumen-loupe-sharp", preparer, results, waker).map(|(tx, h)| {
+            threads.push(h);
+            tx
+        });
         LoupePrep {
-            tx: Some(tx),
+            tx,
+            tx_sharp,
             rx,
-            thread,
+            threads,
         }
     }
 
-    /// Auftrag stellen; ohne Thread kommt das Ergebnis sofort als Fehler.
+    /// Auftrag stellen (Messung auf `lumen-loupe-sharp`, alles andere auf
+    /// `lumen-loupe-prep`); ohne Thread kommt das Ergebnis sofort als Fehler.
     pub fn send(&self, j: LoupePrepJob) -> Result<(), RenderError> {
-        match &self.tx {
-            Some(tx) if self.thread.is_some() => {
-                tx.send(j).map_err(|_| RenderError::gpu("lumen-loupe-prep"))
-            }
-            _ => Err(RenderError::gpu("lumen-loupe-prep")),
+        let (tx, name) = if j.job.kind() == PreparedKind::Sharpness {
+            (&self.tx_sharp, "lumen-loupe-sharp")
+        } else {
+            (&self.tx, "lumen-loupe-prep")
+        };
+        match tx {
+            Some(tx) => tx.send(j).map_err(|_| RenderError::gpu(name)),
+            None => Err(RenderError::gpu(name)),
         }
     }
 
@@ -79,7 +112,8 @@ impl<P: Send + 'static> LoupePrep<P> {
 impl<P> Drop for LoupePrep<P> {
     fn drop(&mut self) {
         self.tx = None;
-        if let Some(h) = self.thread.take() {
+        self.tx_sharp = None;
+        for h in self.threads.drain(..) {
             let _ = h.join();
         }
     }

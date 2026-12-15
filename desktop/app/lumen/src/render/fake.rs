@@ -234,6 +234,10 @@ struct Zustand {
     sharpness_hold: bool,
     /// N7 Task 7c: gelungene Overlay-Aufrufe.
     overlay_calls: Vec<OverlayCall>,
+    /// N7 Task 7c: Schaerfe-Uploads auf dem UI-Thread (wie `WgpuRenderer`:
+    /// nur der Rueckfall, wenn keine eingehaengte Messung passt; die
+    /// Kachel-Maske laedt der Preparer).
+    overlay_uploads: u64,
 }
 
 /// Zugriff des Tests auf die Attrappe, auch nachdem der Renderer in die App
@@ -346,6 +350,11 @@ impl FakeHandle {
         while self.z().sharpness_hold && Instant::now() < bis {
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    /// N7 Task 7c: Schaerfe-Uploads auf dem UI-Thread seit dem Start.
+    pub fn overlay_uploads(&self) -> u64 {
+        self.z().overlay_uploads
     }
 
     /// N7 Task 7c: Zahl der Overlay-Passes des Platzes.
@@ -565,6 +574,8 @@ struct FakeSlot {
     /// Schaerfe-Overlay (Groesse) und seine feste Textur.
     overlay: Option<[u32; 2]>,
     overlay_tex: TextureHandle,
+    /// Messung (Adresse), deren Texturen der Platz haelt.
+    sharp: Option<usize>,
 }
 
 impl FakeRenderer {
@@ -995,16 +1006,31 @@ impl Renderer for FakeRenderer {
             x.out = None;
             x.overlay = None;
             x.tile_mask = false;
+            x.sharp = None;
+        }
+    }
+
+    fn install_sharpness(&mut self, s: RenderSlot, p: FakePrepared) {
+        if s == RenderSlot::Editor {
+            return;
+        }
+        if let Some(m) = p.sharp {
+            let ctx = self.ctx.clone();
+            let e = self.slots.entry(s).or_insert_with(|| fake_slot(&ctx, s));
+            e.sharp = Some(Arc::as_ptr(&m) as usize);
         }
     }
 
     fn render_overlay_slot(
         &mut self,
         s: RenderSlot,
-        map: &SharpnessMap,
+        map: &Arc<SharpnessMap>,
         p: &DevelopParams,
         mode: OverlayMode,
     ) -> Result<(), RenderError> {
+        let adresse = Arc::as_ptr(map) as usize;
+        // Wie `WgpuRenderer`: Texturen einer Messung teilen sich alle Plaetze.
+        let geteilt = self.slots.values().any(|x| x.sharp == Some(adresse));
         let Some(x) = self.slots.get_mut(&s) else {
             return Err(RenderError::gpu("Overlay ohne Platz"));
         };
@@ -1017,6 +1043,10 @@ impl Renderer for FakeRenderer {
         if FakeHandle::oom_nehmen(&mut z) {
             return Err(RenderError::oom("Attrappe"));
         }
+        if !geteilt {
+            z.overlay_uploads += 1;
+        }
+        x.sharp = Some(adresse);
         x.overlay = Some(size);
         z.overlay_calls.push(OverlayCall {
             slot: s,
@@ -1075,6 +1105,7 @@ fn fake_slot(ctx: &egui::Context, s: RenderSlot) -> FakeSlot {
             ColorImage::filled([1, 1], Color32::from_rgba_premultiplied(40, 40, 0, 80)),
             optionen,
         ),
+        sharp: None,
     }
 }
 

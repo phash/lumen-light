@@ -99,7 +99,7 @@ pub use sharpness::{
 };
 pub use sharpness_overlay::{
     CIVIDIS, EDGE_RAND_ALPHA, EDGE_RGB, HEAT_ALPHA, NO_STRUCTURE_ALPHA, NO_STRUCTURE_GRAY,
-    OVERLAY_FORMAT, OVERLAY_LABEL, OverlayMode, SharpnessTextures,
+    OVERLAY_FORMAT, OVERLAY_LABEL, OverlayMode, SharpnessTextures, TileEdges,
 };
 pub use thumb::{ThumbJob, ThumbOutput, ThumbRenderer};
 pub use timer::{CORE_WINDOW, CoreWindow, GpuTimer, p95_nearest_rank};

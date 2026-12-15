@@ -850,3 +850,71 @@ fn schaerfe_overlay_je_platz() {
     assert_eq!(r.overlay_texture(RenderSlot::Tile), None);
     kein_fehler(&r);
 }
+
+/// N7 Task 7c Fix-Runde 1: Messung und Kachel-Maske sind im Preparer
+/// hochgeladen; Overlay-Passes (auch Moduswechsel) laden auf dem UI-Thread
+/// nichts hoch.
+#[test]
+fn schaerfe_ohne_upload_im_ui_thread() {
+    let _sperre = exklusiv();
+    let mut r = renderer();
+    let prepare = r.preparer();
+    let voll = Arc::new(verlauf(600, 400));
+    let rauschen = lumen_gpu::NoiseModel {
+        sigma: [[0.0; 8]; 3],
+        ref_long_edge: 600,
+    };
+    let m = prepare(PrepareJob::Sharpness {
+        full: Arc::clone(&voll),
+        noise: rauschen,
+        edges_long_edge: 300,
+    })
+    .expect("Messung");
+    let map = m.sharpness().expect("Messung");
+    let params = DevelopParams::from_adjustments(&Adjustments::new_image());
+    let proxy = prepare(PrepareJob::Proxy {
+        generation: 5,
+        proxy: Arc::new(verlauf(300, 200)),
+        drag_edge: 0,
+        denoise_drag_edge: 0,
+    })
+    .expect("Proxy");
+    r.install_slot(RenderSlot::Loupe(0), proxy);
+    r.render_slot(RenderSlot::Loupe(0), &params)
+        .expect("Render");
+    r.install_sharpness(RenderSlot::Loupe(0), m);
+    let u0 = r.__overlay_uploads();
+    for mode in [OverlayMode::Edges, OverlayMode::Heatmap, OverlayMode::Edges] {
+        r.render_overlay_slot(RenderSlot::Loupe(0), &map, &params, mode)
+            .expect("Overlay");
+    }
+    assert_eq!(r.__overlay_uploads() - u0, 0, "Lupe");
+    let out = lumen_gpu::output_size(600, 400, &params);
+    let tile = [100, 50, 200, 120];
+    let rr = lumen_gpu::RenderRef {
+        src_size: [600, 400],
+        window: lumen_gpu::source_window(&params, [600, 400], out, tile),
+        out_size: out,
+        out_tile: tile,
+    };
+    let k = prepare(PrepareJob::Tile {
+        generation: 6,
+        full: Arc::clone(&voll),
+        r: rr,
+        thresholds: Some(map.thresholds),
+    })
+    .expect("Kachel");
+    r.install_slot(RenderSlot::Tile, k);
+    r.render_slot(RenderSlot::Tile, &params)
+        .expect("Kachel rendern");
+    for mode in [OverlayMode::Edges, OverlayMode::Heatmap, OverlayMode::Edges] {
+        r.render_overlay_slot(RenderSlot::Tile, &map, &params, mode)
+            .expect("Kachel-Overlay");
+    }
+    assert_eq!(r.__overlay_uploads() - u0, 0, "Kachel");
+    assert_eq!(
+        r.overlay_texture(RenderSlot::Tile).map(|t| t.1),
+        Some([200, 120])
+    );
+    kein_fehler(&r);
+}
