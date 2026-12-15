@@ -247,34 +247,27 @@ fn harte_kante_gibt_maske() {
     assert!(h > 1.0, "harter Kantenblock ohne Heat-Wert: {h}");
 }
 
-// Offen (Task 7a, Frage an Controller/Manuel): mit den Task-1-Werten (K 7,
-// Boden 1 Stufe) erreicht die Stufe 0,2 -> 0,6 nach Gauss sigma 3 px noch
-// Gradient/T ~ 5,9 (Kantenanteil 2,46 %, Maskenwert bis 255); das
-// Heatmap-Kriterium haelt, „Kantenanteil = 0“ nicht. Nicht gelockert.
+// Ruling (Controller, Task 7a): nur das Heat-Kriterium. Die Kantenmaske ist
+// rauschrelativ (K 7); die Schaerfe unterscheidet die Heatmap. Gemessen
+// (testbox, 2026-12-15): Kantenanteil der weichen Stufe 2,46 %, Maskenwert
+// bis 255 (Gradient/T ~ 5,9) - kein Pruefkriterium.
 #[test]
-#[ignore = "Kriterium Kantenanteil 0 widerspricht der Task-1-Kalibrierung, Frage offen"]
-fn weiche_kante_keine_maske() {
+fn weiche_kante_schwach_in_heatmap() {
     let modell = modell([0.002; NOISE_CLASSES], 512);
     let hart = measure(&stufe(512, 512, KANTE_X, 0.0, 0.002, 1), &modell, 256);
     let weich = measure(&stufe(512, 512, KANTE_X, 3.0, 0.002, 1), &modell, 256);
-    let mut max_wert = 0u8;
-    for v in &weich.edges {
-        max_wert = max_wert.max(*v);
-    }
-    let anteil = kanten_anteil(&weich);
     eprintln!(
-        "weiche Kante: Kantenanteil {:.4} %, groesster Maskenwert {max_wert}",
-        anteil * 100.0
+        "weiche Kante: Kantenanteil {:.4} % (nur Bericht)",
+        kanten_anteil(&weich) * 100.0
     );
+    let bx = KANTE_X / 64;
     for by in 0..weich.heat_grid[1] {
-        let bx = KANTE_X / 64;
         let (h, w) = (heat_block(&hart, bx, by), heat_block(&weich, bx, by));
         assert!(
             w == HEAT_NO_STRUCTURE || w < h / 2.0,
             "Block ({bx},{by}): weich {w} nicht < hart {h} / 2"
         );
     }
-    assert_eq!(anteil, 0.0, "weiche Kante darf keine Kantenwerte haben");
 }
 
 #[test]
