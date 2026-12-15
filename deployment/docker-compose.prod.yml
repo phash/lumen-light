@@ -206,7 +206,7 @@ services:
   # diesen Bucket, kein owner), Bucket. Stdlib-only Script aus dem Backend.
   lumen-garage-init:
     <<: *hardening
-    image: python:3.12.16-alpine@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89
+    image: python:3.15.3-alpine@sha256:ea999940db7b53a00bca06859e4f9e029f432f6c9a30a5138ef3a6e74925d568
     depends_on:
       - lumen-garage
     command: ["python", "/garage_init.py"]
