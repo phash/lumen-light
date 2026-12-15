@@ -193,12 +193,41 @@ impl T {
             proxy: bild_rgb(),
             meta: RawMeta::default(),
         });
-        self.l.warte("Proxy im Platz", |l| {
-            l.a()
-                .loupe()
-                .and_then(|v| v.image(id))
-                .is_some_and(|i| i.installed || i.live)
+        // Aktuelles Bild: Quelle hochgeladen; Nachbar: CPU-Proxy da (seine
+        // Quelle kommt erst, wenn er rendern darf).
+        self.l.warte("Proxy angekommen", |l| {
+            l.a().loupe().is_some_and(|v| {
+                v.image(id)
+                    .is_some_and(|i| i.proxy.is_some() && (v.img.id != id || i.installed || i.live))
+            })
         });
+    }
+
+    /// Frames laufen lassen, bis `ok`; je Frame hoechstens ein
+    /// Nachbar-Render (Spec „GPU und Hintergrundarbeit“).
+    fn warte_vorab(&mut self, was: &str, ok: impl Fn(&T) -> bool) {
+        let bis = std::time::Instant::now() + Duration::from_secs(60);
+        let mut vorher = self.develop_lupe();
+        while !ok(self) {
+            assert!(std::time::Instant::now() < bis, "Zeit abgelaufen: {was}");
+            self.l.step();
+            let jetzt = self.develop_lupe();
+            assert!(jetzt - vorher <= 1, "mehr als ein Render je Frame");
+            vorher = jetzt;
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Zahl der Lupen-Quellen, die gerade auf der (Attrappen-)GPU liegen
+    /// bzw. unterwegs sind, ohne das aktuelle Bild.
+    fn nachbar_quellen(&self) -> usize {
+        self.l.a().loupe().map_or(0, |v| {
+            v.neighbors
+                .iter()
+                .flatten()
+                .filter(|n| n.installed || n.uploading)
+                .count()
+        })
     }
 
     fn full(&mut self, id: i64) {
@@ -334,13 +363,20 @@ fn vorab_nur_in_frames_ohne_eigenen_render() {
     t.l.step();
     assert_eq!(t.develop(RenderSlot::Loupe(0)), 1);
     assert_eq!(t.develop(n6) + t.develop(n4), 0, "Frame mit eigenem Render");
-    // Naechster Frame: genau ein Nachbar, der in Richtung zuerst.
-    t.l.step();
-    assert_eq!((t.develop(n6), t.develop(n4)), (1, 0));
-    t.l.step();
-    assert_eq!((t.develop(n6), t.develop(n4)), (1, 1));
+    // Danach je Frame hoechstens ein Nachbar, der in Richtung zuerst, und
+    // hoechstens eine Nachbar-Quelle zugleich.
+    t.warte_vorab("Nachbar in Richtung", |t| {
+        assert!(t.nachbar_quellen() <= 1);
+        t.develop(n6) == 1
+    });
+    assert_eq!(t.develop(n4), 0);
+    t.warte_vorab("anderer Nachbar", |t| {
+        assert!(t.nachbar_quellen() <= 1);
+        t.develop(n4) == 1
+    });
     t.l.laufen(3);
     assert_eq!(t.develop_lupe(), 3, "jedes Bild genau einmal");
+    assert_eq!(t.nachbar_quellen(), 0, "Quellen nach dem Render frei");
 }
 
 #[test]
@@ -350,9 +386,9 @@ fn nachbar_quelle_nach_render_frei() {
     t.proxy(6);
     let n6 = t.platz(6);
     assert!(!t.l.render.slot_releases().contains(&n6));
+    assert_eq!(t.nachbar_quellen(), 0, "ohne Edit keine Quelle");
     t.edit(6, None);
-    t.l.laufen(1);
-    assert_eq!(t.develop(n6), 1);
+    t.warte_vorab("Nachbar entwickelt", |t| t.develop(n6) == 1);
     assert!(t.l.render.slot_releases().contains(&n6));
     assert_eq!(t.bild(6, |i| (i.live, i.installed)), Some((true, false)));
     assert_eq!(
@@ -395,9 +431,8 @@ fn edit_aenderung_verwirft_vorab_render() {
     t.oeffne(5);
     t.proxy(6);
     t.edit(6, None);
-    t.l.laufen(1);
     let n6 = t.platz(6);
-    assert_eq!(t.develop(n6), 1);
+    t.warte_vorab("Nachbar entwickelt", |t| t.develop(n6) == 1);
     let reqs = t.edit_reqs(6);
     let drops = t.l.render.slot_drops().len();
     // Meta-Aenderung (gleicher `edit_hash`): nichts am Bild.
@@ -534,8 +569,10 @@ fn full_nur_aktuell_und_richtung() {
     t.l.laufen(1);
     let mut behalten = t.l.a().loupe().unwrap().kept_full();
     behalten.sort_unstable();
-    assert!(behalten.is_empty() || behalten == vec![4], "{behalten:?}");
-    assert!(!behalten.contains(&5));
+    // 4 gab sein `Full` als anderer Nachbar schon ab (Neu-Decode fuer den
+    // Zoom: Task 6), 5 ist jetzt der andere Nachbar, 3 ist neu: keins.
+    assert_eq!(behalten, Vec::<i64>::new());
+    assert_eq!(t.bild(4, |i| i.full_seen), Some(true));
 }
 
 #[test]
@@ -554,9 +591,9 @@ fn schwerer_vorab_render_erst_nach_250ms_ruhe() {
     t.l.uhr.advance(249);
     t.l.laufen(1);
     assert_eq!(t.develop(n6), 0);
+    assert_eq!(t.nachbar_quellen(), 0, "wartet ohne GPU-Quelle");
     t.l.uhr.advance(1);
-    t.l.laufen(1);
-    assert_eq!(t.develop(n6), 1, "nach 250 ms ohne Eingabe");
+    t.warte_vorab("nach 250 ms ohne Eingabe", |t| t.develop(n6) == 1);
 }
 
 #[test]
@@ -587,7 +624,9 @@ fn oom_schaltet_vorab_aus() {
     let banner = t.l.a().banners().len();
     t.l.render.script_target_oom();
     t.edit(6, None);
-    t.l.laufen(2);
+    t.l.warte("Vorab aus", |l| {
+        l.a().loupe().is_some_and(|v| v.prefetch_off)
+    });
     let v = t.l.a().loupe().unwrap();
     assert!(v.prefetch_off);
     assert!(v.neighbors.iter().all(Option::is_none));
@@ -609,9 +648,16 @@ fn schliessen_gibt_alles_frei() {
     t.proxy(5);
     t.proxy(6);
     let drops = t.l.render.slot_drops().len();
+    // Noch nicht abgeholtes `Full` (Thread meldete vor dem `cancel`).
+    t.full(6);
     t.l.app().dispatch(cmd::LOUPE_CLOSE);
     t.l.laufen(1);
     assert!(t.l.a().loupe().is_none());
+    assert_eq!(t.open.pending(), 0, "Kanal beim Schliessen geleert");
+    // Spaetes Ereignis nach dem Schliessen: verworfen, nicht aufgehoben.
+    t.full(4);
+    t.l.laufen(1);
+    assert_eq!(t.open.pending(), 0, "spaetes Ereignis verworfen");
     let d = &t.l.render.slot_drops()[drops..];
     for s in [
         RenderSlot::Loupe(0),
@@ -648,8 +694,12 @@ fn hintergrund_pausiert_waehrend_lupen_decode() {
 // ----- Echter Decode -----
 
 fn jpeg(dir: &TempDir, name: &str) -> PathBuf {
+    jpeg_gross(dir, name, 48, 32)
+}
+
+fn jpeg_gross(dir: &TempDir, name: &str, w: u32, h: u32) -> PathBuf {
     let p = dir.join(name);
-    let img = image::RgbImage::from_fn(48, 32, |x, y| {
+    let img = image::RgbImage::from_fn(w, h, |x, y| {
         image::Rgb([(x * 5) as u8, (y * 7) as u8, ((x + y) * 3) as u8])
     });
     img.save(&p).unwrap();
@@ -723,4 +773,56 @@ fn echter_oeffner_nachbarn_der_reihe_nach() {
     );
     let ev = sammle(&o, Vec::new(), |e| e.iter().any(|x| ist_full(x, 1)));
     assert!(ev.iter().all(|e| e.id() == 1 && e.generation() == 9));
+}
+
+/// Review Task 5: `cancel` ohne neuen Auftrag beendet den Decode endgueltig
+/// (Lupe schliessen); erst ein neuer Auftrag dekodiert wieder.
+#[test]
+fn echter_oeffner_cancel_ohne_auftrag_still() {
+    let dir = TempDir::new("lupe-vorab-cancel");
+    // Gross genug, dass die `cancel` den ersten Decode noch laufend treffen.
+    let gross = |n: &str| jpeg_gross(&dir, n, 6000, 4000);
+    let (a, b, c) = (gross("a.jpg"), gross("b.jpg"), gross("c.jpg"));
+    let o = LoupeOpener::spawn(Arc::new(DecoderRegistry::with_builtin()), Arc::new(|| {}));
+    let fenster = [
+        Some((1, a.clone(), false)),
+        Some((2, b, false)),
+        Some((3, c, false)),
+    ];
+    o.request(fenster, NavDir::Forward, 4);
+    for id in 1..=3 {
+        o.cancel(id);
+    }
+    // Was vor den `cancel` schon gemeldet war, verwerfen.
+    std::thread::sleep(Duration::from_millis(50));
+    drop(o.poll());
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(o.poll().is_empty(), "nach cancel kein neuer Decode");
+    // Auch nach fertigem Decode: cancel startet nichts neu.
+    o.request(
+        [Some((1, a.clone(), false)), None, None],
+        NavDir::Forward,
+        5,
+    );
+    sammle(&o, Vec::new(), |e| e.iter().any(|x| ist_full(x, 1)));
+    o.cancel(1);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(o.poll().is_empty(), "fertiges Bild nach cancel nicht neu");
+    o.request([Some((1, a, false)), None, None], NavDir::Forward, 6);
+    let ev = sammle(&o, Vec::new(), |e| e.iter().any(|x| ist_full(x, 1)));
+    assert!(ev.iter().all(|e| e.generation() == 6));
+}
+
+/// Review Task 5: umbenannte Datei im Fenster (gleiche ID, anderer Pfad)
+/// wird neu dekodiert.
+#[test]
+fn echter_oeffner_neuer_pfad_neu_dekodiert() {
+    let dir = TempDir::new("lupe-vorab-pfad");
+    let (a, b) = (jpeg(&dir, "a.jpg"), jpeg(&dir, "b.jpg"));
+    let o = LoupeOpener::spawn(Arc::new(DecoderRegistry::with_builtin()), Arc::new(|| {}));
+    o.request([Some((1, a, false)), None, None], NavDir::Forward, 1);
+    sammle(&o, Vec::new(), |e| e.iter().any(|x| ist_full(x, 1)));
+    o.request([Some((1, b, false)), None, None], NavDir::Forward, 2);
+    let ev = sammle(&o, Vec::new(), |e| e.iter().any(|x| ist_full(x, 1)));
+    assert!(ev.iter().all(|e| e.generation() == 2));
 }

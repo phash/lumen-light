@@ -7,8 +7,9 @@
 //! dekodiert, solange es im Fenster bleibt; ein Bild, das das Fenster
 //! verlaesst, wird abgebrochen und vergessen; ein laufender Nachbar-Decode
 //! weicht, wenn das aktuelle Bild noch nicht dekodiert ist (er beginnt
-//! spaeter von vorn). `cancel(id)` bricht ab und vergisst das Bild (ein
-//! folgendes `request` dekodiert es erneut).
+//! spaeter von vorn). `cancel(id)` bricht ab, nimmt das Bild aus dem Fenster
+//! und vergisst es (erst ein folgendes `request` dekodiert es erneut); fertig
+//! heisst je ID und Pfad (umbenannte Datei = neuer Decode).
 //!
 //! Die App spricht nur ueber `LoupeOpenPort` (echt `LoupeOpener`, in Tests
 //! `FakeLoupeOpen`).
@@ -147,7 +148,8 @@ impl LoupeOpener {
                 // Fenster und schon fertig dekodierte Bilder darin.
                 let mut fenster: [Option<WindowEntry>; 3] = [None, None, None];
                 let mut fenster_gen = 0u64;
-                let mut fertig_ids: HashSet<i64> = HashSet::new();
+                // Schluessel ID + Pfad: eine umbenannte Datei wird neu dekodiert.
+                let mut dekodiert: HashSet<(i64, PathBuf)> = HashSet::new();
                 // Ein Decode endete: das naechste Bild ohne Warten starten.
                 let mut sofort = false;
                 loop {
@@ -167,44 +169,62 @@ impl LoupeOpener {
                             Err(_) => return,
                         }
                     };
-                    match c {
-                        Some(Cmd::Request { window, generation }) => {
-                            let drin = |id: i64| window.iter().flatten().any(|e| e.0 == id);
-                            fertig_ids.retain(|id| drin(*id));
-                            // Laufender Decode: weiter, wenn er im Fenster
-                            // bleibt und nicht dem ungelesenen aktuellen Bild
-                            // im Weg steht; sonst abbrechen.
-                            let aktuell = window[0].as_ref().map(|e| e.0);
-                            if let Some(l) = laufend.as_mut() {
-                                let gleich = window
-                                    .iter()
-                                    .flatten()
-                                    .any(|e| e.0 == l.id && e.1 == l.path);
-                                let weicht =
-                                    aktuell.is_some_and(|a| a != l.id && !fertig_ids.contains(&a));
-                                if gleich && !weicht {
-                                    l.generation = generation;
-                                } else {
+                    // Alle anstehenden Befehle vor dem naechsten Start
+                    // (Schliessen schickt drei `cancel` hintereinander).
+                    let mut c = c;
+                    loop {
+                        match c {
+                            Some(Cmd::Request { window, generation }) => {
+                                let drin = |f: &(i64, PathBuf)| {
+                                    window.iter().flatten().any(|e| e.0 == f.0 && e.1 == f.1)
+                                };
+                                dekodiert.retain(drin);
+                                // Laufender Decode: weiter, wenn er im Fenster
+                                // bleibt und nicht dem ungelesenen aktuellen
+                                // Bild im Weg steht; sonst abbrechen.
+                                if let Some(l) = laufend.as_mut() {
+                                    let gleich = window
+                                        .iter()
+                                        .flatten()
+                                        .any(|e| e.0 == l.id && e.1 == l.path);
+                                    let weicht = window[0].as_ref().is_some_and(|a| {
+                                        a.0 != l.id && !dekodiert.contains(&(a.0, a.1.clone()))
+                                    });
+                                    if gleich && !weicht {
+                                        l.generation = generation;
+                                    } else {
+                                        laufend = None;
+                                    }
+                                }
+                                fenster = window;
+                                fenster_gen = generation;
+                            }
+                            Some(Cmd::Cancel(id)) => {
+                                // Abbrechen und vergessen: auch aus dem Fenster,
+                                // sonst startete der Decode gleich wieder.
+                                if laufend.as_ref().is_some_and(|l| l.id == id) {
                                     laufend = None;
                                 }
+                                dekodiert.retain(|f| f.0 != id);
+                                for e in &mut fenster {
+                                    if e.as_ref().is_some_and(|e| e.0 == id) {
+                                        *e = None;
+                                    }
+                                }
                             }
-                            fenster = window;
-                            fenster_gen = generation;
+                            Some(Cmd::Stop) => return,
+                            Some(Cmd::Wake) | None => {}
                         }
-                        Some(Cmd::Cancel(id)) => {
-                            if laufend.as_ref().is_some_and(|l| l.id == id) {
-                                laufend = None;
-                            }
-                            fertig_ids.remove(&id);
+                        match cmds.try_recv() {
+                            Ok(n) => c = Some(n),
+                            Err(_) => break,
                         }
-                        Some(Cmd::Stop) => return,
-                        Some(Cmd::Wake) | None => {}
                     }
                     if laufend.is_none()
                         && let Some((id, path, no_mmap)) = fenster
                             .iter()
                             .flatten()
-                            .find(|e| !fertig_ids.contains(&e.0))
+                            .find(|e| !dekodiert.contains(&(e.0, e.1.clone())))
                             .cloned()
                     {
                         let opts = OpenOptions {
@@ -246,7 +266,7 @@ impl LoupeOpener {
                     }
                     if fertig {
                         if let Some(l) = laufend.take() {
-                            fertig_ids.insert(l.id);
+                            dekodiert.insert((l.id, l.path));
                         }
                         sofort = true;
                     }
@@ -368,6 +388,11 @@ impl FakeLoupeOpen {
 
     pub fn calls(&self) -> Vec<FakeOpenCall> {
         self.z().calls.clone()
+    }
+
+    /// Gemeldete, von der App noch nicht abgeholte Ereignisse.
+    pub fn pending(&self) -> usize {
+        self.z().events.len()
     }
 
     /// Alle `request`-Auftraege (Fenster, Generation).

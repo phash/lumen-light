@@ -114,6 +114,10 @@ impl<R: Renderer> LumenApp<R> {
         for i in v.images() {
             self.loupe_open.cancel(i.id);
         }
+        // Gemeldete Bilder (Proxy, `Full`) nicht im Kanal liegen lassen;
+        // was der Thread vor dem `cancel` noch schickt, verwirft
+        // `tick_loupe` bei geschlossener Lupe.
+        drop(self.loupe_open.poll());
         for s in LOUPE_SLOTS {
             self.renderer.drop_slot(s);
         }
@@ -569,6 +573,8 @@ impl<R: Renderer> LumenApp<R> {
         self.take_loupe_reqs();
         self.loupe_prep_results();
         if self.loupe.is_none() {
+            // Spaete Ereignisse abgebrochener Decodes freigeben.
+            drop(self.loupe_open.poll());
             return;
         }
         // Zeilen nachgeladen bzw. neu (Meta, Edit-Hash, Begleitdatei).
@@ -614,7 +620,7 @@ impl<R: Renderer> LumenApp<R> {
         self.loupe_prefetch_at = None;
         // Vorab nur in Frames ohne eigenen Render und nie im Blaetter-Frame.
         let wartet = if eigener || self.loupe_stepped {
-            self.loupe_prefetch_ready()
+            self.loupe_prefetch_ready(now)
         } else {
             self.loupe_prefetch(now)
         };
@@ -807,10 +813,16 @@ impl<R: Renderer> LumenApp<R> {
                     i.meta = Some(meta);
                     i.decoding = false;
                     i.proxy = Some(proxy);
+                    if i.installed {
+                        self.renderer.release_slot_source(i.slot);
+                    }
                     i.installed = false;
                     i.uploading = false;
-                    let id = i.id;
-                    self.loupe_upload(id);
+                    // Nachbarn laden ihre Quelle erst hoch, wenn sie als
+                    // naechste rendern duerfen (`loupe_prefetch`).
+                    if i.id == aktuell {
+                        self.loupe_upload(aktuell);
+                    }
                 }
                 LoupeOpenEvent::Full { full, .. } => {
                     // sigma auf dem vollen Decode fuer jedes Fensterbild
@@ -843,10 +855,20 @@ impl<R: Renderer> LumenApp<R> {
     /// Proxy eines Fensterbildes (wieder) hochladen, wenn er gebraucht wird
     /// und weder hochgeladen ist noch unterwegs.
     fn loupe_upload(&mut self, id: i64) {
-        let Some(i) = self.loupe.as_mut().and_then(|v| v.image_mut(id)) else {
+        let Some(v) = self.loupe.as_mut() else {
             return;
         };
-        if i.installed || i.uploading {
+        // Hoechstens eine Nachbar-Quelle auf der GPU (Spec-Speicherbudget:
+        // eine Lupen-Quelle; der Nachbar kurz bis zu seinem Render dazu).
+        let anderer_nachbar = v
+            .neighbors
+            .iter()
+            .flatten()
+            .any(|n| n.id != id && (n.installed || n.uploading));
+        let Some(i) = v.image_mut(id) else {
+            return;
+        };
+        if i.installed || i.uploading || (i.slot != CURRENT_SLOT && anderer_nachbar) {
             return;
         }
         let Some(proxy) = i.proxy.as_ref() else {
@@ -991,20 +1013,34 @@ impl<R: Renderer> LumenApp<R> {
 
     /// Wartet ein hochgeladener Nachbar auf seinen Render (der naechste
     /// Frame soll laufen)? Fehlende Quellen werden hochgeladen.
-    fn loupe_prefetch_ready(&mut self) -> bool {
+    fn loupe_prefetch_ready(&mut self, now: Millis) -> bool {
         let mut bereit = false;
-        for (k, _, _) in self.loupe_prefetch_next() {
+        for (k, _, p) in self.loupe_prefetch_next() {
             let Some(n) = self.loupe.as_ref().and_then(|v| v.neighbors[k].as_ref()) else {
                 continue;
             };
-            if n.installed {
+            let (id, slot, installed) = (n.id, n.slot, n.installed);
+            if installed {
                 bereit = true;
-            } else {
-                let id = n.id;
+            } else if self.loupe_prefetch_allowed(slot, &p, now) {
                 self.loupe_upload(id);
             }
         }
         bereit
+    }
+
+    /// Darf ein Nachbar jetzt rendern (Vorhersage, Ruhe)? Sonst Frist
+    /// fuer den Weckruf merken.
+    fn loupe_prefetch_allowed(&mut self, slot: RenderSlot, p: &DevelopParams, now: Millis) -> bool {
+        let vorhersage = self.renderer.predict_slot_ms(slot, p);
+        match prefetch::may_start(vorhersage, now, self.events.last_interaction()) {
+            Ok(()) => true,
+            Err(frist) => {
+                self.loupe_prefetch_at =
+                    Some(self.loupe_prefetch_at.map_or(frist, |t| t.min(frist)));
+                false
+            }
+        }
     }
 
     /// Hoechstens ein Nachbar-Render je Frame (Spec „GPU und
@@ -1022,19 +1058,16 @@ impl<R: Renderer> LumenApp<R> {
                 continue;
             };
             let (id, slot, installed, voll) = (n.id, n.slot, n.installed, n.noise_full);
-            if !installed {
-                self.loupe_upload(id);
-                continue;
-            }
             if gerendert {
                 weiter = true;
                 break;
             }
-            let vorhersage = self.renderer.predict_slot_ms(slot, &p);
-            if let Err(frist) = prefetch::may_start(vorhersage, now, self.events.last_interaction())
-            {
-                self.loupe_prefetch_at =
-                    Some(self.loupe_prefetch_at.map_or(frist, |t| t.min(frist)));
+            // Schwer und keine Ruhe: warten, ohne Quelle auf der GPU.
+            if !self.loupe_prefetch_allowed(slot, &p, now) {
+                continue;
+            }
+            if !installed {
+                self.loupe_upload(id);
                 continue;
             }
             let r = self.renderer.render_slot(slot, &p);
