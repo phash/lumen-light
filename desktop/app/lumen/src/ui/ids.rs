@@ -323,6 +323,14 @@ test_ids! {
     LOUPE_ZOOM_IMAGE = "loupe-zoom-image";
     LOUPE_ZOOM_HINT = "loupe-zoom-hint";
     LOUPE_ZOOM_LOADING = "loupe-zoom-loading";
+
+    // N7 Vergleich (`CompareView.tsx`, `Library.tsx`).
+    COMPARE = "compare";
+    COMPARE_DIALOG = "compare-dialog";
+    COMPARE_TITLE = "compare-title";
+    COMPARE_CLOSE = "compare-close";
+    /// Knopf „Vergleichen“ in der Auswahlleiste.
+    COMPARE_OPEN = "compare-open";
 }
 
 /// Praefix der Meta-Leiste der Lupe (`loupe-star-0..5`, `loupe-pick`, …).
@@ -477,6 +485,31 @@ pub fn image_row(id: lumen_catalog::ImageId) -> String {
 /// Knopf „Lupe“ der Kachel bzw. Zeile (`image-loupe-{id}`, N7).
 pub fn image_loupe(id: lumen_catalog::ImageId) -> String {
     format!("image-loupe-{}", id.0)
+}
+
+/// Bild im Vergleich (`compare-{id}`, Gruppe); zugleich Praefix seiner
+/// Meta-Steuerung (`compare-{id}-star-n`, `-pick`, `-reject`, `-label…`).
+pub fn compare_pane(id: lumen_catalog::ImageId) -> String {
+    format!("compare-{}", id.0)
+}
+
+/// Bild bzw. Platzhalter eines Vergleichsbildes.
+pub fn compare_image(id: lumen_catalog::ImageId) -> String {
+    format!("compare-{}-image", id.0)
+}
+
+pub fn compare_placeholder(id: lumen_catalog::ImageId) -> String {
+    format!("compare-{}-placeholder", id.0)
+}
+
+/// Abzeichen „Vorschau veraltet“ eines Vergleichsbildes.
+pub fn compare_stale(id: lumen_catalog::ImageId) -> String {
+    format!("compare-{}-stale", id.0)
+}
+
+/// Knopf „Bearbeiten“ eines Vergleichsbildes.
+pub fn compare_edit(id: lumen_catalog::ImageId) -> String {
+    format!("compare-{}-edit", id.0)
 }
 
 /// Praefix der Meta-Steuerung einer Kachel (`tile-{id}`).
@@ -665,6 +698,11 @@ pub fn library_generated_examples() -> Vec<String> {
         export_job_cancel(crate::export_worker::ExportJobId(7)),
         export_waiting(7),
         export_waiting_cancel(7),
+        compare_pane(i),
+        compare_image(i),
+        compare_placeholder(i),
+        compare_stale(i),
+        compare_edit(i),
     ];
     v.extend(ColorLabel::ALL.map(filter_label));
     for p in [
@@ -672,6 +710,7 @@ pub fn library_generated_examples() -> Vec<String> {
         row_prefix(i),
         BATCH_PREFIX.to_owned(),
         LOUPE_PREFIX.to_owned(),
+        compare_pane(i),
     ] {
         for n in 0..=5 {
             v.push(meta_star(&p, n));

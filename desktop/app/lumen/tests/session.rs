@@ -470,6 +470,7 @@ fn he_bild_nichts_bearbeitbar() {
                 surface: Default::default(),
                 loupe_target: false,
                 loupe_can_zoom: false,
+                pair: false,
             }
         );
         let vor = t.h.state().state().adjustments.clone();

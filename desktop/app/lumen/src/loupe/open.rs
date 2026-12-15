@@ -418,6 +418,16 @@ impl FakeLoupeOpen {
             .map(|(_, g)| g)
     }
 
+    /// Generation des letzten Auftrags, der `id` an irgendeiner Stelle des
+    /// Fensters enthaelt (Vergleich: beide Bilder im selben Auftrag).
+    pub fn generation_in_window(&self, id: i64) -> Option<u64> {
+        self.requests()
+            .into_iter()
+            .rev()
+            .find(|(w, _)| w.iter().flatten().any(|e| e.0 == id))
+            .map(|(_, g)| g)
+    }
+
     pub fn push(&self, e: LoupeOpenEvent) {
         self.z().events.push(e);
     }

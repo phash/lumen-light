@@ -3,7 +3,10 @@
 //! (`tick_loupe`); `draw_loupe`, Kachel-Aktionen und `dispatch` merken sich
 //! nur eine `LoupeReq`. Task 5: Fenster mit Nachbarn (`loupe_sync`),
 //! Vorab-Entwickeln (`loupe_prefetch`), Rauschmodell aus `Full`. Task 6:
-//! 1:1-Zoom (`loupe_zoom_tick`, Kachel ueber `RenderSlot::Tile`).
+//! 1:1-Zoom (`loupe_zoom_tick`, Kachel ueber `RenderSlot::Tile`). Task 7:
+//! der Vergleich (`compare_app`) teilt Decode, Upload, Vorschaubild-Lesen
+//! und Edit-Lesen; die Wege hier finden seine Bilder ueber
+//! `overlay_image_mut`.
 
 use std::sync::Arc;
 
@@ -21,6 +24,7 @@ use lumen_gpu::{DevelopParams, RenderRef, denoise_active, output_size, source_wi
 use super::LumenApp;
 use crate::catalog_bridge::thumb_io::ThumbIo;
 use crate::clock::Millis;
+use crate::loupe::compare::CompareView;
 use crate::loupe::open::WindowEntry;
 use crate::loupe::prefetch;
 use crate::loupe::ui::{self as loupe_ui, LoupeAction, LoupeModel, ZoomModel};
@@ -48,6 +52,43 @@ const LOUPE_SLOTS: [RenderSlot; 4] = [
     RenderSlot::Loupe(2),
     RenderSlot::Tile,
 ];
+
+/// Bild mit dieser ID in der offenen Lupe bzw. im offenen Vergleich (es ist
+/// hoechstens eins von beiden offen). Ueber die Felder statt `&mut self`,
+/// damit der Renderer daneben ausleihbar bleibt.
+pub(super) fn overlay_image_mut<'a>(
+    loupe: &'a mut Option<LoupeView>,
+    compare: &'a mut Option<CompareView>,
+    id: i64,
+) -> Option<&'a mut LoupeImage> {
+    match (loupe.as_mut(), compare.as_mut()) {
+        (Some(v), _) => v.image_mut(id),
+        (None, Some(c)) => c.image_mut(id),
+        (None, None) => None,
+    }
+}
+
+/// Sofortbild aus der eingebetteten Vorschau des Decodes.
+pub(super) fn embedded_instant(
+    ctx: &egui::Context,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Instant {
+    let tex = ctx.load_texture(
+        "lumen-loupe-embedded",
+        egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], rgba),
+        egui::TextureOptions::LINEAR,
+    );
+    Instant {
+        tex,
+        size: [width, height],
+        source: InstantSource::Embedded,
+        kind: None,
+        edit_hash: None,
+        is_1600: false,
+    }
+}
 
 impl<R: Renderer> LumenApp<R> {
     /// Ist die Lupe offen?
@@ -78,7 +119,7 @@ impl<R: Renderer> LumenApp<R> {
     /// Lupe auf `id` oeffnen (Knopf, Doppelklick, Befehl). Gibt die
     /// GPU-Mittel des Editors frei (Spec „Speicherbudget“).
     pub fn open_loupe(&mut self, id: ImageId, from: OpenedFrom) {
-        if self.loupe.is_some() || self.catalog.is_none() {
+        if self.loupe.is_some() || self.compare.is_some() || self.catalog.is_none() {
             return;
         }
         let ids: Vec<i64> = self.library.ids().iter().map(|i| i.0).collect();
@@ -86,14 +127,7 @@ impl<R: Renderer> LumenApp<R> {
             return;
         };
         self.library.set_active(id);
-        if !self.editor_gpu_released {
-            self.renderer.release_editor_gpu();
-            self.editor_gpu_released = true;
-            self.last_render = None;
-            if let Some(s) = self.session.as_mut() {
-                s.proxy_installed = false;
-            }
-        }
+        self.release_editor_gpu_for_overlay();
         let now = self.clock.now();
         // Platzhalter-Eintrag: `loupe_show` legt das aktuelle Bild mit
         // eigener Generation an (ID 0 gibt es im Katalog nicht).
@@ -106,6 +140,20 @@ impl<R: Renderer> LumenApp<R> {
         self.loupe_sent = None;
         self.loupe_thumb_log.clear();
         self.loupe_show();
+    }
+
+    /// GPU-Mittel des Editors freigeben, solange Lupe oder Vergleich offen
+    /// sind (Spec „Speicherbudget“); der Neuaufbau folgt beim Wechsel in den
+    /// Editor (`rebuild_editor_gpu`).
+    pub(super) fn release_editor_gpu_for_overlay(&mut self) {
+        if !self.editor_gpu_released {
+            self.renderer.release_editor_gpu();
+            self.editor_gpu_released = true;
+            self.last_render = None;
+            if let Some(s) = self.session.as_mut() {
+                s.proxy_installed = false;
+            }
+        }
     }
 
     /// Lupe schliessen; Fokus auf das zuletzt gezeigte Bild
@@ -276,7 +324,7 @@ impl<R: Renderer> LumenApp<R> {
 
     /// Neues Bild im Fenster: Sofortbild aus der Kachel-LRU, Lesezugriff in
     /// Lupengroesse, Zeile (sonst nachladen), Edit.
-    fn loupe_new_image(&mut self, id: i64) {
+    pub(super) fn loupe_new_image(&mut self, id: i64) {
         let iid = ImageId(id);
         // Sofortbild a: Kachel-Textur der Bibliothek (nicht die grauen
         // abgelehnter Bilder, H2c).
@@ -293,7 +341,7 @@ impl<R: Renderer> LumenApp<R> {
                 edit_hash: t.edit_hash,
                 is_1600: t.is_1600,
             });
-        if let Some(i) = self.loupe.as_mut().and_then(|v| v.image_mut(id)) {
+        if let Some(i) = overlay_image_mut(&mut self.loupe, &mut self.compare, id) {
             i.instant = kachel;
         }
         // Sofortbild b: eigener Lesezugriff in Lupengroesse (aktuelles Bild
@@ -323,11 +371,11 @@ impl<R: Renderer> LumenApp<R> {
 
     /// Zeile eines Fensterbildes ist da: Erreichbarkeit und Edit-Auftrag
     /// (der Decode-Auftrag folgt mit `loupe_request_window`).
-    fn loupe_row(&mut self, row: ImageRow) {
+    pub(super) fn loupe_row(&mut self, row: ImageRow) {
         let reach = self.loupe_reach(&row);
         let req = self.library.next_req();
         let id = row.id;
-        let Some(i) = self.loupe.as_mut().and_then(|v| v.image_mut(id.0)) else {
+        let Some(i) = overlay_image_mut(&mut self.loupe, &mut self.compare, id.0) else {
             return;
         };
         i.reach = reach;
@@ -378,7 +426,7 @@ impl<R: Renderer> LumenApp<R> {
     }
 
     /// Wie `availability` des Editors, als Zustand der Lupe.
-    fn loupe_reach(&self, row: &ImageRow) -> Reach {
+    pub(super) fn loupe_reach(&self, row: &ImageRow) -> Reach {
         let vol = self
             .library
             .volumes()
@@ -398,7 +446,7 @@ impl<R: Renderer> LumenApp<R> {
     /// Eingabe in der Lupe (Blaettern, Meta): `AppEvent::Interaction`, der
     /// GPU-Scheduler pausiert den Hintergrund 250 ms (Spec „GPU und
     /// Hintergrundarbeit“).
-    fn loupe_interaction(&mut self) {
+    pub(super) fn loupe_interaction(&mut self) {
         let now = self.clock.now();
         self.events.emit(crate::events::AppEvent::Interaction(now));
         // `on_edit_change(_, false)` meldet nur die Interaktion an den
@@ -474,9 +522,13 @@ impl<R: Renderer> LumenApp<R> {
     /// Antwort auf `read_edit` (Lesethread des Katalogs), fuer jedes Bild
     /// des Fensters.
     pub(super) fn on_loupe_edit_read(&mut self, req: u64, row: Option<Box<EditRow>>) {
-        if let Some(v) = self.loupe.as_mut()
-            && let Some(i) = v.images_mut().find(|i| i.edit == EditWait::Waiting(req))
-        {
+        let warten = EditWait::Waiting(req);
+        let bild = match (self.loupe.as_mut(), self.compare.as_mut()) {
+            (Some(v), _) => v.images_mut().find(|i| i.edit == warten),
+            (None, Some(c)) => c.images.iter_mut().find(|i| i.edit == warten),
+            (None, None) => None,
+        };
+        if let Some(i) = bild {
             i.edit = EditWait::Loaded(row);
         }
     }
@@ -486,12 +538,18 @@ impl<R: Renderer> LumenApp<R> {
     /// wie beim Editor-Decode (Spec „Speicherbudget“). Nachbar-Decodes
     /// zaehlen nicht.
     pub(super) fn loupe_foreground_decode(&self) -> bool {
-        self.loupe.as_ref().is_some_and(|v| {
-            v.row.is_some()
-                && matches!(v.reach, Reach::Ok { .. })
-                && !v.full_seen
-                && v.failed.is_none()
-        })
+        let laeuft = |i: &LoupeImage| {
+            i.row.is_some()
+                && matches!(i.reach, Reach::Ok { .. })
+                && !i.full_seen
+                && i.failed.is_none()
+        };
+        // Im Vergleich sind beide Bilder Vordergrund.
+        self.loupe.as_ref().is_some_and(|v| laeuft(&v.img))
+            || self
+                .compare
+                .as_ref()
+                .is_some_and(|c| c.images.iter().any(laeuft))
     }
 
     /// Diagnosezaehler der Lupe.
@@ -527,7 +585,7 @@ impl<R: Renderer> LumenApp<R> {
     /// Die GPU-Mittel des Editors neu aufbauen (Zurueckwechseln in den
     /// Editor nach der Lupe): Proxy der Sitzung ueber `lumen-loupe-prep`.
     pub(super) fn rebuild_editor_gpu(&mut self) {
-        if !self.editor_gpu_released || self.loupe.is_some() {
+        if !self.editor_gpu_released || self.loupe.is_some() || self.compare.is_some() {
             return;
         }
         let Some(s) = self.session.as_ref() else {
@@ -577,6 +635,10 @@ impl<R: Renderer> LumenApp<R> {
         self.loupe_stepped = false;
         self.take_loupe_reqs();
         self.loupe_prep_results();
+        if self.compare.is_some() {
+            self.tick_compare(ctx);
+            return;
+        }
         if self.loupe.is_none() {
             // Spaete Ereignisse abgebrochener Decodes freigeben.
             drop(self.loupe_open.poll());
@@ -658,7 +720,8 @@ impl<R: Renderer> LumenApp<R> {
                             .as_ref()
                             .is_some_and(|s| s.generation == generation)
                             && !self.editor_gpu_released
-                            && self.loupe.is_none();
+                            && self.loupe.is_none()
+                            && self.compare.is_none();
                         if passt {
                             // Gleicher Ablauf wie der Proxy aus
                             // `lumen-prepare`: Vorher-Seite neu, `clear_stale`,
@@ -674,10 +737,13 @@ impl<R: Renderer> LumenApp<R> {
                 self.loupe_tile_result(generation, r);
                 continue;
             }
-            let Some(v) = self.loupe.as_mut() else {
-                continue;
+            // Bild der Lupe bzw. des Vergleichs mit genau dieser Generation.
+            let bild = match (self.loupe.as_mut(), self.compare.as_mut()) {
+                (Some(v), _) => v.images_mut().find(|i| i.generation == generation),
+                (None, Some(c)) => c.images.iter_mut().find(|i| i.generation == generation),
+                (None, None) => None,
             };
-            let Some(i) = v.images_mut().find(|i| i.generation == generation) else {
+            let Some(i) = bild else {
                 continue;
             };
             match r {
@@ -802,22 +868,7 @@ impl<R: Renderer> LumenApp<R> {
                     ..
                 } => {
                     if i.instant.is_none() && width > 0 && height > 0 {
-                        let tex = ctx.load_texture(
-                            "lumen-loupe-embedded",
-                            egui::ColorImage::from_rgba_unmultiplied(
-                                [width as usize, height as usize],
-                                &rgba,
-                            ),
-                            egui::TextureOptions::LINEAR,
-                        );
-                        i.instant = Some(Instant {
-                            tex,
-                            size: [width, height],
-                            source: InstantSource::Embedded,
-                            kind: None,
-                            edit_hash: None,
-                            is_1600: false,
-                        });
+                        i.instant = Some(embedded_instant(ctx, width, height, &rgba));
                     }
                 }
                 LoupeOpenEvent::Editable { proxy, meta, .. } => {
@@ -907,12 +958,12 @@ impl<R: Renderer> LumenApp<R> {
 
     /// Vorschaubilder aus dem Cache in Lupengroesse (aktuelles Bild und
     /// Nachbarn); ersetzt das Sofortbild nur, wenn es groesser ist.
-    fn loupe_cache_thumbs(&mut self, ctx: &egui::Context) {
+    pub(super) fn loupe_cache_thumbs(&mut self, ctx: &egui::Context) {
         let Some(io) = &self.loupe_io else {
             return;
         };
         while let Some(l) = io.try_recv() {
-            let Some(i) = self.loupe.as_mut().and_then(|v| v.image_mut(l.id.0)) else {
+            let Some(i) = overlay_image_mut(&mut self.loupe, &mut self.compare, l.id.0) else {
                 continue;
             };
             if i.live {
@@ -947,7 +998,7 @@ impl<R: Renderer> LumenApp<R> {
     /// Edit-Stand eines Fensterbildes wie im Editor beim Laden
     /// (`apply_edit_state`: Klemmen, Spec-Autor 9) und die Parameter dazu;
     /// `None`, solange Zeile oder Edit fehlen.
-    fn loupe_stand(i: &LoupeImage) -> Option<(ImageEditState, DevelopParams)> {
+    pub(super) fn loupe_stand(i: &LoupeImage) -> Option<(ImageEditState, DevelopParams)> {
         let stand = i.edit_state()?;
         let mut st = EditorState::new();
         st.apply_edit_state(stand);
@@ -959,7 +1010,11 @@ impl<R: Renderer> LumenApp<R> {
     /// Muss das Bild (neu) entwickelt werden? Neuer Stand, oder das volle
     /// Rauschmodell kam nach einem Render mit Entrauschen (ohne Entrauschen
     /// bleibt es beim ersten Render).
-    fn loupe_needs_render(i: &LoupeImage, stand: &ImageEditState, p: &DevelopParams) -> bool {
+    pub(super) fn loupe_needs_render(
+        i: &LoupeImage,
+        stand: &ImageEditState,
+        p: &DevelopParams,
+    ) -> bool {
         i.rendered.as_ref() != Some(stand)
             || (i.noise_full && !i.rendered_full_noise && denoise_active(&p.adjustments))
     }
@@ -1204,6 +1259,9 @@ impl<R: Renderer> LumenApp<R> {
     pub(super) fn loupe_device_lost(&mut self) {
         if self.loupe.is_some() {
             self.close_loupe(false);
+        }
+        if self.compare.is_some() {
+            self.close_compare(false);
         }
     }
 
@@ -1532,6 +1590,7 @@ impl<R: Renderer> LumenApp<R> {
                 let an = !self.settings.library.auto_advance;
                 self.update_settings(|s| s.library.auto_advance = an);
             }
+            cmd::COMPARE_CLOSE => self.close_compare(true),
             _ => {}
         }
     }
@@ -1689,8 +1748,11 @@ impl<R: Renderer> LumenApp<R> {
                     LoupeReq::Tile(id, double) => self.loupe_from_tile(id, double),
                     LoupeReq::EnterEditor => {
                         self.close_loupe(false);
+                        self.close_compare(false);
                         self.rebuild_editor_gpu();
                     }
+                    LoupeReq::CompareOpen(t) => self.open_compare(t),
+                    LoupeReq::CompareAction(a) => self.on_compare_action(a),
                 }
             }
         }

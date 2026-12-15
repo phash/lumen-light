@@ -90,6 +90,9 @@ const LUPE: [&str; 6] = [
     cmd::LIBRARY_AUTO_ADVANCE,
 ];
 
+/// Vergleich (N7 Task 7).
+const VERGLEICH: [&str; 2] = [cmd::LIBRARY_COMPARE_OPEN, cmd::COMPARE_CLOSE];
+
 /// Die N4-Befehle (Spec „Tastenbelegung“): ID, Titel, Menue.
 const N4: [(&str, &str, Option<&str>); 6] = [
     (
@@ -132,6 +135,7 @@ fn env(selection: u32, editable: bool) -> CommandEnv {
         surface: Default::default(),
         loupe_target: false,
         loupe_can_zoom: false,
+        pair: false,
     }
 }
 
@@ -159,6 +163,7 @@ fn alle_builtins_registriert() {
         .chain(MENU_BIBLIOTHEK.iter())
         .chain([cmd::LIBRARY_TOGGLE_XMP_WRITE].iter())
         .chain(LUPE.iter())
+        .chain(VERGLEICH.iter())
         .copied()
         .collect();
     for id in MENU_BIBLIOTHEK {
@@ -637,4 +642,52 @@ fn lupen_befehle_nur_mit_ziel_bzw_in_der_lupe() {
         !bus.is_enabled(cmd::LOUPE_ZOOM_TOGGLE, &ohne_lupe),
         "ohne Lupe"
     );
+}
+
+#[test]
+fn vergleich_befehle_ohne_menue() {
+    let bus = CommandBus::builtin();
+    let auf = bus.get(cmd::LIBRARY_COMPARE_OPEN).unwrap();
+    assert_eq!(auf.title, "Vergleichen");
+    assert_eq!(auf.menu_path, None);
+    assert_eq!(auf.context, CommandContext::Library);
+    let zu = bus.get(cmd::COMPARE_CLOSE).unwrap();
+    assert_eq!(zu.title, "Vergleich schließen");
+    assert_eq!(zu.context, CommandContext::Global);
+    let bibliothek = CommandEnv {
+        editor: false,
+        library: true,
+        ..env(0, false)
+    };
+    // Ohne Paar an: der Befehl sagt dann an (Taste C).
+    assert!(bus.is_enabled(cmd::LIBRARY_COMPARE_OPEN, &bibliothek));
+    assert!(bus.is_enabled(
+        cmd::LIBRARY_COMPARE_OPEN,
+        &CommandEnv {
+            pair: true,
+            ..bibliothek
+        }
+    ));
+    assert!(
+        !bus.is_enabled(cmd::LIBRARY_COMPARE_OPEN, &env(0, false)),
+        "Editor"
+    );
+    assert!(!bus.is_enabled(cmd::COMPARE_CLOSE, &bibliothek));
+    for ebene in [
+        Overlay::Compare,
+        Overlay::Loupe { zoomed: false },
+        Overlay::Dialog,
+    ] {
+        let e = CommandEnv {
+            surface: ebene,
+            pair: true,
+            ..bibliothek
+        };
+        assert!(!bus.is_enabled(cmd::LIBRARY_COMPARE_OPEN, &e), "{ebene:?}");
+        assert_eq!(
+            bus.is_enabled(cmd::COMPARE_CLOSE, &e),
+            ebene == Overlay::Compare,
+            "{ebene:?}"
+        );
+    }
 }

@@ -128,6 +128,10 @@ pub fn tile_frame(
             shift: m.shift,
         });
     }
+    // Slot „Weitere Aktionen“ (N7, leer bis N11: kein Kontextmenue).
+    if let Some(c) = super::more_actions::tile_menu(&r) {
+        out.push(TileAction::Command(f.id, c));
+    }
     let p = ui.painter();
     let grund = if f.selected {
         theme::STONE_800

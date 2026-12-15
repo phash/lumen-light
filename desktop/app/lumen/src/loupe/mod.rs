@@ -8,11 +8,13 @@
 //! - `prefetch`: Fenster, Vorab-Entwickeln der Nachbarn (Regeln, Konstanten).
 //! - `ui`: Zeichnen (nur Zeichnen, Aktionen gehen an `logic()` zurueck).
 //! - `zoom`: nativer 1:1-Zoom (Lage, Kachel-Schluessel, Zustand; Task 6).
-//! - `app`: Verdrahtung in `LumenApp` (Teilmodul von `app`).
+//! - `compare`: Vergleich zweier Bilder mit denselben Bildquellen (Task 7).
+//! - `app`, `compare_app`: Verdrahtung in `LumenApp` (Teilmodule von `app`).
 //!
 //! Die reine Zustandslogik (Blaettern, verlorenes Bild, Auto-Weiter) liegt
 //! in `lumen_core::library::loupe`.
 
+pub mod compare;
 pub mod open;
 pub mod prefetch;
 pub mod prep;
@@ -50,9 +52,15 @@ pub enum LoupeReq {
     Action(ui::LoupeAction),
     /// Kachel- bzw. Zeilenaktion „Lupe“; `true` = Doppelklick.
     Tile(lumen_catalog::ImageId, bool),
-    /// Wechsel in den Editor (`set_view`): offene Lupe schliessen (ohne
-    /// Fokus-Rueckgabe), GPU-Mittel des Editors neu aufbauen.
+    /// Wechsel in den Editor (`set_view`): offene Lupe bzw. offenen
+    /// Vergleich schliessen (ohne Fokus-Rueckgabe), GPU-Mittel des Editors
+    /// neu aufbauen.
     EnterEditor,
+    /// `builtin.library.compare_open` (Task 7): Vergleich oeffnen bzw. ohne
+    /// Paar ansagen.
+    CompareOpen(compare::CompareTrigger),
+    /// Aktion aus dem Vergleichs-Frame.
+    CompareAction(crate::ui::library_compare::CompareAction),
 }
 
 /// Platz des aktuellen Bildes; die Nachbarn liegen in `NEIGHBOR_SLOTS`,

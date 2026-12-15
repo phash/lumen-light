@@ -46,6 +46,9 @@ pub enum TileAction {
     ConfirmRemove(ImageId),
     /// Bestaetigung abgebrochen (Fokus zurueck auf `image-delete-{id}`).
     CancelRemove(ImageId),
+    /// Eintrag „Weitere Aktionen“ im Kontextmenue (N7-Slot, Plugins ab N11):
+    /// Bild aktiv, dann der Befehl ueber den `CommandBus`.
+    Command(ImageId, &'static str),
 }
 
 /// Art eines Abzeichens (bestimmt die Farben).

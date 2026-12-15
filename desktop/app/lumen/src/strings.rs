@@ -885,4 +885,23 @@ ui_strings! {
     LOUPE_ZOOM_MISSING = "Datei fehlt – 1:1 der Vorschau";
     /// `loupe-zoom-hint`: auch die Kachel ohne Erweiterung passt nicht.
     LOUPE_ZOOM_OOM = "Zu wenig Grafikspeicher für 1:1 – Vorschau vergrößert";
+
+    // ----- N7 Vergleich (Task 7, `CompareView.tsx`, `Library.tsx`) -----
+    /// Knopf `compare-open` und Name des Befehls `builtin.library.compare_open`.
+    COMPARE_OPEN = "Vergleichen";
+    /// Titel von `compare-open` mit Paar.
+    COMPARE_OPEN_TITLE = "Die zwei ausgewählten Bilder vergleichen (C)";
+    /// Titel von `compare-open` ohne Paar (aus).
+    COMPARE_OPEN_NEED_PAIR = "Genau zwei Bilder auswählen";
+    /// Ansage, wenn der Befehl ohne Paar kommt (Taste C).
+    COMPARE_NEED_TWO = "Zum Vergleichen genau zwei Bilder auswählen";
+    /// `compare-title`.
+    COMPARE_TITLE = "Vergleich";
+    /// `compare-close` und Name des Befehls `builtin.compare.close`.
+    COMPARE_CLOSE = "Vergleich schließen";
+    /// Tooltip von `compare-close` (Web `title`).
+    COMPARE_CLOSE_TOOLTIP = "Schließen (Esc)";
+    /// Slot „Weitere Aktionen“ in Auswahlleiste und Kachel-Kontextmenü
+    /// (Plugin-Bibliotheksaktionen, leer bis N11).
+    MORE_ACTIONS = "Weitere Aktionen";
 }

@@ -14,6 +14,7 @@ pub mod export_dialog;
 pub mod help;
 pub mod histogram;
 pub mod ids;
+pub mod library_compare;
 pub mod mask_list;
 pub mod menubar;
 pub mod overlay;

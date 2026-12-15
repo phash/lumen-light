@@ -262,6 +262,7 @@ fn widgets_zeichnen(ui: &mut egui::Ui) {
         surface: Default::default(),
         loupe_target: false,
         loupe_can_zoom: false,
+        pair: false,
     };
     let verlauf = ui::HistoryAvail {
         can_undo: true,

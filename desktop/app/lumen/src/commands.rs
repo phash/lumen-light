@@ -92,6 +92,11 @@ pub struct CommandEnv {
     /// `loupe_target`, Task 4; ein Host-Bezeichner wuerde einen
     /// Plugin-Parameternamen reservieren).
     pub loupe_can_zoom: bool,
+    /// Genau zwei Bilder der Ergebnisliste ausgewaehlt (`compare_pair`,
+    /// Knopf `compare-open`). `builtin.library.compare_open` bleibt auch
+    /// ohne Paar an (Taste C sagt dann an). Nicht Teil von `EvalEnv`
+    /// (Controller-Ruling N7: Freigabe prueft die App).
+    pub pair: bool,
 }
 
 impl CommandEnv {
@@ -623,6 +628,31 @@ impl CommandBus {
             })
             .expect("eingebaute Befehle sind eindeutig");
         }
+        // Vergleich (N7 Task 7): ohne Menue (Web: Knopf `compare-open`,
+        // Taste C ab Task 8).
+        for (id, title, context) in [
+            (
+                cmd::LIBRARY_COMPARE_OPEN,
+                strings::COMPARE_OPEN,
+                CommandContext::Library,
+            ),
+            (
+                cmd::COMPARE_CLOSE,
+                strings::COMPARE_CLOSE,
+                CommandContext::Global,
+            ),
+        ] {
+            bus.register(Command {
+                id,
+                title,
+                menu_path: None,
+                context,
+                enabled_when: None,
+                needs_editable: false,
+                source: CommandSource::Builtin,
+            })
+            .expect("eingebaute Befehle sind eindeutig");
+        }
         // Menue „Bibliothek“ (Plan N6 Task 19): Haekchen „Bewertungen in XMP
         // schreiben“; eine Einstellung, darum auch ausserhalb der Bibliothek.
         bus.register(Command {
@@ -722,6 +752,14 @@ impl CommandBus {
             && !matches!(env.surface, Overlay::Loupe { zoomed: true })
             && !(matches!(env.surface, Overlay::Loupe { .. }) && env.loupe_can_zoom)
         {
+            return false;
+        }
+        // Vergleich (Task 7): Oeffnen nur ohne andere Ebene (ohne Paar sagt
+        // der Befehl an), Schliessen nur im Vergleich.
+        if c.id == cmd::LIBRARY_COMPARE_OPEN && env.surface != Overlay::None {
+            return false;
+        }
+        if c.id == cmd::COMPARE_CLOSE && env.surface != Overlay::Compare {
             return false;
         }
         if c.source == CommandSource::Builtin

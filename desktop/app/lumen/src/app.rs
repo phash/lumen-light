@@ -630,6 +630,14 @@ pub struct LumenApp<R: Renderer> {
     loupe_reqs: Vec<crate::loupe::LoupeReq>,
     /// Was der letzte Frame im 1:1-Zoom gezeichnet hat (Tests, Diagnose).
     loupe_zoom_drawn: Option<crate::loupe::zoom::ZoomDrawn>,
+    /// Offener Vergleich zweier Bilder (N7 Task 7); nie zugleich mit der
+    /// Lupe.
+    compare: Option<crate::loupe::compare::CompareView>,
+    /// Farblabel-Menues der beiden Vergleichsbilder.
+    compare_pickers: [PickerState; 2],
+    /// Ausloeser des naechsten `builtin.library.compare_open` (Knopf
+    /// `compare-open`); `None` = Befehl (Taste, Menue).
+    compare_trigger: Option<crate::loupe::compare::CompareTrigger>,
 }
 
 /// Ein im Editor geoeffnetes Katalog-Bild.
@@ -908,6 +916,9 @@ impl<R: Renderer> LumenApp<R> {
             loupe_counters: crate::diag::LoupeCounters::default(),
             loupe_reqs: Vec::new(),
             loupe_zoom_drawn: None,
+            compare: None,
+            compare_pickers: Default::default(),
+            compare_trigger: None,
             editor_gpu_released: false,
         };
         if defekt {
@@ -1019,6 +1030,9 @@ impl<R: Renderer> LumenApp<R> {
                 && self.library.is_open()
                 && self.loupe_target().is_some(),
             loupe_can_zoom: self.loupe_can_zoom(),
+            pair: self.view == MainView::Library
+                && self.library.is_open()
+                && self.compare_pair_ids().is_some(),
         }
     }
 
@@ -1029,6 +1043,8 @@ impl<R: Renderer> LumenApp<R> {
             Overlay::Loupe {
                 zoomed: v.state.zoom.is_some(),
             }
+        } else if self.compare.is_some() {
+            Overlay::Compare
         } else if self.modal_open() {
             Overlay::Dialog
         } else {
@@ -1075,7 +1091,17 @@ impl<R: Renderer> LumenApp<R> {
             | cmd::LOUPE_NEXT
             | cmd::LOUPE_CLOSE
             | cmd::LOUPE_ZOOM_TOGGLE
-            | cmd::LIBRARY_AUTO_ADVANCE => self.loupe_reqs.push(crate::loupe::LoupeReq::Command(c)),
+            | cmd::LIBRARY_AUTO_ADVANCE
+            | cmd::COMPARE_CLOSE => self.loupe_reqs.push(crate::loupe::LoupeReq::Command(c)),
+            // Vergleich (N7 Task 7): Ausloeser merken (Fokus-Rueckgabe),
+            // ohne Paar sagt `open_compare` nur an.
+            cmd::LIBRARY_COMPARE_OPEN => {
+                let t = self
+                    .compare_trigger
+                    .take()
+                    .unwrap_or(crate::loupe::compare::CompareTrigger::Command);
+                self.loupe_reqs.push(crate::loupe::LoupeReq::CompareOpen(t));
+            }
             cmd::LIBRARY_OPEN_EDITOR => {
                 if let Some(id) = self.library_target() {
                     self.library.request_open(id);
@@ -1138,6 +1164,11 @@ impl<R: Renderer> LumenApp<R> {
             cmd::ESCAPE if self.loupe.is_some() => self
                 .loupe_reqs
                 .push(crate::loupe::LoupeReq::Command(cmd::LOUPE_CLOSE)),
+            // Vergleich: Esc schliesst (offenes Farblabel-Menue schliesst
+            // egui vorher selbst, `EscStep::ClosePopup`).
+            cmd::ESCAPE if self.compare.is_some() => self
+                .loupe_reqs
+                .push(crate::loupe::LoupeReq::Command(cmd::COMPARE_CLOSE)),
             cmd::ESCAPE
                 if self.view == MainView::Library
                     && !self.modal_open()
@@ -1230,6 +1261,7 @@ impl<R: Renderer> LumenApp<R> {
     /// Dialog „Katalog beschädigt“.
     pub fn modal_open(&self) -> bool {
         self.loupe.is_some()
+            || self.compare.is_some()
             || self.help_open
             || self.about_open
             || self.quit.dialog().is_some()
@@ -1346,6 +1378,10 @@ impl<R: Renderer> LumenApp<R> {
                 }
                 self.remove_images(vec![id]);
                 self.library.request_widget_focus(ziel);
+            }
+            TileAction::Command(id, c) => {
+                self.library.set_active(id);
+                self.dispatch(c);
             }
             TileAction::CancelRemove(id) => {
                 self.library.set_confirm_delete(None);
@@ -1714,6 +1750,10 @@ impl<R: Renderer> LumenApp<R> {
             }
             BatchAction::Export => {
                 self.dispatch(cmd::FILE_EXPORT);
+            }
+            BatchAction::Compare => self.compare_from_button(),
+            BatchAction::Command(c) => {
+                self.dispatch(c);
             }
         }
     }
@@ -6299,7 +6339,9 @@ impl<R: Renderer> LumenApp<R> {
         let mut zustand = None;
         let mut karte = None;
         let card_prompt = self.settings.import.card_prompt;
-        let lupe_offen = self.loupe.is_some();
+        // Lupe oder Vergleich: die Ansage-Region liegt im Dialog.
+        let lupe_offen = self.loupe.is_some() || self.compare.is_some();
+        let paar = self.command_env().pair;
         let mut filter = None;
         let mut stapel = None;
         let now = self.clock.now();
@@ -6432,7 +6474,7 @@ impl<R: Renderer> LumenApp<R> {
                                     .max_rect(rect)
                                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
                             );
-                            stapel = batch_bar::show(&mut zeile, n, c, &mut lib.batch_picker);
+                            stapel = batch_bar::show(&mut zeile, n, c, &mut lib.batch_picker, paar);
                         }
                         if let Some(h) = lib.hidden_notice() {
                             states::hidden_notice(ui, h);
@@ -6540,6 +6582,7 @@ impl<R: Renderer> LumenApp<R> {
             self.on_page_action(a);
         }
         self.draw_loupe(ui.ctx());
+        self.draw_compare(ui.ctx());
         self.draw_dialogs(ui);
         self.draw_library_dialog(ui.ctx());
     }
@@ -6832,5 +6875,7 @@ impl<R: Renderer> LumenApp<R> {
 
 // Lupe (N7 Task 4): Verdrahtung in eigener Datei, braucht die privaten
 // Felder von `LumenApp`.
+#[path = "loupe/compare_app.rs"]
+mod compare_app;
 #[path = "loupe/app.rs"]
 mod loupe_app;

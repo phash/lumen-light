@@ -304,6 +304,15 @@ const LUPE: &[&str] = &[
     ids::LOUPE_ZOOM_LOADING,
 ];
 
+/// N7 Vergleich: Szenario `tests/compare.rs` `testids_vollstaendig` (Task 7).
+const VERGLEICH: &[&str] = &[
+    ids::COMPARE,
+    ids::COMPARE_DIALOG,
+    ids::COMPARE_TITLE,
+    ids::COMPARE_CLOSE,
+    ids::COMPARE_OPEN,
+];
+
 #[test]
 fn ids_vollstaendig_abgedeckt() {
     let mut abgedeckt: BTreeSet<&str> = BTreeSet::new();
@@ -340,6 +349,7 @@ fn ids_vollstaendig_abgedeckt() {
         XMP,
         EXPORT,
         LUPE,
+        VERGLEICH,
     ] {
         for id in liste {
             assert!(abgedeckt.insert(id), "{id} doppelt in den Szenarien");

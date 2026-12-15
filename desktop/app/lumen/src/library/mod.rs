@@ -5,7 +5,8 @@
 //! `navigation`, `anchor`) seit Task 14. Task 15: Filter-, Quellen-,
 //! Stapel- und Jobleiste (`filter_bar`, `sources`, `batch_bar`, `job_bar`),
 //! Zustaende (`states`), Entfernen (`remove`), Ordner-Import (`import_ui`).
-//! Task 17: Kamera-Import (`card_dialog`).
+//! Task 17: Kamera-Import (`card_dialog`). N7: Slot „Weitere Aktionen“
+//! (`more_actions`).
 
 pub mod anchor;
 pub mod batch_bar;
@@ -16,6 +17,7 @@ pub mod import_ui;
 pub mod job_bar;
 pub mod list;
 pub mod meta_controls;
+pub mod more_actions;
 pub mod navigation;
 pub mod pages;
 pub mod remove;
