@@ -498,6 +498,8 @@ fn werkzeugleiste_n4_modell() {
         loupe_can_zoom: false,
         pair: false,
         has_presets: false,
+        catalog: false,
+        loaded_preset: false,
     };
     let modell = |e: CommandEnv, crop: bool| {
         ToolbarModel::new(

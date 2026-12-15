@@ -8,7 +8,8 @@
 //! Kachelgroesse, Quelle, `[library.filter]` als `filter_to_pairs` ohne
 //! Standardwerte), `[import]` (Fotowurzel, Karten-Banner, XMP schreiben,
 //! Sprache der Labelnamen), `[cache]` (1600er-Grenze). N8: `[export]`
-//! (zuletzt benutzte Export-Werte, Spec N8 „Dialog“). Unbekannte Schluessel
+//! (zuletzt benutzte Export-Werte, Spec N8 „Dialog“). N7: `[presets]`
+//! `last_dir` (letzter Ordner der YAML-Dialoge). Unbekannte Schluessel
 //! bleiben erhalten (privater `toml::Table`, auch in den N6-Tabellen). Eine defekte Datei (kein TOML, oder ein bekannter Schluessel
 //! mit falschem Typ) ergibt Standardwerte plus Warnung fuer stderr; das
 //! naechste Schreiben ersetzt sie (vorher Kopie nach `settings.toml.bak`,
@@ -60,6 +61,8 @@ const KEY_SIZE: &str = "size";
 const KEY_META: &str = "meta";
 const KEY_TARGET: &str = "target";
 const KEY_FOLDER: &str = "folder";
+const KEY_PRESETS: &str = "presets";
+const KEY_LAST_DIR: &str = "last_dir";
 /// Standard der 1600er-Grenze in MB.
 pub const THUMBS_1600_MAX_MB_DEFAULT: u64 = 2_048;
 /// Ordner unter dem Bilder-Ordner fuer den Kamera-Import (A11).
@@ -379,6 +382,34 @@ impl ExportSettings {
     }
 }
 
+/// `[presets]` (N7 Task 13): letzter Ordner der YAML-Dialoge.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PresetSettings {
+    pub last_dir: Option<PathBuf>,
+    extra: toml::Table,
+}
+
+impl PresetSettings {
+    fn from_table(mut t: toml::Table) -> Result<PresetSettings, String> {
+        let mut s = PresetSettings::default();
+        if let Some(v) = take_str(&mut t, KEY_PRESETS, KEY_LAST_DIR)? {
+            s.last_dir = (!v.is_empty()).then(|| PathBuf::from(v));
+        }
+        s.extra = t;
+        Ok(s)
+    }
+
+    /// Tabelle; ein Pfad ohne gueltiges UTF-8 faellt weg (wie
+    /// `last_folder`).
+    fn to_table(&self) -> toml::Table {
+        let mut t = self.extra.clone();
+        if let Some(p) = self.last_dir.as_deref().and_then(Path::to_str) {
+            t.insert(KEY_LAST_DIR.into(), p.into());
+        }
+        t
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub single_key_shortcuts: bool,
@@ -388,6 +419,7 @@ pub struct Settings {
     pub import: ImportSettings,
     pub cache: CacheSettings,
     pub export: ExportSettings,
+    pub presets: PresetSettings,
     /// Unbekannte Schluessel, unveraendert zurueckgeschrieben.
     extra: toml::Table,
 }
@@ -402,6 +434,7 @@ impl Default for Settings {
             import: ImportSettings::default(),
             cache: CacheSettings::default(),
             export: ExportSettings::default(),
+            presets: PresetSettings::default(),
             extra: toml::Table::new(),
         }
     }
@@ -708,6 +741,7 @@ impl Settings {
         s.import = ImportSettings::from_table(take_table(&mut extra, KEY_IMPORT)?)?;
         s.cache = CacheSettings::from_table(take_table(&mut extra, KEY_CACHE)?)?;
         s.export = ExportSettings::from_table(take_table(&mut extra, KEY_EXPORT)?)?;
+        s.presets = PresetSettings::from_table(take_table(&mut extra, KEY_PRESETS)?)?;
         s.extra = extra;
         Ok(s)
     }
@@ -745,6 +779,10 @@ impl Settings {
             KEY_EXPORT.into(),
             toml::Value::Table(self.export.to_table()),
         );
+        let presets = self.presets.to_table();
+        if !presets.is_empty() {
+            t.insert(KEY_PRESETS.into(), toml::Value::Table(presets));
+        }
         toml::to_string(&t).unwrap_or_default()
     }
 

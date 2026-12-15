@@ -11,7 +11,7 @@ use lumen::ui::{self, HistoryAvail, Menu, MenuModel};
 use lumen_core::editor::keys::{Overlay, cmd};
 
 /// Alle `cmd`-Konstanten (lumen-core, Builder-Ruling 6).
-const ALLE: [&str; 36] = [
+const ALLE: [&str; 38] = [
     cmd::ESCAPE,
     cmd::EDIT_RESET_ALL,
     cmd::VIEW_BYPASS_ON,
@@ -53,6 +53,9 @@ const ALLE: [&str; 36] = [
     cmd::FILE_EXPORT,
     // N7 Task 12: „Presets → Presets verwalten …“ (Taste P).
     cmd::PRESETS_OPEN,
+    // N7 Task 13: „Presets → Profil importieren …“ / „Als YAML exportieren …“.
+    cmd::PRESETS_IMPORT_YAML,
+    cmd::PRESETS_EXPORT_YAML,
 ];
 
 /// Menue „Bibliothek“ (Plan N6 Task 15/20): Kontext Bibliothek.
@@ -147,6 +150,8 @@ fn env(selection: u32, editable: bool) -> CommandEnv {
         loupe_can_zoom: false,
         pair: false,
         has_presets: false,
+        catalog: false,
+        loaded_preset: false,
     }
 }
 
@@ -224,6 +229,42 @@ fn alle_builtins_registriert() {
         &CommandEnv {
             has_presets: true,
             ..bild
+        }
+    ));
+    // YAML (N7 Task 13): Import global mit Katalog (auch Bibliothek),
+    // Export im Editor mit geladenem Preset.
+    let i = bus.get(cmd::PRESETS_IMPORT_YAML).unwrap();
+    assert_eq!(i.context, CommandContext::Global);
+    assert_eq!(i.menu_path, Some(strings::MENU_PRESETS));
+    assert!(!bus.is_enabled(cmd::PRESETS_IMPORT_YAML, &ohne));
+    let bib = CommandEnv {
+        editor: false,
+        library: true,
+        catalog: true,
+        ..ohne
+    };
+    assert!(bus.is_enabled(cmd::PRESETS_IMPORT_YAML, &bib));
+    let x = bus.get(cmd::PRESETS_EXPORT_YAML).unwrap();
+    assert_eq!(x.context, CommandContext::Editor);
+    assert_eq!(x.menu_path, Some(strings::MENU_PRESETS));
+    let mit_katalog = CommandEnv {
+        catalog: true,
+        ..bild
+    };
+    assert!(!bus.is_enabled(cmd::PRESETS_EXPORT_YAML, &mit_katalog));
+    assert!(bus.is_enabled(
+        cmd::PRESETS_EXPORT_YAML,
+        &CommandEnv {
+            loaded_preset: true,
+            ..mit_katalog
+        }
+    ));
+    assert!(!bus.is_enabled(
+        cmd::PRESETS_EXPORT_YAML,
+        &CommandEnv {
+            loaded_preset: true,
+            catalog: true,
+            ..bib
         }
     ));
     // Schaerfe (N7 Task 7c): global und ohne Bedingung an.
@@ -411,7 +452,14 @@ fn menue_pfade() {
             cmd::LIBRARY_TOGGLE_XMP_WRITE
         ]
     );
-    assert_eq!(menu(strings::MENU_PRESETS), [cmd::PRESETS_OPEN]);
+    assert_eq!(
+        menu(strings::MENU_PRESETS),
+        [
+            cmd::PRESETS_OPEN,
+            cmd::PRESETS_IMPORT_YAML,
+            cmd::PRESETS_EXPORT_YAML
+        ]
+    );
     assert!(menu(strings::MENU_PLUGINS).is_empty());
     assert_eq!(
         menu(strings::MENU_HELP),
@@ -440,8 +488,11 @@ fn menue_pfade() {
     assert_eq!(titel(cmd::IMPORT_CARD), strings::MENU_FILE_IMPORT_CARD);
     assert_eq!(titel(cmd::FILE_EXPORT), strings::MENU_FILE_EXPORT);
     // N7 Task 4: „Ansicht → Lupe“ dazu, Task 7c die drei Radio-Eintraege
-    // „Ansicht → Schärfe-Anzeige“, Task 12 „Presets → Presets verwalten …“.
-    assert_eq!(im_menue, 27);
+    // „Ansicht → Schärfe-Anzeige“, Task 12 „Presets → Presets verwalten …“,
+    // Task 13 „Presets → Profil importieren …“ und „Als YAML exportieren …“.
+    assert_eq!(titel(cmd::PRESETS_IMPORT_YAML), "Profil importieren …");
+    assert_eq!(titel(cmd::PRESETS_EXPORT_YAML), "Als YAML exportieren …");
+    assert_eq!(im_menue, 29);
 }
 
 #[test]
@@ -520,8 +571,8 @@ fn menue_folgt_dem_bus() {
                 gesamt += 1;
             }
         }
-        assert_eq!(gesamt, 27);
-        assert_eq!(erwartet.len(), 25);
+        assert_eq!(gesamt, 29);
+        assert_eq!(erwartet.len(), 27);
         // Gezeichnet: genau diese Eintraege mit dieser Freischaltung.
         let mut harness = common::harness_ui(|ui| {
             for m in Menu::ALL {

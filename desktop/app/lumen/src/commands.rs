@@ -100,6 +100,12 @@ pub struct CommandEnv {
     /// Preset-Dialog erreichbar (N7 Task 12): Editor mit offenem Bild und
     /// Katalog. Nicht Teil von `EvalEnv`.
     pub has_presets: bool,
+    /// Ein Katalog ist da (`builtin.presets.import_yaml`, N7 Task 13, auch
+    /// in der Bibliothek). Nicht Teil von `EvalEnv`.
+    pub catalog: bool,
+    /// Die Editor-Sitzung hat ein geladenes Preset
+    /// (`builtin.presets.export_yaml`). Nicht Teil von `EvalEnv`.
+    pub loaded_preset: bool,
 }
 
 impl CommandEnv {
@@ -170,7 +176,7 @@ impl CommandBus {
     pub fn builtin() -> Self {
         use CommandContext::{Editor, Global};
         // (id, Titel, Menue, Kontext, braucht Bild, braucht bearbeitbares Bild)
-        let tabelle: [Zeile; 43] = [
+        let tabelle: [Zeile; 45] = [
             (
                 cmd::FILE_OPEN,
                 strings::MENU_FILE_OPEN,
@@ -525,6 +531,24 @@ impl CommandBus {
                 true,
                 true,
             ),
+            // N7 Task 13: YAML-Import (auch Bibliothek, mit Katalog) und
+            // -Export des geladenen Presets.
+            (
+                cmd::PRESETS_IMPORT_YAML,
+                strings::CMD_PRESETS_IMPORT_YAML,
+                Some(strings::MENU_PRESETS),
+                Global,
+                false,
+                false,
+            ),
+            (
+                cmd::PRESETS_EXPORT_YAML,
+                strings::CMD_PRESETS_EXPORT_YAML,
+                Some(strings::MENU_PRESETS),
+                Editor,
+                false,
+                false,
+            ),
         ];
         let mit_bild = parse_expr(MIT_BILD).expect("eingebauter Ausdruck");
         let mut bus = CommandBus::new();
@@ -794,6 +818,12 @@ impl CommandBus {
             return false;
         }
         if c.id == cmd::PRESETS_OPEN && !env.has_presets {
+            return false;
+        }
+        if c.id == cmd::PRESETS_IMPORT_YAML && !env.catalog {
+            return false;
+        }
+        if c.id == cmd::PRESETS_EXPORT_YAML && !(env.catalog && env.loaded_preset) {
             return false;
         }
         // Lupe (N7 Task 4): Oeffnen nur mit Ziel und ohne andere Ebene,

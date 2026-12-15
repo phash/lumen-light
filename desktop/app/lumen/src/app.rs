@@ -50,10 +50,12 @@ use lumen_sidecar::{Fingerprint, Loaded, SidecarStore};
 use lumen_catalog::events::StoredSidecar;
 use lumen_catalog::xmp::LabelLang;
 use lumen_catalog::{
-    CatalogEvent, ImageId, PresetBodyState, PresetId, PresetOrigin, PresetRow, VolumeKind,
+    CatalogEvent, ImageId, PresetBodyState, PresetDbError, PresetId, PresetOrigin, PresetRow,
+    VolumeKind,
 };
 use lumen_core::edit_state::PresetGeometry;
-use lumen_core::presets::{PresetBody, profile_state, validate_preset_name};
+use lumen_core::presets::{PresetBody, export_file_name, profile_state, validate_preset_name};
+use lumen_core::profile_yaml::{ProfileFile, serialize_profile_yaml};
 use lumen_core::sched::CpuBudget;
 use lumen_core::suggest_preset::Genre;
 
@@ -75,7 +77,9 @@ use crate::events::{AppEvent, EventBus, OpenedImage};
 use crate::export_worker::{ExportBackend, ExportItem, ExportJobId, ExportJobs};
 use crate::folder::{FolderList, NavDir, is_raw_ext};
 use crate::input::{self, AppFlags};
-use crate::io_worker::{IoJob, IoResult, IoWorker, PendingOutcome, Waker, beside_signature};
+use crate::io_worker::{
+    IoJob, IoResult, IoWorker, PendingOutcome, Waker, beside_signature, profile_write_failed,
+};
 use crate::library::batch_bar::{self, BatchAction};
 use crate::library::card_dialog::{self, CardAction, CardDialog};
 use crate::library::filter_bar::{self, FilterAction};
@@ -202,6 +206,22 @@ pub trait FileDialogPort: Send + Sync {
         let _ = start;
         Err(DialogMissing)
     }
+    /// YAML-Profil zum Import waehlen (N7 Task 13, Filter „YAML-Profil
+    /// (*.yaml;*.yml)“); ohne eigene Umsetzung wie „kein Dialog“.
+    fn pick_profile(&self, start: Option<PathBuf>) -> Result<Option<PathBuf>, DialogMissing> {
+        let _ = start;
+        Err(DialogMissing)
+    }
+    /// Ziel fuer den YAML-Export (Vorschlag `default_name`); das
+    /// Ueberschreiben einer vorhandenen Datei bestaetigt der System-Dialog.
+    fn save_profile(
+        &self,
+        start: Option<PathBuf>,
+        default_name: &str,
+    ) -> Result<Option<PathBuf>, DialogMissing> {
+        let _ = (start, default_name);
+        Err(DialogMissing)
+    }
 }
 
 /// „Im Dateimanager zeigen“ (N6 Task 15, echt: `open_ui::SystemReveal` mit
@@ -306,6 +326,15 @@ enum OpenUiResult {
     Suggestion {
         generation: u64,
         genre: Option<Genre>,
+    },
+    /// YAML-Profil zum Import gewaehlt (N7 Task 13); der Auftrag steht in
+    /// `LumenApp::profile_import`.
+    ProfilePick(Result<Option<PathBuf>, DialogMissing>),
+    /// Ziel des YAML-Exports: Text und Dialog-Nummer beim Ausloesen.
+    ProfileSave {
+        result: Result<Option<PathBuf>, DialogMissing>,
+        text: String,
+        dialog: Option<u64>,
     },
 }
 
@@ -434,6 +463,21 @@ struct PresetWrite {
     req: u64,
     generation: Option<u64>,
     dialog: u64,
+    /// YAML-Import (N7 Task 13): `Some(true)` aus dem Editor (das neue
+    /// Preset wird `loaded`), `Some(false)` aus der Bibliothek (nur Ansage).
+    import: Option<bool>,
+}
+
+/// Laufender YAML-Import (N7 Task 13): von der Dateiwahl bis zum
+/// `create_preset`. Ein Import zur Zeit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProfileImport {
+    /// Ausgeloest im Editor (sonst Bibliothek).
+    editor: bool,
+    /// Bild-Generation beim Ausloesen.
+    generation: Option<u64>,
+    /// Nummer des Preset-Dialogs, aus dem importiert wurde.
+    dialog: Option<u64>,
 }
 
 pub struct LumenApp<R: Renderer> {
@@ -529,6 +573,12 @@ pub struct LumenApp<R: Renderer> {
     preset_actions: Vec<(u64, u64, PresetAction)>,
     /// Laufende Nummer der Preset-Dialoge (`PresetDialog::serial`).
     preset_dialog_serial: u64,
+    /// N7 Task 13: laufender YAML-Import (Dateiwahl, Lesen auf `lumen-io`).
+    profile_import: Option<ProfileImport>,
+    /// Export des geladenen Presets ueber das Menue: (Listenabfrage, Preset).
+    profile_export_list: Option<(u64, PresetId)>,
+    /// Laufende YAML-Schreibauftraege auf `lumen-io`: Ziel, Dialog-Nummer.
+    profile_writes: Vec<(PathBuf, Option<u64>)>,
     /// Liste fuer „Anwenden“ der Smart-Suggestion: (Anfrage, Genre,
     /// Bild-Generation).
     suggest_req: Option<(u64, Genre, u64)>,
@@ -1002,6 +1052,9 @@ impl<R: Renderer> LumenApp<R> {
             preset_write: None,
             preset_actions: Vec::new(),
             preset_dialog_serial: 0,
+            profile_import: None,
+            profile_export_list: None,
+            profile_writes: Vec::new(),
             suggest_req: None,
             stderr_lines: Vec::new(),
             histogram: None,
@@ -1200,6 +1253,8 @@ impl<R: Renderer> LumenApp<R> {
                 && self.library.selection().len() == 2
                 && self.compare_pair_ids().is_some(),
             has_presets: self.has_presets(),
+            catalog: self.catalog.is_some() && self.library.is_open(),
+            loaded_preset: self.view == MainView::Editor && self.loaded_preset_id().is_some(),
         }
     }
 
@@ -1396,6 +1451,11 @@ impl<R: Renderer> LumenApp<R> {
             banner_cmd::SIDECAR_TAKE_FOREIGN => self.sidecar_take_foreign(),
             banner_cmd::CATALOG_ADD_FOLDER => self.add_open_folder_to_catalog(),
             cmd::PRESETS_OPEN => self.toggle_preset_dialog(),
+            cmd::PRESETS_IMPORT_YAML => {
+                let dialog = self.preset_dialog.as_ref().map(|d| d.serial);
+                self.start_profile_import(dialog);
+            }
+            cmd::PRESETS_EXPORT_YAML => self.request_loaded_export(),
             banner_cmd::SUGGESTION_APPLY => self.apply_suggestion(),
             _ => {}
         }
@@ -3872,6 +3932,12 @@ impl<R: Renderer> LumenApp<R> {
             OpenUiResult::Suggestion { generation, genre } => {
                 self.on_suggestion(generation, genre);
             }
+            OpenUiResult::ProfilePick(r) => self.on_profile_pick(r),
+            OpenUiResult::ProfileSave {
+                result,
+                text,
+                dialog,
+            } => self.on_profile_save(result, text, dialog),
             OpenUiResult::Dialog(r) => {
                 self.dialog_open = false;
                 match r {
@@ -4412,6 +4478,12 @@ impl<R: Renderer> LumenApp<R> {
         self.preset_dialog.as_ref()
     }
 
+    /// Testhaken: Preset-Dialog veraendern (z. B. Fehlertext leeren).
+    #[doc(hidden)]
+    pub fn __preset_dialog_mut(&mut self) -> Option<&mut PresetDialog> {
+        self.preset_dialog.as_mut()
+    }
+
     /// Geladenes Preset der Editor-Sitzung (Web `loadedPresetId`).
     pub fn loaded_preset_id(&self) -> Option<PresetId> {
         self.session.as_ref().and_then(|s| s.loaded_preset_id)
@@ -4469,13 +4541,23 @@ impl<R: Renderer> LumenApp<R> {
             .is_some_and(|d| d.serial == w.dialog)
     }
 
-    /// Schreibauftrag `req` merken (Generation, Dialog), Knoepfe aus.
-    fn begin_preset_write(&mut self, req: u64) {
-        let dialog = self.preset_dialog.as_ref().map_or(0, |d| d.serial);
+    /// Schreibauftrag `req` merken (Generation, Dialog), Knoepfe aus. Nur
+    /// nach erfolgreichem Senden (sonst kaeme nie eine Antwort und die
+    /// Knoepfe blieben aus, Uebertrag Task 12). Ein YAML-Import bringt
+    /// Generation und Dialog vom Ausloesen mit.
+    fn begin_preset_write(&mut self, req: u64, import: Option<ProfileImport>) {
+        let (generation, dialog) = match import {
+            Some(i) => (i.generation, i.dialog.unwrap_or(0)),
+            None => (
+                self.session_generation(),
+                self.preset_dialog.as_ref().map_or(0, |d| d.serial),
+            ),
+        };
         self.preset_write = Some(PresetWrite {
             req,
-            generation: self.session_generation(),
+            generation,
             dialog,
+            import: import.map(|i| i.editor),
         });
         if let Some(d) = self.preset_dialog.as_mut() {
             d.busy = Some(req);
@@ -4552,6 +4634,19 @@ impl<R: Renderer> LumenApp<R> {
                     self.suggest_req = None;
                     self.finish_suggestion(genre, generation, &presets);
                 }
+                if let Some((r, id)) = self.profile_export_list
+                    && r == req
+                {
+                    self.profile_export_list = None;
+                    match presets.iter().find(|p| p.id == id) {
+                        Some(row) => {
+                            let row = row.clone();
+                            let dialog = self.preset_dialog.as_ref().map(|d| d.serial);
+                            self.start_profile_export(&row, dialog);
+                        }
+                        None => self.preset_error(PresetDbError::NotFound.text().to_owned(), None),
+                    }
+                }
                 if let Some(d) = self.preset_dialog.as_mut()
                     && d.list_req == Some(req)
                 {
@@ -4565,15 +4660,35 @@ impl<R: Renderer> LumenApp<R> {
                 };
                 let id = preset.id;
                 // Nur fuer das Bild, dessen Stand gespeichert wurde (ein
-                // anderes Bild zeigte sonst „Ueberschreiben“ mit fremdem Stand).
-                if w.generation.is_some() && w.generation == self.session_generation() {
+                // anderes Bild zeigte sonst „Ueberschreiben“ mit fremdem Stand);
+                // ein Import aus der Bibliothek laedt nichts (Spec „YAML“).
+                if w.import != Some(false)
+                    && w.generation.is_some()
+                    && w.generation == self.session_generation()
+                {
                     self.set_loaded_preset(Some(id));
+                }
+                if let Some(editor) = w.import {
+                    let text = format!(
+                        "{}{}{}",
+                        strings::PRESET_IMPORTED_PREFIX,
+                        preset.name,
+                        strings::PRESET_IMPORTED_SUFFIX
+                    );
+                    if editor {
+                        self.announce(text);
+                    } else {
+                        self.library.announce(text);
+                    }
                 }
                 let gleich = self.same_preset_dialog(w);
                 if let Some(d) = self.preset_dialog.as_mut() {
                     if gleich {
                         d.error = None;
-                        d.name.clear();
+                        // Das Namensfeld gehoert zu „Speichern“, nicht zum Import.
+                        if w.import.is_none() {
+                            d.name.clear();
+                        }
                     }
                     let mut rows = d.rows.take().unwrap_or_default();
                     rows.retain(|r| r.id != id);
@@ -4634,8 +4749,14 @@ impl<R: Renderer> LumenApp<R> {
                     } else {
                         // Dialog zu oder neuer Dialog: nicht still verwerfen,
                         // aber den neuen Dialog nicht faerben.
-                        self.set_banner(Banner::error(err.text()));
+                        self.error_banner(err.text().to_owned());
                     }
+                }
+                if let Some((r, _)) = self.profile_export_list
+                    && r == req
+                {
+                    self.profile_export_list = None;
+                    self.error_banner(err.text().to_owned());
                 }
                 if let Some(d) = self.preset_dialog.as_mut()
                     && d.list_req == Some(req)
@@ -4717,7 +4838,10 @@ impl<R: Renderer> LumenApp<R> {
     fn on_preset_action(&mut self, a: PresetAction) {
         let schreibt = matches!(
             a,
-            PresetAction::Save | PresetAction::Update | PresetAction::ConfirmDelete(_)
+            PresetAction::Save
+                | PresetAction::Update
+                | PresetAction::ConfirmDelete(_)
+                | PresetAction::Import
         );
         // Ein Schreibauftrag zur Zeit (die Knoepfe sind dann aus).
         if schreibt && self.preset_write.is_some() {
@@ -4726,14 +4850,26 @@ impl<R: Renderer> LumenApp<R> {
         match a {
             PresetAction::Close => self.preset_dialog = None,
             PresetAction::ApplyConfirm => self.apply_preset_from_dialog(),
-            // YAML-Export und -Import bringt Task 13.
-            PresetAction::Export(_) | PresetAction::Import => {}
+            PresetAction::Export(id) => {
+                let Some(d) = self.preset_dialog.as_ref() else {
+                    return;
+                };
+                let dialog = Some(d.serial);
+                if let Some(row) = d.row(id).cloned() {
+                    self.start_profile_export(&row, dialog);
+                }
+            }
+            PresetAction::Import => {
+                let dialog = self.preset_dialog.as_ref().map(|d| d.serial);
+                self.start_profile_import(dialog);
+            }
             PresetAction::ConfirmDelete(id) => {
                 let req = self.library.next_req();
-                if let Some(port) = self.catalog.as_deref() {
-                    port.delete_preset(id, req);
-                }
-                self.begin_preset_write(req);
+                let sent = self
+                    .catalog
+                    .as_deref()
+                    .is_some_and(|port| port.delete_preset(id, req));
+                self.after_preset_send(req, sent, None);
             }
             // Ohne bearbeitbares Bild sind die Knoepfe aus; doppelt
             // abgesichert, damit nie der Stand eines Vorschaubilds landet.
@@ -4753,10 +4889,10 @@ impl<R: Renderer> LumenApp<R> {
                     Ok(name) => {
                         let body = self.current_preset_body();
                         let req = self.library.next_req();
-                        if let Some(port) = self.catalog.as_deref() {
-                            port.create_preset(name, body, PresetOrigin::Own, req);
-                        }
-                        self.begin_preset_write(req);
+                        let sent = self.catalog.as_deref().is_some_and(|port| {
+                            port.create_preset(name, body, PresetOrigin::Own, req)
+                        });
+                        self.after_preset_send(req, sent, None);
                     }
                 }
             }
@@ -4766,12 +4902,217 @@ impl<R: Renderer> LumenApp<R> {
                 };
                 let body = self.current_preset_body();
                 let req = self.library.next_req();
-                if let Some(port) = self.catalog.as_deref() {
-                    port.replace_preset_body(id, body, req);
-                }
-                self.begin_preset_write(req);
+                let sent = self
+                    .catalog
+                    .as_deref()
+                    .is_some_and(|port| port.replace_preset_body(id, body, req));
+                self.after_preset_send(req, sent, None);
             }
         }
+    }
+
+    /// Nach dem Absenden eines Preset-Auftrags: angenommen -> Auftrag
+    /// merken (Knoepfe aus bis zur Antwort); nicht angenommen (Writer
+    /// beendet) -> es kommt keine Antwort, also Banner statt haengender
+    /// Knoepfe (Uebertrag Task 12).
+    fn after_preset_send(&mut self, req: u64, sent: bool, import: Option<ProfileImport>) {
+        if sent {
+            self.begin_preset_write(req, import);
+        } else {
+            self.error_banner(PresetDbError::Busy.text().to_owned());
+        }
+    }
+
+    /// Fehlerbanner: im Editor oben (`editor-error`), in der Bibliothek als
+    /// Hinweis ueber dem Raster.
+    fn error_banner(&mut self, text: String) {
+        if self.view == MainView::Library {
+            self.library_notice = Some(Banner::error(text));
+        } else {
+            self.set_banner(Banner::error(text));
+        }
+    }
+
+    /// Fehler eines Preset-/YAML-Ablaufs: im Dialog `dialog`, wenn er noch
+    /// offen ist, sonst als Banner (nie still verworfen).
+    fn preset_error(&mut self, text: String, dialog: Option<u64>) {
+        if let Some(d) = self.preset_dialog.as_mut()
+            && dialog == Some(d.serial)
+        {
+            d.error = Some(text);
+            return;
+        }
+        self.error_banner(text);
+    }
+
+    // ----- YAML-Profile (N7 Task 13, Spec „YAML“) -----
+
+    /// Startordner der YAML-Dialoge merken (`[presets] last_dir`).
+    fn remember_profile_dir(&mut self, p: &Path) {
+        let Some(dir) = p.parent().filter(|d| !d.as_os_str().is_empty()) else {
+            return;
+        };
+        if self.settings.presets.last_dir.as_deref() != Some(dir) {
+            let dir = dir.to_path_buf();
+            self.update_settings(|s| s.presets.last_dir = Some(dir));
+        }
+    }
+
+    /// Import: Dateiwahl auf einem Hilfs-Thread (`pick_profile`), dann
+    /// Lesen und Pruefen auf `lumen-io`, dann `create_preset(origin =
+    /// yaml)`. Laeuft schon ein Dialog oder ein Import, zaehlt der Aufruf
+    /// nicht.
+    fn start_profile_import(&mut self, dialog: Option<u64>) {
+        if self.dialog_open || self.profile_import.is_some() || self.catalog.is_none() {
+            return;
+        }
+        let import = ProfileImport {
+            editor: self.view == MainView::Editor && self.session.is_some(),
+            generation: self.session_generation(),
+            dialog,
+        };
+        let start = self.settings.presets.last_dir.clone();
+        let gestartet = match self.file_dialog.clone() {
+            Some(d) => self.spawn_open_ui("lumen-dialog", move || {
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    d.pick_profile(start)
+                }));
+                OpenUiResult::ProfilePick(r.unwrap_or(Err(DialogMissing)))
+            }),
+            None => false,
+        };
+        if !gestartet {
+            self.dialog_missing();
+            return;
+        }
+        self.dialog_open = true;
+        self.profile_import = Some(import);
+        if let Some(d) = self.preset_dialog.as_mut()
+            && dialog == Some(d.serial)
+        {
+            d.error = None;
+        }
+    }
+
+    fn on_profile_pick(&mut self, r: Result<Option<PathBuf>, DialogMissing>) {
+        self.dialog_open = false;
+        match r {
+            Ok(Some(path)) => {
+                self.remember_profile_dir(&path);
+                // Thread weg: das Fehlerergebnis kommt ueber `try_recv`.
+                self.io.send(IoJob::ReadProfile { path });
+            }
+            Ok(None) => self.profile_import = None,
+            Err(DialogMissing) => {
+                self.profile_import = None;
+                self.dialog_missing();
+            }
+        }
+    }
+
+    /// Gelesenes Profil (oder fertiger Fehlertext) anlegen.
+    fn on_profile_read(&mut self, result: Result<(String, PresetBody), String>) {
+        let Some(import) = self.profile_import.take() else {
+            return;
+        };
+        match result {
+            Err(text) => self.preset_error(text, import.dialog),
+            // Ein Schreibauftrag zur Zeit (Task 12).
+            Ok(_) if self.preset_write.is_some() => {
+                self.preset_error(PresetDbError::Busy.text().to_owned(), import.dialog);
+            }
+            Ok((name, body)) => {
+                let req = self.library.next_req();
+                let sent = self
+                    .catalog
+                    .as_deref()
+                    .is_some_and(|port| port.create_preset(name, body, PresetOrigin::Yaml, req));
+                self.after_preset_send(req, sent, Some(import));
+            }
+        }
+    }
+
+    /// Menue „Als YAML exportieren …“: das geladene Preset frisch aus dem
+    /// Katalog holen (der Dialog kann zu sein), dann wie der Knopf.
+    fn request_loaded_export(&mut self) {
+        let Some(id) = self.loaded_preset_id() else {
+            return;
+        };
+        let Some(port) = self.catalog.as_deref() else {
+            return;
+        };
+        let req = self.library.next_req();
+        port.list_presets(req);
+        self.profile_export_list = Some((req, id));
+    }
+
+    /// Export: Text nach N1 (`serialize_profile_yaml`, byte-gleich zu TS)
+    /// bzw. die Rohdaten einer beschaedigten oder neueren Zeile, Vorschlag
+    /// `export_file_name`, Ziel per `save_profile` auf einem Hilfs-Thread.
+    fn start_profile_export(&mut self, row: &PresetRow, dialog: Option<u64>) {
+        if self.dialog_open {
+            return;
+        }
+        let text = match &row.body {
+            PresetBodyState::Ok(b) => serialize_profile_yaml(&ProfileFile {
+                name: row.name.clone(),
+                adjustments: b.adjustments.clone(),
+                masks: b.masks.clone(),
+                geometry: b.geometry.clone(),
+            }),
+            PresetBodyState::Damaged(roh) | PresetBodyState::Newer(roh) => roh.clone(),
+        };
+        let name = export_file_name(&row.name);
+        let start = self.settings.presets.last_dir.clone();
+        let gestartet = match self.file_dialog.clone() {
+            Some(d) => self.spawn_open_ui("lumen-dialog", move || {
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    d.save_profile(start, &name)
+                }));
+                OpenUiResult::ProfileSave {
+                    result: r.unwrap_or(Err(DialogMissing)),
+                    text,
+                    dialog,
+                }
+            }),
+            None => false,
+        };
+        if gestartet {
+            self.dialog_open = true;
+        } else {
+            self.dialog_missing();
+        }
+    }
+
+    fn on_profile_save(
+        &mut self,
+        r: Result<Option<PathBuf>, DialogMissing>,
+        text: String,
+        dialog: Option<u64>,
+    ) {
+        self.dialog_open = false;
+        let path = match r {
+            Ok(Some(p)) => p,
+            Ok(None) => return,
+            Err(DialogMissing) => {
+                self.dialog_missing();
+                return;
+            }
+        };
+        // Nie auf eine Karte schreiben (A47), auch nicht ueber einen Symlink.
+        let karte = self.library.card_root_for_target(&path).is_some()
+            || self
+                .catalog
+                .as_deref()
+                .is_some_and(|port| port.target_on_card(&path));
+        if karte {
+            self.preset_error(profile_write_failed(strings::IO_REASON_ON_CARD), dialog);
+            return;
+        }
+        self.remember_profile_dir(&path);
+        self.profile_writes.push((path.clone(), dialog));
+        // Thread weg: das Fehlerergebnis kommt ueber `try_recv`.
+        self.io.send(IoJob::WriteProfile { path, text });
     }
 
     /// Bestaetigtes Anwenden-Panel: `apply_profile_groups` (ein
@@ -5847,6 +6188,16 @@ impl<R: Renderer> LumenApp<R> {
                 }
             }
             IoResult::Thumb { id, thumb } => self.on_thumb_encoded(id, thumb),
+            IoResult::ProfileRead { result, .. } => self.on_profile_read(result),
+            IoResult::ProfileWritten { path, result } => {
+                let dialog = match self.profile_writes.iter().position(|(p, _)| *p == path) {
+                    Some(i) => self.profile_writes.remove(i).1,
+                    None => None,
+                };
+                if let Err(text) = result {
+                    self.preset_error(text, dialog);
+                }
+            }
             IoResult::ObsoleteChecked {
                 id,
                 photo,

@@ -1,7 +1,7 @@
 //! Preset-Dialog im Editor (Spec „Presets im Editor (Dialog)“, Web
 //! `PresetDialog.tsx`): Liste aus dem Katalog, je Zeile Anwenden, YAML und
 //! zweistufiges Loeschen; Anwenden-Panel mit Schritt-Checkboxen; Speichern
-//! und Ueberschreiben. Zustand in [`PresetDialog`], Aktionen gehen als
+//! und Ueberschreiben; YAML-Import (Fuss) und -Export (je Zeile, Task 13). Zustand in [`PresetDialog`], Aktionen gehen als
 //! [`PresetAction`] an die App (Katalog-Aufrufe, Editor-Zustand).
 
 use egui::accesskit::Role;
@@ -61,7 +61,8 @@ pub struct PresetDialog {
     pub confirm_delete: Option<PresetId>,
     /// Inhalt von `preset-save-name`.
     pub name: String,
-    /// Offener Schreibauftrag (Speichern, Ueberschreiben, Loeschen).
+    /// Offener Schreibauftrag (Speichern, Ueberschreiben, Loeschen,
+    /// YAML-Import).
     pub busy: Option<u64>,
     pub focus: Option<Focus>,
     /// Schritt-Checkboxen (eingebaute Gruppen).
@@ -381,10 +382,11 @@ fn zeile(
                         d.focus = Some(Focus::DeleteConfirm(p.id));
                     }
                 }
-                // YAML-Export kommt mit Task 13; bis dahin aus.
+                // YAML-Export geht immer, auch fuer beschaedigte Zeilen
+                // (Rohdaten, Spec „Datenmodell“).
                 let y = knopf(
                     ui,
-                    false,
+                    true,
                     strings::PRESET_EXPORT,
                     None,
                     &ids::preset_export(p.id),
@@ -443,10 +445,10 @@ fn fuss(
             out.push(PresetAction::Update);
         }
     }
-    // YAML-Import kommt mit Task 13; bis dahin aus.
+    // YAML-Import legt ein Preset an: ein Schreibauftrag zur Zeit.
     let i = knopf(
         ui,
-        false,
+        !busy,
         strings::PRESET_IMPORT,
         None,
         ids::PRESET_IMPORT_INPUT,

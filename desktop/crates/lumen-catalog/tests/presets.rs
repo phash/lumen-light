@@ -407,7 +407,8 @@ fn preset_ereignisse_ueber_katalog() {
     let paths = t.paths();
     let cat = oeffnen(&paths);
     let mut rest = Vec::new();
-    cat.create_preset(" Mein Look ".into(), body(0.3), PresetOrigin::Yaml, 1);
+    // `true` = vom Writer angenommen (N7 Task 13: `false` nur ohne Writer).
+    assert!(cat.create_preset(" Mein Look ".into(), body(0.3), PresetOrigin::Yaml, 1));
     let p = warte(&cat, &mut rest, |e| match e {
         CatalogEvent::PresetCreated { req: 1, preset } => Some(preset.clone()),
         CatalogEvent::PresetFailed { err, .. } => panic!("{err:?}"),
@@ -424,7 +425,7 @@ fn preset_ereignisse_ueber_katalog() {
     });
     assert_eq!(err, PresetDbError::NameTaken);
 
-    cat.replace_preset_body(p.id, body(0.6), 3);
+    assert!(cat.replace_preset_body(p.id, body(0.6), 3));
     let q = warte(&cat, &mut rest, |e| match e {
         CatalogEvent::PresetChanged { req: 3, preset } => Some(preset.clone()),
         _ => None,
@@ -434,7 +435,7 @@ fn preset_ereignisse_ueber_katalog() {
         (p.id, PresetBodyState::Ok(body(0.6)))
     );
 
-    cat.delete_preset(p.id, 4);
+    assert!(cat.delete_preset(p.id, 4));
     let id = warte(&cat, &mut rest, |e| match e {
         CatalogEvent::PresetDeleted { req: 4, id } => Some(*id),
         _ => None,

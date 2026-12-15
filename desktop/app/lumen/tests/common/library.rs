@@ -545,6 +545,17 @@ pub fn jpeg(path: &std::path::Path) {
 /// Bibliothek mit `n` echten JPEGs `b<id>.jpg` in `dir`; `f` passt jede
 /// Zeile an.
 pub fn echte_bibliothek(dir: &super::TempDir, n: i64, f: impl Fn(&mut ImageRow)) -> L {
+    echte_bibliothek_mit(dir, n, f, Box::new(|_| {}))
+}
+
+/// Wie `echte_bibliothek`, mit Haken auf die Abhaengigkeiten (z. B.
+/// Dateidialog, N7 Task 13).
+pub fn echte_bibliothek_mit(
+    dir: &super::TempDir,
+    n: i64,
+    f: impl Fn(&mut ImageRow),
+    deps: DepsHook,
+) -> L {
     let zeilen: HashMap<i64, ImageRow> = (1..=n)
         .map(|id| {
             let mut r = zeile(id);
@@ -558,6 +569,7 @@ pub fn echte_bibliothek(dir: &super::TempDir, n: i64, f: impl Fn(&mut ImageRow))
         (1..=n).map(ImageId).collect(),
         Aufbau {
             zeilen,
+            deps,
             ..Aufbau::default()
         },
     )

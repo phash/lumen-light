@@ -663,7 +663,10 @@ fn beschaedigte_zeile_nur_loeschen_export() {
     ));
     t.antworte_liste(v);
     for (id, text) in [
-        (30, "Preset beschädigt – nur Löschen möglich"),
+        (
+            30,
+            "Preset beschädigt – nur Löschen und YAML-Export möglich",
+        ),
         (31, "Preset stammt aus einer neueren Lumen-Version"),
     ] {
         let p = PresetId(id);
@@ -676,10 +679,9 @@ fn beschaedigte_zeile_nur_loeschen_export() {
                 .accesskit_node()
                 .is_disabled()
         );
-        // YAML-Export bleibt fuer solche Zeilen vorgesehen, ist aber bis
-        // Task 13 ueberall aus (Fix-Runde 1).
+        // YAML-Export der Rohdaten bleibt moeglich (Task 13).
         assert!(
-            by_test_id(&t.l.h, &ids::preset_export(p))
+            !by_test_id(&t.l.h, &ids::preset_export(p))
                 .accesskit_node()
                 .is_disabled()
         );
@@ -827,11 +829,12 @@ fn vorschau_anwenden_und_speichern_aus() {
 }
 
 #[test]
-fn yaml_knoepfe_aus_bis_task_13() {
+fn yaml_knoepfe_an() {
     let mut t = editor("t12-yaml", 1);
     t.dialog();
-    assert!(aus(&t, &ids::preset_export(PresetId(21))));
-    assert!(aus(&t, ids::PRESET_IMPORT_INPUT));
+    // Task 13: Export und Import an (Ablauf in `preset_yaml.rs`).
+    assert!(!aus(&t, &ids::preset_export(PresetId(21))));
+    assert!(!aus(&t, ids::PRESET_IMPORT_INPUT));
     assert!(
         !aus(&t, &ids::preset_apply(PresetId(21))),
         "bearbeitbar: an"

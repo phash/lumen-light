@@ -132,6 +132,10 @@ pub mod cmd {
     // N7 Task 12: Preset-Dialog im Editor (Taste `P`, Knopf `editor-presets`,
     // Menue „Presets → Presets verwalten …“); erneut ausgeloest schliesst er.
     pub const PRESETS_OPEN: &str = "builtin.presets.open";
+    // N7 Task 13: YAML-Profile (nur Menue „Presets“): Import auch in der
+    // Bibliothek, Export fuer das geladene Preset der Editor-Sitzung.
+    pub const PRESETS_IMPORT_YAML: &str = "builtin.presets.import_yaml";
+    pub const PRESETS_EXPORT_YAML: &str = "builtin.presets.export_yaml";
 }
 
 /// Oberste Flaeche ueber der Hauptansicht (N7): Lupe, Vergleich oder ein

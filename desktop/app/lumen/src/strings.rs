@@ -976,13 +976,43 @@ ui_strings! {
     PRESET_SAVE = "Speichern";
     /// Platzhalter und Name von `preset-save-name`.
     PRESET_SAVE_NAME = "Name für neues Preset";
-    /// Knopf `preset-import-input` (Ablauf mit Task 13).
+    /// Knopf `preset-import-input`.
     PRESET_IMPORT = "YAML importieren …";
-    PRESET_DAMAGED = "Preset beschädigt – nur Löschen möglich";
+    PRESET_DAMAGED = "Preset beschädigt – nur Löschen und YAML-Export möglich";
     PRESET_NEWER = "Preset stammt aus einer neueren Lumen-Version";
     /// Ansage nach dem Anwenden: „Preset „X“ angewendet“.
     PRESET_APPLIED_PREFIX = "Preset „";
     PRESET_APPLIED_SUFFIX = "“ angewendet";
+
+    // ----- N7 YAML-Profile (Task 13, Spec „YAML“) -----
+    /// Menue „Presets → Profil importieren …“ (`builtin.presets.import_yaml`).
+    CMD_PRESETS_IMPORT_YAML = "Profil importieren …";
+    /// Menue „Presets → Als YAML exportieren …“ (`builtin.presets.export_yaml`).
+    CMD_PRESETS_EXPORT_YAML = "Als YAML exportieren …";
+    /// Titel der Dateidialoge.
+    DIALOG_PROFILE_IMPORT_TITLE = "Profil importieren";
+    DIALOG_PROFILE_EXPORT_TITLE = "Profil exportieren";
+    /// Dateifilter der YAML-Dialoge.
+    DIALOG_FILTER_PROFILE = "YAML-Profil (*.yaml;*.yml)";
+    /// Groesse > 262 144 Byte (Web-Text, vor dem Lesen).
+    PROFILE_TOO_LARGE = "Datei zu groß (max. 256 KB für ein Profil).";
+    /// „Profil konnte nicht gespeichert werden: <Grund>“.
+    PROFILE_WRITE_FAILED_PREFIX = "Profil konnte nicht gespeichert werden: ";
+    /// „Profil konnte nicht gelesen werden: <Grund>“ (Datei weg, Ordner,
+    /// keine Leserechte).
+    PROFILE_READ_FAILED_PREFIX = "Profil konnte nicht gelesen werden: ";
+    /// Gruende fuer die beiden Texte oben.
+    IO_REASON_NOT_FOUND = "Datei oder Ordner nicht gefunden.";
+    IO_REASON_NOT_A_FILE = "Keine reguläre Datei.";
+    IO_REASON_NO_PERMISSION = "Keine Berechtigung.";
+    IO_REASON_READ_ONLY = "Datenträger ist schreibgeschützt.";
+    IO_REASON_DISK_FULL = "Kein Platz auf dem Datenträger.";
+    IO_REASON_OTHER = "Ein-/Ausgabefehler.";
+    /// Ziel auf einer erkannten Speicherkarte (A47).
+    IO_REASON_ON_CARD = "Ziel liegt auf der Speicherkarte.";
+    /// Ansage nach dem Import: „Preset „X“ importiert“.
+    PRESET_IMPORTED_PREFIX = "Preset „";
+    PRESET_IMPORTED_SUFFIX = "“ importiert";
 
     // ----- N7 Smart-Suggestion (Task 12, `EditorBanners.tsx:51-75`) -----
     /// „Sieht aus wie <Genre> — Preset anwenden?“

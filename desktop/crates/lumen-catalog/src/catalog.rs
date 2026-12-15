@@ -188,9 +188,10 @@ impl Catalog {
         }
     }
 
-    fn send(&self, c: CatalogCmd) {
-        // Writer beendet: Auftrag verfaellt (nur nach shutdown/Panik).
-        let _ = self.cmd.send(c);
+    /// `false`: Writer beendet, der Auftrag verfaellt (nur nach
+    /// shutdown/Panik); es kommt keine Antwort.
+    fn send(&self, c: CatalogCmd) -> bool {
+        self.cmd.send(c).is_ok()
     }
 
     /// Bearbeitung laden → `CatalogEvent::Edit` (ueber den Writer: sieht
@@ -261,30 +262,37 @@ impl Catalog {
     }
 
     /// Preset anlegen (Name wird getrimmt) → `PresetCreated` bzw.
-    /// `PresetFailed` (`NameTaken`, …).
-    pub fn create_preset(&self, name: String, body: PresetBody, origin: PresetOrigin, req: u64) {
+    /// `PresetFailed` (`NameTaken`, …). `false`: Writer beendet, keine
+    /// Antwort (N7 Task 13).
+    pub fn create_preset(
+        &self,
+        name: String,
+        body: PresetBody,
+        origin: PresetOrigin,
+        req: u64,
+    ) -> bool {
         self.send(CatalogCmd::CreatePreset {
             name,
             body: Box::new(body),
             origin,
             req,
-        });
+        })
     }
 
     /// Body ersetzen (Name, Herkunft, `builtin_key` bleiben) →
-    /// `PresetChanged` bzw. `PresetFailed`.
-    pub fn replace_preset_body(&self, id: PresetId, body: PresetBody, req: u64) {
+    /// `PresetChanged` bzw. `PresetFailed`; `false` wie `create_preset`.
+    pub fn replace_preset_body(&self, id: PresetId, body: PresetBody, req: u64) -> bool {
         self.send(CatalogCmd::ReplacePresetBody {
             id,
             body: Box::new(body),
             req,
-        });
+        })
     }
 
     /// Preset loeschen (Default: Tombstone) → `PresetDeleted` bzw.
-    /// `PresetFailed`.
-    pub fn delete_preset(&self, id: PresetId, req: u64) {
-        self.send(CatalogCmd::DeletePreset { id, req });
+    /// `PresetFailed`; `false` wie `create_preset`.
+    pub fn delete_preset(&self, id: PresetId, req: u64) -> bool {
+        self.send(CatalogCmd::DeletePreset { id, req })
     }
 
     /// Nur aus dem Katalog (O2 = a) → `MetaDone`, `ImagesRemoved`, `Folders`.

@@ -18,7 +18,8 @@ pub enum Menu {
     View,
     /// N6: Menue „Bibliothek“ (Spec „Bibliothek: Aufbau“).
     Library,
-    /// N7 Task 12: Menue „Presets“ („Presets verwalten …“).
+    /// N7 Task 12: Menue „Presets“ („Presets verwalten …“, Task 13 „Profil
+    /// importieren …“, „Als YAML exportieren …“).
     Presets,
     Plugins,
     Help,
@@ -96,11 +97,13 @@ const SUBMENU: [(&str, &str); 3] = [
 ];
 
 /// Vor diesen Eintraegen steht eine Trennlinie (nur Optik).
-const SEPARATOR_BEFORE: [&str; 4] = [
+const SEPARATOR_BEFORE: [&str; 5] = [
     cmd::FILE_QUIT,
     cmd::EDIT_RESET_ALL,
     cmd::GEOMETRY_CROP_TOGGLE,
     cmd::LIBRARY_TOGGLE_XMP_WRITE,
+    // N7 Task 13: YAML-Import/-Export unter „Presets verwalten …“.
+    cmd::PRESETS_IMPORT_YAML,
 ];
 
 /// Menueleiste aus dem Befehlsbus (Spec „Plugin-Nahtstellen“): Eintraege,

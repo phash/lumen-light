@@ -126,6 +126,9 @@ struct Inner {
     /// (Preset, Body).
     created_presets: Vec<(String, PresetBody)>,
     replaced_presets: Vec<(PresetId, PresetBody)>,
+    /// N7 Task 13: Writer beendet, Preset-Auftraege werden nicht
+    /// angenommen (`false`, keine Antwort).
+    writer_gone: bool,
 }
 
 /// Geteilter Griff: die App haelt eine Kopie als `Box<dyn CatalogPort>`,
@@ -163,6 +166,7 @@ impl FakeCatalog {
                 written_revisions: Vec::new(),
                 created_presets: Vec::new(),
                 replaced_presets: Vec::new(),
+                writer_gone: false,
             })),
         }
     }
@@ -209,6 +213,11 @@ impl FakeCatalog {
     /// Alle `sidecar_written` als (Bild, Revision).
     pub fn written_revisions(&self) -> Vec<(ImageId, i64)> {
         self.lock().written_revisions.clone()
+    }
+
+    /// Writer beendet: Preset-Auftraege liefern `false` (N7 Task 13).
+    pub fn set_writer_gone(&self, on: bool) {
+        self.lock().writer_gone = on;
     }
 
     /// Alle `create_preset` als (Name, Body) (N7 Task 12).
@@ -328,16 +337,25 @@ impl CatalogPort for FakeCatalog {
     fn list_presets(&self, req: u64) {
         self.rec(Call::ListPresets(req));
     }
-    fn create_preset(&self, name: String, body: PresetBody, origin: PresetOrigin, req: u64) {
+    fn create_preset(
+        &self,
+        name: String,
+        body: PresetBody,
+        origin: PresetOrigin,
+        req: u64,
+    ) -> bool {
         self.lock().created_presets.push((name.clone(), body));
         self.rec(Call::CreatePreset(name, origin, req));
+        !self.lock().writer_gone
     }
-    fn replace_preset_body(&self, id: PresetId, body: PresetBody, req: u64) {
+    fn replace_preset_body(&self, id: PresetId, body: PresetBody, req: u64) -> bool {
         self.lock().replaced_presets.push((id, body));
         self.rec(Call::ReplacePresetBody(id, req));
+        !self.lock().writer_gone
     }
-    fn delete_preset(&self, id: PresetId, req: u64) {
+    fn delete_preset(&self, id: PresetId, req: u64) -> bool {
         self.rec(Call::DeletePreset(id, req));
+        !self.lock().writer_gone
     }
     fn remove_images(&self, ids: Vec<ImageId>, req: u64) {
         self.rec(Call::RemoveImages(ids, req));

@@ -271,6 +271,8 @@ fn widgets_zeichnen(ui: &mut egui::Ui) {
         loupe_can_zoom: false,
         pair: false,
         has_presets: false,
+        catalog: false,
+        loaded_preset: false,
     };
     let verlauf = ui::HistoryAvail {
         can_undo: true,

@@ -472,6 +472,8 @@ fn he_bild_nichts_bearbeitbar() {
                 loupe_can_zoom: false,
                 pair: false,
                 has_presets: false,
+                catalog: false,
+                loaded_preset: false,
             }
         );
         let vor = t.h.state().state().adjustments.clone();

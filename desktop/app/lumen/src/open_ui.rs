@@ -228,7 +228,53 @@ impl RfdDialog {
     }
 }
 
+impl RfdDialog {
+    /// Dialog mit Titel, Startordner und Elternfenster; `DialogMissing`
+    /// ohne Portal und zenity (Linux).
+    fn dialog(
+        &self,
+        title: &str,
+        start: Option<PathBuf>,
+    ) -> Result<rfd::FileDialog, DialogMissing> {
+        let portal = cfg!(target_os = "linux") && portal_usable(&PortalEnv::from_env());
+        if !dialog_backend_present(portal, zenity_on_path()) {
+            return Err(DialogMissing);
+        }
+        let mut d = rfd::FileDialog::new().set_title(title);
+        if let Some(s) = start {
+            d = d.set_directory(s);
+        }
+        if let Some(p) = &self.parent {
+            d = d.set_parent(p);
+        }
+        Ok(d)
+    }
+}
+
+/// Endungen des Filters „YAML-Profil“.
+const PROFILE_EXTENSIONS: [&str; 2] = ["yaml", "yml"];
+
 impl FileDialogPort for RfdDialog {
+    fn pick_profile(&self, start: Option<PathBuf>) -> Result<Option<PathBuf>, DialogMissing> {
+        let d = self
+            .dialog(strings::DIALOG_PROFILE_IMPORT_TITLE, start)?
+            .add_filter(strings::DIALOG_FILTER_PROFILE, &PROFILE_EXTENSIONS)
+            .add_filter(strings::DIALOG_FILTER_ALL, &["*"]);
+        Ok(d.pick_file())
+    }
+
+    fn save_profile(
+        &self,
+        start: Option<PathBuf>,
+        default_name: &str,
+    ) -> Result<Option<PathBuf>, DialogMissing> {
+        let d = self
+            .dialog(strings::DIALOG_PROFILE_EXPORT_TITLE, start)?
+            .add_filter(strings::DIALOG_FILTER_PROFILE, &PROFILE_EXTENSIONS)
+            .set_file_name(default_name);
+        Ok(d.save_file())
+    }
+
     fn pick(&self, start: Option<PathBuf>) -> Result<Option<PathBuf>, DialogMissing> {
         let portal = cfg!(target_os = "linux") && portal_usable(&PortalEnv::from_env());
         if !dialog_backend_present(portal, zenity_on_path()) {
