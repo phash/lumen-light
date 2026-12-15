@@ -787,10 +787,14 @@ fn finished_erst_nach_hash() {
             assert!(!open.is_finished(), "fertig vor dem Hash");
             tor.open();
         }
+        if matches!(e, StageEvent::Failed(_)) {
+            // Decode gescheitert: Tor auf, damit der Test sofort mit klarer Meldung endet.
+            tor.open();
+        }
     });
     std::fs::remove_file(&path).ok();
     let a = arten(&ev);
-    assert!(tor.is_open(), "kein Full: {a:?}");
+    assert!(index(&ev, "Full").is_some(), "kein Full: {a:?}");
     let fp = index(&ev, "Fingerprint").unwrap_or_else(|| panic!("kein Fingerprint: {a:?}"));
     let ed = index(&ev, "Editable").unwrap_or_else(|| panic!("kein Editable: {a:?}"));
     assert!(ed < fp, "Editable vor dem verzoegerten Hash: {a:?}");
