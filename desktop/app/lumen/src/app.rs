@@ -44,7 +44,7 @@ use lumen_core::library::view_prefs::{LibraryView, clamp_tile};
 use lumen_core::mask::{LocalAdjKey, MaskId, MaskInstance, MaskKind, MaskShape, count_by_kind};
 use lumen_core::transform::{AspectRatio, CropRect};
 use lumen_gpu::{DevelopParams, Geometry, NoiseModel, ReadbackData};
-use lumen_raw::{DecoderRegistry, OpenOptions, RawError, proxy_long_edge};
+use lumen_raw::{DecoderRegistry, OpenOptions, RawError, SourceFormat, proxy_long_edge};
 use lumen_sidecar::{Fingerprint, Loaded, SidecarStore};
 
 use lumen_catalog::events::StoredSidecar;
@@ -4999,17 +4999,21 @@ impl<R: Renderer> LumenApp<R> {
         }
     }
 
-    /// Standard-Stand des offenen Bildes: `EditorState::new()` plus, bei
-    /// einer RAW-Quelle mit Profil-Treffer, die Profil-Automatik
-    /// (`lensCorrection`, `lensProfileId`, `manualLensOverride = false`;
+    /// Standard-Stand des offenen Bildes: ein Aufruf von
+    /// `lumen_core::editor::defaults::default_edit_state` (N7 Ruling 16;
+    /// `EditorState::new()` plus Profil-Automatik bei RAW mit Profiltreffer,
     /// Web `Editor.tsx:806-816`). Nur aus `session` (aktuelle Generation);
     /// genutzt genau an den drei Stellen der Spec („Ablauf in der
     /// Ereignisfolge“). Die Profilsuche laeuft in `logic()`.
     pub fn default_state_for_open_image(&self) -> ImageEditState {
-        match self.session.as_ref() {
-            Some(s) => crate::start_state::default_state_for(s.format, s.meta.as_ref()),
-            None => EditorState::new().to_edit_state(),
-        }
+        let s = self.session.as_ref();
+        let meta = s.and_then(|s| s.meta.as_ref());
+        lumen_core::editor::defaults::default_edit_state(
+            matches!(s.and_then(|s| s.format), Some(SourceFormat::Raw(_))),
+            meta.map(|m| m.make.as_str()),
+            meta.map(|m| m.model.as_str()),
+            meta.and_then(|m| m.focal_len).map(f64::from),
+        )
     }
 
     /// Stand der gelesenen Begleitdatei des offenen Bildes, falls gueltig.
