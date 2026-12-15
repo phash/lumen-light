@@ -1083,7 +1083,13 @@ fn lens_uv(v_uv: vec2<f32>) -> vec2<f32> {{
   return v_uv;
 }}
 fn win_uv(uv: vec2<f32>) -> vec2<f32> {{ return geo.src_win.xy + uv * geo.src_win.zw; }}
-fn e_at(uv: vec2<f32>) -> f32 {{ return textureSampleLevel(edges, samp, uv, 0.0).r; }}
+// Maske R8 als Code (0 nichts, 1 Rand, 2..255 Kante): nur textureLoad,
+// nie filtern.
+fn e_code(uv: vec2<f32>) -> u32 {{
+  let dim = vec2<i32>(textureDimensions(edges));
+  let p = clamp(vec2<i32>(floor(uv * vec2<f32>(dim))), vec2<i32>(0), dim - 1);
+  return u32(round(textureLoad(edges, p, 0).r * 255.0));
+}}
 
 fn cividis(t: f32) -> vec3<f32> {{
   let a = vec3<f32>(0.0, 0.135, 0.304);
@@ -1097,13 +1103,11 @@ fn cividis(t: f32) -> vec3<f32> {{
 fn fs_main(vin: VsOut) -> @location(0) vec4<f32> {{
   let uv = win_uv(lens_uv(vin.uv));
   if (ov.mode == 1u) {{
-    let e = e_at(uv);
-    let d = ov.out_texel;
-    let n = max(max(e_at(uv + vec2<f32>(d.x, 0.0)), e_at(uv - vec2<f32>(d.x, 0.0))),
-                max(e_at(uv + vec2<f32>(0.0, d.y)), e_at(uv - vec2<f32>(0.0, d.y))));
-    let saum = clamp(n - e, 0.0, 1.0) * 0.6;
-    if (e >= saum) {{ return vec4<f32>(0.2, 1.0, 0.4, e); }}
-    return vec4<f32>(0.0, 0.0, 0.0, saum);
+    let c = e_code(uv);
+    if (c == 0u) {{ return vec4<f32>(0.0); }}
+    if (c == 1u) {{ return vec4<f32>(0.0, 0.0, 0.0, 0.6); }}
+    let e = f32(c - 2u) / 253.0;
+    return vec4<f32>(0.2, 1.0, 0.4, max(e, 1.0 / 253.0));
   }}
   let h = textureSampleLevel(heat, samp, uv * ov.heat_scale, 0.0).r;
   if (h < 0.0) {{ return vec4<f32>(0.5, 0.5, 0.5, 0.25); }}
@@ -1487,6 +1491,39 @@ const KS: [f32; 9] = [3.0, 4.0, 5.0, 5.5, 6.0, 6.5, 7.0, 8.0, 10.0];
 /// ISO 200 -> 12 800 = Faktor 64 Verstaerkung, Schrotrauschen ~ sqrt(64).
 const ISO_12800_FAKTOR: f32 = 8.0;
 
+/// Plan Task 7a (Entscheidung Manuel 2026-12-15): scharfes und weiches
+/// Korpusbild je sauber und mit ISO-12800-Rauschen (eigenes Modell-sigma
+/// x `ISO_12800_FAKTOR`, Modell danach neu geschaetzt): Heat-Median und
+/// Kantenanteil. Scharf muss auch verrauscht vor unscharf liegen.
+fn mode_noisecheck(dir: &Path) -> Value {
+    let calib = Calib::from_env();
+    let mut out = Vec::new();
+    for (rolle, name) in [
+        ("scharf", "Nikon_Z6III_lossless.NEF"),
+        ("unscharf", "Nikon_1_S2_portrait.NEF"),
+    ] {
+        let (proxy, full) = decode(&dir.join(name));
+        let pool = proxy.width.max(proxy.height);
+        let noise = estimate_noise(&full, NOISE_STRIDE);
+        let m = sharp::measure(&full, &noise, pool, &calib);
+        let s12800 = noise.sigma[0].map(|v| v * ISO_12800_FAKTOR);
+        let noisy = sharp::add_noise(&full, &s12800, 0x0a11);
+        let est = estimate_noise(&noisy, NOISE_STRIDE);
+        let mn = sharp::measure(&noisy, &est, pool, &calib);
+        let e = json!({
+            "rolle": rolle,
+            "file": name,
+            "sauber_heat_median": sharp::heat_median(&m).map(|v| r2(f64::from(v))),
+            "sauber_edges_prozent": r4(m.edges_fraction * 100.0),
+            "rauschen_heat_median": sharp::heat_median(&mn).map(|v| r2(f64::from(v))),
+            "rauschen_edges_prozent": r4(mn.edges_fraction * 100.0),
+        });
+        println!("[n7] noisecheck {e}");
+        out.push(e);
+    }
+    json!({ "mode": "noisecheck", "calib": format!("{calib:?}"), "files": out })
+}
+
 fn mode_calib(dir: &Path) -> Value {
     let calib = Calib::from_env();
     let mut files = Vec::new();
@@ -1586,18 +1623,22 @@ fn mode_calib(dir: &Path) -> Value {
             let th_n = Thresholds::from_noise(&est_n, 2000, &c);
             let a = sharp::measure_tile(&crop, [0, 0, 2000, 2000], &th_c);
             let b = sharp::measure_tile(&noisy, [0, 0, 2000, 2000], &th_n);
-            let sauber = a.iter().filter(|v| **v > 0).count();
-            let stark = a.iter().filter(|v| **v >= 128).count();
-            let beide = a.iter().zip(&b).filter(|(x, y)| **x > 0 && **y > 0).count();
+            let sauber = a.iter().filter(|v| **v >= sharp::EDGE_MIN).count();
+            let stark = a.iter().filter(|v| **v >= sharp::edge_code(0.5)).count();
+            let beide = a
+                .iter()
+                .zip(&b)
+                .filter(|(x, y)| **x >= sharp::EDGE_MIN && **y >= sharp::EDGE_MIN)
+                .count();
             let beide_stark = a
                 .iter()
                 .zip(&b)
-                .filter(|(x, y)| **x >= 128 && **y > 0)
+                .filter(|(x, y)| **x >= sharp::edge_code(0.5) && **y >= sharp::EDGE_MIN)
                 .count();
             let falsch = a
                 .iter()
                 .zip(&b)
-                .filter(|(x, y)| **x == 0 && **y > 0)
+                .filter(|(x, y)| **x < sharp::EDGE_MIN && **y >= sharp::EDGE_MIN)
                 .count();
             kanten.push(json!({
                 "k": k,
@@ -1728,6 +1769,8 @@ fn main() {
     };
     let mut ergebnis = if modus == "calib" {
         mode_calib(&pfad)
+    } else if modus == "noisecheck" {
+        mode_noisecheck(&pfad)
     } else {
         let gpu = Gpu::headless().expect("GPU");
         println!(

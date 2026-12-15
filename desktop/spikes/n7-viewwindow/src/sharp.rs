@@ -149,7 +149,7 @@ pub struct SharpnessMap {
     pub thresholds: Thresholds,
     /// Pixel mit Gradient > T (volle Aufloesung).
     pub px_over: u64,
-    /// Anteil der Kantenmaske != 0 (gepoolt).
+    /// Anteil der Kantenpixel (>= `EDGE_MIN`, gepoolt, ohne Rand).
     pub edges_fraction: f64,
     /// Je Heatmap-Block: Anteil Pixel ueber T.
     pub block_fraction: Vec<f32>,
@@ -217,13 +217,58 @@ fn ratio_at(
     g2.sqrt() * tinv[k]
 }
 
+/// Maskenformat R8 (Entscheidung Manuel 2026-12-15, Rand auf der CPU):
+/// 0 = nichts, `EDGE_RAND` (1) = dunkler 1-px-Rand neben einer Kante,
+/// `EDGE_MIN`..=255 = Kante, Staerke `(v - EDGE_MIN) / (255 - EDGE_MIN)`
+/// = `min(1, Gradient/T - 1)`. Der Overlay-Pass liest einen Texel.
+pub const EDGE_RAND: u8 = 1;
+pub const EDGE_MIN: u8 = 2;
+
+/// Kantenwert fuer Staerke `s` in [0, 1].
+#[inline]
+pub fn edge_code(s: f32) -> u8 {
+    EDGE_MIN + (s.clamp(0.0, 1.0) * f32::from(255 - EDGE_MIN)).round() as u8
+}
+
 #[inline]
 fn mask_value(r: f32) -> u8 {
-    if r <= 1.0 {
-        0
-    } else {
-        ((r - 1.0).min(1.0) * 255.0).round() as u8
+    if r <= 1.0 { 0 } else { edge_code(r - 1.0) }
+}
+
+/// Setzt `EDGE_RAND` auf jedes Nullpixel mit einer Kante (>= `EDGE_MIN`)
+/// in der 4er-Nachbarschaft (am Rand der Maske geklemmt). Zeilenbaender
+/// parallel, liest eine Kopie.
+pub fn add_rand(mask: &mut [u8], w: usize, h: usize) {
+    if w == 0 || h == 0 {
+        return;
     }
+    let src = mask.to_vec();
+    let n = threads().min(h).max(1);
+    let per = h.div_ceil(n);
+    let src = &src;
+    std::thread::scope(|s| {
+        for (i, chunk) in mask.chunks_mut(per * w).enumerate() {
+            s.spawn(move || {
+                let y0 = i * per;
+                for (j, row) in chunk.chunks_mut(w).enumerate() {
+                    let y = y0 + j;
+                    let up = &src[y.saturating_sub(1) * w..][..w];
+                    let mid = &src[y * w..][..w];
+                    let dn = &src[(y + 1).min(h - 1) * w..][..w];
+                    for (x, o) in row.iter_mut().enumerate() {
+                        if *o != 0 {
+                            continue;
+                        }
+                        let l = mid[x.saturating_sub(1)];
+                        let r = mid[(x + 1).min(w - 1)];
+                        if up[x].max(dn[x]).max(l).max(r) >= EDGE_MIN {
+                            *o = EDGE_RAND;
+                        }
+                    }
+                }
+            });
+        }
+    });
 }
 
 struct Band {
@@ -356,7 +401,8 @@ pub fn measure_with(
         frac.extend(b.frac);
         px_over += b.px_over;
     }
-    let nz = edges.iter().filter(|v| **v != 0).count();
+    add_rand(&mut edges, ew, eh);
+    let nz = edges.iter().filter(|v| **v >= EDGE_MIN).count();
     SharpnessMap {
         edges_fraction: nz as f64 / edges.len() as f64,
         edges,
@@ -370,8 +416,9 @@ pub fn measure_with(
     }
 }
 
-/// Kachel-Maske (Prototyp `measure_tile`): R8 in Fenstergroesse, Sobel mit
-/// 1 Pixel Rand aus `img`, an der Quelle geklemmt.
+/// Kachel-Maske (Prototyp `measure_tile`): R8 in Fenstergroesse (Format wie
+/// `edges`, mit Rand), Sobel mit 1 Pixel Rand aus `img`, an der Quelle
+/// geklemmt.
 pub fn measure_tile(img: &Rgb16Image, window: [u32; 4], th: &Thresholds) -> Vec<u8> {
     let [wx, wy, ww, wh] = window.map(|v| v as usize);
     let w = img.width as usize;
@@ -402,6 +449,7 @@ pub fn measure_tile(img: &Rgb16Image, window: [u32; 4], th: &Thresholds) -> Vec<
             });
         }
     });
+    add_rand(&mut out, ww, wh);
     out
 }
 
