@@ -34,7 +34,7 @@ use egui::mutex::RwLock;
 use lumen_core::histogram::{HISTOGRAM_BIN_COUNT, HistogramBins};
 use lumen_gpu::{
     AdapterSummary, DevelopParams, Developer, Gpu, GpuError, GpuTimer, HistogramPass, ReadbackData,
-    ReadbackPass, SourceTexture, output_size,
+    ReadbackPass, RenderRef, SourceTexture, output_size,
 };
 use lumen_raw::{Rgb16Image, box_downscale};
 
@@ -102,6 +102,9 @@ pub enum PreparedKind {
     Proxy,
     /// Rauschmodell aus dem vollen Decode (kein `install`).
     Noise,
+    /// Zoom-Kachel der Lupe: Quellfenster samt `RenderRef` (nur
+    /// `install_slot(RenderSlot::Tile, …)`, N7 Task 6).
+    Tile,
 }
 
 /// Aufbereitetes Bild, das `Renderer::install` eintauscht (`Noise` nie).
@@ -138,6 +141,15 @@ pub enum PrepareJob {
         generation: u64,
         image: Arc<Rgb16Image>,
     },
+    /// Zoom-Kachel der Lupe (N7 Ruling 5, C-M7): `r.window` wird als eigenes
+    /// `Rgb16Image` aus `full` geschnitten und ueber `SourceTexture::upload`
+    /// hochgeladen; `render_slot(RenderSlot::Tile, …)` liest `r` aus dem
+    /// installierten Platz.
+    Tile {
+        generation: u64,
+        full: Arc<Rgb16Image>,
+        r: RenderRef,
+    },
 }
 
 impl PrepareJob {
@@ -146,7 +158,8 @@ impl PrepareJob {
         match self {
             PrepareJob::Preview { generation, .. }
             | PrepareJob::Proxy { generation, .. }
-            | PrepareJob::Noise { generation, .. } => *generation,
+            | PrepareJob::Noise { generation, .. }
+            | PrepareJob::Tile { generation, .. } => *generation,
         }
     }
 
@@ -155,6 +168,7 @@ impl PrepareJob {
             PrepareJob::Preview { .. } => PreparedKind::Preview,
             PrepareJob::Proxy { .. } => PreparedKind::Proxy,
             PrepareJob::Noise { .. } => PreparedKind::Noise,
+            PrepareJob::Tile { .. } => PreparedKind::Tile,
         }
     }
 }
@@ -438,6 +452,8 @@ enum Inhalt {
     Proxy(Box<ProxySatz>),
     /// Rauschmodell aus dem vollen Decode samt Generation.
     Noise(u64, NoiseModel),
+    /// Quellfenster der Zoom-Kachel samt Bezug.
+    Tile(SourceTexture, RenderRef),
 }
 
 /// Ergebnis von `WgpuRenderer::preparer`.
@@ -449,12 +465,13 @@ impl PreparedValue for WgpuPrepared {
             Inhalt::Preview(_) => PreparedKind::Preview,
             Inhalt::Proxy(_) => PreparedKind::Proxy,
             Inhalt::Noise(..) => PreparedKind::Noise,
+            Inhalt::Tile(..) => PreparedKind::Tile,
         }
     }
 
     fn noise(&self) -> Option<(u64, NoiseModel)> {
         match &self.0 {
-            Inhalt::Preview(_) => None,
+            Inhalt::Preview(_) | Inhalt::Tile(..) => None,
             Inhalt::Proxy(s) => Some((s.generation, s.noise)),
             Inhalt::Noise(g, m) => Some((*g, *m)),
         }
@@ -465,8 +482,12 @@ impl PreparedValue for WgpuPrepared {
 struct SlotSatz {
     /// Feste egui-ID (Filter nach `RenderSlot::filter`).
     id: TextureId,
+    /// Filter, mit dem `id` zuletzt angemeldet wurde.
+    filter: wgpu::FilterMode,
     source: Option<SourceTexture>,
     out: Option<Ziel>,
+    /// Bezug der Kachel (nur `RenderSlot::Tile`).
+    tile: Option<RenderRef>,
 }
 
 /// Indizes in `WgpuRenderer::ids`.
@@ -680,10 +701,91 @@ impl WgpuRenderer {
             s,
             SlotSatz {
                 id,
+                filter,
                 source: Some(source),
                 out: Some(out),
+                tile: None,
             },
         );
+    }
+
+    /// Kachel-Quelle in den Platz `Tile`; eine vorhandene Ausgabe bleibt bis
+    /// zum naechsten `render_slot` sichtbar.
+    fn kachel_einsetzen(&mut self, source: SourceTexture, r: RenderRef) {
+        let s = RenderSlot::Tile;
+        if let Some(x) = self.slots.get_mut(&s) {
+            if let Some(alt) = x.source.replace(source) {
+                self.developer.evict_source(alt.id);
+            }
+            x.tile = Some(r);
+            return;
+        }
+        let filter = s.filter();
+        let id = self.egui.write().register_native_texture(
+            &self.gpu.device,
+            &self.platzhalter.view,
+            filter,
+        );
+        self.slots.insert(
+            s,
+            SlotSatz {
+                id,
+                filter,
+                source: Some(source),
+                out: None,
+                tile: Some(r),
+            },
+        );
+    }
+
+    /// Rendert die Kachel ueber den ungecachten Weg (`render_uncached_ref`,
+    /// Ausgabe im `out_format` des Developers) in Kachelgroesse und haengt
+    /// die egui-ID mit `Nearest` auf die neue Textur.
+    fn kachel_rendern(&mut self, p: &DevelopParams) -> Result<(), RenderError> {
+        let s = RenderSlot::Tile;
+        let Some(satz) = self.slots.get(&s) else {
+            return Err(RenderError::gpu("Kachel-Platz ohne Kachel"));
+        };
+        let (Some(src), Some(r)) = (satz.source.as_ref(), satz.tile) else {
+            return Err(RenderError::gpu("Kachel-Platz ohne Kachel"));
+        };
+        let gpu = &self.gpu;
+        let oom = gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let validation = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let ergebnis = self
+            .developer
+            .render_uncached_ref(gpu, src, p, r, &mut |cmd, _| {
+                gpu.queue.submit([cmd]);
+                None
+            });
+        let fehler_validation = pollster::block_on(validation.pop());
+        let fehler_oom = pollster::block_on(oom.pop());
+        if let Some(e) = fehler_oom {
+            return Err(GpuError::OutOfMemory(e.to_string()).into());
+        }
+        if let Some(e) = fehler_validation {
+            return Err(RenderError::gpu(e));
+        }
+        let texture = ergebnis?;
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let size = [texture.width(), texture.height()];
+        let id = satz.id;
+        let filter = s.filter();
+        self.egui.write().update_egui_texture_from_wgpu_texture(
+            &self.gpu.device,
+            &view,
+            filter,
+            id,
+        );
+        if let Some(x) = self.slots.get_mut(&s) {
+            x.filter = filter;
+            x.out = Some(Ziel {
+                texture,
+                view,
+                size,
+            });
+        }
+        Ok(())
     }
 
     /// Rendert die Quelle des Platzes in seine Ausgabe (Groesse nach
@@ -818,12 +920,21 @@ fn lese_textur(proxy: Option<&ProxySatz>, t: Target) -> Option<&wgpu::Texture> {
 /// (OutOfMemory, Validation, Spec „Fehlerbehandlung“). Die Bereiche gelten
 /// je Thread, hier also fuer `lumen-prepare`.
 fn vorbereiten(gpu: &Gpu, job: PrepareJob) -> Result<WgpuPrepared, RenderError> {
+    let kachel = job.kind() == PreparedKind::Tile;
     let oom = gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     let validation = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
     let ergebnis = vorbereiten_ohne_bereich(gpu, job);
     let fehler_validation = pollster::block_on(validation.pop());
     let fehler_oom = pollster::block_on(oom.pop());
     let ergebnis = ergebnis?;
+    // Kachel: fehlender Grafikspeicher ist ein Fall fuer den Rueckfall der
+    // Lupe (halbe Kachel, dann Vorschau), kein allgemeiner Grafikfehler.
+    if kachel
+        && gpu.lost_reason().is_none()
+        && let Some(e) = &fehler_oom
+    {
+        return Err(RenderError::oom(e));
+    }
     if let Some(e) = fehler_oom.or(fehler_validation) {
         return Err(match gpu.lost_reason() {
             Some(grund) => GpuError::DeviceLost(grund).into(),
@@ -937,6 +1048,35 @@ fn vorbereiten_ohne_bereich(gpu: &Gpu, job: PrepareJob) -> Result<WgpuPrepared, 
             generation,
             estimate_noise(&image, NOISE_STRIDE),
         ))),
+        PrepareJob::Tile { full, r, .. } => {
+            r.check().map_err(GpuError::BadRenderRef)?;
+            if r.src_size != [full.width, full.height] {
+                return Err(GpuError::BadRenderRef(format!(
+                    "Quelle {:?} ist nicht {}x{}",
+                    r.src_size, full.width, full.height
+                ))
+                .into());
+            }
+            let teil = ausschnitt(&full, r.window);
+            let source = SourceTexture::upload(gpu, &teil)?;
+            Ok(WgpuPrepared(Inhalt::Tile(source, r)))
+        }
+    }
+}
+
+/// Ausschnitt `f` (x, y, w, h) einer `Rgb16Image` als eigenes Bild (Kopie
+/// der Zeilen, wie der N8-Export).
+fn ausschnitt(img: &Rgb16Image, f: [u32; 4]) -> Rgb16Image {
+    let breite = img.width as usize;
+    let mut data = Vec::with_capacity(f[2] as usize * f[3] as usize * 3);
+    for y in f[1] as usize..(f[1] + f[3]) as usize {
+        let s = (y * breite + f[0] as usize) * 3;
+        data.extend_from_slice(&img.data[s..s + f[2] as usize * 3]);
+    }
+    Rgb16Image {
+        width: f[2],
+        height: f[3],
+        data,
     }
 }
 
@@ -967,8 +1107,9 @@ impl Renderer for WgpuRenderer {
                 self.proxy = Some(s);
                 self.timer_leeren();
             }
-            // Die App tauscht kein Rauschmodell ein (sie liest `noise()`).
-            Inhalt::Noise(..) => {}
+            // Die App tauscht kein Rauschmodell ein (sie liest `noise()`),
+            // eine Kachel gehoert nur in den Platz `Tile`.
+            Inhalt::Noise(..) | Inhalt::Tile(..) => {}
         }
     }
 
@@ -1187,9 +1328,14 @@ impl Renderer for WgpuRenderer {
             return;
         }
         let satz = match p.0 {
-            Inhalt::Proxy(satz) => satz,
-            // Vorschau und Rauschmodell haben keinen Platz.
-            Inhalt::Preview(_) | Inhalt::Noise(..) => return,
+            Inhalt::Proxy(satz) if s != RenderSlot::Tile => satz,
+            Inhalt::Tile(source, r) if s == RenderSlot::Tile => {
+                self.kachel_einsetzen(source, r);
+                return;
+            }
+            // Vorschau und Rauschmodell haben keinen Platz; Kachel und Proxy
+            // nur ihren eigenen.
+            _ => return,
         };
         let ProxySatz { source, full, .. } = *satz;
         // Vorhandene Ausgabe bleibt sichtbar, bis neu gerendert wird.
@@ -1207,9 +1353,8 @@ impl Renderer for WgpuRenderer {
     fn render_slot(&mut self, s: RenderSlot, p: &DevelopParams) -> Result<(), RenderError> {
         match s {
             RenderSlot::Editor => self.render(Target::Full, p),
-            // Die Kachel bringt ihren `RenderRef` mit `PrepareJob::Tile`
-            // (Task 6); bis dahin gibt es keinen Kachel-Auftrag.
-            RenderSlot::Tile => Err(RenderError::gpu("Kachel-Platz ohne Kachel")),
+            // Die Kachel bringt ihren `RenderRef` mit `PrepareJob::Tile`.
+            RenderSlot::Tile => self.kachel_rendern(p),
             RenderSlot::Loupe(_) => self.platz_rendern(s, p),
         }
     }
@@ -1220,6 +1365,10 @@ impl Renderer for WgpuRenderer {
         }
         let satz = self.slots.get(&s)?;
         satz.out.as_ref().map(|z| (satz.id, z.size))
+    }
+
+    fn slot_filter(&self, s: RenderSlot) -> wgpu::FilterMode {
+        self.slots.get(&s).map_or_else(|| s.filter(), |x| x.filter)
     }
 
     fn request_thumb_slot(&mut self, s: RenderSlot, p: &DevelopParams, long_edge: u32) -> bool {
@@ -1266,6 +1415,7 @@ impl Renderer for WgpuRenderer {
         self.release_slot_source(s);
         if let Some(x) = self.slots.get_mut(&s) {
             x.out = None;
+            x.tile = None;
             let id = x.id;
             self.egui.write().update_egui_texture_from_wgpu_texture(
                 &self.gpu.device,

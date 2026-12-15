@@ -280,8 +280,8 @@ const EXPORT: &[&str] = &[
     ids::EXPORT_QUIT_CANCEL,
 ];
 
-/// N7 Lupe (Task 4, ohne Zoom-IDs): Szenario `tests/loupe.rs`
-/// `testids_vollstaendig`.
+/// N7 Lupe: Szenarien `tests/loupe.rs` `testids_vollstaendig` (Task 4) und
+/// `tests/loupe_zoom.rs` `zoom_testids_vollstaendig` (Task 6).
 const LUPE: &[&str] = &[
     ids::LOUPE,
     ids::LOUPE_DIALOG,
@@ -296,6 +296,12 @@ const LUPE: &[&str] = &[
     ids::LOUPE_EDIT,
     ids::LOUPE_AUTO_ADVANCE,
     ids::LOUPE_SIDECAR,
+    // Task 6: 1:1-Zoom.
+    ids::LOUPE_ZOOM_TOGGLE,
+    ids::LOUPE_ZOOM_VIEWPORT,
+    ids::LOUPE_ZOOM_IMAGE,
+    ids::LOUPE_ZOOM_HINT,
+    ids::LOUPE_ZOOM_LOADING,
 ];
 
 #[test]

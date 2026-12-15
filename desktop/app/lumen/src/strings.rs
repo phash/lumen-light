@@ -867,4 +867,22 @@ ui_strings! {
     CMD_LOUPE_NEXT = "Lupe: nächstes Bild";
     CMD_LOUPE_CLOSE = "Lupe schließen";
     CMD_LIBRARY_AUTO_ADVANCE = "Nach Bewertung automatisch weiter";
+
+    // ----- N7 Lupe: 1:1-Zoom (Task 6) -----
+    /// Beschriftung von `loupe-zoom-toggle`.
+    LOUPE_ZOOM = "1:1";
+    /// Titel von `loupe-zoom-toggle` und Name des Befehls.
+    LOUPE_ZOOM_TITLE = "Zoom 1:1 (Z)";
+    /// `loupe-zoom-toggle` aus: kein Bild sichtbar.
+    LOUPE_ZOOM_NONE = "Keine Vorschau zum Zoomen";
+    /// `loupe-zoom-loading`: Zoom vor `Full`.
+    LOUPE_ZOOM_LOADING = "Original wird dekodiert …";
+    /// `loupe-zoom-hint`: Kachel steht (Desktop zeigt die Entwicklung).
+    LOUPE_ZOOM_EDITED = "1:1 – mit Bearbeitung";
+    /// `loupe-zoom-hint`: Decode fehlgeschlagen bzw. Laufwerk offline.
+    LOUPE_ZOOM_NO_ORIGINAL = "Original nicht verfügbar – 1:1 der Vorschau";
+    /// `loupe-zoom-hint`: Datei fehlt.
+    LOUPE_ZOOM_MISSING = "Datei fehlt – 1:1 der Vorschau";
+    /// `loupe-zoom-hint`: auch die Kachel ohne Erweiterung passt nicht.
+    LOUPE_ZOOM_OOM = "Zu wenig Grafikspeicher für 1:1 – Vorschau vergrößert";
 }

@@ -111,6 +111,8 @@ pub mod cmd {
     pub const LOUPE_PREV: &str = "builtin.loupe.prev";
     pub const LOUPE_NEXT: &str = "builtin.loupe.next";
     pub const LOUPE_CLOSE: &str = "builtin.loupe.close";
+    // N7 Task 6: 1:1-Zoom der Lupe (Taste `Z` bringt Task 8).
+    pub const LOUPE_ZOOM_TOGGLE: &str = "builtin.loupe.zoom_toggle";
 }
 
 /// Oberste Flaeche ueber der Hauptansicht (N7): Lupe, Vergleich oder ein

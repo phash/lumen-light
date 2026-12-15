@@ -493,6 +493,7 @@ fn werkzeugleiste_n4_modell() {
         export: false,
         surface: Default::default(),
         loupe_target: false,
+        loupe_can_zoom: false,
     };
     let modell = |e: CommandEnv, crop: bool| {
         ToolbarModel::new(

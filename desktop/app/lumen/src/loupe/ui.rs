@@ -1,19 +1,25 @@
 //! Zeichnen der Lupe (Spec „Lupe“, Layout): Kopfzeile mit Dateiname,
 //! Abzeichen, Position und Schliessen; Bildflaeche mit Blaetterknoepfen;
 //! Leiste „Bild bewerten“. `show` zeichnet nur und gibt Aktionen zurueck,
-//! die `logic()` ausfuehrt.
+//! die `logic()` ausfuehrt. Im 1:1-Zoom (Task 6) zeigt die Bildflaeche das
+//! Ausgabebild in physischen Pixeln: darunter das hochskalierte Proxy- bzw.
+//! Cache-Bild, darueber die Kachel (`Nearest`, Ecke auf dem physischen
+//! Raster); Ziehen verschiebt, ein Klick ohne Ziehen verlaesst den Zoom.
 
 use egui::accesskit::Role;
 use egui::{
-    Align, Align2, Color32, FontId, Id, Layout, Rect, Sense, Ui, UiBuilder, WidgetInfo, pos2, vec2,
+    Align, Align2, Color32, FontId, Id, Layout, Pos2, Rect, Sense, Ui, UiBuilder, WidgetInfo, pos2,
+    vec2,
 };
 use lumen_core::library::meta::{ColorLabel, ImageFlag, ImageMeta};
+use lumen_core::library::zoom::{self as core_zoom, ZoomAnchor, anchor_for_scroll};
 
 use crate::library::meta_controls::{self, PickerState};
 use crate::library::tile_widgets::{self, Spec};
 use crate::ui::{a11y, announce, ids};
 use crate::{strings, theme};
 
+use super::zoom::{DRAG_THRESHOLD_PX, ZoomDrawn, layout, layout_scroll, scroll_box};
 use super::{SWIPE_GAP_S, SWIPE_MIN_PX};
 
 /// Hoehe der Kopfzeile.
@@ -48,10 +54,29 @@ pub struct LoupeModel<'a> {
     pub auto_advance: bool,
     pub announce: &'a str,
     pub focus_close: bool,
+    /// Irgendein Bild ist sichtbar (Ruling 15): `loupe-zoom-toggle` an.
+    pub can_zoom: bool,
+    /// 1:1-Zoom an.
+    pub zoom: Option<ZoomModel>,
+}
+
+/// Was der Zoom zeigt (aus `logic()` vorbereitet).
+pub struct ZoomModel {
+    pub anchor: ZoomAnchor,
+    /// Ganze Ausgabe in physischen Pixeln.
+    pub total: [u32; 2],
+    /// Proxy- bzw. Cache-Bild, auf `total` hochskaliert gezeichnet.
+    pub base: Option<egui::TextureId>,
+    /// Kachel und ihr Rechteck `[x, y, w, h]` in der Ausgabe.
+    pub tile: Option<(egui::TextureId, [u32; 4])>,
+    /// `loupe-zoom-hint`.
+    pub hint: Option<&'static str>,
+    /// `loupe-zoom-loading` (Status-Region).
+    pub loading: Option<&'static str>,
 }
 
 /// Aktion aus dem Frame.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum LoupeAction {
     Close,
     Prev,
@@ -61,6 +86,14 @@ pub enum LoupeAction {
     Rate(u8),
     Flag(ImageFlag),
     Label(Option<ColorLabel>),
+    /// Knopf `loupe-zoom-toggle` (wie Taste `Z`).
+    ZoomToggle,
+    /// Klick ohne Ziehen auf das eingepasste Bild: Zoom mit Anker dort.
+    ZoomAt(ZoomAnchor),
+    /// Ziehen im Zoom: neuer Anker.
+    ZoomPan(ZoomAnchor),
+    /// Klick ohne Ziehen im Zoom: eingepasst.
+    ZoomOut,
 }
 
 /// Ergebnis eines Frames.
@@ -69,6 +102,10 @@ pub struct LoupeOut {
     pub actions: Vec<LoupeAction>,
     /// `loupe-close` hat den Fokus bekommen.
     pub focused: bool,
+    /// Bildflaeche in physischen Pixeln.
+    pub view_px: [u32; 2],
+    /// Im Zoom: was gezeichnet wurde.
+    pub drawn: Option<ZoomDrawn>,
 }
 
 /// Rechteck des Bildes `size`, eingepasst und zentriert in `area`.
@@ -277,14 +314,23 @@ fn inhalt(
                         out.actions.push(LoupeAction::Close);
                     }
                     label(ui, ids::LOUPE_POSITION, &m.position, theme::STONE_400);
+                    zoom_knopf(ui, m, out);
                 });
             },
         );
         // Bildflaeche.
         let hoehe = (ui.available_height() - BAR_H).max(40.0);
         let (bereich, _) = ui.allocate_exact_size(vec2(ganz.width(), hoehe), Sense::hover());
-        match m.image {
-            Some((tex, size)) => {
+        let ppp = ui.ctx().pixels_per_point();
+        out.view_px = [
+            (bereich.width() * ppp).round().max(1.0) as u32,
+            (bereich.height() * ppp).round().max(1.0) as u32,
+        ];
+        match (&m.zoom, m.image) {
+            (Some(z), _) => {
+                out.drawn = Some(zoom_flaeche(ui, bereich, ppp, out.view_px, m, z, out));
+            }
+            (None, Some((tex, size))) => {
                 let rect = fit_rect(bereich, size);
                 ui.painter().image(
                     tex,
@@ -292,12 +338,28 @@ fn inhalt(
                     Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
                     Color32::WHITE,
                 );
-                let r = ui.interact(rect, Id::unique("lumen-loupe-image"), Sense::hover());
+                // Klick (ohne Ziehen) zoomt; nicht fokussierbar wie zuvor.
+                let r = ui.interact(rect, Id::unique("lumen-loupe-image"), Sense::CLICK);
                 let name = m.file_name.clone();
                 r.widget_info(move || WidgetInfo::labeled(Role::Image, true, name.as_str()));
                 a11y::set_test_id(ui.ctx(), r.id, ids::LOUPE_IMAGE);
+                if m.can_zoom
+                    && let Some(p) = klick(ui, &r, Id::unique("lumen-loupe-fit-press"))
+                {
+                    let a = core_zoom::anchor_from_point(
+                        core_zoom::Rect {
+                            left: f64::from(rect.min.x),
+                            top: f64::from(rect.min.y),
+                            width: f64::from(rect.width()),
+                            height: f64::from(rect.height()),
+                        },
+                        f64::from(p.x),
+                        f64::from(p.y),
+                    );
+                    out.actions.push(LoupeAction::ZoomAt(a));
+                }
             }
-            None => {
+            (None, None) => {
                 let mut kind = ui.new_child(
                     UiBuilder::new()
                         .max_rect(bereich)
@@ -311,7 +373,7 @@ fn inhalt(
                 );
             }
         }
-        if let Some(h) = m.hint {
+        if let Some(h) = m.hint.filter(|_| m.zoom.is_none()) {
             let mut kind = ui.new_child(
                 UiBuilder::new()
                     .max_rect(Rect::from_min_size(
@@ -356,7 +418,10 @@ fn inhalt(
         ) {
             out.actions.push(LoupeAction::Next);
         }
-        if let Some(a) = swipe(ui, bereich, swipe_acc) {
+        // Im Zoom verschiebt Ziehen, es blaettert nicht.
+        if m.zoom.is_none()
+            && let Some(a) = swipe(ui, bereich, swipe_acc)
+        {
             out.actions.push(a);
         }
         // Leiste „Bild bewerten“.
@@ -418,4 +483,196 @@ fn inhalt(
         .response
         .widget_info(|| WidgetInfo::labeled(Role::Group, true, ""));
     a11y::set_test_id(ui.ctx(), karte.response.id, ids::LOUPE_DIALOG);
+}
+
+/// Klick ohne Ziehen auf `r` (Weg < `DRAG_THRESHOLD_PX`, |dx| + |dy|):
+/// Druckpunkt merken, wenn `r` oben liegt; beim Loslassen auswerten.
+fn klick(ui: &Ui, r: &egui::Response, key: Id) -> Option<Pos2> {
+    let (gedrueckt, losgelassen, pos) = ui.input(|i| {
+        (
+            i.pointer.primary_pressed(),
+            i.pointer.primary_released(),
+            i.pointer.latest_pos(),
+        )
+    });
+    if gedrueckt
+        && r.hovered()
+        && let Some(p) = pos
+    {
+        ui.ctx().data_mut(|d| d.insert_temp(key, p));
+    }
+    if !losgelassen {
+        return None;
+    }
+    let start: Option<Pos2> = ui.ctx().data_mut(|d| d.remove_temp(key));
+    let (a, b) = (start?, pos?);
+    let d = b - a;
+    (d.x.abs() + d.y.abs() < DRAG_THRESHOLD_PX).then_some(a)
+}
+
+/// Knopf `loupe-zoom-toggle` („1:1“, `aria-pressed`); ohne Bild aus mit
+/// „Keine Vorschau zum Zoomen“ (Titel und Beschreibung).
+fn zoom_knopf(ui: &mut Ui, m: &LoupeModel<'_>, out: &mut LoupeOut) {
+    let an = m.can_zoom || m.zoom.is_some();
+    let titel = if an {
+        strings::LOUPE_ZOOM_TITLE
+    } else {
+        strings::LOUPE_ZOOM_NONE
+    };
+    let spec = Spec {
+        test_id: ids::LOUPE_ZOOM_TOGGLE,
+        label: strings::LOUPE_ZOOM,
+        tooltip: Some(titel),
+        pressed: Some(m.zoom.is_some()),
+        expanded: None,
+        focusable: true,
+    };
+    let r = ui
+        .add_enabled_ui(an, |ui| {
+            tile_widgets::text_button(ui, BTN_H, strings::LOUPE_ZOOM, &spec)
+        })
+        .inner;
+    ui.ctx()
+        .accesskit_node_builder(r.id, |n| n.set_description(titel));
+    if r.clicked() && an {
+        out.actions.push(LoupeAction::ZoomToggle);
+    }
+}
+
+/// Bildflaeche im Zoom: Ziehen verschiebt (ab `DRAG_THRESHOLD_PX`), ein
+/// Klick ohne Ziehen verlaesst den Zoom. Bild und Kachel liegen mit ihrer
+/// linken oberen Ecke auf dem physischen Raster, die Kachel in Groesse
+/// Pixel / `ppp` (echtes 1:1, Manuel O2 = a).
+fn zoom_flaeche(
+    ui: &mut Ui,
+    bereich: Rect,
+    ppp: f32,
+    view: [u32; 2],
+    m: &LoupeModel<'_>,
+    z: &ZoomModel,
+    out: &mut LoupeOut,
+) -> ZoomDrawn {
+    let r = ui.interact(
+        bereich,
+        Id::unique("lumen-loupe-zoom"),
+        Sense::CLICK | Sense::DRAG,
+    );
+    r.widget_info(|| WidgetInfo::labeled(Role::ScrollView, true, ""));
+    a11y::set_test_id(ui.ctx(), r.id, ids::LOUPE_ZOOM_VIEWPORT);
+    let total = z.total;
+    let basis = layout(z.anchor, total, view);
+    let mut scroll = basis.scroll;
+    // Ziehen: Start (Punkt, Verschiebung), ab der Schwelle gilt es als Ziehen.
+    let key = Id::unique("lumen-loupe-zoom-drag");
+    let (gedrueckt, unten, losgelassen, pos) = ui.input(|i| {
+        (
+            i.pointer.primary_pressed(),
+            i.pointer.primary_down(),
+            i.pointer.primary_released(),
+            i.pointer.latest_pos(),
+        )
+    });
+    if gedrueckt
+        && r.hovered()
+        && let Some(p) = pos
+    {
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(key, (p, basis.scroll, false)));
+    }
+    let zug: Option<(Pos2, [f64; 2], bool)> = ui.ctx().data(|d| d.get_temp(key));
+    if let Some((start, s0, mut zieht)) = zug {
+        if let Some(p) = pos {
+            let d = p - start;
+            if d.x.abs() + d.y.abs() >= DRAG_THRESHOLD_PX {
+                zieht = true;
+            }
+            if zieht {
+                let neu = layout_scroll(
+                    [s0[0] - f64::from(d.x * ppp), s0[1] - f64::from(d.y * ppp)],
+                    total,
+                    view,
+                );
+                scroll = neu.scroll;
+                if scroll != basis.scroll {
+                    let b = scroll_box(total, view);
+                    out.actions.push(LoupeAction::ZoomPan(anchor_for_scroll(
+                        scroll[0], scroll[1], b,
+                    )));
+                }
+            }
+        }
+        if losgelassen || !unten {
+            ui.ctx()
+                .data_mut(|d| d.remove_temp::<(Pos2, [f64; 2], bool)>(key));
+            if losgelassen && !zieht {
+                out.actions.push(LoupeAction::ZoomOut);
+            }
+        } else {
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(key, (start, s0, zieht)));
+        }
+    }
+    let lage = layout_scroll(scroll, total, view);
+    // Ecke der Flaeche auf dem physischen Raster, Versatz in ganzen Pixeln.
+    let ox = f64::from((bereich.min.x * ppp).round()) + lage.offset[0];
+    let oy = f64::from((bereich.min.y * ppp).round()) + lage.offset[1];
+    let pt = |v: f64| (v / f64::from(ppp)) as f32;
+    let bild = Rect::from_min_size(
+        pos2(pt(ox), pt(oy)),
+        vec2(pt(f64::from(total[0])), pt(f64::from(total[1]))),
+    );
+    let painter = ui.painter_at(bereich);
+    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    if let Some(tex) = z.base {
+        painter.image(tex, bild, uv, Color32::WHITE);
+    }
+    let kachel = z.tile.map(|(tex, t)| {
+        let k = Rect::from_min_size(
+            pos2(pt(ox + f64::from(t[0])), pt(oy + f64::from(t[1]))),
+            vec2(pt(f64::from(t[2])), pt(f64::from(t[3]))),
+        );
+        painter.image(tex, k, uv, Color32::WHITE);
+        k
+    });
+    let sichtbar = bild.intersect(bereich);
+    if sichtbar.is_positive() {
+        let b = ui.interact(
+            sichtbar,
+            Id::unique("lumen-loupe-zoom-image"),
+            Sense::hover(),
+        );
+        let name = m.file_name.clone();
+        b.widget_info(move || WidgetInfo::labeled(Role::Image, true, name.as_str()));
+        a11y::set_test_id(ui.ctx(), b.id, ids::LOUPE_ZOOM_IMAGE);
+    }
+    // Hinweis bzw. Status oben links.
+    if z.hint.is_some() || z.loading.is_some() {
+        let mut kind = ui.new_child(
+            UiBuilder::new()
+                .max_rect(Rect::from_min_size(
+                    bereich.left_top() + vec2(8.0, 8.0),
+                    vec2(bereich.width() - 16.0, 24.0),
+                ))
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        egui::Frame::new()
+            .fill(theme::STONE_900)
+            .inner_margin(egui::Margin::symmetric(6, 2))
+            .show(&mut kind, |ui| {
+                if let Some(h) = z.hint {
+                    label(ui, ids::LOUPE_ZOOM_HINT, h, theme::AMBER_300);
+                }
+                if let Some(t) = z.loading {
+                    let r = label(ui, ids::LOUPE_ZOOM_LOADING, t, theme::STONE_200);
+                    a11y::set_live(ui.ctx(), r.id, egui::accesskit::Live::Polite);
+                }
+            });
+    }
+    ZoomDrawn {
+        ppp,
+        viewport: bereich,
+        image: bild,
+        base: z.base.is_some(),
+        tile: kachel,
+    }
 }

@@ -87,6 +87,11 @@ pub struct CommandEnv {
     /// Die Lupe hat ein Ziel: Liste nicht leer (aktives Bild, sonst das
     /// erste). Nicht Teil von `EvalEnv`.
     pub loupe_target: bool,
+    /// Die Lupe zeigt irgendein Bild (Proxy oder Cache-Bild, Ruling 15):
+    /// `builtin.loupe.zoom_toggle` an. Nicht Teil von `EvalEnv` (wie
+    /// `loupe_target`, Task 4; ein Host-Bezeichner wuerde einen
+    /// Plugin-Parameternamen reservieren).
+    pub loupe_can_zoom: bool,
 }
 
 impl CommandEnv {
@@ -568,7 +573,7 @@ impl CommandBus {
             &'static str,
             Option<&'static str>,
             CommandContext,
-        ); 5] = [
+        ); 6] = [
             (
                 cmd::LIBRARY_LOUPE_OPEN,
                 strings::CMD_LIBRARY_LOUPE_OPEN,
@@ -596,6 +601,12 @@ impl CommandBus {
             (
                 cmd::LIBRARY_AUTO_ADVANCE,
                 strings::CMD_LIBRARY_AUTO_ADVANCE,
+                None,
+                CommandContext::Global,
+            ),
+            (
+                cmd::LOUPE_ZOOM_TOGGLE,
+                strings::LOUPE_ZOOM_TITLE,
                 None,
                 CommandContext::Global,
             ),
@@ -702,6 +713,14 @@ impl CommandBus {
         }
         if matches!(c.id, cmd::LOUPE_PREV | cmd::LOUPE_NEXT | cmd::LOUPE_CLOSE)
             && !matches!(env.surface, Overlay::Loupe { .. })
+        {
+            return false;
+        }
+        // Zoom (Task 6): nur in der Lupe und mit sichtbarem Bild; ausschalten
+        // geht immer.
+        if c.id == cmd::LOUPE_ZOOM_TOGGLE
+            && !matches!(env.surface, Overlay::Loupe { zoomed: true })
+            && !(matches!(env.surface, Overlay::Loupe { .. }) && env.loupe_can_zoom)
         {
             return false;
         }

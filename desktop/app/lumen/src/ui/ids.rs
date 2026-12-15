@@ -302,7 +302,7 @@ test_ids! {
     EXPORT_QUIT_ANYWAY = "export-quit-anyway";
     EXPORT_QUIT_CANCEL = "export-quit-cancel";
 
-    // N7 Lupe (`Loupe.tsx`; Zoom-IDs kommen mit Task 6).
+    // N7 Lupe (`Loupe.tsx`).
     LOUPE = "loupe";
     LOUPE_DIALOG = "loupe-dialog";
     LOUPE_TITLE = "loupe-title";
@@ -317,6 +317,12 @@ test_ids! {
     LOUPE_AUTO_ADVANCE = "loupe-auto-advance";
     /// Desktop-ID: Begleitdatei-Hinweis in der Kopfzeile.
     LOUPE_SIDECAR = "loupe-sidecar";
+    /// N7 Task 6: 1:1-Zoom (Knopf, Flaeche, Bild, Hinweis, Status).
+    LOUPE_ZOOM_TOGGLE = "loupe-zoom-toggle";
+    LOUPE_ZOOM_VIEWPORT = "loupe-zoom-viewport";
+    LOUPE_ZOOM_IMAGE = "loupe-zoom-image";
+    LOUPE_ZOOM_HINT = "loupe-zoom-hint";
+    LOUPE_ZOOM_LOADING = "loupe-zoom-loading";
 }
 
 /// Praefix der Meta-Leiste der Lupe (`loupe-star-0..5`, `loupe-pick`, …).

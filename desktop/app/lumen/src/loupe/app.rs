@@ -2,7 +2,8 @@
 //! Felder der App lesen darf). Alle Arbeit laeuft in `logic()`
 //! (`tick_loupe`); `draw_loupe`, Kachel-Aktionen und `dispatch` merken sich
 //! nur eine `LoupeReq`. Task 5: Fenster mit Nachbarn (`loupe_sync`),
-//! Vorab-Entwickeln (`loupe_prefetch`), Rauschmodell aus `Full`.
+//! Vorab-Entwickeln (`loupe_prefetch`), Rauschmodell aus `Full`. Task 6:
+//! 1:1-Zoom (`loupe_zoom_tick`, Kachel ueber `RenderSlot::Tile`).
 
 use std::sync::Arc;
 
@@ -10,17 +11,20 @@ use lumen_catalog::schema::ImageRow;
 use lumen_catalog::{EditRow, ImageId, VolumeKind};
 use lumen_core::edit_state::ImageEditState;
 use lumen_core::editor::EditorState;
+use lumen_core::editor::view_window::zoom_tile_plan;
 use lumen_core::library::loupe::{ListChange, LoupeState};
 use lumen_core::library::meta::ImageMetaPatch;
 use lumen_core::library::view_prefs::LibraryView;
-use lumen_gpu::{DevelopParams, denoise_active};
+use lumen_core::library::zoom::{CENTER_ANCHOR, ZoomAnchor};
+use lumen_gpu::{DevelopParams, RenderRef, denoise_active, output_size, source_window};
 
 use super::LumenApp;
 use crate::catalog_bridge::thumb_io::ThumbIo;
 use crate::clock::Millis;
 use crate::loupe::open::WindowEntry;
 use crate::loupe::prefetch;
-use crate::loupe::ui::{self as loupe_ui, LoupeAction, LoupeModel};
+use crate::loupe::ui::{self as loupe_ui, LoupeAction, LoupeModel, ZoomModel};
+use crate::loupe::zoom::{OomStage, TileKey, ZoomView, layout, upscaled_total};
 use crate::loupe::{
     CURRENT_SLOT, EditWait, Instant, InstantSource, LoupeImage, LoupeOpenEvent, LoupePrepJob,
     LoupeReq, LoupeView, NEIGHBOR_SLOTS, OpenedFrom, Reach, THUMB_REFRESH_MS, sidecar_text,
@@ -125,6 +129,7 @@ impl<R: Renderer> LumenApp<R> {
         self.loupe_refresh_at = None;
         self.loupe_prefetch_at = None;
         self.loupe_sent = None;
+        self.loupe_zoom_drawn = None;
         if !focus {
             return;
         }
@@ -616,6 +621,7 @@ impl<R: Renderer> LumenApp<R> {
         }
         self.loupe_decode_events(ctx);
         self.loupe_cache_thumbs(ctx);
+        self.loupe_zoom_tick();
         let eigener = self.loupe_render();
         self.loupe_prefetch_at = None;
         // Vorab nur in Frames ohne eigenen Render und nie im Blaetter-Frame.
@@ -631,7 +637,7 @@ impl<R: Renderer> LumenApp<R> {
         if self
             .loupe
             .as_ref()
-            .is_some_and(|v| v.decoding || (!v.installed && !v.live))
+            .is_some_and(|v| v.decoding || (!v.installed && !v.live) || v.zoom.pending.is_some())
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
@@ -662,6 +668,10 @@ impl<R: Renderer> LumenApp<R> {
                     }
                     Err(e) => eprintln!("lumen: Lupe hochladen: {e}"),
                 }
+                continue;
+            }
+            if slot == RenderSlot::Tile {
+                self.loupe_tile_result(generation, r);
                 continue;
             }
             let Some(v) = self.loupe.as_mut() else {
@@ -777,6 +787,7 @@ impl<R: Renderer> LumenApp<R> {
             let richtung =
                 prefetch::window_ids(&self.loupe_ids, v.state.index, v.state.direction)[1];
             let aktuell = v.img.id;
+            let zoom_aktiv = v.zoom.active();
             let Some(i) = v
                 .images_mut()
                 .find(|i| i.id == e.id() && e.generation() >= i.generation)
@@ -819,8 +830,11 @@ impl<R: Renderer> LumenApp<R> {
                     i.installed = false;
                     i.uploading = false;
                     // Nachbarn laden ihre Quelle erst hoch, wenn sie als
-                    // naechste rendern duerfen (`loupe_prefetch`).
-                    if i.id == aktuell {
+                    // naechste rendern duerfen (`loupe_prefetch`); im Zoom
+                    // (neuer Decode fuer die Kachel) bleibt das Live-Bild
+                    // stehen und die Quelle frei.
+                    let gezoomt = zoom_aktiv && i.live;
+                    if i.id == aktuell && !gezoomt {
                         self.loupe_upload(aktuell);
                     }
                 }
@@ -958,6 +972,11 @@ impl<R: Renderer> LumenApp<R> {
         let Some(v) = self.loupe.as_mut() else {
             return false;
         };
+        // Im Zoom bleibt ein Live-Bild stehen (Quelle frei, Spec „Speicher
+        // beim Einschalten“); neu entwickelt wird beim Verlassen.
+        if v.zoom.active() && v.live {
+            return false;
+        }
         let Some((stand, p)) = Self::loupe_stand(&v.img) else {
             return false;
         };
@@ -1218,6 +1237,261 @@ impl<R: Renderer> LumenApp<R> {
                 color_label: Some(l),
                 ..ImageMetaPatch::default()
             }),
+            LoupeAction::ZoomToggle => {
+                self.dispatch(lumen_core::editor::keys::cmd::LOUPE_ZOOM_TOGGLE);
+            }
+            LoupeAction::ZoomAt(a) => {
+                if self.loupe_can_zoom() {
+                    self.loupe_set_zoom(Some(a));
+                }
+            }
+            LoupeAction::ZoomOut => self.loupe_set_zoom(None),
+            LoupeAction::ZoomPan(a) => {
+                // Verschieben ist kein Wechsel: keine Ansage.
+                if let Some(v) = self.loupe.as_mut()
+                    && v.state.zoom.is_some()
+                {
+                    v.state.zoom = Some(a);
+                }
+            }
+        }
+    }
+
+    /// Irgendein Bild ist sichtbar (Ruling 15): Live-Bild oder Sofortbild.
+    pub(super) fn loupe_can_zoom(&self) -> bool {
+        self.loupe
+            .as_ref()
+            .is_some_and(|v| v.live || v.instant.is_some())
+    }
+
+    /// Zoom an/aus; Ansage nur bei einem Wechsel (`LoupeState::set_zoom`).
+    fn loupe_set_zoom(&mut self, z: Option<ZoomAnchor>) {
+        let Some(v) = self.loupe.as_mut() else {
+            return;
+        };
+        if let Some(text) = v.state.set_zoom(z) {
+            self.loupe_announce(text.to_owned());
+        }
+    }
+
+    /// Ganze Ausgabe in physischen Pixeln: mit `Full` exakt, sonst das
+    /// Live- bzw. Sofortbild auf die lange Kante des Originals vergroessert
+    /// (Ruling 15).
+    fn loupe_zoom_total(
+        i: &LoupeImage,
+        live: Option<[u32; 2]>,
+        p: Option<&DevelopParams>,
+    ) -> Option<[u32; 2]> {
+        if let (Some(full), Some(p)) = (i.full.as_ref(), p) {
+            return Some(output_size(full.width, full.height, p));
+        }
+        let lang = i
+            .row
+            .as_ref()
+            .and_then(|r| Some(r.width?.max(r.height?)))
+            .filter(|&l| l > 0);
+        if let Some(size) = live {
+            // Live-Ausgabe des Proxys: Faktor Original / Proxy (Zuschnitt
+            // bleibt erhalten).
+            if let (Some(proxy), Some(l)) = (i.proxy.as_ref(), lang) {
+                let pl = proxy.width.max(proxy.height).max(1);
+                if l > pl {
+                    let s = f64::from(l) / f64::from(pl);
+                    return Some([
+                        ((f64::from(size[0]) * s).round() as u32).max(1),
+                        ((f64::from(size[1]) * s).round() as u32).max(1),
+                    ]);
+                }
+            }
+            return Some(size);
+        }
+        i.instant.as_ref().map(|x| upscaled_total(x.size, lang))
+    }
+
+    /// 1:1-Zoom in `logic()` (Spec „1:1-Zoom“): Ein- und Ausschalten
+    /// (Proxy-Quelle frei bzw. ein Develop beim Verlassen), neuer Decode,
+    /// wenn das Bild `Full` abgegeben hatte, Kachelplan und hoechstens ein
+    /// Kachel-Auftrag unterwegs.
+    fn loupe_zoom_tick(&mut self) {
+        let live_size = self.renderer.slot_texture(CURRENT_SLOT).map(|t| t.1);
+        let Some(v) = self.loupe.as_mut() else {
+            return;
+        };
+        let an = v.state.zoom.is_some();
+        // Verlassen bzw. anderes Bild (Blaettern setzt den Zoom zurueck).
+        if v.zoom.active() && (!an || v.zoom.image != v.img.id) {
+            let gleich = v.zoom.image == v.img.id;
+            let frei = v.zoom.released;
+            v.zoom = ZoomView {
+                view_px: v.zoom.view_px,
+                ..ZoomView::default()
+            };
+            self.renderer.drop_slot(RenderSlot::Tile);
+            if gleich && frei {
+                // Ein Develop aus dem CPU-Proxy.
+                v.img.rendered = None;
+            }
+        }
+        if !an {
+            return;
+        }
+        if !v.zoom.active() {
+            v.zoom.image = v.img.id;
+            v.zoom.released = true;
+            // Proxy-GPU-Quelle samt N5-Caches frei, die Ausgabe bleibt.
+            self.renderer.release_slot_source(CURRENT_SLOT);
+            v.img.installed = false;
+        } else if v.img.installed && v.img.live {
+            // Erst im Zoom entwickeltes Live-Bild: Quelle wieder frei.
+            self.renderer.release_slot_source(CURRENT_SLOT);
+            v.img.installed = false;
+        }
+        // `Full` abgegeben (anderer Nachbar, Task 5): neu dekodieren.
+        let neu_dekodieren = v.img.full.is_none()
+            && v.img.full_seen
+            && v.img.failed.is_none()
+            && matches!(v.img.reach, Reach::Ok { .. });
+        if neu_dekodieren {
+            v.img.full_seen = false;
+            v.img.decoding = true;
+            let id = v.img.id;
+            self.loupe_open.cancel(id);
+            self.loupe_sent = None;
+            self.loupe_request_window();
+        }
+        let Some(v) = self.loupe.as_mut() else {
+            return;
+        };
+        let stand = Self::loupe_stand(&v.img);
+        let p = stand.as_ref().map(|x| &x.1);
+        v.zoom.total = Self::loupe_zoom_total(&v.img, if v.live { live_size } else { None }, p);
+        v.zoom.visible = None;
+        let (Some(full), Some((_, p)), Some(anker)) = (v.img.full.clone(), stand, v.state.zoom)
+        else {
+            return;
+        };
+        let denoise = denoise_active(&p.adjustments);
+        if denoise && !v.img.noise_full {
+            // sigma aus `Full` zuerst (N5 Ruling 3).
+            return;
+        }
+        let src = [full.width, full.height];
+        let out = output_size(src[0], src[1], &p);
+        let view = v.zoom.view_px;
+        if view[0] == 0 || view[1] == 0 {
+            return;
+        }
+        let lage = layout(anker, out, view);
+        let plan = zoom_tile_plan(lage.scroll, view, out, denoise);
+        let edit_hash = v.img.catalog_edit_hash().unwrap_or([0; 32]);
+        let sichtbar = TileKey {
+            image: v.img.id,
+            edit_hash,
+            out_size: out,
+            out_tile: plan.visible.to_array(),
+        };
+        v.zoom.visible = Some(sichtbar.clone());
+        if v.zoom.failed
+            || v.zoom.oom == OomStage::Preview
+            || v.zoom.pending.is_some()
+            || v.zoom.cache.get().is_some_and(|k| k.covers_key(&sichtbar))
+        {
+            return;
+        }
+        let r = if v.zoom.oom == OomStage::Half {
+            plan.visible
+        } else {
+            plan.render
+        };
+        let tile = r.to_array();
+        let rr = RenderRef {
+            src_size: src,
+            window: source_window(&p, src, out, tile),
+            out_size: out,
+            out_tile: tile,
+        };
+        self.loupe_gen += 1;
+        let generation = self.loupe_gen;
+        v.zoom.pending = Some((
+            generation,
+            TileKey {
+                out_tile: tile,
+                ..sichtbar
+            },
+        ));
+        let job = LoupePrepJob {
+            slot: RenderSlot::Tile,
+            generation,
+            job: PrepareJob::Tile {
+                generation,
+                full,
+                r: rr,
+            },
+        };
+        if let Err(e) = self.loupe_prep.send(job) {
+            v.zoom.pending = None;
+            v.zoom.failed = true;
+            eprintln!("lumen: Lupe Kachel: {e}");
+        }
+    }
+
+    /// Ergebnis eines Kachel-Auftrags: nur der zuletzt gestellte zaehlt und
+    /// nur, solange er den sichtbaren Bereich noch deckt (sonst stellt der
+    /// naechste Frame einen neuen); dann einsetzen, entwickeln, Quelle frei.
+    /// Fehlender Grafikspeicher: erst R ohne Erweiterung, dann die Vorschau.
+    fn loupe_tile_result(
+        &mut self,
+        generation: u64,
+        r: Result<R::Prepared, crate::render::RenderError>,
+    ) {
+        let Some(v) = self.loupe.as_mut() else {
+            return;
+        };
+        let Some((g, key)) = v.zoom.pending.clone() else {
+            return;
+        };
+        if g != generation {
+            return;
+        }
+        v.zoom.pending = None;
+        let fehler = match r {
+            Ok(p) => {
+                let passt = v.zoom.active()
+                    && v.zoom.image == key.image
+                    && v.zoom.visible.as_ref().is_some_and(|s| key.covers_key(s));
+                if !passt {
+                    return;
+                }
+                let Some((_, params)) = Self::loupe_stand(&v.img) else {
+                    return;
+                };
+                self.renderer.install_slot(RenderSlot::Tile, p);
+                match self.renderer.render_slot(RenderSlot::Tile, &params) {
+                    Ok(()) => {
+                        v.zoom.cache.put(key);
+                        // Quelle frei, die Kachel bleibt sichtbar.
+                        self.renderer.release_slot_source(RenderSlot::Tile);
+                        return;
+                    }
+                    Err(e) => e,
+                }
+            }
+            Err(e) => e,
+        };
+        if fehler.oom {
+            v.zoom.oom = match v.zoom.oom {
+                OomStage::Normal => OomStage::Half,
+                OomStage::Half | OomStage::Preview => OomStage::Preview,
+            };
+            if v.zoom.oom == OomStage::Preview {
+                v.zoom.cache.clear();
+                self.renderer.drop_slot(RenderSlot::Tile);
+            }
+        } else {
+            eprintln!("lumen: Lupe Kachel: {}", fehler.text);
+            v.zoom.failed = true;
+            v.zoom.cache.clear();
+            self.renderer.drop_slot(RenderSlot::Tile);
         }
     }
 
@@ -1233,6 +1507,14 @@ impl<R: Renderer> LumenApp<R> {
             cmd::LOUPE_PREV => self.loupe_step(false),
             cmd::LOUPE_NEXT => self.loupe_step(true),
             cmd::LOUPE_CLOSE => self.close_loupe(true),
+            cmd::LOUPE_ZOOM_TOGGLE => {
+                let an = self.loupe.as_ref().is_some_and(|v| v.state.zoom.is_some());
+                if an {
+                    self.loupe_set_zoom(None);
+                } else if self.loupe_can_zoom() {
+                    self.loupe_set_zoom(Some(CENTER_ANCHOR));
+                }
+            }
             cmd::LIBRARY_AUTO_ADVANCE => {
                 let an = !self.settings.library.auto_advance;
                 self.update_settings(|s| s.library.auto_advance = an);
@@ -1255,6 +1537,7 @@ impl<R: Renderer> LumenApp<R> {
     /// Zeichnet die Lupe (nur `ui()`).
     pub(super) fn draw_loupe(&mut self, ctx: &egui::Context) {
         let Some(v) = self.loupe.as_ref() else {
+            self.loupe_zoom_drawn = None;
             return;
         };
         let n = self.loupe_ids.len();
@@ -1282,6 +1565,8 @@ impl<R: Renderer> LumenApp<R> {
             Reach::Unknown => Some(strings::LOUPE_NO_PREVIEW),
         };
         let announce = self.library.announcement().to_owned();
+        let zoom = self.loupe_zoom_model(v, image);
+        let can_zoom = v.live || v.instant.is_some();
         let model = LoupeModel {
             file_name: v.file_name(),
             position: v.state.position_text(n),
@@ -1297,6 +1582,8 @@ impl<R: Renderer> LumenApp<R> {
             auto_advance: self.settings.library.auto_advance,
             announce: &announce,
             focus_close: v.focus_close,
+            can_zoom,
+            zoom,
         };
         let mut swipe = v.swipe;
         let out = loupe_ui::show(ctx, &model, &mut self.loupe_picker, &mut swipe);
@@ -1304,8 +1591,10 @@ impl<R: Renderer> LumenApp<R> {
         let ppp = ctx.pixels_per_point();
         let rect = ctx.content_rect();
         self.loupe_px = (rect.width().max(rect.height()) * ppp) as u32;
+        self.loupe_zoom_drawn = out.drawn;
         if let Some(v) = self.loupe.as_mut() {
             v.swipe = swipe;
+            v.zoom.view_px = out.view_px;
             if out.focused {
                 v.focus_close = false;
             }
@@ -1313,6 +1602,50 @@ impl<R: Renderer> LumenApp<R> {
         // Nur merken: ausgefuehrt in `logic()` (`tick_loupe`).
         self.loupe_reqs
             .extend(out.actions.into_iter().map(LoupeReq::Action));
+    }
+
+    /// Was der Zoom zeigt (`None` = eingepasst): Bild darunter, Kachel,
+    /// Hinweis bzw. Status.
+    fn loupe_zoom_model(
+        &self,
+        v: &LoupeView,
+        image: Option<(egui::TextureId, [u32; 2])>,
+    ) -> Option<ZoomModel> {
+        let anchor = v.state.zoom?;
+        let total = v.zoom.total?;
+        let tile = v
+            .zoom
+            .cache
+            .get()
+            .filter(|k| k.image == v.img.id && k.out_size == total)
+            .filter(|_| v.zoom.oom != OomStage::Preview)
+            .and_then(|k| {
+                self.renderer
+                    .slot_texture(RenderSlot::Tile)
+                    .map(|t| (t.0, k.out_tile))
+            });
+        let hint = match v.reach {
+            Reach::Missing => Some(strings::LOUPE_ZOOM_MISSING),
+            Reach::Offline => Some(strings::LOUPE_ZOOM_NO_ORIGINAL),
+            _ if v.failed.is_some() || v.zoom.failed => Some(strings::LOUPE_ZOOM_NO_ORIGINAL),
+            _ if v.zoom.oom == OomStage::Preview => Some(strings::LOUPE_ZOOM_OOM),
+            _ if tile.is_some() => Some(strings::LOUPE_ZOOM_EDITED),
+            _ => None,
+        };
+        let loading = (hint.is_none() && tile.is_none()).then_some(strings::LOUPE_ZOOM_LOADING);
+        Some(ZoomModel {
+            anchor,
+            total,
+            base: image.map(|i| i.0),
+            tile,
+            hint,
+            loading,
+        })
+    }
+
+    /// Was der letzte Frame im 1:1-Zoom gezeichnet hat (`None` = kein Zoom).
+    pub fn __loupe_zoom_drawn(&self) -> Option<crate::loupe::zoom::ZoomDrawn> {
+        self.loupe_zoom_drawn
     }
 
     /// Offene Anforderungen ausfuehren (Anfang von `tick_loupe`). Eine

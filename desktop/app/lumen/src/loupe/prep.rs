@@ -1,6 +1,6 @@
 //! Hochladen fuer die Lupe (N7 Ruling 4): Thread `lumen-loupe-prep` fuehrt
 //! `PrepareJob`s fuer einen Render-Platz aus (Proxy der Lupe, Neuaufbau des
-//! Editors nach der Lupe; Task 6 ergaenzt die Zoom-Kachel). `logic()`
+//! Editors nach der Lupe, Zoom-Kachel `PrepareJob::Tile`). `logic()`
 //! installiert ein Ergebnis nur, wenn Platz-Belegung und Generation noch
 //! passen.
 

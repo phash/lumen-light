@@ -7,6 +7,7 @@
 //! - `prep`: Hochladen auf `lumen-loupe-prep` (`LoupePrepJob`).
 //! - `prefetch`: Fenster, Vorab-Entwickeln der Nachbarn (Regeln, Konstanten).
 //! - `ui`: Zeichnen (nur Zeichnen, Aktionen gehen an `logic()` zurueck).
+//! - `zoom`: nativer 1:1-Zoom (Lage, Kachel-Schluessel, Zustand; Task 6).
 //! - `app`: Verdrahtung in `LumenApp` (Teilmodul von `app`).
 //!
 //! Die reine Zustandslogik (Blaettern, verlorenes Bild, Auto-Weiter) liegt
@@ -16,6 +17,7 @@ pub mod open;
 pub mod prefetch;
 pub mod prep;
 pub mod ui;
+pub mod zoom;
 
 use std::sync::Arc;
 
@@ -39,7 +41,7 @@ pub use prep::{LoupePrep, LoupePrepJob};
 /// Kachel, Leiste). `logic()` (`tick_loupe`) fuehrt sie aus: Plaetze
 /// freigeben, Editor-GPU freigeben, Decode und Lesezugriffe starten
 /// (N3-Regel „Arbeit nur in `logic()`“, wie `request_open` in N6).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum LoupeReq {
     /// Lupen-Befehl aus `dispatch` (`builtin.library.loupe_open`,
     /// `builtin.loupe.*`, Auto-Weiter).
@@ -271,6 +273,9 @@ pub struct LoupeView {
     pub focus_close: bool,
     /// Summe des laufenden Touchpad-Wischers und Zeit des letzten Ereignisses.
     pub swipe: ([f32; 2], f64),
+    /// 1:1-Zoom des aktuellen Bildes (Task 6); der Anker liegt in
+    /// `state.zoom`.
+    pub zoom: zoom::ZoomView,
 }
 
 impl std::ops::Deref for LoupeView {
@@ -300,6 +305,7 @@ impl LoupeView {
             refreshed: false,
             focus_close: true,
             swipe: ([0.0, 0.0], 0.0),
+            zoom: zoom::ZoomView::default(),
         }
     }
 

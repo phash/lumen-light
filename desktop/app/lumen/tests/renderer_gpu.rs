@@ -703,3 +703,48 @@ fn lupen_plaetze_tauschen_und_ausgabe_bleibt() {
         .expect("nach neuem Upload");
     kein_fehler(&r);
 }
+
+/// N7 Task 6: die Zoom-Kachel (`PrepareJob::Tile`, Ruling 5) laedt nur das
+/// Quellfenster hoch, rendert ueber `render_uncached_ref` in Kachelgroesse
+/// und ist bei egui mit `FilterMode::Nearest` angemeldet (1:1-Pixel).
+#[test]
+fn kachel_platz_nearest_und_ausschnitt() {
+    let _sperre = exklusiv();
+    let mut r = renderer();
+    let prepare = r.preparer();
+    let voll = Arc::new(verlauf(600, 400));
+    let params = DevelopParams::from_adjustments(&Adjustments::new_image());
+    let out = lumen_gpu::output_size(600, 400, &params);
+    let tile = [100, 50, 200, 120];
+    let rr = lumen_gpu::RenderRef {
+        src_size: [600, 400],
+        window: lumen_gpu::source_window(&params, [600, 400], out, tile),
+        out_size: out,
+        out_tile: tile,
+    };
+    let p = prepare(PrepareJob::Tile {
+        generation: 9,
+        full: Arc::clone(&voll),
+        r: rr,
+    })
+    .expect("Kachel aufbereiten");
+    assert_eq!(p.kind(), PreparedKind::Tile);
+    assert_eq!(
+        r.slot_texture(RenderSlot::Tile),
+        None,
+        "noch nicht gerendert"
+    );
+    r.install_slot(RenderSlot::Tile, p);
+    r.render_slot(RenderSlot::Tile, &params)
+        .expect("Kachel rendern");
+    let (id, groesse) = r.slot_texture(RenderSlot::Tile).expect("Kachel");
+    assert_eq!(groesse, [200, 120]);
+    assert_eq!(r.slot_filter(RenderSlot::Tile), wgpu::FilterMode::Nearest);
+    // Quelle frei: die Ausgabe bleibt sichtbar, ein neuer Render scheitert.
+    r.release_slot_source(RenderSlot::Tile);
+    assert_eq!(r.slot_texture(RenderSlot::Tile), Some((id, [200, 120])));
+    assert!(r.render_slot(RenderSlot::Tile, &params).is_err());
+    r.drop_slot(RenderSlot::Tile);
+    assert_eq!(r.slot_texture(RenderSlot::Tile), None);
+    kein_fehler(&r);
+}

@@ -3,7 +3,9 @@
 //! Adapter) gibt der Test ueber `FakeHandle` vor. Die Zielgroessen folgen wie
 //! beim `WgpuRenderer` `lumen_gpu::output_size` der gerenderten Parameter;
 //! `FakeHandle::script_target_oom` laesst die naechste Neuanlage scheitern
-//! (bzw. den naechsten `render_slot` eines Lupen-Platzes).
+//! (bzw. den naechsten `render_slot` eines Lupen- oder Kachel-Platzes; mehrere
+//! Aufrufe zaehlen hoch). Kachel-Auftraege (`PrepareJob::Tile`, N7 Task 6)
+//! zeichnet sie auf (`tile_jobs`) und haelt sie auf Wunsch an (`hold_tile`).
 //! Rauschmodelle (N5 Task 9) liefert sie nur, wenn der Test eine Funktion
 //! setzt (`FakeHandle::set_noise`); `hold_noise` haelt `Noise`-Auftraege auf
 //! `lumen-prepare` an, `script_noise_error` laesst den naechsten scheitern.
@@ -17,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use egui::{Color32, ColorImage, TextureHandle, TextureId, TextureOptions};
 use lumen_core::histogram::HistogramBins;
-use lumen_gpu::{AdapterSummary, DevelopParams, NoiseModel, ReadbackData, output_size};
+use lumen_gpu::{AdapterSummary, DevelopParams, NoiseModel, ReadbackData, RenderRef, output_size};
 
 use super::{
     FrameTimings, PrepareJob, PreparedKind, PreparedValue, Preparer, ReadbackRequest, RenderError,
@@ -47,6 +49,8 @@ pub struct FakePrepared {
     pub drag: Option<[u32; 2]>,
     pub denoise_drag: Option<[u32; 2]>,
     pub noise: Option<NoiseModel>,
+    /// Bezug der Zoom-Kachel (nur `PreparedKind::Tile`).
+    pub tile: Option<RenderRef>,
 }
 
 impl FakePrepared {
@@ -63,7 +67,7 @@ impl PreparedValue for FakePrepared {
 
     fn noise(&self) -> Option<(u64, NoiseModel)> {
         match self.kind {
-            PreparedKind::Preview => None,
+            PreparedKind::Preview | PreparedKind::Tile => None,
             PreparedKind::Proxy | PreparedKind::Noise => self.noise.map(|m| (self.generation, m)),
         }
     }
@@ -95,8 +99,9 @@ struct Zustand {
     timings: FrameTimings,
     /// Aufrufe von `reset_timings`.
     timing_resets: usize,
-    /// Die naechste Ziel-Neuanlage scheitert mit `RenderError::oom`.
-    target_oom: bool,
+    /// So viele naechste Ziel-Neuanlagen bzw. Platz-Renders scheitern mit
+    /// `RenderError::oom`.
+    target_oom: u32,
     /// Rauschmodelle; `None` = Proxy und Noise ohne Modell.
     noise: Option<FakeNoise>,
     /// `Noise`-Auftraege warten, solange gesetzt.
@@ -130,6 +135,10 @@ struct Zustand {
     /// N7 Task 5: vorgegebene Vorhersage fuer `predict_slot_ms` (sonst die
     /// Regel der Spec).
     predict_ms: Option<f64>,
+    /// N7 Task 6: begonnene Kachel-Auftraege (Bezug) in Reihenfolge.
+    tile_jobs: Vec<RenderRef>,
+    /// N7 Task 6: Kachel-Auftraege warten, solange gesetzt.
+    tile_hold: bool,
 }
 
 /// Zugriff des Tests auf die Attrappe, auch nachdem der Renderer in die App
@@ -179,11 +188,40 @@ impl FakeHandle {
         self.z().prepare_errors.push_back(e);
     }
 
-    /// Die naechste Neuanlage der Ziele (Groessenwechsel) scheitert mit
+    /// Die naechste Neuanlage der Ziele (Groessenwechsel) bzw. der naechste
+    /// Render eines Lupen- oder Kachel-Platzes scheitert mit
     /// `RenderError { oom: true, .. }`; die Ziele bleiben, nichts wird
-    /// aufgezeichnet.
+    /// aufgezeichnet. Jeder Aufruf gilt fuer einen weiteren Fehlschlag.
     pub fn script_target_oom(&self) {
-        self.z().target_oom = true;
+        self.z().target_oom += 1;
+    }
+
+    /// Nimmt einen vorgemerkten OOM-Fehlschlag.
+    fn oom_nehmen(z: &mut Zustand) -> bool {
+        if z.target_oom > 0 {
+            z.target_oom -= 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// N7 Task 6: Bezuege der begonnenen Kachel-Auftraege.
+    pub fn tile_jobs(&self) -> Vec<RenderRef> {
+        self.z().tile_jobs.clone()
+    }
+
+    /// N7 Task 6: haelt Kachel-Auftraege an (hoechstens 60 s), bis
+    /// `hold_tile(false)`.
+    pub fn hold_tile(&self, on: bool) {
+        self.z().tile_hold = on;
+    }
+
+    fn tile_warten(&self) {
+        let bis = Instant::now() + NOISE_HOLD_MAX;
+        while self.z().tile_hold && Instant::now() < bis {
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 
     /// Rauschmodelle fuer Proxy- und Noise-Auftraege.
@@ -381,6 +419,8 @@ pub struct FakeRenderer {
 struct FakeSlot {
     source: Option<[u32; 2]>,
     out: Option<[u32; 2]>,
+    /// Bezug der Kachel (nur `RenderSlot::Tile`).
+    tile: Option<RenderRef>,
     tex: TextureHandle,
 }
 
@@ -435,6 +475,12 @@ impl Renderer for FakeRenderer {
                 if let Some(e) = handle.z().noise_errors.pop_front() {
                     return Err(e);
                 }
+            } else if let PrepareJob::Tile { r, .. } = &job {
+                handle.z().tile_jobs.push(*r);
+                handle.tile_warten();
+                if let Some(e) = handle.z().prepare_errors.pop_front() {
+                    return Err(e);
+                }
             } else if let Some(e) = handle.z().prepare_errors.pop_front() {
                 return Err(e);
             }
@@ -447,6 +493,7 @@ impl Renderer for FakeRenderer {
                     drag: None,
                     denoise_drag: None,
                     noise: None,
+                    tile: None,
                 },
                 PrepareJob::Proxy {
                     proxy,
@@ -462,6 +509,7 @@ impl Renderer for FakeRenderer {
                         drag: verkleinert(w, h, drag_edge, u32::MAX),
                         denoise_drag: verkleinert(w, h, denoise_drag_edge, drag_edge),
                         noise: None,
+                        tile: None,
                     }
                     .with_noise(modell)
                 }
@@ -472,6 +520,16 @@ impl Renderer for FakeRenderer {
                     drag: None,
                     denoise_drag: None,
                     noise: modell,
+                    tile: None,
+                },
+                PrepareJob::Tile { r, .. } => FakePrepared {
+                    kind,
+                    generation,
+                    size: [r.window[2], r.window[3]],
+                    drag: None,
+                    denoise_drag: None,
+                    noise: None,
+                    tile: Some(r),
                 },
             })
         })
@@ -491,7 +549,7 @@ impl Renderer for FakeRenderer {
                 self.proxy = Some(p);
             }
             // Wie `WgpuRenderer`: nichts einzutauschen.
-            PreparedKind::Noise => {}
+            PreparedKind::Noise | PreparedKind::Tile => {}
         }
     }
 
@@ -519,7 +577,7 @@ impl Renderer for FakeRenderer {
         };
         let mut z = self.handle.z();
         if neu != alt {
-            if std::mem::take(&mut z.target_oom) {
+            if FakeHandle::oom_nehmen(&mut z) {
                 return Err(RenderError::oom("Attrappe"));
             }
             self.ziele = Some(neu);
@@ -653,7 +711,13 @@ impl Renderer for FakeRenderer {
             self.install(p);
             return;
         }
-        if p.kind != PreparedKind::Proxy {
+        let kachel = s == RenderSlot::Tile;
+        let passt = match p.kind {
+            PreparedKind::Proxy => !kachel,
+            PreparedKind::Tile => kachel,
+            PreparedKind::Preview | PreparedKind::Noise => false,
+        };
+        if !passt {
             return;
         }
         self.handle.z().slot_installs.push(s);
@@ -661,13 +725,23 @@ impl Renderer for FakeRenderer {
         let e = self.slots.entry(s).or_insert_with(|| FakeSlot {
             source: None,
             out: None,
+            tile: None,
             tex: ctx.load_texture(
                 format!("lumen-fake-slot-{s:?}"),
                 ColorImage::filled([1, 1], Color32::from_rgb(140, 120, 100)),
-                TextureOptions::LINEAR,
+                if kachel {
+                    TextureOptions::NEAREST
+                } else {
+                    TextureOptions::LINEAR
+                },
             ),
         });
         e.source = Some(p.size);
+        if kachel {
+            // Ausgabe entsteht erst beim Render (Kachelgroesse).
+            e.tile = p.tile;
+            return;
+        }
         // Wie `WgpuRenderer`: eine vorhandene Ausgabe bleibt sichtbar.
         if e.out.is_none() {
             e.out = Some(p.size);
@@ -677,7 +751,21 @@ impl Renderer for FakeRenderer {
     fn render_slot(&mut self, s: RenderSlot, p: &DevelopParams) -> Result<(), RenderError> {
         match s {
             RenderSlot::Editor => self.render(Target::Full, p),
-            RenderSlot::Tile => Err(RenderError::gpu("Kachel-Platz ohne Kachel")),
+            RenderSlot::Tile => {
+                let Some(x) = self.slots.get_mut(&s) else {
+                    return Err(RenderError::gpu("Kachel-Platz ohne Kachel"));
+                };
+                let (Some(_), Some(r)) = (x.source, x.tile) else {
+                    return Err(RenderError::gpu("Kachel-Platz ohne Kachel"));
+                };
+                let mut z = self.handle.z();
+                if FakeHandle::oom_nehmen(&mut z) {
+                    return Err(RenderError::oom("Attrappe"));
+                }
+                x.out = Some([r.out_tile[2], r.out_tile[3]]);
+                z.slot_calls.push((s, p.clone()));
+                Ok(())
+            }
             RenderSlot::Loupe(_) => {
                 let Some(x) = self.slots.get_mut(&s) else {
                     return Err(RenderError::gpu("render ohne Quelle"));
@@ -686,7 +774,7 @@ impl Renderer for FakeRenderer {
                     return Err(RenderError::gpu("render ohne Quelle"));
                 };
                 let mut z = self.handle.z();
-                if std::mem::take(&mut z.target_oom) {
+                if FakeHandle::oom_nehmen(&mut z) {
                     return Err(RenderError::oom("Attrappe"));
                 }
                 x.out = Some(output_size(src[0], src[1], p));

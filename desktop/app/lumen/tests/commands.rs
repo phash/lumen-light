@@ -80,12 +80,13 @@ const BIBLIOTHEK: [&str; 16] = [
     cmd::LIBRARY_LABEL_BLUE,
 ];
 
-/// Lupe (N7 Task 4).
-const LUPE: [&str; 5] = [
+/// Lupe (N7 Task 4, Zoom Task 6).
+const LUPE: [&str; 6] = [
     cmd::LIBRARY_LOUPE_OPEN,
     cmd::LOUPE_PREV,
     cmd::LOUPE_NEXT,
     cmd::LOUPE_CLOSE,
+    cmd::LOUPE_ZOOM_TOGGLE,
     cmd::LIBRARY_AUTO_ADVANCE,
 ];
 
@@ -130,6 +131,7 @@ fn env(selection: u32, editable: bool) -> CommandEnv {
         export: false,
         surface: Default::default(),
         loupe_target: false,
+        loupe_can_zoom: false,
     }
 }
 
@@ -614,4 +616,25 @@ fn lupen_befehle_nur_mit_ziel_bzw_in_der_lupe() {
         assert!(bus.is_enabled(c, &offen), "{c} in der Lupe");
     }
     assert!(bus.is_enabled(cmd::LIBRARY_AUTO_ADVANCE, &env(0, false)));
+    // Zoom (N7 Task 6): nur in der Lupe mit sichtbarem Bild; im Zoom immer
+    // (ausschalten).
+    assert!(!bus.is_enabled(cmd::LOUPE_ZOOM_TOGGLE, &offen), "ohne Bild");
+    let bild = CommandEnv {
+        loupe_can_zoom: true,
+        ..offen
+    };
+    assert!(bus.is_enabled(cmd::LOUPE_ZOOM_TOGGLE, &bild));
+    let gezoomt = CommandEnv {
+        surface: Overlay::Loupe { zoomed: true },
+        ..offen
+    };
+    assert!(bus.is_enabled(cmd::LOUPE_ZOOM_TOGGLE, &gezoomt));
+    let ohne_lupe = CommandEnv {
+        loupe_can_zoom: true,
+        ..mit
+    };
+    assert!(
+        !bus.is_enabled(cmd::LOUPE_ZOOM_TOGGLE, &ohne_lupe),
+        "ohne Lupe"
+    );
 }

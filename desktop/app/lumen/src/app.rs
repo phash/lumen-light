@@ -628,6 +628,8 @@ pub struct LumenApp<R: Renderer> {
     /// Offene Lupen-Anforderungen aus `ui()`/`dispatch`, `tick_loupe` fuehrt
     /// sie aus.
     loupe_reqs: Vec<crate::loupe::LoupeReq>,
+    /// Was der letzte Frame im 1:1-Zoom gezeichnet hat (Tests, Diagnose).
+    loupe_zoom_drawn: Option<crate::loupe::zoom::ZoomDrawn>,
 }
 
 /// Ein im Editor geoeffnetes Katalog-Bild.
@@ -905,6 +907,7 @@ impl<R: Renderer> LumenApp<R> {
             loupe_thumb_log: Vec::new(),
             loupe_counters: crate::diag::LoupeCounters::default(),
             loupe_reqs: Vec::new(),
+            loupe_zoom_drawn: None,
             editor_gpu_released: false,
         };
         if defekt {
@@ -1015,6 +1018,7 @@ impl<R: Renderer> LumenApp<R> {
             loupe_target: self.view == MainView::Library
                 && self.library.is_open()
                 && self.loupe_target().is_some(),
+            loupe_can_zoom: self.loupe_can_zoom(),
         }
     }
 
@@ -1070,6 +1074,7 @@ impl<R: Renderer> LumenApp<R> {
             | cmd::LOUPE_PREV
             | cmd::LOUPE_NEXT
             | cmd::LOUPE_CLOSE
+            | cmd::LOUPE_ZOOM_TOGGLE
             | cmd::LIBRARY_AUTO_ADVANCE => self.loupe_reqs.push(crate::loupe::LoupeReq::Command(c)),
             cmd::LIBRARY_OPEN_EDITOR => {
                 if let Some(id) = self.library_target() {
@@ -1123,7 +1128,13 @@ impl<R: Renderer> LumenApp<R> {
                 self.on_export_dialog_action(ExportDialogAction::Cancel);
             }
             cmd::ESCAPE if self.library.dialog_open() => self.close_library_dialog(),
-            // Lupe: Esc schliesst sie (Zoom verlassen kommt mit Task 6).
+            // Lupe: Esc verlaesst zuerst den Zoom (Task 6; den ganzen Esc-Stapel
+            // bringt Task 8), sonst schliesst es die Lupe.
+            cmd::ESCAPE if self.loupe.as_ref().is_some_and(|v| v.state.zoom.is_some()) => {
+                self.loupe_reqs.push(crate::loupe::LoupeReq::Action(
+                    crate::loupe::ui::LoupeAction::ZoomOut,
+                ))
+            }
             cmd::ESCAPE if self.loupe.is_some() => self
                 .loupe_reqs
                 .push(crate::loupe::LoupeReq::Command(cmd::LOUPE_CLOSE)),
