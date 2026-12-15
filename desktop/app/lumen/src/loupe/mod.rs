@@ -63,6 +63,10 @@ pub enum LoupeReq {
     CompareOpen(compare::CompareTrigger),
     /// Aktion aus dem Vergleichs-Frame.
     CompareAction(crate::ui::library_compare::CompareAction),
+    /// `builtin.view.loupe_1to1` (Task 15, Manuel O4 = a): Autosave
+    /// flushen, Lupe am Bild des Editors sofort 1:1 am sichtbaren Ausschnitt
+    /// oeffnen; Schliessen kehrt in den Editor zurueck.
+    FromEditor,
 }
 
 /// Platz des aktuellen Bildes; die Nachbarn liegen in `NEIGHBOR_SLOTS`,
@@ -133,6 +137,10 @@ pub enum OpenedFrom {
     Key,
     /// Doppelklick auf eine Kachel.
     Tile,
+    /// „In der Lupe 1:1 prüfen“ im Editor (Task 15): Schliessen kehrt in
+    /// den Editor zurueck (GPU-Neuaufbau, Fokus auf den Viewport), nicht in
+    /// die Bibliothek.
+    Editor,
 }
 
 /// Ein Bild des Lupen-Fensters {aktuell, naechster, voriger} (Spec „Vorab
@@ -183,6 +191,11 @@ pub struct LoupeImage {
     pub gpu_failed: bool,
     /// Schaerfemessung und Overlay des Platzes (Task 7c).
     pub sharp: sharpness::Sharpness,
+    /// Stand des Editors (Task 15, Lupe aus dem Editor): gilt vor dem
+    /// Katalog-Edit, auch solange dessen Upsert unbestaetigt bzw. abgelehnt
+    /// ist (Warteschlange, `lost_own`); nur fuer das Bild der
+    /// Editor-Sitzung.
+    pub own: Option<ImageEditState>,
 }
 
 impl LoupeImage {
@@ -210,6 +223,7 @@ impl LoupeImage {
             decoding: false,
             gpu_failed: false,
             sharp: sharpness::Sharpness::default(),
+            own: None,
         }
     }
 
@@ -222,10 +236,15 @@ impl LoupeImage {
     }
 
     /// Edit-Stand fuer das Live-Bild (Spec „Bildfläche und Quellen“ 5):
-    /// Katalog-Edit, sonst `default_edit_state`; Begleitdatei neuer/defekt/
+    /// Stand des Editors (`own`, Task 15), sonst Katalog-Edit, sonst
+    /// `default_edit_state`; Begleitdatei neuer/defekt/
     /// fremd = Standard. `None`, solange Zeile oder Katalog-Antwort fehlen.
     pub fn edit_state(&self) -> Option<ImageEditState> {
         let row = self.row.as_ref()?;
+        // Aus dem Editor geoeffnet: der Stand des Editors (Task 15).
+        if let Some(own) = &self.own {
+            return Some(own.clone());
+        }
         let EditWait::Loaded(edit) = &self.edit else {
             return None;
         };
@@ -289,6 +308,9 @@ pub struct LoupeView {
     pub refreshed: bool,
     /// Fokus beim ersten Frame auf `loupe-close`.
     pub focus_close: bool,
+    /// Eigene Liste aus genau dem Bild des Editors (Task 15: das Bild steht
+    /// nicht im Ergebnis der Bibliothek); folgt der Bibliothek nicht.
+    pub fixed_list: bool,
     /// Summe des laufenden Touchpad-Wischers und Zeit des letzten Ereignisses.
     pub swipe: ([f32; 2], f64),
     /// 1:1-Zoom des aktuellen Bildes (Task 6); der Anker liegt in
@@ -324,6 +346,7 @@ impl LoupeView {
             since: now,
             refreshed: false,
             focus_close: true,
+            fixed_list: false,
             swipe: ([0.0, 0.0], 0.0),
             zoom: zoom::ZoomView::default(),
             zoom_sharp: sharpness::ZoomSharpness::default(),

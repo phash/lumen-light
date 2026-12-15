@@ -496,6 +496,7 @@ fn werkzeugleiste_n4_modell() {
         surface: Default::default(),
         loupe_target: false,
         loupe_can_zoom: false,
+        loupe_1to1: false,
         pair: false,
         has_presets: false,
         catalog: false,

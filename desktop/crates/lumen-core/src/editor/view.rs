@@ -187,6 +187,42 @@ pub fn uv_to_texel(uv: [f64; 2], size: [u32; 2]) -> [u32; 2] {
     [axis(uv[0], size[0]), axis(uv[1], size[1])]
 }
 
+/// Physische Bildschirmpixel je Pixel der vollen Ausgabe (N7, Manuel O4 =
+/// a, Spec „Editor: Zoom ab 100 %“): angezeigte Breite (eingepasste Breite
+/// `fit` mal `zoom`, logische Punkte) mal `ppp`, geteilt durch die Breite
+/// der vollen Ausgabe `out_full` (nach Crop). Gleiches Mass wie der
+/// Lupen-Massstab (O2 = a); ab 1,0 zeigt der Editor vergroesserte
+/// Proxy-Pixel. Ohne Ausgabe oder Flaeche 0.
+pub fn full_scale(zoom: f64, fit: Rect, out_full: [u32; 2], ppp: f64) -> f64 {
+    if out_full[0] == 0 || fit.size[0].is_nan() || fit.size[0] <= 0.0 {
+        return 0.0;
+    }
+    fit.size[0] * zoom * ppp / f64::from(out_full[0])
+}
+
+/// Mitte des sichtbaren Bildausschnitts in Bild-UV (0..1, Ursprung oben
+/// links): Mitte der Schnittmenge aus Viewport und angezeigtem
+/// Bildrechteck. Ohne Ueberlapp die auf das Bild geklemmte Viewport-Mitte,
+/// ohne Bildflaeche die Bildmitte. Zeigt der Viewport die Ausgabe (kein
+/// Crop-Modus), ist das Ausgabe-UV (Anker von „In der Lupe 1:1 prüfen“).
+pub fn visible_center_out_uv(viewport: Rect, image: Rect) -> [f64; 2] {
+    if !(image.size[0] > 0.0 && image.size[1] > 0.0) {
+        return [0.5, 0.5];
+    }
+    let achse = |i: usize| -> f64 {
+        let (v0, v1) = (viewport.min[i], viewport.min[i] + viewport.size[i]);
+        let (b0, b1) = (image.min[i], image.min[i] + image.size[i]);
+        let (lo, hi) = (v0.max(b0), v1.min(b1));
+        let mitte = if lo <= hi {
+            (lo + hi) / 2.0
+        } else {
+            ((v0 + v1) / 2.0).clamp(b0, b1)
+        };
+        ((mitte - b0) / image.size[i]).clamp(0.0, 1.0)
+    };
+    [achse(0), achse(1)]
+}
+
 /// Split-Position aus einer Zeiger-x-Koordinate, linear ueber das angezeigte
 /// Bildrechteck, geklemmt 0..1 (`CompareSplitOverlay.tsx:38-45`). Ohne Breite
 /// (Web: keine Aenderung) liefert sie die Mitte 0,5 statt NaN.
@@ -208,4 +244,69 @@ pub fn split_key(split: f64, key: &NudgeKey) -> Option<f64> {
         _ => return None,
     };
     Some(js::max(0.0, js::min(1.0, next)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_scale_physisch() {
+        // Eingepasst 1280 breit, volle Ausgabe 6048 breit: Zoom 4,725 zeigt
+        // genau ein Ausgabepixel je physischem Pixel bei ppp 1.
+        let fit = Rect {
+            min: [32.0, 32.0],
+            size: [1280.0, 853.0],
+        };
+        assert_eq!(full_scale(4.725, fit, [6048, 4032], 1.0), 1.0);
+        assert_eq!(full_scale(4.725, fit, [6048, 4032], 2.0), 2.0);
+        assert!(full_scale(4.7, fit, [6048, 4032], 1.0) < 1.0);
+        // Ohne Ausgabe oder ohne Flaeche kein Mass.
+        assert_eq!(full_scale(1.0, fit, [0, 0], 1.0), 0.0);
+        let leer = Rect {
+            min: [0.0, 0.0],
+            size: [0.0, 0.0],
+        };
+        assert_eq!(full_scale(1.0, leer, [6048, 4032], 1.0), 0.0);
+    }
+
+    #[test]
+    fn sichtbare_mitte_in_ausgabe_uv() {
+        let vp = Rect {
+            min: [0.0, 0.0],
+            size: [1000.0, 800.0],
+        };
+        // Bild ganz sichtbar: Mitte des Bildes.
+        let ganz = Rect {
+            min: [100.0, 100.0],
+            size: [800.0, 600.0],
+        };
+        assert_eq!(visible_center_out_uv(vp, ganz), [0.5, 0.5]);
+        // Bild 4000 x 3000 gross, nach links oben verschoben: sichtbar ist
+        // x 1000..2000, y 500..1300 des Bildes.
+        let gross = Rect {
+            min: [-1000.0, -500.0],
+            size: [4000.0, 3000.0],
+        };
+        assert_eq!(visible_center_out_uv(vp, gross), [0.375, 0.3]);
+        // Bild ragt rechts unten hinaus: Mitte des sichtbaren Teils.
+        let rechts = Rect {
+            min: [600.0, 400.0],
+            size: [800.0, 800.0],
+        };
+        assert_eq!(visible_center_out_uv(vp, rechts), [0.25, 0.25]);
+        // Kein Ueberlapp in x: geklemmte Viewport-Mitte; in y Mitte des
+        // Ueberlapps.
+        let weg = Rect {
+            min: [2000.0, 0.0],
+            size: [100.0, 100.0],
+        };
+        assert_eq!(visible_center_out_uv(vp, weg), [0.0, 0.5]);
+        // Bild ohne Flaeche: Mitte.
+        let null = Rect {
+            min: [10.0, 10.0],
+            size: [0.0, 0.0],
+        };
+        assert_eq!(visible_center_out_uv(vp, null), [0.5, 0.5]);
+    }
 }

@@ -374,6 +374,10 @@ const BATCH: &[&str] = &[
     ids::EDITOR_CONFLICT_NOTICE,
 ];
 
+/// N7 Task 15 Editor ab 100 %: Szenarien in `tests/editor_loupe_1to1.rs`
+/// (`abzeichen_ab_full_scale_1`, `lose_datei_befehl_aus`).
+const EDITOR_1TO1: &[&str] = &[ids::EDITOR_ZOOM_PREVIEW, ids::EDITOR_LOUPE_1TO1];
+
 #[test]
 fn ids_vollstaendig_abgedeckt() {
     let mut abgedeckt: BTreeSet<&str> = BTreeSet::new();
@@ -415,6 +419,7 @@ fn ids_vollstaendig_abgedeckt() {
         PRESETS,
         VORSCHLAG,
         BATCH,
+        EDITOR_1TO1,
     ] {
         for id in liste {
             assert!(abgedeckt.insert(id), "{id} doppelt in den Szenarien");

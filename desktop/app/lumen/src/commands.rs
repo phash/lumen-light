@@ -92,6 +92,9 @@ pub struct CommandEnv {
     /// `loupe_target`, Task 4; ein Host-Bezeichner wuerde einen
     /// Plugin-Parameternamen reservieren).
     pub loupe_can_zoom: bool,
+    /// `builtin.view.loupe_1to1` moeglich (N7 Task 15): Editor mit Bild aus
+    /// dem Katalog, Datei erreichbar. Nicht Teil von `EvalEnv`.
+    pub loupe_1to1: bool,
     /// Genau zwei Bilder der Ergebnisliste ausgewaehlt (`compare_pair`,
     /// Knopf `compare-open`). `builtin.library.compare_open` bleibt auch
     /// ohne Paar an (Taste C sagt dann an). Nicht Teil von `EvalEnv`
@@ -182,7 +185,7 @@ impl CommandBus {
     pub fn builtin() -> Self {
         use CommandContext::{Editor, Global};
         // (id, Titel, Menue, Kontext, braucht Bild, braucht bearbeitbares Bild)
-        let tabelle: [Zeile; 46] = [
+        let tabelle: [Zeile; 47] = [
             (
                 cmd::FILE_OPEN,
                 strings::MENU_FILE_OPEN,
@@ -311,6 +314,16 @@ impl CommandBus {
                 Editor,
                 true,
                 true,
+            ),
+            // N7 Task 15 (Manuel O4 = a): Lupe 1:1 am Ausschnitt; immer im
+            // Menue, an nur mit Katalogbild (`CommandEnv::loupe_1to1`).
+            (
+                cmd::VIEW_LOUPE_1TO1,
+                strings::CMD_LOUPE_1TO1,
+                Some(strings::MENU_VIEW),
+                Editor,
+                true,
+                false,
             ),
             (
                 cmd::HELP_SHORTCUTS,
@@ -853,6 +866,9 @@ impl CommandBus {
         // Lupe (N7 Task 4): Oeffnen nur mit Ziel und ohne andere Ebene,
         // Blaettern/Schliessen nur in der Lupe.
         if c.id == cmd::LIBRARY_LOUPE_OPEN && (!env.loupe_target || env.surface != Overlay::None) {
+            return false;
+        }
+        if c.id == cmd::VIEW_LOUPE_1TO1 && (!env.loupe_1to1 || env.surface != Overlay::None) {
             return false;
         }
         if matches!(c.id, cmd::LOUPE_PREV | cmd::LOUPE_NEXT | cmd::LOUPE_CLOSE)

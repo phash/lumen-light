@@ -753,6 +753,9 @@ pub struct LumenApp<R: Renderer> {
     loupe_reqs: Vec<crate::loupe::LoupeReq>,
     /// Was der letzte Frame im 1:1-Zoom gezeichnet hat (Tests, Diagnose).
     loupe_zoom_drawn: Option<crate::loupe::zoom::ZoomDrawn>,
+    /// Stand des Editors fuer die aus dem Editor geoeffnete Lupe (Task 15):
+    /// (Katalog-ID, Stand); gilt dort vor dem Katalog-Edit.
+    loupe_own: Option<(i64, ImageEditState)>,
     /// Offener Vergleich zweier Bilder (N7 Task 7); nie zugleich mit der
     /// Lupe.
     compare: Option<crate::loupe::compare::CompareView>,
@@ -1134,6 +1137,7 @@ impl<R: Renderer> LumenApp<R> {
             loupe_counters: crate::diag::LoupeCounters::default(),
             loupe_reqs: Vec::new(),
             loupe_zoom_drawn: None,
+            loupe_own: None,
             compare: None,
             compare_px: LOUPE_PX_START,
             compare_pickers: Default::default(),
@@ -1252,6 +1256,7 @@ impl<R: Renderer> LumenApp<R> {
                 && self.library.is_open()
                 && self.loupe_target().is_some(),
             loupe_can_zoom: self.loupe_can_zoom(),
+            loupe_1to1: self.view == MainView::Editor && offen && self.loupe_1to1_target().is_ok(),
             // Erst die Anzahl (billig), dann die Reihenfolge der Liste.
             pair: self.view == MainView::Library
                 && self.library.is_open()
@@ -1448,6 +1453,8 @@ impl<R: Renderer> LumenApp<R> {
             cmd::VIEW_ZOOM_IN => self.change_view(|v| v.key_zoom(true)),
             cmd::VIEW_ZOOM_OUT => self.change_view(|v| v.key_zoom(false)),
             cmd::VIEW_RESET => self.change_view(|_| View::default()),
+            // N7 Task 15: Arbeit in `logic()` (`tick_loupe`).
+            cmd::VIEW_LOUPE_1TO1 => self.loupe_reqs.push(crate::loupe::LoupeReq::FromEditor),
             cmd::VIEW_PAN_LEFT => self.change_view(|v| v.pan_by([-PAN_STEP_PX, 0.0])),
             cmd::VIEW_PAN_RIGHT => self.change_view(|v| v.pan_by([PAN_STEP_PX, 0.0])),
             cmd::VIEW_PAN_UP => self.change_view(|v| v.pan_by([0.0, -PAN_STEP_PX])),
@@ -2171,6 +2178,19 @@ impl<R: Renderer> LumenApp<R> {
         self.cpu
     }
 
+    /// Bypass los, Verlaufsschritt abschliessen, Autosave sofort (wie
+    /// Fokusverlust): beim Verlassen des Editors und vor der Lupe aus dem
+    /// Editor (N7 Task 15). Die Sitzung und ihr Verlauf bleiben.
+    fn flush_editor_edits(&mut self, now: Millis) {
+        self.set_bypass(false);
+        self.state.flush();
+        self.note_edit(now);
+        self.autosave.on_focus_lost(now);
+        for o in self.autosave.due(now) {
+            self.send_write(o);
+        }
+    }
+
     /// Hauptansicht wechseln. Ohne Katalog gibt es keine Bibliothek, ohne
     /// offenes Bild keinen Editor. Beim Verlassen des Editors flusht der
     /// Autosave sofort (wie Fokusverlust); die Editor-Sitzung bleibt.
@@ -2183,15 +2203,9 @@ impl<R: Renderer> LumenApp<R> {
         }
         if self.view == MainView::Editor {
             let now = self.clock.now();
-            self.set_bypass(false);
-            self.state.flush();
-            self.note_edit(now);
+            self.flush_editor_edits(now);
             // Verlassen: Editor-Vorschaubild des bearbeiteten Bildes.
             self.request_editor_thumb();
-            self.autosave.on_focus_lost(now);
-            for o in self.autosave.due(now) {
-                self.send_write(o);
-            }
         }
         self.view = v;
         // In den Editor: eine offene Lupe schliesst (ohne Fokus-Rueckgabe),
@@ -7449,6 +7463,14 @@ impl<R: Renderer> LumenApp<R> {
             self.sharpness == crate::loupe::SharpnessView::Heatmap,
         )
         .with_hover(cmd::PRESETS_BATCH_UNDO, self.batch_undo_title())
+        .with_hover(
+            cmd::VIEW_LOUPE_1TO1,
+            self.loupe_1to1_target()
+                .err()
+                .flatten()
+                .filter(|_| self.view == MainView::Editor)
+                .map(str::to_owned),
+        )
     }
 
     // ----- Zeichnen -----
@@ -7537,11 +7559,13 @@ impl<R: Renderer> LumenApp<R> {
         out
     }
 
-    /// Werkzeugleiste aus Befehlsbus, Verlauf und Ansicht.
-    fn toolbar_model(&self) -> toolbar::ToolbarModel {
+    /// Werkzeugleiste aus Befehlsbus, Verlauf und Ansicht; `layout_size`
+    /// = Einpass-Groesse des Viewports (Zoom-Abzeichen, Task 15).
+    fn toolbar_model(&self, layout_size: [u32; 2]) -> toolbar::ToolbarModel {
+        let env = self.command_env();
         toolbar::ToolbarModel::new(
             &self.commands,
-            &self.command_env(),
+            &env,
             ui::HistoryAvail {
                 can_undo: self.state.can_undo(),
                 can_redo: self.state.can_redo(),
@@ -7550,6 +7574,106 @@ impl<R: Renderer> LumenApp<R> {
             self.auto_busy(),
             self.state.bypass,
         )
+        .with_zoom_preview(
+            &self.commands,
+            &env,
+            self.zoom_preview_for(layout_size),
+            self.loupe_1to1_target().err().flatten(),
+        )
+    }
+
+    /// Zoom-Anzeige ab 100 % (N7 Task 15, Manuel O4 = a): `full_scale` aus
+    /// Zoom, eingepasster Groesse (Viewport des letzten Frames) und
+    /// `pixels_per_point`, Abzeichen nur bei Proxy kleiner als die Quelle.
+    /// `None` ohne Bild bzw. ohne Viewport. Nur Lesen, kein Render.
+    pub fn zoom_preview(&self) -> Option<toolbar::ZoomPreview> {
+        let e = self.viewport_input()?;
+        self.zoom_preview_for(e.layout_size)
+    }
+
+    fn zoom_preview_for(&self, layout_size: [u32; 2]) -> Option<toolbar::ZoomPreview> {
+        let s = self.session.as_ref()?;
+        let platz = self.viewport_rect?;
+        let meta = s.meta.as_ref()?;
+        let quelle = [meta.width?, meta.height?];
+        // Volle Ausgabe nach Crop; im Crop-Modus zeigt der Editor den
+        // Identitaets-Crop (wie `develop_params`).
+        let crop = if self.view_ui.crop_mode {
+            CropRect::default()
+        } else {
+            self.state.crop_rect
+        };
+        let aus = lumen_core::transform::crop_output_size(quelle[0], quelle[1], &crop);
+        let fit = lumen_core::editor::view::fit_rect(viewport::to_core(platz), layout_size);
+        let ppp = self.viewport.map_or(1.0, |v| f64::from(v.1));
+        let full_scale = lumen_core::editor::view::full_scale(
+            self.view_ui.view.zoom,
+            fit,
+            [aus.width, aus.height],
+            ppp,
+        );
+        let ab_100 = full_scale >= 1.0;
+        let proxy_kleiner = s
+            .proxy
+            .as_ref()
+            .is_some_and(|p| p.width.max(p.height) < quelle[0].max(quelle[1]));
+        Some(toolbar::ZoomPreview {
+            full_scale,
+            badge: ab_100 && proxy_kleiner,
+            loupe_button: ab_100,
+        })
+    }
+
+    /// Viewport-Flaeche des letzten Frames (Tests: Anker der Lupe).
+    pub fn viewport_rect(&self) -> Option<egui::Rect> {
+        self.viewport_rect
+    }
+
+    /// Ziel von `builtin.view.loupe_1to1`: das Katalogbild der Sitzung.
+    /// `Err(Some(titel))` = aus mit Begruendung (lose Datei, Datei fehlt,
+    /// Laufwerk offline wie `loupe-edit`), `Err(None)` ohne Bild.
+    fn loupe_1to1_target(&self) -> Result<ImageId, Option<&'static str>> {
+        let s = self.session.as_ref().ok_or(None)?;
+        let Some(id) = s.image_id.filter(|_| self.catalog.is_some()) else {
+            return Err(Some(strings::LOUPE_1TO1_CATALOG_ONLY));
+        };
+        match self.library.rows.peek(id).map(|r| self.loupe_reach(r)) {
+            Some(crate::loupe::Reach::Missing) => Err(Some(strings::LOUPE_FILE_MISSING)),
+            Some(crate::loupe::Reach::Offline) => Err(Some(strings::LOUPE_OFFLINE)),
+            _ => Ok(id),
+        }
+    }
+
+    /// Anker der Lupe aus dem Editor (Task 15): Mitte des sichtbaren
+    /// Ausschnitts in Ausgabe-UV. Im Crop-Modus zeigt der Viewport den
+    /// Identitaets-Crop: Anzeige-UV -> Ausgabe-UV ueber das Crop-Rechteck in
+    /// Anzeige-UV (`crop_display_rect`).
+    fn editor_visible_anchor(&self) -> lumen_core::library::zoom::ZoomAnchor {
+        use lumen_core::library::zoom::{CENTER_ANCHOR, ZoomAnchor};
+        let (Some(platz), Some(bild)) = (self.viewport_rect, self.image_rect) else {
+            return CENTER_ANCHOR;
+        };
+        let [mut x, mut y] = lumen_core::editor::view::visible_center_out_uv(
+            viewport::to_core(platz),
+            viewport::to_core(bild),
+        );
+        if self.view_ui.crop_mode
+            && let Some([w, h]) = self.renderer.source_size()
+            && w > 0
+            && h > 0
+        {
+            let r = lumen_core::transform::crop_display_rect(
+                &self.state.crop_rect,
+                self.state.straighten_angle,
+                f64::from(w) / f64::from(h),
+            );
+            let (bw, bh) = (r.x1 - r.x0, r.y1 - r.y0);
+            if bw > 0.0 && bh > 0.0 {
+                x = ((x - r.x0) / bw).clamp(0.0, 1.0);
+                y = ((y - r.y0) / bh).clamp(0.0, 1.0);
+            }
+        }
+        ZoomAnchor { x, y }
     }
 }
 
@@ -8519,7 +8643,7 @@ impl<R: Renderer> LumenApp<R> {
         };
         let overlay_maske = self.state.selected_mask().cloned();
         // Werkzeugleiste nur mit Bild (Spec „Werkzeugleiste“).
-        let leiste = eingabe.is_some().then(|| self.toolbar_model());
+        let leiste = eingabe.as_ref().map(|e| self.toolbar_model(e.layout_size));
         let position = self.position_text();
         let gespeichert_nicht = matches!(self.autosave.status(), SaveStatus::Failed { .. });
         let ziehen = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
@@ -8608,6 +8732,9 @@ impl<R: Renderer> LumenApp<R> {
         if let Some(c) = befehl {
             self.dispatch(c);
         }
+        // Lupe aus dem Editor (N7 Task 15) ueber dem Editor, unter Dialogen
+        // wie in der Bibliothek.
+        self.draw_loupe(ui.ctx());
         self.draw_dialogs(ui);
         if let Some(d) = self.diag.as_mut()
             && gezeigt

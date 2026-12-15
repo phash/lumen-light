@@ -123,14 +123,23 @@ impl<R: Renderer> LumenApp<R> {
     /// Lupe auf `id` oeffnen (Knopf, Doppelklick, Befehl). Gibt die
     /// GPU-Mittel des Editors frei (Spec „Speicherbudget“).
     pub fn open_loupe(&mut self, id: ImageId, from: OpenedFrom) {
-        if self.loupe.is_some() || self.compare.is_some() || self.catalog.is_none() {
-            return;
-        }
         let ids: Vec<i64> = self.library.ids().iter().map(|i| i.0).collect();
+        self.open_loupe_in(id, from, ids, false);
+    }
+
+    /// Lupe auf `id` in der Liste `ids` oeffnen; `fixed` = eigene Liste,
+    /// die der Bibliothek nicht folgt (Task 15: Bild des Editors steht
+    /// nicht im Ergebnis). `false`, wenn nichts geoeffnet wurde.
+    fn open_loupe_in(&mut self, id: ImageId, from: OpenedFrom, ids: Vec<i64>, fixed: bool) -> bool {
+        if self.loupe.is_some() || self.compare.is_some() || self.catalog.is_none() {
+            return false;
+        }
         let Some(state) = LoupeState::open(&ids, id.0, from == OpenedFrom::Key) else {
-            return;
+            return false;
         };
-        self.library.set_active(id);
+        if !fixed {
+            self.library.set_active(id);
+        }
         self.release_editor_gpu_for_overlay();
         let now = self.clock.now();
         // Platzhalter-Eintrag: `loupe_show` legt das aktuelle Bild mit
@@ -138,12 +147,45 @@ impl<R: Renderer> LumenApp<R> {
         let mut v = LoupeView::new(state, from, 0, now);
         v.img.id = 0;
         v.focus_close = true;
+        v.fixed_list = fixed;
         self.loupe = Some(v);
         self.loupe_ids = ids;
         self.loupe_picker = Default::default();
         self.loupe_sent = None;
         self.loupe_thumb_log.clear();
         self.loupe_show();
+        true
+    }
+
+    /// `builtin.view.loupe_1to1` (Task 15, Spec „Editor: Zoom ab 100 %“):
+    /// Autosave flushen, Lupe am Bild des Editors oeffnen (Liste = Ergebnis
+    /// der Bibliothek, wenn das Bild darin steht, sonst nur dieses Bild),
+    /// sofort 1:1 mit dem Anker = Mitte des sichtbaren Ausschnitts in
+    /// Ausgabe-UV. Die Lupe zeigt den Stand des Editors, auch solange sein
+    /// Upsert unbestaetigt ist; die Undo-Historie bleibt unberuehrt.
+    pub(super) fn loupe_from_editor(&mut self) {
+        let Ok(id) = self.loupe_1to1_target() else {
+            return;
+        };
+        if self.loupe.is_some() || self.compare.is_some() || self.catalog.is_none() {
+            return;
+        }
+        let anker = self.editor_visible_anchor();
+        let now = self.clock.now();
+        self.flush_editor_edits(now);
+        let stand = self.state.to_edit_state();
+        let in_liste = self.library.index_of(id).is_some();
+        let ids = if in_liste {
+            self.library.ids().iter().map(|i| i.0).collect()
+        } else {
+            vec![id.0]
+        };
+        self.loupe_own = Some((id.0, stand));
+        if !self.open_loupe_in(id, OpenedFrom::Editor, ids, !in_liste) {
+            self.loupe_own = None;
+            return;
+        }
+        self.loupe_set_zoom(Some(anker));
     }
 
     /// GPU-Mittel des Editors freigeben, solange Lupe oder Vergleich offen
@@ -187,6 +229,16 @@ impl<R: Renderer> LumenApp<R> {
         self.loupe_prefetch_at = None;
         self.loupe_sent = None;
         self.loupe_zoom_drawn = None;
+        self.loupe_own = None;
+        // Aus dem Editor geoeffnet (Task 15): zurueck in den Editor, seine
+        // GPU-Mittel kommen zurueck; Sitzung und Verlauf blieben unberuehrt.
+        if v.opened_from == OpenedFrom::Editor {
+            self.rebuild_editor_gpu();
+            if focus {
+                self.focus_viewport = true;
+            }
+            return;
+        }
         if !focus {
             return;
         }
@@ -396,9 +448,15 @@ impl<R: Renderer> LumenApp<R> {
         let reach = self.loupe_reach(&row);
         let req = self.library.next_req();
         let id = row.id;
+        let own = self
+            .loupe_own
+            .as_ref()
+            .filter(|(k, _)| *k == id.0)
+            .map(|(_, s)| s.clone());
         let Some(i) = overlay_image_mut(&mut self.loupe, &mut self.compare, id.0) else {
             return;
         };
+        i.own = own;
         i.reach = reach;
         i.row = Some(row);
         i.edit = EditWait::Waiting(req);
@@ -667,14 +725,17 @@ impl<R: Renderer> LumenApp<R> {
         }
         // Zeilen nachgeladen bzw. neu (Meta, Edit-Hash, Begleitdatei).
         self.loupe_rows();
-        // Liste der Bibliothek geaendert (Neuladen, Filter, Entfernen).
-        if self.library.ids().len() != self.loupe_ids.len()
-            || self
-                .library
-                .ids()
-                .iter()
-                .zip(&self.loupe_ids)
-                .any(|(a, b)| a.0 != *b)
+        // Liste der Bibliothek geaendert (Neuladen, Filter, Entfernen); eine
+        // eigene Liste (Task 15) folgt ihr nicht.
+        let fest = self.loupe.as_ref().is_some_and(|v| v.fixed_list);
+        if !fest
+            && (self.library.ids().len() != self.loupe_ids.len()
+                || self
+                    .library
+                    .ids()
+                    .iter()
+                    .zip(&self.loupe_ids)
+                    .any(|(a, b)| a.0 != *b))
         {
             self.loupe_ids = self.library.ids().iter().map(|i| i.0).collect();
             let rows = &self.library.rows;
@@ -696,8 +757,10 @@ impl<R: Renderer> LumenApp<R> {
                 }
                 ListChange::Empty => {
                     self.close_loupe(false);
-                    self.library
-                        .request_widget_focus(ids::LIBRARY_HEADING.to_owned());
+                    if self.view == crate::view::View::Library {
+                        self.library
+                            .request_widget_focus(ids::LIBRARY_HEADING.to_owned());
+                    }
                     return;
                 }
             }
@@ -1345,7 +1408,14 @@ impl<R: Renderer> LumenApp<R> {
         let Some(v) = self.loupe.as_mut() else {
             return;
         };
-        if v.refreshed || !v.live || v.state.zoom.is_some() || self.thumbs.editor_pending() {
+        // Mit dem Stand des Editors (Task 15) kein Vorschaubild: sein
+        // Edit-Hash ist noch nicht der des Katalogs.
+        if v.refreshed
+            || !v.live
+            || v.state.zoom.is_some()
+            || v.own.is_some()
+            || self.thumbs.editor_pending()
+        {
             return;
         }
         let Some(hash) = v.catalog_edit_hash() else {
@@ -1942,6 +2012,7 @@ impl<R: Renderer> LumenApp<R> {
                         self.close_compare(false);
                         self.rebuild_editor_gpu();
                     }
+                    LoupeReq::FromEditor => self.loupe_from_editor(),
                     LoupeReq::CompareOpen(t) => self.open_compare(t),
                     LoupeReq::CompareAction(a) => self.on_compare_action(a),
                 }

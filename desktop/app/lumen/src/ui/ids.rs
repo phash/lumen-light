@@ -30,6 +30,10 @@ test_ids! {
     EDITOR_COMPARE_TOGGLE = "editor-compare-toggle";
     EDITOR_WB_PICKER = "editor-wb-picker";
     EDITOR_RESET_VIEW = "editor-reset-view";
+    /// N7 Task 15 (Desktop-ID): Abzeichen „Vorschau“ neben der Zoom-Anzeige.
+    EDITOR_ZOOM_PREVIEW = "editor-zoom-preview";
+    /// N7 Task 15 (Desktop-ID): Knopf „In der Lupe 1:1 prüfen“.
+    EDITOR_LOUPE_1TO1 = "editor-loupe-1to1";
     EDITOR_UNDO = "editor-undo";
     EDITOR_REDO = "editor-redo";
     EDITOR_HELP = "editor-help";

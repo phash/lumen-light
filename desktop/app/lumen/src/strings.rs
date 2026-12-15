@@ -121,6 +121,18 @@ ui_strings! {
     /// Zoom-Knopf: Prozentzahl + dieser Text („100 %“).
     TOOLBAR_ZOOM_SUFFIX = " %";
     TOOLBAR_ZOOM_TOOLTIP = "Ansicht zurücksetzen";
+    /// N7 Task 15 (Manuel O4 = a): Abzeichen `editor-zoom-preview` neben der
+    /// Prozentzahl ab `full_scale` 1,0, wenn der Proxy kleiner als die
+    /// Quelle ist.
+    ZOOM_PREVIEW = "Vorschau";
+    ZOOM_PREVIEW_TITLE = "Ab 100 % zeigt der Editor eine vergrößerte Vorschau. Echte 1:1-Ansicht: In der Lupe 1:1 prüfen.";
+    /// AccessKit-Zusatz des Zoom-Knopfs, solange das Abzeichen steht
+    /// („400 %, Vorschau“).
+    TOOLBAR_ZOOM_PREVIEW_A11Y = ", Vorschau";
+    /// Befehl `builtin.view.loupe_1to1`, Knopf `editor-loupe-1to1`.
+    CMD_LOUPE_1TO1 = "In der Lupe 1:1 prüfen";
+    /// Titel des ausgeschalteten Befehls bei einer losen Datei.
+    LOUPE_1TO1_CATALOG_ONLY = "Nur für Bilder im Katalog";
     TOOLBAR_UNDO = "Rückgängig";
     TOOLBAR_UNDO_TOOLTIP = "Rückgängig (Strg+Z)";
     TOOLBAR_REDO = "Wiederherstellen";

@@ -58,6 +58,24 @@ pub struct ToolButton {
     pub selected: Option<bool>,
     /// Bypass: wirkt solange gehalten, nicht per Klick.
     pub hold: bool,
+    /// Abzeichen statt Knopf (N7 Task 15 „Vorschau“): nicht bedienbar,
+    /// `tooltip` als Titel und AccessKit-Beschreibung.
+    pub badge: bool,
+    /// AccessKit-Zusatz hinter dem sichtbaren Text (Zoom „, Vorschau“).
+    pub a11y_suffix: Option<&'static str>,
+    /// AccessKit-Beschreibung (Begruendung eines ausgeschalteten Knopfs).
+    pub description: Option<&'static str>,
+}
+
+/// Zoom-Anzeige ab 100 % (N7 Task 15, Manuel O4 = a).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ZoomPreview {
+    /// Physische Pixel je Pixel der vollen Ausgabe (`view::full_scale`).
+    pub full_scale: f64,
+    /// Abzeichen „Vorschau“: ab 1,0 und Proxy kleiner als die Quelle.
+    pub badge: bool,
+    /// Knopf „In der Lupe 1:1 prüfen“: ab 1,0.
+    pub loupe_button: bool,
 }
 
 /// Inhalt der Leiste.
@@ -124,6 +142,9 @@ impl ToolbarModel {
             enabled,
             selected: None,
             hold: false,
+            badge: false,
+            a11y_suffix: None,
+            description: None,
         };
         let verschoben = view.view.zoom != 1.0 || view.view.pan != [0.0, 0.0];
         let mut bypass_knopf = knopf(
@@ -263,6 +284,73 @@ impl ToolbarModel {
         }
     }
 
+    /// Zoom ab 100 % (N7 Task 15): hinter der Zoom-Anzeige das Abzeichen
+    /// „Vorschau“ (AccessKit-Name der Anzeige mit „, Vorschau“) und der Knopf
+    /// „In der Lupe 1:1 prüfen“; `off` = Begruendung, wenn der Befehl aus
+    /// ist. Ohne `preview` bleibt die Leiste wie sie ist.
+    pub fn with_zoom_preview(
+        mut self,
+        bus: &CommandBus,
+        env: &CommandEnv,
+        preview: Option<ZoomPreview>,
+        off: Option<&'static str>,
+    ) -> Self {
+        let Some(p) = preview else {
+            return self;
+        };
+        let Some(pos) = self
+            .view
+            .iter()
+            .position(|k| k.test_id == ids::EDITOR_RESET_VIEW)
+        else {
+            return self;
+        };
+        let leer = ToolButton {
+            command: cmd::VIEW_LOUPE_1TO1,
+            text: String::new(),
+            label: None,
+            tooltip: "",
+            test_id: "",
+            icon: None,
+            enabled: false,
+            selected: None,
+            hold: false,
+            badge: false,
+            a11y_suffix: None,
+            description: None,
+        };
+        let mut neu = Vec::new();
+        if p.badge {
+            if let Some(z) = self.view.get_mut(pos) {
+                z.a11y_suffix = Some(strings::TOOLBAR_ZOOM_PREVIEW_A11Y);
+            }
+            neu.push(ToolButton {
+                text: strings::ZOOM_PREVIEW.to_owned(),
+                tooltip: strings::ZOOM_PREVIEW_TITLE,
+                test_id: ids::EDITOR_ZOOM_PREVIEW,
+                badge: true,
+                description: Some(strings::ZOOM_PREVIEW_TITLE),
+                ..leer.clone()
+            });
+        }
+        if p.loupe_button {
+            let an = bus.is_enabled(cmd::VIEW_LOUPE_1TO1, env);
+            let grund = off.filter(|_| !an);
+            neu.push(ToolButton {
+                text: strings::CMD_LOUPE_1TO1.to_owned(),
+                tooltip: grund.unwrap_or(strings::CMD_LOUPE_1TO1),
+                test_id: ids::EDITOR_LOUPE_1TO1,
+                enabled: an,
+                description: grund,
+                ..leer
+            });
+        }
+        let rest = self.view.split_off(pos + 1);
+        self.view.extend(neu);
+        self.view.extend(rest);
+        self
+    }
+
     /// Alle Knoepfe in Zeichenreihenfolge.
     pub fn buttons(&self) -> impl Iterator<Item = &ToolButton> {
         self.view.iter().chain(&self.masks).chain(&self.actions)
@@ -339,8 +427,36 @@ fn paint_icon(ui: &Ui, icon: Icon, r: Rect, farbe: Color32) {
     }
 }
 
+/// Abzeichen (N7 Task 15 „Vorschau“): Text auf Bernstein-Rahmen, Titel als
+/// Tooltip und AccessKit-Beschreibung, nicht fokussierbar.
+fn badge(ui: &mut Ui, k: &ToolButton) {
+    ui.add_space(4.0);
+    let r = ui
+        .add(
+            egui::Label::new(egui::RichText::new(k.text.as_str()).color(theme::AMBER))
+                .selectable(false),
+        )
+        .on_hover_text(k.tooltip);
+    ui.painter().rect_stroke(
+        r.rect.expand2(vec2(4.0, 2.0)),
+        3,
+        Stroke::new(1.0, theme::AMBER),
+        egui::StrokeKind::Outside,
+    );
+    ui.add_space(4.0);
+    if let Some(d) = k.description {
+        ui.ctx()
+            .accesskit_node_builder(r.id, |n| n.set_description(d.to_owned()));
+    }
+    a11y::set_test_id(ui.ctx(), r.id, k.test_id);
+}
+
 /// Ein Knopf; liefert (geklickt, gehalten).
 fn button(ui: &mut Ui, k: &ToolButton) -> (bool, bool) {
+    if k.badge {
+        badge(ui, k);
+        return (false, false);
+    }
     let mut b = if k.icon.is_some() {
         Button::new("").min_size(vec2(ICON_BUTTON[0], ICON_BUTTON[1]))
     } else {
@@ -354,7 +470,10 @@ fn button(ui: &mut Ui, k: &ToolButton) -> (bool, bool) {
         // schwenkt Halten mit Bewegung das Bild).
         b = b.sense(Sense::click_and_drag());
     }
-    let r = ui.add_enabled(k.enabled, b).on_hover_text(k.tooltip);
+    let mut r = ui.add_enabled(k.enabled, b).on_hover_text(k.tooltip);
+    if let Some(d) = k.description {
+        r = r.on_disabled_hover_text(d);
+    }
     if let Some(icon) = k.icon {
         let farbe = if !k.enabled {
             theme::STONE_500
@@ -371,6 +490,14 @@ fn button(ui: &mut Ui, k: &ToolButton) -> (bool, bool) {
             Some(s) => WidgetInfo::selected(Role::Button, enabled, s, label),
             None => WidgetInfo::labeled(Role::Button, enabled, label),
         });
+    } else if let Some(zusatz) = k.a11y_suffix {
+        // Name = sichtbarer Text + Zusatz („400 %, Vorschau“).
+        let (enabled, name) = (k.enabled, format!("{}{zusatz}", k.text));
+        r.widget_info(move || WidgetInfo::labeled(Role::Button, enabled, name.as_str()));
+    }
+    if let Some(d) = k.description {
+        ui.ctx()
+            .accesskit_node_builder(r.id, |n| n.set_description(d.to_owned()));
     }
     a11y::set_test_id(ui.ctx(), r.id, k.test_id);
     let gehalten = k.hold

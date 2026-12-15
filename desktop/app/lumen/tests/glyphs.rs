@@ -269,6 +269,7 @@ fn widgets_zeichnen(ui: &mut egui::Ui) {
         surface: Default::default(),
         loupe_target: false,
         loupe_can_zoom: false,
+        loupe_1to1: false,
         pair: false,
         has_presets: false,
         catalog: false,
@@ -299,6 +300,17 @@ fn widgets_zeichnen(ui: &mut egui::Ui) {
             },
             an,
             an,
+        )
+        // N7 Task 15: Abzeichen „Vorschau“ und Knopf „In der Lupe 1:1 prüfen“.
+        .with_zoom_preview(
+            &bus,
+            &env,
+            Some(ui::toolbar::ZoomPreview {
+                full_scale: 1.0,
+                badge: an,
+                loupe_button: true,
+            }),
+            Some(strings::LOUPE_1TO1_CATALOG_ONLY),
         );
         let _ = ui::toolbar::show(ui, flaeche, &leiste);
     }

@@ -11,7 +11,7 @@ use lumen::ui::{self, HistoryAvail, Menu, MenuModel};
 use lumen_core::editor::keys::{Overlay, cmd};
 
 /// Alle `cmd`-Konstanten (lumen-core, Builder-Ruling 6).
-const ALLE: [&str; 39] = [
+const ALLE: [&str; 40] = [
     cmd::ESCAPE,
     cmd::EDIT_RESET_ALL,
     cmd::VIEW_BYPASS_ON,
@@ -58,6 +58,8 @@ const ALLE: [&str; 39] = [
     cmd::PRESETS_EXPORT_YAML,
     // N7 Task 14: „Bearbeiten → Preset-Anwendung rückgängig“.
     cmd::PRESETS_BATCH_UNDO,
+    // N7 Task 15: „Ansicht → In der Lupe 1:1 prüfen“.
+    cmd::VIEW_LOUPE_1TO1,
 ];
 
 /// Menue „Bibliothek“ (Plan N6 Task 15/20): Kontext Bibliothek.
@@ -152,6 +154,7 @@ fn env(selection: u32, editable: bool) -> CommandEnv {
         surface: Default::default(),
         loupe_target: false,
         loupe_can_zoom: false,
+        loupe_1to1: false,
         pair: false,
         has_presets: false,
         catalog: false,
@@ -440,6 +443,8 @@ fn menue_pfade() {
         [
             cmd::VIEW_RESET,
             cmd::VIEW_COMPARE,
+            // N7 Task 15.
+            cmd::VIEW_LOUPE_1TO1,
             cmd::VIEW_LIBRARY,
             cmd::VIEW_EDITOR,
             // N7 Task 4: „Ansicht → Lupe“.
@@ -511,7 +516,9 @@ fn menue_pfade() {
         titel(cmd::PRESETS_BATCH_APPLY),
         "Preset auf Auswahl anwenden …"
     );
-    assert_eq!(im_menue, 31);
+    // Task 15: „Ansicht → In der Lupe 1:1 prüfen“.
+    assert_eq!(titel(cmd::VIEW_LOUPE_1TO1), "In der Lupe 1:1 prüfen");
+    assert_eq!(im_menue, 32);
 }
 
 #[test]
@@ -590,8 +597,8 @@ fn menue_folgt_dem_bus() {
                 gesamt += 1;
             }
         }
-        assert_eq!(gesamt, 31);
-        assert_eq!(erwartet.len(), 29);
+        assert_eq!(gesamt, 32);
+        assert_eq!(erwartet.len(), 30);
         // Gezeichnet: genau diese Eintraege mit dieser Freischaltung.
         let mut harness = common::harness_ui(|ui| {
             for m in Menu::ALL {

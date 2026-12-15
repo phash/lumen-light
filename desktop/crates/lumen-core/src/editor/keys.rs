@@ -119,6 +119,9 @@ pub mod cmd {
     pub const LOUPE_CLOSE: &str = "builtin.loupe.close";
     // N7 Task 6: 1:1-Zoom der Lupe (Taste `Z` bringt Task 8).
     pub const LOUPE_ZOOM_TOGGLE: &str = "builtin.loupe.zoom_toggle";
+    // N7 Task 15 (Manuel O4 = a): aus dem Editor gezoomt in die Lupe,
+    // Menue „Ansicht“ und Knopf `editor-loupe-1to1` (keine Taste).
+    pub const VIEW_LOUPE_1TO1: &str = "builtin.view.loupe_1to1";
     // N7 Task 7: Vergleich zweier ausgewaehlter Bilder (Taste `C` bringt
     // Task 8).
     pub const LIBRARY_COMPARE_OPEN: &str = "builtin.library.compare_open";
