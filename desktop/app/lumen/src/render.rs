@@ -23,6 +23,7 @@
 
 pub mod fake;
 
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -57,6 +58,28 @@ pub enum Target {
     /// `out_denoise_drag`, Entrauschen-Ziehbild `min(960, Drag-Kante)`
     /// (Ruling 15); ohne eigene Textur wie `Drag`.
     DenoiseDrag,
+}
+
+/// Render-Platz (N7 Ruling 6): Editor (die Ziele oben), je ein Platz der
+/// Lupe bzw. des Vergleichs (`Loupe(k)`) und die Zoom-Kachel (`Tile`). Jeder
+/// Platz hat eine eigene Quelle und eine eigene Ausgabetextur mit fester
+/// egui-`TextureId`; gerendert wird mit dem einen `Developer`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RenderSlot {
+    Editor,
+    Loupe(u8),
+    Tile,
+}
+
+impl RenderSlot {
+    /// Filter der egui-Anmeldung: Kachel `Nearest` (1:1-Pixel), sonst
+    /// `Linear`.
+    pub fn filter(self) -> wgpu::FilterMode {
+        match self {
+            RenderSlot::Tile => wgpu::FilterMode::Nearest,
+            RenderSlot::Editor | RenderSlot::Loupe(_) => wgpu::FilterMode::Linear,
+        }
+    }
 }
 
 /// Lange Kante des Entrauschen-Ziehbilds hoechstens (Ruling 15).
@@ -105,7 +128,8 @@ pub enum PrepareJob {
     /// als `drag_edge`: kein eigenes Entrauschen-Ziehbild (Ruling 15).
     Proxy {
         generation: u64,
-        proxy: Rgb16Image,
+        /// Geteilt mit der Sitzung (Neuaufbau nach der Lupe, N7 Ruling 5).
+        proxy: Arc<Rgb16Image>,
         drag_edge: u32,
         denoise_drag_edge: u32,
     },
@@ -292,6 +316,32 @@ pub trait Renderer: 'static {
     fn request_thumb(&mut self, p: &DevelopParams, long_edge: u32) -> Result<(), RenderError>;
     /// RGBA8 des zuletzt angeforderten Editor-Vorschaubilds, sobald fertig.
     fn poll_thumb(&mut self) -> Option<(u32, u32, Vec<u8>)>;
+
+    // ----- N7 Render-Plaetze (Ruling 6) -----
+
+    /// Aufbereitetes Bild in den Platz `s` eintauschen (`Editor` = `install`).
+    fn install_slot(&mut self, s: RenderSlot, p: Self::Prepared);
+    /// Rendert den Platz in Proxy-Ausgabegroesse (`output_size` der
+    /// Parameter) bzw. Kachelgroesse (`Tile`, `RenderRef` aus dem Platz).
+    fn render_slot(&mut self, s: RenderSlot, p: &DevelopParams) -> Result<(), RenderError>;
+    /// Ausgabetextur des Platzes samt Groesse.
+    fn slot_texture(&self, s: RenderSlot) -> Option<(TextureId, [u32; 2])>;
+    /// Filter, mit dem der Platz bei egui angemeldet ist.
+    fn slot_filter(&self, s: RenderSlot) -> wgpu::FilterMode {
+        s.filter()
+    }
+    /// Vorschaubild aus der Quelle des Platzes (`render_uncached`, RGBA8,
+    /// Ergebnis ueber `poll_thumb`); `false`, wenn der Platz keine Quelle hat
+    /// oder ein Readback offen ist.
+    fn request_thumb_slot(&mut self, s: RenderSlot, p: &DevelopParams, long_edge: u32) -> bool;
+    /// Quelle des Platzes frei (`Developer::evict_source`), die Ausgabe
+    /// bleibt.
+    fn release_slot_source(&mut self, s: RenderSlot);
+    /// Quelle und Ausgabe des Platzes frei.
+    fn drop_slot(&mut self, s: RenderSlot);
+    /// Quelle, Ziele und Caches des Editors frei (Lupe offen); die
+    /// eingebettete Vorschau bleibt.
+    fn release_editor_gpu(&mut self);
     /// N6: GPU-Zeiten (ms) der seit dem letzten Aufruf gemessenen Editor-
     /// Frames (`Full` und `Drag`), fuer `interactive_p95` des GPU-
     /// Schedulers. Ohne Zeitstempel leer.
@@ -400,6 +450,14 @@ impl PreparedValue for WgpuPrepared {
     }
 }
 
+/// Render-Platz der Lupe bzw. Kachel im `WgpuRenderer`.
+struct SlotSatz {
+    /// Feste egui-ID (Filter nach `RenderSlot::filter`).
+    id: TextureId,
+    source: Option<SourceTexture>,
+    out: Option<Ziel>,
+}
+
 /// Indizes in `WgpuRenderer::ids`.
 const ID_FULL: usize = 0;
 const ID_DRAG: usize = 1;
@@ -437,6 +495,8 @@ pub struct WgpuRenderer {
     /// vom Readback fuer Auto-Ton/Pipette) samt Textur, bis er fertig ist.
     thumb_readback: ReadbackPass,
     thumb_tex: Option<wgpu::Texture>,
+    /// N7: Plaetze ausser dem Editor.
+    slots: HashMap<RenderSlot, SlotSatz>,
 }
 
 impl WgpuRenderer {
@@ -463,6 +523,7 @@ impl WgpuRenderer {
             readback: ReadbackPass::new(&gpu),
             thumb_readback: ReadbackPass::new(&gpu),
             thumb_tex: None,
+            slots: HashMap::new(),
             full_timer: GpuTimer::new(&gpu),
             drag_timer: GpuTimer::new(&gpu),
             gpu,
@@ -582,6 +643,88 @@ impl WgpuRenderer {
         }
     }
 
+    /// Platz `s` mit neuer Quelle und Ausgabe belegen; die egui-ID wird beim
+    /// ersten Mal mit dem Filter des Platzes angemeldet, danach umgehaengt.
+    fn platz_neu(&mut self, s: RenderSlot, source: SourceTexture, out: Ziel) {
+        if let Some(alt) = self.slots.get_mut(&s).and_then(|x| x.source.take()) {
+            self.developer.evict_source(alt.id);
+        }
+        let filter = s.filter();
+        let id = match self.slots.get(&s) {
+            Some(x) => {
+                self.egui.write().update_egui_texture_from_wgpu_texture(
+                    &self.gpu.device,
+                    &out.view,
+                    filter,
+                    x.id,
+                );
+                x.id
+            }
+            None => self
+                .egui
+                .write()
+                .register_native_texture(&self.gpu.device, &out.view, filter),
+        };
+        self.slots.insert(
+            s,
+            SlotSatz {
+                id,
+                source: Some(source),
+                out: Some(out),
+            },
+        );
+    }
+
+    /// Rendert die Quelle des Platzes in seine Ausgabe (Groesse nach
+    /// `output_size`, bei Wechsel neu angelegt und umgehaengt).
+    fn platz_rendern(&mut self, s: RenderSlot, p: &DevelopParams) -> Result<(), RenderError> {
+        let Some(satz) = self.slots.get(&s) else {
+            return Err(RenderError::gpu("render ohne Quelle"));
+        };
+        let Some(src) = satz.source.as_ref() else {
+            return Err(RenderError::gpu("render ohne Quelle"));
+        };
+        let groesse = output_size(src.width, src.height, p);
+        if satz.out.as_ref().map(|z| z.size) != Some(groesse) {
+            let bereich = self
+                .gpu
+                .device
+                .push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+            let z = Ziel::ausgabe(&self.gpu, groesse, "lumen-out-slot");
+            if let Some(e) = pollster::block_on(bereich.pop()) {
+                return Err(GpuError::OutOfMemory(e.to_string()).into());
+            }
+            let id = satz.id;
+            self.egui.write().update_egui_texture_from_wgpu_texture(
+                &self.gpu.device,
+                &z.view,
+                s.filter(),
+                id,
+            );
+            if let Some(x) = self.slots.get_mut(&s) {
+                x.out = Some(z);
+            }
+        }
+        let Some(satz) = self.slots.get(&s) else {
+            return Err(RenderError::gpu("render ohne Quelle"));
+        };
+        let (Some(src), Some(out)) = (satz.source.as_ref(), satz.out.as_ref()) else {
+            return Err(RenderError::gpu("render ohne Quelle"));
+        };
+        let oom = self
+            .gpu
+            .device
+            .push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let ergebnis = self
+            .developer
+            .render(&self.gpu, src, p, &out.view, out.size);
+        if let Some(e) = pollster::block_on(oom.pop()) {
+            self.developer.invalidate_caches();
+            return Err(GpuError::OutOfMemory(e.to_string()).into());
+        }
+        ergebnis.map_err(RenderError::from)
+    }
+
     /// Rendert `t` ohne eigene Fehlerbereiche (die setzt `render`).
     fn render_ohne_bereich(&mut self, t: Target, p: &DevelopParams) -> Result<(), RenderError> {
         let Some(satz) = self.proxy.as_ref() else {
@@ -617,6 +760,33 @@ impl WgpuRenderer {
         }
         Ok(())
     }
+}
+
+/// Vorschaubild aus `src` rendern und den Readback stellen (Editor und
+/// Render-Plaetze teilen den Puffer `thumb_readback`).
+fn thumb_rendern(
+    gpu: &Gpu,
+    developer: &Developer,
+    readback: &mut ReadbackPass,
+    src: &SourceTexture,
+    p: &DevelopParams,
+    long_edge: u32,
+) -> Result<wgpu::Texture, RenderError> {
+    // Ein offener Readback gehoert zum vorigen Auftrag: abholen und
+    // verwerfen (der Pass nimmt sonst keinen neuen an).
+    if readback.is_pending() {
+        let _ = readback.try_take();
+        if readback.is_pending() {
+            return Err(RenderError::gpu("Vorschaubild-Readback offen"));
+        }
+    }
+    let ziel = thumb_size(output_size(src.width, src.height, p), long_edge);
+    let tex = developer.render_uncached(gpu, src, p, ziel, &mut |cmd, _| {
+        gpu.queue.submit([cmd]);
+        None
+    })?;
+    let _ = readback.request_whole(gpu, &tex)?;
+    Ok(tex)
 }
 
 /// Textur, die Histogramm und Readback fuer `t` lesen (Drag ohne eigene
@@ -973,24 +1143,14 @@ impl Renderer for WgpuRenderer {
         let Some(satz) = self.proxy.as_deref() else {
             return Err(RenderError::gpu("Vorschaubild ohne Proxy"));
         };
-        // Ein offener Readback gehoert zum vorigen Auftrag: abholen und
-        // verwerfen (der Pass nimmt sonst keinen neuen an).
-        if self.thumb_readback.is_pending() {
-            let _ = self.thumb_readback.try_take();
-            if self.thumb_readback.is_pending() {
-                return Err(RenderError::gpu("Vorschaubild-Readback offen"));
-            }
-        }
-        let src = &satz.source;
-        let ziel = thumb_size(output_size(src.width, src.height, p), long_edge);
-        let gpu = &self.gpu;
-        let tex = self
-            .developer
-            .render_uncached(gpu, src, p, ziel, &mut |cmd, _| {
-                gpu.queue.submit([cmd]);
-                None
-            })?;
-        let _ = self.thumb_readback.request_whole(gpu, &tex)?;
+        let tex = thumb_rendern(
+            &self.gpu,
+            &self.developer,
+            &mut self.thumb_readback,
+            &satz.source,
+            p,
+            long_edge,
+        )?;
         self.thumb_tex = Some(tex);
         Ok(())
     }
@@ -1008,6 +1168,116 @@ impl Renderer for WgpuRenderer {
                 None
             }
         }
+    }
+
+    fn install_slot(&mut self, s: RenderSlot, p: WgpuPrepared) {
+        if s == RenderSlot::Editor {
+            self.install(p);
+            return;
+        }
+        let satz = match p.0 {
+            Inhalt::Proxy(satz) => satz,
+            // Vorschau und Rauschmodell haben keinen Platz.
+            Inhalt::Preview(_) | Inhalt::Noise(..) => return,
+        };
+        let ProxySatz { source, full, .. } = *satz;
+        self.platz_neu(s, source, full);
+    }
+
+    fn render_slot(&mut self, s: RenderSlot, p: &DevelopParams) -> Result<(), RenderError> {
+        match s {
+            RenderSlot::Editor => self.render(Target::Full, p),
+            // Die Kachel bringt ihren `RenderRef` mit `PrepareJob::Tile`
+            // (Task 6); bis dahin gibt es keinen Kachel-Auftrag.
+            RenderSlot::Tile => Err(RenderError::gpu("Kachel-Platz ohne Kachel")),
+            RenderSlot::Loupe(_) => self.platz_rendern(s, p),
+        }
+    }
+
+    fn slot_texture(&self, s: RenderSlot) -> Option<(TextureId, [u32; 2])> {
+        if s == RenderSlot::Editor {
+            return self.texture(Target::Full);
+        }
+        let satz = self.slots.get(&s)?;
+        satz.out.as_ref().map(|z| (satz.id, z.size))
+    }
+
+    fn request_thumb_slot(&mut self, s: RenderSlot, p: &DevelopParams, long_edge: u32) -> bool {
+        if s == RenderSlot::Editor {
+            return self.request_thumb(p, long_edge).is_ok();
+        }
+        let Some(src) = self.slots.get(&s).and_then(|x| x.source.as_ref()) else {
+            return false;
+        };
+        match thumb_rendern(
+            &self.gpu,
+            &self.developer,
+            &mut self.thumb_readback,
+            src,
+            p,
+            long_edge,
+        ) {
+            Ok(tex) => {
+                self.thumb_tex = Some(tex);
+                true
+            }
+            Err(e) => {
+                eprintln!("lumen: Vorschaubild aus der Lupe: {e}");
+                false
+            }
+        }
+    }
+
+    fn release_slot_source(&mut self, s: RenderSlot) {
+        if s == RenderSlot::Editor {
+            self.release_editor_gpu();
+            return;
+        }
+        if let Some(src) = self.slots.get_mut(&s).and_then(|x| x.source.take()) {
+            self.developer.evict_source(src.id);
+        }
+    }
+
+    fn drop_slot(&mut self, s: RenderSlot) {
+        if s == RenderSlot::Editor {
+            self.clear();
+            return;
+        }
+        self.release_slot_source(s);
+        if let Some(x) = self.slots.get_mut(&s) {
+            x.out = None;
+            let id = x.id;
+            self.egui.write().update_egui_texture_from_wgpu_texture(
+                &self.gpu.device,
+                &self.platzhalter.view,
+                s.filter(),
+                id,
+            );
+        }
+    }
+
+    fn release_editor_gpu(&mut self) {
+        for id in [ID_FULL, ID_DRAG, ID_BEFORE, ID_DENOISE_DRAG] {
+            self.haenge_um(id, &self.platzhalter.view);
+        }
+        if let Some(satz) = self.proxy.take() {
+            for src in [
+                Some(&satz.source),
+                satz.drag_source.as_ref(),
+                satz.denoise_drag_source.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                self.developer.evict_source(src.id);
+            }
+        }
+        // Masken-Wirkung und Entrauschen-Pool gehoeren der Editor-Groesse.
+        self.developer.invalidate_caches();
+        self.histogramm_nachlauf = None;
+        self.histogramm_verwerfen = self.histogram.is_pending();
+        self.readback_verwerfen = self.readback.is_pending();
+        self.timer_leeren();
     }
 
     fn drain_frame_ms(&mut self) -> Vec<f64> {

@@ -10,7 +10,7 @@
 //! Anlegen im Builder von kittest:
 //! `Harness::new_eframe(|cc| { let (r, h) = FakeRenderer::new(&cc.egui_ctx); … })`.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -20,7 +20,7 @@ use lumen_gpu::{AdapterSummary, DevelopParams, NoiseModel, ReadbackData, output_
 
 use super::{
     FrameTimings, PrepareJob, PreparedKind, PreparedValue, Preparer, ReadbackRequest, RenderError,
-    Renderer, Target,
+    RenderSlot, Renderer, Target,
 };
 
 /// Ein aufgezeichneter (gelungener) `render`-Aufruf.
@@ -112,6 +112,16 @@ struct Zustand {
     thumb_hold: bool,
     /// Werte fuer das naechste `drain_frame_ms`.
     frame_ms: Vec<f64>,
+    /// N7: gelungene `render_slot`-Aufrufe der Plaetze ausser `Editor`.
+    slot_calls: Vec<(RenderSlot, DevelopParams)>,
+    /// N7: `request_thumb_slot`-Aufrufe (Platz, lange Kante).
+    thumb_slot_requests: Vec<(RenderSlot, u32)>,
+    /// N7: `drop_slot`-Aufrufe.
+    slot_drops: Vec<RenderSlot>,
+    /// N7: `install_slot`-Aufrufe.
+    slot_installs: Vec<RenderSlot>,
+    /// N7: Aufrufe von `release_editor_gpu`.
+    editor_releases: usize,
 }
 
 /// Zugriff des Tests auf die Attrappe, auch nachdem der Renderer in die App
@@ -228,6 +238,46 @@ impl FakeHandle {
     pub fn script_frame_ms(&self, v: Vec<f64>) {
         self.z().frame_ms.extend(v);
     }
+
+    /// N7: Zahl der Develop-Aufrufe des Platzes (`Editor` = jedes `render`).
+    pub fn develop_calls(&self, s: RenderSlot) -> u64 {
+        let z = self.z();
+        let n = match s {
+            RenderSlot::Editor => z.calls.len(),
+            _ => z.slot_calls.iter().filter(|(t, _)| *t == s).count(),
+        };
+        n as u64
+    }
+
+    /// N7: Parameter der Develop-Aufrufe der Plaetze ausser `Editor`.
+    pub fn slot_calls(&self) -> Vec<(RenderSlot, DevelopParams)> {
+        self.z().slot_calls.clone()
+    }
+
+    /// N7: Filter, mit dem der Platz angemeldet ist (wie `WgpuRenderer`).
+    pub fn slot_filter(&self, s: RenderSlot) -> wgpu::FilterMode {
+        s.filter()
+    }
+
+    /// N7: `request_thumb_slot`-Aufrufe (Platz, lange Kante).
+    pub fn thumb_slot_requests(&self) -> Vec<(RenderSlot, u32)> {
+        self.z().thumb_slot_requests.clone()
+    }
+
+    /// N7: `drop_slot`-Aufrufe in Reihenfolge.
+    pub fn slot_drops(&self) -> Vec<RenderSlot> {
+        self.z().slot_drops.clone()
+    }
+
+    /// N7: `install_slot`-Aufrufe in Reihenfolge.
+    pub fn slot_installs(&self) -> Vec<RenderSlot> {
+        self.z().slot_installs.clone()
+    }
+
+    /// N7: Aufrufe von `release_editor_gpu`.
+    pub fn editor_releases(&self) -> usize {
+        self.z().editor_releases
+    }
 }
 
 /// Festes Editor-Vorschaubild der Attrappe (8x6, mittelgrau).
@@ -298,6 +348,17 @@ pub struct FakeRenderer {
     ziele: Option<Ziele>,
     preview: Option<FakePrepared>,
     readback_offen: bool,
+    /// N7: Plaetze ausser `Editor`: Quelle (Groesse, `None` = frei),
+    /// Ausgabegroesse und feste Textur.
+    slots: HashMap<RenderSlot, FakeSlot>,
+    ctx: egui::Context,
+}
+
+/// Platz der Attrappe.
+struct FakeSlot {
+    source: Option<[u32; 2]>,
+    out: Option<[u32; 2]>,
+    tex: TextureHandle,
 }
 
 impl FakeRenderer {
@@ -325,6 +386,8 @@ impl FakeRenderer {
                 ziele: None,
                 preview: None,
                 readback_offen: false,
+                slots: HashMap::new(),
+                ctx: ctx.clone(),
             },
             handle,
         )
@@ -560,6 +623,101 @@ impl Renderer for FakeRenderer {
     fn drain_frame_ms(&mut self) -> Vec<f64> {
         std::mem::take(&mut self.handle.z().frame_ms)
     }
+
+    fn install_slot(&mut self, s: RenderSlot, p: FakePrepared) {
+        if s == RenderSlot::Editor {
+            self.handle.z().slot_installs.push(s);
+            self.install(p);
+            return;
+        }
+        if p.kind != PreparedKind::Proxy {
+            return;
+        }
+        self.handle.z().slot_installs.push(s);
+        let ctx = self.ctx.clone();
+        let e = self.slots.entry(s).or_insert_with(|| FakeSlot {
+            source: None,
+            out: None,
+            tex: ctx.load_texture(
+                format!("lumen-fake-slot-{s:?}"),
+                ColorImage::filled([1, 1], Color32::from_rgb(140, 120, 100)),
+                TextureOptions::LINEAR,
+            ),
+        });
+        e.source = Some(p.size);
+        e.out = Some(p.size);
+    }
+
+    fn render_slot(&mut self, s: RenderSlot, p: &DevelopParams) -> Result<(), RenderError> {
+        match s {
+            RenderSlot::Editor => self.render(Target::Full, p),
+            RenderSlot::Tile => Err(RenderError::gpu("Kachel-Platz ohne Kachel")),
+            RenderSlot::Loupe(_) => {
+                let Some(x) = self.slots.get_mut(&s) else {
+                    return Err(RenderError::gpu("render ohne Quelle"));
+                };
+                let Some(src) = x.source else {
+                    return Err(RenderError::gpu("render ohne Quelle"));
+                };
+                x.out = Some(output_size(src[0], src[1], p));
+                self.handle.z().slot_calls.push((s, p.clone()));
+                Ok(())
+            }
+        }
+    }
+
+    fn slot_texture(&self, s: RenderSlot) -> Option<(TextureId, [u32; 2])> {
+        if s == RenderSlot::Editor {
+            return self.texture(Target::Full);
+        }
+        let x = self.slots.get(&s)?;
+        x.out.map(|o| (x.tex.id(), o))
+    }
+
+    fn request_thumb_slot(&mut self, s: RenderSlot, p: &DevelopParams, long_edge: u32) -> bool {
+        if s == RenderSlot::Editor {
+            return self.request_thumb(p, long_edge).is_ok();
+        }
+        if self.slots.get(&s).and_then(|x| x.source).is_none() {
+            return false;
+        }
+        let mut z = self.handle.z();
+        z.thumb_slot_requests.push((s, long_edge));
+        z.thumb_offen = true;
+        true
+    }
+
+    fn release_slot_source(&mut self, s: RenderSlot) {
+        if s == RenderSlot::Editor {
+            self.release_editor_gpu();
+            return;
+        }
+        if let Some(x) = self.slots.get_mut(&s) {
+            x.source = None;
+        }
+    }
+
+    fn drop_slot(&mut self, s: RenderSlot) {
+        self.handle.z().slot_drops.push(s);
+        if s == RenderSlot::Editor {
+            self.clear();
+            return;
+        }
+        if let Some(x) = self.slots.get_mut(&s) {
+            x.source = None;
+            x.out = None;
+        }
+    }
+
+    fn release_editor_gpu(&mut self) {
+        self.proxy = None;
+        self.ziele = None;
+        self.readback_offen = false;
+        let mut z = self.handle.z();
+        z.editor_releases += 1;
+        z.histogramm_offen = false;
+        z.histogramm_nachlauf = false;
+    }
 }
 
 #[cfg(test)]
@@ -571,11 +729,11 @@ mod tests {
     fn proxy(w: u32, h: u32) -> PrepareJob {
         PrepareJob::Proxy {
             generation: 3,
-            proxy: Rgb16Image {
+            proxy: Arc::new(Rgb16Image {
                 width: w,
                 height: h,
                 data: vec![0; (w * h * 3) as usize],
-            },
+            }),
             drag_edge: 960,
             denoise_drag_edge: 960,
         }
@@ -617,11 +775,11 @@ mod tests {
         let prep = r.preparer();
         let job = |w: u32, hh: u32, drag_edge: u32| PrepareJob::Proxy {
             generation: 5,
-            proxy: Rgb16Image {
+            proxy: Arc::new(Rgb16Image {
                 width: w,
                 height: hh,
                 data: vec![0; (w * hh * 3) as usize],
-            },
+            }),
             drag_edge,
             denoise_drag_edge: super::super::denoise_drag_edge(drag_edge),
         };

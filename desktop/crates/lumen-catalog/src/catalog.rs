@@ -196,6 +196,13 @@ impl Catalog {
         self.send(CatalogCmd::LoadEdit { id, req });
     }
 
+    /// Bearbeitung lesen → `CatalogEvent::EditRead` (N7 Lupe, Ruling
+    /// Preflight C-B1): auf `lumen-catalog-read`, wartet nie hinter Import
+    /// oder Stapel auf dem Writer.
+    pub fn read_edit(&self, id: ImageId, req: u64) {
+        let _ = self.read.send(ReaderCmd::ReadEdit { id, req });
+    }
+
     /// Nur nach `OpenFailed(Corrupt)` bzw. `Corrupt`: Sicherung einsetzen
     /// (`db::restore_backup`), dann erneut oeffnen.
     pub fn restore_backup(&self, backup: PathBuf) {

@@ -301,7 +301,26 @@ test_ids! {
     EXPORT_QUIT_DIALOG = "export-quit-dialog";
     EXPORT_QUIT_ANYWAY = "export-quit-anyway";
     EXPORT_QUIT_CANCEL = "export-quit-cancel";
+
+    // N7 Lupe (`Loupe.tsx`; Zoom-IDs kommen mit Task 6).
+    LOUPE = "loupe";
+    LOUPE_DIALOG = "loupe-dialog";
+    LOUPE_TITLE = "loupe-title";
+    LOUPE_STALE = "loupe-stale";
+    LOUPE_POSITION = "loupe-position";
+    LOUPE_CLOSE = "loupe-close";
+    LOUPE_PREV = "loupe-prev";
+    LOUPE_NEXT = "loupe-next";
+    LOUPE_IMAGE = "loupe-image";
+    LOUPE_PLACEHOLDER = "loupe-placeholder";
+    LOUPE_EDIT = "loupe-edit";
+    LOUPE_AUTO_ADVANCE = "loupe-auto-advance";
+    /// Desktop-ID: Begleitdatei-Hinweis in der Kopfzeile.
+    LOUPE_SIDECAR = "loupe-sidecar";
 }
+
+/// Praefix der Meta-Leiste der Lupe (`loupe-star-0..5`, `loupe-pick`, …).
+pub const LOUPE_PREFIX: &str = "loupe";
 
 /// Quellenzeile einer erkannten Karte (`source-card-{n}`, n = 0-basierte
 /// Reihenfolge der Erkennung, Ruling 14).
@@ -447,6 +466,11 @@ pub fn image_tile(id: lumen_catalog::ImageId) -> String {
 /// Zeile der Liste (`image-row-{id}`).
 pub fn image_row(id: lumen_catalog::ImageId) -> String {
     format!("image-row-{}", id.0)
+}
+
+/// Knopf „Lupe“ der Kachel bzw. Zeile (`image-loupe-{id}`, N7).
+pub fn image_loupe(id: lumen_catalog::ImageId) -> String {
+    format!("image-loupe-{}", id.0)
 }
 
 /// Praefix der Meta-Steuerung einer Kachel (`tile-{id}`).
@@ -606,6 +630,7 @@ pub fn library_generated_examples() -> Vec<String> {
         tile_label_bar(i),
         image_select(i),
         image_edit(i),
+        image_loupe(i),
         image_delete(i),
         image_delete_confirm(i),
         image_delete_cancel(i),
@@ -636,7 +661,12 @@ pub fn library_generated_examples() -> Vec<String> {
         export_waiting_cancel(7),
     ];
     v.extend(ColorLabel::ALL.map(filter_label));
-    for p in [tile_prefix(i), row_prefix(i), BATCH_PREFIX.to_owned()] {
+    for p in [
+        tile_prefix(i),
+        row_prefix(i),
+        BATCH_PREFIX.to_owned(),
+        LOUPE_PREFIX.to_owned(),
+    ] {
         for n in 0..=5 {
             v.push(meta_star(&p, n));
         }

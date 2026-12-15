@@ -30,8 +30,12 @@ pub enum TileAction {
         ctrl: bool,
         shift: bool,
     },
-    /// Doppelklick bzw. „Bearbeiten“: Editor oeffnen.
+    /// „Bearbeiten“: Editor oeffnen.
     Open(ImageId),
+    /// Knopf „Lupe“ (`image-loupe-{id}`, N7).
+    Loupe(ImageId),
+    /// Doppelklick auf Kachel bzw. Zeile: Lupe (N7, Desktop-Zusatz).
+    LoupeDouble(ImageId),
     /// Checkbox.
     ToggleSelect(ImageId),
     /// Sterne, Markierung, Farblabel.
@@ -469,6 +473,23 @@ pub fn action_buttons(
     };
     if tile_widgets::text_button(ui, hoehe, text, &spec).clicked() {
         out.push(TileAction::Open(id));
+    }
+    let lupe_id = ids::image_loupe(id);
+    let lupe_name = format!(
+        "{}{name}{}",
+        strings::QUOTE_OPEN,
+        strings::IMAGE_LOUPE_NAME_SUFFIX
+    );
+    let spec = Spec {
+        test_id: &lupe_id,
+        label: &lupe_name,
+        tooltip: None,
+        pressed: None,
+        expanded: None,
+        focusable,
+    };
+    if tile_widgets::text_button(ui, hoehe, strings::IMAGE_LOUPE, &spec).clicked() {
+        out.push(TileAction::Loupe(id));
     }
     let del_id = ids::image_delete(id);
     let del_name = format!(

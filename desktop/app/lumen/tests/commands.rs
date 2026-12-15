@@ -8,7 +8,7 @@ use lumen::commands::{Command, CommandBus, CommandContext, CommandEnv, CommandSo
 use lumen::session::banner_cmd;
 use lumen::strings;
 use lumen::ui::{self, HistoryAvail, Menu, MenuModel};
-use lumen_core::editor::keys::cmd;
+use lumen_core::editor::keys::{Overlay, cmd};
 
 /// Alle `cmd`-Konstanten (lumen-core, Builder-Ruling 6).
 const ALLE: [&str; 35] = [
@@ -80,6 +80,15 @@ const BIBLIOTHEK: [&str; 16] = [
     cmd::LIBRARY_LABEL_BLUE,
 ];
 
+/// Lupe (N7 Task 4).
+const LUPE: [&str; 5] = [
+    cmd::LIBRARY_LOUPE_OPEN,
+    cmd::LOUPE_PREV,
+    cmd::LOUPE_NEXT,
+    cmd::LOUPE_CLOSE,
+    cmd::LIBRARY_AUTO_ADVANCE,
+];
+
 /// Die N4-Befehle (Spec „Tastenbelegung“): ID, Titel, Menue.
 const N4: [(&str, &str, Option<&str>); 6] = [
     (
@@ -119,6 +128,8 @@ fn env(selection: u32, editable: bool) -> CommandEnv {
         mask_counts: [0; 2],
         card: false,
         export: false,
+        surface: Default::default(),
+        loupe_target: false,
     }
 }
 
@@ -145,6 +156,7 @@ fn alle_builtins_registriert() {
         .chain(BIBLIOTHEK.iter())
         .chain(MENU_BIBLIOTHEK.iter())
         .chain([cmd::LIBRARY_TOGGLE_XMP_WRITE].iter())
+        .chain(LUPE.iter())
         .copied()
         .collect();
     for id in MENU_BIBLIOTHEK {
@@ -342,7 +354,9 @@ fn menue_pfade() {
             cmd::VIEW_RESET,
             cmd::VIEW_COMPARE,
             cmd::VIEW_LIBRARY,
-            cmd::VIEW_EDITOR
+            cmd::VIEW_EDITOR,
+            // N7 Task 4: „Ansicht → Lupe“.
+            cmd::LIBRARY_LOUPE_OPEN
         ]
     );
     // N6 Task 15: Menue „Bibliothek“.
@@ -382,7 +396,8 @@ fn menue_pfade() {
     assert_eq!(titel(cmd::IMPORT_ADD_FOLDER), strings::MENU_FILE_ADD_FOLDER);
     assert_eq!(titel(cmd::IMPORT_CARD), strings::MENU_FILE_IMPORT_CARD);
     assert_eq!(titel(cmd::FILE_EXPORT), strings::MENU_FILE_EXPORT);
-    assert_eq!(im_menue, 22);
+    // N7 Task 4: „Ansicht → Lupe“ dazu.
+    assert_eq!(im_menue, 23);
 }
 
 #[test]
@@ -452,7 +467,7 @@ fn menue_folgt_dem_bus() {
                 erwartet.push((x.title, x.enabled));
             }
         }
-        assert_eq!(erwartet.len(), 22);
+        assert_eq!(erwartet.len(), 23);
         // Gezeichnet: genau diese Eintraege mit dieser Freischaltung.
         let mut harness = common::harness_ui(|ui| {
             for m in Menu::ALL {
@@ -561,4 +576,42 @@ fn bibliotheks_kontext_nur_in_bibliothek() {
     assert!(!bus.is_enabled(cmd::VIEW_EDITOR, &env(0, false)));
     assert!(bus.is_enabled(cmd::VIEW_EDITOR, &bibliothek));
     assert_eq!(bus.shortcut_label(cmd::VIEW_LIBRARY).as_deref(), Some("G"));
+}
+
+#[test]
+fn lupen_befehle_nur_mit_ziel_bzw_in_der_lupe() {
+    let bus = CommandBus::builtin();
+    let lupe = bus.get(cmd::LIBRARY_LOUPE_OPEN).unwrap();
+    assert_eq!(lupe.menu_path, Some(strings::MENU_VIEW));
+    assert_eq!(lupe.title, "Lupe");
+    assert_eq!(lupe.context, CommandContext::Library);
+    let basis = CommandEnv {
+        editor: false,
+        library: true,
+        ..env(0, false)
+    };
+    assert!(
+        !bus.is_enabled(cmd::LIBRARY_LOUPE_OPEN, &basis),
+        "leere Liste"
+    );
+    let mit = CommandEnv {
+        loupe_target: true,
+        ..basis
+    };
+    assert!(bus.is_enabled(cmd::LIBRARY_LOUPE_OPEN, &mit));
+    for c in [cmd::LOUPE_PREV, cmd::LOUPE_NEXT, cmd::LOUPE_CLOSE] {
+        assert!(!bus.is_enabled(c, &mit), "{c} ohne Lupe");
+    }
+    let offen = CommandEnv {
+        surface: Overlay::Loupe { zoomed: false },
+        ..mit
+    };
+    assert!(
+        !bus.is_enabled(cmd::LIBRARY_LOUPE_OPEN, &offen),
+        "schon offen"
+    );
+    for c in [cmd::LOUPE_PREV, cmd::LOUPE_NEXT, cmd::LOUPE_CLOSE] {
+        assert!(bus.is_enabled(c, &offen), "{c} in der Lupe");
+    }
+    assert!(bus.is_enabled(cmd::LIBRARY_AUTO_ADVANCE, &env(0, false)));
 }

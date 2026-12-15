@@ -491,6 +491,8 @@ fn werkzeugleiste_n4_modell() {
         mask_counts: [linear, radial],
         card: false,
         export: false,
+        surface: Default::default(),
+        loupe_target: false,
     };
     let modell = |e: CommandEnv, crop: bool| {
         ToolbarModel::new(

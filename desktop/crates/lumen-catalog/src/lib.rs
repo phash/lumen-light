@@ -21,6 +21,7 @@
 //! (`reconcile`: `diff`, Verschiebe-Erkennung, Thread `lumen-reconcile`).
 //! Task 19: XMP (`xmp`): `xmp:Rating`/`xmp:Label` lesen (Import, Abgleich)
 //! und nach `<base>.xmp` schreiben (`pending_writes('xmp')`, Pool).
+//! N7 Task 4: Bearbeitung lesen auf dem Lese-Thread in `edits`.
 
 use std::path::PathBuf;
 
@@ -29,6 +30,7 @@ pub mod card_import;
 mod catalog;
 pub mod db;
 pub mod edit_hash;
+pub mod edits;
 pub mod events;
 mod hash_job;
 pub mod hooks;
@@ -54,6 +56,7 @@ pub use card::{CardId, CardInfo, TARGET_ON_CARD_TEXT, TargetError};
 pub use card_import::{CardFile, CardGroup, CardImportPlan, CardScanResult};
 pub use catalog::{Catalog, WriteHold};
 pub use db::{CatalogPaths, OpenInfo};
+pub use edits::EditRow;
 pub use events::{CatalogEvent, FolderNode};
 pub use hooks::{ActionHook, HookRegistry, ImportHook};
 pub use ids::{FolderId, ImageId, ImportId, JobId, VolumeId};

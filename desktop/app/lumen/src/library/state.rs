@@ -712,8 +712,11 @@ impl<T> LibraryState<T> {
         self.watch_limit
     }
 
+    /// Ansage setzen; gleicher Text wie zuvor bekommt abwechselnd ein
+    /// geschuetztes Leerzeichen, damit er erneut angesagt wird (N7, Spec
+    /// „Ansage-Region“).
     pub fn announce(&mut self, text: String) {
-        self.announcement = text;
+        self.announcement = crate::loupe::repeat_announcement(&self.announcement, text);
     }
 
     pub fn open_request(&self) -> Option<ImageId> {
@@ -879,7 +882,7 @@ impl<T> LibraryState<T> {
                 }
             }
         }
-        self.announcement = announce_patch(&patch, ids.len());
+        self.announce(announce_patch(&patch, ids.len()));
         port.set_meta(ids, patch, req);
     }
 

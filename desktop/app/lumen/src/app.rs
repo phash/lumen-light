@@ -30,7 +30,7 @@ use lumen_core::auto_straighten::{
     ANALYSIS_SIZE as STRAIGHTEN_ANALYSIS_SIZE, analyze_straighten_angle, next_straighten_angle,
 };
 use lumen_core::edit_state::ImageEditState;
-use lumen_core::editor::keys::{EscStep, KeyContext, cmd, escape_step};
+use lumen_core::editor::keys::{EscStep, KeyContext, Overlay, cmd, escape_step};
 use lumen_core::editor::overlay::{OverlayCtx, OverlayEdit};
 use lumen_core::editor::slider_keys::SliderSpec;
 use lumen_core::editor::view::{PAN_STEP_PX, View, uv_to_texel};
@@ -61,6 +61,7 @@ use crate::builtin_panels::{
     axis_value, hsl_axis_label, hsl_channel_label, mask_feather, panel_cmd, panel_id, param,
     param_def, parse_hsl_param, parse_mask_param,
 };
+use crate::catalog_bridge::thumb_io::ThumbIo;
 use crate::catalog_bridge::{CatalogPort, system_cpu_budget};
 use crate::clock::{Clock, FakeClock, Millis};
 use crate::commands::{CommandBus, CommandEnv};
@@ -73,6 +74,7 @@ use crate::io_worker::{IoJob, IoResult, IoWorker, PendingOutcome, Waker, beside_
 use crate::library::batch_bar::{self, BatchAction};
 use crate::library::card_dialog::{self, CardAction, CardDialog};
 use crate::library::filter_bar::{self, FilterAction};
+use crate::library::meta_controls::PickerState;
 use crate::library::pages::{self, PageAction};
 use crate::library::sources::{self, SourceAction, SourcesView};
 use crate::library::state::LibraryDialog;
@@ -85,6 +87,7 @@ use crate::lifecycle::{
     write_pending_sync,
 };
 use crate::loader::{Loader, LoaderEvent};
+use crate::loupe::{FakeLoupeOpen, LoupeOpenPort, LoupeOpener, LoupePrep, LoupeView};
 use crate::open_ui::{dialog_start_dir, drop_hint_visible, first_openable};
 use crate::params::params_for_state;
 use crate::render::{PreparedKind, PreparedValue, ReadbackRequest, RenderError, Renderer, Target};
@@ -232,6 +235,9 @@ pub struct AppDeps<R> {
     /// Export-Thread `lumen-export` (N8 Task 8); `None` = kein Export
     /// (Tests, Selbsttest).
     pub export: Option<Box<dyn ExportBackend>>,
+    /// Decode der Lupe (N7 Task 4); `None` = echter Thread
+    /// `lumen-loupe-open` ueber `registry`.
+    pub loupe_open: Option<Box<dyn LoupeOpenPort>>,
 }
 
 impl<R> AppDeps<R> {
@@ -256,6 +262,7 @@ impl<R> AppDeps<R> {
             reveal: None,
             thumbs: None,
             export: None,
+            loupe_open: Some(Box::new(FakeLoupeOpen::default())),
         }
     }
 }
@@ -583,6 +590,23 @@ pub struct LumenApp<R: Renderer> {
     export_pending_seq: u64,
     /// Offene Liste `export-errors` dieses Stapels.
     export_result: Option<ExportJobId>,
+    /// Offene Lupe (N7).
+    loupe: Option<LoupeView>,
+    loupe_open: Box<dyn LoupeOpenPort>,
+    loupe_prep: LoupePrep<R::Prepared>,
+    /// Eigenes Lesen aus `thumbs.sqlite` in Lupengroesse (ein Thread).
+    loupe_io: Option<ThumbIo>,
+    /// Generation je gezeigtem Bild (verwirft alte Decode-/Upload-Ergebnisse).
+    loupe_gen: u64,
+    /// Liste der Bibliothek beim letzten Abgleich.
+    loupe_ids: Vec<i64>,
+    loupe_picker: PickerState,
+    /// Lange Kante der Lupe in Geraetepixeln (letzter Frame).
+    loupe_px: u32,
+    /// Naechster Zeitpunkt fuer „Vorschaubild auffrischen“.
+    loupe_refresh_at: Option<Millis>,
+    /// Die GPU-Mittel des Editors sind seit dem Oeffnen der Lupe frei.
+    editor_gpu_released: bool,
 }
 
 /// Ein im Editor geoeffnetes Katalog-Bild.
@@ -693,6 +717,14 @@ impl<R: Renderer> LumenApp<R> {
         let drop_hint = drop_hint_from(cc);
         let wecker_ctx = ctx.clone();
         let waker: Waker = Arc::new(move || wecker_ctx.request_repaint());
+        let loupe_open: Box<dyn LoupeOpenPort> = match deps.loupe_open {
+            Some(p) => p,
+            None => Box::new(LoupeOpener::spawn(
+                Arc::clone(&deps.registry),
+                Arc::clone(&waker),
+            )),
+        };
+        let loupe_prep = LoupePrep::new(deps.renderer.preparer(), Arc::clone(&waker));
         let loader = Loader::new(
             deps.renderer.preparer(),
             deps.registry,
@@ -837,6 +869,16 @@ impl<R: Renderer> LumenApp<R> {
             export_pending: Vec::new(),
             export_pending_seq: 1,
             export_result: None,
+            loupe: None,
+            loupe_open,
+            loupe_prep,
+            loupe_io: None,
+            loupe_gen: 0,
+            loupe_ids: Vec::new(),
+            loupe_picker: PickerState::default(),
+            loupe_px: 1600,
+            loupe_refresh_at: None,
+            editor_gpu_released: false,
         };
         if defekt {
             app.settings_writer.backup_before_first_write();
@@ -942,6 +984,24 @@ impl<R: Renderer> LumenApp<R> {
                                 || self.library.active().is_some())
                     }
                 },
+            surface: self.surface(),
+            loupe_target: self.view == MainView::Library
+                && self.library.is_open()
+                && self.loupe_target().is_some(),
+        }
+    }
+
+    /// Ebene ueber der Hauptansicht (N7): Lupe vor Dialogen, weil die Lupe
+    /// selbst keinen Dialog oeffnet.
+    pub fn surface(&self) -> Overlay {
+        if let Some(v) = &self.loupe {
+            Overlay::Loupe {
+                zoomed: v.state.zoom.is_some(),
+            }
+        } else if self.modal_open() {
+            Overlay::Dialog
+        } else {
+            Overlay::None
         }
     }
 
@@ -979,6 +1039,11 @@ impl<R: Renderer> LumenApp<R> {
                 self.library.announce(selection_announce(n));
                 self.selection_changed();
             }
+            cmd::LIBRARY_LOUPE_OPEN
+            | cmd::LOUPE_PREV
+            | cmd::LOUPE_NEXT
+            | cmd::LOUPE_CLOSE
+            | cmd::LIBRARY_AUTO_ADVANCE => self.loupe_command(c),
             cmd::LIBRARY_OPEN_EDITOR => {
                 if let Some(id) = self.library_target() {
                     self.library.request_open(id);
@@ -1031,6 +1096,8 @@ impl<R: Renderer> LumenApp<R> {
                 self.on_export_dialog_action(ExportDialogAction::Cancel);
             }
             cmd::ESCAPE if self.library.dialog_open() => self.close_library_dialog(),
+            // Lupe: Esc schliesst sie (Zoom verlassen kommt mit Task 6).
+            cmd::ESCAPE if self.loupe.is_some() => self.close_loupe(true),
             cmd::ESCAPE
                 if self.view == MainView::Library
                     && !self.modal_open()
@@ -1122,7 +1189,8 @@ impl<R: Renderer> LumenApp<R> {
     /// Ein modaler Dialog ist offen (Sperrregel 2, Esc-Stufe 2), auch der
     /// Dialog „Katalog beschädigt“.
     pub fn modal_open(&self) -> bool {
-        self.help_open
+        self.loupe.is_some()
+            || self.help_open
             || self.about_open
             || self.quit.dialog().is_some()
             || matches!(self.library.phase(), CatalogPhase::Corrupt { .. })
@@ -1213,6 +1281,8 @@ impl<R: Renderer> LumenApp<R> {
                 self.library.set_active(id);
                 self.dispatch(cmd::LIBRARY_OPEN_EDITOR);
             }
+            TileAction::Loupe(id) => self.loupe_from_tile(id, false),
+            TileAction::LoupeDouble(id) => self.loupe_from_tile(id, true),
             TileAction::ToggleSelect(id) => {
                 self.library.selection_mut().toggle(id.0);
                 self.selection_changed();
@@ -1717,6 +1787,12 @@ impl<R: Renderer> LumenApp<R> {
             }
         }
         self.view = v;
+        // In den Editor: eine offene Lupe schliesst (ohne Fokus-Rueckgabe),
+        // die GPU-Mittel des Editors kommen zurueck (N7 Task 4).
+        if v == MainView::Editor {
+            self.close_loupe(false);
+            self.rebuild_editor_gpu();
+        }
         // Zurueck in die Bibliothek: das zuletzt gezeigte Bild wird die
         // aktive Kachel, fokussiert und sichtbar gescrollt.
         if v == MainView::Library
@@ -1759,6 +1835,11 @@ impl<R: Renderer> LumenApp<R> {
                     sidecar,
                 } => {
                     self.on_catalog_edit(req, id, state, revision, sidecar);
+                    continue;
+                }
+                // Edit-Stand fuer die Lupe (N7, Lesethread).
+                CatalogEvent::EditRead { req, row, .. } => {
+                    self.on_loupe_edit_read(req, row);
                     continue;
                 }
                 CatalogEvent::Rows { generation, rows } if generation == EXPORT_ROWS_GENERATION => {
@@ -3394,6 +3475,7 @@ impl<R: Renderer> LumenApp<R> {
         self.poll_catalog(ctx, now);
         self.poll_export();
         self.tick_catalog_open(now);
+        self.tick_loupe(ctx, now);
         self.note_edit(now);
         self.refresh_sidebar_model();
         if let Err(e) = self.settings_writer.tick() {
@@ -4113,6 +4195,8 @@ impl<R: Renderer> LumenApp<R> {
         // Hintergrund-Renderer haelt an, seine Auftraege bleiben (Neubau mit
         // dem N3-Neustart).
         self.thumbs.device_lost();
+        // Lupe zu, ihre Plaetze frei (N7 Task 4).
+        self.loupe_device_lost();
         eprintln!(
             "{}{}{grund}{}",
             strings::DEVICE_LOST_RESTARTING,
@@ -4413,12 +4497,14 @@ impl<R: Renderer> LumenApp<R> {
                 generation,
                 meta,
                 format,
+                proxy,
                 ..
             } => {
                 let raw = self.current(generation).map(|s| {
                     s.decoded = true;
                     s.meta = Some(meta.clone());
                     s.format = format;
+                    s.proxy = Some(proxy);
                     is_raw_ext(&s.path)
                 });
                 let kamera = format!("{} {}", meta.make, meta.model);
@@ -6139,6 +6225,7 @@ impl<R: Renderer> LumenApp<R> {
         let mut zustand = None;
         let mut karte = None;
         let card_prompt = self.settings.import.card_prompt;
+        let lupe_offen = self.loupe.is_some();
         let mut filter = None;
         let mut stapel = None;
         let now = self.clock.now();
@@ -6241,7 +6328,11 @@ impl<R: Renderer> LumenApp<R> {
                             states::watch_limit(ui);
                         }
                         let area = ui.available_rect_before_wrap();
-                        announce::show_library(ui, area, lib.announcement());
+                        // Mit offener Lupe wandert die Region in den Dialog
+                        // (es gibt sie immer genau einmal).
+                        if !lupe_offen {
+                            announce::show_library(ui, area, lib.announcement());
+                        }
                         if filter_bar::visible(lib.loaded(), lib.ids().len(), &einstellungen.filter)
                         {
                             ui.add_space(4.0);
@@ -6374,6 +6465,7 @@ impl<R: Renderer> LumenApp<R> {
         if let Some(a) = aktion {
             self.on_page_action(a);
         }
+        self.draw_loupe(ui.ctx());
         self.draw_dialogs(ui);
         self.draw_library_dialog(ui.ctx());
     }
@@ -6663,3 +6755,8 @@ impl<R: Renderer> LumenApp<R> {
         }
     }
 }
+
+// Lupe (N7 Task 4): Verdrahtung in eigener Datei, braucht die privaten
+// Felder von `LumenApp`.
+#[path = "loupe/app.rs"]
+mod loupe_app;

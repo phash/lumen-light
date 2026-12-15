@@ -221,7 +221,9 @@ fn oeffnen_per_e_enter_doppelklick_knopf() {
         );
         assert_eq!(lade_aufrufe(l, id), 1, "load_edit({id})");
     };
-    l.doppelklick_kachel(2);
+    // Seit N7 Task 4 oeffnet der Doppelklick die Lupe (`tests/loupe.rs`);
+    // Task 8 schreibt diesen Test fuer `E`/Enter neu.
+    l.klick_id(&ids::image_edit(ImageId(2)));
     pruefe(&l, 2);
     zurueck(&mut l);
     l.klick_kachel(3, Modifiers::NONE);
@@ -267,7 +269,7 @@ fn offline_banner_kein_wechsel() {
             ),
         ],
     );
-    l.doppelklick_kachel(3);
+    l.klick_id(&ids::image_edit(ImageId(3)));
     assert_eq!(l.a().view(), MainView::Library);
     assert_eq!(
         l.text(ids::LIBRARY_BANNER),
@@ -275,8 +277,6 @@ fn offline_banner_kein_wechsel() {
     );
     assert_eq!(lade_aufrufe(&l, 3), 0);
     assert!(l.a().session().is_none());
-    // Knopf statt Doppelklick: ein zweiter Doppelklick ohne Zeitabstand
-    // zaehlt fuer egui als Dreifachklick.
     l.klick_id(&ids::image_edit(ImageId(4)));
     assert_eq!(l.a().view(), MainView::Library);
     assert_eq!(l.text(ids::LIBRARY_BANNER), strings::FILE_MISSING);

@@ -35,6 +35,7 @@ pub mod keymap;
 pub mod library;
 pub mod lifecycle;
 pub mod loader;
+pub mod loupe;
 pub mod open_ui;
 pub mod params;
 pub mod render;
@@ -159,6 +160,7 @@ pub fn run(args: cli::Args, env: lifecycle::StartEnv) -> eframe::Result {
                 reveal: Some(Arc::new(open_ui::SystemReveal)),
                 thumbs,
                 export: Some(export),
+                loupe_open: None,
             };
             Ok(Box::new(LumenApp::new(cc, deps)))
         }),

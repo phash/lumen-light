@@ -280,6 +280,24 @@ const EXPORT: &[&str] = &[
     ids::EXPORT_QUIT_CANCEL,
 ];
 
+/// N7 Lupe (Task 4, ohne Zoom-IDs): Szenario `tests/loupe.rs`
+/// `testids_vollstaendig`.
+const LUPE: &[&str] = &[
+    ids::LOUPE,
+    ids::LOUPE_DIALOG,
+    ids::LOUPE_TITLE,
+    ids::LOUPE_STALE,
+    ids::LOUPE_POSITION,
+    ids::LOUPE_CLOSE,
+    ids::LOUPE_PREV,
+    ids::LOUPE_NEXT,
+    ids::LOUPE_IMAGE,
+    ids::LOUPE_PLACEHOLDER,
+    ids::LOUPE_EDIT,
+    ids::LOUPE_AUTO_ADVANCE,
+    ids::LOUPE_SIDECAR,
+];
+
 #[test]
 fn ids_vollstaendig_abgedeckt() {
     let mut abgedeckt: BTreeSet<&str> = BTreeSet::new();
@@ -315,6 +333,7 @@ fn ids_vollstaendig_abgedeckt() {
         WATCHER,
         XMP,
         EXPORT,
+        LUPE,
     ] {
         for id in liste {
             assert!(abgedeckt.insert(id), "{id} doppelt in den Szenarien");

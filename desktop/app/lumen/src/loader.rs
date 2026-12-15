@@ -44,6 +44,9 @@ pub enum LoaderEvent<P> {
         /// Quellformat aus `StageEvent::Editable` (N4: Profil-Automatik nur
         /// bei `Some(SourceFormat::Raw(_))`).
         format: Option<SourceFormat>,
+        /// Der Proxy selbst, geteilt mit dem Proxy-Auftrag: die Sitzung
+        /// behaelt ihn fuer den Neuaufbau nach der Lupe (N7 Ruling 5).
+        proxy: Arc<Rgb16Image>,
     },
     /// Vollbild behalten (Neuaufbau moeglich).
     Full {
@@ -182,7 +185,7 @@ impl<P: PreparedValue + Send + 'static> Loader<P> {
                             full,
                             edge,
                         } => {
-                            let proxy = box_downscale(&full, edge);
+                            let proxy = Arc::new(box_downscale(&full, edge));
                             drop(full);
                             let drag_edge = drag_proxy_long_edge(proxy.width.max(proxy.height));
                             let job = PrepareJob::Proxy {
@@ -402,11 +405,13 @@ impl<P: PreparedValue + Send + 'static> Loader<P> {
                 ..
             } => {
                 let size = [proxy.width, proxy.height];
+                let proxy = Arc::new(proxy);
                 out.push(LoaderEvent::Editable {
                     generation,
                     meta,
                     size,
                     format,
+                    proxy: Arc::clone(&proxy),
                 });
                 let drag_edge = drag_proxy_long_edge(proxy.width.max(proxy.height));
                 self.prepare(

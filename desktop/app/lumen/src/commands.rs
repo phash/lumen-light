@@ -19,7 +19,7 @@
 
 use std::collections::BTreeMap;
 
-use lumen_core::editor::keys::cmd;
+use lumen_core::editor::keys::{Overlay, cmd};
 use lumen_core::mask::{MaskInstance, MaskKind, count_by_kind};
 use lumen_plugin_manifest::ParamDecl;
 use lumen_plugin_manifest::expr::{EvalEnv, Expr, ExprContext, eval, parse_expr, typecheck};
@@ -81,6 +81,12 @@ pub struct CommandEnv {
     /// Editor ein bearbeitbares Bild bzw. in der Bibliothek Bilder in der
     /// Ergebnisliste (Auswahl oder aktives Bild). Nicht Teil von `EvalEnv`.
     pub export: bool,
+    /// Was ueber der Hauptansicht liegt (N7: Lupe, Vergleich, Dialog); nicht
+    /// Teil von `EvalEnv`.
+    pub surface: Overlay,
+    /// Die Lupe hat ein Ziel: Liste nicht leer (aktives Bild, sonst das
+    /// erste). Nicht Teil von `EvalEnv`.
+    pub loupe_target: bool,
 }
 
 impl CommandEnv {
@@ -555,6 +561,57 @@ impl CommandBus {
             })
             .expect("eingebaute Befehle sind eindeutig");
         }
+        // Lupe (N7 Task 4): Menue „Ansicht → Lupe“, Blaettern und Schliessen
+        // ohne Menue, Auto-Weiter als Einstellung ueberall.
+        let lupe: [(
+            &'static str,
+            &'static str,
+            Option<&'static str>,
+            CommandContext,
+        ); 5] = [
+            (
+                cmd::LIBRARY_LOUPE_OPEN,
+                strings::CMD_LIBRARY_LOUPE_OPEN,
+                Some(strings::MENU_VIEW),
+                CommandContext::Library,
+            ),
+            (
+                cmd::LOUPE_PREV,
+                strings::CMD_LOUPE_PREV,
+                None,
+                CommandContext::Global,
+            ),
+            (
+                cmd::LOUPE_NEXT,
+                strings::CMD_LOUPE_NEXT,
+                None,
+                CommandContext::Global,
+            ),
+            (
+                cmd::LOUPE_CLOSE,
+                strings::CMD_LOUPE_CLOSE,
+                None,
+                CommandContext::Global,
+            ),
+            (
+                cmd::LIBRARY_AUTO_ADVANCE,
+                strings::CMD_LIBRARY_AUTO_ADVANCE,
+                None,
+                CommandContext::Global,
+            ),
+        ];
+        for (id, title, menu_path, context) in lupe {
+            bus.register(Command {
+                id,
+                title,
+                menu_path,
+                context,
+                enabled_when: None,
+                needs_editable: false,
+                source: CommandSource::Builtin,
+            })
+            .expect("eingebaute Befehle sind eindeutig");
+        }
         // Menue „Bibliothek“ (Plan N6 Task 19): Haekchen „Bewertungen in XMP
         // schreiben“; eine Einstellung, darum auch ausserhalb der Bibliothek.
         bus.register(Command {
@@ -636,6 +693,16 @@ impl CommandBus {
             return false;
         }
         if c.id == cmd::FILE_EXPORT && !env.export {
+            return false;
+        }
+        // Lupe (N7 Task 4): Oeffnen nur mit Ziel und ohne andere Ebene,
+        // Blaettern/Schliessen nur in der Lupe.
+        if c.id == cmd::LIBRARY_LOUPE_OPEN && (!env.loupe_target || env.surface != Overlay::None) {
+            return false;
+        }
+        if matches!(c.id, cmd::LOUPE_PREV | cmd::LOUPE_NEXT | cmd::LOUPE_CLOSE)
+            && !matches!(env.surface, Overlay::Loupe { .. })
+        {
             return false;
         }
         if c.source == CommandSource::Builtin

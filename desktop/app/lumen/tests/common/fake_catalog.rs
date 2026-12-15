@@ -23,6 +23,7 @@ use lumen_sidecar::DiskState;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Call {
     LoadEdit(ImageId, u64),
+    ReadEdit(ImageId, u64),
     RestoreBackup(PathBuf),
     Recreate,
     Query(LibraryQuery, u64),
@@ -59,6 +60,7 @@ impl Call {
         !matches!(
             self,
             Call::LoadEdit(..)
+                | Call::ReadEdit(..)
                 | Call::Query(..)
                 | Call::FetchRows(..)
                 | Call::DismissCard(_)
@@ -198,6 +200,9 @@ impl FakeCatalog {
 impl CatalogPort for FakeCatalog {
     fn load_edit(&self, id: ImageId, req: u64) {
         self.rec(Call::LoadEdit(id, req));
+    }
+    fn read_edit(&self, id: ImageId, req: u64) {
+        self.rec(Call::ReadEdit(id, req));
     }
     fn restore_backup(&self, backup: PathBuf) {
         self.rec(Call::RestoreBackup(backup));

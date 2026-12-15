@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use lumen::render::{
-    NOISE_STRIDE, PrepareJob, PreparedKind, PreparedValue, ReadbackRequest, Renderer, Target,
-    WgpuRenderer, denoise_drag_edge,
+    NOISE_STRIDE, PrepareJob, PreparedKind, PreparedValue, ReadbackRequest, RenderSlot, Renderer,
+    Target, WgpuRenderer, denoise_drag_edge,
 };
 use lumen_core::adjustments::Adjustments;
 use lumen_core::histogram::{HistogramBins, compute_histogram};
@@ -138,7 +138,7 @@ fn installiere_proxy(r: &mut WgpuRenderer, proxy: Rgb16Image, drag_edge: u32) {
     let prepare = r.preparer();
     let p = prepare(PrepareJob::Proxy {
         generation: 1,
-        proxy,
+        proxy: std::sync::Arc::new(proxy),
         drag_edge,
         denoise_drag_edge: denoise_drag_edge(drag_edge),
     })
@@ -263,7 +263,7 @@ fn entrauschen_ziehbild_eigene_textur() {
     let prepare = r.preparer();
     let p = prepare(PrepareJob::Proxy {
         generation: 7,
-        proxy: img.clone(),
+        proxy: std::sync::Arc::new(img.clone()),
         drag_edge: 1200,
         denoise_drag_edge: denoise_drag_edge(1200),
     })
@@ -625,5 +625,45 @@ fn zielwechsel_leert_maskencache() {
     r.render(Target::Drag, &pc).expect("Drag");
     r.render(Target::Full, &pc).expect("Full erneut");
     assert_eq!(r.__mask_effect_entries(), 2);
+    kein_fehler(&r);
+}
+
+/// N7 Task 4: ein Lupen-Platz rendert in Proxy-Ausgabegroesse mit eigener
+/// Textur, die Editor-Ziele bleiben unberuehrt; ohne Quelle (freigegeben)
+/// scheitert das Rendern, die Ausgabe bleibt; `drop_slot` nimmt sie weg.
+#[test]
+fn lupen_platz_eigene_textur() {
+    let _sperre = exklusiv();
+    let mut r = renderer();
+    installiere_proxy(&mut r, verlauf(600, 400), 600);
+    let editor = r.texture(Target::Full).expect("Editor-Ziel");
+    let prepare = r.preparer();
+    let p = prepare(PrepareJob::Proxy {
+        generation: 2,
+        proxy: Arc::new(verlauf(300, 200)),
+        drag_edge: 0,
+        denoise_drag_edge: 0,
+    })
+    .expect("Aufbereiten");
+    r.install_slot(RenderSlot::Loupe(0), p);
+    let params = DevelopParams::from_adjustments(&Adjustments::new_image());
+    r.render_slot(RenderSlot::Loupe(0), &params)
+        .expect("Rendern");
+    let (id, groesse) = r.slot_texture(RenderSlot::Loupe(0)).expect("Platz");
+    assert_eq!(groesse, [300, 200]);
+    assert_ne!(id, editor.0);
+    assert_eq!(r.texture(Target::Full), Some(editor));
+    assert_eq!(r.slot_filter(RenderSlot::Tile), wgpu::FilterMode::Nearest);
+    assert_eq!(
+        r.slot_filter(RenderSlot::Loupe(0)),
+        wgpu::FilterMode::Linear
+    );
+    r.release_slot_source(RenderSlot::Loupe(0));
+    assert!(r.render_slot(RenderSlot::Loupe(0), &params).is_err());
+    assert_eq!(r.slot_texture(RenderSlot::Loupe(0)), Some((id, [300, 200])));
+    r.drop_slot(RenderSlot::Loupe(0));
+    assert_eq!(r.slot_texture(RenderSlot::Loupe(0)), None);
+    r.release_editor_gpu();
+    assert_eq!(r.texture(Target::Full), None);
     kein_fehler(&r);
 }

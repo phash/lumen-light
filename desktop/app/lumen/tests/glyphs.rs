@@ -259,6 +259,8 @@ fn widgets_zeichnen(ui: &mut egui::Ui) {
         mask_counts: [0; 2],
         card: false,
         export: true,
+        surface: Default::default(),
+        loupe_target: false,
     };
     let verlauf = ui::HistoryAvail {
         can_undo: true,

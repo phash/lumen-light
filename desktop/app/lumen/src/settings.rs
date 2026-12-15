@@ -44,6 +44,7 @@ const KEY_IMPORT: &str = "import";
 const KEY_CACHE: &str = "cache";
 const KEY_VIEW: &str = "view";
 const KEY_TILE_SIZE: &str = "tile_size";
+const KEY_AUTO_ADVANCE: &str = "auto_advance";
 const KEY_SOURCE: &str = "source";
 const KEY_FILTER: &str = "filter";
 const KEY_PHOTO_ROOT: &str = "photo_root";
@@ -111,6 +112,9 @@ pub struct LibrarySettings {
     pub tile_size: u32,
     pub source: LibrarySource,
     pub filter: LibraryFilter,
+    /// Lupe: nach Bewertung/Label/Markierung zum naechsten Bild (N7, Web
+    /// `lumen.library.autoAdvance`, Standard aus).
+    pub auto_advance: bool,
     extra: toml::Table,
     filter_extra: toml::Table,
 }
@@ -122,6 +126,7 @@ impl Default for LibrarySettings {
             tile_size: TILE_DEFAULT,
             source: LibrarySource::All,
             filter: LibraryFilter::default(),
+            auto_advance: false,
             extra: toml::Table::new(),
             filter_extra: toml::Table::new(),
         }
@@ -447,6 +452,9 @@ impl LibrarySettings {
         if let Some(v) = take_str(&mut t, KEY_LIBRARY, KEY_SOURCE)? {
             s.source = LibrarySource::from_wire(&v).unwrap_or_default();
         }
+        if let Some(v) = take_bool(&mut t, KEY_LIBRARY, KEY_AUTO_ADVANCE)? {
+            s.auto_advance = v;
+        }
         let mut f = take_table(&mut t, KEY_FILTER)?;
         let mut pairs: Vec<(String, String)> = Vec::new();
         for key in FILTER_PARAM_KEYS {
@@ -473,6 +481,7 @@ impl LibrarySettings {
         t.insert(KEY_VIEW.into(), self.view.wire_name().into());
         t.insert(KEY_TILE_SIZE.into(), i64::from(self.tile_size).into());
         t.insert(KEY_SOURCE.into(), self.source.wire_name().into());
+        t.insert(KEY_AUTO_ADVANCE.into(), self.auto_advance.into());
         let mut f = self.filter_extra.clone();
         for (k, v) in filter_to_pairs(&self.filter, &[]) {
             if k == "colorLabel" {

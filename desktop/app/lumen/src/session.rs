@@ -3,11 +3,12 @@
 //! den Proxy-Neuaufbau (Review Focus 1).
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use lumen_catalog::ImageId;
 use lumen_catalog::events::StoredSidecar;
 use lumen_core::edit_state::ImageEditState;
-use lumen_raw::{RawError, RawMeta, SourceFormat, proxy_long_edge};
+use lumen_raw::{RawError, RawMeta, Rgb16Image, SourceFormat, proxy_long_edge};
 use lumen_sidecar::{Fingerprint, Loaded};
 
 use crate::clock::Millis;
@@ -97,6 +98,9 @@ pub struct Session {
     /// Quellsignatur der Zeile beim Oeffnen (Groesse ‖ mtime, `src_sig_stat`)
     /// fuer das Editor-Vorschaubild (N6 Task 20), nur Katalog-Bilder.
     pub src_sig: Option<[u8; 32]>,
+    /// CPU-Proxy aus `Editable` (N7 Ruling 5): Neuaufbau der GPU-Mittel,
+    /// wenn die Lupe sie freigegeben hat.
+    pub proxy: Option<Arc<Rgb16Image>>,
 }
 
 impl Session {
@@ -121,6 +125,7 @@ impl Session {
             catalog_edit: CatalogEdit::None,
             row_mtime_ns: None,
             src_sig: None,
+            proxy: None,
         }
     }
 

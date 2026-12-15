@@ -105,6 +105,26 @@ pub mod cmd {
     pub const VIEW_EDITOR: &str = "builtin.view.editor";
     // N8 (Spec N8 „Einstieg“).
     pub const FILE_EXPORT: &str = "builtin.file.export";
+    // N7 Task 4: Lupe (Tasten dazu bringt Task 8).
+    pub const LIBRARY_LOUPE_OPEN: &str = "builtin.library.loupe_open";
+    pub const LIBRARY_AUTO_ADVANCE: &str = "builtin.library.auto_advance";
+    pub const LOUPE_PREV: &str = "builtin.loupe.prev";
+    pub const LOUPE_NEXT: &str = "builtin.loupe.next";
+    pub const LOUPE_CLOSE: &str = "builtin.loupe.close";
+}
+
+/// Oberste Flaeche ueber der Hauptansicht (N7): Lupe, Vergleich oder ein
+/// anderer Dialog. Task 4 legt den Typ an, die Tastenwirkung kommt mit
+/// Task 8.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub enum Overlay {
+    #[default]
+    None,
+    Loupe {
+        zoomed: bool,
+    },
+    Compare,
+    Dialog,
 }
 
 /// Wo eine Bindung gilt (A39: eine Tabelle fuer Editor und Bibliothek).

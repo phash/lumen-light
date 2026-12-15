@@ -119,7 +119,7 @@ pub fn tile_frame(
     // Befehl ueber den Bus).
     let zeiger = r.interact_pointer_pos().is_some();
     if r.double_clicked() {
-        out.push(TileAction::Open(f.id));
+        out.push(TileAction::LoupeDouble(f.id));
     } else if r.clicked() && zeiger {
         let m = ui.input(|i| i.modifiers);
         out.push(TileAction::Click {

@@ -1,0 +1,379 @@
+//! Decode der Lupe (N7 Ruling 4): Thread `lumen-loupe-open` oeffnet die Bilder
+//! des Fensters {aktuell, naechster, voriger} mit `open_staged` (ein Decode
+//! zugleich) und meldet Vorschau, Proxy, Vollbild oder Fehler je Bild und
+//! Generation. Task 4 bedient nur `window[0]` (das aktuelle Bild); Task 5
+//! ergaenzt das Vorab-Laden der Nachbarn.
+//!
+//! Die App spricht nur ueber `LoupeOpenPort` (echt `LoupeOpener`, in Tests
+//! `FakeLoupeOpen`).
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use lumen_core::library::loupe::NavDir;
+use lumen_raw::{
+    DecoderRegistry, OpenOptions, RawMeta, Rgb16Image, StageEvent, StagePoll, StagedOpen,
+    open_staged,
+};
+
+use crate::io_worker::Waker;
+
+/// Eintrag des Fensters: Katalog-ID, Pfad, ohne mmap lesen (Volume
+/// `Removable`/`Network`, N6 A43).
+pub type WindowEntry = (i64, PathBuf, bool);
+
+/// Ergebnis eines Decodes.
+#[derive(Debug, Clone)]
+pub enum LoupeOpenEvent {
+    /// Eingebettete Vorschau (RGBA8, sRGB).
+    Preview {
+        id: i64,
+        generation: u64,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
+    /// Proxy dekodiert.
+    Editable {
+        id: i64,
+        generation: u64,
+        proxy: Arc<Rgb16Image>,
+        meta: RawMeta,
+    },
+    /// Voller Decode.
+    Full {
+        id: i64,
+        generation: u64,
+        full: Arc<Rgb16Image>,
+    },
+    /// Nicht lesbar; `err` = Detail aus `lumen-raw`.
+    Failed {
+        id: i64,
+        generation: u64,
+        err: String,
+    },
+}
+
+impl LoupeOpenEvent {
+    pub fn id(&self) -> i64 {
+        match self {
+            LoupeOpenEvent::Preview { id, .. }
+            | LoupeOpenEvent::Editable { id, .. }
+            | LoupeOpenEvent::Full { id, .. }
+            | LoupeOpenEvent::Failed { id, .. } => *id,
+        }
+    }
+
+    pub fn generation(&self) -> u64 {
+        match self {
+            LoupeOpenEvent::Preview { generation, .. }
+            | LoupeOpenEvent::Editable { generation, .. }
+            | LoupeOpenEvent::Full { generation, .. }
+            | LoupeOpenEvent::Failed { generation, .. } => *generation,
+        }
+    }
+}
+
+/// Naht zwischen App und Decode der Lupe.
+pub trait LoupeOpenPort {
+    /// Fenster {aktuell, naechster, voriger} fuer `generation`; Bilder, die
+    /// das Fenster verlassen, werden abgebrochen.
+    fn request(&self, window: [Option<WindowEntry>; 3], dir: NavDir, generation: u64);
+    /// Decode dieses Bildes abbrechen.
+    fn cancel(&self, id: i64);
+    /// Fertige Ereignisse abholen (nur `logic()`).
+    fn poll(&self) -> Vec<LoupeOpenEvent>;
+    /// Lange Kante des Proxys (wie der Editor, `proxy_long_edge`).
+    fn set_proxy_edge(&self, _edge: u32) {}
+}
+
+enum Cmd {
+    Request {
+        window: [Option<WindowEntry>; 3],
+        generation: u64,
+    },
+    Cancel(i64),
+    /// Ein Decode meldet ein Ereignis.
+    Wake,
+    /// Thread beenden (der Weckruf haelt selbst einen Sender).
+    Stop,
+}
+
+/// Laufender Decode des Threads.
+struct Laufend {
+    id: i64,
+    path: PathBuf,
+    generation: u64,
+    open: StagedOpen,
+}
+
+/// Echter Decode auf `lumen-loupe-open`.
+pub struct LoupeOpener {
+    tx: Option<Sender<Cmd>>,
+    rx: Receiver<LoupeOpenEvent>,
+    edge: Arc<AtomicU32>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl LoupeOpener {
+    /// Startet den Thread; `waker` weckt die App nach jedem Ereignis.
+    pub fn spawn(registry: Arc<DecoderRegistry>, waker: Waker) -> LoupeOpener {
+        let (tx, cmds) = channel::<Cmd>();
+        let (events, rx) = channel::<LoupeOpenEvent>();
+        let edge = Arc::new(AtomicU32::new(lumen_raw::PROXY_MAX_LONG_EDGE));
+        let kante = Arc::clone(&edge);
+        let wecker_tx = Mutex::new(tx.clone());
+        let notify: lumen_raw::Notify = Arc::new(move || {
+            let _ = wecker_tx
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .send(Cmd::Wake);
+        });
+        let thread = std::thread::Builder::new()
+            .name("lumen-loupe-open".to_owned())
+            .spawn(move || {
+                let mut laufend: Option<Laufend> = None;
+                loop {
+                    // Ohne Decode warten bis zum naechsten Befehl, sonst
+                    // hoechstens kurz (Weckruf kommt ueber `notify`).
+                    let c = if laufend.is_some() {
+                        match cmds.recv_timeout(Duration::from_millis(50)) {
+                            Ok(c) => Some(c),
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                            Err(_) => return,
+                        }
+                    } else {
+                        match cmds.recv() {
+                            Ok(c) => Some(c),
+                            Err(_) => return,
+                        }
+                    };
+                    match c {
+                        Some(Cmd::Request { window, generation }) => {
+                            let ziel = window[0].clone();
+                            match (ziel, laufend.as_mut()) {
+                                (Some((id, path, _)), Some(l)) if l.id == id && l.path == path => {
+                                    l.generation = generation;
+                                }
+                                (Some((id, path, no_mmap)), _) => {
+                                    let opts = OpenOptions {
+                                        proxy_long_edge: kante.load(Ordering::Relaxed).max(1),
+                                        full: true,
+                                        max_threads: None,
+                                        notify: Some(Arc::clone(&notify)),
+                                        fingerprint: false,
+                                        no_mmap,
+                                        ..OpenOptions::default()
+                                    };
+                                    let open =
+                                        open_staged(path.clone(), opts, Arc::clone(&registry));
+                                    laufend = Some(Laufend {
+                                        id,
+                                        path,
+                                        generation,
+                                        open,
+                                    });
+                                }
+                                (None, _) => laufend = None,
+                            }
+                        }
+                        Some(Cmd::Cancel(id)) => {
+                            if laufend.as_ref().is_some_and(|l| l.id == id) {
+                                laufend = None;
+                            }
+                        }
+                        Some(Cmd::Stop) => return,
+                        Some(Cmd::Wake) | None => {}
+                    }
+                    let mut fertig = false;
+                    if let Some(l) = laufend.as_mut() {
+                        loop {
+                            match l.open.poll() {
+                                StagePoll::Pending => break,
+                                StagePoll::Finished => {
+                                    fertig = true;
+                                    break;
+                                }
+                                StagePoll::Event(e) => {
+                                    if let Some(ev) = umsetzen(l.id, l.generation, e) {
+                                        if events.send(ev).is_err() {
+                                            return;
+                                        }
+                                        waker();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if fertig {
+                        laufend = None;
+                    }
+                }
+            });
+        let thread = match thread {
+            Ok(h) => Some(h),
+            Err(e) => {
+                eprintln!("lumen-loupe-open: {e}");
+                None
+            }
+        };
+        LoupeOpener {
+            tx: Some(tx),
+            rx,
+            edge,
+            thread,
+        }
+    }
+}
+
+/// `StageEvent` als Ereignis der Lupe; Groesse und Fingerabdruck braucht sie
+/// nicht.
+fn umsetzen(id: i64, generation: u64, e: StageEvent) -> Option<LoupeOpenEvent> {
+    Some(match e {
+        StageEvent::Preview {
+            width,
+            height,
+            rgba,
+            ..
+        } => LoupeOpenEvent::Preview {
+            id,
+            generation,
+            width,
+            height,
+            rgba,
+        },
+        StageEvent::Editable { proxy, meta, .. } => LoupeOpenEvent::Editable {
+            id,
+            generation,
+            proxy: Arc::new(proxy),
+            meta,
+        },
+        StageEvent::Full { image, .. } => LoupeOpenEvent::Full {
+            id,
+            generation,
+            full: Arc::new(image),
+        },
+        StageEvent::Failed(err) => LoupeOpenEvent::Failed {
+            id,
+            generation,
+            err: err.to_string(),
+        },
+        StageEvent::FileSize(_) | StageEvent::Fingerprint(_) => return None,
+    })
+}
+
+impl LoupeOpenPort for LoupeOpener {
+    fn request(&self, window: [Option<WindowEntry>; 3], _dir: NavDir, generation: u64) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(Cmd::Request { window, generation });
+        }
+    }
+
+    fn cancel(&self, id: i64) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(Cmd::Cancel(id));
+        }
+    }
+
+    fn poll(&self) -> Vec<LoupeOpenEvent> {
+        self.rx.try_iter().collect()
+    }
+
+    fn set_proxy_edge(&self, edge: u32) {
+        self.edge.store(edge, Ordering::Relaxed);
+    }
+}
+
+impl Drop for LoupeOpener {
+    fn drop(&mut self) {
+        // Ein laufender Decode wird beim Drop seines `StagedOpen`
+        // abgebrochen.
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Cmd::Stop);
+        }
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Aufgezeichneter Aufruf der Attrappe.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FakeOpenCall {
+    Request {
+        window: [Option<WindowEntry>; 3],
+        dir: NavDir,
+        generation: u64,
+    },
+    Cancel(i64),
+}
+
+#[derive(Default)]
+struct FakeZustand {
+    calls: Vec<FakeOpenCall>,
+    events: Vec<LoupeOpenEvent>,
+}
+
+/// Attrappe fuer kittest-Tests: zeichnet Auftraege auf, Ereignisse legt der
+/// Test mit `push` hinein.
+#[derive(Clone, Default)]
+pub struct FakeLoupeOpen(Arc<Mutex<FakeZustand>>);
+
+impl FakeLoupeOpen {
+    fn z(&self) -> std::sync::MutexGuard<'_, FakeZustand> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn calls(&self) -> Vec<FakeOpenCall> {
+        self.z().calls.clone()
+    }
+
+    /// Alle `request`-Auftraege (Fenster, Generation).
+    pub fn requests(&self) -> Vec<([Option<WindowEntry>; 3], u64)> {
+        self.z()
+            .calls
+            .iter()
+            .filter_map(|c| match c {
+                FakeOpenCall::Request {
+                    window, generation, ..
+                } => Some((window.clone(), *generation)),
+                FakeOpenCall::Cancel(_) => None,
+            })
+            .collect()
+    }
+
+    /// Generation des letzten Auftrags fuer `id` als aktuelles Bild.
+    pub fn generation_of(&self, id: i64) -> Option<u64> {
+        self.requests()
+            .into_iter()
+            .rev()
+            .find(|(w, _)| w[0].as_ref().is_some_and(|e| e.0 == id))
+            .map(|(_, g)| g)
+    }
+
+    pub fn push(&self, e: LoupeOpenEvent) {
+        self.z().events.push(e);
+    }
+}
+
+impl LoupeOpenPort for FakeLoupeOpen {
+    fn request(&self, window: [Option<WindowEntry>; 3], dir: NavDir, generation: u64) {
+        self.z().calls.push(FakeOpenCall::Request {
+            window,
+            dir,
+            generation,
+        });
+    }
+
+    fn cancel(&self, id: i64) {
+        self.z().calls.push(FakeOpenCall::Cancel(id));
+    }
+
+    fn poll(&self) -> Vec<LoupeOpenEvent> {
+        std::mem::take(&mut self.z().events)
+    }
+}

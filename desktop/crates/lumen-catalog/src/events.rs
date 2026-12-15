@@ -12,6 +12,7 @@ use crate::OpenError;
 use crate::card::{CardId, CardInfo};
 use crate::card_import::CardScanResult;
 use crate::db::OpenInfo;
+use crate::edits::EditRow;
 use crate::ids::{FolderId, ImageId, ImportId, JobId, VolumeId};
 use crate::jobs::{JobKind, JobProgress, JobSummary};
 use crate::query::QueryResult;
@@ -76,6 +77,14 @@ pub enum CatalogEvent {
         state: Option<Box<ImageEditState>>,
         revision: i64,
         sidecar: Option<StoredSidecar>,
+    },
+    /// Antwort auf `read_edit` (N7, Lese-Thread): Zeile oder `None` ohne
+    /// Bearbeitung bzw. bei Lesefehler (dann zusaetzlich `Error`). Als
+    /// `Box` wie `Edit` (clippy `large_enum_variant`).
+    EditRead {
+        req: u64,
+        id: ImageId,
+        row: Option<Box<EditRow>>,
     },
     /// Neue Bilder im Katalog (Import: je geschriebenem Buendel mit neuen
     /// Zeilen).

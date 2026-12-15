@@ -32,6 +32,8 @@ use lumen_sidecar::DiskState;
 /// `poll`. Testhaken (`__*`) gehoeren nicht dazu.
 pub trait CatalogPort {
     fn load_edit(&self, id: ImageId, req: u64);
+    /// N7 Lupe: Bearbeitung auf dem Lese-Thread → `CatalogEvent::EditRead`.
+    fn read_edit(&self, id: ImageId, req: u64);
     fn restore_backup(&self, backup: PathBuf);
     fn recreate(&self);
     fn query(&self, q: LibraryQuery, generation: u64);
@@ -72,6 +74,9 @@ pub trait CatalogPort {
 impl CatalogPort for Catalog {
     fn load_edit(&self, id: ImageId, req: u64) {
         Catalog::load_edit(self, id, req);
+    }
+    fn read_edit(&self, id: ImageId, req: u64) {
+        Catalog::read_edit(self, id, req);
     }
     fn restore_backup(&self, backup: PathBuf) {
         Catalog::restore_backup(self, backup);

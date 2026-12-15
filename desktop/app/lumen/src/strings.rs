@@ -825,4 +825,44 @@ ui_strings! {
     EXPORT_ERR_BAD_NAME = "Dateiname ist für das Ziel zu lang oder ungültig";
     /// Detail zu `EXPORT_ERR_INTERNAL`, wenn der Export-Thread abstuerzt.
     EXPORT_ERR_THREAD_PANIC = "Export-Thread abgestürzt";
+
+    // ----- N7 Lupe (Task 4) -----
+    /// Unsichtbarer Titel der Lupe: „Lupe: “ + Dateiname (Name des Dialogs).
+    LOUPE_TITLE_PREFIX = "Lupe: ";
+    /// `loupe-close`.
+    LOUPE_CLOSE = "Lupe schließen";
+    /// Glyphe von `loupe-close`.
+    LOUPE_CLOSE_GLYPH = "✕";
+    /// `loupe-prev` / `loupe-next` (Name und Glyphe, `Loupe.tsx`).
+    LOUPE_PREV = "Vorheriges Bild";
+    LOUPE_NEXT = "Nächstes Bild";
+    LOUPE_PREV_GLYPH = "‹";
+    LOUPE_NEXT_GLYPH = "›";
+    /// `loupe-auto-advance`.
+    LOUPE_AUTO_ADVANCE = "Nach Bewertung automatisch weiter";
+    /// Gruppe der Leiste unten.
+    LOUPE_RATE_GROUP = "Bild bewerten";
+    /// Titel von `loupe-stale` (Desktop-Text).
+    LOUPE_STALE_TITLE = "Vorschau wird gerade erneuert";
+    /// `loupe-placeholder` ohne Bild, Decode laeuft bzw. folgt.
+    LOUPE_NO_PREVIEW = "Noch keine Vorschau – wird erzeugt …";
+    /// `loupe-placeholder`, Datei fehlt und kein Cache-Bild.
+    LOUPE_MISSING_NO_PREVIEW = "Datei fehlt – keine Vorschau vorhanden.";
+    /// Hinweis und Titel von `loupe-edit`, Datei fehlt.
+    LOUPE_FILE_MISSING = "Datei fehlt – Ordner wieder verbinden";
+    /// Hinweis und Titel von `loupe-edit`, Laufwerk offline.
+    LOUPE_OFFLINE = "Laufwerk nicht verbunden";
+    /// `loupe-placeholder` nach Decode-Fehler ohne Cache-Bild; dahinter das
+    /// Detail.
+    LOUPE_UNREADABLE = "Bild kann nicht gelesen werden.";
+    /// Knopf `image-loupe-{id}`.
+    IMAGE_LOUPE = "Lupe";
+    /// Name: „„name“ in der Lupe ansehen“.
+    IMAGE_LOUPE_NAME_SUFFIX = "“ in der Lupe ansehen";
+    /// Menue „Ansicht → Lupe“ (`builtin.library.loupe_open`).
+    CMD_LIBRARY_LOUPE_OPEN = "Lupe";
+    CMD_LOUPE_PREV = "Lupe: vorheriges Bild";
+    CMD_LOUPE_NEXT = "Lupe: nächstes Bild";
+    CMD_LOUPE_CLOSE = "Lupe schließen";
+    CMD_LIBRARY_AUTO_ADVANCE = "Nach Bewertung automatisch weiter";
 }

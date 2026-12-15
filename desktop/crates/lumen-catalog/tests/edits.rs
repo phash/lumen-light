@@ -222,3 +222,52 @@ fn bearbeitung_laden_mit_signatur() {
     );
     cat.shutdown();
 }
+
+/// Lupe (N7 Task 4, Ruling Preflight C-B1): `read_edit` laeuft auf
+/// `lumen-catalog-read` und liefert die Zeile samt Revision, Hash und
+/// `provisional` bzw. `None` ohne Zeile; der Kern `edits::load` liest
+/// dasselbe direkt.
+#[test]
+fn read_edit_liefert_zeile_oder_none() {
+    use lumen_catalog::edits::{self, EditRow};
+    let t = TempDir::new("read-edit");
+    let paths = t.paths();
+    let cat = oeffnen(&paths);
+    let mut ev = Vec::new();
+    let conn = direkt(&paths);
+    let ids = bilder(&conn, 2);
+    cat.upsert_edit(ids[0], &stand(0.5), 1_000, 1);
+    cat.upsert_edit(ids[0], &stand(0.75), 1_001, 2);
+    let (rev, hash) = gespeichert(&cat, &mut ev, 2);
+    assert_eq!(rev, 2);
+    conn.execute("UPDATE edits SET provisional = 1", [])
+        .unwrap();
+
+    let lesen = |rest: &mut Vec<CatalogEvent>, req: u64| -> (ImageId, Option<EditRow>) {
+        warte(&cat, rest, |e| match e {
+            CatalogEvent::EditRead { req: r, id, row } if *r == req => {
+                Some((*id, row.as_deref().cloned()))
+            }
+            _ => None,
+        })
+    };
+    cat.read_edit(ids[0], 7);
+    let (id, row) = lesen(&mut ev, 7);
+    assert_eq!(id, ids[0]);
+    let erwartet = EditRow {
+        state: stand(0.75),
+        revision: 2,
+        edit_hash: hash,
+        provisional: true,
+    };
+    assert_eq!(row.as_ref(), Some(&erwartet));
+
+    cat.read_edit(ids[1], 8);
+    assert_eq!(lesen(&mut ev, 8), (ids[1], None));
+
+    // Kern direkt auf der Verbindung.
+    assert_eq!(edits::load(&conn, ids[0]).unwrap(), Some(erwartet));
+    assert_eq!(edits::load(&conn, ids[1]).unwrap(), None);
+    assert_eq!(edits::load(&conn, ImageId(9_999)).unwrap(), None);
+    cat.shutdown();
+}
