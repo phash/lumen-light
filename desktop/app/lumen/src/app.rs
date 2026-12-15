@@ -49,8 +49,13 @@ use lumen_sidecar::{Fingerprint, Loaded, SidecarStore};
 
 use lumen_catalog::events::StoredSidecar;
 use lumen_catalog::xmp::LabelLang;
-use lumen_catalog::{CatalogEvent, ImageId, VolumeKind};
+use lumen_catalog::{
+    CatalogEvent, ImageId, PresetBodyState, PresetId, PresetOrigin, PresetRow, VolumeKind,
+};
+use lumen_core::edit_state::PresetGeometry;
+use lumen_core::presets::{PresetBody, profile_state, validate_preset_name};
 use lumen_core::sched::CpuBudget;
+use lumen_core::suggest_preset::Genre;
 
 use crate::autosave::{
     AutosaveQueue, Block, FingerprintOutcome, LoadInfo, QuitProgress, SaveStatus, WriteOrder,
@@ -95,7 +100,7 @@ use crate::render::{
 };
 use crate::session::{
     Banner, BannerAction, BannerKind, CatalogEdit, OpenOrigin, RebuildTimer, Session, Stage,
-    banner_cmd, proxy_rebuild_needed, raw_error_text,
+    SuggestPhase, banner_cmd, proxy_rebuild_needed, raw_error_text,
 };
 use crate::settings::{LibrarySource, Settings, SettingsWriter};
 use crate::thumb_jobs::{EditorThumbReq, ThumbDeps, ThumbJobs, job_from_wanted};
@@ -103,9 +108,11 @@ use crate::ui::export_dialog::{self, ExportDialog, ExportDialogAction};
 use crate::ui::mask_list::{MaskListAction, MaskListView};
 use crate::ui::overlay::{self, OverlayOutput};
 use crate::ui::panels::{Choice, CurveHost, CurveOps, Gesture, PanelHost, ParamView};
+use crate::ui::preset_dialog::{PresetAction, PresetDialog};
 use crate::ui::viewport::{self, ViewUi, ViewportInput};
 use crate::ui::{
-    self, about, announce, banners, help, histogram, ids, quit, sidebar, slider, toolbar,
+    self, about, announce, banners, help, histogram, ids, preset_dialog, quit, sidebar, slider,
+    suggestion, toolbar,
 };
 use crate::view::View as MainView;
 use crate::{START_WINDOW_SIZE, cli, device, strings, theme};
@@ -294,6 +301,12 @@ enum OpenUiResult {
     CardTarget(Result<Option<PathBuf>, DialogMissing>),
     /// Fester Zielordner im Export-Dialog („…“, N8).
     ExportFolder(Result<Option<PathBuf>, DialogMissing>),
+    /// Smart-Suggestion (N7 Task 12): Genre aus der Statistik der
+    /// Ausgabe des Bildes `generation`.
+    Suggestion {
+        generation: u64,
+        genre: Option<Genre>,
+    },
 }
 
 /// Generation der `fetch_rows`-Anfragen des Exports: ihre `Rows` gehen an
@@ -496,6 +509,11 @@ pub struct LumenApp<R: Renderer> {
     readback_wanted: Option<(ReadbackPurpose, ReadbackRequest)>,
     /// Readback unterwegs.
     readback_pending: Option<ReadbackPurpose>,
+    /// N7 Task 12: offener Preset-Dialog.
+    preset_dialog: Option<PresetDialog>,
+    /// Liste fuer „Anwenden“ der Smart-Suggestion: (Anfrage, Genre,
+    /// Bild-Generation).
+    suggest_req: Option<(u64, Genre, u64)>,
     /// Zuletzt auf stderr geschriebene Meldungen (`stderr_lines`).
     stderr_lines: Vec<String>,
     /// Letztes Histogramm des angezeigten Ziels.
@@ -962,6 +980,8 @@ impl<R: Renderer> LumenApp<R> {
             announcement: String::new(),
             readback_wanted: None,
             readback_pending: None,
+            preset_dialog: None,
+            suggest_req: None,
             stderr_lines: Vec::new(),
             histogram: None,
             histogram_wait: false,
@@ -1158,7 +1178,19 @@ impl<R: Renderer> LumenApp<R> {
                 && self.library.is_open()
                 && self.library.selection().len() == 2
                 && self.compare_pair_ids().is_some(),
+            has_presets: self.has_presets(),
         }
+    }
+
+    /// Preset-Dialog erreichbar (N7 Task 12): Editor mit offenem Bild und
+    /// Katalog (die Presets liegen im Katalog).
+    fn has_presets(&self) -> bool {
+        let stage = self.stage();
+        let preview = self.session.as_ref().is_some_and(|s| s.preview_installed);
+        self.view == MainView::Editor
+            && self.catalog.is_some()
+            && (matches!(stage, Stage::Preview | Stage::Editable | Stage::He)
+                || (stage == Stage::Failed && preview))
     }
 
     /// Ebene ueber der Hauptansicht (N7): Lupe vor Dialogen, weil die Lupe
@@ -1342,6 +1374,8 @@ impl<R: Renderer> LumenApp<R> {
             banner_cmd::SIDECAR_DISCARD => self.sidecar_discard(),
             banner_cmd::SIDECAR_TAKE_FOREIGN => self.sidecar_take_foreign(),
             banner_cmd::CATALOG_ADD_FOLDER => self.add_open_folder_to_catalog(),
+            cmd::PRESETS_OPEN => self.toggle_preset_dialog(),
+            banner_cmd::SUGGESTION_APPLY => self.apply_suggestion(),
             _ => {}
         }
         Some(c)
@@ -1355,7 +1389,11 @@ impl<R: Renderer> LumenApp<R> {
     fn escape(&mut self) {
         match escape_step(&self.esc_input()) {
             EscStep::ClosePanel => {
-                if let Some(id) = self.library.confirm_delete() {
+                let preset = self
+                    .preset_dialog
+                    .as_mut()
+                    .is_some_and(PresetDialog::close_panel);
+                if !preset && let Some(id) = self.library.confirm_delete() {
                     self.on_tile_action(TileAction::CancelRemove(id));
                 }
             }
@@ -1378,7 +1416,9 @@ impl<R: Renderer> LumenApp<R> {
     /// -Dialog, Bibliotheks-Dialoge, Beenden, Hilfe/Info) vor Lupe und
     /// Vergleich.
     fn close_top_layer(&mut self) {
-        if self.export_quit_ask {
+        if self.preset_dialog.is_some() {
+            self.preset_dialog = None;
+        } else if self.export_quit_ask {
             self.keep_export_running();
         } else if self.export_result.is_some() {
             self.export_result = None;
@@ -1414,9 +1454,13 @@ impl<R: Renderer> LumenApp<R> {
         let editor = self.view == MainView::Editor;
         EscInput {
             popup_open: false,
-            panel_open: library
+            panel_open: (library
                 && overlay == Overlay::None
-                && self.library.confirm_delete().is_some(),
+                && self.library.confirm_delete().is_some())
+                || self
+                    .preset_dialog
+                    .as_ref()
+                    .is_some_and(PresetDialog::panel_open),
             overlay,
             modal_open: self.dialog_open(),
             picker_active: editor && self.view_ui.wb_picker,
@@ -1436,6 +1480,7 @@ impl<R: Renderer> LumenApp<R> {
             || self.export_request.is_some()
             || self.export_quit_ask
             || self.export_result.is_some()
+            || self.preset_dialog.is_some()
     }
 
     /// Ebene fuer Tasten und Esc: ein Dialog liegt immer oben (auch ueber
@@ -2095,6 +2140,15 @@ impl<R: Renderer> LumenApp<R> {
             // Editor-Ereignisse (Startzustand, liegengebliebene Dateien)
             // gehoeren der App, nicht der Bibliothek.
             let e = match e {
+                // N7 Task 12: Preset-Dialog und Smart-Suggestion.
+                e @ (CatalogEvent::PresetsListed { .. }
+                | CatalogEvent::PresetCreated { .. }
+                | CatalogEvent::PresetChanged { .. }
+                | CatalogEvent::PresetDeleted { .. }
+                | CatalogEvent::PresetFailed { .. }) => {
+                    self.on_preset_event(e);
+                    continue;
+                }
                 CatalogEvent::Edit {
                     req,
                     id,
@@ -2890,6 +2944,7 @@ impl<R: Renderer> LumenApp<R> {
         let mut kc = input::context_from(ctx, &flags);
         kc.view = self.view.scope();
         self.library_navigate(ctx, raw, &kc);
+        self.preset_toggle_key(raw, &kc);
         let esc = self.esc_input();
         for k in input::preprocess_keys(raw, &kc, &esc, flags.handle_focused) {
             self.nav_held = k.repeat;
@@ -3793,6 +3848,9 @@ impl<R: Renderer> LumenApp<R> {
 
     fn on_open_ui(&mut self, r: OpenUiResult) {
         match r {
+            OpenUiResult::Suggestion { generation, genre } => {
+                self.on_suggestion(generation, genre);
+            }
             OpenUiResult::Dialog(r) => {
                 self.dialog_open = false;
                 match r {
@@ -3937,6 +3995,7 @@ impl<R: Renderer> LumenApp<R> {
         };
         s.image_id = Some(row.id);
         s.row_mtime_ns = Some(row.mtime_ns);
+        s.row_focal_len = row.focal_len.map(f64::from);
         s.src_sig = Some(lumen_catalog::thumbs::src_sig_stat(row.size, row.mtime_ns));
         s.catalog_edit = CatalogEdit::Waiting(req);
         // Die Revision kommt mit `load_edit` (Writer, nach allen frueheren
@@ -4253,6 +4312,9 @@ impl<R: Renderer> LumenApp<R> {
         }
         self.events.tick(now);
         self.poll_catalog(ctx, now);
+        if self.preset_dialog.is_some() && !self.has_presets() {
+            self.preset_dialog = None;
+        }
         self.poll_export();
         self.tick_catalog_open(now);
         self.tick_loupe(ctx, now);
@@ -4301,6 +4363,7 @@ impl<R: Renderer> LumenApp<R> {
         self.render();
         let render_zeit = vor_render.elapsed();
         self.start_readback();
+        self.request_suggestion();
         self.renderer.poll();
         self.take_gpu_results(now);
         self.tick_thumbs(ctx, now);
@@ -4313,6 +4376,412 @@ impl<R: Renderer> LumenApp<R> {
             self.diag_logic = Some(start.elapsed().saturating_sub(render_zeit));
             ctx.request_repaint();
         }
+    }
+
+    // ----- Presets und Smart-Suggestion (N7 Task 12) -----
+
+    /// Preset-Dialog offen?
+    pub fn preset_dialog_open(&self) -> bool {
+        self.preset_dialog.is_some()
+    }
+
+    /// Zustand des offenen Preset-Dialogs (Tests).
+    pub fn preset_dialog(&self) -> Option<&PresetDialog> {
+        self.preset_dialog.as_ref()
+    }
+
+    /// Geladenes Preset der Editor-Sitzung (Web `loadedPresetId`).
+    pub fn loaded_preset_id(&self) -> Option<PresetId> {
+        self.session.as_ref().and_then(|s| s.loaded_preset_id)
+    }
+
+    fn set_loaded_preset(&mut self, id: Option<PresetId>) {
+        if let Some(s) = self.session.as_mut() {
+            s.loaded_preset_id = id;
+        }
+    }
+
+    /// `builtin.presets.open`: oeffnet (Liste anfragen) bzw. schliesst den
+    /// Dialog (Web `togglePresetDialog`).
+    fn toggle_preset_dialog(&mut self) {
+        if self.preset_dialog.take().is_some() {
+            return;
+        }
+        if self.catalog.is_none() {
+            return;
+        }
+        let req = self.library.next_req();
+        if let Some(port) = self.catalog.as_deref() {
+            port.list_presets(req);
+        }
+        self.preset_dialog = Some(PresetDialog::new(req));
+    }
+
+    /// Liste neu anfragen; die angezeigte bleibt bis zur Antwort.
+    fn relist_presets(&mut self) {
+        if self.preset_dialog.is_none() {
+            return;
+        }
+        let req = self.library.next_req();
+        if let Some(port) = self.catalog.as_deref() {
+            port.list_presets(req);
+        }
+        if let Some(d) = self.preset_dialog.as_mut() {
+            d.list_req = Some(req);
+        }
+    }
+
+    /// Erneutes `P` bei offenem Preset-Dialog schliesst ihn (Spec „Presets im
+    /// Editor“). Die Taste laeuft wie ohne Dialog durch `key_action`
+    /// (`BINDINGS` bleibt einzige Quelle); Texteingabe, Panel und
+    /// Bestaetigung sperren weiter.
+    fn preset_toggle_key(&mut self, raw: &mut egui::RawInput, kc: &KeyContext) {
+        let Some(d) = self.preset_dialog.as_ref() else {
+            return;
+        };
+        if kc.text_input || kc.popup_open || d.panel_open() {
+            return;
+        }
+        let frei = KeyContext {
+            overlay: Overlay::None,
+            modal_open: false,
+            ..*kc
+        };
+        let mut umschalten = false;
+        raw.events.retain(|e| match e {
+            egui::Event::Key {
+                key,
+                pressed,
+                repeat,
+                modifiers,
+                ..
+            } => {
+                let ev = lumen_core::editor::keys::KeyEvent {
+                    key: input::map_key(*key),
+                    pressed: *pressed,
+                    repeat: *repeat,
+                    mods: input::mods_from(*modifiers),
+                };
+                if lumen_core::editor::keys::key_action(&ev, &frei) == Some(cmd::PRESETS_OPEN) {
+                    umschalten = true;
+                    false
+                } else {
+                    true
+                }
+            }
+            _ => true,
+        });
+        if umschalten {
+            self.dispatch(cmd::PRESETS_OPEN);
+        }
+    }
+
+    /// Antworten des Katalogs auf Preset-Auftraege (Ruling C-K16).
+    fn on_preset_event(&mut self, e: CatalogEvent) {
+        match e {
+            CatalogEvent::PresetsListed { req, presets } => {
+                if let Some((r, genre, generation)) = self.suggest_req
+                    && r == req
+                {
+                    self.suggest_req = None;
+                    self.finish_suggestion(genre, generation, &presets);
+                }
+                if let Some(d) = self.preset_dialog.as_mut()
+                    && d.list_req == Some(req)
+                {
+                    d.list_req = None;
+                    d.rows = Some(presets);
+                }
+            }
+            CatalogEvent::PresetCreated { req, preset } => {
+                let Some(d) = self.preset_dialog.as_mut() else {
+                    return;
+                };
+                if d.busy != Some(req) {
+                    return;
+                }
+                d.busy = None;
+                d.error = None;
+                d.name.clear();
+                let id = preset.id;
+                let rows = d.rows.get_or_insert_with(Vec::new);
+                rows.retain(|r| r.id != id);
+                rows.push(preset);
+                rows.sort_by(lumen_catalog::presets::order);
+                self.set_loaded_preset(Some(id));
+                self.relist_presets();
+            }
+            CatalogEvent::PresetChanged { req, preset } => {
+                let Some(d) = self.preset_dialog.as_mut() else {
+                    return;
+                };
+                if d.busy != Some(req) {
+                    return;
+                }
+                d.busy = None;
+                d.error = None;
+                if let Some(rows) = d.rows.as_mut() {
+                    for r in rows.iter_mut().filter(|r| r.id == preset.id) {
+                        *r = preset.clone();
+                    }
+                }
+            }
+            CatalogEvent::PresetDeleted { req, id } => {
+                let Some(d) = self.preset_dialog.as_mut() else {
+                    return;
+                };
+                if d.busy != Some(req) {
+                    return;
+                }
+                d.busy = None;
+                d.confirm_delete = None;
+                if let Some(rows) = d.rows.as_mut() {
+                    rows.retain(|r| r.id != id);
+                }
+                d.focus = Some(preset_dialog::Focus::Title);
+                if self.loaded_preset_id() == Some(id) {
+                    self.set_loaded_preset(None);
+                }
+            }
+            CatalogEvent::PresetFailed { req, err } => {
+                if let Some((r, _, _)) = self.suggest_req
+                    && r == req
+                {
+                    self.suggest_req = None;
+                    self.set_banner(Banner::error(err.text()));
+                }
+                let Some(d) = self.preset_dialog.as_mut() else {
+                    return;
+                };
+                if d.list_req == Some(req) {
+                    d.list_req = None;
+                    d.rows.get_or_insert_with(Vec::new);
+                    d.error = Some(err.text().to_owned());
+                }
+                if d.busy == Some(req) {
+                    d.busy = None;
+                    d.error = Some(err.text().to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Body aus dem aktuellen Stand (Spec „Speichern“): Adjustments mit
+    /// expliziter Prozessversion, Masken, Geometrie.
+    fn current_preset_body(&self) -> PresetBody {
+        let s = self.state.to_edit_state();
+        let mut adjustments = s.adjustments;
+        adjustments.process_version = Some(lumen_core::adjustments::normalize_process_version(
+            adjustments.process_version,
+        ));
+        PresetBody {
+            adjustments,
+            masks: s.masks,
+            geometry: Some(PresetGeometry {
+                crop: s.crop,
+                straighten_angle: s.straighten_angle,
+                lens_correction: s.lens_correction,
+                lens_profile_id: s.lens_profile_id,
+                manual_lens_override: s.manual_lens_override,
+            }),
+        }
+    }
+
+    fn draw_preset_dialog(&mut self, ctx: &egui::Context) {
+        let loaded = self.loaded_preset_id();
+        let Some(d) = self.preset_dialog.as_mut() else {
+            return;
+        };
+        for a in preset_dialog::show(ctx, d, loaded) {
+            self.on_preset_action(a);
+        }
+    }
+
+    fn on_preset_action(&mut self, a: PresetAction) {
+        match a {
+            PresetAction::Close => self.preset_dialog = None,
+            PresetAction::ApplyConfirm => self.apply_preset_from_dialog(),
+            // YAML-Export und -Import bringt Task 13.
+            PresetAction::Export(_) | PresetAction::Import => {}
+            PresetAction::ConfirmDelete(id) => {
+                let req = self.library.next_req();
+                if let Some(port) = self.catalog.as_deref() {
+                    port.delete_preset(id, req);
+                }
+                if let Some(d) = self.preset_dialog.as_mut() {
+                    d.busy = Some(req);
+                }
+            }
+            PresetAction::Save => {
+                let name = self
+                    .preset_dialog
+                    .as_ref()
+                    .map(|d| d.name.clone())
+                    .unwrap_or_default();
+                match validate_preset_name(&name) {
+                    Err(e) => {
+                        if let Some(d) = self.preset_dialog.as_mut() {
+                            d.error = Some(e.to_string());
+                        }
+                    }
+                    Ok(name) => {
+                        let body = self.current_preset_body();
+                        let req = self.library.next_req();
+                        if let Some(port) = self.catalog.as_deref() {
+                            port.create_preset(name, body, PresetOrigin::Own, req);
+                        }
+                        if let Some(d) = self.preset_dialog.as_mut() {
+                            d.busy = Some(req);
+                            d.error = None;
+                        }
+                    }
+                }
+            }
+            PresetAction::Update => {
+                let Some(id) = self.loaded_preset_id() else {
+                    return;
+                };
+                let body = self.current_preset_body();
+                let req = self.library.next_req();
+                if let Some(port) = self.catalog.as_deref() {
+                    port.replace_preset_body(id, body, req);
+                }
+                if let Some(d) = self.preset_dialog.as_mut() {
+                    d.busy = Some(req);
+                    d.error = None;
+                }
+            }
+        }
+    }
+
+    /// Bestaetigtes Anwenden-Panel: `apply_profile_groups` (ein
+    /// Undo-Schritt), Preset geladen, Ansage, Dialog zu.
+    fn apply_preset_from_dialog(&mut self) {
+        let Some(d) = self.preset_dialog.as_ref() else {
+            return;
+        };
+        let Some((id, groups)) = d.apply.clone() else {
+            return;
+        };
+        let Some(row) = d.row(id).cloned() else {
+            return;
+        };
+        let PresetBodyState::Ok(body) = &row.body else {
+            return;
+        };
+        if groups.is_empty() || !self.editable() {
+            return;
+        }
+        let profil = profile_state(body);
+        self.edit(|s, now| s.apply_profile_groups(&profil, &groups, now));
+        self.set_loaded_preset(Some(id));
+        self.announce(format!(
+            "{}{}{}",
+            strings::PRESET_APPLIED_PREFIX,
+            row.name,
+            strings::PRESET_APPLIED_SUFFIX
+        ));
+        self.preset_dialog = None;
+    }
+
+    /// Nach dem ersten fertigen Render des geoeffneten Bildes die
+    /// entwickelte Ausgabe lesen (eigener Readback-Puffer, Spec
+    /// „Smart-Suggestion im Editor“).
+    fn request_suggestion(&mut self) {
+        let bereit = self.render_ready()
+            && !self.dirty
+            && !self.state.bypass
+            && !self.drag
+            && matches!(self.last_render, Some((Target::Full, _)));
+        let Some(s) = self.session.as_mut() else {
+            return;
+        };
+        if s.suggest != SuggestPhase::Waiting || !bereit {
+            return;
+        }
+        if self.renderer.request_stats_readback(Target::Full) {
+            s.suggest = SuggestPhase::Reading;
+        }
+    }
+
+    /// Ausgabe zurueck: Statistik und Genre auf einem Kurzlaeufer-Thread.
+    fn on_stats_readback(&mut self, r: Result<lumen_gpu::ReadbackData, RenderError>) {
+        let Some(s) = self.session.as_mut() else {
+            return;
+        };
+        if s.suggest != SuggestPhase::Reading {
+            return;
+        }
+        let Ok(daten) = r else {
+            // Kein Vorschlag, kein Banner (der Vorschlag ist nur ein Hinweis).
+            s.suggest = SuggestPhase::Done(None);
+            return;
+        };
+        let focal = s
+            .row_focal_len
+            .or_else(|| s.meta.as_ref().and_then(|m| m.focal_len).map(f64::from));
+        let generation = s.generation;
+        s.suggest = SuggestPhase::Computing;
+        let gestartet = self.spawn_open_ui("lumen-suggest", move || OpenUiResult::Suggestion {
+            generation,
+            genre: suggestion::genre_from_output(&daten, focal),
+        });
+        if !gestartet && let Some(s) = self.session.as_mut() {
+            s.suggest = SuggestPhase::Done(None);
+        }
+    }
+
+    /// Ergebnis des Kurzlaeufers; nur fuer die laufende Sitzung.
+    fn on_suggestion(&mut self, generation: u64, genre: Option<Genre>) {
+        let Some(s) = self.session.as_mut() else {
+            return;
+        };
+        if s.generation != generation || s.suggest != SuggestPhase::Computing {
+            return;
+        }
+        s.suggest = SuggestPhase::Done(genre);
+        if let Some(g) = genre {
+            self.set_banner(suggestion::banner(g));
+        }
+    }
+
+    /// „Anwenden“ im Vorschlags-Banner: Liste frisch anfragen (Web
+    /// `api.listPresets()`), Antwort in `finish_suggestion`.
+    fn apply_suggestion(&mut self) {
+        let Some(s) = self.session.as_ref() else {
+            return;
+        };
+        let SuggestPhase::Done(Some(genre)) = s.suggest else {
+            return;
+        };
+        let generation = s.generation;
+        self.remove_banner(BannerKind::Suggestion);
+        if self.catalog.is_none() {
+            return;
+        }
+        let req = self.library.next_req();
+        if let Some(port) = self.catalog.as_deref() {
+            port.list_presets(req);
+        }
+        self.suggest_req = Some((req, genre, generation));
+    }
+
+    /// Preset des Genres anwenden (nur Adjustments, wie Web) oder Fehler.
+    fn finish_suggestion(&mut self, genre: Genre, generation: u64, presets: &[PresetRow]) {
+        if self.session.as_ref().map(|s| s.generation) != Some(generation) {
+            return;
+        }
+        let Some(p) = suggestion::find_preset(presets, genre) else {
+            self.set_banner(Banner::error(suggestion::missing_text(genre)));
+            return;
+        };
+        let PresetBodyState::Ok(body) = &p.body else {
+            return;
+        };
+        let id = p.id;
+        self.apply_adjustments(&AdjustmentsInput::from(&body.adjustments));
+        self.set_loaded_preset(Some(id));
     }
 
     // ----- Export (N8 Task 8) -----
@@ -6311,6 +6780,9 @@ impl<R: Renderer> LumenApp<R> {
         if let Some(r) = self.renderer.take_readback() {
             self.on_readback(r, now);
         }
+        if let Some(r) = self.renderer.take_stats_readback() {
+            self.on_stats_readback(r);
+        }
     }
 
     fn on_readback(&mut self, r: Result<ReadbackData, RenderError>, now: Millis) {
@@ -7050,6 +7522,7 @@ impl<R: Renderer> LumenApp<R> {
             }
         }
         self.draw_export_dialogs(ui.ctx());
+        self.draw_preset_dialog(ui.ctx());
     }
 
     /// Export (N8): Dialog, Liste `export-errors`, Rueckfrage beim Beenden.

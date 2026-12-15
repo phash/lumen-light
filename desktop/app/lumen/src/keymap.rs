@@ -247,16 +247,18 @@ mod tests {
 
     #[test]
     fn reservierte_tasten_bekannt() {
+        // N7 Task 12: P im Editor ist echte Belegung (Preset-Dialog), ein
+        // Plugin bekommt die Taste nicht.
         let chord = Chord::plain(EdKey::P);
         let mut km = Keymap::builtin();
-        assert_eq!(km.resolve(Scope::Editor, &chord), None);
+        assert_eq!(km.resolve(Scope::Editor, &chord), Some(cmd::PRESETS_OPEN));
         km.propose(chord, "plugin.x.foo".into(), "x".into());
         let k = km.conflicts();
         assert_eq!(k.len(), 1, "{chord:?}");
-        assert_eq!(k[0].reason, "N7 Presets");
+        assert_eq!(k[0].reason, cmd::PRESETS_OPEN);
         assert!(!km.accept(&chord, "plugin.x.foo"));
-        assert_eq!(km.resolve(Scope::Editor, &chord), None);
-        // N6: P ist nur im Editor reserviert, in der Bibliothek „Ausgewählt“.
+        assert_eq!(km.resolve(Scope::Editor, &chord), Some(cmd::PRESETS_OPEN));
+        // In der Bibliothek „Ausgewählt“.
         // N8: Strg+E ist nicht mehr reserviert, sondern Export in beiden
         // Ansichten; ein Plugin bekommt die Taste nicht.
         let mut km = Keymap::builtin();

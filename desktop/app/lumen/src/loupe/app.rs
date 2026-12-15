@@ -156,6 +156,11 @@ impl<R: Renderer> LumenApp<R> {
             self.last_render = None;
             if let Some(s) = self.session.as_mut() {
                 s.proxy_installed = false;
+                // Statistik-Readback der Smart-Suggestion ist verworfen:
+                // nach dem Neuaufbau neu anfragen.
+                if s.suggest == crate::session::SuggestPhase::Reading {
+                    s.suggest = crate::session::SuggestPhase::Waiting;
+                }
             }
         }
     }

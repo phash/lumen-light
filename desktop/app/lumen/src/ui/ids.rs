@@ -33,6 +33,8 @@ test_ids! {
     EDITOR_UNDO = "editor-undo";
     EDITOR_REDO = "editor-redo";
     EDITOR_HELP = "editor-help";
+    /// N7 Task 12: Preset-Dialog (`EditorToolbar.tsx`, nach der Hilfe).
+    EDITOR_PRESETS = "editor-presets";
     // N4 (`EditorToolbar.tsx:121`, `:218-228`).
     EDITOR_CROP_TOGGLE = "editor-crop-toggle";
     EDITOR_LINEAR_MASK_TOGGLE = "editor-linear-mask-toggle";
@@ -100,6 +102,8 @@ test_ids! {
     MENU_FILE = "editor-menu-datei";
     MENU_EDIT = "editor-menu-bearbeiten";
     MENU_VIEW = "editor-menu-ansicht";
+    /// N7 Task 12: Menue „Presets“.
+    MENU_PRESETS = "editor-menu-presets";
     MENU_PLUGINS = "editor-menu-plugins";
     MENU_HELP = "editor-menu-hilfe";
 
@@ -342,6 +346,60 @@ test_ids! {
     LOUPE_SHARPNESS_LEGEND = "loupe-sharpness-legend";
     COMPARE_SHARPNESS = "compare-sharpness";
     COMPARE_SHARPNESS_LEGEND = "compare-sharpness-legend";
+
+    // N7 Task 12: Preset-Dialog (`PresetDialog.tsx`), Schritt-Checkboxen
+    // (`StepCheckboxes.tsx`), Smart-Suggestion (`EditorBanners.tsx:51-75`).
+    PRESET_DIALOG = "preset-dialog";
+    PRESET_DIALOG_TITLE = "preset-dialog-title";
+    PRESET_CLOSE = "preset-close";
+    PRESET_LOADING = "preset-loading";
+    PRESET_LIST = "preset-list";
+    PRESET_ERROR = "preset-error";
+    PRESET_UPDATE = "preset-update";
+    PRESET_IMPORT_INPUT = "preset-import-input";
+    PRESET_SAVE_NAME = "preset-save-name";
+    PRESET_SAVE_CONFIRM = "preset-save-confirm";
+    APPLY_STEP_PANEL = "apply-step-panel";
+    /// Titel des Anwenden-Panels (Web `id="apply-step-title"`).
+    APPLY_STEP_TITLE = "apply-step-title";
+    APPLY_CANCEL = "apply-cancel";
+    APPLY_CONFIRM = "apply-confirm";
+    STEP_CHECKBOXES = "step-checkboxes";
+    PRESET_SUGGESTION = "preset-suggestion";
+    PRESET_SUGGESTION_APPLY = "preset-suggestion-apply";
+    PRESET_SUGGESTION_DISMISS = "preset-suggestion-dismiss";
+}
+
+// ----- N7 Task 12: Presets -----
+
+/// Zeile eines Presets (`preset-item-{id}`).
+pub fn preset_item(id: lumen_catalog::PresetId) -> String {
+    format!("preset-item-{}", id.0)
+}
+
+pub fn preset_apply(id: lumen_catalog::PresetId) -> String {
+    format!("preset-apply-{}", id.0)
+}
+
+pub fn preset_export(id: lumen_catalog::PresetId) -> String {
+    format!("preset-export-{}", id.0)
+}
+
+pub fn preset_delete(id: lumen_catalog::PresetId) -> String {
+    format!("preset-delete-{}", id.0)
+}
+
+pub fn preset_delete_confirm(id: lumen_catalog::PresetId) -> String {
+    format!("preset-delete-confirm-{}", id.0)
+}
+
+pub fn preset_delete_cancel(id: lumen_catalog::PresetId) -> String {
+    format!("preset-delete-cancel-{}", id.0)
+}
+
+/// Schritt-Checkbox einer Gruppe (`step-<wire_name>`).
+pub fn step(key: lumen_core::profile_groups::GroupKey) -> String {
+    format!("step-{}", key.wire_name())
 }
 
 /// Praefix der Meta-Leiste der Lupe (`loupe-star-0..5`, `loupe-pick`, …).
@@ -715,6 +773,20 @@ pub fn library_generated_examples() -> Vec<String> {
         compare_stale(i),
         compare_edit(i),
     ];
+    let p = lumen_catalog::PresetId(7);
+    v.extend([
+        preset_item(p),
+        preset_apply(p),
+        preset_export(p),
+        preset_delete(p),
+        preset_delete_confirm(p),
+        preset_delete_cancel(p),
+    ]);
+    v.extend(
+        lumen_core::profile_groups::groups()
+            .iter()
+            .map(|g| step(g.key)),
+    );
     v.extend(ColorLabel::ALL.map(filter_label));
     for p in [
         tile_prefix(i),

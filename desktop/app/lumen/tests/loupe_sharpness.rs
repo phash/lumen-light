@@ -975,22 +975,34 @@ fn taste_s_schaltet_in_lupe_und_vergleich() {
 /// Task 12) sperrt S in Lupe und Vergleich.
 #[test]
 fn s_im_preset_namensfeld_nichts() {
-    let mut t = lupe(2);
-    t.oeffne(1);
-    t.l.textfeld_fokus();
-    t.l.taste(Key::S, Modifiers::NONE);
-    assert_eq!(t.l.a().sharpness_view(), SharpnessView::Off);
-    t.l.app().dispatch(cmd::LOUPE_CLOSE);
-    t.l.laufen(2);
-    t.l.klick_kachel(1, Modifiers::COMMAND);
-    t.l.klick_kachel(2, Modifiers::COMMAND);
-    t.l.laufen(1);
-    t.l.klick_id(ids::COMPARE_OPEN);
-    t.l.laufen(2);
-    assert!(t.l.a().library_compare().is_some());
-    t.l.textfeld_fokus();
-    t.l.taste(Key::S, Modifiers::NONE);
-    assert_eq!(t.l.a().sharpness_view(), SharpnessView::Off);
+    // Echtes Namensfeld `preset-save-name` (Task 12): `S` ist dort nur Text.
+    let dir = common::TempDir::new("schaerfe-namensfeld");
+    let mut l = common::library::echte_bibliothek(&dir, 1, |_| {});
+    l.oeffne_editor(1);
+    l.preset_namensfeld();
+    let vorher = l.a().dispatch_log().len();
+    for gedrueckt in [true, false] {
+        l.schritt(|i| {
+            i.events.push(egui::Event::Key {
+                key: Key::S,
+                physical_key: None,
+                pressed: gedrueckt,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            });
+            if gedrueckt {
+                i.events.push(egui::Event::Text("s".into()));
+            }
+        });
+    }
+    l.laufen(1);
+    assert_eq!(l.a().sharpness_view(), SharpnessView::Off);
+    assert!(
+        l.a().dispatch_log()[vorher..].is_empty(),
+        "{:?}",
+        &l.a().dispatch_log()[vorher..]
+    );
+    assert_eq!(l.wert(ids::PRESET_SAVE_NAME), "s");
 }
 
 /// Die Messung ist im Preparer hochgeladen; ein Moduswechsel (auch im Zoom

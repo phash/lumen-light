@@ -3,8 +3,9 @@
 //! wie im Web per `justify-between` verteilt (`EditorToolbar.tsx:93`).
 //! Gruppe 1 Ansicht links (mit dem Crop-Umschalter nach Bypass), Gruppe 2
 //! Masken in der Mitte (eine Zeile je `MaskKind::ALL`), Gruppe 3 Aktionen
-//! rechts. Presets, Marketplace und Export gibt es nicht, auch nicht
-//! ausgegraut.
+//! rechts. Presets (N7 Task 12) nur mit Bild im Editor und Katalog
+//! (`CommandEnv::has_presets`), sonst nicht da; Marketplace und Export gibt
+//! es hier nicht, auch nicht ausgegraut.
 //!
 //! Jeder Knopf liefert seine Befehls-ID; die App loest sie ueber
 //! `CommandBus::dispatch` aus. Freigeschaltet ist ein Knopf genau dann, wenn
@@ -224,7 +225,7 @@ impl ToolbarModel {
                 an(cmd::EDIT_REDO) && history.can_redo,
             ),
         ];
-        let actions = vec![knopf(
+        let mut actions = vec![knopf(
             cmd::HELP_SHORTCUTS,
             strings::TOOLBAR_HELP,
             Some(strings::TOOLBAR_HELP_LABEL),
@@ -233,6 +234,19 @@ impl ToolbarModel {
             None,
             an(cmd::HELP_SHORTCUTS),
         )];
+        // Presets nach der Hilfe wie im Web (`EditorToolbar.tsx`); ohne Bild
+        // versteckt (Spec „Presets im Editor“).
+        if env.has_presets {
+            actions.push(knopf(
+                cmd::PRESETS_OPEN,
+                strings::PRESETS_TITLE,
+                None,
+                strings::PRESETS_TOOLTIP,
+                ids::EDITOR_PRESETS,
+                None,
+                an(cmd::PRESETS_OPEN),
+            ));
+        }
         // Freischaltung inkl. Kontingent je Art kommt aus dem Bus.
         let masks = MaskKind::ALL
             .into_iter()

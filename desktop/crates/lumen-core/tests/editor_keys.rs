@@ -1302,17 +1302,46 @@ fn esc_ohne_fokusbedingung() {
 
 #[test]
 fn reserviert_je_scope() {
-    assert_eq!(RESERVED.len(), 1);
+    // N7 Task 12: P ist im Editor echte Belegung (Preset-Dialog), nichts
+    // mehr reserviert; in der Bibliothek „Ausgewählt“.
+    assert!(RESERVED.is_empty());
     assert_eq!(
-        RESERVED[0],
-        (Scope::Editor, Chord::plain(EdKey::P), "N7 Presets")
+        key_action(&plain(EdKey::P), &frei()),
+        Some(cmd::PRESETS_OPEN)
     );
-    // P: im Editor reserviert, in der Bibliothek „Ausgewählt“.
-    assert_eq!(key_action(&plain(EdKey::P), &frei()), None);
+    assert_eq!(
+        key_action(&wiederholt(EdKey::P, Mods::default()), &frei()),
+        None,
+        "ohne Wiederholung"
+    );
+    let ohne_bild = KeyContext {
+        has_image: false,
+        editable: false,
+        ..frei()
+    };
+    assert_eq!(key_action(&plain(EdKey::P), &ohne_bild), None);
+    let aus = KeyContext {
+        single_keys_enabled: false,
+        ..frei()
+    };
+    assert_eq!(key_action(&plain(EdKey::P), &aus), None, "Einzeltaste");
+    let tippen = KeyContext {
+        text_input: true,
+        ..frei()
+    };
+    assert_eq!(key_action(&plain(EdKey::P), &tippen), None);
     assert_eq!(
         key_action(&plain(EdKey::P), &bib()),
         Some(cmd::LIBRARY_FLAG_PICK)
     );
+    let b = BINDINGS
+        .iter()
+        .find(|b| b.command == cmd::PRESETS_OPEN)
+        .expect("Bindung P");
+    assert_eq!(b.scopes, ScopeSet::EDITOR);
+    assert_eq!(b.gate.need, Need::HasImage);
+    assert!(b.gate.single_key);
+    assert_eq!(b.condition_de, "Preset-Dialog ein/aus");
     for &(scope, chord, _) in RESERVED {
         for view in [Scope::Editor, Scope::Library] {
             if scope != Scope::Global && scope != view {

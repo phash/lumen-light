@@ -926,31 +926,47 @@ fn einstellung_aus_nur_pfeile_und_enter() {
 
 #[test]
 fn textfeld_fokussiert_nichts() {
-    let mut l = bibliothek(8);
-    fokus_bild(&mut l, 2, false);
-    l.klick_kachel(3, Modifiers::COMMAND);
-    fokus_bild(&mut l, 2, false);
-    let auswahl = l.a().library().selection().len();
-    l.textfeld_fokus();
+    // Echtes Textfeld: Namensfeld `preset-save-name` im Preset-Dialog
+    // (Task 12; vorher simuliert).
+    let dir = TempDir::new("ui-keys-textfeld");
+    let mut l = common::library::echte_bibliothek(&dir, 2, |_| {});
+    l.oeffne_editor(1);
+    l.preset_namensfeld();
+    let belichtung = l.a().state().adjustments.exposure;
     let vorher = l.a().dispatch_log().len();
     for (k, m) in [
         (Key::Num3, Modifiers::NONE),
-        (Key::Enter, Modifiers::NONE),
+        (Key::Num0, Modifiers::NONE),
         (Key::Space, Modifiers::NONE),
         (Key::C, Modifiers::NONE),
+        (Key::G, Modifiers::NONE),
+        (Key::R, Modifiers::NONE),
+        (Key::P, Modifiers::NONE),
+        (Key::Backslash, Modifiers::NONE),
         (Key::E, Modifiers::SHIFT),
         (Key::Escape, Modifiers::NONE),
     ] {
-        l.textfeld_fokus();
         l.taste(k, m);
+        if k != Key::Escape {
+            assert_eq!(
+                l.fokus_id().as_deref(),
+                Some(ids::PRESET_SAVE_NAME),
+                "{k:?}: Fokus bleibt im Feld"
+            );
+        }
     }
-    assert!(
-        l.a().dispatch_log()[vorher..].is_empty(),
-        "{:?}",
-        &l.a().dispatch_log()[vorher..]
-    );
-    assert!(!l.a().loupe_is_open());
-    assert_eq!(l.a().library().selection().len(), auswahl);
+    // Loslassen von `\` (Vorher aus) ist nie gesperrt (`BINDINGS`), damit
+    // der Vorher-Zustand nie haengen bleibt; alles andere bleibt stumm.
+    let log: Vec<&str> = l.a().dispatch_log()[vorher..]
+        .iter()
+        .copied()
+        .filter(|c| *c != cmd::VIEW_BYPASS_OFF)
+        .collect();
+    assert!(log.is_empty(), "{log:?}");
+    assert!(!l.a().state().bypass, "Vorher bleibt aus");
+    assert!(l.a().preset_dialog_open(), "P schliesst nicht");
+    assert_eq!(l.a().view(), lumen::view::View::Editor, "G wechselt nicht");
+    assert_eq!(l.a().state().adjustments.exposure, belichtung);
 }
 
 #[test]

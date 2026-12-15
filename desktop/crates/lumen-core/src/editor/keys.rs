@@ -129,6 +129,9 @@ pub mod cmd {
     pub const LOUPE_SHARPNESS_SET_OFF: &str = "builtin.loupe.sharpness_set_off";
     pub const LOUPE_SHARPNESS_SET_EDGES: &str = "builtin.loupe.sharpness_set_edges";
     pub const LOUPE_SHARPNESS_SET_HEATMAP: &str = "builtin.loupe.sharpness_set_heatmap";
+    // N7 Task 12: Preset-Dialog im Editor (Taste `P`, Knopf `editor-presets`,
+    // Menue „Presets → Presets verwalten …“); erneut ausgeloest schliesst er.
+    pub const PRESETS_OPEN: &str = "builtin.presets.open";
 }
 
 /// Oberste Flaeche ueber der Hauptansicht (N7): Lupe, Vergleich oder ein
@@ -476,10 +479,9 @@ impl Chord {
 
 /// Reservierte Tasten je Scope (Konfliktschicht), noch ohne Befehl. `R` ist
 /// seit N4 echte Belegung (`cmd::GEOMETRY_CROP_TOGGLE`), Strg+E seit N8
-/// (`cmd::FILE_EXPORT`); `P` ist nur im Editor reserviert, in der
-/// Bibliothek „Ausgewählt“ (Spec N6).
-pub const RESERVED: &[(Scope, Chord, &str)] =
-    &[(Scope::Editor, Chord::plain(EdKey::P), "N7 Presets")];
+/// (`cmd::FILE_EXPORT`), `P` im Editor seit N7 (`cmd::PRESETS_OPEN`; in der
+/// Bibliothek „Ausgewählt“). Derzeit ist nichts reserviert.
+pub const RESERVED: &[(Scope, Chord, &str)] = &[];
 
 /// Ein Tastenereignis (gedrueckt mit/ohne Wiederholung oder losgelassen).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -649,6 +651,8 @@ const COND_NAV: &str =
     "nicht bei Fokus auf Regler, Kurvenpunkt oder Split-Balken und nicht bei offenem Menü";
 const COND_PAN: &str = "Bildfläche fokussiert, mit Bild";
 const COND_CROP: &str = "Einzeltaste, mit bearbeitbarem Bild; Esc verlässt den Modus";
+// N7 Task 12: Web-Text der Hilfe (`ShortcutCheatsheet.tsx:65`).
+const COND_PRESETS: &str = "Preset-Dialog ein/aus";
 // N6 Bibliothek (Spec N6 „Tastenbelegung“).
 const COND_LIB_ESC: &str = "Popup, Zoom, Lupe oder Vergleich schließen, sonst Auswahl aufheben";
 const COND_LIB_SPACE: &str = "Kachel oder Zeile fokussiert";
@@ -938,6 +942,16 @@ pub const BINDINGS: &[Binding] = &[
         Need::Editable,
         true,
         COND_CROP,
+    ),
+    // N7 Task 12: P im Editor oeffnet bzw. schliesst den Preset-Dialog
+    // (Web `togglePresetDialog`); ohne Wiederholung wie R.
+    bind(
+        Chord::plain(EdKey::P),
+        Trigger::PressNoRepeat,
+        cmd::PRESETS_OPEN,
+        Need::HasImage,
+        true,
+        COND_PRESETS,
     ),
     // N6: G im Editor zur Bibliothek (Lightroom „Raster“).
     bind(

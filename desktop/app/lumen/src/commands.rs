@@ -97,6 +97,9 @@ pub struct CommandEnv {
     /// ohne Paar an (Taste C sagt dann an). Nicht Teil von `EvalEnv`
     /// (Controller-Ruling N7: Freigabe prueft die App).
     pub pair: bool,
+    /// Preset-Dialog erreichbar (N7 Task 12): Editor mit offenem Bild und
+    /// Katalog. Nicht Teil von `EvalEnv`.
+    pub has_presets: bool,
 }
 
 impl CommandEnv {
@@ -167,7 +170,7 @@ impl CommandBus {
     pub fn builtin() -> Self {
         use CommandContext::{Editor, Global};
         // (id, Titel, Menue, Kontext, braucht Bild, braucht bearbeitbares Bild)
-        let tabelle: [Zeile; 41] = [
+        let tabelle: [Zeile; 43] = [
             (
                 cmd::FILE_OPEN,
                 strings::MENU_FILE_OPEN,
@@ -504,6 +507,23 @@ impl CommandBus {
                 Editor,
                 true,
                 false,
+            ), // N7 Task 12: Preset-Dialog (Taste P, Knopf, Menue „Presets“)
+            // und „Anwenden“ der Smart-Suggestion.
+            (
+                cmd::PRESETS_OPEN,
+                strings::CMD_PRESETS_OPEN,
+                Some(strings::MENU_PRESETS),
+                Editor,
+                true,
+                false,
+            ),
+            (
+                banner_cmd::SUGGESTION_APPLY,
+                strings::SUGGESTION_APPLY,
+                None,
+                Editor,
+                true,
+                true,
             ),
         ];
         let mit_bild = parse_expr(MIT_BILD).expect("eingebauter Ausdruck");
@@ -771,6 +791,9 @@ impl CommandBus {
             return false;
         }
         if c.id == cmd::FILE_EXPORT && !env.export {
+            return false;
+        }
+        if c.id == cmd::PRESETS_OPEN && !env.has_presets {
             return false;
         }
         // Lupe (N7 Task 4): Oeffnen nur mit Ziel und ohne andere Ebene,

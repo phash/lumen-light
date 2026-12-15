@@ -32,6 +32,7 @@ pub fn test_id(k: BannerKind) -> &'static str {
         BannerKind::CatalogAddFolder => ids::CATALOG_ADD_FOLDER_BANNER,
         BannerKind::VolumeOffline => ids::LIBRARY_BANNER,
         BannerKind::Settings => ids::EDITOR_SETTINGS_NOTICE,
+        BannerKind::Suggestion => ids::PRESET_SUGGESTION,
     }
 }
 
@@ -124,18 +125,23 @@ fn one_frame(ui: &mut Ui, b: &Banner, out: &mut BannerOutput) {
                     }
                 }
                 if b.closable {
+                    // Smart-Suggestion: eigener Name und eigene Test-ID
+                    // (`EditorBanners.tsx:72`).
+                    let name = if b.kind == BannerKind::Suggestion {
+                        strings::SUGGESTION_DISMISS
+                    } else {
+                        strings::BANNER_DISMISS_LABEL
+                    };
                     let k = ui
                         .add(egui::Button::new(strings::BANNER_DISMISS).frame(false))
-                        .on_hover_text(strings::BANNER_DISMISS_LABEL);
+                        .on_hover_text(name);
                     k.widget_info(|| {
-                        egui::WidgetInfo::labeled(
-                            egui::accesskit::Role::Button,
-                            true,
-                            strings::BANNER_DISMISS_LABEL,
-                        )
+                        egui::WidgetInfo::labeled(egui::accesskit::Role::Button, true, name)
                     });
                     if fehler {
                         a11y::set_test_id(ui.ctx(), k.id, ids::EDITOR_ERROR_DISMISS);
+                    } else if b.kind == BannerKind::Suggestion {
+                        a11y::set_test_id(ui.ctx(), k.id, ids::PRESET_SUGGESTION_DISMISS);
                     }
                     if k.clicked() {
                         out.dismiss = Some(b.kind);

@@ -19,9 +19,12 @@ pub mod mask_list;
 pub mod menubar;
 pub mod overlay;
 pub mod panels;
+pub mod preset_dialog;
 pub mod quit;
 pub mod sidebar;
 pub mod slider;
+pub mod step_checkboxes;
+pub mod suggestion;
 pub mod toolbar;
 pub mod viewport;
 

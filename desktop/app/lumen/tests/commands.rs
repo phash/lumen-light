@@ -11,7 +11,7 @@ use lumen::ui::{self, HistoryAvail, Menu, MenuModel};
 use lumen_core::editor::keys::{Overlay, cmd};
 
 /// Alle `cmd`-Konstanten (lumen-core, Builder-Ruling 6).
-const ALLE: [&str; 35] = [
+const ALLE: [&str; 36] = [
     cmd::ESCAPE,
     cmd::EDIT_RESET_ALL,
     cmd::VIEW_BYPASS_ON,
@@ -51,6 +51,8 @@ const ALLE: [&str; 35] = [
     cmd::IMPORT_CARD,
     // N8: „Datei → Exportieren …“ (Strg+E).
     cmd::FILE_EXPORT,
+    // N7 Task 12: „Presets → Presets verwalten …“ (Taste P).
+    cmd::PRESETS_OPEN,
 ];
 
 /// Menue „Bibliothek“ (Plan N6 Task 15/20): Kontext Bibliothek.
@@ -144,6 +146,7 @@ fn env(selection: u32, editable: bool) -> CommandEnv {
         loupe_target: false,
         loupe_can_zoom: false,
         pair: false,
+        has_presets: false,
     }
 }
 
@@ -209,6 +212,20 @@ fn alle_builtins_registriert() {
     };
     assert!(!bus.is_enabled(cmd::FILE_EXPORT, &ohne));
     assert!(bus.is_enabled(cmd::FILE_EXPORT, &mit));
+    // Preset-Dialog (N7 Task 12): Editor, nur mit `has_presets`.
+    let p = bus.get(cmd::PRESETS_OPEN).unwrap();
+    assert_eq!(p.context, CommandContext::Editor);
+    assert_eq!(p.menu_path, Some(strings::MENU_PRESETS));
+    assert_eq!(p.title, "Presets verwalten …");
+    let bild = env(1, true);
+    assert!(!bus.is_enabled(cmd::PRESETS_OPEN, &bild));
+    assert!(bus.is_enabled(
+        cmd::PRESETS_OPEN,
+        &CommandEnv {
+            has_presets: true,
+            ..bild
+        }
+    ));
     // Schaerfe (N7 Task 7c): global und ohne Bedingung an.
     for id in SCHAERFE {
         assert_eq!(bus.get(id).unwrap().context, CommandContext::Global, "{id}");
@@ -394,6 +411,7 @@ fn menue_pfade() {
             cmd::LIBRARY_TOGGLE_XMP_WRITE
         ]
     );
+    assert_eq!(menu(strings::MENU_PRESETS), [cmd::PRESETS_OPEN]);
     assert!(menu(strings::MENU_PLUGINS).is_empty());
     assert_eq!(
         menu(strings::MENU_HELP),
@@ -422,8 +440,8 @@ fn menue_pfade() {
     assert_eq!(titel(cmd::IMPORT_CARD), strings::MENU_FILE_IMPORT_CARD);
     assert_eq!(titel(cmd::FILE_EXPORT), strings::MENU_FILE_EXPORT);
     // N7 Task 4: „Ansicht → Lupe“ dazu, Task 7c die drei Radio-Eintraege
-    // „Ansicht → Schärfe-Anzeige“.
-    assert_eq!(im_menue, 26);
+    // „Ansicht → Schärfe-Anzeige“, Task 12 „Presets → Presets verwalten …“.
+    assert_eq!(im_menue, 27);
 }
 
 #[test]
@@ -502,8 +520,8 @@ fn menue_folgt_dem_bus() {
                 gesamt += 1;
             }
         }
-        assert_eq!(gesamt, 26);
-        assert_eq!(erwartet.len(), 24);
+        assert_eq!(gesamt, 27);
+        assert_eq!(erwartet.len(), 25);
         // Gezeichnet: genau diese Eintraege mit dieser Freischaltung.
         let mut harness = common::harness_ui(|ui| {
             for m in Menu::ALL {

@@ -1,5 +1,5 @@
-//! Menueleiste (Spec „Layout“, „Plugin-Nahtstellen“): sechs Menues (N6:
-//! „Bibliothek“), die
+//! Menueleiste (Spec „Layout“, „Plugin-Nahtstellen“): sieben Menues (N6:
+//! „Bibliothek“, N7: „Presets“), die
 //! Eintraege kommen aus dem Befehlsbus (`MenuModel`), Klicks liefern die
 //! Befehls-ID, die die App ueber `CommandBus::dispatch` ausloest.
 
@@ -18,16 +18,19 @@ pub enum Menu {
     View,
     /// N6: Menue „Bibliothek“ (Spec „Bibliothek: Aufbau“).
     Library,
+    /// N7 Task 12: Menue „Presets“ („Presets verwalten …“).
+    Presets,
     Plugins,
     Help,
 }
 
 impl Menu {
-    pub const ALL: [Menu; 6] = [
+    pub const ALL: [Menu; 7] = [
         Menu::File,
         Menu::Edit,
         Menu::View,
         Menu::Library,
+        Menu::Presets,
         Menu::Plugins,
         Menu::Help,
     ];
@@ -38,6 +41,7 @@ impl Menu {
             Menu::Edit => strings::MENU_EDIT,
             Menu::View => strings::MENU_VIEW,
             Menu::Library => strings::MENU_LIBRARY,
+            Menu::Presets => strings::MENU_PRESETS,
             Menu::Plugins => strings::MENU_PLUGINS,
             Menu::Help => strings::MENU_HELP,
         }
@@ -49,6 +53,7 @@ impl Menu {
             Menu::Edit => ids::MENU_EDIT,
             Menu::View => ids::MENU_VIEW,
             Menu::Library => ids::MENU_LIBRARY,
+            Menu::Presets => ids::MENU_PRESETS,
             Menu::Plugins => ids::MENU_PLUGINS,
             Menu::Help => ids::MENU_HELP,
         }
@@ -104,7 +109,7 @@ const SEPARATOR_BEFORE: [&str; 4] = [
 /// plus Verlauf. Es gibt keine zweite Liste der Menueeintraege.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MenuModel {
-    menus: [Vec<MenuEntry>; 6],
+    menus: [Vec<MenuEntry>; 7],
 }
 
 impl MenuModel {

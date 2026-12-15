@@ -337,6 +337,12 @@ pub trait Renderer: 'static {
     /// `true` und kommt beim naechsten `take_readback` als `Some(Err)`.
     fn request_readback(&mut self, t: Target, r: ReadbackRequest) -> bool;
     fn take_readback(&mut self) -> Option<Result<ReadbackData, RenderError>>;
+    /// N7 Task 12: ganzes Ziel `t` fuer die Statistik der Smart-Suggestion
+    /// lesen, auf eigenem Puffer (blockiert Auto-Ton/Pipette nicht). Regeln
+    /// wie `request_readback`: `false`, solange einer offen ist (auch ein
+    /// von `clear`/`release_editor_gpu` verworfener, bis er fertig ist).
+    fn request_stats_readback(&mut self, t: Target) -> bool;
+    fn take_stats_readback(&mut self) -> Option<Result<ReadbackData, RenderError>>;
     /// Nicht blockierender Geraete-Poll; holt Timer-Ergebnisse ab.
     fn poll(&mut self);
     fn timings(&self) -> FrameTimings;
@@ -614,6 +620,11 @@ pub struct WgpuRenderer {
     histogramm_verwerfen: bool,
     /// Unbehandelte wgpu-Fehler (`device::install_error_hook`).
     unbehandelt: Arc<Mutex<Option<String>>>,
+    /// N7 Task 12: Readback fuer die Statistik der Smart-Suggestion (eigener
+    /// Puffer), Anfragefehler und Verwerfen wie beim Readback oben.
+    stats_readback: ReadbackPass,
+    stats_fehler: Option<RenderError>,
+    stats_verwerfen: bool,
     /// N6: Readback des Editor-Vorschaubilds (eigener Puffer, unabhaengig
     /// vom Readback fuer Auto-Ton/Pipette) samt Textur, bis er fertig ist.
     thumb_readback: ReadbackPass,
@@ -648,6 +659,9 @@ impl WgpuRenderer {
             histogram: HistogramPass::new(&gpu),
             readback: ReadbackPass::new(&gpu),
             thumb_readback: ReadbackPass::new(&gpu),
+            stats_readback: ReadbackPass::new(&gpu),
+            stats_fehler: None,
+            stats_verwerfen: false,
             thumb_tex: None,
             slots: HashMap::new(),
             overlay_uploads: 0,
@@ -699,6 +713,14 @@ impl WgpuRenderer {
         if self.readback_verwerfen {
             let _ = self.readback.try_take();
             self.readback_verwerfen = self.readback.is_pending();
+        }
+    }
+
+    /// Dasselbe fuer den Statistik-Readback.
+    fn alten_stats_abraeumen(&mut self) {
+        if self.stats_verwerfen {
+            let _ = self.stats_readback.try_take();
+            self.stats_verwerfen = self.stats_readback.is_pending();
         }
     }
 
@@ -1385,6 +1407,8 @@ impl Renderer for WgpuRenderer {
         self.histogramm_verwerfen = self.histogram.is_pending();
         self.readback_fehler = None;
         self.readback_verwerfen = self.readback.is_pending();
+        self.stats_fehler = None;
+        self.stats_verwerfen = self.stats_readback.is_pending();
         self.timer_leeren();
     }
 
@@ -1514,6 +1538,37 @@ impl Renderer for WgpuRenderer {
             return None;
         }
         self.readback
+            .try_take()
+            .map(|r| r.map_err(RenderError::from))
+    }
+
+    fn request_stats_readback(&mut self, t: Target) -> bool {
+        self.alten_stats_abraeumen();
+        if self.stats_fehler.is_some() || self.stats_readback.is_pending() {
+            return false;
+        }
+        let Some(tex) = lese_textur(self.proxy.as_deref(), t) else {
+            self.stats_fehler = Some(RenderError::gpu("readback ohne Proxy"));
+            return true;
+        };
+        match self.stats_readback.request_whole(&self.gpu, tex) {
+            Ok(angenommen) => angenommen,
+            Err(e) => {
+                self.stats_fehler = Some(e.into());
+                true
+            }
+        }
+    }
+
+    fn take_stats_readback(&mut self) -> Option<Result<ReadbackData, RenderError>> {
+        if let Some(e) = self.stats_fehler.take() {
+            return Some(Err(e));
+        }
+        self.alten_stats_abraeumen();
+        if self.stats_verwerfen {
+            return None;
+        }
+        self.stats_readback
             .try_take()
             .map(|r| r.map_err(RenderError::from))
     }
@@ -1727,6 +1782,8 @@ impl Renderer for WgpuRenderer {
         self.histogramm_nachlauf = None;
         self.histogramm_verwerfen = self.histogram.is_pending();
         self.readback_verwerfen = self.readback.is_pending();
+        self.stats_fehler = None;
+        self.stats_verwerfen = self.stats_readback.is_pending();
         self.timer_leeren();
     }
 

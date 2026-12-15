@@ -42,6 +42,7 @@ const LEERZUSTAND: &[&str] = &[
     ids::MENU_EDIT,
     ids::MENU_VIEW,
     ids::MENU_LIBRARY,
+    ids::MENU_PRESETS,
     ids::MENU_PLUGINS,
     ids::MENU_HELP,
     ids::EDITOR_DROP_ZONE,
@@ -326,6 +327,36 @@ const SCHAERFE: &[&str] = &[
     ids::COMPARE_SHARPNESS_LEGEND,
 ];
 
+/// N7 Task 12 Preset-Dialog: Szenarien in `tests/preset_dialog.rs`
+/// (`alle_ids`, `p_oeffnet_und_schliesst`, `laden_dann_liste`,
+/// `katalog_gesperrt_text`, `anwenden_panel_defaults_bei_jedem_oeffnen`).
+const PRESETS: &[&str] = &[
+    ids::EDITOR_PRESETS,
+    ids::PRESET_DIALOG,
+    ids::PRESET_DIALOG_TITLE,
+    ids::PRESET_CLOSE,
+    ids::PRESET_LOADING,
+    ids::PRESET_LIST,
+    ids::PRESET_ERROR,
+    ids::PRESET_UPDATE,
+    ids::PRESET_IMPORT_INPUT,
+    ids::PRESET_SAVE_NAME,
+    ids::PRESET_SAVE_CONFIRM,
+    ids::APPLY_STEP_PANEL,
+    ids::APPLY_STEP_TITLE,
+    ids::APPLY_CANCEL,
+    ids::APPLY_CONFIRM,
+    ids::STEP_CHECKBOXES,
+];
+
+/// N7 Task 12 Smart-Suggestion: Szenario `tests/suggestion.rs`
+/// `banner_aus_readback_der_ausgabe`.
+const VORSCHLAG: &[&str] = &[
+    ids::PRESET_SUGGESTION,
+    ids::PRESET_SUGGESTION_APPLY,
+    ids::PRESET_SUGGESTION_DISMISS,
+];
+
 #[test]
 fn ids_vollstaendig_abgedeckt() {
     let mut abgedeckt: BTreeSet<&str> = BTreeSet::new();
@@ -364,6 +395,8 @@ fn ids_vollstaendig_abgedeckt() {
         LUPE,
         VERGLEICH,
         SCHAERFE,
+        PRESETS,
+        VORSCHLAG,
     ] {
         for id in liste {
             assert!(abgedeckt.insert(id), "{id} doppelt in den Szenarien");

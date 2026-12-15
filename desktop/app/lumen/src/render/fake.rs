@@ -172,6 +172,9 @@ struct Zustand {
     histogram_requests: Vec<Target>,
     readback_requests: Vec<(Target, ReadbackRequest)>,
     readbacks: VecDeque<Result<ReadbackData, RenderError>>,
+    /// N7 Task 12: Statistik-Readbacks (Ziel je Anfrage) und Antworten.
+    stats_requests: Vec<Target>,
+    stats_readbacks: VecDeque<Result<ReadbackData, RenderError>>,
     histograms: VecDeque<HistogramBins>,
     prepare_errors: VecDeque<RenderError>,
     /// Generationen der begonnenen `Proxy`-Auftraege (N7 Task 7, Fix 1).
@@ -275,6 +278,17 @@ impl FakeHandle {
     /// Ergebnis fuer den naechsten offenen Readback (der Reihe nach).
     pub fn script_readback(&self, r: Result<ReadbackData, RenderError>) {
         self.z().readbacks.push_back(r);
+    }
+
+    /// Ziele der Statistik-Readbacks (N7 Task 12) in Reihenfolge.
+    pub fn stats_readback_requests(&self) -> Vec<Target> {
+        self.z().stats_requests.clone()
+    }
+
+    /// Antwort auf den aeltesten offenen Statistik-Readback (auch einen
+    /// verworfenen: der schluckt sie wie `WgpuRenderer`).
+    pub fn script_stats_readback(&self, r: Result<ReadbackData, RenderError>) {
+        self.z().stats_readbacks.push_back(r);
     }
 
     /// Ergebnis fuer das naechste `take_histogram` nach einer Anfrage.
@@ -556,6 +570,9 @@ pub struct FakeRenderer {
     ziele: Option<Ziele>,
     preview: Option<FakePrepared>,
     readback_offen: bool,
+    /// N7 Task 12: Statistik-Readback offen bzw. verworfen (Bildwechsel).
+    stats_offen: bool,
+    stats_verwerfen: bool,
     /// N7: Plaetze ausser `Editor`: Quelle (Groesse, `None` = frei),
     /// Ausgabegroesse und feste Textur.
     slots: HashMap<RenderSlot, FakeSlot>,
@@ -603,6 +620,8 @@ impl FakeRenderer {
                 ziele: None,
                 preview: None,
                 readback_offen: false,
+                stats_offen: false,
+                stats_verwerfen: false,
                 slots: HashMap::new(),
                 ctx: ctx.clone(),
             },
@@ -728,6 +747,7 @@ impl Renderer for FakeRenderer {
         self.preview = None;
         // Offene Anfragen gehoeren zum alten Bild (wie `WgpuRenderer`).
         self.readback_offen = false;
+        self.stats_verwerfen = self.stats_offen;
         let mut z = self.handle.z();
         z.histogramm_offen = false;
         z.histogramm_nachlauf = false;
@@ -829,6 +849,27 @@ impl Renderer for FakeRenderer {
             self.readback_offen = false;
         }
         r
+    }
+
+    fn request_stats_readback(&mut self, t: Target) -> bool {
+        if self.stats_offen {
+            return false;
+        }
+        self.handle.z().stats_requests.push(t);
+        self.stats_offen = true;
+        true
+    }
+
+    fn take_stats_readback(&mut self) -> Option<Result<ReadbackData, RenderError>> {
+        if !self.stats_offen {
+            return None;
+        }
+        let r = self.handle.z().stats_readbacks.pop_front()?;
+        self.stats_offen = false;
+        if std::mem::take(&mut self.stats_verwerfen) {
+            return None;
+        }
+        Some(r)
     }
 
     fn poll(&mut self) {}
@@ -1074,6 +1115,7 @@ impl Renderer for FakeRenderer {
         self.proxy = None;
         self.ziele = None;
         self.readback_offen = false;
+        self.stats_verwerfen = self.stats_offen;
         let mut z = self.handle.z();
         z.editor_releases += 1;
         z.histogramm_offen = false;

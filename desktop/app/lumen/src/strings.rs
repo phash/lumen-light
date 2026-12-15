@@ -938,4 +938,66 @@ ui_strings! {
     /// Slot „Weitere Aktionen“ in Auswahlleiste und Kachel-Kontextmenü
     /// (Plugin-Bibliotheksaktionen, leer bis N11).
     MORE_ACTIONS = "Weitere Aktionen";
+
+    // ----- N7 Presets im Editor (Task 12, Spec „Presets im Editor (Dialog)“) -----
+    /// Menue „Presets“.
+    MENU_PRESETS = "Presets";
+    /// Titel von `builtin.presets.open` (Menue „Presets → Presets verwalten …“).
+    CMD_PRESETS_OPEN = "Presets verwalten …";
+    /// Knopf `editor-presets` und Dialogtitel.
+    PRESETS_TITLE = "Presets";
+    /// Tooltip von `editor-presets` (`EditorToolbar.tsx`).
+    PRESETS_TOOLTIP = "Presets verwalten (P)";
+    /// Name von `preset-close`.
+    PRESET_CLOSE = "Schließen";
+    PRESET_LOADING = "Lädt …";
+    PRESET_EMPTY = "Keine Presets gespeichert.";
+    /// „1 Maske“ bzw. „N Masken“ (Zahl davor).
+    PRESET_ONE_MASK = "1 Maske";
+    PRESET_MASKS_SUFFIX = " Masken";
+    PRESET_APPLY = "Anwenden";
+    PRESET_EXPORT = "YAML";
+    PRESET_DELETE = "Löschen";
+    PRESET_DELETE_ASK = "Endgültig löschen?";
+    /// Name von `preset-delete-<id>`: „„X“ löschen“.
+    PRESET_DELETE_NAME_SUFFIX = "“ löschen";
+    /// Name von `preset-delete-confirm-<id>`: „„X“ endgültig löschen“.
+    PRESET_DELETE_CONFIRM_SUFFIX = "“ endgültig löschen";
+    /// Titel des Anwenden-Panels: „„X“ anwenden“.
+    PRESET_APPLY_TITLE_SUFFIX = "“ anwenden";
+    /// Ueberschreiben: „„X“ überschreiben“.
+    PRESET_UPDATE_SUFFIX = "“ überschreiben";
+    /// Oeffnendes Anfuehrungszeichen der Namen oben.
+    PRESET_QUOTE_OPEN = "„";
+    /// Zusatz der bildspezifischen Gruppen (crop, lens).
+    STEP_IMAGE_SPECIFIC = "(bildspezifisch)";
+    PRESET_CANCEL = "Abbrechen";
+    PRESET_SAVE = "Speichern";
+    /// Platzhalter und Name von `preset-save-name`.
+    PRESET_SAVE_NAME = "Name für neues Preset";
+    /// Knopf `preset-import-input` (Ablauf mit Task 13).
+    PRESET_IMPORT = "YAML importieren …";
+    PRESET_DAMAGED = "Preset beschädigt – nur Löschen möglich";
+    PRESET_NEWER = "Preset stammt aus einer neueren Lumen-Version";
+    /// Ansage nach dem Anwenden: „Preset „X“ angewendet“.
+    PRESET_APPLIED_PREFIX = "Preset „";
+    PRESET_APPLIED_SUFFIX = "“ angewendet";
+
+    // ----- N7 Smart-Suggestion (Task 12, `EditorBanners.tsx:51-75`) -----
+    /// „Sieht aus wie <Genre> — Preset anwenden?“
+    SUGGESTION_PREFIX = "Sieht aus wie ";
+    SUGGESTION_SUFFIX = " — Preset anwenden?";
+    SUGGESTION_APPLY = "Anwenden";
+    SUGGESTION_DISMISS = "Vorschlag ausblenden";
+    /// „Vorgeschlagenes Preset „<Genre>" nicht gefunden — …“ (Web-Text mit
+    /// geradem Schlusszeichen, `Editor.tsx:940`).
+    SUGGESTION_MISSING_PREFIX = "Vorgeschlagenes Preset „";
+    SUGGESTION_MISSING_SUFFIX = "\" nicht gefunden — vermutlich umbenannt oder gelöscht.";
+    /// Genre-Namen (= Namen der Default-Presets, `genreLabel`).
+    GENRE_PORTRAIT = "Portrait";
+    GENRE_LANDSCAPE = "Landschaft";
+    GENRE_CITY = "Stadt";
+    GENRE_NATURE = "Natur";
+    GENRE_ANIMALS = "Tiere";
+    GENRE_SPORT = "Sport";
 }

@@ -122,6 +122,10 @@ struct Inner {
     upserted: Vec<Upserted>,
     /// `sidecar_written` je (Bild, Revision) (Ruling 10).
     written_revisions: Vec<(ImageId, i64)>,
+    /// N7 Task 12: `create_preset` (Name, Body) und `replace_preset_body`
+    /// (Preset, Body).
+    created_presets: Vec<(String, PresetBody)>,
+    replaced_presets: Vec<(PresetId, PresetBody)>,
 }
 
 /// Geteilter Griff: die App haelt eine Kopie als `Box<dyn CatalogPort>`,
@@ -157,6 +161,8 @@ impl FakeCatalog {
                 fail_edits: false,
                 upserted: Vec::new(),
                 written_revisions: Vec::new(),
+                created_presets: Vec::new(),
+                replaced_presets: Vec::new(),
             })),
         }
     }
@@ -203,6 +209,16 @@ impl FakeCatalog {
     /// Alle `sidecar_written` als (Bild, Revision).
     pub fn written_revisions(&self) -> Vec<(ImageId, i64)> {
         self.lock().written_revisions.clone()
+    }
+
+    /// Alle `create_preset` als (Name, Body) (N7 Task 12).
+    pub fn created_presets(&self) -> Vec<(String, PresetBody)> {
+        self.lock().created_presets.clone()
+    }
+
+    /// Alle `replace_preset_body` als (Preset, Body) (N7 Task 12).
+    pub fn replaced_presets(&self) -> Vec<(PresetId, PresetBody)> {
+        self.lock().replaced_presets.clone()
     }
 
     /// Alle `upsert_edit`.
@@ -312,10 +328,12 @@ impl CatalogPort for FakeCatalog {
     fn list_presets(&self, req: u64) {
         self.rec(Call::ListPresets(req));
     }
-    fn create_preset(&self, name: String, _body: PresetBody, origin: PresetOrigin, req: u64) {
+    fn create_preset(&self, name: String, body: PresetBody, origin: PresetOrigin, req: u64) {
+        self.lock().created_presets.push((name.clone(), body));
         self.rec(Call::CreatePreset(name, origin, req));
     }
-    fn replace_preset_body(&self, id: PresetId, _body: PresetBody, req: u64) {
+    fn replace_preset_body(&self, id: PresetId, body: PresetBody, req: u64) {
+        self.lock().replaced_presets.push((id, body));
         self.rec(Call::ReplacePresetBody(id, req));
     }
     fn delete_preset(&self, id: PresetId, req: u64) {

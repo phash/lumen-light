@@ -5,9 +5,10 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use lumen_catalog::ImageId;
 use lumen_catalog::events::StoredSidecar;
+use lumen_catalog::{ImageId, PresetId};
 use lumen_core::edit_state::ImageEditState;
+use lumen_core::suggest_preset::Genre;
 use lumen_raw::{RawError, RawMeta, Rgb16Image, SourceFormat, proxy_long_edge};
 use lumen_sidecar::{Fingerprint, Loaded};
 
@@ -112,6 +113,28 @@ pub struct Session {
     /// CPU-Proxy aus `Editable` (N7 Ruling 5): Neuaufbau der GPU-Mittel,
     /// wenn die Lupe sie freigegeben hat.
     pub proxy: Option<Arc<Rgb16Image>>,
+    /// N7 Task 12: zuletzt angewandtes bzw. gespeichertes Preset (Web
+    /// `loadedPresetId`); jede neue Sitzung (Bildwechsel) beginnt ohne.
+    pub loaded_preset_id: Option<PresetId>,
+    /// Brennweite aus der Katalog-Zeile (mm), Vorrang vor `meta.focal_len`.
+    pub row_focal_len: Option<f64>,
+    /// Smart-Suggestion dieser Sitzung (einmal je Oeffnen).
+    pub suggest: SuggestPhase,
+}
+
+/// Ablauf der Smart-Suggestion je Sitzung (Spec „Smart-Suggestion im
+/// Editor“).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SuggestPhase {
+    /// Wartet auf den ersten fertigen Render.
+    #[default]
+    Waiting,
+    /// Readback der entwickelten Ausgabe ist bestellt bzw. unterwegs.
+    Reading,
+    /// Statistik wird ausserhalb des UI-Threads gerechnet.
+    Computing,
+    /// Ergebnis (Genre oder keins); kein weiterer Readback.
+    Done(Option<Genre>),
 }
 
 impl Session {
@@ -140,6 +163,9 @@ impl Session {
             row_mtime_ns: None,
             src_sig: None,
             proxy: None,
+            loaded_preset_id: None,
+            row_focal_len: None,
+            suggest: SuggestPhase::Waiting,
         }
     }
 
@@ -184,6 +210,9 @@ pub enum BannerKind {
     /// `settings.toml` nicht lesbar: in dieser Sitzung wird nichts
     /// gespeichert (Review r2 APPEDITOR-3).
     Settings,
+    /// N7 Task 12: Smart-Suggestion `preset-suggestion` (bis zum naechsten
+    /// Bild ausblendbar).
+    Suggestion,
 }
 
 impl BannerKind {
@@ -240,13 +269,16 @@ pub mod banner_cmd {
     pub const SIDECAR_TAKE_FOREIGN: &str = "builtin.sidecar.take_foreign";
     /// „Ordner in den Katalog aufnehmen“ (lose Datei, N6 A22).
     pub const CATALOG_ADD_FOLDER: &str = "builtin.catalog.add_folder";
+    /// „Anwenden“ der Smart-Suggestion (N7 Task 12).
+    pub const SUGGESTION_APPLY: &str = "builtin.suggestion.apply";
     /// Alle, in Reihenfolge der Registrierung.
-    pub const ALL: [&str; 5] = [
+    pub const ALL: [&str; 6] = [
         SIDECAR_APPLY_ANYWAY,
         SIDECAR_KEEP_ANYWAY,
         SIDECAR_DISCARD,
         SIDECAR_TAKE_FOREIGN,
         CATALOG_ADD_FOLDER,
+        SUGGESTION_APPLY,
     ];
 }
 
