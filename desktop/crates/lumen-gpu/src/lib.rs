@@ -74,7 +74,9 @@ pub use denoise::{
     estimate_noise, starlet_guide_factors, starlet_noise_factors,
 };
 pub use detail::{DETAIL_BORDER, DETAIL_CACHE_FORMAT, DetailFilter, detail_cache_size};
-pub use device::{__quelltexel, Gpu, OPTIONAL_FEATURES, SourceTexture, TIMER_FEATURES};
+pub use device::{
+    __last_upload_phases, __quelltexel, Gpu, OPTIONAL_FEATURES, SourceTexture, TIMER_FEATURES,
+};
 pub use error::GpuError;
 pub use export::{
     EXPORT_FORMAT, EXPORT_NOISE_STRIDE, EXPORT_TILE_BORDER, EXPORT_TILE_MIN, EXPORT_TILE_START,

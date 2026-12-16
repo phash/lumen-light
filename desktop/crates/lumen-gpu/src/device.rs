@@ -213,6 +213,20 @@ impl SourceTexture {
     }
 }
 
+std::thread_local! {
+    /// Phasen des letzten `hochladen` auf diesem Thread in ns: Textur anlegen,
+    /// CPU-Umrechnung, `write_texture` (Summe), Streifen (Diagnose N7 Task 16
+    /// Fix-Runde 3, `lumen-bench upload-trace`).
+    static UPLOAD_PHASEN: std::cell::Cell<[u64; 4]> = const { std::cell::Cell::new([0; 4]) };
+}
+
+/// Testhaken: Phasen des letzten Uploads auf diesem Thread
+/// `[anlegen_ns, umrechnen_ns, write_texture_ns, streifen]`.
+#[doc(hidden)]
+pub fn __last_upload_phases() -> [u64; 4] {
+    UPLOAD_PHASEN.with(std::cell::Cell::get)
+}
+
 /// Bytes je Upload-Streifen (Half-RGBA auf der CPU): haelt den
 /// Umrechnungspuffer klein statt ein Half-Bild in voller Groesse (N7 Task 16).
 const UPLOAD_STREIFEN_BYTES: usize = 4 << 20;
@@ -220,6 +234,8 @@ const UPLOAD_STREIFEN_BYTES: usize = 4 << 20;
 /// Legt die Textur fuer das (gepruefte) Fenster `f` von `img` an und laedt
 /// es streifenweise hoch (unorm16 -> Half per LUT, Alpha 1).
 fn hochladen(gpu: &Gpu, img: &Rgb16Image, f: [u32; 4]) -> SourceTexture {
+    let t0 = std::time::Instant::now();
+    let mut phasen = [0u64; 4];
     let size = wgpu::Extent3d {
         width: f[2],
         height: f[3],
@@ -235,6 +251,7 @@ fn hochladen(gpu: &Gpu, img: &Rgb16Image, f: [u32; 4]) -> SourceTexture {
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
+    phasen[0] = t0.elapsed().as_nanos() as u64;
     let lut = unorm16_half_lut();
     let (x0, breite, w) = (f[0] as usize, img.width as usize, f[2] as usize);
     let zeilen = (UPLOAD_STREIFEN_BYTES / (w * 8)).max(1);
@@ -242,6 +259,7 @@ fn hochladen(gpu: &Gpu, img: &Rgb16Image, f: [u32; 4]) -> SourceTexture {
     let mut y = 0usize;
     while y < f[3] as usize {
         let n = zeilen.min(f[3] as usize - y);
+        let tc = std::time::Instant::now();
         rgba.clear();
         for z in 0..n {
             let s = ((f[1] as usize + y + z) * breite + x0) * 3;
@@ -254,6 +272,8 @@ fn hochladen(gpu: &Gpu, img: &Rgb16Image, f: [u32; 4]) -> SourceTexture {
                 ]);
             }
         }
+        let tw = std::time::Instant::now();
+        phasen[1] += (tw - tc).as_nanos() as u64;
         gpu.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &texture,
@@ -277,8 +297,11 @@ fn hochladen(gpu: &Gpu, img: &Rgb16Image, f: [u32; 4]) -> SourceTexture {
                 depth_or_array_layers: 1,
             },
         );
+        phasen[2] += tw.elapsed().as_nanos() as u64;
+        phasen[3] += 1;
         y += n;
     }
+    UPLOAD_PHASEN.with(|c| c.set(phasen));
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     SourceTexture {
         id: NAECHSTE_QUELLE.fetch_add(1, Ordering::Relaxed),

@@ -750,6 +750,224 @@ pub fn mem_diag(path: &str) -> std::process::ExitCode {
     std::process::ExitCode::SUCCESS
 }
 
+/// Seitenfehler des Prozesses (minflt, majflt) aus `/proc/self/stat`.
+fn faults() -> (u64, u64) {
+    let s = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    // Feld 2 (comm) kann Leerzeichen enthalten: ab der letzten Klammer zaehlen.
+    let rest = s.rsplit_once(')').map_or("", |(_, r)| r);
+    let f: Vec<&str> = rest.split_whitespace().collect();
+    // rest[0] = Feld 3 (state); minflt = Feld 10, majflt = Feld 12.
+    let n = |i: usize| f.get(i).and_then(|v| v.parse().ok()).unwrap_or(0);
+    (n(7), n(9))
+}
+
+/// CPU des Threads (Feld 39) und deren Takt in MHz, Drossel-Zaehler
+/// (Kern + Paket) aller CPUs.
+fn cpu_takt() -> (u64, u64, u64) {
+    let s = std::fs::read_to_string("/proc/thread-self/stat").unwrap_or_default();
+    let rest = s.rsplit_once(')').map_or("", |(_, r)| r);
+    let cpu: u64 = rest
+        .split_whitespace()
+        .nth(36)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let lies = |p: String| {
+        std::fs::read_to_string(p)
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    let mhz = lies(format!(
+        "/sys/devices/system/cpu/cpu{cpu}/cpufreq/scaling_cur_freq"
+    )) / 1000;
+    let mut drossel = 0;
+    for c in 0..64 {
+        let b = format!("/sys/devices/system/cpu/cpu{c}/thermal_throttle");
+        if !Path::new(&b).exists() {
+            break;
+        }
+        drossel += lies(format!("{b}/core_throttle_count"));
+        drossel += lies(format!("{b}/package_throttle_count"));
+    }
+    (cpu, mhz, drossel)
+}
+
+/// Unfreiwillige Kontextwechsel des Prozesses (alle Threads).
+fn nonvoluntary() -> u64 {
+    let mut sum = 0;
+    if let Ok(d) = std::fs::read_dir("/proc/self/task") {
+        for t in d.flatten() {
+            let s = std::fs::read_to_string(t.path().join("status")).unwrap_or_default();
+            for l in s.lines() {
+                if let Some(v) = l.strip_prefix("nonvoluntary_ctxt_switches:") {
+                    sum += v.trim().parse::<u64>().unwrap_or(0);
+                }
+            }
+        }
+    }
+    sum
+}
+
+/// Ausgewaehlte Zaehler aus `/proc/vmstat` (Kompaktierung, THP).
+fn vmstat() -> [u64; 4] {
+    let s = std::fs::read_to_string("/proc/vmstat").unwrap_or_default();
+    let mut v = [0u64; 4];
+    for l in s.lines() {
+        let mut it = l.split_whitespace();
+        let (Some(k), Some(n)) = (it.next(), it.next()) else {
+            continue;
+        };
+        let i = match k {
+            "compact_stall" => 0,
+            "thp_fault_alloc" => 1,
+            "pgmajfault" => 2,
+            "allocstall_normal" => 3,
+            _ => continue,
+        };
+        v[i] = n.parse().unwrap_or(0);
+    }
+    v
+}
+
+/// `lumen-bench upload-trace DATEI [N]`: N Wiederholungen wie
+/// `prefetch_render_ms` (Proxy-Upload + Develop `FRAME_EDIT`), je
+/// Wiederholung Phasen des Uploads, `poll`, Seitenfehler, Kontextwechsel,
+/// Kompaktierung (Diagnose N7 Task 16 Fix-Runde 3, kein Gate).
+pub fn upload_trace(path: &str, n: usize) -> std::process::ExitCode {
+    let gpu = match Gpu::headless() {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("kein GPU-Geraet: {e}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    let registry = Arc::new(DecoderRegistry::with_builtin());
+    let inputs = match decode(Path::new(path), &registry) {
+        Ok(i) => i,
+        Err(e) => {
+            eprintln!("[upload-trace] FEHLER {e}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    let Ok(base) = base_params() else {
+        return std::process::ExitCode::FAILURE;
+    };
+    let edit = frame_sets::frame_edit(base);
+    let dev = Developer::new(&gpu, FORMAT);
+    dev.wait_variants();
+    let proxy = &inputs.proxy;
+    let size = output_size(proxy.width, proxy.height, &edit);
+    let (_t, view) = ziel(&gpu, size);
+    let Some(mut timer) = GpuTimer::new(&gpu) else {
+        return std::process::ExitCode::FAILURE;
+    };
+    let ms = |ns: u64| ns as f64 / 1e6;
+    let mut zeilen = Vec::with_capacity(n);
+    for i in 0..n {
+        dev.invalidate_caches();
+        let (f0, j0) = faults();
+        let nv0 = nonvoluntary();
+        let vm0 = vmstat();
+        let (_, _, dr0) = cpu_takt();
+        let t = Instant::now();
+        let Ok(src) = SourceTexture::upload(&gpu, proxy) else {
+            return std::process::ExitCode::FAILURE;
+        };
+        let t_up = t.elapsed();
+        let (cpu, mhz, dr1) = cpu_takt();
+        let ph = lumen_gpu::__last_upload_phases();
+        let (f1, _) = faults();
+        let tp = Instant::now();
+        if wait(&gpu).is_err() {
+            return std::process::ExitCode::FAILURE;
+        }
+        let t_poll = tp.elapsed();
+        let (f2, j2) = faults();
+        let upload = (t_up + t_poll).as_secs_f64() * 1e3;
+        let _ = dev.render_timed(&gpu, &src, &edit, &view, size, &mut timer);
+        let _ = wait(&gpu);
+        timer.poll_results();
+        let g = timer.drain_recorded().last().copied().unwrap_or(f64::NAN);
+        drop(src);
+        let nv1 = nonvoluntary();
+        let vm1 = vmstat();
+        zeilen.push((
+            i,
+            upload,
+            [ms(ph[0]), ms(ph[1]), ms(ph[2]), t_poll.as_secs_f64() * 1e3],
+            [f1 - f0, f2 - f1, j2 - j0],
+            nv1 - nv0,
+            [
+                vm1[0] - vm0[0],
+                vm1[1] - vm0[1],
+                vm1[2] - vm0[2],
+                vm1[3] - vm0[3],
+            ],
+            g,
+            (cpu, mhz, dr1 - dr0),
+        ));
+    }
+    let mut ups: Vec<f64> = zeilen.iter().map(|z| z.1).collect();
+    ups.sort_by(f64::total_cmp);
+    let med = ups[ups.len() / 2];
+    println!(
+        "[upload-trace] n {n}, Upload+poll Median {med:.2} ms, p95 {:.2}, max {:.2}",
+        ups[ups.len() * 95 / 100],
+        ups[ups.len() - 1]
+    );
+    for z in &zeilen {
+        let auffaellig = z.1 > med + 5.0;
+        if auffaellig || z.0 < 3 || z.0 % 50 == 0 {
+            println!(
+                "[upload-trace] {} #{}: upload {:.2} ms = anlegen {:.2} + umrechnen {:.2} + write_texture {:.2} (+ rest) + poll {:.2}; minflt upload {} poll {}, majflt {}; unfreiw. Wechsel {}; compact_stall {} thp_fault_alloc {} pgmajfault {} allocstall {}; GPU {:.2} ms; CPU {} {} MHz, Drossel +{}",
+                if auffaellig { "AUSREISSER" } else { "normal" },
+                z.0,
+                z.1,
+                z.2[0],
+                z.2[1],
+                z.2[2],
+                z.2[3],
+                z.3[0],
+                z.3[1],
+                z.3[2],
+                z.4,
+                z.5[0],
+                z.5[1],
+                z.5[2],
+                z.5[3],
+                z.6,
+                z.7.0,
+                z.7.1,
+                z.7.2
+            );
+        }
+    }
+    // Mittel der Phasen normal vs. Ausreisser.
+    let mittel = |sel: &dyn Fn(f64) -> bool| {
+        let v: Vec<_> = zeilen.iter().filter(|z| sel(z.1)).collect();
+        let k = v.len().max(1) as f64;
+        let mut s = [0.0; 4];
+        let mut fl = 0.0;
+        for z in &v {
+            for (a, b) in s.iter_mut().zip(z.2) {
+                *a += b / k;
+            }
+            fl += (z.3[0] + z.3[1]) as f64 / k;
+        }
+        (v.len(), s, fl)
+    };
+    for (name, r) in [
+        ("normal", mittel(&|u| u <= med + 5.0)),
+        ("ausreisser", mittel(&|u| u > med + 5.0)),
+    ] {
+        println!(
+            "[upload-trace] Mittel {name} ({}): anlegen {:.2}, umrechnen {:.2}, write_texture {:.2}, poll {:.2} ms, minflt {:.0}",
+            r.0, r.1[0], r.1[1], r.1[2], r.1[3], r.2
+        );
+    }
+    std::process::ExitCode::SUCCESS
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

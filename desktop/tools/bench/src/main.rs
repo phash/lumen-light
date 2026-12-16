@@ -493,6 +493,16 @@ fn main() -> ExitCode {
         let runs = roh.next().and_then(|v| v.parse().ok()).unwrap_or(5);
         return loupe::overlay_diag(&path, runs);
     }
+    if roh.peek().map(String::as_str) == Some("upload-trace") {
+        // Diagnose (N7 Task 16, Fix-Runde 3): Phasen des Proxy-Uploads.
+        roh.next();
+        let Some(path) = roh.next() else {
+            eprintln!("Aufruf: lumen-bench upload-trace DATEI [N]");
+            return ExitCode::from(2);
+        };
+        let n = roh.next().and_then(|v| v.parse().ok()).unwrap_or(400);
+        return loupe::upload_trace(&path, n);
+    }
     if roh.peek().map(String::as_str) == Some("loupe-mem") {
         // Diagnose (N7 Task 16, Optimierungsrunde): CPU-Speicher je Quelle.
         roh.next();
