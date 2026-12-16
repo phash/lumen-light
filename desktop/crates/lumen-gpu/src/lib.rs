@@ -82,6 +82,7 @@ pub use export::{
     EXPORT_FORMAT, EXPORT_NOISE_STRIDE, EXPORT_TILE_BORDER, EXPORT_TILE_MIN, EXPORT_TILE_START,
     ExportRenderer, ExportStats, WINDOW_SAMPLE_STEP, half_to_u16, source_window,
 };
+pub use half::__upload_per_f16c;
 pub use histogram::{GPU_HISTOGRAM_BINS, GPU_HISTOGRAM_BYTES, GpuHistogram, HistogramPass};
 pub use mask_effect::{MASK_EFFECT_ENTRIES, MASK_EFFECT_FORMAT};
 pub use masks::{LINEAR_BASE, MASK_SLOTS, MaskSlot, Masks, RADIAL_BASE, RASTER_BASE, pack_masks};

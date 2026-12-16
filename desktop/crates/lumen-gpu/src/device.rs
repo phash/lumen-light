@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use lumen_raw::Rgb16Image;
 
 use crate::error::GpuError;
-use crate::half::{HALF_ONE, unorm16_half_lut};
+use crate::half::{rgb16_zu_rgba_half, unorm16_half_lut};
 
 /// Features fuer `GpuTimer`, angefordert, soweit der Adapter sie hat.
 /// `TIMESTAMP_QUERY` reicht fuer Zeitstempel am Pass-Anfang und -Ende;
@@ -232,7 +232,8 @@ pub fn __last_upload_phases() -> [u64; 4] {
 const UPLOAD_STREIFEN_BYTES: usize = 4 << 20;
 
 /// Legt die Textur fuer das (gepruefte) Fenster `f` von `img` an und laedt
-/// es streifenweise hoch (unorm16 -> Half per LUT, Alpha 1).
+/// es streifenweise hoch (unorm16 -> Half per F16C bzw. LUT, Alpha 1,
+/// `half::rgb16_zu_rgba_half`).
 fn hochladen(gpu: &Gpu, img: &Rgb16Image, f: [u32; 4]) -> SourceTexture {
     let t0 = std::time::Instant::now();
     let mut phasen = [0u64; 4];
@@ -252,25 +253,17 @@ fn hochladen(gpu: &Gpu, img: &Rgb16Image, f: [u32; 4]) -> SourceTexture {
         view_formats: &[],
     });
     phasen[0] = t0.elapsed().as_nanos() as u64;
-    let lut = unorm16_half_lut();
     let (x0, breite, w) = (f[0] as usize, img.width as usize, f[2] as usize);
     let zeilen = (UPLOAD_STREIFEN_BYTES / (w * 8)).max(1);
-    let mut rgba: Vec<u16> = Vec::with_capacity(zeilen.min(f[3] as usize) * w * 4);
+    let mut puffer: Vec<u16> = vec![0; zeilen.min(f[3] as usize) * w * 4];
     let mut y = 0usize;
     while y < f[3] as usize {
         let n = zeilen.min(f[3] as usize - y);
         let tc = std::time::Instant::now();
-        rgba.clear();
-        for z in 0..n {
+        let rgba = &mut puffer[..n * w * 4];
+        for (z, ziel) in rgba.chunks_exact_mut(w * 4).enumerate() {
             let s = ((f[1] as usize + y + z) * breite + x0) * 3;
-            for px in img.data[s..s + w * 3].as_chunks::<3>().0 {
-                rgba.extend_from_slice(&[
-                    lut[px[0] as usize],
-                    lut[px[1] as usize],
-                    lut[px[2] as usize],
-                    HALF_ONE,
-                ]);
-            }
+            rgb16_zu_rgba_half(&img.data[s..s + w * 3], ziel);
         }
         let tw = std::time::Instant::now();
         phasen[1] += (tw - tc).as_nanos() as u64;
@@ -285,7 +278,7 @@ fn hochladen(gpu: &Gpu, img: &Rgb16Image, f: [u32; 4]) -> SourceTexture {
                 },
                 aspect: wgpu::TextureAspect::All,
             },
-            bytemuck::cast_slice(&rgba),
+            bytemuck::cast_slice(rgba),
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(f[2] * 8),

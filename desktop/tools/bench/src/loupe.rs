@@ -911,9 +911,14 @@ pub fn upload_trace(path: &str, n: usize) -> std::process::ExitCode {
     ups.sort_by(f64::total_cmp);
     let med = ups[ups.len() / 2];
     println!(
-        "[upload-trace] n {n}, Upload+poll Median {med:.2} ms, p95 {:.2}, max {:.2}",
+        "[upload-trace] n {n}, Upload+poll Median {med:.2} ms, p95 {:.2}, max {:.2}, Umrechnung {}",
         ups[ups.len() * 95 / 100],
-        ups[ups.len() - 1]
+        ups[ups.len() - 1],
+        if lumen_gpu::__upload_per_f16c() {
+            "F16C"
+        } else {
+            "LUT"
+        }
     );
     for z in &zeilen {
         let auffaellig = z.1 > med + 5.0;
