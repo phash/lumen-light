@@ -866,6 +866,12 @@ fn sitzung_mit_verlauf(t: &mut T) -> (std::sync::Arc<lumen_raw::Rgb16Image>, usi
     t.l.laufen(2);
     let past = t.l.a().state().past_len();
     assert!(past > 0);
+    // Die Begleitdatei schreibt `lumen-io` asynchron: erst nach der Meldung
+    // ist der Stand vor der Lupe vollstaendig (auf WARP kam sie sonst erst
+    // nach der Zaehlung, Task 17).
+    t.l.warte("Begleitdatei der Sitzung geschrieben", |l| {
+        l.fake.count(|c| *c == Call::SidecarWritten(ImageId(1))) >= 1
+    });
     t.l.app().dispatch(cmd::VIEW_LIBRARY);
     t.l.laufen(2);
     (full, past)

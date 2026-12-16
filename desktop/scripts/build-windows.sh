@@ -23,6 +23,8 @@
 # Snapshots, gradient.png, die N6-Spec (ui_ids.rs liest die Web-ID-Liste)
 # und app/lumen/tests/fixtures; lumen.exe laeuft zusaetzlich mit
 # --selftest-catalog (selftest.ps1 -Catalog).
+# N7 (Task 17): Testbinaries fuer Lupe, Vergleich, Presets und Batch sind Pflicht;
+# der Katalog-Selbsttest prueft loupe_tile_hash, presets_default und batch_applied.
 set -euo pipefail
 
 TARGET=x86_64-pc-windows-msvc
@@ -107,7 +109,14 @@ PFLICHT_TESTS=(lumen-gpu_variants lumen-gpu_masks_stage lumen-gpu_mask_coeffs lu
     lumen-raw_meta_registry lumen-raw_read_meta_rss lumen-raw_head lumen-raw_read_meta lumen-raw_hash
     lumen-gpu_sched lumen-gpu_thumb_render lumen_cli lumen_library_catalog lumen_library_card
     lumen-catalog_lumen_catalog
-    lumen-gpu_export_tiles lumen_export_worker lumen_export_ui lumen-export_lumen_export)
+    lumen-gpu_export_tiles lumen_export_worker lumen_export_ui lumen-export_lumen_export
+    lumen-core_keys_library lumen-core_loupe lumen-core_compare lumen-core_presets lumen-core_batch
+    lumen-core_default_presets lumen-core_editor_defaults lumen-core_editor_presets lumen-core_view_window
+    lumen-gpu_zoom_tile lumen-gpu_sharpness lumen-gpu_sharpness_overlay
+    lumen-catalog_presets lumen-catalog_batch lumen-catalog_edits
+    lumen_loupe lumen_loupe_prefetch lumen_loupe_zoom lumen_loupe_sharpness lumen_compare
+    lumen_preset_dialog lumen_preset_yaml lumen_batch_apply lumen_suggestion lumen_editor_loupe_1to1)
+# N7: batch_vectors.json (lumen-catalog) ist per include_str! eingebettet, keine Kopie.
 # N6: jede Testdatei von lumen-catalog ist Pflicht (Volumes, Kartenerkennung,
 # Watcher, XMP und Kamera-Import laufen unter Windows anders als unter Linux).
 for f in crates/lumen-catalog/tests/*.rs; do
