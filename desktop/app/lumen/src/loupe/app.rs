@@ -507,12 +507,46 @@ impl<R: Renderer> LumenApp<R> {
         if self.loupe_sent.as_ref() == Some(&neu) {
             return;
         }
+        // Bild der ruhenden Editor-Sitzung mit geladenem `Full`: dieses statt
+        // eines zweiten Decodes (Fix-Runde 1 Task 16, Spec „Speicherbudget“;
+        // Task 15 Minor). Nur fuer Bilder, die noch nichts haben.
+        let bereit: Vec<(i64, std::path::PathBuf)> = neu
+            .0
+            .iter()
+            .flatten()
+            .filter(|e| {
+                v.image(e.0)
+                    .is_some_and(|i| i.proxy.is_none() && !i.full_seen && i.failed.is_none())
+            })
+            .map(|e| (e.0, e.1.clone()))
+            .collect();
+        for (id, path) in bereit {
+            if let Some((full, meta)) = self.session_full_for(id, &path) {
+                self.loupe_open.provide(id, path, full, meta);
+                self.loupe_counters.session_full_provided += 1;
+            }
+        }
         // Eigene Generation je Auftrag: Ereignisse tragen die letzte, ein
         // Fensterbild nimmt alle ab der Generation, mit der es ins Fenster
         // kam.
         self.loupe_gen += 1;
         self.loupe_open.request(neu.0.clone(), dir, self.loupe_gen);
         self.loupe_sent = Some(neu);
+    }
+
+    /// Vollbild und Metadaten der ruhenden Editor-Sitzung, wenn sie das Bild
+    /// `id` unter `path` zeigt und ihr `Full` geladen ist.
+    fn session_full_for(
+        &self,
+        id: i64,
+        path: &std::path::Path,
+    ) -> Option<(Arc<lumen_raw::Rgb16Image>, lumen_raw::RawMeta)> {
+        let s = self.session.as_ref()?;
+        if s.image_id != Some(ImageId(id)) || s.path != path {
+            return None;
+        }
+        let full = self.loader.full_image(s.generation)?;
+        Some((full, s.meta.clone()?))
     }
 
     /// Wie `availability` des Editors, als Zustand der Lupe.

@@ -781,3 +781,76 @@ fn crop_modus_anker_in_ausgabe_uv() {
     assert!((z.y - ay).abs() < 1e-9, "y {} statt {ay}", z.y);
     assert!((z.x - ax).abs() > 0.01, "umgerechnet, nicht Anzeige-UV");
 }
+
+// ----- Fix-Runde 1 Task 16: Vollbild der Editor-Sitzung in der Lupe -----
+
+/// Wartet, bis das Vollbild der Editor-Sitzung `id` da ist (ueber den
+/// Export-Eintrag des offenen Bildes).
+fn sitzung_mit_full(t: &mut T, id: i64) -> std::sync::Arc<lumen_raw::Rgb16Image> {
+    t.l.oeffne_editor(id);
+    t.l.warte("Full der Sitzung", |l| {
+        l.a().session().is_some_and(|s| s.full_available)
+    });
+    t.l.a()
+        .live_export_item()
+        .and_then(|e| e.live)
+        .map(|(_, full, _, _)| full)
+        .expect("Vollbild der Sitzung")
+}
+
+/// Lupe aus der Bibliothek auf dem Bild der ruhenden Sitzung: das Vollbild
+/// der Sitzung geht an `lumen-loupe-open` (kein zweiter Decode, kein zweites
+/// `Full` im Speicher).
+#[test]
+fn lupe_auf_bild_der_sitzung_nutzt_deren_vollbild() {
+    let mut t = aufbau("t16-bereit-gleich", 3, true);
+    let full = sitzung_mit_full(&mut t, 1);
+    t.l.app().dispatch(cmd::VIEW_LIBRARY);
+    t.l.laufen(2);
+    t.l.app().open_loupe(ImageId(1), OpenedFrom::Key);
+    t.l.laufen(2);
+    let p = t.open.provided();
+    assert_eq!(
+        p.len(),
+        1,
+        "{:?}",
+        p.iter().map(|x| x.0).collect::<Vec<_>>()
+    );
+    assert_eq!(p[0].0, 1);
+    assert_eq!(p[0].1, t.l.a().session().unwrap().path);
+    assert!(std::sync::Arc::ptr_eq(&p[0].2, &full), "dasselbe Vollbild");
+    let (fenster, _) = t.open.requests().last().cloned().expect("Auftrag");
+    assert_eq!(
+        fenster[0].as_ref().map(|e| e.0),
+        Some(1),
+        "Bild 1 im Fenster"
+    );
+}
+
+/// Auch aus dem Editor (`VIEW_LOUPE_1TO1`, Task 15) und als Nachbar im
+/// Fenster; ein Fenster ohne das Bild der Sitzung stellt nichts bereit.
+#[test]
+fn vollbild_der_sitzung_aus_editor_und_als_nachbar() {
+    let mut t = aufbau("t16-bereit-editor", 5, true);
+    sitzung_mit_full(&mut t, 1);
+    t.l.app().dispatch(cmd::VIEW_LOUPE_1TO1);
+    t.l.laufen(2);
+    assert!(t.lupe_offen());
+    assert_eq!(
+        t.open.provided().iter().map(|x| x.0).collect::<Vec<_>>(),
+        vec![1]
+    );
+    t.l.app().close_loupe(false);
+    t.l.laufen(2);
+    t.l.app().dispatch(cmd::VIEW_LIBRARY);
+    t.l.laufen(2);
+    // Fenster {3, 4, 2}: Bild 1 nicht darin.
+    t.l.app().open_loupe(ImageId(3), OpenedFrom::Key);
+    t.l.laufen(2);
+    assert_eq!(t.open.provided().len(), 1, "nichts neu bereitgestellt");
+    // Zurueck auf 2: Fenster {2, 1, 3} enthaelt Bild 1 als Nachbarn.
+    t.l.app().dispatch(cmd::LOUPE_PREV);
+    t.l.laufen(2);
+    let ids: Vec<i64> = t.open.provided().iter().map(|x| x.0).collect();
+    assert_eq!(ids, vec![1, 1]);
+}

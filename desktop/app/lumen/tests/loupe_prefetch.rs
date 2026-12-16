@@ -897,3 +897,59 @@ fn nachbar_fehler_frischer_versuch_als_aktuelles() {
     t.l.laufen(4);
     assert_eq!(upload_versuche(&t, 6), 2);
 }
+
+/// Fix-Runde 1 Task 16: ein bereitgestelltes Vollbild (Bild der ruhenden
+/// Editor-Sitzung) ersetzt den Decode: `Editable` (Proxy wie `open_staged`)
+/// und `Full` mit demselben `Arc`, ohne die Datei zu lesen (sie gibt es hier
+/// nicht); die Nachbarn dekodieren danach normal.
+#[test]
+fn echter_oeffner_bereitgestelltes_vollbild_ohne_decode() {
+    let dir = TempDir::new("lupe-vorab-bereit");
+    let b = jpeg(&dir, "b.jpg");
+    let fehlt = dir.join("gibt-es-nicht.NEF");
+    let full = Arc::new(Rgb16Image {
+        width: 3000,
+        height: 2000,
+        data: (0..3000 * 2000 * 3).map(|i| (i % 65_521) as u16).collect(),
+    });
+    let o = LoupeOpener::spawn(Arc::new(DecoderRegistry::with_builtin()), Arc::new(|| {}));
+    o.provide(1, fehlt.clone(), Arc::clone(&full), RawMeta::default());
+    o.request(
+        [Some((1, fehlt.clone(), false)), Some((2, b, false)), None],
+        NavDir::Forward,
+        3,
+    );
+    let ev = sammle(&o, Vec::new(), |e| ist_full_von(e, 1) && ist_full_von(e, 2));
+    assert!(
+        !ev.iter()
+            .any(|e| matches!(e, LoupeOpenEvent::Failed { id: 1, .. })),
+        "Datei nicht gelesen: {ev:?}"
+    );
+    let erwartet = lumen_raw::box_downscale(&full, lumen_raw::PROXY_MAX_LONG_EDGE);
+    let proxy = ev
+        .iter()
+        .find_map(|e| match e {
+            LoupeOpenEvent::Editable { id: 1, proxy, .. } => Some(Arc::clone(proxy)),
+            _ => None,
+        })
+        .expect("Editable fuer Bild 1");
+    assert_eq!(*proxy, erwartet, "Proxy wie open_staged");
+    assert!(ev.iter().any(|e| matches!(e,
+        LoupeOpenEvent::Full { id: 1, full: f, generation: 3 } if Arc::ptr_eq(f, &full))));
+    // Erst Bild 1, dann der Nachbar (Fensterreihenfolge).
+    let erstes = ev.iter().map(LoupeOpenEvent::id).next();
+    assert_eq!(erstes, Some(1));
+    // Ein Auftrag ohne das Bild vergisst die Bereitstellung: ein spaeterer
+    // Auftrag liest die (fehlende) Datei.
+    o.request([None, None, None], NavDir::Forward, 4);
+    o.request([Some((1, fehlt, false)), None, None], NavDir::Forward, 5);
+    let ev = sammle(&o, Vec::new(), |e| {
+        e.iter()
+            .any(|x| matches!(x, LoupeOpenEvent::Failed { id: 1, .. }))
+    });
+    assert!(ev.iter().all(|e| e.generation() == 5));
+}
+
+fn ist_full_von(e: &[LoupeOpenEvent], id: i64) -> bool {
+    e.iter().any(|x| ist_full(x, id))
+}

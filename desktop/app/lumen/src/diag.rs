@@ -176,6 +176,9 @@ pub struct LoupeCounters {
     /// Grafikspeicher-Fehler beim Hochladen oder Entwickeln eines
     /// angezeigten Bildes (aktuelles Lupenbild oder Vergleichsbild).
     pub shown_oom: u64,
+    /// Wie oft das `Full` der ruhenden Editor-Sitzung an `lumen-loupe-open`
+    /// ging statt eines Decodes (Fix-Runde 1 Task 16).
+    pub session_full_provided: u64,
 }
 
 /// Zaehler der Katalog-Edits (N7 Task 10). Laufen immer mit.
@@ -764,6 +767,28 @@ pub const LOUPE_FAST_MS: u64 = 200;
 /// Zooms je Takt und Verschiebe-Frames je Zoom.
 pub const LOUPE_ZOOMS: usize = 5;
 pub const LOUPE_PAN_FRAMES: usize = 100;
+/// Blaettern im Abschnitt „Lupe auf dem Bild der Sitzung“ (2-s-Takt).
+pub const LOUPE_SAME_PAGES: usize = 4;
+
+/// Bilder des Ablaufs mit Editor-Sitzung (Fix-Runde 1 Task 16): `(Bild der
+/// Sitzung, erstes Lupenbild des Hauptablaufs)`. Die Sitzung liegt in der
+/// Mitte der Liste, nie auf dem ersten Lupenbild; `None` bei weniger als
+/// zwei Bildern.
+pub fn loupe_session_images<T: Copy>(ids: &[T]) -> Option<(T, T)> {
+    if ids.len() < 2 {
+        return None;
+    }
+    Some((ids[ids.len() / 2], ids[0]))
+}
+
+/// `cpu_peak_mb` = schlechterer der beiden Abschnitte (fehlt einer, zaehlt
+/// der andere).
+pub fn loupe_cpu_worst(other: Option<f64>, same: Option<f64>) -> Option<f64> {
+    match (other, same) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    }
+}
 
 /// `LUMEN_DIAG=loupe` mit Ordner.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -899,6 +924,11 @@ impl LoupeProbe {
         self.cpu_peak = max_opt(self.cpu_peak, mb);
     }
 
+    /// Bisherige CPU-Spitze (`VmHWM`) dieser Probe.
+    pub fn cpu_peak(&self) -> Option<f64> {
+        self.cpu_peak
+    }
+
     /// Ergebnis; `images`/Adapter setzt der Ablauf.
     pub fn finish(&self, sharp: &SharpnessDiag, counters: LoupeCounters) -> LoupeDiagJson {
         let delta = |peak: Option<f64>| match (peak, self.gpu_base) {
@@ -921,6 +951,7 @@ impl LoupeProbe {
             gpu_base_mb: self.gpu_base,
             prefetch_disabled_oom: counters.prefetch_disabled_oom,
             shown_oom: counters.shown_oom,
+            session_full_provided: counters.session_full_provided,
             samples_cache: self.cache_ms.len(),
             samples_live: self.live_ms.len(),
             live_missed: self.live_missed,
@@ -950,8 +981,18 @@ pub struct LoupeDiagJson {
     /// GPU-Allocator-Spitze im Zoom minus Stand bei Lupen-Start (wie
     /// `ZOOM_PEAK_MB`, Task 1).
     pub gpu_zoom_delta_mb: Option<f64>,
-    /// `VmHWM` (Spitze des Prozesses).
+    /// `VmHWM` (Spitze des Prozesses), schlechterer Fall der beiden
+    /// Abschnitte mit ruhender Editor-Sitzung (Spec „Speicherbudget“: inkl.
+    /// Editor-Sitzung, Fix-Runde 1 Task 16).
     pub cpu_peak_mb: Option<f64>,
+    /// Spitze im Hauptablauf: Editor-Sitzung auf einem anderen Bild als dem
+    /// ersten Lupenbild, `Full` der Sitzung geladen.
+    #[serde(default)]
+    pub cpu_peak_other_mb: Option<f64>,
+    /// Spitze im Abschnitt „Lupe auf dem Bild der Sitzung“ (Oeffnen, Zoom,
+    /// Blaettern).
+    #[serde(default)]
+    pub cpu_peak_same_mb: Option<f64>,
     /// `VmHWM` vor dem Ruecksetzen (Referenz-Import, Vorschaubilder) und
     /// `VmRSS` beim Oeffnen der Lupe (nach dem Ruecksetzen; Bericht).
     #[serde(default)]
@@ -966,6 +1007,9 @@ pub struct LoupeDiagJson {
     pub gpu_base_mb: Option<f64>,
     pub prefetch_disabled_oom: u64,
     pub shown_oom: u64,
+    /// Siehe `LoupeCounters::session_full_provided` (ganzer Ablauf).
+    #[serde(default)]
+    pub session_full_provided: u64,
     pub samples_cache: usize,
     pub samples_live: usize,
     pub live_missed: usize,
@@ -1180,6 +1224,23 @@ mod tests {
     }
 
     #[test]
+    fn lupe_sitzung_auf_anderem_bild_und_schlechterer_fall() {
+        let ids: Vec<i64> = (1..=20).collect();
+        assert_eq!(loupe_session_images(&ids), Some((11, 1)));
+        assert_eq!(loupe_session_images(&[7_i64, 8]), Some((8, 7)));
+        assert_eq!(loupe_session_images::<i64>(&[3]), None);
+        assert_eq!(loupe_cpu_worst(Some(800.0), Some(900.0)), Some(900.0));
+        assert_eq!(loupe_cpu_worst(Some(910.0), Some(900.0)), Some(910.0));
+        assert_eq!(loupe_cpu_worst(None, Some(900.0)), Some(900.0));
+        assert_eq!(loupe_cpu_worst(None, None), None);
+        let mut p = LoupeProbe::default();
+        assert_eq!(p.cpu_peak(), None);
+        p.cpu(500.0);
+        p.cpu(400.0);
+        assert_eq!(p.cpu_peak(), Some(500.0));
+    }
+
+    #[test]
     fn loupe_modus_parsen() {
         let l = LoupeDiag::from_values(Some("loupe"), Some("/daten/loupe"))
             .unwrap()
@@ -1239,6 +1300,7 @@ mod tests {
         let counters = LoupeCounters {
             prefetch_disabled_oom: 1,
             shown_oom: 0,
+            session_full_provided: 2,
         };
         let mut j = p.finish(&sharp, counters);
         j.images = 20;
@@ -1259,6 +1321,7 @@ mod tests {
         assert!(nah(j.gpu_base_mb, 100.0), "{j:?}");
         assert!(nah(j.cpu_peak_mb, 700.0), "{j:?}");
         assert_eq!(j.prefetch_disabled_oom, 1);
+        assert_eq!(j.session_full_provided, 2);
         assert_eq!(
             (
                 j.samples_cache,

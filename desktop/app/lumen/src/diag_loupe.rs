@@ -6,12 +6,20 @@
 //! 1. Katalog in `LUMEN_DATA_DIR`/`LUMEN_CACHE_DIR` (Pflicht: Scratch-Ordner,
 //!    nie der Katalog des Nutzers), Referenz-Import von `LUMEN_DIAG_DIR`
 //!    (>= 20 unterstuetzte Dateien, lokale SSD) samt 400er-Vorschaubildern.
-//! 2. Lupe auf dem ersten Bild, Schaerfe-Anzeige „Kanten“ an.
-//! 3. 20x Blaettern im 2-s-Takt, dann 20x im 200-ms-Takt; nach jedem vierten
+//! 2. Ruhende Editor-Sitzung (Spec „Speicherbudget“: CPU-Spitze inkl.
+//!    Editor-Sitzung): Bild aus der Mitte der Liste im Editor oeffnen, bis
+//!    sein `Full` geladen ist, zurueck in die Bibliothek
+//!    (`loupe_session_images`).
+//! 3. Lupe auf dem ersten Bild (nicht dem der Sitzung), Schaerfe-Anzeige
+//!    „Kanten“ an.
+//! 4. 20x Blaettern im 2-s-Takt, dann 20x im 200-ms-Takt; nach jedem vierten
 //!    Blaettern ein Zoom (je Takt 5): warten bis `Full` da ist, 1:1 ein,
 //!    bis die Kachel steht, dann 100 Frames Ziehen (Verschieben innerhalb R),
-//!    Zoom aus.
-//! 4. `lumen-diag.json` (`LoupeDiagJson`) im aktuellen Ordner.
+//!    Zoom aus. Lupe zu.
+//! 5. Lupe auf dem Bild der Sitzung: bis live, ein Zoom wie oben, 4x
+//!    Blaettern im 2-s-Takt, Lupe zu (nur Speicher, eigene Probe).
+//! 6. `lumen-diag.json` (`LoupeDiagJson`) im aktuellen Ordner;
+//!    `cpu_peak_mb` = schlechterer der Abschnitte 4 und 5.
 //!
 //! Gemessen: `loupe_cache_ms`/`loupe_live_ms` je Blaettern, Zoom bis Kachel
 //! (`zoom_first_ms` = erster Zoom), CPU je Verschiebe-Frame, GPU-Allocator
@@ -34,12 +42,14 @@ use crate::app::{AppDeps, LumenApp};
 use crate::catalog_bridge::CatalogPort;
 use crate::clock::{Clock, SystemClock};
 use crate::diag::{
-    LOUPE_FAST_MS, LOUPE_MIN_FILES, LOUPE_PAGES, LOUPE_PAN_FRAMES, LOUPE_SLOW_MS, LOUPE_ZOOMS,
-    LoupeDiag, LoupeDiagJson, LoupeProbe, hwm_mb, reset_hwm, rss_now_mb, write_loupe_json,
+    LOUPE_FAST_MS, LOUPE_MIN_FILES, LOUPE_PAGES, LOUPE_PAN_FRAMES, LOUPE_SAME_PAGES, LOUPE_SLOW_MS,
+    LOUPE_ZOOMS, LoupeDiag, LoupeDiagJson, LoupeProbe, hwm_mb, loupe_cpu_worst,
+    loupe_session_images, reset_hwm, rss_now_mb, write_loupe_json,
 };
 use crate::diag_headless::{FRAME, FrameOut, Offscreen, SIZE};
 use crate::loupe::OpenedFrom;
 use crate::render::WgpuRenderer;
+use crate::view::View as MainView;
 
 /// Import des Ordners.
 const IMPORT_TIMEOUT: Duration = Duration::from_secs(600);
@@ -286,6 +296,64 @@ impl Lauf {
         Ok(())
     }
 
+    /// Editor-Sitzung auf `id` bis `Full` geladen, dann zurueck in die
+    /// Bibliothek (die Sitzung bleibt dort geladen, N6).
+    fn sitzung(&mut self, id: ImageId) -> Result<(), String> {
+        self.app.open_catalog_image(id);
+        let geladen = |l: &Self| {
+            l.app
+                .session()
+                .is_some_and(|s| s.image_id == Some(id) && s.full_available)
+        };
+        if !self.bis(ZOOM_TIMEOUT, geladen)? {
+            return Err("Editor-Sitzung: Full kam nicht".into());
+        }
+        self.app.dispatch(cmd::VIEW_LIBRARY);
+        if !self.bis(OPEN_TIMEOUT, |l| l.app.view() == MainView::Library)? {
+            return Err("Editor-Sitzung: Bibliothek kam nicht".into());
+        }
+        // Rueckweg auslaufen lassen (Autosave, Vorschaubild der Sitzung).
+        self.bis(Duration::from_secs(3), |_| false)?;
+        if !geladen(self) {
+            return Err("Editor-Sitzung: Full nach dem Wechsel weg".into());
+        }
+        Ok(())
+    }
+
+    /// Lupe auf dem Bild der Sitzung: bis live, ein Zoom, Blaettern im
+    /// 2-s-Takt, Lupe zu. Liefert die CPU-Spitze dieses Abschnitts (eigene
+    /// Probe, die Werte des Hauptablaufs bleiben unberuehrt).
+    fn gleiches_bild(&mut self, id: ImageId) -> Result<Option<f64>, String> {
+        let haupt = std::mem::take(&mut self.probe);
+        let r = self.gleiches_bild_ablauf(id);
+        let spitze = self.probe.cpu_peak();
+        self.probe = haupt;
+        r.map(|()| spitze)
+    }
+
+    fn gleiches_bild_ablauf(&mut self, id: ImageId) -> Result<(), String> {
+        eprintln!(
+            "[diag loupe] Abschnitt gleiches Bild: RSS {:?} MB, HWM {:?} MB",
+            rss_now_mb(),
+            hwm_mb()
+        );
+        self.app.open_loupe(id, OpenedFrom::Key);
+        self.app.dispatch(cmd::LOUPE_SHARPNESS_SET_EDGES);
+        if !self.bis(OPEN_TIMEOUT, |l| l.stand().1)? {
+            return Err("Lupe auf dem Bild der Sitzung nicht live".into());
+        }
+        self.zoom()?;
+        for _ in 0..LOUPE_SAME_PAGES {
+            let t = self.jetzt();
+            self.probe.page(t);
+            self.app.dispatch(cmd::LOUPE_NEXT);
+            self.takt(t, LOUPE_SLOW_MS as f64)?;
+        }
+        self.app.close_loupe(false);
+        self.schritt()?;
+        Ok(())
+    }
+
     /// `n` Blaetterschritte im Takt `takt_ms`, nach jedem vierten ein Zoom.
     fn blaettern(&mut self, takt_ms: u64) -> Result<(), String> {
         let je = LOUPE_PAGES / LOUPE_ZOOMS;
@@ -307,7 +375,7 @@ pub fn run(diag: &LoupeDiag) -> ExitCode {
     match messen(diag) {
         Ok(j) => {
             eprintln!(
-                "[diag loupe] Cache p95 {:?} ms, live p95 {:?} ms ({} verpasst), Zoom erst {:?} / p95 {:?} ms, Schaerfe p95 {:?} ms, UI-CPU p95 {:?} ms (logic/ui/tessellate {:?}), GPU {:?} / Zoom-Delta {:?} MB, CPU {:?} MB",
+                "[diag loupe] Cache p95 {:?} ms, live p95 {:?} ms ({} verpasst), Zoom erst {:?} / p95 {:?} ms, Schaerfe p95 {:?} ms, UI-CPU p95 {:?} ms (logic/ui/tessellate {:?}), GPU {:?} / Zoom-Delta {:?} MB, CPU {:?} MB (Sitzung anderes Bild {:?}, gleiches Bild {:?})",
                 j.loupe_cache_ms_p95,
                 j.loupe_live_ms_p95,
                 j.live_missed,
@@ -318,7 +386,9 @@ pub fn run(diag: &LoupeDiag) -> ExitCode {
                 j.ui_cpu_parts_p95_ms,
                 j.gpu_peak_mb,
                 j.gpu_zoom_delta_mb,
-                j.cpu_peak_mb
+                j.cpu_peak_mb,
+                j.cpu_peak_other_mb,
+                j.cpu_peak_same_mb
             );
             match write_loupe_json(&diag.out, &j) {
                 Ok(()) => ExitCode::SUCCESS,
@@ -383,6 +453,8 @@ fn messen(diag: &LoupeDiag) -> Result<LoupeDiagJson, String> {
         return Err("Bibliothek nicht geladen".into());
     }
     let ids: Vec<ImageId> = l.app.library().ids().to_vec();
+    let (sitzung, erstes) = loupe_session_images(&ids).ok_or("zu wenige Bilder")?;
+    l.sitzung(sitzung)?;
     // Hintergrund (Vorschaubilder des Imports) auslaufen lassen, dann die
     // CPU-Spitze ab hier messen (Lupen-Budget ohne Import).
     l.bis(Duration::from_secs(5), |_| false)?;
@@ -394,7 +466,7 @@ fn messen(diag: &LoupeDiag) -> Result<LoupeDiagJson, String> {
     if let Some(m) = gpu_allocated_mb(&gpu) {
         l.probe.gpu_base(m);
     }
-    l.app.open_loupe(ids[0], OpenedFrom::Key);
+    l.app.open_loupe(erstes, OpenedFrom::Key);
     l.app.dispatch(cmd::LOUPE_SHARPNESS_SET_EDGES);
     if !l.bis(OPEN_TIMEOUT, |l| l.stand().1)? {
         return Err("erstes Lupenbild nicht live".into());
@@ -408,6 +480,20 @@ fn messen(diag: &LoupeDiag) -> Result<LoupeDiagJson, String> {
         .probe
         .finish(l.app.sharpness_diag(), l.app.loupe_counters());
     j.images = ids.len();
+    l.app.close_loupe(false);
+    l.schritt()?;
+    let gleich = l.gleiches_bild(sitzung)?;
+    j.cpu_peak_other_mb = j.cpu_peak_mb;
+    j.cpu_peak_same_mb = gleich;
+    j.cpu_peak_mb = loupe_cpu_worst(j.cpu_peak_other_mb, j.cpu_peak_same_mb);
+    j.session_full_provided = l.app.loupe_counters().session_full_provided;
+    if !l
+        .app
+        .session()
+        .is_some_and(|s| s.image_id == Some(sitzung) && s.full_available)
+    {
+        return Err("Editor-Sitzung am Ende nicht mehr geladen".into());
+    }
     for (t, hwm, rss, s) in &l.mem_log {
         eprintln!(
             "[diag loupe] HWM {hwm:.0} MB bei {t:.0} ms (RSS {rss:.0}; Full Rolle {}, Full Messung {}, Decodes {}, prep offen {}, sharp offen {})",
@@ -420,8 +506,6 @@ fn messen(diag: &LoupeDiag) -> Result<LoupeDiagJson, String> {
     j.adapter = adapter.name.clone();
     j.device_type = format!("{:?}", adapter.device_type);
     j.software = adapter.software || adapter.device_type == wgpu::DeviceType::Cpu;
-    l.app.close_loupe(false);
-    l.schritt()?;
     eframe::App::on_exit(&mut l.app);
     Ok(j)
 }

@@ -795,6 +795,12 @@ fn app_schritte(paths: &CatalogPaths, kopien: &[(ImageId, PathBuf)], report: &Sh
     let mut a = AppLauf { off, app };
     if let Err(e) = lupe(&mut a, kopien, report) {
         set(STEPS[8], false, e, None);
+        // Lupe nach einem Abbruch schliessen, sonst scheitert der Batch-Schritt
+        // irrefuehrend an der offenen Ebene (Review Task 16, Minor 6).
+        a.app.close_loupe(false);
+        if let Err(e) = a.schritt() {
+            eprintln!("selftest-catalog: Frame nach Lupen-Abbruch: {e}");
+        }
     }
     if let Err(e) = batch(&mut a, kopien, report) {
         set(STEPS[9], false, e, None);

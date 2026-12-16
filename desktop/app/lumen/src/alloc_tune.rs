@@ -18,6 +18,10 @@
 //! angefasst); mmap und Trim je 16 MiB 766-774 MB bei 87-88 ms (ohne
 //! `mallopt` 86-104 ms); Trim 64 MiB 1 130-1 159 MB.
 
+/// Meldung, wenn `mallopt` eine Schwelle ablehnt (Review Task 16, Minor 3).
+pub const TUNE_FAILED: &str =
+    "mallopt lehnte die feste mmap-/Trim-Schwelle ab, CPU-Spitze kann steigen";
+
 /// mmap-Schwelle in Byte.
 pub const MMAP_THRESHOLD: i32 = 16 << 20;
 

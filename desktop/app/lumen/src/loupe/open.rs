@@ -11,10 +11,15 @@
 //! und vergisst es (erst ein folgendes `request` dekodiert es erneut); fertig
 //! heisst je ID und Pfad (umbenannte Datei = neuer Decode).
 //!
+//! `provide` (Fix-Runde 1 Task 16): ein schon dekodiertes `Full` (Bild der
+//! ruhenden Editor-Sitzung) ersetzt den Decode dieses Bildes; der Thread
+//! verkleinert es wie `open_staged` auf den Proxy und meldet `Editable` und
+//! `Full` (dasselbe `Arc`) ohne Datei zu lesen.
+//!
 //! Die App spricht nur ueber `LoupeOpenPort` (echt `LoupeOpener`, in Tests
 //! `FakeLoupeOpen`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -97,6 +102,10 @@ pub trait LoupeOpenPort {
     fn poll(&self) -> Vec<LoupeOpenEvent>;
     /// Lange Kante des Proxys (wie der Editor, `proxy_long_edge`).
     fn set_proxy_edge(&self, _edge: u32) {}
+    /// Schon dekodiertes Vollbild fuer `id` unter `path`: ersetzt den
+    /// naechsten Decode dieses Bildes, solange es im Fenster bleibt (ein
+    /// spaeteres `request` ohne das Bild vergisst es).
+    fn provide(&self, id: i64, path: PathBuf, full: Arc<Rgb16Image>, meta: RawMeta);
 }
 
 enum Cmd {
@@ -105,6 +114,12 @@ enum Cmd {
         generation: u64,
     },
     Cancel(i64),
+    Provide {
+        id: i64,
+        path: PathBuf,
+        full: Arc<Rgb16Image>,
+        meta: Box<RawMeta>,
+    },
     /// Ein Decode meldet ein Ereignis.
     Wake,
     /// Thread beenden (der Weckruf haelt selbst einen Sender).
@@ -150,6 +165,9 @@ impl LoupeOpener {
                 let mut fenster_gen = 0u64;
                 // Schluessel ID + Pfad: eine umbenannte Datei wird neu dekodiert.
                 let mut dekodiert: HashSet<(i64, PathBuf)> = HashSet::new();
+                // Bereitgestellte Vollbilder (`provide`), Schluessel wie oben.
+                let mut bereit: HashMap<(i64, PathBuf), (Arc<Rgb16Image>, Box<RawMeta>)> =
+                    HashMap::new();
                 // Ein Decode endete: das naechste Bild ohne Warten starten.
                 let mut sofort = false;
                 loop {
@@ -179,6 +197,7 @@ impl LoupeOpener {
                                     window.iter().flatten().any(|e| e.0 == f.0 && e.1 == f.1)
                                 };
                                 dekodiert.retain(drin);
+                                bereit.retain(|k, _| drin(k));
                                 // Laufender Decode: weiter, wenn er im Fenster
                                 // bleibt und nicht dem ungelesenen aktuellen
                                 // Bild im Weg steht; sonst abbrechen.
@@ -206,11 +225,20 @@ impl LoupeOpener {
                                     laufend = None;
                                 }
                                 dekodiert.retain(|f| f.0 != id);
+                                bereit.retain(|k, _| k.0 != id);
                                 for e in &mut fenster {
                                     if e.as_ref().is_some_and(|e| e.0 == id) {
                                         *e = None;
                                     }
                                 }
+                            }
+                            Some(Cmd::Provide {
+                                id,
+                                path,
+                                full,
+                                meta,
+                            }) => {
+                                bereit.insert((id, path), (full, meta));
                             }
                             Some(Cmd::Stop) => return,
                             Some(Cmd::Wake) | None => {}
@@ -219,6 +247,40 @@ impl LoupeOpener {
                             Ok(n) => c = Some(n),
                             Err(_) => break,
                         }
+                    }
+                    // Bereitgestelltes Vollbild statt Decode (Fenster-
+                    // reihenfolge wie beim Decode).
+                    if laufend.is_none()
+                        && let Some((id, path, _)) = fenster
+                            .iter()
+                            .flatten()
+                            .find(|e| !dekodiert.contains(&(e.0, e.1.clone())))
+                            .cloned()
+                        && let Some((full, meta)) = bereit.remove(&(id, path.clone()))
+                    {
+                        let kante = kante.load(Ordering::Relaxed).max(1);
+                        let proxy = Arc::new(lumen_raw::box_downscale(&full, kante));
+                        for ev in [
+                            LoupeOpenEvent::Editable {
+                                id,
+                                generation: fenster_gen,
+                                proxy,
+                                meta: *meta,
+                            },
+                            LoupeOpenEvent::Full {
+                                id,
+                                generation: fenster_gen,
+                                full,
+                            },
+                        ] {
+                            if events.send(ev).is_err() {
+                                return;
+                            }
+                        }
+                        waker();
+                        dekodiert.insert((id, path));
+                        sofort = true;
+                        continue;
                     }
                     if laufend.is_none()
                         && let Some((id, path, no_mmap)) = fenster
@@ -344,6 +406,17 @@ impl LoupeOpenPort for LoupeOpener {
     fn set_proxy_edge(&self, edge: u32) {
         self.edge.store(edge, Ordering::Relaxed);
     }
+
+    fn provide(&self, id: i64, path: PathBuf, full: Arc<Rgb16Image>, meta: RawMeta) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(Cmd::Provide {
+                id,
+                path,
+                full,
+                meta: Box::new(meta),
+            });
+        }
+    }
 }
 
 impl Drop for LoupeOpener {
@@ -374,6 +447,7 @@ pub enum FakeOpenCall {
 struct FakeZustand {
     calls: Vec<FakeOpenCall>,
     events: Vec<LoupeOpenEvent>,
+    provided: Vec<(i64, PathBuf, Arc<Rgb16Image>)>,
 }
 
 /// Attrappe fuer kittest-Tests: zeichnet Auftraege auf, Ereignisse legt der
@@ -431,6 +505,11 @@ impl FakeLoupeOpen {
     pub fn push(&self, e: LoupeOpenEvent) {
         self.z().events.push(e);
     }
+
+    /// Alle `provide`-Aufrufe (ID, Pfad, Vollbild).
+    pub fn provided(&self) -> Vec<(i64, PathBuf, Arc<Rgb16Image>)> {
+        self.z().provided.clone()
+    }
 }
 
 impl LoupeOpenPort for FakeLoupeOpen {
@@ -448,5 +527,9 @@ impl LoupeOpenPort for FakeLoupeOpen {
 
     fn poll(&self) -> Vec<LoupeOpenEvent> {
         std::mem::take(&mut self.z().events)
+    }
+
+    fn provide(&self, id: i64, path: PathBuf, full: Arc<Rgb16Image>, _meta: RawMeta) {
+        self.z().provided.push((id, path, full));
     }
 }
