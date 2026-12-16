@@ -132,6 +132,14 @@ gesetzt — pytest läuft sonst gegen 429er.
 | `desktop/app/lumen/src/catalog_bridge.rs` + `catalog_bridge/` | `CatalogPort` (App ↔ Katalog, Fake in `tests/common/fake_catalog.rs`), `RowCache`, Textur-LRU, `lumen-thumb-io` |
 | `desktop/app/lumen/src/library/` | N6-Bibliothek: Raster/Liste (virtualisiert, Roving-Fokus, Scroll-Anker), Kachel-Widgets, Filter-/Quellen-/Stapel-/Jobleiste, Kamera-Import-Dialog, Entfernen |
 | `desktop/tools/bench/src/catalog.rs` | `lumen-bench catalog` (G1–G10), Gate-Grenzen in `gate.rs` |
+| `desktop/crates/lumen-core/src/library/{loupe,compare}.rs` | N7: `LoupeState` (Blaettern, Listenaenderung, Auto-Weiter, Ansagen), `compare_pair` |
+| `desktop/crates/lumen-core/src/editor/{view_window,defaults}.rs` | N7: Zoom-Kachelplan `zoom_tile_plan` (Deckel 12/6 MP), `default_edit_state`/`batch_base_without_edit(is_raw, …)` |
+| `desktop/crates/lumen-core/src/{presets,batch}.rs` | N7: Default-Presets aus `backend/schemas/default-presets.json`, `PresetBody`, Namensregeln; `batch_states` (Merge, Validierung ohne Klemmen) |
+| `desktop/crates/lumen-gpu/src/{sharpness,sharpness_overlay,half}.rs` + `shaders/sharpness_overlay.wgsl` | N7: Schaerfemessung (CPU, lineares Y), Overlay-Pass `sharpness-overlay`, F16C-Upload unorm16 -> Half |
+| `desktop/crates/lumen-catalog/src/{presets,batch,edits}.rs` + `migrations/002_presets.sql` | N7: Presets/Seeding/Tombstones, Batch-Transaktion + Rueckgaengig, Edits mit Revision |
+| `desktop/app/lumen/src/loupe/` | N7: Lupe (`app.rs` Verdrahtung, `open.rs` Thread `lumen-loupe-open`, `prep.rs` `lumen-loupe-prep`/`-sharp`, `prefetch.rs`, `zoom.rs`, `sharpness.rs`, `ui.rs`), Vergleich (`compare.rs`, `compare_app.rs`) |
+| `desktop/app/lumen/src/ui/{preset_dialog,step_checkboxes,batch_apply,suggestion,library_compare}.rs` + `src/app/batch.rs` | N7: Preset-Dialog, Schritt-Checkboxen, Batch-Dialog/Toast, Smart-Suggestion, Vergleichsansicht |
+| `desktop/tools/bench/src/{loupe,catalog_batch}.rs` + `desktop/app/lumen/src/diag_loupe.rs` | N7: Lupen-Gates, `catalog-batch`-Gate, `LUMEN_DIAG=loupe` |
 
 ## Desktop (Phase N)
 
@@ -262,7 +270,8 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   Sprung-Anforderung (`request_scroll`: Tasten, Scroll-Anker; nicht `request_scroll_continuous` = Bench-Scrollen
   wie Mausrad/Rollbalken, Review Task 23) fordert `tick_view` die Kacheln des Ziels per `LibraryState::visible_at` schon vor `ui()` an,
   die Anforderung bleibt fuer `ui()` stehen, Manuel 2026-12-11, G3b = A3),
-  GPU `lumen-thumb-gpu`. `Catalog::open(paths, notify)` ist asynchron (Ergebnis `CatalogEvent::Opened`/`OpenFailed`,
+  GPU `lumen-thumb-gpu`; N7: `lumen-loupe-open`, `lumen-loupe-prep`, `lumen-loupe-sharp`, Kurzlaeufer
+  `lumen-suggest`/`lumen-trim` (siehe N7-Punkt). `Catalog::open(paths, notify)` ist asynchron (Ergebnis `CatalogEvent::Opened`/`OpenFailed`,
   Zeiten `at_ms` = ms UTC). **Die App spricht nur ueber `Catalog::poll()` aus `logic()`** und den Port
   `catalog_bridge::CatalogPort`; jede neue `Catalog`-Methode bzw. `CatalogEvent`-Variante erweitert im selben
   Commit `app/lumen/src/catalog_bridge.rs` und `tests/common/fake_catalog.rs` (kittests der Bibliothek laufen
@@ -282,7 +291,7 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   shortcut_gate, view_prefs}`, `sched::CpuBudget`. GPU N6: `GpuScheduler` (Tor fuer Hintergrund-Submits, lehnt
   zu teure Auftraege mit `ERR_TOO_EXPENSIVE` ab) und `ThumbRenderer` (`Developer::new_lazy`, `render_uncached`
   an Masken-/Entrauschen-/Detail-Cache vorbei, A51). App: Bibliothek in `app/lumen/src/library/` (feste Bloecke,
-  kein `PanelDesc`), `Enter` oeffnet den Editor (Ruling 12, N7 bildet `Loupe` auf die Lupe ab), Desktop-IDs
+  kein `PanelDesc`), `Enter` oeffnete in N6 den Editor (Ruling 12); seit N7 oeffnet Enter immer die Lupe, Desktop-IDs
   `card-detected-import` und `source-card-{n}`. Windows: `canonicalize` liefert `\\?\C:\…` -> Pfadvergleiche
   ueber `own_writes::same_key`. Plan + Ledger: `docs/superpowers/plans/2026-12-05-n6-catalog.md`,
   `...-n6-ledger.md`, Spec `docs/superpowers/specs/2026-12-05-n6-catalog-design.md` (Nachtrag „Umsetzung“).
@@ -325,6 +334,98 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   `regler_null`-Hashes mit N4-Stand auf Mesa 26.2.4 neu (`e889ecb`). Spike (Rauschen in voller Aufloesung, E11) unter
   `desktop/spikes/n8-noise/` (eigener Workspace, nicht in `make ci`). Plan + Ledger: `docs/superpowers/plans/2026-12-12-n8-export.md`,
   `...-n8-ledger.md`, Spec `docs/superpowers/specs/2026-12-11-n8-export-design.md` (Nachtrag „Umsetzung“, E17–E21).
+- **Lupe/Vergleich/Presets/Batch (N7)**: Plan + Ledger `docs/superpowers/plans/2026-12-05-n7-loupe-presets.md`,
+  `...-n7-ledger.md`, Spec `docs/superpowers/specs/2026-12-05-n7-loupe-presets-design.md` (Nachtrag „Nachtrag N7-Plan“,
+  Rulings 1–20). testbox-Ordner `~/work/lumen-n6` (nicht `lumen-n7`).
+  **Lupe** (`app/lumen/src/loupe/`): `lumen_core::library::loupe::LoupeState` (Blaettern, Listenaenderung, Auto-Weiter,
+  Ansagen), Enter in der Bibliothek oeffnet immer die Lupe (auch ohne Einzeltasten, Ruling 1; hebt N6 A56 auf),
+  Doppelklick auf Kachel/Zeile ebenso, Knopf `image-loupe-{id}`. Sofortbild Kachel-LRU -> eigener `ThumbIo` (1 Thread)
+  -> eingebettete Vorschau, dann Live-Bild (Proxy + Develop). Edits liest die Lupe ueber `Catalog::read_edit` ->
+  `CatalogEvent::EditRead` auf `lumen-catalog-read` (N6-`load_edit` bleibt fuer den Editor). Fenster = aktuell + zwei
+  Nachbarn; aktuelles Bild immer in `RenderSlot::Loupe(0)`, Blaettern tauscht Plaetze (`Renderer::swap_slots`, kein
+  Develop im Blaetter-Frame). Vorab-Entwickeln: hoechstens ein Nachbar-Render je Frame, Blaetterrichtung zuerst, schwer
+  (`rule_predict_ms` = Entrauschen mit Modell oder Maske) erst nach 250 ms ohne `AppEvent::Interaction`; OOM beim
+  Vorab-Render schaltet Vorab-Laden fuer die offene Lupe aus. Jedes Bild bekommt beim Eintritt ins Fenster eine eigene
+  Generation; Ergebnisse von Opener/Prep zaehlen nur mit passender Generation. Lupe/Vergleich schreiben nie eine
+  Begleitdatei; Bewertung/Label laufen ueber N6 `set_meta` (XMP nach N6 O1 = b).
+  **Threads**: `lumen-loupe-open` (Decode fuer Lupe/Vergleich, ein Decode zugleich, Prioritaet aktuell > Nachbar in
+  Richtung > anderer, Abbruch beim Verlassen des Fensters, Port `LoupeOpenPort`, Attrappe `FakeLoupeOpen`),
+  `lumen-loupe-prep` (Upload/sigma/Kachel-Schnitt, `LoupePrepJob { slot, generation, job }`, auch Neuaufbau der
+  Editor-GPU), `lumen-loupe-sharp` (nur Schaerfemessung), `lumen-suggest` (Kurzlaeufer: Smart-Suggestion-Statistik aus
+  eigenem Readback `request_stats_readback`, nicht `lumen-prepare`), `lumen-trim` (Kurzlaeufer `malloc_trim` beim
+  Schliessen von Lupe/Vergleich). Der N3-Loader (`Loader`, `prepare_tx`) bleibt privat.
+  **Renderer-Slots** (`render.rs`): `RenderSlot { Editor, Loupe(u8), Tile }` (Tile `Nearest`, sonst `Linear`),
+  `install_slot`/`render_slot`/`slot_texture`/`request_thumb_slot` (statt `Target::Thumb`)/`release_slot_source`/
+  `drop_slot`/`swap_slots`/`release_editor_gpu`; `Editor` = N3-Wege. Ein `Developer`; Freigabe je Quelle ueber
+  `Developer::evict_source(source_id)` (nur Entrauschen-/Detail-Eintraege). Lupe auf = `release_editor_gpu`;
+  Rueckweg baut die Editor-GPU aus dem CPU-Proxy (`Arc`, ~26 MB) ueber `lumen-loupe-prep` neu. **Die ruhende
+  Editor-Sitzung gibt ihr `Full` ab**, solange Lupe/Vergleich offen sind (`Loader::take_full`; Uebergabe an die Lupe per
+  `LoupeOpenPort::provide` ohne Kopie, Sitzung haelt nur `Weak`); zurueck: dasselbe `Arc`, wenn die Lupe es noch haelt,
+  sonst `reload_full` im Hintergrund (Editor laeuft solange mit dem Proxy).
+  **1:1-Zoom** (Manuel O2 = a, nur in der Lupe, O4 = a): ueber die N8-Naht (`RenderRef { src_size, window, out_size,
+  out_tile }`, `source_window`, `Developer::render_uncached_ref`), kein eigenes `ViewWindow`. Kachelplan
+  `lumen_core::editor::view_window::zoom_tile_plan` (V + 25 % je Seite, Deckel 12 MP bzw. 6 MP mit Entrauschen; R = V
+  ab `OomStage::Half`), `PrepareJob::Tile { generation, full, r, thresholds }` schneidet das Fenster aus `Full`, Upload
+  per `SourceTexture::upload_window` (4-MiB-Streifen), Zeichnen `NEAREST` im physischen Raster; hoechstens ein Auftrag
+  unterwegs. Zoom braucht `Full` (+ `noise_full` bei Entrauschen); fehlende/offline Bilder mit Cache-Bild zoomen
+  hochskaliert mit Hinweis (Ruling 15). Editor ab 100 % = Abzeichen `editor-zoom-preview` „Vorschau“ +
+  `builtin.view.loupe_1to1` (Lupe ueber dem Editor, zeigt den eigenen, auch unbestaetigten Stand).
+  **Vergleich**: genau zwei ausgewaehlte Bilder (`compare_pair`), Plaetze `Loupe(0)`/`Loupe(1)`, `compare-open`,
+  `builtin.library.compare_open`/`builtin.compare.close`; Raster/Liste werden unter Lupe/Vergleich nicht gezeichnet.
+  **Schaerfe-Overlay** (Spec „Schärfe-Overlay“): `lumen_gpu::sharpness::measure(img, noise, edges_long_edge)` auf
+  **linearem** Y des unbearbeiteten `Full` (nie Proxy/Cache), CPU auf `lumen-loupe-sharp`, Schwelle `T = K_EDGE ·
+  max(sigma_Y(Klasse), SIGMA_FLOOR) · SOBEL_NOISE_GAIN` (`K_EDGE` 7,0, `SIGMA_FLOOR` 1,0 8-Bit-Stufe,
+  `MIN_EDGE_FRACTION` 0,02, `HEAT_LO`/`HEAT_HI` 3,1/5,0, Block 64 px), `heat: Vec<f32>`; Zoom-Kachel per
+  `measure_tile(img, window, &Thresholds)` in voller Aufloesung. Kantenmaske `R8`: 0 nichts, `EDGE_RAND` 1 = dunkler
+  Rand (CPU), 2..=255 Staerke. GPU-Pass `sharpness-overlay` (`shaders/sharpness_overlay.wgsl`, `fs_edges`/`fs_heat`,
+  Bindungen 10–12, Ausgabetextur je Platz wiederverwendet), Linsenabbildung `lens_uv` liegt jetzt in `shared.wgsl`
+  (Develop ruft sie; Goldens bytegleich, `shader-stats` ≤ Baseline). Taste `S` (Scope `LOUPE | COMPARE`), Zustand
+  Aus -> Kanten -> Heatmap nur im Speicher (nie `settings.toml`); Overlay entsteht beim Vorab-Entwickeln, Blaettern
+  macht 0 Overlay-Paesse. Vor `Full`: „Schärfe wird gemessen …“.
+  **Tasten**: `Binding.scopes: ScopeSet` (`GLOBAL|EDITOR|LIBRARY|LOUPE|COMPARE`, Ruling 3), Ereignistyp bleibt
+  `KeyEvent` (Ruling 2); Lupe/Vergleich sehen nur eigene Bindungen. `Overlay { None, Loupe { zoomed }, Compare, Dialog }`.
+  Esc-Stapel `escape_step(&EscInput) -> EscStep` (ClosePopup -> ClosePanel -> LeaveZoom -> CloseOverlay -> CloseModal ->
+  EndPicker -> LeaveCrop -> ClearSelection, Ruling 17) ist die einzige Esc-Regel in `app.rs`/`input.rs`. Hilfe hat
+  Abschnitte Bibliothek/Vergleich/Editor (`shortcut-section-*`).
+  **Presets**: Migration `002_presets.sql` (`KNOWN_VERSION` 2: `presets` mit AUTOINCREMENT wie A66, `builtin_key`,
+  `preset_builtin_tombstones`, `batch_undo` (eine Zeile), `batch_undo_items` mit `prev_hash`/`new_sidecar_sha256` als
+  `BLOB(32)`, `pending_deletes` = nach Rueckgaengig zu loeschende Batch-`.lumen`). Defaults aus `backend/schemas/default-presets.json` (`include_str!` in `lumen_core::presets`,
+  `default_presets() -> &'static DefaultPresets { version, presets }`, Ruling 14; Werte = `auth.py`, Sync-Test
+  `backend/tests/test_default_presets_sync.py`, `auth.py` unveraendert). Seeding im Writer beim Oeffnen nur fuer neue
+  `versionAdded` (`catalog_meta.presets.defaults_version`), geloeschte Defaults per Tombstone nie wieder, geaenderte nie
+  ueberschrieben, Namenskonflikt „<Name> (Lumen)“. Body-Zustand `Ok`/`Damaged`/`Newer`; beschaedigte Zeilen nur
+  Loeschen und YAML-Export (Rohtext, zum Retten). Dialog `ui/preset_dialog.rs` (Taste `P` im Editor), Schritt-
+  Checkboxen `ui/step_checkboxes.rs`, YAML ueber `lumen-io` (`read_profile`, max 256 KiB, `[presets] last_dir`).
+  **Batch** (`lumen_catalog::batch::apply_batch(tx, ids, preset: PresetId, groups, now)`, Ruling 8, Writer laedt Preset
+  und Basis selbst; Basis ohne Edit `batch_base_without_edit(is_raw, …)` aus `images.format LIKE 'raw:%'`, Ruling 16):
+  alles oder nichts in `BEGIN IMMEDIATE`, kein Klemmen, Fehlertexte „Das Preset gibt es nicht mehr oder es ist
+  beschädigt.“ / „Preset nicht gefunden.“. Rueckgaengig per Toast (8 s) und Menue `builtin.presets.batch_undo`, gueltig
+  bis zur naechsten Edit-Revision/Entfernen eines Bildes (Ruling 19; jede Stelle, die eine `edits`-Zeile loescht,
+  loescht in derselben Tx `batch_undo_items` des Bildes). Status laeuft auf dem Writer (`batch_undo_status`, Ruling 18).
+  `PendingWrites` traegt die Revision, `sidecar_written(id, revision, sig, saved_at)`; veraltete Datei ->
+  `SidecarObsolete { id, photo, sha256 }`, App loescht nur bei gleicher SHA-256 (Ruling 10). Editor-Autosave mit
+  Revision (`upsert_edit` -> `EditStored`/`EditConflict`; Katalog gewinnt, eigener Stand als Undo-Schritt). Server-
+  Vertrag: 12 Endpoint-Faelle `backend/tests/test_batch_vectors.py` (Drift-Gate gegen `lumen-catalog/tests/fixtures/batch_vectors.json`, neu schreiben per `LUMEN_WRITE_BATCH_VECTORS=<pfad>`).
+  **Speicher** (`lumen_raw::alloc`): `configure()` setzt die glibc-mmap-Schwelle fest auf 16 MiB (nur glibc, erste Zeile in
+  `main` von App **und** `lumen-bench`, gleiche Konfiguration fuer Gates und Auslieferung), `trim()` (`malloc_trim(0)`)
+  nach jedem vollen Decode und beim Schliessen von Lupe/Vergleich. **Upload**: unorm16 -> Half per F16C
+  (`lumen_gpu::half`, Laufzeiterkennung avx2+fma+f16c, Rundung zum Ungeraden, bitgleich zur LUT fuer alle 65 536 Werte,
+  LUT als Rueckfall) fuer Proxy, `upload_window`, Vorschaubild, Export-Kachel.
+  **Gates** (`lumen-bench --gate`, Bench-Modul `loupe.rs`, Z6III): `prefetch_render_ms` 40/40, `zoom_tile_ms` (inkl.
+  `measure_tile`) 250/150, `zoom_tile_denoise_ms` 700/350, `sharpness_ms` 150/95, `sharpness_overlay_ms` (Kanten,
+  warmer Einzelpass, GPU-Frame-Gate mit `--retry-red-frames`) 1,7/0,8 (testbox/reference); Bericht
+  `prefetch_render_denoise_ms`, `sharpness_tile_ms`, Overlay-Heatmap. `lumen-bench catalog-batch --gate testbox|reference`
+  (synthetischer Katalog, 1 000 Bilder, Median aus 5, < 1 500 / < 600 ms, `catalog-batch-bench.json`) laeuft in `ci.sh`
+  nach dem N6-Katalog-Gate. `lumen-bench loupe-mem` (VmHWM je Schritt) und `lumen-bench upload-trace DATEI [N]`
+  (Upload-Phasen, Kerntakt) sind Diagnose. `prefetch_render_ms`-Ausreisser waren intel_pstate/HWP-Takteinbruch nach dem
+  GPU-Warten (Umrechnung lief mit ~2 GHz) -> F16C statt EPP-Aenderung.
+  **`LUMEN_DIAG=loupe`** + `LUMEN_DIAG_DIR` (>= 20 Dateien, `scripts/loupe-corpus.sh` -> `~/work/lumen-bench-data/loupe/`,
+  nie tmpfs) ohne Fenster (`diag_loupe.rs`), mit ruhender Editor-Sitzung; schreibt `loupe_cache_ms_p95`,
+  `loupe_live_ms_p95`, `zoom_tile_ms_p95`, `zoom_first_ms`, `sharpness_ms_p95`, `ui_cpu_p95_ms`, `gpu_peak_mb`,
+  `gpu_zoom_delta_mb`, `cpu_peak_mb` (VmHWM ab Lupe, schlechterer aus anderem/gleichem Bild, Ziel < 850). Selbsttest
+  `--selftest-catalog`: neue Schritte `presets_default`, `lupe`, `batch_applied` und Felder `loupe_tile_hash`,
+  `presets_default` (20), `batch_applied` (2), `batch_sidecars` (Windows: `selftest.ps1 -Catalog` + `install.bat` pruefen).
+  Windows `PFLICHT_TESTS` + 25 N7-Binaries (175 gesamt).
 - **Begleitdatei `.lumen`** (`lumen-sidecar`): `<exakter Dateiname>.lumen` neben dem Foto (z. B.
   `DSC_0001.NEF.lumen`), nie `.xmp`. Inhalt = `lumenSidecar: 1`, `writer`, `savedAt`, `image` (`path`, `fileName`,
   `size`, SHA-256-`fingerprint`), `editState` (Web-Edit-State); Schema `schemas/lumen-sidecar.schema.json` (Repo-Wurzel, Builder-Ruling 1,
@@ -809,7 +910,8 @@ GitHub Actions sind abgeschaltet. E2E nicht in der Pipeline (Stack-Compose dauer
 
 ## Aktueller Stand
 
-- **Phase N (Desktop, Rust)**: N8 Export (`lumen-export`, Kachel-Render, Dialog Strg+E, Stapel-Thread) Umsetzung fertig 2026-12-12, Branch `feat/desktop-n8`; voller `ci.sh` 2026-12-12: Desktop/Frontend/Audit/Shellcheck/nginx/Ops gruen (GPU `edit_p95` 8,83 ms im Erstversuch rot, Wiederholung gruen; `export_bg_core_p95` 7,74 ms; testbox `export_ms` 6 310 ms nur Bericht), Backend-Gate: im ci-Lauf wegen kaputter testbox-venv rot, einzeln 685 bestanden; Windows-VM `GESAMT FAILED=0` (144 Testbinaries; `thumb_render::beenden_bei_budget_null` Drop nach 14,1 ms); Zweitmeinung nicht moeglich (Mammouth-Budget und agy-Kontingent leer); offen bei Manuel: Reference-`export_ms` (hart < 3 000 ms, ungemessen), 0,1 %-WARP-Toleranz bestaetigen, Kartenwurzeln nur aus Katalog, Nutzerordner „Export“ ausgeschlossen (E17), Abnahme (Plan Task 11 Schritt 4). N6 Katalog (`lumen-catalog`: SQLite-Katalog, Referenz- und Kamera-Import, Watcher/Abgleich, `.lumen`-Uebernahme, XMP Bewertung/Label, Vorschaubild-Cache mit Hintergrund-Renderer hinter `GpuScheduler`, Bibliothek mit Raster/Liste/Filtern/Auswahl) Umsetzung fertig 2026-12-11 (Tasks 1–23), gemergt 2026-12-11; voller `ci.sh` gruen in 1 von 3 gueltigen Laeufen (2026-12-11, `ci1211e`, ohne Vorbedingung ruhige testbox; dort Warnung G1c `app_start_ms` 2 360 ms > 1 500): die Leistungs-Gates reissen im CI-Einzellauf bei fremder Last weiter (`ci1211` Katalog G3 726 / G3b 106 ms, `ci1211d` GPU `detail_p95` 9,74/9,78 ms auch mit 4C-Wiederholung), testbox-Katalogserie `5a03f94` je Gate gruen (G3 worst 369 ms, G3b 34 ms nach Manuels Entscheidungen 1A/2A/4C/5A und G3b = B/A/A3), aber vom Skript als ganze rot gewertet (Lauf-1-Wiederholung G4 2 753 / G8 731 ms; Je-Gate-Lesart = Builder-Ruling 14, Frage an Manuel); Bench-Treiber scrollte bis `40fc661` mit Sprung-Vorlauf je Frame, neue Serie UNGUELTIG (fremder Slot), 3 Einzellaeufe auf `40fc661` bestanden (G2 6,26–6,29, G3 335–354, G3b 34–37 ms), Windows-VM `GESAMT FAILED=0`, Reference-GPU-Gate gruen; offen: Reference-Katalog-Gate (G3/G3b/G6) bei freiem Speicher auf CachyTop, echte XMP-Dateien, Zweitmeinung (Kontingente leer), Abnahme (Task 24). N5 Detail (Lichterrettung, Schaerfen, lokaler Kontrast 1:1 wie GLSL; Entrauschen neu als Starlet-Wavelet mit Garrote und kantengefuehrter Chroma-Schwelle, drei Regler; Detail-Cache und Entrauschen-Cache als Vorpaesse; Panel „Detail“) Umsetzung fertig 2026-12-05, gemergt 2026-12-11 (#83); Goldens 76 auf anv/lavapipe/radv/DX12-WARP, testbox-Gates gruen (`detail_p95` Marge ~0,45 ms zur 9,6 ms-Grenze), offen bei Manuel: Handabnahme (Plan Task 13). N4 Geometrie und Masken (Crop, Begradigen/Auto, Linse/TCA/Vignette mit Profil-Automatik, 4+4 Masken mit Overlays, Masken-Wirkungs-Textur) Umsetzung fertig 2026-12-03, Branch `feat/desktop-n4`; voller `ci.sh` gruen (inkl. `audit` nach `react-router-dom` 7.18.7 im Branch), testbox-Gates gruen (`edit_p95` Marge zur 8,8 ms-Grenze nur ~0,2-0,5 ms), Reference-Gate gruen; offen bei Manuel: Handabnahme (Plan Task 20 Schritt 3). KI-Masken = eigener Meilenstein nach N9. N3 Editor-UI (`desktop/app/lumen`, `lumen-sidecar`) Umsetzung fertig 2026-12-01, voller `ci.sh` + Reference-Gate gruen; offen bei Manuel: Handabnahme (Plan Task 23 Schritt 3) und F9 im entsperrten eframe-Fenster (bisher nur gesperrte Sitzung). Branch `feat/desktop-n3`. N2 `lumen-raw` + `lumen-gpu` Umsetzung fertig 2026-11-29, testbox-Gate gruen nach F10-Fix (`HslLut`); F8 von Manuel angenommen (Reference-Grenze 1 250 ms), F9 -> N3. N1 `lumen-core` fertig (2026-11-29, Referenzvektoren gruen). N0-Spike fertig (S1 gruen mit offenem Handtest, S2/S4/S5 gruen, S3 gelb: voller Decode Z6III 1,76 s > 1,5 s), Go/No-Go liegt bei Manuel. Branch `feat/desktop-native`.
+- **Phase N (Desktop, Rust)**: N7 Lupe, Vergleich, 1:1-Zoom, Schaerfe-Overlay, Tasten mit Scope, lokale Presets + 20 Defaults, YAML, Batch-Apply mit Rueckgaengig (Branch `feat/desktop-n7`, Plan Tasks 0–18) Umsetzung fertig 2026-12-16; Task 16: `lumen_raw::alloc` (mmap-Schwelle fest 16 MiB, `malloc_trim` nach vollem Decode und beim Schliessen von Lupe/Vergleich, App = Bench), F16C-Upload unorm16 -> Half (bitgleich zur LUT, LUT-Rueckfall), Editor-Sitzung gibt `Full` bei offener Lupe/Vergleich ab, `LUMEN_DIAG=loupe` mit Editor-Sitzung `cpu_peak_mb` 738 (< 850), `lumen-bench upload-trace`, Overlay-Shader optimiert (Kanten 1,67 ms schlechtester von 5), Raster unter Lupe nicht gezeichnet (`ui_cpu_p95_ms` 1,55), Ursache der `prefetch_render_ms`-Ausreisser = intel_pstate-Takteinbruch nach GPU-Warten, neue Gates + `catalog-batch`, neue Selbsttest-Felder; Task 17: Windows-VM `GESAMT FAILED=0` (175 Testbinaries, `PFLICHT_TESTS` + 25 N7-Binaries). Voller `ci.sh` 2026-12-16: Lauf 1 rot nur an GPU-Gate `edit_p95` 8,83/8,85 ms (Erstversuch und 4C-Wiederholung, Grenze 8,8; `make ci` 2 378 bestanden, Katalog-Gates dadurch nicht gelaufen), Wiederholung auf ruhiger testbox **gruen** (`edit_p95` 8,72, `core_p95` 7,80, `detail_p95` 9,35, `prefetch_render_ms` 24,42, `zoom_tile_ms` 128,62, `sharpness_ms` 132,29, `sharpness_overlay_ms` 1,64, Katalog-Gate bestanden, `catalog-batch` 22,54 ms, Frontend 980 + Vektoren, Backend 691); Reference-Gate N7 nicht gelaufen (CachyTop nur 3–4 GB frei, Swap voll). Offen bei Manuel: `sharpness_tile_ms` 53–66 ms gegen Spec < 30 (nur Bericht), `prefetch_render_ms` Marge nur ~5 ms (intel_pstate), `edit_p95` ohne Marge (8,72–8,85 gegen 8,8), Reference-Gate (N7-Gates + `catalog-batch`), Heat-Skala eng, JPEG-Blockkanten im Kanten-Overlay, Abnahme (Task 19). Mammouth-Zweitmeinung ohne Ergebnis (Budget vermutlich leer), ersetzt durch das Mehragenten-Abschluss-Review.
+  N8 Export (`lumen-export`, Kachel-Render, Dialog Strg+E, Stapel-Thread) Umsetzung fertig 2026-12-12, Branch `feat/desktop-n8`; voller `ci.sh` 2026-12-12: Desktop/Frontend/Audit/Shellcheck/nginx/Ops gruen (GPU `edit_p95` 8,83 ms im Erstversuch rot, Wiederholung gruen; `export_bg_core_p95` 7,74 ms; testbox `export_ms` 6 310 ms nur Bericht), Backend-Gate: im ci-Lauf wegen kaputter testbox-venv rot, einzeln 685 bestanden; Windows-VM `GESAMT FAILED=0` (144 Testbinaries; `thumb_render::beenden_bei_budget_null` Drop nach 14,1 ms); Zweitmeinung nicht moeglich (Mammouth-Budget und agy-Kontingent leer); offen bei Manuel: Reference-`export_ms` (hart < 3 000 ms, ungemessen), 0,1 %-WARP-Toleranz bestaetigen, Kartenwurzeln nur aus Katalog, Nutzerordner „Export“ ausgeschlossen (E17), Abnahme (Plan Task 11 Schritt 4). N6 Katalog (`lumen-catalog`: SQLite-Katalog, Referenz- und Kamera-Import, Watcher/Abgleich, `.lumen`-Uebernahme, XMP Bewertung/Label, Vorschaubild-Cache mit Hintergrund-Renderer hinter `GpuScheduler`, Bibliothek mit Raster/Liste/Filtern/Auswahl) Umsetzung fertig 2026-12-11 (Tasks 1–23), gemergt 2026-12-11; voller `ci.sh` gruen in 1 von 3 gueltigen Laeufen (2026-12-11, `ci1211e`, ohne Vorbedingung ruhige testbox; dort Warnung G1c `app_start_ms` 2 360 ms > 1 500): die Leistungs-Gates reissen im CI-Einzellauf bei fremder Last weiter (`ci1211` Katalog G3 726 / G3b 106 ms, `ci1211d` GPU `detail_p95` 9,74/9,78 ms auch mit 4C-Wiederholung), testbox-Katalogserie `5a03f94` je Gate gruen (G3 worst 369 ms, G3b 34 ms nach Manuels Entscheidungen 1A/2A/4C/5A und G3b = B/A/A3), aber vom Skript als ganze rot gewertet (Lauf-1-Wiederholung G4 2 753 / G8 731 ms; Je-Gate-Lesart = Builder-Ruling 14, Frage an Manuel); Bench-Treiber scrollte bis `40fc661` mit Sprung-Vorlauf je Frame, neue Serie UNGUELTIG (fremder Slot), 3 Einzellaeufe auf `40fc661` bestanden (G2 6,26–6,29, G3 335–354, G3b 34–37 ms), Windows-VM `GESAMT FAILED=0`, Reference-GPU-Gate gruen; offen: Reference-Katalog-Gate (G3/G3b/G6) bei freiem Speicher auf CachyTop, echte XMP-Dateien, Zweitmeinung (Kontingente leer), Abnahme (Task 24). N5 Detail (Lichterrettung, Schaerfen, lokaler Kontrast 1:1 wie GLSL; Entrauschen neu als Starlet-Wavelet mit Garrote und kantengefuehrter Chroma-Schwelle, drei Regler; Detail-Cache und Entrauschen-Cache als Vorpaesse; Panel „Detail“) Umsetzung fertig 2026-12-05, gemergt 2026-12-11 (#83); Goldens 76 auf anv/lavapipe/radv/DX12-WARP, testbox-Gates gruen (`detail_p95` Marge ~0,45 ms zur 9,6 ms-Grenze), offen bei Manuel: Handabnahme (Plan Task 13). N4 Geometrie und Masken (Crop, Begradigen/Auto, Linse/TCA/Vignette mit Profil-Automatik, 4+4 Masken mit Overlays, Masken-Wirkungs-Textur) Umsetzung fertig 2026-12-03, Branch `feat/desktop-n4`; voller `ci.sh` gruen (inkl. `audit` nach `react-router-dom` 7.18.7 im Branch), testbox-Gates gruen (`edit_p95` Marge zur 8,8 ms-Grenze nur ~0,2-0,5 ms), Reference-Gate gruen; offen bei Manuel: Handabnahme (Plan Task 20 Schritt 3). KI-Masken = eigener Meilenstein nach N9. N3 Editor-UI (`desktop/app/lumen`, `lumen-sidecar`) Umsetzung fertig 2026-12-01, voller `ci.sh` + Reference-Gate gruen; offen bei Manuel: Handabnahme (Plan Task 23 Schritt 3) und F9 im entsperrten eframe-Fenster (bisher nur gesperrte Sitzung). Branch `feat/desktop-n3`. N2 `lumen-raw` + `lumen-gpu` Umsetzung fertig 2026-11-29, testbox-Gate gruen nach F10-Fix (`HslLut`); F8 von Manuel angenommen (Reference-Grenze 1 250 ms), F9 -> N3. N1 `lumen-core` fertig (2026-11-29, Referenzvektoren gruen). N0-Spike fertig (S1 gruen mit offenem Handtest, S2/S4/S5 gruen, S3 gelb: voller Decode Z6III 1,76 s > 1,5 s), Go/No-Go liegt bei Manuel. Branch `feat/desktop-native`.
 - **Phase H**: H1 Prozessversion 2, H1b 16-bit-RAW/Half-Float-Textur und H2 Lighttable komplett (H2a Vorschaubilder, H2b Raster/Sterne/Labels/Filter, H2c Lupe/Vergleich/Einzeltasten, H2d Zoom 1:1/Listen-Tasten/„Ohne Label"/Filter in der URL).
 - **Phase E komplett**: HSL (E1), Tonkurve (E2), Sharpening + Noise (E3), Face-Detection (E4, opt-in), Auto-Straighten (E5).
 - **Phase F1 komplett**: Preset-Marketplace mit Backend (Migration 005, 7 Endpunkte, Auto-Hide), Frontend (Marketplace-Page, Detail-Modal, PresetDialog-Publish-Toggle, Account-Profil + veroeffentlichte Presets).

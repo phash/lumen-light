@@ -1,6 +1,6 @@
 # Lumen Desktop · N7 Lupe, Vergleich, 1:1-Zoom, Tasten, lokale Presets, YAML, Batch-Apply
 
-Stand: 2026-12-05, Nachtrag Schärfe-Overlay 2026-12-14 · Entwurf · Branch `feat/desktop-n7` (ab `main`;
+Stand: 2026-12-05, Nachtrag Schärfe-Overlay 2026-12-14, Nachtrag N7-Plan 2026-12-16 (Umsetzung) · Entwurf · Branch `feat/desktop-n7` (ab `main`;
 N5, N6 und N8 sind gemergt) · Meilenstein N7 aus `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`
 („Desktop-Spec“, Meilenstein-Tabelle: „Lupe, Vergleich, 1:1-Zoom, Tasten, lokale Presets + 20 Defaults,
 YAML, Batch-Apply“). Grundlagen: N3-Spec `2026-11-30-n3-editor-ui-design.md`, N4-Spec
@@ -1011,7 +1011,7 @@ einer Serie) folgt als eigener Schritt nach N7. Beide Darstellungen, umschaltbar
   Original nicht verfügbar“; Knopf bleibt bedienbar (Zustand gilt für die nächsten Bilder).
 
 **Messverfahren** (Entscheidung des Spec-Autors; Kalibrierwerte legt Plan-Task 1 fest):
-- **Ort**: CPU in `lumen-prepare`, direkt nach der sigma-Schätzung auf `Full` (gleicher Zeitpunkt,
+- **Ort**: CPU auf eigenem Thread `lumen-loupe-sharp` (Nachtrag N7-Plan; ursprünglich „in `lumen-prepare`“), direkt nach der sigma-Schätzung auf `Full` (gleicher Zeitpunkt,
   gleicher Speicher; der dritte Nachbar misst, **bevor** er `Full` verwirft, wie bei sigma). Neue reine
   Funktion `lumen_gpu::sharpness::measure(img: &Rgb16Image, noise: &NoiseModel) -> SharpnessMap`
   (neben `denoise::estimate_noise`, ohne GPU), parallel über Bildstreifen.
@@ -1206,7 +1206,7 @@ Dialog `preset-dialog`, Titel `preset-dialog-title` „Presets“, `preset-close
 Port `Editor.tsx:595-617, 930-948` und `EditorBanners.tsx:51-75`:
 - Nach dem ersten fertigen Render eines geöffneten Bildes (jedes Öffnen, wie Web) liest `logic()` die
   **entwickelte** Ausgabe verkleinert zurück (vorhandener Readback-Weg wie Auto-Begradigen), und
-  `lumen-prepare` rechnet daraus die Statistik (`SuggestionInput::from_stats`, Brennweite aus der
+  der Kurzläufer `lumen-suggest` (Nachtrag N7-Plan; ursprünglich `lumen-prepare`) rechnet daraus die Statistik (`SuggestionInput::from_stats`, Brennweite aus der
   Katalog-Spalte `focal_len` bzw. EXIF, `faceCount = 0`); `suggest_genre` → Genre oder nichts.
   Ergebnis nur, wenn die Generation noch gilt. Grund: das Web rechnet auf dem gerenderten Canvas
   (`Editor.tsx:595-599`, `analyze(c)` → `readDownscaled(canvas)`), also mit Tonwert und Edit; aus dem
@@ -1388,7 +1388,7 @@ Weitere Regeln:
 | Batch: Bild ungültig nach Merge | nichts geschrieben | „Preset-Daten ungültig für Bild <Datei>: <Grund>“ |
 | Batch: Konflikt (Revision) | nichts geschrieben | „Ein Zielbild wurde während des Anwendens geändert oder gelöscht.“ (Web-Text) |
 | Batch: keine Gruppe | Knopf aus | — |
-| Preset-Zeile beschädigt | in der Liste markiert, nur Löschen/Export | „Preset beschädigt – nur Löschen möglich“ |
+| Preset-Zeile beschädigt | in der Liste markiert, nur Löschen/YAML-Export (Rohtext, Daten retten) | „Preset beschädigt – nur Löschen und YAML-Export möglich“ |
 | Preset-Zeile aus neuerer Version (`body_version` zu hoch oder unbekannte Felder im Body) | in der Liste markiert, nur Löschen/Export | „Preset stammt aus einer neueren Lumen-Version“ |
 | Editor-Autosave meldet `EditConflict` | Katalogstand übernommen, eigener Stand als Undo-Schritt | „Bearbeitung wurde in der Bibliothek geändert – neu geladen (Rückgängig stellt deine Version wieder her).“ |
 | Suggestion-Preset fehlt | Fehlerbanner | Web-Text (oben) |
@@ -1793,6 +1793,141 @@ Entscheidet der Builder und trägt es im N7-Ledger ein:
 9. App: Batch-Dialog, Toast, Rückgängig (O3 = b, inkl. `batch_undo`-Tabellen aus Migration 002),
    Editor-Abzeichen „Vorschau“ + `builtin.view.loupe_1to1` (O4 = a).
 10. `LUMEN_DIAG=loupe`, Windows-Check, Selbsttest-Schritt, Abnahme.
+
+## Nachtrag N7-Plan (Umsetzung, 2026-12-16)
+
+Was die Umsetzung (Plan `docs/superpowers/plans/2026-12-05-n7-loupe-presets.md`, Ledger
+`docs/superpowers/plans/2026-12-05-n7-ledger.md`) gegenüber dieser Spec festgelegt oder geändert hat. Bei
+Widerspruch gilt dieser Nachtrag.
+
+### Builder-Rulings 1–20 (Plan, Manuel kann überstimmen)
+
+1. **Enter in der Bibliothek ist immer aktiv** und öffnet die Lupe (`builtin.library.loupe_open`), auch bei
+   ausgeschalteten Einzeltasten. In N6 lief Enter noch durch die Einzeltasten-Sperre (N6 A56, Tastentabelle);
+   die Behauptung dieser Spec, das sei schon N6-Regel, stimmte nicht. N7 hebt die Sperre auf (Test
+   `enter_immer_auch_ohne_einzeltasten`).
+2. Der Tasten-Ereignistyp heißt weiter **`KeyEvent`** (`editor/keys.rs`), nicht `KeyInput` (das ist der
+   DOM-Typ des Orakels `library::keys`).
+3. `scope` ist eine Menge: `Binding.scopes: ScopeSet` (Bitmaske `GLOBAL|EDITOR|LIBRARY|LOUPE|COMPARE`) statt
+   Doppelzeilen.
+4. `lumen-loupe-open` (Decode) und `lumen-loupe-prep` (Upload, sigma, Kachel-Schnitt, Neuaufbau der Editor-GPU)
+   sind eigene Threads, keine Plätze im N3-Loader; `Loader`/`prepare_tx` bleiben privat.
+5. Kachel-Upload wie N2: Fenster als eigenes `Rgb16Image` aus `Full` bzw. seit Task 16 per
+   `SourceTexture::upload_window` in 4-MiB-Streifen ohne Ausschnitt-Kopie; `PrepareJob::Tile { generation, full,
+   r: RenderRef, thresholds }`; `PrepareJob::Proxy.proxy` ist `Arc<Rgb16Image>`.
+6. Renderer-Slots `RenderSlot { Editor, Loupe(u8), Tile }`, ein `Developer`, Freigabe je Quelle über
+   `Developer::evict_source(source_id)`.
+7. **Entfallen** (Rebase auf N8): kein eigener Kachel-Pfad für sigma, `render_uncached_ref` nimmt die
+   Entrauschen-Stufen aus `RenderRef.src_size`.
+8. **`apply_batch(ids, preset: PresetId, groups)`** statt `apply_batch(…, base_for: impl Fn)`: der Writer lädt
+   Preset und Basis selbst (Closures können nicht an den Writer-Thread).
+9. Katalog-API asynchron wie N6 (`req: u64`, Antworten als `CatalogEvent`); testbar sind die synchronen
+   Kernfunktionen auf `Connection`/`Transaction`.
+10. **`sidecar_written` kennt die Revision**: `PendingWrites { sidecar: Vec<(ImageId, PathBuf, ImageEditState,
+    i64)> }`, `Catalog::sidecar_written(id, revision, sig, saved_at)`; veraltete Datei → `CatalogEvent::
+    SidecarObsolete { id, photo, sha256 }`, die App löscht sie nur bei gleicher SHA-256 und erst bei ruhendem
+    Autosave (vorgemerkt in `pending_deletes`); passende Revision mit Undo-Datensatz setzt `new_sidecar_sha256`.
+11. Grenzregel Task 1: Grenze = max(Vorschlag, schlechtester p95 aufgerundet – **unter 5 ms auf 0,1 ms**, ab 5 ms
+    auf 5 ms), höchstens Vorschlag × 1,25, sonst Stop.
+12. `batch_apply_1000_ms` erst in Task 16 gemessen (braucht Migration 002), gleiche Regel.
+13. `catalog-batch` ist ein `lumen-bench`-Unterkommando; `ci.sh` ruft es nach dem N6-Katalog-Gate.
+14. **`DefaultPresets` mit Version**: `default_presets() -> &'static DefaultPresets { version, presets }`,
+    Felder `String`, einmal per `OnceLock` aus der JSON; `DefaultPresets::from_json` für Tests.
+15. **Zoom fehlender Bilder**: fehlende/offline Bilder mit Cache-Bild (400/1600/Kamera-Vorschau) lassen sich
+    zoomen, hochskaliert mit „Datei fehlt – 1:1 der Vorschau“ bzw. „Original nicht verfügbar – 1:1 der
+    Vorschau“, kein Decode; ohne Bild „Keine Vorschau zum Zoomen“.
+16. **`is_raw` statt Formatstring**: `default_edit_state(is_raw, …)`, `batch_base_without_edit(is_raw, …)`;
+    App aus `SourceFormat::Raw(_)`, Writer aus `images.format LIKE 'raw:%'` (`NULL` = nicht RAW).
+17. **Esc-Stapel** `escape_step(&EscInput) -> EscStep`: ClosePopup → ClosePanel → LeaveZoom → CloseOverlay
+    (Lupe, Vergleich, Preset-/Batch-Dialog) → CloseModal → EndPicker → LeaveCrop → ClearSelection → Nothing;
+    einzige Esc-Regel in `app.rs`/`input.rs`.
+18. Batch-Rückgängig-Status läuft auf dem Writer (`batch_undo_status`, prüft und löscht einen ungültigen
+    Datensatz in einer Transaktion).
+19. Gültigkeit des Rückgängig-Datensatzes: ungültig bei `edits.revision ≠ new_revision`, fehlender `edits`-Zeile
+    oder falscher Item-Zahl; jede Stelle, die eine `edits`-Zeile löscht (heute `HashVerdict::Drop`), löscht in
+    derselben Transaktion `batch_undo_items` des Bildes.
+20. Kein Debug-Schalter für die Default-JSON; „Test-JSON `version: 2`“ deckt der Test
+    `geaendertes_default_bleibt_bei_version_2` ab.
+
+### Weitere Abweichungen und Festlegungen
+
+- **Zoom über die N8-Naht statt `ViewWindow`**: Kachel = `RenderRef { src_size, window: source_window(…),
+  out_size, out_tile }` + `Developer::render_uncached_ref`; der Abschnitt „lumen-gpu im Detail: Quellausschnitt
+  (`ViewWindow`)“ ist damit überholt. Kachelplan `lumen_core::editor::view_window::zoom_tile_plan`.
+- **testbox-Ordner** `~/work/lumen-n6` statt `~/work/lumen-n7`.
+- **Lupe liest Edits über `Catalog::read_edit`** → `CatalogEvent::EditRead` auf `lumen-catalog-read`; N6
+  `load_edit` bleibt für den Editor.
+- **`request_thumb_slot`** statt `Target::Thumb` (Vorschaubild auffrischen aus einem Platz).
+- **`batch_undo_items.prev_hash` / `new_sidecar_sha256` als `BLOB(32)`** (wie `edits.edit_hash`), `presets.id`
+  mit AUTOINCREMENT (N6 A66, nie wiederverwendet).
+- **Contract-Vektoren** = 12 Endpoint-Fälle in `backend/tests/test_batch_vectors.py` (echter
+  `POST /presets/{id}/apply`), gegen `desktop/crates/lumen-catalog/tests/fixtures/batch_vectors.json` (Drift-Gate in
+  `ci.sh`), statt „dieselben Eingaben wie `backend/tests`“.
+- **Threads**: Schärfemessung läuft auf eigenem Thread **`lumen-loupe-sharp`**, nicht „CPU in `lumen-prepare`“
+  (Abschnitt „Messverfahren“); die Smart-Suggestion-Statistik rechnet der Kurzläufer **`lumen-suggest`** aus einem
+  eigenen Readback-Puffer (`request_stats_readback`), nicht `lumen-prepare` (Auto-Ton/Pipette teilen sonst einen
+  Puffer). Schneiden/sigma der Lupe laufen auf `lumen-loupe-prep`. `lumen-trim` (Kurzläufer) gibt beim Schließen von
+  Lupe/Vergleich Speicher an das System zurück.
+- **Beschädigte Preset-Zeile**: Löschen **und YAML-Export** (Rohtext) sind erlaubt, um die Daten zu retten; Text
+  „Preset beschädigt – nur Löschen und YAML-Export möglich“ (Tabelle „Fehlerbehandlung“ angepasst).
+- **Neue Texte** Batch: „Das Preset gibt es nicht mehr oder es ist beschädigt.“ und „Preset nicht gefunden.“
+  (Manuel 2026-12-05).
+- **Neuer Hilfe-Abschnitt „Vergleich“** (neben „Bibliothek“ und „Editor“, Test-IDs `shortcut-section-*`).
+
+### Schärfe-Overlay: Kalibrierung und Abweichungen
+
+- Konstanten (Task 1, Korpus): `K_EDGE` = 7,0 (gepooltes reines Rauschen auf ISO-12800-Niveau 0,011–0,019 %),
+  `SIGMA_FLOOR` = 1,0 8-Bit-sRGB-Stufe (je Klassenmitte linearisiert), `MIN_EDGE_FRACTION` = 0,02, `HEAT_LO` = 3,1,
+  `HEAT_HI` = 5,0 (Heat-Median Z6III 4,99, Z6III mit Gauß σ 2 3,13), Block 64 px, `SOBEL_NOISE_GAIN` =
+  sqrt(6(4 − π)) ≈ 2,2695. Testdateien scharf `Nikon_Z6III_lossless.NEF`, unscharf `Nikon_1_S2_portrait.NEF`.
+  Die Heat-Skala ist eng (viele Korpusbilder unter `HEAT_LO`), Alternative Blockperzentile liegt bei Manuel.
+- Kantenmaske `R8`: 0 nichts, `EDGE_RAND` 1 = dunkler 1-px-Rand (auf der CPU vorgerechnet, Manuel 2026-12-15),
+  2..=255 Stärke; der Kanten-Pass liest einen Texel.
+- Signaturen: `measure(img, noise, edges_long_edge)` statt `measure(img, noise)`, `heat: Vec<f32>` statt
+  `Vec<f16>`; Kachelmaske `measure_tile(img, window, &Thresholds)`.
+- **Blättern mit Overlay = 0 Overlay-Pässe**: das Overlay entsteht beim Vorab-Entwickeln des Nachbarn (strenger
+  als „Texturtausch + ein Overlay-Pass“).
+- JPEG-Testquelle (`jpeg_nur_kanten`) wird aus einem Korpus-RAW (`Nikon_D7100.NEF`, Q90) erzeugt, der Korpus hat
+  kein JPEG. Bei glatten JPEG-Quellen zeigt das Kanten-Overlay Blockkanten (Hinweis an Manuel).
+- Parität Kachel gegen Ausschnitt nach N8-Regel (Anteil Werte > 1/255, Naht je Kachelkante), nicht „max 1/255“.
+- `zoom_tile_ms` enthält `measure_tile`; `sharpness_tile_ms` wird getrennt nur berichtet.
+
+### Gemessene Grenzen (Task 1, Ruling 11; Manuel 2026-12-15)
+
+| Gate | testbox | reference |
+|---|---|---|
+| `prefetch_render_ms` | 40 (Vorschlag 25, Manuel angehoben) | 40 (Vorschlag 12, Manuel angehoben) |
+| `zoom_tile_ms` | 250 | 150 (über Vorschlag 120) |
+| `zoom_tile_denoise_ms` | 700 | 350 |
+| `sharpness_ms` | 150 | 95 (über Vorschlag 80) |
+| `sharpness_overlay_ms` (Kanten, warmer Einzelpass nach Vorarbeit) | 1,7 (über Vorschlag 1,5) | 0,8 |
+| `sharpness_tile_ms` | Bericht (Manuel 3b; Spec-Wert 30 passt nicht zur Messung, testbox 53–55 ms) | Bericht |
+| `batch_apply_1000_ms` (`catalog-batch`) | 1 500 | 600 |
+| `ZOOM_PEAK_MB` (GPU-Delta ab Lupe) | 607 | 607 |
+
+### Umsetzung Task 16 (Messung, Speicher, Upload)
+
+- **Allokator** `lumen_raw::alloc`: `configure()` setzt die glibc-mmap-Schwelle fest auf 16 MiB (nur glibc) als erste
+  Zeile in `main` von App **und** `lumen-bench` (Gates messen die ausgelieferte Konfiguration); `trim()`
+  (`malloc_trim(0)`) nach jedem vollen Decode und beim Schließen von Lupe/Vergleich. Ursache war der dynamische
+  Anstieg der mmap-/Trim-Schwelle, der 1–32-MB-Puffer in den Arenen hielt.
+- **Editor-Sitzung gibt `Full` ab**, solange Lupe oder Vergleich offen sind (Budget-Tabelle „Lupe“ ergibt 850 MB nur
+  ohne Sitzungs-`Full`); Übergabe an die Lupe ohne Kopie, zurück dasselbe `Arc` oder Neu-Decode im Hintergrund.
+  `LUMEN_DIAG=loupe` mit ruhender Editor-Sitzung: `cpu_peak_mb` 738 MB (< 850).
+- **Upload unorm16 → Half per F16C** (Laufzeiterkennung, Rundung zum Ungeraden, bitgleich zur LUT für alle 65 536
+  Werte, LUT als Rückfall). Ursache der `prefetch_render_ms`-Ausreißer: intel_pstate/HWP senkt den Kerntakt nach dem
+  GPU-Warten auf ~2 GHz (Umrechnung 21–23 statt 7,5 ms); Werkzeug `lumen-bench upload-trace`.
+- **Overlay-Pass** optimiert (Ausgabetextur je Platz wiederverwendet, Bindungsgruppen gecacht, Heatmap ohne Division):
+  testbox Kanten 1,67 ms schlechtester von 5 (Grenze 1,7).
+- **Raster/Liste** werden unter offener Lupe/Vergleich nicht gezeichnet (`ui_cpu_p95_ms` 4,45 → 1,55 ms).
+- Neue Diagnose `lumen-bench loupe-mem`; Selbsttest `--selftest-catalog` mit Schritten `presets_default`, `lupe`,
+  `batch_applied` und Feldern `loupe_tile_hash`, `presets_default`, `batch_applied`, `batch_sidecars`.
+- Windows (Task 17): 175 Testbinaries, `PFLICHT_TESTS` um 25 N7-Binaries erweitert, `GESAMT FAILED=0`.
+
+### Zweitmeinung
+
+Mammouth `mm-zweit` (Task 18): kein Ergebnis (Budget vermutlich leer), abgebrochen; ersetzt durch das
+Mehragenten-Abschluss-Review (Ledger Task 18).
 
 ## Anhang A · Default-Presets (Werte aus `backend/app/auth.py:39-245`)
 
