@@ -46,6 +46,10 @@ pub const CIVIDIS: [[f32; 3]; 3] = [
 ];
 /// Format der Overlay-Textur (sRGB-kodierte Werte wie die Develop-Ausgabe).
 pub const OVERLAY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+/// Nutzung der Overlay-Textur (Ziel, Anzeige, Readback in Tests).
+pub const OVERLAY_USAGE: wgpu::TextureUsages = wgpu::TextureUsages::RENDER_ATTACHMENT
+    .union(wgpu::TextureUsages::TEXTURE_BINDING)
+    .union(wgpu::TextureUsages::COPY_SRC);
 /// Label von Pipeline und Pass.
 pub const OVERLAY_LABEL: &str = "sharpness-overlay";
 /// Vorhergesagte GPU-Zeit je Ausgabepixel (Task 1: 1,64 ms auf 2560x1706,
@@ -61,7 +65,7 @@ pub enum OverlayMode {
     Heatmap,
 }
 
-/// Uniform des Overlays (`struct Ov`, Bindung 10), 32 Byte.
+/// Uniform des Overlays (`struct Ov`, Bindung 10), 48 Byte.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub(crate) struct OvUniform {
@@ -75,9 +79,14 @@ pub(crate) struct OvUniform {
     /// 1 / Blockgroesse.
     pub inv_block: f32,
     pub _reserve: f32,
+    /// Groesste Kanten-Texel-Koordinate (`edges_size - 1`); ersetzt
+    /// `textureDimensions` im Shader (Optimierungsrunde Task 16).
+    pub edges_max: [f32; 2],
+    /// 1 / Heatmap-Texturgroesse (ebenso).
+    pub heat_inv_size: [f32; 2],
 }
 
-const _: () = assert!(std::mem::size_of::<OvUniform>() == 32);
+const _: () = assert!(std::mem::size_of::<OvUniform>() == 48);
 
 /// Messung einer Lupe als Texturen (siehe Modulkommentar).
 #[derive(Debug, Clone)]
@@ -254,6 +263,11 @@ impl SharpnessTextures {
             edge_scale: [(ew / w) as f32, (eh / h) as f32],
             inv_block: (1.0 / b) as f32,
             _reserve: 0.0,
+            edges_max: [(ew - 1.0) as f32, (eh - 1.0) as f32],
+            heat_inv_size: [
+                (1.0 / f64::from(self.heat.width())) as f32,
+                (1.0 / f64::from(self.heat.height())) as f32,
+            ],
         }
     }
 }

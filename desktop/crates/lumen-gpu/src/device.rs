@@ -176,54 +176,116 @@ impl SourceTexture {
                 got: img.data.len(),
             });
         }
-        let lut = unorm16_half_lut();
-        let mut rgba = Vec::with_capacity(w * h * 4);
-        for px in img.data.as_chunks::<3>().0 {
-            rgba.extend_from_slice(&[
-                lut[px[0] as usize],
-                lut[px[1] as usize],
-                lut[px[2] as usize],
-                HALF_ONE,
-            ]);
+        Ok(hochladen(gpu, img, [0, 0, img.width, img.height]))
+    }
+
+    /// Wie `upload` des Ausschnitts `f` (x, y, w, h) von `img`, aber ohne
+    /// Zwischenkopie: liest die Zeilen direkt aus `img` (N7 Task 16,
+    /// Optimierungsrunde: Zoom-Kachel ohne 50-MB-Ausschnitt). Leeres oder
+    /// nicht ganz in `img` liegendes Fenster = `EmptyImage` bzw. `BadLength`.
+    pub fn upload_window(
+        gpu: &Gpu,
+        img: &Rgb16Image,
+        f: [u32; 4],
+    ) -> Result<SourceTexture, GpuError> {
+        gpu.check_lost()?;
+        if f[2] == 0 || f[3] == 0 {
+            return Err(GpuError::EmptyImage);
         }
-        let size = wgpu::Extent3d {
-            width: img.width,
-            height: img.height,
-            depth_or_array_layers: 1,
-        };
-        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("lumen-source"),
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
+        let max = gpu.limits.max_texture_dimension_2d;
+        if f[2] > max || f[3] > max {
+            return Err(GpuError::TextureTooLarge {
+                width: f[2],
+                height: f[3],
+                max,
+            });
+        }
+        let expected = img.width as usize * img.height as usize * 3;
+        let innen = u64::from(f[0]) + u64::from(f[2]) <= u64::from(img.width)
+            && u64::from(f[1]) + u64::from(f[3]) <= u64::from(img.height);
+        if !innen || img.data.len() != expected {
+            return Err(GpuError::BadLength {
+                expected,
+                got: img.data.len(),
+            });
+        }
+        Ok(hochladen(gpu, img, f))
+    }
+}
+
+/// Bytes je Upload-Streifen (Half-RGBA auf der CPU): haelt den
+/// Umrechnungspuffer klein statt ein Half-Bild in voller Groesse (N7 Task 16).
+const UPLOAD_STREIFEN_BYTES: usize = 4 << 20;
+
+/// Legt die Textur fuer das (gepruefte) Fenster `f` von `img` an und laedt
+/// es streifenweise hoch (unorm16 -> Half per LUT, Alpha 1).
+fn hochladen(gpu: &Gpu, img: &Rgb16Image, f: [u32; 4]) -> SourceTexture {
+    let size = wgpu::Extent3d {
+        width: f[2],
+        height: f[3],
+        depth_or_array_layers: 1,
+    };
+    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("lumen-source"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let lut = unorm16_half_lut();
+    let (x0, breite, w) = (f[0] as usize, img.width as usize, f[2] as usize);
+    let zeilen = (UPLOAD_STREIFEN_BYTES / (w * 8)).max(1);
+    let mut rgba: Vec<u16> = Vec::with_capacity(zeilen.min(f[3] as usize) * w * 4);
+    let mut y = 0usize;
+    while y < f[3] as usize {
+        let n = zeilen.min(f[3] as usize - y);
+        rgba.clear();
+        for z in 0..n {
+            let s = ((f[1] as usize + y + z) * breite + x0) * 3;
+            for px in img.data[s..s + w * 3].as_chunks::<3>().0 {
+                rgba.extend_from_slice(&[
+                    lut[px[0] as usize],
+                    lut[px[1] as usize],
+                    lut[px[2] as usize],
+                    HALF_ONE,
+                ]);
+            }
+        }
         gpu.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &texture,
                 mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
+                origin: wgpu::Origin3d {
+                    x: 0,
+                    y: y as u32,
+                    z: 0,
+                },
                 aspect: wgpu::TextureAspect::All,
             },
             bytemuck::cast_slice(&rgba),
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(img.width * 8),
-                rows_per_image: Some(img.height),
+                bytes_per_row: Some(f[2] * 8),
+                rows_per_image: Some(n as u32),
             },
-            size,
+            wgpu::Extent3d {
+                width: f[2],
+                height: n as u32,
+                depth_or_array_layers: 1,
+            },
         );
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        Ok(SourceTexture {
-            id: NAECHSTE_QUELLE.fetch_add(1, Ordering::Relaxed),
-            texture,
-            view,
-            width: img.width,
-            height: img.height,
-        })
+        y += n;
+    }
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    SourceTexture {
+        id: NAECHSTE_QUELLE.fetch_add(1, Ordering::Relaxed),
+        texture,
+        view,
+        width: f[2],
+        height: f[3],
     }
 }
 

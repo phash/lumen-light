@@ -38,6 +38,10 @@ struct Ov {
   edge_scale: vec2<f32>,
   inv_block: f32,
   _reserve: f32,
+  // edges_size - 1 und 1 / Heatmap-Groesse: ersetzen textureDimensions je
+  // Pixel (Optimierungsrunde N7 Task 16).
+  edges_max: vec2<f32>,
+  heat_inv_size: vec2<f32>,
 }
 @group(0) @binding(10) var<uniform> ov: Ov;
 @group(0) @binding(11) var edges: texture_2d<f32>;
@@ -55,9 +59,8 @@ fn fs_edges(vin: VsOut) -> @location(0) vec4<f32> {
     return vec4<f32>(0.0);
   }
   let px = floor(uv * ov.src_px);
-  let dim = vec2<i32>(textureDimensions(edges));
   let e = floor((px - ov.edge_origin) * ov.edge_scale);
-  let p = clamp(vec2<i32>(e), vec2<i32>(0), dim - 1);
+  let p = vec2<i32>(clamp(e, vec2<f32>(0.0), ov.edges_max));
   let c = u32(round(textureLoad(edges, p, 0).r * 255.0));
   if (c < OV_EDGE_RAND) {
     return vec4<f32>(0.0);
@@ -69,14 +72,19 @@ fn fs_edges(vin: VsOut) -> @location(0) vec4<f32> {
   return vec4<f32>(OV_EDGE_RGB * a, a);
 }
 
-// Farbskala „cividis“ (stueckweise linear durch drei Stuetzpunkte,
-// OV_CIVIDIS_*), t in 0..1.
-fn cividis(t: f32) -> vec3<f32> {
-  if (t < 0.5) {
-    return mix(OV_CIVIDIS_0, OV_CIVIDIS_1, t * 2.0);
-  }
-  return mix(OV_CIVIDIS_1, OV_CIVIDIS_2, t * 2.0 - 1.0);
-}
+// Heatmap (Optimierungsrunde N7 Task 16): dieselbe Abbildung wie
+//   t = clamp(r / g, 0, 1), c = cividis(t) (stueckweise linear),
+//   rgb = c * HEAT_ALPHA * g + GRAU * (1 - g), a = HEAT_ALPHA * g + GRAU_A * (1 - g)
+// algebraisch umgestellt, ohne Division und ohne Verzweigung:
+//   g * t = clamp(r, 0, g), Abschnitt t < 0.5 <=> r < 0.5 * g,
+//   rgb = GRAU + g * P + (g * t) * Q mit P, Q je Abschnitt (Konstanten),
+//   bei g = 0 exakt GRAU wie das fruehere fruehe return.
+// Auf UHD 630 ist der Pass ALU-gebunden: Heatmap 1,86 -> 1,48 ms (Ledger Task 16).
+const OV_GRAU_RGB: vec3<f32> = vec3<f32>(OV_GRAY * OV_GRAY_ALPHA);
+const OV_HP_LO: vec3<f32> = OV_CIVIDIS_0 * OV_HEAT_ALPHA - OV_GRAU_RGB;
+const OV_HQ_LO: vec3<f32> = 2.0 * OV_HEAT_ALPHA * (OV_CIVIDIS_1 - OV_CIVIDIS_0);
+const OV_HP_HI: vec3<f32> = (2.0 * OV_CIVIDIS_1 - OV_CIVIDIS_2) * OV_HEAT_ALPHA - OV_GRAU_RGB;
+const OV_HQ_HI: vec3<f32> = 2.0 * OV_HEAT_ALPHA * (OV_CIVIDIS_2 - OV_CIVIDIS_1);
 
 @fragment
 fn fs_heat(vin: VsOut) -> @location(0) vec4<f32> {
@@ -88,13 +96,13 @@ fn fs_heat(vin: VsOut) -> @location(0) vec4<f32> {
   // k + 0.5), dann Textur-UV. Eingerastet wie die Kanten: Kachel und Ganzes
   // bei Identitaet bitgleich.
   let pos = (floor(uv * ov.src_px) + 0.5) * ov.inv_block;
-  let rg = textureSampleLevel(heat, src_sampler, pos / vec2<f32>(textureDimensions(heat)), 0.0).rg;
+  let rg = textureSampleLevel(heat, src_sampler, pos * ov.heat_inv_size, 0.0).rg;
   // Half-Interpolation kann knapp ueber 1 bzw. r knapp ueber g liefern.
-  let gueltig = min(rg.g, 1.0);
-  let grau = vec4<f32>(vec3<f32>(OV_GRAY * OV_GRAY_ALPHA), OV_GRAY_ALPHA);
-  if (gueltig <= 0.0) {
-    return grau;
-  }
-  let farbe = vec4<f32>(cividis(clamp(rg.r / gueltig, 0.0, 1.0)) * OV_HEAT_ALPHA, OV_HEAT_ALPHA);
-  return farbe * gueltig + grau * (1.0 - gueltig);
+  let g = clamp(rg.g, 0.0, 1.0);
+  let gt = clamp(rg.r, 0.0, g);
+  let unten = rg.r < 0.5 * g;
+  let p = select(OV_HP_HI, OV_HP_LO, unten);
+  let q = select(OV_HQ_HI, OV_HQ_LO, unten);
+  let a = OV_GRAY_ALPHA + g * (OV_HEAT_ALPHA - OV_GRAY_ALPHA);
+  return vec4<f32>(OV_GRAU_RGB + g * p + gt * q, a);
 }

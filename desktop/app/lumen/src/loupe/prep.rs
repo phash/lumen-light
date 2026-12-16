@@ -7,6 +7,7 @@
 //! damit ein Fehler der Messung nicht als GPU-Fehler zaehlt.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
 
@@ -33,6 +34,9 @@ pub struct LoupePrep<P> {
     tx_sharp: Option<Sender<LoupePrepJob>>,
     rx: Receiver<LoupePrepResult<P>>,
     threads: Vec<JoinHandle<()>>,
+    /// Gestellte, noch nicht fertige Auftraege je Thread (`prep`, `sharp`;
+    /// Diagnose Speicher, Optimierungsrunde N7 Task 16).
+    pending: [Arc<AtomicUsize>; 2],
 }
 
 fn arbeiter<P: Send + 'static>(
@@ -40,6 +44,7 @@ fn arbeiter<P: Send + 'static>(
     preparer: Preparer<P>,
     results: Sender<LoupePrepResult<P>>,
     waker: Waker,
+    pending: Arc<AtomicUsize>,
 ) -> Option<(Sender<LoupePrepJob>, JoinHandle<()>)> {
     let (tx, jobs) = channel::<LoupePrepJob>();
     let thread = std::thread::Builder::new()
@@ -48,6 +53,7 @@ fn arbeiter<P: Send + 'static>(
             for j in jobs {
                 let kind = j.job.kind();
                 let r = preparer(j.job);
+                pending.fetch_sub(1, Ordering::Relaxed);
                 if results.send((j.slot, j.generation, kind, r)).is_err() {
                     return;
                 }
@@ -67,17 +73,26 @@ impl<P: Send + 'static> LoupePrep<P> {
     pub fn new(preparer: Preparer<P>, waker: Waker) -> LoupePrep<P> {
         let (results, rx) = channel::<LoupePrepResult<P>>();
         let mut threads = Vec::new();
+        let pending = [Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))];
         let tx = arbeiter(
             "lumen-loupe-prep",
             Arc::clone(&preparer),
             results.clone(),
             Arc::clone(&waker),
+            Arc::clone(&pending[0]),
         )
         .map(|(tx, h)| {
             threads.push(h);
             tx
         });
-        let tx_sharp = arbeiter("lumen-loupe-sharp", preparer, results, waker).map(|(tx, h)| {
+        let tx_sharp = arbeiter(
+            "lumen-loupe-sharp",
+            preparer,
+            results,
+            waker,
+            Arc::clone(&pending[1]),
+        )
+        .map(|(tx, h)| {
             threads.push(h);
             tx
         });
@@ -86,21 +101,32 @@ impl<P: Send + 'static> LoupePrep<P> {
             tx_sharp,
             rx,
             threads,
+            pending,
         }
+    }
+
+    /// Gestellte, noch nicht fertige Auftraege (`lumen-loupe-prep`,
+    /// `lumen-loupe-sharp`).
+    pub fn pending(&self) -> [usize; 2] {
+        self.pending.each_ref().map(|p| p.load(Ordering::Relaxed))
     }
 
     /// Auftrag stellen (Messung auf `lumen-loupe-sharp`, alles andere auf
     /// `lumen-loupe-prep`); ohne Thread kommt das Ergebnis sofort als Fehler.
     pub fn send(&self, j: LoupePrepJob) -> Result<(), RenderError> {
-        let (tx, name) = if j.job.kind() == PreparedKind::Sharpness {
-            (&self.tx_sharp, "lumen-loupe-sharp")
+        let (tx, name, zaehler) = if j.job.kind() == PreparedKind::Sharpness {
+            (&self.tx_sharp, "lumen-loupe-sharp", &self.pending[1])
         } else {
-            (&self.tx, "lumen-loupe-prep")
+            (&self.tx, "lumen-loupe-prep", &self.pending[0])
         };
-        match tx {
-            Some(tx) => tx.send(j).map_err(|_| RenderError::gpu(name)),
-            None => Err(RenderError::gpu(name)),
-        }
+        let Some(tx) = tx else {
+            return Err(RenderError::gpu(name));
+        };
+        zaehler.fetch_add(1, Ordering::Relaxed);
+        tx.send(j).map_err(|_| {
+            zaehler.fetch_sub(1, Ordering::Relaxed);
+            RenderError::gpu(name)
+        })
     }
 
     /// Fertige Ergebnisse (nur `logic()`).

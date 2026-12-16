@@ -169,9 +169,8 @@ pub enum PrepareJob {
         generation: u64,
         image: Arc<Rgb16Image>,
     },
-    /// Zoom-Kachel der Lupe (N7 Ruling 5, C-M7): `r.window` wird als eigenes
-    /// `Rgb16Image` aus `full` geschnitten und ueber `SourceTexture::upload`
-    /// hochgeladen; `render_slot(RenderSlot::Tile, …)` liest `r` aus dem
+    /// Zoom-Kachel der Lupe (N7 Ruling 5, C-M7): `r.window` wird direkt aus
+    /// `full` per `SourceTexture::upload_window` hochgeladen (Task 16); `render_slot(RenderSlot::Tile, …)` liest `r` aus dem
     /// installierten Platz. `thresholds` = `Some` nur bei aktivem
     /// Schaerfe-Overlay: dann misst der Auftrag zusaetzlich die Kanten in
     /// voller Aufloesung fuer `r.window` (`measure_tile`, Task 7c).
@@ -960,6 +959,9 @@ impl WgpuRenderer {
         };
         // Kachel-Maske: schon Textur (Preparer), hier nur Verweise.
         let kanten = satz.tile_edges.clone();
+        // Vorhandene Overlay-Textur des Platzes wiederverwenden (gleiche
+        // Groesse; N7 Task 16, Optimierungsrunde).
+        let alt = satz.overlay.as_ref().map(|z| z.texture.clone());
         let ganz = self.messung_texturen(s, map)?;
         let tex = match (&kanten, s) {
             (Some(k), RenderSlot::Tile) => ganz.with_tile(k)?,
@@ -968,12 +970,18 @@ impl WgpuRenderer {
         let gpu = &self.gpu;
         let oom = gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let validation = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let ergebnis =
-            self.developer
-                .render_sharpness_overlay(gpu, &tex, p, r, mode, &mut |cmd, _| {
-                    gpu.queue.submit([cmd]);
-                    None
-                });
+        let ergebnis = self.developer.render_sharpness_overlay_into(
+            gpu,
+            &tex,
+            p,
+            r,
+            mode,
+            alt.as_ref(),
+            &mut |cmd, _| {
+                gpu.queue.submit([cmd]);
+                None
+            },
+        );
         let fehler_validation = pollster::block_on(validation.pop());
         let fehler_oom = pollster::block_on(oom.pop());
         if let Some(e) = fehler_oom {
@@ -983,10 +991,14 @@ impl WgpuRenderer {
             return Err(RenderError::gpu(e));
         }
         let texture = ergebnis?;
+        let alt_id = self.slots.get(&s).and_then(|x| x.overlay_id);
+        if alt_id.is_some() && alt.as_ref() == Some(&texture) {
+            // Gleiche Textur: egui zeigt sie schon an.
+            return Ok(());
+        }
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let size = [texture.width(), texture.height()];
         let filter = s.filter();
-        let alt_id = self.slots.get(&s).and_then(|x| x.overlay_id);
         let id = match alt_id {
             Some(id) => {
                 self.egui.write().update_egui_texture_from_wgpu_texture(
@@ -1360,8 +1372,9 @@ fn vorbereiten_ohne_bereich(gpu: &Gpu, job: PrepareJob) -> Result<WgpuPrepared, 
                 ))
                 .into());
             }
-            let teil = ausschnitt(&full, r.window);
-            let source = SourceTexture::upload(gpu, &teil)?;
+            // Fenster direkt aus `full` hochladen (Optimierungsrunde N7
+            // Task 16: ohne Ausschnitt-Kopie, Upload in Streifen).
+            let source = SourceTexture::upload_window(gpu, &full, r.window)?;
             // Kanten in voller Aufloesung mit der Schwelle der Bild-Messung
             // (Spec „1:1-Zoom“ beim Overlay).
             // Als Textur hier hochgeladen (Ruling 5), nicht im Overlay-Pass.
@@ -1386,22 +1399,6 @@ fn vorbereiten_ohne_bereich(gpu: &Gpu, job: PrepareJob) -> Result<WgpuPrepared, 
             let tex = SharpnessTextures::upload(gpu, &map)?;
             Ok(WgpuPrepared(Inhalt::Sharpness(Arc::new(map), ms, tex)))
         }
-    }
-}
-
-/// Ausschnitt `f` (x, y, w, h) einer `Rgb16Image` als eigenes Bild (Kopie
-/// der Zeilen, wie der N8-Export).
-fn ausschnitt(img: &Rgb16Image, f: [u32; 4]) -> Rgb16Image {
-    let breite = img.width as usize;
-    let mut data = Vec::with_capacity(f[2] as usize * f[3] as usize * 3);
-    for y in f[1] as usize..(f[1] + f[3]) as usize {
-        let s = (y * breite + f[0] as usize) * 3;
-        data.extend_from_slice(&img.data[s..s + f[2] as usize * 3]);
-    }
-    Rgb16Image {
-        width: f[2],
-        height: f[3],
-        data,
     }
 }
 

@@ -478,6 +478,26 @@ fn main() -> ExitCode {
             }
         };
     }
+    if roh.peek().map(String::as_str) == Some("loupe-overlay") {
+        // Diagnose (N7 Task 16, Optimierungsrunde): nur die Overlay-Serien
+        // (Kanten, Heatmap) auf einer Datei, kein Gate.
+        roh.next();
+        let Some(path) = roh.next() else {
+            eprintln!("Aufruf: lumen-bench loupe-overlay DATEI [RUNS]");
+            return ExitCode::from(2);
+        };
+        let runs = roh.next().and_then(|v| v.parse().ok()).unwrap_or(5);
+        return loupe::overlay_diag(&path, runs);
+    }
+    if roh.peek().map(String::as_str) == Some("loupe-mem") {
+        // Diagnose (N7 Task 16, Optimierungsrunde): CPU-Speicher je Quelle.
+        roh.next();
+        let Some(path) = roh.next() else {
+            eprintln!("Aufruf: lumen-bench loupe-mem DATEI");
+            return ExitCode::from(2);
+        };
+        return loupe::mem_diag(&path);
+    }
     if roh.peek().map(String::as_str) == Some("catalog") {
         roh.next();
         return match catalog::parse_catalog_args(roh) {

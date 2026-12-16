@@ -577,3 +577,83 @@ fn heatmap_mischt_grau_und_farbe() {
     );
     assert_ne!(mitte[0], mitte[2], "Mitte ist reines Grau: {mitte:?}");
 }
+
+/// N7 Task 16, Optimierungsrunde: `render_sharpness_overlay_into` zeichnet in
+/// die uebergebene Textur, wenn sie passt (gleiche Textur zurueck, Inhalt wie
+/// mit neuer Textur), sonst in eine neue; die Bindungsgruppe wird bei
+/// gleichem Eingang wiederverwendet.
+#[test]
+fn overlay_textur_und_bindungsgruppe_wiederverwendet() {
+    let gpu = gpu_fuer_test();
+    let dev = Developer::new_lazy(gpu, OVERLAY_FORMAT);
+    let src = [64, 48];
+    let edges: Vec<u8> = (0..src[0] * src[1]).map(|i| (i % 7 * 40) as u8).collect();
+    let map = karte(src, edges, vec![0.5], [1, 1]);
+    let tex = SharpnessTextures::upload(gpu, &map).expect("upload");
+    let p = neutral();
+    let r = RenderRef::whole(src[0], src[1], src);
+    let erst = dev
+        .render_sharpness_overlay_into(
+            gpu,
+            &tex,
+            &p,
+            r,
+            OverlayMode::Edges,
+            None,
+            &mut einreichen(gpu),
+        )
+        .expect("erst");
+    assert_eq!(dev.__overlay_bind_groups(), 1);
+    warte(gpu);
+    let soll = lies_rgba8(gpu, &erst);
+    // Heatmap in dieselbe Textur, dann wieder Kanten: gleiche Textur, gleicher Inhalt.
+    let h = dev
+        .render_sharpness_overlay_into(
+            gpu,
+            &tex,
+            &p,
+            r,
+            OverlayMode::Heatmap,
+            Some(&erst),
+            &mut einreichen(gpu),
+        )
+        .expect("heat");
+    assert_eq!(h, erst, "Textur wiederverwendet");
+    let k = dev
+        .render_sharpness_overlay_into(
+            gpu,
+            &tex,
+            &p,
+            r,
+            OverlayMode::Edges,
+            Some(&erst),
+            &mut einreichen(gpu),
+        )
+        .expect("kanten");
+    assert_eq!(k, erst);
+    assert_eq!(
+        dev.__overlay_bind_groups(),
+        1,
+        "Bindungsgruppe wiederverwendet"
+    );
+    warte(gpu);
+    assert_eq!(lies_rgba8(gpu, &k), soll);
+    // Andere Groesse: neue Textur; Geo/Ov arbeiten in UV, die Gruppe bleibt.
+    let r2 = RenderRef::whole(src[0], src[1], [32, 24]);
+    let n = dev
+        .render_sharpness_overlay_into(
+            gpu,
+            &tex,
+            &p,
+            r2,
+            OverlayMode::Edges,
+            Some(&erst),
+            &mut einreichen(gpu),
+        )
+        .expect("neu");
+    assert_ne!(n, erst);
+    assert_eq!([n.width(), n.height()], [32, 24]);
+    assert_eq!(dev.__overlay_bind_groups(), 1);
+    dev.invalidate_caches();
+    assert_eq!(dev.__overlay_bind_groups(), 0);
+}

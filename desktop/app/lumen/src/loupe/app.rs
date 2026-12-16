@@ -693,6 +693,23 @@ impl<R: Renderer> LumenApp<R> {
         .or_else(|| v.instant.as_ref().map(|i| (i.tex.id(), i.size)))
     }
 
+    /// Diagnose Speicher (Optimierungsrunde N7 Task 16): gehaltene `Full`
+    /// (Rolle), fuer die Messung gehaltene `Full`, laufende Decodes,
+    /// offene Auftraege auf `lumen-loupe-prep`/`lumen-loupe-sharp`.
+    #[doc(hidden)]
+    pub fn __loupe_mem_state(&self) -> [usize; 5] {
+        let (mut voll, mut mess, mut dec) = (0, 0, 0);
+        if let Some(v) = self.loupe.as_ref() {
+            for i in v.images() {
+                voll += usize::from(i.full.is_some());
+                mess += usize::from(i.sharp.full.is_some());
+                dec += usize::from(i.decoding);
+            }
+        }
+        let [p, s] = self.loupe_prep.pending();
+        [voll, mess, dec, p, s]
+    }
+
     /// Testhaken: Vorschaubild-Anfragen der Lupe (Bild, Geraetepixel).
     #[doc(hidden)]
     pub fn __loupe_thumb_requests(&self) -> Vec<(ImageId, u32)> {

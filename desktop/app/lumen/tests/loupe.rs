@@ -834,6 +834,22 @@ fn fokus_rueckgabe_raster_liste_knopf() {
 }
 
 #[test]
+fn raster_unter_lupe_nicht_gezeichnet() {
+    // Optimierungsrunde N7 Task 16 (`ui_cpu` beim Verschieben): unter der
+    // Lupe (Vollbild-Dialog) zeichnet die Bibliothek ihr Raster nicht;
+    // nach dem Schliessen ist es wieder da.
+    let mut t = lupe(4);
+    assert_eq!(t.l.zaehle(&ids::image_tile(ImageId(3))), 1);
+    t.l.klick_id(&ids::image_loupe(ImageId(1)));
+    t.l.laufen(2);
+    assert!(t.offen());
+    assert_eq!(t.l.zaehle(&ids::image_tile(ImageId(3))), 0);
+    t.l.app().dispatch(cmd::LOUPE_CLOSE);
+    t.l.laufen(3);
+    assert_eq!(t.l.zaehle(&ids::image_tile(ImageId(3))), 1);
+}
+
+#[test]
 fn dialog_fokus_start_und_tab_bleibt_drin() {
     let mut t = lupe(3);
     t.l.klick_id(&ids::image_loupe(ImageId(2)));

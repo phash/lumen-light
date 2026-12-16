@@ -8388,6 +8388,13 @@ impl<R: Renderer> LumenApp<R> {
                             }
                         } else if lib.load_failed() {
                             lib.clear_layout();
+                        } else if lupe_offen {
+                            // Lupe/Vergleich decken die Flaeche als Vollbild-
+                            // Dialog: Raster bzw. Liste nicht zeichnen (sonst
+                            // ~3 ms `ui()` je Frame fuer unsichtbare Kacheln,
+                            // Optimierungsrunde N7 Task 16). Das Layout bleibt
+                            // stehen; nach dem Schliessen zeichnet der naechste
+                            // Frame wieder (Fokus-Rueckgabe wartet darauf).
                         } else {
                             // Eigene Flaeche mit der Breite vor den Leisten
                             // (ueberstehende Leisten verbreitern das Raster nicht).

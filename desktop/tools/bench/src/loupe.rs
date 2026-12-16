@@ -16,7 +16,7 @@
 //!   `prefetch_render_denoise_ms` dasselbe mit Frame-Set `detail`
 //!   (Rauschmodell auf dem Proxy).
 //! - `zoom_tile_ms`: R = 3840 x 2160 in der Mitte der vollen Ausgabe
-//!   (`FRAME_EDIT`), `source_window`; je Wiederholung Schnitt + Upload +
+//!   (`FRAME_EDIT`), `source_window`; je Wiederholung `upload_window` +
 //!   `render_uncached_ref` (alle Paesse gesammelt, eine Einreichung zwischen
 //!   zwei Zeitstempeln) + `measure_tile` des Fensters. `zoom_tile_denoise_ms`
 //!   dasselbe mit `detail` (Rauschmodell auf `Full`), R auf 6 MP gedeckelt.
@@ -57,7 +57,7 @@ const OVERLAY_PRE: usize = 10;
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const DECODE_TIMEOUT: Duration = Duration::from_secs(180);
 
-pub const METHOD: &str = "N7 Task 1/16: je Wert runs Laeufe x 20 nach >= 3 Aufwaermrunden und >= 1 s; p95 naechster Rang je Lauf, Wert = schlechtestes p95. prefetch: invalidate_caches + SourceTexture::upload(Proxy 2560) + render_timed FRAME_EDIT bzw. detail(Proxy-Modell) in Proxy-Ausgabegroesse (GPU-Zeit GpuTimer). zoom_tile: R 3840x2160 Mitte (denoise: <= 6 MP), source_window, Schnitt + Upload + render_uncached_ref (eine Einreichung zwischen Zeitstempeln) + measure_tile. sharpness_ms: measure(Full, Modell Full, Proxy-Kante). sharpness_overlay: render_sharpness_overlay in Proxy-Ausgabegroesse FRAME_EDIT, 10 Paesse ungestoppt davor, Zeitstempel nur um den gemessenen Pass; Gate = Kanten";
+pub const METHOD: &str = "N7 Task 1/16: je Wert runs Laeufe x 20 nach >= 3 Aufwaermrunden und >= 1 s; p95 naechster Rang je Lauf, Wert = schlechtestes p95. prefetch: invalidate_caches + SourceTexture::upload(Proxy 2560) + render_timed FRAME_EDIT bzw. detail(Proxy-Modell) in Proxy-Ausgabegroesse (GPU-Zeit GpuTimer). zoom_tile: R 3840x2160 Mitte (denoise: <= 6 MP), source_window, upload_window (Task 16, ohne Schnitt) + render_uncached_ref (eine Einreichung zwischen Zeitstempeln) + measure_tile. sharpness_ms: measure(Full, Modell Full, Proxy-Kante). sharpness_overlay: render_sharpness_overlay in Proxy-Ausgabegroesse FRAME_EDIT, 10 Paesse ungestoppt davor, Zeitstempel nur um den gemessenen Pass; Gate = Kanten";
 
 /// Ergebnis der Lupen-Messung.
 pub struct LoupeMeasure {
@@ -105,21 +105,6 @@ pub fn decode(path: &Path, registry: &Arc<DecoderRegistry>) -> Result<LoupeInput
     match (proxy, full) {
         (Some(proxy), Some(full)) => Ok(LoupeInputs { proxy, full }),
         _ => Err("Decode unvollstaendig".to_string()),
-    }
-}
-
-/// Ausschnitt `f` (x, y, w, h) einer `Rgb16Image` (Zeilenkopie).
-fn cut(img: &Rgb16Image, f: [u32; 4]) -> Rgb16Image {
-    let mut data = Vec::with_capacity(f[2] as usize * f[3] as usize * 3);
-    let breite = img.width as usize;
-    for y in f[1] as usize..(f[1] + f[3]) as usize {
-        let s = (y * breite + f[0] as usize) * 3;
-        data.extend_from_slice(&img.data[s..s + f[2] as usize * 3]);
-    }
-    Rgb16Image {
-        width: f[2],
-        height: f[3],
-        data,
     }
 }
 
@@ -364,7 +349,7 @@ fn prefetch(
     Ok((worst, j))
 }
 
-/// Zoom-Kachel: Schnitt + Upload + Render (Stempel) + `measure_tile`.
+/// Zoom-Kachel: `upload_window` + Render (Stempel) + `measure_tile`.
 #[allow(clippy::too_many_arguments)]
 fn zoom(
     gpu: &Gpu,
@@ -389,11 +374,11 @@ fn zoom(
         out_tile: r,
     };
     let (worst, mut j) = series(name, runs, || {
+        // Wie die App seit Task 16 (Optimierungsrunde): Fenster direkt aus
+        // `full` hochladen, kein Ausschnitt mehr (`cut_ms` bleibt 0).
+        let cut_ms = 0.0;
         let t = Instant::now();
-        let img = cut(full, window);
-        let cut_ms = ms(t);
-        let t = Instant::now();
-        let src = SourceTexture::upload(gpu, &img).map_err(|e| e.to_string())?;
+        let src = SourceTexture::upload_window(gpu, full, window).map_err(|e| e.to_string())?;
         wait(gpu)?;
         let upload_ms = ms(t);
         let mut bufs = Vec::new();
@@ -447,21 +432,36 @@ fn overlay(
         p,
         r,
     } = *cx;
+    // Eine Ausgabetextur fuer alle Paesse wie in der App (je Platz eine,
+    // wiederverwendet; Optimierungsrunde Task 16).
+    let mut ziel: Option<wgpu::Texture> = None;
     let (worst, mut j) = series(name, runs, || {
         let mut pre = Vec::new();
         for _ in 0..OVERLAY_PRE {
-            dev.render_sharpness_overlay(gpu, tex, p, r, mode, &mut |cmd, _| {
-                pre.push(cmd);
+            let t = dev
+                .render_sharpness_overlay_into(
+                    gpu,
+                    tex,
+                    p,
+                    r,
+                    mode,
+                    ziel.as_ref(),
+                    &mut |cmd, _| {
+                        pre.push(cmd);
+                        None
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+            ziel = Some(t);
+        }
+        let mut bufs = Vec::new();
+        let t = dev
+            .render_sharpness_overlay_into(gpu, tex, p, r, mode, ziel.as_ref(), &mut |cmd, _| {
+                bufs.push(cmd);
                 None
             })
             .map_err(|e| e.to_string())?;
-        }
-        let mut bufs = Vec::new();
-        dev.render_sharpness_overlay(gpu, tex, p, r, mode, &mut |cmd, _| {
-            bufs.push(cmd);
-            None
-        })
-        .map_err(|e| e.to_string())?;
+        ziel = Some(t);
         Ok(Probe {
             gpu_ms: st.run_after(gpu, pre, bufs)?,
             ..Probe::default()
@@ -640,6 +640,114 @@ fn messen(gpu: &Gpu, inputs: &LoupeInputs, runs: usize) -> Result<LoupeMeasure, 
             "sharpness_overlay": ov_j,
         }),
     })
+}
+
+/// `lumen-bench loupe-overlay DATEI [RUNS]`: nur die Overlay-Serien
+/// (Diagnose, Optimierungsrunde Task 16).
+pub fn overlay_diag(path: &str, runs: usize) -> std::process::ExitCode {
+    let gpu = match Gpu::headless() {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("kein GPU-Geraet: {e}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    let registry = Arc::new(DecoderRegistry::with_builtin());
+    let r = decode(Path::new(path), &registry).and_then(|i| overlay_series(&gpu, &i, runs));
+    match r {
+        Ok((k, h, _)) => {
+            println!("[loupe-overlay] Kanten {k:.2} ms, Heatmap {h:.2} ms");
+            std::process::ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("[loupe-overlay] FEHLER {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+/// VmHWM bzw. VmRSS des Prozesses in MB (Linux; sonst `None`).
+fn status_mb(feld: &str) -> Option<f64> {
+    let s = std::fs::read_to_string("/proc/self/status").ok()?;
+    let z = s.lines().find(|l| l.starts_with(feld))?;
+    let kb: f64 = z.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kb / 1024.0)
+}
+
+/// VmHWM auf VmRSS zuruecksetzen (`clear_refs` 5).
+fn hwm_zuruecksetzen() -> bool {
+    std::fs::write("/proc/self/clear_refs", "5").is_ok()
+}
+
+/// Ein Schritt: Spitze ueber dem Stand davor und was danach bleibt (MB).
+fn mem_schritt<T>(name: &str, f: impl FnOnce() -> T) -> T {
+    let vor = status_mb("VmRSS:").unwrap_or(0.0);
+    hwm_zuruecksetzen();
+    let r = f();
+    let spitze = status_mb("VmHWM:").unwrap_or(0.0);
+    let nach = status_mb("VmRSS:").unwrap_or(0.0);
+    println!(
+        "[loupe-mem] {name}: Spitze +{:.1} MB, bleibt +{:.1} MB (RSS vor {vor:.1}, Spitze {spitze:.1})",
+        spitze - vor,
+        nach - vor
+    );
+    r
+}
+
+/// `lumen-bench loupe-mem DATEI`: CPU-Speicher je Quelle der Lupe, jeder
+/// Schritt einzeln (Diagnose, Optimierungsrunde N7 Task 16).
+pub fn mem_diag(path: &str) -> std::process::ExitCode {
+    let gpu = match Gpu::headless() {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("kein GPU-Geraet: {e}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    let registry = Arc::new(DecoderRegistry::with_builtin());
+    println!(
+        "[loupe-mem] Start RSS {:.1} MB",
+        status_mb("VmRSS:").unwrap_or(0.0)
+    );
+    let inputs = match mem_schritt("Decode (Datei + LibRaw + Full + Proxy)", || {
+        decode(Path::new(path), &registry)
+    }) {
+        Ok(i) => i,
+        Err(e) => {
+            eprintln!("[loupe-mem] FEHLER {e}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    let full = &inputs.full;
+    let mb = |b: usize| b as f64 / 1_048_576.0;
+    println!(
+        "[loupe-mem] Groessen: Full {:.1} MB, Proxy {:.1} MB",
+        mb(full.data.len() * 2),
+        mb(inputs.proxy.data.len() * 2)
+    );
+    let noise = mem_schritt("estimate_noise(Full, 2)", || estimate_noise(full, 2));
+    let map = mem_schritt("Schaerfe measure(Full)", || {
+        measure(full, &noise, PROXY_LONG_EDGE)
+    });
+    mem_schritt("Proxy-Upload (SourceTexture)", || {
+        SourceTexture::upload(&gpu, &inputs.proxy).map(|_| ())
+    })
+    .ok();
+    mem_schritt("Schaerfe-Texturen hochladen", || {
+        SharpnessTextures::upload(&gpu, &map).map(|_| ())
+    })
+    .ok();
+    let r = rect_at(
+        [f64::from(full.width) / 2.0, f64::from(full.height) / 2.0],
+        ZOOM_R,
+        [full.width, full.height],
+    );
+    mem_schritt("Zoom-Kachel: upload_window + measure_tile", || {
+        let up = SourceTexture::upload_window(&gpu, full, r).map(|_| ());
+        let k = measure_tile(full, r, &map.thresholds);
+        (up.is_ok(), k.len())
+    });
+    std::process::ExitCode::SUCCESS
 }
 
 #[cfg(test)]

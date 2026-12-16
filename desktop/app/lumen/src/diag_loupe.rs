@@ -169,6 +169,9 @@ struct Lauf {
     app: LumenApp<WgpuRenderer>,
     probe: LoupeProbe,
     t0: Instant,
+    /// Anstiege von `VmHWM` (>= 8 MB) mit Zeit, RSS und Lupen-Stand
+    /// (`__loupe_mem_state`; Diagnose Speicher, Optimierungsrunde Task 16).
+    mem_log: Vec<(f64, f64, f64, [usize; 5])>,
 }
 
 impl Lauf {
@@ -182,6 +185,11 @@ impl Lauf {
         }
         if let Some(m) = hwm_mb() {
             self.probe.cpu(m);
+            if self.mem_log.last().is_none_or(|l| m >= l.1 + 8.0) {
+                let t = self.jetzt();
+                let rss = rss_now_mb().unwrap_or(0.0);
+                self.mem_log.push((t, m, rss, self.app.__loupe_mem_state()));
+            }
         }
         if let Some(rest) = FRAME.checked_sub(t.elapsed()) {
             std::thread::sleep(rest);
@@ -268,7 +276,8 @@ impl Lauf {
             p.y += PAN_PX / 2.0;
             self.off.push_events([Event::PointerMoved(p)]);
             let out = self.schritt()?;
-            self.probe.pan(out.cpu.as_secs_f64() * 1_000.0);
+            let ms = |d: Duration| d.as_secs_f64() * 1_000.0;
+            self.probe.pan(ms(out.cpu), out.cpu_parts.map(ms));
         }
         self.off.push_events([knopf(p, false)]);
         self.schritt()?;
@@ -298,7 +307,7 @@ pub fn run(diag: &LoupeDiag) -> ExitCode {
     match messen(diag) {
         Ok(j) => {
             eprintln!(
-                "[diag loupe] Cache p95 {:?} ms, live p95 {:?} ms ({} verpasst), Zoom erst {:?} / p95 {:?} ms, Schaerfe p95 {:?} ms, UI-CPU p95 {:?} ms, GPU {:?} / Zoom-Delta {:?} MB, CPU {:?} MB",
+                "[diag loupe] Cache p95 {:?} ms, live p95 {:?} ms ({} verpasst), Zoom erst {:?} / p95 {:?} ms, Schaerfe p95 {:?} ms, UI-CPU p95 {:?} ms (logic/ui/tessellate {:?}), GPU {:?} / Zoom-Delta {:?} MB, CPU {:?} MB",
                 j.loupe_cache_ms_p95,
                 j.loupe_live_ms_p95,
                 j.live_missed,
@@ -306,6 +315,7 @@ pub fn run(diag: &LoupeDiag) -> ExitCode {
                 j.zoom_tile_ms_p95,
                 j.sharpness_ms_p95,
                 j.ui_cpu_p95_ms,
+                j.ui_cpu_parts_p95_ms,
                 j.gpu_peak_mb,
                 j.gpu_zoom_delta_mb,
                 j.cpu_peak_mb
@@ -365,6 +375,7 @@ fn messen(diag: &LoupeDiag) -> Result<LoupeDiagJson, String> {
         app,
         probe: LoupeProbe::default(),
         t0: Instant::now(),
+        mem_log: Vec::new(),
     };
     if !l.bis(OPEN_TIMEOUT, |l| {
         l.app.library().loaded() && l.app.library().ids().len() >= LOUPE_MIN_FILES
@@ -379,6 +390,7 @@ fn messen(diag: &LoupeDiag) -> Result<LoupeDiagJson, String> {
     let reset = reset_hwm();
     let base_rss = rss_now_mb();
     l.probe = LoupeProbe::default();
+    l.mem_log.clear();
     if let Some(m) = gpu_allocated_mb(&gpu) {
         l.probe.gpu_base(m);
     }
@@ -396,6 +408,12 @@ fn messen(diag: &LoupeDiag) -> Result<LoupeDiagJson, String> {
         .probe
         .finish(l.app.sharpness_diag(), l.app.loupe_counters());
     j.images = ids.len();
+    for (t, hwm, rss, s) in &l.mem_log {
+        eprintln!(
+            "[diag loupe] HWM {hwm:.0} MB bei {t:.0} ms (RSS {rss:.0}; Full Rolle {}, Full Messung {}, Decodes {}, prep offen {}, sharp offen {})",
+            s[0], s[1], s[2], s[3], s[4]
+        );
+    }
     j.cpu_import_peak_mb = import_peak;
     j.cpu_base_mb = base_rss;
     j.cpu_hwm_reset = reset;

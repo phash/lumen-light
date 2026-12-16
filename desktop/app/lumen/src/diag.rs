@@ -821,6 +821,7 @@ pub struct LoupeProbe {
     zoom_at: Option<f64>,
     pub zoom_ms: Vec<f64>,
     pub pan_cpu_ms: Vec<f64>,
+    pan_parts_ms: [Vec<f64>; 3],
     gpu_base: Option<f64>,
     gpu_peak: Option<f64>,
     gpu_zoom_peak: Option<f64>,
@@ -870,9 +871,13 @@ impl LoupeProbe {
         }
     }
 
-    /// CPU eines Verschiebe-Frames.
-    pub fn pan(&mut self, cpu_ms: f64) {
+    /// CPU eines Verschiebe-Frames; `parts` = `logic()`, `ui()`,
+    /// `tessellate` (ms).
+    pub fn pan(&mut self, cpu_ms: f64, parts: [f64; 3]) {
         self.pan_cpu_ms.push(cpu_ms);
+        for (v, p) in self.pan_parts_ms.iter_mut().zip(parts) {
+            v.push(p);
+        }
     }
 
     /// Allocator-Stand bei Lupen-Start (vor den Lupen-Ausgaben).
@@ -909,6 +914,7 @@ impl LoupeProbe {
             zoom_first_ms: self.zoom_ms.first().copied(),
             sharpness_ms_p95: p95_of_ms(&sharp_ms),
             ui_cpu_p95_ms: p95_of_ms(&self.pan_cpu_ms),
+            ui_cpu_parts_p95_ms: self.pan_parts_ms.each_ref().map(|v| p95_of_ms(v)),
             gpu_peak_mb: delta(self.gpu_peak),
             gpu_zoom_delta_mb: delta(self.gpu_zoom_peak),
             cpu_peak_mb: self.cpu_peak,
@@ -936,6 +942,9 @@ pub struct LoupeDiagJson {
     pub sharpness_ms_p95: Option<f64>,
     /// CPU `logic()` + `ui()` + `tessellate` je Verschiebe-Frame im Zoom.
     pub ui_cpu_p95_ms: Option<f64>,
+    /// p95 der Anteile `logic()`, `ui()`, `tessellate` (Diagnose).
+    #[serde(default)]
+    pub ui_cpu_parts_p95_ms: [Option<f64>; 3],
     /// GPU-Allocator-Spitze ohne Zoom minus Stand bei Lupen-Start.
     pub gpu_peak_mb: Option<f64>,
     /// GPU-Allocator-Spitze im Zoom minus Stand bei Lupen-Start (wie
@@ -1220,8 +1229,8 @@ mod tests {
         p.zoom(6_000.0);
         p.zoom_frame(6_150.0, true);
         p.zoom_frame(6_166.0, true);
-        p.pan(1.5);
-        p.pan(2.5);
+        p.pan(1.5, [1.0, 0.25, 0.25]);
+        p.pan(2.5, [2.0, 0.25, 0.25]);
         p.cpu(500.0);
         p.cpu(700.0);
         let mut sharp = SharpnessDiag::default();
@@ -1243,6 +1252,8 @@ mod tests {
         assert!(nah(j.zoom_tile_ms_p95, 150.0), "{j:?}");
         assert!(nah(j.sharpness_ms_p95, 120.0), "{j:?}");
         assert!(nah(j.ui_cpu_p95_ms, 2.5), "{j:?}");
+        assert!(nah(j.ui_cpu_parts_p95_ms[0], 2.0), "{j:?}");
+        assert!(nah(j.ui_cpu_parts_p95_ms[2], 0.25), "{j:?}");
         assert!(nah(j.gpu_peak_mb, 150.0), "{j:?}");
         assert!(nah(j.gpu_zoom_delta_mb, 500.0), "{j:?}");
         assert!(nah(j.gpu_base_mb, 100.0), "{j:?}");
