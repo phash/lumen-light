@@ -748,6 +748,14 @@ pub struct LumenApp<R: Renderer> {
     loupe_counters: crate::diag::LoupeCounters,
     /// Die GPU-Mittel des Editors sind seit dem Oeffnen der Lupe frei.
     editor_gpu_released: bool,
+    /// Ruling A (Task 16 Fix-Runde 2): abgegebenes `Full` der ruhenden
+    /// Sitzung, solange Lupe/Vergleich offen sind. `Weak`: lebt nur, solange
+    /// die Lupe es haelt (Uebergabe); beim Zurueckwechseln zurueck an den
+    /// Loader, sonst Neu-Decode.
+    session_full_weak: Option<(u64, std::sync::Weak<lumen_raw::Rgb16Image>)>,
+    /// Starke Referenz nur waehrend `open_loupe_in` (bis der erste
+    /// Fensterauftrag es der Lupe uebergeben hat).
+    session_full_hold: Option<Arc<lumen_raw::Rgb16Image>>,
     /// Offene Lupen-Anforderungen aus `ui()`/`dispatch`, `tick_loupe` fuehrt
     /// sie aus.
     loupe_reqs: Vec<crate::loupe::LoupeReq>,
@@ -1146,6 +1154,8 @@ impl<R: Renderer> LumenApp<R> {
             sharpness_diag: crate::diag::SharpnessDiag::default(),
             loupe_sharp_drawn: [false; 2],
             editor_gpu_released: false,
+            session_full_weak: None,
+            session_full_hold: None,
         };
         if defekt {
             app.settings_writer.backup_before_first_write();
@@ -6349,6 +6359,11 @@ impl<R: Renderer> LumenApp<R> {
             LoaderEvent::Full { generation } => {
                 if let Some(s) = self.current(generation) {
                     s.full_available = true;
+                }
+                // Kommt `Full` bei offener Lupe bzw. offenem Vergleich, gibt
+                // die ruhende Sitzung es gleich wieder ab (Ruling A).
+                if self.loupe.is_some() || self.compare.is_some() {
+                    self.release_session_full(false);
                 }
             }
             LoaderEvent::FileSize { generation, size } => {

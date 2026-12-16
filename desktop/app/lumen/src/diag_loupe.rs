@@ -17,7 +17,9 @@
 //!    bis die Kachel steht, dann 100 Frames Ziehen (Verschieben innerhalb R),
 //!    Zoom aus. Lupe zu.
 //! 5. Lupe auf dem Bild der Sitzung: bis live, ein Zoom wie oben, 4x
-//!    Blaettern im 2-s-Takt, Lupe zu (nur Speicher, eigene Probe).
+//!    Blaettern im 2-s-Takt, Lupe zu (nur Speicher, eigene Probe). Die
+//!    Sitzung gibt ihr `Full` bei offener Lupe ab (Ruling A, Fix-Runde 2);
+//!    danach zurueck in den Editor, bis `Full` wieder da ist.
 //! 6. `lumen-diag.json` (`LoupeDiagJson`) im aktuellen Ordner;
 //!    `cpu_peak_mb` = schlechterer der Abschnitte 4 und 5.
 //!
@@ -487,13 +489,23 @@ fn messen(diag: &LoupeDiag) -> Result<LoupeDiagJson, String> {
     j.cpu_peak_same_mb = gleich;
     j.cpu_peak_mb = loupe_cpu_worst(j.cpu_peak_other_mb, j.cpu_peak_same_mb);
     j.session_full_provided = l.app.loupe_counters().session_full_provided;
-    if !l
-        .app
-        .session()
-        .is_some_and(|s| s.image_id == Some(sitzung) && s.full_available)
-    {
-        return Err("Editor-Sitzung am Ende nicht mehr geladen".into());
+    // Ruling A (Fix-Runde 2): die ruhende Sitzung gab ihr `Full` bei offener
+    // Lupe ab; zurueck im Editor kommt es wieder (von der Lupe oder neu
+    // dekodiert). Nach der Messung, zaehlt nicht zur Spitze.
+    l.app.dispatch(cmd::VIEW_EDITOR);
+    let wieder = |l: &Lauf| {
+        l.app
+            .session()
+            .is_some_and(|s| s.image_id == Some(sitzung) && s.full_available)
+    };
+    if !l.bis(ZOOM_TIMEOUT, wieder)? {
+        return Err("Editor-Sitzung: Full kam im Editor nicht wieder".into());
     }
+    eprintln!(
+        "[diag loupe] Sitzung: Full uebergeben {}, zurueck {}",
+        j.session_full_provided,
+        l.app.loupe_counters().session_full_restored
+    );
     for (t, hwm, rss, s) in &l.mem_log {
         eprintln!(
             "[diag loupe] HWM {hwm:.0} MB bei {t:.0} ms (RSS {rss:.0}; Full Rolle {}, Full Messung {}, Decodes {}, prep offen {}, sharp offen {})",

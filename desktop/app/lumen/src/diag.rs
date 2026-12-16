@@ -179,6 +179,11 @@ pub struct LoupeCounters {
     /// Wie oft das `Full` der ruhenden Editor-Sitzung an `lumen-loupe-open`
     /// ging statt eines Decodes (Fix-Runde 1 Task 16).
     pub session_full_provided: u64,
+    /// Wie oft das abgegebene `Full` der Sitzung beim Zurueckwechseln noch
+    /// bei der Lupe lag und zurueckging (Ruling A, Fix-Runde 2).
+    pub session_full_restored: u64,
+    /// `malloc_trim` nach Lupe/Vergleich zu (Ruling B, Fix-Runde 2).
+    pub heap_trims: u64,
 }
 
 /// Zaehler der Katalog-Edits (N7 Task 10). Laufen immer mit.
@@ -1301,6 +1306,8 @@ mod tests {
             prefetch_disabled_oom: 1,
             shown_oom: 0,
             session_full_provided: 2,
+            session_full_restored: 0,
+            heap_trims: 0,
         };
         let mut j = p.finish(&sharp, counters);
         j.images = 20;

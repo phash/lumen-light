@@ -58,6 +58,7 @@ impl<R: Renderer> LumenApp<R> {
                 .map_or(CompareReturn::Nothing, CompareReturn::Image),
         };
         self.release_editor_gpu_for_overlay();
+        self.release_session_full(false);
         for s in COMPARE_SLOTS {
             self.renderer.drop_slot(s);
         }
@@ -96,6 +97,7 @@ impl<R: Renderer> LumenApp<R> {
         }
         self.loupe_io = None;
         self.loupe_sent = None;
+        self.trim_heap();
         if !focus {
             return;
         }

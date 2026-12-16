@@ -467,6 +467,10 @@ fn run_gate(args: &Args, profile: GateProfile) -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    // Gleiche Allokator-Konfiguration wie die App (N7 Task 16, Ruling B).
+    if !lumen_raw::alloc::configure() {
+        eprintln!("lumen-bench: {}", lumen_raw::alloc::CONFIGURE_FAILED);
+    }
     let mut roh = std::env::args().skip(1).peekable();
     if roh.peek().map(String::as_str) == Some("catalog-batch") {
         roh.next();

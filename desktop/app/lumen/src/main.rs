@@ -7,9 +7,9 @@ use lumen::{cli, device, diag, diag_headless, diag_loupe, lifecycle, selftest, s
 
 fn main() -> ExitCode {
     let main_start = std::time::Instant::now();
-    // Vor allen Threads: feste mmap-/Trim-Schwelle (N7 Task 16, Lupen-Budget).
-    if !lumen::alloc_tune::tune() {
-        eprintln!("lumen: {}", lumen::alloc_tune::TUNE_FAILED);
+    // Vor allen Threads, gleich wie `lumen-bench` (N7 Task 16, Ruling B).
+    if !lumen_raw::alloc::configure() {
+        eprintln!("lumen: {}", lumen_raw::alloc::CONFIGURE_FAILED);
     }
     let args = match cli::parse(std::env::args_os().skip(1)) {
         Ok(a) => a,

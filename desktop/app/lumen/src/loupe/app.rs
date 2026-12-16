@@ -141,6 +141,7 @@ impl<R: Renderer> LumenApp<R> {
             self.library.set_active(id);
         }
         self.release_editor_gpu_for_overlay();
+        self.release_session_full(true);
         let now = self.clock.now();
         // Platzhalter-Eintrag: `loupe_show` legt das aktuelle Bild mit
         // eigener Generation an (ID 0 gibt es im Katalog nicht).
@@ -154,6 +155,9 @@ impl<R: Renderer> LumenApp<R> {
         self.loupe_sent = None;
         self.loupe_thumb_log.clear();
         self.loupe_show();
+        // Uebergabe erledigt (oder das Bild steht nicht im Fenster): ab hier
+        // lebt das `Full` der Sitzung nur noch, solange die Lupe es haelt.
+        self.session_full_hold = None;
         true
     }
 
@@ -218,6 +222,61 @@ impl<R: Renderer> LumenApp<R> {
         }
     }
 
+    /// Ruling A (Task 16 Fix-Runde 2, Spec „Speicherbudget“): die ruhende
+    /// Sitzung gibt ihr `Full` ab, solange Lupe oder Vergleich offen sind.
+    /// `hold`: bis nach dem ersten Fensterauftrag der Lupe stark halten
+    /// (Uebergabe an `lumen-loupe-open`, kein zweiter Decode).
+    pub(crate) fn release_session_full(&mut self, hold: bool) {
+        let Some(s) = self.session.as_mut() else {
+            return;
+        };
+        let Some((g, full)) = self.loader.take_full() else {
+            return;
+        };
+        s.full_available = false;
+        if g == s.generation {
+            self.session_full_weak = Some((g, Arc::downgrade(&full)));
+            if hold {
+                self.session_full_hold = Some(full);
+            }
+        }
+    }
+
+    /// Ruling B (Fix-Runde 2): nach dem Schliessen von Lupe bzw. Vergleich
+    /// freien Speicher der Arenen zurueckgeben, auf eigenem Kurzlaeufer
+    /// (`malloc_trim` sperrt jede Arena, nicht auf dem UI-Thread).
+    pub(crate) fn trim_heap(&mut self) {
+        self.loupe_counters.heap_trims += 1;
+        let _ = std::thread::Builder::new()
+            .name("lumen-trim".into())
+            .spawn(lumen_raw::alloc::trim);
+    }
+
+    /// Ruling A, Rueckweg in den Editor: haelt die Lupe das `Full` der
+    /// Sitzung noch, geht es zurueck an den Loader; sonst dekodiert der Loader
+    /// es im Hintergrund neu (`reload_full`). Nur wenn es abgegeben war.
+    fn restore_session_full(&mut self) {
+        self.session_full_hold = None;
+        let Some((g, weak)) = self.session_full_weak.take() else {
+            return;
+        };
+        let Some(s) = self.session.as_mut() else {
+            return;
+        };
+        if g != s.generation || self.loader.full_available(g) {
+            return;
+        }
+        if let Some(full) = weak.upgrade() {
+            if self.loader.restore_full(g, full) {
+                s.full_available = true;
+                self.loupe_counters.session_full_restored += 1;
+            }
+            return;
+        }
+        let no_mmap = self.loader.last_no_mmap().unwrap_or(false);
+        self.loader.reload_full(s.path.clone(), g, no_mmap);
+    }
+
     /// Lupe schliessen; Fokus auf das zuletzt gezeigte Bild
     /// (`Library.tsx:312-324`), ausser die Liste ist leer. Alle Decodes
     /// abbrechen, alle Plaetze und Vollbilder frei.
@@ -241,6 +300,7 @@ impl<R: Renderer> LumenApp<R> {
         self.loupe_sent = None;
         self.loupe_zoom_drawn = None;
         self.loupe_own = None;
+        self.trim_heap();
         // Aus dem Editor geoeffnet (Task 15): zurueck in den Editor, seine
         // GPU-Mittel kommen zurueck; Sitzung und Verlauf blieben unberuehrt.
         // Der Fokus geht immer auf den Viewport (auch nach leerer Liste,
@@ -545,7 +605,15 @@ impl<R: Renderer> LumenApp<R> {
         if s.image_id != Some(ImageId(id)) || s.path != path {
             return None;
         }
-        let full = self.loader.full_image(s.generation)?;
+        let abgegeben = || {
+            self.session_full_hold.clone().or_else(|| {
+                self.session_full_weak
+                    .as_ref()
+                    .filter(|(g, _)| *g == s.generation)
+                    .and_then(|(_, w)| w.upgrade())
+            })
+        };
+        let full = self.loader.full_image(s.generation).or_else(abgegeben)?;
         Some((full, s.meta.clone()?))
     }
 
@@ -753,7 +821,14 @@ impl<R: Renderer> LumenApp<R> {
     /// Die GPU-Mittel des Editors neu aufbauen (Zurueckwechseln in den
     /// Editor nach der Lupe): Proxy der Sitzung ueber `lumen-loupe-prep`.
     pub(super) fn rebuild_editor_gpu(&mut self) {
-        if !self.editor_gpu_released || self.loupe.is_some() || self.compare.is_some() {
+        if self.loupe.is_some() || self.compare.is_some() {
+            return;
+        }
+        // `Full` zurueck bzw. neu dekodieren (Ruling A), vor dem Neuaufbau:
+        // ein wartender Neuaufbau aus `Full` laeuft dann sofort bzw. beim
+        // Eintreffen.
+        self.restore_session_full();
+        if !self.editor_gpu_released {
             return;
         }
         let Some(s) = self.session.as_ref() else {

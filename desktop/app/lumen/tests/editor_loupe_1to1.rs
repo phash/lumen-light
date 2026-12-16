@@ -854,3 +854,119 @@ fn vollbild_der_sitzung_aus_editor_und_als_nachbar() {
     let ids: Vec<i64> = t.open.provided().iter().map(|x| x.0).collect();
     assert_eq!(ids, vec![1, 1]);
 }
+
+// ----- Fix-Runde 2 Task 16, Ruling A: Sitzung gibt `Full` bei offener Lupe ab -----
+
+/// Sitzung auf Bild 1 mit Aenderung (Verlauf), zurueck in die Bibliothek.
+fn sitzung_mit_verlauf(t: &mut T) -> (std::sync::Arc<lumen_raw::Rgb16Image>, usize) {
+    let full = sitzung_mit_full(t, 1);
+    t.l.app().set_adjustment(AdjustmentKey::Exposure, 0.3);
+    t.l.laufen(1);
+    t.l.uhr.advance(2_000);
+    t.l.laufen(2);
+    let past = t.l.a().state().past_len();
+    assert!(past > 0);
+    t.l.app().dispatch(cmd::VIEW_LIBRARY);
+    t.l.laufen(2);
+    (full, past)
+}
+
+fn upserts(l: &L) -> usize {
+    l.fake
+        .calls()
+        .iter()
+        .filter(|c| matches!(c, Call::UpsertEdit(..)))
+        .count()
+}
+
+fn sidecars(t: &T) -> usize {
+    std::fs::read_dir(t._d.join(""))
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .is_ok_and(|e| e.path().extension().is_some_and(|x| x == "lumen"))
+        })
+        .count()
+}
+
+/// Lupe auf einem anderen Bild: die Sitzung gibt `Full` ab (kein Export-
+/// Eintrag mehr); zurueck im Editor dekodiert der Loader es neu, Verlauf und
+/// Stand bleiben, nichts wird gespeichert.
+#[test]
+fn sitzung_gibt_full_ab_und_dekodiert_neu() {
+    let mut t = aufbau("t16-full-ab", 5, true);
+    let (alt, past) = sitzung_mit_verlauf(&mut t);
+    let (vorher_upserts, vorher_sidecars) = (upserts(&t.l), sidecars(&t));
+    t.l.app().open_loupe(ImageId(3), OpenedFrom::Key);
+    t.l.laufen(2);
+    assert!(t.lupe_offen());
+    assert!(!t.l.a().session().unwrap().full_available, "Full abgegeben");
+    assert!(t.l.a().live_export_item().is_none());
+    assert!(t.open.provided().is_empty(), "Bild 1 nicht im Fenster");
+    assert_eq!(
+        std::sync::Arc::strong_count(&alt),
+        1,
+        "nur noch der Test haelt das alte Full"
+    );
+    drop(alt);
+    t.l.app().close_loupe(false);
+    t.l.laufen(2);
+    t.l.app().dispatch(cmd::VIEW_EDITOR);
+    t.l.laufen(2);
+    t.l.warte("Full neu dekodiert", |l| {
+        l.a().session().is_some_and(|s| s.full_available)
+    });
+    assert!(t.l.a().live_export_item().is_some());
+    assert_eq!(t.l.a().loupe_counters().session_full_restored, 0);
+    assert_eq!(t.l.a().state().past_len(), past, "Verlauf bleibt");
+    assert_eq!(t.l.a().state().adjustments.exposure, 0.3);
+    t.l.uhr.advance(2_000);
+    t.l.laufen(3);
+    assert_eq!(upserts(&t.l), vorher_upserts, "nichts gespeichert");
+    assert_eq!(sidecars(&t), vorher_sidecars, "keine Begleitdatei");
+}
+
+/// Lupe auf dem Bild der Sitzung: `Full` geht an die Lupe (ein Vollbild im
+/// Speicher); haelt die Lupe es beim Zurueckwechseln noch, bekommt die
+/// Sitzung dasselbe `Arc` zurueck (kein Neu-Decode).
+#[test]
+fn uebergabe_an_lupe_und_zurueck_an_sitzung() {
+    let mut t = aufbau("t16-full-zurueck", 3, true);
+    let (alt, past) = sitzung_mit_verlauf(&mut t);
+    t.l.app().open_loupe(ImageId(1), OpenedFrom::Key);
+    t.l.laufen(2);
+    assert!(!t.l.a().session().unwrap().full_available);
+    let p = t.open.provided();
+    assert_eq!(p.len(), 1);
+    assert!(
+        std::sync::Arc::ptr_eq(&p[0].2, &alt),
+        "Uebergabe ohne Kopie"
+    );
+    // Die Attrappe haelt das `Arc` wie der Opener-Thread bzw. die Lupe.
+    t.l.app().dispatch(cmd::VIEW_EDITOR);
+    t.l.laufen(2);
+    assert!(!t.lupe_offen());
+    assert!(t.l.a().session().unwrap().full_available, "sofort zurueck");
+    assert_eq!(t.l.a().loupe_counters().session_full_restored, 1);
+    let zurueck =
+        t.l.a()
+            .live_export_item()
+            .and_then(|e| e.live)
+            .map(|(_, f, _, _)| f)
+            .unwrap();
+    assert!(std::sync::Arc::ptr_eq(&zurueck, &alt), "dasselbe Vollbild");
+    assert_eq!(t.l.a().state().past_len(), past);
+}
+
+/// Ruling B: Lupe zu gibt freien Speicher zurueck (`malloc_trim` auf
+/// eigenem Kurzlaeufer, Zaehler in der App).
+#[test]
+fn lupe_zu_gibt_speicher_zurueck() {
+    let mut t = aufbau("t16-trim", 3, false);
+    t.l.app().open_loupe(ImageId(2), OpenedFrom::Key);
+    t.l.laufen(2);
+    let vorher = t.l.a().loupe_counters().heap_trims;
+    t.l.app().close_loupe(false);
+    t.l.laufen(1);
+    assert_eq!(t.l.a().loupe_counters().heap_trims, vorher + 1);
+}

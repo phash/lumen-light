@@ -11,6 +11,7 @@
 //! Eingang ist die `DecoderRegistry` (LibRaw fuer RAW, `image` fuer
 //! JPEG/PNG/TIFF), Antworten prueft der Host (`check_answer`).
 
+pub mod alloc;
 mod compression;
 mod decode;
 mod decoder;
