@@ -26,7 +26,7 @@ use lumen_raw::{
 
 use crate::io_worker::Waker;
 use crate::render::{
-    PrepareJob, PreparedKind, PreparedValue, Preparer, RenderError, denoise_drag_edge,
+    PrepareJob, PreparedKind, PreparedValue, Preparer, ProxyOutputs, RenderError, denoise_drag_edge,
 };
 
 /// Ereignis des Loaders fuer die App.
@@ -193,6 +193,7 @@ impl<P: PreparedValue + Send + 'static> Loader<P> {
                                 proxy,
                                 drag_edge,
                                 denoise_drag_edge: denoise_drag_edge(drag_edge),
+                                outputs: ProxyOutputs::Editor,
                             };
                             (PreparedKind::Proxy, preparer(job))
                         }
@@ -420,6 +421,7 @@ impl<P: PreparedValue + Send + 'static> Loader<P> {
                         proxy,
                         drag_edge,
                         denoise_drag_edge: denoise_drag_edge(drag_edge),
+                        outputs: ProxyOutputs::Editor,
                     },
                     out,
                 );

@@ -15,7 +15,7 @@ use egui_kittest::kittest::NodeT;
 use lumen::loupe::open::FakeOpenCall;
 use lumen::loupe::zoom::{DRAG_THRESHOLD_PX, ZoomDrawn};
 use lumen::loupe::{FakeLoupeOpen, LoupeOpenEvent, OpenedFrom};
-use lumen::render::RenderSlot;
+use lumen::render::{ProxyOutputs, RenderSlot};
 use lumen::ui::ids;
 use lumen_catalog::{CatalogEvent, EditRow, ImageId, ThumbKind};
 use lumen_core::editor::EditorState;
@@ -803,6 +803,54 @@ fn proxy_gpu_frei_im_zoom_und_neuaufbau() {
         "genau ein Develop"
     );
     assert_eq!(t.l.render.slot_drops().last(), Some(&RenderSlot::Tile));
+}
+
+/// N7 Task 16 (Uebertrag Task 5 Minor 3): der erste Upload eines Platzes
+/// bestellt dessen Ausgabe, der Neuaufbau nach dem Zoom nur die Quelle (die
+/// Ausgabe des Platzes bleibt); vorher entstand dabei eine Ausgabe, die
+/// beim Einsetzen sofort wegfiel.
+#[test]
+fn neuaufbau_nach_zoom_nur_quelle() {
+    let mut t = lupe(1);
+    t.bereit(1, 6000, 4000, None);
+    // Upload-Generation des Fensterbildes (nicht die des Decode-Auftrags).
+    let g =
+        t.l.a()
+            .loupe()
+            .and_then(|v| v.image(1))
+            .map(|i| i.generation)
+            .expect("Bild im Fenster");
+    let erst: Vec<ProxyOutputs> =
+        t.l.render
+            .proxy_outputs()
+            .into_iter()
+            .filter(|(n, _)| *n == g)
+            .map(|(_, o)| o)
+            .collect();
+    assert_eq!(erst, vec![ProxyOutputs::Slot], "erster Upload mit Ausgabe");
+    t.zoom_knopf();
+    t.warte_kachel(1);
+    t.zoom_knopf();
+    t.l.warte("Neuaufbau", |l| {
+        l.render
+            .proxy_outputs()
+            .iter()
+            .filter(|(n, _)| *n == g)
+            .count()
+            >= 2
+    });
+    let alle: Vec<ProxyOutputs> =
+        t.l.render
+            .proxy_outputs()
+            .into_iter()
+            .filter(|(n, _)| *n == g)
+            .map(|(_, o)| o)
+            .collect();
+    assert_eq!(
+        alle,
+        vec![ProxyOutputs::Slot, ProxyOutputs::SourceOnly],
+        "Neuaufbau ohne neue Ausgabe"
+    );
 }
 
 #[test]

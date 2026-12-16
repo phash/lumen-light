@@ -15,6 +15,7 @@
 //! `LUMEN_DIAG=frames` (`lifecycle`, `diag`, `ui::quit`) und `--selftest`
 //! (`selftest`).
 
+pub mod alloc_tune;
 pub mod app;
 pub mod autosave;
 pub mod builtin_panels;
@@ -25,6 +26,7 @@ pub mod commands;
 pub mod device;
 pub mod diag;
 pub mod diag_headless;
+pub mod diag_loupe;
 pub mod events;
 pub mod export_worker;
 pub mod folder;

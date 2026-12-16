@@ -2770,6 +2770,12 @@ fn lies_half(gpu: &Gpu, texture: &wgpu::Texture) -> Option<Vec<[f32; 4]>> {
     )
 }
 
+/// Test-/Selbsttest-Readback (N7 Task 16, Kachel-Hash): `lies_textur`.
+#[doc(hidden)]
+pub fn __read_texture(gpu: &Gpu, texture: &wgpu::Texture, texel: u32) -> Option<Vec<u8>> {
+    lies_textur(gpu, texture, texel)
+}
+
 /// Nur Test-Readbacks: kopiert `texture` (Mip 0, `texel` Byte je Texel) in
 /// einen abbildbaren Puffer und liefert die Bytes zeilenweise ohne Polster.
 /// `None` bei einem Fehler. Wartet auf die GPU.

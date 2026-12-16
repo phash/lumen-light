@@ -36,6 +36,9 @@ pub(super) struct BatchUi {
     pub(super) status_due: Option<Millis>,
     /// Laufendes `undo_batch`.
     pub(super) undo_req: Option<u64>,
+    /// Letztes Ergebnis (angewandt, ausgewaehlt) eines eigenen Auftrags
+    /// (Selbsttest, N7 Task 16).
+    pub(super) last_applied: Option<(usize, usize)>,
 }
 
 impl<R: Renderer> LumenApp<R> {
@@ -49,6 +52,22 @@ impl<R: Renderer> LumenApp<R> {
     /// Sichtbarer Toast.
     pub fn batch_toast(&self) -> Option<&Toast> {
         self.batch.toast.as_ref()
+    }
+
+    /// Testhaken (Selbsttest `--selftest-catalog`, N7 Task 16): offener
+    /// Batch-Dialog zum Waehlen des Presets.
+    pub fn __batch_dialog_mut(&mut self) -> Option<&mut BatchDialog> {
+        self.batch.dialog.as_mut()
+    }
+
+    /// Testhaken: „Anwenden“ wie der Knopf (laeuft im naechsten `logic()`).
+    pub fn __batch_confirm(&mut self) {
+        self.batch.actions.push(BatchDialogAction::Confirm);
+    }
+
+    /// Testhaken: (angewandt, ausgewaehlt) des letzten eigenen Auftrags.
+    pub fn __batch_last_applied(&self) -> Option<(usize, usize)> {
+        self.batch.last_applied
     }
 
     /// Letzte Preset-Anwendung, die sich zuruecknehmen laesst.
@@ -282,6 +301,7 @@ impl<R: Renderer> LumenApp<R> {
                     return;
                 }
                 let total = d.ids.len();
+                self.batch.last_applied = Some((outcome.applied, total));
                 self.batch.dialog = None;
                 let text = batch_apply::applied_text(outcome.applied, total);
                 self.batch.toast = Some(Toast::new(text.clone(), true, now));

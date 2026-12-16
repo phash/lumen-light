@@ -10,6 +10,10 @@
 # Seit N8 Task 10 export_ms, export_web_ms, export_bg_core_p95 und die
 # Export-Schritte (Decode, Rauschmodell, Rendern, Verkleinern, Kodieren,
 # Schreiben) der Vorgabe Voll.
+# Seit N7 Task 16 die Lupen-Gates prefetch_render_ms, zoom_tile_ms,
+# zoom_tile_denoise_ms, sharpness_ms, sharpness_overlay_ms und die
+# Bericht-Werte prefetch_render_denoise_ms, sharpness_tile_ms, Overlay
+# Kanten/Heatmap.
 #
 # Messregel (Manuel 2026-12-07, G11 = Option 3): vor der Serie Vorbedingung
 # „ruhige testbox“ (scripts/ruhige-testbox.sh: kein fremder Slot, PSI cpu
@@ -90,7 +94,11 @@ for gate in ["core_p95_ms", "edit_p95_ms", "heavy_p95_ms", "heavy_drag_p95_ms",
              "edit_maskpass_p95_ms", "heavy_maskpass_p95_ms",
              "denoise_pass_proxy_ms", "denoise_pass_drag_ms",
              "editable_ms", "noise_estimate_proxy_ms",
-             "export_ms", "export_web_ms", "export_bg_core_p95"]:
+             "export_ms", "export_web_ms", "export_bg_core_p95",
+             "prefetch_render_ms", "prefetch_render_denoise_ms", "zoom_tile_ms",
+             "zoom_tile_denoise_ms", "sharpness_ms", "sharpness_tile_ms",
+             "sharpness_overlay_ms", "sharpness_overlay_edges_ms",
+             "sharpness_overlay_heat_ms"]:
     zeile(gate, [l.get(gate) for l in laeufe])
 
 exporte = [(l.get("export") or {}).get("full") or {} for l in laeufe]

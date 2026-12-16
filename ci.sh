@@ -64,6 +64,15 @@ desktop_ci() {
         local rc=$?
         rm -f "$katalog_json"
         [ "$rc" -eq 0 ] || return 1
+        # Batch-Apply-Gate (N7 Task 16, Ruling 13): 1 000 Bilder mit Standard-Gruppen,
+        # Transaktion inkl. pending_writes, ohne Dateien zu schreiben.
+        local batch_json
+        batch_json="$(mktemp "${TMPDIR:-/tmp}/lumen-catalog-batch.XXXXXXXX.json")" || return 1
+        (cd "$ROOT/desktop" && cargo run --release -p lumen-bench -- catalog-batch \
+            --gate testbox --out "$batch_json")
+        rc=$?
+        rm -f "$batch_json"
+        [ "$rc" -eq 0 ] || return 1
         # Kamera-Import und Export gegen ein echtes volles Dateisystem (Loop-ext4, sudo;
         # Review r1 EB-11, r2 EXPORTBENCH-5): `platte_voll*` duerfen hier nicht SKIPpen.
         (cd "$ROOT/desktop" && bash scripts/n6-card-tests.sh) || return 1

@@ -1,5 +1,5 @@
 //! `lumen --selftest-catalog ORDNER` (N6 Task 22, Spec „Windows“ →
-//! „tb-win-Test“): Katalog-Selbsttest ohne Fenster und ohne GPU.
+//! „tb-win-Test“): Katalog-Selbsttest ohne Fenster (Schritte 9/10 mit GPU).
 //!
 //! Ablauf auf einem frischen Katalog in einem eigenen Temp-Ordner (nie der
 //! Katalog des Nutzers):
@@ -14,12 +14,22 @@
 //! 6. `bewertung`: 3 Sterne auf das erste RAW (nach Namen) aus `ORDNER`.
 //! 7. `xmp_geschrieben`: `<base>.xmp` daneben (Einstellung Standard an,
 //!    O1 = b), keine `.xmp`/`.lumen` auf der Karte (A47).
-//! 8. `watcher_start_ms`: Referenz-Import von `LUMEN_SELFTEST_WATCH`
-//!    (10 000 Dateien, `selftest.ps1`), Dauer bis die Ueberwachung steht
-//!    (unter Windows inklusive Datei-ID-Cache, A72); Grenze 5 000 ms.
+//! 8. `presets_default`: 20 Default-Presets im frischen Katalog (N7).
+//! 9. `lupe` (N7 Task 16): echte App ohne Fenster (`Gpu::headless`, VM:
+//!    WARP) auf demselben Katalog, Lupe auf der ersten Kamera-Kopie (nach
+//!    Namen), einmal blaettern, 1:1, SHA-256 der Kachel-Pixel
+//!    (`loupe_tile_hash`).
+//! 10. `batch_applied`: Batch-Apply (erstes Preset, Standard-Gruppen) auf
+//!     die ersten 2 Kamera-Kopien im Scratch-Zielordner, nie auf Bilder des
+//!     referenzierten Ordners; beide `.lumen` liegen danach neben den Kopien
+//!     (`batch_sidecars`).
+//! 11. `watcher_start_ms`: Referenz-Import von `LUMEN_SELFTEST_WATCH`
+//!     (10 000 Dateien, `selftest.ps1`), Dauer bis die Ueberwachung steht
+//!     (unter Windows inklusive Datei-ID-Cache, A72); Grenze 5 000 ms.
 //!
-//! Ergebnis `catalog-selftest.json` im aktuellen Ordner (`{ ok, steps }`,
-//! je Schritt `name`, `ok`, `detail`, `value`). Ein Waechter-Thread schreibt
+//! Ergebnis `catalog-selftest.json` im aktuellen Ordner (`{ ok, steps,
+//! loupe_tile_hash, presets_default, batch_applied, batch_sidecars }`, je
+//! Schritt `name`, `ok`, `detail`, `value`). Ein Waechter-Thread schreibt
 //! nach `GESAMT_S` den Stand und beendet den Prozess.
 
 use std::path::{Path, PathBuf};
@@ -27,10 +37,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use lumen_catalog::presets::PresetOrigin;
 use lumen_catalog::query::{LibraryQuery, Source};
 use lumen_catalog::{
-    CardImportPlan, CardInfo, Catalog, CatalogEvent, CatalogPaths, JobId, JobKind,
+    CardImportPlan, CardInfo, Catalog, CatalogEvent, CatalogPaths, ImageId, JobId, JobKind,
 };
+use lumen_core::editor::keys::cmd;
+use lumen_gpu::Gpu;
+use sha2::{Digest, Sha256};
+
+use crate::app::LumenApp;
+use crate::diag_headless::{FRAME, Offscreen, SIZE};
+use crate::diag_loupe::headless_app;
+use crate::loupe::OpenedFrom;
+use crate::render::{RenderSlot, Renderer, WgpuRenderer};
 use lumen_catalog::{JobSummary, Notify};
 use lumen_core::formats::{RAW_EXT_COUNT, SUPPORTED_EXT};
 use lumen_core::library::filter::LibraryFilter;
@@ -42,7 +62,7 @@ pub const FILE_NAME: &str = "catalog-selftest.json";
 /// Wurzel fuer die Watcher-Messung (10 000 Dateien).
 pub const ENV_WATCH: &str = "LUMEN_SELFTEST_WATCH";
 /// Schritte in dieser Reihenfolge.
-pub const STEPS: [&str; 8] = [
+pub const STEPS: [&str; 11] = [
     "katalog_anlegen",
     "referenz_import",
     "karte_erkannt",
@@ -50,10 +70,21 @@ pub const STEPS: [&str; 8] = [
     "duplikat_zweiter_lauf",
     "bewertung",
     "xmp_geschrieben",
+    "presets_default",
+    "lupe",
+    "batch_applied",
     "watcher_start_ms",
 ];
 /// Gesetzte Bewertung (Sterne).
 pub const RATING: u8 = 3;
+/// Default-Presets im frischen Katalog (N7 Task 9/10).
+pub const DEFAULT_PRESETS: i64 = 20;
+/// Batch-Apply auf so viele Kamera-Kopien (N7 Task 16).
+pub const BATCH_IMAGES: usize = 2;
+/// Lupe: Bild live, `Full`, Kachel (WARP in der VM ist langsam).
+const LUPE: Duration = Duration::from_secs(180);
+/// Batch-Ergebnis und Begleitdateien.
+const BATCH: Duration = Duration::from_secs(60);
 /// A72: dauert das Anlegen der Ueberwachung laenger, nimmt der Watcher
 /// `NoCache` (Ledger).
 pub const WATCH_MAX_MS: i64 = 5_000;
@@ -85,6 +116,14 @@ pub struct CatalogStep {
 pub struct CatalogSelftestReport {
     pub ok: bool,
     pub steps: Vec<CatalogStep>,
+    /// N7 Task 16: SHA-256 (hex) der RGBA8-Pixel der 1:1-Kachel.
+    pub loupe_tile_hash: Option<String>,
+    /// Anzahl Default-Presets im frischen Katalog (Soll 20).
+    pub presets_default: Option<i64>,
+    /// Vom Batch-Apply geaenderte Bilder (Soll 2).
+    pub batch_applied: Option<i64>,
+    /// Begleitdateien (Dateinamen) neben den Kamera-Kopien nach dem Batch.
+    pub batch_sidecars: Vec<String>,
 }
 
 impl Default for CatalogSelftestReport {
@@ -98,6 +137,10 @@ impl CatalogSelftestReport {
     pub fn new() -> Self {
         Self {
             ok: false,
+            loupe_tile_hash: None,
+            presets_default: None,
+            batch_applied: None,
+            batch_sidecars: Vec::new(),
             steps: STEPS
                 .iter()
                 .map(|n| CatalogStep {
@@ -555,12 +598,86 @@ fn ablauf(ordner: &Path, tmp: &Path, report: &Shared) {
         None,
     );
 
-    // 8. Watcher-Start ueber 10 000 Dateien.
+    // 8. Default-Presets im frischen Katalog (N7 Task 16).
+    l.cat.list_presets(10);
+    let liste = l.warte(ANTWORT, |e| match e {
+        CatalogEvent::PresetsListed { req: 10, presets } => Some(presets.clone()),
+        _ => None,
+    });
+    let n = liste.map(|p| {
+        p.iter()
+            .filter(|r| r.origin == PresetOrigin::Default)
+            .count() as i64
+    });
+    lock(report).presets_default = n;
+    set(
+        STEPS[7],
+        n == Some(DEFAULT_PRESETS),
+        format!("{n:?} Default-Presets (Soll {DEFAULT_PRESETS})"),
+        n,
+    );
+
+    // Kamera-Kopien nach Namen: Lupe und Batch nur auf ihnen (nie auf
+    // Bildern des referenzierten Ordners).
+    l.cat.query(
+        LibraryQuery {
+            source: Source::All,
+            filter: LibraryFilter::default(),
+            sticky: Vec::new(),
+        },
+        11,
+    );
+    let ids = l
+        .warte(ANTWORT, |e| match e {
+            CatalogEvent::QueryDone(q) if q.generation == 11 => Some(q.ids.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    l.cat.fetch_rows(ids, 12);
+    let mut kopien: Vec<(ImageId, PathBuf)> = l
+        .warte(ANTWORT, |e| match e {
+            CatalogEvent::Rows {
+                generation: 12,
+                rows,
+            } => Some(rows.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.path.starts_with(&ziel))
+        .map(|r| (r.id, r.path))
+        .collect();
+    kopien.sort_by(|a, b| a.1.file_name().cmp(&b.1.file_name()));
+    kopien.truncate(BATCH_IMAGES);
+
+    // 9. Lupe, 10. Batch in der App; danach der Katalog neu fuer 11.
+    let Lauf { cat, .. } = l;
+    cat.shutdown();
+    app_schritte(&paths, &kopien, report);
+    let mut l = Lauf {
+        cat: Catalog::open(paths.clone(), Arc::new(|| {})),
+        rest: Vec::new(),
+    };
+    if l.warte(OEFFNEN, |e| {
+        matches!(e, CatalogEvent::Opened(_)).then_some(())
+    })
+    .is_none()
+    {
+        set(
+            STEPS[10],
+            false,
+            "Katalog nicht wieder offen".to_owned(),
+            None,
+        );
+        return;
+    }
+
+    // 11. Watcher-Start ueber 10 000 Dateien.
     let Some(watch) = std::env::var_os(ENV_WATCH)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
     else {
-        set(STEPS[7], false, format!("{ENV_WATCH} fehlt"), None);
+        set(STEPS[10], false, format!("{ENV_WATCH} fehlt"), None);
         l.cat.shutdown();
         return;
     };
@@ -582,7 +699,7 @@ fn ablauf(ordner: &Path, tmp: &Path, report: &Shared) {
     };
     match (steht, ms) {
         (true, Some(ms)) => set(
-            STEPS[7],
+            STEPS[10],
             n > 0 && ms <= WATCH_MAX_MS,
             format!(
                 "{ms} ms fuer {n} Dateien in {} (Grenze {WATCH_MAX_MS} ms), Import: {import}",
@@ -591,7 +708,7 @@ fn ablauf(ordner: &Path, tmp: &Path, report: &Shared) {
             Some(ms),
         ),
         _ => set(
-            STEPS[7],
+            STEPS[10],
             false,
             format!(
                 "Ueberwachung von {} nicht angelegt ({import})",
@@ -605,4 +722,185 @@ fn ablauf(ordner: &Path, tmp: &Path, report: &Shared) {
         eprintln!("selftest-catalog: Katalog-Fehler: {fehler:?}");
     }
     l.cat.shutdown();
+}
+
+/// App ohne Fenster fuer Lupe und Batch.
+struct AppLauf {
+    off: Offscreen,
+    app: LumenApp<WgpuRenderer>,
+}
+
+impl AppLauf {
+    fn schritt(&mut self) -> Result<(), String> {
+        let t = Instant::now();
+        self.off.frame(&mut self.app)?;
+        if let Some(rest) = FRAME.checked_sub(t.elapsed()) {
+            std::thread::sleep(rest);
+        }
+        Ok(())
+    }
+
+    /// Frames bis `ok`; `Ok(false)` nach `max`.
+    fn bis(&mut self, max: Duration, mut ok: impl FnMut(&Self) -> bool) -> Result<bool, String> {
+        let bis = Instant::now() + max;
+        while Instant::now() < bis {
+            self.schritt()?;
+            if ok(self) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn aktuell(&self) -> Option<(i64, bool, bool)> {
+        self.app
+            .loupe()
+            .map(|v| (v.state.current, v.live, v.full_seen))
+    }
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Schritte 9 (`lupe`) und 10 (`batch_applied`) in der echten App ohne
+/// Fenster (`Gpu::headless`, in der VM WARP) auf dem Katalog `paths`:
+/// Lupe auf der ersten Kamera-Kopie, einmal blaettern, 1:1, SHA-256 der
+/// Kachel; Batch mit dem ersten Preset der Liste und den Standard-Gruppen
+/// auf die ersten zwei Kamera-Kopien, bis beide `.lumen` daneben liegen.
+fn app_schritte(paths: &CatalogPaths, kopien: &[(ImageId, PathBuf)], report: &Shared) {
+    let set = |name: &str, ok: bool, detail: String, value: Option<i64>| {
+        eprintln!("selftest-catalog: {name} ok={ok} {detail}");
+        lock(report).set(name, ok, detail, value);
+    };
+    if kopien.len() < BATCH_IMAGES {
+        set(STEPS[8], false, format!("Kamera-Kopien: {kopien:?}"), None);
+        return;
+    }
+    let gpu = match Gpu::headless() {
+        Ok(g) => Arc::new(g),
+        Err(e) => {
+            set(STEPS[8], false, format!("kein GPU-Geraet: {e}"), None);
+            return;
+        }
+    };
+    let off = Offscreen::new(gpu, SIZE);
+    let rctx = off.ctx().clone();
+    let notify: Notify = Arc::new(move || rctx.request_repaint());
+    let app = headless_app(
+        &off,
+        Catalog::open(paths.clone(), notify),
+        Some(paths.data_dir.clone()),
+    );
+    let mut a = AppLauf { off, app };
+    if let Err(e) = lupe(&mut a, kopien, report) {
+        set(STEPS[8], false, e, None);
+    }
+    if let Err(e) = batch(&mut a, kopien, report) {
+        set(STEPS[9], false, e, None);
+    }
+    eframe::App::on_exit(&mut a.app);
+}
+
+fn lupe(a: &mut AppLauf, kopien: &[(ImageId, PathBuf)], report: &Shared) -> Result<(), String> {
+    let erste = kopien[0].0;
+    let geladen = a.bis(OEFFNEN, |a| {
+        a.app.library().loaded() && a.app.library().ids().contains(&erste)
+    })?;
+    if !geladen {
+        return Err("Bibliothek ohne Kamera-Kopie".to_owned());
+    }
+    a.app.open_loupe(erste, OpenedFrom::Key);
+    if !a.bis(LUPE, |a| a.aktuell().is_some_and(|c| c.1))? {
+        return Err(format!("Lupe: {} nicht live", kopien[0].1.display()));
+    }
+    a.app.dispatch(cmd::LOUPE_NEXT);
+    if !a.bis(LUPE, |a| {
+        a.aktuell().is_some_and(|c| c.0 != erste.0 && c.1 && c.2)
+    })? {
+        return Err(format!("Blaettern: {:?}", a.aktuell()));
+    }
+    a.app.dispatch(cmd::LOUPE_ZOOM_TOGGLE);
+    if !a.bis(LUPE, |a| {
+        a.app.__loupe_zoom_drawn().is_some_and(|d| d.tile.is_some())
+    })? {
+        return Err("1:1-Kachel kam nicht".to_owned());
+    }
+    let groesse = a.app.renderer().slot_texture(RenderSlot::Tile).map(|t| t.1);
+    let px = a
+        .app
+        .renderer()
+        .__read_slot(RenderSlot::Tile)
+        .ok_or("Kachel nicht lesbar")?;
+    let hash = hex(&Sha256::digest(&px));
+    lock(report).loupe_tile_hash = Some(hash.clone());
+    lock(report).set(
+        STEPS[8],
+        true,
+        format!(
+            "Kachel {groesse:?} von Bild {:?}, SHA-256 {hash}",
+            a.aktuell()
+        ),
+        None,
+    );
+    eprintln!("selftest-catalog: lupe ok Kachel {groesse:?} {hash}");
+    a.app.close_loupe(false);
+    a.schritt()?;
+    Ok(())
+}
+
+fn batch(a: &mut AppLauf, kopien: &[(ImageId, PathBuf)], report: &Shared) -> Result<(), String> {
+    {
+        let sel = a.app.__library_mut().selection_mut();
+        sel.clear();
+        for (id, _) in &kopien[..BATCH_IMAGES] {
+            sel.toggle(id.0);
+        }
+    }
+    a.schritt()?;
+    a.app.dispatch(cmd::PRESETS_BATCH_APPLY);
+    if !a.bis(ANTWORT, |a| {
+        a.app.batch_dialog().is_some_and(|d| d.presets.is_some())
+    })? {
+        return Err("Batch-Dialog ohne Preset-Liste".to_owned());
+    }
+    let d = a.app.__batch_dialog_mut().ok_or("kein Batch-Dialog")?;
+    let erstes = d
+        .presets
+        .as_ref()
+        .and_then(|p| p.first().cloned())
+        .ok_or("Preset-Liste leer")?;
+    d.preset = Some(erstes.0);
+    a.app.__batch_confirm();
+    if !a.bis(BATCH, |a| a.app.__batch_last_applied().is_some())? {
+        return Err("kein Batch-Ergebnis".to_owned());
+    }
+    let (applied, total) = a.app.__batch_last_applied().unwrap_or_default();
+    let neben: Vec<PathBuf> = kopien[..BATCH_IMAGES]
+        .iter()
+        .map(|(_, p)| lumen_sidecar::beside_path(p))
+        .collect();
+    let da = a.bis(BATCH, |_| neben.iter().all(|p| p.is_file()))?;
+    let namen: Vec<String> = neben
+        .iter()
+        .filter(|p| p.is_file())
+        .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .collect();
+    {
+        let mut r = lock(report);
+        r.batch_applied = Some(applied as i64);
+        r.batch_sidecars = namen.clone();
+    }
+    let ok = da && applied == BATCH_IMAGES && total == BATCH_IMAGES;
+    lock(report).set(
+        STEPS[9],
+        ok,
+        format!(
+            "{applied} von {total} mit \"{}\", Begleitdateien {namen:?} (alle da: {da})",
+            erstes.1
+        ),
+        Some(applied as i64),
+    );
+    eprintln!("selftest-catalog: batch_applied ok={ok} {applied}/{total} {namen:?}");
+    Ok(())
 }

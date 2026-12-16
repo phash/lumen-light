@@ -3,10 +3,12 @@
 
 use std::process::ExitCode;
 
-use lumen::{cli, device, diag, diag_headless, lifecycle, selftest, strings};
+use lumen::{cli, device, diag, diag_headless, diag_loupe, lifecycle, selftest, strings};
 
 fn main() -> ExitCode {
     let main_start = std::time::Instant::now();
+    // Vor allen Threads: feste mmap-Schwelle (N7 Task 16, Lupen-Budget).
+    lumen::alloc_tune::tune();
     let args = match cli::parse(std::env::args_os().skip(1)) {
         Ok(a) => a,
         Err(e) => {
@@ -44,6 +46,15 @@ fn main() -> ExitCode {
     // LUMEN_DIAG=library (N6 Task 21): ohne eframe-Fenster messen.
     match diag::LibraryDiag::from_env() {
         Ok(Some(d)) => return diag_headless::run(d, main_start),
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
+    }
+    // LUMEN_DIAG=loupe (N7 Task 16): Lupen-Ablauf ohne eframe-Fenster.
+    match diag::LoupeDiag::from_env() {
+        Ok(Some(d)) => return diag_loupe::run(&d),
         Ok(None) => {}
         Err(e) => {
             eprintln!("{e}");

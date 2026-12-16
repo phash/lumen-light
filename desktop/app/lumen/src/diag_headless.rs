@@ -82,6 +82,8 @@ pub struct Offscreen {
     ctx: egui::Context,
     frame: eframe::Frame,
     start: Instant,
+    /// Eingabe fuer den naechsten Frame (N7 Task 16: Ziehen im Zoom).
+    events: Vec<egui::Event>,
 }
 
 impl Offscreen {
@@ -117,6 +119,7 @@ impl Offscreen {
             ctx: egui::Context::default(),
             frame: eframe::Frame::_new_kittest(),
             start: Instant::now(),
+            events: Vec::new(),
         }
     }
 
@@ -127,6 +130,16 @@ impl Offscreen {
     /// Renderer der App auf diesem Geraet und diesem egui-Renderer.
     pub fn renderer(&self) -> WgpuRenderer {
         WgpuRenderer::new(Arc::clone(&self.gpu), Arc::clone(&self.egui))
+    }
+
+    /// Eingabe-Ereignisse fuer den naechsten Frame.
+    pub fn push_events(&mut self, ev: impl IntoIterator<Item = egui::Event>) {
+        self.events.extend(ev);
+    }
+
+    /// Geraet der Offscreen-Ausgabe.
+    pub fn gpu(&self) -> &Arc<Gpu> {
+        &self.gpu
     }
 
     /// `CreationContext` ohne Fenster (wie egui_kittest).
@@ -143,6 +156,7 @@ impl Offscreen {
             time: Some(self.start.elapsed().as_secs_f64()),
             predicted_dt: FRAME.as_secs_f32(),
             focused: true,
+            events: std::mem::take(&mut self.events),
             ..Default::default()
         };
         let ctx = self.ctx.clone();

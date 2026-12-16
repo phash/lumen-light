@@ -1,0 +1,657 @@
+//! N7 Task 16: Lupen-Gates (`prefetch_render_ms`, `zoom_tile_ms`,
+//! `zoom_tile_denoise_ms`, `sharpness_ms`, `sharpness_overlay_ms`) und die
+//! Berichtswerte `prefetch_render_denoise_ms`, `sharpness_tile_ms`.
+//!
+//! Messweg wie der Spike Task 1 (`desktop/spikes/n7-viewwindow`, Ledger
+//! Task 1), aber mit den Crate-Funktionen (`lumen_gpu::sharpness::measure`,
+//! `measure_tile`, `Developer::render_sharpness_overlay`):
+//!
+//! - Decode einmal ueber `open_staged` (Proxy 2560 + voller Decode).
+//! - Je Wert `runs` Laeufe zu 20 Wiederholungen nach mindestens 3
+//!   Aufwaermrunden und mindestens 1 s Aufwaermen; p95 je Lauf nach
+//!   naechstem Rang; Wert = schlechtestes p95 (Mittel der p95 im JSON).
+//! - `prefetch_render_ms`: `invalidate_caches`, `SourceTexture::upload`
+//!   (Proxy) + Warten, dann Develop `FRAME_EDIT` in Proxy-Ausgabegroesse ueber
+//!   `render_timed` (GPU-Zeit aus `GpuTimer`); Summe Upload + GPU.
+//!   `prefetch_render_denoise_ms` dasselbe mit Frame-Set `detail`
+//!   (Rauschmodell auf dem Proxy).
+//! - `zoom_tile_ms`: R = 3840 x 2160 in der Mitte der vollen Ausgabe
+//!   (`FRAME_EDIT`), `source_window`; je Wiederholung Schnitt + Upload +
+//!   `render_uncached_ref` (alle Paesse gesammelt, eine Einreichung zwischen
+//!   zwei Zeitstempeln) + `measure_tile` des Fensters. `zoom_tile_denoise_ms`
+//!   dasselbe mit `detail` (Rauschmodell auf `Full`), R auf 6 MP gedeckelt.
+//!   `sharpness_tile_ms` = `measure_tile` allein (Fenster von `zoom_tile_ms`).
+//! - `sharpness_ms` = CPU-Zeit `measure(Full, Rauschmodell Full, Proxy-Kante)`.
+//! - `sharpness_overlay_ms` = GPU-Zeit eines warmen Overlay-Passes (Kanten)
+//!   in Proxy-Ausgabegroesse mit `FRAME_EDIT`-Geometrie: 10 gleiche Paesse
+//!   ungestoppt davor in derselben Einreichung, Zeitstempel nur um den
+//!   gemessenen Pass (nie ein Pass allein nach Leerlauf, Task 1 kalt
+//!   4,35-4,55 ms). Heatmap wird gleich gemessen und berichtet.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use lumen_gpu::sharpness::{Thresholds, measure, measure_tile};
+use lumen_gpu::{
+    DevelopParams, Developer, Gpu, GpuTimer, OverlayMode, RenderRef, SharpnessTextures,
+    SourceTexture, estimate_noise, frame_sets, output_size, source_window,
+};
+use lumen_raw::{DecoderRegistry, OpenOptions, Rgb16Image, StageEvent, open_staged};
+use serde_json::{Value, json};
+
+use crate::gate::LoupeResult;
+use crate::measure::{PROXY_LONG_EDGE, frame_adjustments, median, percentile, round2};
+
+/// Wiederholungen je Lauf, Aufwaermen (Task 1).
+const REPS: usize = 20;
+const WARMUP: usize = 3;
+const WARMUP_MS: f64 = 1_000.0;
+/// Rauschschaetzung wie die App (`NOISE_STRIDE`).
+const NOISE_STRIDE: u32 = 2;
+/// Kachel R und Deckel mit Entrauschen (Spec „Zoom“).
+const ZOOM_R: [u32; 2] = [3840, 2160];
+const CAP_DENOISE_PX: u64 = 6_000_000;
+/// Ungestoppte Overlay-Paesse vor dem gemessenen (Task 1).
+const OVERLAY_PRE: usize = 10;
+const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+const DECODE_TIMEOUT: Duration = Duration::from_secs(180);
+
+pub const METHOD: &str = "N7 Task 1/16: je Wert runs Laeufe x 20 nach >= 3 Aufwaermrunden und >= 1 s; p95 naechster Rang je Lauf, Wert = schlechtestes p95. prefetch: invalidate_caches + SourceTexture::upload(Proxy 2560) + render_timed FRAME_EDIT bzw. detail(Proxy-Modell) in Proxy-Ausgabegroesse (GPU-Zeit GpuTimer). zoom_tile: R 3840x2160 Mitte (denoise: <= 6 MP), source_window, Schnitt + Upload + render_uncached_ref (eine Einreichung zwischen Zeitstempeln) + measure_tile. sharpness_ms: measure(Full, Modell Full, Proxy-Kante). sharpness_overlay: render_sharpness_overlay in Proxy-Ausgabegroesse FRAME_EDIT, 10 Paesse ungestoppt davor, Zeitstempel nur um den gemessenen Pass; Gate = Kanten";
+
+/// Ergebnis der Lupen-Messung.
+pub struct LoupeMeasure {
+    pub result: LoupeResult,
+    pub json: Value,
+}
+
+/// Dekodierte Eingaben (fuer die Wiederholung unter `--retry-red-frames`).
+pub struct LoupeInputs {
+    proxy: Rgb16Image,
+    full: Rgb16Image,
+}
+
+fn ms(t: Instant) -> f64 {
+    t.elapsed().as_secs_f64() * 1000.0
+}
+
+fn wait(gpu: &Gpu) -> Result<(), String> {
+    gpu.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .map(|_| ())
+        .map_err(|e| format!("poll: {e}"))
+}
+
+/// Proxy (2560) und voller Decode wie die App (`open_staged`).
+pub fn decode(path: &Path, registry: &Arc<DecoderRegistry>) -> Result<LoupeInputs, String> {
+    let opts = OpenOptions {
+        proxy_long_edge: PROXY_LONG_EDGE,
+        full: true,
+        max_threads: None,
+        ..OpenOptions::default()
+    };
+    let open = open_staged(path.to_path_buf(), opts, Arc::clone(registry));
+    let mut proxy = None;
+    let mut full = None;
+    while proxy.is_none() || full.is_none() {
+        match open.recv_timeout(DECODE_TIMEOUT) {
+            Some(StageEvent::Editable { proxy: p, .. }) => proxy = Some(p),
+            Some(StageEvent::Full { image, .. }) => full = Some(image),
+            Some(StageEvent::Failed(e)) => return Err(format!("Decode {}: {e}", path.display())),
+            Some(_) => {}
+            None => return Err(format!("Decode {}: keine Stufe mehr", path.display())),
+        }
+    }
+    match (proxy, full) {
+        (Some(proxy), Some(full)) => Ok(LoupeInputs { proxy, full }),
+        _ => Err("Decode unvollstaendig".to_string()),
+    }
+}
+
+/// Ausschnitt `f` (x, y, w, h) einer `Rgb16Image` (Zeilenkopie).
+fn cut(img: &Rgb16Image, f: [u32; 4]) -> Rgb16Image {
+    let mut data = Vec::with_capacity(f[2] as usize * f[3] as usize * 3);
+    let breite = img.width as usize;
+    for y in f[1] as usize..(f[1] + f[3]) as usize {
+        let s = (y * breite + f[0] as usize) * 3;
+        data.extend_from_slice(&img.data[s..s + f[2] as usize * 3]);
+    }
+    Rgb16Image {
+        width: f[2],
+        height: f[3],
+        data,
+    }
+}
+
+/// R mit Groesse `size` (gekappt auf `out_full`) um die Mitte `center`.
+fn rect_at(center: [f64; 2], size: [u32; 2], out_full: [u32; 2]) -> [u32; 4] {
+    let w = size[0].min(out_full[0]);
+    let h = size[1].min(out_full[1]);
+    let x = (center[0] - f64::from(w) / 2.0).round().max(0.0) as u32;
+    let y = (center[1] - f64::from(h) / 2.0).round().max(0.0) as u32;
+    [x.min(out_full[0] - w), y.min(out_full[1] - h), w, h]
+}
+
+/// Seitenmasse mit Flaeche <= `cap_px` und Seitenverhaeltnis von `size`.
+fn capped(size: [u32; 2], cap_px: u64) -> [u32; 2] {
+    let a = u64::from(size[0]) * u64::from(size[1]);
+    if a <= cap_px {
+        return size;
+    }
+    let f = (cap_px as f64 / a as f64).sqrt();
+    let mut w = (f64::from(size[0]) * f).floor() as u32;
+    let mut h = (f64::from(size[1]) * f).floor() as u32;
+    while u64::from(w) * u64::from(h) > cap_px {
+        if w >= h {
+            w -= 1;
+        } else {
+            h -= 1;
+        }
+    }
+    [w, h]
+}
+
+fn ziel(gpu: &Gpu, size: [u32; 2]) -> (wgpu::Texture, wgpu::TextureView) {
+    let t = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("bench-loupe-out"),
+        size: wgpu::Extent3d {
+            width: size[0],
+            height: size[1],
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let v = t.create_view(&wgpu::TextureViewDescriptor::default());
+    (t, v)
+}
+
+/// GPU-Zeitstempel um eine Folge von Command-Buffern (Stempel in eigenen
+/// Encodern davor und danach, `TIMESTAMP_QUERY_INSIDE_ENCODERS`).
+struct Stempel {
+    qs: wgpu::QuerySet,
+    resolve: wgpu::Buffer,
+    read: wgpu::Buffer,
+    period_ns: f64,
+}
+
+impl Stempel {
+    fn new(gpu: &Gpu) -> Result<Stempel, String> {
+        let noetig =
+            wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+        if !gpu.device.features().contains(noetig) {
+            return Err("keine Zeitstempel in Encodern".to_string());
+        }
+        Ok(Stempel {
+            qs: gpu.device.create_query_set(&wgpu::QuerySetDescriptor {
+                label: Some("bench-loupe-stempel"),
+                ty: wgpu::QueryType::Timestamp,
+                count: 2,
+            }),
+            resolve: gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("bench-loupe-stempel-resolve"),
+                size: 16,
+                usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }),
+            read: gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("bench-loupe-stempel-read"),
+                size: 16,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            period_ns: f64::from(gpu.queue.get_timestamp_period()),
+        })
+    }
+
+    /// `pre` laeuft ungestoppt direkt vor `bufs` in derselben Einreichung;
+    /// GPU-Spanne nur um `bufs` in ms.
+    fn run_after(
+        &self,
+        gpu: &Gpu,
+        pre: Vec<wgpu::CommandBuffer>,
+        bufs: Vec<wgpu::CommandBuffer>,
+    ) -> Result<f64, String> {
+        let enc = || {
+            gpu.device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None })
+        };
+        let mut e0 = enc();
+        e0.write_timestamp(&self.qs, 0);
+        let mut e1 = enc();
+        e1.write_timestamp(&self.qs, 1);
+        e1.resolve_query_set(&self.qs, 0..2, &self.resolve, 0);
+        e1.copy_buffer_to_buffer(&self.resolve, 0, &self.read, 0, 16);
+        let mut alle = pre;
+        alle.push(e0.finish());
+        alle.extend(bufs);
+        alle.push(e1.finish());
+        gpu.queue.submit(alle);
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.read
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r);
+            });
+        wait(gpu)?;
+        rx.recv_timeout(Duration::from_secs(10))
+            .map_err(|e| format!("Zeitstempel: {e}"))?
+            .map_err(|e| format!("Zeitstempel: {e}"))?;
+        let t = {
+            let d = self
+                .read
+                .slice(..)
+                .get_mapped_range()
+                .map_err(|e| format!("Zeitstempel: {e}"))?;
+            let a = u64::from_le_bytes(d[0..8].try_into().unwrap_or([0; 8]));
+            let b = u64::from_le_bytes(d[8..16].try_into().unwrap_or([0; 8]));
+            (b > a).then(|| (b - a) as f64 * self.period_ns / 1e6)
+        };
+        self.read.unmap();
+        t.ok_or_else(|| "Zeitstempel ohne Spanne".to_string())
+    }
+}
+
+/// Teilzeiten einer Wiederholung (ms).
+#[derive(Clone, Copy, Default)]
+struct Probe {
+    cut_ms: f64,
+    upload_ms: f64,
+    gpu_ms: f64,
+    sharp_ms: f64,
+}
+
+impl Probe {
+    fn total(self) -> f64 {
+        self.cut_ms + self.upload_ms + self.gpu_ms + self.sharp_ms
+    }
+}
+
+/// `runs` Laeufe zu `REPS` Wiederholungen nach dem Aufwaermen; Rueckgabe
+/// schlechtestes p95 und JSON.
+fn series(
+    name: &str,
+    runs: usize,
+    mut f: impl FnMut() -> Result<Probe, String>,
+) -> Result<(f64, Value), String> {
+    let t = Instant::now();
+    let mut n = 0;
+    while n < WARMUP || ms(t) < WARMUP_MS {
+        f()?;
+        n += 1;
+    }
+    let mut laeufe = Vec::new();
+    let mut p95s = Vec::new();
+    for lauf in 0..runs.max(1) {
+        let probes = (0..REPS).map(|_| f()).collect::<Result<Vec<_>, _>>()?;
+        let col = |g: fn(&Probe) -> f64| probes.iter().map(g).collect::<Vec<f64>>();
+        let total = col(|p| p.total());
+        let p95 = percentile(&total, 95.0);
+        p95s.push(p95);
+        laeufe.push(json!({
+            "lauf": lauf + 1,
+            "p95_ms": round2(p95),
+            "median_ms": round2(median(&total)),
+            "cut_ms_median": round2(median(&col(|p| p.cut_ms))),
+            "upload_ms_median": round2(median(&col(|p| p.upload_ms))),
+            "gpu_ms_median": round2(median(&col(|p| p.gpu_ms))),
+            "gpu_ms_p95": round2(percentile(&col(|p| p.gpu_ms), 95.0)),
+            "sharp_ms_median": round2(median(&col(|p| p.sharp_ms))),
+        }));
+    }
+    let worst = p95s.iter().copied().fold(f64::MIN, f64::max);
+    let mean = p95s.iter().sum::<f64>() / p95s.len() as f64;
+    eprintln!(
+        "[loupe] {name}: schlechtester p95 {worst:.2} ms, Mittel {mean:.2} ms ({})",
+        p95s.iter()
+            .map(|v| format!("{v:.2}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    Ok((
+        worst,
+        json!({ "worst_p95_ms": round2(worst), "mean_p95_ms": round2(mean), "runs": laeufe }),
+    ))
+}
+
+fn base_params() -> Result<DevelopParams, String> {
+    Ok(DevelopParams::from_adjustments(&frame_adjustments()?))
+}
+
+/// Proxy-Upload + Develop in Proxy-Ausgabegroesse (`render_timed`).
+fn prefetch(
+    gpu: &Gpu,
+    dev: &Developer,
+    proxy: &Rgb16Image,
+    p: &DevelopParams,
+    runs: usize,
+    name: &str,
+) -> Result<(f64, Value), String> {
+    let size = output_size(proxy.width, proxy.height, p);
+    let (_t, view) = ziel(gpu, size);
+    let mut timer = GpuTimer::new(gpu).ok_or("kein GpuTimer (TIMESTAMP_QUERY)")?;
+    let (worst, mut j) = series(name, runs, || {
+        dev.invalidate_caches();
+        let t = Instant::now();
+        let src = SourceTexture::upload(gpu, proxy).map_err(|e| e.to_string())?;
+        wait(gpu)?;
+        let upload_ms = ms(t);
+        dev.render_timed(gpu, &src, p, &view, size, &mut timer)
+            .map_err(|e| e.to_string())?;
+        wait(gpu)?;
+        for _ in 0..50 {
+            timer.poll_results();
+            if let Some(&g) = timer.drain_recorded().last() {
+                return Ok(Probe {
+                    upload_ms,
+                    gpu_ms: g,
+                    ..Probe::default()
+                });
+            }
+            wait(gpu)?;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Err("kein Zeitstempel".to_string())
+    })?;
+    j["size"] = json!(size);
+    j["passes"] = json!(dev.__last_pass_labels());
+    Ok((worst, j))
+}
+
+/// Zoom-Kachel: Schnitt + Upload + Render (Stempel) + `measure_tile`.
+#[allow(clippy::too_many_arguments)]
+fn zoom(
+    gpu: &Gpu,
+    dev: &Developer,
+    st: &Stempel,
+    full: &Rgb16Image,
+    p: &DevelopParams,
+    cap: u64,
+    th: &Thresholds,
+    runs: usize,
+    name: &str,
+) -> Result<(f64, Value, [u32; 4]), String> {
+    let src_size = [full.width, full.height];
+    let out_full = output_size(full.width, full.height, p);
+    let mitte = [f64::from(out_full[0]) / 2.0, f64::from(out_full[1]) / 2.0];
+    let r = rect_at(mitte, capped(ZOOM_R, cap), out_full);
+    let window = source_window(p, src_size, out_full, r);
+    let rr = RenderRef {
+        src_size,
+        window,
+        out_size: out_full,
+        out_tile: r,
+    };
+    let (worst, mut j) = series(name, runs, || {
+        let t = Instant::now();
+        let img = cut(full, window);
+        let cut_ms = ms(t);
+        let t = Instant::now();
+        let src = SourceTexture::upload(gpu, &img).map_err(|e| e.to_string())?;
+        wait(gpu)?;
+        let upload_ms = ms(t);
+        let mut bufs = Vec::new();
+        let _tex = dev
+            .render_uncached_ref(gpu, &src, p, rr, &mut |cmd, _| {
+                bufs.push(cmd);
+                None
+            })
+            .map_err(|e| e.to_string())?;
+        let gpu_ms = st.run_after(gpu, Vec::new(), bufs)?;
+        let t = Instant::now();
+        let maske = measure_tile(full, window, th);
+        let sharp_ms = ms(t);
+        std::hint::black_box(maske);
+        Ok(Probe {
+            cut_ms,
+            upload_ms,
+            gpu_ms,
+            sharp_ms,
+        })
+    })?;
+    j["r"] = json!(r);
+    j["window"] = json!(window);
+    j["passes"] = json!(dev.__last_pass_labels());
+    Ok((worst, j, window))
+}
+
+/// Gemeinsamer Stand der Overlay-Serien.
+#[derive(Clone, Copy)]
+struct OverlayCx<'a> {
+    gpu: &'a Gpu,
+    dev: &'a Developer,
+    st: &'a Stempel,
+    tex: &'a SharpnessTextures,
+    p: &'a DevelopParams,
+    r: RenderRef,
+}
+
+/// Warmer Overlay-Pass in Proxy-Ausgabegroesse (`FRAME_EDIT`).
+fn overlay(
+    cx: &OverlayCx<'_>,
+    mode: OverlayMode,
+    runs: usize,
+    name: &str,
+) -> Result<(f64, Value), String> {
+    let OverlayCx {
+        gpu,
+        dev,
+        st,
+        tex,
+        p,
+        r,
+    } = *cx;
+    let (worst, mut j) = series(name, runs, || {
+        let mut pre = Vec::new();
+        for _ in 0..OVERLAY_PRE {
+            dev.render_sharpness_overlay(gpu, tex, p, r, mode, &mut |cmd, _| {
+                pre.push(cmd);
+                None
+            })
+            .map_err(|e| e.to_string())?;
+        }
+        let mut bufs = Vec::new();
+        dev.render_sharpness_overlay(gpu, tex, p, r, mode, &mut |cmd, _| {
+            bufs.push(cmd);
+            None
+        })
+        .map_err(|e| e.to_string())?;
+        Ok(Probe {
+            gpu_ms: st.run_after(gpu, pre, bufs)?,
+            ..Probe::default()
+        })
+    })?;
+    j["size"] = json!([r.out_tile[2], r.out_tile[3]]);
+    Ok((worst, j))
+}
+
+/// Overlay-Serien beider Anzeigearten (Gate = Kanten).
+pub fn overlay_series(
+    gpu: &Gpu,
+    inputs: &LoupeInputs,
+    runs: usize,
+) -> Result<(f64, f64, Value), String> {
+    let LoupeInputs { proxy, full } = inputs;
+    let dev = Developer::new(gpu, FORMAT);
+    dev.wait_variants();
+    let st = Stempel::new(gpu)?;
+    let noise = estimate_noise(full, NOISE_STRIDE);
+    let map = measure(full, &noise, proxy.width.max(proxy.height));
+    let edit = frame_sets::frame_edit(base_params()?);
+    let size = output_size(proxy.width, proxy.height, &edit);
+    let r = RenderRef::whole(map.src_size[0], map.src_size[1], size);
+    let tex = SharpnessTextures::upload(gpu, &map).map_err(|e| e.to_string())?;
+    let cx = OverlayCx {
+        gpu,
+        dev: &dev,
+        st: &st,
+        tex: &tex,
+        p: &edit,
+        r,
+    };
+    let (kanten, kj) = overlay(&cx, OverlayMode::Edges, runs, "sharpness_overlay_edges_ms")?;
+    let (heat, hj) = overlay(&cx, OverlayMode::Heatmap, runs, "sharpness_overlay_heat_ms")?;
+    Ok((kanten, heat, json!({ "edges": kj, "heatmap": hj })))
+}
+
+/// Die ganze Lupen-Messung; Software-Adapter wird nicht gemessen (die Gates
+/// SKIPpen bzw. scheitern dort ohnehin wie `core_p95`).
+pub fn measure_loupe(
+    gpu: &Gpu,
+    path: &str,
+    registry: &Arc<DecoderRegistry>,
+    runs: usize,
+) -> (LoupeMeasure, Option<LoupeInputs>) {
+    let a = gpu.adapter_summary();
+    if a.software || a.device_type == wgpu::DeviceType::Cpu {
+        return (
+            LoupeMeasure {
+                result: LoupeResult::default(),
+                json: json!({ "skipped": "Software-Adapter, nicht gemessen" }),
+            },
+            None,
+        );
+    }
+    let fehler = |e: String| LoupeMeasure {
+        result: LoupeResult {
+            error: Some(e.clone()),
+            ..LoupeResult::default()
+        },
+        json: json!({ "error": e }),
+    };
+    let inputs = match crate::measure::guarded(|| decode(Path::new(path), registry)) {
+        Ok(i) => i,
+        Err(e) => return (fehler(e), None),
+    };
+    let r = crate::measure::guarded(|| messen(gpu, &inputs, runs));
+    match r {
+        Ok(m) => (m, Some(inputs)),
+        Err(e) => (fehler(e), Some(inputs)),
+    }
+}
+
+fn messen(gpu: &Gpu, inputs: &LoupeInputs, runs: usize) -> Result<LoupeMeasure, String> {
+    let LoupeInputs { proxy, full } = inputs;
+    let base = base_params()?;
+    let edit = frame_sets::frame_edit(base.clone());
+    let dev = Developer::new(gpu, FORMAT);
+    dev.wait_variants();
+    let st = Stempel::new(gpu)?;
+
+    // Vorab-Entwickeln.
+    let detail_proxy = frame_sets::detail(base.clone(), estimate_noise(proxy, NOISE_STRIDE));
+    let (pre, pre_j) = prefetch(gpu, &dev, proxy, &edit, runs, "prefetch_render_ms")?;
+    let (pre_dn, pre_dn_j) = prefetch(
+        gpu,
+        &dev,
+        proxy,
+        &detail_proxy,
+        runs,
+        "prefetch_render_denoise_ms",
+    )?;
+
+    // Zoom-Kachel.
+    let full_long = full.width.max(full.height);
+    let t = Instant::now();
+    let noise_full = estimate_noise(full, NOISE_STRIDE);
+    let sigma_ms = ms(t);
+    let th = Thresholds::from_noise(&noise_full, full_long);
+    let detail_full = frame_sets::detail(base, noise_full);
+    let (tile, tile_j, w0) = zoom(
+        gpu,
+        &dev,
+        &st,
+        full,
+        &edit,
+        u64::MAX,
+        &th,
+        runs,
+        "zoom_tile_ms",
+    )?;
+    let (tile_dn, tile_dn_j, _) = zoom(
+        gpu,
+        &dev,
+        &st,
+        full,
+        &detail_full,
+        CAP_DENOISE_PX,
+        &th,
+        runs,
+        "zoom_tile_denoise_ms",
+    )?;
+    let (sharp_tile, sharp_tile_j) = series("sharpness_tile_ms", runs, || {
+        let t = Instant::now();
+        let m = measure_tile(full, w0, &th);
+        let sharp_ms = ms(t);
+        std::hint::black_box(m);
+        Ok(Probe {
+            sharp_ms,
+            ..Probe::default()
+        })
+    })?;
+    drop(dev);
+
+    // Schaerfemessung (CPU) auf `Full`.
+    let long_proxy = proxy.width.max(proxy.height);
+    let (sharp, sharp_j) = series("sharpness_ms", runs, || {
+        let t = Instant::now();
+        let m = measure(full, &noise_full, long_proxy);
+        let sharp_ms = ms(t);
+        std::hint::black_box(m);
+        Ok(Probe {
+            sharp_ms,
+            ..Probe::default()
+        })
+    })?;
+
+    // Overlay (GPU, warm).
+    let (kanten, heat, ov_j) = overlay_series(gpu, inputs, runs)?;
+
+    Ok(LoupeMeasure {
+        result: LoupeResult {
+            prefetch_render_ms: Some(pre),
+            prefetch_render_denoise_ms: Some(pre_dn),
+            zoom_tile_ms: Some(tile),
+            zoom_tile_denoise_ms: Some(tile_dn),
+            sharpness_ms: Some(sharp),
+            sharpness_tile_ms: Some(sharp_tile),
+            sharpness_overlay_ms: Some(kanten),
+            sharpness_overlay_edges_ms: Some(kanten),
+            sharpness_overlay_heat_ms: Some(heat),
+            error: None,
+        },
+        json: json!({
+            "method": METHOD,
+            "proxy": [proxy.width, proxy.height],
+            "full": [full.width, full.height],
+            "sigma_estimate_full_ms": round2(sigma_ms),
+            "prefetch_render_ms": pre_j,
+            "prefetch_render_denoise_ms": pre_dn_j,
+            "zoom_tile_ms": tile_j,
+            "zoom_tile_denoise_ms": tile_dn_j,
+            "sharpness_tile_ms": sharp_tile_j,
+            "sharpness_ms": sharp_j,
+            "sharpness_overlay": ov_j,
+        }),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deckel_haelt_seitenverhaeltnis() {
+        let c = capped(ZOOM_R, CAP_DENOISE_PX);
+        assert!(u64::from(c[0]) * u64::from(c[1]) <= CAP_DENOISE_PX);
+        assert_eq!(capped(ZOOM_R, u64::MAX), ZOOM_R);
+        let r = rect_at([3000.0, 2000.0], ZOOM_R, [6048, 4032]);
+        assert_eq!(r, [1080, 920, 3840, 2160]);
+    }
+}

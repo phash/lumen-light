@@ -31,8 +31,8 @@ use lumen_gpu::{
 };
 
 use super::{
-    FrameTimings, PrepareJob, PreparedKind, PreparedValue, Preparer, ReadbackRequest, RenderError,
-    RenderSlot, Renderer, Target,
+    FrameTimings, PrepareJob, PreparedKind, PreparedValue, Preparer, ProxyOutputs, ReadbackRequest,
+    RenderError, RenderSlot, Renderer, Target,
 };
 
 /// Ein aufgezeichneter (gelungener) `render`-Aufruf.
@@ -179,6 +179,8 @@ struct Zustand {
     prepare_errors: VecDeque<RenderError>,
     /// Generationen der begonnenen `Proxy`-Auftraege (N7 Task 7, Fix 1).
     proxy_jobs: Vec<u64>,
+    /// N7 Task 16: Generation und `ProxyOutputs` je `Proxy`-Auftrag.
+    proxy_outputs: Vec<(u64, ProxyOutputs)>,
     /// Ein Histogramm-Lauf ist unterwegs.
     histogramm_offen: bool,
     /// Anfrage waehrend eines Laufs: wird nach dessen Abholung neu gestellt
@@ -323,6 +325,11 @@ impl FakeHandle {
     /// gescheiterte).
     pub fn proxy_jobs(&self) -> Vec<u64> {
         self.z().proxy_jobs.clone()
+    }
+
+    /// N7 Task 16: Generation und angeforderte Ausgaben je `Proxy`-Auftrag.
+    pub fn proxy_outputs(&self) -> Vec<(u64, ProxyOutputs)> {
+        self.z().proxy_outputs.clone()
     }
 
     /// N7 Task 6: Bezuege der begonnenen Kachel-Auftraege.
@@ -676,8 +683,9 @@ impl Renderer for FakeRenderer {
                 }
             } else {
                 let mut z = handle.z();
-                if kind == PreparedKind::Proxy {
+                if let PrepareJob::Proxy { outputs, .. } = &job {
                     z.proxy_jobs.push(generation);
+                    z.proxy_outputs.push((generation, *outputs));
                 }
                 if let Some(e) = z.prepare_errors.pop_front() {
                     return Err(e);
@@ -1167,6 +1175,7 @@ mod tests {
             }),
             drag_edge: 960,
             denoise_drag_edge: 960,
+            outputs: ProxyOutputs::Editor,
         }
     }
 
@@ -1213,6 +1222,7 @@ mod tests {
             }),
             drag_edge,
             denoise_drag_edge: super::super::denoise_drag_edge(drag_edge),
+            outputs: ProxyOutputs::Editor,
         };
         // Ohne Modellfunktion kein Modell.
         assert_eq!(prep(job(2400, 1600, 1200)).unwrap().noise(), None);

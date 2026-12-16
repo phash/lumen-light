@@ -21,7 +21,7 @@ use super::loupe_app::embedded_instant;
 use crate::loupe::compare::{COMPARE_SLOTS, CompareReturn, CompareTrigger, CompareView};
 use crate::loupe::open::WindowEntry;
 use crate::loupe::{EditWait, LoupeImage, LoupeOpenEvent, LoupePrepJob, LoupeReq, Reach};
-use crate::render::{PrepareJob, Renderer};
+use crate::render::{PrepareJob, ProxyOutputs, Renderer};
 use crate::strings;
 use crate::ui::ids;
 use crate::ui::library_compare::{self, CompareAction, CompareModel, PaneModel};
@@ -319,6 +319,11 @@ impl<R: Renderer> LumenApp<R> {
         if c.images.iter().any(|i| i.installed || i.uploading) {
             return;
         }
+        let outputs = if self.renderer.slot_texture(c.images[k].slot).is_some() {
+            ProxyOutputs::SourceOnly
+        } else {
+            ProxyOutputs::Slot
+        };
         let i = &mut c.images[k];
         if i.gpu_failed {
             return;
@@ -334,6 +339,7 @@ impl<R: Renderer> LumenApp<R> {
                 proxy: Arc::clone(proxy),
                 drag_edge: 0,
                 denoise_drag_edge: 0,
+                outputs,
             },
         };
         i.uploading = true;

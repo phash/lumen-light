@@ -125,6 +125,22 @@ pub trait PreparedValue {
     }
 }
 
+/// Ausgaben, die `lumen-prepare` zu einem Proxy anlegt (N7 Task 16,
+/// Uebertrag Task 5 Minor 3): ein Lupen-Platz, der seine Ausgabe schon hat,
+/// bekommt nur die Quelle; vorher entstand dort eine Ausgabe (~17,5 MB beim
+/// Z6III-Proxy) und wurde beim Einsetzen sofort verworfen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyOutputs {
+    /// Editor: `Full`, `Before` und die Ziehbilder.
+    Editor,
+    /// Lupen-Platz ohne Ausgabe: nur die Ausgabe des Platzes.
+    Slot,
+    /// Lupen-Platz mit Ausgabe: nur die Quelle (Neuaufbau nach dem Zoom,
+    /// erneuter Upload). Fehlt die Ausgabe beim Einsetzen doch, legt
+    /// `render_slot` sie an.
+    SourceOnly,
+}
+
 /// Auftrag an `lumen-prepare`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PrepareJob {
@@ -145,6 +161,8 @@ pub enum PrepareJob {
         proxy: Arc<Rgb16Image>,
         drag_edge: u32,
         denoise_drag_edge: u32,
+        /// Welche Ausgaben der Preparer dazu anlegt (N7 Task 16).
+        outputs: ProxyOutputs,
     },
     /// Rauschschaetzung auf dem vollen Decode (nach `Full`, Ruling 3).
     Noise {
@@ -503,6 +521,9 @@ struct ProxySatz {
 enum Inhalt {
     Preview(Ziel),
     Proxy(Box<ProxySatz>),
+    /// Proxy fuer einen Lupen-Platz (`ProxyOutputs::Slot`/`SourceOnly`):
+    /// Generation, Schaetzung, Quelle, Ausgabe nur bei `Slot`.
+    SlotProxy(u64, NoiseModel, SourceTexture, Option<Ziel>),
     /// Rauschmodell aus dem vollen Decode samt Generation.
     Noise(u64, NoiseModel),
     /// Quellfenster der Zoom-Kachel samt Bezug und Kachel-Maske
@@ -520,7 +541,7 @@ impl PreparedValue for WgpuPrepared {
     fn kind(&self) -> PreparedKind {
         match self.0 {
             Inhalt::Preview(_) => PreparedKind::Preview,
-            Inhalt::Proxy(_) => PreparedKind::Proxy,
+            Inhalt::Proxy(_) | Inhalt::SlotProxy(..) => PreparedKind::Proxy,
             Inhalt::Noise(..) => PreparedKind::Noise,
             Inhalt::Tile(..) => PreparedKind::Tile,
             Inhalt::Sharpness(..) => PreparedKind::Sharpness,
@@ -531,6 +552,7 @@ impl PreparedValue for WgpuPrepared {
         match &self.0 {
             Inhalt::Preview(_) | Inhalt::Tile(..) | Inhalt::Sharpness(..) => None,
             Inhalt::Proxy(s) => Some((s.generation, s.noise)),
+            Inhalt::SlotProxy(g, m, ..) => Some((*g, *m)),
             Inhalt::Noise(g, m) => Some((*g, *m)),
         }
     }
@@ -637,6 +659,14 @@ pub struct WgpuRenderer {
 }
 
 impl WgpuRenderer {
+    /// RGBA8-Pixel der Ausgabe eines Lupen-Platzes bzw. der Kachel (Test und
+    /// Selbsttest `--selftest-catalog`, N7 Task 16), `None` ohne Ausgabe.
+    /// Wartet auf die GPU.
+    pub fn __read_slot(&self, s: RenderSlot) -> Option<Vec<u8>> {
+        let out = self.slots.get(&s)?.out.as_ref()?;
+        lumen_gpu::__read_texture(&self.gpu, &out.texture, 4)
+    }
+
     /// `egui` ist `RenderState::renderer` von eframe (bzw. in Tests ein
     /// eigener auf demselben Geraet). Setzt den Handler fuer unbehandelte
     /// wgpu-Fehler des Geraets.
@@ -801,16 +831,20 @@ impl WgpuRenderer {
 
     /// Platz `s` mit neuer Quelle und Ausgabe belegen; die egui-ID wird beim
     /// ersten Mal mit dem Filter des Platzes angemeldet, danach umgehaengt.
-    fn platz_neu(&mut self, s: RenderSlot, source: SourceTexture, out: Ziel) {
+    /// Setzt Quelle und Ausgabe des Platzes; ohne Ausgabe
+    /// (`ProxyOutputs::SourceOnly` in einen Platz, der keine mehr hat) zeigt
+    /// die ID den Platzhalter, bis `platz_rendern` die Ausgabe anlegt.
+    fn platz_neu(&mut self, s: RenderSlot, source: SourceTexture, out: Option<Ziel>) {
         if let Some(alt) = self.slots.get_mut(&s).and_then(|x| x.source.take()) {
             self.developer.evict_source(alt.id);
         }
         let filter = s.filter();
+        let view = out.as_ref().map_or(&self.platzhalter.view, |z| &z.view);
         let id = match self.slots.get(&s) {
             Some(x) => {
                 self.egui.write().update_egui_texture_from_wgpu_texture(
                     &self.gpu.device,
-                    &out.view,
+                    view,
                     filter,
                     x.id,
                 );
@@ -819,7 +853,7 @@ impl WgpuRenderer {
             None => self
                 .egui
                 .write()
-                .register_native_texture(&self.gpu.device, &out.view, filter),
+                .register_native_texture(&self.gpu.device, view, filter),
         };
         let mut satz = self
             .slots
@@ -828,7 +862,7 @@ impl WgpuRenderer {
         satz.id = id;
         satz.filter = filter;
         satz.source = Some(source);
-        satz.out = Some(out);
+        satz.out = out;
         satz.tile = None;
         self.slots.insert(s, satz);
     }
@@ -1258,10 +1292,18 @@ fn vorbereiten_ohne_bereich(gpu: &Gpu, job: PrepareJob) -> Result<WgpuPrepared, 
             proxy,
             drag_edge,
             denoise_drag_edge,
+            outputs,
         } => {
             // Ruling 3: Schaetzung im selben Auftrag vor dem Upload.
             let noise = estimate_noise(&proxy, NOISE_STRIDE);
             let source = SourceTexture::upload(gpu, &proxy)?;
+            if outputs != ProxyOutputs::Editor {
+                let out = (outputs == ProxyOutputs::Slot)
+                    .then(|| Ziel::ausgabe(gpu, [source.width, source.height], "lumen-out-slot"));
+                return Ok(WgpuPrepared(Inhalt::SlotProxy(
+                    generation, noise, source, out,
+                )));
+            }
             let kante = proxy.width.max(proxy.height);
             let drag_source = if drag_edge > 0 && drag_edge < kante {
                 Some(SourceTexture::upload(
@@ -1392,8 +1434,11 @@ impl Renderer for WgpuRenderer {
             }
             // Die App tauscht kein Rauschmodell und keine Messung ein (sie
             // liest `noise()`/`sharpness()`), eine Kachel gehoert nur in den
-            // Platz `Tile`.
-            Inhalt::Noise(..) | Inhalt::Tile(..) | Inhalt::Sharpness(..) => {}
+            // Platz `Tile`, ein Platz-Proxy nur in einen Lupen-Platz.
+            Inhalt::Noise(..)
+            | Inhalt::Tile(..)
+            | Inhalt::Sharpness(..)
+            | Inhalt::SlotProxy(..) => {}
         }
     }
 
@@ -1644,8 +1689,12 @@ impl Renderer for WgpuRenderer {
             self.install(p);
             return;
         }
-        let satz = match p.0 {
-            Inhalt::Proxy(satz) if s != RenderSlot::Tile => satz,
+        let (source, full) = match p.0 {
+            Inhalt::Proxy(satz) if s != RenderSlot::Tile => {
+                let ProxySatz { source, full, .. } = *satz;
+                (source, Some(full))
+            }
+            Inhalt::SlotProxy(_, _, source, out) if s != RenderSlot::Tile => (source, out),
             Inhalt::Tile(source, r, edges) if s == RenderSlot::Tile => {
                 self.kachel_einsetzen(source, r, edges);
                 return;
@@ -1654,7 +1703,6 @@ impl Renderer for WgpuRenderer {
             // nur ihren eigenen.
             _ => return,
         };
-        let ProxySatz { source, full, .. } = *satz;
         // Vorhandene Ausgabe bleibt sichtbar, bis neu gerendert wird.
         if let Some(x) = self.slots.get_mut(&s)
             && x.out.is_some()

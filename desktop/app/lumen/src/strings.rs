@@ -45,7 +45,8 @@ ui_strings! {
         --selftest PFAD Selbsttest mit diesem Bild, Ergebnis in selftest.json\n\
         --selftest-catalog ORDNER\n\
         \x20               Katalog-Selbsttest (Import dieses Ordners, Karte,\n\
-        \x20               XMP, Watcher), Ergebnis in catalog-selftest.json\n\
+        \x20               XMP, Presets, Lupe, Batch, Watcher), Ergebnis in\n\
+        \x20               catalog-selftest.json\n\
         --version       Version anzeigen\n\
         --help          Diese Hilfe anzeigen\n";
     /// stderr: mehrere Pfade, danach der geoeffnete Pfad.

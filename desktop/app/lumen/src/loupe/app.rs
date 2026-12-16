@@ -39,7 +39,7 @@ use crate::loupe::{
 };
 use crate::params::params_for_state;
 use crate::render::{
-    PrepareJob, PreparedKind, PreparedValue, RenderSlot, Renderer, denoise_drag_edge,
+    PrepareJob, PreparedKind, PreparedValue, ProxyOutputs, RenderSlot, Renderer, denoise_drag_edge,
 };
 use crate::strings;
 use crate::thumb_jobs::EditorThumbReq;
@@ -737,6 +737,7 @@ impl<R: Renderer> LumenApp<R> {
                 proxy: Arc::clone(proxy),
                 drag_edge,
                 denoise_drag_edge: denoise_drag_edge(drag_edge),
+                outputs: ProxyOutputs::Editor,
             },
         };
         self.editor_gpu_released = false;
@@ -1119,6 +1120,17 @@ impl<R: Renderer> LumenApp<R> {
     /// Proxy eines Fensterbildes (wieder) hochladen, wenn er gebraucht wird
     /// und weder hochgeladen ist noch unterwegs.
     fn loupe_upload(&mut self, id: i64) {
+        // Hat der Platz seine Ausgabe noch (Neuaufbau nach dem Zoom, erneuter
+        // Upload), bestellt der Auftrag nur die Quelle (Task 16, Uebertrag
+        // Task 5 Minor 3).
+        let slot = self
+            .loupe
+            .as_ref()
+            .and_then(|v| v.images().find(|i| i.id == id).map(|i| i.slot));
+        let outputs = match slot {
+            Some(s) if self.renderer.slot_texture(s).is_some() => ProxyOutputs::SourceOnly,
+            _ => ProxyOutputs::Slot,
+        };
         let Some(v) = self.loupe.as_mut() else {
             return;
         };
@@ -1147,6 +1159,7 @@ impl<R: Renderer> LumenApp<R> {
                 proxy: Arc::clone(proxy),
                 drag_edge: 0,
                 denoise_drag_edge: 0,
+                outputs,
             },
         };
         i.uploading = true;

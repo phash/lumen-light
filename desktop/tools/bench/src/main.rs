@@ -7,6 +7,15 @@
 //! `lumen-bench catalog --gate reference|testbox [--quick] [--runs N]` misst
 //! die Katalog-Gates G1–G10 (N6, `catalog.rs`).
 //!
+//! `lumen-bench catalog-batch --gate reference|testbox [--runs N]` misst
+//! `batch_apply_1000_ms` (N7 Task 16, `catalog_batch.rs`).
+//!
+//! N7 Task 16: `--gate` misst zusaetzlich die Lupen-Gates
+//! (`prefetch_render_ms`, `zoom_tile_ms`, `zoom_tile_denoise_ms`,
+//! `sharpness_ms`, `sharpness_overlay_ms`, `loupe.rs`); unter
+//! `--retry-red-frames` wird nur `sharpness_overlay_ms` (GPU-Frame-Gate)
+//! wiederholt.
+//!
 //! `--allow-software` laesst die Frame-Gates (`core_p95`, `edit_p95`,
 //! `heavy_p95`, `heavy_drag_p95`, N5 `detail_p95`, `denoise_drag_ms`,
 //! `denoise_proxy_ms`) auf Software-Adaptern (WARP, lavapipe) oder ohne
@@ -25,17 +34,19 @@
 //! dann `decode_preview_rgba8`, je Median aus 10 Laeufen.
 
 mod catalog;
+mod catalog_batch;
 mod export;
 mod gate;
+mod loupe;
 mod measure;
 
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use gate::{
-    BenchResult, GateLimits, GateProfile, GateReport, check_export, check_gate, device_timestamps,
-    export_bg_failed, frame_gate_failed, merge_export_bg_retry, merge_frame_retry,
-    only_decode_failed,
+    BenchResult, GateLimits, GateProfile, GateReport, check_export, check_gate, check_loupe,
+    device_timestamps, export_bg_failed, frame_gate_failed, loupe_overlay_failed,
+    merge_export_bg_retry, merge_frame_retry, merge_loupe_overlay_retry, only_decode_failed,
 };
 use lumen_gpu::Gpu;
 use lumen_raw::DecoderRegistry;
@@ -166,6 +177,7 @@ fn bench_result(
         export_bg_core_p95_ms: None,
         export_error: None,
         export_bg_error: None,
+        loupe: Default::default(),
         adapter: gpu.adapter_summary(),
     }
 }
@@ -316,6 +328,43 @@ fn run_gate(args: &Args, profile: GateProfile) -> ExitCode {
         export_report = check_export(&result, &limits);
     }
     report.extend(export_report);
+    // N7 Task 16: Lupen-Gates. Nur `sharpness_overlay_ms` ist ein GPU-Frame-
+    // Gate und faellt unter `--retry-red-frames` (4C); die anderen vier
+    // werden nie wiederholt (Serienregel nur ueber `bench5.sh`).
+    eprintln!("[gate {profile}] Lupen-Messung");
+    let (mut lp, lp_inputs) = loupe::measure_loupe(&gpu, path, &registry, args.runs);
+    result = BenchResult {
+        loupe: lp.result.clone(),
+        ..result
+    };
+    let mut loupe_report = check_loupe(&result, &limits);
+    let mut overlay_first = None;
+    if args.retry_red_frames && loupe_overlay_failed(&result, &limits) {
+        print_report(profile, &loupe_report);
+        eprintln!(
+            "[gate {profile}] sharpness_overlay_ms rot, Wiederholung der Overlay-Messung (zählt nur rot, wenn auch die Wiederholung rot ist)"
+        );
+        let (wert, fehler, wj) = match &lp_inputs {
+            Some(i) => match guarded(|| loupe::overlay_series(&gpu, i, args.runs)) {
+                Ok((k, _, j)) => (Some(k), None, j),
+                Err(e) => (None, Some(e.clone()), json!({ "error": e })),
+            },
+            None => (None, Some("keine Eingaben".to_string()), Value::Null),
+        };
+        let merged = merge_loupe_overlay_retry(&result, wert, fehler.clone(), &limits);
+        overlay_first = Some(json!({
+            "sharpness_overlay_ms": result.loupe.sharpness_overlay_ms.map(measure::round2),
+            "report": report_json(&loupe_report),
+            "retry_sharpness_overlay_ms": wert.map(measure::round2),
+            "retry_error": fehler,
+            "retry": wj,
+        }));
+        result = merged;
+        lp.result = result.loupe.clone();
+        loupe_report = check_loupe(&result, &limits);
+    }
+    drop(lp_inputs);
+    report.extend(loupe_report);
     print_report(profile, &report);
     let l = limits;
     let mut gate = json!({
@@ -335,11 +384,17 @@ fn run_gate(args: &Args, profile: GateProfile) -> ExitCode {
             "export_ms": l.export_ms,
             "export_report_only": l.export_report_only,
             "export_bg_core_p95": l.export_bg_core_p95_ms,
+            "prefetch_render_ms": l.prefetch_render_ms,
+            "zoom_tile_ms": l.zoom_tile_ms,
+            "zoom_tile_denoise_ms": l.zoom_tile_denoise_ms,
+            "sharpness_ms": l.sharpness_ms,
+            "sharpness_overlay_ms": l.sharpness_overlay_ms,
         },
         "passed": report.failures.is_empty(),
         "retried": first.is_some(),
         "frame_retried": frame_first.is_some(),
         "export_bg_retried": export_bg_first.is_some(),
+        "loupe_overlay_retried": overlay_first.is_some(),
     });
     if let (Some(o), Value::Object(r)) = (gate.as_object_mut(), report_json(&report)) {
         o.extend(r);
@@ -357,6 +412,12 @@ fn run_gate(args: &Args, profile: GateProfile) -> ExitCode {
             gate["frame_first_attempt"] = json!({});
         }
         gate["frame_first_attempt"]["export_bg"] = b;
+    }
+    if let Some(o) = overlay_first {
+        if !gate["frame_first_attempt"].is_object() {
+            gate["frame_first_attempt"] = json!({});
+        }
+        gate["frame_first_attempt"]["sharpness_overlay"] = o;
     }
     let out = json!({
         "host": host_json(),
@@ -383,6 +444,16 @@ fn run_gate(args: &Args, profile: GateProfile) -> ExitCode {
         "export_web_ms": result.export_web_ms.map(measure::round2),
         "export_bg_core_p95": result.export_bg_core_p95_ms.map(measure::round2),
         "export": ex.json,
+        "prefetch_render_ms": result.loupe.prefetch_render_ms.map(measure::round2),
+        "prefetch_render_denoise_ms": result.loupe.prefetch_render_denoise_ms.map(measure::round2),
+        "zoom_tile_ms": result.loupe.zoom_tile_ms.map(measure::round2),
+        "zoom_tile_denoise_ms": result.loupe.zoom_tile_denoise_ms.map(measure::round2),
+        "sharpness_ms": result.loupe.sharpness_ms.map(measure::round2),
+        "sharpness_tile_ms": result.loupe.sharpness_tile_ms.map(measure::round2),
+        "sharpness_overlay_ms": result.loupe.sharpness_overlay_ms.map(measure::round2),
+        "sharpness_overlay_edges_ms": result.loupe.sharpness_overlay_edges_ms.map(measure::round2),
+        "sharpness_overlay_heat_ms": result.loupe.sharpness_overlay_heat_ms.map(measure::round2),
+        "loupe": lp.json,
         "files": [file.json],
         "frame": frame_json,
         "gate": gate,
@@ -397,6 +468,16 @@ fn run_gate(args: &Args, profile: GateProfile) -> ExitCode {
 
 fn main() -> ExitCode {
     let mut roh = std::env::args().skip(1).peekable();
+    if roh.peek().map(String::as_str) == Some("catalog-batch") {
+        roh.next();
+        return match catalog_batch::parse_args(roh) {
+            Ok(a) => catalog_batch::run(&a, host_json()),
+            Err(e) => {
+                eprintln!("Fehler: {e}\n{}", catalog_batch::USAGE);
+                ExitCode::from(2)
+            }
+        };
+    }
     if roh.peek().map(String::as_str) == Some("catalog") {
         roh.next();
         return match catalog::parse_catalog_args(roh) {

@@ -54,6 +54,8 @@ windows-sys.workspace = true
 # Nur das Feature wayland-csd-adwaita-notitle (Feature-Vereinigung mit eframes winit).
 [target.'cfg(target_os = "linux")'.dependencies]
 winit.workspace = true
+# N7 Task 16: feste mmap-Schwelle des glibc-malloc (`alloc_tune`).
+libc.workspace = true
 
 [dev-dependencies]
 egui_kittest.workspace = true

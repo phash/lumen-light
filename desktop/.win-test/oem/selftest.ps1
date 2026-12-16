@@ -105,6 +105,8 @@ function Invoke-Katalog {
         New-Item -ItemType File -Path (Join-Path $sub ('IMG_{0:D5}.JPG' -f ($i + 1))) | Out-Null
     }
     Write-Output ('  Watcher-Baum angelegt: ' + (Get-ChildItem -Recurse -File $watch).Count + ' Dateien in ' + [int]((Get-Date) - $t0).TotalSeconds + ' s')
+    # N7 Task 16: Bestand des Referenz-Ordners (Name, Groesse, SHA-256) vor dem Lauf.
+    $vorher = Get-ChildItem -File $ref | Sort-Object Name | ForEach-Object { $_.Name + ' ' + $_.Length + ' ' + (Get-FileHash -Algorithm SHA256 $_.FullName).Hash }
     $env:LUMEN_REPO_ROOT = Join-Path $Work 'repo'
     $env:LUMEN_DATA_DIR = Join-Path $dir 'data'
     $env:LUMEN_CACHE_DIR = Join-Path $dir 'cache'
@@ -120,6 +122,18 @@ function Invoke-Katalog {
     Get-Content (Join-Path $dir 'ausgabe.txt') -Tail 40 | ForEach-Object { Write-Output ('    ' + $_) }
     Write-Output '  XMP im Referenz-Ordner:'
     Get-ChildItem $ref | ForEach-Object { Write-Output ('    ' + $_.Name) }
+    # Referenz-Ordner unveraendert bis auf das N6-XMP, keine .lumen darin.
+    $nachher = Get-ChildItem -File $ref | Where-Object { $_.Name -ne 'Nikon_D7100.xmp' } | Sort-Object Name | ForEach-Object { $_.Name + ' ' + $_.Length + ' ' + (Get-FileHash -Algorithm SHA256 $_.FullName).Hash }
+    $refFehler = 0
+    if ((@($vorher) -join '|') -ne (@($nachher) -join '|')) {
+        Write-Output ('  FEHLER: Referenz-Ordner veraendert: vorher ' + (@($vorher) -join '; ') + ' / nachher ' + (@($nachher) -join '; '))
+        $refFehler = 1
+    }
+    $lumenRef = @(Get-ChildItem -Recurse -File $ref -Filter '*.lumen')
+    if ($lumenRef.Count -ne 0) {
+        Write-Output ('  FEHLER: .lumen im Referenz-Ordner: ' + ($lumenRef.Name -join ', '))
+        $refFehler = 1
+    }
     Remove-Item -Recurse -Force $watch, $ref -ErrorAction SilentlyContinue
     $f = Join-Path $dir 'catalog-selftest.json'
     if (-not (Test-Path $f)) {
@@ -129,12 +143,12 @@ function Invoke-Katalog {
     }
     Copy-Item -Force $f (Join-Path $Work 'catalog-selftest.json')
     $j = Get-Content $f -Raw | ConvertFrom-Json
-    $fehler = 0
+    $fehler = $refFehler
     foreach ($s in $j.steps) {
         Write-Output ('    ' + $s.name + ' ok=' + $s.ok + ' value=' + $s.value + ' ' + $s.detail)
         if (-not $s.ok) { $fehler = 1 }
     }
-    $soll = @{ referenz_import = 2; kamera_import = 3; duplikat_zweiter_lauf = 3; bewertung = 3 }
+    $soll = @{ referenz_import = 2; kamera_import = 3; duplikat_zweiter_lauf = 3; bewertung = 3; presets_default = 20; batch_applied = 2 }
     foreach ($k in $soll.Keys) {
         $s = $j.steps | Where-Object { $_.name -eq $k }
         if ($s.value -ne $soll[$k]) {
@@ -142,6 +156,25 @@ function Invoke-Katalog {
             $fehler = 1
         }
     }
+    # N7 Task 16: Felder der Lupe, Presets und des Batch.
+    if (-not ($j.loupe_tile_hash -match '^[0-9a-f]{64}$')) {
+        Write-Output ('  FEHLER: loupe_tile_hash = ' + $j.loupe_tile_hash)
+        $fehler = 1
+    }
+    if ($j.presets_default -ne 20) {
+        Write-Output ('  FEHLER: presets_default = ' + $j.presets_default + ', erwartet 20')
+        $fehler = 1
+    }
+    if ($j.batch_applied -ne 2) {
+        Write-Output ('  FEHLER: batch_applied = ' + $j.batch_applied + ', erwartet 2')
+        $fehler = 1
+    }
+    $neben = (@($j.batch_sidecars) -join ',')
+    if ($neben -ne 'Canon_EOS_R.CR3.lumen,Nikon_1_S2_portrait.NEF.lumen') {
+        Write-Output ('  FEHLER: batch_sidecars = ' + $neben)
+        $fehler = 1
+    }
+    Write-Output ('  loupe_tile_hash=' + $j.loupe_tile_hash + ' presets_default=' + $j.presets_default + ' batch_applied=' + $j.batch_applied + ' batch_sidecars=' + $neben)
     $karte = ($j.steps | Where-Object { $_.name -eq 'karte_erkannt' }).detail
     if ($karte -ne 'path:K:\') {
         Write-Output ('  FEHLER: Karte ' + $karte + ', erwartet path:K:\')

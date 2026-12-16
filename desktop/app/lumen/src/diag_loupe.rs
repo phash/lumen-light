@@ -1,0 +1,409 @@
+//! `LUMEN_DIAG=loupe` ohne Fenster (Plan N7 Task 16, Spec „Leistung“).
+//!
+//! Wie `diag_headless` (N6, Builder-Ruling 16) treibt der Ablauf die echte
+//! `LumenApp` auf `Gpu::headless()` mit Offscreen-Ausgabe 1600 x 1000:
+//!
+//! 1. Katalog in `LUMEN_DATA_DIR`/`LUMEN_CACHE_DIR` (Pflicht: Scratch-Ordner,
+//!    nie der Katalog des Nutzers), Referenz-Import von `LUMEN_DIAG_DIR`
+//!    (>= 20 unterstuetzte Dateien, lokale SSD) samt 400er-Vorschaubildern.
+//! 2. Lupe auf dem ersten Bild, Schaerfe-Anzeige „Kanten“ an.
+//! 3. 20x Blaettern im 2-s-Takt, dann 20x im 200-ms-Takt; nach jedem vierten
+//!    Blaettern ein Zoom (je Takt 5): warten bis `Full` da ist, 1:1 ein,
+//!    bis die Kachel steht, dann 100 Frames Ziehen (Verschieben innerhalb R),
+//!    Zoom aus.
+//! 4. `lumen-diag.json` (`LoupeDiagJson`) im aktuellen Ordner.
+//!
+//! Gemessen: `loupe_cache_ms`/`loupe_live_ms` je Blaettern, Zoom bis Kachel
+//! (`zoom_first_ms` = erster Zoom), CPU je Verschiebe-Frame, GPU-Allocator
+//! als Delta zum Stand vor dem Oeffnen der Lupe (ohne/mit Zoom), `VmHWM`.
+//! Die Diagnose schreibt keine Einstellungen (`settings_path: None`) und
+//! keine Begleitdatei (die Lupe bearbeitet nichts).
+
+use std::path::Path;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use egui::{Event, PointerButton, Pos2, pos2};
+use lumen_catalog::{Catalog, CatalogEvent, CatalogPaths, ImageId, JobKind};
+use lumen_core::editor::keys::cmd;
+use lumen_core::formats::SUPPORTED_EXT;
+use lumen_gpu::Gpu;
+
+use crate::app::{AppDeps, LumenApp};
+use crate::catalog_bridge::CatalogPort;
+use crate::clock::{Clock, SystemClock};
+use crate::diag::{
+    LOUPE_FAST_MS, LOUPE_MIN_FILES, LOUPE_PAGES, LOUPE_PAN_FRAMES, LOUPE_SLOW_MS, LOUPE_ZOOMS,
+    LoupeDiag, LoupeDiagJson, LoupeProbe, hwm_mb, reset_hwm, rss_now_mb, write_loupe_json,
+};
+use crate::diag_headless::{FRAME, FrameOut, Offscreen, SIZE};
+use crate::loupe::OpenedFrom;
+use crate::render::WgpuRenderer;
+
+/// Import des Ordners.
+const IMPORT_TIMEOUT: Duration = Duration::from_secs(600);
+/// Bibliothek geladen, Lupe offen, erstes Bild live.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
+/// `Full` vor dem Zoom, Kachel nach dem Zoom.
+const ZOOM_TIMEOUT: Duration = Duration::from_secs(60);
+/// Verschiebung je Frame beim Ziehen (innerhalb von R, Spec „Zoom“).
+const PAN_PX: f32 = 3.0;
+
+fn ms_seit(t0: Instant) -> f64 {
+    t0.elapsed().as_secs_f64() * 1_000.0
+}
+
+fn mb(b: u64) -> f64 {
+    b as f64 / (1024.0 * 1024.0)
+}
+
+/// Allocator-Stand des Geraets in MB (`None` ohne Report, z. B. GL).
+pub fn gpu_allocated_mb(gpu: &Gpu) -> Option<f64> {
+    gpu.device
+        .generate_allocator_report()
+        .map(|r| mb(r.total_allocated_bytes))
+}
+
+/// Unterstuetzte Dateien direkt in `dir`.
+fn dateien(dir: &Path) -> usize {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().is_file())
+        .filter(|e| {
+            e.path()
+                .extension()
+                .map(|x| x.to_string_lossy().to_ascii_lowercase())
+                .is_some_and(|x| SUPPORTED_EXT.contains(&x.as_str()))
+        })
+        .count()
+}
+
+/// Wartet auf `Opened`; andere Ereignisse verfallen.
+pub(crate) fn warte_offen(cat: &Catalog, max: Duration) -> Result<(), String> {
+    let bis = Instant::now() + max;
+    while Instant::now() < bis {
+        for e in cat.poll() {
+            match e {
+                CatalogEvent::Opened(_) => return Ok(()),
+                CatalogEvent::OpenFailed(err) => return Err(err.to_string()),
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Err(format!("Katalog nach {max:?} nicht offen"))
+}
+
+/// Wartet auf das Ende von `job`; andere Ereignisse verfallen.
+pub(crate) fn warte_job(
+    cat: &Catalog,
+    job: lumen_catalog::JobId,
+    max: Duration,
+) -> Result<(), String> {
+    let bis = Instant::now() + max;
+    while Instant::now() < bis {
+        for e in cat.poll() {
+            match e {
+                CatalogEvent::JobDone {
+                    job: j,
+                    kind: JobKind::Import,
+                    summary,
+                } if j == job => {
+                    return if summary.failed == 0 && !summary.cancelled {
+                        Ok(())
+                    } else {
+                        Err(format!("Import: {summary:?}"))
+                    };
+                }
+                CatalogEvent::OpenFailed(err) => return Err(err.to_string()),
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Err(format!("Import nach {max:?} nicht fertig"))
+}
+
+/// Echte `LumenApp` auf der Offscreen-Ausgabe mit `catalog` (Vorschaubild-
+/// Dienste an, keine Einstellungsdatei).
+pub(crate) fn headless_app(
+    off: &Offscreen,
+    catalog: Catalog,
+    data_dir: Option<std::path::PathBuf>,
+) -> LumenApp<WgpuRenderer> {
+    let renderer = off.renderer();
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
+    let registry = Arc::new(lumen_raw::DecoderRegistry::with_builtin());
+    let thumbs = crate::thumb_deps(&renderer, &clock, &registry, off.ctx(), true);
+    let deps = AppDeps {
+        renderer,
+        clock,
+        registry,
+        data_dir,
+        settings_path: None,
+        start: crate::cli::Args::default(),
+        proxy_edge_override: None,
+        open_tweak: None,
+        restart_spawner: None,
+        file_dialog: None,
+        restarted: None,
+        restart_at: None,
+        restart_view: Default::default(),
+        diag: None,
+        catalog: Some(Box::new(catalog) as Box<dyn CatalogPort>),
+        reveal: None,
+        thumbs: Some(thumbs),
+        export: None,
+        loupe_open: None,
+    };
+    let cc = off.creation_context();
+    LumenApp::new(&cc, deps)
+}
+
+/// Lauf: Offscreen + App + Messwerte.
+struct Lauf {
+    off: Offscreen,
+    app: LumenApp<WgpuRenderer>,
+    probe: LoupeProbe,
+    t0: Instant,
+}
+
+impl Lauf {
+    /// Ein Frame im 60-Hz-Takt, Speicherproben.
+    fn schritt(&mut self) -> Result<FrameOut, String> {
+        let t = Instant::now();
+        let out = self.off.frame(&mut self.app)?;
+        let zoom = self.app.__loupe_zoom_drawn().is_some();
+        if let Some(m) = gpu_allocated_mb(self.off.gpu()) {
+            self.probe.gpu(m, zoom);
+        }
+        if let Some(m) = hwm_mb() {
+            self.probe.cpu(m);
+        }
+        if let Some(rest) = FRAME.checked_sub(t.elapsed()) {
+            std::thread::sleep(rest);
+        }
+        Ok(out)
+    }
+
+    fn jetzt(&self) -> f64 {
+        ms_seit(self.t0)
+    }
+
+    /// (zeigt etwas, live, `Full` da) des aktuellen Lupenbildes.
+    fn stand(&self) -> (bool, bool, bool) {
+        self.app.loupe().map_or((false, false, false), |v| {
+            (v.instant.is_some() || v.live, v.live, v.full_seen)
+        })
+    }
+
+    fn bis(&mut self, max: Duration, mut ok: impl FnMut(&Self) -> bool) -> Result<bool, String> {
+        let bis = Instant::now() + max;
+        while Instant::now() < bis {
+            self.schritt()?;
+            if ok(self) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Frames bis `dauer` nach `start` (Blaettern-Takt), je Frame Stand.
+    fn takt(&mut self, start: f64, dauer: f64) -> Result<(), String> {
+        while self.jetzt() < start + dauer {
+            self.schritt()?;
+            let (shown, live, _) = self.stand();
+            let t = self.jetzt();
+            self.probe.frame(t, shown, live);
+        }
+        Ok(())
+    }
+
+    /// Zoom an (nach `Full`), bis Kachel, 100 Frames ziehen, Zoom aus.
+    fn zoom(&mut self) -> Result<(), String> {
+        if !self.bis(ZOOM_TIMEOUT, |l| l.stand().2)? {
+            return Err("Full kam nicht vor dem Zoom".into());
+        }
+        let t = self.jetzt();
+        self.probe.zoom(t);
+        self.app.dispatch(cmd::LOUPE_ZOOM_TOGGLE);
+        let bis = Instant::now() + ZOOM_TIMEOUT;
+        loop {
+            self.schritt()?;
+            let tile = self
+                .app
+                .__loupe_zoom_drawn()
+                .is_some_and(|d| d.tile.is_some());
+            let t = self.jetzt();
+            self.probe.zoom_frame(t, tile);
+            if tile {
+                break;
+            }
+            if Instant::now() >= bis {
+                return Err("Kachel kam nicht".into());
+            }
+        }
+        // Ziehen in der Mitte der Bildflaeche (innerhalb von R).
+        let mitte = self
+            .app
+            .__loupe_zoom_drawn()
+            .map_or(pos2(SIZE[0] as f32 / 2.0, SIZE[1] as f32 / 2.0), |d| {
+                d.viewport.center()
+            });
+        let knopf = |pos: Pos2, pressed: bool| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        self.off
+            .push_events([Event::PointerMoved(mitte), knopf(mitte, true)]);
+        self.schritt()?;
+        let mut p = mitte;
+        for _ in 0..LOUPE_PAN_FRAMES {
+            p.x += PAN_PX;
+            p.y += PAN_PX / 2.0;
+            self.off.push_events([Event::PointerMoved(p)]);
+            let out = self.schritt()?;
+            self.probe.pan(out.cpu.as_secs_f64() * 1_000.0);
+        }
+        self.off.push_events([knopf(p, false)]);
+        self.schritt()?;
+        self.app.dispatch(cmd::LOUPE_ZOOM_TOGGLE);
+        self.schritt()?;
+        Ok(())
+    }
+
+    /// `n` Blaetterschritte im Takt `takt_ms`, nach jedem vierten ein Zoom.
+    fn blaettern(&mut self, takt_ms: u64) -> Result<(), String> {
+        let je = LOUPE_PAGES / LOUPE_ZOOMS;
+        for i in 0..LOUPE_PAGES {
+            let t = self.jetzt();
+            self.probe.page(t);
+            self.app.dispatch(cmd::LOUPE_NEXT);
+            self.takt(t, takt_ms as f64)?;
+            if (i + 1) % je == 0 {
+                self.zoom()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `LUMEN_DIAG=loupe`: Ablauf messen, `lumen-diag.json` schreiben.
+pub fn run(diag: &LoupeDiag) -> ExitCode {
+    match messen(diag) {
+        Ok(j) => {
+            eprintln!(
+                "[diag loupe] Cache p95 {:?} ms, live p95 {:?} ms ({} verpasst), Zoom erst {:?} / p95 {:?} ms, Schaerfe p95 {:?} ms, UI-CPU p95 {:?} ms, GPU {:?} / Zoom-Delta {:?} MB, CPU {:?} MB",
+                j.loupe_cache_ms_p95,
+                j.loupe_live_ms_p95,
+                j.live_missed,
+                j.zoom_first_ms,
+                j.zoom_tile_ms_p95,
+                j.sharpness_ms_p95,
+                j.ui_cpu_p95_ms,
+                j.gpu_peak_mb,
+                j.gpu_zoom_delta_mb,
+                j.cpu_peak_mb
+            );
+            match write_loupe_json(&diag.out, &j) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("[diag loupe] {}: {e}", diag.out.display());
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("[diag loupe] FEHLER {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn messen(diag: &LoupeDiag) -> Result<LoupeDiagJson, String> {
+    // Nie der Katalog des Nutzers (Spec: eigene Ordner setzen).
+    for v in ["LUMEN_DATA_DIR", "LUMEN_CACHE_DIR"] {
+        if std::env::var_os(v).is_none_or(|x| x.is_empty()) {
+            return Err(format!("LUMEN_DIAG=loupe braucht {v} (Scratch-Ordner)"));
+        }
+    }
+    let n = dateien(&diag.dir);
+    if n < LOUPE_MIN_FILES {
+        return Err(format!(
+            "{}: {n} Dateien, mindestens {LOUPE_MIN_FILES}",
+            diag.dir.display()
+        ));
+    }
+    let gpu = Arc::new(Gpu::headless().map_err(|e| format!("kein GPU-Geraet: {e}"))?);
+    let adapter = gpu.adapter_summary();
+    let off = Offscreen::new(Arc::clone(&gpu), SIZE);
+    let paths = CatalogPaths {
+        data_dir: lumen_sidecar::app_dirs::data_dir().ok_or("kein Datenordner")?,
+        cache_dir: lumen_sidecar::app_dirs::cache_dir().ok_or("kein Cache-Ordner")?,
+    };
+    let rctx = off.ctx().clone();
+    let notify: lumen_raw::Notify = Arc::new(move || rctx.request_repaint());
+    // Import auf einem eigenen Katalog-Handle; die App oeffnet danach neu
+    // (sie braucht ihr eigenes `Opened`).
+    let catalog = Catalog::open(paths.clone(), Arc::new(|| {}));
+    warte_offen(&catalog, OPEN_TIMEOUT)?;
+    let job = catalog.import_folder(diag.dir.clone());
+    warte_job(&catalog, job, IMPORT_TIMEOUT)?;
+    catalog.shutdown();
+    let app = headless_app(
+        &off,
+        Catalog::open(paths, notify),
+        lumen_sidecar::app_dirs::data_dir(),
+    );
+    let mut l = Lauf {
+        off,
+        app,
+        probe: LoupeProbe::default(),
+        t0: Instant::now(),
+    };
+    if !l.bis(OPEN_TIMEOUT, |l| {
+        l.app.library().loaded() && l.app.library().ids().len() >= LOUPE_MIN_FILES
+    })? {
+        return Err("Bibliothek nicht geladen".into());
+    }
+    let ids: Vec<ImageId> = l.app.library().ids().to_vec();
+    // Hintergrund (Vorschaubilder des Imports) auslaufen lassen, dann die
+    // CPU-Spitze ab hier messen (Lupen-Budget ohne Import).
+    l.bis(Duration::from_secs(5), |_| false)?;
+    let import_peak = hwm_mb();
+    let reset = reset_hwm();
+    let base_rss = rss_now_mb();
+    l.probe = LoupeProbe::default();
+    if let Some(m) = gpu_allocated_mb(&gpu) {
+        l.probe.gpu_base(m);
+    }
+    l.app.open_loupe(ids[0], OpenedFrom::Key);
+    l.app.dispatch(cmd::LOUPE_SHARPNESS_SET_EDGES);
+    if !l.bis(OPEN_TIMEOUT, |l| l.stand().1)? {
+        return Err("erstes Lupenbild nicht live".into());
+    }
+    l.blaettern(LOUPE_SLOW_MS)?;
+    l.blaettern(LOUPE_FAST_MS)?;
+    // Letztes Bild noch auslaufen lassen (live-Zeit des letzten Schritts).
+    let t = l.jetzt();
+    l.takt(t, LOUPE_SLOW_MS as f64)?;
+    let mut j = l
+        .probe
+        .finish(l.app.sharpness_diag(), l.app.loupe_counters());
+    j.images = ids.len();
+    j.cpu_import_peak_mb = import_peak;
+    j.cpu_base_mb = base_rss;
+    j.cpu_hwm_reset = reset;
+    j.adapter = adapter.name.clone();
+    j.device_type = format!("{:?}", adapter.device_type);
+    j.software = adapter.software || adapter.device_type == wgpu::DeviceType::Cpu;
+    l.app.close_loupe(false);
+    l.schritt()?;
+    eframe::App::on_exit(&mut l.app);
+    Ok(j)
+}

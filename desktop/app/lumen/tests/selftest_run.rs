@@ -79,9 +79,30 @@ fn selbsttest_ohne_fenster_d7100() {
     assert!(out.status.success(), "Exit {:?}\n{stderr}", out.status);
 }
 
-/// Schritte von `catalog-selftest.json` (N6 Task 22) in dieser Reihenfolge.
+/// Name, Groesse und SHA-256 aller Dateien unter `dir`, nach Namen sortiert.
 #[cfg(unix)]
-const KATALOG_STEPS: [&str; 8] = [
+fn bestand(dir: &std::path::Path) -> Vec<(String, u64, String)> {
+    use sha2::{Digest, Sha256};
+    let mut out: Vec<(String, u64, String)> = walk(dir)
+        .into_iter()
+        .map(|p| {
+            let bytes = std::fs::read(&p).unwrap();
+            let name = p.strip_prefix(dir).unwrap().to_string_lossy().into_owned();
+            let hash: String = Sha256::digest(&bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            (name, bytes.len() as u64, hash)
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// Schritte von `catalog-selftest.json` (N6 Task 22, N7 Task 16: Presets,
+/// Lupe, Batch vor der Watcher-Messung) in dieser Reihenfolge.
+#[cfg(unix)]
+const KATALOG_STEPS: [&str; 11] = [
     "katalog_anlegen",
     "referenz_import",
     "karte_erkannt",
@@ -89,6 +110,9 @@ const KATALOG_STEPS: [&str; 8] = [
     "duplikat_zweiter_lauf",
     "bewertung",
     "xmp_geschrieben",
+    "presets_default",
+    "lupe",
+    "batch_applied",
     "watcher_start_ms",
 ];
 
@@ -104,16 +128,19 @@ const KARTE: [&str; 3] = [
 
 #[cfg(not(unix))]
 #[test]
-fn catalog_selftest_linux() {
-    eprintln!("SKIP catalog_selftest_linux (Windows)");
+fn catalog_selftest_mit_lupe_presets_batch() {
+    eprintln!("SKIP catalog_selftest_mit_lupe_presets_batch (Windows)");
 }
 
 /// `lumen --selftest-catalog` wie in der Windows-VM, nur mit
 /// `LUMEN_CARD_ROOTS` statt `subst K:`: gleiche Schritte, `ok: true`,
 /// erwartete Zahlen, `.xmp` neben dem Referenz-RAW und nie auf der Karte.
+/// N7 Task 16 (frueher `catalog_selftest_linux`): Lupe mit Kachel-Hash,
+/// 20 Default-Presets, Batch auf die ersten 2 Kamera-Kopien; der
+/// Referenz-Ordner bleibt bis auf das N6-XMP unveraendert, ohne `.lumen`.
 #[cfg(unix)]
 #[test]
-fn catalog_selftest_linux() {
+fn catalog_selftest_mit_lupe_presets_batch() {
     let root = common::repo_root();
     let korpus = root.join("tests-fixtures/raw-samples");
     let fehlt: Vec<&str> = REFERENZ
@@ -127,7 +154,7 @@ fn catalog_selftest_linux() {
             !lumen_raw::testutil::require_fixtures(),
             "Korpus-Dateien fehlen: {fehlt:?}"
         );
-        eprintln!("SKIP catalog_selftest_linux (Korpus fehlt)");
+        eprintln!("SKIP catalog_selftest_mit_lupe_presets_batch (Korpus fehlt)");
         return;
     }
     let tmp = common::TempDir::new("selftest-catalog");
@@ -151,6 +178,7 @@ fn catalog_selftest_linux() {
         }
         std::fs::File::create(d.join(format!("IMG_{:05}.JPG", i + 1))).unwrap();
     }
+    let vorher = bestand(&referenz);
     let out = Command::new(env!("CARGO_BIN_EXE_lumen"))
         .arg("--selftest-catalog")
         .arg(&referenz)
@@ -209,6 +237,41 @@ fn catalog_selftest_linux() {
             "{n}"
         );
     }
+    // N7 Task 16: Lupe, Presets, Batch.
+    let hash = j["loupe_tile_hash"].as_str().unwrap_or_default();
+    assert!(
+        hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+        "loupe_tile_hash: {text}"
+    );
+    assert_eq!(j["presets_default"], 20, "{text}");
+    assert_eq!(j["batch_applied"], 2, "{text}");
+    assert_eq!(wert("presets_default"), 20, "{text}");
+    assert_eq!(wert("batch_applied"), 2, "{text}");
+    // Die zwei Begleitdateien lagen neben den Kamera-Kopien (der
+    // Scratch-Ordner ist nach dem Lauf weg; der Selbsttest prueft sie dort).
+    let neben: Vec<&str> = j["batch_sidecars"]
+        .as_array()
+        .unwrap_or_else(|| panic!("batch_sidecars fehlt: {text}"))
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        neben,
+        ["Canon_EOS_R.CR3.lumen", "Nikon_1_S2_portrait.NEF.lumen"],
+        "{text}"
+    );
+    // Referenz-Ordner: Namen, Groessen, SHA-256 unveraendert; einzige neue
+    // Datei ist das N6-XMP (Schritt `xmp_geschrieben`), keine `.lumen`.
+    let mut nachher = bestand(&referenz);
+    nachher.retain(|(n, _, _)| n != "Nikon_D7100.xmp");
+    assert_eq!(nachher, vorher, "Referenz-Ordner veraendert");
+    assert!(
+        walk(&referenz).iter().all(|p| !p
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("lumen"))),
+        "{:?}",
+        walk(&referenz)
+    );
     assert_eq!(j["ok"], true, "{text}\n{stderr}");
     assert!(out.status.success(), "Exit {:?}\n{stderr}", out.status);
 }

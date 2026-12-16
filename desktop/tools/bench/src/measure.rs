@@ -912,6 +912,7 @@ mod tests {
             export_bg_core_p95_ms: None,
             export_error: None,
             export_bg_error: None,
+            loupe: Default::default(),
             adapter: lumen_gpu::AdapterSummary {
                 name: "Intel(R) UHD Graphics 630 (CFL GT2)".to_string(),
                 device_type: wgpu::DeviceType::IntegratedGpu,
