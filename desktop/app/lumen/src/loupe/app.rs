@@ -345,6 +345,7 @@ impl<R: Renderer> LumenApp<R> {
             self.renderer.drop_slot(s);
         }
         self.loupe_io = None;
+        self.loupe_thumb_retry.clear();
         self.loupe_refresh_at = None;
         self.loupe_prefetch_at = None;
         self.loupe_sent = None;
@@ -1439,8 +1440,46 @@ impl<R: Renderer> LumenApp<R> {
             }
         }
         while io.try_recv_missing().is_some() {}
-        while io.try_recv_retry().is_some() {}
+        let mut retry = Vec::new();
+        while let Some(id) = io.try_recv_retry() {
+            retry.push(id);
+        }
         while io.try_recv_dropped().is_some() {}
+        self.loupe_thumb_retries(ctx, retry);
+    }
+
+    /// Cache-Datei war nicht lesbar (gesperrt, noch nicht da): nach
+    /// `THUMB_RETRY_MS` erneut lesen, solange das Bild in Lupe bzw.
+    /// Vergleich steht und kein Live-Bild hat (wie die Bibliothek,
+    /// Abschluss-Review R1).
+    fn loupe_thumb_retries(&mut self, ctx: &egui::Context, neu: Vec<ImageId>) {
+        let now = self.clock.now();
+        for id in neu {
+            if !self.loupe_thumb_retry.iter().any(|(i, _)| *i == id) {
+                let frist = now.saturating_add(crate::library::state::THUMB_RETRY_MS);
+                self.loupe_thumb_retry.push((id, frist));
+            }
+        }
+        let (faellig, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.loupe_thumb_retry)
+            .into_iter()
+            .partition(|(_, t)| *t <= now);
+        self.loupe_thumb_retry = rest;
+        let px = if self.compare.is_some() {
+            self.compare_px
+        } else {
+            self.loupe_px
+        };
+        for (id, _) in faellig {
+            let gewollt = overlay_image_mut(&mut self.loupe, &mut self.compare, id.0)
+                .is_some_and(|i| !i.live);
+            if gewollt && let Some(io) = &self.loupe_io {
+                io.request(id, px);
+                self.loupe_thumb_log.push((id, px));
+            }
+        }
+        if let Some(t) = self.loupe_thumb_retry.iter().map(|(_, t)| *t).min() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(t.saturating_sub(now)));
+        }
     }
 
     /// Edit-Stand eines Fensterbildes wie im Editor beim Laden

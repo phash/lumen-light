@@ -744,6 +744,10 @@ pub struct LumenApp<R: Renderer> {
     loupe_stepped: bool,
     /// Vorschaubild-Anfragen der Lupe an ihren `ThumbIo` (Tests).
     loupe_thumb_log: Vec<(ImageId, u32)>,
+    /// Vorschaubild-Lesen der Lupe bzw. des Vergleichs, das `ThumbIo` mit
+    /// `retry` zurueckgab (Cache-Datei gerade nicht lesbar): Bild und Frist
+    /// fuer den naechsten Versuch (Abschluss-Review R1).
+    loupe_thumb_retry: Vec<(ImageId, Millis)>,
     /// Diagnosezaehler der Lupe (N7 Task 5).
     loupe_counters: crate::diag::LoupeCounters,
     /// Die GPU-Mittel des Editors sind seit dem Oeffnen der Lupe frei.
@@ -1143,6 +1147,7 @@ impl<R: Renderer> LumenApp<R> {
             loupe_sent: None,
             loupe_stepped: false,
             loupe_thumb_log: Vec::new(),
+            loupe_thumb_retry: Vec::new(),
             loupe_counters: crate::diag::LoupeCounters::default(),
             loupe_reqs: Vec::new(),
             loupe_zoom_drawn: None,

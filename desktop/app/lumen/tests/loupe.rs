@@ -1572,6 +1572,40 @@ fn editor_neuaufbau_fehler_banner_und_neuer_versuch() {
     });
 }
 
+/// Abschluss-Review R1 (app-loupe 6): ist die Cache-Datei beim ersten
+/// Lesen nicht lesbar (hier: noch nicht da), liest die Lupe nach der Frist
+/// erneut und zeigt dann das Vorschaubild (offline: kein Live-Bild).
+#[test]
+fn vorschaubild_nach_retry() {
+    let dir = TempDir::new("lupe-r1-retry");
+    let mut z = HashMap::new();
+    let mut r = zeile(2);
+    r.offline = true;
+    r.volume_id = VolumeId(2);
+    z.insert(2, r);
+    let mut t = lupe_mit(
+        3,
+        Aufbau {
+            zeilen: z,
+            thumbs: Some(dir.join("thumbs.sqlite")),
+            ..Aufbau::default()
+        },
+    );
+    t.l.klick_id(&ids::image_loupe(ImageId(2)));
+    t.l.laufen(3);
+    assert!(t.quelle().is_none(), "noch kein Vorschaubild");
+    let vorher = t.l.a().__loupe_thumb_requests().len();
+    thumb_cache(&dir, &[(2, ThumbKind::Embedded, None)]);
+    t.l.uhr.advance(1_100);
+    t.l.warte("Vorschaubild nach erneutem Lesen", |l| {
+        l.a()
+            .loupe()
+            .and_then(|v| v.instant.as_ref().map(|i| i.source))
+            == Some(InstantSource::Cache)
+    });
+    assert!(t.l.a().__loupe_thumb_requests().len() > vorher, "neu gelesen");
+}
+
 // ----- Tasten (Task 8) -----
 
 /// Einzeltasten der Lupe: Bewertung, Label, Markierung auf das gezeigte
