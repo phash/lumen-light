@@ -585,8 +585,9 @@ pub struct Binding {
     pub gate: Gate,
     /// Bedingung fuer den Hilfe-Dialog (UI-Text).
     pub condition_de: &'static str,
-    /// Buchstabe der Bibliothek bzw. Lupe: Umschalt und Feststelltaste egal
-    /// (Sperrregel 2, Web `key.toLowerCase()`); Strg und Alt muessen passen.
+    /// Buchstabe der Bibliothek bzw. Lupe und `P` im Editor: Umschalt und
+    /// Feststelltaste egal (Sperrregel 2, Web `key.toLowerCase()`), ebenso die
+    /// Pfeile der Lupe (`Loupe.tsx:156-163`); Strg und Alt muessen passen.
     pub shift_any: bool,
 }
 
@@ -956,12 +957,16 @@ pub const BINDINGS: &[Binding] = &[
         COND_CROP,
     ),
     // N7 Task 12: P im Editor oeffnet bzw. schliesst den Preset-Dialog
-    // (Web `togglePresetDialog`); ohne Wiederholung wie R.
-    bind(
+    // (Web `togglePresetDialog`); ohne Wiederholung wie R. Umschalt egal wie
+    // Web `e.key.toLowerCase() === "p" && plain` (`useKeyboardShortcuts.ts:108`,
+    // Review R1); R bleibt laut N4-Spec ohne Modifikator.
+    scoped(
+        ScopeSet::EDITOR,
         Chord::plain(EdKey::P),
         Trigger::PressNoRepeat,
         cmd::PRESETS_OPEN,
         Need::HasImage,
+        true,
         true,
         COND_PRESETS,
     ),
@@ -1171,14 +1176,15 @@ pub const BINDINGS: &[Binding] = &[
         false,
         COND_LIB_SELECT_ALL,
     ),
-    // N7 Lupe (Spec „Tastenbelegung (neu in N7)“): Pfeile immer.
+    // N7 Lupe (Spec „Tastenbelegung (neu in N7)“): Pfeile immer, Umschalt
+    // egal (Web `Loupe.tsx:156-163` bricht nur bei Alt/Strg/Meta ab).
     loupe(
         ScopeSet::LOUPE,
         Chord::plain(EdKey::ArrowLeft),
         Trigger::Press,
         cmd::LOUPE_PREV,
         false,
-        false,
+        true,
         COND_LOUPE_NAV,
     ),
     loupe(
@@ -1187,7 +1193,7 @@ pub const BINDINGS: &[Binding] = &[
         Trigger::Press,
         cmd::LOUPE_NEXT,
         false,
-        false,
+        true,
         COND_LOUPE_NAV,
     ),
     loupe(

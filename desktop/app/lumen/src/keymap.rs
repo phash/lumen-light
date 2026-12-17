@@ -324,7 +324,8 @@ mod tests {
             km.resolve(Scope::Library, &gross),
             Some(cmd::LIBRARY_FLAG_PICK)
         );
-        assert_eq!(km.resolve(Scope::Editor, &gross), None);
+        // Im Editor ebenso P (Preset-Dialog, Web schreibt klein, Review R1).
+        assert_eq!(km.resolve(Scope::Editor, &gross), Some(cmd::PRESETS_OPEN));
         km.propose(gross, "plugin.x.foo".into(), "x".into());
         assert_eq!(km.conflicts().len(), 1);
         assert_eq!(

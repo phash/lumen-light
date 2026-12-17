@@ -328,14 +328,17 @@ fn buchstaben_ignorieren_umschalt_ziffern_nicht() {
             "Lupe Umschalt+{k:?}"
         );
     }
-    // Die Umschalt-Freiheit gilt nur fuer die Bibliotheks-Buchstaben: im
-    // Editor bleibt Umschalt+G frei.
+    // Die Umschalt-Freiheit gilt fuer die Bibliotheks-Buchstaben und im
+    // Editor nur fuer P (Web `useKeyboardShortcuts.ts:108` schreibt klein):
+    // Umschalt+G bleibt frei, R ist laut N4-Spec nur ohne Modifikator.
     assert_eq!(key_action(&umschalt(EdKey::G), &editor()), None);
+    assert_eq!(key_action(&umschalt(EdKey::R), &editor()), None);
     let mit: Vec<_> = BINDINGS.iter().filter(|b| b.shift_any).collect();
     for b in &mit {
         assert!(!b.chord.mods.shift && !b.chord.mods.ctrl && !b.chord.mods.alt);
+        assert!(!b.scopes.contains(ScopeSet::GLOBAL), "{:?}", b.chord);
         assert!(
-            !b.scopes.contains(ScopeSet::EDITOR) && !b.scopes.contains(ScopeSet::GLOBAL),
+            !b.scopes.contains(ScopeSet::EDITOR) || b.command == cmd::PRESETS_OPEN,
             "{:?}",
             b.chord
         );
@@ -410,6 +413,27 @@ fn lupe_pfeile_immer() {
         key_action(&plain(EdKey::ArrowLeft), &zoom),
         Some(cmd::LOUPE_PREV)
     );
+    // Web `Loupe.tsx:156-163` bricht nur bei Alt/Strg/Meta ab: Umschalt+Pfeil
+    // blaettert wie der Pfeil, Strg+Pfeil und Alt+Pfeil tun nichts.
+    for c in [lupe(), aus] {
+        assert_eq!(
+            key_action(&umschalt(EdKey::ArrowLeft), &c),
+            Some(cmd::LOUPE_PREV)
+        );
+        assert_eq!(
+            key_action(&umschalt(EdKey::ArrowRight), &c),
+            Some(cmd::LOUPE_NEXT)
+        );
+        for m in [
+            mods(true, false, false),
+            mods(false, false, true),
+            mods(true, true, false),
+        ] {
+            for k in [EdKey::ArrowLeft, EdKey::ArrowRight] {
+                assert_eq!(key_action(&druck(k, m), &c), None, "{k:?} {m:?}");
+            }
+        }
+    }
     // Hoch/runter, Pos1/Ende tun in der Lupe nichts.
     for k in [EdKey::ArrowUp, EdKey::ArrowDown, EdKey::Home, EdKey::End] {
         assert_eq!(key_action(&plain(k), &lupe()), None, "{k:?}");

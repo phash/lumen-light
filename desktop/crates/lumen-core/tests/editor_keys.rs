@@ -1334,11 +1334,30 @@ fn reserviert_je_scope() {
         key_action(&plain(EdKey::P), &bib()),
         Some(cmd::LIBRARY_FLAG_PICK)
     );
+    // Web `e.key.toLowerCase() === "p" && plain` (`useKeyboardShortcuts.ts:108`):
+    // Umschalt bzw. Feststelltaste egal, Strg/Alt nicht.
+    assert_eq!(
+        key_action(&umschalt(EdKey::P), &frei()),
+        Some(cmd::PRESETS_OPEN),
+        "Umschalt+P"
+    );
+    assert_eq!(key_action(&strg(EdKey::P), &frei()), None, "Strg+P");
+    assert_eq!(
+        key_action(&druck(EdKey::P, mods(false, false, true)), &frei()),
+        None,
+        "Alt+P"
+    );
+    assert_eq!(
+        key_action(&druck(EdKey::P, mods(true, true, false)), &frei()),
+        None,
+        "Strg+Umschalt+P"
+    );
     let b = BINDINGS
         .iter()
         .find(|b| b.command == cmd::PRESETS_OPEN)
         .expect("Bindung P");
     assert_eq!(b.scopes, ScopeSet::EDITOR);
+    assert!(b.shift_any, "P im Editor ignoriert Umschalt");
     assert_eq!(b.gate.need, Need::HasImage);
     assert!(b.gate.single_key);
     assert_eq!(b.condition_de, "Preset-Dialog ein/aus");
