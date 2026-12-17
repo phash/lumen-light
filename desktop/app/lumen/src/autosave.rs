@@ -386,6 +386,20 @@ impl Autosave {
         self.rebased = self.in_flight.is_some();
     }
 
+    /// Stand als Ziel, das noch auf die Platte muss (Katalog-Stand nach dem
+    /// Neuladen, N7 Abschluss-Review R2 app-data 1/4): wie `set_baseline`,
+    /// aber faellig. Bis eine Datei mit diesem Stand geschrieben ist, gilt
+    /// kein Stand als gespeichert; ein laufender Auftrag (aelterer Stand)
+    /// wird danach nicht zur Baseline.
+    pub fn rewrite(&mut self, state: &ImageEditState) {
+        self.latest = state.clone();
+        self.latest_bytes = bytes(state);
+        self.baseline.clear();
+        self.changed_at = None;
+        self.now_due = true;
+        self.rebased = self.in_flight.is_some();
+    }
+
     /// Die Begleitdatei wurde geloescht (veraltet, N7 Task 11): das naechste
     /// Schreiben erwartet keine Datei.
     pub fn forget_disk(&mut self) {

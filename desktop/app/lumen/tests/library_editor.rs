@@ -918,8 +918,11 @@ fn wartender_stand_behaelt_entstehungszeit() {
     assert!(u[1].at_ms < fremd, "fremde Datei bleibt juenger");
 }
 
-/// N7 Task 10 (Fix 1): bei `EditConflict` wird die Datei nie gestempelt,
-/// Revision und Editor-Stand bleiben, der Konflikt wird gezaehlt.
+/// N7 Task 10 (Fix 1): bei `EditConflict` wird die Datei nie mit der
+/// erwarteten Revision gestempelt, Revision und Editor-Stand bleiben, der
+/// Konflikt wird gezaehlt. Abschluss-Review R2 app-data 1: die abgelehnte
+/// Datei geht mit der Katalog-Revision an den Writer (er stempelt nur einen
+/// gleichen Stand, sonst Neuversuch bzw. Loeschen).
 #[test]
 fn konflikt_stempelt_nie() {
     let d = TempDir::new("t10-konflikt");
@@ -936,6 +939,7 @@ fn konflikt_stempelt_nie() {
     speichern_bis_datei(&mut l, &neben, 0.5);
     let (erwartet, req) = letztes_upsert(&l);
     assert_eq!(erwartet, Some(3));
+    let abgelehnt = lumen_catalog::edit_hash::edit_hash(&stand_offen(&l));
     l.fake.push(CatalogEvent::EditConflict {
         req,
         id: ImageId(1),
@@ -943,7 +947,17 @@ fn konflikt_stempelt_nie() {
     });
     l.laufen(2);
     assert_eq!(l.a().edit_counters().conflicts, 1);
-    assert_eq!(stempel(&l), 0);
+    assert_eq!(
+        l.fake.written_versions(),
+        vec![(
+            ImageId(1),
+            EditVersion {
+                revision: 6,
+                edit_hash: abgelehnt
+            }
+        )],
+        "nur mit der Katalog-Revision gemeldet"
+    );
     assert_eq!(revision_offen(&l), 3, "Konflikt aendert die Revision nicht");
     assert_eq!(belichtung(&l), 0.5, "Stand des Editors bleibt");
     // Auch ein spaeteres fremdes `EditStored` mit derselben req stempelt
@@ -955,8 +969,67 @@ fn konflikt_stempelt_nie() {
         edit_hash: [0; 32],
     });
     l.laufen(2);
-    assert_eq!(stempel(&l), 0);
+    assert_eq!(stempel(&l), 1);
     assert_eq!(revision_offen(&l), 3);
+}
+
+/// Stand des Editors als Edit-State.
+fn stand_offen(l: &L) -> ImageEditState {
+    l.a().state().to_edit_state()
+}
+
+/// Abschluss-Review R2 app-data 1: nach `EditConflict` laedt der Editor den
+/// Katalog-Stand neu und schreibt ihn neben das Foto (statt der abgelehnten
+/// eigenen Datei), ohne `upsert_edit`, gestempelt mit der Katalog-Revision.
+/// Danach speichert die Sitzung normal mit dieser Revision.
+#[test]
+fn konflikt_neuladen_schreibt_katalogstand_in_datei() {
+    let d = TempDir::new("r2-konflikt-datei");
+    let z = echte_zeilen(d.path(), &[1]);
+    let neben = beside_path(&z[&1].path);
+    let mut l = bibliothek_ids(
+        vec![ImageId(1)],
+        Aufbau {
+            zeilen: z,
+            ..Aufbau::default()
+        },
+    );
+    offen_rev3_blockiert(&mut l);
+    speichern_bis_datei(&mut l, &neben, 0.5);
+    let (_, req) = letztes_upsert(&l);
+    l.fake.push(CatalogEvent::EditConflict {
+        req,
+        id: ImageId(1),
+        current_revision: 6,
+    });
+    l.laufen(2);
+    assert_eq!(lade_aufrufe(&l, 1), 2, "Katalog-Stand angefragt");
+    antworte_edit(&mut l, 1, Some(stand(-1.0)), 6);
+    assert_eq!(belichtung(&l), -1.0, "Katalog gewinnt");
+    assert_eq!(revision_offen(&l), 6);
+    let n = neben.clone();
+    l.warte("Katalog-Stand in der Datei", move |_| {
+        belichtung_in(&n) == -1.0
+    });
+    l.warte("gestempelt", |l| l.fake.written_versions().len() == 2);
+    let neu = lumen_catalog::edit_hash::edit_hash(&stand_offen(&l));
+    assert_eq!(
+        l.fake.written_versions()[1],
+        (
+            ImageId(1),
+            EditVersion {
+                revision: 6,
+                edit_hash: neu
+            }
+        )
+    );
+    assert_eq!(upserts(&l), 1, "kein upsert_edit: {:?}", l.fake.calls());
+    // Eigene Aenderung danach: normal mit der neuen Revision.
+    l.app().set_adjustment(AdjustmentKey::Exposure, 0.2);
+    l.laufen(1);
+    l.uhr.advance(1_300);
+    l.warte("upsert", |l| upserts(l) == 2);
+    assert_eq!(letztes_upsert(&l).0, Some(6));
 }
 
 /// N7 Task 10 (Fix 2): ein Katalog-Foto, spaeter lose geoeffnet (Dialog,

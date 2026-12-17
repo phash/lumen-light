@@ -472,11 +472,14 @@ impl<R: Renderer> LumenApp<R> {
 
     /// Katalog-Stand uebernehmen (Spec „Editor-Sitzung und Revision“): ein
     /// Undo-Schritt, Strg+Z holt den eigenen Stand davor zurueck; neue
-    /// Baseline ohne Autosave; die Revision gilt ab jetzt, die Sitzung
+    /// Baseline ohne `upsert_edit`; die Revision gilt ab jetzt, die Sitzung
     /// speichert danach wieder normal. Eigene, noch nicht gesendete Staende
     /// verfallen (sie liegen im Verlauf). Banner, wenn ein eigener Stand
     /// ueberholt wurde (Konflikt, ungespeicherte Aenderung, verworfener
-    /// Stand).
+    /// Stand). Hat der Katalog eine Zeile, schreibt der Autosave den Stand
+    /// als reinen Datei-Auftrag neben das Foto (gestempelt mit der Revision,
+    /// `sidecar_resync`): dort lag noch der Stand vor dem Batch bzw. der
+    /// abgelehnte eigene (Abschluss-Review R2 app-data 1/4).
     fn apply_reload(&mut self, a: ReloadAnswer) {
         let Some((path, id)) = self
             .session
@@ -509,10 +512,28 @@ impl<R: Renderer> LumenApp<R> {
         self.state.apply_external_edit(start, CoreMillis(now));
         self.state.flush();
         let neu = self.state.to_edit_state();
+        let zeile = a.revision > 0 && a.state.is_some();
         if let Some(e) = self.autosave.entry(&path) {
-            e.set_baseline(&neu);
+            if zeile {
+                e.rewrite(&neu);
+            } else {
+                // Keine Zeile (Rueckgaengig): die Batch-Datei loescht der
+                // Katalog (`SidecarObsolete`), nichts zu schreiben.
+                e.set_baseline(&neu);
+            }
         }
-        let verworfen = self.discard_own_queue(id);
+        if zeile {
+            self.sidecar_resync.insert(
+                id,
+                lumen_catalog::EditVersion {
+                    revision: a.revision,
+                    edit_hash: lumen_catalog::edit_hash::edit_hash(&neu),
+                },
+            );
+        } else {
+            self.sidecar_resync.remove(&id);
+        }
+        let verworfen = self.discard_own_queue(id, a.revision);
         self.lost_own.remove(&id);
         // Lupe aus dem Editor zeigt den neuen Stand (N7 Task 15).
         self.loupe_follow_editor(id, &neu);
@@ -536,9 +557,11 @@ impl<R: Renderer> LumenApp<R> {
     }
 
     /// Wartende und liegengebliebene eigene Staende von `id` verwerfen (nie
-    /// senden, nie stempeln): der Katalog-Stand gilt, der eigene liegt im
-    /// Verlauf.
-    fn discard_own_queue(&mut self, id: ImageId) -> bool {
+    /// senden): der Katalog-Stand (`revision`) gilt, der eigene liegt im
+    /// Verlauf. Ihre Dateien meldet die App mit `revision` (der Writer
+    /// stempelt nur einen gleichen Stand, sonst Neuversuch bzw. Loeschen,
+    /// Abschluss-Review R2 app-data 1).
+    fn discard_own_queue(&mut self, id: ImageId, revision: i64) -> bool {
         let mut tickets = Vec::new();
         if let Some(l) = self.upserts.get_mut(&id)
             && let Some(w) = l.waiting.take()
@@ -550,7 +573,7 @@ impl<R: Renderer> LumenApp<R> {
         }
         let verworfen = !tickets.is_empty();
         for t in tickets {
-            self.stamp_never(t);
+            self.stamp_stored(t, revision);
         }
         verworfen
     }

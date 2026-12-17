@@ -677,6 +677,12 @@ pub struct LumenApp<R: Renderer> {
     /// Aenderung): nichts geht verloren, die Konfliktbehandlung (Task 14)
     /// bietet sie an. Je Bild der juengste (`at_ms`).
     lost_own: HashMap<ImageId, (i64, ImageEditState)>,
+    /// Begleitdatei des offenen Bildes nach dem Neuladen des Katalog-Stands
+    /// (`apply_reload`) neu schreiben, ohne `upsert_edit`: Bild -> Revision
+    /// und `edit_hash` dieses Stands. Ein Autosave-Auftrag mit genau diesem
+    /// Stand wird damit gestempelt; ein anderer Stand hebt den Eintrag auf
+    /// (N7 Abschluss-Review R2 app-data 1/4).
+    sidecar_resync: HashMap<ImageId, EditVersion>,
     /// Veraltete Begleitdateien, deren Loeschen wartet, bis der Autosave
     /// des Fotos ruht (N7 Task 11, Fix-Runde 1): Foto -> (Bild, SHA-256,
     /// Karte).
@@ -1121,6 +1127,7 @@ impl<R: Renderer> LumenApp<R> {
             deferred_catalog: Vec::new(),
             parked_revisions: HashMap::new(),
             lost_own: HashMap::new(),
+            sidecar_resync: HashMap::new(),
             obsolete_waiting: HashMap::new(),
             edit_counters: crate::diag::EditCounters::default(),
             pending_tickets: HashMap::new(),
@@ -2627,7 +2634,14 @@ impl<R: Renderer> LumenApp<R> {
                 // Nichts geht verloren: der abgelehnte Stand bleibt abrufbar.
                 self.keep_lost_own(id, lane.at_ms, &lane.state);
                 self.on_edit_conflict(id, current);
-                self.stamp_never(lane.ticket);
+                // Die Datei des abgelehnten Stands liegt (bald) neben dem
+                // Foto: mit der Katalog-Revision melden. Der Writer stempelt
+                // nur bei gleichem Stand, sonst legt er einen Neuversuch an
+                // bzw. (keine Zeile mehr) merkt die Datei zum Loeschen vor
+                // und meldet `SidecarObsolete` (Abschluss-Review R2 app-data
+                // 1). Ohne Meldung bliebe sie liegen und sahe nach einem
+                // Neustart wie eine neuere fremde Aenderung aus.
+                self.stamp_stored(lane.ticket, current);
                 // Offenes Bild (N7 Task 14, Spec „Editor-Sitzung und
                 // Revision“): Katalog-Stand neu laden, der eigene Stand wird
                 // Undo-Schritt davor, mit Banner; danach gilt die neue
@@ -2636,7 +2650,7 @@ impl<R: Renderer> LumenApp<R> {
                 // liegt im Verlauf).
                 if self.session.as_ref().and_then(|s| s.image_id) == Some(id) {
                     if let Some(w) = lane.waiting {
-                        self.stamp_never(w.ticket);
+                        self.stamp_stored(w.ticket, current);
                         self.keep_lost_own(id, w.at_ms, &w.state);
                     }
                     self.request_reload(true);
@@ -2746,6 +2760,7 @@ impl<R: Renderer> LumenApp<R> {
     /// Revisionen und Stempel verfallen.
     fn forget_catalog_writes(&mut self) {
         self.upserts.clear();
+        self.sidecar_resync.clear();
         self.upsert_retry.clear();
         self.parked_revisions.clear();
         self.catalog_tickets.clear();
@@ -2754,8 +2769,10 @@ impl<R: Renderer> LumenApp<R> {
         self.lost_own.clear();
     }
 
-    /// `upsert_edit` des Auftrags gespeichert: Signatur stempeln, sobald die
-    /// Datei geschrieben ist (ggf. sofort).
+    /// Datei des Auftrags mit `revision` melden (`sidecar_written`), sobald
+    /// sie geschrieben ist (ggf. sofort): nach `EditStored` mit dessen
+    /// Revision, nach einem Konflikt bzw. Neuladen mit der des Katalogs (der
+    /// Writer stempelt nur bei gleichem Stand, Ruling 10).
     fn stamp_stored(&mut self, ticket: u64, revision: i64) {
         let Some(t) = self.catalog_tickets.get_mut(&ticket) else {
             return;
@@ -2824,9 +2841,12 @@ impl<R: Renderer> LumenApp<R> {
     }
 
     /// Liegengebliebene Begleitdateien: je Eintrag ein Auftrag an
-    /// `lumen-io` mit Foto-Pfad und Katalog-Stand. Das offene Bild und
-    /// Bilder mit offener Autosave-Arbeit schreibt der Autosave selbst
-    /// (meldet danach `sidecar_written`).
+    /// `lumen-io` mit Foto-Pfad und Katalog-Stand. Bilder mit offener
+    /// Autosave-Arbeit schreibt der Autosave selbst (meldet danach
+    /// `sidecar_written`). Das offene Bild ebenso: aendert der Katalog es
+    /// (Batch, Rueckgaengig, Konflikt), laedt der Editor den Stand neu und
+    /// `apply_reload` schreibt ihn als reinen Datei-Auftrag mit dessen
+    /// Revision (`sidecar_resync`, Abschluss-Review R2 app-data 4).
     fn on_pending_writes(&mut self, list: Vec<(ImageId, PathBuf, ImageEditState, EditVersion)>) {
         let own = self.catalog.as_deref().map(|p| p.own_writes());
         for (id, photo, edit_state, version) in list {
@@ -6206,6 +6226,15 @@ impl<R: Renderer> LumenApp<R> {
                     if result.is_ok() {
                         self.catalog_tickets
                             .retain(|_, o| !(o.id == t.id && o.written.is_some()));
+                        // Katalog-Stand nach dem Neuladen steht auf der
+                        // Platte: der reine Datei-Auftrag ist erledigt.
+                        if self
+                            .sidecar_resync
+                            .get(&t.id)
+                            .is_some_and(|v| v.edit_hash == t.edit_hash)
+                        {
+                            self.sidecar_resync.remove(&t.id);
+                        }
                     }
                     match &result {
                         // Stempeln nur fuer einen gespeicherten Stand (N7
@@ -6792,27 +6821,41 @@ impl<R: Renderer> LumenApp<R> {
                     crate::io_worker::unix_ms(),
                 );
             }
+            let edit_hash = lumen_catalog::edit_hash::edit_hash(&o.edit_state);
+            // Katalog-Stand nach dem Neuladen (`apply_reload`): nur die
+            // Datei, gestempelt mit dessen Revision; ein anderer Stand ist
+            // eine eigene Aenderung und geht normal ueber `upsert_edit`.
+            let resync = match self.sidecar_resync.get(&cp.id) {
+                Some(v) if v.edit_hash == edit_hash => Some(v.revision),
+                Some(_) => {
+                    self.sidecar_resync.remove(&cp.id);
+                    None
+                }
+                None => None,
+            };
             self.catalog_tickets.insert(
                 o.ticket,
                 CatalogTicket {
                     id: cp.id,
                     saved_at: file.saved_at.clone(),
-                    edit_hash: lumen_catalog::edit_hash::edit_hash(&o.edit_state),
-                    upsert: UpsertAnswer::Pending,
+                    edit_hash,
+                    upsert: resync.map_or(UpsertAnswer::Pending, UpsertAnswer::Stored),
                     written: None,
                 },
             );
             // Die Datei geht sofort raus, das `upsert_edit` hoechstens eins
             // je Bild (Fix 1); gestempelt wird erst nach `EditStored`.
-            self.queue_upsert(
-                cp.id,
-                PendingUpsert {
-                    state: Box::new(o.edit_state.clone()),
-                    at_ms: i64::try_from(unix_ms(entstanden)).unwrap_or(i64::MAX),
-                    ticket: o.ticket,
-                    base: None,
-                },
-            );
+            if resync.is_none() {
+                self.queue_upsert(
+                    cp.id,
+                    PendingUpsert {
+                        state: Box::new(o.edit_state.clone()),
+                        at_ms: i64::try_from(unix_ms(entstanden)).unwrap_or(i64::MAX),
+                        ticket: o.ticket,
+                        base: None,
+                    },
+                );
+            }
         }
         self.io.send(IoJob::Write {
             photo: o.photo,

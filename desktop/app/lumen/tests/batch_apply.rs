@@ -717,6 +717,51 @@ fn editor_laedt_nach_batch_neu() {
     assert_eq!(belichtung(&l), 0.0, "gleiche Revision laedt nicht");
 }
 
+/// Abschluss-Review R2 app-data 4: ruhende Sitzung, Batch in der
+/// Bibliothek. Beim Zurueckwechseln schreibt der Editor den neu geladenen
+/// Katalog-Stand als reinen Datei-Auftrag neben das Foto (gestempelt mit
+/// der Revision, kein `upsert_edit`); vorher lag dort der Stand vor dem
+/// Batch.
+#[test]
+fn neuladen_nach_batch_schreibt_begleitdatei() {
+    let d = TempDir::new("r2-neuladen-datei");
+    let mut l = echte_bibliothek(&d, 2, |_| {});
+    l.oeffne_editor(1);
+    let foto = l.a().session().expect("Sitzung").path.clone();
+    let neben = lumen_sidecar::beside_path(&foto);
+    zur_bibliothek(&mut l);
+    bereit(&mut l, &[1, 2]);
+    l.klick_id(ids::BATCH_APPLY_CONFIRM);
+    erfolg(&mut l, &[1, 2]);
+    zum_editor(&mut l);
+    let n = upserts(&l).len();
+    antworte_edit(&mut l, 1, Some(stand(0.7)), 1);
+    assert_eq!(belichtung(&l), 0.7);
+    let pfad = neben.clone();
+    l.warte("Batch-Stand in der Datei", move |_| {
+        std::fs::read(&pfad)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .and_then(|v| v["editState"]["adjustments"]["exposure"].as_f64())
+            == Some(0.7)
+    });
+    l.warte("gestempelt", |l| !l.fake.written_versions().is_empty());
+    let hash = lumen_catalog::edit_hash::edit_hash(&l.a().state().to_edit_state());
+    assert_eq!(
+        l.fake.written_versions().last().copied(),
+        Some((
+            ImageId(1),
+            lumen_catalog::EditVersion {
+                revision: 1,
+                edit_hash: hash
+            }
+        ))
+    );
+    l.uhr.advance(2_000);
+    l.laufen(3);
+    assert_eq!(upserts(&l).len(), n, "kein upsert_edit");
+}
+
 /// Rennen: der Autosave trifft auf `EditConflict`. Der Editor uebernimmt
 /// den Katalogstand, Banner; Strg+Z stellt den eigenen Stand her, der danach
 /// mit der neuen Revision gespeichert wird (Uebertrag 4).
