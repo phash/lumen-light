@@ -350,7 +350,7 @@ impl<R: Renderer> LumenApp<R> {
             self.renderer.drop_slot(s);
         }
         self.loupe_prep_prune();
-        self.loupe_io = None;
+        self.drop_loupe_io();
         self.loupe_thumb_retry.clear();
         self.loupe_refresh_at = None;
         self.loupe_prefetch_at = None;
@@ -1065,6 +1065,18 @@ impl<R: Renderer> LumenApp<R> {
                 || v.zoom.pending.is_some()
         }) {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+    }
+
+    /// `ThumbIo` der Lupe bzw. des Vergleichs beenden: sein `Drop` wartet auf
+    /// das gerade laufende Lesen und Dekodieren, darum auf einem
+    /// Kurzlaeufer statt auf dem UI-Thread (Abschluss-Review R1). Scheitert
+    /// der Start des Threads, endet es hier.
+    pub(super) fn drop_loupe_io(&mut self) {
+        if let Some(io) = self.loupe_io.take() {
+            let _ = std::thread::Builder::new()
+                .name("lumen-thumb-io-end".into())
+                .spawn(move || drop(io));
         }
     }
 

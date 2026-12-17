@@ -96,7 +96,7 @@ impl<R: Renderer> LumenApp<R> {
             self.renderer.drop_slot(s);
         }
         self.loupe_prep_prune();
-        self.loupe_io = None;
+        self.drop_loupe_io();
         self.loupe_thumb_retry.clear();
         self.loupe_sent = None;
         self.trim_heap();
