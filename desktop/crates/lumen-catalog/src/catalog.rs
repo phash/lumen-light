@@ -359,7 +359,15 @@ impl Catalog {
     /// (ohne Warten; vor der ersten Volume-Liste nur Pfadliste und Karten).
     /// Loest Pfade kanonisch auf (Dateizugriffe): nicht aus `ui()` rufen.
     pub fn target_on_card(&self, path: &std::path::Path) -> bool {
-        let roots = self.jobs.guard_roots().unwrap_or_else(|| {
+        crate::card::on_card(path, &self.card_guard_roots())
+    }
+
+    /// Wurzeln, unter denen Lumen nie schreibt (A47), ohne Dateizugriff:
+    /// wer pruefen will, ruft `card::on_card(pfad, &wurzeln)` auf einem
+    /// Hilfs-Thread (YAML-Export auf `lumen-io`, Abschluss-Review Nachlauf
+    /// app-data 7). Gleicher Stand wie `target_on_card`.
+    pub fn card_guard_roots(&self) -> Vec<std::path::PathBuf> {
+        self.jobs.guard_roots().unwrap_or_else(|| {
             let over = self
                 .jobs
                 .card_override
@@ -373,8 +381,7 @@ impl Catalog {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
             crate::card::guard_roots(over.as_deref(), &cards, &[])
-        });
-        crate::card::on_card(path, &roots)
+        })
     }
 
     /// Ordner in den Katalog aufnehmen (Referenz-Import, drei Phasen) →
@@ -479,27 +486,35 @@ impl Catalog {
     /// Preset `preset` mit den Gruppen `groups` auf `ids` anwenden (Spec
     /// „Batch-Apply“, eine Transaktion, alles oder nichts) →
     /// `BatchApplied` + `ImagesChanged(ids)` + ggf. `PendingWrites`, sonst
-    /// `BatchFailed` (nichts geschrieben).
-    pub fn apply_batch(&self, ids: Vec<ImageId>, preset: PresetId, groups: GroupSet, req: u64) {
+    /// `BatchFailed` (nichts geschrieben). `false`: Writer beendet, keine
+    /// Antwort (Abschluss-Review Nachlauf app-data 6, wie `create_preset`).
+    pub fn apply_batch(
+        &self,
+        ids: Vec<ImageId>,
+        preset: PresetId,
+        groups: GroupSet,
+        req: u64,
+    ) -> bool {
         self.send(CatalogCmd::ApplyBatch {
             ids,
             preset,
             groups,
             req,
-        });
+        })
     }
 
     /// Gibt es eine rueckgaengig zu machende Anwendung? →
     /// `BatchUndoStatus` (ein ungueltiger Datensatz wird dabei geloescht,
-    /// Ruling 19; ueber den Writer).
-    pub fn batch_undo_status(&self, req: u64) {
-        self.send(CatalogCmd::BatchUndoStatus { req });
+    /// Ruling 19; ueber den Writer). `false` wie `apply_batch`.
+    pub fn batch_undo_status(&self, req: u64) -> bool {
+        self.send(CatalogCmd::BatchUndoStatus { req })
     }
 
     /// Letzte Anwendung zuruecknehmen → `BatchUndone` + `ImagesChanged` +
     /// ggf. `PendingWrites`/`SidecarObsolete`, sonst `BatchUndoFailed`.
-    pub fn undo_batch(&self, req: u64) {
-        self.send(CatalogCmd::UndoBatch { req });
+    /// `false` wie `apply_batch`.
+    pub fn undo_batch(&self, req: u64) -> bool {
+        self.send(CatalogCmd::UndoBatch { req })
     }
 
     /// Die App konnte die Begleitdatei nicht schreiben (ausser „neuere

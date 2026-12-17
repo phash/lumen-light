@@ -77,9 +77,7 @@ use crate::events::{AppEvent, EventBus, OpenedImage};
 use crate::export_worker::{ExportBackend, ExportItem, ExportJobId, ExportJobs};
 use crate::folder::{FolderList, NavDir, is_raw_ext};
 use crate::input::{self, AppFlags};
-use crate::io_worker::{
-    IoJob, IoResult, IoWorker, PendingOutcome, Waker, beside_signature, profile_write_failed,
-};
+use crate::io_worker::{IoJob, IoResult, IoWorker, PendingOutcome, Waker, beside_signature};
 use crate::library::batch_bar::{self, BatchAction};
 use crate::library::card_dialog::{self, CardAction, CardDialog};
 use crate::library::filter_bar::{self, FilterAction};
@@ -5259,20 +5257,21 @@ impl<R: Renderer> LumenApp<R> {
                 return;
             }
         };
-        // Nie auf eine Karte schreiben (A47), auch nicht ueber einen Symlink.
-        let karte = self.library.card_root_for_target(&path).is_some()
-            || self
-                .catalog
-                .as_deref()
-                .is_some_and(|port| port.target_on_card(&path));
-        if karte {
-            self.preset_error(profile_write_failed(strings::IO_REASON_ON_CARD), dialog);
-            return;
+        // Nie auf eine Karte schreiben (A47), auch nicht ueber einen Symlink:
+        // die Wurzeln (Bibliothek und Katalog) ohne Dateizugriff hier, das
+        // kanonische Pruefen auf `lumen-io` (Abschluss-Review Nachlauf
+        // app-data 7); der Ordner wird erst mit dem Ergebnis gemerkt.
+        let mut card_roots = self.library.card_roots();
+        if let Some(port) = self.catalog.as_deref() {
+            card_roots.extend(port.card_guard_roots());
         }
-        self.remember_profile_dir(&path);
         self.profile_writes.push((path.clone(), dialog));
         // Thread weg: das Fehlerergebnis kommt ueber `try_recv`.
-        self.io.send(IoJob::WriteProfile { path, text });
+        self.io.send(IoJob::WriteProfile {
+            path,
+            text,
+            card_roots,
+        });
     }
 
     /// Bestaetigtes Anwenden-Panel: `apply_profile_groups` (ein
@@ -6421,11 +6420,20 @@ impl<R: Renderer> LumenApp<R> {
             }
             IoResult::Thumb { id, thumb } => self.on_thumb_encoded(id, thumb),
             IoResult::ProfileRead { result, .. } => self.on_profile_read(result),
-            IoResult::ProfileWritten { path, result } => {
+            IoResult::ProfileWritten {
+                path,
+                result,
+                on_card,
+            } => {
                 let dialog = match self.profile_writes.iter().position(|(p, _)| *p == path) {
                     Some(i) => self.profile_writes.remove(i).1,
                     None => None,
                 };
+                // Ein Kartenordner wird nie Startordner des naechsten
+                // Dialogs (wie vor dem Verlegen der Pruefung).
+                if !on_card {
+                    self.remember_profile_dir(&path);
+                }
                 if let Err(text) = result {
                     self.preset_error(text, dialog);
                 }

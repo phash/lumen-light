@@ -344,6 +344,14 @@ fn export_auf_karte_abgelehnt() {
         0,
         "nichts auf der Karte"
     );
+    // Nachlauf app-data 7: die Pruefung laeuft auf `lumen-io` (Wurzeln vom
+    // Katalog ohne Dateizugriff), nie synchron ueber den Katalog in `logic()`.
+    assert_eq!(t.l.fake.target_on_card_calls(), 0);
+    assert_eq!(
+        t.l.a().settings.presets.last_dir,
+        None,
+        "Karte nicht gemerkt"
+    );
 }
 
 // ----- Import -----
@@ -620,7 +628,10 @@ fn last_dir_gemerkt() {
     std::fs::create_dir(&ziel_dir).unwrap();
     let ziel = ziel_dir.join("e.yaml");
     t.exportiere(21, &ziel);
-    t.l.warte("Datei geschrieben", |_| ziel.exists());
+    let zd = ziel_dir.clone();
+    t.l.warte("Datei geschrieben und Ordner gemerkt", move |l| {
+        ziel.exists() && l.a().settings.presets.last_dir.as_deref() == Some(zd.as_path())
+    });
     assert_eq!(
         t.d.save_calls().last().unwrap().0.as_deref(),
         Some(unter.as_path())

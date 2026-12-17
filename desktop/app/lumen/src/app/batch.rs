@@ -237,22 +237,34 @@ impl<R: Renderer> LumenApp<R> {
         let Some(port) = self.catalog.as_deref() else {
             return;
         };
-        port.apply_batch(ids, preset, groups, req);
+        // Writer beendet: keine Antwort kaeme, der Dialog hinge mit
+        // gesperrten Knoepfen (Abschluss-Review Nachlauf app-data 6).
+        let angenommen = port.apply_batch(ids, preset, groups, req);
         if let Some(d) = self.batch.dialog.as_mut() {
-            d.running = Some((req, now));
-            d.error = None;
+            if angenommen {
+                d.running = Some((req, now));
+                d.error = None;
+            } else {
+                d.error = Some(lumen_catalog::BatchDbError::Busy.text());
+            }
         }
     }
 
     // ----- Rueckgaengig -----
 
-    /// `builtin.presets.batch_undo` (Menue oder Toast).
+    /// `builtin.presets.batch_undo` (Menue oder Toast). Nimmt der Katalog
+    /// den Auftrag nicht an (Writer beendet), bleibt nichts unterwegs, der
+    /// Fehlertext kommt als Toast (Abschluss-Review Nachlauf app-data 6).
     pub(super) fn start_batch_undo(&mut self) {
         let req = self.library.next_req();
         let Some(port) = self.catalog.as_deref() else {
             return;
         };
-        port.undo_batch(req);
+        if !port.undo_batch(req) {
+            let now = self.clock.now();
+            self.batch_notice(UndoError::Busy.text(), now);
+            return;
+        }
         self.batch.undo_req = Some(req);
         self.batch.toast = None;
     }
@@ -275,8 +287,11 @@ impl<R: Renderer> LumenApp<R> {
         {
             self.batch.status_due = None;
             let req = self.library.next_req();
-            port.batch_undo_status(req);
-            self.batch.status_req = Some(req);
+            // Ohne Annahme (Writer beendet) kommt keine Antwort: nichts
+            // vormerken, sonst wartete ein Toast-Klick ewig.
+            if port.batch_undo_status(req) {
+                self.batch.status_req = Some(req);
+            }
         }
         if let Some(t) = self.batch.toast.as_mut()
             && !t.tick(now)

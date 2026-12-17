@@ -643,6 +643,22 @@ impl<T> LibraryState<T> {
         import_ui::card_root_for(path, &self.cards, &self.volumes)
     }
 
+    /// Wurzeln aller erkannten Karten (Karten und eingehaengte Karten-
+    /// Volumes), ohne Dateizugriff: fuer Pruefungen auf einem Hilfs-Thread
+    /// (`lumen_catalog::card::on_card`, YAML-Export).
+    pub fn card_roots(&self) -> Vec<PathBuf> {
+        self.cards
+            .iter()
+            .map(|c| c.root.clone())
+            .chain(
+                self.volumes
+                    .iter()
+                    .filter(|v| v.is_card && v.online)
+                    .map(|v| v.mount_path.clone()),
+            )
+            .collect()
+    }
+
     /// Liegt das Schreibziel `path` auf einer Karte (auch kanonisch, ueber
     /// Symlinks)? Liest das Dateisystem, nur aus `logic()`.
     pub fn card_root_for_target(&self, path: &std::path::Path) -> Option<PathBuf> {

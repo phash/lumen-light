@@ -106,8 +106,15 @@ pub enum IoJob {
     /// Gerendertes Vorschaubild zu JPEG kodieren (N6 Task 20; Editor bzw.
     /// Hintergrund-Renderer), Ergebnis an `Catalog::store_thumb`.
     EncodeThumb { id: ImageId, raw: RawThumb },
-    /// YAML-Profil atomar schreiben (N7 Task 13, `write_profile`).
-    WriteProfile { path: PathBuf, text: String },
+    /// YAML-Profil atomar schreiben (N7 Task 13, `write_profile`); nie
+    /// unter `card_roots` (A47, geprueft hier statt in `logic()`, weil das
+    /// kanonische Aufloesen auf einem haengenden Laufwerk dauern kann,
+    /// Abschluss-Review Nachlauf app-data 7).
+    WriteProfile {
+        path: PathBuf,
+        text: String,
+        card_roots: Vec<PathBuf>,
+    },
     /// YAML-Profil begrenzt lesen und pruefen (N7 Task 13, `read_profile`).
     ReadProfile { path: PathBuf },
     /// Testhaken: Panik im Thread (kein Ergebnis).
@@ -187,6 +194,7 @@ impl IoJob {
             IoJob::WriteProfile { path, .. } => IoResult::ProfileWritten {
                 path: path.clone(),
                 result: Err(profile_write_failed(strings::IO_REASON_OTHER)),
+                on_card: false,
             },
             IoJob::ReadProfile { path } => IoResult::ProfileRead {
                 path: path.clone(),
@@ -254,9 +262,12 @@ pub enum IoResult {
         thumb: Option<RenderedThumb>,
     },
     /// `WriteProfile` erledigt; `Err` = fertiger Text fuer den Nutzer.
+    /// `on_card`: abgelehnt, weil das Ziel auf einer Karte liegt (nichts
+    /// versucht).
     ProfileWritten {
         path: PathBuf,
         result: Result<(), String>,
+        on_card: bool,
     },
     /// `ReadProfile` erledigt: (getrimmter Name, Body) bzw. fertiger Text.
     ProfileRead {
@@ -598,9 +609,26 @@ fn ausfuehren(job: IoJob, store: &mut SidecarStore, data_dir: Option<&Path>) -> 
             id,
             thumb: raw.encode(),
         },
-        IoJob::WriteProfile { path, text } => {
+        IoJob::WriteProfile {
+            path,
+            text,
+            card_roots,
+        } => {
+            // Nie auf eine Karte schreiben (A47), auch nicht ueber einen
+            // Symlink: kanonisch verglichen.
+            if lumen_catalog::card::on_card(&path, &card_roots) {
+                return IoResult::ProfileWritten {
+                    path,
+                    result: Err(profile_write_failed(strings::IO_REASON_ON_CARD)),
+                    on_card: true,
+                };
+            }
             let result = write_profile(&path, &text);
-            IoResult::ProfileWritten { path, result }
+            IoResult::ProfileWritten {
+                path,
+                result,
+                on_card: false,
+            }
         }
         IoJob::ReadProfile { path } => {
             let result = read_profile(&path);

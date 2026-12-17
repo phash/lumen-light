@@ -3,7 +3,7 @@
 //! `push` eingelegten Ereignisse bei `poll` und keine Threads.
 #![allow(dead_code)]
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -127,9 +127,24 @@ struct Inner {
     /// (Preset, Body).
     created_presets: Vec<(String, PresetBody)>,
     replaced_presets: Vec<(PresetId, PresetBody)>,
-    /// N7 Task 13: Writer beendet, Preset-Auftraege werden nicht
-    /// angenommen (`false`, keine Antwort).
+    /// N7 Task 13: Writer beendet, Preset- und Batch-Auftraege werden
+    /// nicht angenommen (`false`, keine Antwort).
     writer_gone: bool,
+    /// Stand und Revision je Bild, wie der echte Writer sie fuehrt
+    /// (Abschluss-Review Nachlauf app-data 3): gesetzt ueber eingelegte
+    /// `Edit`-/`EditStored`-/`EditConflict`-Ereignisse, `set_revision` und
+    /// selbst beantwortete `upsert_edit`. Fehlt ein Bild, gilt 0 (keine
+    /// Zeile).
+    edits: HashMap<ImageId, (Option<ImageEditState>, i64)>,
+    /// Nach selbst beantwortetem `EditStored` wie der Writer
+    /// `ImagesChanged(vec![id])` einreihen (Standard aus: Alttests
+    /// beantworten `load_edit` von Hand).
+    echo_images_changed: bool,
+    /// `load_edit` selbst mit dem gefuehrten Stand beantworten.
+    auto_load_answer: bool,
+    /// Zahl der `target_on_card`-Aufrufe (synchrone Dateizugriffe des
+    /// echten Katalogs, nie aus `logic()` fuer den YAML-Export).
+    target_on_card_calls: usize,
 }
 
 /// Geteilter Griff: die App haelt eine Kopie als `Box<dyn CatalogPort>`,
@@ -168,6 +183,10 @@ impl FakeCatalog {
                 created_presets: Vec::new(),
                 replaced_presets: Vec::new(),
                 writer_gone: false,
+                edits: HashMap::new(),
+                echo_images_changed: false,
+                auto_load_answer: false,
+                target_on_card_calls: 0,
             })),
         }
     }
@@ -225,9 +244,39 @@ impl FakeCatalog {
         self.lock().written_versions.clone()
     }
 
-    /// Writer beendet: Preset-Auftraege liefern `false` (N7 Task 13).
+    /// Writer beendet: Preset- und Batch-Auftraege liefern `false` (N7
+    /// Task 13, Abschluss-Review Nachlauf app-data 6).
     pub fn set_writer_gone(&self, on: bool) {
         self.lock().writer_gone = on;
+    }
+
+    /// Revision der Zeile von `id` (0 = keine Zeile), gegen die
+    /// `upsert_edit` prueft.
+    pub fn set_revision(&self, id: ImageId, revision: i64) {
+        let mut g = self.lock();
+        let e = g.edits.entry(id).or_insert((None, 0));
+        e.1 = revision;
+    }
+
+    /// Gefuehrte Revision von `id` (0 = keine Zeile).
+    pub fn revision(&self, id: ImageId) -> i64 {
+        self.lock().edits.get(&id).map_or(0, |e| e.1)
+    }
+
+    /// Nach selbst beantwortetem `EditStored` `ImagesChanged` einreihen wie
+    /// der echte Writer.
+    pub fn set_echo_images_changed(&self, on: bool) {
+        self.lock().echo_images_changed = on;
+    }
+
+    /// `load_edit` selbst mit dem gefuehrten Stand beantworten.
+    pub fn set_auto_load_answer(&self, on: bool) {
+        self.lock().auto_load_answer = on;
+    }
+
+    /// Zahl der `target_on_card`-Aufrufe.
+    pub fn target_on_card_calls(&self) -> usize {
+        self.lock().target_on_card_calls
     }
 
     /// Alle `create_preset` als (Name, Body) (N7 Task 12).
@@ -245,8 +294,32 @@ impl FakeCatalog {
         self.lock().upserted.clone()
     }
 
+    /// Ereignis fuer das naechste `poll`; `Edit`, `EditStored` und
+    /// `EditConflict` setzen die gefuehrte Revision des Bildes.
     pub fn push(&self, e: CatalogEvent) {
-        self.lock().events.push_back(e);
+        let mut g = self.lock();
+        match &e {
+            CatalogEvent::Edit {
+                id,
+                state,
+                revision,
+                ..
+            } => {
+                g.edits.insert(*id, (state.as_deref().cloned(), *revision));
+            }
+            CatalogEvent::EditStored { id, revision, .. } => {
+                g.edits.entry(*id).or_insert((None, 0)).1 = *revision;
+            }
+            CatalogEvent::EditConflict {
+                id,
+                current_revision,
+                ..
+            } => {
+                g.edits.entry(*id).or_insert((None, 0)).1 = *current_revision;
+            }
+            _ => {}
+        }
+        g.events.push_back(e);
     }
 
     pub fn calls(&self) -> Vec<Call> {
@@ -292,6 +365,17 @@ impl FakeCatalog {
 impl CatalogPort for FakeCatalog {
     fn load_edit(&self, id: ImageId, req: u64) {
         self.rec(Call::LoadEdit(id, req));
+        let mut g = self.lock();
+        if g.auto_load_answer {
+            let (state, revision) = g.edits.get(&id).cloned().unwrap_or((None, 0));
+            g.events.push_back(CatalogEvent::Edit {
+                req,
+                id,
+                state: state.map(Box::new),
+                revision,
+                sidecar: None,
+            });
+        }
     }
     fn read_edit(&self, id: ImageId, req: u64) {
         self.rec(Call::ReadEdit(id, req));
@@ -336,12 +420,29 @@ impl CatalogPort for FakeCatalog {
                 msg: "Katalog belegt".into(),
             });
         } else if g.auto_edit_answer {
+            // Wie `edits::upsert`: nur bei passender Revision (`None` = es
+            // gibt noch keine Zeile), sonst `EditConflict` und nichts
+            // geschrieben.
+            let current = g.edits.get(&id).map_or(0, |e| e.1);
+            if expected_revision.unwrap_or(0) != current {
+                g.events.push_back(CatalogEvent::EditConflict {
+                    req,
+                    id,
+                    current_revision: current,
+                });
+                return;
+            }
+            let revision = current + 1;
+            g.edits.insert(id, (Some(state.clone()), revision));
             g.events.push_back(CatalogEvent::EditStored {
                 req,
                 id,
-                revision: expected_revision.unwrap_or(0) + 1,
-                edit_hash: [0; 32],
+                revision,
+                edit_hash: lumen_catalog::edit_hash::edit_hash(state),
             });
+            if g.echo_images_changed {
+                g.events.push_back(CatalogEvent::ImagesChanged(vec![id]));
+            }
         }
     }
     fn list_presets(&self, req: u64) {
@@ -415,14 +516,17 @@ impl CatalogPort for FakeCatalog {
     fn sidecar_delete_done(&self, id: ImageId, _sha256: [u8; 32]) {
         self.rec(Call::SidecarDeleteDone(id));
     }
-    fn apply_batch(&self, ids: Vec<ImageId>, preset: PresetId, groups: GroupSet, req: u64) {
+    fn apply_batch(&self, ids: Vec<ImageId>, preset: PresetId, groups: GroupSet, req: u64) -> bool {
         self.rec(Call::ApplyBatch(ids, preset, groups, req));
+        !self.lock().writer_gone
     }
-    fn batch_undo_status(&self, req: u64) {
+    fn batch_undo_status(&self, req: u64) -> bool {
         self.rec(Call::BatchUndoStatus(req));
+        !self.lock().writer_gone
     }
-    fn undo_batch(&self, req: u64) {
+    fn undo_batch(&self, req: u64) -> bool {
         self.rec(Call::UndoBatch(req));
+        !self.lock().writer_gone
     }
     fn sidecar_failed(&self, id: ImageId) {
         self.rec(Call::SidecarFailed(id));
@@ -459,7 +563,12 @@ impl CatalogPort for FakeCatalog {
         self.rec(Call::SetPhotoRoot(root, req));
     }
     fn target_on_card(&self, path: &std::path::Path) -> bool {
-        self.lock().card_targets.iter().any(|k| path.starts_with(k))
+        let mut g = self.lock();
+        g.target_on_card_calls += 1;
+        g.card_targets.iter().any(|k| path.starts_with(k))
+    }
+    fn card_guard_roots(&self) -> Vec<PathBuf> {
+        self.lock().card_targets.clone()
     }
     fn set_xmp_write(&self, on: bool) {
         self.rec(Call::SetXmpWrite(on));

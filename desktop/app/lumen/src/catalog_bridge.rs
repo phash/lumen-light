@@ -80,11 +80,12 @@ pub trait CatalogPort {
     /// Loeschung mit dieser SHA-256 entfaellt.
     fn sidecar_delete_done(&self, id: ImageId, sha256: [u8; 32]);
     /// N7 Task 11: Preset auf `ids` anwenden → `BatchApplied`/`BatchFailed`.
-    fn apply_batch(&self, ids: Vec<ImageId>, preset: PresetId, groups: GroupSet, req: u64);
-    /// → `BatchUndoStatus`.
-    fn batch_undo_status(&self, req: u64);
-    /// → `BatchUndone`/`BatchUndoFailed`.
-    fn undo_batch(&self, req: u64);
+    /// `false`: Writer beendet, keine Antwort (wie `create_preset`).
+    fn apply_batch(&self, ids: Vec<ImageId>, preset: PresetId, groups: GroupSet, req: u64) -> bool;
+    /// → `BatchUndoStatus`; `false` wie `apply_batch`.
+    fn batch_undo_status(&self, req: u64) -> bool;
+    /// → `BatchUndone`/`BatchUndoFailed`; `false` wie `apply_batch`.
+    fn undo_batch(&self, req: u64) -> bool;
     fn sidecar_failed(&self, id: ImageId);
     fn store_thumb(&self, id: ImageId, t: RenderedThumb);
     fn want_1600(&self, id: ImageId);
@@ -99,6 +100,8 @@ pub trait CatalogPort {
     /// `set_photo_root` und der Kamera-Import)? Liest das Dateisystem: nur
     /// aus `logic()`, nie aus `ui()`.
     fn target_on_card(&self, path: &std::path::Path) -> bool;
+    /// Kartenwurzeln ohne Dateizugriff (`Catalog::card_guard_roots`).
+    fn card_guard_roots(&self) -> Vec<PathBuf>;
     fn set_xmp_write(&self, on: bool);
     fn set_xmp_label_lang(&self, lang: LabelLang);
     fn poll(&self) -> Vec<CatalogEvent>;
@@ -193,14 +196,14 @@ impl CatalogPort for Catalog {
     fn sidecar_delete_done(&self, id: ImageId, sha256: [u8; 32]) {
         Catalog::sidecar_delete_done(self, id, sha256);
     }
-    fn apply_batch(&self, ids: Vec<ImageId>, preset: PresetId, groups: GroupSet, req: u64) {
-        Catalog::apply_batch(self, ids, preset, groups, req);
+    fn apply_batch(&self, ids: Vec<ImageId>, preset: PresetId, groups: GroupSet, req: u64) -> bool {
+        Catalog::apply_batch(self, ids, preset, groups, req)
     }
-    fn batch_undo_status(&self, req: u64) {
-        Catalog::batch_undo_status(self, req);
+    fn batch_undo_status(&self, req: u64) -> bool {
+        Catalog::batch_undo_status(self, req)
     }
-    fn undo_batch(&self, req: u64) {
-        Catalog::undo_batch(self, req);
+    fn undo_batch(&self, req: u64) -> bool {
+        Catalog::undo_batch(self, req)
     }
     fn sidecar_failed(&self, id: ImageId) {
         Catalog::sidecar_failed(self, id);
@@ -234,6 +237,9 @@ impl CatalogPort for Catalog {
     }
     fn target_on_card(&self, path: &std::path::Path) -> bool {
         Catalog::target_on_card(self, path)
+    }
+    fn card_guard_roots(&self) -> Vec<PathBuf> {
+        Catalog::card_guard_roots(self)
     }
     fn set_xmp_write(&self, on: bool) {
         Catalog::set_xmp_write(self, on);

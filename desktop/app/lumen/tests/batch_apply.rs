@@ -1164,3 +1164,83 @@ fn neuladen_nach_geste_aktualisiert_revision() {
     l.taste(Key::Z, Modifiers::COMMAND);
     assert_eq!(belichtung(&l), 0.6, "Geste im Verlauf");
 }
+
+// ----- Abschluss-Review Nachlauf app-data -----
+
+/// Nachlauf app-data 3: der Fake antwortet wie der Writer (Revision
+/// geprueft, `ImagesChanged` nach `EditStored`). Ein eigenes Speichern im
+/// Editor loest das Neuladen aus („nichts Neues“): kein Konflikt-Banner,
+/// kein Undo-Schritt, kein Konflikt, kein zweites Speichern.
+#[test]
+fn eigenes_speichern_ohne_konflikt_und_undo_schritt() {
+    let d = TempDir::new("nl-echo");
+    let mut l = echte_bibliothek(&d, 2, |_| {});
+    l.oeffne_editor(1);
+    l.fake.set_echo_images_changed(true);
+    l.fake.set_auto_load_answer(true);
+    let lade = lade_aufrufe(&l, 1);
+    speichern(&mut l, 0.5, 1);
+    l.laufen(3);
+    assert_eq!(revision_offen(&l), 1);
+    assert_eq!(l.fake.revision(ImageId(1)), 1);
+    assert!(
+        lade_aufrufe(&l, 1) > lade,
+        "Neuladen nach eigenem Speichern"
+    );
+    let schritte = l.a().state().past_len();
+    l.uhr.advance(2_000);
+    l.laufen(3);
+    assert_eq!(l.a().state().past_len(), schritte, "kein Undo-Schritt");
+    assert!(!l.gibt(ids::EDITOR_CONFLICT_NOTICE), "kein Banner");
+    assert_eq!(l.a().edit_counters().conflicts, 0);
+    assert_eq!(upserts(&l).len(), 1, "kein zweites Speichern");
+    assert_eq!(belichtung(&l), 0.5);
+    // Der Fake prueft die Revision wie `edits::upsert`.
+    use lumen::catalog_bridge::CatalogPort;
+    l.fake.clear_calls();
+    l.fake.upsert_edit(ImageId(1), &stand(0.9), 1, None, 999);
+    let antworten = l.fake.poll();
+    assert!(
+        antworten.iter().any(|e| matches!(
+            e,
+            CatalogEvent::EditConflict {
+                req: 999,
+                current_revision: 1,
+                ..
+            }
+        )),
+        "{antworten:?}"
+    );
+}
+
+/// Nachlauf app-data 6: Writer beendet. „Anwenden“ nimmt der Katalog nicht
+/// an: der Dialog laeuft nicht (Knoepfe bleiben bedienbar), Fehlertext im
+/// Dialog; ebenso Rueckgaengig (Toast mit Fehlertext, Menue bleibt an).
+#[test]
+fn toter_writer_dialog_und_rueckgaengig_haengen_nicht() {
+    let mut l = bibliothek(3);
+    bereit(&mut l, &[1, 2]);
+    l.fake.set_writer_gone(true);
+    l.klick_id(ids::BATCH_APPLY_CONFIRM);
+    l.laufen(1);
+    assert_eq!(apply_calls(&l).len(), 1, "versucht");
+    let d = l.a().batch_dialog().expect("Dialog bleibt offen");
+    assert!(d.running.is_none(), "laeuft nicht");
+    assert_eq!(d.error.as_deref(), Some(BatchDbError::Busy.text().as_str()));
+    assert!(!l.aus(ids::BATCH_CANCEL), "abbrechbar");
+    // Writer wieder da: derselbe Dialog wendet an.
+    l.fake.set_writer_gone(false);
+    l.klick_id(ids::BATCH_APPLY_CONFIRM);
+    l.laufen(1);
+    assert_eq!(apply_calls(&l).len(), 2);
+    erfolg(&mut l, &[1, 2]);
+    // Rueckgaengig mit gueltigem Datensatz, Writer weg.
+    l.spaeter(100);
+    antworte_status(&mut l, Some(info(2)));
+    l.fake.set_writer_gone(true);
+    l.app().dispatch(cmd::PRESETS_BATCH_UNDO);
+    l.laufen(1);
+    assert_eq!(undo_calls(&l).len(), 1, "versucht");
+    assert!(undo_eintrag(&l).enabled, "kein Lauf unterwegs");
+    assert_eq!(l.text(ids::BATCH_TOAST), UndoError::Busy.text());
+}
