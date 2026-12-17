@@ -191,10 +191,12 @@ impl IoJob {
                 id: *id,
                 thumb: None,
             },
+            // Ohne Kartenpruefung: der Ordner wird nicht Startordner
+            // (Abschluss-Review Nachlauf 2 app-data 5).
             IoJob::WriteProfile { path, .. } => IoResult::ProfileWritten {
                 path: path.clone(),
                 result: Err(profile_write_failed(strings::IO_REASON_OTHER)),
-                on_card: false,
+                dir_checked: false,
             },
             IoJob::ReadProfile { path } => IoResult::ProfileRead {
                 path: path.clone(),
@@ -262,12 +264,14 @@ pub enum IoResult {
         thumb: Option<RenderedThumb>,
     },
     /// `WriteProfile` erledigt; `Err` = fertiger Text fuer den Nutzer.
-    /// `on_card`: abgelehnt, weil das Ziel auf einer Karte liegt (nichts
-    /// versucht).
+    /// `dir_checked`: der Ordner ist geprueft und liegt nicht auf einer Karte,
+    /// er darf Startordner des naechsten Dialogs werden. `false` bei einem
+    /// Ziel auf einer Karte (abgelehnt, nichts versucht) und beim
+    /// Ersatzergebnis ohne `lumen-io` (nichts geprueft).
     ProfileWritten {
         path: PathBuf,
         result: Result<(), String>,
-        on_card: bool,
+        dir_checked: bool,
     },
     /// `ReadProfile` erledigt: (getrimmter Name, Body) bzw. fertiger Text.
     ProfileRead {
@@ -620,14 +624,14 @@ fn ausfuehren(job: IoJob, store: &mut SidecarStore, data_dir: Option<&Path>) -> 
                 return IoResult::ProfileWritten {
                     path,
                     result: Err(profile_write_failed(strings::IO_REASON_ON_CARD)),
-                    on_card: true,
+                    dir_checked: false,
                 };
             }
             let result = write_profile(&path, &text);
             IoResult::ProfileWritten {
                 path,
                 result,
-                on_card: false,
+                dir_checked: true,
             }
         }
         IoJob::ReadProfile { path } => {

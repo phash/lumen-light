@@ -648,6 +648,39 @@ fn last_dir_gemerkt() {
     assert_eq!(s.presets.last_dir.as_deref(), Some(ziel_dir.as_path()));
 }
 
+/// Abschluss-Review Nachlauf 2 app-data 5: ist `lumen-io` weg, antwortet
+/// der Ersatz ohne Kartenpruefung. Der Ordner wird dann nicht Startordner
+/// des naechsten Dialogs (er koennte auf einer Karte liegen).
+#[test]
+fn export_ohne_io_merkt_ordner_nicht() {
+    let mut t = editor("nl2-export-ohne-io");
+    t.dialog(vec![row(
+        21,
+        "Mein Look",
+        PresetBodyState::Ok(eigener_body()),
+    )]);
+    t.l.app().__io_stop_thread();
+    let ziel_dir = t.dir.join("ziel");
+    std::fs::create_dir(&ziel_dir).unwrap();
+    let ziel = ziel_dir.join("e.yaml");
+    t.exportiere(21, &ziel);
+    let text = t.warte_fehler();
+    assert_eq!(
+        text,
+        format!(
+            "{}{}",
+            strings::PROFILE_WRITE_FAILED_PREFIX,
+            strings::IO_REASON_OTHER
+        )
+    );
+    assert!(!ziel.exists());
+    assert_eq!(
+        t.l.a().settings.presets.last_dir,
+        None,
+        "ungeprueft nicht gemerkt"
+    );
+}
+
 #[test]
 fn dialog_fehlt_n3_banner() {
     let mut t = editor("t13-dialog-fehlt");

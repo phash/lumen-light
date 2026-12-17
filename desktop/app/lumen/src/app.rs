@@ -5960,6 +5960,13 @@ impl<R: Renderer> LumenApp<R> {
         self.io.send(IoJob::__Panic);
     }
 
+    /// Testhaken: `lumen-io` beenden (Pfad „Thread weg“: jeder weitere
+    /// Auftrag bekommt sein Ersatzergebnis).
+    #[doc(hidden)]
+    pub fn __io_stop_thread(&mut self) {
+        self.io.__stop_thread();
+    }
+
     /// Testhaken: beliebigen Auftrag an `lumen-io` schicken (Review r1
     /// APPEDITOR-14: Thread mit einem haengenden Auftrag belegen).
     #[doc(hidden)]
@@ -6427,15 +6434,16 @@ impl<R: Renderer> LumenApp<R> {
             IoResult::ProfileWritten {
                 path,
                 result,
-                on_card,
+                dir_checked,
             } => {
                 let dialog = match self.profile_writes.iter().position(|(p, _)| *p == path) {
                     Some(i) => self.profile_writes.remove(i).1,
                     None => None,
                 };
                 // Ein Kartenordner wird nie Startordner des naechsten
-                // Dialogs (wie vor dem Verlegen der Pruefung).
-                if !on_card {
+                // Dialogs (wie vor dem Verlegen der Pruefung), ein
+                // ungepruefter (Ersatzergebnis ohne `lumen-io`) auch nicht.
+                if dir_checked {
                     self.remember_profile_dir(&path);
                 }
                 if let Err(text) = result {
