@@ -578,11 +578,7 @@ impl<R: Renderer> LumenApp<R> {
         let reach = self.loupe_reach(&row);
         let req = self.library.next_req();
         let id = row.id;
-        let own = self
-            .loupe_own
-            .as_ref()
-            .filter(|(k, _)| *k == id.0)
-            .map(|(_, s)| s.clone());
+        let own = self.loupe_own_for(id);
         let Some(i) = overlay_image_mut(&mut self.loupe, &mut self.compare, id.0) else {
             return;
         };
@@ -592,6 +588,50 @@ impl<R: Renderer> LumenApp<R> {
         i.edit = EditWait::Waiting(req);
         if let Some(port) = self.catalog.as_deref() {
             port.read_edit(id, req);
+        }
+    }
+
+    /// Eigener Stand eines Fensterbildes vor dem des Katalogs: der Stand des
+    /// Editors (aus dem Editor geoeffnet, `loupe_own`), sonst der juengste
+    /// eigene Stand, den der Katalog noch nicht sicher hat (wartend,
+    /// unterwegs, liegengeblieben; wie beim erneuten Oeffnen im Editor,
+    /// Review N2). Ohne ihn zeigte die Lupe den alten Katalog-Stand (Review
+    /// R2 app-loupe, Finding 4).
+    pub(super) fn loupe_own_for(&self, id: ImageId) -> Option<ImageEditState> {
+        if let Some((_, s)) = self.loupe_own.as_ref().filter(|(k, _)| *k == id.0) {
+            return Some(s.clone());
+        }
+        self.newest_unconfirmed(id).cloned()
+    }
+
+    /// Antwort des Writers auf einen eigenen Upsert von `id`: der eigene
+    /// Stand der Fensterbilder (Lupe, Vergleich) folgt. Gibt es keinen
+    /// unbestaetigten Stand mehr (gespeichert, Konflikt), gilt wieder der
+    /// Katalog: Edit neu lesen, bis dahin bleibt das Bild stehen.
+    pub(crate) fn loupe_sync_own(&mut self, id: ImageId) {
+        let neu = self.loupe_own_for(id);
+        let mut lesen = Vec::new();
+        let bilder: Vec<&mut LoupeImage> = match (self.loupe.as_mut(), self.compare.as_mut()) {
+            (Some(v), _) => v.images_mut().filter(|i| i.id == id.0).collect(),
+            (None, Some(c)) => c.images.iter_mut().filter(|i| i.id == id.0).collect(),
+            (None, None) => Vec::new(),
+        };
+        for i in bilder {
+            if i.own == neu {
+                continue;
+            }
+            let weg = neu.is_none() && i.row.is_some();
+            i.own = neu.clone();
+            if weg {
+                lesen.push(i);
+            }
+        }
+        for i in lesen {
+            let req = self.library.next_req();
+            i.edit = EditWait::Waiting(req);
+            if let Some(port) = self.catalog.as_deref() {
+                port.read_edit(id, req);
+            }
         }
     }
 
@@ -991,6 +1031,18 @@ impl<R: Renderer> LumenApp<R> {
         // Liste der Bibliothek geaendert (Neuladen, Filter, Entfernen); eine
         // eigene Liste (Task 15) folgt ihr nicht.
         let fest = self.loupe.as_ref().is_some_and(|v| v.fixed_list);
+        // Eigene Liste (Task 15): ihr Bild wurde aus dem Katalog entfernt.
+        // Eine Zeile kommt nie mehr; ohne Schliessen bliebe die Lupe leer
+        // und weckte alle 50 ms (Review R2 app-loupe, Finding 2).
+        if fest
+            && self
+                .loupe_ids
+                .iter()
+                .any(|i| self.library.is_removed(ImageId(*i)))
+        {
+            self.close_loupe(false);
+            return;
+        }
         if !fest
             && (self.library.ids().len() != self.loupe_ids.len()
                 || self
@@ -1031,18 +1083,6 @@ impl<R: Renderer> LumenApp<R> {
         self.loupe_decode_events(ctx);
         self.loupe_cache_thumbs(ctx);
         self.loupe_zoom_tick();
-        // Eigene Liste (Task 15): ihr Bild wurde aus dem Katalog entfernt.
-        // Eine Zeile kommt nie mehr; ohne Schliessen bliebe die Lupe leer
-        // und weckte alle 50 ms (Review R2 app-loupe, Finding 2).
-        if fest
-            && self
-                .loupe_ids
-                .iter()
-                .any(|i| self.library.is_removed(ImageId(*i)))
-        {
-            self.close_loupe(false);
-            return;
-        }
         let eigener = self.loupe_render();
         // Overlay des aktuellen Bildes und der Kachel nur bei Bedarf.
         self.loupe_overlay_current();
@@ -1277,6 +1317,11 @@ impl<R: Renderer> LumenApp<R> {
                 .image(id)
                 .is_some_and(|i| i.row.as_ref().map(|r| r.edit_hash) != Some(row.edit_hash));
             let req = if edit_neu { self.library.next_req() } else { 0 };
+            let own = if edit_neu {
+                self.loupe_own_for(row.id)
+            } else {
+                None
+            };
             let Some(v) = self.loupe.as_mut() else {
                 return;
             };
@@ -1290,6 +1335,7 @@ impl<R: Renderer> LumenApp<R> {
             i.row = Some(row.clone());
             if edit_neu {
                 i.edit = EditWait::Waiting(req);
+                i.own = own;
                 if !aktuell {
                     i.live = false;
                     i.installed = false;

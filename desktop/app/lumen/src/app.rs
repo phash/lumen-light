@@ -2642,6 +2642,13 @@ impl<R: Renderer> LumenApp<R> {
             return;
         };
         let expected = match answer {
+        self.on_upsert_answer_inner(id, answer);
+        // Lupe und Vergleich zeigen unbestaetigte eigene Staende (Review R2
+        // app-loupe, Finding 4): nach der Antwort folgen sie.
+        self.loupe_sync_own(id);
+    }
+
+    fn on_upsert_answer_inner(&mut self, id: ImageId, answer: UpsertReply) {
             UpsertReply::Stored(revision) => {
                 self.on_edit_stored(id, revision);
                 self.stamp_stored(lane.ticket, revision);

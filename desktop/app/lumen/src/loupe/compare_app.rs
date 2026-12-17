@@ -198,12 +198,18 @@ impl<R: Renderer> LumenApp<R> {
             let reach = self.loupe_reach(&row);
             let req = if edit_neu { self.library.next_req() } else { 0 };
             let id = row.id;
+            let own = if edit_neu {
+                self.loupe_own_for(id)
+            } else {
+                None
+            };
             let Some(i) = self.compare.as_mut().and_then(|c| c.image_mut(id.0)) else {
                 continue;
             };
             i.row = Some(row);
             if edit_neu {
                 i.edit = EditWait::Waiting(req);
+                i.own = own;
                 if let Some(port) = self.catalog.as_deref() {
                     port.read_edit(id, req);
                 }

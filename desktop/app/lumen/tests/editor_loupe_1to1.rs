@@ -1229,3 +1229,109 @@ fn entferntes_bild_schliesst_eigene_liste() {
     assert_eq!(t.l.a().view(), MainView::Editor);
     fokus_auf_viewport(&mut t.l, "entfernt");
 }
+
+fn read_edit_von(l: &L, ab: usize, bild: i64) -> Option<u64> {
+    l.fake.calls()[ab..].iter().find_map(|c| match c {
+        Call::ReadEdit(ImageId(i), r) if *i == bild => Some(*r),
+        _ => None,
+    })
+}
+
+fn lupen_belichtung(l: &L) -> f64 {
+    l.a()
+        .loupe()
+        .unwrap()
+        .img
+        .edit_state()
+        .unwrap()
+        .adjustments
+        .exposure
+}
+
+/// Review R2 app-loupe, Finding 4: die Lupe aus der Bibliothek zeigt den
+/// eigenen, vom Katalog noch nicht bestaetigten Stand (Upsert unterwegs);
+/// nach `EditStored` liest sie den Katalog neu.
+#[test]
+fn lupe_aus_bibliothek_zeigt_unbestaetigten_stand() {
+    let mut t = aufbau("r2-unbestaetigt", 2, true);
+    t.l.oeffne_editor(1);
+    t.l.laufen(2);
+    t.l.fake.set_auto_edit_answer(false);
+    t.l.app().set_adjustment(AdjustmentKey::Exposure, 0.4);
+    t.l.laufen(1);
+    let vorher = t.l.fake.calls().len();
+    t.l.app().dispatch(cmd::VIEW_LIBRARY);
+    t.l.laufen(2);
+    assert_eq!(t.l.a().view(), MainView::Library);
+    let upsert = t.l.fake.calls()[vorher..]
+        .iter()
+        .find_map(|c| match c {
+            Call::UpsertEdit(ImageId(1), _, r) => Some(*r),
+            _ => None,
+        })
+        .expect("beim Verlassen geflusht");
+    let ab = t.l.fake.calls().len();
+    t.l.klick_id(&ids::image_loupe(ImageId(1)));
+    t.l.laufen(2);
+    assert!(t.lupe_offen());
+    assert_eq!(t.l.a().loupe().unwrap().opened_from, OpenedFrom::Button);
+    let req = read_edit_von(&t.l, ab, 1).expect("Lupe liest den Stand");
+    // Katalog antwortet mit dem alten Stand (Upsert noch in der Schlange).
+    t.l.fake.push(CatalogEvent::EditRead {
+        req,
+        id: ImageId(1),
+        row: None,
+    });
+    t.l.laufen(2);
+    assert_eq!(lupen_belichtung(&t.l), 0.4, "eigener Stand vor dem Katalog");
+    // Bestaetigt: kein eigener Stand mehr, der Katalog wird neu gelesen.
+    let ab = t.l.fake.calls().len();
+    t.l.fake.push(CatalogEvent::EditStored {
+        req: upsert,
+        id: ImageId(1),
+        revision: 1,
+        edit_hash: [9; 32],
+    });
+    t.l.laufen(2);
+    assert!(t.l.a().loupe().unwrap().img.own.is_none());
+    let req = read_edit_von(&t.l, ab, 1).expect("nach EditStored neu gelesen");
+    t.l.fake.push(CatalogEvent::EditRead {
+        req,
+        id: ImageId(1),
+        row: Some(Box::new(EditRow {
+            state: katalog_stand(0.4),
+            revision: 1,
+            edit_hash: [9; 32],
+            provisional: false,
+        })),
+    });
+    t.l.laufen(2);
+    assert_eq!(lupen_belichtung(&t.l), 0.4, "Katalog-Stand");
+}
+
+/// Review R2 app-loupe, Finding 4: ein liegengebliebener Stand (Writer-
+/// Fehler, `upsert_retry`) gilt in der Lupe vor dem alten Katalog-Stand.
+#[test]
+fn lupe_zeigt_liegengebliebenen_stand() {
+    let mut t = aufbau("r2-liegengeblieben", 2, true);
+    t.l.oeffne_editor(1);
+    t.l.laufen(2);
+    t.l.fake.set_fail_edits(true);
+    t.l.app().set_adjustment(AdjustmentKey::Exposure, -0.6);
+    t.l.laufen(1);
+    t.l.app().dispatch(cmd::VIEW_LIBRARY);
+    t.l.laufen(3);
+    assert_eq!(t.l.a().view(), MainView::Library);
+    let ab = t.l.fake.calls().len();
+    t.l.klick_id(&ids::image_loupe(ImageId(1)));
+    t.l.laufen(2);
+    assert!(t.lupe_offen());
+    let req = read_edit_von(&t.l, ab, 1).expect("Lupe liest den Stand");
+    t.l.fake.push(CatalogEvent::EditRead {
+        req,
+        id: ImageId(1),
+        row: None,
+    });
+    t.l.laufen(2);
+    assert_eq!(lupen_belichtung(&t.l), -0.6, "liegengebliebener Stand");
+}
