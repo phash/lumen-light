@@ -26,6 +26,7 @@ use lumen_core::edit_state::ImageEditState;
 use lumen_sidecar::DiskState;
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::edits::EditVersion;
 use crate::ids::{FolderId, ImageId, VolumeId};
 use crate::jobs::under;
 use crate::query::ordner_pfad;
@@ -72,8 +73,9 @@ impl Scope {
 }
 
 /// Ein liegengebliebener Begleitdatei-Auftrag: Bild, Foto-Pfad, Katalog-
-/// Stand und dessen Revision (Ruling 10, `Catalog::sidecar_written`).
-pub type PendingSidecar = (ImageId, PathBuf, ImageEditState, i64);
+/// Stand und dessen Version (Revision + `edit_hash`, Ruling 10,
+/// `Catalog::sidecar_written`).
+pub type PendingSidecar = (ImageId, PathBuf, ImageEditState, EditVersion);
 
 /// Darf fuer dieses Bild ein Eintrag entstehen? (`None` = Bild unbekannt.)
 fn eligible(conn: &Connection, id: ImageId) -> rusqlite::Result<bool> {
@@ -203,12 +205,12 @@ pub(crate) fn retry(
         path: PathBuf,
         rel: String,
         json: Option<String>,
-        revision: Option<i64>,
+        version: Option<(i64, Vec<u8>)>,
     }
     let rows: Vec<Row> = conn
         .prepare_cached(
             "SELECT p.image_id, v.id, v.is_card, i.sidecar_state, i.missing, v.last_mount_path,
-                    f.rel_path, i.file_name, e.state_json, e.revision
+                    f.rel_path, i.file_name, e.state_json, e.revision, e.edit_hash
              FROM pending_writes p JOIN images i ON i.id = p.image_id
              JOIN folders f ON f.id = i.folder_id JOIN volumes v ON v.id = f.volume_id
              LEFT JOIN edits e ON e.image_id = p.image_id
@@ -229,7 +231,13 @@ pub(crate) fn retry(
                 path,
                 rel,
                 json: r.get(8)?,
-                revision: r.get(9)?,
+                version: match (
+                    r.get::<_, Option<i64>>(9)?,
+                    r.get::<_, Option<Vec<u8>>>(10)?,
+                ) {
+                    (Some(rev), Some(hash)) => Some((rev, hash)),
+                    _ => None,
+                },
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -241,7 +249,15 @@ pub(crate) fn retry(
             .as_deref()
             .and_then(|j| serde_json::from_str(j).ok());
         let never = row.is_card || row.state == "newer" || row.state == "unreadable";
-        let Some(state) = state.filter(|_| !never) else {
+        let version = row.version.as_ref().and_then(|(rev, hash)| {
+            <[u8; 32]>::try_from(hash.as_slice())
+                .ok()
+                .map(|edit_hash| EditVersion {
+                    revision: *rev,
+                    edit_hash,
+                })
+        });
+        let Some((state, version)) = state.zip(version).filter(|_| !never) else {
             clear(&tx, row.id)?;
             continue;
         };
@@ -252,7 +268,7 @@ pub(crate) fn retry(
             "UPDATE pending_writes SET attempts = attempts + 1 WHERE image_id = ?1 AND kind = 'sidecar'",
         )?
         .execute([row.id.0])?;
-        out.push((row.id, row.path, state, row.revision.unwrap_or(0)));
+        out.push((row.id, row.path, state, version));
     }
     tx.commit()?;
     Ok(out)

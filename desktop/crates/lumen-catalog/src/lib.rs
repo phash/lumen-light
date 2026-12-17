@@ -61,7 +61,7 @@ pub use card::{CardId, CardInfo, TARGET_ON_CARD_TEXT, TargetError};
 pub use card_import::{CardFile, CardGroup, CardImportPlan, CardScanResult};
 pub use catalog::{Catalog, WriteHold};
 pub use db::{CatalogPaths, OpenInfo};
-pub use edits::{EditConflict, EditRow};
+pub use edits::{EditConflict, EditRow, EditVersion};
 pub use events::{CatalogEvent, FolderNode};
 pub use hooks::{ActionHook, HookRegistry, ImportHook};
 pub use ids::{FolderId, ImageId, ImportId, JobId, VolumeId};

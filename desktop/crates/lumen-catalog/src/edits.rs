@@ -75,6 +75,45 @@ pub fn revision(conn: &Connection, id: ImageId) -> rusqlite::Result<i64> {
         .unwrap_or(0))
 }
 
+/// Stand, den eine geschriebene Begleitdatei traegt (Ruling 10,
+/// `Catalog::sidecar_written`): Revision und `edit_hash` (A13). Die Revision
+/// allein reicht nicht: nach einer geloeschten Zeile (Rueckgaengig auf „kein
+/// Edit“, Fingerabdruck verworfen) beginnt eine neue Zeile wieder bei 1
+/// (Abschluss-Review R2 catalog 1), der Hash unterscheidet die Staende.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct EditVersion {
+    pub revision: i64,
+    pub edit_hash: [u8; 32],
+}
+
+impl EditVersion {
+    /// Version eines Stands mit dieser Revision.
+    pub fn of(revision: i64, state: &ImageEditState) -> EditVersion {
+        EditVersion {
+            revision,
+            edit_hash: edit_hash(state),
+        }
+    }
+}
+
+/// Revision und `edit_hash` der Zeile; `None` ohne Zeile.
+pub fn version(conn: &Connection, id: ImageId) -> rusqlite::Result<Option<EditVersion>> {
+    let row: Option<(i64, Vec<u8>)> = conn
+        .prepare_cached("SELECT revision, edit_hash FROM edits WHERE image_id = ?1")?
+        .query_row([id.0], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let Some((revision, hash)) = row else {
+        return Ok(None);
+    };
+    let edit_hash = <[u8; 32]>::try_from(hash.as_slice()).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Blob, Box::new(e))
+    })?;
+    Ok(Some(EditVersion {
+        revision,
+        edit_hash,
+    }))
+}
+
 /// Speichern mit erwarteter Revision (in der Transaktion des Aufrufers):
 /// passt sie (`None` bzw. `Some(0)` = keine Zeile), wird geschrieben und die
 /// neue Revision geliefert (neue Zeile 1, sonst + 1); sonst

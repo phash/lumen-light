@@ -13,7 +13,7 @@ use crate::batch::{BatchDbError, BatchOutcome, BatchUndoInfo, UndoError};
 use crate::card::{CardId, CardInfo};
 use crate::card_import::CardScanResult;
 use crate::db::OpenInfo;
-use crate::edits::EditRow;
+use crate::edits::{EditRow, EditVersion};
 use crate::ids::{FolderId, ImageId, ImportId, JobId, VolumeId};
 use crate::jobs::{JobKind, JobProgress, JobSummary};
 use crate::presets::{PresetDbError, PresetId, PresetRow};
@@ -179,10 +179,11 @@ pub enum CatalogEvent {
     },
     /// Liegengebliebene Begleitdateien (Neuversuch nach Start, Volume
     /// online, `reconcile`, Batch): Bild, Foto-Pfad, Katalog-Stand und dessen
-    /// Revision (Ruling 10). Die App schreibt ueber `lumen-io` und meldet
-    /// `sidecar_written(id, revision, …)` bzw. `sidecar_failed`.
+    /// Version (Revision + `edit_hash`, Ruling 10). Die App schreibt ueber
+    /// `lumen-io` und meldet `sidecar_written(id, version, …)` bzw.
+    /// `sidecar_failed`.
     PendingWrites {
-        sidecar: Vec<(ImageId, PathBuf, ImageEditState, i64)>,
+        sidecar: Vec<(ImageId, PathBuf, ImageEditState, EditVersion)>,
     },
     /// Eine geschriebene Begleitdatei gehoert zu keinem Katalog-Stand mehr
     /// (Ruling 10: `sidecar_written` mit veralteter Revision bzw. ohne

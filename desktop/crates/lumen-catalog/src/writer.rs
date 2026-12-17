@@ -87,7 +87,7 @@ use crate::batch::{self, BatchDbError, UndoError};
 use crate::card_import::{self, Candidate, CardStart};
 use crate::db::{self, CatalogLock, CatalogPaths};
 use crate::edit_hash::edit_hash;
-use crate::edits::{self, EditConflict};
+use crate::edits::{self, EditConflict, EditVersion};
 use crate::events::{CatalogEvent, Sink, StoredSidecar};
 use crate::hash_job::{self, HashItem, HashOutcome};
 use crate::ids::{FolderId, ImageId, ImportId, JobId, VolumeId};
@@ -234,7 +234,7 @@ pub(crate) enum CatalogCmd {
     /// Revision `revision` (Ruling 10).
     SidecarWritten {
         id: ImageId,
-        revision: i64,
+        version: EditVersion,
         sig: DiskState,
         saved_at: String,
     },
@@ -1032,10 +1032,10 @@ impl Writer {
             }
             CatalogCmd::SidecarWritten {
                 id,
-                revision,
+                version,
                 sig,
                 saved_at,
-            } => self.sidecar_written(id, revision, &sig, &saved_at),
+            } => self.sidecar_written(id, version, &sig, &saved_at),
             CatalogCmd::ApplyBatch {
                 ids,
                 preset,
@@ -1834,13 +1834,19 @@ impl Writer {
         }
     }
 
-    /// Ruling 10: `sidecar_written(id, revision, …)`. Passt die Revision:
-    /// Signatur stempeln, Neuversuch erledigt, SHA-256 im
+    /// Ruling 10: `sidecar_written(id, version, …)`. Passen Revision und
+    /// `edit_hash` (Abschluss-Review R2 catalog 1): Signatur stempeln, Neuversuch erledigt, SHA-256 im
     /// Rueckgaengig-Datensatz merken. Sonst nichts stempeln; gibt es die
     /// Zeile noch (neuere Revision), bleibt bzw. entsteht ein Neuversuch; in
     /// jedem Fall `SidecarObsolete` (die App loescht die Datei nur bei
     /// gleicher SHA-256).
-    fn sidecar_written(&mut self, id: ImageId, revision: i64, sig: &DiskState, saved_at: &str) {
+    fn sidecar_written(
+        &mut self,
+        id: ImageId,
+        version: EditVersion,
+        sig: &DiskState,
+        saved_at: &str,
+    ) {
         enum Ergebnis {
             Gestempelt(bool),
             Veraltet(Option<(PathBuf, bool)>),
@@ -1848,14 +1854,18 @@ impl Writer {
         let r = self.write(|c, f| {
             check_fault(f)?;
             let tx = c.unchecked_transaction()?;
-            let aktuell = edits::revision(&tx, id)?;
-            let e = if aktuell == revision && aktuell > 0 {
+            let aktuell = edits::version(&tx, id)?;
+            // Revision und Hash (Abschluss-Review R2 catalog 1): nach einer
+            // geloeschten Zeile beginnt eine neue wieder bei Revision 1; die
+            // spaete Meldung der alten Datei darf den neuen Stand nicht
+            // stempeln (sonst entfiele dessen Neuversuch).
+            let e = if aktuell == Some(version) {
                 let changed = pending::written(&tx, id, sig, saved_at)?;
-                batch::note_sidecar(&tx, id, revision, &sig.sha256)?;
+                batch::note_sidecar(&tx, id, version.revision, &sig.sha256)?;
                 Ergebnis::Gestempelt(changed)
             } else {
                 let place = pending::image_place(&tx, id)?;
-                if aktuell > 0 {
+                if aktuell.is_some() {
                     pending::mark(&tx, id, now_ms())?;
                 } else if place.is_some() {
                     // Kein Katalog-Stand mehr (Rueckgaengig waehrend des

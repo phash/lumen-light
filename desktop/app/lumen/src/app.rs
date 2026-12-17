@@ -50,8 +50,8 @@ use lumen_sidecar::{Fingerprint, Loaded, SidecarStore};
 use lumen_catalog::events::StoredSidecar;
 use lumen_catalog::xmp::LabelLang;
 use lumen_catalog::{
-    CatalogEvent, ImageId, PresetBodyState, PresetDbError, PresetId, PresetOrigin, PresetRow,
-    VolumeKind,
+    CatalogEvent, EditVersion, ImageId, PresetBodyState, PresetDbError, PresetId, PresetOrigin,
+    PresetRow, VolumeKind,
 };
 use lumen_core::edit_state::PresetGeometry;
 use lumen_core::presets::{PresetBody, export_file_name, profile_state, validate_preset_name};
@@ -684,9 +684,9 @@ pub struct LumenApp<R: Renderer> {
     /// Zaehler der Katalog-Edits (N7 Task 10: Revisionskonflikte bis zur
     /// Konfliktbehandlung im Editor, Task 14).
     edit_counters: crate::diag::EditCounters,
-    /// Auftraege aus `CatalogEvent::PendingWrites` -> (ID, Revision des
-    /// Standes, Ruling 10).
-    pending_tickets: HashMap<u64, (ImageId, i64)>,
+    /// Auftraege aus `CatalogEvent::PendingWrites` -> (ID, Version des
+    /// Standes: Revision + `edit_hash`, Ruling 10).
+    pending_tickets: HashMap<u64, (ImageId, EditVersion)>,
     /// Groesse und Fingerabdruck geoeffneter Katalog-Fotos (spart beim
     /// Neuversuch liegengebliebener Begleitdateien das Lesen des Fotos).
     known_fp: HashMap<PathBuf, (u64, Fingerprint)>,
@@ -803,6 +803,9 @@ struct CatalogTicket {
     id: ImageId,
     /// `savedAt` der Datei (fuer `sidecar_written`).
     saved_at: String,
+    /// `edit_hash` des geschriebenen Stands: `sidecar_written` meldet
+    /// Revision und Hash (Abschluss-Review R2 catalog 1).
+    edit_hash: [u8; 32],
     upsert: UpsertAnswer,
     /// Datei geschrieben, Stempel wartet auf `EditStored`.
     written: Option<lumen_sidecar::DiskState>,
@@ -2761,7 +2764,11 @@ impl<R: Renderer> LumenApp<R> {
             Some(disk) => {
                 let t = self.catalog_tickets.remove(&ticket).expect("eben gelesen");
                 if let Some(port) = self.catalog.as_deref() {
-                    port.sidecar_written(t.id, revision, disk, t.saved_at);
+                    let version = EditVersion {
+                        revision,
+                        edit_hash: t.edit_hash,
+                    };
+                    port.sidecar_written(t.id, version, disk, t.saved_at);
                 }
             }
             None => t.upsert = UpsertAnswer::Stored(revision),
@@ -2820,9 +2827,9 @@ impl<R: Renderer> LumenApp<R> {
     /// `lumen-io` mit Foto-Pfad und Katalog-Stand. Das offene Bild und
     /// Bilder mit offener Autosave-Arbeit schreibt der Autosave selbst
     /// (meldet danach `sidecar_written`).
-    fn on_pending_writes(&mut self, list: Vec<(ImageId, PathBuf, ImageEditState, i64)>) {
+    fn on_pending_writes(&mut self, list: Vec<(ImageId, PathBuf, ImageEditState, EditVersion)>) {
         let own = self.catalog.as_deref().map(|p| p.own_writes());
-        for (id, photo, edit_state, revision) in list {
+        for (id, photo, edit_state, version) in list {
             let offen = self.session.as_ref().is_some_and(|s| s.path == photo);
             let arbeit = self
                 .autosave
@@ -2832,7 +2839,7 @@ impl<R: Renderer> LumenApp<R> {
                 continue;
             }
             let ticket = self.autosave.next_ticket();
-            self.pending_tickets.insert(ticket, (id, revision));
+            self.pending_tickets.insert(ticket, (id, version));
             let known = self.known_fp.get(&photo).copied();
             self.io.send(IoJob::WritePending {
                 ticket,
@@ -6204,8 +6211,12 @@ impl<R: Renderer> LumenApp<R> {
                         // Stempeln nur fuer einen gespeicherten Stand (N7
                         // Task 10, Fix 1); sonst nach `EditStored` bzw. nie.
                         Ok(w) => match t.upsert {
-                            UpsertAnswer::Stored(rev) => {
-                                port.sidecar_written(t.id, rev, w.disk, t.saved_at)
+                            UpsertAnswer::Stored(revision) => {
+                                let version = EditVersion {
+                                    revision,
+                                    edit_hash: t.edit_hash,
+                                };
+                                port.sidecar_written(t.id, version, w.disk, t.saved_at)
                             }
                             UpsertAnswer::Never => {}
                             UpsertAnswer::Pending => {
@@ -6232,12 +6243,12 @@ impl<R: Renderer> LumenApp<R> {
             }
             IoResult::Rechecked { photo, loaded } => self.on_recheck(&photo, loaded, now),
             IoResult::PendingWritten { ticket, outcome } => {
-                if let Some((id, revision)) = self.pending_tickets.remove(&ticket)
+                if let Some((id, version)) = self.pending_tickets.remove(&ticket)
                     && let Some(port) = self.catalog.as_deref()
                 {
                     match outcome {
                         PendingOutcome::Written { disk, saved_at } => {
-                            port.sidecar_written(id, revision, disk, saved_at)
+                            port.sidecar_written(id, version, disk, saved_at)
                         }
                         PendingOutcome::Failed => port.sidecar_failed(id),
                         PendingOutcome::Skipped => {}
@@ -6786,6 +6797,7 @@ impl<R: Renderer> LumenApp<R> {
                 CatalogTicket {
                     id: cp.id,
                     saved_at: file.saved_at.clone(),
+                    edit_hash: lumen_catalog::edit_hash::edit_hash(&o.edit_state),
                     upsert: UpsertAnswer::Pending,
                     written: None,
                 },

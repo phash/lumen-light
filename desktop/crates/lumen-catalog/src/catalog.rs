@@ -21,6 +21,7 @@ use crate::Notify;
 use crate::card::{CARD_ROOTS_ENV, CardId, card_roots_override};
 use crate::card_import::{CardImportPlan, CardReadStats, free_bytes};
 use crate::db::CatalogPaths;
+use crate::edits::EditVersion;
 use crate::events::{CatalogEvent, Sink};
 use crate::hooks::HookRegistry;
 use crate::ids::{FolderId, ImageId, JobId};
@@ -445,16 +446,24 @@ impl Catalog {
         self.send(CatalogCmd::Reconcile(reason));
     }
 
-    /// Die App hat die Begleitdatei des Standes mit Revision `revision`
-    /// geschrieben (`lumen-io`). Ruling 10: passt die Revision, Signatur und
-    /// `savedAt` merken, Neuversuch erledigt, beim Rueckgaengig-Datensatz die
-    /// SHA-256 merken (`new_sidecar_sha256`). Sonst (Zeile weg oder neuere
-    /// Revision) nichts stempeln, bei vorhandener Zeile neuen Neuversuch
-    /// anlegen und `SidecarObsolete` melden.
-    pub fn sidecar_written(&self, id: ImageId, revision: i64, sig: DiskState, saved_at: String) {
+    /// Die App hat die Begleitdatei des Standes `version` (Revision und
+    /// `edit_hash`) geschrieben (`lumen-io`). Ruling 10: passen Revision und
+    /// Hash, Signatur und `savedAt` merken, Neuversuch erledigt, beim
+    /// Rueckgaengig-Datensatz die SHA-256 merken (`new_sidecar_sha256`).
+    /// Sonst (Zeile weg, neuere Revision oder anderer Stand mit derselben
+    /// Revision nach geloeschter Zeile, Abschluss-Review R2 catalog 1) nichts
+    /// stempeln, bei vorhandener Zeile neuen Neuversuch anlegen und
+    /// `SidecarObsolete` melden.
+    pub fn sidecar_written(
+        &self,
+        id: ImageId,
+        version: EditVersion,
+        sig: DiskState,
+        saved_at: String,
+    ) {
         self.send(CatalogCmd::SidecarWritten {
             id,
-            revision,
+            version,
             sig,
             saved_at,
         });

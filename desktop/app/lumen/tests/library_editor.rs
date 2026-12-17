@@ -22,7 +22,9 @@ use lumen::ui::ids;
 use lumen::view::View as MainView;
 use lumen_catalog::events::StoredSidecar;
 use lumen_catalog::schema::ImageRow;
-use lumen_catalog::{CatalogEvent, ImageId, ThumbKind, VolumeId, VolumeKind, VolumeStatus};
+use lumen_catalog::{
+    CatalogEvent, EditVersion, ImageId, ThumbKind, VolumeId, VolumeKind, VolumeStatus,
+};
 use lumen_core::adjustments::AdjustmentKey;
 use lumen_core::edit_state::ImageEditState;
 use lumen_core::editor::keys::cmd;
@@ -695,8 +697,12 @@ fn zwei_autosaves_vor_editstored_ohne_konflikt() {
     l.laufen(2);
     assert_eq!(revision_offen(&l), 5);
     assert_eq!(stempel(&l), 1);
-    // Ruling 10: gestempelt mit der Revision der Bestaetigung.
-    assert_eq!(l.fake.written_revisions(), vec![(ImageId(1), 5)]);
+    // Ruling 10: gestempelt mit der Revision der Bestaetigung und dem Hash
+    // des geschriebenen Stands (Abschluss-Review R2 catalog 1).
+    assert_eq!(
+        l.fake.written_versions(),
+        vec![(ImageId(1), EditVersion::of(5, &letzter.state))]
+    );
     assert_eq!(l.a().edit_counters().conflicts, 0);
     assert_eq!(upserts(&l), 2);
 }
@@ -1296,15 +1302,21 @@ fn pending_writes_schreibt_ueber_io() {
     let foto = d.join("p.jpg");
     jpeg(&foto);
     let mut l = bibliothek(2);
+    // Hash bewusst nicht der des Stands: die App reicht die Version des
+    // Katalogs unveraendert durch.
+    let auftrag = EditVersion {
+        revision: 7,
+        edit_hash: [0x5a; 32],
+    };
     l.fake.push(CatalogEvent::PendingWrites {
-        sidecar: vec![(ImageId(7), foto.clone(), stand(0.6), 7)],
+        sidecar: vec![(ImageId(7), foto.clone(), stand(0.6), auftrag)],
     });
     l.laufen(1);
     l.warte("sidecar_written", |l| {
         l.fake.count(|c| *c == Call::SidecarWritten(ImageId(7))) == 1
     });
-    // Ruling 10: die Revision des Auftrags geht mit zurueck.
-    assert_eq!(l.fake.written_revisions(), vec![(ImageId(7), 7)]);
+    // Ruling 10: die Version (Revision + Hash) des Auftrags geht mit zurueck.
+    assert_eq!(l.fake.written_versions(), vec![(ImageId(7), auftrag)]);
     let neben = beside_path(&foto);
     assert_eq!(belichtung_in(&neben), 0.6);
     let v = gelesen(&neben);
@@ -1347,8 +1359,18 @@ fn pending_writes_defekte_datei_unberuehrt() {
     // entschieden.
     l.fake.push(CatalogEvent::PendingWrites {
         sidecar: vec![
-            (ImageId(7), kaputt.clone(), stand(0.6), 1),
-            (ImageId(8), gut.clone(), stand(0.4), 1),
+            (
+                ImageId(7),
+                kaputt.clone(),
+                stand(0.6),
+                EditVersion::of(1, &stand(0.6)),
+            ),
+            (
+                ImageId(8),
+                gut.clone(),
+                stand(0.4),
+                EditVersion::of(1, &stand(0.4)),
+            ),
         ],
     });
     l.laufen(1);

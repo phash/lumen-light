@@ -215,7 +215,8 @@ fn bearbeitung_laden_mit_signatur() {
         mtime: Some(mtime),
         sha256: [7; 32],
     };
-    cat.sidecar_written(ids[0], 1, sig, "2026-12-06T10:00:00.000Z".to_owned());
+    let v = lumen_catalog::EditVersion::of(1, &stand(0.4));
+    cat.sidecar_written(ids[0], v, sig, "2026-12-06T10:00:00.000Z".to_owned());
     cat.load_edit(ids[0], 3);
     assert_eq!(
         geladen_signatur(&cat, &mut ev, 3),
@@ -339,6 +340,23 @@ fn upsert_revision_passt() {
     assert_eq!((s, rev, at, prov), (stand(0.2), 2, 20, 0));
     assert_eq!(hash, edit_hash(&stand(0.2)).to_vec());
     assert_eq!(upsert(&conn, ids[0], &stand(0.3), 30, Some(2)), Ok(3));
+}
+
+/// Abschluss-Review R2 catalog 1: die App meldet `sidecar_written` mit
+/// `EditVersion::of(revision, &geschriebener Stand)`; das muss genau die
+/// Version sein, die der Katalog fuer diesen Stand speichert (sonst wuerde
+/// nie gestempelt). `version` ohne Zeile = `None`.
+#[test]
+fn version_wie_app_sie_meldet() {
+    let (_t, conn, ids) = katalog_mit_bildern("up-version", 1);
+    assert_eq!(edits::version(&conn, ids[0]).unwrap(), None);
+    let mut s = stand(0.1);
+    s.adjustments.contrast = 0.1 + 0.2;
+    assert_eq!(upsert(&conn, ids[0], &s, 10, None), Ok(1));
+    assert_eq!(
+        edits::version(&conn, ids[0]).unwrap(),
+        Some(lumen_catalog::EditVersion::of(1, &s))
+    );
 }
 
 #[test]

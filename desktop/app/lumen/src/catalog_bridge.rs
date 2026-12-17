@@ -20,8 +20,8 @@ use std::sync::Arc;
 use lumen_catalog::query::LibraryQuery;
 use lumen_catalog::xmp::LabelLang;
 use lumen_catalog::{
-    CardId, CardImportPlan, Catalog, CatalogEvent, FolderId, ImageId, JobId, OwnWrites, PresetId,
-    PresetOrigin, ReconcileReason, RenderedThumb, ThumbScope,
+    CardId, CardImportPlan, Catalog, CatalogEvent, EditVersion, FolderId, ImageId, JobId,
+    OwnWrites, PresetId, PresetOrigin, ReconcileReason, RenderedThumb, ThumbScope,
 };
 use lumen_core::edit_state::ImageEditState;
 use lumen_core::library::meta::ImageMetaPatch;
@@ -73,9 +73,9 @@ pub trait CatalogPort {
     fn take_fingerprint(&self, id: ImageId, size: u64, mtime_ns: i64, sha: [u8; 32]);
     fn own_writes(&self) -> Arc<OwnWrites>;
     fn reconcile(&self, reason: ReconcileReason);
-    /// Begleitdatei des Standes mit Revision `revision` geschrieben
-    /// (Ruling 10; veraltet → `SidecarObsolete`).
-    fn sidecar_written(&self, id: ImageId, revision: i64, sig: DiskState, saved_at: String);
+    /// Begleitdatei des Standes `version` (Revision + `edit_hash`)
+    /// geschrieben (Ruling 10; veraltet → `SidecarObsolete`).
+    fn sidecar_written(&self, id: ImageId, version: EditVersion, sig: DiskState, saved_at: String);
     /// Veraltete Begleitdatei behandelt (`SidecarObsolete`): vorgemerkte
     /// Loeschung mit dieser SHA-256 entfaellt.
     fn sidecar_delete_done(&self, id: ImageId, sha256: [u8; 32]);
@@ -187,8 +187,8 @@ impl CatalogPort for Catalog {
     fn reconcile(&self, reason: ReconcileReason) {
         Catalog::reconcile(self, reason);
     }
-    fn sidecar_written(&self, id: ImageId, revision: i64, sig: DiskState, saved_at: String) {
-        Catalog::sidecar_written(self, id, revision, sig, saved_at);
+    fn sidecar_written(&self, id: ImageId, version: EditVersion, sig: DiskState, saved_at: String) {
+        Catalog::sidecar_written(self, id, version, sig, saved_at);
     }
     fn sidecar_delete_done(&self, id: ImageId, sha256: [u8; 32]) {
         Catalog::sidecar_delete_done(self, id, sha256);

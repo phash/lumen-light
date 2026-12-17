@@ -19,7 +19,7 @@ use lumen_catalog::batch::{
 use lumen_catalog::edit_hash::edit_hash;
 use lumen_catalog::events::CatalogEvent;
 use lumen_catalog::presets::{self, PresetId, PresetOrigin};
-use lumen_catalog::{Catalog, CatalogPaths, ImageId, edits};
+use lumen_catalog::{Catalog, CatalogPaths, EditVersion, ImageId, edits};
 use lumen_core::edit_state::ImageEditState;
 use lumen_core::presets::PresetBody;
 use lumen_core::profile_groups::{GroupKey, GroupSet, default_enabled_groups};
@@ -111,6 +111,12 @@ fn zeile(conn: &Connection, id: ImageId) -> Option<(ImageEditState, i64, Vec<u8>
     )
     .optional()
     .unwrap()
+}
+
+/// Version (Revision + `edit_hash`) der Zeile, wie sie die App beim
+/// Schreiben meldet.
+fn version(paths: &CatalogPaths, id: ImageId) -> EditVersion {
+    edits::version(&direkt(paths), id).unwrap().unwrap()
 }
 
 fn zahl(conn: &Connection, sql: &str) -> i64 {
@@ -492,7 +498,8 @@ fn pending_writes_in_transaktion() {
     revs.sort();
     assert_eq!(gemeldet.len(), 2);
     for ((id, pfad, state, rev), (oid, orev)) in gemeldet.iter().zip(&revs) {
-        assert_eq!((id, rev), (oid, orev));
+        assert_eq!((id, rev.revision), (oid, *orev));
+        assert_eq!(rev.edit_hash, edit_hash(state));
         assert_eq!(state.adjustments.exposure, 0.5);
         assert!(pfad.ends_with("fotos/a.jpg") || pfad.ends_with("fotos/b.jpg"));
     }
@@ -791,10 +798,10 @@ fn undo_loescht_nur_eigene_lumen() {
     let t = TempDir::new("batch-undo-lumen");
     let (cat, mut rest, ids) = katalog_mit(&t, &["a.jpg", "b.jpg"]);
     let p = preset_direkt(&t.paths(), "Look", &look());
-    let out = batch_async(&cat, &mut rest, ids.clone(), p, 1);
+    batch_async(&cat, &mut rest, ids.clone(), p, 1);
     cat.sidecar_written(
         ids[0],
-        out.revisions[0].1,
+        version(&t.paths(), ids[0]),
         platte(7),
         "2026-12-15T10:00:00.000Z".into(),
     );
@@ -827,10 +834,10 @@ fn undo_loescht_nur_eigene_lumen() {
     assert_eq!(start, (ids[0], [7u8; 32]));
     cat.sidecar_delete_done(ids[0], [7u8; 32]);
     // Ueber den Writer: `SidecarObsolete` mit Pfad je Datei.
-    let out = batch_async(&cat, &mut rest, ids.clone(), p, 2);
+    batch_async(&cat, &mut rest, ids.clone(), p, 2);
     cat.sidecar_written(
         ids[1],
-        out.revisions[1].1,
+        version(&t.paths(), ids[1]),
         platte(8),
         "2026-12-15T11:00:00.000Z".into(),
     );
@@ -886,9 +893,9 @@ fn new_sidecar_sha256_nach_schreiben() {
     let t = TempDir::new("batch-sidecar-sha");
     let (cat, mut rest, ids) = katalog_mit(&t, &["a.jpg"]);
     let p = preset_direkt(&t.paths(), "Look", &look());
-    let out = batch_async(&cat, &mut rest, ids.clone(), p, 1);
-    let rev = out.revisions[0].1;
-    cat.sidecar_written(ids[0], rev, platte(3), "2026-12-15T10:00:00.000Z".into());
+    batch_async(&cat, &mut rest, ids.clone(), p, 1);
+    let v = version(&t.paths(), ids[0]);
+    cat.sidecar_written(ids[0], v, platte(3), "2026-12-15T10:00:00.000Z".into());
     cat.__writer_barrier();
     let paths = t.paths();
     let c = direkt(&paths);
@@ -912,7 +919,10 @@ fn new_sidecar_sha256_nach_schreiben() {
     rest.clear();
     cat.sidecar_written(
         ids[0],
-        rev - 1,
+        EditVersion {
+            revision: v.revision - 1,
+            ..v
+        },
         platte(4),
         "2026-12-15T09:00:00.000Z".into(),
     );
@@ -955,7 +965,7 @@ fn undo_waehrend_sidecar_schreiben() {
         CatalogEvent::PendingWrites { sidecar } => Some(sidecar.clone()),
         _ => None,
     });
-    let (id, pfad, _, r): (ImageId, PathBuf, ImageEditState, i64) = auftrag[0].clone();
+    let (id, pfad, _, r): (ImageId, PathBuf, ImageEditState, EditVersion) = auftrag[0].clone();
     assert_eq!(id, ids[0]);
     assert_eq!(undo_async(&cat, &mut rest, 2), Ok(1));
     cat.sidecar_written(id, r, platte(5), "2026-12-15T10:00:00.000Z".into());
@@ -1020,7 +1030,7 @@ fn undo_loeschung_ueberlebt_absturz_und_sperrt_uebernahme() {
     let t = TempDir::new("batch-undo-absturz");
     let (cat, mut rest, ids) = katalog_mit(&t, &["a.jpg"]);
     let p = preset_direkt(&t.paths(), "Look", &look());
-    let out = batch_async(&cat, &mut rest, ids.clone(), p, 1);
+    batch_async(&cat, &mut rest, ids.clone(), p, 1);
     let foto = t.0.join("fotos").join("a.jpg");
     // Die App hat die Batch-Datei geschrieben und gestempelt.
     let mut datei = begleit(&foto, 0.5, "2026-12-15T10:00:00.000Z");
@@ -1032,7 +1042,12 @@ fn undo_loeschung_ueberlebt_absturz_und_sperrt_uebernahme() {
         mtime: None,
         sha256: sha(&bytes),
     };
-    cat.sidecar_written(ids[0], out.revisions[0].1, sig, datei.saved_at.clone());
+    cat.sidecar_written(
+        ids[0],
+        version(&t.paths(), ids[0]),
+        sig,
+        datei.saved_at.clone(),
+    );
     assert_eq!(undo_async(&cat, &mut rest, 2), Ok(1));
     let erste = warte(&cat, &mut rest, |e| match e {
         CatalogEvent::SidecarObsolete { id, sha256, .. } => Some((*id, *sha256)),
@@ -1090,10 +1105,10 @@ fn undo_auf_karte_meldet_karte() {
     let t = TempDir::new("batch-undo-karte");
     let (cat, mut rest, ids) = katalog_mit(&t, &["a.jpg"]);
     let p = preset_direkt(&t.paths(), "Look", &look());
-    let out = batch_async(&cat, &mut rest, ids.clone(), p, 1);
+    batch_async(&cat, &mut rest, ids.clone(), p, 1);
     cat.sidecar_written(
         ids[0],
-        out.revisions[0].1,
+        version(&t.paths(), ids[0]),
         platte(6),
         "2026-12-15T10:00:00.000Z".into(),
     );
@@ -1152,5 +1167,63 @@ fn sidecar_written_nach_entfernen_still() {
         0,
         "nichts vorgemerkt"
     );
+    cat.shutdown();
+}
+
+// ------------------------------------------------------------ Abschluss-Review R2 catalog
+
+/// Review R2 catalog 1 (ABA der Revision): Batch 1 legt Revision 1 an, seine
+/// Datei ist unterwegs; Rueckgaengig loescht die Zeile, Batch 2 legt wieder
+/// Revision 1 an. Die spaete Meldung der Datei von Batch 1 stempelt den
+/// neuen Stand nicht: `SidecarObsolete`, Neuversuch bleibt, keine Signatur,
+/// kein `new_sidecar_sha256`.
+#[test]
+fn spaete_meldung_nach_undo_und_neuem_batch_stempelt_nicht() {
+    let t = TempDir::new("batch-aba");
+    let (cat, mut rest, ids) = katalog_mit(&t, &["a.jpg"]);
+    let paths = t.paths();
+    let p1 = preset_direkt(&paths, "Look", &look());
+    let p2 = preset_direkt(
+        &paths,
+        "Hell",
+        &preset_body(serde_json::json!({ "adjustments": { "exposure": 1.25 } })),
+    );
+    batch_async(&cat, &mut rest, ids.clone(), p1, 1);
+    let auftrag = warte(&cat, &mut rest, |e| match e {
+        CatalogEvent::PendingWrites { sidecar } => Some(sidecar.clone()),
+        _ => None,
+    });
+    let (id, _, _, alt) = auftrag[0].clone();
+    assert_eq!(undo_async(&cat, &mut rest, 2), Ok(1));
+    let out = batch_async(&cat, &mut rest, ids.clone(), p2, 3);
+    assert_eq!(out.revisions, vec![(id, 1)], "wieder Revision 1");
+    cat.__writer_barrier();
+    rest.clear();
+    cat.sidecar_written(id, alt, platte(5), "2026-12-15T10:00:00.000Z".into());
+    let weg = warte(&cat, &mut rest, |e| match e {
+        CatalogEvent::SidecarObsolete { id, sha256, .. } => Some((*id, *sha256)),
+        _ => None,
+    });
+    assert_eq!(weg, (id, [5u8; 32]));
+    cat.__writer_barrier();
+    let c = direkt(&paths);
+    let (sig, neu): (Option<Vec<u8>>, Option<Vec<u8>>) = c
+        .query_row(
+            "SELECT e.sidecar_sha256, u.new_sidecar_sha256 FROM edits e
+             JOIN batch_undo_items u ON u.image_id = e.image_id WHERE e.image_id = ?1",
+            [id.0],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((sig, neu), (None, None), "nichts gestempelt");
+    assert_eq!(
+        zahl(
+            &c,
+            "SELECT count(*) FROM pending_writes WHERE kind = 'sidecar'"
+        ),
+        1,
+        "Neuversuch des neuen Stands bleibt"
+    );
+    ohne_fehler(&rest);
     cat.shutdown();
 }

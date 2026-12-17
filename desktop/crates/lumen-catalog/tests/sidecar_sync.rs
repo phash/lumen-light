@@ -19,7 +19,7 @@ use lumen_catalog::pending::ReconcileReason;
 use lumen_catalog::sidecar_sync::{
     HashVerdict, ImportSidecar, Winner, after_hash, classify, external_change, index_fallback,
 };
-use lumen_catalog::{Catalog, CatalogPaths, ImageId, VolumeInfo, VolumeKind};
+use lumen_catalog::{Catalog, CatalogPaths, EditVersion, ImageId, VolumeInfo, VolumeKind};
 use lumen_core::edit_state::ImageEditState;
 use lumen_sidecar::{Fingerprint, SidecarFile, SidecarStore, beside_path};
 use sha2::{Digest, Sha256};
@@ -119,7 +119,7 @@ fn import(cat: &Catalog, rest: &mut Vec<CatalogEvent>, root: &Path) {
 fn pending_ereignis(
     cat: &Catalog,
     rest: &mut Vec<CatalogEvent>,
-) -> Vec<(ImageId, PathBuf, ImageEditState, i64)> {
+) -> Vec<(ImageId, PathBuf, ImageEditState, EditVersion)> {
     warte(cat, rest, |e| match e {
         CatalogEvent::PendingWrites { sidecar } => Some(sidecar.clone()),
         _ => None,

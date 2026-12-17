@@ -11,8 +11,8 @@ use lumen::catalog_bridge::CatalogPort;
 use lumen_catalog::query::LibraryQuery;
 use lumen_catalog::xmp::LabelLang;
 use lumen_catalog::{
-    CardId, CardImportPlan, CatalogEvent, FolderId, ImageId, JobId, OwnWrites, PresetId,
-    PresetOrigin, ReconcileReason, RenderedThumb, ThumbScope,
+    CardId, CardImportPlan, CatalogEvent, EditVersion, FolderId, ImageId, JobId, OwnWrites,
+    PresetId, PresetOrigin, ReconcileReason, RenderedThumb, ThumbScope,
 };
 use lumen_core::edit_state::ImageEditState;
 use lumen_core::library::meta::ImageMetaPatch;
@@ -120,8 +120,9 @@ struct Inner {
     fail_edits: bool,
     /// Alle `upsert_edit` samt Stand.
     upserted: Vec<Upserted>,
-    /// `sidecar_written` je (Bild, Revision) (Ruling 10).
-    written_revisions: Vec<(ImageId, i64)>,
+    /// `sidecar_written` je (Bild, Version) (Ruling 10, Abschluss-Review
+    /// R2 catalog 1).
+    written_versions: Vec<(ImageId, EditVersion)>,
     /// N7 Task 12: `create_preset` (Name, Body) und `replace_preset_body`
     /// (Preset, Body).
     created_presets: Vec<(String, PresetBody)>,
@@ -163,7 +164,7 @@ impl FakeCatalog {
                 auto_edit_answer: true,
                 fail_edits: false,
                 upserted: Vec::new(),
-                written_revisions: Vec::new(),
+                written_versions: Vec::new(),
                 created_presets: Vec::new(),
                 replaced_presets: Vec::new(),
                 writer_gone: false,
@@ -212,7 +213,16 @@ impl FakeCatalog {
 
     /// Alle `sidecar_written` als (Bild, Revision).
     pub fn written_revisions(&self) -> Vec<(ImageId, i64)> {
-        self.lock().written_revisions.clone()
+        self.lock()
+            .written_versions
+            .iter()
+            .map(|(id, v)| (*id, v.revision))
+            .collect()
+    }
+
+    /// Alle `sidecar_written` als (Bild, Version mit `edit_hash`).
+    pub fn written_versions(&self) -> Vec<(ImageId, EditVersion)> {
+        self.lock().written_versions.clone()
     }
 
     /// Writer beendet: Preset-Auftraege liefern `false` (N7 Task 13).
@@ -392,8 +402,14 @@ impl CatalogPort for FakeCatalog {
     fn reconcile(&self, reason: ReconcileReason) {
         self.rec(Call::Reconcile(reason));
     }
-    fn sidecar_written(&self, id: ImageId, revision: i64, _sig: DiskState, _saved_at: String) {
-        self.lock().written_revisions.push((id, revision));
+    fn sidecar_written(
+        &self,
+        id: ImageId,
+        version: EditVersion,
+        _sig: DiskState,
+        _saved_at: String,
+    ) {
+        self.lock().written_versions.push((id, version));
         self.rec(Call::SidecarWritten(id));
     }
     fn sidecar_delete_done(&self, id: ImageId, _sha256: [u8; 32]) {
