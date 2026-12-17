@@ -2284,7 +2284,11 @@ impl<R: Renderer> LumenApp<R> {
             _ if tile.is_some() => Some(strings::LOUPE_ZOOM_EDITED),
             _ => None,
         };
-        let loading = (hint.is_none() && tile.is_none()).then_some(strings::LOUPE_ZOOM_LOADING);
+        // „Original wird dekodiert …“ nur, solange `Full` fehlt (Spec „1:1-Zoom
+        // → Ablauf beim Einschalten“ Schritt 2); mit `Full` rendert nur noch
+        // die Kachel (Abschluss-Review R1).
+        let loading = (hint.is_none() && tile.is_none() && v.img.full.is_none())
+            .then_some(strings::LOUPE_ZOOM_LOADING);
         // Overlay ueber dem Basisbild (verkleinerte Maske, nur ueber dem
         // Live-Bild) und ueber der Kachel (Kachel-Maske).
         let base_overlay = self.overlay_for(&v.img);

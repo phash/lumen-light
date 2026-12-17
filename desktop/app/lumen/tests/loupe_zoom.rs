@@ -448,6 +448,22 @@ fn original_wird_dekodiert_bis_full() {
     assert!(enthaelt(r.out_tile, t.sichtbar([6000, 4000], false)));
 }
 
+/// Abschluss-Review R1 (app-loupe 8): mit `Full` und noch laufender Kachel
+/// steht kein „Original wird dekodiert …“ (es liegt schon im Speicher).
+#[test]
+fn kein_dekodier_text_mit_full() {
+    let mut t = lupe(3);
+    t.bereit(2, 6000, 4000, None);
+    t.l.render.hold_tile(true);
+    t.zoom_knopf();
+    t.l.warte("Kachel-Auftrag", |l| !l.render.tile_jobs().is_empty());
+    t.l.laufen(2);
+    assert!(t.gezeichnet().tile.is_none(), "Kachel noch unterwegs");
+    assert!(!t.l.gibt(ids::LOUPE_ZOOM_LOADING));
+    t.l.render.hold_tile(false);
+    t.warte_kachel(1);
+}
+
 #[test]
 fn decode_fehler_hinweis() {
     let dir = TempDir::new("zoom-fehler");
