@@ -879,6 +879,34 @@ fn edit_failed_zeigt_banner() {
     assert!(!l.gibt(ids::EDITOR_ERROR), "nach Erfolg weg");
 }
 
+/// Abschluss-Review R2 app-data 7: ein Schreibfehler verdraengt einen
+/// geltenden Fehler (hier: Panik des Decoders nach Bearbeitbar) nur, solange
+/// er besteht; danach ist der Fehler wieder zu sehen.
+#[test]
+fn schreibfehler_erledigt_zeigt_verdraengten_fehler() {
+    let d = TempDir::new("r2-verdraengt");
+    let mut l = echte_bibliothek(&d, 2, |_| {});
+    l.oeffne_editor(1);
+    l.app().__loader_panic_end();
+    l.laufen(1);
+    assert_eq!(l.text(ids::EDITOR_ERROR), strings::ERR_WORKER_PANIC);
+    l.fake.set_fail_edits(true);
+    speichern(&mut l, 0.3, 1);
+    l.laufen(1);
+    assert_eq!(
+        l.text(ids::EDITOR_ERROR),
+        strings::EDIT_CATALOG_WRITE_FAILED
+    );
+    l.fake.set_fail_edits(false);
+    speichern(&mut l, 0.4, 2);
+    l.laufen(2);
+    assert_eq!(
+        l.text(ids::EDITOR_ERROR),
+        strings::ERR_WORKER_PANIC,
+        "Decode-Fehler wieder sichtbar"
+    );
+}
+
 /// Uebertrag 2: ein beim Oeffnen verworfener eigener Stand (Katalog gewann)
 /// wird als Undo-Schritt vor den Katalogstand gelegt, mit Banner; danach
 /// ist er nicht mehr gemerkt.

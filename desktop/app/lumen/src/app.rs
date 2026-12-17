@@ -500,6 +500,11 @@ pub struct LumenApp<R: Renderer> {
     /// Vorschaubild-Auftraege, Editor-Vorschaubild, GPU-Scheduler (N6 Task 20).
     thumbs: ThumbJobs,
     banners: Vec<Banner>,
+    /// Fehlerbanner (Decode, Render, Dateidialog), das ein Katalog-
+    /// Schreibfehler (`CatalogWrite`, gleicher Platz) verdraengt hat: kommt
+    /// zurueck, sobald der Schreibfehler erledigt bzw. geschlossen ist
+    /// (Abschluss-Review R2 app-data 7).
+    displaced_error: Option<Banner>,
     folder: FolderNav,
     /// Startpfad: erst als Ordner versuchen, sonst als Datei oeffnen.
     start_probe: Option<PathBuf>,
@@ -1047,6 +1052,7 @@ impl<R: Renderer> LumenApp<R> {
             state: EditorState::new(),
             session: None,
             banners: Vec::new(),
+            displaced_error: None,
             folder: FolderNav::default(),
             start_probe: None,
             generation: 0,
@@ -3307,17 +3313,53 @@ impl<R: Renderer> LumenApp<R> {
                     )
                 )
         };
+        if b.kind == BannerKind::CatalogWrite {
+            // Ein Schreibfehler verdraengt einen Fehler, der weiter gilt
+            // (z. B. Vollbild nicht dekodiert): merken statt verlieren.
+            if let Some(alt) = self
+                .banners
+                .iter()
+                .find(|x| matches!(x.kind, BannerKind::Error | BannerKind::DialogMissing))
+            {
+                self.displaced_error = Some(alt.clone());
+            }
+        } else if gleich(BannerKind::Error) {
+            // Ein neuer Fehler ersetzt einen verdraengten.
+            self.displaced_error = None;
+        }
         self.banners.retain(|x| !gleich(x.kind));
         self.banners.push(b);
     }
 
     fn remove_banner(&mut self, kind: BannerKind) {
+        let war = self.banners.iter().any(|b| b.kind == kind);
         self.banners.retain(|b| b.kind != kind);
+        if war && kind == BannerKind::CatalogWrite {
+            self.restore_displaced_error();
+        }
     }
 
     /// Schliesst ein Banner (nur schliessbare).
     pub fn dismiss_banner(&mut self, kind: BannerKind) {
+        let war = self.banners.iter().any(|b| b.kind == kind && b.closable);
         self.banners.retain(|b| b.kind != kind || !b.closable);
+        if war && kind == BannerKind::CatalogWrite {
+            self.restore_displaced_error();
+        }
+    }
+
+    /// Ein vom Schreibfehler verdraengtes Fehlerbanner wieder zeigen.
+    fn restore_displaced_error(&mut self) {
+        if let Some(b) = self.displaced_error.take()
+            && !self.banners.iter().any(|x| {
+                matches!(
+                    x.kind,
+                    BannerKind::Error | BannerKind::DialogMissing | BannerKind::CatalogWrite
+                )
+            })
+        {
+            self.banners.push(b);
+        }
     }
 
     // ----- Bearbeiten -----
@@ -4262,6 +4304,7 @@ impl<R: Renderer> LumenApp<R> {
         self.image_rect = None;
         self.dirty = false;
         self.banners.retain(|b| !b.kind.per_image());
+        self.displaced_error = None;
         // Lose Datei bei offenem Katalog: Aufnahme des Ordners anbieten (A22).
         if !katalog && self.catalog.is_some() && self.library.is_open() {
             let mut b = Banner::new(
