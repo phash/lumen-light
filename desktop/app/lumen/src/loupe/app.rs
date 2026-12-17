@@ -1355,7 +1355,13 @@ impl<R: Renderer> LumenApp<R> {
                     }
                     i.installed = false;
                     i.uploading = false;
-                    // Neuer Proxy: neuer Versuch nach einem GPU-Fehler.
+                    // Neuer Proxy: neuer Versuch nach einem GPU-Fehler;
+                    // `rendered` steht nach einem gescheiterten Render auf
+                    // dem Stand, also neu entwickeln (wie der Vergleich,
+                    // Review R2 app-loupe, Finding 3).
+                    if i.gpu_failed {
+                        i.rendered = None;
+                    }
                     i.gpu_failed = false;
                     // Nachbarn laden ihre Quelle erst hoch, wenn sie als
                     // naechste rendern duerfen (`loupe_prefetch`); im Zoom

@@ -1480,6 +1480,39 @@ fn upload_fehler_ein_versuch_kein_dauerwecken() {
     );
 }
 
+/// Review R2 app-loupe, Finding 3: scheitert der Render des aktuellen Bildes,
+/// entwickelt ein neuer Proxy desselben Bildes neu (wie der Vergleich), statt
+/// beim Sofortbild bzw. Platzhalter zu bleiben.
+#[test]
+fn render_fehler_neuer_proxy_entwickelt_neu() {
+    let mut t = lupe(3);
+    t.l.klick_id(&ids::image_loupe(ImageId(2)));
+    t.l.laufen(2);
+    t.antworte_edit(None);
+    // Erster Render und der eine Versuch nach dem Freigeben der Nachbarn
+    // scheitern.
+    t.l.render.script_target_oom();
+    t.l.render.script_target_oom();
+    t.proxy(2);
+    t.l.warte("Render gescheitert", |l| {
+        l.a()
+            .loupe()
+            .is_some_and(|v| v.gpu_failed && v.rendered.is_some())
+    });
+    t.l.laufen(4);
+    let vorher = t.l.render.develop_calls(RenderSlot::Loupe(0));
+    assert!(!t.l.a().loupe().unwrap().live, "kein Live-Bild");
+    // Neu-Decode desselben Bildes (z. B. nach `cancel` + Fensterauftrag).
+    t.proxy(2);
+    t.l.warte("neu entwickelt", |l| {
+        l.a().loupe().is_some_and(|v| v.live && !v.gpu_failed)
+    });
+    assert!(
+        t.l.render.develop_calls(RenderSlot::Loupe(0)) > vorher,
+        "neuer Render"
+    );
+}
+
 /// Abschluss-Review R1 (app-loupe 1): fehlende, offline liegende und nicht
 /// lesbare Bilder wecken die Lupe nicht alle 50 ms; ein laufender Decode,
 /// dessen Datei verschwindet, wartet nicht mehr.
