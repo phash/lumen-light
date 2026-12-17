@@ -6,6 +6,7 @@
 //! und Generation noch passen. Das Ergebnis traegt die Art des Auftrags,
 //! damit ein Fehler der Messung nicht als GPU-Fehler zaehlt.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -13,6 +14,7 @@ use std::thread::JoinHandle;
 
 use crate::io_worker::Waker;
 use crate::render::{PrepareJob, PreparedKind, Preparer, RenderError, RenderSlot};
+use crate::strings;
 
 /// Auftrag an `lumen-loupe-prep`.
 #[derive(Debug, Clone, PartialEq)]
@@ -52,7 +54,11 @@ fn arbeiter<P: Send + 'static>(
         .spawn(move || {
             for j in jobs {
                 let kind = j.job.kind();
-                let r = preparer(j.job);
+                // Eine Panik im Preparer beendet den Thread nicht und laesst
+                // das Bild nicht ewig „unterwegs“: sie kommt als Fehler
+                // zurueck (wie `lumen-io`, Abschluss-Review R1).
+                let r = catch_unwind(AssertUnwindSafe(|| preparer(j.job)))
+                    .unwrap_or_else(|_| Err(RenderError::gpu(strings::ERR_WORKER_PANIC_PREP)));
                 pending.fetch_sub(1, Ordering::Relaxed);
                 if results.send((j.slot, j.generation, kind, r)).is_err() {
                     return;

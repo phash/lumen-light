@@ -22,6 +22,7 @@
 //! `FakeLoupeOpen`).
 
 use std::collections::{HashMap, HashSet};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -36,6 +37,7 @@ use lumen_raw::{
 };
 
 use crate::io_worker::Waker;
+use crate::strings;
 
 /// Eintrag des Fensters: Katalog-ID, Pfad, ohne mmap lesen (Volume
 /// `Removable`/`Network`, N6 A43).
@@ -176,209 +178,241 @@ impl LoupeOpener {
                     HashMap::new();
                 // Ein Decode endete: das naechste Bild ohne Warten starten.
                 let mut sofort = false;
+                // Eine Panik (Verkleinern, Fensterlogik) beendet den Thread
+                // nicht: jedes noch nicht fertige Fensterbild bekommt `Failed`
+                // (sonst wartete die Lupe ewig) und gilt als erledigt, danach
+                // laeuft die Schleife weiter (Abschluss-Review R1).
                 loop {
-                    // Ohne Decode warten bis zum naechsten Befehl, sonst
-                    // hoechstens kurz (Weckruf kommt ueber `notify`).
-                    let c = if std::mem::take(&mut sofort) {
-                        cmds.try_recv().ok()
-                    } else if laufend.is_some() {
-                        match cmds.recv_timeout(Duration::from_millis(50)) {
-                            Ok(c) => Some(c),
-                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
-                            Err(_) => return,
-                        }
-                    } else {
-                        match cmds.recv() {
-                            Ok(c) => Some(c),
-                            Err(_) => return,
-                        }
-                    };
-                    // Alle anstehenden Befehle vor dem naechsten Start
-                    // (Schliessen schickt drei `cancel` hintereinander).
-                    let mut c = c;
-                    loop {
-                        match c {
-                            Some(Cmd::Request { window, generation }) => {
-                                let drin = |f: &(i64, PathBuf)| {
-                                    window.iter().flatten().any(|e| e.0 == f.0 && e.1 == f.1)
-                                };
-                                dekodiert.retain(drin);
-                                bereit.retain(|k, _| drin(k));
-                                // Laufender Decode: weiter, wenn er im Fenster
-                                // bleibt und nicht dem ungelesenen aktuellen
-                                // Bild im Weg steht; sonst abbrechen.
-                                if let Some(l) = laufend.as_mut() {
-                                    let gleich = window
-                                        .iter()
-                                        .flatten()
-                                        .any(|e| e.0 == l.id && e.1 == l.path);
-                                    let weicht = window[0].as_ref().is_some_and(|a| {
-                                        a.0 != l.id && !dekodiert.contains(&(a.0, a.1.clone()))
-                                    });
-                                    if gleich && !weicht {
-                                        l.generation = generation;
-                                    } else {
-                                        laufend = None;
-                                    }
+                    let ende = catch_unwind(AssertUnwindSafe(|| {
+                        loop {
+                            // Ohne Decode warten bis zum naechsten Befehl, sonst
+                            // hoechstens kurz (Weckruf kommt ueber `notify`).
+                            let c = if std::mem::take(&mut sofort) {
+                                cmds.try_recv().ok()
+                            } else if laufend.is_some() {
+                                match cmds.recv_timeout(Duration::from_millis(50)) {
+                                    Ok(c) => Some(c),
+                                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                                    Err(_) => return,
                                 }
-                                fenster = window;
-                                fenster_gen = generation;
-                            }
-                            Some(Cmd::Cancel(id)) => {
-                                // Abbrechen und vergessen: auch aus dem Fenster,
-                                // sonst startete der Decode gleich wieder.
-                                if laufend.as_ref().is_some_and(|l| l.id == id) {
-                                    laufend = None;
+                            } else {
+                                match cmds.recv() {
+                                    Ok(c) => Some(c),
+                                    Err(_) => return,
                                 }
-                                dekodiert.retain(|f| f.0 != id);
-                                bereit.retain(|k, _| k.0 != id);
-                                for e in &mut fenster {
-                                    if e.as_ref().is_some_and(|e| e.0 == id) {
-                                        *e = None;
-                                    }
-                                }
-                            }
-                            Some(Cmd::Provide {
-                                id,
-                                path,
-                                full,
-                                meta,
-                            }) => {
-                                // Laeuft gerade der Decode dieses Bildes,
-                                // ersetzt das Vollbild ihn (kein zweiter
-                                // Decode parallel zum Loader, Abschluss-Review
-                                // R1); ein schon fertiges Bild nimmt nichts.
-                                let key = (id, path);
-                                let laeuft = laufend
-                                    .as_ref()
-                                    .filter(|l| l.id == key.0 && l.path == key.1)
-                                    .map(|l| (l.editable, l.full, l.generation));
-                                match laeuft {
-                                    _ if dekodiert.contains(&key) => {}
-                                    Some((_, true, _)) => {}
-                                    Some((true, false, generation)) => {
-                                        // Proxy schon gemeldet: nur `Full`.
-                                        laufend = None;
-                                        let ev = LoupeOpenEvent::Full {
-                                            id: key.0,
-                                            generation,
-                                            full,
+                            };
+                            // Alle anstehenden Befehle vor dem naechsten Start
+                            // (Schliessen schickt drei `cancel` hintereinander).
+                            let mut c = c;
+                            loop {
+                                match c {
+                                    Some(Cmd::Request { window, generation }) => {
+                                        let drin = |f: &(i64, PathBuf)| {
+                                            window
+                                                .iter()
+                                                .flatten()
+                                                .any(|e| e.0 == f.0 && e.1 == f.1)
                                         };
-                                        if events.send(ev).is_err() {
-                                            return;
+                                        dekodiert.retain(drin);
+                                        bereit.retain(|k, _| drin(k));
+                                        // Laufender Decode: weiter, wenn er im Fenster
+                                        // bleibt und nicht dem ungelesenen aktuellen
+                                        // Bild im Weg steht; sonst abbrechen.
+                                        if let Some(l) = laufend.as_mut() {
+                                            let gleich = window
+                                                .iter()
+                                                .flatten()
+                                                .any(|e| e.0 == l.id && e.1 == l.path);
+                                            let weicht = window[0].as_ref().is_some_and(|a| {
+                                                a.0 != l.id
+                                                    && !dekodiert.contains(&(a.0, a.1.clone()))
+                                            });
+                                            if gleich && !weicht {
+                                                l.generation = generation;
+                                            } else {
+                                                laufend = None;
+                                            }
                                         }
-                                        waker();
-                                        dekodiert.insert(key);
-                                        sofort = true;
+                                        fenster = window;
+                                        fenster_gen = generation;
                                     }
-                                    Some((false, false, _)) => {
-                                        laufend = None;
-                                        bereit.insert(key, (full, meta));
+                                    Some(Cmd::Cancel(id)) => {
+                                        // Abbrechen und vergessen: auch aus dem Fenster,
+                                        // sonst startete der Decode gleich wieder.
+                                        if laufend.as_ref().is_some_and(|l| l.id == id) {
+                                            laufend = None;
+                                        }
+                                        dekodiert.retain(|f| f.0 != id);
+                                        bereit.retain(|k, _| k.0 != id);
+                                        for e in &mut fenster {
+                                            if e.as_ref().is_some_and(|e| e.0 == id) {
+                                                *e = None;
+                                            }
+                                        }
                                     }
-                                    None => {
-                                        bereit.insert(key, (full, meta));
+                                    Some(Cmd::Provide {
+                                        id,
+                                        path,
+                                        full,
+                                        meta,
+                                    }) => {
+                                        // Laeuft gerade der Decode dieses Bildes,
+                                        // ersetzt das Vollbild ihn (kein zweiter
+                                        // Decode parallel zum Loader, Abschluss-Review
+                                        // R1); ein schon fertiges Bild nimmt nichts.
+                                        let key = (id, path);
+                                        let laeuft = laufend
+                                            .as_ref()
+                                            .filter(|l| l.id == key.0 && l.path == key.1)
+                                            .map(|l| (l.editable, l.full, l.generation));
+                                        match laeuft {
+                                            _ if dekodiert.contains(&key) => {}
+                                            Some((_, true, _)) => {}
+                                            Some((true, false, generation)) => {
+                                                // Proxy schon gemeldet: nur `Full`.
+                                                laufend = None;
+                                                let ev = LoupeOpenEvent::Full {
+                                                    id: key.0,
+                                                    generation,
+                                                    full,
+                                                };
+                                                if events.send(ev).is_err() {
+                                                    return;
+                                                }
+                                                waker();
+                                                dekodiert.insert(key);
+                                                sofort = true;
+                                            }
+                                            Some((false, false, _)) => {
+                                                laufend = None;
+                                                bereit.insert(key, (full, meta));
+                                            }
+                                            None => {
+                                                bereit.insert(key, (full, meta));
+                                            }
+                                        }
+                                    }
+                                    Some(Cmd::Stop) => return,
+                                    Some(Cmd::Wake) | None => {}
+                                }
+                                match cmds.try_recv() {
+                                    Ok(n) => c = Some(n),
+                                    Err(_) => break,
+                                }
+                            }
+                            // Bereitgestelltes Vollbild statt Decode (Fenster-
+                            // reihenfolge wie beim Decode).
+                            if laufend.is_none()
+                                && let Some((id, path, _)) = fenster
+                                    .iter()
+                                    .flatten()
+                                    .find(|e| !dekodiert.contains(&(e.0, e.1.clone())))
+                                    .cloned()
+                                && let Some((full, meta)) = bereit.remove(&(id, path.clone()))
+                            {
+                                let kante = kante.load(Ordering::Relaxed).max(1);
+                                let proxy = Arc::new(lumen_raw::box_downscale(&full, kante));
+                                for ev in [
+                                    LoupeOpenEvent::Editable {
+                                        id,
+                                        generation: fenster_gen,
+                                        proxy,
+                                        meta: *meta,
+                                    },
+                                    LoupeOpenEvent::Full {
+                                        id,
+                                        generation: fenster_gen,
+                                        full,
+                                    },
+                                ] {
+                                    if events.send(ev).is_err() {
+                                        return;
+                                    }
+                                }
+                                waker();
+                                dekodiert.insert((id, path));
+                                sofort = true;
+                                continue;
+                            }
+                            if laufend.is_none()
+                                && let Some((id, path, no_mmap)) = fenster
+                                    .iter()
+                                    .flatten()
+                                    .find(|e| !dekodiert.contains(&(e.0, e.1.clone())))
+                                    .cloned()
+                            {
+                                let opts = OpenOptions {
+                                    proxy_long_edge: kante.load(Ordering::Relaxed).max(1),
+                                    full: true,
+                                    max_threads: None,
+                                    notify: Some(Arc::clone(&notify)),
+                                    fingerprint: false,
+                                    no_mmap,
+                                    ..OpenOptions::default()
+                                };
+                                let open = open_staged(path.clone(), opts, Arc::clone(&registry));
+                                laufend = Some(Laufend {
+                                    id,
+                                    path,
+                                    generation: fenster_gen,
+                                    open,
+                                    editable: false,
+                                    full: false,
+                                });
+                            }
+                            let mut fertig = false;
+                            if let Some(l) = laufend.as_mut() {
+                                loop {
+                                    match l.open.poll() {
+                                        StagePoll::Pending => break,
+                                        StagePoll::Finished => {
+                                            fertig = true;
+                                            break;
+                                        }
+                                        StagePoll::Event(e) => {
+                                            if let Some(ev) = umsetzen(l.id, l.generation, e) {
+                                                match &ev {
+                                                    LoupeOpenEvent::Editable { .. } => {
+                                                        l.editable = true
+                                                    }
+                                                    LoupeOpenEvent::Full { .. } => l.full = true,
+                                                    _ => {}
+                                                }
+                                                if events.send(ev).is_err() {
+                                                    return;
+                                                }
+                                                waker();
+                                            }
+                                        }
                                     }
                                 }
                             }
-                            Some(Cmd::Stop) => return,
-                            Some(Cmd::Wake) | None => {}
+                            if fertig {
+                                if let Some(l) = laufend.take() {
+                                    dekodiert.insert((l.id, l.path));
+                                }
+                                sofort = true;
+                            }
                         }
-                        match cmds.try_recv() {
-                            Ok(n) => c = Some(n),
-                            Err(_) => break,
-                        }
+                    }));
+                    if ende.is_ok() {
+                        return;
                     }
-                    // Bereitgestelltes Vollbild statt Decode (Fenster-
-                    // reihenfolge wie beim Decode).
-                    if laufend.is_none()
-                        && let Some((id, path, _)) = fenster
-                            .iter()
-                            .flatten()
-                            .find(|e| !dekodiert.contains(&(e.0, e.1.clone())))
-                            .cloned()
-                        && let Some((full, meta)) = bereit.remove(&(id, path.clone()))
-                    {
-                        let kante = kante.load(Ordering::Relaxed).max(1);
-                        let proxy = Arc::new(lumen_raw::box_downscale(&full, kante));
-                        for ev in [
-                            LoupeOpenEvent::Editable {
-                                id,
+                    laufend = None;
+                    sofort = true;
+                    for (id, path, _) in fenster.iter().flatten() {
+                        if dekodiert.insert((*id, path.clone())) {
+                            let ev = LoupeOpenEvent::Failed {
+                                id: *id,
                                 generation: fenster_gen,
-                                proxy,
-                                meta: *meta,
-                            },
-                            LoupeOpenEvent::Full {
-                                id,
-                                generation: fenster_gen,
-                                full,
-                            },
-                        ] {
+                                err: strings::ERR_WORKER_PANIC.to_owned(),
+                            };
                             if events.send(ev).is_err() {
                                 return;
                             }
                         }
-                        waker();
-                        dekodiert.insert((id, path));
-                        sofort = true;
-                        continue;
                     }
-                    if laufend.is_none()
-                        && let Some((id, path, no_mmap)) = fenster
-                            .iter()
-                            .flatten()
-                            .find(|e| !dekodiert.contains(&(e.0, e.1.clone())))
-                            .cloned()
-                    {
-                        let opts = OpenOptions {
-                            proxy_long_edge: kante.load(Ordering::Relaxed).max(1),
-                            full: true,
-                            max_threads: None,
-                            notify: Some(Arc::clone(&notify)),
-                            fingerprint: false,
-                            no_mmap,
-                            ..OpenOptions::default()
-                        };
-                        let open = open_staged(path.clone(), opts, Arc::clone(&registry));
-                        laufend = Some(Laufend {
-                            id,
-                            path,
-                            generation: fenster_gen,
-                            open,
-                            editable: false,
-                            full: false,
-                        });
-                    }
-                    let mut fertig = false;
-                    if let Some(l) = laufend.as_mut() {
-                        loop {
-                            match l.open.poll() {
-                                StagePoll::Pending => break,
-                                StagePoll::Finished => {
-                                    fertig = true;
-                                    break;
-                                }
-                                StagePoll::Event(e) => {
-                                    if let Some(ev) = umsetzen(l.id, l.generation, e) {
-                                        match &ev {
-                                            LoupeOpenEvent::Editable { .. } => l.editable = true,
-                                            LoupeOpenEvent::Full { .. } => l.full = true,
-                                            _ => {}
-                                        }
-                                        if events.send(ev).is_err() {
-                                            return;
-                                        }
-                                        waker();
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if fertig {
-                        if let Some(l) = laufend.take() {
-                            dekodiert.insert((l.id, l.path));
-                        }
-                        sofort = true;
-                    }
+                    waker();
                 }
             });
         let thread = match thread {

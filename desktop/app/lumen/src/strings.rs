@@ -368,6 +368,9 @@ ui_strings! {
     ERR_TOO_LARGE = "Das Bild ist zu groß (höchstens 16 384 Pixel je Kante).";
     ERR_COMPRESSION = "Diese Kompression wird nicht unterstützt.";
     ERR_WORKER_PANIC = "Interner Fehler beim Dekodieren.";
+    /// Panik auf `lumen-loupe-prep`/`lumen-loupe-sharp` (Detail eines
+    /// GPU-Fehlers, Abschluss-Review R1 N7).
+    ERR_WORKER_PANIC_PREP = "Interner Fehler beim Aufbereiten.";
     ERR_TEXTURE_TOO_LARGE = "Das Bild ist zu groß für die Grafikkarte.";
     ERR_GPU = "Grafikfehler beim Verarbeiten des Bildes.";
     /// Neuanlage der Ausgabeziele (Zuschnitt, Undo eines Crops) scheiterte

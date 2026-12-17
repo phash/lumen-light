@@ -965,7 +965,8 @@ impl lumen_raw::Decoder for HalteDecoder {
     }
 
     fn probe(&self, head: &[u8], _ext: &str) -> lumen_raw::Claim {
-        if head.len() > 4 + HALTE_KENNUNG.len() && &head[4..4 + HALTE_KENNUNG.len()] == HALTE_KENNUNG
+        if head.len() > 4 + HALTE_KENNUNG.len()
+            && &head[4..4 + HALTE_KENNUNG.len()] == HALTE_KENNUNG
         {
             lumen_raw::Claim::Primary
         } else {
@@ -1009,7 +1010,11 @@ fn echter_oeffner_provide_ersetzt_laufenden_decode() {
     let mut r = DecoderRegistry::with_builtin();
     r.register(Arc::new(HalteDecoder), 10);
     let o = LoupeOpener::spawn(Arc::new(r), Arc::new(|| {}));
-    o.request([Some((1, p.clone(), false)), None, None], NavDir::Forward, 4);
+    o.request(
+        [Some((1, p.clone(), false)), None, None],
+        NavDir::Forward,
+        4,
+    );
     std::thread::sleep(Duration::from_millis(150));
     let full = Arc::new(Rgb16Image {
         width: 64,
@@ -1044,4 +1049,73 @@ fn echter_oeffner_provide_ersetzt_laufenden_decode() {
     std::thread::sleep(Duration::from_millis(300));
     assert!(o.poll().is_empty(), "kein neues Ereignis");
     assert_eq!(Arc::strong_count(&zweites), 1, "nicht gespeichert");
+}
+
+/// Abschluss-Review R1 (app-loupe 9): eine Panik im Preparer von
+/// `lumen-loupe-prep` kommt als Fehler zurueck; der Zaehler sinkt, der
+/// Thread arbeitet weiter.
+#[test]
+fn prep_panik_wird_fehler() {
+    use lumen::loupe::{LoupePrep, LoupePrepJob};
+    use lumen::render::{PrepareJob, Preparer};
+    let preparer: Preparer<u32> = Arc::new(|job: PrepareJob| {
+        assert!(job.generation() != 1, "Testpanik");
+        Ok(7)
+    });
+    let prep = LoupePrep::new(preparer, Arc::new(|| {}));
+    let job = |g: u64| LoupePrepJob {
+        slot: RenderSlot::Loupe(0),
+        generation: g,
+        job: PrepareJob::Noise {
+            generation: g,
+            image: Arc::new(Rgb16Image {
+                width: 1,
+                height: 1,
+                data: vec![0; 3],
+            }),
+        },
+    };
+    prep.send(job(1)).unwrap();
+    prep.send(job(2)).unwrap();
+    let bis = StdInstant::now() + Duration::from_secs(10);
+    let mut r = Vec::new();
+    while r.len() < 2 {
+        r.extend(prep.poll());
+        assert!(StdInstant::now() < bis, "keine Ergebnisse: {}", r.len());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        (r[0].0, r[0].1, r[0].2),
+        (RenderSlot::Loupe(0), 1, PreparedKind::Noise)
+    );
+    assert!(r[0].3.is_err(), "Panik als Fehler");
+    assert_eq!(r[1].1, 2);
+    assert_eq!(r[1].3.as_ref().ok(), Some(&7), "Thread lebt weiter");
+    assert_eq!(prep.pending(), [0, 0]);
+}
+
+/// Abschluss-Review R1 (app-loupe 9): eine Panik auf `lumen-loupe-open`
+/// (hier beim Verkleinern eines kaputten bereitgestellten Vollbilds) meldet
+/// das Bild als gescheitert; der Thread dekodiert danach weiter.
+#[test]
+fn echter_oeffner_panik_meldet_fehler() {
+    let dir = TempDir::new("lupe-r1-panik");
+    let (a, b) = (jpeg(&dir, "a.jpg"), jpeg(&dir, "b.jpg"));
+    let o = LoupeOpener::spawn(Arc::new(DecoderRegistry::with_builtin()), Arc::new(|| {}));
+    o.set_proxy_edge(100);
+    // Kaputt: Kanten ohne Pixel, das Verkleinern greift ins Leere.
+    let kaputt = Arc::new(Rgb16Image {
+        width: 4000,
+        height: 3000,
+        data: Vec::new(),
+    });
+    o.provide(1, a.clone(), kaputt, RawMeta::default());
+    o.request([Some((1, a, false)), None, None], NavDir::Forward, 5);
+    let ev = sammle(&o, Vec::new(), |e| {
+        e.iter()
+            .any(|x| matches!(x, LoupeOpenEvent::Failed { id: 1, .. }))
+    });
+    assert!(ev.iter().all(|e| e.generation() == 5));
+    o.request([Some((2, b, false)), None, None], NavDir::Forward, 6);
+    sammle(&o, Vec::new(), |e| ist_full_von(e, 2));
 }
