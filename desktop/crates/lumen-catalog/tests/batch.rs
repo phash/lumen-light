@@ -1413,3 +1413,58 @@ fn veraltete_datei_bei_vorhandenem_stand_bleibt_nach_absturz_gesperrt() {
     ohne_fehler(&rest);
     cat.shutdown();
 }
+
+/// Nachlauf catalog 3: Rueckgaengig merkt die Batch-Datei zum Loeschen vor,
+/// das Loeschen bleibt aus (Volume offline, schreibgeschuetzt). „Entfernen“
+/// nimmt das Bild aus dem Katalog, die Vormerkung bleibt (nach Ort). Ein
+/// neuer Import desselben Fotos uebernimmt die Datei nicht; die Vormerkung
+/// gehoert dann dem neuen Bild.
+#[test]
+fn undo_sperre_ueberlebt_entfernen_und_neuen_import() {
+    let t = TempDir::new("batch-undo-entfernen-import");
+    let (cat, mut rest, ids) = katalog_mit(&t, &["a.jpg"]);
+    let paths = t.paths();
+    let p = preset_direkt(&paths, "Look", &look());
+    batch_async(&cat, &mut rest, ids.clone(), p, 1);
+    let foto = t.0.join("fotos").join("a.jpg");
+    let mut datei = begleit(&foto, 0.5, "2099-01-01T00:00:00.000Z");
+    datei.edit_state = zeile(&direkt(&paths), ids[0]).unwrap().0;
+    let bytes = schreib_begleit(&foto, &datei);
+    let sig = DiskState {
+        len: bytes.len() as u64,
+        mtime: None,
+        sha256: sha(&bytes),
+    };
+    cat.sidecar_written(
+        ids[0],
+        version(&paths, ids[0]),
+        sig,
+        datei.saved_at.clone(),
+    );
+    assert_eq!(undo_async(&cat, &mut rest, 2), Ok(1));
+    warte(&cat, &mut rest, |e| match e {
+        CatalogEvent::SidecarObsolete { .. } => Some(()),
+        _ => None,
+    });
+    cat.remove_images(ids.clone(), 3);
+    warte(&cat, &mut rest, |e| match e {
+        CatalogEvent::ImagesRemoved(i) if *i == ids => Some(()),
+        _ => None,
+    });
+    import(&cat, &mut rest, &t.0.join("fotos"));
+    let neu = id_von(&paths, "a.jpg");
+    assert_ne!(neu, ids[0]);
+    cat.__check_sidecars(vec![neu]);
+    let c = direkt(&paths);
+    assert_eq!(zeile(&c, neu), None, "Batch-Datei nicht zurueckgeholt");
+    let gemerkt: Vec<u8> = c
+        .query_row(
+            "SELECT sha256 FROM pending_deletes WHERE image_id = ?1",
+            [neu.0],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(gemerkt, sha(&bytes).to_vec());
+    ohne_fehler(&rest);
+    cat.shutdown();
+}

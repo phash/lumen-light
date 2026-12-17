@@ -275,6 +275,13 @@ pub(crate) fn retry(
 }
 
 // ------------------------------------------------------------ Loeschungen (N7 Task 11)
+//
+// Entfernen (O2 = a) loescht die Zeile per Kaskade nicht ersatzlos: der
+// Trigger `images_keep_pending_delete` (Migration 002) legt sie nach Ort in
+// `removed_pending_deletes` ab, `images_adopt_pending_delete` gibt sie einem
+// neu importierten Bild an demselben Ort zurueck (Abschluss-Review Nachlauf
+// catalog 3). Ohne Bild sendet niemand die Loeschung; die Sperre wirkt erst
+// wieder mit dem neuen Bild.
 
 /// Vorgemerkte Loeschung einer veralteten Begleitdatei (Rueckgaengig eines
 /// Batch, dieselbe Transaktion).

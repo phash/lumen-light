@@ -84,6 +84,28 @@ CREATE TABLE images (
   UNIQUE (folder_id, file_name)
 )
 
+trigger images_adopt_pending_delete
+CREATE TRIGGER images_adopt_pending_delete AFTER INSERT ON images
+WHEN EXISTS (SELECT 1 FROM removed_pending_deletes)
+BEGIN
+  INSERT OR REPLACE INTO pending_deletes (image_id, sha256, created_at)
+    SELECT NEW.id, r.sha256, r.created_at
+    FROM removed_pending_deletes r JOIN folders f ON f.id = NEW.folder_id
+    WHERE r.volume_id = f.volume_id AND r.rel_path = f.rel_path AND r.file_name = NEW.file_name;
+  DELETE FROM removed_pending_deletes
+    WHERE file_name = NEW.file_name
+      AND (volume_id, rel_path) = (SELECT volume_id, rel_path FROM folders WHERE id = NEW.folder_id);
+END
+
+trigger images_keep_pending_delete
+CREATE TRIGGER images_keep_pending_delete BEFORE DELETE ON images
+WHEN EXISTS (SELECT 1 FROM pending_deletes WHERE image_id = OLD.id)
+BEGIN
+  INSERT OR REPLACE INTO removed_pending_deletes (volume_id, rel_path, file_name, sha256, created_at)
+    SELECT f.volume_id, f.rel_path, OLD.file_name, d.sha256, d.created_at
+    FROM pending_deletes d JOIN folders f ON f.id = OLD.folder_id WHERE d.image_id = OLD.id;
+END
+
 table imports
 CREATE TABLE imports (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -174,6 +196,16 @@ CREATE TABLE provisional_sidecars (            -- Abschluss-Review R2 catalog 2:
   fingerprint    BLOB NOT NULL CHECK (length(fingerprint) = 32)     -- ihr image.fingerprint (Urteil nach dem Hash, auch nach Batch + Rueckgaengig)
 )
 
+table removed_pending_deletes
+CREATE TABLE removed_pending_deletes (         -- Abschluss-Review Nachlauf catalog 3: pending_deletes entfernter Bilder, nach Ort statt Bild-ID
+  volume_id  INTEGER NOT NULL REFERENCES volumes(id) ON DELETE CASCADE,
+  rel_path   TEXT    NOT NULL,                 -- Ordner wie folders.rel_path
+  file_name  TEXT    NOT NULL,                 -- Foto wie images.file_name
+  sha256     BLOB    NOT NULL CHECK (length(sha256) = 32),
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (volume_id, rel_path, file_name)
+)
+
 index sqlite_autoindex_catalog_meta_1
 NULL
 
@@ -196,6 +228,9 @@ index sqlite_autoindex_presets_1
 NULL
 
 index sqlite_autoindex_presets_2
+NULL
+
+index sqlite_autoindex_removed_pending_deletes_1
 NULL
 
 index sqlite_autoindex_volumes_1

@@ -1,7 +1,8 @@
 -- Migration 2 (N7): Spec N7 "Datenmodell", Abweichung (Plan Task 10): batch_undo_items.prev_hash und
 -- new_sidecar_sha256 als BLOB(32) wie edits.edit_hash; presets.id mit AUTOINCREMENT wie N6 A66 (nie
--- wiederverwendet, Fix-Runde Task 10); pending_deletes (Fix-Runde Task 11) und provisional_sidecars
--- (Abschluss-Review R2 catalog 2) zusaetzlich.
+-- wiederverwendet, Fix-Runde Task 10); pending_deletes (Fix-Runde Task 11), provisional_sidecars
+-- (Abschluss-Review R2 catalog 2) sowie removed_pending_deletes mit zwei Triggern (Abschluss-Review
+-- Nachlauf catalog 3) zusaetzlich.
 CREATE TABLE presets (
   id           INTEGER PRIMARY KEY AUTOINCREMENT,
   name         TEXT    NOT NULL UNIQUE,          -- getrimmt, 1..80 Zeichen, exakter Vergleich (BINARY)
@@ -43,3 +44,32 @@ CREATE TABLE provisional_sidecars (            -- Abschluss-Review R2 catalog 2:
   sidecar_sha256 BLOB NOT NULL CHECK (length(sidecar_sha256) = 32), -- SHA-256 der uebernommenen Datei
   fingerprint    BLOB NOT NULL CHECK (length(fingerprint) = 32)     -- ihr image.fingerprint (Urteil nach dem Hash, auch nach Batch + Rueckgaengig)
 );
+CREATE TABLE removed_pending_deletes (         -- Abschluss-Review Nachlauf catalog 3: pending_deletes entfernter Bilder, nach Ort statt Bild-ID
+  volume_id  INTEGER NOT NULL REFERENCES volumes(id) ON DELETE CASCADE,
+  rel_path   TEXT    NOT NULL,                 -- Ordner wie folders.rel_path
+  file_name  TEXT    NOT NULL,                 -- Foto wie images.file_name
+  sha256     BLOB    NOT NULL CHECK (length(sha256) = 32),
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (volume_id, rel_path, file_name)
+);
+-- "Entfernen" (O2 = a, auch Ordner) nimmt eine offene Loeschvormerkung mit, statt sie per Kaskade zu verlieren:
+-- sonst uebernaehme ein neuer Import des Fotos die rueckgaengig gemachte Batch-Datei.
+CREATE TRIGGER images_keep_pending_delete BEFORE DELETE ON images
+WHEN EXISTS (SELECT 1 FROM pending_deletes WHERE image_id = OLD.id)
+BEGIN
+  INSERT OR REPLACE INTO removed_pending_deletes (volume_id, rel_path, file_name, sha256, created_at)
+    SELECT f.volume_id, f.rel_path, OLD.file_name, d.sha256, d.created_at
+    FROM pending_deletes d JOIN folders f ON f.id = OLD.folder_id WHERE d.image_id = OLD.id;
+END;
+-- Neues Bild an demselben Ort: die Vormerkung gehoert wieder einem Bild (Neuversuch, Sperre im Abgleich).
+CREATE TRIGGER images_adopt_pending_delete AFTER INSERT ON images
+WHEN EXISTS (SELECT 1 FROM removed_pending_deletes)
+BEGIN
+  INSERT OR REPLACE INTO pending_deletes (image_id, sha256, created_at)
+    SELECT NEW.id, r.sha256, r.created_at
+    FROM removed_pending_deletes r JOIN folders f ON f.id = NEW.folder_id
+    WHERE r.volume_id = f.volume_id AND r.rel_path = f.rel_path AND r.file_name = NEW.file_name;
+  DELETE FROM removed_pending_deletes
+    WHERE file_name = NEW.file_name
+      AND (volume_id, rel_path) = (SELECT volume_id, rel_path FROM folders WHERE id = NEW.folder_id);
+END;

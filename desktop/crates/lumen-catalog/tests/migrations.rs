@@ -67,12 +67,13 @@ fn tabellen(conn: &Connection) -> Vec<String> {
         .collect()
 }
 
-const NEU: [&str; 5] = [
+const NEU: [&str; 6] = [
     "batch_undo",
     "batch_undo_items",
     "preset_builtin_tombstones",
     "presets",
     "provisional_sidecars",
+    "removed_pending_deletes",
 ];
 
 fn pruefe_002(conn: &Connection) {
