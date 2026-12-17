@@ -167,6 +167,13 @@ CREATE TABLE presets (
   updated_at   INTEGER NOT NULL
 )
 
+table provisional_sidecars
+CREATE TABLE provisional_sidecars (            -- Abschluss-Review R2 catalog 2: Fingerabdruck der zuletzt vorlaeufig uebernommenen .lumen
+  image_id       INTEGER PRIMARY KEY REFERENCES images(id) ON DELETE CASCADE,
+  sidecar_sha256 BLOB NOT NULL CHECK (length(sidecar_sha256) = 32), -- SHA-256 der uebernommenen Datei
+  fingerprint    BLOB NOT NULL CHECK (length(fingerprint) = 32)     -- ihr image.fingerprint (Urteil nach dem Hash, auch nach Batch + Rueckgaengig)
+)
+
 index sqlite_autoindex_catalog_meta_1
 NULL
 

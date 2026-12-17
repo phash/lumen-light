@@ -1141,7 +1141,7 @@ fn sidecar_written_nach_entfernen_still() {
         CatalogEvent::PendingWrites { sidecar } => Some(sidecar.clone()),
         _ => None,
     });
-    let (id, _, _, r): (ImageId, PathBuf, ImageEditState, i64) = auftrag[0].clone();
+    let (id, _, _, r): (ImageId, PathBuf, ImageEditState, EditVersion) = auftrag[0].clone();
     assert_eq!(undo_async(&cat, &mut rest, 2), Ok(1));
     cat.remove_images(vec![id], 3);
     warte(&cat, &mut rest, |e| match e {
@@ -1171,6 +1171,25 @@ fn sidecar_written_nach_entfernen_still() {
 }
 
 // ------------------------------------------------------------ Abschluss-Review R2 catalog
+
+/// (Groesse, mtime) eines Bildes fuer `take_fingerprint`.
+fn groesse_mtime(c: &Connection, id: ImageId) -> (u64, i64) {
+    c.query_row(
+        "SELECT size, mtime_ns FROM images WHERE id = ?1",
+        [id.0],
+        |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?)),
+    )
+    .unwrap()
+}
+
+fn bild_text(c: &Connection, id: ImageId, spalte: &str) -> String {
+    c.query_row(
+        &format!("SELECT {spalte} FROM images WHERE id = ?1"),
+        [id.0],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
 
 /// Review R2 catalog 1 (ABA der Revision): Batch 1 legt Revision 1 an, seine
 /// Datei ist unterwegs; Rueckgaengig loescht die Zeile, Batch 2 legt wieder
@@ -1224,6 +1243,120 @@ fn spaete_meldung_nach_undo_und_neuem_batch_stempelt_nicht() {
         1,
         "Neuversuch des neuen Stands bleibt"
     );
+    ohne_fehler(&rest);
+    cat.shutdown();
+}
+
+/// Bild `a.jpg` mit Inhalts-Hash „ausstehend“ und vorlaeufig uebernommener
+/// `.lumen` (Fingerabdruck `fp`, `None` = der richtige). Liefert Katalog,
+/// Ereignisse, Bild, Foto-Pfad und die Bytes der Datei.
+fn vorlaeufig(
+    t: &TempDir,
+    fp: Option<[u8; 32]>,
+) -> (Catalog, Vec<CatalogEvent>, ImageId, PathBuf, Vec<u8>) {
+    let (cat, mut rest, ids) = katalog_mit(t, &["a.jpg"]);
+    let a = t.0.join("fotos").join("a.jpg");
+    let c = direkt(&t.paths());
+    c.execute(
+        "UPDATE images SET content_sha256 = NULL, hash_state = 'pending' WHERE id = ?1",
+        [ids[0].0],
+    )
+    .unwrap();
+    let mut f = begleit(&a, 0.42, "2099-01-01T00:00:00.000Z");
+    if let Some(fp) = fp {
+        f.image.fingerprint = Fingerprint(fp);
+    }
+    let bytes = schreib_begleit(&a, &f);
+    cat.__check_sidecars(vec![ids[0]]);
+    warte_db(&cat, &mut rest, || {
+        zeile(&c, ids[0]).is_some_and(|(s, _, _, prov)| prov == 1 && s == f.edit_state)
+    });
+    (cat, rest, ids[0], a, bytes)
+}
+
+/// Inhalts-Hash des Bildes fertig (wie der Hash-Job).
+fn hash_fertig(cat: &Catalog, rest: &mut Vec<CatalogEvent>, c: &Connection, id: ImageId) {
+    let (size, mtime) = groesse_mtime(c, id);
+    cat.take_fingerprint(id, size, mtime, sha(&jpeg()));
+    warte_db(cat, rest, || bild_text(c, id, "hash_state") == "done");
+    cat.__writer_barrier();
+}
+
+/// Review R2 catalog 2: fremder vorlaeufiger Stand → Batch (`provisional`
+/// 0) → Hash fertig, Fingerabdruck passt nicht → Rueckgaengig verwirft den
+/// Stand (`mismatch`) statt ihn vorlaeufig zurueckzuholen; kein Neuversuch,
+/// die fremde Datei bleibt unberuehrt.
+#[test]
+fn undo_verwirft_fremden_vorlaeufigen_stand_nach_hash() {
+    let t = TempDir::new("batch-undo-prov-drop");
+    let (cat, mut rest, id, a, bytes) = vorlaeufig(&t, Some([0xab; 32]));
+    let paths = t.paths();
+    let c = direkt(&paths);
+    let p = preset_direkt(&paths, "Look", &look());
+    batch_async(&cat, &mut rest, vec![id], p, 1);
+    assert_eq!(zeile(&c, id).unwrap().3, 0);
+    hash_fertig(&cat, &mut rest, &c, id);
+    assert_eq!(undo_async(&cat, &mut rest, 2), Ok(1));
+    cat.__writer_barrier();
+    assert_eq!(zeile(&c, id), None, "fremder Stand verworfen");
+    assert_eq!(bild_text(&c, id, "sidecar_state"), "mismatch");
+    assert_eq!(zahl(&c, "SELECT count(*) FROM pending_writes"), 0);
+    assert_eq!(std::fs::read(beside_path(&a)).unwrap(), bytes);
+    ohne_fehler(&rest);
+    cat.shutdown();
+}
+
+/// Gegenstueck: Fingerabdruck passt → Rueckgaengig holt den Stand
+/// bestaetigt zurueck (`provisional` 0).
+#[test]
+fn undo_bestaetigt_eigenen_vorlaeufigen_stand_nach_hash() {
+    let t = TempDir::new("batch-undo-prov-ok");
+    let (cat, mut rest, id, _, _) = vorlaeufig(&t, None);
+    let paths = t.paths();
+    let c = direkt(&paths);
+    let vorher = zeile(&c, id).unwrap().0;
+    let p = preset_direkt(&paths, "Look", &look());
+    batch_async(&cat, &mut rest, vec![id], p, 1);
+    hash_fertig(&cat, &mut rest, &c, id);
+    assert_eq!(undo_async(&cat, &mut rest, 2), Ok(1));
+    let (state, _, _, prov) = zeile(&c, id).unwrap();
+    assert_eq!((state, prov), (vorher, 0));
+    assert_eq!(bild_text(&c, id, "sidecar_state"), "ok");
+    ohne_fehler(&rest);
+    cat.shutdown();
+}
+
+/// Rueckgaengig vor dem Hash: der fremde Stand kommt vorlaeufig zurueck, die
+/// App schreibt ihn (Signatur gestempelt). Der Hash danach verwirft ihn
+/// trotzdem (gemerkter Fingerabdruck, nicht die neu geschriebene Datei) und
+/// merkt Lumens eigene Datei zum Loeschen vor.
+#[test]
+fn hash_nach_undo_verwirft_fremden_stand() {
+    let t = TempDir::new("batch-undo-prov-spaet");
+    let (cat, mut rest, id, _, _) = vorlaeufig(&t, Some([0xab; 32]));
+    let paths = t.paths();
+    let c = direkt(&paths);
+    let p = preset_direkt(&paths, "Look", &look());
+    batch_async(&cat, &mut rest, vec![id], p, 1);
+    assert_eq!(undo_async(&cat, &mut rest, 2), Ok(1));
+    assert_eq!(zeile(&c, id).unwrap().3, 1);
+    cat.sidecar_written(
+        id,
+        version(&paths, id),
+        platte(9),
+        "2026-12-15T10:00:00.000Z".into(),
+    );
+    cat.__writer_barrier();
+    rest.clear();
+    hash_fertig(&cat, &mut rest, &c, id);
+    let weg = warte(&cat, &mut rest, |e| match e {
+        CatalogEvent::SidecarObsolete { id, sha256, .. } => Some((*id, *sha256)),
+        _ => None,
+    });
+    assert_eq!(weg, (id, [9u8; 32]));
+    assert_eq!(zeile(&c, id), None);
+    assert_eq!(bild_text(&c, id, "sidecar_state"), "mismatch");
+    assert_eq!(zahl(&c, "SELECT count(*) FROM pending_writes"), 0);
     ohne_fehler(&rest);
     cat.shutdown();
 }

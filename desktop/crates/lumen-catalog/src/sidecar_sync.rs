@@ -488,6 +488,11 @@ pub(crate) fn apply(
             mtime,
             &sig.sha256[..]
         ])?;
+        if provisional {
+            remember_provisional(conn, id, &sig.sha256, fingerprint)?;
+        } else {
+            forget_provisional(conn, id)?;
+        }
         Ok(())
     };
     match &cur.edit {
@@ -523,13 +528,18 @@ pub(crate) fn apply_verdict(
     verdict: HashVerdict,
 ) -> rusqlite::Result<bool> {
     match verdict {
-        HashVerdict::Confirm => Ok(conn
-            .prepare_cached(
-                "UPDATE edits SET provisional = 0
-                 WHERE image_id = ?1 AND provisional = 1 AND sidecar_sha256 = ?2",
-            )?
-            .execute(params![id.0, &sig_sha[..]])?
-            > 0),
+        HashVerdict::Confirm => {
+            let n = conn
+                .prepare_cached(
+                    "UPDATE edits SET provisional = 0
+                     WHERE image_id = ?1 AND provisional = 1 AND sidecar_sha256 = ?2",
+                )?
+                .execute(params![id.0, &sig_sha[..]])?;
+            if n > 0 {
+                forget_provisional(conn, id)?;
+            }
+            Ok(n > 0)
+        }
         HashVerdict::Drop => {
             let n = conn
                 .prepare_cached(
@@ -539,16 +549,129 @@ pub(crate) fn apply_verdict(
             if n == 0 {
                 return Ok(false);
             }
-            // Ruling 19: ein Rueckgaengig-Datensatz mit diesem Bild wird
-            // ungueltig (Anzahlpruefung), auch wenn spaeter wieder eine
-            // Zeile mit Revision 1 entsteht.
-            conn.prepare_cached("DELETE FROM batch_undo_items WHERE image_id = ?1")?
-                .execute([id.0])?;
-            crate::pending::clear(conn, id)?;
-            set_state(conn, id, "mismatch")?;
+            dropped(conn, id)?;
             Ok(true)
         }
     }
+}
+
+/// Folgen von `HashVerdict::Drop`, nachdem die `edits`-Zeile geloescht ist.
+/// Ruling 19: ein Rueckgaengig-Datensatz mit diesem Bild wird ungueltig
+/// (Anzahlpruefung), auch wenn spaeter wieder eine Zeile mit Revision 1
+/// entsteht; Neuversuch und gemerkter Fingerabdruck entfallen,
+/// `sidecar_state = 'mismatch'`.
+pub(crate) fn dropped(conn: &Connection, id: ImageId) -> rusqlite::Result<()> {
+    conn.prepare_cached("DELETE FROM batch_undo_items WHERE image_id = ?1")?
+        .execute([id.0])?;
+    crate::pending::clear(conn, id)?;
+    forget_provisional(conn, id)?;
+    set_state(conn, id, "mismatch")?;
+    Ok(())
+}
+
+// ------------------------------------------------------------ Gemerkter Fingerabdruck
+
+// Abschluss-Review R2 catalog 2: der Fingerabdruck einer vorlaeufig
+// uebernommenen `.lumen` steht nur in der Datei. Ein Batch ueberschreibt sie
+// (und setzt `provisional = 0`); stellt Rueckgaengig den vorlaeufigen Stand
+// wieder her, waere das Urteil sonst verloren und der Neuversuch schriebe
+// den Stand mit dem Fingerabdruck dieses Fotos. Darum merkt der Katalog ihn
+// in `provisional_sidecars` (eine Zeile je Bild, die der letzten
+// vorlaeufigen Uebernahme).
+
+fn remember_provisional(
+    conn: &Connection,
+    id: ImageId,
+    sig_sha: &[u8; 32],
+    fingerprint: &[u8; 32],
+) -> rusqlite::Result<()> {
+    conn.prepare_cached(
+        "INSERT INTO provisional_sidecars (image_id, sidecar_sha256, fingerprint) VALUES (?1, ?2, ?3)
+         ON CONFLICT (image_id) DO UPDATE SET sidecar_sha256 = excluded.sidecar_sha256,
+           fingerprint = excluded.fingerprint",
+    )?
+    .execute(params![id.0, &sig_sha[..], &fingerprint[..]])?;
+    Ok(())
+}
+
+/// Gemerkten Fingerabdruck vergessen (Urteil gefallen bzw. Stand geprueft).
+pub(crate) fn forget_provisional(conn: &Connection, id: ImageId) -> rusqlite::Result<()> {
+    conn.prepare_cached("DELETE FROM provisional_sidecars WHERE image_id = ?1")?
+        .execute([id.0])?;
+    Ok(())
+}
+
+fn blob32(b: Option<Vec<u8>>) -> Option<[u8; 32]> {
+    b.and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+}
+
+/// Urteil aus dem gemerkten Fingerabdruck und dem fertigen Inhalts-Hash;
+/// `None`, solange der Hash fehlt oder nichts gemerkt ist.
+pub(crate) fn stored_verdict(
+    conn: &Connection,
+    id: ImageId,
+) -> rusqlite::Result<Option<HashVerdict>> {
+    let row = conn
+        .prepare_cached(
+            "SELECT i.content_sha256, p.fingerprint FROM images i
+             JOIN provisional_sidecars p ON p.image_id = i.id
+             WHERE i.id = ?1 AND i.hash_state = 'done'",
+        )?
+        .query_row([id.0], |r| Ok(blob32(r.get(0)?).zip(blob32(r.get(1)?))))
+        .optional()?;
+    Ok(row
+        .flatten()
+        .map(|(content, fp)| after_hash(Some(fp), content)))
+}
+
+/// Nach dem Hash (Writer): vorlaeufige Bearbeitung mit gemerktem
+/// Fingerabdruck sofort beurteilen, ohne die Datei zu lesen (sie kann
+/// inzwischen Lumens eigene sein: Batch, Rueckgaengig, Neuversuch).
+/// `None` = nichts vorlaeufig oder nichts gemerkt (dann `Verify` wie N6),
+/// sonst ob sich etwas geaendert hat. Bei `Drop` wird eine von Lumen
+/// geschriebene Datei (Signatur ≠ uebernommene Datei) zum Loeschen
+/// vorgemerkt: sie traegt den Fingerabdruck dieses Fotos, der Abgleich
+/// uebernaehme sie sonst; die fremde Datei selbst bleibt unberuehrt.
+pub(crate) fn judge_provisional(
+    conn: &Connection,
+    id: ImageId,
+    now: i64,
+) -> rusqlite::Result<Option<bool>> {
+    let row: Option<Option<Vec<u8>>> = conn
+        .prepare_cached("SELECT sidecar_sha256 FROM edits WHERE image_id = ?1 AND provisional = 1")?
+        .query_row([id.0], |r| r.get(0))
+        .optional()?;
+    let Some(sig) = row else {
+        return Ok(None);
+    };
+    let taken: Option<Vec<u8>> = conn
+        .prepare_cached("SELECT sidecar_sha256 FROM provisional_sidecars WHERE image_id = ?1")?
+        .query_row([id.0], |r| r.get(0))
+        .optional()?;
+    let Some(taken) = blob32(taken) else {
+        return Ok(None);
+    };
+    let Some(verdict) = stored_verdict(conn, id)? else {
+        return Ok(None);
+    };
+    match verdict {
+        HashVerdict::Confirm => {
+            conn.prepare_cached(
+                "UPDATE edits SET provisional = 0 WHERE image_id = ?1 AND provisional = 1",
+            )?
+            .execute([id.0])?;
+            forget_provisional(conn, id)?;
+        }
+        HashVerdict::Drop => {
+            if let Some(own) = blob32(sig).filter(|s| *s != taken) {
+                crate::pending::mark_delete(conn, id, &own, now)?;
+            }
+            conn.prepare_cached("DELETE FROM edits WHERE image_id = ?1")?
+                .execute([id.0])?;
+            dropped(conn, id)?;
+        }
+    }
+    Ok(Some(true))
 }
 
 /// Signatur der vorlaeufigen Bearbeitung (fuer `Verify` nach dem Hash).

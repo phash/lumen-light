@@ -1786,7 +1786,16 @@ impl Writer {
             .conn
             .as_ref()
             .and_then(|c| sidecar_sync::provisional_sig(c, id).ok().flatten());
-        if let Some(sig_sha) = sig {
+        // Gemerkter Fingerabdruck (Abschluss-Review R2 catalog 2): Urteil
+        // sofort, ohne die Datei zu lesen; sonst `Verify` wie N6. Erst lesend
+        // pruefen, damit nur dieser Fall einen Schreibvorgang kostet.
+        let stored = sig.is_some()
+            && self
+                .conn
+                .as_ref()
+                .is_some_and(|c| matches!(sidecar_sync::stored_verdict(c, id), Ok(Some(_))));
+        let judged = stored && self.judge_provisional(id);
+        if let Some(sig_sha) = sig.filter(|_| !judged) {
             self.jobs.sidecar(SidecarTask::Verify {
                 id,
                 photo: photo.to_path_buf(),
@@ -1796,6 +1805,34 @@ impl Writer {
         }
         if let Some(orphan) = self.jobs.take_orphan(&sha) {
             self.jobs.sidecar(SidecarTask::Orphans(vec![orphan]));
+        }
+    }
+
+    /// Vorlaeufige Bearbeitung mit gemerktem Fingerabdruck beurteilen
+    /// (`sidecar_sync::judge_provisional`); `false` = nichts gemerkt, die
+    /// Datei muss `Verify` pruefen. Eine vorgemerkte Loeschung (Lumens eigene
+    /// Datei des verworfenen Stands) geht gleich als `SidecarObsolete` raus.
+    fn judge_provisional(&mut self, id: ImageId) -> bool {
+        let r = self.write(|c, f| {
+            check_fault(f)?;
+            let tx = c.unchecked_transaction()?;
+            let r = sidecar_sync::judge_provisional(&tx, id, now_ms())?;
+            tx.commit()?;
+            Ok(r)
+        });
+        match r {
+            Ok(Some(changed)) => {
+                if changed {
+                    self.sink.send(CatalogEvent::ImagesChanged(vec![id]));
+                    self.retry_pending(&Scope::Images(HashSet::from([id])));
+                }
+                true
+            }
+            Ok(None) => false,
+            Err(msg) => {
+                self.sink.send(CatalogEvent::Error(msg));
+                true
+            }
         }
     }
 

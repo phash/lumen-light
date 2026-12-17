@@ -1,6 +1,7 @@
 -- Migration 2 (N7): Spec N7 "Datenmodell", Abweichung (Plan Task 10): batch_undo_items.prev_hash und
 -- new_sidecar_sha256 als BLOB(32) wie edits.edit_hash; presets.id mit AUTOINCREMENT wie N6 A66 (nie
--- wiederverwendet, Fix-Runde Task 10).
+-- wiederverwendet, Fix-Runde Task 10); pending_deletes (Fix-Runde Task 11) und provisional_sidecars
+-- (Abschluss-Review R2 catalog 2) zusaetzlich.
 CREATE TABLE presets (
   id           INTEGER PRIMARY KEY AUTOINCREMENT,
   name         TEXT    NOT NULL UNIQUE,          -- getrimmt, 1..80 Zeichen, exakter Vergleich (BINARY)
@@ -36,4 +37,9 @@ CREATE TABLE pending_deletes (                 -- N7 Task 11: vom Batch geschrie
   image_id   INTEGER PRIMARY KEY REFERENCES images(id) ON DELETE CASCADE,
   sha256     BLOB NOT NULL CHECK (length(sha256) = 32), -- nur loeschen (und nie uebernehmen), solange die Datei diese SHA-256 hat
   created_at INTEGER NOT NULL
+);
+CREATE TABLE provisional_sidecars (            -- Abschluss-Review R2 catalog 2: Fingerabdruck der zuletzt vorlaeufig uebernommenen .lumen
+  image_id       INTEGER PRIMARY KEY REFERENCES images(id) ON DELETE CASCADE,
+  sidecar_sha256 BLOB NOT NULL CHECK (length(sidecar_sha256) = 32), -- SHA-256 der uebernommenen Datei
+  fingerprint    BLOB NOT NULL CHECK (length(fingerprint) = 32)     -- ihr image.fingerprint (Urteil nach dem Hash, auch nach Batch + Rueckgaengig)
 );

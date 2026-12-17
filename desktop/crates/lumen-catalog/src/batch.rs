@@ -26,7 +26,11 @@
 //!   `pending_writes`), Bild ohne vorherigen Stand: Zeile weg, offenes
 //!   `pending_writes('sidecar')` verworfen, die vom Batch geschriebene
 //!   `.lumen` (`new_sidecar_sha256`) zum Loeschen gemeldet. Bewertung, Label,
-//!   Markierung und XMP bleiben unberuehrt.
+//!   Markierung und XMP bleiben unberuehrt. Ein vorlaeufiger vorheriger
+//!   Stand (`prev_prov = 1`) bekommt bei fertigem Inhalts-Hash sofort sein
+//!   Urteil aus dem gemerkten Fingerabdruck (`provisional_sidecars`,
+//!   Abschluss-Review R2 catalog 2): bestaetigt → `provisional = 0`,
+//!   verworfen → wie ohne vorherigen Stand plus `mismatch`.
 
 use std::collections::{HashMap, HashSet};
 
@@ -44,6 +48,7 @@ use crate::edit_hash::edit_hash;
 use crate::ids::ImageId;
 use crate::pending;
 use crate::presets::{self, PresetBodyState, PresetId};
+use crate::sidecar_sync::{self, HashVerdict};
 use crate::{CORRUPT_TEXT, DISK_FULL_TEXT};
 
 /// IDs je Lese-Statement (≤ 500 Parameter, N6-Muster).
@@ -454,42 +459,56 @@ pub fn undo_batch(tx: &Connection, now: i64) -> Result<UndoOutcome, UndoError> {
     };
     let mut out = UndoOutcome::default();
     for item in items {
-        match item.prev_state {
-            Some(prev) => {
+        // Vorlaeufiger Stand (Abschluss-Review R2 catalog 2): ist der
+        // Inhalts-Hash inzwischen fertig, ist das Urteil faellig, sonst ginge
+        // es verloren (der Hash meldet sich nicht noch einmal). Gemerkter
+        // Fingerabdruck → bestaetigt (`provisional = 0`) bzw. verworfen
+        // (wie ohne vorherigen Stand, dazu `mismatch`). Ohne Hash bleibt er
+        // vorlaeufig; `after_hash` urteilt spaeter.
+        let verdict = match item.prev_prov {
+            Some(1) => sidecar_sync::stored_verdict(tx, item.id)?,
+            _ => None,
+        };
+        match (item.prev_state, verdict) {
+            (Some(_), Some(HashVerdict::Drop)) => {
+                clear_item(
+                    tx,
+                    item.id,
+                    item.new_sidecar_sha256.as_deref(),
+                    now,
+                    &mut out,
+                )?;
+                sidecar_sync::dropped(tx, item.id)?;
+            }
+            (Some(prev), verdict) => {
+                let prov = match verdict {
+                    Some(HashVerdict::Confirm) => {
+                        sidecar_sync::forget_provisional(tx, item.id)?;
+                        0
+                    }
+                    _ => item.prev_prov.unwrap_or(0),
+                };
                 let n = tx
                     .prepare_cached(
                         "UPDATE edits SET state_json = ?2, edit_hash = ?3, provisional = ?4,
                            revision = revision + 1, updated_at = ?5
                          WHERE image_id = ?1",
                     )?
-                    .execute(params![
-                        item.id.0,
-                        prev,
-                        item.prev_hash,
-                        item.prev_prov.unwrap_or(0),
-                        now
-                    ])?;
+                    .execute(params![item.id.0, prev, item.prev_hash, prov, now])?;
                 if n != 1 {
                     return Err(UndoError::Stale);
                 }
                 pending::mark(tx, item.id, now)?;
                 out.restored.push(item.id);
             }
-            None => {
-                tx.prepare_cached("DELETE FROM edits WHERE image_id = ?1")?
-                    .execute([item.id.0])?;
-                pending::clear(tx, item.id)?;
-                if let Some(sha) = item
-                    .new_sidecar_sha256
-                    .as_deref()
-                    .and_then(|s| <[u8; 32]>::try_from(s).ok())
-                {
-                    // Dauerhaft vorgemerkt (Review Fix-Runde 1): die App
-                    // loescht spaeter, auch nach einem Absturz.
-                    pending::mark_delete(tx, item.id, &sha, now)?;
-                    out.sidecars_to_delete.push((item.id, sha));
-                }
-                out.cleared.push(item.id);
+            (None, _) => {
+                clear_item(
+                    tx,
+                    item.id,
+                    item.new_sidecar_sha256.as_deref(),
+                    now,
+                    &mut out,
+                )?;
             }
         }
     }
@@ -497,6 +516,28 @@ pub fn undo_batch(tx: &Connection, now: i64) -> Result<UndoOutcome, UndoError> {
     // des Bildes; hier faellt ohnehin der ganze Datensatz.
     delete_record(tx)?;
     Ok(out)
+}
+
+/// Bild zurueck auf „kein Edit“: Zeile weg, offenes `pending_writes`
+/// verworfen, die vom Batch geschriebene `.lumen` (`new_sidecar_sha256`)
+/// dauerhaft zum Loeschen vorgemerkt (Review Fix-Runde 1: die App loescht
+/// spaeter, auch nach einem Absturz).
+fn clear_item(
+    tx: &Connection,
+    id: ImageId,
+    new_sidecar_sha256: Option<&[u8]>,
+    now: i64,
+    out: &mut UndoOutcome,
+) -> rusqlite::Result<()> {
+    tx.prepare_cached("DELETE FROM edits WHERE image_id = ?1")?
+        .execute([id.0])?;
+    pending::clear(tx, id)?;
+    if let Some(sha) = new_sidecar_sha256.and_then(|s| <[u8; 32]>::try_from(s).ok()) {
+        pending::mark_delete(tx, id, &sha, now)?;
+        out.sidecars_to_delete.push((id, sha));
+    }
+    out.cleared.push(id);
+    Ok(())
 }
 
 /// Begleitdatei geschrieben (Ruling 10b): passt `revision` zu einem Bild des
