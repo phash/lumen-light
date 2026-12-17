@@ -1048,6 +1048,43 @@ fn overlay_fehler_zeigt_kein_altes_overlay() {
     assert_eq!(t.overlays(RenderSlot::Loupe(0)), 1, "Pass gescheitert");
     assert_eq!(t.l.a().__loupe_sharpness_drawn(), [false, false]);
     assert!(t.l.a().__overlay_texture(RenderSlot::Loupe(0)).is_none());
+    // Abschluss-Review R1 (app-loupe 14): OOM im Overlay-Pass schaltet das
+    // Vorab-Entwickeln ab wie beim Develop.
+    let z = t.l.a().loupe_counters();
+    assert_eq!((z.shown_oom, z.prefetch_disabled_oom), (1, 1));
+    assert!(t.l.a().loupe().is_some_and(|v| v.prefetch_off));
+}
+
+/// Abschluss-Review R1 (app-loupe 14): OOM im Overlay-Pass eines Nachbarn
+/// schaltet das Vorab-Entwickeln ab (Nachbarn frei, nur noch das aktuelle
+/// Bild).
+#[test]
+fn overlay_oom_beim_nachbarn_schaltet_vorab_ab() {
+    let mut t = lupe(9);
+    t.ansicht(cmd::LOUPE_SHARPNESS_SET_EDGES);
+    t.oeffne(5);
+    t.edit(5, None);
+    t.proxy(5);
+    t.edit(6, None);
+    t.proxy(6);
+    t.full(5);
+    t.warte_messung(5);
+    t.l.warte("Nachbar 6 vorab entwickelt", |l| {
+        l.a()
+            .loupe()
+            .and_then(|v| v.image(6))
+            .is_some_and(|i| i.live)
+    });
+    t.l.laufen(2);
+    assert!(t.l.a().loupe().is_some_and(|v| !v.prefetch_off));
+    t.l.render.script_target_oom();
+    t.full(6);
+    // Messung von 6, dann sein Overlay im Vorab-Frame (scheitert).
+    t.l.warte("Vorab-Entwickeln aus", |l| {
+        l.a().loupe().is_some_and(|v| v.prefetch_off)
+    });
+    let z = t.l.a().loupe_counters();
+    assert_eq!((z.shown_oom, z.prefetch_disabled_oom), (0, 1));
 }
 
 /// Abschluss-Review R1 (app-loupe 11 und 15): wartende Auftraege fuer Bilder,

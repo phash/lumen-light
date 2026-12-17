@@ -2516,7 +2516,7 @@ impl<R: Renderer> LumenApp<R> {
         key: OverlayKey,
         p: &DevelopParams,
         map: &Arc<lumen_gpu::SharpnessMap>,
-    ) {
+    ) -> bool {
         let r = renderer.render_overlay_slot(i.slot, map, p, key.mode);
         if let Err(e) = &r {
             // Kein altes Overlay (alte Darstellung/Geometrie) ueber dem Bild.
@@ -2525,6 +2525,20 @@ impl<R: Renderer> LumenApp<R> {
         }
         i.sharp.overlay_err = r.is_err();
         i.sharp.overlay = Some(key);
+        r.err().is_some_and(|e| e.oom)
+    }
+
+    /// Grafikspeicher voll beim Overlay-Pass (Abschluss-Review R1): wie beim
+    /// Develop schaltet das Vorab-Entwickeln ab (Spec „Vorab laden …“);
+    /// `angezeigt` = aktuelles Bild bzw. Kachel (zaehlt als `shown_oom`).
+    /// Kein neuer Versuch fuer das Overlay selbst (`overlay_err` bleibt).
+    fn loupe_overlay_oom(&mut self, angezeigt: bool) {
+        if angezeigt {
+            self.loupe_counters.shown_oom += 1;
+        }
+        if self.loupe.as_ref().is_some_and(|v| !v.prefetch_off) {
+            self.loupe_prefetch_disable();
+        }
     }
 
     /// Overlay des aktuellen Lupenbildes (auch im Zoom ueber dem Basisbild).
@@ -2539,8 +2553,12 @@ impl<R: Renderer> LumenApp<R> {
         if !self.overlay_due(&v.img, &key) {
             return;
         }
-        if let Some(v) = self.loupe.as_mut() {
-            Self::overlay_render(&mut self.renderer, &mut v.img, key, &p, &map);
+        let oom = self
+            .loupe
+            .as_mut()
+            .is_some_and(|v| Self::overlay_render(&mut self.renderer, &mut v.img, key, &p, &map));
+        if oom {
+            self.loupe_overlay_oom(true);
         }
     }
 
@@ -2586,6 +2604,9 @@ impl<R: Renderer> LumenApp<R> {
         }
         v.zoom_sharp.mask_err = r.is_err();
         v.zoom_sharp.overlay = Some(key);
+        if r.err().is_some_and(|e| e.oom) {
+            self.loupe_overlay_oom(true);
+        }
     }
 
     /// Wartet ein Nachbar auf sein Overlay?
@@ -2635,8 +2656,14 @@ impl<R: Renderer> LumenApp<R> {
         let Some((k, key, p, map)) = it.next() else {
             return false;
         };
-        if let Some(n) = self.loupe.as_mut().and_then(|v| v.neighbors[k].as_mut()) {
-            Self::overlay_render(&mut self.renderer, n, key, &p, &map);
+        let oom = self
+            .loupe
+            .as_mut()
+            .and_then(|v| v.neighbors[k].as_mut())
+            .is_some_and(|n| Self::overlay_render(&mut self.renderer, n, key, &p, &map));
+        if oom {
+            self.loupe_overlay_oom(false);
+            return false;
         }
         it.next().is_some()
     }
@@ -2656,8 +2683,11 @@ impl<R: Renderer> LumenApp<R> {
             if !self.overlay_due(i, &key) {
                 continue;
             }
-            if let Some(c) = self.compare.as_mut() {
-                Self::overlay_render(&mut self.renderer, &mut c.images[k], key, &p, &map);
+            let oom = self.compare.as_mut().is_some_and(|c| {
+                Self::overlay_render(&mut self.renderer, &mut c.images[k], key, &p, &map)
+            });
+            if oom {
+                self.loupe_counters.shown_oom += 1;
             }
         }
     }
