@@ -1187,3 +1187,45 @@ fn neuaufbau_nach_fenstergroesse_nur_einmal() {
     assert_eq!(t.l.a().loupe_counters().session_full_restored, 1);
     assert_eq!(editor_jobs(&t.l), vorher + 1, "genau ein Neuaufbau");
 }
+
+/// Review R2 app-loupe, Finding 2: ein aus dem Katalog entferntes
+/// Editor-Bild hat keine Lupe 1:1 mehr (die Zeile kommt nie wieder).
+#[test]
+fn entferntes_bild_aus() {
+    let mut t = aufbau("r2-entfernt-aus", 2, true);
+    t.l.oeffne_editor(1);
+    t.l.laufen(2);
+    assert!(t.eintrag().enabled);
+    t.l.fake.push(CatalogEvent::ImagesRemoved(vec![ImageId(1)]));
+    t.l.laufen(3);
+    assert_eq!(t.l.a().view(), MainView::Editor, "Editor bleibt offen");
+    t.zoom_auf(1.0);
+    let e = t.eintrag();
+    assert!(!e.enabled, "entfernt: aus");
+    assert_eq!(e.hover.as_deref(), Some(strings::LOUPE_1TO1_CATALOG_ONLY));
+    assert!(t.l.aus(ids::EDITOR_LOUPE_1TO1));
+    assert_eq!(t.l.app().dispatch(cmd::VIEW_LOUPE_1TO1), None);
+    t.l.laufen(2);
+    assert!(!t.lupe_offen());
+}
+
+/// Review R2 app-loupe, Finding 2: wird das Bild einer eigenen Liste bei
+/// offener Lupe entfernt, schliesst sie (zurueck in den Editor) statt leer
+/// stehen zu bleiben.
+#[test]
+fn entferntes_bild_schliesst_eigene_liste() {
+    let mut t = aufbau("r2-entfernt-liste", 3, true);
+    t.l.oeffne_editor(1);
+    t.l.laufen(2);
+    t.l.antworte_query(vec![ImageId(2), ImageId(3)]);
+    t.l.laufen(2);
+    t.l.app().dispatch(cmd::VIEW_LOUPE_1TO1);
+    t.l.laufen(2);
+    assert!(t.lupe_offen());
+    assert_eq!(t.l.text(ids::LOUPE_POSITION), "1 / 1");
+    t.l.fake.push(CatalogEvent::ImagesRemoved(vec![ImageId(1)]));
+    t.l.laufen(3);
+    assert!(!t.lupe_offen(), "eigene Liste ohne Bild schliesst");
+    assert_eq!(t.l.a().view(), MainView::Editor);
+    fokus_auf_viewport(&mut t.l, "entfernt");
+}

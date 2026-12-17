@@ -7886,6 +7886,11 @@ impl<R: Renderer> LumenApp<R> {
     /// Ausschnitts in Ausgabe-UV. Im Crop-Modus zeigt der Viewport den
     /// Identitaets-Crop: Anzeige-UV -> Ausgabe-UV ueber das Crop-Rechteck in
     /// Anzeige-UV (`crop_display_rect`).
+        // Aus dem Katalog entfernt: die Sitzung behaelt ihre ID, eine Zeile
+        // kommt nie mehr (Review R2 app-loupe, Finding 2).
+        if self.library.is_removed(id) {
+            return Err(Some(strings::LOUPE_1TO1_CATALOG_ONLY));
+        }
     fn editor_visible_anchor(&self) -> lumen_core::library::zoom::ZoomAnchor {
         use lumen_core::library::zoom::{CENTER_ANCHOR, ZoomAnchor};
         let (Some(platz), Some(bild)) = (self.viewport_rect, self.image_rect) else {

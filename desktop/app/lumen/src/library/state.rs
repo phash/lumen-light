@@ -674,6 +674,12 @@ impl<T> LibraryState<T> {
         self.now = now;
     }
 
+    /// Wurde `id` in dieser Katalog-Sitzung aus dem Katalog entfernt
+    /// (`ImagesRemoved`)?
+    pub fn is_removed(&self, id: ImageId) -> bool {
+        self.removed.contains(&id)
+    }
+
     pub fn index_of(&self, id: ImageId) -> Option<usize> {
         self.index.get(&id).copied()
     }

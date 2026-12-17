@@ -1031,6 +1031,18 @@ impl<R: Renderer> LumenApp<R> {
         self.loupe_decode_events(ctx);
         self.loupe_cache_thumbs(ctx);
         self.loupe_zoom_tick();
+        // Eigene Liste (Task 15): ihr Bild wurde aus dem Katalog entfernt.
+        // Eine Zeile kommt nie mehr; ohne Schliessen bliebe die Lupe leer
+        // und weckte alle 50 ms (Review R2 app-loupe, Finding 2).
+        if fest
+            && self
+                .loupe_ids
+                .iter()
+                .any(|i| self.library.is_removed(ImageId(*i)))
+        {
+            self.close_loupe(false);
+            return;
+        }
         let eigener = self.loupe_render();
         // Overlay des aktuellen Bildes und der Kachel nur bei Bedarf.
         self.loupe_overlay_current();
