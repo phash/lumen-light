@@ -160,10 +160,34 @@ fn pooled_size(w: u32, h: u32, long: u32) -> [u32; 2] {
     }
 }
 
+std::thread_local! {
+    /// Testhaken `__with_threads`: Thread-Zahl dieses (aufrufenden) Threads.
+    static THREADS_OVERRIDE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
 fn threads() -> usize {
+    if let Some(n) = THREADS_OVERRIDE.with(std::cell::Cell::get) {
+        return n.max(1);
+    }
     std::thread::available_parallelism()
         .map(std::num::NonZero::get)
         .unwrap_or(4)
+}
+
+/// Nur Tests (Abschluss-Review R1 gpu-raw): `measure`/`measure_tile`
+/// rechnen in `f` mit `n` Threads statt `available_parallelism`. Gilt nur
+/// fuer den aufrufenden Thread (keine prozessweite Einstellung, parallele
+/// Tests stoeren sich nicht).
+#[doc(hidden)]
+pub fn __with_threads<R>(n: usize, f: impl FnOnce() -> R) -> R {
+    struct Zurueck(Option<usize>);
+    impl Drop for Zurueck {
+        fn drop(&mut self) {
+            THREADS_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let _zurueck = Zurueck(THREADS_OVERRIDE.with(|c| c.replace(Some(n))));
+    f()
 }
 
 /// Lineares Y der Zeile `y` (an der Quelle geklemmt), Spalten `x0..x0 +

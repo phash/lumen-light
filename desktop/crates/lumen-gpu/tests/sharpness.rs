@@ -367,26 +367,101 @@ fn sobel_noise_gain_stimmt() {
 
 #[test]
 fn linear_nicht_srgb() {
-    // Dunkel: 0,02 -> 0,04 (Klasse 1, sigma 0,002); hell: 0,5 -> 0,6
-    // (Klasse 5/6, sigma 0,01): gleicher linearer Kontrast/sigma = 10.
+    // Dunkel: 0,02 -> 0,034 (Klasse 1, sigma 0,002); hell: 0,5 -> 0,57
+    // (Klasse 5/6, sigma 0,01): gleicher linearer Kontrast/sigma = 7. Sobel
+    // 4 x 7 sigma gegen T = 7 x 2,27 sigma -> Verhaeltnis ~1,76, also nicht
+    // gesaettigt (Abschluss-Review R1 gpu-raw: vorher Kontrast 10, beide 255
+    // und nur `>= EDGE_MIN` geprueft; eine Messung in sRGB bestand auch).
     let mut sig = [0.01f32; NOISE_CLASSES];
     sig[..3].fill(0.002);
     let mut rng = Rng::new(0x11);
     let img = grau(1024, 512, |x, _| {
         let (v, s) = match x {
             0..256 => (0.02, 0.002),
-            256..512 => (0.04, 0.002),
+            256..512 => (0.034, 0.002),
             512..768 => (0.5, 0.01),
-            _ => (0.6, 0.01),
+            _ => (0.57, 0.01),
         };
         v + s * rng.gauss()
     });
     let m = measure(&img, &modell(sig, 1024), 1024);
+    let mut median = Vec::new();
     for kante in [256u32, 768] {
-        for y in 0..512 {
-            let da = (kante - 1..=kante).any(|x| wert(&m, x, y) >= EDGE_MIN);
-            assert!(da, "Kante {kante}, Zeile {y}: kein Kantenwert");
+        let mut staerke: Vec<u8> = (0..512)
+            .map(|y| {
+                (kante - 1..=kante)
+                    .map(|x| wert(&m, x, y))
+                    .max()
+                    .unwrap_or(0)
+            })
+            .collect();
+        for (y, v) in staerke.iter().enumerate() {
+            assert!(*v >= EDGE_MIN, "Kante {kante}, Zeile {y}: kein Kantenwert");
         }
+        staerke.sort_unstable();
+        median.push(staerke[staerke.len() / 2]);
+    }
+    let (dunkel, hell) = (median[0], median[1]);
+    eprintln!("Kantenstaerke Median dunkel {dunkel}, hell {hell}");
+    assert!(
+        dunkel < 255 && hell < 255,
+        "gesaettigt: dunkel {dunkel}, hell {hell}"
+    );
+    assert!(
+        dunkel.abs_diff(hell) <= 10,
+        "gleicher linearer Kontrast, ungleiche Staerke: dunkel {dunkel}, hell {hell}"
+    );
+}
+
+/// Abschluss-Review R1 gpu-raw (Finding 4): `measure` und `measure_tile`
+/// haengen nicht von der Thread-Zahl ab (Streifengrenzen beim Pooling, beim
+/// Rand und in der Heatmap), bitgleich fuer 1, 2, 3, 5, 7 und 16 Threads.
+#[test]
+fn messung_unabhaengig_von_threads() {
+    // Rechtecke mit Rauschen; Hoehe kein Vielfaches von HEAT_BLOCK_PX und
+    // Pooling mit ungeradem Faktor, damit Streifen mitten in gepoolten
+    // Zeilen enden.
+    let (w, h) = (700u32, 650u32);
+    let mut rng = Rng::new(0x7a11);
+    let rechtecke: Vec<[u32; 4]> = (0..30)
+        .map(|_| {
+            let x = (rng.next_u64() % u64::from(w)) as u32;
+            let y = (rng.next_u64() % u64::from(h)) as u32;
+            [
+                x,
+                y,
+                5 + (rng.next_u64() % 120) as u32,
+                1 + (rng.next_u64() % 90) as u32,
+            ]
+        })
+        .collect();
+    let img = grau(w, h, |x, y| {
+        let innen = rechtecke
+            .iter()
+            .filter(|r| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3])
+            .count();
+        0.15 + 0.12 * innen as f32 + 0.004 * rng.gauss()
+    });
+    let noise = modell([0.004; NOISE_CLASSES], w);
+    let fenster = [33, 61, 311, 257];
+    let bits = |m: &SharpnessMap| m.heat.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    let (ref_m, ref_t) = lumen_gpu::sharpness::__with_threads(1, || {
+        (
+            measure(&img, &noise, 233),
+            measure_tile(&img, fenster, &Thresholds::from_noise(&noise, w)),
+        )
+    });
+    assert_eq!(ref_m.edges_size, [233, 216], "gepoolt");
+    for n in [2usize, 3, 5, 7, 16] {
+        let (m, t) = lumen_gpu::sharpness::__with_threads(n, || {
+            (
+                measure(&img, &noise, 233),
+                measure_tile(&img, fenster, &Thresholds::from_noise(&noise, w)),
+            )
+        });
+        assert!(m.edges == ref_m.edges, "{n} Threads: Kanten anders");
+        assert_eq!(bits(&m), bits(&ref_m), "{n} Threads: Heatmap anders");
+        assert!(t == ref_t, "{n} Threads: Kachel anders");
     }
 }
 
