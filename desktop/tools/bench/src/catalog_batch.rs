@@ -3,7 +3,8 @@
 //!
 //! Je Wiederholung ein frischer synthetischer Katalog (Schema wie die App,
 //! `lumen_catalog::db::open_db`) unter `LUMEN_BENCH_DATA/catalog-batch-<pid>`
-//! (lokale SSD, nie tmpfs) mit 1 000 Bildern ohne Bearbeitung und den
+//! (lokale SSD; tmpfs/ramfs laut mountinfo = FEHLER, der Ordner wird auch
+//! nach einem Fehler geloescht) mit 1 000 Bildern ohne Bearbeitung und den
 //! Default-Presets (`seed_defaults`). Gemessen wird die Transaktion des
 //! Writers: `BEGIN IMMEDIATE` + `lumen_catalog::batch::apply_batch` (alle
 //! 1 000 Bilder, erstes Default-Preset, Gruppen Default) + `COMMIT`,
@@ -145,6 +146,64 @@ fn katalog(dir: &Path, n: usize) -> Result<(Connection, Vec<ImageId>, presets::P
     Ok((conn, ids, preset))
 }
 
+/// Loescht den Ordner beim Verlassen, auch nach Fehler oder Panik.
+struct Wegraeumen<'a>(&'a Path);
+
+impl Drop for Wegraeumen<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(self.0);
+    }
+}
+
+/// Fuehrt `f` auf `dir` aus und raeumt `dir` danach immer weg (sonst blieb
+/// nach jedem roten Lauf ein `catalog-batch-<pid>` liegen, Abschluss-Review
+/// R2 tooling).
+fn im_ordner<T>(dir: &Path, f: impl FnOnce(&Path) -> Result<T, String>) -> Result<T, String> {
+    let _weg = Wegraeumen(dir);
+    f(dir)
+}
+
+/// RAM-Dateisysteme: das Gate maesse dort den Speicher statt der SSD.
+const RAM_FS: &[&str] = &["tmpfs", "ramfs"];
+
+/// Fehler, wenn `path` laut `mountinfo` (Linux `/proc/self/mountinfo`,
+/// laengster passender Einhaengepunkt) auf einem RAM-Dateisystem liegt.
+/// `None` (kein mountinfo, Windows/macOS) prueft nichts.
+fn nicht_im_ram(path: &Path, mountinfo: Option<&str>) -> Result<(), String> {
+    let Some(text) = mountinfo else {
+        return Ok(());
+    };
+    let eintraege = lumen_catalog::volumes::parse_mountinfo(text);
+    let mut best: Option<&lumen_catalog::volumes::MountEntry> = None;
+    for e in &eintraege {
+        if !path.starts_with(&e.mount_point) {
+            continue;
+        }
+        let len = e.mount_point.components().count();
+        if best.is_none_or(|b| len >= b.mount_point.components().count()) {
+            best = Some(e);
+        }
+    }
+    match best {
+        Some(e) if RAM_FS.contains(&e.fs_type.as_str()) => Err(format!(
+            "{} liegt auf {} ({}): misst RAM statt SSD, anderen LUMEN_BENCH_DATA waehlen",
+            path.display(),
+            e.fs_type,
+            e.mount_point.display()
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// `mountinfo` des Prozesses (nur Linux).
+fn mountinfo() -> Option<String> {
+    if cfg!(target_os = "linux") {
+        std::fs::read_to_string("/proc/self/mountinfo").ok()
+    } else {
+        None
+    }
+}
+
 /// Eine Wiederholung: frischer Katalog, Transaktion gemessen; Rueckgabe
 /// (ms, angewandt, `pending_writes`-Zeilen).
 fn einmal(dir: &Path) -> Result<(f64, usize, i64), String> {
@@ -169,11 +228,15 @@ fn einmal(dir: &Path) -> Result<(f64, usize, i64), String> {
 
 fn messen(base: &Path, runs: usize) -> Result<(f64, Value), String> {
     let dir = base.join(format!("catalog-batch-{}", std::process::id()));
-    let (warm, _, _) = einmal(&dir)?;
+    im_ordner(&dir, |dir| messen_in(dir, runs))
+}
+
+fn messen_in(dir: &Path, runs: usize) -> Result<(f64, Value), String> {
+    let (warm, _, _) = einmal(dir)?;
     let mut werte = Vec::new();
     let mut laeufe = Vec::new();
     for i in 0..runs {
-        let (ms, applied, pending) = einmal(&dir)?;
+        let (ms, applied, pending) = einmal(dir)?;
         if applied != IMAGES || pending < IMAGES as i64 {
             return Err(format!(
                 "Lauf {}: {applied} angewandt, {pending} pending_writes (Soll {IMAGES})",
@@ -201,6 +264,10 @@ pub fn run(a: &BatchArgs, host: Value) -> ExitCode {
     let base: Result<PathBuf, String> = bench_data_dir();
     let r = base.and_then(|b| {
         std::fs::create_dir_all(&b).map_err(|e| format!("{}: {e}", b.display()))?;
+        let b = b
+            .canonicalize()
+            .map_err(|e| format!("{}: {e}", b.display()))?;
+        nicht_im_ram(&b, mountinfo().as_deref())?;
         messen(&b, a.runs)
     });
     let report = check(r.as_ref().map(|(m, _)| *m).map_err(String::as_str), a.gate);
@@ -266,6 +333,48 @@ mod tests {
             r.failures,
             vec!["FEHLER batch_apply_1000_ms fehlt (kaputt)"]
         );
+    }
+
+    /// Abschluss-Review R2 tooling: der Bench-Ordner verschwindet auch,
+    /// wenn die Messung mit Fehler endet (sonst bleibt je rotem tb-ci-Lauf
+    /// ein `catalog-batch-<pid>` auf der geteilten Platte).
+    #[test]
+    fn ordner_weg_auch_bei_fehler() {
+        let dir =
+            std::env::temp_dir().join(format!("lumen-bench-batch-weg-{}", std::process::id()));
+        let r: Result<(), String> = im_ordner(&dir, |d| {
+            std::fs::create_dir_all(d.join("data")).unwrap();
+            std::fs::write(d.join("data").join("catalog.sqlite"), b"x").unwrap();
+            Err("kaputt".into())
+        });
+        assert_eq!(r, Err("kaputt".to_string()));
+        assert!(!dir.exists(), "{}", dir.display());
+        let ok = im_ordner(&dir, |d| {
+            std::fs::create_dir_all(d).unwrap();
+            Ok(7)
+        });
+        assert_eq!(ok, Ok(7));
+        assert!(!dir.exists(), "{}", dir.display());
+    }
+
+    /// Abschluss-Review R2 tooling: liegt `LUMEN_BENCH_DATA` auf tmpfs
+    /// (laengster passender Einhaengepunkt laut mountinfo), misst das Gate
+    /// den RAM statt der SSD -> FEHLER.
+    #[test]
+    fn tmpfs_wird_abgelehnt() {
+        let mi = "\
+22 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw
+30 22 0:27 / /tmp rw,nosuid shared:5 - tmpfs tmpfs rw
+31 22 259:3 / /home rw,relatime shared:6 - btrfs /dev/nvme0n1p3 rw
+32 31 0:40 / /home/u/ram rw shared:7 - ramfs none rw
+";
+        let e = nicht_im_ram(Path::new("/tmp/lumen-bench-data"), Some(mi)).unwrap_err();
+        assert!(e.contains("tmpfs"), "{e}");
+        assert!(nicht_im_ram(Path::new("/home/u/ram/x"), Some(mi)).is_err());
+        assert!(nicht_im_ram(Path::new("/home/u/work/lumen-bench-data"), Some(mi)).is_ok());
+        assert!(nicht_im_ram(Path::new("/srv/tmpx"), Some(mi)).is_ok());
+        // Ohne mountinfo (Windows, macOS) keine Pruefung.
+        assert!(nicht_im_ram(Path::new("/tmp/x"), None).is_ok());
     }
 
     /// Kleiner Katalog: alle Bilder angewandt, je Bild eine `pending_writes`-Zeile.
