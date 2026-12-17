@@ -158,6 +158,15 @@ impl MenuModel {
         self
     }
 
+    /// Haekchen-Eintrag ohne eigene Test-ID (Umschalter, dessen Test-ID
+    /// schon ein anderes Bedienelement traegt, z. B. Auto-Weiter).
+    pub fn with_toggle(mut self, id: &str, on: bool) -> Self {
+        for e in self.menus.iter_mut().flatten().filter(|e| e.id == id) {
+            e.checked = Some(on);
+        }
+        self
+    }
+
     /// Macht den Eintrag `id` zum Radio-Eintrag, `on` = gewaehlt (Zustand
     /// der App, nicht des Befehlsbusses).
     pub fn with_radio(mut self, id: &str, on: bool) -> Self {

@@ -463,7 +463,10 @@ fn menue_pfade() {
             cmd::LIBRARY_REMOVE_SELECTED,
             cmd::LIBRARY_REBUILD_THUMBS,
             cmd::PRESETS_BATCH_APPLY,
-            cmd::LIBRARY_TOGGLE_XMP_WRITE
+            cmd::LIBRARY_TOGGLE_XMP_WRITE,
+            // Abschluss-Review R1: Auto-Weiter als Haekchen (Spec
+            // „Tastenbelegung“, Menue-only-Umschalter).
+            cmd::LIBRARY_AUTO_ADVANCE
         ]
     );
     assert_eq!(

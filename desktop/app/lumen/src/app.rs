@@ -7486,6 +7486,10 @@ impl<R: Renderer> LumenApp<R> {
             self.settings.import.xmp_write,
             ids::SETTINGS_XMP_WRITE,
         )
+        .with_toggle(
+            cmd::LIBRARY_AUTO_ADVANCE,
+            self.settings.library.auto_advance,
+        )
         .with_radio(
             cmd::LOUPE_SHARPNESS_SET_OFF,
             self.sharpness == crate::loupe::SharpnessView::Off,

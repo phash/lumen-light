@@ -647,13 +647,13 @@ impl CommandBus {
             .expect("eingebaute Befehle sind eindeutig");
         }
         // Lupe (N7 Task 4): Menue „Ansicht → Lupe“, Blaettern und Schliessen
-        // ohne Menue, Auto-Weiter als Einstellung ueberall.
+        // ohne Menue; Auto-Weiter steht unten beim XMP-Haekchen.
         let lupe: [(
             &'static str,
             &'static str,
             Option<&'static str>,
             CommandContext,
-        ); 6] = [
+        ); 5] = [
             (
                 cmd::LIBRARY_LOUPE_OPEN,
                 strings::CMD_LIBRARY_LOUPE_OPEN,
@@ -675,12 +675,6 @@ impl CommandBus {
             (
                 cmd::LOUPE_CLOSE,
                 strings::CMD_LOUPE_CLOSE,
-                None,
-                CommandContext::Global,
-            ),
-            (
-                cmd::LIBRARY_AUTO_ADVANCE,
-                strings::CMD_LIBRARY_AUTO_ADVANCE,
                 None,
                 CommandContext::Global,
             ),
@@ -770,6 +764,20 @@ impl CommandBus {
         bus.register(Command {
             id: cmd::LIBRARY_TOGGLE_XMP_WRITE,
             title: strings::CMD_LIBRARY_TOGGLE_XMP_WRITE,
+            menu_path: Some(strings::MENU_LIBRARY),
+            context: CommandContext::Global,
+            enabled_when: None,
+            needs_editable: false,
+            source: CommandSource::Builtin,
+        })
+        .expect("eingebaute Befehle sind eindeutig");
+        // Auto-Weiter (N7 Task 4): Einstellung, ueberall an; Haekchen
+        // „Bibliothek → Nach Bewertung automatisch weiter“ mit demselben
+        // Zustand wie die Checkbox der Lupe (Spec „Tastenbelegung“,
+        // Menue-only-Umschalter; Abschluss-Review R1).
+        bus.register(Command {
+            id: cmd::LIBRARY_AUTO_ADVANCE,
+            title: strings::CMD_LIBRARY_AUTO_ADVANCE,
             menu_path: Some(strings::MENU_LIBRARY),
             context: CommandContext::Global,
             enabled_when: None,

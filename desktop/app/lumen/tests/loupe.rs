@@ -705,6 +705,38 @@ fn meta_leiste_ziel_aktuelles_bild() {
     assert_eq!(t.aktuell(), Some(2), "ohne Auto-Weiter bleibt das Bild");
 }
 
+/// Abschluss-Review R1 (app-loupe 7): Auto-Weiter ist ein Haekchen im Menue
+/// „Bibliothek“ (Spec „Tastenbelegung“: Menue-Umschalter) mit demselben
+/// Zustand wie die Checkbox der Lupe, schaltbar auch ohne Lupe.
+#[test]
+fn auto_weiter_im_menue() {
+    use lumen::ui::Menu;
+    let mut t = lupe(3);
+    let eintrag = |t: &T| {
+        t.l.a()
+            .menu_model()
+            .entries(Menu::Library)
+            .iter()
+            .find(|e| e.id == cmd::LIBRARY_AUTO_ADVANCE)
+            .map(|e| (e.title, e.checked, e.enabled))
+    };
+    assert_eq!(
+        eintrag(&t),
+        Some(("Nach Bewertung automatisch weiter", Some(false), true))
+    );
+    t.l.klick_id(ids::MENU_LIBRARY);
+    t.l.laufen(1);
+    assert!(t.l.hat_text("Nach Bewertung automatisch weiter"));
+    t.l.taste(Key::Escape, Modifiers::NONE);
+    t.l.app().dispatch(cmd::LIBRARY_AUTO_ADVANCE);
+    t.l.laufen(1);
+    assert!(t.l.a().settings.library.auto_advance);
+    assert_eq!(eintrag(&t).map(|e| e.1), Some(Some(true)));
+    t.l.klick_id(&ids::image_loupe(ImageId(1)));
+    t.l.laufen(2);
+    assert!(t.l.gedrueckt(ids::LOUPE_AUTO_ADVANCE), "gleicher Zustand");
+}
+
 #[test]
 fn auto_weiter_ansage() {
     let mut t = lupe(3);
