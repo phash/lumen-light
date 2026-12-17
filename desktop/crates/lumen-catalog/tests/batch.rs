@@ -1360,3 +1360,56 @@ fn hash_nach_undo_verwirft_fremden_stand() {
     ohne_fehler(&rest);
     cat.shutdown();
 }
+
+// ------------------------------------------------------------ Abschluss-Review Nachlauf catalog
+
+/// Nachlauf catalog 1: Bild mit Stand (Revision 5), Batch (6), Rueckgaengig
+/// (7), erst danach meldet die App die Batch-Datei (`savedAt` nach dem
+/// Rueckgaengig). Die veraltete Datei wird dauerhaft zum Loeschen
+/// vorgemerkt; nach einem Absturz vor dem Loeschen uebernimmt der Abgleich
+/// sie nicht, der wiederhergestellte Stand bleibt.
+#[test]
+fn veraltete_datei_bei_vorhandenem_stand_bleibt_nach_absturz_gesperrt() {
+    let t = TempDir::new("batch-veraltet-stand");
+    let (cat, mut rest, ids) = katalog_mit(&t, &["a.jpg"]);
+    let paths = t.paths();
+    let id = ids[0];
+    let foto = t.0.join("fotos").join("a.jpg");
+    let mut vorher = beispiel::beispiel().edit_state;
+    vorher.adjustments.exposure = 0.1;
+    edit_mit_revision(&direkt(&paths), id, &vorher, 5, 0);
+    let p = preset_direkt(&paths, "Look", &look());
+    batch_async(&cat, &mut rest, ids.clone(), p, 1);
+    let alt = version(&paths, id);
+    assert_eq!(alt.revision, 6);
+    let mut datei = begleit(&foto, 0.0, "2099-01-01T00:00:00.000Z");
+    datei.edit_state = zeile(&direkt(&paths), id).unwrap().0;
+    let bytes = schreib_begleit(&foto, &datei);
+    let sig = DiskState {
+        len: bytes.len() as u64,
+        mtime: None,
+        sha256: sha(&bytes),
+    };
+    assert_eq!(undo_async(&cat, &mut rest, 2), Ok(1));
+    cat.sidecar_written(id, alt, sig, datei.saved_at.clone());
+    let weg = warte(&cat, &mut rest, |e| match e {
+        CatalogEvent::SidecarObsolete { id, sha256, .. } => Some((*id, *sha256)),
+        _ => None,
+    });
+    assert_eq!(weg, (id, sha(&bytes)));
+    cat.__writer_barrier();
+    assert_eq!(
+        wert::<i64>(&paths, "SELECT count(*) FROM pending_deletes"),
+        1,
+        "veraltete Datei dauerhaft vorgemerkt"
+    );
+    // Absturz: die App hat nicht geloescht.
+    cat.shutdown();
+    let (cat, _fake, rest) = katalog(&t, Vec::new());
+    cat.__check_sidecars(vec![id]);
+    let (state, rev, _, _) = zeile(&direkt(&paths), id).unwrap();
+    assert_eq!(state, vorher, "wiederhergestellter Stand bleibt");
+    assert_eq!(rev, 7);
+    ohne_fehler(&rest);
+    cat.shutdown();
+}

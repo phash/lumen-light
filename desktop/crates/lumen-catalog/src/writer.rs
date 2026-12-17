@@ -1876,7 +1876,8 @@ impl Writer {
     /// Rueckgaengig-Datensatz merken. Sonst nichts stempeln; gibt es die
     /// Zeile noch (neuere Revision), bleibt bzw. entsteht ein Neuversuch; in
     /// jedem Fall `SidecarObsolete` (die App loescht die Datei nur bei
-    /// gleicher SHA-256).
+    /// gleicher SHA-256) und eine dauerhafte Vormerkung in `pending_deletes`
+    /// (Abschluss-Review Nachlauf catalog 1).
     fn sidecar_written(
         &mut self,
         id: ImageId,
@@ -1904,10 +1905,14 @@ impl Writer {
                 let place = pending::image_place(&tx, id)?;
                 if aktuell.is_some() {
                     pending::mark(&tx, id, now_ms())?;
-                } else if place.is_some() {
-                    // Kein Katalog-Stand mehr (Rueckgaengig waehrend des
-                    // Schreibens): Loeschen dauerhaft vormerken, sonst holt
-                    // der Abgleich die Datei nach einem Absturz zurueck.
+                }
+                if place.is_some() {
+                    // Die Datei traegt einen ueberholten Stand (Rueckgaengig
+                    // bzw. neuere Revision waehrend des Schreibens): Loeschen
+                    // dauerhaft vormerken, auch wenn es noch einen Stand gibt
+                    // (Abschluss-Review Nachlauf catalog 1), sonst holt der
+                    // Abgleich sie nach einem Absturz zurueck (ihr `savedAt`
+                    // kann juenger sein als der Katalog-Stand).
                     // Bild entfernt (N7 Task 14): nichts vorzumerken, die
                     // Zeile fuer den Fremdschluessel fehlt; kein Fehler.
                     pending::mark_delete(&tx, id, &sig.sha256, now_ms())?;

@@ -452,8 +452,8 @@ impl Catalog {
     /// Rueckgaengig-Datensatz die SHA-256 merken (`new_sidecar_sha256`).
     /// Sonst (Zeile weg, neuere Revision oder anderer Stand mit derselben
     /// Revision nach geloeschter Zeile, Abschluss-Review R2 catalog 1) nichts
-    /// stempeln, bei vorhandener Zeile neuen Neuversuch anlegen und
-    /// `SidecarObsolete` melden.
+    /// stempeln, bei vorhandener Zeile neuen Neuversuch anlegen, das Loeschen
+    /// der Datei dauerhaft vormerken und `SidecarObsolete` melden.
     pub fn sidecar_written(
         &self,
         id: ImageId,
