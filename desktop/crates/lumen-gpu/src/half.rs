@@ -269,9 +269,35 @@ mod tests {
         );
     }
 
+    /// `LUMEN_REQUIRE_F16C` gesetzt und nicht leer/`0` (wie
+    /// `LUMEN_REQUIRE_FIXTURES`).
+    fn f16c_pflicht() -> bool {
+        pflicht_wert(std::env::var_os("LUMEN_REQUIRE_F16C").as_deref())
+    }
+
+    fn pflicht_wert(v: Option<&std::ffi::OsStr>) -> bool {
+        v.is_some_and(|v| !v.is_empty() && v != "0")
+    }
+
+    #[test]
+    fn f16c_pflicht_liest_wie_require_fixtures() {
+        use std::ffi::OsStr;
+        assert!(!pflicht_wert(None));
+        assert!(!pflicht_wert(Some(OsStr::new(""))));
+        assert!(!pflicht_wert(Some(OsStr::new("0"))));
+        assert!(pflicht_wert(Some(OsStr::new("1"))));
+    }
+
     #[test]
     fn hardware_pfad_bitgleich_mit_lut_fuer_alle_werte() {
         if !hardware_umrechnung() {
+            // Abschluss-Review R1 gpu-raw: `LUMEN_REQUIRE_F16C=1` (ci.sh auf
+            // testbox) macht den SKIP zum Fehler, sonst bliebe der
+            // Hardware-Pfad still ungeprueft.
+            assert!(
+                !f16c_pflicht(),
+                "LUMEN_REQUIRE_F16C gesetzt, aber kein F16C/FMA/AVX2: Hardware-Pfad ungeprueft"
+            );
             eprintln!("SKIP hardware_pfad_bitgleich_mit_lut_fuer_alle_werte (kein F16C/FMA/AVX2)");
             return;
         }

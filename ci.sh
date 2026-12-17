@@ -38,6 +38,11 @@ desktop_ci() {
     if [ "$(hostname)" = testbox ] && [ -z "${LUMEN_CORPUS_DIR:-}" ]; then
         export LUMEN_CORPUS_DIR=/srv/tbdata/archive/work/lumen-raw-samples
     fi
+    # testbox (i5-9400) hat F16C/FMA/AVX2: der Half-Upload-Test darf dort nicht SKIPpen
+    # (Abschluss-Review N7 R1 gpu-raw).
+    if [ "$(hostname)" = testbox ]; then
+        export LUMEN_REQUIRE_F16C=1
+    fi
     bash "$ROOT/scripts/fetch-test-images.sh" || return 1
     # Web-Test-IDs der Bibliothek (N6 Task 15): eingecheckte Liste gegen frontend/src.
     bash "$ROOT/desktop/scripts/web-testids.sh" --check || return 1
