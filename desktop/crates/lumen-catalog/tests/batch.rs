@@ -728,8 +728,8 @@ fn undo_ungueltig_nach_fremder_lumen() {
 
 /// Ruling 19: Batch auf Bild ohne Edit (`new_revision` 1); fremde `.lumen`
 /// „Datei gewinnt“ vorlaeufig (Revision 2, `provisional` 1); Fingerabdruck
-/// passt nicht → `Drop` (Zeile weg); neue `.lumen` uebernommen → Zeile
-/// wieder mit Revision 1. Ohne Status dazwischen: Rueckgaengig = `Stale`,
+/// passt nicht → `Drop` (Zeile weg); neue `.lumen` uebernommen → neue Zeile
+/// mit Revision 3 (setzt hinter der geloeschten fort, Nachlauf app-data 1). Ohne Status dazwischen: Rueckgaengig = `Stale`,
 /// uebernommener Stand bleibt; danach Status `None`, Datensatz geloescht.
 #[test]
 fn undo_ungueltig_nach_drop_und_neuer_uebernahme() {
@@ -782,11 +782,11 @@ fn undo_ungueltig_nach_drop_und_neuer_uebernahme() {
     cat.__check_sidecars(vec![ia]);
     warte_db(&cat, &mut rest, || zeile(&c, ia).is_some());
     let (state, rev, ..) = zeile(&c, ia).unwrap();
-    assert_eq!(rev, 1, "neue Zeile, Revision wie im Datensatz");
+    assert_eq!(rev, 3, "neue Zeile setzt die Revision fort");
     assert_eq!(state, richtig.edit_state);
     assert_eq!(undo_async(&cat, &mut rest, 2), Err(UndoError::Stale));
     let (state2, rev2, ..) = zeile(&c, ia).unwrap();
-    assert_eq!((state2, rev2), (richtig.edit_state.clone(), 1));
+    assert_eq!((state2, rev2), (richtig.edit_state.clone(), 3));
     assert_eq!(zeile(&c, ib).unwrap().1, 1);
     assert_eq!(status_async(&cat, &mut rest, 3), None);
     assert_eq!(undo_zeilen(&paths), (0, 0));
@@ -1195,8 +1195,9 @@ fn bild_text(c: &Connection, id: ImageId, spalte: &str) -> String {
 }
 
 /// Review R2 catalog 1 (ABA der Revision): Batch 1 legt Revision 1 an, seine
-/// Datei ist unterwegs; Rueckgaengig loescht die Zeile, Batch 2 legt wieder
-/// Revision 1 an. Die spaete Meldung der Datei von Batch 1 stempelt den
+/// Datei ist unterwegs; Rueckgaengig loescht die Zeile, Batch 2 legt eine neue
+/// Zeile an (seit Nachlauf app-data 1 mit Revision 2, der Hash-Vergleich
+/// bleibt als zweite Sicherung). Die spaete Meldung der Datei von Batch 1 stempelt den
 /// neuen Stand nicht: `SidecarObsolete`, Neuversuch bleibt, keine Signatur,
 /// kein `new_sidecar_sha256`.
 #[test]
@@ -1218,7 +1219,7 @@ fn spaete_meldung_nach_undo_und_neuem_batch_stempelt_nicht() {
     let (id, _, _, alt) = auftrag[0].clone();
     assert_eq!(undo_async(&cat, &mut rest, 2), Ok(1));
     let out = batch_async(&cat, &mut rest, ids.clone(), p2, 3);
-    assert_eq!(out.revisions, vec![(id, 1)], "wieder Revision 1");
+    assert_eq!(out.revisions, vec![(id, 2)], "Revision setzt fort");
     cat.__writer_barrier();
     rest.clear();
     cat.sidecar_written(id, alt, platte(5), "2026-12-15T10:00:00.000Z".into());
@@ -1246,6 +1247,70 @@ fn spaete_meldung_nach_undo_und_neuem_batch_stempelt_nicht() {
         1,
         "Neuversuch des neuen Stands bleibt"
     );
+    ohne_fehler(&rest);
+    cat.shutdown();
+}
+
+/// Abschluss-Review Nachlauf app-data 1 (ABA der Revision, genauer
+/// Fehlerfall): Bild ohne Edit, Batch A legt Revision 1 an, der Editor laedt
+/// sie (ruhende Sitzung mit Revision 1, Stand A); Rueckgaengig loescht die
+/// Zeile, Batch B legt eine neue an. Sie hat eine hoehere Revision als die
+/// Sitzung (der Editor laedt neu statt „nichts Neues“), und ein Speichern mit
+/// der alten Revision 1 ist ein Konflikt statt Batch B still zu
+/// ueberschreiben.
+#[test]
+fn batch_nach_rueckgaengig_hat_hoehere_revision() {
+    let t = TempDir::new("batch-aba-sitzung");
+    let (cat, mut rest, ids) = katalog_mit(&t, &["a.jpg"]);
+    let paths = t.paths();
+    let id = ids[0];
+    let pa = preset_direkt(&paths, "Look", &look());
+    let pb = preset_direkt(
+        &paths,
+        "Hell",
+        &preset_body(serde_json::json!({ "adjustments": { "exposure": 1.25 } })),
+    );
+    let laden = |cat: &Catalog, rest: &mut Vec<CatalogEvent>, req: u64| {
+        cat.load_edit(id, req);
+        warte(cat, rest, |e| match e {
+            CatalogEvent::Edit {
+                req: r,
+                state,
+                revision,
+                ..
+            } if *r == req => Some((state.as_deref().cloned(), *revision)),
+            _ => None,
+        })
+    };
+    assert_eq!(
+        batch_async(&cat, &mut rest, ids.clone(), pa, 1).revisions,
+        vec![(id, 1)]
+    );
+    let (a, sitzung) = laden(&cat, &mut rest, 2);
+    assert_eq!(sitzung, 1);
+    assert_eq!(undo_async(&cat, &mut rest, 3), Ok(1));
+    assert_eq!(laden(&cat, &mut rest, 4), (None, 0));
+    let out = batch_async(&cat, &mut rest, ids.clone(), pb, 5);
+    let (b, rev) = laden(&cat, &mut rest, 6);
+    assert_eq!(out.revisions, vec![(id, rev)]);
+    assert!(rev > sitzung, "Revision {rev} nicht hoeher als {sitzung}");
+    assert_ne!(a, b);
+    assert_eq!(b.as_ref().unwrap().adjustments.exposure, 1.25);
+    // Die Sitzung speichert mit ihrer alten Revision: Konflikt, B bleibt.
+    let mut eigen = a.clone().unwrap();
+    eigen.adjustments.contrast = 0.7;
+    cat.upsert_edit(id, &eigen, 7, Some(sitzung), 7);
+    let k = warte(&cat, &mut rest, |e| match e {
+        CatalogEvent::EditConflict {
+            req: 7,
+            current_revision,
+            ..
+        } => Some(*current_revision),
+        CatalogEvent::EditStored { req: 7, .. } => panic!("Batch B ueberschrieben"),
+        _ => None,
+    });
+    assert_eq!(k, rev);
+    assert_eq!(laden(&cat, &mut rest, 8), (b, rev));
     ohne_fehler(&rest);
     cat.shutdown();
 }

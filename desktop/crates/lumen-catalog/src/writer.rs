@@ -6,7 +6,8 @@
 //! Regeln (Plan N6 Task 4):
 //! - `set_meta` = eine Transaktion, Statements zu je 500 IDs, setzt
 //!   `meta_changed_at`; fehlt eine ID, wird alles zurueckgerollt.
-//! - `upsert_edit`: erste Zeile `revision = 1`, sonst `revision + 1`,
+//! - `upsert_edit`: erste Zeile `revision = 1` (nach einer geloeschten
+//!   Zeile deren Revision + 1, `edit_revision_floor`), sonst `revision + 1`,
 //!   `updated_at`, `provisional = 0`; N7: nur bei passender erwarteter
 //!   Revision (`edits::upsert`), sonst `EditConflict`.
 //! - Presets (N7 Task 10): Seeding im Startablauf, `create`/`replace_body`/
@@ -1893,10 +1894,11 @@ impl Writer {
             check_fault(f)?;
             let tx = c.unchecked_transaction()?;
             let aktuell = edits::version(&tx, id)?;
-            // Revision und Hash (Abschluss-Review R2 catalog 1): nach einer
-            // geloeschten Zeile beginnt eine neue wieder bei Revision 1; die
-            // spaete Meldung der alten Datei darf den neuen Stand nicht
-            // stempeln (sonst entfiele dessen Neuversuch).
+            // Revision und Hash (Abschluss-Review R2 catalog 1): die spaete
+            // Meldung einer alten Datei darf einen neuen Stand nicht
+            // stempeln (sonst entfiele dessen Neuversuch). Seit Nachlauf
+            // app-data 1 setzt eine neue Zeile die Revision fort; der Hash
+            // bleibt als zweite Sicherung.
             let e = if aktuell == Some(version) {
                 let changed = pending::written(&tx, id, sig, saved_at)?;
                 batch::note_sidecar(&tx, id, version.revision, &sig.sha256)?;

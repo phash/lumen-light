@@ -76,10 +76,10 @@ pub fn revision(conn: &Connection, id: ImageId) -> rusqlite::Result<i64> {
 }
 
 /// Stand, den eine geschriebene Begleitdatei traegt (Ruling 10,
-/// `Catalog::sidecar_written`): Revision und `edit_hash` (A13). Die Revision
-/// allein reicht nicht: nach einer geloeschten Zeile (Rueckgaengig auf „kein
-/// Edit“, Fingerabdruck verworfen) beginnt eine neue Zeile wieder bei 1
-/// (Abschluss-Review R2 catalog 1), der Hash unterscheidet die Staende.
+/// `Catalog::sidecar_written`): Revision und `edit_hash` (A13). Bis zum
+/// Nachlauf app-data 1 begann eine neue Zeile nach einer geloeschten wieder
+/// bei 1 (Abschluss-Review R2 catalog 1); heute setzt sie die Revision fort
+/// (`first_revision`), der Hash bleibt als zweite Sicherung.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct EditVersion {
     pub revision: i64,
@@ -114,9 +114,28 @@ pub fn version(conn: &Connection, id: ImageId) -> rusqlite::Result<Option<EditVe
     }))
 }
 
+/// Revision einer neuen Zeile: 1, nach einer geloeschten Zeile deren
+/// Revision + 1 (`edit_revision_floor`, Abschluss-Review Nachlauf app-data 1:
+/// Revisionen je Bild bleiben monoton, keine Wiederholung nach Rueckgaengig).
+/// Ein Katalog von einem frueheren Stand dieses Branches (Schema 2 ohne
+/// die Tabelle) beginnt wie bisher bei 1, statt jedes Speichern scheitern
+/// zu lassen.
+pub(crate) fn first_revision(conn: &Connection, id: ImageId) -> rusqlite::Result<i64> {
+    let mut stmt =
+        match conn.prepare_cached("SELECT revision FROM edit_revision_floor WHERE image_id = ?1") {
+            Ok(s) => s,
+            Err(rusqlite::Error::SqliteFailure(_, Some(m))) if m.starts_with("no such table") => {
+                return Ok(1);
+            }
+            Err(e) => return Err(e),
+        };
+    let floor: Option<i64> = stmt.query_row([id.0], |r| r.get(0)).optional()?;
+    Ok(floor.unwrap_or(0) + 1)
+}
+
 /// Speichern mit erwarteter Revision (in der Transaktion des Aufrufers):
 /// passt sie (`None` bzw. `Some(0)` = keine Zeile), wird geschrieben und die
-/// neue Revision geliefert (neue Zeile 1, sonst + 1); sonst
+/// neue Revision geliefert (neue Zeile `first_revision`, sonst + 1); sonst
 /// `Err(EditConflict)` ohne Schreiben. Aeusseres `Err` = SQLite.
 pub fn upsert(
     tx: &Connection,
@@ -134,12 +153,13 @@ pub fn upsert(
     let json = state_json(state)?;
     let hash = edit_hash(state);
     if current == 0 {
+        let first = first_revision(tx, id)?;
         tx.prepare_cached(
             "INSERT INTO edits (image_id, state_json, edit_hash, revision, updated_at, provisional)
-             VALUES (?1, ?2, ?3, 1, ?4, 0)",
+             VALUES (?1, ?2, ?3, ?5, ?4, 0)",
         )?
-        .execute(params![id.0, json, &hash[..], at])?;
-        return Ok(Ok(1));
+        .execute(params![id.0, json, &hash[..], at, first])?;
+        return Ok(Ok(first));
     }
     let n = tx
         .prepare_cached(
@@ -152,8 +172,8 @@ pub fn upsert(
     Ok(Ok(current + 1))
 }
 
-/// Ersetzen ohne Erwartung (Writer-intern): neue Zeile mit Revision 1,
-/// sonst + 1. Liefert die neue Revision.
+/// Ersetzen ohne Erwartung (Writer-intern): neue Zeile mit
+/// `first_revision`, sonst + 1. Liefert die neue Revision.
 pub fn replace_unchecked(
     tx: &Connection,
     id: ImageId,
@@ -162,9 +182,10 @@ pub fn replace_unchecked(
 ) -> rusqlite::Result<i64> {
     let json = state_json(state)?;
     let hash = edit_hash(state);
+    let first = first_revision(tx, id)?;
     tx.prepare_cached(
         "INSERT INTO edits (image_id, state_json, edit_hash, revision, updated_at, provisional)
-         VALUES (?1, ?2, ?3, 1, ?4, 0)
+         VALUES (?1, ?2, ?3, ?5, ?4, 0)
          ON CONFLICT (image_id) DO UPDATE SET
            state_json = excluded.state_json,
            edit_hash = excluded.edit_hash,
@@ -173,5 +194,5 @@ pub fn replace_unchecked(
            provisional = 0
          RETURNING revision",
     )?
-    .query_row(params![id.0, json, &hash[..], at], |r| r.get(0))
+    .query_row(params![id.0, json, &hash[..], at, first], |r| r.get(0))
 }

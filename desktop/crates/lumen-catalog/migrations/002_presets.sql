@@ -1,8 +1,9 @@
 -- Migration 2 (N7): Spec N7 "Datenmodell", Abweichung (Plan Task 10): batch_undo_items.prev_hash und
 -- new_sidecar_sha256 als BLOB(32) wie edits.edit_hash; presets.id mit AUTOINCREMENT wie N6 A66 (nie
 -- wiederverwendet, Fix-Runde Task 10); pending_deletes (Fix-Runde Task 11), provisional_sidecars
--- (Abschluss-Review R2 catalog 2) sowie removed_pending_deletes mit zwei Triggern (Abschluss-Review
--- Nachlauf catalog 3) zusaetzlich.
+-- (Abschluss-Review R2 catalog 2), removed_pending_deletes mit zwei Triggern (Abschluss-Review
+-- Nachlauf catalog 3) sowie edit_revision_floor mit Trigger (Abschluss-Review Nachlauf app-data 1)
+-- zusaetzlich.
 CREATE TABLE presets (
   id           INTEGER PRIMARY KEY AUTOINCREMENT,
   name         TEXT    NOT NULL UNIQUE,          -- getrimmt, 1..80 Zeichen, exakter Vergleich (BINARY)
@@ -72,4 +73,19 @@ BEGIN
   DELETE FROM removed_pending_deletes
     WHERE file_name = NEW.file_name
       AND (volume_id, rel_path) = (SELECT volume_id, rel_path FROM folders WHERE id = NEW.folder_id);
+END;
+-- Abschluss-Review Nachlauf app-data 1: Revisionen je Bild monoton, auch ueber eine geloeschte edits-Zeile
+-- hinweg (Rueckgaengig auf "kein Edit", verworfener vorlaeufiger Stand). Eine neue Zeile beginnt bei
+-- revision + 1 statt wieder bei 1; sonst hielte eine ruhende Editor-Sitzung den neuen Stand fuer ihren
+-- alten (ABA) und ueberschriebe ihn mit derselben erwarteten Revision. "0" = keine Zeile bleibt.
+CREATE TABLE edit_revision_floor (
+  image_id INTEGER PRIMARY KEY REFERENCES images(id) ON DELETE CASCADE,
+  revision INTEGER NOT NULL                    -- hoechste Revision einer geloeschten edits-Zeile
+);
+-- Beim Entfernen des Bildes (Kaskade) ist die images-Zeile schon weg: dann keine Untergrenze.
+CREATE TRIGGER edits_keep_revision AFTER DELETE ON edits
+WHEN EXISTS (SELECT 1 FROM images WHERE id = OLD.image_id)
+BEGIN
+  INSERT INTO edit_revision_floor (image_id, revision) VALUES (OLD.image_id, OLD.revision)
+    ON CONFLICT (image_id) DO UPDATE SET revision = max(revision, excluded.revision);
 END;

@@ -464,3 +464,60 @@ fn upsert_konflikt_ereignis() {
     cat.shutdown();
     assert_eq!(zeile(&direkt(&paths), ids[0]).unwrap().0, stand(0.3));
 }
+
+/// Abschluss-Review Nachlauf app-data 1 (ABA der Revision): nach einer
+/// geloeschten Zeile (Rueckgaengig auf „kein Edit“, verworfener vorlaeufiger
+/// Stand) beginnt eine neue Zeile hinter der letzten Revision, nie wieder
+/// bei Revision 1. Sonst hielte eine ruhende Editor-Sitzung mit Revision 1
+/// den neuen Stand fuer ihren alten und ueberschriebe ihn mit
+/// `expected = Some(1)`.
+#[test]
+fn neue_zeile_nach_loeschen_setzt_revision_fort() {
+    let (_t, conn, ids) = katalog_mit_bildern("up-aba", 2);
+    assert_eq!(upsert(&conn, ids[0], &stand(0.1), 10, None), Ok(1));
+    assert_eq!(upsert(&conn, ids[0], &stand(0.2), 20, Some(1)), Ok(2));
+    conn.execute("DELETE FROM edits WHERE image_id = ?1", [ids[0].0])
+        .unwrap();
+    assert_eq!(zeile(&conn, ids[0]), None);
+    // Ohne Zeile gilt weiter 0 als erwartete Revision.
+    assert_eq!(upsert(&conn, ids[0], &stand(0.3), 30, None), Ok(3));
+    assert_eq!(
+        upsert(&conn, ids[0], &stand(0.4), 40, Some(1)),
+        Err(EditConflict {
+            current_revision: 3
+        }),
+        "alte Revision der geloeschten Zeile passt nie"
+    );
+    // Auch `replace_unchecked` setzt fort.
+    conn.execute("DELETE FROM edits WHERE image_id = ?1", [ids[0].0])
+        .unwrap();
+    let tx = conn.unchecked_transaction().unwrap();
+    assert_eq!(
+        edits::replace_unchecked(&tx, ids[0], &stand(0.5), 50).unwrap(),
+        4
+    );
+    tx.commit().unwrap();
+    assert_eq!(zeile(&conn, ids[0]).unwrap().1, 4);
+    // Andere Bilder beginnen weiter bei 1.
+    assert_eq!(upsert(&conn, ids[1], &stand(0.1), 10, None), Ok(1));
+}
+
+/// Nachlauf app-data 1: ein Katalog von einem frueheren Stand dieses
+/// Branches (Schema 2 ohne `edit_revision_floor`) speichert weiter (neue
+/// Zeile wie bisher bei 1) statt an der fehlenden Tabelle zu scheitern.
+#[test]
+fn alter_schema_2_stand_ohne_untergrenze_speichert() {
+    let (_t, conn, ids) = katalog_mit_bildern("up-alt-schema", 1);
+    conn.execute_batch("DROP TRIGGER edits_keep_revision; DROP TABLE edit_revision_floor;")
+        .unwrap();
+    assert_eq!(upsert(&conn, ids[0], &stand(0.1), 10, None), Ok(1));
+    conn.execute("DELETE FROM edits WHERE image_id = ?1", [ids[0].0])
+        .unwrap();
+    assert_eq!(upsert(&conn, ids[0], &stand(0.2), 20, None), Ok(1));
+    let tx = conn.unchecked_transaction().unwrap();
+    assert_eq!(
+        edits::replace_unchecked(&tx, ids[0], &stand(0.3), 30).unwrap(),
+        2
+    );
+    tx.commit().unwrap();
+}

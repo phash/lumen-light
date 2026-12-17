@@ -344,17 +344,20 @@ pub fn __apply_batch_with(
                 rev + 1
             }
             None => {
+                // Nach einer geloeschten Zeile hinter deren Revision
+                // (Abschluss-Review Nachlauf app-data 1).
+                let first = crate::edits::first_revision(tx, *id)?;
                 let n = tx
                     .prepare_cached(
                         "INSERT INTO edits (image_id, state_json, edit_hash, revision, updated_at,
-                           provisional) VALUES (?1, ?2, ?3, 1, ?4, 0)
+                           provisional) VALUES (?1, ?2, ?3, ?5, ?4, 0)
                          ON CONFLICT (image_id) DO NOTHING",
                     )?
-                    .execute(params![id.0, json, &hash[..], now])?;
+                    .execute(params![id.0, json, &hash[..], now, first])?;
                 if n != 1 {
                     return Err(BatchDbError::Conflict);
                 }
-                1
+                first
             }
         };
         pending::mark(tx, *id, now)?;

@@ -1023,8 +1023,9 @@ fn externe_aenderung_datei_gewinnt_revision_plus_1() {
     cat.shutdown();
 }
 
-/// `.lumen`-Uebernahme ohne Zeile = Revision 0 + 1; auch nach einem
-/// verworfenen Stand (Fingerabdruck falsch) beginnt die neue Zeile bei 1.
+/// `.lumen`-Uebernahme ohne Zeile = Revision 0 + 1; nach einem verworfenen
+/// vorlaeufigen Stand (Fingerabdruck falsch, Revision 1) setzt die neue Zeile
+/// dahinter fort (Abschluss-Review Nachlauf app-data 1: keine Wiederholung).
 #[test]
 fn uebernahme_revision_plus_1() {
     let t = TempDir::new("sc-rev-neu");
@@ -1049,7 +1050,7 @@ fn uebernahme_revision_plus_1() {
     });
     let (state, revision, provisional) = bearbeitung(&t.paths(), "a.jpg").unwrap();
     assert_eq!(state, richtig.edit_state);
-    assert_eq!(revision, 1);
+    assert_eq!(revision, 2);
     assert!(!provisional);
     ohne_fehler(&rest);
     cat.shutdown();

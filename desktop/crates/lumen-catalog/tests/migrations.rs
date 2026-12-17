@@ -67,9 +67,10 @@ fn tabellen(conn: &Connection) -> Vec<String> {
         .collect()
 }
 
-const NEU: [&str; 6] = [
+const NEU: [&str; 7] = [
     "batch_undo",
     "batch_undo_items",
+    "edit_revision_floor",
     "preset_builtin_tombstones",
     "presets",
     "provisional_sidecars",
@@ -120,13 +121,41 @@ fn pruefe_002(conn: &Connection) {
         [],
     )
     .unwrap();
-    // Entfernen des Bildes kaskadiert.
+    // Nachlauf app-data 1: eine geloeschte edits-Zeile hinterlaesst ihre
+    // Revision (die naechste Zeile setzt dahinter fort).
+    conn.execute_batch(
+        "INSERT INTO edits (image_id, state_json, edit_hash, revision, updated_at)
+           VALUES (900, '{}', zeroblob(32), 4, 0);
+         DELETE FROM edits WHERE image_id = 900;
+         INSERT INTO edits (image_id, state_json, edit_hash, revision, updated_at)
+           VALUES (900, '{}', zeroblob(32), 2, 0);
+         DELETE FROM edits WHERE image_id = 900;
+         INSERT INTO edits (image_id, state_json, edit_hash, revision, updated_at)
+           VALUES (900, '{}', zeroblob(32), 5, 0);",
+    )
+    .unwrap();
+    let floor: i64 = conn
+        .query_row(
+            "SELECT revision FROM edit_revision_floor WHERE image_id = 900",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(floor, 4, "nie kleiner");
+    // Entfernen des Bildes kaskadiert (auch mit edits-Zeile: der Trigger
+    // legt fuer ein entferntes Bild keine Untergrenze an).
     conn.execute("DELETE FROM images WHERE id = 900", [])
         .unwrap();
-    let n: i64 = conn
-        .query_row("SELECT count(*) FROM batch_undo_items", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(n, 0);
+    for t in ["batch_undo_items", "edits", "edit_revision_floor"] {
+        let n: i64 = conn
+            .query_row(
+                &format!("SELECT count(*) FROM {t} WHERE image_id = 900"),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 0, "{t}");
+    }
     // origin nur die vier Werte.
     assert!(
         conn.execute(

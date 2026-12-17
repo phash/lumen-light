@@ -557,9 +557,9 @@ pub(crate) fn apply_verdict(
 
 /// Folgen von `HashVerdict::Drop`, nachdem die `edits`-Zeile geloescht ist.
 /// Ruling 19: ein Rueckgaengig-Datensatz mit diesem Bild wird ungueltig
-/// (Anzahlpruefung), auch wenn spaeter wieder eine Zeile mit Revision 1
-/// entsteht; Neuversuch und gemerkter Fingerabdruck entfallen,
-/// `sidecar_state = 'mismatch'`.
+/// (Anzahlpruefung), auch wenn spaeter wieder eine Zeile entsteht (deren
+/// Revision setzt seit Nachlauf app-data 1 ohnehin fort); Neuversuch und
+/// gemerkter Fingerabdruck entfallen, `sidecar_state = 'mismatch'`.
 pub(crate) fn dropped(conn: &Connection, id: ImageId) -> rusqlite::Result<()> {
     conn.prepare_cached("DELETE FROM batch_undo_items WHERE image_id = ?1")?
         .execute([id.0])?;

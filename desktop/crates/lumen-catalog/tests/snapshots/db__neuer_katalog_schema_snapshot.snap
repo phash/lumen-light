@@ -24,6 +24,12 @@ CREATE TABLE batch_undo_items (
 table catalog_meta
 CREATE TABLE catalog_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)
 
+table edit_revision_floor
+CREATE TABLE edit_revision_floor (
+  image_id INTEGER PRIMARY KEY REFERENCES images(id) ON DELETE CASCADE,
+  revision INTEGER NOT NULL                    -- hoechste Revision einer geloeschten edits-Zeile
+)
+
 table edits
 CREATE TABLE edits (
   image_id         INTEGER PRIMARY KEY REFERENCES images(id) ON DELETE CASCADE,
@@ -37,6 +43,14 @@ CREATE TABLE edits (
   sidecar_mtime_ns INTEGER,
   sidecar_sha256   BLOB
 )
+
+trigger edits_keep_revision
+CREATE TRIGGER edits_keep_revision AFTER DELETE ON edits
+WHEN EXISTS (SELECT 1 FROM images WHERE id = OLD.image_id)
+BEGIN
+  INSERT INTO edit_revision_floor (image_id, revision) VALUES (OLD.image_id, OLD.revision)
+    ON CONFLICT (image_id) DO UPDATE SET revision = max(revision, excluded.revision);
+END
 
 table folders
 CREATE TABLE folders (
