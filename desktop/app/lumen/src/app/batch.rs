@@ -510,6 +510,15 @@ impl<R: Renderer> LumenApp<R> {
         if !self.drag
             && let Some(a) = self.session.as_mut().and_then(|s| s.reload_waiting.take())
         {
+            // Waehrend der Geste galt ein Zwischenstand als ueberholt; nach
+            // dem Loslassen ist es der Endstand (sonst kaeme der nie
+            // losgelassene Zwischenwert als Undo-Schritt vor den
+            // Katalog-Stand, Abschluss-Review Nachlauf app-data 4).
+            if let Some(id) = self.session.as_ref().and_then(|s| s.image_id) {
+                self.state.flush();
+                let eigen = self.state.to_edit_state();
+                self.keep_lost_own(id, wall_ms(), &eigen);
+            }
             self.apply_reload(a);
         }
     }

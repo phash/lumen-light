@@ -1262,6 +1262,52 @@ fn eigenes_speichern_ohne_konflikt_und_undo_schritt() {
     );
 }
 
+/// Nachlauf app-data 4: das Neuladen kommt mitten in einer Geste, die
+/// danach weitergeht (0,3, dann 0,6). Nach dem Loslassen gilt der
+/// Katalog-Stand; Strg+Z fuehrt auf den Endstand der Geste, nicht auf den
+/// nie losgelassenen Zwischenwert.
+#[test]
+fn neuladen_waehrend_geste_kein_zwischenstand_im_verlauf() {
+    let d = TempDir::new("nl-geste");
+    let mut l = echte_bibliothek(&d, 2, |_| {});
+    l.oeffne_editor(1);
+    zur_bibliothek(&mut l);
+    l.fake.push(CatalogEvent::ImagesChanged(vec![ImageId(1)]));
+    l.laufen(1);
+    zum_editor(&mut l);
+    let lade = l
+        .fake
+        .calls()
+        .iter()
+        .rev()
+        .find_map(|c| match c {
+            Call::LoadEdit(i, r) if *i == ImageId(1) => Some(*r),
+            _ => None,
+        })
+        .unwrap();
+    l.app().set_drag(true);
+    l.app().set_adjustment(AdjustmentKey::Exposure, 0.3);
+    l.fake.push(CatalogEvent::Edit {
+        req: lade,
+        id: ImageId(1),
+        state: Some(Box::new(stand(-0.5))),
+        revision: 1,
+        sidecar: None,
+    });
+    l.step();
+    assert_eq!(belichtung(&l), 0.3, "Geste bleibt");
+    // Die Geste geht weiter (die Oberflaeche beendet sie im Test je Frame).
+    l.app().set_drag(true);
+    l.app().set_adjustment(AdjustmentKey::Exposure, 0.6);
+    l.step();
+    assert_eq!(belichtung(&l), 0.6);
+    l.app().set_drag(false);
+    l.laufen(2);
+    assert_eq!(belichtung(&l), -0.5, "nach der Geste neu geladen");
+    l.taste(Key::Z, Modifiers::COMMAND);
+    assert_eq!(belichtung(&l), 0.6, "Endstand der Geste, kein Zwischenwert");
+}
+
 /// Nachlauf app-data 6: Writer beendet. „Anwenden“ nimmt der Katalog nicht
 /// an: der Dialog laeuft nicht (Knoepfe bleiben bedienbar), Fehlertext im
 /// Dialog; ebenso Rueckgaengig (Toast mit Fehlertext, Menue bleibt an).
