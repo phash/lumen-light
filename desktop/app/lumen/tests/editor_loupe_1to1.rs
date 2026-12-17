@@ -1098,3 +1098,35 @@ fn spaetes_full_der_sitzung_geht_an_die_lupe() {
     assert_eq!((p[0].2.width, p[0].2.height), (64, 48));
     assert!(!l.a().session().unwrap().full_available, "Sitzung gab es ab");
 }
+
+/// Finding 4: „Im Editor öffnen“ auf einem geblaetterten anderen Bild baut
+/// die GPU-Mittel der alten Sitzung nicht erst wieder auf (kein Proxy-Upload,
+/// kein `Full` zurueck); das neue Bild bekommt seinen Proxy ueber den Ladeweg.
+#[test]
+fn bearbeiten_anderes_bild_ohne_neuaufbau_der_alten_sitzung() {
+    let mut t = aufbau("r1-anderes-bild", 3, true);
+    sitzung_mit_full(&mut t, 1);
+    let alt = t.l.a().session().unwrap().generation;
+    t.l.app().dispatch(cmd::VIEW_LOUPE_1TO1);
+    t.l.laufen(2);
+    t.l.app().dispatch(cmd::LOUPE_NEXT);
+    t.l.laufen(2);
+    assert_eq!(t.l.a().loupe().unwrap().state.current, 2);
+    let editor_jobs = |l: &L| {
+        l.render
+            .proxy_outputs()
+            .iter()
+            .filter(|(g, o)| *g == alt && *o == lumen::render::ProxyOutputs::Editor)
+            .count()
+    };
+    let vorher = editor_jobs(&t.l);
+    t.l.klick_id(ids::LOUPE_EDIT);
+    t.l.laufen(2);
+    assert!(!t.lupe_offen());
+    assert_eq!(t.l.a().session().and_then(|s| s.image_id), Some(ImageId(2)));
+    t.l.warte("Proxy des neuen Bildes im Editor", |l| {
+        l.a().session().is_some_and(|s| s.proxy_installed)
+    });
+    assert_eq!(editor_jobs(&t.l), vorher, "kein Neuaufbau der alten Sitzung");
+    assert_eq!(t.l.a().loupe_counters().session_full_restored, 0);
+}

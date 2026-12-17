@@ -1497,6 +1497,81 @@ fn unerreichbar_oder_kaputt_kein_dauerwecken() {
     ohne_wecken(&t, "Lesefehler");
 }
 
+/// Abschluss-Review R1 (app-loupe 4 und 13): „Im Editor öffnen“ aus der
+/// Lupe der Bibliothek und ein Datei-Dialog bei offener Lupe zeigen den
+/// Editor mit dem Proxy des neuen Bildes; die Lupe ist zu.
+#[test]
+fn editor_aus_lupe_und_dialog_bekommt_proxy() {
+    let dir = TempDir::new("lupe-r1-editor");
+    let mut z = HashMap::new();
+    let mut r = zeile(2);
+    r.path = testbild(&dir);
+    r.file_name = "bild.jpg".into();
+    z.insert(2, r);
+    let mut t = lupe_mit(3, mit_zeilen(z));
+    t.l.klick_id(&ids::image_loupe(ImageId(2)));
+    t.l.laufen(2);
+    t.l.klick_id(ids::LOUPE_EDIT);
+    t.l.laufen(2);
+    assert!(!t.offen());
+    assert_eq!(t.l.a().view(), MainView::Editor);
+    t.l.warte("Proxy im Editor", |l| {
+        l.a().session().is_some_and(|s| s.proxy_installed)
+    });
+    // Ein Datei-Dialog (Portal, nicht modal) liefert bei offener Lupe.
+    t.l.app().dispatch(cmd::VIEW_LIBRARY);
+    t.l.laufen(2);
+    t.l.klick_id(&ids::image_loupe(ImageId(3)));
+    t.l.laufen(2);
+    assert!(t.offen());
+    let datei = testbild_gross(&dir, 64, 48);
+    t.l.app().open(datei.clone());
+    t.l.laufen(1);
+    assert!(!t.offen(), "Lupe zu");
+    assert_eq!(t.l.a().view(), MainView::Editor);
+    t.l.warte("Proxy der Datei im Editor", |l| {
+        l.a()
+            .session()
+            .is_some_and(|s| s.path == datei && s.proxy_installed)
+    });
+}
+
+/// Abschluss-Review R1 (app-loupe 10): scheitert der Neuaufbau des Editors
+/// nach der Lupe, zeigt der Editor ein Fehlerbanner, und der naechste
+/// Wechsel in den Editor versucht es erneut.
+#[test]
+fn editor_neuaufbau_fehler_banner_und_neuer_versuch() {
+    let dir = TempDir::new("lupe-r1-neuaufbau");
+    let mut z = HashMap::new();
+    let mut r = zeile(1);
+    r.path = testbild(&dir);
+    r.file_name = "bild.jpg".into();
+    z.insert(1, r);
+    let mut t = lupe_mit(3, mit_zeilen(z));
+    editor_mit_bild_1(&mut t);
+    t.l.app().dispatch(cmd::VIEW_LIBRARY);
+    t.l.laufen(30);
+    t.l.klick_id(&ids::image_loupe(ImageId(2)));
+    t.l.laufen(1);
+    t.l.app().dispatch(cmd::LOUPE_CLOSE);
+    t.l.laufen(1);
+    t.l.render
+        .script_prepare_error(lumen::render::RenderError::gpu("weg"));
+    t.l.app().dispatch(cmd::VIEW_EDITOR);
+    t.l.warte("Fehlerbanner", |l| {
+        l.a()
+            .banner(lumen::session::BannerKind::Error)
+            .is_some_and(|b| b.text.contains("weg"))
+    });
+    assert!(!t.l.a().session().unwrap().proxy_installed);
+    t.l.app().dispatch(cmd::VIEW_LIBRARY);
+    t.l.laufen(2);
+    t.l.app().dispatch(cmd::VIEW_EDITOR);
+    t.l.warte("Editor neu aufgebaut", |l| {
+        l.a().session().is_some_and(|s| s.proxy_installed)
+    });
+}
+
 // ----- Tasten (Task 8) -----
 
 /// Einzeltasten der Lupe: Bewertung, Label, Markierung auf das gezeigte

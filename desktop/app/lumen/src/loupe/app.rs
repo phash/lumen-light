@@ -323,6 +323,14 @@ impl<R: Renderer> LumenApp<R> {
     /// (`Library.tsx:312-324`), ausser die Liste ist leer. Alle Decodes
     /// abbrechen, alle Plaetze und Vollbilder frei.
     pub fn close_loupe(&mut self, focus: bool) {
+        self.close_loupe_with(focus, true);
+    }
+
+    /// Wie `close_loupe`; `zurueck = false`: eine aus dem Editor geoeffnete
+    /// Lupe baut die GPU-Mittel der alten Sitzung nicht wieder auf, weil
+    /// gleich ein anderes Bild geoeffnet wird (dessen Ladeweg baut sie auf,
+    /// Abschluss-Review R1).
+    pub(super) fn close_loupe_with(&mut self, focus: bool, zurueck: bool) {
         let Some(v) = self.loupe.take() else {
             return;
         };
@@ -348,7 +356,9 @@ impl<R: Renderer> LumenApp<R> {
         // Der Fokus geht immer auf den Viewport (auch nach leerer Liste,
         // `close_loupe(false)`): sonst haette niemand den Fokus.
         if v.opened_from == OpenedFrom::Editor {
-            self.rebuild_editor_gpu();
+            if zurueck {
+                self.rebuild_editor_gpu();
+            }
             self.focus_viewport = true;
             return;
         }
@@ -762,9 +772,17 @@ impl<R: Renderer> LumenApp<R> {
             self.close_loupe(true);
             return;
         }
-        self.close_loupe(false);
+        // Anderes Bild: ohne Rueckweg in die alte Sitzung (kein Neuaufbau
+        // ihrer GPU-Mittel, kein Neu-Decode ihres `Full`; Abschluss-Review
+        // R1). Oeffnet sich doch nichts (Laufwerk offline), kommt der Editor
+        // der alten Sitzung zurueck.
+        self.close_loupe_with(false, false);
         self.library.set_active(id);
+        let generation = self.generation;
         self.open_catalog_image(id);
+        if self.generation == generation && self.library_open_wait.is_none() {
+            self.rebuild_editor_gpu();
+        }
     }
 
     /// Der Editor hat den Stand von `id` neu geladen (`apply_reload`): eine
@@ -922,7 +940,18 @@ impl<R: Renderer> LumenApp<R> {
         self.editor_gpu_released = false;
         if let Err(e) = self.loupe_prep.send(job) {
             eprintln!("lumen: Editor-Neuaufbau: {e}");
+            self.editor_rebuild_failed(e);
         }
+    }
+
+    /// Neuaufbau des Editors nach der Lupe gescheitert (Upload, z. B.
+    /// Grafikspeicher, oder `lumen-loupe-prep` weg): Fehlerbanner wie beim
+    /// N3-Proxy-Upload; die GPU-Mittel gelten weiter als frei, der naechste
+    /// Wechsel in den Editor (bzw. ein neues Bild) versucht es erneut
+    /// (Abschluss-Review R1).
+    fn editor_rebuild_failed(&mut self, e: crate::render::RenderError) {
+        self.editor_gpu_released = true;
+        self.set_banner(crate::session::Banner::error(e.text));
     }
 
     /// Je `logic()`: Ereignisse von Decode, Upload und Vorschaubild-Lesen,
@@ -1049,7 +1078,18 @@ impl<R: Renderer> LumenApp<R> {
                             self.install_editor_proxy(generation, p, true);
                         }
                     }
-                    Err(e) => eprintln!("lumen: Lupe hochladen: {e}"),
+                    Err(e) => {
+                        eprintln!("lumen: Editor-Neuaufbau: {e}");
+                        let passt = self
+                            .session
+                            .as_ref()
+                            .is_some_and(|s| s.generation == generation)
+                            && self.loupe.is_none()
+                            && self.compare.is_none();
+                        if passt {
+                            self.editor_rebuild_failed(e);
+                        }
+                    }
                 }
                 continue;
             }

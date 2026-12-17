@@ -4185,9 +4185,23 @@ impl<R: Renderer> LumenApp<R> {
         self.foreign = None;
         // Oeffnen per Dialog, Ablegen oder Kommandozeile zeigt den Editor
         // (A22); lose Dateien haben keine Katalog-ID (Task 16 setzt sie).
+        // Eine offene Lupe bzw. ein offener Vergleich schliesst dabei (ohne
+        // Rueckweg in die alte Sitzung): `set_view` reiht sonst
+        // `EnterEditor` ein, hier wird `view` direkt gesetzt (Abschluss-
+        // Review R1).
         if origin != OpenOrigin::Nav {
+            self.close_loupe_with(false, false);
+            self.close_compare(false);
             self.view = MainView::Editor;
         }
+        // Neue Sitzung: ihr Ladeweg (Proxy aus `lumen-prepare`) baut die
+        // GPU-Mittel des Editors auf, solange nichts sie belegt; ein
+        // abgegebenes `Full` gehoert der alten Sitzung.
+        if self.loupe.is_none() && self.compare.is_none() {
+            self.editor_gpu_released = false;
+        }
+        self.session_full_weak = None;
+        self.session_full_hold = None;
         self.library_notice = None;
         self.catalog_nav = CatalogNav::default();
         self.generation += 1;
