@@ -4736,28 +4736,34 @@ impl<R: Renderer> LumenApp<R> {
             ..*kc
         };
         let mut umschalten = false;
-        raw.events.retain(|e| match e {
-            egui::Event::Key {
-                key,
-                pressed,
-                repeat,
-                modifiers,
-                ..
-            } => {
-                let ev = lumen_core::editor::keys::KeyEvent {
-                    key: input::map_key(*key),
-                    pressed: *pressed,
-                    repeat: *repeat,
-                    mods: input::mods_from(*modifiers),
-                };
-                if lumen_core::editor::keys::key_action(&ev, &frei) == Some(cmd::PRESETS_OPEN) {
-                    umschalten = true;
-                    false
-                } else {
-                    true
+        // AltGr-Zeichen (AltGr+P = „þ“) sind kein `P` (Review R2 app-loupe).
+        let fremd = input::fremdes_zeichen(&raw.events);
+        let mut i = 0;
+        raw.events.retain(|e| {
+            let fremd = fremd.get(i).copied().unwrap_or(false);
+            i += 1;
+            match e {
+                egui::Event::Key {
+                    key,
+                    pressed,
+                    repeat,
+                    modifiers,
+                    ..
+                } if !fremd => {
+                    let ev = lumen_core::editor::keys::KeyEvent {
+                        key: input::map_key(*key),
+                        pressed: *pressed,
+                        repeat: *repeat,
+                        mods: input::mods_from(*modifiers),
+                    };
+                    if lumen_core::editor::keys::key_action(&ev, &frei) == Some(cmd::PRESETS_OPEN) {
+                        umschalten = true;
+                        false
+                    } else {
+                        true
+                    }
                 }
             }
-            _ => true,
         });
         if umschalten {
             self.dispatch(cmd::PRESETS_OPEN);
@@ -4767,6 +4773,7 @@ impl<R: Renderer> LumenApp<R> {
     /// Antworten des Katalogs auf Preset-Auftraege (Ruling C-K16).
     fn on_preset_event(&mut self, e: CatalogEvent) {
         match e {
+                _ => true,
             CatalogEvent::PresetsListed { req, presets } => {
                 self.on_batch_presets(req, &presets);
                 if let Some((r, genre, generation)) = self.suggest_req

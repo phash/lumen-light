@@ -180,6 +180,53 @@ pub fn context_from(ctx: &egui::Context, app: &AppFlags) -> KeyContext {
     }
 }
 
+/// Zeichen, das eine gedrueckte Taste ohne Ebenenwechsel tippt (`None` =
+/// Taste ohne Text oder ohne Einzeltaste). Buchstaben ohne Gross-/
+/// Kleinschreibung (Feststelltaste, Umschalt), siehe `fremdes_zeichen`.
+fn eigener_text(k: Key) -> Option<&'static str> {
+    match k {
+        Key::Space => Some(" "),
+        Key::Plus => Some("+"),
+        Key::Minus => Some("-"),
+        Key::Equals => Some("="),
+        Key::Questionmark => Some("?"),
+        Key::Backslash => Some("\\"),
+        _ => {
+            let n = k.name();
+            (n.len() == 1 && n.chars().all(|c| c.is_ascii_alphanumeric())).then_some(n)
+        }
+    }
+}
+
+/// Je Ereignis: eine gedrueckte Taste, deren Text im selben Frame (egui-winit
+/// schickt ihn direkt hinter `Event::Key`) nicht zur Taste passt. Das ist eine
+/// AltGr-/Ebenen-Kombination wie AltGr+3 = „³“ oder AltGr+E = „€“: unter
+/// Linux ist AltGr kein Alt (ISO_Level3_Shift), und egui-winit faellt fuer
+/// Zeichen ohne egui-Taste auf die physische Taste zurueck. Solche Tasten
+/// loesen keine Einzeltaste aus (Spec „Tasten: AltGr … keine Einzeltaste“,
+/// Web `e.key`); egui bekommt sie unveraendert. Taste ohne folgenden Text
+/// (Tests, Strg-Kombinationen) gilt als passend.
+pub fn fremdes_zeichen(events: &[Event]) -> Vec<bool> {
+    let mut out = vec![false; events.len()];
+    for (i, e) in events.iter().enumerate() {
+        let Event::Key {
+            key, pressed: true, ..
+        } = e
+        else {
+            continue;
+        };
+        let Some(Event::Text(t)) = events.get(i + 1) else {
+            continue;
+        };
+        out[i] = match eigener_text(*key) {
+            Some(eigen) => !t.eq_ignore_ascii_case(eigen),
+            // Taste ohne eigenes Zeichen, die trotzdem Text tippt.
+            None => map_key(*key) != EdKey::Other,
+        };
+    }
+    out
+}
+
 /// Wie `preprocess`, mit Wiederholungs-Flag je Befehl; `esc` = Zustand des
 /// Esc-Stapels (das Popup kommt aus `kc`), `handle_focused` = ein
 /// Overlay-Griff hat den Fokus (Pfeile bleiben ohne Befehl bei egui).
@@ -194,72 +241,83 @@ pub fn preprocess_keys(
         ..*esc
     };
     let mut out = Vec::new();
-    raw.events.retain(|e| match e {
-        Event::WindowFocused(false) => {
-            out.push(KeyCommand {
-                command: cmd::VIEW_BYPASS_OFF,
-                repeat: false,
-            });
-            true
+    let fremd = fremdes_zeichen(&raw.events);
+    let mut i = 0;
+    raw.events.retain(|e| {
+        let fremd = fremd.get(i).copied().unwrap_or(false);
+        i += 1;
+        if fremd {
+            return true;
         }
-        Event::Key {
-            key,
-            pressed,
-            repeat,
-            modifiers,
-            ..
-        } => {
-            let ev = KeyEvent {
-                key: map_key(*key),
-                pressed: *pressed,
-                repeat: *repeat,
-                mods: mods_from(*modifiers),
-            };
-            if ev.key == EdKey::Other {
-                return true;
+        match e {
+            Event::WindowFocused(false) => {
+                out.push(KeyCommand {
+                    command: cmd::VIEW_BYPASS_OFF,
+                    repeat: false,
+                });
+                true
             }
-            let pfeil = matches!(
-                ev.key,
-                EdKey::ArrowLeft | EdKey::ArrowRight | EdKey::ArrowUp | EdKey::ArrowDown
-            );
-            if handle_focused && pfeil && !ev.mods.ctrl && !ev.mods.alt {
-                return true;
-            }
-            let befehl = |command| KeyCommand {
-                command,
-                repeat: *repeat,
-            };
-            match key_action(&ev, kc) {
-                None => true,
-                Some(cmd::ESCAPE) => match escape_step(&esc) {
-                    // egui schliesst das Menue selbst.
-                    EscStep::ClosePopup => true,
-                    // Ohne Wirkung: egui wuerde sonst den Fokus loeschen.
-                    EscStep::Nothing => false,
-                    // Jede andere Stufe verbraucht die Taste.
-                    _ => {
-                        out.push(befehl(cmd::ESCAPE));
+            Event::Key {
+                key,
+                pressed,
+                repeat,
+                modifiers,
+                ..
+            } => {
+                let ev = KeyEvent {
+                    key: map_key(*key),
+                    pressed: *pressed,
+                    repeat: *repeat,
+                    mods: mods_from(*modifiers),
+                };
+                if ev.key == EdKey::Other {
+                    return true;
+                }
+                let pfeil = matches!(
+                    ev.key,
+                    EdKey::ArrowLeft | EdKey::ArrowRight | EdKey::ArrowUp | EdKey::ArrowDown
+                );
+                if handle_focused && pfeil && !ev.mods.ctrl && !ev.mods.alt {
+                    return true;
+                }
+                let befehl = |command| KeyCommand {
+                    command,
+                    repeat: *repeat,
+                };
+                match key_action(&ev, kc) {
+                    None => true,
+                    Some(cmd::ESCAPE) => match escape_step(&esc) {
+                        // egui schliesst das Menue selbst.
+                        EscStep::ClosePopup => true,
+                        // Ohne Wirkung: egui wuerde sonst den Fokus loeschen.
+                        EscStep::Nothing => false,
+                        // Jede andere Stufe verbraucht die Taste.
+                        _ => {
+                            out.push(befehl(cmd::ESCAPE));
+                            false
+                        }
+                    },
+                    Some(c @ (cmd::NAV_PREV | cmd::NAV_NEXT)) => {
+                        out.push(befehl(c));
                         false
                     }
-                },
-                Some(c @ (cmd::NAV_PREV | cmd::NAV_NEXT)) => {
-                    out.push(befehl(c));
-                    false
-                }
-                // Bibliotheks- und Lupen-Befehle verbrauchen die Taste (sonst
-                // klickt egui die fokussierte Kachel per Leertaste/Enter an
-                // bzw. wandert der Fokus mit den Pfeilen).
-                Some(c) if c.starts_with("builtin.library.") || c.starts_with("builtin.loupe.") => {
-                    out.push(befehl(c));
-                    false
-                }
-                Some(c) => {
-                    out.push(befehl(c));
-                    true
+                    // Bibliotheks- und Lupen-Befehle verbrauchen die Taste (sonst
+                    // klickt egui die fokussierte Kachel per Leertaste/Enter an
+                    // bzw. wandert der Fokus mit den Pfeilen).
+                    Some(c)
+                        if c.starts_with("builtin.library.") || c.starts_with("builtin.loupe.") =>
+                    {
+                        out.push(befehl(c));
+                        false
+                    }
+                    Some(c) => {
+                        out.push(befehl(c));
+                        true
+                    }
                 }
             }
+            _ => true,
         }
-        _ => true,
     });
     out
 }
@@ -561,6 +619,79 @@ mod tests {
         let mut raw = eingabe(vec![taste(Key::Escape, true, false, Modifiers::NONE)]);
         assert!(preprocess_keys(&mut raw, &bib, &EscInput::default(), false).is_empty());
         assert!(raw.events.is_empty());
+    }
+
+    #[test]
+    fn altgr_zeichen_loest_keine_einzeltaste_aus() {
+        // Linux: AltGr = ISO_Level3_Shift, keine Modifikatoren; egui-winit
+        // faellt fuer „³“/„€“/„»“/„²“ auf die physische Taste zurueck und
+        // schickt danach den Text (Review R2 app-loupe, Finding 1).
+        let lupe = KeyContext {
+            view: Scope::Library,
+            overlay: Overlay::Loupe { zoomed: false },
+            ..kontext()
+        };
+        let esc = EscInput {
+            overlay: lupe.overlay,
+            ..EscInput::default()
+        };
+        let mut raw = eingabe(vec![
+            taste(Key::Num3, true, false, Modifiers::NONE),
+            Event::Text("\u{b3}".into()),
+            taste(Key::Num2, true, false, Modifiers::NONE),
+            Event::Text("\u{b2}".into()),
+            taste(Key::E, true, false, Modifiers::NONE),
+            Event::Text("\u{20ac}".into()),
+            taste(Key::X, true, false, Modifiers::NONE),
+            Event::Text("\u{bb}".into()),
+        ]);
+        let k = preprocess_keys(&mut raw, &lupe, &esc, false);
+        assert!(k.is_empty(), "keine Einzeltaste: {k:?}");
+        assert_eq!(raw.events.len(), 8, "egui bekommt alles unveraendert");
+
+        // Gegenprobe: passender Text (auch Grossbuchstabe per Feststelltaste)
+        // und Taste ohne Text loesen weiter aus.
+        let bib = KeyContext {
+            view: Scope::Library,
+            tile_focused: true,
+            ..kontext()
+        };
+        let mut raw = eingabe(vec![
+            taste(Key::Num3, true, false, Modifiers::NONE),
+            Event::Text("3".into()),
+            taste(Key::X, true, false, Modifiers::NONE),
+            Event::Text("X".into()),
+            taste(Key::Num2, true, false, Modifiers::NONE),
+        ]);
+        let k: Vec<&str> = preprocess_keys(&mut raw, &bib, &EscInput::default(), false)
+            .into_iter()
+            .map(|k| k.command)
+            .collect();
+        assert_eq!(
+            k,
+            vec![
+                cmd::LIBRARY_RATE_3,
+                cmd::LIBRARY_FLAG_REJECT,
+                cmd::LIBRARY_RATE_2
+            ]
+        );
+        // `\` per AltGr+ss: das Zeichen passt, bleibt also `\`.
+        let mut raw = eingabe(vec![
+            taste(Key::Backslash, true, false, Modifiers::NONE),
+            Event::Text("\\".into()),
+        ]);
+        assert_eq!(
+            preprocess(&mut raw, &kontext(), false, false),
+            vec![cmd::VIEW_BYPASS_ON]
+        );
+        let mut raw = eingabe(vec![
+            taste(Key::Num3, true, false, Modifiers::NONE),
+            Event::Text("\u{b3}".into()),
+        ]);
+        assert!(fremdes_zeichen(&raw.events)[0]);
+        assert!(!fremdes_zeichen(&raw.events)[1]);
+        raw.events.truncate(1);
+        assert!(!fremdes_zeichen(&raw.events)[0], "ohne Text kein Befund");
     }
 
     #[test]
