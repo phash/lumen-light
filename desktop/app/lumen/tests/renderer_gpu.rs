@@ -1011,6 +1011,66 @@ fn schaerfe_ohne_upload_im_ui_thread() {
     kein_fehler(&r);
 }
 
+/// Review R2 app-loupe, Finding 5 (Task 7c aufgeschoben): scheitert nur der
+/// Upload der Kachel-Kanten, bleibt die 1:1-Kachel; das Overlay nimmt die
+/// Maske der Bild-Messung. Der naechste Auftrag laedt die Kanten wieder.
+#[test]
+fn kachel_ohne_kanten_bei_kanten_fehler() {
+    let _sperre = exklusiv();
+    let mut r = renderer();
+    let prepare = r.preparer();
+    let voll = Arc::new(verlauf(600, 400));
+    let rauschen = lumen_gpu::NoiseModel {
+        sigma: [[0.0; 8]; 3],
+        ref_long_edge: 600,
+    };
+    let map = prepare(PrepareJob::Sharpness {
+        full: Arc::clone(&voll),
+        noise: rauschen,
+        edges_long_edge: 300,
+    })
+    .expect("Messung")
+    .sharpness()
+    .expect("Messung");
+    let params = DevelopParams::from_adjustments(&Adjustments::new_image());
+    let out = lumen_gpu::output_size(600, 400, &params);
+    let tile = [100, 50, 200, 120];
+    let rr = lumen_gpu::RenderRef {
+        src_size: [600, 400],
+        window: lumen_gpu::source_window(&params, [600, 400], out, tile),
+        out_size: out,
+        out_tile: tile,
+    };
+    let job = || PrepareJob::Tile {
+        generation: 6,
+        full: Arc::clone(&voll),
+        r: rr,
+        thresholds: Some(map.thresholds),
+    };
+    r.__fail_tile_edges(1);
+    let k = prepare(job()).expect("Kachel trotz Kanten-Fehler");
+    assert_eq!(k.kind(), PreparedKind::Tile);
+    r.install_slot(RenderSlot::Tile, k);
+    assert!(!r.__has_tile_edges(), "ohne Kachel-Kanten");
+    r.render_slot(RenderSlot::Tile, &params)
+        .expect("Kachel rendern");
+    assert_eq!(
+        r.slot_texture(RenderSlot::Tile).map(|t| t.1),
+        Some([200, 120])
+    );
+    r.render_overlay_slot(RenderSlot::Tile, &map, &params, OverlayMode::Edges)
+        .expect("Overlay mit Bild-Messung");
+    assert_eq!(
+        r.overlay_texture(RenderSlot::Tile).map(|t| t.1),
+        Some([200, 120])
+    );
+    // Haken verbraucht: der naechste Auftrag hat wieder Kanten.
+    r.install_slot(RenderSlot::Tile, prepare(job()).expect("Kachel"));
+    assert!(r.__has_tile_edges(), "Kanten wieder da");
+    r.drop_slot(RenderSlot::Tile);
+    kein_fehler(&r);
+}
+
 /// Abschluss-Review R1 gpu-raw (Findings 1/2): `drop_slot` und ein
 /// Kachelwechsel geben die Overlay-Bindungsgruppen frei, die Kanten- bzw.
 /// Heatmap-Texturen des Platzes halten; nach dem Schliessen bleibt keine im

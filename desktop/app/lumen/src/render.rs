@@ -25,6 +25,7 @@ pub mod fake;
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use lumen_gpu::{NoiseModel, estimate_noise};
@@ -658,6 +659,9 @@ pub struct WgpuRenderer {
     /// N7 Task 7c: Schaerfe-Uploads auf dem UI-Thread (Messung bzw.
     /// Kachel-Maske), nur Tests.
     overlay_uploads: u64,
+    /// Testhaken: so viele weitere Kachel-Kanten-Uploads scheitern
+    /// (`__fail_tile_edges`, Review R2 app-loupe, Finding 5).
+    tile_edges_fail: Arc<AtomicU32>,
 }
 
 impl WgpuRenderer {
@@ -667,6 +671,19 @@ impl WgpuRenderer {
     pub fn __read_slot(&self, s: RenderSlot) -> Option<Vec<u8>> {
         let out = self.slots.get(&s)?.out.as_ref()?;
         lumen_gpu::__read_texture(&self.gpu, &out.texture, 4)
+    }
+
+    /// Testhaken: die naechsten `n` Uploads der Kachel-Kanten (`PrepareJob::
+    /// Tile` mit Schwellen) scheitern wie bei fehlendem Grafikspeicher.
+    pub fn __fail_tile_edges(&self, n: u32) {
+        self.tile_edges_fail.store(n, Ordering::SeqCst);
+    }
+
+    /// Hat die Kachel eine Kanten-Maske in voller Aufloesung? (Test)
+    pub fn __has_tile_edges(&self) -> bool {
+        self.slots
+            .get(&RenderSlot::Tile)
+            .is_some_and(|x| x.tile_edges.is_some())
     }
 
     /// `egui` ist `RenderState::renderer` von eframe (bzw. in Tests ein
@@ -697,6 +714,7 @@ impl WgpuRenderer {
             thumb_tex: None,
             slots: HashMap::new(),
             overlay_uploads: 0,
+            tile_edges_fail: Arc::new(AtomicU32::new(0)),
             full_timer: GpuTimer::new(&gpu),
             drag_timer: GpuTimer::new(&gpu),
             gpu,
@@ -1235,11 +1253,15 @@ fn lese_textur(proxy: Option<&ProxySatz>, t: Target) -> Option<&wgpu::Texture> {
 /// Laedt einen Auftrag hoch; Puffer und Texturen in Fehlerbereichen
 /// (OutOfMemory, Validation, Spec „Fehlerbehandlung“). Die Bereiche gelten
 /// je Thread, hier also fuer `lumen-prepare`.
-fn vorbereiten(gpu: &Gpu, job: PrepareJob) -> Result<WgpuPrepared, RenderError> {
+fn vorbereiten(
+    gpu: &Gpu,
+    job: PrepareJob,
+    kanten_fehler: &AtomicU32,
+) -> Result<WgpuPrepared, RenderError> {
     let kachel = job.kind() == PreparedKind::Tile;
     let oom = gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     let validation = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let ergebnis = vorbereiten_ohne_bereich(gpu, job);
+    let ergebnis = vorbereiten_ohne_bereich(gpu, job, kanten_fehler);
     let fehler_validation = pollster::block_on(validation.pop());
     let fehler_oom = pollster::block_on(oom.pop());
     let ergebnis = ergebnis?;
@@ -1260,7 +1282,48 @@ fn vorbereiten(gpu: &Gpu, job: PrepareJob) -> Result<WgpuPrepared, RenderError> 
     Ok(ergebnis)
 }
 
-fn vorbereiten_ohne_bereich(gpu: &Gpu, job: PrepareJob) -> Result<WgpuPrepared, RenderError> {
+/// Kanten-Maske einer Zoom-Kachel in voller Aufloesung (Spec „1:1-Zoom“
+/// beim Overlay) messen und hochladen, in eigenen Fehlerbereichen: scheitert
+/// nur sie (z. B. Grafikspeicher), bleibt die Kachel und das Overlay nimmt
+/// die Maske der Bild-Messung (Review R2 app-loupe, Finding 5, Task 7c
+/// aufgeschoben). Nur ein Geraeteverlust ist ein Fehler.
+fn kachel_kanten(
+    gpu: &Gpu,
+    full: &Rgb16Image,
+    window: [u32; 4],
+    t: &Thresholds,
+    kanten_fehler: &AtomicU32,
+) -> Result<Option<TileEdges>, RenderError> {
+    let k = lumen_gpu::sharpness::measure_tile(full, window, t);
+    let oom = gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let validation = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let haken = kanten_fehler
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+        .is_ok();
+    let ergebnis = if haken {
+        Err(GpuError::OutOfMemory("Testhaken Kachel-Kanten".into()))
+    } else {
+        TileEdges::upload(gpu, &k, window)
+    };
+    let fehler_validation = pollster::block_on(validation.pop());
+    let fehler_oom = pollster::block_on(oom.pop());
+    let fehler = match (ergebnis, fehler_oom.or(fehler_validation)) {
+        (Ok(kanten), None) => return Ok(Some(kanten)),
+        (Err(e), _) => e.to_string(),
+        (Ok(_), Some(e)) => e.to_string(),
+    };
+    if let Some(grund) = gpu.lost_reason() {
+        return Err(GpuError::DeviceLost(grund).into());
+    }
+    eprintln!("lumen: Kachel-Kanten nicht hochgeladen, Overlay mit Bild-Messung: {fehler}");
+    Ok(None)
+}
+
+fn vorbereiten_ohne_bereich(
+    gpu: &Gpu,
+    job: PrepareJob,
+    kanten_fehler: &AtomicU32,
+) -> Result<WgpuPrepared, RenderError> {
     if let Some(grund) = gpu.lost_reason() {
         return Err(GpuError::DeviceLost(grund).into());
     }
@@ -1398,12 +1461,10 @@ fn vorbereiten_ohne_bereich(gpu: &Gpu, job: PrepareJob) -> Result<WgpuPrepared, 
             // Kanten in voller Aufloesung mit der Schwelle der Bild-Messung
             // (Spec „1:1-Zoom“ beim Overlay).
             // Als Textur hier hochgeladen (Ruling 5), nicht im Overlay-Pass.
-            let kanten = thresholds
-                .map(|t| {
-                    let k = lumen_gpu::sharpness::measure_tile(&full, r.window, &t);
-                    TileEdges::upload(gpu, &k, r.window)
-                })
-                .transpose()?;
+            let kanten = match thresholds {
+                Some(t) => kachel_kanten(gpu, &full, r.window, &t, kanten_fehler)?,
+                None => None,
+            };
             Ok(WgpuPrepared(Inhalt::Tile(source, r, kanten)))
         }
         PrepareJob::Sharpness {
@@ -1427,7 +1488,8 @@ impl Renderer for WgpuRenderer {
 
     fn preparer(&self) -> Preparer<WgpuPrepared> {
         let gpu = Arc::clone(&self.gpu);
-        Arc::new(move |job| vorbereiten(&gpu, job))
+        let kanten_fehler = Arc::clone(&self.tile_edges_fail);
+        Arc::new(move |job| vorbereiten(&gpu, job, &kanten_fehler))
     }
 
     fn install(&mut self, p: WgpuPrepared) {
