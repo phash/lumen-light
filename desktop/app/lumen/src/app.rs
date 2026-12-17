@@ -7034,10 +7034,15 @@ impl<R: Renderer> LumenApp<R> {
 
     /// Alle offenen Auftraege sofort (Beenden, Grafikfehler); offene Fragen
     /// gelten als „Trotzdem behalten“. Liefert die Zahl der Auftraege.
+    /// Liegengebliebene Katalog-Staende (Writer-Fehler) gehen noch einmal
+    /// raus; das Warten auf `upsert_edit` (Frist des Beendens) gilt auch
+    /// ihnen (Abschluss-Review Nachlauf app-data 5). Scheitern sie wieder,
+    /// bleibt es bei diesem einen Versuch.
     pub fn write_all_now(&mut self) -> usize {
         let now = self.clock.now();
         self.state.flush();
         self.note_edit(now);
+        self.retry_upserts();
         let orders = self.autosave.on_quit(now);
         let n = orders.len();
         for o in orders {

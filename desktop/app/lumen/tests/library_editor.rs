@@ -2073,3 +2073,39 @@ fn undo_waehrend_laden_startet_mit_stand_danach() {
     assert_eq!(belichtung(&l), 0.0, "Stand nach dem Rueckgaengig");
     assert_eq!(revision_offen(&l), 0);
 }
+
+// ----- Abschluss-Review Nachlauf app-data -----
+
+/// Nachlauf app-data 5: ein liegengebliebener Stand (Writer-Fehler) geht
+/// beim Beenden noch einmal an den Katalog, mit seiner Revision; Beenden
+/// wartet auf die Antwort.
+#[test]
+fn beenden_sendet_liegengebliebenen_stand() {
+    let d = TempDir::new("nl-beenden-retry");
+    let z = echte_zeilen(d.path(), &[1]);
+    let neben = beside_path(&z[&1].path);
+    let mut l = bibliothek_ids(
+        vec![ImageId(1)],
+        Aufbau {
+            zeilen: z,
+            ..Aufbau::default()
+        },
+    );
+    l.fake.set_fail_edits(true);
+    l.app().open_catalog_image(ImageId(1));
+    l.laufen(1);
+    antworte_edit(&mut l, 1, Some(stand(0.1)), 3);
+    warte_offen(&mut l, 1);
+    warte_fingerabdruck(&mut l);
+    speichern_bis_datei(&mut l, &neben, 0.5);
+    assert_eq!(upserts(&l), 1);
+    assert_eq!(l.a().edit_counters().failures, 1);
+    l.fake.set_fail_edits(false);
+    let fehler = l.app().exit_sync();
+    assert!(fehler.is_empty(), "{fehler:?}");
+    let u = l.fake.upserted();
+    assert_eq!(u.len(), 2, "{:?}", l.fake.calls());
+    assert_eq!(u[1].state.adjustments.exposure, 0.5);
+    assert_eq!(u[1].expected, Some(3));
+    assert_eq!(l.fake.revision(ImageId(1)), 4, "im Katalog angekommen");
+}
