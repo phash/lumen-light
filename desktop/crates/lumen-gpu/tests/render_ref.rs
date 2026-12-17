@@ -16,9 +16,12 @@
 //!
 //! Quelle: Golden-Quelle `Nikon_D7100` (512 x 341, im Repo).
 
+#[path = "common/ausschnitt.rs"]
+mod ausschnitt;
 #[path = "common/golden.rs"]
 mod golden;
 
+use ausschnitt::{ausschnitt_rgb16, ausschnitt_rgba8};
 use golden::{GoldenSet, golden_root, gpu_fuer_test, load_sets, read_source};
 use lumen_gpu::{
     DevelopParams, Developer, Gpu, GpuError, RenderRef, SourceTexture, estimate_noise, output_size,
@@ -123,30 +126,6 @@ fn kachel(
     lies(gpu, &tex)
 }
 
-/// Ausschnitt `t` (x, y, w, h) aus einem RGBA8-Bild der Breite `w`.
-fn ausschnitt(rgba: &[u8], w: u32, t: [u32; 4]) -> Vec<u8> {
-    let mut out = Vec::with_capacity((t[2] * t[3] * 4) as usize);
-    for y in t[1]..t[1] + t[3] {
-        let s = ((y * w + t[0]) * 4) as usize;
-        out.extend_from_slice(&rgba[s..s + (t[2] * 4) as usize]);
-    }
-    out
-}
-
-/// Ausschnitt `f` (x, y, w, h) einer `Rgb16Image`.
-fn fenster(img: &Rgb16Image, f: [u32; 4]) -> Rgb16Image {
-    let mut data = Vec::with_capacity((f[2] * f[3] * 3) as usize);
-    for y in f[1]..f[1] + f[3] {
-        let s = ((y * img.width + f[0]) * 3) as usize;
-        data.extend_from_slice(&img.data[s..s + (f[2] * 3) as usize]);
-    }
-    Rgb16Image {
-        width: f[2],
-        height: f[3],
-        data,
-    }
-}
-
 fn max_abw(a: &[u8], b: &[u8]) -> u8 {
     assert_eq!(a.len(), b.len());
     a.iter()
@@ -227,7 +206,7 @@ fn kachel_wie_ganzes() {
                 out_tile: t,
             };
             let k = kachel(gpu, &dev, &src, &p, r);
-            max = max.max(max_abw(&k, &ausschnitt(&voll, out[0], t)));
+            max = max.max(max_abw(&k, &ausschnitt_rgba8(&voll, out[0], t)));
         }
         eprintln!("{id}: Kacheln gegen Ganzes max |d| = {max}/255");
         assert!(max <= 1, "{id}: max |d| {max} > 1");
@@ -254,7 +233,7 @@ fn fenster_mit_rand_wie_ganzes() {
         let x1 = (t[0] + t[2] + RAND).min(out[0]);
         let y1 = (t[1] + t[3] + RAND).min(out[1]);
         let f = [x0, y0, x1 - x0, y1 - y0];
-        let fsrc = SourceTexture::upload(gpu, &fenster(&img, f)).expect("Upload Fenster");
+        let fsrc = SourceTexture::upload(gpu, &ausschnitt_rgb16(&img, f)).expect("Upload Fenster");
         let r = RenderRef {
             src_size: out,
             window: f,
@@ -262,7 +241,7 @@ fn fenster_mit_rand_wie_ganzes() {
             out_tile: t,
         };
         let k = kachel(gpu, &dev, &fsrc, &p, r);
-        let d = max_abw(&k, &ausschnitt(&voll, out[0], t));
+        let d = max_abw(&k, &ausschnitt_rgba8(&voll, out[0], t));
         eprintln!("Kachel {t:?} Fenster {f:?}: max |d| = {d}/255");
         max = max.max(d);
     }

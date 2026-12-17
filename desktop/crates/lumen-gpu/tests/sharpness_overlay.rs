@@ -19,11 +19,14 @@
 //!   (`release_overlay`/`release_overlay_tile` lassen keine Kanten-/
 //!   Heatmap-Views im Cache zurueck).
 
+#[path = "common/ausschnitt.rs"]
+mod ausschnitt;
 #[path = "common/golden.rs"]
 mod golden;
 #[path = "common/paritaet.rs"]
 mod paritaet;
 
+use ausschnitt::{ausschnitt_rgb16, ausschnitt_rgba8, einsetzen_rgba8};
 use golden::gpu_fuer_test;
 use lumen_core::adjustments::Adjustments;
 use lumen_core::editor::view_window::zoom_tile_plan;
@@ -161,42 +164,6 @@ fn b(v: f32) -> u8 {
     (v * 255.0).round() as u8
 }
 
-/// Ausschnitt `f` (x, y, w, h).
-fn ausschnitt(img: &Rgb16Image, f: [u32; 4]) -> Rgb16Image {
-    let mut data = Vec::with_capacity(f[2] as usize * f[3] as usize * 3);
-    let breite = img.width as usize;
-    for y in f[1] as usize..(f[1] + f[3]) as usize {
-        let s = (y * breite + f[0] as usize) * 3;
-        data.extend_from_slice(&img.data[s..s + f[2] as usize * 3]);
-    }
-    Rgb16Image {
-        width: f[2],
-        height: f[3],
-        data,
-    }
-}
-
-/// RGBA8-Ausschnitt `f` eines Bildes der Breite `w`.
-fn ausschnitt_rgba8(img: &[u8], w: u32, f: [u32; 4]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(f[2] as usize * f[3] as usize * 4);
-    for y in f[1]..f[1] + f[3] {
-        let s = ((y * w + f[0]) * 4) as usize;
-        out.extend_from_slice(&img[s..s + f[2] as usize * 4]);
-    }
-    out
-}
-
-/// Setzt die Kachel `k` an `t` in eine Kopie von `ganz` (Naht-Pruefung).
-fn einsetzen_rgba8(ganz: &[u8], w: u32, t: [u32; 4], k: &[u8]) -> Vec<u8> {
-    let mut out = ganz.to_vec();
-    let zeile = t[2] as usize * 4;
-    for j in 0..t[3] as usize {
-        let d = ((t[1] as usize + j) * w as usize + t[0] as usize) * 4;
-        out[d..d + zeile].copy_from_slice(&k[j * zeile..(j + 1) * zeile]);
-    }
-    out
-}
-
 /// Crop + 10 Grad + Linse aus dem D7100-Profil (`frame_sets::frame_edit`).
 fn crop_10grad_linse() -> DevelopParams {
     let mut p = neutral();
@@ -325,7 +292,7 @@ fn kachel_overlay_wie_ganzes() {
         QUELLE[0],
         QUELLE[1],
     ];
-    let img = ausschnitt(&voll, q);
+    let img = ausschnitt_rgb16(&voll, q);
     drop(voll);
     let src_size = [img.width, img.height];
     // Volle Kanten-Aufloesung (ungepoolt) wie die Kachelmaske.

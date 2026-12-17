@@ -3,9 +3,12 @@
 //! Zwischenkopie des Ausschnitts und ohne Half-Puffer in voller Groesse. Das
 //! Ergebnis gleicht `upload` des ausgeschnittenen Bildes.
 
+#[path = "common/ausschnitt.rs"]
+mod ausschnitt;
 #[path = "common/golden.rs"]
 mod golden;
 
+use ausschnitt::ausschnitt_rgb16;
 use golden::gpu_fuer_test;
 use lumen_core::adjustments::Adjustments;
 use lumen_gpu::{DevelopParams, Developer, GpuError, SourceTexture};
@@ -28,19 +31,6 @@ fn muster(w: u32, h: u32) -> Rgb16Image {
     }
 }
 
-fn ausschnitt(img: &Rgb16Image, f: [u32; 4]) -> Rgb16Image {
-    let mut data = Vec::new();
-    for y in f[1]..f[1] + f[3] {
-        let s = ((y * img.width + f[0]) * 3) as usize;
-        data.extend_from_slice(&img.data[s..s + f[2] as usize * 3]);
-    }
-    Rgb16Image {
-        width: f[2],
-        height: f[3],
-        data,
-    }
-}
-
 #[test]
 fn fenster_upload_wie_ausschnitt() {
     let gpu = gpu_fuer_test();
@@ -51,7 +41,7 @@ fn fenster_upload_wie_ausschnitt() {
     // -> vier Streifen, der letzte kuerzer.
     let img = muster(1700, 1300);
     for f in [[37, 91, 1500, 1100], [0, 0, 1700, 1300], [1699, 1299, 1, 1]] {
-        let a = SourceTexture::upload(gpu, &ausschnitt(&img, f)).expect("upload");
+        let a = SourceTexture::upload(gpu, &ausschnitt_rgb16(&img, f)).expect("upload");
         let b = SourceTexture::upload_window(gpu, &img, f).expect("upload_window");
         assert_eq!((b.width, b.height), (f[2], f[3]));
         let ra = dev.render_to_rgba8(gpu, &a, &p).expect("render a");

@@ -12,11 +12,14 @@
 //!   Weg, `evict_source(a)` -> naechster Render von a rechnet Entrauschen und
 //!   Detail neu, b bleibt Treffer. Masken-Wirkung wird nicht geprueft (bleibt).
 
+#[path = "common/ausschnitt.rs"]
+mod ausschnitt;
 #[path = "common/golden.rs"]
 mod golden;
 #[path = "common/paritaet.rs"]
 mod paritaet;
 
+use ausschnitt::{ausschnitt_rgb16, einsetzen_rgb16};
 use golden::{GoldenSet, golden_root, gpu_fuer_test, load_sets, read_source};
 use lumen_core::editor::view_window::zoom_tile_plan;
 use lumen_core::lens::LensCorrection;
@@ -51,32 +54,6 @@ fn basis() -> DevelopParams {
     a.hsl = set("hsl-mix").adjustments.hsl;
     a.tone_curve = set("curve-s").adjustments.tone_curve;
     DevelopParams::from_adjustments(&a)
-}
-
-/// Ausschnitt `f` (x, y, w, h).
-fn ausschnitt(img: &Rgb16Image, f: [u32; 4]) -> Rgb16Image {
-    let mut data = Vec::with_capacity(f[2] as usize * f[3] as usize * 3);
-    let breite = img.width as usize;
-    for y in f[1] as usize..(f[1] + f[3]) as usize {
-        let s = (y * breite + f[0] as usize) * 3;
-        data.extend_from_slice(&img.data[s..s + f[2] as usize * 3]);
-    }
-    Rgb16Image {
-        width: f[2],
-        height: f[3],
-        data,
-    }
-}
-
-/// Setzt `k` an `t` in eine Kopie von `ganz` (Naht-Pruefung).
-fn einsetzen(ganz: &Rgb16Image, t: [u32; 4], k: &Rgb16Image) -> Rgb16Image {
-    let mut out = ganz.clone();
-    let zeile = t[2] as usize * 3;
-    for j in 0..t[3] as usize {
-        let d = ((t[1] as usize + j) * ganz.width as usize + t[0] as usize) * 3;
-        out.data[d..d + zeile].copy_from_slice(&k.data[j * zeile..(j + 1) * zeile]);
-    }
-    out
 }
 
 fn warte(gpu: &Gpu) {
@@ -192,7 +169,7 @@ fn zoom_kachel_wie_ausschnitt() {
         QUELLE[0],
         QUELLE[1],
     ];
-    let img = ausschnitt(&voll, q);
+    let img = ausschnitt_rgb16(&voll, q);
     drop(voll);
     let src_size = [img.width, img.height];
     let gpu = gpu_fuer_test();
@@ -218,7 +195,8 @@ fn zoom_kachel_wie_ausschnitt() {
             let plan = zoom_tile_plan(scroll, FLAECHE, out_full, denoise);
             let r = plan.render.to_array();
             let window = source_window(&p, src_size, out_full, r);
-            let fenster = SourceTexture::upload(gpu, &ausschnitt(&img, window)).expect("Upload");
+            let fenster =
+                SourceTexture::upload(gpu, &ausschnitt_rgb16(&img, window)).expect("Upload");
             let rr = RenderRef {
                 src_size,
                 window,
@@ -231,8 +209,8 @@ fn zoom_kachel_wie_ausschnitt() {
             warte(gpu);
             let kachel = lies_rgb16(gpu, &tex);
             assert_eq!([kachel.width, kachel.height], [r[2], r[3]]);
-            let anteil = paritaet_bericht(&ausschnitt(&ganz, r), &kachel, &[]);
-            let naht = paritaet_bericht(&ganz, &einsetzen(&ganz, r, &kachel), &[r]);
+            let anteil = paritaet_bericht(&ausschnitt_rgb16(&ganz, r), &kachel, &[]);
+            let naht = paritaet_bericht(&ganz, &einsetzen_rgb16(&ganz, r, &kachel), &[r]);
             eprintln!(
                 "{name} {lage}: R {r:?}, Fenster {window:?}, out {out_full:?}; max16 {}, \
                  ungleich {}, max8 {}, {} von {} Werten > 1/255, max je Kachelkante {}",
