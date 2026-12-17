@@ -647,7 +647,7 @@ fn lupen_platz_eigene_textur() {
         proxy: Arc::new(verlauf(300, 200)),
         drag_edge: 0,
         denoise_drag_edge: 0,
-        outputs: ProxyOutputs::Slot,
+        outputs: ProxyOutputs::Slot(None),
     })
     .expect("Aufbereiten");
     r.install_slot(RenderSlot::Loupe(0), p);
@@ -673,6 +673,47 @@ fn lupen_platz_eigene_textur() {
     kein_fehler(&r);
 }
 
+/// Abschluss-Review R1 (app-loupe 16): `ProxyOutputs::Slot(Some(groesse))`
+/// legt die Ausgabe gleich in der Groesse des Edit-Stands an (Zuschnitt);
+/// `render_slot` behaelt sie (gleiche ID), statt sie neu anzulegen.
+#[test]
+fn platz_ausgabe_in_zuschnitt_groesse() {
+    let _sperre = exklusiv();
+    let mut r = renderer();
+    let prepare = r.preparer();
+    let geo = lumen_gpu::Geometry {
+        crop: lumen_core::transform::CropRect {
+            x0: 0.0,
+            y0: 0.0,
+            x1: 0.5,
+            y1: 0.5,
+        },
+        ..Default::default()
+    };
+    let params = DevelopParams::from_adjustments(&Adjustments::new_image()).with_geometry(geo);
+    let groesse = lumen_gpu::output_size(300, 200, &params);
+    assert_eq!(groesse, [150, 100]);
+    let p = prepare(PrepareJob::Proxy {
+        generation: 4,
+        proxy: Arc::new(verlauf(300, 200)),
+        drag_edge: 0,
+        denoise_drag_edge: 0,
+        outputs: ProxyOutputs::Slot(Some(groesse)),
+    })
+    .expect("Aufbereiten");
+    r.install_slot(RenderSlot::Loupe(0), p);
+    let vorher = r.slot_texture(RenderSlot::Loupe(0)).expect("Ausgabe");
+    assert_eq!(vorher.1, [150, 100]);
+    r.render_slot(RenderSlot::Loupe(0), &params)
+        .expect("Rendern");
+    assert_eq!(
+        r.slot_texture(RenderSlot::Loupe(0)),
+        Some(vorher),
+        "keine neue Ausgabe"
+    );
+    kein_fehler(&r);
+}
+
 /// N7 Task 16 (Uebertrag Task 5 Minor 3): `ProxyOutputs::SourceOnly` legt
 /// keine Ausgabe an. In einen Platz mit Ausgabe bleibt deren Textur (gleiche
 /// ID und Groesse); in einen Platz ohne Ausgabe legt `render_slot` sie an.
@@ -691,7 +732,7 @@ fn nur_quelle_ohne_neue_ausgabe() {
     let params = DevelopParams::from_adjustments(&Adjustments::new_image());
     r.install_slot(
         RenderSlot::Loupe(0),
-        prepare(job(ProxyOutputs::Slot)).expect("a"),
+        prepare(job(ProxyOutputs::Slot(None))).expect("a"),
     );
     r.render_slot(RenderSlot::Loupe(0), &params).expect("a");
     let vorher = r.slot_texture(RenderSlot::Loupe(0)).expect("Ausgabe");
@@ -731,7 +772,7 @@ fn lupen_plaetze_tauschen_und_ausgabe_bleibt() {
         proxy: Arc::new(verlauf(w, h)),
         drag_edge: 0,
         denoise_drag_edge: 0,
-        outputs: ProxyOutputs::Slot,
+        outputs: ProxyOutputs::Slot(None),
     };
     let params = DevelopParams::from_adjustments(&Adjustments::new_image());
     r.install_slot(RenderSlot::Loupe(0), prepare(job(300, 200)).expect("a"));
@@ -837,7 +878,7 @@ fn schaerfe_overlay_je_platz() {
         proxy: Arc::new(verlauf(w, h)),
         drag_edge: 0,
         denoise_drag_edge: 0,
-        outputs: ProxyOutputs::Slot,
+        outputs: ProxyOutputs::Slot(None),
     };
     r.install_slot(RenderSlot::Loupe(0), prepare(proxy(300, 200)).expect("a"));
     r.install_slot(RenderSlot::Loupe(1), prepare(proxy(240, 160)).expect("b"));
@@ -927,7 +968,7 @@ fn schaerfe_ohne_upload_im_ui_thread() {
         proxy: Arc::new(verlauf(300, 200)),
         drag_edge: 0,
         denoise_drag_edge: 0,
-        outputs: ProxyOutputs::Slot,
+        outputs: ProxyOutputs::Slot(None),
     })
     .expect("Proxy");
     r.install_slot(RenderSlot::Loupe(0), proxy);

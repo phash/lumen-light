@@ -843,7 +843,10 @@ fn neuaufbau_nach_zoom_nur_quelle() {
             .filter(|(n, _)| *n == g)
             .map(|(_, o)| o)
             .collect();
-    assert_eq!(erst, vec![ProxyOutputs::Slot], "erster Upload mit Ausgabe");
+    assert!(
+        matches!(erst.as_slice(), [ProxyOutputs::Slot(_)]),
+        "erster Upload mit Ausgabe: {erst:?}"
+    );
     t.zoom_knopf();
     t.warte_kachel(1);
     t.zoom_knopf();
@@ -862,11 +865,43 @@ fn neuaufbau_nach_zoom_nur_quelle() {
             .filter(|(n, _)| *n == g)
             .map(|(_, o)| o)
             .collect();
-    assert_eq!(
-        alle,
-        vec![ProxyOutputs::Slot, ProxyOutputs::SourceOnly],
-        "Neuaufbau ohne neue Ausgabe"
+    assert!(
+        matches!(
+            alle.as_slice(),
+            [ProxyOutputs::Slot(_), ProxyOutputs::SourceOnly]
+        ),
+        "Neuaufbau ohne neue Ausgabe: {alle:?}"
     );
+}
+
+/// Abschluss-Review R1 (app-loupe 16): der erste Upload eines Platzes
+/// bestellt die Ausgabe gleich in der Groesse des Edit-Stands (Zuschnitt),
+/// nicht in Quellgroesse.
+#[test]
+fn erster_upload_mit_zuschnitt_groesse() {
+    let mut t = lupe(1);
+    let mut row = bearbeitet(0.0);
+    row.state.crop = Some(lumen_core::transform::CropRect {
+        x0: 0.0,
+        y0: 0.0,
+        x1: 0.5,
+        y1: 0.5,
+    });
+    t.bereit(1, 6000, 4000, Some(row));
+    let g =
+        t.l.a()
+            .loupe()
+            .and_then(|v| v.image(1))
+            .map(|i| i.generation)
+            .expect("Bild im Fenster");
+    let erst: Vec<ProxyOutputs> =
+        t.l.render
+            .proxy_outputs()
+            .into_iter()
+            .filter(|(n, _)| *n == g)
+            .map(|(_, o)| o)
+            .collect();
+    assert_eq!(erst, vec![ProxyOutputs::Slot(Some([150, 100]))]);
 }
 
 #[test]

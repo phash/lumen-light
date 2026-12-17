@@ -323,11 +323,7 @@ impl<R: Renderer> LumenApp<R> {
         if c.images.iter().any(|i| i.installed || i.uploading) {
             return;
         }
-        let outputs = if self.renderer.slot_texture(c.images[k].slot).is_some() {
-            ProxyOutputs::SourceOnly
-        } else {
-            ProxyOutputs::Slot
-        };
+        let nur_quelle = self.renderer.slot_texture(c.images[k].slot).is_some();
         let i = &mut c.images[k];
         if i.gpu_failed {
             return;
@@ -335,6 +331,7 @@ impl<R: Renderer> LumenApp<R> {
         let Some(proxy) = i.proxy.as_ref() else {
             return;
         };
+        let outputs = Self::slot_outputs(i, proxy, nur_quelle);
         let job = LoupePrepJob {
             slot: i.slot,
             generation: i.generation,

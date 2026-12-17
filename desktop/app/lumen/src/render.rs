@@ -133,8 +133,11 @@ pub trait PreparedValue {
 pub enum ProxyOutputs {
     /// Editor: `Full`, `Before` und die Ziehbilder.
     Editor,
-    /// Lupen-Platz ohne Ausgabe: nur die Ausgabe des Platzes.
-    Slot,
+    /// Lupen-Platz ohne Ausgabe: die Ausgabe des Platzes in dieser Groesse
+    /// (`output_size` des Edit-Stands, Abschluss-Review R1; `None` =
+    /// Quellgroesse, solange der Stand fehlt). Weicht sie beim Rendern ab,
+    /// legt `render_slot` sie neu an.
+    Slot(Option<[u32; 2]>),
     /// Lupen-Platz mit Ausgabe: nur die Quelle (Neuaufbau nach dem Zoom,
     /// erneuter Upload). Fehlt die Ausgabe beim Einsetzen doch, legt
     /// `render_slot` sie an.
@@ -520,7 +523,7 @@ struct ProxySatz {
 enum Inhalt {
     Preview(Ziel),
     Proxy(Box<ProxySatz>),
-    /// Proxy fuer einen Lupen-Platz (`ProxyOutputs::Slot`/`SourceOnly`):
+    /// Proxy fuer einen Lupen-Platz (`ProxyOutputs::Slot(_)`/`SourceOnly`):
     /// Generation, Schaetzung, Quelle, Ausgabe nur bei `Slot`.
     SlotProxy(u64, NoiseModel, SourceTexture, Option<Ziel>),
     /// Rauschmodell aus dem vollen Decode samt Generation.
@@ -1310,8 +1313,14 @@ fn vorbereiten_ohne_bereich(gpu: &Gpu, job: PrepareJob) -> Result<WgpuPrepared, 
             let noise = estimate_noise(&proxy, NOISE_STRIDE);
             let source = SourceTexture::upload(gpu, &proxy)?;
             if outputs != ProxyOutputs::Editor {
-                let out = (outputs == ProxyOutputs::Slot)
-                    .then(|| Ziel::ausgabe(gpu, [source.width, source.height], "lumen-out-slot"));
+                let out = match outputs {
+                    ProxyOutputs::Slot(groesse) => Some(Ziel::ausgabe(
+                        gpu,
+                        groesse.unwrap_or([source.width, source.height]),
+                        "lumen-out-slot",
+                    )),
+                    _ => None,
+                };
                 return Ok(WgpuPrepared(Inhalt::SlotProxy(
                     generation, noise, source, out,
                 )));

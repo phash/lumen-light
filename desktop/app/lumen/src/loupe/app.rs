@@ -1397,10 +1397,7 @@ impl<R: Renderer> LumenApp<R> {
             .loupe
             .as_ref()
             .and_then(|v| v.images().find(|i| i.id == id).map(|i| i.slot));
-        let outputs = match slot {
-            Some(s) if self.renderer.slot_texture(s).is_some() => ProxyOutputs::SourceOnly,
-            _ => ProxyOutputs::Slot,
-        };
+        let nur_quelle = slot.is_some_and(|s| self.renderer.slot_texture(s).is_some());
         let Some(v) = self.loupe.as_mut() else {
             return;
         };
@@ -1421,6 +1418,7 @@ impl<R: Renderer> LumenApp<R> {
         let Some(proxy) = i.proxy.as_ref() else {
             return;
         };
+        let outputs = Self::slot_outputs(i, proxy, nur_quelle);
         let job = LoupePrepJob {
             slot: i.slot,
             generation: i.generation,
@@ -1514,6 +1512,23 @@ impl<R: Renderer> LumenApp<R> {
         if let Some(t) = self.loupe_thumb_retry.iter().map(|(_, t)| *t).min() {
             ctx.request_repaint_after(std::time::Duration::from_millis(t.saturating_sub(now)));
         }
+    }
+
+    /// Ausgaben eines Platz-Uploads: nur die Quelle, wenn der Platz seine
+    /// Ausgabe noch hat; sonst die Ausgabe gleich in der Groesse des
+    /// Edit-Stands (Zuschnitt), damit `render_slot` sie nicht sofort neu
+    /// anlegt (Abschluss-Review R1).
+    pub(super) fn slot_outputs(
+        i: &LoupeImage,
+        proxy: &lumen_raw::Rgb16Image,
+        nur_quelle: bool,
+    ) -> ProxyOutputs {
+        if nur_quelle {
+            return ProxyOutputs::SourceOnly;
+        }
+        ProxyOutputs::Slot(
+            Self::loupe_stand(i).map(|(_, p)| output_size(proxy.width, proxy.height, &p)),
+        )
     }
 
     /// Edit-Stand eines Fensterbildes wie im Editor beim Laden

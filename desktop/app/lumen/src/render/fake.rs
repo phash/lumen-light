@@ -64,6 +64,8 @@ pub struct FakePrepared {
     pub tile_mask: bool,
     /// Schaerfemessung (nur `PreparedKind::Sharpness`).
     pub sharp: Option<Arc<SharpnessMap>>,
+    /// Groesse der mitgelieferten Platz-Ausgabe (`ProxyOutputs::Slot(Some)`).
+    pub slot_out: Option<[u32; 2]>,
 }
 
 impl FakePrepared {
@@ -79,6 +81,7 @@ impl FakePrepared {
             tile: None,
             tile_mask: false,
             sharp: None,
+            slot_out: None,
         }
     }
 
@@ -700,12 +703,17 @@ impl Renderer for FakeRenderer {
                     proxy,
                     drag_edge,
                     denoise_drag_edge,
+                    outputs,
                     ..
                 } => {
                     let (w, h) = (proxy.width, proxy.height);
                     FakePrepared {
                         drag: verkleinert(w, h, drag_edge, u32::MAX),
                         denoise_drag: verkleinert(w, h, denoise_drag_edge, drag_edge),
+                        slot_out: match outputs {
+                            ProxyOutputs::Slot(g) => g,
+                            _ => None,
+                        },
                         ..FakePrepared::of(kind, generation, [w, h])
                     }
                     .with_noise(modell)
@@ -950,7 +958,7 @@ impl Renderer for FakeRenderer {
         }
         // Wie `WgpuRenderer`: eine vorhandene Ausgabe bleibt sichtbar.
         if e.out.is_none() {
-            e.out = Some(p.size);
+            e.out = Some(p.slot_out.unwrap_or(p.size));
         }
     }
 
