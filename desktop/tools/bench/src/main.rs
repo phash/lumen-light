@@ -359,6 +359,11 @@ fn run_gate(args: &Args, profile: GateProfile) -> ExitCode {
             "retry_error": fehler,
             "retry": wj,
         }));
+        // Zaehlt die Wiederholung (Erstwert rot, Wiederholung nicht
+        // gescheitert), zieht der Block `loupe` mit (wie `export` oben).
+        if fehler.is_none() {
+            loupe::overlay_retry_in_json(&mut lp.json, &wj);
+        }
         result = merged;
         lp.result = result.loupe.clone();
         loupe_report = check_loupe(&result, &limits);

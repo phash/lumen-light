@@ -507,6 +507,24 @@ pub fn overlay_series(
     Ok((kanten, heat, json!({ "edges": kj, "heatmap": hj })))
 }
 
+/// Nach der 4C-Wiederholung von `sharpness_overlay_ms`, wenn sie zaehlt:
+/// Kanten-Serie im Block `loupe` (`json`) durch die der Wiederholung
+/// (`retry`, JSON von `overlay_series`) ersetzen, damit der Block zu den
+/// Werten oben passt; der Erstversuch bleibt unter `edges_first_attempt`
+/// (Abschluss-Review R1 tooling). Heatmap bleibt vom Erstlauf (wie
+/// `merge_loupe_overlay_retry`).
+pub fn overlay_retry_in_json(json: &mut Value, retry: &Value) {
+    let (Some(ov), Some(edges)) = (json.get_mut("sharpness_overlay"), retry.get("edges")) else {
+        return;
+    };
+    if let Value::Object(o) = ov {
+        if let Some(first) = o.insert("edges".into(), edges.clone()) {
+            o.insert("edges_first_attempt".into(), first);
+        }
+        o.insert("edges_retry".into(), json!(true));
+    }
+}
+
 /// Die ganze Lupen-Messung. `sharpness_ms` (und der Bericht
 /// `sharpness_tile_ms`) ist reine CPU-Zeit und wird auf jedem Adapter
 /// gemessen; die vier GPU-Werte nicht auf Software-Adaptern (die Gates SKIPpen
@@ -1049,6 +1067,31 @@ pub fn upload_trace(path: &str, n: usize) -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Abschluss-Review R1 tooling: zaehlt die Overlay-Wiederholung, zeigt
+    /// der Block `loupe` die Kanten-Serie der Wiederholung (passend zu den
+    /// Werten oben), der Erstversuch bleibt daneben.
+    #[test]
+    fn overlay_wiederholung_ersetzt_kanten_im_json() {
+        let mut j = json!({ "method": "x", "sharpness_overlay": {
+            "edges": { "worst_p95_ms": 1.9 },
+            "heatmap": { "worst_p95_ms": 1.2 },
+        }});
+        let retry = json!({
+            "edges": { "worst_p95_ms": 1.5 },
+            "heatmap": { "worst_p95_ms": 1.1 },
+        });
+        overlay_retry_in_json(&mut j, &retry);
+        let ov = &j["sharpness_overlay"];
+        assert_eq!(ov["edges"]["worst_p95_ms"], 1.5);
+        assert_eq!(ov["edges_first_attempt"]["worst_p95_ms"], 1.9);
+        assert_eq!(ov["edges_retry"], true);
+        assert_eq!(ov["heatmap"]["worst_p95_ms"], 1.2);
+        // Ohne Overlay-Block (Messung gescheitert) bleibt alles, wie es ist.
+        let mut leer = json!({ "error": "x" });
+        overlay_retry_in_json(&mut leer, &retry);
+        assert_eq!(leer, json!({ "error": "x" }));
+    }
 
     #[test]
     fn deckel_haelt_seitenverhaeltnis() {
