@@ -10,6 +10,9 @@ mod beispiel;
 mod common;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use common::*;
 use lumen_catalog::batch::{
@@ -1249,35 +1252,53 @@ fn spaete_meldung_nach_undo_und_neuem_batch_stempelt_nicht() {
 
 /// Bild `a.jpg` mit Inhalts-Hash „ausstehend“ und vorlaeufig uebernommener
 /// `.lumen` (Fingerabdruck `fp`, `None` = der richtige). Liefert Katalog,
-/// Ereignisse, Bild, Foto-Pfad und die Bytes der Datei.
+/// Ereignisse, Bild, Foto-Pfad, die Bytes der Datei und die Hash-Sperre.
+/// Der Hash-Job wartet vor dem Hashen, bis die Sperre frei ist (`ende`):
+/// sonst urteilte ein Hash-Job (auch ein neu angestossener) vor dem Test
+/// (Rennen, Abschluss-Review Nachlauf catalog).
 fn vorlaeufig(
     t: &TempDir,
     fp: Option<[u8; 32]>,
-) -> (Catalog, Vec<CatalogEvent>, ImageId, PathBuf, Vec<u8>) {
-    let (cat, mut rest, ids) = katalog_mit(t, &["a.jpg"]);
-    let a = t.0.join("fotos").join("a.jpg");
+) -> (
+    Catalog,
+    Vec<CatalogEvent>,
+    ImageId,
+    PathBuf,
+    Vec<u8>,
+    Arc<AtomicBool>,
+) {
+    let root = t.0.join("fotos");
+    let a = root.join("a.jpg");
+    datei(&a, &jpeg());
+    let (cat, _fake, mut rest) = katalog(t, Vec::new());
+    let frei = Arc::new(AtomicBool::new(false));
+    let f2 = Arc::clone(&frei);
+    cat.__on_hash(Some(Box::new(move |_| {
+        let bis = Instant::now() + WARTEN;
+        while !f2.load(Ordering::SeqCst) && Instant::now() < bis {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    })));
+    import(&cat, &mut rest, &root);
+    let id = id_von(&t.paths(), "a.jpg");
     let c = direkt(&t.paths());
-    // Erst den Hash des Imports abwarten: endete er nach dem Zuruecksetzen,
-    // fiele das Urteil zu frueh (Rennen, Nachlauf catalog).
-    warte_db(&cat, &mut rest, || {
-        bild_text(&c, ids[0], "hash_state") == "done"
-    });
-    cat.__writer_barrier();
-    c.execute(
-        "UPDATE images SET content_sha256 = NULL, hash_state = 'pending' WHERE id = ?1",
-        [ids[0].0],
-    )
-    .unwrap();
+    assert_eq!(bild_text(&c, id, "hash_state"), "pending");
     let mut f = begleit(&a, 0.42, "2099-01-01T00:00:00.000Z");
     if let Some(fp) = fp {
         f.image.fingerprint = Fingerprint(fp);
     }
     let bytes = schreib_begleit(&a, &f);
-    cat.__check_sidecars(vec![ids[0]]);
+    cat.__check_sidecars(vec![id]);
     warte_db(&cat, &mut rest, || {
-        zeile(&c, ids[0]).is_some_and(|(s, _, _, prov)| prov == 1 && s == f.edit_state)
+        zeile(&c, id).is_some_and(|(s, _, _, prov)| prov == 1 && s == f.edit_state)
     });
-    (cat, rest, ids[0], a, bytes)
+    (cat, rest, id, a, bytes, frei)
+}
+
+/// Hash-Sperre loesen, Katalog beenden.
+fn ende(cat: Catalog, frei: &AtomicBool) {
+    frei.store(true, Ordering::SeqCst);
+    cat.shutdown();
 }
 
 /// Inhalts-Hash des Bildes fertig (wie der Hash-Job).
@@ -1295,7 +1316,7 @@ fn hash_fertig(cat: &Catalog, rest: &mut Vec<CatalogEvent>, c: &Connection, id: 
 #[test]
 fn undo_verwirft_fremden_vorlaeufigen_stand_nach_hash() {
     let t = TempDir::new("batch-undo-prov-drop");
-    let (cat, mut rest, id, a, bytes) = vorlaeufig(&t, Some([0xab; 32]));
+    let (cat, mut rest, id, a, bytes, frei) = vorlaeufig(&t, Some([0xab; 32]));
     let paths = t.paths();
     let c = direkt(&paths);
     let p = preset_direkt(&paths, "Look", &look());
@@ -1309,7 +1330,7 @@ fn undo_verwirft_fremden_vorlaeufigen_stand_nach_hash() {
     assert_eq!(zahl(&c, "SELECT count(*) FROM pending_writes"), 0);
     assert_eq!(std::fs::read(beside_path(&a)).unwrap(), bytes);
     ohne_fehler(&rest);
-    cat.shutdown();
+    ende(cat, &frei);
 }
 
 /// Gegenstueck: Fingerabdruck passt → Rueckgaengig holt den Stand
@@ -1317,7 +1338,7 @@ fn undo_verwirft_fremden_vorlaeufigen_stand_nach_hash() {
 #[test]
 fn undo_bestaetigt_eigenen_vorlaeufigen_stand_nach_hash() {
     let t = TempDir::new("batch-undo-prov-ok");
-    let (cat, mut rest, id, _, _) = vorlaeufig(&t, None);
+    let (cat, mut rest, id, _, _, frei) = vorlaeufig(&t, None);
     let paths = t.paths();
     let c = direkt(&paths);
     let vorher = zeile(&c, id).unwrap().0;
@@ -1329,7 +1350,7 @@ fn undo_bestaetigt_eigenen_vorlaeufigen_stand_nach_hash() {
     assert_eq!((state, prov), (vorher, 0));
     assert_eq!(bild_text(&c, id, "sidecar_state"), "ok");
     ohne_fehler(&rest);
-    cat.shutdown();
+    ende(cat, &frei);
 }
 
 /// Rueckgaengig vor dem Hash: der fremde Stand kommt vorlaeufig zurueck, die
@@ -1339,7 +1360,7 @@ fn undo_bestaetigt_eigenen_vorlaeufigen_stand_nach_hash() {
 #[test]
 fn hash_nach_undo_verwirft_fremden_stand() {
     let t = TempDir::new("batch-undo-prov-spaet");
-    let (cat, mut rest, id, _, _) = vorlaeufig(&t, Some([0xab; 32]));
+    let (cat, mut rest, id, _, _, frei) = vorlaeufig(&t, Some([0xab; 32]));
     let paths = t.paths();
     let c = direkt(&paths);
     let p = preset_direkt(&paths, "Look", &look());
@@ -1364,7 +1385,7 @@ fn hash_nach_undo_verwirft_fremden_stand() {
     assert_eq!(bild_text(&c, id, "sidecar_state"), "mismatch");
     assert_eq!(zahl(&c, "SELECT count(*) FROM pending_writes"), 0);
     ohne_fehler(&rest);
-    cat.shutdown();
+    ende(cat, &frei);
 }
 
 // ------------------------------------------------------------ Abschluss-Review Nachlauf catalog
@@ -1428,7 +1449,7 @@ fn veraltete_datei_bei_vorhandenem_stand_bleibt_nach_absturz_gesperrt() {
 #[test]
 fn gestempelte_batch_datei_bestaetigt_fremden_stand_nicht() {
     let t = TempDir::new("batch-prov-gestempelt");
-    let (cat, mut rest, id, _, _) = vorlaeufig(&t, Some([0xab; 32]));
+    let (cat, mut rest, id, _, _, frei) = vorlaeufig(&t, Some([0xab; 32]));
     let paths = t.paths();
     let c = direkt(&paths);
     let p = preset_direkt(&paths, "Look", &look());
@@ -1463,7 +1484,7 @@ fn gestempelte_batch_datei_bestaetigt_fremden_stand_nicht() {
         .unwrap();
     assert_eq!(gemerkt, vec![9u8; 32]);
     ohne_fehler(&rest);
-    cat.shutdown();
+    ende(cat, &frei);
 }
 
 /// Nachlauf catalog 3: Rueckgaengig merkt die Batch-Datei zum Loeschen vor,
