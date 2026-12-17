@@ -1259,7 +1259,9 @@ fn vorlaeufig(
     let c = direkt(&t.paths());
     // Erst den Hash des Imports abwarten: endete er nach dem Zuruecksetzen,
     // fiele das Urteil zu frueh (Rennen, Nachlauf catalog).
-    warte_db(&cat, &mut rest, || bild_text(&c, ids[0], "hash_state") == "done");
+    warte_db(&cat, &mut rest, || {
+        bild_text(&c, ids[0], "hash_state") == "done"
+    });
     cat.__writer_barrier();
     c.execute(
         "UPDATE images SET content_sha256 = NULL, hash_state = 'pending' WHERE id = ?1",
@@ -1485,12 +1487,7 @@ fn undo_sperre_ueberlebt_entfernen_und_neuen_import() {
         mtime: None,
         sha256: sha(&bytes),
     };
-    cat.sidecar_written(
-        ids[0],
-        version(&paths, ids[0]),
-        sig,
-        datei.saved_at.clone(),
-    );
+    cat.sidecar_written(ids[0], version(&paths, ids[0]), sig, datei.saved_at.clone());
     assert_eq!(undo_async(&cat, &mut rest, 2), Ok(1));
     warte(&cat, &mut rest, |e| match e {
         CatalogEvent::SidecarObsolete { .. } => Some(()),
