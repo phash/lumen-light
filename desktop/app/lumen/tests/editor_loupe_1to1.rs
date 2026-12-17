@@ -1335,3 +1335,30 @@ fn lupe_zeigt_liegengebliebenen_stand() {
     t.l.laufen(2);
     assert_eq!(lupen_belichtung(&t.l), -0.6, "liegengebliebener Stand");
 }
+
+/// Review R2 app-loupe, Finding 6: eine aufgeschobene Fokusanfrage auf den
+/// Viewport (Lupe aus dem Editor geschlossen) verfaellt beim Verlassen des
+/// Editors; beim naechsten Betreten springt der Fokus nicht auf den Viewport.
+#[test]
+fn aufgeschobener_viewport_fokus_verfaellt_beim_verlassen() {
+    let mut t = aufbau("r2-fokus-verfaellt", 2, true);
+    t.l.oeffne_editor(1);
+    t.l.laufen(2);
+    t.l.app().dispatch(cmd::VIEW_LOUPE_1TO1);
+    t.l.laufen(2);
+    assert!(t.lupe_offen());
+    // Schliessen und ohne Frame dazwischen in die Bibliothek.
+    t.l.app().close_loupe(true);
+    assert!(!t.lupe_offen());
+    t.l.app().set_view(MainView::Library);
+    t.l.laufen(3);
+    assert_eq!(t.l.a().view(), MainView::Library);
+    t.l.app().set_view(MainView::Editor);
+    t.l.laufen(4);
+    assert_eq!(t.l.a().view(), MainView::Editor);
+    assert_ne!(
+        t.l.fokus_id().as_deref(),
+        Some(ids::EDITOR_CANVAS),
+        "kein Sprung auf den Viewport"
+    );
+}

@@ -2250,6 +2250,10 @@ impl<R: Renderer> LumenApp<R> {
             self.flush_editor_edits(now);
             // Verlassen: Editor-Vorschaubild des bearbeiteten Bildes.
             self.request_editor_thumb();
+            // Aufgeschobene Fokusanfrage gilt nur fuer diesen Besuch, sonst
+            // sprang der Fokus beim naechsten Betreten auf den Viewport
+            // (Review R2 app-loupe, Finding 6).
+            self.focus_viewport = false;
         }
         self.view = v;
         // In den Editor: eine offene Lupe schliesst (ohne Fokus-Rueckgabe),
@@ -2638,10 +2642,6 @@ impl<R: Renderer> LumenApp<R> {
         if self.upserts.get(&id).is_none_or(|l| l.req != req) {
             return;
         }
-        let Some(lane) = self.upserts.remove(&id) else {
-            return;
-        };
-        let expected = match answer {
         self.on_upsert_answer_inner(id, answer);
         // Lupe und Vergleich zeigen unbestaetigte eigene Staende (Review R2
         // app-loupe, Finding 4): nach der Antwort folgen sie.
@@ -2649,6 +2649,10 @@ impl<R: Renderer> LumenApp<R> {
     }
 
     fn on_upsert_answer_inner(&mut self, id: ImageId, answer: UpsertReply) {
+        let Some(lane) = self.upserts.remove(&id) else {
+            return;
+        };
+        let expected = match answer {
             UpsertReply::Stored(revision) => {
                 self.on_edit_stored(id, revision);
                 self.stamp_stored(lane.ticket, revision);
@@ -4770,6 +4774,7 @@ impl<R: Renderer> LumenApp<R> {
                         true
                     }
                 }
+                _ => true,
             }
         });
         if umschalten {
@@ -4780,7 +4785,6 @@ impl<R: Renderer> LumenApp<R> {
     /// Antworten des Katalogs auf Preset-Auftraege (Ruling C-K16).
     fn on_preset_event(&mut self, e: CatalogEvent) {
         match e {
-                _ => true,
             CatalogEvent::PresetsListed { req, presets } => {
                 self.on_batch_presets(req, &presets);
                 if let Some((r, genre, generation)) = self.suggest_req
@@ -7882,6 +7886,11 @@ impl<R: Renderer> LumenApp<R> {
         let Some(id) = s.image_id.filter(|_| self.catalog.is_some()) else {
             return Err(Some(strings::LOUPE_1TO1_CATALOG_ONLY));
         };
+        // Aus dem Katalog entfernt: die Sitzung behaelt ihre ID, eine Zeile
+        // kommt nie mehr (Review R2 app-loupe, Finding 2).
+        if self.library.is_removed(id) {
+            return Err(Some(strings::LOUPE_1TO1_CATALOG_ONLY));
+        }
         match self.library.rows.peek(id).map(|r| self.loupe_reach(r)) {
             Some(crate::loupe::Reach::Missing) => Err(Some(strings::LOUPE_FILE_MISSING)),
             Some(crate::loupe::Reach::Offline) => Err(Some(strings::LOUPE_OFFLINE)),
@@ -7893,11 +7902,6 @@ impl<R: Renderer> LumenApp<R> {
     /// Ausschnitts in Ausgabe-UV. Im Crop-Modus zeigt der Viewport den
     /// Identitaets-Crop: Anzeige-UV -> Ausgabe-UV ueber das Crop-Rechteck in
     /// Anzeige-UV (`crop_display_rect`).
-        // Aus dem Katalog entfernt: die Sitzung behaelt ihre ID, eine Zeile
-        // kommt nie mehr (Review R2 app-loupe, Finding 2).
-        if self.library.is_removed(id) {
-            return Err(Some(strings::LOUPE_1TO1_CATALOG_ONLY));
-        }
     fn editor_visible_anchor(&self) -> lumen_core::library::zoom::ZoomAnchor {
         use lumen_core::library::zoom::{CENTER_ANCHOR, ZoomAnchor};
         let (Some(platz), Some(bild)) = (self.viewport_rect, self.image_rect) else {
@@ -8875,10 +8879,18 @@ impl<R: Renderer> LumenApp<R> {
         // naechsten Frame (N7 Task 15).
         if let Some(r) = &flaeche_vp
             && self.focus_viewport
-            && ui.ctx().memory(|m| m.is_above_modal_layer(r.layer_id))
         {
-            self.focus_viewport = false;
-            r.request_focus();
+            if ui.ctx().memory(|m| m.is_above_modal_layer(r.layer_id)) {
+                self.focus_viewport = false;
+                r.request_focus();
+            } else if self.loupe.is_none() && self.compare.is_none() && !self.dialog_open() {
+                // Das Modal ist schon zu, egui kennt seine Ebene noch bis
+                // zum Ende des Frames: naechsten Frame sicher bestellen
+                // (ohne Eingabe kaeme sonst keiner, KWin/DPMS; Review R2
+                // app-loupe, Finding 6). Ein noch offener Dialog bestellt
+                // beim Schliessen selbst einen Frame.
+                ui.ctx().request_repaint();
+            }
         }
         // Overlays direkt nach dem Viewport anmelden (Tab-Reihenfolge,
         // `ui::overlay`), mit dem Viewport-Platz des letzten Frames. Die
