@@ -521,7 +521,12 @@ fn menue_pfade() {
     );
     // Task 15: „Ansicht → In der Lupe 1:1 prüfen“.
     assert_eq!(titel(cmd::VIEW_LOUPE_1TO1), "In der Lupe 1:1 prüfen");
-    assert_eq!(im_menue, 32);
+    // Abschluss-Review R1: „Bibliothek → Nach Bewertung automatisch weiter“.
+    assert_eq!(
+        titel(cmd::LIBRARY_AUTO_ADVANCE),
+        "Nach Bewertung automatisch weiter"
+    );
+    assert_eq!(im_menue, 33);
 }
 
 #[test]
@@ -600,8 +605,8 @@ fn menue_folgt_dem_bus() {
                 gesamt += 1;
             }
         }
-        assert_eq!(gesamt, 32);
-        assert_eq!(erwartet.len(), 30);
+        assert_eq!(gesamt, 33);
+        assert_eq!(erwartet.len(), 31);
         // Gezeichnet: genau diese Eintraege mit dieser Freischaltung.
         let mut harness = common::harness_ui(|ui| {
             for m in Menu::ALL {

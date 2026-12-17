@@ -21,7 +21,7 @@ use super::loupe_app::embedded_instant;
 use crate::loupe::compare::{COMPARE_SLOTS, CompareReturn, CompareTrigger, CompareView};
 use crate::loupe::open::WindowEntry;
 use crate::loupe::{EditWait, LoupeImage, LoupeOpenEvent, LoupePrepJob, LoupeReq, Reach};
-use crate::render::{PrepareJob, ProxyOutputs, Renderer};
+use crate::render::{PrepareJob, Renderer};
 use crate::strings;
 use crate::ui::ids;
 use crate::ui::library_compare::{self, CompareAction, CompareModel, PaneModel};
