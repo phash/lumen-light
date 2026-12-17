@@ -539,6 +539,18 @@ fn speichern_leer_und_vergeben_fehlertexte() {
     t.l.taste(Key::Enter, Modifiers::NONE);
     assert_eq!(t.l.text(ids::PRESET_ERROR), "Name darf nicht leer sein.");
     assert!(erstellt(&t).is_empty());
+    // Nur U+FEFF gilt wie im Web (`name.trim()`) als leer (Review R1).
+    t.namensfeld("\u{feff}");
+    assert!(t.feld().ends_with('\u{feff}'), "{:?}", t.feld());
+    assert!(
+        by_test_id(&t.l.h, ids::PRESET_SAVE_CONFIRM)
+            .accesskit_node()
+            .is_disabled(),
+        "Speichern aus bei U+FEFF"
+    );
+    t.l.taste(Key::Enter, Modifiers::NONE);
+    assert_eq!(t.l.text(ids::PRESET_ERROR), "Name darf nicht leer sein.");
+    assert!(erstellt(&t).is_empty());
     // Vergeben.
     t.namensfeld("Portrait");
     t.l.taste(Key::Enter, Modifiers::NONE);

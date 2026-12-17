@@ -76,6 +76,24 @@ fn name_grenzen() {
     assert_eq!(validate_preset_name(""), Err(PresetError::EmptyName));
     assert_eq!(validate_preset_name("  \t "), Err(PresetError::EmptyName));
     assert_eq!(validate_preset_name(" a "), Ok("a".to_owned()));
+    // Trim-Menge wie JS `name.trim()` (`PresetDialog.tsx:355`): U+FEFF zaehlt
+    // als Leerraum, U+0085 nicht (anders als Rust `str::trim`).
+    assert_eq!(
+        validate_preset_name("\u{feff}"),
+        Err(PresetError::EmptyName)
+    );
+    assert_eq!(
+        validate_preset_name("\u{feff} \u{feff}"),
+        Err(PresetError::EmptyName)
+    );
+    assert_eq!(
+        validate_preset_name("\u{feff}Name\u{3000}"),
+        Ok("Name".to_owned())
+    );
+    assert_eq!(
+        validate_preset_name("\u{85}a\u{85}"),
+        Ok("\u{85}a\u{85}".to_owned())
+    );
     let n80 = "x".repeat(80);
     assert_eq!(validate_preset_name(&format!("  {n80}  ")), Ok(n80));
     assert_eq!(

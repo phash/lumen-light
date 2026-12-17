@@ -1,4 +1,5 @@
-//! JS-Zahlensemantik an einer Stelle (Builder-Ruling 2 im N1-Plan).
+//! JS-Zahlensemantik an einer Stelle (Builder-Ruling 2 im N1-Plan), dazu
+//! JS-Leerraum (`String.prototype.trim`).
 //!
 //! Jeder Port nutzt `js::max`/`js::min`, wo TS `Math.max`/`Math.min` aufruft,
 //! nie `f64::max` (das ignoriert NaN und behandelt -0/+0 beliebig).
@@ -229,6 +230,28 @@ pub fn fmt_number(x: f64) -> String {
             format!("{first}.{rest}e{e_sign}{}", e.abs())
         }
     }
+}
+
+/// Leerraum im Sinne von JS `String.prototype.trim` (WhiteSpace und
+/// LineTerminator). Anders als Rust `char::is_whitespace`: U+FEFF zaehlt,
+/// U+0085 nicht.
+pub fn is_space(c: char) -> bool {
+    matches!(
+        c,
+        '\u{9}' | '\u{a}' | '\u{b}' | '\u{c}' | '\u{d}' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'
+            ..='\u{200a}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202f}'
+                | '\u{205f}'
+                | '\u{3000}'
+                | '\u{feff}'
+    )
+}
+
+/// `String.prototype.trim` (Leerraum laut `is_space`), nie `str::trim`.
+pub fn trim(s: &str) -> &str {
+    s.trim_matches(is_space)
 }
 
 #[cfg(test)]

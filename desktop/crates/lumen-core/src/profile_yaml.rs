@@ -322,21 +322,9 @@ fn parse_tree(text: &str) -> Result<Node, ProfileYamlError> {
 
 // ----- Lesen: TS-Pruefungen -----
 
-/// Leerraum im Sinne von JS `String.prototype.trim` (WhiteSpace und
-/// LineTerminator). Anders als Rust `char::is_whitespace`: U+FEFF zaehlt,
-/// U+0085 nicht.
+/// Leerraum im Sinne von JS `String.prototype.trim` (`js::is_space`).
 fn is_js_space(c: char) -> bool {
-    matches!(
-        c,
-        '\u{9}' | '\u{a}' | '\u{b}' | '\u{c}' | '\u{d}' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'
-            ..='\u{200a}'
-                | '\u{2028}'
-                | '\u{2029}'
-                | '\u{202f}'
-                | '\u{205f}'
-                | '\u{3000}'
-                | '\u{feff}'
-    )
+    crate::js::is_space(c)
 }
 
 /// Hoechstlaenge des Namens in Zeichen (Codepunkte). Grobe Schutzgrenze

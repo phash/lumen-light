@@ -185,9 +185,10 @@ pub fn profile_state(b: &PresetBody) -> ImageEditState {
 }
 
 /// Namensteil von `PresetIn`: getrimmt 1..=80 Zeichen; gibt den getrimmten
-/// Namen zurueck.
+/// Namen zurueck. Trim-Menge wie JS `name.trim()` (`PresetDialog.tsx:355`,
+/// `js::trim`: U+FEFF zaehlt, U+0085 nicht).
 pub fn validate_preset_name(name: &str) -> Result<String, PresetError> {
-    let t = name.trim();
+    let t = crate::js::trim(name);
     match t.chars().count() {
         0 => Err(PresetError::EmptyName),
         n if n > MAX_PRESET_NAME_CHARS => Err(PresetError::NameTooLong),

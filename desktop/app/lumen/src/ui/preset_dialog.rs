@@ -471,7 +471,8 @@ fn fuss(
         }
         let s = knopf(
             ui,
-            !busy && editable && !d.name.trim().is_empty(),
+            // Trim-Menge wie Web `!name.trim()` (U+FEFF zaehlt, Review R1).
+            !busy && editable && !lumen_core::js::trim(&d.name).is_empty(),
             strings::PRESET_SAVE,
             None,
             ids::PRESET_SAVE_CONFIRM,
