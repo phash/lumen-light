@@ -421,8 +421,12 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   GPU-Warten (Umrechnung lief mit ~2 GHz) -> F16C statt EPP-Aenderung.
   **`LUMEN_DIAG=loupe`** + `LUMEN_DIAG_DIR` (>= 20 Dateien, `scripts/loupe-corpus.sh` -> `~/work/lumen-bench-data/loupe/`,
   nie tmpfs) ohne Fenster (`diag_loupe.rs`), mit ruhender Editor-Sitzung; schreibt `loupe_cache_ms_p95`,
-  `loupe_live_ms_p95`, `zoom_tile_ms_p95`, `zoom_first_ms`, `sharpness_ms_p95`, `ui_cpu_p95_ms`, `gpu_peak_mb`,
-  `gpu_zoom_delta_mb`, `cpu_peak_mb` (VmHWM ab Lupe, schlechterer aus anderem/gleichem Bild, Ziel < 850). Selbsttest
+  `loupe_live_ms_p95` (dazu je Takt `_slow`/`_fast`; Bild kam vor dem Weiterblaettern nicht = zensiert mit der Zeit bis
+  dahin, `cache_missed`/`live_missed`), `zoom_tile_ms_p95`, `zoom_first_ms`, `sharpness_ms_p95`, `ui_cpu_p95_ms`, `gpu_peak_mb`,
+  `gpu_zoom_delta_mb`, `cpu_peak_mb` (VmHWM ab Lupe, vor beiden Abschnitten zurueckgesetzt, schlechterer aus anderem/gleichem
+  Bild, Ziel < 850); fehlt eine Probe (`samples_cache/live/zoom`, `pan_frames` = 0) -> Exit != 0. Lupen-Bench:
+  `sharpness_ms` ist CPU-Gate und zaehlt auch auf WARP/ohne Encoder-Zeitstempel (`LoupeResult::gpu_error` trifft nur die
+  vier GPU-Gates). Selbsttest
   `--selftest-catalog`: neue Schritte `presets_default`, `lupe`, `batch_applied` und Felder `loupe_tile_hash`,
   `presets_default` (20), `batch_applied` (2), `batch_sidecars` (Windows: `selftest.ps1 -Catalog` + `install.bat` pruefen).
   Windows `PFLICHT_TESTS` + 25 N7-Binaries (175 gesamt).
