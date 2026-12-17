@@ -554,12 +554,12 @@ impl<R: Renderer> LumenApp<R> {
                 _ => None,
             }
         });
-        for e in fenster.iter().flatten() {
-            if let Some(i) = v.image_mut(e.0)
-                && i.proxy.is_none()
-                && i.failed.is_none()
-            {
-                i.decoding = true;
+        // Jedes Fensterbild neu: ohne Eintrag (Datei fehlt, Laufwerk offline)
+        // verwirft der Thread dessen Decode ohne Ereignis, es wartet also
+        // nicht mehr (wie `compare_request_window`, Abschluss-Review R1).
+        for (id, e) in want.iter().zip(&fenster) {
+            if let Some(i) = id.and_then(|id| v.image_mut(id)) {
+                i.decoding = e.is_some() && i.proxy.is_none() && i.failed.is_none();
             }
         }
         let dir = v.state.direction;
@@ -955,8 +955,16 @@ impl<R: Renderer> LumenApp<R> {
             ctx.request_repaint();
         }
         self.loupe_refresh_thumb(now);
+        // Warten auf Decode, Upload oder Edit; nie fuer gescheiterte oder
+        // unerreichbare Bilder (wie der Vergleich, Abschluss-Review R1).
         if self.loupe.as_ref().is_some_and(|v| {
-            v.decoding || (!v.installed && !v.live && !v.gpu_failed) || v.zoom.pending.is_some()
+            v.decoding
+                || (!v.installed
+                    && !v.live
+                    && !v.gpu_failed
+                    && v.failed.is_none()
+                    && matches!(v.reach, Reach::Ok { .. } | Reach::Unknown))
+                || v.zoom.pending.is_some()
         }) {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }

@@ -1448,6 +1448,55 @@ fn upload_fehler_ein_versuch_kein_dauerwecken() {
     );
 }
 
+/// Abschluss-Review R1 (app-loupe 1): fehlende, offline liegende und nicht
+/// lesbare Bilder wecken die Lupe nicht alle 50 ms; ein laufender Decode,
+/// dessen Datei verschwindet, wartet nicht mehr.
+#[test]
+fn unerreichbar_oder_kaputt_kein_dauerwecken() {
+    let mut z = HashMap::new();
+    let mut r = zeile(1);
+    r.missing = true;
+    z.insert(1, r);
+    let mut r = zeile(2);
+    r.offline = true;
+    r.volume_id = VolumeId(2);
+    z.insert(2, r);
+    let mut t = lupe_mit(4, mit_zeilen(z));
+    let ohne_wecken = |t: &T, was: &str| {
+        let rest = repaint_delay(&t.l);
+        assert!(
+            rest > std::time::Duration::from_millis(50),
+            "{was}: {rest:?} {:?}",
+            t.l.h.ctx.repaint_causes()
+        );
+    };
+    t.l.klick_id(&ids::image_loupe(ImageId(1)));
+    t.l.laufen(4);
+    ohne_wecken(&t, "Datei fehlt");
+    t.l.app().dispatch(cmd::LOUPE_NEXT);
+    t.l.laufen(4);
+    assert_eq!(t.aktuell(), Some(2));
+    ohne_wecken(&t, "offline");
+    t.l.app().dispatch(cmd::LOUPE_NEXT);
+    t.l.laufen(2);
+    assert_eq!(t.aktuell(), Some(3));
+    assert!(t.l.a().loupe().is_some_and(|v| v.decoding), "Decode laeuft");
+    // Datei verschwindet waehrend des Decodes: der Thread verwirft ihn ohne
+    // Ereignis, die Lupe wartet nicht mehr darauf.
+    t.l.zeilen.entry(3).or_insert_with(|| zeile(3)).missing = true;
+    t.l.fake.push(CatalogEvent::ImagesChanged(vec![ImageId(3)]));
+    t.l.laufen(4);
+    assert!(t.l.a().loupe().is_some_and(|v| !v.decoding));
+    ohne_wecken(&t, "Datei waehrend des Decodes weg");
+    // Lesefehler.
+    t.l.app().dispatch(cmd::LOUPE_NEXT);
+    t.l.laufen(2);
+    assert_eq!(t.aktuell(), Some(4));
+    t.fehler(4);
+    t.l.laufen(4);
+    ohne_wecken(&t, "Lesefehler");
+}
+
 // ----- Tasten (Task 8) -----
 
 /// Einzeltasten der Lupe: Bewertung, Label, Markierung auf das gezeigte
