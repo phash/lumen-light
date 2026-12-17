@@ -763,10 +763,15 @@ pub fn write_library_json(path: &std::path::Path, j: &LibraryDiagJson) -> std::i
 pub const MODE_LOUPE: &str = "loupe";
 /// Ordner mit den Bildern fuer `LUMEN_DIAG=loupe` (lokale SSD).
 pub const ENV_DIAG_DIR: &str = "LUMEN_DIAG_DIR";
-/// Mindestzahl unterstuetzter Dateien in `LUMEN_DIAG_DIR` (Spec „Leistung“).
-pub const LOUPE_MIN_FILES: usize = 20;
 /// Blaettern je Takt (Spec: 20x im 2-s-Takt, 20x im 200-ms-Takt).
 pub const LOUPE_PAGES: usize = 20;
+/// Mindestzahl unterstuetzter Dateien in `LUMEN_DIAG_DIR` (Spec „Leistung“:
+/// mindestens 20). Der Ablauf blaettert vom ersten Bild 2 x `LOUPE_PAGES`
+/// vorwaerts ohne Umlauf, braucht also so viele Bilder plus das Startbild;
+/// mit 20 stand die Lupe ab Schritt 20 auf dem letzten, schon entwickelten
+/// Bild (Abschluss-Review R2 tooling). `scripts/loupe-corpus.sh` legt genau
+/// so viele an (Test `loupe_korpus_reicht_fuer_alle_schritte`).
+pub const LOUPE_MIN_FILES: usize = 2 * LOUPE_PAGES + 1;
 pub const LOUPE_SLOW_MS: u64 = 2_000;
 pub const LOUPE_FAST_MS: u64 = 200;
 /// Zooms je Takt und Verschiebe-Frames je Zoom.
@@ -784,6 +789,19 @@ pub fn loupe_session_images<T: Copy>(ids: &[T]) -> Option<(T, T)> {
         return None;
     }
     Some((ids[ids.len() / 2], ids[0]))
+}
+
+/// Prueft nach dem ersten Frame nach `LOUPE_NEXT` (der Befehl laeuft im
+/// naechsten `logic()`), dass die Lupe ein anderes Bild zeigt; am
+/// Listenende bliebe sie stehen und der Ablauf maesse das schon entwickelte
+/// Bild (Abschluss-Review R2 tooling).
+pub fn loupe_page_moved(t: f64, vorher: i64, nachher: Option<i64>) -> Result<(), String> {
+    match nachher {
+        Some(n) if n != vorher => Ok(()),
+        _ => Err(format!(
+            "Blaettern bei {t:.0} ms ohne Bildwechsel (Bild {vorher} -> {nachher:?}, Listenende?), mindestens {LOUPE_MIN_FILES} Bilder noetig"
+        )),
+    }
 }
 
 /// `cpu_peak_mb` = schlechterer der beiden Abschnitte (fehlt einer, zaehlt
@@ -866,6 +884,8 @@ pub struct PageSample {
 #[derive(Clone, Debug, Default)]
 pub struct LoupeProbe {
     page_at: Option<(f64, LoupeTakt)>,
+    /// Bild der Lupe beim Blaettern (Frames darauf zaehlen nicht).
+    page_from: Option<i64>,
     shown: bool,
     pub cache: Vec<PageSample>,
     pub live: Vec<PageSample>,
@@ -909,11 +929,12 @@ impl LoupeProbe {
         }
     }
 
-    /// Blaettern ausgeloest. Ein noch nicht gezeigtes bzw. nicht live
-    /// gewordenes voriges Bild zaehlt zensiert.
-    pub fn page(&mut self, t: f64, takt: LoupeTakt) {
+    /// Blaettern ausgeloest, die Lupe stand auf Bild `from`. Ein noch nicht
+    /// gezeigtes bzw. nicht live gewordenes voriges Bild zaehlt zensiert.
+    pub fn page(&mut self, t: f64, takt: LoupeTakt, from: i64) {
         self.censor(t);
         self.page_at = Some((t, takt));
+        self.page_from = Some(from);
         self.shown = false;
     }
 
@@ -922,12 +943,18 @@ impl LoupeProbe {
         self.censor(t);
     }
 
-    /// Ein Frame nach dem Blaettern: `shown` = das aktuelle Bild zeigt
-    /// etwas, `live` = entwickelt.
-    pub fn frame(&mut self, t: f64, shown: bool, live: bool) {
+    /// Ein Frame nach dem Blaettern: `current` = Bild der Lupe, `shown` =
+    /// das aktuelle Bild zeigt etwas, `live` = entwickelt. Zeigt die Lupe
+    /// noch das Bild von vor dem Blaettern (Befehl noch nicht verarbeitet
+    /// oder Listenende), zaehlt der Frame nicht: sonst ging das schon
+    /// entwickelte Bild als Messwert ein (Abschluss-Review R2 tooling).
+    pub fn frame(&mut self, t: f64, current: Option<i64>, shown: bool, live: bool) {
         let Some((t0, takt)) = self.page_at else {
             return;
         };
+        if current.is_none() || current == self.page_from {
+            return;
+        }
         let s = PageSample {
             ms: t - t0,
             takt,
@@ -1369,21 +1396,21 @@ mod tests {
         let mut p = LoupeProbe::default();
         p.gpu_base(100.0);
         // 1. Blaettern: Sofortbild nach 20 ms, live nach 100 ms.
-        p.page(0.0, LoupeTakt::Slow);
-        p.frame(10.0, false, false);
-        p.frame(20.0, true, false);
+        p.page(0.0, LoupeTakt::Slow, 0);
+        p.frame(10.0, Some(1), false, false);
+        p.frame(20.0, Some(1), true, false);
         p.gpu(250.0, false);
-        p.frame(100.0, true, true);
-        p.frame(116.0, true, true);
+        p.frame(100.0, Some(1), true, true);
+        p.frame(116.0, Some(1), true, true);
         // 2. Blaettern: vorbereitet, sofort live.
-        p.page(2_000.0, LoupeTakt::Slow);
-        p.frame(2_016.0, true, true);
+        p.page(2_000.0, LoupeTakt::Slow, 0);
+        p.frame(2_016.0, Some(1), true, true);
         // 3. Blaettern im 200-ms-Takt: live kommt nicht mehr (zensiert mit
         // 200 ms = Zeit bis zum naechsten Blaettern).
-        p.page(4_000.0, LoupeTakt::Fast);
-        p.frame(4_010.0, true, false);
-        p.page(4_200.0, LoupeTakt::Fast);
-        p.frame(4_216.0, true, true);
+        p.page(4_000.0, LoupeTakt::Fast, 0);
+        p.frame(4_010.0, Some(1), true, false);
+        p.page(4_200.0, LoupeTakt::Fast, 0);
+        p.frame(4_216.0, Some(1), true, true);
         p.gpu(240.0, false);
         p.end(4_400.0);
         // Zwei Zooms: der erste ist `zoom_first_ms`.
@@ -1481,24 +1508,24 @@ mod tests {
     fn loupe_zensiert_verpasste_und_trennt_takte() {
         let mut p = LoupeProbe::default();
         // 2-s-Takt: live erst nach 2 100 ms (waehrend des Wartens auf Full).
-        p.page(0.0, LoupeTakt::Slow);
-        p.frame(30.0, true, false);
-        p.frame(2_100.0, true, true);
+        p.page(0.0, LoupeTakt::Slow, 0);
+        p.frame(30.0, Some(1), true, false);
+        p.frame(2_100.0, Some(1), true, true);
         // 2-s-Takt: nie live vor dem naechsten Blaettern -> zensiert 2 000.
-        p.page(3_000.0, LoupeTakt::Slow);
-        p.frame(3_020.0, true, false);
+        p.page(3_000.0, LoupeTakt::Slow, 0);
+        p.frame(3_020.0, Some(1), true, false);
         // 200-ms-Takt: zeigt nichts vor dem naechsten Blaettern.
-        p.page(5_000.0, LoupeTakt::Fast);
-        p.frame(5_100.0, false, false);
+        p.page(5_000.0, LoupeTakt::Fast, 0);
+        p.frame(5_100.0, Some(1), false, false);
         // Vorbereitet.
-        p.page(5_200.0, LoupeTakt::Fast);
-        p.frame(5_216.0, true, true);
+        p.page(5_200.0, LoupeTakt::Fast, 0);
+        p.frame(5_216.0, Some(1), true, true);
         // Am Ende noch offen.
-        p.page(5_400.0, LoupeTakt::Fast);
-        p.frame(5_420.0, true, false);
+        p.page(5_400.0, LoupeTakt::Fast, 0);
+        p.frame(5_420.0, Some(1), true, false);
         p.end(5_600.0);
         // Nach `end` zaehlt kein Frame mehr.
-        p.frame(5_700.0, true, true);
+        p.frame(5_700.0, Some(1), true, true);
         let j = p.finish(&SharpnessDiag::default(), LoupeCounters::default());
         let nah = |a: Option<f64>, b: f64| a.is_some_and(|a| (a - b).abs() < 1e-6);
         assert!(nah(j.loupe_live_ms_p95, 2_100.0), "{j:?}");
@@ -1553,6 +1580,53 @@ mod tests {
             ..voll.clone()
         };
         assert_eq!(ein_zoom.missing_samples(), vec!["samples_zoom"]);
+    }
+
+    /// Abschluss-Review R2 tooling: Frames, in denen die Lupe noch das Bild
+    /// von vor dem Blaettern zeigt (Listenende, Befehl noch nicht
+    /// verarbeitet), zaehlen nicht als Messwert; bleibt es dabei, zaehlt die
+    /// Probe zensiert. Der Ablauf bricht dann ab (`loupe_page_moved`).
+    #[test]
+    fn loupe_blaettern_ohne_bildwechsel_zaehlt_nicht() {
+        let mut p = LoupeProbe::default();
+        p.page(0.0, LoupeTakt::Slow, 1);
+        p.frame(16.0, Some(2), true, true);
+        // Listenende: die Lupe bleibt auf Bild 2 (schon entwickelt).
+        p.page(2_000.0, LoupeTakt::Fast, 2);
+        p.frame(2_016.0, Some(2), true, true);
+        p.frame(2_032.0, Some(2), true, true);
+        p.end(2_200.0);
+        let j = p.finish(&SharpnessDiag::default(), LoupeCounters::default());
+        assert_eq!((j.samples_cache, j.samples_live), (1, 1), "{j:?}");
+        assert_eq!((j.cache_missed, j.live_missed), (1, 1), "{j:?}");
+        // Wechselt das Bild erst einen Frame spaeter, zaehlt die echte Zeit.
+        let mut q = LoupeProbe::default();
+        q.page(0.0, LoupeTakt::Fast, 1);
+        q.frame(16.0, Some(1), true, true);
+        q.frame(32.0, Some(2), true, false);
+        let j = q.finish(&SharpnessDiag::default(), LoupeCounters::default());
+        assert_eq!(j.loupe_cache_ms_p95_fast, Some(32.0), "{j:?}");
+        assert_eq!(loupe_page_moved(16.0, 1, Some(2)), Ok(()));
+        let e = loupe_page_moved(16.0, 2, Some(2)).unwrap_err();
+        assert!(e.contains("Bildwechsel"), "{e}");
+        assert!(loupe_page_moved(16.0, 2, None).is_err());
+    }
+
+    /// Abschluss-Review R2 tooling: der Ablauf blaettert vom ersten Bild
+    /// 2 x `LOUPE_PAGES` vorwaerts ohne Umlauf, also braucht er mindestens
+    /// so viele Bilder plus das Startbild; `loupe-corpus.sh` legt genau so
+    /// viele an.
+    #[test]
+    fn loupe_korpus_reicht_fuer_alle_schritte() {
+        let min = LOUPE_MIN_FILES;
+        assert!(min > 2 * LOUPE_PAGES, "{min}");
+        let skript = include_str!("../../../scripts/loupe-corpus.sh");
+        let count: usize = skript
+            .lines()
+            .find_map(|z| z.strip_prefix("COUNT="))
+            .and_then(|v| v.trim().parse().ok())
+            .expect("COUNT= in loupe-corpus.sh");
+        assert_eq!(count, LOUPE_MIN_FILES);
     }
 
     #[test]

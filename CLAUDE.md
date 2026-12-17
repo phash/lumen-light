@@ -419,7 +419,7 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   nach dem N6-Katalog-Gate. `lumen-bench loupe-mem` (VmHWM je Schritt) und `lumen-bench upload-trace DATEI [N]`
   (Upload-Phasen, Kerntakt) sind Diagnose. `prefetch_render_ms`-Ausreisser waren intel_pstate/HWP-Takteinbruch nach dem
   GPU-Warten (Umrechnung lief mit ~2 GHz) -> F16C statt EPP-Aenderung.
-  **`LUMEN_DIAG=loupe`** + `LUMEN_DIAG_DIR` (>= 20 Dateien, `scripts/loupe-corpus.sh` -> `~/work/lumen-bench-data/loupe/`,
+  **`LUMEN_DIAG=loupe`** + `LUMEN_DIAG_DIR` (>= 41 Dateien = 2 x 20 Blaettern ohne Umlauf + Start, Blaettern ohne Bildwechsel = Fehler, `scripts/loupe-corpus.sh` -> `~/work/lumen-bench-data/loupe/`,
   nie tmpfs) ohne Fenster (`diag_loupe.rs`), mit ruhender Editor-Sitzung; schreibt `loupe_cache_ms_p95`,
   `loupe_live_ms_p95` (dazu je Takt `_slow`/`_fast`; Bild kam vor dem Weiterblaettern nicht = zensiert mit der Zeit bis
   dahin, `cache_missed`/`live_missed`), `zoom_tile_ms_p95`, `zoom_first_ms`, `sharpness_ms_p95`, `ui_cpu_p95_ms`, `gpu_peak_mb`,

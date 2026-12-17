@@ -5,7 +5,8 @@
 //!
 //! 1. Katalog in `LUMEN_DATA_DIR`/`LUMEN_CACHE_DIR` (Pflicht: Scratch-Ordner,
 //!    nie der Katalog des Nutzers), Referenz-Import von `LUMEN_DIAG_DIR`
-//!    (>= 20 unterstuetzte Dateien, lokale SSD) samt 400er-Vorschaubildern.
+//!    (>= `LOUPE_MIN_FILES` = 41 unterstuetzte Dateien: 40x vorwaerts ohne
+//!    Umlauf, lokale SSD) samt 400er-Vorschaubildern.
 //! 2. Ruhende Editor-Sitzung (Spec „Speicherbudget“: CPU-Spitze inkl.
 //!    Editor-Sitzung): Bild aus der Mitte der Liste im Editor oeffnen, bis
 //!    sein `Full` geladen ist, zurueck in die Bibliothek
@@ -50,7 +51,7 @@ use crate::clock::{Clock, SystemClock};
 use crate::diag::{
     LOUPE_FAST_MS, LOUPE_MIN_FILES, LOUPE_PAGES, LOUPE_PAN_FRAMES, LOUPE_SAME_PAGES, LOUPE_SLOW_MS,
     LOUPE_ZOOMS, LoupeDiag, LoupeDiagJson, LoupeProbe, LoupeTakt, hwm_mb, loupe_cpu_worst,
-    loupe_session_images, reset_hwm, rss_now_mb, write_loupe_json,
+    loupe_page_moved, loupe_session_images, reset_hwm, rss_now_mb, write_loupe_json,
 };
 use crate::diag_headless::{FRAME, FrameOut, Offscreen, SIZE};
 use crate::loupe::OpenedFrom;
@@ -200,7 +201,8 @@ impl Lauf {
         let out = self.off.frame(&mut self.app)?;
         let (shown, live, _) = self.stand();
         let jetzt = self.jetzt();
-        self.probe.frame(jetzt, shown, live);
+        let aktuell = self.aktuell();
+        self.probe.frame(jetzt, aktuell, shown, live);
         let zoom = self.app.__loupe_zoom_drawn().is_some();
         if let Some(m) = gpu_allocated_mb(self.off.gpu()) {
             self.probe.gpu(m, zoom);
@@ -356,14 +358,31 @@ impl Lauf {
         }
         self.zoom()?;
         for _ in 0..LOUPE_SAME_PAGES {
-            let t = self.jetzt();
-            self.probe.page(t, LoupeTakt::Slow);
-            self.app.dispatch(cmd::LOUPE_NEXT);
+            let t = self.weiter(LoupeTakt::Slow)?;
             self.takt(t, LOUPE_SLOW_MS as f64)?;
         }
         self.app.close_loupe(false);
         self.schritt()?;
         Ok(())
+    }
+
+    /// Einmal vorwaerts blaettern, Probe oeffnen und einen Frame laufen
+    /// lassen (der Befehl laeuft im naechsten `logic()`); Fehler, wenn die
+    /// Lupe danach kein anderes Bild zeigt (Listenende, Abschluss-Review R2
+    /// tooling). Liefert den Zeitpunkt des Blaetterns.
+    fn weiter(&mut self, takt: LoupeTakt) -> Result<f64, String> {
+        let vorher = self.aktuell().ok_or("Lupe zu vor dem Blaettern")?;
+        let t = self.jetzt();
+        self.probe.page(t, takt, vorher);
+        self.app.dispatch(cmd::LOUPE_NEXT);
+        self.schritt()?;
+        loupe_page_moved(t, vorher, self.aktuell())?;
+        Ok(t)
+    }
+
+    /// Bild der Lupe.
+    fn aktuell(&self) -> Option<i64> {
+        self.app.loupe().map(|v| v.state.current)
     }
 
     /// `n` Blaetterschritte im Takt `takt_ms`, nach jedem vierten ein Zoom.
@@ -375,9 +394,7 @@ impl Lauf {
             LoupeTakt::Fast
         };
         for i in 0..LOUPE_PAGES {
-            let t = self.jetzt();
-            self.probe.page(t, takt);
-            self.app.dispatch(cmd::LOUPE_NEXT);
+            let t = self.weiter(takt)?;
             self.takt(t, takt_ms as f64)?;
             if (i + 1) % je == 0 {
                 self.zoom()?;

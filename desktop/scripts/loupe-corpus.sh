@@ -2,13 +2,16 @@
 # Lupen-Daten fuer `LUMEN_DIAG=loupe` (Spec N7 „Leistung“, Plan Task 16
 # Schritt 5). Idempotent: vorhandene Dateien bleiben, fehlende entstehen.
 #
-#   $LUMEN_BENCH_DATA/loupe/   20 NEF-Dateien loupe-NN-<Korpusname>, echte
+#   $LUMEN_BENCH_DATA/loupe/   41 NEF-Dateien loupe-NN-<Korpusname>, echte
 #                              Kopien auf der lokalen SSD (der Korpus auf der
 #                              USB-Platte /srv/tbdata kostet 0,3-1 s Lesezeit
 #                              je NEF und macht loupe_live_ms unvergleichbar)
 #
 # Der Korpus hat nur drei NEF, die LibRaw dekodiert (Z6III lossless, D7100,
-# 1 S2; HE/HE* sind kein Ziel): die 20 Dateien wechseln reihum zwischen ihnen.
+# 1 S2; HE/HE* sind kein Ziel): die 41 Dateien wechseln reihum zwischen ihnen.
+# 41 = `LOUPE_MIN_FILES` in app/lumen/src/diag.rs (2 x 20 Blaettern vorwaerts
+# ohne Umlauf plus Startbild; Test `loupe_korpus_reicht_fuer_alle_schritte`
+# prueft COUNT). Vorhandene 20er-Ordner werden ergaenzt.
 # Jede Kopie bekommt 8 Byte hinter dem TIFF-Ende angehaengt (Nummer), damit
 # jede Datei einen eigenen Inhalts-Hash und damit eigene Vorschaubilder hat
 # (A70: Vorschaubild-Schluessel nach dem Hash); LibRaw liest nur ueber
@@ -38,7 +41,7 @@ REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 BD="${LUMEN_BENCH_DATA:-$HOME/work/lumen-bench-data}"
 CORPUS="${LUMEN_CORPUS_DIR:-$REPO/tests-fixtures/raw-samples}"
 FILES=(Nikon_Z6III_lossless.NEF Nikon_D7100.NEF Nikon_1_S2_portrait.NEF)
-COUNT=20
+COUNT=41
 DIR="$BD/loupe"
 
 log() { echo "[loupe-corpus] $*"; }
