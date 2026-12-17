@@ -1130,3 +1130,46 @@ fn bearbeiten_anderes_bild_ohne_neuaufbau_der_alten_sitzung() {
     assert_eq!(editor_jobs(&t.l), vorher, "kein Neuaufbau der alten Sitzung");
     assert_eq!(t.l.a().loupe_counters().session_full_restored, 0);
 }
+
+/// Finding 5: Fenstergroesse aendert sich bei offener Lupe (Neuaufbau wartet
+/// auf `Full`); beim Zurueckwechseln stellt der zurueckgegebene `Full` den
+/// Neuaufbau genau einmal.
+#[test]
+fn neuaufbau_nach_fenstergroesse_nur_einmal() {
+    let mut t = aufbau("r1-neuaufbau-einmal", 3, true);
+    sitzung_mit_full(&mut t, 1);
+    let (g, kante_vorher) = {
+        let s = t.l.a().session().unwrap();
+        (s.generation, s.proxy_edge)
+    };
+    t.l.app().dispatch(cmd::VIEW_LOUPE_1TO1);
+    t.l.laufen(2);
+    assert!(t.lupe_offen());
+    assert_eq!(t.open.provided().len(), 1, "Full bei der Lupe");
+    t.l.h.set_size(egui::vec2(700.0, 500.0));
+    t.l.step();
+    t.l.spaeter(400);
+    t.l.warte("neue Proxy-Kante", |l| {
+        l.a().session().unwrap().proxy_edge != kante_vorher
+    });
+    let editor_jobs = |l: &L| {
+        l.render
+            .proxy_outputs()
+            .iter()
+            .filter(|(x, o)| *x == g && *o == lumen::render::ProxyOutputs::Editor)
+            .count()
+    };
+    let vorher = editor_jobs(&t.l);
+    t.l.app().dispatch(cmd::LOUPE_CLOSE);
+    t.l.laufen(1);
+    assert!(!t.lupe_offen());
+    t.l.warte("Editor neu aufgebaut", |l| {
+        l.a().session().is_some_and(|s| s.proxy_installed)
+    });
+    for _ in 0..20 {
+        t.l.laufen(0);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(t.l.a().loupe_counters().session_full_restored, 1);
+    assert_eq!(editor_jobs(&t.l), vorher + 1, "genau ein Neuaufbau");
+}

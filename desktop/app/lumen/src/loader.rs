@@ -390,6 +390,11 @@ impl<P: PreparedValue + Send + 'static> Loader<P> {
             .map(|(_, f)| Arc::clone(f))
     }
 
+    /// Wartender Neuaufbau-Wunsch `(Generation, Kante)` (laeuft bei `Full`).
+    pub fn pending_rebuild(&self) -> Option<(u64, u32)> {
+        self.pending_rebuild
+    }
+
     /// Proxy mit langer Kante `edge` aus dem Vollbild neu bauen. `false`,
     /// solange `Full` fehlt; der Wunsch bleibt dann stehen und laeuft bei
     /// `Full` (ein spaeterer Wunsch ersetzt ihn).

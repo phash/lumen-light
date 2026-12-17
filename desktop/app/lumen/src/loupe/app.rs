@@ -898,8 +898,16 @@ impl<R: Renderer> LumenApp<R> {
         // `Full` zurueck bzw. neu dekodieren (Ruling A), vor dem Neuaufbau:
         // ein wartender Neuaufbau aus `Full` laeuft dann sofort bzw. beim
         // Eintreffen.
+        let vorgemerkt = self.loader.pending_rebuild().is_some();
         self.restore_session_full();
         if !self.editor_gpu_released {
+            return;
+        }
+        // Der zurueckgegebene `Full` hat den wartenden Neuaufbau schon
+        // gestellt: kein zweiter (Abschluss-Review R1); sein Proxy kommt
+        // ueber `lumen-prepare` in den Editor.
+        if vorgemerkt && self.loader.pending_rebuild().is_none() {
+            self.editor_gpu_released = false;
             return;
         }
         let Some(s) = self.session.as_ref() else {
