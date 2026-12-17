@@ -75,6 +75,13 @@ pub enum LoaderEvent<P> {
     PanicEnd {
         generation: u64,
     },
+    /// Der Neu-Decode des Vollbilds (`reload_full`) der aktuellen Generation
+    /// brachte kein `Full` (Fehler, `error`, bzw. Ende ohne Ereignis, `None`):
+    /// die Sitzung bleibt ohne Vollbild (Abschluss-Review R2 app-data 3).
+    RefillFailed {
+        generation: u64,
+        error: Option<RawError>,
+    },
     /// Worker und `lumen-hash` sind zu Ende (auch abgebrochen); danach kommt
     /// fuer diese Generation weder Groesse noch Fingerabdruck (Autosave:
     /// fehlt er, wird nicht geschrieben).
@@ -358,8 +365,11 @@ impl<P: PreparedValue + Send + 'static> Loader<P> {
     }
 
     /// Ereignisse des Neu-Decodes: nur `Full` der aktuellen Generation zaehlt.
+    /// Kommt keins (Fehler, Ende ohne `Full`), meldet `RefillFailed` es der
+    /// App (sonst bliebe die Sitzung still ohne Vollbild, ein Export des
+    /// offenen Bildes wartete ewig).
     fn drain_refill(&mut self, out: &mut Vec<LoaderEvent<P>>) {
-        let Some(slot) = self.refill.take() else {
+        let Some(mut slot) = self.refill.take() else {
             return;
         };
         loop {
@@ -368,14 +378,30 @@ impl<P: PreparedValue + Send + 'static> Loader<P> {
                     self.refill = Some(slot);
                     return;
                 }
-                StagePoll::Finished => return,
+                StagePoll::Finished => {
+                    if !slot.ended && slot.generation == self.generation() {
+                        out.push(LoaderEvent::RefillFailed {
+                            generation: slot.generation,
+                            error: None,
+                        });
+                    }
+                    return;
+                }
                 StagePoll::Event(e @ StageEvent::Full { .. })
                     if slot.generation == self.generation() =>
                 {
+                    slot.ended = true;
                     self.slot_event(slot.generation, true, e, out);
                 }
                 StagePoll::Event(StageEvent::Failed(e)) => {
                     eprintln!("lumen: Vollbild neu dekodieren: {e}");
+                    if !slot.ended && slot.generation == self.generation() {
+                        out.push(LoaderEvent::RefillFailed {
+                            generation: slot.generation,
+                            error: Some(e),
+                        });
+                    }
+                    slot.ended = true;
                 }
                 StagePoll::Event(_) => {}
             }

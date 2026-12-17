@@ -87,6 +87,10 @@ pub struct Session {
     pub preview_installed: bool,
     /// Vollbild fuer den Neuaufbau ist da.
     pub full_available: bool,
+    /// Der Neu-Decode des abgegebenen Vollbilds ist gescheitert
+    /// (`LoaderEvent::RefillFailed`): ein Export des offenen Bildes liest die
+    /// Datei selbst (Abschluss-Review R2 app-data 3).
+    pub full_lost: bool,
     /// Lange Kante, mit der der aktuelle Proxy bestellt wurde.
     pub proxy_edge: u32,
     /// Lange Kante beim Oeffnen = Kante des behaltenen `proxy` (N7); weicht
@@ -173,6 +177,7 @@ impl Session {
             proxy_installed: false,
             preview_installed: false,
             full_available: false,
+            full_lost: false,
             proxy_edge,
             proxy_open_edge: proxy_edge,
             image_id: None,

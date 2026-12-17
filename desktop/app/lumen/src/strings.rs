@@ -381,6 +381,9 @@ ui_strings! {
     ERR_FILE_NOT_FOUND_PREFIX = "Datei nicht gefunden: ";
     /// Danach der Pfad.
     ERR_FILE_GONE_PREFIX = "Datei nicht mehr vorhanden: ";
+    /// Neu-Decode des Vollbilds (nach der Lupe) gescheitert, danach die
+    /// Ursache (Abschluss-Review R2 app-data 3).
+    ERR_FULL_RELOAD_PREFIX = "Das Bild konnte nicht erneut in voller Größe geladen werden: ";
     ERR_DIALOG_MISSING = "Dateiauswahl ist nicht verfügbar (XDG-Desktop-Portal fehlt). Bild per Kommandozeile öffnen: lumen DATEI";
     DEVICE_LOST_RESTARTING = "Grafikfehler – Lumen startet neu …";
     /// Fehlerseite, wenn der Neustart nicht moeglich war, danach die Ursache.

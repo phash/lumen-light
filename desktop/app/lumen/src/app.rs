@@ -5648,13 +5648,20 @@ impl<R: Renderer> LumenApp<R> {
                     if gleich {
                         if let Some(item) = self.live_export_item() {
                             *e = PendingEntry::Ready(Box::new(item));
-                        } else if self.stage() == Stage::Editable {
+                            continue;
+                        }
+                        if self.stage() == Stage::Editable {
                             *state = Some(Box::new(self.state.to_edit_state()));
                         }
-                        continue;
+                        // Vollbild kommt nicht mehr (Neu-Decode gescheitert,
+                        // Abschluss-Review R2 app-data 3): ueber die Datei.
+                        if !self.session.as_ref().is_some_and(|s| s.full_lost) {
+                            continue;
+                        }
                     }
-                    // Bild gewechselt oder gescheitert: der zuletzt gesehene
-                    // Stand im Speicher; ohne ihn Katalog- bzw. Dateiweg.
+                    // Bild gewechselt oder gescheitert (bzw. Vollbild
+                    // verloren): der zuletzt gesehene Stand im Speicher;
+                    // ohne ihn Katalog- bzw. Dateiweg.
                     *e = match (state.take(), id) {
                         (Some(st), _) => PendingEntry::Ready(Box::new(ExportItem {
                             path: std::mem::take(path),
@@ -5851,6 +5858,20 @@ impl<R: Renderer> LumenApp<R> {
         if let Some(generation) = self.session.as_ref().map(|s| s.generation) {
             self.on_loader(LoaderEvent::PanicEnd { generation });
         }
+    }
+
+    /// Testhaken: das Vollbild der Sitzung abgeben und im Hintergrund neu
+    /// dekodieren, wie nach einer Lupe, die es nicht mehr haelt (Abschluss-
+    /// Review R2 app-data 3).
+    #[doc(hidden)]
+    pub fn __reload_full(&mut self) {
+        let Some(s) = self.session.as_mut() else {
+            return;
+        };
+        drop(self.loader.take_full());
+        s.full_available = false;
+        let no_mmap = self.loader.last_no_mmap().unwrap_or(false);
+        self.loader.reload_full(s.path.clone(), s.generation, no_mmap);
     }
 
     /// Testhaken: das offene Bild hat (wieder) kein Vollbild (Export-
@@ -6419,6 +6440,7 @@ impl<R: Renderer> LumenApp<R> {
             LoaderEvent::Full { generation } => {
                 if let Some(s) = self.current(generation) {
                     s.full_available = true;
+                    s.full_lost = false;
                 }
                 // Kommt `Full` bei offener Lupe bzw. offenem Vergleich, gibt
                 // die ruhende Sitzung es gleich wieder ab (Ruling A); zeigt
@@ -6442,6 +6464,9 @@ impl<R: Renderer> LumenApp<R> {
                 if self.current(generation).is_some() {
                     self.fail(Some(strings::ERR_WORKER_PANIC.to_owned()));
                 }
+            }
+            LoaderEvent::RefillFailed { generation, error } => {
+                self.on_refill_failed(generation, error.as_ref());
             }
             LoaderEvent::Prepared {
                 generation,
@@ -6537,6 +6562,24 @@ impl<R: Renderer> LumenApp<R> {
             raw_error_text(error)
         };
         self.fail(text);
+    }
+
+    /// Neu-Decode des Vollbilds gescheitert (Abschluss-Review R2 app-data
+    /// 3): Hinweis im Editor; Bearbeiten geht weiter (Proxy), ein wartender
+    /// bzw. spaeterer Export des offenen Bildes liest die Datei selbst.
+    fn on_refill_failed(&mut self, generation: u64, error: Option<&RawError>) {
+        let Some(s) = self.current(generation) else {
+            return;
+        };
+        s.full_lost = true;
+        let ursache = error
+            .and_then(raw_error_text)
+            .unwrap_or_else(|| strings::ERR_WORKER_PANIC.to_owned());
+        self.set_banner(Banner::error(format!(
+            "{}{ursache}",
+            strings::ERR_FULL_RELOAD_PREFIX
+        )));
+        self.advance_pending_exports();
     }
 
     /// Bild gescheitert: Fehlerbanner, eine gezeigte Vorschau bleibt.
