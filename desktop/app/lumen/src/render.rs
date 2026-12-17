@@ -725,6 +725,13 @@ impl WgpuRenderer {
         self.overlay_uploads
     }
 
+    /// Nur Tests: Eintraege im Overlay-Bindungsgruppen-Cache des
+    /// `Developer` (Abschluss-Review R1 gpu-raw).
+    #[doc(hidden)]
+    pub fn __overlay_bind_groups(&self) -> usize {
+        self.developer.__overlay_bind_groups()
+    }
+
     /// Nur Tests: belegte Eintraege des Masken-Caches des `Developer`.
     #[doc(hidden)]
     pub fn __mask_effect_entries(&self) -> usize {
@@ -878,7 +885,11 @@ impl WgpuRenderer {
                 self.developer.evict_source(alt.id);
             }
             x.tile = Some(r);
-            x.tile_edges = edges;
+            // Bindungsgruppen der alten Kachel-Maske halten sonst deren
+            // Textur im Overlay-Cache (Abschluss-Review R1 gpu-raw).
+            if let Some(alt) = std::mem::replace(&mut x.tile_edges, edges) {
+                self.developer.release_overlay_tile(&alt);
+            }
             return;
         }
         let filter = s.filter();
@@ -1788,8 +1799,14 @@ impl Renderer for WgpuRenderer {
         if let Some(x) = self.slots.get_mut(&s) {
             x.out = None;
             x.tile = None;
-            x.tile_edges = None;
-            x.sharp = None;
+            // Overlay-Bindungsgruppen des Platzes mit freigeben, sonst
+            // halten sie Kanten/Heatmap im VRAM (Abschluss-Review R1 gpu-raw).
+            if let Some(k) = x.tile_edges.take() {
+                self.developer.release_overlay_tile(&k);
+            }
+            if let Some((_, t)) = x.sharp.take() {
+                self.developer.release_overlay(&t);
+            }
             let id = x.id;
             self.egui.write().update_egui_texture_from_wgpu_texture(
                 &self.gpu.device,

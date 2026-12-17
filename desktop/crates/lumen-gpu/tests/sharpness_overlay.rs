@@ -15,6 +15,9 @@
 //! - Farben: `heatmap_keine_struktur_grau`, `heatmap_skala_monoton`,
 //!   `kanten_aus_keine_farbe`, `kanten_rand_dunkel`; Fix-Runde 1:
 //!   `ausserhalb_der_quelle_durchsichtig`, `heatmap_mischt_grau_und_farbe`.
+//! - Abschluss-Review R1 gpu-raw: `overlay_bindungsgruppen_freigeben`
+//!   (`release_overlay`/`release_overlay_tile` lassen keine Kanten-/
+//!   Heatmap-Views im Cache zurueck).
 
 #[path = "common/golden.rs"]
 mod golden;
@@ -31,7 +34,7 @@ use lumen_gpu::{
     CIVIDIS, DevelopParams, Developer, EDGE_MIN, EDGE_RAND, EDGE_RAND_ALPHA, EDGE_RGB, HEAT_ALPHA,
     HEAT_BLOCK_PX, HEAT_HI, HEAT_LO, HEAT_NO_STRUCTURE, NO_STRUCTURE_ALPHA, NO_STRUCTURE_GRAY,
     NOISE_CLASSES, OVERLAY_FORMAT, OverlayMode, RenderRef, SharpnessMap, SharpnessTextures,
-    Thresholds, estimate_noise, frame_sets, output_size, source_window,
+    Thresholds, TileEdges, estimate_noise, frame_sets, output_size, source_window,
 };
 use lumen_raw::{DecodeMode, Rgb16Image, decode, testutil};
 use paritaet::paritaet_bericht_rgba8;
@@ -655,5 +658,55 @@ fn overlay_textur_und_bindungsgruppe_wiederverwendet() {
     assert_eq!([n.width(), n.height()], [32, 24]);
     assert_eq!(dev.__overlay_bind_groups(), 1);
     dev.invalidate_caches();
+    assert_eq!(dev.__overlay_bind_groups(), 0);
+}
+
+/// Abschluss-Review R1 gpu-raw (Findings 1/2): der Bindungsgruppen-Cache
+/// haelt Views der Kanten-/Heatmap-Texturen; `release_overlay` gibt alle
+/// Eintraege einer Messung frei (auch Kachel-Eintraege mit ihrer Heatmap),
+/// `release_overlay_tile` nur die einer Kachel-Maske. Eintraege anderer
+/// Messungen bleiben.
+#[test]
+fn overlay_bindungsgruppen_freigeben() {
+    let gpu = gpu_fuer_test();
+    let dev = Developer::new_lazy(gpu, OVERLAY_FORMAT);
+    let src = [64, 48];
+    let edges: Vec<u8> = (0..src[0] * src[1]).map(|i| (i % 5 * 50) as u8).collect();
+    let map = karte(src, edges, vec![0.5], [1, 1]);
+    let a = SharpnessTextures::upload(gpu, &map).expect("upload a");
+    let b = SharpnessTextures::upload(gpu, &map).expect("upload b");
+    let p = neutral();
+    let ganz = RenderRef::whole(src[0], src[1], src);
+    let kachel = [8, 8, 16, 12];
+    let window = source_window(&p, src, src, kachel);
+    let maske = TileEdges::upload(gpu, &vec![200; (window[2] * window[3]) as usize], window)
+        .expect("Kachel-Maske");
+    let at = a.with_tile(&maske).expect("with_tile");
+    let kref = RenderRef {
+        src_size: src,
+        window,
+        out_size: src,
+        out_tile: kachel,
+    };
+    let zeichne = |t: &SharpnessTextures, r: RenderRef| {
+        dev.render_sharpness_overlay(gpu, t, &p, r, OverlayMode::Edges, &mut einreichen(gpu))
+            .expect("overlay");
+    };
+    zeichne(&a, ganz);
+    zeichne(&b, ganz);
+    zeichne(&at, kref);
+    warte(gpu);
+    assert_eq!(dev.__overlay_bind_groups(), 3);
+    dev.release_overlay_tile(&maske);
+    assert_eq!(dev.__overlay_bind_groups(), 2, "nur die Kachel-Gruppe weg");
+    zeichne(&at, kref);
+    assert_eq!(dev.__overlay_bind_groups(), 3);
+    dev.release_overlay(&a);
+    assert_eq!(
+        dev.__overlay_bind_groups(),
+        1,
+        "Messung a samt Kachel weg, b bleibt"
+    );
+    dev.release_overlay(&b);
     assert_eq!(dev.__overlay_bind_groups(), 0);
 }

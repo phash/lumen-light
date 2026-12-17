@@ -1010,3 +1010,76 @@ fn schaerfe_ohne_upload_im_ui_thread() {
     );
     kein_fehler(&r);
 }
+
+/// Abschluss-Review R1 gpu-raw (Findings 1/2): `drop_slot` und ein
+/// Kachelwechsel geben die Overlay-Bindungsgruppen frei, die Kanten- bzw.
+/// Heatmap-Texturen des Platzes halten; nach dem Schliessen bleibt keine im
+/// Cache.
+#[test]
+fn drop_slot_gibt_overlay_bindungsgruppen_frei() {
+    let _sperre = exklusiv();
+    let mut r = renderer();
+    let prepare = r.preparer();
+    let voll = Arc::new(verlauf(600, 400));
+    let rauschen = lumen_gpu::NoiseModel {
+        sigma: [[0.0; 8]; 3],
+        ref_long_edge: 600,
+    };
+    let m = prepare(PrepareJob::Sharpness {
+        full: Arc::clone(&voll),
+        noise: rauschen,
+        edges_long_edge: 300,
+    })
+    .expect("Messung");
+    let map = m.sharpness().expect("Messung");
+    let params = DevelopParams::from_adjustments(&Adjustments::new_image());
+    let proxy = prepare(PrepareJob::Proxy {
+        generation: 5,
+        proxy: Arc::new(verlauf(300, 200)),
+        drag_edge: 0,
+        denoise_drag_edge: 0,
+        outputs: ProxyOutputs::Slot(None),
+    })
+    .expect("Proxy");
+    r.install_slot(RenderSlot::Loupe(0), proxy);
+    r.render_slot(RenderSlot::Loupe(0), &params)
+        .expect("Render");
+    r.install_sharpness(RenderSlot::Loupe(0), m);
+    r.render_overlay_slot(RenderSlot::Loupe(0), &map, &params, OverlayMode::Edges)
+        .expect("Overlay");
+    assert_eq!(r.__overlay_bind_groups(), 1);
+    let out = lumen_gpu::output_size(600, 400, &params);
+    let kachel = |tile: [u32; 4], generation: u64| {
+        let rr = lumen_gpu::RenderRef {
+            src_size: [600, 400],
+            window: lumen_gpu::source_window(&params, [600, 400], out, tile),
+            out_size: out,
+            out_tile: tile,
+        };
+        prepare(PrepareJob::Tile {
+            generation,
+            full: Arc::clone(&voll),
+            r: rr,
+            thresholds: Some(map.thresholds),
+        })
+        .expect("Kachel")
+    };
+    r.install_slot(RenderSlot::Tile, kachel([100, 50, 200, 120], 6));
+    r.render_slot(RenderSlot::Tile, &params)
+        .expect("Kachel rendern");
+    r.render_overlay_slot(RenderSlot::Tile, &map, &params, OverlayMode::Edges)
+        .expect("Kachel-Overlay");
+    assert_eq!(r.__overlay_bind_groups(), 2);
+    // Verschieben: neue Kachel-Maske, die Gruppe der alten faellt weg.
+    r.install_slot(RenderSlot::Tile, kachel([140, 60, 200, 120], 7));
+    assert_eq!(r.__overlay_bind_groups(), 1, "alte Kachel-Maske frei");
+    r.render_slot(RenderSlot::Tile, &params)
+        .expect("Kachel rendern 2");
+    r.render_overlay_slot(RenderSlot::Tile, &map, &params, OverlayMode::Edges)
+        .expect("Kachel-Overlay 2");
+    assert_eq!(r.__overlay_bind_groups(), 2);
+    r.drop_slot(RenderSlot::Tile);
+    r.drop_slot(RenderSlot::Loupe(0));
+    assert_eq!(r.__overlay_bind_groups(), 0, "nach dem Schliessen leer");
+    kein_fehler(&r);
+}

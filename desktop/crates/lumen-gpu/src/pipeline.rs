@@ -21,7 +21,7 @@ use crate::params::{DevelopParams, Geo, HslLut, RenderRef, Uniforms, output_size
 use crate::shader::{detail_cache_wgsl, develop_wgsl_for, mask_effect_wgsl};
 use crate::sharpness_overlay::{
     OVERLAY_FORMAT, OVERLAY_LABEL, OVERLAY_USAGE, OverlayMode, OverlayPipelines, SharpnessTextures,
-    predict_ms,
+    TileEdges, predict_ms,
 };
 use crate::timer::GpuTimer;
 use crate::variant::Variant;
@@ -1406,6 +1406,22 @@ impl Developer {
     pub fn evict_source(&self, source_id: u64) {
         sperre(&self.denoise_cache).remove_where(|k| k.source() == source_id);
         sperre(&self.detail_cache).remove_where(|k| k.source() == source_id);
+    }
+
+    /// Gibt die Overlay-Bindungsgruppen einer Messung frei (Abschluss-Review
+    /// R1 gpu-raw): jeder Eintrag, dessen Kanten- oder Heatmap-View zu `tex`
+    /// gehoert, auch Kachel-Eintraege (`with_tile` teilt die Heatmap). Die
+    /// Eintraege halten die Texturen sonst ueber `drop_slot` hinaus im
+    /// VRAM. Eintraege anderer Messungen bleiben.
+    pub fn release_overlay(&self, tex: &SharpnessTextures) {
+        sperre(&self.overlay_bgs)
+            .retain(|e| &e.edges != tex.edges_view() && &e.heat != tex.heat_view());
+    }
+
+    /// Gibt die Overlay-Bindungsgruppen frei, die die Kachel-Maske `t` lesen
+    /// (Kachelwechsel beim Verschieben, Abschluss-Review R1 gpu-raw).
+    pub fn release_overlay_tile(&self, t: &TileEdges) {
+        sperre(&self.overlay_bgs).retain(|e| &e.edges != t.view());
     }
 
     /// Nur Tests (Review r1 GPU-1/2/9): die naechsten `n` Anlagen ueber

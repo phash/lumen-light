@@ -138,6 +138,11 @@ impl TileEdges {
     pub fn window(&self) -> [u32; 4] {
         self.window
     }
+
+    /// View der Maske (Overlay-Bindungsgruppen-Cache).
+    pub(crate) fn view(&self) -> &wgpu::TextureView {
+        &self.view
+    }
 }
 
 impl SharpnessTextures {
