@@ -424,7 +424,7 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   `loupe_live_ms_p95` (dazu je Takt `_slow`/`_fast`; Bild kam vor dem Weiterblaettern nicht = zensiert mit der Zeit bis
   dahin, `cache_missed`/`live_missed`), `zoom_tile_ms_p95`, `zoom_first_ms`, `sharpness_ms_p95`, `ui_cpu_p95_ms`, `gpu_peak_mb`,
   `gpu_zoom_delta_mb`, `cpu_peak_mb` (VmHWM ab Lupe, vor beiden Abschnitten zurueckgesetzt, schlechterer aus anderem/gleichem
-  Bild, Ziel < 850); fehlt eine Probe (`samples_cache/live/zoom`, `pan_frames` = 0) -> Exit != 0. Lupen-Bench:
+  Bild, Ziel < 850); fehlt eine Probe (`samples_cache/live/sharpness`, `pan_frames` = 0, `samples_zoom` < 2) -> Exit != 0. Lupen-Bench:
   `sharpness_ms` ist CPU-Gate und zaehlt auch auf WARP/ohne Encoder-Zeitstempel (`LoupeResult::gpu_error` trifft nur die
   vier GPU-Gates). Selbsttest
   `--selftest-catalog`: neue Schritte `presets_default`, `lupe`, `batch_applied` und Felder `loupe_tile_hash`,

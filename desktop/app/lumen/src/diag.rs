@@ -1104,18 +1104,22 @@ pub struct LoupeDiagJson {
 }
 
 impl LoupeDiagJson {
-    /// Probenzaehler ohne einen einzigen Messwert (Bericht unvollstaendig,
-    /// `LUMEN_DIAG=loupe` endet dann mit Exit != 0).
+    /// Probenzaehler unter ihrem Minimum (Bericht unvollstaendig,
+    /// `LUMEN_DIAG=loupe` endet dann mit Exit != 0). `samples_zoom` braucht
+    /// zwei Zooms (`zoom_tile_ms_p95` nutzt die ab dem zweiten),
+    /// `samples_sharpness` eine Schaerfemessung (Abschluss-Review R2
+    /// tooling).
     pub fn missing_samples(&self) -> Vec<&'static str> {
         [
-            ("samples_cache", self.samples_cache),
-            ("samples_live", self.samples_live),
-            ("samples_zoom", self.samples_zoom),
-            ("pan_frames", self.pan_frames),
+            ("samples_cache", self.samples_cache, 1),
+            ("samples_live", self.samples_live, 1),
+            ("samples_zoom", self.samples_zoom, 2),
+            ("samples_sharpness", self.samples_sharpness, 1),
+            ("pan_frames", self.pan_frames, 1),
         ]
         .into_iter()
-        .filter(|(_, n)| *n == 0)
-        .map(|(k, _)| k)
+        .filter(|(_, n, min)| n < min)
+        .map(|(k, _, _)| k)
         .collect()
     }
 }
@@ -1516,6 +1520,7 @@ mod tests {
             samples_cache: 3,
             samples_live: 2,
             samples_zoom: 5,
+            samples_sharpness: 4,
             pan_frames: 100,
             ..LoupeDiagJson::default()
         };
@@ -1532,9 +1537,22 @@ mod tests {
                 "samples_cache",
                 "samples_live",
                 "samples_zoom",
+                "samples_sharpness",
                 "pan_frames"
             ]
         );
+        // Abschluss-Review R2 tooling: keine Schaerfemessung bzw. nur ein
+        // Zoom (`zoom_tile_ms_p95` nutzt die Zooms ab dem zweiten) fehlen.
+        let ohne_schaerfe = LoupeDiagJson {
+            samples_sharpness: 0,
+            ..voll.clone()
+        };
+        assert_eq!(ohne_schaerfe.missing_samples(), vec!["samples_sharpness"]);
+        let ein_zoom = LoupeDiagJson {
+            samples_zoom: 1,
+            ..voll.clone()
+        };
+        assert_eq!(ein_zoom.missing_samples(), vec!["samples_zoom"]);
     }
 
     #[test]
