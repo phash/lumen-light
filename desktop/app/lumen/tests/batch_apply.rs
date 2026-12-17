@@ -1216,6 +1216,48 @@ fn schreibfehler_hinweis_bleibt_bei_anderem_bild() {
     assert!(!schreibfehler_hinweis(&l), "nach dem Neuversuch erledigt");
 }
 
+/// Abschluss-Review Nachlauf 2 app-data 4: der liegengebliebene Stand von
+/// Bild 1 verfaellt ohne Speichern (Katalog beschaedigt, neu angelegt:
+/// `forget_catalog_writes`). Danach liegt nichts mehr zum Neuversuch: der
+/// Hinweis „Katalog-Schreibfehler“ verschwindet sofort, nicht erst mit dem
+/// naechsten fremden Speichern.
+#[test]
+fn schreibfehler_hinweis_weg_wenn_stand_verfaellt() {
+    let d = TempDir::new("nl2-schreibfehler-verfaellt");
+    let mut l = echte_bibliothek(&d, 2, |_| {});
+    l.oeffne_editor(1);
+    l.fake.set_auto_edit_answer(false);
+    speichern(&mut l, 0.3, 1);
+    let (_, req1) = upserts(&l)[0];
+    l.app().open_catalog_image(ImageId(2));
+    l.laufen(1);
+    antworte_edit(&mut l, 2, None, 0);
+    l.warte("Bild 2", |l| {
+        l.a().session().and_then(|s| s.image_id) == Some(ImageId(2))
+            && l.a().stage() == lumen::session::Stage::Editable
+    });
+    l.fake.push(CatalogEvent::EditFailed {
+        req: req1,
+        id: ImageId(1),
+        msg: "Katalog belegt".into(),
+    });
+    l.laufen(1);
+    assert!(schreibfehler_hinweis(&l), "Hinweis fuer Bild 1");
+    let n = upserts(&l).len();
+    l.fake.push(CatalogEvent::Corrupt);
+    l.laufen(2);
+    l.klick_id(ids::CATALOG_RECREATE);
+    l.laufen(1);
+    assert_eq!(l.fake.count(|c| *c == Call::Recreate), 1);
+    assert!(
+        !schreibfehler_hinweis(&l),
+        "nichts liegt mehr ungespeichert, Hinweis weg"
+    );
+    l.schritt(|i| i.events.push(Event::WindowFocused(true)));
+    l.laufen(2);
+    assert_eq!(upserts(&l).len(), n, "verfallener Stand nicht gesendet");
+}
+
 /// Nachlauf app-data 3: der Fake antwortet wie der Writer (Revision
 /// geprueft, `ImagesChanged` nach `EditStored`). Ein eigenes Speichern im
 /// Editor loest das Neuladen aus („nichts Neues“): kein Konflikt-Banner,

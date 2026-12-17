@@ -651,6 +651,7 @@ impl<R: Renderer> LumenApp<R> {
         }
         if let Some(p) = self.upsert_retry.remove(&id) {
             tickets.push(p.ticket);
+            self.clear_write_notice_if_settled();
         }
         let verworfen = !tickets.is_empty();
         for t in tickets {
@@ -712,6 +713,18 @@ impl<R: Renderer> LumenApp<R> {
         if self.session.as_ref().and_then(|s| s.image_id) == Some(id) {
             self.remove_banner(BannerKind::CatalogWrite);
         }
+        self.clear_write_notice_if_settled();
+    }
+
+    /// Hinweis „Katalog-Schreibfehler“ der Bibliothek weg, sobald kein Stand
+    /// nach einem Writer-Fehler mehr liegt. Jeder Weg, der `upsert_retry`
+    /// leert, ruft das: Speichern (`clear_edit_failed`), Verwerfen
+    /// (`drop_unconfirmed`, `discard_own_queue`) und Katalog neu bzw.
+    /// wiederhergestellt (`forget_catalog_writes`), sonst bliebe der Hinweis
+    /// bis zum naechsten fremden Speichern (Abschluss-Review Nachlauf 2
+    /// app-data 4). Ein schon neu gesendeter Stand liegt nicht mehr in
+    /// `upsert_retry`: scheitert er wieder, kommt der Hinweis neu.
+    pub(super) fn clear_write_notice_if_settled(&mut self) {
         if self.upsert_retry.is_empty()
             && self
                 .library_notice

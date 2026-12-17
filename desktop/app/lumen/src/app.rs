@@ -2597,6 +2597,7 @@ impl<R: Renderer> LumenApp<R> {
         }
         if let Some(p) = self.upsert_retry.remove(&id) {
             weg.push(p);
+            self.clear_write_notice_if_settled();
         }
         if weg.is_empty() {
             return;
@@ -2790,6 +2791,7 @@ impl<R: Renderer> LumenApp<R> {
         self.upserts.clear();
         self.sidecar_resync.clear();
         self.upsert_retry.clear();
+        self.clear_write_notice_if_settled();
         self.parked_revisions.clear();
         self.catalog_tickets.clear();
         self.deferred_catalog.clear();
