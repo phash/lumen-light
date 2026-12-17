@@ -1167,6 +1167,55 @@ fn neuladen_nach_geste_aktualisiert_revision() {
 
 // ----- Abschluss-Review Nachlauf app-data -----
 
+/// Hinweis „Katalog-Schreibfehler“ der Bibliothek (Bild nicht offen).
+fn schreibfehler_hinweis(l: &L) -> bool {
+    l.a()
+        .library_notice()
+        .is_some_and(|b| b.kind == lumen::session::BannerKind::CatalogWrite)
+}
+
+/// Nachlauf app-data 2: Bild 1 scheitert im Katalog, nachdem schon Bild 2
+/// offen ist (Hinweis in der Bibliothek). Ein erfolgreiches Speichern von
+/// Bild 2 nimmt den Hinweis nicht weg, solange Bild 1 noch ungespeichert
+/// liegt; erst dessen Neuversuch (Fokus zurueck) erledigt ihn.
+#[test]
+fn schreibfehler_hinweis_bleibt_bei_anderem_bild() {
+    let d = TempDir::new("nl-schreibfehler");
+    let mut l = echte_bibliothek(&d, 2, |_| {});
+    l.oeffne_editor(1);
+    l.fake.set_auto_edit_answer(false);
+    speichern(&mut l, 0.3, 1);
+    let (_, req1) = upserts(&l)[0];
+    l.app().open_catalog_image(ImageId(2));
+    l.laufen(1);
+    antworte_edit(&mut l, 2, None, 0);
+    l.warte("Bild 2", |l| {
+        l.a().session().and_then(|s| s.image_id) == Some(ImageId(2))
+            && l.a().stage() == lumen::session::Stage::Editable
+    });
+    l.fake.push(CatalogEvent::EditFailed {
+        req: req1,
+        id: ImageId(1),
+        msg: "Katalog belegt".into(),
+    });
+    l.laufen(1);
+    assert!(schreibfehler_hinweis(&l), "Hinweis fuer Bild 1");
+    l.fake.set_auto_edit_answer(true);
+    let n = upserts(&l).len();
+    speichern(&mut l, 0.4, n + 1);
+    l.laufen(2);
+    assert_eq!(revision_offen(&l), 1, "Bild 2 gespeichert");
+    assert!(
+        schreibfehler_hinweis(&l),
+        "Bild 1 liegt noch ungespeichert, Hinweis bleibt"
+    );
+    l.schritt(|i| i.events.push(Event::WindowFocused(true)));
+    l.laufen(2);
+    let u = l.fake.upserted();
+    assert_eq!(u.last().unwrap().id, ImageId(1), "Neuversuch Bild 1");
+    assert!(!schreibfehler_hinweis(&l), "nach dem Neuversuch erledigt");
+}
+
 /// Nachlauf app-data 3: der Fake antwortet wie der Writer (Revision
 /// geprueft, `ImagesChanged` nach `EditStored`). Ein eigenes Speichern im
 /// Editor loest das Neuladen aus („nichts Neues“): kein Konflikt-Banner,

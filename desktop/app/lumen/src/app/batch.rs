@@ -695,16 +695,19 @@ impl<R: Renderer> LumenApp<R> {
         }
     }
 
-    /// Ein Stand von `id` ist gespeichert: ein Schreibfehler-Hinweis ist
-    /// erledigt.
+    /// Ein Stand von `id` ist gespeichert: sein Schreibfehler-Banner ist
+    /// erledigt. Der Hinweis der Bibliothek gilt allen Bildern: er bleibt,
+    /// solange noch ein Stand nach einem Writer-Fehler liegt
+    /// (`upsert_retry`, Abschluss-Review Nachlauf app-data 2).
     pub(super) fn clear_edit_failed(&mut self, id: ImageId) {
         if self.session.as_ref().and_then(|s| s.image_id) == Some(id) {
             self.remove_banner(BannerKind::CatalogWrite);
         }
-        if self
-            .library_notice
-            .as_ref()
-            .is_some_and(|b| b.kind == BannerKind::CatalogWrite)
+        if self.upsert_retry.is_empty()
+            && self
+                .library_notice
+                .as_ref()
+                .is_some_and(|b| b.kind == BannerKind::CatalogWrite)
         {
             self.library_notice = None;
         }
