@@ -5966,7 +5966,8 @@ impl<R: Renderer> LumenApp<R> {
         drop(self.loader.take_full());
         s.full_available = false;
         let no_mmap = self.loader.last_no_mmap().unwrap_or(false);
-        self.loader.reload_full(s.path.clone(), s.generation, no_mmap);
+        self.loader
+            .reload_full(s.path.clone(), s.generation, no_mmap);
     }
 
     /// Testhaken: das offene Bild hat (wieder) kein Vollbild (Export-

@@ -709,7 +709,10 @@ fn alte_statusantwort_nach_anwenden_verworfen() {
         info: Some(info(7)),
     });
     l.laufen(1);
-    assert!(l.a().batch_undo_info().is_none(), "alter Datensatz verworfen");
+    assert!(
+        l.a().batch_undo_info().is_none(),
+        "alter Datensatz verworfen"
+    );
     l.spaeter(100);
     antworte_status(&mut l, Some(info(1)));
     assert_eq!(l.a().batch_undo_info().map(|u| u.image_count), Some(1));
