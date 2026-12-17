@@ -8973,12 +8973,25 @@ impl<R: Renderer> LumenApp<R> {
                 cmd::VIEW_BYPASS_OFF
             });
         }
+        let von_leiste = menu.is_none() && banner_aus.command.is_none();
         let befehl = menu
             .or(banner_aus.command)
             .or(leiste_aus.and_then(|l| l.command))
             .or(leer.then_some(cmd::FILE_OPEN));
         if let Some(c) = befehl {
+            // Ausloeser des Preset-Dialogs (Fokus-Rueckgabe beim Schliessen).
+            self.preset_from_button = von_leiste && c == cmd::PRESETS_OPEN;
             self.dispatch(c);
+            self.preset_from_button = false;
+        }
+        // Toast nach Anwenden bzw. Rueckgaengig auch im Editor (der Befehl
+        // „Preset-Anwendung rückgängig“ liegt unter „Bearbeiten“, Spec:
+        // Ansage und Toast; Abschluss-Review R2 app-data 6), ueber der
+        // Werkzeugleiste.
+        if let Some(f) = self.viewport_rect {
+            let unten = (f.max.y - toolbar::MARGIN - toolbar::HEIGHT).max(f.min.y);
+            let ueber_leiste = egui::Rect::from_min_max(f.min, egui::pos2(f.max.x, unten));
+            self.draw_batch_toast(ui, ueber_leiste);
         }
         // Lupe aus dem Editor (N7 Task 15) ueber dem Editor, unter Dialogen
         // wie in der Bibliothek.

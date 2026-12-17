@@ -653,6 +653,100 @@ fn undo_per_toast_und_menue() {
     );
 }
 
+/// Abschluss-Review R2 app-data 5: „Rückgängig“ im Toast vor der ersten
+/// Statusantwort wird vorgemerkt und laeuft mit der Antwort; ohne
+/// gueltigen Datensatz kommt der Fehlertext statt nichts.
+#[test]
+fn toast_undo_vor_statusantwort_vorgemerkt() {
+    let mut l = bibliothek(3);
+    bereit(&mut l, &[1, 2]);
+    l.klick_id(ids::BATCH_APPLY_CONFIRM);
+    erfolg(&mut l, &[1, 2]);
+    l.klick_id(ids::BATCH_TOAST_UNDO);
+    l.laufen(1);
+    assert!(undo_calls(&l).is_empty(), "noch kein Datensatz");
+    l.spaeter(100);
+    antworte_status(&mut l, Some(info(2)));
+    assert_eq!(undo_calls(&l).len(), 1, "vorgemerkt, dann ausgefuehrt");
+    // Zweiter Batch, Klick vor der Antwort, kein Datensatz: Fehlertext.
+    let req = undo_calls(&l)[0];
+    l.fake.push(CatalogEvent::BatchUndone { req, n: 2 });
+    l.laufen(1);
+    bereit(&mut l, &[3]);
+    l.klick_id(ids::BATCH_APPLY_CONFIRM);
+    erfolg(&mut l, &[3]);
+    l.klick_id(ids::BATCH_TOAST_UNDO);
+    l.laufen(1);
+    l.spaeter(100);
+    antworte_status(&mut l, None);
+    assert_eq!(undo_calls(&l).len(), 1);
+    assert_eq!(l.text(ids::BATCH_TOAST), UndoError::Stale.text());
+}
+
+/// Abschluss-Review R2 app-data 5: eine Statusantwort von vor dem Anwenden
+/// (alter Datensatz) gilt nach `BatchApplied` nicht mehr.
+#[test]
+fn alte_statusantwort_nach_anwenden_verworfen() {
+    let mut l = bibliothek(3);
+    l.spaeter(100);
+    let alt = status_calls(&l);
+    assert_eq!(alt, 1);
+    bereit(&mut l, &[1]);
+    l.klick_id(ids::BATCH_APPLY_CONFIRM);
+    erfolg(&mut l, &[1]);
+    // Antwort auf die Abfrage von vor dem Anwenden.
+    let req = l
+        .fake
+        .calls()
+        .iter()
+        .find_map(|c| match c {
+            Call::BatchUndoStatus(r) => Some(*r),
+            _ => None,
+        })
+        .unwrap();
+    l.fake.push(CatalogEvent::BatchUndoStatus {
+        req,
+        info: Some(info(7)),
+    });
+    l.laufen(1);
+    assert!(l.a().batch_undo_info().is_none(), "alter Datensatz verworfen");
+    l.spaeter(100);
+    antworte_status(&mut l, Some(info(1)));
+    assert_eq!(l.a().batch_undo_info().map(|u| u.image_count), Some(1));
+}
+
+/// Abschluss-Review R2 app-data 6: Rueckgaengig aus dem Editor-Menue zeigt
+/// Ergebnis und Fehler als Toast auch im Editor (nicht nur als Ansage).
+#[test]
+fn undo_aus_dem_editor_zeigt_toast() {
+    let d = TempDir::new("r2-undo-editor");
+    let mut l = echte_bibliothek(&d, 2, |_| {});
+    l.spaeter(100);
+    antworte_status(&mut l, Some(info(2)));
+    l.oeffne_editor(2);
+    assert_eq!(l.a().view(), MainView::Editor);
+    l.app().dispatch(cmd::PRESETS_BATCH_UNDO);
+    l.laufen(1);
+    let req = *undo_calls(&l).last().unwrap();
+    l.fake.push(CatalogEvent::BatchUndone { req, n: 2 });
+    l.laufen(1);
+    let text = "Preset-Anwendung rückgängig gemacht (2 Bilder)";
+    assert_eq!(l.text(ids::BATCH_TOAST), text);
+    assert_eq!(l.a().announcement(), text);
+    // Fehler ebenso.
+    l.spaeter(100);
+    antworte_status(&mut l, Some(info(1)));
+    l.app().dispatch(cmd::PRESETS_BATCH_UNDO);
+    l.laufen(1);
+    let req = *undo_calls(&l).last().unwrap();
+    l.fake.push(CatalogEvent::BatchUndoFailed {
+        req,
+        err: UndoError::Busy,
+    });
+    l.laufen(1);
+    assert_eq!(l.text(ids::BATCH_TOAST), UndoError::Busy.text());
+}
+
 #[test]
 fn menue_aus_nach_editor_aenderung() {
     let d = TempDir::new("t14-menue-aus");

@@ -5,7 +5,7 @@
 //! Katalog-Aufrufe laufen hier aus `logic()`; `ui()` zeichnet nur und
 //! sammelt Aktionen.
 
-use lumen_catalog::{BatchUndoInfo, CatalogEvent, ImageId, PresetRow};
+use lumen_catalog::{BatchUndoInfo, CatalogEvent, ImageId, PresetRow, UndoError};
 
 use super::{LumenApp, MainView};
 use crate::clock::Millis;
@@ -41,6 +41,9 @@ pub(super) struct BatchUi {
     pub(super) status_due: Option<Millis>,
     /// Laufendes `undo_batch`.
     pub(super) undo_req: Option<u64>,
+    /// „Rückgängig“ im Toast vor der Statusantwort geklickt: laeuft mit der
+    /// Antwort (Abschluss-Review R2 app-data 5).
+    pub(super) undo_wanted: bool,
     /// Letztes Ergebnis (angewandt, ausgewaehlt) eines eigenen Auftrags
     /// (Selbsttest, N7 Task 16).
     pub(super) last_applied: Option<(usize, usize)>,
@@ -202,7 +205,21 @@ impl<R: Renderer> LumenApp<R> {
             t.held = out.held;
         }
         if out.undo {
+            self.toast_undo_clicked(now);
+        }
+    }
+
+    /// „Rückgängig“ im Toast: mit gueltigem Datensatz sofort; steht die
+    /// Statusabfrage nach dem Anwenden noch aus, vorgemerkt bis zur Antwort
+    /// (sonst bliebe der Klick ohne Wirkung, Abschluss-Review R2 app-data
+    /// 5); ohne Datensatz und ohne Abfrage der Fehlertext.
+    fn toast_undo_clicked(&mut self, now: Millis) {
+        if self.batch.undo.is_some() || self.batch.undo_req.is_some() {
             self.dispatch(cmd::PRESETS_BATCH_UNDO);
+        } else if self.batch.status_due.is_some() || self.batch.status_req.is_some() {
+            self.batch.undo_wanted = true;
+        } else {
+            self.batch_notice(UndoError::Stale.text(), now);
         }
     }
 
@@ -315,6 +332,12 @@ impl<R: Renderer> LumenApp<R> {
     pub(super) fn on_batch_event(&mut self, e: CatalogEvent, now: Millis) {
         match e {
             CatalogEvent::BatchApplied { req, outcome } => {
+                // Der Datensatz ist neu: ein alter Stand (auch eine Antwort
+                // auf eine schon laufende Abfrage) darf nicht mehr gelten,
+                // sonst nahme „Rückgängig“ die vorige Anwendung zurueck.
+                self.batch.undo = None;
+                self.batch.status_req = None;
+                self.batch.undo_wanted = false;
                 self.note_batch_status(now);
                 let Some(d) = self.batch.dialog.as_ref() else {
                     return;
@@ -346,6 +369,15 @@ impl<R: Renderer> LumenApp<R> {
                 if self.batch.status_req == Some(req) {
                     self.batch.status_req = None;
                     self.batch.undo = info;
+                    if self.batch.status_due.is_none()
+                        && std::mem::take(&mut self.batch.undo_wanted)
+                    {
+                        if self.batch.undo.is_some() {
+                            self.dispatch(cmd::PRESETS_BATCH_UNDO);
+                        } else {
+                            self.batch_notice(UndoError::Stale.text(), now);
+                        }
+                    }
                 }
             }
             CatalogEvent::BatchUndone { req, n } => {
@@ -398,7 +430,8 @@ impl<R: Renderer> LumenApp<R> {
         }
     }
 
-    /// Toast unten mittig in `area` (Bibliothek).
+    /// Toast unten mittig in `area` (Bibliothek bzw. Editor ueber der
+    /// Werkzeugleiste).
     pub(super) fn draw_batch_toast(&mut self, ui: &mut egui::Ui, area: egui::Rect) {
         let Some(t) = self.batch.toast.as_ref() else {
             return;
