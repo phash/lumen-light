@@ -21,8 +21,9 @@
 //!    Sitzung gibt ihr `Full` bei offener Lupe ab (Ruling A, Fix-Runde 2);
 //!    danach zurueck in den Editor, bis `Full` wieder da ist.
 //! 6. `lumen-diag.json` (`LoupeDiagJson`) im aktuellen Ordner;
-//!    `cpu_peak_mb` = schlechterer der Abschnitte 4 und 5. Fehlt eine Probe
-//!    (`missing_samples`), endet der Lauf nach dem Schreiben mit Exit != 0.
+//!    `cpu_peak_mb` = schlechterer der Abschnitte 4 und 5 (`VmHWM` vor jedem
+//!    der beiden zurueckgesetzt). Fehlt eine Probe (`missing_samples`),
+//!    endet der Lauf nach dem Schreiben mit Exit != 0.
 //!
 //! Gemessen: `loupe_cache_ms`/`loupe_live_ms` je Blaettern (gesamt und je
 //! Takt; nicht eingetroffen = zensiert mit der Zeit bis zum Weiterblaettern),
@@ -330,13 +331,16 @@ impl Lauf {
 
     /// Lupe auf dem Bild der Sitzung: bis live, ein Zoom, Blaettern im
     /// 2-s-Takt, Lupe zu. Liefert die CPU-Spitze dieses Abschnitts (eigene
-    /// Probe, die Werte des Hauptablaufs bleiben unberuehrt).
-    fn gleiches_bild(&mut self, id: ImageId) -> Result<Option<f64>, String> {
+    /// Probe, die Werte des Hauptablaufs bleiben unberuehrt) und ob `VmHWM`
+    /// davor zurueckgesetzt wurde: ohne Ruecksetzen enthielte die Spitze die
+    /// des Hauptablaufs (Abschluss-Review R1 tooling).
+    fn gleiches_bild(&mut self, id: ImageId) -> Result<(Option<f64>, bool), String> {
         let haupt = std::mem::take(&mut self.probe);
+        let reset = reset_hwm();
         let r = self.gleiches_bild_ablauf(id);
         let spitze = self.probe.cpu_peak();
         self.probe = haupt;
-        r.map(|()| spitze)
+        r.map(|()| (spitze, reset))
     }
 
     fn gleiches_bild_ablauf(&mut self, id: ImageId) -> Result<(), String> {
@@ -511,7 +515,7 @@ fn messen(diag: &LoupeDiag) -> Result<LoupeDiagJson, String> {
     j.images = ids.len();
     l.app.close_loupe(false);
     l.schritt()?;
-    let gleich = l.gleiches_bild(sitzung)?;
+    let (gleich, reset_gleich) = l.gleiches_bild(sitzung)?;
     j.cpu_peak_other_mb = j.cpu_peak_mb;
     j.cpu_peak_same_mb = gleich;
     j.cpu_peak_mb = loupe_cpu_worst(j.cpu_peak_other_mb, j.cpu_peak_same_mb);
@@ -541,7 +545,7 @@ fn messen(diag: &LoupeDiag) -> Result<LoupeDiagJson, String> {
     }
     j.cpu_import_peak_mb = import_peak;
     j.cpu_base_mb = base_rss;
-    j.cpu_hwm_reset = reset;
+    j.cpu_hwm_reset = reset && reset_gleich;
     j.adapter = adapter.name.clone();
     j.device_type = format!("{:?}", adapter.device_type);
     j.software = adapter.software || adapter.device_type == wgpu::DeviceType::Cpu;
