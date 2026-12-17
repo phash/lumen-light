@@ -1257,6 +1257,10 @@ fn vorlaeufig(
     let (cat, mut rest, ids) = katalog_mit(t, &["a.jpg"]);
     let a = t.0.join("fotos").join("a.jpg");
     let c = direkt(&t.paths());
+    // Erst den Hash des Imports abwarten: endete er nach dem Zuruecksetzen,
+    // fiele das Urteil zu frueh (Rennen, Nachlauf catalog).
+    warte_db(&cat, &mut rest, || bild_text(&c, ids[0], "hash_state") == "done");
+    cat.__writer_barrier();
     c.execute(
         "UPDATE images SET content_sha256 = NULL, hash_state = 'pending' WHERE id = ?1",
         [ids[0].0],
@@ -1410,6 +1414,52 @@ fn veraltete_datei_bei_vorhandenem_stand_bleibt_nach_absturz_gesperrt() {
     let (state, rev, _, _) = zeile(&direkt(&paths), id).unwrap();
     assert_eq!(state, vorher, "wiederhergestellter Stand bleibt");
     assert_eq!(rev, 7);
+    ohne_fehler(&rest);
+    cat.shutdown();
+}
+
+/// Nachlauf catalog 2 (Ablauf des Befunds, behoben mit R2 catalog 2):
+/// fremder vorlaeufiger Stand, Batch, Batch-Datei gestempelt, Rueckgaengig
+/// (Hash noch offen), Neuversuch gestempelt, dann Hash. Das Urteil kommt aus
+/// dem gemerkten Fingerabdruck: verworfen (`mismatch`), Lumens eigene Datei
+/// zum Loeschen vorgemerkt.
+#[test]
+fn gestempelte_batch_datei_bestaetigt_fremden_stand_nicht() {
+    let t = TempDir::new("batch-prov-gestempelt");
+    let (cat, mut rest, id, _, _) = vorlaeufig(&t, Some([0xab; 32]));
+    let paths = t.paths();
+    let c = direkt(&paths);
+    let p = preset_direkt(&paths, "Look", &look());
+    batch_async(&cat, &mut rest, vec![id], p, 1);
+    cat.sidecar_written(
+        id,
+        version(&paths, id),
+        platte(8),
+        "2026-12-15T10:00:00.000Z".into(),
+    );
+    cat.__writer_barrier();
+    assert_eq!(undo_async(&cat, &mut rest, 2), Ok(1));
+    assert_eq!(zeile(&c, id).unwrap().3, 1, "vorlaeufig zurueck");
+    cat.sidecar_written(
+        id,
+        version(&paths, id),
+        platte(9),
+        "2026-12-15T10:00:01.000Z".into(),
+    );
+    cat.__writer_barrier();
+    rest.clear();
+    hash_fertig(&cat, &mut rest, &c, id);
+    warte_db(&cat, &mut rest, || zeile(&c, id).is_none());
+    assert_eq!(bild_text(&c, id, "sidecar_state"), "mismatch");
+    assert_eq!(zahl(&c, "SELECT count(*) FROM pending_writes"), 0);
+    let gemerkt: Vec<u8> = c
+        .query_row(
+            "SELECT sha256 FROM pending_deletes WHERE image_id = ?1",
+            [id.0],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(gemerkt, vec![9u8; 32]);
     ohne_fehler(&rest);
     cat.shutdown();
 }
