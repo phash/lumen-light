@@ -189,11 +189,16 @@ impl<R: Renderer> LumenApp<R> {
     /// Review R1), danach gibt die Sitzung es ab (Ruling A).
     pub(crate) fn loupe_on_session_full(&mut self) {
         self.release_session_full(true);
-        let ziel = self.session.as_ref().and_then(|s| s.image_id).and_then(|sid| {
-            let i = self.loupe.as_ref()?.image(sid.0)?;
-            let frei = !i.full_seen && i.failed.is_none() && matches!(i.reach, Reach::Ok { .. });
-            frei.then(|| i.row.as_ref().map(|r| (sid.0, r.path.clone())))?
-        });
+        let ziel = self
+            .session
+            .as_ref()
+            .and_then(|s| s.image_id)
+            .and_then(|sid| {
+                let i = self.loupe.as_ref()?.image(sid.0)?;
+                let frei =
+                    !i.full_seen && i.failed.is_none() && matches!(i.reach, Reach::Ok { .. });
+                frei.then(|| i.row.as_ref().map(|r| (sid.0, r.path.clone())))?
+            });
         if let Some((id, path)) = ziel
             && let Some((full, meta)) = self.session_full_for(id, &path)
         {

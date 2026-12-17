@@ -1635,7 +1635,10 @@ fn vorschaubild_nach_retry() {
             .and_then(|v| v.instant.as_ref().map(|i| i.source))
             == Some(InstantSource::Cache)
     });
-    assert!(t.l.a().__loupe_thumb_requests().len() > vorher, "neu gelesen");
+    assert!(
+        t.l.a().__loupe_thumb_requests().len() > vorher,
+        "neu gelesen"
+    );
 }
 
 // ----- Tasten (Task 8) -----

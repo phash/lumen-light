@@ -998,7 +998,11 @@ fn uebergabe_wartet_auf_die_zeile() {
         vec![1],
         "Vollbild der Sitzung bereitgestellt"
     );
-    assert_eq!(std::sync::Arc::as_ptr(&p[0].2), adresse, "dasselbe Vollbild");
+    assert_eq!(
+        std::sync::Arc::as_ptr(&p[0].2),
+        adresse,
+        "dasselbe Vollbild"
+    );
 }
 
 /// Decoder, der eine Vorschau liefert und den Decode erst nach
@@ -1045,7 +1049,8 @@ impl lumen_raw::Decoder for SchleusenDecoder {
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        out.alloc(64, 48, lumen_raw::PixelFormat::Rgb16)?.fill(20_000);
+        out.alloc(64, 48, lumen_raw::PixelFormat::Rgb16)?
+            .fill(20_000);
         Ok(lumen_raw::RawMeta::default())
     }
 }
@@ -1091,12 +1096,17 @@ fn spaetes_full_der_sitzung_geht_an_die_lupe() {
         "Lupe dekodiert selbst"
     );
     SCHLEUSE_OFFEN.store(true, std::sync::atomic::Ordering::Relaxed);
-    l.warte("Vollbild der Sitzung an die Lupe", |_| !open.provided().is_empty());
+    l.warte("Vollbild der Sitzung an die Lupe", |_| {
+        !open.provided().is_empty()
+    });
     l.laufen(2);
     let p = open.provided();
     assert_eq!(p.iter().map(|x| x.0).collect::<Vec<_>>(), vec![1]);
     assert_eq!((p[0].2.width, p[0].2.height), (64, 48));
-    assert!(!l.a().session().unwrap().full_available, "Sitzung gab es ab");
+    assert!(
+        !l.a().session().unwrap().full_available,
+        "Sitzung gab es ab"
+    );
 }
 
 /// Finding 4: „Im Editor öffnen“ auf einem geblaetterten anderen Bild baut
@@ -1127,7 +1137,11 @@ fn bearbeiten_anderes_bild_ohne_neuaufbau_der_alten_sitzung() {
     t.l.warte("Proxy des neuen Bildes im Editor", |l| {
         l.a().session().is_some_and(|s| s.proxy_installed)
     });
-    assert_eq!(editor_jobs(&t.l), vorher, "kein Neuaufbau der alten Sitzung");
+    assert_eq!(
+        editor_jobs(&t.l),
+        vorher,
+        "kein Neuaufbau der alten Sitzung"
+    );
     assert_eq!(t.l.a().loupe_counters().session_full_restored, 0);
 }
 
