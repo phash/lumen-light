@@ -500,6 +500,8 @@ fn button(ui: &mut Ui, k: &ToolButton) -> (bool, bool) {
             .accesskit_node_builder(r.id, |n| n.set_description(d.to_owned()));
     }
     a11y::set_test_id(ui.ctx(), r.id, k.test_id);
+    // Fokus-Rueckgabe nach einem Dialog (z. B. `editor-presets`).
+    a11y::serve_focus_wish(ui.ctx(), &r, k.test_id);
     let gehalten = k.hold
         && k.enabled
         && ((r.is_pointer_button_down_on() && r.contains_pointer()) || key_hold(ui, &r));

@@ -72,6 +72,8 @@ pub fn apply_button(ui: &mut Ui, n: usize) -> bool {
         egui::Button::new(RichText::new(crate::ui::batch_apply::open_label(n)).small()),
     );
     a11y::set_test_id(ui.ctx(), k.id, ids::BATCH_APPLY_OPEN);
+    // Fokus-Rueckgabe nach dem Batch-Dialog.
+    a11y::serve_focus_wish(ui.ctx(), &k, ids::BATCH_APPLY_OPEN);
     k.clicked() && n > 0
 }
 

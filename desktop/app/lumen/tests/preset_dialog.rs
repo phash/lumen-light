@@ -225,6 +225,43 @@ fn p_oeffnet_und_schliesst() {
     assert!(!t.l.gibt(ids::EDITOR_PRESETS));
 }
 
+/// Abschluss-Review R2 app-data 2 (Spec „Dialoge“): Schliessen gibt den
+/// Fokus an den Ausloeser zurueck: nach dem Knopf `editor-presets` an ihn
+/// (Esc, „Schließen“, Anwenden, `P`), nach der Taste `P` an den Viewport.
+#[test]
+fn schliessen_fokus_zurueck_auf_ausloeser() {
+    let mut t = editor("r2-preset-fokus", 1);
+    let knopf_offen = |t: &mut T| {
+        t.l.klick_id(ids::EDITOR_PRESETS);
+        assert!(t.l.a().preset_dialog_open());
+        t.antworte_liste(presets());
+        t.l.laufen(2);
+    };
+    let fokus = |t: &mut T, ziel: &str, was: &str| {
+        assert!(!t.l.a().preset_dialog_open(), "{was}: zu");
+        t.l.laufen(3);
+        assert_eq!(t.l.fokus_id().as_deref(), Some(ziel), "{was}");
+    };
+    knopf_offen(&mut t);
+    t.l.taste(Key::Escape, Modifiers::NONE);
+    fokus(&mut t, ids::EDITOR_PRESETS, "Esc");
+    knopf_offen(&mut t);
+    t.l.klick_id(ids::PRESET_CLOSE);
+    fokus(&mut t, ids::EDITOR_PRESETS, "Schließen");
+    knopf_offen(&mut t);
+    t.l.klick_id(&ids::preset_apply(PresetId(21)));
+    t.l.klick_id(ids::APPLY_CONFIRM);
+    fokus(&mut t, ids::EDITOR_PRESETS, "Anwenden");
+    knopf_offen(&mut t);
+    t.l.taste(Key::P, Modifiers::NONE);
+    fokus(&mut t, ids::EDITOR_PRESETS, "P");
+    // Taste P: zurueck auf den Viewport.
+    t.dialog();
+    t.l.laufen(2);
+    t.l.taste(Key::Escape, Modifiers::NONE);
+    fokus(&mut t, ids::EDITOR_CANVAS, "Taste P, Esc");
+}
+
 #[test]
 fn alle_ids() {
     let mut t = editor("t12-ids", 1);

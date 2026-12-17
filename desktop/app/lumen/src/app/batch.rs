@@ -29,6 +29,11 @@ pub(super) struct BatchUi {
     pub(super) toast_out: ToastOutput,
     /// Knopf `batch-apply-open` geklickt (in `ui()`).
     pub(super) open_wanted: bool,
+    /// Der naechste `builtin.presets.batch_apply` kommt vom Knopf.
+    pub(super) from_button: bool,
+    /// Der offene Dialog kam vom Knopf `batch-apply-open`: Fokus-Rueckgabe
+    /// dorthin (Spec „Dialoge“, Abschluss-Review R2 app-data 2).
+    pub(super) return_button: bool,
     /// Gueltiger Rueckgaengig-Datensatz laut letzter Statusantwort.
     pub(super) undo: Option<BatchUndoInfo>,
     pub(super) status_req: Option<u64>,
@@ -125,6 +130,7 @@ impl<R: Renderer> LumenApp<R> {
         }
         // Web: `setToast(null)` beim Oeffnen.
         self.batch.toast = None;
+        self.batch.return_button = std::mem::take(&mut self.batch.from_button);
         self.batch.dialog = Some(BatchDialog::new(ids, req));
     }
 
@@ -152,7 +158,7 @@ impl<R: Renderer> LumenApp<R> {
     }
 
     /// Esc bzw. „Abbrechen“: nur ohne laufenden Auftrag (die Transaktion
-    /// laesst sich nicht abbrechen).
+    /// laesst sich nicht abbrechen). Fokus zurueck auf den Ausloeser.
     pub(super) fn close_batch_dialog(&mut self) {
         if self
             .batch
@@ -161,13 +167,29 @@ impl<R: Renderer> LumenApp<R> {
             .is_some_and(|d| d.running.is_none())
         {
             self.batch.dialog = None;
+            self.batch_focus_return();
+        }
+    }
+
+    /// Fokus nach dem Batch-Dialog (Spec „Dialoge“, Abschluss-Review R2
+    /// app-data 2): auf `batch-apply-open`, wenn er den Dialog oeffnete und
+    /// noch bedienbar ist (Auswahl), sonst die aktive Kachel bzw. die
+    /// Ueberschrift.
+    fn batch_focus_return(&mut self) {
+        let knopf = std::mem::take(&mut self.batch.return_button);
+        if knopf && !self.library.selection().is_empty() {
+            self.focus_wish = Some(crate::ui::ids::BATCH_APPLY_OPEN);
+        } else {
+            self.focus_library_fallback();
         }
     }
 
     /// Gesammelte Aktionen aus `ui()` (Dialog, Toast, Auswahlleiste).
     pub(super) fn run_batch_actions(&mut self, now: Millis) {
         if std::mem::take(&mut self.batch.open_wanted) {
+            self.batch.from_button = true;
             self.dispatch(cmd::PRESETS_BATCH_APPLY);
+            self.batch.from_button = false;
         }
         for a in std::mem::take(&mut self.batch.actions) {
             match a {
@@ -309,6 +331,8 @@ impl<R: Renderer> LumenApp<R> {
                 // Web `setSelected(remaining)` = leer.
                 self.library.selection_mut().clear();
                 self.selection_changed();
+                // Der Knopf ist ohne Auswahl aus: Fokus auf die Kachel.
+                self.batch_focus_return();
             }
             CatalogEvent::BatchFailed { req, err } => {
                 if let Some(d) = self.batch.dialog.as_mut()

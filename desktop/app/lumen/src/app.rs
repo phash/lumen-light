@@ -574,6 +574,15 @@ pub struct LumenApp<R: Renderer> {
     batch: batch::BatchUi,
     /// N7 Task 12: offener Preset-Dialog.
     preset_dialog: Option<PresetDialog>,
+    /// Ausloeser des Preset-Dialogs fuer die Fokus-Rueckgabe beim Schliessen
+    /// (Spec „Dialoge“): `Some(test_id)` = Knopf, `None` = Taste/Menue
+    /// (Viewport). Abschluss-Review R2 app-data 2.
+    preset_return: Option<&'static str>,
+    /// Der naechste `builtin.presets.open` kommt vom Knopf `editor-presets`.
+    preset_from_button: bool,
+    /// Fokuswunsch per Test-ID fuer das naechste `ui()` (Knoepfe mit
+    /// Auto-ID, `a11y::request_focus_wish`).
+    focus_wish: Option<&'static str>,
     /// Laufender Schreibauftrag des Dialogs (Speichern, Ueberschreiben,
     /// Loeschen); die Antwort zaehlt auch, wenn der Dialog schon zu ist.
     preset_write: Option<PresetWrite>,
@@ -1085,6 +1094,9 @@ impl<R: Renderer> LumenApp<R> {
             readback_pending: None,
             batch: batch::BatchUi::default(),
             preset_dialog: None,
+            preset_return: None,
+            preset_from_button: false,
+            focus_wish: None,
             preset_write: None,
             preset_actions: Vec::new(),
             preset_dialog_serial: 0,
@@ -1548,7 +1560,7 @@ impl<R: Renderer> LumenApp<R> {
         if self.batch.dialog.is_some() {
             self.close_batch_dialog();
         } else if self.preset_dialog.is_some() {
-            self.preset_dialog = None;
+            self.close_preset_dialog();
         } else if self.export_quit_ask {
             self.keep_export_running();
         } else if self.export_result.is_some() {
@@ -4524,7 +4536,7 @@ impl<R: Renderer> LumenApp<R> {
         self.run_batch_actions(now);
         self.tick_batch(now);
         if self.preset_dialog.is_some() && !self.has_presets() {
-            self.preset_dialog = None;
+            self.close_preset_dialog();
         }
         self.poll_export();
         self.tick_catalog_open(now);
@@ -4623,12 +4635,15 @@ impl<R: Renderer> LumenApp<R> {
     /// `builtin.presets.open`: oeffnet (Liste anfragen) bzw. schliesst den
     /// Dialog (Web `togglePresetDialog`).
     fn toggle_preset_dialog(&mut self) {
-        if self.preset_dialog.take().is_some() {
+        let vom_knopf = std::mem::take(&mut self.preset_from_button);
+        if self.preset_dialog.is_some() {
+            self.close_preset_dialog();
             return;
         }
         if self.catalog.is_none() {
             return;
         }
+        self.preset_return = vom_knopf.then_some(ids::EDITOR_PRESETS);
         let req = self.library.next_req();
         if let Some(port) = self.catalog.as_deref() {
             port.list_presets(req);
@@ -4975,7 +4990,7 @@ impl<R: Renderer> LumenApp<R> {
             return;
         }
         match a {
-            PresetAction::Close => self.preset_dialog = None,
+            PresetAction::Close => self.close_preset_dialog(),
             PresetAction::ApplyConfirm => self.apply_preset_from_dialog(),
             PresetAction::Export(id) => {
                 let Some(d) = self.preset_dialog.as_ref() else {
@@ -5269,7 +5284,44 @@ impl<R: Renderer> LumenApp<R> {
             row.name,
             strings::PRESET_APPLIED_SUFFIX
         ));
-        self.preset_dialog = None;
+        self.close_preset_dialog();
+    }
+
+    /// Preset-Dialog schliessen (Esc, „Schließen“, Anwenden, `P`); der Fokus
+    /// geht zurueck auf den Ausloeser: Knopf `editor-presets`, nach Taste
+    /// bzw. Menue der Viewport (Spec „Dialoge“, Abschluss-Review R2
+    /// app-data 2). Ausserhalb des Editors (Bild weg) wie in der Bibliothek.
+    fn close_preset_dialog(&mut self) {
+        if self.preset_dialog.take().is_none() {
+            return;
+        }
+        let ziel = self.preset_return.take();
+        if self.view != MainView::Editor {
+            self.focus_library_fallback();
+        } else if let Some(t) = ziel.filter(|_| self.has_presets()) {
+            self.focus_wish = Some(t);
+        } else {
+            self.focus_viewport = true;
+        }
+    }
+
+    /// Fokus in der Bibliothek, wenn der Ausloeser eines Dialogs nicht mehr
+    /// bedienbar ist: aktive Kachel bzw. Zeile, sonst die Ueberschrift (wie
+    /// beim Schliessen des Vergleichs).
+    fn focus_library_fallback(&mut self) {
+        match self.library.active() {
+            Some(id) => {
+                if let Some(i) = self.library.index_of(id)
+                    && let Some(s) = self.library.scroll_to_show(i)
+                {
+                    self.library.request_scroll(s);
+                }
+                self.library.request_focus(id);
+            }
+            None => self
+                .library
+                .request_widget_focus(ids::LIBRARY_HEADING.to_owned()),
+        }
     }
 
     /// Nach dem ersten fertigen Render des geoeffneten Bildes die
@@ -8245,6 +8297,12 @@ impl<R: Renderer> eframe::App for LumenApp<R> {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let start = Instant::now();
+        // Fokus-Rueckgabe nach Dialogen (Knoepfe mit Auto-ID): neuer Wunsch
+        // oder den alten altern lassen.
+        match self.focus_wish.take() {
+            Some(t) => crate::ui::a11y::request_focus_wish(ui.ctx(), t),
+            None => crate::ui::a11y::age_focus_wish(ui.ctx()),
+        }
         self.draw(ui);
         // In `ui()` vorgemerkte Lupen-Anforderungen fuehrt erst `logic()`
         // aus: den naechsten Frame bestellen (sonst erst bei der naechsten

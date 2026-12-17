@@ -270,6 +270,55 @@ fn knopf_aus_ohne_auswahl() {
     assert_eq!(apply_eintrag(&l).title, "Preset auf Auswahl anwenden …");
 }
 
+/// Abschluss-Review R2 app-data 2 (Spec „Dialoge“): Schliessen gibt den
+/// Fokus an den Ausloeser zurueck: `batch-apply-open` nach Esc bzw.
+/// „Abbrechen“; nach „Anwenden“ ist er aus (Auswahl leer), dann die aktive
+/// Kachel; aus dem Menue ebenso die aktive Kachel.
+#[test]
+fn schliessen_fokus_zurueck_auf_ausloeser() {
+    let mut l = bibliothek(3);
+    bereit(&mut l, &[1, 2]);
+    l.taste(Key::Escape, Modifiers::NONE);
+    assert!(!l.gibt(ids::BATCH_APPLY_MODAL));
+    l.laufen(3);
+    assert_eq!(l.fokus_id().as_deref(), Some(ids::BATCH_APPLY_OPEN), "Esc");
+    dialog(&mut l, vec![ok(5, "Look")]);
+    l.laufen(1);
+    l.klick_id(ids::BATCH_CANCEL);
+    assert!(!l.gibt(ids::BATCH_APPLY_MODAL));
+    l.laufen(3);
+    assert_eq!(
+        l.fokus_id().as_deref(),
+        Some(ids::BATCH_APPLY_OPEN),
+        "Abbrechen"
+    );
+    // Aus dem Menue: aktive Kachel.
+    l.app().dispatch(cmd::PRESETS_BATCH_APPLY);
+    l.laufen(1);
+    l.antworte_presets(vec![ok(5, "Look")]);
+    assert!(l.gibt(ids::BATCH_APPLY_MODAL));
+    l.taste(Key::Escape, Modifiers::NONE);
+    l.laufen(3);
+    let aktiv = l.a().library().active().expect("aktive Kachel");
+    assert_eq!(
+        l.fokus_id().as_deref(),
+        Some(ids::image_tile(aktiv).as_str()),
+        "Menue"
+    );
+    // Anwenden: Knopf aus, aktive Kachel.
+    dialog(&mut l, vec![ok(5, "Look")]);
+    l.waehle(ids::BATCH_PRESET_SELECT, "Look");
+    l.laufen(1);
+    l.klick_id(ids::BATCH_APPLY_CONFIRM);
+    erfolg(&mut l, &[1, 2]);
+    l.laufen(3);
+    assert_eq!(
+        l.fokus_id().as_deref(),
+        Some(ids::image_tile(aktiv).as_str()),
+        "Anwenden"
+    );
+}
+
 #[test]
 fn beschaedigte_presets_nicht_waehlbar() {
     let mut l = bibliothek(3);
