@@ -155,10 +155,52 @@ impl<R: Renderer> LumenApp<R> {
         self.loupe_sent = None;
         self.loupe_thumb_log.clear();
         self.loupe_show();
-        // Uebergabe erledigt (oder das Bild steht nicht im Fenster): ab hier
-        // lebt das `Full` der Sitzung nur noch, solange die Lupe es haelt.
-        self.session_full_hold = None;
+        // Das `Full` der Sitzung lebt ab der Uebergabe nur noch, solange die
+        // Lupe es haelt; bis dahin haelt `session_full_hold` es (auch wenn die
+        // Zeile des Bildes erst nachkommt, `loupe_release_hold`).
+        self.loupe_release_hold();
         true
+    }
+
+    /// `session_full_hold` freigeben, sobald die Uebergabe erledigt ist bzw.
+    /// keine mehr kommt: das Bild der Sitzung steht nicht (mehr) im Fenster
+    /// der Lupe, oder seine Zeile ist da (dann hat `loupe_request_window` es
+    /// bereitgestellt oder es ist nicht lesbar). Abschluss-Review R1: fehlt
+    /// die Zeile noch (RowCache), wartet die Uebergabe auf sie.
+    pub(crate) fn loupe_release_hold(&mut self) {
+        if self.session_full_hold.is_none() {
+            return;
+        }
+        let sid = self.session.as_ref().and_then(|s| s.image_id);
+        let wartet = sid.is_some_and(|sid| {
+            self.loupe
+                .as_ref()
+                .and_then(|v| v.image(sid.0))
+                .is_some_and(|i| i.row.is_none() && i.failed.is_none())
+        });
+        if !wartet {
+            self.session_full_hold = None;
+        }
+    }
+
+    /// `Full` der Sitzung kam bei offener Lupe (`LoaderEvent::Full`): steht
+    /// ihr Bild im Fenster und hat sein Lupen-Decode noch kein `Full`, geht
+    /// es an `lumen-loupe-open` (ersetzt einen laufenden Decode, Abschluss-
+    /// Review R1), danach gibt die Sitzung es ab (Ruling A).
+    pub(crate) fn loupe_on_session_full(&mut self) {
+        self.release_session_full(true);
+        let ziel = self.session.as_ref().and_then(|s| s.image_id).and_then(|sid| {
+            let i = self.loupe.as_ref()?.image(sid.0)?;
+            let frei = !i.full_seen && i.failed.is_none() && matches!(i.reach, Reach::Ok { .. });
+            frei.then(|| i.row.as_ref().map(|r| (sid.0, r.path.clone())))?
+        });
+        if let Some((id, path)) = ziel
+            && let Some((full, meta)) = self.session_full_for(id, &path)
+        {
+            self.loupe_open.provide(id, path, full, meta);
+            self.loupe_counters.session_full_provided += 1;
+        }
+        self.loupe_release_hold();
     }
 
     /// `builtin.view.loupe_1to1` (Task 15, Spec „Editor: Zoom ab 100 %“):
@@ -224,8 +266,8 @@ impl<R: Renderer> LumenApp<R> {
 
     /// Ruling A (Task 16 Fix-Runde 2, Spec „Speicherbudget“): die ruhende
     /// Sitzung gibt ihr `Full` ab, solange Lupe oder Vergleich offen sind.
-    /// `hold`: bis nach dem ersten Fensterauftrag der Lupe stark halten
-    /// (Uebergabe an `lumen-loupe-open`, kein zweiter Decode).
+    /// `hold`: bis zur Uebergabe an `lumen-loupe-open` stark halten (kein
+    /// zweiter Decode; Ende in `loupe_release_hold`).
     pub(crate) fn release_session_full(&mut self, hold: bool) {
         let Some(s) = self.session.as_mut() else {
             return;
@@ -539,6 +581,11 @@ impl<R: Renderer> LumenApp<R> {
     /// Fenster an `lumen-loupe-open` (nur bei Aenderung): Bilder mit Zeile
     /// und erreichbarer Datei, in der Reihenfolge aktuell, Richtung, anderer.
     fn loupe_request_window(&mut self) {
+        self.loupe_request_window_inner();
+        self.loupe_release_hold();
+    }
+
+    fn loupe_request_window_inner(&mut self) {
         let Some(v) = self.loupe.as_mut() else {
             return;
         };
@@ -810,6 +857,12 @@ impl<R: Renderer> LumenApp<R> {
         }
         let [p, s] = self.loupe_prep.pending();
         [voll, mess, dec, p, s]
+    }
+
+    /// Testhaken: Zeile aus dem RowCache werfen (LRU verdraengt sie).
+    #[doc(hidden)]
+    pub fn __forget_row(&mut self, id: ImageId) {
+        self.library.rows.remove(&[id]);
     }
 
     /// Testhaken: Vorschaubild-Anfragen der Lupe (Bild, Geraetepixel).

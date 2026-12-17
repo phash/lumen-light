@@ -753,8 +753,9 @@ pub struct LumenApp<R: Renderer> {
     /// die Lupe es haelt (Uebergabe); beim Zurueckwechseln zurueck an den
     /// Loader, sonst Neu-Decode.
     session_full_weak: Option<(u64, std::sync::Weak<lumen_raw::Rgb16Image>)>,
-    /// Starke Referenz nur waehrend `open_loupe_in` (bis der erste
-    /// Fensterauftrag es der Lupe uebergeben hat).
+    /// Starke Referenz bis zur Uebergabe an die Lupe (`loupe_release_hold`:
+    /// Bild nicht im Fenster, oder seine Zeile ist da und der Fensterauftrag
+    /// hat es bereitgestellt).
     session_full_hold: Option<Arc<lumen_raw::Rgb16Image>>,
     /// Offene Lupen-Anforderungen aus `ui()`/`dispatch`, `tick_loupe` fuehrt
     /// sie aus.
@@ -6361,9 +6362,10 @@ impl<R: Renderer> LumenApp<R> {
                     s.full_available = true;
                 }
                 // Kommt `Full` bei offener Lupe bzw. offenem Vergleich, gibt
-                // die ruhende Sitzung es gleich wieder ab (Ruling A).
+                // die ruhende Sitzung es gleich wieder ab (Ruling A); zeigt
+                // die Lupe dieses Bild, bekommt sie es (kein zweiter Decode).
                 if self.loupe.is_some() || self.compare.is_some() {
-                    self.release_session_full(false);
+                    self.loupe_on_session_full();
                 }
             }
             LoaderEvent::FileSize { generation, size } => {

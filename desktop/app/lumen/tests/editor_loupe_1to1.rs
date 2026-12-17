@@ -976,3 +976,125 @@ fn lupe_zu_gibt_speicher_zurueck() {
     t.l.laufen(1);
     assert_eq!(t.l.a().loupe_counters().heap_trims, vorher + 1);
 }
+
+// ----- Abschluss-Review R1 app-loupe: Uebergabe des Sitzungs-`Full` -----
+
+/// Finding 2: fehlt die Zeile des Editor-Bildes im RowCache, haelt die
+/// Sitzung ihr `Full`, bis die Zeile da ist und es an die Lupe geht (kein
+/// zweiter Decode).
+#[test]
+fn uebergabe_wartet_auf_die_zeile() {
+    let mut t = aufbau("r1-uebergabe-zeile", 3, true);
+    let full = sitzung_mit_full(&mut t, 1);
+    let adresse = std::sync::Arc::as_ptr(&full);
+    drop(full);
+    t.l.app().__forget_row(ImageId(1));
+    t.l.app().dispatch(cmd::VIEW_LOUPE_1TO1);
+    t.l.laufen(3);
+    assert!(t.lupe_offen());
+    let p = t.open.provided();
+    assert_eq!(
+        p.iter().map(|x| x.0).collect::<Vec<_>>(),
+        vec![1],
+        "Vollbild der Sitzung bereitgestellt"
+    );
+    assert_eq!(std::sync::Arc::as_ptr(&p[0].2), adresse, "dasselbe Vollbild");
+}
+
+/// Decoder, der eine Vorschau liefert und den Decode erst nach
+/// `SCHLEUSE_OFFEN` mit einem kleinen Bild beendet.
+struct SchleusenDecoder;
+
+const SCHLEUSE_KENNUNG: &[u8] = b"LUMENR1SCHLEUSE";
+
+static SCHLEUSE_OFFEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+impl lumen_raw::Decoder for SchleusenDecoder {
+    fn id(&self) -> &str {
+        "lumen-r1-schleuse"
+    }
+
+    fn probe(&self, head: &[u8], _ext: &str) -> lumen_raw::Claim {
+        if head.len() > 4 + SCHLEUSE_KENNUNG.len()
+            && &head[4..4 + SCHLEUSE_KENNUNG.len()] == SCHLEUSE_KENNUNG
+        {
+            lumen_raw::Claim::Primary
+        } else {
+            lumen_raw::Claim::No
+        }
+    }
+
+    fn embedded_preview(
+        &self,
+        _src: &lumen_raw::RawSource,
+        _min: u32,
+    ) -> Result<Option<Vec<u8>>, lumen_raw::RawError> {
+        HalteDecoder.embedded_preview(_src, _min)
+    }
+
+    fn decode(
+        &self,
+        _src: &lumen_raw::RawSource,
+        _mode: lumen_raw::DecodeMode,
+        cx: &lumen_raw::TaskCx,
+        out: &mut dyn lumen_raw::ImageSink,
+    ) -> Result<lumen_raw::RawMeta, lumen_raw::RawError> {
+        while !SCHLEUSE_OFFEN.load(std::sync::atomic::Ordering::Relaxed) {
+            if cx.is_cancelled() {
+                return Err(lumen_raw::RawError::Cancelled);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        out.alloc(64, 48, lumen_raw::PixelFormat::Rgb16)?.fill(20_000);
+        Ok(lumen_raw::RawMeta::default())
+    }
+}
+
+/// Finding 3: kommt das `Full` der Sitzung erst nach dem Oeffnen der Lupe,
+/// bekommt die Lupe es (ihr eigener Decode endet), statt dass zwei volle
+/// Decodes desselben Bildes parallel laufen.
+#[test]
+fn spaetes_full_der_sitzung_geht_an_die_lupe() {
+    let d = TempDir::new("r1-full-spaet");
+    let mut z = zeile(1);
+    z.path = d.join("schleuse.NEF");
+    let mut b = b"II*\0".to_vec();
+    b.extend_from_slice(SCHLEUSE_KENNUNG);
+    b.resize(256, 0);
+    std::fs::write(&z.path, b).unwrap();
+    let open = FakeLoupeOpen::default();
+    let o2 = open.clone();
+    let mut l = bibliothek_ids(
+        vec![ImageId(1), ImageId(2)],
+        Aufbau {
+            zeilen: [(1, z)].into_iter().collect(),
+            deps: Box::new(move |d| {
+                let mut r = lumen_raw::DecoderRegistry::with_builtin();
+                r.register(std::sync::Arc::new(SchleusenDecoder), 10);
+                d.registry = std::sync::Arc::new(r);
+                d.loupe_open = Some(Box::new(o2));
+            }),
+            ..Aufbau::default()
+        },
+    );
+    l.oeffne_editor_bis(1, Stage::Preview);
+    l.app().dispatch(cmd::VIEW_LIBRARY);
+    l.laufen(2);
+    l.app().open_loupe(ImageId(1), OpenedFrom::Key);
+    l.laufen(2);
+    assert!(l.a().loupe_is_open());
+    assert!(open.provided().is_empty(), "noch kein Vollbild");
+    assert!(
+        open.requests()
+            .iter()
+            .any(|(w, _)| w[0].as_ref().is_some_and(|e| e.0 == 1)),
+        "Lupe dekodiert selbst"
+    );
+    SCHLEUSE_OFFEN.store(true, std::sync::atomic::Ordering::Relaxed);
+    l.warte("Vollbild der Sitzung an die Lupe", |_| !open.provided().is_empty());
+    l.laufen(2);
+    let p = open.provided();
+    assert_eq!(p.iter().map(|x| x.0).collect::<Vec<_>>(), vec![1]);
+    assert_eq!((p[0].2.width, p[0].2.height), (64, 48));
+    assert!(!l.a().session().unwrap().full_available, "Sitzung gab es ab");
+}

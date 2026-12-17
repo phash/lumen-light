@@ -953,3 +953,95 @@ fn echter_oeffner_bereitgestelltes_vollbild_ohne_decode() {
 fn ist_full_von(e: &[LoupeOpenEvent], id: i64) -> bool {
     e.iter().any(|x| ist_full(x, id))
 }
+
+/// Decoder, der den Decode bis zum Abbruch anhaelt (keine Vorschau).
+struct HalteDecoder;
+
+const HALTE_KENNUNG: &[u8] = b"LUMENR1HALT";
+
+impl lumen_raw::Decoder for HalteDecoder {
+    fn id(&self) -> &str {
+        "lumen-r1-halt"
+    }
+
+    fn probe(&self, head: &[u8], _ext: &str) -> lumen_raw::Claim {
+        if head.len() > 4 + HALTE_KENNUNG.len() && &head[4..4 + HALTE_KENNUNG.len()] == HALTE_KENNUNG
+        {
+            lumen_raw::Claim::Primary
+        } else {
+            lumen_raw::Claim::No
+        }
+    }
+
+    fn embedded_preview(
+        &self,
+        _src: &lumen_raw::RawSource,
+        _min: u32,
+    ) -> Result<Option<Vec<u8>>, lumen_raw::RawError> {
+        Ok(None)
+    }
+
+    fn decode(
+        &self,
+        _src: &lumen_raw::RawSource,
+        _mode: lumen_raw::DecodeMode,
+        cx: &lumen_raw::TaskCx,
+        _out: &mut dyn lumen_raw::ImageSink,
+    ) -> Result<RawMeta, lumen_raw::RawError> {
+        while !cx.is_cancelled() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Err(lumen_raw::RawError::Cancelled)
+    }
+}
+
+/// Abschluss-Review R1 (app-loupe 3): `provide` waehrend des laufenden
+/// Decodes desselben Bildes ersetzt ihn (kein zweiter voller Decode neben
+/// dem Loader); ein schon fertiges Bild nimmt kein Vollbild mehr an.
+#[test]
+fn echter_oeffner_provide_ersetzt_laufenden_decode() {
+    let dir = TempDir::new("lupe-r1-provide");
+    let p = dir.join("halt.NEF");
+    let mut b = b"II*\0".to_vec();
+    b.extend_from_slice(HALTE_KENNUNG);
+    b.resize(256, 0);
+    std::fs::write(&p, b).unwrap();
+    let mut r = DecoderRegistry::with_builtin();
+    r.register(Arc::new(HalteDecoder), 10);
+    let o = LoupeOpener::spawn(Arc::new(r), Arc::new(|| {}));
+    o.request([Some((1, p.clone(), false)), None, None], NavDir::Forward, 4);
+    std::thread::sleep(Duration::from_millis(150));
+    let full = Arc::new(Rgb16Image {
+        width: 64,
+        height: 48,
+        data: vec![20_000; 64 * 48 * 3],
+    });
+    o.provide(1, p.clone(), Arc::clone(&full), RawMeta::default());
+    let ev = sammle(&o, Vec::new(), |e| ist_full_von(e, 1));
+    assert!(ev.iter().all(|e| e.generation() == 4));
+    assert!(
+        ev.iter()
+            .any(|e| matches!(e, LoupeOpenEvent::Editable { id: 1, .. })),
+        "Proxy aus dem Vollbild"
+    );
+    let geliefert = ev
+        .iter()
+        .find_map(|e| match e {
+            LoupeOpenEvent::Full { full, .. } => Some(Arc::clone(full)),
+            _ => None,
+        })
+        .unwrap();
+    assert!(Arc::ptr_eq(&geliefert, &full), "dasselbe Vollbild");
+    drop(geliefert);
+    drop(ev);
+    // Fertiges Bild: ein weiteres `provide` haelt nichts fest.
+    let zweites = Arc::new(Rgb16Image {
+        width: 64,
+        height: 48,
+        data: vec![1; 64 * 48 * 3],
+    });
+    o.provide(1, p, Arc::clone(&zweites), RawMeta::default());
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(o.poll().is_empty(), "kein neues Ereignis");
+    assert_eq!(Arc::strong_count(&zweites), 1, "nicht gespeichert");
+}

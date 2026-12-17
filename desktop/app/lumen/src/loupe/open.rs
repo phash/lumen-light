@@ -14,7 +14,9 @@
 //! `provide` (Fix-Runde 1 Task 16): ein schon dekodiertes `Full` (Bild der
 //! ruhenden Editor-Sitzung) ersetzt den Decode dieses Bildes; der Thread
 //! verkleinert es wie `open_staged` auf den Proxy und meldet `Editable` und
-//! `Full` (dasselbe `Arc`) ohne Datei zu lesen.
+//! `Full` (dasselbe `Arc`) ohne Datei zu lesen. Laeuft der Decode des Bildes
+//! schon, bricht `provide` ihn ab (nach gemeldetem Proxy kommt nur noch
+//! `Full`); ein fertig dekodiertes Bild nimmt nichts an.
 //!
 //! Die App spricht nur ueber `LoupeOpenPort` (echt `LoupeOpener`, in Tests
 //! `FakeLoupeOpen`).
@@ -132,6 +134,10 @@ struct Laufend {
     path: PathBuf,
     generation: u64,
     open: StagedOpen,
+    /// `Editable` bzw. `Full` schon gemeldet (`provide` waehrend des
+    /// Decodes, Abschluss-Review R1).
+    editable: bool,
+    full: bool,
 }
 
 /// Echter Decode auf `lumen-loupe-open`.
@@ -238,7 +244,41 @@ impl LoupeOpener {
                                 full,
                                 meta,
                             }) => {
-                                bereit.insert((id, path), (full, meta));
+                                // Laeuft gerade der Decode dieses Bildes,
+                                // ersetzt das Vollbild ihn (kein zweiter
+                                // Decode parallel zum Loader, Abschluss-Review
+                                // R1); ein schon fertiges Bild nimmt nichts.
+                                let key = (id, path);
+                                let laeuft = laufend
+                                    .as_ref()
+                                    .filter(|l| l.id == key.0 && l.path == key.1)
+                                    .map(|l| (l.editable, l.full, l.generation));
+                                match laeuft {
+                                    _ if dekodiert.contains(&key) => {}
+                                    Some((_, true, _)) => {}
+                                    Some((true, false, generation)) => {
+                                        // Proxy schon gemeldet: nur `Full`.
+                                        laufend = None;
+                                        let ev = LoupeOpenEvent::Full {
+                                            id: key.0,
+                                            generation,
+                                            full,
+                                        };
+                                        if events.send(ev).is_err() {
+                                            return;
+                                        }
+                                        waker();
+                                        dekodiert.insert(key);
+                                        sofort = true;
+                                    }
+                                    Some((false, false, _)) => {
+                                        laufend = None;
+                                        bereit.insert(key, (full, meta));
+                                    }
+                                    None => {
+                                        bereit.insert(key, (full, meta));
+                                    }
+                                }
                             }
                             Some(Cmd::Stop) => return,
                             Some(Cmd::Wake) | None => {}
@@ -304,6 +344,8 @@ impl LoupeOpener {
                             path,
                             generation: fenster_gen,
                             open,
+                            editable: false,
+                            full: false,
                         });
                     }
                     let mut fertig = false;
@@ -317,6 +359,11 @@ impl LoupeOpener {
                                 }
                                 StagePoll::Event(e) => {
                                     if let Some(ev) = umsetzen(l.id, l.generation, e) {
+                                        match &ev {
+                                            LoupeOpenEvent::Editable { .. } => l.editable = true,
+                                            LoupeOpenEvent::Full { .. } => l.full = true,
+                                            _ => {}
+                                        }
                                         if events.send(ev).is_err() {
                                             return;
                                         }
