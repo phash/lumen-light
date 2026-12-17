@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 
 use lumen_gpu::sharpness::{Thresholds, measure, measure_tile};
 use lumen_gpu::{
-    DevelopParams, Developer, Gpu, GpuTimer, OverlayMode, RenderRef, SharpnessTextures,
+    DevelopParams, Developer, Gpu, GpuTimer, NoiseModel, OverlayMode, RenderRef, SharpnessTextures,
     SourceTexture, estimate_noise, frame_sets, output_size, source_window,
 };
 use lumen_raw::{DecoderRegistry, OpenOptions, Rgb16Image, StageEvent, open_staged};
@@ -349,6 +349,22 @@ fn prefetch(
     Ok((worst, j))
 }
 
+/// Kachel R (Mitte der vollen Ausgabe, `ZOOM_R` auf `cap` gedeckelt) und
+/// ihr Quellfenster; reine CPU-Geometrie, kein Geraet (`sharpness_tile_ms`
+/// misst damit auch auf Software-Adaptern).
+fn zoom_geometrie(full: &Rgb16Image, p: &DevelopParams, cap: u64) -> RenderRef {
+    let src_size = [full.width, full.height];
+    let out_full = output_size(full.width, full.height, p);
+    let mitte = [f64::from(out_full[0]) / 2.0, f64::from(out_full[1]) / 2.0];
+    let r = rect_at(mitte, capped(ZOOM_R, cap), out_full);
+    RenderRef {
+        src_size,
+        window: source_window(p, src_size, out_full, r),
+        out_size: out_full,
+        out_tile: r,
+    }
+}
+
 /// Zoom-Kachel: `upload_window` + Render (Stempel) + `measure_tile`.
 #[allow(clippy::too_many_arguments)]
 fn zoom(
@@ -361,18 +377,9 @@ fn zoom(
     th: &Thresholds,
     runs: usize,
     name: &str,
-) -> Result<(f64, Value, [u32; 4]), String> {
-    let src_size = [full.width, full.height];
-    let out_full = output_size(full.width, full.height, p);
-    let mitte = [f64::from(out_full[0]) / 2.0, f64::from(out_full[1]) / 2.0];
-    let r = rect_at(mitte, capped(ZOOM_R, cap), out_full);
-    let window = source_window(p, src_size, out_full, r);
-    let rr = RenderRef {
-        src_size,
-        window,
-        out_size: out_full,
-        out_tile: r,
-    };
+) -> Result<(f64, Value), String> {
+    let rr = zoom_geometrie(full, p, cap);
+    let (r, window) = (rr.out_tile, rr.window);
     let (worst, mut j) = series(name, runs, || {
         // Wie die App seit Task 16 (Optimierungsrunde): Fenster direkt aus
         // `full` hochladen, kein Ausschnitt mehr (`cut_ms` bleibt 0).
@@ -403,7 +410,7 @@ fn zoom(
     j["r"] = json!(r);
     j["window"] = json!(window);
     j["passes"] = json!(dev.__last_pass_labels());
-    Ok((worst, j, window))
+    Ok((worst, j))
 }
 
 /// Gemeinsamer Stand der Overlay-Serien.
@@ -500,8 +507,12 @@ pub fn overlay_series(
     Ok((kanten, heat, json!({ "edges": kj, "heatmap": hj })))
 }
 
-/// Die ganze Lupen-Messung; Software-Adapter wird nicht gemessen (die Gates
-/// SKIPpen bzw. scheitern dort ohnehin wie `core_p95`).
+/// Die ganze Lupen-Messung. `sharpness_ms` (und der Bericht
+/// `sharpness_tile_ms`) ist reine CPU-Zeit und wird auf jedem Adapter
+/// gemessen; die vier GPU-Werte nicht auf Software-Adaptern (die Gates SKIPpen
+/// bzw. scheitern dort wie `core_p95`). Scheitert nur der GPU-Teil (z. B.
+/// keine Zeitstempel in Encodern), steht der Grund in `gpu_error` und die
+/// CPU-Werte bleiben (Abschluss-Review R1 tooling).
 pub fn measure_loupe(
     gpu: &Gpu,
     path: &str,
@@ -509,45 +520,51 @@ pub fn measure_loupe(
     runs: usize,
 ) -> (LoupeMeasure, Option<LoupeInputs>) {
     let a = gpu.adapter_summary();
-    if a.software || a.device_type == wgpu::DeviceType::Cpu {
-        return (
-            LoupeMeasure {
-                result: LoupeResult::default(),
-                json: json!({ "skipped": "Software-Adapter, nicht gemessen" }),
-            },
-            None,
-        );
-    }
-    let fehler = |e: String| LoupeMeasure {
-        result: LoupeResult {
-            error: Some(e.clone()),
-            ..LoupeResult::default()
-        },
-        json: json!({ "error": e }),
-    };
+    let software = a.software || a.device_type == wgpu::DeviceType::Cpu;
     let inputs = match crate::measure::guarded(|| decode(Path::new(path), registry)) {
         Ok(i) => i,
-        Err(e) => return (fehler(e), None),
+        Err(e) => {
+            return (
+                LoupeMeasure {
+                    result: LoupeResult {
+                        error: Some(e.clone()),
+                        ..LoupeResult::default()
+                    },
+                    json: json!({ "error": e }),
+                },
+                None,
+            );
+        }
     };
-    let r = crate::measure::guarded(|| messen(gpu, &inputs, runs));
-    match r {
-        Ok(m) => (m, Some(inputs)),
-        Err(e) => (fehler(e), Some(inputs)),
-    }
+    let m = messen((!software).then_some(gpu), &inputs, runs);
+    (m, Some(inputs))
 }
 
-fn messen(gpu: &Gpu, inputs: &LoupeInputs, runs: usize) -> Result<LoupeMeasure, String> {
+/// Werte des ersten GPU-Teils (Vorab-Entwickeln, Zoom-Kachel).
+struct GpuVorab {
+    pre: (f64, Value),
+    pre_dn: (f64, Value),
+    tile: (f64, Value),
+    tile_dn: (f64, Value),
+}
+
+fn gpu_vorab(
+    gpu: &Gpu,
+    inputs: &LoupeInputs,
+    base: &DevelopParams,
+    noise_full: &NoiseModel,
+    th: &Thresholds,
+    runs: usize,
+) -> Result<GpuVorab, String> {
     let LoupeInputs { proxy, full } = inputs;
-    let base = base_params()?;
     let edit = frame_sets::frame_edit(base.clone());
     let dev = Developer::new(gpu, FORMAT);
     dev.wait_variants();
     let st = Stempel::new(gpu)?;
-
     // Vorab-Entwickeln.
     let detail_proxy = frame_sets::detail(base.clone(), estimate_noise(proxy, NOISE_STRIDE));
-    let (pre, pre_j) = prefetch(gpu, &dev, proxy, &edit, runs, "prefetch_render_ms")?;
-    let (pre_dn, pre_dn_j) = prefetch(
+    let pre = prefetch(gpu, &dev, proxy, &edit, runs, "prefetch_render_ms")?;
+    let pre_dn = prefetch(
         gpu,
         &dev,
         proxy,
@@ -555,91 +572,147 @@ fn messen(gpu: &Gpu, inputs: &LoupeInputs, runs: usize) -> Result<LoupeMeasure, 
         runs,
         "prefetch_render_denoise_ms",
     )?;
-
     // Zoom-Kachel.
-    let full_long = full.width.max(full.height);
-    let t = Instant::now();
-    let noise_full = estimate_noise(full, NOISE_STRIDE);
-    let sigma_ms = ms(t);
-    let th = Thresholds::from_noise(&noise_full, full_long);
-    let detail_full = frame_sets::detail(base, noise_full);
-    let (tile, tile_j, w0) = zoom(
+    let detail_full = frame_sets::detail(base.clone(), *noise_full);
+    let tile = zoom(
         gpu,
         &dev,
         &st,
         full,
         &edit,
         u64::MAX,
-        &th,
+        th,
         runs,
         "zoom_tile_ms",
     )?;
-    let (tile_dn, tile_dn_j, _) = zoom(
+    let tile_dn = zoom(
         gpu,
         &dev,
         &st,
         full,
         &detail_full,
         CAP_DENOISE_PX,
-        &th,
+        th,
         runs,
         "zoom_tile_denoise_ms",
     )?;
-    let (sharp_tile, sharp_tile_j) = series("sharpness_tile_ms", runs, || {
-        let t = Instant::now();
-        let m = measure_tile(full, w0, &th);
-        let sharp_ms = ms(t);
-        std::hint::black_box(m);
-        Ok(Probe {
-            sharp_ms,
-            ..Probe::default()
-        })
-    })?;
-    drop(dev);
-
-    // Schaerfemessung (CPU) auf `Full`.
-    let long_proxy = proxy.width.max(proxy.height);
-    let (sharp, sharp_j) = series("sharpness_ms", runs, || {
-        let t = Instant::now();
-        let m = measure(full, &noise_full, long_proxy);
-        let sharp_ms = ms(t);
-        std::hint::black_box(m);
-        Ok(Probe {
-            sharp_ms,
-            ..Probe::default()
-        })
-    })?;
-
-    // Overlay (GPU, warm).
-    let (kanten, heat, ov_j) = overlay_series(gpu, inputs, runs)?;
-
-    Ok(LoupeMeasure {
-        result: LoupeResult {
-            prefetch_render_ms: Some(pre),
-            prefetch_render_denoise_ms: Some(pre_dn),
-            zoom_tile_ms: Some(tile),
-            zoom_tile_denoise_ms: Some(tile_dn),
-            sharpness_ms: Some(sharp),
-            sharpness_tile_ms: Some(sharp_tile),
-            sharpness_overlay_ms: Some(kanten),
-            sharpness_overlay_edges_ms: Some(kanten),
-            sharpness_overlay_heat_ms: Some(heat),
-            error: None,
-        },
-        json: json!({
-            "method": METHOD,
-            "proxy": [proxy.width, proxy.height],
-            "full": [full.width, full.height],
-            "sigma_estimate_full_ms": round2(sigma_ms),
-            "prefetch_render_ms": pre_j,
-            "prefetch_render_denoise_ms": pre_dn_j,
-            "zoom_tile_ms": tile_j,
-            "zoom_tile_denoise_ms": tile_dn_j,
-            "sharpness_tile_ms": sharp_tile_j,
-            "sharpness_ms": sharp_j,
-            "sharpness_overlay": ov_j,
-        }),
+    Ok(GpuVorab {
+        pre,
+        pre_dn,
+        tile,
+        tile_dn,
     })
+}
+
+/// CPU-Teil: `sharpness_tile_ms` (Fenster von `zoom_tile_ms`) und
+/// `sharpness_ms` auf `Full`.
+type CpuWerte = ((f64, Value), (f64, Value));
+
+fn cpu_teil(
+    inputs: &LoupeInputs,
+    base: &DevelopParams,
+    noise_full: &NoiseModel,
+    th: &Thresholds,
+    runs: usize,
+) -> Result<CpuWerte, String> {
+    let LoupeInputs { proxy, full } = inputs;
+    let w0 = zoom_geometrie(full, &frame_sets::frame_edit(base.clone()), u64::MAX).window;
+    let tile = series("sharpness_tile_ms", runs, || {
+        let t = Instant::now();
+        let m = measure_tile(full, w0, th);
+        let sharp_ms = ms(t);
+        std::hint::black_box(m);
+        Ok(Probe {
+            sharp_ms,
+            ..Probe::default()
+        })
+    })?;
+    let long_proxy = proxy.width.max(proxy.height);
+    let sharp = series("sharpness_ms", runs, || {
+        let t = Instant::now();
+        let m = measure(full, noise_full, long_proxy);
+        let sharp_ms = ms(t);
+        std::hint::black_box(m);
+        Ok(Probe {
+            sharp_ms,
+            ..Probe::default()
+        })
+    })?;
+    Ok((tile, sharp))
+}
+
+/// `gpu = None`: Software-Adapter, nur der CPU-Teil. Reihenfolge wie bisher:
+/// Vorab-Entwickeln, Zoom-Kachel, Schaerfe (CPU), Overlay.
+fn messen(gpu: Option<&Gpu>, inputs: &LoupeInputs, runs: usize) -> LoupeMeasure {
+    use crate::measure::guarded;
+    let LoupeInputs { proxy, full } = inputs;
+    let mut result = LoupeResult::default();
+    let mut j = json!({
+        "method": METHOD,
+        "proxy": [proxy.width, proxy.height],
+        "full": [full.width, full.height],
+    });
+    let vorab = guarded(|| {
+        let base = base_params()?;
+        let t = Instant::now();
+        let noise_full = estimate_noise(full, NOISE_STRIDE);
+        let sigma_ms = ms(t);
+        let th = Thresholds::from_noise(&noise_full, full.width.max(full.height));
+        Ok((base, noise_full, sigma_ms, th))
+    });
+    let (base, noise_full, sigma_ms, th) = match vorab {
+        Ok(v) => v,
+        Err(e) => {
+            j["error"] = json!(e);
+            result.error = Some(e);
+            return LoupeMeasure { result, json: j };
+        }
+    };
+    j["sigma_estimate_full_ms"] = json!(round2(sigma_ms));
+    let gpu_fehler = |result: &mut LoupeResult, j: &mut Value, e: String| {
+        j["gpu_error"] = json!(e);
+        result.gpu_error = Some(e);
+    };
+    match gpu.map(|g| guarded(|| gpu_vorab(g, inputs, &base, &noise_full, &th, runs))) {
+        None => j["gpu_skipped"] = json!("Software-Adapter, GPU-Werte nicht gemessen"),
+        Some(Ok(v)) => {
+            result.prefetch_render_ms = Some(v.pre.0);
+            result.prefetch_render_denoise_ms = Some(v.pre_dn.0);
+            result.zoom_tile_ms = Some(v.tile.0);
+            result.zoom_tile_denoise_ms = Some(v.tile_dn.0);
+            j["prefetch_render_ms"] = v.pre.1;
+            j["prefetch_render_denoise_ms"] = v.pre_dn.1;
+            j["zoom_tile_ms"] = v.tile.1;
+            j["zoom_tile_denoise_ms"] = v.tile_dn.1;
+        }
+        Some(Err(e)) => gpu_fehler(&mut result, &mut j, e),
+    }
+    match guarded(|| cpu_teil(inputs, &base, &noise_full, &th, runs)) {
+        Ok(((tile, tile_j), (sharp, sharp_j))) => {
+            result.sharpness_tile_ms = Some(tile);
+            result.sharpness_ms = Some(sharp);
+            j["sharpness_tile_ms"] = tile_j;
+            j["sharpness_ms"] = sharp_j;
+        }
+        Err(e) => {
+            j["error"] = json!(e);
+            result.error = Some(e);
+        }
+    }
+    if let Some(g) = gpu
+        && result.gpu_error.is_none()
+    {
+        match guarded(|| overlay_series(g, inputs, runs)) {
+            Ok((kanten, heat, ov_j)) => {
+                result.sharpness_overlay_ms = Some(kanten);
+                result.sharpness_overlay_edges_ms = Some(kanten);
+                result.sharpness_overlay_heat_ms = Some(heat);
+                j["sharpness_overlay"] = ov_j;
+            }
+            Err(e) => gpu_fehler(&mut result, &mut j, e),
+        }
+    }
+    LoupeMeasure { result, json: j }
 }
 
 /// `lumen-bench loupe-overlay DATEI [RUNS]`: nur die Overlay-Serien
