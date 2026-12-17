@@ -18,7 +18,8 @@
 //! 9. `lupe` (N7 Task 16): echte App ohne Fenster (`Gpu::headless`, VM:
 //!    WARP) auf demselben Katalog, Lupe auf der ersten Kamera-Kopie (nach
 //!    Namen), einmal blaettern, 1:1, SHA-256 der Kachel-Pixel
-//!    (`loupe_tile_hash`).
+//!    (`loupe_tile_hash`); die Kachel muss zur Groesse des Platzes passen
+//!    und mehr als einen RGB-Wert haben (`loupe_tile_colors`).
 //! 10. `batch_applied`: Batch-Apply (erstes Preset, Standard-Gruppen) auf
 //!     die ersten 2 Kamera-Kopien im Scratch-Zielordner, nie auf Bilder des
 //!     referenzierten Ordners; beide `.lumen` liegen danach neben den Kopien
@@ -28,7 +29,8 @@
 //!     (unter Windows inklusive Datei-ID-Cache, A72); Grenze 5 000 ms.
 //!
 //! Ergebnis `catalog-selftest.json` im aktuellen Ordner (`{ ok, steps,
-//! loupe_tile_hash, presets_default, batch_applied, batch_sidecars }`, je
+//! loupe_tile_hash, loupe_tile_colors, presets_default, batch_applied,
+//! batch_sidecars }`, je
 //! Schritt `name`, `ok`, `detail`, `value`). Ein Waechter-Thread schreibt
 //! nach `GESAMT_S` den Stand und beendet den Prozess.
 
@@ -118,6 +120,8 @@ pub struct CatalogSelftestReport {
     pub steps: Vec<CatalogStep>,
     /// N7 Task 16: SHA-256 (hex) der RGBA8-Pixel der 1:1-Kachel.
     pub loupe_tile_hash: Option<String>,
+    /// Verschiedene RGB-Werte der Kachel (> 1; Abschluss-Review R2 tooling).
+    pub loupe_tile_colors: Option<i64>,
     /// Anzahl Default-Presets im frischen Katalog (Soll 20).
     pub presets_default: Option<i64>,
     /// Vom Batch-Apply geaenderte Bilder (Soll 2).
@@ -138,6 +142,7 @@ impl CatalogSelftestReport {
         Self {
             ok: false,
             loupe_tile_hash: None,
+            loupe_tile_colors: None,
             presets_default: None,
             batch_applied: None,
             batch_sidecars: Vec::new(),
@@ -763,6 +768,31 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// Prueft die gelesene 1:1-Kachel (RGBA8): Bytes passen zur Groesse des
+/// Platzes, mehr als ein RGB-Wert (eine schwarze, leere oder einfarbige
+/// Kachel hat sonst auch einen gueltigen SHA-256, Abschluss-Review R2
+/// tooling). Liefert die Zahl verschiedener RGB-Werte.
+fn kachel_farben(px: &[u8], size: Option<[u32; 2]>) -> Result<usize, String> {
+    let [w, h] = size.ok_or("Kachel ohne Groesse")?;
+    let soll = w as usize * h as usize * 4;
+    if soll == 0 || px.len() != soll {
+        return Err(format!(
+            "Kachel {w}x{h}: {} Bytes gelesen, {soll} erwartet",
+            px.len()
+        ));
+    }
+    let farben: std::collections::HashSet<[u8; 3]> = px
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|p| [p[0], p[1], p[2]])
+        .collect();
+    if farben.len() < 2 {
+        return Err(format!("Kachel {w}x{h} einfarbig ({farben:?})"));
+    }
+    Ok(farben.len())
+}
+
 /// Schritte 9 (`lupe`) und 10 (`batch_applied`) in der echten App ohne
 /// Fenster (`Gpu::headless`, in der VM WARP) auf dem Katalog `paths`:
 /// Lupe auf der ersten Kamera-Kopie, einmal blaettern, 1:1, SHA-256 der
@@ -838,18 +868,23 @@ fn lupe(a: &mut AppLauf, kopien: &[(ImageId, PathBuf)], report: &Shared) -> Resu
         .renderer()
         .__read_slot(RenderSlot::Tile)
         .ok_or("Kachel nicht lesbar")?;
+    let farben = kachel_farben(&px, groesse)?;
     let hash = hex(&Sha256::digest(&px));
-    lock(report).loupe_tile_hash = Some(hash.clone());
-    lock(report).set(
-        STEPS[8],
-        true,
-        format!(
-            "Kachel {groesse:?} von Bild {:?}, SHA-256 {hash}",
-            a.aktuell()
-        ),
-        None,
-    );
-    eprintln!("selftest-catalog: lupe ok Kachel {groesse:?} {hash}");
+    {
+        let mut r = lock(report);
+        r.loupe_tile_hash = Some(hash.clone());
+        r.loupe_tile_colors = Some(farben as i64);
+        r.set(
+            STEPS[8],
+            true,
+            format!(
+                "Kachel {groesse:?} von Bild {:?}, {farben} Farben, SHA-256 {hash}",
+                a.aktuell()
+            ),
+            None,
+        );
+    }
+    eprintln!("selftest-catalog: lupe ok Kachel {groesse:?} {farben} Farben {hash}");
     a.app.close_loupe(false);
     a.schritt()?;
     Ok(())
@@ -909,4 +944,38 @@ fn batch(a: &mut AppLauf, kopien: &[(ImageId, PathBuf)], report: &Shared) -> Res
     );
     eprintln!("selftest-catalog: batch_applied ok={ok} {applied}/{total} {namen:?}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kachel(w: u32, h: u32, f: impl Fn(u32, u32) -> [u8; 4]) -> Vec<u8> {
+        (0..h)
+            .flat_map(|y| (0..w).map(move |x| (x, y)))
+            .flat_map(|(x, y)| f(x, y))
+            .collect()
+    }
+
+    /// Abschluss-Review R2 tooling: eine schwarze, einfarbige oder nur
+    /// teilweise gelesene 1:1-Kachel besteht den Schritt `lupe` nicht mehr
+    /// (vorher reichte ein beliebiger SHA-256).
+    #[test]
+    fn kachel_pruefung_lehnt_leere_und_falsche_ab() {
+        let bild = kachel(8, 4, |x, y| [x as u8 * 30, y as u8 * 60, 7, 255]);
+        assert_eq!(kachel_farben(&bild, Some([8, 4])), Ok(32));
+        // Alpha zaehlt nicht als Farbe.
+        let alpha = kachel(8, 4, |x, _| [10, 10, 10, x as u8]);
+        assert!(kachel_farben(&alpha, Some([8, 4])).is_err());
+        let schwarz = kachel(8, 4, |_, _| [0, 0, 0, 255]);
+        let e = kachel_farben(&schwarz, Some([8, 4])).unwrap_err();
+        assert!(e.contains("einfarbig"), "{e}");
+        let grau = kachel(8, 4, |_, _| [128, 128, 128, 255]);
+        assert!(kachel_farben(&grau, Some([8, 4])).is_err());
+        // Groesse passt nicht zu den gelesenen Bytes bzw. fehlt.
+        let e = kachel_farben(&bild, Some([8, 8])).unwrap_err();
+        assert!(e.contains("Bytes"), "{e}");
+        assert!(kachel_farben(&bild, None).is_err());
+        assert!(kachel_farben(&[], Some([0, 0])).is_err());
+    }
 }

@@ -161,6 +161,11 @@ function Invoke-Katalog {
         Write-Output ('  FEHLER: loupe_tile_hash = ' + $j.loupe_tile_hash)
         $fehler = 1
     }
+    # Abschluss-Review R2 tooling: leere/einfarbige Kachel hat auch einen Hash.
+    if (-not ($j.loupe_tile_colors -gt 1)) {
+        Write-Output ('  FEHLER: loupe_tile_colors = ' + $j.loupe_tile_colors + ', erwartet > 1')
+        $fehler = 1
+    }
     if ($j.presets_default -ne 20) {
         Write-Output ('  FEHLER: presets_default = ' + $j.presets_default + ', erwartet 20')
         $fehler = 1
@@ -174,7 +179,7 @@ function Invoke-Katalog {
         Write-Output ('  FEHLER: batch_sidecars = ' + $neben)
         $fehler = 1
     }
-    Write-Output ('  loupe_tile_hash=' + $j.loupe_tile_hash + ' presets_default=' + $j.presets_default + ' batch_applied=' + $j.batch_applied + ' batch_sidecars=' + $neben)
+    Write-Output ('  loupe_tile_hash=' + $j.loupe_tile_hash + ' loupe_tile_colors=' + $j.loupe_tile_colors + ' presets_default=' + $j.presets_default + ' batch_applied=' + $j.batch_applied + ' batch_sidecars=' + $neben)
     $karte = ($j.steps | Where-Object { $_.name -eq 'karte_erkannt' }).detail
     if ($karte -ne 'path:K:\') {
         Write-Output ('  FEHLER: Karte ' + $karte + ', erwartet path:K:\')

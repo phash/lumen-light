@@ -243,6 +243,11 @@ fn catalog_selftest_mit_lupe_presets_batch() {
         hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
         "loupe_tile_hash: {text}"
     );
+    // Abschluss-Review R2 tooling: keine leere/einfarbige Kachel.
+    assert!(
+        j["loupe_tile_colors"].as_i64().is_some_and(|n| n > 1),
+        "loupe_tile_colors: {text}"
+    );
     assert_eq!(j["presets_default"], 20, "{text}");
     assert_eq!(j["batch_applied"], 2, "{text}");
     assert_eq!(wert("presets_default"), 20, "{text}");
