@@ -417,13 +417,17 @@ fn set_state(conn: &Connection, id: ImageId, state: &str) -> rusqlite::Result<bo
 /// `orphan`: nur uebernehmen, wenn das Bild keine Bearbeitung hat; der
 /// Zustand des Bildes bleibt dann unberuehrt (die Waise gehoert nicht zu
 /// seinem Dateinamen). Liefert, ob sich Bearbeitung oder Zustand geaendert
-/// haben.
+/// haben. Ist die Datei zum Loeschen vorgemerkt (auch eben uebernommen von
+/// einem entfernten Bild), kommt das Bild nach `locked` (nicht bei Waisen):
+/// der Writer meldet das Loeschen dann sofort statt erst beim naechsten
+/// Start (Abschluss-Review Nachlauf 2 catalog 2).
 pub(crate) fn apply(
     conn: &Connection,
     id: ImageId,
     read: &ImportSidecar,
     orphan: bool,
     now: i64,
+    locked: &mut Vec<ImageId>,
 ) -> rusqlite::Result<bool> {
     let Some(cur) = current(conn, id)? else {
         return Ok(false);
@@ -445,8 +449,14 @@ pub(crate) fn apply(
         return Ok(false);
     }
     // Nach Rueckgaengig zum Loeschen vorgemerkte eigene Batch-Datei: nie
-    // uebernehmen (N7 Task 11, Fix-Runde 1).
-    if crate::pending::delete_pending(conn, id, &sig.sha256)? {
+    // uebernehmen (N7 Task 11, Fix-Runde 1). Eine Waise liegt nicht neben
+    // dem Foto dieses Bildes: keine Vormerkung uebernehmen, nichts melden.
+    if orphan {
+        if crate::pending::delete_pending(conn, id, &sig.sha256)? {
+            return Ok(false);
+        }
+    } else if crate::pending::delete_pending_or_adopt(conn, id, &sig.sha256)? {
+        locked.push(id);
         return Ok(false);
     }
     // Inhalts-Hash schon bekannt: sofort pruefen (kein vorlaeufiger Stand).

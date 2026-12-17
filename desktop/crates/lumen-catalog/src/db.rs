@@ -393,9 +393,14 @@ pub fn mark_clean(conn: &Connection, clean: bool) {
     }
 }
 
-/// Sauber schliessen: `PRAGMA optimize`, `clean_shutdown = 1`, taegliche
-/// Sicherung (juengste Sicherung aelter als 24 h oder keine), Rotation.
+/// Sauber schliessen: verfallene Vormerkungen entfernter Bilder verwerfen
+/// (Abschluss-Review Nachlauf 2 catalog 1), `PRAGMA optimize`,
+/// `clean_shutdown = 1`, taegliche Sicherung (juengste Sicherung aelter als
+/// 24 h oder keine), Rotation.
 pub fn close(conn: Connection, paths: &CatalogPaths, now_ms: i64) {
+    if let Err(e) = crate::pending::expire_removed_deletes(&conn, now_ms) {
+        eprintln!("lumen-catalog: Verfall entfernter Vormerkungen gescheitert: {e}");
+    }
     if let Err(e) = conn.execute_batch("PRAGMA optimize") {
         eprintln!("lumen-catalog: PRAGMA optimize gescheitert: {e}");
     }

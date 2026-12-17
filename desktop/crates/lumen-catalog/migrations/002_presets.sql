@@ -3,7 +3,8 @@
 -- wiederverwendet, Fix-Runde Task 10); pending_deletes (Fix-Runde Task 11), provisional_sidecars
 -- (Abschluss-Review R2 catalog 2), removed_pending_deletes mit zwei Triggern (Abschluss-Review
 -- Nachlauf catalog 3) sowie edit_revision_floor mit Trigger (Abschluss-Review Nachlauf app-data 1)
--- zusaetzlich.
+-- zusaetzlich. Abschluss-Review Nachlauf 2 catalog: pending_deletes je (Bild, SHA-256) statt je Bild,
+-- removed_pending_deletes mit SHA-256 im Schluessel und removed_at (Verfall).
 CREATE TABLE presets (
   id           INTEGER PRIMARY KEY AUTOINCREMENT,
   name         TEXT    NOT NULL UNIQUE,          -- getrimmt, 1..80 Zeichen, exakter Vergleich (BINARY)
@@ -36,9 +37,10 @@ CREATE TABLE batch_undo_items (
                                                -- vom Batch geschriebene .lumen (nach dem Schreiben)
 );
 CREATE TABLE pending_deletes (                 -- N7 Task 11: vom Batch geschriebene .lumen nach Rueckgaengig loeschen
-  image_id   INTEGER PRIMARY KEY REFERENCES images(id) ON DELETE CASCADE,
+  image_id   INTEGER NOT NULL REFERENCES images(id) ON DELETE CASCADE,
   sha256     BLOB NOT NULL CHECK (length(sha256) = 32), -- nur loeschen (und nie uebernehmen), solange die Datei diese SHA-256 hat
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (image_id, sha256)               -- je Datei eine Vormerkung: eine neue verdraengt keine aeltere (Nachlauf 2 catalog 3)
 );
 CREATE TABLE provisional_sidecars (            -- Abschluss-Review R2 catalog 2: Fingerabdruck der zuletzt vorlaeufig uebernommenen .lumen
   image_id       INTEGER PRIMARY KEY REFERENCES images(id) ON DELETE CASCADE,
@@ -51,18 +53,23 @@ CREATE TABLE removed_pending_deletes (         -- Abschluss-Review Nachlauf cata
   file_name  TEXT    NOT NULL,                 -- Foto wie images.file_name
   sha256     BLOB    NOT NULL CHECK (length(sha256) = 32),
   created_at INTEGER NOT NULL,
-  PRIMARY KEY (volume_id, rel_path, file_name)
+  removed_at INTEGER NOT NULL,                 -- ms UTC beim Entfernen; verfaellt nach pending::REMOVED_DELETE_TTL_MS
+  PRIMARY KEY (volume_id, rel_path, file_name, sha256)
 );
 -- "Entfernen" (O2 = a, auch Ordner) nimmt eine offene Loeschvormerkung mit, statt sie per Kaskade zu verlieren:
 -- sonst uebernaehme ein neuer Import des Fotos die rueckgaengig gemachte Batch-Datei.
 CREATE TRIGGER images_keep_pending_delete BEFORE DELETE ON images
 WHEN EXISTS (SELECT 1 FROM pending_deletes WHERE image_id = OLD.id)
 BEGIN
-  INSERT OR REPLACE INTO removed_pending_deletes (volume_id, rel_path, file_name, sha256, created_at)
-    SELECT f.volume_id, f.rel_path, OLD.file_name, d.sha256, d.created_at
+  INSERT OR REPLACE INTO removed_pending_deletes (volume_id, rel_path, file_name, sha256, created_at,
+      removed_at)
+    SELECT f.volume_id, f.rel_path, OLD.file_name, d.sha256, d.created_at,
+      CAST((julianday('now') - 2440587.5) * 86400000.0 AS INTEGER)
     FROM pending_deletes d JOIN folders f ON f.id = OLD.folder_id WHERE d.image_id = OLD.id;
 END;
 -- Neues Bild an demselben Ort: die Vormerkung gehoert wieder einem Bild (Neuversuch, Sperre im Abgleich).
+-- Anderer Ort (Ordner verschoben/umbenannt, Datei wanderte mit): pending::delete_pending_or_adopt findet sie
+-- ueber die SHA-256 der Datei (Nachlauf 2 catalog 1).
 CREATE TRIGGER images_adopt_pending_delete AFTER INSERT ON images
 WHEN EXISTS (SELECT 1 FROM removed_pending_deletes)
 BEGIN

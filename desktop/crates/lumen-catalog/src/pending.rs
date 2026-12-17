@@ -276,15 +276,28 @@ pub(crate) fn retry(
 
 // ------------------------------------------------------------ Loeschungen (N7 Task 11)
 //
-// Entfernen (O2 = a) loescht die Zeile per Kaskade nicht ersatzlos: der
+// Je Bild eine Vormerkung je Datei (SHA-256): eine spaete Meldung einer
+// anderen ueberholten Datei verdraengt die offene Vormerkung der Batch-Datei
+// nicht (Abschluss-Review Nachlauf 2 catalog 3).
+//
+// Entfernen (O2 = a) loescht die Zeilen per Kaskade nicht ersatzlos: der
 // Trigger `images_keep_pending_delete` (Migration 002) legt sie nach Ort in
 // `removed_pending_deletes` ab, `images_adopt_pending_delete` gibt sie einem
 // neu importierten Bild an demselben Ort zurueck (Abschluss-Review Nachlauf
-// catalog 3). Ohne Bild sendet niemand die Loeschung; die Sperre wirkt erst
-// wieder mit dem neuen Bild.
+// catalog 3). Wanderte die Datei mit ihrem Ordner (verschoben, umbenannt),
+// findet `delete_pending_or_adopt` sie ueber ihre SHA-256. Ohne Bild sendet
+// niemand die Loeschung; die Sperre wirkt erst wieder mit dem neuen Bild.
+// Nie wieder gefundene Zeilen verfallen beim sauberen Schliessen
+// (`expire_removed_deletes`, Nachlauf 2 catalog 1).
+
+/// Vormerkungen entfernter Bilder (`removed_pending_deletes`) verfallen so
+/// lange nach dem Entfernen (beim sauberen Schliessen). Danach koennte ein
+/// neuer Import des Fotos die rueckgaengig gemachte Batch-Datei wieder
+/// uebernehmen; nach 90 Tagen ist das hingenommen.
+pub const REMOVED_DELETE_TTL_MS: i64 = 90 * 86_400_000;
 
 /// Vorgemerkte Loeschung einer veralteten Begleitdatei (Rueckgaengig eines
-/// Batch, dieselbe Transaktion).
+/// Batch, dieselbe Transaktion). Andere Vormerkungen des Bildes bleiben.
 pub(crate) fn mark_delete(
     conn: &Connection,
     id: ImageId,
@@ -293,8 +306,7 @@ pub(crate) fn mark_delete(
 ) -> rusqlite::Result<()> {
     conn.prepare_cached(
         "INSERT INTO pending_deletes (image_id, sha256, created_at) VALUES (?1, ?2, ?3)
-         ON CONFLICT (image_id) DO UPDATE SET sha256 = excluded.sha256,
-           created_at = excluded.created_at",
+         ON CONFLICT (image_id, sha256) DO NOTHING",
     )?
     .execute(params![id.0, &sha256[..], now])?;
     Ok(())
@@ -325,6 +337,39 @@ pub(crate) fn delete_pending(
         .is_some())
 }
 
+/// Wie `delete_pending`; sonst eine Vormerkung eines entfernten Bildes mit
+/// genau dieser SHA-256 (Datei wanderte mit ihrem Ordner) diesem Bild
+/// geben (Abschluss-Review Nachlauf 2 catalog 1). `true` = gesperrt.
+pub(crate) fn delete_pending_or_adopt(
+    conn: &Connection,
+    id: ImageId,
+    sha256: &[u8; 32],
+) -> rusqlite::Result<bool> {
+    if delete_pending(conn, id, sha256)? {
+        return Ok(true);
+    }
+    let n = conn
+        .prepare_cached(
+            "INSERT INTO pending_deletes (image_id, sha256, created_at)
+             SELECT ?1, sha256, min(created_at) FROM removed_pending_deletes WHERE sha256 = ?2
+             GROUP BY sha256",
+        )?
+        .execute(params![id.0, &sha256[..]])?;
+    if n == 0 {
+        return Ok(false);
+    }
+    conn.prepare_cached("DELETE FROM removed_pending_deletes WHERE sha256 = ?1")?
+        .execute([&sha256[..]])?;
+    Ok(true)
+}
+
+/// Vormerkungen entfernter Bilder, die vor `REMOVED_DELETE_TTL_MS` entfernt
+/// wurden, verwerfen (beim sauberen Schliessen). Liefert die Zahl.
+pub(crate) fn expire_removed_deletes(conn: &Connection, now: i64) -> rusqlite::Result<usize> {
+    conn.prepare_cached("DELETE FROM removed_pending_deletes WHERE removed_at <= ?1")?
+        .execute([now.saturating_sub(REMOVED_DELETE_TTL_MS)])
+}
+
 /// Ein Loesch-Auftrag: Bild, Foto-Pfad, SHA-256, Karten-Volume.
 pub type PendingDelete = (ImageId, PathBuf, [u8; 32], bool);
 
@@ -338,7 +383,7 @@ pub(crate) fn retry_deletes(
         "SELECT d.image_id, v.id, v.is_card, v.last_mount_path, f.rel_path, i.file_name, d.sha256
          FROM pending_deletes d JOIN images i ON i.id = d.image_id
          JOIN folders f ON f.id = i.folder_id JOIN volumes v ON v.id = f.volume_id
-         ORDER BY d.image_id",
+         ORDER BY d.image_id, d.sha256",
     )?;
     let rows = st.query_map([], |r| {
         let mount: String = r.get(3)?;

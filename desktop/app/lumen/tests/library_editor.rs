@@ -1904,6 +1904,47 @@ fn undo_wartet_auf_autosave_und_laesst_neuen_stand() {
     assert_eq!(belichtung(&l), 0.9);
 }
 
+/// Abschluss-Review Nachlauf 2 catalog 3: zwei Vormerkungen fuer dasselbe
+/// Foto (Batch-Datei und eine andere ueberholte Datei) kommen, waehrend der
+/// Autosave arbeitet. Beide warten und werden danach behandelt; die zweite
+/// verdraengt die erste nicht.
+#[test]
+fn zwei_vormerkungen_warten_beide_auf_autosave() {
+    let d = TempDir::new("nl2-zwei-vormerkungen");
+    let z = echte_zeilen(d.path(), &[1]);
+    let foto = z[&1].path.clone();
+    let neben = beside_path(&foto);
+    let mut l = bibliothek_ids(
+        vec![ImageId(1)],
+        Aufbau {
+            zeilen: z,
+            ..Aufbau::default()
+        },
+    );
+    let sha = offen_mit_datei(&mut l, &neben);
+    l.app().set_adjustment(AdjustmentKey::Exposure, 0.9);
+    l.laufen(1);
+    for sha256 in [sha, [7u8; 32]] {
+        l.fake.push(CatalogEvent::SidecarObsolete {
+            id: ImageId(1),
+            photo: foto.clone(),
+            sha256,
+            on_card: false,
+        });
+    }
+    l.laufen(3);
+    assert!(neben.exists(), "wartet auf den Autosave");
+    l.uhr.advance(1_300);
+    let n = neben.clone();
+    l.warte("neuer Stand geschrieben", move |_| belichtung_in(&n) == 0.9);
+    l.warte("beide erledigt", |l| {
+        l.fake
+            .count(|c| matches!(c, Call::SidecarDeleteDone(i) if *i == ImageId(1)))
+            == 2
+    });
+    assert!(neben.exists(), "eigener neuer Stand bleibt");
+}
+
 // ----- N7 Task 11, Fix-Runde 2 -----
 
 /// Bis zum Neuladen nach geloeschter Batch-Datei (Bild 1 offen, Stand 0.8);

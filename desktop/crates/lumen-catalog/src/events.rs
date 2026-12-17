@@ -193,9 +193,14 @@ pub enum CatalogEvent {
     /// meldet danach `sidecar_delete_done`. Das Loeschen ist dauerhaft
     /// vorgemerkt (`pending_deletes`, nach Rueckgaengig und bei jeder
     /// veralteten Meldung, auch mit vorhandenem Stand: Abschluss-Review
-    /// Nachlauf catalog 1) und kommt nach jedem Start bzw. Volume-online
-    /// erneut; bis dahin uebernimmt der Abgleich die Datei nicht. `on_card`: Karten-Volume, nie neben dem
-    /// Foto loeschen (A47), nur die eigene Ausweichdatei.
+    /// Nachlauf catalog 1; je Bild eine Vormerkung je SHA-256, also ggf.
+    /// mehrere Meldungen fuer ein Foto, Nachlauf 2 catalog 3) und kommt nach
+    /// jedem Start bzw. Volume-online erneut, ausserdem sofort, wenn Import
+    /// oder Abgleich die vorgemerkte Datei antreffen (auch nach dem
+    /// Uebernehmen der Vormerkung eines entfernten Bildes, Nachlauf 2
+    /// catalog 2); bis dahin uebernimmt der Abgleich die Datei nicht.
+    /// `on_card`: Karten-Volume, nie neben dem Foto loeschen (A47), nur die
+    /// eigene Ausweichdatei.
     SidecarObsolete {
         id: ImageId,
         photo: PathBuf,

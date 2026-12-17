@@ -696,9 +696,10 @@ pub struct LumenApp<R: Renderer> {
     /// (N7 Abschluss-Review R2 app-data 1/4).
     sidecar_resync: HashMap<ImageId, EditVersion>,
     /// Veraltete Begleitdateien, deren Loeschen wartet, bis der Autosave
-    /// des Fotos ruht (N7 Task 11, Fix-Runde 1): Foto -> (Bild, SHA-256,
-    /// Karte).
-    obsolete_waiting: HashMap<PathBuf, (ImageId, [u8; 32], bool)>,
+    /// des Fotos ruht (N7 Task 11, Fix-Runde 1): (Foto, SHA-256) -> (Bild,
+    /// Karte). Je Foto mehrere Dateien moeglich (eine Vormerkung je SHA-256,
+    /// Abschluss-Review Nachlauf 2 catalog 3).
+    obsolete_waiting: HashMap<(PathBuf, [u8; 32]), (ImageId, bool)>,
     /// Zaehler der Katalog-Edits (N7 Task 10: Revisionskonflikte bis zur
     /// Konfliktbehandlung im Editor, Task 14).
     edit_counters: crate::diag::EditCounters,
@@ -2916,10 +2917,10 @@ impl<R: Renderer> LumenApp<R> {
             .get(&photo)
             .is_some_and(|e| e.has_pending_work());
         if arbeit {
-            self.obsolete_waiting.insert(photo, (id, sha256, on_card));
+            self.obsolete_waiting.insert((photo, sha256), (id, on_card));
             return;
         }
-        self.obsolete_waiting.remove(&photo);
+        self.obsolete_waiting.remove(&(photo.clone(), sha256));
         self.io.send(IoJob::DeleteObsolete {
             id,
             photo,
@@ -2933,14 +2934,15 @@ impl<R: Renderer> LumenApp<R> {
         if self.obsolete_waiting.is_empty() {
             return;
         }
-        let frei: Vec<PathBuf> = self
+        let frei: Vec<(PathBuf, [u8; 32])> = self
             .obsolete_waiting
             .keys()
-            .filter(|p| !self.autosave.get(p).is_some_and(|e| e.has_pending_work()))
+            .filter(|(p, _)| !self.autosave.get(p).is_some_and(|e| e.has_pending_work()))
             .cloned()
             .collect();
-        for photo in frei {
-            if let Some((id, sha256, on_card)) = self.obsolete_waiting.remove(&photo) {
+        for key in frei {
+            if let Some((id, on_card)) = self.obsolete_waiting.remove(&key) {
+                let (photo, sha256) = key;
                 self.on_sidecar_obsolete(id, photo, sha256, on_card);
             }
         }

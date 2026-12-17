@@ -928,12 +928,15 @@ impl Writer {
             CatalogCmd::StoreMeta(outcomes) => {
                 match self.write(|c, f| {
                     check_fault(f)?;
-                    Ok(import::store_meta(c, &outcomes, now_ms())?)
+                    let mut locked = Vec::new();
+                    let changed = import::store_meta(c, &outcomes, now_ms(), &mut locked)?;
+                    Ok((changed, locked))
                 }) {
-                    Ok(changed) => {
+                    Ok((changed, locked)) => {
                         if !changed.is_empty() {
                             self.sink.send(CatalogEvent::ImagesChanged(changed));
                         }
+                        self.send_locked_deletes(locked);
                         let thumbs = outcomes
                             .into_iter()
                             .filter_map(|o| match o {
@@ -1152,19 +1155,22 @@ impl Writer {
                     check_fault(f)?;
                     let tx = c.unchecked_transaction()?;
                     let mut changed = Vec::new();
+                    let mut locked = Vec::new();
                     for (id, read) in &reads {
-                        if sidecar_sync::apply(&tx, *id, read, false, now)? {
+                        if sidecar_sync::apply(&tx, *id, read, false, now, &mut locked)? {
                             changed.push(*id);
                         }
                     }
                     tx.commit()?;
-                    Ok(changed)
+                    Ok((changed, locked))
                 }) {
-                    Ok(changed) if !changed.is_empty() => {
-                        self.want_developed(&changed);
-                        self.sink.send(CatalogEvent::ImagesChanged(changed));
+                    Ok((changed, locked)) => {
+                        if !changed.is_empty() {
+                            self.want_developed(&changed);
+                            self.sink.send(CatalogEvent::ImagesChanged(changed));
+                        }
+                        self.send_locked_deletes(locked);
                     }
-                    Ok(_) => {}
                     Err(msg) => self.sink.send(CatalogEvent::Error(msg)),
                 }
             }
@@ -1859,7 +1865,8 @@ impl Writer {
             check_fault(f)?;
             // Stand und Signatur in einer Transaktion (zwei Statements).
             let tx = c.unchecked_transaction()?;
-            let changed = sidecar_sync::apply(&tx, id, read, true, now)?;
+            // Waise: keine Vormerkung uebernehmen, nichts zu melden.
+            let changed = sidecar_sync::apply(&tx, id, read, true, now, &mut Vec::new())?;
             tx.commit()?;
             Ok(changed)
         }) {
@@ -2067,6 +2074,34 @@ impl Writer {
                 let msg = self.sqlite_text(&e);
                 self.sink.send(CatalogEvent::Error(msg));
             }
+        }
+        self.retry_deletes(scope);
+    }
+
+    /// Import bzw. Abgleich trafen eine zum Loeschen vorgemerkte
+    /// Begleitdatei (auch eine eben von einem entfernten Bild uebernommene
+    /// Vormerkung): das Loeschen sofort melden, nicht erst beim naechsten
+    /// Start (Abschluss-Review Nachlauf 2 catalog 2). Doppelte Meldungen
+    /// sind harmlos (die App loescht nur bei gleicher SHA-256).
+    fn send_locked_deletes(&self, ids: Vec<ImageId>) {
+        if !ids.is_empty() {
+            self.retry_deletes(&Scope::Images(ids.into_iter().collect()));
+        }
+    }
+
+    /// Vorgemerkte Loeschungen im Bereich auf eingehaengten Volumes →
+    /// `SidecarObsolete` (wie `retry_pending`: ohne Volume-Stand nichts).
+    fn retry_deletes(&self, scope: &Scope) {
+        let Some(status) = &self.status else {
+            return;
+        };
+        let online: HashSet<VolumeId> = status.iter().filter(|s| s.online).map(|s| s.id).collect();
+        let is_online = move |v: VolumeId| online.contains(&v);
+        let Some(conn) = &self.conn else {
+            return;
+        };
+        if self.corrupt.load(Ordering::SeqCst) {
+            return;
         }
         match pending::retry_deletes(conn, scope, &is_online) {
             Ok(list) => {

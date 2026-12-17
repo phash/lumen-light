@@ -142,11 +142,41 @@ fn pruefe_002(conn: &Connection) {
         )
         .unwrap();
     assert_eq!(floor, 4, "nie kleiner");
+    // Nachlauf 2 catalog 3: je Bild eine Vormerkung je SHA-256.
+    conn.execute_batch(
+        "INSERT INTO pending_deletes (image_id, sha256, created_at) VALUES (900, zeroblob(32), 0);
+         INSERT INTO pending_deletes (image_id, sha256, created_at)
+           VALUES (900, x'0101010101010101010101010101010101010101010101010101010101010101', 0);",
+    )
+    .unwrap();
+    assert!(
+        conn.execute(
+            "INSERT INTO pending_deletes (image_id, sha256, created_at) VALUES (900, zeroblob(32), 1)",
+            [],
+        )
+        .is_err()
+    );
     // Entfernen des Bildes kaskadiert (auch mit edits-Zeile: der Trigger
     // legt fuer ein entferntes Bild keine Untergrenze an).
     conn.execute("DELETE FROM images WHERE id = 900", [])
         .unwrap();
-    for t in ["batch_undo_items", "edits", "edit_revision_floor"] {
+    // Die Vormerkungen bleiben nach Ort, beide, mit Entfernzeitpunkt
+    // (Nachlauf catalog 3, Nachlauf 2 catalog 1).
+    let (n, ohne_zeit): (i64, i64) = conn
+        .query_row(
+            "SELECT count(*), count(*) FILTER (WHERE removed_at < 1700000000000)
+             FROM removed_pending_deletes WHERE volume_id = 900 AND file_name = 'm.jpg'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((n, ohne_zeit), (2, 0));
+    for t in [
+        "batch_undo_items",
+        "edits",
+        "edit_revision_floor",
+        "pending_deletes",
+    ] {
         let n: i64 = conn
             .query_row(
                 &format!("SELECT count(*) FROM {t} WHERE image_id = 900"),

@@ -1601,3 +1601,196 @@ fn undo_sperre_ueberlebt_entfernen_und_neuen_import() {
     ohne_fehler(&rest);
     cat.shutdown();
 }
+
+// ------------------------------------------------------------ Abschluss-Review Nachlauf 2 catalog
+
+/// Batch auf `a.jpg` (Ordner `fotos`), Batch-Datei geschrieben und
+/// gestempelt, Rueckgaengig; die App loescht nicht (Volume offline,
+/// schreibgeschuetzt). Liefert Bild, Bytes der Batch-Datei und die Version
+/// des Batch-Stands.
+fn undo_ohne_loeschen(
+    t: &TempDir,
+    cat: &Catalog,
+    rest: &mut Vec<CatalogEvent>,
+    id: ImageId,
+) -> (Vec<u8>, EditVersion) {
+    let paths = t.paths();
+    let p = preset_direkt(&paths, "Look", &look());
+    batch_async(cat, rest, vec![id], p, 1);
+    let foto = t.0.join("fotos").join("a.jpg");
+    let mut datei = begleit(&foto, 0.5, "2099-01-01T00:00:00.000Z");
+    datei.edit_state = zeile(&direkt(&paths), id).unwrap().0;
+    let bytes = schreib_begleit(&foto, &datei);
+    let sig = DiskState {
+        len: bytes.len() as u64,
+        mtime: None,
+        sha256: sha(&bytes),
+    };
+    let batch = version(&paths, id);
+    cat.sidecar_written(id, batch, sig, datei.saved_at.clone());
+    assert_eq!(undo_async(cat, rest, 2), Ok(1));
+    let weg = warte(cat, rest, |e| match e {
+        CatalogEvent::SidecarObsolete { id, sha256, .. } => Some((*id, *sha256)),
+        _ => None,
+    });
+    assert_eq!(weg, (id, sha(&bytes)));
+    (bytes, batch)
+}
+
+fn vormerkungen(c: &Connection, id: ImageId) -> Vec<Vec<u8>> {
+    c.prepare("SELECT sha256 FROM pending_deletes WHERE image_id = ?1 ORDER BY sha256")
+        .unwrap()
+        .query_map([id.0], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// Nachlauf 2 catalog 3: eine spaete Meldung einer anderen ueberholten
+/// Datei desselben Bildes (z. B. Ausweichordner) verdraengt die offene
+/// Vormerkung der Batch-Datei nicht. Meldet die App die zweite als erledigt,
+/// bleibt die Batch-Datei gesperrt.
+#[test]
+fn veraltete_meldung_verdraengt_aeltere_vormerkung_nicht() {
+    let t = TempDir::new("batch-zwei-vormerkungen");
+    let (cat, mut rest, ids) = katalog_mit(&t, &["a.jpg"]);
+    let paths = t.paths();
+    let id = ids[0];
+    let (bytes, batch) = undo_ohne_loeschen(&t, &cat, &mut rest, id);
+    cat.sidecar_written(id, batch, platte(9), "2026-12-15T10:00:01.000Z".into());
+    warte(&cat, &mut rest, |e| match e {
+        CatalogEvent::SidecarObsolete { sha256, .. } if *sha256 == [9; 32] => Some(()),
+        _ => None,
+    });
+    cat.__writer_barrier();
+    let c = direkt(&paths);
+    let mut beide = vec![vec![9u8; 32], sha(&bytes).to_vec()];
+    beide.sort();
+    assert_eq!(vormerkungen(&c, id), beide, "beide Dateien vorgemerkt");
+    cat.sidecar_delete_done(id, [9; 32]);
+    cat.__writer_barrier();
+    cat.__check_sidecars(vec![id]);
+    assert_eq!(zeile(&c, id), None, "Batch-Datei nicht zurueckgeholt");
+    assert_eq!(vormerkungen(&c, id), vec![sha(&bytes).to_vec()]);
+    ohne_fehler(&rest);
+    cat.shutdown();
+}
+
+/// Nachlauf 2 catalog 1: Vormerkungen entfernter Bilder verfallen beim
+/// sauberen Schliessen nach `REMOVED_DELETE_TTL_MS` (ab dem Entfernen);
+/// juengere bleiben.
+#[test]
+fn entfernte_vormerkung_verfaellt_beim_schliessen() {
+    use lumen_catalog::pending::REMOVED_DELETE_TTL_MS;
+    let t = TempDir::new("batch-entfernt-verfall");
+    let (cat, _rest, _ids) = katalog_mit(&t, &["a.jpg"]);
+    cat.shutdown();
+    let paths = t.paths();
+    let c = direkt(&paths);
+    let vol: i64 = c
+        .query_row("SELECT id FROM volumes ORDER BY id LIMIT 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let jetzt = jetzt_ms();
+    c.execute(
+        "INSERT INTO removed_pending_deletes
+           (volume_id, rel_path, file_name, sha256, created_at, removed_at)
+         VALUES (?1, 'alt', 'a.jpg', ?2, 0, ?3), (?1, 'jung', 'a.jpg', ?2, 0, ?4)",
+        params![
+            vol,
+            &[1u8; 32][..],
+            jetzt - REMOVED_DELETE_TTL_MS - 60_000,
+            jetzt - 60_000
+        ],
+    )
+    .unwrap();
+    drop(c);
+    let (cat, _fake, rest) = katalog(&t, Vec::new());
+    ohne_fehler(&rest);
+    cat.shutdown();
+    let c = direkt(&paths);
+    let rel: Vec<String> = c
+        .prepare("SELECT rel_path FROM removed_pending_deletes ORDER BY rel_path")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(rel, vec!["jung".to_owned()]);
+}
+
+/// Nachlauf 2 catalog 1 + 2: der Ordner wurde verschoben, waehrend Lumen
+/// nicht lief (die Batch-Datei wandert mit). „Entfernen“ des alten Ordners,
+/// Import am neuen Ort: die Vormerkung folgt der Datei (gleiche SHA-256),
+/// die Datei wird nicht uebernommen, und das Loeschen geht sofort an die
+/// App (nicht erst beim naechsten Start).
+#[test]
+fn undo_sperre_folgt_verschobenem_ordner() {
+    let t = TempDir::new("batch-undo-verschoben");
+    let (cat, mut rest, ids) = katalog_mit(&t, &["a.jpg"]);
+    let paths = t.paths();
+    let (bytes, _) = undo_ohne_loeschen(&t, &cat, &mut rest, ids[0]);
+    cat.shutdown();
+    std::fs::rename(t.0.join("fotos"), t.0.join("neu")).unwrap();
+    let (cat, _fake, mut rest) = katalog(&t, Vec::new());
+    let wurzel: i64 = wert(&paths, "SELECT id FROM folders WHERE is_root = 1");
+    let vor = jetzt_ms();
+    cat.remove_folder(lumen_catalog::FolderId(wurzel), 3);
+    let ok = warte(&cat, &mut rest, |e| match e {
+        CatalogEvent::MetaDone { req: 3, result } => Some(result.clone()),
+        _ => None,
+    });
+    assert_eq!(ok, Ok(()));
+    let nach = jetzt_ms();
+    let removed_at: i64 = wert(&paths, "SELECT removed_at FROM removed_pending_deletes");
+    assert!(
+        (vor - 1_000..=nach + 1_000).contains(&removed_at),
+        "{vor} <= {removed_at} <= {nach}"
+    );
+    rest.clear();
+    import(&cat, &mut rest, &t.0.join("neu"));
+    let neu = id_von(&paths, "a.jpg");
+    assert_ne!(neu, ids[0]);
+    let (photo, gemeldet) = warte(&cat, &mut rest, |e| match e {
+        CatalogEvent::SidecarObsolete {
+            id, photo, sha256, ..
+        } if *id == neu => Some((photo.clone(), *sha256)),
+        _ => None,
+    });
+    assert!(photo.ends_with("neu/a.jpg"), "{photo:?}");
+    assert_eq!(gemeldet, sha(&bytes));
+    cat.__check_sidecars(vec![neu]);
+    let c = direkt(&paths);
+    assert_eq!(zeile(&c, neu), None, "Batch-Datei nicht zurueckgeholt");
+    assert_eq!(vormerkungen(&c, neu), vec![sha(&bytes).to_vec()]);
+    assert_eq!(zahl(&c, "SELECT count(*) FROM removed_pending_deletes"), 0);
+    ohne_fehler(&rest);
+    cat.shutdown();
+}
+
+/// Nachlauf 2 catalog 2: ein neu importiertes Bild uebernimmt die
+/// Vormerkung an demselben Ort (Trigger); das Loeschen der Batch-Datei geht
+/// sofort an die App, nicht erst beim naechsten Start.
+#[test]
+fn uebernommene_vormerkung_meldet_loeschen_sofort() {
+    let t = TempDir::new("batch-uebernahme-sofort");
+    let (cat, mut rest, ids) = katalog_mit(&t, &["a.jpg"]);
+    let paths = t.paths();
+    let (bytes, _) = undo_ohne_loeschen(&t, &cat, &mut rest, ids[0]);
+    cat.remove_images(ids.clone(), 3);
+    warte(&cat, &mut rest, |e| match e {
+        CatalogEvent::ImagesRemoved(i) if *i == ids => Some(()),
+        _ => None,
+    });
+    rest.clear();
+    import(&cat, &mut rest, &t.0.join("fotos"));
+    let neu = id_von(&paths, "a.jpg");
+    let gemeldet = warte(&cat, &mut rest, |e| match e {
+        CatalogEvent::SidecarObsolete { id, sha256, .. } if *id == neu => Some(*sha256),
+        _ => None,
+    });
+    assert_eq!(gemeldet, sha(&bytes));
+    ohne_fehler(&rest);
+    cat.shutdown();
+}
