@@ -9,7 +9,8 @@
 //! Hardlinks, die ersten 5 000 = `tree/2024`), `quick/2024/…` (1 000),
 //! `card/DCIM/100NIKON/` (80 Kopien, 2 GB). Das Bench legt daraus an:
 //! `cat5k/`, `cat10k/` (Katalog + warmer `thumbs.sqlite` aus einem echten
-//! Import, wiederverwendet solange `GEN_VERSION` gleich), `run/` (je Lauf
+//! Import, wiederverwendet solange `GEN_VERSION` und Schema gleich,
+//! `katalog_marke`), `run/` (je Lauf
 //! neu, danach geloescht) und `target/` (Kamera-Import, danach geleert).
 //!
 //! Gemessen:
@@ -46,6 +47,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use lumen_catalog::db::MIGRATIONS;
 use lumen_catalog::query::{LibraryQuery, Source};
 use lumen_catalog::thumbs::GEN_VERSION;
 use lumen_catalog::volumes::SystemVolumes;
@@ -292,12 +294,31 @@ fn offene_hashes(paths: &CatalogPaths) -> Result<i64, String> {
     .map_err(|e| e.to_string())
 }
 
+/// Marke der warmen Kataloge: Vorschaubild-Generation und Fingerabdruck
+/// aller Migrationen. Eine vor der Auslieferung geaenderte Migration (N7:
+/// `002_presets.sql` im Abschluss-Review) hebt `user_version` nicht an; ein
+/// alter Katalog bliebe sonst mit veraltetem Schema stehen (ci.sh
+/// 2026-12-17: „no such table: removed_pending_deletes“ in jeder
+/// App-Phase). FNV-1a 64, stabil ueber Rust-Versionen (anders als
+/// `DefaultHasher`).
+fn katalog_marke(gen_version: u32, migrations: &[(u32, &str)]) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for (version, sql) in migrations {
+        for b in version.to_le_bytes().iter().chain(sql.as_bytes()) {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    format!("{gen_version} schema {h:016x}")
+}
+
 /// Katalog mit warmem Cache aus einem echten Import von `roots` (G1, G1b,
-/// G2, G3b); wiederverwendet, solange `gen_version` = `GEN_VERSION`. Wartet
-/// auch die Hashes ab, damit der Start keinen Hash-Job mehr hat.
+/// G2, G3b); wiederverwendet, solange `gen_version` = `katalog_marke`
+/// (Vorschaubild-Generation und Schema). Wartet auch die Hashes ab, damit
+/// der Start keinen Hash-Job mehr hat.
 fn ensure_catalog(dir: &Path, roots: &[PathBuf]) -> Result<Value, String> {
     let marke = dir.join("gen_version");
-    let soll = GEN_VERSION.to_string();
+    let soll = katalog_marke(GEN_VERSION, MIGRATIONS);
     if std::fs::read_to_string(&marke).is_ok_and(|v| v.trim() == soll)
         && paths_in(dir).catalog().exists()
     {
@@ -1779,6 +1800,34 @@ mod tests {
         assert_eq!(g3_fehler(&v).as_deref(), Some("G3: 2 Kacheln"));
         assert_eq!(g3_fehler(&json!({ "g3_error": null })), None);
         assert_eq!(g3_fehler(&json!({ "thumb_visible_p95_ms": 1.0 })), None);
+    }
+
+    /// Warme Kataloge werden neu angelegt, wenn sich eine Migration aendert,
+    /// auch ohne neue Schema-Version (ci.sh 2026-12-17).
+    #[test]
+    fn katalog_marke_folgt_dem_schema() {
+        let a = katalog_marke(1, &[(1, "CREATE TABLE a (x);"), (2, "CREATE TABLE b (y);")]);
+        assert_eq!(
+            a,
+            katalog_marke(1, &[(1, "CREATE TABLE a (x);"), (2, "CREATE TABLE b (y);")])
+        );
+        assert_ne!(
+            a,
+            katalog_marke(1, &[(1, "CREATE TABLE a (x);"), (2, "CREATE TABLE b (z);")])
+        );
+        assert_ne!(
+            a,
+            katalog_marke(2, &[(1, "CREATE TABLE a (x);"), (2, "CREATE TABLE b (y);")])
+        );
+        assert_ne!(a, katalog_marke(1, &[(1, "CREATE TABLE a (x);")]));
+        assert!(
+            katalog_marke(GEN_VERSION, MIGRATIONS).starts_with(&format!("{GEN_VERSION} schema "))
+        );
+        // Alte Marke (nur `GEN_VERSION`) gilt nicht mehr.
+        assert_ne!(
+            katalog_marke(GEN_VERSION, MIGRATIONS),
+            GEN_VERSION.to_string()
+        );
     }
 
     #[test]
