@@ -349,6 +349,7 @@ impl<R: Renderer> LumenApp<R> {
         for s in LOUPE_SLOTS {
             self.renderer.drop_slot(s);
         }
+        self.loupe_prep_prune();
         self.loupe_io = None;
         self.loupe_thumb_retry.clear();
         self.loupe_refresh_at = None;
@@ -974,6 +975,7 @@ impl<R: Renderer> LumenApp<R> {
     pub(super) fn tick_loupe(&mut self, ctx: &egui::Context, now: Millis) {
         self.loupe_stepped = false;
         self.take_loupe_reqs();
+        self.loupe_prep_prune();
         self.loupe_prep_results();
         if self.compare.is_some() {
             self.tick_compare(ctx);
@@ -1064,6 +1066,21 @@ impl<R: Renderer> LumenApp<R> {
         }) {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
+    }
+
+    /// Wartende Auftraege auf `lumen-loupe-prep`/`-sharp` nur noch fuer
+    /// Bilder in Lupe bzw. Vergleich und die laufende Kachel (Abschluss-
+    /// Review R1: veraltete laufen nicht und halten kein `Full`).
+    pub(super) fn loupe_prep_prune(&self) {
+        let mut gens: Vec<u64> = Vec::new();
+        if let Some(v) = self.loupe.as_ref() {
+            gens.extend(v.images().map(|i| i.generation));
+            gens.extend(v.zoom.pending.as_ref().map(|(g, _)| *g));
+        }
+        if let Some(c) = self.compare.as_ref() {
+            gens.extend(c.images.iter().map(|i| i.generation));
+        }
+        self.loupe_prep.retain_live(|g| gens.contains(&g));
     }
 
     /// Upload- und Rauschschaetzungs-Ergebnisse von `lumen-loupe-prep`

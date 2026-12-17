@@ -1049,3 +1049,31 @@ fn overlay_fehler_zeigt_kein_altes_overlay() {
     assert_eq!(t.l.a().__loupe_sharpness_drawn(), [false, false]);
     assert!(t.l.a().__overlay_texture(RenderSlot::Loupe(0)).is_none());
 }
+
+/// Abschluss-Review R1 (app-loupe 11 und 15): wartende Auftraege fuer Bilder,
+/// die die Lupe verlassen haben, laufen auf `lumen-loupe-prep` nicht mehr
+/// (keine Rechenzeit, kein festgehaltenes `Full`).
+#[test]
+fn veraltete_auftraege_laufen_nicht() {
+    let mut t = lupe(5);
+    t.oeffne(2);
+    t.l.render.hold_noise(true);
+    t.full(2);
+    t.l.warte("sigma von Bild 2 laeuft", |l| {
+        l.render.noise_jobs().len() == 1
+    });
+    // Nachbar 3: sein sigma-Auftrag wartet hinter dem von Bild 2.
+    t.full(3);
+    t.l.laufen(2);
+    assert_eq!(t.l.a().__loupe_mem_state()[3], 2, "zwei Auftraege offen");
+    t.l.app().close_loupe(false);
+    t.l.laufen(1);
+    t.l.render.hold_noise(false);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    t.l.laufen(2);
+    assert_eq!(
+        t.l.render.noise_jobs().len(),
+        1,
+        "sigma von Bild 3 nicht gerechnet"
+    );
+}

@@ -95,6 +95,7 @@ impl<R: Renderer> LumenApp<R> {
         for s in COMPARE_SLOTS {
             self.renderer.drop_slot(s);
         }
+        self.loupe_prep_prune();
         self.loupe_io = None;
         self.loupe_thumb_retry.clear();
         self.loupe_sent = None;
