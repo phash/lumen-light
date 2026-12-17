@@ -21,11 +21,14 @@
 //!    Sitzung gibt ihr `Full` bei offener Lupe ab (Ruling A, Fix-Runde 2);
 //!    danach zurueck in den Editor, bis `Full` wieder da ist.
 //! 6. `lumen-diag.json` (`LoupeDiagJson`) im aktuellen Ordner;
-//!    `cpu_peak_mb` = schlechterer der Abschnitte 4 und 5.
+//!    `cpu_peak_mb` = schlechterer der Abschnitte 4 und 5. Fehlt eine Probe
+//!    (`missing_samples`), endet der Lauf nach dem Schreiben mit Exit != 0.
 //!
-//! Gemessen: `loupe_cache_ms`/`loupe_live_ms` je Blaettern, Zoom bis Kachel
-//! (`zoom_first_ms` = erster Zoom), CPU je Verschiebe-Frame, GPU-Allocator
-//! als Delta zum Stand vor dem Oeffnen der Lupe (ohne/mit Zoom), `VmHWM`.
+//! Gemessen: `loupe_cache_ms`/`loupe_live_ms` je Blaettern (gesamt und je
+//! Takt; nicht eingetroffen = zensiert mit der Zeit bis zum Weiterblaettern),
+//! Zoom bis Kachel (`zoom_first_ms` = erster Zoom), CPU je Verschiebe-Frame,
+//! GPU-Allocator als Delta zum Stand vor dem Oeffnen der Lupe (ohne/mit
+//! Zoom), `VmHWM`.
 //! Die Diagnose schreibt keine Einstellungen (`settings_path: None`) und
 //! keine Begleitdatei (die Lupe bearbeitet nichts).
 
@@ -45,7 +48,7 @@ use crate::catalog_bridge::CatalogPort;
 use crate::clock::{Clock, SystemClock};
 use crate::diag::{
     LOUPE_FAST_MS, LOUPE_MIN_FILES, LOUPE_PAGES, LOUPE_PAN_FRAMES, LOUPE_SAME_PAGES, LOUPE_SLOW_MS,
-    LOUPE_ZOOMS, LoupeDiag, LoupeDiagJson, LoupeProbe, hwm_mb, loupe_cpu_worst,
+    LOUPE_ZOOMS, LoupeDiag, LoupeDiagJson, LoupeProbe, LoupeTakt, hwm_mb, loupe_cpu_worst,
     loupe_session_images, reset_hwm, rss_now_mb, write_loupe_json,
 };
 use crate::diag_headless::{FRAME, FrameOut, Offscreen, SIZE};
@@ -187,10 +190,16 @@ struct Lauf {
 }
 
 impl Lauf {
-    /// Ein Frame im 60-Hz-Takt, Speicherproben.
+    /// Ein Frame im 60-Hz-Takt, Speicherproben und Stand des Lupenbildes
+    /// (`LoupeProbe::frame` in jedem Frame, auch beim Warten auf `Full` vor
+    /// dem Zoom: ein spaet live gewordenes Bild zaehlt mit seiner echten
+    /// Zeit, Abschluss-Review R1 tooling).
     fn schritt(&mut self) -> Result<FrameOut, String> {
         let t = Instant::now();
         let out = self.off.frame(&mut self.app)?;
+        let (shown, live, _) = self.stand();
+        let jetzt = self.jetzt();
+        self.probe.frame(jetzt, shown, live);
         let zoom = self.app.__loupe_zoom_drawn().is_some();
         if let Some(m) = gpu_allocated_mb(self.off.gpu()) {
             self.probe.gpu(m, zoom);
@@ -231,13 +240,10 @@ impl Lauf {
         Ok(false)
     }
 
-    /// Frames bis `dauer` nach `start` (Blaettern-Takt), je Frame Stand.
+    /// Frames bis `dauer` nach `start` (Blaettern-Takt).
     fn takt(&mut self, start: f64, dauer: f64) -> Result<(), String> {
         while self.jetzt() < start + dauer {
             self.schritt()?;
-            let (shown, live, _) = self.stand();
-            let t = self.jetzt();
-            self.probe.frame(t, shown, live);
         }
         Ok(())
     }
@@ -347,7 +353,7 @@ impl Lauf {
         self.zoom()?;
         for _ in 0..LOUPE_SAME_PAGES {
             let t = self.jetzt();
-            self.probe.page(t);
+            self.probe.page(t, LoupeTakt::Slow);
             self.app.dispatch(cmd::LOUPE_NEXT);
             self.takt(t, LOUPE_SLOW_MS as f64)?;
         }
@@ -359,9 +365,14 @@ impl Lauf {
     /// `n` Blaetterschritte im Takt `takt_ms`, nach jedem vierten ein Zoom.
     fn blaettern(&mut self, takt_ms: u64) -> Result<(), String> {
         let je = LOUPE_PAGES / LOUPE_ZOOMS;
+        let takt = if takt_ms >= LOUPE_SLOW_MS {
+            LoupeTakt::Slow
+        } else {
+            LoupeTakt::Fast
+        };
         for i in 0..LOUPE_PAGES {
             let t = self.jetzt();
-            self.probe.page(t);
+            self.probe.page(t, takt);
             self.app.dispatch(cmd::LOUPE_NEXT);
             self.takt(t, takt_ms as f64)?;
             if (i + 1) % je == 0 {
@@ -377,9 +388,14 @@ pub fn run(diag: &LoupeDiag) -> ExitCode {
     match messen(diag) {
         Ok(j) => {
             eprintln!(
-                "[diag loupe] Cache p95 {:?} ms, live p95 {:?} ms ({} verpasst), Zoom erst {:?} / p95 {:?} ms, Schaerfe p95 {:?} ms, UI-CPU p95 {:?} ms (logic/ui/tessellate {:?}), GPU {:?} / Zoom-Delta {:?} MB, CPU {:?} MB (Sitzung anderes Bild {:?}, gleiches Bild {:?})",
+                "[diag loupe] Cache p95 {:?} ms (2 s {:?} / 200 ms {:?}, {} zensiert), live p95 {:?} ms (2 s {:?} / 200 ms {:?}, {} zensiert), Zoom erst {:?} / p95 {:?} ms, Schaerfe p95 {:?} ms, UI-CPU p95 {:?} ms (logic/ui/tessellate {:?}), GPU {:?} / Zoom-Delta {:?} MB, CPU {:?} MB (Sitzung anderes Bild {:?}, gleiches Bild {:?})",
                 j.loupe_cache_ms_p95,
+                j.loupe_cache_ms_p95_slow,
+                j.loupe_cache_ms_p95_fast,
+                j.cache_missed,
                 j.loupe_live_ms_p95,
+                j.loupe_live_ms_p95_slow,
+                j.loupe_live_ms_p95_fast,
                 j.live_missed,
                 j.zoom_first_ms,
                 j.zoom_tile_ms_p95,
@@ -392,12 +408,20 @@ pub fn run(diag: &LoupeDiag) -> ExitCode {
                 j.cpu_peak_other_mb,
                 j.cpu_peak_same_mb
             );
-            match write_loupe_json(&diag.out, &j) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(e) => {
-                    eprintln!("[diag loupe] {}: {e}", diag.out.display());
-                    ExitCode::FAILURE
-                }
+            if let Err(e) = write_loupe_json(&diag.out, &j) {
+                eprintln!("[diag loupe] {}: {e}", diag.out.display());
+                return ExitCode::FAILURE;
+            }
+            // Fehlende Proben sehen sonst wie ein sauberer Bericht aus.
+            let fehlt = j.missing_samples();
+            if fehlt.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                eprintln!(
+                    "[diag loupe] FEHLER keine Messwerte: {} (JSON trotzdem geschrieben)",
+                    fehlt.join(", ")
+                );
+                ExitCode::FAILURE
             }
         }
         Err(e) => {
@@ -475,9 +499,12 @@ fn messen(diag: &LoupeDiag) -> Result<LoupeDiagJson, String> {
     }
     l.blaettern(LOUPE_SLOW_MS)?;
     l.blaettern(LOUPE_FAST_MS)?;
-    // Letztes Bild noch auslaufen lassen (live-Zeit des letzten Schritts).
+    // Letztes Bild noch auslaufen lassen (live-Zeit des letzten Schritts);
+    // ist es danach nicht live, zaehlt es zensiert.
     let t = l.jetzt();
     l.takt(t, LOUPE_SLOW_MS as f64)?;
+    let t = l.jetzt();
+    l.probe.end(t);
     let mut j = l
         .probe
         .finish(l.app.sharpness_diag(), l.app.loupe_counters());

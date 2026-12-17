@@ -828,13 +828,35 @@ impl LoupeDiag {
     }
 }
 
+/// Takt des Blaetterns (Spec: 20x im 2-s-Takt, 20x im 200-ms-Takt).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LoupeTakt {
+    #[default]
+    Slow,
+    Fast,
+}
+
+/// Eine Blaetter-Probe: Zeit ab dem Blaettern in ms. `censored` = das
+/// Ereignis kam nicht, bevor weitergeblaettert wurde bzw. der Ablauf
+/// endete; `ms` ist dann die Zeit bis dahin (Untergrenze, mindestens der
+/// Takt) und zaehlt so in die p95 (Abschluss-Review R1 tooling).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PageSample {
+    pub ms: f64,
+    pub takt: LoupeTakt,
+    pub censored: bool,
+}
+
 /// Messwerte des Lupen-Ablaufs. Zeiten in ms ab einem beliebigen Nullpunkt
 /// (der Ablauf nutzt `Instant`, der Test feste Werte).
 ///
-/// - `loupe_cache_ms`: Blaettern bis zum ersten Frame, in dem das neue Bild
-///   etwas zeigt (Sofortbild oder schon entwickelt).
-/// - `loupe_live_ms`: Blaettern bis das neue Bild live entwickelt ist; kommt
-///   vorher das naechste Blaettern (200-ms-Takt), zaehlt `live_missed`.
+/// - `cache`: Blaettern bis zum ersten Frame, in dem das neue Bild etwas
+///   zeigt (Sofortbild oder schon entwickelt).
+/// - `live`: Blaettern bis das neue Bild live entwickelt ist. Der Ablauf
+///   ruft `frame` in jedem Frame (auch beim Warten auf `Full` vor dem Zoom),
+///   ein spaet live gewordenes Bild zaehlt also mit seiner echten Zeit. Kommt
+///   vorher das naechste Blaettern bzw. `end`, zaehlt die Probe zensiert
+///   (`live_missed`, `cache_missed`).
 /// - `zoom_*`: Zoom-Befehl bis die Kachel gezeichnet ist; der erste Zoom des
 ///   Ablaufs = `zoom_first_ms`, die uebrigen = `zoom_tile_ms_p95`.
 /// - `ui_cpu`: CPU je Frame beim Verschieben im Zoom.
@@ -843,11 +865,10 @@ impl LoupeDiag {
 ///   Spitze `VmHWM`.
 #[derive(Clone, Debug, Default)]
 pub struct LoupeProbe {
-    page_at: Option<f64>,
+    page_at: Option<(f64, LoupeTakt)>,
     shown: bool,
-    pub cache_ms: Vec<f64>,
-    pub live_ms: Vec<f64>,
-    pub live_missed: usize,
+    pub cache: Vec<PageSample>,
+    pub live: Vec<PageSample>,
     zoom_at: Option<f64>,
     pub zoom_ms: Vec<f64>,
     pub pan_cpu_ms: Vec<f64>,
@@ -862,29 +883,62 @@ fn max_opt(a: Option<f64>, b: f64) -> Option<f64> {
     Some(a.map_or(b, |a| a.max(b)))
 }
 
+/// p95 der Proben (`takt = None`: alle), zensierte eingeschlossen.
+fn p95_samples(v: &[PageSample], takt: Option<LoupeTakt>) -> Option<f64> {
+    let ms: Vec<f64> = v
+        .iter()
+        .filter(|s| takt.is_none_or(|t| s.takt == t))
+        .map(|s| s.ms)
+        .collect();
+    p95_of_ms(&ms)
+}
+
 impl LoupeProbe {
-    /// Blaettern ausgeloest. Ein noch nicht live gewordenes voriges Bild
-    /// zaehlt als `live_missed`.
-    pub fn page(&mut self, t: f64) {
-        if self.page_at.is_some() {
-            self.live_missed += 1;
+    /// Offene Probe des vorigen Bildes zensiert abschliessen.
+    fn censor(&mut self, t: f64) {
+        if let Some((t0, takt)) = self.page_at.take() {
+            let s = PageSample {
+                ms: t - t0,
+                takt,
+                censored: true,
+            };
+            if !self.shown {
+                self.cache.push(s);
+            }
+            self.live.push(s);
         }
-        self.page_at = Some(t);
+    }
+
+    /// Blaettern ausgeloest. Ein noch nicht gezeigtes bzw. nicht live
+    /// gewordenes voriges Bild zaehlt zensiert.
+    pub fn page(&mut self, t: f64, takt: LoupeTakt) {
+        self.censor(t);
+        self.page_at = Some((t, takt));
         self.shown = false;
+    }
+
+    /// Ende des Blaetterns: eine noch offene Probe zaehlt zensiert.
+    pub fn end(&mut self, t: f64) {
+        self.censor(t);
     }
 
     /// Ein Frame nach dem Blaettern: `shown` = das aktuelle Bild zeigt
     /// etwas, `live` = entwickelt.
     pub fn frame(&mut self, t: f64, shown: bool, live: bool) {
-        let Some(t0) = self.page_at else {
+        let Some((t0, takt)) = self.page_at else {
             return;
+        };
+        let s = PageSample {
+            ms: t - t0,
+            takt,
+            censored: false,
         };
         if !self.shown && (shown || live) {
             self.shown = true;
-            self.cache_ms.push(t - t0);
+            self.cache.push(s);
         }
         if live {
-            self.live_ms.push(t - t0);
+            self.live.push(s);
             self.page_at = None;
         }
     }
@@ -942,9 +996,14 @@ impl LoupeProbe {
         };
         let sharp_ms: Vec<f64> = sharp.sharpness_ms.iter().map(|(_, m)| *m).collect();
         let tile = self.zoom_ms.get(1..).unwrap_or(&[]);
+        let gemessen = |v: &[PageSample]| v.iter().filter(|s| !s.censored).count();
         LoupeDiagJson {
-            loupe_cache_ms_p95: p95_of_ms(&self.cache_ms),
-            loupe_live_ms_p95: p95_of_ms(&self.live_ms),
+            loupe_cache_ms_p95: p95_samples(&self.cache, None),
+            loupe_live_ms_p95: p95_samples(&self.live, None),
+            loupe_cache_ms_p95_slow: p95_samples(&self.cache, Some(LoupeTakt::Slow)),
+            loupe_cache_ms_p95_fast: p95_samples(&self.cache, Some(LoupeTakt::Fast)),
+            loupe_live_ms_p95_slow: p95_samples(&self.live, Some(LoupeTakt::Slow)),
+            loupe_live_ms_p95_fast: p95_samples(&self.live, Some(LoupeTakt::Fast)),
             zoom_tile_ms_p95: p95_of_ms(tile),
             zoom_first_ms: self.zoom_ms.first().copied(),
             sharpness_ms_p95: p95_of_ms(&sharp_ms),
@@ -957,9 +1016,10 @@ impl LoupeProbe {
             prefetch_disabled_oom: counters.prefetch_disabled_oom,
             shown_oom: counters.shown_oom,
             session_full_provided: counters.session_full_provided,
-            samples_cache: self.cache_ms.len(),
-            samples_live: self.live_ms.len(),
-            live_missed: self.live_missed,
+            samples_cache: gemessen(&self.cache),
+            samples_live: gemessen(&self.live),
+            live_missed: self.live.len() - gemessen(&self.live),
+            cache_missed: self.cache.len() - gemessen(&self.cache),
             samples_zoom: self.zoom_ms.len(),
             samples_sharpness: sharp_ms.len(),
             pan_frames: self.pan_cpu_ms.len(),
@@ -971,8 +1031,20 @@ impl LoupeProbe {
 /// Inhalt von `lumen-diag.json` im Lupen-Modus.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct LoupeDiagJson {
+    /// p95 ueber beide Takte; zensierte Proben (Ereignis kam vor dem
+    /// Weiterblaettern nicht) zaehlen mit ihrer Untergrenze.
     pub loupe_cache_ms_p95: Option<f64>,
     pub loupe_live_ms_p95: Option<f64>,
+    /// Dasselbe getrennt fuer den 2-s-Takt (`_slow`) und den 200-ms-Takt
+    /// (`_fast`).
+    #[serde(default)]
+    pub loupe_cache_ms_p95_slow: Option<f64>,
+    #[serde(default)]
+    pub loupe_cache_ms_p95_fast: Option<f64>,
+    #[serde(default)]
+    pub loupe_live_ms_p95_slow: Option<f64>,
+    #[serde(default)]
+    pub loupe_live_ms_p95_fast: Option<f64>,
     pub zoom_tile_ms_p95: Option<f64>,
     pub zoom_first_ms: Option<f64>,
     pub sharpness_ms_p95: Option<f64>,
@@ -1015,9 +1087,13 @@ pub struct LoupeDiagJson {
     /// Siehe `LoupeCounters::session_full_provided` (ganzer Ablauf).
     #[serde(default)]
     pub session_full_provided: u64,
+    /// Gemessene (nicht zensierte) Proben; `live_missed`/`cache_missed` =
+    /// zensierte.
     pub samples_cache: usize,
     pub samples_live: usize,
     pub live_missed: usize,
+    #[serde(default)]
+    pub cache_missed: usize,
     pub samples_zoom: usize,
     pub samples_sharpness: usize,
     pub pan_frames: usize,
@@ -1025,6 +1101,23 @@ pub struct LoupeDiagJson {
     pub adapter: String,
     pub device_type: String,
     pub software: bool,
+}
+
+impl LoupeDiagJson {
+    /// Probenzaehler ohne einen einzigen Messwert (Bericht unvollstaendig,
+    /// `LUMEN_DIAG=loupe` endet dann mit Exit != 0).
+    pub fn missing_samples(&self) -> Vec<&'static str> {
+        [
+            ("samples_cache", self.samples_cache),
+            ("samples_live", self.samples_live),
+            ("samples_zoom", self.samples_zoom),
+            ("pan_frames", self.pan_frames),
+        ]
+        .into_iter()
+        .filter(|(_, n)| *n == 0)
+        .map(|(k, _)| k)
+        .collect()
+    }
 }
 
 /// Schreibt `lumen-diag.json` des Lupen-Modus.
@@ -1272,21 +1365,23 @@ mod tests {
         let mut p = LoupeProbe::default();
         p.gpu_base(100.0);
         // 1. Blaettern: Sofortbild nach 20 ms, live nach 100 ms.
-        p.page(0.0);
+        p.page(0.0, LoupeTakt::Slow);
         p.frame(10.0, false, false);
         p.frame(20.0, true, false);
         p.gpu(250.0, false);
         p.frame(100.0, true, true);
         p.frame(116.0, true, true);
         // 2. Blaettern: vorbereitet, sofort live.
-        p.page(2_000.0);
+        p.page(2_000.0, LoupeTakt::Slow);
         p.frame(2_016.0, true, true);
-        // 3. Blaettern im 200-ms-Takt: live kommt nicht mehr.
-        p.page(4_000.0);
+        // 3. Blaettern im 200-ms-Takt: live kommt nicht mehr (zensiert mit
+        // 200 ms = Zeit bis zum naechsten Blaettern).
+        p.page(4_000.0, LoupeTakt::Fast);
         p.frame(4_010.0, true, false);
-        p.page(4_200.0);
+        p.page(4_200.0, LoupeTakt::Fast);
         p.frame(4_216.0, true, true);
         p.gpu(240.0, false);
+        p.end(4_400.0);
         // Zwei Zooms: der erste ist `zoom_first_ms`.
         p.zoom(5_000.0);
         p.zoom_frame(5_100.0, false);
@@ -1312,11 +1407,14 @@ mod tests {
         let mut j = p.finish(&sharp, counters);
         j.images = 20;
         let nah = |a: Option<f64>, b: f64| a.is_some_and(|a| (a - b).abs() < 1e-6);
-        assert_eq!(p.cache_ms, vec![20.0, 16.0, 10.0, 16.0], "{p:?}");
-        assert_eq!(p.live_ms, vec![100.0, 16.0, 16.0], "{p:?}");
-        assert_eq!(p.live_missed, 1);
+        let ms = |v: &[PageSample]| v.iter().map(|s| s.ms).collect::<Vec<_>>();
+        assert_eq!(ms(&p.cache), vec![20.0, 16.0, 10.0, 16.0], "{p:?}");
+        assert_eq!(ms(&p.live), vec![100.0, 16.0, 200.0, 16.0], "{p:?}");
+        assert_eq!(p.live.iter().filter(|s| s.censored).count(), 1);
         assert!(nah(j.loupe_cache_ms_p95, 20.0), "{j:?}");
-        assert!(nah(j.loupe_live_ms_p95, 100.0), "{j:?}");
+        assert!(nah(j.loupe_live_ms_p95, 200.0), "{j:?}");
+        assert!(nah(j.loupe_live_ms_p95_slow, 100.0), "{j:?}");
+        assert!(nah(j.loupe_live_ms_p95_fast, 200.0), "{j:?}");
         assert!(nah(j.zoom_first_ms, 300.0), "{j:?}");
         assert!(nah(j.zoom_tile_ms_p95, 150.0), "{j:?}");
         assert!(nah(j.sharpness_ms_p95, 120.0), "{j:?}");
@@ -1334,10 +1432,12 @@ mod tests {
                 j.samples_cache,
                 j.samples_live,
                 j.live_missed,
+                j.cache_missed,
                 j.samples_zoom
             ),
-            (4, 3, 1, 2)
+            (4, 3, 1, 0, 2)
         );
+        assert!(j.missing_samples().is_empty(), "{j:?}");
         assert_eq!((j.samples_sharpness, j.pan_frames), (2, 2));
         let d = std::env::temp_dir().join(format!("lumen-loupe-diag-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
@@ -1347,6 +1447,10 @@ mod tests {
         for k in [
             "loupe_cache_ms_p95",
             "loupe_live_ms_p95",
+            "loupe_live_ms_p95_slow",
+            "loupe_live_ms_p95_fast",
+            "loupe_cache_ms_p95_slow",
+            "loupe_cache_ms_p95_fast",
             "zoom_tile_ms_p95",
             "zoom_first_ms",
             "sharpness_ms_p95",
@@ -1362,6 +1466,75 @@ mod tests {
         let zurueck: LoupeDiagJson = serde_json::from_value(v).unwrap();
         assert_eq!(zurueck, j);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Abschluss-Review R1 tooling: ein Bild, das erst nach dem Takt live
+    /// wird (Warten auf `Full` vor dem Zoom), zaehlt mit seiner echten Zeit;
+    /// ein vor dem naechsten Blaettern nie gezeigtes bzw. nie live gewordenes
+    /// Bild zaehlt zensiert (Zeit bis zum Weiterblaettern, Untergrenze) und
+    /// verfaellt nicht; 2-s- und 200-ms-Takt getrennt.
+    #[test]
+    fn loupe_zensiert_verpasste_und_trennt_takte() {
+        let mut p = LoupeProbe::default();
+        // 2-s-Takt: live erst nach 2 100 ms (waehrend des Wartens auf Full).
+        p.page(0.0, LoupeTakt::Slow);
+        p.frame(30.0, true, false);
+        p.frame(2_100.0, true, true);
+        // 2-s-Takt: nie live vor dem naechsten Blaettern -> zensiert 2 000.
+        p.page(3_000.0, LoupeTakt::Slow);
+        p.frame(3_020.0, true, false);
+        // 200-ms-Takt: zeigt nichts vor dem naechsten Blaettern.
+        p.page(5_000.0, LoupeTakt::Fast);
+        p.frame(5_100.0, false, false);
+        // Vorbereitet.
+        p.page(5_200.0, LoupeTakt::Fast);
+        p.frame(5_216.0, true, true);
+        // Am Ende noch offen.
+        p.page(5_400.0, LoupeTakt::Fast);
+        p.frame(5_420.0, true, false);
+        p.end(5_600.0);
+        // Nach `end` zaehlt kein Frame mehr.
+        p.frame(5_700.0, true, true);
+        let j = p.finish(&SharpnessDiag::default(), LoupeCounters::default());
+        let nah = |a: Option<f64>, b: f64| a.is_some_and(|a| (a - b).abs() < 1e-6);
+        assert!(nah(j.loupe_live_ms_p95, 2_100.0), "{j:?}");
+        assert!(nah(j.loupe_live_ms_p95_slow, 2_100.0), "{j:?}");
+        assert!(nah(j.loupe_live_ms_p95_fast, 200.0), "{j:?}");
+        assert!(nah(j.loupe_cache_ms_p95, 200.0), "{j:?}");
+        assert!(nah(j.loupe_cache_ms_p95_slow, 30.0), "{j:?}");
+        assert!(nah(j.loupe_cache_ms_p95_fast, 200.0), "{j:?}");
+        // Gemessen (nicht zensiert) bzw. zensiert.
+        assert_eq!((j.samples_live, j.live_missed), (2, 3), "{j:?}");
+        assert_eq!((j.samples_cache, j.cache_missed), (4, 1), "{j:?}");
+    }
+
+    /// Fehlt eine Probe, ist der Bericht unvollstaendig (`run` endet dann
+    /// mit Exit != 0).
+    #[test]
+    fn loupe_fehlende_proben() {
+        let voll = LoupeDiagJson {
+            samples_cache: 3,
+            samples_live: 2,
+            samples_zoom: 5,
+            pan_frames: 100,
+            ..LoupeDiagJson::default()
+        };
+        assert!(voll.missing_samples().is_empty());
+        let j = LoupeDiagJson {
+            samples_live: 0,
+            pan_frames: 0,
+            ..voll.clone()
+        };
+        assert_eq!(j.missing_samples(), vec!["samples_live", "pan_frames"]);
+        assert_eq!(
+            LoupeDiagJson::default().missing_samples(),
+            vec![
+                "samples_cache",
+                "samples_live",
+                "samples_zoom",
+                "pan_frames"
+            ]
+        );
     }
 
     #[test]
