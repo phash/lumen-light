@@ -1,6 +1,6 @@
 # Lumen Desktop · N7 Lupe, Vergleich, 1:1-Zoom, Tasten, lokale Presets, YAML, Batch-Apply
 
-Stand: 2026-12-05, Nachtrag Schärfe-Overlay 2026-12-14, Nachtrag N7-Plan 2026-12-16 (Umsetzung) · Entwurf · Branch `feat/desktop-n7` (ab `main`;
+Stand: 2026-12-05, Nachtrag Schärfe-Overlay 2026-12-14, Nachtrag N7-Plan 2026-12-16 (Umsetzung) · umgesetzt (Nachtrag Umsetzung 2026-12-16) · Branch `feat/desktop-n7` (ab `main`;
 N5, N6 und N8 sind gemergt) · Meilenstein N7 aus `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`
 („Desktop-Spec“, Meilenstein-Tabelle: „Lupe, Vergleich, 1:1-Zoom, Tasten, lokale Presets + 20 Defaults,
 YAML, Batch-Apply“). Grundlagen: N3-Spec `2026-11-30-n3-editor-ui-design.md`, N4-Spec
@@ -1901,7 +1901,7 @@ Widerspruch gilt dieser Nachtrag.
 | `zoom_tile_denoise_ms` | 700 | 350 |
 | `sharpness_ms` | 150 | 95 (über Vorschlag 80) |
 | `sharpness_overlay_ms` (Kanten, warmer Einzelpass nach Vorarbeit) | 1,7 (über Vorschlag 1,5) | 0,8 |
-| `sharpness_tile_ms` | Bericht (Manuel 3b; Spec-Wert 30 passt nicht zur Messung, testbox 53–55 ms) | Bericht |
+| `sharpness_tile_ms` | Bericht (Manuel 3b; Spec-Wert 30 passt nicht zur Messung, testbox 53–66 ms, Ledger Task 18) | Bericht |
 | `batch_apply_1000_ms` (`catalog-batch`) | 1 500 | 600 |
 | `ZOOM_PEAK_MB` (GPU-Delta ab Lupe) | 607 | 607 |
 
