@@ -5,14 +5,14 @@
 # Schritt 6): kein Client mit ROPC, admin-cli-Haertung bei Drift,
 # Offline-Regel (nur lumen-desktop bekommt Offline-Tokens, echter Login per
 # Auth-Code + PKCE, kein ROPC), OTP-Pflicht fuer Admins, kcadm-Logout.
-#   bash deployment/tests/test-kc-realm.sh      (braucht Docker, ~1-2 min)
+#   bash deployment/tests/test-kc-realm.sh      (braucht Docker, ~3-4 min)
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 IMAGE="${KC_TEST_IMAGE:-quay.io/keycloak/keycloak:26.8.1}"
 docker info >/dev/null 2>&1 || { echo "skip docker nicht verfuegbar"; exit 0; }
 cd "$ROOT"
-# shellcheck source=../lib/ops.sh
+# shellcheck source=../lib/ops.sh disable=SC1091 # CI ruft shellcheck ohne -x
 . deployment/lib/ops.sh
 FAIL=0
 eq() { if [ "$2" == "$3" ]; then echo "ok   $1"; else echo "FAIL $1: erwartet [$3], bekommen [$2]"; FAIL=1; fi; }
@@ -55,8 +55,15 @@ eq "offlineSessionIdleTimeout 30 Tage" "$(val offlineSessionIdleTimeout)" 259200
 eq "offlineSessionMaxLifespanEnabled" "$(val offlineSessionMaxLifespanEnabled)" true
 eq "offlineSessionMaxLifespan 90 Tage" "$(val offlineSessionMaxLifespan)" 7776000
 eq "Client lumen-desktop existiert" "$([ -n "$(kc_client_uuid lumen lumen-desktop)" ] && echo ja || echo nein)" ja
-if kc_assert_offline_rule lumen >/dev/null 2>&1; then echo "ok   Import: Offline-Regel und lumen-desktop wie gewollt"
-else echo "FAIL Import: Offline-Regel"; kc_assert_offline_rule lumen || true; FAIL=1; fi
+# Keycloak 26.8 haengt beim Import offline_access an die Realm-Standard-Scopes
+# und an alle eingebauten Clients (account, account-console, admin-cli, ...);
+# per Teil-Realm-JSON nicht abstellbar. Wie in deploy.sh raeumt
+# kc_ensure_offline_rule das direkt nach dem Import auf.
+if kc_assert_offline_rule lumen >/dev/null 2>&1; then echo "info Import allein erfuellt die Offline-Regel"
+else echo "info Import allein: $(kc_assert_offline_rule lumen 2>&1 | head -c 400)"; fi
+if kc_ensure_offline_rule lumen >/dev/null 2>&1 && kc_assert_offline_rule lumen >/dev/null 2>&1; then
+  echo "ok   Import + kc_ensure_offline_rule: Offline-Regel und lumen-desktop wie gewollt"
+else echo "FAIL Import + kc_ensure_offline_rule"; kc_assert_offline_rule lumen || true; FAIL=1; fi
 HPORT="$(docker port "$KC" 8080/tcp | head -1 | sed 's/.*://')"
 BASE="http://127.0.0.1:$HPORT/auth"
 WEB_REDIRECT="https://lumen.mr-development.de/callback"
@@ -69,22 +76,30 @@ flow() { python3 "$HERE/kc_flow.py" login "$BASE" lumen "$1" "$2" desk@test.inva
 no_offline() { # Label Ergebnis: alles ausser typ=Offline ist richtig
   case "$2" in typ=Offline|"") echo "FAIL $1: [$2]"; FAIL=1;; *) echo "ok   $1 ($2)";; esac
 }
+ACCOUNT_REDIRECT="$BASE/realms/lumen/account/"
 check_tokens() { # Suffix
   eq "lumen-frontend ohne offline_access: normaler Refresh-Token$1" \
     "$(flow lumen-frontend "$WEB_REDIRECT" "openid")" "typ=Refresh"
-  no_offline "lumen-frontend bekommt kein Offline-Token$1" \
-    "$(flow lumen-frontend "$WEB_REDIRECT" "openid offline_access")"
+  eq "lumen-frontend bekommt kein Offline-Token$1" \
+    "$(flow lumen-frontend "$WEB_REDIRECT" "openid offline_access")" "error=invalid_scope"
+  eq "account-console ohne offline_access: normaler Refresh-Token$1" \
+    "$(flow account-console "$ACCOUNT_REDIRECT" "openid")" "typ=Refresh"
+  no_offline "account-console bekommt kein Offline-Token$1" \
+    "$(flow account-console "$ACCOUNT_REDIRECT" "openid offline_access")"
   eq "lumen-desktop bekommt Offline-Token$1" \
     "$(flow lumen-desktop "$APP_REDIRECT" "openid offline_access")" "typ=Offline"
 }
 check_tokens ""
 
 # Drift wie Prod vor N9: lumen-desktop fehlt, offline_access nicht in den
-# Default-Rollen, lumen-frontend hat den optionalen Scope offline_access.
+# Default-Rollen, lumen-frontend, account-console und die Realm-Standard-Scopes
+# haben den optionalen Scope offline_access.
 "${KCADM[@]}" delete "clients/$(kc_client_uuid lumen lumen-desktop)" -r lumen </dev/null
 "${KCADM[@]}" remove-roles -r lumen --rname default-roles-lumen --rolename offline_access </dev/null
 OSID="$(kc_scope_uuid lumen offline_access)"
 "${KCADM[@]}" update "clients/$(kc_client_uuid lumen lumen-frontend)/optional-client-scopes/$OSID" -r lumen </dev/null
+"${KCADM[@]}" update "clients/$(kc_client_uuid lumen account-console)/optional-client-scopes/$OSID" -r lumen </dev/null
+"${KCADM[@]}" update "realms/lumen/default-optional-client-scopes/$OSID" </dev/null
 if kc_assert_offline_rule lumen >/dev/null 2>&1; then echo "FAIL Drift: Offline-Regel haette anschlagen muessen"; FAIL=1
 else echo "ok   Drift: Offline-Regel schlaegt an"; fi
 kc_ensure_desktop_client lumen >/dev/null
@@ -92,10 +107,11 @@ kc_ensure_offline_rule lumen >/dev/null
 if kc_assert_offline_rule lumen >/dev/null 2>&1; then echo "ok   nach kc_ensure_*: Offline-Regel erfuellt (Neuanlage)"
 else echo "FAIL nach kc_ensure_*: Offline-Regel"; kc_assert_offline_rule lumen || true; FAIL=1; fi
 check_tokens " (nach Neuanlage)"
-# Drift am bestehenden Client: ROPC an, PKCE weg, Audience-Mapper weg, Scope weg.
+# Drift am bestehenden Client: ROPC an, PKCE weg, Device-Grant an, Audience-Mapper weg, Scope weg.
 DCID="$(kc_client_uuid lumen lumen-desktop)"
 "${KCADM[@]}" update "clients/$DCID" -r lumen -s directAccessGrantsEnabled=true \
-  -s 'attributes."pkce.code.challenge.method"=' </dev/null
+  -s 'attributes."pkce.code.challenge.method"=' \
+  -s 'attributes."oauth2.device.authorization.grant.enabled"=true' </dev/null
 DMID="$("${KCADM[@]}" get "clients/$DCID/protocol-mappers/models" -r lumen </dev/null \
   | python3 -c "import json,sys;print(next(m['id'] for m in json.load(sys.stdin) if m['name']=='audience-lumen-api'))")"
 "${KCADM[@]}" delete "clients/$DCID/protocol-mappers/models/$DMID" -r lumen </dev/null
@@ -235,4 +251,4 @@ rm -f "$KC_HTTP_LOG"
 if "${KCADM[@]}" get realms/lumen </dev/null >/dev/null 2>&1; then echo "FAIL kcadm nach Logout noch angemeldet"; FAIL=1
 else echo "ok   kcadm nach Logout abgemeldet"; fi
 
-[ "$FAIL" = 0 ] && echo "ALLE TESTS OK" || { echo "TESTS FEHLGESCHLAGEN"; exit 1; }
+if [ "$FAIL" = 0 ]; then echo "ALLE TESTS OK"; else echo "TESTS FEHLGESCHLAGEN"; exit 1; fi

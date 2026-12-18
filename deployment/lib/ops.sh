@@ -126,7 +126,7 @@ cron_has() {
 cron_has_system() {
   local f line
   for f in "${LUMEN_CRON_D_DIR:-/etc/cron.d}"/* "${LUMEN_SYSTEM_CRONTAB:-/etc/crontab}"; do
-    [ -f "$f" ] && [ -r "$f" ] || continue
+    if [ ! -f "$f" ] || [ ! -r "$f" ]; then continue; fi
     if [ "$f" != "${LUMEN_SYSTEM_CRONTAB:-/etc/crontab}" ]; then
       [[ "${f##*/}" =~ ^[A-Za-z0-9_-]+$ ]] || continue
     fi
@@ -355,8 +355,9 @@ kc_assert_no_ropc() {
 #   kc_scope_uuid REALM NAME          UUID eines Client-Scopes (leer = fehlt)
 #   kc_ensure_desktop_client [REALM]  lumen-desktop anlegen oder angleichen
 #   kc_ensure_offline_rule [REALM]    offline_access in default-roles-REALM,
-#                                     Scope offline_access weg von lumen-frontend,
-#                                     danach kc_assert_offline_rule
+#                                     Client-Scope offline_access weg von jedem
+#                                     Client ausser lumen-desktop und aus den
+#                                     Realm-Standard-Scopes, danach Assert
 #   kc_assert_offline_rule [REALM]    Exit 1 bei jeder Abweichung
 # Sollwerte aus der Prod-Realm-JSON (REALM_JSON ueberschreibbar).
 KC_DESKTOP_KEYS=(clientId name description enabled publicClient standardFlowEnabled implicitFlowEnabled
@@ -414,38 +415,59 @@ kc_ensure_desktop_client() {
 }
 
 kc_ensure_offline_rule() {
-  local realm="${1:-lumen}" fid sid kind
+  local realm="${1:-lumen}" sid kind cid
   # Rolle offline_access in den Default-Rollen, sonst bekommt niemand ein
-  # Offline-Token (auch lumen-desktop nicht).
+  # Offline-Token (auch lumen-desktop nicht). Wer eines bekommt, entscheidet
+  # allein der Client-Scope offline_access: nur lumen-desktop hat ihn.
   "${KCADM[@]}" add-roles -r "$realm" --rname "default-roles-$realm" --rolename offline_access </dev/null
-  fid="$(kc_client_uuid "$realm" lumen-frontend)"
-  [ -n "$fid" ] || { echo "FEHLER: Client lumen-frontend nicht gefunden" >&2; return 1; }
   sid="$(kc_scope_uuid "$realm" offline_access)"
   [ -n "$sid" ] || { echo "FEHLER: Client-Scope offline_access fehlt im Realm $realm" >&2; return 1; }
-  for kind in optional default; do
-    if _kc_client_scope_ids "$realm" "$fid" "$kind" | grep -qx -- "$sid"; then
-      "${KCADM[@]}" delete "clients/$fid/$kind-client-scopes/$sid" -r "$realm" </dev/null
-      echo "   lumen-frontend: Client-Scope offline_access ($kind) entfernt"
+  # Realm-Standard-Scopes: sonst erbt jeder kuenftig angelegte Client den Scope.
+  for kind in default-optional default-default; do
+    if "${KCADM[@]}" get "realms/$realm/$kind-client-scopes" </dev/null \
+         | python3 -c 'import json,sys;sys.exit(0 if any(s["id"]==sys.argv[1] for s in json.load(sys.stdin)) else 1)' "$sid"; then
+      "${KCADM[@]}" delete "realms/$realm/$kind-client-scopes/$sid" </dev/null
+      echo "   Realm $realm: offline_access aus $kind-client-scopes entfernt"
+    fi
+  done
+  # Jeder Client ausser lumen-desktop (auch account-console, account,
+  # security-admin-console, admin-cli, lumen-frontend): Scope weg. Bearer-only
+  # Clients (realm-management, broker) stellen keine Tokens aus; KC verbietet
+  # Aenderungen an realm-management (403) -> ausgenommen.
+  "${KCADM[@]}" get clients -r "$realm" --fields id,clientId,bearerOnly,defaultClientScopes,optionalClientScopes </dev/null \
+    | python3 -c '
+import json, sys
+for c in json.load(sys.stdin):
+    if c["clientId"] == "lumen-desktop" or c.get("bearerOnly", False):
+        continue
+    for kind, key in (("default", "defaultClientScopes"), ("optional", "optionalClientScopes")):
+        if "offline_access" in (c.get(key) or []):
+            print(c["id"], kind, c["clientId"])
+' | while read -r cid kind name; do
+    if "${KCADM[@]}" delete "clients/$cid/$kind-client-scopes/$sid" -r "$realm" </dev/null; then
+      echo "   $name: Client-Scope offline_access ($kind) entfernt"
+    else
+      echo "FEHLER: $name: Client-Scope offline_access ($kind) nicht entfernbar" >&2
     fi
   done
   kc_assert_offline_rule "$realm"
 }
 
 kc_assert_offline_rule() {
-  local realm="${1:-lumen}" fid did
-  fid="$(kc_client_uuid "$realm" lumen-frontend)"
+  local realm="${1:-lumen}" did
   did="$(kc_client_uuid "$realm" lumen-desktop)"
   KC_A_REALM="$("${KCADM[@]}" get "realms/$realm" </dev/null)" \
   KC_A_ROLES="$("${KCADM[@]}" get "roles/default-roles-$realm/composites/realm" -r "$realm" </dev/null)" \
-  KC_A_FD="$([ -n "$fid" ] && "${KCADM[@]}" get "clients/$fid/default-client-scopes" -r "$realm" </dev/null || echo null)" \
-  KC_A_FO="$([ -n "$fid" ] && "${KCADM[@]}" get "clients/$fid/optional-client-scopes" -r "$realm" </dev/null || echo null)" \
-  KC_A_D="$([ -n "$did" ] && "${KCADM[@]}" get "clients/$did" -r "$realm" </dev/null || echo null)" \
-  KC_A_DD="$([ -n "$did" ] && "${KCADM[@]}" get "clients/$did/default-client-scopes" -r "$realm" </dev/null || echo null)" \
-  KC_A_DO="$([ -n "$did" ] && "${KCADM[@]}" get "clients/$did/optional-client-scopes" -r "$realm" </dev/null || echo null)" \
+  KC_A_RDD="$("${KCADM[@]}" get "realms/$realm/default-default-client-scopes" </dev/null)" \
+  KC_A_RDO="$("${KCADM[@]}" get "realms/$realm/default-optional-client-scopes" </dev/null)" \
+  KC_A_CLIENTS="$("${KCADM[@]}" get clients -r "$realm" --fields id,clientId,bearerOnly,defaultClientScopes,optionalClientScopes </dev/null)" \
+  KC_A_D="$(if [ -n "$did" ]; then "${KCADM[@]}" get "clients/$did" -r "$realm" </dev/null; else echo null; fi)" \
+  KC_A_DD="$(if [ -n "$did" ]; then "${KCADM[@]}" get "clients/$did/default-client-scopes" -r "$realm" </dev/null; else echo null; fi)" \
+  KC_A_DO="$(if [ -n "$did" ]; then "${KCADM[@]}" get "clients/$did/optional-client-scopes" -r "$realm" </dev/null; else echo null; fi)" \
   python3 - "${REALM_JSON:-infra/keycloak/lumen-realm.prod.json}" <<'PY'
 import json, os, sys
 want = json.load(open(sys.argv[1]))
-g = {k: json.loads(os.environ["KC_A_" + k]) for k in ("REALM", "ROLES", "FD", "FO", "D", "DD", "DO")}
+g = {k: json.loads(os.environ["KC_A_" + k]) for k in ("REALM", "ROLES", "RDD", "RDO", "CLIENTS", "D", "DD", "DO")}
 names = lambda xs: {x["name"] for x in (xs or [])}
 bad = []
 for k in ("offlineSessionIdleTimeout", "offlineSessionMaxLifespanEnabled", "offlineSessionMaxLifespan"):
@@ -453,10 +475,19 @@ for k in ("offlineSessionIdleTimeout", "offlineSessionMaxLifespanEnabled", "offl
         bad.append("Realm %s=%r (soll %r)" % (k, g["REALM"].get(k), want[k]))
 if "offline_access" not in names(g["ROLES"]):
     bad.append("offline_access fehlt in den Default-Rollen")
-if g["FD"] is None:
+if "offline_access" in names(g["RDD"]) | names(g["RDO"]):
+    bad.append("offline_access in den Realm-Standard-Client-Scopes")
+ids = [c.get("clientId") for c in g["CLIENTS"]]
+if "lumen-frontend" not in ids:
     bad.append("lumen-frontend fehlt")
-elif "offline_access" in names(g["FD"]) | names(g["FO"]):
-    bad.append("lumen-frontend hat den Client-Scope offline_access")
+for c in g["CLIENTS"]:
+    if "defaultClientScopes" not in c or "optionalClientScopes" not in c:
+        bad.append("%s: Scope-Listen nicht lesbar" % c.get("clientId"))
+        continue
+    if c.get("bearerOnly", False):
+        continue  # stellt keine Tokens aus
+    if c["clientId"] != "lumen-desktop" and "offline_access" in c["defaultClientScopes"] + c["optionalClientScopes"]:
+        bad.append("%s hat den Client-Scope offline_access" % c["clientId"])
 d = g["D"]
 if d is None:
     bad.append("lumen-desktop fehlt")
@@ -466,8 +497,13 @@ else:
     must = {"enabled": True, "publicClient": True, "standardFlowEnabled": True, "implicitFlowEnabled": False,
             "directAccessGrantsEnabled": False, "serviceAccountsEnabled": False, "bearerOnly": False}
     bad += ["lumen-desktop %s=%r" % (k, d.get(k)) for k, v in must.items() if d.get(k, False) != v]
-    if (d.get("attributes") or {}).get("pkce.code.challenge.method") != "S256":
+    attrs = d.get("attributes") or {}
+    if attrs.get("pkce.code.challenge.method") != "S256":
         bad.append("lumen-desktop ohne PKCE S256")
+    for k in ("oauth2.device.authorization.grant.enabled", "standard.token.exchange.enabled",
+              "oidc.ciba.grant.enabled"):
+        if attrs.get(k) == "true":
+            bad.append("lumen-desktop %s=true" % k)
     if sorted(d.get("redirectUris") or []) != sorted(wd["redirectUris"]):
         bad.append("lumen-desktop redirectUris=%r" % d.get("redirectUris"))
     if d.get("webOrigins"):
@@ -483,7 +519,8 @@ else:
         bad.append("lumen-desktop hat offline_access als Default-Scope")
 if bad:
     sys.exit("FEHLER: Offline-Regel/lumen-desktop weicht ab: " + "; ".join(bad))
-print("   Offline-Regel ok: offline_access nur ueber lumen-desktop (PKCE S256, kein ROPC)")
+print("   Offline-Regel ok: Client-Scope offline_access nur an lumen-desktop (PKCE S256, kein ROPC),"
+      " nicht in den Realm-Standard-Scopes")
 PY
 }
 

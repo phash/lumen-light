@@ -85,4 +85,4 @@ PY
 )"
 eq "ROPC mit lumen-desktop -> unauthorized_client" "$ROPC" unauthorized_client
 
-[ "$FAIL" = 0 ] && echo "ALLE TESTS OK" || { echo "TESTS FEHLGESCHLAGEN"; exit 1; }
+if [ "$FAIL" = 0 ]; then echo "ALLE TESTS OK"; else echo "TESTS FEHLGESCHLAGEN"; exit 1; fi

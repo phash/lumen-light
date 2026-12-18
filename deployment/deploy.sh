@@ -22,9 +22,9 @@ export COMPOSE_PROJECT_NAME=lumen
 COMPOSE=(docker compose -f deployment/docker-compose.prod.yml --env-file deployment/.env)
 
 cd "$REPO_DIR"
-# shellcheck source=lib/env.sh
+# shellcheck source=lib/env.sh disable=SC1091 # CI ruft shellcheck ohne -x
 . deployment/lib/env.sh
-# shellcheck source=lib/ops.sh
+# shellcheck source=lib/ops.sh disable=SC1091 # CI ruft shellcheck ohne -x
 . deployment/lib/ops.sh
 
 # Aufraeumen bei jedem Ende (auch Abbruch): Temp-Dateien der MinIO-Migration,
