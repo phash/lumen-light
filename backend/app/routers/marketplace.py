@@ -1,11 +1,13 @@
-"""Preset-Marketplace-Endpunkte (F1).
+"""Preset-Marketplace-Endpunkte (F1, N9).
 
 Sicherheitsmodell:
-- Browsen (list + detail) ist OEFFENTLICH (kein current_user) — fuer SEO
-  und damit Interessenten Presets ohne Account ansehen koennen. Die
-  Responses enthalten keine user-spezifischen Felder.
-- Report braucht einen authentifizierten User (current_user) und ist
-  ratelimitiert.
+- Browsen (list + detail + Vorschau + Download) ist OEFFENTLICH (kein
+  current_user) — fuer SEO und damit Interessenten Presets ohne Account
+  ansehen koennen. Die Responses enthalten keine user-spezifischen Felder.
+- Veroeffentlichen (Multipart aus der App), Zurueckziehen und Melden
+  brauchen einen authentifizierten User (current_user) und sind
+  ratelimitiert (je Konto ueber alle Presets, Ruling R3).
+- Fehler der Schreib-Endpunkte: {"detail": {"code", "message"}}.
 - Auto-Hide bei report_count >= 3 setzt das Preset still auf status
   'hidden' und sperrt den Creator fuer weitere Veroeffentlichungen
   (users.publish_blocked_until, app/moderation.py) — Creator-Nachricht
@@ -13,30 +15,44 @@ Sicherheitsmodell:
 """
 import base64
 import binascii
+import hashlib
+import json
 import logging
 from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from fastapi.concurrency import run_in_threadpool
+from pydantic import ValidationError
 from sqlalchemy import desc, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.datastructures import UploadFile
 
-from app import downloads
+from app import downloads, previews
 from app.auth import current_user
 from app.config import settings
 from app.database import get_db
-from app.moderation import REPORT_AUTOHIDE_THRESHOLD, block_publishing
+from app.moderation import (
+    REPORT_AUTOHIDE_THRESHOLD,
+    block_publishing,
+    is_auto_hidden,
+    may_publish,
+    pin_publish_block,
+)
 from app.models import Preset, PresetPreview, PresetReport, User
 from app.rate_limit import limiter
 from app.schemas import (
+    KNOWN_GROUP_KEYS,
     AuthorOut,
     MarketplaceDownloadOut,
     MarketplaceListOut,
     MarketplacePresetOut,
     PresetGenre,
     PresetReportIn,
+    PublishIn,
 )
+from app.wire import PRESET_SCHEMA_VERSION
 
 
 logger = logging.getLogger(__name__)
@@ -224,7 +240,8 @@ async def download_marketplace_preset(
     "/presets/{preset_id}/report",
     status_code=status.HTTP_204_NO_CONTENT,
 )
-@limiter.limit("5/hour")
+# Je Konto ueber alle Presets (scope statt URL, Ruling R3).
+@limiter.shared_limit("5/hour", scope="mp-report")
 async def report_marketplace_preset(
     request: Request,
     preset_id: UUID,
@@ -286,3 +303,185 @@ async def report_marketplace_preset(
             "preset %s auto-hidden after %d reports", locked.id, count
         )
     await db.commit()
+
+
+# ----- Veroeffentlichen und Zurueckziehen (N9) -----
+
+JPEG_MAGIC = b"\xff\xd8\xff"
+# Name eindeutig je Konto unter public + hidden (Index
+# uq_presets_user_name_active). Texte = schemas/fixtures/marketplace.
+NAME_TAKEN = ("name_taken", "Du hast schon ein Preset mit diesem Namen.")
+SCHEMA_TOO_NEW = ("schema_too_new", "Der Server kennt dieses Preset-Format noch nicht.")
+HANDLE_REQUIRED = ("handle_required", "Lege zuerst einen Namen für den Marketplace fest.")
+PUBLISH_BLOCKED = (
+    "publish_blocked",
+    "Eines deiner Presets wurde wegen Meldungen zurückgezogen — "
+    "bis zur Klärung kannst du keine Presets veröffentlichen.",
+)
+
+
+def _error(status_code: int, code: str, message: str) -> HTTPException:
+    return HTTPException(status_code=status_code, detail={"code": code, "message": message})
+
+
+async def _part_bytes(value: object) -> bytes | None:
+    if isinstance(value, UploadFile):
+        return await value.read()
+    if isinstance(value, str):
+        return value.encode("utf-8")
+    return None
+
+
+def _parse_publish(raw: bytes) -> PublishIn:
+    """Teil `preset` pruefen: erst die Schema-Version (ein neueres Format darf
+    unbekannte Felder tragen), dann Version 1 ueber die Pydantic-Modelle."""
+    invalid = (422, "invalid_preset", "Preset ungültig.")
+    try:
+        data = json.loads(raw)
+    except (ValueError, UnicodeDecodeError):
+        raise _error(*invalid)
+    if not isinstance(data, dict):
+        raise _error(*invalid)
+    version = data.get("schemaVersion", data.get("schema_version"))
+    if isinstance(version, int) and not isinstance(version, bool) and version > PRESET_SCHEMA_VERSION:
+        raise _error(422, *SCHEMA_TOO_NEW)
+    try:
+        payload = PublishIn.model_validate(data)
+    except ValidationError as exc:
+        first = exc.errors()[0]
+        where = ".".join(str(x) for x in first.get("loc", ()))
+        raise _error(422, "invalid_preset", f"Preset ungültig: {where}.")
+    unknown = [g for g in payload.groups if g not in KNOWN_GROUP_KEYS]
+    if unknown:
+        raise _error(422, "unknown_group", f"Unbekannte Gruppe: {unknown[0]}.")
+    return payload
+
+
+async def _lock_user(db: AsyncSession, user: User) -> None:
+    """User-Zeile sperren: Kontingent- und Namenspruefung race-frei."""
+    await db.execute(select(User.id).where(User.id == user.id).with_for_update())
+
+
+async def _check_quota_and_name(db: AsyncSession, user: User, name: str) -> None:
+    active = (Preset.user_id == user.id, Preset.status.in_(("public", "hidden")))
+    count = (
+        await db.execute(select(func.count()).select_from(Preset).where(*active))
+    ).scalar_one()
+    if count >= settings.max_user_presets:
+        raise _error(
+            409,
+            "quota_exceeded",
+            f"Maximale Anzahl veröffentlichter Presets ({settings.max_user_presets}) "
+            "erreicht — ziehe nicht mehr benötigte Presets zurück.",
+        )
+    taken = (
+        await db.execute(select(Preset.id).where(*active, Preset.name == name).limit(1))
+    ).scalar_one_or_none()
+    if taken is not None:
+        raise _error(409, *NAME_TAKEN)
+
+
+@router.post(
+    "/presets",
+    response_model=MarketplacePresetOut,
+    status_code=status.HTTP_201_CREATED,
+)
+# 10 je Stunde und Konto (Schluessel = verifizierter sub, sonst IP).
+@limiter.shared_limit("10/hour", scope="mp-publish")
+async def publish_marketplace_preset(
+    request: Request,
+    user: User = Depends(current_user),
+    db: AsyncSession = Depends(get_db),
+) -> MarketplacePresetOut:
+    """Veroeffentlichen aus der App: Multipart mit Teil `preset` (JSON,
+    PublishIn) und Teil `preview` (JPEG). Die Vorschau wird nur im
+    Dekodier-Subprozess neu kodiert (max. 1600 px, ohne Metadaten) und in
+    derselben Transaktion wie das Preset gespeichert."""
+    if not user.handle:
+        raise _error(422, *HANDLE_REQUIRED)
+    if not await may_publish(db, user):
+        raise _error(403, *PUBLISH_BLOCKED)
+
+    try:
+        form = await request.form(max_files=2, max_fields=2)
+    except Exception:  # noqa: BLE001 — kaputter Multipart-Body
+        raise _error(422, "invalid_preset", "Anfrage ungültig.")
+    raw_preset = await _part_bytes(form.get("preset"))
+    raw_preview = await _part_bytes(form.get("preview"))
+    if raw_preset is None or raw_preview is None:
+        raise _error(422, "invalid_preset", "Teil „preset“ oder „preview“ fehlt.")
+    payload = _parse_publish(raw_preset)
+    if not raw_preview.startswith(JPEG_MAGIC):
+        raise _error(415, "preview_not_jpeg", "Das Vorschaubild muss ein JPEG sein.")
+
+    # Billige Pruefungen vor dem teuren Neu-Kodieren; nach dem Kodieren unter
+    # Zeilensperre noch einmal (parallele Requests).
+    await _check_quota_and_name(db, user, payload.name)
+    try:
+        jpeg, width, height = await run_in_threadpool(previews.build_preview, raw_preview)
+    except previews.PreviewBusy:
+        raise _error(503, "preview_busy", previews.BUSY_PREVIEW_DETAIL)
+    except previews.PreviewError:
+        raise _error(422, "preview_invalid", previews.INVALID_PREVIEW_DETAIL)
+
+    await _lock_user(db, user)
+    await _check_quota_and_name(db, user, payload.name)
+    preset = Preset(
+        user_id=user.id,
+        name=payload.name,
+        status="public",
+        genre=payload.genre,
+        description=payload.description,
+        # Nur gesendete Felder speichern: der Download liefert den Body so
+        # zurueck, wie die App ihn geschickt hat (validiert, camelCase).
+        body=payload.body.model_dump(mode="json", by_alias=True, exclude_unset=True),
+        schema_version=payload.schema_version,
+        groups=list(dict.fromkeys(payload.groups)),
+        published_at=datetime.now(timezone.utc),
+    )
+    db.add(preset)
+    try:
+        await db.flush()
+        sha = hashlib.sha256(jpeg).digest()
+        db.add(
+            PresetPreview(
+                preset_id=preset.id, jpeg=jpeg, sha256=sha, width=width, height=height
+            )
+        )
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        raise _error(409, *NAME_TAKEN)
+    await db.refresh(preset)
+    return _to_out(preset, user.handle, sha)
+
+
+@router.delete("/presets/{preset_id}", status_code=status.HTTP_204_NO_CONTENT)
+@limiter.limit("60/minute")
+async def withdraw_marketplace_preset(
+    request: Request,
+    preset_id: UUID,
+    user: User = Depends(current_user),
+    db: AsyncSession = Depends(get_db),
+) -> None:
+    """Zurueckziehen (endgueltig, status 'withdrawn'). Geht aus public und
+    hidden. Aus einem auto-versteckten Preset wird die laufende Sperre zur
+    Untergrenze (pin_publish_block): verstecken -> zurueckziehen -> neu
+    veroeffentlichen umgeht keine Meldungen. Wiederholtes Zurueckziehen
+    ist ein No-op (204)."""
+    preset = (
+        await db.execute(
+            select(Preset)
+            .where(Preset.id == preset_id, Preset.user_id == user.id)
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    if preset is None:
+        raise _error(404, "not_found", "Preset nicht gefunden.")
+    if preset.status == "withdrawn":
+        return None
+    if is_auto_hidden(preset):
+        await pin_publish_block(db, user.id)
+    preset.status = "withdrawn"
+    await db.commit()
+    return None

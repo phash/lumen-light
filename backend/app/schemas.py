@@ -267,6 +267,57 @@ PresetGenre = Literal[
 ]
 
 
+# Gruppenschluessel der Edit-Gruppen (Quelle edit-groups.json, Test
+# test_groups_konstante_gleich_edit_groups_json haelt den Gleichstand).
+# Das Backend-Image braucht die JSON dadurch nicht.
+KNOWN_GROUP_KEYS: tuple[str, ...] = (
+    "tone", "color", "hsl", "curve", "detail", "masks", "crop", "lens",
+)
+PRESET_DESCRIPTION_MIN = 10
+PRESET_DESCRIPTION_MAX = 500
+
+
+class PresetBodyIn(BaseModel):
+    """PresetBody der App (lumen_core::presets::PresetBody), Schema-Version 1."""
+    model_config = CAMEL_BASE_CONFIG
+    adjustments: Adjustments
+    masks: list[MaskData] = Field(default_factory=list, max_length=MAX_TOTAL_MASKS)
+    geometry: PresetGeometry | None = None
+
+    @model_validator(mode="after")
+    def _check_mask_caps(self) -> Self:
+        n_lin = sum(1 for m in self.masks if m.type == "linear")
+        n_rad = sum(1 for m in self.masks if m.type == "radial")
+        if n_lin > MAX_LINEAR_MASKS:
+            raise ValueError(f"max {MAX_LINEAR_MASKS} lineare Masken pro Preset (got {n_lin})")
+        if n_rad > MAX_RADIAL_MASKS:
+            raise ValueError(f"max {MAX_RADIAL_MASKS} radiale Masken pro Preset (got {n_rad})")
+        return self
+
+
+class PublishIn(BaseModel):
+    """Multipart-Teil `preset` von POST /marketplace/presets."""
+    model_config = CAMEL_BASE_CONFIG
+    name: str = Field(min_length=1, max_length=80)
+    genre: PresetGenre
+    description: str = Field(max_length=PRESET_DESCRIPTION_MAX)
+    schema_version: int = Field(ge=1)
+    groups: list[str] = Field(default_factory=list, max_length=len(KNOWN_GROUP_KEYS))
+    body: PresetBodyIn
+
+    @model_validator(mode="after")
+    def _check_texts(self) -> Self:
+        self.name = self.name.strip()
+        if not self.name:
+            raise ValueError("Name darf nicht leer sein")
+        self.description = self.description.strip()
+        if len(self.description) < PRESET_DESCRIPTION_MIN:
+            raise ValueError(
+                f"Beschreibung braucht mindestens {PRESET_DESCRIPTION_MIN} Zeichen"
+            )
+        return self
+
+
 class PresetOut(BaseModel):
     """Eigenes Marketplace-Preset (Konto-Sicht, z. B. /me/published-presets).
     body = PresetBody der App (adjustments, masks, geometry)."""
@@ -391,12 +442,17 @@ class AdminUserPatchIn(BaseModel):
 
 
 class AdminStatsOut(BaseModel):
-    """Globale Counts fuer das Admin-Dashboard."""
+    """Globale Counts fuer das Admin-Dashboard. preset_count ohne
+    zurueckgezogene Presets (public + hidden), presets_by_status mit allen
+    drei Status; Meldungen auf zurueckgezogenen Presets gelten als erledigt."""
     model_config = CAMEL_BASE_CONFIG
     user_count: int
     user_disabled_count: int
     preset_count: int
     preset_published_count: int
+    presets_by_status: dict[PresetStatus, int]
+    downloads_total: int
+    downloads_today: int
     report_open_count: int
 
 

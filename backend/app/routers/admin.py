@@ -5,7 +5,8 @@ Endpunkte:
 - PATCH  /admin/users/{id}         — is_disabled toggle
 - GET    /admin/stats              — globale Counts
 - GET    /admin/presets/reported   — gemeldete/auto-versteckte Presets
-- POST   /admin/presets/{id}/clear-reports — Meldungen verwerfen (Restore)
+- POST   /admin/presets/{id}/clear-reports — Meldungen verwerfen, hidden
+  wieder public (Freigeben); zurueckgezogene Presets nie (409)
 
 Auth: alle Endpoints brauchen die `admin`-Realm-Rolle (siehe
 `app.auth.current_admin`). Self-Disable ist erlaubt, aber nicht
@@ -14,6 +15,7 @@ naechsten /me sofort.
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
@@ -23,7 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.auth import current_admin
 from app.database import get_db
 from app.moderation import is_auto_hidden, release_publish_block
-from app.models import Preset, PresetReport, User
+from app.models import Preset, PresetDownload, PresetReport, User
 from app.schemas import (
     AdminReportedPresetOut,
     AdminReportOut,
@@ -35,6 +37,10 @@ from app.schemas import (
 
 
 router = APIRouter()
+
+# Zaehlende Status: zurueckgezogene Presets sind fuer Kontingent, Zaehler und
+# Moderation erledigt.
+ACTIVE_STATUSES = ("public", "hidden")
 
 
 # Pagination der Admin-Listen (Audit 2026-11-28): Gesamtzahl im Header
@@ -60,7 +66,7 @@ async def list_users(
     # performant genug.
     preset_count = (
         select(func.count(Preset.id))
-        .where(Preset.user_id == User.id)
+        .where(Preset.user_id == User.id, Preset.status.in_(ACTIVE_STATUSES))
         .correlate(User)
         .scalar_subquery()
     )
@@ -134,7 +140,10 @@ async def patch_user(
         "preset": int(
             (
                 await db.execute(
-                    select(func.count(Preset.id)).where(Preset.user_id == user.id)
+                    select(func.count(Preset.id)).where(
+                        Preset.user_id == user.id,
+                        Preset.status.in_(ACTIVE_STATUSES),
+                    )
                 )
             ).scalar_one()
         ),
@@ -171,23 +180,37 @@ async def get_stats(
     user_disabled = (
         await db.execute(select(func.count(User.id)).where(User.is_disabled.is_(True)))
     ).scalar_one()
-    preset_total = (
-        await db.execute(select(func.count(Preset.id)))
+    by_status = {"public": 0, "hidden": 0, "withdrawn": 0}
+    for st, n in (
+        await db.execute(select(Preset.status, func.count(Preset.id)).group_by(Preset.status))
+    ).all():
+        by_status[st] = int(n)
+    downloads_total = (
+        await db.execute(select(func.coalesce(func.sum(Preset.download_count), 0)))
     ).scalar_one()
-    preset_published = (
+    downloads_today = (
         await db.execute(
-            select(func.count(Preset.id)).where(Preset.status == "public")
+            select(func.count())
+            .select_from(PresetDownload)
+            .where(PresetDownload.day == datetime.now(timezone.utc).date())
         )
     ).scalar_one()
     report_open = (
-        await db.execute(select(func.count(PresetReport.id)))
+        await db.execute(
+            select(func.count(PresetReport.id))
+            .join(Preset, Preset.id == PresetReport.preset_id)
+            .where(Preset.status.in_(ACTIVE_STATUSES))
+        )
     ).scalar_one()
 
     return AdminStatsOut(
         user_count=int(user_total),
         user_disabled_count=int(user_disabled),
-        preset_count=int(preset_total),
-        preset_published_count=int(preset_published),
+        preset_count=by_status["public"] + by_status["hidden"],
+        preset_published_count=by_status["public"],
+        presets_by_status=by_status,
+        downloads_total=int(downloads_total),
+        downloads_today=int(downloads_today),
         report_open_count=int(report_open),
     )
 
@@ -200,14 +223,15 @@ async def list_reported_presets(
     _admin: User = Depends(current_admin),
     db: AsyncSession = Depends(get_db),
 ) -> list[AdminReportedPresetOut]:
-    """Alle Presets mit mindestens einer Meldung — inkl. der per Auto-Hide
-    per Auto-Hide versteckten (status 'hidden'). Grundlage fuer die Restore-Entscheidung.
-    Meldungen ohne Reporter-Identitaet (nur Grund + Zeitpunkt)."""
+    """Alle nicht zurueckgezogenen Presets mit mindestens einer Meldung —
+    inkl. der per Auto-Hide versteckten (status 'hidden'). Grundlage fuer
+    die Freigabe-Entscheidung. Meldungen auf zurueckgezogenen Presets gelten
+    als erledigt. Ohne Reporter-Identitaet (nur Grund + Zeitpunkt)."""
     rows = (
         await db.execute(
             select(Preset, User.email, User.is_disabled)
             .join(User, User.id == Preset.user_id)
-            .where(Preset.report_count > 0)
+            .where(Preset.report_count > 0, Preset.status.in_(ACTIVE_STATUSES))
             .order_by(desc(Preset.report_count), desc(Preset.updated_at))
             .limit(200)
         )
@@ -249,12 +273,12 @@ async def clear_preset_reports(
     _admin: User = Depends(current_admin),
     db: AsyncSession = Depends(get_db),
 ) -> PresetOut:
-    """Meldungen eines (faelschlich) gemeldeten Presets verwerfen und
-    report_count auf 0 setzen. Der Status bleibt unveraendert. War das Preset
+    """Freigeben: Meldungen eines (faelschlich) gemeldeten Presets verwerfen,
+    report_count auf 0 und ein verstecktes Preset wieder 'public'. War es
     auto-versteckt, wird die Publish-Sperre des Creators aufgehoben, sofern
     kein weiteres seiner Presets auto-versteckt ist — hoechstens bis zur
     Untergrenze aus zurueckgezogenen auto-versteckten Presets
-    (publish_block_floor)."""
+    (publish_block_floor). Zurueckgezogene Presets sind endgueltig (409)."""
     preset = (
         await db.execute(
             select(Preset).where(Preset.id == preset_id).with_for_update()
@@ -262,12 +286,21 @@ async def clear_preset_reports(
     ).scalar_one_or_none()
     if preset is None:
         raise HTTPException(status_code=404, detail="Preset nicht gefunden.")
+    if preset.status == "withdrawn":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "withdrawn",
+                "message": "Das Preset wurde vom Autor zurückgezogen und kann nicht freigegeben werden.",
+            },
+        )
     # Nur ein Freispruch fuer GENAU das Preset, das die Sperre ausgeloest
     # hat, hebt sie auf — eine verworfene Einzelmeldung auf einem anderen
     # (oeffentlichen) Preset nicht.
     was_auto_hidden = is_auto_hidden(preset)
     await db.execute(delete(PresetReport).where(PresetReport.preset_id == preset.id))
     preset.report_count = 0
+    preset.status = "public"
     await db.flush()
     if was_auto_hidden:
         await release_publish_block(db, preset.user_id)

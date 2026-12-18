@@ -34,6 +34,7 @@ from app.models import (
     AccountTombstone,
     KeycloakDeletion,
     Preset,
+    PresetPreview,
     PresetReport,
     User,
 )
@@ -278,6 +279,9 @@ class PresetExport(BaseModel):
     published_at: datetime
     created_at: datetime
     updated_at: datetime
+    # SHA-256 (hex) des gespeicherten Vorschau-JPEGs, None ohne Vorschau.
+    # Die Vorschau selbst ist oeffentlich und liegt nicht im Export.
+    preview_sha256: str | None = None
 
 
 class ReportExport(BaseModel):
@@ -314,9 +318,17 @@ async def export_me(
     Marketplace-Presets (alle Status) und die selbst abgegebenen Meldungen
     (DSGVO Art. 15 + 20)."""
     presets_result = await db.execute(
-        select(Preset).where(Preset.user_id == user.id).order_by(Preset.name)
+        select(Preset, PresetPreview.sha256)
+        .outerjoin(PresetPreview, PresetPreview.preset_id == Preset.id)
+        .where(Preset.user_id == user.id)
+        .order_by(Preset.name, Preset.published_at)
     )
-    presets = [PresetExport.model_validate(p) for p in presets_result.scalars().all()]
+    presets = [
+        PresetExport.model_validate(p).model_copy(
+            update={"preview_sha256": bytes(sha).hex() if sha is not None else None}
+        )
+        for p, sha in presets_result.all()
+    ]
 
     reports_result = await db.execute(
         select(PresetReport)

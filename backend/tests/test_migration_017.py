@@ -170,8 +170,31 @@ def test_migration_017_loescht_alles_ausser_nutzern(fresh_db: str) -> None:
     cols = asyncio.run(_columns(fresh_db, "presets"))
     for col in ("status", "body", "schema_version", "groups", "download_count"):
         assert col in cols, col
-    for col in ("visibility", "preview_image_id", "preview_key", "apply_count", "adjustments"):
+    for col in (
+        "visibility",
+        "preview_image_id",
+        "preview_key",
+        "apply_count",
+        "adjustments",
+        "masks",
+        "geometry",
+    ):
         assert col not in cols, col
+
+    reports = asyncio.run(_exec(fresh_db, "SELECT count(*) FROM preset_reports"))
+    assert reports is not None and reports[0][0] == 0
+
+    idx = asyncio.run(
+        _exec(
+            fresh_db,
+            "SELECT indexdef FROM pg_indexes "
+            "WHERE tablename='presets' AND indexname='uq_presets_user_name_active'",
+        )
+    )
+    assert idx is not None and len(idx) == 1
+    indexdef = idx[0][0]
+    assert "UNIQUE" in indexdef
+    assert "WHERE" in indexdef and "withdrawn" in indexdef
 
 
 def test_migration_017_downgrade_wirft(fresh_db: str) -> None:
