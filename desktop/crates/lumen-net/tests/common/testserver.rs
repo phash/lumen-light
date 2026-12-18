@@ -24,6 +24,8 @@ pub enum Antwort {
     Verzoegert(Duration, Box<Antwort>),
     /// Antwortet nie (Verbindung bleibt offen, bis der Server endet).
     Haengen,
+    /// Schickt Status und Kopf (mit `Content-Length`), der Body kommt nie.
+    KopfDannHaengen,
 }
 
 impl Antwort {
@@ -44,12 +46,62 @@ impl Antwort {
     }
 }
 
-/// Eingegangene Anfrage (Methode und Ziel inkl. Query).
+/// Eingegangene Anfrage (Methode, Ziel inkl. Query, Kopf, Body nach `Content-Length`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Anfrage {
     pub methode: String,
     pub ziel: String,
     pub kopf: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl Anfrage {
+    /// Erster Kopfwert (Name klein geschrieben).
+    pub fn kopf(&self, name: &str) -> Option<&str> {
+        self.kopf
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// Body als `application/x-www-form-urlencoded` (ohne Prozent-Dekodierung von `+`).
+    pub fn formular(&self) -> Vec<(String, String)> {
+        String::from_utf8_lossy(&self.body)
+            .split('&')
+            .filter(|p| !p.is_empty())
+            .map(|p| {
+                let (k, v) = p.split_once('=').unwrap_or((p, ""));
+                (dekodiere(k), dekodiere(v))
+            })
+            .collect()
+    }
+
+    pub fn feld(&self, name: &str) -> Option<String> {
+        self.formular()
+            .into_iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v)
+    }
+}
+
+/// `%XX` und `+` dekodieren.
+pub fn dekodiere(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16)
+        {
+            out.push(v);
+            i += 3;
+            continue;
+        }
+        out.push(if b[i] == b'+' { b' ' } else { b[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 type Routen = dyn Fn(&Anfrage) -> Antwort + Send + Sync + 'static;
@@ -129,14 +181,25 @@ fn lies_kopf(stream: &mut TcpStream) -> Option<Anfrage> {
     let mut teile = erste.split(' ');
     let methode = teile.next()?.to_string();
     let ziel = teile.next()?.to_string();
-    let kopf = zeilen
+    let kopf: Vec<(String, String)> = zeilen
         .filter_map(|z| z.split_once(':'))
         .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
         .collect();
+    let laenge = kopf
+        .iter()
+        .find(|(k, _)| k == "content-length")
+        .and_then(|(_, v)| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    if laenge > 4 * 1024 * 1024 {
+        return None;
+    }
+    let mut body = vec![0u8; laenge];
+    stream.read_exact(&mut body).ok()?;
     Some(Anfrage {
         methode,
         ziel,
         kopf,
+        body,
     })
 }
 
@@ -158,6 +221,16 @@ fn bediene(
                 antwort = *innen;
             }
             Antwort::Haengen => {
+                while !ende.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                return;
+            }
+            Antwort::KopfDannHaengen => {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n{",
+                );
+                let _ = stream.flush();
                 while !ende.load(Ordering::SeqCst) {
                     thread::sleep(Duration::from_millis(20));
                 }

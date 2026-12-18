@@ -9,6 +9,7 @@ use serde::de::DeserializeOwned;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 use uuid::Uuid;
 
+use crate::auth::Secret;
 use crate::error::{NetError, TEXT_INVALID_ANSWER};
 use crate::wire::{Meta, PresetDownload, PresetPage, PresetSummary};
 
@@ -16,8 +17,9 @@ use crate::wire::{Meta, PresetDownload, PresetPage, PresetSummary};
 const JSON_LIMIT: u64 = 4 * 1024 * 1024;
 /// Hoechstgroesse eines Vorschaubilds (Server: max. 1600 px, JPEG).
 const PREVIEW_LIMIT: u64 = 8 * 1024 * 1024;
-/// Vorschaubilder nur von diesem Pfad desselben Servers.
-const PREVIEW_PREFIX: &str = "/api/v1/marketplace/presets/";
+/// Pfad der einzelnen Marketplace-Presets (Detail, Download, Vorschau, Zurueckziehen, Melden).
+/// Vorschaubilder kommen nur von unterhalb dieses Pfads desselben Servers.
+pub(crate) const PRESETS_PATH: &str = "/api/v1/marketplace/presets/";
 
 const TEXT_URL_INVALID: &str = "Server-Adresse ist ungültig.";
 const TEXT_URL_HTTPS: &str = "Server-Adresse muss mit https:// beginnen.";
@@ -76,6 +78,15 @@ impl ServerUrl {
         &self.url
     }
 
+    /// `schema://host[:port]` ohne Pfad.
+    pub fn origin(&self) -> &str {
+        let nach_schema = self.url.find("://").map_or(0, |i| i + 3);
+        match self.url[nach_schema..].find('/') {
+            Some(i) => &self.url[..nach_schema + i],
+            None => &self.url,
+        }
+    }
+
     /// `true` fuer `127.0.0.1`/`localhost` (Tests, lokaler Server).
     pub fn is_loopback(&self) -> bool {
         self.loopback
@@ -126,6 +137,7 @@ impl Client {
         }
     }
 
+    /// Ohne Anmeldung (nie ein `Authorization`-Kopf).
     fn get_bytes(
         &self,
         pfad: &str,
@@ -137,17 +149,7 @@ impl Client {
         for (k, v) in query {
             req = req.query(*k, *v);
         }
-        let mut antwort = req.call()?;
-        let status = antwort.status().as_u16();
-        let bytes = antwort
-            .body_mut()
-            .with_config()
-            .limit(limit)
-            .read_to_vec()?;
-        if !(200..300).contains(&status) {
-            return Err(NetError::from_status(status, &bytes));
-        }
-        Ok(bytes)
+        ok_or_error(read_answer(req.call(), limit)?)
     }
 
     fn get_json<T: DeserializeOwned>(
@@ -186,16 +188,17 @@ impl Client {
     }
 
     pub(crate) fn detail(&self, id: Uuid) -> Result<PresetSummary, NetError> {
-        self.get_json(&format!("{PREVIEW_PREFIX}{id}"), &[])
+        self.get_json(&format!("{PRESETS_PATH}{id}"), &[])
     }
 
     pub(crate) fn download(&self, id: Uuid) -> Result<PresetDownload, NetError> {
-        self.get_json(&format!("{PREVIEW_PREFIX}{id}/download"), &[])
+        self.get_json(&format!("{PRESETS_PATH}{id}/download"), &[])
     }
 
-    /// Vorschaubild ueber die `previewUrl` des Servers (nur relativer Pfad desselben Servers).
+    /// Vorschaubild ueber die `previewUrl` des Servers (nur relativer Pfad desselben Servers,
+    /// ohne Punkt-Segmente, auch nicht kodiert). Nie mit Anmeldung.
     pub(crate) fn preview(&self, url: &str) -> Result<Vec<u8>, NetError> {
-        if !url.starts_with(PREVIEW_PREFIX) || url.contains("://") || url.contains('\\') {
+        if !preview_url_ok(url) {
             return Err(NetError::Invalid(TEXT_INVALID_ANSWER.to_string()));
         }
         let jpeg = self.get_bytes(url, &[], PREVIEW_LIMIT)?;
@@ -203,5 +206,143 @@ impl Client {
             return Err(NetError::Invalid(TEXT_INVALID_ANSWER.to_string()));
         }
         Ok(jpeg)
+    }
+}
+
+/// Status und Body (begrenzt) einer Antwort.
+fn read_answer(
+    antwort: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    limit: u64,
+) -> Result<(u16, Vec<u8>), NetError> {
+    let mut antwort = antwort?;
+    let status = antwort.status().as_u16();
+    let bytes = antwort
+        .body_mut()
+        .with_config()
+        .limit(limit)
+        .read_to_vec()?;
+    Ok((status, bytes))
+}
+
+fn ok_or_error((status, bytes): (u16, Vec<u8>)) -> Result<Vec<u8>, NetError> {
+    if !(200..300).contains(&status) {
+        return Err(NetError::from_status(status, &bytes));
+    }
+    Ok(bytes)
+}
+
+fn parse_json<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, NetError> {
+    serde_json::from_slice(bytes).map_err(|_| NetError::Invalid(TEXT_INVALID_ANSWER.to_string()))
+}
+
+/// `previewUrl` nur als Pfad unterhalb von [`PRESETS_PATH`]: kein Schema, kein `\\`,
+/// keine Punkt-Segmente (`..`, `.`), auch nicht prozentkodiert (`%2e`, `%2f`, `%5c`).
+pub(crate) fn preview_url_ok(url: &str) -> bool {
+    if !url.starts_with(PRESETS_PATH) || url.contains("://") || url.contains('\\') {
+        return false;
+    }
+    let klein = url.to_ascii_lowercase();
+    if ["%2e", "%2f", "%5c"].iter().any(|k| klein.contains(k)) {
+        return false;
+    }
+    let pfad = url.split(['?', '#']).next().unwrap_or(url);
+    !pfad.split('/').any(|seg| seg == ".." || seg == ".")
+}
+
+/// HTTP-Methode der Konto-Aufrufe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Method {
+    Get,
+    Post,
+    Patch,
+    Delete,
+}
+
+/// Body eines Konto-Aufrufs: Content-Type und Bytes.
+pub(crate) struct Payload {
+    pub(crate) content_type: String,
+    pub(crate) bytes: Vec<u8>,
+}
+
+impl Client {
+    /// Konto-Aufruf mit `Authorization: Bearer`. Nur fuer Pfade, die ein Konto brauchen.
+    pub(crate) fn authed(
+        &self,
+        method: Method,
+        pfad: &str,
+        bearer: &Secret,
+        payload: Option<Payload>,
+    ) -> Result<Vec<u8>, NetError> {
+        let url = format!("{}{}", self.base.as_str(), pfad);
+        let auth = format!("Bearer {}", bearer.expose());
+        let antwort = match (method, payload) {
+            (Method::Get, _) => self.agent.get(&url).header("Authorization", &auth).call(),
+            (Method::Delete, _) => self
+                .agent
+                .delete(&url)
+                .header("Authorization", &auth)
+                .call(),
+            (Method::Post, p) | (Method::Patch, p) => {
+                let req = if method == Method::Post {
+                    self.agent.post(&url)
+                } else {
+                    self.agent.patch(&url)
+                };
+                let req = req.header("Authorization", &auth);
+                match p {
+                    Some(p) => req.content_type(p.content_type).send(p.bytes),
+                    None => req.send_empty(),
+                }
+            }
+        };
+        ok_or_error(read_answer(antwort, JSON_LIMIT)?)
+    }
+
+    pub(crate) fn authed_json<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        pfad: &str,
+        bearer: &Secret,
+        payload: Option<Payload>,
+    ) -> Result<T, NetError> {
+        parse_json(&self.authed(method, pfad, bearer, payload)?)
+    }
+
+    /// `true`, wenn `url` auf demselben Ursprung (Schema, Host, Port) wie der Server liegt.
+    pub(crate) fn same_origin(&self, url: &str) -> bool {
+        let origin = self.base.origin();
+        url.len() > origin.len()
+            && url[..origin.len()].eq_ignore_ascii_case(origin)
+            && url.as_bytes()[origin.len()] == b'/'
+            && !url
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+    }
+
+    /// GET einer absoluten Adresse desselben Ursprungs (OIDC-Discovery), ohne Anmeldung.
+    pub(crate) fn get_absolute_json<T: DeserializeOwned>(&self, url: &str) -> Result<T, NetError> {
+        if !self.same_origin(url) {
+            return Err(NetError::Invalid(TEXT_INVALID_ANSWER.to_string()));
+        }
+        parse_json(&ok_or_error(read_answer(
+            self.agent.get(url).call(),
+            JSON_LIMIT,
+        )?)?)
+    }
+
+    /// POST `application/x-www-form-urlencoded` an Keycloak (Token, Widerruf). Liefert auch
+    /// Fehlerstatus zurueck, damit der Aufrufer `invalid_grant` erkennt.
+    pub(crate) fn post_form(
+        &self,
+        url: &str,
+        form: &[(&str, &str)],
+    ) -> Result<(u16, Vec<u8>), NetError> {
+        if !self.same_origin(url) {
+            return Err(NetError::Invalid(TEXT_INVALID_ANSWER.to_string()));
+        }
+        read_answer(
+            self.agent.post(url).send_form(form.iter().copied()),
+            JSON_LIMIT,
+        )
     }
 }

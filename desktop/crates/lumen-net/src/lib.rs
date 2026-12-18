@@ -4,16 +4,42 @@
 //! - [`ServerUrl`]: Server-Adresse, nur `https://` ausser Loopback.
 //! - [`Net`]: einziger Netz-Thread `lumen-net`; Auftraege per Kanal, Antworten als [`NetEvent`] per `poll()`.
 //!
+//! - Anmelden (optional, nur fuer Veroeffentlichen, Zurueckziehen, Melden): PKCE S256 ueber den
+//!   System-Browser ([`BrowserOpener`]) und einen Loopback-Empfaenger auf `127.0.0.1` (Kurzlaeufer
+//!   `lumen-net-login`), Refresh-Token in einem [`TokenStore`] (OS-Schluesselbund, sonst nur Speicher).
+//!
 //! Kein Netz beim Start oder im Hintergrund: der Thread arbeitet nur Auftraege ab, die die App schickt.
+//! Auch der Schluesselbund wird erst beim ersten Konto-Auftrag geoeffnet.
+//!
+//! **Logging**: `lumen-net` installiert keinen Logger und loggt selbst nichts. `ureq`/`rustls` schreiben
+//! ueber die `log`-Fassade (auf TRACE auch Kopfzeilen und Formular-Bodies, also Tokens). Die App darf
+//! deshalb keinen Logger installieren, der Meldungen dieser Crates (`ureq`, `ureq_proto`, `rustls`)
+//! unterhalb von WARN durchlaesst. Tokens stehen nur in [`Secret`] (`Debug` verbirgt den Inhalt) und nie
+//! in [`NetError`], [`NetEvent`], `settings.toml`, Katalog oder Absturztext.
 
+mod auth;
+mod browser;
 mod client;
 mod error;
+mod loopback;
+mod pkce;
+mod token_store;
 pub mod wire;
 mod worker;
 
+pub use auth::{
+    AccountNotice, AccountState, CLIENT_ID, DISCOVERY_PATH, LOGIN_TIMEOUT, SCOPE, Secret,
+    StoreFactory,
+};
+pub use browser::{BrowserOpener, SystemBrowser};
 pub use client::ServerUrl;
 pub use error::NetError;
-pub use worker::{Net, NetEvent, NetRequest, Sort};
+pub use pkce::challenge_s256;
+pub use token_store::{
+    KEYRING_SERVICE, KeyringSlot, KeyringStore, MemoryStore, SecretSlot, SlotError, StoreError,
+    TokenStore,
+};
+pub use worker::{AccountSetup, Net, NetEvent, NetRequest, Sort};
 
 /// Version des Preset-Formats, die diese App kennt (`schemas/preset-wire.json`).
 pub const PRESET_SCHEMA_VERSION: u32 = 1;

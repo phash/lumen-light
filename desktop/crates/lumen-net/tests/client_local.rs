@@ -144,6 +144,7 @@ fn liste_und_download() {
                     serde_json::from_value(d.body).expect("PresetBody");
                 assert_eq!(body.masks.len(), 1);
             }
+            e => panic!("unerwartet: {e:?}"),
         }
     }
 
@@ -436,4 +437,128 @@ fn cancel_all_liefert_keine_events_mehr() {
         }
         e => panic!("unerwartet: {e:?}"),
     }
+}
+
+#[test]
+fn vorschau_ohne_punkt_segmente() {
+    let server = TestServer::start(fixtures);
+    let mut net = net_fuer(&server);
+    let id = Uuid::parse_str(ID).expect("uuid");
+    let boese = [
+        "/api/v1/marketplace/presets/../../meta",
+        "/api/v1/marketplace/presets/x/../../../admin",
+        "/api/v1/marketplace/presets/./x.jpg",
+        "/api/v1/marketplace/presets/%2e%2e/meta",
+        "/api/v1/marketplace/presets/%2E%2E/meta",
+        "/api/v1/marketplace/presets/.%2E/meta",
+        "/api/v1/marketplace/presets/x%2Fy.jpg",
+        "/api/v1/marketplace/presets/x%5cy.jpg",
+        "/api/v1/marketplace/presets/x\\y.jpg",
+        "/api/v1/marketplace/../presets/x.jpg",
+    ];
+    for url in boese {
+        net.send(NetRequest::Preview {
+            id,
+            url: url.into(),
+        });
+    }
+    for e in warte(&mut net, boese.len(), Duration::from_secs(10)) {
+        match e {
+            NetEvent::Preview { result, .. } => {
+                assert!(matches!(result, Err(NetError::Invalid(_))), "{result:?}");
+            }
+            e => panic!("unerwartet: {e:?}"),
+        }
+    }
+    assert!(server.anfragen().is_empty(), "{:?}", server.anfragen());
+}
+
+#[test]
+fn fehler_ohne_json_eigener_text() {
+    let server = TestServer::start(|a| {
+        if a.ziel.starts_with("/api/v1/meta") {
+            Antwort::bytes(429, "text/html", b"<html>Too Many Requests</html>")
+        } else if a.ziel.ends_with("/download") {
+            Antwort::bytes(404, "text/plain", b"")
+        } else if a.ziel.contains("/presets/") {
+            Antwort::bytes(429, "text/plain", b"")
+        } else {
+            Antwort::bytes(404, "text/html", b"<html>Not Found</html>")
+        }
+    });
+    let mut net = net_fuer(&server);
+    let id = Uuid::parse_str(ID).expect("uuid");
+    net.send(NetRequest::Meta);
+    net.send(NetRequest::Download(id));
+    net.send(NetRequest::Detail(id));
+    net.send(NetRequest::List {
+        genre: None,
+        sort: Sort::New,
+        cursor: None,
+    });
+    let zu_viele = "Zu viele Anfragen. Bitte versuche es später erneut.";
+    let fehlt = "Preset nicht gefunden.";
+    for e in warte(&mut net, 4, Duration::from_secs(10)) {
+        let (fehler, text, code) = match e {
+            NetEvent::Meta { result, .. } => (result.expect_err("429").to_string(), zu_viele, 429),
+            NetEvent::Detail { result, .. } => {
+                (result.expect_err("429").to_string(), zu_viele, 429)
+            }
+            NetEvent::Downloaded { result, .. } => {
+                let e = result.expect_err("404");
+                assert_eq!(
+                    e,
+                    NetError::Server {
+                        code: "http_404".into(),
+                        message: fehlt.into()
+                    }
+                );
+                (e.to_string(), fehlt, 404)
+            }
+            NetEvent::Page { result, .. } => (result.expect_err("404").to_string(), fehlt, 404),
+            e => panic!("unerwartet: {e:?}"),
+        };
+        assert_eq!(fehler, text, "HTTP {code}");
+    }
+}
+
+#[test]
+fn fehler_detail_als_text() {
+    let server =
+        TestServer::start(|_| Antwort::json(409, r#"{"detail":"Handle bereits vergeben."}"#));
+    let mut net = net_fuer(&server);
+    net.send(NetRequest::Meta);
+    match eins(&mut net) {
+        NetEvent::Meta { result, .. } => {
+            assert_eq!(
+                result.expect_err("409"),
+                NetError::Server {
+                    code: "http_409".into(),
+                    message: "Handle bereits vergeben.".into()
+                }
+            );
+        }
+        e => panic!("unerwartet: {e:?}"),
+    }
+}
+
+#[test]
+fn kopf_gesendet_body_haengt_gesamtlimit() {
+    let server = TestServer::start(|_| Antwort::KopfDannHaengen);
+    let mut net = net_fuer(&server);
+    net.__set_timeouts(Duration::from_millis(200), Duration::from_millis(600));
+    let start = Instant::now();
+    net.send(NetRequest::Detail(Uuid::nil()));
+    match eins(&mut net) {
+        NetEvent::Detail { result, .. } => {
+            assert_eq!(result.expect_err("Zeitlimit"), NetError::Timeout);
+        }
+        e => panic!("unerwartet: {e:?}"),
+    }
+    let dauer = start.elapsed();
+    assert!(dauer >= Duration::from_millis(500), "zu frueh: {dauer:?}");
+    assert!(
+        dauer < Duration::from_secs(5),
+        "Gesamtlimit greift nicht: {dauer:?}"
+    );
 }

@@ -81,3 +81,31 @@ pub struct ApiErrorDetail {
     pub code: String,
     pub message: String,
 }
+
+/// `GET`/`PATCH /api/v1/me/profile`. `handle` ist der oeffentliche Autorenname; nie E-Mail.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Profile {
+    pub id: Uuid,
+    pub handle: Option<String>,
+    pub bio: Option<String>,
+}
+
+/// Eintrag von `GET /api/v1/me/published-presets` (eigene Presets, `public` oder `hidden`).
+/// `body` und weitere Felder des Servers werden hier nicht gebraucht und ignoriert.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OwnPreset {
+    pub id: Uuid,
+    pub name: String,
+    /// `public` oder `hidden`.
+    pub status: String,
+    pub genre: Option<String>,
+    pub description: Option<String>,
+    pub schema_version: u32,
+    pub groups: Vec<String>,
+    pub download_count: u64,
+    pub report_count: u64,
+    /// RFC 3339, unveraendert vom Server.
+    pub published_at: String,
+}

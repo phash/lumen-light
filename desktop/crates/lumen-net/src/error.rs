@@ -20,17 +20,36 @@ pub enum NetError {
     /// Ungueltige Eingabe oder Antwort (fertiger Text fuer den Nutzer).
     #[error("{0}")]
     Invalid(String),
+    /// Konto-Aufruf ohne Anmeldung.
+    #[error("Bitte melde dich an.")]
+    NotLoggedIn,
+    /// Anmeldung ungueltig (API 401, Refresh abgelehnt); die App ist danach abgemeldet.
+    #[error("Bitte erneut anmelden.")]
+    Unauthorized,
 }
 
 impl NetError {
     /// Fehler aus einer HTTP-Fehlerantwort: Server-Format bevorzugt, sonst eigener Text.
     pub(crate) fn from_status(status: u16, body: &[u8]) -> Self {
+        if status == 401 {
+            return Self::Unauthorized;
+        }
         if let Ok(e) = serde_json::from_slice::<crate::wire::ApiError>(body)
             && !e.detail.message.trim().is_empty()
         {
             return Self::Server {
                 code: e.detail.code,
                 message: e.detail.message,
+            };
+        }
+        // Aeltere Routen antworten mit `{"detail": "Text"}`.
+        if let Ok(serde_json::Value::Object(o)) = serde_json::from_slice::<serde_json::Value>(body)
+            && let Some(serde_json::Value::String(text)) = o.get("detail")
+            && !text.trim().is_empty()
+        {
+            return Self::Server {
+                code: format!("http_{status}"),
+                message: text.clone(),
             };
         }
         let message = match status {

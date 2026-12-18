@@ -9,9 +9,16 @@ use std::time::Duration;
 
 use uuid::Uuid;
 
-use crate::client::{Client, ServerUrl};
+use crate::auth::{Account, AccountNotice, AccountState, Deliver, StoreFactory, fetch_profile};
+use crate::browser::{BrowserOpener, SystemBrowser};
+use crate::client::{Client, Method, PRESETS_PATH, Payload, ServerUrl};
 use crate::error::NetError;
-use crate::wire::{Meta, PresetDownload, PresetPage, PresetSummary};
+use crate::loopback::CallbackResult;
+use crate::pkce::random_urlsafe;
+use crate::token_store::KeyringStore;
+use crate::wire::{
+    Meta, OwnPreset, PresetDownload, PresetPage, PresetSummary, Profile, PublishRequest,
+};
 use crate::{CONNECT_TIMEOUT, TOTAL_TIMEOUT};
 
 /// Sortierung der Liste.
@@ -33,8 +40,9 @@ impl Sort {
     }
 }
 
-/// Auftrag an den Netz-Thread (anonym; Konto-Auftraege folgen mit Task 10).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Auftrag an den Netz-Thread. Anonym: `Meta` bis `Download`; alle anderen brauchen ein Konto
+/// (nur sie tragen `Authorization`).
+#[derive(Clone, Debug, PartialEq)]
 pub enum NetRequest {
     Meta,
     List {
@@ -49,6 +57,27 @@ pub enum NetRequest {
         url: String,
     },
     Download(Uuid),
+    /// Anmelden im System-Browser; Ergebnis als [`NetEvent::LoginState`].
+    Login,
+    /// Abmelden: lokal loeschen, bei Keycloak widerrufen.
+    Logout,
+    /// Eigenes Profil (Handle). Ohne Anmeldung kein Netz, nur [`NetEvent::LoginState`].
+    Profile,
+    /// Handle setzen (`PATCH /api/v1/me/profile`).
+    SetHandle(String),
+    /// Veroeffentlichen (Multipart: `preset` JSON, `preview` JPEG).
+    Publish {
+        preset: PublishRequest,
+        preview_jpeg: Vec<u8>,
+    },
+    /// Eigenes Preset zurueckziehen.
+    Withdraw(Uuid),
+    Report {
+        id: Uuid,
+        reason: String,
+    },
+    /// `GET /api/v1/me/published-presets`.
+    MyPublished,
 }
 
 /// Antwort des Netz-Threads, je mit der Nummer aus [`Net::send`].
@@ -75,16 +104,68 @@ pub enum NetEvent {
         request_id: u64,
         result: Result<PresetDownload, NetError>,
     },
+    /// Anmeldestand hat sich geaendert (ohne Auftragsnummer, wird nie verworfen).
+    LoginState {
+        state: AccountState,
+        notice: Option<AccountNotice>,
+    },
+    /// Antwort auf `Profile` und `SetHandle`.
+    Profile {
+        request_id: u64,
+        result: Result<Profile, NetError>,
+    },
+    Published {
+        request_id: u64,
+        result: Result<PresetSummary, NetError>,
+    },
+    Withdrawn {
+        request_id: u64,
+        id: Uuid,
+        result: Result<(), NetError>,
+    },
+    Reported {
+        request_id: u64,
+        id: Uuid,
+        result: Result<(), NetError>,
+    },
+    MyPublished {
+        request_id: u64,
+        result: Result<Vec<OwnPreset>, NetError>,
+    },
 }
 
 impl NetEvent {
-    pub fn request_id(&self) -> u64 {
+    /// Nummer des Auftrags; `None` fuer Zustandsmeldungen ([`NetEvent::LoginState`]).
+    pub fn request_id(&self) -> Option<u64> {
         match self {
             Self::Meta { request_id, .. }
             | Self::Page { request_id, .. }
             | Self::Detail { request_id, .. }
             | Self::Preview { request_id, .. }
-            | Self::Downloaded { request_id, .. } => *request_id,
+            | Self::Downloaded { request_id, .. }
+            | Self::Profile { request_id, .. }
+            | Self::Published { request_id, .. }
+            | Self::Withdrawn { request_id, .. }
+            | Self::Reported { request_id, .. }
+            | Self::MyPublished { request_id, .. } => Some(*request_id),
+            Self::LoginState { .. } => None,
+        }
+    }
+}
+
+/// Konto-Teile fuer [`Net::spawn_with`]: Ablage des Refresh-Tokens und Browser.
+pub struct AccountSetup {
+    /// Wird erst beim ersten Konto-Auftrag aufgerufen (kein Schluesselbund-Zugriff beim Start).
+    pub store: StoreFactory,
+    pub browser: Box<dyn BrowserOpener>,
+}
+
+impl Default for AccountSetup {
+    /// OS-Schluesselbund (sonst nur Speicher) und System-Browser.
+    fn default() -> Self {
+        Self {
+            store: Box::new(|server: &ServerUrl| KeyringStore::open_or_memory(server)),
+            browser: Box::new(SystemBrowser),
         }
     }
 }
@@ -92,6 +173,10 @@ impl NetEvent {
 enum Job {
     Request { id: u64, request: NetRequest },
     SetTimeouts { connect: Duration, total: Duration },
+    SetLoginTimeout(Duration),
+    ExpireAccess,
+    Callback { login: u64, result: CallbackResult },
+    Shutdown,
 }
 
 /// Griff der App auf den Thread `lumen-net`. Drop beendet den Thread nach dem laufenden Auftrag.
@@ -107,13 +192,39 @@ impl Net {
     /// Startet den Thread `lumen-net`. Netz erst mit dem ersten [`Net::send`].
     /// `client_version` = Version der App (siehe [`crate::client_version!`]).
     pub fn spawn(server: ServerUrl, client_version: semver::Version) -> Net {
+        Self::spawn_with(server, client_version, AccountSetup::default())
+    }
+
+    /// Wie [`Net::spawn`] mit eigener Token-Ablage und eigenem Browser (Tests, App-Einstellungen).
+    pub fn spawn_with(
+        server: ServerUrl,
+        client_version: semver::Version,
+        account: AccountSetup,
+    ) -> Net {
         let (jobs, job_rx) = mpsc::channel::<Job>();
         let (event_tx, events) = mpsc::channel::<NetEvent>();
         let cancelled_below = Arc::new(AtomicU64::new(0));
         let cancelled = Arc::clone(&cancelled_below);
+        let self_tx = jobs.clone();
         thread::Builder::new()
             .name("lumen-net".into())
-            .spawn(move || run(server, client_version, &job_rx, &event_tx, &cancelled))
+            .spawn(move || {
+                let account = Account::new(server.clone(), account.store, account.browser);
+                let mut w = Worker {
+                    client: Client::new(
+                        server.clone(),
+                        client_version.clone(),
+                        CONNECT_TIMEOUT,
+                        TOTAL_TIMEOUT,
+                    ),
+                    server,
+                    version: client_version,
+                    events: event_tx,
+                    self_tx,
+                    account,
+                };
+                w.run(&job_rx, &cancelled);
+            })
             .expect("Thread lumen-net starten");
         Net {
             jobs,
@@ -132,17 +243,18 @@ impl Net {
         id
     }
 
-    /// Fertige Ereignisse; nie fuer abgebrochene Auftraege.
+    /// Fertige Ereignisse; nie fuer abgebrochene Auftraege. [`NetEvent::LoginState`] kommt immer an.
     pub fn poll(&mut self) -> Vec<NetEvent> {
         let grenze = self.cancelled_below.load(Ordering::SeqCst);
         self.events
             .try_iter()
-            .filter(|e| e.request_id() >= grenze)
+            .filter(|e| e.request_id().is_none_or(|id| id >= grenze))
             .collect()
     }
 
     /// Bricht alle bisher gesendeten Auftraege ab (Bereich geschlossen). Wartende laufen nicht mehr,
     /// ein laufender endet spaetestens mit dem Zeitlimit; Ereignisse dazu kommen nie an.
+    /// Eine laufende Anmeldung im Browser bleibt bestehen (Ende per `Logout` oder nach 5 Minuten).
     pub fn cancel_all(&mut self) {
         self.cancelled_below.store(self.next_id, Ordering::SeqCst);
     }
@@ -152,68 +264,250 @@ impl Net {
     pub fn __set_timeouts(&mut self, connect: Duration, total: Duration) {
         let _ = self.jobs.send(Job::SetTimeouts { connect, total });
     }
+
+    /// Testhaken: Abbruch der Anmeldung ohne Callback nach `timeout` (Standard 5 Minuten).
+    #[doc(hidden)]
+    pub fn __set_login_timeout(&mut self, timeout: Duration) {
+        let _ = self.jobs.send(Job::SetLoginTimeout(timeout));
+    }
+
+    /// Testhaken: der Access-Token gilt ab sofort als abgelaufen.
+    #[doc(hidden)]
+    pub fn __expire_access(&mut self) {
+        let _ = self.jobs.send(Job::ExpireAccess);
+    }
 }
 
-fn run(
+impl Drop for Net {
+    fn drop(&mut self) {
+        // Der Thread haelt selbst einen Sender (fuer den Login-Empfaenger), endet also nur hierueber.
+        let _ = self.jobs.send(Job::Shutdown);
+    }
+}
+
+struct Worker {
     server: ServerUrl,
     version: semver::Version,
-    jobs: &Receiver<Job>,
-    events: &Sender<NetEvent>,
-    cancelled_below: &AtomicU64,
-) {
-    let mut client = Client::new(
-        server.clone(),
-        version.clone(),
-        CONNECT_TIMEOUT,
-        TOTAL_TIMEOUT,
-    );
-    while let Ok(job) = jobs.recv() {
-        let (id, request) = match job {
-            Job::SetTimeouts { connect, total } => {
-                client = Client::new(server.clone(), version.clone(), connect, total);
+    client: Client,
+    events: Sender<NetEvent>,
+    self_tx: Sender<Job>,
+    account: Account,
+}
+
+impl Worker {
+    fn run(&mut self, jobs: &Receiver<Job>, cancelled_below: &AtomicU64) {
+        while let Ok(job) = jobs.recv() {
+            let (id, request) = match job {
+                Job::SetTimeouts { connect, total } => {
+                    self.client =
+                        Client::new(self.server.clone(), self.version.clone(), connect, total);
+                    continue;
+                }
+                Job::SetLoginTimeout(t) => {
+                    self.account.login_timeout = t;
+                    continue;
+                }
+                Job::ExpireAccess => {
+                    self.account.expire_access();
+                    continue;
+                }
+                Job::Callback { login, result } => {
+                    let events = self.events.clone();
+                    let mut emit = |e: NetEvent| {
+                        let _ = events.send(e);
+                    };
+                    self.account
+                        .finish_login(&self.client, login, result, &mut emit);
+                    continue;
+                }
+                Job::Shutdown => break,
+                Job::Request { id, request } => (id, request),
+            };
+            if id < cancelled_below.load(Ordering::SeqCst) {
                 continue;
             }
-            Job::Request { id, request } => (id, request),
-        };
-        if id < cancelled_below.load(Ordering::SeqCst) {
-            continue;
+            let mut fertig = Vec::new();
+            self.execute(id, request, &mut |e| fertig.push(e));
+            let abgebrochen = id < cancelled_below.load(Ordering::SeqCst);
+            for e in fertig {
+                if abgebrochen && e.request_id().is_some() {
+                    continue;
+                }
+                if self.events.send(e).is_err() {
+                    self.account.shutdown();
+                    return;
+                }
+            }
         }
-        let event = execute(&client, id, request);
-        if id < cancelled_below.load(Ordering::SeqCst) {
-            continue;
-        }
-        if events.send(event).is_err() {
-            break;
+        self.account.shutdown();
+    }
+
+    fn execute(&mut self, request_id: u64, request: NetRequest, emit: &mut dyn FnMut(NetEvent)) {
+        let client = &self.client;
+        match request {
+            NetRequest::Meta => emit(NetEvent::Meta {
+                request_id,
+                result: client.meta(),
+            }),
+            NetRequest::List {
+                genre,
+                sort,
+                cursor,
+            } => emit(NetEvent::Page {
+                request_id,
+                result: client.list(genre.as_deref(), sort.as_str(), cursor.as_deref()),
+            }),
+            NetRequest::Detail(id) => emit(NetEvent::Detail {
+                request_id,
+                result: client.detail(id),
+            }),
+            NetRequest::Preview { id, url } => emit(NetEvent::Preview {
+                request_id,
+                id,
+                result: client.preview(&url),
+            }),
+            NetRequest::Download(id) => emit(NetEvent::Downloaded {
+                request_id,
+                result: client.download(id),
+            }),
+            NetRequest::Login => {
+                let tx = self.self_tx.clone();
+                let make = move |login: u64| -> Deliver {
+                    let tx = tx.clone();
+                    Box::new(move |result| {
+                        let _ = tx.send(Job::Callback { login, result });
+                    })
+                };
+                self.account.begin_login(client, &make, emit);
+            }
+            NetRequest::Logout => self.account.logout(client, emit),
+            NetRequest::Profile => {
+                let result = self.account.with_auth(client, emit, fetch_profile);
+                match &result {
+                    Ok(p) => self.account.set_display_name(p.handle.clone(), emit),
+                    Err(NetError::NotLoggedIn) => self.account.announce(emit),
+                    Err(_) => {}
+                }
+                emit(NetEvent::Profile { request_id, result });
+            }
+            NetRequest::SetHandle(handle) => {
+                let body = serde_json::json!({ "handle": handle })
+                    .to_string()
+                    .into_bytes();
+                let result: Result<Profile, NetError> =
+                    self.account.with_auth(client, emit, |c, t| {
+                        c.authed_json(
+                            Method::Patch,
+                            "/api/v1/me/profile",
+                            t,
+                            Some(json_payload(body.clone())),
+                        )
+                    });
+                if let Ok(p) = &result {
+                    self.account.set_display_name(p.handle.clone(), emit);
+                }
+                emit(NetEvent::Profile { request_id, result });
+            }
+            NetRequest::Publish {
+                preset,
+                preview_jpeg,
+            } => {
+                let result = match serde_json::to_vec(&preset) {
+                    Ok(json) => {
+                        let teile = multipart(&json, &preview_jpeg);
+                        self.account.with_auth(client, emit, |c, t| {
+                            c.authed_json(
+                                Method::Post,
+                                "/api/v1/marketplace/presets",
+                                t,
+                                Some(Payload {
+                                    content_type: teile.0.clone(),
+                                    bytes: teile.1.clone(),
+                                }),
+                            )
+                        })
+                    }
+                    Err(_) => Err(NetError::Invalid("Preset ungültig.".to_string())),
+                };
+                emit(NetEvent::Published { request_id, result });
+            }
+            NetRequest::Withdraw(id) => {
+                let pfad = format!("{PRESETS_PATH}{id}");
+                let result = self
+                    .account
+                    .with_auth(client, emit, |c, t| {
+                        c.authed(Method::Delete, &pfad, t, None)
+                    })
+                    .map(|_| ());
+                emit(NetEvent::Withdrawn {
+                    request_id,
+                    id,
+                    result,
+                });
+            }
+            NetRequest::Report { id, reason } => {
+                let pfad = format!("{PRESETS_PATH}{id}/report");
+                let body = serde_json::json!({ "reason": reason })
+                    .to_string()
+                    .into_bytes();
+                let result = self
+                    .account
+                    .with_auth(client, emit, |c, t| {
+                        c.authed(Method::Post, &pfad, t, Some(json_payload(body.clone())))
+                    })
+                    .map(|_| ());
+                emit(NetEvent::Reported {
+                    request_id,
+                    id,
+                    result,
+                });
+            }
+            NetRequest::MyPublished => {
+                let result = self.account.with_auth(client, emit, |c, t| {
+                    c.authed_json(Method::Get, "/api/v1/me/published-presets", t, None)
+                });
+                emit(NetEvent::MyPublished { request_id, result });
+            }
         }
     }
 }
 
-fn execute(client: &Client, request_id: u64, request: NetRequest) -> NetEvent {
-    match request {
-        NetRequest::Meta => NetEvent::Meta {
-            request_id,
-            result: client.meta(),
-        },
-        NetRequest::List {
-            genre,
-            sort,
-            cursor,
-        } => NetEvent::Page {
-            request_id,
-            result: client.list(genre.as_deref(), sort.as_str(), cursor.as_deref()),
-        },
-        NetRequest::Detail(id) => NetEvent::Detail {
-            request_id,
-            result: client.detail(id),
-        },
-        NetRequest::Preview { id, url } => NetEvent::Preview {
-            request_id,
-            id,
-            result: client.preview(&url),
-        },
-        NetRequest::Download(id) => NetEvent::Downloaded {
-            request_id,
-            result: client.download(id),
-        },
+fn json_payload(bytes: Vec<u8>) -> Payload {
+    Payload {
+        content_type: "application/json".to_string(),
+        bytes,
     }
+}
+
+/// `multipart/form-data` mit Teil `preset` (JSON) und `preview` (JPEG); Grenze zufaellig und
+/// garantiert in keinem Teil enthalten. Liefert (Content-Type, Body).
+pub(crate) fn multipart(preset_json: &[u8], jpeg: &[u8]) -> (String, Vec<u8>) {
+    let grenze = loop {
+        let g = format!("lumen-{}", random_urlsafe(24));
+        let gb = g.as_bytes();
+        if !preset_json.windows(gb.len()).any(|w| w == gb)
+            && !jpeg.windows(gb.len()).any(|w| w == gb)
+        {
+            break g;
+        }
+    };
+    let mut body = Vec::with_capacity(preset_json.len() + jpeg.len() + 512);
+    body.extend_from_slice(
+        format!(
+            "--{grenze}\r\nContent-Disposition: form-data; name=\"preset\"\r\n\
+             Content-Type: application/json\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(preset_json);
+    body.extend_from_slice(
+        format!(
+            "\r\n--{grenze}\r\nContent-Disposition: form-data; name=\"preview\"; filename=\"preview.jpg\"\r\n\
+             Content-Type: image/jpeg\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(jpeg);
+    body.extend_from_slice(format!("\r\n--{grenze}--\r\n").as_bytes());
+    (format!("multipart/form-data; boundary={grenze}"), body)
 }
