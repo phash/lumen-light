@@ -7,8 +7,8 @@
  *   (X-Frame-Options SAMEORIGIN, geolocation=(self)).
  * - App-CSP: kein Fremd-Script (B-2), keine Google-/Kaggle-Hosts fuer das
  *   Face-Modell (selbst gehostet unter /models/). Seit N9 (Web ohne Editor,
- *   ohne Garage) kein 'wasm-unsafe-eval', keine blob:-Worker/-Medien und
- *   kein S3-Pfad mehr.
+ *   ohne Garage) kein 'wasm-unsafe-eval', kein blob: (weder Worker, Medien
+ *   noch Bilder) und kein S3-Pfad mehr.
  * - check-live-headers.sh prueft die App-CSP live gegen lumen.caddyfile.
  */
 import { readFileSync } from "node:fs";
@@ -74,9 +74,8 @@ describe("App-CSP", () => {
     expect(appCsp()).not.toContain("wasm-unsafe-eval");
   });
 
-  it("erlaubt keine blob:-Worker und keine blob:-Medien", () => {
-    expect(directive(appCsp(), "worker-src")).not.toContain("blob:");
-    expect(directive(appCsp(), "media-src")).not.toContain("blob:");
+  it("erlaubt nirgends blob: (keine Worker, Medien oder Bilder)", () => {
+    expect(appCsp()).not.toContain("blob:");
   });
 
   it("enthaelt keinen S3-Pfad", () => {
@@ -95,7 +94,6 @@ describe("App-CSP", () => {
   it("img-src erlaubt bei Matomo nur den Tracker-Endpunkt", () => {
     expect(directive(appCsp(), "img-src")).toEqual([
       "'self'",
-      "blob:",
       "data:",
       "https://musikersuche.org/matomo/matomo.php",
     ]);

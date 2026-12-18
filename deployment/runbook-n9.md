@@ -12,7 +12,7 @@ Was sich aendert:
 - Keycloak: neuer Client `lumen-desktop` (Offline-Token), Web-Client ohne.
 - Garage/S3 komplett aus Compose, Caddy, nginx, Backup und `deploy.sh`.
 - `lumen-web` liefert `/downloads/` aus dem Host-Ordner `/srv/lumen/releases`.
-- App-CSP ohne `'wasm-unsafe-eval'`, ohne `blob:`-Worker/-Medien, ohne S3-Pfad.
+- App-CSP ohne `'wasm-unsafe-eval'`, ohne `blob:` (auch nicht in `img-src`), ohne S3-Pfad.
 
 Alle Befehle auf dem VPS (`ssh musikersuche@musikersuche.org`), sofern nicht anders
 angegeben.

@@ -2,7 +2,7 @@
 # Vergleicht die Live-Security-Header mit infra/caddy/security_headers.snippet.caddy
 # (Security-Audit 2026-11: Header-Drift zwischen Repo und Cluster-Caddy) und
 # die App-CSP mit infra/caddy/lumen.caddyfile (N9: ohne 'wasm-unsafe-eval',
-# blob:-Worker/-Medien und S3-Pfad).
+# blob: und S3-Pfad).
 #
 # Aufruf: infra/caddy/check-live-headers.sh [URL ...]
 #   Default-URLs: https://lumen.mr-development.de/ und .../marketplace

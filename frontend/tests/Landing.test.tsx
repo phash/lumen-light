@@ -39,6 +39,25 @@ describe("Landing", () => {
     },
   );
 
+  it.each(["de", "en"] as const)("kein Text RAW im Browser — %s", (loc) => {
+    const { container } = renderLanding(loc);
+    const text = container.textContent ?? "";
+    expect(text).not.toMatch(/im Browser|in (your|the) browser|WebGL|libraw-wasm/i);
+    expect(JSON.stringify(CONTENT[loc])).not.toMatch(/im Browser|in (your|the) browser|WebGL/i);
+  });
+
+  it.each(["de", "en"] as const)("Links zu /download und /marketplace — %s", (loc) => {
+    renderLanding(loc);
+    expect(screen.getByTestId("landing-cta-download")).toHaveAttribute("href", "/download");
+    expect(screen.getByTestId("landing-cta-marketplace")).toHaveAttribute("href", "/marketplace");
+  });
+
+  it("nennt Linux und Windows", () => {
+    const { container } = renderLanding("de");
+    expect(container.textContent).toMatch(/Linux/);
+    expect(container.textContent).toMatch(/Windows/);
+  });
+
   it("rendert den Vergleichsblock mit beiden Produkten", () => {
     renderLanding("de");
     const compare = screen.getByTestId("landing-compare");

@@ -1,6 +1,6 @@
 /**
- * SSR-Entry fuer das Prerendering der Public-Routes (Landing, Datenschutz,
- * Impressum). Wird von `scripts/prerender.mjs` nach `vite build --ssr`
+ * SSR-Entry fuer das Prerendering der Public-Routes (Landing, Marketplace,
+ * Download, Datenschutz, Impressum). Wird von `scripts/prerender.mjs` nach `vite build --ssr`
  * benutzt, um statisches HTML in den `#root`-Container zu schreiben — damit
  * Crawler und KI-Engines (kein JS) echten Inhalt sehen.
  *
@@ -18,6 +18,7 @@ import Header from "./components/Header";
 import { CONTENT } from "./i18n/content";
 import { jsonLdScripts } from "./i18n/structuredData";
 import Datenschutz from "./pages/Datenschutz";
+import Download from "./pages/Download";
 import Impressum from "./pages/Impressum";
 import Landing from "./pages/Landing";
 import MarketplaceIntro from "./pages/MarketplaceIntro";
@@ -53,6 +54,7 @@ export const PRERENDER_ROUTES: readonly string[] = [
   "/",
   "/en",
   "/marketplace",
+  "/download",
   "/datenschutz",
   "/impressum",
 ];
@@ -76,6 +78,7 @@ function Shell({ url }: { url: string }): ReactElement {
                 </div>
               }
             />
+            <Route path="/download" element={<Download />} />
             <Route path="/datenschutz" element={<Datenschutz />} />
             <Route path="/impressum" element={<Impressum />} />
           </Routes>
