@@ -310,10 +310,13 @@ impl Client {
 
     /// `true`, wenn `url` auf demselben Ursprung (Schema, Host, Port) wie der Server liegt.
     pub(crate) fn same_origin(&self, url: &str) -> bool {
-        let origin = self.base.origin();
-        url.len() > origin.len()
-            && url[..origin.len()].eq_ignore_ascii_case(origin)
-            && url.as_bytes()[origin.len()] == b'/'
+        // Auf Bytes vergleichen: ein Mehrbyte-Zeichen an der Grenze darf nie zu einer Panik fuehren.
+        let origin = self.base.origin().as_bytes();
+        let url_b = url.as_bytes();
+        url_b
+            .get(..origin.len())
+            .is_some_and(|kopf| kopf.eq_ignore_ascii_case(origin))
+            && url_b.get(origin.len()) == Some(&b'/')
             && !url
                 .chars()
                 .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
@@ -344,5 +347,34 @@ impl Client {
             self.agent.post(url).send_form(form.iter().copied()),
             JSON_LIMIT,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn client() -> Client {
+        Client::new(
+            ServerUrl::parse("http://127.0.0.1:8000").expect("url"),
+            semver::Version::new(0, 1, 0),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+    }
+
+    #[test]
+    fn same_origin_ohne_panik_bei_mehrbyte_zeichen() {
+        let c = client();
+        // 'ä' (2 Byte) liegt genau auf der Grenze der Ursprungslaenge.
+        assert!(!c.same_origin("http://127.0.0.1:800ä/x"));
+        assert!(!c.same_origin("http://127.0.0.1:80ää"));
+        assert!(!c.same_origin("ä"));
+        assert!(!c.same_origin("http://127.0.0.1:8000ä/x"));
+        assert!(c.same_origin("http://127.0.0.1:8000/auth/x"));
+        assert!(c.same_origin("HTTP://127.0.0.1:8000/auth/x"));
+        assert!(!c.same_origin("http://127.0.0.1:8000"));
+        assert!(!c.same_origin("http://127.0.0.1:80001/x"));
+        assert!(!c.same_origin("http://127.0.0.1:8000.evil.org/x"));
     }
 }

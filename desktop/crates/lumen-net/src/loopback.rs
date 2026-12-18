@@ -34,8 +34,11 @@ const PAGE_OK: &str = "Anmeldung abgeschlossen, du kannst zur App zurück.";
 const PAGE_FAILED: &str = "Anmeldung fehlgeschlagen. Bitte starte sie in Lumen neu.";
 /// Hoechstgroesse des Anfragekopfs.
 const HEAD_LIMIT: usize = 16 * 1024;
-/// Lesefrist je Verbindung: eine stumme Verbindung blockiert den Empfaenger nicht lange.
-const READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// Gesamtfrist je Verbindung ab Annahme (auch gegen Sender, die Byte fuer Byte troepfeln);
+/// zusaetzlich nie ueber das Ende der Anmeldung hinaus.
+const CONN_DEADLINE: Duration = Duration::from_secs(5);
+/// Schreibfrist fuer die Antwortseite.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 const POLL: Duration = Duration::from_millis(25);
 
 /// Laufender Empfaenger. Drop bricht nicht ab, dafuer [`Loopback::cancel`].
@@ -88,7 +91,8 @@ fn accept_one(
         }
         match listener.accept() {
             Ok((stream, _)) => {
-                if let Some(ergebnis) = handle(stream, expected_state) {
+                let frist = (Instant::now() + CONN_DEADLINE).min(ende);
+                if let Some(ergebnis) = handle(stream, expected_state, frist) {
                     return ergebnis;
                 }
             }
@@ -99,11 +103,10 @@ fn accept_one(
 }
 
 /// `None` = keine Callback-Anfrage (z. B. `/favicon.ico`), weiter warten.
-fn handle(mut stream: TcpStream, expected_state: &str) -> Option<CallbackResult> {
+fn handle(mut stream: TcpStream, expected_state: &str, frist: Instant) -> Option<CallbackResult> {
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(READ_TIMEOUT));
-    let Some(ziel) = read_target(&mut stream) else {
+    let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+    let Some(ziel) = read_target(&mut stream, frist) else {
         respond(&mut stream, 400, PAGE_FAILED);
         return None;
     };
@@ -145,11 +148,17 @@ fn handle(mut stream: TcpStream, expected_state: &str) -> Option<CallbackResult>
     }
 }
 
-/// Liest den Kopf und liefert das Ziel einer `GET`-Anfrage.
-fn read_target(stream: &mut TcpStream) -> Option<String> {
+/// Liest den Kopf bis `frist` und liefert das Ziel einer `GET`-Anfrage.
+fn read_target(stream: &mut TcpStream, frist: Instant) -> Option<String> {
     let mut kopf = Vec::with_capacity(1024);
     let mut puffer = [0u8; 1024];
     while !kopf.windows(4).any(|w| w == b"\r\n\r\n") {
+        let rest = frist.saturating_duration_since(Instant::now());
+        if rest.is_zero() {
+            return None;
+        }
+        // Lesefrist = Restzeit (nie 0: das hiesse „ohne Frist“).
+        stream.set_read_timeout(Some(rest)).ok()?;
         let n = stream.read(&mut puffer).ok()?;
         if n == 0 {
             return None;
@@ -230,6 +239,64 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
+
+    /// Sendet alle `takt` ein Byte eines nie endenden Anfragekopfs.
+    fn langsamer_sender(port: u16, takt: Duration, dauer: Duration) {
+        thread::spawn(move || {
+            let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) else {
+                return;
+            };
+            let start = Instant::now();
+            for b in b"GET /callback?state=x".iter().cycle() {
+                if start.elapsed() > dauer || s.write_all(&[*b]).is_err() {
+                    return;
+                }
+                thread::sleep(takt);
+            }
+        });
+    }
+
+    #[test]
+    fn langsamer_sender_haelt_gesamtfrist_nicht_auf() {
+        let (tx, rx) = mpsc::channel();
+        let start = Instant::now();
+        let l = Loopback::start("s".into(), Duration::from_millis(800), move |r| {
+            let _ = tx.send(r);
+        })
+        .expect("start");
+        langsamer_sender(l.port, Duration::from_millis(200), Duration::from_secs(20));
+        let r = rx
+            .recv_timeout(Duration::from_secs(4))
+            .expect("Gesamtfrist muss trotz langsamem Sender greifen");
+        assert!(matches!(r, CallbackResult::Timeout), "{r:?}");
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn langsamer_sender_blockiert_echten_callback_nicht_lange() {
+        let (tx, rx) = mpsc::channel();
+        let l = Loopback::start("s".into(), Duration::from_secs(60), move |r| {
+            let _ = tx.send(r);
+        })
+        .expect("start");
+        langsamer_sender(l.port, Duration::from_millis(200), Duration::from_secs(60));
+        thread::sleep(Duration::from_millis(100));
+        let port = l.port;
+        thread::spawn(move || {
+            if let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) {
+                let _ = s.write_all(b"GET /callback?code=c1&state=s HTTP/1.1\r\nHost: x\r\n\r\n");
+                let mut rest = Vec::new();
+                let _ = s.read_to_end(&mut rest);
+            }
+        });
+        // Frist je Verbindung 5 s: danach kommt der echte Callback dran.
+        let r = rx
+            .recv_timeout(Duration::from_secs(9))
+            .expect("Callback nach der Frist je Verbindung");
+        assert!(matches!(r, CallbackResult::Code(_)), "{r:?}");
+        l.cancel();
+    }
 
     #[test]
     fn prozent_dekodieren() {

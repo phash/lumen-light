@@ -59,6 +59,8 @@ pub enum NetRequest {
     Download(Uuid),
     /// Anmelden im System-Browser; Ergebnis als [`NetEvent::LoginState`].
     Login,
+    /// Bricht eine laufende Browser-Anmeldung ab; ein bestehendes Konto bleibt angemeldet.
+    CancelLogin,
     /// Abmelden: lokal loeschen, bei Keycloak widerrufen.
     Logout,
     /// Eigenes Profil (Handle). Ohne Anmeldung kein Netz, nur [`NetEvent::LoginState`].
@@ -380,6 +382,7 @@ impl Worker {
                 };
                 self.account.begin_login(client, &make, emit);
             }
+            NetRequest::CancelLogin => self.account.cancel_pending_login(emit),
             NetRequest::Logout => self.account.logout(client, emit),
             NetRequest::Profile => {
                 let result = self.account.with_auth(client, emit, fetch_profile);

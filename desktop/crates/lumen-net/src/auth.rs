@@ -363,7 +363,13 @@ impl Account {
             }
         };
         self.display_name = None;
+        let altes = self.refresh.take();
         self.take_tokens(tokens);
+        // Anmeldung ueber eine bestehende: altes Refresh-Token bestmoeglich widerrufen; ein Fehler
+        // aendert nichts an der neuen Anmeldung.
+        if let Some(alt) = altes.filter(|alt| Some(alt) != self.refresh.as_ref()) {
+            let _ = self.revoke(client, &alt);
+        }
         // Anzeigename = Handle; ohne Handle oder bei Fehler zeigt die App „Angemeldet“.
         if let Ok(p) = self.with_auth(client, emit, fetch_profile) {
             self.display_name = p.handle;
@@ -386,7 +392,15 @@ impl Account {
         if let Some(r) = t.refresh_token.filter(|r| !r.is_empty()) {
             let r = Secret::new(r);
             self.persistent = match self.store.as_ref() {
-                Some(s) => s.save(r.expose()).is_ok() && s.persistent(),
+                Some(s) => match s.save(r.expose()) {
+                    Ok(()) => s.persistent(),
+                    Err(_) => {
+                        // Nach einer Rotation ist das gespeicherte Token tot: Eintrag loeschen,
+                        // die Anmeldung gilt nur noch im Speicher.
+                        s.clear();
+                        false
+                    }
+                },
                 None => false,
             };
             self.refresh = Some(r);
@@ -433,10 +447,9 @@ impl Account {
                 }
                 Ok(self.access.as_ref().expect("gerade gesetzt").token.clone())
             }
-            (400 | 401, _) => {
-                self.clear_local();
-                self.emit_state(emit, Some(AccountNotice::ReloginRequired));
-                Err(NetError::Unauthorized)
+            (401, _) => Err(self.reject(emit)),
+            (400, body) if oauth_error(&body).as_deref() == Some("invalid_grant") => {
+                Err(self.reject(emit))
             }
             (status, body) => Err(NetError::from_status(status, &body)),
         }
@@ -500,6 +513,34 @@ impl Account {
         }
     }
 
+    /// Widerruft ein Refresh-Token bei Keycloak; `true` bei 2xx.
+    fn revoke(&mut self, client: &Client, token: &Secret) -> bool {
+        let url = match self.oidc(client) {
+            Ok(Oidc {
+                revoke: Some(url), ..
+            }) => url.clone(),
+            _ => return false,
+        };
+        matches!(
+            client.post_form(
+                &url,
+                &[
+                    ("token", token.expose()),
+                    ("token_type_hint", "refresh_token"),
+                    ("client_id", CLIENT_ID),
+                ],
+            ),
+            Ok((200..=299, _))
+        )
+    }
+
+    /// Beendet eine laufende Browser-Anmeldung, ohne ein bestehendes Konto abzumelden.
+    pub(crate) fn cancel_pending_login(&mut self, emit: &mut dyn FnMut(NetEvent)) {
+        self.ensure_loaded();
+        self.cancel_login();
+        self.emit_state(emit, None);
+    }
+
     /// Abmelden (M7.2): lokal loeschen, dann bei Keycloak widerrufen; scheitert der Widerruf, bleibt
     /// es abgemeldet und die App bekommt [`AccountNotice::RevokeFailed`].
     pub(crate) fn logout(&mut self, client: &Client, emit: &mut dyn FnMut(NetEvent)) {
@@ -509,28 +550,21 @@ impl Account {
             self.emit_state(emit, None);
             return;
         };
-        let widerrufen = match self.oidc(client) {
-            Ok(Oidc {
-                revoke: Some(url), ..
-            }) => {
-                let url = url.clone();
-                matches!(
-                    client.post_form(
-                        &url,
-                        &[
-                            ("token", refresh.expose()),
-                            ("token_type_hint", "refresh_token"),
-                            ("client_id", CLIENT_ID),
-                        ],
-                    ),
-                    Ok((200..=299, _))
-                )
-            }
-            _ => false,
-        };
+        let widerrufen = self.revoke(client, &refresh);
         let notice = (!widerrufen).then_some(AccountNotice::RevokeFailed);
         self.emit_state(emit, notice);
     }
+}
+
+/// Feld `error` einer OAuth-Fehlerantwort (RFC 6749 5.2).
+fn oauth_error(body: &[u8]) -> Option<String> {
+    #[derive(Deserialize)]
+    struct OAuthError {
+        error: String,
+    }
+    serde_json::from_slice::<OAuthError>(body)
+        .ok()
+        .map(|e| e.error)
 }
 
 pub(crate) fn fetch_profile(client: &Client, token: &Secret) -> Result<Profile, NetError> {

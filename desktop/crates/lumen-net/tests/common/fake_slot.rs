@@ -2,6 +2,7 @@
 
 #![allow(dead_code)]
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use lumen_net::{SecretSlot, SlotError};
@@ -12,6 +13,8 @@ pub struct FakeSlot {
     pub inhalt: Arc<Mutex<Option<String>>>,
     /// `false` = kein Schluesselbund (jeder Zugriff scheitert).
     pub verfuegbar: bool,
+    /// `true` = Schreiben scheitert (z. B. Schluesselbund gesperrt), Lesen/Loeschen gehen.
+    pub set_scheitert: Arc<AtomicBool>,
 }
 
 impl FakeSlot {
@@ -19,6 +22,7 @@ impl FakeSlot {
         Self {
             inhalt: Arc::default(),
             verfuegbar: true,
+            set_scheitert: Arc::default(),
         }
     }
 
@@ -26,6 +30,7 @@ impl FakeSlot {
         Self {
             inhalt: Arc::default(),
             verfuegbar: false,
+            set_scheitert: Arc::default(),
         }
     }
 
@@ -43,7 +48,7 @@ impl SecretSlot for FakeSlot {
     }
 
     fn set(&self, secret: &str) -> Result<(), SlotError> {
-        if !self.verfuegbar {
+        if !self.verfuegbar || self.set_scheitert.load(Ordering::SeqCst) {
             return Err(SlotError::Unavailable);
         }
         *self.inhalt.lock().expect("lock") = Some(secret.to_string());

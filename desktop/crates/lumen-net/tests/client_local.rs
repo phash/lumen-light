@@ -7,7 +7,9 @@ mod testserver;
 use std::net::TcpListener;
 use std::time::{Duration, Instant};
 
-use lumen_net::{Net, NetError, NetEvent, NetRequest, ServerUrl, Sort};
+use lumen_net::{
+    AccountSetup, BrowserOpener, MemoryStore, Net, NetError, NetEvent, NetRequest, ServerUrl, Sort,
+};
 use semver::Version;
 use testserver::{Anfrage, Antwort, TestServer};
 use uuid::Uuid;
@@ -28,8 +30,28 @@ fn v010() -> Version {
     Version::new(0, 1, 0)
 }
 
+/// Nie `AccountSetup::default()`: kein echter Schluesselbund, kein echter Browser in Tests.
+fn spawn_mem(url: ServerUrl, version: Version) -> Net {
+    Net::spawn_with(
+        url,
+        version,
+        AccountSetup {
+            store: Box::new(|_| Box::new(MemoryStore::new())),
+            browser: Box::new(KeinBrowser),
+        },
+    )
+}
+
+struct KeinBrowser;
+
+impl BrowserOpener for KeinBrowser {
+    fn open(&self, _url: &str) -> std::io::Result<()> {
+        Err(std::io::Error::other("kein Browser im Test"))
+    }
+}
+
 fn net_fuer(server: &TestServer) -> Net {
-    Net::spawn(
+    spawn_mem(
         ServerUrl::parse(&server.url()).expect("Loopback-URL"),
         v010(),
     )
@@ -188,7 +210,7 @@ fn server_aus_offline_fehler() {
         l.local_addr().expect("addr").port()
     };
     let url = ServerUrl::parse(&format!("http://127.0.0.1:{port}")).expect("url");
-    let mut net = Net::spawn(url, v010());
+    let mut net = spawn_mem(url, v010());
     net.send(NetRequest::Meta);
     match eins(&mut net) {
         NetEvent::Meta { result, .. } => {
@@ -303,7 +325,7 @@ fn meta_min_version_zu_hoch_too_old() {
         )
     });
     let url = ServerUrl::parse(&server.url()).expect("url");
-    let mut alt = Net::spawn(url.clone(), Version::new(0, 1, 9));
+    let mut alt = spawn_mem(url.clone(), Version::new(0, 1, 9));
     alt.send(NetRequest::Meta);
     match eins(&mut alt) {
         NetEvent::Meta { result, .. } => {
@@ -313,7 +335,7 @@ fn meta_min_version_zu_hoch_too_old() {
         }
         e => panic!("unerwartet: {e:?}"),
     }
-    let mut passend = Net::spawn(url, Version::new(0, 2, 0));
+    let mut passend = spawn_mem(url, Version::new(0, 2, 0));
     passend.send(NetRequest::Meta);
     match eins(&mut passend) {
         NetEvent::Meta { result, .. } => {

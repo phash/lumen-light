@@ -51,6 +51,10 @@ struct Kc {
     revoked: Mutex<Vec<Anfrage>>,
     /// Token-Endpunkt auf fremdem Ursprung (Discovery-Pruefung).
     fremder_token_endpunkt: AtomicBool,
+    /// Refresh antwortet 400 ohne `invalid_grant` (z. B. Proxy), Token bleibt gueltig.
+    refresh_400_proxy: AtomicBool,
+    /// Widerruf antwortet 500.
+    revoke_scheitert: AtomicBool,
 }
 
 impl Kc {
@@ -101,7 +105,11 @@ impl Kc {
             ("POST", p) if p == format!("{OIDC}/token") => self.token(a),
             ("POST", p) if p == format!("{OIDC}/revoke") => {
                 self.revoked.lock().expect("lock").push(a.clone());
-                Antwort::bytes(200, "text/plain", b"")
+                if self.revoke_scheitert.load(Ordering::SeqCst) {
+                    Antwort::bytes(500, "text/plain", b"")
+                } else {
+                    Antwort::bytes(200, "text/plain", b"")
+                }
             }
             ("GET", "/api/v1/me/profile") => konto(Antwort::json(
                 200,
@@ -156,6 +164,9 @@ impl Kc {
             }
             Some("refresh_token") => {
                 self.refreshes.fetch_add(1, Ordering::SeqCst);
+                if self.refresh_400_proxy.load(Ordering::SeqCst) {
+                    return Antwort::bytes(400, "text/html", b"<html>Bad Request (Proxy)</html>");
+                }
                 let gueltig = self.refresh.lock().expect("lock").clone();
                 if self.reject_refresh.load(Ordering::SeqCst)
                     || gueltig.is_none()
@@ -190,7 +201,7 @@ enum Modus {
 #[derive(Clone)]
 struct FollowRedirect {
     kc: Arc<Kc>,
-    modus: Modus,
+    modus: Arc<Mutex<Modus>>,
     urls: Arc<Mutex<Vec<String>>>,
     /// Status je Callback (`Err` = Verbindung abgelehnt/abgebrochen), dazu der Body.
     antworten: Antworten,
@@ -200,7 +211,7 @@ impl FollowRedirect {
     fn new(kc: &Arc<Kc>, modus: Modus) -> Self {
         Self {
             kc: Arc::clone(kc),
-            modus,
+            modus: Arc::new(Mutex::new(modus)),
             urls: Arc::default(),
             antworten: Arc::default(),
         }
@@ -277,17 +288,18 @@ impl BrowserOpener for FollowRedirect {
     fn open(&self, url: &str) -> io::Result<()> {
         self.urls.lock().expect("lock").push(url.to_string());
         *self.kc.challenge.lock().expect("lock") = Some(param(url, "code_challenge"));
-        if self.modus == Modus::NurMerken {
+        let modus = *self.modus.lock().expect("lock");
+        if modus == Modus::NurMerken {
             return Ok(());
         }
         let port = port_von(url);
-        let state = if self.modus == Modus::FalscherState {
+        let state = if modus == Modus::FalscherState {
             "falscher-state".to_string()
         } else {
             param(url, "state")
         };
         let ziel = format!("/callback?code={CODE}&state={state}&session_state=x");
-        let mal = if self.modus == Modus::Zweimal { 2 } else { 1 };
+        let mal = if modus == Modus::Zweimal { 2 } else { 1 };
         let antworten = Arc::clone(&self.antworten);
         std::thread::spawn(move || {
             let addr = SocketAddr::from(([127, 0, 0, 1], port));
@@ -936,5 +948,148 @@ fn discovery_fremder_ursprung_abgelehnt() {
     assert!(
         a.browser.urls.lock().expect("lock").is_empty(),
         "Browser nicht geoeffnet"
+    );
+}
+
+#[test]
+fn rotation_nicht_gespeichert_loescht_alten_eintrag() {
+    let mut a = aufbau(Modus::Folgen);
+    anmelden(&mut a);
+    assert_eq!(a.slot.wert().as_deref(), Some("geheimer-refresh-1-x7"));
+    a.slot.set_scheitert.store(true, Ordering::SeqCst);
+    a.net.__expire_access();
+    a.net.send(NetRequest::MyPublished);
+    let e = bis(&mut a.net, |e| {
+        e.iter().any(|e| matches!(e, NetEvent::MyPublished { .. }))
+    });
+    assert!(
+        e.iter()
+            .any(|e| matches!(e, NetEvent::MyPublished { result: Ok(_), .. }))
+    );
+    assert_eq!(letzter_zustand(&e), Some((angemeldet(false), None)));
+    // Das alte Token ist nach der Rotation tot und darf nicht im Schluesselbund bleiben.
+    assert_eq!(a.slot.wert(), None);
+}
+
+#[test]
+fn neue_anmeldung_widerruft_altes_refresh() {
+    let mut a = aufbau(Modus::Folgen);
+    anmelden(&mut a);
+    let e = anmelden(&mut a);
+    assert_eq!(letzter_zustand(&e), Some((angemeldet(true), None)));
+    assert_eq!(a.slot.wert().as_deref(), Some("geheimer-refresh-2-x7"));
+    let widerrufen = a.kc.revoked.lock().expect("lock").clone();
+    assert_eq!(widerrufen.len(), 1);
+    assert_eq!(
+        widerrufen[0].feld("token").as_deref(),
+        Some("geheimer-refresh-1-x7")
+    );
+}
+
+#[test]
+fn neue_anmeldung_widerruf_scheitert_bleibt_angemeldet() {
+    let mut a = aufbau(Modus::Folgen);
+    anmelden(&mut a);
+    a.kc.revoke_scheitert.store(true, Ordering::SeqCst);
+    let e = anmelden(&mut a);
+    assert_eq!(letzter_zustand(&e), Some((angemeldet(true), None)));
+    assert_eq!(a.slot.wert().as_deref(), Some("geheimer-refresh-2-x7"));
+    assert_eq!(a.kc.revoked.lock().expect("lock").len(), 1);
+}
+
+#[test]
+fn refresh_400_ohne_invalid_grant_bleibt_angemeldet() {
+    let mut a = aufbau(Modus::Folgen);
+    anmelden(&mut a);
+    a.kc.refresh_400_proxy.store(true, Ordering::SeqCst);
+    a.net.__expire_access();
+    a.net.send(NetRequest::MyPublished);
+    let e = bis(&mut a.net, |e| {
+        e.iter().any(|e| matches!(e, NetEvent::MyPublished { .. }))
+    });
+    let fehler = e
+        .iter()
+        .find_map(|e| match e {
+            NetEvent::MyPublished { result, .. } => result.clone().err(),
+            _ => None,
+        })
+        .expect("Fehler");
+    assert!(
+        matches!(fehler, NetError::Server { .. }),
+        "voruebergehend, nicht abgemeldet: {fehler:?}"
+    );
+    assert!(
+        !e.iter().any(|e| matches!(
+            e,
+            NetEvent::LoginState {
+                state: AccountState::LoggedOut,
+                ..
+            }
+        )),
+        "{e:?}"
+    );
+    assert_eq!(a.slot.wert().as_deref(), Some("geheimer-refresh-1-x7"));
+    // Danach klappt es wieder.
+    a.kc.refresh_400_proxy.store(false, Ordering::SeqCst);
+    a.net.send(NetRequest::MyPublished);
+    let e = bis(&mut a.net, |e| {
+        e.iter().any(|e| matches!(e, NetEvent::MyPublished { .. }))
+    });
+    assert!(
+        e.iter()
+            .any(|e| matches!(e, NetEvent::MyPublished { result: Ok(_), .. }))
+    );
+}
+
+#[test]
+fn cancel_login_ohne_konto_gibt_port_frei() {
+    let mut a = aufbau(Modus::NurMerken);
+    a.net.send(NetRequest::Login);
+    bis(&mut a.net, |e| letzter_zustand(e).is_some());
+    let port = port_von(&a.browser.url());
+    a.net.send(NetRequest::CancelLogin);
+    let e = bis(&mut a.net, |e| {
+        letzter_zustand(e).is_some_and(|(s, _)| s != AccountState::LoggingIn)
+    });
+    assert_eq!(letzter_zustand(&e), Some((AccountState::LoggedOut, None)));
+    let start = Instant::now();
+    while TcpStream::connect(("127.0.0.1", port)).is_ok() {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "Port bleibt offen"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Spaeteres Ergebnis des Empfaengers (Cancelled) aendert nichts mehr.
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(a.net.poll().is_empty());
+}
+
+#[test]
+fn cancel_login_laesst_bestehendes_konto_angemeldet() {
+    let mut a = aufbau(Modus::Folgen);
+    anmelden(&mut a);
+    *a.browser.modus.lock().expect("lock") = Modus::NurMerken;
+    a.net.send(NetRequest::Login);
+    let e = bis(&mut a.net, |e| letzter_zustand(e).is_some());
+    assert_eq!(letzter_zustand(&e), Some((AccountState::LoggingIn, None)));
+    a.net.send(NetRequest::CancelLogin);
+    let e = bis(&mut a.net, |e| {
+        letzter_zustand(e).is_some_and(|(s, _)| s != AccountState::LoggingIn)
+    });
+    assert_eq!(letzter_zustand(&e), Some((angemeldet(true), None)));
+    assert_eq!(a.slot.wert().as_deref(), Some("geheimer-refresh-1-x7"));
+    assert!(
+        a.kc.revoked.lock().expect("lock").is_empty(),
+        "nichts widerrufen"
+    );
+    // Konto funktioniert weiter.
+    a.net.send(NetRequest::MyPublished);
+    let e = bis(&mut a.net, |e| {
+        e.iter().any(|e| matches!(e, NetEvent::MyPublished { .. }))
+    });
+    assert!(
+        e.iter()
+            .any(|e| matches!(e, NetEvent::MyPublished { result: Ok(_), .. }))
     );
 }
