@@ -29,7 +29,8 @@ Vor-Deploy-Backup, aber dieses hier ist der Rueckweg und wird geprueft:
 
 ```bash
 bash deployment/backup.sh
-ls -lt "$(. deployment/lib/env.sh && load_dotenv deployment/.env && echo "${BACKUP_DIR:-/opt/lumen/backups}")" | head -5
+BD="$(. deployment/lib/env.sh && . deployment/lib/ops.sh && load_dotenv deployment/.env && resolve_backup_dir)"   # wie backup.sh
+ls -lt "$BD" | head -5
 # erwartet: lumen-db-<ts>.sql.gz.gpg und keycloak-db-<ts>.sql.gz.gpg von eben
 ```
 
@@ -117,7 +118,7 @@ Erst wenn Schritte 2–5 gruen sind und die Seite laeuft:
 docker ps -a --filter name=lumen-garage --format '{{.Names}} {{.Status}}'
 docker stop lumen-garage
 docker rm lumen-garage
-docker rm lumen-garage-init 2>/dev/null || true   # Name kann <projekt>-lumen-garage-init-1 sein
+docker ps -aq --filter name=garage-init | xargs -r docker rm   # z. B. lumen-lumen-garage-init-1
 docker ps -a --filter name=garage --format '{{.Names}}'   # erwartet: leer
 ```
 
@@ -125,7 +126,8 @@ docker ps -a --filter name=garage --format '{{.Names}}'   # erwartet: leer
 
 ## 7. Volumes erst nach Manuels Freigabe loeschen
 
-Bis zur Freigabe bleiben die Volumes fuer einen Rollback vor N9 liegen:
+Bis zur Freigabe bleiben die Volumes fuer einen Rollback vor N9 liegen (die alten
+`bucket-*`-Backup-Archive dagegen laufen nach 14 Tagen aus, siehe unten):
 
 ```bash
 docker volume ls --filter name=lumen_lumen-garage --filter name=lumen_lumen-minio
@@ -137,13 +139,20 @@ docker volume ls --filter name=lumen_lumen-garage --filter name=lumen_lumen-mini
 ```bash
 docker volume rm lumen_lumen-garage-meta lumen_lumen-garage-data
 docker volume rm lumen_lumen-minio-data 2>/dev/null || true
-# Alte Bucket-Archive (Fotos der Web-Zeit) im BACKUP_DIR; backup.sh raeumt sie nicht mehr ab:
-find "${BACKUP_DIR:-/opt/lumen/backups}" -maxdepth 1 -type f -name 'bucket-*' -print   # erst ansehen
-find "${BACKUP_DIR:-/opt/lumen/backups}" -maxdepth 1 -type f -name 'bucket-*' -delete
 ```
 
-Danach die Altzeilen aus `deployment/.env` entfernen (Liste in Schritt 2). Offsite
-laufen alte `bucket-*`-Archive nach 30 Tagen von selbst aus (Ziel-Cron).
+Danach die Altzeilen aus `deployment/.env` entfernen (Liste in Schritt 2).
+
+Alte `bucket-*`-Backup-Archive (Fotos der Web-Zeit) laufen von selbst aus: lokal
+loescht `backup.sh` sie nach `RETENTION_DAYS` (14 Tage, wie in der
+Datenschutzerklaerung), offsite der Ziel-Cron nach 30 Tagen. Vorzeitig loeschen
+ist optional:
+
+```bash
+BD="$(. deployment/lib/env.sh && . deployment/lib/ops.sh && load_dotenv deployment/.env && resolve_backup_dir)"   # wie backup.sh
+find "$BD" -maxdepth 1 -type f -name 'bucket-*' -print   # erst ansehen
+find "$BD" -maxdepth 1 -type f -name 'bucket-*' -delete
+```
 
 ## 8. Header pruefen
 

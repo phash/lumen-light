@@ -24,9 +24,8 @@
 #     neuesten Archive der Klasse behalten. Ein dauerhaft ausfallender Export
 #     raeumt so nie das letzte gute Archiv ab.
 #   - Altlasten: seit N9 gibt es keinen Bucket mehr (Garage entfernt). Alte
-#     bucket-<zeit>.tar.gz[.gpg]-Archive fasst dieses Skript nicht mehr an;
-#     sie gehen zusammen mit den Garage-Volumes nach Manuels Freigabe
-#     (deployment/runbook-n9.md). MinIO-Reste laufen nach RETENTION_DAYS aus.
+#     bucket-*-Archive (Fotos der Web-Zeit) und MinIO-Reste laufen nach
+#     RETENTION_DAYS aus (Datenschutzerklaerung: 14 Tage), ohne Mindestanzahl.
 #   - offsite: 30 Tage, ausgefuehrt AM ZIEL per Cron des Backup-Users (dieses
 #     Script loescht dort bewusst nichts, rsync ohne --delete):
 #       15 4 * * *  find /srv/lumen -maxdepth 1 -type f -name '*.gpg' -mtime +30 -delete
@@ -193,10 +192,11 @@ for cls in lumen-db keycloak-db; do
     echo "   $cls: Lauf fehlgeschlagen -> keine Retention"
   fi
 done
-# Altlasten: Einmal-Archiv der MinIO-Migration und MinIO-Spiegel-Verzeichnisse
-# (bis 2026-10) laufen nach Alter aus. bucket-<zeit>-Archive (Garage bis N9)
-# bleiben bis zur Freigabe im Runbook.
-find "$BACKUP_DIR" -maxdepth 1 -type f -name "bucket-minio-migration-*" -mtime "+${RETENTION_DAYS}" -delete
+# Altlasten laufen nach Alter aus (Datenschutzerklaerung): bucket-*-Archive
+# (Garage bis N9, inkl. Einmal-Archiv der MinIO-Migration) und MinIO-Spiegel-
+# Verzeichnisse (bis 2026-10). Neue entstehen nicht mehr.
+find "$BACKUP_DIR" -maxdepth 1 -type f -name "bucket-*" -mtime "+${RETENTION_DAYS}" -print -delete \
+  | sed 's|.*/|   Retention: Altlast |'
 find "$BACKUP_DIR" -maxdepth 1 -type d -name "minio-*" -mtime "+${RETENTION_DAYS}" -exec rm -rf {} +
 
 OFFSITE_FAILED=0

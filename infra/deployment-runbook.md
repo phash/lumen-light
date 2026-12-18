@@ -32,7 +32,7 @@ ssh musikersuche@musikersuche.org
 cd /opt && git clone https://github.com/phash/lumen-light.git lumen && cd lumen
 cp deployment/.env.example deployment/.env   # Secrets ausfüllen!
 #   cat > deployment/config.prod.js  (liegt schon im Repo, ggf. Domain prüfen)
-sudo install -d -m 755 /srv/lumen/releases   # Download-Seite (leer = 404)
+sudo install -d -m 755 -o musikersuche -g musikersuche /srv/lumen/releases   # Download-Seite (leer = 404)
 bash deployment/deploy.sh
 ```
 
@@ -283,7 +283,7 @@ laufen nicht als Postgres-Superuser.
 | Rolle | Rechte | Wer nutzt sie |
 |---|---|---|
 | `lumen_migrator` | Owner der App-DB und aller Objekte (DDL) | nur Alembic, per `deploy.sh` (`MIGRATION_DATABASE_URL`) |
-| `lumen_app` | nur `SELECT/INSERT/UPDATE/DELETE` + Sequenzen, kein `CREATE/ALTER/DROP/TRUNCATE`, `alembic_version` nur lesend; neue Tabellen per `ALTER DEFAULT PRIVILEGES` | API, Janitor, Backfills, `s3_archive` |
+| `lumen_app` | nur `SELECT/INSERT/UPDATE/DELETE` + Sequenzen, kein `CREATE/ALTER/DROP/TRUNCATE`, `alembic_version` nur lesend; neue Tabellen per `ALTER DEFAULT PRIVILEGES` | API, Janitor |
 | `keycloak` | Owner der DB `keycloak` | Keycloak |
 | `POSTGRES_USER` | Superuser | nur Init, Admin, Backup (`pg_dump`) |
 
@@ -612,9 +612,9 @@ und alarmiert (`ALERT_CMD`). Abgebrochene Laeufe hinterlassen keine
 Klartext-Teildateien. `deploy.sh` ruft es vor jedem Upgrade auf.
 
 **Seit N9 keine Klasse `bucket` mehr** (Garage entfernt). Alte
-`bucket-<zeit>.tar.gz.gpg`-Archive (Fotos der Web-Zeit) raeumt `backup.sh`
-nicht mehr ab; sie gehen zusammen mit den Garage-Volumes nach Manuels Freigabe
-(`deployment/runbook-n9.md`). Offsite laufen sie nach 30 Tagen aus.
+`bucket-<zeit>.tar.gz.gpg`-Archive (Fotos der Web-Zeit) loescht `backup.sh`
+nach `RETENTION_DAYS` (14 Tage, wie in der Datenschutzerklaerung; ohne
+Mindestanzahl, es entstehen keine neuen). Offsite laufen sie nach 30 Tagen aus.
 
 **`BACKUP_DIR`:** aus `.env`, sonst `/opt/lumen/backups` (falls vorhanden —
 heutiges Prod), sonst `/opt/backups/lumen`. Empfehlung: in `.env` explizit

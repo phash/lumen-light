@@ -133,7 +133,8 @@ seed bucket-minio-migration .tar.gz.gpg 30
 run_backup || { echo "FAIL Retention-Lauf: Exit != 0"; cat "$T/out"; FAIL=1; }
 # heute + 5 junge bleiben, nur das 20 Tage alte geht (nicht unter den 3 neuesten).
 eq "junge Archive bleiben, altes geht" "$(count 'lumen-db-*')" 6
-eq "alte Garage-Bucket-Archive bleiben bis zur Freigabe (Runbook)" "$(count 'bucket-2*')" 3
+eq "alte Bucket-Archive: nur das junge bleibt (14 Tage, ohne Mindestanzahl)" "$(count 'bucket-2*')" 1
+eq "Altlast-Retention im Log" "$(grep -c 'Retention: Altlast bucket-' "$T/out" || true)" 3
 eq "kein neues Bucket-Archiv" "$(find "$BK" -maxdepth 1 -name "bucket-$(date +%Y%m%d)-*" | wc -l | tr -d ' ')" 0
 eq "Migrationsarchiv: junges bleibt, altes geht" "$(count 'bucket-minio-migration-*')" 1
 

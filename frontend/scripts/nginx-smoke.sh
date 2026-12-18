@@ -140,6 +140,14 @@ c="$(cc /downloads/releases.json)"
 check "/downloads/releases.json: Cache-Control no-cache (Cache-Control: $c)" eq "$c" "no-cache"
 c="$(cc /downloads/lumen-0.1.0-x86_64.AppImage)"
 check "/downloads/<installer>: lang + immutable (Cache-Control: $c)" eq "$c" "public, max-age=31536000, immutable"
+# Sandbox-CSP + nosniff auf Releases (Datei und 404), damit nichts als Dokument laeuft.
+hdr() { curl -s -o /dev/null -D - "$base$1" | tr -d '\r' | sed -n "s/^$2: //Ip" | head -n1; }
+for path in /downloads/releases.json /downloads/lumen-0.1.0-x86_64.AppImage /downloads/fehlt.exe; do
+  h="$(hdr "$path" Content-Security-Policy)"
+  check "$path: Sandbox-CSP (CSP: $h)" eq "$h" "default-src 'none'; sandbox"
+  h="$(hdr "$path" X-Content-Type-Options)"
+  check "$path: nosniff ($h)" eq "$h" "nosniff"
+done
 
 server="$(curl -s -o /dev/null -w '%header{server}' "$base/")"
 check "Server-Header ohne Version (Server: $server)" eq "$server" "nginx"
