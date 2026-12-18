@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Smoke-Test fuer deployment/docker-compose.prod.yml (ohne Keycloak/Caddy):
-# baut API + Web, faehrt db/redis/garage/api/web mit read_only-Rootfs hoch und
+# baut API + Web, faehrt db/redis/api/web mit read_only-Rootfs hoch und
 # spielt den deploy.sh-Ablauf nach: Rollen-Script, Migration als
 # lumen_migrator per `compose run`, Start der API ohne Migration
-# (LUMEN_MIGRATE_ON_START=0), dann Health, read_only, DB-Rechte, Janitor und
-# Bucket-Export, danach Restore-Rundlauf wie im Runbook (Dump, leere DBs,
-# Rollen, Restore, Rollen, API als lumen_app) und Abgleich DB <-> Bucket.
+# (LUMEN_MIGRATE_ON_START=0), dann Health, read_only, DB-Rechte, Janitor,
+# Releases-Ordner (/downloads/, N9), danach Restore-Rundlauf wie im Runbook
+# (Dump, leere DBs, Rollen, Restore, Rollen, API als lumen_app).
+# Seit N9 ohne Garage: kein S3-Dienst, kein Bucket-Export.
 # Eigener Projektname + Containernamen, raeumt sich selbst ab
 # (down -v nur fuer dieses Smoke-Projekt).
 #   bash deployment/tests/smoke-prod-compose.sh   (testbox, ~5-10 min)
@@ -38,14 +39,6 @@ KEYCLOAK_DB_PASSWORD=$(hex 16)
 KC_HOSTNAME=http://localhost/auth
 KEYCLOAK_ISSUER=http://localhost/auth/realms/lumen
 KEYCLOAK_AUDIENCE=lumen-api
-GARAGE_RPC_SECRET=$(hex 32)
-GARAGE_ADMIN_TOKEN=$(hex 32)
-GARAGE_S3_ENDPOINT=http://lumen-garage:3900
-GARAGE_S3_PUBLIC_ENDPOINT=http://localhost
-GARAGE_S3_REGION=garage
-GARAGE_S3_BUCKET=lumen-images
-GARAGE_S3_ACCESS_KEY_ID=GK$(hex 12)
-GARAGE_S3_SECRET_ACCESS_KEY=$(hex 32)
 CORS_ORIGIN=http://localhost
 EOF
 chmod 600 "$T/.env"
@@ -53,12 +46,15 @@ chmod 600 "$T/.env"
 . "$ROOT/deployment/lib/env.sh"
 load_dotenv "$T/.env"
 echo 'window.__APP_CONFIG__ = {};' > "$T/config.js"
-# Eigene Containernamen (Prod-Namen koennten auf dem Host belegt sein) und
-# config.js aus dem Temp-Verzeichnis.
-python3 - "$T/override.yml" "$P" "$T/config.js" <<'PY'
+# Releases-Ordner: Temp-Verzeichnis statt /srv/lumen/releases (der Host-Pfad
+# bleibt unberuehrt; compose ersetzt den Mount mit gleichem Ziel).
+mkdir -p "$T/releases"; chmod 755 "$T/releases"
+# Eigene Containernamen (Prod-Namen koennten auf dem Host belegt sein),
+# config.js und Releases aus dem Temp-Verzeichnis.
+python3 - "$T/override.yml" "$P" "$T/config.js" "$T/releases" <<'PY'
 import sys
-path, p, cfg = sys.argv[1:4]
-svcs = ["lumen-db", "lumen-redis", "lumen-keycloak", "lumen-garage", "lumen-api", "lumen-web"]
+path, p, cfg, rel = sys.argv[1:5]
+svcs = ["lumen-db", "lumen-redis", "lumen-keycloak", "lumen-api", "lumen-web"]
 out = ["services:"]
 for s in svcs:
     out.append(f"  {s}:")
@@ -66,6 +62,7 @@ for s in svcs:
     if s == "lumen-web":
         out.append("    volumes:")
         out.append(f"      - {cfg}:/usr/share/nginx/html/config.js:ro")
+        out.append(f"      - {rel}:/srv/releases:ro")
 open(path, "w").write("\n".join(out) + "\n")
 PY
 C=(docker compose -p "$P" -f "$ROOT/deployment/docker-compose.prod.yml" -f "$T/override.yml" --env-file "$T/.env")
@@ -86,6 +83,24 @@ import json, sys
 s = json.load(sys.stdin)["services"]
 print(",".join(sorted(k for k, v in s.items() if "image" in v and "build" not in v and "@sha256:" not in v["image"])))')"
 [ -z "$DIG" ] && ok "alle Service-Images per Digest gepinnt" || bad "ohne Digest: $DIG"
+# Garage ist weg (N9): kein Service, kein Volume, keine GARAGE_*-Variable.
+GAR="$("${C[@]}" config --format json | python3 -c '
+import json, sys
+c = json.load(sys.stdin)
+hits = [k for k in c.get("services", {}) if "garage" in k or "s3" in k]
+hits += [k for k in c.get("volumes", {}) if "garage" in k or "minio" in k]
+hits += [f"{k}:{e}" for k, v in c.get("services", {}).items() for e in (v.get("environment") or {}) if e.startswith("GARAGE_")]
+print(",".join(hits))')"
+[ -z "$GAR" ] && ok "compose ohne Garage/S3" || bad "Garage-Reste: $GAR"
+# Prod-Datei (ohne Override): Releases-Mount read-only mit create_host_path.
+# compose config gibt create_host_path nur aus, wenn es false ist (true = Standard).
+REL="$(docker compose -p "$P" -f "$ROOT/deployment/docker-compose.prod.yml" --env-file "$T/.env" config --format json | python3 -c '
+import json, sys
+v = json.load(sys.stdin)["services"]["lumen-web"]["volumes"]
+m = [x for x in v if x.get("target") == "/srv/releases"]
+print("ok" if len(m) == 1 and m[0].get("source") == "/srv/lumen/releases" and m[0].get("read_only")
+      and m[0].get("bind", {}).get("create_host_path", True) is not False else m)')"
+[ "$REL" = ok ] && ok "lumen-web: /srv/lumen/releases -> /srv/releases (ro, create_host_path)" || bad "Releases-Mount: $REL"
 
 echo "--- build (api, web)"
 "${C[@]}" build lumen-api lumen-web >"$T/build.log" 2>&1 || { tail -40 "$T/build.log"; bad "build"; exit 1; }
@@ -114,8 +129,8 @@ psql_app() {
 psql_app "SELECT count(*) FROM users" >/dev/null && ok "lumen_app liest users" || bad "lumen_app SELECT"
 if psql_app "CREATE TABLE smoke (id int)" >/dev/null; then bad "lumen_app darf CREATE TABLE"; else ok "lumen_app ohne DDL"; fi
 
-echo "--- redis, garage, api, web"
-"${C[@]}" up -d lumen-redis lumen-garage lumen-garage-init lumen-api lumen-web >"$T/up.log" 2>&1 \
+echo "--- redis, api, web"
+"${C[@]}" up -d lumen-redis lumen-api lumen-web >"$T/up.log" 2>&1 \
   || { tail -30 "$T/up.log"; bad "up"; }
 healthy() {
   local s
@@ -140,30 +155,31 @@ EX=("${C[@]}" exec -T)
 "${EX[@]}" lumen-web sh -c 'touch /usr/share/nginx/html/x' 2>/dev/null && bad "web: html beschreibbar" || ok "web: Root-FS read-only"
 "${EX[@]}" lumen-db sh -c 'touch /x' 2>/dev/null && bad "db: Root-FS beschreibbar" || ok "db: Root-FS read-only"
 
-echo "--- Janitor + Bucket-Export (wie Cron/backup.sh, als lumen_app)"
+echo "--- Releases-Ordner (/downloads/, N9)"
+code_web() { "${EX[@]}" lumen-api curl -s -o /dev/null -w '%{http_code}' "http://lumen-web:8080$1"; }
+c="$(code_web /downloads/releases.json)"
+[ "$c" = 404 ] && ok "ohne releases.json: 404" || bad "ohne releases.json: $c statt 404"
+echo '{"releases":[]}' > "$T/releases/releases.json"; chmod 644 "$T/releases/releases.json"
+c="$(code_web /downloads/releases.json)"
+[ "$c" = 200 ] && ok "mit releases.json: 200" || bad "mit releases.json: $c statt 200"
+"${EX[@]}" lumen-web sh -c 'touch /srv/releases/x' 2>/dev/null && bad "web: Releases beschreibbar" || ok "web: Releases read-only"
+c="$(code_web /lumen-images/)"
+[ "$c" = 404 ] && ok "/lumen-images/: 404" || bad "/lumen-images/: $c statt 404"
+
+echo "--- Janitor (wie Cron, als lumen_app)"
 if "${EX[@]}" lumen-api python -m scripts.janitor >"$T/janitor.json" 2>"$T/janitor.err"; then
   ok "Janitor laeuft als lumen_app: $(head -c 200 "$T/janitor.json")"
 else
   bad "Janitor: $(cat "$T/janitor.json" "$T/janitor.err" | tail -5)"
 fi
-if "${EX[@]}" lumen-api python -m scripts.s3_archive export | gzip > "$T/bucket.tar.gz"; then
-  ok "Bucket-Export ($(wc -c < "$T/bucket.tar.gz") Bytes)"
-else
-  bad "Bucket-Export"
-fi
 
 echo "--- Restore-Rundlauf (Runbook \"Restore in Prod\": Dump -> leere DBs -> Rollen -> psql ON_ERROR_STOP -> Rollen)"
-# Testdaten als Laufzeit-Rolle: ein User, ein Bild, dessen Original NICHT im
-# Bucket liegt (wie ein waehrend des Exports geloeschtes Objekt).
+# Testdaten als Laufzeit-Rolle: ein User.
 psql_app "INSERT INTO users (id, keycloak_sub, email) VALUES (gen_random_uuid(), 'smoke-restore', 'restore@example.org')" >/dev/null \
   || bad "Testdaten: users"
 USER_ID="$(psql_app "SELECT id FROM users WHERE keycloak_sub = 'smoke-restore'")"
-MISSING_KEY="$USER_ID/originals/fehlt-im-bucket"
-psql_app "INSERT INTO images (id, user_id, bucket_key, original_filename, content_type, upload_state)
-          VALUES (gen_random_uuid(), '$USER_ID', '$MISSING_KEY', 'x.jpg', 'image/jpeg', 'ready')" >/dev/null \
-  || bad "Testdaten: images"
 psql_su() { "${C[@]}" exec -T lumen-db psql -X -q -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" "$@"; }
-counts() { psql_su -d "$POSTGRES_DB" -tAc "SELECT (SELECT count(*) FROM users) || '/' || (SELECT count(*) FROM images) || '/' || (SELECT version_num FROM alembic_version)"; }
+counts() { psql_su -d "$POSTGRES_DB" -tAc "SELECT (SELECT count(*) FROM users) || '/' || (SELECT count(*) FROM presets) || '/' || (SELECT version_num FROM alembic_version)"; }
 PRE="$(counts)"
 "${C[@]}" exec -T lumen-db pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB" > "$T/lumen-db.sql"
 "${C[@]}" exec -T lumen-db pg_dump -U "$POSTGRES_USER" keycloak > "$T/keycloak-db.sql"
@@ -182,29 +198,19 @@ else
 fi
 roles >/dev/null && ok "Rollen-Script nach Restore" || bad "Rollen-Script nach Restore"
 eq_ok() { if [ "$2" = "$3" ]; then ok "$1 ($2)"; else bad "$1: erwartet [$3], bekommen [$2]"; fi; }
-eq_ok "Restore: users/images/alembic wie vor dem Dump" "$(counts)" "$PRE"
+eq_ok "Restore: users/presets/alembic wie vor dem Dump" "$(counts)" "$PRE"
 "${C[@]}" up -d lumen-api lumen-web >"$T/up2.log" 2>&1 || { tail -20 "$T/up2.log"; bad "up nach Restore"; }
 healthy lumen-api && ok "lumen-api healthy nach Restore" || bad "lumen-api nach Restore"
 healthy lumen-web && ok "lumen-web healthy nach Restore" || bad "lumen-web nach Restore"
 "${EX[@]}" lumen-api curl -fsS http://lumen-web:8080/api/v1/health >/dev/null \
   && ok "nach Restore: /api/v1/health" || bad "nach Restore: health"
-psql_app "UPDATE images SET rating = 3 WHERE user_id = '$USER_ID'" >/dev/null \
-  && ok "nach Restore: lumen_app schreibt (UPDATE images)" || bad "nach Restore: UPDATE als lumen_app"
-psql_app "INSERT INTO image_edits (image_id, state) SELECT id, '{}'::jsonb FROM images WHERE user_id = '$USER_ID'" >/dev/null \
-  && ok "nach Restore: lumen_app schreibt (INSERT image_edits)" || bad "nach Restore: INSERT als lumen_app"
+psql_app "UPDATE users SET email = 'restore2@example.org' WHERE id = '$USER_ID'" >/dev/null \
+  && ok "nach Restore: lumen_app schreibt (UPDATE users)" || bad "nach Restore: UPDATE als lumen_app"
+psql_app "INSERT INTO users (id, keycloak_sub, email) VALUES (gen_random_uuid(), 'smoke-restore-2', 'r3@example.org')" >/dev/null \
+  && ok "nach Restore: lumen_app schreibt (INSERT users)" || bad "nach Restore: INSERT als lumen_app"
 if psql_app "CREATE TABLE smoke2 (id int)" >/dev/null; then bad "nach Restore: lumen_app darf DDL"; else ok "nach Restore: lumen_app ohne DDL"; fi
 CUR="$("${EX[@]}" lumen-api alembic current 2>/dev/null | tail -n 1 || true)"
 HEAD="$("${EX[@]}" lumen-api alembic heads 2>/dev/null | tail -n 1 || true)"
 if [ -n "$CUR" ]; then eq_ok "nach Restore: alembic current = head" "$CUR" "$HEAD"; else bad "nach Restore: alembic current leer"; fi
-
-echo "--- Abgleich DB <-> Bucket (Runbook \"Restore in Prod\")"
-psql_su -d "$POSTGRES_DB" -tAc "
-  SELECT bucket_key FROM images WHERE upload_state = 'ready'
-  UNION SELECT thumb_key FROM images WHERE thumb_key IS NOT NULL
-  UNION SELECT preview_key FROM images WHERE preview_key IS NOT NULL
-  UNION SELECT preview_key FROM presets WHERE preview_key IS NOT NULL" \
-  | LC_ALL=C sort -u > "$T/db-keys"
-"${EX[@]}" lumen-api python -m scripts.s3_archive manifest | cut -f1 | LC_ALL=C sort -u > "$T/bucket-keys"
-eq_ok "Abgleich meldet genau den fehlenden Key" "$(LC_ALL=C comm -23 "$T/db-keys" "$T/bucket-keys")" "$MISSING_KEY"
 
 [ "$FAIL" = 0 ] && echo "ALLE TESTS OK" || { echo "TESTS FEHLGESCHLAGEN"; exit 1; }

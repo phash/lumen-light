@@ -1,4 +1,4 @@
-# Lokaler Dev-Stack: Postgres + Keycloak + RustFS (S3-Stand-in).
+# Lokaler Dev-Stack: Postgres + Keycloak (seit N9 ohne S3).
 # Lumen-Backend + Frontend laufen NICHT hier (Issuer-Matching macht das
 # friemelig — kommt in Iteration 7 als Production-Deploy).
 #
@@ -11,7 +11,10 @@
 # Ports nur auf 127.0.0.1 (Default-Credentials sollen nicht im LAN haengen).
 # Default-Admins (NICHT in Production verwenden):
 #   Keycloak: admin / admin
-#   S3:       minioadmin / minioadmin (RustFS)
+#
+# Keycloak importiert hier nur die Realm-JSON; kc_ensure_offline_rule aus
+# deployment/lib/ops.sh laeuft nicht. Eingebaute Dev-Clients koennen deshalb
+# weiter offline_access anfordern (nur Dev, Prod erzwingt deploy.sh).
 
 services:
   postgres:
@@ -48,59 +51,5 @@ services:
     volumes:
       - ../infra/keycloak/lumen-realm.json:/opt/keycloak/data/import/realm.json:ro
 
-  # S3-Stand-in. MinIO-Community-Images sind seit 2025 nicht mehr oeffentlich
-  # pullbar -> RustFS (S3-kompatibel, gleicher Port 9000). Credentials bleiben
-  # minioadmin/minioadmin, damit bestehende .env.local/Docs weiter passen.
-  # Garage wie in Production (dxflrs/garage, Single-Node). S3 auf
-  # localhost:9000 (Container 3900), damit Backend-Env und Doku gleich bleiben.
-  s3:
-    image: dxflrs/garage:v1.3.1
-    container_name: lumen-dev-s3
-    restart: unless-stopped
-    command: ["/garage", "-c", "/etc/garage.toml", "server"]
-    ports:
-      - "127.0.0.1:9000:3900"
-    volumes:
-      - ../infra/garage/garage.dev.toml:/etc/garage.toml:ro
-      - lumen_dev_s3_meta:/var/lib/garage/meta
-      - lumen_dev_s3_data:/var/lib/garage/data
-
-  # Layout + Key + Bucket ueber die Admin-API (gleiches Script wie Prod/pytest).
-  # Dev-Key bekommt Owner-Recht, damit s3-cors die Bucket-CORS setzen darf.
-  s3-init:
-    image: python:3.15-alpine
-    depends_on:
-      - s3
-    command: ["python", "/garage_init.py"]
-    environment:
-      GARAGE_ADMIN_URL: http://s3:3903
-      GARAGE_ADMIN_TOKEN: lumen-dev-admin-token
-      GARAGE_S3_BUCKET: lumen-images
-      GARAGE_S3_ACCESS_KEY_ID: GKde7000000000000000000001
-      GARAGE_S3_SECRET_ACCESS_KEY: de70000000000000000000000000000000000000000000000000000000000001
-      GARAGE_KEY_OWNER: "1"
-    volumes:
-      - ../backend/scripts/garage_init.py:/garage_init.py:ro
-
-  # Browser (Vite :5173) laedt per Pre-Signed POST/GET direkt nach :9000 -> CORS.
-  # Eine Regel pro Origin: Garage gibt bei mehreren Origins in EINER Regel alle
-  # komma-getrennt in Access-Control-Allow-Origin zurueck -> Browser blockt.
-  s3-cors:
-    image: amazon/aws-cli:2.39.6
-    depends_on:
-      s3-init:
-        condition: service_completed_successfully
-    environment:
-      AWS_ACCESS_KEY_ID: GKde7000000000000000000001
-      AWS_SECRET_ACCESS_KEY: de70000000000000000000000000000000000000000000000000000000000001
-      AWS_DEFAULT_REGION: garage
-    entrypoint: >
-      /bin/sh -c "
-        aws --endpoint-url http://s3:3900 s3api put-bucket-cors --bucket lumen-images --cors-configuration '{\"CORSRules\":[{\"AllowedOrigins\":[\"http://localhost:5173\"],\"AllowedMethods\":[\"GET\",\"POST\",\"HEAD\"],\"AllowedHeaders\":[\"*\"],\"MaxAgeSeconds\":3600},{\"AllowedOrigins\":[\"http://127.0.0.1:5173\"],\"AllowedMethods\":[\"GET\",\"POST\",\"HEAD\"],\"AllowedHeaders\":[\"*\"],\"MaxAgeSeconds\":3600}]}' &&
-        echo 'Bucket lumen-images bereit (CORS gesetzt).';
-      "
-
 volumes:
   lumen_dev_pg:
-  lumen_dev_s3_data:
-  lumen_dev_s3_meta:

@@ -1,22 +1,24 @@
 # Lumen · light — Deployment auf MRD Production Cluster
 
-**Stand:** 2026-11-28 — self-contained Stack, Garage statt MinIO, Netztrennung,
+**Stand:** 2026-12-18 (N9) — self-contained Stack ohne S3/Garage (Web ohne Editor,
+Fotos bleiben in der Desktop-App), Releases-Ordner fuer die Download-Seite, Netztrennung,
 Least-Privilege-DB-Rollen (Migrations- und Laufzeitrolle getrennt), `lumen-web`
 unprivilegiert auf Port 8080, Janitor-Cron, Backup mit Public-Key-Verschluesselung
 und Alarm, read_only-Container, Images per Digest gepinnt.
 
-> **Wichtig (Topologie-Korrektur):** Der Cluster hat KEIN shared Keycloak und
-> KEIN shared Garage — jedes Projekt bringt seine eigenen mit. Lumen läuft
-> daher **self-contained** unter EINER Domain `lumen.mr-development.de`:
-> SPA + `/api` (FastAPI) + `/auth` (eigenes Keycloak, `KC_HTTP_RELATIVE_PATH=/auth`)
-> + `/lumen-images` (eigenes Garage, S3, same-origin Pre-Signed POST/GET).
+> **Wichtig (Topologie-Korrektur):** Der Cluster hat KEIN shared Keycloak —
+> Lumen bringt sein eigenes mit und läuft **self-contained** unter EINER Domain
+> `lumen.mr-development.de`: SPA + `/api` (FastAPI) + `/auth` (eigenes Keycloak,
+> `KC_HTTP_RELATIVE_PATH=/auth`) + `/downloads/` (Releases der Desktop-App aus
+> dem Host-Ordner `/srv/lumen/releases`, read-only in `lumen-web`).
 > **Netztrennung:** nur `lumen-web` (nginx) haengt im cluster-geteilten
-> `caddy-proxy`-Netz; nginx reicht `/api`, `/auth`, `/lumen-images` ueber
-> `lumen-internal` an API/Keycloak/Garage weiter (siehe `frontend/nginx.conf`).
+> `caddy-proxy`-Netz; nginx reicht `/api`, `/auth` ueber `lumen-internal` an
+> API/Keycloak weiter (siehe `frontend/nginx.conf`).
 > Der gesamte Ablauf unten ist in **`deployment/deploy.sh`** automatisiert
-> (idempotent), Backups in **`deployment/backup.sh`**. Die Abschnitte 2/3
-> (shared KC/Garage) sind historisch und entfallen — siehe stattdessen die
-> Services `lumen-keycloak` + `lumen-garage` in `docker-compose.prod.yml`.
+> (idempotent), Backups in **`deployment/backup.sh`**. Abschnitt 2 (shared KC)
+> ist historisch und entfaellt — siehe stattdessen den Service `lumen-keycloak`
+> in `docker-compose.prod.yml`. Garage/S3 gibt es seit N9 nicht mehr; den
+> Umstieg beschreibt **`deployment/runbook-n9.md`**.
 
 **Voraussetzungen:**
 - VPS läuft, `caddy-proxy`-Network + `caddy-proxy`-Container existieren.
@@ -30,6 +32,7 @@ ssh musikersuche@musikersuche.org
 cd /opt && git clone https://github.com/phash/lumen-light.git lumen && cd lumen
 cp deployment/.env.example deployment/.env   # Secrets ausfüllen!
 #   cat > deployment/config.prod.js  (liegt schon im Repo, ggf. Domain prüfen)
+sudo install -d -m 755 /srv/lumen/releases   # Download-Seite (leer = 404)
 bash deployment/deploy.sh
 ```
 
@@ -65,11 +68,19 @@ curl -fsS https://auth.mr-development.de/realms/lumen/.well-known/openid-configu
 # erwartet: https://auth.mr-development.de/realms/lumen
 ```
 
-## 3. Garage-Bucket + Access-Key anlegen
+## 3. Releases-Ordner anlegen
 
-Entfaellt als Handarbeit: `lumen-garage-init` legt Layout, Key und Bucket
-beim `up -d` an. Nur die Werte in `.env` setzen (siehe Abschnitt
-„Garage statt MinIO" unten).
+Die Download-Seite liest `releases.json` und die Installer aus
+`/srv/lumen/releases` (read-only nach `/srv/releases` in `lumen-web`, nginx
+`location /downloads/`). Ordner einmal anlegen, Eigentuemer = Deploy-User
+(N10 legt dort die Builds ab):
+
+```bash
+sudo install -d -m 755 -o musikersuche -g musikersuche /srv/lumen/releases
+```
+
+Fehlt er, legt compose ihn leer (als root) an; nginx antwortet dann 404 und die
+Seite zeigt „Noch keine Version verfügbar.“
 
 ## 4. `.env` für die Lumen-Stack erstellen
 
@@ -88,11 +99,6 @@ LUMEN_DB_APP_PASSWORD=
 KEYCLOAK_DB_PASSWORD=
 KEYCLOAK_ISSUER=https://auth.mr-development.de/realms/lumen
 KEYCLOAK_AUDIENCE=lumen-api
-GARAGE_S3_ENDPOINT=http://garage:3900
-GARAGE_S3_REGION=garage
-GARAGE_S3_BUCKET=lumen-images
-GARAGE_S3_ACCESS_KEY_ID=<aus Schritt 3>
-GARAGE_S3_SECRET_ACCESS_KEY=<aus Schritt 3>
 CORS_ORIGIN=https://lumen.mr-development.de
 ```
 
@@ -142,7 +148,7 @@ docker compose -p lumen -f deployment/docker-compose.prod.yml --env-file deploym
 ## 7. Caddy-Netz
 
 Nur `lumen-web` ist im `caddy-proxy`-Netz (Compose setzt das, kein manueller
-`network connect`). API, Keycloak und Garage NICHT ins `caddy-proxy`-Netz
+`network connect`). API und Keycloak NICHT ins `caddy-proxy`-Netz
 haengen — sonst ist die Netztrennung aufgehoben.
 
 ## 8. Caddyfile ergänzen
@@ -260,34 +266,14 @@ docker exec lumen-keycloak /opt/keycloak/bin/kcadm.sh add-roles -r lumen \
   --uusername <email> --rolename admin
 ```
 
-**Garage statt MinIO (2026-10):** `lumen-garage` (dxflrs/garage v1.3.1,
-Single-Node) ersetzt das EOL-MinIO. `lumen-garage-init` richtet Layout,
-API-Key und Bucket idempotent ueber die Admin-API ein
-(`backend/scripts/garage_init.py`). Der API-Key hat read+write auf genau
-diesen Bucket, kein owner-Recht. Neue `.env`-Werte:
-
-```bash
-GARAGE_RPC_SECRET=$(openssl rand -hex 32)
-GARAGE_ADMIN_TOKEN=$(openssl rand -hex 32)
-GARAGE_S3_ENDPOINT=http://lumen-garage:3900
-GARAGE_S3_REGION=garage
-GARAGE_S3_ACCESS_KEY_ID=GK$(openssl rand -hex 12)
-GARAGE_S3_SECRET_ACCESS_KEY=$(openssl rand -hex 32)
-```
-
-**Migration MinIO -> Garage** macht `deploy.sh` (Schritt 5b) einmalig, solange
-der Alt-Container `lumen-minio` laeuft: Bucket per `scripts.s3_archive` aus
-MinIO exportieren, nach Garage importieren, Manifeste (Key + Groesse)
-vergleichen, Archiv verschluesselt als `bucket-minio-migration-*.tar.gz.gpg`
-in `BACKUP_DIR` ablegen, `lumen-minio` entfernen. Scheitert der Abgleich,
-bricht das Script ab; `lumen-minio` bleibt (ohne `caddy-proxy`-Netz) stehen. Das Volume
-`lumen_lumen-minio-data` bleibt fuer einen Rollback; nach ein paar Tagen
-Betrieb: `docker volume rm lumen_lumen-minio-data` und `MINIO_*` aus `.env`.
-
-**Uploads per Pre-Signed POST:** die signierte Policy begrenzt die Groesse
-(`content-length-range` = angekuendigte Dateigroesse), Key und Content-Type.
-Caddy laesst auf `/lumen-images/*` nur GET/HEAD/POST durch (405 sonst) und
-setzt eine Sandbox-CSP auf S3-Antworten.
+**Garage entfernt (N9, 2026-12):** bis N9 lagen Fotos, Vorschaubilder und
+Marketplace-Vorschauen in einem eigenen Garage (`lumen-garage`, davor MinIO).
+Seit N9 bearbeitet nur noch die Desktop-App Fotos; Marketplace-Vorschauen
+liegen in Postgres (`preset_previews`). Compose, Caddy, nginx, Backup und
+`deploy.sh` kennen kein S3 mehr. Stoppen der Alt-Container und Loeschen der
+Volumes `lumen_lumen-garage-meta`, `lumen_lumen-garage-data`,
+`lumen_lumen-minio-data`: `deployment/runbook-n9.md` (Loeschen erst nach
+Manuels Freigabe).
 
 ## Least Privilege + KC-Account-Loeschung (Stand 2026-11)
 
@@ -472,27 +458,11 @@ curl -sSI https://lumen.mr-development.de/ | grep -iE \
 # Server ohne Versionsnummer
 curl -s -o /dev/null -w '%{http_code}\n' https://lumen.mr-development.de/docs   # 404
 curl -sSI https://lumen.mr-development.de/api/v1/health | grep -i '^server'      # ohne Version
+bash infra/caddy/check-live-headers.sh   # Security-Header + App-CSP gegen das Repo (Exit 0)
 ```
 
 Alternativ extern mit securityheaders.com / Mozilla Observatory (nur die
 oeffentliche URL, keine Tokens).
-
-**Garage-Bucket-Quota (Audit B-4, harte Obergrenze):** die App-Kontingente
-(10 GiB pro Nutzer) zaehlen nur bestaetigte Bilder; eine Bucket-Quota
-deckelt zusaetzlich alles, was am Kontingent vorbei in den Bucket kommt.
-Garage-Image hat keine Shell, der Binary-Pfad ist `/garage`:
-
-```bash
-docker exec lumen-garage /garage bucket info lumen-images        # aktuelle Groesse/Objekte
-docker exec lumen-garage /garage bucket set-quotas lumen-images \
-  --max-size 500GiB --max-objects 2000000                          # Werte an Platte anpassen
-docker exec lumen-garage /garage bucket info lumen-images        # Quota pruefen
-# aufheben: --max-size none --max-objects none
-```
-
-Groesse so waehlen, dass Platte (`df -h` auf dem Volume) plus Backups
-darunter bleiben; bei Erreichen lehnt Garage weitere Uploads ab (Nutzer
-sehen einen Upload-Fehler) — dann Platte/Quota erhoehen.
 
 **read_only-Rootfs (2026-11-28):** alle Container ausser `lumen-keycloak`
 laufen mit `read_only: true`; beschreibbar sind nur die Volumes und kleine
@@ -501,7 +471,7 @@ Postgres). Keycloak bleibt beschreibbar, weil `start` ohne `--optimized` beim
 Start nach `/opt/keycloak/lib/quarkus` baut (dafuer braeuchte es ein eigenes,
 vorgebautes KC-Image). Smoke-Test: `bash deployment/tests/smoke-prod-compose.sh`
 (testbox; baut API + Web, spielt Rollen-Script, Migration als Migrator,
-Health, read_only, Janitor und Bucket-Export durch).
+Health, read_only, Janitor, Releases-Ordner und Restore-Rundlauf durch).
 
 **Images per Digest gepinnt (2026-11-28):** Service-Images in
 `docker-compose.prod.yml` und die Basis-Images in `backend/Dockerfile` /
@@ -516,16 +486,15 @@ docker buildx imagetools inspect python:3.12.16-slim --format '{{json .Manifest.
 
 Empfehlung: monatlich bzw. bei Advisories, oder Dependabot (`docker`,
 `docker-compose`) aktualisiert Tag + Digest per PR.
-Beim ersten Deploy mit den Digests erzeugt compose db/redis/keycloak/garage
+Beim ersten Deploy mit den Digests erzeugt compose db/redis/keycloak
 einmal neu (kurzer Neustart, Volumes bleiben).
 
 ## Janitor (Cron, seit 2026-11-28)
 
-`backend/scripts/janitor.py` raeumt abgelaufene `pending`/`failed`-Uploads und
-spaete Staging-Objekte, wiederholt fehlgeschlagene S3-Prefix-Purges und
-Keycloak-Loeschungen (DELETE /me) und setzt die Aufbewahrungsfristen der
-Datenschutzerklaerung durch (Feedback, Meldungen, `preset_applies`). Ohne ihn
-greifen diese Fristen nicht (Audit B-5).
+`backend/scripts/janitor.py` wiederholt fehlgeschlagene Keycloak-Loeschungen
+(DELETE /me) und setzt die Aufbewahrungsfristen der Datenschutzerklaerung durch
+(Marketplace-Meldungen). Seit N9 ohne Upload-/S3-Schritte. Ohne ihn greifen
+diese Fristen nicht (Audit B-5).
 
 `deploy.sh` (Schritt 6d) installiert idempotent in der Crontab des Deploy-Users
 (Marker `# lumen:janitor`; Eintraege mit dem Marker werden ersetzt, fremde
@@ -635,30 +604,17 @@ kaputt (Netz, Topic, MTA) — `ALERT_CMD` von Hand mit
 
 ## Backup
 
-`deployment/backup.sh` (Cron auf dem VPS) sichert drei Klassen — `lumen-db`,
-`keycloak-db` (beide `pg_dump`) und `bucket` (`scripts.s3_archive export`,
-Objekt-Ebene als tar) — verschluesselt jede Datei per gpg und kopiert sie per
-rsync offsite. Jede Klasse laeuft fuer sich: faellt eine aus, laufen die
-anderen trotzdem und gehen offsite, das Script endet aber mit Exit 1 und
-alarmiert (`ALERT_CMD`). Abgebrochene Laeufe hinterlassen keine
-Klartext-Teildateien. `deploy.sh` ruft es vor jedem Upgrade auf (mit
-`BACKUP_DIR` und `BACKUP_SKIP_BUCKET=1`: nur die DB-Dumps, die KC- und
-Schema-Upgrades absichern; den Bucket sichert der naechtliche Lauf).
+`deployment/backup.sh` (Cron auf dem VPS) sichert zwei Klassen — `lumen-db`
+und `keycloak-db` (beide `pg_dump`) — verschluesselt jede Datei per gpg und
+kopiert sie per rsync offsite. Jede Klasse laeuft fuer sich: faellt eine aus,
+laeuft die andere trotzdem und geht offsite, das Script endet aber mit Exit 1
+und alarmiert (`ALERT_CMD`). Abgebrochene Laeufe hinterlassen keine
+Klartext-Teildateien. `deploy.sh` ruft es vor jedem Upgrade auf.
 
-**Platz (Review 2026-11):** jedes Bucket-Archiv ist eine volle Kopie aller
-Bilder auf derselben Platte wie DB und Garage. Vor dem Bucket-Export prueft
-`backup.sh` per `df`, ob Platz fuer das letzte Bucket-Archiv (x2 mit
-Verschluesselung, +10 %) plus `BACKUP_FREE_MARGIN_MB` (Default 2048) frei ist.
-Sonst faellt nur die Klasse `bucket` aus (Alarm „zu wenig Platz", Exit 1),
-die DB-Dumps laufen weiter. Lokal bleiben hoechstens `BACKUP_BUCKET_KEEP`
-(Default 3, `0` = ohne Obergrenze) Bucket-Archive; offsite gelten 30 Tage.
-Faustregel Platte: Bucket x (`BACKUP_BUCKET_KEEP` + 2) + DB + Reserve.
-
-**Verschwundene Objekte:** Objekte, die waehrend des Exports geloescht werden
-(Janitor, DELETE /images, DELETE /me), fehlen im Bucket-Archiv, ihre Zeilen
-stehen aber im davor gezogenen DB-Dump. `backup.sh` alarmiert bei
-„N verschwunden" > 0; nach einem Restore zeigt der Abgleich unter
-„Restore in Prod" die betroffenen Keys.
+**Seit N9 keine Klasse `bucket` mehr** (Garage entfernt). Alte
+`bucket-<zeit>.tar.gz.gpg`-Archive (Fotos der Web-Zeit) raeumt `backup.sh`
+nicht mehr ab; sie gehen zusammen mit den Garage-Volumes nach Manuels Freigabe
+(`deployment/runbook-n9.md`). Offsite laufen sie nach 30 Tagen aus.
 
 **`BACKUP_DIR`:** aus `.env`, sonst `/opt/lumen/backups` (falls vorhanden —
 heutiges Prod), sonst `/opt/backups/lumen`. Empfehlung: in `.env` explizit
@@ -667,8 +623,8 @@ heutiges Prod), sonst `/opt/backups/lumen`. Empfehlung: in `.env` explizit
 **Aufbewahrung lokal (je Klasse):** Archive aelter als `RETENTION_DAYS`
 (Default 14) werden geloescht, aber nur, wenn die Klasse im aktuellen Lauf
 erfolgreich war, und die `BACKUP_KEEP_MIN` (Default 3) neuesten Archive der
-Klasse bleiben immer. Ein dauerhaft ausfallender Bucket-Export raeumt so nie
-das letzte gute Bildarchiv ab (Audit B-9). Offsite: **30 Tage** per Cron am
+Klasse bleiben immer. Ein dauerhaft ausfallender Dump raeumt so nie
+das letzte gute Archiv ab (Audit B-9). Offsite: **30 Tage** per Cron am
 Ziel (unten).
 
 ### Verschluesselung: Public Key statt Passphrase (empfohlen)
@@ -752,7 +708,6 @@ rsync -a <quelle>/ ./          # Offsite-Ziel oder VPS:/opt/lumen/backups
 TS=<YYYYMMDD-HHMMSS>            # juengster vollstaendiger Lauf
 gpg -d lumen-db-$TS.sql.gz.gpg    | gunzip > lumen-db.sql
 gpg -d keycloak-db-$TS.sql.gz.gpg | gunzip > keycloak-db.sql
-gpg -d bucket-$TS.tar.gz.gpg      | gunzip > bucket.tar
 # Wegwerf-Postgres (gleiches Image wie Prod), Rollen wie in Prod anlegen
 docker run -d --name lumen-restore-test -e POSTGRES_USER=lumen -e POSTGRES_PASSWORD=test \
   -e POSTGRES_DB=lumen postgres:16.15-alpine
@@ -762,9 +717,8 @@ docker exec -i -e LUMEN_DB_APP_PASSWORD=t -e KEYCLOAK_DB_PASSWORD=t -e LUMEN_DB_
 docker exec -i lumen-restore-test psql -v ON_ERROR_STOP=1 -U lumen -d lumen    < lumen-db.sql
 docker exec -i lumen-restore-test psql -v ON_ERROR_STOP=1 -U lumen -d keycloak < keycloak-db.sql
 docker exec lumen-restore-test psql -U lumen -d lumen \
-  -c 'SELECT version_num FROM alembic_version' -c 'SELECT count(*) FROM users' -c 'SELECT count(*) FROM images'
+  -c 'SELECT version_num FROM alembic_version' -c 'SELECT count(*) FROM users' -c 'SELECT count(*) FROM presets'
 docker exec lumen-restore-test psql -U lumen -d keycloak -c 'SELECT count(*) FROM user_entity'
-tar -tf bucket.tar | wc -l      # Objekte im Archiv (grob gegen images-Zeilen + Derivate)
 docker rm -f lumen-restore-test && cd .. && rm -rf lumen-restore
 ```
 
@@ -799,25 +753,6 @@ docker exec -i -e LUMEN_DB_APP_PASSWORD -e KEYCLOAK_DB_PASSWORD -e LUMEN_DB_MIGR
   bash -euo pipefail -s < deployment/initdb/02-app-roles.sh
 "${C[@]}" up -d lumen-api
 
-# Rechner: Bucket zurueckspielen
-gpg -d bucket-$TS.tar.gz.gpg | ssh musikersuche@musikersuche.org \
-  'gunzip | docker exec -i lumen-api python -m scripts.s3_archive import'
-
-# VPS: Abgleich DB <-> Bucket — Keys aus der DB, die im Bucket fehlen
-# (z. B. waehrend des Exports geloescht). Leere Ausgabe = alles da.
-docker exec lumen-db psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "
-  SELECT bucket_key FROM images WHERE upload_state = 'ready'
-  UNION SELECT thumb_key FROM images WHERE thumb_key IS NOT NULL
-  UNION SELECT preview_key FROM images WHERE preview_key IS NOT NULL
-  UNION SELECT preview_key FROM presets WHERE preview_key IS NOT NULL" \
-  | LC_ALL=C sort -u > /tmp/lumen-db-keys
-docker exec lumen-api python -m scripts.s3_archive manifest | cut -f1 | LC_ALL=C sort -u > /tmp/lumen-bucket-keys
-LC_ALL=C comm -23 /tmp/lumen-db-keys /tmp/lumen-bucket-keys    # fehlende Objekte
-rm -f /tmp/lumen-db-keys /tmp/lumen-bucket-keys
-# Fehlende Originale: Bild ist nicht mehr nutzbar -> Zeile loeschen (Nutzer
-# hatte es meist ohnehin geloescht); fehlende thumb/preview-Keys auf NULL
-# setzen (Vorschau entsteht neu: backfill_thumbnails bzw. beim Oeffnen).
-
 # VPS: normaler Deploy (Realm-Haertung, Crons, Smoke)
 SKIP_PULL=1 SKIP_BACKUP=1 bash deployment/deploy.sh
 ```
@@ -829,6 +764,12 @@ Altarchive: `gpg --batch --passphrase-file <passphrase> -d ...` statt `gpg -d`.
 Tests: `bash deployment/tests/test-backup.sh` (Fake-docker, echtes gpg/rsync).
 
 ## Rollback
+
+**Ueber Migration 017 (N9) gibt es kein Schema-Downgrade:** `017_desktop_split`
+loescht Bild-Tabellen und wirft beim `downgrade()` `NotImplementedError`. Zurueck
+vor N9 nur per Restore des Vor-Deploy-Backups (`lumen-db-<ts>`, Abschnitt
+„Restore in Prod") plus altem Commit; die Garage-Volumes muessen dafuer noch
+da sein (`deployment/runbook-n9.md`, Schritt 7).
 
 Bei kaputtem Deploy. Reihenfolge wichtig: das Schema zuerst mit dem NOCH
 aktuellen `lumen-api`-Image zurueckdrehen. Nur dieses Image kennt die neueren
@@ -877,6 +818,5 @@ Vor-Deploy-Backup (`lumen-db-<ts>`) da ist.
 | `deploy.sh` bricht in 6c ab: `Clients mit Password-Grant (ROPC)` | ein Client im Realm `lumen` erlaubt ROPC | Client pruefen, `directAccessGrantsEnabled=false` (bzw. in `lumen-realm.prod.json` + `deploy.sh` aufnehmen) |
 | Admin kommt nach Deploy nicht ohne OTP rein | `kc_require_admin_otp` hat `CONFIGURE_TOTP` gesetzt | Authenticator-App einrichten; Notfall: `KC_ADMIN_REQUIRE_OTP=0` + Required Action per kcadm entfernen |
 | Login redirected, aber `/auth/me` ist 401 | Issuer-Mismatch zwischen `KEYCLOAK_ISSUER` und Token-`iss`-Claim | `.env`-Wert auf den exakt selben URL setzen, der im Token steht |
-| Pre-Signed-URL 403 beim Browser-PUT | CORS auf dem Garage-Bucket fehlt | `garage bucket cors-set lumen-images <CORS-Konfig>` |
-| Image-Confirm gibt 409 | Object liegt nicht im Bucket | Upload-PUT prüfen — Browser-Console öffnen |
+| `/downloads/releases.json` 403 | Releases-Ordner/Datei fuer nginx (uid 101) nicht lesbar | `chmod 755 /srv/lumen/releases`, Dateien `644` |
 | `alembic upgrade head` hängt | DB-Healthcheck nicht durch | Postgres-Logs prüfen, ggf. `docker compose -p lumen -f deployment/docker-compose.prod.yml --env-file deployment/.env down` (ohne `-v`) und wieder hoch |

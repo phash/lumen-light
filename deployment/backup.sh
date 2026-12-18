@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Lumen · light — Backup (Postgres lumen + keycloak DB, Garage-Bucket).
+# Lumen · light — Backup (Postgres lumen + keycloak DB).
 # Auf dem VPS:  bash deployment/backup.sh    (taeglich per cron, deploy.sh
 # legt einen Eintrag an, falls keiner existiert):
 #
@@ -18,27 +18,15 @@
 # infra/deployment-runbook.md, Abschnitt Backup.
 #
 # Aufbewahrung (so auch in der Datenschutzerklaerung genannt):
-#   - lokal: je Klasse (lumen-db, keycloak-db, bucket) Archive aelter als
+#   - lokal: je Klasse (lumen-db, keycloak-db) Archive aelter als
 #     RETENTION_DAYS (Default 14) loeschen — aber NUR, wenn diese Klasse im
 #     aktuellen Lauf erfolgreich war, und immer die BACKUP_KEEP_MIN (Default 3)
 #     neuesten Archive der Klasse behalten. Ein dauerhaft ausfallender Export
 #     raeumt so nie das letzte gute Archiv ab.
-#   - lokal, Klasse bucket zusaetzlich: hoechstens BACKUP_BUCKET_KEEP (Default 3,
-#     0 = ohne Obergrenze) Archive — jedes ist eine volle Kopie des Buckets auf
-#     derselben Platte wie DB und Garage. Offsite bleiben 30 Tage.
-#
-# Platz (Review 2026-11): vor dem Bucket-Export muss auf der Backup-Platte
-# Platz fuer das letzte Bucket-Archiv (x2 mit Verschluesselung: Klartext + .gpg
-# liegen kurz nebeneinander, +10 % Wachstum) plus BACKUP_FREE_MARGIN_MB
-# (Default 2048) frei sein. Sonst faellt nur die Bucket-Klasse aus (Alarm,
-# Exit 1), die DB-Dumps laufen trotzdem — eine volle Platte reisst Postgres
-# und Garage mit.
-# BACKUP_SKIP_BUCKET=1: nur DB-Dumps (Vor-Deploy-Backup in deploy.sh; der
-# naechtliche Lauf sichert den Bucket).
-#
-# Bucket-Export meldet Objekte, die zwischen Listing und GET verschwunden
-# sind (s3_archive "N verschwunden"): Alarm, weil DB-Dump und Bucket dann
-# nicht zusammenpassen (Restore: Abgleich im Runbook, Abschnitt Backup).
+#   - Altlasten: seit N9 gibt es keinen Bucket mehr (Garage entfernt). Alte
+#     bucket-<zeit>.tar.gz[.gpg]-Archive fasst dieses Skript nicht mehr an;
+#     sie gehen zusammen mit den Garage-Volumes nach Manuels Freigabe
+#     (deployment/runbook-n9.md). MinIO-Reste laufen nach RETENTION_DAYS aus.
 #   - offsite: 30 Tage, ausgefuehrt AM ZIEL per Cron des Backup-Users (dieses
 #     Script loescht dort bewusst nichts, rsync ohne --delete):
 #       15 4 * * *  find /srv/lumen -maxdepth 1 -type f -name '*.gpg' -mtime +30 -delete
@@ -79,7 +67,7 @@ on_exit() {
     rm -f -- "$CURRENT" "$CURRENT.gpg"
   fi
   if [ "$EXT" = ".gpg" ] && [ -n "$BACKUP_DIR" ]; then
-    rm -f -- "$BACKUP_DIR"/*-"$TS".sql.gz "$BACKUP_DIR"/*-"$TS".tar.gz
+    rm -f -- "$BACKUP_DIR"/*-"$TS".sql.gz
   fi
   if [ "$rc" != 0 ]; then
     alert "Backup $TS fehlgeschlagen (rc=$rc): $SUMMARY"
@@ -96,12 +84,8 @@ load_dotenv deployment/.env || exit 1
 BACKUP_DIR="$(resolve_backup_dir "$_BACKUP_DIR_ENV")"
 RETENTION_DAYS="${RETENTION_DAYS:-14}"
 BACKUP_KEEP_MIN="${BACKUP_KEEP_MIN:-3}"
-BACKUP_BUCKET_KEEP="${BACKUP_BUCKET_KEEP:-3}"
-BACKUP_FREE_MARGIN_MB="${BACKUP_FREE_MARGIN_MB:-2048}"
 [[ "$RETENTION_DAYS" =~ ^[0-9]+$ ]] || { SUMMARY="RETENTION_DAYS ungueltig"; echo "FEHLER: $SUMMARY"; exit 1; }
 [[ "$BACKUP_KEEP_MIN" =~ ^[1-9][0-9]*$ ]] || { SUMMARY="BACKUP_KEEP_MIN muss >= 1 sein"; echo "FEHLER: $SUMMARY"; exit 1; }
-[[ "$BACKUP_BUCKET_KEEP" =~ ^[0-9]+$ ]] || { SUMMARY="BACKUP_BUCKET_KEEP ungueltig"; echo "FEHLER: $SUMMARY"; exit 1; }
-[[ "$BACKUP_FREE_MARGIN_MB" =~ ^[0-9]+$ ]] || { SUMMARY="BACKUP_FREE_MARGIN_MB ungueltig"; echo "FEHLER: $SUMMARY"; exit 1; }
 mkdir -p "$BACKUP_DIR"
 chmod 700 "$BACKUP_DIR"
 
@@ -178,27 +162,20 @@ run_class() { # klasse endung befehl...
   fi
 }
 
-# Retention einer Klasse: nur Laufarchive "<klasse>-YYYYMMDD-HHMMSS.<ext>[.gpg]"
+# Retention einer Klasse: nur Laufarchive "<klasse>-YYYYMMDD-HHMMSS.sql.gz[.gpg]"
 # (der Zeitstempel im Namen sortiert chronologisch). Die BACKUP_KEEP_MIN
 # neuesten bleiben immer, von den uebrigen gehen die aelter als RETENTION_DAYS.
-# Optional MAX: hoechstens MAX Archive (0 = ohne Obergrenze), die Obergrenze
-# schlaegt BACKUP_KEEP_MIN.
 prune_class() {
-  local cls="$1" max="${2:-0}" f i=0
+  local cls="$1" f i=0
   while IFS= read -r f; do
     i=$((i + 1))
-    if [ "$max" -gt 0 ] && [ "$i" -gt "$max" ]; then
-      rm -f -- "${BACKUP_DIR:?}/$f"
-      echo "   Retention: $f entfernt (mehr als $max $cls-Archive)"
-      continue
-    fi
     [ "$i" -le "$BACKUP_KEEP_MIN" ] && continue
     if [ -n "$(find "$BACKUP_DIR/$f" -maxdepth 0 -mtime "+$RETENTION_DAYS")" ]; then
       rm -f -- "${BACKUP_DIR:?}/$f"
       echo "   Retention: $f entfernt"
     fi
   done < <(find "$BACKUP_DIR" -maxdepth 1 -type f -regextype posix-extended \
-             -regex ".*/$cls-[0-9]{8}-[0-9]{6}\\.(sql|tar)\\.gz(\\.gpg)?" -printf '%f\n' \
+             -regex ".*/$cls-[0-9]{8}-[0-9]{6}\\.sql\\.gz(\\.gpg)?" -printf '%f\n' \
            | LC_ALL=C sort -r)
 }
 
@@ -208,66 +185,17 @@ echo "==> Postgres-Dumps ($TS)"
 run_class lumen-db .sql.gz docker exec lumen-db pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB"
 run_class keycloak-db .sql.gz docker exec lumen-db pg_dump -U "$POSTGRES_USER" keycloak
 
-# Platz fuer den Bucket-Export? Bytes des neuesten Bucket-Archivs (0 ohne).
-last_bucket_bytes() {
-  local f
-  f="$(find "$BACKUP_DIR" -maxdepth 1 -type f -regextype posix-extended \
-         -regex ".*/bucket-[0-9]{8}-[0-9]{6}\\.tar\\.gz(\\.gpg)?" -printf '%f\n' \
-       | LC_ALL=C sort -r | head -n 1)"
-  if [ -n "$f" ]; then stat -c %s -- "$BACKUP_DIR/$f"; else echo 0; fi
-}
-bucket_space_ok() {
-  local last avail_kb need factor=1
-  [ "$EXT" = ".gpg" ] && factor=2
-  last="$(last_bucket_bytes)"
-  avail_kb="$(df -Pk -- "$BACKUP_DIR" | awk 'NR == 2 {print $4}')"
-  [[ "$avail_kb" =~ ^[0-9]+$ ]] || { SPACE_MSG="freier Platz in $BACKUP_DIR nicht ermittelbar (df)"; return 1; }
-  need=$(( last * factor * 11 / 10 + BACKUP_FREE_MARGIN_MB * 1024 * 1024 ))
-  if [ $(( avail_kb * 1024 )) -lt "$need" ]; then
-    SPACE_MSG="zu wenig Platz in $BACKUP_DIR fuer den Bucket-Export: frei $(( avail_kb / 1024 )) MiB, noetig $(( need / 1048576 )) MiB (letztes Archiv $(( last / 1048576 )) MiB x$factor +10 %, Reserve ${BACKUP_FREE_MARGIN_MB} MiB)"
-    return 1
-  fi
-}
-
-if [ "${BACKUP_SKIP_BUCKET:-0}" = "1" ]; then
-  echo "==> Bucket uebersprungen (BACKUP_SKIP_BUCKET=1)"
-else
-  echo "==> Bucket '${GARAGE_S3_BUCKET}' exportieren (Objekt-Ebene, tar)"
-  SPACE_MSG=""
-  if bucket_space_ok; then
-    # Ueber die API (gleiche Credentials/Settings) statt Volume-Tar: konsistent
-    # ohne Garage-Metadaten-Snapshot und backend-unabhaengig.
-    EXPORT_ERR="$(mktemp)"
-    bucket_export() { docker exec lumen-api python -m scripts.s3_archive export 2>"$EXPORT_ERR"; }
-    run_class bucket .tar.gz bucket_export
-    cat -- "$EXPORT_ERR" >&2
-    # Objekte, die zwischen Listing und GET verschwanden: der DB-Dump davor
-    # kennt sie noch -> nach einem Restore fehlen Originale zu DB-Zeilen.
-    VANISHED="$(sed -n 's/.*s3_archive export:.* \([0-9][0-9]*\) verschwunden.*/\1/p' "$EXPORT_ERR" | tail -n 1)"
-    rm -f -- "$EXPORT_ERR"
-    if [ "${VANISHED:-0}" -gt 0 ] 2>/dev/null; then
-      echo "   WARN: $VANISHED Objekte waehrend des Exports verschwunden — DB-Dump und Bucket-Archiv weichen ab"
-      alert "Backup $TS: $VANISHED Objekte waehrend des Bucket-Exports verschwunden — DB-Dump und Bucket passen nicht ganz zusammen (Restore: Abgleich laut Runbook, Abschnitt Backup)"
-    fi
-  else
-    FAILED_CLASSES+=(bucket)
-    echo "   FEHLER: $SPACE_MSG — Bucket-Export uebersprungen (alte bucket-Archive bleiben)"
-    alert "Backup $TS: $SPACE_MSG — Bucket nicht gesichert, Platte/BACKUP_BUCKET_KEEP pruefen"
-  fi
-fi
-
 echo "==> Retention: aelter als ${RETENTION_DAYS} Tage, je Klasse mind. ${BACKUP_KEEP_MIN} behalten"
-for cls in lumen-db keycloak-db bucket; do
+for cls in lumen-db keycloak-db; do
   if [[ " ${OK_CLASSES[*]} " == *" $cls "* ]]; then
-    if [ "$cls" = bucket ]; then prune_class "$cls" "$BACKUP_BUCKET_KEEP"; else prune_class "$cls"; fi
-  elif [ "$cls" = bucket ] && [ "${BACKUP_SKIP_BUCKET:-0}" = "1" ]; then
-    echo "   bucket: uebersprungen -> keine Retention"
+    prune_class "$cls"
   else
     echo "   $cls: Lauf fehlgeschlagen -> keine Retention"
   fi
 done
-# Einmal-Archiv der MinIO-Migration (deploy.sh 5b) und Alt-Format
-# (MinIO-Spiegel-Verzeichnisse bis 2026-10) laufen nach Alter aus.
+# Altlasten: Einmal-Archiv der MinIO-Migration und MinIO-Spiegel-Verzeichnisse
+# (bis 2026-10) laufen nach Alter aus. bucket-<zeit>-Archive (Garage bis N9)
+# bleiben bis zur Freigabe im Runbook.
 find "$BACKUP_DIR" -maxdepth 1 -type f -name "bucket-minio-migration-*" -mtime "+${RETENTION_DAYS}" -delete
 find "$BACKUP_DIR" -maxdepth 1 -type d -name "minio-*" -mtime "+${RETENTION_DAYS}" -exec rm -rf {} +
 

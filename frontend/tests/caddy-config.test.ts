@@ -6,7 +6,10 @@
  *   das globale Snippet im Cluster-Caddyfile war unbemerkt abgedriftet
  *   (X-Frame-Options SAMEORIGIN, geolocation=(self)).
  * - App-CSP: kein Fremd-Script (B-2), keine Google-/Kaggle-Hosts fuer das
- *   Face-Modell (selbst gehostet unter /models/).
+ *   Face-Modell (selbst gehostet unter /models/). Seit N9 (Web ohne Editor,
+ *   ohne Garage) kein 'wasm-unsafe-eval', keine blob:-Worker/-Medien und
+ *   kein S3-Pfad mehr.
+ * - check-live-headers.sh prueft die App-CSP live gegen lumen.caddyfile.
  */
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -16,6 +19,7 @@ import { describe, expect, it } from "vitest";
 const CADDY_DIR = resolve(process.cwd(), "../infra/caddy");
 const LUMEN = readFileSync(resolve(CADDY_DIR, "lumen.caddyfile"), "utf8");
 const SNIPPET = readFileSync(resolve(CADDY_DIR, "security_headers.snippet.caddy"), "utf8");
+const LIVE_CHECK = readFileSync(resolve(CADDY_DIR, "check-live-headers.sh"), "utf8");
 
 /** Header-Zeilen zwischen den Markern, ohne Kommentare/Einrueckung. */
 function headerBlock(text: string): string[] {
@@ -63,7 +67,20 @@ describe("Caddy Security-Header", () => {
 describe("App-CSP", () => {
   it("script-src erlaubt nur die eigene Origin", () => {
     const scriptSrc = directive(appCsp(), "script-src");
-    expect(scriptSrc).toEqual(["'self'", "'wasm-unsafe-eval'"]);
+    expect(scriptSrc).toEqual(["'self'"]);
+  });
+
+  it("kennt kein wasm-unsafe-eval mehr", () => {
+    expect(appCsp()).not.toContain("wasm-unsafe-eval");
+  });
+
+  it("erlaubt keine blob:-Worker und keine blob:-Medien", () => {
+    expect(directive(appCsp(), "worker-src")).not.toContain("blob:");
+    expect(directive(appCsp(), "media-src")).not.toContain("blob:");
+  });
+
+  it("enthaelt keinen S3-Pfad", () => {
+    expect(appCsp()).not.toMatch(/lumen-images|garage|s3/i);
   });
 
   it("connect-src kennt keine Google-/Kaggle-Hosts mehr", () => {
@@ -90,5 +107,19 @@ describe("App-CSP", () => {
     expect(directive(csp, "frame-ancestors")).toEqual(["'none'"]);
     expect(directive(csp, "base-uri")).toEqual(["'self'"]);
     expect(directive(csp, "object-src")).toEqual(["'none'"]);
+  });
+});
+
+describe("Caddy ohne Garage", () => {
+  it("lumen.caddyfile hat keinen S3-Matcher mehr", () => {
+    expect(LUMEN).not.toMatch(/@s3/);
+    expect(LUMEN).not.toMatch(/lumen-images|lumen-garage/);
+  });
+});
+
+describe("Live-Pruefung", () => {
+  it("check-live-headers.sh vergleicht die App-CSP aus lumen.caddyfile", () => {
+    expect(LIVE_CHECK).toContain("lumen.caddyfile");
+    expect(LIVE_CHECK).toContain("Content-Security-Policy");
   });
 });

@@ -4,10 +4,10 @@
 #   lumen.mr-development.de -> lumen-web:8080 (nginx-unprivileged)
 #     /api/*          -> nginx -> lumen-api:4100      (FastAPI)
 #     /auth/*         -> nginx -> lumen-keycloak:8080 (KC_HTTP_RELATIVE_PATH=/auth)
-#     /lumen-images/* -> nginx -> lumen-garage:3900   (S3, Pre-Signed POST/GET)
+#     /downloads/*    -> nginx (Releases-Ordner der Desktop-App, N9)
 #     /*              -> nginx (React-SPA)
 #
-# Nur lumen-web ist im caddy-proxy-Netz. API, Keycloak und Garage haengen
+# Nur lumen-web ist im caddy-proxy-Netz. API und Keycloak haengen
 # ausschliesslich im lumen-internal-Netz (fremde Container im Cluster
 # erreichen sie nicht). Die Pfad-Policies unten (404, Body-Limits, CSP)
 # greifen weiter hier im Caddy; das Routing macht frontend/nginx.conf.
@@ -38,8 +38,8 @@ lumen.mr-development.de {
     }
     # END security_headers
 
-    # API -> FastAPI. JSON-Bodies sind klein (Presets/Edit-State/Feedback),
-    # Bild-Pixel laufen ueber /lumen-images -> Body-Limit gegen Memory-DoS.
+    # API -> FastAPI. Groesster Body ist das Veroeffentlichen (Preset-JSON +
+    # Vorschau-JPEG, App-Limit 1 MiB) -> Body-Limit gegen Memory-DoS.
     @api path /api/*
     handle @api {
         request_body {
@@ -68,34 +68,6 @@ lumen.mr-development.de {
         reverse_proxy lumen-web:8080
     }
 
-    # S3 (Garage). Pre-Signed POST (Upload) und GET (Download) laufen
-    # same-origin ueber diesen Pfad (kein CORS noetig). Path-Style: erster
-    # Pfadteil = Bucket 'lumen-images'. Der Original-Host wird bis Garage
-    # durchgereicht, daher bleibt die SigV4-Signatur gueltig. Kein
-    # request_body-Limit hier: die POST-Policy (content-length-range)
-    # begrenzt die Groesse, nginx kappt bei 210 MB.
-    #
-    # Lumen gibt nur Pre-Signed POST/GET aus -> alle anderen Methoden (PUT,
-    # DELETE, Multipart, ...) von aussen hart blocken. S3-Antworten nie als
-    # aktives Dokument ausfuehren (sandbox-CSP + nosniff), falls doch je ein
-    # Nicht-Bild im Bucket landet.
-    @s3_other_method {
-        path /lumen-images /lumen-images/*
-        not method GET HEAD POST
-    }
-    handle @s3_other_method {
-        respond "Method not allowed" 405
-    }
-    # /lumen-images ohne Slash = Bucket-URL des Pre-Signed POST.
-    @s3 path /lumen-images /lumen-images/*
-    handle @s3 {
-        header {
-            Content-Security-Policy "default-src 'none'; sandbox"
-            X-Content-Type-Options "nosniff"
-        }
-        reverse_proxy lumen-web:8080
-    }
-
     # Schema-Disclosure hart blocken (Defense-in-Depth zum LUMEN_ENV-Toggle).
     @docs path /docs /docs/* /openapi.json /redoc /redoc/*
     handle @docs {
@@ -111,15 +83,16 @@ lumen.mr-development.de {
     # - Face-Detection (opt-in, faceDetector.ts): das Modell (model.json +
     #   Weights) liegt selbst unter /models/ -> 'self', keine Google-/Kaggle-
     #   Hosts mehr im connect-src.
-    # - 'wasm-unsafe-eval' ist fuer den libraw-wasm-RAW-Decoder noetig
-    #   (WebAssembly.instantiate) und erlaubt KEIN JS-eval. Kein
-    #   'unsafe-inline'/'unsafe-eval' im script-src.
-    # - style-src 'unsafe-inline' bleibt: React-`style`-Attribute (Masken-
-    #   Overlays, Slider, Histogramm, Tour-Spotlight) setzen Inline-Styles,
-    #   die sich weder per Nonce noch per Hash freigeben lassen.
+    # - Seit N9 kein Editor mehr im Web: kein 'wasm-unsafe-eval' (libraw-
+    #   wasm), keine blob:-Worker/-Medien. Kein 'unsafe-inline'/'unsafe-eval'
+    #   im script-src.
+    # - style-src 'unsafe-inline' bleibt: React-`style`-Attribute setzen
+    #   Inline-Styles, die sich weder per Nonce noch per Hash freigeben lassen.
+    # - infra/caddy/check-live-headers.sh vergleicht diese CSP mit dem
+    #   Live-Server (Test frontend/tests/caddy-config.test.ts).
     handle {
         header {
-            Content-Security-Policy "default-src 'self'; img-src 'self' blob: data: https://musikersuche.org/matomo/matomo.php; media-src 'self' blob:; connect-src 'self' https://musikersuche.org/matomo/matomo.php; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; worker-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+            Content-Security-Policy "default-src 'self'; img-src 'self' blob: data: https://musikersuche.org/matomo/matomo.php; connect-src 'self' https://musikersuche.org/matomo/matomo.php; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
         }
         reverse_proxy lumen-web:8080
     }

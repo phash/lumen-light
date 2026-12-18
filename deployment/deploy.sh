@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Lumen · light — Production-Deploy auf dem MRD-Cluster (self-contained Stack:
-# db + redis + keycloak + garage + api + web, alles unter lumen.mr-development.de).
+# db + redis + keycloak + api + web, alles unter lumen.mr-development.de).
+# Seit N9 ohne Garage/S3; die Download-Seite liest /srv/lumen/releases
+# (Runbook deployment/runbook-n9.md).
 # Nur lumen-web haengt im cluster-geteilten caddy-proxy-Netz (Netztrennung).
 #
 # Idempotent: taugt fuer Erst-Deploy UND Re-Deploys. Auf dem VPS in /opt/lumen:
@@ -27,7 +29,7 @@ cd "$REPO_DIR"
 # shellcheck source=lib/ops.sh disable=SC1091 # CI ruft shellcheck ohne -x
 . deployment/lib/ops.sh
 
-# Aufraeumen bei jedem Ende (auch Abbruch): Temp-Dateien der MinIO-Migration,
+# Aufraeumen bei jedem Ende (auch Abbruch): Temp-Dateien,
 # kcadm-Master-Session im KC-Container (Token + Refresh-Token in
 # $HOME/.keycloak/kcadm.config).
 TMP_FILES=()
@@ -153,16 +155,11 @@ docker network inspect caddy-proxy >/dev/null 2>&1 || docker network create cadd
 echo "==> [4/8] Backup + Pull + Build (--no-cache, Cluster-Konvention) + Start"
 # Vor Image-Upgrades (Keycloak migriert sein DB-Schema beim Start) Backup
 # ziehen — nur wenn der Stack schon laeuft (Erst-Deploy hat nichts zu sichern).
-# Nur die DB-Dumps: die schuetzen KC- und Schema-Upgrades; eine volle
-# Bucket-Kopie pro Deploy wuerde die Platte fuellen (der naechtliche Lauf
-# sichert den Bucket).
+# Die Dumps schuetzen KC- und Schema-Upgrades (Migration 017 ist nicht
+# umkehrbar, Rueckweg nur ueber dieses Backup).
 if [ "${SKIP_BACKUP:-0}" != "1" ] && docker ps --format '{{.Names}}' | grep -qx lumen-db; then
-  BACKUP_SKIP_BUCKET=1 bash deployment/backup.sh
+  bash deployment/backup.sh
 fi
-# Garage-Key-Format pruefen, bevor irgendetwas neu startet (sonst scheitert
-# lumen-garage-init und die API startet nicht).
-python3 -c "import re,os,sys;k=os.environ.get('GARAGE_S3_ACCESS_KEY_ID','');s=os.environ.get('GARAGE_S3_SECRET_ACCESS_KEY','');sys.exit(0 if re.fullmatch('GK[0-9a-f]{24}',k) and re.fullmatch('[0-9a-f]{64}',s) else 1)" \
-  || { echo "FEHLER: GARAGE_S3_ACCESS_KEY_ID ('GK'+24 hex) / _SECRET_ACCESS_KEY (64 hex) ungueltig"; exit 1; }
 # Service- und Basis-Images sind per Tag + Digest gepinnt (compose bzw.
 # Dockerfiles): pull/--pull holen exakt diese. Security-Updates = Digest
 # bewusst anheben (Runbook, "Images per Digest gepinnt").
@@ -199,65 +196,6 @@ swap_caddy_block
 
 echo "==> [5a/8] Auf Keycloak warten (well-known)"
 wait_keycloak || exit 1
-
-echo "==> [5b/8] Einmalige Migration MinIO -> Garage (nur solange lumen-minio laeuft)"
-# lumen-minio ist seit der Garage-Umstellung kein Compose-Service mehr, laeuft
-# als Alt-Container aber im lumen-internal-Netz weiter. Bucket per
-# scripts.s3_archive (Objekt-Ebene) aus MinIO lesen und in Garage schreiben,
-# Manifeste (key + size) vergleichen, dann MinIO entfernen. Das Volume
-# lumen_lumen-minio-data bleibt fuer einen Rollback erhalten.
-if docker ps --format '{{.Names}}' | grep -qx lumen-minio; then
-  # Alt-Container sofort aus dem geteilten Netz (Netztrennung), auch wenn die
-  # Migration danach scheitert.
-  docker network disconnect caddy-proxy lumen-minio 2>/dev/null || true
-  : "${MINIO_ROOT_USER:?MINIO_ROOT_USER fehlt in .env (fuer die Migration noetig)}"
-  : "${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD fehlt in .env}"
-  MIG="$(mktemp)"; SRC_MF="$(mktemp)"; DST_MF="$(mktemp)"
-  TMP_FILES+=("$MIG" "$SRC_MF" "$DST_MF")
-  # Credentials per Env-Namen (-e NAME ohne Wert), nicht in argv/ps.
-  MIG_ENV=(-e GARAGE_S3_ENDPOINT=http://lumen-minio:9000 -e GARAGE_S3_REGION=us-east-1
-           -e GARAGE_S3_ACCESS_KEY_ID -e GARAGE_S3_SECRET_ACCESS_KEY)
-  GARAGE_S3_ACCESS_KEY_ID="$MINIO_ROOT_USER" GARAGE_S3_SECRET_ACCESS_KEY="$MINIO_ROOT_PASSWORD" \
-    docker exec "${MIG_ENV[@]}" lumen-api python -m scripts.s3_archive manifest > "$SRC_MF"
-  GARAGE_S3_ACCESS_KEY_ID="$MINIO_ROOT_USER" GARAGE_S3_SECRET_ACCESS_KEY="$MINIO_ROOT_PASSWORD" \
-    docker exec "${MIG_ENV[@]}" lumen-api python -m scripts.s3_archive export > "$MIG"
-  docker exec -i lumen-api python -m scripts.s3_archive import < "$MIG"
-  docker exec lumen-api python -m scripts.s3_archive manifest > "$DST_MF"
-  # Jedes MinIO-Objekt muss mit gleicher Groesse in Garage liegen.
-  MISSING="$(LC_ALL=C comm -23 "$SRC_MF" "$DST_MF" | wc -l)"
-  echo "   MinIO: $(wc -l < "$SRC_MF") Objekte, Garage: $(wc -l < "$DST_MF"), fehlend/abweichend: $MISSING"
-  if [ "$MISSING" != "0" ]; then
-    echo "FEHLER: Migration unvollstaendig — lumen-minio bleibt (ohne caddy-proxy) stehen."
-    LC_ALL=C comm -23 "$SRC_MF" "$DST_MF" | head -5
-    exit 1
-  fi
-  # Archiv als zusaetzliches Backup: verschluesselt + in die Backup-Retention.
-  mkdir -p "$BACKUP_DIR"; chmod 700 "$BACKUP_DIR"
-  if [ -n "${BACKUP_PASSPHRASE_FILE:-}" ] && [ -r "$BACKUP_PASSPHRASE_FILE" ]; then
-    gzip -c "$MIG" | gpg --batch --yes --quiet --symmetric --cipher-algo AES256 \
-      --passphrase-file "$BACKUP_PASSPHRASE_FILE" \
-      -o "$BACKUP_DIR/bucket-minio-migration-$(date +%Y%m%d-%H%M%S).tar.gz.gpg"
-  else
-    echo "   WARN: keine Backup-Passphrase — Migrationsarchiv wird nicht aufbewahrt"
-  fi
-  docker stop lumen-minio >/dev/null && docker rm lumen-minio >/dev/null
-  echo "   Migration fertig, lumen-minio entfernt (Volume bleibt)."
-fi
-
-echo "==> [5c/8] Marketplace-Vorschauen backfillen (Migration 011, idempotent)"
-# Oeffentliche Presets von vor Migration 011 haben noch keinen preview_key
-# (previewUrl null). Das Skript erzeugt fehlende Vorschauen; bereits
-# vorhandene werden uebersprungen. Fehler blockieren den Deploy nicht.
-docker exec lumen-api python -m scripts.backfill_previews \
-  || echo "   WARN: backfill_previews fehlgeschlagen — spaeter manuell nachholen."
-
-echo "==> [5d/8] Bild-Vorschaubilder backfillen (Migration 013, idempotent)"
-# Bilder von vor H2a haben noch kein thumb_key (thumbUrl null). Das Skript
-# erzeugt fuer JPEG/PNG/TIFF serverseitig Vorschauen (ohne Bearbeitung);
-# RAW bekommt sie beim naechsten Oeffnen im Editor. Fehler blockieren den
-# Deploy nicht.
-docker exec lumen-api python -m scripts.backfill_thumbnails \
-  || echo "   WARN: backfill_thumbnails fehlgeschlagen — spaeter manuell nachholen."
 
 echo "==> [6/8] Keycloak-SMTP + Realm-Haertung im Realm 'lumen' setzen"
 # Passwort per Env (KC_CLI_PASSWORD) statt --password: nicht in der Prozessliste.
@@ -403,10 +341,13 @@ else
 fi
 unset ASECRET OLD_SECRET
 
-echo "==> [6c/8] Keycloak-Pruefungen: kein ROPC im Realm, OTP fuer Admins"
+echo "==> [6c/8] Keycloak-Pruefungen: kein ROPC im Realm, Offline-Regel, OTP fuer Admins"
 # Kein aktiver Client im Realm lumen darf den Password-Grant erlauben
 # (Credential-Stuffing ohne Login-Formular, MFA-Umgehung). Abweichung = Abbruch.
 kc_assert_no_ropc lumen || exit 1
+# Offline-Tokens nur fuer lumen-desktop (N9, M6): nach allen Client-
+# Aenderungen dieses Laufs noch einmal nachlesen. Abweichung = Abbruch.
+kc_assert_offline_rule lumen || exit 1
 # Effektive Admins (Realm-Rolle admin + Client-Rolle admin des Clients
 # KEYCLOAK_AUDIENCE, wie das Backend): OTP-Einrichtung beim naechsten Login
 # erzwingen (danach verlangt der Default-Browser-Flow das OTP).
@@ -481,5 +422,16 @@ for path in /auth/admin/ /auth/admin/realms/lumen/users /auth/realms/master/; do
   [ "$code" = "404" ] || { echo "FEHLER: ${path} liefert ${code} statt 404"; exit 1; }
 done
 echo "  <- /auth/admin + Master-Realm gesperrt (404)"
+# Garage ist weg (N9): alte Bild-Pfade liefern 404, nicht die SPA.
+code="$(curl -s -o /dev/null -w '%{http_code}' "https://${DOMAIN}/lumen-images/")"
+[ "$code" = "404" ] || { echo "FEHLER: /lumen-images/ liefert ${code} statt 404"; exit 1; }
+echo "  <- /lumen-images 404"
+# Download-Seite: releases.json 200 (Datei liegt) oder 404 (noch keine
+# Version, Zustand nach N9). Alles andere (z. B. 403/500) = Mount kaputt.
+code="$(curl -s -o /dev/null -w '%{http_code}' "https://${DOMAIN}/downloads/releases.json")"
+case "$code" in
+  200|404) echo "  <- /downloads/releases.json ${code}" ;;
+  *) echo "FEHLER: /downloads/releases.json liefert ${code} (Releases-Ordner /srv/lumen/releases pruefen)"; exit 1 ;;
+esac
 
 echo "==> Deploy abgeschlossen: https://${DOMAIN}"
