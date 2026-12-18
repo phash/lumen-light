@@ -28,7 +28,7 @@ image = { version = "=0.25.10", default-features = false, features = ["jpeg", "p
 tiff = { version = "=0.11.3", default-features = false, features = ["deflate"] }
 # EXIF fuer JPEG/TIFF/PNG (Ruling 11).
 kamadak-exif = "=0.6.2"
-serde_json = { version = "=1.0.154", features = ["float_roundtrip"] }
+serde_json = { version = "=1.0.157", features = ["float_roundtrip"] }
 cc = { version = "=1.12.0", features = ["parallel"] }
 bindgen = "=0.73.2"
 wgpu = "=30.0.2"
@@ -87,6 +87,12 @@ notify = "=9.0.0"
 notify-debouncer-full = "=0.8.0"
 # N6 XMP (A17): Bewertung/Label lesen und schreiben, kein Adobe-SDK.
 quick-xml = "=0.42.0"
+# N9 lumen-net: HTTP ohne eigene TLS-Wahl von ureq (kein aws-lc-rs, keine webpki-roots wegen
+# CDLA-Lizenz, W12); rustls mit Provider ring, Wurzeln aus dem Betriebssystem ueber
+# rustls-platform-verifier (Windows: CryptoAPI, Linux: System-Zertifikate).
+ureq = { version = "=3.6.0", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+rustls = { version = "=0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+uuid = { version = "=1.29.3", default-features = false, features = ["std", "serde"] }
 
 # Abhaengigkeiten auch im Debug-Profil optimiert bauen (Decode-Tests sonst traege).
 [profile.dev.package."*"]
