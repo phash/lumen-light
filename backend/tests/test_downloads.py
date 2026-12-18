@@ -132,8 +132,8 @@ def test_daily_salt_thread_sicher_bei_neuem_tag(monkeypatch):
 
     monkeypatch.setattr(downloads, "_redis_uri", lambda: None)
     downloads._memory_salts.clear()
-    downloads._memory_salts[date(2026, 1, 1)] = b"x" * 32
-    downloads._memory_salts[date(2026, 1, 2)] = b"y" * 32
+    downloads._memory_salts[date(2026, 1, 1)] = (b"x" * 32, 0.0)
+    downloads._memory_salts[date(2026, 1, 2)] = (b"y" * 32, 0.0)
     day = date(2026, 6, 1)
     results, errors = [], []
     barrier = threading.Barrier(16)
@@ -158,6 +158,7 @@ class _FakeRedis:
     calls: list = []
     stored: dict = {}
     other_process_value = None
+    pttl_ms = 93_600_000
 
     @classmethod
     def from_url(cls, uri, **kw):
@@ -172,6 +173,10 @@ class _FakeRedis:
     def get(self, key):
         _FakeRedis.calls.append(("get", key))
         return _FakeRedis.stored.get(key)
+
+    def pttl(self, key):
+        _FakeRedis.calls.append(("pttl", key))
+        return _FakeRedis.pttl_ms
 
     def close(self):
         pass
@@ -193,6 +198,67 @@ def test_daily_salt_redis_wird_je_tag_gecacht(monkeypatch):
     assert downloads.daily_salt(day) == salt
     assert len(_FakeRedis.calls) == n  # kein weiterer Redis-Zugriff
     downloads._redis_salts.clear()
+
+
+class _Clock:
+    def __init__(self, t: float) -> None:
+        self.t = t
+
+    def __call__(self) -> float:
+        return self.t
+
+
+def test_memory_salt_verfaellt_nach_26_stunden(monkeypatch):
+    clock = _Clock(1_000_000.0)
+    monkeypatch.setattr(downloads, "_now", clock)
+    monkeypatch.setattr(downloads, "_redis_uri", lambda: None)
+    downloads._memory_salts.clear()
+    day = date(2026, 8, 1)
+    salt = downloads.daily_salt(day)
+    clock.t += downloads.SALT_TTL_SECONDS - 1
+    assert downloads.daily_salt(day) == salt
+    clock.t += 2  # 26 h + 1 s nach dem Erzeugen
+    assert downloads.daily_salt(day) != salt
+    downloads._memory_salts.clear()
+
+
+def test_memory_salt_prune_entfernt_abgelaufene(monkeypatch):
+    clock = _Clock(5_000_000.0)
+    monkeypatch.setattr(downloads, "_now", clock)
+    monkeypatch.setattr(downloads, "_redis_uri", lambda: None)
+    downloads._memory_salts.clear()
+    old_day, new_day = date(2026, 8, 2), date(2026, 8, 3)
+    downloads._memory_salts[new_day] = (b"n" * 32, clock.t - downloads.SALT_TTL_SECONDS - 1)
+    downloads._memory_salts[old_day] = (b"o" * 32, clock.t)
+    downloads.daily_salt(new_day)
+    # alter Tag und abgelaufener Eintrag sind weg, nur der neue Salz bleibt
+    assert list(downloads._memory_salts) == [new_day]
+    assert downloads._memory_salts[new_day][0] != b"n" * 32
+    downloads._memory_salts.clear()
+
+
+def test_redis_salt_cache_folgt_der_redis_ttl(monkeypatch):
+    clock = _Clock(2_000_000.0)
+    monkeypatch.setattr(downloads, "_now", clock)
+    monkeypatch.setattr(downloads, "_redis_uri", lambda: "redis://x/0")
+    monkeypatch.setattr(downloads.redis, "Redis", _FakeRedis)
+    downloads._redis_salts.clear()
+    _FakeRedis.calls, _FakeRedis.stored = [], {}
+    _FakeRedis.other_process_value = None
+    _FakeRedis.pttl_ms = 3_600_000  # anderer Prozess hat den Salz vor 25 h gesetzt
+    day = date(2026, 8, 4)
+    salt = downloads.daily_salt(day)
+    n = len(_FakeRedis.calls)
+    clock.t += 3599
+    assert downloads.daily_salt(day) == salt
+    assert len(_FakeRedis.calls) == n  # noch aus dem Prozess-Cache
+    clock.t += 2
+    _FakeRedis.stored.clear()  # Redis hat den Schluessel verfallen lassen
+    _FakeRedis.pttl_ms = 93_600_000
+    assert downloads.daily_salt(day) != salt
+    assert len(_FakeRedis.calls) > n  # neu aus Redis geholt
+    downloads._redis_salts.clear()
+    _FakeRedis.pttl_ms = 93_600_000
 
 
 def test_client_key_normalisierung():

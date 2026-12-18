@@ -8,7 +8,7 @@ Fachbegriffe, die in der Lumen-Doku ohne weitere Erklärung verwendet werden.
 | **Bucket** | Container für Objekte in Garage S3, hier `lumen-images`. Per-User-Prefix sorgt für Tenant-Isolation. |
 | **Caddy** | Reverse Proxy mit automatischer TLS-Vergabe (Let's Encrypt). Cluster-weit geteilt im `caddy-proxy`-Network. |
 | **Caddy-Alias** | Pflicht-Schritt im Cluster: `docker network connect --alias <name> caddy-proxy <container>`. Caddy erreicht Container nur über Aliase, nicht über die Compose-Service-Namen. |
-| **Adjustments** | Die Sammlung aller 10 Adjustments. Single Source of Truth ist `backend/schemas/adjustments.schema.json`. |
+| **Adjustments** | Die Sammlung aller 10 Adjustments. Single Source of Truth ist `schemas/adjustments.schema.json`. |
 | **Belichtung (Exposure)** | Lineare Multiplikation der RGB-Werte mit `2^stops`. Einheit: Blendenstufen, Bereich `−5..+5`. |
 | **Dynamik (Vibrance)** | Sättigungs-Boost mit Schutz für bereits gesättigte Farben (`(1−s)²`-Gewichtung). Bereich `−1..+1`. |
 | **EXIF** | Metadaten in JPEG/RAW-Dateien (Kamera-Modell, Objektiv, Belichtungszeit, …). Wird in Phase 4 für die Lensfun-Auto-Erkennung benötigt. |

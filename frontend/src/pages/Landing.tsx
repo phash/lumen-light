@@ -1,5 +1,4 @@
 import { Link } from "react-router-dom";
-import { useAuth } from "react-oidc-context";
 
 import { usePageMeta } from "../hooks/usePageMeta";
 import { CONTENT, type Locale } from "../i18n/content";
@@ -8,34 +7,46 @@ interface LandingProps {
   readonly lang?: Locale;
 }
 
+// Zonensystem 0..X: elf Graustufen von Schwarz bis Weiss als ruhiges
+// Bildmotiv unter dem Hero (rein dekorativ, aria-hidden).
+const ZONES: readonly string[] = Array.from({ length: 11 }, (_, i) => {
+  const v = Math.round((i / 10) * 255);
+  return `rgb(${v}, ${v}, ${v})`;
+});
+
 export default function Landing({ lang = "de" }: LandingProps) {
-  const auth = useAuth();
   const c = CONTENT[lang];
   usePageMeta(c.meta.title, lang);
-  const startHref = auth.isAuthenticated ? "/editor" : "/login";
 
   return (
     <section data-testid="page-landing" className="min-h-[calc(100vh-3rem)]">
       {/* Hero */}
-      <div className="px-8 py-16 max-w-4xl mx-auto">
-        <h1 className="text-5xl text-stone-100 leading-tight">{c.hero.h1}</h1>
+      <div className="px-8 pt-16 pb-12 max-w-4xl mx-auto">
+        <h1 className="text-5xl text-stone-100 leading-tight max-w-3xl">{c.hero.h1}</h1>
         <p className="mt-6 text-xl text-stone-400 max-w-xl">{c.hero.tagline}</p>
 
         <div className="mt-8 flex flex-wrap gap-3">
           <Link
-            to={startHref}
-            data-testid="landing-cta-primary"
+            to="/download"
+            data-testid="landing-cta-download"
             className="px-6 py-3 text-sm uppercase tracking-[0.2em] bg-amber-200/15 border border-amber-300 text-amber-200 hover:bg-amber-200/25"
           >
-            {auth.isAuthenticated ? c.hero.ctaStartAuth : c.hero.ctaStartAnon}
+            {c.hero.ctaDownload}
           </Link>
           <Link
-            to={startHref}
-            data-testid="landing-cta-demo"
+            to="/marketplace"
+            data-testid="landing-cta-marketplace"
             className="px-6 py-3 text-sm uppercase tracking-[0.2em] border border-stone-700 text-stone-300 hover:border-amber-300/40"
           >
-            {auth.isAuthenticated ? c.hero.ctaDemoAuth : c.hero.ctaDemoAnon}
+            {c.hero.ctaMarketplace}
           </Link>
+        </div>
+      </div>
+      <div aria-hidden="true" className="px-8 pb-12 max-w-4xl mx-auto">
+        <div className="grid grid-cols-11 h-6 border border-stone-800">
+          {ZONES.map((bg) => (
+            <div key={bg} style={{ backgroundColor: bg }} />
+          ))}
         </div>
       </div>
 
@@ -52,11 +63,28 @@ export default function Landing({ lang = "de" }: LandingProps) {
         </div>
       </div>
 
-      {/* Tech / Repo */}
+      {/* Ablauf (Quelle der HowTo-Strukturdaten) */}
+      <div className="px-8 py-12 border-t border-stone-800/60">
+        <div className="max-w-4xl mx-auto" data-testid="landing-howto">
+          <h2 className="text-2xl text-stone-200">{c.howto.heading}</h2>
+          <ol className="mt-6 grid gap-6 sm:grid-cols-2 lg:grid-cols-4">
+            {c.howto.steps.map((step, i) => (
+              <li key={step} className="border-t border-amber-300/40 pt-3">
+                <span className="text-3xl text-amber-200/80" aria-hidden="true">
+                  {i + 1}
+                </span>
+                <p className="mt-2 text-sm text-stone-400">{step}</p>
+              </li>
+            ))}
+          </ol>
+        </div>
+      </div>
+
+      {/* Lokal statt Cloud */}
       <div className="px-8 py-12 border-t border-stone-800/60">
         <div className="max-w-4xl mx-auto">
-          <h2 className="text-stone-300 italic">{c.selfhost.heading}</h2>
-          <p className="mt-3 text-stone-400">{c.selfhost.body}</p>
+          <h2 className="text-stone-300 italic">{c.local.heading}</h2>
+          <p className="mt-3 text-stone-400 max-w-2xl">{c.local.body}</p>
         </div>
       </div>
 

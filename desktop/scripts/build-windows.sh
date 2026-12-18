@@ -190,7 +190,7 @@ for f in "${SAMPLES[@]}"; do
     cp -L "$FIX/raw-samples/$f" "$SHARE/repo/tests-fixtures/raw-samples/"
 done
 # lumen-core liest seine Beilagen zur Laufzeit ueber repo_root()
-# (tests/common/mod.rs); edit-groups.json und lensfun/profiles.json sind per
+# (tests/common/mod.rs); edit-groups.json und lensfun-profiles.json sind per
 # include_str! eingebettet und muessen nicht mit.
 cp -r crates/lumen-core/tests/fixtures "$SHARE/repo/desktop/crates/lumen-core/tests/"
 # insta sucht Snapshots unter INSTA_WORKSPACE_ROOT (= repo\desktop) + file!().

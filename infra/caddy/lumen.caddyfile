@@ -84,15 +84,16 @@ lumen.mr-development.de {
     #   Weights) liegt selbst unter /models/ -> 'self', keine Google-/Kaggle-
     #   Hosts mehr im connect-src.
     # - Seit N9 kein Editor mehr im Web: kein 'wasm-unsafe-eval' (libraw-
-    #   wasm), keine blob:-Worker/-Medien. Kein 'unsafe-inline'/'unsafe-eval'
-    #   im script-src.
+    #   wasm) und kein blob: mehr (weder Worker/Medien noch Bilder: der
+    #   Marketplace zeigt Vorschauen von /api/..., also 'self'). Kein
+    #   'unsafe-inline'/'unsafe-eval' im script-src.
     # - style-src 'unsafe-inline' bleibt: React-`style`-Attribute setzen
     #   Inline-Styles, die sich weder per Nonce noch per Hash freigeben lassen.
     # - infra/caddy/check-live-headers.sh vergleicht diese CSP mit dem
     #   Live-Server (Test frontend/tests/caddy-config.test.ts).
     handle {
         header {
-            Content-Security-Policy "default-src 'self'; img-src 'self' blob: data: https://musikersuche.org/matomo/matomo.php; connect-src 'self' https://musikersuche.org/matomo/matomo.php; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+            Content-Security-Policy "default-src 'self'; img-src 'self' data: https://musikersuche.org/matomo/matomo.php; connect-src 'self' https://musikersuche.org/matomo/matomo.php; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
         }
         reverse_proxy lumen-web:8080
     }

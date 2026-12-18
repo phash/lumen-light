@@ -44,8 +44,12 @@ HEALTHCHECK --interval=30s --timeout=3s --start-period=15s --retries=3 \
 # Client seine IP per X-Forwarded-For faelschen.
 ENV FORWARDED_ALLOW_IPS=127.0.0.1
 
+# Kein uvicorn-Access-Log: es schriebe Pfad MIT Query-String und echter
+# Client-IP. nginx (frontend/nginx.conf, log_format lumen) protokolliert jede
+# /api-Anfrage bereits ohne Query-String (Datenschutzerklaerung "ohne
+# Suchparameter"). Fehler-Logs von uvicorn bleiben.
 # Migrationen beim Start (Default, Dev/Einzelbetrieb), dann uvicorn auf Port
 # 4100. Prod setzt LUMEN_MIGRATE_ON_START=0: dort migriert deploy.sh vorher
 # als Schema-Owner lumen_migrator, die Laufzeit-Rolle lumen_app hat kein DDL.
 ENV LUMEN_MIGRATE_ON_START=1
-CMD ["sh", "-c", "if [ \"$LUMEN_MIGRATE_ON_START\" = 1 ]; then alembic upgrade head || exit 1; fi; exec uvicorn app.main:app --host 0.0.0.0 --port 4100 --workers 4 --proxy-headers --forwarded-allow-ips \"$FORWARDED_ALLOW_IPS\""]
+CMD ["sh", "-c", "if [ \"$LUMEN_MIGRATE_ON_START\" = 1 ]; then alembic upgrade head || exit 1; fi; exec uvicorn app.main:app --host 0.0.0.0 --port 4100 --workers 4 --no-access-log --proxy-headers --forwarded-allow-ips \"$FORWARDED_ALLOW_IPS\""]

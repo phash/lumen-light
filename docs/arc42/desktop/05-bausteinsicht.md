@@ -186,10 +186,10 @@ Orakel. Referenzvektoren aus `frontend/scripts/vectors` liegen in
 | Presets | `presets`, `profile_groups`, `profile_yaml`, `batch` | 20 Default-Presets, Gruppen aus `edit-groups.json`, YAML-Format `lumenProfile: 1`, Batch-Merge |
 | Hilfen | `js`, `util::natural`, `formats`, `sched` | JS-Zahlensemantik, natürliche Sortierung, `SUPPORTED_EXT`, `CpuBudget` |
 
-**Datenquellen.** Per `include_str!` von ihrem heutigen Ort:
-`backend/schemas/edit-groups.json`, `backend/schemas/adjustments.schema.json`,
-`infra/lensfun/profiles.json`. Die Default-Presets kommen aus
-`backend/schemas/default-presets.json`.
+**Datenquellen.** Per `include_str!` aus `schemas/` (seit N9):
+`schemas/edit-groups.json`, `schemas/adjustments.schema.json`,
+`schemas/lensfun-profiles.json`. Die Default-Presets kommen aus
+`schemas/default-presets.json`.
 
 **Ablage.** `desktop/crates/lumen-core/src/`.
 

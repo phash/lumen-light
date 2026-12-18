@@ -40,7 +40,7 @@ function Child() {
   const api = useApi();
   useEffect(() => {
     mounts += 1;
-    api.listPresets().catch(() => undefined);
+    api.getPublishedPresets().catch(() => undefined);
   }, [api]);
   return <div data-testid="protected">Geschuetzt</div>;
 }

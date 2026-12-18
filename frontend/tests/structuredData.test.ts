@@ -20,6 +20,9 @@ describe("structuredData", () => {
     expect((app!.offers as { price: string }).price).toBe("0");
     expect(app!.aggregateRating).toBeUndefined();
     expect(app!.inLanguage).toBe("en");
+    // Keine erfundene Version: die aktuelle steht nur in releases.json.
+    expect(app!.softwareVersion).toBeUndefined();
+    expect(app!.operatingSystem).toBe("Linux, Windows");
   });
 
   it("liefert eine HowTo mit den CONTENT-Schritten", () => {

@@ -1,6 +1,6 @@
 //! Port von `frontend/src/editor/lensProfile.ts`: vereinfachte
 //! Lensfun-Auto-Erkennung ueber Kamera-Make/Model und Brennweite. Die Daten
-//! liegen in `infra/lensfun/profiles.json` (Builder-Ruling 1: bleibt dort bis N9).
+//! liegen in `schemas/lensfun-profiles.json` (seit N9 an der Repo-Wurzel).
 
 use std::sync::LazyLock;
 
@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::js;
 use crate::lens::{DISTORTION_GAIN, LensCorrection};
 
-const PROFILES_JSON: &str = include_str!("../../../../infra/lensfun/profiles.json");
+const PROFILES_JSON: &str = include_str!("../../../../schemas/lensfun-profiles.json");
 
 /// Ein Profil: Make exakt (ohne Gross/Klein), Model als Teilstring,
 /// Brennweitenbereich optional und an beiden Enden inklusive.
@@ -40,7 +40,7 @@ pub struct LensProfileBundle {
 
 static PROFILES: LazyLock<Vec<LensProfile>> = LazyLock::new(|| {
     let bundle: LensProfileBundle = serde_json::from_str(PROFILES_JSON)
-        .expect("infra/lensfun/profiles.json ist kein gueltiges Profil-Bundle");
+        .expect("schemas/lensfun-profiles.json ist kein gueltiges Profil-Bundle");
     bundle.profiles
 });
 

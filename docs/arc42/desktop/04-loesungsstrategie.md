@@ -41,10 +41,11 @@ das Orakel:
 - `frontend/scripts/vectors/<modul>.ts` ruft die echten TS-Funktionen auf und schreibt
   `desktop/crates/lumen-core/tests/fixtures/<modul>.json`.
 - Je Modul prüft ein Rust-Test `tests/<modul>.rs` gegen diese Vektoren.
-- `LUMEN_VECTORS_CHECK=1 pnpm vectors` scheitert bei Drift (Toleranz 1e-14 relativ).
+- Seit N9 ist das TS-Orakel mit dem Web-Editor entfernt: die Vektoren sind eingefroren, Rust ist die
+  Wahrheit, neue Logik bekommt Rust-Tests statt Vektoren.
 - JS-Zahlensemantik nur über `lumen_core::js`, nie `f64::max`.
-- Datenquellen per `include_str!` von ihrem heutigen Ort: `backend/schemas/edit-groups.json`,
-  `backend/schemas/adjustments.schema.json`, `infra/lensfun/profiles.json`.
+- Datenquellen per `include_str!` aus `schemas/` (seit N9): `schemas/edit-groups.json`,
+  `schemas/adjustments.schema.json`, `schemas/lensfun-profiles.json`.
 
 **Wirkung:** Presets, YAML (`lumenProfile: 1`) und Edit-State bleiben wire-kompatibel
 (camelCase). Logikfehler fallen als Vektor-Abweichung auf, nicht erst im Bild.

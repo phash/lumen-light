@@ -19,14 +19,12 @@ export interface LandingContent {
   readonly hero: {
     readonly h1: string;
     readonly tagline: string;
-    readonly ctaStartAnon: string;
-    readonly ctaStartAuth: string;
-    readonly ctaDemoAnon: string;
-    readonly ctaDemoAuth: string;
+    readonly ctaDownload: string;
+    readonly ctaMarketplace: string;
   };
   readonly featuresHeading: string;
   readonly features: readonly Feature[];
-  readonly selfhost: { readonly heading: string; readonly body: string };
+  readonly local: { readonly heading: string; readonly body: string };
   readonly compare: {
     readonly heading: string;
     readonly intro: string;
@@ -37,7 +35,7 @@ export interface LandingContent {
   readonly faq: readonly FaqEntry[];
   readonly footer: { readonly privacy: string; readonly imprint: string };
   readonly marketplace: { readonly title: string; readonly description: string; readonly heading: string; readonly body: string };
-  readonly howto: { readonly name: string; readonly steps: readonly string[] };
+  readonly howto: { readonly name: string; readonly heading: string; readonly steps: readonly string[] };
   readonly langSwitch: { readonly de: string; readonly en: string };
   readonly header: HeaderContent;
 }
@@ -45,17 +43,14 @@ export interface LandingContent {
 export interface HeaderContent {
   readonly nav: {
     readonly start: string;
-    readonly editor: string;
-    readonly library: string;
     readonly marketplace: string;
+    readonly download: string;
     readonly account: string;
     readonly admin: string;
   };
   readonly mainNavLabel: string;
   readonly menuOpen: string;
   readonly menuClose: string;
-  readonly feedback: string;
-  readonly feedbackLabel: string;
   readonly login: string;
   readonly logout: string;
   readonly langSwitchLabel: string;
@@ -65,137 +60,133 @@ export interface HeaderContent {
 
 const de: LandingContent = {
   meta: {
-    title: "Kostenlose Lightroom-Alternative im Browser — Lumen · light",
+    title: "Kostenlose Lightroom-Alternative für Linux und Windows — Lumen · light",
     description:
-      "Lumen · light ist eine kostenlose, leichtgewichtige, selbst-hostbare Lightroom-Alternative: RAW direkt im Browser entwickeln — lokale Masken, HSL, Tonkurve, Auto-Ton. Ohne Abo, ohne Cloud-Zwang.",
-    ogTitle: "Lumen · light — kostenlose Lightroom-Alternative im Browser",
+      "Lumen · light ist ein kostenloser RAW-Entwickler für Linux und Windows: Katalog, Kamera-Import, lokale Masken, HSL, Tonkurve, Entrauschen und Export. Ohne Abo, ohne Konto, Open Source.",
+    ogTitle: "Lumen · light — kostenlose Lightroom-Alternative für Linux und Windows",
   },
   hero: {
-    h1: "Die kostenlose Lightroom-Alternative im Browser",
+    h1: "Die kostenlose Lightroom-Alternative für Linux und Windows",
     tagline:
-      "RAW entwickeln direkt im Browser — leichtgewichtig, ohne Abo, ohne Cloud-Zwang. Deine Bilder bleiben auf deinem Gerät.",
-    ctaStartAnon: "Anmelden & starten",
-    ctaStartAuth: "Im Editor starten",
-    ctaDemoAnon: "Anmelden & ausprobieren",
-    ctaDemoAuth: "Beispielbild ausprobieren",
+      "Lumen entwickelt deine RAW-Fotos auf deinem eigenen Rechner. Ohne Abo, ohne Konto, ohne Cloud: Fotos und Bearbeitungen bleiben auf deiner Platte.",
+    ctaDownload: "Desktop-App laden",
+    ctaMarketplace: "Presets ansehen",
   },
   featuresHeading: "Was Lumen kann",
   features: [
     {
-      title: "Alle wichtigen Regler",
-      body: "Belichtung, Kontrast, Lichter, Tiefen, Weiß, Schwarz, Temperatur, Tönung, Dynamik, Sättigung — die zehn klassischen Lightroom-Regler, vollständig im Browser via WebGL2.",
+      title: "Echte RAW-Entwicklung",
+      body: "CR2, CR3, NEF, ARW, RAF, DNG, RW2, ORF und mehr, entwickelt mit 16 Bit auf der Grafikkarte. Belichtung, Weißabgleich, HSL und Tonkurve mit den Reglern, die du von Lightroom kennst.",
     },
     {
-      title: "Echte RAW-Dateien",
-      body: "CR2, CR3, NEF, ARW, RAF, DNG, RW2, ORF — direkt in der App geöffnet, ohne Server-Roundtrip. Embedded-Vorschau in unter 5 Sekunden.",
+      title: "Katalog und Kamera-Import",
+      body: "Ordner einlesen oder direkt von der Speicherkarte importieren. Sterne, Farblabels und Markierungen, Filter und Sortierung; Bewertungen und Farblabels landen auch in XMP-Dateien (abschaltbar).",
     },
     {
-      title: "Lokale Anpassungen",
-      body: "Bis zu 4 lineare Verlaufsfilter und 4 Radialmasken pro Bild — Belichtung, Kontrast, Sättigung, Temperatur lokal pro Bereich.",
+      title: "Lupe und Vergleich",
+      body: "Bilder in voller Größe durchblättern, zwei nebeneinander vergleichen, auf 1:1 zoomen. Ein Schärfe-Overlay zeigt, welche Aufnahme wirklich sitzt.",
     },
     {
-      title: "Auto-Ton & Auto-WB",
-      body: "Ein Klick — Histogramm-Analyse setzt Belichtung, Whites/Blacks, Kontrast und Weißabgleich auf vernünftige Werte. Gut für flaue Out-of-Camera-RAWs.",
+      title: "Masken und Geometrie",
+      body: "Bis zu vier Verlaufs- und vier Radialmasken je Bild, Zuschneiden, Begradigen und Objektivkorrektur für Verzeichnung, Vignette und Farbsäume.",
     },
     {
-      title: "Genre-Presets",
-      body: "Portrait, Landschaft, Stadt, Natur, Tiere, Sport — moderate Voreinstellungen, die den Bild-Charakter unterstreichen, ohne zu übertreiben.",
+      title: "Detail",
+      body: "Schärfen, Klarheit, Lichter retten und Entrauschen für Helligkeit und Farbe, abgestimmt auf das gemessene Rauschen jedes Bildes.",
     },
     {
-      title: "Deine Daten",
-      body: "Selbst-hostbar: Postgres + S3-kompatibles Garage, Keycloak für Login. Daten bleiben in deiner Hand — DELETE-/me und JSON-Export integriert.",
+      title: "Presets und Export",
+      body: "20 mitgelieferte Presets, eigene Presets auf viele Bilder zugleich anwenden, Presets aus dem Marketplace laden. Export als JPEG, PNG oder 16-Bit-TIFF.",
     },
   ],
-  selfhost: {
-    heading: "Selbsthosten",
-    body: "FastAPI · React 19 · WebGL2 · Postgres · Keycloak · Garage S3 · Docker Compose. Production-fertig auf einem 4-GB-VPS.",
+  local: {
+    heading: "Deine Fotos bleiben bei dir",
+    body: "Lumen arbeitet nicht-destruktiv: Das Original bleibt unverändert, deine Bearbeitung liegt als kleine .lumen-Datei daneben. Die App braucht kein Konto und geht nur ins Netz, wenn du den Marketplace öffnest.",
   },
   compare: {
     heading: "Lumen oder Lightroom?",
     intro:
-      "Lumen ersetzt nicht jeden Profi-Workflow — aber für RAW-Entwicklung ohne Abo und ohne Cloud-Zwang deckt es die wichtigsten Schritte ab.",
+      "Lumen ersetzt nicht jeden Profi-Workflow. Für RAW-Entwicklung ohne Abo und ohne Cloud deckt es die wichtigsten Schritte ab.",
     colLightroom: "Adobe Lightroom",
     rows: [
-      ["Preis", "Kostenlos, selbst-hostbar", "Abo ab ~12 €/Monat"],
-      ["Plattform", "Browser (WebGL2)", "Desktop + Cloud-App"],
-      ["Deine Daten", "Bleiben bei dir", "Adobe Creative Cloud"],
-      ["RAW im Browser", "Ja", "Nein (Desktop)"],
+      ["Preis", "Kostenlos", "Abo ab ~12 €/Monat"],
+      ["Plattform", "Linux und Windows", "Windows, macOS, Cloud-App"],
+      ["Deine Fotos", "Bleiben auf deinem Rechner", "Optional in der Adobe Cloud"],
+      ["Konto nötig", "Nein", "Ja (Adobe ID)"],
       ["Lokale Masken", "Linear + Radial", "Umfangreich (inkl. KI)"],
       ["Open Source", "Ja (AGPL-3.0)", "Nein"],
-      ["Ohne Abo / offline", "Ja", "Nein"],
+      ["Offline nutzbar", "Ja", "Mit Einschränkungen"],
     ],
   },
   faqHeading: "Häufige Fragen",
   faq: [
     {
       q: "Was ist Lumen · light?",
-      a: "Lumen ist eine kostenlose, selbst-hostbare, browser-basierte RAW-Foto-Entwicklung — eine leichtgewichtige Lightroom-Alternative. RAW-Dateien werden direkt im Browser via WebGL2 entwickelt, ohne Cloud-Zwang.",
+      a: "Lumen ist ein kostenloser RAW-Entwickler für Linux und Windows, eine schlanke Lightroom-Alternative. Die App läuft auf deinem Rechner, entwickelt auf der Grafikkarte und verwaltet deine Fotos in einem lokalen Katalog.",
     },
     {
       q: "Welche RAW-Formate unterstützt Lumen?",
-      a: "CR2, CR3, NEF, ARW, RAF, DNG, RW2 und ORF — geöffnet via libraw-wasm direkt im Browser.",
+      a: "Lumen öffnet RAW-Dateien über LibRaw, darunter CR2, CR3, NEF, ARW, RAF, DNG, RW2 und ORF, dazu JPEG, PNG und TIFF. Nikon High Efficiency (HE/HE★) wird noch nicht unterstützt.",
     },
     {
       q: "Ist Lumen eine Lightroom-Alternative?",
-      a: "Ja. Lumen bietet die klassischen Regler (Belichtung, Kontrast, Lichter, Tiefen, HSL, Tonkurve), lokale Masken und Presets — als selbst-hostbare, abofreie Web-App.",
+      a: "Ja. Lumen bietet die klassischen Regler (Belichtung, Kontrast, Lichter, Tiefen, HSL, Tonkurve), lokale Masken, Entrauschen, einen Katalog mit Bewertungen und Presets, ohne Abo.",
     },
     {
-      q: "Kann ich Lumen selbst hosten?",
-      a: "Ja, via Docker Compose (FastAPI, React, Postgres, Keycloak, S3). Läuft auf einem kleinen VPS.",
+      q: "Brauche ich ein Konto?",
+      a: "Nein. Die App funktioniert ohne Konto. Ein Konto brauchst du nur, um eigene Presets im Marketplace zu veröffentlichen oder ein Preset zu melden.",
     },
     {
       q: "Kostet Lumen etwas?",
-      a: "Nein. Lumen ist kostenlos und selbst-hostbar — kein Abo, keine Cloud-Pflicht.",
+      a: "Nein. Lumen ist kostenlos, ohne Abo und ohne Werbung.",
     },
     {
-      q: "Bleiben meine Bilder privat?",
-      a: "Ja. Die Bildverarbeitung läuft lokal im Browser; Bilder bleiben auf deinem Gerät, außer du sicherst sie bewusst im eigenen Storage.",
+      q: "Bleiben meine Fotos privat?",
+      a: "Ja. Fotos und Bearbeitungen bleiben auf deinem Rechner. Der Lumen-Server speichert keine Fotos; nur wenn du ein Preset veröffentlichst, lädst du dafür ein Vorschaubild hoch.",
     },
     {
       q: "Ist Lumen Open Source?",
-      a: "Ja. Lumen steht unter der AGPL-3.0 und ist auf GitHub einsehbar — du kannst es selbst hosten, anpassen und weitergeben.",
+      a: "Ja. Lumen steht unter der AGPL-3.0 und ist auf GitHub einsehbar. Du kannst es anpassen und weitergeben.",
     },
     {
-      q: "Muss ich etwas installieren?",
-      a: "Nein. Lumen läuft komplett im Browser via WebGL2 — keine Desktop-Installation, kein Plugin.",
+      q: "Auf welchen Systemen läuft Lumen?",
+      a: "Auf Linux (AppImage für x86-64) und Windows (64 Bit). Lumen entwickelt auf der Grafikkarte und braucht einen Treiber mit Vulkan (Linux) bzw. DirectX 12 (Windows).",
     },
     {
       q: "Welche Kameras werden unterstützt?",
-      a: "RAW von Canon, Nikon, Sony, Fujifilm, Panasonic und Olympus — über die Formate CR2, CR3, NEF, ARW, RAF, DNG, RW2 und ORF.",
+      a: "RAW von Canon, Nikon, Sony, Fujifilm, Panasonic, Olympus/OM System und vielen weiteren Herstellern, soweit LibRaw sie lesen kann.",
     },
   ],
   footer: { privacy: "Datenschutz", imprint: "Impressum" },
   marketplace: {
     title: "Kostenlose Presets — Lumen · light Marketplace",
     description:
-      "Kostenlose Foto-Presets für Lumen · light, die browser-basierte Lightroom-Alternative. Ohne Konto stöbern, mit einem Klick anwenden.",
+      "Kostenlose Foto-Presets für Lumen · light, den RAW-Entwickler für Linux und Windows. Ohne Konto stöbern und als Datei herunterladen.",
     heading: "Kostenlose Presets",
-    body: "Stöbere ohne Konto durch von der Community geteilte Presets für Lumen · light — die kostenlose, browser-basierte Lightroom-Alternative. Anwenden und Forken brauchen nur einen kostenlosen Login.",
+    body: "Stöbere ohne Konto durch von der Community geteilte Presets für Lumen · light und lade sie als YAML-Datei herunter. Importiert und angewendet werden sie in der Lumen-Desktop-App.",
   },
   howto: {
-    name: "RAW im Browser entwickeln",
+    name: "RAW-Fotos mit Lumen entwickeln",
+    heading: "Von der Karte zum fertigen Bild",
     steps: [
-      "RAW-Datei in Lumen öffnen — die Vorschau erscheint in unter 5 Sekunden.",
-      "Auto-Ton und Auto-Weißabgleich mit einem Klick als Startpunkt setzen.",
-      "Mit Reglern, HSL, Tonkurve und lokalen Masken feinabstimmen.",
-      "Das Ergebnis in voller Auflösung exportieren.",
+      "Lumen für Linux oder Windows herunterladen und starten.",
+      "Einen Fotoordner einlesen oder Bilder von der Speicherkarte importieren.",
+      "Aussortieren mit Lupe, Vergleich und Sternen, dann mit Reglern, Masken und Presets entwickeln.",
+      "Das Ergebnis als JPEG, PNG oder TIFF exportieren.",
     ],
   },
   langSwitch: { de: "DE", en: "EN" },
   header: {
     nav: {
       start: "Start",
-      editor: "Editor",
-      library: "Bibliothek",
       marketplace: "Marketplace",
-      account: "Account",
+      download: "Download",
+      account: "Konto",
       admin: "Admin",
     },
     mainNavLabel: "Hauptnavigation",
     menuOpen: "Menü öffnen",
     menuClose: "Menü schließen",
-    feedback: "Feedback",
-    feedbackLabel: "Feedback senden",
     login: "Login",
     logout: "Logout",
     langSwitchLabel: "Sprache",
@@ -206,137 +197,133 @@ const de: LandingContent = {
 
 const en: LandingContent = {
   meta: {
-    title: "Free Lightroom Alternative in Your Browser — Lumen",
+    title: "Free Lightroom Alternative for Linux and Windows — Lumen",
     description:
-      "Lumen is a free, lightweight, self-hostable Lightroom alternative: develop RAW photos right in your browser — local masks, HSL, tone curve, auto-tone. No subscription, no forced cloud.",
-    ogTitle: "Lumen — free Lightroom alternative in your browser",
+      "Lumen is a free RAW developer for Linux and Windows: catalog, card import, local masks, HSL, tone curve, noise reduction and export. No subscription, no account, open source.",
+    ogTitle: "Lumen — free Lightroom alternative for Linux and Windows",
   },
   hero: {
-    h1: "The free, browser-based Lightroom alternative for RAW",
+    h1: "The free Lightroom alternative for Linux and Windows",
     tagline:
-      "Develop RAW photos right in your browser — lightweight, no subscription, no forced cloud. Your images stay on your device.",
-    ctaStartAnon: "Sign in & start",
-    ctaStartAuth: "Open the editor",
-    ctaDemoAnon: "Sign in & try it",
-    ctaDemoAuth: "Try a sample image",
+      "Lumen develops your RAW photos on your own computer. No subscription, no account, no cloud: photos and edits stay on your disk.",
+    ctaDownload: "Get the desktop app",
+    ctaMarketplace: "Browse presets",
   },
   featuresHeading: "What Lumen does",
   features: [
     {
-      title: "All the key sliders",
-      body: "Exposure, contrast, highlights, shadows, whites, blacks, temperature, tint, vibrance, saturation — the ten classic Lightroom sliders, fully in the browser via WebGL2.",
+      title: "Real RAW development",
+      body: "CR2, CR3, NEF, ARW, RAF, DNG, RW2, ORF and more, developed at 16 bit on the GPU. Exposure, white balance, HSL and tone curve with the sliders you know from Lightroom.",
     },
     {
-      title: "Real RAW files",
-      body: "CR2, CR3, NEF, ARW, RAF, DNG, RW2, ORF — opened directly in the app, no server round-trip. Embedded preview in under 5 seconds.",
+      title: "Catalog and card import",
+      body: "Add folders or import straight from a memory card. Stars, colour labels and flags, filters and sorting; ratings and colour labels also go to XMP files (can be turned off).",
     },
     {
-      title: "Local adjustments",
-      body: "Up to 4 linear gradient filters and 4 radial masks per image — exposure, contrast, saturation and temperature locally per region.",
+      title: "Loupe and compare",
+      body: "Flip through images at full size, compare two side by side, zoom to 1:1. A sharpness overlay shows which shot is really in focus.",
     },
     {
-      title: "Auto-tone & auto-WB",
-      body: "One click — histogram analysis sets exposure, whites/blacks, contrast and white balance to sensible values. Great for flat out-of-camera RAWs.",
+      title: "Masks and geometry",
+      body: "Up to four gradient and four radial masks per image, crop, straighten and lens correction for distortion, vignetting and colour fringes.",
     },
     {
-      title: "Genre presets",
-      body: "Portrait, landscape, city, nature, animals, sport — moderate presets that bring out an image's character without overdoing it.",
+      title: "Detail",
+      body: "Sharpening, clarity, highlight recovery and luminance and colour noise reduction, tuned to the measured noise of each image.",
     },
     {
-      title: "Your data",
-      body: "Self-hostable: Postgres + S3-compatible Garage, Keycloak for login. Your data stays yours — DELETE /me and JSON export built in.",
+      title: "Presets and export",
+      body: "20 built-in presets, apply your own presets to many images at once, get presets from the marketplace. Export to JPEG, PNG or 16-bit TIFF.",
     },
   ],
-  selfhost: {
-    heading: "Self-hosting",
-    body: "FastAPI · React 19 · WebGL2 · Postgres · Keycloak · Garage S3 · Docker Compose. Production-ready on a 4 GB VPS.",
+  local: {
+    heading: "Your photos stay with you",
+    body: "Lumen is non-destructive: the original stays untouched, your edit sits next to it as a small .lumen file. The app needs no account and only goes online when you open the marketplace.",
   },
   compare: {
     heading: "Lumen or Lightroom?",
     intro:
-      "Lumen does not replace every pro workflow — but for RAW development without a subscription or forced cloud it covers the most important steps.",
+      "Lumen does not replace every pro workflow. For RAW development without a subscription or cloud it covers the most important steps.",
     colLightroom: "Adobe Lightroom",
     rows: [
-      ["Price", "Free, self-hostable", "Subscription from ~$10/month"],
-      ["Platform", "Browser (WebGL2)", "Desktop + cloud app"],
-      ["Your data", "Stays with you", "Adobe Creative Cloud"],
-      ["RAW in the browser", "Yes", "No (desktop)"],
+      ["Price", "Free", "Subscription from ~$10/month"],
+      ["Platform", "Linux and Windows", "Windows, macOS, cloud app"],
+      ["Your photos", "Stay on your computer", "Optionally in Adobe's cloud"],
+      ["Account required", "No", "Yes (Adobe ID)"],
       ["Local masks", "Linear + radial", "Extensive (incl. AI)"],
       ["Open source", "Yes (AGPL-3.0)", "No"],
-      ["No subscription / offline", "Yes", "No"],
+      ["Works offline", "Yes", "With limitations"],
     ],
   },
   faqHeading: "Frequently asked questions",
   faq: [
     {
       q: "What is Lumen?",
-      a: "Lumen is a free, self-hostable, browser-based RAW photo developer — a lightweight Lightroom alternative. RAW files are developed directly in the browser via WebGL2, with no forced cloud.",
+      a: "Lumen is a free RAW developer for Linux and Windows, a lightweight Lightroom alternative. The app runs on your computer, develops on the GPU and keeps your photos in a local catalog.",
     },
     {
       q: "Which RAW formats does Lumen support?",
-      a: "CR2, CR3, NEF, ARW, RAF, DNG, RW2 and ORF — opened via libraw-wasm directly in the browser.",
+      a: "Lumen opens RAW files via LibRaw, including CR2, CR3, NEF, ARW, RAF, DNG, RW2 and ORF, plus JPEG, PNG and TIFF. Nikon High Efficiency (HE/HE★) is not supported yet.",
     },
     {
       q: "Is Lumen a Lightroom alternative?",
-      a: "Yes. Lumen offers the classic sliders (exposure, contrast, highlights, shadows, HSL, tone curve), local masks and presets — as a self-hostable, subscription-free web app.",
+      a: "Yes. Lumen offers the classic sliders (exposure, contrast, highlights, shadows, HSL, tone curve), local masks, noise reduction, a catalog with ratings and presets, without a subscription.",
     },
     {
-      q: "Can I self-host Lumen?",
-      a: "Yes, via Docker Compose (FastAPI, React, Postgres, Keycloak, S3). Runs on a small VPS.",
+      q: "Do I need an account?",
+      a: "No. The app works without an account. You only need one to publish your own presets on the marketplace or to report a preset.",
     },
     {
       q: "Does Lumen cost anything?",
-      a: "No. Lumen is free and self-hostable — no subscription, no mandatory cloud.",
+      a: "No. Lumen is free, with no subscription and no ads.",
     },
     {
-      q: "Do my images stay private?",
-      a: "Yes. Image processing runs locally in the browser; images stay on your device unless you deliberately save them to your own storage.",
+      q: "Do my photos stay private?",
+      a: "Yes. Photos and edits stay on your computer. The Lumen server stores no photos; only when you publish a preset do you upload a preview image for it.",
     },
     {
       q: "Is Lumen open source?",
-      a: "Yes. Lumen is licensed under AGPL-3.0 and available on GitHub — you can self-host, modify and redistribute it.",
+      a: "Yes. Lumen is licensed under AGPL-3.0 and available on GitHub. You can modify and redistribute it.",
     },
     {
-      q: "Do I need to install anything?",
-      a: "No. Lumen runs entirely in the browser via WebGL2 — no desktop install, no plugin.",
+      q: "Which systems does Lumen run on?",
+      a: "Linux (AppImage for x86-64) and Windows (64 bit). Lumen develops on the GPU and needs a Vulkan (Linux) or DirectX 12 (Windows) driver.",
     },
     {
       q: "Which cameras are supported?",
-      a: "RAW from Canon, Nikon, Sony, Fujifilm, Panasonic and Olympus — via the formats CR2, CR3, NEF, ARW, RAF, DNG, RW2 and ORF.",
+      a: "RAW from Canon, Nikon, Sony, Fujifilm, Panasonic, Olympus/OM System and many other makers, as far as LibRaw can read them.",
     },
   ],
   footer: { privacy: "Privacy", imprint: "Imprint" },
   marketplace: {
     title: "Free presets — Lumen Marketplace",
     description:
-      "Free photo presets for Lumen, the browser-based Lightroom alternative. Browse without an account, apply in one click.",
+      "Free photo presets for Lumen, the RAW developer for Linux and Windows. Browse without an account and download them as a file.",
     heading: "Free presets",
-    body: "Browse community-shared presets for Lumen — the free, browser-based Lightroom alternative — without an account. Applying and forking just need a free login.",
+    body: "Browse community-shared presets for Lumen without an account and download them as a YAML file. You import and apply them in the Lumen desktop app.",
   },
   howto: {
-    name: "Develop RAW in your browser",
+    name: "Develop RAW photos with Lumen",
+    heading: "From memory card to finished image",
     steps: [
-      "Open a RAW file in Lumen — the preview appears in under 5 seconds.",
-      "Set a starting point with one-click auto-tone and auto white balance.",
-      "Fine-tune with sliders, HSL, tone curve and local masks.",
-      "Export the result at full resolution.",
+      "Download Lumen for Linux or Windows and start it.",
+      "Add a photo folder or import images from your memory card.",
+      "Cull with loupe, compare and stars, then develop with sliders, masks and presets.",
+      "Export the result as JPEG, PNG or TIFF.",
     ],
   },
   langSwitch: { de: "DE", en: "EN" },
   header: {
     nav: {
       start: "Home",
-      editor: "Editor",
-      library: "Library",
       marketplace: "Marketplace",
+      download: "Download",
       account: "Account",
       admin: "Admin",
     },
     mainNavLabel: "Main navigation",
     menuOpen: "Open menu",
     menuClose: "Close menu",
-    feedback: "Feedback",
-    feedbackLabel: "Send feedback",
     login: "Login",
     logout: "Logout",
     langSwitchLabel: "Language",

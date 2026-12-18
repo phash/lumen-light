@@ -32,11 +32,17 @@ const ROUTE_META = {
   "/": { file: "index.html", ...HEAD_META["/"], locale: "de" },
   "/en": { file: "en.html", ...HEAD_META["/en"], locale: "en" },
   "/marketplace": { file: "marketplace.html", ...HEAD_META["/marketplace"] },
+  "/download": {
+    file: "download.html",
+    title: "Download — Lumen · light",
+    description:
+      "Lumen · light für Linux und Windows herunterladen: aktuelle Version, Dateigröße und SHA-256-Prüfsumme.",
+  },
   "/datenschutz": {
     file: "datenschutz.html",
     title: "Datenschutz — Lumen · light",
     description:
-      "Datenschutzerklärung von Lumen · light: welche Daten verarbeitet werden, Matomo-Analyse und deine Rechte nach DSGVO.",
+      "Datenschutzerklärung von Lumen · light: anonyme Download-Zählung, Konto und App-Anmeldung, öffentliche Presets, Matomo-Analyse und deine Rechte nach DSGVO.",
   },
   "/impressum": {
     file: "impressum.html",
@@ -164,6 +170,7 @@ const SITEMAP = [
   { loc: `${BASE}/`, freq: "weekly", priority: "1.0", alt: { de: `${BASE}/`, en: `${BASE}/en` } },
   { loc: `${BASE}/en`, freq: "weekly", priority: "1.0", alt: { de: `${BASE}/`, en: `${BASE}/en` } },
   { loc: `${BASE}/marketplace`, freq: "weekly", priority: "0.8" },
+  { loc: `${BASE}/download`, freq: "weekly", priority: "0.8" },
   { loc: `${BASE}/datenschutz`, freq: "yearly", priority: "0.3" },
   { loc: `${BASE}/impressum`, freq: "yearly", priority: "0.3" },
 ];

@@ -1,4 +1,4 @@
-//! `backend/schemas/adjustments.schema.json` gegen die Rust-Typen: Namen,
+//! `schemas/adjustments.schema.json` gegen die Rust-Typen: Namen,
 //! Grenzen und Standardwerte (wie backend/tests/test_schema_sync.py).
 use std::collections::BTreeSet;
 
@@ -8,7 +8,7 @@ use lumen_core::adjustments::{
 };
 use serde_json::{Value, json};
 
-const SCHEMA: &str = include_str!("../../../../backend/schemas/adjustments.schema.json");
+const SCHEMA: &str = include_str!("../../../../schemas/adjustments.schema.json");
 
 fn schema() -> Value {
     serde_json::from_str(SCHEMA).expect("Schema ist gueltiges JSON")

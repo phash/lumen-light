@@ -12,7 +12,7 @@ Was sich aendert:
 - Keycloak: neuer Client `lumen-desktop` (Offline-Token), Web-Client ohne.
 - Garage/S3 komplett aus Compose, Caddy, nginx, Backup und `deploy.sh`.
 - `lumen-web` liefert `/downloads/` aus dem Host-Ordner `/srv/lumen/releases`.
-- App-CSP ohne `'wasm-unsafe-eval'`, ohne `blob:`-Worker/-Medien, ohne S3-Pfad.
+- App-CSP ohne `'wasm-unsafe-eval'`, ohne `blob:` (auch nicht in `img-src`), ohne S3-Pfad.
 
 Alle Befehle auf dem VPS (`ssh musikersuche@musikersuche.org`), sofern nicht anders
 angegeben.
@@ -130,8 +130,10 @@ Bis zur Freigabe bleiben die Volumes fuer einen Rollback vor N9 liegen (die alte
 `bucket-*`-Backup-Archive dagegen laufen nach 14 Tagen aus, siehe unten):
 
 ```bash
-docker volume ls --filter name=lumen_lumen-garage --filter name=lumen_lumen-minio
-# lumen_lumen-garage-meta, lumen_lumen-garage-data, ggf. lumen_lumen-minio-data
+docker volume ls --filter name=lumen_lumen-garage --filter name=lumen_lumen-minio --filter name=lumen_lumen-redis
+# lumen_lumen-garage-meta, lumen_lumen-garage-data, ggf. lumen_lumen-minio-data,
+# lumen_lumen-redis-data (nur alte Rate-Limit-Counter/Download-Salz; Redis laeuft
+# seit N9 ohne Volume und ohne Persistenz)
 ```
 
 **Nur mit ausdruecklicher Freigabe von Manuel** (z. B. nach ein paar Tagen Betrieb):
@@ -140,6 +142,25 @@ docker volume ls --filter name=lumen_lumen-garage --filter name=lumen_lumen-mini
 docker volume rm lumen_lumen-garage-meta lumen_lumen-garage-data
 docker volume rm lumen_lumen-minio-data 2>/dev/null || true
 ```
+
+Redis-Volume (ebenfalls nur mit Freigabe): Das Redis-Image deklariert `VOLUME /data`,
+ein blosses `up -d` wuerde das alte benannte Volume an den neuen Container
+weiterreichen. `deploy.sh` legt `lumen-redis` deshalb neu an, solange noch ein
+Volume daran haengt (`redis_drop_volume_container`). Pruefen, dann loeschen — hier
+**ohne** `|| true`, ein Fehler muss sichtbar sein:
+
+```bash
+docker inspect lumen-redis --format '{{range .Mounts}}{{.Type}} {{.Name}} {{.Destination}}{{println}}{{end}}'
+# erwartet: leer (kein Volume; /data ist tmpfs). Sonst zuerst:
+#   docker compose -p lumen -f deployment/docker-compose.prod.yml --env-file deployment/.env rm -sf lumen-redis
+#   docker compose -p lumen -f deployment/docker-compose.prod.yml --env-file deployment/.env up -d --wait lumen-redis
+docker inspect lumen-redis --format '{{json .HostConfig.Tmpfs}}'   # enthaelt "/data"
+docker volume rm lumen_lumen-redis-data
+docker volume ls -q --filter name=lumen_lumen-redis-data          # erwartet: leer
+```
+
+Neuanlegen von `lumen-redis` startet Rate-Limit-Counter und Download-Salz des Tages
+neu (unkritisch, siehe Kommentar in `docker-compose.prod.yml`).
 
 Danach die Altzeilen aus `deployment/.env` entfernen (Liste in Schritt 2).
 

@@ -1,8 +1,8 @@
 # Build-Stage
-# WICHTIG: Build-Context ist das REPO-ROOT (nicht frontend/), weil
-# src/editor/lensProfile.ts `../../../infra/lensfun/profiles.json` importiert.
-# frontend/ und infra/ muessen daher als Geschwister im Image liegen.
-# -> compose: build.context = .. , build.dockerfile = frontend/Dockerfile
+# Build-Context ist das REPO-ROOT (compose: build.context = .. ,
+# build.dockerfile = frontend/Dockerfile). Seit N9 kopiert das Image nur
+# frontend/: der Prod-Build importiert nichts ausserhalb davon (Tests mit
+# Fixtures aus schemas/ und desktop/ laufen nicht im Image).
 # Basis-Images per Tag UND Digest gepinnt (Audit 2026-11-28, A08).
 # Aktualisieren: docker buildx imagetools inspect <image>:<tag> \
 #   --format '{{json .Manifest.Digest}}'  -> Tag + Digest gemeinsam ersetzen.
@@ -17,12 +17,6 @@ COPY frontend/package.json frontend/pnpm-lock.yaml ./
 RUN pnpm install --frozen-lockfile
 
 COPY frontend/ ./
-# infra/ als Geschwister fuer den lensfun-Profiles-Import (../../../infra/...).
-COPY infra/ /app/infra/
-# edit-groups.json als Geschwister: profileGroups.ts importiert beim Vite-Build
-# ../../../backend/schemas/edit-groups.json. Nur diese eine Datei (per
-# .dockerignore-Ausnahme im Context), nicht das ganze backend/.
-COPY backend/schemas/edit-groups.json /app/backend/schemas/edit-groups.json
 
 # Vite-Build mit Build-Time-Vars als Fallback. Production-Run-Time nutzt
 # /config.js, das per Volume-Mount ueberschrieben wird (siehe

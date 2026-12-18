@@ -9,7 +9,7 @@ import { CONTENT } from "../src/i18n/content";
 describe("entry-server render (Prerender-Quelle)", () => {
   it("rendert die Landing mit FAQ + Vergleich als HTML", () => {
     const html = render("/");
-    expect(html).toContain("Die kostenlose Lightroom-Alternative im Browser");
+    expect(html).toContain(CONTENT.de.hero.h1);
     expect(html).toContain("Häufige Fragen");
     expect(html).toContain("Lumen oder Lightroom");
     // FAQ-Frage muss im statischen HTML stehen (AEO)
@@ -18,12 +18,19 @@ describe("entry-server render (Prerender-Quelle)", () => {
 
   it("rendert die EN-Landing (/en) mit englischer H1", () => {
     const html = render("/en");
-    expect(html).toContain("The free, browser-based Lightroom alternative for RAW");
+    expect(html).toContain(CONTENT.en.hero.h1);
   });
 
   it("rendert die Marketplace-Intro (/marketplace) mit Heading", () => {
     const html = render("/marketplace");
     expect(html).toContain(CONTENT.de.marketplace.heading);
+  });
+
+  it("rendert die Download-Seite (/download) ohne erfundene Version", () => {
+    const html = render("/download");
+    expect(html).toContain("Lumen für deinen Rechner");
+    expect(html).toContain("Linux und Windows");
+    expect(html).not.toContain("download-version");
   });
 
   it("rendert das Impressum mit Betreiberdaten", () => {

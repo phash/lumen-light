@@ -16,7 +16,7 @@ from app.schemas import (
     ToneCurvePoint,
 )
 
-SCHEMA_PATH = Path(__file__).resolve().parents[1] / "schemas" / "adjustments.schema.json"
+SCHEMA_PATH = Path(__file__).resolve().parents[2] / "schemas" / "adjustments.schema.json"
 
 SCALAR_FIELDS = (
     "exposure", "contrast", "highlights", "shadows",

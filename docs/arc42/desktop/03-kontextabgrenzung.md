@@ -101,10 +101,10 @@ kein Partner. Sie liefert aber Formate, Daten und das Orakel für Look und Logik
 ```mermaid
 flowchart LR
     subgraph web["Web-App Lumen · light"]
-        groups["backend/schemas/<br/>edit-groups.json"]
-        adj["backend/schemas/<br/>adjustments.schema.json"]
-        defaults["backend/schemas/<br/>default-presets.json"]
-        lens["infra/lensfun/<br/>profiles.json"]
+        groups["schemas/<br/>edit-groups.json"]
+        adj["schemas/<br/>adjustments.schema.json"]
+        defaults["schemas/<br/>default-presets.json"]
+        lens["schemas/<br/>lensfun-profiles.json"]
         ts["frontend/src/editor,<br/>frontend/src/library (TS)"]
         glsl["WebGL-Renderer<br/>frontend/golden/"]
     end
@@ -124,17 +124,16 @@ flowchart LR
 
 | Format/Daten | Quelle | Nutzung im Desktop | Absicherung |
 |---|---|---|---|
-| Gruppen → Felder (8 Gruppen) | `backend/schemas/edit-groups.json` | Batch-Apply, Merge der Schritt-Gruppen | `include_str!`, gleiche Datei für Backend und Frontend |
-| Adjustments-Schema | `backend/schemas/adjustments.schema.json` | Nicht eingebettet; Abgleich mit den Edit-State-Typen in `lumen-core` | Schema-Sync-Test `lumen-core/tests/schema_sync.rs` |
-| Default-Presets (20) | `backend/schemas/default-presets.json` | Seeding im Katalog, versioniert über `versionAdded` | Sync-Test `backend/tests/test_default_presets_sync.py` gegen `auth.py` |
-| Objektivprofile | `infra/lensfun/profiles.json` | Profil-Automatik beim Öffnen eines RAW | `include_str!` |
+| Gruppen → Felder (8 Gruppen) | `schemas/edit-groups.json` | Batch-Apply, Merge der Schritt-Gruppen | `include_str!`; Backend führt nur `KNOWN_GROUP_KEYS` mit Sync-Test |
+| Adjustments-Schema | `schemas/adjustments.schema.json` | Nicht eingebettet; Abgleich mit den Edit-State-Typen in `lumen-core` | Schema-Sync-Test `lumen-core/tests/schema_sync.rs` |
+| Default-Presets (20) | `schemas/default-presets.json` | Seeding im Katalog, versioniert über `versionAdded` | `tests/default_presets.rs` (Server legt seit N9 keine Defaults mehr an) |
+| Objektivprofile | `schemas/lensfun-profiles.json` | Profil-Automatik beim Öffnen eines RAW | `include_str!` |
 | Edit-State, Presets | Wire-Format camelCase | Begleitdatei `editState`, Presets im Katalog | Vektoren, Pydantic-Schema im Backend |
 | Preset-YAML | `lumenProfile: 1` (`profileYaml.ts`) | Import/Export im Preset-Dialog | Vektoren `profile_yaml` |
-| Logik-Orakel | TS-Module unter `frontend/src/editor`, `frontend/src/library` | `lumen-core`, ein Modul je TS-Modul | `frontend/scripts/vectors/` → `desktop/crates/lumen-core/tests/fixtures/`, `LUMEN_VECTORS_CHECK=1 pnpm vectors` in `ci.sh` |
+| Logik-Orakel | früher TS-Module unter `frontend/src/editor`, `frontend/src/library` (mit N9 entfernt) | `lumen-core`, ein Modul je früherem TS-Modul; Rust ist seit N9 die Wahrheit | eingefrorene Vektoren `desktop/crates/lumen-core/tests/fixtures/` |
 | Look-Referenz | WebGL-Renderer | WGSL-Pipeline in `lumen-gpu` | Goldens `tests-fixtures/goldens/`, Toleranz max. 2/255 |
 | Batch-Semantik | Server-Weg `POST /presets/{id}/apply` (`backend/tests/test_batch_vectors.py`, schreibt mit `LUMEN_WRITE_BATCH_VECTORS`, sonst Drift-Prüfung) | `lumen_catalog::batch::apply_batch` muss dieselben Edit-States liefern | `lumen-catalog/tests/batch.rs` gegen `lumen-catalog/tests/fixtures/batch_vectors.json` (12 Fälle) |
 
-Die Datenquellen bleiben bis zur Abschaltung des Web-Editors (N9) an ihrem heutigen Ort und wandern
-dann nach `schemas/` im Repo-Root. Einzelheiten zu den Bausteinen stehen in der
+Die Datenquellen liegen seit N9 in `schemas/` im Repo-Root. Einzelheiten zu den Bausteinen stehen in der
 [Bausteinsicht](05-bausteinsicht.md), Entscheidungen in den
 [Architekturentscheidungen](09-architekturentscheidungen.md).

@@ -24,7 +24,7 @@ const reported: AdminReportedPreset = {
   name: "Spam-Look",
   description: "kauf jetzt",
   genre: null,
-  visibility: "private",
+  status: "hidden",
   reportCount: 3,
   ownerId: "u-9",
   ownerEmail: "creator@example.com",
@@ -40,8 +40,9 @@ function makeFakeApi(): FakeApi {
       userDisabledCount: 0,
       presetCount: 1,
       presetPublishedCount: 0,
-      imageCount: 0,
-      feedbackOpenCount: 0,
+      presetsByStatus: { public: 0, hidden: 1, withdrawn: 0 },
+      downloadsTotal: 17,
+      downloadsToday: 2,
       reportOpenCount: 3,
     }),
     adminListUsers: vi.fn().mockResolvedValue({ items: [], total: 0 }),
@@ -172,3 +173,23 @@ const USER = {
   feedbackCount: 0,
   createdAt: "2026-10-01T00:00:00Z",
 };
+
+describe("Admin ohne Feedback", () => {
+  it("kein Feedback-Tab", async () => {
+    render(makeFakeApi());
+    expect(await screen.findByTestId("admin-tab-users")).toBeInTheDocument();
+    expect(screen.getByTestId("admin-tab-reports")).toBeInTheDocument();
+    expect(screen.queryByTestId("admin-tab-feedback")).not.toBeInTheDocument();
+    expect(screen.queryByText("Feedback")).not.toBeInTheDocument();
+  });
+
+  it("Stats zeigen Downloads und Presets je Status statt Bilder/Feedback", async () => {
+    render(makeFakeApi());
+    const stats = await screen.findByTestId("admin-stats");
+    expect(stats).toHaveTextContent("Downloads gesamt");
+    expect(stats).toHaveTextContent("17");
+    expect(stats).toHaveTextContent("Versteckt");
+    expect(stats).not.toHaveTextContent("Bilder");
+    expect(stats).not.toHaveTextContent("Feedback");
+  });
+});

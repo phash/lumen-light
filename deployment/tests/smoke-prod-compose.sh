@@ -23,6 +23,8 @@ NET_CREATED=0
 cleanup() {
   docker compose -p "$P" -f "$ROOT/deployment/docker-compose.prod.yml" -f "$T/override.yml" \
     --env-file "$T/.env" down -v --rmi local --remove-orphans >/dev/null 2>&1 || true
+  # Volume aus dem Vorzustand-Override (redis-old.yml) kennt die Prod-Datei nicht.
+  docker volume rm "${P}_lumen-redis-data" >/dev/null 2>&1 || true
   if [ "$NET_CREATED" = 1 ]; then docker network rm caddy-proxy >/dev/null 2>&1 || true; fi
   rm -rf "$T"
 }
@@ -44,6 +46,8 @@ EOF
 chmod 600 "$T/.env"
 # shellcheck source=../lib/env.sh
 . "$ROOT/deployment/lib/env.sh"
+# shellcheck source=../lib/ops.sh
+. "$ROOT/deployment/lib/ops.sh"
 load_dotenv "$T/.env"
 echo 'window.__APP_CONFIG__ = {};' > "$T/config.js"
 # Releases-Ordner: Temp-Verzeichnis statt /srv/lumen/releases (der Host-Pfad
@@ -92,6 +96,17 @@ hits += [k for k in c.get("volumes", {}) if "garage" in k or "minio" in k]
 hits += [f"{k}:{e}" for k, v in c.get("services", {}).items() for e in (v.get("environment") or {}) if e.startswith("GARAGE_")]
 print(",".join(hits))')"
 [ -z "$GAR" ] && ok "compose ohne Garage/S3" || bad "Garage-Reste: $GAR"
+# Redis ohne Persistenz (N9, Datenschutz: Download-Salz nie auf Platte):
+# kein Volume, --save "" und --appendonly no.
+RED="$("${C[@]}" config --format json | python3 -c '
+import json, sys
+c = json.load(sys.stdin)
+r = c["services"]["lumen-redis"]
+cmd = r.get("command") or []
+ok = (not r.get("volumes") and "lumen-redis-data" not in c.get("volumes", {})
+      and cmd[cmd.index("--save") + 1] == "" and cmd[cmd.index("--appendonly") + 1] == "no")
+print("ok" if ok else (r.get("volumes"), cmd))')"
+[ "$RED" = ok ] && ok "lumen-redis ohne Volume und ohne Persistenz" || bad "lumen-redis persistiert: $RED"
 # Prod-Datei (ohne Override): Releases-Mount read-only mit create_host_path.
 # compose config gibt create_host_path nur aus, wenn es false ist (true = Standard).
 REL="$(docker compose -p "$P" -f "$ROOT/deployment/docker-compose.prod.yml" --env-file "$T/.env" config --format json | python3 -c '
@@ -129,7 +144,30 @@ psql_app() {
 psql_app "SELECT count(*) FROM users" >/dev/null && ok "lumen_app liest users" || bad "lumen_app SELECT"
 if psql_app "CREATE TABLE smoke (id int)" >/dev/null; then bad "lumen_app darf CREATE TABLE"; else ok "lumen_app ohne DDL"; fi
 
+echo "--- redis: alter Stand mit benanntem Volume (vor N9)"
+# Vorzustand wie in Prod vor N9: lumen-redis mit lumen-redis-data:/data. Das
+# folgende `up -d` mit der N9-Datei darf das Volume nicht weiterreichen.
+# !override ersetzt die tmpfs-Liste (sonst doppelter Mountpunkt /data).
+cat > "$T/redis-old.yml" <<'YML'
+services:
+  lumen-redis:
+    command: ["redis-server", "--save", "60", "1000", "--appendonly", "no"]
+    tmpfs: !override
+      - /tmp:size=16m
+    volumes:
+      - lumen-redis-data:/data
+volumes:
+  lumen-redis-data:
+YML
+"${C[@]}" -f "$T/redis-old.yml" up -d --wait --wait-timeout 60 lumen-redis >"$T/redis-old.log" 2>&1 \
+  || { sed 's/^/  | /' "$T/redis-old.log" | tail -20; bad "redis alter Stand"; }
+docker inspect -f '{{range .Mounts}}{{.Name}} {{end}}' "$P-lumen-redis" | grep -q "${P}_lumen-redis-data" \
+  && ok "Vorzustand: redis mit altem Volume" || bad "Vorzustand: altes Volume fehlt"
+
 echo "--- redis, api, web"
+EX0=("${C[@]}" exec -T)
+# wie deploy.sh vor `up -d`
+redis_drop_volume_container "$P-lumen-redis" lumen-redis "${C[@]}" >/dev/null
 "${C[@]}" up -d lumen-redis lumen-api lumen-web >"$T/up.log" 2>&1 \
   || { tail -30 "$T/up.log"; bad "up"; }
 healthy() {
@@ -145,6 +183,19 @@ healthy lumen-api && ok "lumen-api healthy (read_only, ohne Start-Migration)" ||
 healthy lumen-web && ok "lumen-web healthy (read_only)" || bad "lumen-web nicht healthy"
 "${C[@]}" logs lumen-api 2>&1 | grep -q "Running upgrade" && bad "lumen-api migriert beim Start" \
   || ok "lumen-api migriert nicht beim Start"
+# Kein uvicorn-Access-Log (Pfad mit Query + IP); nginx loggt /api ohne Query.
+docker inspect -f '{{json .Config.Cmd}}' "$P-lumen-api" | grep -q -- '--no-access-log' \
+  && ok "lumen-api ohne uvicorn-Access-Log" || bad "lumen-api: --no-access-log fehlt"
+"${EX0[@]}" lumen-redis redis-cli CONFIG GET save | tail -n1 | grep -qx '' \
+  && ok "redis: save leer (live)" || bad "redis: save nicht leer"
+healthy lumen-redis && ok "lumen-redis healthy (tmpfs /data, chown im Entrypoint)" || bad "lumen-redis nicht healthy"
+MNT="$(docker inspect -f '{{range .Mounts}}{{.Type}}:{{.Name}}:{{.Destination}} {{end}}' "$P-lumen-redis")"
+[ -z "${MNT// /}" ] && ok "lumen-redis ohne Volume nach Neuanlage (altes nicht weitergereicht)" \
+  || bad "lumen-redis Mounts: $MNT"
+docker inspect -f '{{json .HostConfig.Tmpfs}}' "$P-lumen-redis" | grep -q '"/data"' \
+  && ok "lumen-redis: /data ist tmpfs" || bad "lumen-redis: /data kein tmpfs"
+docker volume rm "${P}_lumen-redis-data" >/dev/null \
+  && ok "altes Redis-Volume loeschbar (nicht in Benutzung)" || bad "altes Redis-Volume in Benutzung"
 
 EX=("${C[@]}" exec -T)
 "${EX[@]}" lumen-api curl -fsS http://lumen-web:8080/ >/dev/null && ok "web liefert / aus" || bad "web /"

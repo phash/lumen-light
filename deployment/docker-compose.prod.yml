@@ -101,20 +101,27 @@ services:
   # Geteilter Rate-Limit-Counter-Store fuer slowapi. Notwendig sobald
   # lumen-api mit `--workers > 1` laeuft, sonst sind die Counter pro
   # Worker isoliert und das Limit effektiv multipliziert.
-  # Volume ist persistent, aber bei Restart toleriert die App leere
-  # Counter (Re-Filling per regulaerem Traffic).
+  # Ohne Persistenz (N9, Datenschutz): kein Volume, kein RDB/AOF. Redis haelt
+  # neben den Countern den Tagessalz der Download-Zaehlung, der nie auf die
+  # Platte darf. Ein Neustart leert Counter und Salz (Download-Dedupe des
+  # laufenden Tages beginnt dann neu, unkritisch).
   lumen-redis:
     <<: *hardening
     image: redis:7.4.11-alpine@sha256:d9436322172a5b482c187bf1f363d3c4fea086fcca6b9c8a94de8f0f39ed3193
     container_name: lumen-redis
     restart: unless-stopped
-    command: ["redis-server", "--save", "60", "1000", "--appendonly", "no"]
-    volumes:
-      - lumen-redis-data:/data
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
     read_only: true
+    # /data als tmpfs ueberdeckt das VOLUME /data des Images (kein anonymes
+    # Volume; ein von Compose geerbtes altes Volume waere darunter verdeckt,
+    # die alte dump.rdb wird nicht geladen). Das Erben selbst verhindert
+    # deploy.sh mit redis_drop_volume_container (lib/ops.sh). Mit --save ""
+    # schreibt Redis dort ohnehin nichts.
     tmpfs:
       - /tmp:size=16m
-    # Entrypoint: chown auf /data (nur falls noetig) + su-exec auf redis.
+      - /data:size=1m
+    # Entrypoint (als root): chown der tmpfs-/data auf redis (CAP_CHOWN), dann
+    # su-exec auf redis (CAP_SETUID/SETGID).
     cap_drop:
       - ALL
     cap_add:
@@ -231,8 +238,8 @@ services:
   lumen-web:
     <<: *hardening
     build:
-      # Repo-Root als Context: das Frontend importiert infra/lensfun/profiles.json
-      # (Geschwister-Verzeichnis) — siehe frontend/Dockerfile.
+      # Repo-Root als Context (Root-.dockerignore haelt ihn klein); das Image
+      # kopiert nur frontend/ — siehe frontend/Dockerfile.
       context: ..
       dockerfile: frontend/Dockerfile
     container_name: lumen-web
@@ -273,7 +280,8 @@ networks:
 
 volumes:
   lumen-db-data:
-  lumen-redis-data:
+  # lumen_lumen-redis-data ist seit N9 nicht mehr deklariert (Redis ohne
+  # Persistenz); Loeschen ebenfalls im Runbook.
   # Die Volumes lumen_lumen-garage-meta/-data und lumen_lumen-minio-data sind
   # seit N9 nicht mehr deklariert. Sie bleiben auf dem Host liegen, bis
   # Manuel das Loeschen freigibt (deployment/runbook-n9.md).

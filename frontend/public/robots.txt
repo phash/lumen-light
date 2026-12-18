@@ -1,6 +1,7 @@
 # Lumen · light — KI-/Such-Crawler sind willkommen (Sichtbarkeit erwuenscht).
-# Login-gated App-Routen + Auth/API/Storage haben keinen oeffentlichen Inhalt
-# und werden von der Indexierung ausgenommen.
+# Login-gated Routen + Auth/API haben keinen oeffentlichen Inhalt und werden
+# von der Indexierung ausgenommen. /editor und /library leiten seit N9 nur noch
+# auf /marketplace weiter.
 User-agent: *
 Disallow: /editor
 Disallow: /library
@@ -11,6 +12,5 @@ Disallow: /login
 Disallow: /register
 Disallow: /auth/
 Disallow: /api/
-Disallow: /lumen-images/
 
 Sitemap: https://lumen.mr-development.de/sitemap.xml

@@ -1,22 +1,12 @@
 import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
-import { beforeEach, describe, expect, it, vi, type Mock } from "vitest";
+import { MemoryRouter } from "react-router-dom";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import * as useApiModule from "../src/api/use-api";
-import {
-  ApiError,
-  type ApiClient,
-  type Preset,
-  type Profile,
-} from "../src/api/client";
-import { defaultAdjustments } from "../src/editor/adjustments";
+import { ApiError, type Profile } from "../src/api/client";
 import Account from "../src/pages/Account";
 import * as clearCachesModule from "../src/auth/clearCaches";
-import {
-  getSingleKeyShortcutsEnabled,
-  setSingleKeyShortcutsEnabled,
-} from "../src/editor/shortcutPrefs";
 import {
   REAUTH_MAX_AGE_MS,
   REAUTH_STORAGE_KEY,
@@ -24,84 +14,23 @@ import {
   beginReauth,
   clearPendingReauth,
 } from "../src/auth/reauth";
-import { getOnboardingState, markOnboardingDismissed } from "../src/onboarding/state";
+import { makeFakeApi as makeBaseApi, makePublished, type FakeApi } from "./fake-api";
 import { makeFakeAuth, makeFakeUser, renderWithAuth } from "./test-utils";
 
-interface FakeApi extends ApiClient {
-  me: Mock;
-  getProfile: Mock;
-  updateProfile: Mock;
-  listPublishedPresets: Mock;
-  updatePreset: Mock;
-  deleteMe: Mock;
-  exportMe: Mock;
-}
-
 function makeFakeApi(): FakeApi {
-  return {
+  return makeBaseApi({
     me: vi.fn().mockResolvedValue({
       id: "u-1",
       email: "manuel@example.com",
       createdAt: "x",
     }),
-    deleteMe: vi.fn(),
-    exportMe: vi.fn(),
-    listPresets: vi.fn(),
-    createPreset: vi.fn(),
-    updatePreset: vi.fn(),
-    deletePreset: vi.fn(),
-    listImages: vi.fn(),
-    initUpload: vi.fn(),
-    confirmUpload: vi.fn(),
-    getImageUrl: vi.fn(),
-    deleteImage: vi.fn(),
-    getImageEdit: vi.fn(),
-    putImageEdit: vi.fn(),
-    putImageThumbnail: vi.fn(),
-    updateImage: vi.fn(),
-    updateImages: vi.fn(),
-    listMarketplacePresets: vi.fn(),
-    getMarketplacePreset: vi.fn(),
-    applyMarketplacePreset: vi.fn(),
-    forkMarketplacePreset: vi.fn(),
-    reportMarketplacePreset: vi.fn(),
     getProfile: vi.fn().mockResolvedValue({
       id: "u-1",
       handle: null,
       bio: null,
     } satisfies Profile),
-    updateProfile: vi.fn(),
-    listPublishedPresets: vi.fn().mockResolvedValue([]),
-    submitFeedback: vi.fn(),
-    adminListUsers: vi.fn(),
-    adminPatchUser: vi.fn(),
-    adminStats: vi.fn(),
-    adminListFeedback: vi.fn(),
-    adminPatchFeedback: vi.fn(),
-    adminListReportedPresets: vi.fn(),
-    adminClearPresetReports: vi.fn(),
-    applyPresetBatch: vi.fn(),
-  };
-}
-
-function makePreset(overrides: Partial<Preset> = {}): Preset {
-  return {
-    id: "p-1",
-    name: "Mein Public",
-    adjustments: defaultAdjustments(),
-    masks: [],
-    geometry: null,
-    visibility: "public",
-    genre: "portrait",
-    description: "x",
-    previewImageId: "img-1",
-    publishedAt: "2026-04-28T00:00:00Z",
-    applyCount: 5,
-    reportCount: 0,
-    createdAt: "x",
-    updatedAt: "x",
-    ...overrides,
-  };
+    getPublishedPresets: vi.fn().mockResolvedValue([]),
+  });
 }
 
 function render(api: FakeApi) {
@@ -143,35 +72,13 @@ function renderResumed(
 describe("Account", () => {
   beforeEach(() => clearPendingReauth());
 
-  it("Einwilligungstext nennt den eigenen Server statt Google", () => {
-    render(makeFakeApi());
-    const section = screen.getByTestId("account-smart-suggestion");
-    expect(section).toHaveTextContent("vom Lumen-Server");
-    expect(section).toHaveTextContent("keine Daten an Dritte übermittelt");
-    expect(section).not.toHaveTextContent(/Google|TensorFlow-CDN|USA|Art\. 49/);
-  });
-
-  it("Toggle schaltet Einzeltasten-Kuerzel ab und wieder an", async () => {
-    setSingleKeyShortcutsEnabled(true);
-    render(makeFakeApi());
-    const toggle = screen.getByRole("checkbox", {
-      name: "Einzeltasten-Kürzel aktivieren",
-    });
-    expect(toggle).toBeChecked();
-    await userEvent.click(toggle);
-    expect(toggle).not.toBeChecked();
-    expect(getSingleKeyShortcutsEnabled()).toBe(false);
-    await userEvent.click(toggle);
-    expect(getSingleKeyShortcutsEnabled()).toBe(true);
-  });
-
   it("laedt me + Profil + published-presets beim Mount", async () => {
     const api = makeFakeApi();
     render(api);
     await waitFor(() => {
       expect(api.me).toHaveBeenCalled();
       expect(api.getProfile).toHaveBeenCalled();
-      expect(api.listPublishedPresets).toHaveBeenCalled();
+      expect(api.getPublishedPresets).toHaveBeenCalled();
     });
     expect(screen.getByText("manuel@example.com")).toBeInTheDocument();
   });
@@ -256,97 +163,66 @@ describe("Account", () => {
     ).toBeInTheDocument();
   });
 
-  it("Listet veroeffentlichte Presets mit applyCount", async () => {
+  it("Listet veroeffentlichte Presets mit Downloads und Status", async () => {
     const api = makeFakeApi();
-    api.listPublishedPresets.mockResolvedValue([
-      makePreset({ id: "a", name: "Look A", applyCount: 12 }),
-      makePreset({ id: "b", name: "Look B", applyCount: 0 }),
+    api.getPublishedPresets.mockResolvedValue([
+      makePublished({ id: "a", name: "Look A", downloadCount: 12 }),
+      makePublished({ id: "b", name: "Look B", status: "hidden" }),
     ]);
     render(api);
     expect(await screen.findByText("Look A")).toBeInTheDocument();
     expect(screen.getByText("Look B")).toBeInTheDocument();
-    expect(screen.getByText(/12 Anwendungen/)).toBeInTheDocument();
+    expect(screen.getByTestId("account-published-a")).toHaveTextContent("12 Downloads");
+    expect(screen.getByTestId("account-published-b")).toHaveTextContent("versteckt");
   });
 
-  it("Zurueckziehen ruft updatePreset mit visibility=private", async () => {
+  it("Zurueckziehen entfernt Preset aus Liste", async () => {
     const api = makeFakeApi();
-    const preset = makePreset({ id: "a", name: "Look A" });
-    api.listPublishedPresets.mockResolvedValue([preset]);
-    api.updatePreset.mockResolvedValue(preset);
+    api.getPublishedPresets.mockResolvedValue([
+      makePublished({ id: "a", name: "Look A" }),
+      makePublished({ id: "b", name: "Look B" }),
+    ]);
+    api.withdrawPreset.mockResolvedValue(undefined);
     render(api);
     await userEvent.click(await screen.findByTestId("account-unpublish-a"));
-    await waitFor(() =>
-      expect(api.updatePreset).toHaveBeenCalledWith(
-        "a",
-        expect.objectContaining({ visibility: "private", name: "Look A" }),
-      ),
-    );
-    // Eintrag verschwindet aus der Liste.
+    // Endgueltig: erst nach Bestaetigung.
+    expect(api.withdrawPreset).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByTestId("account-unpublish-confirm-a"));
+    await waitFor(() => expect(api.withdrawPreset).toHaveBeenCalledWith("a"));
     await waitFor(() =>
       expect(screen.queryByTestId("account-published-a")).not.toBeInTheDocument(),
     );
+    expect(screen.getByTestId("account-published-b")).toBeInTheDocument();
   });
 
-  it("Zurueckziehen behaelt Geometrie, Genre, Beschreibung und Vorschaubild", async () => {
+  it("Zurueckziehen abbrechen laesst das Preset stehen", async () => {
     const api = makeFakeApi();
-    const geometry = {
-      crop: { x: 0.1, y: 0.1, w: 0.8, h: 0.8, aspect: "free" as const },
-      straightenAngle: 0.1,
-      lensCorrection: { distortion: 0.2, vignette: 0.1, tcaRed: 0, tcaBlue: 0 },
-      lensProfileId: null,
-      manualLensOverride: true,
-    };
-    const preset = makePreset({
-      id: "a",
-      name: "Look A",
-      geometry: geometry as unknown as Preset["geometry"],
-      genre: "landscape",
-      description: "Weite Landschaften",
-      previewImageId: "img-9",
-    });
-    api.listPublishedPresets.mockResolvedValue([preset]);
-    api.updatePreset.mockResolvedValue(preset);
+    api.getPublishedPresets.mockResolvedValue([makePublished({ id: "a" })]);
     render(api);
     await userEvent.click(await screen.findByTestId("account-unpublish-a"));
-    await waitFor(() =>
-      expect(api.updatePreset).toHaveBeenCalledWith("a", {
-        name: "Look A",
-        adjustments: preset.adjustments,
-        masks: preset.masks,
-        geometry: preset.geometry,
-        genre: "landscape",
-        description: "Weite Landschaften",
-        previewImageId: "img-9",
-        visibility: "private",
-      }),
-    );
+    await userEvent.click(screen.getByTestId("account-unpublish-cancel-a"));
+    expect(api.withdrawPreset).not.toHaveBeenCalled();
+    expect(screen.getByTestId("account-published-a")).toBeInTheDocument();
   });
 
-  it("Tour starten setzt das Onboarding zurueck und wechselt in den Editor", async () => {
-    markOnboardingDismissed();
+  it("Zurueckziehen-Fehler zeigt die Meldung des Servers", async () => {
     const api = makeFakeApi();
-    vi.spyOn(useApiModule, "useApi").mockReturnValue(api);
-    renderWithAuth(
-      <Routes>
-        <Route path="/account" element={<Account />} />
-        <Route path="/editor" element={<div data-testid="editor-probe">editor</div>} />
-      </Routes>,
-      {
-        auth: makeFakeAuth({ isAuthenticated: true, user: makeFakeUser() }),
-        wrapper: (c) => <MemoryRouter initialEntries={["/account"]}>{c}</MemoryRouter>,
-      },
+    api.getPublishedPresets.mockResolvedValue([makePublished({ id: "a", name: "Look A" })]);
+    api.withdrawPreset.mockRejectedValue(
+      new ApiError(429, "Zu viele Anfragen. Bitte versuche es später erneut.", "rate_limited"),
     );
-    await userEvent.click(await screen.findByTestId("account-tour-restart"));
-    expect(await screen.findByTestId("editor-probe")).toBeInTheDocument();
-    expect(getOnboardingState()).toBe("none");
-    expect(screen.queryByTestId("onboarding-modal")).not.toBeInTheDocument();
+    render(api);
+    await userEvent.click(await screen.findByTestId("account-unpublish-a"));
+    await userEvent.click(screen.getByTestId("account-unpublish-confirm-a"));
+    expect(await screen.findByTestId("account-published-feedback")).toHaveTextContent(
+      "Look A: Zu viele Anfragen. Bitte versuche es später erneut.",
+    );
+    expect(screen.getByTestId("account-published-a")).toBeInTheDocument();
   });
 
   it("zeigt Genre-Label statt Slug bei veroeffentlichten Presets", async () => {
     const api = makeFakeApi();
-    api.listPublishedPresets.mockResolvedValue([
-      makePreset({ id: "a", genre: "landscape" }),
-    ]);
+    api.getPublishedPresets.mockResolvedValue([makePublished({ id: "a", genre: "landscape" })]);
     render(api);
     expect(await screen.findByText(/Landschaft/)).toBeInTheDocument();
   });
