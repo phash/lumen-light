@@ -337,17 +337,20 @@ impl<T> MarketplaceState<T> {
     /// Vorschauen nur fuer das offene Detail und sichtbare Karten, jede
     /// hoechstens einmal je Liste; sichtbare bleiben in der LRU (`touch`).
     fn request_previews(&mut self, net: &mut dyn NetPort) {
-        for k in self.previews.take_evicted() {
-            self.fetched.remove(&k);
-        }
         let mut wanted: Vec<PreviewKey> = Vec::new();
         if let Some(d) = self.detail {
             wanted.push((d, PreviewSize::Detail));
         }
         wanted.extend(self.visible.iter().map(|id| (*id, PreviewSize::Card)));
-        for k in &wanted {
-            self.previews.touch(*k);
+        // Verdraengt und noch gewuenscht: Platzhalter, kein zweiter Auftrag
+        // in dieser Liste (sonst Endlosschleife). Nur unsichtbar verdraengte
+        // duerfen spaeter neu geholt werden.
+        for k in self.previews.take_evicted() {
+            if !wanted.contains(&k) {
+                self.fetched.remove(&k);
+            }
         }
+        self.previews.set_pinned(wanted.iter().copied());
         for key in wanted {
             if self.preview_reqs.len() >= PREVIEWS_IN_FLIGHT {
                 break;
@@ -614,6 +617,132 @@ mod tests {
         );
         assert_eq!(rfc3339_to_ms("2026-12-01"), None);
         assert_eq!(rfc3339_to_ms("2026-13-01T10:30:00Z"), None);
+    }
+
+    /// Netz-Attrappe: merkt Auftraege, antwortet nicht selbst.
+    #[derive(Default)]
+    struct Netz {
+        sent: Vec<(u64, NetRequest)>,
+    }
+
+    impl NetPort for Netz {
+        fn send(&mut self, r: NetRequest) -> u64 {
+            let id = self.sent.len() as u64 + 1;
+            self.sent.push((id, r));
+            id
+        }
+        fn poll(&mut self) -> Vec<NetEvent> {
+            Vec::new()
+        }
+        fn cancel_all(&mut self) {}
+    }
+
+    fn summary(n: u128) -> PresetSummary {
+        PresetSummary {
+            id: Uuid::from_u128(n),
+            name: format!("P{n}"),
+            genre: None,
+            description: None,
+            author: lumen_net::wire::Author {
+                display_name: "A".into(),
+            },
+            published_at: "2026-12-01T10:30:00Z".into(),
+            downloads: 0,
+            schema_version: 1,
+            groups: Vec::new(),
+            preview_url: format!("/p/{n}.jpg"),
+        }
+    }
+
+    fn quadrat_jpeg() -> Vec<u8> {
+        let img = image::RgbImage::from_fn(320, 320, |x, y| image::Rgb([x as u8, y as u8, 7]));
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Jpeg).unwrap();
+        out.into_inner()
+    }
+
+    #[test]
+    fn mehr_sichtbar_als_budget_jede_vorschau_einmal() {
+        // Review Runde 2: 160 quadratische Karten (je 400 KiB) brauchen mehr
+        // als 48 MiB. Sichtbare werden nie verdraengt, keine fragt zweimal.
+        use super::super::previews::PREVIEW_BUDGET;
+        let n = 160;
+        let mut s: MarketplaceState<()> = MarketplaceState::new(Previews::new(None));
+        s.open = true;
+        s.phase = Phase::Ready;
+        s.items = (1..=n).map(summary).collect();
+        s.push_action(MktAction::Visible(s.items.iter().map(|p| p.id).collect()));
+        let mut net = Netz::default();
+        let jpeg = quadrat_jpeg();
+        let mut beantwortet = 0;
+        let mut hochgeladen = 0;
+        let ende = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let mut ruhig = 0;
+        while ruhig < 50 {
+            assert!(std::time::Instant::now() < ende, "kein Ende");
+            s.tick(&mut net, None);
+            let neu: Vec<(u64, Uuid)> = net.sent[beantwortet..]
+                .iter()
+                .filter_map(|(r, q)| match q {
+                    NetRequest::Preview { id, .. } => Some((*r, *id)),
+                    _ => None,
+                })
+                .collect();
+            beantwortet = net.sent.len();
+            for (request_id, id) in &neu {
+                let e = NetEvent::Preview {
+                    request_id: *request_id,
+                    id: *id,
+                    result: Ok(jpeg.clone()),
+                };
+                s.on_net_event(e, None, &mut || 0, &mut net);
+            }
+            let k = s.previews.upload_frame(|_, _, _, _| ());
+            hochgeladen += k;
+            if neu.is_empty() && k == 0 && !s.busy() && hochgeladen >= n as usize {
+                ruhig += 1;
+            } else {
+                ruhig = 0;
+            }
+            if k == 0 && neu.is_empty() {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        let mut zahl: HashMap<Uuid, usize> = HashMap::new();
+        for (_, q) in &net.sent {
+            if let NetRequest::Preview { id, .. } = q {
+                *zahl.entry(*id).or_insert(0) += 1;
+            }
+        }
+        assert_eq!(zahl.len(), n as usize, "jede sichtbare Karte angefragt");
+        assert!(zahl.values().all(|c| *c == 1), "doppelt angefragt");
+        assert!(!s.busy());
+        assert!(
+            s.previews.bytes() > PREVIEW_BUDGET,
+            "Budget kurz ueberschritten"
+        );
+        // Sichtbar = alle da, keine verdraengt.
+        for p in &s.items {
+            assert!(s.previews.known((p.id, PreviewSize::Card)));
+        }
+    }
+
+    #[test]
+    fn verdraengte_noch_gewuenschte_nicht_neu() {
+        // Unsichtbar gewordene Karte wird verdraengt; wird sie im selben Tick
+        // wieder gewuenscht, bleibt sie Platzhalter (kein zweiter Auftrag).
+        let mut s: MarketplaceState<()> = MarketplaceState::new(Previews::new(None));
+        s.open = true;
+        s.phase = Phase::Ready;
+        s.items = vec![summary(1)];
+        let key = (Uuid::from_u128(1), PreviewSize::Card);
+        s.fetched.insert(key);
+        s.visible = vec![key.0];
+        s.previews.__evict_for_test(key);
+        let mut net = Netz::default();
+        s.tick(&mut net, None);
+        assert!(net.sent.is_empty(), "{:?}", net.sent);
+        assert!(s.fetched.contains(&key));
     }
 
     #[test]

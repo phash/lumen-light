@@ -1554,11 +1554,19 @@ impl<R: Renderer> LumenApp<R> {
                     .preset_dialog
                     .as_mut()
                     .is_some_and(PresetDialog::close_panel);
+                // Die Rueckfrage der Bibliothek zaehlt nur in der Bibliothek
+                // (sonst frisst sie das Esc im Marketplace, Review Runde 2).
                 if !preset {
-                    if let Some(id) = self.library.confirm_delete() {
-                        self.on_tile_action(TileAction::CancelRemove(id));
-                    } else if self.view == MainView::Marketplace {
-                        self.marketplace.push_action(MktAction::CloseDetail);
+                    match self.view {
+                        MainView::Library => {
+                            if let Some(id) = self.library.confirm_delete() {
+                                self.on_tile_action(TileAction::CancelRemove(id));
+                            }
+                        }
+                        MainView::Marketplace => {
+                            self.marketplace.push_action(MktAction::CloseDetail);
+                        }
+                        MainView::Editor => {}
                     }
                 }
             }

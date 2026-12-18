@@ -6,7 +6,7 @@
 //! nie auf dem UI-Thread. Hochgeladen wird in `logic()`, hoechstens
 //! `UPLOADS_PER_FRAME` je Frame (wie die Bibliothek).
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use lumen_core::auto_adjust::area_average_rgba;
@@ -122,6 +122,9 @@ pub struct Previews<T> {
     slots: VecDeque<(PreviewKey, Slot<T>)>,
     /// Seit `take_evicted` aus der LRU verdraengt.
     evicted: Vec<PreviewKey>,
+    /// Sichtbare Karten und offenes Detail: nie verdraengt, auch wenn das
+    /// Budget dann kurz ueberschritten ist (Review Task 12, Runde 2).
+    pinned: HashSet<PreviewKey>,
     bytes: u64,
 }
 
@@ -134,6 +137,7 @@ impl<T> Previews<T> {
             queued: VecDeque::new(),
             slots: VecDeque::new(),
             evicted: Vec::new(),
+            pinned: HashSet::new(),
             bytes: 0,
         }
     }
@@ -193,10 +197,16 @@ impl<T> Previews<T> {
                 None => self.slots.push_back((d.key, Slot::Failed)),
             }
         }
-        while self.bytes > PREVIEW_BUDGET && self.slots.len() > 1 {
-            if let Some((key, s)) = self.slots.pop_front()
-                && let Slot::Ready { w, h, .. } = s
-            {
+        // Aelteste nicht angeheftete zuerst; nur angeheftete uebrig = Ende.
+        while self.bytes > PREVIEW_BUDGET {
+            let Some(i) = self
+                .slots
+                .iter()
+                .position(|(k, s)| matches!(s, Slot::Ready { .. }) && !self.pinned.contains(k))
+            else {
+                break;
+            };
+            if let Some((key, Slot::Ready { w, h, .. })) = self.slots.remove(i) {
                 self.bytes -= u64::from(w) * u64::from(h) * 4;
                 self.evicted.push(key);
             }
@@ -220,6 +230,20 @@ impl<T> Previews<T> {
         {
             self.slots.push_back(e);
         }
+    }
+
+    /// Angeheftet (sichtbare Karten, offenes Detail; aus `logic()`): diese
+    /// verdraengt die LRU nie. Ersetzt die vorige Menge.
+    pub fn set_pinned(&mut self, keys: impl IntoIterator<Item = PreviewKey>) {
+        self.pinned.clear();
+        self.pinned.extend(keys);
+    }
+
+    /// Testhaken: `key` verdraengen wie die LRU.
+    #[doc(hidden)]
+    pub fn __evict_for_test(&mut self, key: PreviewKey) {
+        self.remove(key);
+        self.evicted.push(key);
     }
 
     /// Seit dem letzten Aufruf verdraengte Vorschauen (duerfen neu geholt werden).
@@ -247,6 +271,7 @@ impl<T> Previews<T> {
         self.slots.clear();
         self.queued.clear();
         self.evicted.clear();
+        self.pinned.clear();
         self.bytes = 0;
     }
 }
@@ -314,6 +339,33 @@ mod tests {
             assert!(!p.known(*k));
         }
         assert!(p.take_evicted().is_empty(), "nur einmal gemeldet");
+    }
+
+    #[test]
+    fn angeheftete_werden_nie_verdraengt() {
+        // Review Runde 2: mehr angeheftete Detailbilder als ins Budget passen.
+        let j = jpeg(800, 800);
+        let mut p: Previews<()> = Previews::new(None);
+        let keys: Vec<PreviewKey> = (0..24)
+            .map(|i| (Uuid::from_u128(i + 1), PreviewSize::Detail))
+            .collect();
+        p.set_pinned(keys.iter().copied());
+        for k in &keys {
+            p.decode_later(*k, j.clone());
+        }
+        hochladen(&mut p, keys.len(), |_| {});
+        assert!(p.bytes() > PREVIEW_BUDGET);
+        assert!(p.take_evicted().is_empty());
+        for k in &keys {
+            assert!(p.known(*k));
+        }
+        // Nicht mehr angeheftet: beim naechsten Upload raus bis zum Budget.
+        p.set_pinned(keys[..2].iter().copied());
+        p.decode_later((Uuid::from_u128(99), PreviewSize::Card), jpeg(320, 213));
+        hochladen(&mut p, 1, |_| {});
+        assert!(p.bytes() <= PREVIEW_BUDGET);
+        assert!(p.known(keys[0]) && p.known(keys[1]));
+        assert!(!p.take_evicted().is_empty());
     }
 
     #[test]

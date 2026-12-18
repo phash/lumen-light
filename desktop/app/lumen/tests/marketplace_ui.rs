@@ -606,3 +606,24 @@ fn meldung_schliessen_hat_eigenes_label() {
     m.laufen(2);
     assert!(!m.l.gibt(ids::MARKETPLACE_NOTICE));
 }
+
+#[test]
+fn esc_im_marketplace_trotz_alter_entfernen_rueckfrage() {
+    // Review Runde 2: eine offene Rueckfrage der Bibliothek frisst das Esc
+    // im Marketplace nicht.
+    let mut m = app();
+    m.l.klick_id(&ids::image_delete(lumen_catalog::ImageId(2)));
+    m.laufen(2);
+    assert!(m.l.gibt(&ids::image_delete_confirm(lumen_catalog::ImageId(2))));
+    let p = summary(1, 1);
+    m.mit_liste(vec![p.clone()], None);
+    m.l.klick_id(&ids::marketplace_card(p.id));
+    m.laufen(2);
+    assert!(m.l.gibt(ids::MARKETPLACE_DETAIL));
+    m.l.taste(egui::Key::Escape, egui::Modifiers::NONE);
+    m.laufen(2);
+    assert!(
+        !m.l.gibt(ids::MARKETPLACE_DETAIL),
+        "erstes Esc schliesst das Detail"
+    );
+}
