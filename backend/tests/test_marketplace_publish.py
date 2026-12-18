@@ -19,6 +19,8 @@ from tests.images import make_jpeg
 ROOT = Path(__file__).resolve().parents[2]
 FIX = ROOT / "schemas" / "fixtures" / "marketplace"
 URL = "/api/v1/marketplace/presets"
+RATE_LIMITED = {"detail": {"code": "rate_limited", "message": "Zu viele Anfragen. Bitte versuche es später erneut."}}
+TOO_LARGE = {"detail": {"code": "too_large", "message": "Die Anfrage ist zu groß."}}
 
 
 def _fix(name: str) -> dict:
@@ -115,6 +117,7 @@ async def test_publish_ueber_1mib_413(client, user_a):
     big = b"\xff\xd8\xff\xe0" + os.urandom(1024 * 1024 + 10)
     r = await _publish(client, user_a, preview=big)
     assert r.status_code == 413, r.text
+    assert r.json() == TOO_LARGE
 
 
 async def test_publish_schema_too_new_422(client, user_a):
@@ -131,6 +134,14 @@ async def test_publish_schema_too_new_vor_body_pruefung(client, user_a):
     req["body"]["neuesFeld"] = 1
     r = await _publish(client, user_a, preset=req)
     assert r.json() == _fix("error-schema-too-new.json")
+
+
+async def test_publish_schema_version_nicht_ganzzahlig_422(client, user_a):
+    await _set_handle(client, user_a)
+    for bad in ("2", 2.0, "1", 1.0, True, None):
+        r = await _publish(client, user_a, preset=_request(schemaVersion=bad))
+        assert r.status_code == 422, bad
+        assert r.json()["detail"]["code"] == "invalid_preset", bad
 
 
 async def test_publish_unbekannte_gruppe_422(client, user_a):
@@ -241,12 +252,13 @@ async def test_publish_rate_10_pro_stunde(client, user_a, user_b, monkeypatch):
     await _set_handle(client, user_b)
     limiter = await _limit_on(monkeypatch)
     try:
-        codes = [
-            (await _publish(client, user_a, preset=_request(name=f"Rate {i}"))).status_code
-            for i in range(11)
+        responses = [
+            await _publish(client, user_a, preset=_request(name=f"Rate {i}")) for i in range(11)
         ]
+        codes = [r.status_code for r in responses]
         assert codes[:10] == [201] * 10
         assert codes[10] == 429
+        assert responses[10].json() == RATE_LIMITED
         # Anderes Konto hat ein eigenes Kontingent.
         other = await _publish(client, user_b, preset=_request(name="Rate b"))
         assert other.status_code == 201

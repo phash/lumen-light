@@ -2,9 +2,9 @@
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
-from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
 
@@ -56,7 +56,24 @@ app = FastAPI(
     openapi_url=None if _is_production else "/openapi.json",
 )
 app.state.limiter = limiter
-app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+RATE_LIMITED_DETAIL = {
+    "code": "rate_limited",
+    "message": "Zu viele Anfragen. Bitte versuche es später erneut.",
+}
+
+
+def _rate_limited(request: Request, exc: RateLimitExceeded) -> JSONResponse:
+    """429 im Fehlerformat der App ({"detail": {"code", "message"}}, Deutsch)
+    statt slowapis englischem {"error": ...}; Retry-After & Co. setzt der
+    Limiter wie im Standard-Handler."""
+    response = JSONResponse({"detail": RATE_LIMITED_DETAIL}, status_code=429)
+    view_limit = getattr(request.state, "view_rate_limit", None)
+    if view_limit is not None:
+        response = request.app.state.limiter._inject_headers(response, view_limit)
+    return response
+
+
+app.add_exception_handler(RateLimitExceeded, _rate_limited)
 # Body-Limit als INNERSTE Middleware (zuerst registriert = weiter innen):
 # - innerhalb von CORS, damit auch die 413-Antwort CORS-Header bekommt;
 # - innerhalb von SlowAPIMiddleware (BaseHTTPMiddleware), weil die einen im

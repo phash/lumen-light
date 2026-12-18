@@ -301,7 +301,7 @@ class PublishIn(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     genre: PresetGenre
     description: str = Field(max_length=PRESET_DESCRIPTION_MAX)
-    schema_version: int = Field(ge=1)
+    schema_version: int = Field(ge=1, strict=True)
     groups: list[str] = Field(default_factory=list, max_length=len(KNOWN_GROUP_KEYS))
     body: PresetBodyIn
 

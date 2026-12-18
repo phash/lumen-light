@@ -343,7 +343,11 @@ def _parse_publish(raw: bytes) -> PublishIn:
     if not isinstance(data, dict):
         raise _error(*invalid)
     version = data.get("schemaVersion", data.get("schema_version"))
-    if isinstance(version, int) and not isinstance(version, bool) and version > PRESET_SCHEMA_VERSION:
+    # Streng ganzzahlig: "2" oder 2.0 duerfen weder die Vorpruefung umgehen
+    # noch von Pydantic still umgewandelt werden.
+    if not isinstance(version, int) or isinstance(version, bool):
+        raise _error(422, "invalid_preset", "Preset ungültig: schemaVersion.")
+    if version > PRESET_SCHEMA_VERSION:
         raise _error(422, *SCHEMA_TOO_NEW)
     try:
         payload = PublishIn.model_validate(data)
@@ -417,6 +421,11 @@ async def publish_marketplace_preset(
     # Billige Pruefungen vor dem teuren Neu-Kodieren; nach dem Kodieren unter
     # Zeilensperre noch einmal (parallele Requests).
     await _check_quota_and_name(db, user, payload.name)
+    # Transaktion vor dem Neu-Kodieren (bis zu 30 s Subprozess) beenden, sonst
+    # haelt die Verbindung "idle in transaction". Bisher nur gelesen; commit
+    # statt rollback, weil expire_on_commit=False die geladenen Objekte
+    # (user) nicht verwirft.
+    await db.commit()
     try:
         jpeg, width, height = await run_in_threadpool(previews.build_preview, raw_preview)
     except previews.PreviewBusy:

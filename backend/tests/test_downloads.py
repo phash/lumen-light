@@ -105,6 +105,7 @@ async def test_download_limit_zaehlt_ueber_presets_je_ip(client, user_a, db_sess
             codes.append(r.status_code)
         assert codes[:60] == [200] * 60
         assert codes[60] == 429
+        assert r.json() == {"detail": {"code": "rate_limited", "message": "Zu viele Anfragen. Bitte versuche es später erneut."}}
     finally:
         limiter.reset()
 

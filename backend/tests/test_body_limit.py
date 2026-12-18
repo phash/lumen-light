@@ -19,6 +19,7 @@ async def test_zu_grosser_content_length_gibt_413(client, user_a, monkeypatch):
         content=big,
     )
     assert r.status_code == 413, r.text
+    assert r.json() == {"detail": {"code": "too_large", "message": "Die Anfrage ist zu groß."}}
     assert settings.max_request_body_bytes < len(big)
 
 
@@ -35,6 +36,7 @@ async def test_zu_grosser_chunked_body_gibt_413(client, user_a):
         content=_chunks(),
     )
     assert r.status_code == 413, r.text
+    assert r.json() == {"detail": {"code": "too_large", "message": "Die Anfrage ist zu groß."}}
 
 
 async def test_normaler_body_bleibt_erlaubt(client, user_a):
