@@ -457,20 +457,40 @@ fn fenstertitel() {
 }
 
 #[test]
-fn keine_preset_marketplace_export_knoepfe() {
+fn keine_preset_export_knoepfe() {
     let (mut t, _d) = bearbeitbar("chrome-keine-knoepfe");
     t.step();
     for id in WERKZEUGE {
         assert!(query_by_test_id(&t.h, id).is_some(), "{id} fehlt");
     }
     // `editor-presets` gibt es seit N7 Task 12 mit Katalog (hier keiner,
-    // `tests/preset_dialog.rs`); Marketplace und Export nicht.
-    for id in ["editor-presets", "editor-marketplace-link", "editor-export"] {
+    // `tests/preset_dialog.rs`); Export nicht. Marketplace ist ein eigener
+    // Bereich (N9, Test `marketplace_ist_eigener_bereich`).
+    for id in ["editor-presets", "editor-export"] {
         assert!(
             query_by_test_id(&t.h, id).is_none(),
             "{id} darf es nicht geben"
         );
     }
+}
+
+/// N9 (Spec „App: UI“): Marketplace ist ein Hauptbereich neben Bibliothek
+/// und Editor, kein Knopf der Editor-Werkzeugleiste.
+#[test]
+fn marketplace_ist_eigener_bereich() {
+    use lumen::commands::{CommandBus, CommandContext};
+    use lumen::view::View;
+    use lumen_core::editor::keys::{Scope, cmd};
+    let (mut t, _d) = bearbeitbar("chrome-marketplace");
+    t.step();
+    assert!(query_by_test_id(&t.h, "editor-marketplace-link").is_none());
+    let bus = CommandBus::builtin();
+    let c = bus.get(cmd::VIEW_MARKETPLACE).expect("Befehl registriert");
+    assert_eq!(c.context, CommandContext::Global);
+    assert_eq!(c.menu_path, Some(lumen::strings::MENU_VIEW));
+    assert_eq!(c.title, "Zum Marketplace");
+    // Im Bereich gelten nur globale Tasten.
+    assert_eq!(View::Marketplace.scope(), Scope::Global);
 }
 
 // ----- N4: Crop-Modus, Gruppe 2, Ansagen -----

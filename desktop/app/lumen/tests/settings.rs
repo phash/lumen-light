@@ -326,3 +326,25 @@ fn unlesbar_wird_nicht_ueberschrieben() {
     std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert_eq!(std::fs::read_to_string(&p).unwrap(), inhalt);
 }
+
+/// N9: `[net] server`, Standard `https://lumen.mr-development.de`,
+/// `LUMEN_SERVER_URL` vor der Datei; der Standard wird nicht geschrieben.
+#[test]
+fn net_server_standard_datei_und_umgebung() {
+    let (s, _) = Settings::load(None);
+    assert_eq!(s.net.server, "https://lumen.mr-development.de");
+    assert!(!s.to_toml().contains("[net]"), "Standard nicht geschrieben");
+    let dir = TempDir::new("settings-net");
+    let p = dir.join("settings.toml");
+    std::fs::write(&p, "[net]\nserver = \"http://127.0.0.1:8000\"\n").unwrap();
+    let (s, w) = Settings::load(Some(&p));
+    assert_eq!(w, None);
+    assert_eq!(s.net.server, "http://127.0.0.1:8000");
+    assert!(s.to_toml().contains("server = \"http://127.0.0.1:8000\""));
+    assert_eq!(s.net.effective_server(None), "http://127.0.0.1:8000");
+    assert_eq!(s.net.effective_server(Some("  ")), "http://127.0.0.1:8000");
+    assert_eq!(
+        s.net.effective_server(Some("https://example.test")),
+        "https://example.test"
+    );
+}

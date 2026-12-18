@@ -95,6 +95,9 @@ use crate::lifecycle::{
 };
 use crate::loader::{Loader, LoaderEvent};
 use crate::loupe::{FakeLoupeOpen, LoupeOpenPort, LoupeOpener, LoupePrep, LoupeView};
+use crate::marketplace::MarketplaceState;
+use crate::marketplace::previews::Previews;
+use crate::net_bridge::NetPort;
 use crate::open_ui::{dialog_start_dir, drop_hint_visible, first_openable};
 use crate::params::params_for_state;
 use crate::render::{
@@ -271,6 +274,9 @@ pub struct AppDeps<R> {
     /// Decode der Lupe (N7 Task 4); `None` = echter Thread
     /// `lumen-loupe-open` ueber `registry`.
     pub loupe_open: Option<Box<dyn LoupeOpenPort>>,
+    /// Netz des Marketplace (N9); `None` = kein Marketplace (Tests,
+    /// Diagnose). Echt: `net_bridge::LazyNet`, Thread erst beim ersten Auftrag.
+    pub net: Option<Box<dyn NetPort>>,
 }
 
 impl<R> AppDeps<R> {
@@ -296,6 +302,7 @@ impl<R> AppDeps<R> {
             thumbs: None,
             export: None,
             loupe_open: Some(Box::new(FakeLoupeOpen::default())),
+            net: None,
         }
     }
 }
@@ -657,6 +664,10 @@ pub struct LumenApp<R: Renderer> {
     diag_logic: Option<Duration>,
     /// Katalog (N6), `None` ohne Bibliothek.
     catalog: Option<Box<dyn CatalogPort>>,
+    /// Netz des Marketplace (N9), `None` ohne Marketplace.
+    net: Option<Box<dyn NetPort>>,
+    /// Marketplace-Bereich (N9 Task 12).
+    marketplace: MarketplaceState<egui::TextureHandle>,
     /// Bibliothek gegenueber dem Katalog.
     library: LibraryState<egui::TextureHandle>,
     /// Hauptansicht (ohne Katalog immer der Editor).
@@ -1002,6 +1013,7 @@ impl<R: Renderer> LumenApp<R> {
             Arc::clone(&waker),
             deps.open_tweak,
         );
+        let mkt_waker = Arc::clone(&waker);
         let io = match IoWorker::new(deps.data_dir.clone(), Arc::clone(&waker)) {
             Ok(w) => w,
             // Ohne Thread laesst sich nichts lesen oder schreiben; ein
@@ -1134,6 +1146,8 @@ impl<R: Renderer> LumenApp<R> {
             diag: deps.diag.map(DiagRun::new),
             diag_logic: None,
             catalog: deps.catalog,
+            net: deps.net,
+            marketplace: MarketplaceState::new(Previews::new(Some(mkt_waker))),
             library: LibraryState::new(),
             view,
             cpu,
@@ -1192,6 +1206,11 @@ impl<R: Renderer> LumenApp<R> {
         };
         if defekt {
             app.settings_writer.backup_before_first_write();
+        }
+        // Server-Adresse (N9): nur gemerkt, kein Netz beim Start.
+        if let Some(n) = app.net.as_deref_mut() {
+            let env = std::env::var(crate::settings::NET_SERVER_ENV).ok();
+            n.set_server(&app.settings.net.effective_server(env.as_deref()));
         }
         if let Some(w) = settings_hinweis {
             // Sichtbar in beiden Ansichten (Review r2 APPEDITOR-3).
@@ -1293,6 +1312,7 @@ impl<R: Renderer> LumenApp<R> {
                             && (!self.library.selection().ids().is_empty()
                                 || self.library.active().is_some())
                     }
+                    MainView::Marketplace => false,
                 },
             surface: self.surface(),
             loupe_target: self.view == MainView::Library
@@ -1352,6 +1372,7 @@ impl<R: Renderer> LumenApp<R> {
             cmd::FILE_QUIT => self.begin_quit(),
             cmd::VIEW_LIBRARY => self.set_view(MainView::Library),
             cmd::VIEW_EDITOR => self.set_view(MainView::Editor),
+            cmd::VIEW_MARKETPLACE => self.set_view(MainView::Marketplace),
             cmd::EDIT_UNDO => self.undo(),
             cmd::EDIT_REDO => self.redo(),
             cmd::EDIT_RESET_ALL => self.reset_all(),
@@ -1645,6 +1666,11 @@ impl<R: Renderer> LumenApp<R> {
     // ----- Hauptansicht und Katalog (N6) -----
 
     /// Aktuelle Hauptansicht.
+    /// Marketplace-Bereich (N9, Tests).
+    pub fn marketplace(&self) -> &MarketplaceState<egui::TextureHandle> {
+        &self.marketplace
+    }
+
     pub fn view(&self) -> MainView {
         self.view
     }
@@ -2241,8 +2267,19 @@ impl<R: Renderer> LumenApp<R> {
         if v == self.view
             || (v == MainView::Library && self.catalog.is_none())
             || (v == MainView::Editor && self.session.is_none())
+            || (v == MainView::Marketplace && self.net.is_none())
         {
             return;
+        }
+        // Marketplace verlassen: alle Netzauftraege abbrechen (N9).
+        if self.view == MainView::Marketplace
+            && let Some(n) = self.net.as_deref_mut()
+        {
+            self.marketplace.close(n);
+        }
+        if v == MainView::Marketplace {
+            // Nutzeraktion: laden erst im naechsten `logic()`.
+            self.marketplace.open();
         }
         if self.view == MainView::Editor {
             let now = self.clock.now();
@@ -2283,6 +2320,34 @@ impl<R: Renderer> LumenApp<R> {
         }
     }
 
+    /// Marketplace (N9 Task 12): Netz-Ereignisse abholen, Aktionen ausfuehren,
+    /// Vorschaubilder hochladen (nur `logic()`). Ohne offenen Bereich kommt
+    /// nichts mehr an (`cancel_all` beim Schliessen).
+    fn tick_marketplace(&mut self, ctx: &egui::Context) {
+        let Some(net) = self.net.as_deref_mut() else {
+            return;
+        };
+        let events = net.poll();
+        let catalog = self.catalog.as_deref();
+        let library = &mut self.library;
+        let mut next_req = || library.next_req();
+        for e in events {
+            self.marketplace
+                .on_net_event(e, catalog, &mut next_req, net);
+        }
+        self.marketplace.tick(net, catalog);
+        let n = self.marketplace.previews.upload_frame(|id, w, h, rgba| {
+            let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba);
+            ctx.load_texture(format!("lumen-mkt-{id}"), img, egui::TextureOptions::LINEAR)
+        });
+        // `lumen-net` weckt nicht: solange Antworten ausstehen, nachsehen.
+        if n > 0 {
+            ctx.request_repaint();
+        } else if self.marketplace.is_open() && self.marketplace.busy() {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+    }
+
     /// Katalog-Ereignisse abholen und verarbeiten, Vorschaubilder laden und
     /// hochladen, CPU-Budget nach Interaktion umschalten (nur `logic()`).
     fn poll_catalog(&mut self, ctx: &egui::Context, now: Millis) {
@@ -2312,6 +2377,11 @@ impl<R: Renderer> LumenApp<R> {
                 | CatalogEvent::PresetDeleted { .. }
                 | CatalogEvent::PresetFailed { .. }) => {
                     self.on_preset_event(e);
+                    continue;
+                }
+                // N9: Marketplace-Preset angelegt (oder schon vorhanden).
+                CatalogEvent::MarketplacePresetAdded { req, result } => {
+                    self.marketplace.on_added(req, result);
                     continue;
                 }
                 CatalogEvent::Edit {
@@ -4545,6 +4615,7 @@ impl<R: Renderer> LumenApp<R> {
         }
         self.events.tick(now);
         self.poll_catalog(ctx, now);
+        self.tick_marketplace(ctx);
         self.run_preset_actions();
         self.run_batch_actions(now);
         self.tick_batch(now);
@@ -5547,6 +5618,7 @@ impl<R: Renderer> LumenApp<R> {
                 v.sort_by_key(|id| self.library.index_of(*id).unwrap_or(usize::MAX));
                 Some(v)
             }
+            MainView::Marketplace => return,
         };
         let count = ids.as_ref().map_or(1, Vec::len);
         let mut dialog = ExportDialog::new(&self.settings.export, count, 0);
@@ -8773,6 +8845,23 @@ impl<R: Renderer> LumenApp<R> {
         self.draw_library_dialog(ui.ctx());
     }
 
+    /// Marketplace-Bereich (N9 Task 12): zeichnet nur, Aktionen laufen im
+    /// naechsten `logic()`.
+    fn draw_marketplace(&mut self, ui: &mut egui::Ui, menu: Option<&'static str>) {
+        let katalog = self.catalog.is_some() && self.library.is_open();
+        let aktionen = crate::marketplace::ui::show(ui, &self.marketplace, katalog);
+        if !aktionen.is_empty() {
+            for a in aktionen {
+                self.marketplace.push_action(a);
+            }
+            ui.ctx().request_repaint();
+        }
+        if let Some(c) = menu {
+            self.dispatch(c);
+        }
+        self.draw_dialogs(ui);
+    }
+
     /// Offener Bibliotheks-Dialog (Entfernen, Karten-Hinweis, Import-Fehler).
     fn draw_library_dialog(&mut self, ctx: &egui::Context) {
         if let Some(a) = self
@@ -8873,18 +8962,24 @@ impl<R: Renderer> LumenApp<R> {
                 .commands
                 .is_enabled(cmd::VIEW_EDITOR, &self.command_env());
             let view = self.view;
+            let marketplace = self.net.is_some();
             let wahl = egui::Panel::top("lumen-view-tabs")
-                .show(ui, |ui| pages::view_tabs(ui, view, editor_an))
+                .show(ui, |ui| pages::view_tabs(ui, view, editor_an, marketplace))
                 .inner;
             if let Some(v) = wahl {
                 self.dispatch(match v {
                     MainView::Library => cmd::VIEW_LIBRARY,
                     MainView::Editor => cmd::VIEW_EDITOR,
+                    MainView::Marketplace => cmd::VIEW_MARKETPLACE,
                 });
             }
         }
         if self.view == MainView::Library {
             self.draw_library(ui, menu);
+            return;
+        }
+        if self.view == MainView::Marketplace {
+            self.draw_marketplace(ui, menu);
             return;
         }
         self.draw_editor_job_bar(ui);

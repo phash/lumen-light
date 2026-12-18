@@ -185,7 +185,7 @@ impl CommandBus {
     pub fn builtin() -> Self {
         use CommandContext::{Editor, Global};
         // (id, Titel, Menue, Kontext, braucht Bild, braucht bearbeitbares Bild)
-        let tabelle: [Zeile; 47] = [
+        let tabelle: [Zeile; 48] = [
             (
                 cmd::FILE_OPEN,
                 strings::MENU_FILE_OPEN,
@@ -358,6 +358,16 @@ impl CommandBus {
                 Some(strings::MENU_VIEW),
                 Global,
                 true,
+                false,
+            ),
+            // N9 Task 12: Hauptbereich Marketplace (ohne Netz tut der
+            // Befehl nichts).
+            (
+                cmd::VIEW_MARKETPLACE,
+                strings::CMD_VIEW_MARKETPLACE,
+                Some(strings::MENU_VIEW),
+                Global,
+                false,
                 false,
             ),
             (

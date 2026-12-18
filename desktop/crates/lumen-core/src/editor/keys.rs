@@ -109,6 +109,8 @@ pub mod cmd {
     pub const IMPORT_CARD: &str = "builtin.import.card";
     pub const VIEW_LIBRARY: &str = "builtin.view.library";
     pub const VIEW_EDITOR: &str = "builtin.view.editor";
+    // N9: Hauptbereich Marketplace (ohne Taste).
+    pub const VIEW_MARKETPLACE: &str = "builtin.view.marketplace";
     // N8 (Spec N8 „Einstieg“).
     pub const FILE_EXPORT: &str = "builtin.file.export";
     // N7 Task 4: Lupe (Tasten dazu bringt Task 8).

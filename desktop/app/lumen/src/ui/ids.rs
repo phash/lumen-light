@@ -389,6 +389,32 @@ test_ids! {
     /// Desktop-ID: Banner „Bearbeitung wurde in der Bibliothek geändert –
     /// neu geladen …“ (Konflikt, Spec „Editor-Sitzung und Revision“).
     EDITOR_CONFLICT_NOTICE = "editor-conflict-notice";
+
+    // ----- N9 Task 12: Marketplace-Bereich (Desktop-IDs) -----
+    /// Reiter „Marketplace“ neben Bibliothek und Editor.
+    MARKETPLACE_OPEN = "marketplace-open";
+    MARKETPLACE_GRID = "marketplace-grid";
+    MARKETPLACE_DETAIL = "marketplace-detail";
+    MARKETPLACE_DETAIL_CLOSE = "marketplace-detail-close";
+    MARKETPLACE_DOWNLOAD = "marketplace-download";
+    MARKETPLACE_SORT_NEW = "marketplace-sort-new";
+    MARKETPLACE_SORT_POPULAR = "marketplace-sort-popular";
+    MARKETPLACE_GENRE = "marketplace-genre";
+    MARKETPLACE_MORE = "marketplace-more";
+    /// „Marketplace nicht erreichbar.“ bzw. Server-Text.
+    MARKETPLACE_ERROR = "marketplace-error";
+    MARKETPLACE_RETRY = "marketplace-retry";
+    /// „Bitte Lumen aktualisieren.“
+    MARKETPLACE_TOO_OLD = "marketplace-too-old";
+    /// Meldung nach dem Herunterladen („Schon in deinen Presets.“ …).
+    MARKETPLACE_NOTICE = "marketplace-notice";
+    /// „Mit einer neueren Lumen-Version erstellt.“ im Detail.
+    MARKETPLACE_NEWER = "marketplace-newer";
+}
+
+/// Karte im Marketplace-Raster (`marketplace-card-{id}`).
+pub fn marketplace_card(id: uuid::Uuid) -> String {
+    format!("marketplace-card-{id}")
 }
 
 // ----- N7 Task 12: Presets -----

@@ -115,7 +115,8 @@ PFLICHT_TESTS=(lumen-gpu_variants lumen-gpu_masks_stage lumen-gpu_mask_coeffs lu
     lumen-gpu_zoom_tile lumen-gpu_sharpness lumen-gpu_sharpness_overlay
     lumen-catalog_presets lumen-catalog_batch lumen-catalog_edits
     lumen_loupe lumen_loupe_prefetch lumen_loupe_zoom lumen_loupe_sharpness lumen_compare
-    lumen_preset_dialog lumen_preset_yaml lumen_batch_apply lumen_suggestion lumen_editor_loupe_1to1)
+    lumen_preset_dialog lumen_preset_yaml lumen_batch_apply lumen_suggestion lumen_editor_loupe_1to1
+    lumen_marketplace_ui)
 # N7: batch_vectors.json (lumen-catalog) ist per include_str! eingebettet, keine Kopie.
 # N6: jede Testdatei von lumen-catalog ist Pflicht (Volumes, Kartenerkennung,
 # Watcher, XMP und Kamera-Import laufen unter Windows anders als unter Linux).

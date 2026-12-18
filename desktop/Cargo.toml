@@ -19,6 +19,7 @@ lumen-core = { path = "crates/lumen-core" }
 lumen-sidecar = { path = "crates/lumen-sidecar" }
 lumen-catalog = { path = "crates/lumen-catalog" }
 lumen-export = { path = "crates/lumen-export" }
+lumen-net = { path = "crates/lumen-net" }
 thiserror = "=2.0.21"
 libc = "=0.2.191"
 memmap2 = "=0.9.12"

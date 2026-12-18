@@ -37,6 +37,8 @@ pub mod library;
 pub mod lifecycle;
 pub mod loader;
 pub mod loupe;
+pub mod marketplace;
+pub mod net_bridge;
 pub mod open_ui;
 pub mod params;
 pub mod render;
@@ -162,6 +164,11 @@ pub fn run(args: cli::Args, env: lifecycle::StartEnv) -> eframe::Result {
                 thumbs,
                 export: Some(export),
                 loupe_open: None,
+                // N9: Thread `lumen-net` erst beim ersten Auftrag; Adresse
+                // setzt `LumenApp::new` aus `[net] server`.
+                net: Some(Box::new(net_bridge::LazyNet::new(
+                    settings::NET_SERVER_DEFAULT,
+                ))),
             };
             Ok(Box::new(LumenApp::new(cc, deps)))
         }),

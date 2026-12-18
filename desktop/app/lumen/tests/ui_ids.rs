@@ -378,6 +378,25 @@ const BATCH: &[&str] = &[
 /// (`abzeichen_ab_full_scale_1`, `lose_datei_befehl_aus`).
 const EDITOR_1TO1: &[&str] = &[ids::EDITOR_ZOOM_PREVIEW, ids::EDITOR_LOUPE_1TO1];
 
+/// N9 Task 12 Marketplace: Szenario `tests/marketplace_ui.rs` `testids_vollstaendig`
+/// (Fehler/Erneut in `offline_zeigt_fehler_und_retry_bibliothek_bleibt_bedienbar`).
+const MARKETPLACE: &[&str] = &[
+    ids::MARKETPLACE_OPEN,
+    ids::MARKETPLACE_GRID,
+    ids::MARKETPLACE_DETAIL,
+    ids::MARKETPLACE_DETAIL_CLOSE,
+    ids::MARKETPLACE_DOWNLOAD,
+    ids::MARKETPLACE_SORT_NEW,
+    ids::MARKETPLACE_SORT_POPULAR,
+    ids::MARKETPLACE_GENRE,
+    ids::MARKETPLACE_MORE,
+    ids::MARKETPLACE_ERROR,
+    ids::MARKETPLACE_RETRY,
+    ids::MARKETPLACE_TOO_OLD,
+    ids::MARKETPLACE_NOTICE,
+    ids::MARKETPLACE_NEWER,
+];
+
 #[test]
 fn ids_vollstaendig_abgedeckt() {
     let mut abgedeckt: BTreeSet<&str> = BTreeSet::new();
@@ -420,6 +439,7 @@ fn ids_vollstaendig_abgedeckt() {
         VORSCHLAG,
         BATCH,
         EDITOR_1TO1,
+        MARKETPLACE,
     ] {
         for id in liste {
             assert!(abgedeckt.insert(id), "{id} doppelt in den Szenarien");

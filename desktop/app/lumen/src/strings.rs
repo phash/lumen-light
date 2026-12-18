@@ -1092,4 +1092,41 @@ ui_strings! {
     /// Katalog-Schreibfehler beim Speichern einer Bearbeitung (`EditFailed`,
     /// Spec „Fehlerbehandlung“: Katalog gesperrt / Schreibfehler).
     EDIT_CATALOG_WRITE_FAILED = "Katalog ist gerade nicht beschreibbar – bitte erneut versuchen.";
+
+    // ----- N9 Task 12: Marketplace-Bereich -----
+    /// Reiter und Menue „Ansicht → Marketplace“.
+    VIEW_TAB_MARKETPLACE = "Marketplace";
+    CMD_VIEW_MARKETPLACE = "Zum Marketplace";
+    MARKETPLACE_UNREACHABLE = "Marketplace nicht erreichbar.";
+    MARKETPLACE_RETRY = "Erneut versuchen";
+    MARKETPLACE_ALREADY_PRESENT = "Schon in deinen Presets.";
+    MARKETPLACE_TOO_OLD = "Bitte Lumen aktualisieren.";
+    MARKETPLACE_NEWER = "Mit einer neueren Lumen-Version erstellt.";
+    MARKETPLACE_LOADING = "Wird geladen …";
+    MARKETPLACE_EMPTY = "Keine Presets gefunden.";
+    MARKETPLACE_GRID_LABEL = "Presets im Marketplace";
+    MARKETPLACE_SORT_NEW = "Neu";
+    MARKETPLACE_SORT_POPULAR = "Beliebt";
+    MARKETPLACE_GENRE_LABEL = "Genre";
+    MARKETPLACE_GENRE_ALL = "Alle Genres";
+    MARKETPLACE_MORE = "Mehr laden";
+    MARKETPLACE_LOADING_MORE = "Lädt …";
+    MARKETPLACE_DOWNLOAD = "Herunterladen";
+    MARKETPLACE_DOWNLOADING = "Wird heruntergeladen …";
+    /// Ohne Katalog kein Herunterladen (Tooltip).
+    MARKETPLACE_DOWNLOAD_NO_CATALOG = "Herunterladen braucht die Bibliothek.";
+    MARKETPLACE_DETAIL_CLOSE = "Schließen";
+    MARKETPLACE_NOTICE_CLOSE = "Meldung schließen";
+    /// „„<Name>“ ist jetzt in deinen Presets.“
+    MARKETPLACE_ADDED_PREFIX = "„";
+    MARKETPLACE_ADDED_SUFFIX = "“ ist jetzt in deinen Presets.";
+    MARKETPLACE_ADD_FAILED = "Preset konnte nicht angelegt werden.";
+    /// „von <Anzeigename>“
+    MARKETPLACE_AUTHOR_PREFIX = "von ";
+    MARKETPLACE_PUBLISHED_PREFIX = "Veröffentlicht am ";
+    MARKETPLACE_DOWNLOADS_PREFIX = "Downloads: ";
+    MARKETPLACE_GROUPS_PREFIX = "Setzt: ";
+    MARKETPLACE_NO_PREVIEW = "Keine Vorschau";
+    GENRE_BLACKANDWHITE = "Schwarzweiß";
+    GENRE_OTHER = "Sonstiges";
 }
