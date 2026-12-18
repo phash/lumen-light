@@ -1,0 +1,8 @@
+{
+  // Nur fuer den Produktions-Build (pnpm build, Docker): prueft src/ ohne
+  // Tests. Tests lesen Fixtures ausserhalb von frontend/ (schemas/, desktop/),
+  // die nicht im Docker-Build-Context liegen. CI prueft Tests weiter ueber
+  // tsconfig.json (`pnpm exec tsc -b --noEmit`).
+  "extends": "./tsconfig.json",
+  "include": ["src"]
+}

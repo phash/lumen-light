@@ -203,7 +203,7 @@ export interface AdminStats {
   userDisabledCount: number;
   presetCount: number;
   presetPublishedCount: number;
-  presetsByStatus: Partial<Record<PresetStatus, number>>;
+  presetsByStatus: Record<PresetStatus, number>;
   downloadsTotal: number;
   downloadsToday: number;
   reportOpenCount: number;

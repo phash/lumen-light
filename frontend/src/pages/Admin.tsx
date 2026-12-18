@@ -76,9 +76,9 @@ export default function Admin() {
         >
           <Stat label="Nutzer" value={stats.userCount} />
           <Stat label="Gesperrt" value={stats.userDisabledCount} />
-          <Stat label="Öffentlich" value={stats.presetsByStatus.public ?? stats.presetPublishedCount} />
-          <Stat label="Versteckt" value={stats.presetsByStatus.hidden ?? 0} />
-          <Stat label="Zurückgezogen" value={stats.presetsByStatus.withdrawn ?? 0} />
+          <Stat label="Öffentlich" value={stats.presetsByStatus.public} />
+          <Stat label="Versteckt" value={stats.presetsByStatus.hidden} />
+          <Stat label="Zurückgezogen" value={stats.presetsByStatus.withdrawn} />
           <Stat label="Downloads gesamt" value={stats.downloadsTotal} />
           <Stat label="Downloads heute" value={stats.downloadsToday} />
           <Stat label="Meldungen offen" value={stats.reportOpenCount} />
