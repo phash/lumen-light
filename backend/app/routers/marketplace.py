@@ -17,21 +17,24 @@ import logging
 from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from slowapi.util import get_remote_address
 from sqlalchemy import desc, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app import downloads
 from app.auth import current_user
 from app.config import settings
 from app.database import get_db
 from app.moderation import REPORT_AUTOHIDE_THRESHOLD, block_publishing
-from app.models import Preset, PresetReport, User
+from app.models import Preset, PresetPreview, PresetReport, User
 from app.rate_limit import limiter
 from app.schemas import (
-    MarketplaceDetailOut,
-    MarketplaceListItem,
+    AuthorOut,
+    MarketplaceDownloadOut,
     MarketplaceListOut,
+    MarketplacePresetOut,
     PresetGenre,
     PresetReportIn,
 )
@@ -67,6 +70,28 @@ def _escape_like(term: str) -> str:
     return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+def _preview_url(preset_id: UUID, sha: bytes | None) -> str:
+    version = sha.hex()[:16] if sha else "0" * 16
+    return f"/api/v1/marketplace/presets/{preset_id}/preview.jpg?v={version}"
+
+
+def _to_out(
+    preset: Preset, handle: str | None, sha: bytes | None
+) -> MarketplacePresetOut:
+    return MarketplacePresetOut(
+        id=preset.id,
+        name=preset.name,
+        genre=preset.genre,  # type: ignore[arg-type]
+        description=preset.description,
+        author=AuthorOut(display_name=handle or "Anonym"),
+        published_at=preset.published_at,
+        downloads=preset.download_count,
+        schema_version=preset.schema_version,
+        groups=list(preset.groups),
+        preview_url=_preview_url(preset.id, sha),
+    )
+
+
 @router.get("/presets", response_model=MarketplaceListOut)
 @limiter.limit("120/minute")
 async def list_marketplace_presets(
@@ -79,10 +104,15 @@ async def list_marketplace_presets(
     db: AsyncSession = Depends(get_db),
 ) -> MarketplaceListOut:
     offset = _decode_cursor(cursor) if cursor else 0
-    stmt = select(Preset, User).join(User, User.id == Preset.user_id).where(
-        Preset.status == "public",
-        # Presets gesperrter Accounts verschwinden aus dem Marketplace.
-        User.is_disabled.is_(False),
+    stmt = (
+        select(Preset, User.handle, PresetPreview.sha256)
+        .join(User, User.id == Preset.user_id)
+        .outerjoin(PresetPreview, PresetPreview.preset_id == Preset.id)
+        .where(
+            Preset.status == "public",
+            # Presets gesperrter Accounts verschwinden aus dem Marketplace.
+            User.is_disabled.is_(False),
+        )
     )
     if genre is not None:
         stmt = stmt.where(Preset.genre == genre)
@@ -99,24 +129,8 @@ async def list_marketplace_presets(
     rows = (await db.execute(stmt)).all()
     has_more = len(rows) > limit
     rows = rows[:limit]
-
-    items: list[MarketplaceListItem] = []
-    for preset, creator in rows:
-        items.append(
-            MarketplaceListItem(
-                id=preset.id,
-                name=preset.name,
-                genre=preset.genre,
-                description=preset.description,
-                creator_handle=creator.handle,
-                download_count=preset.download_count,
-                published_at=preset.published_at,
-                # Vorschau-Route kommt mit Task 2 (preset_previews).
-                preview_url=None,
-            )
-        )
     return MarketplaceListOut(
-        items=items,
+        items=[_to_out(p, handle, sha) for p, handle, sha in rows],
         next_cursor=_encode_cursor(offset + limit) if has_more else None,
     )
 
@@ -140,25 +154,71 @@ async def _load_public_preset(
     return row[0], row[1]
 
 
-@router.get("/presets/{preset_id}", response_model=MarketplaceDetailOut)
+async def _preview_sha(db: AsyncSession, preset_id: UUID) -> bytes | None:
+    return (
+        await db.execute(
+            select(PresetPreview.sha256).where(PresetPreview.preset_id == preset_id)
+        )
+    ).scalar_one_or_none()
+
+
+@router.get("/presets/{preset_id}", response_model=MarketplacePresetOut)
 @limiter.limit("120/minute")
 async def get_marketplace_preset(
     request: Request,
     preset_id: UUID,
     db: AsyncSession = Depends(get_db),
-) -> MarketplaceDetailOut:
+) -> MarketplacePresetOut:
     preset, creator = await _load_public_preset(db, preset_id)
-    return MarketplaceDetailOut(
-        id=preset.id,
-        name=preset.name,
-        genre=preset.genre,
-        description=preset.description,
-        creator_handle=creator.handle,
-        creator_bio=creator.bio,
-        download_count=preset.download_count,
-        published_at=preset.published_at,
-        preview_url=None,
-    )
+    return _to_out(preset, creator.handle, await _preview_sha(db, preset.id))
+
+
+# Limits gelten je IP ueber alle Presets (scope statt URL als Zaehler-Schluessel).
+@router.get("/presets/{preset_id}/preview.jpg")
+@limiter.shared_limit("300/minute", scope="mp-preview", key_func=get_remote_address)
+async def get_marketplace_preview(
+    request: Request,
+    preset_id: UUID,
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    row = (
+        await db.execute(
+            select(PresetPreview.jpeg, PresetPreview.sha256)
+            .join(Preset, Preset.id == PresetPreview.preset_id)
+            .join(User, User.id == Preset.user_id)
+            .where(
+                PresetPreview.preset_id == preset_id,
+                Preset.status == "public",
+                User.is_disabled.is_(False),
+            )
+        )
+    ).first()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Vorschau nicht gefunden.")
+    jpeg, sha = row
+    etag = f'"{bytes(sha).hex()}"'
+    headers = {
+        "Cache-Control": "public, max-age=31536000, immutable",
+        "ETag": etag,
+    }
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers=headers)
+    return Response(content=bytes(jpeg), media_type="image/jpeg", headers=headers)
+
+
+@router.get("/presets/{preset_id}/download", response_model=MarketplaceDownloadOut)
+@limiter.shared_limit("60/minute", scope="mp-download", key_func=get_remote_address)
+async def download_marketplace_preset(
+    request: Request,
+    preset_id: UUID,
+    db: AsyncSession = Depends(get_db),
+) -> MarketplaceDownloadOut:
+    preset, creator = await _load_public_preset(db, preset_id)
+    ip = request.client.host if request.client else "unknown"
+    await downloads.record(db, preset.id, ip, datetime.now(timezone.utc).date())
+    await db.refresh(preset)
+    out = _to_out(preset, creator.handle, await _preview_sha(db, preset.id))
+    return MarketplaceDownloadOut(**out.model_dump(), body=preset.body)
 
 
 @router.post(

@@ -288,28 +288,41 @@ class PresetOut(BaseModel):
 
 # ----- Marketplace -----
 
-class MarketplaceListItem(BaseModel):
+class AuthorOut(BaseModel):
+    display_name: str
+    model_config = CAMEL_OUT_CONFIG
+
+
+class MarketplacePresetOut(BaseModel):
+    """Wire-Format eines Marketplace-Presets ohne body (Liste und Detail)."""
     id: UUID
     name: str
     genre: PresetGenre | None
     description: str | None
-    creator_handle: str | None
-    download_count: int
+    author: AuthorOut
     published_at: datetime
-    preview_url: str | None
-    model_config = CAMEL_BASE_CONFIG
+    downloads: int
+    schema_version: int
+    groups: list[str]
+    preview_url: str
+    model_config = CAMEL_OUT_CONFIG
 
 
 class MarketplaceListOut(BaseModel):
-    model_config = CAMEL_BASE_CONFIG
-    items: list[MarketplaceListItem]
+    items: list[MarketplacePresetOut]
     next_cursor: str | None = None
+    model_config = CAMEL_OUT_CONFIG
 
 
-class MarketplaceDetailOut(MarketplaceListItem):
-    model_config = CAMEL_BASE_CONFIG
-    creator_bio: str | None
-    # body wird NICHT im Detail mitgeschickt — nur ueber den Download.
+class MarketplaceDownloadOut(MarketplacePresetOut):
+    body: dict
+
+
+class MetaOut(BaseModel):
+    api_version: int
+    preset_schema_version: int
+    min_client_version: str
+    model_config = CAMEL_OUT_CONFIG
 
 
 class PresetReportIn(BaseModel):

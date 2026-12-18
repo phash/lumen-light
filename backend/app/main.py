@@ -11,7 +11,9 @@ from slowapi.middleware import SlowAPIMiddleware
 from app.body_limit import BodySizeLimitMiddleware
 from app.config import settings
 from app.database import engine
+from app import wire
 from app.rate_limit import limiter
+from app.schemas import MetaOut
 from app.routers import admin, auth, marketplace
 
 
@@ -85,6 +87,15 @@ app.include_router(
     marketplace.router, prefix="/api/v1/marketplace", tags=["marketplace"]
 )
 app.include_router(admin.router, prefix="/api/v1/admin", tags=["admin"])
+
+
+@app.get("/api/v1/meta", response_model=MetaOut, tags=["meta"])
+async def meta() -> MetaOut:
+    return MetaOut(
+        api_version=wire.API_VERSION,
+        preset_schema_version=wire.PRESET_SCHEMA_VERSION,
+        min_client_version=wire.MIN_CLIENT_VERSION,
+    )
 
 
 @app.get("/api/v1/health", tags=["meta"])

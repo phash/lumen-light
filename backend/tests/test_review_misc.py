@@ -23,6 +23,7 @@ async def test_rate_limit_feuert_bei_der_sechsten_meldung(client, user_a, monkey
         assert (await client.get("/api/v1/auth/me", headers=user_a["headers"])).status_code == 200
         codes = []
         # slowapi zaehlt Routen-Limits je URL (key_style "url"): dieselbe ID.
+        # (Nur Routen ohne scope=...; Download/Vorschau zaehlen je IP ueber alle IDs.)
         unknown = uuid4()
         for _ in range(6):
             r = await client.post(

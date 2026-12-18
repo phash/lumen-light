@@ -26,7 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app import keycloak_admin
 from app.config import settings
 from app.moderation import REPORT_AUTOHIDE_THRESHOLD
-from app.models import KeycloakDeletion, Preset, PresetReport
+from app.models import KeycloakDeletion, Preset, PresetDownload, PresetReport
 
 
 logger = logging.getLogger(__name__)
@@ -47,6 +47,7 @@ BATCH_SIZE = 500
 @dataclass
 class RetentionResult:
     reports_deleted: int
+    downloads_deleted: int = 0
 
 
 async def prune_retention(
@@ -77,9 +78,16 @@ async def prune_retention(
             PresetReport.preset_id.in_(prunable_presets),
         ).execution_options(synchronize_session="fetch")
     )
+    # Download-Dedupe-Zeilen brauchen nur den laufenden Tag (Salz lebt 26 h).
+    dl = await db.execute(
+        delete(PresetDownload).where(
+            PresetDownload.day < current.date() - timedelta(days=2)
+        )
+    )
     await db.commit()
     return RetentionResult(
         reports_deleted=int(rep.rowcount or 0),  # type: ignore[attr-defined]
+        downloads_deleted=int(dl.rowcount or 0),  # type: ignore[attr-defined]
     )
 
 
