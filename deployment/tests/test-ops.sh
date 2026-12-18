@@ -491,16 +491,26 @@ cat > "$T/rbin/docker" <<'EOF'
 [ "$1" = inspect ] || exit 2
 [ -n "${FAKE_NO_CONTAINER:-}" ] && exit 1
 printf '%s' "${FAKE_MOUNTS:-}"
+# Viel Ausgabe nach dem Treffer: ein frueh beendetes `grep -q` liesse docker
+# in SIGPIPE laufen (pipefail -> Pipeline gilt als fehlgeschlagen).
+[ -n "${FAKE_FLOOD:-}" ] && { printf '\n'; yes xxxxxxxx | head -n 200000; }
+exit 0
 EOF
 chmod +x "$T/rbin/docker"
 fake_compose() { echo "$*" >> "$T/compose.calls"; }
 : > "$T/compose.calls"
-PATH="$T/rbin:$PATH" FAKE_MOUNTS="volume tmpfs " redis_drop_volume_container lumen-redis fake_compose -p lumen >/dev/null
+PATH="$T/rbin:$PATH" FAKE_MOUNTS="volume tmpfs " redis_drop_volume_container lumen-redis lumen-redis fake_compose -p lumen >/dev/null
 eq "redis: Volume-Mount -> rm -sf lumen-redis" "$(cat "$T/compose.calls")" "-p lumen rm -sf lumen-redis"
 : > "$T/compose.calls"
-PATH="$T/rbin:$PATH" FAKE_MOUNTS="" redis_drop_volume_container lumen-redis fake_compose >/dev/null
+PATH="$T/rbin:$PATH" FAKE_MOUNTS="volume " redis_drop_volume_container smoke-lumen-redis lumen-redis fake_compose -p smoke >/dev/null
+eq "redis: Containername und Compose-Dienst getrennt" "$(cat "$T/compose.calls")" "-p smoke rm -sf lumen-redis"
+: > "$T/compose.calls"
+PATH="$T/rbin:$PATH" FAKE_MOUNTS="volume " FAKE_FLOOD=1 redis_drop_volume_container lumen-redis lumen-redis fake_compose >/dev/null
+eq "redis: Treffer auch bei langer Ausgabe (pipefail)" "$(cat "$T/compose.calls")" "rm -sf lumen-redis"
+: > "$T/compose.calls"
+PATH="$T/rbin:$PATH" FAKE_MOUNTS="" redis_drop_volume_container lumen-redis lumen-redis fake_compose >/dev/null
 eq "redis: ohne Volume kein rm" "$(cat "$T/compose.calls")" ""
-PATH="$T/rbin:$PATH" FAKE_NO_CONTAINER=1 redis_drop_volume_container lumen-redis fake_compose >/dev/null
+PATH="$T/rbin:$PATH" FAKE_NO_CONTAINER=1 redis_drop_volume_container lumen-redis lumen-redis fake_compose >/dev/null
 eq "redis: ohne Container kein rm" "$(cat "$T/compose.calls")" ""
 
 [ "$FAIL" = 0 ] && echo "ALLE TESTS OK" || { echo "TESTS FEHLGESCHLAGEN"; exit 1; }

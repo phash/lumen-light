@@ -99,7 +99,7 @@ Das `adjustments`-Feld speichert genau die Werte, die als Shader-Uniforms gesetz
 }
 ```
 
-**Wichtig:** Ablegen unter `backend/schemas/adjustments.schema.json` und in BEIDEN Welten konsumieren:
+**Wichtig:** Ablegen unter `schemas/adjustments.schema.json` und in BEIDEN Welten konsumieren:
 - Backend: Pydantic-Modell wird daraus generiert (siehe `backend/app/schemas.py`)
 - Frontend: TypeScript-Typen werden daraus generiert (`json-schema-to-typescript`)
 

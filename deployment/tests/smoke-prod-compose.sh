@@ -167,7 +167,7 @@ docker inspect -f '{{range .Mounts}}{{.Name}} {{end}}' "$P-lumen-redis" | grep -
 echo "--- redis, api, web"
 EX0=("${C[@]}" exec -T)
 # wie deploy.sh vor `up -d`
-redis_drop_volume_container "$P-lumen-redis" "${C[@]}" >/dev/null
+redis_drop_volume_container "$P-lumen-redis" lumen-redis "${C[@]}" >/dev/null
 "${C[@]}" up -d lumen-redis lumen-api lumen-web >"$T/up.log" 2>&1 \
   || { tail -30 "$T/up.log"; bad "up"; }
 healthy() {

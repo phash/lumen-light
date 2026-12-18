@@ -31,7 +31,7 @@ Messbare Qualitätsziele für Lumen · light. Jedes Ziel hat ein Akzeptanzkriter
 | Ziel | Akzeptanzkriterium | Messung |
 |---|---|---|
 | Test-Abdeckung Backend | ≥ 80 % Lines, jeder Endpoint hat mind. einen Test | `pytest --cov=app` |
-| Adjustment-Schema synchron | Pydantic-Modell und Frontend-Typen stammen beide aus `backend/schemas/adjustments.schema.json` (Single Source of Truth) | Schema-Test in CI vergleicht generierte Typen mit Quelle |
+| Adjustment-Schema synchron | Pydantic-Modell und Frontend-Typen stammen beide aus `schemas/adjustments.schema.json` (Single Source of Truth) | Schema-Test in CI vergleicht generierte Typen mit Quelle |
 | Kein `any` im Frontend-API-Client | TypeScript strict, keine `as any`-Casts auf API-Schnittstellen | `tsc --noEmit` in CI |
 
 ## Datenschutz

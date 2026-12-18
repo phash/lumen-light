@@ -238,8 +238,8 @@ services:
   lumen-web:
     <<: *hardening
     build:
-      # Repo-Root als Context: das Frontend importiert infra/lensfun/profiles.json
-      # (Geschwister-Verzeichnis) — siehe frontend/Dockerfile.
+      # Repo-Root als Context (Root-.dockerignore haelt ihn klein); das Image
+      # kopiert nur frontend/ — siehe frontend/Dockerfile.
       context: ..
       dockerfile: frontend/Dockerfile
     container_name: lumen-web

@@ -155,7 +155,7 @@ fn gruppen_wie_json() {
     // Gleiche Datei, die auch das Backend liest.
     let raw: Value = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../../backend/schemas/edit-groups.json"
+        "/../../../schemas/edit-groups.json"
     )))
     .expect("edit-groups.json");
     assert_eq!(got, raw);

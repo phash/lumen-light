@@ -70,10 +70,8 @@ fn meta(conn: &Connection, key: &str) -> Option<String> {
 
 /// Test-JSON `version: 2`: die Version-1-Datei plus ein neues Default.
 fn defaults_v2() -> DefaultPresets {
-    let mut v: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../backend/schemas/default-presets.json"
-    ))
-    .unwrap();
+    let mut v: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../schemas/default-presets.json")).unwrap();
     v["version"] = serde_json::json!(2);
     v["presets"]
         .as_array_mut()

@@ -21,9 +21,9 @@ Bausteinen in der [Bausteinsicht](05-bausteinsicht.md), Grenzwerte in
 | **Starlet** | Wavelet-Zerlegung (5 Stufen, horizontale und vertikale Pässe `denoise-h1..5`/`denoise-v1..5`, dann `denoise-compose`), auf der das Entrauschen in N5 beruht. Koeffizienten werden per Garrote-Schwelle gedämpft; die Faktoren je Stufe rechnet die CPU (`level_uniforms`). |
 | **Rauschmodell** | `NoiseModel` aus `estimate_noise(img, 2)`: Rauschhülle je Y/Cb/Cr in 8 Helligkeitsklassen. Erst aus dem Proxy, nach `Full` aus dem vollen Decode; das volle Modell ersetzt das Proxy-Modell, nie umgekehrt. |
 | **PV1 / PV2** | Prozessversion 1 und 2 der Tonstufe (Lightroom-Semantik). Edit-State ohne Version = 1, neue Bilder = 2. Der PV1-Block im WGSL ist als insta-Snapshot eingefroren. |
-| **Objektivprofil** | Linsenkorrektur (Verzeichnung, TCA = transversale chromatische Aberration, Vignette) aus 18 Profilen (`infra/lensfun/profiles.json`). Automatik nur für RAW-Quellen beim Öffnen. |
+| **Objektivprofil** | Linsenkorrektur (Verzeichnung, TCA = transversale chromatische Aberration, Vignette) aus 18 Profilen (`schemas/lensfun-profiles.json`). Automatik nur für RAW-Quellen beim Öffnen. |
 | **Edit-State** | Vollständiger Bearbeitungsstand eines Bildes (Regler, HSL, Kurve, Masken, Crop, Linse). Gleiches Wireformat wie das Web. |
-| **Gruppen (Schritte)** | 8 Gruppen `tone/color/hsl/curve/detail/masks/crop/lens` aus `backend/schemas/edit-groups.json`; steuern, welche Teile ein Preset anwendet. |
+| **Gruppen (Schritte)** | 8 Gruppen `tone/color/hsl/curve/detail/masks/crop/lens` aus `schemas/edit-groups.json`; steuern, welche Teile ein Preset anwendet. |
 
 ## Dateien und Speicherorte
 

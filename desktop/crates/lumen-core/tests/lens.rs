@@ -178,7 +178,7 @@ fn alle_profile_laden() {
     // Anzahl gegen die Datei selbst (Reihenfolge ist Semantik, first match wins).
     let raw: Value = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../../infra/lensfun/profiles.json"
+        "/../../../schemas/lensfun-profiles.json"
     )))
     .expect("profiles.json");
     assert_eq!(raw["version"], json!(1));

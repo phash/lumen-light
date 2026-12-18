@@ -1,6 +1,5 @@
 //! Lokale Presets (N7): Body-Format des Katalogs, die 20 Default-Presets aus
-//! `backend/schemas/default-presets.json` (Single Source, Backend-Sync-Test
-//! `backend/tests/test_default_presets_sync.py`), Profil-Stand fuer das
+//! `schemas/default-presets.json` (Single Source), Profil-Stand fuer das
 //! Anwenden, Namens-/Body-Pruefung und Dateiname fuer den YAML-Export.
 //!
 //! Werte-Pruefung wie `parse_profile_yaml` (gleiche `Validate`-Funktionen,
@@ -22,7 +21,7 @@ use crate::validate::Validate;
 /// Pydantic `PresetIn.name: max_length=80` (Zeichen = Codepunkte).
 pub const MAX_PRESET_NAME_CHARS: usize = 80;
 
-const DEFAULT_PRESETS_JSON: &str = include_str!("../../../../backend/schemas/default-presets.json");
+const DEFAULT_PRESETS_JSON: &str = include_str!("../../../../schemas/default-presets.json");
 
 /// Body eines Presets im Katalog: dasselbe Format wie YAML und Wire
 /// (`{adjustments, masks, geometry}`, camelCase). Unbekannte Felder (z. B.
@@ -150,7 +149,7 @@ pub fn default_presets() -> &'static DefaultPresets {
     static D: OnceLock<DefaultPresets> = OnceLock::new();
     D.get_or_init(|| {
         DefaultPresets::from_json(DEFAULT_PRESETS_JSON)
-            .unwrap_or_else(|e| panic!("backend/schemas/default-presets.json ungueltig: {e}"))
+            .unwrap_or_else(|e| panic!("schemas/default-presets.json ungueltig: {e}"))
     })
 }
 

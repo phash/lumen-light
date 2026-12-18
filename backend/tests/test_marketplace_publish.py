@@ -309,10 +309,7 @@ async def test_withdraw_nur_autor(client, user_a, user_b, db_session):
 async def test_groups_konstante_gleich_edit_groups_json():
     from app.schemas import KNOWN_GROUP_KEYS
 
-    # Bis Task 8 liegt die Datei noch unter backend/schemas/.
-    path = ROOT / "backend" / "schemas" / "edit-groups.json"
-    if not path.exists():
-        path = ROOT / "schemas" / "edit-groups.json"
+    path = ROOT / "schemas" / "edit-groups.json"
     keys = tuple(g["key"] for g in json.loads(path.read_text()))
     assert KNOWN_GROUP_KEYS == keys
     assert KNOWN_GROUP_KEYS == (

@@ -155,7 +155,8 @@ TS-Frontend.
 `lumen-core` portiert (kein I/O, kein GPU). Der TS-Code ist das Orakel: `pnpm vectors`
 erzeugt JSON-Vektoren aus den echten TS-Funktionen, je Modul prüft ein Rust-Test dagegen,
 `LUMEN_VECTORS_CHECK=1` scheitert bei Drift. Datendateien bleiben bis N9 an ihrem Ort
-(`backend/schemas/`, `infra/lensfun/`) und kommen per `include_str!` (Builder-Ruling 1).
+(`backend/schemas/`, `infra/lensfun/`) und kommen per `include_str!` (Builder-Ruling 1). Nachtrag N9:
+Dateien liegen jetzt in `schemas/`, das TS-Orakel ist entfernt, die Vektoren sind eingefroren.
 
 **Konsequenzen.**
 - Abweichungen fallen als Vektor-Fehler auf, nicht erst im Bild.

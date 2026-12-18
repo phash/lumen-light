@@ -1,12 +1,14 @@
 # Lumen · light
 
-Browser-RAW-Editor (Lightroom-Alternative). Selfhost auf IONOS-VPS,
-privat. FastAPI + React 19/WebGL2, Keycloak, Postgres, Garage S3.
+RAW-Entwickler (Lightroom-Alternative) als native Desktop-App (Rust, `desktop/`). Der Server
+(FastAPI + React 19, Keycloak, Postgres, Redis; Selfhost auf IONOS-VPS, privat) betreibt seit N9 nur noch
+den Preset-Marketplace und die App-Download-Seite. Web-Editor, Web-Bibliothek, Upload, Garage-S3 und
+Feedback sind mit N9 entfernt.
 
 ## Stack hochfahren
 
 ```bash
-# 1. Postgres + Keycloak 26.8 + Garage-S3 (Ports nur auf 127.0.0.1)
+# 1. Postgres + Keycloak 26.8 (Ports nur auf 127.0.0.1)
 docker compose -f deployment/docker-compose.dev.yml up -d
 # Wartet bis Keycloak ready
 until curl -fs http://localhost:19000/health/ready >/dev/null; do sleep 2; done
@@ -19,10 +21,6 @@ cd backend && DATABASE_URL="postgresql+asyncpg://lumen:lumen@localhost:5433/lume
 DATABASE_URL="postgresql+asyncpg://lumen:lumen@localhost:5433/lumen" \
 KEYCLOAK_ISSUER="http://localhost:18080/realms/lumen" \
 KEYCLOAK_AUDIENCE="lumen-api" \
-GARAGE_S3_ENDPOINT="http://localhost:9000" GARAGE_S3_REGION="garage" \
-GARAGE_S3_BUCKET="lumen-images" \
-GARAGE_S3_ACCESS_KEY_ID="GKde7000000000000000000001" \
-GARAGE_S3_SECRET_ACCESS_KEY="de70000000000000000000000000000000000000000000000000000000000001" \
 CORS_ORIGIN="http://localhost:5173" \
 .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000
 
@@ -51,7 +49,7 @@ Login mit `manuel@local.test` / `lumen` — der Realm hat
 ## Tests
 
 ```bash
-# Backend (testcontainers für PG + Garage + Keycloak 26.8 — Docker muss laufen)
+# Backend (testcontainers für PG + Keycloak 26.8 — Docker muss laufen)
 cd backend && .venv/bin/pytest -q
 
 # Frontend Unit/Component
@@ -71,15 +69,18 @@ gesetzt — pytest läuft sonst gegen 429er.
 ## Architektur
 
 - **backend/** — FastAPI, async SQLAlchemy 2 + asyncpg, Alembic. Auth
-  via Keycloak-JWT (Whitelist `RS256`). S3 via boto3. Pre-Signed POSTs
-  für Bild-Uploads (Pixel laufen NICHT durch FastAPI). Rate-Limit via
-  slowapi (`@limiter.limit`).
-- **frontend/** — React 19 + Vite 8 + TypeScript strict +
-  noUncheckedIndexedAccess. WebGL2-Pipeline in einem Fragment-Shader
-  mit Uniform-Arrays für Multi-Mask. Zustand 5 für State.
-  react-oidc-context für OIDC.
-- **deployment/** — `docker-compose.dev.yml` (PG + KC + Garage-S3 + garage_init/aws-cli-Init fuer Bucket/CORS),
-  `docker-compose.prod.yml` (db + api + web hinter Caddy-Proxy auf VPS).
+  via Keycloak-JWT (Whitelist `RS256`). Nur noch Marketplace (lesen, herunterladen,
+  veroeffentlichen aus der App, zurueckziehen, melden), Konto, Admin und `GET /api/v1/meta`.
+  Vorschaubilder liegen in Postgres (`preset_previews`). Rate-Limit via slowapi (`@limiter.limit`).
+- **frontend/** — React 19 + Vite 8 + TypeScript strict + noUncheckedIndexedAccess,
+  react-oidc-context. Marketplace lesen (YAML-Download), Download-Seite der App, Konto, Admin.
+  Kein Editor, keine Bibliothek, kein WebGL mehr (N9).
+- **schemas/** — Single Source an der Repo-Wurzel (seit N9): `edit-groups.json`,
+  `adjustments.schema.json`, `default-presets.json`, `lensfun-profiles.json` (per `include_str!` in
+  `lumen-core`, Backend-Tests lesen sie aus dem Repo), `preset-wire.json` + `fixtures/marketplace/`
+  (Wire-Vertrag Server <-> App), `lumen-sidecar.schema.json`, `lumen-plugin.schema.json`.
+- **deployment/** — `docker-compose.dev.yml` (PG + KC),
+  `docker-compose.prod.yml` (db + redis + keycloak + api + web hinter Caddy-Proxy auf VPS).
 - **docs/** — `01-konzept.md` bis `08-risiken-offene-fragen.md`,
   `06-roadmap.md` zeigt Iterationsstand.
 - **docs/superpowers/specs/** — pro Iteration eine Spec.
@@ -89,52 +90,30 @@ gesetzt — pytest läuft sonst gegen 429er.
 
 | Pfad | Inhalt |
 |------|--------|
-| `backend/app/auth.py` | JWT-Verify (PyJWT, RS256-Whitelist), JIT-User-Provisioning + 20 Default-Presets (4 Looks + 6 Genre + 10 Motiv: Macro/Astro/Food/Hochzeit/Innen/Konzert/Strand/Schnee/Herbst/Architektur). `current_admin`-Dep prueft Realm-Role `admin`. |
+| `backend/app/auth.py` | JWT-Verify (PyJWT, RS256-Whitelist), JIT-User-Provisioning (legt seit N9 keine Presets mehr an). `current_admin`-Dep prueft Realm-Role `admin`. |
 | `backend/app/schemas.py` | Adjustments, Mask-Discriminated-Union (`MAX_LINEAR_MASKS=4`, `MAX_RADIAL_MASKS=4`), `extra="forbid"`. `CAMEL_BASE_CONFIG`/`CAMEL_OUT_CONFIG` mit `serialize_by_alias=True` → Wire-Keys camelCase, Eingang akzeptiert beide via `populate_by_name=True`. |
 | `backend/app/rate_limit.py` | slowapi-Limiter (SHA-256-Token-Hash-Key, IP-Fallback). `LUMEN_RATELIMIT_STORAGE` ueber env auf Redis-URI fuer Multi-Worker-Setups |
-| `backend/alembic/versions/` | 001_initial → 002_keycloak → 003_images → 004_preset_masks → 005_marketplace → 006_preset_reports_set_null → 007_admin_feedback → 008_image_edits (C1: `image_edits`-Tabelle, Edit-State pro Bild als JSONB) → 009_preset_geometry (nullable `geometry` JSONB auf `presets`) → 010_purges_tombstones (`storage_purges`: Janitor-Retry fehlgeschlagener S3-Prefix-Purges aus DELETE /me; `account_tombstones`: SHA-256(sub)+deleted_at gegen JIT-Wiederbelebung) → 011_review_2026_11 (`presets.preview_key`, `preset_applies` fuer Apply-Dedupe pro User/Tag, `storage_purges.not_before`) → 012_review_2026_11_r2 (`keycloak_deletions`-Retry-Tabelle, `users.publish_blocked_until`, Index `preset_applies(preset_id)`) → 013_h2a_thumbnails (`images.thumb_key`/`images.preview_key`, nullable) → 014_h2b_ratings (`images.rating` 0..5, `images.color_label` red/yellow/green/blue/purple\|NULL, `images.flag` none/pick/reject, Index `(user_id, rating)`) → 015_edit_revisions (`image_edits.revision`) → 016_review_2026_11_r3 (`users.email` ohne Unique = nur Spiegel; `users.publish_block_floor` = Sperr-Untergrenze nach Loeschen eines auto-versteckten Presets) |
-| `backend/schemas/edit-groups.json` | Single Source fuer das Gruppen->Feld-Mapping (8 Gruppen: tone/color/hsl/curve/detail/masks/crop/lens). Backend liest zur Laufzeit, Frontend importiert beim Build (Vite-Repo-Root-Context). |
-| `backend/app/profile_groups.py` | Laedt die JSON, stellt `GROUPS`, `KNOWN_GROUP_KEYS`, `merge_edit_state(...)` bereit. Batch-Apply-Endpoint nutzt `merge_edit_state` fuer nicht-destruktiven Merge. |
-| `frontend/src/editor/profileGroups.ts` | Importiert `backend/schemas/edit-groups.json`, exportiert `GROUPS`, `defaultEnabledGroups()`, `mergeGroups(base, profile, enabled)`. Gleicher Repo-Root-Build-Context wie `lensProfile.ts`. |
-| `frontend/src/editor/profileYaml.ts` | `serializeProfileYaml` / `parseProfileYaml` (yaml-npm). YAML-Format-Version 1 (`lumenProfile: 1`). Import schickt geparste Struktur an `POST /presets` — Pydantic validiert. |
-| `frontend/src/editor/StepCheckboxes.tsx` | Geteilte Schritt-Checkbox-Gruppe (8 Gruppen, crop/lens default aus mit bildspezifisch-Hinweis). Genutzt in PresetDialog + BatchApplyModal. |
-| `frontend/src/library/` | H2b-Lighttable: `LibraryGrid.tsx` (Raster, Roving-Tabindex, Erweiterungspunkt `onTileKey` fuer H2c), `MetaControls.tsx` (Sterne/Farblabel/Markierung, auch Batch), `FilterBar.tsx` (serverseitige Filter + Raster/Liste-Umschalter), `meta.ts` (Labels, Ansagetexte, `nextGridIndex`), `viewPrefs.ts` (Ansicht, Modul-Cache), `ImageThumb.tsx`, `ImageActions.tsx` (Lupe/Editor/Loeschen, testids in beiden Ansichten gleich). H2c: `Loupe.tsx` (Vollbild-Dialog, Blaettern, Auto-Weiter), `CompareView.tsx` (2 Bilder), `PreviewImage.tsx` (previewUrl → thumbUrl → Hinweis), `libraryKeys.ts` (Lightroom-Tasten als reine Funktion + `isShortcutBlocked`). H2d: `LibraryList.tsx` (Listenansicht, Zeilen fokussierbar), `LoupeZoom.tsx` + `zoom.ts` (1:1-Zoom der Lupe), `filterUrl.ts` (Filter <-> URL). Optimistische Updates + Rollback und Tasten-Dispatch (`onTileKey`) in `pages/Library.tsx`. |
-| `frontend/src/pages/BatchApplyModal.tsx` | Library-Batch-Modal: Preset-Auswahl + StepCheckboxes + `POST /presets/{id}/apply` → `onApplied(applied, total)`. Triggerbar per `batch-apply-open`-Button wenn ≥1 Bild selektiert. |
-| `backend/app/routers/admin.py` | Admin-Endpoints (Users-Liste/Disable, Stats, Feedback-Inbox + PATCH). Gating via `current_admin` Dep |
-| `backend/app/routers/feedback.py` | User-Feedback-Submit. Honeypot `website` (silent drop), Rate-Limit 5/h |
+| `backend/alembic/versions/` | 001_initial → 002_keycloak → 003_images → 004_preset_masks → 005_marketplace → 006_preset_reports_set_null → 007_admin_feedback → 008_image_edits (C1: `image_edits`-Tabelle, Edit-State pro Bild als JSONB) → 009_preset_geometry (nullable `geometry` JSONB auf `presets`) → 010_purges_tombstones (`storage_purges`: Janitor-Retry fehlgeschlagener S3-Prefix-Purges aus DELETE /me; `account_tombstones`: SHA-256(sub)+deleted_at gegen JIT-Wiederbelebung) → 011_review_2026_11 (`presets.preview_key`, `preset_applies` fuer Apply-Dedupe pro User/Tag, `storage_purges.not_before`) → 012_review_2026_11_r2 (`keycloak_deletions`-Retry-Tabelle, `users.publish_blocked_until`, Index `preset_applies(preset_id)`) → 013_h2a_thumbnails (`images.thumb_key`/`images.preview_key`, nullable) → 014_h2b_ratings (`images.rating` 0..5, `images.color_label` red/yellow/green/blue/purple\|NULL, `images.flag` none/pick/reject, Index `(user_id, rating)`) → 015_edit_revisions (`image_edits.revision`) → 016_review_2026_11_r3 (`users.email` ohne Unique = nur Spiegel; `users.publish_block_floor` = Sperr-Untergrenze nach Loeschen eines auto-versteckten Presets) → 017_desktop_split (N9, nicht umkehrbar: Bild-/Edit-/Feedback-Tabellen weg, alle Presets geloescht, `presets.status` public/hidden/withdrawn + `body` JSONB + `schema_version`, `preset_previews`, `preset_downloads`) |
+| `schemas/edit-groups.json` | Single Source fuer das Gruppen->Feld-Mapping (8 Gruppen: tone/color/hsl/curve/detail/masks/crop/lens). `lumen-core` bettet sie ein; das Backend fuehrt nur die Konstante `KNOWN_GROUP_KEYS` (`app/schemas.py`, Test haelt Gleichstand), Image braucht die Datei nicht. |
+| `schemas/preset-wire.json` + `schemas/fixtures/marketplace/` | Wire-Vertrag Marketplace (`presetSchemaVersion`, `apiVersion`, Beispielantworten). pytest prueft Server-Antworten dagegen, Rust deserialisiert sie. |
+| `backend/app/previews.py` + `image_decode.py` | Preset-Vorschau: JPEG aus der App, Neu-Kodieren nur im Subprozess (max 1600 px, ohne Metadaten), Ergebnis in `preset_previews` |
+| `frontend/src/marketplace/` | `profileYaml.ts` (YAML `lumenProfile: 1` schreiben, Test gegen Desktop-Vektor `profile_yaml.json`), `downloadYaml.ts`, `genre.ts`, `previewUrl.ts` |
+| `frontend/src/pages/Download.tsx` + `src/download/releases.ts` | Download-Seite der App (`/downloads/releases.json`, Format bindend fuer N10) |
+| `backend/app/routers/admin.py` | Admin-Endpoints (Users-Liste/Disable, Stats, gemeldete Presets). Gating via `current_admin` Dep |
 | `frontend/src/auth/useIsAdmin.ts` | Decodet `auth.user.access_token` (KC schreibt `realm_access`/`resource_access` nur dort, nicht ins ID-Token); ID-Token-Profile als Fallback. `RequireAdmin` schuetzt `/admin`. |
-| `frontend/src/onboarding/{state,steps,OnboardingTour}.tsx` | 9-Schritt-Tour (Welcome → Bild → Auto-Ton → Slider → Bypass → Crop → Preset → Export → Done). Spotlight-Overlay + Tooltip mit Wait-Gate (`waitForTestId`). Persistenz in localStorage (`lumen.onboarding.v1`); Auto-Trigger im Editor, Restart aus Account. Parent-Unmount via `{open && <Tour/>}` statt `open`-Prop. |
-| `frontend/src/pages/Admin.tsx` | Tabs Users + Feedback, Stats-Strip oben |
-| `frontend/src/components/FeedbackDialog.tsx` | Header-Button-getriggert, Honeypot a11y/visuell versteckt |
+| `frontend/src/pages/Admin.tsx` | Tabs Users + Meldungen, Stats-Strip oben |
 | `frontend/e2e/{auth,keycloak,api}-helper.ts` | E2E-Helpers: `loginAsNewUser`, `assignAdminRole`, `apiTokenFor` (ROPC), `seedPublishedPreset`. **Auth-Tests brauchen `await context.clearCookies()` in `beforeEach`** — KC-Session leakt sonst zwischen Tests. Realm-Roles VOR erstem Login zuweisen (Token-Roles-Liste ist fix bis Cookie-Clear + Re-Login). |
-| `backend/app/routers/marketplace.py` | F1: 7 Endpunkte (list, detail, apply, fork, report, profile, published-presets), Atomic-Increment, Auto-Hide bei 3 Reports, Cursor-Validation MAX_CURSOR_OFFSET=10000 |
+| `backend/app/routers/marketplace.py` | N9: Liste, Detail, `preview.jpg`, `download` (Zaehler je Tages-Client-Hash), Veroeffentlichen (App), Melden, Zurueckziehen; Auto-Hide bei 3 Reports, Cursor-Validation MAX_CURSOR_OFFSET=10000 |
 | `infra/keycloak/lumen-realm.json` | Dev-Realm: ROPC + verifyEmail off (Tests). Prod nutzt `lumen-realm.prod.json` (gehaertet) |
 | `infra/caddy/lumen.caddyfile` | Prod-Snippet: CSP, HSTS-preload, Permissions-Policy, /docs Block |
-| `frontend/src/editor/shaders.ts` | Fragment-Shader mit `MAX_LINEAR_MASKS = 4` und `MAX_RADIAL_MASKS = 4` (Schema-Sync-Test prüft) |
-| `frontend/src/editor/store.ts` | Zustand-Store inkl. Undo/Redo (history-Snapshot debounced 250ms) |
-| `frontend/src/editor/mask.ts` | Linear-/Radial-Typen, Limits-Konstanten — Single Source |
-| `frontend/src/editor/Canvas.tsx` | Renderer-Mount, `takeBypassSnapshot()` für Compare-Split, `exportFullResCanvas()` für Full-Res-Export (C2, offscreen-Renderer auf Original-Quelle). `loadFile()` liefert Natural-Dims zurück |
-| `backend/app/routers/images.py` | Upload (init/confirm mit Magic-Byte-Check)/list/url/delete + `GET`/`PUT /{id}/edit` (C1: Edit-State, Ownership übers Bild, Upsert). Blockierendes boto3 via `run_in_threadpool` |
-| `frontend/src/editor/rawPixels.ts` + `float16.ts` | H1b: `Rgb16Image` (16-bit-RAW-Quelle), CPU-Box-Verkleinerung, `chooseRawBitDepth` (`deviceMemory` < 4 → 8 bit), unorm16→Half-LUT. Upload in `webgl.ts:uploadRgb16Texture` (RGB16F in Streifen, Rueckfall RGB8). |
-| `frontend/src/editor/lensProfile.ts` | 18 Lens-Profile aus `infra/lensfun/profiles.json` |
-| `frontend/src/editor/EditorToolbar.tsx` | Untere Action-Bar (Bypass/Crop/Auto-Tone/Auto-WB/Compare/WB-Picker/Zoom/Undo/Redo + Mask + Help/Presets/Marketplace/Export) |
-| `frontend/src/editor/EditorBanners.tsx` | 4 absolute Banners: Fehler, Decoding, Smart-Suggestion, Camera-Info |
-| `frontend/src/editor/EditorOverlayCanvas.tsx` | Canvas + Pan/Zoom-Transform + 4 Overlays (Crop/Linear/Radial/Compare-Split) |
-| `frontend/src/editor/HslPanel.tsx` | E1: 3 Achsen-Tabs (Hue/Sat/Lum) × 8 Farbkanal-Slider |
-| `frontend/src/editor/ToneCurvePanel.tsx` | E2: SVG-200x200 Spline-Editor mit Drag-Punkten |
-| `frontend/src/editor/toneCurve.ts` | Monotone Cubic Hermite + 256-Eintrag-LUT, Tangenten-Cache via WeakMap |
-| `frontend/src/editor/autoStraighten.ts` | E5: Sobel + Hough-Voting fuer Tilt-Korrektur |
-| `frontend/src/editor/faceDetector.ts` | E4: Lazy-loadende TF.js Face-Detection mit Consent-Gate |
-| `frontend/src/editor/consent.ts` | DSGVO Consent-Toggles (Modul-Cache + localStorage) |
-| `frontend/src/pages/Marketplace.tsx` | F1: Public-Preset-Browser mit Filter/Sort/Pagination + Detail-Modal |
-| `frontend/src/pages/Editor.tsx` | Orchestrator, ~640 Zeilen. Sidebar/Toolbar/Banners/OverlayCanvas extrahiert |
+| `frontend/src/pages/Marketplace.tsx` | Public-Preset-Browser mit Filter/Sort/Pagination + Detail-Modal, YAML-Download |
 | `desktop/crates/lumen-catalog/src/` | N6-Katalog: `db.rs` (Oeffnen, Sperre, Migration, Sicherung), `catalog.rs` (Handle, `poll`), `writer.rs`/`reader.rs` (Threads), `query.rs` (Abfragen = Web-API-Semantik), `import.rs`/`walk.rs`/`jobs.rs` (Referenz-Import, Job-Pool), `card.rs`/`card_import.rs` (Karte, Kamera-Import), `volumes.rs` (online/offline), `watch.rs`/`reconcile.rs`, `sidecar_sync.rs`/`own_writes.rs`/`pending.rs`, `xmp.rs`, `thumbs.rs` (`thumbs.sqlite`) |
 | `desktop/app/lumen/src/catalog_bridge.rs` + `catalog_bridge/` | `CatalogPort` (App ↔ Katalog, Fake in `tests/common/fake_catalog.rs`), `RowCache`, Textur-LRU, `lumen-thumb-io` |
 | `desktop/app/lumen/src/library/` | N6-Bibliothek: Raster/Liste (virtualisiert, Roving-Fokus, Scroll-Anker), Kachel-Widgets, Filter-/Quellen-/Stapel-/Jobleiste, Kamera-Import-Dialog, Entfernen |
 | `desktop/tools/bench/src/catalog.rs` | `lumen-bench catalog` (G1–G10), Gate-Grenzen in `gate.rs` |
 | `desktop/crates/lumen-core/src/library/{loupe,compare}.rs` | N7: `LoupeState` (Blaettern, Listenaenderung, Auto-Weiter, Ansagen), `compare_pair` |
 | `desktop/crates/lumen-core/src/editor/{view_window,defaults}.rs` | N7: Zoom-Kachelplan `zoom_tile_plan` (Deckel 12/6 MP), `default_edit_state`/`batch_base_without_edit(is_raw, …)` |
-| `desktop/crates/lumen-core/src/{presets,batch}.rs` | N7: Default-Presets aus `backend/schemas/default-presets.json`, `PresetBody`, Namensregeln; `batch_states` (Merge, Validierung ohne Klemmen) |
+| `desktop/crates/lumen-core/src/{presets,batch}.rs` | N7: Default-Presets aus `schemas/default-presets.json`, `PresetBody`, Namensregeln; `batch_states` (Merge, Validierung ohne Klemmen) |
 | `desktop/crates/lumen-gpu/src/{sharpness,sharpness_overlay,half}.rs` + `shaders/sharpness_overlay.wgsl` | N7: Schaerfemessung (CPU, lineares Y), Overlay-Pass `sharpness-overlay`, F16C-Upload unorm16 -> Half |
 | `desktop/crates/lumen-catalog/src/{presets,batch,edits}.rs` + `migrations/002_presets.sql` | N7: Presets/Seeding/Tombstones, Batch-Transaktion + Rueckgaengig, Edits mit Revision |
 | `desktop/app/lumen/src/loupe/` | N7: Lupe (`app.rs` Verdrahtung, `open.rs` Thread `lumen-loupe-open`, `prep.rs` `lumen-loupe-prep`/`-sharp`, `prefetch.rs`, `zoom.rs`, `sharpness.rs`, `ui.rs`), Vergleich (`compare.rs`, `compare_app.rs`) |
@@ -146,7 +125,7 @@ gesetzt — pytest läuft sonst gegen 429er.
 Native App in `desktop/` (Cargo-Workspace, Rust 1.100.0 via `rust-toolchain.toml`, Versionen `=x.y.z`
 gepinnt). Crates: `libraw-sys` (LibRaw 0.22.3 statisch, LGPL-2.1 oder CDDL), `lumen-raw` (Decode in Stufen,
 `box_downscale`), `lumen-gpu` (wgpu 30, WGSL-Port aus `shaders.ts`), `lumen-core` (reine Editor- und
-Bibliothekslogik aus `frontend/src/{editor,library}`, kein I/O, kein GPU), `lumen-sidecar` (`.lumen`-Format,
+Bibliothekslogik, portiert aus dem frueheren Web-Code, kein I/O, kein GPU), `lumen-sidecar` (`.lumen`-Format,
 atomares Schreiben, Ausweichordner, `app_dirs`), `lumen-catalog` (N6: SQLite-Katalog, Import, Kamera-Import,
 Watcher, XMP, Vorschaubild-Cache; nie an `lumen-gpu`/egui), `tools/bench` (`lumen-bench`, N6 zusaetzlich
 `lumen-bench catalog`), App `app/lumen` (eframe/egui 0.37, N3-Editor + N4 Geometrie/Masken + N5 Detail +
@@ -194,19 +173,16 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   selben Ordner starten, danach `ln -sfn /srv/tbdata/archive/work/lumen-raw-samples
   ~/work/<P>/tests-fixtures/raw-samples`. Aus einem Git-Worktree kann Mammouth kein `git diff` (`.git`
   zeigt auf CachyTop): Diff als ungetrackte Datei mitgeben und `mm-zweit ask` nutzen.
-- **`lumen-core` (N1)**: ein Modul pro TS-Modul; der TS-Code ist das Orakel. `frontend/scripts/vectors/<modul>.ts`
-  ruft die echten TS-Funktionen auf und schreibt `desktop/crates/lumen-core/tests/fixtures/<modul>.json`
-  (`cd frontend && pnpm vectors`, vitest-Runner `vitest.vectors.config.ts`); `LUMEN_VECTORS_CHECK=1 pnpm vectors`
-  vergleicht nur und scheitert bei Drift (laeuft in `ci.sh`, Toleranz 1e-14 relativ wegen libm-ulp zwischen
-  Node-Builds; PNG-Beilagen pixelgenau). Je Modul ein Rust-Test `tests/<modul>.rs`, `NaN`/`Infinity`/`-0`
-  als Strings (`common::num`). TS-Logik aendern = Vektoren neu schreiben (auf testbox, sonst libm-Drift) +
-  Rust nachziehen. Fixture-Budget 2 MiB als Test (`tests/fixture_budget.rs`, aktuell fast voll: neue Vektoren
-  erst andere Fixtures verkleinern). JS-Zahlensemantik nur ueber `lumen_core::js` (`max`/`min`/`round`/
+- **`lumen-core` (N1)**: ein Modul pro frueherem TS-Modul. **Seit N9 ist der Rust-Code die Wahrheit**: das
+  TS-Orakel (`frontend/src/editor`, `frontend/scripts/vectors`, `pnpm vectors`) ist mit dem Web-Editor entfernt,
+  die Referenzvektoren `desktop/crates/lumen-core/tests/fixtures/<modul>.json` sind eingefroren (nicht neu
+  schreiben, nicht loeschen); neue Logik bekommt Rust-Tests statt Vektoren. Je Modul ein Rust-Test
+  `tests/<modul>.rs`, `NaN`/`Infinity`/`-0` als Strings (`common::num`). Fixture-Budget 2 MiB als Test
+  (`tests/fixture_budget.rs`, bleibt). JS-Zahlensemantik nur ueber `lumen_core::js` (`max`/`min`/`round`/
   `to_fixed`/`fmt_number`), nie `f64::max`. `profile_yaml.rust-out.json` per `LUMEN_BLESS=1 cargo test -p
-  lumen-core --test profile_yaml`. Datenquellen per `include_str!` von ihrem heutigen Ort (Builder-Ruling 1):
-  `backend/schemas/edit-groups.json`, `backend/schemas/adjustments.schema.json` (Schema-Sync-Test),
-  `infra/lensfun/profiles.json` — sie wandern erst mit der Web-Abschaltung (N9) nach `schemas/`.
-  Kein Editor-Store und kein Lighttable-Reducer in N1 (kommen mit N3 bzw. N7). Plan + Rulings:
+  lumen-core --test profile_yaml`. Datenquellen per `include_str!` aus `schemas/` an der Repo-Wurzel:
+  `edit-groups.json`, `adjustments.schema.json` (Schema-Sync-Test), `default-presets.json`,
+  `lensfun-profiles.json`. Plan + Rulings:
   `docs/superpowers/plans/2026-11-28-n1-lumen-core.md`, Bestandsaufnahme `...-n1-core-inventory.md`.
 - **CI**: `make -C desktop ci` (fmt --check, clippy -D warnings, test, deny). Root-`ci.sh` = Desktop +
   Frontend + Backend-Gates (Pruefschritt fuer tb-ci). Nur auf testbox ueber tb-run:
@@ -248,11 +224,9 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   sonst Rueckfall `Drag` -> `Full`); `drag_denoise` wird mit jeder Geste zurueckgesetzt (Griffe, Kurve).
   Banner „ausstehende Stufen“ gibt es nicht mehr.
   **Neue Felder** `noiseReductionColor` (0), `noiseReductionDetail` (0,5), `noiseReduction` = Luminanz:
-  optional mit Default in lumen-core, TS-Wire-Typ, Backend-Schema/Pydantic. `AdjustmentKey::ALL`/
-  `ADJUSTMENTS` bleiben die 14 Web-Regler, `AdjustmentKey::DESKTOP` (2) / `EVERY` (16) /
-  `DESKTOP_ADJUSTMENTS` (TS ebenso). **`webgl.ts` und `EditorSidebar.tsx` iterieren nur `ADJUSTMENTS`**
-  (sonst wirft `webgl.ts` in Prod „Uniform … nicht gefunden“). Fehlendes Feld = Standard in
-  `apply_adjustments`, TS `mergeGroups`, Python `merge_edit_state`.
+  optional mit Default in lumen-core und Backend-Schema/Pydantic. `AdjustmentKey::ALL`/
+  `ADJUSTMENTS` bleiben die 14 frueheren Web-Regler, `AdjustmentKey::DESKTOP` (2) / `EVERY` (16).
+  Fehlendes Feld = Standard in `apply_adjustments`.
 - **Katalog `lumen-catalog` (N6)**: `data_dir()/catalog.sqlite` + exklusive Sperre `catalog.lock` (zweite Instanz
   = Fehlerseite) + `backups/catalog-v{alt}-{JJJJMMTT-hhmmss}.sqlite` (letzte 3). Schema 001, `KNOWN_VERSION` 1,
   `application_id` 0x4C554D4E (fremde Datei wird nie angefasst), WAL/`synchronous=NORMAL`/`foreign_keys`, keine
@@ -389,9 +363,9 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   Abschnitte Bibliothek/Vergleich/Editor (`shortcut-section-*`).
   **Presets**: Migration `002_presets.sql` (`KNOWN_VERSION` 2: `presets` mit AUTOINCREMENT wie A66, `builtin_key`,
   `preset_builtin_tombstones`, `batch_undo` (eine Zeile), `batch_undo_items` mit `prev_hash`/`new_sidecar_sha256` als
-  `BLOB(32)`, `pending_deletes` = nach Rueckgaengig zu loeschende Batch-`.lumen`). Defaults aus `backend/schemas/default-presets.json` (`include_str!` in `lumen_core::presets`,
-  `default_presets() -> &'static DefaultPresets { version, presets }`, Ruling 14; Werte = `auth.py`, Sync-Test
-  `backend/tests/test_default_presets_sync.py`, `auth.py` unveraendert). Seeding im Writer beim Oeffnen nur fuer neue
+  `BLOB(32)`, `pending_deletes` = nach Rueckgaengig zu loeschende Batch-`.lumen`). Defaults aus `schemas/default-presets.json` (`include_str!` in `lumen_core::presets`,
+  `default_presets() -> &'static DefaultPresets { version, presets }`, Ruling 14; der Server legt seit N9 keine
+  Default-Presets mehr an, die Datei ist nur noch Desktop-Quelle). Seeding im Writer beim Oeffnen nur fuer neue
   `versionAdded` (`catalog_meta.presets.defaults_version`), geloeschte Defaults per Tombstone nie wieder, geaenderte nie
   ueberschrieben, Namenskonflikt „<Name> (Lumen)“. Body-Zustand `Ok`/`Damaged`/`Newer`; beschaedigte Zeilen nur
   Loeschen und YAML-Export (Rohtext, zum Retten). Dialog `ui/preset_dialog.rs` (Taste `P` im Editor), Schritt-
@@ -404,8 +378,9 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   loescht in derselben Tx `batch_undo_items` des Bildes). Status laeuft auf dem Writer (`batch_undo_status`, Ruling 18).
   `PendingWrites` traegt die Revision, `sidecar_written(id, revision, sig, saved_at)`; veraltete Datei ->
   `SidecarObsolete { id, photo, sha256 }`, App loescht nur bei gleicher SHA-256 (Ruling 10). Editor-Autosave mit
-  Revision (`upsert_edit` -> `EditStored`/`EditConflict`; Katalog gewinnt, eigener Stand als Undo-Schritt). Server-
-  Vertrag: 12 Endpoint-Faelle `backend/tests/test_batch_vectors.py` (Drift-Gate gegen `lumen-catalog/tests/fixtures/batch_vectors.json`, neu schreiben per `LUMEN_WRITE_BATCH_VECTORS=<pfad>`).
+  Revision (`upsert_edit` -> `EditStored`/`EditConflict`; Katalog gewinnt, eigener Stand als Undo-Schritt). Die
+  Batch-Vektoren `lumen-catalog/tests/fixtures/batch_vectors.json` stammen aus dem frueheren Server-Endpoint
+  (mit N9 entfernt) und sind eingefroren.
   **Speicher** (`lumen_raw::alloc`): `configure()` setzt die glibc-mmap-Schwelle fest auf 16 MiB (nur glibc, erste Zeile in
   `main` von App **und** `lumen-bench`, gleiche Konfiguration fuer Gates und Auslieferung), `trim()` (`malloc_trim(0)`)
   nach jedem vollen Decode und beim Schliessen von Lupe/Vergleich. **Upload**: unorm16 -> Half per F16C
@@ -458,8 +433,8 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   Temp-Ordner, Referenz-Import, Karte, Kamera-Import, Duplikate, Bewertung, XMP, `watcher_start_ms` ueber
   `LUMEN_SELFTEST_WATCH`). Echte App mit Testkatalog: `LUMEN_DATA_DIR`/`LUMEN_CACHE_DIR` auf frische Ordner,
   sonst oeffnet `lumen` den Nutzerkatalog.
-- **Goldens** = Look-Referenz aus dem WebGL-Renderer: `frontend/golden/` + `cd frontend && pnpm golden`
-  (Playwright/SwiftShader, deterministisch) schreibt `tests-fixtures/goldens/<fixture>/{source.rgb16,
+- **Goldens** = Look-Referenz aus dem frueheren WebGL-Renderer, seit N9 eingefroren (Generator `frontend/golden/`
+  mit dem Web-Editor entfernt; nicht neu schreiben): `tests-fixtures/goldens/<fixture>/{source.rgb16,
   source.json,<set>.png}` + `sets.json`. Ruling R7: alle 23 Sets nur fuer Nikon_D7100 und
   Nikon_1_S2_portrait, sonst nur neutral-pv2/neutral-pv1/combo-pv2. Toleranz max 2/255.
   `lumen-gpu/tests/goldens.rs` prueft die Sets aus expliziten Listen (`UMSETZBAR_N2` … `UMSETZBAR_N5`,
@@ -640,88 +615,39 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
 
 ## Gotchas
 
-- **Schema-Drift**: `MAX_LINEAR_MASKS=4`, `MAX_RADIAL_MASKS=4`,
-  `HSL_CHANNELS=8`, `DISTORTION_GAIN`, `VIGNETTE_GAIN` leben in
-  TS-Modulen UND als GLSL-Literal. Sync-Test in
-  `frontend/tests/shader-limits-sync.test.ts`.
+- **Entfernt in N9** (Gotchas dazu gestrichen): Web-Editor (WebGL/GLSL, Store, Canvas, Masken-Overlays,
+  libraw-wasm, Face-Detection/Mediapipe, Histogramm, Autosave, Edit-Revisionen), Web-Bibliothek (H2 Lighttable,
+  Einzeltasten, Filter-URL), Upload/Pre-Signed-POST/Garage-S3 und Kontingente fuer Bilder, Batch-Apply/Fork,
+  JIT-Default-Presets, Onboarding-Tour, Feedback. Wissen dazu steht in den Specs/Plaenen der Phasen C–H und im
+  Git-Verlauf; die Desktop-Gegenstuecke stehen im Abschnitt „Desktop“.
 - **Prozessversion (H1)**: `adjustments.processVersion` 1|2|null, kein Slider.
-  Lightroom-Semantik: Edit-State ohne Version = 1 (`ImageEditState`-Validator,
-  `normalizeProcessVersion`); Presets ohne Version bleiben `null` und lassen
-  beim Anwenden die Version des Bildes unangetastet (`explicitProcessVersion`,
-  `merge_edit_state` kopiert nur nicht-null). `defaultAdjustments()` und
-  frische Bilder im Batch-Apply = 2. PV1-Shaderblock (`toneProcessV1`) ist
-  per Snapshot-Test eingefroren. PV2-Konstanten leben in `tonemap.ts` UND als
-  GLSL-Literal (Sync-Test); `tonemap.ts:toneStage` ist die TS-Referenz der
-  Shader-Tonstufe (Tests laufen dagegen, jsdom hat kein WebGL).
-- **edit-groups.json ist Single Source** fuer das Gruppen->Feld-Mapping:
-  `backend/schemas/edit-groups.json`. Das Backend liest sie zur Laufzeit aus
-  `backend/schemas/` (Backend-Build-Context `../backend`, per `COPY . .` im
-  Image). Das Frontend importiert sie beim Vite-Build via
-  `../../../backend/schemas/edit-groups.json` (`profileGroups.ts`). **Docker-
-  Falle:** anders als `lensProfile.ts`/`infra/` ist das NICHT frei — die
-  Datei muss aktiv in den Frontend-Build-Context: (1) Root-`.dockerignore`
-  schliesst `backend/schemas/*` aus, mit Ausnahme
-  `!backend/schemas/edit-groups.json`; (2) `frontend/Dockerfile` macht
-  `COPY backend/schemas/edit-groups.json /app/backend/schemas/edit-groups.json`
-  vor `pnpm build`. Ohne beides bricht NUR der Prod-Docker-Build (lokal/CI
-  `pnpm build` findet die Datei auf der Platte). `infra/` liegt zudem nicht im
-  Backend-Image — deshalb `backend/schemas/` statt `infra/` als Ablageort.
+  Lightroom-Semantik: Edit-State ohne Version = 1; Presets ohne Version bleiben `null` und lassen
+  beim Anwenden die Version des Bildes unangetastet. PV1-Block ist per Snapshot eingefroren
+  (`lumen-gpu/tests/snapshots/`).
+- **`schemas/` an der Repo-Wurzel ist Single Source** (seit N9) fuer Gruppen, Adjustments-Schema,
+  Default-Presets, Lensfun-Profile und den Marketplace-Wire-Vertrag. Weder Backend- noch Web-Image brauchen
+  diese Dateien zur Laufzeit (Backend fuehrt nur Konstanten mit Sync-Test); der Web-Build kopiert nur
+  `frontend/`, die Root-`.dockerignore` schliesst `backend`, `infra`, `schemas` aus. Neue Laufzeit-Abhaengigkeit
+  auf `schemas/` = Dockerfile und Build-Context bewusst anpassen.
 - **`pnpm exec` braucht `cwd=frontend/`**: aus dem Repo-Root kommt
   `ERR_PNPM_RECURSIVE_EXEC_NO_PACKAGE`. `cd frontend && pnpm exec ...`.
 - **localStorage in vitest ist flaky**: Module-Level-Variable als
-  primaere Wahrheit + localStorage als Sync-Backup (siehe `consent.ts`
-  `cachedConsent`-Pattern). `setItem` in `beforeEach` greift nicht
+  primaere Wahrheit + localStorage als Sync-Backup. `setItem` in `beforeEach` greift nicht
   zuverlaessig im naechsten Test.
-- **WebGL-Tests in jsdom**: Canvas-getContext fehlt. Pure-Funktion
-  schreiben, die einen RGBA-`Uint8Array` nimmt (siehe
-  `autoStraighten.ts:analyzeStraightenAngle`) — Tests benutzen
-  synthetische Buffer ohne OffscreenCanvas.
 - **`@typescript-eslint/unbound-method` mit `vi.fn()`**: wenn ein Mock
   ueber Spread an einen ApiClient-Method-Slot gebunden wird, lint
   meckert. Fix: in der FakeApi-Interface die jeweilige Method als
   `: Mock` typisieren statt von ApiClient erben.
-- **Mediapipe ESM-Bundling**: `@mediapipe/face_detection` ist UMD-only
-  und bricht Rolldown. Vite-`resolve.alias` auf
-  `src/editor/__shims__/mediapipe-face-detection-shim.ts`; TF.js-Runtime
-  macht den Mediapipe-Pfad ohnehin nicht aktiv.
-- **Crop-Output-Pipeline**: Canvas-Groesse = `imageDims × cropSize`
-  (in `Renderer.render` via `outputSize`-Parameter, sonst wird das Crop
-  gestreckt). Mask-Overlays speichern Mask-UV im Source-System;
-  Drag/Anzeige laufen via `forwardUvTransform` /
-  `invertUvTransform` aus `transform.ts`.
 - **Bildschirmfoto*.png im Repo-Root** ist gitignored — bei `git add -A`
   trotzdem aufpassen, dass keine versehentlichen Screenshots reinrutschen.
-- **Adjustments-Form**: 10 numerische Slider plus `hsl: HslAdjustments
-  | null`. `Object.values(adjustments)` enthaelt daher `null` —
-  ueber `ADJUSTMENTS` iterieren oder `hsl` separat behandeln. `null`
-  bedeutet HSL inaktiv (spart 24 Felder im Preset-JSONB).
-- **GLSL-Loop-Bound**: Const-Loop-Bound `MAX_*_MASKS` mit
-  `if (i >= u_num*) break;` als uniform-driven Early-Termination —
-  GLSL ES 3.00-konform. Nicht ändern auf dynamic loop bound.
 - **Keycloak-Realm**: `registrationEmailAsUsername=true` macht aus
   Username automatisch die Email. `directAccessGrantsEnabled=true` ist
   für Tests an, sollte vor Public-Launch aus.
-- **Upload-Groesse doppelt geprueft**: die POST-Policy begrenzt auf die
-  angekuendigte Groesse; `confirm_upload` prueft zusaetzlich gegen
-  `max_image_size_bytes` + Object löschen + DB-Row weg + 413 (Defense-in-Depth).
-- **Histogram-Readback** im Frontend nutzt `OffscreenCanvas` +
-  `drawImage()` auf das WebGL-Canvas — funktioniert weil Renderer mit
-  `preserveDrawingBuffer: true` läuft.
-- **Sidebar-Section-State** in `localStorage.lumen.section.<id>`
-  persistiert pro User-Browser. E2E-Tests müssen Sections via
-  `${testId}-toggle` klicken, falls collapsed-by-default.
-- **Default-Presets**: 20 Stück werden beim JIT-Provisioning
-  angelegt (siehe `auth.py`-Eintrag oben). Bestehende User bekommen
-  Erweiterungen nicht nachträglich — nur über manuellen `POST /presets`.
-  Sync-Endpoint ist Backlog.
-- **WebGL-Compile-Time**: bei Shader-Änderungen kann der Renderer
-  beim ersten Image-Load crashen. Browser-Devtools-Console gibt
-  `WebGLRendererError` mit GLSL-Log aus.
 - **Pydantic EmailStr und Test-User**: `EmailStr` lehnt special-use-TLDs
   (`.local`, `.test`, `.invalid`) ab. Wenn Legacy-Test-User mit
   `@test.local` in der DB stehen, bricht Output-Validation. Fix: `str`
-  statt `EmailStr` in Out-Schemas (z.B. `AdminUserOut.email`,
-  `FeedbackOut.userEmail`); Validation am Token-Decode reicht.
+  statt `EmailStr` in Out-Schemas (z.B. `AdminUserOut.email`);
+  Validation am Token-Decode reicht.
 - **Keycloak-Realm-Roles im access_token**: `realm_access.roles` und
   `resource_access.<client>.roles` stehen im **Access-Token**, nicht im
   ID-Token. `auth.user.profile` (oidc-context) ist der ID-Token —
@@ -731,51 +657,26 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
 - **react-hooks/set-state-in-effect**: ESLint blockt `setState` im
   `useEffect`-Body. Ersatz: lazy `useState(() => init())`, `useMemo`
   fuer derived state, oder Parent-Unmount via `{open && <X/>}` statt
-  `open`-Prop. Beispiel: `OnboardingTour` wird vom Editor unmountet
-  statt intern via `open`-Prop reset.
+  `open`-Prop.
 - **JSX + deutsche „..."-Quotes**: ASCII-`"` als Closing-Quote
   terminiert JS-Strings. In JSX-Text geht's, in JS-String-Literalen
   nutze U+201C (`"`) oder ASCII-single-quotes als Workaround.
-- **Overlay-pointer-events**: Vollbild-Wrapper (Tour, Spotlight)
-  muessen `pointer-events: none` sein und nur die Tooltip-/Modal-
-  Karten `pointer-events: auto` setzen — sonst blockiert der Wrapper
-  Klicks aufs hervorgehobene Target.
-
-- **S3 = Garage ueberall** (Prod, Dev, pytest, CI; dxflrs/garage v1.3.1).
-  Image hat keine Shell -> Einrichtung (Layout, Key-Import, Bucket) ueber die
-  Admin-API mit `backend/scripts/garage_init.py` (stdlib-only, auch von der
-  conftest genutzt). Key-Format `GK`+24 hex, Secret 64 hex, Region `garage`,
-  Bucket-Namen >= 3 Zeichen. Dev-Key hat Owner-Recht (nur fuer CORS),
-  Prod-Key nicht. Fehlermeldung steht im Response-Body der Admin-API.
-- **Uploads = Pre-Signed POST** (nicht PUT): `POST /images` liefert
-  `uploadUrl` + `uploadFields`; Browser schickt multipart mit allen Feldern
-  und `file` ZULETZT. Policy bindet Key, Content-Type und
-  `content-length-range` (= angekuendigte Groesse) — groessere Bodies lehnt
-  Garage mit 400 ab. Test-Helper: `backend/tests/s3_upload.py`.
 - **Netztrennung Prod**: nur `lumen-web` im `caddy-proxy`-Netz; nginx
-  (`frontend/nginx.conf`) proxied `/api`, `/auth`, `/lumen-images` intern.
+  (`frontend/nginx.conf`) proxied `/api`, `/auth` intern und liefert `/downloads/` aus
+  `/srv/lumen/releases` (nur lesend); `/lumen-images` = 404 seit N9.
   Caddy-Block routet alles an `lumen-web:8080`, Pfad-Policies bleiben im Caddy.
   Neue Services NICHT ins `caddy-proxy`-Netz haengen.
 - **Keycloak >= 26.x Audience-Mapper**: `included.client.audience` wirkt nur
   fuer EXISTIERENDE Clients. Es gibt keinen Client `lumen-api` -> Mapper
   muss `included.custom.audience: lumen-api` nutzen, sonst fehlt `aud` und
   jeder API-Call ist 401. `deploy.sh` migriert den Live-Mapper.
-- **Uploads ueber Staging-Key**: Pre-Signed POST zeigt auf
-  `{uid}/staging/{id}`, `confirm` kopiert serverseitig nach `originals/` und
-  prueft Groesse + Magic-Bytes am finalen Objekt. Finale Keys werden nie
-  zum Schreiben herausgegeben.
-- **Marketplace-Vorschau = serverseitiges JPEG** (`app/previews.py`): beim
-  Veroeffentlichen re-encodet Pillow das Preview-Bild (max 1600px, ohne
-  Metadaten) nach `{uid}/previews/{preset_id}.jpg`. Der Marketplace signiert
-  NUR `preview_key`, nie Originale. Test-/E2E-Fixtures brauchen daher echte,
-  dekodierbare JPEGs (`backend/tests/images.py`). Bestand: `deploy.sh` ruft
-  `scripts.backfill_previews` (idempotent).
-- **Kontingente**: `MAX_USER_STORAGE_BYTES` (10 GiB), `MAX_USER_IMAGES`
-  (5000), `MAX_USER_PRESETS` (500). `GET /images`/`GET /presets` paginieren
-  (`limit`/`offset`, max 500, Header `X-Total-Count`); `listImages` im
-  Frontend sammelt alle Seiten ein.
-- **RAW-Magic-Bytes**: CR2/NEF/ARW/DNG brauchen TIFF-Header, CR3 `ftypcrx `,
-  RAF `FUJIFILMCCD-RAW` — Fake-RAW-Bytes in Tests bekommen 415.
+- **Marketplace-Vorschau = serverseitiges JPEG in Postgres** (`app/previews.py`, N9): die App laedt beim
+  Veroeffentlichen ein JPEG hoch, der Server kodiert es im Subprozess neu (max 1600 px, ohne Metadaten) und
+  speichert nur das Ergebnis in `preset_previews`. Test-Fixtures brauchen echte, dekodierbare JPEGs
+  (`backend/tests/images.py`).
+- **Kontingent**: `MAX_USER_PRESETS` (500) zaehlt `public` + `hidden`.
+- **Download-Zaehlung ohne IP**: `client_hash = SHA-256(IP ‖ Tagessalz)`, Salz in Redis
+  (`lumen:dl-salt:<JJJJ-MM-TT>`, `SET NX`, TTL 26 h), ohne Redis im Prozessspeicher, nie in Postgres.
 - **DB-Rollen Prod**: API laeuft als `lumen_app`, Keycloak als `keycloak`
   (keine Superuser; `deployment/initdb/02-app-roles.sh`, von `deploy.sh`
   idempotent ausgefuehrt). Passwoerter `LUMEN_DB_APP_PASSWORD` /
@@ -786,83 +687,33 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   `lumen-admin` (nur `manage-users`) legt `deploy.sh` an und schreibt das
   Secret in `.env`.
 - **Deploy-Env**: `deployment/lib/env.sh` (`load_dotenv`, `ensure_private_file`) statt `. .env` — kein Shell-Expand; `$` nur in `'...'`. `.env` wird auf 600 gesetzt. `KC_BOOTSTRAP_ADMIN_*` nur beim Erst-Install (nie in `.env`).
-- **Preview-Builds** gedrosselt: max 2 parallel pro Prozess, 25 MB Quelle, 10/min pro User; versionierte Keys `{uid}/previews/{preset_id}-{hex}.jpg`.
-- **Bild-Vorschaubilder (H2a)**: Browser rendert (Library-Upload bzw. Editor via `Canvas.renderThumbnail`, gedrosselt in `useThumbnailUploader`), Server re-encodet in `PUT /images/{id}/thumbnail` (Multipart, max 1 MB = unter dem globalen 1-MiB-Body-Limit, 30/min) — bewusste Ausnahme von „Pixel nicht durch FastAPI". Dekodieren laeuft ueber `previews._decode_clean` und teilt `_BUILD_SEMAPHORE` mit der Marketplace-Vorschau. Keys `{uid}/thumbs/{id}-{hex}-{400|1600}.jpg`; `ImageOut.thumbUrl/previewUrl` werden pro Liste signiert (eigener SigV4-GET-Presigner `app/s3_presign.py`, ~15 µs/URL statt ~0.2 ms mit boto3, byte-identisch per Test; ab 100 Bildern im Threadpool). Braucht `python-multipart`. FormData-Bodies im `request()` des ApiClient bekommen KEINEN JSON-Content-Type.
+- **Preview-Builds** gedrosselt: max 2 parallel pro Prozess.
 - **Web-Container unprivilegiert**: `nginx-unprivileged` auf Port 8080.
 - **Sicherheits-Audit 2026-11** (`docs/security/2026-11-28-security-audit.md`, Umsetzung + Prod-Runbook
   `docs/security/2026-11-29-security-fixes-runbook.md`):
   - **Bild-Dekodierung nur im Subprozess** (`backend/app/image_decode.py`, aufgerufen aus `previews.py`):
-    leere Umgebung, RLIMIT_AS 768 MB (API) bzw. 1,5 GiB (Backfill), CPU 20 s, NPROC 0, eigene
+    leere Umgebung, RLIMIT_AS 768 MB, CPU 20 s, NPROC 0, eigene
     Prozessgruppe (killpg vor dem Reap), stdout max 16 MB / stderr 4 KB. Protokoll: erstes stdout-Byte
     = Netz-Isolationsstatus, dann JPEGs mit Laenge. Fake-Worker in Tests muessen das Statusbyte
     schreiben. Vorfilter: JPEG nur SOF0/1/2 und nur APPn/DQT/DHT/DAC/DRI/COM vor SOF; TIFF nur
     none/LZW/Deflate/PackBits, max 64 IFDs / 4096 Eintraege, kein BigTIFF; MPO ueber eigenen MP-Index.
     `_isolate_network()` nie im pytest-Prozess aufrufen (netns bricht testcontainers).
-  - **Edit-Revisionen** (Migration 015): `GET /images/{id}/edit` liefert `revision`; `PUT` braucht
-    `?revision=N` (0 = neu) oder `If-Match`, 409 bei Konflikt, 428 ohne. Der Client verkettet Saves
-    und raet nie Revisionen (`client.ts`). Backend-Tests mit PUT /edit brauchen `?revision=`.
-  - **Uploads**: Policy max 300 s, `content-length-range` ab angekuendigt − 64 KiB; `confirm` nur fuer
-    `pending`; Staging ohne pending-Row loescht der Janitor sofort, Derivate ohne Referenz nach 1 h.
   - **DELETE /me** braucht frische Anmeldung (`auth_time` ≤ `REAUTH_MAX_AGE_SECONDS`, sonst 401
     `reauth_required`); das Frontend loggt neu ein und prueft sub + Einmal-Nonce vor dem Loeschen.
     Backend-Tests holen Tokens per Auth-Code-Flow (`tests/kc_browser_login.py`), nicht per ROPC.
   - **DB-Rollen**: `lumen_migrator` besitzt das Schema (Alembic in `deploy.sh`), `lumen_app` nur DML.
   - **Janitor** laeuft per Cron (`deploy.sh` installiert idempotent, `deployment/janitor.sh` mit flock,
     Timeout, Alarm ueber `ALERT_CMD`). Ops-Tests: `bash deployment/tests/run.sh`.
-  - **Matomo** liegt gepinnt unter `frontend/public/vendor/`, nicht auf App-Routen (`trackedPaths.ts`).
+  - **Matomo** liegt gepinnt unter `frontend/public/vendor/`, nicht auf App-Routen (`analytics/trackedPaths.ts`).
   - **ci.sh-Gates** zusaetzlich: `audit` (pip-audit, `pnpm audit --prod`; Ausnahmen in
     `backend/pip-audit-ignore.txt` bzw. `pnpm.auditConfig`), `shellcheck` (Docker-Image
     `koalaman/shellcheck:v0.10.0`), `nginx` (`frontend/scripts/nginx-smoke.sh`), `ops`.
-- **libraw-wasm liest nur camelCase-Optionen** (`outputBps`, `useCameraWb`,
-  `noAutoBright`, `autoBrightThr`): snake_case wird still ignoriert (bis H1b
-  lief deshalb alles mit Tageslicht-WB). Optionen stehen zentral in
-  `RAW_DECODE_SETTINGS` (`raw.ts`): Kamera-WB, sRGB, Auto-Helligkeit mit
-  `autoBrightThr` 0.005 — gleich fuer 8 und 16 bit, Messwerte im H1b-Spec
-  „Nachtrag Kamera-WB". `imageData()` mit `outputBps: 16` = `Uint16Array`,
-  `w×h×3`, 8 bit = 16 bit >> 8.
-- **RAW-Quelle 16 bit (H1b)**: Canvas haelt `Rgb16Image` (nicht ImageBitmap),
-  Live-Vorschau per CPU-Box-Filter verkleinert, Textur `RGB16F` (Half,
-  `UNPACK_ALIGNMENT` 1). Welche Praezision aktiv ist: `data-source-precision`
-  am `editor-canvas`. Shader sieht weiter sRGB 0..1 — nichts am Shader aendern,
-  um „mehr Headroom" zu bekommen, libraw klemmt bei Weiss.
-- **Editor-Autosave**: `useEditAutosave` (in `Editor.tsx`) flusht per
-  `keepalive` bei Unmount/`pagehide`/Tab-Hidden; jede Bild-Ladung bekommt
-  eine Generation (`beginLoad`) und setzt den Store via `resetForNewImage()`
-  komplett zurueck.
-- **Bibliothek-Ansicht in Tests**: Default ist das Raster (H2b). Tests fuer die
-  Listenansicht (`image-row-*`) setzen `setLibraryView("list")` im
-  `beforeEach` (Modul-Cache, nicht localStorage); E2E loescht
-  `lumen.library.view` per `addInitScript`. Aktions-testids
-  (`image-select/edit/delete-*`) sind in beiden Ansichten gleich.
-- **Bibliothek-Einzeltasten (H2c)**: laufen nur ueber `getSingleKeyShortcutsEnabled()`
-  und `isShortcutBlocked` (Eingabefeld fokussiert oder `[data-popup-open]` im
-  Bereich — `ColorLabelPicker` setzt das Attribut, solange die Palette offen
-  ist; `Modal` ignoriert Esc darin, damit Esc zuerst nur das Menue schliesst).
-  Pfeiltasten in der Lupe sind keine Zeichen-Kuerzel und bleiben immer aktiv.
-  Dialog-eigene Tasten gehoeren an `Modal onKeyDown` (Karte), nicht an ein
-  inneres div: ohne Layout (jsdom) und nach Klick auf eine nicht-interaktive
-  Flaeche hat die Karte selbst den Fokus. Die `library-announce`-Region
-  wandert waehrend Lupe/Vergleich in den Dialog (aria-modal) — es gibt sie
-  immer genau einmal. H2d: Listen-Zeilen (`image-row-*`, jetzt ein fokussierbares
-  `div role=group` im `li`) nutzen denselben Dispatch (`onImageKey`). `Z` ist
-  nur in der Lupe belegt.
-- **Esc-Reihenfolge in Dialogen (H2d)**: `Modal` faengt Esc per Capture-Listener
-  am `document` ab — ein `onKeyDown` der Karte kommt zu spaet. Wer Esc zuerst
-  selbst braucht (Lupe: Zoom verlassen), nutzt `Modal onEscape` (true = verarbeitet,
-  Dialog bleibt offen).
-- **Bibliothek-Filter in der URL (H2d)**: `minRating`/`colorLabel`/`flag`/`sort`
-  stehen in den Suchparametern von `/library` (`library/filterUrl.ts`), nicht im
-  State. Tests mit Filter-Startzustand: `MemoryRouter initialEntries={["/library?…"]}`
-  (Helfer `tests/library-fakes.tsx`: `renderLibraryAt`, `locationSearch`).
-  `colorLabel=none` = ohne Label (nur Filter, PATCH lehnt `none` ab).
 - **Worktree-Build**: `pnpm build` prerendert und braucht die KC-Variablen —
   in frischen Worktrees fehlt die ignorierte `frontend/.env.local` (`cp
   .env.example .env.local`), sonst bricht `prerender` mit „Run-Time-Config
   'KEYCLOAK_AUTHORITY' fehlt" ab. `backend/.venv` fehlt dort ebenfalls.
-- **PATCH /images vs. /images/{id}**: Batch-Route ist `PATCH ""` — `colorLabel:
-  null` loescht, weggelassen laesst unveraendert (Pydantic `model_fields_set`).
 - **Port 5173 belegt** (anderes Dev-Projekt): Vite weicht auf 5174 aus —
-  KC-Client-Redirects, Backend-`CORS_ORIGIN` und S3-Bucket-CORS kennen nur
+  KC-Client-Redirects und Backend-`CORS_ORIGIN` kennen nur
   5173. Fuer lokale E2E entweder den anderen Server stoppen oder 5174 zur
   Laufzeit freischalten und `LUMEN_BASE_URL=http://localhost:5174` setzen.
 
@@ -896,18 +747,16 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
 - `FORWARDED_ALLOW_IPS` (Dockerfile-CMD, Default `127.0.0.1`; Prod-Compose `*`): uvicorn `--proxy-headers` — ohne sieht der Rate-Limiter nur die Caddy-IP.
 - `REPORT_MIN_ACCOUNT_AGE_HOURS` (Default 24): Mindest-Kontoalter fuer Marketplace-Reports. E2E setzt `0`, sonst 403 fuer frische Test-User.
 - `KEYCLOAK_ADMIN_CLIENT_ID` + `KEYCLOAK_ADMIN_CLIENT_SECRET` aktivieren den Service-Account-Pfad in `delete_me`. Leer = KC-Account bleibt nach `DELETE /me` stehen (Best-effort, kein 5xx).
-- Service-Worker registriert nur in PROD-Build (`import.meta.env.PROD`); Dev frisst sonst den Vite-Hot-Reload.
 
 ### Janitor-Cron (Production)
 
-`python -m scripts.janitor [TTL_MINUTES]` raeumt pending Uploads aelter als TTL aus DB+S3. Empfohlen alle 5 min im Production-Cluster. Stdout = einzeilige JSON-Statistik fuer Cron-Logging.
+`python -m scripts.janitor` raeumt abgelaufene Meldungen, alte `preset_downloads`-Zeilen und wiederholt ausstehende Keycloak-Loeschungen. `deploy.sh` installiert den Cron (alle 5 min). Stdout = einzeilige JSON-Statistik fuer Cron-Logging.
 
 ## Production-Cluster
 
 VPS auf IONOS (siehe globales CLAUDE.md, MRD-Cluster-ID). Caddy-Network
 `caddy-proxy` ist extern. `deployment/docker-compose.prod.yml` baut
-backend + web. Keycloak + Garage laufen separat im Cluster (cross-
-project shared).
+backend + web und betreibt db, redis und Keycloak dazu. Garage gibt es seit N9 nicht mehr.
 
 CI: `ci.sh` im Repo-Root (Desktop-, Frontend- und Backend-Gates) ueber `tb-ci` auf testbox;
 GitHub Actions sind abgeschaltet. E2E nicht in der Pipeline (Stack-Compose dauert).
@@ -957,22 +806,21 @@ GitHub Actions sind abgeschaltet. E2E nicht in der Pipeline (Stack-Compose dauer
 - **Phase G komplett**: G1 Highlight-Recovery, G2 Local-Contrast/Clarity, G3 TCA-Korrektur (RawTherapee-inspiriert). G4 (Lensfun-DB-Stuetzstellen-Interpolation) bleibt Backlog.
 - **Phase D durch**: D1 (EditorToolbar/Banners/OverlayCanvas), D2 (LocalAdjBuffers), D4 (Wireformat camelCase), D6 (Component-Tests).
 - **Reviews abgeschlossen**: Security/DSGVO/Code/UI-UX. Critical + High + Medium-Items umgesetzt.
-- **Tests**: backend pytest + frontend vitest + Playwright (admin/feedback/onboarding/marketplace/editor/login). Lint + tsc + build im CI.
-- **Admin & Feedback (MVP)**: `/admin` mit Users + Feedback-Inbox; Header-Feedback-Dialog mit Honeypot. Realm `admin`-Rolle muss in KC einem User zugewiesen werden, damit der Backend-`current_admin`-Dep durchlaesst.
+- **Tests**: backend pytest + frontend vitest + Playwright (admin/marketplace/login). Lint + tsc + build im CI.
+- **Admin (MVP)**: `/admin` mit Users + Meldungen (Feedback mit N9 entfernt). Realm `admin`-Rolle muss in KC einem User zugewiesen werden, damit der Backend-`current_admin`-Dep durchlaesst.
 - **Post-Review-Hardening + C1/C2**: Reviews-Findings (HIGH→LOW) umgesetzt — Rate-Limiting (default 600/min via SlowAPIMiddleware + `sub`-Key), Async-I/O im Threadpool, JIT-Race-Handling, Magic-Byte-Content-Type-Check, `EmailStr`→`str`, JPEG-Pflicht für Public-Previews, CI-E2E-Cron + Coverage. **C1**: Multi-Device-Resume (Migration 008 `image_edits`, `GET`/`PUT /images/:id/edit`, Library-„Im Editor öffnen", debounced Autosave). **C2**: Full-Res-Export (offscreen-Render des Originals, `Canvas.exportFullResCanvas`).
 
 ## Offene Backlog-Items (vor public-Launch nochmal pruefen)
 
 Bereits erledigt (frueher hier als offen gelistet — Stand jetzt korrekt):
 
-- **Janitor-Cron** ✓ — `app/janitor.py` + `scripts/janitor.py` raeumen pending Uploads (>15 min) aus DB+S3. Im Prod-Cluster als Cron alle 5 min einplanen (`python -m scripts.janitor`).
+- **Janitor-Cron** ✓ — `app/janitor.py` + `scripts/janitor.py`, Cron per `deploy.sh`.
 - **DELETE /me Keycloak-Account** ✓ — Service-Account-Pfad in `app/keycloak_admin.py` (Client-Credentials-Grant), aktiv sobald `KEYCLOAK_ADMIN_CLIENT_ID/SECRET` gesetzt sind. Best-effort, KC-Ausfall blockiert App-Cleanup nicht.
-- **E2E-Test fuer Marketplace** ✓ — `frontend/e2e/marketplace.spec.ts` (empty-state, publish→browse→detail→apply, fork, report).
+- **E2E-Test fuer Marketplace** ✓ — `frontend/e2e/marketplace.spec.ts`.
 
 Genuin offen:
 
 - **G4 Lensfun-DB-Stuetzstellen-Interpolation** — Backlog, kein Launch-Blocker.
-- **Pre-Signed-POST mit Content-Length-Range** ✓ (2026-10, siehe Gotchas).
 - **Admin-Moderation gemeldeter Presets** ✓ — Tab „Meldungen" in `/admin`.
 - **Backup verschluesselt + Offsite** ✓ — `backup.sh` mit gpg + `BACKUP_REMOTE` (Ziel-Host noch einzurichten).
 
