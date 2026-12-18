@@ -484,4 +484,23 @@ env -i PATH="$T/cronbin:/usr/local/bin:/usr/bin:/bin" HOME="$T" sh -c "$CRON_CMD
 eq "Cron-Janitor laeuft im eigenen Checkout (rc=0 im Log)" "$(grep -c ' rc=0 ' "$CR/janitor.log" 2>/dev/null || true)" 1
 eq "Cron-Janitor ruft docker exec" "$(grep -c 'scripts.janitor' "$T/cron-docker.argv" 2>/dev/null || true)" 1
 
+# --- redis_drop_volume_container: nur bei Volume-Mount wird der Container entfernt ---
+mkdir -p "$T/rbin"
+cat > "$T/rbin/docker" <<'EOF'
+#!/usr/bin/env bash
+[ "$1" = inspect ] || exit 2
+[ -n "${FAKE_NO_CONTAINER:-}" ] && exit 1
+printf '%s' "${FAKE_MOUNTS:-}"
+EOF
+chmod +x "$T/rbin/docker"
+fake_compose() { echo "$*" >> "$T/compose.calls"; }
+: > "$T/compose.calls"
+PATH="$T/rbin:$PATH" FAKE_MOUNTS="volume tmpfs " redis_drop_volume_container lumen-redis fake_compose -p lumen >/dev/null
+eq "redis: Volume-Mount -> rm -sf lumen-redis" "$(cat "$T/compose.calls")" "-p lumen rm -sf lumen-redis"
+: > "$T/compose.calls"
+PATH="$T/rbin:$PATH" FAKE_MOUNTS="" redis_drop_volume_container lumen-redis fake_compose >/dev/null
+eq "redis: ohne Volume kein rm" "$(cat "$T/compose.calls")" ""
+PATH="$T/rbin:$PATH" FAKE_NO_CONTAINER=1 redis_drop_volume_container lumen-redis fake_compose >/dev/null
+eq "redis: ohne Container kein rm" "$(cat "$T/compose.calls")" ""
+
 [ "$FAIL" = 0 ] && echo "ALLE TESTS OK" || { echo "TESTS FEHLGESCHLAGEN"; exit 1; }

@@ -112,9 +112,16 @@ services:
     restart: unless-stopped
     command: ["redis-server", "--save", "", "--appendonly", "no"]
     read_only: true
+    # /data als tmpfs ueberdeckt das VOLUME /data des Images (kein anonymes
+    # Volume; ein von Compose geerbtes altes Volume waere darunter verdeckt,
+    # die alte dump.rdb wird nicht geladen). Das Erben selbst verhindert
+    # deploy.sh mit redis_drop_volume_container (lib/ops.sh). Mit --save ""
+    # schreibt Redis dort ohnehin nichts.
     tmpfs:
       - /tmp:size=16m
-    # Entrypoint: chown auf /data (nur falls noetig) + su-exec auf redis.
+      - /data:size=1m
+    # Entrypoint (als root): chown der tmpfs-/data auf redis (CAP_CHOWN), dann
+    # su-exec auf redis (CAP_SETUID/SETGID).
     cap_drop:
       - ALL
     cap_add:

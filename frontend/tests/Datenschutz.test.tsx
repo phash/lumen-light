@@ -34,6 +34,11 @@ describe("Datenschutz", () => {
     expect(text).toMatch(/Klicks auf externe Links und Downloads/);
   });
 
+  it("nennt, dass Fehlerprotokolle die volle Anfrage enthalten koennen", () => {
+    const text = pageText();
+    expect(text).toMatch(/Fehlerprotokoll die vollständige\s+Anfrage samt Suchparametern/);
+  });
+
   it("beschreibt die anonyme Download-Zaehlung mit Tageshash", () => {
     const text = pageText();
     expect(text).toMatch(/SHA-256/);

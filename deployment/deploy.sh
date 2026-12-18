@@ -187,6 +187,8 @@ if ! kc_initialized; then
   export KC_BOOTSTRAP_ADMIN_USERNAME="$KC_ADMIN_USER" KC_BOOTSTRAP_ADMIN_PASSWORD="$KC_ADMIN_PASSWORD"
   echo "   Keycloak-DB leer -> Bootstrap-Admin '$KC_ADMIN_USER' wird einmalig uebergeben"
 fi
+# Redis ohne Volume (N9): altes Volume nicht an den neuen Container erben.
+redis_drop_volume_container lumen-redis "${COMPOSE[@]}"
 "${COMPOSE[@]}" up -d
 
 echo "==> [5/8] Caddy-Block sofort umstellen"

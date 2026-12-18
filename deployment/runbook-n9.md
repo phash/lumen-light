@@ -141,8 +141,26 @@ docker volume ls --filter name=lumen_lumen-garage --filter name=lumen_lumen-mini
 ```bash
 docker volume rm lumen_lumen-garage-meta lumen_lumen-garage-data
 docker volume rm lumen_lumen-minio-data 2>/dev/null || true
-docker volume rm lumen_lumen-redis-data 2>/dev/null || true
 ```
+
+Redis-Volume (ebenfalls nur mit Freigabe): Das Redis-Image deklariert `VOLUME /data`,
+ein blosses `up -d` wuerde das alte benannte Volume an den neuen Container
+weiterreichen. `deploy.sh` legt `lumen-redis` deshalb neu an, solange noch ein
+Volume daran haengt (`redis_drop_volume_container`). Pruefen, dann loeschen — hier
+**ohne** `|| true`, ein Fehler muss sichtbar sein:
+
+```bash
+docker inspect lumen-redis --format '{{range .Mounts}}{{.Type}} {{.Name}} {{.Destination}}{{println}}{{end}}'
+# erwartet: leer (kein Volume; /data ist tmpfs). Sonst zuerst:
+#   docker compose -p lumen -f deployment/docker-compose.prod.yml --env-file deployment/.env rm -sf lumen-redis
+#   docker compose -p lumen -f deployment/docker-compose.prod.yml --env-file deployment/.env up -d --wait lumen-redis
+docker inspect lumen-redis --format '{{json .HostConfig.Tmpfs}}'   # enthaelt "/data"
+docker volume rm lumen_lumen-redis-data
+docker volume ls -q --filter name=lumen_lumen-redis-data          # erwartet: leer
+```
+
+Neuanlegen von `lumen-redis` startet Rate-Limit-Counter und Download-Salz des Tages
+neu (unkritisch, siehe Kommentar in `docker-compose.prod.yml`).
 
 Danach die Altzeilen aus `deployment/.env` entfernen (Liste in Schritt 2).
 

@@ -11,6 +11,7 @@
 #   lumen_cron_line JOB REPO_DIR    Cron-Zeile fuer janitor|backup (deploy.sh)
 #   janitor_probe LOGDATEI          Janitor-Probelauf (deploy.sh)
 #   swap_caddy_block                Lumen-Block im Cluster-Caddyfile ersetzen (deploy.sh)
+#   redis_drop_volume_container C CMD...  lumen-redis mit altem Volume entfernen (deploy.sh)
 #   resolve_backup_dir [ENV-WERT]   BACKUP_DIR bestimmen (siehe unten)
 #   kc_* (Keycloak, brauchen das Array KCADM = kcadm-Aufruf im Container)
 #
@@ -199,6 +200,20 @@ janitor_probe() {
     *)  echo "   WARN: Janitor-Probelauf fehlgeschlagen (rc=$rc) — $log pruefen" ;;
   esac
   return 0
+}
+
+# N9: lumen-redis laeuft ohne Volume (tmpfs /data, --save ""). Das Redis-Image
+# deklariert VOLUME /data, und Compose reicht beim Neuanlegen (`up -d`) das
+# Volume des alten Containers an /data weiter (getestet mit Compose v5) — auch
+# mit tmpfs darueber bliebe das alte Volume lumen_lumen-redis-data "in use".
+# Haengt am Container noch ein Volume, wird er vor dem `up -d` entfernt; dann
+# legt Compose ihn ohne Erbe neu an. Idempotent, ohne Container no-op.
+redis_drop_volume_container() { # CONTAINER COMPOSE-BEFEHL...
+  local name="$1"; shift
+  if docker inspect -f '{{range .Mounts}}{{.Type}} {{end}}' "$name" 2>/dev/null | grep -qw volume; then
+    echo "   $name haengt noch an einem Volume -> Container wird neu angelegt"
+    "$@" rm -sf lumen-redis
+  fi
 }
 
 # Caddy-Block ersetzen (deploy.sh, Schritt 5). Neue Datei erst als Kopie

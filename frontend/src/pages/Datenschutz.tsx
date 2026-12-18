@@ -9,6 +9,9 @@ import { TITLE_SUFFIX, usePageMeta } from "../hooks/usePageMeta";
  * - Download-Zaehlung: backend/app/downloads.py (Tagessalz in Redis bzw.
  *   Prozessspeicher, IPv6 auf /64), Loeschung in backend/app/janitor.py
  *   (prune_retention: Zeilen aelter als 2 Tage).
+ * - Server-Logs: nginx-Access-Log ohne Query (log_format lumen), uvicorn ohne
+ *   Access-Log; das nginx-Fehlerprotokoll kann bei Upstream-Fehlern die volle
+ *   Anfragezeile enthalten (steht so im Text).
  * - Vorschaubilder: backend/app/previews.py (Neu-Kodierung, 1600 px, ohne
  *   Metadaten), oeffentliche URL mit langem Cache (routers/marketplace.py).
  * - App-Login: Keycloak-Client lumen-desktop, offline_access, Realm
@@ -62,7 +65,10 @@ export default function Datenschutz() {
           IP-Adresse, Zeitstempel, HTTP-Methode und Pfad (ohne Suchparameter),
           Statuscode, Antwortgröße und Browser-Kennung (User-Agent) pro
           Anfrage. Logs rotieren automatisch (10 MB pro Datei, max. 3
-          Generationen). Zweck: technischer Betrieb und Fehlerbehebung.
+          Generationen). Bei Serverfehlern (z.&nbsp;B. wenn ein interner
+          Dienst nicht antwortet) kann im Fehlerprotokoll die vollständige
+          Anfrage samt Suchparametern stehen; Aufbewahrung wie oben. Zweck:
+          technischer Betrieb und Fehlerbehebung.
         </Item>
         <Item title="Missbrauchsschutz">
           Damit niemand den Server überlastet, zählt er Anfragen je
