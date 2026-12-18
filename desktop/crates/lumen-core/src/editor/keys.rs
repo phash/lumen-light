@@ -111,6 +111,9 @@ pub mod cmd {
     pub const VIEW_EDITOR: &str = "builtin.view.editor";
     // N9: Hauptbereich Marketplace (ohne Taste).
     pub const VIEW_MARKETPLACE: &str = "builtin.view.marketplace";
+    // N9 Task 13: Konto im Marketplace (Knoepfe der Konto-Leiste, ohne Taste).
+    pub const ACCOUNT_LOGIN: &str = "builtin.account.login";
+    pub const ACCOUNT_LOGOUT: &str = "builtin.account.logout";
     // N8 (Spec N8 „Einstieg“).
     pub const FILE_EXPORT: &str = "builtin.file.export";
     // N7 Task 4: Lupe (Tasten dazu bringt Task 8).

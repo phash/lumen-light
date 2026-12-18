@@ -1373,6 +1373,9 @@ impl<R: Renderer> LumenApp<R> {
             cmd::VIEW_LIBRARY => self.set_view(MainView::Library),
             cmd::VIEW_EDITOR => self.set_view(MainView::Editor),
             cmd::VIEW_MARKETPLACE => self.set_view(MainView::Marketplace),
+            // N9 Task 13: Netz erst im naechsten `logic()` (`tick_marketplace`).
+            cmd::ACCOUNT_LOGIN => self.marketplace.request_login(),
+            cmd::ACCOUNT_LOGOUT => self.marketplace.request_logout(),
             cmd::EDIT_UNDO => self.undo(),
             cmd::EDIT_REDO => self.redo(),
             cmd::EDIT_RESET_ALL => self.reset_all(),
@@ -1564,7 +1567,10 @@ impl<R: Renderer> LumenApp<R> {
                             }
                         }
                         MainView::Marketplace => {
-                            self.marketplace.push_action(MktAction::CloseDetail);
+                            // Erst „Melden“, dann Rueckfrage, dann Detail.
+                            if let Some(a) = self.marketplace.esc_action() {
+                                self.marketplace.push_action(a);
+                            }
                         }
                         MainView::Editor => {}
                     }
@@ -1632,10 +1638,11 @@ impl<R: Renderer> LumenApp<R> {
             panel_open: (library
                 && overlay == Overlay::None
                 && self.library.confirm_delete().is_some())
-                // Marketplace: Esc schliesst das Detail (Review Task 12).
+                // Marketplace: Esc schliesst Melden, Rueckfrage bzw. das
+                // Detail (Review Task 12, Task 13).
                 || (self.view == MainView::Marketplace
                     && overlay == Overlay::None
-                    && self.marketplace.detail().is_some())
+                    && self.marketplace.esc_action().is_some())
                 || self
                     .preset_dialog
                     .as_ref()
@@ -4880,6 +4887,14 @@ impl<R: Renderer> LumenApp<R> {
         match e {
             CatalogEvent::PresetsListed { req, presets } => {
                 self.on_batch_presets(req, &presets);
+                // N9 Task 13: nach dem Zurueckziehen `remote_id` loeschen.
+                {
+                    let catalog = self.catalog.as_deref();
+                    let library = &mut self.library;
+                    let mut next_req = || library.next_req();
+                    self.marketplace
+                        .on_presets_listed(req, &presets, catalog, &mut next_req);
+                }
                 if let Some((r, genre, generation)) = self.suggest_req
                     && r == req
                 {
@@ -4988,6 +5003,7 @@ impl<R: Renderer> LumenApp<R> {
             }
             CatalogEvent::PresetFailed { req, err } => {
                 self.on_batch_preset_failed(req, err.text().to_owned());
+                self.marketplace.on_presets_failed(req);
                 if let Some((r, _, _)) = self.suggest_req
                     && r == req
                 {
@@ -8872,7 +8888,13 @@ impl<R: Renderer> LumenApp<R> {
         let aktionen = crate::marketplace::ui::show(ui, &self.marketplace, katalog);
         if !aktionen.is_empty() {
             for a in aktionen {
-                self.marketplace.push_action(a);
+                match a {
+                    // Anmelden/Abmelden ueber den Befehlsbus (Task 13).
+                    MktAction::Command(c) => {
+                        self.dispatch(c);
+                    }
+                    a => self.marketplace.push_action(a),
+                }
             }
             ui.ctx().request_repaint();
         }

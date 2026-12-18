@@ -11,7 +11,7 @@ use lumen::ui::{self, HistoryAvail, Menu, MenuModel};
 use lumen_core::editor::keys::{Overlay, cmd};
 
 /// Alle `cmd`-Konstanten (lumen-core, Builder-Ruling 6).
-const ALLE: [&str; 41] = [
+const ALLE: [&str; 43] = [
     cmd::ESCAPE,
     cmd::EDIT_RESET_ALL,
     cmd::VIEW_BYPASS_ON,
@@ -46,6 +46,9 @@ const ALLE: [&str; 41] = [
     cmd::VIEW_LIBRARY,
     cmd::VIEW_EDITOR,
     cmd::VIEW_MARKETPLACE,
+    // N9 Task 13: Konto-Leiste.
+    cmd::ACCOUNT_LOGIN,
+    cmd::ACCOUNT_LOGOUT,
     // N6 Task 15: „Datei → Ordner hinzufügen …“.
     cmd::IMPORT_ADD_FOLDER,
     // N6 Task 17: „Datei → Von Karte importieren …“.
@@ -531,6 +534,9 @@ fn menue_pfade() {
     );
     // N9 Task 12: „Ansicht → Zum Marketplace“.
     assert_eq!(titel(cmd::VIEW_MARKETPLACE), "Zum Marketplace");
+    // N9 Task 13: Konto-Leiste (in keinem Menue).
+    assert_eq!(titel(cmd::ACCOUNT_LOGIN), "Anmelden");
+    assert_eq!(titel(cmd::ACCOUNT_LOGOUT), "Abmelden");
     assert_eq!(im_menue, 34);
 }
 

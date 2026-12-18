@@ -1415,6 +1415,8 @@ fn befehls_ids_n6() {
     assert_eq!(cmd::VIEW_LIBRARY, "builtin.view.library");
     assert_eq!(cmd::VIEW_EDITOR, "builtin.view.editor");
     assert_eq!(cmd::VIEW_MARKETPLACE, "builtin.view.marketplace");
+    assert_eq!(cmd::ACCOUNT_LOGIN, "builtin.account.login");
+    assert_eq!(cmd::ACCOUNT_LOGOUT, "builtin.account.logout");
     assert_eq!(cmd::FILE_EXPORT, "builtin.file.export");
     assert_eq!(cmd::ESCAPE, "builtin.escape");
     assert_eq!(

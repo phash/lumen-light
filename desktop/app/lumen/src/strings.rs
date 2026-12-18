@@ -1127,6 +1127,41 @@ ui_strings! {
     MARKETPLACE_DOWNLOADS_PREFIX = "Downloads: ";
     MARKETPLACE_GROUPS_PREFIX = "Setzt: ";
     MARKETPLACE_NO_PREVIEW = "Keine Vorschau";
+
+    // ----- N9 Task 13: Konto, eigene Presets, Melden -----
+    CMD_ACCOUNT_LOGIN = "Anmelden";
+    CMD_ACCOUNT_LOGOUT = "Abmelden";
+    ACCOUNT_LOGIN = "Anmelden";
+    ACCOUNT_LOGOUT = "Abmelden";
+    /// Konto-Leiste ohne Handle (nie E-Mail).
+    ACCOUNT_LOGGED_IN = "Angemeldet";
+    /// Kein Schluesselbund: Token nur im Speicher (M7.1).
+    ACCOUNT_NOT_PERSISTENT = "Anmeldung wird nicht gespeichert.";
+    ACCOUNT_LOGGING_IN = "Anmeldung im Browser …";
+    ACCOUNT_LOGIN_CANCEL = "Anmeldung abbrechen";
+    MY_PUBLISHED_TITLE = "Meine veröffentlichten Presets";
+    MY_PUBLISHED_EMPTY = "Noch keine veröffentlichten Presets.";
+    MY_PUBLISHED_LOADING = "Wird geladen …";
+    /// Hinter dem Namen eines automatisch versteckten Presets.
+    MY_PUBLISHED_HIDDEN = " (versteckt)";
+    MY_PUBLISHED_WITHDRAW = "Zurückziehen";
+    /// Zweiter Schritt: `withdrawn` ist endgueltig.
+    MY_PUBLISHED_WITHDRAW_CONFIRM = "Endgültig zurückziehen";
+    MY_PUBLISHED_WITHDRAWING = "Wird zurückgezogen …";
+    MY_PUBLISHED_WITHDRAWN = "Zurückgezogen.";
+    MARKETPLACE_REPORT = "Melden";
+    MARKETPLACE_REPORT_REASON = "Grund der Meldung";
+    MARKETPLACE_REPORT_CHOOSE = "Grund wählen …";
+    MARKETPLACE_REPORT_SEND = "Meldung senden";
+    MARKETPLACE_REPORT_SENDING = "Wird gesendet …";
+    MARKETPLACE_REPORT_CANCEL = "Melden abbrechen";
+    REPORT_SENT = "Meldung gesendet. Danke.";
+    /// Feste Gruende (Ruling R7: der Text geht als `reason` an den Server).
+    REPORT_REASON_SPAM = "Spam oder Werbung";
+    REPORT_REASON_COPY = "Kopie eines fremden Presets";
+    REPORT_REASON_PREVIEW = "Unangemessenes Vorschaubild";
+    REPORT_REASON_MISLEADING = "Irreführender Name oder Beschreibung";
+    REPORT_REASON_OTHER = "Anderer Grund";
     GENRE_BLACKANDWHITE = "Schwarzweiß";
     GENRE_OTHER = "Sonstiges";
 }

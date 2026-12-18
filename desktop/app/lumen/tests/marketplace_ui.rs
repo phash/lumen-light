@@ -98,11 +98,27 @@ impl M {
         self.laufen(2);
     }
 
-    /// Bereich offen, Meta ok, Liste mit `items`.
+    /// Bereich offen, Meta ok, Liste mit `items`, Konto abgemeldet.
     fn mit_liste(&mut self, items: Vec<PresetSummary>, next: Option<&str>) {
         self.oeffnen();
         self.antworte_meta(Ok(meta()));
         self.antworte_liste(items, next);
+        self.antworte_profil_abgemeldet();
+    }
+
+    /// Nach `Meta` fragt der Bereich den Anmeldestand (Task 13); ohne
+    /// Anmeldung antwortet der Thread mit dem Stand und `NotLoggedIn`.
+    fn antworte_profil_abgemeldet(&mut self) {
+        let request_id = self.id_von(|r| *r == NetRequest::Profile);
+        self.net.push(NetEvent::LoginState {
+            state: lumen_net::AccountState::LoggedOut,
+            notice: None,
+        });
+        self.net.push(NetEvent::Profile {
+            request_id,
+            result: Err(NetError::NotLoggedIn),
+        });
+        self.laufen(2);
     }
 
     fn listen(&self) -> Vec<NetRequest> {
@@ -175,6 +191,8 @@ fn marketplace_oeffnen_fragt_meta_dann_liste() {
         }]
     );
     m.antworte_liste(vec![summary(1, 1), summary(2, 1)], None);
+    // Task 13: Anmeldestand einmal erfragt (hier: abgemeldet).
+    m.antworte_profil_abgemeldet();
     assert!(m.l.gibt(ids::MARKETPLACE_GRID));
     assert!(m.l.gibt(&ids::marketplace_card(uuid(1))));
     assert!(m.l.gibt(&ids::marketplace_card(uuid(2))));

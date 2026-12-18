@@ -1,16 +1,20 @@
 //! Oberflaeche des Marketplace-Bereichs (Spec „App: UI“): Leiste mit
-//! Sortierung und Genre, Raster mit Vorschaubildern, „Mehr laden“ am Ende,
-//! Detail rechts mit grossem Vorschaubild und „Herunterladen“. Zeichnet nur;
-//! jede Bedienung wird eine `MktAction` fuer `logic()`.
+//! Sortierung, Genre und Konto (rechts), „Meine veröffentlichten Presets“
+//! (angemeldet), Raster mit Vorschaubildern, „Mehr laden“ am Ende, Detail
+//! rechts mit grossem Vorschaubild, „Herunterladen“ und „Melden“. Zeichnet
+//! nur; jede Bedienung wird eine `MktAction` fuer `logic()`, Anmelden und
+//! Abmelden ein Befehl (`MktAction::Command`).
 
 use egui::accesskit::Role;
 use egui::{
     Align2, Color32, ComboBox, FontId, Id, Rect, RichText, Sense, Ui, WidgetInfo, pos2, vec2,
 };
+use lumen_core::editor::keys::cmd;
 use lumen_core::profile_groups::{GroupKey, groups};
-use lumen_net::Sort;
 use lumen_net::wire::PresetSummary;
+use lumen_net::{AccountState, Sort};
 
+use super::account::{AccountAction, REPORT_REASONS};
 use super::previews::{PreviewSize, Slot};
 use super::state::{GENRES, MarketplaceState, MktAction, Phase, date_text, genre_label};
 use crate::ui::{a11y, ids};
@@ -48,6 +52,7 @@ pub fn show(ui: &mut Ui, s: &State, can_download: bool) -> Vec<MktAction> {
         .show(ui, |ui| {
             toolbar(ui, s, &mut out);
             notices(ui, s, &mut out);
+            my_published(ui, s, &mut out);
             ui.add_space(6.0);
             body(ui, s, &mut out);
         });
@@ -107,7 +112,131 @@ fn toolbar(ui: &mut Ui, s: &State, out: &mut Vec<MktAction>) {
         if let Some(g) = wahl {
             out.push(MktAction::Genre(g));
         }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            account_bar(ui, s, out);
+        });
     });
+}
+
+/// Konto-Leiste (rechts, von rechts nach links gezeichnet): „Anmelden“ bzw.
+/// Name + „Abmelden“, Hinweis ohne Schluesselbund. Nie E-Mail.
+fn account_bar(ui: &mut Ui, s: &State, out: &mut Vec<MktAction>) {
+    let a = s.account();
+    match a.state() {
+        AccountState::LoggedOut => {
+            let b = ui.button(strings::ACCOUNT_LOGIN);
+            a11y::set_test_id(ui.ctx(), b.id, ids::ACCOUNT_LOGIN);
+            if b.clicked() {
+                out.push(MktAction::Command(cmd::ACCOUNT_LOGIN));
+            }
+        }
+        AccountState::LoggingIn => {
+            let b = ui.button(strings::ACCOUNT_LOGIN_CANCEL);
+            a11y::set_test_id(ui.ctx(), b.id, ids::ACCOUNT_LOGIN_CANCEL);
+            if b.clicked() {
+                out.push(MktAction::Account(AccountAction::CancelLogin));
+            }
+            ui.label(RichText::new(strings::ACCOUNT_LOGGING_IN).color(theme::STONE_400));
+        }
+        AccountState::LoggedIn { .. } => {
+            let b = ui.button(strings::ACCOUNT_LOGOUT);
+            a11y::set_test_id(ui.ctx(), b.id, ids::ACCOUNT_LOGOUT);
+            if b.clicked() {
+                out.push(MktAction::Command(cmd::ACCOUNT_LOGOUT));
+            }
+            let name = a.display_name().unwrap_or(strings::ACCOUNT_LOGGED_IN);
+            let r = ui.label(RichText::new(name).color(theme::STONE_200));
+            a11y::set_test_id(ui.ctx(), r.id, ids::ACCOUNT_NAME);
+            if a.not_persistent() {
+                let r = ui
+                    .label(RichText::new(strings::ACCOUNT_NOT_PERSISTENT).color(theme::AMBER_300));
+                a11y::set_test_id(ui.ctx(), r.id, ids::ACCOUNT_NOT_PERSISTENT);
+            }
+        }
+    }
+}
+
+/// „Meine veröffentlichten Presets“ mit „Zurückziehen“ (nur angemeldet).
+/// Zurueckziehen ist endgueltig: erst nachfragen.
+fn my_published(ui: &mut Ui, s: &State, out: &mut Vec<MktAction>) {
+    let a = s.account();
+    if !a.logged_in() {
+        return;
+    }
+    let r = ui
+        .scope(|ui| {
+            ui.add_space(6.0);
+            ui.label(RichText::new(strings::MY_PUBLISHED_TITLE).strong());
+            if let Some(e) = a.my_error() {
+                ui.label(RichText::new(e).color(theme::RED_300));
+            }
+            match a.my_list() {
+                None => {
+                    if a.my_error().is_none() {
+                        ui.label(
+                            RichText::new(strings::MY_PUBLISHED_LOADING).color(theme::STONE_400),
+                        );
+                    }
+                }
+                Some([]) => {
+                    ui.label(RichText::new(strings::MY_PUBLISHED_EMPTY).color(theme::STONE_400));
+                }
+                Some(list) => {
+                    for p in list {
+                        ui.horizontal(|ui| {
+                            let mut name = p.name.clone();
+                            if p.status == "hidden" {
+                                name.push_str(strings::MY_PUBLISHED_HIDDEN);
+                            }
+                            ui.label(name);
+                            ui.label(
+                                RichText::new(date_text(&p.published_at)).color(theme::STONE_400),
+                            );
+                            if a.withdrawing() == Some(p.id) {
+                                ui.label(
+                                    RichText::new(strings::MY_PUBLISHED_WITHDRAWING)
+                                        .color(theme::STONE_400),
+                                );
+                                return;
+                            }
+                            let frei = a.withdrawing().is_none();
+                            let b = ui.add_enabled(
+                                frei,
+                                egui::Button::new(strings::MY_PUBLISHED_WITHDRAW),
+                            );
+                            a11y::set_test_id(ui.ctx(), b.id, &ids::my_published_withdraw(p.id));
+                            if b.clicked() {
+                                out.push(MktAction::Account(if a.confirm() == Some(p.id) {
+                                    AccountAction::CancelWithdraw
+                                } else {
+                                    AccountAction::AskWithdraw(p.id)
+                                }));
+                            }
+                            if a.confirm() == Some(p.id) {
+                                let b = ui.add_enabled(
+                                    frei,
+                                    egui::Button::new(
+                                        RichText::new(strings::MY_PUBLISHED_WITHDRAW_CONFIRM)
+                                            .color(theme::RED_300),
+                                    ),
+                                );
+                                a11y::set_test_id(
+                                    ui.ctx(),
+                                    b.id,
+                                    &ids::my_published_withdraw_confirm(p.id),
+                                );
+                                if b.clicked() {
+                                    out.push(MktAction::Account(AccountAction::Withdraw(p.id)));
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        })
+        .response;
+    a11y::set_group(ui.ctx(), r.id, strings::MY_PUBLISHED_TITLE);
+    a11y::set_test_id(ui.ctx(), r.id, ids::MY_PUBLISHED_LIST);
 }
 
 fn notices(ui: &mut Ui, s: &State, out: &mut Vec<MktAction>) {
@@ -359,8 +488,74 @@ fn detail(ui: &mut Ui, s: &State, p: &PresetSummary, can_download: bool, out: &m
             if b.clicked() {
                 out.push(MktAction::Download(p.id));
             }
+            report(ui, s, p, out);
         })
         .response;
     a11y::set_group(ui.ctx(), r.id, &p.name);
     a11y::set_test_id(ui.ctx(), r.id, ids::MARKETPLACE_DETAIL);
+}
+
+/// „Melden“ im Detail, nur angemeldet (M5); Gruende aus fester Liste
+/// (Ruling R7).
+fn report(ui: &mut Ui, s: &State, p: &PresetSummary, out: &mut Vec<MktAction>) {
+    let a = s.account();
+    if !a.logged_in() {
+        return;
+    }
+    ui.add_space(12.0);
+    let Some(r) = a.report().filter(|r| r.id == p.id) else {
+        let b = ui.small_button(strings::MARKETPLACE_REPORT);
+        a11y::set_test_id(ui.ctx(), b.id, ids::MARKETPLACE_REPORT);
+        if b.clicked() {
+            out.push(MktAction::Account(AccountAction::OpenReport(p.id)));
+        }
+        return;
+    };
+    let b = ui.small_button(strings::MARKETPLACE_REPORT);
+    a11y::set_test_id(ui.ctx(), b.id, ids::MARKETPLACE_REPORT);
+    let sending = r.req.is_some();
+    let aktuell = r
+        .reason
+        .and_then(|i| REPORT_REASONS.get(i).copied())
+        .unwrap_or(strings::MARKETPLACE_REPORT_CHOOSE);
+    let mut wahl = None;
+    let c = ui
+        .add_enabled_ui(!sending, |ui| {
+            ComboBox::from_id_salt("lumen-mkt-report-reason")
+                .selected_text(aktuell)
+                .width(ui.available_width())
+                .show_ui(ui, |ui| {
+                    for (i, text) in REPORT_REASONS.iter().enumerate() {
+                        if ui.selectable_label(r.reason == Some(i), *text).clicked() {
+                            wahl = Some(i);
+                        }
+                    }
+                })
+        })
+        .inner;
+    let id = c.response.id;
+    ui.ctx().accesskit_node_builder(id, |n| {
+        n.set_label(strings::MARKETPLACE_REPORT_REASON);
+    });
+    a11y::set_test_id(ui.ctx(), id, ids::MARKETPLACE_REPORT_REASON);
+    if let Some(i) = wahl {
+        out.push(MktAction::Account(AccountAction::ReportReason(i)));
+    }
+    ui.horizontal(|ui| {
+        let text = if sending {
+            strings::MARKETPLACE_REPORT_SENDING
+        } else {
+            strings::MARKETPLACE_REPORT_SEND
+        };
+        let b = ui.add_enabled(!sending && r.reason.is_some(), egui::Button::new(text));
+        a11y::set_test_id(ui.ctx(), b.id, ids::MARKETPLACE_REPORT_SEND);
+        if b.clicked() {
+            out.push(MktAction::Account(AccountAction::SendReport));
+        }
+        let b = ui.button(strings::MARKETPLACE_REPORT_CANCEL);
+        a11y::set_test_id(ui.ctx(), b.id, ids::MARKETPLACE_REPORT_CANCEL);
+        if b.clicked() {
+            out.push(MktAction::Account(AccountAction::CloseReport));
+        }
+    });
 }

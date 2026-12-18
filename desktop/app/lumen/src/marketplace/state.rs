@@ -13,6 +13,7 @@ use lumen_net::wire::{PresetDownload, PresetSummary};
 use lumen_net::{NetError, NetEvent, NetRequest, Sort};
 use uuid::Uuid;
 
+use super::account::{Account, AccountAction};
 use super::previews::{PreviewKey, PreviewSize, Previews};
 use crate::catalog_bridge::CatalogPort;
 use crate::net_bridge::NetPort;
@@ -79,6 +80,11 @@ pub enum MktAction {
     DismissNotice,
     /// Sichtbare Karten (nur bei Aenderung gemeldet, sonst bliebe `busy()` an).
     Visible(Vec<Uuid>),
+    /// Konto, eigene Presets, Melden (Task 13).
+    Account(AccountAction),
+    /// Befehl ueber den `CommandBus` (Anmelden/Abmelden); `ui()` gibt ihn an
+    /// `App::dispatch`, er erreicht `tick` nie.
+    Command(&'static str),
 }
 
 /// Text fuer einen Netzfehler: Netz weg = fester Text, Server-Texte 1:1.
@@ -111,10 +117,10 @@ pub struct MarketplaceState<T> {
     next_cursor: Option<String>,
     sort: Sort,
     genre: Option<String>,
-    detail: Option<Uuid>,
+    pub(super) detail: Option<Uuid>,
     download: Option<(u64, Uuid)>,
     adding: Option<Adding>,
-    notice: Option<Notice>,
+    pub(super) notice: Option<Notice>,
     preview_reqs: HashMap<u64, PreviewKey>,
     /// Schon geholte Vorschauen dieser Liste (nie zweimal anfragen; nur eine
     /// aus der LRU verdraengte darf neu, Review Task 12).
@@ -124,6 +130,10 @@ pub struct MarketplaceState<T> {
     actions: Vec<MktAction>,
     /// Zuletzt angelegtes bzw. schon vorhandenes Preset (M7.4 „waehlt es aus“).
     local_preset: Option<PresetId>,
+    /// Konto (Task 13, `account.rs`).
+    pub(super) account: Account,
+    /// Nach dem Oeffnen einmal den Kontostand pruefen, sobald `Meta` ok ist.
+    account_check: bool,
     pub previews: Previews<T>,
 }
 
@@ -150,6 +160,8 @@ impl<T> MarketplaceState<T> {
             visible: Vec::new(),
             actions: Vec::new(),
             local_preset: None,
+            account: Account::default(),
+            account_check: false,
             previews,
         }
     }
@@ -210,6 +222,21 @@ impl<T> MarketplaceState<T> {
             || self.download.is_some()
             || !self.preview_reqs.is_empty()
             || !self.actions.is_empty()
+            || self.account.busy()
+    }
+
+    /// Esc im Bereich: erst „Melden“, dann die Rueckfrage beim
+    /// Zurueckziehen, dann das Detail (`None` = nichts offen).
+    pub fn esc_action(&self) -> Option<MktAction> {
+        if self.account.report().is_some() {
+            Some(MktAction::Account(AccountAction::CloseReport))
+        } else if self.account.confirm().is_some() {
+            Some(MktAction::Account(AccountAction::CancelWithdraw))
+        } else if self.detail.is_some() {
+            Some(MktAction::CloseDetail)
+        } else {
+            None
+        }
     }
 
     // ----- Aendern -----
@@ -222,6 +249,7 @@ impl<T> MarketplaceState<T> {
     /// Bereich geoeffnet (Nutzeraktion): ohne Liste wird geladen.
     pub fn open(&mut self) {
         self.open = true;
+        self.account_check = true;
         if !matches!(self.phase, Phase::Ready) {
             self.start_pending = true;
         }
@@ -251,12 +279,16 @@ impl<T> MarketplaceState<T> {
         self.fetched.clear();
         self.visible.clear();
         self.actions.clear();
+        self.account_check = false;
+        self.account.on_close();
         // Texturen frei (eigenes 48-MiB-Budget nur solange der Bereich offen ist).
         self.previews.clear();
     }
 
     /// Aktionen ausfuehren, Vorschaubilder nachfragen (nur `logic()`).
     pub fn tick(&mut self, net: &mut dyn NetPort, catalog: Option<&dyn CatalogPort>) {
+        // Anmelden/Abmelden auch bei geschlossenem Bereich (Befehle).
+        self.run_account_cmds(net);
         if !self.open {
             return;
         }
@@ -265,6 +297,11 @@ impl<T> MarketplaceState<T> {
         }
         for a in std::mem::take(&mut self.actions) {
             self.run(a, net, catalog);
+        }
+        // Konto erst nach erfolgreichem `Meta` (Server erreichbar).
+        if self.account_check && self.meta_ok && self.meta_req.is_none() {
+            self.account_check = false;
+            self.account_after_meta(net);
         }
         self.request_previews(net);
     }
@@ -319,6 +356,8 @@ impl<T> MarketplaceState<T> {
             }
             MktAction::DismissNotice => self.notice = None,
             MktAction::Visible(v) => self.visible = v,
+            MktAction::Account(a) => self.account_action(a, net),
+            MktAction::Command(_) => {}
         }
     }
 
@@ -380,6 +419,9 @@ impl<T> MarketplaceState<T> {
         next_req: &mut dyn FnMut() -> u64,
         net: &mut dyn NetPort,
     ) {
+        let Some(e) = self.on_account_event(e, catalog, next_req, net) else {
+            return;
+        };
         match e {
             NetEvent::Meta { request_id, result } if self.meta_req == Some(request_id) => {
                 self.meta_req = None;
@@ -453,8 +495,17 @@ impl<T> MarketplaceState<T> {
                     }
                 }
             }
-            // Konto, Veroeffentlichen, veraltete Antworten: nicht hier.
+            // Veroeffentlichen (Task 14), veraltete Antworten: nicht hier.
             _ => {}
+        }
+    }
+
+    /// Zurueckgezogenes Preset aus Liste und Detail nehmen.
+    pub(super) fn remove_item(&mut self, id: Uuid) {
+        self.items.retain(|p| p.id != id);
+        self.visible.retain(|v| *v != id);
+        if self.detail == Some(id) {
+            self.detail = None;
         }
     }
 

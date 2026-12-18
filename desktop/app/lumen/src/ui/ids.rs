@@ -412,11 +412,37 @@ test_ids! {
     MARKETPLACE_NOTICE_CLOSE = "marketplace-notice-close";
     /// „Mit einer neueren Lumen-Version erstellt.“ im Detail.
     MARKETPLACE_NEWER = "marketplace-newer";
+
+    // ----- N9 Task 13: Konto, eigene Presets, Melden (Desktop-IDs) -----
+    ACCOUNT_LOGIN = "account-login";
+    /// Anmeldung im Browser laeuft: abbrechen.
+    ACCOUNT_LOGIN_CANCEL = "account-login-cancel";
+    ACCOUNT_LOGOUT = "account-logout";
+    /// Handle bzw. „Angemeldet“ (nie E-Mail).
+    ACCOUNT_NAME = "account-name";
+    /// „Anmeldung wird nicht gespeichert.“
+    ACCOUNT_NOT_PERSISTENT = "account-not-persistent";
+    MY_PUBLISHED_LIST = "my-published-list";
+    /// „Melden“ im Detail (nur angemeldet).
+    MARKETPLACE_REPORT = "marketplace-report";
+    MARKETPLACE_REPORT_REASON = "marketplace-report-reason";
+    MARKETPLACE_REPORT_SEND = "marketplace-report-send";
+    MARKETPLACE_REPORT_CANCEL = "marketplace-report-cancel";
 }
 
 /// Karte im Marketplace-Raster (`marketplace-card-{id}`).
 pub fn marketplace_card(id: uuid::Uuid) -> String {
     format!("marketplace-card-{id}")
+}
+
+/// „Zurückziehen“ eines eigenen Presets (`my-published-withdraw-{id}`).
+pub fn my_published_withdraw(id: uuid::Uuid) -> String {
+    format!("my-published-withdraw-{id}")
+}
+
+/// Zweiter Schritt „Endgültig zurückziehen“ (`my-published-withdraw-confirm-{id}`).
+pub fn my_published_withdraw_confirm(id: uuid::Uuid) -> String {
+    format!("my-published-withdraw-confirm-{id}")
 }
 
 // ----- N7 Task 12: Presets -----

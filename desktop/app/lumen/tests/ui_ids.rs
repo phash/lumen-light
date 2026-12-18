@@ -399,6 +399,20 @@ const MARKETPLACE: &[&str] = &[
     ids::MARKETPLACE_NEWER,
 ];
 
+/// N9 Task 13 Konto: Szenario `tests/marketplace_account.rs` `testids_vollstaendig`.
+const KONTO: &[&str] = &[
+    ids::ACCOUNT_LOGIN,
+    ids::ACCOUNT_LOGIN_CANCEL,
+    ids::ACCOUNT_LOGOUT,
+    ids::ACCOUNT_NAME,
+    ids::ACCOUNT_NOT_PERSISTENT,
+    ids::MY_PUBLISHED_LIST,
+    ids::MARKETPLACE_REPORT,
+    ids::MARKETPLACE_REPORT_REASON,
+    ids::MARKETPLACE_REPORT_SEND,
+    ids::MARKETPLACE_REPORT_CANCEL,
+];
+
 #[test]
 fn ids_vollstaendig_abgedeckt() {
     let mut abgedeckt: BTreeSet<&str> = BTreeSet::new();
@@ -442,6 +456,7 @@ fn ids_vollstaendig_abgedeckt() {
         BATCH,
         EDITOR_1TO1,
         MARKETPLACE,
+        KONTO,
     ] {
         for id in liste {
             assert!(abgedeckt.insert(id), "{id} doppelt in den Szenarien");
