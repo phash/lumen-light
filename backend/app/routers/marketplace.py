@@ -4,12 +4,12 @@ Sicherheitsmodell:
 - Browsen (list + detail) ist OEFFENTLICH (kein current_user) — fuer SEO
   und damit Interessenten Presets ohne Account ansehen koennen. Die
   Responses enthalten keine user-spezifischen Felder.
-- Apply, Fork und Report brauchen weiterhin einen authentifizierten User
-  (current_user) und sind ratelimitiert.
-- Auto-Hide bei report_count >= 3 setzt das Preset still auf private
-  zurueck, entfernt die Vorschau und sperrt den Creator fuer weitere
-  Veroeffentlichungen (users.publish_blocked_until, app/moderation.py) —
-  Creator-Nachricht kommt erst mit SMTP (Backlog).
+- Report braucht einen authentifizierten User (current_user) und ist
+  ratelimitiert.
+- Auto-Hide bei report_count >= 3 setzt das Preset still auf status
+  'hidden' und sperrt den Creator fuer weitere Veroeffentlichungen
+  (users.publish_blocked_until, app/moderation.py) — Creator-Nachricht
+  kommt erst mit SMTP (Backlog).
 """
 import base64
 import binascii
@@ -18,8 +18,7 @@ from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from sqlalchemy import desc, func, select, update
-from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy import desc, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -27,22 +26,15 @@ from app.auth import current_user
 from app.config import settings
 from app.database import get_db
 from app.moderation import REPORT_AUTOHIDE_THRESHOLD, block_publishing
-from app.models import Preset, PresetApply, PresetReport, User
-from app.previews import clear_preview, delete_preview_object
+from app.models import Preset, PresetReport, User
 from app.rate_limit import limiter
-from app.routers.presets import ensure_preset_quota
 from app.schemas import (
-    Adjustments,
-    MarketplaceApplyOut,
     MarketplaceDetailOut,
     MarketplaceListItem,
     MarketplaceListOut,
-    MaskData,
     PresetGenre,
-    PresetOut,
     PresetReportIn,
 )
-from app.storage import StorageService, get_storage
 
 
 logger = logging.getLogger(__name__)
@@ -50,10 +42,6 @@ router = APIRouter()
 
 PAGE_LIMIT_DEFAULT = 24
 PAGE_LIMIT_MAX = 60
-# Spaltenlaenge presets.name (String(80)) — Fork-Namen muessen hineinpassen.
-PRESET_NAME_MAX = 80
-FORK_SUFFIX = " (Kopie)"
-MAX_FORK_SUFFIX = 50
 # Deep-Pagination-Schutz: bei riesigem `cursor` wuerde Postgres linear
 # scannen. Bei unrealistisch hohem Offset einfach 422.
 MAX_CURSOR_OFFSET = 10_000
@@ -79,24 +67,6 @@ def _escape_like(term: str) -> str:
     return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
-def _fork_name(src_name: str, n: int) -> str:
-    """'<Name> (Kopie)' bzw. '<Name> (Kopie) <n>' — Basisname so gekuerzt,
-    dass das Ergebnis in presets.name (80 Zeichen) passt."""
-    suffix = FORK_SUFFIX if n == 1 else f"{FORK_SUFFIX} {n}"
-    return src_name[: PRESET_NAME_MAX - len(suffix)] + suffix
-
-
-def _preview_url(storage: StorageService, preset: Preset) -> str | None:
-    """Signiert AUSSCHLIESSLICH die serverseitig erzeugte Vorschau
-    (presets.preview_key, siehe app/previews.py) — nie das Original des
-    Creators. Ohne Vorschau (Bild pending/failed/geloescht, Bestandspreset
-    vor dem Backfill) -> None."""
-    if not preset.preview_key:
-        return None
-    url, _ = storage.presign_get(preset.preview_key)
-    return url
-
-
 @router.get("/presets", response_model=MarketplaceListOut)
 @limiter.limit("120/minute")
 async def list_marketplace_presets(
@@ -107,11 +77,10 @@ async def list_marketplace_presets(
     cursor: str | None = Query(default=None),
     limit: int = Query(default=PAGE_LIMIT_DEFAULT, ge=1, le=PAGE_LIMIT_MAX),
     db: AsyncSession = Depends(get_db),
-    storage: StorageService = Depends(get_storage),
 ) -> MarketplaceListOut:
     offset = _decode_cursor(cursor) if cursor else 0
     stmt = select(Preset, User).join(User, User.id == Preset.user_id).where(
-        Preset.visibility == "public",
+        Preset.status == "public",
         # Presets gesperrter Accounts verschwinden aus dem Marketplace.
         User.is_disabled.is_(False),
     )
@@ -122,7 +91,7 @@ async def list_marketplace_presets(
             Preset.name.ilike(f"%{_escape_like(q)}%", escape="\\")
         )
     if sort == "popular":
-        stmt = stmt.order_by(desc(Preset.apply_count), desc(Preset.published_at), Preset.id)
+        stmt = stmt.order_by(desc(Preset.download_count), desc(Preset.published_at), Preset.id)
     else:
         stmt = stmt.order_by(desc(Preset.published_at), Preset.id)
     stmt = stmt.offset(offset).limit(limit + 1)
@@ -140,9 +109,10 @@ async def list_marketplace_presets(
                 genre=preset.genre,
                 description=preset.description,
                 creator_handle=creator.handle,
-                apply_count=preset.apply_count,
+                download_count=preset.download_count,
                 published_at=preset.published_at,
-                preview_url=_preview_url(storage, preset),
+                # Vorschau-Route kommt mit Task 2 (preset_previews).
+                preview_url=None,
             )
         )
     return MarketplaceListOut(
@@ -160,7 +130,7 @@ async def _load_public_preset(
             .join(User, User.id == Preset.user_id)
             .where(
                 Preset.id == preset_id,
-                Preset.visibility == "public",
+                Preset.status == "public",
                 User.is_disabled.is_(False),
             )
         )
@@ -176,7 +146,6 @@ async def get_marketplace_preset(
     request: Request,
     preset_id: UUID,
     db: AsyncSession = Depends(get_db),
-    storage: StorageService = Depends(get_storage),
 ) -> MarketplaceDetailOut:
     preset, creator = await _load_public_preset(db, preset_id)
     return MarketplaceDetailOut(
@@ -186,94 +155,10 @@ async def get_marketplace_preset(
         description=preset.description,
         creator_handle=creator.handle,
         creator_bio=creator.bio,
-        apply_count=preset.apply_count,
+        download_count=preset.download_count,
         published_at=preset.published_at,
-        preview_url=_preview_url(storage, preset),
+        preview_url=None,
     )
-
-
-@router.post("/presets/{preset_id}/apply", response_model=MarketplaceApplyOut)
-@limiter.limit("60/minute")
-async def apply_marketplace_preset(
-    request: Request,
-    preset_id: UUID,
-    user: User = Depends(current_user),
-    db: AsyncSession = Depends(get_db),
-) -> MarketplaceApplyOut:
-    preset, _creator = await _load_public_preset(db, preset_id)
-    # Dedupe: pro (User, Preset, Tag) zaehlt nur der erste Apply — sonst
-    # pusht ein einzelner Account per Wiederholung sein Preset in "popular".
-    # INSERT ... ON CONFLICT DO NOTHING ist race-frei; nur bei neu
-    # angelegter Zeile atomar inkrementieren.
-    inserted = (
-        await db.execute(
-            pg_insert(PresetApply)
-            .values(user_id=user.id, preset_id=preset.id, day=func.current_date())
-            .on_conflict_do_nothing()
-            .returning(PresetApply.preset_id)
-        )
-    ).scalar_one_or_none()
-    if inserted is not None:
-        await db.execute(
-            update(Preset)
-            .where(Preset.id == preset.id)
-            .values(apply_count=Preset.apply_count + 1)
-        )
-    await db.commit()
-    return MarketplaceApplyOut(
-        adjustments=Adjustments.model_validate(preset.adjustments),
-        masks=[MaskData.model_validate(m) for m in preset.masks],
-    )
-
-
-@router.post(
-    "/presets/{preset_id}/fork",
-    response_model=PresetOut,
-    status_code=status.HTTP_201_CREATED,
-)
-@limiter.limit("60/minute")
-async def fork_marketplace_preset(
-    request: Request,
-    preset_id: UUID,
-    user: User = Depends(current_user),
-    db: AsyncSession = Depends(get_db),
-) -> PresetOut:
-    src, _ = await _load_public_preset(db, preset_id)
-    # Kontingent inkl. Sperre der User-Row (race-frei, L5).
-    await ensure_preset_quota(db, user)
-    # INSERT ... ON CONFLICT DO NOTHING auf uq_presets_user_name statt
-    # "SELECT pruefen, dann INSERT": parallele Forks desselben Presets
-    # kollidieren sonst zwischen Check und Commit (IntegrityError -> 500).
-    # Bei Konflikt einfach den naechsten Suffix probieren.
-    fork_id: UUID | None = None
-    for n in range(1, MAX_FORK_SUFFIX + 1):
-        fork_id = (
-            await db.execute(
-                pg_insert(Preset)
-                .values(
-                    user_id=user.id,
-                    name=_fork_name(src.name, n),
-                    adjustments=dict(src.adjustments),
-                    masks=list(src.masks),
-                    # Geometrie (Crop/Straighten/Lens) ist Teil des Preset-
-                    # Inhalts und muss mitkopiert werden.
-                    geometry=dict(src.geometry) if src.geometry else None,
-                    visibility="private",
-                    # Genre/Description/Preview NICHT mitkopieren — privat.
-                )
-                .on_conflict_do_nothing(constraint="uq_presets_user_name")
-                .returning(Preset.id)
-            )
-        ).scalar_one_or_none()
-        if fork_id is not None:
-            break
-    if fork_id is None:
-        await db.rollback()
-        raise HTTPException(status_code=409, detail="Zu viele Forks dieses Presets.")
-    fork = (await db.execute(select(Preset).where(Preset.id == fork_id))).scalar_one()
-    await db.commit()
-    await db.refresh(fork)
-    return PresetOut.model_validate(fork)
 
 
 @router.post(
@@ -287,7 +172,6 @@ async def report_marketplace_preset(
     payload: PresetReportIn,
     user: User = Depends(current_user),
     db: AsyncSession = Depends(get_db),
-    storage: StorageService = Depends(get_storage),
 ) -> None:
     preset, _ = await _load_public_preset(db, preset_id)
     # Eigene Presets melden ist sinnlos (und wuerde den eigenen Report-Count
@@ -335,16 +219,11 @@ async def report_marketplace_preset(
         )
     ).scalar_one()
     locked.report_count = int(count)
-    stale_preview: str | None = None
-    if count >= REPORT_AUTOHIDE_THRESHOLD and locked.visibility == "public":
-        locked.visibility = "private"
-        locked.published_at = None
-        # L4: oeffentliche Vorschau mit zurueckziehen (Objekt nach Commit).
-        stale_preview = clear_preview(locked)
+    if count >= REPORT_AUTOHIDE_THRESHOLD and locked.status == "public":
+        locked.status = "hidden"
         # L3: Sperre am Creator, nicht am Preset.
         await block_publishing(db, locked.user_id)
         logger.warning(
             "preset %s auto-hidden after %d reports", locked.id, count
         )
     await db.commit()
-    await delete_preview_object(storage, stale_preview)

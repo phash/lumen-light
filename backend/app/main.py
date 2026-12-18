@@ -12,7 +12,7 @@ from app.body_limit import BodySizeLimitMiddleware
 from app.config import settings
 from app.database import engine
 from app.rate_limit import limiter
-from app.routers import admin, auth, feedback, images, marketplace, presets
+from app.routers import admin, auth, marketplace
 
 
 logger = logging.getLogger("lumen.startup")
@@ -46,7 +46,7 @@ _is_production = settings.env.lower() == "production"
 app = FastAPI(
     title="Lumen · light API",
     version="0.1.0",
-    description="Backend für den browser-basierten RAW-Entwickler.",
+    description="Marketplace-Backend für Lumen.",
     lifespan=lifespan,
     # Production: keine Schema-Disclosure via /docs, /redoc, /openapi.json.
     docs_url=None if _is_production else "/docs",
@@ -76,17 +76,14 @@ app.add_middleware(
     # (z.B. CONNECT) ungewollt erlaubt sind.
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type"],
-    # Pagination-Gesamtzahl fuer GET /images und GET /presets.
+    # Pagination-Gesamtzahl der Admin-Listen.
     expose_headers=["X-Total-Count"],
 )
 
 app.include_router(auth.router, prefix="/api/v1/auth", tags=["auth"])
-app.include_router(presets.router, prefix="/api/v1/presets", tags=["presets"])
-app.include_router(images.router, prefix="/api/v1/images", tags=["images"])
 app.include_router(
     marketplace.router, prefix="/api/v1/marketplace", tags=["marketplace"]
 )
-app.include_router(feedback.router, prefix="/api/v1/feedback", tags=["feedback"])
 app.include_router(admin.router, prefix="/api/v1/admin", tags=["admin"])
 
 

@@ -1,5 +1,5 @@
 """Admin-Bereich: Role-Gating, User-Liste, Disable-Toggle, Stats,
-Feedback-Inbox + PATCH."""
+Moderation."""
 from __future__ import annotations
 
 import pytest
@@ -25,8 +25,6 @@ async def test_admin_can_list_users(client, admin_user, user_a, user_b):
     for key in (
         "presetCount",
         "publishedPresetCount",
-        "imageCount",
-        "feedbackCount",
         "isDisabled",
     ):
         assert key in me, f"Feld {key} fehlt im AdminUserOut"
@@ -71,58 +69,9 @@ async def test_admin_stats(client, admin_user, user_a):
         "userDisabledCount",
         "presetCount",
         "presetPublishedCount",
-        "imageCount",
-        "feedbackOpenCount",
         "reportOpenCount",
     ):
         assert key in s
-
-
-@pytest.mark.asyncio
-async def test_admin_feedback_inbox(client, admin_user, user_a):
-    # User submitted Feedback
-    r = await client.post(
-        "/api/v1/feedback",
-        headers=user_a["headers"],
-        json={
-            "kind": "bug",
-            "message": "Etwas ist kaputt — die Tonkurve laesst sich nicht resetten.",
-            "page": "/editor",
-        },
-    )
-    assert r.status_code == 201, r.text
-    fb_id = r.json()["id"]
-    assert fb_id is not None
-
-    # Admin sieht es
-    listing = await client.get(
-        "/api/v1/admin/feedback", headers=admin_user["headers"]
-    )
-    assert listing.status_code == 200
-    items = listing.json()
-    assert any(i["id"] == fb_id for i in items)
-    found = next(i for i in items if i["id"] == fb_id)
-    assert found["kind"] == "bug"
-    assert found["userEmail"] == user_a["user"]["email"]
-    assert found["status"] == "new"
-
-    # PATCH triagiert
-    p = await client.patch(
-        f"/api/v1/admin/feedback/{fb_id}",
-        headers=admin_user["headers"],
-        json={"status": "triaged", "adminNotes": "Geprueft, betrifft Edge-Case."},
-    )
-    assert p.status_code == 200
-    assert p.json()["status"] == "triaged"
-    assert p.json()["adminNotes"].startswith("Geprueft")
-
-    # Filter status=closed liefert das nicht
-    closed_only = await client.get(
-        "/api/v1/admin/feedback?status_filter=closed",
-        headers=admin_user["headers"],
-    )
-    assert closed_only.status_code == 200
-    assert all(i["id"] != fb_id for i in closed_only.json())
 
 
 @pytest.mark.asyncio
@@ -172,16 +121,6 @@ def test_has_admin_role_absent():
     assert _has_admin_role({}) is False
 
 
-@pytest.mark.asyncio
-async def test_admin_feedback_patch_invalid_id_404(client, admin_user):
-    r = await client.patch(
-        "/api/v1/admin/feedback/00000000-0000-0000-0000-000000000000",
-        headers=admin_user["headers"],
-        json={"status": "closed"},
-    )
-    assert r.status_code == 404
-
-
 def test_has_admin_role_ignoriert_fremde_clients():
     """Eine admin-Rolle an einem beliebigen anderen Client macht niemanden
     zum Lumen-Admin — nur realm_access oder der eigene API-Client zaehlen."""
@@ -193,31 +132,23 @@ def test_has_admin_role_ignoriert_fremde_clients():
     )
 
 
-
 @pytest.mark.asyncio
 async def test_admin_kann_auto_verstecktes_preset_wiederherstellen(
     client, admin_user, user_a, db_session, monkeypatch
 ):
     """Moderation: Admin sieht gemeldete Presets und kann die Meldungen
     verwerfen; danach darf der Creator wieder veroeffentlichen."""
-    from sqlalchemy import update
-
-    from app.models import Preset
-
-    r = await client.post(
-        "/api/v1/presets",
-        headers=user_a["headers"],
-        json={"name": "zu-unrecht", "adjustments": {"exposure": 0}},
-    )
-    pid = r.json()["id"]
-    await db_session.execute(
-        update(Preset).where(Preset.id == pid).values(report_count=3)
-    )
-    await db_session.commit()
-
     from uuid import UUID
 
     from app.models import PresetReport
+    from tests.seed import seed_preset
+
+    preset = await seed_preset(
+        db_session, user_a["user"]["id"], "zu-unrecht", status="hidden"
+    )
+    preset.report_count = 3
+    await db_session.commit()
+    pid = str(preset.id)
 
     db_session.add(PresetReport(preset_id=UUID(pid), reason="Spam-Name"))
     await db_session.commit()

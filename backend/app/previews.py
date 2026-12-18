@@ -1,17 +1,11 @@
-"""Serverseitige Marketplace-Vorschau (Review 2026-11, M3).
+"""Serverseitige Marketplace-Vorschau (Review 2026-11, M3; N9).
 
-Oeffentliche Presets zeigen im Marketplace ein Vorschaubild. Frueher wurde
-dafuer das Original des Creators (volle Aufloesung, ggf. mit Metadaten, die
-der Client-EXIF-Strip verpasst hat) per Pre-Signed GET ausgeliefert. Jetzt
-erzeugt der Server beim Veroeffentlichen ein eigenes JPEG:
+Oeffentliche Presets zeigen im Marketplace ein Vorschaubild. Die App laedt
+beim Veroeffentlichen ein JPEG hoch; der Server kodiert es neu und speichert
+nur das eigene Ergebnis (Tabelle preset_previews):
 
-- Quelle: das bestaetigte (ready) JPEG des Users aus S3 (Threadpool).
 - Pillow: Orientierung anwenden, auf max. PREVIEW_MAX_EDGE px verkleinern,
   als frisches RGB-Bild ohne EXIF/ICC/IPTC/XMP neu kodieren.
-- Ablage unter <uid>/previews/<preset_id>-<version>.jpg (versioniert, Review
-  2026-11 r2), Key in presets.preview_key.
-
-Der Marketplace signiert ausschliesslich preview_key, nie Originale.
 
 Security-Audit 2026-11 (B-1): Pillow dekodiert nie im API-Prozess, sondern
 in einem kurzlebigen Subprozess (app/image_decode.py) mit rlimit und leerer
@@ -32,18 +26,10 @@ import sys
 import threading
 import time
 from pathlib import Path
-from uuid import UUID
 
-from fastapi import HTTPException, status
-from fastapi.concurrency import run_in_threadpool
-from limits import parse as parse_limit
 from PIL import Image as PILImage
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import image_decode
-from app.models import Image, Preset
-from app.storage import ObjectNotFound, StorageService
 
 
 logger = logging.getLogger(__name__)
@@ -58,27 +44,16 @@ MAX_SOURCE_PIXELS = 100_000_000
 # wirft ab 2x dieser Grenze DecompressionBombError; dazwischen greift die
 # eigene Pruefung in image_decode.decode_clean.
 PILImage.MAX_IMAGE_PIXELS = MAX_SOURCE_PIXELS
-# Obergrenze der Quelldatei, die in den API-Speicher geladen wird (M1).
-# Handy-/Kamera-JPEGs liegen deutlich darunter.
-MAX_SOURCE_BYTES = 25 * 1024 * 1024
 # Prozessweit hoechstens so viele gleichzeitige Builds (M1): jeder haelt
-# Quelle (bis MAX_SOURCE_BYTES) plus dekodierte Pixel im Speicher.
+# Quelle plus dekodierte Pixel im Speicher.
 MAX_CONCURRENT_BUILDS = 2
 _BUILD_SEMAPHORE = threading.BoundedSemaphore(MAX_CONCURRENT_BUILDS)
-# So lange wartet ein Build (im Threadpool) auf einen freien Slot -> 503.
+# So lange wartet ein Build (im Threadpool) auf einen freien Slot.
 BUILD_SLOT_TIMEOUT_SECONDS = 20.0
-# Eigenes Limit fuer vorschau-erzeugende Requests pro User (zusaetzlich zu
-# den 60/min der Preset-Endpoints): Publish/Unpublish-Toggeln erzeugt
-# jedes Mal einen neuen Build.
-PREVIEW_BUILDS_PER_MINUTE = 10
-_BUILD_RATE = parse_limit(f"{PREVIEW_BUILDS_PER_MINUTE}/minute")
 
 INVALID_PREVIEW_DETAIL = "Vorschaubild ungültig — bitte ein anderes JPEG wählen."
 BUSY_PREVIEW_DETAIL = (
     "Vorschau-Erzeugung gerade ausgelastet — bitte gleich erneut versuchen."
-)
-RATE_PREVIEW_DETAIL = (
-    "Zu viele Vorschau-Erzeugungen — bitte warte eine Minute."
 )
 
 
@@ -91,30 +66,13 @@ class PreviewBusy(RuntimeError):
     """Kein freier Build-Slot innerhalb von BUILD_SLOT_TIMEOUT_SECONDS."""
 
 
-def check_preview_build_rate(user_id: UUID) -> None:
-    """429, wenn der User sein Build-Kontingent pro Minute verbraucht hat.
-    Nutzt den Storage des globalen slowapi-Limiters (Redis in Prod)."""
-    from app.rate_limit import limiter
-
-    if not limiter.enabled:
-        return
-    if not limiter.limiter.hit(_BUILD_RATE, "preview-build", str(user_id)):
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail=RATE_PREVIEW_DETAIL,
-        )
-
-
 # ---------- Dekodieren im Subprozess (Security-Audit 2026-11, B-1) ----------
 
-# Adressraum-Grenze des Dekodier-Subprozesses (RLIMIT_AS). API-Pfade
-# (Marketplace-Vorschau, Browser-Upload) dekodieren nur JPEG, das per
-# draft() direkt verkleinert dekodiert wird -> 768 MB reichen und begrenzen
-# 4 API-Worker x 2 Slots auf ~6 GB im schlimmsten Fall.
+# Adressraum-Grenze des Dekodier-Subprozesses (RLIMIT_AS). Die
+# Marketplace-Vorschau dekodiert nur JPEG, das per draft() direkt
+# verkleinert dekodiert wird -> 768 MB reichen und begrenzen 4 API-Worker
+# x 2 Slots auf ~6 GB im schlimmsten Fall.
 DECODE_MEMORY_LIMIT_BYTES = 768 * 1024 * 1024
-# Backfill-Skript (PNG/TIFF bis 100 MP ohne DCT-Skalierung: RGBA + RGB-Kopie
-# ~ 700 MB plus Interpreter) laeuft als Einzelprozess mit mehr Spielraum.
-BACKFILL_DECODE_MEMORY_LIMIT_BYTES = 1536 * 1024 * 1024
 # CPU-Zeit (RLIMIT_CPU) und Wanduhr-Grenze pro Dekodierung.
 DECODE_CPU_SECONDS = 20
 DECODE_TIMEOUT_SECONDS = 30.0
@@ -341,10 +299,40 @@ def _run_decoder(
     return blobs
 
 
-def render_preview(data: bytes) -> bytes:
-    """JPEG-Bytes -> verkleinertes, metadatenfreies JPEG. Wirft PreviewError."""
+def jpeg_size(data: bytes) -> tuple[int, int]:
+    """(Breite, Hoehe) aus dem ersten SOF-Segment eines JPEGs. Nur fuer das
+    eigene, vom Dekodierer erzeugte JPEG gedacht (kein Dekodieren im
+    API-Prozess). Wirft PreviewError, wenn kein Frame-Header gefunden wird."""
+    pos = 2
+    n = len(data)
+    while pos + 4 <= n:
+        if data[pos] != 0xFF:
+            raise PreviewError("JPEG-Struktur ungueltig.")
+        marker = data[pos + 1]
+        if marker == 0xFF:
+            pos += 1
+            continue
+        length = int.from_bytes(data[pos + 2:pos + 4], "big")
+        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+            if pos + 9 > n:
+                break
+            height = int.from_bytes(data[pos + 5:pos + 7], "big")
+            width = int.from_bytes(data[pos + 7:pos + 9], "big")
+            return width, height
+        pos += 2 + length
+    raise PreviewError("JPEG ohne Frame-Header.")
+
+
+def render_preview(data: bytes) -> tuple[bytes, int, int]:
+    """JPEG-Bytes -> (verkleinertes, metadatenfreies JPEG, Breite, Hoehe).
+    Dekodieren und Neu-Kodieren nur im Subprozess. Blockierend -> nur im
+    Threadpool bzw. ueber build_preview. Wirft PreviewError."""
     # Modul-Grenze zur Laufzeit lesen (Tests patchen sie).
-    return _run_decoder(data, "preview", ("JPEG",), PREVIEW_MAX_EDGE, MAX_SOURCE_PIXELS)[0]
+    jpeg = _run_decoder(
+        data, "preview", ("JPEG",), PREVIEW_MAX_EDGE, MAX_SOURCE_PIXELS
+    )[0]
+    width, height = jpeg_size(jpeg)
+    return jpeg, width, height
 
 
 def _acquire_build_slot() -> None:
@@ -352,200 +340,11 @@ def _acquire_build_slot() -> None:
         raise PreviewBusy("Kein freier Vorschau-Slot.")
 
 
-def _build_preview(storage: StorageService, source_key: str, preview_key: str) -> None:
-    """Blockierend (boto3 + Pillow) — nur im Threadpool aufrufen. Der
-    Semaphore deckt Download UND Dekodieren ab (beides speicherintensiv)."""
+def build_preview(data: bytes) -> tuple[bytes, int, int]:
+    """render_preview unter dem prozessweiten Build-Semaphore. Blockierend
+    -> Threadpool. Wirft PreviewError bzw. PreviewBusy (kein freier Slot)."""
     _acquire_build_slot()
     try:
-        try:
-            data = storage.get_bytes(source_key, MAX_SOURCE_BYTES)
-        except ValueError as exc:
-            raise PreviewError(str(exc)) from exc
-        rendered = render_preview(data)
-        del data
-        storage.put_bytes(preview_key, rendered, "image/jpeg")
+        return render_preview(data)
     finally:
         _BUILD_SEMAPHORE.release()
-
-
-# ---------- H2a: Vorschaubilder pro Bild ----------
-
-# Lange Kante der beiden gespeicherten Groessen: Liste/Kachel und Lupe.
-THUMB_EDGE = 400
-THUMB_PREVIEW_EDGE = PREVIEW_MAX_EDGE  # 1600
-# Browser-Upload (PUT /images/{id}/thumbnail): bewusst unter dem globalen
-# Body-Limit (1 MiB inkl. Multipart-Overhead), damit die eigene 413-Meldung
-# greift. Ein 1600-px-JPEG q0.85 liegt typischerweise bei 200-600 KB.
-THUMB_UPLOAD_MAX_BYTES = 1_000_000
-# Browser-Upload: nur JPEG. Der Client schickt immer JPEG (canvas.toBlob).
-# PNG bleibt draussen: ein 1-MB-PNG kann bis MAX_SOURCE_PIXELS aufblaehen,
-# draft() hilft dort nicht (Decompression-Bomb, Security-Review H2a).
-THUMB_UPLOAD_FORMATS: tuple[str, ...] = ("JPEG",)
-# Pixel-Grenze fuer den Browser-Upload VOR dem Dekodieren. Der Client
-# liefert hoechstens 1600 px lange Kante; 2048x2048 laesst Luft.
-THUMB_UPLOAD_MAX_PIXELS = 2048 * 2048
-# Backfill (bestehende Originale): auch PNG und TIFF, weil der Upload diese
-# Typen annimmt und sie sonst nie ein Vorschaubild bekaemen. TIFF bleibt
-# bewusst drin (Security-Audit 2026-11, Runde 2): der libtiff-Pfad ist
-# abgesichert durch image_decode.check_tiff_compression (nur keine/LZW/
-# Deflate/PackBits, kein JPEG-in-TIFF, kein BigTIFF) und laeuft wie alles
-# im Subprozess mit rlimits, leerer Umgebung und Ausgabe-Limit.
-THUMB_BACKFILL_FORMATS: tuple[str, ...] = ("JPEG", "PNG", "TIFF")
-
-
-def render_thumbnails(
-    data: bytes,
-    formats: tuple[str, ...] = THUMB_UPLOAD_FORMATS,
-    max_pixels: int = THUMB_UPLOAD_MAX_PIXELS,
-    memory_limit: int | None = None,
-) -> tuple[bytes, bytes]:
-    """Bild-Bytes -> (400-px-JPEG, 1600-px-JPEG), beide ohne Metadaten.
-    Einmal dekodieren (im Subprozess), die kleine Groesse aus der grossen
-    ableiten. Kleine Quellen werden nicht hochskaliert. memory_limit None =
-    API-Limit DECODE_MEMORY_LIMIT_BYTES. Wirft PreviewError."""
-    small, large = _run_decoder(
-        data, "thumbs", formats, THUMB_PREVIEW_EDGE, max_pixels, THUMB_EDGE,
-        memory_limit,
-    )
-    return small, large
-
-
-def build_thumbnails(
-    data: bytes, formats: tuple[str, ...] = THUMB_UPLOAD_FORMATS
-) -> tuple[bytes, bytes]:
-    """render_thumbnails unter dem prozessweiten Build-Semaphore (teilt die
-    Slots mit der Marketplace-Vorschau). Blockierend -> Threadpool."""
-    _acquire_build_slot()
-    try:
-        return render_thumbnails(data, formats, THUMB_UPLOAD_MAX_PIXELS)
-    finally:
-        _BUILD_SEMAPHORE.release()
-
-
-def build_thumbnails_from_storage(
-    storage: StorageService,
-    source_key: str,
-    formats: tuple[str, ...] = THUMB_BACKFILL_FORMATS,
-) -> tuple[bytes, bytes]:
-    """Backfill: Original laden (max. MAX_SOURCE_BYTES) und rendern, mit
-    BACKFILL_DECODE_MEMORY_LIMIT_BYTES (nur scripts.backfill_thumbnails). Der
-    Semaphore deckt Download UND Dekodieren ab. Blockierend -> Threadpool.
-    Wirft PreviewError (zu gross/kaputt), ObjectNotFound, PreviewBusy."""
-    _acquire_build_slot()
-    try:
-        try:
-            data = storage.get_bytes(source_key, MAX_SOURCE_BYTES)
-        except ValueError as exc:
-            raise PreviewError(str(exc)) from exc
-        return render_thumbnails(
-            data, formats, MAX_SOURCE_PIXELS, BACKFILL_DECODE_MEMORY_LIMIT_BYTES
-        )
-    finally:
-        _BUILD_SEMAPHORE.release()
-
-
-async def delete_preview_object(storage: StorageService, key: str | None) -> None:
-    """Best-effort: Vorschau-Objekt loeschen. Ein Rest unter <uid>/previews/
-    wird spaetestens beim Prefix-Purge (DELETE /me) entfernt."""
-    if not key:
-        return
-    try:
-        await run_in_threadpool(storage.delete, key)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("Vorschau %s konnte nicht geloescht werden: %s", key, exc)
-
-
-def clear_preview(preset: Preset) -> str | None:
-    """preview_key leeren; liefert den alten Key, den der Caller NACH dem
-    Commit loeschen soll."""
-    old = preset.preview_key
-    preset.preview_key = None
-    return old
-
-
-async def sync_preset_preview(
-    db: AsyncSession,
-    storage: StorageService,
-    preset: Preset,
-    *,
-    force: bool = False,
-    rate_limited: bool = True,
-) -> str | None:
-    """Bringt preset.preview_key in Einklang mit visibility/preview_image_id.
-
-    - public + bestaetigtes, eigenes JPEG als Vorschaubild -> Vorschau (neu)
-      erzeugen, wenn force oder noch keine existiert. Jede Erzeugung schreibt
-      einen NEUEN versionierten Key; der bisherige bleibt bis zum Commit
-      unangetastet (Rollback laesst S3 konsistent).
-    - sonst -> preview_key auf None.
-
-    Liefert den abgeloesten Key, den der Caller NACH erfolgreichem Commit
-    loeschen soll (delete_preview_object). Schlaegt der Commit fehl, muss
-    der Caller stattdessen den neuen preset.preview_key loeschen.
-
-    Wirft HTTPException(400) bei unverarbeitbarer Quelle, 429 bei
-    ueberschrittenem Build-Limit, 503 ohne freien Build-Slot. Commit macht
-    der Caller."""
-    if preset.visibility != "public" or preset.preview_image_id is None:
-        return clear_preview(preset)
-
-    img = (
-        await db.execute(
-            select(Image).where(
-                Image.id == preset.preview_image_id,
-                # L8: nur Bilder des Preset-Owners (Defense in Depth zur
-                # Pruefung im Router).
-                Image.user_id == preset.user_id,
-            )
-        )
-    ).scalar_one_or_none()
-    # Nur bestaetigte Uploads: pending/failed koennen ungepruefte Bytes
-    # enthalten. Ohne Quelle keine Vorschau (previewUrl null).
-    if img is None or img.upload_state != "ready" or img.content_type != "image/jpeg":
-        return clear_preview(preset)
-
-    if preset.preview_key is not None and not force:
-        return None
-
-    if rate_limited:
-        check_preview_build_rate(preset.user_id)
-    key = storage.make_preview_key(preset.user_id, preset.id)
-    try:
-        await run_in_threadpool(_build_preview, storage, img.bucket_key, key)
-    except (PreviewError, ObjectNotFound) as exc:
-        logger.info("Vorschau fuer Preset %s abgelehnt: %s", preset.id, exc)
-        raise HTTPException(status_code=400, detail=INVALID_PREVIEW_DETAIL) from exc
-    except PreviewBusy as exc:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=BUSY_PREVIEW_DETAIL
-        ) from exc
-    # Race mit DELETE /images: waehrend des (sekundenlangen) Builds kann die
-    # Quelle geloescht worden sein. Erst JETZT unter Lesesperre bis zum
-    # Commit des Callers nachpruefen (nicht ueber den ganzen Build halten,
-    # das blockierte Thumbnail-Commits und Deletes): ein spaeteres DELETE
-    # wartet so auf unseren Commit und raeumt dann den neuen preview_key mit.
-    still_ready = (
-        await db.execute(
-            select(Image.id)
-            .where(
-                Image.id == img.id,
-                Image.user_id == preset.user_id,
-                Image.upload_state == "ready",
-            )
-            .with_for_update(read=True)
-        )
-    ).scalar_one_or_none()
-    if still_ready is None:
-        logger.info("Vorschaubild fuer Preset %s waehrend des Builds weg", preset.id)
-        await delete_preview_object(storage, key)
-        gone = (
-            await db.execute(select(Image.id).where(Image.id == img.id))
-        ).scalar_one_or_none() is None
-        if gone:
-            # FK hat preview_image_id in der DB schon geleert — ORM-Stand
-            # angleichen, damit der Commit keinen toten Verweis schreibt.
-            preset.preview_image_id = None
-        return clear_preview(preset)
-    old = preset.preview_key
-    preset.preview_key = key
-    return old

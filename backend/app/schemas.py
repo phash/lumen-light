@@ -19,8 +19,6 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pydantic.alias_generators import to_camel
 
-from app.profile_groups import KNOWN_GROUP_KEYS
-
 
 CAMEL_BASE_CONFIG = ConfigDict(
     alias_generator=to_camel,
@@ -125,8 +123,6 @@ class Adjustments(BaseModel):
     # 2 = szenenbezogen. None = "nicht gesetzt" (Lightroom-Semantik):
     # - Preset ohne Version laesst beim Anwenden die Version des Bildes
     #   unangetastet (Default-Presets, Alt-Presets, YAML ohne Feld).
-    # - Edit-State ohne Version = vor H1 bearbeitet -> 1 (siehe
-    #   ImageEditState._fill_process_version).
     # None wird als null serialisiert, nie durch einen Default ersetzt.
     processVersion: Literal[1, 2] | None = None  # noqa: N815
     # null = HSL inaktiv. Spart 24 Felder im JSONB fuer alte Presets.
@@ -167,8 +163,7 @@ class LensCorrectionData(BaseModel):
 
 
 class PresetGeometry(BaseModel):
-    """Geometrie-Teil eines Presets (Crop/Straighten/Lens). Form identisch
-    zu den Geometrie-Feldern in ImageEditState."""
+    """Geometrie-Teil eines Presets (Crop/Straighten/Lens)."""
     model_config = CAMEL_BASE_CONFIG
     crop: CropRect | None = None
     straighten_angle: float = Field(
@@ -186,7 +181,7 @@ class UserOut(BaseModel):
     # str statt EmailStr: Legacy-Test-User mit Special-Use-TLD (.local/.test)
     # wuerden sonst die OUTPUT-Validation sprengen (500). Identitaet/Format
     # liegt bei Keycloak; hier ist die Email nur Display-Text. Konsistent mit
-    # AdminUserOut/FeedbackOut/MeExport.
+    # AdminUserOut/MeExport.
     email: str
     created_at: datetime
     model_config = CAMEL_OUT_CONFIG
@@ -257,7 +252,9 @@ MaskData = Annotated[
 
 # ----- Preset -----
 
-PresetVisibility = Literal["private", "public"]
+# N9 (Migration 017): public sichtbar, hidden per Auto-Hide versteckt,
+# withdrawn vom Autor zurueckgezogen (endgueltig).
+PresetStatus = Literal["public", "hidden", "withdrawn"]
 PresetGenre = Literal[
     "portrait",
     "landscape",
@@ -270,61 +267,20 @@ PresetGenre = Literal[
 ]
 
 
-class PresetIn(BaseModel):
-    model_config = CAMEL_BASE_CONFIG
-    name: str = Field(min_length=1, max_length=80)
-    adjustments: Adjustments
-    masks: list[MaskData] = Field(default_factory=list, max_length=MAX_TOTAL_MASKS)
-    geometry: PresetGeometry | None = None
-    visibility: PresetVisibility = "private"
-    genre: PresetGenre | None = None
-    description: str | None = Field(default=None, max_length=500)
-    preview_image_id: UUID | None = None
-
-    @model_validator(mode="after")
-    def _check_mask_caps(self) -> Self:
-        n_lin = sum(1 for m in self.masks if m.type == "linear")
-        n_rad = sum(1 for m in self.masks if m.type == "radial")
-        if n_lin > MAX_LINEAR_MASKS:
-            raise ValueError(
-                f"max {MAX_LINEAR_MASKS} lineare Masken pro Preset (got {n_lin})"
-            )
-        if n_rad > MAX_RADIAL_MASKS:
-            raise ValueError(
-                f"max {MAX_RADIAL_MASKS} radiale Masken pro Preset (got {n_rad})"
-            )
-        return self
-
-    @model_validator(mode="after")
-    def _check_public_required_fields(self) -> Self:
-        if self.visibility == "public":
-            missing = []
-            if self.genre is None:
-                missing.append("genre")
-            if self.description is None or len(self.description.strip()) < 10:
-                missing.append("description (>=10 Zeichen)")
-            if self.preview_image_id is None:
-                missing.append("previewImageId")
-            if missing:
-                raise ValueError(
-                    "Public Preset benoetigt: " + ", ".join(missing)
-                )
-        return self
-
-
 class PresetOut(BaseModel):
+    """Eigenes Marketplace-Preset (Konto-Sicht, z. B. /me/published-presets).
+    body = PresetBody der App (adjustments, masks, geometry)."""
     id: UUID
     name: str
-    adjustments: Adjustments
-    masks: list[MaskData] = Field(default_factory=list)
-    geometry: PresetGeometry | None
-    visibility: PresetVisibility
+    status: PresetStatus
     genre: PresetGenre | None
     description: str | None
-    preview_image_id: UUID | None
-    published_at: datetime | None
-    apply_count: int
+    schema_version: int
+    groups: list[str]
+    body: dict
+    download_count: int
     report_count: int
+    published_at: datetime
     created_at: datetime
     updated_at: datetime
     model_config = CAMEL_OUT_CONFIG
@@ -338,7 +294,7 @@ class MarketplaceListItem(BaseModel):
     genre: PresetGenre | None
     description: str | None
     creator_handle: str | None
-    apply_count: int
+    download_count: int
     published_at: datetime
     preview_url: str | None
     model_config = CAMEL_BASE_CONFIG
@@ -353,43 +309,12 @@ class MarketplaceListOut(BaseModel):
 class MarketplaceDetailOut(MarketplaceListItem):
     model_config = CAMEL_BASE_CONFIG
     creator_bio: str | None
-    # Adjustments und Masken werden NICHT im Detail mitgeschickt — kommen
-    # erst ueber den Apply-Endpoint, damit der Apply-Counter sauber
-    # inkrementiert (kein „lese-mit-und-wende-an"-Skip).
-
-
-class MarketplaceApplyOut(BaseModel):
-    model_config = CAMEL_BASE_CONFIG
-    adjustments: Adjustments
-    masks: list[MaskData] = Field(default_factory=list)
+    # body wird NICHT im Detail mitgeschickt — nur ueber den Download.
 
 
 class PresetReportIn(BaseModel):
     model_config = CAMEL_BASE_CONFIG
     reason: str = Field(min_length=1, max_length=500)
-
-
-class BatchApplyIn(BaseModel):
-    """Profil auf mehrere Bilder anwenden. `groups` = angehakte
-    Schritt-Gruppen-Keys; unbekannte Keys -> 422."""
-    model_config = CAMEL_BASE_CONFIG
-    image_ids: list[UUID] = Field(min_length=1, max_length=200)
-    # min_length=1: ein leeres groups waere ein No-op, der trotzdem Default-
-    # Edit-Rows materialisieren und faelschlich Erfolg melden wuerde.
-    groups: list[str] = Field(min_length=1, max_length=8)
-
-    @model_validator(mode="after")
-    def _check_groups(self) -> Self:
-        unknown = [g for g in self.groups if g not in KNOWN_GROUP_KEYS]
-        if unknown:
-            raise ValueError(f"Unbekannte Gruppen: {unknown}")
-        return self
-
-
-class BatchApplyOut(BaseModel):
-    model_config = CAMEL_BASE_CONFIG
-    applied: int
-    total: int
 
 
 class ProfileIn(BaseModel):
@@ -403,166 +328,6 @@ class ProfileOut(BaseModel):
     handle: str | None
     bio: str | None
     model_config = CAMEL_OUT_CONFIG
-
-
-# ----- Images -----
-
-ALLOWED_IMAGE_CONTENT_TYPES = (
-    "image/jpeg",
-    "image/png",
-    "image/tiff",
-    "image/x-canon-cr2",
-    "image/x-canon-cr3",
-    "image/x-nikon-nef",
-    "image/x-sony-arw",
-    "image/x-fuji-raf",
-    "image/x-adobe-dng",
-)
-
-
-class ImageInitIn(BaseModel):
-    model_config = CAMEL_BASE_CONFIG
-    filename: str = Field(min_length=1, max_length=255)
-    content_type: str
-    size_bytes: int = Field(gt=0)
-
-
-class ImageInitOut(BaseModel):
-    model_config = CAMEL_BASE_CONFIG
-    id: UUID
-    # Pre-Signed POST: Browser schickt multipart/form-data an upload_url mit
-    # allen upload_fields + zuletzt dem Feld "file".
-    upload_url: str
-    upload_fields: dict[str, str]
-    expires_in: int
-
-
-# H2b: Lighttable-Metadaten (CHECKs in Migration 014).
-ColorLabel = Literal["red", "yellow", "green", "blue", "purple"]
-ImageFlag = Literal["none", "pick", "reject"]
-# H2d: Filterwert fuer GET /images — "none" = ohne Label (color_label IS NULL).
-# Nur Filter, kein speicherbares Label (PATCH akzeptiert weiter nur ColorLabel).
-ColorLabelFilter = Literal["red", "yellow", "green", "blue", "purple", "none"]
-IMAGE_META_FIELDS = frozenset({"rating", "color_label", "flag"})
-IMAGE_META_BATCH_MAX = 500
-
-
-class ImageOut(BaseModel):
-    id: UUID
-    original_filename: str
-    content_type: str
-    size_bytes: int | None
-    upload_state: Literal["pending", "ready", "failed"]
-    created_at: datetime
-    confirmed_at: datetime | None
-    # H2a: signierte GET-URLs der Vorschaubilder (400/1600 px, gleiche TTL
-    # wie /url); None, solange keine Vorschau existiert. Nie aus ORM-
-    # Attributen befuellt, sondern im Router (routers.images.image_out).
-    thumb_url: str | None = None
-    preview_url: str | None = None
-    # H2b: Lighttable-Metadaten.
-    rating: int = 0
-    color_label: ColorLabel | None = None
-    flag: ImageFlag = "none"
-    model_config = CAMEL_OUT_CONFIG
-
-
-class ImageMetaPatch(BaseModel):
-    """H2b: PATCH /images/{id} — Bewertung, Farblabel, Markierung.
-
-    Mindestens ein Feld. `colorLabel: null` loescht das Label (explizit
-    gesetzt != weggelassen, siehe model_fields_set); `rating`/`flag`
-    duerfen nicht null sein (Spalten sind NOT NULL)."""
-    model_config = CAMEL_BASE_CONFIG
-    rating: int | None = Field(default=None, ge=0, le=5)
-    color_label: ColorLabel | None = None
-    flag: ImageFlag | None = None
-
-    @model_validator(mode="after")
-    def _check_fields(self) -> Self:
-        fields = self.model_fields_set & IMAGE_META_FIELDS
-        if not fields:
-            raise ValueError("Mindestens eines von rating, colorLabel, flag angeben.")
-        if "rating" in fields and self.rating is None:
-            raise ValueError("rating darf nicht null sein.")
-        if "flag" in fields and self.flag is None:
-            raise ValueError("flag darf nicht null sein.")
-        return self
-
-    def changes(self) -> dict[str, object]:
-        """Nur die explizit gesetzten Felder (Attributname -> Wert)."""
-        return {
-            name: getattr(self, name)
-            for name in self.model_fields_set & IMAGE_META_FIELDS
-        }
-
-
-class ImageMetaBatchPatch(ImageMetaPatch):
-    """H2b: PATCH /images — gleiche Felder fuer bis zu 500 eigene Bilder."""
-    ids: list[UUID] = Field(min_length=1, max_length=IMAGE_META_BATCH_MAX)
-
-    @model_validator(mode="after")
-    def _check_unique(self) -> Self:
-        if len(set(self.ids)) != len(self.ids):
-            raise ValueError("ids muessen eindeutig sein.")
-        return self
-
-
-class ImageUrlOut(BaseModel):
-    model_config = CAMEL_BASE_CONFIG
-    url: str
-    expires_in: int
-
-
-class ImageEditState(BaseModel):
-    """Persistierter Editor-Bearbeitungsstand eines Bildes (C1, Multi-Device).
-
-    `adjustments` und `masks` werden strikt validiert (inkl. Mask-Caps —
-    identisch zu PresetIn). Crop/Lens-Geometrie ist getypt (CropRect/
-    LensCorrectionData); der Pixel-Pfad lebt im Frontend. camelCase-Wireformat
-    wie der Rest."""
-    model_config = CAMEL_BASE_CONFIG
-    adjustments: Adjustments
-    masks: list[MaskData] = Field(default_factory=list, max_length=MAX_TOTAL_MASKS)
-    crop: CropRect | None = None
-    straighten_angle: float = Field(default=0, ge=-3.15, le=3.15)
-    lens_correction: LensCorrectionData | None = None
-    lens_profile_id: str | None = Field(default=None, max_length=80)
-    manual_lens_override: bool = False
-
-    @model_validator(mode="after")
-    def _fill_process_version(self) -> Self:
-        # H1: Ein Bearbeitungsstand hat immer eine konkrete Version. Fehlt
-        # sie (Stand von vor H1), gilt 1 — exakt der alte Look.
-        if self.adjustments.processVersion is None:
-            self.adjustments.processVersion = 1
-        return self
-
-    @model_validator(mode="after")
-    def _check_mask_caps(self) -> Self:
-        n_lin = sum(1 for m in self.masks if m.type == "linear")
-        n_rad = sum(1 for m in self.masks if m.type == "radial")
-        if n_lin > MAX_LINEAR_MASKS:
-            raise ValueError(
-                f"max {MAX_LINEAR_MASKS} lineare Masken (got {n_lin})"
-            )
-        if n_rad > MAX_RADIAL_MASKS:
-            raise ValueError(
-                f"max {MAX_RADIAL_MASKS} radiale Masken (got {n_rad})"
-            )
-        return self
-
-
-class ImageEditOut(ImageEditState):
-    """GET /images/{id}/edit: Stand plus Revision fuer optimistisches
-    Locking (Security-Audit 2026-11)."""
-    revision: int
-
-
-class ImageEditSavedOut(BaseModel):
-    """PUT /images/{id}/edit: neue Revision nach dem Speichern."""
-    model_config = CAMEL_OUT_CONFIG
-    revision: int
 
 
 # ----- Admin -----
@@ -582,7 +347,7 @@ class AdminReportedPresetOut(BaseModel):
     name: str
     description: str | None
     genre: PresetGenre | None
-    visibility: PresetVisibility
+    status: PresetStatus
     report_count: int
     owner_id: UUID
     owner_email: str
@@ -603,9 +368,7 @@ class AdminUserOut(BaseModel):
     handle: str | None
     is_disabled: bool
     preset_count: int
-    image_count: int
     published_preset_count: int
-    feedback_count: int
     created_at: datetime
 
 
@@ -621,52 +384,7 @@ class AdminStatsOut(BaseModel):
     user_disabled_count: int
     preset_count: int
     preset_published_count: int
-    image_count: int
-    feedback_open_count: int
     report_open_count: int
-
-
-# ----- Feedback -----
-
-FeedbackKind = Literal["bug", "idea", "other"]
-FeedbackStatus = Literal["new", "triaged", "closed"]
-
-
-class FeedbackIn(BaseModel):
-    """User-Submit. `website` ist Honeypot — Bots fuellen es typischerweise,
-    der echte UI-Code laesst es leer. Pruefung im Router (nicht im Schema),
-    weil `extra='forbid'` das Feld sonst ablehnt."""
-    model_config = ConfigDict(
-        alias_generator=to_camel,
-        populate_by_name=True,
-        serialize_by_alias=True,
-        extra="allow",  # Honeypot 'website' wird im Router rausgefiltert
-    )
-    kind: FeedbackKind
-    message: str = Field(min_length=10, max_length=2000)
-    page: str | None = Field(default=None, max_length=200)
-
-
-class FeedbackOut(BaseModel):
-    model_config = CAMEL_OUT_CONFIG
-    id: UUID
-    user_id: UUID | None
-    user_email: str | None  # str statt EmailStr — siehe AdminUserOut
-    kind: FeedbackKind
-    message: str
-    page: str | None
-    status: FeedbackStatus
-    admin_notes: str | None
-    created_at: datetime
-    updated_at: datetime
-
-
-class FeedbackPatchIn(BaseModel):
-    """Nur Status + Admin-Notiz darf geaendert werden — Inhalt bleibt
-    immutable, damit kein Admin nachtraeglich Reports umschreibt."""
-    model_config = CAMEL_BASE_CONFIG
-    status: FeedbackStatus | None = None
-    admin_notes: str | None = Field(default=None, max_length=2000)
 
 
 # ----- Fehler -----

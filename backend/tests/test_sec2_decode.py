@@ -22,7 +22,7 @@ import pytest
 from PIL import Image as PILImage
 
 from app import image_decode, previews
-from tests.images import make_jpeg
+from tests.images import ALL_FORMATS, decode_thumbs, make_jpeg, render_jpeg
 
 
 def _sof3_body() -> bytes:
@@ -113,13 +113,13 @@ def test_erlaubte_segmente_und_fuellbytes_bleiben_erlaubt():
     data = b"\xff\xd8" + extra + body
     assert image_decode.jpeg_sof_marker(data) == 0xC0
     image_decode.check_jpeg_frame(data)
-    assert previews.render_preview(data)[:3] == b"\xff\xd8\xff"
+    assert render_jpeg(data)[:3] == b"\xff\xd8\xff"
 
 
 def test_echte_pillow_jpegs_bleiben_erlaubt():
     for data in (make_jpeg(32, 24), make_jpeg(32, 24, with_metadata=True), _progressive_jpeg()):
         image_decode.check_jpeg_frame(data)
-        assert previews.render_preview(data)[:3] == b"\xff\xd8\xff"
+        assert render_jpeg(data)[:3] == b"\xff\xd8\xff"
 
 
 # ---------- 2: TIFF-Kompression und MPO ----------
@@ -151,14 +151,14 @@ def test_tiff_mit_jpeg_kompression_wird_abgelehnt(compression):
     with pytest.raises(image_decode.DecodeRejected, match="TIFF-Kompression"):
         image_decode.check_tiff_compression(data)
     with pytest.raises(previews.PreviewError, match="TIFF-Kompression"):
-        previews.render_thumbnails(data, previews.THUMB_BACKFILL_FORMATS)
+        decode_thumbs(data, ALL_FORMATS)
 
 
 @pytest.mark.parametrize("compression", [None, "tiff_lzw", "tiff_adobe_deflate", "packbits"])
 def test_tiff_mit_erlaubter_kompression_wird_dekodiert(compression):
     data = _tiff_pillow(compression)
     image_decode.check_tiff_compression(data)
-    small, _ = previews.render_thumbnails(data, previews.THUMB_BACKFILL_FORMATS)
+    small, _ = decode_thumbs(data, ALL_FORMATS)
     assert PILImage.open(io.BytesIO(small)).size == (40, 30)
 
 
@@ -191,7 +191,7 @@ def test_bigtiff_wird_abgelehnt(magic):
     with pytest.raises(image_decode.DecodeRejected, match="BigTIFF"):
         image_decode.check_tiff_compression(data)
     with pytest.raises(previews.PreviewError):
-        previews.render_thumbnails(data, previews.THUMB_BACKFILL_FORMATS)
+        decode_thumbs(data, ALL_FORMATS)
 
 
 def _mpo(second_sof3: bool) -> bytes:
@@ -219,7 +219,7 @@ def test_mpo_mit_sof3_im_zweiten_frame_wird_abgelehnt():
 
 
 def test_mpo_mit_baseline_frames_bleibt_erlaubt():
-    out = previews.render_preview(_mpo(second_sof3=False))
+    out = render_jpeg(_mpo(second_sof3=False))
     assert PILImage.open(io.BytesIO(out)).size == (64, 48)
 
 
@@ -313,7 +313,7 @@ def test_netz_isolation_laesst_nur_loopback_uebrig():
 
 def test_echter_dekodierer_funktioniert_mit_netz_isolation():
     # Unabhaengig davon, ob unshare greift: der Worker liefert Ergebnisse.
-    small, large = previews.render_thumbnails(make_jpeg(64, 48))
+    small, large = decode_thumbs(make_jpeg(64, 48))
     assert small[:3] == large[:3] == b"\xff\xd8\xff"
 
 
@@ -328,11 +328,6 @@ _MEM_PROBE = [
 ]
 
 
-class _FakeStorage:
-    def get_bytes(self, key: str, max_bytes: int) -> bytes:
-        return make_jpeg(16, 16)
-
-
 def test_api_pfade_nutzen_768_mb(monkeypatch):
     assert previews.DECODE_MEMORY_LIMIT_BYTES == 768 * 1024 * 1024
     monkeypatch.setattr(previews, "_worker_command", lambda: _MEM_PROBE)
@@ -340,14 +335,7 @@ def test_api_pfade_nutzen_768_mb(monkeypatch):
     with pytest.raises(previews.PreviewError, match=expected):
         previews.render_preview(make_jpeg(16, 16))
     with pytest.raises(previews.PreviewError, match=expected):
-        previews.build_thumbnails(make_jpeg(16, 16))
-
-
-def test_backfill_nutzt_1_5_gib(monkeypatch):
-    assert previews.BACKFILL_DECODE_MEMORY_LIMIT_BYTES == 1536 * 1024 * 1024
-    monkeypatch.setattr(previews, "_worker_command", lambda: _MEM_PROBE)
-    with pytest.raises(previews.PreviewError, match=f"MEM={1536 * 1024 * 1024}"):
-        previews.build_thumbnails_from_storage(_FakeStorage(), "k")  # type: ignore[arg-type]
+        previews.build_preview(make_jpeg(16, 16))
 
 
 def test_pixel_grenze_bleibt_100_mp():

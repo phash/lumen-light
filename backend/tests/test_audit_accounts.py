@@ -1,18 +1,17 @@
 """Sicherheits-Audit 2026-11-28, Gruppe Konten: Re-Authentifizierung fuer
-DELETE /me, routenspezifisches Rate-Limit, Pagination-Grenzen (GET /presets,
-Admin-Listen) und B-7 (KC-Loesch-Retry vs. erneut angemeldetes Konto)."""
+DELETE /me, routenspezifisches Rate-Limit, Pagination-Grenzen
+(Admin-Listen) und B-7 (KC-Loesch-Retry vs. erneut angemeldetes Konto)."""
 from __future__ import annotations
 
 import secrets
 import time
 from datetime import timedelta
-from uuid import UUID
 
 import jwt
 from sqlalchemy import select, update
 
 from app import janitor, keycloak_admin
-from app.models import AccountTombstone, Feedback, KeycloakDeletion, User
+from app.models import AccountTombstone, KeycloakDeletion, User
 from app.rate_limit import limiter
 from tests.test_review_auth import KID, _claims, rsa_key  # noqa: F401 — Fixture
 
@@ -88,23 +87,6 @@ def test_delete_me_hat_eigenes_rate_limit():
     assert any(str(lim.limit) == "5 per 1 hour" for lim in limits)
 
 
-# ---------- GET /presets: offset-Obergrenze ----------
-
-
-async def test_presets_offset_ueberlauf_liefert_422(client, user_a):
-    r = await client.get(
-        "/api/v1/presets?offset=10000000000000000000", headers=user_a["headers"]
-    )
-    assert r.status_code == 422, r.text
-
-
-async def test_presets_offset_ueber_maximum_liefert_422(client, user_a):
-    r = await client.get("/api/v1/presets?offset=100001", headers=user_a["headers"])
-    assert r.status_code == 422, r.text
-    ok = await client.get("/api/v1/presets?offset=100000", headers=user_a["headers"])
-    assert ok.status_code == 200, ok.text
-
-
 # ---------- Admin-Listen: Pagination ----------
 
 
@@ -135,27 +117,6 @@ async def test_admin_users_grenzen(client, admin_user):
     assert (await client.get("/api/v1/admin/users?limit=0", headers=h)).status_code == 422
     assert (
         await client.get("/api/v1/admin/users?offset=10000000000000000000", headers=h)
-    ).status_code == 422
-
-
-async def test_admin_feedback_paginiert_mit_total(client, admin_user, db_session):
-    uid = UUID(admin_user["user"]["id"])
-    for i in range(3):
-        db_session.add(Feedback(user_id=uid, kind="idea", message=f"Idee Nummer {i} mit Text"))
-    await db_session.commit()
-    h = admin_user["headers"]
-    r = await client.get("/api/v1/admin/feedback?limit=2", headers=h)
-    assert r.status_code == 200, r.text
-    assert int(r.headers["x-total-count"]) == 3
-    assert len(r.json()) == 2
-    rest = await client.get("/api/v1/admin/feedback?limit=2&offset=2", headers=h)
-    assert len(rest.json()) == 1
-    ids = {it["id"] for it in r.json()} | {it["id"] for it in rest.json()}
-    assert len(ids) == 3
-    filtered = await client.get("/api/v1/admin/feedback?status_filter=closed", headers=h)
-    assert filtered.headers["x-total-count"] == "0"
-    assert (
-        await client.get("/api/v1/admin/feedback?offset=10000000000000000000", headers=h)
     ).status_code == 422
 
 
@@ -210,11 +171,11 @@ async def test_relogin_waehrend_ausstehender_kc_loeschung_legt_kein_konto_an(
     assert relogin.status_code == 403, relogin.text
     assert "Löschung" in relogin.json()["detail"]
     assert await _app_user(db_session, sub) is None
-    # Auch Schreib-Routen provisionieren nicht (keine verwaisten Uploads).
-    up = await client.post(
-        "/api/v1/images",
+    # Auch Schreib-Routen provisionieren nicht (keine verwaisten Daten).
+    up = await client.patch(
+        "/api/v1/auth/me/profile",
         headers=user_a["headers"],
-        json={"filename": "neu.jpg", "contentType": "image/jpeg", "sizeBytes": 1024},
+        json={"bio": "neu"},
     )
     assert up.status_code == 403, up.text
     assert await _app_user(db_session, sub) is None

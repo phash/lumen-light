@@ -25,224 +25,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.database import get_db
-from app.models import AccountTombstone, KeycloakDeletion, Preset, User
+from app.models import AccountTombstone, KeycloakDeletion, User
 
 
 logger = logging.getLogger(__name__)
-
-
-# Default-Presets, die bei JIT-Provisioning eines neuen Users angelegt werden.
-# Spec: docs/03-datenmodell.md. Die genre-spezifischen Presets stammen
-# aus typischen Lightroom-Empfehlungen fuer Anfaenger und sind bewusst
-# moderat — sie sollen den Bild-Charakter unterstreichen, nicht
-# uebertreiben.
-_DEFAULT_PRESETS: list[dict] = [
-    {
-        "name": "Neutral",
-        "adjustments": {k: 0 for k in (
-            "exposure", "contrast", "highlights", "shadows", "whites",
-            "blacks", "temperature", "tint", "vibrance", "saturation",
-        )},
-    },
-    {
-        "name": "Punchy",
-        "adjustments": {
-            "exposure": 0, "contrast": 0.30, "highlights": 0, "shadows": 0.15,
-            "whites": 0, "blacks": -0.10, "temperature": 0, "tint": 0,
-            "vibrance": 0.40, "saturation": 0,
-        },
-    },
-    {
-        "name": "Soft Mood",
-        "adjustments": {
-            "exposure": 0, "contrast": -0.15, "highlights": -0.30, "shadows": 0.20,
-            "whites": -0.10, "blacks": 0.10, "temperature": 0.05, "tint": 0,
-            "vibrance": -0.10, "saturation": 0,
-        },
-    },
-    {
-        "name": "Schwarzweiss-Vorbereitung",
-        "adjustments": {
-            "exposure": 0, "contrast": 0.20, "highlights": 0, "shadows": 0,
-            "whites": 0, "blacks": 0, "temperature": 0, "tint": 0,
-            "vibrance": 0, "saturation": -1.0,
-        },
-    },
-    # --- Genre-Presets (Phase 5+) ---
-    {
-        # Hauttoene weich, Lichter zaehmen, Schatten oeffnen, leicht warm.
-        "name": "Portrait",
-        "adjustments": {
-            "exposure": 0, "contrast": 0.10, "highlights": -0.20, "shadows": 0.20,
-            "whites": -0.05, "blacks": 0.05, "temperature": 0.05, "tint": 0,
-            "vibrance": 0.20, "saturation": 0,
-        },
-    },
-    {
-        # Drama im Himmel, Vordergrund auf, Gruen/Blau pop ueber Vibrance.
-        "name": "Landschaft",
-        "adjustments": {
-            "exposure": 0, "contrast": 0.25, "highlights": -0.35, "shadows": 0.30,
-            "whites": 0.15, "blacks": -0.10, "temperature": -0.05, "tint": 0,
-            "vibrance": 0.40, "saturation": 0.10,
-        },
-    },
-    {
-        # Architektur: Kontrast, Linien betonen, leicht kuehl, gedaempfte Saettigung.
-        "name": "Stadt",
-        "adjustments": {
-            "exposure": 0, "contrast": 0.30, "highlights": -0.20, "shadows": 0.15,
-            "whites": 0.10, "blacks": -0.15, "temperature": -0.10, "tint": 0,
-            "vibrance": 0.10, "saturation": -0.05,
-        },
-    },
-    {
-        # Wald/Wiese: lebendige Gruentoene, neutrale Farbtemperatur, weiche Schatten.
-        "name": "Natur",
-        "adjustments": {
-            "exposure": 0, "contrast": 0.20, "highlights": -0.25, "shadows": 0.25,
-            "whites": 0.05, "blacks": -0.05, "temperature": 0, "tint": 0,
-            "vibrance": 0.45, "saturation": 0.05,
-        },
-    },
-    {
-        # Fell/Augen: Mid-Kontrast, leicht warm, moderate Vibrance.
-        "name": "Tiere",
-        "adjustments": {
-            "exposure": 0, "contrast": 0.20, "highlights": -0.20, "shadows": 0.20,
-            "whites": 0.05, "blacks": -0.10, "temperature": 0.05, "tint": 0,
-            "vibrance": 0.25, "saturation": 0,
-        },
-    },
-    {
-        # Dynamik: Punch, tiefe Schwarz, Lichter unter Kontrolle.
-        "name": "Sport",
-        "adjustments": {
-            "exposure": 0, "contrast": 0.35, "highlights": -0.25, "shadows": 0.10,
-            "whites": 0.10, "blacks": -0.20, "temperature": 0, "tint": 0,
-            "vibrance": 0.30, "saturation": 0.05,
-        },
-    },
-    # --- Erweiterte Genre-Presets (Phase G+ / Onboarding-Wave) ---
-    {
-        # Insekten/Bluete: Klarheit fuer Mikro-Texturen, leichter Saettigungsboost
-        # auf Bluetenfarben, Schaerfen im Detail-Bereich.
-        "name": "Macro",
-        "adjustments": {
-            "exposure": 0, "contrast": 0.15, "highlights": -0.15, "shadows": 0.10,
-            "whites": 0, "blacks": -0.05, "temperature": 0, "tint": 0,
-            "vibrance": 0.20, "saturation": 0,
-            "sharpness": 0.30, "noiseReduction": 0.10,
-            "highlightRecovery": 0, "localContrast": 0.30,
-        },
-    },
-    {
-        # Sterne/Milchstrasse: Schatten oeffnen ohne Rauschen, leicht kuehl,
-        # Highlights eindaempfen. Erwartet langes Belichten — wir setzen
-        # Belichtung neutral, der Fotograf justiert nach.
-        "name": "Astro",
-        "adjustments": {
-            "exposure": 0, "contrast": 0.30, "highlights": -0.40, "shadows": 0.50,
-            "whites": -0.10, "blacks": -0.15, "temperature": -0.15, "tint": -0.05,
-            "vibrance": 0.25, "saturation": 0,
-            "sharpness": 0, "noiseReduction": 0.40,
-            "highlightRecovery": 0, "localContrast": 0.20,
-        },
-    },
-    {
-        # Speisen: warm + appetitlich, Saettigung nur leicht (sonst Plastik-
-        # Look), Klarheit gibt Textur (Brot, Soße).
-        "name": "Food",
-        "adjustments": {
-            "exposure": 0.10, "contrast": 0.15, "highlights": -0.20, "shadows": 0.20,
-            "whites": 0.05, "blacks": -0.05, "temperature": 0.10, "tint": 0,
-            "vibrance": 0.30, "saturation": 0.05,
-            "sharpness": 0.10, "noiseReduction": 0,
-            "highlightRecovery": 0.20, "localContrast": 0.20,
-        },
-    },
-    {
-        # Hochzeit: weiches Hautlicht, romantisch, Lichter retten fuer
-        # Brautkleid, Schatten oeffnen fuer Anzug.
-        "name": "Hochzeit",
-        "adjustments": {
-            "exposure": 0.05, "contrast": 0, "highlights": -0.30, "shadows": 0.25,
-            "whites": -0.10, "blacks": 0.05, "temperature": 0.05, "tint": 0,
-            "vibrance": 0.15, "saturation": 0,
-            "sharpness": 0, "noiseReduction": 0.10,
-            "highlightRecovery": 0.40, "localContrast": -0.10,
-        },
-    },
-    {
-        # Innen/Indoor: typisch Mischlicht. Etwas waermer, Schatten auf,
-        # leichte Rauschunterdrueckung als Default-Sicherheitsnetz.
-        "name": "Innen",
-        "adjustments": {
-            "exposure": 0.20, "contrast": 0.10, "highlights": -0.10, "shadows": 0.30,
-            "whites": 0, "blacks": -0.05, "temperature": 0.05, "tint": 0.05,
-            "vibrance": 0.10, "saturation": 0,
-            "sharpness": 0, "noiseReduction": 0.20,
-            "highlightRecovery": 0, "localContrast": 0,
-        },
-    },
-    {
-        # Konzert/Buehne: harte Mischlicht-Farben, kraeftiger Look, tiefes
-        # Schwarz fuer Bandhintergrund.
-        "name": "Konzert",
-        "adjustments": {
-            "exposure": 0, "contrast": 0.40, "highlights": -0.30, "shadows": 0.05,
-            "whites": 0.10, "blacks": -0.30, "temperature": -0.05, "tint": 0,
-            "vibrance": 0.40, "saturation": 0.10,
-            "sharpness": 0.10, "noiseReduction": 0.20,
-            "highlightRecovery": 0.30, "localContrast": 0.20,
-        },
-    },
-    {
-        # Strand/Sommer: Sonne haerter, Hauttoene schuetzen, Wasser/Himmel pop.
-        "name": "Strand",
-        "adjustments": {
-            "exposure": 0, "contrast": 0.15, "highlights": -0.30, "shadows": 0.10,
-            "whites": -0.10, "blacks": -0.05, "temperature": -0.05, "tint": 0,
-            "vibrance": 0.30, "saturation": 0,
-            "sharpness": 0.10, "noiseReduction": 0,
-            "highlightRecovery": 0.30, "localContrast": 0.10,
-        },
-    },
-    {
-        # Schnee/Winter: Weiss eindaempfen damit's nicht clipped, leicht kuehl
-        # fuer Authentizitaet, Schatten oeffnen damit Details bleiben.
-        "name": "Schnee",
-        "adjustments": {
-            "exposure": -0.15, "contrast": 0.10, "highlights": -0.20, "shadows": 0.20,
-            "whites": -0.25, "blacks": 0, "temperature": -0.10, "tint": -0.05,
-            "vibrance": 0.10, "saturation": 0,
-            "sharpness": 0.05, "noiseReduction": 0.10,
-            "highlightRecovery": 0.40, "localContrast": 0.10,
-        },
-    },
-    {
-        # Herbstfarben: Warme Saettigung, Mid-Kontrast, Klarheit fuer Laub.
-        "name": "Herbst",
-        "adjustments": {
-            "exposure": 0, "contrast": 0.20, "highlights": -0.20, "shadows": 0.20,
-            "whites": 0, "blacks": -0.05, "temperature": 0.10, "tint": 0.05,
-            "vibrance": 0.40, "saturation": 0.10,
-            "sharpness": 0.10, "noiseReduction": 0,
-            "highlightRecovery": 0, "localContrast": 0.20,
-        },
-    },
-    {
-        # Architektur-Detail: Klarheit auf Texturen, leicht kuehl, harte Linien.
-        "name": "Architektur-Detail",
-        "adjustments": {
-            "exposure": 0, "contrast": 0.25, "highlights": -0.15, "shadows": 0.15,
-            "whites": 0.05, "blacks": -0.10, "temperature": -0.05, "tint": 0,
-            "vibrance": 0, "saturation": -0.05,
-            "sharpness": 0.20, "noiseReduction": 0,
-            "highlightRecovery": 0, "localContrast": 0.40,
-        },
-    },
-]
 
 
 bearer_scheme = HTTPBearer(auto_error=False)
@@ -534,7 +320,7 @@ async def _settle_pending_keycloak_deletion(db: AsyncSession, sub: str) -> None:
     if pending is None:
         return
     if keycloak_admin.is_configured():
-        # Lokaler Import wie oben: janitor zieht Storage/boto3 nach.
+        # Lokaler Import wie oben: nur im seltenen Vormerkungs-Fall laden.
         from app.janitor import KEYCLOAK_DELETE_MAX_ATTEMPTS
 
         given_up = pending.attempts >= KEYCLOAK_DELETE_MAX_ATTEMPTS
@@ -556,11 +342,8 @@ async def _get_or_create_user(
         user = User(keycloak_sub=sub, email=email, is_disabled=banned)
         db.add(user)
         try:
-            await db.flush()  # User-ID erzeugen, ohne zu committen
-            for p in _DEFAULT_PRESETS:
-                db.add(
-                    Preset(user_id=user.id, name=p["name"], adjustments=p["adjustments"])
-                )
+            # Seit N9 legt der Server keine Default-Presets mehr an (die
+            # Defaults leben lokal in der Desktop-App).
             await db.commit()
         except IntegrityError:
             # Race: ein paralleler Erst-Request (SPA feuert direkt nach dem

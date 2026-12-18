@@ -18,8 +18,7 @@ import pytest
 from PIL import Image as PILImage
 
 from app import image_decode, previews
-from tests.images import make_jpeg, upload_image
-from tests.test_review_preview import _preset_body
+from tests.images import ALL_FORMATS, decode_thumbs, make_jpeg, render_jpeg
 
 
 def _sof3_jpeg() -> bytes:
@@ -71,13 +70,13 @@ def test_sof3_jpeg_wird_in_der_vorschau_vor_dem_dekodieren_abgelehnt():
 
 
 def test_sof3_jpeg_wird_bei_vorschaubildern_abgelehnt():
-    for formats in (previews.THUMB_UPLOAD_FORMATS, previews.THUMB_BACKFILL_FORMATS):
+    for formats in (("JPEG",), ALL_FORMATS):
         with pytest.raises(previews.PreviewError, match="SOF3"):
-            previews.render_thumbnails(_sof3_jpeg(), formats)
+            decode_thumbs(_sof3_jpeg(), formats)
 
 
 def test_progressive_jpeg_bleibt_erlaubt():
-    out = PILImage.open(io.BytesIO(previews.render_preview(_progressive_jpeg())))
+    out = PILImage.open(io.BytesIO(render_jpeg(_progressive_jpeg())))
     assert out.size == (80, 60)
 
 
@@ -91,15 +90,6 @@ def test_echtes_lossless_jpeg_aus_cjpeg_wird_abgelehnt(tmp_path):
     assert image_decode.jpeg_sof_marker(data) == 0xC3
     with pytest.raises(previews.PreviewError, match="SOF3"):
         previews.render_preview(data)
-
-
-async def test_sof3_jpeg_als_marketplace_vorschau_gibt_400(client, user_a):
-    image_id = await upload_image(client, user_a["headers"], data=_sof3_jpeg())
-    r = await client.post(
-        "/api/v1/presets", headers=user_a["headers"], json=_preset_body("Sof3", image_id)
-    )
-    assert r.status_code == 400, r.text
-    assert "Vorschaubild ungültig" in r.json()["detail"]
 
 
 # ---------- Subprozess ----------
@@ -117,7 +107,7 @@ def test_absturz_des_dekodierers_wird_zu_preview_error(monkeypatch):
         previews.render_preview(make_jpeg(16, 16))
     # Der Testprozess lebt weiter und kann normal rendern.
     monkeypatch.undo()
-    assert previews.render_preview(make_jpeg(16, 16))[:3] == b"\xff\xd8\xff"
+    assert render_jpeg(make_jpeg(16, 16))[:3] == b"\xff\xd8\xff"
 
 
 def test_dekodierer_bekommt_keine_umgebungsvariablen(monkeypatch):
@@ -141,15 +131,15 @@ def test_speicherlimit_des_dekodierers_greift(monkeypatch):
     """RLIMIT_AS: ein Bild, dessen Pixel nicht ins Limit passen, wird
     abgelehnt; kleine Bilder gehen unter demselben Limit durch."""
     monkeypatch.setattr(previews, "DECODE_MEMORY_LIMIT_BYTES", 320 * 1024 * 1024)
-    small, _ = previews.render_thumbnails(make_jpeg(64, 48))
+    small, _ = decode_thumbs(make_jpeg(64, 48))
     assert small[:3] == b"\xff\xd8\xff"
 
     buf = io.BytesIO()
     # 9000 x 9000 RGBA = 324 MB allein fuer die dekodierten Pixel.
     PILImage.new("RGBA", (9000, 9000), (1, 2, 3, 4)).save(buf, "PNG", compress_level=1)
     with pytest.raises(previews.PreviewError):
-        previews.render_thumbnails(
-            buf.getvalue(), previews.THUMB_BACKFILL_FORMATS, previews.MAX_SOURCE_PIXELS
+        decode_thumbs(
+            buf.getvalue(), ALL_FORMATS, previews.MAX_SOURCE_PIXELS
         )
 
 

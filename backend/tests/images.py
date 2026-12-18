@@ -1,11 +1,9 @@
-"""Test-Helper: echte Bilddaten (Pillow) + Upload ueber die Images-API."""
+"""Test-Helper: echte Bilddaten (Pillow)."""
 from __future__ import annotations
 
 import io
 
 from PIL import Image
-
-from tests.s3_upload import upload_via_init
 
 
 # Fake-ICC-Profil: Pillow schreibt die Bytes 1:1 als APP2-Segment.
@@ -36,30 +34,27 @@ def make_jpeg(
     return buf.getvalue()
 
 
-async def upload_image(
-    client,
-    headers,
-    *,
-    data: bytes | None = None,
-    content_type: str = "image/jpeg",
-    filename: str = "cover.jpg",
-    confirm: bool = True,
-) -> str:
-    """Init + Pre-Signed-POST (+ optional confirm). Liefert die Image-ID."""
-    payload = data if data is not None else make_jpeg()
-    r = await client.post(
-        "/api/v1/images",
-        headers=headers,
-        json={
-            "filename": filename,
-            "contentType": content_type,
-            "sizeBytes": len(payload),
-        },
-    )
-    assert r.status_code == 201, r.text
-    body = r.json()
-    upload_via_init(body, payload, content_type)
-    if confirm:
-        c = await client.post(f"/api/v1/images/{body['id']}/confirm", headers=headers)
-        assert c.status_code == 200, c.text
-    return body["id"]
+# Alle Formate, die der Dekodier-Subprozess (app/image_decode.py) kennt. Die
+# API nutzt seit N9 nur noch den JPEG-Vorschaupfad; die Tests pruefen die
+# Abwehr im Subprozess trotzdem fuer alle Formate.
+ALL_FORMATS: tuple[str, ...] = ("JPEG", "PNG", "TIFF")
+
+
+def render_jpeg(data: bytes) -> bytes:
+    """Nur das JPEG aus previews.render_preview (ohne Masse)."""
+    from app import previews
+
+    return previews.render_preview(data)[0]
+
+
+def decode_thumbs(
+    data: bytes,
+    formats: tuple[str, ...] = ("JPEG",),
+    max_pixels: int = 2048 * 2048,
+) -> tuple[bytes, bytes]:
+    """Modus 'thumbs' des Dekodierers (400 + 1600 px), direkt ueber
+    previews._run_decoder."""
+    from app import previews
+
+    small, large = previews._run_decoder(data, "thumbs", formats, 1600, max_pixels, 400)
+    return small, large

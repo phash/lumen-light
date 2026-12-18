@@ -16,7 +16,7 @@ def _fake_steps(monkeypatch, janitor_script, called: list[str]) -> None:
         called.append("lauf")
         return None
 
-    monkeypatch.setattr(janitor_script, "_steps", lambda _ttl: [("pending", _step)])
+    monkeypatch.setattr(janitor_script, "_steps", lambda: [("retention", _step)])
 
     class _Session:
         async def __aenter__(self):
@@ -60,7 +60,7 @@ async def test_janitor_ueberspringt_bei_gehaltenem_lock(engine, monkeypatch, cap
     async with engine.connect() as holder:
         assert await _try_lock(holder)
         try:
-            rc = await janitor_script._run_locked(30, engine)
+            rc = await janitor_script._run_locked(engine)
         finally:
             await _unlock(holder)
 
@@ -77,7 +77,7 @@ async def test_janitor_laeuft_mit_freiem_lock_und_gibt_ihn_frei(engine, monkeypa
     called: list[str] = []
     _fake_steps(monkeypatch, janitor_script, called)
 
-    rc = await janitor_script._run_locked(30, engine)
+    rc = await janitor_script._run_locked(engine)
 
     assert rc == 0
     assert called == ["lauf"]
@@ -93,12 +93,12 @@ async def test_janitor_laeuft_mit_freiem_lock_und_gibt_ihn_frei(engine, monkeypa
 async def test_janitor_gibt_lock_auch_bei_fehler_frei(engine, monkeypatch, capsys):
     from scripts import janitor as janitor_script
 
-    async def _run_boom(_ttl):
+    async def _run_boom():
         raise RuntimeError("kaputt")
 
     monkeypatch.setattr(janitor_script, "_run", _run_boom)
     try:
-        await janitor_script._run_locked(30, engine)
+        await janitor_script._run_locked(engine)
     except RuntimeError:
         pass
     else:  # pragma: no cover

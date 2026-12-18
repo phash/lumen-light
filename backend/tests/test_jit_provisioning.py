@@ -25,15 +25,27 @@ async def test_first_request_creates_local_user_row(client, make_keycloak_user, 
     assert user.email == info["email"]
 
 
-async def test_first_request_creates_default_presets(client, make_keycloak_user):
+async def test_erster_request_legt_keine_presets_an(client, make_keycloak_user, db_session):
+    """Seit N9 leben die Default-Presets nur in der App; der Server legt beim
+    JIT-Provisioning keine Presets an."""
+    from sqlalchemy import func
+
+    from app.models import Preset, User
+
     info = make_keycloak_user(f"presets-{secrets.token_hex(4)}@example.com")
     me = await client.get("/api/v1/auth/me", headers=info["headers"])
     assert me.status_code == 200
 
-    presets = await client.get("/api/v1/presets", headers=info["headers"])
-    assert presets.status_code == 200
-    names = {p["name"] for p in presets.json()}
-    assert {"Neutral", "Punchy", "Soft Mood", "Schwarzweiss-Vorbereitung"} <= names
+    db_session.expire_all()
+    user = (
+        await db_session.execute(select(User).where(User.keycloak_sub == info["keycloak_sub"]))
+    ).scalar_one()
+    count = (
+        await db_session.execute(
+            select(func.count()).select_from(Preset).where(Preset.user_id == user.id)
+        )
+    ).scalar_one()
+    assert count == 0
 
 
 async def test_concurrent_first_request_does_not_500(database_url, _migrated_db):
