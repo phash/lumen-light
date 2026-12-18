@@ -1,0 +1,6 @@
+{
+  "detail": {
+    "code": "name_taken",
+    "message": "Du hast schon ein Preset mit diesem Namen."
+  }
+}

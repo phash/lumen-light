@@ -1,0 +1,55 @@
+{
+  "name": "Macro Frisch",
+  "genre": "Macro",
+  "description": "Kraeftige Details mit leichtem Verlauf von oben.",
+  "schemaVersion": 1,
+  "groups": [
+    "tone",
+    "color",
+    "detail",
+    "masks"
+  ],
+  "body": {
+    "adjustments": {
+      "exposure": 0,
+      "contrast": 0.15,
+      "highlights": -0.15,
+      "shadows": 0.1,
+      "whites": 0,
+      "blacks": -0.05,
+      "highlightRecovery": 0,
+      "temperature": 0,
+      "tint": 0,
+      "vibrance": 0.2,
+      "saturation": 0,
+      "sharpness": 0.3,
+      "noiseReduction": 0.1,
+      "localContrast": 0.3,
+      "noiseReductionColor": 0,
+      "noiseReductionDetail": 0.5
+    },
+    "masks": [
+      {
+        "type": "linear",
+        "mask": {
+          "p1": {
+            "u": 0.5,
+            "v": 0
+          },
+          "p2": {
+            "u": 0.5,
+            "v": 0.6
+          },
+          "feather": 0.3
+        },
+        "localAdj": {
+          "exposure": -0.8,
+          "contrast": 0,
+          "saturation": 0,
+          "temperature": 0
+        }
+      }
+    ],
+    "geometry": null
+  }
+}

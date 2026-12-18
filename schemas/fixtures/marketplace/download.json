@@ -1,0 +1,62 @@
+{
+  "id": "3f2b8c1e-5a47-4d0e-9b6a-7c1d2e4f8a90",
+  "name": "Macro Frisch",
+  "genre": "Macro",
+  "description": "Kraeftige Details mit leichtem Verlauf von oben.",
+  "author": {
+    "displayName": "Manuel"
+  },
+  "publishedAt": "2026-12-01T10:30:00Z",
+  "downloads": 42,
+  "schemaVersion": 1,
+  "groups": [
+    "tone",
+    "color",
+    "detail",
+    "masks"
+  ],
+  "previewUrl": "/api/v1/marketplace/presets/3f2b8c1e-5a47-4d0e-9b6a-7c1d2e4f8a90/preview.jpg?v=0123456789abcdef",
+  "body": {
+    "adjustments": {
+      "exposure": 0,
+      "contrast": 0.15,
+      "highlights": -0.15,
+      "shadows": 0.1,
+      "whites": 0,
+      "blacks": -0.05,
+      "highlightRecovery": 0,
+      "temperature": 0,
+      "tint": 0,
+      "vibrance": 0.2,
+      "saturation": 0,
+      "sharpness": 0.3,
+      "noiseReduction": 0.1,
+      "localContrast": 0.3,
+      "noiseReductionColor": 0,
+      "noiseReductionDetail": 0.5
+    },
+    "masks": [
+      {
+        "type": "linear",
+        "mask": {
+          "p1": {
+            "u": 0.5,
+            "v": 0
+          },
+          "p2": {
+            "u": 0.5,
+            "v": 0.6
+          },
+          "feather": 0.3
+        },
+        "localAdj": {
+          "exposure": -0.8,
+          "contrast": 0,
+          "saturation": 0,
+          "temperature": 0
+        }
+      }
+    ],
+    "geometry": null
+  }
+}
