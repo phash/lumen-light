@@ -4,8 +4,7 @@
 
 use lumen_catalog::events::StoredSidecar;
 use lumen_core::edit_state::ImageEditState;
-use lumen_core::editor::EditorState;
-use lumen_core::lens_profile::auto_lens;
+use lumen_core::editor::defaults::default_edit_state;
 use lumen_raw::{RawMeta, SourceFormat};
 use lumen_sidecar::{DiskState, Loaded};
 
@@ -27,25 +26,16 @@ pub enum StartHint {
     SidecarOtherImage,
 }
 
-/// Standard-Stand: `EditorState::new()` plus bei RAW mit Profil-Treffer die
-/// Profil-Automatik (`lensCorrection`, `lensProfileId`,
-/// `manualLensOverride = false`; Web `Editor.tsx:806-816`).
+/// Standard-Stand eines Bildes ohne Edit: ein Aufruf von
+/// `lumen_core::editor::defaults::default_edit_state` (N7 Ruling 16, eine
+/// Implementierung fuer Editor, Export und Lupe).
 pub fn default_state_for(format: Option<SourceFormat>, meta: Option<&RawMeta>) -> ImageEditState {
-    let mut st = EditorState::new().to_edit_state();
-    if !matches!(format, Some(SourceFormat::Raw(_))) {
-        return st;
-    }
-    let Some(m) = meta else {
-        return st;
-    };
-    if let Some((korrektur, id)) =
-        auto_lens(Some(&m.make), Some(&m.model), m.focal_len.map(f64::from))
-    {
-        st.lens_correction = Some(korrektur);
-        st.lens_profile_id = Some(id.to_owned());
-        st.manual_lens_override = false;
-    }
-    st
+    default_edit_state(
+        matches!(format, Some(SourceFormat::Raw(_))),
+        meta.map(|m| m.make.as_str()),
+        meta.map(|m| m.model.as_str()),
+        meta.and_then(|m| m.focal_len).map(f64::from),
+    )
 }
 
 /// Begleitdatei fremd geaendert gegenueber der im Katalog gemerkten
@@ -99,6 +89,7 @@ pub fn start_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lumen_core::editor::EditorState;
     use lumen_raw::RawFormat;
     use lumen_sidecar::{Fingerprint, ImageRef, Location, SidecarFile};
 

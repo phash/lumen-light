@@ -2,25 +2,37 @@
 //! auf, Ergebnisse (Histogramm, Readback, Aufbereitungsfehler, Verlust,
 //! Adapter) gibt der Test ueber `FakeHandle` vor. Die Zielgroessen folgen wie
 //! beim `WgpuRenderer` `lumen_gpu::output_size` der gerenderten Parameter;
-//! `FakeHandle::script_target_oom` laesst die naechste Neuanlage scheitern.
+//! `FakeHandle::script_target_oom` laesst die naechste Neuanlage scheitern
+//! (bzw. den naechsten `render_slot` eines Lupen- oder Kachel-Platzes; mehrere
+//! Aufrufe zaehlen hoch). Kachel-Auftraege (`PrepareJob::Tile`, N7 Task 6)
+//! zeichnet sie auf (`tile_jobs`) und haelt sie auf Wunsch an (`hold_tile`).
 //! Rauschmodelle (N5 Task 9) liefert sie nur, wenn der Test eine Funktion
 //! setzt (`FakeHandle::set_noise`); `hold_noise` haelt `Noise`-Auftraege auf
 //! `lumen-prepare` an, `script_noise_error` laesst den naechsten scheitern.
 //!
+//! Schaerfemessungen (`PrepareJob::Sharpness`, N7 Task 7c) liefern eine
+//! kleine synthetische Messung (`fake_sharpness_map`), zeichnen sich auf
+//! (`sharpness_jobs`) und lassen sich anhalten (`hold_sharpness`); Overlays
+//! (`render_overlay_slot`) zaehlt `overlay_calls`, `overlay_log` haelt die
+//! uebergebene Messung fest.
+//!
 //! Anlegen im Builder von kittest:
 //! `Harness::new_eframe(|cc| { let (r, h) = FakeRenderer::new(&cc.egui_ctx); … })`.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use egui::{Color32, ColorImage, TextureHandle, TextureId, TextureOptions};
 use lumen_core::histogram::HistogramBins;
-use lumen_gpu::{AdapterSummary, DevelopParams, NoiseModel, ReadbackData, output_size};
+use lumen_gpu::{
+    AdapterSummary, DevelopParams, HEAT_BLOCK_PX, NoiseModel, OverlayMode, ReadbackData, RenderRef,
+    SharpnessMap, Thresholds, output_size,
+};
 
 use super::{
-    FrameTimings, PrepareJob, PreparedKind, PreparedValue, Preparer, ReadbackRequest, RenderError,
-    Renderer, Target,
+    FrameTimings, PrepareJob, PreparedKind, PreparedValue, Preparer, ProxyOutputs, ReadbackRequest,
+    RenderError, RenderSlot, Renderer, Target,
 };
 
 /// Ein aufgezeichneter (gelungener) `render`-Aufruf.
@@ -46,9 +58,33 @@ pub struct FakePrepared {
     pub drag: Option<[u32; 2]>,
     pub denoise_drag: Option<[u32; 2]>,
     pub noise: Option<NoiseModel>,
+    /// Bezug der Zoom-Kachel (nur `PreparedKind::Tile`).
+    pub tile: Option<RenderRef>,
+    /// Kachel mit Kanten-Maske in voller Aufloesung (`thresholds` gesetzt).
+    pub tile_mask: bool,
+    /// Schaerfemessung (nur `PreparedKind::Sharpness`).
+    pub sharp: Option<Arc<SharpnessMap>>,
+    /// Groesse der mitgelieferten Platz-Ausgabe (`ProxyOutputs::Slot(Some)`).
+    pub slot_out: Option<[u32; 2]>,
 }
 
 impl FakePrepared {
+    /// Leerer Wert der Art (Felder fuer die Unit-Tests).
+    pub fn of(kind: PreparedKind, generation: u64, size: [u32; 2]) -> Self {
+        FakePrepared {
+            kind,
+            generation,
+            size,
+            drag: None,
+            denoise_drag: None,
+            noise: None,
+            tile: None,
+            tile_mask: false,
+            sharp: None,
+            slot_out: None,
+        }
+    }
+
     /// Dasselbe mit Rauschmodell.
     pub fn with_noise(self, noise: Option<NoiseModel>) -> Self {
         FakePrepared { noise, ..self }
@@ -62,10 +98,67 @@ impl PreparedValue for FakePrepared {
 
     fn noise(&self) -> Option<(u64, NoiseModel)> {
         match self.kind {
-            PreparedKind::Preview => None,
+            PreparedKind::Preview | PreparedKind::Tile | PreparedKind::Sharpness => None,
             PreparedKind::Proxy | PreparedKind::Noise => self.noise.map(|m| (self.generation, m)),
         }
     }
+
+    fn sharpness(&self) -> Option<Arc<SharpnessMap>> {
+        self.sharp.clone()
+    }
+
+    fn sharpness_ms(&self) -> Option<f64> {
+        self.sharp.as_ref().map(|_| 1.0)
+    }
+}
+
+/// Synthetische Messung der Attrappe: Quellgroesse wie `full`, Kanten auf
+/// `edges_long_edge`, ein Heatmap-Block je `HEAT_BLOCK_PX` mit dem Wert
+/// `erster Pixel / 10 000` (verschiedene Bilder = verschiedene Werte,
+/// keine Normierung).
+pub fn fake_sharpness_map(
+    full: &lumen_raw::Rgb16Image,
+    noise: &NoiseModel,
+    edges_long_edge: u32,
+) -> SharpnessMap {
+    let (w, h) = (full.width, full.height);
+    let edges_size = verkleinert(w, h, edges_long_edge, u32::MAX).unwrap_or([w, h]);
+    let heat_grid = [w.div_ceil(HEAT_BLOCK_PX), h.div_ceil(HEAT_BLOCK_PX)];
+    let wert = f32::from(full.data.first().copied().unwrap_or(0)) / 10_000.0;
+    SharpnessMap {
+        edges: vec![0; (edges_size[0] * edges_size[1]) as usize],
+        edges_size,
+        heat: vec![wert; (heat_grid[0] * heat_grid[1]) as usize],
+        heat_grid,
+        block_px: HEAT_BLOCK_PX,
+        src_size: [w, h],
+        thresholds: Thresholds::from_noise(noise, w.max(h)),
+    }
+}
+
+/// Ein begonnener `Sharpness`-Auftrag der Attrappe.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SharpnessJob {
+    /// Groesse des vollen Decodes.
+    pub size: [u32; 2],
+    /// Erster Pixelwert (unterscheidet die Testbilder).
+    pub first: u16,
+    pub edges_long_edge: u32,
+    pub noise: NoiseModel,
+}
+
+/// Ein gelungener `render_overlay_slot`-Aufruf.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverlayCall {
+    pub slot: RenderSlot,
+    pub mode: OverlayMode,
+    pub params: DevelopParams,
+    /// Heatmap der uebergebenen Messung (unveraendert, absolute Skala).
+    pub heat: Vec<f32>,
+    /// Kachel mit Kanten-Maske in voller Aufloesung (nur `Tile`).
+    pub tile_mask: bool,
+    /// Groesse der Overlay-Textur.
+    pub size: [u32; 2],
 }
 
 /// Rauschmodell der Attrappe je Art (Proxy, Noise) und Generation.
@@ -82,8 +175,15 @@ struct Zustand {
     histogram_requests: Vec<Target>,
     readback_requests: Vec<(Target, ReadbackRequest)>,
     readbacks: VecDeque<Result<ReadbackData, RenderError>>,
+    /// N7 Task 12: Statistik-Readbacks (Ziel je Anfrage) und Antworten.
+    stats_requests: Vec<Target>,
+    stats_readbacks: VecDeque<Result<ReadbackData, RenderError>>,
     histograms: VecDeque<HistogramBins>,
     prepare_errors: VecDeque<RenderError>,
+    /// Generationen der begonnenen `Proxy`-Auftraege (N7 Task 7, Fix 1).
+    proxy_jobs: Vec<u64>,
+    /// N7 Task 16: Generation und `ProxyOutputs` je `Proxy`-Auftrag.
+    proxy_outputs: Vec<(u64, ProxyOutputs)>,
     /// Ein Histogramm-Lauf ist unterwegs.
     histogramm_offen: bool,
     /// Anfrage waehrend eines Laufs: wird nach dessen Abholung neu gestellt
@@ -94,8 +194,9 @@ struct Zustand {
     timings: FrameTimings,
     /// Aufrufe von `reset_timings`.
     timing_resets: usize,
-    /// Die naechste Ziel-Neuanlage scheitert mit `RenderError::oom`.
-    target_oom: bool,
+    /// So viele naechste Ziel-Neuanlagen bzw. Platz-Renders scheitern mit
+    /// `RenderError::oom`.
+    target_oom: u32,
     /// Rauschmodelle; `None` = Proxy und Noise ohne Modell.
     noise: Option<FakeNoise>,
     /// `Noise`-Auftraege warten, solange gesetzt.
@@ -112,6 +213,39 @@ struct Zustand {
     thumb_hold: bool,
     /// Werte fuer das naechste `drain_frame_ms`.
     frame_ms: Vec<f64>,
+    /// N7: gelungene `render_slot`-Aufrufe der Plaetze ausser `Editor`.
+    slot_calls: Vec<(RenderSlot, DevelopParams)>,
+    /// N7: `request_thumb_slot`-Aufrufe (Platz, lange Kante).
+    thumb_slot_requests: Vec<(RenderSlot, u32)>,
+    /// N7: `drop_slot`-Aufrufe.
+    slot_drops: Vec<RenderSlot>,
+    /// N7: `install_slot`-Aufrufe.
+    slot_installs: Vec<RenderSlot>,
+    /// N7: Aufrufe von `release_editor_gpu`.
+    editor_releases: usize,
+    /// N7 Task 5: `release_slot_source`-Aufrufe der Plaetze ausser `Editor`.
+    slot_releases: Vec<RenderSlot>,
+    /// N7 Task 5: `swap_slots`-Aufrufe.
+    slot_swaps: Vec<(RenderSlot, RenderSlot)>,
+    /// N7 Task 5: vorgegebene Vorhersage fuer `predict_slot_ms` (sonst die
+    /// Regel der Spec).
+    predict_ms: Option<f64>,
+    /// N7 Task 6: begonnene Kachel-Auftraege (Bezug) in Reihenfolge.
+    tile_jobs: Vec<RenderRef>,
+    /// N7 Task 6: Kachel-Auftraege warten, solange gesetzt.
+    tile_hold: bool,
+    /// N7 Task 7c: Kachel-Auftraege mit Schwellen (Kachel-Maske).
+    tile_masks: Vec<bool>,
+    /// N7 Task 7c: begonnene Schaerfemessungen.
+    sharpness_jobs: Vec<SharpnessJob>,
+    /// N7 Task 7c: Schaerfemessungen warten, solange gesetzt.
+    sharpness_hold: bool,
+    /// N7 Task 7c: gelungene Overlay-Aufrufe.
+    overlay_calls: Vec<OverlayCall>,
+    /// N7 Task 7c: Schaerfe-Uploads auf dem UI-Thread (wie `WgpuRenderer`:
+    /// nur der Rueckfall, wenn keine eingehaengte Messung passt; die
+    /// Kachel-Maske laedt der Preparer).
+    overlay_uploads: u64,
 }
 
 /// Zugriff des Tests auf die Attrappe, auch nachdem der Renderer in die App
@@ -151,6 +285,17 @@ impl FakeHandle {
         self.z().readbacks.push_back(r);
     }
 
+    /// Ziele der Statistik-Readbacks (N7 Task 12) in Reihenfolge.
+    pub fn stats_readback_requests(&self) -> Vec<Target> {
+        self.z().stats_requests.clone()
+    }
+
+    /// Antwort auf den aeltesten offenen Statistik-Readback (auch einen
+    /// verworfenen: der schluckt sie wie `WgpuRenderer`).
+    pub fn script_stats_readback(&self, r: Result<ReadbackData, RenderError>) {
+        self.z().stats_readbacks.push_back(r);
+    }
+
     /// Ergebnis fuer das naechste `take_histogram` nach einer Anfrage.
     pub fn script_histogram(&self, h: HistogramBins) {
         self.z().histograms.push_back(h);
@@ -161,11 +306,93 @@ impl FakeHandle {
         self.z().prepare_errors.push_back(e);
     }
 
-    /// Die naechste Neuanlage der Ziele (Groessenwechsel) scheitert mit
+    /// Die naechste Neuanlage der Ziele (Groessenwechsel) bzw. der naechste
+    /// Render eines Lupen- oder Kachel-Platzes scheitert mit
     /// `RenderError { oom: true, .. }`; die Ziele bleiben, nichts wird
-    /// aufgezeichnet.
+    /// aufgezeichnet. Jeder Aufruf gilt fuer einen weiteren Fehlschlag.
     pub fn script_target_oom(&self) {
-        self.z().target_oom = true;
+        self.z().target_oom += 1;
+    }
+
+    /// Nimmt einen vorgemerkten OOM-Fehlschlag.
+    fn oom_nehmen(z: &mut Zustand) -> bool {
+        if z.target_oom > 0 {
+            z.target_oom -= 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// N7 Task 7: Generationen der begonnenen `Proxy`-Auftraege (auch
+    /// gescheiterte).
+    pub fn proxy_jobs(&self) -> Vec<u64> {
+        self.z().proxy_jobs.clone()
+    }
+
+    /// N7 Task 16: Generation und angeforderte Ausgaben je `Proxy`-Auftrag.
+    pub fn proxy_outputs(&self) -> Vec<(u64, ProxyOutputs)> {
+        self.z().proxy_outputs.clone()
+    }
+
+    /// N7 Task 6: Bezuege der begonnenen Kachel-Auftraege.
+    pub fn tile_jobs(&self) -> Vec<RenderRef> {
+        self.z().tile_jobs.clone()
+    }
+
+    /// N7 Task 6: haelt Kachel-Auftraege an (hoechstens 60 s), bis
+    /// `hold_tile(false)`.
+    pub fn hold_tile(&self, on: bool) {
+        self.z().tile_hold = on;
+    }
+
+    fn tile_warten(&self) {
+        let bis = Instant::now() + NOISE_HOLD_MAX;
+        while self.z().tile_hold && Instant::now() < bis {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// N7 Task 7c: je Kachel-Auftrag, ob er die Kachel-Maske misst.
+    pub fn tile_masks(&self) -> Vec<bool> {
+        self.z().tile_masks.clone()
+    }
+
+    /// N7 Task 7c: begonnene Schaerfemessungen in Reihenfolge.
+    pub fn sharpness_jobs(&self) -> Vec<SharpnessJob> {
+        self.z().sharpness_jobs.clone()
+    }
+
+    /// N7 Task 7c: haelt Schaerfemessungen an (hoechstens 60 s), bis
+    /// `hold_sharpness(false)`.
+    pub fn hold_sharpness(&self, on: bool) {
+        self.z().sharpness_hold = on;
+    }
+
+    fn sharpness_warten(&self) {
+        let bis = Instant::now() + NOISE_HOLD_MAX;
+        while self.z().sharpness_hold && Instant::now() < bis {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// N7 Task 7c: Schaerfe-Uploads auf dem UI-Thread seit dem Start.
+    pub fn overlay_uploads(&self) -> u64 {
+        self.z().overlay_uploads
+    }
+
+    /// N7 Task 7c: Zahl der Overlay-Passes des Platzes.
+    pub fn overlay_calls(&self, s: RenderSlot) -> u64 {
+        self.z()
+            .overlay_calls
+            .iter()
+            .filter(|c| c.slot == s)
+            .count() as u64
+    }
+
+    /// N7 Task 7c: alle Overlay-Passes in Reihenfolge.
+    pub fn overlay_log(&self) -> Vec<OverlayCall> {
+        self.z().overlay_calls.clone()
     }
 
     /// Rauschmodelle fuer Proxy- und Noise-Auftraege.
@@ -227,6 +454,61 @@ impl FakeHandle {
     /// Werte, die das naechste `drain_frame_ms` liefert.
     pub fn script_frame_ms(&self, v: Vec<f64>) {
         self.z().frame_ms.extend(v);
+    }
+
+    /// N7: Zahl der Develop-Aufrufe des Platzes (`Editor` = jedes `render`).
+    pub fn develop_calls(&self, s: RenderSlot) -> u64 {
+        let z = self.z();
+        let n = match s {
+            RenderSlot::Editor => z.calls.len(),
+            _ => z.slot_calls.iter().filter(|(t, _)| *t == s).count(),
+        };
+        n as u64
+    }
+
+    /// N7: Parameter der Develop-Aufrufe der Plaetze ausser `Editor`.
+    pub fn slot_calls(&self) -> Vec<(RenderSlot, DevelopParams)> {
+        self.z().slot_calls.clone()
+    }
+
+    /// N7: Filter, mit dem der Platz angemeldet ist (wie `WgpuRenderer`).
+    pub fn slot_filter(&self, s: RenderSlot) -> wgpu::FilterMode {
+        s.filter()
+    }
+
+    /// N7: `request_thumb_slot`-Aufrufe (Platz, lange Kante).
+    pub fn thumb_slot_requests(&self) -> Vec<(RenderSlot, u32)> {
+        self.z().thumb_slot_requests.clone()
+    }
+
+    /// N7: `drop_slot`-Aufrufe in Reihenfolge.
+    pub fn slot_drops(&self) -> Vec<RenderSlot> {
+        self.z().slot_drops.clone()
+    }
+
+    /// N7: `install_slot`-Aufrufe in Reihenfolge.
+    pub fn slot_installs(&self) -> Vec<RenderSlot> {
+        self.z().slot_installs.clone()
+    }
+
+    /// N7: Aufrufe von `release_editor_gpu`.
+    pub fn editor_releases(&self) -> usize {
+        self.z().editor_releases
+    }
+
+    /// N7: `release_slot_source`-Aufrufe (ohne `Editor`) in Reihenfolge.
+    pub fn slot_releases(&self) -> Vec<RenderSlot> {
+        self.z().slot_releases.clone()
+    }
+
+    /// N7: `swap_slots`-Aufrufe in Reihenfolge.
+    pub fn slot_swaps(&self) -> Vec<(RenderSlot, RenderSlot)> {
+        self.z().slot_swaps.clone()
+    }
+
+    /// N7: `predict_slot_ms` liefert diesen Wert (`None` = Regel der Spec).
+    pub fn script_predict_ms(&self, ms: Option<f64>) {
+        self.z().predict_ms = ms;
     }
 }
 
@@ -298,6 +580,29 @@ pub struct FakeRenderer {
     ziele: Option<Ziele>,
     preview: Option<FakePrepared>,
     readback_offen: bool,
+    /// N7 Task 12: Statistik-Readback offen bzw. verworfen (Bildwechsel).
+    stats_offen: bool,
+    stats_verwerfen: bool,
+    /// N7: Plaetze ausser `Editor`: Quelle (Groesse, `None` = frei),
+    /// Ausgabegroesse und feste Textur.
+    slots: HashMap<RenderSlot, FakeSlot>,
+    ctx: egui::Context,
+}
+
+/// Platz der Attrappe.
+struct FakeSlot {
+    source: Option<[u32; 2]>,
+    out: Option<[u32; 2]>,
+    /// Bezug der Kachel (nur `RenderSlot::Tile`).
+    tile: Option<RenderRef>,
+    /// Kachel-Maske der eingesetzten Kachel (nur `RenderSlot::Tile`).
+    tile_mask: bool,
+    tex: TextureHandle,
+    /// Schaerfe-Overlay (Groesse) und seine feste Textur.
+    overlay: Option<[u32; 2]>,
+    overlay_tex: TextureHandle,
+    /// Messung (Adresse), deren Texturen der Platz haelt.
+    sharp: Option<usize>,
 }
 
 impl FakeRenderer {
@@ -325,6 +630,10 @@ impl FakeRenderer {
                 ziele: None,
                 preview: None,
                 readback_offen: false,
+                stats_offen: false,
+                stats_verwerfen: false,
+                slots: HashMap::new(),
+                ctx: ctx.clone(),
             },
             handle,
         )
@@ -349,43 +658,82 @@ impl Renderer for FakeRenderer {
                 if let Some(e) = handle.z().noise_errors.pop_front() {
                     return Err(e);
                 }
-            } else if let Some(e) = handle.z().prepare_errors.pop_front() {
-                return Err(e);
+            } else if let PrepareJob::Sharpness {
+                full,
+                noise,
+                edges_long_edge,
+            } = &job
+            {
+                handle.z().sharpness_jobs.push(SharpnessJob {
+                    size: [full.width, full.height],
+                    first: full.data.first().copied().unwrap_or(0),
+                    edges_long_edge: *edges_long_edge,
+                    noise: *noise,
+                });
+                handle.sharpness_warten();
+                if let Some(e) = handle.z().prepare_errors.pop_front() {
+                    return Err(e);
+                }
+            } else if let PrepareJob::Tile { r, thresholds, .. } = &job {
+                {
+                    let mut z = handle.z();
+                    z.tile_jobs.push(*r);
+                    z.tile_masks.push(thresholds.is_some());
+                }
+                handle.tile_warten();
+                if let Some(e) = handle.z().prepare_errors.pop_front() {
+                    return Err(e);
+                }
+            } else {
+                let mut z = handle.z();
+                if let PrepareJob::Proxy { outputs, .. } = &job {
+                    z.proxy_jobs.push(generation);
+                    z.proxy_outputs.push((generation, *outputs));
+                }
+                if let Some(e) = z.prepare_errors.pop_front() {
+                    return Err(e);
+                }
             }
             let modell = handle.z().noise.clone().map(|f| f(kind, generation));
             Ok(match job {
-                PrepareJob::Preview { width, height, .. } => FakePrepared {
-                    kind,
-                    generation,
-                    size: [width, height],
-                    drag: None,
-                    denoise_drag: None,
-                    noise: None,
-                },
+                PrepareJob::Preview { width, height, .. } => {
+                    FakePrepared::of(kind, generation, [width, height])
+                }
                 PrepareJob::Proxy {
                     proxy,
                     drag_edge,
                     denoise_drag_edge,
+                    outputs,
                     ..
                 } => {
                     let (w, h) = (proxy.width, proxy.height);
                     FakePrepared {
-                        kind,
-                        generation,
-                        size: [w, h],
                         drag: verkleinert(w, h, drag_edge, u32::MAX),
                         denoise_drag: verkleinert(w, h, denoise_drag_edge, drag_edge),
-                        noise: None,
+                        slot_out: match outputs {
+                            ProxyOutputs::Slot(g) => g,
+                            _ => None,
+                        },
+                        ..FakePrepared::of(kind, generation, [w, h])
                     }
                     .with_noise(modell)
                 }
-                PrepareJob::Noise { image, .. } => FakePrepared {
-                    kind,
-                    generation,
-                    size: [image.width, image.height],
-                    drag: None,
-                    denoise_drag: None,
-                    noise: modell,
+                PrepareJob::Noise { image, .. } => {
+                    FakePrepared::of(kind, generation, [image.width, image.height])
+                        .with_noise(modell)
+                }
+                PrepareJob::Tile { r, thresholds, .. } => FakePrepared {
+                    tile: Some(r),
+                    tile_mask: thresholds.is_some(),
+                    ..FakePrepared::of(kind, generation, [r.window[2], r.window[3]])
+                },
+                PrepareJob::Sharpness {
+                    full,
+                    noise,
+                    edges_long_edge,
+                } => FakePrepared {
+                    sharp: Some(Arc::new(fake_sharpness_map(&full, &noise, edges_long_edge))),
+                    ..FakePrepared::of(kind, generation, [full.width, full.height])
                 },
             })
         })
@@ -405,7 +753,7 @@ impl Renderer for FakeRenderer {
                 self.proxy = Some(p);
             }
             // Wie `WgpuRenderer`: nichts einzutauschen.
-            PreparedKind::Noise => {}
+            PreparedKind::Noise | PreparedKind::Tile | PreparedKind::Sharpness => {}
         }
     }
 
@@ -415,6 +763,7 @@ impl Renderer for FakeRenderer {
         self.preview = None;
         // Offene Anfragen gehoeren zum alten Bild (wie `WgpuRenderer`).
         self.readback_offen = false;
+        self.stats_verwerfen = self.stats_offen;
         let mut z = self.handle.z();
         z.histogramm_offen = false;
         z.histogramm_nachlauf = false;
@@ -433,7 +782,7 @@ impl Renderer for FakeRenderer {
         };
         let mut z = self.handle.z();
         if neu != alt {
-            if std::mem::take(&mut z.target_oom) {
+            if FakeHandle::oom_nehmen(&mut z) {
                 return Err(RenderError::oom("Attrappe"));
             }
             self.ziele = Some(neu);
@@ -518,6 +867,27 @@ impl Renderer for FakeRenderer {
         r
     }
 
+    fn request_stats_readback(&mut self, t: Target) -> bool {
+        if self.stats_offen {
+            return false;
+        }
+        self.handle.z().stats_requests.push(t);
+        self.stats_offen = true;
+        true
+    }
+
+    fn take_stats_readback(&mut self) -> Option<Result<ReadbackData, RenderError>> {
+        if !self.stats_offen {
+            return None;
+        }
+        let r = self.handle.z().stats_readbacks.pop_front()?;
+        self.stats_offen = false;
+        if std::mem::take(&mut self.stats_verwerfen) {
+            return None;
+        }
+        Some(r)
+    }
+
     fn poll(&mut self) {}
 
     fn timings(&self) -> FrameTimings {
@@ -560,6 +930,241 @@ impl Renderer for FakeRenderer {
     fn drain_frame_ms(&mut self) -> Vec<f64> {
         std::mem::take(&mut self.handle.z().frame_ms)
     }
+
+    fn install_slot(&mut self, s: RenderSlot, p: FakePrepared) {
+        if s == RenderSlot::Editor {
+            self.handle.z().slot_installs.push(s);
+            self.install(p);
+            return;
+        }
+        let kachel = s == RenderSlot::Tile;
+        let passt = match p.kind {
+            PreparedKind::Proxy => !kachel,
+            PreparedKind::Tile => kachel,
+            PreparedKind::Preview | PreparedKind::Noise | PreparedKind::Sharpness => false,
+        };
+        if !passt {
+            return;
+        }
+        self.handle.z().slot_installs.push(s);
+        let ctx = self.ctx.clone();
+        let e = self.slots.entry(s).or_insert_with(|| fake_slot(&ctx, s));
+        e.source = Some(p.size);
+        if kachel {
+            // Ausgabe entsteht erst beim Render (Kachelgroesse).
+            e.tile = p.tile;
+            e.tile_mask = p.tile_mask;
+            return;
+        }
+        // Wie `WgpuRenderer`: eine vorhandene Ausgabe bleibt sichtbar.
+        if e.out.is_none() {
+            e.out = Some(p.slot_out.unwrap_or(p.size));
+        }
+    }
+
+    fn render_slot(&mut self, s: RenderSlot, p: &DevelopParams) -> Result<(), RenderError> {
+        match s {
+            RenderSlot::Editor => self.render(Target::Full, p),
+            RenderSlot::Tile => {
+                let Some(x) = self.slots.get_mut(&s) else {
+                    return Err(RenderError::gpu("Kachel-Platz ohne Kachel"));
+                };
+                let (Some(_), Some(r)) = (x.source, x.tile) else {
+                    return Err(RenderError::gpu("Kachel-Platz ohne Kachel"));
+                };
+                let mut z = self.handle.z();
+                if FakeHandle::oom_nehmen(&mut z) {
+                    return Err(RenderError::oom("Attrappe"));
+                }
+                x.out = Some([r.out_tile[2], r.out_tile[3]]);
+                z.slot_calls.push((s, p.clone()));
+                Ok(())
+            }
+            RenderSlot::Loupe(_) => {
+                let Some(x) = self.slots.get_mut(&s) else {
+                    return Err(RenderError::gpu("render ohne Quelle"));
+                };
+                let Some(src) = x.source else {
+                    return Err(RenderError::gpu("render ohne Quelle"));
+                };
+                let mut z = self.handle.z();
+                if FakeHandle::oom_nehmen(&mut z) {
+                    return Err(RenderError::oom("Attrappe"));
+                }
+                x.out = Some(output_size(src[0], src[1], p));
+                z.slot_calls.push((s, p.clone()));
+                Ok(())
+            }
+        }
+    }
+
+    fn slot_texture(&self, s: RenderSlot) -> Option<(TextureId, [u32; 2])> {
+        if s == RenderSlot::Editor {
+            return self.texture(Target::Full);
+        }
+        let x = self.slots.get(&s)?;
+        x.out.map(|o| (x.tex.id(), o))
+    }
+
+    fn request_thumb_slot(&mut self, s: RenderSlot, p: &DevelopParams, long_edge: u32) -> bool {
+        if s == RenderSlot::Editor {
+            return self.request_thumb(p, long_edge).is_ok();
+        }
+        if self.slots.get(&s).and_then(|x| x.source).is_none() {
+            return false;
+        }
+        let mut z = self.handle.z();
+        z.thumb_slot_requests.push((s, long_edge));
+        z.thumb_offen = true;
+        true
+    }
+
+    fn release_slot_source(&mut self, s: RenderSlot) {
+        if s == RenderSlot::Editor {
+            self.release_editor_gpu();
+            return;
+        }
+        self.handle.z().slot_releases.push(s);
+        if let Some(x) = self.slots.get_mut(&s) {
+            x.source = None;
+        }
+    }
+
+    fn swap_slots(&mut self, a: RenderSlot, b: RenderSlot) {
+        if a == b || !matches!((a, b), (RenderSlot::Loupe(_), RenderSlot::Loupe(_))) {
+            return;
+        }
+        self.handle.z().slot_swaps.push((a, b));
+        let x = self.slots.remove(&a);
+        let y = self.slots.remove(&b);
+        if let Some(y) = y {
+            self.slots.insert(a, y);
+        }
+        if let Some(x) = x {
+            self.slots.insert(b, x);
+        }
+    }
+
+    fn predict_slot_ms(&self, _s: RenderSlot, p: &DevelopParams) -> f64 {
+        self.handle
+            .z()
+            .predict_ms
+            .unwrap_or_else(|| crate::loupe::prefetch::rule_predict_ms(p))
+    }
+
+    fn drop_slot(&mut self, s: RenderSlot) {
+        self.handle.z().slot_drops.push(s);
+        if s == RenderSlot::Editor {
+            self.clear();
+            return;
+        }
+        if let Some(x) = self.slots.get_mut(&s) {
+            x.source = None;
+            x.out = None;
+            x.overlay = None;
+            x.tile_mask = false;
+            x.sharp = None;
+        }
+    }
+
+    fn install_sharpness(&mut self, s: RenderSlot, p: FakePrepared) {
+        if s == RenderSlot::Editor {
+            return;
+        }
+        if let Some(m) = p.sharp {
+            let ctx = self.ctx.clone();
+            let e = self.slots.entry(s).or_insert_with(|| fake_slot(&ctx, s));
+            e.sharp = Some(Arc::as_ptr(&m) as usize);
+        }
+    }
+
+    fn render_overlay_slot(
+        &mut self,
+        s: RenderSlot,
+        map: &Arc<SharpnessMap>,
+        p: &DevelopParams,
+        mode: OverlayMode,
+    ) -> Result<(), RenderError> {
+        let adresse = Arc::as_ptr(map) as usize;
+        // Wie `WgpuRenderer`: Texturen einer Messung teilen sich alle Plaetze.
+        let geteilt = self.slots.values().any(|x| x.sharp == Some(adresse));
+        let Some(x) = self.slots.get_mut(&s) else {
+            return Err(RenderError::gpu("Overlay ohne Platz"));
+        };
+        let size = match (s, x.tile, x.out) {
+            (RenderSlot::Tile, Some(r), _) => [r.out_tile[2], r.out_tile[3]],
+            (RenderSlot::Loupe(_), _, Some(o)) => o,
+            _ => return Err(RenderError::gpu("Overlay ohne Ausgabe")),
+        };
+        let mut z = self.handle.z();
+        if FakeHandle::oom_nehmen(&mut z) {
+            return Err(RenderError::oom("Attrappe"));
+        }
+        if !geteilt {
+            z.overlay_uploads += 1;
+        }
+        x.sharp = Some(adresse);
+        x.overlay = Some(size);
+        z.overlay_calls.push(OverlayCall {
+            slot: s,
+            mode,
+            params: p.clone(),
+            heat: map.heat.clone(),
+            tile_mask: s == RenderSlot::Tile && x.tile_mask,
+            size,
+        });
+        Ok(())
+    }
+
+    fn overlay_texture(&self, s: RenderSlot) -> Option<(TextureId, [u32; 2])> {
+        let x = self.slots.get(&s)?;
+        x.overlay.map(|o| (x.overlay_tex.id(), o))
+    }
+
+    fn drop_overlay_slot(&mut self, s: RenderSlot) {
+        if let Some(x) = self.slots.get_mut(&s) {
+            x.overlay = None;
+        }
+    }
+
+    fn release_editor_gpu(&mut self) {
+        self.proxy = None;
+        self.ziele = None;
+        self.readback_offen = false;
+        self.stats_verwerfen = self.stats_offen;
+        let mut z = self.handle.z();
+        z.editor_releases += 1;
+        z.histogramm_offen = false;
+        z.histogramm_nachlauf = false;
+    }
+}
+
+/// Neuer Platz der Attrappe mit festen Texturen.
+fn fake_slot(ctx: &egui::Context, s: RenderSlot) -> FakeSlot {
+    let kachel = s == RenderSlot::Tile;
+    let optionen = if kachel {
+        TextureOptions::NEAREST
+    } else {
+        TextureOptions::LINEAR
+    };
+    FakeSlot {
+        source: None,
+        out: None,
+        tile: None,
+        tile_mask: false,
+        tex: ctx.load_texture(
+            format!("lumen-fake-slot-{s:?}"),
+            ColorImage::filled([1, 1], Color32::from_rgb(140, 120, 100)),
+            optionen,
+        ),
+        overlay: None,
+        overlay_tex: ctx.load_texture(
+            format!("lumen-fake-overlay-{s:?}"),
+            ColorImage::filled([1, 1], Color32::from_rgba_premultiplied(40, 40, 0, 80)),
+            optionen,
+        ),
+        sharp: None,
+    }
 }
 
 #[cfg(test)]
@@ -571,13 +1176,14 @@ mod tests {
     fn proxy(w: u32, h: u32) -> PrepareJob {
         PrepareJob::Proxy {
             generation: 3,
-            proxy: Rgb16Image {
+            proxy: Arc::new(Rgb16Image {
                 width: w,
                 height: h,
                 data: vec![0; (w * h * 3) as usize],
-            },
+            }),
             drag_edge: 960,
             denoise_drag_edge: 960,
+            outputs: ProxyOutputs::Editor,
         }
     }
 
@@ -617,13 +1223,14 @@ mod tests {
         let prep = r.preparer();
         let job = |w: u32, hh: u32, drag_edge: u32| PrepareJob::Proxy {
             generation: 5,
-            proxy: Rgb16Image {
+            proxy: Arc::new(Rgb16Image {
                 width: w,
                 height: hh,
                 data: vec![0; (w * hh * 3) as usize],
-            },
+            }),
             drag_edge,
             denoise_drag_edge: super::super::denoise_drag_edge(drag_edge),
+            outputs: ProxyOutputs::Editor,
         };
         // Ohne Modellfunktion kein Modell.
         assert_eq!(prep(job(2400, 1600, 1200)).unwrap().noise(), None);

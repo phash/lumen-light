@@ -8,9 +8,14 @@
 //! Ein Lighttable-Reducer entsteht in N6 nicht: Zustand und optimistische
 //! Updates leben in der App (`catalog_bridge.rs`); DOM-Teile wie
 //! `isTypingTarget` bleiben in der App.
+//!
+//! N7: `loupe` (Lupen-Zustand, Port von `Loupe.tsx`) und `compare`
+//! (Vergleichspaar aus der Auswahl).
 
+pub mod compare;
 pub mod filter;
 pub mod keys;
+pub mod loupe;
 pub mod meta;
 pub mod query;
 pub mod selection;

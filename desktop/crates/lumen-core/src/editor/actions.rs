@@ -5,7 +5,7 @@
 //! "bewacht" = Snapshot erst nach den Fruehausstiegen. Jede Aktion mit `now`
 //! ruft vorher `tick(now)` (im Web feuert der Timer, bevor die naechste
 //! Aktion laeuft). Geometrie und Masken seit N4 (Spec N4 "Aktionen");
-//! Presets/Profile kommen mit N7.
+//! N7: `apply_profile_groups` (Preset im Editor anwenden).
 
 use serde_json::Value;
 
@@ -25,6 +25,7 @@ use crate::mask::{
     count_by_kind,
 };
 use crate::mask_serializer::wire_to_masks;
+use crate::profile_groups::{GroupSet, merge_groups};
 use crate::transform::{CropRect, DEFAULT_MIN_CROP_SIZE, clamp_crop_rect};
 
 /// Teilobjekt von `set_lens_correction` (TS `Partial<LensCorrection>`):
@@ -368,6 +369,23 @@ impl EditorState {
         self.tick_before(now);
         self.snapshot_before(now);
         self.take_edit_state(s);
+    }
+
+    /// `applyProfileGroups` (550-580): ein Undo-Schritt (Snapshot auch ohne
+    /// Gruppe); Basis = aktueller Stand, `merge_groups`, danach wie beim
+    /// Laden: PV normalisiert (alles ausser 2 -> 1), Crop geklemmt (`None` ->
+    /// Default), Winkel +-10 Grad, Linse geklemmt (`None` -> Default), Masken
+    /// mit frischen Kennungen, Auswahl leer. Regler werden nicht geklemmt.
+    pub fn apply_profile_groups(
+        &mut self,
+        profile: &ImageEditState,
+        groups: &GroupSet,
+        now: Millis,
+    ) {
+        self.tick_before(now);
+        self.snapshot_before(now);
+        let merged = merge_groups(&self.to_edit_state(), profile, groups);
+        self.take_edit_state(merged);
     }
 
     /// `resetForNewImage` (534): Schub verwerfen, alles Standard, Bypass aus,

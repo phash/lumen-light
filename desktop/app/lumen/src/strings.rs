@@ -45,7 +45,8 @@ ui_strings! {
         --selftest PFAD Selbsttest mit diesem Bild, Ergebnis in selftest.json\n\
         --selftest-catalog ORDNER\n\
         \x20               Katalog-Selbsttest (Import dieses Ordners, Karte,\n\
-        \x20               XMP, Watcher), Ergebnis in catalog-selftest.json\n\
+        \x20               XMP, Presets, Lupe, Batch, Watcher), Ergebnis in\n\
+        \x20               catalog-selftest.json\n\
         --version       Version anzeigen\n\
         --help          Diese Hilfe anzeigen\n";
     /// stderr: mehrere Pfade, danach der geoeffnete Pfad.
@@ -121,6 +122,18 @@ ui_strings! {
     /// Zoom-Knopf: Prozentzahl + dieser Text („100 %“).
     TOOLBAR_ZOOM_SUFFIX = " %";
     TOOLBAR_ZOOM_TOOLTIP = "Ansicht zurücksetzen";
+    /// N7 Task 15 (Manuel O4 = a): Abzeichen `editor-zoom-preview` neben der
+    /// Prozentzahl ab `full_scale` 1,0, wenn der Proxy kleiner als die
+    /// Quelle ist.
+    ZOOM_PREVIEW = "Vorschau";
+    ZOOM_PREVIEW_TITLE = "Ab 100 % zeigt der Editor eine vergrößerte Vorschau. Echte 1:1-Ansicht: In der Lupe 1:1 prüfen.";
+    /// AccessKit-Zusatz des Zoom-Knopfs, solange das Abzeichen steht
+    /// („400 %, Vorschau“).
+    TOOLBAR_ZOOM_PREVIEW_A11Y = ", Vorschau";
+    /// Befehl `builtin.view.loupe_1to1`, Knopf `editor-loupe-1to1`.
+    CMD_LOUPE_1TO1 = "In der Lupe 1:1 prüfen";
+    /// Titel des ausgeschalteten Befehls bei einer losen Datei.
+    LOUPE_1TO1_CATALOG_ONLY = "Nur für Bilder im Katalog";
     TOOLBAR_UNDO = "Rückgängig";
     TOOLBAR_UNDO_TOOLTIP = "Rückgängig (Strg+Z)";
     TOOLBAR_REDO = "Wiederherstellen";
@@ -355,6 +368,9 @@ ui_strings! {
     ERR_TOO_LARGE = "Das Bild ist zu groß (höchstens 16 384 Pixel je Kante).";
     ERR_COMPRESSION = "Diese Kompression wird nicht unterstützt.";
     ERR_WORKER_PANIC = "Interner Fehler beim Dekodieren.";
+    /// Panik auf `lumen-loupe-prep`/`lumen-loupe-sharp` (Detail eines
+    /// GPU-Fehlers, Abschluss-Review R1 N7).
+    ERR_WORKER_PANIC_PREP = "Interner Fehler beim Aufbereiten.";
     ERR_TEXTURE_TOO_LARGE = "Das Bild ist zu groß für die Grafikkarte.";
     ERR_GPU = "Grafikfehler beim Verarbeiten des Bildes.";
     /// Neuanlage der Ausgabeziele (Zuschnitt, Undo eines Crops) scheiterte
@@ -365,6 +381,9 @@ ui_strings! {
     ERR_FILE_NOT_FOUND_PREFIX = "Datei nicht gefunden: ";
     /// Danach der Pfad.
     ERR_FILE_GONE_PREFIX = "Datei nicht mehr vorhanden: ";
+    /// Neu-Decode des Vollbilds (nach der Lupe) gescheitert, danach die
+    /// Ursache (Abschluss-Review R2 app-data 3).
+    ERR_FULL_RELOAD_PREFIX = "Das Bild konnte nicht erneut in voller Größe geladen werden: ";
     ERR_DIALOG_MISSING = "Dateiauswahl ist nicht verfügbar (XDG-Desktop-Portal fehlt). Bild per Kommandozeile öffnen: lumen DATEI";
     DEVICE_LOST_RESTARTING = "Grafikfehler – Lumen startet neu …";
     /// Fehlerseite, wenn der Neustart nicht moeglich war, danach die Ursache.
@@ -406,6 +425,14 @@ ui_strings! {
     HELP_COL_COMMAND = "Befehl";
     HELP_COL_CONDITION = "Wann";
     HELP_SINGLE_KEYS = "Einzeltasten-Kürzel aktiv";
+    /// Abschnitte der Hilfe (N7): in der Bibliothek zuerst „Bibliothek“,
+    /// im Editor zuerst „Editor“.
+    HELP_SECTION_LIBRARY = "Bibliothek";
+    HELP_SECTION_COMPARE = "Vergleich";
+    HELP_SECTION_EDITOR = "Editor";
+    /// Spalte der Bibliotheks- und Vergleichs-Abschnitte (Web: Tasten |
+    /// Beschreibung).
+    HELP_COL_DESCRIPTION = "Beschreibung";
     DIALOG_CLOSE = "Schließen";
 
     // ----- Ueber Lumen -----
@@ -487,6 +514,8 @@ ui_strings! {
     BADGE_STALE = "Vorschau veraltet";
     BADGE_SIDECAR_NEWER = "Bearbeitung aus neuerer Version";
     BADGE_SIDECAR_UNREADABLE = "Bearbeitung nicht lesbar";
+    // N7 Task 4: `loupe-sidecar` bei `mismatch` (N6 zeigt dafuer kein Abzeichen).
+    BADGE_SIDECAR_MISMATCH = "Begleitdatei gehört zu einer anderen Datei";
     BADGE_FORMAT_UNKNOWN = "Format nicht erkannt";
     BADGE_UNREADABLE = "Datei nicht lesbar";
     BADGE_META_PENDING = "Metadaten folgen";
@@ -825,4 +854,242 @@ ui_strings! {
     EXPORT_ERR_BAD_NAME = "Dateiname ist für das Ziel zu lang oder ungültig";
     /// Detail zu `EXPORT_ERR_INTERNAL`, wenn der Export-Thread abstuerzt.
     EXPORT_ERR_THREAD_PANIC = "Export-Thread abgestürzt";
+
+    // ----- N7 Lupe (Task 4) -----
+    /// Unsichtbarer Titel der Lupe: „Lupe: “ + Dateiname (Name des Dialogs).
+    LOUPE_TITLE_PREFIX = "Lupe: ";
+    /// `loupe-close`.
+    LOUPE_CLOSE = "Lupe schließen";
+    /// Glyphe von `loupe-close`.
+    LOUPE_CLOSE_GLYPH = "✕";
+    /// `loupe-prev` / `loupe-next` (Name und Glyphe, `Loupe.tsx`).
+    LOUPE_PREV = "Vorheriges Bild";
+    LOUPE_NEXT = "Nächstes Bild";
+    LOUPE_PREV_GLYPH = "‹";
+    LOUPE_NEXT_GLYPH = "›";
+    /// `loupe-auto-advance`.
+    LOUPE_AUTO_ADVANCE = "Nach Bewertung automatisch weiter";
+    /// Gruppe der Leiste unten.
+    LOUPE_RATE_GROUP = "Bild bewerten";
+    /// Titel von `loupe-stale` (Desktop-Text).
+    LOUPE_STALE_TITLE = "Vorschau wird gerade erneuert";
+    /// `loupe-placeholder` ohne Bild, Decode laeuft bzw. folgt.
+    LOUPE_NO_PREVIEW = "Noch keine Vorschau – wird erzeugt …";
+    /// `loupe-placeholder`, Datei fehlt und kein Cache-Bild.
+    LOUPE_MISSING_NO_PREVIEW = "Datei fehlt – keine Vorschau vorhanden.";
+    /// Hinweis und Titel von `loupe-edit`, Datei fehlt.
+    LOUPE_FILE_MISSING = "Datei fehlt – Ordner wieder verbinden";
+    /// Hinweis und Titel von `loupe-edit`, Laufwerk offline.
+    LOUPE_OFFLINE = "Laufwerk nicht verbunden";
+    /// `loupe-placeholder` nach Decode-Fehler ohne Cache-Bild; dahinter das
+    /// Detail.
+    LOUPE_UNREADABLE = "Bild kann nicht gelesen werden.";
+    /// Knopf `image-loupe-{id}`.
+    IMAGE_LOUPE = "Lupe";
+    /// Name: „„name“ in der Lupe ansehen“.
+    IMAGE_LOUPE_NAME_SUFFIX = "“ in der Lupe ansehen";
+    /// Menue „Ansicht → Lupe“ (`builtin.library.loupe_open`).
+    CMD_LIBRARY_LOUPE_OPEN = "Lupe";
+    CMD_LOUPE_PREV = "Lupe: vorheriges Bild";
+    CMD_LOUPE_NEXT = "Lupe: nächstes Bild";
+    CMD_LOUPE_CLOSE = "Lupe schließen";
+    CMD_LIBRARY_AUTO_ADVANCE = "Nach Bewertung automatisch weiter";
+
+    // ----- N7 Lupe: 1:1-Zoom (Task 6) -----
+    /// Beschriftung von `loupe-zoom-toggle`.
+    LOUPE_ZOOM = "1:1";
+    /// Titel von `loupe-zoom-toggle` und Name des Befehls.
+    LOUPE_ZOOM_TITLE = "Zoom 1:1 (Z)";
+    /// `loupe-zoom-toggle` aus: kein Bild sichtbar.
+    LOUPE_ZOOM_NONE = "Keine Vorschau zum Zoomen";
+    /// `loupe-zoom-loading`: Zoom vor `Full`.
+    LOUPE_ZOOM_LOADING = "Original wird dekodiert …";
+    /// `loupe-zoom-hint`: Kachel steht (Desktop zeigt die Entwicklung).
+    LOUPE_ZOOM_EDITED = "1:1 – mit Bearbeitung";
+    /// `loupe-zoom-hint`: Decode fehlgeschlagen bzw. Laufwerk offline.
+    LOUPE_ZOOM_NO_ORIGINAL = "Original nicht verfügbar – 1:1 der Vorschau";
+    /// `loupe-zoom-hint`: Datei fehlt.
+    LOUPE_ZOOM_MISSING = "Datei fehlt – 1:1 der Vorschau";
+    /// `loupe-zoom-hint`: auch die Kachel ohne Erweiterung passt nicht.
+    LOUPE_ZOOM_OOM = "Zu wenig Grafikspeicher für 1:1 – Vorschau vergrößert";
+
+    // ----- N7 Vergleich (Task 7, `CompareView.tsx`, `Library.tsx`) -----
+    /// Knopf `compare-open` und Name des Befehls `builtin.library.compare_open`.
+    COMPARE_OPEN = "Vergleichen";
+    /// Titel von `compare-open` mit Paar.
+    COMPARE_OPEN_TITLE = "Die zwei ausgewählten Bilder vergleichen (C)";
+    /// Titel von `compare-open` ohne Paar (aus).
+    COMPARE_OPEN_NEED_PAIR = "Genau zwei Bilder auswählen";
+    /// Ansage, wenn der Befehl ohne Paar kommt (Taste C).
+    COMPARE_NEED_TWO = "Zum Vergleichen genau zwei Bilder auswählen";
+    /// `compare-title`.
+    COMPARE_TITLE = "Vergleich";
+    /// `compare-close` und Name des Befehls `builtin.compare.close`.
+    COMPARE_CLOSE = "Vergleich schließen";
+    /// Tooltip von `compare-close` (Web `title`).
+    COMPARE_CLOSE_TOOLTIP = "Schließen (Esc)";
+    // ----- N7 Schaerfe-Overlay (Task 7c, Spec „Schärfe-Overlay“) -----
+    /// Name von `loupe-sharpness`/`compare-sharpness` und Radio-Eintrag
+    /// `builtin.loupe.sharpness_set_off` je Zustand.
+    SHARPNESS_OFF = "Schärfe: Aus";
+    /// Dto. Kanten; auch die Ansage beim Einschalten.
+    SHARPNESS_EDGES = "Schärfe: Kanten";
+    /// Dto. Heatmap; auch die Ansage.
+    SHARPNESS_HEATMAP = "Schärfe: Heatmap";
+    /// Titel der Knoepfe und Name von `builtin.loupe.sharpness_cycle`.
+    SHARPNESS_TOGGLE_TITLE = "Schärfe-Anzeige umschalten (S)";
+    /// Untermenue „Ansicht → Schärfe-Anzeige“.
+    SHARPNESS_MENU = "Schärfe-Anzeige";
+    /// `loupe-sharpness-status`: Messung auf `Full` steht noch aus.
+    SHARPNESS_MEASURING = "Schärfe wird gemessen …";
+    /// `loupe-sharpness-status`: Original nicht dekodierbar bzw. Datei fehlt.
+    SHARPNESS_UNAVAILABLE = "Schärfe nicht messbar – Original nicht verfügbar";
+    /// `loupe-sharpness-status`: sigma-Schaetzung gescheitert (N7 Task 8).
+    SHARPNESS_NOISE_FAILED = "Schärfe nicht messbar – Rauschschätzung fehlgeschlagen";
+    /// `loupe-sharpness-status`: Messung (GPU) gescheitert (N7 Task 8).
+    SHARPNESS_MEASURE_FAILED = "Schärfe nicht messbar – Messung fehlgeschlagen";
+    /// Legende der Heatmap: linkes und rechtes Ende, graues Feld.
+    SHARPNESS_LEGEND_LOW = "unscharf";
+    SHARPNESS_LEGEND_HIGH = "scharf";
+    SHARPNESS_LEGEND_NONE = "keine Struktur";
+    /// Ansage beim Ausschalten.
+    SHARPNESS_ANNOUNCE_OFF = "Schärfe aus";
+    /// Slot „Weitere Aktionen“ in Auswahlleiste und Kachel-Kontextmenü
+    /// (Plugin-Bibliotheksaktionen, leer bis N11).
+    MORE_ACTIONS = "Weitere Aktionen";
+
+    // ----- N7 Presets im Editor (Task 12, Spec „Presets im Editor (Dialog)“) -----
+    /// Menue „Presets“.
+    MENU_PRESETS = "Presets";
+    /// Titel von `builtin.presets.open` (Menue „Presets → Presets verwalten …“).
+    CMD_PRESETS_OPEN = "Presets verwalten …";
+    /// Knopf `editor-presets` und Dialogtitel.
+    PRESETS_TITLE = "Presets";
+    /// Tooltip von `editor-presets` (`EditorToolbar.tsx`).
+    PRESETS_TOOLTIP = "Presets verwalten (P)";
+    /// Name von `preset-close`.
+    PRESET_CLOSE = "Schließen";
+    PRESET_LOADING = "Lädt …";
+    PRESET_EMPTY = "Keine Presets gespeichert.";
+    PRESET_NOT_EDITABLE = "Anwenden und Speichern geht erst, wenn das Bild bearbeitbar ist.";
+    /// „1 Maske“ bzw. „N Masken“ (Zahl davor).
+    PRESET_ONE_MASK = "1 Maske";
+    PRESET_MASKS_SUFFIX = " Masken";
+    PRESET_APPLY = "Anwenden";
+    PRESET_EXPORT = "YAML";
+    PRESET_DELETE = "Löschen";
+    PRESET_DELETE_ASK = "Endgültig löschen?";
+    /// Name von `preset-delete-<id>`: „„X“ löschen“.
+    PRESET_DELETE_NAME_SUFFIX = "“ löschen";
+    /// Name von `preset-delete-confirm-<id>`: „„X“ endgültig löschen“.
+    PRESET_DELETE_CONFIRM_SUFFIX = "“ endgültig löschen";
+    /// Titel des Anwenden-Panels: „„X“ anwenden“.
+    PRESET_APPLY_TITLE_SUFFIX = "“ anwenden";
+    /// Ueberschreiben: „„X“ überschreiben“.
+    PRESET_UPDATE_SUFFIX = "“ überschreiben";
+    /// Oeffnendes Anfuehrungszeichen der Namen oben.
+    PRESET_QUOTE_OPEN = "„";
+    /// Zusatz der bildspezifischen Gruppen (crop, lens).
+    STEP_IMAGE_SPECIFIC = "(bildspezifisch)";
+    PRESET_CANCEL = "Abbrechen";
+    PRESET_SAVE = "Speichern";
+    /// Platzhalter und Name von `preset-save-name`.
+    PRESET_SAVE_NAME = "Name für neues Preset";
+    /// Knopf `preset-import-input`.
+    PRESET_IMPORT = "YAML importieren …";
+    PRESET_DAMAGED = "Preset beschädigt – nur Löschen und YAML-Export möglich";
+    PRESET_NEWER = "Preset stammt aus einer neueren Lumen-Version";
+    /// Ansage nach dem Anwenden: „Preset „X“ angewendet“.
+    PRESET_APPLIED_PREFIX = "Preset „";
+    PRESET_APPLIED_SUFFIX = "“ angewendet";
+
+    // ----- N7 YAML-Profile (Task 13, Spec „YAML“) -----
+    /// Menue „Presets → Profil importieren …“ (`builtin.presets.import_yaml`).
+    CMD_PRESETS_IMPORT_YAML = "Profil importieren …";
+    /// Menue „Presets → Als YAML exportieren …“ (`builtin.presets.export_yaml`).
+    CMD_PRESETS_EXPORT_YAML = "Als YAML exportieren …";
+    /// Titel der Dateidialoge.
+    DIALOG_PROFILE_IMPORT_TITLE = "Profil importieren";
+    DIALOG_PROFILE_EXPORT_TITLE = "Profil exportieren";
+    /// Dateifilter der YAML-Dialoge.
+    DIALOG_FILTER_PROFILE = "YAML-Profil (*.yaml;*.yml)";
+    /// Groesse > 262 144 Byte (Web-Text, vor dem Lesen).
+    PROFILE_TOO_LARGE = "Datei zu groß (max. 256 KB für ein Profil).";
+    /// „Profil konnte nicht gespeichert werden: <Grund>“.
+    PROFILE_WRITE_FAILED_PREFIX = "Profil konnte nicht gespeichert werden: ";
+    /// „Profil konnte nicht gelesen werden: <Grund>“ (Datei weg, Ordner,
+    /// keine Leserechte).
+    PROFILE_READ_FAILED_PREFIX = "Profil konnte nicht gelesen werden: ";
+    /// Gruende fuer die beiden Texte oben.
+    IO_REASON_NOT_FOUND = "Datei oder Ordner nicht gefunden.";
+    IO_REASON_NOT_A_FILE = "Keine reguläre Datei.";
+    IO_REASON_NO_PERMISSION = "Keine Berechtigung.";
+    IO_REASON_READ_ONLY = "Datenträger ist schreibgeschützt.";
+    IO_REASON_DISK_FULL = "Kein Platz auf dem Datenträger.";
+    IO_REASON_OTHER = "Ein-/Ausgabefehler.";
+    /// Ziel auf einer erkannten Speicherkarte (A47).
+    IO_REASON_ON_CARD = "Ziel liegt auf der Speicherkarte.";
+    /// Ansage nach dem Import: „Preset „X“ importiert“.
+    PRESET_IMPORTED_PREFIX = "Preset „";
+    PRESET_IMPORTED_SUFFIX = "“ importiert";
+
+    // ----- N7 Smart-Suggestion (Task 12, `EditorBanners.tsx:51-75`) -----
+    /// „Sieht aus wie <Genre> — Preset anwenden?“
+    SUGGESTION_PREFIX = "Sieht aus wie ";
+    SUGGESTION_SUFFIX = " — Preset anwenden?";
+    SUGGESTION_APPLY = "Anwenden";
+    SUGGESTION_DISMISS = "Vorschlag ausblenden";
+    /// „Vorgeschlagenes Preset „<Genre>" nicht gefunden — …“ (Web-Text mit
+    /// geradem Schlusszeichen, `Editor.tsx:940`).
+    SUGGESTION_MISSING_PREFIX = "Vorgeschlagenes Preset „";
+    SUGGESTION_MISSING_SUFFIX = "\" nicht gefunden — vermutlich umbenannt oder gelöscht.";
+    /// Genre-Namen (= Namen der Default-Presets, `genreLabel`).
+    GENRE_PORTRAIT = "Portrait";
+    GENRE_LANDSCAPE = "Landschaft";
+    GENRE_CITY = "Stadt";
+    GENRE_NATURE = "Natur";
+    GENRE_ANIMALS = "Tiere";
+    GENRE_SPORT = "Sport";
+
+    // ----- N7 Batch-Apply (Task 14, Spec „Batch-Apply“, `BatchApplyModal.tsx`) -----
+    /// Knopf `batch-apply-open`: „Preset anwenden (n)“.
+    BATCH_APPLY_OPEN_PREFIX = "Preset anwenden (";
+    BATCH_APPLY_OPEN_SUFFIX = ")";
+    /// Menue „Bibliothek → Preset auf Auswahl anwenden …“.
+    CMD_PRESETS_BATCH_APPLY = "Preset auf Auswahl anwenden …";
+    /// Menue „Bearbeiten → Preset-Anwendung rückgängig“.
+    CMD_PRESETS_BATCH_UNDO = "Preset-Anwendung rückgängig";
+    /// Titel des Menueeintrags: „„<Preset>“ auf N Bilder rückgängig machen“.
+    BATCH_UNDO_TITLE_MIDDLE = "“ auf ";
+    BATCH_UNDO_TITLE_SUFFIX_ONE = " Bild rückgängig machen";
+    BATCH_UNDO_TITLE_SUFFIX = " Bilder rückgängig machen";
+    /// Dialogtitel.
+    BATCH_TITLE_ONE = "Preset auf 1 Bild anwenden";
+    BATCH_TITLE_PREFIX = "Preset auf ";
+    BATCH_TITLE_SUFFIX = " Bilder anwenden";
+    /// Erster Eintrag von `batch-preset-select`.
+    BATCH_PRESET_PLACEHOLDER = "Preset wählen …";
+    /// Name von `batch-preset-select`.
+    BATCH_PRESET_LABEL = "Preset";
+    BATCH_APPLY_CONFIRM = "Anwenden";
+    BATCH_CANCEL = "Abbrechen";
+    /// Fortschritt (`batch-progress`, ab 300 ms).
+    BATCH_PROGRESS = "Wird angewendet …";
+    /// Toast und Ansage: „N von N angewendet“.
+    BATCH_APPLIED_MIDDLE = " von ";
+    BATCH_APPLIED_SUFFIX = " angewendet";
+    /// Knopf `batch-toast-undo`.
+    BATCH_TOAST_UNDO = "Rückgängig";
+    /// „Preset-Anwendung rückgängig gemacht (N Bilder)“.
+    BATCH_UNDONE_PREFIX = "Preset-Anwendung rückgängig gemacht (";
+    BATCH_UNDONE_SUFFIX_ONE = " Bild)";
+    BATCH_UNDONE_SUFFIX = " Bilder)";
+    /// Banner nach Neuladen des Katalogstands (Konflikt, Spec
+    /// „Editor-Sitzung und Revision“).
+    EDIT_RELOADED_CONFLICT = "Bearbeitung wurde in der Bibliothek geändert – neu geladen (Rückgängig stellt deine Version wieder her).";
+    /// Undo-Schritt bzw. Ansage beim Neuladen nach einem Batch.
+    HISTORY_PRESET_FROM_LIBRARY = "Preset aus der Bibliothek";
+    /// Katalog-Schreibfehler beim Speichern einer Bearbeitung (`EditFailed`,
+    /// Spec „Fehlerbehandlung“: Katalog gesperrt / Schreibfehler).
+    EDIT_CATALOG_WRITE_FAILED = "Katalog ist gerade nicht beschreibbar – bitte erneut versuchen.";
 }

@@ -38,6 +38,11 @@ desktop_ci() {
     if [ "$(hostname)" = testbox ] && [ -z "${LUMEN_CORPUS_DIR:-}" ]; then
         export LUMEN_CORPUS_DIR=/srv/tbdata/archive/work/lumen-raw-samples
     fi
+    # testbox (i5-9400) hat F16C/FMA/AVX2: der Half-Upload-Test darf dort nicht SKIPpen
+    # (Abschluss-Review N7 R1 gpu-raw).
+    if [ "$(hostname)" = testbox ]; then
+        export LUMEN_REQUIRE_F16C=1
+    fi
     bash "$ROOT/scripts/fetch-test-images.sh" || return 1
     # Web-Test-IDs der Bibliothek (N6 Task 15): eingecheckte Liste gegen frontend/src.
     bash "$ROOT/desktop/scripts/web-testids.sh" --check || return 1
@@ -63,6 +68,15 @@ desktop_ci() {
                 --out "$katalog_json")
         local rc=$?
         rm -f "$katalog_json"
+        [ "$rc" -eq 0 ] || return 1
+        # Batch-Apply-Gate (N7 Task 16, Ruling 13): 1 000 Bilder mit Standard-Gruppen,
+        # Transaktion inkl. pending_writes, ohne Dateien zu schreiben.
+        local batch_json
+        batch_json="$(mktemp "${TMPDIR:-/tmp}/lumen-catalog-batch.XXXXXXXX.json")" || return 1
+        (cd "$ROOT/desktop" && cargo run --release -p lumen-bench -- catalog-batch \
+            --gate testbox --out "$batch_json")
+        rc=$?
+        rm -f "$batch_json"
         [ "$rc" -eq 0 ] || return 1
         # Kamera-Import und Export gegen ein echtes volles Dateisystem (Loop-ext4, sudo;
         # Review r1 EB-11, r2 EXPORTBENCH-5): `platte_voll*` duerfen hier nicht SKIPpen.

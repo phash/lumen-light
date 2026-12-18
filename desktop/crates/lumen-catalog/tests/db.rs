@@ -57,6 +57,15 @@ fn neu(paths: &CatalogPaths) -> Connection {
     conn
 }
 
+/// Katalog nur mit Stufe 1 (N6-Stand): Ausgangspunkt der Migrationsregel-
+/// Tests mit den Test-Stufen `liste(n)` (N7: die echte Stufe 2 ist Teil von
+/// `MIGRATIONS`, `tests/migrations.rs`).
+fn neu_v1(paths: &CatalogPaths) -> Connection {
+    let (conn, info) = open_db_with(paths, T0, &liste(1)).unwrap();
+    assert!(info.created);
+    conn
+}
+
 fn user_version(conn: &Connection) -> u32 {
     conn.pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap()
@@ -145,8 +154,8 @@ fn neuer_katalog_schema_snapshot() {
         .collect();
     insta::assert_snapshot!(zeilen.join("\n"));
 
-    assert_eq!(KNOWN_VERSION, 1);
-    assert_eq!(user_version(&conn), 1);
+    assert_eq!(KNOWN_VERSION, 2);
+    assert_eq!(user_version(&conn), 2);
     let app: i32 = conn
         .pragma_query_value(None, "application_id", |r| r.get(0))
         .unwrap();
@@ -212,12 +221,12 @@ fn neuere_version_nie_geoeffnet() {
     leere_sqlite(
         &paths.catalog(),
         APPLICATION_ID,
-        2,
+        3,
         "CREATE TABLE catalog_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
     );
     let vorher = sha(&paths.catalog());
     let err = open_db(&paths, T0).unwrap_err();
-    assert_eq!(err, OpenError::Newer { found: 2, known: 1 });
+    assert_eq!(err, OpenError::Newer { found: 3, known: 2 });
     assert_eq!(sha(&paths.catalog()), vorher);
     let wal = paths.data_dir.join("catalog.sqlite-wal");
     assert!(!wal.exists(), "keine -wal-Datei neu");
@@ -239,7 +248,7 @@ fn fremde_application_id() {
     leere_sqlite(&paths.catalog(), 0, 0, "");
     let (conn, info) = open_db(&paths, T0).unwrap();
     assert!(info.created);
-    assert_eq!(user_version(&conn), 1);
+    assert_eq!(user_version(&conn), KNOWN_VERSION);
 
     // application_id 0 mit fremder Tabelle: fremd, unveraendert.
     let t = TempDir::new("fremd0");
@@ -267,7 +276,7 @@ fn zweite_instanz_gesperrt() {
 fn migration_mit_sicherung() {
     let t = TempDir::new("migration");
     let paths = t.paths();
-    drop(neu(&paths));
+    drop(neu_v1(&paths));
 
     let (conn, info) = open_db_with(&paths, T0 + 1_000, &liste(2)).unwrap();
     assert!(!info.created);
@@ -303,7 +312,7 @@ fn migration_mit_sicherung() {
 fn migration_scheitert_rollback() {
     let t = TempDir::new("rollback");
     let paths = t.paths();
-    drop(neu(&paths));
+    drop(neu_v1(&paths));
     let kaputt = [
         (1, MIGRATIONS[0].1),
         (2, "CREATE TABLE halb (x); DAS IST KEIN SQL;"),
@@ -331,7 +340,7 @@ fn migration_scheitert_rollback() {
 fn jede_zwischenversion_bis_zum_ende() {
     let t = TempDir::new("zwischen");
     let paths = t.paths();
-    let conn = neu(&paths);
+    let conn = neu_v1(&paths);
     let a = mit_bild(&conn, "DSC_0001.NEF");
     let b = mit_bild(&conn, "DSC_0002.NEF");
     drop(conn);
@@ -493,7 +502,7 @@ fn taegliche_sicherung_beim_beenden() {
     close(neu(&paths), &paths, T0);
     assert_eq!(
         sicherungen(&paths),
-        vec![paths.backups().join("catalog-v1-20261206-120000.sqlite")]
+        vec![paths.backups().join("catalog-v2-20261206-120000.sqlite")]
     );
     let sicherung = Connection::open(&sicherungen(&paths)[0]).unwrap();
     assert_eq!(meta(&sicherung, "clean_shutdown").unwrap(), "1");
@@ -511,7 +520,7 @@ fn taegliche_sicherung_beim_beenden() {
     }
     assert_eq!(
         latest_backup(&paths).unwrap(),
-        paths.backups().join("catalog-v1-20261210-160000.sqlite")
+        paths.backups().join("catalog-v2-20261210-160000.sqlite")
     );
 }
 
@@ -625,9 +634,10 @@ fn sicherung_10k_messen() {
 fn sicherung_bei_zurueckgestellter_uhr_bleibt() {
     let t = TempDir::new("uhr-zurueck");
     let paths = t.paths();
-    close(neu(&paths), &paths, T0 + 48 * STUNDE);
+    let (conn, _) = open_db_with(&paths, T0 + 48 * STUNDE, &liste(1)).unwrap();
+    close(conn, &paths, T0 + 48 * STUNDE);
     for h in [72, 96] {
-        let (conn, _) = open_db(&paths, T0 + h * STUNDE).unwrap();
+        let (conn, _) = open_db_with(&paths, T0 + h * STUNDE, &liste(1)).unwrap();
         close(conn, &paths, T0 + h * STUNDE);
     }
     assert_eq!(sicherungen(&paths).len(), BACKUPS_KEPT);

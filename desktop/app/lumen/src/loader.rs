@@ -12,6 +12,13 @@
 //!
 //! N5 (Task 9): beim `Full` reiht der Loader selbst den `Noise`-Auftrag
 //! (Rauschschaetzung auf dem vollen Decode, `Arc`, keine Kopie) ein.
+//!
+//! N7 (Task 16, Fix-Runde 2, Ruling A): solange Lupe oder Vergleich offen
+//! sind, gibt die ruhende Sitzung ihr `Full` ab (`take_full`). Beim
+//! Zurueckwechseln kommt es zurueck (`restore_full`, wenn die Lupe es noch
+//! haelt) oder wird im Hintergrund neu dekodiert (`reload_full`, eigener
+//! Platz, nur `Full` zaehlt, gleiche Generation, danach wie beim Oeffnen
+//! `Noise` und ein wartender Neuaufbau).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -26,7 +33,7 @@ use lumen_raw::{
 
 use crate::io_worker::Waker;
 use crate::render::{
-    PrepareJob, PreparedKind, PreparedValue, Preparer, RenderError, denoise_drag_edge,
+    PrepareJob, PreparedKind, PreparedValue, Preparer, ProxyOutputs, RenderError, denoise_drag_edge,
 };
 
 /// Ereignis des Loaders fuer die App.
@@ -44,6 +51,9 @@ pub enum LoaderEvent<P> {
         /// Quellformat aus `StageEvent::Editable` (N4: Profil-Automatik nur
         /// bei `Some(SourceFormat::Raw(_))`).
         format: Option<SourceFormat>,
+        /// Der Proxy selbst, geteilt mit dem Proxy-Auftrag: die Sitzung
+        /// behaelt ihn fuer den Neuaufbau nach der Lupe (N7 Ruling 5).
+        proxy: Arc<Rgb16Image>,
     },
     /// Vollbild behalten (Neuaufbau moeglich).
     Full {
@@ -64,6 +74,13 @@ pub enum LoaderEvent<P> {
     /// Worker endete ohne Endereignis (Panik).
     PanicEnd {
         generation: u64,
+    },
+    /// Der Neu-Decode des Vollbilds (`reload_full`) der aktuellen Generation
+    /// brachte kein `Full` (Fehler, `error`, bzw. Ende ohne Ereignis, `None`):
+    /// die Sitzung bleibt ohne Vollbild (Abschluss-Review R2 app-data 3).
+    RefillFailed {
+        generation: u64,
+        error: Option<RawError>,
     },
     /// Worker und `lumen-hash` sind zu Ende (auch abgebrochen); danach kommt
     /// fuer diese Generation weder Groesse noch Fingerabdruck (Autosave:
@@ -139,6 +156,8 @@ pub struct Loader<P: Send + 'static> {
     prepare_tx: Sender<Auftrag>,
     prepare_rx: Receiver<Ergebnis<P>>,
     full: Option<(u64, Arc<Rgb16Image>)>,
+    /// Neu-Decode nur fuer `Full` (`reload_full`).
+    refill: Option<Slot>,
     pending_rebuild: Option<(u64, u32)>,
     /// `lumen-prepare`; `Drop` wartet auf sein Ende (der Preparer haelt die
     /// GPU, sie darf nicht erst nach dem Ende von `main` fallen).
@@ -182,7 +201,7 @@ impl<P: PreparedValue + Send + 'static> Loader<P> {
                             full,
                             edge,
                         } => {
-                            let proxy = box_downscale(&full, edge);
+                            let proxy = Arc::new(box_downscale(&full, edge));
                             drop(full);
                             let drag_edge = drag_proxy_long_edge(proxy.width.max(proxy.height));
                             let job = PrepareJob::Proxy {
@@ -190,6 +209,7 @@ impl<P: PreparedValue + Send + 'static> Loader<P> {
                                 proxy,
                                 drag_edge,
                                 denoise_drag_edge: denoise_drag_edge(drag_edge),
+                                outputs: ProxyOutputs::Editor,
                             };
                             (PreparedKind::Proxy, preparer(job))
                         }
@@ -220,6 +240,7 @@ impl<P: PreparedValue + Send + 'static> Loader<P> {
             prepare_tx,
             prepare_rx,
             full: None,
+            refill: None,
             pending_rebuild: None,
             prepare_thread,
             last_no_mmap: None,
@@ -235,6 +256,7 @@ impl<P: PreparedValue + Send + 'static> Loader<P> {
     pub fn request(&mut self, path: PathBuf, generation: u64, proxy_edge: u32, no_mmap: bool) {
         self.current.store(generation, Ordering::Release);
         self.full = None;
+        self.refill = None;
         self.pending_rebuild = None;
         if let Some(a) = self.active.as_mut() {
             a.open.cancel();
@@ -281,12 +303,122 @@ impl<P: PreparedValue + Send + 'static> Loader<P> {
         self.full = None;
     }
 
+    /// Vollbild abgeben (Ruling A): `(Generation, Full)`, danach ohne.
+    pub fn take_full(&mut self) -> Option<(u64, Arc<Rgb16Image>)> {
+        self.full.take()
+    }
+
+    /// Abgegebenes Vollbild zurueck (nur fuer die aktuelle Generation);
+    /// ein wartender Neuaufbau laeuft dann. `false` = alte Generation.
+    pub fn restore_full(&mut self, generation: u64, full: Arc<Rgb16Image>) -> bool {
+        if generation != self.generation() {
+            return false;
+        }
+        self.refill = None;
+        self.full = Some((generation, full));
+        if let Some((g, edge)) = self.pending_rebuild
+            && g == generation
+        {
+            self.rebuild(g, edge);
+        }
+        true
+    }
+
+    /// `Full` der aktuellen Generation im Hintergrund neu dekodieren (ohne
+    /// Vorschau, Proxy, Groesse, Fingerabdruck). Nichts, wenn es da ist, ein
+    /// Neu-Decode schon laeuft, die Generation alt ist oder das erste
+    /// Oeffnen noch laeuft (dessen `Full` kommt ohnehin).
+    pub fn reload_full(&mut self, path: PathBuf, generation: u64, no_mmap: bool) {
+        if generation != self.generation()
+            || self.full.is_some()
+            || self.refill.is_some()
+            || self
+                .active
+                .as_ref()
+                .is_some_and(|a| a.generation == generation && !a.ended)
+        {
+            return;
+        }
+        let mut opts = OpenOptions {
+            full: true,
+            max_threads: None,
+            notify: Some(Arc::clone(&self.waker)),
+            fingerprint: false,
+            no_mmap,
+            ..OpenOptions::default()
+        };
+        if let Some(t) = self.open_tweak {
+            t(&mut opts);
+        }
+        let open = open_staged(path, opts, Arc::clone(&self.registry));
+        self.refill = Some(Slot {
+            generation,
+            open,
+            ended: false,
+            cancelled: false,
+        });
+    }
+
+    /// Laeuft ein Neu-Decode (`reload_full`)? (Tests, Diagnose.)
+    pub fn refilling(&self) -> bool {
+        self.refill.is_some()
+    }
+
+    /// Ereignisse des Neu-Decodes: nur `Full` der aktuellen Generation zaehlt.
+    /// Kommt keins (Fehler, Ende ohne `Full`), meldet `RefillFailed` es der
+    /// App (sonst bliebe die Sitzung still ohne Vollbild, ein Export des
+    /// offenen Bildes wartete ewig).
+    fn drain_refill(&mut self, out: &mut Vec<LoaderEvent<P>>) {
+        let Some(mut slot) = self.refill.take() else {
+            return;
+        };
+        loop {
+            match slot.open.poll() {
+                StagePoll::Pending => {
+                    self.refill = Some(slot);
+                    return;
+                }
+                StagePoll::Finished => {
+                    if !slot.ended && slot.generation == self.generation() {
+                        out.push(LoaderEvent::RefillFailed {
+                            generation: slot.generation,
+                            error: None,
+                        });
+                    }
+                    return;
+                }
+                StagePoll::Event(e @ StageEvent::Full { .. })
+                    if slot.generation == self.generation() =>
+                {
+                    slot.ended = true;
+                    self.slot_event(slot.generation, true, e, out);
+                }
+                StagePoll::Event(StageEvent::Failed(e)) => {
+                    eprintln!("lumen: Vollbild neu dekodieren: {e}");
+                    if !slot.ended && slot.generation == self.generation() {
+                        out.push(LoaderEvent::RefillFailed {
+                            generation: slot.generation,
+                            error: Some(e),
+                        });
+                    }
+                    slot.ended = true;
+                }
+                StagePoll::Event(_) => {}
+            }
+        }
+    }
+
     /// Vollbild der Generation (Export des offenen Bildes, N8).
     pub fn full_image(&self, generation: u64) -> Option<Arc<Rgb16Image>> {
         self.full
             .as_ref()
             .filter(|(g, _)| *g == generation)
             .map(|(_, f)| Arc::clone(f))
+    }
+
+    /// Wartender Neuaufbau-Wunsch `(Generation, Kante)` (laeuft bei `Full`).
+    pub fn pending_rebuild(&self) -> Option<(u64, u32)> {
+        self.pending_rebuild
     }
 
     /// Proxy mit langer Kante `edge` aus dem Vollbild neu bauen. `false`,
@@ -402,11 +534,13 @@ impl<P: PreparedValue + Send + 'static> Loader<P> {
                 ..
             } => {
                 let size = [proxy.width, proxy.height];
+                let proxy = Arc::new(proxy);
                 out.push(LoaderEvent::Editable {
                     generation,
                     meta,
                     size,
                     format,
+                    proxy: Arc::clone(&proxy),
                 });
                 let drag_edge = drag_proxy_long_edge(proxy.width.max(proxy.height));
                 self.prepare(
@@ -415,6 +549,7 @@ impl<P: PreparedValue + Send + 'static> Loader<P> {
                         proxy,
                         drag_edge,
                         denoise_drag_edge: denoise_drag_edge(drag_edge),
+                        outputs: ProxyOutputs::Editor,
                     },
                     out,
                 );
@@ -476,6 +611,7 @@ impl<P: PreparedValue + Send + 'static> Loader<P> {
         {
             self.active = Some(s);
         }
+        self.drain_refill(&mut out);
         self.pump();
         // Ein gerade gestartetes Oeffnen kann schon etwas haben.
         if let Some(mut s) = self.active.take()

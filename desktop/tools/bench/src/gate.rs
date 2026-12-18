@@ -47,6 +47,17 @@ pub struct GateLimits {
     /// N8: Frame-Set von `core_p95`, waehrend ein Stapel exportiert wird;
     /// hart auf beiden Profilen.
     pub export_bg_core_p95_ms: f64,
+    /// N7 Task 16 (Grenzen aus Task 1, Ruling 11): Vorab-Entwickeln eines
+    /// Nachbarn (Proxy-Upload + Develop `FRAME_EDIT`, Ausgabe Proxy-Groesse).
+    pub prefetch_render_ms: f64,
+    /// Zoom-Kachel 3840x2160 (Schnitt + Upload + Render + `measure_tile`).
+    pub zoom_tile_ms: f64,
+    /// Dasselbe mit Entrauschen (Frame-Set `detail`, Kachel <= 6 MP).
+    pub zoom_tile_denoise_ms: f64,
+    /// CPU-Zeit `lumen_gpu::sharpness::measure` auf dem vollen Z6III.
+    pub sharpness_ms: f64,
+    /// GPU-Zeit eines warmen Overlay-Passes (Kanten) auf Proxy-Groesse.
+    pub sharpness_overlay_ms: f64,
     /// `--allow-software`: Software-Adapter oder Geraet ohne Zeitstempel
     /// ueberspringt `core_p95` (nur WARP in der Windows-VM). Ohne Freigabe
     /// ist ein fehlendes `core_p95` ein Fehler (Final-Review N2). Gilt fuer
@@ -80,6 +91,11 @@ impl GateProfile {
                 export_ms: 3000.0,
                 export_report_only: false,
                 export_bg_core_p95_ms: 8.0,
+                prefetch_render_ms: 40.0,
+                zoom_tile_ms: 150.0,
+                zoom_tile_denoise_ms: 350.0,
+                sharpness_ms: 95.0,
+                sharpness_overlay_ms: 0.8,
                 allow_software: false,
             },
             GateProfile::Testbox => GateLimits {
@@ -97,6 +113,11 @@ impl GateProfile {
                 export_ms: 3000.0,
                 export_report_only: true,
                 export_bg_core_p95_ms: 8.0,
+                prefetch_render_ms: 40.0,
+                zoom_tile_ms: 250.0,
+                zoom_tile_denoise_ms: 700.0,
+                sharpness_ms: 150.0,
+                sharpness_overlay_ms: 1.7,
                 allow_software: false,
             },
         }
@@ -177,9 +198,46 @@ pub struct BenchResult {
     pub export_error: Option<String>,
     /// Grund, wenn nur die Last-Messung `export_bg_core_p95` gescheitert ist.
     pub export_bg_error: Option<String>,
+    /// N7 Task 16: Lupen-Messung (Messweg Task 1).
+    pub loupe: LoupeResult,
     /// Adapter, auf dem `core_p95` gemessen wurde.
     pub adapter: AdapterSummary,
 }
+
+/// N7 Task 16: Werte der Lupen-Serie (je Wert das schlechteste p95 ueber
+/// die Laeufe, Messweg wie der Spike Task 1). `None` = nicht gemessen.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LoupeResult {
+    pub prefetch_render_ms: Option<f64>,
+    /// Nur Bericht: Vorab-Entwickeln mit Entrauschen (Frame-Set `detail`).
+    pub prefetch_render_denoise_ms: Option<f64>,
+    pub zoom_tile_ms: Option<f64>,
+    pub zoom_tile_denoise_ms: Option<f64>,
+    pub sharpness_ms: Option<f64>,
+    /// Nur Bericht: `measure_tile` des Kachelfensters allein.
+    pub sharpness_tile_ms: Option<f64>,
+    /// Gate-Wert = Kanten (der schlechtere Fall, Task 1).
+    pub sharpness_overlay_ms: Option<f64>,
+    /// Beide Anzeigearten (Bericht im JSON).
+    pub sharpness_overlay_edges_ms: Option<f64>,
+    pub sharpness_overlay_heat_ms: Option<f64>,
+    /// Grund, wenn die Lupen-Messung gescheitert ist (Decode oder CPU-Teil;
+    /// dann fehlen alle fuenf).
+    pub error: Option<String>,
+    /// Grund, wenn nur der GPU-Teil gescheitert ist (z. B. keine Zeitstempel
+    /// in Encodern); dann fehlen die vier GPU-Gates, `sharpness_ms` (CPU)
+    /// zaehlt weiter (Abschluss-Review R1 tooling).
+    pub gpu_error: Option<String>,
+}
+
+/// Die fuenf Lupen-Gates in Ausgabe-Reihenfolge.
+pub const LOUPE_GATES: [&str; 5] = [
+    "prefetch_render_ms",
+    "zoom_tile_ms",
+    "zoom_tile_denoise_ms",
+    "sharpness_ms",
+    "sharpness_overlay_ms",
+];
 
 /// `true`, wenn das Geraet mit `TIMESTAMP_QUERY` angelegt wurde.
 pub fn device_timestamps(features: wgpu::Features) -> bool {
@@ -494,6 +552,121 @@ pub fn merge_export_bg_retry(
         export_bg_error: None,
         ..first.clone()
     }
+}
+
+/// N7 Task 16: Lupen-Gates (beide Profile hart). Die vier GPU-Gates
+/// (`prefetch_render_ms`, `zoom_tile*`, `sharpness_overlay_ms`) folgen der
+/// `core_p95`-Regel: unmessbar (Software-Adapter, keine Zeitstempel) = SKIP
+/// nur mit `--allow-software`, sonst Fehler; gescheiterter GPU-Teil
+/// (`gpu_error`) = Fehler je GPU-Gate. `sharpness_ms` ist reine CPU-Zeit
+/// und wird immer geprueft (Abschluss-Review R1 tooling); eine gescheiterte
+/// Messung (`error`, Decode/CPU) ist Fehler je Gate, soweit es nicht schon
+/// als unmessbar gilt. `prefetch_render_denoise_ms` und `sharpness_tile_ms`
+/// nur Bericht.
+pub fn check_loupe(result: &BenchResult, limits: &GateLimits) -> GateReport {
+    let mut r = GateReport::default();
+    let lp = &result.loupe;
+    // (Name, Wert, Grenze, GPU-Gate)
+    let gates = [
+        (
+            LOUPE_GATES[0],
+            lp.prefetch_render_ms,
+            limits.prefetch_render_ms,
+            true,
+        ),
+        (LOUPE_GATES[1], lp.zoom_tile_ms, limits.zoom_tile_ms, true),
+        (
+            LOUPE_GATES[2],
+            lp.zoom_tile_denoise_ms,
+            limits.zoom_tile_denoise_ms,
+            true,
+        ),
+        (LOUPE_GATES[3], lp.sharpness_ms, limits.sharpness_ms, false),
+        (
+            LOUPE_GATES[4],
+            lp.sharpness_overlay_ms,
+            limits.sharpness_overlay_ms,
+            true,
+        ),
+    ];
+    let unmessbar = core_unmessbar(result);
+    for (name, wert, grenze, gpu) in gates {
+        if gpu && let Some(grund) = unmessbar {
+            if limits.allow_software {
+                r.skips.push(format!("SKIP {name} ({grund})"));
+            } else {
+                r.failures.push(format!(
+                    "FEHLER {name} fehlt ({grund}, --allow-software nicht gesetzt)"
+                ));
+            }
+        } else if let Some(e) = &lp.error {
+            r.failures
+                .push(format!("FEHLER {name} fehlt (Lupen-Messung: {e})"));
+        } else if gpu && let Some(e) = &lp.gpu_error {
+            r.failures
+                .push(format!("FEHLER {name} fehlt (Lupen-GPU-Messung: {e})"));
+        } else {
+            stufe(&mut r.failures, name, wert, grenze);
+        }
+    }
+    let gpu_berichte = unmessbar.is_none() && lp.gpu_error.is_none();
+    for (name, wert, gpu) in [
+        (
+            "prefetch_render_denoise_ms",
+            lp.prefetch_render_denoise_ms,
+            true,
+        ),
+        ("sharpness_tile_ms", lp.sharpness_tile_ms, false),
+    ] {
+        if let Some(ms) = wert
+            && (!gpu || gpu_berichte)
+        {
+            r.reports
+                .push(format!("BERICHT {name} {ms:.2} ms (nur Bericht)"));
+        }
+    }
+    r
+}
+
+/// `true`, wenn das GPU-Frame-Gate `sharpness_overlay_ms` verfehlt ist
+/// (Wert ab der Grenze oder fehlend). Ausloeser der Wiederholung unter
+/// `--retry-red-frames` (4C, wie `export_bg_failed`); die vier CPU- bzw.
+/// Kachel-Gates werden nie wiederholt. Nicht bei gescheiterter Messung und
+/// nicht, wenn Zeitstempel fehlen bzw. der Adapter Software ist.
+pub fn loupe_overlay_failed(result: &BenchResult, limits: &GateLimits) -> bool {
+    if core_unmessbar(result).is_some()
+        || result.loupe.error.is_some()
+        || result.loupe.gpu_error.is_some()
+    {
+        return false;
+    }
+    !result
+        .loupe
+        .sharpness_overlay_ms
+        .is_some_and(|v| v < limits.sharpness_overlay_ms)
+}
+
+/// 4C fuer `sharpness_overlay_ms` (wie `merge_export_bg_retry`): der erste
+/// Wert zaehlt, wenn er gruen war, sonst der der Wiederholung; eine
+/// gescheiterte Wiederholung laesst den ersten Lauf stehen. Gate-Wert und
+/// Kanten-Wert (`sharpness_overlay_edges_ms`) wechseln gemeinsam.
+pub fn merge_loupe_overlay_retry(
+    first: &BenchResult,
+    retry: Option<f64>,
+    retry_error: Option<String>,
+    limits: &GateLimits,
+) -> BenchResult {
+    let gruen = first
+        .loupe
+        .sharpness_overlay_ms
+        .is_some_and(|v| v < limits.sharpness_overlay_ms);
+    if gruen || retry_error.is_some() {
+        return first.clone();
+    }
+    let mut out = first.clone();
+    out.loupe.sharpness_overlay_ms = retry;
+    out.loupe.sharpness_overlay_edges_ms = retry;
+    out
 }
 
 impl GateReport {
@@ -966,6 +1139,19 @@ mod tests {
             export_bg_core_p95_ms: Some(6.0),
             export_error: None,
             export_bg_error: None,
+            loupe: LoupeResult {
+                prefetch_render_ms: Some(30.0),
+                prefetch_render_denoise_ms: Some(150.0),
+                zoom_tile_ms: Some(140.0),
+                zoom_tile_denoise_ms: Some(300.0),
+                sharpness_ms: Some(80.0),
+                sharpness_tile_ms: Some(40.0),
+                sharpness_overlay_ms: Some(0.5),
+                sharpness_overlay_edges_ms: Some(0.5),
+                sharpness_overlay_heat_ms: Some(0.4),
+                error: None,
+                gpu_error: None,
+            },
             adapter: AdapterSummary {
                 name: "AMD Radeon 680M (RADV REMBRANDT)".to_string(),
                 device_type: wgpu::DeviceType::IntegratedGpu,
@@ -1627,6 +1813,242 @@ mod tests {
         assert!(r.warnings[0].contains("1000"), "{}", r.warnings[0]);
     }
 
+    /// N7 Task 16: die fuenf Lupen-Gates auf beiden Profilen (Grenzen aus
+    /// Task 1 nach Manuels Entscheidung 2026-12-15), strikt darunter; rot
+    /// ab der Grenze; fehlender Wert oder gescheiterte Messung = Fehler;
+    /// Software-Adapter wie `core_p95` (SKIP nur mit `--allow-software`);
+    /// `prefetch_render_denoise_ms` und `sharpness_tile_ms` nur Bericht.
+    #[test]
+    fn neue_gates_beide_profile() {
+        let grenzen = [
+            (GateProfile::Testbox, [40.0, 250.0, 700.0, 150.0, 1.7]),
+            (GateProfile::Reference, [40.0, 150.0, 350.0, 95.0, 0.8]),
+        ];
+        let namen = LOUPE_GATES;
+        for (profil, g) in grenzen {
+            let l = profil.limits();
+            assert_eq!(
+                [
+                    l.prefetch_render_ms,
+                    l.zoom_tile_ms,
+                    l.zoom_tile_denoise_ms,
+                    l.sharpness_ms,
+                    l.sharpness_overlay_ms,
+                ],
+                g,
+                "{profil}"
+            );
+            let setzen = |e: &mut BenchResult, i: usize, v: Option<f64>| match i {
+                0 => e.loupe.prefetch_render_ms = v,
+                1 => e.loupe.zoom_tile_ms = v,
+                2 => e.loupe.zoom_tile_denoise_ms = v,
+                3 => e.loupe.sharpness_ms = v,
+                _ => e.loupe.sharpness_overlay_ms = v,
+            };
+            // Knapp darunter: gruen, zwei Berichtszeilen.
+            let mut e = ergebnis(100.0, 400.0, 1200.0, 5.0);
+            for (i, grenze) in g.iter().enumerate() {
+                setzen(&mut e, i, Some(grenze - 0.01));
+            }
+            let r = check_loupe(&e, &l);
+            assert!(r.failures.is_empty(), "{profil}: {:?}", r.failures);
+            assert!(r.skips.is_empty(), "{:?}", r.skips);
+            assert_eq!(r.reports.len(), 2, "{:?}", r.reports);
+            assert!(
+                r.reports[0].starts_with("BERICHT prefetch_render_denoise_ms 150.00 ms"),
+                "{:?}",
+                r.reports
+            );
+            assert!(
+                r.reports[1].starts_with("BERICHT sharpness_tile_ms 40.00 ms"),
+                "{:?}",
+                r.reports
+            );
+            // Je Gate einzeln an der Grenze: genau eine FEHLER-Zeile.
+            for (i, grenze) in g.iter().enumerate() {
+                let mut rot = e.clone();
+                setzen(&mut rot, i, Some(*grenze));
+                let r = check_loupe(&rot, &l);
+                assert_eq!(
+                    r.failures.len(),
+                    1,
+                    "{profil} {}: {:?}",
+                    namen[i],
+                    r.failures
+                );
+                assert!(
+                    r.failures[0].starts_with(&format!("FEHLER {} ", namen[i])),
+                    "{:?}",
+                    r.failures
+                );
+                // Fehlender Wert ist ein Fehler.
+                setzen(&mut rot, i, None);
+                let r = check_loupe(&rot, &l);
+                assert_eq!(r.failures.len(), 1, "{:?}", r.failures);
+                assert!(
+                    r.failures[0].starts_with(&format!("FEHLER {} fehlt", namen[i])),
+                    "{:?}",
+                    r.failures
+                );
+            }
+            // Gescheiterte Messung: alle fuenf fehlen.
+            let mut kaputt = e.clone();
+            kaputt.loupe.error = Some("Decode kaputt".into());
+            let r = check_loupe(&kaputt, &l);
+            assert_eq!(
+                r.failures,
+                namen
+                    .iter()
+                    .map(|n| format!("FEHLER {n} fehlt (Lupen-Messung: Decode kaputt)"))
+                    .collect::<Vec<_>>()
+            );
+            // Software-Adapter: die vier GPU-Gates ohne Freigabe Fehler, mit
+            // Freigabe SKIP; das CPU-Gate `sharpness_ms` zaehlt immer.
+            let gpu_namen = [namen[0], namen[1], namen[2], namen[4]];
+            let mut sw = e.clone();
+            sw.adapter.device_type = wgpu::DeviceType::Cpu;
+            sw.loupe.sharpness_overlay_ms = Some(40.0);
+            let r = check_loupe(&sw, &l);
+            assert_eq!(
+                r.failures,
+                gpu_namen
+                    .iter()
+                    .map(|n| format!(
+                        "FEHLER {n} fehlt (Software-Adapter, --allow-software nicht gesetzt)"
+                    ))
+                    .collect::<Vec<_>>()
+            );
+            assert!(r.skips.is_empty());
+            let frei = GateLimits {
+                allow_software: true,
+                ..l
+            };
+            let r = check_loupe(&sw, &frei);
+            assert!(r.failures.is_empty(), "{:?}", r.failures);
+            assert_eq!(
+                r.skips,
+                gpu_namen
+                    .iter()
+                    .map(|n| format!("SKIP {n} (Software-Adapter)"))
+                    .collect::<Vec<_>>()
+            );
+            assert!(
+                r.reports
+                    .iter()
+                    .any(|z| z.starts_with("BERICHT sharpness_tile_ms 40.00 ms")),
+                "{:?}",
+                r.reports
+            );
+            // Keine Zeitstempel: dasselbe.
+            let mut ohne = e.clone();
+            ohne.timestamps = false;
+            assert_eq!(check_loupe(&ohne, &l).failures.len(), 4);
+            assert_eq!(check_loupe(&ohne, &frei).skips.len(), 4);
+            // Nur `sharpness_overlay_ms` ist ein GPU-Frame-Gate
+            // (`--retry-red-frames`), die anderen vier nicht.
+            let mut ov = e.clone();
+            ov.loupe.sharpness_overlay_ms = Some(g[4]);
+            assert!(loupe_overlay_failed(&ov, &l));
+            let mut zt = e.clone();
+            zt.loupe.zoom_tile_ms = Some(g[1]);
+            assert!(!loupe_overlay_failed(&zt, &l));
+            assert!(!loupe_overlay_failed(&e, &l));
+            // 4C: gruener Erstwert bleibt, sonst zaehlt die Wiederholung.
+            let m = merge_loupe_overlay_retry(&ov, Some(g[4] - 0.1), None, &l);
+            assert_eq!(m.loupe.sharpness_overlay_ms, Some(g[4] - 0.1));
+            assert!(check_loupe(&m, &l).failures.is_empty());
+            let m = merge_loupe_overlay_retry(&ov, None, Some("weg".into()), &l);
+            assert_eq!(m, ov, "gescheiterte Wiederholung laesst den Erstlauf");
+            let m = merge_loupe_overlay_retry(&e, Some(99.0), None, &l);
+            assert_eq!(m, e, "gruener Erstwert bleibt");
+        }
+    }
+
+    /// Abschluss-Review R1 tooling: `sharpness_ms` ist reine CPU-Zeit und
+    /// folgt nicht der `core_p95`-Regel; Software-Adapter (WARP) und
+    /// fehlende Zeitstempel in Encodern betreffen nur die vier GPU-Gates.
+    #[test]
+    fn lupen_cpu_gate_unabhaengig_von_adapter_und_stempel() {
+        let l = GateProfile::Testbox.limits();
+        let frei = GateLimits {
+            allow_software: true,
+            ..l
+        };
+        let gpu_namen = [
+            LOUPE_GATES[0],
+            LOUPE_GATES[1],
+            LOUPE_GATES[2],
+            LOUPE_GATES[4],
+        ];
+        let e = ergebnis(100.0, 400.0, 1200.0, 5.0);
+        // WARP mit Freigabe: GPU-Gates SKIP, `sharpness_ms` geprueft.
+        let mut sw = e.clone();
+        sw.adapter.software = true;
+        sw.loupe = LoupeResult {
+            sharpness_ms: Some(l.sharpness_ms),
+            sharpness_tile_ms: Some(60.0),
+            ..LoupeResult::default()
+        };
+        let r = check_loupe(&sw, &frei);
+        assert_eq!(
+            r.failures,
+            vec![format!(
+                "FEHLER sharpness_ms {:.2} ms ≥ Grenze {:.1} ms",
+                l.sharpness_ms, l.sharpness_ms
+            )]
+        );
+        assert_eq!(r.skips.len(), 4, "{:?}", r.skips);
+        sw.loupe.sharpness_ms = Some(l.sharpness_ms - 1.0);
+        let r = check_loupe(&sw, &frei);
+        assert!(r.failures.is_empty(), "{:?}", r.failures);
+        assert!(
+            r.reports
+                .iter()
+                .any(|z| z.starts_with("BERICHT sharpness_tile_ms 60.00 ms")),
+            "{:?}",
+            r.reports
+        );
+        // WARP ohne CPU-Messung: `sharpness_ms` fehlt = Fehler, auch mit
+        // Freigabe (die Freigabe gilt nur fuer GPU-Gates).
+        sw.loupe.sharpness_ms = None;
+        let r = check_loupe(&sw, &frei);
+        assert_eq!(r.failures.len(), 1, "{:?}", r.failures);
+        assert!(r.failures[0].starts_with("FEHLER sharpness_ms fehlt"));
+        // Hardware ohne Zeitstempel in Encodern: nur die GPU-Gates rot,
+        // Grund GPU-Messung; `sharpness_ms` gruen.
+        let mut st = e.clone();
+        st.loupe = LoupeResult {
+            sharpness_ms: Some(80.0),
+            sharpness_tile_ms: Some(40.0),
+            gpu_error: Some("keine Zeitstempel in Encodern".into()),
+            ..LoupeResult::default()
+        };
+        let r = check_loupe(&st, &l);
+        assert_eq!(
+            r.failures,
+            gpu_namen
+                .iter()
+                .map(|n| format!(
+                    "FEHLER {n} fehlt (Lupen-GPU-Messung: keine Zeitstempel in Encodern)"
+                ))
+                .collect::<Vec<_>>()
+        );
+        assert!(!loupe_overlay_failed(&st, &l), "keine 4C-Wiederholung");
+        // Gescheiterter Decode auf WARP mit Freigabe: GPU-Gates SKIP,
+        // `sharpness_ms` Fehler mit Grund.
+        let mut kaputt = sw.clone();
+        kaputt.loupe = LoupeResult {
+            error: Some("Decode kaputt".into()),
+            ..LoupeResult::default()
+        };
+        let r = check_loupe(&kaputt, &frei);
+        assert_eq!(
+            r.failures,
+            vec!["FEHLER sharpness_ms fehlt (Lupen-Messung: Decode kaputt)".to_string()]
+        );
+        assert_eq!(r.skips.len(), 4, "{:?}", r.skips);
+    }
+
     #[test]
     fn profile_werte() {
         assert_eq!(
@@ -1646,6 +2068,11 @@ mod tests {
                 export_ms: 3000.0,
                 export_report_only: false,
                 export_bg_core_p95_ms: 8.0,
+                prefetch_render_ms: 40.0,
+                zoom_tile_ms: 150.0,
+                zoom_tile_denoise_ms: 350.0,
+                sharpness_ms: 95.0,
+                sharpness_overlay_ms: 0.8,
                 allow_software: false,
             }
         );
@@ -1666,6 +2093,11 @@ mod tests {
                 export_ms: 3000.0,
                 export_report_only: true,
                 export_bg_core_p95_ms: 8.0,
+                prefetch_render_ms: 40.0,
+                zoom_tile_ms: 250.0,
+                zoom_tile_denoise_ms: 700.0,
+                sharpness_ms: 150.0,
+                sharpness_overlay_ms: 1.7,
                 allow_software: false,
             }
         );

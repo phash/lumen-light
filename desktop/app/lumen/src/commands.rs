@@ -19,7 +19,7 @@
 
 use std::collections::BTreeMap;
 
-use lumen_core::editor::keys::cmd;
+use lumen_core::editor::keys::{Overlay, cmd};
 use lumen_core::mask::{MaskInstance, MaskKind, count_by_kind};
 use lumen_plugin_manifest::ParamDecl;
 use lumen_plugin_manifest::expr::{EvalEnv, Expr, ExprContext, eval, parse_expr, typecheck};
@@ -81,6 +81,40 @@ pub struct CommandEnv {
     /// Editor ein bearbeitbares Bild bzw. in der Bibliothek Bilder in der
     /// Ergebnisliste (Auswahl oder aktives Bild). Nicht Teil von `EvalEnv`.
     pub export: bool,
+    /// Was ueber der Hauptansicht liegt (N7: Lupe, Vergleich, Dialog); nicht
+    /// Teil von `EvalEnv`.
+    pub surface: Overlay,
+    /// Die Lupe hat ein Ziel: Liste nicht leer (aktives Bild, sonst das
+    /// erste). Nicht Teil von `EvalEnv`.
+    pub loupe_target: bool,
+    /// Die Lupe zeigt irgendein Bild (Proxy oder Cache-Bild, Ruling 15):
+    /// `builtin.loupe.zoom_toggle` an. Nicht Teil von `EvalEnv` (wie
+    /// `loupe_target`, Task 4; ein Host-Bezeichner wuerde einen
+    /// Plugin-Parameternamen reservieren).
+    pub loupe_can_zoom: bool,
+    /// `builtin.view.loupe_1to1` moeglich (N7 Task 15): Editor mit Bild aus
+    /// dem Katalog, Datei erreichbar. Nicht Teil von `EvalEnv`.
+    pub loupe_1to1: bool,
+    /// Genau zwei Bilder der Ergebnisliste ausgewaehlt (`compare_pair`,
+    /// Knopf `compare-open`). `builtin.library.compare_open` bleibt auch
+    /// ohne Paar an (Taste C sagt dann an). Nicht Teil von `EvalEnv`
+    /// (Controller-Ruling N7: Freigabe prueft die App).
+    pub pair: bool,
+    /// Preset-Dialog erreichbar (N7 Task 12): Editor mit offenem Bild und
+    /// Katalog. Nicht Teil von `EvalEnv`.
+    pub has_presets: bool,
+    /// Ein Katalog ist da (`builtin.presets.import_yaml`, N7 Task 13, auch
+    /// in der Bibliothek). Nicht Teil von `EvalEnv`.
+    pub catalog: bool,
+    /// Die Editor-Sitzung hat ein geladenes Preset
+    /// (`builtin.presets.export_yaml`). Nicht Teil von `EvalEnv`.
+    pub loaded_preset: bool,
+    /// Batch-Apply moeglich (N7 Task 14): Bibliothek mit Katalog, Auswahl,
+    /// keine andere Ebene. Nicht Teil von `EvalEnv`.
+    pub batch_apply: bool,
+    /// Eine Preset-Anwendung laesst sich zuruecknehmen (letzte
+    /// `batch_undo_status`-Antwort, Ruling 18). Nicht Teil von `EvalEnv`.
+    pub batch_undo: bool,
 }
 
 impl CommandEnv {
@@ -151,7 +185,7 @@ impl CommandBus {
     pub fn builtin() -> Self {
         use CommandContext::{Editor, Global};
         // (id, Titel, Menue, Kontext, braucht Bild, braucht bearbeitbares Bild)
-        let tabelle: [Zeile; 41] = [
+        let tabelle: [Zeile; 47] = [
             (
                 cmd::FILE_OPEN,
                 strings::MENU_FILE_OPEN,
@@ -255,6 +289,16 @@ impl CommandBus {
                 true,
                 true,
             ),
+            // N7 Task 14: letzte Preset-Anwendung zuruecknehmen (auch im
+            // Editor; Titel im Menue mit Preset und Anzahl).
+            (
+                cmd::PRESETS_BATCH_UNDO,
+                strings::CMD_PRESETS_BATCH_UNDO,
+                Some(strings::MENU_EDIT),
+                Global,
+                false,
+                false,
+            ),
             (
                 cmd::VIEW_RESET,
                 strings::MENU_VIEW_RESET,
@@ -270,6 +314,16 @@ impl CommandBus {
                 Editor,
                 true,
                 true,
+            ),
+            // N7 Task 15 (Manuel O4 = a): Lupe 1:1 am Ausschnitt; immer im
+            // Menue, an nur mit Katalogbild (`CommandEnv::loupe_1to1`).
+            (
+                cmd::VIEW_LOUPE_1TO1,
+                strings::CMD_LOUPE_1TO1,
+                Some(strings::MENU_VIEW),
+                Editor,
+                true,
+                false,
             ),
             (
                 cmd::HELP_SHORTCUTS,
@@ -488,6 +542,41 @@ impl CommandBus {
                 Editor,
                 true,
                 false,
+            ), // N7 Task 12: Preset-Dialog (Taste P, Knopf, Menue „Presets“)
+            // und „Anwenden“ der Smart-Suggestion.
+            (
+                cmd::PRESETS_OPEN,
+                strings::CMD_PRESETS_OPEN,
+                Some(strings::MENU_PRESETS),
+                Editor,
+                true,
+                false,
+            ),
+            (
+                banner_cmd::SUGGESTION_APPLY,
+                strings::SUGGESTION_APPLY,
+                None,
+                Editor,
+                true,
+                true,
+            ),
+            // N7 Task 13: YAML-Import (auch Bibliothek, mit Katalog) und
+            // -Export des geladenen Presets.
+            (
+                cmd::PRESETS_IMPORT_YAML,
+                strings::CMD_PRESETS_IMPORT_YAML,
+                Some(strings::MENU_PRESETS),
+                Global,
+                false,
+                false,
+            ),
+            (
+                cmd::PRESETS_EXPORT_YAML,
+                strings::CMD_PRESETS_EXPORT_YAML,
+                Some(strings::MENU_PRESETS),
+                Editor,
+                false,
+                false,
             ),
         ];
         let mit_bild = parse_expr(MIT_BILD).expect("eingebauter Ausdruck");
@@ -543,6 +632,8 @@ impl CommandBus {
                 cmd::LIBRARY_REBUILD_THUMBS,
                 strings::CMD_LIBRARY_REBUILD_THUMBS,
             ),
+            // N7 Task 14: Batch-Apply auf die Auswahl.
+            (cmd::PRESETS_BATCH_APPLY, strings::CMD_PRESETS_BATCH_APPLY),
         ] {
             bus.register(Command {
                 id,
@@ -555,11 +646,138 @@ impl CommandBus {
             })
             .expect("eingebaute Befehle sind eindeutig");
         }
+        // Lupe (N7 Task 4): Menue „Ansicht → Lupe“, Blaettern und Schliessen
+        // ohne Menue; Auto-Weiter steht unten beim XMP-Haekchen.
+        let lupe: [(
+            &'static str,
+            &'static str,
+            Option<&'static str>,
+            CommandContext,
+        ); 5] = [
+            (
+                cmd::LIBRARY_LOUPE_OPEN,
+                strings::CMD_LIBRARY_LOUPE_OPEN,
+                Some(strings::MENU_VIEW),
+                CommandContext::Library,
+            ),
+            (
+                cmd::LOUPE_PREV,
+                strings::CMD_LOUPE_PREV,
+                None,
+                CommandContext::Global,
+            ),
+            (
+                cmd::LOUPE_NEXT,
+                strings::CMD_LOUPE_NEXT,
+                None,
+                CommandContext::Global,
+            ),
+            (
+                cmd::LOUPE_CLOSE,
+                strings::CMD_LOUPE_CLOSE,
+                None,
+                CommandContext::Global,
+            ),
+            (
+                cmd::LOUPE_ZOOM_TOGGLE,
+                strings::LOUPE_ZOOM_TITLE,
+                None,
+                CommandContext::Global,
+            ),
+        ];
+        for (id, title, menu_path, context) in lupe {
+            bus.register(Command {
+                id,
+                title,
+                menu_path,
+                context,
+                enabled_when: None,
+                needs_editable: false,
+                source: CommandSource::Builtin,
+            })
+            .expect("eingebaute Befehle sind eindeutig");
+        }
+        // Vergleich (N7 Task 7): ohne Menue (Web: Knopf `compare-open`,
+        // Taste C ab Task 8).
+        for (id, title, context) in [
+            (
+                cmd::LIBRARY_COMPARE_OPEN,
+                strings::COMPARE_OPEN,
+                CommandContext::Library,
+            ),
+            (
+                cmd::COMPARE_CLOSE,
+                strings::COMPARE_CLOSE,
+                CommandContext::Global,
+            ),
+        ] {
+            bus.register(Command {
+                id,
+                title,
+                menu_path: None,
+                context,
+                enabled_when: None,
+                needs_editable: false,
+                source: CommandSource::Builtin,
+            })
+            .expect("eingebaute Befehle sind eindeutig");
+        }
+        // Schaerfe-Overlay (N7 Task 7c): ein Zustand fuer Lupe und
+        // Vergleich, darum global und immer an (der Knopf bleibt bedienbar,
+        // auch wenn nicht gemessen werden kann). Umschalten ohne Menue, die
+        // drei Zustaende als Radio in „Ansicht → Schärfe-Anzeige“.
+        for (id, title, menu_path) in [
+            (
+                cmd::LOUPE_SHARPNESS_CYCLE,
+                strings::SHARPNESS_TOGGLE_TITLE,
+                None,
+            ),
+            (
+                cmd::LOUPE_SHARPNESS_SET_OFF,
+                strings::SHARPNESS_OFF,
+                Some(strings::MENU_VIEW),
+            ),
+            (
+                cmd::LOUPE_SHARPNESS_SET_EDGES,
+                strings::SHARPNESS_EDGES,
+                Some(strings::MENU_VIEW),
+            ),
+            (
+                cmd::LOUPE_SHARPNESS_SET_HEATMAP,
+                strings::SHARPNESS_HEATMAP,
+                Some(strings::MENU_VIEW),
+            ),
+        ] {
+            bus.register(Command {
+                id,
+                title,
+                menu_path,
+                context: CommandContext::Global,
+                enabled_when: None,
+                needs_editable: false,
+                source: CommandSource::Builtin,
+            })
+            .expect("eingebaute Befehle sind eindeutig");
+        }
         // Menue „Bibliothek“ (Plan N6 Task 19): Haekchen „Bewertungen in XMP
         // schreiben“; eine Einstellung, darum auch ausserhalb der Bibliothek.
         bus.register(Command {
             id: cmd::LIBRARY_TOGGLE_XMP_WRITE,
             title: strings::CMD_LIBRARY_TOGGLE_XMP_WRITE,
+            menu_path: Some(strings::MENU_LIBRARY),
+            context: CommandContext::Global,
+            enabled_when: None,
+            needs_editable: false,
+            source: CommandSource::Builtin,
+        })
+        .expect("eingebaute Befehle sind eindeutig");
+        // Auto-Weiter (N7 Task 4): Einstellung, ueberall an; Haekchen
+        // „Bibliothek → Nach Bewertung automatisch weiter“ mit demselben
+        // Zustand wie die Checkbox der Lupe (Spec „Tastenbelegung“,
+        // Menue-only-Umschalter; Abschluss-Review R1).
+        bus.register(Command {
+            id: cmd::LIBRARY_AUTO_ADVANCE,
+            title: strings::CMD_LIBRARY_AUTO_ADVANCE,
             menu_path: Some(strings::MENU_LIBRARY),
             context: CommandContext::Global,
             enabled_when: None,
@@ -636,6 +854,50 @@ impl CommandBus {
             return false;
         }
         if c.id == cmd::FILE_EXPORT && !env.export {
+            return false;
+        }
+        if c.id == cmd::PRESETS_OPEN && !env.has_presets {
+            return false;
+        }
+        if c.id == cmd::PRESETS_IMPORT_YAML && !env.catalog {
+            return false;
+        }
+        if c.id == cmd::PRESETS_EXPORT_YAML && !(env.catalog && env.loaded_preset) {
+            return false;
+        }
+        if c.id == cmd::PRESETS_BATCH_APPLY && !env.batch_apply {
+            return false;
+        }
+        if c.id == cmd::PRESETS_BATCH_UNDO && !env.batch_undo {
+            return false;
+        }
+        // Lupe (N7 Task 4): Oeffnen nur mit Ziel und ohne andere Ebene,
+        // Blaettern/Schliessen nur in der Lupe.
+        if c.id == cmd::LIBRARY_LOUPE_OPEN && (!env.loupe_target || env.surface != Overlay::None) {
+            return false;
+        }
+        if c.id == cmd::VIEW_LOUPE_1TO1 && (!env.loupe_1to1 || env.surface != Overlay::None) {
+            return false;
+        }
+        if matches!(c.id, cmd::LOUPE_PREV | cmd::LOUPE_NEXT | cmd::LOUPE_CLOSE)
+            && !matches!(env.surface, Overlay::Loupe { .. })
+        {
+            return false;
+        }
+        // Zoom (Task 6): nur in der Lupe und mit sichtbarem Bild; ausschalten
+        // geht immer.
+        if c.id == cmd::LOUPE_ZOOM_TOGGLE
+            && !matches!(env.surface, Overlay::Loupe { zoomed: true })
+            && !(matches!(env.surface, Overlay::Loupe { .. }) && env.loupe_can_zoom)
+        {
+            return false;
+        }
+        // Vergleich (Task 7): Oeffnen nur ohne andere Ebene (ohne Paar sagt
+        // der Befehl an), Schliessen nur im Vergleich.
+        if c.id == cmd::LIBRARY_COMPARE_OPEN && env.surface != Overlay::None {
+            return false;
+        }
+        if c.id == cmd::COMPARE_CLOSE && env.surface != Overlay::Compare {
             return false;
         }
         if c.source == CommandSource::Builtin

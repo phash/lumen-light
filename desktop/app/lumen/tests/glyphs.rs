@@ -11,7 +11,9 @@ use lumen::session::{Banner, BannerAction, BannerKind, banner_cmd};
 use lumen::ui::ids;
 use lumen::{fonts, strings, ui};
 use lumen_core::adjustments::{ADJUSTMENTS, DESKTOP_ADJUSTMENTS};
-use lumen_core::editor::keys::{RESERVED, Scope, shortcut_table};
+use lumen_core::editor::keys::{
+    RESERVED, Scope, compare_help_rows, library_help_rows, shortcut_table,
+};
 use lumen_core::library::meta::{ColorLabel, ImageFlag, MAX_RATING, rating_text};
 
 /// Symbole und Satzzeichen, die N3/N6 brauchen (Sterne, Markierung, Ablehnen,
@@ -62,6 +64,11 @@ fn texte() -> Vec<String> {
             t.push(r.keys);
             t.push(r.condition.to_string());
         }
+    }
+    // N7: Abschnitte „Bibliothek“ (Web-Zeilen mit Pfeilen) und „Vergleich“.
+    for r in library_help_rows().into_iter().chain(compare_help_rows()) {
+        t.push(r.keys);
+        t.push(r.condition.to_string());
     }
     for (_, chord, grund) in RESERVED {
         t.push(chord.label_de());
@@ -259,6 +266,16 @@ fn widgets_zeichnen(ui: &mut egui::Ui) {
         mask_counts: [0; 2],
         card: false,
         export: true,
+        surface: Default::default(),
+        loupe_target: false,
+        loupe_can_zoom: false,
+        loupe_1to1: false,
+        pair: false,
+        has_presets: false,
+        catalog: false,
+        loaded_preset: false,
+        batch_apply: false,
+        batch_undo: false,
     };
     let verlauf = ui::HistoryAvail {
         can_undo: true,
@@ -283,6 +300,17 @@ fn widgets_zeichnen(ui: &mut egui::Ui) {
             },
             an,
             an,
+        )
+        // N7 Task 15: Abzeichen „Vorschau“ und Knopf „In der Lupe 1:1 prüfen“.
+        .with_zoom_preview(
+            &bus,
+            &env,
+            Some(ui::toolbar::ZoomPreview {
+                full_scale: 1.0,
+                badge: an,
+                loupe_button: true,
+            }),
+            Some(strings::LOUPE_1TO1_CATALOG_ONLY),
         );
         let _ = ui::toolbar::show(ui, flaeche, &leiste);
     }

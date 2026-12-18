@@ -210,7 +210,7 @@ fn notify_bei_jedem_ereignis() {
     cat.query(alle(), 1);
     cat.fetch_rows(ids.clone(), 1);
     cat.set_meta(ids.clone(), sterne(1), 2);
-    cat.upsert_edit(ids[0], &stand(0.1), 1, 3);
+    cat.upsert_edit(ids[0], &stand(0.1), 1, None, 3);
     cat.load_edit(ids[0], 4);
     warte(&cat, &mut alle_ereignisse, |e| match e {
         CatalogEvent::Edit { req: 4, .. } => Some(()),
@@ -269,12 +269,18 @@ fn laufzeit_korrupt_meldet() {
     // Danach kein Schreibversuch mehr.
     cat.set_meta(ids.clone(), sterne(4), 2);
     assert!(meta_done(&cat, &mut ev, 2).is_err());
-    cat.upsert_edit(ids[0], &stand(0.3), 1, 3);
+    cat.upsert_edit(ids[0], &stand(0.3), 1, None, 3);
     cat.load_edit(ids[0], 4);
     warte(&cat, &mut ev, |e| match e {
         CatalogEvent::Edit { req: 4, .. } => Some(()),
         _ => None,
     });
+    // N7 Task 10: der Fehler kommt als Antwort mit req und id.
+    assert!(
+        ev.iter()
+            .any(|e| matches!(e, CatalogEvent::EditFailed { req: 3, id, .. } if *id == ids[0])),
+        "{ev:?}"
+    );
     assert!(
         !ev.iter()
             .any(|e| matches!(e, CatalogEvent::EditStored { .. }))

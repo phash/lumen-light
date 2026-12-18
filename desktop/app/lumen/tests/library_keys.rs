@@ -1,5 +1,6 @@
 //! Bibliotheks-Tasten (Plan N6 Task 14, Spec „Tastenbelegung“, „Meta ändern
-//! (optimistisch)“): Taste `3` setzt wie im Web, 6–9, P/X/U, E/Enter,
+//! (optimistisch)“): Taste `3` setzt wie im Web, 6–9, P/X/U, E, Enter
+//! (N7 Task 8: Lupe statt Editor, auch ohne Einzeltasten),
 //! Sperren, Meta-Tasten auf das fokussierte Bild, optimistisch mit
 //! Feld-Rollback, Sticky nach einer Bewertung.
 
@@ -131,8 +132,10 @@ fn p_x_u() {
     );
 }
 
+/// N6 „E und Enter oeffnen den Editor“ -> N7 Task 8: E oeffnet den
+/// Editor, Enter die Lupe (Spec „Tastenbelegung (neu in N7)“).
 #[test]
-fn e_und_enter_oeffnen() {
+fn e_editor_enter_lupe() {
     let mut l = bibliothek(10);
     let offen = |l: &L| l.a().session().and_then(|s| s.image_id);
     fokus(&mut l, 4);
@@ -143,14 +146,17 @@ fn e_und_enter_oeffnen() {
     l.laufen(2);
     fokus(&mut l, 5);
     l.taste(Key::Enter, Modifiers::NONE);
-    assert_eq!(offen(&l), Some(ImageId(5)));
-    let n = l
-        .a()
-        .dispatch_log()
-        .iter()
-        .filter(|c| **c == cmd::LIBRARY_OPEN_EDITOR)
-        .count();
-    assert_eq!(n, 2);
+    assert!(l.a().loupe_is_open(), "Enter oeffnet die Lupe");
+    assert_eq!(l.a().loupe().map(|v| v.state.current), Some(5));
+    assert_eq!(offen(&l), Some(ImageId(4)), "Editor unveraendert");
+    let log = l.a().dispatch_log();
+    assert_eq!(
+        log.iter()
+            .filter(|c| **c == cmd::LIBRARY_OPEN_EDITOR)
+            .count(),
+        1
+    );
+    assert!(log.contains(&cmd::LIBRARY_LOUPE_OPEN));
 }
 
 #[test]
@@ -167,11 +173,15 @@ fn sperre_bei_texteingabe_popup_dialog_und_einstellung_aus() {
     l.taste(Key::Num3, Modifiers::NONE);
     l.taste(Key::P, Modifiers::NONE);
     l.taste(Key::E, Modifiers::NONE);
-    l.taste(Key::Enter, Modifiers::NONE);
+    l.taste(Key::C, Modifiers::NONE);
     assert!(meta_aufrufe(&l).is_empty());
     assert_eq!(l.a().library().open_request(), None);
+    assert!(l.a().library_compare().is_none());
     l.taste(Key::Space, Modifiers::NONE);
     assert!(l.a().library().selection().contains(2), "Leertaste gilt");
+    // N7 (Builder-Ruling 1): Enter oeffnet die Lupe auch ohne Einzeltasten.
+    l.taste(Key::Enter, Modifiers::NONE);
+    assert!(l.a().loupe_is_open(), "Enter gilt");
 
     // Offenes Farblabel-Menue sperrt.
     let mut l = bibliothek(10);
@@ -220,6 +230,7 @@ fn fokus_auf_steuerelement_kein_befehl() {
     for c in [
         cmd::LIBRARY_RATE_3,
         cmd::LIBRARY_OPEN_EDITOR,
+        cmd::LIBRARY_LOUPE_OPEN,
         cmd::LIBRARY_TOGGLE_SELECT,
     ] {
         assert!(!neu.contains(&c), "{c} bei Fokus auf der Checkbox");

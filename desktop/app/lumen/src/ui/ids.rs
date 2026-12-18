@@ -30,9 +30,15 @@ test_ids! {
     EDITOR_COMPARE_TOGGLE = "editor-compare-toggle";
     EDITOR_WB_PICKER = "editor-wb-picker";
     EDITOR_RESET_VIEW = "editor-reset-view";
+    /// N7 Task 15 (Desktop-ID): Abzeichen „Vorschau“ neben der Zoom-Anzeige.
+    EDITOR_ZOOM_PREVIEW = "editor-zoom-preview";
+    /// N7 Task 15 (Desktop-ID): Knopf „In der Lupe 1:1 prüfen“.
+    EDITOR_LOUPE_1TO1 = "editor-loupe-1to1";
     EDITOR_UNDO = "editor-undo";
     EDITOR_REDO = "editor-redo";
     EDITOR_HELP = "editor-help";
+    /// N7 Task 12: Preset-Dialog (`EditorToolbar.tsx`, nach der Hilfe).
+    EDITOR_PRESETS = "editor-presets";
     // N4 (`EditorToolbar.tsx:121`, `:218-228`).
     EDITOR_CROP_TOGGLE = "editor-crop-toggle";
     EDITOR_LINEAR_MASK_TOGGLE = "editor-linear-mask-toggle";
@@ -100,6 +106,8 @@ test_ids! {
     MENU_FILE = "editor-menu-datei";
     MENU_EDIT = "editor-menu-bearbeiten";
     MENU_VIEW = "editor-menu-ansicht";
+    /// N7 Task 12: Menue „Presets“.
+    MENU_PRESETS = "editor-menu-presets";
     MENU_PLUGINS = "editor-menu-plugins";
     MENU_HELP = "editor-menu-hilfe";
 
@@ -111,6 +119,10 @@ test_ids! {
     HELP_CLOSE = "shortcut-close";
     /// Schalter „Einzeltasten-Kürzel aktiv“.
     HELP_SINGLE_KEYS = "shortcut-single-keys";
+    /// Abschnitte der Hilfe (N7, Desktop): Bibliothek, Vergleich, Editor.
+    HELP_SECTION_LIBRARY = "shortcut-section-library";
+    HELP_SECTION_COMPARE = "shortcut-section-compare";
+    HELP_SECTION_EDITOR = "shortcut-section-editor";
     ABOUT_DIALOG = "about-dialog";
     /// Knopf „Schließen“ im Dialog „Über Lumen“.
     ABOUT_CLOSE = "about-close";
@@ -301,7 +313,118 @@ test_ids! {
     EXPORT_QUIT_DIALOG = "export-quit-dialog";
     EXPORT_QUIT_ANYWAY = "export-quit-anyway";
     EXPORT_QUIT_CANCEL = "export-quit-cancel";
+
+    // N7 Lupe (`Loupe.tsx`).
+    LOUPE = "loupe";
+    LOUPE_DIALOG = "loupe-dialog";
+    LOUPE_TITLE = "loupe-title";
+    LOUPE_STALE = "loupe-stale";
+    LOUPE_POSITION = "loupe-position";
+    LOUPE_CLOSE = "loupe-close";
+    LOUPE_PREV = "loupe-prev";
+    LOUPE_NEXT = "loupe-next";
+    LOUPE_IMAGE = "loupe-image";
+    LOUPE_PLACEHOLDER = "loupe-placeholder";
+    LOUPE_EDIT = "loupe-edit";
+    LOUPE_AUTO_ADVANCE = "loupe-auto-advance";
+    /// Desktop-ID: Begleitdatei-Hinweis in der Kopfzeile.
+    LOUPE_SIDECAR = "loupe-sidecar";
+    /// N7 Task 6: 1:1-Zoom (Knopf, Flaeche, Bild, Hinweis, Status).
+    LOUPE_ZOOM_TOGGLE = "loupe-zoom-toggle";
+    LOUPE_ZOOM_VIEWPORT = "loupe-zoom-viewport";
+    LOUPE_ZOOM_IMAGE = "loupe-zoom-image";
+    LOUPE_ZOOM_HINT = "loupe-zoom-hint";
+    LOUPE_ZOOM_LOADING = "loupe-zoom-loading";
+
+    // N7 Vergleich (`CompareView.tsx`, `Library.tsx`).
+    COMPARE = "compare";
+    COMPARE_DIALOG = "compare-dialog";
+    COMPARE_TITLE = "compare-title";
+    COMPARE_CLOSE = "compare-close";
+    /// Knopf „Vergleichen“ in der Auswahlleiste.
+    COMPARE_OPEN = "compare-open";
+
+    // N7 Task 7c: Schaerfe-Overlay (Knopf, Status, Legende).
+    LOUPE_SHARPNESS = "loupe-sharpness";
+    LOUPE_SHARPNESS_STATUS = "loupe-sharpness-status";
+    LOUPE_SHARPNESS_LEGEND = "loupe-sharpness-legend";
+    COMPARE_SHARPNESS = "compare-sharpness";
+    COMPARE_SHARPNESS_LEGEND = "compare-sharpness-legend";
+
+    // N7 Task 12: Preset-Dialog (`PresetDialog.tsx`), Schritt-Checkboxen
+    // (`StepCheckboxes.tsx`), Smart-Suggestion (`EditorBanners.tsx:51-75`).
+    PRESET_DIALOG = "preset-dialog";
+    PRESET_DIALOG_TITLE = "preset-dialog-title";
+    PRESET_CLOSE = "preset-close";
+    PRESET_LOADING = "preset-loading";
+    PRESET_LIST = "preset-list";
+    PRESET_ERROR = "preset-error";
+    PRESET_UPDATE = "preset-update";
+    PRESET_IMPORT_INPUT = "preset-import-input";
+    PRESET_SAVE_NAME = "preset-save-name";
+    PRESET_SAVE_CONFIRM = "preset-save-confirm";
+    APPLY_STEP_PANEL = "apply-step-panel";
+    /// Titel des Anwenden-Panels (Web `id="apply-step-title"`).
+    APPLY_STEP_TITLE = "apply-step-title";
+    APPLY_CANCEL = "apply-cancel";
+    APPLY_CONFIRM = "apply-confirm";
+    STEP_CHECKBOXES = "step-checkboxes";
+    PRESET_SUGGESTION = "preset-suggestion";
+    PRESET_SUGGESTION_APPLY = "preset-suggestion-apply";
+    PRESET_SUGGESTION_DISMISS = "preset-suggestion-dismiss";
+
+    // N7 Task 14: Batch-Apply (`BatchApplyModal.tsx`, `Library.tsx`).
+    BATCH_APPLY_OPEN = "batch-apply-open";
+    BATCH_APPLY_MODAL = "batch-apply-modal";
+    BATCH_PRESET_SELECT = "batch-preset-select";
+    BATCH_APPLY_CONFIRM = "batch-apply-confirm";
+    BATCH_ERROR = "batch-error";
+    BATCH_TOAST = "batch-toast";
+    /// Desktop-ID (ohne Web-Vorbild): „Abbrechen“ im Batch-Dialog.
+    BATCH_CANCEL = "batch-cancel";
+    /// Desktop-ID: Fortschritt ab 300 ms.
+    BATCH_PROGRESS = "batch-progress";
+    /// Desktop-ID: „Rückgängig“ im Toast.
+    BATCH_TOAST_UNDO = "batch-toast-undo";
+    /// Desktop-ID: Banner „Bearbeitung wurde in der Bibliothek geändert –
+    /// neu geladen …“ (Konflikt, Spec „Editor-Sitzung und Revision“).
+    EDITOR_CONFLICT_NOTICE = "editor-conflict-notice";
 }
+
+// ----- N7 Task 12: Presets -----
+
+/// Zeile eines Presets (`preset-item-{id}`).
+pub fn preset_item(id: lumen_catalog::PresetId) -> String {
+    format!("preset-item-{}", id.0)
+}
+
+pub fn preset_apply(id: lumen_catalog::PresetId) -> String {
+    format!("preset-apply-{}", id.0)
+}
+
+pub fn preset_export(id: lumen_catalog::PresetId) -> String {
+    format!("preset-export-{}", id.0)
+}
+
+pub fn preset_delete(id: lumen_catalog::PresetId) -> String {
+    format!("preset-delete-{}", id.0)
+}
+
+pub fn preset_delete_confirm(id: lumen_catalog::PresetId) -> String {
+    format!("preset-delete-confirm-{}", id.0)
+}
+
+pub fn preset_delete_cancel(id: lumen_catalog::PresetId) -> String {
+    format!("preset-delete-cancel-{}", id.0)
+}
+
+/// Schritt-Checkbox einer Gruppe (`step-<wire_name>`).
+pub fn step(key: lumen_core::profile_groups::GroupKey) -> String {
+    format!("step-{}", key.wire_name())
+}
+
+/// Praefix der Meta-Leiste der Lupe (`loupe-star-0..5`, `loupe-pick`, …).
+pub const LOUPE_PREFIX: &str = "loupe";
 
 /// Quellenzeile einer erkannten Karte (`source-card-{n}`, n = 0-basierte
 /// Reihenfolge der Erkennung, Ruling 14).
@@ -447,6 +570,36 @@ pub fn image_tile(id: lumen_catalog::ImageId) -> String {
 /// Zeile der Liste (`image-row-{id}`).
 pub fn image_row(id: lumen_catalog::ImageId) -> String {
     format!("image-row-{}", id.0)
+}
+
+/// Knopf „Lupe“ der Kachel bzw. Zeile (`image-loupe-{id}`, N7).
+pub fn image_loupe(id: lumen_catalog::ImageId) -> String {
+    format!("image-loupe-{}", id.0)
+}
+
+/// Bild im Vergleich (`compare-{id}`, Gruppe); zugleich Praefix seiner
+/// Meta-Steuerung (`compare-{id}-star-n`, `-pick`, `-reject`, `-label…`).
+pub fn compare_pane(id: lumen_catalog::ImageId) -> String {
+    format!("compare-{}", id.0)
+}
+
+/// Bild bzw. Platzhalter eines Vergleichsbildes.
+pub fn compare_image(id: lumen_catalog::ImageId) -> String {
+    format!("compare-{}-image", id.0)
+}
+
+pub fn compare_placeholder(id: lumen_catalog::ImageId) -> String {
+    format!("compare-{}-placeholder", id.0)
+}
+
+/// Abzeichen „Vorschau veraltet“ eines Vergleichsbildes.
+pub fn compare_stale(id: lumen_catalog::ImageId) -> String {
+    format!("compare-{}-stale", id.0)
+}
+
+/// Knopf „Bearbeiten“ eines Vergleichsbildes.
+pub fn compare_edit(id: lumen_catalog::ImageId) -> String {
+    format!("compare-{}-edit", id.0)
 }
 
 /// Praefix der Meta-Steuerung einer Kachel (`tile-{id}`).
@@ -606,6 +759,7 @@ pub fn library_generated_examples() -> Vec<String> {
         tile_label_bar(i),
         image_select(i),
         image_edit(i),
+        image_loupe(i),
         image_delete(i),
         image_delete_confirm(i),
         image_delete_cancel(i),
@@ -634,9 +788,34 @@ pub fn library_generated_examples() -> Vec<String> {
         export_job_cancel(crate::export_worker::ExportJobId(7)),
         export_waiting(7),
         export_waiting_cancel(7),
+        compare_pane(i),
+        compare_image(i),
+        compare_placeholder(i),
+        compare_stale(i),
+        compare_edit(i),
     ];
+    let p = lumen_catalog::PresetId(7);
+    v.extend([
+        preset_item(p),
+        preset_apply(p),
+        preset_export(p),
+        preset_delete(p),
+        preset_delete_confirm(p),
+        preset_delete_cancel(p),
+    ]);
+    v.extend(
+        lumen_core::profile_groups::groups()
+            .iter()
+            .map(|g| step(g.key)),
+    );
     v.extend(ColorLabel::ALL.map(filter_label));
-    for p in [tile_prefix(i), row_prefix(i), BATCH_PREFIX.to_owned()] {
+    for p in [
+        tile_prefix(i),
+        row_prefix(i),
+        BATCH_PREFIX.to_owned(),
+        LOUPE_PREFIX.to_owned(),
+        compare_pane(i),
+    ] {
         for n in 0..=5 {
             v.push(meta_star(&p, n));
         }

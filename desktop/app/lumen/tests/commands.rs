@@ -8,10 +8,10 @@ use lumen::commands::{Command, CommandBus, CommandContext, CommandEnv, CommandSo
 use lumen::session::banner_cmd;
 use lumen::strings;
 use lumen::ui::{self, HistoryAvail, Menu, MenuModel};
-use lumen_core::editor::keys::cmd;
+use lumen_core::editor::keys::{Overlay, cmd};
 
 /// Alle `cmd`-Konstanten (lumen-core, Builder-Ruling 6).
-const ALLE: [&str; 35] = [
+const ALLE: [&str; 40] = [
     cmd::ESCAPE,
     cmd::EDIT_RESET_ALL,
     cmd::VIEW_BYPASS_ON,
@@ -51,13 +51,24 @@ const ALLE: [&str; 35] = [
     cmd::IMPORT_CARD,
     // N8: „Datei → Exportieren …“ (Strg+E).
     cmd::FILE_EXPORT,
+    // N7 Task 12: „Presets → Presets verwalten …“ (Taste P).
+    cmd::PRESETS_OPEN,
+    // N7 Task 13: „Presets → Profil importieren …“ / „Als YAML exportieren …“.
+    cmd::PRESETS_IMPORT_YAML,
+    cmd::PRESETS_EXPORT_YAML,
+    // N7 Task 14: „Bearbeiten → Preset-Anwendung rückgängig“.
+    cmd::PRESETS_BATCH_UNDO,
+    // N7 Task 15: „Ansicht → In der Lupe 1:1 prüfen“.
+    cmd::VIEW_LOUPE_1TO1,
 ];
 
 /// Menue „Bibliothek“ (Plan N6 Task 15/20): Kontext Bibliothek.
-const MENU_BIBLIOTHEK: [&str; 3] = [
+const MENU_BIBLIOTHEK: [&str; 4] = [
     cmd::LIBRARY_RESCAN,
     cmd::LIBRARY_REMOVE_SELECTED,
     cmd::LIBRARY_REBUILD_THUMBS,
+    // N7 Task 14: „Bibliothek → Preset auf Auswahl anwenden …“.
+    cmd::PRESETS_BATCH_APPLY,
 ];
 
 /// Bibliotheks-Befehle (Plan N6 Task 14): ohne Menue, Kontext Bibliothek.
@@ -78,6 +89,27 @@ const BIBLIOTHEK: [&str; 16] = [
     cmd::LIBRARY_LABEL_YELLOW,
     cmd::LIBRARY_LABEL_GREEN,
     cmd::LIBRARY_LABEL_BLUE,
+];
+
+/// Lupe (N7 Task 4, Zoom Task 6).
+const LUPE: [&str; 6] = [
+    cmd::LIBRARY_LOUPE_OPEN,
+    cmd::LOUPE_PREV,
+    cmd::LOUPE_NEXT,
+    cmd::LOUPE_CLOSE,
+    cmd::LOUPE_ZOOM_TOGGLE,
+    cmd::LIBRARY_AUTO_ADVANCE,
+];
+
+/// Vergleich (N7 Task 7).
+const VERGLEICH: [&str; 2] = [cmd::LIBRARY_COMPARE_OPEN, cmd::COMPARE_CLOSE];
+
+/// N7 Task 7c: Schaerfe-Overlay (global, immer an).
+const SCHAERFE: [&str; 4] = [
+    cmd::LOUPE_SHARPNESS_CYCLE,
+    cmd::LOUPE_SHARPNESS_SET_OFF,
+    cmd::LOUPE_SHARPNESS_SET_EDGES,
+    cmd::LOUPE_SHARPNESS_SET_HEATMAP,
 ];
 
 /// Die N4-Befehle (Spec „Tastenbelegung“): ID, Titel, Menue.
@@ -119,6 +151,16 @@ fn env(selection: u32, editable: bool) -> CommandEnv {
         mask_counts: [0; 2],
         card: false,
         export: false,
+        surface: Default::default(),
+        loupe_target: false,
+        loupe_can_zoom: false,
+        loupe_1to1: false,
+        pair: false,
+        has_presets: false,
+        catalog: false,
+        loaded_preset: false,
+        batch_apply: false,
+        batch_undo: false,
     }
 }
 
@@ -145,6 +187,9 @@ fn alle_builtins_registriert() {
         .chain(BIBLIOTHEK.iter())
         .chain(MENU_BIBLIOTHEK.iter())
         .chain([cmd::LIBRARY_TOGGLE_XMP_WRITE].iter())
+        .chain(LUPE.iter())
+        .chain(VERGLEICH.iter())
+        .chain(SCHAERFE.iter())
         .copied()
         .collect();
     for id in MENU_BIBLIOTHEK {
@@ -181,6 +226,61 @@ fn alle_builtins_registriert() {
     };
     assert!(!bus.is_enabled(cmd::FILE_EXPORT, &ohne));
     assert!(bus.is_enabled(cmd::FILE_EXPORT, &mit));
+    // Preset-Dialog (N7 Task 12): Editor, nur mit `has_presets`.
+    let p = bus.get(cmd::PRESETS_OPEN).unwrap();
+    assert_eq!(p.context, CommandContext::Editor);
+    assert_eq!(p.menu_path, Some(strings::MENU_PRESETS));
+    assert_eq!(p.title, "Presets verwalten …");
+    let bild = env(1, true);
+    assert!(!bus.is_enabled(cmd::PRESETS_OPEN, &bild));
+    assert!(bus.is_enabled(
+        cmd::PRESETS_OPEN,
+        &CommandEnv {
+            has_presets: true,
+            ..bild
+        }
+    ));
+    // YAML (N7 Task 13): Import global mit Katalog (auch Bibliothek),
+    // Export im Editor mit geladenem Preset.
+    let i = bus.get(cmd::PRESETS_IMPORT_YAML).unwrap();
+    assert_eq!(i.context, CommandContext::Global);
+    assert_eq!(i.menu_path, Some(strings::MENU_PRESETS));
+    assert!(!bus.is_enabled(cmd::PRESETS_IMPORT_YAML, &ohne));
+    let bib = CommandEnv {
+        editor: false,
+        library: true,
+        catalog: true,
+        ..ohne
+    };
+    assert!(bus.is_enabled(cmd::PRESETS_IMPORT_YAML, &bib));
+    let x = bus.get(cmd::PRESETS_EXPORT_YAML).unwrap();
+    assert_eq!(x.context, CommandContext::Editor);
+    assert_eq!(x.menu_path, Some(strings::MENU_PRESETS));
+    let mit_katalog = CommandEnv {
+        catalog: true,
+        ..bild
+    };
+    assert!(!bus.is_enabled(cmd::PRESETS_EXPORT_YAML, &mit_katalog));
+    assert!(bus.is_enabled(
+        cmd::PRESETS_EXPORT_YAML,
+        &CommandEnv {
+            loaded_preset: true,
+            ..mit_katalog
+        }
+    ));
+    assert!(!bus.is_enabled(
+        cmd::PRESETS_EXPORT_YAML,
+        &CommandEnv {
+            loaded_preset: true,
+            catalog: true,
+            ..bib
+        }
+    ));
+    // Schaerfe (N7 Task 7c): global und ohne Bedingung an.
+    for id in SCHAERFE {
+        assert_eq!(bus.get(id).unwrap().context, CommandContext::Global, "{id}");
+        assert!(bus.is_enabled(id, &ohne), "{id}");
+    }
     for id in BIBLIOTHEK {
         let c = bus.get(id).unwrap();
         assert_eq!(c.context, CommandContext::Library, "{id}");
@@ -333,6 +433,8 @@ fn menue_pfade() {
             cmd::GEOMETRY_RESET,
             cmd::MASK_ADD_LINEAR,
             cmd::MASK_ADD_RADIAL,
+            // N7 Task 14.
+            cmd::PRESETS_BATCH_UNDO,
         ]
     );
     // N6: Ansichtswechsel im Menue „Ansicht“ (Spec „Bibliothek ↔ Editor“).
@@ -341,8 +443,16 @@ fn menue_pfade() {
         [
             cmd::VIEW_RESET,
             cmd::VIEW_COMPARE,
+            // N7 Task 15.
+            cmd::VIEW_LOUPE_1TO1,
             cmd::VIEW_LIBRARY,
-            cmd::VIEW_EDITOR
+            cmd::VIEW_EDITOR,
+            // N7 Task 4: „Ansicht → Lupe“.
+            cmd::LIBRARY_LOUPE_OPEN,
+            // N7 Task 7c: „Ansicht → Schärfe-Anzeige“ (Radio).
+            cmd::LOUPE_SHARPNESS_SET_OFF,
+            cmd::LOUPE_SHARPNESS_SET_EDGES,
+            cmd::LOUPE_SHARPNESS_SET_HEATMAP,
         ]
     );
     // N6 Task 15: Menue „Bibliothek“.
@@ -352,7 +462,19 @@ fn menue_pfade() {
             cmd::LIBRARY_RESCAN,
             cmd::LIBRARY_REMOVE_SELECTED,
             cmd::LIBRARY_REBUILD_THUMBS,
-            cmd::LIBRARY_TOGGLE_XMP_WRITE
+            cmd::PRESETS_BATCH_APPLY,
+            cmd::LIBRARY_TOGGLE_XMP_WRITE,
+            // Abschluss-Review R1: Auto-Weiter als Haekchen (Spec
+            // „Tastenbelegung“, Menue-only-Umschalter).
+            cmd::LIBRARY_AUTO_ADVANCE
+        ]
+    );
+    assert_eq!(
+        menu(strings::MENU_PRESETS),
+        [
+            cmd::PRESETS_OPEN,
+            cmd::PRESETS_IMPORT_YAML,
+            cmd::PRESETS_EXPORT_YAML
         ]
     );
     assert!(menu(strings::MENU_PLUGINS).is_empty());
@@ -382,7 +504,29 @@ fn menue_pfade() {
     assert_eq!(titel(cmd::IMPORT_ADD_FOLDER), strings::MENU_FILE_ADD_FOLDER);
     assert_eq!(titel(cmd::IMPORT_CARD), strings::MENU_FILE_IMPORT_CARD);
     assert_eq!(titel(cmd::FILE_EXPORT), strings::MENU_FILE_EXPORT);
-    assert_eq!(im_menue, 22);
+    // N7 Task 4: „Ansicht → Lupe“ dazu, Task 7c die drei Radio-Eintraege
+    // „Ansicht → Schärfe-Anzeige“, Task 12 „Presets → Presets verwalten …“,
+    // Task 13 „Presets → Profil importieren …“ und „Als YAML exportieren …“.
+    assert_eq!(titel(cmd::PRESETS_IMPORT_YAML), "Profil importieren …");
+    assert_eq!(titel(cmd::PRESETS_EXPORT_YAML), "Als YAML exportieren …");
+    // Task 14: „Bearbeiten → Preset-Anwendung rückgängig“ und „Bibliothek →
+    // Preset auf Auswahl anwenden …“.
+    assert_eq!(
+        titel(cmd::PRESETS_BATCH_UNDO),
+        "Preset-Anwendung rückgängig"
+    );
+    assert_eq!(
+        titel(cmd::PRESETS_BATCH_APPLY),
+        "Preset auf Auswahl anwenden …"
+    );
+    // Task 15: „Ansicht → In der Lupe 1:1 prüfen“.
+    assert_eq!(titel(cmd::VIEW_LOUPE_1TO1), "In der Lupe 1:1 prüfen");
+    // Abschluss-Review R1: „Bibliothek → Nach Bewertung automatisch weiter“.
+    assert_eq!(
+        titel(cmd::LIBRARY_AUTO_ADVANCE),
+        "Nach Bewertung automatisch weiter"
+    );
+    assert_eq!(im_menue, 33);
 }
 
 #[test]
@@ -430,6 +574,7 @@ fn menue_folgt_dem_bus() {
     for (e, verlauf) in faelle {
         let modell = MenuModel::new(&bus, &e, verlauf);
         let mut erwartet = Vec::new();
+        let mut gesamt = 0;
         for m in Menu::ALL {
             let ids: Vec<&str> = modell.entries(m).iter().map(|x| x.id).collect();
             let vom_bus: Vec<&str> = bus.menu(m.label()).iter().map(|c| c.id).collect();
@@ -449,10 +594,19 @@ fn menue_folgt_dem_bus() {
                     "{} bei {e:?}/{verlauf:?}",
                     x.id
                 );
-                erwartet.push((x.title, x.enabled));
+                // Eintraege eines Untermenues (Schaerfe-Anzeige, Task 7c)
+                // sind erst nach dem Aufklappen gezeichnet; geprueft wird
+                // der Untermenue-Knopf.
+                match x.submenu {
+                    None => erwartet.push((x.title, x.enabled)),
+                    Some(t) if !erwartet.contains(&(t, true)) => erwartet.push((t, true)),
+                    Some(_) => {}
+                }
+                gesamt += 1;
             }
         }
-        assert_eq!(erwartet.len(), 22);
+        assert_eq!(gesamt, 33);
+        assert_eq!(erwartet.len(), 31);
         // Gezeichnet: genau diese Eintraege mit dieser Freischaltung.
         let mut harness = common::harness_ui(|ui| {
             for m in Menu::ALL {
@@ -561,4 +715,152 @@ fn bibliotheks_kontext_nur_in_bibliothek() {
     assert!(!bus.is_enabled(cmd::VIEW_EDITOR, &env(0, false)));
     assert!(bus.is_enabled(cmd::VIEW_EDITOR, &bibliothek));
     assert_eq!(bus.shortcut_label(cmd::VIEW_LIBRARY).as_deref(), Some("G"));
+}
+
+#[test]
+fn lupen_befehle_nur_mit_ziel_bzw_in_der_lupe() {
+    let bus = CommandBus::builtin();
+    let lupe = bus.get(cmd::LIBRARY_LOUPE_OPEN).unwrap();
+    assert_eq!(lupe.menu_path, Some(strings::MENU_VIEW));
+    assert_eq!(lupe.title, "Lupe");
+    assert_eq!(lupe.context, CommandContext::Library);
+    let basis = CommandEnv {
+        editor: false,
+        library: true,
+        ..env(0, false)
+    };
+    assert!(
+        !bus.is_enabled(cmd::LIBRARY_LOUPE_OPEN, &basis),
+        "leere Liste"
+    );
+    let mit = CommandEnv {
+        loupe_target: true,
+        ..basis
+    };
+    assert!(bus.is_enabled(cmd::LIBRARY_LOUPE_OPEN, &mit));
+    for c in [cmd::LOUPE_PREV, cmd::LOUPE_NEXT, cmd::LOUPE_CLOSE] {
+        assert!(!bus.is_enabled(c, &mit), "{c} ohne Lupe");
+    }
+    let offen = CommandEnv {
+        surface: Overlay::Loupe { zoomed: false },
+        ..mit
+    };
+    assert!(
+        !bus.is_enabled(cmd::LIBRARY_LOUPE_OPEN, &offen),
+        "schon offen"
+    );
+    for c in [cmd::LOUPE_PREV, cmd::LOUPE_NEXT, cmd::LOUPE_CLOSE] {
+        assert!(bus.is_enabled(c, &offen), "{c} in der Lupe");
+    }
+    assert!(bus.is_enabled(cmd::LIBRARY_AUTO_ADVANCE, &env(0, false)));
+    // Zoom (N7 Task 6): nur in der Lupe mit sichtbarem Bild; im Zoom immer
+    // (ausschalten).
+    assert!(!bus.is_enabled(cmd::LOUPE_ZOOM_TOGGLE, &offen), "ohne Bild");
+    let bild = CommandEnv {
+        loupe_can_zoom: true,
+        ..offen
+    };
+    assert!(bus.is_enabled(cmd::LOUPE_ZOOM_TOGGLE, &bild));
+    let gezoomt = CommandEnv {
+        surface: Overlay::Loupe { zoomed: true },
+        ..offen
+    };
+    assert!(bus.is_enabled(cmd::LOUPE_ZOOM_TOGGLE, &gezoomt));
+    let ohne_lupe = CommandEnv {
+        loupe_can_zoom: true,
+        ..mit
+    };
+    assert!(
+        !bus.is_enabled(cmd::LOUPE_ZOOM_TOGGLE, &ohne_lupe),
+        "ohne Lupe"
+    );
+}
+
+#[test]
+fn vergleich_befehle_ohne_menue() {
+    let bus = CommandBus::builtin();
+    let auf = bus.get(cmd::LIBRARY_COMPARE_OPEN).unwrap();
+    assert_eq!(auf.title, "Vergleichen");
+    assert_eq!(auf.menu_path, None);
+    assert_eq!(auf.context, CommandContext::Library);
+    let zu = bus.get(cmd::COMPARE_CLOSE).unwrap();
+    assert_eq!(zu.title, "Vergleich schließen");
+    assert_eq!(zu.context, CommandContext::Global);
+    let bibliothek = CommandEnv {
+        editor: false,
+        library: true,
+        ..env(0, false)
+    };
+    // Ohne Paar an: der Befehl sagt dann an (Taste C).
+    assert!(bus.is_enabled(cmd::LIBRARY_COMPARE_OPEN, &bibliothek));
+    assert!(bus.is_enabled(
+        cmd::LIBRARY_COMPARE_OPEN,
+        &CommandEnv {
+            pair: true,
+            ..bibliothek
+        }
+    ));
+    assert!(
+        !bus.is_enabled(cmd::LIBRARY_COMPARE_OPEN, &env(0, false)),
+        "Editor"
+    );
+    assert!(!bus.is_enabled(cmd::COMPARE_CLOSE, &bibliothek));
+    for ebene in [
+        Overlay::Compare,
+        Overlay::Loupe { zoomed: false },
+        Overlay::Dialog,
+    ] {
+        let e = CommandEnv {
+            surface: ebene,
+            pair: true,
+            ..bibliothek
+        };
+        assert!(!bus.is_enabled(cmd::LIBRARY_COMPARE_OPEN, &e), "{ebene:?}");
+        assert_eq!(
+            bus.is_enabled(cmd::COMPARE_CLOSE, &e),
+            ebene == Overlay::Compare,
+            "{ebene:?}"
+        );
+    }
+}
+
+/// N7 Task 14: Batch-Apply nur mit Freigabe der App (Bibliothek, Auswahl,
+/// Katalog), Rueckgaengig nur mit gueltigem Datensatz (auch im Editor).
+#[test]
+fn batch_befehle_folgen_der_freigabe() {
+    let bus = CommandBus::builtin();
+    let bib = CommandEnv {
+        editor: false,
+        library: true,
+        ..env(2, false)
+    };
+    assert!(!bus.is_enabled(cmd::PRESETS_BATCH_APPLY, &bib));
+    assert!(bus.is_enabled(
+        cmd::PRESETS_BATCH_APPLY,
+        &CommandEnv {
+            batch_apply: true,
+            ..bib
+        }
+    ));
+    assert!(
+        !bus.is_enabled(
+            cmd::PRESETS_BATCH_APPLY,
+            &CommandEnv {
+                batch_apply: true,
+                ..env(1, true)
+            }
+        ),
+        "nicht im Editor"
+    );
+    let a = bus.get(cmd::PRESETS_BATCH_UNDO).unwrap();
+    assert_eq!(a.context, CommandContext::Global);
+    assert_eq!(a.menu_path, Some(strings::MENU_EDIT));
+    assert!(!bus.is_enabled(cmd::PRESETS_BATCH_UNDO, &env(1, true)));
+    assert!(bus.is_enabled(
+        cmd::PRESETS_BATCH_UNDO,
+        &CommandEnv {
+            batch_undo: true,
+            ..env(1, true)
+        }
+    ));
 }

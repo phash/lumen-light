@@ -463,6 +463,8 @@ fn keine_preset_marketplace_export_knoepfe() {
     for id in WERKZEUGE {
         assert!(query_by_test_id(&t.h, id).is_some(), "{id} fehlt");
     }
+    // `editor-presets` gibt es seit N7 Task 12 mit Katalog (hier keiner,
+    // `tests/preset_dialog.rs`); Marketplace und Export nicht.
     for id in ["editor-presets", "editor-marketplace-link", "editor-export"] {
         assert!(
             query_by_test_id(&t.h, id).is_none(),
@@ -491,6 +493,16 @@ fn werkzeugleiste_n4_modell() {
         mask_counts: [linear, radial],
         card: false,
         export: false,
+        surface: Default::default(),
+        loupe_target: false,
+        loupe_can_zoom: false,
+        loupe_1to1: false,
+        pair: false,
+        has_presets: false,
+        catalog: false,
+        loaded_preset: false,
+        batch_apply: false,
+        batch_undo: false,
     };
     let modell = |e: CommandEnv, crop: bool| {
         ToolbarModel::new(

@@ -1,5 +1,6 @@
 //! Thread `lumen-io` (Spec „Threads und Frame-Schleife“): Ordner auflisten,
-//! Begleitdatei lesen und schreiben, strikt der Reihe nach. Die Bilddatei
+//! Begleitdatei lesen und schreiben, YAML-Profile lesen und schreiben (N7),
+//! strikt der Reihe nach. Die Bilddatei
 //! liest `lumen-io` nur fuer liegengebliebene Begleitdateien des Katalogs,
 //! deren Fingerabdruck die App nicht kennt (`IoJob::WritePending`, N6);
 //! sonst liest sie nur `lumen-open`.
@@ -28,6 +29,8 @@ use std::time::SystemTime;
 
 use lumen_catalog::{ImageId, OwnWrites, RenderedThumb};
 use lumen_core::edit_state::ImageEditState;
+use lumen_core::presets::{PresetBody, validate_preset_name};
+use lumen_core::profile_yaml::{ProfileYamlError, parse_profile_yaml};
 use lumen_sidecar::{
     DiskState, Fingerprint, ImageRef, Loaded, Location, SidecarFile, SidecarStore, WriteError,
     Written, rfc3339_utc_millis, to_bytes,
@@ -35,7 +38,11 @@ use lumen_sidecar::{
 use sha2::{Digest, Sha256};
 
 use crate::folder::{FolderList, list_folder};
+use crate::strings;
 use crate::thumb_jobs::RawThumb;
+
+/// Hoechstgroesse einer YAML-Profil-Datei (Spec „YAML“, Web 256 KB).
+pub const MAX_PROFILE_BYTES: u64 = 262_144;
 
 /// Weckruf nach jedem Ergebnis.
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
@@ -74,6 +81,17 @@ pub enum IoJob {
         known: Option<(u64, Fingerprint)>,
         own: Option<Arc<OwnWrites>>,
     },
+    /// Veraltete Begleitdatei (N7 Task 11, `CatalogEvent::SidecarObsolete`):
+    /// die Datei neben dem Foto bzw. die eigene Ausweichdatei loeschen, nur
+    /// wenn ihre SHA-256 gleich `sha256` ist (sonst hat sie inzwischen
+    /// jemand neu geschrieben).
+    /// `on_card`: Karten-Volume, nie neben dem Foto loeschen (A47).
+    DeleteObsolete {
+        id: ImageId,
+        photo: PathBuf,
+        sha256: [u8; 32],
+        on_card: bool,
+    },
     /// Groesse und mtime des Fotos (N6: Fingerabdruck an den Katalog, der
     /// ihn nur zur bekannten Dateiversion uebernimmt).
     Stat {
@@ -88,6 +106,17 @@ pub enum IoJob {
     /// Gerendertes Vorschaubild zu JPEG kodieren (N6 Task 20; Editor bzw.
     /// Hintergrund-Renderer), Ergebnis an `Catalog::store_thumb`.
     EncodeThumb { id: ImageId, raw: RawThumb },
+    /// YAML-Profil atomar schreiben (N7 Task 13, `write_profile`); nie
+    /// unter `card_roots` (A47, geprueft hier statt in `logic()`, weil das
+    /// kanonische Aufloesen auf einem haengenden Laufwerk dauern kann,
+    /// Abschluss-Review Nachlauf app-data 7).
+    WriteProfile {
+        path: PathBuf,
+        text: String,
+        card_roots: Vec<PathBuf>,
+    },
+    /// YAML-Profil begrenzt lesen und pruefen (N7 Task 13, `read_profile`).
+    ReadProfile { path: PathBuf },
     /// Testhaken: Panik im Thread (kein Ergebnis).
     #[doc(hidden)]
     __Panic,
@@ -106,9 +135,10 @@ impl IoJob {
     /// Foto, dessen Begleitdatei ein eiliger Auftrag liest oder schreibt.
     fn sidecar_photo(&self) -> Option<&Path> {
         match self {
-            IoJob::Load { photo, .. } | IoJob::Write { photo, .. } | IoJob::Recheck(photo) => {
-                Some(photo)
-            }
+            IoJob::Load { photo, .. }
+            | IoJob::Write { photo, .. }
+            | IoJob::Recheck(photo)
+            | IoJob::DeleteObsolete { photo, .. } => Some(photo),
             _ => None,
         }
     }
@@ -161,6 +191,28 @@ impl IoJob {
                 id: *id,
                 thumb: None,
             },
+            // Ohne Kartenpruefung: der Ordner wird nicht Startordner
+            // (Abschluss-Review Nachlauf 2 app-data 5).
+            IoJob::WriteProfile { path, .. } => IoResult::ProfileWritten {
+                path: path.clone(),
+                result: Err(profile_write_failed(strings::IO_REASON_OTHER)),
+                dir_checked: false,
+            },
+            IoJob::ReadProfile { path } => IoResult::ProfileRead {
+                path: path.clone(),
+                result: Err(profile_read_failed(strings::IO_REASON_OTHER)),
+            },
+            IoJob::DeleteObsolete {
+                id, photo, sha256, ..
+            } => IoResult::ObsoleteChecked {
+                id: *id,
+                photo: photo.clone(),
+                sha256: *sha256,
+                outcome: ObsoleteOutcome {
+                    deleted: false,
+                    retry: true,
+                },
+            },
             IoJob::__Panic | IoJob::__Stop => return None,
         })
     }
@@ -192,6 +244,13 @@ pub enum IoResult {
         ticket: u64,
         outcome: PendingOutcome,
     },
+    /// `DeleteObsolete` erledigt.
+    ObsoleteChecked {
+        id: ImageId,
+        photo: PathBuf,
+        sha256: [u8; 32],
+        outcome: ObsoleteOutcome,
+    },
     Stat {
         id: ImageId,
         size: u64,
@@ -204,6 +263,32 @@ pub enum IoResult {
         id: ImageId,
         thumb: Option<RenderedThumb>,
     },
+    /// `WriteProfile` erledigt; `Err` = fertiger Text fuer den Nutzer.
+    /// `dir_checked`: der Ordner ist geprueft und liegt nicht auf einer Karte,
+    /// er darf Startordner des naechsten Dialogs werden. `false` bei einem
+    /// Ziel auf einer Karte (abgelehnt, nichts versucht) und beim
+    /// Ersatzergebnis ohne `lumen-io` (nichts geprueft).
+    ProfileWritten {
+        path: PathBuf,
+        result: Result<(), String>,
+        dir_checked: bool,
+    },
+    /// `ReadProfile` erledigt: (getrimmter Name, Body) bzw. fertiger Text.
+    ProfileRead {
+        path: PathBuf,
+        result: Result<(String, PresetBody), String>,
+    },
+}
+
+/// Ergebnis eines `DeleteObsolete`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ObsoleteOutcome {
+    /// Mindestens eine Datei mit dieser SHA-256 geloescht (das offene Bild
+    /// laedt neu).
+    pub deleted: bool,
+    /// Lesen oder Loeschen voruebergehend gescheitert (z. B. Ordner
+    /// schreibgeschuetzt): Vormerkung bleibt, kein `sidecar_delete_done`.
+    pub retry: bool,
 }
 
 /// Ergebnis eines `WritePending`.
@@ -263,6 +348,79 @@ fn foto_signatur(photo: &Path) -> io::Result<(u64, Fingerprint)> {
         n += k as u64;
     }
     Ok((n, Fingerprint(h.finalize().into())))
+}
+
+// ----- YAML-Profile (N7 Task 13) -----
+
+/// Grund eines E/A-Fehlers fuer die Texte unten (mit Umlauten aus
+/// `strings.rs`).
+fn io_reason(e: &io::Error) -> &'static str {
+    use io::ErrorKind as K;
+    match e.kind() {
+        K::NotFound => strings::IO_REASON_NOT_FOUND,
+        K::PermissionDenied => strings::IO_REASON_NO_PERMISSION,
+        K::ReadOnlyFilesystem => strings::IO_REASON_READ_ONLY,
+        K::StorageFull | K::QuotaExceeded => strings::IO_REASON_DISK_FULL,
+        K::IsADirectory | K::InvalidInput => strings::IO_REASON_NOT_A_FILE,
+        // Windows: ERROR_WRITE_PROTECT (19).
+        _ if lumen_sidecar::is_readonly_error(e) => strings::IO_REASON_READ_ONLY,
+        _ => strings::IO_REASON_OTHER,
+    }
+}
+
+/// „Profil konnte nicht gespeichert werden: <Grund>“.
+pub fn profile_write_failed(reason: &str) -> String {
+    format!("{}{reason}", strings::PROFILE_WRITE_FAILED_PREFIX)
+}
+
+/// „Profil konnte nicht gelesen werden: <Grund>“.
+pub fn profile_read_failed(reason: &str) -> String {
+    format!("{}{reason}", strings::PROFILE_READ_FAILED_PREFIX)
+}
+
+/// Liest und prueft ein YAML-Profil (Spec „YAML“, Reihenfolge wie Web):
+/// Groesse per Metadaten vor dem Lesen (> `MAX_PROFILE_BYTES` = Web-Text),
+/// dann hoechstens so viele Byte lesen (waechst die Datei inzwischen, gilt
+/// dasselbe), nicht UTF-8 = „Ungültige YAML-Datei.“, dann
+/// `parse_profile_yaml` (N1-Texte unveraendert) und `validate_preset_name`
+/// (Trim, 1..=80). Fehler kommen als fertiger Text. Liest das Dateisystem,
+/// laeuft daher auf `lumen-io`.
+pub fn read_profile(path: &Path) -> Result<(String, PresetBody), String> {
+    let meta = std::fs::metadata(path).map_err(|e| profile_read_failed(io_reason(&e)))?;
+    if !meta.is_file() {
+        return Err(profile_read_failed(strings::IO_REASON_NOT_A_FILE));
+    }
+    if meta.len() > MAX_PROFILE_BYTES {
+        return Err(strings::PROFILE_TOO_LARGE.to_owned());
+    }
+    let bytes = match lumen_sidecar::read_regular_follow(path, MAX_PROFILE_BYTES) {
+        None => return Err(profile_read_failed(strings::IO_REASON_NOT_FOUND)),
+        Some(Ok((b, _))) => b,
+        Some(Err(e)) if e.kind() == io::ErrorKind::FileTooLarge => {
+            return Err(strings::PROFILE_TOO_LARGE.to_owned());
+        }
+        Some(Err(e)) => return Err(profile_read_failed(io_reason(&e))),
+    };
+    let text = String::from_utf8(bytes).map_err(|_| ProfileYamlError::InvalidYaml.to_string())?;
+    let p = parse_profile_yaml(&text).map_err(|e| e.to_string())?;
+    let name = validate_preset_name(&p.name).map_err(|e| e.to_string())?;
+    Ok((
+        name,
+        PresetBody {
+            adjustments: p.adjustments,
+            masks: p.masks,
+            geometry: p.geometry,
+        },
+    ))
+}
+
+/// Schreibt ein YAML-Profil atomar ueber `lumen_sidecar::write_atomic`
+/// (Temp-Datei im Zielordner, `fsync`, Umbenennen; bei Fehler ist die
+/// Temp-Datei weg und das Ziel unberuehrt). Eine vorhandene Datei ersetzt
+/// es nur, weil der System-Dialog das Ueberschreiben bestaetigt hat.
+pub fn write_profile(path: &Path, text: &str) -> Result<(), String> {
+    lumen_sidecar::write_atomic(path, text.as_bytes(), |_| Ok(()))
+        .map_err(|e| profile_write_failed(io_reason(&e)))
 }
 
 /// Griff auf den Thread. Faellt er, endet der Thread nach dem letzten
@@ -455,9 +613,99 @@ fn ausfuehren(job: IoJob, store: &mut SidecarStore, data_dir: Option<&Path>) -> 
             id,
             thumb: raw.encode(),
         },
+        IoJob::WriteProfile {
+            path,
+            text,
+            card_roots,
+        } => {
+            // Nie auf eine Karte schreiben (A47), auch nicht ueber einen
+            // Symlink: kanonisch verglichen.
+            if lumen_catalog::card::on_card(&path, &card_roots) {
+                return IoResult::ProfileWritten {
+                    path,
+                    result: Err(profile_write_failed(strings::IO_REASON_ON_CARD)),
+                    dir_checked: false,
+                };
+            }
+            let result = write_profile(&path, &text);
+            IoResult::ProfileWritten {
+                path,
+                result,
+                dir_checked: true,
+            }
+        }
+        IoJob::ReadProfile { path } => {
+            let result = read_profile(&path);
+            IoResult::ProfileRead { path, result }
+        }
+        IoJob::DeleteObsolete {
+            id,
+            photo,
+            sha256,
+            on_card,
+        } => {
+            let outcome = loesche_veraltete(&photo, &sha256, on_card, data_dir);
+            IoResult::ObsoleteChecked {
+                id,
+                photo,
+                sha256,
+                outcome,
+            }
+        }
         IoJob::__Panic => panic!("lumen-io: Testhaken-Panik"),
         IoJob::__Stop => unreachable!("__Stop wird in der Schleife behandelt"),
     }
+}
+
+/// Begleitdatei(en) von `photo` mit genau dieser SHA-256 loeschen (neben
+/// dem Foto, ausser auf einer Karte (A47), und die eigene Ausweichdatei).
+/// Eine andere Datei (neu geschrieben, fremd) bleibt unberuehrt. Zwischen
+/// Lesen und `remove_file` liegt ein enges Fenster: eine genau dann fremd
+/// neu geschriebene Datei wuerde geloescht (bekannt, Review Task 11).
+fn loesche_veraltete(
+    photo: &Path,
+    sha256: &[u8; 32],
+    on_card: bool,
+    data_dir: Option<&Path>,
+) -> ObsoleteOutcome {
+    let mut ziele = Vec::new();
+    if !on_card {
+        ziele.push(lumen_sidecar::beside_path(photo));
+    }
+    if let (Some(dir), Ok(kanonisch)) = (data_dir, std::fs::canonicalize(photo)) {
+        ziele.push(lumen_sidecar::fallback_path(&kanonisch, dir));
+    }
+    let mut out = ObsoleteOutcome::default();
+    for p in ziele {
+        let bytes = match lumen_sidecar::read_regular(&p, lumen_sidecar::MAX_SIDECAR_BYTES) {
+            None => continue,
+            Some(Ok((b, _))) => b,
+            // Keine regulaere Datei (Symlink, Ordner) oder zu gross: dauerhaft
+            // nicht die eigene Batch-Datei, nichts zu loeschen (Fix-Runde 2).
+            Some(Err(e)) if dauerhaft_fremd(&e) => continue,
+            Some(Err(_)) => {
+                out.retry = true;
+                continue;
+            }
+        };
+        let sha: [u8; 32] = Sha256::digest(&bytes).into();
+        if sha != *sha256 {
+            continue;
+        }
+        match std::fs::remove_file(&p) {
+            Ok(()) => out.deleted = true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => out.retry = true,
+        }
+    }
+    out
+}
+
+/// Lesefehler, die sich nicht von selbst geben: an diesem Pfad liegt keine
+/// von Lumen geschriebene Begleitdatei.
+fn dauerhaft_fremd(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::FileTooLarge)
 }
 
 /// Einen Auftrag hinter `catch_unwind` ausfuehren und das Ergebnis

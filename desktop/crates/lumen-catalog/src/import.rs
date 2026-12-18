@@ -1339,11 +1339,14 @@ pub(crate) fn pending_meta(
 }
 
 /// Ergebnisse aus Phase 2 in einer Transaktion; liefert die geaenderten IDs.
-/// Fehlt eine Zeile (Ordner entfernt), wird das Ergebnis verworfen.
+/// Fehlt eine Zeile (Ordner entfernt), wird das Ergebnis verworfen. Bilder,
+/// deren Begleitdatei zum Loeschen vorgemerkt ist, kommen nach `locked`
+/// (`sidecar_sync::apply`).
 pub(crate) fn store_meta(
     conn: &Connection,
     outcomes: &[MetaOutcome],
     now: i64,
+    locked: &mut Vec<ImageId>,
 ) -> rusqlite::Result<Vec<ImageId>> {
     let tx = conn.unchecked_transaction()?;
     let mut changed = Vec::new();
@@ -1390,7 +1393,7 @@ pub(crate) fn store_meta(
                         st.execute(params![m.id.0, k, v])?;
                     }
                 }
-                sidecar_sync::apply(&tx, m.id, &m.sidecar, false, now)?;
+                sidecar_sync::apply(&tx, m.id, &m.sidecar, false, now, locked)?;
                 // XMP beim Import: nur Felder mit Katalog-Standardwert; schon
                 // von Lumen geaenderte Bilder: letzte Aenderung gewinnt.
                 if let Some(x) = &m.xmp {

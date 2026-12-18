@@ -206,6 +206,9 @@ fn ausgeben(
     out: &mut dyn ImageSink,
 ) -> Result<RawMeta, RawError> {
     let mem = handle.make_mem_image()?;
+    // Arbeitsbild vor dem Ausgabepuffer freigeben: Spitze des vollen Decodes
+    // ohne eine 4 x 16-bit-Kopie (Z6III: 195 MB weniger).
+    handle.free_image();
 
     if mem.kind() != sys::LIBRAW_IMAGE_BITMAP || mem.colors() != 3 || mem.bits() != 16 {
         return Err(RawError::Corrupt {

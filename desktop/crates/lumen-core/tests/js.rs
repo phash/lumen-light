@@ -65,3 +65,18 @@ fn zahl_als_text_wie_js() {
         assert_eq!(js::fmt_number(x), c.output.as_str().unwrap(), "{}", c.name);
     }
 }
+
+#[test]
+fn trim_wie_js() {
+    // `String.prototype.trim`: U+FEFF ist Leerraum, U+0085 nicht.
+    assert_eq!(js::trim("\u{feff} a \u{3000}\u{2028}"), "a");
+    assert_eq!(js::trim("\u{85}a"), "\u{85}a");
+    assert_eq!(js::trim("\u{feff}"), "");
+    assert!(js::is_space('\u{feff}') && !js::is_space('\u{85}'));
+    for c in [
+        '\t', '\n', '\u{b}', '\u{c}', '\r', ' ', '\u{a0}', '\u{1680}', '\u{200a}',
+    ] {
+        assert!(js::is_space(c), "{c:?}");
+    }
+    assert!(!js::is_space('\u{200b}') && !js::is_space('\u{180e}'));
+}

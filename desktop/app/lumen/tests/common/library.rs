@@ -323,6 +323,14 @@ impl L {
         a.label().or_else(|| a.value()).unwrap_or_default()
     }
 
+    /// Wert (AccessKit `value`) des Knotens, z. B. Inhalt eines Textfelds.
+    pub fn wert(&self, id: &str) -> String {
+        by_test_id(&self.h, id)
+            .accesskit_node()
+            .value()
+            .unwrap_or_default()
+    }
+
     /// Namen bzw. Werte aller Knoten unter dem Knoten mit dieser Test-ID.
     pub fn texte_in(&self, id: &str) -> Vec<String> {
         by_test_id(&self.h, id)
@@ -520,5 +528,114 @@ impl L {
     /// Gibt es einen Knoten mit genau diesem Namen?
     pub fn hat_text(&self, t: &str) -> bool {
         self.h.query_all_by_label(t).next().is_some()
+    }
+}
+
+// ----- Editor mit echten Bildern (N7 Task 12) -----
+
+/// Kleines echtes JPEG (40 x 30, Verlauf).
+pub fn jpeg(path: &std::path::Path) {
+    let img = image::RgbImage::from_fn(40, 30, |x, y| {
+        image::Rgb([(x * 6) as u8, (y * 8) as u8, ((x + y) * 3) as u8])
+    });
+    img.save_with_format(path, image::ImageFormat::Jpeg)
+        .unwrap();
+}
+
+/// Bibliothek mit `n` echten JPEGs `b<id>.jpg` in `dir`; `f` passt jede
+/// Zeile an.
+pub fn echte_bibliothek(dir: &super::TempDir, n: i64, f: impl Fn(&mut ImageRow)) -> L {
+    echte_bibliothek_mit(dir, n, f, Box::new(|_| {}))
+}
+
+/// Wie `echte_bibliothek`, mit Haken auf die Abhaengigkeiten (z. B.
+/// Dateidialog, N7 Task 13).
+pub fn echte_bibliothek_mit(
+    dir: &super::TempDir,
+    n: i64,
+    f: impl Fn(&mut ImageRow),
+    deps: DepsHook,
+) -> L {
+    let zeilen: HashMap<i64, ImageRow> = (1..=n)
+        .map(|id| {
+            let mut r = zeile(id);
+            r.path = dir.join(format!("b{id}.jpg"));
+            jpeg(&r.path);
+            f(&mut r);
+            (id, r)
+        })
+        .collect();
+    bibliothek_ids(
+        (1..=n).map(ImageId).collect(),
+        Aufbau {
+            zeilen,
+            deps,
+            ..Aufbau::default()
+        },
+    )
+}
+
+impl L {
+    /// Bild `id` im Editor oeffnen (Katalog ohne Stand) und warten, bis es
+    /// bearbeitbar ist.
+    pub fn oeffne_editor(&mut self, id: i64) {
+        self.oeffne_editor_bis(id, lumen::session::Stage::Editable);
+    }
+
+    /// Wie `oeffne_editor`, wartet aber nur bis zur Stufe `stufe` (z. B.
+    /// `Preview` mit angehaltenem Decoder).
+    pub fn oeffne_editor_bis(&mut self, id: i64, stufe: lumen::session::Stage) {
+        self.app().open_catalog_image(ImageId(id));
+        self.laufen(1);
+        let req = self
+            .fake
+            .calls()
+            .iter()
+            .rev()
+            .find_map(|c| match c {
+                Call::LoadEdit(i, r) if *i == ImageId(id) => Some(*r),
+                _ => None,
+            })
+            .expect("kein load_edit");
+        self.fake.push(CatalogEvent::Edit {
+            req,
+            id: ImageId(id),
+            state: None,
+            revision: 0,
+            sidecar: None,
+        });
+        self.laufen(1);
+        self.warte(&format!("Bild {id} {stufe:?}"), |l| {
+            l.a().session().and_then(|s| s.image_id) == Some(ImageId(id)) && l.a().stage() == stufe
+        });
+    }
+
+    /// Letzte `list_presets`-Anfrage beantworten.
+    pub fn antworte_presets(&mut self, presets: Vec<lumen_catalog::PresetRow>) {
+        let req = self
+            .fake
+            .calls()
+            .iter()
+            .rev()
+            .find_map(|c| match c {
+                Call::ListPresets(r) => Some(*r),
+                _ => None,
+            })
+            .expect("keine Preset-Abfrage");
+        self.fake.push(CatalogEvent::PresetsListed { req, presets });
+        self.laufen(2);
+    }
+
+    /// Preset-Dialog per `P` oeffnen (leere Liste) und das Namensfeld
+    /// `preset-save-name` fokussieren (echtes Textfeld, Task 12).
+    pub fn preset_namensfeld(&mut self) {
+        self.taste(Key::P, Modifiers::NONE);
+        self.antworte_presets(Vec::new());
+        self.klick_id(lumen::ui::ids::PRESET_SAVE_NAME);
+        assert_eq!(
+            self.fokus_id().as_deref(),
+            Some(lumen::ui::ids::PRESET_SAVE_NAME)
+        );
+        assert!(self.h.ctx.text_edit_focused(), "Namensfeld fokussiert");
     }
 }

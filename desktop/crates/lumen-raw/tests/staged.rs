@@ -1028,3 +1028,24 @@ fn riesen_dng_vor_unpack_abgelehnt() {
     assert!(r.is_ok(), "{:?}", r.err());
     assert_eq!(__unpacks_on_this_thread(), vorher + 1);
 }
+
+/// Ruling B (N7 Task 16 Fix-Runde 2): nach jedem vollen Decode gibt der
+/// Worker freien Speicher zurueck (`lumen_raw::alloc::trim`), auch ohne
+/// Fixtures pruefbar (JPEG).
+#[test]
+fn voller_decode_gibt_speicher_zurueck() {
+    let path = temp_jpeg("trim.jpg");
+    let vorher = lumen_raw::alloc::trims();
+    let open = open_staged(path.clone(), OpenOptions::default(), registry());
+    let arten_ = arten(&alle(&open));
+    let _ = std::fs::remove_file(&path);
+    assert!(arten_.contains(&"Full"), "{arten_:?}");
+    assert!(lumen_raw::alloc::trims() > vorher, "trim nach dem Decode");
+}
+
+/// Ruling B: die feste mmap-Schwelle wird angenommen (App und Bench rufen
+/// `configure` als erstes in `main`).
+#[test]
+fn allokator_konfiguration_wird_angenommen() {
+    assert!(lumen_raw::alloc::configure());
+}

@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 use lumen_core::edit_state::ImageEditState;
 use lumen_core::library::meta::ImageMetaPatch;
+use lumen_core::presets::PresetBody;
+use lumen_core::profile_groups::GroupSet;
 use lumen_core::sched::CpuBudget;
 use lumen_sidecar::DiskState;
 use rusqlite::ErrorCode;
@@ -19,6 +21,7 @@ use crate::Notify;
 use crate::card::{CARD_ROOTS_ENV, CardId, card_roots_override};
 use crate::card_import::{CardImportPlan, CardReadStats, free_bytes};
 use crate::db::CatalogPaths;
+use crate::edits::EditVersion;
 use crate::events::{CatalogEvent, Sink};
 use crate::hooks::HookRegistry;
 use crate::ids::{FolderId, ImageId, JobId};
@@ -26,6 +29,7 @@ use crate::import::Target;
 use crate::jobs::{JobKind, Jobs};
 use crate::own_writes::OwnWrites;
 use crate::pending::ReconcileReason;
+use crate::presets::{PresetId, PresetOrigin};
 use crate::query::LibraryQuery;
 use crate::reader::{Reader, ReaderCmd};
 use crate::sidecar_sync::SidecarTask;
@@ -185,15 +189,23 @@ impl Catalog {
         }
     }
 
-    fn send(&self, c: CatalogCmd) {
-        // Writer beendet: Auftrag verfaellt (nur nach shutdown/Panik).
-        let _ = self.cmd.send(c);
+    /// `false`: Writer beendet, der Auftrag verfaellt (nur nach
+    /// shutdown/Panik); es kommt keine Antwort.
+    fn send(&self, c: CatalogCmd) -> bool {
+        self.cmd.send(c).is_ok()
     }
 
     /// Bearbeitung laden → `CatalogEvent::Edit` (ueber den Writer: sieht
     /// jedes vorher abgeschickte `upsert_edit`).
     pub fn load_edit(&self, id: ImageId, req: u64) {
         self.send(CatalogCmd::LoadEdit { id, req });
+    }
+
+    /// Bearbeitung lesen → `CatalogEvent::EditRead` (N7 Lupe, Ruling
+    /// Preflight C-B1): auf `lumen-catalog-read`, wartet nie hinter Import
+    /// oder Stapel auf dem Writer.
+    pub fn read_edit(&self, id: ImageId, req: u64) {
+        let _ = self.read.send(ReaderCmd::ReadEdit { id, req });
     }
 
     /// Nur nach `OpenFailed(Corrupt)` bzw. `Corrupt`: Sicherung einsetzen
@@ -223,14 +235,65 @@ impl Catalog {
         self.send(CatalogCmd::SetMeta { ids, patch, req });
     }
 
-    /// Bearbeitung speichern → `EditStored` + `ImagesChanged`, sonst `Error`.
-    pub fn upsert_edit(&self, id: ImageId, state: &ImageEditState, at_ms: i64, req: u64) {
+    /// Bearbeitung speichern (N7: nur bei passender erwarteter Revision,
+    /// `None` = es darf noch keine Zeile geben) → `EditStored` +
+    /// `ImagesChanged`, bei falscher Revision `EditConflict` (nichts
+    /// geschrieben), sonst `Error`.
+    pub fn upsert_edit(
+        &self,
+        id: ImageId,
+        state: &ImageEditState,
+        at_ms: i64,
+        expected_revision: Option<i64>,
+        req: u64,
+    ) {
         self.send(CatalogCmd::UpsertEdit {
             id,
             state: Box::new(state.clone()),
             at_ms,
+            expected: expected_revision,
             req,
         });
+    }
+
+    /// Presets lesen (N7, `lumen-catalog-read`) → `PresetsListed` bzw.
+    /// `PresetFailed`.
+    pub fn list_presets(&self, req: u64) {
+        let _ = self.read.send(ReaderCmd::ListPresets { req });
+    }
+
+    /// Preset anlegen (Name wird getrimmt) → `PresetCreated` bzw.
+    /// `PresetFailed` (`NameTaken`, …). `false`: Writer beendet, keine
+    /// Antwort (N7 Task 13).
+    pub fn create_preset(
+        &self,
+        name: String,
+        body: PresetBody,
+        origin: PresetOrigin,
+        req: u64,
+    ) -> bool {
+        self.send(CatalogCmd::CreatePreset {
+            name,
+            body: Box::new(body),
+            origin,
+            req,
+        })
+    }
+
+    /// Body ersetzen (Name, Herkunft, `builtin_key` bleiben) →
+    /// `PresetChanged` bzw. `PresetFailed`; `false` wie `create_preset`.
+    pub fn replace_preset_body(&self, id: PresetId, body: PresetBody, req: u64) -> bool {
+        self.send(CatalogCmd::ReplacePresetBody {
+            id,
+            body: Box::new(body),
+            req,
+        })
+    }
+
+    /// Preset loeschen (Default: Tombstone) → `PresetDeleted` bzw.
+    /// `PresetFailed`; `false` wie `create_preset`.
+    pub fn delete_preset(&self, id: PresetId, req: u64) -> bool {
+        self.send(CatalogCmd::DeletePreset { id, req })
     }
 
     /// Nur aus dem Katalog (O2 = a) → `MetaDone`, `ImagesRemoved`, `Folders`.
@@ -296,7 +359,15 @@ impl Catalog {
     /// (ohne Warten; vor der ersten Volume-Liste nur Pfadliste und Karten).
     /// Loest Pfade kanonisch auf (Dateizugriffe): nicht aus `ui()` rufen.
     pub fn target_on_card(&self, path: &std::path::Path) -> bool {
-        let roots = self.jobs.guard_roots().unwrap_or_else(|| {
+        crate::card::on_card(path, &self.card_guard_roots())
+    }
+
+    /// Wurzeln, unter denen Lumen nie schreibt (A47), ohne Dateizugriff:
+    /// wer pruefen will, ruft `card::on_card(pfad, &wurzeln)` auf einem
+    /// Hilfs-Thread (YAML-Export auf `lumen-io`, Abschluss-Review Nachlauf
+    /// app-data 7). Gleicher Stand wie `target_on_card`.
+    pub fn card_guard_roots(&self) -> Vec<std::path::PathBuf> {
+        self.jobs.guard_roots().unwrap_or_else(|| {
             let over = self
                 .jobs
                 .card_override
@@ -310,8 +381,7 @@ impl Catalog {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
             crate::card::guard_roots(over.as_deref(), &cards, &[])
-        });
-        crate::card::on_card(path, &roots)
+        })
     }
 
     /// Ordner in den Katalog aufnehmen (Referenz-Import, drei Phasen) →
@@ -383,10 +453,68 @@ impl Catalog {
         self.send(CatalogCmd::Reconcile(reason));
     }
 
-    /// Die App hat die Begleitdatei geschrieben (`lumen-io`): Signatur und
-    /// `savedAt` merken, Neuversuch erledigt.
-    pub fn sidecar_written(&self, id: ImageId, sig: DiskState, saved_at: String) {
-        self.send(CatalogCmd::SidecarWritten { id, sig, saved_at });
+    /// Die App hat die Begleitdatei des Standes `version` (Revision und
+    /// `edit_hash`) geschrieben (`lumen-io`). Ruling 10: passen Revision und
+    /// Hash, Signatur und `savedAt` merken, Neuversuch erledigt, beim
+    /// Rueckgaengig-Datensatz die SHA-256 merken (`new_sidecar_sha256`).
+    /// Sonst (Zeile weg, neuere Revision oder anderer Stand mit derselben
+    /// Revision nach geloeschter Zeile, Abschluss-Review R2 catalog 1) nichts
+    /// stempeln, bei vorhandener Zeile neuen Neuversuch anlegen, das Loeschen
+    /// der Datei dauerhaft vormerken und `SidecarObsolete` melden.
+    pub fn sidecar_written(
+        &self,
+        id: ImageId,
+        version: EditVersion,
+        sig: DiskState,
+        saved_at: String,
+    ) {
+        self.send(CatalogCmd::SidecarWritten {
+            id,
+            version,
+            sig,
+            saved_at,
+        });
+    }
+
+    /// Die App hat eine veraltete Begleitdatei (`SidecarObsolete`)
+    /// behandelt: geloescht oder sie hat nicht mehr diese SHA-256. Die
+    /// vorgemerkte Loeschung mit genau dieser SHA-256 entfaellt.
+    pub fn sidecar_delete_done(&self, id: ImageId, sha256: [u8; 32]) {
+        self.send(CatalogCmd::SidecarDeleteDone { id, sha256 });
+    }
+
+    /// Preset `preset` mit den Gruppen `groups` auf `ids` anwenden (Spec
+    /// „Batch-Apply“, eine Transaktion, alles oder nichts) →
+    /// `BatchApplied` + `ImagesChanged(ids)` + ggf. `PendingWrites`, sonst
+    /// `BatchFailed` (nichts geschrieben). `false`: Writer beendet, keine
+    /// Antwort (Abschluss-Review Nachlauf app-data 6, wie `create_preset`).
+    pub fn apply_batch(
+        &self,
+        ids: Vec<ImageId>,
+        preset: PresetId,
+        groups: GroupSet,
+        req: u64,
+    ) -> bool {
+        self.send(CatalogCmd::ApplyBatch {
+            ids,
+            preset,
+            groups,
+            req,
+        })
+    }
+
+    /// Gibt es eine rueckgaengig zu machende Anwendung? →
+    /// `BatchUndoStatus` (ein ungueltiger Datensatz wird dabei geloescht,
+    /// Ruling 19; ueber den Writer). `false` wie `apply_batch`.
+    pub fn batch_undo_status(&self, req: u64) -> bool {
+        self.send(CatalogCmd::BatchUndoStatus { req })
+    }
+
+    /// Letzte Anwendung zuruecknehmen → `BatchUndone` + `ImagesChanged` +
+    /// ggf. `PendingWrites`/`SidecarObsolete`, sonst `BatchUndoFailed`.
+    /// `false` wie `apply_batch`.
+    pub fn undo_batch(&self, req: u64) -> bool {
+        self.send(CatalogCmd::UndoBatch { req })
     }
 
     /// Die App konnte die Begleitdatei nicht schreiben (ausser „neuere

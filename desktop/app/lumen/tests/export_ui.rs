@@ -296,7 +296,7 @@ fn offenes_bild_live_katalog_erst_nach_flush() {
     let calls = m.l.fake.calls();
     let upsert = calls[vorher..]
         .iter()
-        .position(|c| matches!(c, Call::UpsertEdit(i, _) if *i == ImageId(1)))
+        .position(|c| matches!(c, Call::UpsertEdit(i, ..) if *i == ImageId(1)))
         .map(|p| p + vorher)
         .expect("Autosave beim Bestaetigen im Katalog");
     let laden = calls[vorher..]
@@ -537,6 +537,47 @@ fn wechsel_vor_vollbild_exportiert_stand_im_speicher() {
     );
 }
 
+/// Abschluss-Review R2 app-data 3: scheitert das Neu-Dekodieren des
+/// abgegebenen Vollbilds (Datei weg), meldet der Editor es, und ein Export
+/// des offenen Bildes laeuft ueber die Datei mit dem Stand im Speicher,
+/// statt ohne Meldung zu warten.
+#[test]
+fn neu_decode_gescheitert_export_ueber_datei() {
+    let d = TempDir::new("r2-refill-fehler");
+    let mut m = mit(1, echte_zeilen(d.path(), &[1]), None);
+    im_editor(&mut m.l, 1);
+    m.l.warte("Vollbild", |l| {
+        l.a().session().is_some_and(|s| s.full_available)
+    });
+    m.l.app().set_adjustment(AdjustmentKey::Exposure, 0.4);
+    m.l.laufen(1);
+    // Vollbild abgegeben (wie nach der Lupe), die Datei ist inzwischen weg.
+    std::fs::remove_file(d.path().join("b1.jpg")).unwrap();
+    m.l.app().__reload_full();
+    strg_e(&mut m.l);
+    m.l.klick_id(ids::EXPORT_CONFIRM);
+    m.l.laufen(1);
+    m.l.warte("Neu-Decode gescheitert", |l| {
+        l.a().session().is_some_and(|s| s.full_lost)
+    });
+    m.l.laufen(1);
+    assert!(
+        m.l.text(ids::EDITOR_ERROR)
+            .starts_with(strings::ERR_FULL_RELOAD_PREFIX),
+        "{}",
+        m.l.text(ids::EDITOR_ERROR)
+    );
+    m.l.warte("gestartet", |l| l.a().export_waiting() == 0);
+    let s = m.export.0.lock().unwrap();
+    let item = &s.items[0][0];
+    assert_eq!(item.path, d.path().join("b1.jpg"));
+    assert!(item.live.is_none(), "kein Vollbild im Speicher");
+    assert_eq!(
+        item.state.as_ref().expect("Stand").adjustments.exposure,
+        0.4
+    );
+}
+
 // ----- Jobleiste, Ende, Beenden -----
 
 #[test]
@@ -674,6 +715,10 @@ fn hinweis_begleitdatei_defekt() {
             .count(),
         0
     );
+    // Esc schliesst die Liste (Esc-Stapel, Task 8).
+    m.l.taste(Key::Escape, Modifiers::NONE);
+    assert_eq!(m.l.a().export_result_open(), None);
+    assert!(!m.l.gibt(ids::EXPORT_ERRORS));
 }
 
 #[test]
@@ -1076,4 +1121,46 @@ fn export_zeilen_fehler_wiederholt() {
             assert_eq!(n, 3, "nach drei Fehlern nicht mehr gefragt");
         }
     }
+}
+
+// ----- N7 Task 11 (R2 aus Task 10) -----
+
+/// Export eines weggeblaetterten Katalogbildes, dessen eigener Stand noch
+/// unbestaetigt liegt (Writer-Fehler): exportiert wird dieser Stand, nicht
+/// die (aeltere) Antwort von `load_edit`, genau wie der Editor beim
+/// erneuten Oeffnen.
+#[test]
+fn export_nimmt_eigenen_unbestaetigten_stand() {
+    let d = TempDir::new("t11-export-eigen");
+    let mut m = mit(3, echte_zeilen(d.path(), &[1, 2, 3]), None);
+    m.l.fake.set_fail_edits(true);
+    im_editor(&mut m.l, 1);
+    m.l.app().set_adjustment(AdjustmentKey::Exposure, 0.7);
+    m.l.laufen(1);
+    // Wechsel schreibt die Datei; `upsert_edit` scheitert, der Stand bleibt
+    // liegen.
+    m.l.app().open_catalog_image(ImageId(2));
+    m.l.laufen(1);
+    antworte_edit(&mut m.l, 2);
+    m.l.warte("Bild 2 bearbeitbar", |l| {
+        l.a().session().and_then(|s| s.image_id) == Some(ImageId(2))
+            && l.a().stage() == Stage::Editable
+    });
+    m.l.warte("upsert 1 gescheitert", |l| {
+        l.a().edit_counters().failures == 1
+    });
+    m.l.app().dispatch(cmd::VIEW_LIBRARY);
+    m.l.laufen(2);
+    auswahl_leeren(&mut m.l);
+    waehle(&mut m.l, &[1]);
+    strg_e(&mut m.l);
+    m.l.klick_id(ids::EXPORT_CONFIRM);
+    m.l.laufen(1);
+    antworte_edit(&mut m.l, 1);
+    m.l.laufen(1);
+    assert_eq!(gestartet(&m.export).len(), 1);
+    let s = m.export.0.lock().unwrap();
+    let item = &s.items[0][0];
+    let (state, _) = item.catalog.as_ref().expect("eigener Stand");
+    assert_eq!(state.adjustments.exposure, 0.7);
 }

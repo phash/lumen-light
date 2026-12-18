@@ -68,6 +68,9 @@ const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 pub struct FrameOut {
     /// CPU `raw_input_hook` + `logic()` + `ui()` + `tessellate`.
     pub cpu: Duration,
+    /// Anteile von `cpu`: `logic()`, `ui()`, `tessellate` (Diagnose
+    /// `ui_cpu`, Optimierungsrunde N7 Task 16).
+    pub cpu_parts: [Duration; 3],
     pub accesskit: Option<egui::accesskit::TreeUpdate>,
     /// Die App hat `ViewportCommand::Close` gesendet.
     pub close: bool,
@@ -82,6 +85,8 @@ pub struct Offscreen {
     ctx: egui::Context,
     frame: eframe::Frame,
     start: Instant,
+    /// Eingabe fuer den naechsten Frame (N7 Task 16: Ziehen im Zoom).
+    events: Vec<egui::Event>,
 }
 
 impl Offscreen {
@@ -117,6 +122,7 @@ impl Offscreen {
             ctx: egui::Context::default(),
             frame: eframe::Frame::_new_kittest(),
             start: Instant::now(),
+            events: Vec::new(),
         }
     }
 
@@ -127,6 +133,16 @@ impl Offscreen {
     /// Renderer der App auf diesem Geraet und diesem egui-Renderer.
     pub fn renderer(&self) -> WgpuRenderer {
         WgpuRenderer::new(Arc::clone(&self.gpu), Arc::clone(&self.egui))
+    }
+
+    /// Eingabe-Ereignisse fuer den naechsten Frame.
+    pub fn push_events(&mut self, ev: impl IntoIterator<Item = egui::Event>) {
+        self.events.extend(ev);
+    }
+
+    /// Geraet der Offscreen-Ausgabe.
+    pub fn gpu(&self) -> &Arc<Gpu> {
+        &self.gpu
     }
 
     /// `CreationContext` ohne Fenster (wie egui_kittest).
@@ -143,18 +159,27 @@ impl Offscreen {
             time: Some(self.start.elapsed().as_secs_f64()),
             predicted_dt: FRAME.as_secs_f32(),
             focused: true,
+            events: std::mem::take(&mut self.events),
             ..Default::default()
         };
         let ctx = self.ctx.clone();
         let frame = &mut self.frame;
         let t0 = Instant::now();
         app.raw_input_hook(&ctx, &mut raw);
+        let mut t_logic = Duration::ZERO;
+        let mut t_ui = Duration::ZERO;
         let mut out = ctx.run_ui(raw, |ui| {
+            let t = Instant::now();
             app.logic(ui.ctx(), frame);
+            t_logic += t.elapsed();
+            let t = Instant::now();
             app.ui(ui, frame);
+            t_ui += t.elapsed();
         });
+        let t = Instant::now();
         let shapes = std::mem::take(&mut out.shapes);
         let prims = ctx.tessellate(shapes, out.pixels_per_point);
+        let t_tess = t.elapsed();
         let cpu = t0.elapsed();
 
         let gpu = &self.gpu;
@@ -208,6 +233,7 @@ impl Offscreen {
             .is_some_and(|v| v.commands.contains(&ViewportCommand::Close));
         Ok(FrameOut {
             cpu,
+            cpu_parts: [t_logic, t_ui, t_tess],
             accesskit: out.platform_output.accesskit_update.take(),
             close,
         })
@@ -432,6 +458,7 @@ fn messen(diag: &LibraryDiag, main_start: Instant) -> Result<LibraryDiagJson, St
         reveal: None,
         thumbs: Some(thumbs),
         export: None,
+        loupe_open: None,
     };
     let cc = off.creation_context();
     let app = LumenApp::new(&cc, deps);

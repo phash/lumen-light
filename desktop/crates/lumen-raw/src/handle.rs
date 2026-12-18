@@ -98,6 +98,16 @@ impl<'a> Handle<'a> {
         self.check(code, "dcraw_process")
     }
 
+    /// Gibt LibRaws Arbeitsbild (`image`, 4 x 16 bit je Pixel) frei; nach
+    /// `make_mem_image` braucht es niemand mehr (Optimierungsrunde N7 Task 16:
+    /// die Kopie in den Ausgabepuffer lief sonst mit Arbeitsbild, LibRaw-
+    /// Ausgabe und Ziel gleichzeitig).
+    pub(crate) fn free_image(&mut self) {
+        // SAFETY: gueltiges Handle; LibRaw setzt `image` danach auf NULL,
+        // `libraw_close` gibt es nicht doppelt frei.
+        unsafe { sys::libraw_free_image(self.ptr.as_ptr()) };
+    }
+
     pub(crate) fn make_mem_image(&mut self) -> Result<MemImage, RawError> {
         let mut code: c_int = 0;
         // SAFETY: gueltiges Handle nach dcraw_process; code ist ein gueltiger Zeiger.

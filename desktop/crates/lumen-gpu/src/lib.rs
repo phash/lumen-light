@@ -33,6 +33,16 @@
 //! Bypass).
 //! Seit N8 Task 6 rendert `ExportRenderer` (`export`) ganze Bilder in
 //! Kacheln mit Quellfenster und 16-bit-Readback ueber den `GpuScheduler`.
+//! Seit N7 Task 2 gibt `Developer::evict_source` die Entrauschen- und
+//! Detail-Cache-Eintraege einer Quelle frei (Lupe im Zoom); die
+//! quellunabhaengige Masken-Wirkung bleibt.
+//! Seit N7 Task 7a misst `sharpness::measure` (CPU, rein) auf dem vollen
+//! Decode Kanten und Heatmap fuer das Schaerfe-Overlay der Lupe;
+//! `measure_tile` liefert die Kantenmaske einer Zoom-Kachel.
+//! Seit N7 Task 7b zeichnet `Developer::render_sharpness_overlay` (Pass
+//! `sharpness-overlay`, `shaders/sharpness_overlay.wgsl`) die Messung aus
+//! `SharpnessTextures` als Kanten oder Heatmap mit der Develop-Geometrie;
+//! die Linsenabbildung `lens_uv` liegt dafuer in `shared.wgsl`.
 
 pub mod adapter;
 pub mod denoise;
@@ -52,6 +62,8 @@ mod pipeline;
 mod readback;
 pub mod sched;
 pub mod shader;
+pub mod sharpness;
+mod sharpness_overlay;
 pub mod thumb;
 mod timer;
 mod variant;
@@ -62,12 +74,15 @@ pub use denoise::{
     estimate_noise, starlet_guide_factors, starlet_noise_factors,
 };
 pub use detail::{DETAIL_BORDER, DETAIL_CACHE_FORMAT, DetailFilter, detail_cache_size};
-pub use device::{__quelltexel, Gpu, OPTIONAL_FEATURES, SourceTexture, TIMER_FEATURES};
+pub use device::{
+    __last_upload_phases, __quelltexel, Gpu, OPTIONAL_FEATURES, SourceTexture, TIMER_FEATURES,
+};
 pub use error::GpuError;
 pub use export::{
     EXPORT_FORMAT, EXPORT_NOISE_STRIDE, EXPORT_TILE_BORDER, EXPORT_TILE_MIN, EXPORT_TILE_START,
     ExportRenderer, ExportStats, WINDOW_SAMPLE_STEP, half_to_u16, source_window,
 };
+pub use half::__upload_per_f16c;
 pub use histogram::{GPU_HISTOGRAM_BINS, GPU_HISTOGRAM_BYTES, GpuHistogram, HistogramPass};
 pub use mask_effect::{MASK_EFFECT_ENTRIES, MASK_EFFECT_FORMAT};
 pub use masks::{LINEAR_BASE, MASK_SLOTS, MaskSlot, Masks, RADIAL_BASE, RASTER_BASE, pack_masks};
@@ -77,10 +92,19 @@ pub use params::{
 };
 pub use pipeline::{
     __build_denoise_pipelines, __build_detail_cache_pipeline, __build_mask_effect_pipeline,
-    __warte_auf_abbildung, CacheCounters, Developer, PassKind, PipelineGate, READBACK_TIMEOUT,
+    __read_texture, __warte_auf_abbildung, CacheCounters, Developer, PassKind, PipelineGate,
+    READBACK_TIMEOUT,
 };
 pub use readback::{ReadbackData, ReadbackPass};
 pub use sched::{Admit, GpuScheduler, MAX_BG_SUBMIT_MS, PAUSE_AFTER_INTERACTION_MS, SchedClock};
+pub use sharpness::{
+    EDGE_MIN, EDGE_RAND, HEAT_BLOCK_PX, HEAT_HI, HEAT_LO, HEAT_NO_STRUCTURE, K_EDGE,
+    MIN_EDGE_FRACTION, SIGMA_FLOOR, SOBEL_NOISE_GAIN, SharpnessMap, Thresholds, edge_code,
+};
+pub use sharpness_overlay::{
+    CIVIDIS, EDGE_RAND_ALPHA, EDGE_RGB, HEAT_ALPHA, NO_STRUCTURE_ALPHA, NO_STRUCTURE_GRAY,
+    OVERLAY_FORMAT, OVERLAY_LABEL, OverlayMode, SharpnessTextures, TileEdges,
+};
 pub use thumb::{ThumbJob, ThumbOutput, ThumbRenderer};
 pub use timer::{CORE_WINDOW, CoreWindow, GpuTimer, p95_nearest_rank};
 pub use variant::Variant;

@@ -6,8 +6,12 @@
 //! Regeln (Plan N6 Task 4):
 //! - `set_meta` = eine Transaktion, Statements zu je 500 IDs, setzt
 //!   `meta_changed_at`; fehlt eine ID, wird alles zurueckgerollt.
-//! - `upsert_edit`: erste Zeile `revision = 1`, sonst `revision + 1`,
-//!   `updated_at`, `provisional = 0`.
+//! - `upsert_edit`: erste Zeile `revision = 1` (nach einer geloeschten
+//!   Zeile deren Revision + 1, `edit_revision_floor`), sonst `revision + 1`,
+//!   `updated_at`, `provisional = 0`; N7: nur bei passender erwarteter
+//!   Revision (`edits::upsert`), sonst `EditConflict`.
+//! - Presets (N7 Task 10): Seeding im Startablauf, `create`/`replace_body`/
+//!   `delete` je eine Transaktion (`presets`).
 //! - Jede erfolgreiche Aenderung meldet `ImagesChanged(ids)`.
 //! - `SQLITE_FULL` → `DISK_FULL_TEXT`; `SQLITE_CORRUPT`/`SQLITE_NOTADB` →
 //!   einmal `CatalogEvent::Corrupt`, danach kein Schreibversuch mehr (auch
@@ -71,20 +75,27 @@ use std::time::Duration;
 
 use lumen_core::edit_state::ImageEditState;
 use lumen_core::library::meta::ImageMetaPatch;
+use lumen_core::presets::{PresetBody, default_presets};
+use lumen_core::profile_groups::GroupSet;
 use lumen_core::util::natural::natural_key;
 use lumen_sidecar::DiskState;
 use rusqlite::types::Value;
-use rusqlite::{Connection, ErrorCode, OptionalExtension, params, params_from_iter};
+use rusqlite::{
+    Connection, ErrorCode, OptionalExtension, TransactionBehavior, params, params_from_iter,
+};
 
+use crate::batch::{self, BatchDbError, UndoError};
 use crate::card_import::{self, Candidate, CardStart};
 use crate::db::{self, CatalogLock, CatalogPaths};
 use crate::edit_hash::edit_hash;
+use crate::edits::{self, EditConflict, EditVersion};
 use crate::events::{CatalogEvent, Sink, StoredSidecar};
 use crate::hash_job::{self, HashItem, HashOutcome};
 use crate::ids::{FolderId, ImageId, ImportId, JobId, VolumeId};
 use crate::import::{self, BeginError, ImportStart, MetaOutcome, NewRow, RowsOut};
 use crate::jobs::{JobSummary, Jobs, MetaItem};
 use crate::pending::{self, ReconcileReason, Scope};
+use crate::presets::{self, PresetDbError, PresetId, PresetOrigin, PresetRow};
 use crate::reader::ReaderCmd;
 use crate::reconcile::{self, Apply, DirInfo, ReconcileReq};
 use crate::schema::{flag_sql, label_sql};
@@ -112,6 +123,22 @@ pub(crate) enum CatalogCmd {
         id: ImageId,
         state: Box<ImageEditState>,
         at_ms: i64,
+        expected: Option<i64>,
+        req: u64,
+    },
+    CreatePreset {
+        name: String,
+        body: Box<PresetBody>,
+        origin: PresetOrigin,
+        req: u64,
+    },
+    ReplacePresetBody {
+        id: PresetId,
+        body: Box<PresetBody>,
+        req: u64,
+    },
+    DeletePreset {
+        id: PresetId,
         req: u64,
     },
     LoadEdit {
@@ -204,11 +231,30 @@ pub(crate) enum CatalogCmd {
         mtime_ns: i64,
         sha: [u8; 32],
     },
-    /// Begleitdatei erfolgreich geschrieben (App, `lumen-io`).
+    /// Begleitdatei erfolgreich geschrieben (App, `lumen-io`), Stand mit
+    /// Revision `revision` (Ruling 10).
     SidecarWritten {
         id: ImageId,
+        version: EditVersion,
         sig: DiskState,
         saved_at: String,
+    },
+    /// N7 Task 11: Batch-Apply.
+    ApplyBatch {
+        ids: Vec<ImageId>,
+        preset: PresetId,
+        groups: GroupSet,
+        req: u64,
+    },
+    BatchUndoStatus {
+        req: u64,
+    },
+    SidecarDeleteDone {
+        id: ImageId,
+        sha256: [u8; 32],
+    },
+    UndoBatch {
+        req: u64,
     },
     /// Begleitdatei konnte nicht geschrieben werden.
     SidecarFailed(ImageId),
@@ -531,6 +577,15 @@ impl Writer {
         }
         match db::open_db(&self.paths, now_ms()) {
             Ok((conn, info)) => {
+                // Default-Presets nachtragen (N7, Spec C3): nach der
+                // Migration, vor `Opened` und vor dem Lese-Thread, also vor
+                // der ersten Preset-Abfrage. Scheitert es, bleibt der Katalog
+                // offen; der naechste Start versucht es erneut.
+                if let Err(e) = seed_presets(&conn) {
+                    self.sink.send(CatalogEvent::Error(format!(
+                        "Standard-Presets nicht angelegt: {e}"
+                    )));
+                }
                 self.catalog_uuid.clone_from(&info.catalog_uuid);
                 self.thumbs = Some(ThumbCache::open(
                     &self.paths.thumbs_db(),
@@ -607,6 +662,7 @@ impl Writer {
                 id,
                 state,
                 at_ms,
+                expected,
                 req,
             } => {
                 let hash = edit_hash(&state);
@@ -619,14 +675,17 @@ impl Writer {
                     .is_some_and(|v| !self.volume_online(v));
                 match self.write(|c, f| {
                     let tx = c.unchecked_transaction()?;
-                    let revision = upsert_edit(&tx, f, id, &state, &hash, at_ms)?;
-                    if offline {
-                        pending::mark(&tx, id, now_ms())?;
+                    check_fault(f)?;
+                    let r = edits::upsert(&tx, id, &state, at_ms, expected)?;
+                    if r.is_ok() {
+                        if offline {
+                            pending::mark(&tx, id, now_ms())?;
+                        }
+                        tx.commit()?;
                     }
-                    tx.commit()?;
-                    Ok(revision)
+                    Ok(r)
                 }) {
-                    Ok(revision) => {
+                    Ok(Ok(revision)) => {
                         self.sink.send(CatalogEvent::EditStored {
                             req,
                             id,
@@ -635,7 +694,42 @@ impl Writer {
                         });
                         self.sink.send(CatalogEvent::ImagesChanged(vec![id]));
                     }
-                    Err(msg) => self.sink.send(CatalogEvent::Error(msg)),
+                    Ok(Err(EditConflict { current_revision })) => {
+                        self.sink.send(CatalogEvent::EditConflict {
+                            req,
+                            id,
+                            current_revision,
+                        });
+                    }
+                    Err(msg) => {
+                        self.sink.send(CatalogEvent::Error(msg.clone()));
+                        self.sink.send(CatalogEvent::EditFailed { req, id, msg });
+                    }
+                }
+            }
+            CatalogCmd::CreatePreset {
+                name,
+                body,
+                origin,
+                req,
+            } => {
+                let r = self.preset_write(|c| {
+                    let id = presets::create(c, &name, &body, origin, now_ms())?;
+                    Ok(id)
+                });
+                self.preset_answer(req, r, |preset| CatalogEvent::PresetCreated { req, preset });
+            }
+            CatalogCmd::ReplacePresetBody { id, body, req } => {
+                let r = self.preset_write(|c| {
+                    presets::replace_body(c, id, &body, now_ms())?;
+                    Ok(id)
+                });
+                self.preset_answer(req, r, |preset| CatalogEvent::PresetChanged { req, preset });
+            }
+            CatalogCmd::DeletePreset { id, req } => {
+                match self.preset_write(|c| presets::delete(c, id, now_ms())) {
+                    Ok(()) => self.sink.send(CatalogEvent::PresetDeleted { req, id }),
+                    Err(err) => self.sink.send(CatalogEvent::PresetFailed { req, err }),
                 }
             }
             CatalogCmd::LoadEdit { id, req } => self.load_edit(id, req),
@@ -834,12 +928,15 @@ impl Writer {
             CatalogCmd::StoreMeta(outcomes) => {
                 match self.write(|c, f| {
                     check_fault(f)?;
-                    Ok(import::store_meta(c, &outcomes, now_ms())?)
+                    let mut locked = Vec::new();
+                    let changed = import::store_meta(c, &outcomes, now_ms(), &mut locked)?;
+                    Ok((changed, locked))
                 }) {
-                    Ok(changed) => {
+                    Ok((changed, locked)) => {
                         if !changed.is_empty() {
                             self.sink.send(CatalogEvent::ImagesChanged(changed));
                         }
+                        self.send_locked_deletes(locked);
                         let thumbs = outcomes
                             .into_iter()
                             .filter_map(|o| match o {
@@ -937,16 +1034,28 @@ impl Writer {
                     Err(msg) => self.sink.send(CatalogEvent::Error(msg)),
                 }
             }
-            CatalogCmd::SidecarWritten { id, sig, saved_at } => {
-                match self.write(|c, f| {
+            CatalogCmd::SidecarWritten {
+                id,
+                version,
+                sig,
+                saved_at,
+            } => self.sidecar_written(id, version, &sig, &saved_at),
+            CatalogCmd::ApplyBatch {
+                ids,
+                preset,
+                groups,
+                req,
+            } => self.apply_batch(&ids, preset, &groups, req),
+            CatalogCmd::BatchUndoStatus { req } => self.batch_undo_status(req),
+            CatalogCmd::SidecarDeleteDone { id, sha256 } => {
+                if let Err(msg) = self.write(|c, f| {
                     check_fault(f)?;
-                    Ok(pending::written(c, id, &sig, &saved_at)?)
+                    Ok(pending::delete_done(c, id, &sha256)?)
                 }) {
-                    Ok(true) => self.sink.send(CatalogEvent::ImagesChanged(vec![id])),
-                    Ok(false) => {}
-                    Err(msg) => self.sink.send(CatalogEvent::Error(msg)),
+                    self.sink.send(CatalogEvent::Error(msg));
                 }
             }
+            CatalogCmd::UndoBatch { req } => self.undo_batch(req),
             CatalogCmd::SidecarFailed(id) => {
                 if let Err(msg) = self.write(|c, f| {
                     check_fault(f)?;
@@ -1046,19 +1155,22 @@ impl Writer {
                     check_fault(f)?;
                     let tx = c.unchecked_transaction()?;
                     let mut changed = Vec::new();
+                    let mut locked = Vec::new();
                     for (id, read) in &reads {
-                        if sidecar_sync::apply(&tx, *id, read, false, now)? {
+                        if sidecar_sync::apply(&tx, *id, read, false, now, &mut locked)? {
                             changed.push(*id);
                         }
                     }
                     tx.commit()?;
-                    Ok(changed)
+                    Ok((changed, locked))
                 }) {
-                    Ok(changed) if !changed.is_empty() => {
-                        self.want_developed(&changed);
-                        self.sink.send(CatalogEvent::ImagesChanged(changed));
+                    Ok((changed, locked)) => {
+                        if !changed.is_empty() {
+                            self.want_developed(&changed);
+                            self.sink.send(CatalogEvent::ImagesChanged(changed));
+                        }
+                        self.send_locked_deletes(locked);
                     }
-                    Ok(_) => {}
                     Err(msg) => self.sink.send(CatalogEvent::Error(msg)),
                 }
             }
@@ -1162,6 +1274,54 @@ impl Writer {
             Ok(t) => Ok(t),
             Err(WriteError::Text(t)) => Err(t),
             Err(WriteError::Sqlite(e)) => Err(self.sqlite_text(&e)),
+        }
+    }
+
+    /// Preset-Schreibvorgang in einer Transaktion (Commit nur bei Erfolg)
+    /// mit Abbildung auf `PresetDbError` (N7 Task 10); nach Laufzeit-
+    /// Beschaedigung (`corrupt`) wird nichts mehr versucht.
+    fn preset_write<T>(
+        &mut self,
+        op: impl FnOnce(&Connection) -> Result<T, PresetDbError>,
+    ) -> Result<T, PresetDbError> {
+        if self.corrupt.load(Ordering::SeqCst) {
+            return Err(PresetDbError::Db(CORRUPT_TEXT.to_owned()));
+        }
+        let fault = if self.conn.is_some() {
+            self.fault.take()
+        } else {
+            None
+        };
+        let Some(conn) = &self.conn else {
+            return Err(PresetDbError::Db(self.not_open_text()));
+        };
+        let run = || -> Result<T, PresetDbError> {
+            let tx = conn.unchecked_transaction()?;
+            check_fault(fault)?;
+            let t = op(&tx)?;
+            tx.commit()?;
+            Ok(t)
+        };
+        run()
+    }
+
+    /// Antwort mit der geschriebenen Zeile bzw. `PresetFailed`.
+    fn preset_answer(
+        &mut self,
+        req: u64,
+        r: Result<PresetId, PresetDbError>,
+        ok: impl FnOnce(PresetRow) -> CatalogEvent,
+    ) {
+        let row = r.and_then(|id| {
+            let conn = self
+                .conn
+                .as_ref()
+                .ok_or_else(|| PresetDbError::Db(NOT_OPEN_TEXT.to_owned()))?;
+            presets::get(conn, id)?.ok_or(PresetDbError::NotFound)
+        });
+        match row {
+            Ok(preset) => self.sink.send(ok(preset)),
+            Err(err) => self.sink.send(CatalogEvent::PresetFailed { req, err }),
         }
     }
 
@@ -1633,7 +1793,16 @@ impl Writer {
             .conn
             .as_ref()
             .and_then(|c| sidecar_sync::provisional_sig(c, id).ok().flatten());
-        if let Some(sig_sha) = sig {
+        // Gemerkter Fingerabdruck (Abschluss-Review R2 catalog 2): Urteil
+        // sofort, ohne die Datei zu lesen; sonst `Verify` wie N6. Erst lesend
+        // pruefen, damit nur dieser Fall einen Schreibvorgang kostet.
+        let stored = sig.is_some()
+            && self
+                .conn
+                .as_ref()
+                .is_some_and(|c| matches!(sidecar_sync::stored_verdict(c, id), Ok(Some(_))));
+        let judged = stored && self.judge_provisional(id);
+        if let Some(sig_sha) = sig.filter(|_| !judged) {
             self.jobs.sidecar(SidecarTask::Verify {
                 id,
                 photo: photo.to_path_buf(),
@@ -1643,6 +1812,34 @@ impl Writer {
         }
         if let Some(orphan) = self.jobs.take_orphan(&sha) {
             self.jobs.sidecar(SidecarTask::Orphans(vec![orphan]));
+        }
+    }
+
+    /// Vorlaeufige Bearbeitung mit gemerktem Fingerabdruck beurteilen
+    /// (`sidecar_sync::judge_provisional`); `false` = nichts gemerkt, die
+    /// Datei muss `Verify` pruefen. Eine vorgemerkte Loeschung (Lumens eigene
+    /// Datei des verworfenen Stands) geht gleich als `SidecarObsolete` raus.
+    fn judge_provisional(&mut self, id: ImageId) -> bool {
+        let r = self.write(|c, f| {
+            check_fault(f)?;
+            let tx = c.unchecked_transaction()?;
+            let r = sidecar_sync::judge_provisional(&tx, id, now_ms())?;
+            tx.commit()?;
+            Ok(r)
+        });
+        match r {
+            Ok(Some(changed)) => {
+                if changed {
+                    self.sink.send(CatalogEvent::ImagesChanged(vec![id]));
+                    self.retry_pending(&Scope::Images(HashSet::from([id])));
+                }
+                true
+            }
+            Ok(None) => false,
+            Err(msg) => {
+                self.sink.send(CatalogEvent::Error(msg));
+                true
+            }
         }
     }
 
@@ -1666,7 +1863,12 @@ impl Writer {
         let now = now_ms();
         match self.write(|c, f| {
             check_fault(f)?;
-            Ok(sidecar_sync::apply(c, id, read, true, now)?)
+            // Stand und Signatur in einer Transaktion (zwei Statements).
+            let tx = c.unchecked_transaction()?;
+            // Waise: keine Vormerkung uebernehmen, nichts zu melden.
+            let changed = sidecar_sync::apply(&tx, id, read, true, now, &mut Vec::new())?;
+            tx.commit()?;
+            Ok(changed)
         }) {
             Ok(true) => {
                 self.want_developed(&[id]);
@@ -1674,6 +1876,174 @@ impl Writer {
             }
             Ok(false) => {}
             Err(msg) => self.sink.send(CatalogEvent::Error(msg)),
+        }
+    }
+
+    /// Ruling 10: `sidecar_written(id, version, …)`. Passen Revision und
+    /// `edit_hash` (Abschluss-Review R2 catalog 1): Signatur stempeln, Neuversuch erledigt, SHA-256 im
+    /// Rueckgaengig-Datensatz merken. Sonst nichts stempeln; gibt es die
+    /// Zeile noch (neuere Revision), bleibt bzw. entsteht ein Neuversuch; in
+    /// jedem Fall `SidecarObsolete` (die App loescht die Datei nur bei
+    /// gleicher SHA-256) und eine dauerhafte Vormerkung in `pending_deletes`
+    /// (Abschluss-Review Nachlauf catalog 1).
+    fn sidecar_written(
+        &mut self,
+        id: ImageId,
+        version: EditVersion,
+        sig: &DiskState,
+        saved_at: &str,
+    ) {
+        enum Ergebnis {
+            Gestempelt(bool),
+            Veraltet(Option<(PathBuf, bool)>),
+        }
+        let r = self.write(|c, f| {
+            check_fault(f)?;
+            let tx = c.unchecked_transaction()?;
+            let aktuell = edits::version(&tx, id)?;
+            // Revision und Hash (Abschluss-Review R2 catalog 1): die spaete
+            // Meldung einer alten Datei darf einen neuen Stand nicht
+            // stempeln (sonst entfiele dessen Neuversuch). Seit Nachlauf
+            // app-data 1 setzt eine neue Zeile die Revision fort; der Hash
+            // bleibt als zweite Sicherung.
+            let e = if aktuell == Some(version) {
+                let changed = pending::written(&tx, id, sig, saved_at)?;
+                batch::note_sidecar(&tx, id, version.revision, &sig.sha256)?;
+                Ergebnis::Gestempelt(changed)
+            } else {
+                let place = pending::image_place(&tx, id)?;
+                if aktuell.is_some() {
+                    pending::mark(&tx, id, now_ms())?;
+                }
+                if place.is_some() {
+                    // Die Datei traegt einen ueberholten Stand (Rueckgaengig
+                    // bzw. neuere Revision waehrend des Schreibens): Loeschen
+                    // dauerhaft vormerken, auch wenn es noch einen Stand gibt
+                    // (Abschluss-Review Nachlauf catalog 1), sonst holt der
+                    // Abgleich sie nach einem Absturz zurueck (ihr `savedAt`
+                    // kann juenger sein als der Katalog-Stand).
+                    // Bild entfernt (N7 Task 14): nichts vorzumerken, die
+                    // Zeile fuer den Fremdschluessel fehlt; kein Fehler.
+                    pending::mark_delete(&tx, id, &sig.sha256, now_ms())?;
+                }
+                Ergebnis::Veraltet(place)
+            };
+            tx.commit()?;
+            Ok(e)
+        });
+        match r {
+            Ok(Ergebnis::Gestempelt(true)) => self.sink.send(CatalogEvent::ImagesChanged(vec![id])),
+            Ok(Ergebnis::Gestempelt(false)) => {}
+            Ok(Ergebnis::Veraltet(place)) => {
+                if let Some((photo, on_card)) = place {
+                    self.sink.send(CatalogEvent::SidecarObsolete {
+                        id,
+                        photo,
+                        sha256: sig.sha256,
+                        on_card,
+                    });
+                }
+            }
+            Err(msg) => self.sink.send(CatalogEvent::Error(msg)),
+        }
+    }
+
+    /// Batch-Schreibvorgang in einer `BEGIN IMMEDIATE`-Transaktion (Commit
+    /// nur bei Erfolg); `CORRUPT_TEXT` setzt die Laufzeit-Beschaedigung.
+    fn batch_tx<T, E>(
+        &mut self,
+        not_open: impl FnOnce(String) -> E,
+        op: impl FnOnce(&Connection) -> Result<T, E>,
+    ) -> Result<T, E>
+    where
+        E: From<rusqlite::Error>,
+    {
+        if self.corrupt.load(Ordering::SeqCst) {
+            return Err(not_open(CORRUPT_TEXT.to_owned()));
+        }
+        let fault = if self.conn.is_some() {
+            self.fault.take()
+        } else {
+            None
+        };
+        let Some(conn) = &self.conn else {
+            return Err(not_open(self.not_open_text()));
+        };
+        let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        check_fault(fault)?;
+        let t = op(&tx)?;
+        tx.commit()?;
+        Ok(t)
+    }
+
+    /// Text eines Batch-Fehlers: bei Beschaedigung einmal `Corrupt`.
+    fn batch_corrupt(&self, text: &str) {
+        if text == CORRUPT_TEXT && !self.corrupt.swap(true, Ordering::SeqCst) {
+            self.sink.send(CatalogEvent::Corrupt);
+        }
+    }
+
+    fn apply_batch(&mut self, ids: &[ImageId], preset: PresetId, groups: &GroupSet, req: u64) {
+        let r = self.batch_tx(BatchDbError::Db, |tx| {
+            batch::apply_batch(tx, ids, preset, groups, now_ms())
+        });
+        match r {
+            Ok(outcome) => {
+                let changed: Vec<ImageId> = outcome.revisions.iter().map(|(i, _)| *i).collect();
+                self.sink.send(CatalogEvent::BatchApplied { req, outcome });
+                if !changed.is_empty() {
+                    self.sink.send(CatalogEvent::ImagesChanged(changed.clone()));
+                    self.retry_pending(&Scope::Images(changed.into_iter().collect()));
+                }
+            }
+            Err(err) => {
+                if let BatchDbError::Db(t) = &err {
+                    self.batch_corrupt(t);
+                }
+                self.sink.send(CatalogEvent::BatchFailed { req, err });
+            }
+        }
+    }
+
+    fn batch_undo_status(&mut self, req: u64) {
+        let r = self.batch_tx(UndoError::Db, |tx| {
+            batch::batch_undo_status(tx).map_err(UndoError::from)
+        });
+        match r {
+            Ok(info) => self.sink.send(CatalogEvent::BatchUndoStatus { req, info }),
+            Err(e) => {
+                if let UndoError::Db(t) = &e {
+                    self.batch_corrupt(t);
+                }
+                self.sink.send(CatalogEvent::Error(e.text()));
+                self.sink
+                    .send(CatalogEvent::BatchUndoStatus { req, info: None });
+            }
+        }
+    }
+
+    fn undo_batch(&mut self, req: u64) {
+        let r = self.batch_tx(UndoError::Db, |tx| batch::undo_batch(tx, now_ms()));
+        match r {
+            Ok(out) => {
+                let mut ids: Vec<ImageId> =
+                    out.restored.iter().chain(&out.cleared).copied().collect();
+                ids.sort();
+                self.sink
+                    .send(CatalogEvent::BatchUndone { req, n: ids.len() });
+                if !ids.is_empty() {
+                    self.sink.send(CatalogEvent::ImagesChanged(ids.clone()));
+                    // Neue Begleitdateien der wiederhergestellten Bilder und
+                    // die vorgemerkten Loeschungen (`pending_deletes`).
+                    self.retry_pending(&Scope::Images(ids.into_iter().collect()));
+                }
+            }
+            Err(err) => {
+                if let UndoError::Db(t) = &err {
+                    self.batch_corrupt(t);
+                }
+                self.sink.send(CatalogEvent::BatchUndoFailed { req, err });
+            }
         }
     }
 
@@ -1700,6 +2070,50 @@ impl Writer {
                 self.sink.send(CatalogEvent::PendingWrites { sidecar });
             }
             Ok(_) => {}
+            Err(e) => {
+                let msg = self.sqlite_text(&e);
+                self.sink.send(CatalogEvent::Error(msg));
+            }
+        }
+        self.retry_deletes(scope);
+    }
+
+    /// Import bzw. Abgleich trafen eine zum Loeschen vorgemerkte
+    /// Begleitdatei (auch eine eben von einem entfernten Bild uebernommene
+    /// Vormerkung): das Loeschen sofort melden, nicht erst beim naechsten
+    /// Start (Abschluss-Review Nachlauf 2 catalog 2). Doppelte Meldungen
+    /// sind harmlos (die App loescht nur bei gleicher SHA-256).
+    fn send_locked_deletes(&self, ids: Vec<ImageId>) {
+        if !ids.is_empty() {
+            self.retry_deletes(&Scope::Images(ids.into_iter().collect()));
+        }
+    }
+
+    /// Vorgemerkte Loeschungen im Bereich auf eingehaengten Volumes →
+    /// `SidecarObsolete` (wie `retry_pending`: ohne Volume-Stand nichts).
+    fn retry_deletes(&self, scope: &Scope) {
+        let Some(status) = &self.status else {
+            return;
+        };
+        let online: HashSet<VolumeId> = status.iter().filter(|s| s.online).map(|s| s.id).collect();
+        let is_online = move |v: VolumeId| online.contains(&v);
+        let Some(conn) = &self.conn else {
+            return;
+        };
+        if self.corrupt.load(Ordering::SeqCst) {
+            return;
+        }
+        match pending::retry_deletes(conn, scope, &is_online) {
+            Ok(list) => {
+                for (id, photo, sha256, on_card) in list {
+                    self.sink.send(CatalogEvent::SidecarObsolete {
+                        id,
+                        photo,
+                        sha256,
+                        on_card,
+                    });
+                }
+            }
             Err(e) => {
                 let msg = self.sqlite_text(&e);
                 self.sink.send(CatalogEvent::Error(msg));
@@ -2677,31 +3091,13 @@ fn set_meta(
     Ok(true)
 }
 
-fn upsert_edit(
-    conn: &Connection,
-    fault: Option<ErrorCode>,
-    id: ImageId,
-    state: &ImageEditState,
-    hash: &[u8; 32],
-    at_ms: i64,
-) -> Result<i64, WriteError> {
-    let json = serde_json::to_string(state)
-        .map_err(|e| WriteError::Text(format!("Bearbeitung nicht lesbar: {e}")))?;
-    check_fault(fault)?;
-    let revision = conn
-        .prepare_cached(
-            "INSERT INTO edits (image_id, state_json, edit_hash, revision, updated_at, provisional)
-             VALUES (?1, ?2, ?3, 1, ?4, 0)
-             ON CONFLICT (image_id) DO UPDATE SET
-               state_json = excluded.state_json,
-               edit_hash = excluded.edit_hash,
-               revision = edits.revision + 1,
-               updated_at = excluded.updated_at,
-               provisional = 0
-             RETURNING revision",
-        )?
-        .query_row(params![id.0, json, &hash[..], at_ms], |r| r.get(0))?;
-    Ok(revision)
+/// `presets::seed_defaults` mit den eingebetteten Defaults in einer
+/// Transaktion.
+fn seed_presets(conn: &Connection) -> rusqlite::Result<u32> {
+    let tx = conn.unchecked_transaction()?;
+    let n = presets::seed_defaults(&tx, default_presets(), now_ms())?;
+    tx.commit()?;
+    Ok(n)
 }
 
 /// Stand und Revision; keine Zeile → `(None, 0)`.

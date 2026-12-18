@@ -20,24 +20,48 @@ use std::sync::Arc;
 use lumen_catalog::query::LibraryQuery;
 use lumen_catalog::xmp::LabelLang;
 use lumen_catalog::{
-    CardId, CardImportPlan, Catalog, CatalogEvent, FolderId, ImageId, JobId, OwnWrites,
-    ReconcileReason, RenderedThumb, ThumbScope,
+    CardId, CardImportPlan, Catalog, CatalogEvent, EditVersion, FolderId, ImageId, JobId,
+    OwnWrites, PresetId, PresetOrigin, ReconcileReason, RenderedThumb, ThumbScope,
 };
 use lumen_core::edit_state::ImageEditState;
 use lumen_core::library::meta::ImageMetaPatch;
+use lumen_core::presets::PresetBody;
+use lumen_core::profile_groups::GroupSet;
 use lumen_core::sched::CpuBudget;
 use lumen_sidecar::DiskState;
 
-/// Die `Catalog`-Methoden der Tasks 4–10 mit identischen Signaturen, plus
-/// `poll`. Testhaken (`__*`) gehoeren nicht dazu.
+/// Die `Catalog`-Methoden der Tasks 4–10 (N7: Presets, Revision am
+/// `upsert_edit`) mit identischen Signaturen, plus `poll`. Testhaken (`__*`) gehoeren nicht dazu.
 pub trait CatalogPort {
     fn load_edit(&self, id: ImageId, req: u64);
+    /// N7 Lupe: Bearbeitung auf dem Lese-Thread → `CatalogEvent::EditRead`.
+    fn read_edit(&self, id: ImageId, req: u64);
     fn restore_backup(&self, backup: PathBuf);
     fn recreate(&self);
     fn query(&self, q: LibraryQuery, generation: u64);
     fn fetch_rows(&self, ids: Vec<ImageId>, generation: u64);
     fn set_meta(&self, ids: Vec<ImageId>, patch: ImageMetaPatch, req: u64);
-    fn upsert_edit(&self, id: ImageId, state: &ImageEditState, at_ms: i64, req: u64);
+    /// N7: `expected_revision` = Revision beim Oeffnen bzw. letzten
+    /// Speichern (`None` = keine Zeile); falsch → `EditConflict`,
+    /// Writer-Fehler → `Error` + `EditFailed` (Task 10 Fix-Runde 2).
+    fn upsert_edit(
+        &self,
+        id: ImageId,
+        state: &ImageEditState,
+        at_ms: i64,
+        expected_revision: Option<i64>,
+        req: u64,
+    );
+    /// N7 Presets: Liste (Lese-Thread) → `PresetsListed`.
+    fn list_presets(&self, req: u64);
+    /// → `PresetCreated` bzw. `PresetFailed`. `false`: der Writer nimmt
+    /// keine Auftraege mehr an, es kommt keine Antwort (N7 Task 13).
+    fn create_preset(&self, name: String, body: PresetBody, origin: PresetOrigin, req: u64)
+    -> bool;
+    /// → `PresetChanged` bzw. `PresetFailed`; `false` wie `create_preset`.
+    fn replace_preset_body(&self, id: PresetId, body: PresetBody, req: u64) -> bool;
+    /// → `PresetDeleted` bzw. `PresetFailed`; `false` wie `create_preset`.
+    fn delete_preset(&self, id: PresetId, req: u64) -> bool;
     fn remove_images(&self, ids: Vec<ImageId>, req: u64);
     fn dismiss_card(&self, card: CardId);
     fn import_folder(&self, root: PathBuf) -> JobId;
@@ -49,7 +73,19 @@ pub trait CatalogPort {
     fn take_fingerprint(&self, id: ImageId, size: u64, mtime_ns: i64, sha: [u8; 32]);
     fn own_writes(&self) -> Arc<OwnWrites>;
     fn reconcile(&self, reason: ReconcileReason);
-    fn sidecar_written(&self, id: ImageId, sig: DiskState, saved_at: String);
+    /// Begleitdatei des Standes `version` (Revision + `edit_hash`)
+    /// geschrieben (Ruling 10; veraltet → `SidecarObsolete`).
+    fn sidecar_written(&self, id: ImageId, version: EditVersion, sig: DiskState, saved_at: String);
+    /// Veraltete Begleitdatei behandelt (`SidecarObsolete`): vorgemerkte
+    /// Loeschung mit dieser SHA-256 entfaellt.
+    fn sidecar_delete_done(&self, id: ImageId, sha256: [u8; 32]);
+    /// N7 Task 11: Preset auf `ids` anwenden → `BatchApplied`/`BatchFailed`.
+    /// `false`: Writer beendet, keine Antwort (wie `create_preset`).
+    fn apply_batch(&self, ids: Vec<ImageId>, preset: PresetId, groups: GroupSet, req: u64) -> bool;
+    /// → `BatchUndoStatus`; `false` wie `apply_batch`.
+    fn batch_undo_status(&self, req: u64) -> bool;
+    /// → `BatchUndone`/`BatchUndoFailed`; `false` wie `apply_batch`.
+    fn undo_batch(&self, req: u64) -> bool;
     fn sidecar_failed(&self, id: ImageId);
     fn store_thumb(&self, id: ImageId, t: RenderedThumb);
     fn want_1600(&self, id: ImageId);
@@ -64,6 +100,8 @@ pub trait CatalogPort {
     /// `set_photo_root` und der Kamera-Import)? Liest das Dateisystem: nur
     /// aus `logic()`, nie aus `ui()`.
     fn target_on_card(&self, path: &std::path::Path) -> bool;
+    /// Kartenwurzeln ohne Dateizugriff (`Catalog::card_guard_roots`).
+    fn card_guard_roots(&self) -> Vec<PathBuf>;
     fn set_xmp_write(&self, on: bool);
     fn set_xmp_label_lang(&self, lang: LabelLang);
     fn poll(&self) -> Vec<CatalogEvent>;
@@ -72,6 +110,9 @@ pub trait CatalogPort {
 impl CatalogPort for Catalog {
     fn load_edit(&self, id: ImageId, req: u64) {
         Catalog::load_edit(self, id, req);
+    }
+    fn read_edit(&self, id: ImageId, req: u64) {
+        Catalog::read_edit(self, id, req);
     }
     fn restore_backup(&self, backup: PathBuf) {
         Catalog::restore_backup(self, backup);
@@ -88,8 +129,33 @@ impl CatalogPort for Catalog {
     fn set_meta(&self, ids: Vec<ImageId>, patch: ImageMetaPatch, req: u64) {
         Catalog::set_meta(self, ids, patch, req);
     }
-    fn upsert_edit(&self, id: ImageId, state: &ImageEditState, at_ms: i64, req: u64) {
-        Catalog::upsert_edit(self, id, state, at_ms, req);
+    fn upsert_edit(
+        &self,
+        id: ImageId,
+        state: &ImageEditState,
+        at_ms: i64,
+        expected_revision: Option<i64>,
+        req: u64,
+    ) {
+        Catalog::upsert_edit(self, id, state, at_ms, expected_revision, req);
+    }
+    fn list_presets(&self, req: u64) {
+        Catalog::list_presets(self, req);
+    }
+    fn create_preset(
+        &self,
+        name: String,
+        body: PresetBody,
+        origin: PresetOrigin,
+        req: u64,
+    ) -> bool {
+        Catalog::create_preset(self, name, body, origin, req)
+    }
+    fn replace_preset_body(&self, id: PresetId, body: PresetBody, req: u64) -> bool {
+        Catalog::replace_preset_body(self, id, body, req)
+    }
+    fn delete_preset(&self, id: PresetId, req: u64) -> bool {
+        Catalog::delete_preset(self, id, req)
     }
     fn remove_images(&self, ids: Vec<ImageId>, req: u64) {
         Catalog::remove_images(self, ids, req);
@@ -124,8 +190,20 @@ impl CatalogPort for Catalog {
     fn reconcile(&self, reason: ReconcileReason) {
         Catalog::reconcile(self, reason);
     }
-    fn sidecar_written(&self, id: ImageId, sig: DiskState, saved_at: String) {
-        Catalog::sidecar_written(self, id, sig, saved_at);
+    fn sidecar_written(&self, id: ImageId, version: EditVersion, sig: DiskState, saved_at: String) {
+        Catalog::sidecar_written(self, id, version, sig, saved_at);
+    }
+    fn sidecar_delete_done(&self, id: ImageId, sha256: [u8; 32]) {
+        Catalog::sidecar_delete_done(self, id, sha256);
+    }
+    fn apply_batch(&self, ids: Vec<ImageId>, preset: PresetId, groups: GroupSet, req: u64) -> bool {
+        Catalog::apply_batch(self, ids, preset, groups, req)
+    }
+    fn batch_undo_status(&self, req: u64) -> bool {
+        Catalog::batch_undo_status(self, req)
+    }
+    fn undo_batch(&self, req: u64) -> bool {
+        Catalog::undo_batch(self, req)
     }
     fn sidecar_failed(&self, id: ImageId) {
         Catalog::sidecar_failed(self, id);
@@ -159,6 +237,9 @@ impl CatalogPort for Catalog {
     }
     fn target_on_card(&self, path: &std::path::Path) -> bool {
         Catalog::target_on_card(self, path)
+    }
+    fn card_guard_roots(&self) -> Vec<PathBuf> {
+        Catalog::card_guard_roots(self)
     }
     fn set_xmp_write(&self, on: bool) {
         Catalog::set_xmp_write(self, on);

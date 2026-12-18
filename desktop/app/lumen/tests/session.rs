@@ -467,6 +467,16 @@ fn he_bild_nichts_bearbeitbar() {
                 mask_counts: [0; 2],
                 card: false,
                 export: false,
+                surface: Default::default(),
+                loupe_target: false,
+                loupe_can_zoom: false,
+                loupe_1to1: false,
+                pair: false,
+                has_presets: false,
+                catalog: false,
+                loaded_preset: false,
+                batch_apply: false,
+                batch_undo: false,
             }
         );
         let vor = t.h.state().state().adjustments.clone();

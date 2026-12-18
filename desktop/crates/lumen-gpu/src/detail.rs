@@ -119,6 +119,15 @@ impl DetailKey {
         };
         Some(DetailKey { input, size })
     }
+
+    /// `SourceTexture::id` der Quelle, auch wenn der Cache aus `denoised`
+    /// gerechnet wurde (`Developer::evict_source`).
+    pub(crate) fn source(&self) -> u64 {
+        match &self.input {
+            DetailInput::Source(id) => *id,
+            DetailInput::Denoised(key) => key.source(),
+        }
+    }
 }
 
 impl CacheKey for DetailKey {

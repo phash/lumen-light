@@ -529,6 +529,11 @@ impl DenoiseKey {
             sigma: model.scaled(lange).map(|ch| ch.map(f32::to_bits)),
         })
     }
+
+    /// `SourceTexture::id` der Quelle (`Developer::evict_source`).
+    pub(crate) fn source(&self) -> u64 {
+        self.source
+    }
 }
 
 impl CacheKey for DenoiseKey {

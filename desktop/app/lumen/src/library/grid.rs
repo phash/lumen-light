@@ -119,7 +119,7 @@ pub fn tile_frame(
     // Befehl ueber den Bus).
     let zeiger = r.interact_pointer_pos().is_some();
     if r.double_clicked() {
-        out.push(TileAction::Open(f.id));
+        out.push(TileAction::LoupeDouble(f.id));
     } else if r.clicked() && zeiger {
         let m = ui.input(|i| i.modifiers);
         out.push(TileAction::Click {
@@ -127,6 +127,10 @@ pub fn tile_frame(
             ctrl: m.command || m.ctrl,
             shift: m.shift,
         });
+    }
+    // Slot „Weitere Aktionen“ (N7, leer bis N11: kein Kontextmenue).
+    if let Some(c) = super::more_actions::tile_menu(&r) {
+        out.push(TileAction::Command(f.id, c));
     }
     let p = ui.painter();
     let grund = if f.selected {

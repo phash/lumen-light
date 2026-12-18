@@ -366,6 +366,22 @@ impl DecoderRegistry {
         mode: DecodeMode,
         cx: &TaskCx,
     ) -> Result<(Rgb16Image, RawMeta), RawError> {
+        let r = self.decode_ohne_trim(src, mode, cx);
+        // Voller Decode: Decoder-Puffer (LibRaw, Ausgabe, ~440 MB bei 24 MP)
+        // sind frei, zurueck an das System (N7 Task 16, Ruling B; gilt fuer
+        // App und `lumen-bench` gleich).
+        if mode == DecodeMode::Full {
+            crate::alloc::trim();
+        }
+        r
+    }
+
+    fn decode_ohne_trim(
+        &self,
+        src: &RawSource,
+        mode: DecodeMode,
+        cx: &TaskCx,
+    ) -> Result<(Rgb16Image, RawMeta), RawError> {
         let mut letzter: Option<RawError> = None;
         for e in self.kandidaten(src) {
             if cx.is_cancelled() {

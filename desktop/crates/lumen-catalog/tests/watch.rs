@@ -177,7 +177,7 @@ fn umbenennen_behaelt_id_meta_edit() {
         },
         1,
     );
-    cat.upsert_edit(ImageId(a), &stand(0.5), jetzt_ms(), 2);
+    cat.upsert_edit(ImageId(a), &stand(0.5), jetzt_ms(), None, 2);
     cat.__writer_barrier();
     std::fs::rename(root.join("A.JPG"), root.join("C.JPG")).unwrap();
     warte_db(&cat, &mut rest, || id_von(&p, "C.JPG") == Some(a));
@@ -573,7 +573,7 @@ fn inhalt_geaendert_behaelt_bewertung_und_edit() {
         },
         1,
     );
-    cat.upsert_edit(ImageId(a), &stand(0.7), jetzt_ms(), 2);
+    cat.upsert_edit(ImageId(a), &stand(0.7), jetzt_ms(), None, 2);
     cat.__writer_barrier();
     // Anderer Inhalt unter demselben Namen (PNG-Bytes: andere Metadaten).
     std::fs::write(root.join("A.JPG"), png()).unwrap();

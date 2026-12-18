@@ -1,5 +1,7 @@
 // Gemeinsamer Deklarationsblock von develop.wgsl und mask_effect.wgsl
-// (N4 Task 10, Manuel E2 = A): Bindungen 2, 5, 6, 7 und der Vertex-Shader.
+// (N4 Task 10, Manuel E2 = A): Bindungen 2, 5, 6, 7 und der Vertex-Shader;
+// seit N7 Task 7b auch sharpness_overlay.wgsl und die Linsenabbildung
+// lens_uv.
 // Beide Pipelines rechnen v_uv damit textgleich; der Masken-Pass liefert so
 // genau die Maskenwerte, die Develop frueher an derselben Pixelmitte
 // gerechnet hat. lumen_gpu::shader setzt ihn hinter das Prelude und vor den
@@ -66,4 +68,20 @@ fn vs_main(@builtin(vertex_index) i: u32) -> VsOut {
   out.pos = vec4<f32>(x, y, 0.0, 1.0);
   out.uv = (m * vec3<f32>(uv01, 1.0)).xy;
   return out;
+}
+
+// Linsenabbildung (N7 Task 7b, aus develop.wgsl verschoben): v_uv (Quell-UV
+// vor der Verzeichnung) -> Quell-UV nach Brown-Conrady 1-Term mit dem
+// Faktor fuer G (ohne TCA). Ohne Verzeichnung (geo.flags.x == 0 oder
+// lens_on false) v_uv. lens_on = Variantenschalter LENS_STAGE in Develop,
+// true im Schaerfe-Overlay. Uniformer Zweig.
+fn lens_uv(v_uv: vec2<f32>, lens_on: bool) -> vec2<f32> {
+  let dc = v_uv - 0.5;
+  let dr2 = dot(dc, dc);
+  let kg = geo.lens.x * DISTORTION_GAIN;
+  var src_uv = v_uv;
+  if (lens_on && geo.flags.x != 0u) {
+    src_uv = dc * (1.0 + kg * dr2) + 0.5;
+  }
+  return src_uv;
 }

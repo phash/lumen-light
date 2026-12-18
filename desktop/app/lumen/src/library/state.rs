@@ -643,6 +643,22 @@ impl<T> LibraryState<T> {
         import_ui::card_root_for(path, &self.cards, &self.volumes)
     }
 
+    /// Wurzeln aller erkannten Karten (Karten und eingehaengte Karten-
+    /// Volumes), ohne Dateizugriff: fuer Pruefungen auf einem Hilfs-Thread
+    /// (`lumen_catalog::card::on_card`, YAML-Export).
+    pub fn card_roots(&self) -> Vec<PathBuf> {
+        self.cards
+            .iter()
+            .map(|c| c.root.clone())
+            .chain(
+                self.volumes
+                    .iter()
+                    .filter(|v| v.is_card && v.online)
+                    .map(|v| v.mount_path.clone()),
+            )
+            .collect()
+    }
+
     /// Liegt das Schreibziel `path` auf einer Karte (auch kanonisch, ueber
     /// Symlinks)? Liest das Dateisystem, nur aus `logic()`.
     pub fn card_root_for_target(&self, path: &std::path::Path) -> Option<PathBuf> {
@@ -672,6 +688,12 @@ impl<T> LibraryState<T> {
     /// Uhrzeit des Frames (vor `handle`, aus `logic()`).
     pub fn set_now(&mut self, now: Millis) {
         self.now = now;
+    }
+
+    /// Wurde `id` in dieser Katalog-Sitzung aus dem Katalog entfernt
+    /// (`ImagesRemoved`)?
+    pub fn is_removed(&self, id: ImageId) -> bool {
+        self.removed.contains(&id)
     }
 
     pub fn index_of(&self, id: ImageId) -> Option<usize> {
@@ -712,8 +734,11 @@ impl<T> LibraryState<T> {
         self.watch_limit
     }
 
+    /// Ansage setzen; gleicher Text wie zuvor bekommt abwechselnd ein
+    /// geschuetztes Leerzeichen, damit er erneut angesagt wird (N7, Spec
+    /// „Ansage-Region“).
     pub fn announce(&mut self, text: String) {
-        self.announcement = text;
+        self.announcement = crate::loupe::repeat_announcement(&self.announcement, text);
     }
 
     pub fn open_request(&self) -> Option<ImageId> {
@@ -879,7 +904,7 @@ impl<T> LibraryState<T> {
                 }
             }
         }
-        self.announcement = announce_patch(&patch, ids.len());
+        self.announce(announce_patch(&patch, ids.len()));
         port.set_meta(ids, patch, req);
     }
 

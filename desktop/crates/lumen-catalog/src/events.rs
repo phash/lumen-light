@@ -9,11 +9,14 @@ use lumen_core::edit_state::ImageEditState;
 
 use crate::Notify;
 use crate::OpenError;
+use crate::batch::{BatchDbError, BatchOutcome, BatchUndoInfo, UndoError};
 use crate::card::{CardId, CardInfo};
 use crate::card_import::CardScanResult;
 use crate::db::OpenInfo;
+use crate::edits::{EditRow, EditVersion};
 use crate::ids::{FolderId, ImageId, ImportId, JobId, VolumeId};
 use crate::jobs::{JobKind, JobProgress, JobSummary};
+use crate::presets::{PresetDbError, PresetId, PresetRow};
 use crate::query::QueryResult;
 use crate::schema::ImageRow;
 use crate::thumbs::ThumbKind;
@@ -64,6 +67,46 @@ pub enum CatalogEvent {
         revision: i64,
         edit_hash: [u8; 32],
     },
+    /// Antwort auf `upsert_edit`, wenn die erwartete Revision nicht passt
+    /// (N7): nichts geschrieben; `current_revision` 0 = keine Zeile.
+    EditConflict {
+        req: u64,
+        id: ImageId,
+        current_revision: i64,
+    },
+    /// Antwort auf `upsert_edit`, wenn der Writer nicht schreiben konnte
+    /// (BUSY, voll, beschaedigt, nicht offen; N7 Task 10): nichts
+    /// geschrieben. Zusaetzlich kommt wie bisher `Error(msg)`.
+    EditFailed {
+        req: u64,
+        id: ImageId,
+        msg: String,
+    },
+    /// Antwort auf `list_presets` (N7, Lese-Thread), sortiert.
+    PresetsListed {
+        req: u64,
+        presets: Vec<PresetRow>,
+    },
+    /// Antwort auf `create_preset`.
+    PresetCreated {
+        req: u64,
+        preset: PresetRow,
+    },
+    /// Antwort auf `replace_preset_body`.
+    PresetChanged {
+        req: u64,
+        preset: PresetRow,
+    },
+    /// Antwort auf `delete_preset`.
+    PresetDeleted {
+        req: u64,
+        id: PresetId,
+    },
+    /// Ein Preset-Befehl ist gescheitert (Text: `PresetDbError::text`).
+    PresetFailed {
+        req: u64,
+        err: PresetDbError,
+    },
     /// Antwort auf `load_edit`; `revision` 0 = keine Zeile. Stand als `Box`
     /// (sonst waere jedes Ereignis > 500 Byte, clippy `large_enum_variant`).
     /// `sidecar` = gemerkte Signatur der zuletzt geschriebenen bzw.
@@ -76,6 +119,14 @@ pub enum CatalogEvent {
         state: Option<Box<ImageEditState>>,
         revision: i64,
         sidecar: Option<StoredSidecar>,
+    },
+    /// Antwort auf `read_edit` (N7, Lese-Thread): Zeile oder `None` ohne
+    /// Bearbeitung bzw. bei Lesefehler (dann zusaetzlich `Error`). Als
+    /// `Box` wie `Edit` (clippy `large_enum_variant`).
+    EditRead {
+        req: u64,
+        id: ImageId,
+        row: Option<Box<EditRow>>,
     },
     /// Neue Bilder im Katalog (Import: je geschriebenem Buendel mit neuen
     /// Zeilen).
@@ -127,10 +178,62 @@ pub enum CatalogEvent {
         missing: u64,
     },
     /// Liegengebliebene Begleitdateien (Neuversuch nach Start, Volume
-    /// online, `reconcile`): Bild, Foto-Pfad, Katalog-Stand. Die App schreibt
-    /// ueber `lumen-io` und meldet `sidecar_written` bzw. `sidecar_failed`.
+    /// online, `reconcile`, Batch): Bild, Foto-Pfad, Katalog-Stand und dessen
+    /// Version (Revision + `edit_hash`, Ruling 10). Die App schreibt ueber
+    /// `lumen-io` und meldet `sidecar_written(id, version, …)` bzw.
+    /// `sidecar_failed`.
     PendingWrites {
-        sidecar: Vec<(ImageId, PathBuf, ImageEditState)>,
+        sidecar: Vec<(ImageId, PathBuf, ImageEditState, EditVersion)>,
+    },
+    /// Eine geschriebene Begleitdatei gehoert zu keinem Katalog-Stand mehr
+    /// (Ruling 10: `sidecar_written` mit veralteter Revision bzw. ohne
+    /// Zeile; Rueckgaengig eines Batch fuer Bilder ohne vorherigen Stand).
+    /// `photo` = Foto-Pfad (letzter Einhaengepunkt); die App loescht die
+    /// Begleitdatei ueber `lumen-io` nur, wenn ihre SHA-256 gleich ist, und
+    /// meldet danach `sidecar_delete_done`. Das Loeschen ist dauerhaft
+    /// vorgemerkt (`pending_deletes`, nach Rueckgaengig und bei jeder
+    /// veralteten Meldung, auch mit vorhandenem Stand: Abschluss-Review
+    /// Nachlauf catalog 1; je Bild eine Vormerkung je SHA-256, also ggf.
+    /// mehrere Meldungen fuer ein Foto, Nachlauf 2 catalog 3) und kommt nach
+    /// jedem Start bzw. Volume-online erneut, ausserdem sofort, wenn Import
+    /// oder Abgleich die vorgemerkte Datei antreffen (auch nach dem
+    /// Uebernehmen der Vormerkung eines entfernten Bildes, Nachlauf 2
+    /// catalog 2); bis dahin uebernimmt der Abgleich die Datei nicht.
+    /// `on_card`: Karten-Volume, nie neben dem Foto loeschen (A47), nur die
+    /// eigene Ausweichdatei.
+    SidecarObsolete {
+        id: ImageId,
+        photo: PathBuf,
+        sha256: [u8; 32],
+        on_card: bool,
+    },
+    /// `Catalog::apply_batch` gespeichert (eine Transaktion); danach
+    /// `ImagesChanged(ids)` und ggf. `PendingWrites`.
+    BatchApplied {
+        req: u64,
+        outcome: BatchOutcome,
+    },
+    /// `Catalog::apply_batch` gescheitert: nichts geschrieben.
+    BatchFailed {
+        req: u64,
+        err: BatchDbError,
+    },
+    /// Antwort auf `Catalog::batch_undo_status`: `None` = nichts
+    /// rueckgaengig zu machen (ein ungueltiger Datensatz ist dann geloescht).
+    BatchUndoStatus {
+        req: u64,
+        info: Option<BatchUndoInfo>,
+    },
+    /// `Catalog::undo_batch`: `n` Bilder zurueckgesetzt; danach
+    /// `ImagesChanged`, ggf. `PendingWrites` und `SidecarObsolete`.
+    BatchUndone {
+        req: u64,
+        n: usize,
+    },
+    /// `Catalog::undo_batch` gescheitert: nichts geaendert.
+    BatchUndoFailed {
+        req: u64,
+        err: UndoError,
     },
     /// Vorschaubild dieses Bildes im Cache neu bzw. ersetzt (400er oder
     /// 1600er): die App laedt die Textur neu. Nicht nach dem Umschluesseln

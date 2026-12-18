@@ -42,6 +42,7 @@ const LEERZUSTAND: &[&str] = &[
     ids::MENU_EDIT,
     ids::MENU_VIEW,
     ids::MENU_LIBRARY,
+    ids::MENU_PRESETS,
     ids::MENU_PLUGINS,
     ids::MENU_HELP,
     ids::EDITOR_DROP_ZONE,
@@ -93,6 +94,9 @@ const DIALOGE: &[&str] = &[
     ids::HELP_DIALOG,
     ids::HELP_CLOSE,
     ids::HELP_SINGLE_KEYS,
+    ids::HELP_SECTION_LIBRARY,
+    ids::HELP_SECTION_COMPARE,
+    ids::HELP_SECTION_EDITOR,
     ids::ABOUT_DIALOG,
     ids::ABOUT_CLOSE,
 ];
@@ -280,6 +284,100 @@ const EXPORT: &[&str] = &[
     ids::EXPORT_QUIT_CANCEL,
 ];
 
+/// N7 Lupe: Szenarien `tests/loupe.rs` `testids_vollstaendig` (Task 4) und
+/// `tests/loupe_zoom.rs` `zoom_testids_vollstaendig` (Task 6).
+const LUPE: &[&str] = &[
+    ids::LOUPE,
+    ids::LOUPE_DIALOG,
+    ids::LOUPE_TITLE,
+    ids::LOUPE_STALE,
+    ids::LOUPE_POSITION,
+    ids::LOUPE_CLOSE,
+    ids::LOUPE_PREV,
+    ids::LOUPE_NEXT,
+    ids::LOUPE_IMAGE,
+    ids::LOUPE_PLACEHOLDER,
+    ids::LOUPE_EDIT,
+    ids::LOUPE_AUTO_ADVANCE,
+    ids::LOUPE_SIDECAR,
+    // Task 6: 1:1-Zoom.
+    ids::LOUPE_ZOOM_TOGGLE,
+    ids::LOUPE_ZOOM_VIEWPORT,
+    ids::LOUPE_ZOOM_IMAGE,
+    ids::LOUPE_ZOOM_HINT,
+    ids::LOUPE_ZOOM_LOADING,
+];
+
+/// N7 Vergleich: Szenario `tests/compare.rs` `testids_vollstaendig` (Task 7).
+const VERGLEICH: &[&str] = &[
+    ids::COMPARE,
+    ids::COMPARE_DIALOG,
+    ids::COMPARE_TITLE,
+    ids::COMPARE_CLOSE,
+    ids::COMPARE_OPEN,
+];
+
+/// N7 Schaerfe-Overlay: Szenario `tests/loupe_sharpness.rs`
+/// `testids_vollstaendig` (Task 7c).
+const SCHAERFE: &[&str] = &[
+    ids::LOUPE_SHARPNESS,
+    ids::LOUPE_SHARPNESS_STATUS,
+    ids::LOUPE_SHARPNESS_LEGEND,
+    ids::COMPARE_SHARPNESS,
+    ids::COMPARE_SHARPNESS_LEGEND,
+];
+
+/// N7 Task 12 Preset-Dialog: Szenarien in `tests/preset_dialog.rs`
+/// (`alle_ids`, `p_oeffnet_und_schliesst`, `laden_dann_liste`,
+/// `katalog_gesperrt_text`, `anwenden_panel_defaults_bei_jedem_oeffnen`).
+const PRESETS: &[&str] = &[
+    ids::EDITOR_PRESETS,
+    ids::PRESET_DIALOG,
+    ids::PRESET_DIALOG_TITLE,
+    ids::PRESET_CLOSE,
+    ids::PRESET_LOADING,
+    ids::PRESET_LIST,
+    ids::PRESET_ERROR,
+    ids::PRESET_UPDATE,
+    ids::PRESET_IMPORT_INPUT,
+    ids::PRESET_SAVE_NAME,
+    ids::PRESET_SAVE_CONFIRM,
+    ids::APPLY_STEP_PANEL,
+    ids::APPLY_STEP_TITLE,
+    ids::APPLY_CANCEL,
+    ids::APPLY_CONFIRM,
+    ids::STEP_CHECKBOXES,
+];
+
+/// N7 Task 12 Smart-Suggestion: Szenario `tests/suggestion.rs`
+/// `banner_aus_readback_der_ausgabe`.
+const VORSCHLAG: &[&str] = &[
+    ids::PRESET_SUGGESTION,
+    ids::PRESET_SUGGESTION_APPLY,
+    ids::PRESET_SUGGESTION_DISMISS,
+];
+
+/// N7 Task 14 Batch-Apply: Szenarien in `tests/batch_apply.rs`
+/// (`knopf_aus_ohne_auswahl`, `bestaetigen_aus_ohne_preset_gruppe_bilder_oder_laufend`,
+/// `preset_unterwegs_geloescht_text`, `fortschritt_ab_300ms`,
+/// `erfolg_toast_ansage_auswahl_leer`, `edit_conflict_katalog_gewinnt_eigener_stand_undo`).
+const BATCH: &[&str] = &[
+    ids::BATCH_APPLY_OPEN,
+    ids::BATCH_APPLY_MODAL,
+    ids::BATCH_PRESET_SELECT,
+    ids::BATCH_APPLY_CONFIRM,
+    ids::BATCH_CANCEL,
+    ids::BATCH_ERROR,
+    ids::BATCH_PROGRESS,
+    ids::BATCH_TOAST,
+    ids::BATCH_TOAST_UNDO,
+    ids::EDITOR_CONFLICT_NOTICE,
+];
+
+/// N7 Task 15 Editor ab 100 %: Szenarien in `tests/editor_loupe_1to1.rs`
+/// (`abzeichen_ab_full_scale_1`, `lose_datei_befehl_aus`).
+const EDITOR_1TO1: &[&str] = &[ids::EDITOR_ZOOM_PREVIEW, ids::EDITOR_LOUPE_1TO1];
+
 #[test]
 fn ids_vollstaendig_abgedeckt() {
     let mut abgedeckt: BTreeSet<&str> = BTreeSet::new();
@@ -315,6 +413,13 @@ fn ids_vollstaendig_abgedeckt() {
         WATCHER,
         XMP,
         EXPORT,
+        LUPE,
+        VERGLEICH,
+        SCHAERFE,
+        PRESETS,
+        VORSCHLAG,
+        BATCH,
+        EDITOR_1TO1,
     ] {
         for id in liste {
             assert!(abgedeckt.insert(id), "{id} doppelt in den Szenarien");
@@ -843,7 +948,14 @@ fn ids_dialoge() {
     t.app().dispatch(cmd::HELP_SHORTCUTS).unwrap();
     t.step();
     t.step();
-    t.pruefe(&[ids::HELP_DIALOG, ids::HELP_CLOSE, ids::HELP_SINGLE_KEYS]);
+    t.pruefe(&[
+        ids::HELP_DIALOG,
+        ids::HELP_CLOSE,
+        ids::HELP_SINGLE_KEYS,
+        ids::HELP_SECTION_LIBRARY,
+        ids::HELP_SECTION_COMPARE,
+        ids::HELP_SECTION_EDITOR,
+    ]);
     t.app().dispatch(cmd::ESCAPE).unwrap();
     t.app().dispatch(cmd::HELP_ABOUT).unwrap();
     t.step();

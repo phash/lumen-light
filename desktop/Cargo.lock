@@ -2031,6 +2031,7 @@ name = "lumen-gpu"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "image",
  "insta",
  "lumen-core",
  "lumen-raw",

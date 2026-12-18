@@ -166,6 +166,59 @@ pub fn p95_ms(werte: &[Duration]) -> Option<f64> {
     Some(v[rang - 1].as_secs_f64() * 1_000.0)
 }
 
+/// Diagnosezaehler der Lupe (N7 Task 5; `LUMEN_DIAG=loupe` schreibt sie ab
+/// Task 16 nach `lumen-diag.json`). Laufen immer mit, auch ohne Diagnose.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct LoupeCounters {
+    /// Wie oft ein Grafikspeicher-Fehler beim Vorab-Entwickeln das
+    /// Vorab-Entwickeln abschaltete (Spec „Vorab laden …“, kein Banner).
+    pub prefetch_disabled_oom: u64,
+    /// Grafikspeicher-Fehler beim Hochladen oder Entwickeln eines
+    /// angezeigten Bildes (aktuelles Lupenbild oder Vergleichsbild).
+    pub shown_oom: u64,
+    /// Wie oft das `Full` der ruhenden Editor-Sitzung an `lumen-loupe-open`
+    /// ging statt eines Decodes (Fix-Runde 1 Task 16).
+    pub session_full_provided: u64,
+    /// Wie oft das abgegebene `Full` der Sitzung beim Zurueckwechseln noch
+    /// bei der Lupe lag und zurueckging (Ruling A, Fix-Runde 2).
+    pub session_full_restored: u64,
+    /// `malloc_trim` nach Lupe/Vergleich zu (Ruling B, Fix-Runde 2).
+    pub heap_trims: u64,
+}
+
+/// Zaehler der Katalog-Edits (N7 Task 10). Laufen immer mit.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct EditCounters {
+    /// `upsert_edit` mit veralteter Revision abgelehnt (`EditConflict`);
+    /// die Konfliktbehandlung im Editor kommt mit Task 14.
+    pub conflicts: u64,
+    /// `upsert_edit` vom Writer nicht geschrieben (`EditFailed`).
+    pub failures: u64,
+}
+
+/// Hoechstens so viele Messzeiten haelt `SharpnessDiag` (die juengsten).
+pub const SHARPNESS_DIAG_MAX: usize = 64;
+
+/// Diagnose der Schaerfemessung (N7 Task 7c): `sharpness_ms` je gemessenem
+/// Bild (CPU-Zeit von `lumen_gpu::sharpness::measure` auf `Full`), in
+/// Reihenfolge der Ergebnisse. Die Ausgabe in `LUMEN_DIAG=loupe` baut
+/// Task 16. Laeuft immer mit, auch ohne Diagnose.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct SharpnessDiag {
+    /// (Katalog-ID, ms) je Messung, hoechstens `SHARPNESS_DIAG_MAX`.
+    pub sharpness_ms: Vec<(i64, f64)>,
+}
+
+impl SharpnessDiag {
+    /// Eine Messung merken (aelteste faellt bei vollem Puffer weg).
+    pub fn push(&mut self, id: i64, ms: f64) {
+        if self.sharpness_ms.len() >= SHARPNESS_DIAG_MAX {
+            self.sharpness_ms.remove(0);
+        }
+        self.sharpness_ms.push((id, ms));
+    }
+}
+
 /// Fenster fuer `interactive_p95` des GPU-Schedulers (N6 Task 20): GPU-
 /// Zeiten der letzten Editor-Frames.
 pub const INTERACTIVE_FRAMES: usize = 120;
@@ -704,6 +757,438 @@ pub fn write_library_json(path: &std::path::Path, j: &LibraryDiagJson) -> std::i
     std::fs::write(path, text)
 }
 
+// ------------------------------------------------------------ Lupe (N7 Task 16)
+
+/// `LUMEN_DIAG=loupe`: Lupen-Ablauf ohne Fenster (`diag_loupe.rs`).
+pub const MODE_LOUPE: &str = "loupe";
+/// Ordner mit den Bildern fuer `LUMEN_DIAG=loupe` (lokale SSD).
+pub const ENV_DIAG_DIR: &str = "LUMEN_DIAG_DIR";
+/// Blaettern je Takt (Spec: 20x im 2-s-Takt, 20x im 200-ms-Takt).
+pub const LOUPE_PAGES: usize = 20;
+/// Mindestzahl unterstuetzter Dateien in `LUMEN_DIAG_DIR` (Spec „Leistung“:
+/// mindestens 20). Der Ablauf blaettert vom ersten Bild 2 x `LOUPE_PAGES`
+/// vorwaerts ohne Umlauf, braucht also so viele Bilder plus das Startbild;
+/// mit 20 stand die Lupe ab Schritt 20 auf dem letzten, schon entwickelten
+/// Bild (Abschluss-Review R2 tooling). `scripts/loupe-corpus.sh` legt genau
+/// so viele an (Test `loupe_korpus_reicht_fuer_alle_schritte`).
+pub const LOUPE_MIN_FILES: usize = 2 * LOUPE_PAGES + 1;
+pub const LOUPE_SLOW_MS: u64 = 2_000;
+pub const LOUPE_FAST_MS: u64 = 200;
+/// Zooms je Takt und Verschiebe-Frames je Zoom.
+pub const LOUPE_ZOOMS: usize = 5;
+pub const LOUPE_PAN_FRAMES: usize = 100;
+/// Blaettern im Abschnitt „Lupe auf dem Bild der Sitzung“ (2-s-Takt).
+pub const LOUPE_SAME_PAGES: usize = 4;
+
+/// Bilder des Ablaufs mit Editor-Sitzung (Fix-Runde 1 Task 16): `(Bild der
+/// Sitzung, erstes Lupenbild des Hauptablaufs)`. Die Sitzung liegt in der
+/// Mitte der Liste, nie auf dem ersten Lupenbild; `None` bei weniger als
+/// zwei Bildern.
+pub fn loupe_session_images<T: Copy>(ids: &[T]) -> Option<(T, T)> {
+    if ids.len() < 2 {
+        return None;
+    }
+    Some((ids[ids.len() / 2], ids[0]))
+}
+
+/// Prueft nach dem ersten Frame nach `LOUPE_NEXT` (der Befehl laeuft im
+/// naechsten `logic()`), dass die Lupe ein anderes Bild zeigt; am
+/// Listenende bliebe sie stehen und der Ablauf maesse das schon entwickelte
+/// Bild (Abschluss-Review R2 tooling).
+pub fn loupe_page_moved(t: f64, vorher: i64, nachher: Option<i64>) -> Result<(), String> {
+    match nachher {
+        Some(n) if n != vorher => Ok(()),
+        _ => Err(format!(
+            "Blaettern bei {t:.0} ms ohne Bildwechsel (Bild {vorher} -> {nachher:?}, Listenende?), mindestens {LOUPE_MIN_FILES} Bilder noetig"
+        )),
+    }
+}
+
+/// `cpu_peak_mb` = schlechterer der beiden Abschnitte (fehlt einer, zaehlt
+/// der andere).
+pub fn loupe_cpu_worst(other: Option<f64>, same: Option<f64>) -> Option<f64> {
+    match (other, same) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// `LUMEN_DIAG=loupe` mit Ordner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoupeDiag {
+    pub dir: PathBuf,
+    /// Ziel von `lumen-diag.json`.
+    pub out: PathBuf,
+}
+
+impl LoupeDiag {
+    /// Aus `LUMEN_DIAG` und `LUMEN_DIAG_DIR`.
+    pub fn from_env() -> Result<Option<LoupeDiag>, String> {
+        Self::from_values(
+            std::env::var(ENV_DIAG).ok().as_deref(),
+            std::env::var(ENV_DIAG_DIR).ok().as_deref(),
+        )
+    }
+
+    /// `Ok(None)` = kein Lupen-Modus; `loupe` ohne Ordner ist ein Fehler.
+    pub fn from_values(diag: Option<&str>, dir: Option<&str>) -> Result<Option<LoupeDiag>, String> {
+        if diag.map(str::trim) != Some(MODE_LOUPE) {
+            return Ok(None);
+        }
+        let dir = dir
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+            .ok_or_else(|| format!("{ENV_DIAG}={MODE_LOUPE} braucht {ENV_DIAG_DIR}"))?;
+        Ok(Some(LoupeDiag {
+            dir: PathBuf::from(dir),
+            out: PathBuf::from(FILE_NAME),
+        }))
+    }
+}
+
+/// Takt des Blaetterns (Spec: 20x im 2-s-Takt, 20x im 200-ms-Takt).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LoupeTakt {
+    #[default]
+    Slow,
+    Fast,
+}
+
+/// Eine Blaetter-Probe: Zeit ab dem Blaettern in ms. `censored` = das
+/// Ereignis kam nicht, bevor weitergeblaettert wurde bzw. der Ablauf
+/// endete; `ms` ist dann die Zeit bis dahin (Untergrenze, mindestens der
+/// Takt) und zaehlt so in die p95 (Abschluss-Review R1 tooling).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PageSample {
+    pub ms: f64,
+    pub takt: LoupeTakt,
+    pub censored: bool,
+}
+
+/// Messwerte des Lupen-Ablaufs. Zeiten in ms ab einem beliebigen Nullpunkt
+/// (der Ablauf nutzt `Instant`, der Test feste Werte).
+///
+/// - `cache`: Blaettern bis zum ersten Frame, in dem das neue Bild etwas
+///   zeigt (Sofortbild oder schon entwickelt).
+/// - `live`: Blaettern bis das neue Bild live entwickelt ist. Der Ablauf
+///   ruft `frame` in jedem Frame (auch beim Warten auf `Full` vor dem Zoom),
+///   ein spaet live gewordenes Bild zaehlt also mit seiner echten Zeit. Kommt
+///   vorher das naechste Blaettern bzw. `end`, zaehlt die Probe zensiert
+///   (`live_missed`, `cache_missed`).
+/// - `zoom_*`: Zoom-Befehl bis die Kachel gezeichnet ist; der erste Zoom des
+///   Ablaufs = `zoom_first_ms`, die uebrigen = `zoom_tile_ms_p95`.
+/// - `ui_cpu`: CPU je Frame beim Verschieben im Zoom.
+/// - Speicher: GPU-Allocator in MB als Delta zum Stand bei Lupen-Start
+///   (`gpu_base`, vor den Lupen-Ausgaben), getrennt ohne/mit Zoom; CPU =
+///   Spitze `VmHWM`.
+#[derive(Clone, Debug, Default)]
+pub struct LoupeProbe {
+    page_at: Option<(f64, LoupeTakt)>,
+    /// Bild der Lupe beim Blaettern (Frames darauf zaehlen nicht).
+    page_from: Option<i64>,
+    shown: bool,
+    pub cache: Vec<PageSample>,
+    pub live: Vec<PageSample>,
+    zoom_at: Option<f64>,
+    pub zoom_ms: Vec<f64>,
+    pub pan_cpu_ms: Vec<f64>,
+    pan_parts_ms: [Vec<f64>; 3],
+    gpu_base: Option<f64>,
+    gpu_peak: Option<f64>,
+    gpu_zoom_peak: Option<f64>,
+    cpu_peak: Option<f64>,
+}
+
+fn max_opt(a: Option<f64>, b: f64) -> Option<f64> {
+    Some(a.map_or(b, |a| a.max(b)))
+}
+
+/// p95 der Proben (`takt = None`: alle), zensierte eingeschlossen.
+fn p95_samples(v: &[PageSample], takt: Option<LoupeTakt>) -> Option<f64> {
+    let ms: Vec<f64> = v
+        .iter()
+        .filter(|s| takt.is_none_or(|t| s.takt == t))
+        .map(|s| s.ms)
+        .collect();
+    p95_of_ms(&ms)
+}
+
+impl LoupeProbe {
+    /// Offene Probe des vorigen Bildes zensiert abschliessen.
+    fn censor(&mut self, t: f64) {
+        if let Some((t0, takt)) = self.page_at.take() {
+            let s = PageSample {
+                ms: t - t0,
+                takt,
+                censored: true,
+            };
+            if !self.shown {
+                self.cache.push(s);
+            }
+            self.live.push(s);
+        }
+    }
+
+    /// Blaettern ausgeloest, die Lupe stand auf Bild `from`. Ein noch nicht
+    /// gezeigtes bzw. nicht live gewordenes voriges Bild zaehlt zensiert.
+    pub fn page(&mut self, t: f64, takt: LoupeTakt, from: i64) {
+        self.censor(t);
+        self.page_at = Some((t, takt));
+        self.page_from = Some(from);
+        self.shown = false;
+    }
+
+    /// Ende des Blaetterns: eine noch offene Probe zaehlt zensiert.
+    pub fn end(&mut self, t: f64) {
+        self.censor(t);
+    }
+
+    /// Ein Frame nach dem Blaettern: `current` = Bild der Lupe, `shown` =
+    /// das aktuelle Bild zeigt etwas, `live` = entwickelt. Zeigt die Lupe
+    /// noch das Bild von vor dem Blaettern (Befehl noch nicht verarbeitet
+    /// oder Listenende), zaehlt der Frame nicht: sonst ging das schon
+    /// entwickelte Bild als Messwert ein (Abschluss-Review R2 tooling).
+    pub fn frame(&mut self, t: f64, current: Option<i64>, shown: bool, live: bool) {
+        let Some((t0, takt)) = self.page_at else {
+            return;
+        };
+        if current.is_none() || current == self.page_from {
+            return;
+        }
+        let s = PageSample {
+            ms: t - t0,
+            takt,
+            censored: false,
+        };
+        if !self.shown && (shown || live) {
+            self.shown = true;
+            self.cache.push(s);
+        }
+        if live {
+            self.live.push(s);
+            self.page_at = None;
+        }
+    }
+
+    /// Zoom eingeschaltet.
+    pub fn zoom(&mut self, t: f64) {
+        self.zoom_at = Some(t);
+    }
+
+    /// Frame im Zoom: `tile` = Kachel gezeichnet.
+    pub fn zoom_frame(&mut self, t: f64, tile: bool) {
+        if tile && let Some(t0) = self.zoom_at.take() {
+            self.zoom_ms.push(t - t0);
+        }
+    }
+
+    /// CPU eines Verschiebe-Frames; `parts` = `logic()`, `ui()`,
+    /// `tessellate` (ms).
+    pub fn pan(&mut self, cpu_ms: f64, parts: [f64; 3]) {
+        self.pan_cpu_ms.push(cpu_ms);
+        for (v, p) in self.pan_parts_ms.iter_mut().zip(parts) {
+            v.push(p);
+        }
+    }
+
+    /// Allocator-Stand bei Lupen-Start (vor den Lupen-Ausgaben).
+    pub fn gpu_base(&mut self, mb: f64) {
+        self.gpu_base = Some(mb);
+    }
+
+    /// Allocator-Stand in einem Frame (`zoomed` = Zoom an).
+    pub fn gpu(&mut self, mb: f64, zoomed: bool) {
+        if zoomed {
+            self.gpu_zoom_peak = max_opt(self.gpu_zoom_peak, mb);
+        } else {
+            self.gpu_peak = max_opt(self.gpu_peak, mb);
+        }
+    }
+
+    /// CPU-Spitze (`VmHWM`).
+    pub fn cpu(&mut self, mb: f64) {
+        self.cpu_peak = max_opt(self.cpu_peak, mb);
+    }
+
+    /// Bisherige CPU-Spitze (`VmHWM`) dieser Probe.
+    pub fn cpu_peak(&self) -> Option<f64> {
+        self.cpu_peak
+    }
+
+    /// Ergebnis; `images`/Adapter setzt der Ablauf.
+    pub fn finish(&self, sharp: &SharpnessDiag, counters: LoupeCounters) -> LoupeDiagJson {
+        let delta = |peak: Option<f64>| match (peak, self.gpu_base) {
+            (Some(p), Some(b)) => Some(p - b),
+            _ => None,
+        };
+        let sharp_ms: Vec<f64> = sharp.sharpness_ms.iter().map(|(_, m)| *m).collect();
+        let tile = self.zoom_ms.get(1..).unwrap_or(&[]);
+        let gemessen = |v: &[PageSample]| v.iter().filter(|s| !s.censored).count();
+        LoupeDiagJson {
+            loupe_cache_ms_p95: p95_samples(&self.cache, None),
+            loupe_live_ms_p95: p95_samples(&self.live, None),
+            loupe_cache_ms_p95_slow: p95_samples(&self.cache, Some(LoupeTakt::Slow)),
+            loupe_cache_ms_p95_fast: p95_samples(&self.cache, Some(LoupeTakt::Fast)),
+            loupe_live_ms_p95_slow: p95_samples(&self.live, Some(LoupeTakt::Slow)),
+            loupe_live_ms_p95_fast: p95_samples(&self.live, Some(LoupeTakt::Fast)),
+            zoom_tile_ms_p95: p95_of_ms(tile),
+            zoom_first_ms: self.zoom_ms.first().copied(),
+            sharpness_ms_p95: p95_of_ms(&sharp_ms),
+            ui_cpu_p95_ms: p95_of_ms(&self.pan_cpu_ms),
+            ui_cpu_parts_p95_ms: self.pan_parts_ms.each_ref().map(|v| p95_of_ms(v)),
+            gpu_peak_mb: delta(self.gpu_peak),
+            gpu_zoom_delta_mb: delta(self.gpu_zoom_peak),
+            cpu_peak_mb: self.cpu_peak,
+            gpu_base_mb: self.gpu_base,
+            prefetch_disabled_oom: counters.prefetch_disabled_oom,
+            shown_oom: counters.shown_oom,
+            session_full_provided: counters.session_full_provided,
+            samples_cache: gemessen(&self.cache),
+            samples_live: gemessen(&self.live),
+            live_missed: self.live.len() - gemessen(&self.live),
+            cache_missed: self.cache.len() - gemessen(&self.cache),
+            samples_zoom: self.zoom_ms.len(),
+            samples_sharpness: sharp_ms.len(),
+            pan_frames: self.pan_cpu_ms.len(),
+            ..LoupeDiagJson::default()
+        }
+    }
+}
+
+/// Inhalt von `lumen-diag.json` im Lupen-Modus.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LoupeDiagJson {
+    /// p95 ueber beide Takte; zensierte Proben (Ereignis kam vor dem
+    /// Weiterblaettern nicht) zaehlen mit ihrer Untergrenze.
+    pub loupe_cache_ms_p95: Option<f64>,
+    pub loupe_live_ms_p95: Option<f64>,
+    /// Dasselbe getrennt fuer den 2-s-Takt (`_slow`) und den 200-ms-Takt
+    /// (`_fast`).
+    #[serde(default)]
+    pub loupe_cache_ms_p95_slow: Option<f64>,
+    #[serde(default)]
+    pub loupe_cache_ms_p95_fast: Option<f64>,
+    #[serde(default)]
+    pub loupe_live_ms_p95_slow: Option<f64>,
+    #[serde(default)]
+    pub loupe_live_ms_p95_fast: Option<f64>,
+    pub zoom_tile_ms_p95: Option<f64>,
+    pub zoom_first_ms: Option<f64>,
+    pub sharpness_ms_p95: Option<f64>,
+    /// CPU `logic()` + `ui()` + `tessellate` je Verschiebe-Frame im Zoom.
+    pub ui_cpu_p95_ms: Option<f64>,
+    /// p95 der Anteile `logic()`, `ui()`, `tessellate` (Diagnose).
+    #[serde(default)]
+    pub ui_cpu_parts_p95_ms: [Option<f64>; 3],
+    /// GPU-Allocator-Spitze ohne Zoom minus Stand bei Lupen-Start.
+    pub gpu_peak_mb: Option<f64>,
+    /// GPU-Allocator-Spitze im Zoom minus Stand bei Lupen-Start (wie
+    /// `ZOOM_PEAK_MB`, Task 1).
+    pub gpu_zoom_delta_mb: Option<f64>,
+    /// `VmHWM` (Spitze des Prozesses), schlechterer Fall der beiden
+    /// Abschnitte mit ruhender Editor-Sitzung (Spec „Speicherbudget“: inkl.
+    /// Editor-Sitzung, Fix-Runde 1 Task 16).
+    pub cpu_peak_mb: Option<f64>,
+    /// Spitze im Hauptablauf: Editor-Sitzung auf einem anderen Bild als dem
+    /// ersten Lupenbild, `Full` der Sitzung geladen.
+    #[serde(default)]
+    pub cpu_peak_other_mb: Option<f64>,
+    /// Spitze im Abschnitt „Lupe auf dem Bild der Sitzung“ (Oeffnen, Zoom,
+    /// Blaettern).
+    #[serde(default)]
+    pub cpu_peak_same_mb: Option<f64>,
+    /// `VmHWM` vor dem Ruecksetzen (Referenz-Import, Vorschaubilder) und
+    /// `VmRSS` beim Oeffnen der Lupe (nach dem Ruecksetzen; Bericht).
+    #[serde(default)]
+    pub cpu_import_peak_mb: Option<f64>,
+    #[serde(default)]
+    pub cpu_base_mb: Option<f64>,
+    /// `false` = `VmHWM` liess sich nicht zuruecksetzen, `cpu_peak_mb`
+    /// enthaelt dann den Import.
+    #[serde(default)]
+    pub cpu_hwm_reset: bool,
+    /// Allocator-Stand bei Lupen-Start.
+    pub gpu_base_mb: Option<f64>,
+    pub prefetch_disabled_oom: u64,
+    pub shown_oom: u64,
+    /// Siehe `LoupeCounters::session_full_provided` (ganzer Ablauf).
+    #[serde(default)]
+    pub session_full_provided: u64,
+    /// Gemessene (nicht zensierte) Proben; `live_missed`/`cache_missed` =
+    /// zensierte.
+    pub samples_cache: usize,
+    pub samples_live: usize,
+    pub live_missed: usize,
+    #[serde(default)]
+    pub cache_missed: usize,
+    pub samples_zoom: usize,
+    pub samples_sharpness: usize,
+    pub pan_frames: usize,
+    pub images: usize,
+    pub adapter: String,
+    pub device_type: String,
+    pub software: bool,
+}
+
+impl LoupeDiagJson {
+    /// Probenzaehler unter ihrem Minimum (Bericht unvollstaendig,
+    /// `LUMEN_DIAG=loupe` endet dann mit Exit != 0). `samples_zoom` braucht
+    /// zwei Zooms (`zoom_tile_ms_p95` nutzt die ab dem zweiten),
+    /// `samples_sharpness` eine Schaerfemessung (Abschluss-Review R2
+    /// tooling).
+    pub fn missing_samples(&self) -> Vec<&'static str> {
+        [
+            ("samples_cache", self.samples_cache, 1),
+            ("samples_live", self.samples_live, 1),
+            ("samples_zoom", self.samples_zoom, 2),
+            ("samples_sharpness", self.samples_sharpness, 1),
+            ("pan_frames", self.pan_frames, 1),
+        ]
+        .into_iter()
+        .filter(|(_, n, min)| n < min)
+        .map(|(k, _, _)| k)
+        .collect()
+    }
+}
+
+/// Schreibt `lumen-diag.json` des Lupen-Modus.
+pub fn write_loupe_json(path: &std::path::Path, j: &LoupeDiagJson) -> std::io::Result<()> {
+    let mut text = serde_json::to_string_pretty(j).map_err(std::io::Error::other)?;
+    text.push('\n');
+    std::fs::write(path, text)
+}
+
+/// `VmHWM` (Spitze des residenten Speichers) des eigenen Prozesses in MB
+/// (nur Linux).
+pub fn hwm_mb() -> Option<f64> {
+    status_mb("VmHWM:")
+}
+
+/// `VmRSS` des eigenen Prozesses in MB (nur Linux).
+pub fn rss_now_mb() -> Option<f64> {
+    status_mb("VmRSS:")
+}
+
+/// Setzt `VmHWM` auf den aktuellen `VmRSS` zurueck (`/proc/self/clear_refs`
+/// = 5, Linux >= 4.0); `false` wenn nicht moeglich. `LUMEN_DIAG=loupe`
+/// misst die Spitze so erst ab dem Oeffnen der Lupe (der Referenz-Import
+/// davor gehoert nicht zum Lupen-Budget).
+pub fn reset_hwm() -> bool {
+    std::fs::write("/proc/self/clear_refs", "5").is_ok()
+}
+
+fn status_mb(key: &str) -> Option<f64> {
+    let s = std::fs::read_to_string("/proc/self/status").ok()?;
+    let kb: f64 = s
+        .lines()
+        .find(|l| l.starts_with(key))?
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()?;
+    Some(kb / 1024.0)
+}
+
 /// Schreibt `lumen-diag.json` (lesbar formatiert).
 pub fn write_json(path: &std::path::Path, j: &DiagJson) -> std::io::Result<()> {
     let mut text = serde_json::to_string_pretty(j).map_err(std::io::Error::other)?;
@@ -865,6 +1350,283 @@ mod tests {
         // Die Diagnose schreibt nie eine Begleitdatei.
         assert!(!lumen_sidecar::beside_path(&foto).exists());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn lupe_sitzung_auf_anderem_bild_und_schlechterer_fall() {
+        let ids: Vec<i64> = (1..=20).collect();
+        assert_eq!(loupe_session_images(&ids), Some((11, 1)));
+        assert_eq!(loupe_session_images(&[7_i64, 8]), Some((8, 7)));
+        assert_eq!(loupe_session_images::<i64>(&[3]), None);
+        assert_eq!(loupe_cpu_worst(Some(800.0), Some(900.0)), Some(900.0));
+        assert_eq!(loupe_cpu_worst(Some(910.0), Some(900.0)), Some(910.0));
+        assert_eq!(loupe_cpu_worst(None, Some(900.0)), Some(900.0));
+        assert_eq!(loupe_cpu_worst(None, None), None);
+        let mut p = LoupeProbe::default();
+        assert_eq!(p.cpu_peak(), None);
+        p.cpu(500.0);
+        p.cpu(400.0);
+        assert_eq!(p.cpu_peak(), Some(500.0));
+    }
+
+    #[test]
+    fn loupe_modus_parsen() {
+        let l = LoupeDiag::from_values(Some("loupe"), Some("/daten/loupe"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(l.dir, PathBuf::from("/daten/loupe"));
+        assert_eq!(l.out, PathBuf::from(FILE_NAME));
+        assert_eq!(
+            LoupeDiag::from_values(Some("library"), Some("/x")),
+            Ok(None)
+        );
+        assert_eq!(LoupeDiag::from_values(None, Some("/x")), Ok(None));
+        let e = LoupeDiag::from_values(Some("loupe"), Some(" ")).unwrap_err();
+        assert!(e.contains(ENV_DIAG_DIR), "{e}");
+        // `library` mit Phase bleibt unberuehrt vom Lupen-Modus.
+        assert_eq!(LibraryDiag::from_values(Some("loupe"), None), Ok(None));
+        assert_eq!(DiagMode::from_value(Some("loupe")), None);
+    }
+
+    /// N7 Task 16: Ablauf mit festen Zeiten -> alle Felder in
+    /// `lumen-diag.json` (p95 naechster Rang, Speicher als Delta zum
+    /// Lupen-Start, Zaehler der Lupe).
+    #[test]
+    fn loupe_diag_schreibt_felder() {
+        let mut p = LoupeProbe::default();
+        p.gpu_base(100.0);
+        // 1. Blaettern: Sofortbild nach 20 ms, live nach 100 ms.
+        p.page(0.0, LoupeTakt::Slow, 0);
+        p.frame(10.0, Some(1), false, false);
+        p.frame(20.0, Some(1), true, false);
+        p.gpu(250.0, false);
+        p.frame(100.0, Some(1), true, true);
+        p.frame(116.0, Some(1), true, true);
+        // 2. Blaettern: vorbereitet, sofort live.
+        p.page(2_000.0, LoupeTakt::Slow, 0);
+        p.frame(2_016.0, Some(1), true, true);
+        // 3. Blaettern im 200-ms-Takt: live kommt nicht mehr (zensiert mit
+        // 200 ms = Zeit bis zum naechsten Blaettern).
+        p.page(4_000.0, LoupeTakt::Fast, 0);
+        p.frame(4_010.0, Some(1), true, false);
+        p.page(4_200.0, LoupeTakt::Fast, 0);
+        p.frame(4_216.0, Some(1), true, true);
+        p.gpu(240.0, false);
+        p.end(4_400.0);
+        // Zwei Zooms: der erste ist `zoom_first_ms`.
+        p.zoom(5_000.0);
+        p.zoom_frame(5_100.0, false);
+        p.zoom_frame(5_300.0, true);
+        p.gpu(600.0, true);
+        p.zoom(6_000.0);
+        p.zoom_frame(6_150.0, true);
+        p.zoom_frame(6_166.0, true);
+        p.pan(1.5, [1.0, 0.25, 0.25]);
+        p.pan(2.5, [2.0, 0.25, 0.25]);
+        p.cpu(500.0);
+        p.cpu(700.0);
+        let mut sharp = SharpnessDiag::default();
+        sharp.push(1, 80.0);
+        sharp.push(2, 120.0);
+        let counters = LoupeCounters {
+            prefetch_disabled_oom: 1,
+            shown_oom: 0,
+            session_full_provided: 2,
+            session_full_restored: 0,
+            heap_trims: 0,
+        };
+        let mut j = p.finish(&sharp, counters);
+        j.images = 20;
+        let nah = |a: Option<f64>, b: f64| a.is_some_and(|a| (a - b).abs() < 1e-6);
+        let ms = |v: &[PageSample]| v.iter().map(|s| s.ms).collect::<Vec<_>>();
+        assert_eq!(ms(&p.cache), vec![20.0, 16.0, 10.0, 16.0], "{p:?}");
+        assert_eq!(ms(&p.live), vec![100.0, 16.0, 200.0, 16.0], "{p:?}");
+        assert_eq!(p.live.iter().filter(|s| s.censored).count(), 1);
+        assert!(nah(j.loupe_cache_ms_p95, 20.0), "{j:?}");
+        assert!(nah(j.loupe_live_ms_p95, 200.0), "{j:?}");
+        assert!(nah(j.loupe_live_ms_p95_slow, 100.0), "{j:?}");
+        assert!(nah(j.loupe_live_ms_p95_fast, 200.0), "{j:?}");
+        assert!(nah(j.zoom_first_ms, 300.0), "{j:?}");
+        assert!(nah(j.zoom_tile_ms_p95, 150.0), "{j:?}");
+        assert!(nah(j.sharpness_ms_p95, 120.0), "{j:?}");
+        assert!(nah(j.ui_cpu_p95_ms, 2.5), "{j:?}");
+        assert!(nah(j.ui_cpu_parts_p95_ms[0], 2.0), "{j:?}");
+        assert!(nah(j.ui_cpu_parts_p95_ms[2], 0.25), "{j:?}");
+        assert!(nah(j.gpu_peak_mb, 150.0), "{j:?}");
+        assert!(nah(j.gpu_zoom_delta_mb, 500.0), "{j:?}");
+        assert!(nah(j.gpu_base_mb, 100.0), "{j:?}");
+        assert!(nah(j.cpu_peak_mb, 700.0), "{j:?}");
+        assert_eq!(j.prefetch_disabled_oom, 1);
+        assert_eq!(j.session_full_provided, 2);
+        assert_eq!(
+            (
+                j.samples_cache,
+                j.samples_live,
+                j.live_missed,
+                j.cache_missed,
+                j.samples_zoom
+            ),
+            (4, 3, 1, 0, 2)
+        );
+        assert!(j.missing_samples().is_empty(), "{j:?}");
+        assert_eq!((j.samples_sharpness, j.pan_frames), (2, 2));
+        let d = std::env::temp_dir().join(format!("lumen-loupe-diag-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let datei = d.join(FILE_NAME);
+        write_loupe_json(&datei, &j).unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&datei).unwrap()).unwrap();
+        for k in [
+            "loupe_cache_ms_p95",
+            "loupe_live_ms_p95",
+            "loupe_live_ms_p95_slow",
+            "loupe_live_ms_p95_fast",
+            "loupe_cache_ms_p95_slow",
+            "loupe_cache_ms_p95_fast",
+            "zoom_tile_ms_p95",
+            "zoom_first_ms",
+            "sharpness_ms_p95",
+            "ui_cpu_p95_ms",
+            "gpu_peak_mb",
+            "gpu_zoom_delta_mb",
+            "cpu_peak_mb",
+            "prefetch_disabled_oom",
+        ] {
+            assert!(v.get(k).is_some_and(|x| !x.is_null()), "{k} fehlt: {v}");
+        }
+        assert_eq!(v["prefetch_disabled_oom"], 1);
+        let zurueck: LoupeDiagJson = serde_json::from_value(v).unwrap();
+        assert_eq!(zurueck, j);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Abschluss-Review R1 tooling: ein Bild, das erst nach dem Takt live
+    /// wird (Warten auf `Full` vor dem Zoom), zaehlt mit seiner echten Zeit;
+    /// ein vor dem naechsten Blaettern nie gezeigtes bzw. nie live gewordenes
+    /// Bild zaehlt zensiert (Zeit bis zum Weiterblaettern, Untergrenze) und
+    /// verfaellt nicht; 2-s- und 200-ms-Takt getrennt.
+    #[test]
+    fn loupe_zensiert_verpasste_und_trennt_takte() {
+        let mut p = LoupeProbe::default();
+        // 2-s-Takt: live erst nach 2 100 ms (waehrend des Wartens auf Full).
+        p.page(0.0, LoupeTakt::Slow, 0);
+        p.frame(30.0, Some(1), true, false);
+        p.frame(2_100.0, Some(1), true, true);
+        // 2-s-Takt: nie live vor dem naechsten Blaettern -> zensiert 2 000.
+        p.page(3_000.0, LoupeTakt::Slow, 0);
+        p.frame(3_020.0, Some(1), true, false);
+        // 200-ms-Takt: zeigt nichts vor dem naechsten Blaettern.
+        p.page(5_000.0, LoupeTakt::Fast, 0);
+        p.frame(5_100.0, Some(1), false, false);
+        // Vorbereitet.
+        p.page(5_200.0, LoupeTakt::Fast, 0);
+        p.frame(5_216.0, Some(1), true, true);
+        // Am Ende noch offen.
+        p.page(5_400.0, LoupeTakt::Fast, 0);
+        p.frame(5_420.0, Some(1), true, false);
+        p.end(5_600.0);
+        // Nach `end` zaehlt kein Frame mehr.
+        p.frame(5_700.0, Some(1), true, true);
+        let j = p.finish(&SharpnessDiag::default(), LoupeCounters::default());
+        let nah = |a: Option<f64>, b: f64| a.is_some_and(|a| (a - b).abs() < 1e-6);
+        assert!(nah(j.loupe_live_ms_p95, 2_100.0), "{j:?}");
+        assert!(nah(j.loupe_live_ms_p95_slow, 2_100.0), "{j:?}");
+        assert!(nah(j.loupe_live_ms_p95_fast, 200.0), "{j:?}");
+        assert!(nah(j.loupe_cache_ms_p95, 200.0), "{j:?}");
+        assert!(nah(j.loupe_cache_ms_p95_slow, 30.0), "{j:?}");
+        assert!(nah(j.loupe_cache_ms_p95_fast, 200.0), "{j:?}");
+        // Gemessen (nicht zensiert) bzw. zensiert.
+        assert_eq!((j.samples_live, j.live_missed), (2, 3), "{j:?}");
+        assert_eq!((j.samples_cache, j.cache_missed), (4, 1), "{j:?}");
+    }
+
+    /// Fehlt eine Probe, ist der Bericht unvollstaendig (`run` endet dann
+    /// mit Exit != 0).
+    #[test]
+    fn loupe_fehlende_proben() {
+        let voll = LoupeDiagJson {
+            samples_cache: 3,
+            samples_live: 2,
+            samples_zoom: 5,
+            samples_sharpness: 4,
+            pan_frames: 100,
+            ..LoupeDiagJson::default()
+        };
+        assert!(voll.missing_samples().is_empty());
+        let j = LoupeDiagJson {
+            samples_live: 0,
+            pan_frames: 0,
+            ..voll.clone()
+        };
+        assert_eq!(j.missing_samples(), vec!["samples_live", "pan_frames"]);
+        assert_eq!(
+            LoupeDiagJson::default().missing_samples(),
+            vec![
+                "samples_cache",
+                "samples_live",
+                "samples_zoom",
+                "samples_sharpness",
+                "pan_frames"
+            ]
+        );
+        // Abschluss-Review R2 tooling: keine Schaerfemessung bzw. nur ein
+        // Zoom (`zoom_tile_ms_p95` nutzt die Zooms ab dem zweiten) fehlen.
+        let ohne_schaerfe = LoupeDiagJson {
+            samples_sharpness: 0,
+            ..voll.clone()
+        };
+        assert_eq!(ohne_schaerfe.missing_samples(), vec!["samples_sharpness"]);
+        let ein_zoom = LoupeDiagJson {
+            samples_zoom: 1,
+            ..voll.clone()
+        };
+        assert_eq!(ein_zoom.missing_samples(), vec!["samples_zoom"]);
+    }
+
+    /// Abschluss-Review R2 tooling: Frames, in denen die Lupe noch das Bild
+    /// von vor dem Blaettern zeigt (Listenende, Befehl noch nicht
+    /// verarbeitet), zaehlen nicht als Messwert; bleibt es dabei, zaehlt die
+    /// Probe zensiert. Der Ablauf bricht dann ab (`loupe_page_moved`).
+    #[test]
+    fn loupe_blaettern_ohne_bildwechsel_zaehlt_nicht() {
+        let mut p = LoupeProbe::default();
+        p.page(0.0, LoupeTakt::Slow, 1);
+        p.frame(16.0, Some(2), true, true);
+        // Listenende: die Lupe bleibt auf Bild 2 (schon entwickelt).
+        p.page(2_000.0, LoupeTakt::Fast, 2);
+        p.frame(2_016.0, Some(2), true, true);
+        p.frame(2_032.0, Some(2), true, true);
+        p.end(2_200.0);
+        let j = p.finish(&SharpnessDiag::default(), LoupeCounters::default());
+        assert_eq!((j.samples_cache, j.samples_live), (1, 1), "{j:?}");
+        assert_eq!((j.cache_missed, j.live_missed), (1, 1), "{j:?}");
+        // Wechselt das Bild erst einen Frame spaeter, zaehlt die echte Zeit.
+        let mut q = LoupeProbe::default();
+        q.page(0.0, LoupeTakt::Fast, 1);
+        q.frame(16.0, Some(1), true, true);
+        q.frame(32.0, Some(2), true, false);
+        let j = q.finish(&SharpnessDiag::default(), LoupeCounters::default());
+        assert_eq!(j.loupe_cache_ms_p95_fast, Some(32.0), "{j:?}");
+        assert_eq!(loupe_page_moved(16.0, 1, Some(2)), Ok(()));
+        let e = loupe_page_moved(16.0, 2, Some(2)).unwrap_err();
+        assert!(e.contains("Bildwechsel"), "{e}");
+        assert!(loupe_page_moved(16.0, 2, None).is_err());
+    }
+
+    /// Abschluss-Review R2 tooling: der Ablauf blaettert vom ersten Bild
+    /// 2 x `LOUPE_PAGES` vorwaerts ohne Umlauf, also braucht er mindestens
+    /// so viele Bilder plus das Startbild; `loupe-corpus.sh` legt genau so
+    /// viele an.
+    #[test]
+    fn loupe_korpus_reicht_fuer_alle_schritte() {
+        let min = LOUPE_MIN_FILES;
+        assert!(min > 2 * LOUPE_PAGES, "{min}");
+        let skript = include_str!("../../../scripts/loupe-corpus.sh");
+        let count: usize = skript
+            .lines()
+            .find_map(|z| z.strip_prefix("COUNT="))
+            .and_then(|v| v.trim().parse().ok())
+            .expect("COUNT= in loupe-corpus.sh");
+        assert_eq!(count, LOUPE_MIN_FILES);
     }
 
     #[test]

@@ -30,7 +30,7 @@ use lumen_core::auto_straighten::{
     ANALYSIS_SIZE as STRAIGHTEN_ANALYSIS_SIZE, analyze_straighten_angle, next_straighten_angle,
 };
 use lumen_core::edit_state::ImageEditState;
-use lumen_core::editor::keys::{EscStep, KeyContext, cmd, escape_step};
+use lumen_core::editor::keys::{EscInput, EscStep, KeyContext, Overlay, cmd, escape_step};
 use lumen_core::editor::overlay::{OverlayCtx, OverlayEdit};
 use lumen_core::editor::slider_keys::SliderSpec;
 use lumen_core::editor::view::{PAN_STEP_PX, View, uv_to_texel};
@@ -49,8 +49,15 @@ use lumen_sidecar::{Fingerprint, Loaded, SidecarStore};
 
 use lumen_catalog::events::StoredSidecar;
 use lumen_catalog::xmp::LabelLang;
-use lumen_catalog::{CatalogEvent, ImageId, VolumeKind};
+use lumen_catalog::{
+    CatalogEvent, EditVersion, ImageId, PresetBodyState, PresetDbError, PresetId, PresetOrigin,
+    PresetRow, VolumeKind,
+};
+use lumen_core::edit_state::PresetGeometry;
+use lumen_core::presets::{PresetBody, export_file_name, profile_state, validate_preset_name};
+use lumen_core::profile_yaml::{ProfileFile, serialize_profile_yaml};
 use lumen_core::sched::CpuBudget;
+use lumen_core::suggest_preset::Genre;
 
 use crate::autosave::{
     AutosaveQueue, Block, FingerprintOutcome, LoadInfo, QuitProgress, SaveStatus, WriteOrder,
@@ -61,6 +68,7 @@ use crate::builtin_panels::{
     axis_value, hsl_axis_label, hsl_channel_label, mask_feather, panel_cmd, panel_id, param,
     param_def, parse_hsl_param, parse_mask_param,
 };
+use crate::catalog_bridge::thumb_io::ThumbIo;
 use crate::catalog_bridge::{CatalogPort, system_cpu_budget};
 use crate::clock::{Clock, FakeClock, Millis};
 use crate::commands::{CommandBus, CommandEnv};
@@ -73,6 +81,7 @@ use crate::io_worker::{IoJob, IoResult, IoWorker, PendingOutcome, Waker, beside_
 use crate::library::batch_bar::{self, BatchAction};
 use crate::library::card_dialog::{self, CardAction, CardDialog};
 use crate::library::filter_bar::{self, FilterAction};
+use crate::library::meta_controls::PickerState;
 use crate::library::pages::{self, PageAction};
 use crate::library::sources::{self, SourceAction, SourcesView};
 use crate::library::state::LibraryDialog;
@@ -85,12 +94,15 @@ use crate::lifecycle::{
     write_pending_sync,
 };
 use crate::loader::{Loader, LoaderEvent};
+use crate::loupe::{FakeLoupeOpen, LoupeOpenPort, LoupeOpener, LoupePrep, LoupeView};
 use crate::open_ui::{dialog_start_dir, drop_hint_visible, first_openable};
 use crate::params::params_for_state;
-use crate::render::{PreparedKind, PreparedValue, ReadbackRequest, RenderError, Renderer, Target};
+use crate::render::{
+    PreparedKind, PreparedValue, ReadbackRequest, RenderError, RenderSlot, Renderer, Target,
+};
 use crate::session::{
     Banner, BannerAction, BannerKind, CatalogEdit, OpenOrigin, RebuildTimer, Session, Stage,
-    banner_cmd, proxy_rebuild_needed, raw_error_text,
+    SuggestPhase, banner_cmd, proxy_rebuild_needed, raw_error_text,
 };
 use crate::settings::{LibrarySource, Settings, SettingsWriter};
 use crate::thumb_jobs::{EditorThumbReq, ThumbDeps, ThumbJobs, job_from_wanted};
@@ -98,12 +110,16 @@ use crate::ui::export_dialog::{self, ExportDialog, ExportDialogAction};
 use crate::ui::mask_list::{MaskListAction, MaskListView};
 use crate::ui::overlay::{self, OverlayOutput};
 use crate::ui::panels::{Choice, CurveHost, CurveOps, Gesture, PanelHost, ParamView};
+use crate::ui::preset_dialog::{PresetAction, PresetDialog};
 use crate::ui::viewport::{self, ViewUi, ViewportInput};
 use crate::ui::{
-    self, about, announce, banners, help, histogram, ids, quit, sidebar, slider, toolbar,
+    self, about, announce, banners, help, histogram, ids, preset_dialog, quit, sidebar, slider,
+    suggestion, toolbar,
 };
 use crate::view::View as MainView;
 use crate::{START_WINDOW_SIZE, cli, device, strings, theme};
+
+mod batch;
 
 /// Wofuer ein Readback von `out_full` laeuft (Spec „Auto-Ton und Auto-WB“,
 /// „WB-Pipette“).
@@ -158,6 +174,10 @@ pub const CPU_INTERACTION_MS: Millis = 250;
 /// Hoechstzahl gemerkter stderr-Zeilen (`LumenApp::stderr_lines`).
 const STDERR_KEEP: usize = 32;
 
+/// Lange Kante (Geraetepixel) der Vorschaubild-Anforderungen von Lupe und
+/// Vergleich bis zum ersten gezeichneten Frame (danach die Bildflaeche).
+const LOUPE_PX_START: u32 = 1600;
+
 /// Verzoegerung beim Blaettern mit gehaltener Taste.
 pub const HELD_NAV_DELAY_MS: Millis = 150;
 
@@ -184,6 +204,22 @@ pub trait FileDialogPort: Send + Sync {
     /// Umsetzung wie „kein Dialog verfuegbar“.
     fn pick_folder(&self, start: Option<PathBuf>) -> Result<Option<PathBuf>, DialogMissing> {
         let _ = start;
+        Err(DialogMissing)
+    }
+    /// YAML-Profil zum Import waehlen (N7 Task 13, Filter „YAML-Profil
+    /// (*.yaml;*.yml)“); ohne eigene Umsetzung wie „kein Dialog“.
+    fn pick_profile(&self, start: Option<PathBuf>) -> Result<Option<PathBuf>, DialogMissing> {
+        let _ = start;
+        Err(DialogMissing)
+    }
+    /// Ziel fuer den YAML-Export (Vorschlag `default_name`); das
+    /// Ueberschreiben einer vorhandenen Datei bestaetigt der System-Dialog.
+    fn save_profile(
+        &self,
+        start: Option<PathBuf>,
+        default_name: &str,
+    ) -> Result<Option<PathBuf>, DialogMissing> {
+        let _ = (start, default_name);
         Err(DialogMissing)
     }
 }
@@ -232,6 +268,9 @@ pub struct AppDeps<R> {
     /// Export-Thread `lumen-export` (N8 Task 8); `None` = kein Export
     /// (Tests, Selbsttest).
     pub export: Option<Box<dyn ExportBackend>>,
+    /// Decode der Lupe (N7 Task 4); `None` = echter Thread
+    /// `lumen-loupe-open` ueber `registry`.
+    pub loupe_open: Option<Box<dyn LoupeOpenPort>>,
 }
 
 impl<R> AppDeps<R> {
@@ -256,6 +295,7 @@ impl<R> AppDeps<R> {
             reveal: None,
             thumbs: None,
             export: None,
+            loupe_open: Some(Box::new(FakeLoupeOpen::default())),
         }
     }
 }
@@ -281,6 +321,21 @@ enum OpenUiResult {
     CardTarget(Result<Option<PathBuf>, DialogMissing>),
     /// Fester Zielordner im Export-Dialog („…“, N8).
     ExportFolder(Result<Option<PathBuf>, DialogMissing>),
+    /// Smart-Suggestion (N7 Task 12): Genre aus der Statistik der
+    /// Ausgabe des Bildes `generation`.
+    Suggestion {
+        generation: u64,
+        genre: Option<Genre>,
+    },
+    /// YAML-Profil zum Import gewaehlt (N7 Task 13); der Auftrag steht in
+    /// `LumenApp::profile_import`.
+    ProfilePick(Result<Option<PathBuf>, DialogMissing>),
+    /// Ziel des YAML-Exports: Text und Dialog-Nummer beim Ausloesen.
+    ProfileSave {
+        result: Result<Option<PathBuf>, DialogMissing>,
+        text: String,
+        dialog: Option<u64>,
+    },
 }
 
 /// Generation der `fetch_rows`-Anfragen des Exports: ihre `Rows` gehen an
@@ -400,6 +455,31 @@ pub struct NoiseState {
     pub full: bool,
 }
 
+/// Laufender Schreibauftrag des Preset-Dialogs (N7 Task 12): Anfrage,
+/// Bild-Generation und Dialog-Nummer beim Absenden. Die Antwort setzt
+/// `loaded` nur fuer dasselbe Bild und faerbt nur denselben Dialog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PresetWrite {
+    req: u64,
+    generation: Option<u64>,
+    dialog: u64,
+    /// YAML-Import (N7 Task 13): `Some(true)` aus dem Editor (das neue
+    /// Preset wird `loaded`), `Some(false)` aus der Bibliothek (nur Ansage).
+    import: Option<bool>,
+}
+
+/// Laufender YAML-Import (N7 Task 13): von der Dateiwahl bis zum
+/// `create_preset`. Ein Import zur Zeit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProfileImport {
+    /// Ausgeloest im Editor (sonst Bibliothek).
+    editor: bool,
+    /// Bild-Generation beim Ausloesen.
+    generation: Option<u64>,
+    /// Nummer des Preset-Dialogs, aus dem importiert wurde.
+    dialog: Option<u64>,
+}
+
 pub struct LumenApp<R: Renderer> {
     /// Ablege-Hinweis im Leerzustand (Drag & Drop geht unter Wayland nicht).
     pub drop_hint: bool,
@@ -418,6 +498,11 @@ pub struct LumenApp<R: Renderer> {
     /// Vorschaubild-Auftraege, Editor-Vorschaubild, GPU-Scheduler (N6 Task 20).
     thumbs: ThumbJobs,
     banners: Vec<Banner>,
+    /// Fehlerbanner (Decode, Render, Dateidialog), das ein Katalog-
+    /// Schreibfehler (`CatalogWrite`, gleicher Platz) verdraengt hat: kommt
+    /// zurueck, sobald der Schreibfehler erledigt bzw. geschlossen ist
+    /// (Abschluss-Review R2 app-data 7).
+    displaced_error: Option<Banner>,
     folder: FolderNav,
     /// Startpfad: erst als Ordner versuchen, sonst als Datei oeffnen.
     start_probe: Option<PathBuf>,
@@ -483,6 +568,36 @@ pub struct LumenApp<R: Renderer> {
     readback_wanted: Option<(ReadbackPurpose, ReadbackRequest)>,
     /// Readback unterwegs.
     readback_pending: Option<ReadbackPurpose>,
+    /// N7 Task 14: Batch-Apply, Toast und Rueckgaengig (`app/batch.rs`).
+    batch: batch::BatchUi,
+    /// N7 Task 12: offener Preset-Dialog.
+    preset_dialog: Option<PresetDialog>,
+    /// Ausloeser des Preset-Dialogs fuer die Fokus-Rueckgabe beim Schliessen
+    /// (Spec „Dialoge“): `Some(test_id)` = Knopf, `None` = Taste/Menue
+    /// (Viewport). Abschluss-Review R2 app-data 2.
+    preset_return: Option<&'static str>,
+    /// Der naechste `builtin.presets.open` kommt vom Knopf `editor-presets`.
+    preset_from_button: bool,
+    /// Fokuswunsch per Test-ID fuer das naechste `ui()` (Knoepfe mit
+    /// Auto-ID, `a11y::request_focus_wish`).
+    focus_wish: Option<&'static str>,
+    /// Laufender Schreibauftrag des Dialogs (Speichern, Ueberschreiben,
+    /// Loeschen); die Antwort zaehlt auch, wenn der Dialog schon zu ist.
+    preset_write: Option<PresetWrite>,
+    /// In `ui()` gesammelte Dialog-Aktionen, abgearbeitet in `logic()`;
+    /// je Aktion Dialog-Nummer und Bild-Generation (sonst verworfen).
+    preset_actions: Vec<(u64, u64, PresetAction)>,
+    /// Laufende Nummer der Preset-Dialoge (`PresetDialog::serial`).
+    preset_dialog_serial: u64,
+    /// N7 Task 13: laufender YAML-Import (Dateiwahl, Lesen auf `lumen-io`).
+    profile_import: Option<ProfileImport>,
+    /// Export des geladenen Presets ueber das Menue: (Listenabfrage, Preset).
+    profile_export_list: Option<(u64, PresetId)>,
+    /// Laufende YAML-Schreibauftraege auf `lumen-io`: Ziel, Dialog-Nummer.
+    profile_writes: Vec<(PathBuf, Option<u64>)>,
+    /// Liste fuer „Anwenden“ der Smart-Suggestion: (Anfrage, Genre,
+    /// Bild-Generation).
+    suggest_req: Option<(u64, Genre, u64)>,
     /// Zuletzt auf stderr geschriebene Meldungen (`stderr_lines`).
     stderr_lines: Vec<String>,
     /// Letztes Histogramm des angezeigten Ziels.
@@ -551,10 +666,46 @@ pub struct LumenApp<R: Renderer> {
     /// Im Editor geoeffnete Katalog-Bilder dieser Sitzung (Foto -> ID,
     /// Karte): Autosave schreibt zuerst in den Katalog (N6 Task 16).
     catalog_photos: HashMap<PathBuf, CatalogPhoto>,
-    /// Autosave-Auftrag eines Katalog-Bildes -> (ID, `savedAt`).
-    catalog_tickets: HashMap<u64, (ImageId, String)>,
-    /// Auftraege aus `CatalogEvent::PendingWrites` -> ID.
-    pending_tickets: HashMap<u64, ImageId>,
+    /// Autosave-Auftrag eines Katalog-Bildes -> Katalog-Teil (ID,
+    /// `savedAt`, Antwort auf sein `upsert_edit`, Ergebnis der Datei).
+    catalog_tickets: HashMap<u64, CatalogTicket>,
+    /// Je Katalog-Bild hoechstens ein `upsert_edit` unterwegs; der naechste
+    /// Stand wartet (der juengste gewinnt) und geht mit der Revision der
+    /// Antwort raus (N7 Task 10, Fix 1).
+    upserts: HashMap<ImageId, UpsertLane>,
+    /// Juengster Stand je Bild nach einem Writer-Fehler (`EditFailed`), fuer
+    /// den naechsten Ausloeser (neuer Stand, Fokus zurueck).
+    upsert_retry: HashMap<ImageId, PendingUpsert>,
+    /// Katalog-Ereignisse, die das blockierende Warten (`write_blocking`)
+    /// nicht selbst verarbeitet: danach normal in `poll_catalog`.
+    deferred_catalog: Vec<CatalogEvent>,
+    /// Edit-Revision von Katalog-Bildern, die nicht mehr offen sind, deren
+    /// Autosave aber noch arbeitet (Wiederholung, Fingerabdruck, Beenden):
+    /// beim Bildwechsel aus `Session::edit_revision` hierher verschoben, beim
+    /// erneuten Oeffnen bzw. ohne offene Arbeit entfernt. Ein Bild steht nie
+    /// zugleich hier und in der Sitzung (N7 Task 10).
+    parked_revisions: HashMap<ImageId, i64>,
+    /// Eigene Staende, die ein Katalog-Konflikt ueberholt hat (Batch, fremde
+    /// Aenderung): nichts geht verloren, die Konfliktbehandlung (Task 14)
+    /// bietet sie an. Je Bild der juengste (`at_ms`).
+    lost_own: HashMap<ImageId, (i64, ImageEditState)>,
+    /// Begleitdatei des offenen Bildes nach dem Neuladen des Katalog-Stands
+    /// (`apply_reload`) neu schreiben, ohne `upsert_edit`: Bild -> Revision
+    /// und `edit_hash` dieses Stands. Ein Autosave-Auftrag mit genau diesem
+    /// Stand wird damit gestempelt; ein anderer Stand hebt den Eintrag auf
+    /// (N7 Abschluss-Review R2 app-data 1/4).
+    sidecar_resync: HashMap<ImageId, EditVersion>,
+    /// Veraltete Begleitdateien, deren Loeschen wartet, bis der Autosave
+    /// des Fotos ruht (N7 Task 11, Fix-Runde 1): (Foto, SHA-256) -> (Bild,
+    /// Karte). Je Foto mehrere Dateien moeglich (eine Vormerkung je SHA-256,
+    /// Abschluss-Review Nachlauf 2 catalog 3).
+    obsolete_waiting: HashMap<(PathBuf, [u8; 32]), (ImageId, bool)>,
+    /// Zaehler der Katalog-Edits (N7 Task 10: Revisionskonflikte bis zur
+    /// Konfliktbehandlung im Editor, Task 14).
+    edit_counters: crate::diag::EditCounters,
+    /// Auftraege aus `CatalogEvent::PendingWrites` -> (ID, Version des
+    /// Standes: Revision + `edit_hash`, Ruling 10).
+    pending_tickets: HashMap<u64, (ImageId, EditVersion)>,
     /// Groesse und Fingerabdruck geoeffneter Katalog-Fotos (spart beim
     /// Neuversuch liegengebliebener Begleitdateien das Lesen des Fotos).
     known_fp: HashMap<PathBuf, (u64, Fingerprint)>,
@@ -583,6 +734,78 @@ pub struct LumenApp<R: Renderer> {
     export_pending_seq: u64,
     /// Offene Liste `export-errors` dieses Stapels.
     export_result: Option<ExportJobId>,
+    /// Offene Lupe (N7).
+    loupe: Option<LoupeView>,
+    loupe_open: Box<dyn LoupeOpenPort>,
+    loupe_prep: LoupePrep<R::Prepared>,
+    /// Eigenes Lesen aus `thumbs.sqlite` in Lupengroesse (ein Thread).
+    loupe_io: Option<ThumbIo>,
+    /// Generation je gezeigtem Bild (verwirft alte Decode-/Upload-Ergebnisse).
+    loupe_gen: u64,
+    /// Liste der Bibliothek beim letzten Abgleich.
+    loupe_ids: Vec<i64>,
+    loupe_picker: PickerState,
+    /// Lange Kante der Lupe in Geraetepixeln (letzter Frame).
+    loupe_px: u32,
+    /// Naechster Zeitpunkt fuer „Vorschaubild auffrischen“.
+    loupe_refresh_at: Option<Millis>,
+    /// Naechster Zeitpunkt, ab dem ein schwerer Vorab-Render starten darf
+    /// (250 ms Ruhe, Task 5).
+    loupe_prefetch_at: Option<Millis>,
+    /// Zuletzt an `lumen-loupe-open` gesendetes Fenster (nur bei Aenderung
+    /// neu senden).
+    loupe_sent: Option<(
+        [Option<crate::loupe::open::WindowEntry>; 3],
+        lumen_core::library::loupe::NavDir,
+    )>,
+    /// In diesem `logic()` wechselte das aktuelle Bild (Blaetter-Frame: kein
+    /// Vorab-Render).
+    loupe_stepped: bool,
+    /// Vorschaubild-Anfragen der Lupe an ihren `ThumbIo` (Tests).
+    loupe_thumb_log: Vec<(ImageId, u32)>,
+    /// Vorschaubild-Lesen der Lupe bzw. des Vergleichs, das `ThumbIo` mit
+    /// `retry` zurueckgab (Cache-Datei gerade nicht lesbar): Bild und Frist
+    /// fuer den naechsten Versuch (Abschluss-Review R1).
+    loupe_thumb_retry: Vec<(ImageId, Millis)>,
+    /// Diagnosezaehler der Lupe (N7 Task 5).
+    loupe_counters: crate::diag::LoupeCounters,
+    /// Die GPU-Mittel des Editors sind seit dem Oeffnen der Lupe frei.
+    editor_gpu_released: bool,
+    /// Ruling A (Task 16 Fix-Runde 2): abgegebenes `Full` der ruhenden
+    /// Sitzung, solange Lupe/Vergleich offen sind. `Weak`: lebt nur, solange
+    /// die Lupe es haelt (Uebergabe); beim Zurueckwechseln zurueck an den
+    /// Loader, sonst Neu-Decode.
+    session_full_weak: Option<(u64, std::sync::Weak<lumen_raw::Rgb16Image>)>,
+    /// Starke Referenz bis zur Uebergabe an die Lupe (`loupe_release_hold`:
+    /// Bild nicht im Fenster, oder seine Zeile ist da und der Fensterauftrag
+    /// hat es bereitgestellt).
+    session_full_hold: Option<Arc<lumen_raw::Rgb16Image>>,
+    /// Offene Lupen-Anforderungen aus `ui()`/`dispatch`, `tick_loupe` fuehrt
+    /// sie aus.
+    loupe_reqs: Vec<crate::loupe::LoupeReq>,
+    /// Was der letzte Frame im 1:1-Zoom gezeichnet hat (Tests, Diagnose).
+    loupe_zoom_drawn: Option<crate::loupe::zoom::ZoomDrawn>,
+    /// Stand des Editors fuer die aus dem Editor geoeffnete Lupe (Task 15):
+    /// (Katalog-ID, Stand); gilt dort vor dem Katalog-Edit.
+    loupe_own: Option<(i64, ImageEditState)>,
+    /// Offener Vergleich zweier Bilder (N7 Task 7); nie zugleich mit der
+    /// Lupe.
+    compare: Option<crate::loupe::compare::CompareView>,
+    /// Lange Kante (Geraetepixel) einer Vergleichsflaeche (Vorschaubilder;
+    /// getrennt von `loupe_px`).
+    compare_px: u32,
+    /// Farblabel-Menues der beiden Vergleichsbilder.
+    compare_pickers: [PickerState; 2],
+    /// Ausloeser des naechsten `builtin.library.compare_open` (Knopf
+    /// `compare-open`); `None` = Befehl (Taste, Menue).
+    compare_trigger: Option<crate::loupe::compare::CompareTrigger>,
+    /// Schaerfe-Anzeige (N7 Task 7c): ein Zustand fuer Lupe und Vergleich,
+    /// bewusst nicht in `settings.toml` (nach Neustart aus).
+    sharpness: crate::loupe::SharpnessView,
+    /// Messzeiten der Schaerfemessung je Bild (Diagnose).
+    sharpness_diag: crate::diag::SharpnessDiag,
+    /// Was der letzte Frame der Lupe vom Overlay zeichnete (Basis, Kachel).
+    loupe_sharp_drawn: [bool; 2],
 }
 
 /// Ein im Editor geoeffnetes Katalog-Bild.
@@ -591,6 +814,66 @@ struct CatalogPhoto {
     id: ImageId,
     /// Karten-Volume: Begleitdatei nur in den Ausweichordner (A47).
     card: bool,
+}
+
+/// Katalog-Teil eines Autosave-Auftrags (N7 Task 10, Fix 1).
+#[derive(Debug)]
+struct CatalogTicket {
+    id: ImageId,
+    /// `savedAt` der Datei (fuer `sidecar_written`).
+    saved_at: String,
+    /// `edit_hash` des geschriebenen Stands: `sidecar_written` meldet
+    /// Revision und Hash (Abschluss-Review R2 catalog 1).
+    edit_hash: [u8; 32],
+    upsert: UpsertAnswer,
+    /// Datei geschrieben, Stempel wartet auf `EditStored`.
+    written: Option<lumen_sidecar::DiskState>,
+}
+
+/// Stand des `upsert_edit` eines Auftrags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpsertAnswer {
+    /// Unterwegs oder wartend.
+    Pending,
+    /// `EditStored` mit dieser Revision: Datei darf gestempelt werden
+    /// (`sidecar_written` traegt sie, Ruling 10).
+    Stored(i64),
+    /// Konflikt oder von einem neueren Stand ersetzt: nie stempeln.
+    Never,
+}
+
+/// Ein `upsert_edit` unterwegs je Bild (mit seinem Stand), dahinter
+/// hoechstens ein wartender Stand (der juengste).
+#[derive(Debug)]
+struct UpsertLane {
+    req: u64,
+    /// Erwartete Revision des unterwegs befindlichen `upsert_edit` (Basis
+    /// der eigenen Kette, N7 Task 11).
+    expected: Option<i64>,
+    ticket: u64,
+    state: Box<ImageEditState>,
+    at_ms: i64,
+    waiting: Option<PendingUpsert>,
+}
+
+/// Ein Stand fuer `upsert_edit`: `at_ms` = Entstehung (= `savedAt` seiner
+/// Datei), `ticket` = sein Autosave-Auftrag. `base` = Revision, auf der er
+/// aufbaut (nur fuer liegengebliebene Staende gesetzt: die erwartete
+/// Revision des gescheiterten Versuchs, N7 Task 11).
+#[derive(Debug)]
+struct PendingUpsert {
+    state: Box<ImageEditState>,
+    at_ms: i64,
+    ticket: u64,
+    base: Option<i64>,
+}
+
+/// Antwort des Writers auf ein `upsert_edit`.
+#[derive(Clone, Copy, Debug)]
+enum UpsertReply {
+    Stored(i64),
+    Conflict(i64),
+    Failed,
 }
 
 /// Blaettern im Editor ueber die Ergebnisliste der Bibliothek.
@@ -660,6 +943,18 @@ fn foreign_banner() -> Banner {
     b
 }
 
+/// Lupen-Aktion zu einem Meta-Patch einer Taste (Sterne, Label, Markierung).
+fn loupe_meta_action(p: &ImageMetaPatch) -> Option<crate::loupe::ui::LoupeAction> {
+    use crate::loupe::ui::LoupeAction;
+    if let Some(r) = p.rating {
+        Some(LoupeAction::Rate(r))
+    } else if let Some(l) = p.color_label {
+        Some(LoupeAction::Label(l))
+    } else {
+        p.flag.map(LoupeAction::Flag)
+    }
+}
+
 /// Meta-Aenderung eines Bibliotheks-Befehls (Taste 0–5, 6–9, P/X/U).
 fn library_patch(c: &str) -> Option<ImageMetaPatch> {
     let mut p = ImageMetaPatch::default();
@@ -693,6 +988,14 @@ impl<R: Renderer> LumenApp<R> {
         let drop_hint = drop_hint_from(cc);
         let wecker_ctx = ctx.clone();
         let waker: Waker = Arc::new(move || wecker_ctx.request_repaint());
+        let loupe_open: Box<dyn LoupeOpenPort> = match deps.loupe_open {
+            Some(p) => p,
+            None => Box::new(LoupeOpener::spawn(
+                Arc::clone(&deps.registry),
+                Arc::clone(&waker),
+            )),
+        };
+        let loupe_prep = LoupePrep::new(deps.renderer.preparer(), Arc::clone(&waker));
         let loader = Loader::new(
             deps.renderer.preparer(),
             deps.registry,
@@ -757,6 +1060,7 @@ impl<R: Renderer> LumenApp<R> {
             state: EditorState::new(),
             session: None,
             banners: Vec::new(),
+            displaced_error: None,
             folder: FolderNav::default(),
             start_probe: None,
             generation: 0,
@@ -787,6 +1091,18 @@ impl<R: Renderer> LumenApp<R> {
             announcement: String::new(),
             readback_wanted: None,
             readback_pending: None,
+            batch: batch::BatchUi::default(),
+            preset_dialog: None,
+            preset_return: None,
+            preset_from_button: false,
+            focus_wish: None,
+            preset_write: None,
+            preset_actions: Vec::new(),
+            preset_dialog_serial: 0,
+            profile_import: None,
+            profile_export_list: None,
+            profile_writes: Vec::new(),
+            suggest_req: None,
             stderr_lines: Vec::new(),
             histogram: None,
             histogram_wait: false,
@@ -823,6 +1139,14 @@ impl<R: Renderer> LumenApp<R> {
             cpu,
             catalog_photos: HashMap::new(),
             catalog_tickets: HashMap::new(),
+            upserts: HashMap::new(),
+            upsert_retry: HashMap::new(),
+            deferred_catalog: Vec::new(),
+            parked_revisions: HashMap::new(),
+            lost_own: HashMap::new(),
+            sidecar_resync: HashMap::new(),
+            obsolete_waiting: HashMap::new(),
+            edit_counters: crate::diag::EditCounters::default(),
             pending_tickets: HashMap::new(),
             known_fp: HashMap::new(),
             library_notice: None,
@@ -837,6 +1161,34 @@ impl<R: Renderer> LumenApp<R> {
             export_pending: Vec::new(),
             export_pending_seq: 1,
             export_result: None,
+            loupe: None,
+            loupe_open,
+            loupe_prep,
+            loupe_io: None,
+            loupe_gen: 0,
+            loupe_ids: Vec::new(),
+            loupe_picker: PickerState::default(),
+            loupe_px: LOUPE_PX_START,
+            loupe_refresh_at: None,
+            loupe_prefetch_at: None,
+            loupe_sent: None,
+            loupe_stepped: false,
+            loupe_thumb_log: Vec::new(),
+            loupe_thumb_retry: Vec::new(),
+            loupe_counters: crate::diag::LoupeCounters::default(),
+            loupe_reqs: Vec::new(),
+            loupe_zoom_drawn: None,
+            loupe_own: None,
+            compare: None,
+            compare_px: LOUPE_PX_START,
+            compare_pickers: Default::default(),
+            compare_trigger: None,
+            sharpness: crate::loupe::SharpnessView::Off,
+            sharpness_diag: crate::diag::SharpnessDiag::default(),
+            loupe_sharp_drawn: [false; 2],
+            editor_gpu_released: false,
+            session_full_weak: None,
+            session_full_hold: None,
         };
         if defekt {
             app.settings_writer.backup_before_first_write();
@@ -942,6 +1294,49 @@ impl<R: Renderer> LumenApp<R> {
                                 || self.library.active().is_some())
                     }
                 },
+            surface: self.surface(),
+            loupe_target: self.view == MainView::Library
+                && self.library.is_open()
+                && self.loupe_target().is_some(),
+            loupe_can_zoom: self.loupe_can_zoom(),
+            loupe_1to1: self.view == MainView::Editor && offen && self.loupe_1to1_target().is_ok(),
+            // Erst die Anzahl (billig), dann die Reihenfolge der Liste.
+            pair: self.view == MainView::Library
+                && self.library.is_open()
+                && self.library.selection().len() == 2
+                && self.compare_pair_ids().is_some(),
+            has_presets: self.has_presets(),
+            catalog: self.catalog.is_some() && self.library.is_open(),
+            loaded_preset: self.view == MainView::Editor && self.loaded_preset_id().is_some(),
+            batch_apply: self.batch_apply_enabled(),
+            batch_undo: self.batch_undo_enabled(),
+        }
+    }
+
+    /// Preset-Dialog erreichbar (N7 Task 12): Editor mit offenem Bild und
+    /// Katalog (die Presets liegen im Katalog).
+    fn has_presets(&self) -> bool {
+        let stage = self.stage();
+        let preview = self.session.as_ref().is_some_and(|s| s.preview_installed);
+        self.view == MainView::Editor
+            && self.catalog.is_some()
+            && (matches!(stage, Stage::Preview | Stage::Editable | Stage::He)
+                || (stage == Stage::Failed && preview))
+    }
+
+    /// Ebene ueber der Hauptansicht (N7): Lupe vor Dialogen, weil die Lupe
+    /// selbst keinen Dialog oeffnet.
+    pub fn surface(&self) -> Overlay {
+        if let Some(v) = &self.loupe {
+            Overlay::Loupe {
+                zoomed: v.state.zoom.is_some(),
+            }
+        } else if self.compare.is_some() {
+            Overlay::Compare
+        } else if self.modal_open() {
+            Overlay::Dialog
+        } else {
+            Overlay::None
         }
     }
 
@@ -979,6 +1374,32 @@ impl<R: Renderer> LumenApp<R> {
                 self.library.announce(selection_announce(n));
                 self.selection_changed();
             }
+            cmd::LIBRARY_LOUPE_OPEN
+            | cmd::LOUPE_PREV
+            | cmd::LOUPE_NEXT
+            | cmd::LOUPE_CLOSE
+            | cmd::LOUPE_ZOOM_TOGGLE
+            | cmd::LIBRARY_AUTO_ADVANCE
+            | cmd::COMPARE_CLOSE
+            | cmd::LOUPE_SHARPNESS_CYCLE
+            | cmd::LOUPE_SHARPNESS_SET_OFF
+            | cmd::LOUPE_SHARPNESS_SET_EDGES
+            | cmd::LOUPE_SHARPNESS_SET_HEATMAP => {
+                self.loupe_reqs.push(crate::loupe::LoupeReq::Command(c));
+            }
+            // Vergleich (N7 Task 7): Ausloeser merken (Fokus-Rueckgabe),
+            // ohne Paar sagt `open_compare` nur an.
+            cmd::LIBRARY_COMPARE_OPEN => {
+                let t = self
+                    .compare_trigger
+                    .take()
+                    .unwrap_or(crate::loupe::compare::CompareTrigger::Command);
+                self.loupe_reqs.push(crate::loupe::LoupeReq::CompareOpen(t));
+            }
+            // In der Lupe wirkt E auf das gezeigte Bild (wie der Knopf).
+            cmd::LIBRARY_OPEN_EDITOR if self.loupe.is_some() => self.loupe_reqs.push(
+                crate::loupe::LoupeReq::Action(crate::loupe::ui::LoupeAction::Edit),
+            ),
             cmd::LIBRARY_OPEN_EDITOR => {
                 if let Some(id) = self.library_target() {
                     self.library.request_open(id);
@@ -1020,53 +1441,25 @@ impl<R: Renderer> LumenApp<R> {
                     cmd::LIBRARY_FLAG_PICK | cmd::LIBRARY_FLAG_REJECT | cmd::LIBRARY_FLAG_NONE
                 ) =>
             {
-                if let (Some(id), Some(p)) = (self.library_target(), library_patch(c)) {
-                    self.library_set_meta(vec![id], p);
-                }
-            }
-            // Export (N8): Rueckfrage, Liste, Dialog vor allem anderen.
-            cmd::ESCAPE if self.export_quit_ask => self.keep_export_running(),
-            cmd::ESCAPE if self.export_result.is_some() => self.export_result = None,
-            cmd::ESCAPE if self.export_request.is_some() => {
-                self.on_export_dialog_action(ExportDialogAction::Cancel);
-            }
-            cmd::ESCAPE if self.library.dialog_open() => self.close_library_dialog(),
-            cmd::ESCAPE
-                if self.view == MainView::Library
-                    && !self.modal_open()
-                    && self.library.confirm_delete().is_some() =>
-            {
-                if let Some(id) = self.library.confirm_delete() {
-                    self.on_tile_action(TileAction::CancelRemove(id));
-                }
-            }
-            cmd::ESCAPE if self.view == MainView::Library && !self.modal_open() => {
-                if !self.library.selection().is_empty() {
-                    self.library.selection_mut().clear();
-                    self.library.announce(strings::SELECTION_CLEARED.to_owned());
-                    self.selection_changed();
-                }
-            }
-            cmd::ESCAPE => match escape_step(
-                false,
-                self.modal_open(),
-                self.view_ui.wb_picker,
-                self.view_ui.crop_mode,
-            ) {
-                EscStep::CloseModal => {
-                    if self.quit.dialog().is_some() {
-                        self.quit.cancel();
-                    } else if self.library.card_dialog().is_some() {
-                        self.on_card_action(CardAction::Cancel);
-                    } else {
-                        self.help_open = false;
-                        self.about_open = false;
+                // In der Lupe: das gezeigte Bild, danach Auto-Weiter (wie
+                // die Knoepfe der Lupe).
+                match (self.loupe.is_some(), library_patch(c)) {
+                    (true, Some(p)) => {
+                        if let Some(a) = loupe_meta_action(&p) {
+                            self.loupe_reqs.push(crate::loupe::LoupeReq::Action(a));
+                        }
                     }
+                    (false, Some(p)) => {
+                        if let Some(id) = self.library_target() {
+                            self.library_set_meta(vec![id], p);
+                        }
+                    }
+                    (_, None) => {}
                 }
-                EscStep::EndPicker => self.view_ui.wb_picker = false,
-                EscStep::LeaveCrop => self.set_crop_mode(false),
-                EscStep::ClosePopup | EscStep::Nothing => {}
-            },
+            }
+            // Esc-Stapel (Builder-Ruling 17); ein offenes Popup schliesst
+            // egui vorher selbst (`EscStep::ClosePopup`).
+            cmd::ESCAPE => self.escape(),
             cmd::GEOMETRY_CROP_TOGGLE => self.set_crop_mode(!self.view_ui.crop_mode),
             cmd::GEOMETRY_RESET => self.reset_geometry(),
             cmd::MASK_ADD_LINEAR => {
@@ -1103,6 +1496,8 @@ impl<R: Renderer> LumenApp<R> {
             cmd::VIEW_ZOOM_IN => self.change_view(|v| v.key_zoom(true)),
             cmd::VIEW_ZOOM_OUT => self.change_view(|v| v.key_zoom(false)),
             cmd::VIEW_RESET => self.change_view(|_| View::default()),
+            // N7 Task 15: Arbeit in `logic()` (`tick_loupe`).
+            cmd::VIEW_LOUPE_1TO1 => self.loupe_reqs.push(crate::loupe::LoupeReq::FromEditor),
             cmd::VIEW_PAN_LEFT => self.change_view(|v| v.pan_by([-PAN_STEP_PX, 0.0])),
             cmd::VIEW_PAN_RIGHT => self.change_view(|v| v.pan_by([PAN_STEP_PX, 0.0])),
             cmd::VIEW_PAN_UP => self.change_view(|v| v.pan_by([0.0, -PAN_STEP_PX])),
@@ -1112,6 +1507,15 @@ impl<R: Renderer> LumenApp<R> {
             banner_cmd::SIDECAR_DISCARD => self.sidecar_discard(),
             banner_cmd::SIDECAR_TAKE_FOREIGN => self.sidecar_take_foreign(),
             banner_cmd::CATALOG_ADD_FOLDER => self.add_open_folder_to_catalog(),
+            cmd::PRESETS_OPEN => self.toggle_preset_dialog(),
+            cmd::PRESETS_IMPORT_YAML => {
+                let dialog = self.preset_dialog.as_ref().map(|d| d.serial);
+                self.start_profile_import(dialog);
+            }
+            cmd::PRESETS_EXPORT_YAML => self.request_loaded_export(),
+            cmd::PRESETS_BATCH_APPLY => self.open_batch_dialog(),
+            cmd::PRESETS_BATCH_UNDO => self.start_batch_undo(),
+            banner_cmd::SUGGESTION_APPLY => self.apply_suggestion(),
             _ => {}
         }
         Some(c)
@@ -1119,9 +1523,97 @@ impl<R: Renderer> LumenApp<R> {
 
     // ----- Tasten -----
 
-    /// Ein modaler Dialog ist offen (Sperrregel 2, Esc-Stufe 2), auch der
-    /// Dialog „Katalog beschädigt“.
-    pub fn modal_open(&self) -> bool {
+    /// Eine Esc-Stufe ausfuehren (Builder-Ruling 17). Jede Stufe wirkt
+    /// einmal; die Stufe rechnet die App aus ihrem Zustand (Esc kommt auch
+    /// ohne Taste, etwa aus Tests oder Plugins).
+    fn escape(&mut self) {
+        match escape_step(&self.esc_input()) {
+            EscStep::ClosePanel => {
+                let preset = self
+                    .preset_dialog
+                    .as_mut()
+                    .is_some_and(PresetDialog::close_panel);
+                if !preset && let Some(id) = self.library.confirm_delete() {
+                    self.on_tile_action(TileAction::CancelRemove(id));
+                }
+            }
+            EscStep::LeaveZoom => self.loupe_reqs.push(crate::loupe::LoupeReq::Action(
+                crate::loupe::ui::LoupeAction::ZoomOut,
+            )),
+            EscStep::CloseOverlay | EscStep::CloseModal => self.close_top_layer(),
+            EscStep::EndPicker => self.view_ui.wb_picker = false,
+            EscStep::LeaveCrop => self.set_crop_mode(false),
+            EscStep::ClearSelection => {
+                self.library.selection_mut().clear();
+                self.library.announce(strings::SELECTION_CLEARED.to_owned());
+                self.selection_changed();
+            }
+            EscStep::ClosePopup | EscStep::Nothing => {}
+        }
+    }
+
+    /// Oberste Ebene schliessen: Dialoge (Export-Rueckfrage, -Liste,
+    /// -Dialog, Bibliotheks-Dialoge, Beenden, Hilfe/Info) vor Lupe und
+    /// Vergleich.
+    fn close_top_layer(&mut self) {
+        if self.batch.dialog.is_some() {
+            self.close_batch_dialog();
+        } else if self.preset_dialog.is_some() {
+            self.close_preset_dialog();
+        } else if self.export_quit_ask {
+            self.keep_export_running();
+        } else if self.export_result.is_some() {
+            self.export_result = None;
+        } else if self.export_request.is_some() {
+            self.on_export_dialog_action(ExportDialogAction::Cancel);
+        } else if self.library.card_dialog().is_some() {
+            // Kamera-Import wie „Abbrechen“ (laufender Scan wird abgebrochen).
+            self.on_card_action(CardAction::Cancel);
+        } else if self.library.dialog().is_some() {
+            self.close_library_dialog();
+        } else if self.quit.dialog().is_some() {
+            self.quit.cancel();
+        } else if self.help_open || self.about_open {
+            self.help_open = false;
+            self.about_open = false;
+        } else if self.loupe.is_some() {
+            self.loupe_reqs
+                .push(crate::loupe::LoupeReq::Command(cmd::LOUPE_CLOSE));
+        } else if self.compare.is_some() {
+            self.loupe_reqs
+                .push(crate::loupe::LoupeReq::Command(cmd::COMPARE_CLOSE));
+        }
+    }
+
+    /// Eingang des Esc-Stapels aus dem App-Zustand (ohne Popup: das kennt
+    /// nur egui, `input::preprocess_keys` setzt es). Jeder offene Dialog
+    /// steht als `overlay = Dialog` darin; `EscStep::CloseModal` erreicht die
+    /// App darum nie (`CloseOverlay` greift vorher), `escape()` behandelt
+    /// beide gleich ueber `close_top_layer`.
+    pub fn esc_input(&self) -> EscInput {
+        let overlay = self.key_surface();
+        let library = self.view == MainView::Library;
+        let editor = self.view == MainView::Editor;
+        EscInput {
+            popup_open: false,
+            panel_open: (library
+                && overlay == Overlay::None
+                && self.library.confirm_delete().is_some())
+                || self
+                    .preset_dialog
+                    .as_ref()
+                    .is_some_and(PresetDialog::panel_open),
+            overlay,
+            modal_open: self.dialog_open(),
+            picker_active: editor && self.view_ui.wb_picker,
+            crop_mode: editor && self.view_ui.crop_mode,
+            selection_nonempty: library && !self.library.selection().is_empty(),
+        }
+    }
+
+    /// Ein Dialog ausser Lupe und Vergleich ist offen (Sperrregel 2 fuer
+    /// Tasten; Lupe und Vergleich haben eigene Tasten).
+    pub fn dialog_open(&self) -> bool {
         self.help_open
             || self.about_open
             || self.quit.dialog().is_some()
@@ -1130,6 +1622,24 @@ impl<R: Renderer> LumenApp<R> {
             || self.export_request.is_some()
             || self.export_quit_ask
             || self.export_result.is_some()
+            || self.preset_dialog.is_some()
+            || self.batch.dialog.is_some()
+    }
+
+    /// Ebene fuer Tasten und Esc: ein Dialog liegt immer oben (auch ueber
+    /// der Lupe), sonst `surface()`.
+    pub fn key_surface(&self) -> Overlay {
+        if self.dialog_open() {
+            Overlay::Dialog
+        } else {
+            self.surface()
+        }
+    }
+
+    /// Ein modaler Dialog ist offen (Sperrregel 2, Esc-Stufe 2), auch der
+    /// Dialog „Katalog beschädigt“.
+    pub fn modal_open(&self) -> bool {
+        self.loupe.is_some() || self.compare.is_some() || self.dialog_open()
     }
 
     // ----- Hauptansicht und Katalog (N6) -----
@@ -1213,6 +1723,12 @@ impl<R: Renderer> LumenApp<R> {
                 self.library.set_active(id);
                 self.dispatch(cmd::LIBRARY_OPEN_EDITOR);
             }
+            TileAction::Loupe(id) => self
+                .loupe_reqs
+                .push(crate::loupe::LoupeReq::Tile(id, false)),
+            TileAction::LoupeDouble(id) => {
+                self.loupe_reqs.push(crate::loupe::LoupeReq::Tile(id, true));
+            }
             TileAction::ToggleSelect(id) => {
                 self.library.selection_mut().toggle(id.0);
                 self.selection_changed();
@@ -1232,6 +1748,10 @@ impl<R: Renderer> LumenApp<R> {
                 }
                 self.remove_images(vec![id]);
                 self.library.request_widget_focus(ziel);
+            }
+            TileAction::Command(id, c) => {
+                self.library.set_active(id);
+                self.dispatch(c);
             }
             TileAction::CancelRemove(id) => {
                 self.library.set_confirm_delete(None);
@@ -1601,6 +2121,12 @@ impl<R: Renderer> LumenApp<R> {
             BatchAction::Export => {
                 self.dispatch(cmd::FILE_EXPORT);
             }
+            BatchAction::Compare => self.compare_from_button(),
+            BatchAction::Command(c) => {
+                self.dispatch(c);
+            }
+            // N7 Task 14: oeffnet in `logic()` (Liste anfragen).
+            BatchAction::ApplyPreset => self.batch.open_wanted = true,
         }
     }
 
@@ -1610,6 +2136,7 @@ impl<R: Renderer> LumenApp<R> {
     fn library_navigate(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, kc: &KeyContext) {
         if self.view != MainView::Library
             || !kc.tile_focused
+            || kc.overlay != Overlay::None
             || kc.modal_open
             || kc.popup_open
             || kc.text_input
@@ -1694,6 +2221,19 @@ impl<R: Renderer> LumenApp<R> {
         self.cpu
     }
 
+    /// Bypass los, Verlaufsschritt abschliessen, Autosave sofort (wie
+    /// Fokusverlust): beim Verlassen des Editors und vor der Lupe aus dem
+    /// Editor (N7 Task 15). Die Sitzung und ihr Verlauf bleiben.
+    fn flush_editor_edits(&mut self, now: Millis) {
+        self.set_bypass(false);
+        self.state.flush();
+        self.note_edit(now);
+        self.autosave.on_focus_lost(now);
+        for o in self.autosave.due(now) {
+            self.send_write(o);
+        }
+    }
+
     /// Hauptansicht wechseln. Ohne Katalog gibt es keine Bibliothek, ohne
     /// offenes Bild keinen Editor. Beim Verlassen des Editors flusht der
     /// Autosave sofort (wie Fokusverlust); die Editor-Sitzung bleibt.
@@ -1706,17 +2246,21 @@ impl<R: Renderer> LumenApp<R> {
         }
         if self.view == MainView::Editor {
             let now = self.clock.now();
-            self.set_bypass(false);
-            self.state.flush();
-            self.note_edit(now);
+            self.flush_editor_edits(now);
             // Verlassen: Editor-Vorschaubild des bearbeiteten Bildes.
             self.request_editor_thumb();
-            self.autosave.on_focus_lost(now);
-            for o in self.autosave.due(now) {
-                self.send_write(o);
-            }
+            // Aufgeschobene Fokusanfrage gilt nur fuer diesen Besuch, sonst
+            // sprang der Fokus beim naechsten Betreten auf den Viewport
+            // (Review R2 app-loupe, Finding 6).
+            self.focus_viewport = false;
         }
         self.view = v;
+        // In den Editor: eine offene Lupe schliesst (ohne Fokus-Rueckgabe),
+        // die GPU-Mittel des Editors kommen zurueck (N7 Task 4) — in
+        // `logic()`, `set_view` kommt auch aus `ui()`.
+        if v == MainView::Editor {
+            self.loupe_reqs.push(crate::loupe::LoupeReq::EnterEditor);
+        }
         // Zurueck in die Bibliothek: das zuletzt gezeigte Bild wird die
         // aktive Kachel, fokussiert und sichtbar gescrollt.
         if v == MainView::Library
@@ -1746,11 +2290,30 @@ impl<R: Renderer> LumenApp<R> {
             return;
         };
         self.library.set_now(now);
-        let events = port.poll();
+        let mut events = std::mem::take(&mut self.deferred_catalog);
+        events.extend(port.poll());
         for e in events {
             // Editor-Ereignisse (Startzustand, liegengebliebene Dateien)
             // gehoeren der App, nicht der Bibliothek.
             let e = match e {
+                // N7 Task 14: Batch-Apply und Rueckgaengig.
+                e @ (CatalogEvent::BatchApplied { .. }
+                | CatalogEvent::BatchFailed { .. }
+                | CatalogEvent::BatchUndoStatus { .. }
+                | CatalogEvent::BatchUndone { .. }
+                | CatalogEvent::BatchUndoFailed { .. }) => {
+                    self.on_batch_event(e, now);
+                    continue;
+                }
+                // N7 Task 12: Preset-Dialog und Smart-Suggestion.
+                e @ (CatalogEvent::PresetsListed { .. }
+                | CatalogEvent::PresetCreated { .. }
+                | CatalogEvent::PresetChanged { .. }
+                | CatalogEvent::PresetDeleted { .. }
+                | CatalogEvent::PresetFailed { .. }) => {
+                    self.on_preset_event(e);
+                    continue;
+                }
                 CatalogEvent::Edit {
                     req,
                     id,
@@ -1759,6 +2322,30 @@ impl<R: Renderer> LumenApp<R> {
                     sidecar,
                 } => {
                     self.on_catalog_edit(req, id, state, revision, sidecar);
+                    continue;
+                }
+                // Revision der eigenen Speicherung (N7 Task 10).
+                CatalogEvent::EditStored {
+                    req, id, revision, ..
+                } => {
+                    self.on_upsert_answer(id, req, UpsertReply::Stored(revision));
+                    continue;
+                }
+                CatalogEvent::EditConflict {
+                    req,
+                    id,
+                    current_revision,
+                } => {
+                    self.on_upsert_answer(id, req, UpsertReply::Conflict(current_revision));
+                    continue;
+                }
+                CatalogEvent::EditFailed { req, id, .. } => {
+                    self.on_upsert_answer(id, req, UpsertReply::Failed);
+                    continue;
+                }
+                // Edit-Stand fuer die Lupe (N7, Lesethread).
+                CatalogEvent::EditRead { req, row, .. } => {
+                    self.on_loupe_edit_read(req, row);
                     continue;
                 }
                 CatalogEvent::Rows { generation, rows } if generation == EXPORT_ROWS_GENERATION => {
@@ -1776,6 +2363,15 @@ impl<R: Renderer> LumenApp<R> {
                 }
                 CatalogEvent::PendingWrites { sidecar } => {
                     self.on_pending_writes(sidecar);
+                    continue;
+                }
+                CatalogEvent::SidecarObsolete {
+                    id,
+                    photo,
+                    sha256,
+                    on_card,
+                } => {
+                    self.on_sidecar_obsolete(id, photo, sha256, on_card);
                     continue;
                 }
                 CatalogEvent::ThumbWanted {
@@ -1798,6 +2394,8 @@ impl<R: Renderer> LumenApp<R> {
                 }
                 e => e,
             };
+            // N7 Task 14: Statusabfrage, ruhende Sitzung, Dialog-Ziele.
+            self.peek_batch_event(&e, now);
             let Some(port) = self.catalog.as_deref() else {
                 return;
             };
@@ -1912,7 +2510,35 @@ impl<R: Renderer> LumenApp<R> {
         revision: i64,
         sidecar: Option<StoredSidecar>,
     ) {
-        // Antwort fuer einen wartenden Export (N8)?
+        // Neuladen (veraltete Begleitdatei geloescht, Task 11; ruhende
+        // Sitzung nach Batch, Konflikt, Task 14).
+        if let Some(s) = self.session.as_mut()
+            && s.image_id == Some(id)
+            && s.catalog_reload == Some(req)
+        {
+            s.catalog_reload = None;
+            let conflict = std::mem::take(&mut s.reload_conflict);
+            self.on_catalog_reload(crate::session::ReloadAnswer {
+                state,
+                revision,
+                sidecar,
+                conflict,
+            });
+            return;
+        }
+        // Eigener, vom Katalog noch nicht bestaetigter Stand dieses Bildes
+        // (wartend, unterwegs, liegengeblieben) gilt vor der Antwort: sie
+        // kann ihn ueberholt haben (Review N2). Das gilt nur, solange die
+        // Antwort auf seiner Kette liegt (Revision = seine Basis): hat ein
+        // anderer Schreiber (Batch, „Datei gewinnt“) das Bild seitdem
+        // geaendert, gewinnt der Katalog, der eigene Stand endet als
+        // Konflikt (N7 Task 11).
+        let eigen = self
+            .unconfirmed_on_chain(id, revision)
+            .cloned()
+            .map(Box::new);
+        // Antwort fuer einen wartenden Export (N8)? Gleiche Regel wie der
+        // Editor (Task 10 R2).
         for p in &mut self.export_pending {
             for e in &mut p.entries {
                 if let PendingEntry::Edit { req: r, path } = e
@@ -1921,7 +2547,7 @@ impl<R: Renderer> LumenApp<R> {
                     let path = std::mem::take(path);
                     *e = PendingEntry::Ready(Box::new(ExportItem {
                         path,
-                        catalog: state.map(|st| (st, sidecar)),
+                        catalog: eigen.or(state).map(|st| (st, sidecar)),
                         live: None,
                         state: None,
                     }));
@@ -1933,21 +2559,327 @@ impl<R: Renderer> LumenApp<R> {
             && s.image_id == Some(id)
             && matches!(s.catalog_edit, CatalogEdit::Waiting(r) if r == req)
         {
-            s.catalog_edit = CatalogEdit::Loaded {
-                state,
-                revision,
-                sidecar,
-            };
+            let verloren = eigen.is_none();
+            let state = eigen.or(state);
+            s.catalog_edit = CatalogEdit::Loaded { state, sidecar };
+            s.edit_revision = revision;
+            if verloren {
+                self.drop_unconfirmed(id, revision);
+            }
         }
     }
 
+    /// Juengster unbestaetigter eigener Stand von `id`, wenn er auf der
+    /// Katalog-Revision `revision` aufbaut (sonst `None`).
+    fn unconfirmed_on_chain(&self, id: ImageId, revision: i64) -> Option<&ImageEditState> {
+        let base = if let Some(l) = self.upserts.get(&id) {
+            l.expected
+        } else {
+            self.upsert_retry.get(&id)?.base
+        };
+        if base.unwrap_or(0) == revision {
+            self.newest_unconfirmed(id)
+        } else {
+            None
+        }
+    }
+
+    /// Der Katalog hat `id` ausserhalb der eigenen Kette geaendert: wartende
+    /// und liegengebliebene eigene Staende verwerfen (nie stempeln, nie
+    /// senden; gezaehlt als Konflikt). Ein unterwegs befindliches
+    /// `upsert_edit` beantwortet der Writer selbst mit `EditConflict`.
+    fn drop_unconfirmed(&mut self, id: ImageId, revision: i64) {
+        let mut weg = Vec::new();
+        if let Some(l) = self.upserts.get_mut(&id)
+            && let Some(w) = l.waiting.take()
+        {
+            weg.push(w);
+        }
+        if let Some(p) = self.upsert_retry.remove(&id) {
+            weg.push(p);
+            self.clear_write_notice_if_settled();
+        }
+        if weg.is_empty() {
+            return;
+        }
+        for p in weg {
+            self.stamp_never(p.ticket);
+            self.keep_lost_own(id, p.at_ms, &p.state);
+        }
+        self.on_edit_conflict(id, revision);
+    }
+
+    /// Geparkte Revision von `id` verwerfen, sobald nichts mehr an ihr
+    /// haengt: nicht offen, keine Spur, kein liegengebliebener Stand, kein
+    /// offener Autosave (N7 Task 11, R1).
+    fn unpark_if_idle(&mut self, id: ImageId) {
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.image_id == Some(id))
+            || self.upserts.contains_key(&id)
+            || self.upsert_retry.contains_key(&id)
+        {
+            return;
+        }
+        let arbeit = self.catalog_photos.iter().any(|(photo, cp)| {
+            cp.id == id
+                && self
+                    .autosave
+                    .get(photo)
+                    .is_some_and(|e| e.has_pending_work())
+        });
+        if !arbeit {
+            self.parked_revisions.remove(&id);
+        }
+    }
+
+    /// Antwort auf das `upsert_edit` der Spur `id`. Fremde `req` (keine
+    /// Spur, andere Anfrage) bleiben ohne Wirkung. Danach geht der
+    /// wartende Stand raus; nach einem Writer-Fehler bleibt der juengste
+    /// Stand fuer den naechsten Ausloeser liegen (`upsert_retry`).
+    fn on_upsert_answer(&mut self, id: ImageId, req: u64, answer: UpsertReply) {
+        if self.upserts.get(&id).is_none_or(|l| l.req != req) {
+            return;
+        }
+        self.on_upsert_answer_inner(id, answer);
+        // Lupe und Vergleich zeigen unbestaetigte eigene Staende (Review R2
+        // app-loupe, Finding 4): nach der Antwort folgen sie.
+        self.loupe_sync_own(id);
+    }
+
+    fn on_upsert_answer_inner(&mut self, id: ImageId, answer: UpsertReply) {
+        let Some(lane) = self.upserts.remove(&id) else {
+            return;
+        };
+        let expected = match answer {
+            UpsertReply::Stored(revision) => {
+                self.on_edit_stored(id, revision);
+                self.stamp_stored(lane.ticket, revision);
+                self.clear_edit_failed(id);
+                Some(revision)
+            }
+            UpsertReply::Conflict(current) => {
+                // Nichts geht verloren: der abgelehnte Stand bleibt abrufbar.
+                self.keep_lost_own(id, lane.at_ms, &lane.state);
+                self.on_edit_conflict(id, current);
+                // Die Datei des abgelehnten Stands liegt (bald) neben dem
+                // Foto: mit der Katalog-Revision melden. Der Writer stempelt
+                // nur bei gleichem Stand, sonst legt er einen Neuversuch an
+                // bzw. (keine Zeile mehr) merkt die Datei zum Loeschen vor
+                // und meldet `SidecarObsolete` (Abschluss-Review R2 app-data
+                // 1). Ohne Meldung bliebe sie liegen und sahe nach einem
+                // Neustart wie eine neuere fremde Aenderung aus.
+                self.stamp_stored(lane.ticket, current);
+                // Offenes Bild (N7 Task 14, Spec „Editor-Sitzung und
+                // Revision“): Katalog-Stand neu laden, der eigene Stand wird
+                // Undo-Schritt davor, mit Banner; danach gilt die neue
+                // Revision und die Sitzung speichert normal weiter. Ein
+                // wartender Stand geht nicht mit der alten Revision raus (er
+                // liegt im Verlauf).
+                if self.session.as_ref().and_then(|s| s.image_id) == Some(id) {
+                    if let Some(w) = lane.waiting {
+                        self.stamp_stored(w.ticket, current);
+                        self.keep_lost_own(id, w.at_ms, &w.state);
+                    }
+                    self.request_reload(true);
+                    self.unpark_if_idle(id);
+                    return;
+                }
+                self.expected_revision(id)
+            }
+            UpsertReply::Failed => {
+                self.edit_counters.failures += 1;
+                self.show_edit_failed(id);
+                // Ein Writer-Fehler aendert die Revision nicht: Basis des
+                // liegengebliebenen Standes = erwartete Revision des Versuchs.
+                let juengster = match lane.waiting {
+                    Some(w) => {
+                        self.stamp_never(lane.ticket);
+                        PendingUpsert {
+                            base: lane.expected,
+                            ..w
+                        }
+                    }
+                    None => PendingUpsert {
+                        state: lane.state,
+                        at_ms: lane.at_ms,
+                        ticket: lane.ticket,
+                        base: lane.expected,
+                    },
+                };
+                self.upsert_retry.insert(id, juengster);
+                return;
+            }
+        };
+        if let Some(w) = lane.waiting {
+            self.send_upsert(id, w, expected);
+        } else {
+            self.unpark_if_idle(id);
+        }
+    }
+
+    /// `upsert_edit` fuer `id` einreihen: ohne Spur sofort, sonst als
+    /// wartender Stand (ersetzt einen aelteren; dessen Datei wird nie
+    /// gestempelt, die neuere ueberschreibt sie). Ein liegengebliebener
+    /// Stand (`upsert_retry`) ist damit ueberholt.
+    fn queue_upsert(&mut self, id: ImageId, p: PendingUpsert) {
+        if let Some(alt) = self.upsert_retry.remove(&id) {
+            self.stamp_never(alt.ticket);
+        }
+        if let Some(lane) = self.upserts.get_mut(&id) {
+            if let Some(alt) = lane.waiting.replace(p) {
+                self.stamp_never(alt.ticket);
+            }
+            return;
+        }
+        let expected = self.expected_revision(id);
+        self.send_upsert(id, p, expected);
+    }
+
+    fn send_upsert(&mut self, id: ImageId, p: PendingUpsert, expected: Option<i64>) {
+        let Some(port) = self.catalog.as_deref() else {
+            return;
+        };
+        let req = self.library.next_req();
+        // `at_ms` = Entstehung des Standes (wie `savedAt` seiner Datei), nicht
+        // die Sendezeit: sonst gewaenne ein verspaeteter Stand gegen eine
+        // zwischendurch fremd geschriebene `.lumen` (Review N3).
+        port.upsert_edit(id, &p.state, p.at_ms, expected, req);
+        self.upserts.insert(
+            id,
+            UpsertLane {
+                req,
+                expected,
+                ticket: p.ticket,
+                state: p.state,
+                at_ms: p.at_ms,
+                waiting: None,
+            },
+        );
+    }
+
+    /// Liegengebliebene Staende (Writer-Fehler) erneut senden (Ausloeser:
+    /// Fokus zurueck).
+    fn retry_upserts(&mut self) {
+        let ids: Vec<ImageId> = self.upsert_retry.keys().copied().collect();
+        for id in ids {
+            if self.upserts.contains_key(&id) {
+                continue;
+            }
+            if let Some(p) = self.upsert_retry.remove(&id) {
+                let expected = self.expected_revision(id);
+                self.send_upsert(id, p, expected);
+            }
+        }
+    }
+
+    /// Juengster eigener Stand von `id`, den der Katalog noch nicht sicher
+    /// hat (wartend, unterwegs, liegengeblieben): beim erneuten Oeffnen
+    /// gilt er vor der Antwort von `load_edit` (Review N2).
+    fn newest_unconfirmed(&self, id: ImageId) -> Option<&ImageEditState> {
+        if let Some(l) = self.upserts.get(&id) {
+            return Some(l.waiting.as_ref().map_or(&*l.state, |w| &*w.state));
+        }
+        self.upsert_retry.get(&id).map(|p| &*p.state)
+    }
+
+    /// Katalog neu angelegt bzw. Sicherung wiederhergestellt: alte Anfragen
+    /// beantwortet niemand mehr; Spuren, liegengebliebene Staende, geparkte
+    /// Revisionen und Stempel verfallen.
+    fn forget_catalog_writes(&mut self) {
+        self.upserts.clear();
+        self.sidecar_resync.clear();
+        self.upsert_retry.clear();
+        self.clear_write_notice_if_settled();
+        self.parked_revisions.clear();
+        self.catalog_tickets.clear();
+        self.deferred_catalog.clear();
+        // Sitzungsende gegenueber dem Katalog: ueberholte Staende verfallen.
+        self.lost_own.clear();
+    }
+
+    /// Datei des Auftrags mit `revision` melden (`sidecar_written`), sobald
+    /// sie geschrieben ist (ggf. sofort): nach `EditStored` mit dessen
+    /// Revision, nach einem Konflikt bzw. Neuladen mit der des Katalogs (der
+    /// Writer stempelt nur bei gleichem Stand, Ruling 10).
+    fn stamp_stored(&mut self, ticket: u64, revision: i64) {
+        let Some(t) = self.catalog_tickets.get_mut(&ticket) else {
+            return;
+        };
+        match t.written {
+            Some(disk) => {
+                let t = self.catalog_tickets.remove(&ticket).expect("eben gelesen");
+                if let Some(port) = self.catalog.as_deref() {
+                    let version = EditVersion {
+                        revision,
+                        edit_hash: t.edit_hash,
+                    };
+                    port.sidecar_written(t.id, version, disk, t.saved_at);
+                }
+            }
+            None => t.upsert = UpsertAnswer::Stored(revision),
+        }
+    }
+
+    /// Konflikt oder ersetzt: die Datei dieses Auftrags nie stempeln (der
+    /// Katalog haelt einen anderen Stand).
+    fn stamp_never(&mut self, ticket: u64) {
+        let Some(t) = self.catalog_tickets.get_mut(&ticket) else {
+            return;
+        };
+        if t.written.is_some() {
+            self.catalog_tickets.remove(&ticket);
+        } else {
+            t.upsert = UpsertAnswer::Never;
+        }
+    }
+
+    /// `EditStored`: neue Revision des offenen bzw. geparkten Bildes.
+    fn on_edit_stored(&mut self, id: ImageId, revision: i64) {
+        if let Some(s) = self.session.as_mut()
+            && s.image_id == Some(id)
+        {
+            s.edit_revision = revision;
+        } else if let Some(r) = self.parked_revisions.get_mut(&id) {
+            *r = revision;
+        }
+    }
+
+    /// `EditConflict`: gezaehlt (Diagnose); das offene Bild laedt danach den
+    /// Katalog-Stand neu (`on_upsert_answer`, N7 Task 14).
+    fn on_edit_conflict(&mut self, id: ImageId, current_revision: i64) {
+        self.edit_counters.conflicts += 1;
+        eprintln!(
+            "lumen: Bearbeitung von Bild {} nicht gespeichert, Katalog hat Revision {current_revision}",
+            id.0
+        );
+    }
+
+    /// Erwartete Revision fuer `upsert_edit` (0 = keine Zeile = `None`).
+    fn expected_revision(&self, id: ImageId) -> Option<i64> {
+        let r = match self.session.as_ref() {
+            Some(s) if s.image_id == Some(id) => s.edit_revision,
+            _ => self.parked_revisions.get(&id).copied().unwrap_or(0),
+        };
+        (r > 0).then_some(r)
+    }
+
+    /// Zaehler der Katalog-Edits (Tests, Diagnose).
+    pub fn edit_counters(&self) -> crate::diag::EditCounters {
+        self.edit_counters
+    }
+
     /// Liegengebliebene Begleitdateien: je Eintrag ein Auftrag an
-    /// `lumen-io` mit Foto-Pfad und Katalog-Stand. Das offene Bild und
-    /// Bilder mit offener Autosave-Arbeit schreibt der Autosave selbst
-    /// (meldet danach `sidecar_written`).
-    fn on_pending_writes(&mut self, list: Vec<(ImageId, PathBuf, ImageEditState)>) {
+    /// `lumen-io` mit Foto-Pfad und Katalog-Stand. Bilder mit offener
+    /// Autosave-Arbeit schreibt der Autosave selbst (meldet danach
+    /// `sidecar_written`). Das offene Bild ebenso: aendert der Katalog es
+    /// (Batch, Rueckgaengig, Konflikt), laedt der Editor den Stand neu und
+    /// `apply_reload` schreibt ihn als reinen Datei-Auftrag mit dessen
+    /// Revision (`sidecar_resync`, Abschluss-Review R2 app-data 4).
+    fn on_pending_writes(&mut self, list: Vec<(ImageId, PathBuf, ImageEditState, EditVersion)>) {
         let own = self.catalog.as_deref().map(|p| p.own_writes());
-        for (id, photo, edit_state) in list {
+        for (id, photo, edit_state, version) in list {
             let offen = self.session.as_ref().is_some_and(|s| s.path == photo);
             let arbeit = self
                 .autosave
@@ -1957,7 +2889,7 @@ impl<R: Renderer> LumenApp<R> {
                 continue;
             }
             let ticket = self.autosave.next_ticket();
-            self.pending_tickets.insert(ticket, id);
+            self.pending_tickets.insert(ticket, (id, version));
             let known = self.known_fp.get(&photo).copied();
             self.io.send(IoJob::WritePending {
                 ticket,
@@ -1966,6 +2898,134 @@ impl<R: Renderer> LumenApp<R> {
                 known,
                 own: own.clone(),
             });
+        }
+    }
+
+    /// Ruling 10 / Rueckgaengig: die Begleitdatei `photo` gehoert zu keinem
+    /// Katalog-Stand mehr; `lumen-io` loescht sie nur bei gleicher SHA-256
+    /// (auf einer Karte nie neben dem Foto) und meldet danach
+    /// `sidecar_delete_done`. Arbeitet der Autosave des Fotos noch (er
+    /// schreibt mit der vorhandenen Datei als Erwartung), wartet das Loeschen
+    /// in `obsolete_waiting`, bis er ruht.
+    fn on_sidecar_obsolete(
+        &mut self,
+        id: ImageId,
+        photo: PathBuf,
+        sha256: [u8; 32],
+        on_card: bool,
+    ) {
+        let arbeit = self
+            .autosave
+            .get(&photo)
+            .is_some_and(|e| e.has_pending_work());
+        if arbeit {
+            self.obsolete_waiting.insert((photo, sha256), (id, on_card));
+            return;
+        }
+        self.obsolete_waiting.remove(&(photo.clone(), sha256));
+        self.io.send(IoJob::DeleteObsolete {
+            id,
+            photo,
+            sha256,
+            on_card,
+        });
+    }
+
+    /// Wartende Loeschungen, deren Autosave jetzt ruht, an `lumen-io`.
+    fn flush_obsolete(&mut self) {
+        if self.obsolete_waiting.is_empty() {
+            return;
+        }
+        let frei: Vec<(PathBuf, [u8; 32])> = self
+            .obsolete_waiting
+            .keys()
+            .filter(|(p, _)| !self.autosave.get(p).is_some_and(|e| e.has_pending_work()))
+            .cloned()
+            .collect();
+        for key in frei {
+            if let Some((id, on_card)) = self.obsolete_waiting.remove(&key) {
+                let (photo, sha256) = key;
+                self.on_sidecar_obsolete(id, photo, sha256, on_card);
+            }
+        }
+    }
+
+    /// `lumen-io` hat eine veraltete Begleitdatei behandelt. Erledigt (auch
+    /// „passt nicht mehr“) an den Katalog. Geloescht beim offenen Bild: der
+    /// Editor laedt den Katalog-Stand neu (Rueckgaengig: „ohne Bearbeitung“),
+    /// als neue Baseline ohne Autosave; hat der Nutzer inzwischen weiter
+    /// bearbeitet, bleibt sein Stand (das naechste Speichern erwartet keine
+    /// Datei mehr).
+    fn on_obsolete_checked(
+        &mut self,
+        id: ImageId,
+        photo: PathBuf,
+        sha256: [u8; 32],
+        outcome: crate::io_worker::ObsoleteOutcome,
+    ) {
+        if !outcome.retry
+            && let Some(port) = self.catalog.as_deref()
+        {
+            port.sidecar_delete_done(id, sha256);
+        }
+        if !outcome.deleted {
+            return;
+        }
+        let Some(s) = self.session.as_mut() else {
+            return;
+        };
+        if s.path != photo || s.image_id != Some(id) {
+            return;
+        }
+        if s.stage != Stage::Editable {
+            // Noch beim Laden (Fix-Runde 2): die schon geladene Katalog-Antwort
+            // kann der rueckgaengig gemachte Stand sein -> neu anfragen, der
+            // Editor startet mit dem Stand danach.
+            if s.sidecar.is_some() {
+                s.sidecar = Some(Loaded::Missing);
+            }
+            let req = self.library.next_req();
+            if let Some(s) = self.session.as_mut() {
+                s.catalog_edit = CatalogEdit::Waiting(req);
+            }
+            if let Some(port) = self.catalog.as_deref() {
+                port.load_edit(id, req);
+            }
+            return;
+        }
+        s.sidecar = Some(Loaded::Missing);
+        let Some(e) = self.autosave.entry(&photo) else {
+            return;
+        };
+        e.forget_disk();
+        if e.has_pending_work() {
+            return;
+        }
+        let req = self.library.next_req();
+        if let Some(s) = self.session.as_mut() {
+            s.catalog_reload = Some(req);
+        }
+        if let Some(port) = self.catalog.as_deref() {
+            port.load_edit(id, req);
+        }
+    }
+
+    /// Eigener Stand, den ein Katalog-Konflikt ueberholt hat (Task 14 bietet
+    /// ihn an; Tests).
+    pub fn lost_own_state(&self, id: ImageId) -> Option<&ImageEditState> {
+        self.lost_own.get(&id).map(|(_, s)| s)
+    }
+
+    /// Eigenen Stand als verloren merken (juengster je Bild). Nur fuer das
+    /// offene Bild: nach dem Schliessen bietet ihn niemand mehr an (N7 Task
+    /// 14, ein spaeter Konflikt legt keinen Eintrag mehr an).
+    fn keep_lost_own(&mut self, id: ImageId, at_ms: i64, state: &ImageEditState) {
+        if self.session.as_ref().and_then(|s| s.image_id) != Some(id) {
+            return;
+        }
+        let neuer = self.lost_own.get(&id).is_none_or(|(t, _)| at_ms >= *t);
+        if neuer {
+            self.lost_own.insert(id, (at_ms, state.clone()));
         }
     }
 
@@ -1980,12 +3040,14 @@ impl<R: Renderer> LumenApp<R> {
                     c.restore_backup(b);
                     self.library.set_loading();
                 }
+                self.forget_catalog_writes();
             }
             PageAction::Recreate => {
                 if let Some(c) = &self.catalog {
                     c.recreate();
                     self.library.set_loading();
                 }
+                self.forget_catalog_writes();
             }
         }
     }
@@ -2033,7 +3095,9 @@ impl<R: Renderer> LumenApp<R> {
     pub fn app_flags(&self, ctx: &egui::Context) -> AppFlags {
         let env = self.command_env();
         AppFlags {
-            modal_open: self.modal_open(),
+            // Lupe und Vergleich sind kein Dialog fuer die Tasten (`overlay`).
+            modal_open: self.dialog_open(),
+            overlay: self.key_surface(),
             popup_open: egui::Popup::is_any_open(ctx),
             picker_active: self.view_ui.wb_picker,
             crop_mode: self.view_ui.crop_mode,
@@ -2054,13 +3118,9 @@ impl<R: Renderer> LumenApp<R> {
         let mut kc = input::context_from(ctx, &flags);
         kc.view = self.view.scope();
         self.library_navigate(ctx, raw, &kc);
-        for k in input::preprocess_keys(
-            raw,
-            &kc,
-            flags.picker_active,
-            flags.crop_mode,
-            flags.handle_focused,
-        ) {
+        self.preset_toggle_key(raw, &kc);
+        let esc = self.esc_input();
+        for k in input::preprocess_keys(raw, &kc, &esc, flags.handle_focused) {
             self.nav_held = k.repeat;
             self.dispatch(k.command);
             self.nav_held = false;
@@ -2272,21 +3332,59 @@ impl<R: Renderer> LumenApp<R> {
             k == b.kind
                 || matches!(
                     (k, b.kind),
-                    (BannerKind::Error, BannerKind::DialogMissing)
-                        | (BannerKind::DialogMissing, BannerKind::Error)
+                    (
+                        BannerKind::Error | BannerKind::DialogMissing | BannerKind::CatalogWrite,
+                        BannerKind::Error | BannerKind::DialogMissing | BannerKind::CatalogWrite
+                    )
                 )
         };
+        if b.kind == BannerKind::CatalogWrite {
+            // Ein Schreibfehler verdraengt einen Fehler, der weiter gilt
+            // (z. B. Vollbild nicht dekodiert): merken statt verlieren.
+            if let Some(alt) = self
+                .banners
+                .iter()
+                .find(|x| matches!(x.kind, BannerKind::Error | BannerKind::DialogMissing))
+            {
+                self.displaced_error = Some(alt.clone());
+            }
+        } else if gleich(BannerKind::Error) {
+            // Ein neuer Fehler ersetzt einen verdraengten.
+            self.displaced_error = None;
+        }
         self.banners.retain(|x| !gleich(x.kind));
         self.banners.push(b);
     }
 
     fn remove_banner(&mut self, kind: BannerKind) {
+        let war = self.banners.iter().any(|b| b.kind == kind);
         self.banners.retain(|b| b.kind != kind);
+        if war && kind == BannerKind::CatalogWrite {
+            self.restore_displaced_error();
+        }
     }
 
     /// Schliesst ein Banner (nur schliessbare).
     pub fn dismiss_banner(&mut self, kind: BannerKind) {
+        let war = self.banners.iter().any(|b| b.kind == kind && b.closable);
         self.banners.retain(|b| b.kind != kind || !b.closable);
+        if war && kind == BannerKind::CatalogWrite {
+            self.restore_displaced_error();
+        }
+    }
+
+    /// Ein vom Schreibfehler verdraengtes Fehlerbanner wieder zeigen.
+    fn restore_displaced_error(&mut self) {
+        if let Some(b) = self.displaced_error.take()
+            && !self.banners.iter().any(|x| {
+                matches!(
+                    x.kind,
+                    BannerKind::Error | BannerKind::DialogMissing | BannerKind::CatalogWrite
+                )
+            })
+        {
+            self.banners.push(b);
+        }
     }
 
     // ----- Bearbeiten -----
@@ -2962,6 +4060,15 @@ impl<R: Renderer> LumenApp<R> {
 
     fn on_open_ui(&mut self, r: OpenUiResult) {
         match r {
+            OpenUiResult::Suggestion { generation, genre } => {
+                self.on_suggestion(generation, genre);
+            }
+            OpenUiResult::ProfilePick(r) => self.on_profile_pick(r),
+            OpenUiResult::ProfileSave {
+                result,
+                text,
+                dialog,
+            } => self.on_profile_save(result, text, dialog),
             OpenUiResult::Dialog(r) => {
                 self.dialog_open = false;
                 match r {
@@ -3106,9 +4213,13 @@ impl<R: Renderer> LumenApp<R> {
         };
         s.image_id = Some(row.id);
         s.row_mtime_ns = Some(row.mtime_ns);
+        s.row_focal_len = row.focal_len.map(f64::from);
         s.src_sig = Some(lumen_catalog::thumbs::src_sig_stat(row.size, row.mtime_ns));
         s.catalog_edit = CatalogEdit::Waiting(req);
+        // Die Revision kommt mit `load_edit` (Writer, nach allen frueheren
+        // `upsert_edit`).
         let path = s.path.clone();
+        self.parked_revisions.remove(&row.id);
         self.catalog_photos
             .insert(path, CatalogPhoto { id: row.id, card });
         if let Some(port) = self.catalog.as_deref() {
@@ -3161,13 +4272,35 @@ impl<R: Renderer> LumenApp<R> {
         if let Some(o) = self.autosave.switch_to(path.clone(), now) {
             self.send_write(o);
         }
+        // Lose geoeffnet (Dialog, Ablegen, Kommandozeile, Ordner-Blaettern):
+        // N3-Verhalten ohne Katalog-Bezug (A22), auch wenn das Foto frueher
+        // aus der Bibliothek offen war. Kein `upsert_edit`, kein eigenes
+        // Schreiben angemeldet: der Abgleich uebernimmt die `.lumen` als
+        // externe Aenderung (N7 Task 10, Fix 2).
+        if !katalog {
+            self.catalog_photos.remove(&path);
+        }
         self.sidecar_offer = None;
         self.foreign = None;
         // Oeffnen per Dialog, Ablegen oder Kommandozeile zeigt den Editor
         // (A22); lose Dateien haben keine Katalog-ID (Task 16 setzt sie).
+        // Eine offene Lupe bzw. ein offener Vergleich schliesst dabei (ohne
+        // Rueckweg in die alte Sitzung): `set_view` reiht sonst
+        // `EnterEditor` ein, hier wird `view` direkt gesetzt (Abschluss-
+        // Review R1).
         if origin != OpenOrigin::Nav {
+            self.close_loupe_with(false, false);
+            self.close_compare(false);
             self.view = MainView::Editor;
         }
+        // Neue Sitzung: ihr Ladeweg (Proxy aus `lumen-prepare`) baut die
+        // GPU-Mittel des Editors auf, solange nichts sie belegt; ein
+        // abgegebenes `Full` gehoert der alten Sitzung.
+        if self.loupe.is_none() && self.compare.is_none() {
+            self.editor_gpu_released = false;
+        }
+        self.session_full_weak = None;
+        self.session_full_hold = None;
         self.library_notice = None;
         self.catalog_nav = CatalogNav::default();
         self.generation += 1;
@@ -3196,6 +4329,7 @@ impl<R: Renderer> LumenApp<R> {
         self.image_rect = None;
         self.dirty = false;
         self.banners.retain(|b| !b.kind.per_image());
+        self.displaced_error = None;
         // Lose Datei bei offenem Katalog: Aufnahme des Ordners anbieten (A22).
         if !katalog && self.catalog.is_some() && self.library.is_open() {
             let mut b = Banner::new(
@@ -3240,6 +4374,25 @@ impl<R: Renderer> LumenApp<R> {
                 self.request_relist();
             }
             self.folder.follow_name();
+        }
+        // Revision des alten Katalog-Bildes parken, solange sein Autosave
+        // noch arbeitet oder ein eigener Stand unbestaetigt ist (unterwegs,
+        // liegengeblieben; N7 Task 10, Task 11 R1): bis zur Bestaetigung.
+        // Ueberholte eigene Staende gelten nur fuer die offene Sitzung (Task
+        // 14 bietet sie dort an).
+        if let Some(id) = self.session.as_ref().and_then(|s| s.image_id) {
+            self.lost_own.remove(&id);
+        }
+        if let Some(old) = self.session.as_ref()
+            && let Some(id) = old.image_id
+            && (self
+                .autosave
+                .get(&old.path)
+                .is_some_and(|e| e.has_pending_work())
+                || self.upserts.contains_key(&id)
+                || self.upsert_retry.contains_key(&id))
+        {
+            self.parked_revisions.insert(id, old.edit_revision);
         }
         self.session = Some(Session::new(generation, path, origin, edge));
     }
@@ -3392,8 +4545,15 @@ impl<R: Renderer> LumenApp<R> {
         }
         self.events.tick(now);
         self.poll_catalog(ctx, now);
+        self.run_preset_actions();
+        self.run_batch_actions(now);
+        self.tick_batch(now);
+        if self.preset_dialog.is_some() && !self.has_presets() {
+            self.close_preset_dialog();
+        }
         self.poll_export();
         self.tick_catalog_open(now);
+        self.tick_loupe(ctx, now);
         self.note_edit(now);
         self.refresh_sidebar_model();
         if let Err(e) = self.settings_writer.tick() {
@@ -3411,6 +4571,8 @@ impl<R: Renderer> LumenApp<R> {
             self.on_loader(e);
         }
         self.try_become_editable();
+        // N7 Task 14: ruhende Sitzung neu laden, Neuladen nach einer Geste.
+        self.tick_reload();
         // Export (N8): Dialog-Zeilen, wartende Stapel (volles Bild da?).
         self.tick_export_requests();
         if let Some(t) = self.folder.open_due
@@ -3432,12 +4594,14 @@ impl<R: Renderer> LumenApp<R> {
         for o in self.autosave.due(now) {
             self.send_write(o);
         }
+        self.flush_obsolete();
         self.check_rebuild(ctx, now);
         self.end_key_drag(ctx, now);
         let vor_render = Instant::now();
         self.render();
         let render_zeit = vor_render.elapsed();
         self.start_readback();
+        self.request_suggestion();
         self.renderer.poll();
         self.take_gpu_results(now);
         self.tick_thumbs(ctx, now);
@@ -3450,6 +4614,834 @@ impl<R: Renderer> LumenApp<R> {
             self.diag_logic = Some(start.elapsed().saturating_sub(render_zeit));
             ctx.request_repaint();
         }
+    }
+
+    // ----- Presets und Smart-Suggestion (N7 Task 12) -----
+
+    /// Preset-Dialog offen?
+    pub fn preset_dialog_open(&self) -> bool {
+        self.preset_dialog.is_some()
+    }
+
+    /// Zustand des offenen Preset-Dialogs (Tests).
+    pub fn preset_dialog(&self) -> Option<&PresetDialog> {
+        self.preset_dialog.as_ref()
+    }
+
+    /// Testhaken: Preset-Dialog veraendern (z. B. Fehlertext leeren).
+    #[doc(hidden)]
+    pub fn __preset_dialog_mut(&mut self) -> Option<&mut PresetDialog> {
+        self.preset_dialog.as_mut()
+    }
+
+    /// Geladenes Preset der Editor-Sitzung (Web `loadedPresetId`).
+    pub fn loaded_preset_id(&self) -> Option<PresetId> {
+        self.session.as_ref().and_then(|s| s.loaded_preset_id)
+    }
+
+    fn set_loaded_preset(&mut self, id: Option<PresetId>) {
+        if let Some(s) = self.session.as_mut() {
+            s.loaded_preset_id = id;
+        }
+    }
+
+    /// `builtin.presets.open`: oeffnet (Liste anfragen) bzw. schliesst den
+    /// Dialog (Web `togglePresetDialog`).
+    fn toggle_preset_dialog(&mut self) {
+        let vom_knopf = std::mem::take(&mut self.preset_from_button);
+        if self.preset_dialog.is_some() {
+            self.close_preset_dialog();
+            return;
+        }
+        if self.catalog.is_none() {
+            return;
+        }
+        self.preset_return = vom_knopf.then_some(ids::EDITOR_PRESETS);
+        let req = self.library.next_req();
+        if let Some(port) = self.catalog.as_deref() {
+            port.list_presets(req);
+        }
+        self.preset_dialog_serial += 1;
+        let mut d = PresetDialog::new(req);
+        d.serial = self.preset_dialog_serial;
+        // Laeuft noch ein Auftrag eines frueheren Dialogs, bleiben die
+        // Schreibknoepfe bis zu seiner Antwort aus.
+        d.busy = self.preset_write.map(|w| w.req);
+        self.preset_dialog = Some(d);
+    }
+
+    fn session_generation(&self) -> Option<u64> {
+        self.session.as_ref().map(|s| s.generation)
+    }
+
+    /// Nimmt den Schreibauftrag `req` an sich (`None`, wenn er nicht der
+    /// laufende ist) und gibt die Schreibknoepfe frei.
+    fn take_preset_write(&mut self, req: u64) -> Option<PresetWrite> {
+        let w = self.preset_write.filter(|w| w.req == req)?;
+        self.preset_write = None;
+        if let Some(d) = self.preset_dialog.as_mut()
+            && d.busy == Some(req)
+        {
+            d.busy = None;
+        }
+        Some(w)
+    }
+
+    /// Gehoert der offene Dialog zu `w`?
+    fn same_preset_dialog(&self, w: PresetWrite) -> bool {
+        self.preset_dialog
+            .as_ref()
+            .is_some_and(|d| d.serial == w.dialog)
+    }
+
+    /// Schreibauftrag `req` merken (Generation, Dialog), Knoepfe aus. Nur
+    /// nach erfolgreichem Senden (sonst kaeme nie eine Antwort und die
+    /// Knoepfe blieben aus, Uebertrag Task 12). Ein YAML-Import bringt
+    /// Generation und Dialog vom Ausloesen mit.
+    fn begin_preset_write(&mut self, req: u64, import: Option<ProfileImport>) {
+        let (generation, dialog) = match import {
+            Some(i) => (i.generation, i.dialog.unwrap_or(0)),
+            None => (
+                self.session_generation(),
+                self.preset_dialog.as_ref().map_or(0, |d| d.serial),
+            ),
+        };
+        self.preset_write = Some(PresetWrite {
+            req,
+            generation,
+            dialog,
+            import: import.map(|i| i.editor),
+        });
+        if let Some(d) = self.preset_dialog.as_mut() {
+            d.busy = Some(req);
+            d.error = None;
+        }
+    }
+
+    /// Liste neu anfragen; die angezeigte bleibt bis zur Antwort.
+    fn relist_presets(&mut self) {
+        if self.preset_dialog.is_none() {
+            return;
+        }
+        let req = self.library.next_req();
+        if let Some(port) = self.catalog.as_deref() {
+            port.list_presets(req);
+        }
+        if let Some(d) = self.preset_dialog.as_mut() {
+            d.list_req = Some(req);
+        }
+    }
+
+    /// Erneutes `P` bei offenem Preset-Dialog schliesst ihn (Spec „Presets im
+    /// Editor“). Die Taste laeuft wie ohne Dialog durch `key_action`
+    /// (`BINDINGS` bleibt einzige Quelle); Texteingabe, Panel und
+    /// Bestaetigung sperren weiter.
+    fn preset_toggle_key(&mut self, raw: &mut egui::RawInput, kc: &KeyContext) {
+        let Some(d) = self.preset_dialog.as_ref() else {
+            return;
+        };
+        if kc.text_input || kc.popup_open || d.panel_open() {
+            return;
+        }
+        let frei = KeyContext {
+            overlay: Overlay::None,
+            modal_open: false,
+            ..*kc
+        };
+        let mut umschalten = false;
+        // AltGr-Zeichen (AltGr+P = „þ“) sind kein `P` (Review R2 app-loupe).
+        let fremd = input::fremdes_zeichen(&raw.events);
+        let mut i = 0;
+        raw.events.retain(|e| {
+            let fremd = fremd.get(i).copied().unwrap_or(false);
+            i += 1;
+            match e {
+                egui::Event::Key {
+                    key,
+                    pressed,
+                    repeat,
+                    modifiers,
+                    ..
+                } if !fremd => {
+                    let ev = lumen_core::editor::keys::KeyEvent {
+                        key: input::map_key(*key),
+                        pressed: *pressed,
+                        repeat: *repeat,
+                        mods: input::mods_from(*modifiers),
+                    };
+                    if lumen_core::editor::keys::key_action(&ev, &frei) == Some(cmd::PRESETS_OPEN) {
+                        umschalten = true;
+                        false
+                    } else {
+                        true
+                    }
+                }
+                _ => true,
+            }
+        });
+        if umschalten {
+            self.dispatch(cmd::PRESETS_OPEN);
+        }
+    }
+
+    /// Antworten des Katalogs auf Preset-Auftraege (Ruling C-K16).
+    fn on_preset_event(&mut self, e: CatalogEvent) {
+        match e {
+            CatalogEvent::PresetsListed { req, presets } => {
+                self.on_batch_presets(req, &presets);
+                if let Some((r, genre, generation)) = self.suggest_req
+                    && r == req
+                {
+                    self.suggest_req = None;
+                    self.finish_suggestion(genre, generation, &presets);
+                }
+                if let Some((r, id)) = self.profile_export_list
+                    && r == req
+                {
+                    self.profile_export_list = None;
+                    match presets.iter().find(|p| p.id == id) {
+                        Some(row) => {
+                            let row = row.clone();
+                            let dialog = self.preset_dialog.as_ref().map(|d| d.serial);
+                            self.start_profile_export(&row, dialog);
+                        }
+                        None => self.preset_error(PresetDbError::NotFound.text().to_owned(), None),
+                    }
+                }
+                if let Some(d) = self.preset_dialog.as_mut()
+                    && d.list_req == Some(req)
+                {
+                    d.list_req = None;
+                    d.set_rows(presets);
+                }
+            }
+            CatalogEvent::PresetCreated { req, preset } => {
+                let Some(w) = self.take_preset_write(req) else {
+                    return;
+                };
+                let id = preset.id;
+                // Nur fuer das Bild, dessen Stand gespeichert wurde (ein
+                // anderes Bild zeigte sonst „Ueberschreiben“ mit fremdem Stand);
+                // ein Import aus der Bibliothek laedt nichts (Spec „YAML“).
+                if w.import != Some(false)
+                    && w.generation.is_some()
+                    && w.generation == self.session_generation()
+                {
+                    self.set_loaded_preset(Some(id));
+                }
+                if let Some(editor) = w.import {
+                    let text = format!(
+                        "{}{}{}",
+                        strings::PRESET_IMPORTED_PREFIX,
+                        preset.name,
+                        strings::PRESET_IMPORTED_SUFFIX
+                    );
+                    if editor {
+                        self.announce(text);
+                    } else {
+                        self.library.announce(text);
+                    }
+                }
+                let gleich = self.same_preset_dialog(w);
+                if let Some(d) = self.preset_dialog.as_mut() {
+                    if gleich {
+                        d.error = None;
+                        // Das Namensfeld gehoert zu „Speichern“, nicht zum Import.
+                        if w.import.is_none() {
+                            d.name.clear();
+                        }
+                    }
+                    let mut rows = d.rows.take().unwrap_or_default();
+                    rows.retain(|r| r.id != id);
+                    rows.push(preset);
+                    rows.sort_by(lumen_catalog::presets::order);
+                    d.set_rows(rows);
+                }
+                self.relist_presets();
+            }
+            CatalogEvent::PresetChanged { req, preset } => {
+                let Some(w) = self.take_preset_write(req) else {
+                    return;
+                };
+                let gleich = self.same_preset_dialog(w);
+                let Some(d) = self.preset_dialog.as_mut() else {
+                    return;
+                };
+                if gleich {
+                    d.error = None;
+                }
+                if let Some(rows) = d.rows.as_mut() {
+                    for r in rows.iter_mut().filter(|r| r.id == preset.id) {
+                        *r = preset.clone();
+                    }
+                }
+            }
+            CatalogEvent::PresetDeleted { req, id } => {
+                let Some(w) = self.take_preset_write(req) else {
+                    return;
+                };
+                if self.loaded_preset_id() == Some(id) {
+                    self.set_loaded_preset(None);
+                }
+                let gleich = self.same_preset_dialog(w);
+                let Some(d) = self.preset_dialog.as_mut() else {
+                    return;
+                };
+                if let Some(rows) = d.rows.as_mut() {
+                    rows.retain(|r| r.id != id);
+                }
+                if gleich {
+                    d.confirm_delete = None;
+                    d.focus = Some(preset_dialog::Focus::Title);
+                }
+            }
+            CatalogEvent::PresetFailed { req, err } => {
+                self.on_batch_preset_failed(req, err.text().to_owned());
+                if let Some((r, _, _)) = self.suggest_req
+                    && r == req
+                {
+                    self.suggest_req = None;
+                    self.set_banner(Banner::error(err.text()));
+                }
+                if let Some(w) = self.take_preset_write(req) {
+                    if self.same_preset_dialog(w)
+                        && let Some(d) = self.preset_dialog.as_mut()
+                    {
+                        d.error = Some(err.text().to_owned());
+                    } else {
+                        // Dialog zu oder neuer Dialog: nicht still verwerfen,
+                        // aber den neuen Dialog nicht faerben.
+                        self.error_banner(err.text().to_owned());
+                    }
+                }
+                if let Some((r, _)) = self.profile_export_list
+                    && r == req
+                {
+                    self.profile_export_list = None;
+                    self.error_banner(err.text().to_owned());
+                }
+                if let Some(d) = self.preset_dialog.as_mut()
+                    && d.list_req == Some(req)
+                {
+                    d.list_req = None;
+                    if d.rows.is_none() {
+                        d.rows = Some(Vec::new());
+                        d.list_failed = true;
+                    }
+                    d.error = Some(err.text().to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Body aus dem aktuellen Stand (Spec „Speichern“): Adjustments mit
+    /// expliziter Prozessversion, Masken, Geometrie.
+    fn current_preset_body(&self) -> PresetBody {
+        let s = self.state.to_edit_state();
+        let mut adjustments = s.adjustments;
+        adjustments.process_version = Some(lumen_core::adjustments::normalize_process_version(
+            adjustments.process_version,
+        ));
+        PresetBody {
+            adjustments,
+            masks: s.masks,
+            geometry: Some(PresetGeometry {
+                crop: s.crop,
+                straighten_angle: s.straighten_angle,
+                lens_correction: s.lens_correction,
+                lens_profile_id: s.lens_profile_id,
+                manual_lens_override: s.manual_lens_override,
+            }),
+        }
+    }
+
+    /// Zeichnet den Dialog; die Aktionen arbeitet `logic()` ab
+    /// (`run_preset_actions`), `ui()` zeichnet nur.
+    fn draw_preset_dialog(&mut self, ctx: &egui::Context) {
+        let loaded = self.loaded_preset_id();
+        let editable = self.editable();
+        let Some(d) = self.preset_dialog.as_mut() else {
+            return;
+        };
+        let serial = d.serial;
+        let aktionen = preset_dialog::show(ctx, d, loaded, editable);
+        if !aktionen.is_empty() {
+            let generation = self.session_generation().unwrap_or(0);
+            for a in aktionen {
+                // Gleiche Aktion im selben Frame (Enter + Klick) nur einmal.
+                if !self
+                    .preset_actions
+                    .iter()
+                    .any(|(s, g, x)| *s == serial && *g == generation && *x == a)
+                {
+                    self.preset_actions.push((serial, generation, a));
+                }
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    /// Arbeitet die gesammelten Aktionen ab; Aktionen eines geschlossenen
+    /// Dialogs oder eines anderen Bildes verfallen.
+    fn run_preset_actions(&mut self) {
+        for (serial, generation, a) in std::mem::take(&mut self.preset_actions) {
+            let offen = self
+                .preset_dialog
+                .as_ref()
+                .is_some_and(|d| d.serial == serial);
+            if !offen || self.session_generation().unwrap_or(0) != generation {
+                continue;
+            }
+            self.on_preset_action(a);
+        }
+    }
+
+    fn on_preset_action(&mut self, a: PresetAction) {
+        let schreibt = matches!(
+            a,
+            PresetAction::Save
+                | PresetAction::Update
+                | PresetAction::ConfirmDelete(_)
+                | PresetAction::Import
+        );
+        // Ein Schreibauftrag zur Zeit (die Knoepfe sind dann aus).
+        if schreibt && self.preset_write.is_some() {
+            return;
+        }
+        match a {
+            PresetAction::Close => self.close_preset_dialog(),
+            PresetAction::ApplyConfirm => self.apply_preset_from_dialog(),
+            PresetAction::Export(id) => {
+                let Some(d) = self.preset_dialog.as_ref() else {
+                    return;
+                };
+                let dialog = Some(d.serial);
+                if let Some(row) = d.row(id).cloned() {
+                    self.start_profile_export(&row, dialog);
+                }
+            }
+            PresetAction::Import => {
+                let dialog = self.preset_dialog.as_ref().map(|d| d.serial);
+                self.start_profile_import(dialog);
+            }
+            PresetAction::ConfirmDelete(id) => {
+                let req = self.library.next_req();
+                let sent = self
+                    .catalog
+                    .as_deref()
+                    .is_some_and(|port| port.delete_preset(id, req));
+                self.after_preset_send(req, sent, None);
+            }
+            // Ohne bearbeitbares Bild sind die Knoepfe aus; doppelt
+            // abgesichert, damit nie der Stand eines Vorschaubilds landet.
+            PresetAction::Save | PresetAction::Update if !self.editable() => {}
+            PresetAction::Save => {
+                let name = self
+                    .preset_dialog
+                    .as_ref()
+                    .map(|d| d.name.clone())
+                    .unwrap_or_default();
+                match validate_preset_name(&name) {
+                    Err(e) => {
+                        if let Some(d) = self.preset_dialog.as_mut() {
+                            d.error = Some(e.to_string());
+                        }
+                    }
+                    Ok(name) => {
+                        let body = self.current_preset_body();
+                        let req = self.library.next_req();
+                        let sent = self.catalog.as_deref().is_some_and(|port| {
+                            port.create_preset(name, body, PresetOrigin::Own, req)
+                        });
+                        self.after_preset_send(req, sent, None);
+                    }
+                }
+            }
+            PresetAction::Update => {
+                let Some(id) = self.loaded_preset_id() else {
+                    return;
+                };
+                let body = self.current_preset_body();
+                let req = self.library.next_req();
+                let sent = self
+                    .catalog
+                    .as_deref()
+                    .is_some_and(|port| port.replace_preset_body(id, body, req));
+                self.after_preset_send(req, sent, None);
+            }
+        }
+    }
+
+    /// Nach dem Absenden eines Preset-Auftrags: angenommen -> Auftrag
+    /// merken (Knoepfe aus bis zur Antwort); nicht angenommen (Writer
+    /// beendet) -> es kommt keine Antwort, also Banner statt haengender
+    /// Knoepfe (Uebertrag Task 12).
+    fn after_preset_send(&mut self, req: u64, sent: bool, import: Option<ProfileImport>) {
+        if sent {
+            self.begin_preset_write(req, import);
+        } else {
+            self.error_banner(PresetDbError::Busy.text().to_owned());
+        }
+    }
+
+    /// Fehlerbanner: im Editor oben (`editor-error`), in der Bibliothek als
+    /// Hinweis ueber dem Raster.
+    fn error_banner(&mut self, text: String) {
+        if self.view == MainView::Library {
+            self.library_notice = Some(Banner::error(text));
+        } else {
+            self.set_banner(Banner::error(text));
+        }
+    }
+
+    /// Fehler eines Preset-/YAML-Ablaufs: im Dialog `dialog`, wenn er noch
+    /// offen ist, sonst als Banner (nie still verworfen).
+    fn preset_error(&mut self, text: String, dialog: Option<u64>) {
+        if let Some(d) = self.preset_dialog.as_mut()
+            && dialog == Some(d.serial)
+        {
+            d.error = Some(text);
+            return;
+        }
+        self.error_banner(text);
+    }
+
+    // ----- YAML-Profile (N7 Task 13, Spec „YAML“) -----
+
+    /// Startordner der YAML-Dialoge merken (`[presets] last_dir`).
+    fn remember_profile_dir(&mut self, p: &Path) {
+        let Some(dir) = p.parent().filter(|d| !d.as_os_str().is_empty()) else {
+            return;
+        };
+        if self.settings.presets.last_dir.as_deref() != Some(dir) {
+            let dir = dir.to_path_buf();
+            self.update_settings(|s| s.presets.last_dir = Some(dir));
+        }
+    }
+
+    /// Import: Dateiwahl auf einem Hilfs-Thread (`pick_profile`), dann
+    /// Lesen und Pruefen auf `lumen-io`, dann `create_preset(origin =
+    /// yaml)`. Laeuft schon ein Dialog oder ein Import, zaehlt der Aufruf
+    /// nicht.
+    fn start_profile_import(&mut self, dialog: Option<u64>) {
+        if self.dialog_open || self.profile_import.is_some() || self.catalog.is_none() {
+            return;
+        }
+        let import = ProfileImport {
+            editor: self.view == MainView::Editor && self.session.is_some(),
+            generation: self.session_generation(),
+            dialog,
+        };
+        let start = self.settings.presets.last_dir.clone();
+        let gestartet = match self.file_dialog.clone() {
+            Some(d) => self.spawn_open_ui("lumen-dialog", move || {
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    d.pick_profile(start)
+                }));
+                OpenUiResult::ProfilePick(r.unwrap_or(Err(DialogMissing)))
+            }),
+            None => false,
+        };
+        if !gestartet {
+            self.dialog_missing();
+            return;
+        }
+        self.dialog_open = true;
+        self.profile_import = Some(import);
+        if let Some(d) = self.preset_dialog.as_mut()
+            && dialog == Some(d.serial)
+        {
+            d.error = None;
+        }
+    }
+
+    fn on_profile_pick(&mut self, r: Result<Option<PathBuf>, DialogMissing>) {
+        self.dialog_open = false;
+        match r {
+            Ok(Some(path)) => {
+                self.remember_profile_dir(&path);
+                // Thread weg: das Fehlerergebnis kommt ueber `try_recv`.
+                self.io.send(IoJob::ReadProfile { path });
+            }
+            Ok(None) => self.profile_import = None,
+            Err(DialogMissing) => {
+                self.profile_import = None;
+                self.dialog_missing();
+            }
+        }
+    }
+
+    /// Gelesenes Profil (oder fertiger Fehlertext) anlegen.
+    fn on_profile_read(&mut self, result: Result<(String, PresetBody), String>) {
+        let Some(import) = self.profile_import.take() else {
+            return;
+        };
+        match result {
+            Err(text) => self.preset_error(text, import.dialog),
+            // Ein Schreibauftrag zur Zeit (Task 12).
+            Ok(_) if self.preset_write.is_some() => {
+                self.preset_error(PresetDbError::Busy.text().to_owned(), import.dialog);
+            }
+            Ok((name, body)) => {
+                let req = self.library.next_req();
+                let sent = self
+                    .catalog
+                    .as_deref()
+                    .is_some_and(|port| port.create_preset(name, body, PresetOrigin::Yaml, req));
+                self.after_preset_send(req, sent, Some(import));
+            }
+        }
+    }
+
+    /// Menue „Als YAML exportieren …“: das geladene Preset frisch aus dem
+    /// Katalog holen (der Dialog kann zu sein), dann wie der Knopf.
+    fn request_loaded_export(&mut self) {
+        let Some(id) = self.loaded_preset_id() else {
+            return;
+        };
+        let Some(port) = self.catalog.as_deref() else {
+            return;
+        };
+        let req = self.library.next_req();
+        port.list_presets(req);
+        self.profile_export_list = Some((req, id));
+    }
+
+    /// Export: Text nach N1 (`serialize_profile_yaml`, byte-gleich zu TS)
+    /// bzw. die Rohdaten einer beschaedigten oder neueren Zeile, Vorschlag
+    /// `export_file_name`, Ziel per `save_profile` auf einem Hilfs-Thread.
+    fn start_profile_export(&mut self, row: &PresetRow, dialog: Option<u64>) {
+        if self.dialog_open {
+            return;
+        }
+        let text = match &row.body {
+            PresetBodyState::Ok(b) => serialize_profile_yaml(&ProfileFile {
+                name: row.name.clone(),
+                adjustments: b.adjustments.clone(),
+                masks: b.masks.clone(),
+                geometry: b.geometry.clone(),
+            }),
+            PresetBodyState::Damaged(roh) | PresetBodyState::Newer(roh) => roh.clone(),
+        };
+        let name = export_file_name(&row.name);
+        let start = self.settings.presets.last_dir.clone();
+        let gestartet = match self.file_dialog.clone() {
+            Some(d) => self.spawn_open_ui("lumen-dialog", move || {
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    d.save_profile(start, &name)
+                }));
+                OpenUiResult::ProfileSave {
+                    result: r.unwrap_or(Err(DialogMissing)),
+                    text,
+                    dialog,
+                }
+            }),
+            None => false,
+        };
+        if gestartet {
+            self.dialog_open = true;
+        } else {
+            self.dialog_missing();
+        }
+    }
+
+    fn on_profile_save(
+        &mut self,
+        r: Result<Option<PathBuf>, DialogMissing>,
+        text: String,
+        dialog: Option<u64>,
+    ) {
+        self.dialog_open = false;
+        let path = match r {
+            Ok(Some(p)) => p,
+            Ok(None) => return,
+            Err(DialogMissing) => {
+                self.dialog_missing();
+                return;
+            }
+        };
+        // Nie auf eine Karte schreiben (A47), auch nicht ueber einen Symlink:
+        // die Wurzeln (Bibliothek und Katalog) ohne Dateizugriff hier, das
+        // kanonische Pruefen auf `lumen-io` (Abschluss-Review Nachlauf
+        // app-data 7); der Ordner wird erst mit dem Ergebnis gemerkt.
+        let mut card_roots = self.library.card_roots();
+        if let Some(port) = self.catalog.as_deref() {
+            card_roots.extend(port.card_guard_roots());
+        }
+        self.profile_writes.push((path.clone(), dialog));
+        // Thread weg: das Fehlerergebnis kommt ueber `try_recv`.
+        self.io.send(IoJob::WriteProfile {
+            path,
+            text,
+            card_roots,
+        });
+    }
+
+    /// Bestaetigtes Anwenden-Panel: `apply_profile_groups` (ein
+    /// Undo-Schritt), Preset geladen, Ansage, Dialog zu.
+    fn apply_preset_from_dialog(&mut self) {
+        let Some(d) = self.preset_dialog.as_ref() else {
+            return;
+        };
+        let Some((id, groups)) = d.apply.clone() else {
+            return;
+        };
+        let Some(row) = d.row(id).cloned() else {
+            return;
+        };
+        let PresetBodyState::Ok(body) = &row.body else {
+            return;
+        };
+        if groups.is_empty() || !self.editable() {
+            return;
+        }
+        let profil = profile_state(body);
+        self.edit(|s, now| s.apply_profile_groups(&profil, &groups, now));
+        self.set_loaded_preset(Some(id));
+        self.announce(format!(
+            "{}{}{}",
+            strings::PRESET_APPLIED_PREFIX,
+            row.name,
+            strings::PRESET_APPLIED_SUFFIX
+        ));
+        self.close_preset_dialog();
+    }
+
+    /// Preset-Dialog schliessen (Esc, „Schließen“, Anwenden, `P`); der Fokus
+    /// geht zurueck auf den Ausloeser: Knopf `editor-presets`, nach Taste
+    /// bzw. Menue der Viewport (Spec „Dialoge“, Abschluss-Review R2
+    /// app-data 2). Ausserhalb des Editors (Bild weg) wie in der Bibliothek.
+    fn close_preset_dialog(&mut self) {
+        if self.preset_dialog.take().is_none() {
+            return;
+        }
+        let ziel = self.preset_return.take();
+        if self.view != MainView::Editor {
+            self.focus_library_fallback();
+        } else if let Some(t) = ziel.filter(|_| self.has_presets()) {
+            self.focus_wish = Some(t);
+        } else {
+            self.focus_viewport = true;
+        }
+    }
+
+    /// Fokus in der Bibliothek, wenn der Ausloeser eines Dialogs nicht mehr
+    /// bedienbar ist: aktive Kachel bzw. Zeile, sonst die Ueberschrift (wie
+    /// beim Schliessen des Vergleichs).
+    fn focus_library_fallback(&mut self) {
+        match self.library.active() {
+            Some(id) => {
+                if let Some(i) = self.library.index_of(id)
+                    && let Some(s) = self.library.scroll_to_show(i)
+                {
+                    self.library.request_scroll(s);
+                }
+                self.library.request_focus(id);
+            }
+            None => self
+                .library
+                .request_widget_focus(ids::LIBRARY_HEADING.to_owned()),
+        }
+    }
+
+    /// Nach dem ersten fertigen Render des geoeffneten Bildes die
+    /// entwickelte Ausgabe lesen (eigener Readback-Puffer, Spec
+    /// „Smart-Suggestion im Editor“).
+    fn request_suggestion(&mut self) {
+        let bereit = self.render_ready()
+            && !self.dirty
+            && !self.state.bypass
+            && !self.drag
+            && matches!(self.last_render, Some((Target::Full, _)));
+        let Some(s) = self.session.as_mut() else {
+            return;
+        };
+        if s.suggest != SuggestPhase::Waiting || !bereit {
+            return;
+        }
+        if self.renderer.request_stats_readback(Target::Full) {
+            s.suggest = SuggestPhase::Reading;
+        }
+    }
+
+    /// Ausgabe zurueck: Statistik und Genre auf einem Kurzlaeufer-Thread.
+    fn on_stats_readback(&mut self, r: Result<lumen_gpu::ReadbackData, RenderError>) {
+        let Some(s) = self.session.as_mut() else {
+            return;
+        };
+        if s.suggest != SuggestPhase::Reading {
+            return;
+        }
+        let Ok(daten) = r else {
+            // Kein Vorschlag, kein Banner (der Vorschlag ist nur ein Hinweis).
+            s.suggest = SuggestPhase::Done(None);
+            return;
+        };
+        let focal = s
+            .row_focal_len
+            .or_else(|| s.meta.as_ref().and_then(|m| m.focal_len).map(f64::from));
+        let generation = s.generation;
+        s.suggest = SuggestPhase::Computing;
+        let gestartet = self.spawn_open_ui("lumen-suggest", move || OpenUiResult::Suggestion {
+            generation,
+            genre: suggestion::genre_from_output(&daten, focal),
+        });
+        if !gestartet && let Some(s) = self.session.as_mut() {
+            s.suggest = SuggestPhase::Done(None);
+        }
+    }
+
+    /// Ergebnis des Kurzlaeufers; nur fuer die laufende Sitzung.
+    fn on_suggestion(&mut self, generation: u64, genre: Option<Genre>) {
+        let Some(s) = self.session.as_mut() else {
+            return;
+        };
+        if s.generation != generation || s.suggest != SuggestPhase::Computing {
+            return;
+        }
+        s.suggest = SuggestPhase::Done(genre);
+        if let Some(g) = genre {
+            self.set_banner(suggestion::banner(g));
+        }
+    }
+
+    /// „Anwenden“ im Vorschlags-Banner: Liste frisch anfragen (Web
+    /// `api.listPresets()`), Antwort in `finish_suggestion`.
+    fn apply_suggestion(&mut self) {
+        let Some(s) = self.session.as_ref() else {
+            return;
+        };
+        let SuggestPhase::Done(Some(genre)) = s.suggest else {
+            return;
+        };
+        let generation = s.generation;
+        self.remove_banner(BannerKind::Suggestion);
+        if self.catalog.is_none() {
+            return;
+        }
+        let req = self.library.next_req();
+        if let Some(port) = self.catalog.as_deref() {
+            port.list_presets(req);
+        }
+        self.suggest_req = Some((req, genre, generation));
+    }
+
+    /// Preset des Genres anwenden (nur Adjustments, wie Web) oder Fehler.
+    fn finish_suggestion(&mut self, genre: Genre, generation: u64, presets: &[PresetRow]) {
+        if self.session.as_ref().map(|s| s.generation) != Some(generation) {
+            return;
+        }
+        let Some(p) = suggestion::find_preset(presets, genre) else {
+            self.set_banner(Banner::error(suggestion::missing_text(genre)));
+            return;
+        };
+        let PresetBodyState::Ok(body) = &p.body else {
+            return;
+        };
+        let id = p.id;
+        self.apply_adjustments(&AdjustmentsInput::from(&body.adjustments));
+        self.set_loaded_preset(Some(id));
     }
 
     // ----- Export (N8 Task 8) -----
@@ -3772,13 +5764,20 @@ impl<R: Renderer> LumenApp<R> {
                     if gleich {
                         if let Some(item) = self.live_export_item() {
                             *e = PendingEntry::Ready(Box::new(item));
-                        } else if self.stage() == Stage::Editable {
+                            continue;
+                        }
+                        if self.stage() == Stage::Editable {
                             *state = Some(Box::new(self.state.to_edit_state()));
                         }
-                        continue;
+                        // Vollbild kommt nicht mehr (Neu-Decode gescheitert,
+                        // Abschluss-Review R2 app-data 3): ueber die Datei.
+                        if !self.session.as_ref().is_some_and(|s| s.full_lost) {
+                            continue;
+                        }
                     }
-                    // Bild gewechselt oder gescheitert: der zuletzt gesehene
-                    // Stand im Speicher; ohne ihn Katalog- bzw. Dateiweg.
+                    // Bild gewechselt oder gescheitert (bzw. Vollbild
+                    // verloren): der zuletzt gesehene Stand im Speicher;
+                    // ohne ihn Katalog- bzw. Dateiweg.
                     *e = match (state.take(), id) {
                         (Some(st), _) => PendingEntry::Ready(Box::new(ExportItem {
                             path: std::mem::take(path),
@@ -3961,6 +5960,13 @@ impl<R: Renderer> LumenApp<R> {
         self.io.send(IoJob::__Panic);
     }
 
+    /// Testhaken: `lumen-io` beenden (Pfad „Thread weg“: jeder weitere
+    /// Auftrag bekommt sein Ersatzergebnis).
+    #[doc(hidden)]
+    pub fn __io_stop_thread(&mut self) {
+        self.io.__stop_thread();
+    }
+
     /// Testhaken: beliebigen Auftrag an `lumen-io` schicken (Review r1
     /// APPEDITOR-14: Thread mit einem haengenden Auftrag belegen).
     #[doc(hidden)]
@@ -3975,6 +5981,21 @@ impl<R: Renderer> LumenApp<R> {
         if let Some(generation) = self.session.as_ref().map(|s| s.generation) {
             self.on_loader(LoaderEvent::PanicEnd { generation });
         }
+    }
+
+    /// Testhaken: das Vollbild der Sitzung abgeben und im Hintergrund neu
+    /// dekodieren, wie nach einer Lupe, die es nicht mehr haelt (Abschluss-
+    /// Review R2 app-data 3).
+    #[doc(hidden)]
+    pub fn __reload_full(&mut self) {
+        let Some(s) = self.session.as_mut() else {
+            return;
+        };
+        drop(self.loader.take_full());
+        s.full_available = false;
+        let no_mmap = self.loader.last_no_mmap().unwrap_or(false);
+        self.loader
+            .reload_full(s.path.clone(), s.generation, no_mmap);
     }
 
     /// Testhaken: das offene Bild hat (wieder) kein Vollbild (Export-
@@ -4101,6 +6122,14 @@ impl<R: Renderer> LumenApp<R> {
             return;
         }
         let progress = self.autosave.quit_progress();
+        // Antworten auf `upsert_edit` abwarten (Frist des Beendens; danach
+        // uebernimmt der Abgleich beim naechsten Start die Dateien).
+        if progress == QuitProgress::Done
+            && !self.upserts.is_empty()
+            && self.quit.deadline().is_some_and(|d| now < d)
+        {
+            return;
+        }
         if self.quit.poll(&progress, now) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -4113,6 +6142,8 @@ impl<R: Renderer> LumenApp<R> {
         // Hintergrund-Renderer haelt an, seine Auftraege bleiben (Neubau mit
         // dem N3-Neustart).
         self.thumbs.device_lost();
+        // Lupe zu, ihre Plaetze frei (N7 Task 4).
+        self.loupe_device_lost();
         eprintln!(
             "{}{}{grund}{}",
             strings::DEVICE_LOST_RESTARTING,
@@ -4192,7 +6223,10 @@ impl<R: Renderer> LumenApp<R> {
             for o in self.autosave.due(now) {
                 self.send_write(o);
             }
-            if !matches!(self.autosave.quit_progress(), QuitProgress::Waiting { .. }) {
+            self.poll_upsert_answers();
+            if !matches!(self.autosave.quit_progress(), QuitProgress::Waiting { .. })
+                && self.upserts.is_empty()
+            {
                 return;
             }
             let rest = bis.saturating_duration_since(Instant::now());
@@ -4201,6 +6235,31 @@ impl<R: Renderer> LumenApp<R> {
             }
             if let Some(r) = self.io.recv_timeout(rest.min(Duration::from_millis(10))) {
                 self.on_io(r, now);
+            }
+        }
+    }
+
+    /// Nur Antworten auf `upsert_edit` verarbeiten (blockierendes
+    /// Schreiben); andere Katalog-Ereignisse werden gepuffert und danach in
+    /// `poll_catalog` verarbeitet (Review N4).
+    fn poll_upsert_answers(&mut self) {
+        let Some(port) = self.catalog.as_deref() else {
+            return;
+        };
+        for e in port.poll() {
+            match e {
+                CatalogEvent::EditStored {
+                    req, id, revision, ..
+                } => self.on_upsert_answer(id, req, UpsertReply::Stored(revision)),
+                CatalogEvent::EditConflict {
+                    req,
+                    id,
+                    current_revision,
+                } => self.on_upsert_answer(id, req, UpsertReply::Conflict(current_revision)),
+                CatalogEvent::EditFailed { req, id, .. } => {
+                    self.on_upsert_answer(id, req, UpsertReply::Failed);
+                }
+                e => self.deferred_catalog.push(e),
             }
         }
     }
@@ -4303,32 +6362,67 @@ impl<R: Renderer> LumenApp<R> {
             IoResult::Written { ticket, result, .. } => {
                 // Katalog-Bild: Ergebnis der Datei an den Katalog (Signatur
                 // bzw. `pending_writes`); ein Konflikt loest der Autosave.
-                if let Some((id, saved_at)) = self.catalog_tickets.remove(&ticket)
+                if let Some(mut t) = self.catalog_tickets.remove(&ticket)
                     && let Some(port) = self.catalog.as_deref()
                 {
+                    // Eine neuere Datei dieses Bildes macht aeltere, noch
+                    // nicht gestempelte ungueltig (nur die zuletzt
+                    // geschriebene Datei darf ihre Signatur bekommen).
+                    if result.is_ok() {
+                        self.catalog_tickets
+                            .retain(|_, o| !(o.id == t.id && o.written.is_some()));
+                        // Katalog-Stand nach dem Neuladen steht auf der
+                        // Platte: der reine Datei-Auftrag ist erledigt.
+                        if self
+                            .sidecar_resync
+                            .get(&t.id)
+                            .is_some_and(|v| v.edit_hash == t.edit_hash)
+                        {
+                            self.sidecar_resync.remove(&t.id);
+                        }
+                    }
                     match &result {
-                        Ok(w) => port.sidecar_written(id, w.disk, saved_at),
+                        // Stempeln nur fuer einen gespeicherten Stand (N7
+                        // Task 10, Fix 1); sonst nach `EditStored` bzw. nie.
+                        Ok(w) => match t.upsert {
+                            UpsertAnswer::Stored(revision) => {
+                                let version = EditVersion {
+                                    revision,
+                                    edit_hash: t.edit_hash,
+                                };
+                                port.sidecar_written(t.id, version, w.disk, t.saved_at)
+                            }
+                            UpsertAnswer::Never => {}
+                            UpsertAnswer::Pending => {
+                                t.written = Some(w.disk);
+                                self.catalog_tickets.insert(ticket, t);
+                            }
+                        },
                         // Ungueltiger Stand: nicht als „ausstehend“ merken,
                         // eine Wiederholung scheitert immer wieder (CORE-2).
                         Err(
                             lumen_sidecar::WriteError::Conflict { .. }
                             | lumen_sidecar::WriteError::Invalid(_),
                         ) => {}
-                        Err(_) => port.sidecar_failed(id),
+                        Err(_) => port.sidecar_failed(t.id),
                     }
                 }
                 if let Some((photo, outcome)) = self.autosave.on_write_result(ticket, result, now) {
+                    // Geparkte Revision ohne offene Arbeit faellt weg.
+                    if let Some(id) = self.catalog_photos.get(&photo).map(|cp| cp.id) {
+                        self.unpark_if_idle(id);
+                    }
                     self.on_write_outcome(&photo, outcome);
                 }
             }
             IoResult::Rechecked { photo, loaded } => self.on_recheck(&photo, loaded, now),
             IoResult::PendingWritten { ticket, outcome } => {
-                if let Some(id) = self.pending_tickets.remove(&ticket)
+                if let Some((id, version)) = self.pending_tickets.remove(&ticket)
                     && let Some(port) = self.catalog.as_deref()
                 {
                     match outcome {
                         PendingOutcome::Written { disk, saved_at } => {
-                            port.sidecar_written(id, disk, saved_at)
+                            port.sidecar_written(id, version, disk, saved_at)
                         }
                         PendingOutcome::Failed => port.sidecar_failed(id),
                         PendingOutcome::Skipped => {}
@@ -4336,6 +6430,32 @@ impl<R: Renderer> LumenApp<R> {
                 }
             }
             IoResult::Thumb { id, thumb } => self.on_thumb_encoded(id, thumb),
+            IoResult::ProfileRead { result, .. } => self.on_profile_read(result),
+            IoResult::ProfileWritten {
+                path,
+                result,
+                dir_checked,
+            } => {
+                let dialog = match self.profile_writes.iter().position(|(p, _)| *p == path) {
+                    Some(i) => self.profile_writes.remove(i).1,
+                    None => None,
+                };
+                // Ein Kartenordner wird nie Startordner des naechsten
+                // Dialogs (wie vor dem Verlegen der Pruefung), ein
+                // ungepruefter (Ersatzergebnis ohne `lumen-io`) auch nicht.
+                if dir_checked {
+                    self.remember_profile_dir(&path);
+                }
+                if let Err(text) = result {
+                    self.preset_error(text, dialog);
+                }
+            }
+            IoResult::ObsoleteChecked {
+                id,
+                photo,
+                sha256,
+                outcome,
+            } => self.on_obsolete_checked(id, photo, sha256, outcome),
             IoResult::Stat {
                 id,
                 size,
@@ -4406,6 +6526,29 @@ impl<R: Renderer> LumenApp<R> {
         }
     }
 
+    /// Proxy in den Editor-Platz: aus `lumen-prepare` (N3) und beim
+    /// Neuaufbau nach der Lupe (N7) derselbe Ablauf. Neuer Proxy = auch die
+    /// Vorher-Seite neu (Spec „Vergleich“), der letzte Render gilt nicht mehr.
+    /// `platz`: ueber `install_slot(Editor)` (Neuaufbau aus `lumen-loupe-prep`).
+    fn install_editor_proxy(&mut self, generation: u64, value: R::Prepared, platz: bool) {
+        let modell = value.noise();
+        self.clear_stale();
+        if platz {
+            self.renderer.install_slot(RenderSlot::Editor, value);
+        } else {
+            self.renderer.install(value);
+        }
+        if let Some((g, m)) = modell {
+            self.set_noise(g, m, false);
+        }
+        if let Some(s) = self.current(generation) {
+            s.proxy_installed = true;
+        }
+        self.dirty = true;
+        self.before_dirty = true;
+        self.last_render = None;
+    }
+
     fn on_loader(&mut self, e: LoaderEvent<R::Prepared>) {
         match e {
             LoaderEvent::Preview { .. } => {}
@@ -4413,12 +6556,14 @@ impl<R: Renderer> LumenApp<R> {
                 generation,
                 meta,
                 format,
+                proxy,
                 ..
             } => {
                 let raw = self.current(generation).map(|s| {
                     s.decoded = true;
                     s.meta = Some(meta.clone());
                     s.format = format;
+                    s.proxy = Some(proxy);
                     is_raw_ext(&s.path)
                 });
                 let kamera = format!("{} {}", meta.make, meta.model);
@@ -4429,6 +6574,13 @@ impl<R: Renderer> LumenApp<R> {
             LoaderEvent::Full { generation } => {
                 if let Some(s) = self.current(generation) {
                     s.full_available = true;
+                    s.full_lost = false;
+                }
+                // Kommt `Full` bei offener Lupe bzw. offenem Vergleich, gibt
+                // die ruhende Sitzung es gleich wieder ab (Ruling A); zeigt
+                // die Lupe dieses Bild, bekommt sie es (kein zweiter Decode).
+                if self.loupe.is_some() || self.compare.is_some() {
+                    self.loupe_on_session_full();
                 }
             }
             LoaderEvent::FileSize { generation, size } => {
@@ -4447,6 +6599,9 @@ impl<R: Renderer> LumenApp<R> {
                     self.fail(Some(strings::ERR_WORKER_PANIC.to_owned()));
                 }
             }
+            LoaderEvent::RefillFailed { generation, error } => {
+                self.on_refill_failed(generation, error.as_ref());
+            }
             LoaderEvent::Prepared {
                 generation,
                 kind,
@@ -4464,35 +6619,28 @@ impl<R: Renderer> LumenApp<R> {
                     }
                     return;
                 }
-                self.clear_stale();
-                self.renderer.install(value);
-                if kind == PreparedKind::Proxy
-                    && let Some((g, m)) = modell
-                {
-                    self.set_noise(g, m, false);
-                }
-                if let Some(s) = self.current(generation) {
-                    match kind {
-                        PreparedKind::Preview => {
-                            s.preview_installed = true;
-                            if s.stage == Stage::Opening {
-                                s.stage = Stage::Preview;
-                            }
-                        }
-                        PreparedKind::Proxy => s.proxy_installed = true,
-                        PreparedKind::Noise => {}
+                if kind == PreparedKind::Proxy && self.editor_gpu_released {
+                    // Die Lupe haelt die GPU-Mittel des Editors frei (N7):
+                    // kein Proxy in den Editor; `rebuild_editor_gpu` baut ihn
+                    // beim Zurueckwechseln in der dann gueltigen Kante.
+                    if let Some((g, m)) = modell {
+                        self.set_noise(g, m, false);
                     }
-                }
-                if kind == PreparedKind::Preview {
-                    self.remember_folder();
+                    return;
                 }
                 if kind == PreparedKind::Proxy {
-                    // Neuer Proxy: auch die Vorher-Seite neu (Spec „Vergleich“),
-                    // der letzte Render gilt nicht mehr.
-                    self.dirty = true;
-                    self.before_dirty = true;
-                    self.last_render = None;
+                    self.install_editor_proxy(generation, value, false);
+                    return;
                 }
+                self.clear_stale();
+                self.renderer.install(value);
+                if let Some(s) = self.current(generation) {
+                    s.preview_installed = true;
+                    if s.stage == Stage::Opening {
+                        s.stage = Stage::Preview;
+                    }
+                }
+                self.remember_folder();
             }
             LoaderEvent::PrepareFailed {
                 generation,
@@ -4550,6 +6698,24 @@ impl<R: Renderer> LumenApp<R> {
         self.fail(text);
     }
 
+    /// Neu-Decode des Vollbilds gescheitert (Abschluss-Review R2 app-data
+    /// 3): Hinweis im Editor; Bearbeiten geht weiter (Proxy), ein wartender
+    /// bzw. spaeterer Export des offenen Bildes liest die Datei selbst.
+    fn on_refill_failed(&mut self, generation: u64, error: Option<&RawError>) {
+        let Some(s) = self.current(generation) else {
+            return;
+        };
+        s.full_lost = true;
+        let ursache = error
+            .and_then(raw_error_text)
+            .unwrap_or_else(|| strings::ERR_WORKER_PANIC.to_owned());
+        self.set_banner(Banner::error(format!(
+            "{}{ursache}",
+            strings::ERR_FULL_RELOAD_PREFIX
+        )));
+        self.advance_pending_exports();
+    }
+
     /// Bild gescheitert: Fehlerbanner, eine gezeigte Vorschau bleibt.
     fn fail(&mut self, text: Option<String>) {
         // Schon bearbeitbar (Fehler/Panik nach `Editable`): Bearbeitung und
@@ -4578,9 +6744,9 @@ impl<R: Renderer> LumenApp<R> {
         if !katalog_offen && matches!(s.catalog_edit, CatalogEdit::Waiting(_)) {
             s.catalog_edit = CatalogEdit::Loaded {
                 state: None,
-                revision: 0,
                 sidecar: None,
             };
+            s.edit_revision = 0;
         }
         if !s.ready_for_editing() {
             return;
@@ -4695,6 +6861,8 @@ impl<R: Renderer> LumenApp<R> {
         } else if finished && let Some(e) = self.autosave.open_entry() {
             e.on_hash_missing();
         }
+        // N7 Task 14: beim Oeffnen verworfener eigener Stand als Undo-Schritt.
+        self.offer_lost_own();
     }
 
     // ----- Autosave -----
@@ -4748,7 +6916,9 @@ impl<R: Renderer> LumenApp<R> {
         let decodiert = self.session.as_ref().is_some_and(|s| {
             !s.full_available && !s.finished && !matches!(s.stage, Stage::Failed | Stage::Empty)
         });
-        self.thumbs.set_foreground_decode(decodiert);
+        // Lupen-Decode des aktuellen Bildes zaehlt wie der Editor (N7 Task 5).
+        self.thumbs
+            .set_foreground_decode(decodiert || self.loupe_foreground_decode());
         let frames = self.renderer.drain_frame_ms();
         let editor_aktiv = self.view == MainView::Editor && self.editable();
         self.thumbs.note_frames(&frames, editor_aktiv, now);
@@ -4809,15 +6979,15 @@ impl<R: Renderer> LumenApp<R> {
     }
 
     /// Auftrag an `lumen-io`; `savedAt` = jetzt (beim Einreihen). Katalog-
-    /// Bild (N6): zuerst `upsert_edit` (Writer), dann das eigene Schreiben
-    /// anmelden (Pfad, Laenge, SHA-256, A61), dann die Datei.
+    /// Bild (N6): das eigene Schreiben anmelden (Pfad, Laenge, SHA-256, A61),
+    /// `upsert_edit` einreihen (N7: eins je Bild unterwegs), dann die Datei.
     fn send_write(&mut self, o: WriteOrder) {
-        let file = o.to_file();
+        // Ein Zeitpunkt fuer `savedAt` der Datei und `at_ms` des Katalogs.
+        let entstanden = SystemTime::now();
+        let file = o.to_file_at(entstanden);
         if let Some(cp) = self.catalog_photos.get(&o.photo).copied()
             && let Some(port) = self.catalog.as_deref()
         {
-            let req = self.library.next_req();
-            port.upsert_edit(cp.id, &o.edit_state, crate::io_worker::unix_ms(), req);
             // Im Ausweichordner (Karte) beobachtet kein Watcher.
             if !o.fallback_only {
                 let (len, sha) = beside_signature(&file);
@@ -4828,8 +6998,41 @@ impl<R: Renderer> LumenApp<R> {
                     crate::io_worker::unix_ms(),
                 );
             }
-            self.catalog_tickets
-                .insert(o.ticket, (cp.id, file.saved_at.clone()));
+            let edit_hash = lumen_catalog::edit_hash::edit_hash(&o.edit_state);
+            // Katalog-Stand nach dem Neuladen (`apply_reload`): nur die
+            // Datei, gestempelt mit dessen Revision; ein anderer Stand ist
+            // eine eigene Aenderung und geht normal ueber `upsert_edit`.
+            let resync = match self.sidecar_resync.get(&cp.id) {
+                Some(v) if v.edit_hash == edit_hash => Some(v.revision),
+                Some(_) => {
+                    self.sidecar_resync.remove(&cp.id);
+                    None
+                }
+                None => None,
+            };
+            self.catalog_tickets.insert(
+                o.ticket,
+                CatalogTicket {
+                    id: cp.id,
+                    saved_at: file.saved_at.clone(),
+                    edit_hash,
+                    upsert: resync.map_or(UpsertAnswer::Pending, UpsertAnswer::Stored),
+                    written: None,
+                },
+            );
+            // Die Datei geht sofort raus, das `upsert_edit` hoechstens eins
+            // je Bild (Fix 1); gestempelt wird erst nach `EditStored`.
+            if resync.is_none() {
+                self.queue_upsert(
+                    cp.id,
+                    PendingUpsert {
+                        state: Box::new(o.edit_state.clone()),
+                        at_ms: i64::try_from(unix_ms(entstanden)).unwrap_or(i64::MAX),
+                        ticket: o.ticket,
+                        base: None,
+                    },
+                );
+            }
         }
         self.io.send(IoJob::Write {
             photo: o.photo,
@@ -4843,10 +7046,15 @@ impl<R: Renderer> LumenApp<R> {
 
     /// Alle offenen Auftraege sofort (Beenden, Grafikfehler); offene Fragen
     /// gelten als „Trotzdem behalten“. Liefert die Zahl der Auftraege.
+    /// Liegengebliebene Katalog-Staende (Writer-Fehler) gehen noch einmal
+    /// raus; das Warten auf `upsert_edit` (Frist des Beendens) gilt auch
+    /// ihnen (Abschluss-Review Nachlauf app-data 5). Scheitern sie wieder,
+    /// bleibt es bei diesem einen Versuch.
     pub fn write_all_now(&mut self) -> usize {
         let now = self.clock.now();
         self.state.flush();
         self.note_edit(now);
+        self.retry_upserts();
         let orders = self.autosave.on_quit(now);
         let n = orders.len();
         for o in orders {
@@ -4873,6 +7081,8 @@ impl<R: Renderer> LumenApp<R> {
                 if let Some(port) = self.catalog.as_deref() {
                     port.reconcile(lumen_catalog::ReconcileReason::Focus);
                 }
+                // Liegengebliebene Katalog-Staende erneut senden (Review N1).
+                self.retry_upserts();
                 // Spec „Konflikt“: beim Zurueckkehren des Fokus pruefen.
                 if self.editable()
                     && let Some(s) = &self.session
@@ -4999,17 +7209,18 @@ impl<R: Renderer> LumenApp<R> {
         }
     }
 
-    /// Standard-Stand des offenen Bildes: `EditorState::new()` plus, bei
-    /// einer RAW-Quelle mit Profil-Treffer, die Profil-Automatik
-    /// (`lensCorrection`, `lensProfileId`, `manualLensOverride = false`;
+    /// Standard-Stand des offenen Bildes: `start_state::default_state_for`
+    /// (dieselbe Ableitung wie Export und Lupe, N7 Ruling 16;
+    /// `EditorState::new()` plus Profil-Automatik bei RAW mit Profiltreffer,
     /// Web `Editor.tsx:806-816`). Nur aus `session` (aktuelle Generation);
     /// genutzt genau an den drei Stellen der Spec („Ablauf in der
     /// Ereignisfolge“). Die Profilsuche laeuft in `logic()`.
     pub fn default_state_for_open_image(&self) -> ImageEditState {
-        match self.session.as_ref() {
-            Some(s) => crate::start_state::default_state_for(s.format, s.meta.as_ref()),
-            None => EditorState::new().to_edit_state(),
-        }
+        let s = self.session.as_ref();
+        crate::start_state::default_state_for(
+            s.and_then(|s| s.format),
+            s.and_then(|s| s.meta.as_ref()),
+        )
     }
 
     /// Stand der gelesenen Begleitdatei des offenen Bildes, falls gueltig.
@@ -5338,6 +7549,9 @@ impl<R: Renderer> LumenApp<R> {
         if let Some(r) = self.renderer.take_readback() {
             self.on_readback(r, now);
         }
+        if let Some(r) = self.renderer.take_stats_readback() {
+            self.on_stats_readback(r);
+        }
     }
 
     fn on_readback(&mut self, r: Result<ReadbackData, RenderError>, now: Millis) {
@@ -5446,7 +7660,7 @@ impl<R: Renderer> LumenApp<R> {
     }
 
     /// Bestellt einen Frame zur naechsten Frist (Verlauf, gehaltene Taste,
-    /// Neuaufbau, Einstellungen); ohne sie liefe `logic()` erst bei der
+    /// Neuaufbau, Einstellungen, Lupen-Vorschaubild); ohne sie liefe `logic()` erst bei der
     /// naechsten Eingabe wieder.
     fn schedule(&self, ctx: &egui::Context, now: Millis) {
         let mut fristen = vec![
@@ -5460,15 +7674,23 @@ impl<R: Renderer> LumenApp<R> {
         if self.session.is_some() {
             fristen.push(self.rebuild.next_deadline());
         }
+        // Lupe: Vorschaubild nach 2 s auf demselben Bild auffrischen.
+        fristen.push(self.loupe_refresh_at.filter(|&t| t > now));
+        // Lupe: schwerer Vorab-Render nach 250 ms Ruhe.
+        fristen.push(self.loupe_prefetch_at.filter(|&t| t > now));
         // GPU-6: Editor-p95 altert, Hinweis „wartet auf GPU-Budget“ (nur
         // kuenftige Fristen, sonst Dauerschleife).
         fristen.push(self.thumbs.p95_deadline().filter(|&t| t > now));
+        // N7 Task 14: Statusabfrage, Toast, Fortschritt.
+        fristen.push(self.batch_deadline(now));
         if self.export_jobs.open().next().is_some() {
             fristen.push(self.thumbs.gpu_wait_hint_deadline().filter(|&t| t > now));
         }
         // Offene GPU-Ergebnisse und ein Nach-Render (gehaltener Bypass nach
-        // einem Readback) brauchen den naechsten Frame.
+        // einem Readback) brauchen den naechsten Frame, ebenso noch offene
+        // Lupen-Anforderungen.
         if (self.dirty && self.render_ready())
+            || !self.loupe_reqs.is_empty()
             || self.readback_pending.is_some()
             || self.histogram_wait
         {
@@ -5497,6 +7719,31 @@ impl<R: Renderer> LumenApp<R> {
             cmd::LIBRARY_TOGGLE_XMP_WRITE,
             self.settings.import.xmp_write,
             ids::SETTINGS_XMP_WRITE,
+        )
+        .with_toggle(
+            cmd::LIBRARY_AUTO_ADVANCE,
+            self.settings.library.auto_advance,
+        )
+        .with_radio(
+            cmd::LOUPE_SHARPNESS_SET_OFF,
+            self.sharpness == crate::loupe::SharpnessView::Off,
+        )
+        .with_radio(
+            cmd::LOUPE_SHARPNESS_SET_EDGES,
+            self.sharpness == crate::loupe::SharpnessView::Edges,
+        )
+        .with_radio(
+            cmd::LOUPE_SHARPNESS_SET_HEATMAP,
+            self.sharpness == crate::loupe::SharpnessView::Heatmap,
+        )
+        .with_hover(cmd::PRESETS_BATCH_UNDO, self.batch_undo_title())
+        .with_hover(
+            cmd::VIEW_LOUPE_1TO1,
+            self.loupe_1to1_target()
+                .err()
+                .flatten()
+                .filter(|_| self.view == MainView::Editor)
+                .map(str::to_owned),
         )
     }
 
@@ -5586,11 +7833,13 @@ impl<R: Renderer> LumenApp<R> {
         out
     }
 
-    /// Werkzeugleiste aus Befehlsbus, Verlauf und Ansicht.
-    fn toolbar_model(&self) -> toolbar::ToolbarModel {
+    /// Werkzeugleiste aus Befehlsbus, Verlauf und Ansicht; `layout_size`
+    /// = Einpass-Groesse des Viewports (Zoom-Abzeichen, Task 15).
+    fn toolbar_model(&self, layout_size: [u32; 2]) -> toolbar::ToolbarModel {
+        let env = self.command_env();
         toolbar::ToolbarModel::new(
             &self.commands,
-            &self.command_env(),
+            &env,
             ui::HistoryAvail {
                 can_undo: self.state.can_undo(),
                 can_redo: self.state.can_redo(),
@@ -5599,6 +7848,111 @@ impl<R: Renderer> LumenApp<R> {
             self.auto_busy(),
             self.state.bypass,
         )
+        .with_zoom_preview(
+            &self.commands,
+            &env,
+            self.zoom_preview_for(layout_size),
+            self.loupe_1to1_target().err().flatten(),
+        )
+    }
+
+    /// Zoom-Anzeige ab 100 % (N7 Task 15, Manuel O4 = a): `full_scale` aus
+    /// Zoom, eingepasster Groesse (Viewport des letzten Frames) und
+    /// `pixels_per_point`, Abzeichen nur bei Proxy kleiner als die Quelle.
+    /// `None` ohne Bild bzw. ohne Viewport. Nur Lesen, kein Render.
+    pub fn zoom_preview(&self) -> Option<toolbar::ZoomPreview> {
+        let e = self.viewport_input()?;
+        self.zoom_preview_for(e.layout_size)
+    }
+
+    fn zoom_preview_for(&self, layout_size: [u32; 2]) -> Option<toolbar::ZoomPreview> {
+        let s = self.session.as_ref()?;
+        let platz = self.viewport_rect?;
+        let meta = s.meta.as_ref()?;
+        let quelle = [meta.width?, meta.height?];
+        // Volle Ausgabe nach Crop; im Crop-Modus zeigt der Editor den
+        // Identitaets-Crop (wie `develop_params`).
+        let crop = if self.view_ui.crop_mode {
+            CropRect::default()
+        } else {
+            self.state.crop_rect
+        };
+        let aus = lumen_core::transform::crop_output_size(quelle[0], quelle[1], &crop);
+        let fit = lumen_core::editor::view::fit_rect(viewport::to_core(platz), layout_size);
+        let ppp = self.viewport.map_or(1.0, |v| f64::from(v.1));
+        let full_scale = lumen_core::editor::view::full_scale(
+            self.view_ui.view.zoom,
+            fit,
+            [aus.width, aus.height],
+            ppp,
+        );
+        let ab_100 = full_scale >= 1.0;
+        let proxy_kleiner = s
+            .proxy
+            .as_ref()
+            .is_some_and(|p| p.width.max(p.height) < quelle[0].max(quelle[1]));
+        Some(toolbar::ZoomPreview {
+            full_scale,
+            badge: ab_100 && proxy_kleiner,
+            loupe_button: ab_100,
+        })
+    }
+
+    /// Viewport-Flaeche des letzten Frames (Tests: Anker der Lupe).
+    pub fn viewport_rect(&self) -> Option<egui::Rect> {
+        self.viewport_rect
+    }
+
+    /// Ziel von `builtin.view.loupe_1to1`: das Katalogbild der Sitzung.
+    /// `Err(Some(titel))` = aus mit Begruendung (lose Datei, Datei fehlt,
+    /// Laufwerk offline wie `loupe-edit`), `Err(None)` ohne Bild.
+    fn loupe_1to1_target(&self) -> Result<ImageId, Option<&'static str>> {
+        let s = self.session.as_ref().ok_or(None)?;
+        let Some(id) = s.image_id.filter(|_| self.catalog.is_some()) else {
+            return Err(Some(strings::LOUPE_1TO1_CATALOG_ONLY));
+        };
+        // Aus dem Katalog entfernt: die Sitzung behaelt ihre ID, eine Zeile
+        // kommt nie mehr (Review R2 app-loupe, Finding 2).
+        if self.library.is_removed(id) {
+            return Err(Some(strings::LOUPE_1TO1_CATALOG_ONLY));
+        }
+        match self.library.rows.peek(id).map(|r| self.loupe_reach(r)) {
+            Some(crate::loupe::Reach::Missing) => Err(Some(strings::LOUPE_FILE_MISSING)),
+            Some(crate::loupe::Reach::Offline) => Err(Some(strings::LOUPE_OFFLINE)),
+            _ => Ok(id),
+        }
+    }
+
+    /// Anker der Lupe aus dem Editor (Task 15): Mitte des sichtbaren
+    /// Ausschnitts in Ausgabe-UV. Im Crop-Modus zeigt der Viewport den
+    /// Identitaets-Crop: Anzeige-UV -> Ausgabe-UV ueber das Crop-Rechteck in
+    /// Anzeige-UV (`crop_display_rect`).
+    fn editor_visible_anchor(&self) -> lumen_core::library::zoom::ZoomAnchor {
+        use lumen_core::library::zoom::{CENTER_ANCHOR, ZoomAnchor};
+        let (Some(platz), Some(bild)) = (self.viewport_rect, self.image_rect) else {
+            return CENTER_ANCHOR;
+        };
+        let [mut x, mut y] = lumen_core::editor::view::visible_center_out_uv(
+            viewport::to_core(platz),
+            viewport::to_core(bild),
+        );
+        if self.view_ui.crop_mode
+            && let Some([w, h]) = self.renderer.source_size()
+            && w > 0
+            && h > 0
+        {
+            let r = lumen_core::transform::crop_display_rect(
+                &self.state.crop_rect,
+                self.state.straighten_angle,
+                f64::from(w) / f64::from(h),
+            );
+            let (bw, bh) = (r.x1 - r.x0, r.y1 - r.y0);
+            if bw > 0.0 && bh > 0.0 {
+                x = ((x - r.x0) / bw).clamp(0.0, 1.0);
+                y = ((y - r.y0) / bh).clamp(0.0, 1.0);
+            }
+        }
+        ZoomAnchor { x, y }
     }
 }
 
@@ -5992,7 +8346,19 @@ impl<R: Renderer> eframe::App for LumenApp<R> {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let start = Instant::now();
+        // Fokus-Rueckgabe nach Dialogen (Knoepfe mit Auto-ID): neuer Wunsch
+        // oder den alten altern lassen.
+        match self.focus_wish.take() {
+            Some(t) => crate::ui::a11y::request_focus_wish(ui.ctx(), t),
+            None => crate::ui::a11y::age_focus_wish(ui.ctx()),
+        }
         self.draw(ui);
+        // In `ui()` vorgemerkte Lupen-Anforderungen fuehrt erst `logic()`
+        // aus: den naechsten Frame bestellen (sonst erst bei der naechsten
+        // Eingabe).
+        if !self.loupe_reqs.is_empty() {
+            ui.ctx().request_repaint();
+        }
         if let Some(l) = self.diag_logic.take()
             && let Some(d) = self.diag.as_mut()
         {
@@ -6053,6 +8419,8 @@ impl<R: Renderer> LumenApp<R> {
             }
         }
         self.draw_export_dialogs(ui.ctx());
+        self.draw_preset_dialog(ui.ctx());
+        self.draw_batch_dialog(ui.ctx());
     }
 
     /// Export (N8): Dialog, Liste `export-errors`, Rueckfrage beim Beenden.
@@ -6135,6 +8503,9 @@ impl<R: Renderer> LumenApp<R> {
         let mut zustand = None;
         let mut karte = None;
         let card_prompt = self.settings.import.card_prompt;
+        // Lupe oder Vergleich: die Ansage-Region liegt im Dialog.
+        let lupe_offen = self.loupe.is_some() || self.compare.is_some();
+        let paar = self.command_env().pair;
         let mut filter = None;
         let mut stapel = None;
         let now = self.clock.now();
@@ -6145,6 +8516,7 @@ impl<R: Renderer> LumenApp<R> {
         let fenster_w = ui.ctx().content_rect().width();
         let notiz = self.library_notice.clone();
         let mut notiz_aus = banners::BannerOutput::default();
+        let mut toast_flaeche = None;
         let export_laufend: Vec<crate::export_worker::ExportProgress> =
             self.export_jobs.open().map(|j| j.progress).collect();
         let gpu_wartet = self.thumbs.gpu_budget_waiting(now);
@@ -6237,7 +8609,11 @@ impl<R: Renderer> LumenApp<R> {
                             states::watch_limit(ui);
                         }
                         let area = ui.available_rect_before_wrap();
-                        announce::show_library(ui, area, lib.announcement());
+                        // Mit offener Lupe wandert die Region in den Dialog
+                        // (es gibt sie immer genau einmal).
+                        if !lupe_offen {
+                            announce::show_library(ui, area, lib.announcement());
+                        }
                         if filter_bar::visible(lib.loaded(), lib.ids().len(), &einstellungen.filter)
                         {
                             ui.add_space(4.0);
@@ -6263,7 +8639,16 @@ impl<R: Renderer> LumenApp<R> {
                                     .max_rect(rect)
                                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
                             );
-                            stapel = batch_bar::show(&mut zeile, n, c, &mut lib.batch_picker);
+                            stapel = batch_bar::show(&mut zeile, n, c, &mut lib.batch_picker, paar);
+                        } else if lib.loaded() && !lib.ids().is_empty() {
+                            // N7 Task 14: „Preset anwenden (0)“ steht aus da
+                            // (Web: Knopf ohne Auswahl deaktiviert).
+                            let mut zeile = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(rect)
+                                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                            );
+                            batch_bar::apply_button(&mut zeile, 0);
                         }
                         if let Some(h) = lib.hidden_notice() {
                             states::hidden_notice(ui, h);
@@ -6288,6 +8673,13 @@ impl<R: Renderer> LumenApp<R> {
                             }
                         } else if lib.load_failed() {
                             lib.clear_layout();
+                        } else if lupe_offen {
+                            // Lupe/Vergleich decken die Flaeche als Vollbild-
+                            // Dialog: Raster bzw. Liste nicht zeichnen (sonst
+                            // ~3 ms `ui()` je Frame fuer unsichtbare Kacheln,
+                            // Optimierungsrunde N7 Task 16). Das Layout bleibt
+                            // stehen; nach dem Schliessen zeichnet der naechste
+                            // Frame wieder (Fokus-Rueckgabe wartet darauf).
                         } else {
                             // Eigene Flaeche mit der Breite vor den Leisten
                             // (ueberstehende Leisten verbreitern das Raster nicht).
@@ -6318,7 +8710,12 @@ impl<R: Renderer> LumenApp<R> {
                 if let Some(b) = &notiz {
                     notiz_aus = banners::show_library(ui, ganz, b);
                 }
+                toast_flaeche = Some(ganz);
             });
+        // N7 Task 14: Toast nach Anwenden bzw. Rueckgaengig.
+        if let Some(f) = toast_flaeche {
+            self.draw_batch_toast(ui, f);
+        }
         if notiz_aus.dismiss.is_some() {
             self.library_notice = None;
         }
@@ -6370,6 +8767,8 @@ impl<R: Renderer> LumenApp<R> {
         if let Some(a) = aktion {
             self.on_page_action(a);
         }
+        self.draw_loupe(ui.ctx());
+        self.draw_compare(ui.ctx());
         self.draw_dialogs(ui);
         self.draw_library_dialog(ui.ctx());
     }
@@ -6500,10 +8899,23 @@ impl<R: Renderer> LumenApp<R> {
             );
             viewport::register(ui, zentral)
         });
+        // Liegt noch ein Modal (Lupe aus dem Editor, bis zum Ende ihres
+        // letzten Frames) darueber, verwirft egui die Fokusanfrage: dann im
+        // naechsten Frame (N7 Task 15).
         if let Some(r) = &flaeche_vp
-            && std::mem::take(&mut self.focus_viewport)
+            && self.focus_viewport
         {
-            r.request_focus();
+            if ui.ctx().memory(|m| m.is_above_modal_layer(r.layer_id)) {
+                self.focus_viewport = false;
+                r.request_focus();
+            } else if self.loupe.is_none() && self.compare.is_none() && !self.dialog_open() {
+                // Das Modal ist schon zu, egui kennt seine Ebene noch bis
+                // zum Ende des Frames: naechsten Frame sicher bestellen
+                // (ohne Eingabe kaeme sonst keiner, KWin/DPMS; Review R2
+                // app-loupe, Finding 6). Ein noch offener Dialog bestellt
+                // beim Schliessen selbst einen Frame.
+                ui.ctx().request_repaint();
+            }
         }
         // Overlays direkt nach dem Viewport anmelden (Tab-Reihenfolge,
         // `ui::overlay`), mit dem Viewport-Platz des letzten Frames. Die
@@ -6536,7 +8948,7 @@ impl<R: Renderer> LumenApp<R> {
         };
         let overlay_maske = self.state.selected_mask().cloned();
         // Werkzeugleiste nur mit Bild (Spec „Werkzeugleiste“).
-        let leiste = eingabe.is_some().then(|| self.toolbar_model());
+        let leiste = eingabe.as_ref().map(|e| self.toolbar_model(e.layout_size));
         let position = self.position_text();
         let gespeichert_nicht = matches!(self.autosave.status(), SaveStatus::Failed { .. });
         let ziehen = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
@@ -6618,13 +9030,29 @@ impl<R: Renderer> LumenApp<R> {
                 cmd::VIEW_BYPASS_OFF
             });
         }
+        let von_leiste = menu.is_none() && banner_aus.command.is_none();
         let befehl = menu
             .or(banner_aus.command)
             .or(leiste_aus.and_then(|l| l.command))
             .or(leer.then_some(cmd::FILE_OPEN));
         if let Some(c) = befehl {
+            // Ausloeser des Preset-Dialogs (Fokus-Rueckgabe beim Schliessen).
+            self.preset_from_button = von_leiste && c == cmd::PRESETS_OPEN;
             self.dispatch(c);
+            self.preset_from_button = false;
         }
+        // Toast nach Anwenden bzw. Rueckgaengig auch im Editor (der Befehl
+        // „Preset-Anwendung rückgängig“ liegt unter „Bearbeiten“, Spec:
+        // Ansage und Toast; Abschluss-Review R2 app-data 6), ueber der
+        // Werkzeugleiste.
+        if let Some(f) = self.viewport_rect {
+            let unten = (f.max.y - toolbar::MARGIN - toolbar::HEIGHT).max(f.min.y);
+            let ueber_leiste = egui::Rect::from_min_max(f.min, egui::pos2(f.max.x, unten));
+            self.draw_batch_toast(ui, ueber_leiste);
+        }
+        // Lupe aus dem Editor (N7 Task 15) ueber dem Editor, unter Dialogen
+        // wie in der Bibliothek.
+        self.draw_loupe(ui.ctx());
         self.draw_dialogs(ui);
         if let Some(d) = self.diag.as_mut()
             && gezeigt
@@ -6659,3 +9087,10 @@ impl<R: Renderer> LumenApp<R> {
         }
     }
 }
+
+// Lupe (N7 Task 4): Verdrahtung in eigener Datei, braucht die privaten
+// Felder von `LumenApp`.
+#[path = "loupe/compare_app.rs"]
+mod compare_app;
+#[path = "loupe/app.rs"]
+mod loupe_app;

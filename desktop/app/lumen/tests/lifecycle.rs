@@ -418,6 +418,27 @@ fn beenden_fehler_zeigt_dialog() {
     assert!(t.h.state().quit_dialog().is_none());
     assert!(query_by_test_id(&t.h, ids::QUIT_DIALOG).is_none());
 
+    // Esc wie „Abbrechen“ (Esc-Stapel, Task 8).
+    let b = t.schliessen();
+    assert!(b.contains(&ViewportCommand::CancelClose));
+    t.warte("Dialog", |a| a.quit_dialog().is_some());
+    t.step();
+    let mut alle = Vec::new();
+    for pressed in [true, false] {
+        alle.extend(t.schritt(|i| {
+            i.events.push(egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            })
+        }));
+    }
+    alle.extend(t.step());
+    assert!(!alle.contains(&ViewportCommand::Close), "{alle:?}");
+    assert!(t.h.state().quit_dialog().is_none(), "Esc schliesst");
+
     // Erneut schliessen: wieder der Dialog, „Trotzdem beenden“ schliesst.
     let b = t.schliessen();
     assert!(b.contains(&ViewportCommand::CancelClose));

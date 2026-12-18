@@ -3,11 +3,13 @@
 //! den Proxy-Neuaufbau (Review Focus 1).
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use lumen_catalog::ImageId;
 use lumen_catalog::events::StoredSidecar;
+use lumen_catalog::{ImageId, PresetId};
 use lumen_core::edit_state::ImageEditState;
-use lumen_raw::{RawError, RawMeta, SourceFormat, proxy_long_edge};
+use lumen_core::suggest_preset::Genre;
+use lumen_raw::{RawError, RawMeta, Rgb16Image, SourceFormat, proxy_long_edge};
 use lumen_sidecar::{Fingerprint, Loaded};
 
 use crate::clock::Millis;
@@ -51,12 +53,11 @@ pub enum CatalogEdit {
     /// `load_edit(id, req)` gestellt, Antwort steht aus: noch nicht
     /// bearbeitbar.
     Waiting(u64),
-    /// Antwort da; `state` `None` = keine Zeile (Standard). `revision` 0 =
-    /// keine Zeile (A71).
+    /// Antwort da; `state` `None` = keine Zeile (Standard). Die Revision
+    /// steht allein in `Session::edit_revision` (N7 Task 10).
     /// `sidecar` = gemerkte Begleitdatei-Signatur (Review Task 16).
     Loaded {
         state: Option<Box<ImageEditState>>,
-        revision: i64,
         sidecar: Option<StoredSidecar>,
     },
 }
@@ -86,17 +87,77 @@ pub struct Session {
     pub preview_installed: bool,
     /// Vollbild fuer den Neuaufbau ist da.
     pub full_available: bool,
+    /// Der Neu-Decode des abgegebenen Vollbilds ist gescheitert
+    /// (`LoaderEvent::RefillFailed`): ein Export des offenen Bildes liest die
+    /// Datei selbst (Abschluss-Review R2 app-data 3).
+    pub full_lost: bool,
     /// Lange Kante, mit der der aktuelle Proxy bestellt wurde.
     pub proxy_edge: u32,
+    /// Lange Kante beim Oeffnen = Kante des behaltenen `proxy` (N7); weicht
+    /// sie von `proxy_edge` ab, ist der behaltene Proxy veraltet.
+    pub proxy_open_edge: u32,
     /// Katalog-ID (N6); `None` = lose Datei.
     pub image_id: Option<ImageId>,
     /// Bearbeitung aus dem Katalog (Startzustand, N6).
     pub catalog_edit: CatalogEdit,
+    /// Revision der `edits`-Zeile (N7 Task 10; 0 = keine Zeile): aus
+    /// `CatalogEvent::Edit` beim Oeffnen, danach aus jedem `EditStored`
+    /// dieses Bildes. Der Autosave schickt sie als erwartete Revision
+    /// (`Some(r)`, bei 0 `None`). Einziger Speicherort, solange das Bild
+    /// offen ist.
+    pub edit_revision: i64,
+    /// Neuladen des Katalog-Stands nach geloeschter veralteter Begleitdatei
+    /// (N7 Task 11, Fix-Runde 1): `req` des `load_edit`.
+    pub catalog_reload: Option<u64>,
     /// mtime der Zeile beim Oeffnen (ns), nur Katalog-Bilder.
     pub row_mtime_ns: Option<i64>,
     /// Quellsignatur der Zeile beim Oeffnen (Groesse ‖ mtime, `src_sig_stat`)
     /// fuer das Editor-Vorschaubild (N6 Task 20), nur Katalog-Bilder.
     pub src_sig: Option<[u8; 32]>,
+    /// CPU-Proxy aus `Editable` (N7 Ruling 5): Neuaufbau der GPU-Mittel,
+    /// wenn die Lupe sie freigegeben hat.
+    pub proxy: Option<Arc<Rgb16Image>>,
+    /// N7 Task 12: zuletzt angewandtes bzw. gespeichertes Preset (Web
+    /// `loadedPresetId`); jede neue Sitzung (Bildwechsel) beginnt ohne.
+    pub loaded_preset_id: Option<PresetId>,
+    /// Brennweite aus der Katalog-Zeile (mm), Vorrang vor `meta.focal_len`.
+    pub row_focal_len: Option<f64>,
+    /// Smart-Suggestion dieser Sitzung (einmal je Oeffnen).
+    pub suggest: SuggestPhase,
+    /// N7 Task 14: das laufende Neuladen (`catalog_reload`) loest einen
+    /// Konflikt (Banner, eigener Stand als Undo-Schritt).
+    pub reload_conflict: bool,
+    /// N7 Task 14: Antwort eines Neuladens, die waehrend einer Geste kam;
+    /// angewandt, sobald die Geste endet (nur `logic()`).
+    pub reload_waiting: Option<ReloadAnswer>,
+    /// N7 Task 14: ein `ImagesChanged` dieses Bildes kam, waehrend die
+    /// Sitzung ruhte (Bibliothek): beim Zurueckwechseln neu laden, wenn die
+    /// Revision abweicht (Spec „Editor-Sitzung und Revision“).
+    pub catalog_touched: bool,
+}
+
+/// Antwort von `load_edit` fuer ein Neuladen (N7 Task 14).
+#[derive(Clone, Debug)]
+pub struct ReloadAnswer {
+    pub state: Option<Box<ImageEditState>>,
+    pub revision: i64,
+    pub sidecar: Option<StoredSidecar>,
+    pub conflict: bool,
+}
+
+/// Ablauf der Smart-Suggestion je Sitzung (Spec „Smart-Suggestion im
+/// Editor“).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SuggestPhase {
+    /// Wartet auf den ersten fertigen Render.
+    #[default]
+    Waiting,
+    /// Readback der entwickelten Ausgabe ist bestellt bzw. unterwegs.
+    Reading,
+    /// Statistik wird ausserhalb des UI-Threads gerechnet.
+    Computing,
+    /// Ergebnis (Genre oder keins); kein weiterer Readback.
+    Done(Option<Genre>),
 }
 
 impl Session {
@@ -116,11 +177,22 @@ impl Session {
             proxy_installed: false,
             preview_installed: false,
             full_available: false,
+            full_lost: false,
             proxy_edge,
+            proxy_open_edge: proxy_edge,
             image_id: None,
             catalog_edit: CatalogEdit::None,
+            edit_revision: 0,
+            catalog_reload: None,
             row_mtime_ns: None,
             src_sig: None,
+            proxy: None,
+            loaded_preset_id: None,
+            row_focal_len: None,
+            suggest: SuggestPhase::Waiting,
+            reload_conflict: false,
+            reload_waiting: None,
+            catalog_touched: false,
         }
     }
 
@@ -165,6 +237,15 @@ pub enum BannerKind {
     /// `settings.toml` nicht lesbar: in dieser Sitzung wird nichts
     /// gespeichert (Review r2 APPEDITOR-3).
     Settings,
+    /// N7 Task 12: Smart-Suggestion `preset-suggestion` (bis zum naechsten
+    /// Bild ausblendbar).
+    Suggestion,
+    /// N7 Task 14: Katalogstand nach Konflikt neu geladen, eigener Stand
+    /// liegt als Undo-Schritt davor (`editor-conflict-notice`).
+    Conflict,
+    /// N7 Task 14: Katalog-Schreibfehler beim Speichern (`EditFailed`),
+    /// zeigt wie ein Fehler (`editor-error`).
+    CatalogWrite,
 }
 
 impl BannerKind {
@@ -221,13 +302,16 @@ pub mod banner_cmd {
     pub const SIDECAR_TAKE_FOREIGN: &str = "builtin.sidecar.take_foreign";
     /// „Ordner in den Katalog aufnehmen“ (lose Datei, N6 A22).
     pub const CATALOG_ADD_FOLDER: &str = "builtin.catalog.add_folder";
+    /// „Anwenden“ der Smart-Suggestion (N7 Task 12).
+    pub const SUGGESTION_APPLY: &str = "builtin.suggestion.apply";
     /// Alle, in Reihenfolge der Registrierung.
-    pub const ALL: [&str; 5] = [
+    pub const ALL: [&str; 6] = [
         SIDECAR_APPLY_ANYWAY,
         SIDECAR_KEEP_ANYWAY,
         SIDECAR_DISCARD,
         SIDECAR_TAKE_FOREIGN,
         CATALOG_ADD_FOLDER,
+        SUGGESTION_APPLY,
     ];
 }
 

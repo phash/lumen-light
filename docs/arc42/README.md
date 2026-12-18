@@ -53,3 +53,7 @@ docs/06-roadmap.md            ↔ MRD-Doc ea2abc0b (Roadmap)
 docs/07-tech-entscheidungen.md↔ MRD-Doc 5491edf1 (ADRs)
 docs/08-risiken-offene-fragen ↔ MRD-Doc 627f3346 (Risiken)
 ```
+
+## Lumen Desktop
+
+Die native Desktop-App (Rust, Phase N) hat eine eigene arc42-Dokumentation unter [`desktop/`](desktop/README.md). Sie wird im MRD-Projekt „Lumen Desktop“ gespiegelt.

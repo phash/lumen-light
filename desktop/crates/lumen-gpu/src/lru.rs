@@ -107,6 +107,19 @@ impl<K: CacheKey, V> Lru<K, V> {
             .map(|s| &s.value)
     }
 
+    /// Entfernt alle Eintraege, deren Schluessel `weg` erfuellt; die
+    /// uebrigen behalten Platz und Alter. Liefert die Zahl entfernter.
+    pub(crate) fn remove_where(&mut self, weg: impl Fn(&K) -> bool) -> usize {
+        let mut n = 0;
+        for slot in &mut self.slots {
+            if slot.as_ref().is_some_and(|s| weg(&s.key)) {
+                *slot = None;
+                n += 1;
+            }
+        }
+        n
+    }
+
     /// Belegte Plaetze.
     pub(crate) fn len(&self) -> usize {
         self.slots.iter().flatten().count()
@@ -160,6 +173,23 @@ mod tests {
         assert_eq!(cache.newest_of_size([100, 50]), None, "A verdraengt");
         cache.clear();
         assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn lru_remove_where_nur_passende() {
+        let mut cache: Lru<u32, u32> = Lru::default();
+        for (key, wert) in [(100u32, 1u32), (200, 2)] {
+            let Lookup::Miss(i) = cache.lookup(&key) else {
+                panic!("leer erwartet");
+            };
+            cache.store(i, key, wert);
+        }
+        assert_eq!(cache.remove_where(|k| *k == 300), 0, "unbekannt");
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.remove_where(|k| *k == 100), 1);
+        assert_eq!(cache.len(), 1);
+        assert!(matches!(cache.lookup(&200), Lookup::Hit(_)), "200 bleibt");
+        assert!(matches!(cache.lookup(&100), Lookup::Miss(_)), "100 weg");
     }
 
     #[test]

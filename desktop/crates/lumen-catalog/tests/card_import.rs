@@ -637,7 +637,7 @@ fn keine_lumen_oder_xmp_auf_karte() {
          JOIN volumes v ON v.id = f.volume_id WHERE v.is_card = 1",
     );
     let id = ImageId(id);
-    cat.upsert_edit(id, &stand(0.5), jetzt_ms(), 1);
+    cat.upsert_edit(id, &stand(0.5), jetzt_ms(), None, 1);
     cat.set_meta(
         vec![id],
         ImageMetaPatch {
@@ -652,7 +652,7 @@ fn keine_lumen_oder_xmp_auf_karte() {
     rest.extend(cat.poll());
     for e in &rest {
         if let CatalogEvent::PendingWrites { sidecar } = e {
-            assert!(sidecar.iter().all(|(i, _, _)| *i != id), "{sidecar:?}");
+            assert!(sidecar.iter().all(|(i, ..)| *i != id), "{sidecar:?}");
         }
     }
     let n: i64 = wert(

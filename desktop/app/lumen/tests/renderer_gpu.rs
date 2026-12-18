@@ -12,12 +12,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use lumen::render::{
-    NOISE_STRIDE, PrepareJob, PreparedKind, PreparedValue, ReadbackRequest, Renderer, Target,
-    WgpuRenderer, denoise_drag_edge,
+    NOISE_STRIDE, PrepareJob, PreparedKind, PreparedValue, ProxyOutputs, ReadbackRequest,
+    RenderSlot, Renderer, Target, WgpuRenderer, denoise_drag_edge,
 };
 use lumen_core::adjustments::Adjustments;
 use lumen_core::histogram::{HistogramBins, compute_histogram};
-use lumen_gpu::{CORE_WINDOW, DevelopParams, Developer, Gpu, ReadbackData, SourceTexture};
+use lumen_gpu::{
+    CORE_WINDOW, DevelopParams, Developer, Gpu, OverlayMode, ReadbackData, SourceTexture,
+};
 use lumen_raw::Rgb16Image;
 use serde_json::Value;
 
@@ -138,9 +140,10 @@ fn installiere_proxy(r: &mut WgpuRenderer, proxy: Rgb16Image, drag_edge: u32) {
     let prepare = r.preparer();
     let p = prepare(PrepareJob::Proxy {
         generation: 1,
-        proxy,
+        proxy: std::sync::Arc::new(proxy),
         drag_edge,
         denoise_drag_edge: denoise_drag_edge(drag_edge),
+        outputs: ProxyOutputs::Editor,
     })
     .expect("Aufbereiten");
     assert_eq!(p.kind(), PreparedKind::Proxy);
@@ -263,9 +266,10 @@ fn entrauschen_ziehbild_eigene_textur() {
     let prepare = r.preparer();
     let p = prepare(PrepareJob::Proxy {
         generation: 7,
-        proxy: img.clone(),
+        proxy: std::sync::Arc::new(img.clone()),
         drag_edge: 1200,
         denoise_drag_edge: denoise_drag_edge(1200),
+        outputs: ProxyOutputs::Editor,
     })
     .expect("Aufbereiten");
     let modell = lumen_gpu::estimate_noise(&img, NOISE_STRIDE);
@@ -625,5 +629,517 @@ fn zielwechsel_leert_maskencache() {
     r.render(Target::Drag, &pc).expect("Drag");
     r.render(Target::Full, &pc).expect("Full erneut");
     assert_eq!(r.__mask_effect_entries(), 2);
+    kein_fehler(&r);
+}
+
+/// N7 Task 4: ein Lupen-Platz rendert in Proxy-Ausgabegroesse mit eigener
+/// Textur, die Editor-Ziele bleiben unberuehrt; ohne Quelle (freigegeben)
+/// scheitert das Rendern, die Ausgabe bleibt; `drop_slot` nimmt sie weg.
+#[test]
+fn lupen_platz_eigene_textur() {
+    let _sperre = exklusiv();
+    let mut r = renderer();
+    installiere_proxy(&mut r, verlauf(600, 400), 600);
+    let editor = r.texture(Target::Full).expect("Editor-Ziel");
+    let prepare = r.preparer();
+    let p = prepare(PrepareJob::Proxy {
+        generation: 2,
+        proxy: Arc::new(verlauf(300, 200)),
+        drag_edge: 0,
+        denoise_drag_edge: 0,
+        outputs: ProxyOutputs::Slot(None),
+    })
+    .expect("Aufbereiten");
+    r.install_slot(RenderSlot::Loupe(0), p);
+    let params = DevelopParams::from_adjustments(&Adjustments::new_image());
+    r.render_slot(RenderSlot::Loupe(0), &params)
+        .expect("Rendern");
+    let (id, groesse) = r.slot_texture(RenderSlot::Loupe(0)).expect("Platz");
+    assert_eq!(groesse, [300, 200]);
+    assert_ne!(id, editor.0);
+    assert_eq!(r.texture(Target::Full), Some(editor));
+    assert_eq!(r.slot_filter(RenderSlot::Tile), wgpu::FilterMode::Nearest);
+    assert_eq!(
+        r.slot_filter(RenderSlot::Loupe(0)),
+        wgpu::FilterMode::Linear
+    );
+    r.release_slot_source(RenderSlot::Loupe(0));
+    assert!(r.render_slot(RenderSlot::Loupe(0), &params).is_err());
+    assert_eq!(r.slot_texture(RenderSlot::Loupe(0)), Some((id, [300, 200])));
+    r.drop_slot(RenderSlot::Loupe(0));
+    assert_eq!(r.slot_texture(RenderSlot::Loupe(0)), None);
+    r.release_editor_gpu();
+    assert_eq!(r.texture(Target::Full), None);
+    kein_fehler(&r);
+}
+
+/// Abschluss-Review R1 (app-loupe 16): `ProxyOutputs::Slot(Some(groesse))`
+/// legt die Ausgabe gleich in der Groesse des Edit-Stands an (Zuschnitt);
+/// `render_slot` behaelt sie (gleiche ID), statt sie neu anzulegen.
+#[test]
+fn platz_ausgabe_in_zuschnitt_groesse() {
+    let _sperre = exklusiv();
+    let mut r = renderer();
+    let prepare = r.preparer();
+    let geo = lumen_gpu::Geometry {
+        crop: lumen_core::transform::CropRect {
+            x0: 0.0,
+            y0: 0.0,
+            x1: 0.5,
+            y1: 0.5,
+        },
+        ..Default::default()
+    };
+    let params = DevelopParams::from_adjustments(&Adjustments::new_image()).with_geometry(geo);
+    let groesse = lumen_gpu::output_size(300, 200, &params);
+    assert_eq!(groesse, [150, 100]);
+    let p = prepare(PrepareJob::Proxy {
+        generation: 4,
+        proxy: Arc::new(verlauf(300, 200)),
+        drag_edge: 0,
+        denoise_drag_edge: 0,
+        outputs: ProxyOutputs::Slot(Some(groesse)),
+    })
+    .expect("Aufbereiten");
+    r.install_slot(RenderSlot::Loupe(0), p);
+    let vorher = r.slot_texture(RenderSlot::Loupe(0)).expect("Ausgabe");
+    assert_eq!(vorher.1, [150, 100]);
+    r.render_slot(RenderSlot::Loupe(0), &params)
+        .expect("Rendern");
+    assert_eq!(
+        r.slot_texture(RenderSlot::Loupe(0)),
+        Some(vorher),
+        "keine neue Ausgabe"
+    );
+    kein_fehler(&r);
+}
+
+/// N7 Task 16 (Uebertrag Task 5 Minor 3): `ProxyOutputs::SourceOnly` legt
+/// keine Ausgabe an. In einen Platz mit Ausgabe bleibt deren Textur (gleiche
+/// ID und Groesse); in einen Platz ohne Ausgabe legt `render_slot` sie an.
+#[test]
+fn nur_quelle_ohne_neue_ausgabe() {
+    let _sperre = exklusiv();
+    let mut r = renderer();
+    let prepare = r.preparer();
+    let job = |outputs| PrepareJob::Proxy {
+        generation: 3,
+        proxy: Arc::new(verlauf(300, 200)),
+        drag_edge: 0,
+        denoise_drag_edge: 0,
+        outputs,
+    };
+    let params = DevelopParams::from_adjustments(&Adjustments::new_image());
+    r.install_slot(
+        RenderSlot::Loupe(0),
+        prepare(job(ProxyOutputs::Slot(None))).expect("a"),
+    );
+    r.render_slot(RenderSlot::Loupe(0), &params).expect("a");
+    let vorher = r.slot_texture(RenderSlot::Loupe(0)).expect("Ausgabe");
+    r.release_slot_source(RenderSlot::Loupe(0));
+    let p = prepare(job(ProxyOutputs::SourceOnly)).expect("b");
+    assert_eq!(p.kind(), PreparedKind::Proxy);
+    r.install_slot(RenderSlot::Loupe(0), p);
+    assert_eq!(r.slot_texture(RenderSlot::Loupe(0)), Some(vorher));
+    r.render_slot(RenderSlot::Loupe(0), &params).expect("b");
+    assert_eq!(r.slot_texture(RenderSlot::Loupe(0)), Some(vorher));
+    // Leerer Platz: nur Quelle, Ausgabe entsteht beim Rendern.
+    r.install_slot(
+        RenderSlot::Loupe(1),
+        prepare(job(ProxyOutputs::SourceOnly)).expect("c"),
+    );
+    assert_eq!(r.slot_texture(RenderSlot::Loupe(1)), None);
+    r.render_slot(RenderSlot::Loupe(1), &params).expect("c");
+    let (id, groesse) = r.slot_texture(RenderSlot::Loupe(1)).expect("angelegt");
+    assert_eq!(groesse, [300, 200]);
+    assert_ne!(id, vorher.0);
+    let px = r.__read_slot(RenderSlot::Loupe(1)).expect("lesbar");
+    assert_eq!(px.len(), 300 * 200 * 4);
+    assert!(px.iter().any(|b| *b != 0), "gerendert");
+    kein_fehler(&r);
+}
+
+/// N7 Task 5: `swap_slots` tauscht Ausgabe und egui-ID zweier Lupen-Plaetze
+/// (Blaettern ohne Develop); ein erneuter Upload in einen Platz mit Ausgabe
+/// laesst die Ausgabe stehen, bis neu gerendert wird.
+#[test]
+fn lupen_plaetze_tauschen_und_ausgabe_bleibt() {
+    let _sperre = exklusiv();
+    let mut r = renderer();
+    let prepare = r.preparer();
+    let job = |w: u32, h: u32| PrepareJob::Proxy {
+        generation: 4,
+        proxy: Arc::new(verlauf(w, h)),
+        drag_edge: 0,
+        denoise_drag_edge: 0,
+        outputs: ProxyOutputs::Slot(None),
+    };
+    let params = DevelopParams::from_adjustments(&Adjustments::new_image());
+    r.install_slot(RenderSlot::Loupe(0), prepare(job(300, 200)).expect("a"));
+    r.install_slot(RenderSlot::Loupe(1), prepare(job(240, 160)).expect("b"));
+    r.render_slot(RenderSlot::Loupe(0), &params).expect("a");
+    r.render_slot(RenderSlot::Loupe(1), &params).expect("b");
+    let a = r.slot_texture(RenderSlot::Loupe(0)).expect("a");
+    let b = r.slot_texture(RenderSlot::Loupe(1)).expect("b");
+    r.swap_slots(RenderSlot::Loupe(0), RenderSlot::Loupe(1));
+    assert_eq!(r.slot_texture(RenderSlot::Loupe(0)), Some(b));
+    assert_eq!(r.slot_texture(RenderSlot::Loupe(1)), Some(a));
+    // Kachel-Platz tauscht nie (anderer Filter).
+    r.swap_slots(RenderSlot::Loupe(0), RenderSlot::Tile);
+    assert_eq!(r.slot_texture(RenderSlot::Loupe(0)), Some(b));
+    // Quelle frei, neu hochgeladen: Ausgabe bleibt bis zum Render.
+    r.release_slot_source(RenderSlot::Loupe(0));
+    r.install_slot(RenderSlot::Loupe(0), prepare(job(240, 160)).expect("b2"));
+    assert_eq!(r.slot_texture(RenderSlot::Loupe(0)), Some(b));
+    r.render_slot(RenderSlot::Loupe(0), &params)
+        .expect("nach neuem Upload");
+    kein_fehler(&r);
+}
+
+/// N7 Task 6: die Zoom-Kachel (`PrepareJob::Tile`, Ruling 5) laedt nur das
+/// Quellfenster hoch, rendert ueber `render_uncached_ref` in Kachelgroesse
+/// und ist bei egui mit `FilterMode::Nearest` angemeldet (1:1-Pixel).
+#[test]
+fn kachel_platz_nearest_und_ausschnitt() {
+    let _sperre = exklusiv();
+    let mut r = renderer();
+    let prepare = r.preparer();
+    let voll = Arc::new(verlauf(600, 400));
+    let params = DevelopParams::from_adjustments(&Adjustments::new_image());
+    let out = lumen_gpu::output_size(600, 400, &params);
+    let tile = [100, 50, 200, 120];
+    let rr = lumen_gpu::RenderRef {
+        src_size: [600, 400],
+        window: lumen_gpu::source_window(&params, [600, 400], out, tile),
+        out_size: out,
+        out_tile: tile,
+    };
+    let p = prepare(PrepareJob::Tile {
+        generation: 9,
+        full: Arc::clone(&voll),
+        r: rr,
+        thresholds: None,
+    })
+    .expect("Kachel aufbereiten");
+    assert_eq!(p.kind(), PreparedKind::Tile);
+    assert_eq!(
+        r.slot_texture(RenderSlot::Tile),
+        None,
+        "noch nicht gerendert"
+    );
+    r.install_slot(RenderSlot::Tile, p);
+    r.render_slot(RenderSlot::Tile, &params)
+        .expect("Kachel rendern");
+    let (id, groesse) = r.slot_texture(RenderSlot::Tile).expect("Kachel");
+    assert_eq!(groesse, [200, 120]);
+    assert_eq!(r.slot_filter(RenderSlot::Tile), wgpu::FilterMode::Nearest);
+    // Quelle frei: die Ausgabe bleibt sichtbar, ein neuer Render scheitert.
+    r.release_slot_source(RenderSlot::Tile);
+    assert_eq!(r.slot_texture(RenderSlot::Tile), Some((id, [200, 120])));
+    assert!(r.render_slot(RenderSlot::Tile, &params).is_err());
+    r.drop_slot(RenderSlot::Tile);
+    assert_eq!(r.slot_texture(RenderSlot::Tile), None);
+    kein_fehler(&r);
+}
+
+/// N7 Task 7c: Schaerfemessung als reiner CPU-Auftrag, Overlay je Platz in
+/// Ausgabegroesse (Lupe) bzw. Kachelgroesse (Kachel, mit Kachel-Maske), das
+/// Overlay wandert mit `swap_slots` und faellt mit `drop_slot` bzw.
+/// `drop_overlay_slot` weg.
+#[test]
+fn schaerfe_overlay_je_platz() {
+    let _sperre = exklusiv();
+    let mut r = renderer();
+    let prepare = r.preparer();
+    let voll = Arc::new(verlauf(600, 400));
+    let rauschen = lumen_gpu::NoiseModel {
+        sigma: [[0.0; 8]; 3],
+        ref_long_edge: 600,
+    };
+    let m = prepare(PrepareJob::Sharpness {
+        full: Arc::clone(&voll),
+        noise: rauschen,
+        edges_long_edge: 300,
+    })
+    .expect("Messung");
+    assert_eq!(m.kind(), PreparedKind::Sharpness);
+    let map = m.sharpness().expect("Messung im Ergebnis");
+    assert_eq!(map.src_size, [600, 400]);
+    assert_eq!(map.edges_size, [300, 200]);
+    assert!(m.sharpness_ms().is_some());
+    let params = DevelopParams::from_adjustments(&Adjustments::new_image());
+    // Ohne Ausgabe kein Overlay.
+    assert!(
+        r.render_overlay_slot(RenderSlot::Loupe(0), &map, &params, OverlayMode::Edges)
+            .is_err()
+    );
+    let proxy = |w: u32, h: u32| PrepareJob::Proxy {
+        generation: 5,
+        proxy: Arc::new(verlauf(w, h)),
+        drag_edge: 0,
+        denoise_drag_edge: 0,
+        outputs: ProxyOutputs::Slot(None),
+    };
+    r.install_slot(RenderSlot::Loupe(0), prepare(proxy(300, 200)).expect("a"));
+    r.install_slot(RenderSlot::Loupe(1), prepare(proxy(240, 160)).expect("b"));
+    r.render_slot(RenderSlot::Loupe(0), &params).expect("a");
+    r.render_slot(RenderSlot::Loupe(1), &params).expect("b");
+    r.release_slot_source(RenderSlot::Loupe(0));
+    assert_eq!(r.overlay_texture(RenderSlot::Loupe(0)), None);
+    // Ohne Quelle (nach dem Render frei) geht das Overlay trotzdem.
+    r.render_overlay_slot(RenderSlot::Loupe(0), &map, &params, OverlayMode::Edges)
+        .expect("Overlay a");
+    r.render_overlay_slot(RenderSlot::Loupe(1), &map, &params, OverlayMode::Heatmap)
+        .expect("Overlay b");
+    let oa = r.overlay_texture(RenderSlot::Loupe(0)).expect("a");
+    let ob = r.overlay_texture(RenderSlot::Loupe(1)).expect("b");
+    assert_eq!(oa.1, [300, 200]);
+    assert_eq!(ob.1, [240, 160]);
+    assert_ne!(oa.0, r.slot_texture(RenderSlot::Loupe(0)).unwrap().0);
+    // Gleiche egui-ID beim zweiten Pass.
+    r.render_overlay_slot(RenderSlot::Loupe(0), &map, &params, OverlayMode::Heatmap)
+        .expect("Overlay a2");
+    assert_eq!(r.overlay_texture(RenderSlot::Loupe(0)), Some(oa));
+    r.swap_slots(RenderSlot::Loupe(0), RenderSlot::Loupe(1));
+    assert_eq!(r.overlay_texture(RenderSlot::Loupe(0)), Some(ob));
+    assert_eq!(r.overlay_texture(RenderSlot::Loupe(1)), Some(oa));
+    r.drop_overlay_slot(RenderSlot::Loupe(0));
+    assert_eq!(r.overlay_texture(RenderSlot::Loupe(0)), None);
+    assert!(
+        r.slot_texture(RenderSlot::Loupe(0)).is_some(),
+        "Ausgabe bleibt"
+    );
+    r.drop_slot(RenderSlot::Loupe(1));
+    assert_eq!(r.overlay_texture(RenderSlot::Loupe(1)), None);
+    // Kachel mit Kachel-Maske in voller Aufloesung.
+    let out = lumen_gpu::output_size(600, 400, &params);
+    let tile = [100, 50, 200, 120];
+    let rr = lumen_gpu::RenderRef {
+        src_size: [600, 400],
+        window: lumen_gpu::source_window(&params, [600, 400], out, tile),
+        out_size: out,
+        out_tile: tile,
+    };
+    let k = prepare(PrepareJob::Tile {
+        generation: 6,
+        full: Arc::clone(&voll),
+        r: rr,
+        thresholds: Some(map.thresholds),
+    })
+    .expect("Kachel");
+    r.install_slot(RenderSlot::Tile, k);
+    r.render_slot(RenderSlot::Tile, &params)
+        .expect("Kachel rendern");
+    r.release_slot_source(RenderSlot::Tile);
+    r.render_overlay_slot(RenderSlot::Tile, &map, &params, OverlayMode::Edges)
+        .expect("Overlay Kachel");
+    assert_eq!(
+        r.overlay_texture(RenderSlot::Tile).map(|t| t.1),
+        Some([200, 120])
+    );
+    r.drop_slot(RenderSlot::Tile);
+    assert_eq!(r.overlay_texture(RenderSlot::Tile), None);
+    kein_fehler(&r);
+}
+
+/// N7 Task 7c Fix-Runde 1: Messung und Kachel-Maske sind im Preparer
+/// hochgeladen; Overlay-Passes (auch Moduswechsel) laden auf dem UI-Thread
+/// nichts hoch.
+#[test]
+fn schaerfe_ohne_upload_im_ui_thread() {
+    let _sperre = exklusiv();
+    let mut r = renderer();
+    let prepare = r.preparer();
+    let voll = Arc::new(verlauf(600, 400));
+    let rauschen = lumen_gpu::NoiseModel {
+        sigma: [[0.0; 8]; 3],
+        ref_long_edge: 600,
+    };
+    let m = prepare(PrepareJob::Sharpness {
+        full: Arc::clone(&voll),
+        noise: rauschen,
+        edges_long_edge: 300,
+    })
+    .expect("Messung");
+    let map = m.sharpness().expect("Messung");
+    let params = DevelopParams::from_adjustments(&Adjustments::new_image());
+    let proxy = prepare(PrepareJob::Proxy {
+        generation: 5,
+        proxy: Arc::new(verlauf(300, 200)),
+        drag_edge: 0,
+        denoise_drag_edge: 0,
+        outputs: ProxyOutputs::Slot(None),
+    })
+    .expect("Proxy");
+    r.install_slot(RenderSlot::Loupe(0), proxy);
+    r.render_slot(RenderSlot::Loupe(0), &params)
+        .expect("Render");
+    r.install_sharpness(RenderSlot::Loupe(0), m);
+    let u0 = r.__overlay_uploads();
+    for mode in [OverlayMode::Edges, OverlayMode::Heatmap, OverlayMode::Edges] {
+        r.render_overlay_slot(RenderSlot::Loupe(0), &map, &params, mode)
+            .expect("Overlay");
+    }
+    assert_eq!(r.__overlay_uploads() - u0, 0, "Lupe");
+    let out = lumen_gpu::output_size(600, 400, &params);
+    let tile = [100, 50, 200, 120];
+    let rr = lumen_gpu::RenderRef {
+        src_size: [600, 400],
+        window: lumen_gpu::source_window(&params, [600, 400], out, tile),
+        out_size: out,
+        out_tile: tile,
+    };
+    let k = prepare(PrepareJob::Tile {
+        generation: 6,
+        full: Arc::clone(&voll),
+        r: rr,
+        thresholds: Some(map.thresholds),
+    })
+    .expect("Kachel");
+    r.install_slot(RenderSlot::Tile, k);
+    r.render_slot(RenderSlot::Tile, &params)
+        .expect("Kachel rendern");
+    for mode in [OverlayMode::Edges, OverlayMode::Heatmap, OverlayMode::Edges] {
+        r.render_overlay_slot(RenderSlot::Tile, &map, &params, mode)
+            .expect("Kachel-Overlay");
+    }
+    assert_eq!(r.__overlay_uploads() - u0, 0, "Kachel");
+    assert_eq!(
+        r.overlay_texture(RenderSlot::Tile).map(|t| t.1),
+        Some([200, 120])
+    );
+    kein_fehler(&r);
+}
+
+/// Review R2 app-loupe, Finding 5 (Task 7c aufgeschoben): scheitert nur der
+/// Upload der Kachel-Kanten, bleibt die 1:1-Kachel; das Overlay nimmt die
+/// Maske der Bild-Messung. Der naechste Auftrag laedt die Kanten wieder.
+#[test]
+fn kachel_ohne_kanten_bei_kanten_fehler() {
+    let _sperre = exklusiv();
+    let mut r = renderer();
+    let prepare = r.preparer();
+    let voll = Arc::new(verlauf(600, 400));
+    let rauschen = lumen_gpu::NoiseModel {
+        sigma: [[0.0; 8]; 3],
+        ref_long_edge: 600,
+    };
+    let map = prepare(PrepareJob::Sharpness {
+        full: Arc::clone(&voll),
+        noise: rauschen,
+        edges_long_edge: 300,
+    })
+    .expect("Messung")
+    .sharpness()
+    .expect("Messung");
+    let params = DevelopParams::from_adjustments(&Adjustments::new_image());
+    let out = lumen_gpu::output_size(600, 400, &params);
+    let tile = [100, 50, 200, 120];
+    let rr = lumen_gpu::RenderRef {
+        src_size: [600, 400],
+        window: lumen_gpu::source_window(&params, [600, 400], out, tile),
+        out_size: out,
+        out_tile: tile,
+    };
+    let job = || PrepareJob::Tile {
+        generation: 6,
+        full: Arc::clone(&voll),
+        r: rr,
+        thresholds: Some(map.thresholds),
+    };
+    r.__fail_tile_edges(1);
+    let k = prepare(job()).expect("Kachel trotz Kanten-Fehler");
+    assert_eq!(k.kind(), PreparedKind::Tile);
+    r.install_slot(RenderSlot::Tile, k);
+    assert!(!r.__has_tile_edges(), "ohne Kachel-Kanten");
+    r.render_slot(RenderSlot::Tile, &params)
+        .expect("Kachel rendern");
+    assert_eq!(
+        r.slot_texture(RenderSlot::Tile).map(|t| t.1),
+        Some([200, 120])
+    );
+    r.render_overlay_slot(RenderSlot::Tile, &map, &params, OverlayMode::Edges)
+        .expect("Overlay mit Bild-Messung");
+    assert_eq!(
+        r.overlay_texture(RenderSlot::Tile).map(|t| t.1),
+        Some([200, 120])
+    );
+    // Haken verbraucht: der naechste Auftrag hat wieder Kanten.
+    r.install_slot(RenderSlot::Tile, prepare(job()).expect("Kachel"));
+    assert!(r.__has_tile_edges(), "Kanten wieder da");
+    r.drop_slot(RenderSlot::Tile);
+    kein_fehler(&r);
+}
+
+/// Abschluss-Review R1 gpu-raw (Findings 1/2): `drop_slot` und ein
+/// Kachelwechsel geben die Overlay-Bindungsgruppen frei, die Kanten- bzw.
+/// Heatmap-Texturen des Platzes halten; nach dem Schliessen bleibt keine im
+/// Cache.
+#[test]
+fn drop_slot_gibt_overlay_bindungsgruppen_frei() {
+    let _sperre = exklusiv();
+    let mut r = renderer();
+    let prepare = r.preparer();
+    let voll = Arc::new(verlauf(600, 400));
+    let rauschen = lumen_gpu::NoiseModel {
+        sigma: [[0.0; 8]; 3],
+        ref_long_edge: 600,
+    };
+    let m = prepare(PrepareJob::Sharpness {
+        full: Arc::clone(&voll),
+        noise: rauschen,
+        edges_long_edge: 300,
+    })
+    .expect("Messung");
+    let map = m.sharpness().expect("Messung");
+    let params = DevelopParams::from_adjustments(&Adjustments::new_image());
+    let proxy = prepare(PrepareJob::Proxy {
+        generation: 5,
+        proxy: Arc::new(verlauf(300, 200)),
+        drag_edge: 0,
+        denoise_drag_edge: 0,
+        outputs: ProxyOutputs::Slot(None),
+    })
+    .expect("Proxy");
+    r.install_slot(RenderSlot::Loupe(0), proxy);
+    r.render_slot(RenderSlot::Loupe(0), &params)
+        .expect("Render");
+    r.install_sharpness(RenderSlot::Loupe(0), m);
+    r.render_overlay_slot(RenderSlot::Loupe(0), &map, &params, OverlayMode::Edges)
+        .expect("Overlay");
+    assert_eq!(r.__overlay_bind_groups(), 1);
+    let out = lumen_gpu::output_size(600, 400, &params);
+    let kachel = |tile: [u32; 4], generation: u64| {
+        let rr = lumen_gpu::RenderRef {
+            src_size: [600, 400],
+            window: lumen_gpu::source_window(&params, [600, 400], out, tile),
+            out_size: out,
+            out_tile: tile,
+        };
+        prepare(PrepareJob::Tile {
+            generation,
+            full: Arc::clone(&voll),
+            r: rr,
+            thresholds: Some(map.thresholds),
+        })
+        .expect("Kachel")
+    };
+    r.install_slot(RenderSlot::Tile, kachel([100, 50, 200, 120], 6));
+    r.render_slot(RenderSlot::Tile, &params)
+        .expect("Kachel rendern");
+    r.render_overlay_slot(RenderSlot::Tile, &map, &params, OverlayMode::Edges)
+        .expect("Kachel-Overlay");
+    assert_eq!(r.__overlay_bind_groups(), 2);
+    // Verschieben: neue Kachel-Maske, die Gruppe der alten faellt weg.
+    r.install_slot(RenderSlot::Tile, kachel([140, 60, 200, 120], 7));
+    assert_eq!(r.__overlay_bind_groups(), 1, "alte Kachel-Maske frei");
+    r.render_slot(RenderSlot::Tile, &params)
+        .expect("Kachel rendern 2");
+    r.render_overlay_slot(RenderSlot::Tile, &map, &params, OverlayMode::Edges)
+        .expect("Kachel-Overlay 2");
+    assert_eq!(r.__overlay_bind_groups(), 2);
+    r.drop_slot(RenderSlot::Tile);
+    r.drop_slot(RenderSlot::Loupe(0));
+    assert_eq!(r.__overlay_bind_groups(), 0, "nach dem Schliessen leer");
     kein_fehler(&r);
 }

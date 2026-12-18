@@ -313,6 +313,7 @@ fn deps(renderer: WgpuRenderer) -> AppDeps<WgpuRenderer> {
         reveal: None,
         thumbs: None,
         export: None,
+        loupe_open: None,
     }
 }
 

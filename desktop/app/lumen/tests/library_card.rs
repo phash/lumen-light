@@ -719,3 +719,23 @@ fn fotowurzel_vom_katalog_abgelehnt() {
     assert_eq!(l.ansage(), lumen::strings::CARD_TARGET_ON_CARD);
     assert_eq!(l.a().settings.import.photo_root, None);
 }
+
+/// Esc-Stapel (Spec „Esc-Stapel“ Stufe 4): Esc schliesst den
+/// Kamera-Import-Dialog wie „Abbrechen“ (Scan abgebrochen, nichts
+/// importiert), Fix-Runde Task 8.
+#[test]
+fn esc_schliesst_kamera_import_dialog() {
+    let mut l = mit(|_| {});
+    let k = info("k1", "NIKON", "/media/NIKON");
+    karte(&mut l, k);
+    let job = oeffne(&mut l);
+    l.laufen(1);
+    l.taste(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(!l.gibt(ids::CARD_IMPORT_DIALOG), "Esc schliesst den Dialog");
+    assert!(l.a().library().card_dialog().is_none());
+    assert_eq!(l.fake.count(|c| *c == Call::Cancel(job)), 1);
+    assert!(importe(&l).is_empty());
+    // Ein zweites Esc hat nichts mehr zu schliessen.
+    l.taste(egui::Key::Escape, egui::Modifiers::NONE);
+    assert_eq!(l.fake.count(|c| *c == Call::Cancel(job)), 1);
+}

@@ -144,9 +144,15 @@ pub struct WriteOrder {
 impl WriteOrder {
     /// Inhalt der Begleitdatei; `savedAt` = jetzt (beim Einreihen).
     pub fn to_file(&self) -> SidecarFile {
+        self.to_file_at(SystemTime::now())
+    }
+
+    /// Wie `to_file` mit festem `savedAt` (der Katalog bekommt denselben
+    /// Zeitpunkt als `at_ms`, N7 Task 10).
+    pub fn to_file_at(&self, t: SystemTime) -> SidecarFile {
         SidecarFile {
             writer: WRITER.to_owned(),
-            saved_at: rfc3339_utc_millis(SystemTime::now()),
+            saved_at: rfc3339_utc_millis(t),
             image: self.image.clone(),
             edit_state: self.edit_state.clone(),
         }
@@ -222,6 +228,10 @@ pub struct Autosave {
     expected: Option<DiskState>,
     /// Ticket und Bytes des laufenden Auftrags.
     in_flight: Option<(u64, Vec<u8>)>,
+    /// Die Baseline wurde waehrend des laufenden Auftrags neu gesetzt (N7
+    /// Task 14, Katalogstand neu geladen): dessen Ergebnis wird nicht zur
+    /// Baseline, sonst gaelte ein ueberholter eigener Stand als gespeichert.
+    rebased: bool,
     failures: usize,
     retry_at: Option<Millis>,
     /// Reihenfolgenummer des letzten Fehlers (fuer „neuester Fehler“).
@@ -261,6 +271,7 @@ impl Autosave {
             backup_before_first_write: false,
             expected: None,
             in_flight: None,
+            rebased: false,
             failures: 0,
             retry_at: None,
             failed: None,
@@ -372,6 +383,28 @@ impl Autosave {
         self.baseline = self.latest_bytes.clone();
         self.changed_at = None;
         self.now_due = false;
+        self.rebased = self.in_flight.is_some();
+    }
+
+    /// Stand als Ziel, das noch auf die Platte muss (Katalog-Stand nach dem
+    /// Neuladen, N7 Abschluss-Review R2 app-data 1/4): wie `set_baseline`,
+    /// aber faellig. Bis eine Datei mit diesem Stand geschrieben ist, gilt
+    /// kein Stand als gespeichert; ein laufender Auftrag (aelterer Stand)
+    /// wird danach nicht zur Baseline.
+    pub fn rewrite(&mut self, state: &ImageEditState) {
+        self.latest = state.clone();
+        self.latest_bytes = bytes(state);
+        self.baseline.clear();
+        self.changed_at = None;
+        self.now_due = true;
+        self.rebased = self.in_flight.is_some();
+    }
+
+    /// Die Begleitdatei wurde geloescht (veraltet, N7 Task 11): das naechste
+    /// Schreiben erwartet keine Datei.
+    pub fn forget_disk(&mut self) {
+        self.expected = None;
+        self.sidecar_fp = None;
     }
 
     /// Die Datei ist jetzt neuer oder nicht lesbar (Fokus-Rueckkehr).
@@ -560,6 +593,7 @@ impl Autosave {
         let (size, fingerprint) = (self.size?, self.fingerprint?);
         let ticket = self.tickets.next();
         self.in_flight = Some((ticket, self.latest_bytes.clone()));
+        self.rebased = false;
         self.changed_at = None;
         self.now_due = false;
         self.retry_at = None;
@@ -586,9 +620,12 @@ impl Autosave {
             self.in_flight = Some((t, written));
             return None;
         }
+        let rebased = std::mem::take(&mut self.rebased);
         Some(match result {
             Ok(w) => {
-                self.baseline = written;
+                if !rebased {
+                    self.baseline = written;
+                }
                 self.expected = Some(w.disk);
                 self.backup_before_first_write = false;
                 self.failures = 0;

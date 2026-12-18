@@ -89,6 +89,11 @@ impl ThumbIo {
     /// geoeffnet (und nach einem Fehler beim naechsten erneut versucht; der
     /// gescheiterte Auftrag kommt ueber `try_recv_retry` zurueck).
     pub fn new(db: PathBuf, waker: Waker) -> ThumbIo {
+        Self::with_threads(db, waker, THREADS)
+    }
+
+    /// Wie `new` mit `n` Lese-Threads (die Lupe liest mit einem, N7).
+    pub fn with_threads(db: PathBuf, waker: Waker, n: usize) -> ThumbIo {
         let (tx, rx) = mpsc::channel::<Request>();
         let rx = Arc::new(Mutex::new(rx));
         let (loaded_tx, loaded) = mpsc::channel();
@@ -97,8 +102,8 @@ impl ThumbIo {
         let (dropped_tx, dropped) = mpsc::channel();
         let keep: Keep = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
-        let mut threads = Vec::with_capacity(THREADS);
-        for i in 0..THREADS {
+        let mut threads = Vec::with_capacity(n);
+        for i in 0..n {
             let rx = Arc::clone(&rx);
             let db = db.clone();
             let waker = Arc::clone(&waker);

@@ -21,14 +21,19 @@
 //! (`reconcile`: `diff`, Verschiebe-Erkennung, Thread `lumen-reconcile`).
 //! Task 19: XMP (`xmp`): `xmp:Rating`/`xmp:Label` lesen (Import, Abgleich)
 //! und nach `<base>.xmp` schreiben (`pending_writes('xmp')`, Pool).
+//! N7 Task 4: Bearbeitung lesen auf dem Lese-Thread in `edits`.
+//! N7 Task 10: Migration 002, lokale Presets mit Default-Seeding in
+//! `presets`, Edit-Revisionen (`edits::upsert`/`replace_unchecked`).
 
 use std::path::PathBuf;
 
+pub mod batch;
 pub mod card;
 pub mod card_import;
 mod catalog;
 pub mod db;
 pub mod edit_hash;
+pub mod edits;
 pub mod events;
 mod hash_job;
 pub mod hooks;
@@ -37,6 +42,7 @@ mod import;
 pub mod jobs;
 pub mod own_writes;
 pub mod pending;
+pub mod presets;
 pub mod prio;
 pub mod query;
 mod reader;
@@ -50,10 +56,12 @@ mod watch;
 mod writer;
 pub mod xmp;
 
+pub use batch::{BatchDbError, BatchOutcome, BatchUndoInfo, UndoError, UndoOutcome};
 pub use card::{CardId, CardInfo, TARGET_ON_CARD_TEXT, TargetError};
 pub use card_import::{CardFile, CardGroup, CardImportPlan, CardScanResult};
 pub use catalog::{Catalog, WriteHold};
 pub use db::{CatalogPaths, OpenInfo};
+pub use edits::{EditConflict, EditRow, EditVersion};
 pub use events::{CatalogEvent, FolderNode};
 pub use hooks::{ActionHook, HookRegistry, ImportHook};
 pub use ids::{FolderId, ImageId, ImportId, JobId, VolumeId};
@@ -62,6 +70,7 @@ pub use jobs::{JobKind, JobProgress, JobSummary, MAX_JOB_ERRORS};
 pub use lumen_raw::Notify;
 pub use own_writes::OwnWrites;
 pub use pending::ReconcileReason;
+pub use presets::{PresetBodyState, PresetDbError, PresetId, PresetOrigin, PresetRow};
 pub use thumbs::{RenderedThumb, ThumbCache, ThumbKind, ThumbReader, ThumbScope};
 pub use volumes::{VolumeInfo, VolumeKind, VolumeSource, VolumeStatus};
 pub use watch::WatchStats;

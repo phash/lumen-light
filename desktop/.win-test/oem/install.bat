@@ -9,7 +9,8 @@ rem Exit ungleich 0 oder mit 0 Tests, fehlendem Golden-Ordner, fehlender Bench-J
 rem SKIP-Zeilen "(Windows)" ungleich windows-skips.expected (Ruling 17),
 rem fehlendem selftest.json oder einem Fehler darin (selftest.ps1, Ruling 18),
 rem N6 (Task 22): fehlendem catalog-selftest.json oder falschen Zahlen darin
-rem (selftest.ps1 -Catalog, Karte per subst K:).
+rem (selftest.ps1 -Catalog, Karte per subst K:); N7 (Task 16): fehlenden bzw.
+rem falschen Feldern loupe_tile_hash, loupe_tile_colors, presets_default, batch_applied.
 setlocal EnableDelayedExpansion
 
 set SHARE=\\host.lan\Data
@@ -191,6 +192,10 @@ echo EXIT selftest-catalog !RC! ENDE %TIME% >> %LOG%
 if not "!RC!"=="0" set FAILED=1
 if not exist %WORK%\catalog-selftest.json echo FEHLER: catalog-selftest.json fehlt >> %LOG%
 if not exist %WORK%\catalog-selftest.json set FAILED=1
+rem N7 Task 16: neue Felder loupe_tile_hash (64 hex), loupe_tile_colors > 1 (R2 tooling), presets_default 20, batch_applied 2.
+powershell -NoProfile -Command "$j = Get-Content '%WORK%\catalog-selftest.json' -Raw | ConvertFrom-Json; if (($j.loupe_tile_hash -match '^[0-9a-f]{64}$') -and ($j.loupe_tile_colors -gt 1) -and ($j.presets_default -eq 20) -and ($j.batch_applied -eq 2)) { 'N7-Felder ok: ' + $j.loupe_tile_hash; exit 0 } else { 'FEHLER: N7-Felder loupe_tile_hash=' + $j.loupe_tile_hash + ' loupe_tile_colors=' + $j.loupe_tile_colors + ' presets_default=' + $j.presets_default + ' batch_applied=' + $j.batch_applied; exit 1 }" >> %LOG% 2>&1
+set RC=!ERRORLEVEL!
+if not "!RC!"=="0" set FAILED=1
 subst K: /D >nul 2>&1
 rmdir /s /q %CARD%
 

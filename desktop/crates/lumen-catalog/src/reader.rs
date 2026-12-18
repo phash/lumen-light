@@ -37,6 +37,15 @@ pub(crate) enum ReaderCmd {
         ids: Vec<ImageId>,
         generation: u64,
     },
+    /// Bearbeitung lesen (N7 Lupe) → `EditRead`.
+    ReadEdit {
+        id: ImageId,
+        req: u64,
+    },
+    /// Presets lesen (N7) → `PresetsListed`.
+    ListPresets {
+        req: u64,
+    },
     Shutdown,
 }
 
@@ -143,6 +152,17 @@ impl Reader {
                 self.sink
                     .send(CatalogEvent::QueryFailed { generation, msg });
             }
+            ReaderCmd::ReadEdit { id, req } => {
+                self.sink.send(CatalogEvent::Error(msg));
+                self.sink
+                    .send(CatalogEvent::EditRead { req, id, row: None });
+            }
+            ReaderCmd::ListPresets { req } => {
+                self.sink.send(CatalogEvent::PresetFailed {
+                    req,
+                    err: crate::presets::PresetDbError::Db(msg),
+                });
+            }
             _ => {}
         }
     }
@@ -179,6 +199,30 @@ impl Reader {
                     }
                 }
             }
+            ReaderCmd::ReadEdit { id, req } => {
+                let row = match crate::edits::load(conn, id) {
+                    Ok(r) => r.map(Box::new),
+                    Err(e) => {
+                        let msg = self.sqlite_msg(&e);
+                        self.sink.send(CatalogEvent::Error(msg));
+                        None
+                    }
+                };
+                self.sink.send(CatalogEvent::EditRead { req, id, row });
+            }
+            ReaderCmd::ListPresets { req } => match crate::presets::list(conn) {
+                Ok(presets) => self.sink.send(CatalogEvent::PresetsListed { req, presets }),
+                Err(e) => {
+                    let msg = self.sqlite_msg(&e);
+                    let err = match crate::presets::PresetDbError::from(e) {
+                        crate::presets::PresetDbError::Db(_) => {
+                            crate::presets::PresetDbError::Db(msg)
+                        }
+                        other => other,
+                    };
+                    self.sink.send(CatalogEvent::PresetFailed { req, err });
+                }
+            },
             ReaderCmd::Folders => match folder_nodes(conn, self.online.as_ref()) {
                 Ok(f) => self.sink.send(CatalogEvent::Folders(f)),
                 Err(e) => {

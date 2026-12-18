@@ -13,7 +13,8 @@ pub struct Args {
     pub paths: Vec<PathBuf>,
     pub selftest: Option<PathBuf>,
     /// `--selftest-catalog ORDNER` (N6 Task 22): Katalog-Selbsttest ohne
-    /// Fenster, `ORDNER` = Wurzel des Referenz-Imports.
+    /// Fenster, `ORDNER` = Wurzel des Referenz-Imports; seit N7 Task 16 mit
+    /// Default-Presets, Lupe (1:1-Kachel, GPU ohne Fenster) und Batch-Apply.
     pub selftest_catalog: Option<PathBuf>,
     pub version: bool,
     pub help: bool,

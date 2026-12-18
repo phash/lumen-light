@@ -344,7 +344,9 @@ fn esc_menue_dann_auswahl() {
 #[test]
 fn doppelklick_oeffnet_editor_befehl() {
     let mut l = bibliothek(20);
-    l.doppelklick_kachel(6);
+    // Seit N7 Task 4 oeffnet der Doppelklick die Lupe (Spec „Lupe“), der
+    // Editor kommt ueber den Knopf „Bearbeiten“.
+    l.klick_id(&ids::image_edit(ImageId(6)));
     assert!(l.a().dispatch_log().contains(&cmd::LIBRARY_OPEN_EDITOR));
     // Seit Task 16 oeffnet `logic()` den Wunsch sofort im Editor.
     assert_eq!(l.a().library().open_request(), None);
