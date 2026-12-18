@@ -10,7 +10,7 @@ use lumen_catalog::events::CatalogEvent;
 use lumen_catalog::presets::{
     AddOutcome, MarketplacePreset, PresetBodyState, PresetId, PresetOrigin, PresetRow, RemoteInfo,
 };
-use lumen_catalog::{Catalog, PresetDbError};
+use lumen_catalog::{Catalog, DISK_FULL_TEXT, PresetDbError};
 use lumen_core::presets::{PresetBody, default_presets};
 use rusqlite::Connection;
 
@@ -336,8 +336,7 @@ fn eigenes_preset_remote_id_setzen_und_loeschen() {
         CatalogEvent::PresetCreated { req: 1, preset } => Some(preset.clone()),
         _ => None,
     });
-    let vorher = common::jetzt_ms();
-    assert!(cat.set_preset_remote(p.id, Some("srv-42".into()), 2));
+    assert!(cat.set_preset_remote(p.id, Some(("srv-42".into(), PUBLISHED)), 2));
     let q = warte(&cat, &mut rest, |e| match e {
         CatalogEvent::PresetChanged { req: 2, preset } => Some(preset.clone()),
         CatalogEvent::PresetFailed { req: 2, err } => panic!("{err:?}"),
@@ -347,7 +346,8 @@ fn eigenes_preset_remote_id_setzen_und_loeschen() {
     assert_eq!(q.body, p.body);
     let r = q.remote.clone().unwrap();
     assert_eq!(r.id, "srv-42");
-    assert!(r.published_at_ms.unwrap() >= vorher);
+    assert_eq!(r.published_at_ms, Some(PUBLISHED), "Zeit vom Server");
+    assert_eq!(q.updated_at, p.updated_at, "updated_at bleibt");
     assert_eq!((r.author, r.downloaded_at_ms), (None, None));
 
     assert!(cat.set_preset_remote(p.id, None, 3));
@@ -358,10 +358,104 @@ fn eigenes_preset_remote_id_setzen_und_loeschen() {
     assert_eq!(q.remote, None);
 
     // Fehlt das Preset: PresetFailed NotFound.
-    assert!(cat.set_preset_remote(PresetId(9_999), Some("x".into()), 4));
+    assert!(cat.set_preset_remote(PresetId(9_999), Some(("x".into(), PUBLISHED)), 4));
     let err = warte(&cat, &mut rest, |e| match e {
         CatalogEvent::PresetFailed { req: 4, err } => Some(err.clone()),
         _ => None,
     });
     assert_eq!(err, PresetDbError::NotFound);
+}
+
+#[test]
+fn bekannte_remote_id_mit_ungueltigem_namen_already_present() {
+    let t = TempDir::new("mp-name-ungueltig");
+    let paths = t.paths();
+    let cat = oeffnen(&paths);
+    let mut rest = Vec::new();
+    let (id, _) = added(&hinzu(&cat, &mut rest, dl("r-u", "Gut"), 1));
+    assert_eq!(
+        hinzu(&cat, &mut rest, dl("r-u", "   "), 2),
+        AddOutcome::AlreadyPresent { id }
+    );
+    // Neue Server-ID mit leerem Namen: Fehler mit Pruefungstext.
+    assert!(cat.add_marketplace_preset(dl("r-v", "   "), 3));
+    let err = warte(&cat, &mut rest, |e| match e {
+        CatalogEvent::MarketplacePresetAdded { req: 3, result } => Some(result.clone()),
+        _ => None,
+    });
+    assert_eq!(err, Err("Name darf nicht leer sein.".to_owned()));
+}
+
+#[test]
+fn schema_version_0_abgelehnt() {
+    let t = TempDir::new("mp-schema0");
+    let paths = t.paths();
+    let cat = oeffnen(&paths);
+    let mut rest = Vec::new();
+    let mut d = dl("r-0", "Null");
+    d.schema_version = 0;
+    assert!(cat.add_marketplace_preset(d, 1));
+    let r = warte(&cat, &mut rest, |e| match e {
+        CatalogEvent::MarketplacePresetAdded { req: 1, result } => Some(result.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        r,
+        Err("Das Preset hat eine ungültige Schema-Version.".to_owned())
+    );
+    let n: i64 = direkt(&paths)
+        .query_row(
+            "SELECT count(*) FROM presets WHERE origin = 'marketplace'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(n, 0);
+}
+
+#[test]
+fn remote_id_nur_fuer_eigene_presets() {
+    let t = TempDir::new("mp-remote-fremd");
+    let paths = t.paths();
+    let cat = oeffnen(&paths);
+    let mut rest = Vec::new();
+    let (mp, _) = added(&hinzu(&cat, &mut rest, dl("r-m", "Markt"), 1));
+    let l = liste(&cat, &mut rest, 2);
+    let standard = l
+        .iter()
+        .find(|p| p.origin == PresetOrigin::Default)
+        .expect("Default-Preset fehlt")
+        .id;
+    for (req, id) in [(3u64, mp), (4, standard)] {
+        assert!(cat.set_preset_remote(id, Some(("s".into(), PUBLISHED)), req));
+        let err = warte(&cat, &mut rest, |e| match e {
+            CatalogEvent::PresetFailed { req: r, err } if *r == req => Some(err.clone()),
+            CatalogEvent::PresetChanged { req: r, .. } if *r == req => {
+                panic!("fremdes Preset geaendert")
+            }
+            _ => None,
+        });
+        assert_eq!(err, PresetDbError::NotFound);
+    }
+    let l = liste(&cat, &mut rest, 5);
+    assert_eq!(zeile(&l, mp).remote.as_ref().unwrap().id, "r-m");
+    assert_eq!(zeile(&l, standard).remote, None);
+}
+
+#[test]
+fn marketplace_anlage_fehler_als_err() {
+    let t = TempDir::new("mp-fehler");
+    let paths = t.paths();
+    let cat = oeffnen(&paths);
+    let mut rest = Vec::new();
+    cat.__inject_sqlite_full();
+    assert!(cat.add_marketplace_preset(dl("r-f", "Voll"), 1));
+    let r = warte(&cat, &mut rest, |e| match e {
+        CatalogEvent::MarketplacePresetAdded { req: 1, result } => Some(result.clone()),
+        _ => None,
+    });
+    assert_eq!(r, Err(DISK_FULL_TEXT.to_owned()));
+    // Danach geht es wieder.
+    let (_, name) = added(&hinzu(&cat, &mut rest, dl("r-f", "Voll"), 2));
+    assert_eq!(name, "Voll");
 }

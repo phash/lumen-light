@@ -306,11 +306,12 @@ impl Catalog {
         })
     }
 
-    /// Server-ID eines eigenen Presets (`own`/`yaml`) setzen bzw. mit `None`
-    /// loeschen (N9) → `PresetChanged` bzw. `PresetFailed` (`NotFound` auch
-    /// bei anderer Herkunft); `false` wie `create_preset`.
-    pub fn set_preset_remote(&self, id: PresetId, remote_id: Option<String>, req: u64) -> bool {
-        self.send(CatalogCmd::SetPresetRemote { id, remote_id, req })
+    /// Server-ID eines eigenen Presets (`own`/`yaml`) mit `publishedAt` des
+    /// Servers (ms UTC) setzen bzw. mit `None` loeschen (N9) →
+    /// `PresetChanged` bzw. `PresetFailed` (`NotFound` auch bei anderer
+    /// Herkunft); `false` wie `create_preset`.
+    pub fn set_preset_remote(&self, id: PresetId, remote: Option<(String, i64)>, req: u64) -> bool {
+        self.send(CatalogCmd::SetPresetRemote { id, remote, req })
     }
 
     /// Nur aus dem Katalog (O2 = a) → `MetaDone`, `ImagesRemoved`, `Folders`.

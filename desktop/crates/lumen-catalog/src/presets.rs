@@ -26,7 +26,8 @@ use std::cmp::Ordering;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 
 use lumen_core::presets::{
-    DefaultPresets, MAX_PRESET_NAME_CHARS, PresetBody, validate_body, validate_preset_name,
+    DefaultPresets, MAX_PRESET_NAME_CHARS, PresetBody, PresetError, validate_body,
+    validate_preset_name,
 };
 use lumen_core::util::natural::natural_cmp;
 
@@ -40,6 +41,10 @@ pub const DEFAULTS_VERSION_KEY: &str = "presets.defaults_version";
 
 const NAME_TAKEN_TEXT: &str = "Ein Preset mit diesem Namen existiert bereits.";
 const NOT_FOUND_TEXT: &str = "Preset nicht gefunden.";
+const SCHEMA_INVALID_TEXT: &str = "Das Preset hat eine ungültige Schema-Version.";
+const NAME_EMPTY_TEXT: &str = "Name darf nicht leer sein.";
+const NAME_LONG_TEXT: &str = "Name ist zu lang (max. 80 Zeichen).";
+const NAME_INVALID_TEXT: &str = "Name ist ungültig.";
 const BUSY_TEXT: &str = "Katalog ist gerade nicht beschreibbar – bitte erneut versuchen.";
 
 /// Kennung eines Presets (`presets.id`).
@@ -111,6 +116,9 @@ pub enum PresetDbError {
     NotFound,
     /// `SQLITE_BUSY`/`SQLITE_LOCKED`.
     Busy,
+    /// Eingabe abgelehnt (N9: Name bzw. Schema-Version eines Downloads);
+    /// Inhalt = Text fuer die App.
+    Invalid(&'static str),
     /// Sonstiger Fehler; Inhalt = Ursache (bei `SQLITE_FULL` genau
     /// `DISK_FULL_TEXT`).
     Db(String),
@@ -130,6 +138,7 @@ impl PresetDbError {
         match self {
             PresetDbError::NameTaken => NAME_TAKEN_TEXT,
             PresetDbError::NotFound => NOT_FOUND_TEXT,
+            PresetDbError::Invalid(t) => t,
             PresetDbError::Db(s) if s == DISK_FULL_TEXT => DISK_FULL_TEXT,
             PresetDbError::Busy | PresetDbError::Db(_) => BUSY_TEXT,
         }
@@ -426,10 +435,10 @@ fn free_marketplace_name(conn: &Connection, name: &str) -> rusqlite::Result<Stri
 
 /// Marketplace-Preset anlegen (N9, M7.4), in der Transaktion des Aufrufers
 /// (der Writer oeffnet sie mit `BEGIN IMMEDIATE`): gleiche Server-ID bei
-/// `origin = 'marketplace'` = `AlreadyPresent`, sonst neu mit erstem freiem
-/// Namen. Der Body bleibt unveraendert, `body_version` = `schema_version`;
-/// Lesen ordnet ihn als `Ok`/`Damaged`/`Newer` ein. Ungueltiger Name =
-/// `Db` mit dem Pruefungstext.
+/// `origin = 'marketplace'` = `AlreadyPresent` (vor jeder Pruefung), sonst
+/// neu mit erstem freiem Namen. Der Body bleibt unveraendert, `body_version`
+/// = `schema_version`; Lesen ordnet ihn als `Ok`/`Damaged`/`Newer` ein.
+/// `schema_version` 0 bzw. ungueltiger Name = `Invalid`.
 pub fn add_marketplace(
     tx: &Connection,
     dl: &MarketplacePreset,
@@ -442,7 +451,16 @@ pub fn add_marketplace(
     if let Some(id) = vorhanden {
         return Ok(AddOutcome::AlreadyPresent { id: PresetId(id) });
     }
-    let name = validate_preset_name(&dl.name).map_err(|e| PresetDbError::Db(e.to_string()))?;
+    if dl.schema_version < 1 {
+        return Err(PresetDbError::Invalid(SCHEMA_INVALID_TEXT));
+    }
+    let name = validate_preset_name(&dl.name).map_err(|e| {
+        PresetDbError::Invalid(match e {
+            PresetError::EmptyName => NAME_EMPTY_TEXT,
+            PresetError::NameTooLong => NAME_LONG_TEXT,
+            PresetError::Invalid(_) => NAME_INVALID_TEXT,
+        })
+    })?;
     let name = free_marketplace_name(tx, &name)?;
     tx.prepare_cached(
         "INSERT INTO presets (name, body, body_version, origin, remote_id, genre, description,
@@ -466,22 +484,23 @@ pub fn add_marketplace(
     })
 }
 
-/// Server-ID eines eigenen Presets (`origin` `own`/`yaml`) setzen
-/// (veroeffentlicht, `remote_published_at` = `now`) bzw. loeschen
-/// (zurueckgezogen). Andere Herkunft oder fehlendes Preset = `NotFound`.
+/// Server-ID eines eigenen Presets (`origin` `own`/`yaml`) mit dem
+/// `publishedAt` des Servers (ms UTC) setzen (veroeffentlicht) bzw. mit
+/// `None` loeschen (zurueckgezogen). Andere Herkunft oder fehlendes Preset =
+/// `NotFound`.
 pub fn set_remote(
     tx: &Connection,
     id: PresetId,
-    remote_id: Option<&str>,
-    now: i64,
+    remote: Option<(&str, i64)>,
 ) -> Result<(), PresetDbError> {
+    let (remote_id, published) = remote.unzip();
+    // updated_at bleibt absichtlich: Herkunft ist keine Aenderung des Presets.
     let n = tx
         .prepare_cached(
-            "UPDATE presets SET remote_id = ?2,
-               remote_published_at = CASE WHEN ?2 IS NULL THEN NULL ELSE ?3 END
+            "UPDATE presets SET remote_id = ?2, remote_published_at = ?3
              WHERE id = ?1 AND origin IN ('own', 'yaml')",
         )?
-        .execute(params![id.0, remote_id, now])?;
+        .execute(params![id.0, remote_id, published])?;
     if n == 0 {
         return Err(PresetDbError::NotFound);
     }

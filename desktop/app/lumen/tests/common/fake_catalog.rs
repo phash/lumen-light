@@ -39,8 +39,8 @@ pub enum Call {
     DeletePreset(PresetId, u64),
     /// N9: (Server-ID, req); der ganze Auftrag in `marketplace_added()`.
     AddMarketplacePreset(String, u64),
-    /// N9: (Preset, Server-ID, req).
-    SetPresetRemote(PresetId, Option<String>, u64),
+    /// N9: (Preset, (Server-ID, publishedAt ms), req).
+    SetPresetRemote(PresetId, Option<(String, i64)>, u64),
     RemoveImages(Vec<ImageId>, u64),
     DismissCard(CardId),
     ImportFolder(PathBuf),
@@ -486,8 +486,8 @@ impl CatalogPort for FakeCatalog {
         self.rec(Call::AddMarketplacePreset(remote_id, req));
         !self.lock().writer_gone
     }
-    fn set_preset_remote(&self, id: PresetId, remote_id: Option<String>, req: u64) -> bool {
-        self.rec(Call::SetPresetRemote(id, remote_id, req));
+    fn set_preset_remote(&self, id: PresetId, remote: Option<(String, i64)>, req: u64) -> bool {
+        self.rec(Call::SetPresetRemote(id, remote, req));
         !self.lock().writer_gone
     }
     fn remove_images(&self, ids: Vec<ImageId>, req: u64) {

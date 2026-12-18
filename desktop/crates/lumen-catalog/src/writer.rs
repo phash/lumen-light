@@ -75,7 +75,7 @@ use std::time::Duration;
 
 use lumen_core::edit_state::ImageEditState;
 use lumen_core::library::meta::ImageMetaPatch;
-use lumen_core::presets::{PresetBody, default_presets, validate_preset_name};
+use lumen_core::presets::{PresetBody, default_presets};
 use lumen_core::profile_groups::GroupSet;
 use lumen_core::util::natural::natural_key;
 use lumen_sidecar::DiskState;
@@ -95,9 +95,7 @@ use crate::ids::{FolderId, ImageId, ImportId, JobId, VolumeId};
 use crate::import::{self, BeginError, ImportStart, MetaOutcome, NewRow, RowsOut};
 use crate::jobs::{JobSummary, Jobs, MetaItem};
 use crate::pending::{self, ReconcileReason, Scope};
-use crate::presets::{
-    self, AddOutcome, MarketplacePreset, PresetDbError, PresetId, PresetOrigin, PresetRow,
-};
+use crate::presets::{self, MarketplacePreset, PresetDbError, PresetId, PresetOrigin, PresetRow};
 use crate::reader::ReaderCmd;
 use crate::reconcile::{self, Apply, DirInfo, ReconcileReq};
 use crate::schema::{flag_sql, label_sql};
@@ -151,7 +149,7 @@ pub(crate) enum CatalogCmd {
     /// N9: Server-ID eines eigenen Presets setzen/loeschen.
     SetPresetRemote {
         id: PresetId,
-        remote_id: Option<String>,
+        remote: Option<(String, i64)>,
         req: u64,
     },
     LoadEdit {
@@ -746,13 +744,19 @@ impl Writer {
                 }
             }
             CatalogCmd::AddMarketplacePreset { dl, req } => {
-                let result = self.add_marketplace_preset(&dl);
+                // Eine BEGIN-IMMEDIATE-Transaktion je Anlage (M7.4):
+                // Dublettenpruefung und Einfuegen ohne Luecke.
+                let result = self
+                    .preset_write_with(TransactionBehavior::Immediate, |c| {
+                        presets::add_marketplace(c, &dl, now_ms())
+                    })
+                    .map_err(|e| e.text().to_owned());
                 self.sink
                     .send(CatalogEvent::MarketplacePresetAdded { req, result });
             }
-            CatalogCmd::SetPresetRemote { id, remote_id, req } => {
+            CatalogCmd::SetPresetRemote { id, remote, req } => {
                 let r = self.preset_write(|c| {
-                    presets::set_remote(c, id, remote_id.as_deref(), now_ms())?;
+                    presets::set_remote(c, id, remote.as_ref().map(|(r, t)| (r.as_str(), *t)))?;
                     Ok(id)
                 });
                 self.preset_answer(req, r, |preset| CatalogEvent::PresetChanged { req, preset });
@@ -1309,6 +1313,16 @@ impl Writer {
         &mut self,
         op: impl FnOnce(&Connection) -> Result<T, PresetDbError>,
     ) -> Result<T, PresetDbError> {
+        self.preset_write_with(TransactionBehavior::Deferred, op)
+    }
+
+    /// Wie `preset_write`, mit waehlbarem Transaktionsbeginn (N9:
+    /// `Immediate` fuer die Marketplace-Anlage).
+    fn preset_write_with<T>(
+        &mut self,
+        behavior: TransactionBehavior,
+        op: impl FnOnce(&Connection) -> Result<T, PresetDbError>,
+    ) -> Result<T, PresetDbError> {
         if self.corrupt.load(Ordering::SeqCst) {
             return Err(PresetDbError::Db(CORRUPT_TEXT.to_owned()));
         }
@@ -1321,39 +1335,13 @@ impl Writer {
             return Err(PresetDbError::Db(self.not_open_text()));
         };
         let run = || -> Result<T, PresetDbError> {
-            let tx = conn.unchecked_transaction()?;
+            let tx = rusqlite::Transaction::new_unchecked(conn, behavior)?;
             check_fault(fault)?;
             let t = op(&tx)?;
             tx.commit()?;
             Ok(t)
         };
         run()
-    }
-
-    /// Marketplace-Preset anlegen (N9, M7.4): eine `BEGIN IMMEDIATE`-
-    /// Transaktion je Anlage (Dublettenpruefung und Einfuegen ohne Luecke).
-    /// Fehlertext: Namenspruefung bzw. `PresetDbError::text`.
-    fn add_marketplace_preset(&mut self, dl: &MarketplacePreset) -> Result<AddOutcome, String> {
-        validate_preset_name(&dl.name).map_err(|e| e.to_string())?;
-        if self.corrupt.load(Ordering::SeqCst) {
-            return Err(CORRUPT_TEXT.to_owned());
-        }
-        let fault = if self.conn.is_some() {
-            self.fault.take()
-        } else {
-            None
-        };
-        let Some(conn) = &self.conn else {
-            return Err(self.not_open_text());
-        };
-        let run = || -> Result<AddOutcome, PresetDbError> {
-            let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-            check_fault(fault)?;
-            let o = presets::add_marketplace(&tx, dl, now_ms())?;
-            tx.commit()?;
-            Ok(o)
-        };
-        run().map_err(|e| e.text().to_owned())
     }
 
     /// Antwort mit der geschriebenen Zeile bzw. `PresetFailed`.
