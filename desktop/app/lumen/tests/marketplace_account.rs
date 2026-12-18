@@ -9,7 +9,9 @@ use common::library::{Aufbau, L, bibliothek_mit};
 use egui::{Key, Modifiers};
 use lumen::strings;
 use lumen::ui::ids;
-use lumen_catalog::{PresetBodyState, PresetId, PresetOrigin, PresetRow, RemoteInfo};
+use lumen_catalog::{
+    CatalogEvent, PresetBodyState, PresetDbError, PresetId, PresetOrigin, PresetRow, RemoteInfo,
+};
 use lumen_core::adjustments::Adjustments;
 use lumen_core::editor::keys::cmd;
 use lumen_core::presets::PresetBody;
@@ -221,10 +223,9 @@ fn login_zeigt_name_oder_angemeldet_nie_email() {
     assert!(!m.l.gibt(ids::ACCOUNT_LOGIN));
     assert!(m.l.gibt(ids::ACCOUNT_LOGIN_CANCEL));
     // Fertig angemeldet, Profil ohne Handle (Token-Claim waere die E-Mail).
+    // `finish_login` holt das Profil selbst: kein zweiter Auftrag (Review T13).
     m.push(angemeldet(None, true));
-    let profile = m.zahl(|r| *r == NetRequest::Profile);
-    assert_eq!(profile, 2, "nach dem Anmelden Profil holen");
-    m.antworte_profil(None);
+    assert_eq!(m.zahl(|r| *r == NetRequest::Profile), 1);
     assert_eq!(m.l.text(ids::ACCOUNT_NAME), strings::ACCOUNT_LOGGED_IN);
     assert!(!m.l.hat_text("manuel@local.test"));
     assert!(!m.l.gibt(ids::ACCOUNT_NOT_PERSISTENT));
@@ -246,13 +247,17 @@ fn login_zeigt_name_oder_angemeldet_nie_email() {
 }
 
 #[test]
-fn profil_ohne_zustandswechsel_heisst_angemeldet() {
-    // Gespeicherte Anmeldung, Profil ohne Handle: `lumen-net` meldet keinen
-    // neuen Stand, das Profil allein zeigt die Anmeldung.
+fn nur_login_state_bestimmt_den_stand() {
+    // Gespeicherte Anmeldung ohne Handle: `lumen-net` meldet nach dem Profil
+    // immer den Stand (Review T13); das Profil allein raet nichts.
     let mut m = app();
     m.offen(Vec::new());
     m.antworte_profil(None);
+    assert!(!m.l.gibt(ids::ACCOUNT_NAME), "Profil allein ist kein Stand");
+    assert!(m.l.gibt(ids::ACCOUNT_LOGIN));
+    m.push(angemeldet(None, false));
     assert_eq!(m.l.text(ids::ACCOUNT_NAME), strings::ACCOUNT_LOGGED_IN);
+    assert!(m.l.gibt(ids::ACCOUNT_NOT_PERSISTENT));
     assert_eq!(m.zahl(|r| *r == NetRequest::MyPublished), 1);
 }
 
@@ -361,6 +366,15 @@ fn zurueckziehen_fehler_bleibt_in_der_liste() {
     m.l.klick_id(&ids::my_published_withdraw_confirm(uuid(1)));
     m.laufen(2);
     let request_id = m.id_von(|r| *r == NetRequest::Withdraw(uuid(1)));
+    // Abgleich der eigenen Liste schon angefragt; danach keine weitere Liste.
+    let listen = |m: &M| {
+        m.l.fake
+            .calls()
+            .iter()
+            .filter(|c| matches!(c, Call::ListPresets(_)))
+            .count()
+    };
+    let vorher = listen(&m);
     m.push(NetEvent::Withdrawn {
         request_id,
         id: uuid(1),
@@ -371,13 +385,7 @@ fn zurueckziehen_fehler_bleibt_in_der_liste() {
         m.l.text(ids::MARKETPLACE_NOTICE),
         strings::MARKETPLACE_UNREACHABLE
     );
-    assert!(
-        !m.l.fake
-            .calls()
-            .iter()
-            .any(|c| matches!(c, Call::ListPresets(_))),
-        "ohne Erfolg nichts am Katalog"
-    );
+    assert_eq!(listen(&m), vorher, "ohne Erfolg nichts am Katalog");
 }
 
 #[test]
@@ -482,31 +490,157 @@ fn login_stand_kommt_auch_bei_geschlossenem_bereich() {
 }
 
 #[test]
-fn angemeldet_bei_geschlossenem_bereich_holt_handle_beim_oeffnen() {
+fn angemeldet_bei_geschlossenem_bereich_laedt_liste_beim_oeffnen() {
     let mut m = app();
     m.offen(Vec::new());
     m.push(abgemeldet(None));
     m.l.klick_id(ids::VIEW_LIBRARY);
     m.laufen(2);
-    // Anmeldung ueber den Befehl, Bereich zu: kein Profil, keine Liste.
+    // Anmeldung ueber den Befehl, Bereich zu: kein Profil, keine Liste
+    // (den Handle bringt der LoginState aus `finish_login`).
     m.l.app().dispatch(cmd::ACCOUNT_LOGIN);
     m.laufen(2);
     assert_eq!(m.zahl(|r| *r == NetRequest::Login), 1);
-    m.push(angemeldet(None, true));
+    m.push(angemeldet(Some("lichtmaler"), true));
     assert_eq!(m.zahl(|r| *r == NetRequest::Profile), 1);
     assert_eq!(m.zahl(|r| *r == NetRequest::MyPublished), 0);
-    // Oeffnen: nach `Meta` Handle und eigene Liste.
+    // Oeffnen: eigene Liste, kein zweites Profil.
     m.offen(Vec::new());
-    assert_eq!(m.zahl(|r| *r == NetRequest::Profile), 2);
+    assert_eq!(m.zahl(|r| *r == NetRequest::Profile), 1);
     assert_eq!(m.zahl(|r| *r == NetRequest::MyPublished), 1);
-    m.antworte_profil(Some("lichtmaler"));
     assert_eq!(m.l.text(ids::ACCOUNT_NAME), "lichtmaler");
-    // Erneut oeffnen: Profil nicht noch einmal.
+    // Erneut oeffnen: Liste neu (Abgleich), Profil nicht.
     m.l.klick_id(ids::VIEW_LIBRARY);
     m.laufen(2);
     m.offen(Vec::new());
-    assert_eq!(m.zahl(|r| *r == NetRequest::Profile), 2);
+    assert_eq!(m.zahl(|r| *r == NetRequest::Profile), 1);
     assert_eq!(m.zahl(|r| *r == NetRequest::MyPublished), 2);
+}
+
+/// Alle `set_preset_remote`-Aufrufe (Preset, neuer Wert).
+fn entkoppelt(m: &M) -> Vec<(PresetId, Option<(String, i64)>)> {
+    m.l.fake
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            Call::SetPresetRemote(id, remote, _) => Some((id, remote)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn zurueckgezogen_bei_geschlossenem_bereich_abgleich_beim_oeffnen() {
+    // Review T13 (Important): Bereich zu zwischen Bestaetigen und
+    // `Withdrawn` -> `cancel_all` verwirft die Antwort. Der Abgleich nach
+    // der naechsten eigenen Liste loescht die Verknuepfung trotzdem.
+    let mut m = app();
+    m.offen_angemeldet(Vec::new());
+    m.antworte_eigene(vec![eigenes(1, "public"), eigenes(3, "hidden")]);
+    // Abgleich der ersten Liste: alles noch veroeffentlicht.
+    m.l.antworte_presets(vec![
+        zeile(7, PresetOrigin::Own, Some(uuid(1))),
+        zeile(5, PresetOrigin::Own, Some(uuid(3))),
+    ]);
+    assert!(entkoppelt(&m).is_empty());
+    m.l.klick_id(&ids::my_published_withdraw(uuid(1)));
+    m.laufen(2);
+    m.l.klick_id(&ids::my_published_withdraw_confirm(uuid(1)));
+    m.laufen(2);
+    let request_id = m.id_von(|r| *r == NetRequest::Withdraw(uuid(1)));
+    m.l.klick_id(ids::VIEW_LIBRARY);
+    m.laufen(2);
+    // Antwort kommt nach dem Schliessen: verworfen.
+    m.push(NetEvent::Withdrawn {
+        request_id,
+        id: uuid(1),
+        result: Ok(()),
+    });
+    assert!(entkoppelt(&m).is_empty());
+    m.l.klick_id(ids::MARKETPLACE_OPEN);
+    m.laufen(2);
+    assert_eq!(m.zahl(|r| *r == NetRequest::MyPublished), 2);
+    m.antworte_eigene(vec![eigenes(3, "hidden")]);
+    m.l.antworte_presets(vec![
+        zeile(7, PresetOrigin::Own, Some(uuid(1))),
+        zeile(8, PresetOrigin::Marketplace, Some(uuid(1))),
+        zeile(5, PresetOrigin::Own, Some(uuid(3))),
+        zeile(9, PresetOrigin::Own, None),
+    ]);
+    assert_eq!(entkoppelt(&m), vec![(PresetId(7), None)]);
+}
+
+#[test]
+fn im_web_zurueckgezogen_wird_abgeglichen() {
+    let mut m = app();
+    m.offen_angemeldet(Vec::new());
+    m.antworte_eigene(vec![eigenes(3, "public")]);
+    m.l.antworte_presets(vec![
+        zeile(7, PresetOrigin::Own, Some(uuid(1))),
+        zeile(4, PresetOrigin::Yaml, Some(uuid(2))),
+        zeile(8, PresetOrigin::Marketplace, Some(uuid(1))),
+        zeile(5, PresetOrigin::Own, Some(uuid(3))),
+    ]);
+    assert_eq!(
+        entkoppelt(&m),
+        vec![(PresetId(7), None), (PresetId(4), None)]
+    );
+}
+
+#[test]
+fn eigene_liste_fehler_kein_abgleich() {
+    let mut m = app();
+    m.offen_angemeldet(Vec::new());
+    let request_id = m.id_von(|r| *r == NetRequest::MyPublished);
+    m.push(NetEvent::MyPublished {
+        request_id,
+        result: Err(NetError::Offline),
+    });
+    assert!(
+        !m.l.fake
+            .calls()
+            .iter()
+            .any(|c| matches!(c, Call::ListPresets(_))),
+        "ohne vollstaendige Liste kein Abgleich"
+    );
+}
+
+#[test]
+fn entkoppeln_fehler_wird_gezeigt() {
+    // Review T13 Minor 3: `PresetFailed` zu `set_preset_remote` nicht still
+    // verwerfen; fremde Fehler-Antworten zeigen kein falsches Banner.
+    let mut m = app();
+    m.offen_angemeldet(Vec::new());
+    m.antworte_eigene(Vec::new());
+    m.l.antworte_presets(vec![zeile(7, PresetOrigin::Own, Some(uuid(1)))]);
+    let req =
+        m.l.fake
+            .calls()
+            .into_iter()
+            .find_map(|c| match c {
+                Call::SetPresetRemote(_, _, req) => Some(req),
+                _ => None,
+            })
+            .expect("set_preset_remote");
+    m.l.fake.push(CatalogEvent::PresetFailed {
+        req,
+        err: PresetDbError::Db("Platte voll".into()),
+    });
+    m.laufen(2);
+    assert_eq!(
+        m.l.text(ids::MARKETPLACE_NOTICE),
+        PresetDbError::Db("Platte voll".into()).text()
+    );
+    // Unbekannte Nummer: nichts.
+    m.l.klick_id(ids::MARKETPLACE_NOTICE_CLOSE);
+    m.laufen(2);
+    m.l.fake.push(CatalogEvent::PresetFailed {
+        req: 987_654,
+        err: PresetDbError::Busy,
+    });
+    m.laufen(2);
+    assert!(!m.l.gibt(ids::MARKETPLACE_NOTICE));
+    assert!(!m.l.gibt(ids::EDITOR_ERROR));
 }
 
 #[test]

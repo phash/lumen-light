@@ -503,16 +503,15 @@ fn report(ui: &mut Ui, s: &State, p: &PresetSummary, out: &mut Vec<MktAction>) {
         return;
     }
     ui.add_space(12.0);
-    let Some(r) = a.report().filter(|r| r.id == p.id) else {
-        let b = ui.small_button(strings::MARKETPLACE_REPORT);
-        a11y::set_test_id(ui.ctx(), b.id, ids::MARKETPLACE_REPORT);
-        if b.clicked() {
-            out.push(MktAction::Account(AccountAction::OpenReport(p.id)));
-        }
-        return;
-    };
+    let offen = a.report().filter(|r| r.id == p.id);
     let b = ui.small_button(strings::MARKETPLACE_REPORT);
     a11y::set_test_id(ui.ctx(), b.id, ids::MARKETPLACE_REPORT);
+    if b.clicked() && offen.is_none() {
+        out.push(MktAction::Account(AccountAction::OpenReport(p.id)));
+    }
+    let Some(r) = offen else {
+        return;
+    };
     let sending = r.req.is_some();
     let aktuell = r
         .reason

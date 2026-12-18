@@ -4966,6 +4966,8 @@ impl<R: Renderer> LumenApp<R> {
                 self.relist_presets();
             }
             CatalogEvent::PresetChanged { req, preset } => {
+                // N9 Task 13: Verknuepfung geloescht (Abgleich/Zurueckziehen).
+                self.marketplace.on_preset_changed(req);
                 let Some(w) = self.take_preset_write(req) else {
                     return;
                 };
@@ -5003,7 +5005,7 @@ impl<R: Renderer> LumenApp<R> {
             }
             CatalogEvent::PresetFailed { req, err } => {
                 self.on_batch_preset_failed(req, err.text().to_owned());
-                self.marketplace.on_presets_failed(req);
+                self.marketplace.on_presets_failed(req, &err);
                 if let Some((r, _, _)) = self.suggest_req
                     && r == req
                 {

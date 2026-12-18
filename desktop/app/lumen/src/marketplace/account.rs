@@ -6,17 +6,22 @@
 //! - Anmelden/Abmelden kommen als Befehle (`builtin.account.*`) und laufen
 //!   auch bei geschlossenem Bereich im naechsten `logic()`.
 //! - Den gespeicherten Stand (Schluesselbund) fragt der Bereich einmal nach
-//!   `Meta` mit `NetRequest::Profile` ab. Ohne Anmeldung kein Netz, der Thread
-//!   meldet nur den Stand. Bei gespeicherter Anmeldung ohne Handle meldet
-//!   `lumen-net` keinen neuen Stand: dann zeigt das Profil allein die
-//!   Anmeldung (`persistent` bleibt, bis `LoginState` etwas anderes sagt).
+//!   `Meta` mit `NetRequest::Profile` ab. Ohne Anmeldung kein Netz; der
+//!   Thread meldet danach immer den Stand. Nur `LoginState` bestimmt den
+//!   Stand; den Handle nach einer Browser-Anmeldung holt `finish_login`.
 //! - Nie E-Mail oder Token-Claims: angezeigt wird nur der Handle aus dem
 //!   Profil, sonst „Angemeldet“.
 //! - Zurueckziehen fragt nach (endgueltig); nach 204 verschwindet das Preset
 //!   aus beiden Listen und die lokale `remote_id` am eigenen Preset wird
 //!   ueber den Katalog geloescht (Liste lesen, dann `set_preset_remote`).
+//! - Abgleich (Review T13): nach jeder erfolgreichen eigenen Liste (Server
+//!   liefert `public` + `hidden` vollstaendig, ohne Seiten) verliert jedes
+//!   eigene Preset (`own`/`yaml`) mit Server-ID, die nicht in der Liste
+//!   steht, seine Verknuepfung. Faengt verworfene `Withdrawn`-Antworten
+//!   (Bereich zu), Zurueckziehen ohne Katalog und im Web ab.
+//!   Marketplace-Kopien bleiben unberuehrt.
 
-use lumen_catalog::{PresetOrigin, PresetRow};
+use lumen_catalog::{PresetDbError, PresetOrigin, PresetRow};
 use lumen_net::wire::OwnPreset;
 use lumen_net::{AccountNotice, AccountState, NetError, NetEvent, NetRequest};
 use uuid::Uuid;
@@ -54,13 +59,29 @@ pub struct Report {
     pub req: Option<u64>,
 }
 
+/// Welche eigenen Presets ihre Server-ID verlieren.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Unlink {
+    /// Genau diese Server-ID (eben zurueckgezogen).
+    Only(String),
+    /// Jede Server-ID ausser diesen (vollstaendige eigene Liste).
+    NotIn(Vec<String>),
+}
+
+impl Unlink {
+    fn matches(&self, remote: &str) -> bool {
+        match self {
+            Unlink::Only(r) => r == remote,
+            Unlink::NotIn(ids) => !ids.iter().any(|i| i == remote),
+        }
+    }
+}
+
 /// Konto-Zustand des Bereichs.
 pub struct Account {
     state: AccountState,
-    /// Stand schon bekannt (`LoginState` oder Profil gesehen).
+    /// Stand schon bekannt (`LoginState` gesehen).
     known: bool,
-    /// Profil dieser Anmeldung schon geholt (Handle bekannt oder keiner).
-    profile_done: bool,
     pending: Vec<AccountCmd>,
     profile_req: Option<u64>,
     my_req: Option<u64>,
@@ -70,8 +91,10 @@ pub struct Account {
     /// „Endgültig zurückziehen“ steht fuer dieses Preset.
     confirm: Option<Uuid>,
     withdraw_req: Option<(u64, Uuid)>,
-    /// Katalog-Liste angefragt, um die `remote_id` zu loeschen.
-    unlink: Vec<(u64, String)>,
+    /// Katalog-Listen fuer Zurueckziehen bzw. Abgleich.
+    unlink: Vec<(u64, Unlink)>,
+    /// Laufende `set_preset_remote(.., None, req)`.
+    remote_reqs: Vec<u64>,
     report: Option<Report>,
 }
 
@@ -80,7 +103,6 @@ impl Default for Account {
         Account {
             state: AccountState::LoggedOut,
             known: false,
-            profile_done: false,
             pending: Vec::new(),
             profile_req: None,
             my_req: None,
@@ -89,6 +111,7 @@ impl Default for Account {
             confirm: None,
             withdraw_req: None,
             unlink: Vec::new(),
+            remote_reqs: Vec::new(),
             report: None,
         }
     }
@@ -152,7 +175,7 @@ impl Account {
 
     /// Abgemeldet bzw. Anmeldung laeuft: alles Konto-Gebundene weg.
     fn forget_account_data(&mut self) {
-        self.profile_done = false;
+        self.profile_req = None;
         self.my_req = None;
         self.my_list = None;
         self.my_error = None;
@@ -215,10 +238,7 @@ impl<T> MarketplaceState<T> {
                 self.account.profile_req = Some(net.send(NetRequest::Profile));
             }
         } else if self.account.logged_in() {
-            // Angemeldet, waehrend der Bereich zu war: Handle nachholen.
-            if !self.account.profile_done && self.account.profile_req.is_none() {
-                self.account.profile_req = Some(net.send(NetRequest::Profile));
-            }
+            // Neu laden = auch neu abgleichen.
             self.request_my_list(net);
         }
     }
@@ -294,33 +314,13 @@ impl<T> MarketplaceState<T> {
     ) -> Option<NetEvent> {
         match e {
             NetEvent::LoginState { state, notice } => self.on_login_state(state, notice, net),
-            NetEvent::Profile { request_id, result }
+            NetEvent::Profile { request_id, .. }
                 if self.account.profile_req == Some(request_id) =>
             {
+                // Den Stand meldet `lumen-net` vorher als `LoginState`.
                 self.account.profile_req = None;
-                // Waehrend einer Browser-Anmeldung zaehlt nur `LoginState`.
-                if let Ok(p) = result
-                    && !matches!(self.account.state, AccountState::LoggingIn)
-                {
-                    // Profil ok = angemeldet (gespeicherte Anmeldung ohne
-                    // Handle meldet `lumen-net` nicht als neuen Stand).
-                    let persistent = match self.account.state {
-                        AccountState::LoggedIn { persistent, .. } => persistent,
-                        _ => true,
-                    };
-                    let war = self.account.logged_in();
-                    self.account.known = true;
-                    self.account.profile_done = true;
-                    self.account.state = AccountState::LoggedIn {
-                        display_name: p.handle,
-                        persistent,
-                    };
-                    if !war {
-                        self.request_my_list(net);
-                    }
-                }
-                // Fehler: Stand bleibt unbekannt, `Meta` fragt beim naechsten
-                // Oeffnen neu; `NotLoggedIn` kam schon als `LoginState`.
+                // Fehler (Netz): Stand bleibt unbekannt, das naechste
+                // Oeffnen fragt neu.
             }
             NetEvent::MyPublished { request_id, result }
                 if self.account.my_req == Some(request_id) =>
@@ -328,6 +328,7 @@ impl<T> MarketplaceState<T> {
                 self.account.my_req = None;
                 match result {
                     Ok(list) => {
+                        self.reconcile(&list, catalog, next_req);
                         self.account.my_list = Some(list);
                         self.account.my_error = None;
                     }
@@ -402,18 +403,10 @@ impl<T> MarketplaceState<T> {
             });
         }
         match &self.account.state {
-            AccountState::LoggedIn { display_name, .. } => {
-                if display_name.is_some() {
-                    self.account.profile_done = true;
-                }
+            AccountState::LoggedIn { .. } => {
+                // Frisch angemeldet: eigene Liste laden (den Handle hat
+                // `finish_login` schon geholt, er steht im Stand).
                 if !war {
-                    // Frisch angemeldet: Handle holen (der Thread holt ihn
-                    // nicht selbst), eigene Liste laden. Ein noch offenes
-                    // Profil von vor der Anmeldung endet mit `NotLoggedIn`
-                    // und wird ersetzt (seine Antwort zaehlt nicht mehr).
-                    if display_name.is_none() && self.is_open() {
-                        self.account.profile_req = Some(net.send(NetRequest::Profile));
-                    }
                     self.request_my_list(net);
                 }
             }
@@ -441,12 +434,32 @@ impl<T> MarketplaceState<T> {
         if let Some(c) = catalog {
             let req = next_req();
             c.list_presets(req);
-            self.account.unlink.push((req, id.to_string()));
+            self.account
+                .unlink
+                .push((req, Unlink::Only(id.to_string())));
         }
     }
 
-    /// `CatalogEvent::PresetsListed`: zu einem Zurueckziehen gehoerig ->
-    /// `remote_id` an eigenen Presets mit dieser Server-ID loeschen.
+    /// Abgleich nach vollstaendiger eigener Liste: Katalog lesen, dann
+    /// Verknuepfungen ohne Gegenstueck auf dem Server loeschen.
+    fn reconcile(
+        &mut self,
+        list: &[OwnPreset],
+        catalog: Option<&dyn CatalogPort>,
+        next_req: &mut dyn FnMut() -> u64,
+    ) {
+        let Some(c) = catalog else {
+            return;
+        };
+        let req = next_req();
+        c.list_presets(req);
+        let ids = list.iter().map(|p| p.id.to_string()).collect();
+        self.account.unlink.push((req, Unlink::NotIn(ids)));
+    }
+
+    /// `CatalogEvent::PresetsListed`: zu Zurueckziehen bzw. Abgleich
+    /// gehoerig -> `remote_id` an eigenen Presets loeschen (nie an
+    /// Marketplace-Kopien).
     pub fn on_presets_listed(
         &mut self,
         req: u64,
@@ -457,21 +470,40 @@ impl<T> MarketplaceState<T> {
         let Some(i) = self.account.unlink.iter().position(|(r, _)| *r == req) else {
             return;
         };
-        let (_, remote) = self.account.unlink.remove(i);
+        let (_, wahl) = self.account.unlink.remove(i);
         let Some(c) = catalog else {
             return;
         };
         for p in presets {
             let eigen = matches!(p.origin, PresetOrigin::Own | PresetOrigin::Yaml);
-            if eigen && p.remote.as_ref().is_some_and(|r| r.id == remote) {
-                c.set_preset_remote(p.id, None, next_req());
+            if eigen && p.remote.as_ref().is_some_and(|r| wahl.matches(&r.id)) {
+                let r = next_req();
+                if c.set_preset_remote(p.id, None, r) {
+                    self.account.remote_reqs.push(r);
+                }
             }
         }
     }
 
-    /// `CatalogEvent::PresetFailed` fuer die Liste eines Zurueckziehens.
-    pub fn on_presets_failed(&mut self, req: u64) {
+    /// `CatalogEvent::PresetChanged` zu einem `set_preset_remote`: erledigt.
+    pub fn on_preset_changed(&mut self, req: u64) {
+        self.account.remote_reqs.retain(|r| *r != req);
+    }
+
+    /// `CatalogEvent::PresetFailed`: Liste eines Abgleichs verwerfen bzw.
+    /// gescheitertes Loeschen der Verknuepfung zeigen (`NotFound` = Preset
+    /// inzwischen geloescht, nichts zu tun).
+    pub fn on_presets_failed(&mut self, req: u64, err: &PresetDbError) {
         self.account.unlink.retain(|(r, _)| *r != req);
+        if let Some(i) = self.account.remote_reqs.iter().position(|r| *r == req) {
+            self.account.remote_reqs.remove(i);
+            if *err != PresetDbError::NotFound {
+                self.notice = Some(Notice {
+                    text: err.text().to_owned(),
+                    error: true,
+                });
+            }
+        }
     }
 }
 

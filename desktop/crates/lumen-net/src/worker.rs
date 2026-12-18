@@ -63,7 +63,8 @@ pub enum NetRequest {
     CancelLogin,
     /// Abmelden: lokal loeschen, bei Keycloak widerrufen.
     Logout,
-    /// Eigenes Profil (Handle). Ohne Anmeldung kein Netz, nur [`NetEvent::LoginState`].
+    /// Eigenes Profil (Handle). Bei Erfolg und ohne Anmeldung kommt vor der Antwort immer
+    /// [`NetEvent::LoginState`]; ohne Anmeldung kein Netz.
     Profile,
     /// Handle setzen (`PATCH /api/v1/me/profile`).
     SetHandle(String),
@@ -387,7 +388,12 @@ impl Worker {
             NetRequest::Profile => {
                 let result = self.account.with_auth(client, emit, fetch_profile);
                 match &result {
-                    Ok(p) => self.account.set_display_name(p.handle.clone(), emit),
+                    // Stand immer melden, auch wenn der Name gleich bleibt (gespeicherte
+                    // Anmeldung ohne Handle: sonst erfuhr die App nie davon, Review T13).
+                    Ok(p) => {
+                        self.account.set_display_name(p.handle.clone(), &mut |_| {});
+                        self.account.announce(emit);
+                    }
                     Err(NetError::NotLoggedIn) => self.account.announce(emit),
                     Err(_) => {}
                 }

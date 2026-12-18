@@ -55,6 +55,8 @@ struct Kc {
     refresh_400_proxy: AtomicBool,
     /// Widerruf antwortet 500.
     revoke_scheitert: AtomicBool,
+    /// Profil ohne Handle (`handle: null`).
+    ohne_handle: AtomicBool,
 }
 
 impl Kc {
@@ -110,6 +112,12 @@ impl Kc {
                 } else {
                     Antwort::bytes(200, "text/plain", b"")
                 }
+            }
+            ("GET", "/api/v1/me/profile") if self.ohne_handle.load(Ordering::SeqCst) => {
+                konto(Antwort::json(
+                    200,
+                    r#"{"id":"0b6d4c9e-1111-4222-8333-944455556666","handle":null,"bio":null}"#,
+                ))
             }
             ("GET", "/api/v1/me/profile") => konto(Antwort::json(
                 200,
@@ -933,6 +941,48 @@ fn gespeicherte_anmeldung_ohne_netz_beim_start() {
         ))
     );
     assert_eq!(a.kc.refreshes.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn profil_meldet_immer_den_anmeldestand_auch_ohne_handle() {
+    // Gespeicherte Anmeldung (Schluesselbund), Profil ohne Handle: der Name
+    // aendert sich nicht (None -> None), der Stand kommt trotzdem (Review T13).
+    let slot = FakeSlot::da();
+    *slot.inhalt.lock().expect("lock") = Some("altes-refresh".into());
+    let mut a = aufbau_mit(Modus::Folgen, slot);
+    *a.kc.refresh.lock().expect("lock") = Some("altes-refresh".into());
+    a.kc.ohne_handle.store(true, Ordering::SeqCst);
+    a.net.send(NetRequest::Profile);
+    let e = bis(&mut a.net, |e| {
+        e.iter().any(|e| matches!(e, NetEvent::Profile { .. }))
+    });
+    assert!(e.iter().any(|e| matches!(
+        e,
+        NetEvent::Profile {
+            result: Ok(p),
+            ..
+        } if p.handle.is_none()
+    )));
+    assert_eq!(
+        letzter_zustand(&e),
+        Some((
+            AccountState::LoggedIn {
+                display_name: None,
+                persistent: true,
+            },
+            None
+        ))
+    );
+    // Stand kommt vor der Profil-Antwort (die App sieht ihn zuerst).
+    let stand = e
+        .iter()
+        .position(|e| matches!(e, NetEvent::LoginState { .. }))
+        .expect("Stand");
+    let profil = e
+        .iter()
+        .position(|e| matches!(e, NetEvent::Profile { .. }))
+        .expect("Profil");
+    assert!(stand < profil);
 }
 
 #[test]
