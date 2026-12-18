@@ -199,8 +199,8 @@ fn pruefe_002(conn: &Connection) {
 
 #[test]
 fn migration_001_nach_002_leer_und_befuellt() {
-    assert_eq!(KNOWN_VERSION, 2);
-    assert_eq!(MIGRATIONS.len(), 2);
+    assert_eq!(KNOWN_VERSION, 3);
+    assert_eq!(MIGRATIONS.len(), 3);
     assert_eq!(MIGRATIONS[1].0, 2);
 
     // Leer.
@@ -212,7 +212,7 @@ fn migration_001_nach_002_leer_und_befuellt() {
     let b = info.backup.clone().unwrap();
     assert_eq!(b, paths.backups().join("catalog-v1-20261206-120001.sqlite"));
     assert!(b.exists());
-    assert_eq!(user_version(&conn), 2);
+    assert_eq!(user_version(&conn), KNOWN_VERSION);
     pruefe_002(&conn);
     drop(conn);
     let alt = Connection::open(&b).unwrap();
@@ -244,7 +244,7 @@ fn migration_001_nach_002_leer_und_befuellt() {
     let (conn, info) = open_db(&paths, T0 + 2_000).unwrap();
     assert_eq!(info.migrated_from, Some(1));
     assert!(info.backup.unwrap().exists());
-    assert_eq!(user_version(&conn), 2);
+    assert_eq!(user_version(&conn), KNOWN_VERSION);
     assert_eq!(n6_inhalt(&conn), vorher);
     let presets: i64 = conn
         .query_row("SELECT count(*) FROM presets", [], |r| r.get(0))

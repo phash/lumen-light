@@ -29,7 +29,7 @@ use crate::import::Target;
 use crate::jobs::{JobKind, Jobs};
 use crate::own_writes::OwnWrites;
 use crate::pending::ReconcileReason;
-use crate::presets::{PresetId, PresetOrigin};
+use crate::presets::{MarketplacePreset, PresetId, PresetOrigin};
 use crate::query::LibraryQuery;
 use crate::reader::{Reader, ReaderCmd};
 use crate::sidecar_sync::SidecarTask;
@@ -294,6 +294,23 @@ impl Catalog {
     /// `PresetFailed`; `false` wie `create_preset`.
     pub fn delete_preset(&self, id: PresetId, req: u64) -> bool {
         self.send(CatalogCmd::DeletePreset { id, req })
+    }
+
+    /// Preset aus dem Marketplace anlegen (N9, M7.4) →
+    /// `MarketplacePresetAdded` (`Added` bzw. `AlreadyPresent` bei gleicher
+    /// Server-ID); `false` wie `create_preset`.
+    pub fn add_marketplace_preset(&self, dl: MarketplacePreset, req: u64) -> bool {
+        self.send(CatalogCmd::AddMarketplacePreset {
+            dl: Box::new(dl),
+            req,
+        })
+    }
+
+    /// Server-ID eines eigenen Presets (`own`/`yaml`) setzen bzw. mit `None`
+    /// loeschen (N9) → `PresetChanged` bzw. `PresetFailed` (`NotFound` auch
+    /// bei anderer Herkunft); `false` wie `create_preset`.
+    pub fn set_preset_remote(&self, id: PresetId, remote_id: Option<String>, req: u64) -> bool {
+        self.send(CatalogCmd::SetPresetRemote { id, remote_id, req })
     }
 
     /// Nur aus dem Katalog (O2 = a) → `MetaDone`, `ImagesRemoved`, `Folders`.

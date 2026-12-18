@@ -24,6 +24,8 @@
 //! N7 Task 4: Bearbeitung lesen auf dem Lese-Thread in `edits`.
 //! N7 Task 10: Migration 002, lokale Presets mit Default-Seeding in
 //! `presets`, Edit-Revisionen (`edits::upsert`/`replace_unchecked`).
+//! N9 Task 11: Migration 003, Herkunft von Marketplace-Presets
+//! (`presets::add_marketplace`/`set_remote`).
 
 use std::path::PathBuf;
 
@@ -70,7 +72,10 @@ pub use jobs::{JobKind, JobProgress, JobSummary, MAX_JOB_ERRORS};
 pub use lumen_raw::Notify;
 pub use own_writes::OwnWrites;
 pub use pending::ReconcileReason;
-pub use presets::{PresetBodyState, PresetDbError, PresetId, PresetOrigin, PresetRow};
+pub use presets::{
+    AddOutcome, MarketplacePreset, PresetBodyState, PresetDbError, PresetId, PresetOrigin,
+    PresetRow, RemoteInfo,
+};
 pub use thumbs::{RenderedThumb, ThumbCache, ThumbKind, ThumbReader, ThumbScope};
 pub use volumes::{VolumeInfo, VolumeKind, VolumeSource, VolumeStatus};
 pub use watch::WatchStats;

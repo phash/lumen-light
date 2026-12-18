@@ -17,12 +17,17 @@
 //!   behaelt `builtin_key`; `seed_defaults` legt nur Defaults mit
 //!   `version_added > presets.defaults_version` an, die weder in `presets`
 //!   noch im Tombstone stehen.
+//! - N9: `add_marketplace` (Server-ID je `origin = 'marketplace'` hoechstens
+//!   einmal, Name „<name> (n)“ mit erster freier Zahl) und `set_remote`
+//!   (eigene veroeffentlichte Fassung); Herkunft in `PresetRow::remote`.
 
 use std::cmp::Ordering;
 
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 
-use lumen_core::presets::{DefaultPresets, PresetBody, validate_body, validate_preset_name};
+use lumen_core::presets::{
+    DefaultPresets, MAX_PRESET_NAME_CHARS, PresetBody, validate_body, validate_preset_name,
+};
 use lumen_core::util::natural::natural_cmp;
 
 use crate::DISK_FULL_TEXT;
@@ -95,6 +100,8 @@ pub struct PresetRow {
     pub body: PresetBodyState,
     pub created_at: i64,
     pub updated_at: i64,
+    /// Herkunft auf dem Server (N9), `None` ohne `remote_id`.
+    pub remote: Option<RemoteInfo>,
 }
 
 /// Fehler der Preset-Befehle (Ruling Preflight C-K16).
@@ -160,42 +167,90 @@ fn body_state(text: String, body_version: i64) -> PresetBodyState {
     }
 }
 
-type RawRow = (i64, String, String, i64, String, Option<String>, i64, i64);
+/// Herkunft auf dem Server (N9): heruntergeladenes Marketplace-Preset oder
+/// eigene veroeffentlichte Fassung (`origin` `own`/`yaml`, nur `id` und
+/// `published_at_ms`). `None` = keine `remote_id`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteInfo {
+    /// Server-ID (`remote_id`, UUID-Text).
+    pub id: String,
+    pub genre: Option<String>,
+    pub description: Option<String>,
+    /// Anzeigename des Autors.
+    pub author: Option<String>,
+    /// Veroeffentlichung, ms UTC (`remote_published_at`).
+    pub published_at_ms: Option<i64>,
+    /// Anlage aus dem Marketplace, ms UTC (`downloaded_at`).
+    pub downloaded_at_ms: Option<i64>,
+}
+
+/// Rohdaten einer Zeile vor dem Einordnen des Bodys.
+struct RawRow {
+    id: i64,
+    name: String,
+    body: String,
+    body_version: i64,
+    origin: String,
+    builtin_key: Option<String>,
+    created_at: i64,
+    updated_at: i64,
+    remote_id: Option<String>,
+    genre: Option<String>,
+    description: Option<String>,
+    author: Option<String>,
+    remote_published_at: Option<i64>,
+    downloaded_at: Option<i64>,
+}
 
 fn row_from(r: RawRow) -> rusqlite::Result<PresetRow> {
-    let (id, name, body, body_version, origin, builtin_key, created_at, updated_at) = r;
-    let origin = PresetOrigin::from_sql(&origin).ok_or_else(|| {
+    let origin = PresetOrigin::from_sql(&r.origin).ok_or_else(|| {
         rusqlite::Error::FromSqlConversionFailure(
             4,
             rusqlite::types::Type::Text,
-            format!("unbekannte Herkunft {origin}").into(),
+            format!("unbekannte Herkunft {}", r.origin).into(),
         )
     })?;
+    let remote = r.remote_id.map(|id| RemoteInfo {
+        id,
+        genre: r.genre,
+        description: r.description,
+        author: r.author,
+        published_at_ms: r.remote_published_at,
+        downloaded_at_ms: r.downloaded_at,
+    });
     Ok(PresetRow {
-        id: PresetId(id),
-        name,
+        id: PresetId(r.id),
+        name: r.name,
         origin,
-        builtin_key,
-        body: body_state(body, body_version),
-        created_at,
-        updated_at,
+        builtin_key: r.builtin_key,
+        body: body_state(r.body, r.body_version),
+        created_at: r.created_at,
+        updated_at: r.updated_at,
+        remote,
     })
 }
 
 const SELECT: &str = "SELECT id, name, body, body_version, origin, builtin_key, created_at,
-                        updated_at FROM presets";
+                        updated_at, remote_id, genre, description, author,
+                        remote_published_at, downloaded_at FROM presets";
 
 fn read_raw(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawRow> {
-    Ok((
-        r.get(0)?,
-        r.get(1)?,
-        r.get(2)?,
-        r.get(3)?,
-        r.get(4)?,
-        r.get(5)?,
-        r.get(6)?,
-        r.get(7)?,
-    ))
+    Ok(RawRow {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        body: r.get(2)?,
+        body_version: r.get(3)?,
+        origin: r.get(4)?,
+        builtin_key: r.get(5)?,
+        created_at: r.get(6)?,
+        updated_at: r.get(7)?,
+        remote_id: r.get(8)?,
+        genre: r.get(9)?,
+        description: r.get(10)?,
+        author: r.get(11)?,
+        remote_published_at: r.get(12)?,
+        downloaded_at: r.get(13)?,
+    })
 }
 
 /// Alle Presets, sortiert nach `natural_cmp`, Gleichstand nach `id`.
@@ -319,6 +374,118 @@ pub fn delete(tx: &Connection, id: PresetId, now: i64) -> Result<(), PresetDbErr
             Ok(())
         }
     }
+}
+
+/// Heruntergeladenes Marketplace-Preset (N9), aus dem Wire-Format der App
+/// in einfache Werte umgesetzt (der Katalog kennt kein Netz).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MarketplacePreset {
+    /// Server-ID.
+    pub remote_id: String,
+    pub name: String,
+    pub genre: Option<String>,
+    pub description: Option<String>,
+    /// Anzeigename des Autors.
+    pub author: Option<String>,
+    /// `publishedAt` als ms UTC.
+    pub published_at_ms: Option<i64>,
+    /// `schemaVersion` des Bodys; groesser als `BODY_VERSION` = `Newer`.
+    pub schema_version: u32,
+    /// Body unveraendert wie vom Server (nichts still verworfen).
+    pub body: serde_json::Value,
+}
+
+/// Ergebnis von `add_marketplace`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AddOutcome {
+    /// Neu angelegt unter `name` (ggf. mit Zusatz „ (n)“).
+    Added { id: PresetId, name: String },
+    /// Dieselbe Server-ID gibt es schon (M7.4): nichts angelegt.
+    AlreadyPresent { id: PresetId },
+}
+
+/// Erster freier Name: `name`, sonst „<name> (2)“, „<name> (3)“ … (M7.4);
+/// der Stamm wird so gekuerzt, dass der Name hoechstens
+/// `MAX_PRESET_NAME_CHARS` Zeichen hat.
+fn free_marketplace_name(conn: &Connection, name: &str) -> rusqlite::Result<String> {
+    if !name_taken(conn, name)? {
+        return Ok(name.to_owned());
+    }
+    let mut n = 2u32;
+    loop {
+        let zusatz = format!(" ({n})");
+        let platz = MAX_PRESET_NAME_CHARS.saturating_sub(zusatz.chars().count());
+        let stamm: String = name.chars().take(platz).collect();
+        let kandidat = format!("{}{zusatz}", stamm.trim_end());
+        if !name_taken(conn, &kandidat)? {
+            return Ok(kandidat);
+        }
+        n += 1;
+    }
+}
+
+/// Marketplace-Preset anlegen (N9, M7.4), in der Transaktion des Aufrufers
+/// (der Writer oeffnet sie mit `BEGIN IMMEDIATE`): gleiche Server-ID bei
+/// `origin = 'marketplace'` = `AlreadyPresent`, sonst neu mit erstem freiem
+/// Namen. Der Body bleibt unveraendert, `body_version` = `schema_version`;
+/// Lesen ordnet ihn als `Ok`/`Damaged`/`Newer` ein. Ungueltiger Name =
+/// `Db` mit dem Pruefungstext.
+pub fn add_marketplace(
+    tx: &Connection,
+    dl: &MarketplacePreset,
+    now: i64,
+) -> Result<AddOutcome, PresetDbError> {
+    let vorhanden: Option<i64> = tx
+        .prepare_cached("SELECT id FROM presets WHERE origin = 'marketplace' AND remote_id = ?1")?
+        .query_row([&dl.remote_id], |r| r.get(0))
+        .optional()?;
+    if let Some(id) = vorhanden {
+        return Ok(AddOutcome::AlreadyPresent { id: PresetId(id) });
+    }
+    let name = validate_preset_name(&dl.name).map_err(|e| PresetDbError::Db(e.to_string()))?;
+    let name = free_marketplace_name(tx, &name)?;
+    tx.prepare_cached(
+        "INSERT INTO presets (name, body, body_version, origin, remote_id, genre, description,
+           author, remote_published_at, downloaded_at, created_at, updated_at)
+         VALUES (?1, ?2, ?3, 'marketplace', ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?9)",
+    )?
+    .execute(params![
+        name,
+        dl.body.to_string(),
+        i64::from(dl.schema_version),
+        dl.remote_id,
+        dl.genre,
+        dl.description,
+        dl.author,
+        dl.published_at_ms,
+        now
+    ])?;
+    Ok(AddOutcome::Added {
+        id: PresetId(tx.last_insert_rowid()),
+        name,
+    })
+}
+
+/// Server-ID eines eigenen Presets (`origin` `own`/`yaml`) setzen
+/// (veroeffentlicht, `remote_published_at` = `now`) bzw. loeschen
+/// (zurueckgezogen). Andere Herkunft oder fehlendes Preset = `NotFound`.
+pub fn set_remote(
+    tx: &Connection,
+    id: PresetId,
+    remote_id: Option<&str>,
+    now: i64,
+) -> Result<(), PresetDbError> {
+    let n = tx
+        .prepare_cached(
+            "UPDATE presets SET remote_id = ?2,
+               remote_published_at = CASE WHEN ?2 IS NULL THEN NULL ELSE ?3 END
+             WHERE id = ?1 AND origin IN ('own', 'yaml')",
+        )?
+        .execute(params![id.0, remote_id, now])?;
+    if n == 0 {
+        return Err(PresetDbError::NotFound);
+    }
+    Ok(())
 }
 
 /// Erster freier Name: `name`, sonst „<name> (Lumen)“, „<name> (Lumen 2)“ …

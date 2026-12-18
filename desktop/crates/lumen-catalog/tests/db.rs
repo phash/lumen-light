@@ -154,8 +154,8 @@ fn neuer_katalog_schema_snapshot() {
         .collect();
     insta::assert_snapshot!(zeilen.join("\n"));
 
-    assert_eq!(KNOWN_VERSION, 2);
-    assert_eq!(user_version(&conn), 2);
+    assert_eq!(KNOWN_VERSION, 3);
+    assert_eq!(user_version(&conn), 3);
     let app: i32 = conn
         .pragma_query_value(None, "application_id", |r| r.get(0))
         .unwrap();
@@ -221,12 +221,18 @@ fn neuere_version_nie_geoeffnet() {
     leere_sqlite(
         &paths.catalog(),
         APPLICATION_ID,
-        3,
+        KNOWN_VERSION + 1,
         "CREATE TABLE catalog_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
     );
     let vorher = sha(&paths.catalog());
     let err = open_db(&paths, T0).unwrap_err();
-    assert_eq!(err, OpenError::Newer { found: 3, known: 2 });
+    assert_eq!(
+        err,
+        OpenError::Newer {
+            found: KNOWN_VERSION + 1,
+            known: KNOWN_VERSION
+        }
+    );
     assert_eq!(sha(&paths.catalog()), vorher);
     let wal = paths.data_dir.join("catalog.sqlite-wal");
     assert!(!wal.exists(), "keine -wal-Datei neu");
@@ -502,7 +508,7 @@ fn taegliche_sicherung_beim_beenden() {
     close(neu(&paths), &paths, T0);
     assert_eq!(
         sicherungen(&paths),
-        vec![paths.backups().join("catalog-v2-20261206-120000.sqlite")]
+        vec![paths.backups().join("catalog-v3-20261206-120000.sqlite")]
     );
     let sicherung = Connection::open(&sicherungen(&paths)[0]).unwrap();
     assert_eq!(meta(&sicherung, "clean_shutdown").unwrap(), "1");
@@ -520,7 +526,7 @@ fn taegliche_sicherung_beim_beenden() {
     }
     assert_eq!(
         latest_backup(&paths).unwrap(),
-        paths.backups().join("catalog-v2-20261210-160000.sqlite")
+        paths.backups().join("catalog-v3-20261210-160000.sqlite")
     );
 }
 

@@ -75,7 +75,7 @@ use std::time::Duration;
 
 use lumen_core::edit_state::ImageEditState;
 use lumen_core::library::meta::ImageMetaPatch;
-use lumen_core::presets::{PresetBody, default_presets};
+use lumen_core::presets::{PresetBody, default_presets, validate_preset_name};
 use lumen_core::profile_groups::GroupSet;
 use lumen_core::util::natural::natural_key;
 use lumen_sidecar::DiskState;
@@ -95,7 +95,9 @@ use crate::ids::{FolderId, ImageId, ImportId, JobId, VolumeId};
 use crate::import::{self, BeginError, ImportStart, MetaOutcome, NewRow, RowsOut};
 use crate::jobs::{JobSummary, Jobs, MetaItem};
 use crate::pending::{self, ReconcileReason, Scope};
-use crate::presets::{self, PresetDbError, PresetId, PresetOrigin, PresetRow};
+use crate::presets::{
+    self, AddOutcome, MarketplacePreset, PresetDbError, PresetId, PresetOrigin, PresetRow,
+};
 use crate::reader::ReaderCmd;
 use crate::reconcile::{self, Apply, DirInfo, ReconcileReq};
 use crate::schema::{flag_sql, label_sql};
@@ -139,6 +141,17 @@ pub(crate) enum CatalogCmd {
     },
     DeletePreset {
         id: PresetId,
+        req: u64,
+    },
+    /// N9: Preset aus dem Marketplace anlegen (M7.4).
+    AddMarketplacePreset {
+        dl: Box<MarketplacePreset>,
+        req: u64,
+    },
+    /// N9: Server-ID eines eigenen Presets setzen/loeschen.
+    SetPresetRemote {
+        id: PresetId,
+        remote_id: Option<String>,
         req: u64,
     },
     LoadEdit {
@@ -732,6 +745,18 @@ impl Writer {
                     Err(err) => self.sink.send(CatalogEvent::PresetFailed { req, err }),
                 }
             }
+            CatalogCmd::AddMarketplacePreset { dl, req } => {
+                let result = self.add_marketplace_preset(&dl);
+                self.sink
+                    .send(CatalogEvent::MarketplacePresetAdded { req, result });
+            }
+            CatalogCmd::SetPresetRemote { id, remote_id, req } => {
+                let r = self.preset_write(|c| {
+                    presets::set_remote(c, id, remote_id.as_deref(), now_ms())?;
+                    Ok(id)
+                });
+                self.preset_answer(req, r, |preset| CatalogEvent::PresetChanged { req, preset });
+            }
             CatalogCmd::LoadEdit { id, req } => self.load_edit(id, req),
             CatalogCmd::RemoveImages { ids, req } => {
                 let ids = dedupe(ids);
@@ -1303,6 +1328,32 @@ impl Writer {
             Ok(t)
         };
         run()
+    }
+
+    /// Marketplace-Preset anlegen (N9, M7.4): eine `BEGIN IMMEDIATE`-
+    /// Transaktion je Anlage (Dublettenpruefung und Einfuegen ohne Luecke).
+    /// Fehlertext: Namenspruefung bzw. `PresetDbError::text`.
+    fn add_marketplace_preset(&mut self, dl: &MarketplacePreset) -> Result<AddOutcome, String> {
+        validate_preset_name(&dl.name).map_err(|e| e.to_string())?;
+        if self.corrupt.load(Ordering::SeqCst) {
+            return Err(CORRUPT_TEXT.to_owned());
+        }
+        let fault = if self.conn.is_some() {
+            self.fault.take()
+        } else {
+            None
+        };
+        let Some(conn) = &self.conn else {
+            return Err(self.not_open_text());
+        };
+        let run = || -> Result<AddOutcome, PresetDbError> {
+            let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            check_fault(fault)?;
+            let o = presets::add_marketplace(&tx, dl, now_ms())?;
+            tx.commit()?;
+            Ok(o)
+        };
+        run().map_err(|e| e.text().to_owned())
     }
 
     /// Antwort mit der geschriebenen Zeile bzw. `PresetFailed`.

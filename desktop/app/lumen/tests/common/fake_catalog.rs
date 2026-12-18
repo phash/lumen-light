@@ -11,8 +11,8 @@ use lumen::catalog_bridge::CatalogPort;
 use lumen_catalog::query::LibraryQuery;
 use lumen_catalog::xmp::LabelLang;
 use lumen_catalog::{
-    CardId, CardImportPlan, CatalogEvent, EditVersion, FolderId, ImageId, JobId, OwnWrites,
-    PresetId, PresetOrigin, ReconcileReason, RenderedThumb, ThumbScope,
+    CardId, CardImportPlan, CatalogEvent, EditVersion, FolderId, ImageId, JobId, MarketplacePreset,
+    OwnWrites, PresetId, PresetOrigin, ReconcileReason, RenderedThumb, ThumbScope,
 };
 use lumen_core::edit_state::ImageEditState;
 use lumen_core::library::meta::ImageMetaPatch;
@@ -37,6 +37,10 @@ pub enum Call {
     CreatePreset(String, PresetOrigin, u64),
     ReplacePresetBody(PresetId, u64),
     DeletePreset(PresetId, u64),
+    /// N9: (Server-ID, req); der ganze Auftrag in `marketplace_added()`.
+    AddMarketplacePreset(String, u64),
+    /// N9: (Preset, Server-ID, req).
+    SetPresetRemote(PresetId, Option<String>, u64),
     RemoveImages(Vec<ImageId>, u64),
     DismissCard(CardId),
     ImportFolder(PathBuf),
@@ -127,6 +131,8 @@ struct Inner {
     /// (Preset, Body).
     created_presets: Vec<(String, PresetBody)>,
     replaced_presets: Vec<(PresetId, PresetBody)>,
+    /// N9: alle `add_marketplace_preset`-Auftraege.
+    marketplace_added: Vec<MarketplacePreset>,
     /// N7 Task 13: Writer beendet, Preset- und Batch-Auftraege werden
     /// nicht angenommen (`false`, keine Antwort).
     writer_gone: bool,
@@ -182,6 +188,7 @@ impl FakeCatalog {
                 written_versions: Vec::new(),
                 created_presets: Vec::new(),
                 replaced_presets: Vec::new(),
+                marketplace_added: Vec::new(),
                 writer_gone: false,
                 edits: HashMap::new(),
                 echo_images_changed: false,
@@ -282,6 +289,11 @@ impl FakeCatalog {
     /// Alle `create_preset` als (Name, Body) (N7 Task 12).
     pub fn created_presets(&self) -> Vec<(String, PresetBody)> {
         self.lock().created_presets.clone()
+    }
+
+    /// Alle `add_marketplace_preset`-Auftraege (N9).
+    pub fn marketplace_added(&self) -> Vec<MarketplacePreset> {
+        self.lock().marketplace_added.clone()
     }
 
     /// Alle `replace_preset_body` als (Preset, Body) (N7 Task 12).
@@ -466,6 +478,16 @@ impl CatalogPort for FakeCatalog {
     }
     fn delete_preset(&self, id: PresetId, req: u64) -> bool {
         self.rec(Call::DeletePreset(id, req));
+        !self.lock().writer_gone
+    }
+    fn add_marketplace_preset(&self, dl: MarketplacePreset, req: u64) -> bool {
+        let remote_id = dl.remote_id.clone();
+        self.lock().marketplace_added.push(dl);
+        self.rec(Call::AddMarketplacePreset(remote_id, req));
+        !self.lock().writer_gone
+    }
+    fn set_preset_remote(&self, id: PresetId, remote_id: Option<String>, req: u64) -> bool {
+        self.rec(Call::SetPresetRemote(id, remote_id, req));
         !self.lock().writer_gone
     }
     fn remove_images(&self, ids: Vec<ImageId>, req: u64) {
