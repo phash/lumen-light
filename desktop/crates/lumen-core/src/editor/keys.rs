@@ -655,6 +655,7 @@ const fn scoped(
 }
 
 const COND_ESC: &str = "Menü, Dialog oder Pipette schließen";
+const COND_GLOBAL_ESC: &str = "Dialog oder Seitenfenster schließen";
 const COND_RESET: &str = "Einzeltaste, mit bearbeitbarem Bild";
 const COND_BYPASS: &str = "Einzeltaste, gedrückt halten; Loslassen ist nie gesperrt";
 const COND_OPEN: &str = "immer außer Texteingabe und Dialog";
@@ -1217,6 +1218,19 @@ pub const BINDINGS: &[Binding] = &[
         true,
         true,
         COND_SHARPNESS,
+    ),
+    // N9: Esc in Ansichten nur mit globalen Tasten (Marketplace: Detail
+    // schliessen ueber den Esc-Stapel). In Editor und Bibliothek greifen
+    // vorher deren eigene Esc-Zeilen mit demselben Befehl.
+    scoped(
+        ScopeSet::GLOBAL,
+        Chord::plain(EdKey::Escape),
+        Trigger::Press,
+        cmd::ESCAPE,
+        Need::Always,
+        false,
+        false,
+        COND_GLOBAL_ESC,
     ),
 ];
 

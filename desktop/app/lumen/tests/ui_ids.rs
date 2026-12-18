@@ -394,6 +394,8 @@ const MARKETPLACE: &[&str] = &[
     ids::MARKETPLACE_RETRY,
     ids::MARKETPLACE_TOO_OLD,
     ids::MARKETPLACE_NOTICE,
+    // Review Runde 1: `meldung_schliessen_hat_eigenes_label`.
+    ids::MARKETPLACE_NOTICE_CLOSE,
     ids::MARKETPLACE_NEWER,
 ];
 

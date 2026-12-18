@@ -95,8 +95,8 @@ use crate::lifecycle::{
 };
 use crate::loader::{Loader, LoaderEvent};
 use crate::loupe::{FakeLoupeOpen, LoupeOpenPort, LoupeOpener, LoupePrep, LoupeView};
-use crate::marketplace::MarketplaceState;
 use crate::marketplace::previews::Previews;
+use crate::marketplace::{MarketplaceState, MktAction};
 use crate::net_bridge::NetPort;
 use crate::open_ui::{dialog_start_dir, drop_hint_visible, first_openable};
 use crate::params::params_for_state;
@@ -1554,8 +1554,12 @@ impl<R: Renderer> LumenApp<R> {
                     .preset_dialog
                     .as_mut()
                     .is_some_and(PresetDialog::close_panel);
-                if !preset && let Some(id) = self.library.confirm_delete() {
-                    self.on_tile_action(TileAction::CancelRemove(id));
+                if !preset {
+                    if let Some(id) = self.library.confirm_delete() {
+                        self.on_tile_action(TileAction::CancelRemove(id));
+                    } else if self.view == MainView::Marketplace {
+                        self.marketplace.push_action(MktAction::CloseDetail);
+                    }
                 }
             }
             EscStep::LeaveZoom => self.loupe_reqs.push(crate::loupe::LoupeReq::Action(
@@ -1620,6 +1624,10 @@ impl<R: Renderer> LumenApp<R> {
             panel_open: (library
                 && overlay == Overlay::None
                 && self.library.confirm_delete().is_some())
+                // Marketplace: Esc schliesst das Detail (Review Task 12).
+                || (self.view == MainView::Marketplace
+                    && overlay == Overlay::None
+                    && self.marketplace.detail().is_some())
                 || self
                     .preset_dialog
                     .as_ref()
@@ -2336,10 +2344,14 @@ impl<R: Renderer> LumenApp<R> {
                 .on_net_event(e, catalog, &mut next_req, net);
         }
         self.marketplace.tick(net, catalog);
-        let n = self.marketplace.previews.upload_frame(|id, w, h, rgba| {
-            let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba);
-            ctx.load_texture(format!("lumen-mkt-{id}"), img, egui::TextureOptions::LINEAR)
-        });
+        let n = self
+            .marketplace
+            .previews
+            .upload_frame(|(id, size), w, h, rgba| {
+                let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba);
+                let name = format!("lumen-mkt-{id}-{size:?}");
+                ctx.load_texture(name, img, egui::TextureOptions::LINEAR)
+            });
         // `lumen-net` weckt nicht: solange Antworten ausstehen, nachsehen.
         if n > 0 {
             ctx.request_repaint();

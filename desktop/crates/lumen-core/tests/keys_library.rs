@@ -955,3 +955,15 @@ fn ziffernblock_ohne_numlock_wie_pfeile() {
     assert_eq!(EdKey::Home.label_de(), "Pos1");
     assert_eq!(EdKey::End.label_de(), "Ende");
 }
+
+#[test]
+fn esc_in_globaler_ansicht() {
+    // N9 Marketplace (Scope Global): Esc laeuft ueber den Esc-Stapel.
+    let c = KeyContext {
+        view: Scope::Global,
+        ..KeyContext::default()
+    };
+    assert_eq!(key_action(&plain(EdKey::Escape), &c), Some(cmd::ESCAPE));
+    // Andere Bibliotheks-/Editor-Tasten ruhen dort.
+    assert_eq!(key_action(&plain(EdKey::Num1), &c), None);
+}

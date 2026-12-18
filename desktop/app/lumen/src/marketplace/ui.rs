@@ -11,7 +11,7 @@ use lumen_core::profile_groups::{GroupKey, groups};
 use lumen_net::Sort;
 use lumen_net::wire::PresetSummary;
 
-use super::previews::Slot;
+use super::previews::{PreviewSize, Slot};
 use super::state::{GENRES, MarketplaceState, MktAction, Phase, date_text, genre_label};
 use crate::ui::{a11y, ids};
 use crate::{strings, theme};
@@ -125,11 +125,10 @@ fn notices(ui: &mut Ui, s: &State, out: &mut Vec<MktAction>) {
             let r = ui.label(RichText::new(&n.text).color(farbe));
             a11y::set_test_id(ui.ctx(), r.id, ids::MARKETPLACE_NOTICE);
             a11y::set_live(ui.ctx(), r.id, egui::accesskit::Live::Polite);
-            if ui
-                .small_button(strings::MARKETPLACE_DETAIL_CLOSE)
-                .on_hover_text(strings::MARKETPLACE_NOTICE_CLOSE)
-                .clicked()
-            {
+            // Eigenes Label: „Schließen“ allein waere neben dem Detail doppelt.
+            let b = ui.small_button(strings::MARKETPLACE_NOTICE_CLOSE);
+            a11y::set_test_id(ui.ctx(), b.id, ids::MARKETPLACE_NOTICE_CLOSE);
+            if b.clicked() {
                 out.push(MktAction::DismissNotice);
             }
         });
@@ -174,12 +173,19 @@ fn grid(ui: &mut Ui, s: &State, out: &mut Vec<MktAction>) {
         .id_salt("lumen-mkt-scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            let mut sichtbar = Vec::new();
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(12.0, 12.0);
                 for p in s.items() {
-                    card(ui, s, p, out);
+                    if card(ui, s, p, out) {
+                        sichtbar.push(p.id);
+                    }
                 }
             });
+            // Nur Aenderungen melden: `logic()` holt Vorschauen sichtbarer Karten.
+            if sichtbar != s.visible() {
+                out.push(MktAction::Visible(sichtbar));
+            }
             ui.add_space(12.0);
             if s.next_cursor().is_some() {
                 let text = if s.loading_more() {
@@ -196,8 +202,10 @@ fn grid(ui: &mut Ui, s: &State, out: &mut Vec<MktAction>) {
         });
 }
 
-fn card(ui: &mut Ui, s: &State, p: &PresetSummary, out: &mut Vec<MktAction>) {
+/// Zeichnet eine Karte; `true` = sichtbar.
+fn card(ui: &mut Ui, s: &State, p: &PresetSummary, out: &mut Vec<MktAction>) -> bool {
     let (rect, _) = ui.allocate_exact_size(vec2(CARD_W, CARD_IMG_H + CARD_TEXT_H), Sense::hover());
+    let sichtbar = ui.is_rect_visible(rect);
     let id = Id::unique(("lumen-mkt-card", p.id));
     let r = ui.interact(rect, id, Sense::click());
     r.widget_info(|| WidgetInfo::labeled(Role::Button, true, &p.name));
@@ -206,7 +214,7 @@ fn card(ui: &mut Ui, s: &State, p: &PresetSummary, out: &mut Vec<MktAction>) {
     ui.ctx()
         .accesskit_node_builder(id, |n| n.set_selected(gewaehlt));
     let bild = Rect::from_min_size(rect.min, vec2(CARD_W, CARD_IMG_H));
-    paint_preview(ui, s, p, bild);
+    paint_preview(ui, s, p, bild, PreviewSize::Card);
     let painter = ui.painter();
     if gewaehlt || r.has_focus() || r.hovered() {
         painter.rect_stroke(
@@ -237,13 +245,19 @@ fn card(ui: &mut Ui, s: &State, p: &PresetSummary, out: &mut Vec<MktAction>) {
     if r.clicked() {
         out.push(MktAction::OpenDetail(p.id));
     }
+    sichtbar
 }
 
-/// Vorschaubild eingepasst in `area` (Seitenverhaeltnis bleibt), sonst Platzhalter.
-fn paint_preview(ui: &Ui, s: &State, p: &PresetSummary, area: Rect) {
+/// Vorschaubild eingepasst in `area` (Seitenverhaeltnis bleibt), sonst
+/// Platzhalter. Das Detail zeigt bis zum grossen Bild die Karten-Vorschau.
+fn paint_preview(ui: &Ui, s: &State, p: &PresetSummary, area: Rect, size: PreviewSize) {
     let painter = ui.painter();
     painter.rect_filled(area, 4.0, theme::STONE_900);
-    match s.previews.get(p.id) {
+    let mut slot = s.previews.get((p.id, size));
+    if size == PreviewSize::Detail && !matches!(slot, Some(Slot::Ready { .. })) {
+        slot = s.previews.get((p.id, PreviewSize::Card)).or(slot);
+    }
+    match slot {
         Some(Slot::Ready { tex, w, h }) => {
             let sw = area.width() / *w as f32;
             let sh = area.height() / *h as f32;
@@ -285,7 +299,7 @@ fn detail(ui: &mut Ui, s: &State, p: &PresetSummary, can_download: bool, out: &m
             });
             let w = ui.available_width();
             let (bild, _) = ui.allocate_exact_size(vec2(w, w * 2.0 / 3.0), Sense::hover());
-            paint_preview(ui, s, p, bild);
+            paint_preview(ui, s, p, bild, PreviewSize::Detail);
             ui.add_space(6.0);
             if let Some(g) = &p.genre {
                 ui.label(RichText::new(genre_label(g)).color(theme::AMBER_300));

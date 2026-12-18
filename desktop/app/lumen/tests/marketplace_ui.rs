@@ -462,3 +462,147 @@ fn ohne_netz_kein_marketplace() {
     l.laufen(1);
     assert_eq!(l.a().view(), View::Library);
 }
+
+// ----- Review Task 12, Runde 1 -----
+
+/// JPEG mit 800 x 533 (Server-Vorschauen sind bis 1600 px gross).
+fn gross_jpeg() -> Vec<u8> {
+    let img = image::RgbImage::from_fn(800, 533, |x, y| {
+        image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+    });
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::Jpeg).unwrap();
+    out.into_inner()
+}
+
+/// Beantwortet Vorschau-Anfragen, bis keine neuen mehr kommen; liefert die
+/// Zahl der Anfragen je Preset.
+fn vorschauen_bedienen(m: &mut M, bytes: &[u8]) -> std::collections::HashMap<Uuid, usize> {
+    let mut beantwortet = std::collections::HashSet::new();
+    let mut ruhig = 0;
+    for _ in 0..400 {
+        m.laufen(1);
+        let neu: Vec<(u64, Uuid)> = m
+            .net
+            .sent()
+            .into_iter()
+            .filter_map(|(r, q)| match q {
+                NetRequest::Preview { id, .. } if !beantwortet.contains(&r) => Some((r, id)),
+                _ => None,
+            })
+            .collect();
+        if neu.is_empty() {
+            ruhig += 1;
+            if ruhig > 20 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            continue;
+        }
+        ruhig = 0;
+        for (r, id) in neu {
+            beantwortet.insert(r);
+            m.net.push(NetEvent::Preview {
+                request_id: r,
+                id,
+                result: Ok(bytes.to_vec()),
+            });
+        }
+    }
+    let mut zahl = std::collections::HashMap::new();
+    for (_, q) in m.net.sent() {
+        if let NetRequest::Preview { id, .. } = q {
+            *zahl.entry(id).or_insert(0) += 1;
+        }
+    }
+    zahl
+}
+
+#[test]
+fn viele_presets_keine_endlosen_vorschauen() {
+    let mut m = app();
+    let items: Vec<PresetSummary> = (1..=48).map(|n| summary(n, 1)).collect();
+    m.mit_liste(items, None);
+    let jpeg = gross_jpeg();
+    let zahl = vorschauen_bedienen(&mut m, &jpeg);
+    assert!(!zahl.is_empty(), "sichtbare Karten holen Vorschauen");
+    for (id, n) in &zahl {
+        assert_eq!(*n, 1, "Vorschau {id} {n}-mal angefragt");
+    }
+    assert!(!m.l.a().marketplace().busy(), "nichts mehr ausstehend");
+    // Ruhe: weitere Frames senden nichts.
+    let vorher = m.net.sent().len();
+    m.laufen(10);
+    assert_eq!(m.net.sent().len(), vorher);
+}
+
+#[test]
+fn verlassen_gibt_vorschau_texturen_frei() {
+    let mut m = app();
+    m.mit_liste(vec![summary(1, 1), summary(2, 1)], None);
+    let jpeg = gross_jpeg();
+    vorschauen_bedienen(&mut m, &jpeg);
+    assert!(m.l.a().marketplace().previews.bytes() > 0);
+    m.l.klick_id(ids::VIEW_LIBRARY);
+    m.laufen(2);
+    assert_eq!(m.l.a().marketplace().previews.bytes(), 0);
+}
+
+#[test]
+fn esc_schliesst_detail() {
+    let mut m = app();
+    let p = summary(1, 1);
+    m.mit_liste(vec![p.clone()], None);
+    m.l.klick_id(&ids::marketplace_card(p.id));
+    m.laufen(2);
+    assert!(m.l.gibt(ids::MARKETPLACE_DETAIL));
+    m.l.taste(egui::Key::Escape, egui::Modifiers::NONE);
+    m.laufen(2);
+    assert!(
+        !m.l.gibt(ids::MARKETPLACE_DETAIL),
+        "Esc schliesst das Detail"
+    );
+    assert_eq!(m.l.a().view(), View::Marketplace);
+}
+
+#[test]
+fn verlassen_waehrend_anlegen_haengt_nicht() {
+    let mut m = app();
+    let p = summary(1, 1);
+    m.mit_liste(vec![p.clone()], None);
+    let _req = m.herunterladen(&p);
+    assert!(
+        m.l.a().marketplace().downloading(),
+        "Katalog-Antwort steht aus"
+    );
+    // Antwort des Katalogs geht verloren; Bereich verlassen und zurueck.
+    m.l.klick_id(ids::VIEW_LIBRARY);
+    m.laufen(2);
+    m.oeffnen();
+    assert!(!m.l.a().marketplace().downloading());
+    assert!(by_label_enabled(&m, ids::MARKETPLACE_DOWNLOAD));
+}
+
+fn by_label_enabled(m: &M, id: &str) -> bool {
+    use egui_kittest::kittest::NodeT;
+    !common::by_test_id(&m.l.h, id)
+        .accesskit_node()
+        .is_disabled()
+}
+
+#[test]
+fn meldung_schliessen_hat_eigenes_label() {
+    let mut m = app();
+    let p = summary(1, 1);
+    m.mit_liste(vec![p.clone()], None);
+    let req = m.herunterladen(&p);
+    m.l.fake.push(CatalogEvent::MarketplacePresetAdded {
+        req,
+        result: Ok(AddOutcome::AlreadyPresent { id: PresetId(1) }),
+    });
+    m.laufen(2);
+    assert_eq!(m.l.text(ids::MARKETPLACE_NOTICE_CLOSE), "Meldung schließen");
+    m.l.klick_id(ids::MARKETPLACE_NOTICE_CLOSE);
+    m.laufen(2);
+    assert!(!m.l.gibt(ids::MARKETPLACE_NOTICE));
+}

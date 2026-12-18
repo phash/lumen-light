@@ -408,6 +408,8 @@ test_ids! {
     MARKETPLACE_TOO_OLD = "marketplace-too-old";
     /// Meldung nach dem Herunterladen („Schon in deinen Presets.“ …).
     MARKETPLACE_NOTICE = "marketplace-notice";
+    /// „Meldung schließen“ neben `marketplace-notice`.
+    MARKETPLACE_NOTICE_CLOSE = "marketplace-notice-close";
     /// „Mit einer neueren Lumen-Version erstellt.“ im Detail.
     MARKETPLACE_NEWER = "marketplace-newer";
 }

@@ -6,14 +6,14 @@
 //! alte App (`NetError::TooOld`) liest trotzdem, Veroeffentlichen bleibt aus
 //! (`publish_allowed`). Schliessen bricht alle Auftraege ab (`cancel_all`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use lumen_catalog::{AddOutcome, MarketplacePreset, PresetId};
 use lumen_net::wire::{PresetDownload, PresetSummary};
 use lumen_net::{NetError, NetEvent, NetRequest, Sort};
 use uuid::Uuid;
 
-use super::previews::Previews;
+use super::previews::{PreviewKey, PreviewSize, Previews};
 use crate::catalog_bridge::CatalogPort;
 use crate::net_bridge::NetPort;
 use crate::strings;
@@ -77,6 +77,8 @@ pub enum MktAction {
     CloseDetail,
     Download(Uuid),
     DismissNotice,
+    /// Sichtbare Karten (nur bei Aenderung gemeldet, sonst bliebe `busy()` an).
+    Visible(Vec<Uuid>),
 }
 
 /// Text fuer einen Netzfehler: Netz weg = fester Text, Server-Texte 1:1.
@@ -113,7 +115,12 @@ pub struct MarketplaceState<T> {
     download: Option<(u64, Uuid)>,
     adding: Option<Adding>,
     notice: Option<Notice>,
-    preview_reqs: HashMap<u64, Uuid>,
+    preview_reqs: HashMap<u64, PreviewKey>,
+    /// Schon geholte Vorschauen dieser Liste (nie zweimal anfragen; nur eine
+    /// aus der LRU verdraengte darf neu, Review Task 12).
+    fetched: HashSet<PreviewKey>,
+    /// Sichtbare Karten laut letztem `ui()`.
+    visible: Vec<Uuid>,
     actions: Vec<MktAction>,
     /// Zuletzt angelegtes bzw. schon vorhandenes Preset (M7.4 „waehlt es aus“).
     local_preset: Option<PresetId>,
@@ -139,6 +146,8 @@ impl<T> MarketplaceState<T> {
             adding: None,
             notice: None,
             preview_reqs: HashMap::new(),
+            fetched: HashSet::new(),
+            visible: Vec::new(),
             actions: Vec::new(),
             local_preset: None,
             previews,
@@ -175,6 +184,10 @@ impl<T> MarketplaceState<T> {
     pub fn detail(&self) -> Option<&PresetSummary> {
         let id = self.detail?;
         self.items.iter().find(|p| p.id == id)
+    }
+    /// Sichtbare Karten (zuletzt gemeldet).
+    pub fn visible(&self) -> &[Uuid] {
+        &self.visible
     }
     pub fn notice(&self) -> Option<&Notice> {
         self.notice.as_ref()
@@ -232,8 +245,14 @@ impl<T> MarketplaceState<T> {
             };
         }
         self.download = None;
+        // Eine verlorene Katalog-Antwort darf das Herunterladen nicht sperren.
+        self.adding = None;
         self.preview_reqs.clear();
+        self.fetched.clear();
+        self.visible.clear();
         self.actions.clear();
+        // Texturen frei (eigenes 48-MiB-Budget nur solange der Bereich offen ist).
+        self.previews.clear();
     }
 
     /// Aktionen ausfuehren, Vorschaubilder nachfragen (nur `logic()`).
@@ -299,6 +318,7 @@ impl<T> MarketplaceState<T> {
                 }
             }
             MktAction::DismissNotice => self.notice = None,
+            MktAction::Visible(v) => self.visible = v,
         }
     }
 
@@ -314,21 +334,38 @@ impl<T> MarketplaceState<T> {
         self.send_list(net, false);
     }
 
+    /// Vorschauen nur fuer das offene Detail und sichtbare Karten, jede
+    /// hoechstens einmal je Liste; sichtbare bleiben in der LRU (`touch`).
     fn request_previews(&mut self, net: &mut dyn NetPort) {
-        if self.preview_reqs.len() >= PREVIEWS_IN_FLIGHT {
-            return;
+        for k in self.previews.take_evicted() {
+            self.fetched.remove(&k);
         }
-        let wartend: Vec<Uuid> = self.preview_reqs.values().copied().collect();
-        let neu: Vec<(Uuid, String)> = self
-            .items
-            .iter()
-            .filter(|p| !self.previews.known(p.id) && !wartend.contains(&p.id))
-            .take(PREVIEWS_IN_FLIGHT - self.preview_reqs.len())
-            .map(|p| (p.id, p.preview_url.clone()))
-            .collect();
-        for (id, url) in neu {
-            let r = net.send(NetRequest::Preview { id, url });
-            self.preview_reqs.insert(r, id);
+        let mut wanted: Vec<PreviewKey> = Vec::new();
+        if let Some(d) = self.detail {
+            wanted.push((d, PreviewSize::Detail));
+        }
+        wanted.extend(self.visible.iter().map(|id| (*id, PreviewSize::Card)));
+        for k in &wanted {
+            self.previews.touch(*k);
+        }
+        for key in wanted {
+            if self.preview_reqs.len() >= PREVIEWS_IN_FLIGHT {
+                break;
+            }
+            if self.fetched.contains(&key) || self.previews.known(key) {
+                continue;
+            }
+            let Some(url) = self
+                .items
+                .iter()
+                .find(|p| p.id == key.0)
+                .map(|p| p.preview_url.clone())
+            else {
+                continue;
+            };
+            self.fetched.insert(key);
+            let r = net.send(NetRequest::Preview { id: key.0, url });
+            self.preview_reqs.insert(r, key);
         }
     }
 
@@ -373,6 +410,8 @@ impl<T> MarketplaceState<T> {
                             }
                         } else {
                             self.items = page.items;
+                            // Neue Liste: Vorschauen duerfen neu geholt werden.
+                            self.fetched.clear();
                         }
                         self.next_cursor = page.next_cursor;
                         self.phase = Phase::Ready;
@@ -387,14 +426,14 @@ impl<T> MarketplaceState<T> {
                 }
             }
             NetEvent::Preview {
-                request_id,
-                id,
-                result,
-            } if self.preview_reqs.contains_key(&request_id) => {
-                self.preview_reqs.remove(&request_id);
+                request_id, result, ..
+            } => {
+                let Some(key) = self.preview_reqs.remove(&request_id) else {
+                    return;
+                };
                 match result {
-                    Ok(bytes) => self.previews.decode_later(id, bytes),
-                    Err(_) => self.previews.mark_failed(id),
+                    Ok(bytes) => self.previews.decode_later(key, bytes),
+                    Err(_) => self.previews.mark_failed(key),
                 }
             }
             NetEvent::Downloaded { request_id, result }
