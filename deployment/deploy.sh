@@ -290,7 +290,10 @@ keys = ["passwordPolicy", "eventsEnabled", "eventsExpiration",
         # Token-/Session-Laufzeiten + Registrierung (Review L13)
         "accessTokenLifespan", "ssoSessionMaxLifespan", "ssoSessionIdleTimeout",
         "revokeRefreshToken", "refreshTokenMaxReuse",
-        "duplicateEmailsAllowed", "registrationAllowed"]
+        "duplicateEmailsAllowed", "registrationAllowed",
+        # Offline-Sessions der Desktop-App (N9, M6): 30 Tage idle, max. 90 Tage
+        "offlineSessionIdleTimeout", "offlineSessionMaxLifespanEnabled",
+        "offlineSessionMaxLifespan"]
 print(json.dumps({k: r[k] for k in keys}))
 PY
 # Client-Felder aus der Realm-JSON: realm_client_json (deployment/lib/ops.sh),
@@ -316,11 +319,16 @@ m['config']['included.custom.audience'] = 'lumen-api'
 print(json.dumps(m))" | "${KCADM[@]}" update "clients/$CID/protocol-mappers/models/$MID" -r lumen -f -
   echo "   Audience-Mapper auf custom audience 'lumen-api' gesetzt"
 fi
-# Public-SPA-Client soll keine Offline-Tokens (nie ablaufende Refresh-Tokens) bekommen.
-"${KCADM[@]}" remove-roles -r lumen --rname default-roles-lumen --rolename offline_access 2>/dev/null || true
+# Offline-Tokens (N9, M6) nur fuer die Desktop-App: lumen-desktop (public,
+# Auth Code + PKCE S256, Loopback-Redirect, kein ROPC) anlegen oder angleichen;
+# offline_access zurueck in default-roles-lumen, aber der Client-Scope
+# offline_access verschwindet von lumen-frontend. Beides wird nachgelesen,
+# jede Abweichung bricht den Deploy ab (lib/ops.sh, kc_assert_offline_rule).
+kc_ensure_desktop_client lumen
+kc_ensure_offline_rule lumen
 # admin-cli gibt es in jedem Realm; im App-Realm ohne Password-Grant (Audit B-8).
 kc_harden_admin_cli lumen
-echo "   Realm-Haertung gesetzt (Password-Policy, Events, Brute-Force, Refresh-Token-Rotation, verifyEmail, sslRequired, Frontend-Client, admin-cli, kein offline_access)"
+echo "   Realm-Haertung gesetzt (Password-Policy, Events, Brute-Force, Refresh-Token-Rotation, verifyEmail, sslRequired, Frontend-Client, admin-cli, Offline-Tokens nur lumen-desktop)"
 
 echo "==> [6a/8] Service-Account 'lumen-admin' fuer DELETE /me (KC-Account-Loeschung)"
 # Confidential Client nur mit client_credentials und GENAU der Rolle

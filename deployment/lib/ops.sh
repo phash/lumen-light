@@ -351,6 +351,142 @@ kc_assert_no_ropc() {
     | kc_check_no_ropc
 }
 
+# --- Offline-Tokens nur fuer die Desktop-App (N9, Spec M6) ---------------
+#   kc_scope_uuid REALM NAME          UUID eines Client-Scopes (leer = fehlt)
+#   kc_ensure_desktop_client [REALM]  lumen-desktop anlegen oder angleichen
+#   kc_ensure_offline_rule [REALM]    offline_access in default-roles-REALM,
+#                                     Scope offline_access weg von lumen-frontend,
+#                                     danach kc_assert_offline_rule
+#   kc_assert_offline_rule [REALM]    Exit 1 bei jeder Abweichung
+# Sollwerte aus der Prod-Realm-JSON (REALM_JSON ueberschreibbar).
+KC_DESKTOP_KEYS=(clientId name description enabled publicClient standardFlowEnabled implicitFlowEnabled
+                 directAccessGrantsEnabled serviceAccountsEnabled frontchannelLogout protocol
+                 redirectUris webOrigins attributes)
+
+kc_scope_uuid() {
+  "${KCADM[@]}" get client-scopes -r "$1" --fields id,name </dev/null \
+    | python3 -c 'import json,sys;print(next((s["id"] for s in json.load(sys.stdin) if s["name"]==sys.argv[1]),""))' "$2"
+}
+
+# Liste der Client-Scope-UUIDs eines Clients (KIND = default|optional).
+_kc_client_scope_ids() { # realm clientUuid kind
+  "${KCADM[@]}" get "clients/$2/$3-client-scopes" -r "$1" </dev/null \
+    | python3 -c 'import json,sys;[print(s["id"]) for s in json.load(sys.stdin)]'
+}
+
+kc_ensure_desktop_client() {
+  local realm="${1:-lumen}" id sid mid
+  id="$(kc_client_uuid "$realm" lumen-desktop)"
+  if [ -z "$id" ]; then
+    id="$(realm_client_json lumen-desktop "${KC_DESKTOP_KEYS[@]}" protocolMappers \
+            defaultClientScopes optionalClientScopes \
+          | "${KCADM[@]}" create clients -r "$realm" -f - -i | tr -d '\r')"
+    [ -n "$id" ] || { echo "FEHLER: Client lumen-desktop nicht anlegbar" >&2; return 1; }
+    echo "   Client lumen-desktop angelegt"
+  else
+    realm_client_json lumen-desktop "${KC_DESKTOP_KEYS[@]}" \
+      | "${KCADM[@]}" update "clients/$id" -r "$realm" --merge -f -
+    echo "   Client lumen-desktop angeglichen"
+  fi
+  # Audience-Mapper (included.custom.audience, siehe lumen-frontend): fehlt er,
+  # anlegen, sonst die Konfiguration aus der Realm-JSON setzen.
+  mid="$("${KCADM[@]}" get "clients/$id/protocol-mappers/models" -r "$realm" </dev/null \
+    | python3 -c "import json,sys;print(next((m['id'] for m in json.load(sys.stdin) if m['name']=='audience-lumen-api'),''))")"
+  if [ -z "$mid" ]; then
+    realm_client_json lumen-desktop protocolMappers \
+      | python3 -c "import json,sys;print(json.dumps(next(m for m in json.load(sys.stdin)['protocolMappers'] if m['name']=='audience-lumen-api')))" \
+      | "${KCADM[@]}" create "clients/$id/protocol-mappers/models" -r "$realm" -f -
+  else
+    realm_client_json lumen-desktop protocolMappers \
+      | python3 -c "import json,sys;m=next(m for m in json.load(sys.stdin)['protocolMappers'] if m['name']=='audience-lumen-api');m['id']=sys.argv[1];print(json.dumps(m))" "$mid" \
+      | "${KCADM[@]}" update "clients/$id/protocol-mappers/models/$mid" -r "$realm" -f -
+  fi
+  # offline_access nur als optionaler Scope (App fordert ihn mit scope= an).
+  sid="$(kc_scope_uuid "$realm" offline_access)"
+  [ -n "$sid" ] || { echo "FEHLER: Client-Scope offline_access fehlt im Realm $realm" >&2; return 1; }
+  if _kc_client_scope_ids "$realm" "$id" default | grep -qx -- "$sid"; then
+    "${KCADM[@]}" delete "clients/$id/default-client-scopes/$sid" -r "$realm" </dev/null
+  fi
+  if ! _kc_client_scope_ids "$realm" "$id" optional | grep -qx -- "$sid"; then
+    "${KCADM[@]}" update "clients/$id/optional-client-scopes/$sid" -r "$realm" </dev/null
+    echo "   lumen-desktop: optionaler Client-Scope offline_access gesetzt"
+  fi
+}
+
+kc_ensure_offline_rule() {
+  local realm="${1:-lumen}" fid sid kind
+  # Rolle offline_access in den Default-Rollen, sonst bekommt niemand ein
+  # Offline-Token (auch lumen-desktop nicht).
+  "${KCADM[@]}" add-roles -r "$realm" --rname "default-roles-$realm" --rolename offline_access </dev/null
+  fid="$(kc_client_uuid "$realm" lumen-frontend)"
+  [ -n "$fid" ] || { echo "FEHLER: Client lumen-frontend nicht gefunden" >&2; return 1; }
+  sid="$(kc_scope_uuid "$realm" offline_access)"
+  [ -n "$sid" ] || { echo "FEHLER: Client-Scope offline_access fehlt im Realm $realm" >&2; return 1; }
+  for kind in optional default; do
+    if _kc_client_scope_ids "$realm" "$fid" "$kind" | grep -qx -- "$sid"; then
+      "${KCADM[@]}" delete "clients/$fid/$kind-client-scopes/$sid" -r "$realm" </dev/null
+      echo "   lumen-frontend: Client-Scope offline_access ($kind) entfernt"
+    fi
+  done
+  kc_assert_offline_rule "$realm"
+}
+
+kc_assert_offline_rule() {
+  local realm="${1:-lumen}" fid did
+  fid="$(kc_client_uuid "$realm" lumen-frontend)"
+  did="$(kc_client_uuid "$realm" lumen-desktop)"
+  KC_A_REALM="$("${KCADM[@]}" get "realms/$realm" </dev/null)" \
+  KC_A_ROLES="$("${KCADM[@]}" get "roles/default-roles-$realm/composites/realm" -r "$realm" </dev/null)" \
+  KC_A_FD="$([ -n "$fid" ] && "${KCADM[@]}" get "clients/$fid/default-client-scopes" -r "$realm" </dev/null || echo null)" \
+  KC_A_FO="$([ -n "$fid" ] && "${KCADM[@]}" get "clients/$fid/optional-client-scopes" -r "$realm" </dev/null || echo null)" \
+  KC_A_D="$([ -n "$did" ] && "${KCADM[@]}" get "clients/$did" -r "$realm" </dev/null || echo null)" \
+  KC_A_DD="$([ -n "$did" ] && "${KCADM[@]}" get "clients/$did/default-client-scopes" -r "$realm" </dev/null || echo null)" \
+  KC_A_DO="$([ -n "$did" ] && "${KCADM[@]}" get "clients/$did/optional-client-scopes" -r "$realm" </dev/null || echo null)" \
+  python3 - "${REALM_JSON:-infra/keycloak/lumen-realm.prod.json}" <<'PY'
+import json, os, sys
+want = json.load(open(sys.argv[1]))
+g = {k: json.loads(os.environ["KC_A_" + k]) for k in ("REALM", "ROLES", "FD", "FO", "D", "DD", "DO")}
+names = lambda xs: {x["name"] for x in (xs or [])}
+bad = []
+for k in ("offlineSessionIdleTimeout", "offlineSessionMaxLifespanEnabled", "offlineSessionMaxLifespan"):
+    if g["REALM"].get(k) != want[k]:
+        bad.append("Realm %s=%r (soll %r)" % (k, g["REALM"].get(k), want[k]))
+if "offline_access" not in names(g["ROLES"]):
+    bad.append("offline_access fehlt in den Default-Rollen")
+if g["FD"] is None:
+    bad.append("lumen-frontend fehlt")
+elif "offline_access" in names(g["FD"]) | names(g["FO"]):
+    bad.append("lumen-frontend hat den Client-Scope offline_access")
+d = g["D"]
+if d is None:
+    bad.append("lumen-desktop fehlt")
+else:
+    wd = next(c for c in want["clients"] if c["clientId"] == "lumen-desktop")
+    # Sicherheitsinvarianten fest, nicht aus der JSON.
+    must = {"enabled": True, "publicClient": True, "standardFlowEnabled": True, "implicitFlowEnabled": False,
+            "directAccessGrantsEnabled": False, "serviceAccountsEnabled": False, "bearerOnly": False}
+    bad += ["lumen-desktop %s=%r" % (k, d.get(k)) for k, v in must.items() if d.get(k, False) != v]
+    if (d.get("attributes") or {}).get("pkce.code.challenge.method") != "S256":
+        bad.append("lumen-desktop ohne PKCE S256")
+    if sorted(d.get("redirectUris") or []) != sorted(wd["redirectUris"]):
+        bad.append("lumen-desktop redirectUris=%r" % d.get("redirectUris"))
+    if d.get("webOrigins"):
+        bad.append("lumen-desktop webOrigins=%r" % d.get("webOrigins"))
+    if not any(m.get("protocolMapper") == "oidc-audience-mapper"
+               and m.get("config", {}).get("included.custom.audience") == "lumen-api"
+               and m.get("config", {}).get("access.token.claim") == "true"
+               for m in d.get("protocolMappers") or []):
+        bad.append("lumen-desktop ohne Audience-Mapper lumen-api")
+    if "offline_access" not in names(g["DO"]):
+        bad.append("lumen-desktop ohne optionalen Client-Scope offline_access")
+    if "offline_access" in names(g["DD"]):
+        bad.append("lumen-desktop hat offline_access als Default-Scope")
+if bad:
+    sys.exit("FEHLER: Offline-Regel/lumen-desktop weicht ab: " + "; ".join(bad))
+print("   Offline-Regel ok: offline_access nur ueber lumen-desktop (PKCE S256, kein ROPC)")
+PY
+}
+
 # Reine Pruefung fuer einen Admin, komplett in Python (keine Wort-Trennung von
 # Usernamen oder Actions in der Shell):
 #   kc_admin_otp_update UID UPDATE_DATEI

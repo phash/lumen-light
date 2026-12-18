@@ -210,7 +210,8 @@ bash deployment/deploy.sh
 **Re-Deploy immer ueber `bash deployment/deploy.sh`** — das Script zieht vor
 Image-Upgrades ein Backup, pullt Service-Images, baut mit `--pull` und
 uebertraegt die Realm-Haertung (Password-Policy, Events, exakte Redirect-URIs,
-kein `offline_access`) per `kcadm` auf den laufenden Realm.
+Offline-Tokens nur fuer den Client `lumen-desktop`, `lumen-frontend` ohne
+Client-Scope `offline_access`) per `kcadm` auf den laufenden Realm.
 
 **Keycloak 26.1 -> 26.8:** KC migriert sein DB-Schema beim ersten Start
 automatisch. deploy.sh legt vorher ein Backup an (`SKIP_BACKUP=1` zum

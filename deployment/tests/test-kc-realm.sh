@@ -3,7 +3,8 @@
 # in ein echtes Keycloak (gleiche Version wie Prod) importiert, danach laufen
 # die kcadm-Funktionen aus deployment/lib/ops.sh dagegen (wie deploy.sh
 # Schritt 6): kein Client mit ROPC, admin-cli-Haertung bei Drift,
-# OTP-Pflicht fuer Admins, kcadm-Logout.
+# Offline-Regel (nur lumen-desktop bekommt Offline-Tokens, echter Login per
+# Auth-Code + PKCE, kein ROPC), OTP-Pflicht fuer Admins, kcadm-Logout.
 #   bash deployment/tests/test-kc-realm.sh      (braucht Docker, ~1-2 min)
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -18,7 +19,7 @@ eq() { if [ "$2" == "$3" ]; then echo "ok   $1"; else echo "FAIL $1: erwartet [$
 KC="lumen-test-kc-$$"
 trap 'docker rm -f "$KC" >/dev/null 2>&1 || true' EXIT
 
-docker run -d --name "$KC" -e KC_BOOTSTRAP_ADMIN_USERNAME=admin -e KC_BOOTSTRAP_ADMIN_PASSWORD=admin \
+docker run -d --name "$KC" -p 127.0.0.1::8080 -e KC_BOOTSTRAP_ADMIN_USERNAME=admin -e KC_BOOTSTRAP_ADMIN_PASSWORD=admin \
   -e KC_HTTP_RELATIVE_PATH=/auth \
   -v "$ROOT/infra/keycloak/lumen-realm.prod.json:/opt/keycloak/data/import/lumen-realm.json:ro" \
   "$IMAGE" start-dev --import-realm >/dev/null
@@ -48,6 +49,67 @@ case "$POL" in *"notEmail"*) echo "ok   passwordPolicy notEmail";; *) echo "FAIL
 # --- Frisch importiert: kein Client erlaubt ROPC (auch nicht admin-cli) ---
 if kc_assert_no_ropc lumen >/dev/null 2>&1; then echo "ok   Import: kein Client mit ROPC"
 else echo "FAIL Import: Client mit ROPC"; kc_assert_no_ropc lumen || true; FAIL=1; fi
+
+# --- Offline-Regel (N9): offline_access nur fuer lumen-desktop ---
+eq "offlineSessionIdleTimeout 30 Tage" "$(val offlineSessionIdleTimeout)" 2592000
+eq "offlineSessionMaxLifespanEnabled" "$(val offlineSessionMaxLifespanEnabled)" true
+eq "offlineSessionMaxLifespan 90 Tage" "$(val offlineSessionMaxLifespan)" 7776000
+eq "Client lumen-desktop existiert" "$([ -n "$(kc_client_uuid lumen lumen-desktop)" ] && echo ja || echo nein)" ja
+if kc_assert_offline_rule lumen >/dev/null 2>&1; then echo "ok   Import: Offline-Regel und lumen-desktop wie gewollt"
+else echo "FAIL Import: Offline-Regel"; kc_assert_offline_rule lumen || true; FAIL=1; fi
+HPORT="$(docker port "$KC" 8080/tcp | head -1 | sed 's/.*://')"
+BASE="http://127.0.0.1:$HPORT/auth"
+WEB_REDIRECT="https://lumen.mr-development.de/callback"
+APP_REDIRECT="http://127.0.0.1:$(( 20000 + RANDOM % 40000 ))/callback"
+UPW="Desk-Test-2026-$$"
+"${KCADM[@]}" create users -r lumen -s username=desk@test.invalid -s email=desk@test.invalid \
+  -s firstName=Desk -s lastName=Test -s enabled=true -s emailVerified=true </dev/null >/dev/null
+"${KCADM[@]}" set-password -r lumen --username desk@test.invalid --new-password "$UPW" </dev/null
+flow() { python3 "$HERE/kc_flow.py" login "$BASE" lumen "$1" "$2" desk@test.invalid "$UPW" "$3"; }
+no_offline() { # Label Ergebnis: alles ausser typ=Offline ist richtig
+  case "$2" in typ=Offline|"") echo "FAIL $1: [$2]"; FAIL=1;; *) echo "ok   $1 ($2)";; esac
+}
+check_tokens() { # Suffix
+  eq "lumen-frontend ohne offline_access: normaler Refresh-Token$1" \
+    "$(flow lumen-frontend "$WEB_REDIRECT" "openid")" "typ=Refresh"
+  no_offline "lumen-frontend bekommt kein Offline-Token$1" \
+    "$(flow lumen-frontend "$WEB_REDIRECT" "openid offline_access")"
+  eq "lumen-desktop bekommt Offline-Token$1" \
+    "$(flow lumen-desktop "$APP_REDIRECT" "openid offline_access")" "typ=Offline"
+}
+check_tokens ""
+
+# Drift wie Prod vor N9: lumen-desktop fehlt, offline_access nicht in den
+# Default-Rollen, lumen-frontend hat den optionalen Scope offline_access.
+"${KCADM[@]}" delete "clients/$(kc_client_uuid lumen lumen-desktop)" -r lumen </dev/null
+"${KCADM[@]}" remove-roles -r lumen --rname default-roles-lumen --rolename offline_access </dev/null
+OSID="$(kc_scope_uuid lumen offline_access)"
+"${KCADM[@]}" update "clients/$(kc_client_uuid lumen lumen-frontend)/optional-client-scopes/$OSID" -r lumen </dev/null
+if kc_assert_offline_rule lumen >/dev/null 2>&1; then echo "FAIL Drift: Offline-Regel haette anschlagen muessen"; FAIL=1
+else echo "ok   Drift: Offline-Regel schlaegt an"; fi
+kc_ensure_desktop_client lumen >/dev/null
+kc_ensure_offline_rule lumen >/dev/null
+if kc_assert_offline_rule lumen >/dev/null 2>&1; then echo "ok   nach kc_ensure_*: Offline-Regel erfuellt (Neuanlage)"
+else echo "FAIL nach kc_ensure_*: Offline-Regel"; kc_assert_offline_rule lumen || true; FAIL=1; fi
+check_tokens " (nach Neuanlage)"
+# Drift am bestehenden Client: ROPC an, PKCE weg, Audience-Mapper weg, Scope weg.
+DCID="$(kc_client_uuid lumen lumen-desktop)"
+"${KCADM[@]}" update "clients/$DCID" -r lumen -s directAccessGrantsEnabled=true \
+  -s 'attributes."pkce.code.challenge.method"=' </dev/null
+DMID="$("${KCADM[@]}" get "clients/$DCID/protocol-mappers/models" -r lumen </dev/null \
+  | python3 -c "import json,sys;print(next(m['id'] for m in json.load(sys.stdin) if m['name']=='audience-lumen-api'))")"
+"${KCADM[@]}" delete "clients/$DCID/protocol-mappers/models/$DMID" -r lumen </dev/null
+"${KCADM[@]}" delete "clients/$DCID/optional-client-scopes/$OSID" -r lumen </dev/null
+if kc_assert_offline_rule lumen >/dev/null 2>&1; then echo "FAIL Drift lumen-desktop: haette anschlagen muessen"; FAIL=1
+else echo "ok   Drift lumen-desktop: Pruefung schlaegt an"; fi
+kc_ensure_desktop_client lumen >/dev/null
+kc_ensure_offline_rule lumen >/dev/null
+if kc_assert_offline_rule lumen >/dev/null 2>&1 && kc_assert_no_ropc lumen >/dev/null 2>&1; then
+  echo "ok   nach kc_ensure_*: lumen-desktop wieder wie gewollt (Aktualisierung)"
+else echo "FAIL nach kc_ensure_* (Aktualisierung)"; kc_assert_offline_rule lumen || true; FAIL=1; fi
+eq "genau ein Client lumen-desktop" "$("${KCADM[@]}" get clients -r lumen -q clientId=lumen-desktop --fields id </dev/null \
+  | python3 -c 'import json,sys;print(len(json.load(sys.stdin)))')" 1
+check_tokens " (nach Aktualisierung)"
 
 # --- Drift wie im heutigen Prod (admin-cli mit ROPC): Check schlaegt an,
 # kc_harden_admin_cli behebt es ---

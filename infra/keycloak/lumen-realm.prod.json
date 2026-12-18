@@ -30,6 +30,9 @@
   "accessTokenLifespan": 900,
   "ssoSessionMaxLifespan": 2592000,
   "ssoSessionIdleTimeout": 1800,
+  "offlineSessionIdleTimeout": 2592000,
+  "offlineSessionMaxLifespanEnabled": true,
+  "offlineSessionMaxLifespan": 7776000,
   "revokeRefreshToken": true,
   "refreshTokenMaxReuse": 0,
   "passwordPolicy": "length(12) and maxLength(128) and digits(1) and notUsername(undefined) and notEmail(undefined) and passwordHistory(3)",
@@ -66,6 +69,64 @@
             "access.token.claim": "true"
           }
         }
+      ],
+      "defaultClientScopes": [
+        "web-origins",
+        "acr",
+        "profile",
+        "roles",
+        "basic",
+        "email"
+      ],
+      "optionalClientScopes": [
+        "address",
+        "phone",
+        "organization",
+        "microprofile-jwt"
+      ]
+    },
+    {
+      "clientId": "lumen-desktop",
+      "name": "Lumen Desktop (App)",
+      "description": "Native App: Auth Code + PKCE S256 ueber Loopback-Redirect (RFC 8252 §7.3, Keycloak ignoriert den Port), Offline-Token im OS-Schluesselbund. Kein ROPC. deploy.sh erzwingt die Werte.",
+      "enabled": true,
+      "publicClient": true,
+      "standardFlowEnabled": true,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": false,
+      "frontchannelLogout": false,
+      "protocol": "openid-connect",
+      "redirectUris": [
+        "http://127.0.0.1/callback"
+      ],
+      "webOrigins": [],
+      "attributes": {
+        "pkce.code.challenge.method": "S256"
+      },
+      "protocolMappers": [
+        {
+          "name": "audience-lumen-api",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "consentRequired": false,
+          "config": {
+            "included.custom.audience": "lumen-api",
+            "id.token.claim": "false",
+            "access.token.claim": "true"
+          }
+        }
+      ],
+      "defaultClientScopes": [
+        "web-origins",
+        "acr",
+        "profile",
+        "roles",
+        "basic",
+        "email"
+      ],
+      "optionalClientScopes": [
+        "offline_access"
       ]
     },
     {
@@ -114,6 +175,7 @@
   },
   "defaultRoles": [
     "user",
+    "offline_access",
     "uma_authorization"
   ],
   "eventsEnabled": true,
