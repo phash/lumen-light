@@ -40,6 +40,11 @@ const KIND_RE = /^[a-z0-9-]{1,32}$/;
 // Nur ein Dateiname im Ablageordner: keine Pfadteile, kein fuehrender Punkt.
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,199}$/;
 
+function versionSegment(version: string): RegExp {
+  const v = version.replace(/[.+-]/g, (c) => `\\${c}`);
+  return new RegExp(`(?:^|[-_])${v}(?=[-_]|\\.[A-Za-z]|$)`);
+}
+
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
@@ -68,8 +73,9 @@ function parseFile(v: unknown, version: string): ReleaseFile | null | undefined 
     return null;
   }
   if (!KIND_RE.test(kind) || !NAME_RE.test(name) || name.includes("..")) return null;
-  // Dateinamen tragen die Version (langer Cache auf /downloads/).
-  if (!name.includes(version)) return null;
+  // Dateinamen tragen die Version als eigenes Segment (langer Cache auf
+  // /downloads/): davor - oder _, danach - , _ oder .Endung.
+  if (!versionSegment(version).test(name)) return null;
   if (!Number.isSafeInteger(size) || size < 0) return null;
   if (!SHA256_RE.test(sha256)) return null;
   if (!isPlatform(platform)) return undefined;

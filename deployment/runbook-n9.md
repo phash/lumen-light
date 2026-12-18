@@ -130,8 +130,10 @@ Bis zur Freigabe bleiben die Volumes fuer einen Rollback vor N9 liegen (die alte
 `bucket-*`-Backup-Archive dagegen laufen nach 14 Tagen aus, siehe unten):
 
 ```bash
-docker volume ls --filter name=lumen_lumen-garage --filter name=lumen_lumen-minio
-# lumen_lumen-garage-meta, lumen_lumen-garage-data, ggf. lumen_lumen-minio-data
+docker volume ls --filter name=lumen_lumen-garage --filter name=lumen_lumen-minio --filter name=lumen_lumen-redis
+# lumen_lumen-garage-meta, lumen_lumen-garage-data, ggf. lumen_lumen-minio-data,
+# lumen_lumen-redis-data (nur alte Rate-Limit-Counter/Download-Salz; Redis laeuft
+# seit N9 ohne Volume und ohne Persistenz)
 ```
 
 **Nur mit ausdruecklicher Freigabe von Manuel** (z. B. nach ein paar Tagen Betrieb):
@@ -139,6 +141,7 @@ docker volume ls --filter name=lumen_lumen-garage --filter name=lumen_lumen-mini
 ```bash
 docker volume rm lumen_lumen-garage-meta lumen_lumen-garage-data
 docker volume rm lumen_lumen-minio-data 2>/dev/null || true
+docker volume rm lumen_lumen-redis-data 2>/dev/null || true
 ```
 
 Danach die Altzeilen aus `deployment/.env` entfernen (Liste in Schritt 2).

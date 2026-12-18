@@ -67,6 +67,8 @@ describe("parseReleases", () => {
     ["Groesse negativ", { ...VALID, files: [{ ...VALID.files[0], size: -1 }] }],
     ["Dateiname mit Pfad", { ...VALID, files: [{ ...VALID.files[0], name: "../etc/passwd" }] }],
     ["Dateiname ohne Version", { ...VALID, files: [{ ...VALID.files[0], name: "Lumen.AppImage" }] }],
+    ["Version nur als Teilstring", { ...VALID, files: [{ ...VALID.files[0], name: "Lumen-10.1.0-x86_64.AppImage" }] }],
+    ["Version mit Anhang", { ...VALID, files: [{ ...VALID.files[0], name: "Lumen-0.1.01-x86_64.AppImage" }] }],
   ])("lehnt ab: %s", (_label, input) => {
     expect(parseReleases(input)).toBeNull();
   });
@@ -140,6 +142,34 @@ describe("Download-Seite", () => {
     expect(hint).toBeVisible();
     expect(hint).toHaveTextContent(/SmartScreen/);
     expect(hint).toHaveTextContent(/nicht signiert/);
+  });
+
+  it("Datei-Links sind vom Matomo-Link-Tracking ausgenommen", async () => {
+    mockFetch(new Response(JSON.stringify(VALID), { status: 200 }));
+    renderPage();
+    expect(await screen.findByTestId("download-file-linux")).toHaveClass("matomo_ignore");
+    expect(screen.getByTestId("download-file-windows")).toHaveClass("matomo_ignore");
+  });
+
+  it("zeigt alle Dateien einer Plattform", async () => {
+    const portable = {
+      ...VALID.files[1],
+      kind: "zip",
+      name: "Lumen-0.1.0-windows-x64.zip",
+      sha256: "b".repeat(64),
+    };
+    mockFetch(
+      new Response(JSON.stringify({ ...VALID, files: [...VALID.files, portable] }), { status: 200 }),
+    );
+    renderPage();
+    const win = await screen.findByTestId("download-platform-windows");
+    expect(within(win).getByTestId("download-file-windows")).toHaveTextContent("Lumen-0.1.0-setup.exe");
+    expect(within(win).getByTestId("download-file-windows-1")).toHaveAttribute(
+      "href",
+      "/downloads/Lumen-0.1.0-windows-x64.zip",
+    );
+    expect(within(win).getByTestId("download-sha256-windows-1")).toHaveTextContent("b".repeat(64));
+    expect(within(win).getByTestId("download-file-windows-1")).toHaveClass("matomo_ignore");
   });
 
   it("zeigt nur Plattformen, fuer die es eine Datei gibt", async () => {

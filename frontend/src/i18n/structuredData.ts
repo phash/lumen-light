@@ -26,7 +26,6 @@ export function buildJsonLd(locale: Locale): JsonLdBlock[] {
     description: c.meta.description,
     offers: { "@type": "Offer", price: "0", priceCurrency: "EUR" },
     featureList: c.features.map((f) => f.title),
-    softwareVersion: "0.1.0",
     author: { "@type": "Person", name: "Manuel Rödig" },
     publisher: { "@type": "Organization", name: "Lumen · light", url: BASE },
     sameAs: ["https://github.com/phash/lumen-light"],

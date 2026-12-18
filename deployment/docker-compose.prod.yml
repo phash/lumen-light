@@ -101,16 +101,16 @@ services:
   # Geteilter Rate-Limit-Counter-Store fuer slowapi. Notwendig sobald
   # lumen-api mit `--workers > 1` laeuft, sonst sind die Counter pro
   # Worker isoliert und das Limit effektiv multipliziert.
-  # Volume ist persistent, aber bei Restart toleriert die App leere
-  # Counter (Re-Filling per regulaerem Traffic).
+  # Ohne Persistenz (N9, Datenschutz): kein Volume, kein RDB/AOF. Redis haelt
+  # neben den Countern den Tagessalz der Download-Zaehlung, der nie auf die
+  # Platte darf. Ein Neustart leert Counter und Salz (Download-Dedupe des
+  # laufenden Tages beginnt dann neu, unkritisch).
   lumen-redis:
     <<: *hardening
     image: redis:7.4.11-alpine@sha256:d9436322172a5b482c187bf1f363d3c4fea086fcca6b9c8a94de8f0f39ed3193
     container_name: lumen-redis
     restart: unless-stopped
-    command: ["redis-server", "--save", "60", "1000", "--appendonly", "no"]
-    volumes:
-      - lumen-redis-data:/data
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
     read_only: true
     tmpfs:
       - /tmp:size=16m
@@ -273,7 +273,8 @@ networks:
 
 volumes:
   lumen-db-data:
-  lumen-redis-data:
+  # lumen_lumen-redis-data ist seit N9 nicht mehr deklariert (Redis ohne
+  # Persistenz); Loeschen ebenfalls im Runbook.
   # Die Volumes lumen_lumen-garage-meta/-data und lumen_lumen-minio-data sind
   # seit N9 nicht mehr deklariert. Sie bleiben auf dem Host liegen, bis
   # Manuel das Loeschen freigibt (deployment/runbook-n9.md).

@@ -27,7 +27,6 @@ const PLATFORM_NAME: Record<Platform, string> = {
 const KIND_NOTE: Record<string, string> = {
   appimage: "AppImage für x86-64, läuft ohne Installation.",
   nsis: "Installer für Windows (64 Bit).",
-  msi: "Installer für Windows (64 Bit).",
 };
 
 /** Befehl, der die Pruefsumme selbst vergleicht (Ausgabe OK bzw. True). */
@@ -129,50 +128,70 @@ function ReleaseView({ state }: { state: Extract<ReleasesState, { kind: "ready" 
         {formatDate(releases.date)}
       </p>
       <div className="mt-6 grid gap-6 md:grid-cols-2">
-        {PLATFORMS.flatMap((p) =>
-          releases.files
-            .filter((f) => f.platform === p)
-            .slice(0, 1)
-            .map((f) => <PlatformBlock key={p} file={f} />),
-        )}
+        {PLATFORMS.map((p) => {
+          const files = releases.files.filter((f) => f.platform === p);
+          return files.length > 0 ? <PlatformBlock key={p} platform={p} files={files} /> : null;
+        })}
       </div>
     </>
   );
 }
 
-function PlatformBlock({ file }: { file: ReleaseFile }) {
-  const p = file.platform;
+function PlatformBlock({ platform, files }: { platform: Platform; files: readonly ReleaseFile[] }) {
   return (
     <article
-      data-testid={`download-platform-${p}`}
+      data-testid={`download-platform-${platform}`}
       className="flex flex-col border border-stone-800 bg-stone-900/50 p-6"
     >
-      <h2 className="text-2xl text-stone-100">{PLATFORM_NAME[p]}</h2>
-      {KIND_NOTE[file.kind] !== undefined && (
-        <p className="mt-1 text-sm text-stone-400">{KIND_NOTE[file.kind]}</p>
+      <h2 className="text-2xl text-stone-100">{PLATFORM_NAME[platform]}</h2>
+      {files.map((f, i) => (
+        <FileEntry key={f.name} file={f} suffix={i === 0 ? platform : `${platform}-${i}`} />
+      ))}
+      {platform === "windows" && (
+        <p
+          data-testid="download-smartscreen"
+          className="mt-5 border-l-2 border-amber-300/60 pl-3 text-sm text-stone-300"
+        >
+          Der Installer ist noch nicht signiert. Windows SmartScreen meldet deshalb beim ersten
+          Start „Der Computer wurde durch Windows geschützt“. Stimmt die Prüfsumme, wähle „Weitere
+          Informationen“ und dann „Trotzdem ausführen“.
+        </p>
       )}
+    </article>
+  );
+}
 
+/** Eine Datei; `suffix` haelt die Test-IDs der ersten Datei je Plattform kurz. */
+function FileEntry({ file, suffix }: { file: ReleaseFile; suffix: string }) {
+  const note = KIND_NOTE[file.kind];
+  return (
+    <div className="mt-4 first-of-type:mt-1">
+      {note !== undefined && <p className="text-sm text-stone-400">{note}</p>}
+
+      {/* matomo_ignore: Matomo-Link-Tracking zaehlt diese Downloads nicht. */}
       <a
         href={`/downloads/${encodeURIComponent(file.name)}`}
         download
-        data-testid={`download-file-${p}`}
-        className="mt-5 self-start px-5 py-3 bg-amber-200/15 border border-amber-300 text-amber-200 hover:bg-amber-200/25 focus-visible:outline focus-visible:outline-2 focus-visible:outline-amber-200 break-all"
+        data-testid={`download-file-${suffix}`}
+        className="matomo_ignore mt-4 inline-block px-5 py-3 bg-amber-200/15 border border-amber-300 text-amber-200 hover:bg-amber-200/25 focus-visible:outline focus-visible:outline-2 focus-visible:outline-amber-200 break-all"
       >
         {file.name}
       </a>
       <p className="mt-2 text-sm text-stone-400">
-        Größe <span data-testid={`download-size-${p}`}>{formatSize(file.size)}</span>
+        Größe <span data-testid={`download-size-${suffix}`}>{formatSize(file.size)}</span>
       </p>
 
       <h3 className="mt-6 text-sm text-stone-300">SHA-256</h3>
       <code
-        data-testid={`download-sha256-${p}`}
+        data-testid={`download-sha256-${suffix}`}
         className="mt-1 block font-mono text-xs text-stone-300 break-all select-all"
       >
         {file.sha256}
       </code>
       <p className="mt-3 text-xs text-stone-400">
-        {p === "windows" ? "Prüfen in PowerShell (Ausgabe True):" : "Prüfen im Terminal (Ausgabe OK):"}
+        {file.platform === "windows"
+          ? "Prüfen in PowerShell (Ausgabe True):"
+          : "Prüfen im Terminal (Ausgabe OK):"}
       </p>
       <pre className="mt-1 overflow-x-auto bg-stone-950 border border-stone-800 px-3 py-2 text-xs text-stone-300">
         <code>{verifyCommand(file)}</code>
@@ -184,16 +203,6 @@ function PlatformBlock({ file }: { file: ReleaseFile }) {
           <code className="text-stone-300">chmod +x {file.name}</code>
         </p>
       )}
-      {p === "windows" && (
-        <p
-          data-testid="download-smartscreen"
-          className="mt-4 border-l-2 border-amber-300/60 pl-3 text-sm text-stone-300"
-        >
-          Der Installer ist noch nicht signiert. Windows SmartScreen meldet deshalb beim ersten
-          Start „Der Computer wurde durch Windows geschützt“. Stimmt die Prüfsumme, wähle „Weitere
-          Informationen“ und dann „Trotzdem ausführen“.
-        </p>
-      )}
-    </article>
+    </div>
   );
 }

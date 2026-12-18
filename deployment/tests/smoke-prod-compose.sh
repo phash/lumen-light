@@ -92,6 +92,17 @@ hits += [k for k in c.get("volumes", {}) if "garage" in k or "minio" in k]
 hits += [f"{k}:{e}" for k, v in c.get("services", {}).items() for e in (v.get("environment") or {}) if e.startswith("GARAGE_")]
 print(",".join(hits))')"
 [ -z "$GAR" ] && ok "compose ohne Garage/S3" || bad "Garage-Reste: $GAR"
+# Redis ohne Persistenz (N9, Datenschutz: Download-Salz nie auf Platte):
+# kein Volume, --save "" und --appendonly no.
+RED="$("${C[@]}" config --format json | python3 -c '
+import json, sys
+c = json.load(sys.stdin)
+r = c["services"]["lumen-redis"]
+cmd = r.get("command") or []
+ok = (not r.get("volumes") and "lumen-redis-data" not in c.get("volumes", {})
+      and cmd[cmd.index("--save") + 1] == "" and cmd[cmd.index("--appendonly") + 1] == "no")
+print("ok" if ok else (r.get("volumes"), cmd))')"
+[ "$RED" = ok ] && ok "lumen-redis ohne Volume und ohne Persistenz" || bad "lumen-redis persistiert: $RED"
 # Prod-Datei (ohne Override): Releases-Mount read-only mit create_host_path.
 # compose config gibt create_host_path nur aus, wenn es false ist (true = Standard).
 REL="$(docker compose -p "$P" -f "$ROOT/deployment/docker-compose.prod.yml" --env-file "$T/.env" config --format json | python3 -c '
@@ -130,6 +141,7 @@ psql_app "SELECT count(*) FROM users" >/dev/null && ok "lumen_app liest users" |
 if psql_app "CREATE TABLE smoke (id int)" >/dev/null; then bad "lumen_app darf CREATE TABLE"; else ok "lumen_app ohne DDL"; fi
 
 echo "--- redis, api, web"
+EX0=("${C[@]}" exec -T)
 "${C[@]}" up -d lumen-redis lumen-api lumen-web >"$T/up.log" 2>&1 \
   || { tail -30 "$T/up.log"; bad "up"; }
 healthy() {
@@ -145,6 +157,11 @@ healthy lumen-api && ok "lumen-api healthy (read_only, ohne Start-Migration)" ||
 healthy lumen-web && ok "lumen-web healthy (read_only)" || bad "lumen-web nicht healthy"
 "${C[@]}" logs lumen-api 2>&1 | grep -q "Running upgrade" && bad "lumen-api migriert beim Start" \
   || ok "lumen-api migriert nicht beim Start"
+# Kein uvicorn-Access-Log (Pfad mit Query + IP); nginx loggt /api ohne Query.
+docker inspect -f '{{json .Config.Cmd}}' "$P-lumen-api" | grep -q -- '--no-access-log' \
+  && ok "lumen-api ohne uvicorn-Access-Log" || bad "lumen-api: --no-access-log fehlt"
+"${EX0[@]}" lumen-redis redis-cli CONFIG GET save | tail -n1 | grep -qx '' \
+  && ok "redis: save leer (live)" || bad "redis: save nicht leer"
 
 EX=("${C[@]}" exec -T)
 "${EX[@]}" lumen-api curl -fsS http://lumen-web:8080/ >/dev/null && ok "web liefert / aus" || bad "web /"

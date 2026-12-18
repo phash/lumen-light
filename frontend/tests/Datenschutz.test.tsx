@@ -24,6 +24,7 @@ describe("Datenschutz", () => {
     expect(text).toMatch(/verschlüsselt/);
     expect(text).toMatch(/nur auf dem VPS/);
     expect(text).toMatch(/nach 14 Tagen/);
+    expect(text).toMatch(/Keycloak-Datenbank/);
   });
 
   it("beschreibt Matomo ohne Tracking auf Konto- und Admin-Seiten", () => {
@@ -39,8 +40,8 @@ describe("Datenschutz", () => {
     expect(text).toMatch(/Tages/);
     expect(text).toMatch(/\/64/);
     expect(text).toMatch(/26 Stunden/);
-    expect(text).toMatch(/älter als zwei Tage/);
-    expect(text).toMatch(/nie in der Datenbank/);
+    expect(text).toMatch(/spätestens nach drei Tagen/);
+    expect(text).toMatch(/nie in der Datenbank oder auf der\s+Platte/);
   });
 
   it("beschreibt den Login aus der Desktop-App", () => {
@@ -52,6 +53,7 @@ describe("Datenschutz", () => {
 
   it("nennt oeffentliche Vorschaubilder und keine Fotos auf dem Server", () => {
     const text = pageText();
+    expect(text).toMatch(/bis zu ein Jahr/);
     expect(text).toMatch(/Vorschaubild/);
     expect(text).toMatch(/öffentlich/);
     expect(text).toMatch(/keine Fotos/);

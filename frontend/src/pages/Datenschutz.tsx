@@ -68,7 +68,7 @@ export default function Datenschutz() {
           Damit niemand den Server überlastet, zählt er Anfragen je
           IP-Adresse bzw. je Konto in festen Zeitfenstern (z.&nbsp;B. 60
           Preset-Downloads pro Minute). Diese Zähler liegen nur im
-          Zwischenspeicher des Servers (Redis) und verfallen mit ihrem
+          Zwischenspeicher des Servers (Redis, ohne Persistenz) und verfallen mit ihrem
           Zeitfenster, spätestens nach einer Stunde.
         </Item>
         <Item title="Preset-Downloads (anonym gezählt)">
@@ -78,13 +78,14 @@ export default function Datenschutz() {
           IP-Adresse (bei IPv6 nur das /64-Präfix) und einem Tageswert aus
           32 Zufallsbytes. Gespeichert werden nur dieser Hash, das Preset
           und das Datum (UTC). Der Tageswert entsteht jeden Tag neu, liegt
-          nur im Zwischenspeicher des Servers (Redis, ohne Redis im
-          Arbeitsspeicher des Servers), verfällt nach 26 Stunden und wird{" "}
-          <span className="text-stone-200">nie in der Datenbank</span>{" "}
+          nur im Arbeitsspeicher des Servers bzw. in dessen Zwischenspeicher
+          (Redis, ohne Persistenz), verfällt nach 26 Stunden und wird{" "}
+          <span className="text-stone-200">nie in der Datenbank oder auf der
+          Platte</span>{" "}
           abgelegt. Danach lässt sich der Hash keiner IP-Adresse mehr
           zuordnen. Einträge, die älter als zwei Tage sind, löscht der Server
-          automatisch; übrig bleibt nur die Gesamtzahl der Downloads am
-          Preset. Rechtsgrundlage: Art. 6 Abs. 1 lit. f DSGVO (berechtigtes
+          automatisch, also spätestens nach drei Tagen; übrig bleibt nur die
+          Gesamtzahl der Downloads am Preset. Rechtsgrundlage: Art. 6 Abs. 1 lit. f DSGVO (berechtigtes
           Interesse an einer fairen Download-Zahl ohne Personenbezug).
         </Item>
         <Item title="App-Download">
@@ -130,7 +131,7 @@ export default function Datenschutz() {
             Suchmaschinen/KI-Crawler
           </span>
           . Das Vorschaubild liegt in der Datenbank und ist über eine feste
-          öffentliche Adresse abrufbar, die Browser und Zwischenspeicher lange
+          öffentliche Adresse abrufbar, die Browser bis zu ein Jahr
           zwischenspeichern dürfen.
         </Item>
         <Item title="Marketplace-Meldungen">
@@ -184,9 +185,10 @@ export default function Datenschutz() {
         <span className="text-amber-200">Konto › Meine veröffentlichten Presets</span>. Danach
         erscheint es weder in der Liste noch im Detail, und weder Preset noch
         Vorschaubild lassen sich noch abrufen. Bereits heruntergeladene Kopien
-        bei anderen Nutzern bleiben bestehen, und Suchmaschinen sowie
-        Browser-Zwischenspeicher können den Eintrag noch einige Zeit zeigen;
-        auf Drittkopien haben wir keinen Einfluss.
+        bei anderen Nutzern bleiben bestehen. Browser, die das Vorschaubild
+        schon geladen hatten, dürfen es bis zu ein Jahr aus ihrem eigenen
+        Zwischenspeicher weiter anzeigen, und Suchmaschinen können den Eintrag
+        noch einige Zeit zeigen; auf Drittkopien haben wir keinen Einfluss.
       </p>
 
       <h2 className="mt-8 text-xl text-stone-200 italic">5b. Reichweitenmessung (Matomo)</h2>
@@ -234,7 +236,7 @@ export default function Datenschutz() {
         dem gemeldeten Preset gelöscht; zu Presets, die nicht mehr öffentlich
         sind und nicht wegen Meldungen ausgeblendet wurden, löscht der Server
         sie ein Jahr nach der Meldung. Download-Einträge löscht der Server
-        nach zwei Tagen (Abschnitt 3). Server-Logs werden durch die Rotation
+        spätestens nach drei Tagen (Abschnitt 3). Server-Logs werden durch die Rotation
         automatisch nach wenigen Wochen überschrieben.
       </p>
       <p className="mt-3">
@@ -245,7 +247,8 @@ export default function Datenschutz() {
       </p>
       <p className="mt-3">
         <span className="text-stone-200">Sicherungskopien:</span> Die
-        Datenbank wird täglich verschlüsselt (AES-256 bzw. GnuPG) gesichert.
+        Lumen-Datenbank und die Keycloak-Datenbank (Konten und Login-Daten)
+        werden täglich verschlüsselt (AES-256 bzw. GnuPG) gesichert.
         Die Sicherungen liegen derzeit nur auf dem VPS und werden dort nach 14
         Tagen automatisch gelöscht. Eine zusätzliche verschlüsselte Kopie bei
         einem getrennten Speicheranbieter ist geplant; sobald sie

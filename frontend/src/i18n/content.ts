@@ -80,7 +80,7 @@ const de: LandingContent = {
     },
     {
       title: "Katalog und Kamera-Import",
-      body: "Ordner einlesen oder direkt von der Speicherkarte importieren. Sterne, Farblabels und Markierungen, Filter und Sortierung; Bewertungen landen auf Wunsch auch in XMP-Dateien.",
+      body: "Ordner einlesen oder direkt von der Speicherkarte importieren. Sterne, Farblabels und Markierungen, Filter und Sortierung; Bewertungen und Farblabels landen auch in XMP-Dateien (abschaltbar).",
     },
     {
       title: "Lupe und Vergleich",
@@ -217,7 +217,7 @@ const en: LandingContent = {
     },
     {
       title: "Catalog and card import",
-      body: "Add folders or import straight from a memory card. Stars, colour labels and flags, filters and sorting; ratings can also go to XMP files.",
+      body: "Add folders or import straight from a memory card. Stars, colour labels and flags, filters and sorting; ratings and colour labels also go to XMP files (can be turned off).",
     },
     {
       title: "Loupe and compare",
