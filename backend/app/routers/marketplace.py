@@ -18,7 +18,6 @@ from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
-from slowapi.util import get_remote_address
 from sqlalchemy import desc, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -175,7 +174,7 @@ async def get_marketplace_preset(
 
 # Limits gelten je IP ueber alle Presets (scope statt URL als Zaehler-Schluessel).
 @router.get("/presets/{preset_id}/preview.jpg")
-@limiter.shared_limit("300/minute", scope="mp-preview", key_func=get_remote_address)
+@limiter.shared_limit("300/minute", scope="mp-preview", key_func=downloads.request_client_key)
 async def get_marketplace_preview(
     request: Request,
     preset_id: UUID,
@@ -207,7 +206,7 @@ async def get_marketplace_preview(
 
 
 @router.get("/presets/{preset_id}/download", response_model=MarketplaceDownloadOut)
-@limiter.shared_limit("60/minute", scope="mp-download", key_func=get_remote_address)
+@limiter.shared_limit("60/minute", scope="mp-download", key_func=downloads.request_client_key)
 async def download_marketplace_preset(
     request: Request,
     preset_id: UUID,

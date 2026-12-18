@@ -124,3 +124,121 @@ async def test_vorschau_limit_zaehlt_ueber_presets_je_ip(client, user_a, db_sess
         assert codes[300] == 429
     finally:
         limiter.reset()
+
+
+def test_daily_salt_thread_sicher_bei_neuem_tag(monkeypatch):
+    import threading
+
+    monkeypatch.setattr(downloads, "_redis_uri", lambda: None)
+    downloads._memory_salts.clear()
+    downloads._memory_salts[date(2026, 1, 1)] = b"x" * 32
+    downloads._memory_salts[date(2026, 1, 2)] = b"y" * 32
+    day = date(2026, 6, 1)
+    results, errors = [], []
+    barrier = threading.Barrier(16)
+
+    def work():
+        try:
+            barrier.wait()
+            results.append(downloads.daily_salt(day))
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=work) for _ in range(16)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+    assert len(results) == 16 and len(set(results)) == 1
+
+
+class _FakeRedis:
+    calls: list = []
+    stored: dict = {}
+    other_process_value = None
+
+    @classmethod
+    def from_url(cls, uri, **kw):
+        return cls()
+
+    def set(self, key, value, nx=False, ex=None):
+        _FakeRedis.calls.append(("set", key, nx, ex))
+        if nx and key not in _FakeRedis.stored:
+            _FakeRedis.stored[key] = _FakeRedis.other_process_value or value
+        return True
+
+    def get(self, key):
+        _FakeRedis.calls.append(("get", key))
+        return _FakeRedis.stored.get(key)
+
+    def close(self):
+        pass
+
+
+def test_daily_salt_redis_wird_je_tag_gecacht(monkeypatch):
+    monkeypatch.setattr(downloads, "_redis_uri", lambda: "redis://x/0")
+    monkeypatch.setattr(downloads.redis, "Redis", _FakeRedis)
+    downloads._redis_salts.clear()
+    _FakeRedis.calls, _FakeRedis.stored = [], {}
+    _FakeRedis.other_process_value = b"z" * 32  # anderer Prozess war zuerst
+    day = date(2026, 7, 1)
+    salt = downloads.daily_salt(day)
+    key = "lumen:dl-salt:2026-07-01"
+    assert salt == b"z" * 32  # GET gewinnt
+    assert _FakeRedis.calls[0] == ("set", key, True, 93600)
+    assert _FakeRedis.calls[1] == ("get", key)
+    n = len(_FakeRedis.calls)
+    assert downloads.daily_salt(day) == salt
+    assert len(_FakeRedis.calls) == n  # kein weiterer Redis-Zugriff
+    downloads._redis_salts.clear()
+
+
+def test_client_key_normalisierung():
+    assert downloads.client_key("1.2.3.4") == "1.2.3.4"
+    assert downloads.client_key("::ffff:1.2.3.4") == "1.2.3.4"
+    a = downloads.client_key("2001:db8:1:2:aaaa::1")
+    assert a == downloads.client_key("2001:db8:1:2:bbbb::9")
+    assert a != downloads.client_key("2001:db8:1:3::1")
+    assert downloads.client_key("") == ""
+    assert downloads.client_key("kein-ip") == "kein-ip"
+
+
+async def test_ipv6_gleiches_64_zaehlt_einmal_anderes_getrennt(db_session, user_a):
+    p = await seed_preset(db_session, user_a["user"]["id"], "v6")
+    day = date(2026, 12, 3)
+    assert await downloads.record(db_session, p.id, "2001:db8:1:2::1", day) is True
+    assert await downloads.record(db_session, p.id, "2001:db8:1:2:ffff::7", day) is False
+    assert await downloads.record(db_session, p.id, "2001:db8:1:3::1", day) is True
+    assert await downloads.record(db_session, p.id, "", day) is True
+    assert await downloads.record(db_session, p.id, "muell", day) is True
+    assert await _count(db_session, p.id) == 4
+
+
+async def test_ipv6_limit_bucket_je_64(user_a, db_session, monkeypatch):
+    import httpx
+    from app.database import get_db
+    from app.main import app
+
+    limiter = await _limit_on(monkeypatch)
+
+    async def _db():
+        yield db_session
+
+    app.dependency_overrides[get_db] = _db
+    try:
+        p = await seed_preset(db_session, user_a["user"]["id"], "v6l")
+        url = f"/api/v1/marketplace/presets/{p.id}/download"
+
+        async def hit(ip):
+            t = httpx.ASGITransport(app=app, client=(ip, 1234))
+            async with httpx.AsyncClient(transport=t, base_url="http://t") as c:
+                return (await c.get(url)).status_code
+
+        for i in range(60):
+            assert await hit(f"2001:db8:1:2::{i + 1:x}") == 200
+        assert await hit("2001:db8:1:2:ffff::1") == 429  # gleiches /64
+        assert await hit("2001:db8:1:9::1") == 200  # anderes /64
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+        limiter.reset()
