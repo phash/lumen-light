@@ -1,64 +1,64 @@
 /**
- * Preset-Marketplace (F1).
+ * Preset-Marketplace (F1, N9).
  *
- * Liste oeffentlicher Presets mit Genre-Filter, Suche, Sort, Pagination.
- * Karten-Klick oeffnet Detail-Modal mit Anwenden / Zu-Presets-Kopieren /
- * Melden. Anwenden merkt das Preset fuer das naechste Bild vor
- * (editor/pendingPreset.ts) und kehrt in den Editor zurueck — zum Bild,
- * von dem der Editor-Link kam, sonst in den leeren Editor.
+ * Liste oeffentlicher Presets mit Genre-Filter, Suche, Sortierung und
+ * Cursor-Paginierung. Karten-Klick oeffnet das Detail mit „Als YAML
+ * herunterladen“ (Format `lumenProfile: 1`, Import in der Desktop-App) und,
+ * nur angemeldet, „Melden“. Anwenden gibt es nur noch in der App.
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useAuth } from "react-oidc-context";
-import { useLocation, useNavigate } from "react-router-dom";
+import { Link, useLocation } from "react-router-dom";
 
 import {
-  ApiError,
-  type MarketplaceDetail,
-  type MarketplaceListItem,
+  type MarketplacePreset,
   type PresetGenre,
 } from "../api/client";
 import { useApi } from "../api/use-api";
-import AutoFocusButton from "../components/AutoFocusButton";
 import Modal from "../components/Modal";
-import { useFocusRequest } from "../hooks/useFocusRequest";
 import { usePageMeta } from "../hooks/usePageMeta";
 import { CONTENT } from "../i18n/content";
-import { defaultAdjustments } from "../editor/adjustments";
-import { wireToMasks } from "../editor/maskSerializer";
-import { setPendingPreset } from "../editor/pendingPreset";
-import { useEditorStore } from "../editor/store";
-
-import { ALL_GENRES, GENRE_LABEL } from "../editor/genreLabel";
+import { presetYamlFile, saveYamlFile } from "../marketplace/downloadYaml";
+import { ALL_GENRES, GENRE_LABEL, genreLabel, groupLabel } from "../marketplace/genre";
+import { resolvePreviewUrl } from "../marketplace/previewUrl";
+import { RUNTIME_CONFIG } from "../runtime-config";
 import MarketplaceIntro from "./MarketplaceIntro";
 
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** Fehlertext fuer den Nutzer: Server-Meldung (ApiError.message) oder Rueckfall. */
+function errorText(err: unknown, fallback: string): string {
+  return err instanceof Error && err.message ? err.message : fallback;
+}
 
-/** Bibliotheksbild aus dem Router-State des Editor-Links (nur UUIDs). */
-function readReturnImageId(state: unknown): string | null {
-  if (!state || typeof state !== "object") return null;
-  const { returnImageId } = state as Record<string, unknown>;
-  return typeof returnImageId === "string" && UUID_RE.test(returnImageId)
-    ? returnImageId
-    : null;
+/** Veroeffentlichungsdatum als TT.MM.JJJJ (UTC, wie vom Server geliefert). */
+function formatDate(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  return new Intl.DateTimeFormat("de-DE", {
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+    timeZone: "UTC",
+  }).format(d);
+}
+
+function previewSrc(previewUrl: string): string {
+  return resolvePreviewUrl(RUNTIME_CONFIG.API_BASE, previewUrl);
 }
 
 export default function Marketplace() {
   usePageMeta(CONTENT.de.marketplace.title);
   const api = useApi();
-  const navigate = useNavigate();
-  const location = useLocation();
-  const returnImageId = readReturnImageId(location.state);
   const [genre, setGenre] = useState<PresetGenre | "">("");
   const [q, setQ] = useState("");
   const [debouncedQ, setDebouncedQ] = useState("");
   const [sort, setSort] = useState<"new" | "popular">("new");
-  const [items, setItems] = useState<MarketplaceListItem[]>([]);
+  const [items, setItems] = useState<MarketplacePreset[]>([]);
   const [cursor, setCursor] = useState<string | null>(null);
   // Initial true: zwischen Mount und erstem Fetch sehen wir sonst den
   // Empty-State faelschlich.
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [selected, setSelected] = useState<MarketplaceDetail | null>(null);
+  const [selected, setSelected] = useState<MarketplacePreset | null>(null);
   // ID der Karte, deren Detail gerade geladen wird (Lade-Feedback).
   const [detailLoadingId, setDetailLoadingId] = useState<string | null>(null);
   // Welcher Ladevorgang fehlschlug — steuert „Erneut versuchen".
@@ -82,7 +82,7 @@ export default function Marketplace() {
     setError(null);
     setFailed(null);
     api
-      .listMarketplacePresets({
+      .listMarketplace({
         genre: genre || undefined,
         q: debouncedQ || undefined,
         sort,
@@ -94,7 +94,7 @@ export default function Marketplace() {
       })
       .catch((err: unknown) => {
         if (reqId !== reqIdRef.current) return;
-        setError(err instanceof Error ? err.message : "Laden fehlgeschlagen");
+        setError(errorText(err, "Laden fehlgeschlagen"));
         setFailed("list");
       })
       .finally(() => {
@@ -109,7 +109,7 @@ export default function Marketplace() {
     setError(null);
     setFailed(null);
     api
-      .listMarketplacePresets({
+      .listMarketplace({
         genre: genre || undefined,
         q: debouncedQ || undefined,
         sort,
@@ -122,7 +122,7 @@ export default function Marketplace() {
       })
       .catch((err: unknown) => {
         if (reqId !== reqIdRef.current) return;
-        setError(err instanceof Error ? err.message : "Laden fehlgeschlagen");
+        setError(errorText(err, "Laden fehlgeschlagen"));
         setFailed("more");
       })
       .finally(() => {
@@ -142,7 +142,7 @@ export default function Marketplace() {
         const detail = await api.getMarketplacePreset(id);
         setSelected(detail);
       } catch (err) {
-        setError(err instanceof Error ? err.message : "Detail-Laden fehlgeschlagen");
+        setError(errorText(err, "Detail-Laden fehlgeschlagen"));
       } finally {
         setDetailLoadingId(null);
       }
@@ -155,8 +155,8 @@ export default function Marketplace() {
       <MarketplaceIntro lang="de" />
       <h2 className="text-3xl text-stone-100">Marketplace</h2>
       <p className="mt-2 text-sm text-stone-400">
-        Öffentliche Presets aus der Community — anwenden, zu deinen Presets
-        kopieren oder melden.
+        Öffentliche Presets aus der Community — als YAML herunterladen und in
+        der Lumen-Desktop-App importieren.
       </p>
 
       <div className="mt-6 flex flex-wrap items-center gap-2">
@@ -296,18 +296,7 @@ export default function Marketplace() {
       )}
 
       {selected && (
-        <DetailModal
-          detail={selected}
-          onClose={() => setSelected(null)}
-          returnImageId={returnImageId}
-          onApplied={() => {
-            void navigate(
-              returnImageId
-                ? `/editor?image=${encodeURIComponent(returnImageId)}`
-                : "/editor",
-            );
-          }}
-        />
+        <DetailModal detail={selected} onClose={() => setSelected(null)} />
       )}
     </section>
   );
@@ -319,252 +308,175 @@ export default function Marketplace() {
 function DetailModal({
   detail,
   onClose,
-  onApplied,
-  returnImageId,
 }: {
-  detail: MarketplaceDetail;
+  detail: MarketplacePreset;
   onClose: () => void;
-  onApplied: () => void;
-  /** Bild, auf das das Preset nach dem Zurueckkehren angewendet wird. */
-  returnImageId: string | null;
 }) {
-    const api = useApi();
-    const auth = useAuth();
-    const navigate = useNavigate();
-    const location = useLocation();
-    const [busy, setBusy] = useState<"apply" | "fork" | "report" | null>(null);
-    const [feedback, setFeedback] = useState<string | null>(null);
-    const [reportReason, setReportReason] = useState("");
-    // Inline-Rueckfrage statt window.confirm, wenn die aktuelle
-    // Bearbeitung ueberschrieben wuerde.
-    const [confirmOverwrite, setConfirmOverwrite] = useState(false);
-    const requestFocus = useFocusRequest();
+  const api = useApi();
+  const auth = useAuth();
+  const location = useLocation();
+  const [busy, setBusy] = useState<"download" | "report" | null>(null);
+  const [feedback, setFeedback] = useState<string | null>(null);
+  const [reportReason, setReportReason] = useState("");
 
-    // Browsen ist oeffentlich; Aktionen brauchen ein Konto. Anonyme User
-    // werden zur Anmeldung geschickt (mit Rueck-Pfad wie in RequireAuth),
-    // statt einen 401 zu provozieren.
-    const requireLogin = (): boolean => {
-      if (auth.isAuthenticated) return false;
-      void navigate("/login", { state: { from: location } });
-      return true;
-    };
+  const onDownload = async () => {
+    setBusy("download");
+    setFeedback(null);
+    try {
+      const dl = await api.downloadMarketplacePreset(detail.id);
+      saveYamlFile(presetYamlFile(dl));
+    } catch (err) {
+      setFeedback(errorText(err, "Herunterladen fehlgeschlagen"));
+    } finally {
+      setBusy(null);
+    }
+  };
 
-    const onApply = async (force = false) => {
-      if (requireLogin()) return;
-      // Schutz vor unbeabsichtigtem Verlust: kehrt "Anwenden" zu einem
-      // bearbeiteten Bild zurueck (Editor-Link), vor dem Ueberschreiben
-      // nachfragen. Der Store haelt dann noch dessen Stand.
-      const current = useEditorStore.getState();
-      const dirty =
-        returnImageId !== null &&
-        (current.masks.length > 0 ||
-        Object.entries(current.adjustments).some(([k, v]) => {
-          if (k === "hsl" || k === "toneCurve") return v !== null;
-          // Prozessversion ist kein Regler, sondern Pipeline-Wahl.
-          if (k === "processVersion") return false;
-          // N5: gegen den Standardwert (noiseReductionDetail = 0.5), nicht gegen 0.
-          const standard = (defaultAdjustments() as unknown as Record<string, unknown>)[k];
-          return typeof v === "number" && Math.abs(v - (typeof standard === "number" ? standard : 0)) > 1e-4;
-        }));
-      if (dirty && !force) {
-        setConfirmOverwrite(true);
-        return;
-      }
-      setConfirmOverwrite(false);
-      setBusy("apply");
-      try {
-        const res = await api.applyMarketplacePreset(detail.id);
-        // Nicht direkt in den Store: der naechste Bild-Load setzt ihn zurueck.
-        setPendingPreset({
-          name: detail.name,
-          adjustments: res.adjustments,
-          masks: wireToMasks(res.masks),
-        });
-        onApplied();
-      } catch (err) {
-        setFeedback(err instanceof Error ? err.message : "Anwenden fehlgeschlagen");
-      } finally {
-        setBusy(null);
-      }
-    };
+  const onReport = async () => {
+    const reason = reportReason.trim();
+    if (reason.length < 1) return;
+    setBusy("report");
+    setFeedback(null);
+    try {
+      await api.reportPreset(detail.id, reason);
+      setFeedback("Meldung gesendet — danke.");
+    } catch (err) {
+      setFeedback(errorText(err, "Melden fehlgeschlagen"));
+    } finally {
+      setBusy(null);
+    }
+  };
 
-    const onFork = async () => {
-      if (requireLogin()) return;
-      setBusy("fork");
-      try {
-        await api.forkMarketplacePreset(detail.id);
-        setFeedback("Zu deinen Presets hinzugefügt.");
-      } catch (err) {
-        setFeedback(err instanceof Error ? err.message : "Kopieren fehlgeschlagen");
-      } finally {
-        setBusy(null);
-      }
-    };
+  const published = formatDate(detail.publishedAt);
 
-    const onReport = async () => {
-      if (requireLogin()) return;
-      const reason = reportReason.trim();
-      if (reason.length < 1) return;
-      setBusy("report");
-      try {
-        await api.reportMarketplacePreset(detail.id, reason);
-        setFeedback("Meldung gesendet — danke.");
-      } catch (err) {
-        if (err instanceof ApiError && err.status === 409) {
-          setFeedback("Du hast dieses Preset bereits gemeldet.");
-        } else {
-          setFeedback(err instanceof Error ? err.message : "Melden fehlgeschlagen");
-        }
-      } finally {
-        setBusy(null);
-      }
-    };
-
-    return (
-      <Modal
-        onClose={onClose}
-        testId="marketplace-detail-modal"
-        labelledBy="marketplace-detail-title"
-        backdropClassName="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4"
-        cardClassName="bg-stone-950 border border-stone-700 max-w-2xl w-full max-h-[90vh] overflow-y-auto"
-      >
-          {detail.previewUrl ? (
-            <img
-              src={detail.previewUrl}
-              alt={`Vorschau: ${detail.name}`}
-              className="w-full h-64 object-contain bg-stone-900"
-            />
-          ) : (
-            <div className="w-full h-64 bg-stone-900" />
-          )}
-          <div className="p-5 space-y-3 text-stone-300">
-            <div className="flex items-start justify-between gap-3">
-              <div>
-                <h2 id="marketplace-detail-title" className="text-xl text-stone-100">{detail.name}</h2>
-                <p className="text-sm text-stone-400">
-                  {detail.creatorHandle ? `@${detail.creatorHandle}` : "Anonym"}
-                  {detail.genre ? ` · ${GENRE_LABEL[detail.genre]}` : ""}
-                </p>
-              </div>
-              <span className="text-xs text-stone-400 tabular-nums">
-                {detail.applyCount} Anwendungen
-              </span>
-            </div>
-            {detail.description && (
-              <p className="text-sm whitespace-pre-wrap">{detail.description}</p>
-            )}
-            {detail.creatorBio && (
-              <p className="text-xs text-stone-400 italic">{detail.creatorBio}</p>
-            )}
-
-            <div role="status" className="text-xs text-amber-200">
-              {feedback}
-            </div>
-
-            {confirmOverwrite && (
-              <div
-                data-testid="marketplace-overwrite-confirm"
-                className="border border-amber-300/40 bg-amber-200/5 p-3 text-xs space-y-2"
-              >
-                <p className="text-stone-200">
-                  Deine aktuelle Bearbeitung wird durch dieses Preset
-                  überschrieben. Fortfahren?
-                </p>
-                <div className="flex gap-2">
-                  <AutoFocusButton
-                    data-testid="marketplace-overwrite-yes"
-                    disabled={busy !== null}
-                    onClick={() => void onApply(true)}
-                    className="px-3 py-1 uppercase tracking-[0.2em] bg-amber-200/15 border border-amber-300 text-amber-200 hover:bg-amber-200/25 disabled:opacity-50"
-                  >
-                    Überschreiben
-                  </AutoFocusButton>
-                  <button
-                    type="button"
-                    data-testid="marketplace-overwrite-no"
-                    onClick={() => {
-                      setConfirmOverwrite(false);
-                      requestFocus("marketplace-apply");
-                    }}
-                    className="px-3 py-1 uppercase tracking-[0.2em] text-stone-400 hover:text-stone-200"
-                  >
-                    Abbrechen
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {!auth.isAuthenticated && (
-              <p
-                className="text-xs text-amber-200/80"
-                data-testid="marketplace-anon-hint"
-              >
-                Melde dich an, um dieses Preset anzuwenden, zu kopieren oder zu
-                melden.
-              </p>
-            )}
-
-            <div className="flex flex-wrap gap-2 pt-2">
-              <button
-                type="button"
-                disabled={busy !== null}
-                onClick={() => void onApply()}
-                data-testid="marketplace-apply"
-                className="px-4 py-2 text-xs uppercase tracking-[0.2em] bg-amber-200/15 border border-amber-300 text-amber-200 hover:bg-amber-200/25 disabled:opacity-50"
-              >
-                Anwenden
-              </button>
-              <button
-                type="button"
-                disabled={busy !== null}
-                onClick={() => void onFork()}
-                data-testid="marketplace-fork"
-                className="px-4 py-2 text-xs uppercase tracking-[0.2em] border border-stone-700 text-stone-300 hover:border-amber-300/40 disabled:opacity-50"
-              >
-                Zu meinen Presets
-              </button>
-              <button
-                type="button"
-                onClick={onClose}
-                className="px-4 py-2 text-xs uppercase tracking-[0.2em] text-stone-400 hover:text-stone-200"
-              >
-                Schließen
-              </button>
-            </div>
-
-            <details className="pt-2 text-xs">
-              <summary className="cursor-pointer text-stone-400 hover:text-stone-200">
-                Melden
-              </summary>
-              <div className="mt-2 space-y-2">
-                <label htmlFor="marketplace-report-reason" className="sr-only">
-                  Grund der Meldung
-                </label>
-                <textarea
-                  id="marketplace-report-reason"
-                  value={reportReason}
-                  onChange={(e) => setReportReason(e.target.value)}
-                  rows={2}
-                  maxLength={500}
-                  placeholder="Grund — Spam, Plagiat, NSFW …"
-                  className="w-full bg-stone-900 border border-stone-700 text-stone-200 p-2"
-                  data-testid="marketplace-report-reason"
-                />
-                <button
-                  type="button"
-                  disabled={busy !== null || reportReason.trim().length === 0}
-                  onClick={() => void onReport()}
-                  data-testid="marketplace-report-submit"
-                  className="px-3 py-1 uppercase tracking-[0.2em] border border-red-900 text-red-300 hover:bg-red-900/20 disabled:opacity-50"
-                >
-                  Senden
-                </button>
-              </div>
-            </details>
+  return (
+    <Modal
+      onClose={onClose}
+      testId="marketplace-detail-modal"
+      labelledBy="marketplace-detail-title"
+      backdropClassName="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4"
+      cardClassName="bg-stone-950 border border-stone-700 max-w-2xl w-full max-h-[90vh] overflow-y-auto"
+    >
+      <img
+        src={previewSrc(detail.previewUrl)}
+        alt={`Vorschau: ${detail.name}`}
+        className="w-full h-64 object-contain bg-stone-900"
+      />
+      <div className="p-5 space-y-3 text-stone-300">
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <h2 id="marketplace-detail-title" className="text-xl text-stone-100">
+              {detail.name}
+            </h2>
+            <p className="text-sm text-stone-400">
+              {detail.author.displayName}
+              {detail.genre ? ` · ${genreLabel(detail.genre)}` : ""}
+              {published ? ` · ${published}` : ""}
+            </p>
           </div>
-      </Modal>
-    );
-  }
+          <span className="text-xs text-stone-400 tabular-nums">
+            {detail.downloads} {detail.downloads === 1 ? "Download" : "Downloads"}
+          </span>
+        </div>
+        {detail.description && (
+          <p className="text-sm whitespace-pre-wrap">{detail.description}</p>
+        )}
+        {detail.groups.length > 0 && (
+          <div>
+            <h3 className="text-xs uppercase tracking-[0.2em] text-stone-400">
+              Setzt
+            </h3>
+            <ul
+              className="mt-1 flex flex-wrap gap-1 text-xs"
+              data-testid="marketplace-detail-groups"
+            >
+              {detail.groups.map((g) => (
+                <li key={g} className="px-2 py-0.5 border border-stone-700 text-stone-300">
+                  {groupLabel(g)}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        <div role="status" className="text-xs text-amber-200" data-testid="marketplace-detail-feedback">
+          {feedback}
+        </div>
+
+        <div className="flex flex-wrap gap-2 pt-2">
+          <button
+            type="button"
+            disabled={busy !== null}
+            onClick={() => void onDownload()}
+            data-testid="marketplace-download-yaml"
+            className="px-4 py-2 text-xs uppercase tracking-[0.2em] bg-amber-200/15 border border-amber-300 text-amber-200 hover:bg-amber-200/25 disabled:opacity-50"
+          >
+            {busy === "download" ? "Lädt …" : "Als YAML herunterladen"}
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-4 py-2 text-xs uppercase tracking-[0.2em] text-stone-400 hover:text-stone-200"
+          >
+            Schließen
+          </button>
+        </div>
+        <p className="text-xs text-stone-400">
+          Die Datei lässt sich in der{" "}
+          <Link to="/download" className="underline hover:text-amber-200">
+            Lumen-Desktop-App
+          </Link>{" "}
+          importieren.
+        </p>
+
+        {auth.isAuthenticated ? (
+          <details className="pt-2 text-xs">
+            <summary className="cursor-pointer text-stone-400 hover:text-stone-200">
+              Melden
+            </summary>
+            <div className="mt-2 space-y-2">
+              <label htmlFor="marketplace-report-reason" className="sr-only">
+                Grund der Meldung
+              </label>
+              <textarea
+                id="marketplace-report-reason"
+                value={reportReason}
+                onChange={(e) => setReportReason(e.target.value)}
+                rows={2}
+                maxLength={500}
+                placeholder="Grund — Spam, Plagiat, NSFW …"
+                className="w-full bg-stone-900 border border-stone-700 text-stone-200 p-2"
+                data-testid="marketplace-report-reason"
+              />
+              <button
+                type="button"
+                disabled={busy !== null || reportReason.trim().length === 0}
+                onClick={() => void onReport()}
+                data-testid="marketplace-report-submit"
+                className="px-3 py-1 uppercase tracking-[0.2em] border border-red-900 text-red-300 hover:bg-red-900/20 disabled:opacity-50"
+              >
+                Senden
+              </button>
+            </div>
+          </details>
+        ) : (
+          <p className="pt-2 text-xs text-amber-200/80" data-testid="marketplace-anon-hint">
+            Zum Melden bitte{" "}
+            <Link
+              to="/login"
+              state={{ from: location }}
+              data-testid="marketplace-login-to-report"
+              className="underline hover:text-amber-100"
+            >
+              anmelden
+            </Link>
+            .
+          </p>
+        )}
+      </div>
+    </Modal>
+  );
+}
 
 function genreBtn(active: boolean): string {
   return `px-3 py-1.5 text-xs uppercase tracking-[0.2em] border ${
@@ -579,7 +491,7 @@ function MarketplaceCard({
   busy,
   onClick,
 }: {
-  item: MarketplaceListItem;
+  item: MarketplacePreset;
   busy: boolean;
   onClick: () => void;
 }) {
@@ -593,23 +505,21 @@ function MarketplaceCard({
         busy ? "opacity-60 cursor-progress" : ""
       }`}
     >
-      {item.previewUrl ? (
-        <img
-          src={item.previewUrl}
-          alt=""
-          className="w-full aspect-square object-cover"
-          loading="lazy"
-        />
-      ) : (
-        <div className="w-full aspect-square bg-stone-900" />
-      )}
+      <img
+        src={previewSrc(item.previewUrl)}
+        alt=""
+        className="w-full aspect-square object-cover bg-stone-900"
+        loading="lazy"
+      />
       <div className="p-3 space-y-1">
         <div className="text-stone-200 truncate" title={item.name}>
           {item.name}
         </div>
         <div className="flex items-center justify-between text-[11px] text-stone-400">
-          <span>{item.creatorHandle ? `@${item.creatorHandle}` : "Anonym"}</span>
-          <span className="tabular-nums">{item.applyCount}×</span>
+          <span className="truncate">{item.author.displayName}</span>
+          <span className="tabular-nums" title="Downloads">
+            {item.downloads}↓
+          </span>
         </div>
       </div>
     </button>

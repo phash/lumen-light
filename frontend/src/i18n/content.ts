@@ -45,17 +45,14 @@ export interface LandingContent {
 export interface HeaderContent {
   readonly nav: {
     readonly start: string;
-    readonly editor: string;
-    readonly library: string;
     readonly marketplace: string;
+    readonly download: string;
     readonly account: string;
     readonly admin: string;
   };
   readonly mainNavLabel: string;
   readonly menuOpen: string;
   readonly menuClose: string;
-  readonly feedback: string;
-  readonly feedbackLabel: string;
   readonly login: string;
   readonly logout: string;
   readonly langSwitchLabel: string;
@@ -74,10 +71,10 @@ const de: LandingContent = {
     h1: "Die kostenlose Lightroom-Alternative im Browser",
     tagline:
       "RAW entwickeln direkt im Browser — leichtgewichtig, ohne Abo, ohne Cloud-Zwang. Deine Bilder bleiben auf deinem Gerät.",
-    ctaStartAnon: "Anmelden & starten",
-    ctaStartAuth: "Im Editor starten",
-    ctaDemoAnon: "Anmelden & ausprobieren",
-    ctaDemoAuth: "Beispielbild ausprobieren",
+    ctaStartAnon: "Zum Marketplace",
+    ctaStartAuth: "Zum Marketplace",
+    ctaDemoAnon: "Desktop-App laden",
+    ctaDemoAuth: "Desktop-App laden",
   },
   featuresHeading: "Was Lumen kann",
   features: [
@@ -168,9 +165,9 @@ const de: LandingContent = {
   marketplace: {
     title: "Kostenlose Presets — Lumen · light Marketplace",
     description:
-      "Kostenlose Foto-Presets für Lumen · light, die browser-basierte Lightroom-Alternative. Ohne Konto stöbern, mit einem Klick anwenden.",
+      "Kostenlose Foto-Presets für Lumen · light, den RAW-Entwickler für Linux und Windows. Ohne Konto stöbern und als Datei herunterladen.",
     heading: "Kostenlose Presets",
-    body: "Stöbere ohne Konto durch von der Community geteilte Presets für Lumen · light — die kostenlose, browser-basierte Lightroom-Alternative. Anwenden und Forken brauchen nur einen kostenlosen Login.",
+    body: "Stöbere ohne Konto durch von der Community geteilte Presets für Lumen · light und lade sie als YAML-Datei herunter. Importiert und angewendet werden sie in der Lumen-Desktop-App.",
   },
   howto: {
     name: "RAW im Browser entwickeln",
@@ -185,17 +182,14 @@ const de: LandingContent = {
   header: {
     nav: {
       start: "Start",
-      editor: "Editor",
-      library: "Bibliothek",
       marketplace: "Marketplace",
-      account: "Account",
+      download: "Download",
+      account: "Konto",
       admin: "Admin",
     },
     mainNavLabel: "Hauptnavigation",
     menuOpen: "Menü öffnen",
     menuClose: "Menü schließen",
-    feedback: "Feedback",
-    feedbackLabel: "Feedback senden",
     login: "Login",
     logout: "Logout",
     langSwitchLabel: "Sprache",
@@ -215,10 +209,10 @@ const en: LandingContent = {
     h1: "The free, browser-based Lightroom alternative for RAW",
     tagline:
       "Develop RAW photos right in your browser — lightweight, no subscription, no forced cloud. Your images stay on your device.",
-    ctaStartAnon: "Sign in & start",
-    ctaStartAuth: "Open the editor",
-    ctaDemoAnon: "Sign in & try it",
-    ctaDemoAuth: "Try a sample image",
+    ctaStartAnon: "Browse the marketplace",
+    ctaStartAuth: "Browse the marketplace",
+    ctaDemoAnon: "Get the desktop app",
+    ctaDemoAuth: "Get the desktop app",
   },
   featuresHeading: "What Lumen does",
   features: [
@@ -309,9 +303,9 @@ const en: LandingContent = {
   marketplace: {
     title: "Free presets — Lumen Marketplace",
     description:
-      "Free photo presets for Lumen, the browser-based Lightroom alternative. Browse without an account, apply in one click.",
+      "Free photo presets for Lumen, the RAW developer for Linux and Windows. Browse without an account and download them as a file.",
     heading: "Free presets",
-    body: "Browse community-shared presets for Lumen — the free, browser-based Lightroom alternative — without an account. Applying and forking just need a free login.",
+    body: "Browse community-shared presets for Lumen without an account and download them as a YAML file. You import and apply them in the Lumen desktop app.",
   },
   howto: {
     name: "Develop RAW in your browser",
@@ -326,17 +320,14 @@ const en: LandingContent = {
   header: {
     nav: {
       start: "Home",
-      editor: "Editor",
-      library: "Library",
       marketplace: "Marketplace",
+      download: "Download",
       account: "Account",
       admin: "Admin",
     },
     mainNavLabel: "Main navigation",
     menuOpen: "Open menu",
     menuClose: "Close menu",
-    feedback: "Feedback",
-    feedbackLabel: "Send feedback",
     login: "Login",
     logout: "Logout",
     langSwitchLabel: "Language",

@@ -6,7 +6,7 @@ import { useApi } from "../api/use-api";
 import {
   ApiError,
   type MeExport,
-  type Preset,
+  type PublishedPreset,
   type User,
 } from "../api/client";
 import { clearOfflineCaches } from "../auth/clearCaches";
@@ -20,18 +20,9 @@ import {
   type ResumeLocationState,
 } from "../auth/reauth";
 import AutoFocusButton from "../components/AutoFocusButton";
-import {
-  isFaceDetectionConsented,
-  setFaceDetectionConsent,
-} from "../editor/consent";
-import { genreLabel } from "../editor/genreLabel";
-import {
-  getSingleKeyShortcutsEnabled,
-  setSingleKeyShortcutsEnabled,
-} from "../editor/shortcutPrefs";
 import { TITLE_SUFFIX, usePageMeta } from "../hooks/usePageMeta";
 import { useFocusRequest } from "../hooks/useFocusRequest";
-import { getOnboardingState, resetOnboarding } from "../onboarding/state";
+import { genreLabel } from "../marketplace/genre";
 
 // Backend-Regel fuer Handles (siehe schemas.py): 3–40 Zeichen, a-z 0-9 -.
 const HANDLE_RE = /^[a-z0-9-]{3,40}$/;
@@ -45,7 +36,7 @@ export function validateHandle(handle: string): string | null {
 }
 
 export default function Account() {
-  usePageMeta(`Account${TITLE_SUFFIX}`);
+  usePageMeta(`Konto${TITLE_SUFFIX}`);
   const api = useApi();
   const requestFocus = useFocusRequest();
   const auth = useAuth();
@@ -88,19 +79,16 @@ export default function Account() {
   );
   const [profileFeedback, setProfileFeedback] = useState<string | null>(null);
   const [handleError, setHandleError] = useState<string | null>(null);
-  const [published, setPublished] = useState<Preset[]>([]);
+  const [published, setPublished] = useState<PublishedPreset[]>([]);
   const [publishedLoaded, setPublishedLoaded] = useState(false);
   // Nicht-blockierender Lade-Hinweis fuer Profil/veroeffentlichte Presets —
   // sonst sieht der User bei einem Backend-Ausfall leere Felder/Listen, ohne
   // zu wissen, dass das Laden fehlschlug.
   const [loadNotice, setLoadNotice] = useState<string | null>(null);
-  const [faceConsent, setFaceConsent] = useState<boolean>(() =>
-    isFaceDetectionConsented(),
-  );
-  const [onboardingState] = useState(() => getOnboardingState());
-  const [singleKeyShortcuts, setSingleKeyShortcuts] = useState<boolean>(() =>
-    getSingleKeyShortcutsEnabled(),
-  );
+  // Zurueckziehen ist endgueltig: erst nach Rueckfrage (ID des Eintrags).
+  const [confirmWithdrawId, setConfirmWithdrawId] = useState<string | null>(null);
+  const [withdrawBusy, setWithdrawBusy] = useState<string | null>(null);
+  const [publishedFeedback, setPublishedFeedback] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -133,7 +121,7 @@ export default function Account() {
         if (!cancelled) setLoadNotice("Einige Kontodaten konnten nicht geladen werden.");
       });
     void api
-      .listPublishedPresets()
+      .getPublishedPresets()
       .then((list) => {
         if (!cancelled) setPublished(list);
       })
@@ -170,29 +158,23 @@ export default function Account() {
     }
   };
 
-  const onUnpublish = async (presetId: string, name: string) => {
-    // Zurueckziehen via PUT mit visibility=private. PUT ersetzt das ganze
-    // Preset: alle Felder mitschicken (published-list hat den vollen
-    // Preset), sonst gehen Geometrie, Genre, Beschreibung und
-    // Vorschaubild still verloren.
-    const p = published.find((x) => x.id === presetId);
-    if (!p) return;
+  const onWithdraw = async (p: PublishedPreset) => {
+    if (withdrawBusy) return;
+    setWithdrawBusy(p.id);
+    setPublishedFeedback(null);
     try {
-      await api.updatePreset(presetId, {
-        name: p.name,
-        adjustments: p.adjustments,
-        masks: p.masks,
-        geometry: p.geometry ?? null,
-        genre: p.genre,
-        description: p.description,
-        previewImageId: p.previewImageId,
-        visibility: "private",
-      });
-      setPublished((list) => list.filter((x) => x.id !== presetId));
+      // DELETE ist idempotent (204 auch fuer schon zurueckgezogene).
+      await api.withdrawPreset(p.id);
+      setConfirmWithdrawId(null);
+      setPublished((list) => list.filter((x) => x.id !== p.id));
+      setPublishedFeedback(`„${p.name}“ wurde zurückgezogen.`);
+      requestFocus("account-published-heading");
     } catch (err) {
-      setProfileFeedback(
-        err instanceof Error ? `${name}: ${err.message}` : "Zurückziehen fehlgeschlagen",
+      setPublishedFeedback(
+        `${p.name}: ${err instanceof Error && err.message ? err.message : "Zurückziehen fehlgeschlagen"}`,
       );
+    } finally {
+      setWithdrawBusy(null);
     }
   };
 
@@ -277,7 +259,7 @@ export default function Account() {
 
   return (
     <section data-testid="page-account" className="p-8 max-w-2xl">
-      <h1 className="text-3xl">Account</h1>
+      <h1 className="text-3xl">Konto</h1>
       {me && (
         <p className="mt-2 text-stone-400">
           Eingeloggt als <span className="text-stone-200">{me.email}</span>
@@ -291,83 +273,6 @@ export default function Account() {
       )}
 
       <div className="mt-8 space-y-8">
-        <section data-testid="account-smart-suggestion">
-          <h2 className="text-stone-300 italic">Smart-Preset-Vorschlag</h2>
-          <p className="mt-1 text-sm text-stone-400">
-            Beim Laden eines Bildes versucht Lumen, ein passendes Preset-
-            Genre vorzuschlagen (Portrait, Landschaft, Sport …). Für die
-            Portrait-Erkennung lädt dein Browser einmalig ein
-            Erkennungsmodell direkt vom Lumen-Server — es werden dabei
-            keine Daten an Dritte übermittelt. Die Erkennung selbst läuft
-            lokal in deinem Browser; Bilder verlassen deinen Rechner nicht.
-            <span className="block mt-2 text-stone-300">
-              Standardmäßig ist die Funktion deaktiviert. Mit dem Schalter
-              aktivierst du sie; du kannst sie hier jederzeit wieder
-              abschalten.
-            </span>
-          </p>
-          <label className="mt-3 flex items-center gap-2 text-sm text-stone-300 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={faceConsent}
-              onChange={(e) => {
-                setFaceConsent(e.target.checked);
-                setFaceDetectionConsent(e.target.checked);
-              }}
-              data-testid="account-face-consent"
-            />
-            Smart-Preset mit Gesichtserkennung aktivieren
-          </label>
-        </section>
-
-        <section data-testid="account-tour">
-          <h2 className="text-stone-300 italic">Tour</h2>
-          <p className="mt-1 text-sm text-stone-400">
-            {onboardingState === "completed"
-              ? "Du hast die Tour abgeschlossen. Du kannst sie jederzeit erneut starten."
-              : onboardingState === "dismissed"
-                ? "Du hast die Tour übersprungen. Wenn du sie doch sehen willst, hier:"
-                : "Die Editor-Tour zeigt dir die wichtigsten Werkzeuge in 60 Sekunden."}
-          </p>
-          <button
-            type="button"
-            data-testid="account-tour-restart"
-            onClick={() => {
-              // Die Tour zeigt Editor-Werkzeuge (Beispielbild, Histogramm)
-              // und haengt auf dieser Seite ab Schritt 2. Der Editor startet
-              // sie bei Zustand "none" von selbst.
-              resetOnboarding();
-              void navigate("/editor");
-            }}
-            className="mt-3 px-4 py-1.5 text-xs uppercase tracking-[0.2em] border border-amber-300/40 text-amber-200 hover:border-amber-300"
-          >
-            Tour {onboardingState === "completed" ? "erneut " : ""}starten
-          </button>
-        </section>
-
-        <section data-testid="account-shortcuts">
-          <h2 className="text-stone-300 italic">Tastenkürzel</h2>
-          <p id="account-single-key-hint" className="mt-1 text-sm text-stone-400">
-            Einzeltasten-Kürzel im Editor (0, R, P, \, +, −, ?) und in der Bibliothek (0–9, P, X, U, E, C, Enter) lösen
-            Aktionen ohne Strg/Cmd aus. Wenn du Spracheingabe oder
-            Bedienhilfen nutzt, kannst du sie hier abschalten —
-            Kombinationen wie Strg/Cmd + Z bleiben aktiv.
-          </p>
-          <label className="mt-3 flex items-center gap-2 text-sm text-stone-300 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={singleKeyShortcuts}
-              aria-describedby="account-single-key-hint"
-              onChange={(e) => {
-                setSingleKeyShortcuts(e.target.checked);
-                setSingleKeyShortcutsEnabled(e.target.checked);
-              }}
-              data-testid="account-single-key-shortcuts"
-            />
-            Einzeltasten-Kürzel aktivieren
-          </label>
-        </section>
-
         <section data-testid="account-profile">
           <h2 className="text-stone-300 italic">Profil</h2>
           <p className="mt-1 text-sm text-stone-400">
@@ -438,12 +343,31 @@ export default function Account() {
         </section>
 
         <section data-testid="account-published">
-          <h2 className="text-stone-300 italic">Meine veröffentlichten Presets</h2>
+          <h2
+            id="account-published-heading"
+            data-testid="account-published-heading"
+            tabIndex={-1}
+            className="text-stone-300 italic outline-none"
+          >
+            Meine veröffentlichten Presets
+          </h2>
+          <p className="mt-1 text-sm text-stone-400">
+            Veröffentlichen geht in der Lumen-Desktop-App. Zurückziehen nimmt ein
+            Preset endgültig aus dem Marketplace; deine lokale Kopie in der App
+            bleibt.
+          </p>
           {loadNotice && (
             <p data-testid="account-load-notice" role="status" className="mt-2 text-sm text-amber-200/80">
               {loadNotice}
             </p>
           )}
+          <div role="status">
+            {publishedFeedback && (
+              <p data-testid="account-published-feedback" className="mt-2 text-sm text-amber-200">
+                {publishedFeedback}
+              </p>
+            )}
+          </div>
           {!publishedLoaded ? (
             <p data-testid="account-published-loading" role="status" className="mt-2 text-sm text-stone-400">
               Lädt …
@@ -459,24 +383,52 @@ export default function Account() {
               {published.map((p) => (
                 <li
                   key={p.id}
-                  className="flex items-center justify-between py-2"
+                  className="flex flex-wrap items-center justify-between gap-2 py-2"
                   data-testid={`account-published-${p.id}`}
                 >
                   <div className="min-w-0">
                     <div className="text-stone-200 truncate">{p.name}</div>
                     <div className="text-[10px] uppercase tracking-wider text-stone-400">
-                      {p.genre ? genreLabel(p.genre) : "–"} · {p.applyCount} Anwendungen
+                      {p.genre ? genreLabel(p.genre) : "–"} · {p.downloadCount}{" "}
+                      {p.downloadCount === 1 ? "Download" : "Downloads"}
+                      {p.status === "hidden" ? " · versteckt (gemeldet)" : ""}
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => void onUnpublish(p.id, p.name)}
-                    data-testid={`account-unpublish-${p.id}`}
-                    aria-label={`„${p.name}“ aus dem Marketplace zurückziehen`}
-                    className="text-xs uppercase tracking-[0.2em] text-stone-400 hover:text-red-400"
-                  >
-                    Zurückziehen
-                  </button>
+                  {confirmWithdrawId === p.id ? (
+                    <span className="flex items-center gap-2 whitespace-nowrap">
+                      <span className="text-xs text-stone-300">Endgültig zurückziehen?</span>
+                      <AutoFocusButton
+                        onClick={() => void onWithdraw(p)}
+                        aria-disabled={withdrawBusy === p.id}
+                        aria-label={`„${p.name}“ endgültig zurückziehen`}
+                        data-testid={`account-unpublish-confirm-${p.id}`}
+                        className="px-2 py-1 text-[10px] uppercase tracking-[0.2em] border border-red-700 text-red-300 hover:bg-red-900/30 aria-disabled:opacity-50"
+                      >
+                        Zurückziehen
+                      </AutoFocusButton>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setConfirmWithdrawId(null);
+                          requestFocus(`account-unpublish-${p.id}`);
+                        }}
+                        data-testid={`account-unpublish-cancel-${p.id}`}
+                        className="px-2 py-1 text-[10px] uppercase tracking-[0.2em] text-stone-400 hover:text-stone-200"
+                      >
+                        Abbrechen
+                      </button>
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmWithdrawId(p.id)}
+                      data-testid={`account-unpublish-${p.id}`}
+                      aria-label={`„${p.name}“ aus dem Marketplace zurückziehen`}
+                      className="text-xs uppercase tracking-[0.2em] text-stone-400 hover:text-red-400"
+                    >
+                      Zurückziehen
+                    </button>
+                  )}
                 </li>
               ))}
             </ul>
@@ -486,8 +438,8 @@ export default function Account() {
         <section>
           <h2 className="text-stone-300 italic">Daten exportieren</h2>
           <p className="mt-1 text-sm text-stone-400">
-            Eine JSON-Datei mit allen deinen Presets, Bildmetadaten und
-            Pre-Signed-Download-URLs. Erfüllt DSGVO Art. 15 + 20.
+            Eine JSON-Datei mit deinem Profil, allen deinen Marketplace-Presets
+            und deinen Meldungen. Erfüllt DSGVO Art. 15 + 20.
           </p>
           <button
             type="button"
@@ -501,10 +453,10 @@ export default function Account() {
         </section>
 
         <section>
-          <h2 className="text-stone-300 italic">Account löschen</h2>
+          <h2 className="text-stone-300 italic">Konto löschen</h2>
           <p className="mt-1 text-sm text-stone-400">
-            Entfernt alle deine Presets, Bilder und Metadaten dauerhaft.
-            Dein Login-Account wird dabei ebenfalls gelöscht. Zur Sicherheit
+            Entfernt dein Profil und alle deine Marketplace-Presets dauerhaft.
+            Dein Login-Konto wird dabei ebenfalls gelöscht. Zur Sicherheit
             fragt Lumen vorher noch einmal nach deinem Passwort.
           </p>
           {!confirmDelete ? (
@@ -514,7 +466,7 @@ export default function Account() {
               onClick={() => setConfirmDelete(true)}
               className="mt-3 px-4 py-2 text-xs uppercase tracking-[0.2em] border border-stone-700 text-stone-400 hover:border-red-400 hover:text-red-400"
             >
-              Account-Daten löschen …
+              Kontodaten löschen …
             </button>
           ) : (
             <div className="mt-3 space-y-2">

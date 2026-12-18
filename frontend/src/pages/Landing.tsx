@@ -12,7 +12,8 @@ export default function Landing({ lang = "de" }: LandingProps) {
   const auth = useAuth();
   const c = CONTENT[lang];
   usePageMeta(c.meta.title, lang);
-  const startHref = auth.isAuthenticated ? "/editor" : "/login";
+  // N9: kein Web-Editor mehr; neue Startseite folgt in Task 7.
+  const startHref = "/marketplace";
 
   return (
     <section data-testid="page-landing" className="min-h-[calc(100vh-3rem)]">
@@ -30,7 +31,7 @@ export default function Landing({ lang = "de" }: LandingProps) {
             {auth.isAuthenticated ? c.hero.ctaStartAuth : c.hero.ctaStartAnon}
           </Link>
           <Link
-            to={startHref}
+            to="/download"
             data-testid="landing-cta-demo"
             className="px-6 py-3 text-sm uppercase tracking-[0.2em] border border-stone-700 text-stone-300 hover:border-amber-300/40"
           >

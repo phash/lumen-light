@@ -1,32 +1,32 @@
+import { readFileSync } from "node:fs";
+
 import { test, expect } from "@playwright/test";
 
 import { seedPublishedPreset, setHandle } from "./api-helper";
 import { apiTokenFor, cleanupUser, loginAsNewUser } from "./auth-helper";
 
 /**
- * E2E fuer Phase F1 (Preset-Marketplace). Setup:
- * - User A loggt sich ein (UI), kriegt zusaetzlich einen Backend-Token
- *   per ROPC und seedet ueber die API ein veroeffentlichtes Preset
- *   (Image-Upload + Preset-Create mit visibility=public).
- * - User B loggt sich ein und navigiert auf /marketplace; verifiziert
- *   List-View, Filter, Detail-Modal, Apply, Fork und Report.
- *
- * Wir umgehen den vollstaendigen UI-Publish-Pfad bewusst — der ist in
- * den Component-Tests (vitest) abgedeckt und wuerde im E2E-Setup
- * mehrere Sekunden plus Bilddatei-Auswahl kosten.
+ * E2E fuer den Marketplace (F1, N9). Setup:
+ * - User A (Creator) bekommt per ROPC einen Backend-Token und
+ *   veroeffentlicht ueber die API wie die Desktop-App (Multipart mit JPEG).
+ * - Besucher ohne Konto bzw. User B pruefen Liste, Filter, Detail,
+ *   YAML-Download und Melden.
  */
-// Onboarding "dismissed" vorsetzen + Cookies leeren: sonst blockiert das
-// Welcome-Modal den Logout-Klick (Creator->Consumer-Wechsel) und KC-Sessions
-// leaken zwischen Tests. Gleiches Muster wie admin/feedback.spec.
-test.beforeEach(async ({ page, context }) => {
+// Cookies leeren: KC-Sessions leaken sonst zwischen Tests.
+test.beforeEach(async ({ context }) => {
   await context.clearCookies();
-  await page.addInitScript(() => {
-    window.localStorage.setItem(
-      "lumen.onboarding.v1",
-      JSON.stringify({ status: "dismissed" }),
-    );
-  });
 });
+
+async function seed(creator: Awaited<ReturnType<typeof loginAsNewUser>>, name: string, genre: string) {
+  const token = await apiTokenFor(creator);
+  await setHandle(token, `creator-${Date.now()}`);
+  return seedPublishedPreset(token, {
+    name,
+    description: "Smoke-Test-Preset fuer den Marketplace-E2E-Roundtrip.",
+    genre,
+    exposure: 0.7,
+  });
+}
 
 test.describe("Marketplace", () => {
   test("Empty-State sichtbar wenn keine Presets veroeffentlicht", async ({
@@ -58,88 +58,39 @@ test.describe("Marketplace", () => {
     }
   });
 
-  test("Publish via API → Browse → Detail-Modal → Apply", async ({ page }) => {
+  test("Browse ohne Konto → Detail → YAML-Download", async ({ page }) => {
     const creator = await loginAsNewUser(page);
-    let consumer: Awaited<ReturnType<typeof loginAsNewUser>> | null = null;
     try {
-      // 1) Creator seedt Preset via Backend-API (umgeht Image-Upload-UI).
-      const creatorToken = await apiTokenFor(creator);
-      await setHandle(creatorToken, `creator-${Date.now()}`);
-      const seeded = await seedPublishedPreset(creatorToken, {
-        name: `MP-Test ${Date.now()}`,
-        description:
-          "Smoke-Test-Preset fuer den Marketplace-E2E-Roundtrip.",
-        genre: "portrait",
-        exposure: 0.7,
-      });
+      const name = `MP-Test ${Date.now()}`;
+      const seeded = await seed(creator, name, "portrait");
 
-      // 2) Logout creator, login consumer
       await page.getByRole("button", { name: "Logout" }).click();
       await page
         .getByTestId("auth-login-button")
         .waitFor({ state: "visible", timeout: 15_000 });
-      consumer = await loginAsNewUser(page);
 
-      // 3) /marketplace zeigt das Preset
       await page.goto("/marketplace");
       const card = page.getByTestId(`marketplace-card-${seeded.presetId}`);
       await expect(card).toBeVisible({ timeout: 10_000 });
-
-      // 4) Genre-Filter auf Portrait laesst es weiterhin durch
       await page.getByTestId("marketplace-genre-portrait").click();
       await expect(card).toBeVisible();
 
-      // 5) Detail-Modal oeffnet
       await card.click();
       const modal = page.getByTestId("marketplace-detail-modal");
       await expect(modal).toBeVisible();
-      await expect(modal).toContainText("Anwendungen");
+      await expect(modal).toContainText("Downloads");
+      await expect(page.getByTestId("marketplace-apply")).toHaveCount(0);
+      await expect(page.getByTestId("marketplace-report-reason")).toHaveCount(0);
 
-      // 6) Apply triggert applyAdjustments + Navigation zurueck zu /editor
-      await page.getByTestId("marketplace-apply").click();
-      await expect(page).toHaveURL(/\/editor$/, { timeout: 5_000 });
-
-      // 7) Das Preset ist vorgemerkt und landet auf dem naechsten Bild
-      //    (der Load setzt den Store zurueck — frueher war es dann weg).
-      await expect(page.getByTestId("editor-pending-preset")).toBeVisible();
-      await page.getByTestId("editor-load-sample").click();
-      await expect(page.getByTestId("editor-bypass")).toBeVisible({ timeout: 10_000 });
-      await expect(page.getByTestId("slider-exposure-value")).toHaveText(/\+0\.70/);
+      const download = page.waitForEvent("download");
+      await page.getByTestId("marketplace-download-yaml").click();
+      const file = await download;
+      expect(file.suggestedFilename()).toBe(`${name}.yaml`);
+      const path = await file.path();
+      const text = readFileSync(path, "utf8");
+      expect(text).toContain("lumenProfile: 1");
+      expect(text).toContain("exposure: 0.7");
     } finally {
-      if (consumer) await cleanupUser(consumer);
-      await cleanupUser(creator);
-    }
-  });
-
-  test("Fork kopiert Preset in eigene Bibliothek", async ({ page }) => {
-    const creator = await loginAsNewUser(page);
-    let consumer: Awaited<ReturnType<typeof loginAsNewUser>> | null = null;
-    try {
-      const creatorToken = await apiTokenFor(creator);
-      const seeded = await seedPublishedPreset(creatorToken, {
-        name: `MP-Fork ${Date.now()}`,
-        description: "Fork-Test-Preset fuer den Marketplace-E2E-Roundtrip.",
-        genre: "landscape",
-      });
-
-      await page.getByRole("button", { name: "Logout" }).click();
-      await page
-        .getByTestId("auth-login-button")
-        .waitFor({ state: "visible", timeout: 15_000 });
-      consumer = await loginAsNewUser(page);
-
-      await page.goto("/marketplace");
-      await page
-        .getByTestId(`marketplace-card-${seeded.presetId}`)
-        .click();
-      await expect(page.getByTestId("marketplace-detail-modal")).toBeVisible();
-
-      await page.getByTestId("marketplace-fork").click();
-      await expect(page.getByTestId("marketplace-detail-modal")).toContainText(
-        /Presets hinzugef/i,
-      );
-    } finally {
-      if (consumer) await cleanupUser(consumer);
       await cleanupUser(creator);
     }
   });
@@ -148,12 +99,7 @@ test.describe("Marketplace", () => {
     const creator = await loginAsNewUser(page);
     let consumer: Awaited<ReturnType<typeof loginAsNewUser>> | null = null;
     try {
-      const creatorToken = await apiTokenFor(creator);
-      const seeded = await seedPublishedPreset(creatorToken, {
-        name: `MP-Report ${Date.now()}`,
-        description: "Report-Test-Preset fuer den Marketplace-E2E-Roundtrip.",
-        genre: "other",
-      });
+      const seeded = await seed(creator, `MP-Report ${Date.now()}`, "other");
 
       await page.getByRole("button", { name: "Logout" }).click();
       await page
@@ -162,24 +108,32 @@ test.describe("Marketplace", () => {
       consumer = await loginAsNewUser(page);
 
       await page.goto("/marketplace");
-      await page
-        .getByTestId(`marketplace-card-${seeded.presetId}`)
-        .click();
-      // Den details-Block fuer "Melden" aufklappen
-      await page
-        .getByTestId("marketplace-detail-modal")
-        .getByText("Melden")
-        .click();
-
-      await page
-        .getByTestId("marketplace-report-reason")
-        .fill("Spam-Test im E2E-Lauf");
+      await page.getByTestId(`marketplace-card-${seeded.presetId}`).click();
+      await page.getByTestId("marketplace-detail-modal").getByText("Melden").click();
+      await page.getByTestId("marketplace-report-reason").fill("Spam-Test im E2E-Lauf");
       await page.getByTestId("marketplace-report-submit").click();
       await expect(page.getByTestId("marketplace-detail-modal")).toContainText(
         /Meldung gesendet/i,
       );
     } finally {
       if (consumer) await cleanupUser(consumer);
+      await cleanupUser(creator);
+    }
+  });
+
+  test("Creator zieht Preset im Konto zurueck", async ({ page }) => {
+    const creator = await loginAsNewUser(page);
+    try {
+      const seeded = await seed(creator, `MP-Withdraw ${Date.now()}`, "nature");
+      await page.goto("/account");
+      await page.getByTestId(`account-unpublish-${seeded.presetId}`).click();
+      await page.getByTestId(`account-unpublish-confirm-${seeded.presetId}`).click();
+      await expect(page.getByTestId(`account-published-${seeded.presetId}`)).toHaveCount(0);
+
+      await page.goto("/marketplace");
+      await expect(page.getByTestId("page-marketplace")).toBeVisible();
+      await expect(page.getByTestId(`marketplace-card-${seeded.presetId}`)).toHaveCount(0);
+    } finally {
       await cleanupUser(creator);
     }
   });

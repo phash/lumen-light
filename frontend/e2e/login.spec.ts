@@ -2,23 +2,21 @@ import { test, expect } from "@playwright/test";
 
 import { cleanupUser, loginAsNewUser } from "./auth-helper";
 
-// Cookies leeren (KC-Session-Leak zwischen Tests) + Onboarding "dismissed":
-// nach dem Login landet man im Editor, dessen Welcome-Modal sonst den
-// Logout-Button-Klick abfaengt -> 30s-Timeout. Gleiches Muster wie admin.spec.
-test.beforeEach(async ({ page, context }) => {
+// Cookies leeren: KC-Session leakt sonst zwischen Tests.
+test.beforeEach(async ({ context }) => {
   await context.clearCookies();
-  await page.addInitScript(() => {
-    window.localStorage.setItem(
-      "lumen.onboarding.v1",
-      JSON.stringify({ status: "dismissed" }),
-    );
-  });
 });
 
 test.describe("Login-Flow gegen Keycloak", () => {
-  test("ohne Login: /editor redirected auf /login", async ({ page }) => {
-    await page.goto("/editor");
+  test("ohne Login: /account redirected auf /login", async ({ page }) => {
+    await page.goto("/account");
     await expect(page.getByTestId("page-login")).toBeVisible();
+  });
+
+  test("alter Editor-Link landet im Marketplace", async ({ page }) => {
+    await page.goto("/editor?image=abc");
+    await expect(page).toHaveURL(/\/marketplace$/);
+    await expect(page.getByTestId("page-marketplace")).toBeVisible();
   });
 
   test("Login-Roundtrip: Klick → Keycloak → zurueck im Frontend", async ({ page }) => {
@@ -28,8 +26,8 @@ test.describe("Login-Flow gegen Keycloak", () => {
       await expect(page.getByTestId("auth-email")).toHaveText(user.username);
 
       // Geschuetzte Routen jetzt erreichbar
-      await page.goto("/editor");
-      await expect(page.getByTestId("page-editor")).toBeVisible();
+      await page.goto("/account");
+      await expect(page.getByTestId("page-account")).toBeVisible();
     } finally {
       await cleanupUser(user);
     }

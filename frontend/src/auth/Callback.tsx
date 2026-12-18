@@ -13,7 +13,7 @@ import {
 /**
  * Landing-Page nach OIDC-Code-Eintausch. react-oidc-context verarbeitet
  * den ?code-Parameter automatisch beim Mount; wir warten und navigieren
- * dann zur Landing- bzw. Editor-Page.
+ * dann zum Deep-Link bzw. in den Marketplace.
  */
 export default function Callback() {
   const auth = useAuth();
@@ -50,7 +50,7 @@ export default function Callback() {
       // (Login.tsx gibt ihn im OIDC-state mit). Nur nach frischem
       // Code-Tausch — sonst ist user.state ein Rest aus dem User-Store.
       const returnTo = fresh && !reauth ? readLoginReturnTo(auth.user?.state) : null;
-      void navigate(returnTo ?? "/editor", { replace: true });
+      void navigate(returnTo ?? "/marketplace", { replace: true });
     } else if (!auth.isLoading && auth.error) {
       void navigate("/login", { replace: true });
     }

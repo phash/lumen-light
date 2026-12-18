@@ -1,6 +1,6 @@
 import { test, expect, type Page } from "@playwright/test";
 
-import { apiTokenFor, cleanupUser, loginAsNewUser } from "./auth-helper";
+import { cleanupUser, loginAsNewUser } from "./auth-helper";
 import {
   assignAdminRole,
   createTestUser,
@@ -11,19 +11,10 @@ import {
 /**
  * Browser-Tests fuer den Admin-Bereich. Erstellt einen frischen
  * Test-User, weist ihm die `admin`-Realm-Role zu, loggt ihn ein und
- * prueft die Admin-Page.
- *
- * Onboarding wird auf "dismissed" vorgesetzt, damit das Welcome-Modal
- * keine Klicks im Editor blockiert (das deckt onboarding.spec.ts).
+ * prueft die Admin-Page (Nutzer, Meldungen; Feedback gibt es seit N9 nicht mehr).
  */
-test.beforeEach(async ({ page, context }) => {
+test.beforeEach(async ({ context }) => {
   await context.clearCookies();
-  await page.addInitScript(() => {
-    window.localStorage.setItem(
-      "lumen.onboarding.v1",
-      JSON.stringify({ status: "dismissed" }),
-    );
-  });
 });
 
 async function loginAsAdmin(page: Page): Promise<CreatedUser> {
@@ -55,12 +46,12 @@ async function cleanupAdmin(user: CreatedUser): Promise<void> {
 }
 
 test.describe("Admin-Bereich", () => {
-  test("Non-Admin wird auf /editor umgeleitet", async ({ page }) => {
+  test("Non-Admin wird in den Marketplace umgeleitet", async ({ page }) => {
     const user = await loginAsNewUser(page);
     try {
       // Direktes Routing zu /admin als nicht-admin
       await page.goto("/admin");
-      await expect(page).toHaveURL(/\/editor$/, { timeout: 5_000 });
+      await expect(page).toHaveURL(/\/marketplace$/, { timeout: 5_000 });
       // Kein Admin-Link im Header
       await expect(
         page.getByRole("link", { name: "Admin", exact: true }),
@@ -90,46 +81,13 @@ test.describe("Admin-Bereich", () => {
     }
   });
 
-  test("Admin sieht Feedback-Inbox und kann Status patchen", async ({
-    page,
-  }) => {
+  test("Admin sieht Meldungen-Tab und keinen Feedback-Tab", async ({ page }) => {
     const admin = await loginAsAdmin(page);
     try {
-      // Eigenes Feedback via API submitten, damit etwas in der Inbox liegt
-      const token = await apiTokenFor(admin);
-      const submitRes = await fetch(
-        `${process.env.LUMEN_API_BASE ?? "http://localhost:8000/api/v1"}/feedback`,
-        {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${token}`,
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({
-            kind: "idea",
-            message: "E2E-Test-Feedback fuer Admin-Inbox-Pruefung.",
-            page: "/editor",
-          }),
-        },
-      );
-      expect(submitRes.status).toBe(201);
-
       await page.goto("/admin");
-      await page.getByTestId("admin-tab-feedback").click();
-      await expect(page.getByTestId("admin-feedback")).toBeVisible();
-
-      // Mindestens ein Eintrag (unser eben submittedes Feedback)
-      const feedbackItems = page.locator(
-        `[data-testid^="admin-feedback-item-"]`,
-      );
-      await expect(feedbackItems.first()).toBeVisible({ timeout: 5_000 });
-
-      // Filter „Neu" hat aria-pressed=true
-      await page.getByTestId("admin-feedback-filter-new").click();
-      await expect(page.getByTestId("admin-feedback-filter-new")).toHaveAttribute(
-        "aria-pressed",
-        "true",
-      );
+      await expect(page.getByTestId("admin-tab-feedback")).toHaveCount(0);
+      await page.getByTestId("admin-tab-reports").click();
+      await expect(page.getByTestId("admin-reports")).toBeVisible();
     } finally {
       await cleanupAdmin(admin);
     }

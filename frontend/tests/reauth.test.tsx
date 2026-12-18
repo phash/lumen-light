@@ -134,7 +134,7 @@ describe("Callback nach Re-Auth", () => {
   it("Auth-Parameter in der URL ohne verarbeiteten Callback geben keine Fortsetzung", async () => {
     window.history.replaceState({}, "", "/callback?code=abc&state=xyz");
     renderCallback({ returnTo: "/account", resume: RESUME_DELETE_ACCOUNT, nonce: "n-1" });
-    expect(await screen.findByTestId("probe")).toHaveTextContent("/editor|-|-");
+    expect(await screen.findByTestId("probe")).toHaveTextContent("/marketplace|-|-");
   });
 
   it("der Merker gilt nur fuer einen Callback", async () => {
@@ -148,7 +148,7 @@ describe("Callback nach Re-Auth", () => {
     first.unmount();
     expect(wasSigninCallbackProcessed()).toBe(false);
     renderCallback({ returnTo: "/account", resume: RESUME_DELETE_ACCOUNT, nonce: "n-1" });
-    expect(await screen.findByTestId("probe")).toHaveTextContent("/editor|-|-");
+    expect(await screen.findByTestId("probe")).toHaveTextContent("/marketplace|-|-");
   });
 
   it("kehrt mit Fortsetzungs-Hinweis und Nonce zum gemerkten Ziel zurueck", async () => {
@@ -162,7 +162,7 @@ describe("Callback nach Re-Auth", () => {
   it("ohne echte Auth-Parameter (Replay) gibt es keine Fortsetzung", async () => {
     const nonce = nonceOf(beginReauth("test-sub", "/account", RESUME_DELETE_ACCOUNT));
     renderCallback({ returnTo: "/account", resume: RESUME_DELETE_ACCOUNT, nonce });
-    expect(await screen.findByTestId("probe")).toHaveTextContent("/editor|-|-");
+    expect(await screen.findByTestId("probe")).toHaveTextContent("/marketplace|-|-");
     // Vormerkung verworfen.
     expect(window.sessionStorage.getItem(REAUTH_STORAGE_KEY)).toBeNull();
   });
@@ -170,7 +170,7 @@ describe("Callback nach Re-Auth", () => {
   it("ohne gemerktes Ziel geht es wie bisher in den Editor", async () => {
     await withAuthParams();
     renderCallback(undefined);
-    expect(await screen.findByTestId("probe")).toHaveTextContent("/editor|-|-");
+    expect(await screen.findByTestId("probe")).toHaveTextContent("/marketplace|-|-");
   });
 
   it("normale Anmeldung kehrt zum gemerkten Deep-Link zurueck", async () => {
@@ -183,17 +183,17 @@ describe("Callback nach Re-Auth", () => {
   it("Deep-Link mit externem Ziel faellt auf den Editor zurueck", async () => {
     await withAuthParams();
     renderCallback({ returnTo: "//evil.example/x" });
-    expect(await screen.findByTestId("probe")).toHaveTextContent("/editor|-|-");
+    expect(await screen.findByTestId("probe")).toHaveTextContent("/marketplace|-|-");
   });
 
   it("Deep-Link ohne frischen Code-Tausch wird nicht verwendet", async () => {
     renderCallback({ returnTo: "/library" });
-    expect(await screen.findByTestId("probe")).toHaveTextContent("/editor|-|-");
+    expect(await screen.findByTestId("probe")).toHaveTextContent("/marketplace|-|-");
   });
 
   it("externes Ziel wird ignoriert", async () => {
     await withAuthParams();
     renderCallback({ returnTo: "//evil.example", resume: RESUME_DELETE_ACCOUNT, nonce: "n" });
-    expect(await screen.findByTestId("probe")).toHaveTextContent("/editor|-|-");
+    expect(await screen.findByTestId("probe")).toHaveTextContent("/marketplace|-|-");
   });
 });

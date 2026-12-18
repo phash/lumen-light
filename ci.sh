@@ -44,8 +44,6 @@ desktop_ci() {
         export LUMEN_REQUIRE_F16C=1
     fi
     bash "$ROOT/scripts/fetch-test-images.sh" || return 1
-    # Web-Test-IDs der Bibliothek (N6 Task 15): eingecheckte Liste gegen frontend/src.
-    bash "$ROOT/desktop/scripts/web-testids.sh" --check || return 1
     # Aufraeum-Test von n6-loopfs.sh mit Fake-sudo/-mount (Review r2 EXPORTBENCH-4), ohne Root.
     (cd "$ROOT/desktop" && bash scripts/n6-loopfs-test.sh) || return 1
     LUMEN_REQUIRE_FIXTURES=1 make -C "$ROOT/desktop" ci || return 1
@@ -96,7 +94,6 @@ frontend_ci() {
     pnpm install --frozen-lockfile &&
         pnpm lint &&
         pnpm exec tsc -b --noEmit &&
-        LUMEN_VECTORS_CHECK=1 pnpm vectors &&
         pnpm run test:coverage &&
         VITE_KEYCLOAK_AUTHORITY=http://placeholder \
             VITE_KEYCLOAK_CLIENT_ID=placeholder \

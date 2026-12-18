@@ -25,13 +25,13 @@ export default function Login() {
 
   useEffect(() => {
     if (auth.isAuthenticated) {
-      void navigate(fromTarget(fromState) ?? "/editor", { replace: true });
+      void navigate(fromTarget(fromState) ?? "/marketplace", { replace: true });
     }
   }, [auth.isAuthenticated, fromState, navigate]);
 
   const onLogin = () => {
     // Deep-Link ueber den Keycloak-Umweg retten: Callback.tsx liest ihn
-    // aus user.state und navigiert dorthin statt immer in den Editor.
+    // aus user.state und navigiert dorthin statt immer in den Marketplace.
     const returnTo = fromTarget(fromState);
     const state: LoginReturnState | undefined = returnTo ? { returnTo } : undefined;
     void auth.signinRedirect(state ? { state } : undefined);
