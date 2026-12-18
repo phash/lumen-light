@@ -1164,4 +1164,27 @@ ui_strings! {
     REPORT_REASON_OTHER = "Anderer Grund";
     GENRE_BLACKANDWHITE = "Schwarzweiß";
     GENRE_OTHER = "Sonstiges";
+
+    // N9 Task 14: Veroeffentlichen aus dem Preset-Dialog.
+    PRESET_PUBLISH_OPEN = "Im Marketplace veröffentlichen…";
+    PRESET_PUBLISH_TITLE_SUFFIX = "“ veröffentlichen";
+    PRESET_PUBLISH_NAME = "Name des Presets";
+    PRESET_PUBLISH_GENRE = "Genre";
+    PRESET_PUBLISH_GENRE_CHOOSE = "Genre wählen …";
+    PRESET_PUBLISH_DESCRIPTION = "Beschreibung (mindestens 10 Zeichen)";
+    PRESET_PUBLISH_HANDLE = "Name im Marketplace";
+    PRESET_PUBLISH_CONSENT =
+        "Das Vorschaubild wird öffentlich. Achte darauf, wer darauf zu sehen ist.";
+    PRESET_PUBLISH_NO_IMAGE = "Wähle ein Bild für die Vorschau.";
+    PRESET_PUBLISH_LOGIN = "Zum Veröffentlichen bitte anmelden.";
+    PRESET_PUBLISH_SEND = "Veröffentlichen";
+    PRESET_PUBLISH_SENDING = "Wird veröffentlicht …";
+    PRESET_PUBLISH_CANCEL = "Abbrechen";
+    PRESET_PUBLISH_TOO_BIG = "Vorschaubild zu groß.";
+    PRESET_PUBLISHED_AT_PREFIX = "Veröffentlicht am ";
+    PRESET_PUBLISHED_DONE = "Im Marketplace veröffentlicht.";
+    PRESET_DELETE_PUBLIC_WARNING =
+        "Die veröffentlichte Fassung bleibt im Marketplace. Zum Entfernen dort zurückziehen.";
+    PRESET_SELECT = "Auswählen";
+    MARKETPLACE_SHOW_IN_PRESETS = "In Presets anzeigen";
 }

@@ -428,6 +428,33 @@ test_ids! {
     MARKETPLACE_REPORT_REASON = "marketplace-report-reason";
     MARKETPLACE_REPORT_SEND = "marketplace-report-send";
     MARKETPLACE_REPORT_CANCEL = "marketplace-report-cancel";
+
+    // ----- N9 Task 14: Veroeffentlichen aus dem Preset-Dialog -----
+    /// „Im Marketplace veröffentlichen…“ fuer das ausgewaehlte Preset.
+    PRESET_PUBLISH_OPEN = "preset-publish-open";
+    PRESET_PUBLISH_GENRE = "preset-publish-genre";
+    PRESET_PUBLISH_DESCRIPTION = "preset-publish-description";
+    /// „Name im Marketplace“ (nur ohne Handle).
+    PRESET_PUBLISH_HANDLE = "preset-publish-handle";
+    /// Haken „Das Vorschaubild wird öffentlich …“.
+    PRESET_PUBLISH_CONSENT = "preset-publish-consent";
+    PRESET_PUBLISH_SEND = "preset-publish-send";
+    /// „Wähle ein Bild für die Vorschau.“
+    PRESET_PUBLISH_NO_IMAGE = "preset-publish-no-image";
+    /// „Veröffentlicht am …“ des ausgewaehlten Presets.
+    PRESET_PUBLISHED_AT = "preset-published-at";
+    /// Desktop-ID: das Formular (Modal ueber dem Dialog).
+    PRESET_PUBLISH_PANEL = "preset-publish-panel";
+    /// Desktop-ID: Name im Formular (vorbelegt).
+    PRESET_PUBLISH_NAME = "preset-publish-name";
+    /// Desktop-ID: „Abbrechen“ im Formular.
+    PRESET_PUBLISH_CANCEL = "preset-publish-cancel";
+    /// Desktop-ID: Fehler (Server-Text 1:1).
+    PRESET_PUBLISH_ERROR = "preset-publish-error";
+    /// Desktop-ID: Name des ausgewaehlten Presets im Fuss.
+    PRESET_SELECTED_NAME = "preset-selected-name";
+    /// M7.4: „In Presets anzeigen“ neben der Meldung nach dem Herunterladen.
+    MARKETPLACE_SHOW_IN_PRESETS = "marketplace-show-in-presets";
 }
 
 /// Karte im Marketplace-Raster (`marketplace-card-{id}`).
@@ -470,6 +497,16 @@ pub fn preset_delete_confirm(id: lumen_catalog::PresetId) -> String {
 
 pub fn preset_delete_cancel(id: lumen_catalog::PresetId) -> String {
     format!("preset-delete-cancel-{}", id.0)
+}
+
+/// N9 Task 14: Zeile auswaehlen (Desktop-ID, `preset-select-{id}`).
+pub fn preset_select(id: lumen_catalog::PresetId) -> String {
+    format!("preset-select-{}", id.0)
+}
+
+/// N9 Task 14: Hinweis beim Loeschen eines veroeffentlichten Presets.
+pub fn preset_delete_public_warning(id: lumen_catalog::PresetId) -> String {
+    format!("preset-delete-public-warning-{}", id.0)
 }
 
 /// Schritt-Checkbox einer Gruppe (`step-<wire_name>`).

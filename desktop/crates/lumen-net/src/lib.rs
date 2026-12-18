@@ -29,7 +29,7 @@ mod worker;
 
 pub use auth::{
     AccountNotice, AccountState, CLIENT_ID, DISCOVERY_PATH, LOGIN_TIMEOUT, SCOPE, Secret,
-    StoreFactory,
+    StoreFactory, account_key,
 };
 pub use browser::{BrowserOpener, SystemBrowser};
 pub use client::ServerUrl;

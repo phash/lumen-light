@@ -4,7 +4,9 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use lumen::export_worker::{ExportBackend, ExportEvent, ExportItem, ExportJobId};
+use lumen::export_worker::{
+    ExportBackend, ExportEvent, ExportItem, ExportJobId, PreviewDone, PreviewJob,
+};
 use lumen_export::ExportOptions;
 
 #[derive(Default)]
@@ -18,6 +20,9 @@ pub struct FakeExportState {
     pub events: Vec<ExportEvent>,
     /// `running()`; wird mit `start` wahr, der Test setzt es zurueck.
     pub running: bool,
+    /// N9 Task 14: Vorschau-Auftraege (Nummer, Auftrag).
+    pub previews: Vec<(u64, PreviewJob)>,
+    pub previews_done: Vec<PreviewDone>,
 }
 
 /// Geteilter Zustand: der Test behaelt eine Kopie des `Arc`.
@@ -31,6 +36,10 @@ impl FakeExport {
 
     pub fn set_running(&self, on: bool) {
         self.0.lock().unwrap().running = on;
+    }
+
+    pub fn push_preview(&self, d: PreviewDone) {
+        self.0.lock().unwrap().previews_done.push(d);
     }
 }
 
@@ -59,5 +68,16 @@ impl ExportBackend for FakeExport {
 
     fn set_card_roots(&self, roots: Vec<PathBuf>) {
         self.0.lock().unwrap().card_roots = roots;
+    }
+
+    fn start_preview(&self, job: PreviewJob) -> u64 {
+        let mut s = self.0.lock().unwrap();
+        let id = s.previews.len() as u64 + 1;
+        s.previews.push((id, job));
+        id
+    }
+
+    fn poll_previews(&self) -> Vec<PreviewDone> {
+        std::mem::take(&mut self.0.lock().unwrap().previews_done)
     }
 }

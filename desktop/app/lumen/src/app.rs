@@ -58,6 +58,7 @@ use lumen_core::presets::{PresetBody, export_file_name, profile_state, validate_
 use lumen_core::profile_yaml::{ProfileFile, serialize_profile_yaml};
 use lumen_core::sched::CpuBudget;
 use lumen_core::suggest_preset::Genre;
+use lumen_net::NetEvent;
 
 use crate::autosave::{
     AutosaveQueue, Block, FingerprintOutcome, LoadInfo, QuitProgress, SaveStatus, WriteOrder,
@@ -123,6 +124,7 @@ use crate::view::View as MainView;
 use crate::{START_WINDOW_SIZE, cli, device, strings, theme};
 
 mod batch;
+mod publish;
 
 /// Wofuer ein Readback von `out_full` laeuft (Spec „Auto-Ton und Auto-WB“,
 /// „WB-Pipette“).
@@ -596,6 +598,8 @@ pub struct LumenApp<R: Renderer> {
     preset_actions: Vec<(u64, u64, PresetAction)>,
     /// Laufende Nummer der Preset-Dialoge (`PresetDialog::serial`).
     preset_dialog_serial: u64,
+    /// N9 Task 14: Veroeffentlichen aus dem Preset-Dialog.
+    publish: publish::PublishUi,
     /// N7 Task 13: laufender YAML-Import (Dateiwahl, Lesen auf `lumen-io`).
     profile_import: Option<ProfileImport>,
     /// Export des geladenen Presets ueber das Menue: (Listenabfrage, Preset).
@@ -1111,6 +1115,7 @@ impl<R: Renderer> LumenApp<R> {
             preset_write: None,
             preset_actions: Vec::new(),
             preset_dialog_serial: 0,
+            publish: publish::PublishUi::default(),
             profile_import: None,
             profile_export_list: None,
             profile_writes: Vec::new(),
@@ -2295,10 +2300,12 @@ impl<R: Renderer> LumenApp<R> {
             return;
         }
         // Marketplace verlassen: alle Netzauftraege abbrechen (N9).
+        // Ausnahme: ein Veroeffentlichen aus dem Preset-Dialog laeuft weiter.
+        let abbrechen = !self.publishing();
         if self.view == MainView::Marketplace
             && let Some(n) = self.net.as_deref_mut()
         {
-            self.marketplace.close(n);
+            self.marketplace.close(n, abbrechen);
         }
         if v == MainView::Marketplace {
             // Nutzeraktion: laden erst im naechsten `logic()`.
@@ -2351,13 +2358,27 @@ impl<R: Renderer> LumenApp<R> {
             return;
         };
         let events = net.poll();
-        let catalog = self.catalog.as_deref();
-        let library = &mut self.library;
-        let mut next_req = || library.next_req();
+        // N9 Task 14: Antworten des Veroeffentlichens zuerst (der
+        // `LoginState` davor geht an das Konto).
+        let mut rest = Vec::with_capacity(events.len());
         for e in events {
-            self.marketplace
-                .on_net_event(e, catalog, &mut next_req, net);
+            if matches!(e, NetEvent::LoginState { .. }) {
+                rest.push(e);
+                continue;
+            }
+            if !rest.is_empty() {
+                self.route_mkt_events(std::mem::take(&mut rest));
+            }
+            if let Some(e) = self.publish_net_event(e) {
+                rest.push(e);
+            }
         }
+        self.route_mkt_events(rest);
+        self.run_publish_actions();
+        let Some(net) = self.net.as_deref_mut() else {
+            return;
+        };
+        let catalog = self.catalog.as_deref();
         self.marketplace.tick(net, catalog);
         let n = self
             .marketplace
@@ -2370,8 +2391,22 @@ impl<R: Renderer> LumenApp<R> {
         // `lumen-net` weckt nicht: solange Antworten ausstehen, nachsehen.
         if n > 0 {
             ctx.request_repaint();
-        } else if self.marketplace.is_open() && self.marketplace.busy() {
+        } else if (self.marketplace.is_open() && self.marketplace.busy()) || self.publishing() {
             ctx.request_repaint_after(Duration::from_millis(50));
+        }
+    }
+
+    /// Netz-Ereignisse an den Marketplace (Konto, Liste, Abgleich).
+    fn route_mkt_events(&mut self, events: Vec<NetEvent>) {
+        let Some(net) = self.net.as_deref_mut() else {
+            return;
+        };
+        let catalog = self.catalog.as_deref();
+        let library = &mut self.library;
+        let mut next_req = || library.next_req();
+        for e in events {
+            self.marketplace
+                .on_net_event(e, catalog, &mut next_req, net);
         }
     }
 
@@ -4650,6 +4685,7 @@ impl<R: Renderer> LumenApp<R> {
             self.close_preset_dialog();
         }
         self.poll_export();
+        self.poll_publish_previews();
         self.tick_catalog_open(now);
         self.tick_loupe(ctx, now);
         self.note_edit(now);
@@ -4919,6 +4955,13 @@ impl<R: Renderer> LumenApp<R> {
                 {
                     d.list_req = None;
                     d.set_rows(presets);
+                    // M7.4: Auswahl aus „In Presets anzeigen“.
+                    if let Some(id) = self.publish.select.take()
+                        && d.row(id).is_some()
+                    {
+                        d.selected = Some(id);
+                        d.scroll_to_selected = true;
+                    }
                 }
             }
             CatalogEvent::PresetCreated { req, preset } => {
@@ -4968,10 +5011,11 @@ impl<R: Renderer> LumenApp<R> {
             CatalogEvent::PresetChanged { req, preset } => {
                 // N9 Task 13: Verknuepfung geloescht (Abgleich/Zurueckziehen).
                 self.marketplace.on_preset_changed(req);
-                let Some(w) = self.take_preset_write(req) else {
-                    return;
-                };
-                let gleich = self.same_preset_dialog(w);
+                // Zeile immer auffrischen (auch Abgleich/Veroeffentlichen,
+                // Task 14), Fehlertext nur bei eigenem Schreibauftrag.
+                let gleich = self
+                    .take_preset_write(req)
+                    .is_some_and(|w| self.same_preset_dialog(w));
                 let Some(d) = self.preset_dialog.as_mut() else {
                     return;
                 };
@@ -5075,6 +5119,15 @@ impl<R: Renderer> LumenApp<R> {
         };
         let serial = d.serial;
         let aktionen = preset_dialog::show(ctx, d, loaded, editable);
+        let view = self.publish_form_view();
+        if let Some(d) = self.preset_dialog.as_mut()
+            && let Some(f) = d.publish.as_mut()
+        {
+            for a in crate::marketplace::publish::show(ctx, f, &view) {
+                self.publish.actions.push((serial, a));
+                ctx.request_repaint();
+            }
+        }
         if !aktionen.is_empty() {
             let generation = self.session_generation().unwrap_or(0);
             for a in aktionen {
@@ -5120,6 +5173,7 @@ impl<R: Renderer> LumenApp<R> {
         }
         match a {
             PresetAction::Close => self.close_preset_dialog(),
+            PresetAction::OpenPublish(id) => self.open_publish(id),
             PresetAction::ApplyConfirm => self.apply_preset_from_dialog(),
             PresetAction::Export(id) => {
                 let Some(d) = self.preset_dialog.as_ref() else {
@@ -8887,7 +8941,8 @@ impl<R: Renderer> LumenApp<R> {
     /// naechsten `logic()`.
     fn draw_marketplace(&mut self, ui: &mut egui::Ui, menu: Option<&'static str>) {
         let katalog = self.catalog.is_some() && self.library.is_open();
-        let aktionen = crate::marketplace::ui::show(ui, &self.marketplace, katalog);
+        let editor = self.session.is_some();
+        let aktionen = crate::marketplace::ui::show(ui, &self.marketplace, katalog, editor);
         if !aktionen.is_empty() {
             for a in aktionen {
                 match a {
@@ -8895,6 +8950,8 @@ impl<R: Renderer> LumenApp<R> {
                     MktAction::Command(c) => {
                         self.dispatch(c);
                     }
+                    // M7.4 (Task 14): Bereich wechseln wie ein Befehl.
+                    MktAction::ShowInPresets(id) => self.show_in_presets(id),
                     a => self.marketplace.push_action(a),
                 }
             }

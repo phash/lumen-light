@@ -62,10 +62,22 @@ pub enum AccountState {
     LoggingIn,
     /// `display_name` = Handle aus dem Profil, nie E-Mail; `None` zeigt die App als „Angemeldet“.
     /// `persistent` = `false`: „Anmeldung wird nicht gespeichert.“ (M7.1).
+    /// `account` = Konto-Merkmal ([`account_key`]), sobald das Profil bekannt ist; kein Token,
+    /// keine E-Mail, kein Token-Claim.
     LoggedIn {
         display_name: Option<String>,
         persistent: bool,
+        account: Option<String>,
     },
+}
+
+/// Stabiles Konto-Merkmal (Ruling R15): hex(SHA-256(Server-Ursprung, `"\n"`, Profil-ID)). Die
+/// Profil-ID ist die Konto-ID des Servers (je Keycloak-Konto genau eine); der Ursprung trennt
+/// gleiche IDs verschiedener Server. Die App merkt es an eigenen veroeffentlichten Presets.
+pub fn account_key(server: &ServerUrl, profile_id: uuid::Uuid) -> String {
+    use sha2::{Digest, Sha256};
+    let h = Sha256::digest(format!("{}\n{profile_id}", server.origin()).as_bytes());
+    h.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Hinweis zu einem Wechsel des Anmeldestands (Text fuer den Nutzer).
@@ -142,6 +154,8 @@ pub(crate) struct Account {
     access: Option<Access>,
     persistent: bool,
     display_name: Option<String>,
+    /// Konto-Merkmal aus dem Profil (`None` bis zum ersten Profil).
+    account_key: Option<String>,
     oidc: Option<Oidc>,
     login: Option<PendingLogin>,
     next_login: u64,
@@ -166,6 +180,7 @@ impl Account {
             access: None,
             persistent: false,
             display_name: None,
+            account_key: None,
             oidc: None,
             login: None,
             next_login: 1,
@@ -190,6 +205,7 @@ impl Account {
             AccountState::LoggedIn {
                 display_name: self.display_name.clone(),
                 persistent: self.persistent,
+                account: self.account_key.clone(),
             }
         } else {
             AccountState::LoggedOut
@@ -363,6 +379,7 @@ impl Account {
             }
         };
         self.display_name = None;
+        self.account_key = None;
         let altes = self.refresh.take();
         self.take_tokens(tokens);
         // Anmeldung ueber eine bestehende: altes Refresh-Token bestmoeglich widerrufen; ein Fehler
@@ -373,6 +390,7 @@ impl Account {
         // Anzeigename = Handle; ohne Handle oder bei Fehler zeigt die App „Angemeldet“.
         if let Ok(p) = self.with_auth(client, emit, fetch_profile) {
             self.display_name = p.handle;
+            self.account_key = Some(account_key(&self.server, p.id));
         }
         if self.refresh.is_some() {
             self.emit_state(emit, None);
@@ -414,6 +432,7 @@ impl Account {
         }
         self.access = None;
         self.display_name = None;
+        self.account_key = None;
         self.refresh.take()
     }
 
@@ -502,14 +521,30 @@ impl Account {
         self.emit_state(emit, None);
     }
 
-    pub(crate) fn set_display_name(
-        &mut self,
-        handle: Option<String>,
-        emit: &mut dyn FnMut(NetEvent),
-    ) {
-        if self.refresh.is_some() && self.display_name != handle {
-            self.display_name = handle;
+    /// Uebernimmt Handle und Konto-Merkmal aus einer Profil-Antwort; meldet den Stand nur bei
+    /// einer Aenderung (`announce` meldet immer).
+    pub(crate) fn note_profile(&mut self, p: &Profile, emit: &mut dyn FnMut(NetEvent)) {
+        if self.refresh.is_none() {
+            return;
+        }
+        let key = Some(account_key(&self.server, p.id));
+        if self.display_name != p.handle || self.account_key != key {
+            self.display_name = p.handle.clone();
+            self.account_key = key;
             self.emit_state(emit, None);
+        }
+    }
+
+    /// Vor Konto-Aufrufen, deren Antwort einem Konto zugeordnet wird (eigene Liste,
+    /// Veroeffentlichen): Profil holen, falls das Konto-Merkmal noch fehlt (gespeicherte
+    /// Anmeldung). Fehler hier aendern nichts; der eigentliche Aufruf meldet sie.
+    pub(crate) fn ensure_account_key(&mut self, client: &Client, emit: &mut dyn FnMut(NetEvent)) {
+        self.ensure_loaded();
+        if self.refresh.is_none() || self.account_key.is_some() {
+            return;
+        }
+        if let Ok(p) = self.with_auth(client, emit, fetch_profile) {
+            self.note_profile(&p, emit);
         }
     }
 

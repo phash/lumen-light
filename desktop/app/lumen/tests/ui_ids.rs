@@ -413,6 +413,29 @@ const KONTO: &[&str] = &[
     ids::MARKETPLACE_REPORT_CANCEL,
 ];
 
+/// N9 Task 14 Veroeffentlichen: Szenarien in `tests/marketplace_publish.rs`
+/// (`knopf_aus_ohne_bild`, `nicht_angemeldet_startet_login`,
+/// `ohne_handle_feld_pflicht_und_set_handle_vor_publish`, `haken_pflicht`,
+/// `genre_und_beschreibung_pflicht_min_10`, `erfolg_setzt_remote_id_und_zeigt_datum`,
+/// `server_fehler_text_1zu1`, `m74_heruntergeladen_in_presets_anzeigen`).
+/// `preset-update-private` entfaellt in N9 (M7.3).
+const VEROEFFENTLICHEN: &[&str] = &[
+    ids::PRESET_PUBLISH_OPEN,
+    ids::PRESET_PUBLISH_GENRE,
+    ids::PRESET_PUBLISH_DESCRIPTION,
+    ids::PRESET_PUBLISH_HANDLE,
+    ids::PRESET_PUBLISH_CONSENT,
+    ids::PRESET_PUBLISH_SEND,
+    ids::PRESET_PUBLISH_NO_IMAGE,
+    ids::PRESET_PUBLISHED_AT,
+    ids::PRESET_PUBLISH_PANEL,
+    ids::PRESET_PUBLISH_NAME,
+    ids::PRESET_PUBLISH_CANCEL,
+    ids::PRESET_PUBLISH_ERROR,
+    ids::PRESET_SELECTED_NAME,
+    ids::MARKETPLACE_SHOW_IN_PRESETS,
+];
+
 #[test]
 fn ids_vollstaendig_abgedeckt() {
     let mut abgedeckt: BTreeSet<&str> = BTreeSet::new();
@@ -457,6 +480,7 @@ fn ids_vollstaendig_abgedeckt() {
         EDITOR_1TO1,
         MARKETPLACE,
         KONTO,
+        VEROEFFENTLICHEN,
     ] {
         for id in liste {
             assert!(abgedeckt.insert(id), "{id} doppelt in den Szenarien");

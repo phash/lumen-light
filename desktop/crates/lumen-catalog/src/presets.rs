@@ -191,6 +191,20 @@ pub struct RemoteInfo {
     pub published_at_ms: Option<i64>,
     /// Anlage aus dem Marketplace, ms UTC (`downloaded_at`).
     pub downloaded_at_ms: Option<i64>,
+    /// Nur eigene veroeffentlichte Fassung: Konto-Merkmal des Kontos, das
+    /// veroeffentlicht hat (`remote_account`, Ruling R15). Der Abgleich mit
+    /// der eigenen Server-Liste beruehrt nur Presets des angemeldeten Kontos.
+    pub account: Option<String>,
+}
+
+/// Eigene veroeffentlichte Fassung (`set_remote`): Server-ID,
+/// `publishedAt` des Servers (ms UTC) und Konto-Merkmal (`None` = unbekannt;
+/// solche Presets laesst der Abgleich in Ruhe).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnRemote {
+    pub remote_id: String,
+    pub published_at_ms: i64,
+    pub account: Option<String>,
 }
 
 /// Rohdaten einer Zeile vor dem Einordnen des Bodys.
@@ -209,6 +223,7 @@ struct RawRow {
     author: Option<String>,
     remote_published_at: Option<i64>,
     downloaded_at: Option<i64>,
+    remote_account: Option<String>,
 }
 
 fn row_from(r: RawRow) -> rusqlite::Result<PresetRow> {
@@ -226,6 +241,7 @@ fn row_from(r: RawRow) -> rusqlite::Result<PresetRow> {
         author: r.author,
         published_at_ms: r.remote_published_at,
         downloaded_at_ms: r.downloaded_at,
+        account: r.remote_account,
     });
     Ok(PresetRow {
         id: PresetId(r.id),
@@ -241,7 +257,7 @@ fn row_from(r: RawRow) -> rusqlite::Result<PresetRow> {
 
 const SELECT: &str = "SELECT id, name, body, body_version, origin, builtin_key, created_at,
                         updated_at, remote_id, genre, description, author,
-                        remote_published_at, downloaded_at FROM presets";
+                        remote_published_at, downloaded_at, remote_account FROM presets";
 
 fn read_raw(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawRow> {
     Ok(RawRow {
@@ -259,6 +275,7 @@ fn read_raw(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawRow> {
         author: r.get(11)?,
         remote_published_at: r.get(12)?,
         downloaded_at: r.get(13)?,
+        remote_account: r.get(14)?,
     })
 }
 
@@ -485,22 +502,24 @@ pub fn add_marketplace(
 }
 
 /// Server-ID eines eigenen Presets (`origin` `own`/`yaml`) mit dem
-/// `publishedAt` des Servers (ms UTC) setzen (veroeffentlicht) bzw. mit
-/// `None` loeschen (zurueckgezogen). Andere Herkunft oder fehlendes Preset =
-/// `NotFound`.
+/// `publishedAt` des Servers (ms UTC) und dem Konto-Merkmal setzen
+/// (veroeffentlicht) bzw. mit `None` loeschen (zurueckgezogen). Andere
+/// Herkunft oder fehlendes Preset = `NotFound`.
 pub fn set_remote(
     tx: &Connection,
     id: PresetId,
-    remote: Option<(&str, i64)>,
+    remote: Option<&OwnRemote>,
 ) -> Result<(), PresetDbError> {
-    let (remote_id, published) = remote.unzip();
+    let remote_id = remote.map(|r| r.remote_id.as_str());
+    let published = remote.map(|r| r.published_at_ms);
+    let account = remote.and_then(|r| r.account.as_deref());
     // updated_at bleibt absichtlich: Herkunft ist keine Aenderung des Presets.
     let n = tx
         .prepare_cached(
-            "UPDATE presets SET remote_id = ?2, remote_published_at = ?3
+            "UPDATE presets SET remote_id = ?2, remote_published_at = ?3, remote_account = ?4
              WHERE id = ?1 AND origin IN ('own', 'yaml')",
         )?
-        .execute(params![id.0, remote_id, published])?;
+        .execute(params![id.0, remote_id, published, account])?;
     if n == 0 {
         return Err(PresetDbError::NotFound);
     }

@@ -95,7 +95,9 @@ use crate::ids::{FolderId, ImageId, ImportId, JobId, VolumeId};
 use crate::import::{self, BeginError, ImportStart, MetaOutcome, NewRow, RowsOut};
 use crate::jobs::{JobSummary, Jobs, MetaItem};
 use crate::pending::{self, ReconcileReason, Scope};
-use crate::presets::{self, MarketplacePreset, PresetDbError, PresetId, PresetOrigin, PresetRow};
+use crate::presets::{
+    self, MarketplacePreset, OwnRemote, PresetDbError, PresetId, PresetOrigin, PresetRow,
+};
 use crate::reader::ReaderCmd;
 use crate::reconcile::{self, Apply, DirInfo, ReconcileReq};
 use crate::schema::{flag_sql, label_sql};
@@ -149,7 +151,7 @@ pub(crate) enum CatalogCmd {
     /// N9: Server-ID eines eigenen Presets setzen/loeschen.
     SetPresetRemote {
         id: PresetId,
-        remote: Option<(String, i64)>,
+        remote: Option<OwnRemote>,
         req: u64,
     },
     LoadEdit {
@@ -756,7 +758,7 @@ impl Writer {
             }
             CatalogCmd::SetPresetRemote { id, remote, req } => {
                 let r = self.preset_write(|c| {
-                    presets::set_remote(c, id, remote.as_ref().map(|(r, t)| (r.as_str(), *t)))?;
+                    presets::set_remote(c, id, remote.as_ref())?;
                     Ok(id)
                 });
                 self.preset_answer(req, r, |preset| CatalogEvent::PresetChanged { req, preset });

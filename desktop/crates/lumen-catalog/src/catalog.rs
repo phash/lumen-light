@@ -29,7 +29,7 @@ use crate::import::Target;
 use crate::jobs::{JobKind, Jobs};
 use crate::own_writes::OwnWrites;
 use crate::pending::ReconcileReason;
-use crate::presets::{MarketplacePreset, PresetId, PresetOrigin};
+use crate::presets::{MarketplacePreset, OwnRemote, PresetId, PresetOrigin};
 use crate::query::LibraryQuery;
 use crate::reader::{Reader, ReaderCmd};
 use crate::sidecar_sync::SidecarTask;
@@ -307,10 +307,10 @@ impl Catalog {
     }
 
     /// Server-ID eines eigenen Presets (`own`/`yaml`) mit `publishedAt` des
-    /// Servers (ms UTC) setzen bzw. mit `None` loeschen (N9) →
-    /// `PresetChanged` bzw. `PresetFailed` (`NotFound` auch bei anderer
-    /// Herkunft); `false` wie `create_preset`.
-    pub fn set_preset_remote(&self, id: PresetId, remote: Option<(String, i64)>, req: u64) -> bool {
+    /// Servers (ms UTC) und Konto-Merkmal setzen bzw. mit `None` loeschen
+    /// (N9) → `PresetChanged` bzw. `PresetFailed` (`NotFound` auch bei
+    /// anderer Herkunft); `false` wie `create_preset`.
+    pub fn set_preset_remote(&self, id: PresetId, remote: Option<OwnRemote>, req: u64) -> bool {
         self.send(CatalogCmd::SetPresetRemote { id, remote, req })
     }
 

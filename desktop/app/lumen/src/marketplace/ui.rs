@@ -29,8 +29,9 @@ const DETAIL_W: f32 = 360.0;
 
 type State = MarketplaceState<egui::TextureHandle>;
 
-/// Zeichnet den Bereich. `can_download`: Katalog offen.
-pub fn show(ui: &mut Ui, s: &State, can_download: bool) -> Vec<MktAction> {
+/// Zeichnet den Bereich. `can_download`: Katalog offen; `can_show_presets`:
+/// ein Bild ist im Editor offen (der Preset-Dialog lebt dort, M7.4).
+pub fn show(ui: &mut Ui, s: &State, can_download: bool, can_show_presets: bool) -> Vec<MktAction> {
     let mut out = Vec::new();
     if let Some(p) = s.detail() {
         egui::Panel::right("lumen-mkt-detail")
@@ -51,7 +52,7 @@ pub fn show(ui: &mut Ui, s: &State, can_download: bool) -> Vec<MktAction> {
         )
         .show(ui, |ui| {
             toolbar(ui, s, &mut out);
-            notices(ui, s, &mut out);
+            notices(ui, s, can_show_presets, &mut out);
             my_published(ui, s, &mut out);
             ui.add_space(6.0);
             body(ui, s, &mut out);
@@ -239,7 +240,7 @@ fn my_published(ui: &mut Ui, s: &State, out: &mut Vec<MktAction>) {
     a11y::set_test_id(ui.ctx(), r.id, ids::MY_PUBLISHED_LIST);
 }
 
-fn notices(ui: &mut Ui, s: &State, out: &mut Vec<MktAction>) {
+fn notices(ui: &mut Ui, s: &State, can_show_presets: bool, out: &mut Vec<MktAction>) {
     if s.too_old() {
         let r = ui.label(RichText::new(strings::MARKETPLACE_TOO_OLD).color(theme::AMBER_300));
         a11y::set_test_id(ui.ctx(), r.id, ids::MARKETPLACE_TOO_OLD);
@@ -254,6 +255,14 @@ fn notices(ui: &mut Ui, s: &State, out: &mut Vec<MktAction>) {
             let r = ui.label(RichText::new(&n.text).color(farbe));
             a11y::set_test_id(ui.ctx(), r.id, ids::MARKETPLACE_NOTICE);
             a11y::set_live(ui.ctx(), r.id, egui::accesskit::Live::Polite);
+            // M7.4: das heruntergeladene Preset im Preset-Dialog zeigen.
+            if let Some(id) = s.show_in_presets().filter(|_| can_show_presets) {
+                let b = ui.small_button(strings::MARKETPLACE_SHOW_IN_PRESETS);
+                a11y::set_test_id(ui.ctx(), b.id, ids::MARKETPLACE_SHOW_IN_PRESETS);
+                if b.clicked() {
+                    out.push(MktAction::ShowInPresets(id));
+                }
+            }
             // Eigenes Label: „Schließen“ allein waere neben dem Detail doppelt.
             let b = ui.small_button(strings::MARKETPLACE_NOTICE_CLOSE);
             a11y::set_test_id(ui.ctx(), b.id, ids::MARKETPLACE_NOTICE_CLOSE);

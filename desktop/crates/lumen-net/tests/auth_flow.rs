@@ -370,11 +370,50 @@ fn bis(net: &mut Net, fertig: impl Fn(&[NetEvent]) -> bool) -> Vec<NetEvent> {
     alle
 }
 
+/// Letzter Stand ohne Konto-Merkmal (das prueft `konto_merkmal_*`).
 fn letzter_zustand(e: &[NetEvent]) -> Option<(AccountState, Option<AccountNotice>)> {
     e.iter().rev().find_map(|e| match e {
-        NetEvent::LoginState { state, notice } => Some((state.clone(), notice.clone())),
+        NetEvent::LoginState { state, notice } => Some((ohne_merkmal(state), notice.clone())),
         _ => None,
     })
+}
+
+fn ohne_merkmal(s: &AccountState) -> AccountState {
+    match s {
+        AccountState::LoggedIn {
+            display_name,
+            persistent,
+            ..
+        } => AccountState::LoggedIn {
+            display_name: display_name.clone(),
+            persistent: *persistent,
+            account: None,
+        },
+        s => s.clone(),
+    }
+}
+
+/// Konto-Merkmal des letzten Stands.
+fn letztes_merkmal(e: &[NetEvent]) -> Option<String> {
+    e.iter().rev().find_map(|e| match e {
+        NetEvent::LoginState {
+            state: AccountState::LoggedIn { account, .. },
+            ..
+        } => Some(account.clone()),
+        NetEvent::LoginState { .. } => Some(None),
+        _ => None,
+    })?
+}
+
+/// Profil-ID des Testservers.
+const PROFIL_ID: &str = "0b6d4c9e-1111-4222-8333-944455556666";
+
+/// Erwartetes Merkmal, unabhaengig gerechnet: hex(SHA-256(Ursprung "\n" Profil-ID)).
+fn merkmal(server: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let url = ServerUrl::parse(server).expect("URL");
+    let h = Sha256::digest(format!("{}\n{PROFIL_ID}", url.origin()).as_bytes());
+    h.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn ist_ende_der_anmeldung(e: &[NetEvent]) -> bool {
@@ -391,6 +430,7 @@ fn angemeldet(persistent: bool) -> AccountState {
     AccountState::LoggedIn {
         display_name: Some("anna".into()),
         persistent,
+        account: None,
     }
 }
 
@@ -875,7 +915,8 @@ fn authorization_nur_bei_konto_aufrufen() {
                 state,
                 &AccountState::LoggedIn {
                     display_name: Some("neu-name".into()),
-                    persistent: true
+                    persistent: true,
+                    account: Some(merkmal(&a.server.url())),
                 }
             ),
             andere => panic!("unerwartet: {andere:?}"),
@@ -969,10 +1010,12 @@ fn profil_meldet_immer_den_anmeldestand_auch_ohne_handle() {
             AccountState::LoggedIn {
                 display_name: None,
                 persistent: true,
+                account: None,
             },
             None
         ))
     );
+    assert_eq!(letztes_merkmal(&e), Some(merkmal(&a.server.url())));
     // Stand kommt vor der Profil-Antwort (die App sieht ihn zuerst).
     let stand = e
         .iter()
@@ -1142,4 +1185,78 @@ fn cancel_login_laesst_bestehendes_konto_angemeldet() {
         e.iter()
             .any(|e| matches!(e, NetEvent::MyPublished { result: Ok(_), .. }))
     );
+}
+
+#[test]
+fn konto_merkmal_aus_ursprung_und_profil_id() {
+    let mut a = aufbau(Modus::Folgen);
+    let e = anmelden(&mut a);
+    let erwartet = merkmal(&a.server.url());
+    assert_eq!(erwartet.len(), 64);
+    assert_eq!(letztes_merkmal(&e), Some(erwartet.clone()));
+    let id = Uuid::parse_str(PROFIL_ID).expect("uuid");
+    let url = ServerUrl::parse(&a.server.url()).expect("URL");
+    assert_eq!(lumen_net::account_key(&url, id), erwartet);
+    // Anderer Server, gleiche Profil-ID: anderes Merkmal.
+    let anderer = ServerUrl::parse("https://lumen.example.org").expect("URL");
+    assert_ne!(lumen_net::account_key(&anderer, id), erwartet);
+    // Abgemeldet: kein Merkmal.
+    a.net.send(NetRequest::Logout);
+    let e = bis(&mut a.net, |e| {
+        letzter_zustand(e).is_some_and(|(s, _)| s == AccountState::LoggedOut)
+    });
+    assert_eq!(letztes_merkmal(&e), None);
+}
+
+#[test]
+fn konto_merkmal_vor_eigener_liste_und_veroeffentlichen() {
+    // Gespeicherte Anmeldung ohne bekanntes Profil: die eigene Liste bzw. das
+    // Veroeffentlichen holt zuerst das Profil, damit die App weiss, zu welchem
+    // Konto die Antwort gehoert (Ruling R15).
+    let slot = FakeSlot::da();
+    *slot.inhalt.lock().expect("lock") = Some("altes-refresh".into());
+    let mut a = aufbau_mit(Modus::Folgen, slot);
+    *a.kc.refresh.lock().expect("lock") = Some("altes-refresh".into());
+    a.net.send(NetRequest::MyPublished);
+    let e = bis(&mut a.net, |e| {
+        e.iter().any(|e| matches!(e, NetEvent::MyPublished { .. }))
+    });
+    let stand = e
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                NetEvent::LoginState {
+                    state: AccountState::LoggedIn {
+                        account: Some(_),
+                        ..
+                    },
+                    ..
+                }
+            )
+        })
+        .expect("Stand mit Merkmal");
+    let liste = e
+        .iter()
+        .position(|e| matches!(e, NetEvent::MyPublished { result: Ok(_), .. }))
+        .expect("Liste");
+    assert!(stand < liste);
+    assert_eq!(letztes_merkmal(&e), Some(merkmal(&a.server.url())));
+    let profile = |a: &Aufbau| {
+        a.server
+            .anfragen()
+            .iter()
+            .filter(|r| r.ziel == "/api/v1/me/profile")
+            .count()
+    };
+    assert_eq!(profile(&a), 1);
+    // Merkmal bekannt: kein weiteres Profil vor dem Veroeffentlichen.
+    a.net.send(NetRequest::Publish {
+        preset: publish_request(),
+        preview_jpeg: JPEG.to_vec(),
+    });
+    bis(&mut a.net, |e| {
+        e.iter().any(|e| matches!(e, NetEvent::Published { .. }))
+    });
+    assert_eq!(profile(&a), 1);
 }

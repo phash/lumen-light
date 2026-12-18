@@ -85,6 +85,9 @@ pub enum MktAction {
     /// Befehl ueber den `CommandBus` (Anmelden/Abmelden); `ui()` gibt ihn an
     /// `App::dispatch`, er erreicht `tick` nie.
     Command(&'static str),
+    /// M7.4 (Task 14): heruntergeladenes Preset im Preset-Dialog zeigen; die
+    /// App wechselt in den Editor und oeffnet den Dialog mit der Auswahl.
+    ShowInPresets(PresetId),
 }
 
 /// Text fuer einen Netzfehler: Netz weg = fester Text, Server-Texte 1:1.
@@ -130,6 +133,8 @@ pub struct MarketplaceState<T> {
     actions: Vec<MktAction>,
     /// Zuletzt angelegtes bzw. schon vorhandenes Preset (M7.4 „waehlt es aus“).
     local_preset: Option<PresetId>,
+    /// Meldung, zu der „In Presets anzeigen“ gehoert (Text der Meldung).
+    local_notice: Option<String>,
     /// Konto (Task 13, `account.rs`).
     pub(super) account: Account,
     /// Nach dem Oeffnen einmal den Kontostand pruefen, sobald `Meta` ok ist.
@@ -160,6 +165,7 @@ impl<T> MarketplaceState<T> {
             visible: Vec::new(),
             actions: Vec::new(),
             local_preset: None,
+            local_notice: None,
             account: Account::default(),
             account_check: false,
             previews,
@@ -206,6 +212,14 @@ impl<T> MarketplaceState<T> {
     }
     pub fn local_preset(&self) -> Option<PresetId> {
         self.local_preset
+    }
+    /// M7.4: Preset fuer „In Presets anzeigen“, solange die Meldung zum
+    /// Herunterladen steht.
+    pub fn show_in_presets(&self) -> Option<PresetId> {
+        let n = self.notice.as_ref()?;
+        (!n.error && self.local_notice.as_deref() == Some(n.text.as_str()))
+            .then_some(self.local_preset)
+            .flatten()
     }
     /// Laeuft ein Herunterladen (Netz oder Katalog)?
     pub fn downloading(&self) -> bool {
@@ -255,14 +269,19 @@ impl<T> MarketplaceState<T> {
         }
     }
 
-    /// Bereich geschlossen: alle Auftraege abbrechen.
-    pub fn close(&mut self, net: &mut dyn NetPort) {
+    /// Bereich geschlossen: alle Auftraege abbrechen. `cancel_net` = `false`,
+    /// solange ein Auftrag ausserhalb des Bereichs laeuft (Veroeffentlichen
+    /// aus dem Preset-Dialog, Task 14); Antworten des Bereichs verfallen
+    /// dann ueber die zurueckgesetzten Nummern.
+    pub fn close(&mut self, net: &mut dyn NetPort, cancel_net: bool) {
         if !self.open {
             return;
         }
         self.open = false;
         self.start_pending = false;
-        net.cancel_all();
+        if cancel_net {
+            net.cancel_all();
+        }
         let meta = self.meta_req.take().is_some();
         let erste_seite = matches!(self.list_req.take(), Some((_, false)));
         if meta || erste_seite {
@@ -357,7 +376,7 @@ impl<T> MarketplaceState<T> {
             MktAction::DismissNotice => self.notice = None,
             MktAction::Visible(v) => self.visible = v,
             MktAction::Account(a) => self.account_action(a, net),
-            MktAction::Command(_) => {}
+            MktAction::Command(_) | MktAction::ShowInPresets(_) => {}
         }
     }
 
@@ -537,7 +556,7 @@ impl<T> MarketplaceState<T> {
         };
         let newer = a.newer;
         self.adding = None;
-        self.notice = Some(match result {
+        let notice = match result {
             Ok(AddOutcome::Added { id, name }) => {
                 self.local_preset = Some(id);
                 let mut text = format!(
@@ -559,7 +578,9 @@ impl<T> MarketplaceState<T> {
                 }
             }
             Err(text) => Notice { text, error: true },
-        });
+        };
+        self.local_notice = (!notice.error).then(|| notice.text.clone());
+        self.notice = Some(notice);
         true
     }
 }

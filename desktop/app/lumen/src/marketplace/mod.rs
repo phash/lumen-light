@@ -6,7 +6,9 @@
 //! Melden: `account` (Task 13).
 
 pub mod account;
+pub mod preview_render;
 pub mod previews;
+pub mod publish;
 pub mod state;
 pub mod ui;
 

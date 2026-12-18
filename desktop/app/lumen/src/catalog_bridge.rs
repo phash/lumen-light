@@ -21,8 +21,8 @@ use lumen_catalog::query::LibraryQuery;
 use lumen_catalog::xmp::LabelLang;
 use lumen_catalog::{
     CardId, CardImportPlan, Catalog, CatalogEvent, EditVersion, FolderId, ImageId, JobId,
-    MarketplacePreset, OwnWrites, PresetId, PresetOrigin, ReconcileReason, RenderedThumb,
-    ThumbScope,
+    MarketplacePreset, OwnRemote, OwnWrites, PresetId, PresetOrigin, ReconcileReason,
+    RenderedThumb, ThumbScope,
 };
 use lumen_core::edit_state::ImageEditState;
 use lumen_core::library::meta::ImageMetaPatch;
@@ -66,10 +66,10 @@ pub trait CatalogPort {
     /// N9: Marketplace-Preset anlegen → `MarketplacePresetAdded`; `false`
     /// wie `create_preset`.
     fn add_marketplace_preset(&self, dl: MarketplacePreset, req: u64) -> bool;
-    /// N9: Server-ID eines eigenen Presets mit `publishedAt` (ms UTC)
-    /// setzen bzw. loeschen → `PresetChanged` bzw. `PresetFailed`; `false`
-    /// wie `create_preset`.
-    fn set_preset_remote(&self, id: PresetId, remote: Option<(String, i64)>, req: u64) -> bool;
+    /// N9: Server-ID eines eigenen Presets mit `publishedAt` (ms UTC) und
+    /// Konto-Merkmal (R15) setzen bzw. loeschen → `PresetChanged` bzw.
+    /// `PresetFailed`; `false` wie `create_preset`.
+    fn set_preset_remote(&self, id: PresetId, remote: Option<OwnRemote>, req: u64) -> bool;
     fn remove_images(&self, ids: Vec<ImageId>, req: u64);
     fn dismiss_card(&self, card: CardId);
     fn import_folder(&self, root: PathBuf) -> JobId;
@@ -168,7 +168,7 @@ impl CatalogPort for Catalog {
     fn add_marketplace_preset(&self, dl: MarketplacePreset, req: u64) -> bool {
         Catalog::add_marketplace_preset(self, dl, req)
     }
-    fn set_preset_remote(&self, id: PresetId, remote: Option<(String, i64)>, req: u64) -> bool {
+    fn set_preset_remote(&self, id: PresetId, remote: Option<OwnRemote>, req: u64) -> bool {
         Catalog::set_preset_remote(self, id, remote, req)
     }
     fn remove_images(&self, ids: Vec<ImageId>, req: u64) {

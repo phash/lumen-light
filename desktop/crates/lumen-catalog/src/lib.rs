@@ -73,8 +73,8 @@ pub use lumen_raw::Notify;
 pub use own_writes::OwnWrites;
 pub use pending::ReconcileReason;
 pub use presets::{
-    AddOutcome, MarketplacePreset, PresetBodyState, PresetDbError, PresetId, PresetOrigin,
-    PresetRow, RemoteInfo,
+    AddOutcome, MarketplacePreset, OwnRemote, PresetBodyState, PresetDbError, PresetId,
+    PresetOrigin, PresetRow, RemoteInfo,
 };
 pub use thumbs::{RenderedThumb, ThumbCache, ThumbKind, ThumbReader, ThumbScope};
 pub use volumes::{VolumeInfo, VolumeKind, VolumeSource, VolumeStatus};

@@ -12,7 +12,7 @@ use lumen_catalog::query::LibraryQuery;
 use lumen_catalog::xmp::LabelLang;
 use lumen_catalog::{
     CardId, CardImportPlan, CatalogEvent, EditVersion, FolderId, ImageId, JobId, MarketplacePreset,
-    OwnWrites, PresetId, PresetOrigin, ReconcileReason, RenderedThumb, ThumbScope,
+    OwnRemote, OwnWrites, PresetId, PresetOrigin, ReconcileReason, RenderedThumb, ThumbScope,
 };
 use lumen_core::edit_state::ImageEditState;
 use lumen_core::library::meta::ImageMetaPatch;
@@ -39,8 +39,8 @@ pub enum Call {
     DeletePreset(PresetId, u64),
     /// N9: (Server-ID, req); der ganze Auftrag in `marketplace_added()`.
     AddMarketplacePreset(String, u64),
-    /// N9: (Preset, (Server-ID, publishedAt ms), req).
-    SetPresetRemote(PresetId, Option<(String, i64)>, u64),
+    /// N9: (Preset, Server-ID/publishedAt/Konto-Merkmal, req).
+    SetPresetRemote(PresetId, Option<OwnRemote>, u64),
     RemoveImages(Vec<ImageId>, u64),
     DismissCard(CardId),
     ImportFolder(PathBuf),
@@ -486,7 +486,7 @@ impl CatalogPort for FakeCatalog {
         self.rec(Call::AddMarketplacePreset(remote_id, req));
         !self.lock().writer_gone
     }
-    fn set_preset_remote(&self, id: PresetId, remote: Option<(String, i64)>, req: u64) -> bool {
+    fn set_preset_remote(&self, id: PresetId, remote: Option<OwnRemote>, req: u64) -> bool {
         self.rec(Call::SetPresetRemote(id, remote, req));
         !self.lock().writer_gone
     }

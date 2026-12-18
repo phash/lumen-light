@@ -8,7 +8,8 @@ use common::{TempDir, direkt, oeffnen, warte};
 use lumen_catalog::db::{KNOWN_VERSION, MIGRATIONS, open_db, open_db_with};
 use lumen_catalog::events::CatalogEvent;
 use lumen_catalog::presets::{
-    AddOutcome, MarketplacePreset, PresetBodyState, PresetId, PresetOrigin, PresetRow, RemoteInfo,
+    AddOutcome, MarketplacePreset, OwnRemote, PresetBodyState, PresetId, PresetOrigin, PresetRow,
+    RemoteInfo,
 };
 use lumen_catalog::{Catalog, DISK_FULL_TEXT, PresetDbError};
 use lumen_core::presets::{PresetBody, default_presets};
@@ -31,6 +32,14 @@ fn fixture_body() -> serde_json::Value {
     ))
     .unwrap();
     v["body"].clone()
+}
+
+fn eigen(remote_id: &str, account: Option<&str>) -> OwnRemote {
+    OwnRemote {
+        remote_id: remote_id.to_owned(),
+        published_at_ms: PUBLISHED,
+        account: account.map(str::to_owned),
+    }
 }
 
 fn dl(remote_id: &str, name: &str) -> MarketplacePreset {
@@ -136,6 +145,11 @@ fn migration_2_nach_3_mit_sicherung() {
         )
         .unwrap();
     assert_eq!(alt, ("Eigen".into(), "own".into(), 6, None, None, None));
+    // R15: Konto-Merkmal eigener veroeffentlichter Presets, ebenfalls NULL.
+    let konto: Option<String> = conn
+        .query_row("SELECT remote_account FROM presets", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(konto, None);
     // Unique nur fuer origin = 'marketplace'.
     conn.execute_batch(
         "INSERT INTO presets (name, body, origin, remote_id, created_at, updated_at)
@@ -202,6 +216,7 @@ fn marketplace_neu_angelegt_mit_herkunft() {
             author: Some("Manuel".into()),
             published_at_ms: Some(PUBLISHED),
             downloaded_at_ms: Some(geladen),
+            account: None,
         }
     );
     // Eigene Presets ohne Herkunft.
@@ -336,7 +351,7 @@ fn eigenes_preset_remote_id_setzen_und_loeschen() {
         CatalogEvent::PresetCreated { req: 1, preset } => Some(preset.clone()),
         _ => None,
     });
-    assert!(cat.set_preset_remote(p.id, Some(("srv-42".into(), PUBLISHED)), 2));
+    assert!(cat.set_preset_remote(p.id, Some(eigen("srv-42", Some("konto-a"))), 2));
     let q = warte(&cat, &mut rest, |e| match e {
         CatalogEvent::PresetChanged { req: 2, preset } => Some(preset.clone()),
         CatalogEvent::PresetFailed { req: 2, err } => panic!("{err:?}"),
@@ -349,6 +364,8 @@ fn eigenes_preset_remote_id_setzen_und_loeschen() {
     assert_eq!(r.published_at_ms, Some(PUBLISHED), "Zeit vom Server");
     assert_eq!(q.updated_at, p.updated_at, "updated_at bleibt");
     assert_eq!((r.author, r.downloaded_at_ms), (None, None));
+    // R15: Konto-Merkmal des Veroeffentlichers.
+    assert_eq!(r.account.as_deref(), Some("konto-a"));
 
     assert!(cat.set_preset_remote(p.id, None, 3));
     let q = warte(&cat, &mut rest, |e| match e {
@@ -356,9 +373,25 @@ fn eigenes_preset_remote_id_setzen_und_loeschen() {
         _ => None,
     });
     assert_eq!(q.remote, None);
+    let spalte: Option<String> = direkt(&paths)
+        .query_row(
+            "SELECT remote_account FROM presets WHERE id = ?1",
+            [p.id.0],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(spalte, None, "Loeschen nimmt auch das Konto weg");
+
+    // Ohne Konto-Merkmal (aeltere Fassung der App gibt es nicht, trotzdem erlaubt).
+    assert!(cat.set_preset_remote(p.id, Some(eigen("srv-43", None)), 5));
+    let q = warte(&cat, &mut rest, |e| match e {
+        CatalogEvent::PresetChanged { req: 5, preset } => Some(preset.clone()),
+        _ => None,
+    });
+    assert_eq!(q.remote.unwrap().account, None);
 
     // Fehlt das Preset: PresetFailed NotFound.
-    assert!(cat.set_preset_remote(PresetId(9_999), Some(("x".into(), PUBLISHED)), 4));
+    assert!(cat.set_preset_remote(PresetId(9_999), Some(eigen("x", None)), 4));
     let err = warte(&cat, &mut rest, |e| match e {
         CatalogEvent::PresetFailed { req: 4, err } => Some(err.clone()),
         _ => None,
@@ -427,7 +460,7 @@ fn remote_id_nur_fuer_eigene_presets() {
         .expect("Default-Preset fehlt")
         .id;
     for (req, id) in [(3u64, mp), (4, standard)] {
-        assert!(cat.set_preset_remote(id, Some(("s".into(), PUBLISHED)), req));
+        assert!(cat.set_preset_remote(id, Some(eigen("s", None)), req));
         let err = warte(&cat, &mut rest, |e| match e {
             CatalogEvent::PresetFailed { req: r, err } if *r == req => Some(err.clone()),
             CatalogEvent::PresetChanged { req: r, .. } if *r == req => {

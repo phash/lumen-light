@@ -684,3 +684,46 @@ fn fester_ordner_auf_karte_abgelehnt() {
         assert!(dateien(&karte.join("DCIM")).is_empty());
     }
 }
+
+/// N9 Task 14: Vorschaubild ueber den echten Thread (eigener Decode, kein
+/// Schreiben): JPEG <= Grenze, lange Kante <= 1600, Ordner unberuehrt.
+#[test]
+fn vorschau_jpeg_ohne_schreiben() {
+    use lumen::export_worker::{PreviewError, PreviewJob};
+    let tmp = TempDir::new("export-vorschau");
+    let a = jpeg_nach(&tmp.join("v/x.jpg"));
+    let vorher = dateien(&tmp.join("v"));
+    let w = worker();
+    let state = default_state_for(None, None);
+    let mut job = PreviewJob {
+        path: a.clone(),
+        state,
+        full: None,
+        limit: lumen_export::preview_limit(2_000),
+    };
+    let id = w.start_preview(job.clone());
+    let ende = Instant::now() + Duration::from_secs(60);
+    let jpeg = loop {
+        if let Some(d) = w.poll_previews().into_iter().find(|d| d.id == id) {
+            break d.result.expect("Vorschau");
+        }
+        assert!(Instant::now() < ende, "Vorschau kam nicht");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(jpeg.len() <= job.limit);
+    let bild = image::load_from_memory(&jpeg).expect("JPEG");
+    assert!(bild.width().max(bild.height()) <= 1600);
+    assert_eq!(dateien(&tmp.join("v")), vorher, "nichts geschrieben");
+    // Winzige Grenze: zu gross.
+    job.limit = 10;
+    let id = w.start_preview(job);
+    let ende = Instant::now() + Duration::from_secs(60);
+    let r = loop {
+        if let Some(d) = w.poll_previews().into_iter().find(|d| d.id == id) {
+            break d.result;
+        }
+        assert!(Instant::now() < ende, "Vorschau kam nicht");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(r, Err(PreviewError::TooBig));
+}

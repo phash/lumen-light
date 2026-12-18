@@ -20,8 +20,14 @@
 //!   steht, seine Verknuepfung. Faengt verworfene `Withdrawn`-Antworten
 //!   (Bereich zu), Zurueckziehen ohne Katalog und im Web ab.
 //!   Marketplace-Kopien bleiben unberuehrt.
+//! - Konto-Merkmal (Ruling R15): der Abgleich beruehrt nur eigene Presets,
+//!   deren Merkmal (`RemoteInfo::account`) gleich dem des angemeldeten
+//!   Kontos ist; ohne Merkmal (Preset oder Stand) bleibt alles stehen. Was
+//!   in dieser Sitzung veroeffentlicht wurde, zaehlt fuer laufende und
+//!   kuenftige Abgleiche als vorhanden (Wettlauf eigene Liste ->
+//!   Veroeffentlichen -> Katalog-Liste).
 
-use lumen_catalog::{PresetDbError, PresetOrigin, PresetRow};
+use lumen_catalog::{PresetDbError, PresetOrigin, PresetRow, RemoteInfo};
 use lumen_net::wire::OwnPreset;
 use lumen_net::{AccountNotice, AccountState, NetError, NetEvent, NetRequest};
 use uuid::Uuid;
@@ -64,15 +70,20 @@ pub struct Report {
 enum Unlink {
     /// Genau diese Server-ID (eben zurueckgezogen).
     Only(String),
-    /// Jede Server-ID ausser diesen (vollstaendige eigene Liste).
-    NotIn(Vec<String>),
+    /// Jede Server-ID des Kontos `account` ausser diesen (vollstaendige
+    /// eigene Liste).
+    NotIn { ids: Vec<String>, account: String },
 }
 
 impl Unlink {
-    fn matches(&self, remote: &str) -> bool {
+    fn matches(&self, remote: &RemoteInfo, published: &[String]) -> bool {
         match self {
-            Unlink::Only(r) => r == remote,
-            Unlink::NotIn(ids) => !ids.iter().any(|i| i == remote),
+            Unlink::Only(r) => *r == remote.id,
+            Unlink::NotIn { ids, account } => {
+                remote.account.as_deref() == Some(account.as_str())
+                    && !ids.contains(&remote.id)
+                    && !published.contains(&remote.id)
+            }
         }
     }
 }
@@ -96,6 +107,9 @@ pub struct Account {
     /// Laufende `set_preset_remote(.., None, req)`.
     remote_reqs: Vec<u64>,
     report: Option<Report>,
+    /// In dieser Sitzung veroeffentlichte Server-IDs (R15: nie vom Abgleich
+    /// entkoppeln, auch wenn die eigene Liste sie noch nicht kannte).
+    published: Vec<String>,
 }
 
 impl Default for Account {
@@ -113,6 +127,7 @@ impl Default for Account {
             unlink: Vec::new(),
             remote_reqs: Vec::new(),
             report: None,
+            published: Vec::new(),
         }
     }
 }
@@ -120,6 +135,27 @@ impl Default for Account {
 impl Account {
     pub fn state(&self) -> &AccountState {
         &self.state
+    }
+    /// Stand schon gemeldet (`LoginState` gesehen)? Sonst fragt
+    /// Veroeffentlichen erst nach (Schluesselbund).
+    pub fn known(&self) -> bool {
+        self.known
+    }
+    /// Konto-Merkmal des angemeldeten Kontos (R15).
+    pub fn key(&self) -> Option<&str> {
+        match &self.state {
+            AccountState::LoggedIn { account, .. } => account.as_deref(),
+            _ => None,
+        }
+    }
+    /// Angemeldet, aber ohne Handle: Veroeffentlichen braucht „Name im
+    /// Marketplace“.
+    pub fn needs_handle(&self) -> bool {
+        matches!(
+            &self.state,
+            AccountState::LoggedIn { display_name, .. }
+                if display_name.as_deref().is_none_or(|n| n.trim().is_empty())
+        )
     }
     pub fn logged_in(&self) -> bool {
         matches!(self.state, AccountState::LoggedIn { .. })
@@ -207,6 +243,14 @@ impl<T> MarketplaceState<T> {
     /// `builtin.account.logout`.
     pub fn request_logout(&mut self) {
         self.account.pending.push(AccountCmd::Logout);
+    }
+
+    /// Eben veroeffentlicht (Task 14): diese Server-ID entkoppelt kein
+    /// Abgleich, auch kein schon laufender (R15).
+    pub fn note_published(&mut self, remote_id: &str) {
+        if !self.account.published.iter().any(|r| r == remote_id) {
+            self.account.published.push(remote_id.to_owned());
+        }
     }
 
     /// Konto-Auftraege senden (`tick`, auch bei geschlossenem Bereich).
@@ -451,10 +495,16 @@ impl<T> MarketplaceState<T> {
         let Some(c) = catalog else {
             return;
         };
+        // Ohne Konto-Merkmal ist unklar, wessen Presets die Liste meint.
+        let Some(account) = self.account.key().map(str::to_owned) else {
+            return;
+        };
         let req = next_req();
         c.list_presets(req);
         let ids = list.iter().map(|p| p.id.to_string()).collect();
-        self.account.unlink.push((req, Unlink::NotIn(ids)));
+        self.account
+            .unlink
+            .push((req, Unlink::NotIn { ids, account }));
     }
 
     /// `CatalogEvent::PresetsListed`: zu Zurueckziehen bzw. Abgleich
@@ -476,7 +526,12 @@ impl<T> MarketplaceState<T> {
         };
         for p in presets {
             let eigen = matches!(p.origin, PresetOrigin::Own | PresetOrigin::Yaml);
-            if eigen && p.remote.as_ref().is_some_and(|r| wahl.matches(&r.id)) {
+            let published = &self.account.published;
+            if eigen
+                && p.remote
+                    .as_ref()
+                    .is_some_and(|r| wahl.matches(r, published))
+            {
                 let r = next_req();
                 if c.set_preset_remote(p.id, None, r) {
                     self.account.remote_reqs.push(r);

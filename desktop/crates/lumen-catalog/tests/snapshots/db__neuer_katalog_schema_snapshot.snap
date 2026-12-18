@@ -204,7 +204,7 @@ CREATE TABLE presets (
   description  TEXT,                             -- N9, NULL
   created_at   INTEGER NOT NULL,                 -- ms seit Epoche, UTC
   updated_at   INTEGER NOT NULL
-, author TEXT, remote_published_at INTEGER, downloaded_at INTEGER)
+, author TEXT, remote_published_at INTEGER, downloaded_at INTEGER, remote_account TEXT)
 
 index presets_remote_marketplace
 CREATE UNIQUE INDEX presets_remote_marketplace ON presets (remote_id) WHERE origin = 'marketplace'

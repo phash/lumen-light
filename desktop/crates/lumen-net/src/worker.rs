@@ -391,7 +391,7 @@ impl Worker {
                     // Stand immer melden, auch wenn der Name gleich bleibt (gespeicherte
                     // Anmeldung ohne Handle: sonst erfuhr die App nie davon, Review T13).
                     Ok(p) => {
-                        self.account.set_display_name(p.handle.clone(), &mut |_| {});
+                        self.account.note_profile(p, &mut |_| {});
                         self.account.announce(emit);
                     }
                     Err(NetError::NotLoggedIn) => self.account.announce(emit),
@@ -413,7 +413,7 @@ impl Worker {
                         )
                     });
                 if let Ok(p) = &result {
-                    self.account.set_display_name(p.handle.clone(), emit);
+                    self.account.note_profile(p, emit);
                 }
                 emit(NetEvent::Profile { request_id, result });
             }
@@ -421,6 +421,8 @@ impl Worker {
                 preset,
                 preview_jpeg,
             } => {
+                // Konto-Merkmal vor der Antwort (die App merkt es am Preset, R15).
+                self.account.ensure_account_key(client, emit);
                 let result = match serde_json::to_vec(&preset) {
                     Ok(json) => {
                         let teile = multipart(&json, &preview_jpeg);
@@ -472,6 +474,8 @@ impl Worker {
                 });
             }
             NetRequest::MyPublished => {
+                // Ohne Merkmal kann die App die Liste keinem Konto zuordnen (R15).
+                self.account.ensure_account_key(client, emit);
                 let result = self.account.with_auth(client, emit, |c, t| {
                     c.authed_json(Method::Get, "/api/v1/me/published-presets", t, None)
                 });

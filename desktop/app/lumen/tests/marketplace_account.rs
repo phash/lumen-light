@@ -10,7 +10,8 @@ use egui::{Key, Modifiers};
 use lumen::strings;
 use lumen::ui::ids;
 use lumen_catalog::{
-    CatalogEvent, PresetBodyState, PresetDbError, PresetId, PresetOrigin, PresetRow, RemoteInfo,
+    CatalogEvent, OwnRemote, PresetBodyState, PresetDbError, PresetId, PresetOrigin, PresetRow,
+    RemoteInfo,
 };
 use lumen_core::adjustments::Adjustments;
 use lumen_core::editor::keys::cmd;
@@ -81,11 +82,19 @@ fn meta() -> Meta {
     }
 }
 
+/// Konto-Merkmal des angemeldeten Kontos in diesen Tests (R15).
+const KONTO: &str = "konto-a";
+
 fn angemeldet(name: Option<&str>, persistent: bool) -> NetEvent {
+    angemeldet_als(name, persistent, Some(KONTO))
+}
+
+fn angemeldet_als(name: Option<&str>, persistent: bool, konto: Option<&str>) -> NetEvent {
     NetEvent::LoginState {
         state: AccountState::LoggedIn {
             display_name: name.map(str::to_owned),
             persistent,
+            account: konto.map(str::to_owned),
         },
         notice: None,
     }
@@ -99,6 +108,16 @@ fn abgemeldet(notice: Option<AccountNotice>) -> NetEvent {
 }
 
 fn zeile(id: i64, origin: PresetOrigin, remote: Option<Uuid>) -> PresetRow {
+    zeile_konto(id, origin, remote, Some(KONTO))
+}
+
+/// Zeile mit Konto-Merkmal `konto` an der Server-ID.
+fn zeile_konto(
+    id: i64,
+    origin: PresetOrigin,
+    remote: Option<Uuid>,
+    konto: Option<&str>,
+) -> PresetRow {
     PresetRow {
         id: PresetId(id),
         name: format!("Lokal {id}"),
@@ -118,6 +137,7 @@ fn zeile(id: i64, origin: PresetOrigin, remote: Option<Uuid>) -> PresetRow {
             author: None,
             published_at_ms: Some(1),
             downloaded_at_ms: None,
+            account: konto.map(str::to_owned),
         }),
     }
 }
@@ -344,7 +364,7 @@ fn zurueckziehen_entfernt_aus_liste_und_loescht_remote_id() {
         zeile(8, PresetOrigin::Marketplace, Some(uuid(1))),
         zeile(9, PresetOrigin::Own, None),
     ]);
-    let entkoppelt: Vec<(PresetId, Option<(String, i64)>)> =
+    let entkoppelt: Vec<(PresetId, Option<OwnRemote>)> =
         m.l.fake
             .calls()
             .into_iter()
@@ -518,7 +538,7 @@ fn angemeldet_bei_geschlossenem_bereich_laedt_liste_beim_oeffnen() {
 }
 
 /// Alle `set_preset_remote`-Aufrufe (Preset, neuer Wert).
-fn entkoppelt(m: &M) -> Vec<(PresetId, Option<(String, i64)>)> {
+fn entkoppelt(m: &M) -> Vec<(PresetId, Option<OwnRemote>)> {
     m.l.fake
         .calls()
         .into_iter()
@@ -678,4 +698,60 @@ fn testids_vollstaendig() {
     m.l.klick_id(ids::MARKETPLACE_REPORT_CANCEL);
     m.laufen(2);
     assert!(!m.l.gibt(ids::MARKETPLACE_REPORT_REASON));
+}
+
+// ----- Ruling R15: Konto-Merkmal und Wettlauf mit dem Veroeffentlichen -----
+
+#[test]
+fn abgleich_nur_fuer_presets_des_aktuellen_kontos() {
+    let mut m = app();
+    m.offen(Vec::new());
+    m.push(angemeldet_als(None, true, Some("konto-b")));
+    m.antworte_eigene(vec![eigenes(3, "public")]);
+    m.l.antworte_presets(vec![
+        // Konto A (vorher angemeldet): bleibt verknuepft.
+        zeile_konto(7, PresetOrigin::Own, Some(uuid(1)), Some("konto-a")),
+        // Ohne Merkmal: unbekanntes Konto, bleibt.
+        zeile_konto(6, PresetOrigin::Yaml, Some(uuid(2)), None),
+        // Konto B, nicht mehr auf dem Server: wird entkoppelt.
+        zeile_konto(5, PresetOrigin::Own, Some(uuid(4)), Some("konto-b")),
+        // Konto B, noch auf dem Server: bleibt.
+        zeile_konto(4, PresetOrigin::Own, Some(uuid(3)), Some("konto-b")),
+    ]);
+    assert_eq!(entkoppelt(&m), vec![(PresetId(5), None)]);
+}
+
+#[test]
+fn ohne_konto_merkmal_kein_abgleich() {
+    // Stand ohne Merkmal (Profil noch unbekannt): nichts entkoppeln.
+    let mut m = app();
+    m.offen(Vec::new());
+    m.push(angemeldet_als(None, true, None));
+    m.antworte_eigene(Vec::new());
+    // Ohne Merkmal fragt der Abgleich den Katalog gar nicht erst.
+    assert!(
+        !m.l.fake
+            .calls()
+            .iter()
+            .any(|c| matches!(c, Call::ListPresets(_))),
+        "keine Preset-Abfrage ohne Konto-Merkmal"
+    );
+    assert!(entkoppelt(&m).is_empty());
+}
+
+#[test]
+fn veroeffentlicht_waehrend_abgleich_bleibt_verknuepft() {
+    // Eigene Liste kam vor dem Veroeffentlichen (ohne das neue Preset), die
+    // Katalog-Liste danach (mit der neuen Server-ID): nicht entkoppeln.
+    let mut m = app();
+    m.offen_angemeldet(Vec::new());
+    m.antworte_eigene(vec![eigenes(3, "public")]);
+    m.l.app().__note_published(&uuid(9).to_string());
+    m.laufen(1);
+    m.l.antworte_presets(vec![
+        zeile(7, PresetOrigin::Own, Some(uuid(9))),
+        zeile(5, PresetOrigin::Own, Some(uuid(3))),
+        zeile(4, PresetOrigin::Own, Some(uuid(1))),
+    ]);
+    assert_eq!(entkoppelt(&m), vec![(PresetId(4), None)]);
 }
