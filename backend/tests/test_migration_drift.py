@@ -14,7 +14,6 @@ import app.models  # noqa: F401 — registriert alle Tabellen an Base.metadata
 # Constraint-Spiegelung im Modell, Schema selbst ist per Migration korrekt).
 # Neue Drift faellt weiterhin auf.
 _KNOWN_LEGACY = {
-    "idx_presets_adjustments",
     "ix_presets_marketplace",
     "uq_users_keycloak_sub",
     "ix_users_keycloak_sub",

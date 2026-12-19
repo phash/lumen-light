@@ -25,7 +25,7 @@ Receive = Callable[[], Awaitable[Message]]
 Send = Callable[[Message], Awaitable[None]]
 ASGIApp = Callable[[Scope, Receive, Send], Awaitable[None]]
 
-_DETAIL = "Anfrage zu groß."
+_DETAIL = {"code": "too_large", "message": "Die Anfrage ist zu groß."}
 
 
 class _BodyTooLarge(HTTPException):

@@ -1,7 +1,8 @@
 # 7. Verteilungssicht
 
 Lumen Desktop ist eine einzelne native Anwendung. Sie läuft vollständig auf dem Rechner des
-Nutzers, ohne Server. Netzwerk gibt es nur, wenn der Nutzer es auslöst (Anti-Ziel „funkt nach
+Nutzers; Bearbeiten und Katalog brauchen keinen Server. Netzwerk gibt es nur, wenn der Nutzer es
+auslöst (Marketplace, Anmeldung, Veröffentlichen über `lumen-net`) (Anti-Ziel „funkt nach
 Hause“ in der [Spec Desktop-App](../../superpowers/specs/2026-11-27-desktop-native-rust-design.md)).
 Die Bausteine dahinter beschreibt die [Bausteinsicht](05-bausteinsicht.md).
 
@@ -56,7 +57,7 @@ flowchart TB
 
 | Artefakt | Enthaltene Bausteine | Wo es läuft |
 |---|---|---|
-| `lumen` | App-Crate `desktop/app/lumen` und statisch gelinkt alle Bibliotheks-Crates: `lumen-core`, `lumen-raw` mit `libraw-sys` (LibRaw statisch), `lumen-gpu`, `lumen-sidecar`, `lumen-catalog`, `lumen-export`. Dazu `lumen-plugin-manifest` (Ausdrücke des Befehlsbusses) und `lumen-plugin-api` (`PanelDesc` der Seitenleiste) | Nutzerrechner; das einzige auszuliefernde Artefakt |
+| `lumen` | App-Crate `desktop/app/lumen` und statisch gelinkt alle Bibliotheks-Crates: `lumen-core`, `lumen-raw` mit `libraw-sys` (LibRaw statisch), `lumen-gpu`, `lumen-sidecar`, `lumen-catalog`, `lumen-export`, `lumen-net`. Dazu `lumen-plugin-manifest` (Ausdrücke des Befehlsbusses) und `lumen-plugin-api` (`PanelDesc` der Seitenleiste) | Nutzerrechner; das einzige auszuliefernde Artefakt |
 | `lumen-bench` | `desktop/tools/bench`, linkt `lumen-core`, `lumen-raw`, `lumen-gpu`, `lumen-catalog` und `lumen-export`; startet für die Katalog-Phasen das Release-`lumen` | Nur Entwicklung und CI (testbox, CachyTop), wird nicht ausgeliefert |
 | Testbinaries | Je Crate die Tests unter `tests/`, gebaut von `make -C desktop ci` | testbox; für Windows per Cross-Build |
 | `lumen.exe` (Windows) | Wie `lumen`, Cross-Build mit `cargo-xwin`, dazu `libomp.dll` | Windows-VM (Selbsttest im echten Fenster); später Nutzerrechner unter Windows |
@@ -74,6 +75,8 @@ Plugin-Crates enthalten heute keinen Plugin-Host, siehe
 | RAW-Decoder | LibRaw 0.22.3 als Submodule, statisch gelinkt über `libraw-sys` | ebd. |
 | OpenMP | Standard an (`LUMEN_OPENMP` unset/1 = an, 0 = aus). Linux linkt die System-`libgomp`. Windows (MSVC) braucht LLVM-`libomp.lib` über `LUMEN_LIBOMP_DIR`; `libomp.dll` wird mit ausgeliefert | ebd. |
 | Grafik | wgpu-Backends der App: Vulkan (Linux) und DX12 (Windows), nie GL (`BACKENDS` in `app/lumen/src/device.rs`) | Code |
+| Netz und TLS (N9) | `lumen-net`: `ureq` 3 + rustls (Provider ring, ohne Post-Quanten-Schlüsseltausch) mit `rustls-platform-verifier`. Keine eingebauten Wurzelzertifikate: Windows prüft über CryptoAPI, Linux über die System-Zertifikate (rustls-native-certs; ist `SSL_CERT_FILE` oder `SSL_CERT_DIR` gesetzt, gelten nur diese Zertifikate statt des System-Speichers). Ein Rechner ohne Systemzertifikate erreicht den Marketplace nicht | `crates/lumen-net/src/client.rs`, `desktop/Cargo.toml` |
+| Schlüsselbund (N9) | Crate `keyring` 3.6.3: Linux Secret Service über D-Bus, braucht zur Laufzeit **`libdbus-1.so.3`** (Paket-Abhängigkeit für N10: `libdbus-1-3` bzw. `dbus`); fehlt der Dienst, bleibt das Token nur im Speicher. Windows Credential Manager (`windows-native`) | `crates/lumen-net/src/token_store.rs` |
 | Speicher | `lumen_raw::alloc::configure()` am Anfang von `main`, vor allen Threads (gleich wie `lumen-bench`): glibc-mmap-Schwelle fest 16 MiB (nur glibc) | `app/lumen/src/main.rs`, `crates/lumen-raw/src/alloc.rs` |
 
 Linux-Zielsysteme: x86_64 mit Wayland und X11. Windows: 10/11 x86_64, MSVC-Target.
@@ -83,7 +86,20 @@ Der Windows-Build entsteht als Cross-Build auf testbox (`cargo-xwin`, `clang-cl`
 
 Paketierung ist Meilenstein N10 und noch offen ([Roadmap](../../06-roadmap.md)). Geplant laut
 Spec: AppImage, AUR-PKGBUILD und `.deb` für Linux, NSIS-Installer für Windows (unsigniert in v1).
-Artefakte sollen auf dem VPS unter `/srv/lumen/releases/<version>/` liegen.
+Artefakte liegen auf dem VPS **flach** in `/srv/lumen/releases/` (kein Versionsordner), zusammen mit
+`releases.json`. Der Ordner ist read-only in `lumen-web` gemountet; dessen nginx liefert ihn unter
+`/downloads/` aus (`releases.json` mit `no-cache`, Installer mit langem `immutable`-Cache, deshalb
+trägt jeder Dateiname die Version). Download-Seite und Format gibt es seit N9; Format und Regeln
+stehen im Kopfkommentar von `frontend/src/download/releases.ts`:
+
+- `name` ist nur ein Dateiname (`[A-Za-z0-9][A-Za-z0-9._+-]{0,199}`, kein `/`, kein `..`) und enthält
+  die Version als eigenes Segment (`Lumen-0.1.0-x86_64.AppImage`, `Lumen-0.1.0-setup.exe`).
+- `sha256` sind genau 64 Hex-Zeichen, kleingeschrieben (Windows-Werkzeuge schreiben groß: umwandeln).
+- `kind` `[a-z0-9-]{1,32}`, `size` ganze Bytes, `version` `X.Y.Z[-pre]`, `date` `JJJJ-MM-TT`.
+- Ein einziger ungültiger Eintrag macht die ganze Datei ungültig („Noch keine Version verfügbar.“);
+  `deploy.sh` prüft nur, dass `releases.json` 200 oder 404 liefert.
+
+Das Linux-Paket muss `libdbus-1.so.3` als Abhängigkeit nennen (Schlüsselbund, siehe oben).
 
 ## 7.2 Ordner und Dateien auf dem Nutzerrechner
 
@@ -139,6 +155,8 @@ Ein ausgehängtes Laufwerk gilt als offline, nie als „fehlt“.
 | `LUMEN_CARD_ROOTS` | Pfadliste wie `PATH`, ersetzt die Kartenerkennung (Tests, Selbsttest) |
 | `LUMEN_RESTARTS`, `LUMEN_RESTART_AT` | Neustart-Zähler nach Grafikfehler, siehe [Konzepte](08-querschnittliche-konzepte.md#82-fehlerbehandlung) |
 | `LUMEN_DIAG` | `frames`, `library` (mit `LUMEN_DIAG_PHASE`) oder `loupe` (mit `LUMEN_DIAG_DIR`): Messläufe, schreiben `lumen-diag.json` |
+| `LUMEN_SERVER_URL` | Ersetzt `settings.toml` `[net] server` (Standard `https://lumen.mr-development.de`); nur `https://`, außer `127.0.0.1`/`localhost` |
+| `SSL_CERT_FILE`, `SSL_CERT_DIR` | Nur Linux: ersetzen die System-Wurzelzertifikate für `lumen-net` (gesetzt = nur diese Datei/Ordner) |
 | `LUMEN_OPENMP` | Nur Build: OpenMP an/aus |
 | `LUMEN_LIBOMP_DIR` | Nur Windows-Build: Ordner mit `libomp.lib` |
 

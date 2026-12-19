@@ -1,4 +1,5 @@
-//! Batch-Apply eines Presets (N7, Port `backend/app/routers/presets.py:366-486`):
+//! Batch-Apply eines Presets (N7, Port des seit N9 entfernten Server-Endpoints
+//! `POST /presets/{id}/apply`):
 //! je Basis `merge_groups`, danach die Pruefung wie Pydantic
 //! `ImageEditState`. Kein Klemmen (Server-Paritaet; der Editor klemmt beim
 //! Laden per `apply_edit_state`), alles oder nichts.

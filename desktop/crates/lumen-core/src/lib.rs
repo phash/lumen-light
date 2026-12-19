@@ -1,6 +1,7 @@
 //! lumen-core: reine Editor- und Bibliothekslogik der Web-Oberflaeche als Rust
-//! (kein I/O, keine GPU). Der TS-Code in `frontend/src` ist das Orakel; die
-//! Referenzvektoren in `tests/fixtures` stammen aus `frontend/scripts/vectors`.
+//! (kein I/O, keine GPU). Seit N9 ist dieser Rust-Code die Wahrheit: das
+//! TS-Orakel (`frontend/src/editor`, `frontend/scripts/vectors`) ist entfernt,
+//! die Referenzvektoren in `tests/fixtures` sind eingefroren.
 
 // JS-Zahlensemantik (Math.max/min/round, toFixed, String). Crate-intern gedacht,
 // nur fuer die Integrationstests sichtbar.

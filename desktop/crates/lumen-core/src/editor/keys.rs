@@ -109,6 +109,11 @@ pub mod cmd {
     pub const IMPORT_CARD: &str = "builtin.import.card";
     pub const VIEW_LIBRARY: &str = "builtin.view.library";
     pub const VIEW_EDITOR: &str = "builtin.view.editor";
+    // N9: Hauptbereich Marketplace (ohne Taste).
+    pub const VIEW_MARKETPLACE: &str = "builtin.view.marketplace";
+    // N9 Task 13: Konto im Marketplace (Knoepfe der Konto-Leiste, ohne Taste).
+    pub const ACCOUNT_LOGIN: &str = "builtin.account.login";
+    pub const ACCOUNT_LOGOUT: &str = "builtin.account.logout";
     // N8 (Spec N8 „Einstieg“).
     pub const FILE_EXPORT: &str = "builtin.file.export";
     // N7 Task 4: Lupe (Tasten dazu bringt Task 8).
@@ -653,6 +658,7 @@ const fn scoped(
 }
 
 const COND_ESC: &str = "Menü, Dialog oder Pipette schließen";
+const COND_GLOBAL_ESC: &str = "Dialog oder Seitenfenster schließen";
 const COND_RESET: &str = "Einzeltaste, mit bearbeitbarem Bild";
 const COND_BYPASS: &str = "Einzeltaste, gedrückt halten; Loslassen ist nie gesperrt";
 const COND_OPEN: &str = "immer außer Texteingabe und Dialog";
@@ -1215,6 +1221,19 @@ pub const BINDINGS: &[Binding] = &[
         true,
         true,
         COND_SHARPNESS,
+    ),
+    // N9: Esc in Ansichten nur mit globalen Tasten (Marketplace: Detail
+    // schliessen ueber den Esc-Stapel). In Editor und Bibliothek greifen
+    // vorher deren eigene Esc-Zeilen mit demselben Befehl.
+    scoped(
+        ScopeSet::GLOBAL,
+        Chord::plain(EdKey::Escape),
+        Trigger::Press,
+        cmd::ESCAPE,
+        Need::Always,
+        false,
+        false,
+        COND_GLOBAL_ESC,
     ),
 ];
 

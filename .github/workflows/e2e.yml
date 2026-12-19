@@ -1,7 +1,7 @@
 name: E2E (nightly)
 
-# Playwright-E2E gegen den KOMPLETTEN Dev-Stack (Postgres + Keycloak + Garage-S3
-# + Backend + Frontend). Laeuft bewusst NICHT pro PR (Stack-Boot dauert ~2-3
+# Playwright-E2E gegen den KOMPLETTEN Dev-Stack (Postgres + Keycloak + Backend
+# + Frontend; seit N9 ohne Garage-S3 und ohne RAW-Korpus). Laeuft bewusst NICHT pro PR (Stack-Boot dauert ~2-3
 # min), sondern nachts per cron + jederzeit manuell via workflow_dispatch.
 # Codifiziert die in CLAUDE.md dokumentierte lokale E2E-Recipe.
 #
@@ -27,7 +27,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Dev-Stack hochfahren (PG + Keycloak + Garage-S3)
+      - name: Dev-Stack hochfahren (PG + Keycloak)
         run: docker compose -f deployment/docker-compose.dev.yml up -d
 
       - name: Auf Keycloak /health/ready warten
@@ -61,12 +61,6 @@ jobs:
           DATABASE_URL: postgresql+asyncpg://lumen:lumen@localhost:5433/lumen
           KEYCLOAK_ISSUER: http://localhost:18080/realms/lumen
           KEYCLOAK_AUDIENCE: lumen-api
-          GARAGE_S3_ENDPOINT: http://localhost:9000
-          GARAGE_S3_REGION: garage
-          GARAGE_S3_BUCKET: lumen-images
-          # Dev-Key aus deployment/docker-compose.dev.yml (s3-init), nur CI/lokal.
-          GARAGE_S3_ACCESS_KEY_ID: GKde7000000000000000000001
-          GARAGE_S3_SECRET_ACCESS_KEY: de70000000000000000000000000000000000000000000000000000000000001
           CORS_ORIGIN: http://localhost:5173
           # Frische E2E-User sollen Presets melden duerfen (Prod: 24h Mindestalter).
           REPORT_MIN_ACCOUNT_AGE_HOURS: "0"
@@ -95,21 +89,6 @@ jobs:
       - name: Frontend installieren
         working-directory: frontend
         run: pnpm install --frozen-lockfile
-
-      - name: RAW-Test-Korpus cachen
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: tests-fixtures/raw-samples
-          key: raw-corpus-${{ hashFiles('tests-fixtures/manifest.json') }}
-
-      - name: RAW-Test-Korpus laden
-        run: bash scripts/fetch-test-images.sh
-
-      - name: RAW-Korpus pruefen (vitest, ohne Skip)
-        working-directory: frontend
-        env:
-          LUMEN_REQUIRE_RAW_CORPUS: "1"
-        run: pnpm exec vitest run tests/raw-corpus.test.ts
 
       - name: Playwright-Browser installieren
         working-directory: frontend

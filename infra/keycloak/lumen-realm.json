@@ -19,6 +19,9 @@
   "failureFactor": 5,
   "accessTokenLifespan": 900,
   "ssoSessionMaxLifespan": 2592000,
+  "offlineSessionIdleTimeout": 2592000,
+  "offlineSessionMaxLifespanEnabled": true,
+  "offlineSessionMaxLifespan": 7776000,
   "clients": [
     {
       "clientId": "lumen-frontend",
@@ -54,14 +57,85 @@
             "access.token.claim": "true"
           }
         }
+      ],
+      "defaultClientScopes": [
+        "web-origins",
+        "acr",
+        "profile",
+        "roles",
+        "basic",
+        "email"
+      ],
+      "optionalClientScopes": [
+        "address",
+        "phone",
+        "organization",
+        "microprofile-jwt"
+      ]
+    },
+    {
+      "clientId": "lumen-desktop",
+      "name": "Lumen Desktop (App)",
+      "description": "Native App: Auth Code + PKCE S256 ueber Loopback-Redirect (RFC 8252 §7.3, Keycloak ignoriert den Port), Offline-Token im OS-Schluesselbund. Kein ROPC. deploy.sh erzwingt die Werte.",
+      "enabled": true,
+      "publicClient": true,
+      "standardFlowEnabled": true,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": false,
+      "frontchannelLogout": false,
+      "protocol": "openid-connect",
+      "redirectUris": [
+        "http://127.0.0.1/callback"
+      ],
+      "webOrigins": [],
+      "attributes": {
+        "pkce.code.challenge.method": "S256",
+        "oauth2.device.authorization.grant.enabled": "false",
+        "oidc.ciba.grant.enabled": "false",
+        "standard.token.exchange.enabled": "false"
+      },
+      "protocolMappers": [
+        {
+          "name": "audience-lumen-api",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "consentRequired": false,
+          "config": {
+            "included.custom.audience": "lumen-api",
+            "id.token.claim": "false",
+            "access.token.claim": "true"
+          }
+        }
+      ],
+      "defaultClientScopes": [
+        "web-origins",
+        "acr",
+        "profile",
+        "roles",
+        "basic",
+        "email"
+      ],
+      "optionalClientScopes": [
+        "offline_access"
       ]
     }
   ],
   "roles": {
     "realm": [
-      { "name": "user", "description": "Standard Lumen user" },
-      { "name": "admin", "description": "Lumen administrator" }
+      {
+        "name": "user",
+        "description": "Standard Lumen user"
+      },
+      {
+        "name": "admin",
+        "description": "Lumen administrator"
+      }
     ]
   },
-  "defaultRoles": ["user", "offline_access", "uma_authorization"]
+  "defaultRoles": [
+    "user",
+    "offline_access",
+    "uma_authorization"
+  ]
 }

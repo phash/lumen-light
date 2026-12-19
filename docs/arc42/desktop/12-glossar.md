@@ -21,9 +21,9 @@ Bausteinen in der [Bausteinsicht](05-bausteinsicht.md), Grenzwerte in
 | **Starlet** | Wavelet-Zerlegung (5 Stufen, horizontale und vertikale Pässe `denoise-h1..5`/`denoise-v1..5`, dann `denoise-compose`), auf der das Entrauschen in N5 beruht. Koeffizienten werden per Garrote-Schwelle gedämpft; die Faktoren je Stufe rechnet die CPU (`level_uniforms`). |
 | **Rauschmodell** | `NoiseModel` aus `estimate_noise(img, 2)`: Rauschhülle je Y/Cb/Cr in 8 Helligkeitsklassen. Erst aus dem Proxy, nach `Full` aus dem vollen Decode; das volle Modell ersetzt das Proxy-Modell, nie umgekehrt. |
 | **PV1 / PV2** | Prozessversion 1 und 2 der Tonstufe (Lightroom-Semantik). Edit-State ohne Version = 1, neue Bilder = 2. Der PV1-Block im WGSL ist als insta-Snapshot eingefroren. |
-| **Objektivprofil** | Linsenkorrektur (Verzeichnung, TCA = transversale chromatische Aberration, Vignette) aus 18 Profilen (`infra/lensfun/profiles.json`). Automatik nur für RAW-Quellen beim Öffnen. |
+| **Objektivprofil** | Linsenkorrektur (Verzeichnung, TCA = transversale chromatische Aberration, Vignette) aus 18 Profilen (`schemas/lensfun-profiles.json`). Automatik nur für RAW-Quellen beim Öffnen. |
 | **Edit-State** | Vollständiger Bearbeitungsstand eines Bildes (Regler, HSL, Kurve, Masken, Crop, Linse). Gleiches Wireformat wie das Web. |
-| **Gruppen (Schritte)** | 8 Gruppen `tone/color/hsl/curve/detail/masks/crop/lens` aus `backend/schemas/edit-groups.json`; steuern, welche Teile ein Preset anwendet. |
+| **Gruppen (Schritte)** | 8 Gruppen `tone/color/hsl/curve/detail/masks/crop/lens` aus `schemas/edit-groups.json`; steuern, welche Teile ein Preset anwendet. |
 
 ## Dateien und Speicherorte
 
@@ -78,7 +78,7 @@ Bausteinen in der [Bausteinsicht](05-bausteinsicht.md), Grenzwerte in
 
 | Begriff | Bedeutung |
 |---|---|
-| **Phase N (N0–N10)** | Meilensteine der Desktop-App: N0 Spike, N1 `lumen-core`, N2 RAW + GPU, N3 Editor-UI, N4 Geometrie/Masken, N5 Detail, N6 Katalog, N7 Lupe/Presets, N8 Export, N9 `lumen-net` + Server-Umbau, N10 Paketierung (N9 und N10 offen). Mit N9 wandern die gemeinsamen Schemas nach `schemas/` (Web-Abschaltung). |
+| **Phase N (N0–N10)** | Meilensteine der Desktop-App: N0 Spike, N1 `lumen-core`, N2 RAW + GPU, N3 Editor-UI, N4 Geometrie/Masken, N5 Detail, N6 Katalog, N7 Lupe/Presets, N8 Export, N9 `lumen-net` + Server-Umbau, N10 Paketierung (N10 offen). Mit N9 wandern die gemeinsamen Schemas nach `schemas/` (Web-Abschaltung). |
 | **Spike** | Wegwerf-Versuch zur Klärung eines Risikos (N0: S1–S5; später `spikes/n5-denoise`, `spikes/n8-noise`). Nicht in `make ci`. |
 | **Spec / Plan / Ledger** | Design-Dokument je Phase (`docs/superpowers/specs/`), Umsetzungsplan in Tasks und laufendes Protokoll mit Messwerten, Rulings und „Interfaces as built“ (`docs/superpowers/plans/`). |
 | **Ruling** | Protokollierte Entscheidung mit Begründung („why“) und Folgen („cost if wrong“), von Manuel oder im Ablauf getroffen. |

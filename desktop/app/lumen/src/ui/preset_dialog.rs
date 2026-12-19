@@ -3,13 +3,17 @@
 //! zweistufiges Loeschen; Anwenden-Panel mit Schritt-Checkboxen; Speichern
 //! und Ueberschreiben; YAML-Import (Fuss) und -Export (je Zeile, Task 13). Zustand in [`PresetDialog`], Aktionen gehen als
 //! [`PresetAction`] an die App (Katalog-Aufrufe, Editor-Zustand).
+//! N9 Task 14: Zeile auswaehlen; fuer ein ausgewaehltes eigenes, lesbares
+//! und noch nicht veroeffentlichtes Preset „Im Marketplace veröffentlichen…“
+//! (Formular in `marketplace::publish`), sonst „Veröffentlicht am …“;
+//! Loeschen eines veroeffentlichten Presets warnt (M7.3).
 
 use egui::accesskit::Role;
 use egui::{
     Align, Button, Id, Key, Label, Layout, RichText, ScrollArea, Sense, TextEdit, Ui, UiBuilder,
     WidgetInfo,
 };
-use lumen_catalog::{PresetBodyState, PresetId, PresetRow};
+use lumen_catalog::{PresetBodyState, PresetId, PresetOrigin, PresetRow};
 use lumen_core::profile_groups::{GroupSet, default_enabled_groups};
 
 use super::help::card_frame;
@@ -73,6 +77,14 @@ pub struct PresetDialog {
     pub list_failed: bool,
     /// Laufende Nummer (App), ordnet Antworten und Aktionen zu.
     pub serial: u64,
+    /// N9 Task 14: ausgewaehlte Zeile (Veroeffentlichen, M7.4).
+    pub selected: Option<PresetId>,
+    /// Nach dem Laden zur Auswahl scrollen (M7.4).
+    pub scroll_to_selected: bool,
+    /// Offenes Formular „Veröffentlichen“.
+    pub publish: Option<crate::marketplace::publish::PublishForm>,
+    /// `Publish` gesendet: Formular nicht mehr schliessbar (App setzt es).
+    pub publish_locked: bool,
 }
 
 impl PresetDialog {
@@ -91,16 +103,56 @@ impl PresetDialog {
             list_rows: 1,
             list_failed: false,
             serial: 0,
+            selected: None,
+            scroll_to_selected: false,
+            publish: None,
+            publish_locked: false,
         }
     }
 
-    /// Esc-Stufe „Panel“: Anwenden-Panel oder Loesch-Bestaetigung offen.
+    /// Eigenes (oder YAML-), lesbares Preset ohne Server-ID: darf
+    /// veroeffentlicht werden (M7.3: kein zweites Mal, keine Marketplace-
+    /// Kopie, nichts Beschaedigtes).
+    pub fn publishable(row: &PresetRow) -> bool {
+        matches!(row.origin, PresetOrigin::Own | PresetOrigin::Yaml)
+            && matches!(row.body, PresetBodyState::Ok(_))
+            && row.remote.is_none()
+    }
+
+    /// Zeile auswaehlen; ein offenes Formular geht zu (vor dem Senden; den
+    /// Auftrag verwirft die App, `tick_publish`).
+    pub fn select(&mut self, id: PresetId) {
+        if self.publish_locked {
+            return;
+        }
+        self.selected = Some(id);
+        self.publish = None;
+    }
+
+    /// Eigene veroeffentlichte Fassung: `publishedAt` (ms UTC).
+    pub fn published_at(row: &PresetRow) -> Option<i64> {
+        if !matches!(row.origin, PresetOrigin::Own | PresetOrigin::Yaml) {
+            return None;
+        }
+        row.remote.as_ref().and_then(|r| r.published_at_ms)
+    }
+
+    /// Esc-Stufe „Panel“: Anwenden-Panel, Formular oder Loesch-Bestaetigung
+    /// offen.
     pub fn panel_open(&self) -> bool {
-        self.apply.is_some() || self.confirm_delete.is_some()
+        self.apply.is_some() || self.confirm_delete.is_some() || self.publish.is_some()
     }
 
     /// Schliesst Panel bzw. Bestaetigung (Esc); `true`, wenn etwas offen war.
     pub fn close_panel(&mut self) -> bool {
+        // Nach dem Senden laesst sich das Formular nicht schliessen (Esc
+        // verbraucht, nichts geht zu).
+        if self.publish.is_some() {
+            if !self.publish_locked {
+                self.publish = None;
+            }
+            return true;
+        }
         if self.apply.take().is_some() {
             return true;
         }
@@ -147,6 +199,8 @@ pub enum PresetAction {
     ConfirmDelete(PresetId),
     Save,
     Update,
+    /// N9 Task 14: Formular „Veröffentlichen“ fuer die Auswahl oeffnen.
+    OpenPublish(PresetId),
 }
 
 /// „„X“ <Suffix>“.
@@ -161,6 +215,22 @@ pub fn masks_text(n: usize) -> Option<String> {
         1 => Some(strings::PRESET_ONE_MASK.to_owned()),
         n => Some(format!("{n}{}", strings::PRESET_MASKS_SUFFIX)),
     }
+}
+
+/// „TT.MM.JJJJ“ (UTC) aus ms.
+pub fn date_ms(ms: i64) -> String {
+    let tage = ms.div_euclid(86_400_000);
+    // Tage seit 1970-01-01 -> Datum (Howard Hinnant, `civil_from_days`).
+    let z = tage + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{d:02}.{m:02}.{y:04}")
 }
 
 /// Fokus fuer `r` anfordern, solange `want` gilt; erledigt, sobald er sitzt.
@@ -327,7 +397,21 @@ fn zeile(
                 } else {
                     theme::STONE_200
                 };
-                ui.label(RichText::new(&p.name).color(farbe));
+                let gewaehlt = d.selected == Some(p.id);
+                let w = ui.add(Button::selectable(
+                    gewaehlt,
+                    RichText::new(&p.name).color(farbe),
+                ));
+                let name = p.name.clone();
+                w.widget_info(|| WidgetInfo::selected(Role::Button, true, gewaehlt, name.clone()));
+                a11y::set_test_id(ui.ctx(), w.id, &ids::preset_select(p.id));
+                if w.clicked() && !gewaehlt {
+                    d.select(p.id);
+                }
+                if gewaehlt && d.scroll_to_selected {
+                    w.scroll_to_me(Some(Align::Center));
+                    d.scroll_to_selected = false;
+                }
                 let unter = match &p.body {
                     PresetBodyState::Ok(b) => masks_text(b.masks.len()),
                     PresetBodyState::Damaged(_) => Some(strings::PRESET_DAMAGED.to_owned()),
@@ -407,6 +491,19 @@ fn zeile(
             });
         });
     });
+    // M7.3: Loeschen nimmt die veroeffentlichte Fassung nicht mit.
+    if d.confirm_delete == Some(p.id) && PresetDialog::published_at(p).is_some() {
+        let w = ui.add(
+            Label::new(
+                RichText::new(strings::PRESET_DELETE_PUBLIC_WARNING)
+                    .small()
+                    .color(theme::AMBER_300),
+            )
+            .wrap(),
+        );
+        a11y::set_test_id(ui.ctx(), w.id, &ids::preset_delete_public_warning(p.id));
+        a11y::set_live(ui.ctx(), w.id, egui::accesskit::Live::Polite);
+    }
     r.response
         .widget_info(|| WidgetInfo::labeled(Role::ListItem, true, p.name.clone()));
     a11y::set_test_id(ui.ctx(), r.response.id, &ids::preset_item(p.id));
@@ -437,6 +534,30 @@ fn fuss(
         let r = ui.add(Label::new(RichText::new(e).small().color(theme::RED_300)).wrap());
         a11y::set_test_id(ui.ctx(), r.id, ids::PRESET_ERROR);
         a11y::set_live(ui.ctx(), r.id, egui::accesskit::Live::Assertive);
+    }
+    if let Some(p) = d.selected.and_then(|id| d.row(id)).cloned() {
+        ui.horizontal(|ui| {
+            let n = ui.label(
+                RichText::new(quoted(&p.name, strings::QUOTE_CLOSE)).color(theme::STONE_200),
+            );
+            a11y::set_test_id(ui.ctx(), n.id, ids::PRESET_SELECTED_NAME);
+            if let Some(ms) = PresetDialog::published_at(&p) {
+                let t = format!("{}{}", strings::PRESET_PUBLISHED_AT_PREFIX, date_ms(ms));
+                let r = ui.label(RichText::new(t).small().color(theme::STONE_400));
+                a11y::set_test_id(ui.ctx(), r.id, ids::PRESET_PUBLISHED_AT);
+            } else if PresetDialog::publishable(&p) {
+                let k = knopf(
+                    ui,
+                    d.publish.is_none(),
+                    strings::PRESET_PUBLISH_OPEN,
+                    None,
+                    ids::PRESET_PUBLISH_OPEN,
+                );
+                if k.clicked() {
+                    out.push(PresetAction::OpenPublish(p.id));
+                }
+            }
+        });
     }
     if let Some(p) = loaded.and_then(|id| d.row(id)) {
         let text = quoted(&p.name, strings::PRESET_UPDATE_SUFFIX);

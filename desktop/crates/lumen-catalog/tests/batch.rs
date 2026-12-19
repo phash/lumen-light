@@ -2,8 +2,9 @@
 //! Spec „Batch-Apply“, „lumen-catalog im Detail“, Rulings 8, 10, 16, 18, 19).
 //!
 //! Kernfunktionen (`lumen_catalog::batch`) direkt auf einer Transaktion,
-//! Ablauf ueber den Writer mit `Catalog`. Contract gegen den Server-Weg ueber
-//! die Vektoren aus `backend/tests/test_batch_vectors.py`.
+//! Ablauf ueber den Writer mit `Catalog`. Contract gegen den frueheren Server-Weg
+//! ueber die eingefrorenen Vektoren `fixtures/batch_vectors.json` (erzeugt von
+//! `backend/tests/test_batch_vectors.py`; Endpoint und Test sind seit N9 entfernt).
 
 #[path = "../../lumen-sidecar/tests/common/mod.rs"]
 mod beispiel;
@@ -245,9 +246,9 @@ fn undo_zeilen(paths: &CatalogPaths) -> (i64, i64) {
 
 // ------------------------------------------------------------ Contract
 
-/// Server-Vektoren (`test_batch_vectors.py`, genau 12 Faelle): `apply_batch`
-/// liefert fuer JPEG und RAW ohne Profiltreffer denselben Stand wie
-/// `POST /presets/{id}/apply`. Ohne Basis laufen zwei Bilder in einem Aufruf.
+/// Eingefrorene Server-Vektoren (frueher `test_batch_vectors.py`, genau 12 Faelle):
+/// `apply_batch` liefert fuer JPEG und RAW ohne Profiltreffer denselben Stand wie
+/// der seit N9 entfernte Endpoint `POST /presets/{id}/apply`. Ohne Basis laufen zwei Bilder in einem Aufruf.
 #[test]
 fn contract_wie_server() {
     let daten: Value = serde_json::from_str(VEKTOREN).unwrap();

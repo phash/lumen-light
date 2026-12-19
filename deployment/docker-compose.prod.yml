@@ -3,18 +3,20 @@
 # Voraussetzungen auf dem VPS:
 #   - Docker network 'caddy-proxy' existiert (cluster-shared)
 #   - .env enthaelt POSTGRES_*, LUMEN_DB_APP_PASSWORD, KEYCLOAK_DB_PASSWORD,
-#     KEYCLOAK_*, GARAGE_*, CORS_ORIGIN (deploy.sh generiert fehlende
+#     KEYCLOAK_*, CORS_ORIGIN (deploy.sh generiert fehlende
 #     DB-Rollen-Passwoerter + das lumen-admin-Client-Secret selbst)
 #
 # Netztrennung: NUR lumen-web haengt im cluster-geteilten caddy-proxy-Netz.
-# API, Keycloak, Garage, DB und Redis sind ausschliesslich in lumen-internal;
-# nginx (frontend/nginx.conf) reicht /api, /auth und /lumen-images intern
-# weiter. Fremde Container im Cluster erreichen nur lumen-web; nginx wendet
-# dieselben Pfad-Policies an wie Caddy (/auth/admin/* + Master-Realm 404,
-# S3 nur GET/POST).
+# API, Keycloak, DB und Redis sind ausschliesslich in lumen-internal;
+# nginx (frontend/nginx.conf) reicht /api und /auth intern weiter und
+# liefert /downloads/ aus dem Releases-Ordner. Fremde Container im Cluster
+# erreichen nur lumen-web; nginx wendet dieselben Pfad-Policies an wie Caddy
+# (/auth/admin/* + Master-Realm 404).
 # Rest-Risiko: sie koennen dort X-Forwarded-For setzen (eigener Rate-Limit-
 # Bucket) — Caddy selbst verwirft client-seitiges XFF.
 #   - deployment/config.prod.js mit den richtigen Frontend-Werten existiert
+#   - /srv/lumen/releases (Download-Seite, N9). Fehlt der Ordner, legt
+#     compose ihn leer an (create_host_path); nginx antwortet dann 404.
 #
 # Initiales Deployment macht Manuel — siehe infra/deployment-runbook.md.
 
@@ -99,20 +101,27 @@ services:
   # Geteilter Rate-Limit-Counter-Store fuer slowapi. Notwendig sobald
   # lumen-api mit `--workers > 1` laeuft, sonst sind die Counter pro
   # Worker isoliert und das Limit effektiv multipliziert.
-  # Volume ist persistent, aber bei Restart toleriert die App leere
-  # Counter (Re-Filling per regulaerem Traffic).
+  # Ohne Persistenz (N9, Datenschutz): kein Volume, kein RDB/AOF. Redis haelt
+  # neben den Countern den Tagessalz der Download-Zaehlung, der nie auf die
+  # Platte darf. Ein Neustart leert Counter und Salz (Download-Dedupe des
+  # laufenden Tages beginnt dann neu, unkritisch).
   lumen-redis:
     <<: *hardening
     image: redis:7.4.11-alpine@sha256:d9436322172a5b482c187bf1f363d3c4fea086fcca6b9c8a94de8f0f39ed3193
     container_name: lumen-redis
     restart: unless-stopped
-    command: ["redis-server", "--save", "60", "1000", "--appendonly", "no"]
-    volumes:
-      - lumen-redis-data:/data
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
     read_only: true
+    # /data als tmpfs ueberdeckt das VOLUME /data des Images (kein anonymes
+    # Volume; ein von Compose geerbtes altes Volume waere darunter verdeckt,
+    # die alte dump.rdb wird nicht geladen). Das Erben selbst verhindert
+    # deploy.sh mit redis_drop_volume_container (lib/ops.sh). Mit --save ""
+    # schreibt Redis dort ohnehin nichts.
     tmpfs:
       - /tmp:size=16m
-    # Entrypoint: chown auf /data (nur falls noetig) + su-exec auf redis.
+      - /data:size=1m
+    # Entrypoint (als root): chown der tmpfs-/data auf redis (CAP_CHOWN), dann
+    # su-exec auf redis (CAP_SETUID/SETGID).
     cap_drop:
       - ALL
     cap_add:
@@ -174,58 +183,6 @@ services:
     mem_limit: 2g
     pids_limit: 512
 
-  # S3-Storage: Garage (Single-Node), wie die anderen Cluster-Projekte.
-  # Nur lumen-internal; der Browser erreicht es same-origin ueber
-  # Caddy -> lumen-web(nginx) -> /lumen-images. Secrets per Env, die
-  # Konfig-Datei im Repo enthaelt keine.
-  lumen-garage:
-    <<: *hardening
-    image: dxflrs/garage:v1.3.1@sha256:58e68794286868230708803e50495bfe7d1d1c7b696e0c2dee99b03c524fc960
-    container_name: lumen-garage
-    restart: unless-stopped
-    command: ["/garage", "-c", "/etc/garage.toml", "server"]
-    environment:
-      GARAGE_RPC_SECRET: ${GARAGE_RPC_SECRET}
-      GARAGE_ADMIN_TOKEN: ${GARAGE_ADMIN_TOKEN}
-    volumes:
-      - ../infra/garage/garage.prod.toml:/etc/garage.toml:ro
-      - lumen-garage-meta:/var/lib/garage/meta
-      - lumen-garage-data:/var/lib/garage/data
-    read_only: true
-    tmpfs:
-      - /tmp:size=16m
-    networks:
-      - lumen-internal
-    cap_drop:
-      - ALL
-    mem_limit: 512m
-    pids_limit: 256
-
-  # Idempotente Einrichtung ueber die Garage-Admin-API (das Garage-Image hat
-  # keine Shell): Layout, API-Key (least privilege: read+write auf genau
-  # diesen Bucket, kein owner), Bucket. Stdlib-only Script aus dem Backend.
-  lumen-garage-init:
-    <<: *hardening
-    image: python:3.15.3-alpine@sha256:ea999940db7b53a00bca06859e4f9e029f432f6c9a30a5138ef3a6e74925d568
-    depends_on:
-      - lumen-garage
-    command: ["python", "/garage_init.py"]
-    environment:
-      GARAGE_ADMIN_URL: http://lumen-garage:3903
-      GARAGE_ADMIN_TOKEN: ${GARAGE_ADMIN_TOKEN}
-      GARAGE_S3_BUCKET: ${GARAGE_S3_BUCKET}
-      GARAGE_S3_ACCESS_KEY_ID: ${GARAGE_S3_ACCESS_KEY_ID}
-      GARAGE_S3_SECRET_ACCESS_KEY: ${GARAGE_S3_SECRET_ACCESS_KEY}
-    volumes:
-      - ../backend/scripts/garage_init.py:/garage_init.py:ro
-    read_only: true
-    networks:
-      - lumen-internal
-    user: "65534:65534"
-    cap_drop:
-      - ALL
-    restart: "no"
-
   lumen-api:
     <<: *hardening
     build:
@@ -252,15 +209,6 @@ services:
       # ihn an und schreibt die Werte in .env (Review M4).
       KEYCLOAK_ADMIN_CLIENT_ID: ${KEYCLOAK_ADMIN_CLIENT_ID:-}
       KEYCLOAK_ADMIN_CLIENT_SECRET: ${KEYCLOAK_ADMIN_CLIENT_SECRET:-}
-      GARAGE_S3_ENDPOINT: ${GARAGE_S3_ENDPOINT}
-      # Oeffentliche Basis-URL fuer Pre-Signed-URLs (Browser via Caddy/nginx /lumen-images).
-      GARAGE_S3_PUBLIC_ENDPOINT: ${GARAGE_S3_PUBLIC_ENDPOINT}
-      GARAGE_S3_REGION: ${GARAGE_S3_REGION}
-      GARAGE_S3_BUCKET: ${GARAGE_S3_BUCKET}
-      GARAGE_S3_ACCESS_KEY_ID: ${GARAGE_S3_ACCESS_KEY_ID}
-      GARAGE_S3_SECRET_ACCESS_KEY: ${GARAGE_S3_SECRET_ACCESS_KEY}
-      PRESIGNED_URL_EXPIRES_IN: ${PRESIGNED_URL_EXPIRES_IN:-900}
-      MAX_IMAGE_SIZE_BYTES: ${MAX_IMAGE_SIZE_BYTES:-209715200}
       CORS_ORIGIN: ${CORS_ORIGIN}
       LUMEN_ENV: production
       # Multi-Worker: gemeinsamer Redis-Store fuer slowapi-Counter.
@@ -275,12 +223,10 @@ services:
         condition: service_healthy
       lumen-redis:
         condition: service_healthy
-      lumen-garage-init:
-        condition: service_completed_successfully
     networks:
       - lumen-internal
     # Python schreibt keinen Bytecode (PYTHONDONTWRITEBYTECODE); Multipart-
-    # Uploads (Thumbnails, max 1 MiB) spoolen nach /tmp.
+    # Uploads (Vorschau-JPEG beim Veroeffentlichen, max 1 MiB) spoolen nach /tmp.
     read_only: true
     tmpfs:
       - /tmp:size=64m
@@ -292,8 +238,8 @@ services:
   lumen-web:
     <<: *hardening
     build:
-      # Repo-Root als Context: das Frontend importiert infra/lensfun/profiles.json
-      # (Geschwister-Verzeichnis) — siehe frontend/Dockerfile.
+      # Repo-Root als Context (Root-.dockerignore haelt ihn klein); das Image
+      # kopiert nur frontend/ — siehe frontend/Dockerfile.
       context: ..
       dockerfile: frontend/Dockerfile
     container_name: lumen-web
@@ -302,13 +248,21 @@ services:
       # Frontend Run-Time-Config — wird vom VPS-Host bereitgestellt,
       # ueberschreibt das Default config.js im Image.
       - ./config.prod.js:/usr/share/nginx/html/config.js:ro
-    # nginx-unprivileged: PID + client_body/proxy-Temp unter /tmp. Grosse
-    # S3-Uploads laufen ungepuffert durch (proxy_request_buffering off).
+      # Releases der Desktop-App fuer die Download-Seite (/downloads/, N9).
+      # Nur lesend; fehlt der Host-Ordner, legt compose ihn leer an, nginx
+      # antwortet dann 404 statt nicht zu starten.
+      - type: bind
+        source: /srv/lumen/releases
+        target: /srv/releases
+        read_only: true
+        bind:
+          create_host_path: true
+    # nginx-unprivileged: PID + client_body/proxy-Temp unter /tmp.
     read_only: true
     tmpfs:
       - /tmp:size=64m
     # caddy-proxy: einziger Eingang von Caddy. lumen-internal: Upstreams
-    # API/Keycloak/Garage (siehe frontend/nginx.conf).
+    # API/Keycloak (siehe frontend/nginx.conf).
     networks:
       - caddy-proxy
       - lumen-internal
@@ -326,10 +280,8 @@ networks:
 
 volumes:
   lumen-db-data:
-  lumen-redis-data:
-  lumen-garage-meta:
-  lumen-garage-data:
-  # Alt-Volume der MinIO-Instanz (vor 2026-10). Bleibt deklariert, damit
-  # `down` es nicht verwaist; nach erfolgreicher Migration manuell entfernen
-  # (siehe infra/deployment-runbook.md).
-  lumen-minio-data:
+  # lumen_lumen-redis-data ist seit N9 nicht mehr deklariert (Redis ohne
+  # Persistenz); Loeschen ebenfalls im Runbook.
+  # Die Volumes lumen_lumen-garage-meta/-data und lumen_lumen-minio-data sind
+  # seit N9 nicht mehr deklariert. Sie bleiben auf dem Host liegen, bis
+  # Manuel das Loeschen freigibt (deployment/runbook-n9.md).

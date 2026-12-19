@@ -1,21 +1,22 @@
 # Lumen · light
 
-> A free, lightweight, self-hostable Lightroom alternative: develop RAW photos directly in your browser via WebGL2. No subscription, no forced cloud, open source (AGPL-3.0).
+> A free RAW photo developer for Linux and Windows — a lightweight Lightroom alternative. Runs on your own computer, no subscription, no account, open source (AGPL-3.0). This website hosts the preset marketplace and the app download.
 
 ## What it is
-- Free, browser-based RAW photo developer — a lightweight alternative to Adobe Lightroom.
-- Runs entirely in the browser (WebGL2). No desktop install, no plugin.
-- Self-hostable via Docker Compose (FastAPI, React, Postgres, Keycloak, S3-compatible Garage).
-- Images are processed locally in the browser and stay on your device unless you save them to your own storage.
+- Free desktop RAW developer for Linux (AppImage) and Windows, a lightweight alternative to Adobe Lightroom.
+- Develops on the GPU; photos and edits stay on your computer (non-destructive, edits in a .lumen file next to the photo).
+- No account needed. The app only goes online when you use the preset marketplace (browse, sign in, download, publish, report).
+- The website offers the preset marketplace (browse and download presets as YAML without an account) and the app download.
 
 ## Key facts
 - Price: free (0 EUR), no subscription.
 - License: AGPL-3.0, source on GitHub.
-- RAW formats: CR2, CR3, NEF, ARW, RAF, DNG, RW2, ORF (Canon, Nikon, Sony, Fujifilm, Panasonic, Olympus).
-- Editing: 10 classic sliders, HSL mixer, tone curve, up to 4 linear + 4 radial local masks, auto-tone, auto white balance, genre presets, full-resolution export.
+- RAW formats via LibRaw: CR2, CR3, NEF, ARW, RAF, DNG, RW2, ORF and more (Nikon HE/HE★ not yet).
+- Features: catalog with stars, colour labels and flags, memory-card import, loupe and compare with 1:1 zoom and sharpness overlay, classic sliders, HSL, tone curve, up to 4 linear + 4 radial masks, crop, straighten, lens correction, sharpening, noise reduction, presets and batch apply, export to JPEG/PNG/16-bit TIFF.
 
 ## Links
 - Home (German): https://lumen.mr-development.de/
 - Home (English): https://lumen.mr-development.de/en
+- Download: https://lumen.mr-development.de/download
 - Preset marketplace: https://lumen.mr-development.de/marketplace
 - Source code: https://github.com/phash/lumen-light

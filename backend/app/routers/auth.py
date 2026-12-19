@@ -4,7 +4,7 @@ Login/Logout/Refresh/Register laufen ueber den externen Keycloak-Realm.
 DELETE/Export sind DSGVO Art. 17 + 20.
 """
 import logging
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timezone
 from uuid import UUID
 
 from typing import Any
@@ -12,7 +12,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel
 from sqlalchemy import delete, desc, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -25,7 +25,6 @@ from app.auth import (
     has_recent_authentication,
     hash_sub,
 )
-from app.config import settings
 from app.database import get_db
 from app.moderation import may_publish
 from app import keycloak_admin
@@ -33,14 +32,10 @@ from app.janitor import keycloak_retry_delay
 from app.keycloak_admin import attempt_delete_user as kc_attempt_delete
 from app.models import (
     AccountTombstone,
-    Feedback,
-    Image,
-    ImageEdit,
     KeycloakDeletion,
     Preset,
-    PresetApply,
+    PresetPreview,
     PresetReport,
-    StoragePurge,
     User,
 )
 from app.rate_limit import limiter
@@ -52,7 +47,6 @@ from app.schemas import (
     ProfileOut,
     UserOut,
 )
-from app.storage import StorageService, get_storage
 
 
 logger = logging.getLogger(__name__)
@@ -106,7 +100,7 @@ async def update_profile(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=(
-                "Eines deiner Presets wurde wegen Meldungen zurückgezogen — "
+                "Eines deiner Presets wurde wegen Meldungen ausgeblendet — "
                 "bis zur Klärung kannst du dein Profil nicht ändern."
             ),
         )
@@ -131,7 +125,10 @@ async def list_published_presets(
     rows = (
         await db.execute(
             select(Preset)
-            .where(Preset.user_id == user.id, Preset.visibility == "public")
+            .where(
+                Preset.user_id == user.id,
+                Preset.status.in_(("public", "hidden")),
+            )
             .order_by(desc(Preset.published_at))
         )
     ).scalars().all()
@@ -163,7 +160,6 @@ async def delete_me(
         current_user_and_claims_allow_disabled
     ),
     db: AsyncSession = Depends(get_db),
-    storage: StorageService = Depends(get_storage),
 ) -> Response | None:
     """Loescht alle Daten des aktuellen Users.
 
@@ -182,34 +178,22 @@ async def delete_me(
             content={"detail": _REAUTH_DETAIL, "code": REAUTH_REQUIRED_CODE},
             headers={"WWW-Authenticate": _REAUTH_WWW_AUTHENTICATE},
         )
-    await _delete_account(user, db, storage)
+    await _delete_account(user, db)
     return None
 
 
-async def _delete_account(
-    user: User, db: AsyncSession, storage: StorageService
-) -> None:
+async def _delete_account(user: User, db: AsyncSession) -> None:
     """Loescht alle Daten des Users:
 
-    1. DB zuerst, in EINER Transaktion: User (Cascade presets/images/
-       image_edits; feedback/preset_reports werden per SET NULL
-       anonymisiert), Grabstein (SHA-256(sub) + deleted_at, verhindert JIT-
-       Wiederbelebung durch noch gueltige Tokens) und eine Purge-Vormerkung
-       fuer den S3-Prefix <user_id>/ (storage_purges, not_before = jetzt +
-       Upload-Policy-Gueltigkeit + Puffer). Scheitert der Commit, ist in S3
-       noch nichts geloescht -> kein User ohne Objekte.
-    2. Sofort-Purge aller Objekte unter <user_id>/ (best effort). Die
-       Vormerkung bleibt trotzdem stehen: eine noch gueltige Upload-Policy
-       kann nach der Loeschung ein Staging-Objekt nachschieben; der Janitor
-       purgt den Prefix nach Ablauf von not_before erneut und loescht die
-       Vormerkung erst dann.
-    3. Keycloak-Account via Admin-API loeschen (Service-Account, falls
-       konfiguriert). Die Loeschung ist in Schritt 1 in keycloak_deletions
-       vorgemerkt (gleiche Transaktion wie der Grabstein): Erfolg -> Row weg;
-       Fehler -> attempts/last_error, der Janitor wiederholt mit Backoff. Ein
-       KC-Ausfall liefert dem Client trotzdem 204 (App-Daten sind weg).
+    1. In EINER Transaktion: User (Cascade presets inkl. Vorschauen und
+       Download-Zeilen; preset_reports werden per SET NULL anonymisiert),
+       Grabstein (SHA-256(sub) + deleted_at, verhindert JIT-Wiederbelebung
+       durch noch gueltige Tokens) und die Vormerkung der Keycloak-Loeschung.
+    2. Keycloak-Account via Admin-API loeschen (Service-Account, falls
+       konfiguriert). Erfolg -> Vormerkung weg; Fehler -> attempts/last_error,
+       der Janitor wiederholt mit Backoff. Ein KC-Ausfall liefert dem Client
+       trotzdem 204 (App-Daten sind weg).
     """
-    prefix = f"{user.id}/"
     keycloak_sub = user.keycloak_sub
     # Admin-Sperre ueberlebt die Loeschung (sonst Ban-Umgehung: gesperrter
     # User loescht sich und provisioniert per Re-Login frisch).
@@ -235,31 +219,7 @@ async def _delete_account(
             next_attempt_at=now,
         )
     )
-    purge = await db.merge(
-        StoragePurge(
-            prefix=prefix,
-            attempts=0,
-            last_error=None,
-            not_before=now
-            + timedelta(
-                seconds=settings.presigned_url_expires_in
-                + settings.janitor_grace_seconds
-            ),
-        )
-    )
     await db.commit()
-
-    try:
-        # boto3 ist synchron/blockierend -> Threadpool.
-        await run_in_threadpool(storage.delete_prefix, prefix)
-    except Exception as exc:  # noqa: BLE001 — Vormerkung existiert bereits
-        logger.warning("delete_me: S3-Purge fuer %s fehlgeschlagen: %s", prefix, exc)
-        try:
-            purge.attempts = 1
-            purge.last_error = str(exc)[:500]
-            await db.commit()
-        except Exception:  # noqa: BLE001 — Diagnose-Info, nicht kritisch
-            await db.rollback()
 
     # Erst nach erfolgreichem App-Cleanup den KC-Account abraeumen.
     # Ohne Service-Account (Dev) bleibt die Vormerkung fuer den Janitor
@@ -302,47 +262,26 @@ async def _delete_keycloak_account(db: AsyncSession, keycloak_sub: str) -> None:
 
 # ----- DSGVO Art. 15 + 20 (Auskunft + Datenuebertragbarkeit) -----
 
-class ImageExport(BaseModel):
-    model_config = CAMEL_OUT_CONFIG
-    id: UUID
-    original_filename: str
-    content_type: str
-    size_bytes: int | None
-    upload_state: str
-    created_at: datetime
-    confirmed_at: datetime | None
-    download_url: str
-    download_url_expires_in: int
-    # H2b: Lighttable-Metadaten (vom User vergeben).
-    rating: int = 0
-    color_label: str | None = None
-    flag: str = "none"
-    # Persistierter Editor-Bearbeitungsstand (C1) — User-erzeugter Inhalt,
-    # gehoert in einen vollstaendigen Art.-15/20-Export. None, wenn das Bild
-    # nie im Editor bearbeitet/gespeichert wurde.
-    edit_state: dict | None = None
-
-
 class PresetExport(BaseModel):
-    """Vollstaendiger Preset-Snapshot inkl. Marketplace-Metadaten —
+    """Vollstaendiger Snapshot eines eigenen Marketplace-Presets —
     DSGVO Art. 20 Datenuebertragbarkeit."""
     model_config = CAMEL_OUT_CONFIG
     id: UUID
     name: str
-    adjustments: dict
-    masks: list
-    # Crop/Straighten/Lens-Geometrie ist User-erzeugter Inhalt (Migration
-    # 009) und gehoert in den Export.
-    geometry: dict | None
-    visibility: str
+    status: str
     genre: str | None
     description: str | None
-    preview_image_id: UUID | None
-    published_at: datetime | None
-    apply_count: int
+    schema_version: int
+    groups: list[str]
+    body: dict
+    download_count: int
     report_count: int
+    published_at: datetime
     created_at: datetime
     updated_at: datetime
+    # SHA-256 (hex) des gespeicherten Vorschau-JPEGs, None ohne Vorschau.
+    # Die Vorschau selbst ist oeffentlich und liegt nicht im Export.
+    preview_sha256: str | None = None
 
 
 class ReportExport(BaseModel):
@@ -356,28 +295,6 @@ class ReportExport(BaseModel):
     created_at: datetime
 
 
-class FeedbackExport(BaseModel):
-    """Vom User abgegebenes Feedback. Der Message-Text ist freier User-Inhalt
-    und auskunfts-/uebertragbarkeitspflichtig (Art. 15 + 20) — und bleibt bei
-    Loeschung nur anonymisiert erhalten, ist also gerade vorher exportwichtig."""
-    model_config = CAMEL_OUT_CONFIG
-    id: UUID
-    kind: str
-    message: str
-    page: str | None
-    status: str
-    created_at: datetime
-
-
-class ApplyExport(BaseModel):
-    """Apply-Dedupe-Eintrag (Marketplace): welches Preset der User an
-    welchem Tag angewendet hat. Der Janitor loescht Eintraege vor dem
-    aktuellen Tag, der Export enthaelt also hoechstens den heutigen Stand."""
-    model_config = CAMEL_OUT_CONFIG
-    preset_id: UUID
-    day: date
-
-
 class MeExport(BaseModel):
     model_config = CAMEL_BASE_CONFIG
     id: UUID
@@ -386,10 +303,7 @@ class MeExport(BaseModel):
     bio: str | None
     created_at: datetime
     presets: list[PresetExport]
-    images: list[ImageExport]
     submitted_reports: list[ReportExport]
-    feedbacks: list[FeedbackExport]
-    marketplace_applies: list[ApplyExport] = []
 
 
 @router.get("/me/export", response_model=MeExport)
@@ -399,51 +313,22 @@ async def export_me(
     # Auch gesperrte Accounts behalten ihr Auskunftsrecht (Art. 15/20).
     user: User = Depends(current_user_allow_disabled),
     db: AsyncSession = Depends(get_db),
-    storage: StorageService = Depends(get_storage),
 ) -> MeExport:
-    """Komplett-Export aller User-Daten in einem JSON. Fuer jedes Bild
-    wird ein frischer Pre-Signed-Download-URL beigelegt (gueltig laut
-    settings.presigned_url_expires_in). Inklusive Marketplace-Metadaten
-    auf Preset-Ebene und der vom User selbst abgegebenen Meldungen
+    """Komplett-Export aller User-Daten in einem JSON: Profil, eigene
+    Marketplace-Presets (alle Status) und die selbst abgegebenen Meldungen
     (DSGVO Art. 15 + 20)."""
     presets_result = await db.execute(
-        select(Preset).where(Preset.user_id == user.id).order_by(Preset.name)
+        select(Preset, PresetPreview.sha256)
+        .outerjoin(PresetPreview, PresetPreview.preset_id == Preset.id)
+        .where(Preset.user_id == user.id)
+        .order_by(Preset.name, Preset.published_at)
     )
-    presets = [PresetExport.model_validate(p) for p in presets_result.scalars().all()]
-
-    images_result = await db.execute(
-        select(Image).where(Image.user_id == user.id).order_by(Image.created_at)
-    )
-    image_rows = images_result.scalars().all()
-
-    # Edit-States der eigenen Bilder in einer Query (image_id -> state).
-    edits_by_image: dict[UUID, dict] = {}
-    if image_rows:
-        edit_rows = await db.execute(
-            select(ImageEdit).where(
-                ImageEdit.image_id.in_([img.id for img in image_rows])
-            )
+    presets = [
+        PresetExport.model_validate(p).model_copy(
+            update={"preview_sha256": bytes(sha).hex() if sha is not None else None}
         )
-        edits_by_image = {e.image_id: e.state for e in edit_rows.scalars().all()}
-
-    images: list[ImageExport] = []
-    for img in image_rows:
-        url, expires = storage.presign_get(img.bucket_key, attachment=True)
-        images.append(ImageExport(
-            id=img.id,
-            original_filename=img.original_filename,
-            content_type=img.content_type,
-            size_bytes=img.size_bytes,
-            upload_state=img.upload_state,
-            created_at=img.created_at,
-            confirmed_at=img.confirmed_at,
-            download_url=url,
-            download_url_expires_in=expires,
-            rating=img.rating,
-            color_label=img.color_label,
-            flag=img.flag,
-            edit_state=edits_by_image.get(img.id),
-        ))
+        for p, sha in presets_result.all()
+    ]
 
     reports_result = await db.execute(
         select(PresetReport)
@@ -452,22 +337,6 @@ async def export_me(
     )
     reports = [ReportExport.model_validate(r) for r in reports_result.scalars().all()]
 
-    feedback_result = await db.execute(
-        select(Feedback)
-        .where(Feedback.user_id == user.id)
-        .order_by(Feedback.created_at)
-    )
-    feedbacks = [
-        FeedbackExport.model_validate(f) for f in feedback_result.scalars().all()
-    ]
-
-    applies_result = await db.execute(
-        select(PresetApply)
-        .where(PresetApply.user_id == user.id)
-        .order_by(PresetApply.day, PresetApply.preset_id)
-    )
-    applies = [ApplyExport.model_validate(a) for a in applies_result.scalars().all()]
-
     return MeExport(
         id=user.id,
         email=user.email,
@@ -475,8 +344,5 @@ async def export_me(
         bio=user.bio,
         created_at=user.created_at,
         presets=presets,
-        images=images,
         submitted_reports=reports,
-        feedbacks=feedbacks,
-        marketplace_applies=applies,
     )

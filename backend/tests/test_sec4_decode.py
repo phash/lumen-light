@@ -13,7 +13,7 @@ import sys
 import pytest
 
 from app import previews
-from tests.images import make_jpeg
+from tests.images import decode_jpeg, make_jpeg
 
 
 def _record_order(monkeypatch) -> list[tuple[str, int]]:
@@ -64,8 +64,8 @@ def test_killpg_vor_dem_reap_bei_normalem_exit(monkeypatch):
 
 def test_killpg_vor_dem_reap_bei_erfolg(monkeypatch):
     events = _record_order(monkeypatch)
-    small, large = previews.render_thumbnails(make_jpeg(32, 24))
-    assert small[:3] == large[:3] == b"\xff\xd8\xff"
+    jpeg = decode_jpeg(make_jpeg(32, 24))
+    assert jpeg[:3] == b"\xff\xd8\xff"
     _assert_killpg_before_reap(events)
 
 

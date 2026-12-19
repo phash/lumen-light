@@ -1,5 +1,5 @@
-//! Die 20 Default-Presets aus `backend/schemas/default-presets.json`
-//! (Single Source fuer Backend-Sync-Test und Desktop, Spec N7 "Default-Presets").
+//! Die 20 Default-Presets aus `schemas/default-presets.json`
+//! (Single Source des Desktops, Spec N7 "Default-Presets").
 
 use std::collections::BTreeSet;
 

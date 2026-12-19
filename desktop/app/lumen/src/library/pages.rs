@@ -161,6 +161,7 @@ pub fn view_tabs(
     ui: &mut Ui,
     view: crate::view::View,
     editor_enabled: bool,
+    marketplace: bool,
 ) -> Option<crate::view::View> {
     use crate::view::View;
     let mut out = None;
@@ -178,7 +179,17 @@ pub fn view_tabs(
                 ids::VIEW_EDITOR,
                 editor_enabled,
             ),
+            (
+                View::Marketplace,
+                strings::VIEW_TAB_MARKETPLACE,
+                ids::MARKETPLACE_OPEN,
+                marketplace,
+            ),
         ] {
+            // Ohne Netz (Tests, Diagnose) kein Marketplace-Reiter.
+            if v == View::Marketplace && !marketplace {
+                continue;
+            }
             let gewaehlt = view == v;
             let r = ui.add_enabled(an, egui::Button::selectable(gewaehlt, titel));
             ui.ctx().accesskit_node_builder(r.id, |n| {

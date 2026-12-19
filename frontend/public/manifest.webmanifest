@@ -1,7 +1,7 @@
 {
   "name": "Lumen · light",
   "short_name": "Lumen",
-  "description": "Browser-basierter RAW-Foto-Editor — selbst-gehostete Lightroom-Light-Alternative.",
+  "description": "Preset-Marketplace und Download für Lumen · light, den RAW-Entwickler für Linux und Windows.",
   "lang": "de",
   "start_url": "/",
   "scope": "/",

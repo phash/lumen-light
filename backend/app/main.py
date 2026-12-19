@@ -2,17 +2,21 @@
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
-from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
 
 from app.body_limit import BodySizeLimitMiddleware
 from app.config import settings
 from app.database import engine
+from app import wire
 from app.rate_limit import limiter
-from app.routers import admin, auth, feedback, images, marketplace, presets
+from app.schemas import MetaOut
+from app.routers import admin, auth, marketplace
 
 
 logger = logging.getLogger("lumen.startup")
@@ -46,7 +50,7 @@ _is_production = settings.env.lower() == "production"
 app = FastAPI(
     title="Lumen · light API",
     version="0.1.0",
-    description="Backend für den browser-basierten RAW-Entwickler.",
+    description="Marketplace-Backend für Lumen.",
     lifespan=lifespan,
     # Production: keine Schema-Disclosure via /docs, /redoc, /openapi.json.
     docs_url=None if _is_production else "/docs",
@@ -54,7 +58,57 @@ app = FastAPI(
     openapi_url=None if _is_production else "/openapi.json",
 )
 app.state.limiter = limiter
-app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+RATE_LIMITED_DETAIL = {
+    "code": "rate_limited",
+    "message": "Zu viele Anfragen. Bitte versuche es später erneut.",
+}
+
+
+def _rate_limited(request: Request, exc: RateLimitExceeded) -> JSONResponse:
+    """429 im Fehlerformat der App ({"detail": {"code", "message"}}, Deutsch)
+    statt slowapis englischem {"error": ...}; Retry-After & Co. setzt der
+    Limiter wie im Standard-Handler."""
+    response = JSONResponse({"detail": RATE_LIMITED_DETAIL}, status_code=429)
+    view_limit = getattr(request.state, "view_rate_limit", None)
+    if view_limit is not None:
+        response = request.app.state.limiter._inject_headers(response, view_limit)
+    return response
+
+
+app.add_exception_handler(RateLimitExceeded, _rate_limited)
+
+PROFILE_PATH = "/api/v1/auth/me/profile"
+INVALID_HANDLE_DETAIL = {
+    "code": "invalid_handle",
+    "message": (
+        "Der Name im Marketplace braucht 3–40 Zeichen: Kleinbuchstaben a–z, "
+        "Ziffern 0–9 und Bindestrich."
+    ),
+}
+INVALID_BIO_DETAIL = {
+    "code": "invalid_bio",
+    "message": "Die Bio darf höchstens 280 Zeichen lang sein.",
+}
+INVALID_PROFILE_DETAIL = {"code": "invalid_profile", "message": "Profilangaben ungültig."}
+
+
+async def _validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
+    """PATCH /me/profile antwortet im Fehlerformat der App
+    ({"detail": {"code", "message"}}, Deutsch), damit App und Web die Handle-
+    Regel lesbar zeigen; alle anderen Routen behalten FastAPIs Liste."""
+    if request.method == "PATCH" and request.url.path == PROFILE_PATH:
+        felder = {str(loc) for err in exc.errors() for loc in err.get("loc", ())}
+        if "handle" in felder:
+            detail = INVALID_HANDLE_DETAIL
+        elif "bio" in felder:
+            detail = INVALID_BIO_DETAIL
+        else:
+            detail = INVALID_PROFILE_DETAIL
+        return JSONResponse({"detail": detail}, status_code=422)
+    return await request_validation_exception_handler(request, exc)
+
+
+app.add_exception_handler(RequestValidationError, _validation_error)
 # Body-Limit als INNERSTE Middleware (zuerst registriert = weiter innen):
 # - innerhalb von CORS, damit auch die 413-Antwort CORS-Header bekommt;
 # - innerhalb von SlowAPIMiddleware (BaseHTTPMiddleware), weil die einen im
@@ -76,18 +130,24 @@ app.add_middleware(
     # (z.B. CONNECT) ungewollt erlaubt sind.
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type"],
-    # Pagination-Gesamtzahl fuer GET /images und GET /presets.
+    # Pagination-Gesamtzahl der Admin-Listen.
     expose_headers=["X-Total-Count"],
 )
 
 app.include_router(auth.router, prefix="/api/v1/auth", tags=["auth"])
-app.include_router(presets.router, prefix="/api/v1/presets", tags=["presets"])
-app.include_router(images.router, prefix="/api/v1/images", tags=["images"])
 app.include_router(
     marketplace.router, prefix="/api/v1/marketplace", tags=["marketplace"]
 )
-app.include_router(feedback.router, prefix="/api/v1/feedback", tags=["feedback"])
 app.include_router(admin.router, prefix="/api/v1/admin", tags=["admin"])
+
+
+@app.get("/api/v1/meta", response_model=MetaOut, tags=["meta"])
+async def meta() -> MetaOut:
+    return MetaOut(
+        api_version=wire.API_VERSION,
+        preset_schema_version=wire.PRESET_SCHEMA_VERSION,
+        min_client_version=wire.MIN_CLIENT_VERSION,
+    )
 
 
 @app.get("/api/v1/health", tags=["meta"])

@@ -79,6 +79,35 @@ impl ExportItem {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ExportJobId(pub u64);
 
+/// Vorschaubild fuers Veroeffentlichen (N9 Task 14): `state` ist schon der
+/// Stand fuer die Vorschau (Basis ohne Edit + Preset), nie der des Editors;
+/// `full` = volles Bild des Editors (ohne Kopie), sonst dekodiert der Thread
+/// `path` selbst. Kein Schreiben: weder Datei noch Begleitdatei noch Katalog.
+#[derive(Clone, Debug)]
+pub struct PreviewJob {
+    pub path: PathBuf,
+    pub state: ImageEditState,
+    pub full: Option<(Arc<Rgb16Image>, Option<NoiseModel>)>,
+    /// Hoechstgroesse des JPEG (`lumen_export::preview_limit`).
+    pub limit: usize,
+}
+
+/// Fehler des Vorschaubilds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PreviewError {
+    /// Auch 1280 px mit Qualitaet 75 ist zu gross.
+    TooBig,
+    /// Decode/GPU/Thread; Text fuer den Nutzer.
+    Failed(String),
+}
+
+/// Fertiges Vorschaubild zum Auftrag `id` (`start_preview`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreviewDone {
+    pub id: u64,
+    pub result: Result<Vec<u8>, PreviewError>,
+}
+
 /// Stand eines Stapels: `done` = exportiert, `failed` = gescheitert.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExportProgress {
@@ -140,6 +169,14 @@ pub trait ExportBackend: Send {
     fn set_card_roots(&self, roots: Vec<PathBuf>) {
         let _ = roots;
     }
+    /// N9 Task 14: Vorschaubild rendern und kodieren (vor wartenden
+    /// Stapeln, in einem laufenden Stapel nach dem aktuellen Bild); Ergebnis
+    /// per `poll_previews`.
+    fn start_preview(&self, job: PreviewJob) -> u64;
+    fn poll_previews(&self) -> Vec<PreviewDone>;
+    /// Wartende Vorschau verwerfen (eine laufende rendert zu Ende, ihr
+    /// Ergebnis verwirft die App).
+    fn cancel_preview(&self, id: u64);
 }
 
 struct Stapel {
@@ -179,6 +216,12 @@ struct Zustand {
     /// Testhaken: Panik beim Bild mit diesem Index (je Stapel).
     panic_at: Option<usize>,
     done_total: u64,
+    /// Wartende Vorschaubilder (N9 Task 14), Nummer und Auftrag.
+    previews: VecDeque<(u64, PreviewJob)>,
+    /// Laufendes Vorschaubild (fuer den Panik-Fall).
+    preview_current: Option<u64>,
+    previews_done: Vec<PreviewDone>,
+    next_preview: u64,
 }
 
 struct Geteilt {
@@ -306,6 +349,10 @@ impl ExportWorker {
                 lose_after: None,
                 panic_at: None,
                 done_total: 0,
+                previews: VecDeque::new(),
+                preview_current: None,
+                previews_done: Vec::new(),
+                next_preview: 1,
             }),
             cv: Condvar::new(),
             stop: AtomicBool::new(false),
@@ -397,6 +444,22 @@ impl Drop for Wache {
             alle_scheitern(&mut events, s.id, paths, 0, 0, &error);
         }
         z.events.extend(events);
+        let offen: Vec<u64> = z
+            .preview_current
+            .take()
+            .into_iter()
+            .chain(
+                std::mem::take(&mut z.previews)
+                    .into_iter()
+                    .map(|(id, _)| id),
+            )
+            .collect();
+        for id in offen {
+            z.previews_done.push(PreviewDone {
+                id,
+                result: Err(PreviewError::Failed(ERR_THREAD_PANIC.to_owned())),
+            });
+        }
         drop(z);
         (self.0.notify)();
     }
@@ -457,6 +520,33 @@ impl ExportBackend for ExportWorker {
     fn set_card_roots(&self, roots: Vec<PathBuf>) {
         self.geteilt.sperre().card_roots = roots;
     }
+
+    fn start_preview(&self, job: PreviewJob) -> u64 {
+        let mut z = self.geteilt.sperre();
+        let id = z.next_preview;
+        z.next_preview += 1;
+        if z.dead {
+            z.previews_done.push(PreviewDone {
+                id,
+                result: Err(PreviewError::Failed(ERR_THREAD_PANIC.to_owned())),
+            });
+            drop(z);
+            (self.geteilt.notify)();
+            return id;
+        }
+        z.previews.push_back((id, job));
+        drop(z);
+        self.geteilt.cv.notify_all();
+        id
+    }
+
+    fn poll_previews(&self) -> Vec<PreviewDone> {
+        std::mem::take(&mut self.geteilt.sperre().previews_done)
+    }
+
+    fn cancel_preview(&self, id: u64) {
+        self.geteilt.sperre().previews.retain(|(i, _)| *i != id);
+    }
 }
 
 impl Drop for ExportWorker {
@@ -475,14 +565,24 @@ impl Drop for ExportWorker {
     }
 }
 
+/// Naechste Arbeit des Threads: Vorschaubilder vor wartenden Stapeln.
+enum Arbeit {
+    Vorschau(u64, Box<PreviewJob>),
+    Stapel(Stapel, Vec<PathBuf>),
+}
+
 fn lauf(u: Umgebung, g: Arc<Geteilt>) {
     let renderer = ExportRenderer::new(&u.gpu, Arc::clone(&u.sched));
     loop {
-        let (stapel, card_roots) = {
+        let arbeit = {
             let mut z = g.sperre();
             loop {
                 if z.shutdown {
                     return;
+                }
+                if let Some((id, job)) = z.previews.pop_front() {
+                    z.preview_current = Some(id);
+                    break Arbeit::Vorschau(id, Box::new(job));
                 }
                 if let Some(s) = z.stapel.pop_front() {
                     z.current = Some(Laufend {
@@ -495,10 +595,17 @@ fn lauf(u: Umgebung, g: Arc<Geteilt>) {
                     z.cancel_current = false;
                     g.stop.store(false, Ordering::SeqCst);
                     g.decode_cancel.store(false, Ordering::SeqCst);
-                    break (s, z.card_roots.clone());
+                    break Arbeit::Stapel(s, z.card_roots.clone());
                 }
                 z = g.cv.wait(z).unwrap_or_else(PoisonError::into_inner);
             }
+        };
+        let (stapel, card_roots) = match arbeit {
+            Arbeit::Vorschau(id, job) => {
+                vorschau_einzeln(&u, &g, &renderer, id, *job);
+                continue;
+            }
+            Arbeit::Stapel(s, roots) => (s, roots),
         };
         let out_dirs = stapel_ausfuehren(&u, &g, &renderer, &stapel, &card_roots);
         let mut z = g.sperre();
@@ -653,6 +760,9 @@ fn stapel_ausfuehren(
                     }
                 }
                 g.melden(fortschritt());
+                // Wartende Vorschaubilder (Task 14) zwischen zwei Bildern,
+                // nicht erst nach dem ganzen Stapel.
+                vorschauen_bedienen(u, g, renderer);
             }
             // Laufenden Decode beenden (Platte voll, Geraeteverlust); der
             // Decode-Thread sieht danach den geschlossenen Kanal.
@@ -876,6 +986,85 @@ fn bild_exportieren(
         opts.format.extension(),
         &bytes,
         mode,
+    )
+}
+
+/// Ein Vorschaubild ausfuehren und melden. Abbruch nur beim Beenden (ein
+/// Abbruch des Stapels trifft die Vorschau nicht).
+fn vorschau_einzeln(
+    u: &Umgebung,
+    g: &Geteilt,
+    renderer: &ExportRenderer,
+    id: u64,
+    job: PreviewJob,
+) {
+    let stop = || g.sperre().shutdown;
+    let result = vorschau(u, g, renderer, job, &stop);
+    let mut z = g.sperre();
+    z.preview_current = None;
+    z.previews_done.push(PreviewDone { id, result });
+    drop(z);
+    (g.notify)();
+}
+
+/// Alle wartenden Vorschaubilder ausfuehren (zwischen zwei Stapelbildern).
+fn vorschauen_bedienen(u: &Umgebung, g: &Geteilt, renderer: &ExportRenderer) {
+    loop {
+        let next = {
+            let mut z = g.sperre();
+            let n = z.previews.pop_front();
+            if let Some((id, _)) = &n {
+                z.preview_current = Some(*id);
+            }
+            n
+        };
+        match next {
+            Some((id, job)) => vorschau_einzeln(u, g, renderer, id, job),
+            None => break,
+        }
+    }
+}
+
+/// Vorschaubild fuers Veroeffentlichen (N9 Task 14): volles Bild des
+/// Editors oder eigener Decode, Rendern ueber denselben `ExportRenderer`
+/// (Hintergrund-Submits am `GpuScheduler`), dann Stufen-JPEG. Schreibt
+/// nichts.
+fn vorschau(
+    u: &Umgebung,
+    g: &Geteilt,
+    renderer: &ExportRenderer,
+    job: PreviewJob,
+    stop: &dyn Fn() -> bool,
+) -> Result<Vec<u8>, PreviewError> {
+    if let Some(e) = geraet_weg(u, g) {
+        return Err(PreviewError::Failed(e.to_string()));
+    }
+    let (bild, noise) = match job.full {
+        Some((bild, noise)) => (bild, noise),
+        None => {
+            if !u.sched.wait_decode_allowed(stop) {
+                return Err(PreviewError::Failed(ExportError::Cancelled.to_string()));
+            }
+            let src = RawSource::open_read(&job.path).map_err(|e| {
+                PreviewError::Failed(ExportError::Decode(e.to_string()).to_string())
+            })?;
+            // Eigener Abbruch-Schalter: der Stapel darf diesen Decode nicht
+            // beenden (er kann zwischen zwei Stapelbildern laufen).
+            let cx = TaskCx {
+                cancel: Arc::new(AtomicBool::new(false)),
+                max_threads: Some(u.budget.background_workers().max(1) as u32),
+            };
+            let (bild, _) = u
+                .registry
+                .decode(&src, DecodeMode::Full, &cx)
+                .map_err(|e| {
+                    PreviewError::Failed(ExportError::Decode(e.to_string()).to_string())
+                })?;
+            (Arc::new(bild), None)
+        }
+    };
+    crate::marketplace::preview_render::render_and_encode(
+        &u.gpu, renderer, &bild, &job.state, noise, job.limit, stop,
     )
 }
 

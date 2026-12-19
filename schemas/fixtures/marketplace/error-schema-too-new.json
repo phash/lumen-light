@@ -1,0 +1,6 @@
+{
+  "detail": {
+    "code": "schema_too_new",
+    "message": "Der Server kennt dieses Preset-Format noch nicht."
+  }
+}

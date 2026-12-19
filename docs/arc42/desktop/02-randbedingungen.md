@@ -19,10 +19,10 @@ Meilenstein-Specs und dem Workspace selbst (`desktop/Cargo.toml`, `desktop/deny.
 | Plattformen | Linux x86_64 (Wayland und X11, CachyOS ist Hauptsystem) und Windows 10/11 x86_64. Keine macOS-Version | Spec, „Rahmenbedingungen“ |
 | Referenz-Hardware | Leistungsziele gelten für ein Nikon-Z6III-NEF (24,5 MP). Referenz ist CachyTop (Radeon 680M), die testbox (UHD 630) darf etwa 2–3× langsamer sein | Spec, „Leistungsziele“ |
 | Kameraformat | Nikon HE/HE★ dekodiert LibRaw nicht; die App meldet `UnsupportedCompression` mit festem deutschem Text | [N0-Spike-Ergebnis](../../superpowers/specs/2026-11-27-n0-spike-results.md), Ledger N2 |
-| Gemeinsame Datenquellen | `backend/schemas/edit-groups.json`, `backend/schemas/default-presets.json` und `infra/lensfun/profiles.json` werden per `include_str!` von ihrem heutigen Ort in `lumen-core` eingebettet. `backend/schemas/adjustments.schema.json` liest nur der Schema-Sync-Test (`lumen-core/tests/schema_sync.rs`). Sie wandern erst mit der Abschaltung des Web-Editors (N9) nach `schemas/` | Plan N1, Builder-Ruling 1; Ledger N7 |
+| Gemeinsame Datenquellen | `schemas/edit-groups.json`, `schemas/default-presets.json` und `schemas/lensfun-profiles.json` werden per `include_str!` aus `schemas/` an der Repo-Wurzel in `lumen-core` eingebettet. `schemas/adjustments.schema.json` liest nur der Schema-Sync-Test (`lumen-core/tests/schema_sync.rs`). Seit N9 liegen sie dort (vorher `backend/schemas/`, `infra/lensfun/`) | Plan N1, Builder-Ruling 1; Ledger N7 |
 | Orakel für die Logik | Der TS-Code des Web-Editors ist das Orakel für `lumen-core`. Vektoren aus `frontend/scripts/vectors/`, Toleranz 1e-14 relativ | [Plan N1](../../superpowers/plans/2026-11-28-n1-lumen-core.md) |
 | Look-Referenz | Goldens kommen aus dem WebGL-Renderer (`frontend/golden/`, `pnpm golden`), Toleranz max. 2/255 | Ledger N2 |
-| Kein Netz | Netzwerk nur auf Zutun des Nutzers. Der Workspace hat heute keine Netzwerk-Abhängigkeit; `lumen-net` ist für N9 geplant | Spec, Anti-Ziele |
+| Kein Netz | Netzwerk nur auf Zutun des Nutzers (Marketplace öffnen, Anmelden, Veröffentlichen). Einziger Netz-Baustein ist `lumen-net` (N9), sein Thread startet erst beim ersten Auftrag; kein Netz beim Start oder im Hintergrund | Spec, Anti-Ziele |
 
 ## 2.2 Organisatorische Randbedingungen
 

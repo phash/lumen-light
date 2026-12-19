@@ -833,6 +833,9 @@ ui_strings! {
     EXPORT_QUIT_PREFIX = "Export läuft (";
     EXPORT_QUIT_SEP = " / ";
     EXPORT_QUIT_SUFFIX = "). Beenden bricht ihn ab.";
+    /// Beenden mit gesendetem Veroeffentlichen (Final-Review N9).
+    PUBLISH_QUIT =
+        "Ein Preset wird gerade veröffentlicht. Beim Beenden erfährt Lumen nicht, ob es geklappt hat.";
     /// Hinweis je Bild (E14).
     EXPORT_HINT_SIDECAR_NEWER = "Begleitdatei neuer als Katalog, Katalogstand exportiert";
     EXPORT_HINT_SIDECAR_BROKEN_CATALOG = "Begleitdatei defekt oder unlesbar, Katalogstand exportiert";
@@ -1092,4 +1095,105 @@ ui_strings! {
     /// Katalog-Schreibfehler beim Speichern einer Bearbeitung (`EditFailed`,
     /// Spec „Fehlerbehandlung“: Katalog gesperrt / Schreibfehler).
     EDIT_CATALOG_WRITE_FAILED = "Katalog ist gerade nicht beschreibbar – bitte erneut versuchen.";
+
+    // ----- N9 Task 12: Marketplace-Bereich -----
+    /// Reiter und Menue „Ansicht → Marketplace“.
+    VIEW_TAB_MARKETPLACE = "Marketplace";
+    CMD_VIEW_MARKETPLACE = "Zum Marketplace";
+    MARKETPLACE_UNREACHABLE = "Marketplace nicht erreichbar.";
+    MARKETPLACE_RETRY = "Erneut versuchen";
+    MARKETPLACE_ALREADY_PRESENT = "Schon in deinen Presets.";
+    MARKETPLACE_TOO_OLD = "Bitte Lumen aktualisieren.";
+    MARKETPLACE_NEWER = "Mit einer neueren Lumen-Version erstellt.";
+    MARKETPLACE_LOADING = "Wird geladen …";
+    MARKETPLACE_EMPTY = "Keine Presets gefunden.";
+    MARKETPLACE_GRID_LABEL = "Presets im Marketplace";
+    MARKETPLACE_SORT_NEW = "Neu";
+    MARKETPLACE_SORT_POPULAR = "Beliebt";
+    MARKETPLACE_GENRE_LABEL = "Genre";
+    MARKETPLACE_GENRE_ALL = "Alle Genres";
+    MARKETPLACE_MORE = "Mehr laden";
+    MARKETPLACE_LOADING_MORE = "Lädt …";
+    MARKETPLACE_DOWNLOAD = "Herunterladen";
+    MARKETPLACE_DOWNLOADING = "Wird heruntergeladen …";
+    /// Ohne Katalog kein Herunterladen (Tooltip).
+    MARKETPLACE_DOWNLOAD_NO_CATALOG = "Herunterladen braucht die Bibliothek.";
+    MARKETPLACE_DETAIL_CLOSE = "Schließen";
+    MARKETPLACE_NOTICE_CLOSE = "Meldung schließen";
+    /// „„<Name>“ ist jetzt in deinen Presets.“
+    MARKETPLACE_ADDED_PREFIX = "„";
+    MARKETPLACE_ADDED_SUFFIX = "“ ist jetzt in deinen Presets.";
+    MARKETPLACE_ADD_FAILED = "Preset konnte nicht angelegt werden.";
+    /// „von <Anzeigename>“
+    MARKETPLACE_AUTHOR_PREFIX = "von ";
+    MARKETPLACE_PUBLISHED_PREFIX = "Veröffentlicht am ";
+    MARKETPLACE_DOWNLOADS_PREFIX = "Downloads: ";
+    MARKETPLACE_GROUPS_PREFIX = "Setzt: ";
+    MARKETPLACE_NO_PREVIEW = "Keine Vorschau";
+
+    // ----- N9 Task 13: Konto, eigene Presets, Melden -----
+    CMD_ACCOUNT_LOGIN = "Anmelden";
+    CMD_ACCOUNT_LOGOUT = "Abmelden";
+    ACCOUNT_LOGIN = "Anmelden";
+    ACCOUNT_LOGOUT = "Abmelden";
+    /// Konto-Leiste ohne Handle (nie E-Mail).
+    ACCOUNT_LOGGED_IN = "Angemeldet";
+    /// Kein Schluesselbund: Token nur im Speicher (M7.1).
+    ACCOUNT_NOT_PERSISTENT = "Anmeldung wird nicht gespeichert.";
+    ACCOUNT_LOGGING_IN = "Anmeldung im Browser …";
+    ACCOUNT_LOGIN_CANCEL = "Anmeldung abbrechen";
+    MY_PUBLISHED_TITLE = "Meine veröffentlichten Presets";
+    MY_PUBLISHED_EMPTY = "Noch keine veröffentlichten Presets.";
+    MY_PUBLISHED_LOADING = "Wird geladen …";
+    /// Hinter dem Namen eines automatisch versteckten Presets.
+    MY_PUBLISHED_HIDDEN = " (versteckt)";
+    MY_PUBLISHED_WITHDRAW = "Zurückziehen";
+    /// Zweiter Schritt: `withdrawn` ist endgueltig.
+    MY_PUBLISHED_WITHDRAW_CONFIRM = "Endgültig zurückziehen";
+    MY_PUBLISHED_WITHDRAWING = "Wird zurückgezogen …";
+    MY_PUBLISHED_WITHDRAWN = "Zurückgezogen.";
+    MARKETPLACE_REPORT = "Melden";
+    MARKETPLACE_REPORT_REASON = "Grund der Meldung";
+    MARKETPLACE_REPORT_CHOOSE = "Grund wählen …";
+    MARKETPLACE_REPORT_SEND = "Meldung senden";
+    MARKETPLACE_REPORT_SENDING = "Wird gesendet …";
+    MARKETPLACE_REPORT_CANCEL = "Melden abbrechen";
+    REPORT_SENT = "Meldung gesendet. Danke.";
+    /// Feste Gruende (Ruling R7: der Text geht als `reason` an den Server).
+    REPORT_REASON_SPAM = "Spam oder Werbung";
+    REPORT_REASON_COPY = "Kopie eines fremden Presets";
+    REPORT_REASON_PREVIEW = "Unangemessenes Vorschaubild";
+    REPORT_REASON_MISLEADING = "Irreführender Name oder Beschreibung";
+    REPORT_REASON_OTHER = "Anderer Grund";
+    GENRE_BLACKANDWHITE = "Schwarzweiß";
+    GENRE_OTHER = "Sonstiges";
+
+    // N9 Task 14: Veroeffentlichen aus dem Preset-Dialog.
+    PRESET_PUBLISH_OPEN = "Im Marketplace veröffentlichen…";
+    PRESET_PUBLISH_TITLE_SUFFIX = "“ veröffentlichen";
+    PRESET_PUBLISH_NAME = "Name des Presets";
+    PRESET_PUBLISH_GENRE = "Genre";
+    PRESET_PUBLISH_GENRE_CHOOSE = "Genre wählen …";
+    PRESET_PUBLISH_DESCRIPTION = "Beschreibung (mindestens 10 Zeichen)";
+    PRESET_PUBLISH_HANDLE = "Name im Marketplace";
+    PRESET_PUBLISH_HANDLE_RULE = "3–40 Zeichen: Kleinbuchstaben a–z, Ziffern 0–9 und Bindestrich.";
+    PRESET_PUBLISH_CONSENT =
+        "Das Vorschaubild wird öffentlich. Achte darauf, wer darauf zu sehen ist.";
+    PRESET_PUBLISH_NO_IMAGE = "Wähle ein Bild für die Vorschau.";
+    PRESET_PUBLISH_LOGIN = "Zum Veröffentlichen bitte anmelden.";
+    PRESET_PUBLISH_SEND = "Veröffentlichen";
+    PRESET_PUBLISH_SENDING = "Wird veröffentlicht …";
+    PRESET_PUBLISH_CANCEL = "Abbrechen";
+    PRESET_PUBLISH_TOO_BIG = "Vorschaubild zu groß.";
+    PRESET_PUBLISH_LOCKED =
+        "Das Preset wird gerade veröffentlicht und lässt sich nicht mehr abbrechen.";
+    PRESET_PUBLISH_FAILED = "Veröffentlichen ging nicht. Bitte erneut versuchen.";
+    PRESET_PUBLISH_FULL_FAILED =
+        "Das Bild für die Vorschau ließ sich nicht laden. Wähle ein anderes Bild.";
+    PRESET_PUBLISHED_AT_PREFIX = "Veröffentlicht am ";
+    PRESET_PUBLISHED_DONE = "Im Marketplace veröffentlicht.";
+    PRESET_DELETE_PUBLIC_WARNING =
+        "Die veröffentlichte Fassung bleibt im Marketplace. Zum Entfernen dort zurückziehen.";
+    PRESET_SELECT = "Auswählen";
+    MARKETPLACE_SHOW_IN_PRESETS = "In Presets anzeigen";
 }

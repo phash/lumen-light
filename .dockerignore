@@ -12,12 +12,11 @@
 **/*.pyc
 **/.pytest_cache
 **/.coverage
-backend/schemas/*
-# edit-groups.json muss im Frontend-Build-Context bleiben: profileGroups.ts
-# importiert ../../../backend/schemas/edit-groups.json beim Vite-Build.
-# Den Dir-INHALT mit /* ausschliessen (statt das Verzeichnis selbst), sonst
-# betritt Docker es nicht und die !-Re-Inclusion verpufft.
-!backend/schemas/edit-groups.json
+# Seit N9 braucht der Web-Build nur frontend/ (kein Import aus infra/,
+# backend/ oder schemas/ mehr im Prod-Build).
+backend
+infra
+schemas
 desktop
 tests-fixtures
 docs

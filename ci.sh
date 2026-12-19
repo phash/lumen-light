@@ -44,8 +44,6 @@ desktop_ci() {
         export LUMEN_REQUIRE_F16C=1
     fi
     bash "$ROOT/scripts/fetch-test-images.sh" || return 1
-    # Web-Test-IDs der Bibliothek (N6 Task 15): eingecheckte Liste gegen frontend/src.
-    bash "$ROOT/desktop/scripts/web-testids.sh" --check || return 1
     # Aufraeum-Test von n6-loopfs.sh mit Fake-sudo/-mount (Review r2 EXPORTBENCH-4), ohne Root.
     (cd "$ROOT/desktop" && bash scripts/n6-loopfs-test.sh) || return 1
     LUMEN_REQUIRE_FIXTURES=1 make -C "$ROOT/desktop" ci || return 1
@@ -96,7 +94,6 @@ frontend_ci() {
     pnpm install --frozen-lockfile &&
         pnpm lint &&
         pnpm exec tsc -b --noEmit &&
-        LUMEN_VECTORS_CHECK=1 pnpm vectors &&
         pnpm run test:coverage &&
         VITE_KEYCLOAK_AUTHORITY=http://placeholder \
             VITE_KEYCLOAK_CLIENT_ID=placeholder \
@@ -170,9 +167,21 @@ ops_ci() {
     bash "$ROOT/deployment/tests/run.sh"
 }
 
+# N9 Ende-zu-Ende (Task 15): Postgres + Keycloak unter /auth + nginx (Docker, network_mode host,
+# nur 127.0.0.1, Ports 18480-18482/5443) und das Backend aus backend/.venv, dazu der lumen-net-Test
+# e2e_echter_stack. ~20 s mit gezogenen Images (Messung im N9-Ledger), raeumt selbst auf.
+e2e_ci() {
+    (cd "$ROOT/desktop" &&
+        CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}" \
+            CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}" \
+            CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}" \
+            bash scripts/n9-e2e.sh)
+}
+
 gate desktop desktop_ci
 gate frontend frontend_ci
 gate backend backend_ci
+gate e2e e2e_ci
 gate audit audit_ci
 gate shellcheck shellcheck_ci
 gate nginx nginx_ci

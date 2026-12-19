@@ -389,6 +389,89 @@ test_ids! {
     /// Desktop-ID: Banner „Bearbeitung wurde in der Bibliothek geändert –
     /// neu geladen …“ (Konflikt, Spec „Editor-Sitzung und Revision“).
     EDITOR_CONFLICT_NOTICE = "editor-conflict-notice";
+
+    // ----- N9 Task 12: Marketplace-Bereich (Desktop-IDs) -----
+    /// Reiter „Marketplace“ neben Bibliothek und Editor.
+    MARKETPLACE_OPEN = "marketplace-open";
+    MARKETPLACE_GRID = "marketplace-grid";
+    MARKETPLACE_DETAIL = "marketplace-detail";
+    MARKETPLACE_DETAIL_CLOSE = "marketplace-detail-close";
+    MARKETPLACE_DOWNLOAD = "marketplace-download";
+    MARKETPLACE_SORT_NEW = "marketplace-sort-new";
+    MARKETPLACE_SORT_POPULAR = "marketplace-sort-popular";
+    MARKETPLACE_GENRE = "marketplace-genre";
+    MARKETPLACE_MORE = "marketplace-more";
+    /// „Marketplace nicht erreichbar.“ bzw. Server-Text.
+    MARKETPLACE_ERROR = "marketplace-error";
+    MARKETPLACE_RETRY = "marketplace-retry";
+    /// „Bitte Lumen aktualisieren.“
+    MARKETPLACE_TOO_OLD = "marketplace-too-old";
+    /// Meldung nach dem Herunterladen („Schon in deinen Presets.“ …).
+    MARKETPLACE_NOTICE = "marketplace-notice";
+    /// „Meldung schließen“ neben `marketplace-notice`.
+    MARKETPLACE_NOTICE_CLOSE = "marketplace-notice-close";
+    /// „Mit einer neueren Lumen-Version erstellt.“ im Detail.
+    MARKETPLACE_NEWER = "marketplace-newer";
+
+    // ----- N9 Task 13: Konto, eigene Presets, Melden (Desktop-IDs) -----
+    ACCOUNT_LOGIN = "account-login";
+    /// Anmeldung im Browser laeuft: abbrechen.
+    ACCOUNT_LOGIN_CANCEL = "account-login-cancel";
+    ACCOUNT_LOGOUT = "account-logout";
+    /// Handle bzw. „Angemeldet“ (nie E-Mail).
+    ACCOUNT_NAME = "account-name";
+    /// „Anmeldung wird nicht gespeichert.“
+    ACCOUNT_NOT_PERSISTENT = "account-not-persistent";
+    MY_PUBLISHED_LIST = "my-published-list";
+    /// „Melden“ im Detail (nur angemeldet).
+    MARKETPLACE_REPORT = "marketplace-report";
+    MARKETPLACE_REPORT_REASON = "marketplace-report-reason";
+    MARKETPLACE_REPORT_SEND = "marketplace-report-send";
+    MARKETPLACE_REPORT_CANCEL = "marketplace-report-cancel";
+
+    // ----- N9 Task 14: Veroeffentlichen aus dem Preset-Dialog -----
+    /// „Im Marketplace veröffentlichen…“ fuer das ausgewaehlte Preset.
+    PRESET_PUBLISH_OPEN = "preset-publish-open";
+    PRESET_PUBLISH_GENRE = "preset-publish-genre";
+    PRESET_PUBLISH_DESCRIPTION = "preset-publish-description";
+    /// „Name im Marketplace“ (nur ohne Handle).
+    PRESET_PUBLISH_HANDLE = "preset-publish-handle";
+    /// Haken „Das Vorschaubild wird öffentlich …“.
+    PRESET_PUBLISH_CONSENT = "preset-publish-consent";
+    PRESET_PUBLISH_SEND = "preset-publish-send";
+    /// „Wähle ein Bild für die Vorschau.“
+    PRESET_PUBLISH_NO_IMAGE = "preset-publish-no-image";
+    /// „Veröffentlicht am …“ des ausgewaehlten Presets.
+    PRESET_PUBLISHED_AT = "preset-published-at";
+    /// Desktop-ID: das Formular (Modal ueber dem Dialog).
+    PRESET_PUBLISH_PANEL = "preset-publish-panel";
+    /// Desktop-ID: Name im Formular (vorbelegt).
+    PRESET_PUBLISH_NAME = "preset-publish-name";
+    /// Desktop-ID: „Abbrechen“ im Formular.
+    PRESET_PUBLISH_CANCEL = "preset-publish-cancel";
+    /// Desktop-ID: Fehler (Server-Text 1:1).
+    PRESET_PUBLISH_ERROR = "preset-publish-error";
+    /// Desktop-ID: „Lässt sich nicht mehr abbrechen“ nach dem Senden.
+    PRESET_PUBLISH_LOCKED = "preset-publish-locked";
+    /// Desktop-ID: Name des ausgewaehlten Presets im Fuss.
+    PRESET_SELECTED_NAME = "preset-selected-name";
+    /// M7.4: „In Presets anzeigen“ neben der Meldung nach dem Herunterladen.
+    MARKETPLACE_SHOW_IN_PRESETS = "marketplace-show-in-presets";
+}
+
+/// Karte im Marketplace-Raster (`marketplace-card-{id}`).
+pub fn marketplace_card(id: uuid::Uuid) -> String {
+    format!("marketplace-card-{id}")
+}
+
+/// „Zurückziehen“ eines eigenen Presets (`my-published-withdraw-{id}`).
+pub fn my_published_withdraw(id: uuid::Uuid) -> String {
+    format!("my-published-withdraw-{id}")
+}
+
+/// Zweiter Schritt „Endgültig zurückziehen“ (`my-published-withdraw-confirm-{id}`).
+pub fn my_published_withdraw_confirm(id: uuid::Uuid) -> String {
+    format!("my-published-withdraw-confirm-{id}")
 }
 
 // ----- N7 Task 12: Presets -----
@@ -416,6 +499,16 @@ pub fn preset_delete_confirm(id: lumen_catalog::PresetId) -> String {
 
 pub fn preset_delete_cancel(id: lumen_catalog::PresetId) -> String {
     format!("preset-delete-cancel-{}", id.0)
+}
+
+/// N9 Task 14: Zeile auswaehlen (Desktop-ID, `preset-select-{id}`).
+pub fn preset_select(id: lumen_catalog::PresetId) -> String {
+    format!("preset-select-{}", id.0)
+}
+
+/// N9 Task 14: Hinweis beim Loeschen eines veroeffentlichten Presets.
+pub fn preset_delete_public_warning(id: lumen_catalog::PresetId) -> String {
+    format!("preset-delete-public-warning-{}", id.0)
 }
 
 /// Schritt-Checkbox einer Gruppe (`step-<wire_name>`).

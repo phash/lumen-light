@@ -1,5 +1,5 @@
 /**
- * Leert den Cache-Storage des Service-Workers (DSGVO: nach Logout bzw.
+ * Leert den Cache-Storage (Reste des frueheren Service-Workers; DSGVO: nach Logout bzw.
  * Account-Loeschen duerfen keine Inhalte des Users im Browser liegen).
  * Best-effort — Fehler (fehlende API, SecurityError) blockieren den
  * Logout nicht.

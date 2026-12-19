@@ -106,7 +106,7 @@ describe("Header", () => {
   it("/entwurf bleibt deutsch", () => {
     renderAt("/entwurf");
     expect(langLinks().de).toHaveAttribute("aria-current", "true");
-    expect(screen.getByRole("link", { name: "Bibliothek" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Konto" })).toBeInTheDocument();
   });
 
   it("Sprachlinks: sichtbarer Text ist Teil des zugaenglichen Namens", () => {
@@ -127,7 +127,7 @@ describe("Header", () => {
     const nav = screen.getByTestId("header-mobile-nav");
     const hrefs = Array.from(nav.querySelectorAll("a")).map((a) => a.getAttribute("href"));
     expect(hrefs).toEqual(
-      expect.arrayContaining(["/", "/editor", "/library", "/marketplace", "/account"]),
+      expect.arrayContaining(["/", "/marketplace", "/download", "/account"]),
     );
     expect(screen.getByTestId("header-mobile-logout")).toBeInTheDocument();
     await userEvent.click(burger);
@@ -138,11 +138,11 @@ describe("Header", () => {
     renderAt("/");
     await userEvent.click(screen.getByTestId("header-burger"));
     const nav = screen.getByTestId("header-mobile-nav");
-    const editorLink = Array.from(nav.querySelectorAll("a")).find(
-      (a) => a.getAttribute("href") === "/editor",
+    const marketLink = Array.from(nav.querySelectorAll("a")).find(
+      (a) => a.getAttribute("href") === "/marketplace",
     );
-    if (!editorLink) throw new Error("Editor-Link fehlt");
-    await userEvent.click(editorLink);
+    if (!marketLink) throw new Error("Marketplace-Link fehlt");
+    await userEvent.click(marketLink);
     expect(screen.queryByTestId("header-mobile-nav")).not.toBeInTheDocument();
   });
 });

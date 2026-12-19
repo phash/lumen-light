@@ -45,6 +45,9 @@ lumen-catalog.workspace = true
 image.workspace = true
 # N8: Export (Optionen, Encoder, Schreiben ohne Ueberschreiben).
 lumen-export.workspace = true
+# N9: Marketplace (Netz-Thread `lumen-net`, Wire-Typen).
+lumen-net.workspace = true
+uuid.workspace = true
 # Selbsttest: EXIF der Export-Datei lesen (Review r1 EB-7).
 kamadak-exif.workspace = true
 

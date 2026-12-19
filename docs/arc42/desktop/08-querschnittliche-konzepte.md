@@ -37,6 +37,7 @@ Jede Aktion (Knopf, Menü, Taste) läuft als `builtin.*`-Befehl über den `Comma
 | `lumen-loupe-open`, `lumen-loupe-prep`, `lumen-loupe-sharp` | Lupe: Öffnen; Hochladen je Render-Platz (Proxy, Zoom-Kachel, sigma, Neuaufbau der Editor-Sitzung); Schärfemessung | N7 |
 | `lumen-suggest`, `lumen-trim`, `lumen-reveal` | Kurzläufer: Smart-Suggestion-Statistik, `malloc_trim` nach Lupe/Vergleich, Ordner im Dateimanager zeigen | N6, N7 |
 | `lumen-export`, `lumen-export-decode` | Export-Stapel: `lumen-export` steuert und rendert, `lumen-export-decode` dekodiert das nächste Bild voraus und gibt es über einen Kanal ohne Puffer (Rendezvous) ab. Daher höchstens 2 Bilder gleichzeitig | N8 |
+| `lumen-net`, `lumen-net-login`, `lumen-net-browser`, `lumen-mkt-img` | Einziger Netz-Thread (startet erst beim ersten Auftrag), Loopback-Empfänger der Anmeldung, Browser-Start; Dekodieren der Marketplace-Vorschauen. Das Vorschaubild zum Veröffentlichen rendert `lumen-export` | N9 |
 
 ### Nachrichtenwege
 

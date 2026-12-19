@@ -10,9 +10,7 @@ interface Props {
 
 /**
  * Schuetzt Admin-Routen. Nicht eingeloggt → /login. Eingeloggt aber
- * keine `admin`-Realm-Rolle → /editor (mit Hinweis im UI über die
- * fehlenden Rechte koennten wir spaeter erweitern; vorerst stille
- * Umleitung, weil ein 403-Banner den Editor-Workflow stoeren wuerde).
+ * keine `admin`-Realm-Rolle → stille Umleitung in den Marketplace.
  */
 export default function RequireAdmin({ children }: Props) {
   const auth = useAuth();
@@ -30,7 +28,7 @@ export default function RequireAdmin({ children }: Props) {
     return <Navigate to="/login" state={{ from: location }} replace />;
   }
   if (!isAdmin) {
-    return <Navigate to="/editor" replace />;
+    return <Navigate to="/marketplace" replace />;
   }
   return <>{children}</>;
 }

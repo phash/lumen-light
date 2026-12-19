@@ -1,8 +1,8 @@
 /**
- * Backend-API-Helper fuer E2E-Tests. Vermeidet, dass jeder Test die volle
- * UI-Sequenz fuer Image-Upload + Preset-Publish durchspielen muss —
- * Tests koennen Daten direkt seeden und dann nur den Pfad rendern,
- * den sie verifizieren wollen.
+ * Backend-API-Helper fuer E2E-Tests. Veroeffentlichen gibt es seit N9 nur
+ * aus der Desktop-App (POST /marketplace/presets, Multipart) — die Tests
+ * seeden Presets daher direkt ueber die API und rendern nur den Pfad, den
+ * sie verifizieren wollen.
  */
 const API_BASE = process.env.LUMEN_API_BASE ?? "http://localhost:8000/api/v1";
 
@@ -31,10 +31,9 @@ async function api<T>(token: string, path: string, init: FetchInit = {}): Promis
   return (await res.json()) as T;
 }
 
-// Minimales valides 1x1 JPEG. MUSS ein JPEG sein: oeffentliche Preset-
-// Previews verlangen content_type image/jpeg (presets.py), und confirm_upload
-// prueft die echten Magic-Bytes (\xff\xd8\xff) gegen den deklarierten Typ
-// (images.py). Ein PNG wuerde hier mit 400 bzw. 415 abgelehnt.
+// Minimales valides 1x1 JPEG. MUSS ein JPEG sein: die Vorschau beim
+// Veroeffentlichen prueft die Magic-Bytes (415 sonst) und kodiert im
+// Subprozess neu (kaputte Bilder -> 422).
 const TINY_JPEG_BYTES = new Uint8Array([
   0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01,
   0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0xff, 0xdb, 0x00, 0x43,
@@ -91,44 +90,6 @@ const TINY_JPEG_BYTES = new Uint8Array([
   0x28, 0xa2, 0x80, 0x3f, 0xff, 0xd9,
 ]);
 
-export async function uploadTinyImage(
-  token: string,
-  filename = "marketplace-preview.jpg",
-): Promise<{ id: string }> {
-  // Snake-Case-Body: dev backend kann beide Formen, alte Backends nur snake.
-  const init = await api<{
-    id?: string;
-    uploadUrl?: string;
-    uploadFields?: Record<string, string>;
-  }>(
-    token,
-    "/images",
-    {
-      method: "POST",
-      body: JSON.stringify({
-        filename,
-        content_type: "image/jpeg",
-        size_bytes: TINY_JPEG_BYTES.byteLength,
-      }),
-    },
-  );
-  const imageId = init.id;
-  const { uploadUrl, uploadFields } = init;
-  if (!imageId || !uploadUrl || !uploadFields) {
-    throw new Error(`Image-Init liefert kein id/uploadUrl: ${JSON.stringify(init)}`);
-  }
-  // Pre-Signed POST direkt an Garage (Policy-Felder + "file" zuletzt).
-  const form = new FormData();
-  for (const [name, value] of Object.entries(uploadFields)) form.append(name, value);
-  form.append("file", new Blob([TINY_JPEG_BYTES], { type: "image/jpeg" }), filename);
-  const post = await fetch(uploadUrl, { method: "POST", body: form });
-  if (!post.ok) {
-    throw new Error(`Pre-Signed-POST fehlgeschlagen: ${post.status}`);
-  }
-  await api<unknown>(token, `/images/${imageId}/confirm`, { method: "POST" });
-  return { id: imageId };
-}
-
 const NEUTRAL_ADJUSTMENTS = {
   exposure: 0,
   contrast: 0,
@@ -144,8 +105,8 @@ const NEUTRAL_ADJUSTMENTS = {
   noiseReduction: 0,
   highlightRecovery: 0,
   localContrast: 0,
-  hsl: null as null,
-  toneCurve: null as null,
+  noiseReductionColor: 0,
+  noiseReductionDetail: 0.5,
 };
 
 export interface SeedPublishedOptions {
@@ -156,28 +117,47 @@ export interface SeedPublishedOptions {
   contrast?: number;
 }
 
+/** Veroeffentlicht ein Preset wie die App (Konto braucht einen Handle). */
 export async function seedPublishedPreset(
   token: string,
   opts: SeedPublishedOptions,
-): Promise<{ presetId: string; previewImageId: string }> {
-  const image = await uploadTinyImage(token);
-  const preset = await api<{ id: string }>(token, "/presets", {
+): Promise<{ presetId: string }> {
+  const form = new FormData();
+  form.append(
+    "preset",
+    new Blob(
+      [
+        JSON.stringify({
+          name: opts.name,
+          genre: opts.genre,
+          description: opts.description,
+          schemaVersion: 1,
+          body: {
+            adjustments: {
+              ...NEUTRAL_ADJUSTMENTS,
+              exposure: opts.exposure ?? 0.5,
+              contrast: opts.contrast ?? 0.2,
+            },
+            masks: [],
+            geometry: null,
+          },
+        }),
+      ],
+      { type: "application/json" },
+    ),
+    "preset.json",
+  );
+  form.append("preview", new Blob([TINY_JPEG_BYTES], { type: "image/jpeg" }), "preview.jpg");
+  const res = await fetch(`${API_BASE}/marketplace/presets`, {
     method: "POST",
-    body: JSON.stringify({
-      name: opts.name,
-      adjustments: {
-        ...NEUTRAL_ADJUSTMENTS,
-        exposure: opts.exposure ?? 0.5,
-        contrast: opts.contrast ?? 0.2,
-      },
-      masks: [],
-      visibility: "public",
-      genre: opts.genre,
-      description: opts.description,
-      previewImageId: image.id,
-    }),
+    headers: { Authorization: `Bearer ${token}` },
+    body: form,
   });
-  return { presetId: preset.id, previewImageId: image.id };
+  if (!res.ok) {
+    throw new Error(`API POST /marketplace/presets: ${res.status} ${await res.text()}`);
+  }
+  const preset = (await res.json()) as { id: string };
+  return { presetId: preset.id };
 }
 
 export async function setHandle(token: string, handle: string): Promise<void> {

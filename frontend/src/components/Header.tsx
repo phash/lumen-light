@@ -6,7 +6,6 @@ import { clearOfflineCaches } from "../auth/clearCaches";
 import { useIsAdmin } from "../auth/useIsAdmin";
 import { CONTENT, type HeaderContent } from "../i18n/content";
 import { isEnPath } from "../i18n/locale";
-import FeedbackDialog from "./FeedbackDialog";
 
 function navLinks(
   h: HeaderContent,
@@ -16,9 +15,8 @@ function navLinks(
   const base = [
     // Start fuehrt auf die Landing der aktiven Sprache.
     { to: isEn ? "/en" : "/", label: h.nav.start },
-    { to: "/editor", label: h.nav.editor },
-    { to: "/library", label: h.nav.library },
     { to: "/marketplace", label: h.nav.marketplace },
+    { to: "/download", label: h.nav.download },
     { to: "/account", label: h.nav.account },
   ];
   return isAdmin ? [...base, { to: "/admin", label: h.nav.admin }] : base;
@@ -69,10 +67,6 @@ export default function Header() {
   const isEnActive = isEnPath(useLocation().pathname);
   const h = CONTENT[isEnActive ? "en" : "de"].header;
   const [mobileOpen, setMobileOpen] = useState(false);
-  const [feedbackOpen, setFeedbackOpen] = useState(false);
-  // Wird bei jedem Open inkrementiert — gibt dem Dialog einen neuen Key,
-  // sodass interner State (Nachricht, Honeypot, Kind) frisch ist.
-  const [feedbackOpenCount, setFeedbackOpenCount] = useState(0);
   const links = navLinks(h, isEnActive, isAdmin);
 
   const onLogin = () => {
@@ -151,18 +145,6 @@ export default function Header() {
               </span>
               <button
                 type="button"
-                onClick={() => {
-                  setFeedbackOpenCount((c) => c + 1);
-                  setFeedbackOpen(true);
-                }}
-                data-testid="header-feedback"
-                className="text-stone-400 hover:text-amber-200"
-                aria-label={h.feedbackLabel}
-              >
-                {h.feedback}
-              </button>
-              <button
-                type="button"
                 onClick={onLogout}
                 className="text-stone-400 hover:text-amber-200"
               >
@@ -181,12 +163,6 @@ export default function Header() {
           )}
         </div>
       </nav>
-
-      <FeedbackDialog
-        key={feedbackOpenCount}
-        open={feedbackOpen}
-        onClose={() => setFeedbackOpen(false)}
-      />
 
       {/* Mobile-Drawer */}
       {mobileOpen && (
@@ -225,18 +201,6 @@ export default function Header() {
               <span className="py-1 text-xs text-stone-400">
                 {auth.user?.profile.email ?? auth.user?.profile.preferred_username}
               </span>
-              <button
-                type="button"
-                onClick={() => {
-                  setMobileOpen(false);
-                  setFeedbackOpenCount((c) => c + 1);
-                  setFeedbackOpen(true);
-                }}
-                data-testid="header-mobile-feedback"
-                className="text-left py-1.5 text-stone-400 hover:text-amber-200"
-              >
-                {h.feedback}
-              </button>
               <button
                 type="button"
                 onClick={() => {

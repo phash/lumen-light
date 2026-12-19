@@ -7,6 +7,7 @@
 #   - Rollback: Schema-Downgrade mit dem NOCH aktuellen Image, also vor
 #     git checkout (das alte Image kennt die neuere Revision nicht)
 #   - Alembic-Dateiname = Revision-ID (darauf baut das Rollback-Rezept)
+#   - deployment/runbook-n9.md: Schritte 1-8, -p lumen, Volumes nur nach Freigabe
 #   bash deployment/tests/test-runbook.sh
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -28,6 +29,37 @@ eq "docker-compose.prod.yml: top-level name: lumen" "$(grep -c '^name: lumen$' "
 # --- Runbook: Prod-compose immer mit -p lumen ---
 BAD="$(grep -n 'docker compose' "$RB" | grep -v 'docker-compose.dev.yml' | grep -v -- '-p lumen' || true)"
 eq "Runbook: jeder docker-compose-Aufruf mit -p lumen" "$BAD" ""
+
+# --- Runbook N9 (deployment/runbook-n9.md): Schritte laut Plan Task 5 ---
+RB9="$ROOT/deployment/runbook-n9.md"
+if [ -f "$RB9" ]; then
+  BAD9="$(grep -n 'docker compose' "$RB9" | grep -v -- '-p lumen' || true)"
+  eq "Runbook N9: jeder docker-compose-Aufruf mit -p lumen" "$BAD9" ""
+  HEADS="$(grep -E '^## [0-9]+\. ' "$RB9" | sed -E 's/^## ([0-9]+)\. .*/\1/' | paste -sd ' ' -)"
+  eq "Runbook N9: Schritte 1-8 in Reihenfolge" "$HEADS" "1 2 3 4 5 6 7 8"
+  RES9="$(python3 - "$RB9" <<'PY'
+import re, sys
+t = open(sys.argv[1], encoding="utf-8").read()
+steps = dict(re.findall(r"^## (\d+)\. (.*?)(?=^## |\Z)", t, re.S | re.M))
+need = {
+    "1": ["backup.sh"],
+    "3": ["017_desktop_split"],
+    "4": ["/srv/lumen/releases", "install -d"],
+    "5": ["default-roles-lumen", "kc_ensure_offline_rule", "lumen-desktop", "Dev"],
+    "6": ["docker stop lumen-garage"],
+    "7": ["Freigabe", "docker volume rm"],
+    "8": ["check-live-headers.sh"],
+}
+bad = [f"{k}:{w}" for k, ws in need.items() for w in ws if w not in steps.get(k, "")]
+# Volumes loeschen nur in Schritt 7 (nach Freigabe).
+bad += [f"volume rm in {k}" for k, v in steps.items() if k != "7" and "docker volume rm" in v]
+print(" ".join(bad) or "ok")
+PY
+)"
+  eq "Runbook N9: Inhalt je Schritt, Volumes nur nach Freigabe" "$RES9" ok
+else
+  eq "Runbook N9 vorhanden" "fehlt" "deployment/runbook-n9.md"
+fi
 
 # --- Rollback-Abschnitt: Downgrade vor checkout ---
 RES="$(python3 - "$RB" <<'PY'

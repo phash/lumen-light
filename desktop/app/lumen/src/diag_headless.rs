@@ -459,6 +459,7 @@ fn messen(diag: &LibraryDiag, main_start: Instant) -> Result<LibraryDiagJson, St
         thumbs: Some(thumbs),
         export: None,
         loupe_open: None,
+        net: None,
     };
     let cc = off.creation_context();
     let app = LumenApp::new(&cc, deps);

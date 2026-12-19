@@ -25,6 +25,10 @@
 # --selftest-catalog (selftest.ps1 -Catalog).
 # N7 (Task 17): Testbinaries fuer Lupe, Vergleich, Presets und Batch sind Pflicht;
 # der Katalog-Selbsttest prueft loupe_tile_hash, presets_default und batch_applied.
+# N9 (Task 15): Testbinaries von lumen-net (alle Pflicht ausser e2e_stack, der braucht den
+# echten Stack und laeuft nur ueber desktop/scripts/n9-e2e.sh) und die Marketplace-Tests der App.
+# Kein Test fasst den echten Schluesselbund an (Attrappe FakeSlot); unter Windows wird der
+# Credential-Manager-Pfad (keyring windows-native) nur gebaut.
 set -euo pipefail
 
 TARGET=x86_64-pc-windows-msvc
@@ -75,12 +79,12 @@ if ! grep -q CF_INSTRUMENTED <<<"$load_config"; then
     exit 1
 fi
 
-echo "== Testbinaries lumen-raw + lumen-gpu + lumen-core + lumen-sidecar + lumen-catalog + lumen-export + lumen"
+echo "== Testbinaries lumen-raw + lumen-gpu + lumen-core + lumen-sidecar + lumen-catalog + lumen-export + lumen-net + lumen"
 # Erst in eine Datei, damit ein Build-Fehler das Skript abbricht (set -e).
 JSON="$(mktemp)"
 trap 'rm -f "$JSON"' EXIT
 cargo xwin test --no-run --target "$TARGET" -p lumen-raw -p lumen-gpu -p lumen-core \
-    -p lumen-sidecar -p lumen-catalog -p lumen-export -p lumen --message-format=json >"$JSON"
+    -p lumen-sidecar -p lumen-catalog -p lumen-export -p lumen-net -p lumen --message-format=json >"$JSON"
 mapfile -t TEST_EXES < <(
     python3 -c '
 import json, sys
@@ -94,6 +98,9 @@ for line in sys.stdin:
         if m["target"]["kind"] == ["bin"]:
             continue
         crate = m["manifest_path"].replace("\\", "/").split("/")[-2]
+        # N9: nur gegen den echten Stack (n9-e2e.sh), unter Windows 0 ausgefuehrte Tests.
+        if crate == "lumen-net" and m["target"]["name"] == "e2e_stack":
+            continue
         print(crate + "_" + m["target"]["name"] + "\t" + m["executable"])
 ' <"$JSON"
 )
@@ -115,7 +122,8 @@ PFLICHT_TESTS=(lumen-gpu_variants lumen-gpu_masks_stage lumen-gpu_mask_coeffs lu
     lumen-gpu_zoom_tile lumen-gpu_sharpness lumen-gpu_sharpness_overlay
     lumen-catalog_presets lumen-catalog_batch lumen-catalog_edits
     lumen_loupe lumen_loupe_prefetch lumen_loupe_zoom lumen_loupe_sharpness lumen_compare
-    lumen_preset_dialog lumen_preset_yaml lumen_batch_apply lumen_suggestion lumen_editor_loupe_1to1)
+    lumen_preset_dialog lumen_preset_yaml lumen_batch_apply lumen_suggestion lumen_editor_loupe_1to1
+    lumen_marketplace_ui lumen_marketplace_account lumen_marketplace_publish)
 # N7: batch_vectors.json (lumen-catalog) ist per include_str! eingebettet, keine Kopie.
 # N6: jede Testdatei von lumen-catalog ist Pflicht (Volumes, Kartenerkennung,
 # Watcher, XMP und Kamera-Import laufen unter Windows anders als unter Linux).
@@ -126,6 +134,13 @@ done
 # Kollisionen und Rechte laufen unter Windows anders).
 for f in crates/lumen-export/tests/*.rs; do
     PFLICHT_TESTS+=("lumen-export_$(basename "$f" .rs)")
+done
+# N9: jede Testdatei von lumen-net ausser e2e_stack ist Pflicht (Loopback-Empfaenger,
+# Zeitlimits und Browser-Start laufen unter Windows anders), dazu die Unit-Tests der Crate.
+PFLICHT_TESTS+=(lumen-net_lumen_net)
+for f in crates/lumen-net/tests/*.rs; do
+    [ "$(basename "$f" .rs)" = e2e_stack ] && continue
+    PFLICHT_TESTS+=("lumen-net_$(basename "$f" .rs)")
 done
 for t in "${PFLICHT_TESTS[@]}"; do
     da=0
@@ -189,7 +204,7 @@ for f in "${SAMPLES[@]}"; do
     cp -L "$FIX/raw-samples/$f" "$SHARE/repo/tests-fixtures/raw-samples/"
 done
 # lumen-core liest seine Beilagen zur Laufzeit ueber repo_root()
-# (tests/common/mod.rs); edit-groups.json und lensfun/profiles.json sind per
+# (tests/common/mod.rs); edit-groups.json und lensfun-profiles.json sind per
 # include_str! eingebettet und muessen nicht mit.
 cp -r crates/lumen-core/tests/fixtures "$SHARE/repo/desktop/crates/lumen-core/tests/"
 # insta sucht Snapshots unter INSTA_WORKSPACE_ROOT (= repo\desktop) + file!().

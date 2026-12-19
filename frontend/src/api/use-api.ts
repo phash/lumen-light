@@ -23,10 +23,9 @@ function makeAuthBox(initial: AuthContextProps): AuthBox {
 
 /**
  * Ein ApiClient pro angemeldetem Benutzer. Ein stiller Token-Renew liefert
- * ein neues User-Objekt, darf aber KEINEN neuen Client erzeugen: der Client
- * haelt die Edit-Revisionen pro Bild (sonst naechster PUT mit revision=0 ->
- * 409 und die letzte Aenderung geht verloren) und [api]-Effekte wuerden neu
- * laden. Das Token kommt daher ueber eine Box mit dem aktuellen Auth-Stand,
+ * ein neues User-Objekt, darf aber KEINEN neuen Client erzeugen: [api]-Effekte
+ * wuerden sonst neu laden. Das Token kommt daher ueber eine Box mit dem
+ * aktuellen Auth-Stand,
  * der Client wechselt nur mit dem `sub` (Ab-/Anmelden, Benutzerwechsel).
  */
 export function useApi(): ApiClient {

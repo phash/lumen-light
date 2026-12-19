@@ -1,6 +1,6 @@
 //! Schritt-Gruppen fuer Bearbeitungs-Profile (Port von
 //! `frontend/src/editor/profileGroups.ts`). Single Source bleibt
-//! `backend/schemas/edit-groups.json` (Builder-Ruling 1), hier per
+//! `schemas/edit-groups.json` (Builder-Ruling 1), hier per
 //! `include_str!` eingebunden.
 
 use std::collections::BTreeSet;
@@ -13,7 +13,7 @@ use crate::edit_state::ImageEditState;
 
 static EDIT_GROUPS_JSON: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../../backend/schemas/edit-groups.json"
+    "/../../../schemas/edit-groups.json"
 ));
 
 /// Gruppen-Schluessel in JSON-Reihenfolge (= UI-Reihenfolge, `Ord` folgt ihr).
@@ -176,7 +176,7 @@ pub struct EditGroup {
 
 static GROUPS: LazyLock<Vec<EditGroup>> = LazyLock::new(|| {
     serde_json::from_str(EDIT_GROUPS_JSON)
-        .unwrap_or_else(|e| panic!("backend/schemas/edit-groups.json ungueltig: {e}"))
+        .unwrap_or_else(|e| panic!("schemas/edit-groups.json ungueltig: {e}"))
 });
 
 /// `GROUPS`: die 8 Gruppen in JSON-Reihenfolge.

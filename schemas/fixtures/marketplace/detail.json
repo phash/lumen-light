@@ -1,0 +1,19 @@
+{
+  "id": "3f2b8c1e-5a47-4d0e-9b6a-7c1d2e4f8a90",
+  "name": "Macro Frisch",
+  "genre": "nature",
+  "description": "Kraeftige Details mit leichtem Verlauf von oben.",
+  "author": {
+    "displayName": "Manuel"
+  },
+  "publishedAt": "2026-12-01T10:30:00Z",
+  "downloads": 42,
+  "schemaVersion": 1,
+  "groups": [
+    "tone",
+    "color",
+    "detail",
+    "masks"
+  ],
+  "previewUrl": "/api/v1/marketplace/presets/3f2b8c1e-5a47-4d0e-9b6a-7c1d2e4f8a90/preview.jpg?v=0123456789abcdef"
+}

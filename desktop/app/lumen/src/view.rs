@@ -1,4 +1,5 @@
-//! Hauptansicht (Spec N6 „Bibliothek: Aufbau“): Bibliothek oder Editor.
+//! Hauptansicht (Spec N6 „Bibliothek: Aufbau“): Bibliothek, Editor oder
+//! (N9) Marketplace.
 //! Umschalter oben (`view-library`/`view-editor`, Rolle Tab); der Editor
 //! bleibt beim Wechsel zur Bibliothek geladen (Sitzung bleibt, Autosave
 //! flusht, `LumenApp::set_view`). Startansicht Bibliothek, mit Pfad auf der
@@ -11,6 +12,8 @@ pub enum View {
     #[default]
     Library,
     Editor,
+    /// N9: Marketplace-Bereich; nur globale Tasten.
+    Marketplace,
 }
 
 impl View {
@@ -19,6 +22,7 @@ impl View {
         match self {
             View::Library => Scope::Library,
             View::Editor => Scope::Editor,
+            View::Marketplace => Scope::Global,
         }
     }
 }

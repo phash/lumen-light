@@ -53,7 +53,7 @@ async def has_auto_hidden_preset(db: AsyncSession, user_id: UUID) -> bool:
             select(Preset.id)
             .where(
                 Preset.user_id == user_id,
-                Preset.visibility != "public",
+                Preset.status == "hidden",
                 Preset.report_count >= REPORT_AUTOHIDE_THRESHOLD,
             )
             .limit(1)
@@ -74,13 +74,13 @@ async def may_publish(db: AsyncSession, user: User) -> bool:
 def is_auto_hidden(preset: Preset) -> bool:
     """Preset ist wegen Meldungen versteckt (Moderation steht aus)."""
     return (
-        preset.visibility != "public"
+        preset.status == "hidden"
         and preset.report_count >= REPORT_AUTOHIDE_THRESHOLD
     )
 
 
 async def pin_publish_block(db: AsyncSession, user_id: UUID) -> None:
-    """Vor dem Loeschen eines auto-versteckten Presets: dessen Meldungen
+    """Vor dem Zurueckziehen eines auto-versteckten Presets: dessen Meldungen
     kann kein Admin mehr verwerfen, also wird die laufende Sperre zur
     Untergrenze (publish_block_floor), die clear-reports anderer Presets
     nicht unterschreitet."""

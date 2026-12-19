@@ -1,17 +1,14 @@
-"""CLI-Entry fuer den Janitor (Upload-Cleanup, Purges, Retention, KC-Loeschungen).
+"""CLI-Entry fuer den Janitor (Retention, KC-Loeschungen).
 
 Aufruf via Cron im Production-Stack:
 
     docker compose -f docker-compose.prod.yml exec -T api \
-        python -m scripts.janitor [TTL_MINUTES]
+        python -m scripts.janitor
 
-Liest dieselben DB- und S3-Settings wie die FastAPI-App. Jeder Schritt
-laeuft isoliert in eigener Session: ein Crash in einem Schritt (z.B.
+Liest dieselben DB-Settings wie die FastAPI-App. Jeder Schritt laeuft
+isoliert in eigener Session: ein Crash in einem Schritt (z.B.
 DB-Konflikt) bricht die uebrigen nicht ab, landet aber unter "errors" in
-der JSON-Statistik und fuehrt zu Exit-Code 1 (Cron-Alerting). Reine
-S3-Fehler innerhalb eines Schritts sind best effort (Zaehler, Exit 0) —
-der naechste Lauf versucht es wieder. TTL_MINUTES wird auf mindestens
-Policy-Gueltigkeit + Puffer angehoben.
+der JSON-Statistik und fuehrt zu Exit-Code 1 (Cron-Alerting).
 
 Parallel-Laeufe (Cron + Probelauf in deploy.sh, zweiter Host, haengender
 Lauf nach Host-Timeout) verhindert ein Postgres-Advisory-Lock auf
@@ -26,23 +23,13 @@ import asyncio
 import json
 import sys
 from collections.abc import Awaitable, Callable
-from datetime import timedelta
 from typing import Any
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from app.database import AsyncSessionLocal, engine
-from app.janitor import (
-    pending_ttl,
-    prune_pending_uploads,
-    prune_retention,
-    retry_keycloak_deletions,
-    retry_storage_purges,
-    sweep_orphan_derivatives,
-    sweep_stale_staging,
-)
-from app.storage import StorageService, get_storage
+from app.janitor import prune_retention, retry_keycloak_deletions
 
 
 # Fester Schluessel fuer pg_try_advisory_lock (bigint), nur vom Janitor genutzt.
@@ -51,44 +38,15 @@ JANITOR_LOCK_KEY = 0x4C756D656E4A6E  # "LumenJn"
 EX_SKIPPED = 75
 
 
-Step = Callable[[AsyncSession, StorageService], Awaitable[dict[str, Any] | None]]
+Step = Callable[[AsyncSession], Awaitable[dict[str, Any] | None]]
 
 
-def _steps(ttl_minutes: int) -> list[tuple[str, Step]]:
-    async def pending(db: AsyncSession, storage: StorageService) -> dict[str, Any]:
-        r = await prune_pending_uploads(db, storage, ttl=timedelta(minutes=ttl_minutes))
-        return {
-            "candidates": r.candidates,
-            "storageDeleted": r.storage_deleted,
-            "storageErrors": r.storage_errors,
-            "dbDeleted": r.db_deleted,
-        }
-
-    async def staging(db: AsyncSession, storage: StorageService) -> dict[str, Any]:
-        r = await sweep_stale_staging(db, storage)
-        return {"stagingDeleted": r.deleted, "stagingErrors": r.errors}
-
-    async def orphans(db: AsyncSession, storage: StorageService) -> dict[str, Any]:
-        r = await sweep_orphan_derivatives(db, storage)
-        return {"orphansDeleted": r.deleted, "orphanErrors": r.errors}
-
-    async def purges(db: AsyncSession, storage: StorageService) -> dict[str, Any]:
-        r = await retry_storage_purges(db, storage)
-        return {
-            "purgeCandidates": r.candidates,
-            "purged": r.purged,
-            "purgeErrors": r.errors,
-        }
-
-    async def retention(db: AsyncSession, _storage: StorageService) -> dict[str, Any]:
+def _steps() -> list[tuple[str, Step]]:
+    async def retention(db: AsyncSession) -> dict[str, Any]:
         r = await prune_retention(db)
-        return {
-            "feedbackDeleted": r.feedback_deleted,
-            "reportsDeleted": r.reports_deleted,
-            "appliesDeleted": r.applies_deleted,
-        }
+        return {"reportsDeleted": r.reports_deleted}
 
-    async def keycloak(db: AsyncSession, _storage: StorageService) -> dict[str, Any]:
+    async def keycloak(db: AsyncSession) -> dict[str, Any]:
         r = await retry_keycloak_deletions(db)
         return {
             "keycloakConfigured": r.configured,
@@ -99,23 +57,18 @@ def _steps(ttl_minutes: int) -> list[tuple[str, Step]]:
         }
 
     return [
-        ("pending", pending),
-        ("staging", staging),
-        ("orphans", orphans),
-        ("purges", purges),
         ("retention", retention),
         ("keycloak", keycloak),
     ]
 
 
-async def _run(ttl_minutes: int) -> int:
-    storage = get_storage()
-    stats: dict[str, Any] = {"ttlMinutes": ttl_minutes}
+async def _run() -> int:
+    stats: dict[str, Any] = {}
     errors: dict[str, str] = {}
-    for name, step in _steps(ttl_minutes):
+    for name, step in _steps():
         async with AsyncSessionLocal() as db:
             try:
-                result = await step(db, storage)
+                result = await step(db)
             except Exception as exc:  # noqa: BLE001 — Schritt isolieren
                 errors[name] = f"{type(exc).__name__}: {exc}"[:500]
                 try:
@@ -130,7 +83,7 @@ async def _run(ttl_minutes: int) -> int:
     return 1 if errors else 0
 
 
-async def _run_locked(ttl_minutes: int, eng: AsyncEngine | None = None) -> int:
+async def _run_locked(eng: AsyncEngine | None = None) -> int:
     """_run unter dem Advisory-Lock; gehaltener Lock = EX_SKIPPED ohne Arbeit.
 
     Eigene Verbindung fuer den Lock, die Schritte nutzen ihre Sessions aus
@@ -146,10 +99,10 @@ async def _run_locked(ttl_minutes: int, eng: AsyncEngine | None = None) -> int:
         ).scalar_one()
         await conn.commit()
         if not got:
-            print(json.dumps({"ttlMinutes": ttl_minutes, "skipped": "lock", "errors": {}}))
+            print(json.dumps({"skipped": "lock", "errors": {}}))
             return EX_SKIPPED
         try:
-            return await _run(ttl_minutes)
+            return await _run()
         finally:
             await conn.execute(
                 text("SELECT pg_advisory_unlock(:k)"), {"k": JANITOR_LOCK_KEY}
@@ -157,19 +110,17 @@ async def _run_locked(ttl_minutes: int, eng: AsyncEngine | None = None) -> int:
             await conn.commit()
 
 
-async def _main(ttl_minutes: int) -> int:
+async def _main() -> int:
     try:
-        return await _run_locked(ttl_minutes)
+        return await _run_locked()
     finally:
         await engine.dispose()
 
 
 def main() -> int:
-    min_minutes = int(pending_ttl().total_seconds() // 60)
-    ttl_minutes = min_minutes
-    if len(sys.argv) > 1:
-        ttl_minutes = max(min_minutes, int(sys.argv[1]))
-    return asyncio.run(_main(ttl_minutes))
+    # Frueheres Argument TTL_MINUTES (Upload-Cleanup) wird ignoriert, damit
+    # alte Cron-Zeilen weiterlaufen.
+    return asyncio.run(_main())
 
 
 if __name__ == "__main__":

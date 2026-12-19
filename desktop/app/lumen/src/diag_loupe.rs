@@ -175,6 +175,7 @@ pub(crate) fn headless_app(
         thumbs: Some(thumbs),
         export: None,
         loupe_open: None,
+        net: None,
     };
     let cc = off.creation_context();
     LumenApp::new(&cc, deps)

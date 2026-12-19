@@ -40,6 +40,9 @@ async def test_profil_aenderung_waehrend_publish_sperre_ist_verboten(
     )
     assert r.status_code == 403, r.text
     assert "Profil" in r.json()["detail"]
+    # Final-Review N9 (web#4): seit N9 heisst "zurueckgezogen" freiwillig.
+    assert "wegen Meldungen ausgeblendet" in r.json()["detail"]
+    assert "zurückgezogen" not in r.json()["detail"]
 
     r = await client.patch(
         "/api/v1/auth/me/profile", headers=user_a["headers"], json={"bio": "Spam-Link"}
@@ -138,3 +141,35 @@ async def test_laufende_kc_loeschung_behaelt_den_warte_hinweis(
     relogin = await client.get("/api/v1/auth/me", headers=user_a["headers"])
     assert relogin.status_code == 403, relogin.text
     assert "später erneut" in relogin.json()["detail"]
+
+
+# ---------- Final-Review N9: Handle-Regel im Fehlerformat der App ----------
+
+
+async def test_ungueltiger_handle_liefert_code_invalid_handle(client, user_a):
+    for handle in ("jo", "Manuel", "max mueller", "m\u00fcller", "a" * 41):
+        r = await client.patch(
+            "/api/v1/auth/me/profile", headers=user_a["headers"], json={"handle": handle}
+        )
+        assert r.status_code == 422, r.text
+        detail = r.json()["detail"]
+        assert detail["code"] == "invalid_handle", r.text
+        assert "3–40 Zeichen" in detail["message"]
+
+
+async def test_zu_lange_bio_liefert_code_invalid_bio(client, user_a):
+    r = await client.patch(
+        "/api/v1/auth/me/profile", headers=user_a["headers"], json={"bio": "x" * 281}
+    )
+    assert r.status_code == 422, r.text
+    assert r.json()["detail"]["code"] == "invalid_bio"
+
+
+async def test_andere_routen_behalten_validierungsliste(client, user_a):
+    r = await client.post(
+        "/api/v1/marketplace/presets/00000000-0000-4000-8000-000000000000/report",
+        headers=user_a["headers"],
+        json={"reason": ""},
+    )
+    assert r.status_code == 422, r.text
+    assert isinstance(r.json()["detail"], list)

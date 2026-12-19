@@ -11,7 +11,7 @@ use lumen::ui::{self, HistoryAvail, Menu, MenuModel};
 use lumen_core::editor::keys::{Overlay, cmd};
 
 /// Alle `cmd`-Konstanten (lumen-core, Builder-Ruling 6).
-const ALLE: [&str; 40] = [
+const ALLE: [&str; 43] = [
     cmd::ESCAPE,
     cmd::EDIT_RESET_ALL,
     cmd::VIEW_BYPASS_ON,
@@ -45,6 +45,10 @@ const ALLE: [&str; 40] = [
     // N6 (Plan N6 Task 11): Ansichtswechsel, Taste G.
     cmd::VIEW_LIBRARY,
     cmd::VIEW_EDITOR,
+    cmd::VIEW_MARKETPLACE,
+    // N9 Task 13: Konto-Leiste.
+    cmd::ACCOUNT_LOGIN,
+    cmd::ACCOUNT_LOGOUT,
     // N6 Task 15: „Datei → Ordner hinzufügen …“.
     cmd::IMPORT_ADD_FOLDER,
     // N6 Task 17: „Datei → Von Karte importieren …“.
@@ -447,6 +451,8 @@ fn menue_pfade() {
             cmd::VIEW_LOUPE_1TO1,
             cmd::VIEW_LIBRARY,
             cmd::VIEW_EDITOR,
+            // N9 Task 12: „Ansicht → Zum Marketplace“.
+            cmd::VIEW_MARKETPLACE,
             // N7 Task 4: „Ansicht → Lupe“.
             cmd::LIBRARY_LOUPE_OPEN,
             // N7 Task 7c: „Ansicht → Schärfe-Anzeige“ (Radio).
@@ -526,7 +532,12 @@ fn menue_pfade() {
         titel(cmd::LIBRARY_AUTO_ADVANCE),
         "Nach Bewertung automatisch weiter"
     );
-    assert_eq!(im_menue, 33);
+    // N9 Task 12: „Ansicht → Zum Marketplace“.
+    assert_eq!(titel(cmd::VIEW_MARKETPLACE), "Zum Marketplace");
+    // N9 Task 13: Konto-Leiste (in keinem Menue).
+    assert_eq!(titel(cmd::ACCOUNT_LOGIN), "Anmelden");
+    assert_eq!(titel(cmd::ACCOUNT_LOGOUT), "Abmelden");
+    assert_eq!(im_menue, 34);
 }
 
 #[test]
@@ -605,8 +616,8 @@ fn menue_folgt_dem_bus() {
                 gesamt += 1;
             }
         }
-        assert_eq!(gesamt, 33);
-        assert_eq!(erwartet.len(), 31);
+        assert_eq!(gesamt, 34);
+        assert_eq!(erwartet.len(), 32);
         // Gezeichnet: genau diese Eintraege mit dieser Freischaltung.
         let mut harness = common::harness_ui(|ui| {
             for m in Menu::ALL {

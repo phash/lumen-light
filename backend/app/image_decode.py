@@ -389,19 +389,12 @@ def render(
     formats: tuple[str, ...],
     max_edge: int,
     max_pixels: int,
-    small_edge: int = 0,
 ) -> list[bytes]:
-    """mode "preview": [JPEG max_edge]; mode "thumbs": [JPEG small_edge,
-    JPEG max_edge] — einmal dekodieren, die kleine Groesse aus der grossen
-    ableiten. Kleine Quellen werden nicht hochskaliert."""
-    large = decode_clean(data, formats, max_edge, max_pixels)
-    if mode == "preview":
-        return [encode_jpeg(large)]
-    if mode == "thumbs":
-        small = large.copy()
-        small.thumbnail((small_edge, small_edge), PILImage.Resampling.LANCZOS)
-        return [encode_jpeg(small), encode_jpeg(large)]
-    raise DecodeRejected(f"Unbekannter Modus {mode!r}.")
+    """mode "preview": [JPEG max_edge] (einziger Modus seit N9). Kleine
+    Quellen werden nicht hochskaliert."""
+    if mode != "preview":
+        raise DecodeRejected(f"Unbekannter Modus {mode!r}.")
+    return [encode_jpeg(decode_clean(data, formats, max_edge, max_pixels))]
 
 
 def _isolate_network() -> bool:
@@ -454,7 +447,6 @@ def main() -> int:
             tuple(str(f) for f in header["formats"]),
             int(header["maxEdge"]),
             int(header["maxPixels"]),
-            int(header.get("smallEdge", 0)),
         )
     except DecodeRejected as exc:
         sys.stderr.write(str(exc)[:500])

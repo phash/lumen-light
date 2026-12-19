@@ -99,18 +99,22 @@ Das `adjustments`-Feld speichert genau die Werte, die als Shader-Uniforms gesetz
 }
 ```
 
-**Wichtig:** Ablegen unter `backend/schemas/adjustments.schema.json` und in BEIDEN Welten konsumieren:
-- Backend: Pydantic-Modell wird daraus generiert (siehe `backend/app/schemas.py`)
-- Frontend: TypeScript-Typen werden daraus generiert (`json-schema-to-typescript`)
+**Wichtig:** Single Source ist `schemas/adjustments.schema.json` an der Repo-Wurzel (seit N9):
+- Desktop: `lumen-core` prueft seine Regler per Schema-Sync-Test gegen die Datei.
+- Backend: Pydantic-Modelle in `backend/app/schemas.py` (Validierung der Marketplace-Presets), Testabgleich
+  gegen dieselbe Datei.
+- Das Web-Frontend hat seit N9 keinen Editor mehr und generiert keine Typen daraus.
 
-So bleiben Slider-Definitionen, Shader-Uniforms und DB-Validierung synchron.
+So bleiben Regler-Definitionen, Shader-Konstanten und Server-Validierung synchron.
 
 ## Schema-Evolution
 
 Wenn neue Adjustments dazukommen (z.B. `clarity`, `dehaze`, `sharpening`), läuft der Workflow so:
 
 1. Schema-Datei erweitern (`adjustments.schema.json`)
-2. Pydantic + TS-Typen neu generieren
+2. `lumen-core`-Typen (Desktop) und Pydantic-Modelle (`backend/app/schemas.py`) von Hand nachziehen; die
+   Sync-Tests `lumen-core/tests/schema_sync.rs` und `backend/tests/test_schema_sync.py` pruefen den Gleichstand
+   (seit N9 keine TS-Typen mehr)
 3. **Migration:** kein DDL nötig (JSONB ist schemafrei). Aber Daten-Migration:
    ```python
    # alembic/versions/00X_add_clarity.py

@@ -19,6 +19,7 @@ lumen-core = { path = "crates/lumen-core" }
 lumen-sidecar = { path = "crates/lumen-sidecar" }
 lumen-catalog = { path = "crates/lumen-catalog" }
 lumen-export = { path = "crates/lumen-export" }
+lumen-net = { path = "crates/lumen-net" }
 thiserror = "=2.0.21"
 libc = "=0.2.191"
 memmap2 = "=0.9.12"
@@ -28,7 +29,7 @@ image = { version = "=0.25.10", default-features = false, features = ["jpeg", "p
 tiff = { version = "=0.11.3", default-features = false, features = ["deflate"] }
 # EXIF fuer JPEG/TIFF/PNG (Ruling 11).
 kamadak-exif = "=0.6.2"
-serde_json = { version = "=1.0.154", features = ["float_roundtrip"] }
+serde_json = { version = "=1.0.157", features = ["float_roundtrip"] }
 cc = { version = "=1.12.0", features = ["parallel"] }
 bindgen = "=0.73.2"
 wgpu = "=30.0.2"
@@ -39,7 +40,7 @@ insta = { version = "=1.49.0", default-features = false }
 bytemuck = { version = "=1.25.2", features = ["derive"] }
 pollster = "=1.0.3"
 png = "=0.18.1"
-serde = { version = "=1.0.229", features = ["derive"] }
+serde = { version = "=1.0.230", features = ["derive"] }
 toml = "=1.2.3"
 semver = { version = "=1.0.28", features = ["serde"] }
 unicode-security = "=0.1.3"
@@ -87,6 +88,17 @@ notify = "=9.0.0"
 notify-debouncer-full = "=0.8.0"
 # N6 XMP (A17): Bewertung/Label lesen und schreiben, kein Adobe-SDK.
 quick-xml = "=0.42.0"
+# N9 lumen-net: HTTP ohne eigene TLS-Wahl von ureq (kein aws-lc-rs, keine webpki-roots wegen
+# CDLA-Lizenz, W12); rustls mit Provider ring, Wurzeln aus dem Betriebssystem ueber
+# rustls-platform-verifier (Windows: CryptoAPI, Linux: System-Zertifikate).
+ureq = { version = "=3.6.0", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+rustls = { version = "=0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+uuid = { version = "=1.29.3", default-features = false, features = ["std", "serde"] }
+# N9 lumen-net Anmelden (Task 10): Refresh-Token im OS-Schluesselbund. Linux Secret Service synchron
+# (dbus, System-libdbus), Sitzung verschluesselt mit RustCrypto; Windows Credential Manager nativ.
+keyring = { version = "=3.6.3", default-features = false, features = ["sync-secret-service", "crypto-rust", "windows-native"] }
+# Zufall fuer PKCE-Verifier, state und Multipart-Grenze (Betriebssystem-CSPRNG).
+getrandom = "=0.4.3"
 
 # Abhaengigkeiten auch im Debug-Profil optimiert bauen (Decode-Tests sonst traege).
 [profile.dev.package."*"]
