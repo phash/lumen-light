@@ -83,7 +83,7 @@ pub struct ExportJobId(pub u64);
 /// Stand fuer die Vorschau (Basis ohne Edit + Preset), nie der des Editors;
 /// `full` = volles Bild des Editors (ohne Kopie), sonst dekodiert der Thread
 /// `path` selbst. Kein Schreiben: weder Datei noch Begleitdatei noch Katalog.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct PreviewJob {
     pub path: PathBuf,
     pub state: ImageEditState,
@@ -170,7 +170,8 @@ pub trait ExportBackend: Send {
         let _ = roots;
     }
     /// N9 Task 14: Vorschaubild rendern und kodieren (vor wartenden
-    /// Stapeln, nach dem laufenden Stapel); Ergebnis per `poll_previews`.
+    /// Stapeln, in einem laufenden Stapel nach dem aktuellen Bild); Ergebnis
+    /// per `poll_previews`.
     fn start_preview(&self, job: PreviewJob) -> u64;
     fn poll_previews(&self) -> Vec<PreviewDone>;
 }
@@ -574,8 +575,6 @@ fn lauf(u: Umgebung, g: Arc<Geteilt>) {
                 }
                 if let Some((id, job)) = z.previews.pop_front() {
                     z.preview_current = Some(id);
-                    g.stop.store(false, Ordering::SeqCst);
-                    g.decode_cancel.store(false, Ordering::SeqCst);
                     break Arbeit::Vorschau(id, Box::new(job));
                 }
                 if let Some(s) = z.stapel.pop_front() {
@@ -596,13 +595,7 @@ fn lauf(u: Umgebung, g: Arc<Geteilt>) {
         };
         let (stapel, card_roots) = match arbeit {
             Arbeit::Vorschau(id, job) => {
-                let stop = || g.stop.load(Ordering::SeqCst);
-                let result = vorschau(&u, &g, &renderer, *job, &stop);
-                let mut z = g.sperre();
-                z.preview_current = None;
-                z.previews_done.push(PreviewDone { id, result });
-                drop(z);
-                (g.notify)();
+                vorschau_einzeln(&u, &g, &renderer, id, *job);
                 continue;
             }
             Arbeit::Stapel(s, roots) => (s, roots),
@@ -760,6 +753,9 @@ fn stapel_ausfuehren(
                     }
                 }
                 g.melden(fortschritt());
+                // Wartende Vorschaubilder (Task 14) zwischen zwei Bildern,
+                // nicht erst nach dem ganzen Stapel.
+                vorschauen_bedienen(u, g, renderer);
             }
             // Laufenden Decode beenden (Platte voll, Geraeteverlust); der
             // Decode-Thread sieht danach den geschlossenen Kanal.
@@ -986,6 +982,42 @@ fn bild_exportieren(
     )
 }
 
+/// Ein Vorschaubild ausfuehren und melden. Abbruch nur beim Beenden (ein
+/// Abbruch des Stapels trifft die Vorschau nicht).
+fn vorschau_einzeln(
+    u: &Umgebung,
+    g: &Geteilt,
+    renderer: &ExportRenderer,
+    id: u64,
+    job: PreviewJob,
+) {
+    let stop = || g.sperre().shutdown;
+    let result = vorschau(u, g, renderer, job, &stop);
+    let mut z = g.sperre();
+    z.preview_current = None;
+    z.previews_done.push(PreviewDone { id, result });
+    drop(z);
+    (g.notify)();
+}
+
+/// Alle wartenden Vorschaubilder ausfuehren (zwischen zwei Stapelbildern).
+fn vorschauen_bedienen(u: &Umgebung, g: &Geteilt, renderer: &ExportRenderer) {
+    loop {
+        let next = {
+            let mut z = g.sperre();
+            let n = z.previews.pop_front();
+            if let Some((id, _)) = &n {
+                z.preview_current = Some(*id);
+            }
+            n
+        };
+        match next {
+            Some((id, job)) => vorschau_einzeln(u, g, renderer, id, job),
+            None => break,
+        }
+    }
+}
+
 /// Vorschaubild fuers Veroeffentlichen (N9 Task 14): volles Bild des
 /// Editors oder eigener Decode, Rendern ueber denselben `ExportRenderer`
 /// (Hintergrund-Submits am `GpuScheduler`), dann Stufen-JPEG. Schreibt
@@ -1009,8 +1041,10 @@ fn vorschau(
             let src = RawSource::open_read(&job.path).map_err(|e| {
                 PreviewError::Failed(ExportError::Decode(e.to_string()).to_string())
             })?;
+            // Eigener Abbruch-Schalter: der Stapel darf diesen Decode nicht
+            // beenden (er kann zwischen zwei Stapelbildern laufen).
             let cx = TaskCx {
-                cancel: Arc::clone(&g.decode_cancel),
+                cancel: Arc::new(AtomicBool::new(false)),
                 max_threads: Some(u.budget.background_workers().max(1) as u32),
             };
             let (bild, _) = u

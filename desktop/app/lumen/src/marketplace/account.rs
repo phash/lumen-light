@@ -404,6 +404,7 @@ impl<T> MarketplaceState<T> {
                         self.notice = Some(Notice {
                             text: strings::REPORT_SENT.to_owned(),
                             error: false,
+                            preset: None,
                         });
                     }
                     Err(e) => {
@@ -424,6 +425,7 @@ impl<T> MarketplaceState<T> {
         self.notice = Some(Notice {
             text: error_text(e),
             error: true,
+            preset: None,
         });
     }
 
@@ -444,6 +446,7 @@ impl<T> MarketplaceState<T> {
             self.notice = Some(Notice {
                 text: n.to_string(),
                 error,
+                preset: None,
             });
         }
         match &self.account.state {
@@ -473,6 +476,7 @@ impl<T> MarketplaceState<T> {
         self.notice = Some(Notice {
             text: strings::MY_PUBLISHED_WITHDRAWN.to_owned(),
             error: false,
+            preset: None,
         });
         // Lokale `remote_id` am eigenen Preset loeschen (Spec „Zurückziehen“).
         if let Some(c) = catalog {
@@ -556,6 +560,7 @@ impl<T> MarketplaceState<T> {
                 self.notice = Some(Notice {
                     text: err.text().to_owned(),
                     error: true,
+                    preset: None,
                 });
             }
         }

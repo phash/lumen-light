@@ -432,6 +432,8 @@ const VEROEFFENTLICHEN: &[&str] = &[
     ids::PRESET_PUBLISH_NAME,
     ids::PRESET_PUBLISH_CANCEL,
     ids::PRESET_PUBLISH_ERROR,
+    // Review Fixrunde 1: `nach_senden_kein_abbrechen_und_esc_schliesst_nicht`.
+    ids::PRESET_PUBLISH_LOCKED,
     ids::PRESET_SELECTED_NAME,
     ids::MARKETPLACE_SHOW_IN_PRESETS,
 ];

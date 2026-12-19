@@ -83,6 +83,8 @@ pub struct PresetDialog {
     pub scroll_to_selected: bool,
     /// Offenes Formular „Veröffentlichen“.
     pub publish: Option<crate::marketplace::publish::PublishForm>,
+    /// `Publish` gesendet: Formular nicht mehr schliessbar (App setzt es).
+    pub publish_locked: bool,
 }
 
 impl PresetDialog {
@@ -104,6 +106,7 @@ impl PresetDialog {
             selected: None,
             scroll_to_selected: false,
             publish: None,
+            publish_locked: false,
         }
     }
 
@@ -132,7 +135,12 @@ impl PresetDialog {
 
     /// Schliesst Panel bzw. Bestaetigung (Esc); `true`, wenn etwas offen war.
     pub fn close_panel(&mut self) -> bool {
-        if self.publish.take().is_some() {
+        // Nach dem Senden laesst sich das Formular nicht schliessen (Esc
+        // verbraucht, nichts geht zu).
+        if self.publish.is_some() {
+            if !self.publish_locked {
+                self.publish = None;
+            }
             return true;
         }
         if self.apply.take().is_some() {

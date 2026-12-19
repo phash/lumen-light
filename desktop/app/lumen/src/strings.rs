@@ -1181,6 +1181,9 @@ ui_strings! {
     PRESET_PUBLISH_SENDING = "Wird veröffentlicht …";
     PRESET_PUBLISH_CANCEL = "Abbrechen";
     PRESET_PUBLISH_TOO_BIG = "Vorschaubild zu groß.";
+    PRESET_PUBLISH_LOCKED =
+        "Das Preset wird gerade veröffentlicht und lässt sich nicht mehr abbrechen.";
+    PRESET_PUBLISH_FAILED = "Veröffentlichen ging nicht. Bitte erneut versuchen.";
     PRESET_PUBLISHED_AT_PREFIX = "Veröffentlicht am ";
     PRESET_PUBLISHED_DONE = "Im Marketplace veröffentlicht.";
     PRESET_DELETE_PUBLIC_WARNING =

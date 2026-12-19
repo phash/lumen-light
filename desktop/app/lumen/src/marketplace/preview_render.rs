@@ -10,7 +10,7 @@ use lumen_core::edit_state::ImageEditState;
 use lumen_core::editor::defaults::batch_base_without_edit;
 use lumen_core::presets::{PresetBody, profile_state};
 use lumen_core::profile_groups::{GroupKey, GroupSet, merge_groups};
-use lumen_gpu::{ExportRenderer, Gpu, GpuError, NoiseModel};
+use lumen_gpu::{ExportRenderer, Gpu, NoiseModel};
 use lumen_raw::Rgb16Image;
 
 use crate::export_worker::PreviewError;
@@ -68,9 +68,6 @@ pub(crate) fn render_and_encode(
     let params = params_for_state(state, noise);
     let voll = renderer
         .render(gpu, bild, &params, stop, &mut |_, _| {})
-        .map_err(|e| match e {
-            GpuError::Cancelled => PreviewError::Failed(e.to_string()),
-            e => PreviewError::Failed(e.to_string()),
-        })?;
+        .map_err(|e| PreviewError::Failed(e.to_string()))?;
     lumen_export::encode_preview_under(&voll, limit).map_err(|_| PreviewError::TooBig)
 }

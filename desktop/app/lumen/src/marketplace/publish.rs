@@ -12,6 +12,8 @@ use egui::{Align, Button, ComboBox, Id, Label, Layout, RichText, Sense, TextEdit
 use lumen_catalog::PresetId;
 use lumen_net::wire::PublishRequest;
 
+use crate::export_worker::PreviewJob;
+
 use super::state::{GENRES, genre_label};
 use crate::ui::help::card_frame;
 use crate::ui::{a11y, ids};
@@ -62,6 +64,8 @@ pub struct FormView {
     pub too_old: bool,
     /// Ein Auftrag laeuft.
     pub sending: bool,
+    /// `Publish` ist gesendet: nicht mehr abbrechbar.
+    pub locked: bool,
 }
 
 /// Bedienung im Formular.
@@ -136,7 +140,7 @@ pub fn show(ctx: &egui::Context, f: &mut PublishForm, v: &FormView) -> Vec<FormA
                     if s.clicked() && an {
                         out.push(FormAction::Send);
                     }
-                    let c = ui.button(strings::PRESET_PUBLISH_CANCEL);
+                    let c = ui.add_enabled(!v.locked, Button::new(strings::PRESET_PUBLISH_CANCEL));
                     a11y::set_test_id(ui.ctx(), c.id, ids::PRESET_PUBLISH_CANCEL);
                     if c.clicked() {
                         out.push(FormAction::Cancel);
@@ -243,6 +247,18 @@ fn hinweise(ui: &mut Ui, f: &PublishForm, v: &FormView) {
         );
         a11y::set_test_id(ui.ctx(), r.id, ids::PRESET_PUBLISH_NO_IMAGE);
     }
+    if v.locked {
+        let r = ui.add(
+            Label::new(
+                RichText::new(strings::PRESET_PUBLISH_LOCKED)
+                    .small()
+                    .color(theme::STONE_400),
+            )
+            .wrap(),
+        );
+        a11y::set_test_id(ui.ctx(), r.id, ids::PRESET_PUBLISH_LOCKED);
+        a11y::set_live(ui.ctx(), r.id, egui::accesskit::Live::Polite);
+    }
     if let Some(e) = &f.error {
         let r = ui.add(Label::new(RichText::new(e).small().color(theme::RED_300)).wrap());
         a11y::set_test_id(ui.ctx(), r.id, ids::PRESET_PUBLISH_ERROR);
@@ -257,6 +273,8 @@ pub struct Publishing {
     pub request: PublishRequest,
     /// Offener Vorschau-Auftrag (`ExportBackend::start_preview`).
     pub preview: Option<u64>,
+    /// Vorschau wartet auf das Vollbild der Editor-Sitzung (Generation).
+    pub waiting: Option<(u64, PreviewJob)>,
     pub jpeg: Option<Vec<u8>>,
     /// Offenes `SetHandle`; `None` = nicht noetig oder erledigt.
     pub handle_req: Option<u64>,
@@ -267,6 +285,7 @@ impl Publishing {
     /// Alles bereit fuers Veroeffentlichen?
     pub fn ready(&self) -> bool {
         self.preview.is_none()
+            && self.waiting.is_none()
             && self.jpeg.is_some()
             && self.handle_req.is_none()
             && self.publish_req.is_none()

@@ -4686,6 +4686,7 @@ impl<R: Renderer> LumenApp<R> {
         }
         self.poll_export();
         self.poll_publish_previews();
+        self.tick_publish();
         self.tick_catalog_open(now);
         self.tick_loupe(ctx, now);
         self.note_edit(now);

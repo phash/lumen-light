@@ -451,6 +451,8 @@ test_ids! {
     PRESET_PUBLISH_CANCEL = "preset-publish-cancel";
     /// Desktop-ID: Fehler (Server-Text 1:1).
     PRESET_PUBLISH_ERROR = "preset-publish-error";
+    /// Desktop-ID: „Lässt sich nicht mehr abbrechen“ nach dem Senden.
+    PRESET_PUBLISH_LOCKED = "preset-publish-locked";
     /// Desktop-ID: Name des ausgewaehlten Presets im Fuss.
     PRESET_SELECTED_NAME = "preset-selected-name";
     /// M7.4: „In Presets anzeigen“ neben der Meldung nach dem Herunterladen.

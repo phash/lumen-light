@@ -65,6 +65,8 @@ pub enum Phase {
 pub struct Notice {
     pub text: String,
     pub error: bool,
+    /// M7.4: Meldung zum Herunterladen dieses Presets („In Presets anzeigen“).
+    pub preset: Option<PresetId>,
 }
 
 /// Was die Oberflaeche ausloest.
@@ -133,8 +135,6 @@ pub struct MarketplaceState<T> {
     actions: Vec<MktAction>,
     /// Zuletzt angelegtes bzw. schon vorhandenes Preset (M7.4 „waehlt es aus“).
     local_preset: Option<PresetId>,
-    /// Meldung, zu der „In Presets anzeigen“ gehoert (Text der Meldung).
-    local_notice: Option<String>,
     /// Konto (Task 13, `account.rs`).
     pub(super) account: Account,
     /// Nach dem Oeffnen einmal den Kontostand pruefen, sobald `Meta` ok ist.
@@ -165,7 +165,6 @@ impl<T> MarketplaceState<T> {
             visible: Vec::new(),
             actions: Vec::new(),
             local_preset: None,
-            local_notice: None,
             account: Account::default(),
             account_check: false,
             previews,
@@ -216,10 +215,17 @@ impl<T> MarketplaceState<T> {
     /// M7.4: Preset fuer „In Presets anzeigen“, solange die Meldung zum
     /// Herunterladen steht.
     pub fn show_in_presets(&self) -> Option<PresetId> {
-        let n = self.notice.as_ref()?;
-        (!n.error && self.local_notice.as_deref() == Some(n.text.as_str()))
-            .then_some(self.local_preset)
-            .flatten()
+        self.notice.as_ref().and_then(|n| n.preset)
+    }
+
+    /// Meldung von aussen (Task 14: Fehler eines Veroeffentlichens, dessen
+    /// Formular schon zu ist).
+    pub fn show_notice(&mut self, text: String, error: bool) {
+        self.notice = Some(Notice {
+            text,
+            error,
+            preset: None,
+        });
     }
     /// Laeuft ein Herunterladen (Netz oder Katalog)?
     pub fn downloading(&self) -> bool {
@@ -484,6 +490,7 @@ impl<T> MarketplaceState<T> {
                         self.notice = Some(Notice {
                             text: error_text(&e),
                             error: true,
+                            preset: None,
                         });
                     }
                     Err(e) => self.phase = Phase::Error(error_text(&e)),
@@ -510,6 +517,7 @@ impl<T> MarketplaceState<T> {
                         self.notice = Some(Notice {
                             text: error_text(&e),
                             error: true,
+                            preset: None,
                         });
                     }
                 }
@@ -544,6 +552,7 @@ impl<T> MarketplaceState<T> {
             self.notice = Some(Notice {
                 text: strings::MARKETPLACE_ADD_FAILED.to_owned(),
                 error: true,
+                preset: None,
             });
         }
     }
@@ -568,18 +577,26 @@ impl<T> MarketplaceState<T> {
                     text.push(' ');
                     text.push_str(strings::MARKETPLACE_NEWER);
                 }
-                Notice { text, error: false }
+                Notice {
+                    text,
+                    error: false,
+                    preset: Some(id),
+                }
             }
             Ok(AddOutcome::AlreadyPresent { id }) => {
                 self.local_preset = Some(id);
                 Notice {
                     text: strings::MARKETPLACE_ALREADY_PRESENT.to_owned(),
                     error: false,
+                    preset: Some(id),
                 }
             }
-            Err(text) => Notice { text, error: true },
+            Err(text) => Notice {
+                text,
+                error: true,
+                preset: None,
+            },
         };
-        self.local_notice = (!notice.error).then(|| notice.text.clone());
         self.notice = Some(notice);
         true
     }

@@ -44,6 +44,11 @@ impl<R: Renderer> LumenApp<R> {
             has_image: self.export.is_some() && self.stage() == Stage::Editable,
             too_old: self.marketplace.too_old(),
             sending: self.publish.running.is_some(),
+            locked: self
+                .publish
+                .running
+                .as_ref()
+                .is_some_and(|p| p.publish_req.is_some()),
         }
     }
 
@@ -75,9 +80,17 @@ impl<R: Renderer> LumenApp<R> {
         match e {
             NetEvent::Profile { request_id, result } if self.publish.probe == Some(request_id) => {
                 self.publish.probe = None;
-                // Stand kam vorher als `LoginState`.
-                if result.is_err() && !self.marketplace.account().logged_in() {
-                    self.marketplace.request_login();
+                // Stand kam vorher als `LoginState`. Anmelden nur, wenn
+                // wirklich abgemeldet; Netzfehler stehen im Formular.
+                let abgemeldet = matches!(
+                    self.marketplace.account().state(),
+                    lumen_net::AccountState::LoggedOut
+                );
+                match result {
+                    Err(NetError::NotLoggedIn) => self.marketplace.request_login(),
+                    Ok(_) if abgemeldet => self.marketplace.request_login(),
+                    Ok(_) => {}
+                    Err(e) => self.form_error(error_text(&e)),
                 }
                 None
             }
@@ -108,7 +121,7 @@ impl<R: Renderer> LumenApp<R> {
             {
                 match result {
                     Ok(s) => self.published(s),
-                    Err(e) => self.publish_failed(publish_error_text(&e)),
+                    Err(e) => self.publish_failed(error_text(&e)),
                 }
                 None
             }
@@ -124,12 +137,31 @@ impl<R: Renderer> LumenApp<R> {
             }
             match a {
                 FormAction::Cancel => {
+                    // Nach dem Senden laesst es sich nicht mehr stoppen
+                    // (Knopf aus); davor verwirft Abbrechen den Auftrag samt
+                    // spaeter Vorschau.
+                    if self
+                        .publish
+                        .running
+                        .as_ref()
+                        .is_some_and(|p| p.publish_req.is_some())
+                    {
+                        continue;
+                    }
+                    self.publish.running = None;
                     if let Some(d) = self.preset_dialog.as_mut() {
                         d.publish = None;
                     }
                 }
                 FormAction::Send => self.start_publish(),
             }
+        }
+    }
+
+    /// Fehlertext ins offene Formular.
+    fn form_error(&mut self, text: String) {
+        if let Some(f) = self.preset_dialog.as_mut().and_then(|d| d.publish.as_mut()) {
+            f.error = Some(text);
         }
     }
 
@@ -150,61 +182,128 @@ impl<R: Renderer> LumenApp<R> {
             .and_then(|r| r.iter().find(|r| r.id == f.preset))
         {
             Some(r) => match &r.body {
-                PresetBodyState::Ok(b) if PresetDialog::publishable(r) => b.clone(),
-                _ => return,
+                PresetBodyState::Ok(b) if PresetDialog::publishable(r) => Some(b.clone()),
+                _ => None,
             },
-            None => return,
+            None => None,
         };
         f.error = None;
-        let Ok(json) = serde_json::to_value(&body) else {
-            return;
-        };
-        let Some(request) = publish::request(f, json, preview_render::set_groups(&body)) else {
-            return;
-        };
         let handle = v
             .needs_handle
             .then(|| lumen_core::js::trim(&f.handle).to_owned());
         let preset = f.preset;
+        let form = f.clone();
+        match self.prepare_publish(&form, body) {
+            Some((request, job, generation)) => {
+                self.launch_publish(preset, request, job, generation, handle)
+            }
+            None => self.form_error(strings::PRESET_PUBLISH_FAILED.to_owned()),
+        }
+    }
+
+    /// Anfrage und Vorschau-Auftrag (noch ohne Vollbild) bauen; `None` =
+    /// fester Fehlertext statt stillem Abbruch.
+    fn prepare_publish(
+        &self,
+        f: &PublishForm,
+        body: Option<lumen_core::presets::PresetBody>,
+    ) -> Option<(lumen_net::wire::PublishRequest, PreviewJob, u64)> {
+        let body = body?;
+        let json = serde_json::to_value(&body).ok()?;
+        let request = publish::request(f, json, preview_render::set_groups(&body))?;
         // Vorschau-Stand: Basis ohne Edit des offenen Bildes + Preset.
-        let Some(s) = self.session.as_ref() else {
-            return;
-        };
+        let s = self.session.as_ref()?;
         let base = BaseInfo {
             is_raw: matches!(s.format, Some(SourceFormat::Raw(_))),
             make: s.meta.as_ref().map(|m| m.make.clone()),
             model: s.meta.as_ref().map(|m| m.model.clone()),
             focal_mm: s.meta.as_ref().and_then(|m| m.focal_len).map(f64::from),
         };
-        let Some(state) = preview_render::preview_state(&body, &base) else {
-            return;
-        };
-        let full = self.loader.full_image(s.generation);
-        let noise = self
-            .noise
-            .filter(|n| n.full && n.generation == s.generation)
-            .map(|n| n.model);
-        let preset_len = serde_json::to_vec(&request).map_or(0, |v| v.len());
+        let state = preview_render::preview_state(&body, &base)?;
+        let preset_len = serde_json::to_vec(&request).ok()?.len();
         let job = PreviewJob {
             path: s.path.clone(),
-            // Das Rauschmodell des Editors gilt fuer dieselben Pixel.
-            full: full.map(|f| (f, noise)),
+            full: None,
             state,
             limit: lumen_export::preview_limit(preset_len),
         };
-        let (Some(export), Some(net)) = (self.export.as_ref(), self.net.as_deref_mut()) else {
+        Some((request, job, s.generation))
+    }
+
+    fn launch_publish(
+        &mut self,
+        preset: PresetId,
+        request: lumen_net::wire::PublishRequest,
+        job: PreviewJob,
+        generation: u64,
+        handle: Option<String>,
+    ) {
+        let (Some(_), Some(net)) = (self.export.as_ref(), self.net.as_deref_mut()) else {
+            self.form_error(strings::PRESET_PUBLISH_FAILED.to_owned());
             return;
         };
-        let preview = export.start_preview(job);
         let handle_req = handle.map(|h| net.send(NetRequest::SetHandle(h)));
         self.publish.running = Some(Publishing {
             preset,
             request,
-            preview: Some(preview),
+            preview: None,
+            waiting: Some((generation, job)),
             jpeg: None,
             handle_req,
             publish_req: None,
         });
+        self.start_waiting_preview();
+    }
+
+    /// Je `logic()`: Sperre des Formulars nachfuehren, wartende Vorschau
+    /// starten.
+    pub(super) fn tick_publish(&mut self) {
+        let locked = self
+            .publish
+            .running
+            .as_ref()
+            .is_some_and(|p| p.publish_req.is_some());
+        if let Some(d) = self.preset_dialog.as_mut() {
+            d.publish_locked = locked && d.publish.is_some();
+        }
+        self.start_waiting_preview();
+    }
+
+    /// Vorschau starten, sobald das Vollbild des Editors da ist (kein zweiter
+    /// voller Decode); fehlt es, wird es im Hintergrund neu dekodiert.
+    pub(super) fn start_waiting_preview(&mut self) {
+        let Some((generation, _)) = self
+            .publish
+            .running
+            .as_ref()
+            .and_then(|p| p.waiting.as_ref())
+        else {
+            return;
+        };
+        let generation = *generation;
+        let Some(s) = self.session.as_ref().filter(|s| s.generation == generation) else {
+            self.publish_failed(strings::PRESET_PUBLISH_NO_IMAGE.to_owned());
+            return;
+        };
+        let Some(full) = self.loader.full_image(generation) else {
+            let no_mmap = self.loader.last_no_mmap().unwrap_or(false);
+            let path = s.path.clone();
+            self.loader.reload_full(path, generation, no_mmap);
+            return;
+        };
+        // Das Rauschmodell des Editors gilt fuer dieselben Pixel.
+        let noise = self
+            .noise
+            .filter(|n| n.full && n.generation == generation)
+            .map(|n| n.model);
+        let (Some(export), Some(p)) = (self.export.as_ref(), self.publish.running.as_mut()) else {
+            return;
+        };
+        let Some((_, mut job)) = p.waiting.take() else {
+            return;
+        };
+        job.full = Some((full, noise));
+        p.preview = Some(export.start_preview(job));
     }
 
     /// Fertige Vorschaubilder abholen (nur `logic()`).
@@ -250,7 +349,8 @@ impl<R: Renderer> LumenApp<R> {
         }));
     }
 
-    /// Abbruch mit Text im Formular (falls noch offen); erneut senden geht.
+    /// Abbruch mit Text im Formular; ist es schon zu, Ansage und Meldung im
+    /// Marketplace (nie still). Erneut senden geht.
     fn publish_failed(&mut self, text: String) {
         let Some(p) = self.publish.running.take() else {
             return;
@@ -262,6 +362,9 @@ impl<R: Renderer> LumenApp<R> {
             .filter(|f| f.preset == p.preset)
         {
             f.error = Some(text);
+        } else {
+            self.marketplace.show_notice(text.clone(), true);
+            self.announce(text);
         }
     }
 
@@ -274,7 +377,10 @@ impl<R: Renderer> LumenApp<R> {
         self.marketplace.note_published(&remote_id);
         let own = OwnRemote {
             remote_id,
-            published_at_ms: rfc3339_to_ms(&s.published_at).unwrap_or_else(|| self.clock_ms()),
+            // Ohne lesbares Datum des Servers: Wanduhr (UTC), nicht die
+            // monotone App-Uhr.
+            published_at_ms: rfc3339_to_ms(&s.published_at)
+                .unwrap_or_else(crate::io_worker::unix_ms),
             account: self.marketplace.account().key().map(str::to_owned),
         };
         let req = self.library.next_req();
@@ -303,12 +409,6 @@ impl<R: Renderer> LumenApp<R> {
         self.announce(strings::PRESET_PUBLISHED_DONE.to_owned());
     }
 
-    fn clock_ms(&self) -> i64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as i64)
-    }
-
     /// Laeuft ein Veroeffentlichen (Netz nicht abbrechen, Frames bestellen)?
     pub fn publishing(&self) -> bool {
         self.publish.running.is_some() || self.publish.probe.is_some()
@@ -333,14 +433,17 @@ impl<R: Renderer> LumenApp<R> {
         }
     }
 
+    /// Testhaken: hat die Editor-Sitzung ihr Vollbild?
+    #[doc(hidden)]
+    pub fn __has_full_image(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|s| self.loader.full_image(s.generation).is_some())
+    }
+
     /// Testhaken: diese Server-ID gilt als eben veroeffentlicht (R15).
     #[doc(hidden)]
     pub fn __note_published(&mut self, remote_id: &str) {
         self.marketplace.note_published(remote_id);
     }
-}
-
-/// Server-Fehler 1:1; `Offline`/`Timeout` fester Text.
-fn publish_error_text(e: &NetError) -> String {
-    error_text(e)
 }

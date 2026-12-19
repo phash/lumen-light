@@ -815,3 +815,170 @@ fn m74_heruntergeladen_in_presets_anzeigen() {
     );
     assert_eq!(t.l.text(ids::PRESET_SELECTED_NAME), "„Markt“");
 }
+
+// ----- Review Fixrunde 1 -----
+
+/// Bis `Publish` gesendet: Vorschau fertig melden, Auftrag zurueck.
+fn bis_publish(t: &mut T) -> u64 {
+    t.formular(Some("lichtmaler"));
+    t.ausfuellen();
+    t.senden();
+    t.vorschau_fertig(Ok(JPEG.to_vec()));
+    t.publish().expect("Publish gesendet").0
+}
+
+#[test]
+fn abbrechen_vor_senden_bricht_ab() {
+    // Vorschau rendert noch: „Abbrechen“ bricht wirklich ab.
+    let mut t = editor("t14f-abbrechen");
+    t.formular(Some("lichtmaler"));
+    t.ausfuellen();
+    t.senden();
+    assert!(t.vorschau().is_some());
+    assert!(!t.l.aus(ids::PRESET_PUBLISH_CANCEL), "Abbrechen bedienbar");
+    t.l.klick_id(ids::PRESET_PUBLISH_CANCEL);
+    t.laufen(2);
+    assert!(!t.l.gibt(ids::PRESET_PUBLISH_PANEL), "Formular zu");
+    assert!(!t.l.a().publishing(), "Auftrag verworfen");
+    // Die spaete Vorschau loest nichts mehr aus.
+    t.vorschau_fertig(Ok(JPEG.to_vec()));
+    assert!(t.publish().is_none(), "nichts veroeffentlicht");
+    // Erneut oeffnen und senden geht.
+    t.l.klick_id(ids::PRESET_PUBLISH_OPEN);
+    t.laufen(2);
+    assert!(t.l.gibt(ids::PRESET_PUBLISH_PANEL));
+}
+
+#[test]
+fn nach_senden_kein_abbrechen_und_esc_schliesst_nicht() {
+    let mut t = editor("t14f-gesendet");
+    bis_publish(&mut t);
+    assert!(t.l.aus(ids::PRESET_PUBLISH_CANCEL), "Abbrechen aus");
+    assert_eq!(
+        t.l.text(ids::PRESET_PUBLISH_LOCKED),
+        strings::PRESET_PUBLISH_LOCKED
+    );
+    t.l.taste(Key::Escape, Modifiers::NONE);
+    t.laufen(2);
+    assert!(t.l.gibt(ids::PRESET_PUBLISH_PANEL), "Esc schliesst nicht");
+    assert!(t.l.a().preset_dialog_open());
+}
+
+#[test]
+fn fehler_nach_schliessen_wird_angesagt() {
+    let mut t = editor("t14f-fehler-zu");
+    let request_id = bis_publish(&mut t);
+    // Dialog geht zu (Bereichswechsel), das Veroeffentlichen laeuft weiter.
+    t.l.app().dispatch(cmd::VIEW_LIBRARY);
+    t.laufen(2);
+    assert!(!t.l.a().preset_dialog_open());
+    t.push(NetEvent::Published {
+        request_id,
+        result: Err(NetError::Server {
+            code: "quota".into(),
+            message: "Du hast die Höchstzahl an Presets erreicht.".into(),
+        }),
+    });
+    assert_eq!(
+        t.l.a().announcement(),
+        "Du hast die Höchstzahl an Presets erreicht."
+    );
+    let n = t.l.a().marketplace().notice().expect("Meldung");
+    assert!(n.error);
+    assert_eq!(n.text, "Du hast die Höchstzahl an Presets erreicht.");
+}
+
+#[test]
+fn profil_offline_zeigt_fehler_statt_login() {
+    let mut t = editor("t14f-offline");
+    t.dialog();
+    t.waehle(21);
+    t.l.klick_id(ids::PRESET_PUBLISH_OPEN);
+    t.laufen(2);
+    let request_id = t.id_von(|r| *r == NetRequest::Profile);
+    t.push(NetEvent::Profile {
+        request_id,
+        result: Err(NetError::Offline),
+    });
+    assert_eq!(t.zahl(|r| *r == NetRequest::Login), 0, "kein Login");
+    assert_eq!(
+        t.l.text(ids::PRESET_PUBLISH_ERROR),
+        strings::MARKETPLACE_UNREACHABLE
+    );
+}
+
+#[test]
+fn ohne_vollbild_wartet_auf_vollbild() {
+    // Kein zweiter voller Decode auf `lumen-export`: die Vorschau wartet auf
+    // das Vollbild des Editors.
+    let mut t = editor("t14f-vollbild");
+    t.l.warte("Vollbild", |l| l.a().__has_full_image());
+    t.l.app().__forget_full_image();
+    assert!(!t.l.a().__has_full_image());
+    t.formular(Some("lichtmaler"));
+    t.ausfuellen();
+    t.senden();
+    let ende = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while t.vorschau().is_none() {
+        assert!(std::time::Instant::now() < ende, "kein Auftrag");
+        t.laufen(1);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // Jeder Auftrag traegt das Vollbild des Editors (nie `full: None`).
+    let alle = t.export.0.lock().unwrap().previews.clone();
+    assert_eq!(alle.len(), 1);
+    let job = &alle[0].1;
+    assert!(job.full.is_some(), "Vollbild des Editors");
+}
+
+#[test]
+fn veroeffentlicht_waehrend_abgleich_echter_weg() {
+    // R15-Wettlauf ueber den echten Weg: eigene Liste (ohne das neue Preset)
+    // kommt vor `Published`, die Katalog-Liste danach mit der neuen
+    // Server-ID; nur das wirklich fehlende eigene Preset wird entkoppelt.
+    let mut t = editor("t14f-wettlauf");
+    let publish_req = bis_publish(&mut t);
+    t.l.app().dispatch(cmd::VIEW_MARKETPLACE);
+    t.laufen(2);
+    let request_id = t.id_von(|r| matches!(r, NetRequest::Meta));
+    t.push(NetEvent::Meta {
+        request_id,
+        result: Ok(Meta {
+            api_version: 1,
+            preset_schema_version: 1,
+            min_client_version: lumen_net::__semver::Version::new(0, 1, 0),
+        }),
+    });
+    t.laufen(2);
+    let request_id = t.id_von(|r| *r == NetRequest::MyPublished);
+    t.push(NetEvent::MyPublished {
+        request_id,
+        result: Ok(Vec::new()),
+    });
+    t.push(NetEvent::Published {
+        request_id: publish_req,
+        result: Ok(summary(SERVER_ID)),
+    });
+    let mut neu = zeile(
+        21,
+        "Mein Look",
+        PresetOrigin::Own,
+        PresetBodyState::Ok(eigener_body()),
+    );
+    neu.remote = Some(remote(SERVER_ID));
+    let mut alt = zeile(
+        24,
+        "Schon draussen",
+        PresetOrigin::Own,
+        PresetBodyState::Ok(eigener_body()),
+    );
+    alt.remote = Some(remote("22222222-2222-4222-8222-222222222222"));
+    t.l.antworte_presets(vec![neu, alt]);
+    let entkoppelt: Vec<PresetId> = t
+        .remote_calls()
+        .into_iter()
+        .filter(|(_, r)| r.is_none())
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(entkoppelt, vec![PresetId(24)]);
+}
