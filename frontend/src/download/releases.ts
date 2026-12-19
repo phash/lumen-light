@@ -7,8 +7,23 @@
  *     { "platform": "windows", "kind": "nsis",
  *       "name": "Lumen-0.1.0-setup.exe", "size": 0, "sha256": "hex" } ] }
  *
+ * Ablage (bindend fuer N10): `releases.json` und alle Installer liegen flach
+ * in `/srv/lumen/releases/` auf dem VPS, ohne Versionsordner; nginx liefert
+ * den Ordner unter `/downloads/` aus, der Link ist `/downloads/<name>`.
+ *
+ * Regeln je Eintrag (sonst gilt die ganze Datei als ungueltig):
+ * - `version`: `X.Y.Z` mit optionalem `-<pre>`; `date`: `JJJJ-MM-TT`.
+ * - `name`: nur ein Dateiname, `[A-Za-z0-9][A-Za-z0-9._+-]{0,199}`, kein `/`,
+ *   kein `..`; enthaelt die Version als eigenes Segment (davor `-` oder `_`
+ *   oder Namensanfang, danach `-`, `_`, `.Endung` oder Ende), z. B.
+ *   `Lumen-0.1.0-x86_64.AppImage`, nicht `Lumen-v0.1.0.AppImage`.
+ * - `kind`: `[a-z0-9-]{1,32}`; `size`: ganze Zahl >= 0 (Bytes).
+ * - `sha256`: genau 64 Hex-Zeichen, **kleingeschrieben** (`sha256sum`;
+ *   PowerShell `Get-FileHash`/`certutil` schreiben gross, also umwandeln).
+ *
  * Die Seite zeigt nur, was diese Datei sagt — nie eine erfundene Version.
- * Alles, was nicht passt, ergibt `null` (= „Noch keine Version verfuegbar.“).
+ * Alles, was nicht passt, ergibt `null` (= „Noch keine Version verfuegbar.“),
+ * auch wenn nur ein einziger Eintrag gegen eine Regel verstoesst.
  * Eintraege mit unbekannter Plattform werden uebersprungen (spaetere
  * Plattformen brechen die Seite nicht), muessen aber trotzdem wohlgeformt
  * sein.

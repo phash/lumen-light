@@ -358,6 +358,10 @@ widerspricht, gilt die Spec.
     { "platform": "windows", "kind": "nsis", "name": "Lumen-0.1.0-setup.exe", "size": 0, "sha256": "hex" } ] }
   ```
 - `parseReleases(json: unknown): Releases | null`: ungültig ergibt `null`.
+- Ablage (Final-Review N9): `releases.json` und alle Installer flach in `/srv/lumen/releases/`, kein
+  Versionsordner; `name` = reiner Dateiname mit Version als eigenem Segment, `sha256` 64 Hex
+  kleingeschrieben, `kind` `[a-z0-9-]{1,32}`; ein ungültiger Eintrag verwirft die ganze Datei. Regeln im
+  Kopfkommentar von `releases.ts` und in arc42 `desktop/07`.
 
 - [ ] **Step 1: Tests schreiben.**
   - „ohne releases.json zeigt Noch keine Version verfügbar.“ (404 und leere Datei)

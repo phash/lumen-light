@@ -86,9 +86,20 @@ Der Windows-Build entsteht als Cross-Build auf testbox (`cargo-xwin`, `clang-cl`
 
 Paketierung ist Meilenstein N10 und noch offen ([Roadmap](../../06-roadmap.md)). Geplant laut
 Spec: AppImage, AUR-PKGBUILD und `.deb` für Linux, NSIS-Installer für Windows (unsigniert in v1).
-Artefakte sollen auf dem VPS unter `/srv/lumen/releases/<version>/` liegen (Download-Seite und
-`/downloads/releases.json` gibt es seit N9). Das Linux-Paket muss `libdbus-1.so.3` als Abhängigkeit
-nennen (Schlüsselbund, siehe oben).
+Artefakte liegen auf dem VPS **flach** in `/srv/lumen/releases/` (kein Versionsordner), zusammen mit
+`releases.json`. Der Ordner ist read-only in `lumen-web` gemountet; dessen nginx liefert ihn unter
+`/downloads/` aus (`releases.json` mit `no-cache`, Installer mit langem `immutable`-Cache, deshalb
+trägt jeder Dateiname die Version). Download-Seite und Format gibt es seit N9; Format und Regeln
+stehen im Kopfkommentar von `frontend/src/download/releases.ts`:
+
+- `name` ist nur ein Dateiname (`[A-Za-z0-9][A-Za-z0-9._+-]{0,199}`, kein `/`, kein `..`) und enthält
+  die Version als eigenes Segment (`Lumen-0.1.0-x86_64.AppImage`, `Lumen-0.1.0-setup.exe`).
+- `sha256` sind genau 64 Hex-Zeichen, kleingeschrieben (Windows-Werkzeuge schreiben groß: umwandeln).
+- `kind` `[a-z0-9-]{1,32}`, `size` ganze Bytes, `version` `X.Y.Z[-pre]`, `date` `JJJJ-MM-TT`.
+- Ein einziger ungültiger Eintrag macht die ganze Datei ungültig („Noch keine Version verfügbar.“);
+  `deploy.sh` prüft nur, dass `releases.json` 200 oder 404 liefert.
+
+Das Linux-Paket muss `libdbus-1.so.3` als Abhängigkeit nennen (Schlüsselbund, siehe oben).
 
 ## 7.2 Ordner und Dateien auf dem Nutzerrechner
 

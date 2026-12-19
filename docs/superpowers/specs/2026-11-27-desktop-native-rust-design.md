@@ -407,8 +407,11 @@ Fortschritt und Abbruch.
 - Windows: NSIS-Installer, MSVC-Target. Cross-Build auf testbox per
   `cargo-xwin`, Funktionstest per `tb-win`. Unsigniert in v1
   (SmartScreen-Hinweis auf der Download-Seite erklären).
-- Artefakte liegen auf dem VPS (`/srv/lumen/releases/<version>/`) und werden
-  von Caddy statisch ausgeliefert, plus `latest.json`. Das Repo bleibt privat.
+- Artefakte liegen auf dem VPS flach in `/srv/lumen/releases/` (kein
+  Versionsordner, Dateinamen tragen die Version) und werden mit
+  `releases.json` vom nginx in `lumen-web` unter `/downloads/` ausgeliefert
+  (geändert mit N9; Format und Regeln in `frontend/src/download/releases.ts`
+  und arc42 `desktop/07`). Das Repo bleibt privat.
 
 ## Server-Umbau
 
