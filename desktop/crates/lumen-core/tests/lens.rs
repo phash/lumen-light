@@ -180,7 +180,7 @@ fn alle_profile_laden() {
         env!("CARGO_MANIFEST_DIR"),
         "/../../../schemas/lensfun-profiles.json"
     )))
-    .expect("profiles.json");
+    .expect("schemas/lensfun-profiles.json");
     assert_eq!(raw["version"], json!(1));
     let file = raw["profiles"].as_array().expect("profiles");
     assert_eq!(profiles().len(), file.len());
