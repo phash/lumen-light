@@ -139,7 +139,8 @@ async def record(session: AsyncSession, preset_id: UUID, ip: str, today: date) -
     await session.execute(
         update(Preset)
         .where(Preset.id == preset_id)
-        .values(download_count=Preset.download_count + 1)
+        # updated_at = Inhalts-/Moderationszeit: onupdate hier nicht ausloesen.
+        .values(download_count=Preset.download_count + 1, updated_at=Preset.updated_at)
     )
     await session.commit()
     return True
