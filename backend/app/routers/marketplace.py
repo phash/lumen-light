@@ -28,6 +28,7 @@ from sqlalchemy import delete, desc, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.datastructures import UploadFile
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app import downloads, previews
 from app.auth import current_user
@@ -408,9 +409,10 @@ async def publish_marketplace_preset(
 
     try:
         form = await request.form(max_files=2, max_fields=2)
-    except HTTPException:
-        # Body-Limit (413 too_large) wirft beim Lesen ohne Content-Length aus
-        # receive(); nicht als kaputten Body verschlucken.
+    except StarletteHTTPException:
+        # Body-Limit (413 too_large, Starlette-HTTPException, nicht die von
+        # FastAPI) wirft beim Lesen ohne Content-Length aus receive(); nicht
+        # als kaputten Body verschlucken.
         raise
     except Exception:  # noqa: BLE001 — kaputter Multipart-Body
         raise _error(422, "invalid_preset", "Anfrage ungültig.")
