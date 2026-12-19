@@ -284,8 +284,9 @@ export default function Account() {
         <section data-testid="account-profile">
           <h2 className="text-stone-300 italic">Profil</h2>
           <p className="mt-1 text-sm text-stone-400">
-            Handle und Bio werden im Marketplace bei deinen Presets angezeigt.
-            E-Mail bleibt privat.
+            Der Handle wird im Marketplace bei deinen Presets angezeigt. Die
+            Bio wird nur in deinem Konto gespeichert und nicht öffentlich
+            gezeigt. E-Mail bleibt privat.
           </p>
           <div className="mt-3 space-y-2 max-w-md">
             <label className="block text-xs text-stone-400">

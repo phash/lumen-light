@@ -64,6 +64,19 @@ describe("Datenschutz", () => {
     expect(text).toMatch(/keine Fotos/);
   });
 
+  it("Bio wird nicht oeffentlich gezeigt", () => {
+    const text = pageText();
+    expect(text).toMatch(/Bio wird nur in\s+deinem Konto gespeichert und nirgends öffentlich gezeigt/);
+    expect(text).not.toMatch(/Handle und deine Bio/);
+  });
+
+  it("beschreibt, was beim Zurueckziehen bleibt und was geloescht wird", () => {
+    const text = pageText();
+    expect(text).toMatch(/Das Vorschaubild löscht der\s+Server dabei sofort/);
+    expect(text).toMatch(/bis du dein Konto löschst/);
+    expect(text).not.toMatch(/bis du sie\s+selbst löschst/);
+  });
+
   it("enthaelt keine Abschnitte zu Feedback, Bildern im Bucket oder Gesichtserkennung", () => {
     const text = pageText();
     expect(text).not.toMatch(/Feedback/);

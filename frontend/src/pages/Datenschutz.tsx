@@ -120,14 +120,16 @@ export default function Datenschutz() {
           bekommt keine Offline-Sitzung.
         </Item>
         <Item title="Profil (optional)">
-          Handle und Bio. Werden ausschließlich angezeigt, wenn du ein Preset
-          im Marketplace veröffentlichst — die E-Mail-Adresse bleibt immer
-          privat. Rechtsgrundlage: Einwilligung (Art. 6 Abs. 1 lit. a).
+          Handle und Bio. Der Handle wird ausschließlich angezeigt, wenn du
+          ein Preset im Marketplace veröffentlichst. Die Bio wird nur in
+          deinem Konto gespeichert und nirgends öffentlich gezeigt; die
+          E-Mail-Adresse bleibt immer privat. Rechtsgrundlage: Einwilligung
+          (Art. 6 Abs. 1 lit. a).
         </Item>
         <Item title="Veröffentlichte Presets">
           Name, Genre, Beschreibung, die Einstellungen des Presets, das
           Vorschaubild, Veröffentlichungsdatum, Download-Zähler sowie dein
-          Handle und deine Bio. Veröffentlichen geht nur aus der Desktop-App.
+          Handle. Veröffentlichen geht nur aus der Desktop-App.
           Das Vorschaubild rendert die App aus einem Foto deiner Wahl; der
           Server kodiert es neu (höchstens 1600 Pixel lange Kante) und
           entfernt dabei alle Metadaten (EXIF, GPS, Kamera-Daten). Alles davon
@@ -181,7 +183,7 @@ export default function Datenschutz() {
       <h2 className="mt-8 text-xl text-stone-200 italic">5a. Marketplace-Sichtbarkeit</h2>
       <p className="mt-3">
         Ein veröffentlichtes Preset ist mit allen in Abschnitt 3 genannten
-        Angaben{" "}
+        Angaben (ohne Bio){" "}
         <span className="text-stone-200">
           öffentlich sichtbar — auch ohne Anmeldung. Der Marketplace darf von
           Suchmaschinen und KI-Crawlern erfasst und indexiert werden
@@ -190,7 +192,12 @@ export default function Datenschutz() {
         oder hier unter{" "}
         <span className="text-amber-200">Konto › Meine veröffentlichten Presets</span>. Danach
         erscheint es weder in der Liste noch im Detail, und weder Preset noch
-        Vorschaubild lassen sich noch abrufen. Bereits heruntergeladene Kopien
+        Vorschaubild lassen sich noch abrufen. Das Vorschaubild löscht der
+        Server dabei sofort. Name, Genre, Beschreibung und Einstellungen des
+        zurückgezogenen Presets bleiben nicht öffentlich gespeichert, damit
+        Meldungen und eine Veröffentlichungssperre nachvollziehbar bleiben,
+        bis du dein Konto löschst (Abschnitt 6); sie stehen auch in deinem
+        Datenexport. Bereits heruntergeladene Kopien
         bei anderen Nutzern bleiben bestehen. Browser, die das Vorschaubild
         schon geladen hatten, dürfen es bis zu ein Jahr aus ihrem eigenen
         Zwischenspeicher weiter anzeigen, und Suchmaschinen können den Eintrag
@@ -231,8 +238,11 @@ export default function Datenschutz() {
 
       <h2 className="mt-8 text-xl text-stone-200 italic">6. Speicherdauer</h2>
       <p className="mt-3">
-        Konto, Profil und veröffentlichte Presets bleiben erhalten, bis du sie
-        selbst löschst. Über{" "}
+        Konto, Profil und veröffentlichte Presets bleiben erhalten, bis du
+        dein Konto löschst. Ein zurückgezogenes Preset verliert sofort sein
+        Vorschaubild; Name, Genre, Beschreibung und Einstellungen bleiben
+        nicht öffentlich bis zur Kontolöschung gespeichert (Abschnitt 5a).
+        Über{" "}
         <span className="text-amber-200">Konto › Konto löschen</span>{" "}
         entfernst du alle Daten unwiderruflich — Profil, alle eigenen Presets
         samt Vorschaubildern und deren Download-Einträge. Marketplace-Meldungen,
