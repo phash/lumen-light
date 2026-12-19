@@ -24,7 +24,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.concurrency import run_in_threadpool
 from pydantic import ValidationError
-from sqlalchemy import desc, func, select
+from sqlalchemy import delete, desc, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.datastructures import UploadFile
@@ -496,5 +496,9 @@ async def withdraw_marketplace_preset(
     if is_auto_hidden(preset):
         await pin_publish_block(db, user.id)
     preset.status = "withdrawn"
+    # Datensparsamkeit (Final-Review N9, web#3): die Vorschau wird nicht mehr
+    # gebraucht. Name, Beschreibung und Einstellungen bleiben fuer Moderation
+    # und Publish-Sperre bis zur Kontoloeschung (Datenschutz 5a und 6).
+    await db.execute(delete(PresetPreview).where(PresetPreview.preset_id == preset.id))
     await db.commit()
     return None

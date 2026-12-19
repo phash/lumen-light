@@ -336,6 +336,15 @@ async def test_withdraw_nur_autor(client, user_a, user_b, db_session):
     row = await db_session.get(Preset, UUID(pid))
     await db_session.refresh(row)
     assert row.status == "withdrawn"
+    # Final-Review N9 (web#3, Datensparsamkeit): die Vorschau ist geloescht;
+    # Name, Beschreibung und Einstellungen bleiben fuer die Moderation.
+    vorschau = (
+        await db_session.execute(
+            select(PresetPreview.preset_id).where(PresetPreview.preset_id == UUID(pid))
+        )
+    ).scalar_one_or_none()
+    assert vorschau is None
+    assert row.name and row.body
     # Zweites Zurueckziehen aendert nichts (App darf wiederholen).
     again = await client.delete(f"{URL}/{pid}", headers=user_a["headers"])
     assert again.status_code == 204
