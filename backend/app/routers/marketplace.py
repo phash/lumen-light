@@ -315,7 +315,7 @@ SCHEMA_TOO_NEW = ("schema_too_new", "Der Server kennt dieses Preset-Format noch 
 HANDLE_REQUIRED = ("handle_required", "Lege zuerst einen Namen für den Marketplace fest.")
 PUBLISH_BLOCKED = (
     "publish_blocked",
-    "Eines deiner Presets wurde wegen Meldungen zurückgezogen — "
+    "Eines deiner Presets wurde wegen Meldungen ausgeblendet — "
     "bis zur Klärung kannst du keine Presets veröffentlichen.",
 )
 

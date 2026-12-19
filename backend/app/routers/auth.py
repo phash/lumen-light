@@ -100,7 +100,7 @@ async def update_profile(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=(
-                "Eines deiner Presets wurde wegen Meldungen zurückgezogen — "
+                "Eines deiner Presets wurde wegen Meldungen ausgeblendet — "
                 "bis zur Klärung kannst du dein Profil nicht ändern."
             ),
         )

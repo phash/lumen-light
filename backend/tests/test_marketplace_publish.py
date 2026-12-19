@@ -252,6 +252,7 @@ async def test_publish_gesperrt_403(client, user_a, db_session):
     r = await _publish(client, user_a)
     assert r.status_code == 403
     assert r.json()["detail"]["code"] == "publish_blocked"
+    assert "wegen Meldungen ausgeblendet" in r.json()["detail"]["message"]
     count = (await db_session.execute(select(Preset.id))).all()
     assert count == []
 

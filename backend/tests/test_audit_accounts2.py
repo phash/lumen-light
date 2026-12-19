@@ -40,6 +40,9 @@ async def test_profil_aenderung_waehrend_publish_sperre_ist_verboten(
     )
     assert r.status_code == 403, r.text
     assert "Profil" in r.json()["detail"]
+    # Final-Review N9 (web#4): seit N9 heisst "zurueckgezogen" freiwillig.
+    assert "wegen Meldungen ausgeblendet" in r.json()["detail"]
+    assert "zurückgezogen" not in r.json()["detail"]
 
     r = await client.patch(
         "/api/v1/auth/me/profile", headers=user_a["headers"], json={"bio": "Spam-Link"}
