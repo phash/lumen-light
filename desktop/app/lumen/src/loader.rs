@@ -158,6 +158,8 @@ pub struct Loader<P: Send + 'static> {
     full: Option<(u64, Arc<Rgb16Image>)>,
     /// Neu-Decode nur fuer `Full` (`reload_full`).
     refill: Option<Slot>,
+    /// Gestartete Neu-Dekodierungen (Testhaken `__reloads`).
+    reloads: u64,
     pending_rebuild: Option<(u64, u32)>,
     /// `lumen-prepare`; `Drop` wartet auf sein Ende (der Preparer haelt die
     /// GPU, sie darf nicht erst nach dem Ende von `main` fallen).
@@ -241,6 +243,7 @@ impl<P: PreparedValue + Send + 'static> Loader<P> {
             prepare_rx,
             full: None,
             refill: None,
+            reloads: 0,
             pending_rebuild: None,
             prepare_thread,
             last_no_mmap: None,
@@ -351,6 +354,7 @@ impl<P: PreparedValue + Send + 'static> Loader<P> {
             t(&mut opts);
         }
         let open = open_staged(path, opts, Arc::clone(&self.registry));
+        self.reloads += 1;
         self.refill = Some(Slot {
             generation,
             open,
@@ -360,6 +364,12 @@ impl<P: PreparedValue + Send + 'static> Loader<P> {
     }
 
     /// Laeuft ein Neu-Decode (`reload_full`)? (Tests, Diagnose.)
+    /// Zahl der gestarteten Neu-Dekodierungen (Veroeffentlichen: hoechstens
+    /// ein Versuch je Auftrag).
+    pub fn reloads(&self) -> u64 {
+        self.reloads
+    }
+
     pub fn refilling(&self) -> bool {
         self.refill.is_some()
     }

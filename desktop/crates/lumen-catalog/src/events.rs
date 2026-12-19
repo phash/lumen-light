@@ -16,7 +16,7 @@ use crate::db::OpenInfo;
 use crate::edits::{EditRow, EditVersion};
 use crate::ids::{FolderId, ImageId, ImportId, JobId, VolumeId};
 use crate::jobs::{JobKind, JobProgress, JobSummary};
-use crate::presets::{PresetDbError, PresetId, PresetRow};
+use crate::presets::{AddOutcome, PresetDbError, PresetId, PresetRow};
 use crate::query::QueryResult;
 use crate::schema::ImageRow;
 use crate::thumbs::ThumbKind;
@@ -101,6 +101,12 @@ pub enum CatalogEvent {
     PresetDeleted {
         req: u64,
         id: PresetId,
+    },
+    /// Antwort auf `add_marketplace_preset` (N9, M7.4); Fehler als Text
+    /// fuer die App.
+    MarketplacePresetAdded {
+        req: u64,
+        result: Result<AddOutcome, String>,
     },
     /// Ein Preset-Befehl ist gescheitert (Text: `PresetDbError::text`).
     PresetFailed {

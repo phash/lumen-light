@@ -684,3 +684,105 @@ fn fester_ordner_auf_karte_abgelehnt() {
         assert!(dateien(&karte.join("DCIM")).is_empty());
     }
 }
+
+/// N9 Task 14: Vorschaubild ueber den echten Thread (eigener Decode, kein
+/// Schreiben): JPEG <= Grenze, lange Kante <= 1600, Ordner unberuehrt.
+#[test]
+fn vorschau_jpeg_ohne_schreiben() {
+    use lumen::export_worker::{PreviewError, PreviewJob};
+    let tmp = TempDir::new("export-vorschau");
+    let a = jpeg_nach(&tmp.join("v/x.jpg"));
+    let vorher = dateien(&tmp.join("v"));
+    let w = worker();
+    let state = default_state_for(None, None);
+    let mut job = PreviewJob {
+        path: a.clone(),
+        state,
+        full: None,
+        limit: lumen_export::preview_limit(2_000),
+    };
+    let id = w.start_preview(job.clone());
+    let ende = Instant::now() + Duration::from_secs(60);
+    let jpeg = loop {
+        if let Some(d) = w.poll_previews().into_iter().find(|d| d.id == id) {
+            break d.result.expect("Vorschau");
+        }
+        assert!(Instant::now() < ende, "Vorschau kam nicht");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(jpeg.len() <= job.limit);
+    let bild = image::load_from_memory(&jpeg).expect("JPEG");
+    assert!(bild.width().max(bild.height()) <= 1600);
+    assert_eq!(dateien(&tmp.join("v")), vorher, "nichts geschrieben");
+    // Winzige Grenze: zu gross.
+    job.limit = 10;
+    let id = w.start_preview(job);
+    let ende = Instant::now() + Duration::from_secs(60);
+    let r = loop {
+        if let Some(d) = w.poll_previews().into_iter().find(|d| d.id == id) {
+            break d.result;
+        }
+        assert!(Instant::now() < ende, "Vorschau kam nicht");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(r, Err(PreviewError::TooBig));
+}
+
+/// Review Fixrunde 1 (Task 14): eine Vorschau wartet nicht hinter dem
+/// ganzen laufenden Stapel, sondern laeuft zwischen zwei Bildern.
+#[test]
+fn vorschau_zwischen_zwei_bildern_eines_stapels() {
+    use lumen::export_worker::PreviewJob;
+    let tmp = TempDir::new("export-vorschau-zwischen");
+    // Groessere Bilder, damit der Stapel deutlich laenger dauert als ein Bild.
+    let mut pfade = Vec::new();
+    for i in 0..6 {
+        let p = tmp.join(format!("q/b{i}.jpg"));
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let mut x = 0x9e37_79b9_u32.wrapping_add(i);
+        let img = image::RgbImage::from_fn(2400, 1600, |px, py| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            let n = (x & 31) as u8;
+            image::Rgb([(px % 256) as u8 ^ n, (py % 256) as u8, n.wrapping_mul(7)])
+        });
+        img.save(&p).unwrap();
+        pfade.push(p);
+    }
+    let w = worker();
+    let ziel = tmp.join("ziel");
+    std::fs::create_dir_all(&ziel).unwrap();
+    let job = w.start(
+        pfade.iter().cloned().map(ExportItem::file).collect(),
+        opts(Target::Folder(ziel)),
+    );
+    // Erst wenn das erste Bild fertig ist, kommt die Vorschau dazu.
+    let ende = Instant::now() + Duration::from_secs(300);
+    let mut ev = Vec::new();
+    while !ev.iter().any(|e| matches!(e, ExportEvent::ItemDone { .. })) {
+        ev.extend(w.poll());
+        assert!(Instant::now() < ende, "erstes Bild kam nicht");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let id = w.start_preview(PreviewJob {
+        path: pfade[0].clone(),
+        state: default_state_for(None, None),
+        full: None,
+        limit: lumen_export::preview_limit(2_000),
+    });
+    let fertig_vor_vorschau;
+    loop {
+        ev.extend(w.poll());
+        if let Some(d) = w.poll_previews().into_iter().find(|d| d.id == id) {
+            assert!(d.result.is_ok(), "{:?}", d.result);
+            fertig_vor_vorschau = ev.iter().any(|e| matches!(e, ExportEvent::Finished { .. }));
+            break;
+        }
+        assert!(Instant::now() < ende, "Vorschau kam nicht");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!fertig_vor_vorschau, "Vorschau erst nach dem ganzen Stapel");
+    let rest = bis_fertig(&w, job);
+    assert_eq!(finished(&rest).0, 6, "{rest:?}");
+}

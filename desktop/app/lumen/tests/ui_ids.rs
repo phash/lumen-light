@@ -378,6 +378,66 @@ const BATCH: &[&str] = &[
 /// (`abzeichen_ab_full_scale_1`, `lose_datei_befehl_aus`).
 const EDITOR_1TO1: &[&str] = &[ids::EDITOR_ZOOM_PREVIEW, ids::EDITOR_LOUPE_1TO1];
 
+/// N9 Task 12 Marketplace: Szenario `tests/marketplace_ui.rs` `testids_vollstaendig`
+/// (Fehler/Erneut in `offline_zeigt_fehler_und_retry_bibliothek_bleibt_bedienbar`).
+const MARKETPLACE: &[&str] = &[
+    ids::MARKETPLACE_OPEN,
+    ids::MARKETPLACE_GRID,
+    ids::MARKETPLACE_DETAIL,
+    ids::MARKETPLACE_DETAIL_CLOSE,
+    ids::MARKETPLACE_DOWNLOAD,
+    ids::MARKETPLACE_SORT_NEW,
+    ids::MARKETPLACE_SORT_POPULAR,
+    ids::MARKETPLACE_GENRE,
+    ids::MARKETPLACE_MORE,
+    ids::MARKETPLACE_ERROR,
+    ids::MARKETPLACE_RETRY,
+    ids::MARKETPLACE_TOO_OLD,
+    ids::MARKETPLACE_NOTICE,
+    // Review Runde 1: `meldung_schliessen_hat_eigenes_label`.
+    ids::MARKETPLACE_NOTICE_CLOSE,
+    ids::MARKETPLACE_NEWER,
+];
+
+/// N9 Task 13 Konto: Szenario `tests/marketplace_account.rs` `testids_vollstaendig`.
+const KONTO: &[&str] = &[
+    ids::ACCOUNT_LOGIN,
+    ids::ACCOUNT_LOGIN_CANCEL,
+    ids::ACCOUNT_LOGOUT,
+    ids::ACCOUNT_NAME,
+    ids::ACCOUNT_NOT_PERSISTENT,
+    ids::MY_PUBLISHED_LIST,
+    ids::MARKETPLACE_REPORT,
+    ids::MARKETPLACE_REPORT_REASON,
+    ids::MARKETPLACE_REPORT_SEND,
+    ids::MARKETPLACE_REPORT_CANCEL,
+];
+
+/// N9 Task 14 Veroeffentlichen: Szenarien in `tests/marketplace_publish.rs`
+/// (`knopf_aus_ohne_bild`, `nicht_angemeldet_startet_login`,
+/// `ohne_handle_feld_pflicht_und_set_handle_vor_publish`, `haken_pflicht`,
+/// `genre_und_beschreibung_pflicht_min_10`, `erfolg_setzt_remote_id_und_zeigt_datum`,
+/// `server_fehler_text_1zu1`, `m74_heruntergeladen_in_presets_anzeigen`).
+/// `preset-update-private` entfaellt in N9 (M7.3).
+const VEROEFFENTLICHEN: &[&str] = &[
+    ids::PRESET_PUBLISH_OPEN,
+    ids::PRESET_PUBLISH_GENRE,
+    ids::PRESET_PUBLISH_DESCRIPTION,
+    ids::PRESET_PUBLISH_HANDLE,
+    ids::PRESET_PUBLISH_CONSENT,
+    ids::PRESET_PUBLISH_SEND,
+    ids::PRESET_PUBLISH_NO_IMAGE,
+    ids::PRESET_PUBLISHED_AT,
+    ids::PRESET_PUBLISH_PANEL,
+    ids::PRESET_PUBLISH_NAME,
+    ids::PRESET_PUBLISH_CANCEL,
+    ids::PRESET_PUBLISH_ERROR,
+    // Review Fixrunde 1: `nach_senden_kein_abbrechen_und_esc_schliesst_nicht`.
+    ids::PRESET_PUBLISH_LOCKED,
+    ids::PRESET_SELECTED_NAME,
+    ids::MARKETPLACE_SHOW_IN_PRESETS,
+];
+
 #[test]
 fn ids_vollstaendig_abgedeckt() {
     let mut abgedeckt: BTreeSet<&str> = BTreeSet::new();
@@ -420,6 +480,9 @@ fn ids_vollstaendig_abgedeckt() {
         VORSCHLAG,
         BATCH,
         EDITOR_1TO1,
+        MARKETPLACE,
+        KONTO,
+        VEROEFFENTLICHEN,
     ] {
         for id in liste {
             assert!(abgedeckt.insert(id), "{id} doppelt in den Szenarien");

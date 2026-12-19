@@ -95,7 +95,9 @@ use crate::ids::{FolderId, ImageId, ImportId, JobId, VolumeId};
 use crate::import::{self, BeginError, ImportStart, MetaOutcome, NewRow, RowsOut};
 use crate::jobs::{JobSummary, Jobs, MetaItem};
 use crate::pending::{self, ReconcileReason, Scope};
-use crate::presets::{self, PresetDbError, PresetId, PresetOrigin, PresetRow};
+use crate::presets::{
+    self, MarketplacePreset, OwnRemote, PresetDbError, PresetId, PresetOrigin, PresetRow,
+};
 use crate::reader::ReaderCmd;
 use crate::reconcile::{self, Apply, DirInfo, ReconcileReq};
 use crate::schema::{flag_sql, label_sql};
@@ -139,6 +141,17 @@ pub(crate) enum CatalogCmd {
     },
     DeletePreset {
         id: PresetId,
+        req: u64,
+    },
+    /// N9: Preset aus dem Marketplace anlegen (M7.4).
+    AddMarketplacePreset {
+        dl: Box<MarketplacePreset>,
+        req: u64,
+    },
+    /// N9: Server-ID eines eigenen Presets setzen/loeschen.
+    SetPresetRemote {
+        id: PresetId,
+        remote: Option<OwnRemote>,
         req: u64,
     },
     LoadEdit {
@@ -732,6 +745,24 @@ impl Writer {
                     Err(err) => self.sink.send(CatalogEvent::PresetFailed { req, err }),
                 }
             }
+            CatalogCmd::AddMarketplacePreset { dl, req } => {
+                // Eine BEGIN-IMMEDIATE-Transaktion je Anlage (M7.4):
+                // Dublettenpruefung und Einfuegen ohne Luecke.
+                let result = self
+                    .preset_write_with(TransactionBehavior::Immediate, |c| {
+                        presets::add_marketplace(c, &dl, now_ms())
+                    })
+                    .map_err(|e| e.text().to_owned());
+                self.sink
+                    .send(CatalogEvent::MarketplacePresetAdded { req, result });
+            }
+            CatalogCmd::SetPresetRemote { id, remote, req } => {
+                let r = self.preset_write(|c| {
+                    presets::set_remote(c, id, remote.as_ref())?;
+                    Ok(id)
+                });
+                self.preset_answer(req, r, |preset| CatalogEvent::PresetChanged { req, preset });
+            }
             CatalogCmd::LoadEdit { id, req } => self.load_edit(id, req),
             CatalogCmd::RemoveImages { ids, req } => {
                 let ids = dedupe(ids);
@@ -1284,6 +1315,16 @@ impl Writer {
         &mut self,
         op: impl FnOnce(&Connection) -> Result<T, PresetDbError>,
     ) -> Result<T, PresetDbError> {
+        self.preset_write_with(TransactionBehavior::Deferred, op)
+    }
+
+    /// Wie `preset_write`, mit waehlbarem Transaktionsbeginn (N9:
+    /// `Immediate` fuer die Marketplace-Anlage).
+    fn preset_write_with<T>(
+        &mut self,
+        behavior: TransactionBehavior,
+        op: impl FnOnce(&Connection) -> Result<T, PresetDbError>,
+    ) -> Result<T, PresetDbError> {
         if self.corrupt.load(Ordering::SeqCst) {
             return Err(PresetDbError::Db(CORRUPT_TEXT.to_owned()));
         }
@@ -1296,7 +1337,7 @@ impl Writer {
             return Err(PresetDbError::Db(self.not_open_text()));
         };
         let run = || -> Result<T, PresetDbError> {
-            let tx = conn.unchecked_transaction()?;
+            let tx = rusqlite::Transaction::new_unchecked(conn, behavior)?;
             check_fault(fault)?;
             let t = op(&tx)?;
             tx.commit()?;

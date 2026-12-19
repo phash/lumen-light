@@ -138,6 +138,7 @@ fn defaults() -> Vec<PresetRow> {
             body: PresetBodyState::Ok(d.body.clone()),
             created_at: 0,
             updated_at: 0,
+            remote: None,
         })
         .collect()
 }

@@ -70,6 +70,7 @@ fn row(id: i64, name: &str, body: PresetBodyState) -> PresetRow {
         body,
         created_at: 0,
         updated_at: 0,
+        remote: None,
     }
 }
 
@@ -586,6 +587,7 @@ fn rundreise_default() {
         body: PresetBodyState::Ok(d.body.clone()),
         created_at: 0,
         updated_at: 0,
+        remote: None,
     }]);
     let ziel = t.dir.join("rund.yaml");
     t.exportiere(4, &ziel);

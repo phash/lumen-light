@@ -51,6 +51,7 @@ fn preset(id: i64, name: &str, body_state: PresetBodyState) -> PresetRow {
         body: body_state,
         created_at: 0,
         updated_at: 0,
+        remote: None,
     }
 }
 

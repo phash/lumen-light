@@ -63,6 +63,12 @@ const KEY_TARGET: &str = "target";
 const KEY_FOLDER: &str = "folder";
 const KEY_PRESETS: &str = "presets";
 const KEY_LAST_DIR: &str = "last_dir";
+const KEY_NET: &str = "net";
+const KEY_SERVER: &str = "server";
+/// Standard-Server des Marketplace (N9, `[net] server`).
+pub const NET_SERVER_DEFAULT: &str = "https://lumen.mr-development.de";
+/// Umgebungsvariable, die `[net] server` ueberschreibt (Tests, Spec „Crate lumen-net“).
+pub const NET_SERVER_ENV: &str = "LUMEN_SERVER_URL";
 /// Standard der 1600er-Grenze in MB.
 pub const THUMBS_1600_MAX_MB_DEFAULT: u64 = 2_048;
 /// Ordner unter dem Bilder-Ordner fuer den Kamera-Import (A11).
@@ -410,6 +416,51 @@ impl PresetSettings {
     }
 }
 
+/// `[net]` (N9): Server des Marketplace. Geprueft wird die Adresse erst beim
+/// ersten Netzauftrag (`lumen_net::ServerUrl::parse`), nie beim Start.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NetSettings {
+    pub server: String,
+    extra: toml::Table,
+}
+
+impl Default for NetSettings {
+    fn default() -> Self {
+        NetSettings {
+            server: NET_SERVER_DEFAULT.to_owned(),
+            extra: toml::Table::new(),
+        }
+    }
+}
+
+impl NetSettings {
+    fn from_table(mut t: toml::Table) -> Result<NetSettings, String> {
+        let mut s = NetSettings::default();
+        if let Some(v) = take_str(&mut t, KEY_NET, KEY_SERVER)? {
+            s.server = v;
+        }
+        s.extra = t;
+        Ok(s)
+    }
+
+    /// Tabelle; der Standard-Server wird nicht geschrieben.
+    fn to_table(&self) -> toml::Table {
+        let mut t = self.extra.clone();
+        if self.server != NET_SERVER_DEFAULT {
+            t.insert(KEY_SERVER.into(), self.server.clone().into());
+        }
+        t
+    }
+
+    /// Wirksame Adresse: `LUMEN_SERVER_URL` (nicht leer) vor `server`.
+    pub fn effective_server(&self, env: Option<&str>) -> String {
+        match env.map(str::trim) {
+            Some(e) if !e.is_empty() => e.to_owned(),
+            _ => self.server.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub single_key_shortcuts: bool,
@@ -420,6 +471,8 @@ pub struct Settings {
     pub cache: CacheSettings,
     pub export: ExportSettings,
     pub presets: PresetSettings,
+    /// N9: `[net]`.
+    pub net: NetSettings,
     /// Unbekannte Schluessel, unveraendert zurueckgeschrieben.
     extra: toml::Table,
 }
@@ -435,6 +488,7 @@ impl Default for Settings {
             cache: CacheSettings::default(),
             export: ExportSettings::default(),
             presets: PresetSettings::default(),
+            net: NetSettings::default(),
             extra: toml::Table::new(),
         }
     }
@@ -742,6 +796,7 @@ impl Settings {
         s.cache = CacheSettings::from_table(take_table(&mut extra, KEY_CACHE)?)?;
         s.export = ExportSettings::from_table(take_table(&mut extra, KEY_EXPORT)?)?;
         s.presets = PresetSettings::from_table(take_table(&mut extra, KEY_PRESETS)?)?;
+        s.net = NetSettings::from_table(take_table(&mut extra, KEY_NET)?)?;
         s.extra = extra;
         Ok(s)
     }
@@ -782,6 +837,10 @@ impl Settings {
         let presets = self.presets.to_table();
         if !presets.is_empty() {
             t.insert(KEY_PRESETS.into(), toml::Value::Table(presets));
+        }
+        let net = self.net.to_table();
+        if !net.is_empty() {
+            t.insert(KEY_NET.into(), toml::Value::Table(net));
         }
         toml::to_string(&t).unwrap_or_default()
     }
