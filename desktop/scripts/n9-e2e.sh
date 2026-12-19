@@ -7,7 +7,17 @@
 # Braucht Docker (Compose), python3, cargo. Ports (nur 127.0.0.1, Container mit network_mode host):
 # 18480 Ursprung (nginx), 18481 Keycloak, 18482 Backend, 5443 Postgres. Raeumt immer auf (`docker compose down`
 # ohne -v; der Stack hat kein Volume) und beendet das Backend.
+# Feste Ports und fester Compose-Projektname: ein Lauf zur Zeit je Rechner. Eine Sperre (`flock`
+# auf LUMEN_E2E_LOCK, Standard /tmp/lumen-n9-e2e.lock) umschliesst den ganzen Lauf samt Aufraeumen;
+# ein zweiter Lauf (z. B. paralleler tb-ci-Slot) wartet bis zu 30 Minuten.
 set -euo pipefail
+
+LOCK="${LUMEN_E2E_LOCK:-/tmp/lumen-n9-e2e.lock}"
+exec 9>>"$LOCK"
+if ! flock -n 9; then
+    echo "n9-e2e: anderer Lauf haelt $LOCK, warte"
+    flock -w 1800 9 || { echo "n9-e2e: Sperre $LOCK nach 30 min nicht frei" >&2; exit 1; }
+fi
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 COMPOSE=(docker compose -p lumen-n9-e2e -f "$ROOT/deployment/docker-compose.e2e.yml")

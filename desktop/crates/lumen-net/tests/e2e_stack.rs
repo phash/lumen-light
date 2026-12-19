@@ -353,9 +353,13 @@ fn e2e_echter_stack() {
     let id = anonym.send(NetRequest::Detail(preset_id));
     match antwort(&mut anonym, id, &mut ohne) {
         NetEvent::Detail {
-            result: Err(NetError::Server { code, .. }),
+            result: Err(NetError::Server { code, message }),
             ..
-        } => assert!(code.contains("404") || code.contains("not_found"), "{code}"),
+        } => {
+            // GET /presets/{id} antwortet 404 mit {"detail": "Text"} (aeltere Form).
+            assert_eq!(code, "http_404");
+            assert_eq!(message, "Marketplace-Preset nicht gefunden.");
+        }
         e => panic!("Detail nach Zurueckziehen: {e:?}"),
     }
 
