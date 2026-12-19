@@ -194,7 +194,7 @@ export default function Datenschutz() {
         erscheint es weder in der Liste noch im Detail, und weder Preset noch
         Vorschaubild lassen sich noch abrufen. Das Vorschaubild löscht der
         Server dabei sofort. Name, Genre, Beschreibung und Einstellungen des
-        zurückgezogenen Presets bleiben nicht öffentlich gespeichert, damit
+        zurückgezogenen Presets bleiben gespeichert, aber nicht öffentlich, damit
         Meldungen und eine Veröffentlichungssperre nachvollziehbar bleiben,
         bis du dein Konto löschst (Abschnitt 6); sie stehen auch in deinem
         Datenexport. Bereits heruntergeladene Kopien
@@ -241,7 +241,7 @@ export default function Datenschutz() {
         Konto, Profil und veröffentlichte Presets bleiben erhalten, bis du
         dein Konto löschst. Ein zurückgezogenes Preset verliert sofort sein
         Vorschaubild; Name, Genre, Beschreibung und Einstellungen bleiben
-        nicht öffentlich bis zur Kontolöschung gespeichert (Abschnitt 5a).
+        gespeichert, aber nicht öffentlich, bis du dein Konto löschst (Abschnitt 5a).
         Über{" "}
         <span className="text-amber-200">Konto › Konto löschen</span>{" "}
         entfernst du alle Daten unwiderruflich — Profil, alle eigenen Presets
