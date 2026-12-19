@@ -112,7 +112,9 @@ So bleiben Regler-Definitionen, Shader-Konstanten und Server-Validierung synchro
 Wenn neue Adjustments dazukommen (z.B. `clarity`, `dehaze`, `sharpening`), läuft der Workflow so:
 
 1. Schema-Datei erweitern (`adjustments.schema.json`)
-2. Pydantic + TS-Typen neu generieren
+2. `lumen-core`-Typen (Desktop) und Pydantic-Modelle (`backend/app/schemas.py`) von Hand nachziehen; die
+   Sync-Tests `lumen-core/tests/schema_sync.rs` und `backend/tests/test_schema_sync.py` pruefen den Gleichstand
+   (seit N9 keine TS-Typen mehr)
 3. **Migration:** kein DDL nötig (JSONB ist schemafrei). Aber Daten-Migration:
    ```python
    # alembic/versions/00X_add_clarity.py
