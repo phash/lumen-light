@@ -12,6 +12,10 @@
 # Default-Admins (NICHT in Production verwenden):
 #   Keycloak: admin / admin
 #
+# Desktop-App-Login (lumen-net) geht gegen diesen Stack nicht: die App erwartet Keycloak unter
+# /auth am selben Ursprung wie die API (Prod-nginx). Dafuer deployment/docker-compose.e2e.yml
+# bzw. desktop/scripts/n9-e2e.sh.
+#
 # Keycloak importiert hier nur die Realm-JSON; kc_ensure_offline_rule aus
 # deployment/lib/ops.sh laeuft nicht. Eingebaute Dev-Clients koennen deshalb
 # weiter offline_access anfordern (nur Dev, Prod erzwingt deploy.sh).

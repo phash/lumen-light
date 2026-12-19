@@ -42,6 +42,9 @@ Bewertung: Eintritt und Auswirkung jeweils **hoch**, **mittel** oder **niedrig**
 | R15 | **Software-Adapter.** In der Windows-VM nur DX12-WARP. Leistung dort nicht messbar, GPU-Gates SKIP; Paritätstoleranz 0,1 % statt 0,01 %. | sicher | niedrig | Leistung nur auf testbox/reference; Windows-VM prüft Funktion. |
 | R16 | **Treiberabhängige Hashes.** `regler_null`-Hashes gelten nur für UHD 630 anv mit gleichem `driver_info`. Mesa-Update auf testbox bricht sie. | mittel | niedrig: gezählter SKIP | Hashes mit dem N4-Stand neu schreiben, nicht mit dem aktuellen Code. |
 | R17 | **Mesa anv-Absturz bei mehreren Geräten.** Mehrere `Gpu::headless()` parallel stürzten sporadisch mit SIGSEGV ab. | niedrig | mittel | Gemeinsames Gerät `gpu_fuer_test()` (OnceLock); nur `errors.rs` baut eigene Geräte. |
+| R18 | **TLS ohne Post-Quanten-Schlüsseltausch (N9).** `lumen-net` nutzt rustls mit Provider ring; rustls markiert ring dafür als veraltet. aws-lc-rs bräuchte cmake/NASM im Windows-Build. | sicher | niedrig heute | Bei Manuel offen; Wechsel auf aws-lc-rs, wenn der Windows-Build es trägt. |
+| R19 | **Schlüsselbund unter Linux braucht D-Bus (N9).** Ohne `libdbus-1.so.3` startet die App nicht (dynamisch gelinkt), ohne Secret-Service-Dienst bleibt die Anmeldung nur im Speicher. | mittel | mittel | Paket-Abhängigkeit in N10; Hinweis „Anmeldung wird nicht gespeichert.“ in der App. |
+| R20 | **`minClientVersion` nicht clientseitig erzwungen (N9, Ruling R17).** Die App prüft sie beim Lesen des Marketplace, nicht beim Veröffentlichen; der Server lehnt nur zu neue Schema-Versionen ab. | niedrig | niedrig | Bei Bedarf Server-Prüfung der Client-Version. |
 
 ## 11.2 Technische Schulden
 

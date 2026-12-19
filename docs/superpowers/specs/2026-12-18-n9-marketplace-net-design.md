@@ -133,7 +133,7 @@ brächte tokio und hyper.
 - Größe: Gesamt-Request ≤ 1 MiB (globales Body-Limit bleibt). Die App kodiert mit Qualität 85, dann 75, dann 65; passt
   es immer noch nicht, lange Kante 1280 px mit 75. Danach Fehler „Vorschaubild zu groß.“ (praktisch nie).
 - Autorenname (meine Wahl): Veröffentlichen braucht einen Handle (`users.handle`). Fehlt er, zeigt das Formular ein
-  Feld „Name im Marketplace“ und setzt ihn über `PATCH /api/v1/me/profile` (gleiche Regeln wie das Web-Profil). Nie
+  Feld „Name im Marketplace“ und setzt ihn über `PATCH /api/v1/auth/me/profile` (gleiche Regeln wie das Web-Profil). Nie
   E-Mail oder `preferred_username` (ist wegen `registrationEmailAsUsername` die E-Mail) als Autor oder in der
   Konto-Leiste; ohne Handle zeigt die Konto-Leiste „Angemeldet“.
 - `groups`: die App schickt mit, welche Gruppen das Preset setzt (aus `lumen-core`, wie der Preset-Dialog sie heute
@@ -148,7 +148,7 @@ brächte tokio und hyper.
 
 ### Zurückziehen (App und Web, mit Konto)
 
-- App: Marketplace-Bereich „Meine veröffentlichten Presets“ (aus `GET /api/v1/me/published-presets`) mit
+- App: Marketplace-Bereich „Meine veröffentlichten Presets“ (aus `GET /api/v1/auth/me/published-presets`) mit
   „Zurückziehen“. Web: dieselbe Liste unter „Konto“.
 - Zurückziehen geht aus `public` und aus `hidden` (meine Wahl). Aus `hidden` greift dieselbe Sperr-Logik wie heute
   beim Löschen eines auto-versteckten Presets (`pin_publish_block`, `publish_block_floor`, `moderation.py`), damit
@@ -223,11 +223,11 @@ brächte tokio und hyper.
 | GET | `/marketplace/presets/{id}` | nein | Detail (ohne `body`) |
 | GET | `/marketplace/presets/{id}/preview.jpg` | nein | JPEG aus `preset_previews`, `Cache-Control: public, max-age=31536000, immutable`, `ETag` = SHA-256 |
 | GET | `/marketplace/presets/{id}/download` | nein | Preset mit `body`, zählt Download |
-| POST | `/marketplace/presets` | ja | Multipart: Teil `preset` (JSON: `name`, `genre`, `description`, `schemaVersion`, `body`), Teil `preview` (JPEG). 201 + Detail |
+| POST | `/marketplace/presets` | ja | Multipart: Teil `preset` (JSON: `name`, `genre`, `description`, `schemaVersion`, `groups`, `body`; Beispiel `schemas/fixtures/marketplace/publish-request.json`), Teil `preview` (JPEG). 201 + Detail |
 | DELETE | `/marketplace/presets/{id}` | ja, Autor | Zurückziehen (`withdrawn`), 204 |
 | POST | `/marketplace/presets/{id}/report` | ja | wie heute |
-| GET | `/me`, `/me/profile`, `/me/published-presets`, `/me/export` | ja | wie heute, ohne Bild-/Edit-Anteile; `published-presets` nur `public`+`hidden` |
-| DELETE | `/me` | ja, frische Anmeldung | wie heute, ohne Storage-Purge |
+| GET | `/auth/me`, `/auth/me/profile` (auch PATCH), `/auth/me/published-presets`, `/auth/me/export` | ja | wie heute, ohne Bild-/Edit-Anteile; `published-presets` nur `public`+`hidden` |
+| DELETE | `/auth/me` | ja, frische Anmeldung | wie heute, ohne Storage-Purge |
 | — | Admin-Routen | Admin | Nutzer, Meldungen, Stats (ohne Bilder/Feedback; dazu Downloads gesamt/heute, Presets je Status) |
 
 - `minClientVersion`: App unterhalb → Marketplace zeigt „Bitte Lumen aktualisieren.“ mit Link zur Download-Seite,

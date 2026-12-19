@@ -22,7 +22,7 @@ Meilenstein-Specs und dem Workspace selbst (`desktop/Cargo.toml`, `desktop/deny.
 | Gemeinsame Datenquellen | `schemas/edit-groups.json`, `schemas/default-presets.json` und `schemas/lensfun-profiles.json` werden per `include_str!` aus `schemas/` an der Repo-Wurzel in `lumen-core` eingebettet. `schemas/adjustments.schema.json` liest nur der Schema-Sync-Test (`lumen-core/tests/schema_sync.rs`). Seit N9 liegen sie dort (vorher `backend/schemas/`, `infra/lensfun/`) | Plan N1, Builder-Ruling 1; Ledger N7 |
 | Orakel für die Logik | Der TS-Code des Web-Editors ist das Orakel für `lumen-core`. Vektoren aus `frontend/scripts/vectors/`, Toleranz 1e-14 relativ | [Plan N1](../../superpowers/plans/2026-11-28-n1-lumen-core.md) |
 | Look-Referenz | Goldens kommen aus dem WebGL-Renderer (`frontend/golden/`, `pnpm golden`), Toleranz max. 2/255 | Ledger N2 |
-| Kein Netz | Netzwerk nur auf Zutun des Nutzers. Der Workspace hat heute keine Netzwerk-Abhängigkeit; `lumen-net` ist für N9 geplant | Spec, Anti-Ziele |
+| Kein Netz | Netzwerk nur auf Zutun des Nutzers (Marketplace öffnen, Anmelden, Veröffentlichen). Einziger Netz-Baustein ist `lumen-net` (N9), sein Thread startet erst beim ersten Auftrag; kein Netz beim Start oder im Hintergrund | Spec, Anti-Ziele |
 
 ## 2.2 Organisatorische Randbedingungen
 

@@ -41,6 +41,8 @@ Thread-Namen in diesem Kapitel stammen aus dem Code (`std::thread::Builder::name
 | `lumen-thumb-io-<i>` | App | 5 |
 | `lumen-thumb-gpu` | `lumen-gpu/src/thumb.rs` | 6 |
 | `lumen-export`, `lumen-export-decode` | `app/lumen/src/export_worker.rs` | 7 |
+| `lumen-net`, `lumen-net-login`, `lumen-net-browser` | `lumen-net/src/worker.rs`, `loopback.rs`, `browser.rs` | – (N9) |
+| `lumen-mkt-img` | `app/lumen/src/marketplace/previews.rs` | – (N9) |
 
 ## 6.1 Bild öffnen im Editor
 

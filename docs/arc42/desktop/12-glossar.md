@@ -78,7 +78,7 @@ Bausteinen in der [Bausteinsicht](05-bausteinsicht.md), Grenzwerte in
 
 | Begriff | Bedeutung |
 |---|---|
-| **Phase N (N0–N10)** | Meilensteine der Desktop-App: N0 Spike, N1 `lumen-core`, N2 RAW + GPU, N3 Editor-UI, N4 Geometrie/Masken, N5 Detail, N6 Katalog, N7 Lupe/Presets, N8 Export, N9 `lumen-net` + Server-Umbau, N10 Paketierung (N9 und N10 offen). Mit N9 wandern die gemeinsamen Schemas nach `schemas/` (Web-Abschaltung). |
+| **Phase N (N0–N10)** | Meilensteine der Desktop-App: N0 Spike, N1 `lumen-core`, N2 RAW + GPU, N3 Editor-UI, N4 Geometrie/Masken, N5 Detail, N6 Katalog, N7 Lupe/Presets, N8 Export, N9 `lumen-net` + Server-Umbau, N10 Paketierung (N10 offen). Mit N9 wandern die gemeinsamen Schemas nach `schemas/` (Web-Abschaltung). |
 | **Spike** | Wegwerf-Versuch zur Klärung eines Risikos (N0: S1–S5; später `spikes/n5-denoise`, `spikes/n8-noise`). Nicht in `make ci`. |
 | **Spec / Plan / Ledger** | Design-Dokument je Phase (`docs/superpowers/specs/`), Umsetzungsplan in Tasks und laufendes Protokoll mit Messwerten, Rulings und „Interfaces as built“ (`docs/superpowers/plans/`). |
 | **Ruling** | Protokollierte Entscheidung mit Begründung („why“) und Folgen („cost if wrong“), von Manuel oder im Ablauf getroffen. |

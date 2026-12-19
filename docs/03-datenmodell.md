@@ -99,11 +99,13 @@ Das `adjustments`-Feld speichert genau die Werte, die als Shader-Uniforms gesetz
 }
 ```
 
-**Wichtig:** Ablegen unter `schemas/adjustments.schema.json` und in BEIDEN Welten konsumieren:
-- Backend: Pydantic-Modell wird daraus generiert (siehe `backend/app/schemas.py`)
-- Frontend: TypeScript-Typen werden daraus generiert (`json-schema-to-typescript`)
+**Wichtig:** Single Source ist `schemas/adjustments.schema.json` an der Repo-Wurzel (seit N9):
+- Desktop: `lumen-core` prueft seine Regler per Schema-Sync-Test gegen die Datei.
+- Backend: Pydantic-Modelle in `backend/app/schemas.py` (Validierung der Marketplace-Presets), Testabgleich
+  gegen dieselbe Datei.
+- Das Web-Frontend hat seit N9 keinen Editor mehr und generiert keine Typen daraus.
 
-So bleiben Slider-Definitionen, Shader-Uniforms und DB-Validierung synchron.
+So bleiben Regler-Definitionen, Shader-Konstanten und Server-Validierung synchron.
 
 ## Schema-Evolution
 

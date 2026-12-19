@@ -35,6 +35,7 @@ graph TD
     sys["libraw-sys"]
     manifest["lumen-plugin-manifest"]
     api["lumen-plugin-api"]
+    net["lumen-net"]
 
     app --> core
     app --> raw
@@ -44,6 +45,7 @@ graph TD
     app --> export
     app --> manifest
     app --> api
+    app --> net
 
     bench --> core
     bench --> raw
@@ -74,6 +76,9 @@ Auffällig:
 - `lumen-export` kennt weder GPU noch egui noch Katalog. Es hängt nur an
   `lumen-raw` (Bildtyp `Rgb16Image`).
 - Nur `lumen-raw` spricht `libraw-sys` an.
+- `lumen-net` (N9) hat keine Workspace-Abhängigkeit (nur `lumen-core` als
+  `dev-dependency` für den Vertragstest) und kennt weder egui noch GPU noch
+  Katalog. Nur die App nutzt es, über den Port `NetPort`.
 - Die Plugin-Crates haben keinen Host. Die App nutzt sie heute für deklarative
   Panels und den Ausdrucks-Auswerter des Befehlsbusses.
 
@@ -113,9 +118,10 @@ Leistungsgrenzen je Baustein stehen in den
 | `lumen-sidecar` | Begleitdatei `.lumen`, atomares Schreiben, Daten-/Konfig-/Cache-Ordner | `desktop/crates/lumen-sidecar` |
 | `lumen-catalog` | SQLite-Katalog, Import, Kamera-Import, Watcher, XMP, Vorschaubild-Cache, Presets, Batch | `desktop/crates/lumen-catalog` |
 | `lumen-export` | Export-Optionen, Namen, Verkleinern, Kodieren, Schreiben ohne Überschreiben | `desktop/crates/lumen-export` |
+| `lumen-net` | Marketplace-Client: Wire-Typen, HTTPS, Anmeldung (PKCE, Loopback), Token-Ablage im Schlüsselbund, Netz-Thread `lumen-net` | `desktop/crates/lumen-net` |
 | `lumen-plugin-manifest`, `lumen-plugin-api` | Manifest-, Paket- und Signaturformat, WIT-Paket, deklarative Panels | `desktop/crates/lumen-plugin-*` |
 | `tools/bench` | Leistungsmessung und Gates (`lumen-bench`) | `desktop/tools/bench` |
-| `app/lumen` | Die Desktop-App (eframe/egui 0.37): Editor, Bibliothek, Lupe, Vergleich, Presets, Export | `desktop/app/lumen` |
+| `app/lumen` | Die Desktop-App (eframe/egui 0.37): Editor, Bibliothek, Lupe, Vergleich, Presets, Export, Marketplace | `desktop/app/lumen` |
 
 ### Wichtige Schnittstellen zwischen den Bausteinen
 
@@ -129,6 +135,8 @@ Leistungsgrenzen je Baustein stehen in den
 | `Catalog` + `CatalogEvent` | `lumen-catalog` | App (über `CatalogPort`), Bench | Asynchrone Aufrufe, Ergebnisse über `poll()` |
 | `SidecarStore` (Schreiben), `load` (Lesen) | `lumen-sidecar` | `SidecarStore`: App (`lumen-io` u. a.); `load`: App und Katalog (`sidecar_sync`) | Lesen und Schreiben der `.lumen`-Datei; der Katalog schreibt sie nie |
 | `ExportOptions`, `resize_to`, `encode`, `write_new`/`write_new_in` | `lumen-export` | App (`export_worker`, `write_new_in`), Bench (`write_new`) | Export ohne GPU-Teil |
+| `Net` + `NetRequest`/`NetEvent` | `lumen-net` | App (über `NetPort`, `net_bridge::LazyNet`) | Aufträge per Kanal, Antworten über `poll()` aus `logic()`, `NetEvent::LoginState` für den Anmeldestand |
+| `encode_preview_under` | `lumen-export` | App (Vorschaubild beim Veröffentlichen) | JPEG ohne EXIF unter einer Byte-Grenze (Stufen 1600/85 bis 1280/75) |
 
 ## 5.2 Ebene 2: die Crates
 
@@ -296,8 +304,10 @@ graph LR
 | `hooks`, `ids` | Interne Hook-Registries (`ImportHook`, `ActionHook`), Kennungen `ImageId`, `FolderId`, `JobId` … |
 
 **Schema.** `PRAGMA application_id` = `0x4C554D4E`. Migrationen
-`migrations/001_init.sql` und `migrations/002_presets.sql` (N7: Presets,
-Tombstones, Batch-Rückgängig); `KNOWN_VERSION` ist auf diesem Branch 2.
+`migrations/001_init.sql`, `migrations/002_presets.sql` (N7: Presets,
+Tombstones, Batch-Rückgängig) und `migrations/003_marketplace.sql` (N9: Autor,
+Veröffentlichungs- und Download-Zeit, Konto-Merkmal, höchstens ein
+heruntergeladenes Preset je Server-ID); `KNOWN_VERSION` 3.
 
 **Ablage.** `desktop/crates/lumen-catalog/src/`, `migrations/`.
 
@@ -461,6 +471,37 @@ Eingebaute Sektionen der Seitenleiste stehen als `PanelDesc`-Daten in
 | Selbsttest | `lumen --selftest PFAD` → `selftest.json`; `--selftest-catalog ORDNER` → `catalog-selftest.json` | `selftest::run`, `SelftestReport` | `src/selftest.rs`, `src/selftest/catalog.rs` |
 | Diagnose | `LUMEN_DIAG=frames` im Fenster; `library` und `loupe` ohne Fenster auf einer Offscreen-Textur | `diag_headless::run`, `Offscreen` | `src/diag.rs`, `src/diag_headless.rs`, `src/diag_loupe.rs` |
 | Kommandozeile, Öffnen | `lumen [PFAD]`, Dateidialog und Drag & Drop | — | `src/cli.rs`, `src/main.rs`, `src/open_ui.rs`, `src/folder.rs` |
+
+#### `marketplace/` (Marketplace, N9)
+
+| Baustein | Zweck | Ablage |
+|---|---|---|
+| `NetPort`, `LazyNet` | Einziger Zugang der App zum Netz; startet `lumen-net` erst beim ersten Auftrag. kittests: `FakeNet` | `src/net_bridge.rs`, `tests/common/fake_net.rs` |
+| `state`, `ui` | Bereich Marketplace (`View::Marketplace`, `builtin.view.marketplace`): Liste mit Genre/Sortierung/Weiterblättern, Detail, Herunterladen in den Katalog (`add_marketplace_preset`) | `src/marketplace/` |
+| `previews` | Vorschaubilder dekodieren auf `lumen-mkt-img`, eigene Textur-LRU (48 MiB) | `src/marketplace/previews.rs` |
+| `account` | Anmelden/Abmelden (`builtin.account.*`), Handle, „Meine veröffentlichten Presets“ mit Zurückziehen, Melden | `src/marketplace/account.rs` |
+| `publish`, `preview_render`, `app/publish` | Veröffentlichen aus dem Preset-Dialog: Formular, Vorschaubild auf `lumen-export`, Handle, Upload; Server-ID am Preset (`set_preset_remote`) | `src/marketplace/publish.rs`, `src/marketplace/preview_render.rs`, `src/app/publish.rs` |
+
+### 5.2.11 `lumen-net`
+
+**Zweck.** Alles, was die App mit dem Server spricht (N9). Kein egui, keine GPU,
+kein Katalog.
+
+| Modul | Verantwortung |
+|---|---|
+| `wire` | Serde-Typen des Wire-Vertrags (`Meta`, `PresetSummary`, `PresetPage`, `PresetDownload`, `PublishRequest`, `Profile`, `OwnPreset`, `ApiError`), Fixtures `schemas/fixtures/marketplace/` |
+| `client` | `ServerUrl` (nur `https://` außer Loopback), HTTP über `ureq` 3 + rustls (ring) mit Wurzeln aus dem Betriebssystem (`rustls-platform-verifier`), Zeitlimits 10 s/30 s, keine Weiterleitungen, Größengrenzen |
+| `worker` | `Net` (Thread `lumen-net`), `NetRequest`/`NetEvent`, Abbruch älterer Aufträge |
+| `auth`, `pkce`, `loopback`, `browser` | PKCE S256, OIDC-Discovery unter `<Server>/auth/realms/lumen` (Endpunkte am selben Ursprung), Loopback-Empfänger `lumen-net-login` auf `127.0.0.1`, System-Browser (`lumen-net-browser`), Erneuern, Widerruf beim Abmelden, Konto-Merkmal |
+| `token_store` | `TokenStore`: `KeyringStore` (Dienst `lumen`, Eintrag je Server; Linux Secret Service über libdbus, Windows Credential Manager), Rückfall `MemoryStore` |
+| `error` | `NetError` mit fertigen deutschen Texten, Server-Fehlerformat `{"detail": {"code", "message"}}` |
+
+Tests: `tests/client_local.rs`, `tests/auth_flow.rs` (gespielter Keycloak),
+`tests/wire_fixtures.rs`, `tests/token_store.rs` (nie der echte Schlüsselbund)
+und `tests/e2e_stack.rs` (`#[ignore]`, echter Stack über
+`desktop/scripts/n9-e2e.sh`).
+
+**Ablage.** `desktop/crates/lumen-net/src/`.
 
 ## 5.3 Verweise
 

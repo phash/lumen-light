@@ -2,13 +2,13 @@
 
 Architekturdokumentation der nativen RAW-Entwickler-App „Lumen“ (Phase N). Die App ist in Rust
 geschrieben (egui 0.37, wgpu 30, LibRaw 0.22.3) und liegt als eigener Cargo-Workspace in `desktop/`.
-Sie bearbeitet RAW-Dateien lokal, ohne Upload und ohne Konto. Sie verwaltet Bilder in einem
+Sie bearbeitet RAW-Dateien lokal, ohne Upload und ohne Konto (ein Konto braucht nur, wer im Marketplace veröffentlicht). Sie verwaltet Bilder in einem
 SQLite-Katalog und speichert den Bearbeitungsstand in Begleitdateien `.lumen` neben dem Foto.
 Look und Logik bleiben gleich wie im Web-Editor: der TypeScript-Code ist das Orakel, die WebGL-Goldens
 die Look-Referenz.
 
-- **Stand:** 2026-12-17
-- **Branch:** `feat/desktop-n7` (umgesetzt: N0 Spike bis N8 Export; N9 und N10 offen)
+- **Stand:** 2026-12-19
+- **Branch:** `feat/n9-marketplace` (umgesetzt: N0 Spike bis N9 Marketplace; N10 offen)
 - **Verantwortlich:** Manuel
 - **Web-Pendant:** [arc42 — Lumen · light](../README.md) (Web-App: FastAPI, React, WebGL2)
 - **Spiegelung:** Diese Doku wird im MRD-Projekt „Lumen Desktop“ gespiegelt. Maßgeblich ist die

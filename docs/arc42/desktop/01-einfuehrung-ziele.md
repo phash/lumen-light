@@ -41,8 +41,12 @@ Lumen Desktop ist eine Lightroom-Alternative für einen Nutzer, lokal und ohne C
 - **Export**: JPEG, PNG und 16-bit-TIFF in voller Auflösung, auch als Stapel, über dieselbe
   GPU-Pipeline wie die Vorschau. Siehe [Spec N8](../../superpowers/specs/2026-12-11-n8-export-design.md).
 
-Noch nicht umgesetzt (Roadmap N9/N10): Marketplace, Teilen mit Konto, Feedback und Update-Check
-(geplantes Crate `lumen-net`), Paketierung und Download-Seite.
+- **Marketplace (N9)**: Presets anderer lesen und herunterladen ohne Konto; mit optionalem Konto
+  (Anmeldung im System-Browser, Token im Schlüsselbund) eigene Presets veröffentlichen, zurückziehen
+  und fremde melden. Crate `lumen-net`, Netz nur auf Zutun des Nutzers. Siehe
+  [Spec N9](../../superpowers/specs/2026-12-18-n9-marketplace-net-design.md).
+
+Noch nicht umgesetzt (Roadmap N10): Paketierung, Update-Check und Feedback aus der App.
 
 ### Nicht-Ziele (v1)
 
@@ -66,8 +70,8 @@ Diese Fälle gelten als Fehlschlag, auch wenn die App technisch läuft:
 
 ### Stand
 
-Phase N ist in Meilensteine geschnitten. N0 (Spike) bis N8 (Export) sind umgesetzt, die Abnahmen
-liegen teils noch bei Manuel. Der neueste Stand ist der Branch `feat/desktop-n7`.
+Phase N ist in Meilensteine geschnitten. N0 (Spike) bis N9 (Marketplace) sind umgesetzt, die Abnahmen
+liegen teils noch bei Manuel. Der neueste Stand ist der Branch `feat/n9-marketplace`.
 
 | Meilenstein | Inhalt |
 |---|---|
@@ -80,7 +84,8 @@ liegen teils noch bei Manuel. Der neueste Stand ist der Branch `feat/desktop-n7`
 | N6 | `lumen-catalog`: Katalog, Import, Kamera-Import, Watcher, XMP, Bibliothek |
 | N7 | Lupe, Vergleich, 1:1-Zoom, lokale Presets, YAML, Batch-Apply |
 | N8 | `lumen-export`: JPEG/PNG/TIFF16, Kachel-Render, Stapel |
-| N9, N10 | `lumen-net` + Server-Umbau, Paketierung (offen) |
+| N9 | `lumen-net`: Marketplace, Login, Veröffentlichen; Server nur noch Marketplace und App-Download |
+| N10 | Paketierung (offen) |
 
 ## 1.2 Qualitätsziele
 
@@ -92,7 +97,7 @@ Die fünf wichtigsten Qualitätsziele, nach Priorität. Die Grenzwerte sind hart
 | 1 | Reaktionszeit unter Linux | Regler, Öffnen und Raster fühlen sich sofort an | `core_p95` < 8 ms GPU-Zeit je Frame (testbox und reference). Öffnen Z6III-NEF: Vorschau 300 ms (testbox) / 150 ms (reference), bearbeitbar 2 000 ms / 1 250 ms, voll 3 000 ms / 1 500 ms |
 | 2 | Look-Gleichheit mit dem Web-Editor | Presets sehen gleich aus wie im Web | Goldens aus dem WebGL-Renderer, Toleranz max. 2/255; ΔE2000 < 1 im Mittel pro Bild; 76 Vergleiche grün |
 | 3 | Unversehrtheit der Daten | Originale und Speicherkarte werden nie verändert, kein halber Stand | Originale nie geschrieben, auf der Karte nichts geschrieben; Kamera-Import kopiert mit SHA-256 über Temp-Datei, `fsync` und `rename`; Katalog wird nie ohne Sicherung migriert |
-| 4 | Lokalität und Privatsphäre | Alles läuft ohne Netz und ohne Konto | Keine Netzwerkverbindung ohne Zutun des Nutzers; heute keine Netzwerk-Abhängigkeit im Workspace |
+| 4 | Lokalität und Privatsphäre | Alles läuft ohne Netz und ohne Konto | Keine Netzwerkverbindung ohne Zutun des Nutzers; einziger Netz-Baustein `lumen-net` (N9), Thread erst beim ersten Auftrag |
 | 5 | Prüfbarkeit und Portabilität | Jeder Stand ist automatisch prüfbar, auf Linux und Windows | `make -C desktop ci` (fmt, clippy `-D warnings`, test, deny) grün; Windows-VM `GESAMT FAILED=0`; kittest-Test-IDs = Web-`data-testid` (`tests/ui_ids.rs`) |
 
 ## 1.3 Stakeholder

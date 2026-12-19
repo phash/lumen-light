@@ -127,7 +127,8 @@ gepinnt). Crates: `libraw-sys` (LibRaw 0.22.3 statisch, LGPL-2.1 oder CDDL), `lu
 `box_downscale`), `lumen-gpu` (wgpu 30, WGSL-Port aus `shaders.ts`), `lumen-core` (reine Editor- und
 Bibliothekslogik, portiert aus dem frueheren Web-Code, kein I/O, kein GPU), `lumen-sidecar` (`.lumen`-Format,
 atomares Schreiben, Ausweichordner, `app_dirs`), `lumen-catalog` (N6: SQLite-Katalog, Import, Kamera-Import,
-Watcher, XMP, Vorschaubild-Cache; nie an `lumen-gpu`/egui), `tools/bench` (`lumen-bench`, N6 zusaetzlich
+Watcher, XMP, Vorschaubild-Cache; nie an `lumen-gpu`/egui), `lumen-export` (N8), `lumen-net` (N9: Marketplace-Client,
+Login, Netz-Thread), `tools/bench` (`lumen-bench`, N6 zusaetzlich
 `lumen-bench catalog`), App `app/lumen` (eframe/egui 0.37, N3-Editor + N4 Geometrie/Masken + N5 Detail +
 N6 Bibliothek, Binary `lumen`).
 `spikes/ui-proto` = egui-Wegwerf-Prototyp, eigener Workspace, nicht in `make ci`.
@@ -405,6 +406,47 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   `--selftest-catalog`: neue Schritte `presets_default`, `lupe`, `batch_applied` und Felder `loupe_tile_hash`,
   `presets_default` (20), `batch_applied` (2), `batch_sidecars` (Windows: `selftest.ps1 -Catalog` + `install.bat` pruefen).
   Windows `PFLICHT_TESTS` + 25 N7-Binaries (175 gesamt).
+- **Marketplace in der App (N9)**: Crate `lumen-net` (ohne egui/GPU/Katalog): Wire-Typen (`wire.rs`, camelCase, Fixtures
+  `schemas/fixtures/marketplace/`), `ServerUrl` (nur `https://`, ausser `127.0.0.1`/`localhost`), Client `ureq` 3 mit rustls
+  (Provider ring, ohne Post-Quanten-Schluesseltausch) und `rustls-platform-verifier` = **Wurzeln aus dem Betriebssystem**
+  (Windows CryptoAPI; Linux System-Zertifikate ueber rustls-native-certs; gesetztes `SSL_CERT_FILE`/`SSL_CERT_DIR` ersetzt
+  den System-Speicher ganz, dann gelten nur diese Zertifikate; keine eingebauten webpki-roots), Zeitlimits Verbinden 10 s / gesamt 30 s, keine Weiterleitungen. **Threads**:
+  `lumen-net` (einziger Netz-Thread, erst beim ersten Auftrag gestartet: `net_bridge::LazyNet`, kein Netz beim Start oder
+  im Hintergrund), Kurzlaeufer `lumen-net-login` (Loopback-Empfaenger) und `lumen-net-browser`; App `lumen-mkt-img`
+  (JPEG-Dekodieren der Marketplace-Vorschauen, Texturbudget 48 MiB, Ruling R11). Server-URL `settings.toml` `[net] server`
+  (Standard `https://lumen.mr-development.de`), Env `LUMEN_SERVER_URL`. Konto-Aufrufe unter **`/api/v1/auth/me/*`**
+  (Profil/Handle, eigene Presets), Marketplace unter `/api/v1/marketplace/*`, `GET /api/v1/meta` (`minClientVersion`
+  wird beim Lesen geprueft, beim Veroeffentlichen nicht, Ruling R17).
+  **Login**: PKCE S256 im System-Browser, Client `lumen-desktop`, Scope `openid offline_access`, Redirect exakt
+  `http://127.0.0.1:<ephemerer Port>/callback` (Realm `redirectUris ["http://127.0.0.1/callback"]`, KC ignoriert den Port),
+  Abbruch nach 5 min. **Keycloak muss unter `/auth` am selben Ursprung wie die API laufen** (Discovery
+  `<server>/auth/realms/lumen/.well-known/...`, Token-/Widerrufs-Endpunkt muessen denselben Ursprung haben): Prod-nginx tut das;
+  `deployment/docker-compose.dev.yml` (KC auf :18080 ohne `/auth`) taugt fuer den App-Login nicht, dafuer
+  `deployment/docker-compose.e2e.yml`. Refresh-Token im OS-Schluesselbund (`keyring`, Dienst `lumen`, Eintrag je Server;
+  Linux Secret Service ueber **libdbus**: `libdbus-1.so.3` ist Laufzeit-Abhaengigkeit des Linux-Pakets; Windows
+  Credential Manager), ohne Schluesselbund nur im Speicher mit Hinweis „Anmeldung wird nicht gespeichert.“
+  (`account-not-persistent`). Nie Token in Logs/`settings.toml`/Katalog: die App darf keinen Logger installieren, der
+  `ureq`/`ureq_proto`/`rustls` unter WARN durchlaesst. Konto-Merkmal = hex SHA-256(Ursprung + Profil-ID).
+  **UI**: Bereich Marketplace (`View::Marketplace`, `builtin.view.marketplace`, Liste/Detail/Herunterladen/Melden, eigene
+  Presets mit Zurueckziehen), Befehle `builtin.account.login`/`logout`; bereichsinterne Aktionen ohne Taste laufen als
+  `MktAction` ausserhalb des CommandBus (Ruling R12). Test-IDs `marketplace-*`, `account-*`, `preset-publish-*`,
+  `marketplace-card-{id}`, `my-published-withdraw-{id}` (`ui/ids.rs`). **Veroeffentlichen** nur aus dem Preset-Dialog im
+  Editor: Vorschaubild = offenes Editor-Bild mit Basis ohne Edit + Preset, gerendert auf `lumen-export`
+  (`lumen_export::encode_preview_under`, Stufen 1600/85..1280/75 unter 1 MiB minus Preset-JSON, ohne EXIF), danach
+  ggf. Handle, dann Multipart-POST; Erfolg merkt Server-ID/Datum/Konto am Preset (`set_preset_remote`). Abbrechen bis
+  zum Senden; ein ungesendeter Auftrag wird bei jedem Schliessen verworfen. `preset-update-private` entfiel.
+  **Katalog-Migration `003_marketplace.sql`** (`KNOWN_VERSION` 3): `presets.author`, `remote_published_at`,
+  `downloaded_at`, `remote_account`, Unique `presets_remote_marketplace (remote_id) WHERE origin = 'marketplace'`;
+  003 wurde vor der Veroeffentlichung in place geaendert (R16): Dev-Kataloge mit `user_version` 3 von vor `11ced26`
+  loeschen. Neue `Catalog`-API `add_marketplace_preset` -> `MarketplacePresetAdded`, `set_preset_remote` -> `PresetChanged`.
+  **Ende-zu-Ende**: `desktop/scripts/n9-e2e.sh` (Postgres, Keycloak unter `/auth`, nginx als Ursprung `127.0.0.1:18480`,
+  alle Container `network_mode: host`, Backend aus `backend/.venv` auf 18482) + `lumen-net`-Test
+  `--ignored e2e_echter_stack` (Login ueber das echte KC-Formular, Handle, Veroeffentlichen, eigene Presets, anonym
+  Liste/Vorschau/Download, Zurueckziehen, Abmelden), ~20 s, Gate `e2e` in `ci.sh`. **Testrechner b550** (`ssh b550`,
+  `~/work/lumen-n9`, RTX 3080 NVIDIA, kein tb-run, kein sudo, Manuels Desktop: nichts laufen lassen): Entwicklungslaeufe
+  und E2E; NVIDIA stuerzt beim Vulkan-Teardown nach bestandenen Tests ab (R14: Binary gruen, wenn alle Tests ok);
+  Windows-VM, Gates und voller `ci.sh` bleiben auf testbox. Plan + Ledger `docs/superpowers/plans/2026-12-18-n9-marketplace.md`,
+  `...-n9-ledger.md`, Spec `docs/superpowers/specs/2026-12-18-n9-marketplace-net-design.md`.
 - **Begleitdatei `.lumen`** (`lumen-sidecar`): `<exakter Dateiname>.lumen` neben dem Foto (z. B.
   `DSC_0001.NEF.lumen`), nie `.xmp`. Inhalt = `lumenSidecar: 1`, `writer`, `savedAt`, `image` (`path`, `fileName`,
   `size`, SHA-256-`fingerprint`), `editState` (Web-Edit-State); Schema `schemas/lumen-sidecar.schema.json` (Repo-Wurzel, Builder-Ruling 1,
@@ -569,7 +611,7 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   (N4: 84 Testbinaries, kittests auf WARP ~10 min; mit 30 min kam kein Ergebnis; N5: 91 Testbinaries,
   ~48 min gesamt, `install.bat` schreibt Zeiten je Binary nach `share/progress.log`; N6: 135 Testbinaries,
   `lumen-catalog`-Tests dynamisch aus `crates/lumen-catalog/tests/*.rs`, Katalog-Selbsttest mit
-  `subst K: C:\lumen-card` als Karte und 10 000 Dateien in `C:\lumen-watch` fuer `watcher_start_ms`). `build-windows.sh`
+  `subst K: C:\lumen-card` als Karte und 10 000 Dateien in `C:\lumen-watch` fuer `watcher_start_ms`; N9: 185 Testbinaries inkl. `lumen-net`, VM ~80 min -> `--timeout 100`). `build-windows.sh`
   bricht ab, wenn ein Binary aus `PFLICHT_TESTS` fehlt, und schreibt `goldens-png.expected` (78 PNGs),
   das `install.bat` einzeln prueft. Build mit `CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0
   CARGO_PROFILE_TEST_DEBUG=0` (Platte).
@@ -765,6 +807,14 @@ GitHub Actions sind abgeschaltet. E2E nicht in der Pipeline (Stack-Compose dauer
 
 - **Phase N (Desktop, Rust)**: je Meilenstein Status, Branch und offene Entscheidungen; Messwerte und Verlauf stehen
   im jeweiligen Ledger `docs/superpowers/plans/<datum>-n<x>-ledger.md`, Technik im Abschnitt „Desktop“ oben.
+  - **N9** Marketplace in der App (`lumen-net`, Login/Schluesselbund, Bereich Marketplace, Veroeffentlichen, Katalog-
+    Migration 003) + Server-Umbau (nur Marketplace und App-Download, Migration `017_desktop_split`, Web ohne Editor/
+    Bibliothek/Upload/Garage/Feedback, `schemas/` an der Repo-Wurzel): Umsetzung fertig 2026-12-19 (Plan Tasks 0–15),
+    Branch `feat/n9-marketplace`, nicht gepusht. E2E (`n9-e2e.sh`) gruen, Windows-VM `GESAMT FAILED=0` (185 Testbinaries), voller `ci.sh` 2026-12-19 gruen bis auf Katalog-Gate unter fremder Last, Wiederholung auf ruhiger testbox gruen. Ledger
+    `2026-12-18-n9-ledger.md`.
+    Offen bei Manuel: ring ohne Post-Quanten-Schluesseltausch; serde_json-Pin 1.0.157/curve25519-dalek 5.1.0 (advisories);
+    Runbook-Schritt Redis-Volume entfernen; `minClientVersion` clientseitig nicht erzwungen (R17); Dev-Kataloge
+    `user_version` 3 vor `11ced26` loeschen (R16); Prod-Deploy (Migration 017 nicht umkehrbar); Abnahme.
   - **N7** Lupe, Vergleich, 1:1-Zoom, Schaerfe-Overlay, Tasten mit Scope, lokale Presets + 20 Defaults, YAML,
     Batch-Apply mit Rueckgaengig: Umsetzung fertig 2026-12-16 (Plan Tasks 0–18), Branch `feat/desktop-n7`, nicht
     gepusht. Voller `ci.sh` 2026-12-16 gruen (Wiederholung auf ruhiger testbox), Windows-VM `GESAMT FAILED=0`;
