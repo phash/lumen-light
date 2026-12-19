@@ -982,3 +982,94 @@ fn veroeffentlicht_waehrend_abgleich_echter_weg() {
         .collect();
     assert_eq!(entkoppelt, vec![PresetId(24)]);
 }
+
+// ----- Review Fixrunde 2 -----
+
+/// Formular gesendet, Vorschau rendert noch (kein `Publish`).
+fn gesendet_vor_publish(t: &mut T) -> u64 {
+    t.formular(Some("lichtmaler"));
+    t.ausfuellen();
+    t.senden();
+    let (id, _) = t.vorschau().expect("Vorschau-Auftrag");
+    assert!(t.publish().is_none());
+    id
+}
+
+/// Spaete Vorschau: es darf nichts veroeffentlicht werden.
+fn spaete_vorschau_ohne_publish(t: &mut T, id: u64) {
+    t.export.push_preview(PreviewDone {
+        id,
+        result: Ok(JPEG.to_vec()),
+    });
+    t.laufen(3);
+    assert!(t.publish().is_none(), "nichts veroeffentlicht");
+    assert!(!t.l.a().publishing(), "Auftrag verworfen");
+    assert!(
+        t.export.0.lock().unwrap().cancelled_previews.contains(&id),
+        "Vorschau aus der Warteschlange genommen"
+    );
+}
+
+#[test]
+fn esc_vor_senden_verwirft_auftrag() {
+    let mut t = editor("t14f2-esc");
+    let id = gesendet_vor_publish(&mut t);
+    t.l.taste(Key::Escape, Modifiers::NONE);
+    t.laufen(2);
+    assert!(
+        !t.l.gibt(ids::PRESET_PUBLISH_PANEL),
+        "Esc schliesst vor dem Senden"
+    );
+    spaete_vorschau_ohne_publish(&mut t, id);
+}
+
+#[test]
+fn preset_wechsel_vor_senden_verwirft_auftrag() {
+    let mut t = editor("t14f2-wechsel");
+    let id = gesendet_vor_publish(&mut t);
+    // Auswahl im Dialog unter dem Formular aendern (wie ein Klick auf eine
+    // andere Zeile).
+    t.l.app()
+        .__preset_dialog_mut()
+        .expect("Dialog")
+        .select(PresetId(24));
+    t.laufen(2);
+    assert!(!t.l.gibt(ids::PRESET_PUBLISH_PANEL));
+    spaete_vorschau_ohne_publish(&mut t, id);
+}
+
+#[test]
+fn dialog_zu_vor_senden_verwirft_auftrag() {
+    let mut t = editor("t14f2-dialog-zu");
+    let id = gesendet_vor_publish(&mut t);
+    t.l.app().dispatch(cmd::VIEW_LIBRARY);
+    t.laufen(2);
+    assert!(!t.l.a().preset_dialog_open());
+    spaete_vorschau_ohne_publish(&mut t, id);
+}
+
+#[test]
+fn neu_dekodieren_gescheitert_beendet_mit_fehler() {
+    let mut t = editor("t14f2-refill");
+    t.l.warte("Vollbild", |l| l.a().__has_full_image());
+    // Datei weg, Vollbild abgegeben: das Neu-Dekodieren scheitert.
+    let pfad = t.l.a().session().expect("Sitzung").path.clone();
+    std::fs::remove_file(&pfad).unwrap();
+    t.l.app().__forget_full_image();
+    t.formular(Some("lichtmaler"));
+    t.ausfuellen();
+    t.senden();
+    t.l.warte("Fehler", |l| l.gibt(ids::PRESET_PUBLISH_ERROR));
+    assert_eq!(
+        t.l.text(ids::PRESET_PUBLISH_ERROR),
+        strings::PRESET_PUBLISH_FULL_FAILED
+    );
+    assert!(!t.l.a().publishing());
+    for _ in 0..20 {
+        t.laufen(1);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(t.l.a().__full_reloads(), 1, "genau ein Neu-Dekodieren");
+    assert!(t.vorschau().is_none());
+    assert!(!t.senden_aus(), "erneut senden moeglich");
+}

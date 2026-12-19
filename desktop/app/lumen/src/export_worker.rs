@@ -174,6 +174,9 @@ pub trait ExportBackend: Send {
     /// per `poll_previews`.
     fn start_preview(&self, job: PreviewJob) -> u64;
     fn poll_previews(&self) -> Vec<PreviewDone>;
+    /// Wartende Vorschau verwerfen (eine laufende rendert zu Ende, ihr
+    /// Ergebnis verwirft die App).
+    fn cancel_preview(&self, id: u64);
 }
 
 struct Stapel {
@@ -539,6 +542,10 @@ impl ExportBackend for ExportWorker {
 
     fn poll_previews(&self) -> Vec<PreviewDone> {
         std::mem::take(&mut self.geteilt.sperre().previews_done)
+    }
+
+    fn cancel_preview(&self, id: u64) {
+        self.geteilt.sperre().previews.retain(|(i, _)| *i != id);
     }
 }
 

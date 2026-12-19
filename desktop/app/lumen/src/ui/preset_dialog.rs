@@ -119,6 +119,16 @@ impl PresetDialog {
             && row.remote.is_none()
     }
 
+    /// Zeile auswaehlen; ein offenes Formular geht zu (vor dem Senden; den
+    /// Auftrag verwirft die App, `tick_publish`).
+    pub fn select(&mut self, id: PresetId) {
+        if self.publish_locked {
+            return;
+        }
+        self.selected = Some(id);
+        self.publish = None;
+    }
+
     /// Eigene veroeffentlichte Fassung: `publishedAt` (ms UTC).
     pub fn published_at(row: &PresetRow) -> Option<i64> {
         if !matches!(row.origin, PresetOrigin::Own | PresetOrigin::Yaml) {
@@ -396,8 +406,7 @@ fn zeile(
                 w.widget_info(|| WidgetInfo::selected(Role::Button, true, gewaehlt, name.clone()));
                 a11y::set_test_id(ui.ctx(), w.id, &ids::preset_select(p.id));
                 if w.clicked() && !gewaehlt {
-                    d.selected = Some(p.id);
-                    d.publish = None;
+                    d.select(p.id);
                 }
                 if gewaehlt && d.scroll_to_selected {
                     w.scroll_to_me(Some(Align::Center));

@@ -23,6 +23,8 @@ pub struct FakeExportState {
     /// N9 Task 14: Vorschau-Auftraege (Nummer, Auftrag).
     pub previews: Vec<(u64, PreviewJob)>,
     pub previews_done: Vec<PreviewDone>,
+    /// `cancel_preview`.
+    pub cancelled_previews: Vec<u64>,
 }
 
 /// Geteilter Zustand: der Test behaelt eine Kopie des `Arc`.
@@ -79,5 +81,9 @@ impl ExportBackend for FakeExport {
 
     fn poll_previews(&self) -> Vec<PreviewDone> {
         std::mem::take(&mut self.0.lock().unwrap().previews_done)
+    }
+
+    fn cancel_preview(&self, id: u64) {
+        self.0.lock().unwrap().cancelled_previews.push(id);
     }
 }

@@ -148,10 +148,10 @@ impl<R: Renderer> LumenApp<R> {
                     {
                         continue;
                     }
-                    self.publish.running = None;
                     if let Some(d) = self.preset_dialog.as_mut() {
                         d.publish = None;
                     }
+                    self.drop_unsent_publish();
                 }
                 FormAction::Send => self.start_publish(),
             }
@@ -248,6 +248,7 @@ impl<R: Renderer> LumenApp<R> {
             request,
             preview: None,
             waiting: Some((generation, job)),
+            reload_tried: false,
             jpeg: None,
             handle_req,
             publish_req: None,
@@ -255,9 +256,36 @@ impl<R: Renderer> LumenApp<R> {
         self.start_waiting_preview();
     }
 
-    /// Je `logic()`: Sperre des Formulars nachfuehren, wartende Vorschau
-    /// starten.
+    /// Ist das Formular des laufenden Auftrags noch offen?
+    fn publish_form_open(&self, preset: PresetId) -> bool {
+        self.preset_dialog
+            .as_ref()
+            .and_then(|d| d.publish.as_ref())
+            .is_some_and(|f| f.preset == preset)
+    }
+
+    /// Einziger Weg fuer „Formular weg vor dem Senden“ (Abbrechen, Esc,
+    /// andere Zeile, Dialog zu, Bereichswechsel): ein noch nicht gesendeter
+    /// Auftrag wird verworfen, eine wartende Vorschau aus der Warteschlange
+    /// genommen. Nach dem Senden laeuft er weiter (Ergebnis wird gemerkt
+    /// bzw. angesagt).
+    fn drop_unsent_publish(&mut self) {
+        let Some(p) = self.publish.running.as_ref() else {
+            return;
+        };
+        if p.publish_req.is_some() || self.publish_form_open(p.preset) {
+            return;
+        }
+        if let (Some(id), Some(e)) = (p.preview, self.export.as_ref()) {
+            e.cancel_preview(id);
+        }
+        self.publish.running = None;
+    }
+
+    /// Je `logic()`: Sperre des Formulars nachfuehren, verwaiste Auftraege
+    /// verwerfen, wartende Vorschau starten.
     pub(super) fn tick_publish(&mut self) {
+        self.drop_unsent_publish();
         let locked = self
             .publish
             .running
@@ -286,9 +314,30 @@ impl<R: Renderer> LumenApp<R> {
             return;
         };
         let Some(full) = self.loader.full_image(generation) else {
+            let tried = self
+                .publish
+                .running
+                .as_ref()
+                .is_some_and(|p| p.reload_tried);
+            if tried {
+                // Neu-Dekodieren beendet ohne Vollbild (gescheitert): Fehler
+                // statt erneuter Versuche je Frame.
+                if !self.loader.refilling() {
+                    self.publish_failed(strings::PRESET_PUBLISH_FULL_FAILED.to_owned());
+                }
+                return;
+            }
             let no_mmap = self.loader.last_no_mmap().unwrap_or(false);
             let path = s.path.clone();
+            let vorher = self.loader.reloads();
+            // Laeuft noch der erste Decode, startet `reload_full` nichts;
+            // dann zaehlt es nicht als Versuch.
             self.loader.reload_full(path, generation, no_mmap);
+            if self.loader.reloads() != vorher
+                && let Some(p) = self.publish.running.as_mut()
+            {
+                p.reload_tried = true;
+            }
             return;
         };
         // Das Rauschmodell des Editors gilt fuer dieselben Pixel.
@@ -308,6 +357,9 @@ impl<R: Renderer> LumenApp<R> {
 
     /// Fertige Vorschaubilder abholen (nur `logic()`).
     pub(super) fn poll_publish_previews(&mut self) {
+        // Formular inzwischen zu (Esc, andere Zeile, Dialog zu): eine spaete
+        // Vorschau darf nichts mehr senden.
+        self.drop_unsent_publish();
         let Some(e) = self.export.as_ref() else {
             return;
         };
@@ -333,6 +385,7 @@ impl<R: Renderer> LumenApp<R> {
     }
 
     fn publish_if_ready(&mut self) {
+        self.drop_unsent_publish();
         let Some(p) = self.publish.running.as_mut() else {
             return;
         };
@@ -431,6 +484,12 @@ impl<R: Renderer> LumenApp<R> {
                 self.publish.select = Some(id);
             }
         }
+    }
+
+    /// Testhaken: gestartete Neu-Dekodierungen des Vollbilds.
+    #[doc(hidden)]
+    pub fn __full_reloads(&self) -> u64 {
+        self.loader.reloads()
     }
 
     /// Testhaken: hat die Editor-Sitzung ihr Vollbild?

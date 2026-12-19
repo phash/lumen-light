@@ -1184,6 +1184,8 @@ ui_strings! {
     PRESET_PUBLISH_LOCKED =
         "Das Preset wird gerade veröffentlicht und lässt sich nicht mehr abbrechen.";
     PRESET_PUBLISH_FAILED = "Veröffentlichen ging nicht. Bitte erneut versuchen.";
+    PRESET_PUBLISH_FULL_FAILED =
+        "Das Bild für die Vorschau ließ sich nicht laden. Wähle ein anderes Bild.";
     PRESET_PUBLISHED_AT_PREFIX = "Veröffentlicht am ";
     PRESET_PUBLISHED_DONE = "Im Marketplace veröffentlicht.";
     PRESET_DELETE_PUBLIC_WARNING =

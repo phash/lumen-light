@@ -275,6 +275,9 @@ pub struct Publishing {
     pub preview: Option<u64>,
     /// Vorschau wartet auf das Vollbild der Editor-Sitzung (Generation).
     pub waiting: Option<(u64, PreviewJob)>,
+    /// Fuer diesen Auftrag wurde das Vollbild schon einmal neu dekodiert
+    /// (hoechstens einmal, danach Fehler statt Endlosschleife).
+    pub reload_tried: bool,
     pub jpeg: Option<Vec<u8>>,
     /// Offenes `SetHandle`; `None` = nicht noetig oder erledigt.
     pub handle_req: Option<u64>,
