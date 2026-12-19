@@ -319,7 +319,7 @@ weg; CSP-Test und `check-live-headers.sh` gemeinsam), Backup-Klasse `bucket`, S3
   `open` oder eigenes `xdg-open`/`ShellExecuteW`. Jede neue Lizenz in `desktop/deny.toml` nur als enge Ausnahme;
   `make deny` bekommt zusätzlich `advisories` (Lieferkette TLS/HTTP).
 - Thread `lumen-net` (einziger Netz-Thread, Aufträge per Kanal, Antworten als Ereignisse, App liest per `poll()` aus
-  `logic()`), Kurzläufer `lumen-net-login` für den Loopback-Server. Zeitlimits: Verbinden 10 s, gesamt 30 s, Abbruch
+  `logic()`), Kurzläufer `lumen-net-login` für den Loopback-Server. Zeitlimits: Verbinden 10 s, gesamt 30 s (Veröffentlichen 120 s, Final-Review), Abbruch
   beim Schließen des Bereichs.
 - Server-URL: `settings.toml` `[net] server` (Standard `https://lumen.mr-development.de`), Umgebungsvariable
   `LUMEN_SERVER_URL` für Tests. Nur `https`, außer `http://127.0.0.1`/`localhost` (Tests).

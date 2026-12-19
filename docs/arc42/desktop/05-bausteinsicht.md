@@ -490,7 +490,7 @@ kein Katalog.
 | Modul | Verantwortung |
 |---|---|
 | `wire` | Serde-Typen des Wire-Vertrags (`Meta`, `PresetSummary`, `PresetPage`, `PresetDownload`, `PublishRequest`, `Profile`, `OwnPreset`, `ApiError`), Fixtures `schemas/fixtures/marketplace/` |
-| `client` | `ServerUrl` (nur `https://` außer Loopback), HTTP über `ureq` 3 + rustls (ring) mit Wurzeln aus dem Betriebssystem (`rustls-platform-verifier`), Zeitlimits 10 s/30 s, keine Weiterleitungen, Größengrenzen |
+| `client` | `ServerUrl` (nur `https://` außer Loopback), HTTP über `ureq` 3 + rustls (ring) mit Wurzeln aus dem Betriebssystem (`rustls-platform-verifier`), Zeitlimits 10 s/30 s (Veröffentlichen 120 s), keine Weiterleitungen, Größengrenzen |
 | `worker` | `Net` (Thread `lumen-net`), `NetRequest`/`NetEvent`, Abbruch älterer Aufträge |
 | `auth`, `pkce`, `loopback`, `browser` | PKCE S256, OIDC-Discovery unter `<Server>/auth/realms/lumen` (Endpunkte am selben Ursprung), Loopback-Empfänger `lumen-net-login` auf `127.0.0.1`, System-Browser (`lumen-net-browser`), Erneuern, Widerruf beim Abmelden, Konto-Merkmal |
 | `token_store` | `TokenStore`: `KeyringStore` (Dienst `lumen`, Eintrag je Server; Linux Secret Service über libdbus, Windows Credential Manager), Rückfall `MemoryStore` |

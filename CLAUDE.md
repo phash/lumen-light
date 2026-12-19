@@ -410,7 +410,7 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   `schemas/fixtures/marketplace/`), `ServerUrl` (nur `https://`, ausser `127.0.0.1`/`localhost`), Client `ureq` 3 mit rustls
   (Provider ring, ohne Post-Quanten-Schluesseltausch) und `rustls-platform-verifier` = **Wurzeln aus dem Betriebssystem**
   (Windows CryptoAPI; Linux System-Zertifikate ueber rustls-native-certs; gesetztes `SSL_CERT_FILE`/`SSL_CERT_DIR` ersetzt
-  den System-Speicher ganz, dann gelten nur diese Zertifikate; keine eingebauten webpki-roots), Zeitlimits Verbinden 10 s / gesamt 30 s, keine Weiterleitungen. **Threads**:
+  den System-Speicher ganz, dann gelten nur diese Zertifikate; keine eingebauten webpki-roots), Zeitlimits Verbinden 10 s / gesamt 30 s (Veroeffentlichen 120 s, `PUBLISH_TIMEOUT`), keine Weiterleitungen. **Threads**:
   `lumen-net` (einziger Netz-Thread, erst beim ersten Auftrag gestartet: `net_bridge::LazyNet`, kein Netz beim Start oder
   im Hintergrund), Kurzlaeufer `lumen-net-login` (Loopback-Empfaenger) und `lumen-net-browser`; App `lumen-mkt-img`
   (JPEG-Dekodieren der Marketplace-Vorschauen, Texturbudget 48 MiB, Ruling R11). Server-URL `settings.toml` `[net] server`
@@ -442,7 +442,8 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   **Ende-zu-Ende**: `desktop/scripts/n9-e2e.sh` (Postgres, Keycloak unter `/auth`, nginx als Ursprung `127.0.0.1:18480`,
   alle Container `network_mode: host`, Backend aus `backend/.venv` auf 18482) + `lumen-net`-Test
   `--ignored e2e_echter_stack` (Login ueber das echte KC-Formular, Handle, Veroeffentlichen, eigene Presets, anonym
-  Liste/Vorschau/Download, Zurueckziehen, Abmelden), ~20 s, Gate `e2e` in `ci.sh`. **Testrechner b550** (`ssh b550`,
+  Liste/Vorschau/Download, Zurueckziehen, Abmelden), ~20 s auf b550 warm, ~80 s auf testbox kalt, Gate `e2e` in
+  `ci.sh`; `flock` auf `/tmp/lumen-n9-e2e.lock` (feste Ports/Projektname, zweiter Lauf wartet). **Testrechner b550** (`ssh b550`,
   `~/work/lumen-n9`, RTX 3080 NVIDIA, kein tb-run, kein sudo, Manuels Desktop: nichts laufen lassen): Entwicklungslaeufe
   und E2E; NVIDIA stuerzt beim Vulkan-Teardown nach bestandenen Tests ab (R14: Binary gruen, wenn alle Tests ok);
   Windows-VM, Gates und voller `ci.sh` bleiben auf testbox. Plan + Ledger `docs/superpowers/plans/2026-12-18-n9-marketplace.md`,
@@ -607,7 +608,7 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   (cargo-xwin, clang-cl; baut Testbinaries von lumen-raw, lumen-gpu, lumen-core, lumen-sidecar, App `lumen`
   + `lumen-bench` + `lumen.exe` (Selbsttest im echten Fenster, `oem/selftest.ps1`), kopiert
   ganzen Korpus laut Manifest, Goldens, lumen-core-Beilagen, insta-Snapshots nach `share/repo/`), dann
-  `ssh testbox "tb-win run lumen ~/work/lumen/desktop/.win-test --until install-result.txt --timeout 80"`
+  `ssh testbox "tb-win run lumen ~/work/lumen/desktop/.win-test --until install-result.txt --timeout 100"`
   (N4: 84 Testbinaries, kittests auf WARP ~10 min; mit 30 min kam kein Ergebnis; N5: 91 Testbinaries,
   ~48 min gesamt, `install.bat` schreibt Zeiten je Binary nach `share/progress.log`; N6: 135 Testbinaries,
   `lumen-catalog`-Tests dynamisch aus `crates/lumen-catalog/tests/*.rs`, Katalog-Selbsttest mit
@@ -801,7 +802,8 @@ VPS auf IONOS (siehe globales CLAUDE.md, MRD-Cluster-ID). Caddy-Network
 backend + web und betreibt db, redis und Keycloak dazu. Garage gibt es seit N9 nicht mehr.
 
 CI: `ci.sh` im Repo-Root (Desktop-, Frontend- und Backend-Gates) ueber `tb-ci` auf testbox;
-GitHub Actions sind abgeschaltet. E2E nicht in der Pipeline (Stack-Compose dauert).
+GitHub Actions sind abgeschaltet. E2E laeuft als Gate `e2e` (`desktop/scripts/n9-e2e.sh`) in `ci.sh`;
+die Playwright-E2E des Webs nicht.
 
 ## Aktueller Stand
 
