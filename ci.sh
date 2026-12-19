@@ -167,9 +167,21 @@ ops_ci() {
     bash "$ROOT/deployment/tests/run.sh"
 }
 
+# N9 Ende-zu-Ende (Task 15): Postgres + Keycloak unter /auth + nginx (Docker, network_mode host,
+# nur 127.0.0.1, Ports 18480-18482/5443) und das Backend aus backend/.venv, dazu der lumen-net-Test
+# e2e_echter_stack. ~20 s mit gezogenen Images (Messung im N9-Ledger), raeumt selbst auf.
+e2e_ci() {
+    (cd "$ROOT/desktop" &&
+        CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}" \
+            CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}" \
+            CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}" \
+            bash scripts/n9-e2e.sh)
+}
+
 gate desktop desktop_ci
 gate frontend frontend_ci
 gate backend backend_ci
+gate e2e e2e_ci
 gate audit audit_ci
 gate shellcheck shellcheck_ci
 gate nginx nginx_ci
