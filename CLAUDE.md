@@ -1,7 +1,7 @@
 # Lumen · light
 
 RAW-Entwickler (Lightroom-Alternative) als native Desktop-App (Rust, `desktop/`). Der Server
-(FastAPI + React 19, Keycloak, Postgres, Redis; Selfhost auf IONOS-VPS, privat) betreibt seit N9 nur noch
+(FastAPI + React 19, Keycloak, Postgres, Redis; Selfhost auf IONOS-VPS) betreibt seit N9 nur noch
 den Preset-Marketplace und die App-Download-Seite. Web-Editor, Web-Bibliothek, Upload, Garage-S3 und
 Feedback sind mit N9 entfernt.
 
@@ -771,7 +771,8 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   doppelt wieder eingefuegt.
 - **`git add -A` erfasst `.pindex/`**, solange die `.gitignore`-Zeile nicht committet ist; rsync mit `--exclude .pindex`.
 - **GitGuardian** meldet die Wegwerf-Passwoerter in `deployment/tests/test-db-roles.sh` (False Positive).
-- **Repo-Setup**: `gh repo create lumen-light --private --source . --push --description "..."` macht Init+Push in einem Schritt.
+- **Repo ist öffentlich** (`phash/lumen-light`, Manuel 2026-12-20): es ist das Quellcode-Angebot der AGPL fuer die
+  ausgelieferten Pakete (Tag `v<version>` je Release). Keine Geheimnisse committen.
 
 ### Lokales Stack-Hochfahren
 
