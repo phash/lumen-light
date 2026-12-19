@@ -47,13 +47,13 @@ async def test_download_zaehler_aendert_updated_at_nicht(db_session, user_a):
     ein gezaehlter Download aendert sie nicht."""
     from sqlalchemy import update
 
-    p = await seed_preset(db_session, user_a["user"]["id"], "d-upd")
+    pid = (await seed_preset(db_session, user_a["user"]["id"], "d-upd")).id
     alt = datetime(2020, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
-    await db_session.execute(update(Preset).where(Preset.id == p.id).values(updated_at=alt))
+    await db_session.execute(update(Preset).where(Preset.id == pid).values(updated_at=alt))
     await db_session.commit()
-    assert await downloads.record(db_session, p.id, "1.2.3.4", date(2026, 12, 1)) is True
+    assert await downloads.record(db_session, pid, "1.2.3.4", date(2026, 12, 1)) is True
     db_session.expire_all()
-    row = await db_session.get(Preset, p.id)
+    row = await db_session.get(Preset, pid)
     assert row.download_count == 1
     assert row.updated_at == alt
 
