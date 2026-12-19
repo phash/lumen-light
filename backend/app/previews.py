@@ -204,7 +204,6 @@ def _run_decoder(
     formats: tuple[str, ...],
     max_edge: int,
     max_pixels: int,
-    small_edge: int = 0,
     memory_limit: int | None = None,
 ) -> list[bytes]:
     """Startet image_decode als kurzlebigen Subprozess (leere Umgebung, also
@@ -219,7 +218,6 @@ def _run_decoder(
             "formats": list(formats),
             "maxEdge": max_edge,
             "maxPixels": max_pixels,
-            "smallEdge": small_edge,
             "memoryLimit": (
                 DECODE_MEMORY_LIMIT_BYTES if memory_limit is None else memory_limit
             ),
@@ -293,8 +291,7 @@ def _run_decoder(
             raise PreviewError("Dekodierer-Ausgabe unvollstaendig.")
         blobs.append(blob)
         pos += size
-    expected = 1 if mode == "preview" else 2
-    if len(blobs) != expected:
+    if len(blobs) != 1:
         raise PreviewError("Dekodierer-Ausgabe unvollstaendig.")
     return blobs
 

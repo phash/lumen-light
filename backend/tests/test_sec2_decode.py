@@ -22,7 +22,7 @@ import pytest
 from PIL import Image as PILImage
 
 from app import image_decode, previews
-from tests.images import ALL_FORMATS, decode_thumbs, make_jpeg, render_jpeg
+from tests.images import ALL_FORMATS, decode_jpeg, make_jpeg, render_jpeg
 
 
 def _sof3_body() -> bytes:
@@ -151,14 +151,14 @@ def test_tiff_mit_jpeg_kompression_wird_abgelehnt(compression):
     with pytest.raises(image_decode.DecodeRejected, match="TIFF-Kompression"):
         image_decode.check_tiff_compression(data)
     with pytest.raises(previews.PreviewError, match="TIFF-Kompression"):
-        decode_thumbs(data, ALL_FORMATS)
+        decode_jpeg(data, ALL_FORMATS)
 
 
 @pytest.mark.parametrize("compression", [None, "tiff_lzw", "tiff_adobe_deflate", "packbits"])
 def test_tiff_mit_erlaubter_kompression_wird_dekodiert(compression):
     data = _tiff_pillow(compression)
     image_decode.check_tiff_compression(data)
-    small, _ = decode_thumbs(data, ALL_FORMATS)
+    small = decode_jpeg(data, ALL_FORMATS)
     assert PILImage.open(io.BytesIO(small)).size == (40, 30)
 
 
@@ -191,7 +191,7 @@ def test_bigtiff_wird_abgelehnt(magic):
     with pytest.raises(image_decode.DecodeRejected, match="BigTIFF"):
         image_decode.check_tiff_compression(data)
     with pytest.raises(previews.PreviewError):
-        decode_thumbs(data, ALL_FORMATS)
+        decode_jpeg(data, ALL_FORMATS)
 
 
 def _mpo(second_sof3: bool) -> bytes:
@@ -313,8 +313,8 @@ def test_netz_isolation_laesst_nur_loopback_uebrig():
 
 def test_echter_dekodierer_funktioniert_mit_netz_isolation():
     # Unabhaengig davon, ob unshare greift: der Worker liefert Ergebnisse.
-    small, large = decode_thumbs(make_jpeg(64, 48))
-    assert small[:3] == large[:3] == b"\xff\xd8\xff"
+    jpeg = decode_jpeg(make_jpeg(64, 48))
+    assert jpeg[:3] == b"\xff\xd8\xff"
 
 
 # ---------- 4: RLIMIT_AS je Pfad ----------

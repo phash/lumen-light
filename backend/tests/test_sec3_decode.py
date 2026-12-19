@@ -22,7 +22,7 @@ import pytest
 from PIL import Image as PILImage
 
 from app import image_decode, previews
-from tests.images import ALL_FORMATS, decode_thumbs, make_jpeg
+from tests.images import ALL_FORMATS, decode_jpeg, make_jpeg
 
 
 # ---------- 1: TIFF-Pruefung begrenzt ----------
@@ -57,7 +57,7 @@ def test_tiff_dos_ueber_den_dekodierer_wird_schnell_abgelehnt():
     data = _tiff_dos()
     t0 = time.monotonic()
     with pytest.raises(previews.PreviewError, match="TIFF-Struktur"):
-        decode_thumbs(data, ALL_FORMATS)
+        decode_jpeg(data, ALL_FORMATS)
     # Interpreter-Start + Pillow-Import des Subprozesses inklusive.
     assert time.monotonic() - t0 < 5
 
@@ -126,7 +126,7 @@ def test_ungueltige_tiff_koepfe_werden_abgelehnt(magic):
     with pytest.raises(image_decode.DecodeRejected, match="TIFF-Kopf ungueltig"):
         image_decode.check_tiff_compression(data)
     with pytest.raises(previews.PreviewError, match="TIFF-Kopf ungueltig"):
-        decode_thumbs(data, ALL_FORMATS)
+        decode_jpeg(data, ALL_FORMATS)
 
 
 # ---------- 3: Netz-Isolation melden ----------
@@ -169,8 +169,8 @@ def test_vorhandene_netz_isolation_warnt_nicht(monkeypatch, caplog):
 
 def test_echter_worker_meldet_status_und_liefert_bilder(monkeypatch):
     monkeypatch.setattr(previews, "_isolation_state", previews._IsolationState())
-    small, large = decode_thumbs(make_jpeg(64, 48))
-    assert small[:3] == large[:3] == b"\xff\xd8\xff"
+    jpeg = decode_jpeg(make_jpeg(64, 48))
+    assert jpeg[:3] == b"\xff\xd8\xff"
     assert previews._isolation_state.isolated in (True, False)
 
 

@@ -18,7 +18,7 @@ import pytest
 from PIL import Image as PILImage
 
 from app import image_decode, previews
-from tests.images import ALL_FORMATS, decode_thumbs, make_jpeg, render_jpeg
+from tests.images import ALL_FORMATS, decode_jpeg, make_jpeg, render_jpeg
 
 
 def _sof3_jpeg() -> bytes:
@@ -72,7 +72,7 @@ def test_sof3_jpeg_wird_in_der_vorschau_vor_dem_dekodieren_abgelehnt():
 def test_sof3_jpeg_wird_bei_vorschaubildern_abgelehnt():
     for formats in (("JPEG",), ALL_FORMATS):
         with pytest.raises(previews.PreviewError, match="SOF3"):
-            decode_thumbs(_sof3_jpeg(), formats)
+            decode_jpeg(_sof3_jpeg(), formats)
 
 
 def test_progressive_jpeg_bleibt_erlaubt():
@@ -131,14 +131,14 @@ def test_speicherlimit_des_dekodierers_greift(monkeypatch):
     """RLIMIT_AS: ein Bild, dessen Pixel nicht ins Limit passen, wird
     abgelehnt; kleine Bilder gehen unter demselben Limit durch."""
     monkeypatch.setattr(previews, "DECODE_MEMORY_LIMIT_BYTES", 320 * 1024 * 1024)
-    small, _ = decode_thumbs(make_jpeg(64, 48))
+    small = decode_jpeg(make_jpeg(64, 48))
     assert small[:3] == b"\xff\xd8\xff"
 
     buf = io.BytesIO()
     # 9000 x 9000 RGBA = 324 MB allein fuer die dekodierten Pixel.
     PILImage.new("RGBA", (9000, 9000), (1, 2, 3, 4)).save(buf, "PNG", compress_level=1)
     with pytest.raises(previews.PreviewError):
-        decode_thumbs(
+        decode_jpeg(
             buf.getvalue(), ALL_FORMATS, previews.MAX_SOURCE_PIXELS
         )
 

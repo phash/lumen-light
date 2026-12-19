@@ -47,14 +47,13 @@ def render_jpeg(data: bytes) -> bytes:
     return previews.render_preview(data)[0]
 
 
-def decode_thumbs(
+def decode_jpeg(
     data: bytes,
     formats: tuple[str, ...] = ("JPEG",),
     max_pixels: int = 2048 * 2048,
-) -> tuple[bytes, bytes]:
-    """Modus 'thumbs' des Dekodierers (400 + 1600 px), direkt ueber
-    previews._run_decoder."""
+) -> bytes:
+    """Modus 'preview' des Dekodierers (1600 px) mit waehlbaren Formaten,
+    direkt ueber previews._run_decoder."""
     from app import previews
 
-    small, large = previews._run_decoder(data, "thumbs", formats, 1600, max_pixels, 400)
-    return small, large
+    return previews._run_decoder(data, "preview", formats, 1600, max_pixels)[0]
