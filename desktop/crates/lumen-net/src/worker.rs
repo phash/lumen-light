@@ -66,7 +66,7 @@ pub enum NetRequest {
     /// Eigenes Profil (Handle). Bei Erfolg und ohne Anmeldung kommt vor der Antwort immer
     /// [`NetEvent::LoginState`]; ohne Anmeldung kein Netz.
     Profile,
-    /// Handle setzen (`PATCH /api/v1/me/profile`).
+    /// Handle setzen (`PATCH /api/v1/auth/me/profile`).
     SetHandle(String),
     /// Veroeffentlichen (Multipart: `preset` JSON, `preview` JPEG).
     Publish {
@@ -79,7 +79,7 @@ pub enum NetRequest {
         id: Uuid,
         reason: String,
     },
-    /// `GET /api/v1/me/published-presets`.
+    /// `GET /api/v1/auth/me/published-presets`.
     MyPublished,
 }
 
@@ -407,7 +407,7 @@ impl Worker {
                     self.account.with_auth(client, emit, |c, t| {
                         c.authed_json(
                             Method::Patch,
-                            "/api/v1/me/profile",
+                            "/api/v1/auth/me/profile",
                             t,
                             Some(json_payload(body.clone())),
                         )
@@ -477,7 +477,7 @@ impl Worker {
                 // Ohne Merkmal kann die App die Liste keinem Konto zuordnen (R15).
                 self.account.ensure_account_key(client, emit);
                 let result = self.account.with_auth(client, emit, |c, t| {
-                    c.authed_json(Method::Get, "/api/v1/me/published-presets", t, None)
+                    c.authed_json(Method::Get, "/api/v1/auth/me/published-presets", t, None)
                 });
                 emit(NetEvent::MyPublished { request_id, result });
             }

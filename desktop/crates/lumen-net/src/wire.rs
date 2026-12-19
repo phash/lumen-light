@@ -82,7 +82,7 @@ pub struct ApiErrorDetail {
     pub message: String,
 }
 
-/// `GET`/`PATCH /api/v1/me/profile`. `handle` ist der oeffentliche Autorenname; nie E-Mail.
+/// `GET`/`PATCH /api/v1/auth/me/profile`. `handle` ist der oeffentliche Autorenname; nie E-Mail.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Profile {
@@ -91,7 +91,7 @@ pub struct Profile {
     pub bio: Option<String>,
 }
 
-/// Eintrag von `GET /api/v1/me/published-presets` (eigene Presets, `public` oder `hidden`).
+/// Eintrag von `GET /api/v1/auth/me/published-presets` (eigene Presets, `public` oder `hidden`).
 /// `body` und weitere Felder des Servers werden hier nicht gebraucht und ignoriert.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

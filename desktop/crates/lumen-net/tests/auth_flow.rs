@@ -113,21 +113,21 @@ impl Kc {
                     Antwort::bytes(200, "text/plain", b"")
                 }
             }
-            ("GET", "/api/v1/me/profile") if self.ohne_handle.load(Ordering::SeqCst) => {
+            ("GET", "/api/v1/auth/me/profile") if self.ohne_handle.load(Ordering::SeqCst) => {
                 konto(Antwort::json(
                     200,
                     r#"{"id":"0b6d4c9e-1111-4222-8333-944455556666","handle":null,"bio":null}"#,
                 ))
             }
-            ("GET", "/api/v1/me/profile") => konto(Antwort::json(
+            ("GET", "/api/v1/auth/me/profile") => konto(Antwort::json(
                 200,
                 r#"{"id":"0b6d4c9e-1111-4222-8333-944455556666","handle":"anna","bio":null}"#,
             )),
-            ("PATCH", "/api/v1/me/profile") => konto(Antwort::json(
+            ("PATCH", "/api/v1/auth/me/profile") => konto(Antwort::json(
                 200,
                 r#"{"id":"0b6d4c9e-1111-4222-8333-944455556666","handle":"neu-name","bio":null}"#,
             )),
-            ("GET", "/api/v1/me/published-presets") => konto(Antwort::json(200, "[]")),
+            ("GET", "/api/v1/auth/me/published-presets") => konto(Antwort::json(200, "[]")),
             ("POST", "/api/v1/marketplace/presets") => konto(Antwort::json(201, DETAIL)),
             ("DELETE", p) if p == format!("/api/v1/marketplace/presets/{ID}") => {
                 konto(Antwort::bytes(204, "text/plain", b""))
@@ -923,7 +923,7 @@ fn authorization_nur_bei_konto_aufrufen() {
         }
     }
     for r in a.server.anfragen() {
-        let konto = r.ziel.starts_with("/api/v1/me/")
+        let konto = r.ziel.starts_with("/api/v1/auth/me/")
             || (r.methode != "GET" && r.ziel.starts_with("/api/v1/marketplace/"));
         assert_eq!(
             r.kopf("authorization").is_some(),
@@ -1246,7 +1246,7 @@ fn konto_merkmal_vor_eigener_liste_und_veroeffentlichen() {
         a.server
             .anfragen()
             .iter()
-            .filter(|r| r.ziel == "/api/v1/me/profile")
+            .filter(|r| r.ziel == "/api/v1/auth/me/profile")
             .count()
     };
     assert_eq!(profile(&a), 1);

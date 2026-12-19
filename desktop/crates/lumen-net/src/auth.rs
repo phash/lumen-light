@@ -605,7 +605,7 @@ fn oauth_error(body: &[u8]) -> Option<String> {
 pub(crate) fn fetch_profile(client: &Client, token: &Secret) -> Result<Profile, NetError> {
     client.authed_json(
         crate::client::Method::Get,
-        "/api/v1/me/profile",
+        "/api/v1/auth/me/profile",
         token,
         None,
     )
