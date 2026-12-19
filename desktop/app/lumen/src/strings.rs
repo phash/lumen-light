@@ -833,6 +833,9 @@ ui_strings! {
     EXPORT_QUIT_PREFIX = "Export läuft (";
     EXPORT_QUIT_SEP = " / ";
     EXPORT_QUIT_SUFFIX = "). Beenden bricht ihn ab.";
+    /// Beenden mit gesendetem Veroeffentlichen (Final-Review N9).
+    PUBLISH_QUIT =
+        "Ein Preset wird gerade veröffentlicht. Beim Beenden erfährt Lumen nicht, ob es geklappt hat.";
     /// Hinweis je Bild (E14).
     EXPORT_HINT_SIDECAR_NEWER = "Begleitdatei neuer als Katalog, Katalogstand exportiert";
     EXPORT_HINT_SIDECAR_BROKEN_CATALOG = "Begleitdatei defekt oder unlesbar, Katalogstand exportiert";

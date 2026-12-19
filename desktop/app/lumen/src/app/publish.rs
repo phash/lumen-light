@@ -295,6 +295,7 @@ impl<R: Renderer> LumenApp<R> {
             d.publish_locked = locked && d.publish.is_some();
         }
         self.start_waiting_preview();
+        self.resolve_quit_question();
     }
 
     /// Vorschau starten, sobald das Vollbild des Editors da ist (kein zweiter
@@ -463,6 +464,16 @@ impl<R: Renderer> LumenApp<R> {
     }
 
     /// Laeuft ein Veroeffentlichen (Netz nicht abbrechen, Frames bestellen)?
+    /// `Publish` ist gesendet, die Antwort fehlt noch: zaehlt fuer die
+    /// Rueckfrage beim Beenden wie ein Export-Stapel (Final-Review N9,
+    /// app#3; ohne Antwort merkt die App die Server-ID nie am Preset).
+    pub fn publish_sent(&self) -> bool {
+        self.publish
+            .running
+            .as_ref()
+            .is_some_and(|p| p.publish_req.is_some())
+    }
+
     pub fn publishing(&self) -> bool {
         self.publish.running.is_some() || self.publish.probe.is_some()
     }

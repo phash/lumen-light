@@ -676,6 +676,41 @@ fn erfolg_setzt_remote_id_und_zeigt_datum() {
     );
 }
 
+/// Final-Review N9 (app#3): ein gesendetes Veroeffentlichen haelt das
+/// Beenden mit der Rueckfrage auf wie ein Export-Stapel; davor nicht.
+#[test]
+fn beenden_fragt_bei_gesendetem_veroeffentlichen() {
+    let mut t = editor("t14-beenden");
+    t.formular(Some("lichtmaler"));
+    t.ausfuellen();
+    t.senden();
+    // Vorschau laeuft noch, nichts gesendet: Beenden fragt nicht.
+    assert!(!t.l.a().publish_sent());
+    t.vorschau_fertig(Ok(JPEG.to_vec()));
+    let (request_id, _, _) = t.publish().expect("Publish");
+    assert!(t.l.a().publish_sent());
+    t.l.app().dispatch(cmd::FILE_QUIT);
+    t.laufen(1);
+    assert!(t.l.gibt(ids::EXPORT_QUIT_DIALOG));
+    assert!(t.l.hat_text(strings::PUBLISH_QUIT));
+    assert!(!t.l.hat_text("Export läuft"), "kein Export-Text");
+    // Abbrechen: App laeuft weiter.
+    t.l.klick_id(ids::EXPORT_QUIT_CANCEL);
+    t.laufen(1);
+    assert_eq!(t.l.a().export_quit_question(), None);
+    // Erneut beenden; die Antwort kommt: Rueckfrage erledigt sich.
+    t.l.app().dispatch(cmd::FILE_QUIT);
+    t.laufen(1);
+    assert!(t.l.gibt(ids::EXPORT_QUIT_DIALOG));
+    t.push(NetEvent::Published {
+        request_id,
+        result: Ok(summary(SERVER_ID)),
+    });
+    assert_eq!(t.l.a().export_quit_question(), None);
+    assert!(!t.l.gibt(ids::EXPORT_QUIT_DIALOG));
+    assert_eq!(t.remote_calls().len(), 1, "Server-ID gemerkt");
+}
+
 #[test]
 fn server_fehler_text_1zu1() {
     for (code, message) in [

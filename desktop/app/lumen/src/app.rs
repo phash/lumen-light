@@ -6089,6 +6089,8 @@ impl<R: Renderer> LumenApp<R> {
 
     /// Beenden wartet auf die Rueckfrage: (bearbeitet, gesamt) der offenen
     /// Stapel fuer „Export laeuft ({d} / {t}). Beenden bricht ihn ab.“
+    /// Gesamt 0 = nur ein gesendetes Veroeffentlichen haelt auf
+    /// ([`LumenApp::publish_sent`]).
     pub fn export_quit_question(&self) -> Option<(u64, u64)> {
         if !self.export_quit_ask {
             return None;
@@ -6224,10 +6226,16 @@ impl<R: Renderer> LumenApp<R> {
                 }
             }
         }
-        // Export inzwischen fertig: die Rueckfrage erledigt sich.
+        self.resolve_quit_question();
+    }
+
+    /// Export und gesendetes Veroeffentlichen inzwischen fertig: die
+    /// Rueckfrage beim Beenden erledigt sich.
+    pub(crate) fn resolve_quit_question(&mut self) {
         if self.export_quit_ask
             && self.export_jobs.open_progress().is_none()
             && self.export_pending.is_empty()
+            && !self.publish_sent()
         {
             self.export_quit_ask = false;
             self.begin_quit();
@@ -6265,7 +6273,8 @@ impl<R: Renderer> LumenApp<R> {
         if !self.export_quit_confirmed
             && *self.quit.phase() == crate::lifecycle::QuitPhase::Idle
             && (self.export.as_ref().is_some_and(|e| e.running())
-                || !self.export_pending.is_empty())
+                || !self.export_pending.is_empty()
+                || self.publish_sent())
         {
             self.export_quit_ask = true;
             return;
@@ -8608,7 +8617,8 @@ impl<R: Renderer> LumenApp<R> {
             }
         }
         if let Some((done, total)) = self.export_quit_question() {
-            match quit::show_export(ctx, done, total) {
+            let export = (total > 0).then_some((done, total));
+            match quit::show_export(ctx, export, self.publish_sent()) {
                 quit::Answer::QuitAnyway => self.confirm_quit_export(),
                 quit::Answer::Cancel => self.keep_export_running(),
                 quit::Answer::None => {}

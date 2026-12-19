@@ -69,7 +69,9 @@ pub fn export_text(done: u64, total: u64) -> String {
 /// Rueckfrage beim Beenden mit laufendem Export (Spec N8 „Fortschritt,
 /// Abbruch, Fehler“): „Trotzdem beenden“ bricht den Export ab, „Abbrechen“
 /// (auch Esc und Klick daneben) laesst ihn weiterlaufen.
-pub fn show_export(ctx: &egui::Context, done: u64, total: u64) -> Answer {
+/// `export` = (bearbeitet, gesamt) offener Stapel, `publishing` = ein
+/// gesendetes Veroeffentlichen wartet auf die Antwort.
+pub fn show_export(ctx: &egui::Context, export: Option<(u64, u64)>, publishing: bool) -> Answer {
     let mut antwort = Answer::None;
     let m = egui::Modal::new(Id::unique("lumen-export-quit"))
         .frame(card_frame())
@@ -80,7 +82,12 @@ pub fn show_export(ctx: &egui::Context, done: u64, total: u64) -> Answer {
                 strings::QUIT_DIALOG_TITLE,
                 ids::EXPORT_QUIT_DIALOG,
                 |ui| {
-                    ui.label(RichText::new(export_text(done, total)).color(theme::STONE_200));
+                    if let Some((done, total)) = export {
+                        ui.label(RichText::new(export_text(done, total)).color(theme::STONE_200));
+                    }
+                    if publishing {
+                        ui.label(RichText::new(strings::PUBLISH_QUIT).color(theme::STONE_200));
+                    }
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
                         let weiter = ui.button(strings::QUIT_ANYWAY);
