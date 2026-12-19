@@ -19,7 +19,7 @@ use crate::token_store::KeyringStore;
 use crate::wire::{
     Meta, OwnPreset, PresetDownload, PresetPage, PresetSummary, Profile, PublishRequest,
 };
-use crate::{CONNECT_TIMEOUT, TOTAL_TIMEOUT};
+use crate::{CONNECT_TIMEOUT, PUBLISH_TIMEOUT, TOTAL_TIMEOUT};
 
 /// Sortierung der Liste.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -444,6 +444,7 @@ impl Worker {
                                 Some(Payload {
                                     content_type: teile.0.clone(),
                                     bytes: teile.1.clone(),
+                                    total: Some(PUBLISH_TIMEOUT),
                                 }),
                             )
                         })
@@ -499,6 +500,7 @@ fn json_payload(bytes: Vec<u8>) -> Payload {
     Payload {
         content_type: "application/json".to_string(),
         bytes,
+        total: None,
     }
 }
 

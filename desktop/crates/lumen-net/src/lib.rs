@@ -50,6 +50,10 @@ pub const API_VERSION: u32 = 1;
 pub const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Ganze Anfrage hoechstens 30 s.
 pub const TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Veroeffentlichen hoechstens 120 s: Hochladen bis 1 MiB plus Server-Arbeit (Warten auf einen
+/// Vorschau-Platz bis 20 s, Neu-Kodieren im Subprozess bis 30 s) liegt ueber [`TOTAL_TIMEOUT`]
+/// (Final-Review N9, crates#1).
+pub const PUBLISH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 #[doc(hidden)]
 pub use semver as __semver;

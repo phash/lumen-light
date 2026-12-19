@@ -262,6 +262,8 @@ pub(crate) enum Method {
 pub(crate) struct Payload {
     pub(crate) content_type: String,
     pub(crate) bytes: Vec<u8>,
+    /// Eigenes Gesamt-Zeitlimit dieser Anfrage statt des Agent-Limits (Veroeffentlichen).
+    pub(crate) total: Option<Duration>,
 }
 
 impl Client {
@@ -290,6 +292,16 @@ impl Client {
                 };
                 let req = req.header("Authorization", &auth);
                 match p {
+                    Some(Payload {
+                        content_type,
+                        bytes,
+                        total: Some(total),
+                    }) => req
+                        .config()
+                        .timeout_global(Some(total))
+                        .build()
+                        .content_type(content_type)
+                        .send(bytes),
                     Some(p) => req.content_type(p.content_type).send(p.bytes),
                     None => req.send_empty(),
                 }

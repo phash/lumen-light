@@ -59,6 +59,8 @@ struct Kc {
     ohne_handle: AtomicBool,
     /// Liste antwortet erst nach 400 ms (Warteschlange vor Konto-Auftraegen).
     liste_langsam: AtomicBool,
+    /// Veroeffentlichen antwortet erst nach 700 ms.
+    publish_langsam: AtomicBool,
 }
 
 impl Kc {
@@ -130,6 +132,14 @@ impl Kc {
                 r#"{"id":"0b6d4c9e-1111-4222-8333-944455556666","handle":"neu-name","bio":null}"#,
             )),
             ("GET", "/api/v1/auth/me/published-presets") => konto(Antwort::json(200, "[]")),
+            ("POST", "/api/v1/marketplace/presets")
+                if self.publish_langsam.load(Ordering::SeqCst) =>
+            {
+                Antwort::Verzoegert(
+                    Duration::from_millis(700),
+                    Box::new(konto(Antwort::json(201, DETAIL))),
+                )
+            }
             ("POST", "/api/v1/marketplace/presets") => konto(Antwort::json(201, DETAIL)),
             ("DELETE", p) if p == format!("/api/v1/marketplace/presets/{ID}") => {
                 konto(Antwort::bytes(204, "text/plain", b""))
@@ -843,6 +853,46 @@ fn token_nie_in_debug_ausgabe() {
     for verboten in ["geheimer-access", "geheimer-refresh", CODE] {
         assert!(!text.contains(verboten), "{verboten} in {text}");
     }
+}
+
+/// Final-Review N9 (crates#1): Veroeffentlichen hat ein eigenes Gesamt-Zeitlimit
+/// (`PUBLISH_TIMEOUT`), alle anderen Aufrufe behalten das allgemeine.
+#[test]
+fn publish_eigenes_zeitlimit_andere_aufrufe_allgemeines() {
+    assert_eq!(lumen_net::PUBLISH_TIMEOUT, Duration::from_secs(120));
+    assert_eq!(lumen_net::TOTAL_TIMEOUT, Duration::from_secs(30));
+    let mut a = aufbau(Modus::Folgen);
+    anmelden(&mut a);
+    a.net
+        .__set_timeouts(Duration::from_secs(2), Duration::from_millis(300));
+    a.kc.publish_langsam.store(true, Ordering::SeqCst);
+    a.kc.liste_langsam.store(true, Ordering::SeqCst);
+    a.net.send(NetRequest::Publish {
+        preset: publish_request(),
+        preview_jpeg: JPEG.to_vec(),
+    });
+    let e = bis(&mut a.net, |e| {
+        e.iter().any(|e| matches!(e, NetEvent::Published { .. }))
+    });
+    assert!(
+        e.iter()
+            .any(|e| matches!(e, NetEvent::Published { result: Ok(_), .. })),
+        "{e:?}"
+    );
+    langsame_liste(&mut a.net);
+    let e = bis(&mut a.net, |e| {
+        e.iter().any(|e| matches!(e, NetEvent::Page { .. }))
+    });
+    assert!(
+        e.iter().any(|e| matches!(
+            e,
+            NetEvent::Page {
+                result: Err(NetError::Timeout),
+                ..
+            }
+        )),
+        "{e:?}"
+    );
 }
 
 #[test]
