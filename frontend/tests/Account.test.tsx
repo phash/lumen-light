@@ -155,6 +155,32 @@ describe("Account", () => {
     ).toHaveTextContent(/3.{1,2}40/);
   });
 
+  it("Profil-Save 422 invalid_handle zeigt Format-Hinweis", async () => {
+    const api = makeFakeApi();
+    api.updateProfile.mockRejectedValue(
+      new ApiError(422, "Der Name im Marketplace braucht 3–40 Zeichen", "invalid_handle"),
+    );
+    render(api);
+    await userEvent.type(await screen.findByTestId("account-handle"), "anna");
+    await userEvent.click(screen.getByTestId("account-profile-save"));
+    expect(
+      await screen.findByTestId("account-profile-feedback"),
+    ).toHaveTextContent(/3.{1,2}40/);
+  });
+
+  it("Profil-Save 422 invalid_bio zeigt Server-Text", async () => {
+    const api = makeFakeApi();
+    api.updateProfile.mockRejectedValue(
+      new ApiError(422, "Die Bio darf höchstens 280 Zeichen lang sein.", "invalid_bio"),
+    );
+    render(api);
+    await userEvent.type(await screen.findByTestId("account-handle"), "anna");
+    await userEvent.click(screen.getByTestId("account-profile-save"));
+    expect(
+      await screen.findByTestId("account-profile-feedback"),
+    ).toHaveTextContent("Die Bio darf höchstens 280 Zeichen lang sein.");
+  });
+
   it("Empty-State wenn keine Public-Presets", async () => {
     const api = makeFakeApi();
     render(api);

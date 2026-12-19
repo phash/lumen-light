@@ -3,6 +3,8 @@ import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from slowapi.errors import RateLimitExceeded
@@ -74,6 +76,39 @@ def _rate_limited(request: Request, exc: RateLimitExceeded) -> JSONResponse:
 
 
 app.add_exception_handler(RateLimitExceeded, _rate_limited)
+
+PROFILE_PATH = "/api/v1/auth/me/profile"
+INVALID_HANDLE_DETAIL = {
+    "code": "invalid_handle",
+    "message": (
+        "Der Name im Marketplace braucht 3–40 Zeichen: Kleinbuchstaben a–z, "
+        "Ziffern 0–9 und Bindestrich."
+    ),
+}
+INVALID_BIO_DETAIL = {
+    "code": "invalid_bio",
+    "message": "Die Bio darf höchstens 280 Zeichen lang sein.",
+}
+INVALID_PROFILE_DETAIL = {"code": "invalid_profile", "message": "Profilangaben ungültig."}
+
+
+async def _validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
+    """PATCH /me/profile antwortet im Fehlerformat der App
+    ({"detail": {"code", "message"}}, Deutsch), damit App und Web die Handle-
+    Regel lesbar zeigen; alle anderen Routen behalten FastAPIs Liste."""
+    if request.method == "PATCH" and request.url.path == PROFILE_PATH:
+        felder = {str(loc) for err in exc.errors() for loc in err.get("loc", ())}
+        if "handle" in felder:
+            detail = INVALID_HANDLE_DETAIL
+        elif "bio" in felder:
+            detail = INVALID_BIO_DETAIL
+        else:
+            detail = INVALID_PROFILE_DETAIL
+        return JSONResponse({"detail": detail}, status_code=422)
+    return await request_validation_exception_handler(request, exc)
+
+
+app.add_exception_handler(RequestValidationError, _validation_error)
 # Body-Limit als INNERSTE Middleware (zuerst registriert = weiter innen):
 # - innerhalb von CORS, damit auch die 413-Antwort CORS-Header bekommt;
 # - innerhalb von SlowAPIMiddleware (BaseHTTPMiddleware), weil die einen im

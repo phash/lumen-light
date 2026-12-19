@@ -150,6 +150,14 @@ export default function Account() {
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
         setProfileFeedback("Dieser Handle ist bereits vergeben.");
+      } else if (
+        err instanceof ApiError &&
+        err.status === 422 &&
+        err.code !== undefined &&
+        err.code !== "invalid_handle"
+      ) {
+        // Fehlerformat der App ({code, message}, z. B. invalid_bio): Server-Text.
+        setProfileFeedback(err.message);
       } else if (err instanceof ApiError && err.status === 422) {
         setProfileFeedback("Handle: 3–40 Zeichen, nur a–z, 0–9 und Bindestrich.");
       } else {

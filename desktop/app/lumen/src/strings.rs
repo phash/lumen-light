@@ -1173,6 +1173,7 @@ ui_strings! {
     PRESET_PUBLISH_GENRE_CHOOSE = "Genre wählen …";
     PRESET_PUBLISH_DESCRIPTION = "Beschreibung (mindestens 10 Zeichen)";
     PRESET_PUBLISH_HANDLE = "Name im Marketplace";
+    PRESET_PUBLISH_HANDLE_RULE = "3–40 Zeichen: Kleinbuchstaben a–z, Ziffern 0–9 und Bindestrich.";
     PRESET_PUBLISH_CONSENT =
         "Das Vorschaubild wird öffentlich. Achte darauf, wer darauf zu sehen ist.";
     PRESET_PUBLISH_NO_IMAGE = "Wähle ein Bild für die Vorschau.";

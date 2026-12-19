@@ -24,6 +24,8 @@ pub const DESCRIPTION_MIN_CHARS: usize = 10;
 /// Hoechstlaengen wie der Server.
 pub const DESCRIPTION_MAX_CHARS: usize = 500;
 pub const HANDLE_MAX_CHARS: usize = 40;
+/// Handle-Regel des Servers (`ProfileIn.handle`: 3..40 Zeichen, `^[a-z0-9-]+$`).
+pub const HANDLE_MIN_CHARS: usize = 3;
 pub const NAME_MAX_CHARS: usize = 80;
 
 /// Inhalt des Formulars.
@@ -79,13 +81,23 @@ fn trimmed_chars(s: &str) -> usize {
     lumen_core::js::trim(s).chars().count()
 }
 
+/// Handle nach Trim gueltig wie auf dem Server (3..=40 Zeichen aus `a-z`,
+/// `0-9` und `-`); die App sendet den getrimmten Text.
+pub fn handle_valid(handle: &str) -> bool {
+    let h = lumen_core::js::trim(handle);
+    let n = h.chars().count();
+    (HANDLE_MIN_CHARS..=HANDLE_MAX_CHARS).contains(&n)
+        && h.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
 /// Alle Pflichtangaben da (ohne Bild/Anmeldung).
 pub fn fields_valid(f: &PublishForm, needs_handle: bool) -> bool {
     trimmed_chars(&f.name) > 0
         && f.genre.is_some()
         && trimmed_chars(&f.description) >= DESCRIPTION_MIN_CHARS
         && f.consent
-        && (!needs_handle || trimmed_chars(&f.handle) > 0)
+        && (!needs_handle || handle_valid(&f.handle))
 }
 
 /// „Veröffentlichen“ bedienbar.
@@ -213,6 +225,19 @@ fn felder(ui: &mut Ui, f: &mut PublishForm, v: &FormView) {
                 .desired_width(340.0),
         );
         a11y::set_test_id(ui.ctx(), h.id, ids::PRESET_PUBLISH_HANDLE);
+        let farbe = if f.handle.is_empty() || handle_valid(&f.handle) {
+            theme::STONE_400
+        } else {
+            theme::AMBER_300
+        };
+        ui.add(
+            Label::new(
+                RichText::new(strings::PRESET_PUBLISH_HANDLE_RULE)
+                    .small()
+                    .color(farbe),
+            )
+            .wrap(),
+        );
     }
     let c = ui.add_enabled(
         !aus,

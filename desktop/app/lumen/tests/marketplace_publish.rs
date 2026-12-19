@@ -493,11 +493,59 @@ fn ohne_handle_feld_pflicht_und_set_handle_vor_publish() {
 }
 
 #[test]
+fn handle_regel_wie_server() {
+    use lumen::marketplace::publish::handle_valid;
+    for ok in [
+        "abc",
+        "lichtmaler",
+        "max-mueller-2",
+        "0-9",
+        &"a".repeat(40),
+        "  abc  ",
+    ] {
+        assert!(handle_valid(ok), "gueltig: {ok:?}");
+    }
+    for falsch in [
+        "",
+        "jo",
+        "Manuel",
+        "max mueller",
+        "max_mueller",
+        "m\u{fc}ller",
+        "a.b",
+        &"a".repeat(41),
+    ] {
+        assert!(!handle_valid(falsch), "ungueltig: {falsch:?}");
+    }
+}
+
+#[test]
+fn ungueltiger_handle_knopf_aus_mit_hinweis() {
+    let mut t = editor("t14-handle-regel");
+    t.formular(None);
+    assert!(t.l.hat_text(strings::PRESET_PUBLISH_HANDLE_RULE));
+    t.ausfuellen();
+    t.feld(ids::PRESET_PUBLISH_HANDLE, "jo");
+    assert!(t.senden_aus(), "zu kurz");
+    t.tippe("-1");
+    assert!(!t.senden_aus(), "jo-1 gueltig");
+    t.tippe("X");
+    assert!(t.senden_aus(), "Grossbuchstabe");
+    assert!(
+        t.net
+            .sent()
+            .iter()
+            .all(|(_, r)| !matches!(r, NetRequest::SetHandle(_))),
+        "nichts gesendet"
+    );
+}
+
+#[test]
 fn handle_fehler_kein_publish() {
     let mut t = editor("t14-handle-fehler");
     t.formular(None);
     t.ausfuellen();
-    t.feld(ids::PRESET_PUBLISH_HANDLE, "x");
+    t.feld(ids::PRESET_PUBLISH_HANDLE, "lichtmaler");
     t.senden();
     let handle_req = t.id_von(|r| matches!(r, NetRequest::SetHandle(_)));
     t.vorschau_fertig(Ok(JPEG.to_vec()));
