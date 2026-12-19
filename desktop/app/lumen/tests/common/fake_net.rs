@@ -57,6 +57,16 @@ impl FakeNet {
         self.lock().events.push(e);
     }
 
+    /// Laeuft der Auftrag `id` noch im Netz-Thread? Wie `lumen-net`: abgebrochen
+    /// sind kleinere Nummern ausser Konto-Befehlen (`NetRequest::survives_cancel`).
+    pub fn laeuft(&self, id: u64) -> bool {
+        let g = self.lock();
+        g.sent
+            .iter()
+            .find(|(i, _)| *i == id)
+            .is_some_and(|(_, r)| id >= g.cancelled_below || r.survives_cancel())
+    }
+
     pub fn cancels(&self) -> usize {
         self.lock().cancels
     }

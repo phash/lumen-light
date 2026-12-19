@@ -83,6 +83,15 @@ pub enum NetRequest {
     MyPublished,
 }
 
+impl NetRequest {
+    /// Konto-Befehle (`Login`, `CancelLogin`, `Logout`) ueberleben [`Net::cancel_all`]: der Nutzer
+    /// hat sie ausdruecklich ausgeloest, ihr Ergebnis ist ein [`NetEvent::LoginState`] ohne
+    /// Auftragsnummer (Final-Review N9, Befund crates#0).
+    pub fn survives_cancel(&self) -> bool {
+        matches!(self, Self::Login | Self::CancelLogin | Self::Logout)
+    }
+}
+
 /// Antwort des Netz-Threads, je mit der Nummer aus [`Net::send`].
 #[derive(Debug)]
 pub enum NetEvent {
@@ -257,7 +266,8 @@ impl Net {
 
     /// Bricht alle bisher gesendeten Auftraege ab (Bereich geschlossen). Wartende laufen nicht mehr,
     /// ein laufender endet spaetestens mit dem Zeitlimit; Ereignisse dazu kommen nie an.
-    /// Eine laufende Anmeldung im Browser bleibt bestehen (Ende per `Logout` oder nach 5 Minuten).
+    /// Eine laufende Anmeldung im Browser bleibt bestehen (Ende per `Logout` oder nach 5 Minuten),
+    /// wartende Konto-Befehle laufen trotzdem ([`NetRequest::survives_cancel`]).
     pub fn cancel_all(&mut self) {
         self.cancelled_below.store(self.next_id, Ordering::SeqCst);
     }
@@ -326,7 +336,7 @@ impl Worker {
                 Job::Shutdown => break,
                 Job::Request { id, request } => (id, request),
             };
-            if id < cancelled_below.load(Ordering::SeqCst) {
+            if id < cancelled_below.load(Ordering::SeqCst) && !request.survives_cancel() {
                 continue;
             }
             let mut fertig = Vec::new();

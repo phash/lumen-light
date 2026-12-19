@@ -57,6 +57,8 @@ struct Kc {
     revoke_scheitert: AtomicBool,
     /// Profil ohne Handle (`handle: null`).
     ohne_handle: AtomicBool,
+    /// Liste antwortet erst nach 400 ms (Warteschlange vor Konto-Auftraegen).
+    liste_langsam: AtomicBool,
 }
 
 impl Kc {
@@ -136,6 +138,12 @@ impl Kc {
                 konto(Antwort::bytes(204, "text/plain", b""))
             }
             ("GET", "/api/v1/meta") => Antwort::json(200, META),
+            ("GET", "/api/v1/marketplace/presets") if self.liste_langsam.load(Ordering::SeqCst) => {
+                Antwort::Verzoegert(
+                    Duration::from_millis(400),
+                    Box::new(Antwort::json(200, LIST)),
+                )
+            }
             ("GET", "/api/v1/marketplace/presets") => Antwort::json(200, LIST),
             ("GET", p) if p == format!("/api/v1/marketplace/presets/{ID}") => {
                 Antwort::json(200, DETAIL)
@@ -720,6 +728,48 @@ fn logout_widerruft_und_loescht() {
         Some("refresh_token")
     );
     assert_eq!(widerrufen[0].feld("client_id").as_deref(), Some(CLIENT_ID));
+}
+
+fn langsame_liste(net: &mut Net) {
+    net.send(NetRequest::List {
+        genre: None,
+        sort: Sort::New,
+        cursor: None,
+    });
+}
+
+/// Final-Review N9: Bereich verlassen (`cancel_all`) verwirft keine wartende Abmeldung.
+#[test]
+fn cancel_all_verwirft_wartendes_logout_nicht() {
+    let mut a = aufbau(Modus::Folgen);
+    anmelden(&mut a);
+    a.kc.liste_langsam.store(true, Ordering::SeqCst);
+    langsame_liste(&mut a.net);
+    a.net.send(NetRequest::Logout);
+    a.net.cancel_all();
+    let e = bis(&mut a.net, |e| {
+        letzter_zustand(e).is_some_and(|(s, _)| s == AccountState::LoggedOut)
+    });
+    assert_eq!(letzter_zustand(&e), Some((AccountState::LoggedOut, None)));
+    assert_eq!(a.slot.wert(), None, "Token geloescht");
+    assert_eq!(a.kc.revoked.lock().expect("lock").len(), 1, "widerrufen");
+    assert!(
+        e.iter().all(|e| !matches!(e, NetEvent::Page { .. })),
+        "abgebrochene Liste meldet nichts"
+    );
+}
+
+/// Ebenso eine wartende Anmeldung.
+#[test]
+fn cancel_all_verwirft_wartendes_login_nicht() {
+    let mut a = aufbau(Modus::Folgen);
+    a.kc.liste_langsam.store(true, Ordering::SeqCst);
+    langsame_liste(&mut a.net);
+    a.net.send(NetRequest::Login);
+    a.net.cancel_all();
+    let e = bis(&mut a.net, ist_ende_der_anmeldung);
+    assert_eq!(letzter_zustand(&e), Some((angemeldet(true), None)));
+    assert!(a.slot.wert().is_some(), "Token gespeichert");
 }
 
 #[test]

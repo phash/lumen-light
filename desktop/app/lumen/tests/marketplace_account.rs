@@ -307,6 +307,29 @@ fn befehle_anmelden_abmelden_und_abbrechen() {
     assert_eq!(m.zahl(|r| *r == NetRequest::Logout), 1);
 }
 
+/// Final-Review N9 (app#1): Abmelden, sofort den Bereich verlassen -> das
+/// Abmelden wird nicht mit den Marketplace-Auftraegen verworfen.
+#[test]
+fn logout_dann_bereich_verlassen_logout_wirkt() {
+    let mut m = app();
+    m.offen_angemeldet(vec![summary(1)]);
+    m.l.klick_id(ids::ACCOUNT_LOGOUT);
+    m.laufen(2);
+    let logout = m.id_von(|r| *r == NetRequest::Logout);
+    let vorschau = m.id_von(|r| matches!(r, NetRequest::Preview { .. }));
+    m.l.klick_id(ids::VIEW_LIBRARY);
+    m.laufen(2);
+    assert_eq!(m.net.cancels(), 1, "Verlassen bricht ab");
+    assert!(!m.net.laeuft(vorschau), "Vorschau verworfen");
+    assert!(m.net.laeuft(logout), "Abmelden laeuft weiter");
+    // Der Netz-Thread meldet den Stand auch bei geschlossenem Bereich.
+    m.push(abgemeldet(None));
+    m.l.klick_id(ids::MARKETPLACE_OPEN);
+    m.laufen(3);
+    assert!(m.l.gibt(ids::ACCOUNT_LOGIN));
+    assert!(!m.l.gibt(ids::ACCOUNT_NAME));
+}
+
 #[test]
 fn ohne_schluesselbund_hinweis() {
     let mut m = app();
