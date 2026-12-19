@@ -120,6 +120,40 @@ async def test_publish_ueber_1mib_413(client, user_a):
     assert r.json() == TOO_LARGE
 
 
+async def test_publish_ueber_1mib_chunked_413(client, user_a):
+    """Final-Review N9 (server#1): ohne Content-Length (chunked) wirft die
+    Body-Limit-Middleware erst beim Lesen im Formular-Parser; die Route darf
+    das nicht als 422 invalid_preset verschlucken."""
+    await _set_handle(client, user_a)
+    grenze = "lumen-grenze-x7"
+    kopf = (
+        f"--{grenze}\r\n"
+        'Content-Disposition: form-data; name="preset"\r\n'
+        "Content-Type: application/json\r\n\r\n"
+        f"{json.dumps(_request())}\r\n"
+        f"--{grenze}\r\n"
+        'Content-Disposition: form-data; name="preview"; filename="preview.jpg"\r\n'
+        "Content-Type: image/jpeg\r\n\r\n"
+    ).encode()
+
+    async def _chunks():
+        yield kopf + b"\xff\xd8\xff\xe0"
+        for _ in range(20):
+            yield os.urandom(65536)
+        yield f"\r\n--{grenze}--\r\n".encode()
+
+    r = await client.post(
+        URL,
+        headers={
+            **user_a["headers"],
+            "Content-Type": f"multipart/form-data; boundary={grenze}",
+        },
+        content=_chunks(),
+    )
+    assert r.status_code == 413, r.text
+    assert r.json() == TOO_LARGE
+
+
 async def test_publish_schema_too_new_422(client, user_a):
     await _set_handle(client, user_a)
     r = await _publish(client, user_a, preset=_request(schemaVersion=2))

@@ -408,6 +408,10 @@ async def publish_marketplace_preset(
 
     try:
         form = await request.form(max_files=2, max_fields=2)
+    except HTTPException:
+        # Body-Limit (413 too_large) wirft beim Lesen ohne Content-Length aus
+        # receive(); nicht als kaputten Body verschlucken.
+        raise
     except Exception:  # noqa: BLE001 — kaputter Multipart-Body
         raise _error(422, "invalid_preset", "Anfrage ungültig.")
     raw_preset = await _part_bytes(form.get("preset"))
