@@ -246,6 +246,9 @@ pub enum BannerKind {
     /// N7 Task 14: Katalog-Schreibfehler beim Speichern (`EditFailed`),
     /// zeigt wie ein Fehler (`editor-error`).
     CatalogWrite,
+    /// N10 Task 5: Update-Hinweis (neue Version, „aktuell“, Fehler der
+    /// manuellen Pruefung); gehoert nicht zum Bild.
+    Update,
 }
 
 impl BannerKind {
@@ -253,7 +256,7 @@ impl BannerKind {
     pub fn per_image(self) -> bool {
         !matches!(
             self,
-            BannerKind::Restart | BannerKind::Software | BannerKind::Settings
+            BannerKind::Restart | BannerKind::Software | BannerKind::Settings | BannerKind::Update
         )
     }
 }
@@ -304,14 +307,17 @@ pub mod banner_cmd {
     pub const CATALOG_ADD_FOLDER: &str = "builtin.catalog.add_folder";
     /// „Anwenden“ der Smart-Suggestion (N7 Task 12).
     pub const SUGGESTION_APPLY: &str = "builtin.suggestion.apply";
+    /// „Zur Download-Seite“ im Update-Hinweis (N10 Task 5).
+    pub const UPDATE_DOWNLOAD: &str = "builtin.update.download";
     /// Alle, in Reihenfolge der Registrierung.
-    pub const ALL: [&str; 6] = [
+    pub const ALL: [&str; 7] = [
         SIDECAR_APPLY_ANYWAY,
         SIDECAR_KEEP_ANYWAY,
         SIDECAR_DISCARD,
         SIDECAR_TAKE_FOREIGN,
         CATALOG_ADD_FOLDER,
         SUGGESTION_APPLY,
+        UPDATE_DOWNLOAD,
     ];
 }
 

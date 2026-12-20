@@ -90,7 +90,11 @@ impl NetPort for FakeNet {
         let grenze = g.cancelled_below;
         std::mem::take(&mut g.events)
             .into_iter()
-            .filter(|e| e.request_id().is_none_or(|id| id >= grenze))
+            .filter(|e| {
+                // Wie `lumen-net`: Antworten des Update-Abrufs ueberleben `cancel_all`.
+                matches!(e, NetEvent::Releases { .. })
+                    || e.request_id().is_none_or(|id| id >= grenze)
+            })
             .collect()
     }
 

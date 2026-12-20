@@ -111,6 +111,8 @@ const DIALOGE: &[&str] = &[
     ids::ABOUT_DIALOG,
     ids::ABOUT_CLOSE,
 ];
+/// N10 Task 5: Update-Hinweis (Szenario `ids_update_hinweis`).
+const UPDATE: &[&str] = &[ids::UPDATE_BANNER, ids::UPDATE_BANNER_DOWNLOAD];
 const NEUSTART: &[&str] = &[ids::EDITOR_RESTART_NOTICE];
 const SOFTWARE: &[&str] = &[ids::EDITOR_SOFTWARE_NOTICE];
 const EINSTELLUNGEN: &[&str] = &[ids::EDITOR_SETTINGS_NOTICE];
@@ -464,6 +466,7 @@ fn ids_vollstaendig_abgedeckt() {
         SPEICHERSTATUS,
         DIALOGE,
         ONBOARDING,
+        UPDATE,
         NEUSTART,
         SOFTWARE,
         EINSTELLUNGEN,
@@ -1208,6 +1211,32 @@ fn ids_einstellungen_unlesbar() {
     let mut t = app_mit(|deps, _| deps.settings_path = Some(p.clone()));
     t.step();
     t.pruefe(EINSTELLUNGEN);
+}
+
+/// N10 Task 5: Hinweis auf eine neue Version (Banner + Knopf).
+#[test]
+fn ids_update_hinweis() {
+    let net = common::fake_net::FakeNet::new();
+    let port = net.clone();
+    let mut t = app_mit(|deps, _| deps.net = Some(port.port()));
+    t.app().dispatch(cmd::HELP_CHECK_UPDATE).unwrap();
+    t.step();
+    t.step();
+    let (request_id, _) = net
+        .letzte(|r| matches!(r, lumen_net::NetRequest::Releases))
+        .expect("Abruf gesendet");
+    net.push(lumen_net::NetEvent::Releases {
+        request_id,
+        result: Ok(lumen_net::Releases {
+            version: lumen_net::__semver::Version::new(9, 9, 9),
+            date: "2026-12-20".into(),
+            files: Vec::new(),
+        }),
+    });
+    for _ in 0..4 {
+        t.step();
+    }
+    t.pruefe(UPDATE);
 }
 
 #[test]

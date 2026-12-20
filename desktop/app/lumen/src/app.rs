@@ -58,7 +58,7 @@ use lumen_core::presets::{PresetBody, export_file_name, profile_state, validate_
 use lumen_core::profile_yaml::{ProfileFile, serialize_profile_yaml};
 use lumen_core::sched::CpuBudget;
 use lumen_core::suggest_preset::Genre;
-use lumen_net::NetEvent;
+use lumen_net::{BrowserOpener, NetEvent, NetRequest};
 
 use crate::autosave::{
     AutosaveQueue, Block, FingerprintOutcome, LoadInfo, QuitProgress, SaveStatus, WriteOrder,
@@ -279,6 +279,9 @@ pub struct AppDeps<R> {
     /// Netz des Marketplace (N9); `None` = kein Marketplace (Tests,
     /// Diagnose). Echt: `net_bridge::LazyNet`, Thread erst beim ersten Auftrag.
     pub net: Option<Box<dyn NetPort>>,
+    /// System-Browser fuer „Zur Download-Seite“ (N10 Task 5); `None` = der
+    /// Knopf meldet einen Fehler (Tests, Diagnose).
+    pub browser: Option<Box<dyn BrowserOpener>>,
 }
 
 impl<R> AppDeps<R> {
@@ -305,6 +308,7 @@ impl<R> AppDeps<R> {
             export: None,
             loupe_open: Some(Box::new(FakeLoupeOpen::default())),
             net: None,
+            browser: None,
         }
     }
 }
@@ -676,6 +680,11 @@ pub struct LumenApp<R: Renderer> {
     catalog: Option<Box<dyn CatalogPort>>,
     /// Netz des Marketplace (N9), `None` ohne Marketplace.
     net: Option<Box<dyn NetPort>>,
+    /// Update-Hinweis (N10 Task 5): Faelligkeit und Abruf unterwegs.
+    update: crate::update_check::UpdateCheck,
+    /// Version des gezeigten Hinweises „neue Version“ (fuer `dismissed`).
+    update_shown: Option<lumen_net::__semver::Version>,
+    browser: Option<Box<dyn BrowserOpener>>,
     /// Marketplace-Bereich (N9 Task 12).
     marketplace: MarketplaceState<egui::TextureHandle>,
     /// Bibliothek gegenueber dem Katalog.
@@ -1007,6 +1016,7 @@ impl<R: Renderer> LumenApp<R> {
         let ctx = cc.egui_ctx.clone();
         setup_context(&ctx);
         let drop_hint = drop_hint_from(cc);
+        let update_start = deps.clock.now();
         let wecker_ctx = ctx.clone();
         let waker: Waker = Arc::new(move || wecker_ctx.request_repaint());
         let loupe_open: Box<dyn LoupeOpenPort> = match deps.loupe_open {
@@ -1161,6 +1171,9 @@ impl<R: Renderer> LumenApp<R> {
             diag_logic: None,
             catalog: deps.catalog,
             net: deps.net,
+            update: crate::update_check::UpdateCheck::new(update_start),
+            update_shown: None,
+            browser: deps.browser,
             marketplace: MarketplaceState::new(Previews::new(Some(mkt_waker))),
             library: LibraryState::new(),
             view,
@@ -1521,6 +1534,8 @@ impl<R: Renderer> LumenApp<R> {
                 self.about_open = false;
                 self.onboarding = Some(crate::ui::onboarding::OnboardingState::default());
             }
+            cmd::HELP_CHECK_UPDATE => self.check_update_now(),
+            banner_cmd::UPDATE_DOWNLOAD => self.open_download_page(),
             cmd::HELP_ABOUT => {
                 self.onboarding = None;
                 self.help_open = false;
@@ -2382,6 +2397,14 @@ impl<R: Renderer> LumenApp<R> {
         // `LoginState` davor geht an das Konto).
         let mut rest = Vec::with_capacity(events.len());
         for e in events {
+            // N10 Task 5: Update-Antworten gehoeren nicht dem Marketplace.
+            let e = match e {
+                NetEvent::Releases { request_id, result } => {
+                    self.on_releases(request_id, result);
+                    continue;
+                }
+                e => e,
+            };
             if matches!(e, NetEvent::LoginState { .. }) {
                 rest.push(e);
                 continue;
@@ -2413,6 +2436,116 @@ impl<R: Renderer> LumenApp<R> {
             ctx.request_repaint();
         } else if (self.marketplace.is_open() && self.marketplace.busy()) || self.publishing() {
             ctx.request_repaint_after(Duration::from_millis(50));
+        }
+    }
+
+    /// Update-Hinweis (N10 Task 5): automatischer Abruf, wenn faellig, und
+    /// Wecker fuer die Faelligkeit (`lumen-net` weckt nicht).
+    fn tick_update(&mut self, ctx: &egui::Context) {
+        if self.net.is_none() {
+            return;
+        }
+        let now = self.clock.now();
+        let utc = self.clock.utc_s();
+        if self.update.pending().is_some() {
+            ctx.request_repaint_after(Duration::from_millis(50));
+            return;
+        }
+        if self.update.due(&self.settings.update, now, utc) {
+            self.send_update_check(crate::update_check::Trigger::Auto);
+            ctx.request_repaint_after(Duration::from_millis(50));
+        } else if let Some(ms) = self.update.next_due_in(&self.settings.update, now, utc) {
+            // Hoechstens eine Stunde schlafen (Uhrspruenge).
+            ctx.request_repaint_after(Duration::from_millis(ms.clamp(1, 3_600_000)));
+        }
+    }
+
+    /// Sendet den Abruf; `last_check_at` zaehlt schon beim Senden (auch bei
+    /// Fehlern kein Wiederholen vor 24 h, auch bei manuellem Abruf).
+    fn send_update_check(&mut self, trigger: crate::update_check::Trigger) {
+        let Some(net) = self.net.as_deref_mut() else {
+            return;
+        };
+        let id = net.send(NetRequest::Releases);
+        self.update.begin(id, trigger);
+        let utc = self.clock.utc_s();
+        self.update_settings(|s| s.update.last_check_at = Some(utc));
+    }
+
+    /// „Hilfe → Nach Updates suchen …“: sofort, auch ohne Opt-in.
+    fn check_update_now(&mut self) {
+        self.send_update_check(crate::update_check::Trigger::Manual);
+    }
+
+    /// Antwort auf `NetRequest::Releases`.
+    fn on_releases(
+        &mut self,
+        request_id: u64,
+        result: Result<lumen_net::Releases, lumen_net::NetError>,
+    ) {
+        use crate::update_check::UpdateOutcome;
+        let Some(trigger) = self.update.take(request_id) else {
+            return;
+        };
+        let own = lumen_net::client_version!();
+        let outcome = self
+            .update
+            .on_result(trigger, &result, &own, &self.settings.update);
+        match outcome {
+            UpdateOutcome::Silent => {}
+            UpdateOutcome::Available(v) => {
+                let mut b = Banner::new(
+                    BannerKind::Update,
+                    format!(
+                        "{}{v}{}",
+                        strings::UPDATE_AVAILABLE_PREFIX,
+                        strings::UPDATE_AVAILABLE_SUFFIX
+                    ),
+                    true,
+                );
+                b.actions.push(BannerAction {
+                    label: strings::UPDATE_DOWNLOAD,
+                    command: banner_cmd::UPDATE_DOWNLOAD,
+                    test_id: ids::UPDATE_BANNER_DOWNLOAD,
+                });
+                self.update_shown = Some(v);
+                self.set_banner(b);
+            }
+            UpdateOutcome::UpToDate => {
+                self.update_shown = None;
+                self.set_banner(Banner::new(
+                    BannerKind::Update,
+                    strings::UPDATE_UP_TO_DATE,
+                    true,
+                ));
+            }
+            UpdateOutcome::Failed(why) => {
+                self.update_shown = None;
+                self.set_banner(Banner::new(
+                    BannerKind::Update,
+                    format!("{}{why}", strings::UPDATE_FAILED_PREFIX),
+                    true,
+                ));
+            }
+        }
+    }
+
+    /// „Zur Download-Seite“: `<Server>/download` im System-Browser.
+    fn open_download_page(&mut self) {
+        let env = std::env::var(crate::settings::NET_SERVER_ENV).ok();
+        let server = self.settings.net.effective_server(env.as_deref());
+        let url = format!("{}/download", server.trim_end_matches('/'));
+        let ok = self
+            .browser
+            .as_deref()
+            .is_some_and(|b| b.open(&url).is_ok());
+        if !ok {
+            self.set_banner(Banner::new(
+                BannerKind::Update,
+                strings::UPDATE_BROWSER_FAILED,
+                true,
+            ));
+            self.update_shown = None;
         }
     }
 
@@ -3524,6 +3657,13 @@ impl<R: Renderer> LumenApp<R> {
     /// Schliesst ein Banner (nur schliessbare).
     pub fn dismiss_banner(&mut self, kind: BannerKind) {
         let war = self.banners.iter().any(|b| b.kind == kind && b.closable);
+        if war
+            && kind == BannerKind::Update
+            && let Some(v) = self.update_shown.take()
+        {
+            // Diese Version meldet der automatische Check nicht mehr.
+            self.update_settings(|s| s.update.dismissed = Some(v.to_string()));
+        }
         self.banners.retain(|b| b.kind != kind || !b.closable);
         if war && kind == BannerKind::CatalogWrite {
             self.restore_displaced_error();
@@ -4710,6 +4850,7 @@ impl<R: Renderer> LumenApp<R> {
         self.events.tick(now);
         self.poll_catalog(ctx, now);
         self.tick_marketplace(ctx);
+        self.tick_update(ctx);
         self.run_preset_actions();
         self.run_batch_actions(now);
         self.tick_batch(now);
@@ -8758,7 +8899,11 @@ impl<R: Renderer> LumenApp<R> {
         let einstellungen = self.settings.library.clone();
         let offen = matches!(self.library.phase(), CatalogPhase::Open);
         let fenster_w = ui.ctx().content_rect().width();
-        let notiz = self.library_notice.clone();
+        // Hinweis der Bibliothek vor dem Update-Hinweis (je ein Banner unten).
+        let notiz = self
+            .library_notice
+            .clone()
+            .or_else(|| self.banner(BannerKind::Update).cloned());
         let mut notiz_aus = banners::BannerOutput::default();
         let mut toast_flaeche = None;
         let export_laufend: Vec<crate::export_worker::ExportProgress> =
@@ -8960,8 +9105,15 @@ impl<R: Renderer> LumenApp<R> {
         if let Some(f) = toast_flaeche {
             self.draw_batch_toast(ui, f);
         }
-        if notiz_aus.dismiss.is_some() {
-            self.library_notice = None;
+        if let Some(k) = notiz_aus.dismiss {
+            if k == BannerKind::Update {
+                self.dismiss_banner(k);
+            } else {
+                self.library_notice = None;
+            }
+        }
+        if let Some(c) = notiz_aus.command {
+            self.dispatch(c);
         }
         // Fokuswunsch (Entfernen, Abbrechen): bis das Ziel ihn hat.
         if let Some(t) = self.library.take_focus_try() {

@@ -78,6 +78,7 @@ ui_strings! {
     MENU_HELP_SHORTCUTS = "Tastenkürzel …";
     MENU_HELP_ABOUT = "Über Lumen";
     MENU_HELP_ONBOARDING = "Einführung anzeigen";
+    MENU_HELP_CHECK_UPDATE = "Nach Updates suchen …";
 
     // ----- Befehlstitel (Befehlsbus, Hilfe-Dialog) -----
     // Befehle mit Menueeintrag tragen dessen Text (MENU_*) als Titel.
@@ -332,6 +333,13 @@ ui_strings! {
     // ----- Banner -----
     BANNER_DISMISS = "✕";
     BANNER_DISMISS_LABEL = "Meldung schließen";
+    /// Update-Hinweis (N10): „Lumen 1.2.0 ist verfügbar.“
+    UPDATE_AVAILABLE_PREFIX = "Lumen ";
+    UPDATE_AVAILABLE_SUFFIX = " ist verfügbar.";
+    UPDATE_DOWNLOAD = "Zur Download-Seite";
+    UPDATE_UP_TO_DATE = "Lumen ist aktuell.";
+    UPDATE_FAILED_PREFIX = "Prüfen fehlgeschlagen: ";
+    UPDATE_BROWSER_FAILED = "Der Browser konnte nicht geöffnet werden.";
     DECODING_RAW = "RAW wird dekodiert …";
     DECODING_IMAGE = "Bild wird geladen …";
     /// Wortgleich `lumen_raw::HE_UNSUPPORTED_MESSAGE`.

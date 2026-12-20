@@ -398,6 +398,11 @@ test_ids! {
     /// Desktop-ID: Banner „Bearbeitung wurde in der Bibliothek geändert –
     /// neu geladen …“ (Konflikt, Spec „Editor-Sitzung und Revision“).
     EDITOR_CONFLICT_NOTICE = "editor-conflict-notice";
+    /// N10 Task 5 (Desktop-ID): Hinweis auf eine neue Version bzw. Ergebnis
+    /// der manuellen Pruefung.
+    UPDATE_BANNER = "update-banner";
+    /// N10 Task 5: Knopf „Zur Download-Seite“ im Update-Hinweis.
+    UPDATE_BANNER_DOWNLOAD = "update-banner-download";
 
     // ----- N9 Task 12: Marketplace-Bereich (Desktop-IDs) -----
     /// Reiter „Marketplace“ neben Bibliothek und Editor.

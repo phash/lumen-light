@@ -460,6 +460,7 @@ fn messen(diag: &LibraryDiag, main_start: Instant) -> Result<LibraryDiagJson, St
         export: None,
         loupe_open: None,
         net: None,
+        browser: None,
     };
     let cc = off.creation_context();
     let app = LumenApp::new(&cc, deps);
