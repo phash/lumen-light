@@ -1,5 +1,5 @@
 # Maintainer: Manuel Roedig
-# Wird von desktop/scripts/release.sh aus PKGBUILD.in erzeugt (@VERSION@, @DEB_SHA256@).
+# Wird von desktop/scripts/release.sh aus PKGBUILD.in erzeugt (Platzhalter fuer Version und deb-Pruefsumme).
 pkgname=lumen-bin
 pkgver=@VERSION@
 pkgrel=1
