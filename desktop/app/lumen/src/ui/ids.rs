@@ -242,6 +242,8 @@ test_ids! {
     FILTER_MIN_RATING = "filter-min-rating";
     FILTER_LABEL_NONE = "filter-label-none";
     FILTER_FLAG = "filter-flag";
+    /// N11: Filter „Schärfe“.
+    FILTER_SHARPNESS = "filter-sharpness";
     FILTER_SORT = "filter-sort";
     FILTER_RESET = "filter-reset";
     LIBRARY_VIEW_GRID = "library-view-grid";
@@ -763,6 +765,16 @@ pub fn row_prefix(id: lumen_catalog::ImageId) -> String {
 /// Labelbalken der Kachel (`tile-{id}-label-bar`).
 pub fn tile_label_bar(id: lumen_catalog::ImageId) -> String {
     format!("tile-{}-label-bar", id.0)
+}
+
+/// Schaerfe-Symbol der Kachel (`tile-{id}-sharpness`, N11).
+pub fn tile_sharpness(id: lumen_catalog::ImageId) -> String {
+    format!("tile-{}-sharpness", id.0)
+}
+
+/// Schaerfe-Symbol der Listenzeile (`row-{id}-sharpness`, N11).
+pub fn row_sharpness(id: lumen_catalog::ImageId) -> String {
+    format!("row-{}-sharpness", id.0)
 }
 
 pub fn image_select(id: lumen_catalog::ImageId) -> String {

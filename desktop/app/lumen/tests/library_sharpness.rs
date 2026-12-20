@@ -7,14 +7,17 @@
 
 mod common;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use common::fake_catalog::{Call, FakeCatalog};
 use common::fake_export::FakeExport;
 use common::fake_sharp::FakeSharp;
-use common::library::{Aufbau, L, bibliothek_mit};
-use egui::{Key, Modifiers};
+use common::library::{Aufbau, L, bibliothek_mit, zeile};
+use egui::{Key, Modifiers, Rect, pos2, vec2};
+use egui_kittest::kittest::NodeT;
 use lumen::library::job_bar;
+use lumen::library::sharpness_mark;
 use lumen::loupe::OpenedFrom;
 use lumen::sharp_batch::SharpEvent;
 use lumen::strings;
@@ -22,9 +25,11 @@ use lumen::ui::ids;
 use lumen::ui::sharp_dialog::{SHARP_EST_MS_PER_IMAGE, confirm_text, duration_text};
 use lumen_catalog::{CatalogEvent, ImageId, SharpCandidate};
 use lumen_core::editor::keys::cmd;
+use lumen_core::library::meta::{ColorLabel, ImageFlag};
 use lumen_core::library::sharpness::{
-    SHARPNESS_VERDICT_VERSION, SharpnessRecord, SharpnessVerdict,
+    SHARPNESS_VERDICT_VERSION, SharpnessRecord, SharpnessState, SharpnessVerdict,
 };
+use lumen_core::library::view_prefs::LibraryView;
 
 struct S {
     l: L,
@@ -137,6 +142,15 @@ fn befehl_fragt_mit_anzahl() {
     assert_eq!(duration_text(29_999), "unter einer Minute");
     assert_eq!(duration_text(30_000), "etwa eine Minute");
     assert_eq!(duration_text(90_000), "etwa 2 Minuten");
+    // Ab 120 Minuten in Stunden (gerundet), Zahlen mit Tausendertrenner wie
+    // die Jobleiste (Review Task 10).
+    assert_eq!(duration_text(119 * 60_000), "etwa 119 Minuten");
+    assert_eq!(duration_text(119 * 60_000 + 30_000), "etwa 2 Stunden");
+    assert_eq!(duration_text(120 * 60_000), "etwa 2 Stunden");
+    assert_eq!(duration_text(149 * 60_000), "etwa 2 Stunden");
+    assert_eq!(duration_text(150 * 60_000), "etwa 3 Stunden");
+    assert_eq!(confirm_text(10_000), "10 000 Bilder, etwa 4 Stunden");
+    assert_eq!(job_bar::sharp_text(0, 10_000, false), "Schärfe 0/10 000");
 }
 
 #[test]
@@ -460,5 +474,221 @@ fn jobleiste_texte() {
     assert_eq!(
         job_bar::sharp_done_text(3, 0, 3, true),
         "Schärfe geprüft: 3 Bilder."
+    );
+}
+
+// ----- Task 11: Rahmen, Symbol, Liste -----
+
+/// Bibliothek mit Zeilen, deren Urteil (und Markierung/Label) gesetzt ist.
+fn mit_urteilen(
+    zeilen: &[(i64, SharpnessState)],
+    f: impl Fn(&mut lumen_catalog::schema::ImageRow),
+    liste: bool,
+) -> L {
+    let mut m = HashMap::new();
+    for (id, s) in zeilen {
+        let mut r = zeile(*id);
+        r.sharpness = *s;
+        f(&mut r);
+        m.insert(*id, r);
+    }
+    let n = zeilen.iter().map(|(i, _)| *i).max().unwrap_or(1);
+    bibliothek_mit(
+        n,
+        Aufbau {
+            zeilen: m,
+            einstellungen: Box::new(move |s| {
+                if liste {
+                    s.library.view = LibraryView::List;
+                }
+            }),
+            ..Aufbau::default()
+        },
+    )
+}
+
+fn beschreibung(l: &L, id: &str) -> Option<String> {
+    common::by_test_id(&l.h, id).accesskit_node().description()
+}
+
+fn rolle(l: &L, id: &str) -> egui::accesskit::Role {
+    common::by_test_id(&l.h, id).accesskit_node().role()
+}
+
+#[test]
+fn kachel_scharf_symbol_und_beschreibung() {
+    let l = mit_urteilen(&[(1, SharpnessState::Sharp)], |_| {}, false);
+    let tid = ids::tile_sharpness(ImageId(1));
+    assert_eq!(tid, "tile-1-sharpness");
+    assert_eq!(l.text(&tid), "scharf");
+    assert_eq!(rolle(&l, &tid), egui::accesskit::Role::Image);
+    let b = beschreibung(&l, &ids::image_tile(ImageId(1))).unwrap_or_default();
+    assert!(b.contains("scharf"), "{b:?}");
+    // Symbol oben rechts im Bild.
+    let kachel = common::by_test_id(&l.h, &ids::image_tile(ImageId(1))).rect();
+    let sym = common::by_test_id(&l.h, &tid).rect();
+    assert!(
+        (sym.width() - 14.0).abs() < 0.5 && (sym.height() - 14.0).abs() < 0.5,
+        "{sym:?}"
+    );
+    assert!(
+        (kachel.max.x - 6.0 - sym.max.x).abs() < 0.5,
+        "{kachel:?} {sym:?}"
+    );
+    assert!(
+        (sym.min.y - kachel.min.y - 6.0).abs() < 0.5,
+        "{kachel:?} {sym:?}"
+    );
+}
+
+#[test]
+fn kachel_unscharf() {
+    let l = mit_urteilen(&[(1, SharpnessState::Unsharp)], |_| {}, false);
+    assert_eq!(l.text(&ids::tile_sharpness(ImageId(1))), "unscharf");
+    let b = beschreibung(&l, &ids::image_tile(ImageId(1))).unwrap_or_default();
+    assert!(b.contains("unscharf"), "{b:?}");
+}
+
+#[test]
+fn ungeprueft_und_unbekannt_ohne_rahmen() {
+    let l = mit_urteilen(
+        &[(1, SharpnessState::Unchecked), (2, SharpnessState::Unknown)],
+        |_| {},
+        false,
+    );
+    for id in [1, 2] {
+        assert!(!l.gibt(&ids::tile_sharpness(ImageId(id))), "{id}");
+        assert_eq!(
+            beschreibung(&l, &ids::image_tile(ImageId(id))),
+            None,
+            "{id}"
+        );
+    }
+    assert_eq!(
+        l.zaehle("tile-1-sharpness") + l.zaehle("tile-2-sharpness"),
+        0
+    );
+    // „Nicht beurteilbar“ ist kein „unscharf“.
+    assert_eq!(sharpness_mark::description(SharpnessState::Unknown), None);
+    assert_eq!(sharpness_mark::description(SharpnessState::Unchecked), None);
+    assert_eq!(
+        sharpness_mark::description(SharpnessState::Sharp),
+        Some("scharf")
+    );
+    assert_eq!(
+        sharpness_mark::description(SharpnessState::Unsharp),
+        Some("unscharf")
+    );
+}
+
+#[test]
+fn liste_zeigt_symbol() {
+    let l = mit_urteilen(
+        &[(1, SharpnessState::Unsharp), (2, SharpnessState::Unknown)],
+        |_| {},
+        true,
+    );
+    assert!(l.gibt(ids::IMAGE_LIST));
+    let tid = ids::row_sharpness(ImageId(1));
+    assert_eq!(tid, "row-1-sharpness");
+    assert_eq!(l.text(&tid), "unscharf");
+    assert_eq!(rolle(&l, &tid), egui::accesskit::Role::Image);
+    let b = beschreibung(&l, &ids::image_row(ImageId(1))).unwrap_or_default();
+    assert!(b.contains("unscharf"), "{b:?}");
+    assert!(!l.gibt(&ids::row_sharpness(ImageId(2))));
+    assert!(!l.gibt(&ids::tile_sharpness(ImageId(1))));
+}
+
+#[test]
+fn markierung_rueckt_nach_links() {
+    let l = mit_urteilen(
+        &[(1, SharpnessState::Sharp), (2, SharpnessState::Unchecked)],
+        |r| r.meta.flag = ImageFlag::Pick,
+        false,
+    );
+    assert!(l.gibt(&ids::tile_sharpness(ImageId(1))));
+    let bild = Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 150.0));
+    let sym = sharpness_mark::icon_rect(bild);
+    // Mit Symbol steht die Fahne (rechtsbuendig) links davon, ohne an der
+    // alten Stelle.
+    let mit = sharpness_mark::flag_anchor(bild, true);
+    let ohne = sharpness_mark::flag_anchor(bild, false);
+    assert_eq!(mit, bild.right_top() + vec2(-26.0, 6.0));
+    assert_eq!(ohne, bild.right_top() + vec2(-8.0, 6.0));
+    assert!(mit.x < sym.min.x, "{mit:?} {sym:?}");
+    // Abzeichen enden vor dem Symbol.
+    assert_eq!(sharpness_mark::badge_max_x(bild), bild.max.x - 24.0);
+    assert!(sharpness_mark::badge_max_x(bild) < sym.min.x);
+}
+
+#[test]
+fn rahmen_und_balken_ueberlappen_nicht() {
+    let bild = Rect::from_min_size(pos2(10.0, 20.0), vec2(200.0, 150.0));
+    let balken = sharpness_mark::label_bar_rect(bild);
+    assert_eq!(
+        balken,
+        Rect::from_min_max(pos2(10.0, 166.0), pos2(210.0, 170.0))
+    );
+    // Ohne Label: Rahmen ist das Bild; zwei Striche mit 2 px Abstand.
+    assert_eq!(sharpness_mark::frame_rect(bild, false), bild);
+    let [aussen, innen] = sharpness_mark::frame_strokes(sharpness_mark::frame_rect(bild, false));
+    assert_eq!(aussen, bild);
+    assert_eq!(innen, bild.shrink(4.0));
+    // Mit Label: beide Striche enden mit Abstand ueber dem Balken.
+    let r = sharpness_mark::frame_rect(bild, true);
+    let [aussen, innen] = sharpness_mark::frame_strokes(r);
+    assert!(aussen.max.y < balken.min.y, "{aussen:?} {balken:?}");
+    assert!(innen.max.y < balken.min.y);
+    assert!(!aussen.intersects(balken));
+    assert_eq!(aussen.min, bild.min);
+    assert_eq!(aussen.max.x, bild.max.x);
+    // Kittest: Kachel mit rotem Label und Urteil hat Balken und Symbol, der
+    // Balken liegt unter dem Rahmen.
+    let l = mit_urteilen(
+        &[(1, SharpnessState::Unsharp)],
+        |r| r.meta.color_label = Some(ColorLabel::Red),
+        false,
+    );
+    let b = common::by_test_id(&l.h, &ids::tile_label_bar(ImageId(1))).rect();
+    let sym = common::by_test_id(&l.h, &ids::tile_sharpness(ImageId(1))).rect();
+    assert!(sym.max.y < b.min.y);
+    let kachel = common::by_test_id(&l.h, &ids::image_tile(ImageId(1))).rect();
+    let bild = Rect::from_min_size(kachel.min, vec2(kachel.width(), kachel.width() * 0.75));
+    assert_eq!(b, sharpness_mark::label_bar_rect(bild));
+    assert!(!sharpness_mark::frame_rect(bild, true).intersects(b));
+}
+
+#[test]
+fn farben_unterscheidbar() {
+    use lumen::theme;
+    assert_eq!(theme::SHARP_OK, egui::Color32::from_rgb(0x4a, 0xde, 0x80));
+    assert_eq!(theme::SHARP_BAD, egui::Color32::from_rgb(0xf4, 0x3f, 0x5e));
+    assert_ne!(theme::SHARP_OK, theme::AMBER);
+    assert_ne!(theme::SHARP_BAD, theme::AMBER);
+    assert_eq!(
+        sharpness_mark::color(SharpnessState::Sharp),
+        Some(theme::SHARP_OK)
+    );
+    assert_eq!(
+        sharpness_mark::color(SharpnessState::Unsharp),
+        Some(theme::SHARP_BAD)
+    );
+    assert_eq!(sharpness_mark::color(SharpnessState::Unknown), None);
+}
+
+#[test]
+fn lupe_ohne_rahmen() {
+    let mut l = mit_urteilen(
+        &[(1, SharpnessState::Sharp), (2, SharpnessState::Unsharp)],
+        |_| {},
+        false,
+    );
+    assert!(l.gibt(&ids::tile_sharpness(ImageId(1))));
+    l.app().open_loupe(ImageId(1), OpenedFrom::Key);
+    l.laufen(2);
+    assert!(l.a().loupe_is_open());
+    assert_eq!(
+        l.zaehle("tile-1-sharpness") + l.zaehle("tile-2-sharpness"),
+        0
     );
 }

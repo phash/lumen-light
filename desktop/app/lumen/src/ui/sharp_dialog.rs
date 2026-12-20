@@ -7,6 +7,7 @@ use egui::{Id, RichText, Sense, UiBuilder, WidgetInfo};
 
 use super::help::card_frame;
 use super::{a11y, ids};
+use crate::library::states::format_count_de;
 use crate::{strings, theme};
 
 /// Geschaetzte Zeit je Bild (Pre-Flight F10: Z6III p50 1 495 ms auf testbox,
@@ -14,7 +15,8 @@ use crate::{strings, theme};
 pub const SHARP_EST_MS_PER_IMAGE: u64 = 1_500;
 
 /// Geschaetzte Dauer `ms`: unter 30 s „unter einer Minute“, sonst auf
-/// Minuten gerundet (mindestens 1) „etwa eine Minute“ / „etwa {m} Minuten“.
+/// Minuten gerundet (mindestens 1) „etwa eine Minute“ / „etwa {m} Minuten“;
+/// ab 120 Minuten auf Stunden gerundet „etwa {h} Stunden“.
 pub fn duration_text(ms: u64) -> String {
     if ms < 30_000 {
         return strings::SHARP_CONFIRM_UNDER_MINUTE.to_owned();
@@ -22,6 +24,13 @@ pub fn duration_text(ms: u64) -> String {
     let m = ((ms + 30_000) / 60_000).max(1);
     if m == 1 {
         strings::SHARP_CONFIRM_ONE_MINUTE.to_owned()
+    } else if m >= 120 {
+        let h = (ms + 1_800_000) / 3_600_000;
+        format!(
+            "{}{h}{}",
+            strings::SHARP_CONFIRM_MINUTES_PREFIX,
+            strings::SHARP_CONFIRM_HOURS_SUFFIX
+        )
     } else {
         format!(
             "{}{m}{}",
@@ -31,12 +40,17 @@ pub fn duration_text(ms: u64) -> String {
     }
 }
 
-/// „480 Bilder, etwa 12 Minuten“ bzw. „1 Bild, unter einer Minute“.
+/// „480 Bilder, etwa 12 Minuten“ bzw. „1 Bild, unter einer Minute“; Anzahl
+/// mit Tausendertrenner wie die Jobleiste („10 000 Bilder“).
 pub fn confirm_text(n: usize) -> String {
     let anzahl = if n == 1 {
         strings::SHARP_ONE_IMAGE.to_owned()
     } else {
-        format!("{n}{}", strings::SHARP_IMAGES_SUFFIX)
+        format!(
+            "{}{}",
+            format_count_de(n as u64),
+            strings::SHARP_IMAGES_SUFFIX
+        )
     };
     let d = (n as u64).saturating_mul(SHARP_EST_MS_PER_IMAGE);
     format!("{anzahl}{}{}", strings::SHARP_CONFIRM_SEP, duration_text(d))

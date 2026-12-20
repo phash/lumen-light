@@ -5,6 +5,7 @@ mod common;
 
 use common::TempDir;
 use common::library::{Aufbau, bibliothek, bibliothek_mit};
+use egui_kittest::kittest::NodeT;
 use lumen::settings::Settings;
 use lumen::ui::ids;
 use lumen_catalog::CatalogEvent;
@@ -172,4 +173,47 @@ fn zaehler_text() {
         lumen::library::states::format_count_de(1_000_000),
         "1 000 000"
     );
+}
+
+#[test]
+fn filter_schaerfe() {
+    let mut l = bibliothek(6);
+    assert_eq!(
+        lumen::library::filter_bar::sharpness_text(SharpnessFilter::All),
+        "alle"
+    );
+    assert_eq!(
+        lumen::library::filter_bar::sharpness_text(SharpnessFilter::Sharp),
+        "scharf"
+    );
+    assert_eq!(
+        lumen::library::filter_bar::sharpness_text(SharpnessFilter::Unsharp),
+        "unscharf"
+    );
+    assert_eq!(
+        lumen::library::filter_bar::sharpness_text(SharpnessFilter::Unchecked),
+        "ungeprüft"
+    );
+    assert_eq!(l.feld_text(ids::FILTER_SHARPNESS), "alle");
+    assert_eq!(
+        common::by_test_id(&l.h, ids::FILTER_SHARPNESS)
+            .accesskit_node()
+            .label()
+            .as_deref(),
+        Some("Schärfe")
+    );
+    let start = l.zahl_queries();
+    l.waehle(ids::FILTER_SHARPNESS, "unscharf");
+    assert_eq!(l.zahl_queries(), start + 1);
+    assert_eq!(l.letzte_query().filter.sharpness, SharpnessFilter::Unsharp);
+    assert_eq!(l.feld_text(ids::FILTER_SHARPNESS), "unscharf");
+    assert_eq!(
+        l.a().settings.library.filter.sharpness,
+        SharpnessFilter::Unsharp
+    );
+    // Schaerfe zaehlt als Filter: Reset sichtbar und setzt „alle“.
+    assert!(l.gibt(ids::FILTER_RESET));
+    l.klick_id(ids::FILTER_RESET);
+    assert_eq!(l.letzte_query().filter.sharpness, SharpnessFilter::All);
+    assert!(!l.gibt(ids::FILTER_RESET));
 }

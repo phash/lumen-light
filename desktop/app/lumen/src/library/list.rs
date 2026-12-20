@@ -176,6 +176,14 @@ fn draw_row(
     let Some(r) = row.as_ref() else {
         return;
     };
+    // N11 (Pre-Flight F15): nur das Schaerfe-Symbol am Vorschaubild, kein
+    // Rahmen.
+    super::sharpness_mark::paint_icon(
+        ui,
+        super::sharpness_mark::icon_corner(th),
+        r.sharpness,
+        &ids::row_sharpness(id),
+    );
     // Name, Groesse/Format, Abzeichen darunter.
     let nx = x0 + 92.0;
     let name_rect = text_at(ui, pos2(nx, y + 4.0), 220.0, &r.file_name, 13.0, (id, 0));

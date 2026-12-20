@@ -188,6 +188,7 @@ const LEISTEN: &[&str] = &[
     ids::FILTER_MIN_RATING,
     ids::FILTER_LABEL_NONE,
     ids::FILTER_FLAG,
+    ids::FILTER_SHARPNESS,
     ids::FILTER_SORT,
     ids::FILTER_RESET,
     ids::LIBRARY_VIEW_GRID,

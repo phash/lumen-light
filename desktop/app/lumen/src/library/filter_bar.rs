@@ -9,6 +9,7 @@ use lumen_core::library::filter::{
     COLOR_LABEL_FILTER_ORDER, ColorLabelFilter, FlagFilter, ImageSort, LibraryFilter,
 };
 use lumen_core::library::meta::ColorLabel;
+use lumen_core::library::sharpness::SharpnessFilter;
 use lumen_core::library::view_prefs::{LibraryView, TILE_MAX, TILE_MIN, TILE_STEP};
 
 use super::meta_controls::label_color;
@@ -48,6 +49,17 @@ pub fn flag_text(f: FlagFilter) -> &'static str {
         FlagFilter::Pick => strings::FILTER_FLAG_PICK,
         FlagFilter::None => strings::FILTER_FLAG_NONE,
         FlagFilter::Reject => strings::FILTER_FLAG_REJECT,
+    }
+}
+
+/// Text eines Schaerfe-Filters (N11: „alle“, „scharf“, „unscharf“,
+/// „ungeprüft“).
+pub fn sharpness_text(f: SharpnessFilter) -> &'static str {
+    match f {
+        SharpnessFilter::All => strings::FILTER_SHARPNESS_ALL,
+        SharpnessFilter::Sharp => strings::SHARPNESS_SHARP,
+        SharpnessFilter::Unsharp => strings::SHARPNESS_UNSHARP,
+        SharpnessFilter::Unchecked => strings::FILTER_SHARPNESS_UNCHECKED,
     }
 }
 
@@ -230,6 +242,23 @@ pub fn show(
         ) {
             out = Some(FilterAction::Filter(LibraryFilter {
                 flag: v,
+                ..filter.clone()
+            }));
+        }
+        // N11: Schaerfe („alle“ = kein Filter; `reset` setzt „alle“).
+        let schaerfe: Vec<(SharpnessFilter, &str)> = SharpnessFilter::ALL
+            .iter()
+            .map(|f| (*f, sharpness_text(*f)))
+            .collect();
+        if let Some(v) = select(
+            ui,
+            ids::FILTER_SHARPNESS,
+            strings::FILTER_SHARPNESS_CAPTION,
+            filter.sharpness,
+            &schaerfe,
+        ) {
+            out = Some(FilterAction::Filter(LibraryFilter {
+                sharpness: v,
                 ..filter.clone()
             }));
         }

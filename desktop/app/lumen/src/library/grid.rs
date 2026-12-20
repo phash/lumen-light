@@ -17,6 +17,7 @@ use lumen_core::library::view_prefs::grid_columns;
 
 use super::meta_controls::label_color;
 use super::navigation;
+use super::sharpness_mark;
 use super::state::{GridLayout, LibraryState};
 use super::tile::{self, TileAction};
 use super::tile_widgets;
@@ -91,11 +92,18 @@ pub fn tile_frame(
         .unwrap_or_default();
     r.widget_info(move || WidgetInfo::labeled(Role::Group, true, name.as_str()));
     let (sel, n, i) = (f.selected, f.count, f.index);
+    // N11: Schaerfe-Urteil als Beschreibung („scharf“/„unscharf“).
+    let urteil = row
+        .as_ref()
+        .and_then(|r| sharpness_mark::description(r.sharpness));
     ui.ctx().accesskit_node_builder(f.widget_id, |b| {
         b.set_role(Role::Group);
         b.set_selected(sel);
         b.set_size_of_set(n);
         b.set_position_in_set(i + 1);
+        if let Some(u) = urteil {
+            b.set_description(u);
+        }
     });
     a11y::set_test_id(ui.ctx(), f.widget_id, &test_id);
     if f.active && lib.take_focus_request(f.id) {
@@ -297,6 +305,19 @@ fn draw_tile(
         lib.textures.get(id),
         tile::dimmed(row.as_ref()),
     );
+    // Labelbalken unten im Bild, dann der Schaerfe-Rahmen (N11, F14: der
+    // Rahmen endet mit Label 2 px ueber dem Balken, beide ueberlappen nie).
+    let label = row.as_ref().and_then(|r| r.meta.color_label);
+    let balken = sharpness_mark::label_bar_rect(bild);
+    if let Some(l) = label {
+        ui.painter().rect_filled(balken, 0, label_color(l));
+    }
+    let urteil = row.as_ref().map(|r| r.sharpness).unwrap_or_default();
+    sharpness_mark::paint_frame(
+        ui.painter(),
+        sharpness_mark::frame_rect(bild, label.is_some()),
+        urteil,
+    );
     // Checkbox oben links.
     let cb = Rect::from_min_size(bild.min + vec2(4.0, 4.0), vec2(24.0, 24.0));
     if tile::checkbox(ui, cb, id, &name, f.selected, f.active) {
@@ -305,25 +326,36 @@ fn draw_tile(
     let Some(r) = row.as_ref() else {
         return;
     };
-    // ⚑ oben rechts bei „Ausgewählt“.
+    // Schaerfe-Symbol oben rechts (nur scharf/unscharf).
+    let symbol = sharpness_mark::description(r.sharpness).is_some();
+    sharpness_mark::paint_icon(
+        ui,
+        sharpness_mark::icon_corner(bild),
+        r.sharpness,
+        &ids::tile_sharpness(id),
+    );
+    // ⚑ oben rechts bei „Ausgewählt“ (mit Symbol links daneben).
     if r.meta.flag == ImageFlag::Pick {
         ui.painter().text(
-            bild.right_top() + vec2(-8.0, 6.0),
+            sharpness_mark::flag_anchor(bild, symbol),
             Align2::RIGHT_TOP,
             strings::META_FLAG_GLYPH,
             FontId::proportional(16.0),
             theme::AMBER,
         );
     }
-    // Labelbalken unten im Bild.
-    if let Some(l) = r.meta.color_label {
-        let balken = Rect::from_min_max(pos2(bild.min.x, bild.max.y - 4.0), bild.max);
-        ui.painter().rect_filled(balken, 0, label_color(l));
+    // Knoten des Labelbalkens (gezeichnet oben).
+    if let Some(l) = label {
         tile::node(ui, balken, Role::Label, l.name(), &ids::tile_label_bar(id));
     }
-    // Abzeichen rechts der Checkbox.
+    // Abzeichen rechts der Checkbox, vor dem Schaerfe-Symbol.
     let abzeichen = tile::badges(r, tex_hash);
-    tile::paint_badges(ui, bild.min + vec2(32.0, 6.0), bild.max.x - 4.0, &abzeichen);
+    tile::paint_badges(
+        ui,
+        bild.min + vec2(32.0, 6.0),
+        sharpness_mark::badge_max_x(bild),
+        &abzeichen,
+    );
     // Name (gekuerzt, Tooltip = voller Name).
     let name_rect = Rect::from_min_size(
         pos2(rect.min.x, bild.max.y + NAME_TOP),

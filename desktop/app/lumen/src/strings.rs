@@ -1312,6 +1312,8 @@ ui_strings! {
     /// „etwa “ + „16“ + „ Minuten“.
     SHARP_CONFIRM_MINUTES_PREFIX = "etwa ";
     SHARP_CONFIRM_MINUTES_SUFFIX = " Minuten";
+    /// Ab 120 Minuten: „etwa “ + „4“ + „ Stunden“ (gerundet).
+    SHARP_CONFIRM_HOURS_SUFFIX = " Stunden";
     SHARP_CONFIRM_HINT =
         "Lumen prüft die Bilder im Hintergrund. Bewertungen und Markierungen bleiben unverändert.";
     SHARP_CONFIRM_START = "Starten";
@@ -1339,4 +1341,13 @@ ui_strings! {
     SHARP_QUIT_PREFIX = "Schärfe-Prüfung läuft (";
     SHARP_QUIT_SEP = " / ";
     SHARP_QUIT_SUFFIX = "). Beenden bricht sie ab.";
+
+    // ----- N11 Schaerfe-Rahmen und Filter (Task 11) -----
+    /// Name des Symbols an Kachel/Zeile und Teil der Kachel-Beschreibung.
+    SHARPNESS_SHARP = "scharf";
+    SHARPNESS_UNSHARP = "unscharf";
+    /// Filter „Schärfe: alle / scharf / unscharf / ungeprüft“.
+    FILTER_SHARPNESS_CAPTION = "Schärfe";
+    FILTER_SHARPNESS_ALL = "alle";
+    FILTER_SHARPNESS_UNCHECKED = "ungeprüft";
 }
