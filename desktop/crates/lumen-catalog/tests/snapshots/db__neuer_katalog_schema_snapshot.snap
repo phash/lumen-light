@@ -94,7 +94,9 @@ CREATE TABLE images (
   xmp_name       TEXT,                    -- gefundene XMP-Datei ('DSC_0001.xmp' bzw. '.NEF.xmp')
   xmp_mtime_ns   INTEGER,
   sidecar_state  TEXT NOT NULL DEFAULT 'none'
-                 CHECK (sidecar_state IN ('none','ok','newer','corrupt','unreadable','mismatch')),
+                 CHECK (sidecar_state IN ('none','ok','newer','corrupt','unreadable','mismatch')), sharp_verdict TEXT
+  CHECK (sharp_verdict IS NULL OR sharp_verdict IN ('sharp','unsharp','unknown')), sharp_version INTEGER, sharp_size INTEGER, sharp_mtime_ns INTEGER, sharp_sha256 BLOB
+  CHECK (sharp_sha256 IS NULL OR length(sharp_sha256) = 32), sharp_at INTEGER,
   UNIQUE (folder_id, file_name)
 )
 

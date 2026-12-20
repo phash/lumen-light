@@ -75,6 +75,7 @@ use std::time::Duration;
 
 use lumen_core::edit_state::ImageEditState;
 use lumen_core::library::meta::ImageMetaPatch;
+use lumen_core::library::sharpness::SharpnessRecord;
 use lumen_core::presets::{PresetBody, default_presets};
 use lumen_core::profile_groups::GroupSet;
 use lumen_core::util::natural::natural_key;
@@ -157,6 +158,11 @@ pub(crate) enum CatalogCmd {
     LoadEdit {
         id: ImageId,
         req: u64,
+    },
+    /// N11: Schaerfe-Urteil speichern (`sharp_at` = jetzt).
+    SetSharpness {
+        id: ImageId,
+        rec: SharpnessRecord,
     },
     RemoveImages {
         ids: Vec<ImageId>,
@@ -779,6 +785,15 @@ impl Writer {
                 self.preset_answer(req, r, |preset| CatalogEvent::PresetChanged { req, preset });
             }
             CatalogCmd::LoadEdit { id, req } => self.load_edit(id, req),
+            CatalogCmd::SetSharpness { id, rec } => match self.write(|c, f| {
+                check_fault(f)?;
+                set_sharpness(c, id, &rec, now_ms())
+            }) {
+                Ok(true) => self.sink.send(CatalogEvent::ImagesChanged(vec![id])),
+                // Bild inzwischen entfernt: nichts geaendert.
+                Ok(false) => {}
+                Err(msg) => self.sink.send(CatalogEvent::Error(msg)),
+            },
             CatalogCmd::RemoveImages { ids, req } => {
                 let ids = dedupe(ids);
                 match self.write(|c, f| remove_images(c, f, &ids)) {
@@ -3084,6 +3099,35 @@ fn fill_hold(conn: &Connection, rows: usize) -> rusqlite::Result<rusqlite::Trans
 fn dedupe(ids: Vec<ImageId>) -> Vec<ImageId> {
     let mut seen = HashSet::with_capacity(ids.len());
     ids.into_iter().filter(|i| seen.insert(*i)).collect()
+}
+
+/// N11: Urteil in die `sharp_*`-Spalten (Migration 004); Bewertung, Label,
+/// Markierung, XMP und Begleitdatei bleiben unberuehrt. `false` = Bild gibt
+/// es nicht (mehr).
+fn set_sharpness(
+    conn: &Connection,
+    id: ImageId,
+    rec: &SharpnessRecord,
+    at_ms: i64,
+) -> Result<bool, WriteError> {
+    let size = i64::try_from(rec.size)
+        .map_err(|_| WriteError::Text(format!("Dateigroesse {} zu gross", rec.size)))?;
+    let n = conn
+        .prepare_cached(
+            "UPDATE images SET sharp_verdict = ?1, sharp_version = ?2, sharp_size = ?3,
+               sharp_mtime_ns = ?4, sharp_sha256 = ?5, sharp_at = ?6
+             WHERE id = ?7",
+        )?
+        .execute(params![
+            rec.verdict.wire_name(),
+            rec.version,
+            size,
+            rec.mtime_ns,
+            rec.sha256.as_ref().map(|h| h.as_slice()),
+            at_ms,
+            id.0,
+        ])?;
+    Ok(n > 0)
 }
 
 pub(crate) fn check_fault(fault: Option<ErrorCode>) -> rusqlite::Result<()> {

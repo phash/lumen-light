@@ -477,3 +477,45 @@ fn leere_storage_tabelle_wird_nicht_geschrieben() {
     assert_eq!(w, None);
     assert!(!s.to_toml().contains("[storage]"));
 }
+
+#[test]
+fn filter_schaerfe_persistiert() {
+    use lumen_core::library::sharpness::SharpnessFilter;
+
+    let dir = TempDir::new("settings-schaerfe");
+    let p = dir.join("settings.toml");
+    std::fs::write(&p, "[library.filter]\nsharpness = \"unsharp\"\n").unwrap();
+    let (mut s, w) = Settings::load(Some(&p));
+    assert_eq!(w, None);
+    assert_eq!(s.library.filter.sharpness, SharpnessFilter::Unsharp);
+    assert!(s.library.filter.is_active());
+
+    // Rundreise: Schluessel `sharpness` unter `[library.filter]`.
+    let text = s.to_toml();
+    let t: toml::Table = text.parse().unwrap();
+    assert_eq!(
+        t["library"]["filter"]["sharpness"].as_str(),
+        Some("unsharp"),
+        "{text}"
+    );
+    std::fs::write(&p, &text).unwrap();
+    let (s2, _) = Settings::load(Some(&p));
+    assert_eq!(s2, s);
+
+    // „alle“ = Schluessel fehlt.
+    s.library.filter.sharpness = SharpnessFilter::All;
+    let text = s.to_toml();
+    let t: toml::Table = text.parse().unwrap();
+    let fehlt = t
+        .get("library")
+        .and_then(|l| l.get("filter"))
+        .and_then(|f| f.get("sharpness"))
+        .is_none();
+    assert!(fehlt, "{text}");
+
+    // Unbekannter Wert faellt still auf „alle“.
+    std::fs::write(&p, "[library.filter]\nsharpness = \"blurry\"\n").unwrap();
+    let (s3, w3) = Settings::load(Some(&p));
+    assert_eq!(w3, None);
+    assert_eq!(s3.library.filter.sharpness, SharpnessFilter::All);
+}

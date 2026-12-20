@@ -154,8 +154,8 @@ fn neuer_katalog_schema_snapshot() {
         .collect();
     insta::assert_snapshot!(zeilen.join("\n"));
 
-    assert_eq!(KNOWN_VERSION, 3);
-    assert_eq!(user_version(&conn), 3);
+    assert_eq!(KNOWN_VERSION, 4);
+    assert_eq!(user_version(&conn), 4);
     let app: i32 = conn
         .pragma_query_value(None, "application_id", |r| r.get(0))
         .unwrap();
@@ -508,7 +508,7 @@ fn taegliche_sicherung_beim_beenden() {
     close(neu(&paths), &paths, T0);
     assert_eq!(
         sicherungen(&paths),
-        vec![paths.backups().join("catalog-v3-20261206-120000.sqlite")]
+        vec![paths.backups().join("catalog-v4-20261206-120000.sqlite")]
     );
     let sicherung = Connection::open(&sicherungen(&paths)[0]).unwrap();
     assert_eq!(meta(&sicherung, "clean_shutdown").unwrap(), "1");
@@ -526,7 +526,7 @@ fn taegliche_sicherung_beim_beenden() {
     }
     assert_eq!(
         latest_backup(&paths).unwrap(),
-        paths.backups().join("catalog-v3-20261210-160000.sqlite")
+        paths.backups().join("catalog-v4-20261210-160000.sqlite")
     );
 }
 

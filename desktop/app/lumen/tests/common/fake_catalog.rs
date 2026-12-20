@@ -13,10 +13,11 @@ use lumen_catalog::xmp::LabelLang;
 use lumen_catalog::{
     CardId, CardImportPlan, CatalogEvent, EditVersion, FolderId, ImageId, JobId, MarketplacePreset,
     OpenMode, OwnRemote, OwnWrites, PresetId, PresetOrigin, ReconcileReason, RenderedThumb,
-    ThumbScope,
+    SharpCandidate, ThumbScope,
 };
 use lumen_core::edit_state::ImageEditState;
 use lumen_core::library::meta::ImageMetaPatch;
+use lumen_core::library::sharpness::SharpnessRecord;
 use lumen_core::presets::PresetBody;
 use lumen_core::profile_groups::GroupSet;
 use lumen_core::sched::CpuBudget;
@@ -33,6 +34,16 @@ pub enum Call {
     Query(LibraryQuery, u64),
     FetchRows(Vec<ImageId>, u64),
     SetMeta(Vec<ImageId>, ImageMetaPatch, u64),
+    /// N11: Kandidaten des Schaerfe-Checks.
+    SharpnessCandidates {
+        ids: Vec<ImageId>,
+        req: u64,
+    },
+    /// N11: Urteil speichern.
+    SetSharpness {
+        id: ImageId,
+        rec: SharpnessRecord,
+    },
     /// (Bild, erwartete Revision, req).
     UpsertEdit(ImageId, Option<i64>, u64),
     ListPresets(u64),
@@ -83,6 +94,7 @@ impl Call {
                 | Call::BatchUndoStatus(_)
                 | Call::Query(..)
                 | Call::FetchRows(..)
+                | Call::SharpnessCandidates { .. }
                 | Call::DismissCard(_)
                 | Call::Prioritize(_)
                 | Call::SetCpu(_)
@@ -106,6 +118,9 @@ pub struct Upserted {
 
 /// Wird bei jedem aufgezeichneten Aufruf gerufen (Reihenfolge-Pruefungen).
 pub type Probe = Arc<dyn Fn(&Call) + Send + Sync>;
+
+/// N11: beantwortet `sharpness_candidates` (siehe `set_sharpness_candidates`).
+pub type SharpAnswer = Arc<dyn Fn(&[ImageId]) -> Vec<SharpCandidate> + Send + Sync>;
 
 struct Inner {
     probe: Option<Probe>,
@@ -153,6 +168,9 @@ struct Inner {
     /// Zahl der `target_on_card`-Aufrufe (synchrone Dateizugriffe des
     /// echten Katalogs, nie aus `logic()` fuer den YAML-Export).
     target_on_card_calls: usize,
+    /// N11: Selbst-Antwort auf `sharpness_candidates`; `None` = der Test
+    /// antwortet per `push`.
+    sharp_answer: Option<SharpAnswer>,
 }
 
 /// Geteilter Griff: die App haelt eine Kopie als `Box<dyn CatalogPort>`,
@@ -196,6 +214,7 @@ impl FakeCatalog {
                 echo_images_changed: false,
                 auto_load_answer: false,
                 target_on_card_calls: 0,
+                sharp_answer: None,
             })),
         }
     }
@@ -204,6 +223,16 @@ impl FakeCatalog {
     /// des Katalogs, unabhaengig von der App-Pruefung).
     pub fn set_card_target(&self, p: PathBuf) {
         self.lock().card_targets.push(p);
+    }
+
+    /// N11: `sharpness_candidates` antwortet selbst mit
+    /// `SharpnessCandidates { items: f(ids), valid: ids - items }` (per
+    /// `push`, also beim naechsten `poll`).
+    pub fn set_sharpness_candidates(
+        &self,
+        f: impl Fn(&[ImageId]) -> Vec<SharpCandidate> + Send + Sync + 'static,
+    ) {
+        self.lock().sharp_answer = Some(Arc::new(f));
     }
 
     /// Cache-Datei fuer `thumbs_path` (Tests mit echtem `thumbs.sqlite`).
@@ -408,6 +437,21 @@ impl CatalogPort for FakeCatalog {
     }
     fn set_meta(&self, ids: Vec<ImageId>, patch: ImageMetaPatch, req: u64) {
         self.rec(Call::SetMeta(ids, patch, req));
+    }
+    fn sharpness_candidates(&self, ids: Vec<ImageId>, req: u64) {
+        self.rec(Call::SharpnessCandidates {
+            ids: ids.clone(),
+            req,
+        });
+        let answer = self.lock().sharp_answer.clone();
+        if let Some(f) = answer {
+            let items = f(&ids);
+            let valid = ids.len().saturating_sub(items.len());
+            self.push(CatalogEvent::SharpnessCandidates { req, items, valid });
+        }
+    }
+    fn set_sharpness(&self, id: ImageId, rec: SharpnessRecord) {
+        self.rec(Call::SetSharpness { id, rec });
     }
     fn upsert_edit(
         &self,

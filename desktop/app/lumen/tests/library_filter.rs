@@ -12,6 +12,7 @@ use lumen_catalog::ImageId;
 use lumen_catalog::query::QueryResult;
 use lumen_core::library::filter::{ColorLabelFilter, FlagFilter, ImageSort, LibraryFilter};
 use lumen_core::library::meta::ColorLabel;
+use lumen_core::library::sharpness::SharpnessFilter;
 use lumen_core::library::view_prefs::LibraryView;
 
 #[test]
@@ -42,6 +43,7 @@ fn jede_option_neue_abfrage() {
             color_labels: vec![ColorLabelFilter::Blue],
             flag: FlagFilter::Reject,
             sort: ImageSort::NameAsc,
+            sharpness: SharpnessFilter::All,
         }
     );
 }

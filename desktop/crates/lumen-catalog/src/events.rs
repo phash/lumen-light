@@ -18,7 +18,7 @@ use crate::ids::{FolderId, ImageId, ImportId, JobId, VolumeId};
 use crate::jobs::{JobKind, JobProgress, JobSummary};
 use crate::presets::{AddOutcome, PresetDbError, PresetId, PresetRow};
 use crate::query::QueryResult;
-use crate::schema::ImageRow;
+use crate::schema::{ImageRow, SharpCandidate};
 use crate::thumbs::ThumbKind;
 use crate::volumes::VolumeStatus;
 
@@ -140,6 +140,15 @@ pub enum CatalogEvent {
     /// Meta oder Bearbeitung dieser Bilder geaendert (jede erfolgreiche
     /// Schreibaenderung; N7-Stapel-Undo haengt sich daran).
     ImagesChanged(Vec<ImageId>),
+    /// N11: Antwort auf `sharpness_candidates` (Lese-Thread): Bilder ohne
+    /// gueltiges Schaerfe-Urteil in angefragter Reihenfolge, `valid` = Zahl
+    /// der angefragten Bilder mit gueltigem Urteil (unbekannte IDs zaehlen
+    /// nirgends). Bei Lesefehler zusaetzlich `Error` und leere Antwort.
+    SharpnessCandidates {
+        req: u64,
+        items: Vec<SharpCandidate>,
+        valid: usize,
+    },
     ImagesRemoved(Vec<ImageId>),
     /// Ordnerbaum (nach dem Oeffnen und nach Aenderungen der Zaehler).
     Folders(Vec<FolderNode>),

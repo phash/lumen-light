@@ -5,7 +5,7 @@
 mod common;
 
 use common::{TempDir, direkt, oeffnen, warte};
-use lumen_catalog::db::{KNOWN_VERSION, MIGRATIONS, open_db, open_db_with};
+use lumen_catalog::db::{MIGRATIONS, open_db_with};
 use lumen_catalog::events::CatalogEvent;
 use lumen_catalog::presets::{
     AddOutcome, MarketplacePreset, OwnRemote, PresetBodyState, PresetId, PresetOrigin, PresetRow,
@@ -97,8 +97,8 @@ fn added(o: &AddOutcome) -> (PresetId, String) {
 
 #[test]
 fn migration_2_nach_3_mit_sicherung() {
-    assert_eq!(KNOWN_VERSION, 3);
-    assert_eq!(MIGRATIONS.len(), 3);
+    // Stufe 2 -> 3 fuer sich (spaetere Stufen, N11: 004, prueft
+    // `tests/migrations.rs`).
     assert_eq!(MIGRATIONS[2].0, 3);
 
     let t = TempDir::new("mig3");
@@ -113,7 +113,7 @@ fn migration_2_nach_3_mit_sicherung() {
     .unwrap();
     drop(conn);
 
-    let (conn, info) = open_db(&paths, T0 + 1_000).unwrap();
+    let (conn, info) = open_db_with(&paths, T0 + 1_000, &MIGRATIONS[..3]).unwrap();
     assert_eq!(info.migrated_from, Some(2));
     let b = info.backup.clone().unwrap();
     assert_eq!(b, paths.backups().join("catalog-v2-20261206-120001.sqlite"));
@@ -180,7 +180,7 @@ fn migration_2_nach_3_mit_sicherung() {
     assert_eq!(user_version(&alt), 2, "Sicherung bleibt v2");
 
     // Zweites Oeffnen: nichts mehr zu tun.
-    let (_c, info) = open_db(&paths, T0 + 2_000).unwrap();
+    let (_c, info) = open_db_with(&paths, T0 + 2_000, &MIGRATIONS[..3]).unwrap();
     assert_eq!(info.migrated_from, None);
     assert_eq!(info.backup, None);
 }

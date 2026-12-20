@@ -21,6 +21,7 @@ use lumen_catalog::query::QueryResult;
 use lumen_catalog::schema::{HashState, ImageRow, MetaState, SidecarState};
 use lumen_catalog::{CatalogEvent, FolderId, ImageId, VolumeId};
 use lumen_core::library::meta::ImageMeta;
+use lumen_core::library::sharpness::SharpnessState;
 
 use super::fake_catalog::{Call, FakeCatalog};
 use super::{by_test_id, query_by_test_id, step_with_hook};
@@ -58,6 +59,7 @@ pub fn zeile(id: i64) -> ImageRow {
         sidecar_state: SidecarState::None,
         edit_hash: None,
         imported_at: 0,
+        sharpness: SharpnessState::Unchecked,
     }
 }
 

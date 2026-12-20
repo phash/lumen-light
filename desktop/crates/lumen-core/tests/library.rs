@@ -4,14 +4,15 @@ mod common;
 
 use common::{Fixture, assert_close, cases, num};
 use lumen_core::library::filter::{
-    COLOR_LABEL_FILTER_ORDER, ColorLabelFilter, FlagFilter, ImageSort, LibraryFilter,
-    filter_from_pairs, filter_to_pairs,
+    COLOR_LABEL_FILTER_ORDER, ColorLabelFilter, FILTER_PARAM_KEYS, FlagFilter, ImageSort,
+    LibraryFilter, filter_from_pairs, filter_to_pairs,
 };
 use lumen_core::library::keys::{KeyInput, LibraryKeyAction, library_key_action};
 use lumen_core::library::meta::{
     ColorLabel, GridKey, ImageFlag, ImageMeta, ImageMetaPatch, MAX_RATING, announce_patch,
     color_label_name, image_aria_label, next_grid_index, rating_text,
 };
+use lumen_core::library::sharpness::SharpnessFilter;
 use lumen_core::library::zoom::{
     CENTER_ANCHOR, Rect, ScrollBox, ZoomAnchor, ZoomSource, anchor_for_scroll, anchor_from_point,
     scroll_for_anchor, zoom_source_kind,
@@ -471,4 +472,81 @@ fn filter_konstanten_und_default() {
         assert_eq!(fl.wire_name(), w);
         assert_eq!(serde_json::to_value(fl).expect("serde"), json!(w));
     }
+}
+
+#[test]
+fn schaerfe_paar_rundreise() {
+    assert_eq!(
+        FILTER_PARAM_KEYS,
+        ["minRating", "colorLabel", "flag", "sort", "sharpness"]
+    );
+    assert_eq!(
+        SharpnessFilter::ALL,
+        [
+            SharpnessFilter::All,
+            SharpnessFilter::Sharp,
+            SharpnessFilter::Unsharp,
+            SharpnessFilter::Unchecked,
+        ]
+    );
+    for (sf, w) in [
+        (SharpnessFilter::All, "all"),
+        (SharpnessFilter::Sharp, "sharp"),
+        (SharpnessFilter::Unsharp, "unsharp"),
+        (SharpnessFilter::Unchecked, "unchecked"),
+    ] {
+        assert_eq!(sf.wire_name(), w);
+        assert_eq!(serde_json::to_value(sf).expect("serde"), json!(w));
+        assert_eq!(sf.is_all(), sf == SharpnessFilter::All);
+        let f = filter_from_pairs([("sharpness", w)]);
+        assert_eq!(f.sharpness, sf, "{w}");
+        assert_eq!(f.is_active(), sf != SharpnessFilter::All, "{w}");
+        let paare = filter_to_pairs(&f, &[("x".to_owned(), "1".to_owned())]);
+        let mut erwartet = vec![("x".to_owned(), "1".to_owned())];
+        if sf != SharpnessFilter::All {
+            erwartet.push(("sharpness".to_owned(), w.to_owned()));
+        }
+        assert_eq!(paare, erwartet, "{w}");
+        let zurueck = filter_from_pairs(paare.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        assert_eq!(zurueck, f, "{w}");
+    }
+    // Unbekannter Wert und falsche Schreibweise fallen auf „alle“; der erste Wert zaehlt.
+    assert_eq!(
+        filter_from_pairs([("sharpness", "blurry")]).sharpness,
+        SharpnessFilter::All
+    );
+    assert_eq!(
+        filter_from_pairs([("sharpness", "Sharp")]).sharpness,
+        SharpnessFilter::All
+    );
+    assert_eq!(
+        filter_from_pairs([("sharpness", "unsharp"), ("sharpness", "sharp")]).sharpness,
+        SharpnessFilter::Unsharp
+    );
+    // Hinter sort angehaengt; fremde Schluessel bleiben vorn.
+    let f = LibraryFilter {
+        flag: FlagFilter::Pick,
+        sort: ImageSort::NameAsc,
+        sharpness: SharpnessFilter::Unchecked,
+        ..LibraryFilter::default()
+    };
+    let paare: Vec<(String, String)> = filter_to_pairs(&f, &[]);
+    assert_eq!(
+        paare,
+        [
+            ("flag", "pick"),
+            ("sort", "name_asc"),
+            ("sharpness", "unchecked")
+        ]
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+    );
+    // JSON: „alle“ entfaellt (eingefrorene Vektoren bleiben bytegleich), sonst camelCase-Feld.
+    assert!(
+        filter_json(&LibraryFilter::default())
+            .get("sharpness")
+            .is_none()
+    );
+    assert_eq!(filter_json(&f)["sharpness"], json!("unchecked"));
+    let rund: LibraryFilter = serde_json::from_value(filter_json(&f)).expect("f");
+    assert_eq!(rund, f);
 }

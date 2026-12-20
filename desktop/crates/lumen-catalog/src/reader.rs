@@ -13,7 +13,7 @@ use rusqlite::Connection;
 use crate::db::{CatalogPaths, open_reader};
 use crate::events::{CatalogEvent, FolderNode, Sink};
 use crate::ids::{FolderId, ImageId, ImportId, VolumeId};
-use crate::query::{LibraryQuery, fetch_rows, ordner_pfad, query_result};
+use crate::query::{LibraryQuery, fetch_rows, ordner_pfad, query_result, sharpness_candidates};
 
 pub(crate) enum ReaderCmd {
     /// Vom Writer nach erfolgreichem Oeffnen.
@@ -44,6 +44,11 @@ pub(crate) enum ReaderCmd {
     },
     /// Presets lesen (N7) → `PresetsListed`.
     ListPresets {
+        req: u64,
+    },
+    /// N11: Kandidaten des Schaerfe-Checks → `SharpnessCandidates`.
+    SharpnessCandidates {
+        ids: Vec<ImageId>,
         req: u64,
     },
     Shutdown,
@@ -163,6 +168,14 @@ impl Reader {
                     err: crate::presets::PresetDbError::Db(msg),
                 });
             }
+            ReaderCmd::SharpnessCandidates { req, .. } => {
+                self.sink.send(CatalogEvent::Error(msg));
+                self.sink.send(CatalogEvent::SharpnessCandidates {
+                    req,
+                    items: Vec::new(),
+                    valid: 0,
+                });
+            }
             _ => {}
         }
     }
@@ -196,6 +209,27 @@ impl Reader {
                         let msg = self.sqlite_msg(&e);
                         self.sink
                             .send(CatalogEvent::QueryFailed { generation, msg });
+                    }
+                }
+            }
+            ReaderCmd::SharpnessCandidates { ids, req } => {
+                let online = match &self.online {
+                    Some(set) => Ok(set.clone()),
+                    None => all_volumes(conn),
+                };
+                match online.and_then(|on| sharpness_candidates(conn, &ids, &on)) {
+                    Ok((items, valid)) => {
+                        self.sink
+                            .send(CatalogEvent::SharpnessCandidates { req, items, valid })
+                    }
+                    Err(e) => {
+                        let msg = self.sqlite_msg(&e);
+                        self.sink.send(CatalogEvent::Error(msg));
+                        self.sink.send(CatalogEvent::SharpnessCandidates {
+                            req,
+                            items: Vec::new(),
+                            valid: 0,
+                        });
                     }
                 }
             }

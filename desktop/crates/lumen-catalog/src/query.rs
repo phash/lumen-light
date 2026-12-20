@@ -4,15 +4,22 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::LazyLock;
 
 use lumen_core::library::filter::{ColorLabelFilter, FlagFilter, ImageSort, LibraryFilter};
 use lumen_core::library::meta::ImageMeta;
 use lumen_core::library::query::merge_sticky;
+use lumen_core::library::sharpness::{
+    SHARPNESS_VERDICT_VERSION, SharpnessFilter, SharpnessRecord, SharpnessState, SharpnessVerdict,
+    sharpness_state,
+};
 use rusqlite::types::{Type, Value};
 use rusqlite::{Connection, OptionalExtension, Row, params_from_iter};
 
 use crate::ids::{FolderId, ImageId, VolumeId};
-use crate::schema::{HashState, ImageRow, MetaState, SidecarState, flag_from_sql, label_from_sql};
+use crate::schema::{
+    HashState, ImageRow, MetaState, SharpCandidate, SidecarState, flag_from_sql, label_from_sql,
+};
 
 /// Parameter je Statement in `fetch_rows`.
 const CHUNK: usize = 500;
@@ -128,6 +135,25 @@ fn quelle(conn: &Connection, source: Source) -> rusqlite::Result<Option<Bedingun
     Ok(Some(b))
 }
 
+/// N11: gueltiges Schaerfe-Urteil als SQL-Ausdruck (0/1, nie NULL) ueber
+/// die Spalten von `images` (unqualifiziert). Die Messversion steht als
+/// Literal darin, damit die Bind-Reihenfolge der uebrigen Filterparameter
+/// gleich bleibt. Regel = `lumen_core::library::sharpness::sharpness_state`:
+/// haben Urteil und Bild einen Inhalts-Hash, zaehlt nur dessen Gleichheit,
+/// sonst Groesse + mtime (Preflight F12).
+static SHARP_VALID_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "COALESCE((sharp_version = {SHARPNESS_VERDICT_VERSION} AND sharp_verdict IS NOT NULL AND \
+         (CASE WHEN sharp_sha256 IS NOT NULL AND content_sha256 IS NOT NULL \
+         THEN sharp_sha256 = content_sha256 \
+         ELSE (sharp_size = size AND sharp_mtime_ns = mtime_ns) END)), 0)"
+    )
+});
+
+fn sharp_valid_sql() -> String {
+    SHARP_VALID_SQL.clone()
+}
+
 /// Filter-Bedingung (Web `GET /images`): `None`, wenn kein Filter aktiv ist.
 fn filter_sql(f: &LibraryFilter) -> Option<Bedingung> {
     let mut teile: Vec<String> = Vec::new();
@@ -165,6 +191,20 @@ fn filter_sql(f: &LibraryFilter) -> Option<Bedingung> {
     if let Some(flag) = flag {
         teile.push("flag = ?".into());
         params.push(Value::Text(flag.to_owned()));
+    }
+    // N11: `Unknown` passt nur zu „alle“ (nie „unscharf“, nie „ungeprueft“).
+    match f.sharpness {
+        SharpnessFilter::All => {}
+        SharpnessFilter::Sharp => {
+            teile.push(format!("{} AND sharp_verdict = 'sharp'", sharp_valid_sql()));
+        }
+        SharpnessFilter::Unsharp => {
+            teile.push(format!(
+                "{} AND sharp_verdict = 'unsharp'",
+                sharp_valid_sql()
+            ));
+        }
+        SharpnessFilter::Unchecked => teile.push(format!("NOT {}", sharp_valid_sql())),
     }
     if teile.is_empty() {
         return None;
@@ -299,7 +339,8 @@ const ROW_SQL: &str = "SELECT i.id, i.folder_id, f.volume_id, v.last_mount_path,
   i.file_name, i.size, i.mtime_ns, i.format, i.compression, i.width, i.height, i.captured_at,
   i.sort_time, i.make, i.model, i.lens, i.focal_len, i.iso, i.f_number, i.exposure_time,
   i.rating, i.color_label, i.flag, i.missing, i.meta_state, i.hash_state, i.sidecar_state,
-  e.edit_hash, i.imported_at
+  e.edit_hash, i.imported_at,
+  i.sharp_verdict, i.sharp_version, i.sharp_size, i.sharp_mtime_ns, i.sharp_sha256, i.content_sha256
 FROM images i
 JOIN folders f ON f.id = i.folder_id
 JOIN volumes v ON v.id = f.volume_id
@@ -331,12 +372,53 @@ fn absolut(mount: &str, rel: &str, name: &str) -> PathBuf {
     p
 }
 
+fn hash32(r: &Row<'_>, idx: usize, what: &str) -> rusqlite::Result<Option<[u8; 32]>> {
+    let v: Option<Vec<u8>> = r.get(idx)?;
+    match v {
+        None => Ok(None),
+        Some(v) => Ok(Some(
+            <[u8; 32]>::try_from(v.as_slice()).map_err(|_| bad(idx, Type::Blob, what))?,
+        )),
+    }
+}
+
+/// N11: Schaerfe-Zustand aus `sharp_*` ab Spalte `idx` und
+/// `content_sha256` (`idx + 5`). Ohne Urteil, Version, Groesse oder mtime
+/// gibt es kein Urteil (der Writer schreibt immer alle zusammen).
+fn sharp_state(
+    r: &Row<'_>,
+    idx: usize,
+    size: u64,
+    mtime_ns: i64,
+) -> rusqlite::Result<SharpnessState> {
+    let verdict: Option<String> = r.get(idx)?;
+    let version: Option<i64> = r.get(idx + 1)?;
+    let sharp_size: Option<i64> = r.get(idx + 2)?;
+    let sharp_mtime: Option<i64> = r.get(idx + 3)?;
+    let sha256 = hash32(r, idx + 4, "sharp_sha256")?;
+    let content = hash32(r, idx + 5, "content_sha256")?;
+    let rec = match (verdict, version, sharp_size, sharp_mtime) {
+        (Some(v), Some(version), Some(s), Some(m)) => Some(SharpnessRecord {
+            verdict: SharpnessVerdict::from_wire(&v).ok_or_else(|| bad(idx, Type::Text, &v))?,
+            // Ausserhalb von u32 ist nie die aktuelle Version (wie im SQL).
+            version: u32::try_from(version).unwrap_or(u32::MAX),
+            size: u64::try_from(s).unwrap_or(u64::MAX),
+            mtime_ns: m,
+            sha256,
+        }),
+        _ => None,
+    };
+    Ok(sharpness_state(rec.as_ref(), size, mtime_ns, content))
+}
+
 fn image_row(r: &Row<'_>, online: &HashSet<VolumeId>) -> rusqlite::Result<ImageRow> {
     let volume_id = VolumeId(r.get(2)?);
     let mount: String = r.get(3)?;
     let rel: String = r.get(4)?;
     let file_name: String = r.get(5)?;
     let size: i64 = r.get(6)?;
+    let size = u64::try_from(size).map_err(|_| bad(6, Type::Integer, "size"))?;
+    let mtime_ns: i64 = r.get(7)?;
     let rating: u8 = r.get(21)?;
     let label: Option<String> = r.get(22)?;
     let edit_hash: Option<Vec<u8>> = r.get(28)?;
@@ -352,8 +434,8 @@ fn image_row(r: &Row<'_>, online: &HashSet<VolumeId>) -> rusqlite::Result<ImageR
         volume_id,
         path: absolut(&mount, &rel, &file_name),
         file_name,
-        size: u64::try_from(size).map_err(|_| bad(6, Type::Integer, "size"))?,
-        mtime_ns: r.get(7)?,
+        size,
+        mtime_ns,
         format: r.get(8)?,
         compression: r.get(9)?,
         width: r.get(10)?,
@@ -380,6 +462,7 @@ fn image_row(r: &Row<'_>, online: &HashSet<VolumeId>) -> rusqlite::Result<ImageR
         sidecar_state: zustand(r, 27, SidecarState::from_sql)?,
         edit_hash,
         imported_at: r.get(29)?,
+        sharpness: sharp_state(r, 30, size, mtime_ns)?,
     })
 }
 
@@ -404,4 +487,62 @@ pub fn fetch_rows(
         }
     }
     Ok(ids.iter().filter_map(|id| by_id.remove(id)).collect())
+}
+
+/// N11 Schaerfe-Check: von `ids` (Reihenfolge wie gegeben, doppelte und
+/// unbekannte fallen weg) die Bilder ohne gueltiges Urteil als Kandidaten,
+/// dazu die Zahl der Bilder mit gueltigem Urteil. Statements zu je `CHUNK`
+/// Parametern; `offline` = Volume nicht in `online`.
+pub fn sharpness_candidates(
+    conn: &Connection,
+    ids: &[ImageId],
+    online: &HashSet<VolumeId>,
+) -> rusqlite::Result<(Vec<SharpCandidate>, usize)> {
+    let mut seen = HashSet::with_capacity(ids.len());
+    let ids: Vec<ImageId> = ids.iter().copied().filter(|i| seen.insert(*i)).collect();
+    let mut by_id: HashMap<ImageId, SharpCandidate> = HashMap::new();
+    let mut valid = 0;
+    for chunk in ids.chunks(CHUNK) {
+        let sql = format!(
+            "SELECT i.id, v.last_mount_path, f.rel_path, i.file_name, i.size, i.mtime_ns,
+               i.content_sha256, i.missing, f.volume_id, {}
+             FROM images i
+             JOIN folders f ON f.id = i.folder_id
+             JOIN volumes v ON v.id = f.volume_id
+             WHERE i.id IN ({})",
+            sharp_valid_sql(),
+            vec!["?"; chunk.len()].join(", ")
+        );
+        let mut st = conn.prepare_cached(&sql)?;
+        let rows = st.query_map(params_from_iter(chunk.iter().map(|i| i.0)), |r| {
+            let ok: bool = r.get(9)?;
+            if ok {
+                return Ok(None);
+            }
+            let mount: String = r.get(1)?;
+            let rel: String = r.get(2)?;
+            let name: String = r.get(3)?;
+            let size: i64 = r.get(4)?;
+            let volume_id = VolumeId(r.get(8)?);
+            Ok(Some(SharpCandidate {
+                id: ImageId(r.get(0)?),
+                path: absolut(&mount, &rel, &name),
+                size: u64::try_from(size).map_err(|_| bad(4, Type::Integer, "size"))?,
+                mtime_ns: r.get(5)?,
+                content_sha256: hash32(r, 6, "content_sha256")?,
+                offline: !online.contains(&volume_id),
+                missing: r.get(7)?,
+            }))
+        })?;
+        for row in rows {
+            match row? {
+                Some(c) => {
+                    by_id.insert(c.id, c);
+                }
+                None => valid += 1,
+            }
+        }
+    }
+    let items = ids.iter().filter_map(|id| by_id.remove(id)).collect();
+    Ok((items, valid))
 }

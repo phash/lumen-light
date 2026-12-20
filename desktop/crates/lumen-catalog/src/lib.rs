@@ -77,6 +77,7 @@ pub use presets::{
     AddOutcome, MarketplacePreset, OwnRemote, PresetBodyState, PresetDbError, PresetId,
     PresetOrigin, PresetRow, RemoteInfo,
 };
+pub use schema::SharpCandidate;
 pub use thumbs::{RenderedThumb, ThumbCache, ThumbKind, ThumbReader, ThumbScope};
 pub use volumes::{VolumeInfo, VolumeKind, VolumeSource, VolumeStatus};
 pub use watch::WatchStats;

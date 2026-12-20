@@ -29,6 +29,7 @@ use lumen_catalog::{CatalogEvent, OpenError, OpenMode};
 use lumen_core::adjustments::AdjustmentKey;
 use lumen_core::editor::keys::cmd;
 use lumen_core::library::filter::{ColorLabelFilter, FlagFilter, ImageSort, LibraryFilter};
+use lumen_core::library::sharpness::SharpnessFilter;
 use lumen_core::library::view_prefs::LibraryView;
 use lumen_sidecar::app_dirs::{RootSource, StorageRoots};
 
@@ -749,6 +750,7 @@ thumbs_1600_max_mb = 512
             color_labels: vec![ColorLabelFilter::Red, ColorLabelFilter::None],
             flag: FlagFilter::Pick,
             sort: ImageSort::RatingDesc,
+            sharpness: SharpnessFilter::All,
         }
     );
     assert_eq!(

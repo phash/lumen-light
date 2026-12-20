@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use lumen_core::edit_state::ImageEditState;
 use lumen_core::library::meta::ImageMetaPatch;
+use lumen_core::library::sharpness::SharpnessRecord;
 use lumen_core::presets::PresetBody;
 use lumen_core::profile_groups::GroupSet;
 use lumen_core::sched::CpuBudget;
@@ -243,6 +244,18 @@ impl Catalog {
     /// Zeilen → `Rows`/`QueryFailed` mit dieser Generation.
     pub fn fetch_rows(&self, ids: Vec<ImageId>, generation: u64) {
         let _ = self.read.send(ReaderCmd::Rows { ids, generation });
+    }
+
+    /// N11 Schaerfe-Check: Bilder aus `ids` ohne gueltiges Urteil →
+    /// `SharpnessCandidates` (Lese-Thread, Bloecke zu 500).
+    pub fn sharpness_candidates(&self, ids: Vec<ImageId>, req: u64) {
+        let _ = self.read.send(ReaderCmd::SharpnessCandidates { ids, req });
+    }
+
+    /// N11: Schaerfe-Urteil speichern → `ImagesChanged(vec![id])`, SQL-
+    /// Fehler → `Error`. Bewertung, Label, Markierung und XMP bleiben.
+    pub fn set_sharpness(&self, id: ImageId, rec: SharpnessRecord) {
+        self.send(CatalogCmd::SetSharpness { id, rec });
     }
 
     /// Meta-Stapel → `MetaDone`, bei Erfolg `ImagesChanged`.

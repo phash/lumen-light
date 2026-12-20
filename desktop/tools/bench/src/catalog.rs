@@ -761,6 +761,7 @@ fn g7_filters(jahr_2024: FolderId) -> Vec<(&'static str, Source, LibraryFilter)>
         color_labels,
         flag,
         sort: ImageSort::default(),
+        sharpness: Default::default(),
     };
     vec![
         ("alle", Source::All, f(0, vec![], FlagFilter::All)),

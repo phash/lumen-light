@@ -29,7 +29,7 @@ use rusqlite::{Connection, OpenFlags, params};
 use crate::OpenError;
 
 /// Schema-Version, die dieser Stand kennt (`PRAGMA user_version`).
-pub const KNOWN_VERSION: u32 = 3;
+pub const KNOWN_VERSION: u32 = 4;
 /// `PRAGMA application_id` = „LUMN“.
 pub const APPLICATION_ID: i32 = 0x4C55_4D4E;
 /// Migrationen `(Zielversion, SQL)`, aufsteigend und lueckenlos ab 1.
@@ -39,6 +39,8 @@ pub const MIGRATIONS: &[(u32, &str)] = &[
     (2, include_str!("../migrations/002_presets.sql")),
     // N9: Herkunft heruntergeladener/veroeffentlichter Presets.
     (3, include_str!("../migrations/003_marketplace.sql")),
+    // N11: Urteil des Schaerfe-Checks je Bild.
+    (4, include_str!("../migrations/004_sharpness.sql")),
 ];
 /// So viele Sicherungen bleiben in `backups/`.
 pub const BACKUPS_KEPT: usize = 3;

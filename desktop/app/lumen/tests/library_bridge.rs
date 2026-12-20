@@ -26,6 +26,7 @@ use lumen_catalog::schema::{HashState, ImageRow, MetaState, SidecarState};
 use lumen_catalog::thumbs::encode_thumb;
 use lumen_catalog::{CatalogEvent, FolderId, ImageId, ThumbCache, ThumbKind, VolumeId};
 use lumen_core::library::meta::{ColorLabel, ImageFlag, ImageMeta, ImageMetaPatch};
+use lumen_core::library::sharpness::SharpnessState;
 use lumen_raw::ThumbPixels;
 
 const MIB: u64 = 1024 * 1024;
@@ -60,6 +61,7 @@ fn zeile(id: i64, meta: ImageMeta) -> ImageRow {
         sidecar_state: SidecarState::None,
         edit_hash: None,
         imported_at: 0,
+        sharpness: SharpnessState::Unchecked,
     }
 }
 
