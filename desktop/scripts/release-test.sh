@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2015  # A && ok || fail: ok() scheitert nie
-# Test fuer release.sh build (N10 Task 11). Ohne Netz, ohne Docker: Paket-Skripte sind Fakes.
+# Test fuer release.sh build und publish (N10 Task 11/12). Ohne Netz, ohne Docker: Paket-Skripte sind Fakes.
 # Braucht git, python3, node (>= 24) und sha256sum.
 set -uo pipefail
 HIER="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -14,7 +14,8 @@ ok() { OK=$((OK + 1)); echo "ok   $1"; }
 fail() { FAIL=$((FAIL + 1)); echo "FAIL $1"; }
 
 TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+SRV_PID=""
+trap '[[ -z "$SRV_PID" ]] || kill "$SRV_PID" 2>/dev/null; rm -rf "$TMP"' EXIT
 
 # Fakes: schreiben Dummy-Dateien in das erste Argument.
 cat >"$TMP/fake-linux.sh" <<FAKE
@@ -117,6 +118,130 @@ R="$(neues_repo kaputt)"
 RELEASE_LINUX_CMD=false lauf "$R" && fail "Paketbau-Fehler bricht ab" || ok "Paketbau-Fehler bricht ab"
 [[ ! -e "$R/dist/release-$V" && -z "$(find "$R/dist" -name '.release-*' 2>/dev/null)" ]] \
     && ok "Paketbau-Fehler hinterlaesst nichts" || fail "Paketbau-Fehler hinterlaesst nichts"
+
+
+# --- build: Ref origin/main fehlt
+R="$TMP/ohnemain"
+git init -q --bare "$TMP/ohnemain.git"
+git init -q -b main "$R"
+git -C "$R" config user.email t@example.invalid
+git -C "$R" config user.name Test
+git -C "$R" remote add origin "$TMP/ohnemain.git"
+echo a >"$R/a.txt" && echo "dist/" >"$R/.gitignore"
+git -C "$R" add a.txt .gitignore && git -C "$R" commit -q -m eins
+lauf "$R" && fail "fehlendes origin/main bricht ab" || ok "fehlendes origin/main bricht ab"
+grep -q "main" "$TMP/out.txt" && ok "fehlendes origin/main nennt den Ref" || fail "fehlendes origin/main nennt den Ref"
+
+# ===== publish =====
+# Lokaler http.server auf freiem Port: $TMP/www/downloads ist ein Symlink auf das jeweilige Ziel.
+mkdir -p "$TMP/www"
+PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')"
+python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "$TMP/www" >/dev/null 2>&1 &
+SRV_PID=$!
+for _ in $(seq 50); do curl -fs "http://127.0.0.1:$PORT/" >/dev/null 2>&1 && break; sleep 0.1; done
+
+# Fake-SSH: zaehlt mv-Aufrufe, scheitert beim FAIL_MV_AT-ten.
+cat >"$TMP/fake-ssh.sh" <<'FAKE'
+#!/usr/bin/env bash
+case "$1" in
+    mv\ *)
+        n=$(($(cat "$FAKE_CNT" 2>/dev/null || echo 0) + 1))
+        echo "$n" >"$FAKE_CNT"
+        [[ "$n" != "${FAIL_MV_AT:-0}" ]] || { echo "fake: mv $n scheitert" >&2; exit 1; }
+        ;;
+esac
+exec bash -c "$1"
+FAKE
+export FAKE_CNT="$TMP/mvcount"
+
+# Repo mit gebautem Release. Setzt R, D und Ziel Z (mit Leerzeichen und Sonderzeichen).
+publish_vorbereiten() { # <name>
+    R="$(neues_repo "$1")"
+    lauf "$R" || { fail "Vorbereitung $1"; cat "$TMP/out.txt"; }
+    D="$R/dist/release-$V"
+    Z="$TMP/ziel $1 'q' \$x"
+    mkdir -p "$Z"
+    ln -sfn "$Z" "$TMP/www/downloads"
+    rm -f "$FAKE_CNT"
+    unset FAIL_MV_AT
+}
+pub() { # [stdin-Eingabe als Variable PUB_IN]  (Ausgabe in $TMP/out.txt)
+    RELEASE_REPO="$R" RELEASE_SSH="bash $TMP/fake-ssh.sh" RELEASE_DIR="$Z" \
+        RELEASE_URL="http://127.0.0.1:$PORT" RELEASE_GIT_REMOTE=origin \
+        bash "$RELEASE" publish "$V" >"$TMP/out.txt" 2>&1 <<<"${PUB_IN:-}"
+}
+tag_im_remote() { git --git-dir="$TMP/$1.git" rev-parse -q --verify "refs/tags/v$V^{commit}" 2>/dev/null; }
+anzahl_ziel() { find "$Z" -maxdepth 1 -type f -not -name '.*' | wc -l; }
+
+# --- Erfolg
+publish_vorbereiten pub-ok
+RELEASE_YES="$V" pub && ok "publish Erfolg: Exit 0" || { fail "publish Erfolg: Exit 0"; cat "$TMP/out.txt"; }
+[[ "$(anzahl_ziel)" == 4 ]] && ok "Ziel hat vier Dateien" || fail "Ziel hat vier Dateien"
+[[ -z "$(find "$Z" -name '*.part')" ]] && ok "Ziel ohne .part" || fail "Ziel ohne .part"
+[[ "$(tag_im_remote pub-ok)" == "$(cat "$D/COMMIT")" ]] && ok "Tag liegt im Bare-Remote auf COMMIT" || fail "Tag liegt im Bare-Remote auf COMMIT"
+[[ -z "$(find "$Z" -type f ! -perm 644)" ]] && ok "Dateien auf dem Ziel mit 644" || fail "Dateien auf dem Ziel mit 644"
+cmp -s "$D/releases.json" "$Z/releases.json" && ok "releases.json auf dem Ziel gleich" || fail "releases.json auf dem Ziel gleich"
+
+# --- Eingabe per stdin
+publish_vorbereiten pub-eingabe
+PUB_IN="$V" RELEASE_YES='' pub && ok "Rueckfrage mit exakter Eingabe geht weiter" || { fail "Rueckfrage mit exakter Eingabe geht weiter"; cat "$TMP/out.txt"; }
+publish_vorbereiten pub-falsch
+PUB_IN="ja" RELEASE_YES='' pub && fail "falsche Eingabe bricht ab" || ok "falsche Eingabe bricht ab"
+[[ "$(anzahl_ziel)" == 0 && -z "$(ls -A "$Z")" ]] && ok "falsche Eingabe schreibt nichts" || fail "falsche Eingabe schreibt nichts"
+[[ -z "$(tag_im_remote pub-falsch)" ]] && ok "falsche Eingabe setzt keinen Tag" || fail "falsche Eingabe setzt keinen Tag"
+
+# --- PARTIAL
+publish_vorbereiten pub-partial
+echo x >"$D/PARTIAL"
+RELEASE_YES="$V" pub && fail "PARTIAL bricht ab" || ok "PARTIAL bricht ab"
+grep -q "PARTIAL" "$TMP/out.txt" && ok "PARTIAL nennt den Grund" || fail "PARTIAL nennt den Grund"
+[[ -z "$(ls -A "$Z")" && -z "$(tag_im_remote pub-partial)" ]] && ok "PARTIAL schreibt nichts, kein Tag" || fail "PARTIAL schreibt nichts, kein Tag"
+
+# --- Konflikt
+publish_vorbereiten pub-konflikt
+printf 'fremd' >"$Z/lumen_${V}_amd64.deb"
+RELEASE_YES="$V" pub && fail "Konflikt bricht ab" || ok "Konflikt bricht ab"
+[[ "$(ls -A "$Z")" == "lumen_${V}_amd64.deb" && "$(cat "$Z/lumen_${V}_amd64.deb")" == fremd ]] \
+    && ok "Konflikt: vor jedem Upload, Datei unveraendert" || fail "Konflikt: vor jedem Upload, Datei unveraendert"
+[[ -z "$(tag_im_remote pub-konflikt)" ]] && ok "Konflikt setzt keinen Tag" || fail "Konflikt setzt keinen Tag"
+
+# --- Fortsetzen
+publish_vorbereiten pub-fort
+cp "$D/lumen_${V}_amd64.deb" "$Z/"
+RELEASE_YES="$V" pub && ok "Fortsetzen mit vorhandenem Paket" || { fail "Fortsetzen mit vorhandenem Paket"; cat "$TMP/out.txt"; }
+[[ "$(anzahl_ziel)" == 4 ]] && ok "Fortsetzen: vier Dateien" || fail "Fortsetzen: vier Dateien"
+
+# --- Abbruch beim dritten mv, danach erneuter Lauf
+publish_vorbereiten pub-abbruch
+FAIL_MV_AT=3 RELEASE_YES="$V" pub && fail "Abbruch beim dritten mv bricht ab" || ok "Abbruch beim dritten mv bricht ab"
+[[ ! -e "$Z/releases.json" ]] && ok "Abbruch: keine releases.json auf dem Ziel" || fail "Abbruch: keine releases.json auf dem Ziel"
+rm -f "$FAKE_CNT"; unset FAIL_MV_AT
+RELEASE_YES="$V" pub && ok "erneuter Lauf nach Abbruch gelingt" || { fail "erneuter Lauf nach Abbruch gelingt"; cat "$TMP/out.txt"; }
+[[ "$(anzahl_ziel)" == 4 && -z "$(find "$Z" -name '*.part')" ]] && ok "nach Wiederholung vier Dateien ohne .part" || fail "nach Wiederholung vier Dateien ohne .part"
+
+# --- Tag auf anderem Commit
+publish_vorbereiten pub-tag
+echo z >"$R/z.txt" && git -C "$R" add z.txt && git -C "$R" commit -q -m zwei
+git -C "$R" tag "v$V"
+RELEASE_YES="$V" pub && fail "Tag auf anderem Commit bricht ab" || ok "Tag auf anderem Commit bricht ab"
+[[ -z "$(ls -A "$Z")" ]] && ok "Tag-Konflikt: nichts hochgeladen" || fail "Tag-Konflikt: nichts hochgeladen"
+
+# --- Tag existiert schon auf demselben Commit
+publish_vorbereiten pub-tag-gleich
+git -C "$R" tag "v$V" "$(cat "$D/COMMIT")"
+RELEASE_YES="$V" pub && ok "Tag auf demselben Commit ist ok" || { fail "Tag auf demselben Commit ist ok"; cat "$TMP/out.txt"; }
+
+# --- COMMIT lokal unbekannt
+publish_vorbereiten pub-commit
+echo 1111111111111111111111111111111111111111 >"$D/COMMIT"
+RELEASE_YES="$V" pub && fail "unbekannter COMMIT bricht ab" || ok "unbekannter COMMIT bricht ab"
+[[ -z "$(ls -A "$Z")" ]] && ok "unbekannter COMMIT: nichts hochgeladen" || fail "unbekannter COMMIT: nichts hochgeladen"
+
+# --- Paket passt nicht zu SHA256SUMS
+publish_vorbereiten pub-kaputt
+printf 'manipuliert' >"$D/Lumen-${V}-setup.exe"
+RELEASE_YES="$V" pub && fail "manipuliertes Paket bricht ab" || ok "manipuliertes Paket bricht ab"
+[[ -z "$(ls -A "$Z")" ]] && ok "manipuliertes Paket: nichts hochgeladen" || fail "manipuliertes Paket: nichts hochgeladen"
 
 echo "== $OK ok, $FAIL FAIL"
 [[ "${RELEASE_TEST_KEEP_EXAMPLE:-}" ]] && cp "$TMP/beispiel-releases.json" "$RELEASE_TEST_KEEP_EXAMPLE"

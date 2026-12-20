@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 # Release-Treiber (N10 Task 11). Aufruf:
 #   release.sh build [--skip-windows]
-# Weitere Subkommandos (publish, Task 12) kommen in den Dispatch am Dateiende.
+#   release.sh publish <v>
+# publish: nur nach ausdruecklicher Freigabe je Version. Umgebung (Defaults in Klammern):
+#   RELEASE_SSH (ssh musikersuche@musikersuche.org), RELEASE_DIR (/srv/lumen/releases),
+#   RELEASE_URL (https://lumen.mr-development.de), RELEASE_GIT_REMOTE (origin),
+#   RELEASE_YES=<v> ersetzt die Rueckfrage (Tests).
 #
 # build: nur von sauberem Baum und von einem Commit, der auf origin/main liegt
 # (RELEASE_ALLOW_BRANCH=1 hebt das auf). Legt dist/release-<v>/ an mit den Paketen,
@@ -69,7 +73,11 @@ cmd_build() {
 $status"
     commit="$(git -C "$REPO" rev-parse HEAD)" || die "HEAD nicht lesbar"
     if [[ "${RELEASE_ALLOW_BRANCH:-0}" != 1 ]]; then
-        git -C "$REPO" merge-base --is-ancestor HEAD origin/main \
+        local remote="${RELEASE_GIT_REMOTE:-origin}"
+        git -C "$REPO" fetch -q "$remote" main || die "git fetch $remote main scheitert"
+        git -C "$REPO" rev-parse -q --verify "refs/remotes/$remote/main" >/dev/null \
+            || die "Ref $remote/main fehlt (auch nach dem Fetch)"
+        git -C "$REPO" merge-base --is-ancestor HEAD "$remote/main" \
             || die "HEAD liegt nicht auf origin/main (RELEASE_ALLOW_BRANCH=1 baut trotzdem, nur als PARTIAL)"
     fi
 
@@ -119,12 +127,147 @@ $status"
     [[ "$partial" == 0 ]] || echo "   PARTIAL: publish lehnt diesen Ordner ab"
 }
 
+# --- publish ---------------------------------------------------------------
+
+# Ein Remote-Befehl je Aufruf ueber $RELEASE_SSH (ein String, wird bewusst aufgetrennt).
+rsh() { # <befehl>
+    # shellcheck disable=SC2086
+    $RELEASE_SSH "$1" </dev/null
+}
+
+q() { printf '%q' "$1"; }
+
+# SHA-256 einer Datei auf dem Ziel, oder ABSENT.
+remote_sha() { # <pfad>
+    local p
+    p="$(q "$1")"
+    rsh "if [ -e $p ]; then sha256sum -- $p | cut -d' ' -f1; else echo ABSENT; fi"
+}
+
+# Datei <lokal> atomar nach <dir>/<name> bringen. mode: n = nie ueberschreiben, f = ersetzen.
+remote_put() { # <lokal> <name> <sha> <mode>
+    local lokal="$1" name="$2" sha="$3" mode="$4" part dest got
+    part="$RELEASE_DIR/.$name.part"
+    dest="$RELEASE_DIR/$name"
+    # shellcheck disable=SC2086
+    $RELEASE_SSH "cat > $(q "$part") && chmod 644 $(q "$part")" <"$lokal" \
+        || die "Upload von $name scheitert"
+    got="$(remote_sha "$part")" || die "Pruefsumme von $name auf dem Ziel nicht lesbar"
+    if [[ "$got" != "$sha" ]]; then
+        rsh "rm -f -- $(q "$part")" || true
+        die "Pruefsumme von $name nach dem Upload falsch ($got statt $sha), .part gelöscht"
+    fi
+    rsh "mv -$mode -- $(q "$part") $(q "$dest")" || die "mv von $name scheitert"
+    # mv -n meldet keinen Fehler, wenn das Ziel existiert: Ergebnis pruefen.
+    if [[ "$(rsh "[ -e $(q "$part") ] && echo da || echo weg")" != weg ]]; then
+        rsh "rm -f -- $(q "$part")" || true
+        die "$name liegt schon auf dem Ziel, .part gelöscht"
+    fi
+    got="$(remote_sha "$dest")"
+    [[ "$got" == "$sha" ]] || die "$name auf dem Ziel hat nach dem mv die falsche Pruefsumme ($got)"
+}
+
+cmd_publish() {
+    local v="${1:-}"
+    [[ -n "$v" ]] || die "Aufruf: release.sh publish <version>"
+    RELEASE_SSH="${RELEASE_SSH:-ssh musikersuche@musikersuche.org}"
+    RELEASE_DIR="${RELEASE_DIR:-/srv/lumen/releases}"
+    RELEASE_URL="${RELEASE_URL:-https://lumen.mr-development.de}"
+    local remote="${RELEASE_GIT_REMOTE:-origin}"
+    local d="$REPO/dist/release-$v"
+
+    [[ -d "$d" ]] || die "$d fehlt (erst release.sh build)"
+    [[ ! -e "$d/PARTIAL" ]] || die "$d ist unvollständig (PARTIAL), publish lehnt ihn ab"
+    local f
+    for f in releases.json SHA256SUMS COMMIT; do
+        [[ -f "$d/$f" ]] || die "$d/$f fehlt"
+    done
+
+    # 1. Rueckfrage
+    local eingabe="${RELEASE_YES:-}"
+    if [[ -z "$eingabe" ]]; then
+        printf 'Version %s veröffentlichen und Tag v%s pushen? Tippe %s: ' "$v" "$v" "$v" >&2
+        read -r eingabe || eingabe=""
+    fi
+    [[ "$eingabe" == "$v" ]] || die "Eingabe stimmt nicht, nichts veröffentlicht"
+
+    # 2. lokale Pruefung
+    node "$CHECK" "$d/releases.json" "$d" || die "check-releases lehnt releases.json ab"
+    (cd "$d" && sha256sum -c --quiet SHA256SUMS >/dev/null) || die "SHA256SUMS passt nicht zu den Paketen"
+    local jv
+    jv="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$d/releases.json")" \
+        || die "releases.json nicht lesbar"
+    [[ "$jv" == "$v" ]] || die "releases.json nennt Version $jv, nicht $v"
+    local commit
+    commit="$(tr -d '[:space:]' <"$d/COMMIT")"
+    [[ -n "$commit" ]] || die "COMMIT ist leer"
+
+    # 3. Ziel pruefen, bevor irgendetwas geschrieben wird
+    rsh "test -d $(q "$RELEASE_DIR")" || die "Zielordner $RELEASE_DIR nicht erreichbar"
+    local names=() shas=() todo=() name sha got
+    while read -r sha name; do
+        name="${name#\*}"
+        names+=("$name")
+        shas+=("$sha")
+    done <"$d/SHA256SUMS"
+    [[ ${#names[@]} -gt 0 ]] || die "SHA256SUMS ist leer"
+    local i
+    for i in "${!names[@]}"; do
+        got="$(remote_sha "$RELEASE_DIR/${names[$i]}")" || die "Ziel nicht lesbar"
+        if [[ "$got" == ABSENT ]]; then
+            todo+=("$i")
+        elif [[ "$got" == "${shas[$i]}" ]]; then
+            echo "übersprungen (liegt schon da): ${names[$i]}"
+        else
+            die "${names[$i]} liegt mit anderem Inhalt auf dem Ziel, Abbruch ohne zu schreiben"
+        fi
+    done
+
+    # 4. Tag
+    git -C "$REPO" cat-file -e "$commit^{commit}" 2>/dev/null \
+        || die "Commit $commit aus COMMIT fehlt lokal, kein Tag möglich"
+    local tag="v$v" have
+    if have="$(git -C "$REPO" rev-parse -q --verify "refs/tags/$tag^{commit}")"; then
+        [[ "$have" == "$commit" ]] || die "Tag $tag liegt auf $have, nicht auf $commit"
+    else
+        git -C "$REPO" tag -a "$tag" -m "Lumen $v" "$commit" || die "Tag $tag nicht angelegt"
+    fi
+    git -C "$REPO" push "$remote" "$tag" || die "Push von $tag nach $remote scheitert"
+
+    # 5. Pakete
+    for i in "${todo[@]}"; do
+        echo "== Upload ${names[$i]}"
+        remote_put "$d/${names[$i]}" "${names[$i]}" "${shas[$i]}" n
+    done
+
+    # 6. releases.json erst nach allen Paketen
+    echo "== Upload releases.json"
+    remote_put "$d/releases.json" releases.json "$(sha_of "$d/releases.json")" f
+
+    # 7. Abruf von aussen
+    echo "== Abruf von $RELEASE_URL"
+    local tmp
+    tmp="$(mktemp -d)"
+    # shellcheck disable=SC2064
+    trap "rm -rf '$tmp'" EXIT
+    curl -fsS "$RELEASE_URL/downloads/releases.json" -o "$tmp/releases.json" \
+        && cmp -s "$tmp/releases.json" "$d/releases.json" \
+        || die "FEHLER: releases.json ist unter $RELEASE_URL/downloads/ nicht oder falsch abrufbar (Ablage bleibt, kein Rückbau)"
+    for i in "${!names[@]}"; do
+        curl -fsSL "$RELEASE_URL/downloads/${names[$i]}" -o "$tmp/datei" \
+            && [[ "$(sha_of "$tmp/datei")" == "${shas[$i]}" ]] \
+            || die "FEHLER: ${names[$i]} ist unter $RELEASE_URL/downloads/ nicht oder falsch abrufbar (Ablage bleibt, kein Rückbau)"
+    done
+    echo "== veröffentlicht: Version $v"
+}
+
 main() {
     local sub="${1:-}"
     [[ $# -gt 0 ]] && shift
     case "$sub" in
         build) cmd_build "$@" ;;
-        *) echo "Aufruf: release.sh build [--skip-windows]" >&2; exit 2 ;;
+        publish) cmd_publish "$@" ;;
+        *) echo "Aufruf: release.sh build [--skip-windows] | publish <version>" >&2; exit 2 ;;
     esac
 }
 
