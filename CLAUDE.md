@@ -849,7 +849,8 @@ die Playwright-E2E des Webs nicht.
     Branch `feat/n10-packaging`, nicht gepusht, Publish offen. Release-Lauf auf testbox gruen (PARTIAL, Branch),
     `n10-install-test.sh` deb/appimage (testbox) und appimage/pkgbuild (CachyTop, `makepkg -f`) gruen, Windows-VM
     `GESAMT FAILED=0`, `build-windows.sh` nach Umbau gruen (190 Testbinaries), voller `ci.sh` 2026-12-20 rot nur bei
-    `sharpness_ms` 205,75 (fremder Slot beim Start), Wiederholung auf ruhiger testbox gruen (145,95, Marge klein).
+    `sharpness_ms` 205,75 (Ursache nicht belegt; beim Start war ein fremder Slot aktiv), Wiederholung auf ruhiger
+    testbox gruen (145,95, Marge klein).
     Ledger `2026-12-20-n10-ledger.md`.
     Offen bei Manuel: Maintainer-Adresse `lumen@mr-development.de`; CRT app-lokal statt crt-static bestaetigen;
     Mitliefern der conda-vcruntime samt Lizenz; kein Beleg ohne System-vcruntime (VM hat eine); apt-Reste auf testbox
