@@ -168,6 +168,8 @@ ops_ci() {
     bash "$ROOT/deployment/tests/run.sh" || return 1
     # N10: Release-Skripte (ohne Docker/Netz; release-common-test ueberspringt Lizenzteile ohne cargo-about)
     bash "$ROOT/desktop/scripts/release-common-test.sh" || return 1
+    # N11: Windows-Installer (Regeln + Probe-Kompilat mit makensis -WX)
+    bash "$ROOT/desktop/scripts/nsis-test.sh" || return 1
     bash "$ROOT/desktop/scripts/release-test.sh"
 }
 

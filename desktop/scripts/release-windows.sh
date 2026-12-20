@@ -65,6 +65,7 @@ win_toolchain || die "Toolchain"
 win_libomp_check || die "libomp"
 win_readobj >/dev/null || die "llvm-readobj"
 command -v makensis >/dev/null || die "makensis fehlt (sudo apt install nsis)"
+[[ "$(makensis -VERSION)" == v3.* ]] || die "NSIS 3 nötig (ExecShellWait)"
 for t in unzip zstd curl sha256sum; do
     command -v "$t" >/dev/null || die "$t fehlt"
 done

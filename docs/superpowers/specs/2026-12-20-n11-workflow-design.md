@@ -339,3 +339,17 @@ Dasselbe Muster in `export_ui.rs` (`wartender_export_im_editor_sichtbar`) und
   S2 schon 6 Blöcke). Manuels markierte Menge steht aus (`--labels`, TSV `dateiname<TAB>scharf|unscharf`);
   danach neu kalibrieren und bei geänderter Regel die Messversion erhöhen. `judge_file` misst mit
   `RawSource::open_read`, Kanten-Maske 1600 px, `measure_with_threads` (Deckel `background_workers()`).
+- **Installer-Wechsel „Nur für mich“ → „Für alle“ (Task 12, Pre-Flight F17):** Die Spec verlangt „erst
+  entfernen, dann installieren“. Umgesetzt: Der erhöhte Kindprozess (`/AllUsers /S`) entfernt in `SecMain` die
+  Installation „Nur für mich“ seines eigenen HKCU vor dem Kopieren (gleiches Konto = Spec-Reihenfolge). Meldet
+  sich zur UAC ein anderes Admin-Konto an, findet er dort keine; dann entfernt der nicht erhöhte Elternprozess
+  seine Installation „Nur für mich“ erst, nachdem der Erfolg bestätigt ist (HKLM `DisplayVersion` = Version,
+  `lumen.exe` im Ziel). Eine abgelehnte oder fehlgeschlagene UAC lässt die alte Installation unberührt; am Ende
+  gibt es immer genau eine Kopie, zwei nur kurz zwischen Installieren und Entfernen. Gehört in Manuels
+  Handabnahme.
+- **Installationsart-Seite (Task 12):** Spike: `MultiUser.nsh` bietet die Seite nur mit
+  `MULTIUSER_EXECUTIONLEVEL` Admin/Power/Highest an (`makensis` bricht bei `Standard` mit „A mixed-mode
+  installation requires …“ ab); deshalb eigene nsDialogs-Seite, `ExecShellWait "runas"`,
+  `UserInfo::GetAccountType`. `/S` ohne `/D=` belegt das Ziel in `.onInit` mit derselben Regel wie die Seite
+  (`SetDefaultDir`, Pre-Flight F16). Eine eigene Änderung auf der Zielordner-Seite bleibt beim Zurückblättern
+  erhalten, solange die Art nicht wechselt.
