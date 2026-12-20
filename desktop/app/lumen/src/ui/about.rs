@@ -5,15 +5,31 @@
 use egui::{Id, RichText};
 
 use super::help::{card_frame, close_button, dialog_body};
-use super::ids;
+use super::{a11y, ids};
 use crate::{strings, theme};
 
 /// Version der App (Cargo.toml).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Zeichnet den Dialog; `true`, wenn er geschlossen werden soll.
-pub fn show(ctx: &egui::Context) -> bool {
-    let mut zu = false;
+/// Repo der Quellen (AGPL-Angebot); Tag je Release `v<VERSION>`.
+pub const SOURCE_REPO: &str = "https://github.com/phash/lumen-light";
+
+/// Ziel des Quellcode-Links: das Tag der laufenden Version.
+pub fn source_url() -> String {
+    format!("{SOURCE_REPO}/tree/v{VERSION}")
+}
+
+/// Ergebnis eines Frames des Dialogs.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct AboutOutput {
+    pub close: bool,
+    /// Quellcode-Link angeklickt; die App oeffnet ihn ueber den Browser-Port.
+    pub open_source: bool,
+}
+
+/// Zeichnet den Dialog.
+pub fn show(ctx: &egui::Context) -> AboutOutput {
+    let mut out = AboutOutput::default();
     let m = egui::Modal::new(Id::unique("lumen-about"))
         .frame(card_frame())
         .show(ctx, |ui| {
@@ -31,9 +47,20 @@ pub fn show(ctx: &egui::Context) -> bool {
                 ] {
                     ui.label(RichText::new(t).color(theme::STONE_200));
                 }
+                let text = [
+                    strings::ABOUT_SOURCE_PREFIX,
+                    VERSION,
+                    strings::ABOUT_SOURCE_SUFFIX,
+                ]
+                .concat();
+                // Kein `Hyperlink`: der oeffnet selbst per `ctx.open_url`.
+                let link = ui.add(egui::Link::new(text));
+                a11y::set_test_id(ui.ctx(), link.id, ids::ABOUT_SOURCE);
+                out.open_source |= link.clicked();
                 ui.add_space(12.0);
-                zu |= close_button(ui, ids::ABOUT_CLOSE);
+                out.close |= close_button(ui, ids::ABOUT_CLOSE);
             });
         });
-    zu || m.should_close()
+    out.close |= m.should_close();
+    out
 }

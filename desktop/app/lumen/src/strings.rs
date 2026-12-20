@@ -472,7 +472,10 @@ ui_strings! {
     /// „Version 0.1.0“, danach die Version aus Cargo.toml.
     ABOUT_VERSION_PREFIX = "Version ";
     ABOUT_LICENSE = "Lizenz: AGPL-3.0-or-later mit Lumen-Plugin-Ausnahme";
-    ABOUT_LIBRAW = "RAW-Dekodierung: LibRaw (LGPL-2.1)";
+    ABOUT_LIBRAW = "LibRaw 0.22.3 (LGPL-2.1), statisch gelinkt.";
+    /// „Quellcode: <Repo> (Tag v<Version>)“ als Link, Version aus Cargo.toml.
+    ABOUT_SOURCE_PREFIX = "Quellcode: https://github.com/phash/lumen-light (Tag v";
+    ABOUT_SOURCE_SUFFIX = ")";
     ABOUT_FONTS = "Schriften: Noto Sans, Noto Sans Mono, Noto Sans Symbols und Noto Sans Symbols 2 \
         (SIL Open Font License 1.1, Lizenztext in OFL.txt)";
 

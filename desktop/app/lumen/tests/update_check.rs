@@ -321,3 +321,24 @@ fn marketplace_schliessen_verliert_manuelle_antwort_nicht() {
     u.antwort("9.9.9");
     assert!(u.l.gibt(ids::UPDATE_BANNER));
 }
+
+#[test]
+fn quellcode_link_oeffnet_tag_url_ueber_browser_port() {
+    let mut u = app(None);
+    u.l.app().dispatch(cmd::HELP_ABOUT).unwrap();
+    u.l.laufen(2);
+    assert!(u.l.gibt(ids::ABOUT_SOURCE));
+    assert!(
+        u.l.text(ids::ABOUT_SOURCE)
+            .contains("https://github.com/phash/lumen-light")
+    );
+    u.l.klick_id(ids::ABOUT_SOURCE);
+    u.l.laufen(2);
+    assert_eq!(
+        *u.opener.0.lock().unwrap(),
+        vec![format!(
+            "https://github.com/phash/lumen-light/tree/v{}",
+            env!("CARGO_PKG_VERSION")
+        )]
+    );
+}

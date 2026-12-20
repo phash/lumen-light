@@ -34,6 +34,13 @@ describe("Datenschutz", () => {
     expect(text).toMatch(/Klicks auf externe Links und Downloads/);
   });
 
+  it("beschreibt den Update-Hinweis der Desktop-App ohne Kennung", () => {
+    const text = pageText();
+    expect(text).toMatch(/5c\. Update-Hinweis der Desktop-App/);
+    expect(text).toMatch(/keine Kennung/);
+    expect(text).toMatch(/Stand: 2026-12-20/);
+  });
+
   it("nennt, dass Fehlerprotokolle die volle Anfrage enthalten koennen", () => {
     const text = pageText();
     expect(text).toMatch(/Fehlerprotokoll die vollständige\s+Anfrage samt Suchparametern/);

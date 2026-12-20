@@ -110,6 +110,7 @@ const DIALOGE: &[&str] = &[
     ids::HELP_SECTION_EDITOR,
     ids::ABOUT_DIALOG,
     ids::ABOUT_CLOSE,
+    ids::ABOUT_SOURCE,
 ];
 /// N10 Task 5: Update-Hinweis (Szenario `ids_update_hinweis`).
 const UPDATE: &[&str] = &[ids::UPDATE_BANNER, ids::UPDATE_BANNER_DOWNLOAD];
@@ -1038,7 +1039,7 @@ fn ids_dialoge() {
     t.app().dispatch(cmd::HELP_ABOUT).unwrap();
     t.step();
     t.step();
-    t.pruefe(&[ids::ABOUT_DIALOG, ids::ABOUT_CLOSE]);
+    t.pruefe(&[ids::ABOUT_DIALOG, ids::ABOUT_CLOSE, ids::ABOUT_SOURCE]);
     for id in DIALOGE {
         assert!(id.starts_with("shortcut-") || id.starts_with("about-"));
     }

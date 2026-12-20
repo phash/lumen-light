@@ -2530,6 +2530,23 @@ impl<R: Renderer> LumenApp<R> {
         }
     }
 
+    /// Quellcode-Link in „Über Lumen“: Tag-URL ueber den Browser-Port; ohne
+    /// Opener oder bei Fehler derselbe Hinweis wie beim Download-Knopf.
+    fn open_source_page(&mut self) {
+        let url = about::source_url();
+        let ok = self
+            .browser
+            .as_deref()
+            .is_some_and(|b| b.open(&url).is_ok());
+        if !ok {
+            self.set_banner(Banner::new(
+                BannerKind::Update,
+                strings::UPDATE_BROWSER_FAILED,
+                true,
+            ));
+        }
+    }
+
     /// „Zur Download-Seite“: `<Server>/download` im System-Browser.
     fn open_download_page(&mut self) {
         let env = std::env::var(crate::settings::NET_SERVER_ENV).ok();
@@ -8757,8 +8774,14 @@ impl<R: Renderer> LumenApp<R> {
                 self.help_open = false;
             }
         }
-        if self.about_open && about::show(ui.ctx()) {
-            self.about_open = false;
+        if self.about_open {
+            let a = about::show(ui.ctx());
+            if a.open_source {
+                self.open_source_page();
+            }
+            if a.close {
+                self.about_open = false;
+            }
         }
         self.draw_onboarding(ui.ctx());
         if let CatalogPhase::Corrupt { backup } = self.library.phase() {

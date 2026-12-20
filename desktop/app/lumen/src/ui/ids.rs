@@ -126,6 +126,8 @@ test_ids! {
     ABOUT_DIALOG = "about-dialog";
     /// Knopf „Schließen“ im Dialog „Über Lumen“.
     ABOUT_CLOSE = "about-close";
+    /// Quellcode-Link im Dialog „Über Lumen“ (N10).
+    ABOUT_SOURCE = "about-source";
     /// Einfuehrung beim ersten Start (N10).
     ONBOARDING_DIALOG = "onboarding-dialog";
     ONBOARDING_NEXT = "onboarding-next";
