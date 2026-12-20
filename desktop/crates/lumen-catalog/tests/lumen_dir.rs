@@ -297,9 +297,9 @@ fn nicht_beschreibbar() {
 use std::sync::atomic::AtomicBool;
 
 use lumen_catalog::lumen_dir::{
-    __copy_and_verify_with, MOVE_TMP, MoveError, MoveHooks, MoveProgress, check_space,
-    copy_and_verify, delete_moved_parts, discard_move, finish_move, moved_parts_size, plan_move,
-    space_needed,
+    __copy_and_verify_with, MOVE_TMP, MoveError, MoveHooks, MoveProgress, check_move_target,
+    check_space, copy_and_verify, delete_moved_parts, delete_moved_parts_except, discard_move,
+    finish_move, moved_parts_size, moved_parts_size_except, plan_move, space_needed,
 };
 use lumen_catalog::{Catalog, CatalogEvent, CatalogPaths, OpenMode};
 use sha2::{Digest, Sha256};
@@ -524,4 +524,143 @@ fn alte_daten_loeschen_genau_die_teile() {
     assert!(!paths.thumbs_db().exists());
     assert!(!paths.thumbs_dir().exists());
     assert_eq!(moved_parts_size(&paths), 0);
+}
+
+/// Review Task 5 (wichtig): Ziel im aktuellen Cache-Ordner (getrennt vom
+/// Datenordner, Linux-Standard `~/.cache/lumen`) wird abgelehnt wie eines im
+/// Datenordner.
+#[test]
+fn ziel_im_cache_abgelehnt() {
+    let t = TempDir::new("move-im-cache");
+    let (alt, _) = alter_ordner(&t);
+    assert_ne!(alt.cache_dir.parent(), Some(alt.data_dir.as_path()));
+    let vols = fest(&t);
+    for innen in [
+        t.join("alt-cache/thumbs/Lumen"),
+        t.join("alt-cache/neu"),
+        t.join("alt-cache"),
+        t.join("alt/Lumen"),
+    ] {
+        assert_eq!(
+            check_move_target(&innen, &alt, &vols, &[]).unwrap_err(),
+            TargetRefusal::InsideCurrent,
+            "{}",
+            innen.display()
+        );
+    }
+    assert!(!t.join("alt-cache/thumbs/Lumen").exists());
+    assert_eq!(
+        check_move_target(&t.join("neu"), &alt, &vols, &[])
+            .unwrap()
+            .kind,
+        TargetKind::New
+    );
+}
+
+/// Review Task 5 (wichtig): liegt der aktuelle Lumen-Ordner unter einem
+/// alten Wurzelordner (hier `alt-cache/thumbs/Lumen`), loescht „Alte Daten
+/// löschen“ nichts davon; Groesse und Loeschen zaehlen nur die alten Teile.
+#[test]
+fn alte_daten_loeschen_schont_aktuellen_ort() {
+    let t = TempDir::new("move-alt-schont");
+    let (alt, _) = alter_ordner(&t);
+    let nur_alt = moved_parts_size(&alt);
+    let live = CatalogPaths {
+        data_dir: t.join("alt-cache/thumbs/Lumen"),
+        cache_dir: t.join("alt-cache/thumbs/Lumen/cache"),
+    };
+    oeffnen(&live, OpenMode::CreateIfMissing);
+    std::fs::create_dir_all(live.backups()).unwrap();
+    std::fs::write(live.backups().join("b.sqlite"), b"b").unwrap();
+    std::fs::create_dir_all(live.data_dir.join("sidecars")).unwrap();
+    std::fs::write(live.data_dir.join("sidecars/s.lumen"), b"s").unwrap();
+    std::fs::create_dir_all(live.thumbs_dir()).unwrap();
+    std::fs::write(live.thumbs_dir().join("x.jpg"), b"x").unwrap();
+    let live_vorher = baum(&live.data_dir);
+    // Ohne Schutz zaehlt der neue Ort mit (das war der Fehler).
+    assert!(moved_parts_size(&alt) > nur_alt);
+    let schutz = [live.data_dir.as_path(), live.cache_dir.as_path()];
+    assert_eq!(moved_parts_size_except(&alt, &schutz), nur_alt);
+    assert_eq!(delete_moved_parts_except(&alt, &schutz).unwrap(), nur_alt);
+    assert_eq!(
+        baum(&live.data_dir),
+        live_vorher,
+        "aktueller Ort unberuehrt"
+    );
+    assert!(!alt.data_dir.join("catalog.sqlite").exists());
+    assert!(!alt.thumbs_db().exists());
+    assert!(!t.join("alt-cache/thumbs/ab/cd/1-x-1600.jpg").exists());
+    assert_eq!(moved_parts_size_except(&alt, &schutz), 0);
+    // Der Schutz greift auch fuer einen alten Ort unter dem aktuellen.
+    let t2 = TempDir::new("move-alt-unter");
+    let (aussen, _) = alter_ordner(&t2);
+    let innen_alt = CatalogPaths {
+        data_dir: aussen.data_dir.clone(),
+        cache_dir: aussen.data_dir.join("x"),
+    };
+    let vorher = baum(&aussen.data_dir);
+    assert_eq!(
+        delete_moved_parts_except(&innen_alt, &[t2.join("alt").as_path()]).unwrap(),
+        0
+    );
+    assert_eq!(baum(&aussen.data_dir), vorher);
+}
+
+/// Review Task 5 (2a): der Katalog-Drop (wie `self.catalog = None` vor dem
+/// Kopieren) schliesst die letzte Verbindung; SQLite checkpointet dabei und
+/// loescht `-wal`, `catalog.sqlite` allein ist vollstaendig.
+#[test]
+fn schliessen_checkpointet_wal() {
+    let t = TempDir::new("move-wal");
+    let paths = CatalogPaths {
+        data_dir: t.join("d"),
+        cache_dir: t.join("c"),
+    };
+    let cat = Catalog::open_with_mode(paths.clone(), OpenMode::CreateIfMissing, still());
+    let ende = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    'warten: loop {
+        for ev in cat.poll() {
+            if matches!(ev, CatalogEvent::Opened(_)) {
+                break 'warten;
+            }
+        }
+        assert!(std::time::Instant::now() < ende, "kein Opened");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    // Offen: WAL-Modus mit `-wal` (Seeding der Default-Presets schreibt).
+    assert!(paths.data_dir.join("catalog.sqlite-wal").exists());
+    drop(cat);
+    for p in [
+        paths.data_dir.join("catalog.sqlite-wal"),
+        paths.data_dir.join("catalog.sqlite-shm"),
+    ] {
+        assert!(!p.exists(), "{}", p.display());
+    }
+    let plan = plan_move(&paths, &t.join("neu")).unwrap();
+    assert!(
+        plan.files
+            .iter()
+            .all(|f| !f.rel.to_string_lossy().starts_with("catalog.sqlite-"))
+    );
+    // Die Hauptdatei allein enthaelt alles: Presets sind da.
+    let c = Connection::open(paths.data_dir.join("catalog.sqlite")).unwrap();
+    let n: i64 = c
+        .query_row("SELECT count(*) FROM presets", [], |r| r.get(0))
+        .unwrap();
+    assert!(n > 0);
+}
+
+/// Review Task 5 (2b): freier Platz eines noch fehlenden Ziels = Platz des
+/// naechsten vorhandenen Vorfahren, nicht `None`/0.
+#[test]
+fn freier_platz_am_vorfahren() {
+    let t = TempDir::new("move-frei");
+    let fehlt = t.join("a/b/Lumen");
+    assert!(!fehlt.exists());
+    let frei = lumen_catalog::card_import::free_bytes(&fehlt);
+    assert!(frei.is_some_and(|f| f > 0), "{frei:?}");
+    let vorfahr = lumen_catalog::card_import::free_bytes(&t.0).unwrap();
+    // Gleiches Dateisystem; Abstand nur durch parallele Tests.
+    let diff = frei.unwrap().abs_diff(vorfahr);
+    assert!(diff < 1 << 30, "{diff}");
 }

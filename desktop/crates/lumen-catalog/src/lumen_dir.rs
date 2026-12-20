@@ -116,6 +116,29 @@ pub fn check_target(
     Ok(TargetOk { kind, removable })
 }
 
+/// `path` liegt in `root` oder ist `root` (kanonisch, soweit vorhanden;
+/// Windows ohne Gross-/Kleinschreibung ueber `same_key`).
+pub fn is_inside(path: &Path, root: &Path) -> bool {
+    same_key(&resolve_lenient(path)).starts_with(same_key(&resolve_lenient(root)))
+}
+
+/// Ziel fuer „Lumen-Ordner verschieben …“: wie `check_target` mit dem
+/// aktuellen Datenordner als `current`, ohne vorhandenen Katalog, und
+/// zusaetzlich abgelehnt im aktuellen Cache-Ordner (Linux-Standard
+/// `~/.cache/lumen` liegt ausserhalb des Datenordners; „Alte Daten löschen“
+/// raeumt ihn spaeter ab, Review Task 5).
+pub fn check_move_target(
+    target: &Path,
+    current: &CatalogPaths,
+    vols: &[VolumeInfo],
+    card_roots: &[PathBuf],
+) -> Result<TargetOk, TargetRefusal> {
+    if is_inside(target, &current.cache_dir) {
+        return Err(TargetRefusal::InsideCurrent);
+    }
+    check_target(target, Some(&current.data_dir), vols, card_roots, false)
+}
+
 /// Inhalt des Ziels einordnen.
 fn content(target: &Path, allow_catalog: bool) -> Result<TargetKind, TargetRefusal> {
     let meta = match std::fs::metadata(target) {
@@ -636,18 +659,35 @@ pub fn discard_move(plan: &MovePlan) {
 /// Bytes der verschobenen Teile am alten Ort (wie `plan_move`, dazu
 /// `catalog.lock`); fehlt alles, 0.
 pub fn moved_parts_size(old: &CatalogPaths) -> u64 {
-    old_parts(old).iter().map(|f| f.len).sum()
+    moved_parts_size_except(old, &[])
 }
 
-/// Teile am alten Ort fuer Groesse und Loeschen.
-fn old_parts(old: &CatalogPaths) -> Vec<MoveFile> {
+/// Wie `moved_parts_size`, ohne alles unter `live` (aktuelle Wurzeln).
+pub fn moved_parts_size_except(old: &CatalogPaths, live: &[&Path]) -> u64 {
+    old_parts(old, live).iter().map(|f| f.len).sum()
+}
+
+/// Teile am alten Ort fuer Groesse und Loeschen; nie etwas unter einer
+/// aktuellen Wurzel (`live`), auch wenn sie unter einem alten Ordner liegt.
+fn old_parts(old: &CatalogPaths, live: &[&Path]) -> Vec<MoveFile> {
     let mut v = parts(old).unwrap_or_default();
     let _ = file_part(
         &old.data_dir.join(LOCK_FILE),
         PathBuf::from(LOCK_FILE),
         &mut v,
     );
+    let live = live_keys(live);
+    v.retain(|f| !under_any(&f.from, &live));
     v
+}
+
+fn live_keys(live: &[&Path]) -> Vec<PathBuf> {
+    live.iter().map(|p| same_key(&resolve_lenient(p))).collect()
+}
+
+fn under_any(p: &Path, keys: &[PathBuf]) -> bool {
+    let k = same_key(&resolve_lenient(p));
+    keys.iter().any(|r| k.starts_with(r))
 }
 
 /// Genau die verschobenen Teile am alten Ort loeschen (nie
@@ -656,9 +696,16 @@ fn old_parts(old: &CatalogPaths) -> Vec<MoveFile> {
 /// Cache-Ordner. Liefert die geloeschten Bytes; der erste Fehler wird
 /// gemeldet, nachdem alles versucht wurde.
 pub fn delete_moved_parts(old: &CatalogPaths) -> io::Result<u64> {
+    delete_moved_parts_except(old, &[])
+}
+
+/// Wie `delete_moved_parts`, ohne irgendetwas unter `live` (aktuelle
+/// Wurzeln) anzufassen: weder Dateien noch leere Ordner.
+pub fn delete_moved_parts_except(old: &CatalogPaths, live: &[&Path]) -> io::Result<u64> {
     let mut bytes = 0u64;
     let mut first: Option<io::Error> = None;
-    for f in old_parts(old) {
+    let keys = live_keys(live);
+    for f in old_parts(old, live) {
         match std::fs::remove_file(&f.from) {
             Ok(()) => bytes += f.len,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -672,9 +719,11 @@ pub fn delete_moved_parts(old: &CatalogPaths) -> io::Result<u64> {
         old.data_dir.join(SIDECAR_DIR),
         old.cache_dir.join(THUMBS_DIR),
     ] {
-        remove_empty_dirs(&d);
+        remove_empty_dirs(&d, &keys);
     }
-    let _ = std::fs::remove_dir(&old.cache_dir);
+    if !under_any(&old.cache_dir, &keys) {
+        let _ = std::fs::remove_dir(&old.cache_dir);
+    }
     match first {
         Some(e) => Err(e),
         None => Ok(bytes),
@@ -682,7 +731,7 @@ pub fn delete_moved_parts(old: &CatalogPaths) -> io::Result<u64> {
 }
 
 /// Leere Ordner unter `dir` (und `dir` selbst) entfernen, innen zuerst.
-fn remove_empty_dirs(dir: &Path) {
+fn remove_empty_dirs(dir: &Path, live: &[PathBuf]) {
     if !dir.is_dir() {
         return;
     }
@@ -691,7 +740,7 @@ fn remove_empty_dirs(dir: &Path) {
         .into_iter()
         .flatten()
     {
-        if e.file_type().is_dir() {
+        if e.file_type().is_dir() && !under_any(e.path(), live) {
             let _ = std::fs::remove_dir(e.path());
         }
     }

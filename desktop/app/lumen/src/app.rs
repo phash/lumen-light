@@ -3839,7 +3839,7 @@ impl<R: Renderer> LumenApp<R> {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .scan();
-            let result = ld::check_target(&ziel, Some(&paths.data_dir), &vs, &karten, false)
+            let result = ld::check_move_target(&ziel, &paths, &vs, &karten)
                 .map_err(|r| crate::storage::refusal_text(&r))
                 .and_then(|ok| {
                     let plan = ld::plan_move(&paths, &ziel)
@@ -4098,19 +4098,19 @@ impl<R: Renderer> LumenApp<R> {
 
     /// Nach `Opened` (einmal je Sitzung): stehen alte Wurzeln in
     /// `[storage] moved_from`, ihre Groesse auf `lumen-dir-clean` bestimmen
-    /// (Pre-Flight F7). Zeigt eine alte Wurzel auf den aktuellen Ort, wird
+    /// (Pre-Flight F7). Ist eine alte Wurzel mit einer aktuellen verschachtelt, wird
     /// nichts angeboten (nie loeschen, was benutzt wird).
     fn check_old_data(&mut self) {
-        use lumen_catalog::own_writes::same_key;
+        use lumen_catalog::lumen_dir::is_inside;
         if self.old_data_checked {
             return;
         }
         let Some(from) = self.settings.storage.moved_from.clone() else {
             return;
         };
-        let Some(roots) = self.roots.as_ref() else {
+        if self.roots.is_none() {
             return;
-        };
+        }
         self.old_data_checked = true;
         let cache = self
             .settings
@@ -4118,11 +4118,13 @@ impl<R: Renderer> LumenApp<R> {
             .moved_from_cache
             .clone()
             .unwrap_or_else(|| from.join(lumen_sidecar::app_dirs::CACHE_SUBDIR));
-        let in_use = |p: &Path| {
-            let k = same_key(p);
-            k == same_key(&roots.data_dir) || k == same_key(&roots.cache_dir)
-        };
-        if in_use(&from) || in_use(&cache) {
+        // Verschachtelt in beide Richtungen (alte Wurzel ist, enthaelt oder
+        // liegt in einer aktuellen): nichts anbieten (Review Task 5).
+        let live = self.live_roots();
+        let nested = [&from, &cache]
+            .iter()
+            .any(|o| live.iter().any(|l| is_inside(l, o) || is_inside(o, l)));
+        if nested {
             self.clear_moved_from();
             return;
         }
@@ -4131,9 +4133,19 @@ impl<R: Renderer> LumenApp<R> {
             cache_dir: cache,
         };
         self.spawn_open_ui("lumen-dir-clean", move || {
-            let bytes = lumen_catalog::lumen_dir::moved_parts_size(&paths);
+            let live: Vec<&Path> = live.iter().map(PathBuf::as_path).collect();
+            let bytes = lumen_catalog::lumen_dir::moved_parts_size_except(&paths, &live);
             OpenUiResult::OldDataSize { paths, bytes }
         });
+    }
+
+    /// Aktuelle Wurzeln (Daten, Cache): „Alte Daten löschen“ fasst nichts
+    /// darunter an (Review Task 5).
+    fn live_roots(&self) -> Vec<PathBuf> {
+        self.roots
+            .as_ref()
+            .map(|r| vec![r.data_dir.clone(), r.cache_dir.clone()])
+            .unwrap_or_default()
     }
 
     fn clear_moved_from(&mut self) {
@@ -4161,6 +4173,7 @@ impl<R: Renderer> LumenApp<R> {
     /// Schliessen leert `moved_from` (Hinweis nur einmal).
     fn on_old_data_action(&mut self, a: crate::ui::storage_move::OldDataAction) {
         use crate::ui::storage_move::OldDataAction;
+        let live = self.live_roots();
         let Some(o) = self.old_data.as_mut() else {
             return;
         };
@@ -4176,8 +4189,9 @@ impl<R: Renderer> LumenApp<R> {
                 o.deleting = true;
                 let paths = o.paths.clone();
                 let gestartet = self.spawn_open_ui("lumen-dir-clean", move || {
+                    let live: Vec<&Path> = live.iter().map(PathBuf::as_path).collect();
                     OpenUiResult::OldDataDeleted(
-                        lumen_catalog::lumen_dir::delete_moved_parts(&paths)
+                        lumen_catalog::lumen_dir::delete_moved_parts_except(&paths, &live)
                             .map_err(|e| e.to_string()),
                     )
                 });

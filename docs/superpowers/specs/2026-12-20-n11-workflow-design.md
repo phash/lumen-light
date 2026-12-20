@@ -314,11 +314,14 @@ Dasselbe Muster in `export_ui.rs` (`wartender_export_im_editor_sichtbar`) und
   `library-error` auf der Seite „nicht erreichbar“.
 - **Verschieben (Task 5):** Laufende Arbeit (Katalog-Jobs, Export, Veröffentlichen, Schreibaufträge) wird schon beim
   Befehl geprüft und vor dem Kopieren noch einmal (Pre-Flight F6); dann erscheint „bitte warten“ statt des Dialogs.
-  Die Zielprüfung bekommt den aktuellen Lumen-Ordner (abgelehnt: darin) und die Kartenwurzeln des offenen Katalogs
+  Die Zielprüfung (`check_move_target`) lehnt Ziele im aktuellen Daten- und im aktuellen Cache-Ordner ab (Linux-Standard
+  `~/.cache/lumen` liegt außerhalb des Datenordners) und bekommt die Kartenwurzeln des offenen Katalogs
   (`card_guard_roots`, Pre-Flight F5). Beenden während des Kopierens bricht das Verschieben ab; der alte Katalog
   öffnet wieder. Größe und Löschen der alten Daten laufen auf dem Kurzläufer `lumen-dir-clean` (Pre-Flight F7);
   der Hinweis erscheint nach dem ersten `Opened` mit `[storage] moved_from`, „Alte Daten löschen“ und „Schließen“
-  leeren `moved_from`/`moved_from_cache`. Zeigt eine alte Wurzel auf den aktuellen Ort, bietet Lumen nichts an.
+  leeren `moved_from`/`moved_from_cache`. Ist eine alte Wurzel mit einer aktuellen verschachtelt
+  (gleich, darüber oder darunter), bietet Lumen nichts an; Größe und Löschen überspringen zusätzlich alles unter
+  einer aktuellen Wurzel (`delete_moved_parts_except`).
   `MovePlan.created_root` merkt den obersten beim Planen fehlenden Ordner, damit ein Abbruch auch angelegte
   Vorfahren des Ziels wieder entfernt (nur wenn leer). `finish_move` holt bei einem Fehler schon geholte Einträge
   in den Temp-Unterordner zurück. Zusätzliche Test-IDs `move-confirm-yes`/`move-confirm-no` und `move-close`

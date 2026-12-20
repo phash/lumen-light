@@ -553,3 +553,108 @@ fn hinweis_alte_daten_nach_neustart() {
     m.h.step();
     assert!(!m.gibt(ids::MOVE_OLD_DATA));
 }
+
+/// Review Task 5 (wichtig): getrennter Cache-Ordner (Linux-Standard
+/// `~/.cache/lumen`): ein Ziel darin wird abgelehnt wie eines im
+/// Datenordner, nichts wird angelegt.
+#[test]
+fn ziel_im_getrennten_cache_abgelehnt() {
+    let mut m = app_mit(
+        "move-cache-getrennt",
+        |b| StorageRoots {
+            data_dir: b.join("alt"),
+            cache_dir: b.join("alt-cache"),
+            data_source: RootSource::Platform,
+            cache_source: RootSource::Platform,
+        },
+        |_| String::new(),
+    );
+    m.oeffnen();
+    std::fs::create_dir_all(m.basis.join("alt-cache/thumbs")).unwrap();
+    let ziel = m.basis.join("alt-cache/thumbs/Lumen");
+    m.verschieben_nach(&ziel);
+    m.warte_id(ids::MOVE_ERROR);
+    assert_eq!(m.text(ids::MOVE_ERROR), strings::FOLDER_INSIDE_CURRENT);
+    assert!(!ziel.exists());
+    assert!(m.opener.calls().is_empty());
+    assert!(!m.app().__catalog_is_none());
+}
+
+/// Review Task 5 (wichtig): liegt der aktuelle Lumen-Ordner unter dem
+/// alten Cache-Ordner, bietet Lumen „Alte Daten löschen“ nicht an und
+/// loescht nichts.
+#[test]
+fn hinweis_nicht_bei_verschachtelung() {
+    let mut m = app_mit(
+        "move-alt-verschachtelt",
+        |b| wurzeln(&b.join("alt-cache/thumbs/Lumen"), RootSource::Setting),
+        |b| {
+            format!(
+                "[storage]\ndir = \"{}\"\nmoved_from = \"{}\"\nmoved_from_cache = \"{}\"\n",
+                b.join("alt-cache/thumbs/Lumen").display(),
+                b.join("alt").display(),
+                b.join("alt-cache").display()
+            )
+        },
+    );
+    let neu = m.basis.join("alt-cache/thumbs/Lumen");
+    std::fs::create_dir_all(&neu).unwrap();
+    std::fs::write(neu.join("catalog.sqlite"), b"aktuell").unwrap();
+    let vorher = baum(&m.basis);
+    m.oeffnen();
+    m.warte("moved_from geleert", |m| {
+        m.app().settings.storage.moved_from.is_none()
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    m.h.step();
+    assert!(!m.gibt(ids::MOVE_OLD_DATA));
+    assert!(m.app().__old_data().is_none());
+    let mut nachher = baum(&m.basis);
+    nachher.retain(|(p, _)| p != Path::new("alt/settings.toml"));
+    let mut vorher = vorher;
+    vorher.retain(|(p, _)| p != Path::new("alt/settings.toml"));
+    assert_eq!(nachher, vorher, "nichts geloescht");
+}
+
+/// Review Task 5 (2c): Fenster-Schliessen (X) waehrend des Kopierens wird
+/// mit `CancelClose` aufgehalten und bricht das Verschieben ab; der alte
+/// Katalog oeffnet wieder, das Ziel ist leer, kein Neustart, kein `Close`.
+#[test]
+fn fenster_schliessen_bricht_kopieren_ab() {
+    use egui::{ViewportCommand, ViewportEvent, ViewportId};
+    let mut m = app("move-fenster-zu");
+    m.app().__hold_move_copy(true);
+    let ziel = m.basis.join("neu");
+    m.verschieben_nach(&ziel);
+    m.warte_id(ids::MOVE_CONFIRM);
+    m.klick(ids::MOVE_CONFIRM_YES);
+    m.warte_id(ids::MOVE_PROGRESS);
+    m.h.input_mut()
+        .viewports
+        .entry(ViewportId::ROOT)
+        .or_default()
+        .events
+        .push(ViewportEvent::Close);
+    m.h.step();
+    let befehle = |m: &M| -> Vec<ViewportCommand> {
+        m.h.output()
+            .viewport_output
+            .get(&ViewportId::ROOT)
+            .map(|v| v.commands.clone())
+            .unwrap_or_default()
+    };
+    let b = befehle(&m);
+    assert!(b.contains(&ViewportCommand::CancelClose), "{b:?}");
+    assert!(!b.contains(&ViewportCommand::Close), "{b:?}");
+    m.warte("alter Katalog", |m| !m.opener.calls().is_empty());
+    assert_eq!(m.opener.calls(), vec![(m.alt.clone(), OpenMode::MustExist)]);
+    for _ in 0..5 {
+        m.h.step();
+        assert!(!befehle(&m).contains(&ViewportCommand::Close));
+    }
+    assert!(m.app().__move_view().is_none());
+    assert!(m.spawns().is_empty());
+    assert!(!ziel.exists());
+    let alt = m.alt.clone();
+    assert_eq!(m.app().settings.storage.dir, Some(alt));
+}
