@@ -36,15 +36,10 @@ DESKTOP="$(cd "$(dirname "$0")/.." && pwd)"
 REPO="$(cd "$DESKTOP/.." && pwd)"
 SHARE="$DESKTOP/.win-test/share"
 
-# clang-cl & Co. liegen bei Ubuntu nur unter /usr/lib/llvm-<n>/bin.
-for d in /usr/lib/llvm-21/bin /usr/lib/llvm-20/bin /usr/lib/llvm-19/bin; do
-    if [ -x "$d/clang-cl" ]; then
-        export PATH="$d:$PATH"
-        break
-    fi
-done
-command -v clang-cl >/dev/null || { echo "clang-cl fehlt" >&2; exit 1; }
-command -v cargo-xwin >/dev/null || { echo "cargo-xwin fehlt" >&2; exit 1; }
+# Toolchain- und libomp-Pruefung, CFG-Pruefung: gemeinsam mit release-windows.sh.
+# shellcheck source=release-common.sh disable=SC1091
+source "$DESKTOP/scripts/release-common.sh"
+win_toolchain || exit 1
 
 cd "$DESKTOP"
 
@@ -54,30 +49,14 @@ cd "$DESKTOP"
 # ../bin und wird mit ausgeliefert. build.rs liest beide Variablen selbst.
 export LUMEN_OPENMP="${LUMEN_OPENMP:-1}"
 if [ "$LUMEN_OPENMP" != 0 ]; then
-    [ -f "${LUMEN_LIBOMP_DIR:-}/libomp.lib" ] || { echo "LUMEN_LIBOMP_DIR/libomp.lib fehlt (oder LUMEN_OPENMP=0)" >&2; exit 1; }
-    [ -f "$LUMEN_LIBOMP_DIR/../bin/libomp.dll" ] || { echo "libomp.dll neben LUMEN_LIBOMP_DIR fehlt" >&2; exit 1; }
-    export LUMEN_LIBOMP_DIR
+    win_libomp_check || exit 1
 fi
 
 echo "== lumen-bench + lumen (release)"
 cargo xwin build --release --target "$TARGET" -p lumen-bench -p lumen
 
-# Control Flow Guard (rustflags in desktop/.cargo/config.toml): ohne
-# CF_INSTRUMENTED im Load-Config-Verzeichnis ist die Haertung still weg.
-readobj=""
-for c in llvm-readobj llvm-readobj-21; do
-    if command -v "$c" >/dev/null; then
-        readobj="$c"
-        break
-    fi
-done
-[ -n "$readobj" ] || { echo "llvm-readobj fehlt (Paket llvm-21)" >&2; exit 1; }
-# Erst ganz lesen: `grep -q` mit pipefail meldete sonst SIGPIPE als Fehler.
-load_config="$("$readobj" --coff-load-config "target/$TARGET/release/lumen.exe")"
-if ! grep -q CF_INSTRUMENTED <<<"$load_config"; then
-    echo "lumen.exe ohne Control Flow Guard (CF_INSTRUMENTED fehlt)" >&2
-    exit 1
-fi
+# Control Flow Guard (rustflags in desktop/.cargo/config.toml) muss im Binary stehen.
+win_check_cfg "target/$TARGET/release/lumen.exe" || exit 1
 
 echo "== Testbinaries lumen-raw + lumen-gpu + lumen-core + lumen-sidecar + lumen-catalog + lumen-export + lumen-net + lumen"
 # Erst in eine Datei, damit ein Build-Fehler das Skript abbricht (set -e).

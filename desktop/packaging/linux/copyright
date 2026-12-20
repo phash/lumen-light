@@ -1,0 +1,25 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: Lumen
+Source: https://github.com/phash/lumen-light
+Comment: Lizenztexte liegen in /usr/share/doc/lumen/: LICENSE (AGPL-3.0),
+ AdditionRef-Lumen-Plugin-Exception.txt, LibRaw-LICENSE.LGPL, OFL-Noto.txt,
+ THIRD-PARTY-LICENSES (Rust-Crates im Binary). Quellcode der ausgelieferten
+ Version: siehe /usr/share/doc/lumen/SOURCE.
+
+Files: *
+Copyright: 2026 Manuel Rödig
+License: AGPL-3.0-or-later WITH AdditionRef-Lumen-Plugin-Exception
+ Volltext: /usr/share/doc/lumen/LICENSE und
+ /usr/share/doc/lumen/AdditionRef-Lumen-Plugin-Exception.txt.
+
+Files: desktop/crates/libraw-sys/vendor/LibRaw/*
+Copyright: 2008-2025 LibRaw LLC
+License: LGPL-2.1
+ LibRaw 0.22.3, statisch gelinkt, gewaehlt unter LGPL-2.1.
+ Volltext: /usr/share/doc/lumen/LibRaw-LICENSE.LGPL.
+
+Files: desktop/app/lumen/assets/fonts/*
+Copyright: 2022 The Noto Project Authors
+License: OFL-1.1
+ Volltext: /usr/share/doc/lumen/OFL-Noto.txt.
+

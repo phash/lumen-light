@@ -90,6 +90,17 @@ const FEHLER: &[&str] = &[ids::EDITOR_ERROR, ids::EDITOR_ERROR_DISMISS];
 const DEKODIEREN: &[&str] = &[ids::EDITOR_DECODING];
 const KAMERA: &[&str] = &[ids::EDITOR_CAMERA_INFO];
 const SPEICHERSTATUS: &[&str] = &[ids::AUTOSAVE_STATUS];
+const ONBOARDING: &[&str] = &[
+    ids::ONBOARDING_DIALOG,
+    ids::ONBOARDING_NEXT,
+    ids::ONBOARDING_BACK,
+    ids::ONBOARDING_SKIP,
+    ids::ONBOARDING_FINISH,
+    ids::ONBOARDING_ADD_FOLDER,
+    ids::ONBOARDING_UPDATE_CHECK,
+    ids::ONBOARDING_CATALOG_PATH,
+];
+
 const DIALOGE: &[&str] = &[
     ids::HELP_DIALOG,
     ids::HELP_CLOSE,
@@ -99,7 +110,10 @@ const DIALOGE: &[&str] = &[
     ids::HELP_SECTION_EDITOR,
     ids::ABOUT_DIALOG,
     ids::ABOUT_CLOSE,
+    ids::ABOUT_SOURCE,
 ];
+/// N10 Task 5: Update-Hinweis (Szenario `ids_update_hinweis`).
+const UPDATE: &[&str] = &[ids::UPDATE_BANNER, ids::UPDATE_BANNER_DOWNLOAD];
 const NEUSTART: &[&str] = &[ids::EDITOR_RESTART_NOTICE];
 const SOFTWARE: &[&str] = &[ids::EDITOR_SOFTWARE_NOTICE];
 const EINSTELLUNGEN: &[&str] = &[ids::EDITOR_SETTINGS_NOTICE];
@@ -452,6 +466,8 @@ fn ids_vollstaendig_abgedeckt() {
         KAMERA,
         SPEICHERSTATUS,
         DIALOGE,
+        ONBOARDING,
+        UPDATE,
         NEUSTART,
         SOFTWARE,
         EINSTELLUNGEN,
@@ -1023,10 +1039,36 @@ fn ids_dialoge() {
     t.app().dispatch(cmd::HELP_ABOUT).unwrap();
     t.step();
     t.step();
-    t.pruefe(&[ids::ABOUT_DIALOG, ids::ABOUT_CLOSE]);
+    t.pruefe(&[ids::ABOUT_DIALOG, ids::ABOUT_CLOSE, ids::ABOUT_SOURCE]);
     for id in DIALOGE {
         assert!(id.starts_with("shortcut-") || id.starts_with("about-"));
     }
+}
+
+#[test]
+fn ids_onboarding() {
+    let dir = TempDir::new("ids-onboarding");
+    let datei = dir.join("settings.toml");
+    let mut t = app_mit(|deps, _| deps.settings_path = Some(datei));
+    t.step();
+    t.step();
+    // Seite 1 und 2: Weiter, Ueberspringen, Pfad bzw. Ordner-Knopf.
+    t.pruefe(&[
+        ids::ONBOARDING_DIALOG,
+        ids::ONBOARDING_NEXT,
+        ids::ONBOARDING_SKIP,
+        ids::ONBOARDING_CATALOG_PATH,
+    ]);
+    by_test_id(&t.h, ids::ONBOARDING_NEXT).click();
+    for _ in 0..6 {
+        t.step();
+    }
+    t.pruefe(&[ids::ONBOARDING_BACK, ids::ONBOARDING_ADD_FOLDER]);
+    by_test_id(&t.h, ids::ONBOARDING_NEXT).click();
+    for _ in 0..6 {
+        t.step();
+    }
+    t.pruefe(&[ids::ONBOARDING_FINISH, ids::ONBOARDING_UPDATE_CHECK]);
 }
 
 /// App mit `FakeCatalog` (N6): Bibliothek als Startansicht.
@@ -1170,6 +1212,32 @@ fn ids_einstellungen_unlesbar() {
     let mut t = app_mit(|deps, _| deps.settings_path = Some(p.clone()));
     t.step();
     t.pruefe(EINSTELLUNGEN);
+}
+
+/// N10 Task 5: Hinweis auf eine neue Version (Banner + Knopf).
+#[test]
+fn ids_update_hinweis() {
+    let net = common::fake_net::FakeNet::new();
+    let port = net.clone();
+    let mut t = app_mit(|deps, _| deps.net = Some(port.port()));
+    t.app().dispatch(cmd::HELP_CHECK_UPDATE).unwrap();
+    t.step();
+    t.step();
+    let (request_id, _) = net
+        .letzte(|r| matches!(r, lumen_net::NetRequest::Releases))
+        .expect("Abruf gesendet");
+    net.push(lumen_net::NetEvent::Releases {
+        request_id,
+        result: Ok(lumen_net::Releases {
+            version: lumen_net::__semver::Version::new(9, 9, 9),
+            date: "2026-12-20".into(),
+            files: Vec::new(),
+        }),
+    });
+    for _ in 0..4 {
+        t.step();
+    }
+    t.pruefe(UPDATE);
 }
 
 #[test]

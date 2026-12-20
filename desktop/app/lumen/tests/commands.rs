@@ -11,7 +11,7 @@ use lumen::ui::{self, HistoryAvail, Menu, MenuModel};
 use lumen_core::editor::keys::{Overlay, cmd};
 
 /// Alle `cmd`-Konstanten (lumen-core, Builder-Ruling 6).
-const ALLE: [&str; 43] = [
+const ALLE: [&str; 45] = [
     cmd::ESCAPE,
     cmd::EDIT_RESET_ALL,
     cmd::VIEW_BYPASS_ON,
@@ -36,6 +36,8 @@ const ALLE: [&str; 43] = [
     cmd::EDIT_UPGRADE_PROCESS_VERSION,
     cmd::FILE_QUIT,
     cmd::HELP_ABOUT,
+    cmd::HELP_ONBOARDING,
+    cmd::HELP_CHECK_UPDATE,
     cmd::GEOMETRY_CROP_TOGGLE,
     cmd::GEOMETRY_AUTO_STRAIGHTEN,
     cmd::GEOMETRY_RESET,
@@ -486,7 +488,12 @@ fn menue_pfade() {
     assert!(menu(strings::MENU_PLUGINS).is_empty());
     assert_eq!(
         menu(strings::MENU_HELP),
-        [cmd::HELP_SHORTCUTS, cmd::HELP_ABOUT]
+        [
+            cmd::HELP_SHORTCUTS,
+            cmd::HELP_ONBOARDING,
+            cmd::HELP_CHECK_UPDATE,
+            cmd::HELP_ABOUT
+        ]
     );
     // Menueeintraege zeigen ihren Titel (Spec „Layout“).
     let titel = |id: &str| bus.get(id).unwrap().title;
@@ -499,6 +506,12 @@ fn menue_pfade() {
     assert_eq!(titel(cmd::VIEW_COMPARE), strings::MENU_VIEW_COMPARE);
     assert_eq!(titel(cmd::HELP_SHORTCUTS), strings::MENU_HELP_SHORTCUTS);
     assert_eq!(titel(cmd::HELP_ABOUT), strings::MENU_HELP_ABOUT);
+    assert_eq!(titel(cmd::HELP_ONBOARDING), strings::MENU_HELP_ONBOARDING);
+    assert_eq!(
+        titel(cmd::HELP_CHECK_UPDATE),
+        strings::MENU_HELP_CHECK_UPDATE
+    );
+    assert_eq!(strings::MENU_HELP_CHECK_UPDATE, "Nach Updates suchen …");
     // Kein anderer eingebauter Befehl steht in einem Menue.
     let im_menue = bus
         .commands()
@@ -537,7 +550,7 @@ fn menue_pfade() {
     // N9 Task 13: Konto-Leiste (in keinem Menue).
     assert_eq!(titel(cmd::ACCOUNT_LOGIN), "Anmelden");
     assert_eq!(titel(cmd::ACCOUNT_LOGOUT), "Abmelden");
-    assert_eq!(im_menue, 34);
+    assert_eq!(im_menue, 36);
 }
 
 #[test]
@@ -616,8 +629,8 @@ fn menue_folgt_dem_bus() {
                 gesamt += 1;
             }
         }
-        assert_eq!(gesamt, 34);
-        assert_eq!(erwartet.len(), 32);
+        assert_eq!(gesamt, 36);
+        assert_eq!(erwartet.len(), 34);
         // Gezeichnet: genau diese Eintraege mit dieser Freischaltung.
         let mut harness = common::harness_ui(|ui| {
             for m in Menu::ALL {

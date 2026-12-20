@@ -61,6 +61,10 @@ pub mod cmd {
     pub const EDIT_UPGRADE_PROCESS_VERSION: &str = "builtin.edit.upgrade_process_version";
     pub const FILE_QUIT: &str = "builtin.file.quit";
     pub const HELP_ABOUT: &str = "builtin.help.about";
+    /// N10: Einfuehrung (Onboarding) erneut zeigen.
+    pub const HELP_ONBOARDING: &str = "builtin.help.onboarding";
+    /// N10: „Hilfe → Nach Updates suchen …“ (sofort, auch ohne Opt-in).
+    pub const HELP_CHECK_UPDATE: &str = "builtin.help.check_update";
     // N4 (Plan N4, Builder-Ruling 6).
     pub const GEOMETRY_CROP_TOGGLE: &str = "builtin.geometry.crop_toggle";
     pub const GEOMETRY_AUTO_STRAIGHTEN: &str = "builtin.geometry.auto_straighten";

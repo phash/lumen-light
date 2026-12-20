@@ -411,7 +411,8 @@ Fortschritt und Abbruch.
   Versionsordner, Dateinamen tragen die Version) und werden mit
   `releases.json` vom nginx in `lumen-web` unter `/downloads/` ausgeliefert
   (geändert mit N9; Format und Regeln in `frontend/src/download/releases.ts`
-  und arc42 `desktop/07`). Das Repo bleibt privat.
+  und arc42 `desktop/07`). Das Repo `phash/lumen-light` ist öffentlich (Manuel
+  2026-12-20); es dient als Quellcode-Angebot der AGPL (N10).
 
 ## Server-Umbau
 

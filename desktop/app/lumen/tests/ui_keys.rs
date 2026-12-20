@@ -439,6 +439,8 @@ fn fragezeichen_und_f1_oeffnen_hilfe() {
 fn einzeltasten_aus_im_dialog() {
     let cfg = TempDir::new("keys-einzeltasten-cfg");
     let pfad = cfg.join("settings.toml");
+    // Einfuehrung (N10) erscheint nur bei fehlendem `done`.
+    std::fs::write(&pfad, "[onboarding]\ndone = true\n").unwrap();
     let d = ordner("einzeltasten", &["a.jpg", "b.jpg"]);
     let p = pfad.clone();
     let mut t = app_mit(move |deps| deps.settings_path = Some(p));

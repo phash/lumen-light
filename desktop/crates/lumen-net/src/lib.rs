@@ -23,6 +23,7 @@ mod client;
 mod error;
 mod loopback;
 mod pkce;
+mod releases;
 mod token_store;
 pub mod wire;
 mod worker;
@@ -35,6 +36,7 @@ pub use browser::{BrowserOpener, SystemBrowser};
 pub use client::ServerUrl;
 pub use error::NetError;
 pub use pkce::challenge_s256;
+pub use releases::{Platform, RELEASES_LIMIT, ReleaseFile, Releases, is_newer, parse_releases};
 pub use token_store::{
     KEYRING_SERVICE, KeyringSlot, KeyringStore, MemoryStore, SecretSlot, SlotError, StoreError,
     TokenStore,

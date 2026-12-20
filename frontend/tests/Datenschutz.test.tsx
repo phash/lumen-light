@@ -34,6 +34,15 @@ describe("Datenschutz", () => {
     expect(text).toMatch(/Klicks auf externe Links und Downloads/);
   });
 
+  it("beschreibt den Update-Hinweis der Desktop-App ohne Nutzerkennung, mit User-Agent", () => {
+    const text = pageText();
+    expect(text).toMatch(/5c\. Update-Hinweis der Desktop-App/);
+    expect(text).toMatch(/keine Nutzer- oder Gerätekennung/);
+    expect(text).toMatch(/im User-Agent stehen nur Programmname und\s+Version \(Lumen\/<Version>\)/);
+    expect(text).not.toMatch(/sendet keine\s+Kennung/);
+    expect(text).toMatch(/Stand: 2026-12-20/);
+  });
+
   it("nennt, dass Fehlerprotokolle die volle Anfrage enthalten koennen", () => {
     const text = pageText();
     expect(text).toMatch(/Fehlerprotokoll die vollständige\s+Anfrage samt Suchparametern/);

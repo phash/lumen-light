@@ -29,11 +29,33 @@ pub fn device_descriptor(adapter: &wgpu::Adapter) -> wgpu::DeviceDescriptor<'sta
     }
 }
 
+/// Fenster-Icon: die eingebettete 256er-PNG (`packaging/icons`), als RGBA8.
+pub fn window_icon() -> egui::IconData {
+    const PNG_256: &[u8] = include_bytes!("../../../packaging/icons/lumen-256.png");
+    let mut reader = png::Decoder::new(std::io::Cursor::new(PNG_256))
+        .read_info()
+        .expect("eingebettetes Icon ist ein PNG");
+    let mut buf = vec![0u8; reader.output_buffer_size().expect("Icon-Puffergroesse")];
+    let info = reader.next_frame(&mut buf).expect("Icon dekodierbar");
+    buf.truncate(info.buffer_size());
+    assert_eq!(
+        info.color_type,
+        png::ColorType::Rgba,
+        "Icon muss RGBA8 sein"
+    );
+    egui::IconData {
+        rgba: buf,
+        width: info.width,
+        height: info.height,
+    }
+}
+
 /// Fenster- und Geraeteoptionen fuer `eframe::run_native`.
 pub fn native_options() -> eframe::NativeOptions {
     let viewport = egui::ViewportBuilder::default()
         .with_title(strings::APP_NAME)
         .with_app_id("lumen")
+        .with_icon(Arc::new(window_icon()))
         .with_inner_size(START_WINDOW_SIZE)
         .with_min_inner_size(MIN_WINDOW_SIZE);
     let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();

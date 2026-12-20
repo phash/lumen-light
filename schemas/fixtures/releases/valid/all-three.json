@@ -1,0 +1,27 @@
+{
+  "version": "0.1.0",
+  "date": "2026-12-18",
+  "files": [
+    {
+      "platform": "linux",
+      "kind": "appimage",
+      "name": "Lumen-0.1.0-x86_64.AppImage",
+      "size": 90000000,
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "platform": "linux",
+      "kind": "deb",
+      "name": "lumen_0.1.0_amd64.deb",
+      "size": 80000000,
+      "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    {
+      "platform": "windows",
+      "kind": "nsis",
+      "name": "Lumen-0.1.0-setup.exe",
+      "size": 70000000,
+      "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    }
+  ]
+}

@@ -150,6 +150,7 @@ shellcheck_ci() {
         echo ci.sh
         find frontend/scripts -maxdepth 1 -name '*.sh' -type f
         find desktop/scripts -maxdepth 1 -name '*.sh' -type f
+        echo desktop/packaging/linux/AppRun
     } | sort)
     [ "${#files[@]}" -gt 0 ] || return 1
     docker run --rm --network none -v "$ROOT:/mnt:ro" -w /mnt "$SHELLCHECK_IMAGE" \
@@ -164,7 +165,10 @@ nginx_ci() {
 # Ops-Tests (deploy.sh-Helfer, Janitor-/Backup-Wrapper, Keycloak-Realm gegen
 # echtes KC, DB-Rollen). Docker-Tests ueberspringen sich ohne Docker selbst.
 ops_ci() {
-    bash "$ROOT/deployment/tests/run.sh"
+    bash "$ROOT/deployment/tests/run.sh" || return 1
+    # N10: Release-Skripte (ohne Docker/Netz; release-common-test ueberspringt Lizenzteile ohne cargo-about)
+    bash "$ROOT/desktop/scripts/release-common-test.sh" || return 1
+    bash "$ROOT/desktop/scripts/release-test.sh"
 }
 
 # N9 Ende-zu-Ende (Task 15): Postgres + Keycloak unter /auth + nginx (Docker, network_mode host,

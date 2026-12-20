@@ -93,6 +93,10 @@ pub fn error_event(request_id: u64, r: &NetRequest, e: NetError) -> Option<NetEv
             request_id,
             result: Err(e),
         },
+        NetRequest::Releases => NetEvent::Releases {
+            request_id,
+            result: Err(e),
+        },
         NetRequest::List { .. } => NetEvent::Page {
             request_id,
             result: Err(e),

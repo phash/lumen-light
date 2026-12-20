@@ -1,0 +1,13 @@
+{
+  "version": "0.1.0",
+  "date": "2026-12-18",
+  "files": [
+    {
+      "platform": "linux",
+      "kind": "appimage",
+      "name": "Lumen-0.1.0-x86_64.AppImage",
+      "size": 1,
+      "sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+  ]
+}

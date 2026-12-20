@@ -36,7 +36,7 @@ export default function Datenschutz() {
   return (
     <section data-testid="page-datenschutz" className="px-8 py-12 max-w-3xl mx-auto text-stone-300">
       <h1 className="text-3xl text-stone-100">Datenschutz</h1>
-      <p className="mt-2 text-stone-400 text-sm">Stand: 2026-12-18</p>
+      <p className="mt-2 text-stone-400 text-sm">Stand: 2026-12-20</p>
 
       <h2 className="mt-8 text-xl text-stone-200 italic">1. Verantwortlicher</h2>
       <p className="mt-3">
@@ -234,6 +234,20 @@ export default function Datenschutz() {
         der bedarfsgerechten Verbesserung des Dienstes). Da cookieless,
         anonymisiert und DNT-respektierend, ist hierfür keine Einwilligung
         erforderlich. Die Desktop-App enthält keine Reichweitenmessung.
+      </p>
+
+      <h2 className="mt-8 text-xl text-stone-200 italic">5c. Update-Hinweis der Desktop-App</h2>
+      <p className="mt-3">
+        Die Desktop-App kann nach neuen Versionen suchen. Das geschieht nur,
+        wenn du es in der App einschaltest, oder wenn du „Nach Updates suchen“
+        anklickst. Dabei ruft sie eine öffentliche Datei ab
+        (<code className="text-stone-400">/downloads/releases.json</code>). Wie
+        bei jedem Seitenaufruf protokolliert der Server dabei deine IP-Adresse
+        in den Server-Logs (Rotation siehe Abschnitt 6). Die App sendet keine
+        Nutzer- oder Gerätekennung; im User-Agent stehen nur Programmname und
+        Version (<code className="text-stone-400">Lumen/&lt;Version&gt;</code>).
+        Daten über deine Fotos oder deinen Katalog sendet sie nicht. Ohne
+        Einschalten oder Klick baut sie dafür keine Verbindung auf.
       </p>
 
       <h2 className="mt-8 text-xl text-stone-200 italic">6. Speicherdauer</h2>

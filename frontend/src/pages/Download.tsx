@@ -26,6 +26,7 @@ const PLATFORM_NAME: Record<Platform, string> = {
 /** Kurzbeschreibung je Paketart; unbekannte Arten bekommen keine. */
 const KIND_NOTE: Record<string, string> = {
   appimage: "AppImage für x86-64, läuft ohne Installation.",
+  deb: "Paket für Debian/Ubuntu (amd64).",
   nsis: "Installer für Windows (64 Bit).",
 };
 
@@ -104,14 +105,17 @@ export default function Download() {
           <p className="mt-2">
             Die App braucht kein Konto und meldet sich nicht beim Server. Ins Netz geht sie nur,
             wenn du den Marketplace öffnest, dich anmeldest oder ein Preset lädst, veröffentlichst
-            oder meldest.
+            oder meldest, oder wenn du den Update-Check einschaltest oder anstößt (dann ruft sie
+            nur <code className="text-stone-300">/downloads/releases.json</code> ab).
           </p>
         </div>
         <div>
           <h2 className="text-stone-200 italic">Updates</h2>
           <p className="mt-2">
-            Lumen sucht nicht selbst nach neuen Versionen. Neue Ausgaben erscheinen auf dieser
-            Seite.
+            Lumen sucht nur nach neuen Versionen, wenn du es in der App einschaltest (Abruf von{" "}
+            <code className="text-stone-300">/downloads/releases.json</code>) oder wenn du unter{" "}
+            <span className="text-stone-300">Hilfe › Nach Updates suchen …</span> selbst
+            nachsehen lässt. Neue Ausgaben erscheinen auf dieser Seite.
           </p>
         </div>
       </div>
@@ -196,6 +200,13 @@ function FileEntry({ file, suffix }: { file: ReleaseFile; suffix: string }) {
       <pre className="mt-1 overflow-x-auto bg-stone-950 border border-stone-800 px-3 py-2 text-xs text-stone-300">
         <code>{verifyCommand(file)}</code>
       </pre>
+
+      {file.kind === "deb" && (
+        <p className="mt-4 text-sm text-stone-400">
+          Installieren mit:{" "}
+          <code className="text-stone-300">sudo apt install ./{file.name}</code>
+        </p>
+      )}
 
       {file.kind === "appimage" && (
         <p className="mt-4 text-sm text-stone-400">

@@ -77,6 +77,8 @@ ui_strings! {
     MENU_HELP = "Hilfe";
     MENU_HELP_SHORTCUTS = "Tastenkürzel …";
     MENU_HELP_ABOUT = "Über Lumen";
+    MENU_HELP_ONBOARDING = "Einführung anzeigen";
+    MENU_HELP_CHECK_UPDATE = "Nach Updates suchen …";
 
     // ----- Befehlstitel (Befehlsbus, Hilfe-Dialog) -----
     // Befehle mit Menueeintrag tragen dessen Text (MENU_*) als Titel.
@@ -331,6 +333,13 @@ ui_strings! {
     // ----- Banner -----
     BANNER_DISMISS = "✕";
     BANNER_DISMISS_LABEL = "Meldung schließen";
+    /// Update-Hinweis (N10): „Lumen 1.2.0 ist verfügbar.“
+    UPDATE_AVAILABLE_PREFIX = "Lumen ";
+    UPDATE_AVAILABLE_SUFFIX = " ist verfügbar.";
+    UPDATE_DOWNLOAD = "Zur Download-Seite";
+    UPDATE_UP_TO_DATE = "Lumen ist aktuell.";
+    UPDATE_FAILED_PREFIX = "Prüfen fehlgeschlagen: ";
+    UPDATE_BROWSER_FAILED = "Der Browser konnte nicht geöffnet werden.";
     DECODING_RAW = "RAW wird dekodiert …";
     DECODING_IMAGE = "Bild wird geladen …";
     /// Wortgleich `lumen_raw::HE_UNSUPPORTED_MESSAGE`.
@@ -437,11 +446,36 @@ ui_strings! {
 
     // ----- Ueber Lumen -----
     ABOUT_TITLE = "Über Lumen";
+    // N10: Einfuehrung beim ersten Start (Spec „Onboarding“).
+    ONBOARDING_TITLE = "Willkommen bei Lumen";
+    ONBOARDING_PAGE_PREFIX = "Seite ";
+    ONBOARDING_PAGE_OF = " von ";
+    ONBOARDING_P1_HEADING = "Willkommen";
+    ONBOARDING_P1_WHAT = "Lumen entwickelt RAW-Fotos. Deine Originale bleiben unverändert: Bearbeitungen \
+        liegen im Katalog und in .lumen-Begleitdateien neben dem Foto.";
+    ONBOARDING_P1_CATALOG = "Der Katalog liegt hier:";
+    ONBOARDING_P2_HEADING = "Fotos hinzufügen";
+    ONBOARDING_P2_FOLDER_HINT = "Wähle einen Ordner mit Fotos. Lumen liest die Bilder dort, ohne sie zu verschieben.";
+    ONBOARDING_ADD_FOLDER = "Ordner hinzufügen …";
+    ONBOARDING_P2_CARD_HINT = "Eine Speicherkarte erkennt Lumen automatisch und bietet den Kamera-Import an. \
+        Der Import läuft im Hintergrund weiter, auch wenn du diese Einführung schließt.";
+    ONBOARDING_P3_HEADING = "Neue Versionen";
+    ONBOARDING_UPDATE_CHECK = "Beim Start nach neuen Versionen suchen";
+    ONBOARDING_P3_PRIVACY = "Dabei ruft Lumen eine Datei von lumen.mr-development.de ab. \
+        Es werden keine Daten über deine Fotos übertragen. Ohne Haken baut Lumen keine Verbindung auf.";
+    ONBOARDING_P3_HELP = "Die Tastenkürzel zeigt die Hilfe (?). Diese Einführung findest du unter Hilfe.";
+    ONBOARDING_NEXT = "Weiter";
+    ONBOARDING_BACK = "Zurück";
+    ONBOARDING_SKIP = "Überspringen";
+    ONBOARDING_FINISH = "Fertig";
     ABOUT_TAGLINE = "RAW-Entwickler für Linux und Windows";
     /// „Version 0.1.0“, danach die Version aus Cargo.toml.
     ABOUT_VERSION_PREFIX = "Version ";
     ABOUT_LICENSE = "Lizenz: AGPL-3.0-or-later mit Lumen-Plugin-Ausnahme";
-    ABOUT_LIBRAW = "RAW-Dekodierung: LibRaw (LGPL-2.1)";
+    ABOUT_LIBRAW = "LibRaw 0.22.3 (LGPL-2.1), statisch gelinkt.";
+    /// „Quellcode: <Repo> (Tag v<Version>)“ als Link, Version aus Cargo.toml.
+    ABOUT_SOURCE_PREFIX = "Quellcode: https://github.com/phash/lumen-light (Tag v";
+    ABOUT_SOURCE_SUFFIX = ")";
     ABOUT_FONTS = "Schriften: Noto Sans, Noto Sans Mono, Noto Sans Symbols und Noto Sans Symbols 2 \
         (SIL Open Font License 1.1, Lizenztext in OFL.txt)";
 

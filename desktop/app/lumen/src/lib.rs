@@ -50,6 +50,7 @@ pub mod strings;
 pub mod theme;
 pub mod thumb_jobs;
 pub mod ui;
+pub mod update_check;
 pub mod view;
 
 use std::sync::Arc;
@@ -169,6 +170,7 @@ pub fn run(args: cli::Args, env: lifecycle::StartEnv) -> eframe::Result {
                 net: Some(Box::new(net_bridge::LazyNet::new(
                     settings::NET_SERVER_DEFAULT,
                 ))),
+                browser: Some(Box::new(lumen_net::SystemBrowser)),
             };
             Ok(Box::new(LumenApp::new(cc, deps)))
         }),

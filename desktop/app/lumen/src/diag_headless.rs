@@ -460,6 +460,7 @@ fn messen(diag: &LibraryDiag, main_start: Instant) -> Result<LibraryDiagJson, St
         export: None,
         loupe_open: None,
         net: None,
+        browser: None,
     };
     let cc = off.creation_context();
     let app = LumenApp::new(&cc, deps);
@@ -528,6 +529,9 @@ fn cold_settings(phase: LibraryPhase) -> Result<Option<std::path::PathBuf>, Stri
     let path = crate::settings::Settings::default_path().ok_or("kein Konfigurationsordner")?;
     let mut s = crate::settings::Settings::default();
     s.library.filter.sort = lumen_core::library::filter::ImageSort::NameAsc;
+    // Phase `cold` hat echte Einstellungen: die Einfuehrung darf die
+    // Messung nicht ueberdecken (N10).
+    s.onboarding.done = true;
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
     }

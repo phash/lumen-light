@@ -36,6 +36,7 @@ pub fn test_id(k: BannerKind) -> &'static str {
         BannerKind::Settings => ids::EDITOR_SETTINGS_NOTICE,
         BannerKind::Suggestion => ids::PRESET_SUGGESTION,
         BannerKind::Conflict => ids::EDITOR_CONFLICT_NOTICE,
+        BannerKind::Update => ids::UPDATE_BANNER,
     }
 }
 

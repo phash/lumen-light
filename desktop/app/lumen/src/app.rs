@@ -58,7 +58,7 @@ use lumen_core::presets::{PresetBody, export_file_name, profile_state, validate_
 use lumen_core::profile_yaml::{ProfileFile, serialize_profile_yaml};
 use lumen_core::sched::CpuBudget;
 use lumen_core::suggest_preset::Genre;
-use lumen_net::NetEvent;
+use lumen_net::{BrowserOpener, NetEvent, NetRequest};
 
 use crate::autosave::{
     AutosaveQueue, Block, FingerprintOutcome, LoadInfo, QuitProgress, SaveStatus, WriteOrder,
@@ -279,6 +279,9 @@ pub struct AppDeps<R> {
     /// Netz des Marketplace (N9); `None` = kein Marketplace (Tests,
     /// Diagnose). Echt: `net_bridge::LazyNet`, Thread erst beim ersten Auftrag.
     pub net: Option<Box<dyn NetPort>>,
+    /// System-Browser fuer „Zur Download-Seite“ (N10 Task 5); `None` = der
+    /// Knopf meldet einen Fehler (Tests, Diagnose).
+    pub browser: Option<Box<dyn BrowserOpener>>,
 }
 
 impl<R> AppDeps<R> {
@@ -305,6 +308,7 @@ impl<R> AppDeps<R> {
             export: None,
             loupe_open: Some(Box::new(FakeLoupeOpen::default())),
             net: None,
+            browser: None,
         }
     }
 }
@@ -645,6 +649,12 @@ pub struct LumenApp<R: Renderer> {
     curve_view: Option<ToneCurve>,
     /// Hilfe-Dialog „Tastenkürzel“ offen.
     help_open: bool,
+    /// N10: Einfuehrung offen (Seite), `None` = zu.
+    onboarding: Option<crate::ui::onboarding::OnboardingState>,
+    /// Einfuehrung darf automatisch erscheinen (echte Nutzereinstellungen,
+    /// kein Diagnosemodus); einmal im ersten `logic()` ausgewertet.
+    onboarding_eligible: bool,
+    onboarding_checked: bool,
     /// Dialog „Über Lumen“ offen.
     about_open: bool,
     /// Der Blaetter-Befehl kommt von einer gehaltenen Taste (verzoegert
@@ -670,6 +680,11 @@ pub struct LumenApp<R: Renderer> {
     catalog: Option<Box<dyn CatalogPort>>,
     /// Netz des Marketplace (N9), `None` ohne Marketplace.
     net: Option<Box<dyn NetPort>>,
+    /// Update-Hinweis (N10 Task 5): Faelligkeit und Abruf unterwegs.
+    update: crate::update_check::UpdateCheck,
+    /// Version des gezeigten Hinweises „neue Version“ (fuer `dismissed`).
+    update_shown: Option<lumen_net::__semver::Version>,
+    browser: Option<Box<dyn BrowserOpener>>,
     /// Marketplace-Bereich (N9 Task 12).
     marketplace: MarketplaceState<egui::TextureHandle>,
     /// Bibliothek gegenueber dem Katalog.
@@ -1001,6 +1016,7 @@ impl<R: Renderer> LumenApp<R> {
         let ctx = cc.egui_ctx.clone();
         setup_context(&ctx);
         let drop_hint = drop_hint_from(cc);
+        let update_start = deps.clock.now();
         let wecker_ctx = ctx.clone();
         let waker: Waker = Arc::new(move || wecker_ctx.request_repaint());
         let loupe_open: Box<dyn LoupeOpenPort> = match deps.loupe_open {
@@ -1140,6 +1156,9 @@ impl<R: Renderer> LumenApp<R> {
             mask_list: None,
             curve_view: None,
             help_open: false,
+            onboarding: None,
+            onboarding_eligible: deps.settings_path.is_some() && deps.diag.is_none(),
+            onboarding_checked: false,
             about_open: false,
             nav_held: false,
             data_dir: deps.data_dir.clone(),
@@ -1152,6 +1171,9 @@ impl<R: Renderer> LumenApp<R> {
             diag_logic: None,
             catalog: deps.catalog,
             net: deps.net,
+            update: crate::update_check::UpdateCheck::new(update_start),
+            update_shown: None,
+            browser: deps.browser,
             marketplace: MarketplaceState::new(Previews::new(Some(mkt_waker))),
             library: LibraryState::new(),
             view,
@@ -1503,10 +1525,19 @@ impl<R: Renderer> LumenApp<R> {
                 angle_at_request_bits: self.state.straighten_angle.to_bits(),
             }),
             cmd::HELP_SHORTCUTS => {
+                self.onboarding = None;
                 self.about_open = false;
                 self.help_open = true;
             }
+            cmd::HELP_ONBOARDING => {
+                self.help_open = false;
+                self.about_open = false;
+                self.onboarding = Some(crate::ui::onboarding::OnboardingState::default());
+            }
+            cmd::HELP_CHECK_UPDATE => self.check_update_now(),
+            banner_cmd::UPDATE_DOWNLOAD => self.open_download_page(),
             cmd::HELP_ABOUT => {
+                self.onboarding = None;
                 self.help_open = false;
                 self.about_open = true;
             }
@@ -1617,6 +1648,9 @@ impl<R: Renderer> LumenApp<R> {
             self.close_library_dialog();
         } else if self.quit.dialog().is_some() {
             self.quit.cancel();
+        } else if self.onboarding.is_some() {
+            // Esc = Ueberspringen.
+            self.finish_onboarding();
         } else if self.help_open || self.about_open {
             self.help_open = false;
             self.about_open = false;
@@ -1663,7 +1697,8 @@ impl<R: Renderer> LumenApp<R> {
     /// Ein Dialog ausser Lupe und Vergleich ist offen (Sperrregel 2 fuer
     /// Tasten; Lupe und Vergleich haben eigene Tasten).
     pub fn dialog_open(&self) -> bool {
-        self.help_open
+        self.onboarding.is_some()
+            || self.help_open
             || self.about_open
             || self.quit.dialog().is_some()
             || matches!(self.library.phase(), CatalogPhase::Corrupt { .. })
@@ -2362,6 +2397,14 @@ impl<R: Renderer> LumenApp<R> {
         // `LoginState` davor geht an das Konto).
         let mut rest = Vec::with_capacity(events.len());
         for e in events {
+            // N10 Task 5: Update-Antworten gehoeren nicht dem Marketplace.
+            let e = match e {
+                NetEvent::Releases { request_id, result } => {
+                    self.on_releases(request_id, result);
+                    continue;
+                }
+                e => e,
+            };
             if matches!(e, NetEvent::LoginState { .. }) {
                 rest.push(e);
                 continue;
@@ -2393,6 +2436,133 @@ impl<R: Renderer> LumenApp<R> {
             ctx.request_repaint();
         } else if (self.marketplace.is_open() && self.marketplace.busy()) || self.publishing() {
             ctx.request_repaint_after(Duration::from_millis(50));
+        }
+    }
+
+    /// Update-Hinweis (N10 Task 5): automatischer Abruf, wenn faellig, und
+    /// Wecker fuer die Faelligkeit (`lumen-net` weckt nicht).
+    fn tick_update(&mut self, ctx: &egui::Context) {
+        if self.net.is_none() {
+            return;
+        }
+        let now = self.clock.now();
+        let utc = self.clock.utc_s();
+        if self.update.pending().is_some() {
+            ctx.request_repaint_after(Duration::from_millis(50));
+            return;
+        }
+        if self.update.due(&self.settings.update, now, utc) {
+            self.send_update_check(crate::update_check::Trigger::Auto);
+            ctx.request_repaint_after(Duration::from_millis(50));
+        } else if let Some(ms) = self.update.next_due_in(&self.settings.update, now, utc) {
+            // Hoechstens eine Stunde schlafen (Uhrspruenge).
+            ctx.request_repaint_after(Duration::from_millis(ms.clamp(1, 3_600_000)));
+        }
+    }
+
+    /// Sendet den Abruf; `last_check_at` zaehlt schon beim Senden (auch bei
+    /// Fehlern kein Wiederholen vor 24 h, auch bei manuellem Abruf).
+    fn send_update_check(&mut self, trigger: crate::update_check::Trigger) {
+        let Some(net) = self.net.as_deref_mut() else {
+            return;
+        };
+        let id = net.send(NetRequest::Releases);
+        self.update.begin(id, trigger);
+        let utc = self.clock.utc_s();
+        self.update_settings(|s| s.update.last_check_at = Some(utc));
+    }
+
+    /// „Hilfe → Nach Updates suchen …“: sofort, auch ohne Opt-in.
+    fn check_update_now(&mut self) {
+        self.send_update_check(crate::update_check::Trigger::Manual);
+    }
+
+    /// Antwort auf `NetRequest::Releases`.
+    fn on_releases(
+        &mut self,
+        request_id: u64,
+        result: Result<lumen_net::Releases, lumen_net::NetError>,
+    ) {
+        use crate::update_check::UpdateOutcome;
+        let Some(trigger) = self.update.take(request_id) else {
+            return;
+        };
+        let own = lumen_net::client_version!();
+        let outcome = self
+            .update
+            .on_result(trigger, &result, &own, &self.settings.update);
+        match outcome {
+            UpdateOutcome::Silent => {}
+            UpdateOutcome::Available(v) => {
+                let mut b = Banner::new(
+                    BannerKind::Update,
+                    format!(
+                        "{}{v}{}",
+                        strings::UPDATE_AVAILABLE_PREFIX,
+                        strings::UPDATE_AVAILABLE_SUFFIX
+                    ),
+                    true,
+                );
+                b.actions.push(BannerAction {
+                    label: strings::UPDATE_DOWNLOAD,
+                    command: banner_cmd::UPDATE_DOWNLOAD,
+                    test_id: ids::UPDATE_BANNER_DOWNLOAD,
+                });
+                self.update_shown = Some(v);
+                self.set_banner(b);
+            }
+            UpdateOutcome::UpToDate => {
+                self.update_shown = None;
+                self.set_banner(Banner::new(
+                    BannerKind::Update,
+                    strings::UPDATE_UP_TO_DATE,
+                    true,
+                ));
+            }
+            UpdateOutcome::Failed(why) => {
+                self.update_shown = None;
+                self.set_banner(Banner::new(
+                    BannerKind::Update,
+                    format!("{}{why}", strings::UPDATE_FAILED_PREFIX),
+                    true,
+                ));
+            }
+        }
+    }
+
+    /// Quellcode-Link in „Über Lumen“: Tag-URL ueber den Browser-Port; ohne
+    /// Opener oder bei Fehler derselbe Hinweis wie beim Download-Knopf.
+    fn open_source_page(&mut self) {
+        let url = about::source_url();
+        let ok = self
+            .browser
+            .as_deref()
+            .is_some_and(|b| b.open(&url).is_ok());
+        if !ok {
+            self.set_banner(Banner::new(
+                BannerKind::Update,
+                strings::UPDATE_BROWSER_FAILED,
+                true,
+            ));
+        }
+    }
+
+    /// „Zur Download-Seite“: `<Server>/download` im System-Browser.
+    fn open_download_page(&mut self) {
+        let env = std::env::var(crate::settings::NET_SERVER_ENV).ok();
+        let server = self.settings.net.effective_server(env.as_deref());
+        let url = format!("{}/download", server.trim_end_matches('/'));
+        let ok = self
+            .browser
+            .as_deref()
+            .is_some_and(|b| b.open(&url).is_ok());
+        if !ok {
+            self.set_banner(Banner::new(
+                BannerKind::Update,
+                strings::UPDATE_BROWSER_FAILED,
+                true,
+            ));
+            self.update_shown = None;
         }
     }
 
@@ -3198,6 +3368,11 @@ impl<R: Renderer> LumenApp<R> {
         &mut self.library
     }
 
+    /// Einfuehrung (N10) ist offen.
+    pub fn onboarding_open(&self) -> bool {
+        self.onboarding.is_some()
+    }
+
     pub fn help_open(&self) -> bool {
         self.help_open
     }
@@ -3499,6 +3674,13 @@ impl<R: Renderer> LumenApp<R> {
     /// Schliesst ein Banner (nur schliessbare).
     pub fn dismiss_banner(&mut self, kind: BannerKind) {
         let war = self.banners.iter().any(|b| b.kind == kind && b.closable);
+        if war
+            && kind == BannerKind::Update
+            && let Some(v) = self.update_shown.take()
+        {
+            // Diese Version meldet der automatische Check nicht mehr.
+            self.update_settings(|s| s.update.dismissed = Some(v.to_string()));
+        }
         self.banners.retain(|b| b.kind != kind || !b.closable);
         if war && kind == BannerKind::CatalogWrite {
             self.restore_displaced_error();
@@ -4656,6 +4838,13 @@ impl<R: Renderer> LumenApp<R> {
             self.on_device_lost(ctx, &grund);
         }
         self.on_close_request(ctx, now);
+        if !self.onboarding_checked {
+            // Einmal: erster Start mit echten Nutzereinstellungen.
+            self.onboarding_checked = true;
+            if self.onboarding_eligible && !self.settings.onboarding.done {
+                self.onboarding = Some(crate::ui::onboarding::OnboardingState::default());
+            }
+        }
         if self.lost.is_some() {
             // Keine GPU-Arbeit mehr; Schliessen geht weiter.
             while let Some(r) = self.io.try_recv() {
@@ -4678,6 +4867,7 @@ impl<R: Renderer> LumenApp<R> {
         self.events.tick(now);
         self.poll_catalog(ctx, now);
         self.tick_marketplace(ctx);
+        self.tick_update(ctx);
         self.run_preset_actions();
         self.run_batch_actions(now);
         self.tick_batch(now);
@@ -6284,6 +6474,7 @@ impl<R: Renderer> LumenApp<R> {
         }
         self.help_open = false;
         self.about_open = false;
+        self.onboarding = None;
         self.write_all_now();
         if let Err(e) = self.settings_writer.flush_now() {
             eprintln!("{}{e}", strings::SETTINGS_WRITE_FAILED_PREFIX);
@@ -8583,9 +8774,16 @@ impl<R: Renderer> LumenApp<R> {
                 self.help_open = false;
             }
         }
-        if self.about_open && about::show(ui.ctx()) {
-            self.about_open = false;
+        if self.about_open {
+            let a = about::show(ui.ctx());
+            if a.open_source {
+                self.open_source_page();
+            }
+            if a.close {
+                self.about_open = false;
+            }
         }
+        self.draw_onboarding(ui.ctx());
         if let CatalogPhase::Corrupt { backup } = self.library.phase() {
             let backup = backup.clone();
             if let Some(a) = pages::corrupt_dialog(ui.ctx(), backup.as_deref()) {
@@ -8595,6 +8793,41 @@ impl<R: Renderer> LumenApp<R> {
         self.draw_export_dialogs(ui.ctx());
         self.draw_preset_dialog(ui.ctx());
         self.draw_batch_dialog(ui.ctx());
+    }
+
+    /// Einfuehrung (N10): zeichnen und die Aktion des Frames ausfuehren.
+    fn draw_onboarding(&mut self, ctx: &egui::Context) {
+        use crate::ui::onboarding::{self as onb, OnboardingOutput as O};
+        let Some(mut st) = self.onboarding else {
+            return;
+        };
+        let katalog = self.data_dir.as_ref().map_or_else(
+            || PathBuf::from("catalog.sqlite"),
+            |d| d.join("catalog.sqlite"),
+        );
+        let check = self.settings.update.check.unwrap_or(false);
+        match onb::show(ctx, &st, &katalog.display().to_string(), check) {
+            O::None => {}
+            O::Next => st.page = (st.page + 1).min(onb::PAGES - 1),
+            O::Back => st.page = st.page.saturating_sub(1),
+            O::Skip | O::Finish => {
+                self.finish_onboarding();
+                return;
+            }
+            O::AddFolder => {
+                let _ = self.dispatch(cmd::IMPORT_ADD_FOLDER);
+            }
+            O::SetUpdate(an) => self.update_settings(|s| s.update.check = Some(an)),
+        }
+        if self.onboarding.is_some() {
+            self.onboarding = Some(st);
+        }
+    }
+
+    /// Einfuehrung schliessen und `[onboarding] done = true` merken.
+    fn finish_onboarding(&mut self) {
+        self.onboarding = None;
+        self.update_settings(|s| s.onboarding.done = true);
     }
 
     /// Export (N8): Dialog, Liste `export-errors`, Rueckfrage beim Beenden.
@@ -8689,7 +8922,11 @@ impl<R: Renderer> LumenApp<R> {
         let einstellungen = self.settings.library.clone();
         let offen = matches!(self.library.phase(), CatalogPhase::Open);
         let fenster_w = ui.ctx().content_rect().width();
-        let notiz = self.library_notice.clone();
+        // Hinweis der Bibliothek vor dem Update-Hinweis (je ein Banner unten).
+        let notiz = self
+            .library_notice
+            .clone()
+            .or_else(|| self.banner(BannerKind::Update).cloned());
         let mut notiz_aus = banners::BannerOutput::default();
         let mut toast_flaeche = None;
         let export_laufend: Vec<crate::export_worker::ExportProgress> =
@@ -8891,8 +9128,15 @@ impl<R: Renderer> LumenApp<R> {
         if let Some(f) = toast_flaeche {
             self.draw_batch_toast(ui, f);
         }
-        if notiz_aus.dismiss.is_some() {
-            self.library_notice = None;
+        if let Some(k) = notiz_aus.dismiss {
+            if k == BannerKind::Update {
+                self.dismiss_banner(k);
+            } else {
+                self.library_notice = None;
+            }
+        }
+        if let Some(c) = notiz_aus.command {
+            self.dispatch(c);
         }
         // Fokuswunsch (Entfernen, Abbrechen): bis das Ziel ihn hat.
         if let Some(t) = self.library.take_focus_try() {

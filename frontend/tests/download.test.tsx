@@ -80,6 +80,45 @@ describe("parseReleases", () => {
   });
 });
 
+describe("Download deb", () => {
+  it("zeigt Hinweis und Installationsbefehl fuer das deb-Paket", async () => {
+    const deb = {
+      platform: "linux",
+      kind: "deb",
+      name: "lumen_0.1.0_amd64.deb",
+      size: 70_000_000,
+      sha256: "b".repeat(64),
+    };
+    mockFetch(
+      new Response(JSON.stringify({ ...VALID, files: [VALID.files[0], deb, VALID.files[1]] }), {
+        status: 200,
+      }),
+    );
+    renderPage();
+    const linux = await screen.findByTestId("download-platform-linux");
+    expect(within(linux).getByText("Paket für Debian/Ubuntu (amd64).")).toBeTruthy();
+    expect(within(linux).getByText("sudo apt install ./lumen_0.1.0_amd64.deb")).toBeTruthy();
+    expect(within(linux).getByText(/Installieren mit:/)).toBeTruthy();
+  });
+
+  it("nennt den Update-Check als Fall mit Netz und als Opt-in", async () => {
+    mockFetch(new Response(JSON.stringify(VALID), { status: 200 }));
+    renderPage();
+    await screen.findByTestId("download-version");
+    const text = document.body.textContent ?? "";
+    expect(text).toMatch(/Update-Check/);
+    expect(text).toMatch(/\/downloads\/releases\.json/);
+  });
+
+  it("nennt im Kasten Updates die manuelle Suche im Hilfe-Menue", async () => {
+    mockFetch(new Response(JSON.stringify(VALID), { status: 200 }));
+    renderPage();
+    await screen.findByTestId("download-version");
+    const kasten = screen.getByRole("heading", { name: "Updates" }).parentElement;
+    expect(kasten?.textContent).toMatch(/Hilfe › Nach Updates suchen …/);
+  });
+});
+
 describe("Download-Seite", () => {
   it("ohne releases.json zeigt Noch keine Version verfuegbar. (404)", async () => {
     const fetchFn = mockFetch(new Response("not found", { status: 404 }));

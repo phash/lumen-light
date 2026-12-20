@@ -1,0 +1,14 @@
+Package: lumen
+Version: @VERSION@
+Architecture: amd64
+Maintainer: Manuel Rödig <lumen@mr-development.de>
+Installed-Size: @INSTALLED_SIZE@
+Depends: @DEPENDS@
+Recommends: xdg-desktop-portal | zenity, xdg-utils
+Section: graphics
+Priority: optional
+Homepage: https://lumen.mr-development.de
+Description: RAW-Entwickler: Fotos entwickeln und verwalten
+ Lumen entwickelt RAW-Fotos auf der GPU und verwaltet sie in einem lokalen
+ Katalog (Bibliothek, Lupe, Vergleich, Presets, Export). Der Quellcode steht
+ unter https://github.com/phash/lumen-light (AGPL-3.0-or-later).

@@ -1,7 +1,7 @@
 # Lumen · light
 
 RAW-Entwickler (Lightroom-Alternative) als native Desktop-App (Rust, `desktop/`). Der Server
-(FastAPI + React 19, Keycloak, Postgres, Redis; Selfhost auf IONOS-VPS, privat) betreibt seit N9 nur noch
+(FastAPI + React 19, Keycloak, Postgres, Redis; Selfhost auf IONOS-VPS) betreibt seit N9 nur noch
 den Preset-Marketplace und die App-Download-Seite. Web-Editor, Web-Bibliothek, Upload, Garage-S3 und
 Feedback sind mit N9 entfernt.
 
@@ -164,7 +164,8 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
 - **Korpus auf testbox = `/srv/tbdata/archive/work/lumen-raw-samples`** (F4, USB-Platte `nofail`):
   `tests-fixtures/raw-samples` ist dort ein Symlink, `ci.sh` setzt auf testbox `LUMEN_CORPUS_DIR`, das
   Fetch-Skript bricht ab, wenn `/srv/tbdata` nicht gemountet ist. **Jeder rsync nach testbox mit
-  `--exclude tests-fixtures/raw-samples`** (und `--exclude desktop/.win-test/share`), sonst ersetzt
+  `--exclude tests-fixtures/raw-samples`** (und `--exclude desktop/.win-test/share`, seit N10
+  `--exclude desktop/.win-test-install/share --exclude /dist`), sonst ersetzt
   `--delete` den Symlink durch die lokale Kopie. Ausserdem `--exclude .pindex --exclude .mcp.json
   --exclude .claude/settings.local.json`, sonst loescht `--delete` den pindex-Index von testbox.
   `~/work/lumen/tests-fixtures/raw-samples` auf testbox ist ein echtes Verzeichnis mit fremden Dateien
@@ -448,6 +449,38 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   und E2E; NVIDIA stuerzt beim Vulkan-Teardown nach bestandenen Tests ab (R14: Binary gruen, wenn alle Tests ok);
   Windows-VM, Gates und voller `ci.sh` bleiben auf testbox. Plan + Ledger `docs/superpowers/plans/2026-12-18-n9-marketplace.md`,
   `...-n9-ledger.md`, Spec `docs/superpowers/specs/2026-12-18-n9-marketplace-net-design.md`.
+- **Paketierung (N10)**: `desktop/scripts/release.sh build [--skip-windows]` (testbox, tb-run, `LUMEN_LIBOMP_DIR`
+  gesetzt) baut aus einem sauberen Commit auf `origin/main` (`RELEASE_ALLOW_BRANCH=1` baut trotzdem und schreibt
+  `PARTIAL`, das `publish` ablehnt) nach `dist/release-<v>/`: `Lumen-<v>-x86_64.AppImage`, `lumen_<v>_amd64.deb`,
+  `Lumen-<v>-setup.exe`, `releases.json` (geprueft von `frontend/scripts/check-releases.mjs` mit dem Parser der
+  Download-Seite), `SHA256SUMS`, `PKGBUILD` (`lumen-bin`, aus `desktop/packaging/aur/PKGBUILD.in`), `COMMIT`.
+  `release.sh publish <v>` nur mit Manuels Go je Version (Tag `v<v>` + Push, Pakete per `.part` und `mv -n`, nie
+  ueberschreiben, `releases.json` zuletzt per `mv -f`, danach Abruf ueber `/downloads/`). Einzige Versionsquelle
+  `version` in `desktop/app/lumen/Cargo.toml`. **Linux** (`release-linux.sh`): Container `ubuntu:22.04` (Digest in
+  `desktop/packaging/linux/Dockerfile`, Image `lumen-release-linux:1.100.0`), Cargo-Ziel im Docker-Volume
+  **`lumen-release-target`** (bleibt, nicht loeschen), glibc-Grenze 2.35 (Abbruch bei `GLIBC_2.36`+), `.deb` ohne
+  Maintainer-Skripte, `Depends` = `dpkg-shlibdeps` + `libvulkan1` + `libxkbcommon0` (dlopen), AppImage mit gepinnter
+  Typ-2-Laufzeit, buendelt nur `libgomp.so.1`. Pakete entstehen im Container unter `/work/pkg` und kommen erst nach
+  allen Pruefungen per `mv -n` nach draussen. **Windows** (`release-windows.sh <out> [--vm-share <dir>]`):
+  `cargo xwin` mit CFG nach `~/work/lumen-release-target-win`, NSIS `desktop/packaging/windows/lumen.nsi` (pro
+  Benutzer, `%LOCALAPPDATA%\Programs\Lumen`, HKCU-Uninstall, Laufpruefung per Schreib-Oeffnen der exe, Uninstall
+  fasst `%LOCALAPPDATA%\Lumen` nie an). **CRT-Ruling**: VC-Laufzeit app-lokal (`vcruntime140.dll`,
+  `vcruntime140_1.dll`, `msvcp140.dll` aus conda `vc14_runtime` 14.52, SHA-256 gepinnt, Cache
+  `~/work/lumen-release-cache`), nicht `+crt-static`: **crt-static + control-flow-guard stuerzt unter cargo-xwin
+  mit `0xC0000409` ab** (ntdll Fail-Fast, auch Hallo-Welt). Gemeinsame Funktionen (`release_version`,
+  `write_desktop_entry`, `write_licenses` mit `cargo about` 0.9.3, `win_*`) in `release-common.sh`; Tests
+  `release-common-test.sh`, `release-test.sh` (Gate `ops`). Icons `desktop/packaging/icons/` (`make-icons.sh`,
+  eingecheckt), Fenster-Icon + Windows-Ressource (`winresource`). **Installationstests**: Linux
+  `desktop/scripts/n10-install-test.sh deb|appimage <datei-oder-url>` bzw. `pkgbuild <PKGBUILD> [lokales .deb]`
+  (`N10_RAW_DIR=<Korpus>` = voller Katalog-Selbsttest, sonst nur `katalog_anlegen`; `N10_MAKEPKG_INSTALL=0` = nur
+  `makepkg -f`); Windows Setup + `VERSION.txt` nach `desktop/.win-test-install/share/` (`release-windows.sh
+  --vm-share`), dann `tb-win run lumen-n10-install ~/work/<P>/desktop/.win-test-install --until install-result.txt
+  --timeout 30`. App-Seite N10: Onboarding-Dialog beim ersten Start (`[onboarding] done`, `builtin.help.onboarding`,
+  nie in Diagnose/Selbsttest/Bench), Update-Hinweis Opt-in (`[update] check`, hoechstens alle 24 h, fruehestens 10 s
+  nach Start, `GET <server>/downloads/releases.json`, Rust-Parser `lumen_net::releases` gegen
+  `schemas/fixtures/releases/`), `builtin.help.check_update`. Plan + Ledger
+  `docs/superpowers/plans/2026-12-20-n10-packaging.md`, `...-n10-ledger.md`, Spec
+  `docs/superpowers/specs/2026-12-19-n10-packaging-design.md` (Nachtrag „Umsetzung“).
 - **Begleitdatei `.lumen`** (`lumen-sidecar`): `<exakter Dateiname>.lumen` neben dem Foto (z. B.
   `DSC_0001.NEF.lumen`), nie `.xmp`. Inhalt = `lumenSidecar: 1`, `writer`, `savedAt`, `image` (`path`, `fileName`,
   `size`, SHA-256-`fingerprint`), `editState` (Web-Edit-State); Schema `schemas/lumen-sidecar.schema.json` (Repo-Wurzel, Builder-Ruling 1,
@@ -623,7 +656,8 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   Rechte-Tests sind `#[cfg(unix)]` mit gezaehltem `SKIP <name> (Windows)`; `windows-skips.expected` wird
   aus den Quellen erzeugt, `install.bat` scheitert bei jeder Abweichung.
 - **testbox-Voraussetzungen**: `libclang-common-21-dev`, `clang-21`/`lld-21`/`llvm-21`, `cargo-xwin`,
-  Target `x86_64-pc-windows-msvc`, User in `render`/`video` (sonst faellt wgpu still auf lavapipe
+  Target `x86_64-pc-windows-msvc`, N10: `nsis`, `desktop-file-utils`, `librsvg2-bin`, `python3-pil`, `cargo-about`
+  0.9.3 (`--features cli`), User in `render`/`video` (sonst faellt wgpu still auf lavapipe
   zurueck), pnpm in `~/.local/bin`. Nach `usermod` erbt der laufende tb-ci-Dienst die Gruppen nicht:
   `grep Groups /proc/$(systemctl --user show -p MainPID --value tb-ci)/status` muss 44 und 991 zeigen,
   sonst bei leerer testbox `sudo systemd-run --on-active=2 systemctl restart user@1000.service`.
@@ -771,7 +805,8 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   doppelt wieder eingefuegt.
 - **`git add -A` erfasst `.pindex/`**, solange die `.gitignore`-Zeile nicht committet ist; rsync mit `--exclude .pindex`.
 - **GitGuardian** meldet die Wegwerf-Passwoerter in `deployment/tests/test-db-roles.sh` (False Positive).
-- **Repo-Setup**: `gh repo create lumen-light --private --source . --push --description "..."` macht Init+Push in einem Schritt.
+- **Repo ist öffentlich** (`phash/lumen-light`, Manuel 2026-12-20): es ist das Quellcode-Angebot der AGPL fuer die
+  ausgelieferten Pakete (Tag `v<version>` je Release). Keine Geheimnisse committen.
 
 ### Lokales Stack-Hochfahren
 
@@ -809,14 +844,25 @@ die Playwright-E2E des Webs nicht.
 
 - **Phase N (Desktop, Rust)**: je Meilenstein Status, Branch und offene Entscheidungen; Messwerte und Verlauf stehen
   im jeweiligen Ledger `docs/superpowers/plans/<datum>-n<x>-ledger.md`, Technik im Abschnitt „Desktop“ oben.
+  - **N10** Paketierung (AppImage, `.deb`, NSIS-Setup, PKGBUILD `lumen-bin`, `release.sh build|publish`), Onboarding,
+    Update-Hinweis (Opt-in), Fenster-Icon, Download-Seite mit `.deb`: Umsetzung fertig 2026-12-20 (Plan Tasks 1–13),
+    Branch `feat/n10-packaging`, nicht gepusht, Publish offen. Release-Lauf auf testbox gruen (PARTIAL, Branch),
+    `n10-install-test.sh` deb/appimage (testbox) und appimage/pkgbuild (CachyTop, `makepkg -f`) gruen, Windows-VM
+    `GESAMT FAILED=0`, `build-windows.sh` nach Umbau gruen (190 Testbinaries), voller `ci.sh` 2026-12-20 rot nur bei
+    `sharpness_ms` 205,75 (Ursache nicht belegt; beim Start war ein fremder Slot aktiv), Wiederholung auf ruhiger
+    testbox gruen (145,95, Marge klein).
+    Ledger `2026-12-20-n10-ledger.md`.
+    Offen bei Manuel: Maintainer-Adresse `lumen@mr-development.de`; CRT app-lokal statt crt-static bestaetigen;
+    Mitliefern der conda-vcruntime samt Lizenz; kein Beleg ohne System-vcruntime (VM hat eine); apt-Reste auf testbox
+    (`xdg-utils` + ~47 Recommends); PKGBUILD-Installation per pacman; Publish 0.1.0 (Task 14) nur mit Go.
   - **N9** Marketplace in der App (`lumen-net`, Login/Schluesselbund, Bereich Marketplace, Veroeffentlichen, Katalog-
     Migration 003) + Server-Umbau (nur Marketplace und App-Download, Migration `017_desktop_split`, Web ohne Editor/
     Bibliothek/Upload/Garage/Feedback, `schemas/` an der Repo-Wurzel): Umsetzung fertig 2026-12-19 (Plan Tasks 0–15),
-    Branch `feat/n9-marketplace`, nicht gepusht. E2E (`n9-e2e.sh`) gruen, Windows-VM `GESAMT FAILED=0` (185 Testbinaries), voller `ci.sh` 2026-12-19 gruen bis auf Katalog-Gate unter fremder Last, Wiederholung auf ruhiger testbox gruen. Ledger
+    gemergt (#93) und deployt 2026-12-19. E2E (`n9-e2e.sh`) gruen, Windows-VM `GESAMT FAILED=0` (185 Testbinaries), voller `ci.sh` 2026-12-19 gruen bis auf Katalog-Gate unter fremder Last, Wiederholung auf ruhiger testbox gruen. Ledger
     `2026-12-18-n9-ledger.md`.
     Offen bei Manuel: ring ohne Post-Quanten-Schluesseltausch; serde_json-Pin 1.0.157/curve25519-dalek 5.1.0 (advisories);
     Runbook-Schritt Redis-Volume entfernen; `minClientVersion` clientseitig nicht erzwungen (R17); Dev-Kataloge
-    `user_version` 3 vor `11ced26` loeschen (R16); Prod-Deploy (Migration 017 nicht umkehrbar); Abnahme.
+    `user_version` 3 vor `11ced26` loeschen (R16); Abnahme.
   - **N7** Lupe, Vergleich, 1:1-Zoom, Schaerfe-Overlay, Tasten mit Scope, lokale Presets + 20 Defaults, YAML,
     Batch-Apply mit Rueckgaengig: Umsetzung fertig 2026-12-16 (Plan Tasks 0–18), Branch `feat/desktop-n7`, nicht
     gepusht. Voller `ci.sh` 2026-12-16 gruen (Wiederholung auf ruhiger testbox), Windows-VM `GESAMT FAILED=0`;

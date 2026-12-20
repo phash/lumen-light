@@ -348,3 +348,69 @@ fn net_server_standard_datei_und_umgebung() {
         "https://example.test"
     );
 }
+
+/// N10: `[update]` und `[onboarding]` laufen rund, Standard wird nicht geschrieben.
+#[test]
+fn update_und_onboarding_rundlauf() {
+    let dir = TempDir::new("settings-n10");
+    let p = dir.join("settings.toml");
+    std::fs::write(
+        &p,
+        "[update]\ncheck = true\nlast_check_at = 1800000000\ndismissed = \"0.2.0\"\n\n[onboarding]\ndone = true\n",
+    )
+    .unwrap();
+    let (s, w) = Settings::load(Some(&p));
+    assert_eq!(w, None);
+    assert_eq!(s.update.check, Some(true));
+    assert_eq!(s.update.last_check_at, Some(1_800_000_000));
+    assert_eq!(s.update.dismissed.as_deref(), Some("0.2.0"));
+    assert!(s.onboarding.done);
+    let text = s.to_toml();
+    assert!(text.contains("[update]") && text.contains("[onboarding]"));
+    std::fs::write(&p, &text).unwrap();
+    let (s2, w2) = Settings::load(Some(&p));
+    assert_eq!(w2, None);
+    assert_eq!(s2, s);
+}
+
+#[test]
+fn update_und_onboarding_standard_nicht_geschrieben() {
+    let (s, _) = Settings::load(None);
+    assert_eq!(s.update.check, None);
+    assert!(!s.onboarding.done);
+    let text = s.to_toml();
+    assert!(!text.contains("[update]"), "{text}");
+    assert!(!text.contains("[onboarding]"), "{text}");
+}
+
+#[test]
+fn update_falscher_typ_warnt_und_nimmt_standard() {
+    let dir = TempDir::new("settings-n10-typ");
+    let p = dir.join("settings.toml");
+    std::fs::write(&p, "[update]\ncheck = \"ja\"\n").unwrap();
+    let (s, w) = Settings::load(Some(&p));
+    assert!(w.is_some(), "Warnung erwartet");
+    assert_eq!(s, Settings::default());
+    std::fs::write(&p, "[onboarding]\ndone = 1\n").unwrap();
+    let (s, w) = Settings::load(Some(&p));
+    assert!(w.is_some());
+    assert_eq!(s, Settings::default());
+}
+
+#[test]
+fn update_und_onboarding_unbekannte_schluessel_bleiben() {
+    let dir = TempDir::new("settings-n10-extra");
+    let p = dir.join("settings.toml");
+    std::fs::write(
+        &p,
+        "[update]\ncheck = false\nzukunft = 7\n\n[onboarding]\nseite = 2\n",
+    )
+    .unwrap();
+    let (s, w) = Settings::load(Some(&p));
+    assert_eq!(w, None);
+    assert_eq!(s.update.check, Some(false));
+    let text = s.to_toml();
+    assert!(text.contains("zukunft = 7"), "{text}");
+    assert!(text.contains("seite = 2"), "{text}");
+    assert!(text.contains("check = false"), "{text}");
+}

@@ -523,7 +523,10 @@ fn sektion_zustand_gespeichert() {
     let d = TempDir::new("sb-sektion-gespeichert");
     let pfad = d.join("settings.toml");
     let p = pfad.clone();
-    let mut t = app_mit(move |deps| deps.settings_path = Some(p));
+    let mut t = app_mit(move |deps| {
+        common::onboarding_fertig(&p);
+        deps.settings_path = Some(p)
+    });
     t.klick_id(ids::SECTION_LIGHT_TOGGLE);
     assert_eq!(
         t.h.state().settings.sections.get("builtin.light"),
@@ -533,7 +536,10 @@ fn sektion_zustand_gespeichert() {
     t.app().settings_writer.flush_now().unwrap();
     drop(t);
     let p = pfad.clone();
-    let mut t = app_mit(move |deps| deps.settings_path = Some(p));
+    let mut t = app_mit(move |deps| {
+        common::onboarding_fertig(&p);
+        deps.settings_path = Some(p)
+    });
     t.step();
     assert!(
         !t.da(&ids::slider(AdjustmentKey::Exposure)),
@@ -821,7 +827,10 @@ fn lokal_panel_nur_mit_auswahl() {
     let pfad = d.join("settings.toml");
     jpeg(&d.join("a.jpg"));
     let p = pfad.clone();
-    let mut t = app_mit(move |deps| deps.settings_path = Some(p));
+    let mut t = app_mit(move |deps| {
+        common::onboarding_fertig(&p);
+        deps.settings_path = Some(p)
+    });
     t.app().open(d.join("a.jpg"));
     t.warte("bearbeitbar", |a| a.stage() == Stage::Editable);
     t.warte("erster Render", |a| a.image_rect().is_some());
@@ -1269,7 +1278,10 @@ fn sektionen_auf_zu_gespeichert() {
     let d = TempDir::new("sb-n4-sektionen");
     let pfad = d.join("settings.toml");
     let p = pfad.clone();
-    let mut t = app_mit(move |deps| deps.settings_path = Some(p));
+    let mut t = app_mit(move |deps| {
+        common::onboarding_fertig(&p);
+        deps.settings_path = Some(p)
+    });
     t.step();
     // Standard zu.
     assert!(t.da(ids::GEOMETRY_SECTION_TOGGLE));
@@ -1297,7 +1309,10 @@ fn sektionen_auf_zu_gespeichert() {
     assert!(text.contains("\"builtin.geometry\" = true"), "{text}");
     assert!(text.contains("\"builtin.lens\" = true"), "{text}");
     let p = pfad.clone();
-    let mut t = app_mit(move |deps| deps.settings_path = Some(p));
+    let mut t = app_mit(move |deps| {
+        common::onboarding_fertig(&p);
+        deps.settings_path = Some(p)
+    });
     t.step();
     assert!(t.da(ids::STRAIGHTEN_SLIDER), "gespeichert offen");
     assert!(t.da(ids::LENS_DISTORTION_SLIDER));

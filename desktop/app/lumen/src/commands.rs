@@ -185,7 +185,7 @@ impl CommandBus {
     pub fn builtin() -> Self {
         use CommandContext::{Editor, Global};
         // (id, Titel, Menue, Kontext, braucht Bild, braucht bearbeitbares Bild)
-        let tabelle: [Zeile; 50] = [
+        let tabelle: [Zeile; 53] = [
             (
                 cmd::FILE_OPEN,
                 strings::MENU_FILE_OPEN,
@@ -328,6 +328,22 @@ impl CommandBus {
             (
                 cmd::HELP_SHORTCUTS,
                 strings::MENU_HELP_SHORTCUTS,
+                Some(strings::MENU_HELP),
+                Global,
+                false,
+                false,
+            ),
+            (
+                cmd::HELP_ONBOARDING,
+                strings::MENU_HELP_ONBOARDING,
+                Some(strings::MENU_HELP),
+                Global,
+                false,
+                false,
+            ),
+            (
+                cmd::HELP_CHECK_UPDATE,
+                strings::MENU_HELP_CHECK_UPDATE,
                 Some(strings::MENU_HELP),
                 Global,
                 false,
@@ -587,6 +603,15 @@ impl CommandBus {
                 Editor,
                 true,
                 true,
+            ),
+            // N10 Task 5: Knopf im Update-Hinweis (auch in der Bibliothek).
+            (
+                banner_cmd::UPDATE_DOWNLOAD,
+                strings::UPDATE_DOWNLOAD,
+                None,
+                Global,
+                false,
+                false,
             ),
             // N7 Task 13: YAML-Import (auch Bibliothek, mit Katalog) und
             // -Export des geladenen Presets.

@@ -18,6 +18,7 @@ pub mod ids;
 pub mod library_compare;
 pub mod mask_list;
 pub mod menubar;
+pub mod onboarding;
 pub mod overlay;
 pub mod panels;
 pub mod preset_dialog;
