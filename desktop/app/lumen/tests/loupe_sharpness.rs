@@ -301,7 +301,10 @@ fn neustart_aus() {
     let dir = TempDir::new("schaerfe-neustart");
     let pfad = dir.join("settings.toml");
     let aufbau = |p: std::path::PathBuf| Aufbau {
-        deps: Box::new(move |d| d.settings_path = Some(p)),
+        deps: Box::new(move |d| {
+            common::onboarding_fertig(&p);
+            d.settings_path = Some(p)
+        }),
         ..Aufbau::default()
     };
     let mut t = lupe_mit(3, aufbau(pfad.clone()));

@@ -645,6 +645,12 @@ pub struct LumenApp<R: Renderer> {
     curve_view: Option<ToneCurve>,
     /// Hilfe-Dialog „Tastenkürzel“ offen.
     help_open: bool,
+    /// N10: Einfuehrung offen (Seite), `None` = zu.
+    onboarding: Option<crate::ui::onboarding::OnboardingState>,
+    /// Einfuehrung darf automatisch erscheinen (echte Nutzereinstellungen,
+    /// kein Diagnosemodus); einmal im ersten `logic()` ausgewertet.
+    onboarding_eligible: bool,
+    onboarding_checked: bool,
     /// Dialog „Über Lumen“ offen.
     about_open: bool,
     /// Der Blaetter-Befehl kommt von einer gehaltenen Taste (verzoegert
@@ -1140,6 +1146,9 @@ impl<R: Renderer> LumenApp<R> {
             mask_list: None,
             curve_view: None,
             help_open: false,
+            onboarding: None,
+            onboarding_eligible: deps.settings_path.is_some() && deps.diag.is_none(),
+            onboarding_checked: false,
             about_open: false,
             nav_held: false,
             data_dir: deps.data_dir.clone(),
@@ -1503,10 +1512,17 @@ impl<R: Renderer> LumenApp<R> {
                 angle_at_request_bits: self.state.straighten_angle.to_bits(),
             }),
             cmd::HELP_SHORTCUTS => {
+                self.onboarding = None;
                 self.about_open = false;
                 self.help_open = true;
             }
+            cmd::HELP_ONBOARDING => {
+                self.help_open = false;
+                self.about_open = false;
+                self.onboarding = Some(crate::ui::onboarding::OnboardingState::default());
+            }
             cmd::HELP_ABOUT => {
+                self.onboarding = None;
                 self.help_open = false;
                 self.about_open = true;
             }
@@ -1617,6 +1633,9 @@ impl<R: Renderer> LumenApp<R> {
             self.close_library_dialog();
         } else if self.quit.dialog().is_some() {
             self.quit.cancel();
+        } else if self.onboarding.is_some() {
+            // Esc = Ueberspringen.
+            self.finish_onboarding();
         } else if self.help_open || self.about_open {
             self.help_open = false;
             self.about_open = false;
@@ -1663,7 +1682,8 @@ impl<R: Renderer> LumenApp<R> {
     /// Ein Dialog ausser Lupe und Vergleich ist offen (Sperrregel 2 fuer
     /// Tasten; Lupe und Vergleich haben eigene Tasten).
     pub fn dialog_open(&self) -> bool {
-        self.help_open
+        self.onboarding.is_some()
+            || self.help_open
             || self.about_open
             || self.quit.dialog().is_some()
             || matches!(self.library.phase(), CatalogPhase::Corrupt { .. })
@@ -3198,6 +3218,11 @@ impl<R: Renderer> LumenApp<R> {
         &mut self.library
     }
 
+    /// Einfuehrung (N10) ist offen.
+    pub fn onboarding_open(&self) -> bool {
+        self.onboarding.is_some()
+    }
+
     pub fn help_open(&self) -> bool {
         self.help_open
     }
@@ -4656,6 +4681,13 @@ impl<R: Renderer> LumenApp<R> {
             self.on_device_lost(ctx, &grund);
         }
         self.on_close_request(ctx, now);
+        if !self.onboarding_checked {
+            // Einmal: erster Start mit echten Nutzereinstellungen.
+            self.onboarding_checked = true;
+            if self.onboarding_eligible && !self.settings.onboarding.done {
+                self.onboarding = Some(crate::ui::onboarding::OnboardingState::default());
+            }
+        }
         if self.lost.is_some() {
             // Keine GPU-Arbeit mehr; Schliessen geht weiter.
             while let Some(r) = self.io.try_recv() {
@@ -6284,6 +6316,7 @@ impl<R: Renderer> LumenApp<R> {
         }
         self.help_open = false;
         self.about_open = false;
+        self.onboarding = None;
         self.write_all_now();
         if let Err(e) = self.settings_writer.flush_now() {
             eprintln!("{}{e}", strings::SETTINGS_WRITE_FAILED_PREFIX);
@@ -8586,6 +8619,7 @@ impl<R: Renderer> LumenApp<R> {
         if self.about_open && about::show(ui.ctx()) {
             self.about_open = false;
         }
+        self.draw_onboarding(ui.ctx());
         if let CatalogPhase::Corrupt { backup } = self.library.phase() {
             let backup = backup.clone();
             if let Some(a) = pages::corrupt_dialog(ui.ctx(), backup.as_deref()) {
@@ -8595,6 +8629,41 @@ impl<R: Renderer> LumenApp<R> {
         self.draw_export_dialogs(ui.ctx());
         self.draw_preset_dialog(ui.ctx());
         self.draw_batch_dialog(ui.ctx());
+    }
+
+    /// Einfuehrung (N10): zeichnen und die Aktion des Frames ausfuehren.
+    fn draw_onboarding(&mut self, ctx: &egui::Context) {
+        use crate::ui::onboarding::{self as onb, OnboardingOutput as O};
+        let Some(mut st) = self.onboarding else {
+            return;
+        };
+        let katalog = self.data_dir.as_ref().map_or_else(
+            || PathBuf::from("catalog.sqlite"),
+            |d| d.join("catalog.sqlite"),
+        );
+        let check = self.settings.update.check.unwrap_or(false);
+        match onb::show(ctx, &st, &katalog.display().to_string(), check) {
+            O::None => {}
+            O::Next => st.page = (st.page + 1).min(onb::PAGES - 1),
+            O::Back => st.page = st.page.saturating_sub(1),
+            O::Skip | O::Finish => {
+                self.finish_onboarding();
+                return;
+            }
+            O::AddFolder => {
+                let _ = self.dispatch(cmd::IMPORT_ADD_FOLDER);
+            }
+            O::SetUpdate(an) => self.update_settings(|s| s.update.check = Some(an)),
+        }
+        if self.onboarding.is_some() {
+            self.onboarding = Some(st);
+        }
+    }
+
+    /// Einfuehrung schliessen und `[onboarding] done = true` merken.
+    fn finish_onboarding(&mut self) {
+        self.onboarding = None;
+        self.update_settings(|s| s.onboarding.done = true);
     }
 
     /// Export (N8): Dialog, Liste `export-errors`, Rueckfrage beim Beenden.

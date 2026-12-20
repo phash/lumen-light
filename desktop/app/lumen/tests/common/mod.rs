@@ -84,3 +84,17 @@ impl Drop for TempDir {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
+
+/// Einstellungsdatei mit `[onboarding] done = true` anlegen, falls es sie
+/// noch nicht gibt (N10: sonst deckt die Einfuehrung beim ersten Start die
+/// Oberflaeche ab). Legt fehlende Ordner an.
+#[allow(dead_code)]
+pub fn onboarding_fertig(p: &std::path::Path) {
+    if p.exists() {
+        return;
+    }
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(p, "[onboarding]\ndone = true\n").unwrap();
+}

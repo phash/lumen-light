@@ -90,6 +90,17 @@ const FEHLER: &[&str] = &[ids::EDITOR_ERROR, ids::EDITOR_ERROR_DISMISS];
 const DEKODIEREN: &[&str] = &[ids::EDITOR_DECODING];
 const KAMERA: &[&str] = &[ids::EDITOR_CAMERA_INFO];
 const SPEICHERSTATUS: &[&str] = &[ids::AUTOSAVE_STATUS];
+const ONBOARDING: &[&str] = &[
+    ids::ONBOARDING_DIALOG,
+    ids::ONBOARDING_NEXT,
+    ids::ONBOARDING_BACK,
+    ids::ONBOARDING_SKIP,
+    ids::ONBOARDING_FINISH,
+    ids::ONBOARDING_ADD_FOLDER,
+    ids::ONBOARDING_UPDATE_CHECK,
+    ids::ONBOARDING_CATALOG_PATH,
+];
+
 const DIALOGE: &[&str] = &[
     ids::HELP_DIALOG,
     ids::HELP_CLOSE,
@@ -452,6 +463,7 @@ fn ids_vollstaendig_abgedeckt() {
         KAMERA,
         SPEICHERSTATUS,
         DIALOGE,
+        ONBOARDING,
         NEUSTART,
         SOFTWARE,
         EINSTELLUNGEN,
@@ -1027,6 +1039,32 @@ fn ids_dialoge() {
     for id in DIALOGE {
         assert!(id.starts_with("shortcut-") || id.starts_with("about-"));
     }
+}
+
+#[test]
+fn ids_onboarding() {
+    let dir = TempDir::new("ids-onboarding");
+    let datei = dir.join("settings.toml");
+    let mut t = app_mit(|deps, _| deps.settings_path = Some(datei));
+    t.step();
+    t.step();
+    // Seite 1 und 2: Weiter, Ueberspringen, Pfad bzw. Ordner-Knopf.
+    t.pruefe(&[
+        ids::ONBOARDING_DIALOG,
+        ids::ONBOARDING_NEXT,
+        ids::ONBOARDING_SKIP,
+        ids::ONBOARDING_CATALOG_PATH,
+    ]);
+    by_test_id(&t.h, ids::ONBOARDING_NEXT).click();
+    for _ in 0..6 {
+        t.step();
+    }
+    t.pruefe(&[ids::ONBOARDING_BACK, ids::ONBOARDING_ADD_FOLDER]);
+    by_test_id(&t.h, ids::ONBOARDING_NEXT).click();
+    for _ in 0..6 {
+        t.step();
+    }
+    t.pruefe(&[ids::ONBOARDING_FINISH, ids::ONBOARDING_UPDATE_CHECK]);
 }
 
 /// App mit `FakeCatalog` (N6): Bibliothek als Startansicht.

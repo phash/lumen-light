@@ -126,6 +126,15 @@ test_ids! {
     ABOUT_DIALOG = "about-dialog";
     /// Knopf „Schließen“ im Dialog „Über Lumen“.
     ABOUT_CLOSE = "about-close";
+    /// Einfuehrung beim ersten Start (N10).
+    ONBOARDING_DIALOG = "onboarding-dialog";
+    ONBOARDING_NEXT = "onboarding-next";
+    ONBOARDING_BACK = "onboarding-back";
+    ONBOARDING_SKIP = "onboarding-skip";
+    ONBOARDING_FINISH = "onboarding-finish";
+    ONBOARDING_ADD_FOLDER = "onboarding-add-folder";
+    ONBOARDING_UPDATE_CHECK = "onboarding-update-check";
+    ONBOARDING_CATALOG_PATH = "onboarding-catalog-path";
     /// Dialog „Bearbeitung von … konnte nicht gespeichert werden.“ beim Beenden.
     QUIT_DIALOG = "quit-dialog";
     /// Knopf „Trotzdem beenden“.

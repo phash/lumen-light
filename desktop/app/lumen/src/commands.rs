@@ -185,7 +185,7 @@ impl CommandBus {
     pub fn builtin() -> Self {
         use CommandContext::{Editor, Global};
         // (id, Titel, Menue, Kontext, braucht Bild, braucht bearbeitbares Bild)
-        let tabelle: [Zeile; 50] = [
+        let tabelle: [Zeile; 51] = [
             (
                 cmd::FILE_OPEN,
                 strings::MENU_FILE_OPEN,
@@ -328,6 +328,14 @@ impl CommandBus {
             (
                 cmd::HELP_SHORTCUTS,
                 strings::MENU_HELP_SHORTCUTS,
+                Some(strings::MENU_HELP),
+                Global,
+                false,
+                false,
+            ),
+            (
+                cmd::HELP_ONBOARDING,
+                strings::MENU_HELP_ONBOARDING,
                 Some(strings::MENU_HELP),
                 Global,
                 false,

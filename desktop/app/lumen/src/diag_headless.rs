@@ -528,6 +528,9 @@ fn cold_settings(phase: LibraryPhase) -> Result<Option<std::path::PathBuf>, Stri
     let path = crate::settings::Settings::default_path().ok_or("kein Konfigurationsordner")?;
     let mut s = crate::settings::Settings::default();
     s.library.filter.sort = lumen_core::library::filter::ImageSort::NameAsc;
+    // Phase `cold` hat echte Einstellungen: die Einfuehrung darf die
+    // Messung nicht ueberdecken (N10).
+    s.onboarding.done = true;
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
     }
