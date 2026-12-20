@@ -1,0 +1,3 @@
+# Generiert von scripts/release-windows.sh --vm-share bzw. vom Windows-Lauf: nie committen.
+*
+!.gitignore

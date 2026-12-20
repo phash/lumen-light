@@ -110,6 +110,68 @@ write_licenses() { # <ziel> <linux|windows>
     return "$rc"
 }
 
+# ---------------------------------------------------------------- Windows (cargo-xwin)
+# Gemeinsam fuer build-windows.sh und release-windows.sh (N10 Task 10).
+
+# clang-cl & Co. liegen bei Ubuntu nur unter /usr/lib/llvm-<n>/bin: PATH ergaenzen,
+# dann clang-cl und cargo-xwin pruefen. Direkt aufrufen (nicht in $(...)), sonst
+# bleibt PATH im Subshell.
+win_toolchain() {
+    local d
+    for d in /usr/lib/llvm-21/bin /usr/lib/llvm-20/bin /usr/lib/llvm-19/bin; do
+        if [[ -x "$d/clang-cl" ]]; then
+            export PATH="$d:$PATH"
+            break
+        fi
+    done
+    command -v clang-cl >/dev/null || { echo "clang-cl fehlt" >&2; return 1; }
+    command -v cargo-xwin >/dev/null || { echo "cargo-xwin fehlt" >&2; return 1; }
+}
+
+# LUMEN_LIBOMP_DIR = Ordner mit der LLVM-libomp.lib (z. B. conda-forge llvm-openmp:
+# Library/lib); libomp.dll liegt daneben in ../bin. build.rs liest die Variable selbst.
+win_libomp_check() {
+    [[ -f "${LUMEN_LIBOMP_DIR:-}/libomp.lib" ]] \
+        || { echo "LUMEN_LIBOMP_DIR/libomp.lib fehlt (oder LUMEN_OPENMP=0)" >&2; return 1; }
+    [[ -f "$LUMEN_LIBOMP_DIR/../bin/libomp.dll" ]] \
+        || { echo "libomp.dll neben LUMEN_LIBOMP_DIR fehlt" >&2; return 1; }
+    export LUMEN_LIBOMP_DIR
+}
+
+# Gibt den Pfad von llvm-readobj aus (nach win_toolchain im PATH).
+win_readobj() {
+    local c
+    for c in llvm-readobj llvm-readobj-21; do
+        if command -v "$c" >/dev/null; then
+            command -v "$c"
+            return 0
+        fi
+    done
+    echo "llvm-readobj fehlt (Paket llvm-21)" >&2
+    return 1
+}
+
+# Control Flow Guard (rustflags in desktop/.cargo/config.toml): ohne
+# CF_INSTRUMENTED im Load-Config-Verzeichnis ist die Haertung still weg.
+win_check_cfg() { # <exe>
+    local readobj load_config
+    readobj="$(win_readobj)" || return 1
+    # Erst ganz lesen: `grep -q` mit pipefail meldete sonst SIGPIPE als Fehler.
+    load_config="$("$readobj" --coff-load-config "$1")" || return 1
+    if ! grep -q CF_INSTRUMENTED <<<"$load_config"; then
+        echo "$1 ohne Control Flow Guard (CF_INSTRUMENTED fehlt)" >&2
+        return 1
+    fi
+}
+
+# Importierte DLLs eines PE-Binaries, je Zeile ein Name.
+win_imports() { # <exe|dll>
+    local readobj out
+    readobj="$(win_readobj)" || return 1
+    out="$("$readobj" --coff-imports "$1")" || return 1
+    awk '$1 == "Name:" && NF == 2 {print $2}' <<<"$out"
+}
+
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     set -euo pipefail
     case "${1:-}" in
