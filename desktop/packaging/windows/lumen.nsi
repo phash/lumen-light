@@ -16,7 +16,7 @@
 ; selbst per ExecShellWait "runas" mit /AllUsers /S [/Desktop] /D=<Ordner> erhoeht neu und wartet; die
 ; Abschlussseite zeigt der nicht erhoehte Elternprozess, „Lumen starten“ laeuft ueber explorer.exe und
 ; damit nie erhoeht. Registry-Schreiben nur ueber SHCTX.
-; Kommandozeile: /S (ohne Schalter = Nur fuer mich), /AllUsers, /CurrentUser, /Desktop, /D=<Ordner> (zuletzt).
+; Kommandozeile: /S (ohne Schalter: Regel unten), /AllUsers, /CurrentUser, /Desktop, /D=<Ordner> (zuletzt).
 ; Exit-Codes: 0 ok, 2 Lumen laeuft, 3 vorhandene Installation der anderen Art nicht entfernt (etwa
 ; „fuer alle“ bei /S /CurrentUser ohne Adminrechte), 4 /AllUsers bei /S ohne Adminrechte (ebenso Deinstallation „fuer alle“ mit /S ohne Adminrechte).
 ; /S ohne Schalter behaelt die Art der einzigen vorhandenen Installation (sonst Nur fuer mich).
