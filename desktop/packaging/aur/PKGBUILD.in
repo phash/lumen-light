@@ -1,0 +1,26 @@
+# Maintainer: Manuel Roedig
+# Wird von desktop/scripts/release.sh aus PKGBUILD.in erzeugt (@VERSION@, @DEB_SHA256@).
+pkgname=lumen-bin
+pkgver=@VERSION@
+pkgrel=1
+pkgdesc='Lumen, RAW-Entwickler (vorgebautes Paket aus dem Debian-Archiv)'
+arch=('x86_64')
+url='https://github.com/phash/lumen-light'
+license=('AGPL-3.0-or-later')
+depends=(gcc-libs dbus vulkan-icd-loader libxkbcommon)
+optdepends=('xdg-desktop-portal: Dateidialog'
+            'zenity: Dateidialog'
+            'xdg-utils: Browser öffnen')
+provides=('lumen')
+conflicts=('lumen')
+options=('!strip')
+source=("https://lumen.mr-development.de/downloads/lumen_@VERSION@_amd64.deb")
+noextract=("lumen_@VERSION@_amd64.deb")
+sha256sums=('@DEB_SHA256@')
+
+package() {
+    cd "$srcdir"
+    # .deb ist ein ar-Archiv; bsdtar liest es und liefert data.tar.* heraus.
+    bsdtar -xf "lumen_@VERSION@_amd64.deb" 'data.tar.*'
+    bsdtar -xf data.tar.* -C "$pkgdir"
+}
