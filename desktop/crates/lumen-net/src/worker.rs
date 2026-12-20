@@ -15,6 +15,7 @@ use crate::client::{Client, Method, PRESETS_PATH, Payload, ServerUrl};
 use crate::error::NetError;
 use crate::loopback::CallbackResult;
 use crate::pkce::random_urlsafe;
+use crate::releases::Releases;
 use crate::token_store::KeyringStore;
 use crate::wire::{
     Meta, OwnPreset, PresetDownload, PresetPage, PresetSummary, Profile, PublishRequest,
@@ -45,6 +46,8 @@ impl Sort {
 #[derive(Clone, Debug, PartialEq)]
 pub enum NetRequest {
     Meta,
+    /// `GET /downloads/releases.json` (Update-Hinweis); ueberlebt [`Net::cancel_all`].
+    Releases,
     List {
         genre: Option<String>,
         sort: Sort,
@@ -88,7 +91,10 @@ impl NetRequest {
     /// hat sie ausdruecklich ausgeloest, ihr Ergebnis ist ein [`NetEvent::LoginState`] ohne
     /// Auftragsnummer (Final-Review N9, Befund crates#0).
     pub fn survives_cancel(&self) -> bool {
-        matches!(self, Self::Login | Self::CancelLogin | Self::Logout)
+        matches!(
+            self,
+            Self::Login | Self::CancelLogin | Self::Logout | Self::Releases
+        )
     }
 }
 
@@ -98,6 +104,10 @@ pub enum NetEvent {
     Meta {
         request_id: u64,
         result: Result<Meta, NetError>,
+    },
+    Releases {
+        request_id: u64,
+        result: Result<Releases, NetError>,
     },
     Page {
         request_id: u64,
@@ -147,10 +157,17 @@ pub enum NetEvent {
 }
 
 impl NetEvent {
+    /// Antworten, die ein [`Net::cancel_all`] nicht verwirft (Gegenstueck zu
+    /// [`NetRequest::survives_cancel`] fuer Auftraege mit Auftragsnummer).
+    fn survives_cancel(&self) -> bool {
+        matches!(self, Self::Releases { .. })
+    }
+
     /// Nummer des Auftrags; `None` fuer Zustandsmeldungen ([`NetEvent::LoginState`]).
     pub fn request_id(&self) -> Option<u64> {
         match self {
             Self::Meta { request_id, .. }
+            | Self::Releases { request_id, .. }
             | Self::Page { request_id, .. }
             | Self::Detail { request_id, .. }
             | Self::Preview { request_id, .. }
@@ -260,7 +277,7 @@ impl Net {
         let grenze = self.cancelled_below.load(Ordering::SeqCst);
         self.events
             .try_iter()
-            .filter(|e| e.request_id().is_none_or(|id| id >= grenze))
+            .filter(|e| e.survives_cancel() || e.request_id().is_none_or(|id| id >= grenze))
             .collect()
     }
 
@@ -343,7 +360,7 @@ impl Worker {
             self.execute(id, request, &mut |e| fertig.push(e));
             let abgebrochen = id < cancelled_below.load(Ordering::SeqCst);
             for e in fertig {
-                if abgebrochen && e.request_id().is_some() {
+                if abgebrochen && !e.survives_cancel() && e.request_id().is_some() {
                     continue;
                 }
                 if self.events.send(e).is_err() {
@@ -361,6 +378,10 @@ impl Worker {
             NetRequest::Meta => emit(NetEvent::Meta {
                 request_id,
                 result: client.meta(),
+            }),
+            NetRequest::Releases => emit(NetEvent::Releases {
+                request_id,
+                result: client.releases(),
             }),
             NetRequest::List {
                 genre,

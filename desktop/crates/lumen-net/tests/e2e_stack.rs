@@ -375,4 +375,14 @@ fn e2e_echter_stack() {
         ohne.is_empty(),
         "anonymer Client ohne Login-Stand: {ohne:?}"
     );
+
+    // Update-Abruf: releases.json aus dem E2E-nginx (deployment/e2e/downloads).
+    let id = anonym.send(NetRequest::Releases);
+    match antwort(&mut anonym, id, &mut ohne) {
+        NetEvent::Releases { result: Ok(r), .. } => {
+            assert_eq!(r.version.to_string(), "9.9.9");
+            assert_eq!(r.files.len(), 3);
+        }
+        e => panic!("Update-Abruf: {e:?}"),
+    }
 }

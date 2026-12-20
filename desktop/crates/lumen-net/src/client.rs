@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use crate::auth::Secret;
 use crate::error::{NetError, TEXT_INVALID_ANSWER};
+use crate::releases::{RELEASES_LIMIT, Releases, parse_releases};
 use crate::wire::{Meta, PresetDownload, PresetPage, PresetSummary};
 
 /// Hoechstgroesse einer JSON-Antwort (Server-Bodies liegen weit darunter).
@@ -169,6 +170,12 @@ impl Client {
             return Err(NetError::TooOld);
         }
         Ok(meta)
+    }
+
+    /// `GET /downloads/releases.json` (Update-Hinweis); ungueltige Datei = `Invalid`.
+    pub(crate) fn releases(&self) -> Result<Releases, NetError> {
+        let bytes = self.get_bytes("/downloads/releases.json", &[], RELEASES_LIMIT)?;
+        parse_releases(&bytes).ok_or_else(|| NetError::Invalid(TEXT_INVALID_ANSWER.to_string()))
     }
 
     pub(crate) fn list(

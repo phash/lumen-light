@@ -1,0 +1,27 @@
+{
+  "version": "9.9.9",
+  "date": "2026-12-18",
+  "files": [
+    {
+      "platform": "linux",
+      "kind": "appimage",
+      "name": "Lumen-9.9.9-x86_64.AppImage",
+      "size": 90000000,
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "platform": "linux",
+      "kind": "deb",
+      "name": "lumen_9.9.9_amd64.deb",
+      "size": 80000000,
+      "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    {
+      "platform": "windows",
+      "kind": "nsis",
+      "name": "Lumen-9.9.9-setup.exe",
+      "size": 70000000,
+      "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    }
+  ]
+}

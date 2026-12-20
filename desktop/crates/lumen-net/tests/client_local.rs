@@ -584,3 +584,81 @@ fn kopf_gesendet_body_haengt_gesamtlimit() {
         "Gesamtlimit greift nicht: {dauer:?}"
     );
 }
+
+const RELEASES: &str = include_str!("../../../../schemas/fixtures/releases/valid/all-three.json");
+
+fn releases_ereignis(server: &TestServer) -> NetEvent {
+    let mut net = net_fuer(server);
+    net.send(NetRequest::Releases);
+    eins(&mut net)
+}
+
+#[test]
+fn releases_gueltige_datei_ergibt_version() {
+    let server = TestServer::start(|a| {
+        assert_eq!(a.ziel, "/downloads/releases.json");
+        Antwort::json(200, RELEASES)
+    });
+    match releases_ereignis(&server) {
+        NetEvent::Releases { result, .. } => {
+            let r = result.expect("gueltig");
+            assert_eq!(r.version, Version::new(0, 1, 0));
+            assert_eq!(r.files.len(), 3);
+        }
+        e => panic!("unerwartet: {e:?}"),
+    }
+}
+
+#[test]
+fn releases_kaputtes_json_ist_invalid() {
+    let server = TestServer::start(|_| Antwort::json(200, "{kaputt"));
+    match releases_ereignis(&server) {
+        NetEvent::Releases { result, .. } => {
+            assert!(matches!(result, Err(NetError::Invalid(_))), "{result:?}");
+        }
+        e => panic!("unerwartet: {e:?}"),
+    }
+}
+
+#[test]
+fn releases_404_ist_fehler() {
+    let server = TestServer::start(|_| Antwort::json(404, r#"{"detail":"weg"}"#));
+    match releases_ereignis(&server) {
+        NetEvent::Releases { result, .. } => assert!(result.is_err(), "{result:?}"),
+        e => panic!("unerwartet: {e:?}"),
+    }
+}
+
+#[test]
+fn releases_ueber_limit_ist_fehler() {
+    let gross = format!(
+        r#"{{"version":"0.1.0","pad":"{}"}}"#,
+        "x".repeat(lumen_net::RELEASES_LIMIT as usize + 10)
+    );
+    let server = TestServer::start(move |_| Antwort::json(200, &gross));
+    match releases_ereignis(&server) {
+        NetEvent::Releases { result, .. } => assert!(result.is_err(), "{result:?}"),
+        e => panic!("unerwartet: {e:?}"),
+    }
+}
+
+#[test]
+fn releases_ueberlebt_cancel_all() {
+    let server = TestServer::start(|_| {
+        Antwort::Verzoegert(
+            Duration::from_millis(200),
+            Box::new(Antwort::json(200, RELEASES)),
+        )
+    });
+    let mut net = net_fuer(&server);
+    let id = net.send(NetRequest::Releases);
+    std::thread::sleep(Duration::from_millis(50));
+    net.cancel_all();
+    match eins(&mut net) {
+        NetEvent::Releases { request_id, result } => {
+            assert_eq!(request_id, id);
+            assert!(result.is_ok());
+        }
+        e => panic!("unerwartet: {e:?}"),
+    }
+}
