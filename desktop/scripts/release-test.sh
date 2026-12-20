@@ -243,6 +243,22 @@ printf 'manipuliert' >"$D/Lumen-${V}-setup.exe"
 RELEASE_YES="$V" pub && fail "manipuliertes Paket bricht ab" || ok "manipuliertes Paket bricht ab"
 [[ -z "$(ls -A "$Z")" ]] && ok "manipuliertes Paket: nichts hochgeladen" || fail "manipuliertes Paket: nichts hochgeladen"
 
+# --- releases.json nennt Datei, die in SHA256SUMS fehlt
+publish_vorbereiten pub-abgleich
+grep -v "setup.exe" "$D/SHA256SUMS" >"$TMP/sums" && cp "$TMP/sums" "$D/SHA256SUMS"
+RELEASE_YES="$V" pub && fail "Abgleich json/SHA256SUMS bricht ab" || ok "Abgleich json/SHA256SUMS bricht ab"
+[[ -z "$(ls -A "$Z")" && -z "$(tag_im_remote pub-abgleich)" ]] && ok "Abgleich: nichts geschrieben, kein Tag" || fail "Abgleich: nichts geschrieben, kein Tag"
+
+# --- boese Namen (in json und SHA256SUMS einheitlich)
+for boese in "../evil" "sub/evil" ".versteckt"; do
+    publish_vorbereiten pub-name
+    sed -i "s|Lumen-${V}-setup.exe|$boese|" "$D/SHA256SUMS" "$D/releases.json"
+    RELEASE_YES="$V" pub && fail "Name $boese bricht ab" || ok "Name $boese bricht ab"
+    grep -q "ungültiger Dateiname" "$TMP/out.txt" && ok "Name $boese: Meldung" || fail "Name $boese: Meldung"
+    [[ -z "$(ls -A "$Z")" && ! -e "$TMP/evil" && -z "$(tag_im_remote pub-name)" ]] && ok "Name $boese: nichts geschrieben" || fail "Name $boese: nichts geschrieben"
+    rm -rf "$TMP/pub-name" "$TMP/pub-name.git"
+done
+
 echo "== $OK ok, $FAIL FAIL"
 [[ "${RELEASE_TEST_KEEP_EXAMPLE:-}" ]] && cp "$TMP/beispiel-releases.json" "$RELEASE_TEST_KEEP_EXAMPLE"
 [[ "$FAIL" == 0 ]]

@@ -183,6 +183,32 @@ cmd_publish() {
         [[ -f "$d/$f" ]] || die "$d/$f fehlt"
     done
 
+    # 0. Dateiliste = releases.json (Vertrag); muss genau SHA256SUMS entsprechen, Namen streng
+    local liste
+    liste="$(python3 - "$d/releases.json" "$d/SHA256SUMS" 2>&1 <<'PY'
+import json, re, sys
+try:
+    j = json.load(open(sys.argv[1], encoding="utf-8"))
+    aus_json = {(f["name"], f["sha256"]) for f in j["files"]}
+except Exception as e:
+    sys.exit("releases.json nicht lesbar: %s" % e)
+aus_sums = set()
+for zeile in open(sys.argv[2], encoding="utf-8"):
+    if zeile.strip():
+        sha, name = zeile.rstrip("\n").split(None, 1)
+        aus_sums.add((name.lstrip("*"), sha))
+if not aus_json:
+    sys.exit("releases.json nennt keine Dateien")
+for name, _ in aus_json | aus_sums:
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", name) or name.startswith("."):
+        sys.exit("ungültiger Dateiname: %r" % name)
+if aus_json != aus_sums:
+    sys.exit("releases.json und SHA256SUMS nennen nicht dieselben Dateien: %s" % sorted(aus_json ^ aus_sums))
+for name, sha in sorted(aus_json):
+    print(sha, name)
+PY
+)" || die "Abgleich releases.json/SHA256SUMS: $liste"
+
     # 1. Rueckfrage
     local eingabe="${RELEASE_YES:-}"
     if [[ -z "$eingabe" ]]; then
@@ -209,8 +235,8 @@ cmd_publish() {
         name="${name#\*}"
         names+=("$name")
         shas+=("$sha")
-    done <"$d/SHA256SUMS"
-    [[ ${#names[@]} -gt 0 ]] || die "SHA256SUMS ist leer"
+    done <<<"$liste"
+    [[ ${#names[@]} -gt 0 ]] || die "Dateiliste ist leer"
     local i
     for i in "${!names[@]}"; do
         got="$(remote_sha "$RELEASE_DIR/${names[$i]}")" || die "Ziel nicht lesbar"
