@@ -60,7 +60,7 @@ flowchart TB
 | `lumen` | App-Crate `desktop/app/lumen` und statisch gelinkt alle Bibliotheks-Crates: `lumen-core`, `lumen-raw` mit `libraw-sys` (LibRaw statisch), `lumen-gpu`, `lumen-sidecar`, `lumen-catalog`, `lumen-export`, `lumen-net`. Dazu `lumen-plugin-manifest` (Ausdrücke des Befehlsbusses) und `lumen-plugin-api` (`PanelDesc` der Seitenleiste) | Nutzerrechner; das einzige auszuliefernde Artefakt |
 | `lumen-bench` | `desktop/tools/bench`, linkt `lumen-core`, `lumen-raw`, `lumen-gpu`, `lumen-catalog` und `lumen-export`; startet für die Katalog-Phasen das Release-`lumen` | Nur Entwicklung und CI (testbox, CachyTop), wird nicht ausgeliefert |
 | Testbinaries | Je Crate die Tests unter `tests/`, gebaut von `make -C desktop ci` | testbox; für Windows per Cross-Build |
-| `lumen.exe` (Windows) | Wie `lumen`, Cross-Build mit `cargo-xwin`, dazu `libomp.dll` | Windows-VM (Selbsttest im echten Fenster); später Nutzerrechner unter Windows |
+| `lumen.exe` (Windows) | Wie `lumen`, Cross-Build mit `cargo-xwin`, dazu `libomp.dll` | Windows-VM (Selbsttest im echten Fenster); seit N10 Nutzerrechner unter Windows über das NSIS-Setup |
 
 `ci.sh` baut beide Binaries mit `cargo build --release -p lumen -p lumen-bench`. Die
 Plugin-Crates enthalten heute keinen Plugin-Host, siehe
@@ -82,14 +82,44 @@ Plugin-Crates enthalten heute keinen Plugin-Host, siehe
 Linux-Zielsysteme: x86_64 mit Wayland und X11. Windows: 10/11 x86_64, MSVC-Target.
 Der Windows-Build entsteht als Cross-Build auf testbox (`cargo-xwin`, `clang-cl`).
 
-### Paketierung
+### Paketierung (N10)
 
-Paketierung ist Meilenstein N10 und noch offen ([Roadmap](../../06-roadmap.md)). Geplant laut
-Spec: AppImage, AUR-PKGBUILD und `.deb` für Linux, NSIS-Installer für Windows (unsigniert in v1).
-Artefakte liegen auf dem VPS **flach** in `/srv/lumen/releases/` (kein Versionsordner), zusammen mit
+Seit N10 baut `desktop/scripts/release.sh build` auf testbox (über `tb-run`) alle drei Pakete aus
+einem sauberen Commit auf `origin/main` und legt sie mit `releases.json`, `SHA256SUMS`, `PKGBUILD` und
+`COMMIT` unter `dist/release-<v>/` ab. Einzige Versionsquelle ist `version` in
+`desktop/app/lumen/Cargo.toml`. `release.sh publish <v>` lädt nur nach Manuels Freigabe je Version hoch
+(Tag `v<v>` zuerst, dann Pakete per Temp-Name und `mv -n`, zuletzt `releases.json` atomar).
+
+| Paket | Name | Bau | Inhalt und Regeln |
+|---|---|---|---|
+| AppImage | `Lumen-<v>-x86_64.AppImage` | `release-linux.sh` im Container `ubuntu:22.04` (Digest gepinnt, `desktop/packaging/linux/Dockerfile`), Cargo-Ziel im Volume `lumen-release-target` | Statische Typ-2-Laufzeit (kein `libfuse2`), gebündelt nur `libgomp.so.1`, `AppRun` setzt nur `LD_LIBRARY_PATH` |
+| `.deb` | `lumen_<v>_amd64.deb` | dasselbe Binary | `/usr/bin/lumen`, `.desktop`, hicolor-Icons, Lizenzen unter `/usr/share/doc/lumen/`; keine Maintainer-Skripte. `Depends` aus `dpkg-shlibdeps` plus `libvulkan1`, `libxkbcommon0` (per `dlopen` geladen); `Recommends: xdg-desktop-portal \| zenity, xdg-utils` |
+| NSIS-Setup | `Lumen-<v>-setup.exe` | `release-windows.sh`: `cargo-xwin` mit Control Flow Guard, Ziel `~/work/lumen-release-target-win`, `makensis` | Installation pro Benutzer ohne Adminrechte nach `%LOCALAPPDATA%\Programs\Lumen`, HKCU-Uninstall-Eintrag, `/S` und `/D=`. Neben `lumen.exe` liegen `libomp.dll` und app-lokal `vcruntime140.dll`, `vcruntime140_1.dll`, `msvcp140.dll` |
+| PKGBUILD | `lumen-bin` | `release.sh` füllt `desktop/packaging/aur/PKGBUILD.in` aus | Quelle ist das `.deb` von `/downloads/`; nur im Repo, nicht im AUR |
+
+Die glibc-Untergrenze ist 2.35 (Ubuntu 22.04, Debian 12): `release-linux.sh` bricht ab, wenn ein
+Symbol `GLIBC_2.36` oder höher verlangt. Jedes Paket enthält `LICENSE` (AGPL), die
+Plugin-Ausnahme, `THIRD-PARTY-LICENSES` (`cargo about` 0.9.3), LibRaw unter LGPL-2.1, die
+Noto-Lizenz (OFL), unter Windows die LLVM-OpenMP- und die VC-Laufzeit-Lizenz, und `SOURCE` bzw.
+`SOURCE.txt` mit Repo-URL und Tag `v<v>`.
+
+**C-/C++-Laufzeit unter Windows**: `+crt-static` zusammen mit Control Flow Guard stürzt unter
+`cargo-xwin` in `ntdll` mit `0xC0000409` ab (auch bei einem Hallo-Welt-Programm). Deshalb liefert der
+Installer die VC-Laufzeit app-lokal aus (`vc14_runtime` 14.52 von conda-forge, SHA-256 gepinnt). Die
+UCRT (`api-ms-win-crt-*`) gehört zu Windows 10/11.
+
+Prüfungen beim Bau: höchstes GLIBC, `ldd` ohne `not found`, `lumen --version` aus Container, entpacktem
+`.deb` und AppImage, `desktop-file-validate`, `.DirIcon`, CFG-Kennzeichen in `lumen.exe`, Importe von
+`lumen.exe` und `libomp.dll`, `makensis -WX`, `releases.json` per `frontend/scripts/check-releases.mjs`
+(nutzt den Parser der Download-Seite). Installationstests: `desktop/scripts/n10-install-test.sh
+deb|appimage|pkgbuild` (Linux) und `desktop/.win-test-install/oem/install.bat` über
+`tb-win run lumen-n10-install` (Windows-VM). Messwerte stehen im Ledger
+`docs/superpowers/plans/2026-12-20-n10-ledger.md`.
+
+Ablage auf dem VPS **flach** in `/srv/lumen/releases/` (kein Versionsordner), zusammen mit
 `releases.json`. Der Ordner ist read-only in `lumen-web` gemountet; dessen nginx liefert ihn unter
 `/downloads/` aus (`releases.json` mit `no-cache`, Installer mit langem `immutable`-Cache, deshalb
-trägt jeder Dateiname die Version). Download-Seite und Format gibt es seit N9; Format und Regeln
+trägt jeder Dateiname die Version und eine abgelegte Datei wird nie überschrieben). Format und Regeln
 stehen im Kopfkommentar von `frontend/src/download/releases.ts`:
 
 - `name` ist nur ein Dateiname (`[A-Za-z0-9][A-Za-z0-9._+-]{0,199}`, kein `/`, kein `..`) und enthält
@@ -97,9 +127,8 @@ stehen im Kopfkommentar von `frontend/src/download/releases.ts`:
 - `sha256` sind genau 64 Hex-Zeichen, kleingeschrieben (Windows-Werkzeuge schreiben groß: umwandeln).
 - `kind` `[a-z0-9-]{1,32}`, `size` ganze Bytes, `version` `X.Y.Z[-pre]`, `date` `JJJJ-MM-TT`.
 - Ein einziger ungültiger Eintrag macht die ganze Datei ungültig („Noch keine Version verfügbar.“);
-  `deploy.sh` prüft nur, dass `releases.json` 200 oder 404 liefert.
-
-Das Linux-Paket muss `libdbus-1.so.3` als Abhängigkeit nennen (Schlüsselbund, siehe oben).
+  `deploy.sh` prüft nur, dass `releases.json` 200 oder 404 liefert. Die App liest dieselbe Datei für
+  den Update-Hinweis (Opt-in, Rust-Parser mit denselben Testvektoren `schemas/fixtures/releases/`).
 
 ## 7.2 Ordner und Dateien auf dem Nutzerrechner
 
@@ -202,8 +231,9 @@ flowchart LR
 |---|---|
 | CachyTop | Entwicklung; Profil `reference` der Gates (z. B. `export_ms` hart < 3 000 ms) |
 | testbox | Läufe nur über `tb-run`. `ci.sh` = Desktop- (`make -C desktop ci`: fmt, clippy `-D warnings`, test, deny), Frontend- und Backend-Gates. Danach `lumen-bench --gate testbox --retry-red-frames --runs 5`, `lumen-bench catalog --gate testbox --quick`, `lumen-bench catalog-batch` |
-| Korpus | `/srv/tbdata/archive/work/lumen-raw-samples` auf der USB-Platte (`nofail`). `tests-fixtures/raw-samples` ist dort ein Symlink. Jeder rsync braucht `--exclude tests-fixtures/raw-samples` |
+| Korpus | `/srv/tbdata/archive/work/lumen-raw-samples` auf der USB-Platte (`nofail`). `tests-fixtures/raw-samples` ist dort ein Symlink. Jeder rsync braucht `--exclude tests-fixtures/raw-samples`, seit N10 auch `--exclude desktop/.win-test-install/share --exclude /dist` |
 | Windows-VM | `tb-win run lumen …/desktop/.win-test --until install-result.txt`. Keine GPU, wgpu läuft auf DX12-WARP: nur Funktion, keine Leistung. N7: 175 Testbinaries plus Selbsttest im echten Fenster |
+| Paketbau (N10) | `release.sh build` über `tb-run`: Container-Image `lumen-release-linux:1.100.0`, Volume `lumen-release-target` (Cargo-Ziel Linux), `~/work/lumen-release-target-win` (Cargo-Ziel Windows), `~/work/lumen-release-cache` (gepinnte `vc14_runtime`). Installationstest Windows: `tb-win run lumen-n10-install …/desktop/.win-test-install` |
 | Bench-Daten | `~/work/lumen-bench-data` (Katalog-Korpus ~2,7 GB, Lupen-Korpus), nie tmpfs |
 
 Build-Hinweise für die Platte von testbox: `CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0

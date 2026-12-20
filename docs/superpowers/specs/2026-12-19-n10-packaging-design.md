@@ -314,3 +314,58 @@ Dialoge. Test-IDs `onboarding-*`. Diagnose-/Selbsttest-/Bench-Modi zeigen ihn ni
 - glibc-Untergrenze 2.35 (läuft damit ab Ubuntu 22.04 und Debian 12).
 - `Exec=lumen %f` und Fehlerseite bei laufender Instanz als bekannte Einschränkung von 0.1.0.
 - Freigabe zum Publish von `0.1.0` (inklusive Push des Tags `v0.1.0`).
+
+## Nachtrag „Umsetzung“ (2026-12-20)
+
+Umgesetzt auf Branch `feat/n10-packaging` (Plan `docs/superpowers/plans/2026-12-20-n10-packaging.md`, Tasks 1–13,
+Messwerte und Rulings im Ledger `docs/superpowers/plans/2026-12-20-n10-ledger.md`). Nicht umgesetzt: Task 14
+(Publish von `0.1.0`, Tag `v0.1.0`, Abnahme mit echtem Download); das läuft nur mit Manuels Freigabe.
+
+### Abweichungen und Festlegungen
+
+- **`Depends` des `.deb`**: Liste aus `dpkg-shlibdeps` (`libc6 (>= 2.35), libdbus-1-3 (>= 1.9.14), libgcc-s1 (>= 4.2),
+  libgomp1 (>= 6), libstdc++6 (>= 5.2)`) plus `libvulkan1` und `libxkbcommon0`, die per `dlopen` geladen werden und
+  für `dpkg-shlibdeps` unsichtbar sind. `libgcc-s1` und `libstdc++6` kommen über das C++ von LibRaw dazu.
+  Wayland-/X11-Client-Bibliotheken stehen bewusst nicht drin.
+- **C-/C++-Laufzeit unter Windows**: app-lokale `vcruntime140.dll`, `vcruntime140_1.dll` und `msvcp140.dll`
+  (conda-forge `vc14_runtime` 14.52.37029, SHA-256 gepinnt, Lizenz als `licenses/vcruntime-LICENSE.txt`) statt
+  `+crt-static`. Grund: `+crt-static` zusammen mit Control Flow Guard stürzt unter `cargo-xwin` in `ntdll` mit
+  `0xC0000409` ab, auch bei einem Hallo-Welt-Programm. CFG hat Vorrang. Die Spec lässt beide Wege zu.
+- **Laufprüfung im Setup**: Schreib-Öffnen von `lumen.exe` statt Umbenennen. Windows erlaubt das Umbenennen einer
+  laufenden EXE, die Prüfung hätte ein laufendes Lumen nicht erkannt (Beleg in der VM).
+- **Selbsttest in der Windows-VM**: `lumen.exe --selftest-catalog` auf einem leeren Ordner, gewertet wird nur
+  `katalog_anlegen`. `--selftest` braucht Repo-Fixtures (Goldens), die neben dem installierten Programm fehlen.
+- **Linux-Installationstest**: stärker als geplant. Mit `N10_RAW_DIR` (Korpus) läuft der volle Katalog-Selbsttest
+  samt Lupe, Batch und Watcher; ohne ihn nur `katalog_anlegen`.
+- **PKGBUILD-Test**: `makepkg -f` auf CachyTop mit dem lokalen `.deb` aus dem Release-Lauf statt `makepkg -si` gegen
+  die veröffentlichte Datei (`sudo` braucht dort ein Passwort, Publish steht aus). Die Installation per `pacman`
+  bleibt offen bis zur Abnahme.
+- **Prüfung von `releases.json`**: `frontend/scripts/check-releases.mjs` importiert `src/download/releases.ts` direkt
+  über das Type-Stripping von Node (kein `tsx`/`vite-node`). Der Rust-Parser ist bei SemVer strenger (führende Nullen
+  wie `01.2.3` lehnt nur Rust ab).
+- **`release.sh build`** baut in einem Temp-Ordner und benennt erst nach allen Prüfungen in `dist/release-<v>/` um.
+  `RELEASE_ALLOW_BRANCH=1` baut auch abseits von `origin/main`, schreibt aber `PARTIAL`, und `publish` lehnt solche
+  Ordner ab. `publish` nimmt die Dateiliste aus `releases.json` und gleicht sie mit `SHA256SUMS` ab. Pakete werden
+  nie überschrieben (`mv -n`), `releases.json` wird mit `mv -f` ersetzt.
+- **cargo-about** (0.9.3) läuft auf dem Bau-Host (testbox), nicht im Container; das Lizenzbündel geht read-only in
+  den Container. Die Typ-2-Laufzeit des AppImage ist per Datei und SHA-256 gepinnt (`appimagetool` lüde sonst
+  `continuous`). Zusätzlich liegt eine DEP-5-Datei `copyright` im `.deb`.
+- **App**: Der Quellcode-Link im Über-Dialog und der Knopf „Zur Download-Seite“ öffnen den Browser über einen
+  injizierbaren Port (`AppDeps.browser`) und laufen als bereichsinterne Aktion, nicht über den `CommandBus`. Der
+  Update-Hinweis tritt in der Bibliothek hinter einen anderen Bibliothekshinweis zurück (nur ein Banner).
+  `Releases`-Antworten überleben `cancel_all` des Netz-Threads.
+- **Icon**: Das „L“ aus dem Web-Icon ist als Pfad nachgezeichnet (kein Text im SVG); die ICO-Größen 16–128 sind aus
+  dem 256er skaliert.
+- **Datenschutzerklärung**: Abschnitt 5c (Update-Check), Stand im ISO-Format. Dass die App sich mit User-Agent
+  `Lumen/<v>` meldet, nennt der Abschnitt noch nicht (Befund aus dem Review von Task 6, offen).
+
+### Offen bei Manuel
+
+- Maintainer-Adresse `lumen@mr-development.de` im `.deb` prüfen.
+- CRT app-lokal statt `+crt-static` bestätigen, ebenso das Mitliefern der conda-vcruntime samt Lizenz.
+- Kein Beleg auf einem Windows ohne System-vcruntime (die VM hat eine in `System32`).
+- testbox: `xdg-utils` und rund 47 Recommends aus dem `.deb`-Test bleiben installiert.
+- PKGBUILD-Installation per `pacman` offen.
+- Publish von `0.1.0` (Task 14) nur mit Go.
+- Die übrigen Punkte oben aus „Offene Punkte für Manuel“ (LGPL-2.1, Installation pro Benutzer, Update-Check
+  standardmäßig aus, glibc 2.35, `Exec=lumen %f`).
