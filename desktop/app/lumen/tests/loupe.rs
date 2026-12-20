@@ -1527,21 +1527,34 @@ fn unerreichbar_oder_kaputt_kein_dauerwecken() {
     r.volume_id = VolumeId(2);
     z.insert(2, r);
     let mut t = lupe_mit(4, mit_zeilen(z));
-    let ohne_wecken = |t: &T, was: &str| {
-        let rest = repaint_delay(&t.l);
-        assert!(
-            rest > std::time::Duration::from_millis(50),
-            "{was}: {rest:?} {:?}",
-            t.l.h.ctx.repaint_causes()
-        );
+    // Die Vorschaubild-Leser von Bibliothek und Lupe (echte Threads) wecken
+    // einmal per `waker`, wenn ihre Antwort eintrifft; landet das kurz vor
+    // dem geprueften Frame, meldet egui 0 ns. Das ist kein Dauerwecken: darum
+    // bis zu 5 s auf einen ruhigen Frame warten. Wer alle 50 ms weckt, wird
+    // nie ruhig.
+    let ohne_wecken = |t: &mut T, was: &str| {
+        let bis = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let rest = repaint_delay(&t.l);
+            if rest > std::time::Duration::from_millis(50) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < bis,
+                "{was}: {rest:?} {:?}",
+                t.l.h.ctx.repaint_causes()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            t.l.laufen(0);
+        }
     };
     t.l.klick_id(&ids::image_loupe(ImageId(1)));
     t.l.laufen(4);
-    ohne_wecken(&t, "Datei fehlt");
+    ohne_wecken(&mut t, "Datei fehlt");
     t.l.app().dispatch(cmd::LOUPE_NEXT);
     t.l.laufen(4);
     assert_eq!(t.aktuell(), Some(2));
-    ohne_wecken(&t, "offline");
+    ohne_wecken(&mut t, "offline");
     t.l.app().dispatch(cmd::LOUPE_NEXT);
     t.l.laufen(2);
     assert_eq!(t.aktuell(), Some(3));
@@ -1552,14 +1565,14 @@ fn unerreichbar_oder_kaputt_kein_dauerwecken() {
     t.l.fake.push(CatalogEvent::ImagesChanged(vec![ImageId(3)]));
     t.l.laufen(4);
     assert!(t.l.a().loupe().is_some_and(|v| !v.decoding));
-    ohne_wecken(&t, "Datei waehrend des Decodes weg");
+    ohne_wecken(&mut t, "Datei waehrend des Decodes weg");
     // Lesefehler.
     t.l.app().dispatch(cmd::LOUPE_NEXT);
     t.l.laufen(2);
     assert_eq!(t.aktuell(), Some(4));
     t.fehler(4);
     t.l.laufen(4);
-    ohne_wecken(&t, "Lesefehler");
+    ohne_wecken(&mut t, "Lesefehler");
 }
 
 /// Abschluss-Review R1 (app-loupe 4 und 13): „Im Editor öffnen“ aus der

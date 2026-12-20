@@ -312,9 +312,12 @@ fn neustart_aus() {
     // Eine echte Einstellung aendern, damit `settings.toml` geschrieben wird.
     t.ansicht(cmd::LIBRARY_AUTO_ADVANCE);
     t.l.spaeter(5_000);
-    t.l.warte("settings.toml geschrieben", |_| pfad.exists());
+    // `onboarding_fertig` legt die Datei schon vorher an: warten, bis der
+    // Kurzlaeufer `lumen-settings` den neuen Stand geschrieben hat (atomar).
+    t.l.warte("settings.toml geschrieben", |_| {
+        std::fs::read_to_string(&pfad).is_ok_and(|s| s.contains("auto_advance"))
+    });
     let text = std::fs::read_to_string(&pfad).unwrap();
-    assert!(text.contains("auto_advance"), "{text}");
     let klein = text.to_lowercase();
     assert!(
         !klein.contains("sharp") && !klein.contains("schaerfe") && !klein.contains("schärfe"),
