@@ -28,6 +28,9 @@ Unicode true
 Name "Lumen"
 OutFile "${SRC}/Lumen-${VERSION}-setup.exe"
 InstallDir "$LOCALAPPDATA\Programs\Lumen"
+# Folge-Setup ueber eine Installation in einem eigenen Ordner: denselben Ordner vorschlagen
+# (Wert schreibt der Abschnitt Install unten, gleicher Schluessel).
+InstallDirRegKey HKCU "${UNINST_KEY}" "InstallLocation"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
 ManifestDPIAware true

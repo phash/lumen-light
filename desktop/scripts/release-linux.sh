@@ -124,6 +124,24 @@ in_container() {
     gomp="$(ldd "$bin" | awk '$1 == "libgomp.so.1" {print $3}')"
     [[ -f "$gomp" ]] || die "libgomp.so.1 nicht gefunden"
     install -Dm0644 "$(readlink -f "$gomp")" "$ad/usr/lib/libgomp.so.1"
+    # libgomp (GPL-3.0-or-later WITH GCC-exception-3.1) wird mitverteilt: Lizenz + Quelle dazu
+    # (nur AppImage; das .deb haengt von libgomp1 ab). Ubuntu-Copyright verweist fuer den
+    # GPL-Text auf common-licenses, darum GPL-3 mitkopieren.
+    local gsrc gpkg gver
+    gpkg="$(dpkg -S "$(readlink -f "$gomp")" | head -1 | cut -d: -f1)"
+    [[ "$gpkg" == libgomp1 ]] || die "libgomp.so.1 gehoert zu '$gpkg', nicht libgomp1"
+    gsrc="$(dpkg-query -W -f='${source:Package} ${source:Version}' libgomp1)"
+    read -r gpkg gver <<<"$gsrc"
+    [[ -n "$gpkg" && -n "$gver" ]] || die "Quellpaket von libgomp1 unbekannt: $gsrc"
+    [[ -s /usr/share/doc/libgomp1/copyright ]] || die "/usr/share/doc/libgomp1/copyright fehlt"
+    [[ -s /usr/share/common-licenses/GPL-3 ]] || die "/usr/share/common-licenses/GPL-3 fehlt"
+    install -Dm0644 /usr/share/doc/libgomp1/copyright "$ad/usr/share/doc/libgomp1/copyright"
+    install -Dm0644 /usr/share/common-licenses/GPL-3 "$ad/usr/share/doc/libgomp1/GPL-3"
+    install -m0644 /usr/share/doc/libgomp1/copyright "$ad/usr/share/doc/lumen/libgomp1-copyright"
+    install -m0644 /usr/share/common-licenses/GPL-3 "$ad/usr/share/doc/lumen/libgomp1-GPL-3"
+    printf 'libgomp.so.1 (GPL-3.0-or-later WITH GCC-exception-3.1) from Ubuntu 22.04 package libgomp1, source package %s %s: https://launchpad.net/ubuntu/+source/%s/%s\n' \
+        "$gpkg" "$gver" "$gpkg" "$gver" >>"$ad/usr/share/doc/lumen/SOURCE"
+    echo "libgomp-Quelle: $gpkg $gver"
     ARCH=x86_64 /opt/appimage/appimagetool --appimage-extract-and-run \
         --runtime-file /opt/appimage/runtime-x86_64 --no-appstream "$ad" "$pkg/$app"
     [[ "$("$pkg/$app" --appimage-extract-and-run --version)" == "lumen $v" ]] \
@@ -134,6 +152,16 @@ in_container() {
     [[ -s "$w/app-x/squashfs-root/.DirIcon" ]] \
         || die ".DirIcon fehlt im AppImage"
     ls -la "$w/app-x/squashfs-root/.DirIcon"
+    local sq="$w/app-x/squashfs-root/usr/share/doc" lf
+    for lf in libgomp1/copyright libgomp1/GPL-3 lumen/libgomp1-copyright lumen/libgomp1-GPL-3; do
+        [[ -s "$sq/$lf" ]] || die "$lf fehlt im AppImage"
+    done
+    grep -q '^libgomp\.so\.1 .*launchpad\.net/ubuntu/+source/' "$sq/lumen/SOURCE" \
+        || die "SOURCE ohne libgomp-Zeile im AppImage"
+    if grep -q 'libgomp' "$usr/share/doc/lumen/SOURCE"; then
+        die "libgomp-Zeile im gemeinsamen usr/ (.deb)"
+    fi
+    echo "libgomp-Lizenz + SOURCE im AppImage: ok"
 
     # Alles geprueft: mit Host-Besitzer unter Temp-Namen kopieren, dann umbenennen.
     local f m

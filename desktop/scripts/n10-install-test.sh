@@ -219,6 +219,15 @@ case "$VARIANTE" in
         (cd "$TMP" && "./$NAME" --appimage-extract >/dev/null 2>&1) || fail "--appimage-extract scheitert"
         pruefe_desktop "$TMP/squashfs-root/lumen.desktop"
         [[ -s "$TMP/squashfs-root/usr/lib/libgomp.so.1" ]] && ok "libgomp.so.1 gebuendelt" || fail "libgomp.so.1 fehlt"
+        D="$TMP/squashfs-root/usr/share/doc"
+        [[ -s "$D/libgomp1/copyright" && -s "$D/libgomp1/GPL-3" ]] && ok "libgomp-Lizenz (doc/libgomp1)" || fail "libgomp-Lizenz fehlt (doc/libgomp1)"
+        [[ -s "$D/lumen/libgomp1-copyright" && -s "$D/lumen/libgomp1-GPL-3" ]] && ok "libgomp-Lizenz im Lizenzbuendel" || fail "libgomp-Lizenz fehlt im Lizenzbuendel"
+        if grep -q '^libgomp\.so\.1 .*launchpad\.net/ubuntu/+source/' "$D/lumen/SOURCE" 2>/dev/null; then
+            ok "SOURCE nennt libgomp-Quelle"
+            grep '^libgomp' "$D/lumen/SOURCE"
+        else
+            fail "SOURCE ohne libgomp-Quelle"
+        fi
         rm -rf "$TMP/squashfs-root"
         pruefe_selbsttest "$TMP/$NAME"
         ;;

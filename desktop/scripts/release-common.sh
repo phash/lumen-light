@@ -101,9 +101,13 @@ write_licenses() { # <ziel> <linux|windows>
             --target "$triple" -o "$ziel/THIRD-PARTY-LICENSES") || exit 1
         src="SOURCE"
         [[ "$os" == windows ]] && src="SOURCE.txt"
+        # LibRaw ist ein Submodule: Tag-Archive von GitHub enthalten es nicht, darum den
+        # Upstream-Commit nennen (Gitlink im Superprojekt = eingebauter Stand).
+        libraw="$(git -C "$_RC_ROOT" rev-parse "HEAD:desktop/crates/libraw-sys/vendor/LibRaw")" || exit 1
+        [[ "$libraw" =~ ^[0-9a-f]{40}$ ]] || { echo "LibRaw-Commit unbekannt: $libraw" >&2; exit 1; }
         {
             printf 'Lumen %s source code: https://github.com/phash/lumen-light/tree/v%s\n' "$v" "$v"
-            printf 'LibRaw 0.22.3 (LGPL-2.1) source: https://github.com/phash/lumen-light/tree/v%s/desktop/crates/libraw-sys/vendor/LibRaw\n' "$v"
+            printf 'LibRaw 0.22.3 (LGPL-2.1) source: https://github.com/LibRaw/LibRaw/tree/%s\n' "$libraw"
         } >"$ziel/$src" || exit 1
     ) || rc=1
     rm -rf "$tmp"

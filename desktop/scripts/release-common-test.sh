@@ -53,7 +53,8 @@ if command -v cargo-about >/dev/null 2>&1; then
     [[ ! -e "$L/LLVM-OpenMP-LICENSE.txt" ]] && ok "linux ohne OpenMP-Lizenz" || fail "linux mit OpenMP-Lizenz"
     [[ "$(wc -l <"$L/SOURCE")" -eq 2 ]] && ok "SOURCE zwei Zeilen" || fail "SOURCE Zeilenzahl"
     grep -q 'tree/v0.1.0$' "$L/SOURCE" && ok "SOURCE Tag v0.1.0" || fail "SOURCE Tag"
-    grep -q 'LibRaw 0.22.3 (LGPL-2.1) source: .*/v0.1.0/desktop/crates/libraw-sys/vendor/LibRaw$' "$L/SOURCE" && ok "SOURCE LibRaw" || fail "SOURCE LibRaw"
+    LR="$(git -C "$HIER/../.." rev-parse HEAD:desktop/crates/libraw-sys/vendor/LibRaw)"
+    grep -qx "LibRaw 0.22.3 (LGPL-2.1) source: https://github.com/LibRaw/LibRaw/tree/$LR" "$L/SOURCE" && ok "SOURCE LibRaw Upstream-Commit" || fail "SOURCE LibRaw"
     for k in ureq wgpu egui; do
         grep -qi "$k" "$L/THIRD-PARTY-LICENSES" && ok "THIRD-PARTY enthaelt $k" || fail "THIRD-PARTY enthaelt $k nicht"
     done
