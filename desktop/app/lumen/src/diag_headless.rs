@@ -444,6 +444,7 @@ fn messen(diag: &LibraryDiag, main_start: Instant) -> Result<LibraryDiagJson, St
         clock,
         registry,
         data_dir: lumen_sidecar::app_dirs::data_dir(),
+        roots: None,
         settings_path,
         start: crate::cli::Args::default(),
         proxy_edge_override: None,

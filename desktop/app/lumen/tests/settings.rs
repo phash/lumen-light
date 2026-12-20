@@ -414,3 +414,66 @@ fn update_und_onboarding_unbekannte_schluessel_bleiben() {
     assert!(text.contains("seite = 2"), "{text}");
     assert!(text.contains("check = false"), "{text}");
 }
+
+// N11: `[storage]` (Spec „Lumen-Ordner“).
+
+#[test]
+fn storage_dir_rundreise() {
+    let dir = TempDir::new("settings-storage");
+    let p = dir.join("settings.toml");
+    let lumen_dir = dir.join("Lumen");
+    let alt = dir.join("Alt");
+    let alt_cache = dir.join("Alt").join("cache");
+    // TOML-Literal-Strings ('...') kennen keine Escapes: Windows-Pfade bleiben heil.
+    std::fs::write(
+        &p,
+        format!(
+            "[storage]\ndir = '{}'\nmoved_from = '{}'\nmoved_from_cache = '{}'\nzukunft = 3\n",
+            lumen_dir.display(),
+            alt.display(),
+            alt_cache.display()
+        ),
+    )
+    .unwrap();
+    let (s, w) = Settings::load(Some(&p));
+    assert_eq!(w, None);
+    assert_eq!(s.storage.dir.as_deref(), Some(lumen_dir.as_path()));
+    assert_eq!(s.storage.moved_from.as_deref(), Some(alt.as_path()));
+    assert_eq!(
+        s.storage.moved_from_cache.as_deref(),
+        Some(alt_cache.as_path())
+    );
+    let text = s.to_toml();
+    assert!(text.contains("[storage]"), "{text}");
+    assert!(text.contains("zukunft = 3"), "{text}");
+    std::fs::write(&p, &text).unwrap();
+    let (s2, w2) = Settings::load(Some(&p));
+    assert_eq!(w2, None);
+    assert_eq!(s2, s);
+}
+
+#[test]
+fn storage_dir_relativ_ist_fehler() {
+    let dir = TempDir::new("settings-storage-rel");
+    let p = dir.join("settings.toml");
+    std::fs::write(&p, "[storage]\ndir = \"rel\"\n").unwrap();
+    let (s, w) = Settings::load(Some(&p));
+    let w = w.expect("Warnung erwartet");
+    assert!(w.contains("storage.dir: absoluter Pfad erwartet"), "{w}");
+    assert_eq!(s.storage.dir, None);
+}
+
+#[test]
+fn leere_storage_tabelle_wird_nicht_geschrieben() {
+    let (s, _) = Settings::load(None);
+    assert_eq!(s.storage.dir, None);
+    let text = s.to_toml();
+    assert!(!text.contains("[storage]"), "{text}");
+    // Leere Tabelle in der Datei wird ebenfalls nicht zurueckgeschrieben.
+    let dir = TempDir::new("settings-storage-leer");
+    let p = dir.join("settings.toml");
+    std::fs::write(&p, "[storage]\n").unwrap();
+    let (s, w) = Settings::load(Some(&p));
+    assert_eq!(w, None);
+    assert!(!s.to_toml().contains("[storage]"));
+}

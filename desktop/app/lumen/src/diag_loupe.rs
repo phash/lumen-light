@@ -160,6 +160,7 @@ pub(crate) fn headless_app(
         clock,
         registry,
         data_dir,
+        roots: None,
         settings_path: None,
         start: crate::cli::Args::default(),
         proxy_edge_override: None,

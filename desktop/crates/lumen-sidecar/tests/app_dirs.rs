@@ -178,3 +178,88 @@ fn cache_dir_env_und_xdg() {
         assert_eq!(p, data.join("cache"));
     }
 }
+
+// N11: Wurzeln aus `[storage] dir`, Env-Vorrang je Wurzel (Spec „Lumen-Ordner“).
+
+use lumen_sidecar::app_dirs::{CACHE_SUBDIR, RootSource, resolve_roots};
+
+fn p(s: &str) -> PathBuf {
+    PathBuf::from(s)
+}
+
+#[test]
+fn einstellung_setzt_beide_wurzeln() {
+    let setting = p("/d/L");
+    let r = resolve_roots(
+        None,
+        None,
+        Some(&setting),
+        Some(p("/plat/data")),
+        Some(p("/plat/cache")),
+    )
+    .expect("Wurzeln");
+    assert_eq!(r.data_dir, p("/d/L"));
+    assert_eq!(r.cache_dir, p("/d/L").join(CACHE_SUBDIR));
+    assert_eq!(r.cache_dir, p("/d/L").join("cache"));
+    assert_eq!(r.data_source, RootSource::Setting);
+    assert_eq!(r.cache_source, RootSource::Setting);
+    assert!(!r.any_env());
+}
+
+#[test]
+fn env_gewinnt_je_wurzel() {
+    let setting = p("/d/L");
+    let r = resolve_roots(
+        Some(p("/env/data")),
+        None,
+        Some(&setting),
+        Some(p("/plat/data")),
+        Some(p("/plat/cache")),
+    )
+    .expect("Wurzeln");
+    assert_eq!(r.data_dir, p("/env/data"));
+    assert_eq!(r.data_source, RootSource::Env);
+    assert_eq!(r.cache_dir, p("/d/L").join("cache"));
+    assert_eq!(r.cache_source, RootSource::Setting);
+    assert!(r.any_env());
+
+    // Spiegelfall: nur die Cache-Wurzel aus der Umgebung.
+    let r = resolve_roots(
+        None,
+        Some(p("/env/cache")),
+        Some(&setting),
+        Some(p("/plat/data")),
+        Some(p("/plat/cache")),
+    )
+    .expect("Wurzeln");
+    assert_eq!(r.data_dir, p("/d/L"));
+    assert_eq!(r.data_source, RootSource::Setting);
+    assert_eq!(r.cache_dir, p("/env/cache"));
+    assert_eq!(r.cache_source, RootSource::Env);
+    assert!(r.any_env());
+}
+
+#[test]
+fn ohne_einstellung_plattform() {
+    let r = resolve_roots(
+        None,
+        None,
+        None,
+        Some(p("/plat/data")),
+        Some(p("/plat/cache")),
+    )
+    .expect("Wurzeln");
+    assert_eq!(r.data_dir, p("/plat/data"));
+    assert_eq!(r.cache_dir, p("/plat/cache"));
+    assert_eq!(r.data_source, RootSource::Platform);
+    assert_eq!(r.cache_source, RootSource::Platform);
+    assert!(!r.any_env());
+}
+
+#[test]
+fn ohne_plattform_none() {
+    assert!(resolve_roots(None, None, None, None, None).is_none());
+    // Fehlt nur eine Plattform-Wurzel, gibt es ebenfalls keine Wurzeln.
+    assert!(resolve_roots(None, None, None, Some(p("/plat/data")), None).is_none());
+    assert!(resolve_roots(None, None, None, None, Some(p("/plat/cache"))).is_none());
+}

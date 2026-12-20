@@ -73,16 +73,20 @@ pub fn renderer_from(cc: &eframe::CreationContext<'_>) -> Option<render::WgpuRen
     ))
 }
 
-/// Katalog im Datenordner oeffnen (asynchron, Ergebnis per `poll`); ohne
-/// Daten- oder Cache-Ordner laeuft die App ohne Bibliothek.
-fn open_catalog(ctx: &egui::Context) -> Option<Box<dyn catalog_bridge::CatalogPort>> {
+/// Katalog in den aufgeloesten Wurzeln oeffnen (asynchron, Ergebnis per
+/// `poll`). Ohne Wurzeln (`storage_roots` = `None`) ruft `run` dies nicht auf,
+/// die App laeuft dann ohne Bibliothek.
+fn open_catalog(
+    ctx: &egui::Context,
+    roots: &lumen_sidecar::app_dirs::StorageRoots,
+) -> Box<dyn catalog_bridge::CatalogPort> {
     let paths = lumen_catalog::CatalogPaths {
-        data_dir: lumen_sidecar::app_dirs::data_dir()?,
-        cache_dir: lumen_sidecar::app_dirs::cache_dir()?,
+        data_dir: roots.data_dir.clone(),
+        cache_dir: roots.cache_dir.clone(),
     };
     let ctx = ctx.clone();
     let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || ctx.request_repaint());
-    Some(Box::new(lumen_catalog::Catalog::open(paths, notify)))
+    Box::new(lumen_catalog::Catalog::open(paths, notify))
 }
 
 /// GPU-Scheduler auf der Uhr der App und (mit Katalog) der Hintergrund-
@@ -122,7 +126,16 @@ pub fn run(args: cli::Args, env: lifecycle::StartEnv) -> eframe::Result {
             };
             let clock: Arc<dyn clock::Clock> = Arc::new(clock::SystemClock::new());
             let registry = Arc::new(lumen_raw::DecoderRegistry::with_builtin());
-            let catalog = open_catalog(&cc.egui_ctx);
+            // Eine Aufloesung der Wurzeln fuer die ganze Sitzung (N11, Spec
+            // „Lumen-Ordner“): Env > `[storage] dir` > Plattform je Wurzel.
+            let roots = lumen_sidecar::app_dirs::storage_roots(
+                settings::Settings::load(settings::Settings::default_path().as_deref())
+                    .0
+                    .storage
+                    .dir
+                    .as_deref(),
+            );
+            let catalog = roots.as_ref().map(|r| open_catalog(&cc.egui_ctx, r));
             let thumbs = thumb_deps(
                 &renderer,
                 &clock,
@@ -140,7 +153,7 @@ pub fn run(args: cli::Args, env: lifecycle::StartEnv) -> eframe::Result {
                     Arc::clone(&thumbs.sched),
                     Arc::clone(&registry),
                     catalog_bridge::system_cpu_budget(),
-                    lumen_sidecar::app_dirs::data_dir(),
+                    roots.as_ref().map(|r| r.data_dir.clone()),
                     notify,
                 )) as Box<dyn export_worker::ExportBackend>
             };
@@ -149,7 +162,8 @@ pub fn run(args: cli::Args, env: lifecycle::StartEnv) -> eframe::Result {
                 renderer,
                 clock,
                 registry,
-                data_dir: lumen_sidecar::app_dirs::data_dir(),
+                data_dir: roots.as_ref().map(|r| r.data_dir.clone()),
+                roots,
                 settings_path: settings::Settings::default_path(),
                 start: args,
                 proxy_edge_override: None,

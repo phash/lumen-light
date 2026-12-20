@@ -9,7 +9,8 @@
 //! Standardwerte), `[import]` (Fotowurzel, Karten-Banner, XMP schreiben,
 //! Sprache der Labelnamen), `[cache]` (1600er-Grenze). N8: `[export]`
 //! (zuletzt benutzte Export-Werte, Spec N8 „Dialog“). N7: `[presets]`
-//! `last_dir` (letzter Ordner der YAML-Dialoge). Unbekannte Schluessel
+//! `last_dir` (letzter Ordner der YAML-Dialoge). N11: `[storage]` (`dir`,
+//! `moved_from`, `moved_from_cache`; Spec „Lumen-Ordner“). Unbekannte Schluessel
 //! bleiben erhalten (privater `toml::Table`, auch in den N6-Tabellen). Eine defekte Datei (kein TOML, oder ein bekannter Schluessel
 //! mit falschem Typ) ergibt Standardwerte plus Warnung fuer stderr; das
 //! naechste Schreiben ersetzt sie (vorher Kopie nach `settings.toml.bak`,
@@ -71,6 +72,14 @@ const KEY_LAST_CHECK_AT: &str = "last_check_at";
 const KEY_DISMISSED: &str = "dismissed";
 const KEY_ONBOARDING: &str = "onboarding";
 const KEY_DONE: &str = "done";
+/// N11: `[storage]` (Spec „Lumen-Ordner“).
+pub const KEY_STORAGE: &str = "storage";
+/// `[storage] dir`: absoluter Pfad des Lumen-Ordners.
+pub const KEY_DIR: &str = "dir";
+/// `[storage] moved_from`: alter Datenordner nach dem Verschieben.
+pub const KEY_MOVED_FROM: &str = "moved_from";
+/// `[storage] moved_from_cache`: alter Cache-Ordner nach dem Verschieben.
+pub const KEY_MOVED_FROM_CACHE: &str = "moved_from_cache";
 /// Standard-Server des Marketplace (N9, `[net] server`).
 pub const NET_SERVER_DEFAULT: &str = "https://lumen.mr-development.de";
 /// Umgebungsvariable, die `[net] server` ueberschreibt (Tests, Spec „Crate lumen-net“).
@@ -527,6 +536,62 @@ impl OnboardingSettings {
     }
 }
 
+/// `[storage]` (N11, Spec „Lumen-Ordner“): Ort des Lumen-Ordners und nach
+/// dem Verschieben die alten Wurzeln. Alle Pfade muessen absolut sein (sonst
+/// ist die Datei defekt); leerer Text = nicht gesetzt. Ein Pfad ohne gueltiges
+/// UTF-8 faellt beim Schreiben weg (wie `last_folder`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StorageSettings {
+    pub dir: Option<PathBuf>,
+    pub moved_from: Option<PathBuf>,
+    pub moved_from_cache: Option<PathBuf>,
+    extra: toml::Table,
+}
+
+impl StorageSettings {
+    fn from_table(mut t: toml::Table) -> Result<StorageSettings, String> {
+        let dir = take_abs_path(&mut t, KEY_DIR)?;
+        let moved_from = take_abs_path(&mut t, KEY_MOVED_FROM)?;
+        let moved_from_cache = take_abs_path(&mut t, KEY_MOVED_FROM_CACHE)?;
+        Ok(StorageSettings {
+            dir,
+            moved_from,
+            moved_from_cache,
+            extra: t,
+        })
+    }
+
+    fn to_table(&self) -> toml::Table {
+        let mut t = self.extra.clone();
+        for (key, p) in [
+            (KEY_DIR, &self.dir),
+            (KEY_MOVED_FROM, &self.moved_from),
+            (KEY_MOVED_FROM_CACHE, &self.moved_from_cache),
+        ] {
+            if let Some(p) = p.as_deref().and_then(Path::to_str) {
+                t.insert(key.into(), p.into());
+            }
+        }
+        t
+    }
+}
+
+/// `[storage].<key>` als absoluter Pfad; leer = `None`.
+fn take_abs_path(t: &mut toml::Table, key: &str) -> Result<Option<PathBuf>, String> {
+    match take_str(t, KEY_STORAGE, key)? {
+        None => Ok(None),
+        Some(v) if v.is_empty() => Ok(None),
+        Some(v) => {
+            let p = PathBuf::from(v);
+            if p.is_absolute() {
+                Ok(Some(p))
+            } else {
+                Err(format!("{KEY_STORAGE}.{key}: absoluter Pfad erwartet"))
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub single_key_shortcuts: bool,
@@ -543,6 +608,8 @@ pub struct Settings {
     pub update: UpdateSettings,
     /// N10: `[onboarding]`.
     pub onboarding: OnboardingSettings,
+    /// N11: `[storage]`.
+    pub storage: StorageSettings,
     /// Unbekannte Schluessel, unveraendert zurueckgeschrieben.
     extra: toml::Table,
 }
@@ -561,6 +628,7 @@ impl Default for Settings {
             net: NetSettings::default(),
             update: UpdateSettings::default(),
             onboarding: OnboardingSettings::default(),
+            storage: StorageSettings::default(),
             extra: toml::Table::new(),
         }
     }
@@ -871,6 +939,7 @@ impl Settings {
         s.net = NetSettings::from_table(take_table(&mut extra, KEY_NET)?)?;
         s.update = UpdateSettings::from_table(take_table(&mut extra, KEY_UPDATE)?)?;
         s.onboarding = OnboardingSettings::from_table(take_table(&mut extra, KEY_ONBOARDING)?)?;
+        s.storage = StorageSettings::from_table(take_table(&mut extra, KEY_STORAGE)?)?;
         s.extra = extra;
         Ok(s)
     }
@@ -923,6 +992,10 @@ impl Settings {
         let onboarding = self.onboarding.to_table();
         if !onboarding.is_empty() {
             t.insert(KEY_ONBOARDING.into(), toml::Value::Table(onboarding));
+        }
+        let storage = self.storage.to_table();
+        if !storage.is_empty() {
+            t.insert(KEY_STORAGE.into(), toml::Value::Table(storage));
         }
         toml::to_string(&t).unwrap_or_default()
     }

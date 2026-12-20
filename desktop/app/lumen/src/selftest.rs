@@ -297,6 +297,7 @@ fn deps(renderer: WgpuRenderer) -> AppDeps<WgpuRenderer> {
         registry: Arc::new(DecoderRegistry::with_builtin()),
         // Ausweichordner wie im echten Lauf (LUMEN_DATA_DIR lenkt um).
         data_dir: app_dirs::data_dir(),
+        roots: None,
         // Die Einstellungen des Nutzers bleiben unberuehrt.
         settings_path: None,
         start: cli::Args::default(),

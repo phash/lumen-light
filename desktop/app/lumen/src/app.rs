@@ -245,6 +245,9 @@ pub struct AppDeps<R> {
     pub registry: Arc<DecoderRegistry>,
     /// Datenordner (Ausweichordner der Begleitdateien); `None` = keiner.
     pub data_dir: Option<PathBuf>,
+    /// Aufgeloeste Wurzeln (N11, `app_dirs::storage_roots`); `None` = keine
+    /// (Tests, Diagnose, Selbsttest, oder ohne Daten-/Cache-Ordner).
+    pub roots: Option<lumen_sidecar::app_dirs::StorageRoots>,
     /// `settings.toml`; `None` = Einstellungen nur im Speicher.
     pub settings_path: Option<PathBuf>,
     pub start: cli::Args,
@@ -292,6 +295,7 @@ impl<R> AppDeps<R> {
             clock,
             registry: Arc::new(DecoderRegistry::with_builtin()),
             data_dir: None,
+            roots: None,
             settings_path: None,
             start: cli::Args::default(),
             proxy_edge_override: None,
