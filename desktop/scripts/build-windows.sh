@@ -27,6 +27,7 @@
 # der Katalog-Selbsttest prueft loupe_tile_hash, presets_default und batch_applied.
 # N9 (Task 15): Testbinaries von lumen-net (alle Pflicht ausser e2e_stack, der braucht den
 # echten Stack und laeuft nur ueber desktop/scripts/n9-e2e.sh) und die Marketplace-Tests der App.
+# N11 (Task 14): Testbinaries fuer Lumen-Ordner, Verschieben, Onboarding und Schaerfe-Lauf sind Pflicht.
 # Kein Test fasst den echten Schluesselbund an (Attrappe FakeSlot); unter Windows wird der
 # Credential-Manager-Pfad (keyring windows-native) nur gebaut.
 set -euo pipefail
@@ -103,7 +104,12 @@ PFLICHT_TESTS=(lumen-gpu_variants lumen-gpu_masks_stage lumen-gpu_mask_coeffs lu
     lumen-catalog_presets lumen-catalog_batch lumen-catalog_edits
     lumen_loupe lumen_loupe_prefetch lumen_loupe_zoom lumen_loupe_sharpness lumen_compare
     lumen_preset_dialog lumen_preset_yaml lumen_batch_apply lumen_suggestion lumen_editor_loupe_1to1
-    lumen_marketplace_ui lumen_marketplace_account lumen_marketplace_publish)
+    lumen_marketplace_ui lumen_marketplace_account lumen_marketplace_publish
+    # N11: Schaerfe-Urteil, Lumen-Ordner (Aufloesung, Start ohne Ordner, Verschieben),
+    # Onboarding-Seite Lumen-Ordner, Schaerfe-Lauf und -Filter in der Bibliothek.
+    # lumen-catalog_lumen_dir und lumen-catalog_sharpness kommen ueber die Schleife unten.
+    lumen-gpu_sharpness_verdict lumen-sidecar_app_dirs
+    lumen_storage_move lumen_sharp_batch lumen_library_sharpness lumen_library_start lumen_onboarding)
 # N7: batch_vectors.json (lumen-catalog) ist per include_str! eingebettet, keine Kopie.
 # N6: jede Testdatei von lumen-catalog ist Pflicht (Volumes, Kartenerkennung,
 # Watcher, XMP und Kamera-Import laufen unter Windows anders als unter Linux).
