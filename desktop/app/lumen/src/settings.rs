@@ -65,6 +65,12 @@ const KEY_PRESETS: &str = "presets";
 const KEY_LAST_DIR: &str = "last_dir";
 const KEY_NET: &str = "net";
 const KEY_SERVER: &str = "server";
+const KEY_UPDATE: &str = "update";
+const KEY_CHECK: &str = "check";
+const KEY_LAST_CHECK_AT: &str = "last_check_at";
+const KEY_DISMISSED: &str = "dismissed";
+const KEY_ONBOARDING: &str = "onboarding";
+const KEY_DONE: &str = "done";
 /// Standard-Server des Marketplace (N9, `[net] server`).
 pub const NET_SERVER_DEFAULT: &str = "https://lumen.mr-development.de";
 /// Umgebungsvariable, die `[net] server` ueberschreibt (Tests, Spec „Crate lumen-net“).
@@ -461,6 +467,66 @@ impl NetSettings {
     }
 }
 
+/// `[update]` (N10): Update-Check. `check` fehlt = aus (keine Zustimmung).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UpdateSettings {
+    pub check: Option<bool>,
+    /// Sekunden UTC (Wanduhr) der letzten Pruefung.
+    pub last_check_at: Option<i64>,
+    /// Version, deren Banner ausgeblendet wurde.
+    pub dismissed: Option<String>,
+    extra: toml::Table,
+}
+
+impl UpdateSettings {
+    fn from_table(mut t: toml::Table) -> Result<UpdateSettings, String> {
+        let mut s = UpdateSettings {
+            check: take_bool(&mut t, KEY_UPDATE, KEY_CHECK)?,
+            last_check_at: take_int(&mut t, KEY_UPDATE, KEY_LAST_CHECK_AT)?,
+            dismissed: take_str(&mut t, KEY_UPDATE, KEY_DISMISSED)?,
+            extra: toml::Table::new(),
+        };
+        s.extra = t;
+        Ok(s)
+    }
+
+    fn to_table(&self) -> toml::Table {
+        let mut t = self.extra.clone();
+        if let Some(c) = self.check {
+            t.insert(KEY_CHECK.into(), c.into());
+        }
+        if let Some(a) = self.last_check_at {
+            t.insert(KEY_LAST_CHECK_AT.into(), a.into());
+        }
+        if let Some(d) = &self.dismissed {
+            t.insert(KEY_DISMISSED.into(), d.clone().into());
+        }
+        t
+    }
+}
+
+/// `[onboarding]` (N10): Einfuehrung schon gezeigt.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OnboardingSettings {
+    pub done: bool,
+    extra: toml::Table,
+}
+
+impl OnboardingSettings {
+    fn from_table(mut t: toml::Table) -> Result<OnboardingSettings, String> {
+        let done = take_bool(&mut t, KEY_ONBOARDING, KEY_DONE)?.unwrap_or(false);
+        Ok(OnboardingSettings { done, extra: t })
+    }
+
+    fn to_table(&self) -> toml::Table {
+        let mut t = self.extra.clone();
+        if self.done {
+            t.insert(KEY_DONE.into(), true.into());
+        }
+        t
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub single_key_shortcuts: bool,
@@ -473,6 +539,10 @@ pub struct Settings {
     pub presets: PresetSettings,
     /// N9: `[net]`.
     pub net: NetSettings,
+    /// N10: `[update]`.
+    pub update: UpdateSettings,
+    /// N10: `[onboarding]`.
+    pub onboarding: OnboardingSettings,
     /// Unbekannte Schluessel, unveraendert zurueckgeschrieben.
     extra: toml::Table,
 }
@@ -489,6 +559,8 @@ impl Default for Settings {
             export: ExportSettings::default(),
             presets: PresetSettings::default(),
             net: NetSettings::default(),
+            update: UpdateSettings::default(),
+            onboarding: OnboardingSettings::default(),
             extra: toml::Table::new(),
         }
     }
@@ -797,6 +869,8 @@ impl Settings {
         s.export = ExportSettings::from_table(take_table(&mut extra, KEY_EXPORT)?)?;
         s.presets = PresetSettings::from_table(take_table(&mut extra, KEY_PRESETS)?)?;
         s.net = NetSettings::from_table(take_table(&mut extra, KEY_NET)?)?;
+        s.update = UpdateSettings::from_table(take_table(&mut extra, KEY_UPDATE)?)?;
+        s.onboarding = OnboardingSettings::from_table(take_table(&mut extra, KEY_ONBOARDING)?)?;
         s.extra = extra;
         Ok(s)
     }
@@ -841,6 +915,14 @@ impl Settings {
         let net = self.net.to_table();
         if !net.is_empty() {
             t.insert(KEY_NET.into(), toml::Value::Table(net));
+        }
+        let update = self.update.to_table();
+        if !update.is_empty() {
+            t.insert(KEY_UPDATE.into(), toml::Value::Table(update));
+        }
+        let onboarding = self.onboarding.to_table();
+        if !onboarding.is_empty() {
+            t.insert(KEY_ONBOARDING.into(), toml::Value::Table(onboarding));
         }
         toml::to_string(&t).unwrap_or_default()
     }
