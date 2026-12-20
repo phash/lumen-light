@@ -6356,10 +6356,18 @@ impl<R: Renderer> LumenApp<R> {
     }
 
     /// Testhaken: das offene Bild hat (wieder) kein Vollbild (Export-
-    /// Rueckfall nach Bildwechsel, N8 Task 9).
+    /// Rueckfall nach Bildwechsel, N8 Task 9). Hinterlaesst den Zustand wie
+    /// `__reload_full`, nur ohne Neu-Decode: Vollbild abgegeben,
+    /// `full_available` aus. Nur nach `full_available` aufrufen, sonst setzt
+    /// ein spaetes `StageEvent::Full` das Vollbild wieder (N11 Task 1).
     #[doc(hidden)]
     pub fn __forget_full_image(&mut self) {
-        self.loader.__forget_full();
+        const NOCH_NICHT: &str =
+            "__forget_full_image: Vollbild noch nicht da, erst auf full_available warten";
+        let s = self.session.as_mut().expect(NOCH_NICHT);
+        assert!(s.full_available, "{NOCH_NICHT}");
+        drop(self.loader.take_full());
+        s.full_available = false;
     }
 
     /// Das offene Bild als Export-Eintrag: Stand im Speicher, volles Bild,
