@@ -247,12 +247,15 @@ pub fn corrupt_dialog(ctx: &egui::Context, backup: Option<&Path>) -> Option<Page
 
 /// Umschalter Bibliothek/Editor (`view-library`/`view-editor`, Rolle Tab,
 /// `aria-selected`); `editor_enabled = false` ohne geoeffnetes Bild.
-/// Liefert die angeklickte Ansicht.
+/// Liefert die angeklickte Ansicht. `overlay` = Lupe oder Vergleich offen
+/// (N11 Task 7): dann ist auch der gewaehlte Reiter klickbar (schliesst die
+/// Ebene).
 pub fn view_tabs(
     ui: &mut Ui,
     view: crate::view::View,
     editor_enabled: bool,
     marketplace: bool,
+    overlay: bool,
 ) -> Option<crate::view::View> {
     use crate::view::View;
     let mut out = None;
@@ -288,7 +291,7 @@ pub fn view_tabs(
                 n.set_selected(gewaehlt);
                 n.set_author_id(id.to_owned());
             });
-            if r.clicked() && !gewaehlt {
+            if r.clicked() && (!gewaehlt || overlay) {
                 out = Some(v);
             }
         }

@@ -120,7 +120,31 @@ pub struct CommandEnv {
     /// „Lumen-Ordner verschieben …“ moeglich (N11, Pre-Flight F8): Katalog
     /// offen, keine Wurzel aus der Umgebung. Nicht Teil von `EvalEnv`.
     pub move_lumen_folder: bool,
+    /// Die Lupe ist offen und ihr Bild erreichbar (`Reach::Ok`, dieselbe
+    /// Bedingung wie der Knopf `loupe-edit`): `builtin.view.editor` oeffnet
+    /// dann das Lupenbild (N11 Task 7). Nicht Teil von `EvalEnv`.
+    pub loupe_edit: bool,
 }
+
+/// Menuebefehle, die unter Lupe und Vergleich (`Overlay::Loupe`/
+/// `Overlay::Compare`) an bleiben (N11 Task 7, Positivliste): die drei
+/// Reiter (Bibliothek/Marketplace schliessen die Ebene zuerst, Editor nur
+/// unter der Lupe und mit `loupe_edit`), Beenden, die Schaerfe-Anzeige,
+/// Hilfe/Info und zwei Einstellungen. Jeder andere Menuebefehl und jeder
+/// Plugin-Befehl ist dort aus, auch jeder spaeter hinzugefuegte.
+pub const MENU_UNDER_OVERLAY: [&str; 11] = [
+    cmd::VIEW_LIBRARY,
+    cmd::VIEW_MARKETPLACE,
+    cmd::VIEW_EDITOR,
+    cmd::FILE_QUIT,
+    cmd::LOUPE_SHARPNESS_SET_OFF,
+    cmd::LOUPE_SHARPNESS_SET_EDGES,
+    cmd::LOUPE_SHARPNESS_SET_HEATMAP,
+    cmd::HELP_SHORTCUTS,
+    cmd::HELP_ABOUT,
+    cmd::LIBRARY_TOGGLE_XMP_WRITE,
+    cmd::LIBRARY_AUTO_ADVANCE,
+];
 
 impl CommandEnv {
     /// Spalte der Art in `mask_counts` (Position in `MaskKind::ALL`).
@@ -915,6 +939,19 @@ impl CommandBus {
         }
         if c.context == CommandContext::Library && !env.library {
             return false;
+        }
+        // Lupe/Vergleich (N11 Task 7): nur die Positivliste der Menuebefehle;
+        // `VIEW_EDITOR` umgeht `MIT_BILD`, weil die Lupe auch ohne Sitzung in
+        // den Editor fuehrt (Lupenbild).
+        if matches!(env.surface, Overlay::Loupe { .. } | Overlay::Compare) {
+            if c.id == cmd::VIEW_EDITOR {
+                return matches!(env.surface, Overlay::Loupe { .. }) && env.loupe_edit;
+            }
+            if (c.menu_path.is_some() || matches!(c.source, CommandSource::Plugin(_)))
+                && !MENU_UNDER_OVERLAY.contains(&c.id)
+            {
+                return false;
+            }
         }
         if c.source == CommandSource::Builtin && c.needs_editable && !env.editable {
             return false;

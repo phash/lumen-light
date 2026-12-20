@@ -1476,6 +1476,7 @@ impl<R: Renderer> LumenApp<R> {
             batch_apply: self.batch_apply_enabled(),
             batch_undo: self.batch_undo_enabled(),
             move_lumen_folder: self.move_allowed(),
+            loupe_edit: self.loupe_can_edit(),
         }
     }
 
@@ -1516,6 +1517,27 @@ impl<R: Renderer> LumenApp<R> {
             cmd::FILE_OPEN => self.start_dialog(),
             cmd::FILE_EXPORT => self.open_export_dialog(),
             cmd::FILE_QUIT => self.begin_quit(),
+            // N11 Task 7: unter der Lupe oeffnet „Editor“ das Lupenbild (wie
+            // der Knopf), „Bibliothek“/„Marketplace“ schliessen Lupe bzw.
+            // Vergleich zuerst; die Arbeit laeuft in `logic()`.
+            // Zeigt eine Lupe der Bibliothek gerade das Bild der Sitzung,
+            // geht es zurueck in diese Sitzung (Verlauf, `Full`-Rueckgabe)
+            // statt es neu zu oeffnen.
+            cmd::VIEW_EDITOR if self.loupe.is_some() && !self.loupe_on_session_image() => {
+                self.loupe_reqs.push(crate::loupe::LoupeReq::Action(
+                    crate::loupe::ui::LoupeAction::Edit,
+                ));
+            }
+            cmd::VIEW_LIBRARY | cmd::VIEW_MARKETPLACE
+                if self.loupe.is_some() || self.compare.is_some() =>
+            {
+                let v = if c == cmd::VIEW_LIBRARY {
+                    MainView::Library
+                } else {
+                    MainView::Marketplace
+                };
+                self.loupe_reqs.push(crate::loupe::LoupeReq::LeaveFor(v));
+            }
             cmd::VIEW_LIBRARY => self.set_view(MainView::Library),
             cmd::VIEW_EDITOR => self.set_view(MainView::Editor),
             cmd::VIEW_MARKETPLACE => self.set_view(MainView::Marketplace),
@@ -10352,8 +10374,11 @@ impl<R: Renderer> LumenApp<R> {
                 .is_enabled(cmd::VIEW_EDITOR, &self.command_env());
             let view = self.view;
             let marketplace = self.net.is_some();
+            let overlay = self.loupe.is_some() || self.compare.is_some();
             let wahl = egui::Panel::top("lumen-view-tabs")
-                .show(ui, |ui| pages::view_tabs(ui, view, editor_an, marketplace))
+                .show(ui, |ui| {
+                    pages::view_tabs(ui, view, editor_an, marketplace, overlay)
+                })
                 .inner;
             if let Some(v) = wahl {
                 self.dispatch(match v {

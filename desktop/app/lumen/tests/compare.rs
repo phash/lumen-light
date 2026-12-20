@@ -565,6 +565,23 @@ fn fokus_start_und_tab_reihenfolge() {
     );
 }
 
+/// N11 Task 7: im Vergleich ist der Reiter Editor aus, der Reiter
+/// Bibliothek schliesst den Vergleich, die Auswahl bleibt.
+#[test]
+fn reiter_im_vergleich() {
+    let mut t = vergleich();
+    t.oeffne_per_knopf();
+    assert!(t.l.aus(ids::VIEW_EDITOR), "Reiter Editor aus");
+    assert_eq!(t.l.app().dispatch(cmd::VIEW_EDITOR), None);
+    t.l.laufen(1);
+    assert!(t.offen(), "Vergleich weiter offen");
+    t.l.klick_id(ids::VIEW_LIBRARY);
+    t.l.laufen(3);
+    assert!(!t.offen(), "Vergleich zu");
+    assert_eq!(t.l.a().view(), MainView::Library);
+    assert_eq!(t.l.a().library().selection().len(), 2, "Auswahl bleibt");
+}
+
 #[test]
 fn vergleich_kein_modal_menue_sichtbar() {
     let mut t = vergleich();

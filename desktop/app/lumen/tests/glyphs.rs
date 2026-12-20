@@ -277,6 +277,7 @@ fn widgets_zeichnen(ui: &mut egui::Ui) {
         batch_apply: false,
         batch_undo: false,
         move_lumen_folder: false,
+        loupe_edit: false,
     };
     let verlauf = ui::HistoryAvail {
         can_undo: true,

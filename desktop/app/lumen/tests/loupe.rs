@@ -993,6 +993,105 @@ fn esc_schliesst_offenes_menue_zuerst() {
     assert!(!t.offen(), "zweites Esc schliesst die Lupe");
 }
 
+// ----- N11 Task 7: Reiter und Menue unter der Lupe -----
+
+#[test]
+fn reiter_editor_oeffnet_lupenbild_ohne_sitzung() {
+    let mut t = lupe(3);
+    t.l.klick_id(&ids::image_loupe(ImageId(2)));
+    t.l.laufen(2);
+    assert!(t.l.a().session().is_none(), "keine Sitzung");
+    assert!(!t.l.aus(ids::VIEW_EDITOR), "Reiter Editor an");
+    t.l.klick_id(ids::VIEW_EDITOR);
+    t.l.laufen(2);
+    assert!(!t.offen(), "Lupe zu");
+    assert_eq!(t.l.a().view(), MainView::Editor);
+    assert_eq!(t.l.a().session().and_then(|s| s.image_id), Some(ImageId(2)));
+}
+
+#[test]
+fn reiter_editor_folgt_geblaettertem_bild() {
+    let dir = TempDir::new("lupe-reiter-editor");
+    let mut z = HashMap::new();
+    let mut r = zeile(1);
+    r.path = testbild(&dir);
+    r.file_name = "bild.jpg".into();
+    z.insert(1, r);
+    let mut t = lupe_mit(4, mit_zeilen(z));
+    editor_mit_bild_1(&mut t);
+    t.l.app().dispatch(cmd::VIEW_LIBRARY);
+    t.l.laufen(30);
+    assert_eq!(t.l.a().view(), MainView::Library);
+    t.l.klick_id(&ids::image_loupe(ImageId(2)));
+    t.l.laufen(2);
+    t.l.app().dispatch(cmd::LOUPE_NEXT);
+    t.l.laufen(2);
+    assert_eq!(t.aktuell(), Some(3));
+    t.l.klick_id(ids::VIEW_EDITOR);
+    t.l.laufen(2);
+    assert!(!t.offen(), "Lupe zu");
+    assert_eq!(t.l.a().view(), MainView::Editor);
+    assert_eq!(t.l.a().session().and_then(|s| s.image_id), Some(ImageId(3)));
+}
+
+#[test]
+fn reiter_bibliothek_schliesst_lupe() {
+    let mut t = lupe(3);
+    t.l.klick_id(&ids::image_loupe(ImageId(2)));
+    t.l.laufen(2);
+    assert!(t.offen());
+    t.l.klick_id(ids::VIEW_LIBRARY);
+    t.l.laufen(3);
+    assert!(!t.offen(), "Lupe zu");
+    assert_eq!(t.l.a().view(), MainView::Library);
+    assert_eq!(
+        t.l.fokus_id().as_deref(),
+        Some(ids::image_tile(ImageId(2)).as_str())
+    );
+}
+
+#[test]
+fn reiter_marketplace_schliesst_lupe() {
+    let net = common::fake_net::FakeNet::new();
+    let port = net.clone();
+    let mut t = lupe_mit(
+        3,
+        Aufbau {
+            deps: Box::new(move |d| d.net = Some(port.port())),
+            ..Aufbau::default()
+        },
+    );
+    t.l.klick_id(&ids::image_loupe(ImageId(2)));
+    t.l.laufen(2);
+    assert!(t.offen());
+    t.l.klick_id(ids::MARKETPLACE_OPEN);
+    t.l.laufen(3);
+    assert!(!t.offen(), "Lupe zu");
+    assert_eq!(t.l.a().view(), MainView::Marketplace);
+    drop(net);
+}
+
+#[test]
+fn menue_export_unter_lupe_aus() {
+    let mut t = lupe(3);
+    t.l.klick_id(&ids::image_loupe(ImageId(2)));
+    t.l.laufen(2);
+    assert!(t.offen());
+    let modell = t.l.a().menu_model();
+    for id in [cmd::FILE_EXPORT, cmd::FILE_OPEN] {
+        let e = modell
+            .entries(lumen::ui::Menu::File)
+            .iter()
+            .find(|e| e.id == id)
+            .unwrap_or_else(|| panic!("{id} im Menue Datei"))
+            .clone();
+        assert!(!e.enabled, "{id} unter der Lupe aus");
+    }
+    assert_eq!(t.l.app().dispatch(cmd::FILE_EXPORT), None);
+    t.l.laufen(1);
+    assert!(t.offen(), "Lupe weiter offen");
+}
+
 #[test]
 fn genau_eine_announce_region() {
     let mut t = lupe(3);

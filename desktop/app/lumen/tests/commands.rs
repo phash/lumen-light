@@ -4,7 +4,9 @@ mod common;
 
 use egui_kittest::kittest::{NodeT, Queryable, by};
 use lumen::builtin_panels::panel_cmd;
-use lumen::commands::{Command, CommandBus, CommandContext, CommandEnv, CommandSource};
+use lumen::commands::{
+    Command, CommandBus, CommandContext, CommandEnv, CommandSource, MENU_UNDER_OVERLAY,
+};
 use lumen::session::banner_cmd;
 use lumen::strings;
 use lumen::ui::{self, HistoryAvail, Menu, MenuModel};
@@ -170,6 +172,7 @@ fn env(selection: u32, editable: bool) -> CommandEnv {
         batch_apply: false,
         batch_undo: false,
         move_lumen_folder: false,
+        loupe_edit: false,
     }
 }
 
@@ -932,5 +935,78 @@ fn lumen_ordner_verschieben_freischaltung() {
                 ..e
             }
         ));
+    }
+}
+
+/// N11 Task 7: unter Lupe und Vergleich sind nur die Menuebefehle der
+/// Positivliste `MENU_UNDER_OVERLAY` an (`VIEW_EDITOR` nur unter der Lupe,
+/// mit `loupe_edit`); jeder andere Menuebefehl und jeder Plugin-Befehl ist
+/// aus. Die Zahl der Menuebefehle kommt aus der Registry, nicht aus einer
+/// festen Konstante.
+#[test]
+fn menue_unter_lupe_und_vergleich() {
+    let mut bus = CommandBus::builtin();
+    bus.register(plugin_befehl("x.foo")).unwrap();
+    let voll = CommandEnv {
+        editor: true,
+        library: true,
+        selection: 1,
+        editable: true,
+        mask_counts: [0; 2],
+        card: true,
+        export: true,
+        surface: Overlay::None,
+        loupe_target: true,
+        loupe_can_zoom: true,
+        loupe_1to1: true,
+        pair: true,
+        has_presets: true,
+        catalog: true,
+        loaded_preset: true,
+        batch_apply: true,
+        batch_undo: true,
+        move_lumen_folder: true,
+        loupe_edit: true,
+    };
+    let menue: Vec<&'static str> = bus
+        .commands()
+        .iter()
+        .filter(|c| c.menu_path.is_some())
+        .map(|c| c.id)
+        .collect();
+    assert!(menue.contains(&cmd::FILE_MOVE_LUMEN_FOLDER));
+    for id in MENU_UNDER_OVERLAY {
+        assert!(menue.contains(&id), "{id} ist ein Menuebefehl");
+    }
+    for surface in [Overlay::Loupe { zoomed: false }, Overlay::Compare] {
+        let e = CommandEnv { surface, ..voll };
+        for &id in &menue {
+            let erwartet = MENU_UNDER_OVERLAY.contains(&id)
+                && !(id == cmd::VIEW_EDITOR && surface == Overlay::Compare);
+            assert_eq!(bus.is_enabled(id, &e), erwartet, "{id} unter {surface:?}");
+        }
+        assert!(!bus.is_enabled("x.foo", &e), "Plugin unter {surface:?}");
+    }
+    let lupe = CommandEnv {
+        surface: Overlay::Loupe { zoomed: true },
+        ..voll
+    };
+    assert!(!bus.is_enabled(cmd::FILE_MOVE_LUMEN_FOLDER, &lupe));
+    // VIEW_EDITOR unter der Lupe ohne Sitzung: nur mit `loupe_edit`.
+    let ohne_bild = CommandEnv {
+        selection: 0,
+        ..lupe
+    };
+    assert!(!bus.is_enabled(
+        cmd::VIEW_EDITOR,
+        &CommandEnv {
+            loupe_edit: false,
+            ..ohne_bild
+        }
+    ));
+    assert!(bus.is_enabled(cmd::VIEW_EDITOR, &ohne_bild));
+    // Gegenprobe ohne Ebene.
+    for id in [cmd::VIEW_LIBRARY, cmd::FILE_OPEN, cmd::EDIT_UNDO] {
+        assert!(bus.is_enabled(id, &voll), "{id} ohne Ebene");
     }
 }
