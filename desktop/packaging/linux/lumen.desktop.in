@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Lumen
+GenericName=RAW-Entwickler
+Comment=Fotos entwickeln und verwalten
+Exec=lumen %f
+Icon=lumen
+Terminal=false
+Categories=Graphics;Photography;
+StartupWMClass=lumen
+MimeType=@MIMETYPES@
