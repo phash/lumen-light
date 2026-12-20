@@ -354,6 +354,16 @@ test_ids! {
     EXPORT_QUIT_ANYWAY = "export-quit-anyway";
     EXPORT_QUIT_CANCEL = "export-quit-cancel";
 
+    // N11 Schaerfe pruefen (Task 10, Desktop-neu): Rueckfrage, Jobleiste,
+    // Abschluss-Hinweis.
+    SHARP_CONFIRM = "sharp-confirm";
+    SHARP_CONFIRM_START = "sharp-confirm-start";
+    SHARP_CONFIRM_CANCEL = "sharp-confirm-cancel";
+    SHARP_JOB = "sharp-job";
+    SHARP_JOB_CANCEL = "sharp-job-cancel";
+    SHARP_DONE = "sharp-done";
+    SHARP_DONE_CLOSE = "sharp-done-close";
+
     // N7 Lupe (`Loupe.tsx`).
     LOUPE = "loupe";
     LOUPE_DIALOG = "loupe-dialog";

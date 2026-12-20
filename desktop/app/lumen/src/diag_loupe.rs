@@ -177,6 +177,7 @@ pub(crate) fn headless_app(
         reveal: None,
         thumbs: Some(thumbs),
         export: None,
+        sharp: None,
         loupe_open: None,
         net: None,
         browser: None,

@@ -140,10 +140,13 @@ fn quelle(conn: &Connection, source: Source) -> rusqlite::Result<Option<Bedingun
 /// Literal darin, damit die Bind-Reihenfolge der uebrigen Filterparameter
 /// gleich bleibt. Regel = `lumen_core::library::sharpness::sharpness_state`:
 /// haben Urteil und Bild einen Inhalts-Hash, zaehlt nur dessen Gleichheit,
-/// sonst Groesse + mtime (Preflight F12).
+/// sonst Groesse + mtime (Preflight F12). Wie `image_row` gilt ein Urteil
+/// ohne `sharp_size`/`sharp_mtime_ns` nie (dort gibt es dann keinen
+/// `SharpnessRecord`), auch bei gleichem Hash.
 static SHARP_VALID_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "COALESCE((sharp_version = {SHARPNESS_VERDICT_VERSION} AND sharp_verdict IS NOT NULL AND \
+         sharp_size IS NOT NULL AND sharp_mtime_ns IS NOT NULL AND \
          (CASE WHEN sharp_sha256 IS NOT NULL AND content_sha256 IS NOT NULL \
          THEN sharp_sha256 = content_sha256 \
          ELSE (sharp_size = size AND sharp_mtime_ns = mtime_ns) END)), 0)"

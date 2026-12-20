@@ -323,6 +323,18 @@ const EXPORT: &[&str] = &[
     ids::EXPORT_QUIT_CANCEL,
 ];
 
+/// N11 Schaerfe pruefen (Task 10): Rueckfrage, Jobleiste, Abschluss
+/// (Szenario `tests/library_sharpness.rs` `testids_vollstaendig`).
+const SCHAERFE_PRUEFEN: &[&str] = &[
+    ids::SHARP_CONFIRM,
+    ids::SHARP_CONFIRM_START,
+    ids::SHARP_CONFIRM_CANCEL,
+    ids::SHARP_JOB,
+    ids::SHARP_JOB_CANCEL,
+    ids::SHARP_DONE,
+    ids::SHARP_DONE_CLOSE,
+];
+
 /// N7 Lupe: Szenarien `tests/loupe.rs` `testids_vollstaendig` (Task 4) und
 /// `tests/loupe_zoom.rs` `zoom_testids_vollstaendig` (Task 6).
 const LUPE: &[&str] = &[
@@ -515,6 +527,7 @@ fn ids_vollstaendig_abgedeckt() {
         WATCHER,
         XMP,
         EXPORT,
+        SCHAERFE_PRUEFEN,
         LUPE,
         VERGLEICH,
         SCHAERFE,

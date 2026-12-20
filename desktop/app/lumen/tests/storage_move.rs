@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use common::fake_catalog::{FakeCatalog, FakeCatalogOpener};
 use common::fake_export::FakeExport;
+use common::fake_sharp::FakeSharp;
 use common::{TempDir, by_test_id, query_by_test_id};
 use egui::vec2;
 use egui_kittest::Harness;
@@ -114,6 +115,7 @@ struct M {
     spawns: Aufrufe,
     dialog: OrdnerDialog,
     export: FakeExport,
+    sharp: FakeSharp,
     /// Basis (kanonisch), alter Lumen-Ordner `basis/alt`.
     basis: PathBuf,
     alt: PathBuf,
@@ -148,11 +150,13 @@ fn app_mit(
     let spawns: Aufrufe = Arc::default();
     let dialog = OrdnerDialog::default();
     let export = FakeExport::default();
+    let sharp = FakeSharp::default();
     let mut port = Some(fake.port());
     let mut op = Some(opener.boxed());
     let sp = Arc::clone(&spawns);
     let dl = dialog.clone();
     let ex = export.clone();
+    let sh = sharp.clone();
     let h = Harness::builder()
         .with_size(vec2(1420.0, 760.0))
         .build_eframe(move |cc| {
@@ -165,6 +169,7 @@ fn app_mit(
             deps.restart_spawner = Some(Box::new(FakeSpawner(Arc::clone(&sp))));
             deps.file_dialog = Some(Box::new(dl.clone()));
             deps.export = Some(Box::new(ex.clone()));
+            deps.sharp = Some(Box::new(sh.clone()));
             deps.volumes = Some(Box::new(lumen_catalog::volumes::FakeVolumes::new(vec![
                 lumen_catalog::VolumeInfo {
                     identity: "path:/".into(),
@@ -184,6 +189,7 @@ fn app_mit(
         spawns,
         dialog,
         export,
+        sharp,
         basis,
         alt,
         _tmp: tmp,
@@ -359,6 +365,24 @@ fn laufender_job_blockiert() {
     assert!(!m.gibt(ids::MOVE_BUSY));
     assert!(!ziel.exists());
     assert!(!m.app().__catalog_is_none());
+}
+
+/// N11 Task 10: eine laufende Schaerfe-Pruefung blockiert das Verschieben
+/// wie ein Export (`work_in_flight`), ohne Ordnerdialog.
+#[test]
+fn laufender_schaerfe_lauf_blockiert_verschieben() {
+    let mut m = app("move-busy-sharp");
+    m.sharp.set_running(true);
+    let ziel = m.basis.join("neu");
+    m.verschieben_nach(&ziel);
+    assert_eq!(m.app().__move_view(), Some(&MoveView::Busy));
+    m.warte_id(ids::MOVE_BUSY);
+    std::thread::sleep(Duration::from_millis(50));
+    m.h.step();
+    assert_eq!(m.dialog_aufrufe(), 0);
+    assert!(!m.gibt(ids::MOVE_CONFIRM));
+    m.klick(ids::MOVE_CLOSE);
+    assert!(!ziel.exists());
 }
 
 #[test]

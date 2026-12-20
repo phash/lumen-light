@@ -45,6 +45,7 @@ pub mod render;
 pub mod selftest;
 pub mod session;
 pub mod settings;
+pub mod sharp_batch;
 pub mod start_state;
 pub mod storage;
 pub mod strings;
@@ -165,6 +166,15 @@ pub fn run(args: cli::Args, env: lifecycle::StartEnv) -> eframe::Result {
                     notify,
                 )) as Box<dyn export_worker::ExportBackend>
             };
+            // Schaerfe-Pruefung `lumen-sharp-batch` (N11): wartet ohne Auftrag.
+            let sharp = {
+                let ctx = cc.egui_ctx.clone();
+                let notify: lumen_raw::Notify = Arc::new(move || ctx.request_repaint());
+                Box::new(sharp_batch::SharpBatch::spawn(
+                    Arc::clone(&registry),
+                    notify,
+                )) as Box<dyn sharp_batch::SharpBatchPort>
+            };
             let thumbs = Some(thumbs);
             let deps = AppDeps {
                 renderer,
@@ -188,6 +198,7 @@ pub fn run(args: cli::Args, env: lifecycle::StartEnv) -> eframe::Result {
                 reveal: Some(Arc::new(open_ui::SystemReveal)),
                 thumbs,
                 export: Some(export),
+                sharp: Some(sharp),
                 loupe_open: None,
                 // N9: Thread `lumen-net` erst beim ersten Auftrag; Adresse
                 // setzt `LumenApp::new` aus `[net] server`.

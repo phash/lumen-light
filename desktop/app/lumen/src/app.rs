@@ -125,6 +125,7 @@ use crate::{START_WINDOW_SIZE, cli, device, strings, theme};
 
 mod batch;
 mod publish;
+mod sharp;
 
 /// Wofuer ein Readback von `out_full` laeuft (Spec „Auto-Ton und Auto-WB“,
 /// „WB-Pipette“).
@@ -287,6 +288,9 @@ pub struct AppDeps<R> {
     /// Export-Thread `lumen-export` (N8 Task 8); `None` = kein Export
     /// (Tests, Selbsttest).
     pub export: Option<Box<dyn ExportBackend>>,
+    /// Schaerfe-Pruefung `lumen-sharp-batch` (N11 Task 10); `None` = keine
+    /// (Tests, Selbsttest, Diagnose).
+    pub sharp: Option<Box<dyn crate::sharp_batch::SharpBatchPort>>,
     /// Decode der Lupe (N7 Task 4); `None` = echter Thread
     /// `lumen-loupe-open` ueber `registry`.
     pub loupe_open: Option<Box<dyn LoupeOpenPort>>,
@@ -323,6 +327,7 @@ impl<R> AppDeps<R> {
             reveal: None,
             thumbs: None,
             export: None,
+            sharp: None,
             loupe_open: Some(Box::new(FakeLoupeOpen::default())),
             net: None,
             browser: None,
@@ -640,6 +645,8 @@ pub struct LumenApp<R: Renderer> {
     readback_pending: Option<ReadbackPurpose>,
     /// N7 Task 14: Batch-Apply, Toast und Rueckgaengig (`app/batch.rs`).
     batch: batch::BatchUi,
+    /// Schaerfe-Pruefung (N11 Task 10).
+    sharp: sharp::SharpUi,
     /// N7 Task 12: offener Preset-Dialog.
     preset_dialog: Option<PresetDialog>,
     /// Ausloeser des Preset-Dialogs fuer die Fokus-Rueckgabe beim Schliessen
@@ -1223,6 +1230,7 @@ impl<R: Renderer> LumenApp<R> {
             readback_wanted: None,
             readback_pending: None,
             batch: batch::BatchUi::default(),
+            sharp: sharp::SharpUi::new(deps.sharp),
             preset_dialog: None,
             preset_return: None,
             preset_from_button: false,
@@ -1473,6 +1481,7 @@ impl<R: Renderer> LumenApp<R> {
             has_presets: self.has_presets(),
             catalog: self.catalog.is_some() && self.library.is_open(),
             loaded_preset: self.view == MainView::Editor && self.loaded_preset_id().is_some(),
+            sharpness_check: self.sharpness_check_allowed(),
             batch_apply: self.batch_apply_enabled(),
             batch_undo: self.batch_undo_enabled(),
             move_lumen_folder: self.move_allowed(),
@@ -1599,6 +1608,7 @@ impl<R: Renderer> LumenApp<R> {
             }
             cmd::IMPORT_ADD_FOLDER => self.start_folder_dialog(),
             cmd::FILE_MOVE_LUMEN_FOLDER => self.start_move(),
+            cmd::LIBRARY_SHARPNESS_CHECK => self.start_sharp_check(),
             cmd::IMPORT_CARD => {
                 // Dieselbe Karte wie im Banner (zuletzt erkannte, nicht
                 // ausgeblendete), sonst die zuletzt erkannte.
@@ -1787,6 +1797,8 @@ impl<R: Renderer> LumenApp<R> {
             self.on_old_data_action(crate::ui::storage_move::OldDataAction::Close);
         } else if self.old_data.is_some() {
             // Loeschen laeuft: Esc wartet.
+        } else if self.sharp.confirm.is_some() {
+            self.sharp.action = Some(crate::ui::sharp_dialog::SharpConfirmAction::Cancel);
         } else if self.batch.dialog.is_some() {
             self.close_batch_dialog();
         } else if self.preset_dialog.is_some() {
@@ -1870,6 +1882,7 @@ impl<R: Renderer> LumenApp<R> {
             || self.export_result.is_some()
             || self.preset_dialog.is_some()
             || self.batch.dialog.is_some()
+            || self.sharp.confirm.is_some()
     }
 
     /// Ebene fuer Tasten und Esc: ein Dialog liegt immer oben (auch ueber
@@ -2771,6 +2784,11 @@ impl<R: Renderer> LumenApp<R> {
                 | CatalogEvent::PresetDeleted { .. }
                 | CatalogEvent::PresetFailed { .. }) => {
                     self.on_preset_event(e);
+                    continue;
+                }
+                // N11 Task 10: Kandidaten fuer „Schärfe prüfen“.
+                CatalogEvent::SharpnessCandidates { req, items, valid } => {
+                    self.on_sharp_candidates(req, items, valid);
                     continue;
                 }
                 // N9: Marketplace-Preset angelegt (oder schon vorhanden).
@@ -3818,10 +3836,12 @@ impl<R: Renderer> LumenApp<R> {
 
     /// Laufende Arbeit, die das Verschieben verbietet (Spec „Verschieben“
     /// Schritt 3, gleiche Grundlage wie `begin_quit_at`): Katalog-Jobs,
-    /// Export (laufend, wartend, Veroeffentlichen) und Schreibauftraege.
+    /// Export (laufend, wartend, Veroeffentlichen), Schaerfe-Pruefung (N11
+    /// Task 10) und Schreibauftraege.
     fn work_in_flight(&self) -> bool {
         self.library.jobs().next().is_some()
             || self.export.as_ref().is_some_and(|e| e.running())
+            || self.sharp_running()
             || !self.export_pending.is_empty()
             || self.publish_sent()
             || !self.upserts.is_empty()
@@ -5857,6 +5877,8 @@ impl<R: Renderer> LumenApp<R> {
         self.tick_publish();
         self.tick_catalog_open(now);
         self.tick_loupe(ctx, now);
+        // Nach Lupe und Export: Pause folgt ihrem Stand in diesem Frame.
+        self.tick_sharp();
         self.note_edit(now);
         self.refresh_sidebar_model();
         if let Err(e) = self.settings_writer.tick() {
@@ -7281,6 +7303,9 @@ impl<R: Renderer> LumenApp<R> {
             self.cancel_export(id);
         }
         self.export_pending.clear();
+        // N11: die Schaerfe-Pruefung bricht mit ab (fertige Urteile sind
+        // schon gespeichert).
+        self.cancel_sharp();
         self.begin_quit();
     }
 
@@ -7412,6 +7437,7 @@ impl<R: Renderer> LumenApp<R> {
             && self.export_jobs.open_progress().is_none()
             && self.export_pending.is_empty()
             && !self.publish_sent()
+            && !self.sharp_running()
         {
             self.export_quit_ask = false;
             self.begin_quit();
@@ -7456,7 +7482,8 @@ impl<R: Renderer> LumenApp<R> {
             && *self.quit.phase() == crate::lifecycle::QuitPhase::Idle
             && (self.export.as_ref().is_some_and(|e| e.running())
                 || !self.export_pending.is_empty()
-                || self.publish_sent())
+                || self.publish_sent()
+                || self.sharp_running())
         {
             self.export_quit_ask = true;
             return;
@@ -9791,6 +9818,13 @@ impl<R: Renderer> LumenApp<R> {
         {
             self.on_old_data_action(a);
         }
+        // N11 Task 10: Rueckfrage „Schärfe prüfen“ (Starten in `logic()`).
+        if self.sharp.action.is_none()
+            && let Some(c) = self.sharp.confirm.as_mut()
+            && let Some(a) = crate::ui::sharp_dialog::show(ui.ctx(), c.items.len(), &mut c.focus)
+        {
+            self.sharp.action = Some(a);
+        }
         if let CatalogPhase::Corrupt { backup } = self.library.phase() {
             let backup = backup.clone();
             if let Some(a) = pages::corrupt_dialog(ui.ctx(), backup.as_deref()) {
@@ -9892,7 +9926,8 @@ impl<R: Renderer> LumenApp<R> {
         }
         if let Some((done, total)) = self.export_quit_question() {
             let export = (total > 0).then_some((done, total));
-            match quit::show_export(ctx, export, self.publish_sent()) {
+            let sharp = self.sharp_quit_progress();
+            match quit::show_export(ctx, export, sharp, self.publish_sent()) {
                 quit::Answer::QuitAnyway => self.confirm_quit_export(),
                 quit::Answer::Cancel => self.keep_export_running(),
                 quit::Answer::None => {}
@@ -9907,7 +9942,14 @@ impl<R: Renderer> LumenApp<R> {
             self.export_jobs.open().map(|j| j.progress).collect();
         let wartend = self.export_waiting_bar();
         let fertig = self.export_done_job().cloned();
-        if laufend.is_empty() && wartend.is_empty() && fertig.is_none() {
+        let schaerfe = self.sharp_line();
+        let schaerfe_fertig = self.sharp_done();
+        if laufend.is_empty()
+            && wartend.is_empty()
+            && fertig.is_none()
+            && schaerfe.is_none()
+            && schaerfe_fertig.is_none()
+        {
             return;
         }
         let gpu_wartet = self.thumbs.gpu_budget_waiting(self.clock.now());
@@ -9923,13 +9965,18 @@ impl<R: Renderer> LumenApp<R> {
                 job_bar::show(
                     ui,
                     std::iter::empty(),
-                    &laufend,
-                    gpu_wartet,
-                    &wartend,
-                    fertig.as_ref(),
+                    &job_bar::JobBarView {
+                        export: &laufend,
+                        gpu_wartet,
+                        waiting: &wartend,
+                        done: fertig.as_ref(),
+                        sharp: schaerfe,
+                        sharp_done: schaerfe_fertig,
+                    },
                 )
             })
             .inner;
+        self.on_sharp_bar(out.sharp_cancel, out.sharp_done_close);
         for j in out.export {
             self.cancel_export(j);
         }
@@ -10000,12 +10047,17 @@ impl<R: Renderer> LumenApp<R> {
         let mut export_abbruch = Vec::new();
         let mut wartend_abbruch = Vec::new();
         let mut export_aktion = None;
+        let schaerfe = self.sharp_line();
+        let schaerfe_fertig = self.sharp_done();
+        let mut schaerfe_aus = (false, false);
         let lib = &mut self.library;
         if offen
             && (lib.jobs().next().is_some()
                 || !export_laufend.is_empty()
                 || !export_wartend.is_empty()
-                || export_fertig.is_some())
+                || export_fertig.is_some()
+                || schaerfe.is_some()
+                || schaerfe_fertig.is_some())
         {
             egui::Panel::bottom("lumen-job-bar")
                 .exact_size(job_bar::BAR_H)
@@ -10019,11 +10071,16 @@ impl<R: Renderer> LumenApp<R> {
                     let (out, a) = job_bar::show(
                         ui,
                         lib.jobs(),
-                        &export_laufend,
-                        gpu_wartet,
-                        &export_wartend,
-                        export_fertig.as_ref(),
+                        &job_bar::JobBarView {
+                            export: &export_laufend,
+                            gpu_wartet,
+                            waiting: &export_wartend,
+                            done: export_fertig.as_ref(),
+                            sharp: schaerfe,
+                            sharp_done: schaerfe_fertig,
+                        },
                     );
+                    schaerfe_aus = (out.sharp_cancel, out.sharp_done_close);
                     job_abbruch = out.catalog;
                     export_abbruch = out.export;
                     wartend_abbruch = out.waiting;
@@ -10215,6 +10272,7 @@ impl<R: Renderer> LumenApp<R> {
         for j in export_abbruch {
             self.cancel_export(j);
         }
+        self.on_sharp_bar(schaerfe_aus.0, schaerfe_aus.1);
         for n in wartend_abbruch {
             self.cancel_waiting_export(n);
         }

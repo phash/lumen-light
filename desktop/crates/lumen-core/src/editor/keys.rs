@@ -125,6 +125,8 @@ pub mod cmd {
     // N7 Task 4: Lupe (Tasten dazu bringt Task 8).
     pub const LIBRARY_LOUPE_OPEN: &str = "builtin.library.loupe_open";
     pub const LIBRARY_AUTO_ADVANCE: &str = "builtin.library.auto_advance";
+    // N11 Task 10: „Bibliothek → Schärfe prüfen“ (ohne Taste).
+    pub const LIBRARY_SHARPNESS_CHECK: &str = "builtin.library.sharpness_check";
     pub const LOUPE_PREV: &str = "builtin.loupe.prev";
     pub const LOUPE_NEXT: &str = "builtin.loupe.next";
     pub const LOUPE_CLOSE: &str = "builtin.loupe.close";

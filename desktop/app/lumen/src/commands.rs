@@ -13,7 +13,9 @@
 //!    `builtin.import.card` braucht eine erkannte Karte (`CommandEnv::card`),
 //!    `builtin.file.export` ein exportierbares Ziel (`CommandEnv::export`, N8),
 //!    `builtin.file.move_lumen_folder` einen offenen Katalog ohne Wurzel aus
-//!    der Umgebung (`CommandEnv::move_lumen_folder`, N11).
+//!    der Umgebung (`CommandEnv::move_lumen_folder`, N11),
+//!    `builtin.library.sharpness_check` einen Katalog ohne laufende
+//!    Schaerfe-Pruefung (`CommandEnv::sharpness_check`, N11).
 //! 3. Masken-Kontingent (nur eingebaute Add-Befehle, Spec „Tastenbelegung“):
 //!    aus, wenn die Art schon `max_count` Masken hat.
 //! 4. `enabled_when` ueber den Ausdrucks-Auswerter aus
@@ -124,6 +126,10 @@ pub struct CommandEnv {
     /// Bedingung wie der Knopf `loupe-edit`): `builtin.view.editor` oeffnet
     /// dann das Lupenbild (N11 Task 7). Nicht Teil von `EvalEnv`.
     pub loupe_edit: bool,
+    /// „Bibliothek → Schärfe prüfen“ moeglich (N11 Task 10, Pre-Flight F8):
+    /// Katalog offen, Bilder in der Ansicht, kein Lauf und keine offene
+    /// Anfrage. Nicht Teil von `EvalEnv`.
+    pub sharpness_check: bool,
 }
 
 /// Menuebefehle, die unter Lupe und Vergleich (`Overlay::Loupe`/
@@ -727,6 +733,11 @@ impl CommandBus {
             ),
             // N7 Task 14: Batch-Apply auf die Auswahl.
             (cmd::PRESETS_BATCH_APPLY, strings::CMD_PRESETS_BATCH_APPLY),
+            // N11 Task 10: Schaerfe der angezeigten Bilder pruefen.
+            (
+                cmd::LIBRARY_SHARPNESS_CHECK,
+                strings::CMD_LIBRARY_SHARPNESS_CHECK,
+            ),
         ] {
             bus.register(Command {
                 id,
@@ -978,6 +989,9 @@ impl CommandBus {
             return false;
         }
         if c.id == cmd::FILE_MOVE_LUMEN_FOLDER && !env.move_lumen_folder {
+            return false;
+        }
+        if c.id == cmd::LIBRARY_SHARPNESS_CHECK && !env.sharpness_check {
             return false;
         }
         // Lupe (N7 Task 4): Oeffnen nur mit Ziel und ohne andere Ebene,

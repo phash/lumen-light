@@ -23,6 +23,7 @@ pub mod overlay;
 pub mod panels;
 pub mod preset_dialog;
 pub mod quit;
+pub mod sharp_dialog;
 pub mod sidebar;
 pub mod slider;
 pub mod step_checkboxes;

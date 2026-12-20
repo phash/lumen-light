@@ -66,12 +66,28 @@ pub fn export_text(done: u64, total: u64) -> String {
     )
 }
 
+/// „Schärfe-Prüfung läuft (12 / 480). Beenden bricht sie ab.“
+pub fn sharp_text(done: u64, total: u64) -> String {
+    format!(
+        "{}{done}{}{total}{}",
+        strings::SHARP_QUIT_PREFIX,
+        strings::SHARP_QUIT_SEP,
+        strings::SHARP_QUIT_SUFFIX
+    )
+}
+
 /// Rueckfrage beim Beenden mit laufendem Export (Spec N8 „Fortschritt,
-/// Abbruch, Fehler“): „Trotzdem beenden“ bricht den Export ab, „Abbrechen“
-/// (auch Esc und Klick daneben) laesst ihn weiterlaufen.
-/// `export` = (bearbeitet, gesamt) offener Stapel, `publishing` = ein
+/// Abbruch, Fehler“) bzw. laufender Schaerfe-Pruefung (N11): „Trotzdem
+/// beenden“ bricht beide ab, „Abbrechen“ (auch Esc und Klick daneben)
+/// laesst sie weiterlaufen. `export` = (bearbeitet, gesamt) offener Stapel,
+/// `sharp` = (bearbeitet, gesamt) der Schaerfe-Pruefung, `publishing` = ein
 /// gesendetes Veroeffentlichen wartet auf die Antwort.
-pub fn show_export(ctx: &egui::Context, export: Option<(u64, u64)>, publishing: bool) -> Answer {
+pub fn show_export(
+    ctx: &egui::Context,
+    export: Option<(u64, u64)>,
+    sharp: Option<(u64, u64)>,
+    publishing: bool,
+) -> Answer {
     let mut antwort = Answer::None;
     let m = egui::Modal::new(Id::unique("lumen-export-quit"))
         .frame(card_frame())
@@ -84,6 +100,9 @@ pub fn show_export(ctx: &egui::Context, export: Option<(u64, u64)>, publishing: 
                 |ui| {
                     if let Some((done, total)) = export {
                         ui.label(RichText::new(export_text(done, total)).color(theme::STONE_200));
+                    }
+                    if let Some((done, total)) = sharp {
+                        ui.label(RichText::new(sharp_text(done, total)).color(theme::STONE_200));
                     }
                     if publishing {
                         ui.label(RichText::new(strings::PUBLISH_QUIT).color(theme::STONE_200));

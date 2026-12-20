@@ -73,12 +73,14 @@ const ALLE: [&str; 46] = [
 ];
 
 /// Menue „Bibliothek“ (Plan N6 Task 15/20): Kontext Bibliothek.
-const MENU_BIBLIOTHEK: [&str; 4] = [
+const MENU_BIBLIOTHEK: [&str; 5] = [
     cmd::LIBRARY_RESCAN,
     cmd::LIBRARY_REMOVE_SELECTED,
     cmd::LIBRARY_REBUILD_THUMBS,
     // N7 Task 14: „Bibliothek → Preset auf Auswahl anwenden …“.
     cmd::PRESETS_BATCH_APPLY,
+    // N11 Task 10: „Bibliothek → Schärfe prüfen“.
+    cmd::LIBRARY_SHARPNESS_CHECK,
 ];
 
 /// Bibliotheks-Befehle (Plan N6 Task 14): ohne Menue, Kontext Bibliothek.
@@ -173,6 +175,7 @@ fn env(selection: u32, editable: bool) -> CommandEnv {
         batch_undo: false,
         move_lumen_folder: false,
         loupe_edit: false,
+        sharpness_check: false,
     }
 }
 
@@ -478,6 +481,7 @@ fn menue_pfade() {
             cmd::LIBRARY_REMOVE_SELECTED,
             cmd::LIBRARY_REBUILD_THUMBS,
             cmd::PRESETS_BATCH_APPLY,
+            cmd::LIBRARY_SHARPNESS_CHECK,
             cmd::LIBRARY_TOGGLE_XMP_WRITE,
             // Abschluss-Review R1: Auto-Weiter als Haekchen (Spec
             // „Tastenbelegung“, Menue-only-Umschalter).
@@ -566,7 +570,13 @@ fn menue_pfade() {
         strings::MENU_FILE_MOVE_LUMEN_FOLDER,
         "Lumen-Ordner verschieben …"
     );
-    assert_eq!(im_menue, 37);
+    // N11 Task 10: „Bibliothek → Schärfe prüfen“.
+    assert_eq!(
+        titel(cmd::LIBRARY_SHARPNESS_CHECK),
+        strings::CMD_LIBRARY_SHARPNESS_CHECK
+    );
+    assert_eq!(strings::CMD_LIBRARY_SHARPNESS_CHECK, "Schärfe prüfen");
+    assert_eq!(im_menue, 38);
 }
 
 #[test]
@@ -645,8 +655,8 @@ fn menue_folgt_dem_bus() {
                 gesamt += 1;
             }
         }
-        assert_eq!(gesamt, 37);
-        assert_eq!(erwartet.len(), 35);
+        assert_eq!(gesamt, 38);
+        assert_eq!(erwartet.len(), 36);
         // Gezeichnet: genau diese Eintraege mit dieser Freischaltung.
         let mut harness = common::harness_ui(|ui| {
             for m in Menu::ALL {
@@ -938,6 +948,46 @@ fn lumen_ordner_verschieben_freischaltung() {
     }
 }
 
+/// N11 Task 10 (Pre-Flight F8): „Bibliothek → Schärfe prüfen“ nur in der
+/// Bibliothek mit `sharpness_check` (Katalog offen, kein Lauf aktiv).
+#[test]
+fn schaerfe_pruefen_freischaltung() {
+    let bus = CommandBus::builtin();
+    let c = bus.get(cmd::LIBRARY_SHARPNESS_CHECK).unwrap();
+    assert_eq!(
+        cmd::LIBRARY_SHARPNESS_CHECK,
+        "builtin.library.sharpness_check"
+    );
+    assert_eq!(c.context, CommandContext::Library);
+    assert_eq!(c.menu_path, Some(strings::MENU_LIBRARY));
+    assert_eq!(c.title, strings::CMD_LIBRARY_SHARPNESS_CHECK);
+    let bib = CommandEnv {
+        editor: false,
+        library: true,
+        catalog: true,
+        ..env(0, false)
+    };
+    assert!(!bus.is_enabled(cmd::LIBRARY_SHARPNESS_CHECK, &bib));
+    let an = CommandEnv {
+        sharpness_check: true,
+        ..bib
+    };
+    assert!(bus.is_enabled(cmd::LIBRARY_SHARPNESS_CHECK, &an));
+    // Nur in der Bibliothek.
+    assert!(!bus.is_enabled(
+        cmd::LIBRARY_SHARPNESS_CHECK,
+        &CommandEnv {
+            library: false,
+            editor: true,
+            ..an
+        }
+    ));
+    // Unter Lupe/Vergleich aus (Positivliste, Task 7).
+    for surface in [Overlay::Loupe { zoomed: false }, Overlay::Compare] {
+        assert!(!bus.is_enabled(cmd::LIBRARY_SHARPNESS_CHECK, &CommandEnv { surface, ..an }));
+    }
+}
+
 /// N11 Task 7: unter Lupe und Vergleich sind nur die Menuebefehle der
 /// Positivliste `MENU_UNDER_OVERLAY` an (`VIEW_EDITOR` nur unter der Lupe,
 /// mit `loupe_edit`); jeder andere Menuebefehl und jeder Plugin-Befehl ist
@@ -967,6 +1017,7 @@ fn menue_unter_lupe_und_vergleich() {
         batch_undo: true,
         move_lumen_folder: true,
         loupe_edit: true,
+        sharpness_check: true,
     };
     let menue: Vec<&'static str> = bus
         .commands()
@@ -975,6 +1026,7 @@ fn menue_unter_lupe_und_vergleich() {
         .map(|c| c.id)
         .collect();
     assert!(menue.contains(&cmd::FILE_MOVE_LUMEN_FOLDER));
+    assert!(menue.contains(&cmd::LIBRARY_SHARPNESS_CHECK));
     for id in MENU_UNDER_OVERLAY {
         assert!(menue.contains(&id), "{id} ist ein Menuebefehl");
     }

@@ -547,7 +547,8 @@ ui_strings! {
     MOVE_VERIFYING = "Kopie wird geprüft …";
     MOVE_CANCEL = "Abbrechen";
     MOVE_CANCELLING = "Wird abgebrochen …";
-    MOVE_BUSY = "Bitte erst laufende Importe, Exporte und Speichervorgänge abwarten oder abbrechen.";
+    MOVE_BUSY =
+        "Bitte erst laufende Importe, Exporte, Schärfe-Prüfungen und Speichervorgänge abwarten oder abbrechen.";
     MOVE_ERROR_TITLE = "Lumen-Ordner nicht verschoben";
     MOVE_NO_SPACE = "Auf dem Ziel ist nicht genug Platz.";
     /// Fehler beim Kopieren/Pruefen: dieser Text + Grund.
@@ -1297,4 +1298,45 @@ ui_strings! {
         "Die veröffentlichte Fassung bleibt im Marketplace. Zum Entfernen dort zurückziehen.";
     PRESET_SELECT = "Auswählen";
     MARKETPLACE_SHOW_IN_PRESETS = "In Presets anzeigen";
+
+    // ----- N11 Schaerfe pruefen (Task 10) -----
+    /// Menue „Bibliothek → Schärfe prüfen“ (`builtin.library.sharpness_check`).
+    CMD_LIBRARY_SHARPNESS_CHECK = "Schärfe prüfen";
+    /// Rueckfrage: Titel, „480“ + „ Bilder“ bzw. „1 Bild“, „, “, Dauer.
+    SHARP_CONFIRM_TITLE = "Schärfe prüfen";
+    SHARP_ONE_IMAGE = "1 Bild";
+    SHARP_IMAGES_SUFFIX = " Bilder";
+    SHARP_CONFIRM_SEP = ", ";
+    SHARP_CONFIRM_UNDER_MINUTE = "unter einer Minute";
+    SHARP_CONFIRM_ONE_MINUTE = "etwa eine Minute";
+    /// „etwa “ + „16“ + „ Minuten“.
+    SHARP_CONFIRM_MINUTES_PREFIX = "etwa ";
+    SHARP_CONFIRM_MINUTES_SUFFIX = " Minuten";
+    SHARP_CONFIRM_HINT =
+        "Lumen prüft die Bilder im Hintergrund. Bewertungen und Markierungen bleiben unverändert.";
+    SHARP_CONFIRM_START = "Starten";
+    SHARP_CONFIRM_CANCEL = "Abbrechen";
+    /// Ansagen nach der Kandidaten-Abfrage.
+    SHARP_ALL_VALID = "Alle Bilder sind schon geprüft.";
+    SHARP_FAILED = "Die Schärfe-Prüfung konnte nicht starten.";
+    /// Jobleiste: „Schärfe “ + „12/480“ (+ „ · pausiert“).
+    SHARP_JOB_PREFIX = "Schärfe ";
+    SHARP_PAUSED = " · pausiert";
+    /// Abschluss: „Schärfe geprüft: “ + „480 Bilder“ + „.“; abgebrochen
+    /// „Schärfe-Prüfung abgebrochen: “ + „12“ + „ von “ + „480“ + „ geprüft.“;
+    /// dahinter ggf. „ 1 Bild ließ sich nicht prüfen.“ bzw. „ “ + „3“ +
+    /// „ Bilder ließen sich nicht prüfen.“
+    SHARP_DONE_PREFIX = "Schärfe geprüft: ";
+    SHARP_DONE_END = ".";
+    SHARP_DONE_CANCELLED_PREFIX = "Schärfe-Prüfung abgebrochen: ";
+    SHARP_DONE_CANCELLED_MID = " von ";
+    SHARP_DONE_CANCELLED_SUFFIX = " geprüft.";
+    SHARP_DONE_FAILED_ONE = " 1 Bild ließ sich nicht prüfen.";
+    SHARP_DONE_FAILED_PREFIX = " ";
+    SHARP_DONE_FAILED_SUFFIX = " Bilder ließen sich nicht prüfen.";
+    /// Beenden: „Schärfe-Prüfung läuft (“ + „12“ + „ / “ + „480“ +
+    /// „). Beenden bricht sie ab.“
+    SHARP_QUIT_PREFIX = "Schärfe-Prüfung läuft (";
+    SHARP_QUIT_SEP = " / ";
+    SHARP_QUIT_SUFFIX = "). Beenden bricht sie ab.";
 }

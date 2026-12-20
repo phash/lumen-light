@@ -382,3 +382,44 @@ fn unknown_nicht_unter_unscharf() {
     assert_eq!(abfrage(&cat, &mut ev, SharpnessFilter::All, 5), ids);
     cat.shutdown();
 }
+
+/// SQL und `sharpness_state` sind sich auch bei fehlender Groesse/mtime im
+/// Urteil einig (Review Task 9): gleiche Hashes, aber `sharp_size` bzw.
+/// `sharp_mtime_ns` NULL = ungeprueft, nicht gueltig.
+#[test]
+fn urteil_ohne_groesse_ungueltig() {
+    let t = TempDir::new("sharp-ohne-groesse");
+    let paths = t.paths();
+    let cat = oeffnen(&paths);
+    let mut ev = Vec::new();
+    let conn = direkt(&paths);
+    let ids = bilder(&conn, 2);
+    conn.execute("UPDATE images SET content_sha256 = zeroblob(32)", [])
+        .unwrap();
+    let rec = SharpnessRecord {
+        sha256: Some([0u8; 32]),
+        ..urteil(SharpnessVerdict::Sharp)
+    };
+    setzen(&cat, &mut ev, ids[0], rec);
+    setzen(&cat, &mut ev, ids[1], rec);
+    assert_eq!(abfrage(&cat, &mut ev, SharpnessFilter::Sharp, 1), ids);
+    conn.execute(
+        "UPDATE images SET sharp_size = NULL WHERE id = ?1",
+        [ids[0].0],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE images SET sharp_mtime_ns = NULL WHERE id = ?1",
+        [ids[1].0],
+    )
+    .unwrap();
+    for (i, id) in ids.iter().enumerate() {
+        assert_eq!(
+            zustand(&cat, &mut ev, *id, 2 + i as u64),
+            SharpnessState::Unchecked
+        );
+    }
+    assert!(abfrage(&cat, &mut ev, SharpnessFilter::Sharp, 4).is_empty());
+    assert_eq!(abfrage(&cat, &mut ev, SharpnessFilter::Unchecked, 5), ids);
+    cat.shutdown();
+}
