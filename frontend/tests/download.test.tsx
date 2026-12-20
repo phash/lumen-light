@@ -109,6 +109,14 @@ describe("Download deb", () => {
     expect(text).toMatch(/Update-Check/);
     expect(text).toMatch(/\/downloads\/releases\.json/);
   });
+
+  it("nennt im Kasten Updates die manuelle Suche im Hilfe-Menue", async () => {
+    mockFetch(new Response(JSON.stringify(VALID), { status: 200 }));
+    renderPage();
+    await screen.findByTestId("download-version");
+    const kasten = screen.getByRole("heading", { name: "Updates" }).parentElement;
+    expect(kasten?.textContent).toMatch(/Hilfe › Nach Updates suchen …/);
+  });
 });
 
 describe("Download-Seite", () => {

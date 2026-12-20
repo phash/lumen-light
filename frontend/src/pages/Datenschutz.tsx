@@ -244,7 +244,9 @@ export default function Datenschutz() {
         (<code className="text-stone-400">/downloads/releases.json</code>). Wie
         bei jedem Seitenaufruf protokolliert der Server dabei deine IP-Adresse
         in den Server-Logs (Rotation siehe Abschnitt 6). Die App sendet keine
-        Kennung und keine Daten über deine Fotos oder deinen Katalog. Ohne
+        Nutzer- oder Gerätekennung; im User-Agent stehen nur Programmname und
+        Version (<code className="text-stone-400">Lumen/&lt;Version&gt;</code>).
+        Daten über deine Fotos oder deinen Katalog sendet sie nicht. Ohne
         Einschalten oder Klick baut sie dafür keine Verbindung auf.
       </p>
 

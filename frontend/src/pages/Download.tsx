@@ -113,8 +113,9 @@ export default function Download() {
           <h2 className="text-stone-200 italic">Updates</h2>
           <p className="mt-2">
             Lumen sucht nur nach neuen Versionen, wenn du es in der App einschaltest (Abruf von{" "}
-            <code className="text-stone-300">/downloads/releases.json</code>). Neue Ausgaben
-            erscheinen auf dieser Seite.
+            <code className="text-stone-300">/downloads/releases.json</code>) oder wenn du unter{" "}
+            <span className="text-stone-300">Hilfe › Nach Updates suchen …</span> selbst
+            nachsehen lässt. Neue Ausgaben erscheinen auf dieser Seite.
           </p>
         </div>
       </div>
