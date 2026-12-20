@@ -353,3 +353,19 @@ Dasselbe Muster in `export_ui.rs` (`wartender_export_im_editor_sichtbar`) und
   `UserInfo::GetAccountType`. `/S` ohne `/D=` belegt das Ziel in `.onInit` mit derselben Regel wie die Seite
   (`SetDefaultDir`, Pre-Flight F16). Eine eigene Änderung auf der Zielordner-Seite bleibt beim Zurückblättern
   erhalten, solange die Art nicht wechselt.
+- **Installer, Review-Runde 1 (Task 12, Controller-Rulings):**
+  - **M4:** `/S` ohne `/AllUsers`/`/CurrentUser` behält die Art der einzigen vorhandenen Installation; ohne
+    Installation oder bei beiden gilt „Nur für mich“. Ein ausdrücklicher Schalter gewinnt immer. Damit macht ein
+    `/S` eines Admins (Intune, winget) aus „für alle“ nicht „nur für mich“. Das ersetzt „`/S` ohne Schalter = Nur
+    für mich“ aus Abschnitt 1 für den Fall einer vorhandenen Installation „für alle“.
+  - **M2:** Entfernt wird die andere Art erst im Abschnitt Install (nach „Installieren“), nie beim Verlassen
+    einer Seite; die Seite Installationsart prüft nur, ob Lumen läuft, und fragt nach. Abbrechen im Assistenten
+    lässt die alte Installation stehen. Innerhalb des Abschnitts gilt weiter „erst entfernen, dann
+    installieren“.
+  - **I1:** Der Exit-Code des alten Deinstallers zählt, und dessen Schlüssel muss danach weg sein. Erst dann wird
+    `uninstall.exe` gelöscht. Scheitert das Entfernen, installiert das Setup nichts (Exit 3, Meldung „… wurde
+    nicht entfernt. Es wurde nichts installiert.“). Liegt die Installation „Nur für mich“ im Zielordner der neuen
+    Installation „für alle“, wird sie nicht deinstalliert; nur ihr HKCU-Schlüssel und ihre Verknüpfungen fallen
+    weg.
+  - **M3:** Ob der Kindprozess erfolgreich war, prüft das Setup zusätzlich über HKLM-`InstallLocation` ==
+    Zielordner.

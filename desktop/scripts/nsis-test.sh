@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2015  # A && ok || fail: ok() scheitert nie
+# shellcheck disable=SC2016  # $INSTDIR, $0 usw. sind NSIS-Text in Suchmustern
 # Test fuer den Windows-Installer lumen.nsi (N11 Task 12): Regeln auf dem Skript (ohne Kommentarzeilen)
 # und ein Probe-Kompilat mit makensis -WX. Laeuft auf testbox (makensis, GNU grep); ohne makensis FAIL.
 set -uo pipefail
@@ -20,6 +21,17 @@ C="$(grep -Ev '^[[:space:]]*[;#]' "$NSI")"
 # Rumpf einer Funktion (ohne Kommentarzeilen)
 rumpf() { # <name>
     awk -v n="$1" '$1 == "Function" && $2 == n { an = 1; next } an && $1 == "FunctionEnd" { exit } an' <<<"$C"
+}
+# Rumpf eines Abschnitts (Section ... <name>)
+abschnitt() { # <name>
+    awk -v n="$1" '$1 == "Section" && $NF == n { an = 1; next } an && $1 == "SectionEnd" { exit } an' <<<"$C"
+}
+# Zeilennummer des ersten Treffers (ERE) im Text, sonst 0
+zeile() { # <text> <muster>
+    local z
+    z="$(grep -nE -m1 "$2" <<<"$1")"
+    z="${z%%:*}"
+    echo "${z:-0}"
 }
 
 [[ $(grep -c 'RequestExecutionLevel user' <<<"$C") == 1 ]] && ok "genau einmal RequestExecutionLevel user" ||
@@ -63,6 +75,43 @@ grep -q 'Call SetDefaultDir' <<<"$R_LEAVE" && ok "ModePageLeave ruft SetDefaultD
     fail "ModePageLeave ruft SetDefaultDir"
 grep -q 'SetRegView 64' <<<"$R_INIT" && ok ".onInit SetRegView 64" || fail ".onInit SetRegView 64"
 grep -q 'SetRegView 64' <<<"$R_UNINIT" && ok "un.onInit SetRegView 64" || fail "un.onInit SetRegView 64"
+# M8: SetRegView 64 vor dem ersten Registry-Zugriff (HKLM/HKCU/SHCTX oder ReadOld) in den Init-Funktionen;
+# sonst setzt kein Code die Ansicht um (die Ansicht ist globaler Zustand des Prozesses).
+for f in .onInit un.onInit; do
+    R="$(rumpf "$f")"
+    V="$(zeile "$R" 'SetRegView 64')" Z="$(zeile "$R" 'HK(LM|CU)|SHCTX|Call ReadOld')"
+    [[ "$V" -gt 0 && "$Z" -gt 0 && "$V" -lt "$Z" ]] && ok "$f: SetRegView 64 vor erstem Registry-Zugriff" ||
+        fail "$f: SetRegView 64 vor erstem Registry-Zugriff ($V/$Z)"
+done
+[[ "$(grep -c 'SetRegView' <<<"$C")" == 2 ]] && ! grep -Eq 'SetRegView (32|default|lastused)' <<<"$C" &&
+    ok "SetRegView nur 64 und nur in .onInit/un.onInit" || fail "SetRegView nur 64 und nur in .onInit/un.onInit"
+# I1: Exit-Code des alten Deinstallers zaehlt; Ordner gleich Ziel = nicht deinstallieren
+R_RU="$(rumpf RemoveOldUser)" R_RA="$(rumpf RemoveOldAll)" R_MAIN="$(abschnitt SecMain)"
+grep -Eq 'ExecWait .* \$0$' <<<"$R_RU" && grep -Eq 'ExecWait .* \$0$' <<<"$R_RA" &&
+    ok "RemoveOld*: ExecWait mit Exit-Code" || fail "RemoveOld*: ExecWait mit Exit-Code"
+for r in "$R_RU" "$R_RA"; do
+    E="$(zeile "$r" '\$\{If\} \$0 == 0')" D="$(zeile "$r" 'Delete ')"
+    [[ "$E" -gt 0 && "$D" -gt "$E" ]] && ok "RemoveOld*: uninstall.exe nur nach Erfolg loeschen" ||
+        fail "RemoveOld*: uninstall.exe nur nach Erfolg loeschen ($E/$D)"
+done
+grep -q '\$OldUser == \$INSTDIR' <<<"$R_RU" && ok "RemoveOldUser: OldUser == INSTDIR nicht deinstallieren" ||
+    fail "RemoveOldUser: OldUser == INSTDIR nicht deinstallieren"
+[[ "$(grep -c 'SetErrorLevel 3' <<<"$R_MAIN")" -ge 2 ]] && ok "SecMain: Entfernen gescheitert = Exit 3" ||
+    fail "SecMain: Entfernen gescheitert = Exit 3"
+# M2: Entfernen erst im Abschnitt Install, nie beim Verlassen einer Seite
+R_COMP="$(rumpf ComponentsLeave)"
+! grep -Eq 'ExecWait|Call RemoveOld|uninstall\.exe' <<<"$R_LEAVE" && ok "ModePageLeave entfernt nichts" ||
+    fail "ModePageLeave entfernt nichts"
+! grep -Eq 'Call RemoveOld' <<<"$R_COMP" && ok "ComponentsLeave entfernt nichts" || fail "ComponentsLeave entfernt nichts"
+grep -q 'Call RemoveOldUser' <<<"$R_MAIN" && grep -q 'Call RemoveOldAll' <<<"$R_MAIN" &&
+    ok "SecMain entfernt die andere Art" || fail "SecMain entfernt die andere Art"
+# M4: /S ohne Schalter behaelt die vorhandene Art (Silent nur noch fuer das Ziel in .onInit)
+[[ "$(grep -c 'Silent' <<<"$R_INIT")" == 1 ]] && ok ".onInit: /S ohne Schalter ohne eigene Artregel" ||
+    fail ".onInit: /S ohne Schalter ohne eigene Artregel"
+# M3: Erfolg des Kindprozesses an den Zielordner gebunden
+grep -q 'ReadRegStr .* HKLM "${UNINST_KEY}" "InstallLocation"' <<<"$R_COMP" && grep -q '!= \$INSTDIR' <<<"$R_COMP" &&
+    ok "ComponentsLeave: Erfolg prueft InstallLocation == INSTDIR" ||
+    fail "ComponentsLeave: Erfolg prueft InstallLocation == INSTDIR"
 for s in '/AllUsers' '/CurrentUser' '/Desktop'; do
     grep -q "\"$s\"" <<<"$C" && ok "Schalter $s" || fail "Schalter $s"
 done

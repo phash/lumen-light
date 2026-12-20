@@ -17,9 +17,11 @@
 ; Abschlussseite zeigt der nicht erhoehte Elternprozess, „Lumen starten“ laeuft ueber explorer.exe und
 ; damit nie erhoeht. Registry-Schreiben nur ueber SHCTX.
 ; Kommandozeile: /S (ohne Schalter = Nur fuer mich), /AllUsers, /CurrentUser, /Desktop, /D=<Ordner> (zuletzt).
-; Exit-Codes: 0 ok, 2 Lumen laeuft, 3 vorhandene Installation „fuer alle“ nicht entfernt (/S ohne
-; Adminrechte), 4 /AllUsers bei /S ohne Adminrechte (ebenso Deinstallation „fuer alle“ mit /S ohne Adminrechte).
-; Artwechsel: die andere Installation wird entfernt, es bleibt genau eine Kopie. Bei „Nur fuer mich“ ->
+; Exit-Codes: 0 ok, 2 Lumen laeuft, 3 vorhandene Installation der anderen Art nicht entfernt (etwa
+; „fuer alle“ bei /S /CurrentUser ohne Adminrechte), 4 /AllUsers bei /S ohne Adminrechte (ebenso Deinstallation „fuer alle“ mit /S ohne Adminrechte).
+; /S ohne Schalter behaelt die Art der einzigen vorhandenen Installation (sonst Nur fuer mich).
+; Artwechsel: die andere Installation wird im Abschnitt Install (nach „Installieren“) entfernt, es bleibt
+; genau eine Kopie; scheitert das Entfernen, wird nichts installiert (Exit 3). Bei „Nur fuer mich“ ->
 ; „Fuer alle“ entfernt der erhoehte Kindprozess die Installation seines HKCU; meldet sich zur UAC ein anderes
 ; Konto an, entfernt der Elternprozess seine erst nach bestaetigtem Erfolg (Spec-Nachtrag, Pre-Flight F17).
 ; Die Deinstallation loescht nur Dateien, die der Installer kennt, und nie den Datenordner des
@@ -130,6 +132,16 @@ Section "Lumen" SecMain
   SectionIn RO
   ${If} $ElevatedDone == 1
     DetailPrint "Lumen wurde für alle Benutzer installiert."
+    ; Anderes Admin-Konto in der UAC: die eigene Installation „Nur fuer mich“ erst jetzt entfernen, nach
+    ; bestaetigtem Erfolg (Pre-Flight F17). Gleiches Konto: der Kindprozess hat sie schon entfernt.
+    Call ReadOld
+    ${If} $OldUser != ""
+      Call RemoveOldUser
+      ${If} $0 != 0
+        MessageBox MB_OK|MB_ICONEXCLAMATION "Die vorhandene Installation (Nur für mich, $OldUser) wurde nicht entfernt." /SD IDOK
+        SetErrorLevel 3
+      ${EndIf}
+    ${EndIf}
     Return
   ${EndIf}
   ; (1) „Fuer alle“ ohne Adminrechte erreicht nur /S /AllUsers (interaktiv installiert der Kindprozess)
@@ -148,16 +160,27 @@ Section "Lumen" SecMain
     StrCpy $R9 $OldAll
     Call CheckRunningAt
   ${EndIf}
-  ; (3) die andere Art entfernen
+  ; (3) die andere Art entfernen, erst hier (nach „Installieren“); scheitert das, wird nichts installiert
   ${If} $Mode == all
     ${If} $OldUser != ""
       Call RemoveOldUser
+      ${If} $0 != 0
+        MessageBox MB_OK|MB_ICONSTOP "Die vorhandene Installation (Nur für mich, $OldUser) wurde nicht entfernt. Es wurde nichts installiert." /SD IDOK
+        SetErrorLevel 3
+        Quit
+      ${EndIf}
     ${EndIf}
   ${ElseIf} $OldAll != ""
     ${If} $IsAdmin == 1
       Call RemoveOldAll
+    ${ElseIf} ${Silent}
+      StrCpy $0 1
     ${Else}
-      ; interaktiv hat ModePageLeave sie schon entfernt (oder abgebrochen): bleibt nur /S
+      ; Rueckfrage kam auf der Seite Installationsart
+      Call RemoveOldAllElevated
+    ${EndIf}
+    ${If} $0 != 0
+      MessageBox MB_OK|MB_ICONSTOP "Die vorhandene Installation für alle Benutzer wurde nicht entfernt. Es wurde nichts installiert. Bitte „Für alle Benutzer dieses PCs“ wählen, um sie zu aktualisieren." /SD IDOK
       SetErrorLevel 3
       Quit
     ${EndIf}
@@ -223,17 +246,76 @@ Function SetDefaultDir
   StrCpy $DirMode $Mode
 FunctionEnd
 
+; Entfernen der anderen Art. Ergebnis in $0: 0 = entfernt, sonst nicht (dann bleibt uninstall.exe liegen).
+; Liegt die Installation „Nur fuer mich“ im Zielordner, wird sie nicht deinstalliert (dort liegt danach bzw.
+; schon die neue Kopie), nur ihr Schluessel und ihre Verknuepfungen fallen weg (ForgetOldUser).
 Function RemoveOldUser
-  ExecWait '"$OldUser\uninstall.exe" /S _?=$OldUser'
-  Delete "$OldUser\uninstall.exe"
-  RMDir "$OldUser"
+  ${If} $OldUser == $INSTDIR
+    Call ForgetOldUser
+    StrCpy $0 0
+    Return
+  ${EndIf}
+  ClearErrors
+  ExecWait '"$OldUser\uninstall.exe" /S _?=$OldUser' $0
+  ${If} ${Errors}
+    StrCpy $0 1
+  ${EndIf}
+  ReadRegStr $1 HKCU "${UNINST_KEY}" "InstallLocation"
+  ${If} $1 != ""
+    StrCpy $0 1
+  ${EndIf}
+  ${If} $0 == 0
+    Delete "$OldUser\uninstall.exe"
+    RMDir "$OldUser"
+  ${EndIf}
   Call ReadOld
 FunctionEnd
 
+Function ForgetOldUser
+  DeleteRegKey HKCU "${UNINST_KEY}"
+  SetShellVarContext current
+  Delete "$SMPROGRAMS\Lumen.lnk"
+  Delete "$DESKTOP\Lumen.lnk"
+  Call ApplyMode
+  Call ReadOld
+FunctionEnd
+
+; Nur mit Adminrechten (erhoeht oder Kindprozess). Ergebnis in $0 wie RemoveOldUser.
 Function RemoveOldAll
-  ExecWait '"$OldAll\uninstall.exe" /S _?=$OldAll'
-  Delete "$OldAll\uninstall.exe"
-  RMDir "$OldAll"
+  ClearErrors
+  ExecWait '"$OldAll\uninstall.exe" /S _?=$OldAll' $0
+  ${If} ${Errors}
+    StrCpy $0 1
+  ${EndIf}
+  ReadRegStr $1 HKLM "${UNINST_KEY}" "InstallLocation"
+  ${If} $1 != ""
+    StrCpy $0 1
+  ${EndIf}
+  ${If} $0 == 0
+    Delete "$OldAll\uninstall.exe"
+    RMDir "$OldAll"
+  ${EndIf}
+  Call ReadOld
+FunctionEnd
+
+; Interaktiv ohne Adminrechte: Deinstaller „fuer alle“ per UAC. Er kopiert sich nach %TEMP% und kehrt
+; sofort zurueck: auf den Schluessel warten (60 s). Ergebnis in $0 wie RemoveOldUser.
+Function RemoveOldAllElevated
+  StrCpy $0 1
+  ClearErrors
+  ExecShellWait "runas" "$OldAll\uninstall.exe" "/S"
+  IfErrors fertig
+  StrCpy $1 0
+  warten:
+    ReadRegStr $2 HKLM "${UNINST_KEY}" "InstallLocation"
+    StrCmp $2 "" entfernt
+    IntOp $1 $1 + 1
+    IntCmp $1 120 fertig
+    Sleep 500
+    Goto warten
+  entfernt:
+    StrCpy $0 0
+  fertig:
   Call ReadOld
 FunctionEnd
 
@@ -254,7 +336,9 @@ Function .onInit
   ${Else}
     StrCpy $IsAdmin 0
   ${EndIf}
-  ; Vorauswahl: /AllUsers vor /CurrentUser, /S ohne Schalter = user, sonst die Art der vorhandenen Installation
+  ; Vorauswahl: /AllUsers vor /CurrentUser, sonst (auch bei /S) die Art der einzigen vorhandenen Installation,
+  ; ohne oder bei beiden „Nur fuer mich“ (Controller-Ruling M4: /S eines Admins macht aus „fuer alle“ nicht
+  ; „nur fuer mich“)
   ${GetParameters} $R0
   ClearErrors
   ${GetOptions} $R0 "/AllUsers" $R1
@@ -264,8 +348,6 @@ Function .onInit
     ClearErrors
     ${GetOptions} $R0 "/CurrentUser" $R1
     ${IfNot} ${Errors}
-      StrCpy $Mode user
-    ${ElseIf} ${Silent}
       StrCpy $Mode user
     ${ElseIf} $OldAll != ""
     ${AndIf} $OldUser == ""
@@ -313,34 +395,15 @@ Function ModePageLeave
   ${Else}
     StrCpy $Mode user
   ${EndIf}
-  ; Wechsel „Fuer alle“ -> „Nur fuer mich“: die Installation fuer alle zuerst erhoeht entfernen
+  ; Wechsel „Fuer alle“ -> „Nur fuer mich“: nur Laufpruefung und Rueckfrage; entfernt wird erst in SecMain
+  ; (Controller-Ruling M2: Abbrechen spaeter im Assistenten laesst die alte Installation stehen).
   ${If} $Mode == user
   ${AndIf} $OldAll != ""
     StrCpy $R9 $OldAll
     Call CheckRunningAt
-    MessageBox MB_OKCANCEL|MB_ICONEXCLAMATION "Die vorhandene Installation (Für alle Benutzer, $OldAll) wird zuerst entfernt. Lumen wird damit für alle Benutzer dieses PCs entfernt." IDOK entfernen
+    MessageBox MB_OKCANCEL|MB_ICONEXCLAMATION "Die vorhandene Installation (Für alle Benutzer, $OldAll) wird zuerst entfernt. Lumen wird damit für alle Benutzer dieses PCs entfernt." IDOK weiter
     Abort
-  entfernen:
-    ClearErrors
-    ExecShellWait "runas" "$OldAll\uninstall.exe" "/S"
-    IfErrors nicht_entfernt
-    ; Der Deinstaller kopiert sich nach %TEMP% und kehrt sofort zurueck: auf den Schluessel warten (60 s).
-    StrCpy $1 0
-  warten:
-    ReadRegStr $2 HKLM "${UNINST_KEY}" "InstallLocation"
-    StrCmp $2 "" entfernt
-    IntOp $1 $1 + 1
-    IntCmp $1 120 nicht_entfernt
-    Sleep 500
-    Goto warten
-  nicht_entfernt:
-    MessageBox MB_OK|MB_ICONSTOP "Die vorhandene Installation für alle Benutzer wurde nicht entfernt. Es wurde nichts installiert. Bitte „Für alle Benutzer dieses PCs“ wählen, um sie zu aktualisieren."
-    StrCpy $Mode all
-    ${NSD_Uncheck} $RadioUser
-    ${NSD_Check} $RadioAll
-    Abort
-  entfernt:
-    Call ReadOld
+  weiter:
   ${EndIf}
   Call ApplyMode
   ${If} $DirFromCmd == 0
@@ -375,20 +438,17 @@ Function ComponentsLeave
     SendMessage $HWNDPARENT 0x408 -3 0
     Abort
   ${EndIf}
-  ; ExecShellWait liefert keinen Exit-Code: Erfolg ueber Registry und Datei pruefen
+  ; ExecShellWait liefert keinen Exit-Code: Erfolg ueber Registry (Version und Ort) und Datei pruefen
   ReadRegStr $2 HKLM "${UNINST_KEY}" "DisplayVersion"
+  ReadRegStr $3 HKLM "${UNINST_KEY}" "InstallLocation"
   ${If} $2 != "${VERSION}"
+  ${OrIf} $3 != $INSTDIR
   ${OrIfNot} ${FileExists} "$INSTDIR\lumen.exe"
     MessageBox MB_OK|MB_ICONSTOP "Die Installation für alle Benutzer ist fehlgeschlagen."
     Abort
   ${EndIf}
+  ; Die Installation „Nur fuer mich“ entfernt SecMain (ElevatedDone), Pre-Flight F17.
   StrCpy $ElevatedDone 1
-  ; Gleiches Konto: der Kindprozess hat die Installation „Nur fuer mich“ schon entfernt.
-  ; Anderes Admin-Konto in der UAC: hier entfernen, erst nach bestaetigtem Erfolg (Pre-Flight F17).
-  Call ReadOld
-  ${If} $OldUser != ""
-    Call RemoveOldUser
-  ${EndIf}
 FunctionEnd
 
 ; Explorer startet Lumen als angemeldeten Benutzer, nie erhoeht.
