@@ -173,6 +173,14 @@ case "$VARIANTE" in
     deb)
         command -v apt-get >/dev/null 2>&1 || abbruch "apt-get fehlt (nur Debian/Ubuntu)"
         dpkg -s lumen >/dev/null 2>&1 && abbruch "lumen ist schon installiert, Test braucht ein sauberes System"
+        # Eigentlicher Beleg, dass Installieren/Entfernen nur Paketdateien anfasst: das Steuerarchiv
+        # enthaelt keine Maintainer-Skripte (Spec: .deb ohne postinst usw.).
+        if STEUER="$(dpkg-deb --ctrl-tarfile "$DATEI" | tar -t)"; then
+            SKRIPTE="$(grep -E '(^|/)(preinst|postinst|prerm|postrm|config)$' <<<"$STEUER" || true)"
+            [[ -z "$SKRIPTE" ]] && ok "keine Maintainer-Skripte" || abbruch "Maintainer-Skripte im .deb (nicht installiert): $(tr '\n' ' ' <<<"$SKRIPTE")"
+        else
+            abbruch "Steuerarchiv nicht lesbar"
+        fi
         cp "$DATEI" "$TMP/$NAME"
         chmod 644 "$TMP/$NAME"
         chmod 755 "$TMP"
@@ -200,6 +208,8 @@ case "$VARIANTE" in
         fi
         [[ ! -e /usr/bin/lumen ]] && ok "/usr/bin/lumen entfernt" || fail "/usr/bin/lumen noch da"
         [[ ! -e /usr/share/applications/lumen.desktop ]] && ok ".desktop entfernt" || fail ".desktop noch da"
+        # Der Marker liegt in einem Temp-Ordner, den apt nie anfasst: die Pruefung dokumentiert nur das
+        # Versprechen an die Nutzerin; der Beleg ist die Pruefung auf Maintainer-Skripte oben.
         [[ -f "$TMP/st/data/marker.txt" ]] && ok "Datenordner nach remove unveraendert" || fail "Datenordner/Marker weg"
         ;;
     appimage)
