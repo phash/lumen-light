@@ -11,6 +11,8 @@
 //!
 //! N7: `loupe` (Lupen-Zustand, Port von `Loupe.tsx`) und `compare`
 //! (Vergleichspaar aus der Auswahl).
+//!
+//! N11: `sharpness` (Urteil des Schaerfe-Checks und Messversion).
 
 pub mod compare;
 pub mod filter;
@@ -19,6 +21,7 @@ pub mod loupe;
 pub mod meta;
 pub mod query;
 pub mod selection;
+pub mod sharpness;
 pub mod shortcut_gate;
 pub mod view_prefs;
 pub mod zoom;

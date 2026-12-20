@@ -10,6 +10,10 @@
 //! `lumen-bench catalog-batch --gate reference|testbox [--runs N]` misst
 //! `batch_apply_1000_ms` (N7 Task 16, `catalog_batch.rs`).
 //!
+//! `lumen-bench sharpness-calib ORDNER [--labels DATEI] [--out DATEI]` und
+//! `lumen-bench sharp-batch DATEI [--runs n] [--out DATEI]`: Kalibrierung und
+//! Bericht des Schaerfe-Checks (N11 Task 8, `sharp_calib.rs`).
+//!
 //! N7 Task 16: `--gate` misst zusaetzlich die Lupen-Gates
 //! (`prefetch_render_ms`, `zoom_tile_ms`, `zoom_tile_denoise_ms`,
 //! `sharpness_ms`, `sharpness_overlay_ms`, `loupe.rs`); unter
@@ -39,6 +43,7 @@ mod export;
 mod gate;
 mod loupe;
 mod measure;
+mod sharp_calib;
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -516,6 +521,26 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         };
         return loupe::mem_diag(&path);
+    }
+    if roh.peek().map(String::as_str) == Some("sharpness-calib") {
+        roh.next();
+        return match sharp_calib::parse_calib_args(roh) {
+            Ok(a) => sharp_calib::run_calib(&a, host_json()),
+            Err(e) => {
+                eprintln!("Fehler: {e}\n{}", sharp_calib::CALIB_USAGE);
+                ExitCode::from(2)
+            }
+        };
+    }
+    if roh.peek().map(String::as_str) == Some("sharp-batch") {
+        roh.next();
+        return match sharp_calib::parse_batch_args(roh) {
+            Ok(a) => sharp_calib::run_batch(&a, host_json()),
+            Err(e) => {
+                eprintln!("Fehler: {e}\n{}", sharp_calib::BATCH_USAGE);
+                ExitCode::from(2)
+            }
+        };
     }
     if roh.peek().map(String::as_str) == Some("catalog") {
         roh.next();

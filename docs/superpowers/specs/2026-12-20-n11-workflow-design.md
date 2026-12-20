@@ -331,3 +331,11 @@ Dasselbe Muster in `export_ui.rs` (`wartender_export_im_editor_sichtbar`) und
   Schreibfehler öffnet der alte Katalog wieder, Meldung). Ein erneutes Verschieben dorthin lehnt die Prüfung als
   „nicht leer“ ab. Kein Sondercode; das Fenster ist kurz. Kann Lumen nach dem Verschieben nicht neu starten
   (kein Neustart-Weg), öffnet es den Katalog am neuen Ort ohne Neustart.
+- **Schärfe-Urteil, Kalibrierung (Task 8, vorläufig):** Schwelle bleibt `HEAT_HI` (5,0), `SHARP_MIN_BLOCKS`
+  bleibt 4, `SHARPNESS_VERDICT_VERSION` 1. Kalibriert nur auf dem Testkorpus (9 dekodierbare Dateien, testbox,
+  `lumen-bench sharpness-calib`, Schwelle `HEAT_LO..=HEAT_HI` in 0,5er-Schritten × `min_blocks` 1..=32, Pre-Flight
+  F11): bei 5,0 hat das unscharfe Referenzbild `Nikon_1_S2_portrait` einen größten scharfen Bereich von 0 Blöcken,
+  die übrigen 26 bis 2 567; jedes `min_blocks` 1..=26 trennt. Niedrigere Schwellen trennen schlechter (bei 3,1 hat
+  S2 schon 6 Blöcke). Manuels markierte Menge steht aus (`--labels`, TSV `dateiname<TAB>scharf|unscharf`);
+  danach neu kalibrieren und bei geänderter Regel die Messversion erhöhen. `judge_file` misst mit
+  `RawSource::open_read`, Kanten-Maske 1600 px, `measure_with_threads` (Deckel `background_workers()`).
