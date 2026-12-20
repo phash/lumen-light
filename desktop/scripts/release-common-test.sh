@@ -57,6 +57,13 @@ if command -v cargo-about >/dev/null 2>&1; then
     for k in ureq wgpu egui; do
         grep -qi "$k" "$L/THIRD-PARTY-LICENSES" && ok "THIRD-PARTY enthaelt $k" || fail "THIRD-PARTY enthaelt $k nicht"
     done
+    # Relatives Ziel (Review Task 8): THIRD-PARTY-LICENSES landet im Ziel, nicht unter desktop/.
+    mkdir -p "$TMP/rel"
+    if (cd "$TMP/rel" && write_licenses "ziel" linux) >"$TMP/rel.log" 2>&1; then ok "write_licenses relatives Ziel"; else fail "write_licenses relatives Ziel"; tail -20 "$TMP/rel.log"; fi
+    [[ -s "$TMP/rel/ziel/THIRD-PARTY-LICENSES" ]] && ok "relatives Ziel THIRD-PARTY-LICENSES" || fail "relatives Ziel THIRD-PARTY-LICENSES fehlt"
+    [[ ! -e "$_RC_DESKTOP/ziel" ]] && ok "relatives Ziel nichts unter desktop/" || { fail "relatives Ziel schrieb nach desktop/ziel"; rm -rf "${_RC_DESKTOP:?}/ziel"; }
+    # cargo about mit --locked (Review Task 8)
+    grep -q 'cargo about generate --locked' "$HIER/release-common.sh" && ok "cargo about --locked" || fail "cargo about ohne --locked"
 else
     skip "write_licenses linux (cargo-about fehlt)"
 fi

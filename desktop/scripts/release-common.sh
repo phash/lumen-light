@@ -83,10 +83,12 @@ write_licenses() { # <ziel> <linux|windows>
     esac
     v="$(release_version)" || return 1
     [[ -n "$v" ]] || { echo "Version nicht gefunden" >&2; return 1; }
+    # Ziel absolut machen: cargo about laeuft unten nach `cd` (Review Task 8).
+    mkdir -p "$ziel" || return 1
+    ziel="$(cd "$ziel" && pwd)" || return 1
     tmp="$(mktemp -d)" || return 1
     (
         # Kein `set -e`: unter `if write_licenses` waere es wirkungslos.
-        mkdir -p "$ziel" || exit 1
         cp "$_RC_ROOT/LICENSE" "$ziel/LICENSE" || exit 1
         cp "$_RC_ROOT/LICENSES/AdditionRef-Lumen-Plugin-Exception.txt" "$ziel/" || exit 1
         cp "$_RC_DESKTOP/crates/libraw-sys/vendor/LibRaw/LICENSE.LGPL" "$ziel/LibRaw-LICENSE.LGPL" || exit 1
@@ -95,7 +97,7 @@ write_licenses() { # <ziel> <linux|windows>
             omp="$(_rc_openmp_license "$tmp")" || exit 1
             cp "$omp" "$ziel/LLVM-OpenMP-LICENSE.txt" || exit 1
         fi
-        (cd "$_RC_DESKTOP" && cargo about generate -c packaging/about.toml packaging/about.hbs \
+        (cd "$_RC_DESKTOP" && cargo about generate --locked -c packaging/about.toml packaging/about.hbs \
             --target "$triple" -o "$ziel/THIRD-PARTY-LICENSES") || exit 1
         src="SOURCE"
         [[ "$os" == windows ]] && src="SOURCE.txt"

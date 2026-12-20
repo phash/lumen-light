@@ -150,6 +150,7 @@ shellcheck_ci() {
         echo ci.sh
         find frontend/scripts -maxdepth 1 -name '*.sh' -type f
         find desktop/scripts -maxdepth 1 -name '*.sh' -type f
+        echo desktop/packaging/linux/AppRun
     } | sort)
     [ "${#files[@]}" -gt 0 ] || return 1
     docker run --rm --network none -v "$ROOT:/mnt:ro" -w /mnt "$SHELLCHECK_IMAGE" \
