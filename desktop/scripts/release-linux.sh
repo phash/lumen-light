@@ -31,10 +31,11 @@ die() { echo "release-linux: $*" >&2; exit 1; }
 
 # ---------------------------------------------------------------- im Container
 in_container() {
-    local v="$LUMEN_VERSION" w=/work bin out=/out
+    # Pakete entstehen unter $pkg und gehen erst nach allen Pruefungen nach /out.
+    local v="$LUMEN_VERSION" w=/work bin out=/out pkg=/work/pkg
     local deb="lumen_${v}_amd64.deb" app="Lumen-${v}-x86_64.AppImage"
     [[ -d /stage/licenses ]] || die "Lizenzbuendel fehlt"
-    mkdir -p "$w"
+    mkdir -p "$w" "$pkg"
 
     echo "== cargo build --release (Rust $(rustc --version))"
     (cd /src/desktop && cargo build --release --locked -p lumen)
@@ -102,14 +103,14 @@ in_container() {
         /src/desktop/packaging/linux/deb-control.in >"$root/DEBIAN/control"
     grep -q '@[A-Z_]*@' "$root/DEBIAN/control" && die "Platzhalter in control"
     chmod 0644 "$root/DEBIAN/control"
-    dpkg-deb --root-owner-group --build "$root" "$out/$deb"
-    dpkg-deb --info "$out/$deb"
-    dpkg-deb --contents "$out/$deb" | tee "$w/deb-contents.txt"
+    dpkg-deb --root-owner-group --build "$root" "$pkg/$deb"
+    dpkg-deb --info "$pkg/$deb"
+    dpkg-deb --contents "$pkg/$deb" | tee "$w/deb-contents.txt"
     if awk '{print $6}' "$w/deb-contents.txt" | grep -v -e '^\./$' -e '^\./usr/'; then
         die ".deb enthaelt Dateien ausserhalb von usr/"
     fi
     mkdir -p "$w/deb-x"
-    dpkg-deb -x "$out/$deb" "$w/deb-x"
+    dpkg-deb -x "$pkg/$deb" "$w/deb-x"
     [[ "$("$w/deb-x/usr/bin/lumen" --version)" == "lumen $v" ]] || die "--version aus entpacktem .deb"
 
     echo "== AppImage"
@@ -119,16 +120,30 @@ in_container() {
     install -m0755 /src/desktop/packaging/linux/AppRun "$ad/AppRun"
     install -m0644 "$w/lumen.desktop" "$ad/lumen.desktop"
     install -m0644 /src/desktop/packaging/icons/lumen-256.png "$ad/lumen.png"
+    ln -s lumen.png "$ad/.DirIcon"
     gomp="$(ldd "$bin" | awk '$1 == "libgomp.so.1" {print $3}')"
     [[ -f "$gomp" ]] || die "libgomp.so.1 nicht gefunden"
     install -Dm0644 "$(readlink -f "$gomp")" "$ad/usr/lib/libgomp.so.1"
     ARCH=x86_64 /opt/appimage/appimagetool --appimage-extract-and-run \
-        --runtime-file /opt/appimage/runtime-x86_64 --no-appstream "$ad" "$out/$app"
-    [[ "$("$out/$app" --appimage-extract-and-run --version)" == "lumen $v" ]] \
+        --runtime-file /opt/appimage/runtime-x86_64 --no-appstream "$ad" "$pkg/$app"
+    [[ "$("$pkg/$app" --appimage-extract-and-run --version)" == "lumen $v" ]] \
         || die "--version aus AppImage"
     echo "AppImage --version: ok"
+    mkdir -p "$w/app-x"
+    (cd "$w/app-x" && "$pkg/$app" --appimage-extract >/dev/null) || die "AppImage --appimage-extract"
+    [[ -s "$w/app-x/squashfs-root/.DirIcon" ]] \
+        || die ".DirIcon fehlt im AppImage"
+    ls -la "$w/app-x/squashfs-root/.DirIcon"
 
-    chown "$HOST_UID:$HOST_GID" "$out/$deb" "$out/$app"
+    # Alles geprueft: mit Host-Besitzer unter Temp-Namen kopieren, dann umbenennen.
+    local f m
+    for f in "$deb" "$app"; do
+        m=0644
+        [[ "$f" == "$app" ]] && m=0755
+        install -o "$HOST_UID" -g "$HOST_GID" -m "$m" "$pkg/$f" "$out/.$f.tmp" || die "Kopieren nach $out"
+        mv -n "$out/.$f.tmp" "$out/$f" || die "Umbenennen $f"
+        [[ ! -e "$out/.$f.tmp" ]] || die "$out/$f gibt es schon"
+    done
 }
 
 if [[ "${1:-}" == "--in-container" ]]; then
