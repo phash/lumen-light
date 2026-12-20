@@ -2286,8 +2286,9 @@ impl<R: Renderer> LumenApp<R> {
         self.open_loupe(id, from);
     }
 
-    /// Zeichnet die Lupe (nur `ui()`).
-    pub(super) fn draw_loupe(&mut self, ctx: &egui::Context) {
+    /// Zeichnet die Lupe (nur `ui()`) als Bereich unter Menueleiste und
+    /// Reitern (N11).
+    pub(super) fn draw_loupe(&mut self, ui: &mut egui::Ui) {
         let Some(v) = self.loupe.as_ref() else {
             self.loupe_zoom_drawn = None;
             return;
@@ -2342,10 +2343,11 @@ impl<R: Renderer> LumenApp<R> {
             overlay,
         };
         let mut swipe = v.swipe;
-        let out = loupe_ui::show(ctx, &model, &mut self.loupe_picker, &mut swipe);
+        // Flaeche des Bereichs (Rest unter Menueleiste und Reitern).
+        let rect = ui.available_rect_before_wrap();
+        let out = loupe_ui::show(ui, &model, &mut self.loupe_picker, &mut swipe);
         // Lupengroesse in Geraetepixeln (Vorschaubild aus dem Cache).
-        let ppp = ctx.pixels_per_point();
-        let rect = ctx.content_rect();
+        let ppp = ui.ctx().pixels_per_point();
         self.loupe_px = (rect.width().max(rect.height()) * ppp) as u32;
         self.loupe_zoom_drawn = out.drawn;
         self.loupe_sharp_drawn = out.overlay_drawn;

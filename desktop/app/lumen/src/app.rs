@@ -9923,6 +9923,24 @@ impl<R: Renderer> LumenApp<R> {
     /// Filter- und Stapelleiste, Hinweise, Leerzustaende bzw. Raster/Liste
     /// (Spec N6 „Bibliothek: Aufbau“). Aktionen laufen nach dem Zeichnen.
     fn draw_library(&mut self, ui: &mut egui::Ui, menu: Option<&'static str>) {
+        // Lupe oder Vergleich (N11): Bereich unter Menueleiste und Reitern
+        // statt Bibliothek. Keine Jobleiste, keine Quellen, kein Raster
+        // (sonst ~3 ms `ui()` je Frame fuer unsichtbare Kacheln, N7 Task 16);
+        // das Layout bleibt stehen, nach dem Schliessen zeichnet der naechste
+        // Frame wieder (Fokus-Rueckgabe wartet darauf). Die Ansage-Region
+        // liegt im Bereich. Seiten ohne Katalog (Ordner nicht erreichbar,
+        // Warten auf den Lumen-Ordner) gibt es mit offener Lupe nicht;
+        // Dialoge (Einfuehrung, Verschieben) zeichnet `draw_dialogs`.
+        if self.loupe.is_some() || self.compare.is_some() {
+            self.draw_loupe(ui);
+            self.draw_compare(ui);
+            if let Some(c) = menu {
+                self.dispatch(c);
+            }
+            self.draw_dialogs(ui);
+            self.draw_library_dialog(ui.ctx());
+            return;
+        }
         let mut aktion = None;
         let mut kacheln = Vec::new();
         let mut job_abbruch = Vec::new();
@@ -9930,8 +9948,6 @@ impl<R: Renderer> LumenApp<R> {
         let mut zustand = None;
         let mut karte = None;
         let card_prompt = self.settings.import.card_prompt;
-        // Lupe oder Vergleich: die Ansage-Region liegt im Dialog.
-        let lupe_offen = self.loupe.is_some() || self.compare.is_some();
         let paar = self.command_env().pair;
         let mut filter = None;
         let mut stapel = None;
@@ -10050,11 +10066,7 @@ impl<R: Renderer> LumenApp<R> {
                             states::watch_limit(ui);
                         }
                         let area = ui.available_rect_before_wrap();
-                        // Mit offener Lupe wandert die Region in den Dialog
-                        // (es gibt sie immer genau einmal).
-                        if !lupe_offen {
-                            announce::show_library(ui, area, lib.announcement());
-                        }
+                        announce::show_library(ui, area, lib.announcement());
                         if filter_bar::visible(lib.loaded(), lib.ids().len(), &einstellungen.filter)
                         {
                             ui.add_space(4.0);
@@ -10114,13 +10126,6 @@ impl<R: Renderer> LumenApp<R> {
                             }
                         } else if lib.load_failed() {
                             lib.clear_layout();
-                        } else if lupe_offen {
-                            // Lupe/Vergleich decken die Flaeche als Vollbild-
-                            // Dialog: Raster bzw. Liste nicht zeichnen (sonst
-                            // ~3 ms `ui()` je Frame fuer unsichtbare Kacheln,
-                            // Optimierungsrunde N7 Task 16). Das Layout bleibt
-                            // stehen; nach dem Schliessen zeichnet der naechste
-                            // Frame wieder (Fokus-Rueckgabe wartet darauf).
                         } else {
                             // Eigene Flaeche mit der Breite vor den Leisten
                             // (ueberstehende Leisten verbreitern das Raster nicht).
@@ -10215,8 +10220,7 @@ impl<R: Renderer> LumenApp<R> {
         if let Some(a) = aktion {
             self.on_page_action(a);
         }
-        self.draw_loupe(ui.ctx());
-        self.draw_compare(ui.ctx());
+        // Lupe/Vergleich zeichnet der fruehe Ausstieg oben.
         self.draw_dialogs(ui);
         self.draw_library_dialog(ui.ctx());
     }
@@ -10365,6 +10369,16 @@ impl<R: Renderer> LumenApp<R> {
         }
         if self.view == MainView::Marketplace {
             self.draw_marketplace(ui, menu);
+            return;
+        }
+        // Lupe aus dem Editor (N7 Task 15, `OpenedFrom::Editor`): Bereich
+        // unter Menueleiste und Reitern statt Editor (N11), Dialoge darueber.
+        if self.loupe.is_some() {
+            self.draw_loupe(ui);
+            if let Some(c) = menu {
+                self.dispatch(c);
+            }
+            self.draw_dialogs(ui);
             return;
         }
         self.draw_editor_job_bar(ui);
@@ -10530,9 +10544,7 @@ impl<R: Renderer> LumenApp<R> {
             let ueber_leiste = egui::Rect::from_min_max(f.min, egui::pos2(f.max.x, unten));
             self.draw_batch_toast(ui, ueber_leiste);
         }
-        // Lupe aus dem Editor (N7 Task 15) ueber dem Editor, unter Dialogen
-        // wie in der Bibliothek.
-        self.draw_loupe(ui.ctx());
+        // Lupe aus dem Editor: frueher Ausstieg nach den Leisten.
         self.draw_dialogs(ui);
         if let Some(d) = self.diag.as_mut()
             && gezeigt

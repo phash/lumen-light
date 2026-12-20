@@ -12,7 +12,7 @@ use common::TempDir;
 use common::fake_catalog::Call;
 use common::library::{Aufbau, L, bibliothek_mit, thumb_cache, zeile};
 use egui::{Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, Pos2, pos2, vec2};
-use egui_kittest::kittest::{Queryable, by};
+use egui_kittest::kittest::{NodeT, Queryable, by};
 use lumen::loupe::open::FakeOpenCall;
 use lumen::loupe::{FakeLoupeOpen, InstantSource, LoupeOpenEvent, LoupeOpenPort, LoupeOpener};
 use lumen::render::RenderSlot;
@@ -121,7 +121,7 @@ impl T {
             .and_then(|v| v.instant.as_ref().map(|i| i.source))
     }
 
-    fn fokus_im_dialog(&self) -> bool {
+    fn fokus_in_lupe(&self) -> bool {
         common::by_test_id(&self.l.h, ids::LOUPE)
             .query(by().predicate(|n| n.is_focused()))
             .is_some()
@@ -882,15 +882,115 @@ fn raster_unter_lupe_nicht_gezeichnet() {
 }
 
 #[test]
-fn dialog_fokus_start_und_tab_bleibt_drin() {
+fn fokus_start_und_tab_reihenfolge() {
+    // N11 Task 6: die Lupe ist ein Bereich unter Menueleiste und Reitern;
+    // Tab laeuft Menueleiste -> Reiter -> Lupe (Zeichenreihenfolge).
     let mut t = lupe(3);
     t.l.klick_id(&ids::image_loupe(ImageId(2)));
     t.l.laufen(3);
     assert_eq!(t.l.fokus_id().as_deref(), Some(ids::LOUPE_CLOSE));
-    for i in 0..20 {
+    let mut folge = Vec::new();
+    for i in 0..40 {
         t.l.taste(Key::Tab, Modifiers::NONE);
-        assert!(t.fokus_im_dialog(), "Tab {i}: {:?}", t.l.fokus_id());
+        let id = t.l.fokus_id();
+        let k = if t.fokus_in_lupe() {
+            'L'
+        } else {
+            match id.as_deref() {
+                Some(x) if x.starts_with("editor-menu-") => 'M',
+                Some(x) if x == ids::VIEW_LIBRARY || x == ids::VIEW_EDITOR => 'V',
+                _ => panic!("Tab {i}: Fokus ausserhalb {id:?}"),
+            }
+        };
+        folge.push((k, id));
     }
+    pruefe_tab_folge(&folge);
+}
+
+/// Menueleiste vor den Reitern, nach den Reitern die Lupe bzw. der
+/// Vergleich (`L`); alle drei kommen vor.
+fn pruefe_tab_folge(folge: &[(char, Option<String>)]) {
+    let pos = |id: &str| folge.iter().position(|(_, f)| f.as_deref() == Some(id));
+    let datei = pos(ids::MENU_FILE).expect("Menue Datei im Tab-Umlauf");
+    let reiter = pos(ids::VIEW_LIBRARY).expect("Reiter Bibliothek im Tab-Umlauf");
+    assert!(datei < reiter, "Menueleiste vor den Reitern: {folge:?}");
+    let mut nach_reiter = false;
+    for w in folge.windows(2) {
+        if w[0].0 == 'V' && w[1].0 != 'V' {
+            assert_eq!(w[1].0, 'L', "nach den Reitern folgt der Bereich: {folge:?}");
+            nach_reiter = true;
+        }
+        if w[0].0 == 'L' && w[1].0 != 'L' {
+            assert_eq!(
+                w[1].0, 'M',
+                "nach dem Bereich folgt die Menueleiste: {folge:?}"
+            );
+        }
+    }
+    assert!(
+        nach_reiter,
+        "Uebergang Reiter -> Bereich gesehen: {folge:?}"
+    );
+}
+
+#[test]
+fn lupe_kein_modal() {
+    let mut t = lupe(3);
+    t.l.klick_id(&ids::image_loupe(ImageId(2)));
+    t.l.laufen(2);
+    let n = common::by_test_id(&t.l.h, ids::LOUPE);
+    assert!(!n.accesskit_node().is_modal(), "kein Modal");
+    assert_eq!(n.accesskit_node().role(), egui::accesskit::Role::Region);
+    assert!(t.l.gibt(ids::MENU_FILE), "Menueleiste sichtbar");
+    assert!(t.l.gibt(ids::VIEW_LIBRARY), "Reiter sichtbar");
+}
+
+#[test]
+fn menueleiste_bei_offener_lupe_klickbar() {
+    let mut t = lupe(3);
+    t.l.klick_id(&ids::image_loupe(ImageId(2)));
+    t.l.laufen(2);
+    assert!(t.offen());
+    t.l.klick_id(ids::MENU_HELP);
+    t.l.laufen(1);
+    let p =
+        t.l.h
+            .get(by().predicate(|n| {
+                n.author_id().is_none()
+                    && n.label()
+                        .is_some_and(|l| l.starts_with(lumen::strings::MENU_HELP_SHORTCUTS))
+            }))
+            .rect()
+            .center();
+    t.l.klick_mit(p, Modifiers::NONE, false);
+    t.l.laufen(1);
+    assert!(t.l.a().help_open(), "Hilfe offen");
+    assert!(t.offen(), "Lupe weiter offen");
+}
+
+#[test]
+fn esc_schliesst_offenes_menue_zuerst() {
+    let menues = |t: &T| {
+        t.l.h
+            .query_all(by().predicate(|n| n.role() == egui::accesskit::Role::Menu))
+            .count()
+    };
+    let mut t = lupe(3);
+    t.l.klick_id(&ids::image_loupe(ImageId(2)));
+    t.l.laufen(2);
+    let vor = menues(&t);
+    t.l.klick_id(ids::MENU_VIEW);
+    t.l.laufen(1);
+    assert!(egui::Popup::is_any_open(&t.l.h.ctx), "Menue Ansicht offen");
+    t.l.taste(Key::Escape, Modifiers::NONE);
+    t.l.laufen(1);
+    assert!(t.offen(), "erstes Esc schliesst nur das Menue");
+    assert!(!egui::Popup::is_any_open(&t.l.h.ctx), "Menue zu");
+    // Die Menueleiste ist selbst ein `Menu`-Knoten: kein weiterer offen.
+    assert_eq!(menues(&t), vor, "kein offenes Menue");
+    t.l.taste(Key::Escape, Modifiers::NONE);
+    t.l.laufen(2);
+    assert!(!t.offen(), "zweites Esc schliesst die Lupe");
 }
 
 #[test]

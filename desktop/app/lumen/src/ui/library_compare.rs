@@ -1,11 +1,12 @@
 //! Vergleich zweier ausgewaehlter Bilder (Spec N7 „Vergleich“, Port von
-//! `library/CompareView.tsx`): Vollbild-Dialog `compare` mit Kopfzeile
-//! („Vergleich“, Schliessen) und zwei Bildern nebeneinander, unter
+//! `library/CompareView.tsx`): Bereich `compare` unter Menueleiste und
+//! Reitern (N11) mit Kopfzeile („Vergleich“, Schliessen) und zwei Bildern
+//! nebeneinander, unter
 //! `COMPARE_STACK_BELOW_PT` Punkten Fensterbreite untereinander (Web `sm`).
 //! Je Bild eine Gruppe `compare-<id>` mit Bild bzw. Platzhalter, Abzeichen
 //! „Vorschau veraltet“, Sternen (ohne „Keine Sterne“), Markierung (ohne
 //! „Keine“), Farblabel und „Bearbeiten“. Kein Zoom, keine Einzeltasten; die
-//! Ansage-Region `library-announce` liegt im Dialog. `show` zeichnet nur und
+//! Ansage-Region `library-announce` liegt im Bereich. `show` zeichnet nur und
 //! gibt Aktionen an `logic()` zurueck.
 //!
 //! Das Bild eines Feldes zeichnet `pane_image` aus der Textur seines
@@ -97,34 +98,24 @@ pub struct CompareOut {
     pub pane_px: u32,
 }
 
-/// Zeichnet den Vergleich als Vollbild-Modal; kein Schliessen per
-/// Hintergrund, Esc laeuft ueber `builtin.escape`.
-pub fn show(
-    ctx: &egui::Context,
-    m: &CompareModel<'_>,
-    pickers: &mut [PickerState; 2],
-) -> CompareOut {
+/// Zeichnet den Vergleich als Bereich unter Menueleiste und Reitern (N11),
+/// in der Restflaeche des `ui`; Esc laeuft ueber `builtin.escape`.
+pub fn show(ui: &mut Ui, m: &CompareModel<'_>, pickers: &mut [PickerState; 2]) -> CompareOut {
     let mut out = CompareOut::default();
-    let flaeche = ctx.content_rect().shrink(8.0);
-    let breit = !stacked(ctx.content_rect().width());
-    egui::Modal::new(Id::unique("lumen-compare"))
+    let breit = !stacked(ui.ctx().content_rect().width());
+    egui::CentralPanel::default()
         .frame(
             egui::Frame::new()
                 .fill(theme::STONE_950)
                 .inner_margin(egui::Margin::same(8)),
         )
-        .show(ctx, |ui| {
-            let innen = flaeche.shrink(8.0);
-            ui.set_min_size(innen.size());
-            ui.set_max_size(innen.size());
+        .show(ui, |ui| {
             let r = ui.scope_builder(UiBuilder::new().sense(Sense::hover()), |ui| {
                 inhalt(ui, m, pickers, breit, &mut out);
             });
             r.response
-                .widget_info(|| WidgetInfo::labeled(Role::Dialog, true, strings::COMPARE_TITLE));
+                .widget_info(|| WidgetInfo::labeled(Role::Region, true, strings::COMPARE_TITLE));
             a11y::set_test_id(ui.ctx(), r.response.id, ids::COMPARE);
-            ui.ctx()
-                .accesskit_node_builder(r.response.id, egui::accesskit::Node::set_modal);
         });
     out
 }
@@ -175,7 +166,7 @@ fn inhalt(
             sharpness::legend(ui, bild, ids::COMPARE_SHARPNESS_LEGEND);
         }
         ui.advance_cursor_after_rect(rest);
-        // Ansage-Region im Dialog (Spec „Ansage-Region“).
+        // Ansage-Region im Bereich (Spec „Ansage-Region“).
         announce::show_library(ui, ganz, m.announce);
     });
     karte

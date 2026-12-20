@@ -148,7 +148,7 @@ impl T {
         self.l.laufen(1);
     }
 
-    fn fokus_im_dialog(&self) -> bool {
+    fn fokus_in_vergleich(&self) -> bool {
         by_test_id(&self.l.h, ids::COMPARE)
             .query(by().predicate(|n| n.is_focused()))
             .is_some()
@@ -521,15 +521,61 @@ fn esc_schliesst_fokus_zurueck() {
 }
 
 #[test]
-fn dialog_fokus_start_und_tab_bleibt_drin() {
+fn fokus_start_und_tab_reihenfolge() {
+    // N11 Task 6: Vergleich als Bereich unter Menueleiste und Reitern.
     let mut t = vergleich();
     t.oeffne_per_knopf();
     t.l.laufen(2);
     assert_eq!(t.l.fokus_id().as_deref(), Some(ids::COMPARE_CLOSE));
-    for i in 0..20 {
+    let mut folge = Vec::new();
+    for i in 0..40 {
         t.l.taste(Key::Tab, Modifiers::NONE);
-        assert!(t.fokus_im_dialog(), "Tab {i}: {:?}", t.l.fokus_id());
+        let id = t.l.fokus_id();
+        let k = if t.fokus_in_vergleich() {
+            'L'
+        } else {
+            match id.as_deref() {
+                Some(x) if x.starts_with("editor-menu-") => 'M',
+                Some(x) if x == ids::VIEW_LIBRARY || x == ids::VIEW_EDITOR => 'V',
+                _ => panic!("Tab {i}: Fokus ausserhalb {id:?}"),
+            }
+        };
+        folge.push((k, id));
     }
+    let pos = |id: &str| folge.iter().position(|(_, f)| f.as_deref() == Some(id));
+    let datei = pos(ids::MENU_FILE).expect("Menue Datei im Tab-Umlauf");
+    let reiter = pos(ids::VIEW_LIBRARY).expect("Reiter Bibliothek im Tab-Umlauf");
+    assert!(datei < reiter, "Menueleiste vor den Reitern: {folge:?}");
+    let mut nach_reiter = false;
+    for w in folge.windows(2) {
+        if w[0].0 == 'V' && w[1].0 != 'V' {
+            assert_eq!(
+                w[1].0, 'L',
+                "nach den Reitern folgt der Vergleich: {folge:?}"
+            );
+            nach_reiter = true;
+        }
+        if w[0].0 == 'L' && w[1].0 != 'L' {
+            assert_eq!(w[1].0, 'M', "nach dem Vergleich die Menueleiste: {folge:?}");
+        }
+    }
+    assert!(
+        nach_reiter,
+        "Uebergang Reiter -> Vergleich gesehen: {folge:?}"
+    );
+}
+
+#[test]
+fn vergleich_kein_modal_menue_sichtbar() {
+    let mut t = vergleich();
+    t.oeffne_per_knopf();
+    t.l.laufen(2);
+    assert!(t.offen());
+    let n = by_test_id(&t.l.h, ids::COMPARE);
+    assert!(!n.accesskit_node().is_modal(), "kein Modal");
+    assert_eq!(n.accesskit_node().role(), egui::accesskit::Role::Region);
+    assert!(t.l.gibt(ids::MENU_FILE), "Menueleiste sichtbar");
+    assert!(t.l.gibt(ids::VIEW_LIBRARY), "Reiter sichtbar");
 }
 
 #[test]
