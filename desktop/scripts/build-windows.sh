@@ -40,6 +40,7 @@ SHARE="$DESKTOP/.win-test/share"
 # shellcheck source=release-common.sh disable=SC1091
 source "$DESKTOP/scripts/release-common.sh"
 win_toolchain || exit 1
+win_check_crlf "$DESKTOP/.win-test/oem/install.bat" || exit 1
 
 cd "$DESKTOP"
 

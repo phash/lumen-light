@@ -35,6 +35,30 @@ echo AINST=%AINST% EIGEN=%EIGEN% >> %LOG%
 
 set V=
 if exist %SHARE%\VERSION.txt set /p V=<%SHARE%\VERSION.txt
+rem Kanarienvoegel: findet cmd.exe eine Sprungmarke nicht (z. B. LF statt CRLF), kehrt call still
+rem zurueck; dann gingen Fehler (:fail) oder Werte (:regval) unbemerkt verloren. Jede Marke einmal
+rem anspringen, auch die letzte der Datei; jede setzt ihren Merker.
+set K_FAIL=0
+set K_SCHRITT=0
+set K_ENDE=0
+set RV=__alt__
+call :fail __kanarie__
+call :schritt 00 "Kanarienvogel"
+call :regval "HKLM\Software\Microsoft\Windows NT\CurrentVersion" CurrentBuild
+call :kanarie_ende
+echo Kanarien: fail=!K_FAIL! schritt=!K_SCHRITT! regval=[!RV!] ende=!K_ENDE! >> %LOG%
+set K_BAD=
+if not "!K_FAIL!"=="1" set K_BAD=!K_BAD! :fail
+if not "!K_SCHRITT!"=="1" set K_BAD=!K_BAD! :schritt
+if "!RV!"=="__alt__" set K_BAD=!K_BAD! :regval
+if "!RV!"=="" set K_BAD=!K_BAD! :regval-leer
+if not "!K_ENDE!"=="1" set K_BAD=!K_BAD! :kanarie_ende
+if not "!K_BAD!"=="" (
+    echo FEHLER: Sprungmarken nicht angesprungen:!K_BAD! - install.bat mit CRLF speichern >> %LOG%
+    set FAILED=1
+    goto ende
+)
+
 echo Version laut VERSION.txt: [%V%] >> %LOG%
 if "%V%"=="" (
     call :fail "VERSION.txt fehlt oder leer"
@@ -223,6 +247,7 @@ set RC=!ERRORLEVEL!
 echo EXIT 10 !RC! >> %LOG%
 if not "!RC!"=="0" call :fail "10: Setup /S /D= Exit !RC!"
 if not exist "%EIGEN%\lumen.exe" call :fail "10: %EIGEN%\lumen.exe fehlt"
+set RV=
 call :regval "%KEY%" InstallLocation
 echo HKCU InstallLocation: [!RV!] >> %LOG%
 if /i not "!RV!"=="%EIGEN%" call :fail "10: HKCU InstallLocation ist [!RV!], erwartet [%EIGEN%]"
@@ -235,6 +260,7 @@ echo EXIT 11 !RC! >> %LOG%
 if not "!RC!"=="0" call :fail "11: Setup /S Exit !RC!"
 if not exist "%EIGEN%\lumen.exe" call :fail "11: %EIGEN%\lumen.exe fehlt"
 if exist "%INST%\lumen.exe" call :fail "11: %INST%\lumen.exe angelegt, erwartet eigener Ordner"
+set RV=
 call :regval "%KEY%" DisplayVersion
 echo HKCU DisplayVersion: [!RV!] >> %LOG%
 if not "!RV!"=="%V%" call :fail "11: HKCU DisplayVersion ist [!RV!], erwartet [%V%]"
@@ -252,6 +278,7 @@ set /p GOT=<%WORK%\version12.txt
 echo --version: [!GOT!] >> %LOG%
 if not "!GOT!"=="lumen %V%" call :fail "12: --version ist [!GOT!], erwartet [lumen %V%]"
 reg query "%AKEY%" /reg:64 >> %LOG% 2>&1
+set RV=
 call :regval "%AKEY%" DisplayVersion
 echo HKLM DisplayVersion: [!RV!] >> %LOG%
 if not "!RV!"=="%V%" call :fail "12: HKLM DisplayVersion ist [!RV!], erwartet [%V%]"
@@ -273,6 +300,7 @@ start "" /wait "%WORK%\%SETUP%" /AllUsers /S
 set RC=!ERRORLEVEL!
 echo EXIT 13 !RC! >> %LOG%
 if not "!RC!"=="0" call :fail "13: Setup /AllUsers /S Exit !RC!"
+set NH_OK=0
 call :nur_hklm 13
 if not "!NH_OK!"=="1" call :fail "13: nur_hklm nicht zu Ende gelaufen"
 rem Fix-Runde Task 12 (Ruling M4): /S ohne Schalter behaelt die Art der einzigen Installation.
@@ -281,6 +309,7 @@ start "" /wait "%WORK%\%SETUP%" /S
 set RC=!ERRORLEVEL!
 echo EXIT 13b !RC! >> %LOG%
 if not "!RC!"=="0" call :fail "13b: Setup /S Exit !RC!"
+set NH_OK=0
 call :nur_hklm 13b
 if not "!NH_OK!"=="1" call :fail "13b: nur_hklm nicht zu Ende gelaufen"
 if exist "%INST%\lumen.exe" call :fail "13b: %INST%\lumen.exe angelegt, Art gewechselt"
@@ -313,7 +342,8 @@ start "" /wait "%WORK%\%SETUP%" /S /CurrentUser
 set RC=!ERRORLEVEL!
 echo EXIT 15 !RC! >> %LOG%
 if not "!RC!"=="0" call :fail "15: Setup /S /CurrentUser Exit !RC!"
-call :warte_weg "%AINST%"
+set WW_OK=0
+call :warte_weg "%AINST%" "%AKEY%"
 if not "!WW_OK!"=="1" call :fail "warte_weg %AINST% nicht zu Ende gelaufen"
 if exist "%AINST%\" (
     call :fail "15: %AINST% noch da"
@@ -324,6 +354,7 @@ if not errorlevel 1 call :fail "15: HKLM-Schluessel noch da"
 if exist "%ALNK%" call :fail "15: Startmenue-Verknuepfung fuer alle noch da"
 if exist "%ADESK%" call :fail "15: Desktop-Verknuepfung fuer alle noch da"
 if not exist "%INST%\lumen.exe" call :fail "15: %INST%\lumen.exe fehlt"
+set RV=
 call :regval "%KEY%" DisplayVersion
 echo HKCU DisplayVersion: [!RV!] >> %LOG%
 if not "!RV!"=="%V%" call :fail "15: HKCU DisplayVersion ist [!RV!], erwartet [%V%]"
@@ -334,7 +365,8 @@ start "" /wait "%INST%\uninstall.exe" /S
 set RC=!ERRORLEVEL!
 echo EXIT 16 !RC! >> %LOG%
 if not "!RC!"=="0" call :fail "16: uninstall.exe /S Exit !RC!"
-call :warte_weg "%INST%"
+set WW_OK=0
+call :warte_weg "%INST%" "%KEY%"
 if not "!WW_OK!"=="1" call :fail "warte_weg %INST% nicht zu Ende gelaufen"
 if exist "%INST%\" call :fail "16: %INST% noch da"
 reg query "%KEY%" /reg:64 >nul 2>&1
@@ -352,7 +384,8 @@ start "" /wait "%AINST%\uninstall.exe" /S
 set RC=!ERRORLEVEL!
 echo EXIT 17 uninstall !RC! >> %LOG%
 if not "!RC!"=="0" call :fail "17: uninstall.exe /S fuer alle Exit !RC!"
-call :warte_weg "%AINST%"
+set WW_OK=0
+call :warte_weg "%AINST%" "%AKEY%"
 if not "!WW_OK!"=="1" call :fail "warte_weg %AINST% nicht zu Ende gelaufen"
 if exist "%AINST%\" call :fail "17: %AINST% noch da"
 reg query "%AKEY%" /reg:64 >nul 2>&1
@@ -377,6 +410,10 @@ endlocal
 exit /b 0
 
 :fail
+if "%~1"=="__kanarie__" (
+    set K_FAIL=1
+    exit /b 0
+)
 echo FEHLER: %~1 >> %LOG%
 set FAILED=1
 exit /b 0
@@ -386,6 +423,7 @@ rem Schritt beginnen: Kopf und Zeit ins Log, Zwischenstand nach progress.log.
 echo. >> %LOG%
 echo === %~1 %~2 START %TIME% >> %LOG%
 copy /y %LOG% %SHARE%\progress.log >nul
+set K_SCHRITT=1
 exit /b 0
 
 rem RV = Wert %2 unter Schluessel %1, 64-Bit-Sicht; leer, wenn er fehlt.
@@ -396,7 +434,7 @@ exit /b 0
 
 rem Genau ein Uninstall-Schluessel, der fuer alle (HKLM, 64 Bit), mit Version %V%.
 :nur_hklm
-set NH_OK=0
+set RV=
 call :regval "%AKEY%" DisplayVersion
 echo HKLM DisplayVersion: [!RV!] >> %LOG%
 if not "!RV!"=="%V%" call :fail "%~1: HKLM DisplayVersion ist [!RV!], erwartet [%V%]"
@@ -408,9 +446,9 @@ set NH_OK=1
 exit /b 0
 
 rem Warten, bis Ordner %1 weg ist (bis 30 s; die Kopie des Deinstallers in %%TEMP%% arbeitet weiter),
-rem danach 2 s fuer DeleteRegKey nach RMDir.
+rem danach bis 30 s, bis Schluessel %2 weg ist (DeleteRegKey laeuft nach RMDir). Der Aufrufer setzt
+rem WW_OK vorher auf 0 und prueft danach den Merker und Ordner/Schluessel selbst.
 :warte_weg
-set WW_OK=0
 set WN=0
 :warte_weg_schleife
 if not exist "%~1\" goto warte_weg_ende
@@ -420,6 +458,20 @@ powershell -NoProfile -Command "Start-Sleep -Seconds 1"
 goto warte_weg_schleife
 :warte_weg_ende
 echo gewartet auf %~1: !WN! s >> %LOG%
-powershell -NoProfile -Command "Start-Sleep -Seconds 2"
+set WK=0
+:warte_weg_schluessel
+reg query "%~2" /reg:64 >nul 2>&1
+if errorlevel 1 goto warte_weg_schluessel_ende
+set /a WK+=1
+if !WK! GEQ 30 goto warte_weg_schluessel_ende
+powershell -NoProfile -Command "Start-Sleep -Seconds 1"
+goto warte_weg_schluessel
+:warte_weg_schluessel_ende
+echo gewartet auf %~2: !WK! s >> %LOG%
 set WW_OK=1
+exit /b 0
+
+rem Letzte Marke der Datei: Kanarienvogel fuer das Dateiende.
+:kanarie_ende
+set K_ENDE=1
 exit /b 0

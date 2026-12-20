@@ -46,6 +46,10 @@ while [[ $# -gt 0 ]]; do
 done
 [[ -n "$OUT_ARG" ]] || { echo "Aufruf: release-windows.sh <out-dir> [--vm-share <dir>]" >&2; exit 2; }
 
+# Das VM-Skript neben dem Share vor dem langen Build pruefen (tb-win mountet <dir>/oem).
+if [[ -n "$VM_SHARE" ]]; then
+    win_check_crlf "$(dirname "$VM_SHARE")/oem/install.bat" || die "oem/install.bat ohne CRLF"
+fi
 start=$SECONDS
 v="$(release_version)"
 [[ -n "$v" ]] || die "Version nicht gefunden"

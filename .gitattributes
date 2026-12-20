@@ -1,4 +1,5 @@
 desktop/crates/lumen-core/tests/fixtures/*.rgba binary
 desktop/crates/lumen-core/tests/fixtures/*.png binary
 # cmd.exe findet Sprungmarken in LF-Dateien nicht zuverlaessig (goto/call :marke), tb-win mountet die Datei unveraendert
-desktop/.win-test-install/oem/install.bat text eol=crlf
+desktop/**/*.bat text eol=crlf
+desktop/**/*.cmd text eol=crlf
