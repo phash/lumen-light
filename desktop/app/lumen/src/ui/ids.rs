@@ -207,6 +207,10 @@ test_ids! {
     CATALOG_CORRUPT = "catalog-corrupt";
     CATALOG_RESTORE_BACKUP = "catalog-restore-backup";
     CATALOG_RECREATE = "catalog-recreate";
+    // Lumen-Ordner nicht erreichbar (N11, Desktop-neu).
+    CATALOG_MISSING = "catalog-missing";
+    CATALOG_MISSING_RETRY = "catalog-missing-retry";
+    CATALOG_MISSING_CHOOSE = "catalog-missing-choose";
     MENU_LIBRARY = "editor-menu-bibliothek";
     // Filterleiste (`FilterBar.tsx`, Web-IDs; `library-tile-size` Desktop-neu).
     LIBRARY_FILTER_BAR = "library-filter-bar";

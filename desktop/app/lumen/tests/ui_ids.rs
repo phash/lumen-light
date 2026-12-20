@@ -234,6 +234,9 @@ const KATALOG_SEITEN: &[&str] = &[
     ids::CATALOG_CORRUPT,
     ids::CATALOG_RESTORE_BACKUP,
     ids::CATALOG_RECREATE,
+    ids::CATALOG_MISSING,
+    ids::CATALOG_MISSING_RETRY,
+    ids::CATALOG_MISSING_CHOOSE,
 ];
 /// N6 Bibliothek und Editor (Task 16): Hinweis der Bibliothek (offline,
 /// Datei fehlt), Banner fuer lose Dateien mit Aufnahme-Knopf
@@ -1142,8 +1145,19 @@ fn ids_raster_liste() {
 #[test]
 fn ids_katalog_seiten() {
     use lumen_catalog::{CatalogEvent, OpenError};
-    let faelle: [(OpenError, &[&str]); 6] = [
+    let faelle: [(OpenError, &[&str]); 7] = [
         (OpenError::Locked, &[ids::CATALOG_LOCKED, ids::CATALOG_QUIT]),
+        (
+            OpenError::Missing {
+                dir: "/mnt/weg/Lumen".into(),
+            },
+            &[
+                ids::CATALOG_MISSING,
+                ids::CATALOG_MISSING_RETRY,
+                ids::CATALOG_MISSING_CHOOSE,
+                ids::CATALOG_QUIT,
+            ],
+        ),
         (
             OpenError::Newer { found: 2, known: 1 },
             &[ids::CATALOG_NEWER],

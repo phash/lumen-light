@@ -498,6 +498,11 @@ ui_strings! {
     CATALOG_CORRUPT_HINT = "Bearbeitungen kommen beim erneuten Import aus den .lumen-Dateien zurück.";
     CATALOG_RESTORE_BACKUP = "Letzte Sicherung wiederherstellen";
     CATALOG_RECREATE = "Neuen Katalog anlegen";
+    /// Seite „Lumen-Ordner nicht erreichbar“ (N11), danach der Pfad.
+    CATALOG_MISSING = "Lumen-Ordner nicht erreichbar";
+    CATALOG_MISSING_HINT = "Ist die Platte angeschlossen?";
+    CATALOG_MISSING_RETRY = "Erneut versuchen";
+    CATALOG_MISSING_CHOOSE = "Anderen Ordner wählen …";
 
     // ----- Meta-Steuerung der Bibliothek (N6 Task 13, `MetaControls.tsx`) -----
     /// Gruppe der Sterne.

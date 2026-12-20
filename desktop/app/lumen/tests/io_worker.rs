@@ -215,3 +215,53 @@ fn toter_thread_liefert_fehlerergebnis() {
     }
     assert!(!x.exists());
 }
+
+/// N11: ohne Datenordner gestartet scheitert das reine Ausweich-Schreiben;
+/// nach `SetDataDir` landet es im Ausweichordner.
+#[test]
+fn datenordner_spaeter_gesetzt() {
+    let d = TempDir::new("io-set-data-dir");
+    let daten = d.join("daten");
+    let x = d.join("x.jpg");
+    std::fs::write(&x, b"foto x").unwrap();
+    let size = std::fs::metadata(&x).unwrap().len();
+    let datei = || SidecarFile {
+        writer: "Lumen Test".into(),
+        saved_at: "2026-12-20T10:00:00.000Z".into(),
+        image: ImageRef::for_photo(&x, size, Fingerprint([7; 32]), None),
+        edit_state: stand(0.4),
+    };
+    let schreiben = |ticket| IoJob::Write {
+        photo: x.clone(),
+        file: datei(),
+        expected: None,
+        backup_first: false,
+        fallback_only: true,
+        ticket,
+    };
+    let io = IoWorker::new(None, Arc::new(|| {})).unwrap();
+    io.send(schreiben(1));
+    let mut erst = None;
+    assert!(warte_auf(&io, Duration::from_secs(10), |r| match r {
+        IoResult::Written {
+            ticket: 1, result, ..
+        } => {
+            erst = Some(result.is_ok());
+            true
+        }
+        _ => false,
+    }));
+    assert_eq!(erst, Some(false), "ohne Datenordner geschrieben");
+    assert!(!daten.exists());
+    io.send(IoJob::SetDataDir(daten.clone()));
+    io.send(schreiben(2));
+    assert!(warte_auf(&io, Duration::from_secs(10), |r| matches!(
+        r,
+        IoResult::Written {
+            ticket: 2,
+            result: Ok(_),
+            ..
+        }
+    )));
+    assert_eq!(belichtung(&x, &daten), Some(0.4));
+}

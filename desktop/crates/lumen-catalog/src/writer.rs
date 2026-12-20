@@ -86,7 +86,7 @@ use rusqlite::{
 
 use crate::batch::{self, BatchDbError, UndoError};
 use crate::card_import::{self, Candidate, CardStart};
-use crate::db::{self, CatalogLock, CatalogPaths};
+use crate::db::{self, CatalogLock, CatalogPaths, OpenMode};
 use crate::edit_hash::edit_hash;
 use crate::edits::{self, EditConflict, EditVersion};
 use crate::events::{CatalogEvent, Sink, StoredSidecar};
@@ -473,6 +473,8 @@ fn fault_error(code: ErrorCode) -> rusqlite::Error {
 
 pub(crate) struct Writer {
     paths: CatalogPaths,
+    /// `MustExist`: fehlender Katalog wird nicht angelegt (N11).
+    mode: OpenMode,
     sink: Sink,
     reader: Sender<ReaderCmd>,
     corrupt: Arc<AtomicBool>,
@@ -513,6 +515,7 @@ pub(crate) struct Writer {
 impl Writer {
     pub(crate) fn new(
         paths: CatalogPaths,
+        mode: OpenMode,
         sink: Sink,
         reader: Sender<ReaderCmd>,
         corrupt: Arc<AtomicBool>,
@@ -520,6 +523,7 @@ impl Writer {
     ) -> Self {
         Self {
             paths,
+            mode,
             sink,
             reader,
             corrupt,
@@ -582,6 +586,17 @@ impl Writer {
 
     /// Sperre holen (falls noch nicht), `open_db`, Ergebnis melden.
     fn open(&mut self) {
+        // N11: ohne Katalogdatei nichts anlegen (keine Sperre, kein Ordner).
+        // `reset_file` (Wiederherstellen/Neu anlegen) braucht eine Sperre und
+        // laeuft deshalb nie in diesem Zweig.
+        if self.lock.is_none()
+            && self.mode == OpenMode::MustExist
+            && !self.paths.catalog().is_file()
+        {
+            return self.open_failed(OpenError::Missing {
+                dir: self.paths.data_dir.clone(),
+            });
+        }
         if self.lock.is_none() {
             match CatalogLock::acquire(&self.paths.lock()) {
                 Ok(l) => self.lock = Some(l),

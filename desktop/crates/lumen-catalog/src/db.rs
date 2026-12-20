@@ -58,6 +58,16 @@ const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 const MS_PER_DAY: i64 = 86_400_000;
 
+/// Wie der Katalog geoeffnet wird (N11, Spec „Lumen-Ordner“).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenMode {
+    /// Fehlt `catalog.sqlite`, wird er angelegt (samt Ordner).
+    CreateIfMissing,
+    /// Fehlt `catalog.sqlite`, meldet das Oeffnen `OpenError::Missing`,
+    /// ohne irgendetwas anzulegen (kein Ordner, keine Sperre, kein Cache).
+    MustExist,
+}
+
 /// Ablage des Katalogs (A4): `data_dir` = `app_dirs::data_dir()`,
 /// `cache_dir` = `app_dirs::cache_dir()`.
 #[derive(Clone, Debug, PartialEq, Eq)]

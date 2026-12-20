@@ -172,6 +172,7 @@ pub(crate) fn headless_app(
         restart_view: Default::default(),
         diag: None,
         catalog: Some(Box::new(catalog) as Box<dyn CatalogPort>),
+        catalog_opener: None,
         reveal: None,
         thumbs: Some(thumbs),
         export: None,

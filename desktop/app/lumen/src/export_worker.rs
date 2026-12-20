@@ -169,6 +169,11 @@ pub trait ExportBackend: Send {
     fn set_card_roots(&self, roots: Vec<PathBuf>) {
         let _ = roots;
     }
+    /// N11: Datenordner (Ausweichordner der Begleitdateien) ab jetzt; die App
+    /// ruft es nach `CatalogEvent::Opened`, wenn der Start ihn zurueckhielt.
+    fn set_data_dir(&self, dir: PathBuf) {
+        let _ = dir;
+    }
     /// N9 Task 14: Vorschaubild rendern und kodieren (vor wartenden
     /// Stapeln, in einem laufenden Stapel nach dem aktuellen Bild); Ergebnis
     /// per `poll_previews`.
@@ -304,6 +309,8 @@ fn alle_scheitern(
 pub struct ExportWorker {
     geteilt: Arc<Geteilt>,
     handle: Option<JoinHandle<()>>,
+    /// Geteilt mit `Umgebung::data_dir` (N11 `set_data_dir`).
+    data_dir: Arc<Mutex<Option<PathBuf>>>,
 }
 
 /// Was der Thread von aussen braucht.
@@ -312,7 +319,9 @@ struct Umgebung {
     sched: Arc<GpuScheduler>,
     registry: Arc<DecoderRegistry>,
     budget: CpuBudget,
-    data_dir: Option<PathBuf>,
+    /// Ausweichordner der Begleitdateien; `None` bis `set_data_dir` (N11),
+    /// wenn der Start ihn zurueckhielt.
+    data_dir: Arc<Mutex<Option<PathBuf>>>,
 }
 
 /// Fehlertext, wenn der Export-Thread abgestuerzt ist (Detail in
@@ -361,12 +370,13 @@ impl ExportWorker {
             notify,
         });
         let g = Arc::clone(&geteilt);
+        let data_dir = Arc::new(Mutex::new(data_dir));
         let umgebung = Umgebung {
             gpu,
             sched,
             registry,
             budget,
-            data_dir,
+            data_dir: Arc::clone(&data_dir),
         };
         let handle = std::thread::Builder::new()
             .name(EXPORT_THREAD.into())
@@ -379,7 +389,11 @@ impl ExportWorker {
         if handle.is_none() {
             geteilt.sperre().dead = true;
         }
-        ExportWorker { geteilt, handle }
+        ExportWorker {
+            geteilt,
+            handle,
+            data_dir,
+        }
     }
 
     /// Nur Tests: nach `ok` erfolgreichen Schreibversuchen scheitert jedes
@@ -519,6 +533,13 @@ impl ExportBackend for ExportWorker {
 
     fn set_card_roots(&self, roots: Vec<PathBuf>) {
         self.geteilt.sperre().card_roots = roots;
+    }
+
+    fn set_data_dir(&self, dir: PathBuf) {
+        *self
+            .data_dir
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(dir);
     }
 
     fn start_preview(&self, job: PreviewJob) -> u64 {
@@ -906,7 +927,12 @@ fn vorbereiten(
             dir,
         });
     }
-    let sidecar = lumen_sidecar::load(&item.path, u.data_dir.as_deref());
+    let data_dir = u
+        .data_dir
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let sidecar = lumen_sidecar::load(&item.path, data_dir.as_deref());
     let (state, sig) = match &item.catalog {
         Some((s, sig)) => (Some(s.as_ref()), sig.as_ref()),
         None => (None, None),

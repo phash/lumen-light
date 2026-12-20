@@ -70,7 +70,7 @@ use crate::builtin_panels::{
     param_def, parse_hsl_param, parse_mask_param,
 };
 use crate::catalog_bridge::thumb_io::ThumbIo;
-use crate::catalog_bridge::{CatalogPort, system_cpu_budget};
+use crate::catalog_bridge::{CatalogOpener, CatalogPort, system_cpu_budget};
 use crate::clock::{Clock, FakeClock, Millis};
 use crate::commands::{CommandBus, CommandEnv};
 use crate::diag::DiagRun;
@@ -268,6 +268,9 @@ pub struct AppDeps<R> {
     /// Katalog (N6); `None` = ohne Bibliothek (Tests, Selbsttest), die App
     /// startet dann im Editor wie in N3.
     pub catalog: Option<Box<dyn CatalogPort>>,
+    /// Katalog in Wurzeln oeffnen (N11: „Erneut versuchen“, Ordnerwahl,
+    /// Start mit `AwaitFolder`); `None` = nicht moeglich (Tests, Diagnose).
+    pub catalog_opener: Option<Box<dyn CatalogOpener>>,
     /// „Im Dateimanager zeigen“; `None` = Menuepunkt tut nichts.
     pub reveal: Option<Arc<dyn FolderRevealPort>>,
     /// GPU-Scheduler und Hintergrund-Renderer (N6 Task 20); `None` = keine
@@ -307,6 +310,7 @@ impl<R> AppDeps<R> {
             restart_view: Default::default(),
             diag: None,
             catalog: None,
+            catalog_opener: None,
             reveal: None,
             thumbs: None,
             export: None,
@@ -682,6 +686,10 @@ pub struct LumenApp<R: Renderer> {
     diag_logic: Option<Duration>,
     /// Katalog (N6), `None` ohne Bibliothek.
     catalog: Option<Box<dyn CatalogPort>>,
+    /// Oeffnet den Katalog neu (N11), `None` = nicht moeglich.
+    catalog_opener: Option<Box<dyn CatalogOpener>>,
+    /// Benutzte Wurzeln (N11); `None` in Tests/Diagnose.
+    roots: Option<lumen_sidecar::app_dirs::StorageRoots>,
     /// Netz des Marketplace (N9), `None` ohne Marketplace.
     net: Option<Box<dyn NetPort>>,
     /// Update-Hinweis (N10 Task 5): Faelligkeit und Abruf unterwegs.
@@ -1071,17 +1079,19 @@ impl<R: Renderer> LumenApp<R> {
                 MainView::Editor
             };
         // Kernzahlen fuer das CPU-Budget (A68), einmal beim Start.
-        let cpu = if let Some(c) = &deps.catalog {
-            let b = system_cpu_budget();
-            c.set_cpu(b);
+        // N11: auch ohne Katalog, wenn er spaeter geoeffnet werden kann.
+        let cpu = if deps.catalog.is_some() || deps.catalog_opener.is_some() {
+            system_cpu_budget()
+        } else {
+            CpuBudget::new(1, 1)
+        };
+        if let Some(c) = &deps.catalog {
+            c.set_cpu(cpu);
             // XMP-Einstellungen (N6 Task 19); der Katalog startet mit „an“
             // und Deutsch, gesendet wird trotzdem immer (eindeutig).
             c.set_xmp_write(settings.import.xmp_write);
             c.set_xmp_label_lang(settings.import.xmp_label_lang);
-            b
-        } else {
-            CpuBudget::new(1, 1)
-        };
+        }
         let mut app = LumenApp {
             drop_hint,
             last_command: None,
@@ -1174,6 +1184,8 @@ impl<R: Renderer> LumenApp<R> {
             diag: deps.diag.map(DiagRun::new),
             diag_logic: None,
             catalog: deps.catalog,
+            catalog_opener: deps.catalog_opener,
+            roots: deps.roots,
             net: deps.net,
             update: crate::update_check::UpdateCheck::new(update_start),
             update_shown: None,
@@ -2702,6 +2714,9 @@ impl<R: Renderer> LumenApp<R> {
             };
             // N7 Task 14: Statusabfrage, ruhende Sitzung, Dialog-Ziele.
             self.peek_batch_event(&e, now);
+            if matches!(e, CatalogEvent::Opened(_)) {
+                self.release_data_dir();
+            }
             let Some(port) = self.catalog.as_deref() else {
                 return;
             };
@@ -3355,7 +3370,64 @@ impl<R: Renderer> LumenApp<R> {
                 }
                 self.forget_catalog_writes();
             }
+            PageAction::Retry => self.reopen_catalog(),
+            // Ordnerdialog `FolderPurpose::Recover`: verdrahtet in Task 4.
+            PageAction::ChooseOtherFolder => {}
         }
+    }
+
+    /// „Erneut versuchen“ (N11): alten Port schliessen (Threads enden), in
+    /// denselben Wurzeln ohne Anlegen neu oeffnen, Bibliothek laedt.
+    fn reopen_catalog(&mut self) {
+        let (Some(opener), Some(roots)) = (self.catalog_opener.as_deref(), self.roots.as_ref())
+        else {
+            return;
+        };
+        self.catalog = None;
+        self.library.set_loading();
+        let port = opener.open(roots, lumen_catalog::OpenMode::MustExist);
+        // Wie beim Start: CPU-Budget und XMP-Einstellungen an den Katalog.
+        port.set_cpu(self.cpu);
+        port.set_xmp_write(self.settings.import.xmp_write);
+        port.set_xmp_label_lang(self.settings.import.xmp_label_lang);
+        self.catalog = Some(port);
+        self.forget_catalog_writes();
+    }
+
+    /// Nach `CatalogEvent::Opened` (N11, Pre-Flight F1): den beim Start
+    /// zurueckgehaltenen Datenordner an `lumen-io`, Export und Beenden geben.
+    /// Ohne Wurzeln (Tests) oder schon gesetzt: nichts.
+    fn release_data_dir(&mut self) {
+        if self.data_dir.is_some() {
+            return;
+        }
+        let Some(d) = self.roots.as_ref().map(|r| r.data_dir.clone()) else {
+            return;
+        };
+        self.io.send(IoJob::SetDataDir(d.clone()));
+        if let Some(e) = &self.export {
+            e.set_data_dir(d.clone());
+        }
+        self.data_dir = Some(d);
+    }
+
+    /// Testhaken (N11): kein Katalog-Port (auch kein fehlgeschlagener).
+    #[doc(hidden)]
+    pub fn __catalog_is_none(&self) -> bool {
+        self.catalog.is_none()
+    }
+
+    /// Testhaken (N11): laeuft `lumen-thumb-io`?
+    #[doc(hidden)]
+    pub fn __thumb_io_started(&self) -> bool {
+        self.library.thumb_io_started()
+    }
+
+    /// Testhaken (N11): Datenordner fuer Begleitdateien (`None` =
+    /// zurueckgehalten bzw. keiner).
+    #[doc(hidden)]
+    pub fn __data_dir(&self) -> Option<&std::path::Path> {
+        self.data_dir.as_deref()
     }
 
     /// Testhaken: Fingerabdruecke des Loaders erst nach `gate = true`

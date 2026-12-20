@@ -62,7 +62,7 @@ pub use batch::{BatchDbError, BatchOutcome, BatchUndoInfo, UndoError, UndoOutcom
 pub use card::{CardId, CardInfo, TARGET_ON_CARD_TEXT, TargetError};
 pub use card_import::{CardFile, CardGroup, CardImportPlan, CardScanResult};
 pub use catalog::{Catalog, WriteHold};
-pub use db::{CatalogPaths, OpenInfo};
+pub use db::{CatalogPaths, OpenInfo, OpenMode};
 pub use edits::{EditConflict, EditRow, EditVersion};
 pub use events::{CatalogEvent, FolderNode};
 pub use hooks::{ActionHook, HookRegistry, ImportHook};
@@ -115,6 +115,10 @@ pub enum OpenError {
         backup: PathBuf,
         cause: String,
     },
+    /// `OpenMode::MustExist` und `data_dir/catalog.sqlite` fehlt (Platte
+    /// nicht angeschlossen, Ordner weg). Nichts wurde angelegt.
+    #[error("Lumen-Ordner nicht erreichbar: {}", dir.display())]
+    Missing { dir: PathBuf },
     #[error("Dateifehler: {0}")]
     Io(String),
     #[error("SQLite-Fehler: {0}")]

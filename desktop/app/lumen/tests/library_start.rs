@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use common::fake_catalog::{Call, FakeCatalog};
+use common::fake_catalog::{Call, FakeCatalog, FakeCatalogOpener};
 use common::{TempDir, by_test_id, query_by_test_id, step_with_hook};
 use egui::accesskit::Role;
 use egui::{Event, Modifiers, Pos2, RawInput, vec2};
@@ -25,11 +25,12 @@ use lumen::ui::ids;
 use lumen::view::View;
 use lumen_catalog::db::OpenInfo;
 use lumen_catalog::xmp::LabelLang;
-use lumen_catalog::{CatalogEvent, OpenError};
+use lumen_catalog::{CatalogEvent, OpenError, OpenMode};
 use lumen_core::adjustments::AdjustmentKey;
 use lumen_core::editor::keys::cmd;
 use lumen_core::library::filter::{ColorLabelFilter, FlagFilter, ImageSort, LibraryFilter};
 use lumen_core::library::view_prefs::LibraryView;
+use lumen_sidecar::app_dirs::{RootSource, StorageRoots};
 
 type App = LumenApp<FakeRenderer>;
 
@@ -61,6 +62,46 @@ fn app_mit(start: Option<PathBuf>) -> T {
 
 fn app() -> T {
     app_mit(None)
+}
+
+/// Wurzeln aus `[storage] dir` (N11).
+fn wurzeln_einstellung(dir: &Path) -> StorageRoots {
+    StorageRoots {
+        data_dir: dir.to_path_buf(),
+        cache_dir: dir.join("cache"),
+        data_source: RootSource::Setting,
+        cache_source: RootSource::Setting,
+    }
+}
+
+/// App mit `FakeCatalog`, `FakeCatalogOpener` und Wurzeln aus der
+/// Einstellung (N11, Start mit `MustExist`).
+fn app_mit_opener(dir: &Path) -> (T, FakeCatalogOpener) {
+    let uhr = Arc::new(FakeClock::new(1_000));
+    let fake = FakeCatalog::new();
+    let opener = FakeCatalogOpener::new(fake.clone());
+    let mut port = Some(fake.port());
+    let mut op = Some(opener.boxed());
+    let roots = wurzeln_einstellung(dir);
+    let h = Harness::builder()
+        .with_size(vec2(1420.0, 760.0))
+        .build_eframe(move |cc| {
+            let (r, _handle) = FakeRenderer::new(&cc.egui_ctx);
+            let mut deps = AppDeps::test(r, uhr);
+            deps.catalog = port.take();
+            deps.catalog_opener = op.take();
+            deps.roots = Some(roots.clone());
+            LumenApp::new(cc, deps)
+        });
+    let mut t = T { h, fake };
+    t.h.step();
+    (t, opener)
+}
+
+fn fehlt(dir: &str) -> CatalogEvent {
+    CatalogEvent::OpenFailed(OpenError::Missing {
+        dir: PathBuf::from(dir),
+    })
 }
 
 fn geoeffnet() -> CatalogEvent {
@@ -297,6 +338,118 @@ fn korrupt_zur_laufzeit_dialog() {
     assert_eq!(t.text(ids::CATALOG_CORRUPT), strings::CATALOG_CORRUPT);
     t.klick_id(ids::CATALOG_RECREATE);
     assert_eq!(t.fake.count(|c| *c == Call::Recreate), 1);
+}
+
+// ----- Lumen-Ordner nicht erreichbar (N11) -----
+
+#[test]
+fn ordner_fehlt_zeigt_seite() {
+    let mut t = app();
+    t.ereignis(fehlt("/mnt/weg/Lumen"));
+    let text = t.text(ids::CATALOG_MISSING);
+    assert!(text.starts_with(strings::CATALOG_MISSING), "{text}");
+    assert!(text.contains("/mnt/weg/Lumen"), "{text}");
+    assert_eq!(strings::CATALOG_MISSING, "Lumen-Ordner nicht erreichbar");
+    assert_eq!(
+        strings::CATALOG_MISSING_HINT,
+        "Ist die Platte angeschlossen?"
+    );
+    assert_eq!(
+        t.text(ids::CATALOG_MISSING_RETRY),
+        strings::CATALOG_MISSING_RETRY
+    );
+    assert_eq!(strings::CATALOG_MISSING_RETRY, "Erneut versuchen");
+    assert_eq!(
+        t.text(ids::CATALOG_MISSING_CHOOSE),
+        strings::CATALOG_MISSING_CHOOSE
+    );
+    assert_eq!(strings::CATALOG_MISSING_CHOOSE, "Anderen Ordner wählen …");
+    assert_eq!(t.text(ids::CATALOG_QUIT), strings::MENU_FILE_QUIT);
+    assert!(!t.gibt(ids::LIBRARY_LOADING));
+    assert!(!t.gibt(ids::CATALOG_OPEN_FAILED));
+    assert_eq!(t.fake.writes(), 0, "Aufrufe: {:?}", t.fake.calls());
+}
+
+#[test]
+fn erneut_versuchen_oeffnet_neu() {
+    let d = TempDir::new("missing-retry");
+    let dir = d.join("weg");
+    let (mut t, opener) = app_mit_opener(&dir);
+    t.ereignis(fehlt(&dir.display().to_string()));
+    assert!(t.gibt(ids::CATALOG_MISSING));
+    assert!(opener.calls().is_empty());
+    t.klick_id(ids::CATALOG_MISSING_RETRY);
+    assert_eq!(opener.calls(), vec![(dir.clone(), OpenMode::MustExist)]);
+    assert!(!t.gibt(ids::CATALOG_MISSING));
+    assert!(t.gibt(ids::LIBRARY_LOADING));
+    assert!(!t.app().__catalog_is_none());
+    // Der neue Port bekommt CPU-Budget und XMP-Einstellungen wie beim Start.
+    assert_eq!(t.fake.count(|c| matches!(c, Call::SetCpu(_))), 2);
+    // Gelingt das Oeffnen jetzt, ist die Bibliothek da.
+    assert_eq!(t.app().__data_dir(), None, "vor Opened zurueckgehalten");
+    t.ereignis(geoeffnet());
+    assert!(!t.gibt(ids::LIBRARY_LOADING));
+    assert_eq!(t.text(ids::LIBRARY_HEADING), strings::LIBRARY_HEADING);
+    // `Opened` gibt den Datenordner frei (Pre-Flight F1).
+    assert_eq!(t.app().__data_dir(), Some(dir.as_path()));
+}
+
+#[test]
+fn beenden_dispatcht_quit() {
+    let mut t = app();
+    t.ereignis(fehlt("/mnt/weg/Lumen"));
+    t.klick_id(ids::CATALOG_QUIT);
+    assert!(t.app().dispatch_log().contains(&cmd::FILE_QUIT));
+}
+
+#[test]
+fn fehlender_ordner_kein_cache() {
+    use lumen::catalog_bridge::{CatalogOpener, SystemCatalogOpener};
+    let d = TempDir::new("missing-echt");
+    let weg = d.join("weg");
+    let roots = wurzeln_einstellung(&weg);
+    let modus = lumen::storage::start_mode(&roots, true);
+    assert_eq!(modus, lumen::storage::StartMode::Open(OpenMode::MustExist));
+    let uhr = Arc::new(FakeClock::new(1_000));
+    let h = Harness::builder()
+        .with_size(vec2(1420.0, 760.0))
+        .build_eframe(move |cc| {
+            let (r, _handle) = FakeRenderer::new(&cc.egui_ctx);
+            let opener = SystemCatalogOpener {
+                ctx: cc.egui_ctx.clone(),
+            };
+            let mut deps = AppDeps::test(r, uhr);
+            let lumen::storage::StartMode::Open(m) = modus else {
+                unreachable!()
+            };
+            deps.catalog = Some(opener.open(&roots, m));
+            deps.catalog_opener = Some(Box::new(opener));
+            deps.roots = Some(roots.clone());
+            // Wie `run` bei `MustExist`: Datenordner zurueckgehalten.
+            deps.data_dir = None;
+            LumenApp::new(cc, deps)
+        });
+    let mut t = T {
+        h,
+        fake: FakeCatalog::new(),
+    };
+    let bis = Instant::now() + Duration::from_secs(60);
+    while !t.gibt(ids::CATALOG_MISSING) {
+        assert!(Instant::now() < bis, "Seite kam nicht");
+        t.step();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        t.text(ids::CATALOG_MISSING)
+            .contains(&weg.display().to_string())
+    );
+    for _ in 0..5 {
+        t.step();
+    }
+    assert!(!weg.exists(), "Lumen-Ordner angelegt");
+    assert!(!t.app().__thumb_io_started());
+    assert!(!t.app().__catalog_is_none());
+    assert_eq!(t.app().__data_dir(), None);
 }
 
 // ----- Ansichtswechsel -----

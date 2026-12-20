@@ -7,12 +7,13 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use lumen::catalog_bridge::CatalogPort;
+use lumen::catalog_bridge::{CatalogOpener, CatalogPort};
 use lumen_catalog::query::LibraryQuery;
 use lumen_catalog::xmp::LabelLang;
 use lumen_catalog::{
     CardId, CardImportPlan, CatalogEvent, EditVersion, FolderId, ImageId, JobId, MarketplacePreset,
-    OwnRemote, OwnWrites, PresetId, PresetOrigin, ReconcileReason, RenderedThumb, ThumbScope,
+    OpenMode, OwnRemote, OwnWrites, PresetId, PresetOrigin, ReconcileReason, RenderedThumb,
+    ThumbScope,
 };
 use lumen_core::edit_state::ImageEditState;
 use lumen_core::library::meta::ImageMetaPatch;
@@ -20,6 +21,7 @@ use lumen_core::presets::PresetBody;
 use lumen_core::profile_groups::GroupSet;
 use lumen_core::sched::CpuBudget;
 use lumen_sidecar::DiskState;
+use lumen_sidecar::app_dirs::StorageRoots;
 
 /// Ein aufgezeichneter Aufruf.
 #[derive(Clone, Debug, PartialEq)]
@@ -600,5 +602,45 @@ impl CatalogPort for FakeCatalog {
     }
     fn poll(&self) -> Vec<CatalogEvent> {
         self.lock().events.drain(..).collect()
+    }
+}
+
+/// `CatalogOpener` fuer die kittests (N11): jedes `open` liefert eine Kopie
+/// desselben `FakeCatalog` und zeichnet `(data_dir, mode)` auf.
+#[derive(Clone)]
+pub struct FakeCatalogOpener {
+    fake: FakeCatalog,
+    calls: Arc<Mutex<Vec<(PathBuf, OpenMode)>>>,
+}
+
+impl FakeCatalogOpener {
+    pub fn new(fake: FakeCatalog) -> Self {
+        Self {
+            fake,
+            calls: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    /// Bisherige Aufrufe: (Datenordner, Modus).
+    pub fn calls(&self) -> Vec<(PathBuf, OpenMode)> {
+        self.calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Als `AppDeps::catalog_opener`.
+    pub fn boxed(&self) -> Box<dyn CatalogOpener> {
+        Box::new(self.clone())
+    }
+}
+
+impl CatalogOpener for FakeCatalogOpener {
+    fn open(&self, roots: &StorageRoots, mode: OpenMode) -> Box<dyn CatalogPort> {
+        self.calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((roots.data_dir.clone(), mode));
+        self.fake.port()
     }
 }

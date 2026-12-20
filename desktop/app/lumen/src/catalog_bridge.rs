@@ -21,7 +21,7 @@ use lumen_catalog::query::LibraryQuery;
 use lumen_catalog::xmp::LabelLang;
 use lumen_catalog::{
     CardId, CardImportPlan, Catalog, CatalogEvent, EditVersion, FolderId, ImageId, JobId,
-    MarketplacePreset, OwnRemote, OwnWrites, PresetId, PresetOrigin, ReconcileReason,
+    MarketplacePreset, OpenMode, OwnRemote, OwnWrites, PresetId, PresetOrigin, ReconcileReason,
     RenderedThumb, ThumbScope,
 };
 use lumen_core::edit_state::ImageEditState;
@@ -30,6 +30,7 @@ use lumen_core::presets::PresetBody;
 use lumen_core::profile_groups::GroupSet;
 use lumen_core::sched::CpuBudget;
 use lumen_sidecar::DiskState;
+use lumen_sidecar::app_dirs::StorageRoots;
 
 /// Die `Catalog`-Methoden der Tasks 4–10 (N7: Presets, Revision am
 /// `upsert_edit`) mit identischen Signaturen, plus `poll`. Testhaken (`__*`) gehoeren nicht dazu.
@@ -113,6 +114,31 @@ pub trait CatalogPort {
     fn set_xmp_write(&self, on: bool);
     fn set_xmp_label_lang(&self, lang: LabelLang);
     fn poll(&self) -> Vec<CatalogEvent>;
+}
+
+/// Oeffnet einen Katalog in gegebenen Wurzeln (N11): beim Start mit
+/// `AwaitFolder`, bei „Erneut versuchen“ und nach der Ordnerwahl. Echt:
+/// `SystemCatalogOpener`, Tests: `tests/common/fake_catalog::FakeCatalogOpener`.
+pub trait CatalogOpener {
+    /// Asynchron wie `Catalog::open_with_mode`; Ergebnis per `poll`.
+    fn open(&self, roots: &StorageRoots, mode: OpenMode) -> Box<dyn CatalogPort>;
+}
+
+/// `lumen_catalog::Catalog::open_with_mode`, weckt `ctx` bei Ereignissen.
+pub struct SystemCatalogOpener {
+    pub ctx: egui::Context,
+}
+
+impl CatalogOpener for SystemCatalogOpener {
+    fn open(&self, roots: &StorageRoots, mode: OpenMode) -> Box<dyn CatalogPort> {
+        let paths = lumen_catalog::CatalogPaths {
+            data_dir: roots.data_dir.clone(),
+            cache_dir: roots.cache_dir.clone(),
+        };
+        let ctx = self.ctx.clone();
+        let notify: lumen_catalog::Notify = Arc::new(move || ctx.request_repaint());
+        Box::new(Catalog::open_with_mode(paths, mode, notify))
+    }
 }
 
 impl CatalogPort for Catalog {
