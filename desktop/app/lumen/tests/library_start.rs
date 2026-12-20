@@ -523,6 +523,92 @@ fn anderer_ordner_auf_fehlerseite() {
     assert_eq!(t.app().__data_dir(), Some(alt.as_path()));
 }
 
+/// Volumes, deren `scan` wartet, bis der Test das Tor oeffnet (haelt
+/// `lumen-dir-check` an).
+struct TorVolumes {
+    tor: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    fertig: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl lumen_catalog::VolumeSource for TorVolumes {
+    fn scan(&mut self) -> Vec<lumen_catalog::VolumeInfo> {
+        let (m, c) = &*self.tor;
+        let mut offen = m.lock().unwrap();
+        while !*offen {
+            offen = c.wait(offen).unwrap();
+        }
+        self.fertig.store(true, std::sync::atomic::Ordering::SeqCst);
+        vec![lumen_catalog::VolumeInfo {
+            identity: "path:/".into(),
+            kind: lumen_catalog::VolumeKind::Fixed,
+            is_card: false,
+            case_insensitive: false,
+            label: None,
+            mount_path: PathBuf::from("/"),
+        }]
+    }
+
+    fn wait_change(&mut self, _timeout: Duration) -> bool {
+        false
+    }
+}
+
+/// Review Task 4: „Erneut versuchen“ waehrend `lumen-dir-check` laeuft,
+/// das Ergebnis kommt erst waehrend des Ladens. Danach (Oeffnen wieder
+/// gescheitert) oeffnet „Anderen Ordner wählen …“ den Dialog erneut.
+#[test]
+fn erneut_versuchen_waehrend_pruefung() {
+    let d = TempDir::new("missing-pruefung-retry");
+    let basis = std::fs::canonicalize(d.path()).unwrap();
+    let weg = basis.join("weg");
+    let leer = basis.join("leer");
+    std::fs::create_dir_all(&leer).unwrap();
+    let dialog = OrdnerDialog::default();
+    dialog.0.lock().unwrap().push_back(leer.clone());
+    let tor = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let fertig = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (dl, t2, f2) = (dialog.clone(), Arc::clone(&tor), Arc::clone(&fertig));
+    let (mut t, opener) = app_mit_opener_und(&weg, move |deps| {
+        deps.file_dialog = Some(Box::new(dl));
+        deps.volumes = Some(Box::new(TorVolumes {
+            tor: t2,
+            fertig: f2,
+        }));
+    });
+    t.ereignis(fehlt(&weg.display().to_string()));
+    t.klick_id(ids::CATALOG_MISSING_CHOOSE);
+    t.warte("Pruefung laeuft", |a| a.__folder_pick().checking);
+    // Erneut versuchen, waehrend die Pruefung haengt.
+    t.klick_id(ids::CATALOG_MISSING_RETRY);
+    assert_eq!(opener.calls(), vec![(weg.clone(), OpenMode::MustExist)]);
+    assert!(t.gibt(ids::LIBRARY_LOADING));
+    // Spaetes Ergebnis kommt, solange die Bibliothek laedt.
+    {
+        let (m, c) = &*tor;
+        *m.lock().unwrap() = true;
+        c.notify_all();
+    }
+    let bis = Instant::now() + Duration::from_secs(60);
+    while !fertig.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(Instant::now() < bis, "Pruefung nicht fertig");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(10));
+        t.step();
+    }
+    assert!(!t.app().__folder_pick().checking, "Pruefung haengt nicht");
+    assert!(!t.app().__new_catalog_asked());
+    // Oeffnen scheitert wieder: Seite, Wahl oeffnet den Dialog erneut.
+    t.ereignis(fehlt(&weg.display().to_string()));
+    assert!(t.gibt(ids::CATALOG_MISSING));
+    assert!(!t.gibt(ids::LIBRARY_ERROR));
+    dialog.0.lock().unwrap().push_back(leer.clone());
+    t.klick_id(ids::CATALOG_MISSING_CHOOSE);
+    t.warte("Rueckfrage", |a| a.__new_catalog_asked());
+    assert!(dialog.0.lock().unwrap().is_empty(), "Dialog erneut gefragt");
+}
+
 #[test]
 fn beenden_dispatcht_quit() {
     let mut t = app();

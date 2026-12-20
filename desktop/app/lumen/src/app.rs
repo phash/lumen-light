@@ -3448,6 +3448,11 @@ impl<R: Renderer> LumenApp<R> {
         self.catalog = None;
         self.library.set_loading();
         let port = opener.open(roots, lumen_catalog::OpenMode::MustExist);
+        // Eine laufende Ordnerwahl der Seite „nicht erreichbar“ verfaellt
+        // (ihr spaetes Ergebnis darf die Wahl nicht sperren, Review Task 4).
+        self.folder_purpose = None;
+        self.folder_pick = crate::storage::FolderPick::default();
+        self.new_catalog_ask = None;
         self.install_catalog(port);
     }
 
@@ -3611,11 +3616,18 @@ impl<R: Renderer> LumenApp<R> {
         if self.folder_purpose != Some(purpose)
             || self.folder_pick.chosen.as_ref() != Some(&target)
             || !self.folder_pick.checking
-            || !self.folder_purpose_live(purpose)
         {
             return;
         }
+        // Ergebnis zur laufenden Wahl: die Pruefung ist vorbei, auch wenn der
+        // Zweck inzwischen erledigt ist (sonst sperrte `checking` jede
+        // weitere Ordnerwahl, Review Task 4).
         self.folder_pick.checking = false;
+        if !self.folder_purpose_live(purpose) {
+            self.folder_purpose = None;
+            self.folder_pick = crate::storage::FolderPick::default();
+            return;
+        }
         let ok = match result {
             Ok(ok) => ok,
             Err(r) => {
