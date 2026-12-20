@@ -26,6 +26,7 @@ pub mod quit;
 pub mod sidebar;
 pub mod slider;
 pub mod step_checkboxes;
+pub mod storage_move;
 pub mod suggestion;
 pub mod toolbar;
 pub mod viewport;

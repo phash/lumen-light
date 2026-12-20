@@ -533,6 +533,39 @@ ui_strings! {
     /// Platzhalter der Bibliothek, bis der Lumen-Ordner feststeht (N11).
     CATALOG_AWAIT_FOLDER = "Der Katalog wird geöffnet, sobald der Lumen-Ordner feststeht.";
 
+    // ----- Lumen-Ordner verschieben (N11 Task 5) -----
+    MENU_FILE_MOVE_LUMEN_FOLDER = "Lumen-Ordner verschieben …";
+    MOVE_CONFIRM_TITLE = "Lumen-Ordner verschieben?";
+    /// „Katalog und Vorschaubilder (<GB> GB) werden nach <Ziel> kopiert.“
+    MOVE_CONFIRM_PREFIX = "Katalog und Vorschaubilder (";
+    MOVE_CONFIRM_MIDDLE = " GB) werden nach ";
+    MOVE_CONFIRM_SUFFIX = " kopiert.";
+    MOVE_RESTART_HINT = "Lumen startet danach neu.";
+    MOVE_CONFIRM_YES = "Verschieben";
+    MOVE_CONFIRM_NO = "Abbrechen";
+    MOVE_COPYING = "Lumen-Ordner wird kopiert …";
+    MOVE_VERIFYING = "Kopie wird geprüft …";
+    MOVE_CANCEL = "Abbrechen";
+    MOVE_CANCELLING = "Wird abgebrochen …";
+    MOVE_BUSY = "Bitte erst laufende Importe, Exporte und Speichervorgänge abwarten oder abbrechen.";
+    MOVE_ERROR_TITLE = "Lumen-Ordner nicht verschoben";
+    MOVE_NO_SPACE = "Auf dem Ziel ist nicht genug Platz.";
+    /// Fehler beim Kopieren/Pruefen: dieser Text + Grund.
+    MOVE_FAILED_PREFIX = "Das Verschieben ist fehlgeschlagen, der Lumen-Ordner bleibt am alten Ort. Grund: ";
+    MOVE_CHECKSUM_PREFIX = "Die Kopie stimmt nicht mit dem Original überein: ";
+    MOVE_SETTINGS_FAILED_PREFIX = "Der neue Ort ließ sich nicht in den Einstellungen speichern, der Lumen-Ordner bleibt am alten Ort. Grund: ";
+    MOVE_RESTART_FAILED = "Der Lumen-Ordner ist verschoben. Lumen konnte nicht neu starten und öffnet den Katalog am neuen Ort.";
+    MOVE_CLOSE = "Schließen";
+    MOVE_THREAD_FAILED = "Der Kopiervorgang ist unerwartet beendet worden.";
+    /// „Die alten Katalogdaten liegen noch unter <Pfad> (<GB> GB).“
+    MOVE_OLD_DATA_PREFIX = "Die alten Katalogdaten liegen noch unter ";
+    MOVE_OLD_DATA_MIDDLE = " (";
+    MOVE_OLD_DATA_SUFFIX = " GB).";
+    MOVE_OLD_DATA_DELETE = "Alte Daten löschen";
+    MOVE_OLD_DATA_CLOSE = "Schließen";
+    MOVE_OLD_DATA_DELETING = "Wird gelöscht …";
+    MOVE_OLD_DATA_FAILED_PREFIX = "Die alten Daten ließen sich nicht ganz löschen: ";
+
     // ----- Meta-Steuerung der Bibliothek (N6 Task 13, `MetaControls.tsx`) -----
     /// Gruppe der Sterne.
     META_RATING_GROUP = "Bewertung";

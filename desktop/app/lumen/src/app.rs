@@ -371,6 +371,19 @@ enum OpenUiResult {
         target: PathBuf,
         result: Result<lumen_catalog::lumen_dir::TargetOk, lumen_catalog::lumen_dir::TargetRefusal>,
     },
+    /// Pruefung eines Ziels fuer „Lumen-Ordner verschieben …“ (N11 Task 5):
+    /// Ergebnis der Ordnerpruefung, Groesse und Platz; Fehler als Text.
+    MoveCheck {
+        target: PathBuf,
+        result: Result<(lumen_catalog::lumen_dir::TargetOk, u64), String>,
+    },
+    /// Groesse der alten Daten nach dem Verschieben (`lumen-dir-clean`).
+    OldDataSize {
+        paths: lumen_catalog::CatalogPaths,
+        bytes: u64,
+    },
+    /// „Alte Daten löschen“ fertig (geloeschte Bytes oder Fehler).
+    OldDataDeleted(Result<u64, String>),
     /// Ziel des YAML-Exports: Text und Dialog-Nummer beim Ausloesen.
     ProfileSave {
         result: Result<Option<PathBuf>, DialogMissing>,
@@ -387,6 +400,22 @@ const EXPORT_ROWS_GENERATION: u64 = u64::MAX;
 const EXPORT_ROWS_TRIES: u32 = 3;
 /// Hoechstens so viele Zeilen je Anfrage des Exports.
 const EXPORT_ROWS_BATCH: usize = 1_000;
+
+/// Nachricht des Kopier-Threads `lumen-dir-move` (N11 Task 5).
+enum MoveMsg {
+    Progress(lumen_catalog::lumen_dir::MoveProgress),
+    /// Fertig: geprueftes Plan-Ergebnis (noch im Temp-Unterordner) oder
+    /// Fehler/Abbruch (Teilkopie schon weggeraeumt).
+    Done(Result<lumen_catalog::lumen_dir::MovePlan, lumen_catalog::lumen_dir::MoveError>),
+}
+
+/// Laufendes Verschieben: Ziel, alte Wurzeln, Abbruch, Kanal.
+struct MoveRun {
+    target: PathBuf,
+    roots: lumen_sidecar::app_dirs::StorageRoots,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    rx: mpsc::Receiver<MoveMsg>,
+}
 
 /// Offener Export-Dialog (N8 Task 9) und woher die Bilder kommen.
 struct ExportRequest {
@@ -723,6 +752,18 @@ pub struct LumenApp<R: Renderer> {
     /// Testhaken: Kartenwurzeln fuer `lumen-dir-check` statt
     /// `LUMEN_CARD_ROOTS` (Pre-Flight F3).
     dir_check_card_roots: Option<Vec<PathBuf>>,
+    /// „Lumen-Ordner verschieben …“ (N11 Task 5): offener Dialog und der
+    /// laufende Kopier-Thread.
+    move_view: Option<crate::storage::MoveView>,
+    move_run: Option<MoveRun>,
+    /// Hinweis auf die alten Daten nach dem Verschieben; einmal je Sitzung
+    /// geprueft (`old_data_checked`).
+    old_data: Option<crate::storage::OldDataView>,
+    old_data_checked: bool,
+    /// Testhaken: freier Platz im Ziel statt `free_bytes` (`Some`).
+    move_free_bytes: Option<Option<u64>>,
+    /// Testhaken: Kopier-Thread wartet vor dem Kopieren auf den Abbruch.
+    move_hold: bool,
     /// Netz des Marketplace (N9), `None` ohne Marketplace.
     net: Option<Box<dyn NetPort>>,
     /// Update-Hinweis (N10 Task 5): Faelligkeit und Abruf unterwegs.
@@ -1238,6 +1279,12 @@ impl<R: Renderer> LumenApp<R> {
                 Box::new(lumen_catalog::volumes::SystemVolumes::new())
             }))),
             dir_check_card_roots: None,
+            move_view: None,
+            move_run: None,
+            old_data: None,
+            old_data_checked: false,
+            move_free_bytes: None,
+            move_hold: false,
             net: deps.net,
             update: crate::update_check::UpdateCheck::new(update_start),
             update_shown: None,
@@ -1428,6 +1475,7 @@ impl<R: Renderer> LumenApp<R> {
             loaded_preset: self.view == MainView::Editor && self.loaded_preset_id().is_some(),
             batch_apply: self.batch_apply_enabled(),
             batch_undo: self.batch_undo_enabled(),
+            move_lumen_folder: self.move_allowed(),
         }
     }
 
@@ -1528,6 +1576,7 @@ impl<R: Renderer> LumenApp<R> {
                 }
             }
             cmd::IMPORT_ADD_FOLDER => self.start_folder_dialog(),
+            cmd::FILE_MOVE_LUMEN_FOLDER => self.start_move(),
             cmd::IMPORT_CARD => {
                 // Dieselbe Karte wie im Banner (zuletzt erkannte, nicht
                 // ausgeblendete), sonst die zuletzt erkannte.
@@ -1704,7 +1753,19 @@ impl<R: Renderer> LumenApp<R> {
     /// -Dialog, Bibliotheks-Dialoge, Beenden, Hilfe/Info) vor Lupe und
     /// Vergleich.
     fn close_top_layer(&mut self) {
-        if self.batch.dialog.is_some() {
+        if let Some(v) = &self.move_view {
+            // Esc: Rueckfrage/Fehler/Warten schliessen, Kopieren abbrechen.
+            let a = if matches!(v, crate::storage::MoveView::Running { .. }) {
+                crate::ui::storage_move::MoveAction::Cancel
+            } else {
+                crate::ui::storage_move::MoveAction::Close
+            };
+            self.on_move_action(a);
+        } else if self.old_data.as_ref().is_some_and(|o| !o.deleting) {
+            self.on_old_data_action(crate::ui::storage_move::OldDataAction::Close);
+        } else if self.old_data.is_some() {
+            // Loeschen laeuft: Esc wartet.
+        } else if self.batch.dialog.is_some() {
             self.close_batch_dialog();
         } else if self.preset_dialog.is_some() {
             self.close_preset_dialog();
@@ -1775,6 +1836,8 @@ impl<R: Renderer> LumenApp<R> {
     pub fn dialog_open(&self) -> bool {
         self.onboarding.is_some()
             || self.new_catalog_ask.is_some()
+            || self.move_view.is_some()
+            || self.old_data.is_some()
             || self.help_open
             || self.about_open
             || self.quit.dialog().is_some()
@@ -2777,6 +2840,7 @@ impl<R: Renderer> LumenApp<R> {
             self.peek_batch_event(&e, now);
             if matches!(e, CatalogEvent::Opened(_)) {
                 self.release_data_dir();
+                self.check_old_data();
             }
             let Some(port) = self.catalog.as_deref() else {
                 return;
@@ -3539,7 +3603,7 @@ impl<R: Renderer> LumenApp<R> {
                 self.library.phase(),
                 CatalogPhase::Failed(lumen_catalog::OpenError::Missing { .. })
             ),
-            P::Move => false,
+            P::Move => self.move_view.is_none() && self.move_run.is_none() && self.move_allowed(),
         }
     }
 
@@ -3569,8 +3633,24 @@ impl<R: Renderer> LumenApp<R> {
             ..Default::default()
         };
         let neu = crate::storage::roots_for_dir(self.roots.as_ref(), &p);
+        let verschieben = purpose == crate::storage::FolderPurpose::Move;
         if crate::storage::setting_dir(&neu).is_some_and(|d| d.to_str().is_none()) {
-            self.folder_pick.error = Some(strings::FOLDER_NOT_UTF8.to_owned());
+            if verschieben {
+                self.folder_purpose = None;
+                self.folder_pick = crate::storage::FolderPick::default();
+                self.move_view = Some(crate::storage::MoveView::Error(
+                    strings::FOLDER_NOT_UTF8.to_owned(),
+                ));
+            } else {
+                self.folder_pick.error = Some(strings::FOLDER_NOT_UTF8.to_owned());
+            }
+            return;
+        }
+        if verschieben {
+            self.folder_pick.checking = self.spawn_move_check(p);
+            if !self.folder_pick.checking {
+                self.folder_purpose = None;
+            }
             return;
         }
         // Pre-Flight F5: ohne Katalog (Onboarding, Wiederherstellen) die
@@ -3701,6 +3781,448 @@ impl<R: Renderer> LumenApp<R> {
         if let Some(r) = self.roots.clone() {
             self.adopt_roots(r, lumen_catalog::OpenMode::CreateIfMissing);
         }
+    }
+
+    // ----- Lumen-Ordner verschieben (N11 Task 5) -----
+
+    /// Verschieben moeglich: Katalog offen, Oeffner da (Rueckweg bei Fehler),
+    /// keine Wurzel aus der Umgebung (Env gewinnt, das Ziel waere wirkungslos).
+    fn move_allowed(&self) -> bool {
+        self.catalog.is_some()
+            && self.library.is_open()
+            && self.catalog_opener.is_some()
+            && self.roots.as_ref().is_some_and(|r| !r.any_env())
+    }
+
+    /// Laufende Arbeit, die das Verschieben verbietet (Spec „Verschieben“
+    /// Schritt 3, gleiche Grundlage wie `begin_quit_at`): Katalog-Jobs,
+    /// Export (laufend, wartend, Veroeffentlichen) und Schreibauftraege.
+    fn work_in_flight(&self) -> bool {
+        self.library.jobs().next().is_some()
+            || self.export.as_ref().is_some_and(|e| e.running())
+            || !self.export_pending.is_empty()
+            || self.publish_sent()
+            || !self.upserts.is_empty()
+            || matches!(self.autosave.quit_progress(), QuitProgress::Waiting { .. })
+    }
+
+    /// `builtin.file.move_lumen_folder`: erst laufende Arbeit pruefen
+    /// (Pre-Flight F6), dann den Ordnerdialog.
+    fn start_move(&mut self) {
+        if self.move_view.is_some() || self.move_run.is_some() || !self.move_allowed() {
+            return;
+        }
+        if self.work_in_flight() {
+            self.move_view = Some(crate::storage::MoveView::Busy);
+            return;
+        }
+        self.start_lumen_folder_dialog(crate::storage::FolderPurpose::Move);
+    }
+
+    /// Ziel pruefen (`lumen-dir-check`): Ordnerpruefung gegen den aktuellen
+    /// Lumen-Ordner mit den Kartenwurzeln des offenen Katalogs (Pre-Flight
+    /// F5), Groesse (`plan_move`) und freier Platz (+10 %).
+    fn spawn_move_check(&self, ziel: PathBuf) -> bool {
+        use lumen_catalog::lumen_dir as ld;
+        let (Some(roots), Some(port)) = (self.roots.as_ref(), self.catalog.as_deref()) else {
+            return false;
+        };
+        let karten = port.card_guard_roots();
+        let paths = lumen_catalog::CatalogPaths {
+            data_dir: roots.data_dir.clone(),
+            cache_dir: roots.cache_dir.clone(),
+        };
+        let vols = Arc::clone(&self.volumes);
+        let frei = self.move_free_bytes;
+        self.spawn_open_ui("lumen-dir-check", move || {
+            let vs = vols
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .scan();
+            let result = ld::check_target(&ziel, Some(&paths.data_dir), &vs, &karten, false)
+                .map_err(|r| crate::storage::refusal_text(&r))
+                .and_then(|ok| {
+                    let plan = ld::plan_move(&paths, &ziel)
+                        .map_err(|e| crate::storage::move_error_text(&e.into()))?;
+                    let free =
+                        frei.unwrap_or_else(|| lumen_catalog::card_import::free_bytes(&ziel));
+                    ld::check_space(ld::space_needed(plan.total_bytes), free)
+                        .map_err(|e| crate::storage::move_error_text(&e))?;
+                    Ok((ok, plan.total_bytes))
+                });
+            OpenUiResult::MoveCheck {
+                target: ziel,
+                result,
+            }
+        })
+    }
+
+    /// Ergebnis der Zielpruefung: Rueckfrage oder Fehler; veraltete
+    /// Ergebnisse verfallen.
+    fn on_move_check(
+        &mut self,
+        target: PathBuf,
+        result: Result<(lumen_catalog::lumen_dir::TargetOk, u64), String>,
+    ) {
+        if self.folder_purpose != Some(crate::storage::FolderPurpose::Move)
+            || self.folder_pick.chosen.as_ref() != Some(&target)
+            || !self.folder_pick.checking
+        {
+            return;
+        }
+        self.folder_purpose = None;
+        self.folder_pick = crate::storage::FolderPick::default();
+        if !self.move_allowed() || self.move_view.is_some() {
+            return;
+        }
+        self.move_view = Some(match result {
+            Ok((ok, bytes)) => crate::storage::MoveView::Confirm {
+                target,
+                bytes,
+                removable: ok.removable,
+            },
+            Err(t) => crate::storage::MoveView::Error(t),
+        });
+    }
+
+    /// Knopf im Dialog des Verschiebens.
+    fn on_move_action(&mut self, a: crate::ui::storage_move::MoveAction) {
+        use crate::storage::MoveView;
+        use crate::ui::storage_move::MoveAction;
+        match a {
+            MoveAction::Close => {
+                if !matches!(self.move_view, Some(MoveView::Running { .. })) {
+                    self.move_view = None;
+                }
+            }
+            MoveAction::Confirm => {
+                if let Some(MoveView::Confirm { target, .. }) = self.move_view.take() {
+                    self.begin_move_copy(target);
+                }
+            }
+            MoveAction::Cancel => {
+                if let Some(r) = &self.move_run {
+                    r.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                    if let Some(MoveView::Running { cancelling, .. }) = &mut self.move_view {
+                        *cancelling = true;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Nach „Verschieben“: laufende Arbeit erneut pruefen (Pre-Flight F6),
+    /// offene Bearbeitungen schreiben, Katalog sauber schliessen (Drop:
+    /// Warteschlange, Checkpoint, Sperre frei) und `lumen-dir-move` starten.
+    fn begin_move_copy(&mut self, target: PathBuf) {
+        use crate::storage::MoveView;
+        use lumen_catalog::lumen_dir as ld;
+        if !self.move_allowed() {
+            return;
+        }
+        if self.work_in_flight() {
+            self.move_view = Some(MoveView::Busy);
+            return;
+        }
+        let Some(roots) = self.roots.clone() else {
+            return;
+        };
+        if self.write_all_now() > 0 {
+            self.write_blocking(Duration::from_millis(QUIT_WAIT_MS));
+        }
+        if let Err(e) = self.settings_writer.flush_now() {
+            eprintln!("{}{e}", strings::SETTINGS_WRITE_FAILED_PREFIX);
+        }
+        self.catalog = None;
+        self.library.set_loading();
+        let old = lumen_catalog::CatalogPaths {
+            data_dir: roots.data_dir.clone(),
+            cache_dir: roots.cache_dir.clone(),
+        };
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let wecker = Arc::clone(&self.waker);
+        let halt = self.move_hold;
+        let ab = Arc::clone(&cancel);
+        let ziel = target.clone();
+        let gestartet = std::thread::Builder::new()
+            .name("lumen-dir-move".to_owned())
+            .spawn(move || {
+                use std::sync::atomic::Ordering;
+                while halt && !ab.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let r = match ld::plan_move(&old, &ziel) {
+                    Err(e) => Err(ld::MoveError::from(e)),
+                    Ok(plan) => {
+                        let mut zuletzt: Option<Instant> = None;
+                        let r = ld::copy_and_verify(&plan, &ab, &mut |p| {
+                            let _ = tx.send(MoveMsg::Progress(p));
+                            // Hoechstens alle 30 ms einen Frame bestellen.
+                            if zuletzt.is_none_or(|t| t.elapsed() >= Duration::from_millis(30)) {
+                                zuletzt = Some(Instant::now());
+                                wecker();
+                            }
+                        });
+                        match r {
+                            Ok(()) => Ok(plan),
+                            Err(e) => {
+                                ld::discard_move(&plan);
+                                Err(e)
+                            }
+                        }
+                    }
+                };
+                let _ = tx.send(MoveMsg::Done(r));
+                wecker();
+            })
+            .is_ok();
+        if !gestartet {
+            self.reopen_catalog();
+            self.move_view = Some(MoveView::Error(crate::storage::move_error_text(
+                &ld::MoveError::Io(strings::MOVE_THREAD_FAILED.to_owned()),
+            )));
+            return;
+        }
+        self.move_run = Some(MoveRun {
+            target,
+            roots,
+            cancel,
+            rx,
+        });
+        self.move_view = Some(MoveView::Running {
+            progress: None,
+            cancelling: false,
+        });
+    }
+
+    /// Nachrichten von `lumen-dir-move` abholen (in `logic()`).
+    fn poll_move(&mut self, ctx: &egui::Context) {
+        use lumen_catalog::lumen_dir::MoveError;
+        let Some(run) = &self.move_run else {
+            return;
+        };
+        let mut done = None;
+        loop {
+            match run.rx.try_recv() {
+                Ok(MoveMsg::Progress(p)) => {
+                    if let Some(crate::storage::MoveView::Running { progress, .. }) =
+                        &mut self.move_view
+                    {
+                        *progress = Some(p);
+                    }
+                }
+                Ok(MoveMsg::Done(r)) => {
+                    done = Some(r);
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    done = Some(Err(MoveError::Io(strings::MOVE_THREAD_FAILED.to_owned())));
+                    break;
+                }
+            }
+        }
+        if let Some(r) = done
+            && let Some(run) = self.move_run.take()
+        {
+            self.on_move_done(ctx, run, r);
+        }
+    }
+
+    /// Kopie fertig: Erfolg = an den Endnamen, Einstellung schreiben,
+    /// neu starten; Fehler/Abbruch = alten Katalog wieder oeffnen, nichts
+    /// geaendert.
+    fn on_move_done(
+        &mut self,
+        ctx: &egui::Context,
+        run: MoveRun,
+        r: Result<lumen_catalog::lumen_dir::MovePlan, lumen_catalog::lumen_dir::MoveError>,
+    ) {
+        use crate::storage::MoveView;
+        use lumen_catalog::lumen_dir as ld;
+        let plan = match r {
+            Ok(plan) => plan,
+            Err(ld::MoveError::Cancelled) => {
+                self.move_view = None;
+                self.reopen_catalog();
+                return;
+            }
+            Err(e) => {
+                self.reopen_catalog();
+                self.move_view = Some(MoveView::Error(crate::storage::move_error_text(&e)));
+                return;
+            }
+        };
+        if let Err(e) = ld::finish_move(&plan) {
+            ld::discard_move(&plan);
+            self.reopen_catalog();
+            self.move_view = Some(MoveView::Error(crate::storage::move_error_text(&e.into())));
+            return;
+        }
+        let neu = crate::storage::roots_for_dir(Some(&run.roots), &run.target);
+        let vorher = self.settings.storage.clone();
+        self.update_settings(|s| {
+            s.storage.dir = crate::storage::setting_dir(&neu);
+            s.storage.moved_from = Some(run.roots.data_dir.clone());
+            s.storage.moved_from_cache = Some(run.roots.cache_dir.clone());
+        });
+        if let Err(e) = self.settings_writer.flush_now() {
+            // Der alte Ort bleibt gueltig; die fertige Kopie im Ziel bleibt
+            // liegen (wie ein Absturz an dieser Stelle, Spec-Nachtrag).
+            self.update_settings(|s| s.storage = vorher);
+            self.reopen_catalog();
+            self.move_view = Some(MoveView::Error(format!(
+                "{}{e}",
+                strings::MOVE_SETTINGS_FAILED_PREFIX
+            )));
+            return;
+        }
+        self.move_view = None;
+        let neustart = match &self.restart_spawner {
+            Some(sp) => sp.spawn(&[], &crate::lifecycle::move_restart_env()),
+            None => Err(io::Error::other(strings::MOVE_RESTART_FAILED)),
+        };
+        match neustart {
+            Ok(()) => {
+                self.quit.close_now();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                self.adopt_roots(neu, lumen_catalog::OpenMode::MustExist);
+                self.move_view = Some(MoveView::Error(strings::MOVE_RESTART_FAILED.to_owned()));
+            }
+        }
+    }
+
+    /// Nach `Opened` (einmal je Sitzung): stehen alte Wurzeln in
+    /// `[storage] moved_from`, ihre Groesse auf `lumen-dir-clean` bestimmen
+    /// (Pre-Flight F7). Zeigt eine alte Wurzel auf den aktuellen Ort, wird
+    /// nichts angeboten (nie loeschen, was benutzt wird).
+    fn check_old_data(&mut self) {
+        use lumen_catalog::own_writes::same_key;
+        if self.old_data_checked {
+            return;
+        }
+        let Some(from) = self.settings.storage.moved_from.clone() else {
+            return;
+        };
+        let Some(roots) = self.roots.as_ref() else {
+            return;
+        };
+        self.old_data_checked = true;
+        let cache = self
+            .settings
+            .storage
+            .moved_from_cache
+            .clone()
+            .unwrap_or_else(|| from.join(lumen_sidecar::app_dirs::CACHE_SUBDIR));
+        let in_use = |p: &Path| {
+            let k = same_key(p);
+            k == same_key(&roots.data_dir) || k == same_key(&roots.cache_dir)
+        };
+        if in_use(&from) || in_use(&cache) {
+            self.clear_moved_from();
+            return;
+        }
+        let paths = lumen_catalog::CatalogPaths {
+            data_dir: from,
+            cache_dir: cache,
+        };
+        self.spawn_open_ui("lumen-dir-clean", move || {
+            let bytes = lumen_catalog::lumen_dir::moved_parts_size(&paths);
+            OpenUiResult::OldDataSize { paths, bytes }
+        });
+    }
+
+    fn clear_moved_from(&mut self) {
+        self.update_settings(|s| {
+            s.storage.moved_from = None;
+            s.storage.moved_from_cache = None;
+        });
+    }
+
+    /// Groesse der alten Daten: 0 = nichts mehr da (Einstellung leeren),
+    /// sonst den Hinweis zeigen.
+    fn on_old_data_size(&mut self, paths: lumen_catalog::CatalogPaths, bytes: u64) {
+        if bytes == 0 {
+            self.clear_moved_from();
+            return;
+        }
+        self.old_data = Some(crate::storage::OldDataView {
+            paths,
+            bytes,
+            deleting: false,
+        });
+    }
+
+    /// Knopf im Hinweis auf die alten Daten: Loeschen auf `lumen-dir-clean`,
+    /// Schliessen leert `moved_from` (Hinweis nur einmal).
+    fn on_old_data_action(&mut self, a: crate::ui::storage_move::OldDataAction) {
+        use crate::ui::storage_move::OldDataAction;
+        let Some(o) = self.old_data.as_mut() else {
+            return;
+        };
+        if o.deleting {
+            return;
+        }
+        match a {
+            OldDataAction::Close => {
+                self.old_data = None;
+                self.clear_moved_from();
+            }
+            OldDataAction::Delete => {
+                o.deleting = true;
+                let paths = o.paths.clone();
+                let gestartet = self.spawn_open_ui("lumen-dir-clean", move || {
+                    OpenUiResult::OldDataDeleted(
+                        lumen_catalog::lumen_dir::delete_moved_parts(&paths)
+                            .map_err(|e| e.to_string()),
+                    )
+                });
+                if !gestartet {
+                    self.on_old_data_deleted(Err(strings::MOVE_THREAD_FAILED.to_owned()));
+                }
+            }
+        }
+    }
+
+    fn on_old_data_deleted(&mut self, r: Result<u64, String>) {
+        self.old_data = None;
+        self.clear_moved_from();
+        if let Err(e) = r {
+            self.move_view = Some(crate::storage::MoveView::Error(format!(
+                "{}{e}",
+                strings::MOVE_OLD_DATA_FAILED_PREFIX
+            )));
+        }
+    }
+
+    /// Testhaken (N11 Task 5): freier Platz im Ziel (`None` = nicht
+    /// bestimmbar) statt `free_bytes`.
+    #[doc(hidden)]
+    pub fn __set_free_bytes(&mut self, free: Option<u64>) {
+        self.move_free_bytes = Some(free);
+    }
+
+    /// Testhaken (N11 Task 5): `lumen-dir-move` wartet vor dem Kopieren,
+    /// bis abgebrochen wird (Abbrechen-Knopf zuverlaessig testbar).
+    #[doc(hidden)]
+    pub fn __hold_move_copy(&mut self, on: bool) {
+        self.move_hold = on;
+    }
+
+    /// Testhaken (N11 Task 5): Dialog des Verschiebens.
+    #[doc(hidden)]
+    pub fn __move_view(&self) -> Option<&crate::storage::MoveView> {
+        self.move_view.as_ref()
+    }
+
+    /// Testhaken (N11 Task 5): Hinweis auf die alten Daten.
+    #[doc(hidden)]
+    pub fn __old_data(&self) -> Option<&crate::storage::OldDataView> {
+        self.old_data.as_ref()
     }
 
     /// Testhaken (N11, Pre-Flight F3): Kartenwurzeln fuer `lumen-dir-check`
@@ -4790,6 +5312,9 @@ impl<R: Renderer> LumenApp<R> {
                 target,
                 result,
             } => self.on_dir_check(purpose, target, result),
+            OpenUiResult::MoveCheck { target, result } => self.on_move_check(target, result),
+            OpenUiResult::OldDataSize { paths, bytes } => self.on_old_data_size(paths, bytes),
+            OpenUiResult::OldDataDeleted(r) => self.on_old_data_deleted(r),
             OpenUiResult::ProfileSave {
                 result,
                 text,
@@ -5281,6 +5806,7 @@ impl<R: Renderer> LumenApp<R> {
             self.events.emit(AppEvent::EditChanged(bild));
         }
         self.events.tick(now);
+        self.poll_move(ctx);
         self.poll_catalog(ctx, now);
         self.tick_marketplace(ctx);
         self.tick_update(ctx);
@@ -6882,6 +7408,12 @@ impl<R: Renderer> LumenApp<R> {
     }
 
     fn begin_quit_at(&mut self, now: Millis) {
+        // Verschieben laeuft (N11): Beenden bricht es ab, der alte Katalog
+        // oeffnet wieder; erst danach laesst sich beenden.
+        if self.move_run.is_some() {
+            self.on_move_action(crate::ui::storage_move::MoveAction::Cancel);
+            return;
+        }
         // Laufender Export: erst fragen (Spec „Fortschritt, Abbruch,
         // Fehler“); die Rueckfrage zeichnet Task 9.
         if !self.export_quit_confirmed
@@ -9212,6 +9744,16 @@ impl<R: Renderer> LumenApp<R> {
             && let Some(ja) = pages::new_catalog_dialog(ui.ctx(), dir, ok.removable)
         {
             self.answer_new_catalog(ja);
+        }
+        if let Some(v) = &self.move_view
+            && let Some(a) = crate::ui::storage_move::show(ui.ctx(), v)
+        {
+            self.on_move_action(a);
+        }
+        if let Some(o) = &self.old_data
+            && let Some(a) = crate::ui::storage_move::show_old_data(ui.ctx(), o)
+        {
+            self.on_old_data_action(a);
         }
         if let CatalogPhase::Corrupt { backup } = self.library.phase() {
             let backup = backup.clone();

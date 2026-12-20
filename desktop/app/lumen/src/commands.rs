@@ -11,7 +11,9 @@
 //! 2. `needs_editable` (nur eingebaute Befehle, Ruling 14) braucht ein
 //!    bearbeitbares Bild; bei HE ist `selection = 1`, aber `editable = false`.
 //!    `builtin.import.card` braucht eine erkannte Karte (`CommandEnv::card`),
-//!    `builtin.file.export` ein exportierbares Ziel (`CommandEnv::export`, N8).
+//!    `builtin.file.export` ein exportierbares Ziel (`CommandEnv::export`, N8),
+//!    `builtin.file.move_lumen_folder` einen offenen Katalog ohne Wurzel aus
+//!    der Umgebung (`CommandEnv::move_lumen_folder`, N11).
 //! 3. Masken-Kontingent (nur eingebaute Add-Befehle, Spec „Tastenbelegung“):
 //!    aus, wenn die Art schon `max_count` Masken hat.
 //! 4. `enabled_when` ueber den Ausdrucks-Auswerter aus
@@ -115,6 +117,9 @@ pub struct CommandEnv {
     /// Eine Preset-Anwendung laesst sich zuruecknehmen (letzte
     /// `batch_undo_status`-Antwort, Ruling 18). Nicht Teil von `EvalEnv`.
     pub batch_undo: bool,
+    /// „Lumen-Ordner verschieben …“ moeglich (N11, Pre-Flight F8): Katalog
+    /// offen, keine Wurzel aus der Umgebung. Nicht Teil von `EvalEnv`.
+    pub move_lumen_folder: bool,
 }
 
 impl CommandEnv {
@@ -185,7 +190,7 @@ impl CommandBus {
     pub fn builtin() -> Self {
         use CommandContext::{Editor, Global};
         // (id, Titel, Menue, Kontext, braucht Bild, braucht bearbeitbares Bild)
-        let tabelle: [Zeile; 53] = [
+        let tabelle: [Zeile; 54] = [
             (
                 cmd::FILE_OPEN,
                 strings::MENU_FILE_OPEN,
@@ -218,6 +223,17 @@ impl CommandBus {
             (
                 cmd::FILE_EXPORT,
                 strings::MENU_FILE_EXPORT,
+                Some(strings::MENU_FILE),
+                Global,
+                false,
+                false,
+            ),
+            // N11: „Datei → Lumen-Ordner verschieben …“; aus ohne offenen
+            // Katalog und bei Wurzeln aus der Umgebung
+            // (`CommandEnv::move_lumen_folder`).
+            (
+                cmd::FILE_MOVE_LUMEN_FOLDER,
+                strings::MENU_FILE_MOVE_LUMEN_FOLDER,
                 Some(strings::MENU_FILE),
                 Global,
                 false,
@@ -922,6 +938,9 @@ impl CommandBus {
             return false;
         }
         if c.id == cmd::PRESETS_BATCH_UNDO && !env.batch_undo {
+            return false;
+        }
+        if c.id == cmd::FILE_MOVE_LUMEN_FOLDER && !env.move_lumen_folder {
             return false;
         }
         // Lupe (N7 Task 4): Oeffnen nur mit Ziel und ohne andere Ebene,

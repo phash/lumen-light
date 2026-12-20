@@ -120,6 +120,8 @@ pub mod cmd {
     pub const ACCOUNT_LOGOUT: &str = "builtin.account.logout";
     // N8 (Spec N8 „Einstieg“).
     pub const FILE_EXPORT: &str = "builtin.file.export";
+    // N11: „Datei → Lumen-Ordner verschieben …“ (ohne Taste).
+    pub const FILE_MOVE_LUMEN_FOLDER: &str = "builtin.file.move_lumen_folder";
     // N7 Task 4: Lupe (Tasten dazu bringt Task 8).
     pub const LIBRARY_LOUPE_OPEN: &str = "builtin.library.loupe_open";
     pub const LIBRARY_AUTO_ADVANCE: &str = "builtin.library.auto_advance";

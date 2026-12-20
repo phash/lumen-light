@@ -19,11 +19,17 @@
 //! wird; die Pruefung (`lumen_catalog::lumen_dir::check_target`) laeuft auf
 //! dem Kurzlaeufer `lumen-dir-check`, `refusal_text` macht aus einer
 //! Ablehnung den Text fuer die Oberflaeche.
+//!
+//! Verschieben (Task 5): `MoveView` ist der Dialog des Ablaufs in
+//! `app.rs` (Rueckfrage, Fortschritt, Fehler, „bitte warten“),
+//! `OldDataView` der einmalige Hinweis auf die alten Daten nach dem
+//! Neustart; die Texte bauen `move_confirm_text`, `move_old_data_text` und
+//! `move_error_text`.
 
 use std::path::{Path, PathBuf};
 
 use lumen_catalog::OpenMode;
-use lumen_catalog::lumen_dir::{TargetOk, TargetRefusal};
+use lumen_catalog::lumen_dir::{MoveError, MoveProgress, TargetOk, TargetRefusal};
 use lumen_sidecar::app_dirs::{CACHE_SUBDIR, RootSource, StorageRoots};
 
 use crate::strings;
@@ -110,6 +116,84 @@ pub fn setting_dir(roots: &StorageRoots) -> Option<PathBuf> {
     None
 }
 
+/// Dialog des Verschiebens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MoveView {
+    /// Jobs, Export oder Schreibauftraege laufen noch (`move-busy`).
+    Busy,
+    /// Abgelehnt oder gescheitert (`move-error`).
+    Error(String),
+    /// Rueckfrage mit Groesse und Neustart-Hinweis (`move-confirm`).
+    Confirm {
+        target: PathBuf,
+        bytes: u64,
+        removable: bool,
+    },
+    /// Kopieren/Pruefen laeuft (`move-progress`).
+    Running {
+        progress: Option<MoveProgress>,
+        cancelling: bool,
+    },
+}
+
+/// Hinweis auf die alten Daten nach dem Verschieben (`move-old-data`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OldDataView {
+    pub paths: lumen_catalog::CatalogPaths,
+    pub bytes: u64,
+    /// „Alte Daten löschen“ laeuft.
+    pub deleting: bool,
+}
+
+/// Gigabyte (10^9 Bytes) mit einer Nachkommastelle und Komma, unter 0,1 GB
+/// „0,1“.
+pub fn gb_text(bytes: u64) -> String {
+    let gb = bytes as f64 / 1e9;
+    if gb < 0.1 {
+        return "0,1".to_owned();
+    }
+    format!("{gb:.1}").replace('.', ",")
+}
+
+/// „Die alten Katalogdaten liegen noch unter {dir} ({gb} GB).“
+pub fn move_old_data_text(dir: &Path, bytes: u64) -> String {
+    format!(
+        "{}{}{}{}{}",
+        strings::MOVE_OLD_DATA_PREFIX,
+        dir.display(),
+        strings::MOVE_OLD_DATA_MIDDLE,
+        gb_text(bytes),
+        strings::MOVE_OLD_DATA_SUFFIX
+    )
+}
+
+/// Text der Rueckfrage: Groesse, Ziel, Neustart-Hinweis.
+pub fn move_confirm_text(target: &Path, bytes: u64) -> String {
+    format!(
+        "{}{}{}{}{} {}",
+        strings::MOVE_CONFIRM_PREFIX,
+        gb_text(bytes),
+        strings::MOVE_CONFIRM_MIDDLE,
+        target.display(),
+        strings::MOVE_CONFIRM_SUFFIX,
+        strings::MOVE_RESTART_HINT
+    )
+}
+
+/// Text fuer einen Fehler des Verschiebens (Abbruch hat keinen Text).
+pub fn move_error_text(e: &MoveError) -> String {
+    match e {
+        MoveError::NoSpace { .. } => strings::MOVE_NO_SPACE.to_owned(),
+        MoveError::Checksum { rel } => format!(
+            "{}{}{}",
+            strings::MOVE_FAILED_PREFIX,
+            strings::MOVE_CHECKSUM_PREFIX,
+            rel.display()
+        ),
+        e => format!("{}{e}", strings::MOVE_FAILED_PREFIX),
+    }
+}
+
 /// Wie die App beim Start mit dem Katalog umgeht.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StartMode {
@@ -183,6 +267,26 @@ mod tests {
 
     const ANLEGEN: StartMode = StartMode::Open(OpenMode::CreateIfMissing);
     const MUSS: StartMode = StartMode::Open(OpenMode::MustExist);
+
+    #[test]
+    fn gb_und_texte() {
+        assert_eq!(gb_text(0), "0,1");
+        assert_eq!(gb_text(99_999_999), "0,1");
+        assert_eq!(gb_text(100_000_000), "0,1");
+        assert_eq!(gb_text(1_234_000_000), "1,2");
+        assert_eq!(gb_text(12_960_000_000), "13,0");
+        assert_eq!(
+            move_old_data_text(Path::new("/alt/Lumen"), 2_500_000_000),
+            "Die alten Katalogdaten liegen noch unter /alt/Lumen (2,5 GB)."
+        );
+        let t = move_confirm_text(Path::new("/neu"), 1_000_000_000);
+        assert!(t.contains("1,0 GB") && t.contains("/neu"), "{t}");
+        assert!(t.ends_with("Lumen startet danach neu."), "{t}");
+        assert_eq!(
+            move_error_text(&MoveError::NoSpace { need: 2, free: 1 }),
+            "Auf dem Ziel ist nicht genug Platz."
+        );
+    }
 
     #[test]
     fn start_mode_regeln() {

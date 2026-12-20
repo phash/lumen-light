@@ -477,6 +477,7 @@ fn he_bild_nichts_bearbeitbar() {
                 loaded_preset: false,
                 batch_apply: false,
                 batch_undo: false,
+                move_lumen_folder: false,
             }
         );
         let vor = t.h.state().state().adjustments.clone();

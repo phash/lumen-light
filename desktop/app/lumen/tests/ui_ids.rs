@@ -246,6 +246,20 @@ const KATALOG_SEITEN: &[&str] = &[
     ids::CATALOG_NEW_CANCEL,
     ids::CATALOG_AWAIT_FOLDER,
 ];
+/// N11 Task 5: „Lumen-Ordner verschieben …“ (`tests/storage_move.rs`).
+const VERSCHIEBEN: &[&str] = &[
+    ids::MOVE_CONFIRM,
+    ids::MOVE_CONFIRM_YES,
+    ids::MOVE_CONFIRM_NO,
+    ids::MOVE_PROGRESS,
+    ids::MOVE_CANCEL,
+    ids::MOVE_ERROR,
+    ids::MOVE_BUSY,
+    ids::MOVE_CLOSE,
+    ids::MOVE_OLD_DATA,
+    ids::MOVE_OLD_DATA_DELETE,
+    ids::MOVE_OLD_DATA_CLOSE,
+];
 /// N6 Bibliothek und Editor (Task 16): Hinweis der Bibliothek (offline,
 /// Datei fehlt), Banner fuer lose Dateien mit Aufnahme-Knopf
 /// (`tests/library_editor.rs`).
@@ -492,6 +506,7 @@ fn ids_vollstaendig_abgedeckt() {
         BIBLIOTHEK,
         RASTER_LISTE,
         KATALOG_SEITEN,
+        VERSCHIEBEN,
         LEISTEN,
         ZUSTAENDE,
         BIB_DIALOGE,
@@ -1205,6 +1220,125 @@ fn ids_katalog_neu_rueckfrage() {
     by_test_id(&t.h, ids::CATALOG_MISSING_CHOOSE).click();
     t.warte_id(ids::CATALOG_NEW_CONFIRM);
     t.pruefe(&[ids::CATALOG_NEW_CONFIRM, ids::CATALOG_NEW_CANCEL]);
+}
+
+/// N11 Task 5: Dialoge von „Lumen-Ordner verschieben …“ (warten, Fehler,
+/// Rueckfrage, Fortschritt) und der Hinweis auf die alten Daten.
+#[test]
+fn ids_verschieben() {
+    use lumen_catalog::{Catalog, CatalogEvent, CatalogPaths, OpenMode};
+    use lumen_sidecar::app_dirs::{RootSource, StorageRoots};
+    let dir = TempDir::new("ids-verschieben");
+    let basis = std::fs::canonicalize(dir.path()).unwrap();
+    let alt = basis.join("alt");
+    let kat = Catalog::open_with_mode(
+        CatalogPaths {
+            data_dir: alt.clone(),
+            cache_dir: alt.join("cache"),
+        },
+        OpenMode::CreateIfMissing,
+        Arc::new(|| {}),
+    );
+    let bis = Instant::now() + Duration::from_secs(20);
+    while !kat
+        .poll()
+        .iter()
+        .any(|e| matches!(e, CatalogEvent::Opened(_)))
+    {
+        assert!(Instant::now() < bis, "Katalog oeffnet nicht");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    kat.shutdown();
+    let voll = basis.join("voll");
+    std::fs::create_dir_all(&voll).unwrap();
+    std::fs::write(voll.join("x.txt"), b"x").unwrap();
+    let einstellungen = basis.join("settings.toml");
+    std::fs::write(&einstellungen, "[onboarding]\ndone = true\n").unwrap();
+    let app_fuer = |daten: &Path, settings: &Path| {
+        let dialog = LumenOrdnerDialog::default();
+        let export = common::fake_export::FakeExport::default();
+        let fake = common::fake_catalog::FakeCatalog::new();
+        let opener = common::fake_catalog::FakeCatalogOpener::new(fake.clone());
+        let port = std::cell::RefCell::new(Some(fake.port()));
+        let (d, e) = (dialog.clone(), export.clone());
+        let mut t = app_mit(|deps, _| {
+            deps.catalog = port.borrow_mut().take();
+            deps.catalog_opener = Some(opener.boxed());
+            deps.roots = Some(StorageRoots {
+                data_dir: daten.to_path_buf(),
+                cache_dir: daten.join("cache"),
+                data_source: RootSource::Setting,
+                cache_source: RootSource::Setting,
+            });
+            deps.settings_path = Some(settings.to_path_buf());
+            deps.file_dialog = Some(Box::new(d));
+            deps.export = Some(Box::new(e));
+            deps.volumes = Some(fest_volumes());
+        });
+        fake.push(geoeffnet());
+        t.step();
+        t.step();
+        (t, dialog, export)
+    };
+    let (mut t, dialog, export) = app_fuer(&alt, &einstellungen);
+    // Laufender Export: bitte warten.
+    export.set_running(true);
+    t.app().dispatch(cmd::FILE_MOVE_LUMEN_FOLDER).unwrap();
+    t.warte_id(ids::MOVE_BUSY);
+    t.pruefe(&[ids::MOVE_BUSY, ids::MOVE_CLOSE]);
+    by_test_id(&t.h, ids::MOVE_CLOSE).click();
+    t.step();
+    t.step();
+    assert_eq!(t.app().__move_view(), None);
+    export.set_running(false);
+    // Ordner mit fremder Datei: Fehler.
+    dialog.0.lock().unwrap().push_back(voll);
+    t.app().dispatch(cmd::FILE_MOVE_LUMEN_FOLDER).unwrap();
+    t.warte_id(ids::MOVE_ERROR);
+    t.pruefe(&[ids::MOVE_ERROR, ids::MOVE_CLOSE]);
+    by_test_id(&t.h, ids::MOVE_CLOSE).click();
+    t.step();
+    t.step();
+    assert_eq!(t.app().__move_view(), None);
+    // Rueckfrage, dann Fortschritt (angehalten) und Abbrechen.
+    dialog.0.lock().unwrap().push_back(basis.join("neu"));
+    t.app().__hold_move_copy(true);
+    t.app().dispatch(cmd::FILE_MOVE_LUMEN_FOLDER).unwrap();
+    t.warte_id(ids::MOVE_CONFIRM);
+    t.pruefe(&[
+        ids::MOVE_CONFIRM,
+        ids::MOVE_CONFIRM_YES,
+        ids::MOVE_CONFIRM_NO,
+    ]);
+    by_test_id(&t.h, ids::MOVE_CONFIRM_YES).click();
+    t.warte_id(ids::MOVE_PROGRESS);
+    t.pruefe(&[ids::MOVE_PROGRESS, ids::MOVE_CANCEL]);
+    by_test_id(&t.h, ids::MOVE_CANCEL).click();
+    let bis = Instant::now() + Duration::from_secs(60);
+    while t.app().__move_view().is_some() {
+        assert!(Instant::now() < bis, "Abbruch haengt");
+        std::thread::sleep(Duration::from_millis(2));
+        t.step();
+    }
+    drop(t);
+    // Nach dem Neustart: Hinweis auf die alten Daten.
+    let neu_einst = basis.join("neu-settings.toml");
+    std::fs::write(
+        &neu_einst,
+        format!(
+            "[onboarding]\ndone = true\n[storage]\ndir = \"{}\"\nmoved_from = \"{}\"\n",
+            basis.join("neu2").display(),
+            alt.display()
+        ),
+    )
+    .unwrap();
+    let (mut t, _, _) = app_fuer(&basis.join("neu2"), &neu_einst);
+    t.warte_id(ids::MOVE_OLD_DATA);
+    t.pruefe(&[
+        ids::MOVE_OLD_DATA,
+        ids::MOVE_OLD_DATA_DELETE,
+        ids::MOVE_OLD_DATA_CLOSE,
+    ]);
 }
 
 /// App mit `FakeCatalog` (N6): Bibliothek als Startansicht.

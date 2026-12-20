@@ -11,7 +11,7 @@ use lumen::ui::{self, HistoryAvail, Menu, MenuModel};
 use lumen_core::editor::keys::{Overlay, cmd};
 
 /// Alle `cmd`-Konstanten (lumen-core, Builder-Ruling 6).
-const ALLE: [&str; 45] = [
+const ALLE: [&str; 46] = [
     cmd::ESCAPE,
     cmd::EDIT_RESET_ALL,
     cmd::VIEW_BYPASS_ON,
@@ -57,6 +57,8 @@ const ALLE: [&str; 45] = [
     cmd::IMPORT_CARD,
     // N8: „Datei → Exportieren …“ (Strg+E).
     cmd::FILE_EXPORT,
+    // N11 Task 5: „Datei → Lumen-Ordner verschieben …“.
+    cmd::FILE_MOVE_LUMEN_FOLDER,
     // N7 Task 12: „Presets → Presets verwalten …“ (Taste P).
     cmd::PRESETS_OPEN,
     // N7 Task 13: „Presets → Profil importieren …“ / „Als YAML exportieren …“.
@@ -167,6 +169,7 @@ fn env(selection: u32, editable: bool) -> CommandEnv {
         loaded_preset: false,
         batch_apply: false,
         batch_undo: false,
+        move_lumen_folder: false,
     }
 }
 
@@ -426,6 +429,7 @@ fn menue_pfade() {
             cmd::IMPORT_ADD_FOLDER,
             cmd::IMPORT_CARD,
             cmd::FILE_EXPORT,
+            cmd::FILE_MOVE_LUMEN_FOLDER,
             cmd::FILE_QUIT
         ]
     );
@@ -550,7 +554,16 @@ fn menue_pfade() {
     // N9 Task 13: Konto-Leiste (in keinem Menue).
     assert_eq!(titel(cmd::ACCOUNT_LOGIN), "Anmelden");
     assert_eq!(titel(cmd::ACCOUNT_LOGOUT), "Abmelden");
-    assert_eq!(im_menue, 36);
+    // N11 Task 5: „Datei → Lumen-Ordner verschieben …“.
+    assert_eq!(
+        titel(cmd::FILE_MOVE_LUMEN_FOLDER),
+        strings::MENU_FILE_MOVE_LUMEN_FOLDER
+    );
+    assert_eq!(
+        strings::MENU_FILE_MOVE_LUMEN_FOLDER,
+        "Lumen-Ordner verschieben …"
+    );
+    assert_eq!(im_menue, 37);
 }
 
 #[test]
@@ -629,8 +642,8 @@ fn menue_folgt_dem_bus() {
                 gesamt += 1;
             }
         }
-        assert_eq!(gesamt, 36);
-        assert_eq!(erwartet.len(), 34);
+        assert_eq!(gesamt, 37);
+        assert_eq!(erwartet.len(), 35);
         // Gezeichnet: genau diese Eintraege mit dieser Freischaltung.
         let mut harness = common::harness_ui(|ui| {
             for m in Menu::ALL {
@@ -887,4 +900,37 @@ fn batch_befehle_folgen_der_freigabe() {
             ..env(1, true)
         }
     ));
+}
+
+/// N11 Task 5 (Pre-Flight F8): „Lumen-Ordner verschieben …“ nur mit
+/// `move_lumen_folder` (Katalog offen, keine Wurzel aus der Umgebung), in
+/// Editor und Bibliothek.
+#[test]
+fn lumen_ordner_verschieben_freischaltung() {
+    let bus = CommandBus::builtin();
+    let c = bus.get(cmd::FILE_MOVE_LUMEN_FOLDER).unwrap();
+    assert_eq!(c.context, CommandContext::Global);
+    assert_eq!(c.menu_path, Some(strings::MENU_FILE));
+    assert_eq!(
+        cmd::FILE_MOVE_LUMEN_FOLDER,
+        "builtin.file.move_lumen_folder"
+    );
+    let ohne = env(0, false);
+    assert!(!bus.is_enabled(cmd::FILE_MOVE_LUMEN_FOLDER, &ohne));
+    let bib = CommandEnv {
+        editor: false,
+        library: true,
+        catalog: true,
+        ..ohne
+    };
+    assert!(!bus.is_enabled(cmd::FILE_MOVE_LUMEN_FOLDER, &bib));
+    for e in [bib, ohne] {
+        assert!(bus.is_enabled(
+            cmd::FILE_MOVE_LUMEN_FOLDER,
+            &CommandEnv {
+                move_lumen_folder: true,
+                ..e
+            }
+        ));
+    }
 }

@@ -222,6 +222,20 @@ test_ids! {
     CATALOG_NEW_CANCEL = "catalog-new-cancel";
     /// Platzhalter der Bibliothek, bis der Lumen-Ordner feststeht (N11).
     CATALOG_AWAIT_FOLDER = "catalog-await-folder";
+    // Lumen-Ordner verschieben (N11 Task 5, Desktop-neu): Rueckfrage mit
+    // Verschieben/Abbrechen, Fortschritt mit Abbrechen, Fehler und „bitte
+    // warten“ mit Schliessen, Hinweis auf die alten Daten.
+    MOVE_CONFIRM = "move-confirm";
+    MOVE_CONFIRM_YES = "move-confirm-yes";
+    MOVE_CONFIRM_NO = "move-confirm-no";
+    MOVE_PROGRESS = "move-progress";
+    MOVE_CANCEL = "move-cancel";
+    MOVE_ERROR = "move-error";
+    MOVE_BUSY = "move-busy";
+    MOVE_CLOSE = "move-close";
+    MOVE_OLD_DATA = "move-old-data";
+    MOVE_OLD_DATA_DELETE = "move-old-data-delete";
+    MOVE_OLD_DATA_CLOSE = "move-old-data-close";
     MENU_LIBRARY = "editor-menu-bibliothek";
     // Filterleiste (`FilterBar.tsx`, Web-IDs; `library-tile-size` Desktop-neu).
     LIBRARY_FILTER_BAR = "library-filter-bar";

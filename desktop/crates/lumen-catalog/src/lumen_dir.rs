@@ -8,15 +8,26 @@
 //! fehlend, die Probedatei entsteht im naechsten vorhandenen Vorfahren und
 //! wird sofort wieder geloescht. Laeuft nicht auf dem UI-Thread (liest
 //! Verzeichnisse, `fsync`).
+//!
+//! Verschieben (Spec „Verschieben“, Schritte 5–9): `plan_move` listet die
+//! Teile des Lumen-Ordners, `copy_and_verify` kopiert sie in den
+//! Temp-Unterordner `<Ziel>/.lumen-move-tmp` (Temp-Name, `fsync`, `rename`,
+//! Ordner-`fsync`), prueft jede Kopie per SHA-256 gegen die beim Lesen der
+//! Quelle gebildete Summe und danach `PRAGMA integrity_check` auf der Kopie.
+//! Erst `finish_move` holt die Teile an den Endnamen; `discard_move` raeumt
+//! eine abgebrochene Kopie weg. Die Quelle wird nur gelesen.
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::io::{self, Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use rusqlite::{Connection, OpenFlags};
+use sha2::{Digest, Sha256};
 
 use crate::card::{on_card, resolve_lenient};
-use crate::db::{CatalogProbe, probe_catalog};
+use crate::db::{CatalogPaths, CatalogProbe, probe_catalog};
 use crate::own_writes::same_key;
 use crate::volumes::{VolumeInfo, VolumeKind, resolve_path};
 
@@ -179,4 +190,521 @@ fn write_probe(dir: &Path) -> std::io::Result<()> {
     drop(f);
     let weg = std::fs::remove_file(&path);
     r.and(weg)
+}
+
+// ----- Verschieben (N11 Task 5) -----
+
+/// Temp-Unterordner der Kopie im Ziel.
+pub const MOVE_TMP: &str = ".lumen-move-tmp";
+/// Endung der Datei, solange sie geschrieben wird.
+const COPY_TMP_EXT: &str = ".lumen-tmp";
+/// Teile im Datenordner (neben `catalog.sqlite`).
+const BACKUP_DIR: &str = "backups";
+const SIDECAR_DIR: &str = "sidecars";
+const THUMBS_DB: &str = "thumbs.sqlite";
+const THUMBS_DIR: &str = "thumbs";
+const LOCK_FILE: &str = "catalog.lock";
+/// Nebendateien einer SQLite-Datei, die mitkommen, wenn es sie gibt.
+const SQLITE_SIDES: [&str; 2] = ["-wal", "-shm"];
+/// Lese-/Schreibblock beim Kopieren und Pruefen.
+const CHUNK: usize = 1 << 20;
+
+/// Eine zu kopierende Datei: Quelle, Pfad relativ zum Ziel, Groesse.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MoveFile {
+    pub from: PathBuf,
+    pub rel: PathBuf,
+    pub len: u64,
+}
+
+/// Was `copy_and_verify` kopiert (`plan_move`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MovePlan {
+    /// Neuer Lumen-Ordner.
+    pub target: PathBuf,
+    pub files: Vec<MoveFile>,
+    pub total_bytes: u64,
+    /// Das Ziel gab es beim Planen nicht (`discard_move` entfernt es wieder).
+    pub target_created: bool,
+    /// Oberster beim Planen fehlender Ordner (das Ziel oder ein Vorfahr):
+    /// `discard_move` entfernt ihn, solange er leer ist.
+    pub created_root: Option<PathBuf>,
+}
+
+/// Fortschritt fuer den Dialog (Bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoveProgress {
+    Copying { done: u64, total: u64 },
+    Verifying { done: u64, total: u64 },
+}
+
+/// Warum das Verschieben nicht weitergeht.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum MoveError {
+    #[error("abgebrochen")]
+    Cancelled,
+    #[error("zu wenig Platz: {need} Bytes noetig, {free} frei")]
+    NoSpace { need: u64, free: u64 },
+    #[error("{0}")]
+    Io(String),
+    #[error("Pruefsumme stimmt nicht: {}", rel.display())]
+    Checksum { rel: PathBuf },
+    #[error("integrity_check: {0}")]
+    Integrity(String),
+}
+
+impl From<io::Error> for MoveError {
+    fn from(e: io::Error) -> Self {
+        MoveError::Io(e.to_string())
+    }
+}
+
+/// Testhaken: Abbruch nach `n` kopierten Dateien, ein Byte der Kopie von
+/// `flip_byte` (relativ) nach dem Kopieren kippen.
+#[doc(hidden)]
+#[derive(Clone, Debug, Default)]
+pub struct MoveHooks {
+    pub cancel_after_files: Option<usize>,
+    pub flip_byte: Option<PathBuf>,
+}
+
+/// Teile des Lumen-Ordners `src` (absolute Quelle, relativer Zielpfad):
+/// `catalog.sqlite` (+ `-wal`/`-shm`), `backups/**`, `sidecars/**`,
+/// Cache `thumbs.sqlite` (+ Nebendateien) und `thumbs/**` unter `cache/`.
+/// Nicht: `catalog.lock`, `.corrupt-*`, `restore-tmp`.
+fn parts(src: &CatalogPaths) -> io::Result<Vec<MoveFile>> {
+    let mut out = Vec::new();
+    let rel_cache = Path::new(lumen_sidecar::app_dirs::CACHE_SUBDIR);
+    sqlite_part(&src.data_dir, CATALOG_FILE, Path::new(""), &mut out)?;
+    for d in [BACKUP_DIR, SIDECAR_DIR] {
+        tree_part(&src.data_dir.join(d), Path::new(d), &mut out)?;
+    }
+    sqlite_part(&src.cache_dir, THUMBS_DB, rel_cache, &mut out)?;
+    tree_part(
+        &src.cache_dir.join(THUMBS_DIR),
+        &rel_cache.join(THUMBS_DIR),
+        &mut out,
+    )?;
+    Ok(out)
+}
+
+/// SQLite-Datei `name` samt vorhandener `-wal`/`-shm`.
+fn sqlite_part(dir: &Path, name: &str, rel_dir: &Path, out: &mut Vec<MoveFile>) -> io::Result<()> {
+    for side in std::iter::once("").chain(SQLITE_SIDES) {
+        let n = format!("{name}{side}");
+        file_part(&dir.join(&n), rel_dir.join(&n), out)?;
+    }
+    Ok(())
+}
+
+/// Eine Datei, wenn es sie (als Datei) gibt.
+fn file_part(from: &Path, rel: PathBuf, out: &mut Vec<MoveFile>) -> io::Result<()> {
+    match std::fs::symlink_metadata(from) {
+        Ok(m) if m.is_file() => {
+            out.push(MoveFile {
+                from: from.to_path_buf(),
+                rel,
+                len: m.len(),
+            });
+            Ok(())
+        }
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Alle Dateien unter `dir` (ohne Links zu folgen), sortiert.
+fn tree_part(dir: &Path, rel: &Path, out: &mut Vec<MoveFile>) -> io::Result<()> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    for e in walkdir::WalkDir::new(dir).sort_by_file_name() {
+        let e = e.map_err(io::Error::other)?;
+        if !e.file_type().is_file() {
+            continue;
+        }
+        let sub = e.path().strip_prefix(dir).map_err(io::Error::other)?;
+        out.push(MoveFile {
+            from: e.path().to_path_buf(),
+            rel: rel.join(sub),
+            len: e.metadata().map_err(io::Error::other)?.len(),
+        });
+    }
+    Ok(())
+}
+
+/// Plan fuer das Verschieben von `src` nach `target`; ohne
+/// `catalog.sqlite` ein Fehler (`NotFound`).
+pub fn plan_move(src: &CatalogPaths, target: &Path) -> io::Result<MovePlan> {
+    let files = parts(src)?;
+    if !files.iter().any(|f| f.rel == Path::new(CATALOG_FILE)) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{}", src.data_dir.join(CATALOG_FILE).display()),
+        ));
+    }
+    let created_root = missing_root(target);
+    Ok(MovePlan {
+        target: target.to_path_buf(),
+        total_bytes: files.iter().map(|f| f.len).sum(),
+        files,
+        target_created: created_root.is_some(),
+        created_root,
+    })
+}
+
+/// Oberster fehlender Ordner auf dem Weg zu `target` (`None` = es gibt
+/// `target`).
+fn missing_root(target: &Path) -> Option<PathBuf> {
+    let mut root = None;
+    let mut p = Some(target);
+    while let Some(d) = p {
+        if d.as_os_str().is_empty() || std::fs::symlink_metadata(d).is_ok() {
+            break;
+        }
+        root = Some(d.to_path_buf());
+        p = d.parent();
+    }
+    root
+}
+
+/// Platzbedarf im Ziel: Groesse + 10 %.
+pub fn space_needed(total: u64) -> u64 {
+    total.saturating_add(total / 10)
+}
+
+/// Reicht der freie Platz? Nicht bestimmbar (`None`) gilt als genug; ein
+/// volles Ziel faellt dann beim Kopieren auf.
+pub fn check_space(need: u64, free: Option<u64>) -> Result<(), MoveError> {
+    match free {
+        Some(free) if free < need => Err(MoveError::NoSpace { need, free }),
+        _ => Ok(()),
+    }
+}
+
+/// Kopieren und pruefen (siehe Modulkommentar). Bei Fehler oder Abbruch
+/// bleibt die Teilkopie liegen: `discard_move` raeumt sie weg.
+pub fn copy_and_verify(
+    plan: &MovePlan,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(MoveProgress),
+) -> Result<(), MoveError> {
+    __copy_and_verify_with(plan, cancel, progress, &MoveHooks::default())
+}
+
+/// `copy_and_verify` mit Testhaken.
+#[doc(hidden)]
+pub fn __copy_and_verify_with(
+    plan: &MovePlan,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(MoveProgress),
+    hooks: &MoveHooks,
+) -> Result<(), MoveError> {
+    let abgebrochen = || cancel.load(Ordering::SeqCst);
+    if abgebrochen() {
+        return Err(MoveError::Cancelled);
+    }
+    let tmp = plan.target.join(MOVE_TMP);
+    std::fs::create_dir_all(&tmp)?;
+    let total = plan.total_bytes;
+    let mut done = 0u64;
+    let mut sums = Vec::with_capacity(plan.files.len());
+    for (i, f) in plan.files.iter().enumerate() {
+        if abgebrochen() || hooks.cancel_after_files == Some(i) {
+            return Err(MoveError::Cancelled);
+        }
+        let dest = tmp.join(&f.rel);
+        sums.push(copy_one(&f.from, &dest, cancel, &mut |n| {
+            done += n;
+            progress(MoveProgress::Copying { done, total });
+        })?);
+        if hooks.flip_byte.as_deref() == Some(f.rel.as_path()) {
+            flip_first_byte(&dest)?;
+        }
+    }
+    progress(MoveProgress::Copying { done, total });
+    let mut done = 0u64;
+    for (f, sum) in plan.files.iter().zip(&sums) {
+        if abgebrochen() {
+            return Err(MoveError::Cancelled);
+        }
+        let kopie = hash_file(&tmp.join(&f.rel), cancel, &mut |n| {
+            done += n;
+            progress(MoveProgress::Verifying { done, total });
+        })?;
+        if kopie != *sum {
+            return Err(MoveError::Checksum { rel: f.rel.clone() });
+        }
+    }
+    progress(MoveProgress::Verifying { done, total });
+    integrity_check(&tmp.join(CATALOG_FILE))
+}
+
+/// Datei nach `dest` kopieren (Temp-Name, `fsync`, `rename`, Ordner-
+/// `fsync`); liefert die SHA-256 der gelesenen Quelle.
+fn copy_one(
+    from: &Path,
+    dest: &Path,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(u64),
+) -> Result<[u8; 32], MoveError> {
+    let dir = dest.parent().unwrap_or(dest);
+    std::fs::create_dir_all(dir)?;
+    let mut name = dest.as_os_str().to_owned();
+    name.push(COPY_TMP_EXT);
+    let tmp = PathBuf::from(name);
+    let r = (|| {
+        let mut src = std::fs::File::open(from)?;
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)?;
+        let mut h = Sha256::new();
+        let mut buf = vec![0u8; CHUNK];
+        loop {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(MoveError::Cancelled);
+            }
+            let n = src.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n])?;
+            h.update(&buf[..n]);
+            progress(n as u64);
+        }
+        out.sync_all()?;
+        drop(out);
+        std::fs::rename(&tmp, dest)?;
+        sync_dir(dir)?;
+        Ok(h.finalize().into())
+    })();
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r
+}
+
+/// SHA-256 einer Datei, blockweise mit Abbruch.
+fn hash_file(
+    p: &Path,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(u64),
+) -> Result<[u8; 32], MoveError> {
+    let mut f = std::fs::File::open(p)?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; CHUNK];
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(MoveError::Cancelled);
+        }
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+        progress(n as u64);
+    }
+    Ok(h.finalize().into())
+}
+
+/// Testhaken `flip_byte`.
+fn flip_first_byte(p: &Path) -> io::Result<()> {
+    use std::io::{Seek, SeekFrom};
+    let mut f = std::fs::OpenOptions::new().read(true).write(true).open(p)?;
+    let mut b = [0u8; 1];
+    if f.read(&mut b)? == 1 {
+        f.seek(SeekFrom::Start(0))?;
+        f.write_all(&[b[0] ^ 0xFF])?;
+        f.sync_all()?;
+    }
+    Ok(())
+}
+
+/// `PRAGMA integrity_check` auf der Kopie, unveraenderlich geoeffnet
+/// (`immutable=1`: legt keine `-wal`/`-shm` an, schreibt nichts).
+fn integrity_check(db: &Path) -> Result<(), MoveError> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_URI
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(sqlite_uri(db), flags)
+        .map_err(|e| MoveError::Integrity(e.to_string()))?;
+    let rows: Vec<String> = conn
+        .prepare("PRAGMA integrity_check")
+        .and_then(|mut s| {
+            s.query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .map_err(|e| MoveError::Integrity(e.to_string()))?;
+    if rows.len() == 1 && rows[0] == "ok" {
+        Ok(())
+    } else {
+        Err(MoveError::Integrity(rows.join("; ")))
+    }
+}
+
+/// `file:`-URI mit `immutable=1` (Prozent-Kodierung der URI-Sonderzeichen,
+/// Windows-Pfade mit `/`).
+fn sqlite_uri(p: &Path) -> String {
+    let s = p.to_string_lossy().replace('\\', "/");
+    let s = s.strip_prefix("//?/").unwrap_or(&s);
+    let mut out = String::from("file:");
+    if !s.starts_with('/') {
+        out.push('/');
+    }
+    for ch in s.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '?' => out.push_str("%3f"),
+            '#' => out.push_str("%23"),
+            c => out.push(c),
+        }
+    }
+    out.push_str("?immutable=1");
+    out
+}
+
+/// Erster Bestandteil eines relativen Pfades (oberster Eintrag im Ziel).
+fn top_name(rel: &Path) -> Option<&std::ffi::OsStr> {
+    match rel.components().next() {
+        Some(Component::Normal(n)) => Some(n),
+        _ => None,
+    }
+}
+
+/// Kopie an den Endnamen holen: oberste Eintraege aus dem Temp-Unterordner
+/// ins Ziel (`rename`), Temp-Unterordner weg, Ziel-`fsync`. Ein schon
+/// vorhandener Eintrag im Ziel bricht ab (nichts wird ueberschrieben); bei
+/// jedem Fehler wandern die schon geholten Eintraege zurueck in den
+/// Temp-Unterordner, `discard_move` raeumt danach alles weg.
+pub fn finish_move(plan: &MovePlan) -> io::Result<()> {
+    let tmp = plan.target.join(MOVE_TMP);
+    let mut namen: Vec<&std::ffi::OsStr> =
+        plan.files.iter().filter_map(|f| top_name(&f.rel)).collect();
+    namen.sort();
+    namen.dedup();
+    let mut geholt: Vec<&std::ffi::OsStr> = Vec::new();
+    let r = (|| {
+        for n in &namen {
+            let ziel = plan.target.join(n);
+            if std::fs::symlink_metadata(&ziel).is_ok() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("{}", ziel.display()),
+                ));
+            }
+            std::fs::rename(tmp.join(n), &ziel)?;
+            geholt.push(n);
+        }
+        std::fs::remove_dir(&tmp)?;
+        sync_dir(&plan.target)
+    })();
+    if r.is_err() {
+        for n in geholt.iter().rev() {
+            if let Err(e) = std::fs::rename(plan.target.join(n), tmp.join(n)) {
+                eprintln!("lumen-catalog: Zuruecknehmen gescheitert: {e}");
+            }
+        }
+    }
+    r
+}
+
+/// Abgebrochene Kopie wegraeumen (beste Muehe): den Temp-Unterordner und,
+/// wenn sie beim Planen fehlten und jetzt leer sind, das Ziel samt
+/// angelegter Vorfahren. Fremdes wird nie geloescht.
+pub fn discard_move(plan: &MovePlan) {
+    let tmp = plan.target.join(MOVE_TMP);
+    match std::fs::remove_dir_all(&tmp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => eprintln!("lumen-catalog: Teilkopie nicht entfernt: {e}"),
+    }
+    let Some(root) = &plan.created_root else {
+        return;
+    };
+    let mut p = Some(plan.target.as_path());
+    while let Some(d) = p {
+        if std::fs::remove_dir(d).is_err() || d == root {
+            break;
+        }
+        p = d.parent();
+    }
+}
+
+/// Bytes der verschobenen Teile am alten Ort (wie `plan_move`, dazu
+/// `catalog.lock`); fehlt alles, 0.
+pub fn moved_parts_size(old: &CatalogPaths) -> u64 {
+    old_parts(old).iter().map(|f| f.len).sum()
+}
+
+/// Teile am alten Ort fuer Groesse und Loeschen.
+fn old_parts(old: &CatalogPaths) -> Vec<MoveFile> {
+    let mut v = parts(old).unwrap_or_default();
+    let _ = file_part(
+        &old.data_dir.join(LOCK_FILE),
+        PathBuf::from(LOCK_FILE),
+        &mut v,
+    );
+    v
+}
+
+/// Genau die verschobenen Teile am alten Ort loeschen (nie
+/// `settings.toml`, nie fremde Dateien), danach leere Ordner `backups/`,
+/// `sidecars/`, `thumbs/` (und leere Unterordner) sowie einen leeren
+/// Cache-Ordner. Liefert die geloeschten Bytes; der erste Fehler wird
+/// gemeldet, nachdem alles versucht wurde.
+pub fn delete_moved_parts(old: &CatalogPaths) -> io::Result<u64> {
+    let mut bytes = 0u64;
+    let mut first: Option<io::Error> = None;
+    for f in old_parts(old) {
+        match std::fs::remove_file(&f.from) {
+            Ok(()) => bytes += f.len,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                first.get_or_insert(e);
+            }
+        }
+    }
+    for d in [
+        old.data_dir.join(BACKUP_DIR),
+        old.data_dir.join(SIDECAR_DIR),
+        old.cache_dir.join(THUMBS_DIR),
+    ] {
+        remove_empty_dirs(&d);
+    }
+    let _ = std::fs::remove_dir(&old.cache_dir);
+    match first {
+        Some(e) => Err(e),
+        None => Ok(bytes),
+    }
+}
+
+/// Leere Ordner unter `dir` (und `dir` selbst) entfernen, innen zuerst.
+fn remove_empty_dirs(dir: &Path) {
+    if !dir.is_dir() {
+        return;
+    }
+    for e in walkdir::WalkDir::new(dir)
+        .contents_first(true)
+        .into_iter()
+        .flatten()
+    {
+        if e.file_type().is_dir() {
+            let _ = std::fs::remove_dir(e.path());
+        }
+    }
+}
+
+/// Umbenennungen im Ordner dauerhaft machen (nur Unix; Windows kann
+/// Ordner nicht syncen).
+#[cfg(unix)]
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    std::fs::File::open(dir)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) -> io::Result<()> {
+    Ok(())
 }

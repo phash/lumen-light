@@ -312,3 +312,19 @@ Dasselbe Muster in `export_ui.rs` (`wartender_export_im_editor_sichtbar`) und
 - **Rückfrage „Neuen, leeren Katalog anlegen?“ (Task 4):** Dialog mit „Anlegen“/„Abbrechen“
   (Test-IDs `catalog-new-confirm`/`catalog-new-cancel`); eine Ablehnung des gewählten Ordners steht als
   `library-error` auf der Seite „nicht erreichbar“.
+- **Verschieben (Task 5):** Laufende Arbeit (Katalog-Jobs, Export, Veröffentlichen, Schreibaufträge) wird schon beim
+  Befehl geprüft und vor dem Kopieren noch einmal (Pre-Flight F6); dann erscheint „bitte warten“ statt des Dialogs.
+  Die Zielprüfung bekommt den aktuellen Lumen-Ordner (abgelehnt: darin) und die Kartenwurzeln des offenen Katalogs
+  (`card_guard_roots`, Pre-Flight F5). Beenden während des Kopierens bricht das Verschieben ab; der alte Katalog
+  öffnet wieder. Größe und Löschen der alten Daten laufen auf dem Kurzläufer `lumen-dir-clean` (Pre-Flight F7);
+  der Hinweis erscheint nach dem ersten `Opened` mit `[storage] moved_from`, „Alte Daten löschen“ und „Schließen“
+  leeren `moved_from`/`moved_from_cache`. Zeigt eine alte Wurzel auf den aktuellen Ort, bietet Lumen nichts an.
+  `MovePlan.created_root` merkt den obersten beim Planen fehlenden Ordner, damit ein Abbruch auch angelegte
+  Vorfahren des Ziels wieder entfernt (nur wenn leer). `finish_move` holt bei einem Fehler schon geholte Einträge
+  in den Temp-Unterordner zurück. Zusätzliche Test-IDs `move-confirm-yes`/`move-confirm-no` und `move-close`
+  (Schließen bei Fehler und „bitte warten“).
+- **Fenster zwischen `finish_move` und dem Schreiben von `[storage] dir` (Task 5):** Ein Absturz dort oder ein
+  Fehler beim Schreiben der Einstellung lässt einen vollständigen Katalog im Ziel und den alten aktiv (bei einem
+  Schreibfehler öffnet der alte Katalog wieder, Meldung). Ein erneutes Verschieben dorthin lehnt die Prüfung als
+  „nicht leer“ ab. Kein Sondercode; das Fenster ist kurz. Kann Lumen nach dem Verschieben nicht neu starten
+  (kein Neustart-Weg), öffnet es den Katalog am neuen Ort ohne Neustart.

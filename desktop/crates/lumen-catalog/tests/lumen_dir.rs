@@ -291,3 +291,237 @@ fn nicht_beschreibbar() {
 fn nicht_beschreibbar() {
     eprintln!("SKIP nicht_beschreibbar (Windows)");
 }
+
+// ----- Verschieben (N11 Task 5) -----
+
+use std::sync::atomic::AtomicBool;
+
+use lumen_catalog::lumen_dir::{
+    __copy_and_verify_with, MOVE_TMP, MoveError, MoveHooks, MoveProgress, check_space,
+    copy_and_verify, delete_moved_parts, discard_move, finish_move, moved_parts_size, plan_move,
+    space_needed,
+};
+use lumen_catalog::{Catalog, CatalogEvent, CatalogPaths, OpenMode};
+use sha2::{Digest, Sha256};
+
+fn still() -> lumen_catalog::Notify {
+    std::sync::Arc::new(|| {})
+}
+
+/// Wartet auf `Opened` und liefert die `catalog_uuid`.
+fn oeffnen(paths: &CatalogPaths, mode: OpenMode) -> String {
+    let cat = Catalog::open_with_mode(paths.clone(), mode, still());
+    let ende = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        for ev in cat.poll() {
+            match ev {
+                CatalogEvent::Opened(info) => {
+                    cat.shutdown();
+                    return info.catalog_uuid;
+                }
+                CatalogEvent::OpenFailed(e) => panic!("Oeffnen gescheitert: {e}"),
+                _ => {}
+            }
+        }
+        assert!(std::time::Instant::now() < ende, "kein Oeffnen-Ergebnis");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+fn sha_datei(p: &Path) -> [u8; 32] {
+    Sha256::digest(std::fs::read(p).unwrap()).into()
+}
+
+/// Alle Dateien unter `p` (relativ, mit SHA-256), sortiert.
+fn baum(p: &Path) -> Vec<(String, [u8; 32])> {
+    let mut v: Vec<(String, [u8; 32])> = walkdir::WalkDir::new(p)
+        .into_iter()
+        .map(Result::unwrap)
+        .filter(|e| e.file_type().is_file())
+        .map(|e| {
+            (
+                e.path()
+                    .strip_prefix(p)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+                sha_datei(e.path()),
+            )
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+/// Echter Katalog (angelegt, geschlossen) plus je eine Datei in
+/// `backups/`, `sidecars/`, Cache.
+fn alter_ordner(t: &TempDir) -> (CatalogPaths, String) {
+    let paths = CatalogPaths {
+        data_dir: t.join("alt"),
+        cache_dir: t.join("alt-cache"),
+    };
+    let uuid = oeffnen(&paths, OpenMode::CreateIfMissing);
+    std::fs::create_dir_all(paths.backups()).unwrap();
+    std::fs::write(
+        paths.backups().join("catalog-v2-20261201-000000.sqlite"),
+        b"sicherung",
+    )
+    .unwrap();
+    std::fs::create_dir_all(paths.data_dir.join("sidecars")).unwrap();
+    std::fs::write(
+        paths.data_dir.join("sidecars/0123.lumen"),
+        b"lumenSidecar: 1",
+    )
+    .unwrap();
+    std::fs::create_dir_all(paths.thumbs_dir().join("ab/cd")).unwrap();
+    std::fs::write(paths.thumbs_dir().join("ab/cd/1-x-1600.jpg"), b"jpeg").unwrap();
+    if !paths.thumbs_db().exists() {
+        std::fs::write(paths.thumbs_db(), b"thumbs").unwrap();
+    }
+    (paths, uuid)
+}
+
+#[test]
+fn verschieben_erfolg() {
+    let t = TempDir::new("move-ok");
+    let (alt, uuid) = alter_ordner(&t);
+    let vorher_data = baum(&alt.data_dir);
+    let vorher_cache = baum(&alt.cache_dir);
+    let ziel = t.join("neu/Lumen");
+    let plan = plan_move(&alt, &ziel).unwrap();
+    assert!(plan.target_created);
+    assert!(
+        plan.files
+            .iter()
+            .all(|f| f.rel != Path::new("catalog.lock"))
+    );
+    assert_eq!(
+        plan.total_bytes,
+        plan.files.iter().map(|f| f.len).sum::<u64>()
+    );
+    let mut schritte = Vec::new();
+    copy_and_verify(&plan, &AtomicBool::new(false), &mut |p| schritte.push(p)).unwrap();
+    assert!(
+        schritte
+            .iter()
+            .any(|p| matches!(p, MoveProgress::Copying { .. }))
+    );
+    assert!(
+        schritte
+            .iter()
+            .any(|p| matches!(p, MoveProgress::Verifying { .. }))
+    );
+    finish_move(&plan).unwrap();
+    assert_eq!(
+        sha_datei(&ziel.join("catalog.sqlite")),
+        sha_datei(&alt.catalog())
+    );
+    assert!(ziel.join("cache/thumbs.sqlite").is_file());
+    assert!(ziel.join("cache/thumbs/ab/cd/1-x-1600.jpg").is_file());
+    assert!(
+        ziel.join("backups/catalog-v2-20261201-000000.sqlite")
+            .is_file()
+    );
+    assert!(ziel.join("sidecars/0123.lumen").is_file());
+    assert!(!ziel.join("catalog.lock").exists());
+    assert!(!ziel.join(MOVE_TMP).exists());
+    assert_eq!(baum(&alt.data_dir), vorher_data, "Quelle unveraendert");
+    assert_eq!(baum(&alt.cache_dir), vorher_cache, "Cache unveraendert");
+    let neu = CatalogPaths {
+        data_dir: ziel.clone(),
+        cache_dir: ziel.join("cache"),
+    };
+    assert_eq!(oeffnen(&neu, OpenMode::MustExist), uuid);
+}
+
+#[test]
+fn abbruch_mitten_im_kopieren() {
+    let t = TempDir::new("move-abbruch");
+    let (alt, _) = alter_ordner(&t);
+    let vorher = baum(&alt.data_dir);
+    let ziel = t.join("neu");
+    let plan = plan_move(&alt, &ziel).unwrap();
+    let hooks = MoveHooks {
+        cancel_after_files: Some(1),
+        flip_byte: None,
+    };
+    let r = __copy_and_verify_with(&plan, &AtomicBool::new(false), &mut |_| {}, &hooks);
+    assert_eq!(r, Err(MoveError::Cancelled));
+    assert!(ziel.exists(), "Kopie lag schon im Ziel");
+    discard_move(&plan);
+    assert!(!ziel.exists(), "Ziel wieder weg");
+    assert_eq!(baum(&alt.data_dir), vorher);
+    // Abbruch ueber die Flagge vor dem ersten Byte.
+    let r = copy_and_verify(&plan, &AtomicBool::new(true), &mut |_| {});
+    assert_eq!(r, Err(MoveError::Cancelled));
+    discard_move(&plan);
+    assert!(!ziel.exists());
+}
+
+#[test]
+fn pruefsummenfehler() {
+    let t = TempDir::new("move-sha");
+    let (alt, _) = alter_ordner(&t);
+    let ziel = t.join("neu");
+    std::fs::create_dir(&ziel).unwrap();
+    let plan = plan_move(&alt, &ziel).unwrap();
+    assert!(!plan.target_created);
+    let hooks = MoveHooks {
+        cancel_after_files: None,
+        flip_byte: Some(PathBuf::from("catalog.sqlite")),
+    };
+    let r = __copy_and_verify_with(&plan, &AtomicBool::new(false), &mut |_| {}, &hooks);
+    assert_eq!(
+        r,
+        Err(MoveError::Checksum {
+            rel: PathBuf::from("catalog.sqlite")
+        })
+    );
+    discard_move(&plan);
+    assert!(ziel.is_dir(), "vorhandener leerer Ordner bleibt");
+    assert!(eintraege(&ziel).is_empty(), "{:?}", eintraege(&ziel));
+}
+
+#[test]
+fn ziel_voll() {
+    assert_eq!(space_needed(1000), 1100);
+    assert_eq!(
+        check_space(1100, Some(1099)),
+        Err(MoveError::NoSpace {
+            need: 1100,
+            free: 1099
+        })
+    );
+    assert_eq!(check_space(1100, Some(1100)), Ok(()));
+    assert_eq!(check_space(1100, None), Ok(()));
+}
+
+#[test]
+fn alte_daten_loeschen_genau_die_teile() {
+    let t = TempDir::new("move-alt-weg");
+    let paths = CatalogPaths {
+        data_dir: t.join("alt"),
+        cache_dir: t.join("alt/cache"),
+    };
+    oeffnen(&paths, OpenMode::CreateIfMissing);
+    std::fs::create_dir_all(paths.backups()).unwrap();
+    std::fs::write(paths.backups().join("b.sqlite"), b"b").unwrap();
+    std::fs::create_dir_all(paths.data_dir.join("sidecars")).unwrap();
+    std::fs::write(paths.data_dir.join("sidecars/s.lumen"), b"s").unwrap();
+    std::fs::create_dir_all(paths.thumbs_dir().join("ab")).unwrap();
+    std::fs::write(paths.thumbs_dir().join("ab/x.jpg"), b"x").unwrap();
+    std::fs::write(paths.data_dir.join("catalog.sqlite-wal"), b"w").unwrap();
+    std::fs::write(paths.data_dir.join("settings.toml"), b"[storage]\n").unwrap();
+    std::fs::write(paths.data_dir.join("fremd.txt"), b"f").unwrap();
+    std::fs::write(paths.data_dir.join("catalog.lock"), b"").unwrap();
+    let groesse = moved_parts_size(&paths);
+    assert!(groesse > 0);
+    let geloescht = delete_moved_parts(&paths).unwrap();
+    assert_eq!(geloescht, groesse);
+    let mut rest = eintraege(&paths.data_dir);
+    rest.retain(|n| n != "cache");
+    assert_eq!(rest, ["fremd.txt", "settings.toml"]);
+    assert!(!paths.thumbs_db().exists());
+    assert!(!paths.thumbs_dir().exists());
+    assert_eq!(moved_parts_size(&paths), 0);
+}
