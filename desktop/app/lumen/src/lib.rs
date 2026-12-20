@@ -184,6 +184,7 @@ pub fn run(args: cli::Args, env: lifecycle::StartEnv) -> eframe::Result {
                 diag: env.diag,
                 catalog,
                 catalog_opener: Some(Box::new(opener)),
+                volumes: None,
                 reveal: Some(Arc::new(open_ui::SystemReveal)),
                 thumbs,
                 export: Some(export),

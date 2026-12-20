@@ -14,9 +14,101 @@
 //!   `eligible` (echte Einstellungsdatei, keine Diagnose): `AwaitFolder`
 //!   (erster Start, der Ordner-Schritt des Onboardings legt den Ort fest).
 //! - sonst `Open(CreateIfMissing)`.
+//!
+//! Ordnerwahl (Task 4): `FolderPurpose` sagt, wofuer ein Ordner gewaehlt
+//! wird; die Pruefung (`lumen_catalog::lumen_dir::check_target`) laeuft auf
+//! dem Kurzlaeufer `lumen-dir-check`, `refusal_text` macht aus einer
+//! Ablehnung den Text fuer die Oberflaeche.
+
+use std::path::{Path, PathBuf};
 
 use lumen_catalog::OpenMode;
-use lumen_sidecar::app_dirs::{RootSource, StorageRoots};
+use lumen_catalog::lumen_dir::{TargetOk, TargetRefusal};
+use lumen_sidecar::app_dirs::{CACHE_SUBDIR, RootSource, StorageRoots};
+
+use crate::strings;
+
+/// Wofuer ein Lumen-Ordner gewaehlt wird.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FolderPurpose {
+    /// Seite „Lumen-Ordner“ des Onboardings (erster Start, `AwaitFolder`).
+    Onboarding,
+    /// „Anderen Ordner wählen …“ auf der Seite „nicht erreichbar“.
+    Recover,
+    /// „Lumen-Ordner verschieben …“ (Task 5).
+    Move,
+}
+
+/// Stand einer Ordnerwahl: gewaehlter Ordner und Ergebnis der Pruefung.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FolderPick {
+    /// Gewaehlter Ordner (`None` = Vorschlag bzw. noch keiner).
+    pub chosen: Option<PathBuf>,
+    /// `lumen-dir-check` laeuft fuer `chosen`.
+    pub checking: bool,
+    /// Ergebnis der Pruefung von `chosen`.
+    pub ok: Option<TargetOk>,
+    /// Ablehnung als Text (`refusal_text`, oder Pfad nicht UTF-8).
+    pub error: Option<String>,
+}
+
+/// Text fuer eine Ablehnung der Ordnerpruefung (`ForeignCatalog` zeigt wie
+/// ein Ordner mit fremden Dateien „Bitte einen leeren Ordner wählen.“).
+pub fn refusal_text(r: &TargetRefusal) -> String {
+    match r {
+        TargetRefusal::NotEmpty | TargetRefusal::ForeignCatalog => {
+            strings::FOLDER_NOT_EMPTY.to_owned()
+        }
+        TargetRefusal::Card => strings::FOLDER_CARD.to_owned(),
+        TargetRefusal::Network => strings::FOLDER_NETWORK.to_owned(),
+        TargetRefusal::NotWritable(grund) => format!("{}{grund}", strings::FOLDER_NOT_WRITABLE),
+        TargetRefusal::InsideCurrent => strings::FOLDER_INSIDE_CURRENT.to_owned(),
+        TargetRefusal::NewerCatalog => strings::FOLDER_NEWER_CATALOG.to_owned(),
+    }
+}
+
+/// Wurzeln, wenn `dir` der Lumen-Ordner wird: Wurzeln aus der Umgebung
+/// bleiben (Env gewinnt), der Rest kommt aus `dir` wie aus `[storage] dir`.
+/// Ist `dir` der Datenordner einer Plattform-Wurzel (`current`), bleibt es
+/// bei der Plattform (keine Einstellung).
+pub fn roots_for_dir(current: Option<&StorageRoots>, dir: &Path) -> StorageRoots {
+    if let Some(c) = current
+        && c.data_source == RootSource::Platform
+        && c.cache_source == RootSource::Platform
+        && lumen_catalog::own_writes::same_key(&c.data_dir)
+            == lumen_catalog::own_writes::same_key(dir)
+    {
+        return c.clone();
+    }
+    let env_data = current.filter(|c| c.data_source == RootSource::Env);
+    let env_cache = current.filter(|c| c.cache_source == RootSource::Env);
+    StorageRoots {
+        data_dir: env_data.map_or_else(|| dir.to_path_buf(), |c| c.data_dir.clone()),
+        cache_dir: env_cache.map_or_else(|| dir.join(CACHE_SUBDIR), |c| c.cache_dir.clone()),
+        data_source: if env_data.is_some() {
+            RootSource::Env
+        } else {
+            RootSource::Setting
+        },
+        cache_source: if env_cache.is_some() {
+            RootSource::Env
+        } else {
+            RootSource::Setting
+        },
+    }
+}
+
+/// Wert fuer `[storage] dir` zu diesen Wurzeln: der Ordner, aus dem eine
+/// Wurzel per Einstellung kommt; `None` = keine (Plattform bzw. Umgebung).
+pub fn setting_dir(roots: &StorageRoots) -> Option<PathBuf> {
+    if roots.data_source == RootSource::Setting {
+        return Some(roots.data_dir.clone());
+    }
+    if roots.cache_source == RootSource::Setting {
+        return roots.cache_dir.parent().map(Path::to_path_buf);
+    }
+    None
+}
 
 /// Wie die App beim Start mit dem Katalog umgeht.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,7 +146,6 @@ pub fn start_mode(roots: &StorageRoots, eligible: bool) -> StartMode {
 
 #[cfg(test)]
 mod tests {
-    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use super::*;
@@ -137,6 +228,58 @@ mod tests {
         // ... Einstellungsordner da: anlegen.
         let r = wurzeln(&leer, Env, &mit.join("cache"), Setting);
         assert_eq!(start_mode(&r, true), ANLEGEN);
+    }
+
+    #[test]
+    fn wurzeln_fuer_ordner() {
+        use RootSource::{Env, Platform, Setting};
+        let plattform = wurzeln(
+            Path::new("/p/lumen"),
+            Platform,
+            Path::new("/c/lumen"),
+            Platform,
+        );
+        // Vorschlag gewaehlt: Plattform, keine Einstellung.
+        let r = roots_for_dir(Some(&plattform), Path::new("/p/lumen"));
+        assert_eq!(r, plattform);
+        assert_eq!(setting_dir(&r), None);
+        // Anderer Ordner: Einstellung, Cache darunter.
+        let r = roots_for_dir(Some(&plattform), Path::new("/d/Lumen"));
+        assert_eq!(
+            r,
+            wurzeln(
+                Path::new("/d/Lumen"),
+                Setting,
+                Path::new("/d/Lumen/cache"),
+                Setting
+            )
+        );
+        assert_eq!(setting_dir(&r), Some(PathBuf::from("/d/Lumen")));
+        // Cache aus der Umgebung bleibt.
+        let env = wurzeln(Path::new("/x"), Setting, Path::new("/e/c"), Env);
+        let r = roots_for_dir(Some(&env), Path::new("/d/Lumen"));
+        assert_eq!(
+            r,
+            wurzeln(Path::new("/d/Lumen"), Setting, Path::new("/e/c"), Env)
+        );
+        assert_eq!(setting_dir(&r), Some(PathBuf::from("/d/Lumen")));
+        // Daten aus der Umgebung: nur der Cache folgt dem Ordner.
+        let env = wurzeln(Path::new("/e/d"), Env, Path::new("/x/cache"), Setting);
+        let r = roots_for_dir(Some(&env), Path::new("/d/Lumen"));
+        assert_eq!(setting_dir(&r), Some(PathBuf::from("/d/Lumen")));
+        assert_eq!(r.data_dir, PathBuf::from("/e/d"));
+    }
+
+    #[test]
+    fn ablehnungstexte() {
+        assert_eq!(
+            refusal_text(&TargetRefusal::ForeignCatalog),
+            strings::FOLDER_NOT_EMPTY
+        );
+        assert_eq!(
+            refusal_text(&TargetRefusal::NotWritable("Zugriff verweigert".into())),
+            "In diesen Ordner kann Lumen nicht schreiben: Zugriff verweigert"
+        );
     }
 
     #[test]

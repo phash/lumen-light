@@ -112,6 +112,9 @@ enum ErrSource {
 /// Stand des Katalogs aus Sicht der App.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CatalogPhase {
+    /// Erster Start (N11, `AwaitFolder`): noch kein Katalog, bis der
+    /// Lumen-Ordner feststeht; Platzhalter statt Fehlerseite.
+    AwaitFolder,
     /// Bis `Opened`/`OpenFailed` (auch nach `restore_backup`/`recreate`).
     Loading,
     Open,
@@ -380,6 +383,12 @@ impl<T> LibraryState<T> {
     pub fn set_loading(&mut self) {
         self.phase = CatalogPhase::Loading;
         self.reset_catalog_state();
+    }
+
+    /// Start ohne Katalog (N11, `AwaitFolder`): Platzhalter, bis die App den
+    /// Katalog im festgelegten Lumen-Ordner oeffnet (dann `set_loading`).
+    pub fn set_await_folder(&mut self) {
+        self.phase = CatalogPhase::AwaitFolder;
     }
 
     fn reset_catalog_state(&mut self) {

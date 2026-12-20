@@ -77,6 +77,15 @@ fn wurzeln_einstellung(dir: &Path) -> StorageRoots {
 /// App mit `FakeCatalog`, `FakeCatalogOpener` und Wurzeln aus der
 /// Einstellung (N11, Start mit `MustExist`).
 fn app_mit_opener(dir: &Path) -> (T, FakeCatalogOpener) {
+    app_mit_opener_und(dir, |_| {})
+}
+
+/// Wie `app_mit_opener`, `f` aendert die Abhaengigkeiten vor dem Start.
+fn app_mit_opener_und(
+    dir: &Path,
+    f: impl FnOnce(&mut AppDeps<FakeRenderer>) + 'static,
+) -> (T, FakeCatalogOpener) {
+    let mut f = Some(f);
     let uhr = Arc::new(FakeClock::new(1_000));
     let fake = FakeCatalog::new();
     let opener = FakeCatalogOpener::new(fake.clone());
@@ -91,6 +100,9 @@ fn app_mit_opener(dir: &Path) -> (T, FakeCatalogOpener) {
             deps.catalog = port.take();
             deps.catalog_opener = op.take();
             deps.roots = Some(roots.clone());
+            if let Some(f) = f.take() {
+                f(&mut deps);
+            }
             LumenApp::new(cc, deps)
         });
     let mut t = T { h, fake };
@@ -156,6 +168,12 @@ impl T {
 
     fn gibt(&self, id: &str) -> bool {
         query_by_test_id(&self.h, id).is_some()
+    }
+
+    /// Gibt es einen Knoten mit genau diesem Namen?
+    fn hat_text(&self, t: &str) -> bool {
+        use egui_kittest::kittest::Queryable as _;
+        self.h.query_all_by_label(t).next().is_some()
     }
 
     fn text(&self, id: &str) -> String {
@@ -392,6 +410,117 @@ fn erneut_versuchen_oeffnet_neu() {
     assert_eq!(t.text(ids::LIBRARY_HEADING), strings::LIBRARY_HEADING);
     // `Opened` gibt den Datenordner frei (Pre-Flight F1).
     assert_eq!(t.app().__data_dir(), Some(dir.as_path()));
+}
+
+/// Ordnerdialog mit eingelegten Antworten (sonst „abgebrochen“).
+#[derive(Clone, Default)]
+struct OrdnerDialog(Arc<std::sync::Mutex<std::collections::VecDeque<PathBuf>>>);
+
+impl lumen::app::FileDialogPort for OrdnerDialog {
+    fn pick(&self, _start: Option<PathBuf>) -> Result<Option<PathBuf>, lumen::app::DialogMissing> {
+        Ok(None)
+    }
+    fn pick_folder(
+        &self,
+        _start: Option<PathBuf>,
+    ) -> Result<Option<PathBuf>, lumen::app::DialogMissing> {
+        Ok(self.0.lock().unwrap().pop_front())
+    }
+}
+
+/// 100-Byte-Kopf eines Lumen-Katalogs (`application_id` „LUMN“).
+fn lumen_katalog(dir: &Path) {
+    let mut kopf = [0u8; 100];
+    kopf[..16].copy_from_slice(b"SQLite format 3\0");
+    kopf[60..64].copy_from_slice(&1u32.to_be_bytes());
+    kopf[68..72].copy_from_slice(&lumen_catalog::db::APPLICATION_ID.to_be_bytes());
+    std::fs::write(dir.join("catalog.sqlite"), kopf).unwrap();
+}
+
+/// Seite „nicht erreichbar“, „Anderen Ordner wählen …“ (N11 Task 4):
+/// (a) Ordner mit Lumen-Katalog wird ohne Anlegen geoeffnet, Einstellung
+/// geschrieben; (b) leerer Ordner erst nach der Rueckfrage, Nein fuehrt
+/// zurueck, Ja legt an; (c) Ordner mit fremden Dateien wird abgelehnt.
+#[test]
+fn anderer_ordner_auf_fehlerseite() {
+    let d = TempDir::new("missing-anders");
+    let basis = std::fs::canonicalize(d.path()).unwrap();
+    let weg = basis.join("weg");
+    let alt = basis.join("alt");
+    std::fs::create_dir_all(&alt).unwrap();
+    lumen_katalog(&alt);
+    let leer = basis.join("leer");
+    std::fs::create_dir_all(&leer).unwrap();
+    let voll = basis.join("voll");
+    std::fs::create_dir_all(&voll).unwrap();
+    std::fs::write(voll.join("x.txt"), b"x").unwrap();
+    let dialog = OrdnerDialog::default();
+    let dl = dialog.clone();
+    let (mut t, opener) = app_mit_opener_und(&weg, move |deps| {
+        deps.file_dialog = Some(Box::new(dl));
+        deps.volumes = Some(Box::new(lumen_catalog::volumes::FakeVolumes::new(vec![
+            lumen_catalog::VolumeInfo {
+                identity: "path:/".into(),
+                kind: lumen_catalog::VolumeKind::Fixed,
+                is_card: false,
+                case_insensitive: false,
+                label: None,
+                mount_path: PathBuf::from("/"),
+            },
+        ])));
+    });
+    let waehle = |t: &mut T, p: &Path| {
+        dialog.0.lock().unwrap().push_back(p.to_path_buf());
+        t.klick_id(ids::CATALOG_MISSING_CHOOSE);
+    };
+
+    // (c) fremde Dateien: Ablehnung auf der Seite, kein Oeffnen.
+    t.ereignis(fehlt(&weg.display().to_string()));
+    waehle(&mut t, &voll);
+    t.warte("Ablehnung", |a| a.__folder_pick().error.is_some());
+    t.step();
+    assert_eq!(t.text(ids::LIBRARY_ERROR), strings::FOLDER_NOT_EMPTY);
+    assert!(t.gibt(ids::CATALOG_MISSING));
+    assert!(opener.calls().is_empty());
+
+    // (b) leerer Ordner: Rueckfrage; Nein = zurueck zur Seite.
+    waehle(&mut t, &leer);
+    t.warte("Rueckfrage", |a| a.__new_catalog_asked());
+    t.step();
+    assert!(t.hat_text("Neuen, leeren Katalog anlegen?"));
+    assert_eq!(
+        strings::FOLDER_NEW_CATALOG,
+        "Neuen, leeren Katalog anlegen?"
+    );
+    t.klick_id(ids::CATALOG_NEW_CANCEL);
+    assert!(!t.app().__new_catalog_asked());
+    assert!(t.gibt(ids::CATALOG_MISSING));
+    assert!(!t.gibt(ids::LIBRARY_ERROR));
+    assert!(opener.calls().is_empty());
+    assert_eq!(t.app().settings.storage.dir, None);
+    // ... Ja = anlegen, Einstellung geschrieben.
+    waehle(&mut t, &leer);
+    t.warte("Rueckfrage", |a| a.__new_catalog_asked());
+    t.step();
+    t.klick_id(ids::CATALOG_NEW_CONFIRM);
+    assert_eq!(
+        opener.calls(),
+        vec![(leer.clone(), OpenMode::CreateIfMissing)]
+    );
+    assert_eq!(t.app().settings.storage.dir, Some(leer.clone()));
+    assert!(t.gibt(ids::LIBRARY_LOADING));
+
+    // (a) Ordner mit Lumen-Katalog: ohne Rueckfrage, ohne Anlegen.
+    t.ereignis(fehlt(&leer.display().to_string()));
+    waehle(&mut t, &alt);
+    t.warte("geoeffnet", |_| opener.calls().len() == 2);
+    t.step();
+    assert_eq!(opener.calls()[1], (alt.clone(), OpenMode::MustExist));
+    assert_eq!(t.app().settings.storage.dir, Some(alt.clone()));
+    assert!(!t.app().__new_catalog_asked());
+    // `Opened` gibt den neuen Datenordner frei (Pre-Flight F1).
+    t.ereignis(geoeffnet());
+    assert_eq!(t.app().__data_dir(), Some(alt.as_path()));
 }
 
 #[test]

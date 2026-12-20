@@ -178,6 +178,43 @@ enum Header {
     },
 }
 
+/// Was in einer `catalog.sqlite` steht, ohne sie zu oeffnen (N11, Ordner-
+/// pruefung): nur der 100-Byte-Kopf, verglichen mit `KNOWN_VERSION`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CatalogProbe {
+    /// Datei gibt es nicht.
+    Missing,
+    /// Lumen-Katalog, gleich alt oder aelter (wird beim Oeffnen migriert).
+    Lumen { user_version: u32 },
+    /// Lumen-Katalog einer neueren Version.
+    Newer { found: u32 },
+    /// Keine Lumen-Datei (andere `application_id`, kein SQLite, leer oder
+    /// nicht lesbar).
+    Foreign,
+}
+
+/// Kopf von `path` lesen und einordnen (siehe `CatalogProbe`).
+pub fn probe_catalog(path: &Path) -> CatalogProbe {
+    match read_header(path) {
+        Ok(Header::Missing) => CatalogProbe::Missing,
+        Ok(Header::Sqlite {
+            user_version,
+            application_id,
+        }) if application_id == APPLICATION_ID => {
+            if user_version > KNOWN_VERSION {
+                CatalogProbe::Newer {
+                    found: user_version,
+                }
+            } else {
+                CatalogProbe::Lumen { user_version }
+            }
+        }
+        Ok(Header::Empty | Header::NotSqlite | Header::Sqlite { .. }) | Err(_) => {
+            CatalogProbe::Foreign
+        }
+    }
+}
+
 fn read_header(path: &Path) -> Result<Header, OpenError> {
     let mut f = match File::open(path) {
         Ok(f) => f,

@@ -42,6 +42,7 @@ pub mod hooks;
 pub mod ids;
 mod import;
 pub mod jobs;
+pub mod lumen_dir;
 pub mod own_writes;
 pub mod pending;
 pub mod presets;

@@ -87,6 +87,9 @@ pub struct Aufbau {
     /// Vor `LumenApp::new` auf die Abhaengigkeiten angewandt (Dialog,
     /// Dateimanager; Task 15).
     pub deps: DepsHook,
+    /// N11: die App startet ohne Katalog (`deps.catalog = None` im Haken,
+    /// z. B. `AwaitFolder`); kein `Opened`, keine Abfrage beantworten.
+    pub ohne_katalog: bool,
 }
 
 impl Default for Aufbau {
@@ -98,6 +101,7 @@ impl Default for Aufbau {
             zeilen: HashMap::new(),
             thumbs: None,
             deps: Box::new(|_| {}),
+            ohne_katalog: false,
         }
     }
 }
@@ -168,6 +172,10 @@ pub fn bibliothek_ids(ids: Vec<ImageId>, a: Aufbau) -> L {
     l.h.step();
     let f = a.einstellungen;
     l.app().update_settings(f);
+    if a.ohne_katalog {
+        l.laufen(2);
+        return l;
+    }
     l.fake.push(geoeffnet());
     l.step();
     l.antworte_query(ids);

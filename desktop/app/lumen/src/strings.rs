@@ -412,6 +412,8 @@ ui_strings! {
     DIALOG_TITLE = "Bild öffnen";
     /// Ordnerwahl „Ordner hinzufügen …“ (N6 Task 15).
     DIALOG_FOLDER_TITLE = "Ordner zum Katalog hinzufügen";
+    /// Ordnerwahl „Lumen-Ordner“ (N11: Onboarding, Wiederherstellen).
+    DIALOG_LUMEN_FOLDER_TITLE = "Lumen-Ordner wählen";
     DIALOG_FILTER_IMAGES = "Bilder";
     DIALOG_FILTER_ALL = "Alle Dateien";
 
@@ -450,6 +452,31 @@ ui_strings! {
     ONBOARDING_TITLE = "Willkommen bei Lumen";
     ONBOARDING_PAGE_PREFIX = "Seite ";
     ONBOARDING_PAGE_OF = " von ";
+    // N11: Seite „Lumen-Ordner“ (nur beim ersten Start ohne Katalog).
+    ONBOARDING_P0_HEADING = "Lumen-Ordner";
+    ONBOARDING_P0_HINT = "Hier liegen Katalog und Vorschaubilder. Wählen Sie eine lokale Platte; \
+        Netzlaufwerke und Sync-Ordner (OneDrive, Dropbox) eignen sich nicht.";
+    FOLDER_CHOOSE = "Anderen Ordner wählen …";
+    /// Waehrend `lumen-dir-check` laeuft.
+    FOLDER_CHECKING = "Ordner wird geprüft …";
+    FOLDER_NOT_EMPTY = "Bitte einen leeren Ordner wählen.";
+    FOLDER_ADOPT = "Vorhandenen Lumen-Katalog verwenden?";
+    /// „Weiter“ auf der Ordnerseite, solange die Frage `FOLDER_ADOPT` steht.
+    FOLDER_ADOPT_YES = "Ja, verwenden";
+    FOLDER_REMOVABLE_HINT = "Lumen braucht diese Platte bei jedem Start.";
+    FOLDER_NEW_CATALOG = "Neuen, leeren Katalog anlegen?";
+    FOLDER_NEW_CATALOG_YES = "Anlegen";
+    FOLDER_NEW_CATALOG_NO = "Abbrechen";
+    // Ablehnungen der Ordnerpruefung (Claude-Entscheidung).
+    FOLDER_CARD = "Speicherkarten eignen sich nicht als Lumen-Ordner.";
+    FOLDER_NETWORK = "Netzlaufwerke eignen sich nicht als Lumen-Ordner.";
+    /// Danach der Grund vom Betriebssystem.
+    FOLDER_NOT_WRITABLE = "In diesen Ordner kann Lumen nicht schreiben: ";
+    FOLDER_INSIDE_CURRENT = "Der Ordner liegt im aktuellen Lumen-Ordner.";
+    FOLDER_NEWER_CATALOG = "Der Katalog in diesem Ordner stammt von einer neueren Lumen-Version.";
+    /// Pfad ist kein gueltiges UTF-8: `settings.toml` koennte ihn nicht
+    /// speichern (Claude-Entscheidung).
+    FOLDER_NOT_UTF8 = "Diesen Pfad kann Lumen sich nicht merken. Bitte einen Ordner ohne ungewöhnliche Zeichen im Namen wählen.";
     ONBOARDING_P1_HEADING = "Willkommen";
     ONBOARDING_P1_WHAT = "Lumen entwickelt RAW-Fotos. Deine Originale bleiben unverändert: Bearbeitungen \
         liegen im Katalog und in .lumen-Begleitdateien neben dem Foto.";
@@ -503,6 +530,8 @@ ui_strings! {
     CATALOG_MISSING_HINT = "Ist die Platte angeschlossen?";
     CATALOG_MISSING_RETRY = "Erneut versuchen";
     CATALOG_MISSING_CHOOSE = "Anderen Ordner wählen …";
+    /// Platzhalter der Bibliothek, bis der Lumen-Ordner feststeht (N11).
+    CATALOG_AWAIT_FOLDER = "Der Katalog wird geöffnet, sobald der Lumen-Ordner feststeht.";
 
     // ----- Meta-Steuerung der Bibliothek (N6 Task 13, `MetaControls.tsx`) -----
     /// Gruppe der Sterne.

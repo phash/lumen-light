@@ -137,6 +137,12 @@ test_ids! {
     ONBOARDING_ADD_FOLDER = "onboarding-add-folder";
     ONBOARDING_UPDATE_CHECK = "onboarding-update-check";
     ONBOARDING_CATALOG_PATH = "onboarding-catalog-path";
+    /// Seite „Lumen-Ordner“ (N11, Desktop-neu): Pfad, „Anderen Ordner wählen …“,
+    /// Ablehnung, Frage „Vorhandenen Lumen-Katalog verwenden?“.
+    ONBOARDING_FOLDER_PATH = "onboarding-folder-path";
+    ONBOARDING_FOLDER_CHOOSE = "onboarding-folder-choose";
+    ONBOARDING_FOLDER_ERROR = "onboarding-folder-error";
+    ONBOARDING_FOLDER_ADOPT = "onboarding-folder-adopt";
     /// Dialog „Bearbeitung von … konnte nicht gespeichert werden.“ beim Beenden.
     QUIT_DIALOG = "quit-dialog";
     /// Knopf „Trotzdem beenden“.
@@ -211,6 +217,11 @@ test_ids! {
     CATALOG_MISSING = "catalog-missing";
     CATALOG_MISSING_RETRY = "catalog-missing-retry";
     CATALOG_MISSING_CHOOSE = "catalog-missing-choose";
+    /// Rueckfrage „Neuen, leeren Katalog anlegen?“ (N11): Anlegen, Abbrechen.
+    CATALOG_NEW_CONFIRM = "catalog-new-confirm";
+    CATALOG_NEW_CANCEL = "catalog-new-cancel";
+    /// Platzhalter der Bibliothek, bis der Lumen-Ordner feststeht (N11).
+    CATALOG_AWAIT_FOLDER = "catalog-await-folder";
     MENU_LIBRARY = "editor-menu-bibliothek";
     // Filterleiste (`FilterBar.tsx`, Web-IDs; `library-tile-size` Desktop-neu).
     LIBRARY_FILTER_BAR = "library-filter-bar";

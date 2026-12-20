@@ -297,3 +297,18 @@ Dasselbe Muster in `export_ui.rs` (`wartender_export_im_editor_sichtbar`) und
 - Kalibrierung: Manuel markiert einmal etwa 20–40 eigene Bilder als scharf/unscharf (oder bestätigt,
   dass der Korpus reicht).
 - Abnahme von Hand auf Windows: UAC-Rückfrage, „Lumen starten“, Wahl des Lumen-Ordners auf `D:`.
+
+## Nachtrag „Umsetzung“
+
+- **Kartenwurzeln der Ordnerprüfung (Pre-Flight F5, Task 4):** Onboarding und „Anderen Ordner wählen …“
+  auf der Seite „nicht erreichbar“ haben noch keinen Katalog. Der Kurzläufer `lumen-dir-check` bestimmt
+  die Kartenwurzeln dort selbst mit derselben Logik wie der Katalog
+  (`card::guard_roots(card_roots_override(LUMEN_CARD_ROOTS), cards_from_volumes(vols), vols)`). Für das
+  Verschieben (Task 5) kommen sie aus dem offenen Katalog.
+- **Ordnerseite (Task 4):** Steht nach der Prüfung die Frage „Vorhandenen Lumen-Katalog verwenden?“,
+  heißt „Weiter“ „Ja, verwenden“; „Anderen Ordner wählen …“ ist das Nein. Nach „Weiter“ steht der Ordner
+  fest, „Zurück“ führt nicht mehr auf die Ordnerseite. Ein Pfad, den `settings.toml` nicht speichern kann
+  (kein UTF-8), wird mit eigener Meldung abgelehnt.
+- **Rückfrage „Neuen, leeren Katalog anlegen?“ (Task 4):** Dialog mit „Anlegen“/„Abbrechen“
+  (Test-IDs `catalog-new-confirm`/`catalog-new-cancel`); eine Ablehnung des gewählten Ordners steht als
+  `library-error` auf der Seite „nicht erreichbar“.

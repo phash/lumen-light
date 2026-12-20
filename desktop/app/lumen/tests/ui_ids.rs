@@ -99,6 +99,11 @@ const ONBOARDING: &[&str] = &[
     ids::ONBOARDING_ADD_FOLDER,
     ids::ONBOARDING_UPDATE_CHECK,
     ids::ONBOARDING_CATALOG_PATH,
+    // N11: Seite „Lumen-Ordner“.
+    ids::ONBOARDING_FOLDER_PATH,
+    ids::ONBOARDING_FOLDER_CHOOSE,
+    ids::ONBOARDING_FOLDER_ERROR,
+    ids::ONBOARDING_FOLDER_ADOPT,
 ];
 
 const DIALOGE: &[&str] = &[
@@ -237,6 +242,9 @@ const KATALOG_SEITEN: &[&str] = &[
     ids::CATALOG_MISSING,
     ids::CATALOG_MISSING_RETRY,
     ids::CATALOG_MISSING_CHOOSE,
+    ids::CATALOG_NEW_CONFIRM,
+    ids::CATALOG_NEW_CANCEL,
+    ids::CATALOG_AWAIT_FOLDER,
 ];
 /// N6 Bibliothek und Editor (Task 16): Hinweis der Bibliothek (offline,
 /// Datei fehlt), Banner fuer lose Dateien mit Aufnahme-Knopf
@@ -1048,20 +1056,111 @@ fn ids_dialoge() {
     }
 }
 
+/// Ordnerdialog mit eingelegten Antworten (N11, sonst „abgebrochen“).
+#[derive(Clone, Default)]
+struct LumenOrdnerDialog(Arc<Mutex<std::collections::VecDeque<std::path::PathBuf>>>);
+
+impl lumen::app::FileDialogPort for LumenOrdnerDialog {
+    fn pick(
+        &self,
+        _start: Option<std::path::PathBuf>,
+    ) -> Result<Option<std::path::PathBuf>, lumen::app::DialogMissing> {
+        Ok(None)
+    }
+    fn pick_folder(
+        &self,
+        _start: Option<std::path::PathBuf>,
+    ) -> Result<Option<std::path::PathBuf>, lumen::app::DialogMissing> {
+        Ok(self.0.lock().unwrap().pop_front())
+    }
+}
+
+fn fest_volumes() -> Box<dyn lumen_catalog::VolumeSource> {
+    Box::new(lumen_catalog::volumes::FakeVolumes::new(vec![
+        lumen_catalog::VolumeInfo {
+            identity: "path:/".into(),
+            kind: lumen_catalog::VolumeKind::Fixed,
+            is_card: false,
+            case_insensitive: false,
+            label: None,
+            mount_path: "/".into(),
+        },
+    ]))
+}
+
+/// Kopf eines Lumen-Katalogs (`application_id` „LUMN“).
+fn lumen_katalog(dir: &Path) {
+    let mut kopf = [0u8; 100];
+    kopf[..16].copy_from_slice(b"SQLite format 3\0");
+    kopf[60..64].copy_from_slice(&1u32.to_be_bytes());
+    kopf[68..72].copy_from_slice(&lumen_catalog::db::APPLICATION_ID.to_be_bytes());
+    std::fs::write(dir.join("catalog.sqlite"), kopf).unwrap();
+}
+
+impl T {
+    fn warte_id(&mut self, id: &str) {
+        let bis = Instant::now() + Duration::from_secs(60);
+        while common::query_by_test_id(&self.h, id).is_none() {
+            assert!(Instant::now() < bis, "Zeit abgelaufen: {id}");
+            std::thread::sleep(Duration::from_millis(5));
+            self.h.step();
+        }
+    }
+}
+
+/// N10 + N11: vier Seiten (Ordnerseite beim Start ohne Katalog).
 #[test]
 fn ids_onboarding() {
     let dir = TempDir::new("ids-onboarding");
-    let datei = dir.join("settings.toml");
-    let mut t = app_mit(|deps, _| deps.settings_path = Some(datei));
+    let basis = std::fs::canonicalize(dir.path()).unwrap();
+    let datei = basis.join("settings.toml");
+    let voll = basis.join("voll");
+    std::fs::create_dir_all(&voll).unwrap();
+    std::fs::write(voll.join("x"), b"x").unwrap();
+    let alt = basis.join("alt");
+    std::fs::create_dir_all(&alt).unwrap();
+    lumen_katalog(&alt);
+    let dialog = LumenOrdnerDialog::default();
+    dialog.0.lock().unwrap().extend([voll, alt]);
+    let opener =
+        common::fake_catalog::FakeCatalogOpener::new(common::fake_catalog::FakeCatalog::new());
+    let o = opener.clone();
+    let mut t = app_mit(|deps, _| {
+        deps.settings_path = Some(datei);
+        deps.catalog_opener = Some(o.boxed());
+        deps.roots = Some(lumen_sidecar::app_dirs::StorageRoots {
+            data_dir: basis.join("plattform"),
+            cache_dir: basis.join("plattform-cache"),
+            data_source: lumen_sidecar::app_dirs::RootSource::Platform,
+            cache_source: lumen_sidecar::app_dirs::RootSource::Platform,
+        });
+        deps.file_dialog = Some(Box::new(dialog));
+        deps.volumes = Some(fest_volumes());
+    });
     t.step();
     t.step();
-    // Seite 1 und 2: Weiter, Ueberspringen, Pfad bzw. Ordner-Knopf.
+    // Seite 1: Ordner, Platzhalter der Bibliothek dahinter.
     t.pruefe(&[
         ids::ONBOARDING_DIALOG,
         ids::ONBOARDING_NEXT,
         ids::ONBOARDING_SKIP,
-        ids::ONBOARDING_CATALOG_PATH,
+        ids::ONBOARDING_FOLDER_PATH,
+        ids::ONBOARDING_FOLDER_CHOOSE,
+        ids::CATALOG_AWAIT_FOLDER,
     ]);
+    by_test_id(&t.h, ids::ONBOARDING_FOLDER_CHOOSE).click();
+    t.warte_id(ids::ONBOARDING_FOLDER_ERROR);
+    t.pruefe(&[ids::ONBOARDING_FOLDER_ERROR]);
+    by_test_id(&t.h, ids::ONBOARDING_FOLDER_CHOOSE).click();
+    t.warte_id(ids::ONBOARDING_FOLDER_ADOPT);
+    t.pruefe(&[ids::ONBOARDING_FOLDER_ADOPT]);
+    by_test_id(&t.h, ids::ONBOARDING_NEXT).click();
+    for _ in 0..6 {
+        t.step();
+    }
+    assert_eq!(opener.calls().len(), 1);
+    // Seite 2 bis 4 wie in N10.
+    t.pruefe(&[ids::ONBOARDING_CATALOG_PATH]);
     by_test_id(&t.h, ids::ONBOARDING_NEXT).click();
     for _ in 0..6 {
         t.step();
@@ -1072,6 +1171,40 @@ fn ids_onboarding() {
         t.step();
     }
     t.pruefe(&[ids::ONBOARDING_FINISH, ids::ONBOARDING_UPDATE_CHECK]);
+}
+
+/// N11: Rueckfrage „Neuen, leeren Katalog anlegen?“ nach „Anderen Ordner
+/// wählen …“ auf der Seite „nicht erreichbar“.
+#[test]
+fn ids_katalog_neu_rueckfrage() {
+    use lumen_catalog::{CatalogEvent, OpenError};
+    let dir = TempDir::new("ids-katalog-neu");
+    let basis = std::fs::canonicalize(dir.path()).unwrap();
+    let dialog = LumenOrdnerDialog::default();
+    dialog.0.lock().unwrap().push_back(basis.join("neu"));
+    let fake = common::fake_catalog::FakeCatalog::new();
+    let opener = common::fake_catalog::FakeCatalogOpener::new(fake.clone());
+    let port = std::cell::RefCell::new(Some(fake.port()));
+    let mut t = app_mit(|deps, _| {
+        deps.catalog = port.borrow_mut().take();
+        deps.catalog_opener = Some(opener.boxed());
+        deps.roots = Some(lumen_sidecar::app_dirs::StorageRoots {
+            data_dir: basis.join("weg"),
+            cache_dir: basis.join("weg/cache"),
+            data_source: lumen_sidecar::app_dirs::RootSource::Setting,
+            cache_source: lumen_sidecar::app_dirs::RootSource::Setting,
+        });
+        deps.file_dialog = Some(Box::new(dialog));
+        deps.volumes = Some(fest_volumes());
+    });
+    fake.push(CatalogEvent::OpenFailed(OpenError::Missing {
+        dir: basis.join("weg"),
+    }));
+    t.step();
+    t.step();
+    by_test_id(&t.h, ids::CATALOG_MISSING_CHOOSE).click();
+    t.warte_id(ids::CATALOG_NEW_CONFIRM);
+    t.pruefe(&[ids::CATALOG_NEW_CONFIRM, ids::CATALOG_NEW_CANCEL]);
 }
 
 /// App mit `FakeCatalog` (N6): Bibliothek als Startansicht.

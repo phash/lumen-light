@@ -457,6 +457,7 @@ fn messen(diag: &LibraryDiag, main_start: Instant) -> Result<LibraryDiagJson, St
         diag: None,
         catalog: Some(Box::new(catalog) as Box<dyn CatalogPort>),
         catalog_opener: None,
+        volumes: None,
         reveal: None,
         thumbs: Some(thumbs),
         export: None,
