@@ -7,8 +7,8 @@ SQLite-Katalog und speichert den Bearbeitungsstand in Begleitdateien `.lumen` ne
 Look und Logik bleiben gleich wie im Web-Editor: der TypeScript-Code ist das Orakel, die WebGL-Goldens
 die Look-Referenz.
 
-- **Stand:** 2026-12-19
-- **Branch:** `feat/n9-marketplace` (umgesetzt: N0 Spike bis N9 Marketplace; N10 offen)
+- **Stand:** 2026-12-21
+- **Branch:** `feat/n11` (umgesetzt: N0 Spike bis N11 Workflow; N10 auf `main` (#94), N11 nicht gemergt, Publish offen)
 - **Verantwortlich:** Manuel
 - **Web-Pendant:** [arc42 — Lumen · light](../README.md) (Web-App: FastAPI, React, WebGL2)
 - **Spiegelung:** Diese Doku wird im MRD-Projekt „Lumen Desktop“ gespiegelt. Maßgeblich ist die
@@ -23,10 +23,10 @@ die Look-Referenz.
 | 3 | [Kontextabgrenzung](03-kontextabgrenzung.md) | Fachlicher und technischer Kontext, gemeinsame Formate mit der Web-App |
 | 4 | [Lösungsstrategie](04-loesungsstrategie.md) | Kernentscheidungen, Zerlegung in Crates, Technologieauswahl |
 | 5 | [Bausteinsicht](05-bausteinsicht.md) | Whitebox Gesamtsystem, Crates, App-Module |
-| 6 | [Laufzeitsicht](06-laufzeitsicht.md) | Öffnen, Regler ziehen, Import, Kamera-Import, Lupe, Batch-Apply, Export, Autosave, Start, Geräteverlust |
+| 6 | [Laufzeitsicht](06-laufzeitsicht.md) | Öffnen, Regler ziehen, Import, Kamera-Import, Lupe, Batch-Apply, Export, Autosave, Start, Geräteverlust, Lumen-Ordner, Schärfe prüfen |
 | 7 | [Verteilungssicht](07-verteilungssicht.md) | Nutzerrechner, Ordner und Dateien, Build- und Testumgebung |
 | 8 | [Querschnittliche Konzepte](08-querschnittliche-konzepte.md) | Threads, Fehlerbehandlung, Datensicherheit, GPU/CPU-Speicher, Barrierefreiheit, Tests, Persistenz, Plugins, Lizenzen |
-| 9 | [Architekturentscheidungen](09-architekturentscheidungen.md) | ADR-01 bis ADR-26 |
+| 9 | [Architekturentscheidungen](09-architekturentscheidungen.md) | ADR-01 bis ADR-29 |
 | 10 | [Qualitätsanforderungen](10-qualitaetsanforderungen.md) | Qualitätsbaum, Messprofile, Leistungsgates, Szenarien |
 | 11 | [Risiken und technische Schulden](11-risiken-technische-schulden.md) | Leistungsrisiken, offene Messungen und Abnahmen, Schulden |
 | 12 | [Glossar](12-glossar.md) | Begriffe aus Bild, Katalog, Lupe, Architektur und Qualitätssicherung |

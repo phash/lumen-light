@@ -94,7 +94,7 @@ einem sauberen Commit auf `origin/main` und legt sie mit `releases.json`, `SHA25
 |---|---|---|---|
 | AppImage | `Lumen-<v>-x86_64.AppImage` | `release-linux.sh` im Container `ubuntu:22.04` (Digest gepinnt, `desktop/packaging/linux/Dockerfile`), Cargo-Ziel im Volume `lumen-release-target` | Statische Typ-2-Laufzeit (kein `libfuse2`), gebündelt nur `libgomp.so.1`, `AppRun` setzt nur `LD_LIBRARY_PATH` |
 | `.deb` | `lumen_<v>_amd64.deb` | dasselbe Binary | `/usr/bin/lumen`, `.desktop`, hicolor-Icons, Lizenzen unter `/usr/share/doc/lumen/`; keine Maintainer-Skripte. `Depends` aus `dpkg-shlibdeps` plus `libvulkan1`, `libxkbcommon0` (per `dlopen` geladen); `Recommends: xdg-desktop-portal \| zenity, xdg-utils` |
-| NSIS-Setup | `Lumen-<v>-setup.exe` | `release-windows.sh`: `cargo-xwin` mit Control Flow Guard, Ziel `~/work/lumen-release-target-win`, `makensis` | Installation pro Benutzer ohne Adminrechte nach `%LOCALAPPDATA%\Programs\Lumen`, HKCU-Uninstall-Eintrag, `/S` und `/D=`. Neben `lumen.exe` liegen `libomp.dll` und app-lokal `vcruntime140.dll`, `vcruntime140_1.dll`, `msvcp140.dll` |
+| NSIS-Setup | `Lumen-<v>-setup.exe` | `release-windows.sh`: `cargo-xwin` mit Control Flow Guard, Ziel `~/work/lumen-release-target-win`, `makensis` | Seit N11 zwei Installationsarten (siehe unten). Schalter `/S`, `/AllUsers`, `/CurrentUser`, `/Desktop`, `/D=`. Neben `lumen.exe` liegen `libomp.dll` und app-lokal `vcruntime140.dll`, `vcruntime140_1.dll`, `msvcp140.dll` |
 | PKGBUILD | `lumen-bin` | `release.sh` füllt `desktop/packaging/aur/PKGBUILD.in` aus | Quelle ist das `.deb` von `/downloads/`; nur im Repo, nicht im AUR |
 
 Die glibc-Untergrenze ist 2.35 (Ubuntu 22.04, Debian 12): `release-linux.sh` bricht ab, wenn ein
@@ -102,6 +102,25 @@ Symbol `GLIBC_2.36` oder höher verlangt. Jedes Paket enthält `LICENSE` (AGPL),
 Plugin-Ausnahme, `THIRD-PARTY-LICENSES` (`cargo about` 0.9.3), LibRaw unter LGPL-2.1, die
 Noto-Lizenz (OFL), unter Windows die LLVM-OpenMP- und die VC-Laufzeit-Lizenz, und `SOURCE` bzw.
 `SOURCE.txt` mit Repo-URL und Tag `v<v>`.
+
+**Installationsarten unter Windows (N11).** Das Setup startet immer ohne Adminrechte
+(`RequestExecutionLevel user`); die erste Seite fragt „Nur für mich (empfohlen, keine Adminrechte
+nötig)“ oder „Für alle Benutzer dieses PCs (Adminrechte nötig)“.
+
+| Art | Programmordner | Uninstall-Eintrag | Verknüpfungen | Rechte |
+|---|---|---|---|---|
+| Nur für mich | `%LOCALAPPDATA%\Programs\Lumen` | `HKCU\…\Uninstall\Lumen` | Startmenü/Desktop des Benutzers | keine |
+| Für alle | `$PROGRAMFILES64\Lumen` | `HKLM\…\Uninstall\Lumen` (64-Bit-Ansicht) | Startmenü/Desktop aller Benutzer (`SetShellVarContext all`) | UAC: das Setup startet sich per `ExecShellWait runas` mit `/AllUsers /S` erhöht neu |
+
+Die Datenablage (Katalog, Einstellungen, Lumen-Ordner) bleibt immer pro Benutzer; der Deinstaller
+fasst sie nie an. „Lumen starten“ auf der Abschlussseite läuft über `explorer.exe`, also nie erhöht.
+Ein Wechsel der Art entfernt die vorhandene Installation im Abschnitt Install (Exit-Code des alten
+Deinstallers und dessen Schlüssel werden geprüft); es bleibt genau eine Kopie. `/S` ohne Schalter
+behält die Art der einzigen vorhandenen Installation, sonst „Nur für mich“. Exit-Codes: 0 ok, 2 Lumen
+läuft, 3 die andere Art konnte nicht entfernt werden (es wurde nichts installiert), 4 Adminrechte
+fehlen bei `/S`. Regeln prüft `desktop/scripts/nsis-test.sh` (Gate `ops`), Laufzeit der VM-Test
+`desktop/.win-test-install/oem/install.bat` (Schritte 0 und 10–17; die VM hat UAC aus, die
+UAC-Rückfrage prüft Manuel von Hand).
 
 **C-/C++-Laufzeit unter Windows**: `+crt-static` zusammen mit Control Flow Guard stürzt unter
 `cargo-xwin` in `ntdll` mit `0xC0000409` ab (auch bei einem Hallo-Welt-Programm). Deshalb liefert der
@@ -145,15 +164,23 @@ Die Ordner bestimmt `lumen-sidecar::app_dirs` ohne die Crate `dirs`.
 Eine gesetzte, nicht leere `LUMEN_*`-Variable ersetzt das Ergebnis vollständig, auch unter
 Windows. Eine XDG-Variable zählt nur, wenn sie absolut ist.
 
+**Lumen-Ordner (N11).** `settings.toml` `[storage] dir = "<absoluter Pfad>"` legt Daten- und
+Cache-Ordner zusammen an einen frei gewählten Ort (`data_dir = dir`, `cache_dir = dir/cache`), etwa
+eine zweite Platte. Je Wurzel gilt Umgebungsvariable vor Einstellung vor Plattform-Standard
+(`app_dirs::storage_roots`). `settings.toml` und der Schlüsselbund bleiben im Konfigordner. Fehlt der
+eingestellte Ordner beim Start, legt Lumen nichts an und zeigt „Lumen-Ordner nicht erreichbar“. Nach
+dem Verschieben merken `moved_from`/`moved_from_cache` den alten Ort bis „Alte Daten löschen“ oder
+„Schließen“.
+
 ### Inhalt der Ordner
 
 | Ort | Datei | Zweck |
 |---|---|---|
-| `data_dir()` | `catalog.sqlite` | SQLite-Katalog. Schema-Version `KNOWN_VERSION` 2 (Migrationen `001_init.sql`, `002_presets.sql`), `application_id` 0x4C554D4E, WAL, `synchronous=NORMAL`, `foreign_keys` |
+| `data_dir()` | `catalog.sqlite` | SQLite-Katalog. Schema-Version `KNOWN_VERSION` 4 (Migrationen `001_init.sql`, `002_presets.sql`, `003_marketplace.sql`, `004_sharpness.sql`), `application_id` 0x4C554D4E, WAL, `synchronous=NORMAL`, `foreign_keys` |
 | `data_dir()` | `catalog.lock` | Exklusive Sperre. Eine zweite Instanz bekommt eine Fehlerseite |
 | `data_dir()` | `backups/catalog-v{alt}-{JJJJMMTT-hhmmss}.sqlite` | Sicherung vor jeder Migration, die letzten 3 bleiben |
 | `data_dir()` | `sidecars/<32 hex>.lumen` | Ausweichordner für Begleitdateien, wenn der Fotoordner nicht beschreibbar ist |
-| `config_dir()` | `settings.toml` | Einstellungen, z. B. `[import] xmp_write`, `xmp_label_names` |
+| `config_dir()` | `settings.toml` | Einstellungen, z. B. `[import] xmp_write`, `xmp_label_names`, `[storage] dir` (N11), `[library.filter] sharpness` (N11) |
 | `cache_dir()` | `thumbs.sqlite` | 400er-Vorschaubilder (eingebettete Kamera-Vorschau aus dem Import) |
 | `cache_dir()` | `thumbs/ab/cd/<id>-<sig>-1600.jpg` | Große Vorschaubilder, bei Bedarf ab Kachel × dpr ≥ 480 Gerätepixel |
 
@@ -180,7 +207,8 @@ Ein ausgehängtes Laufwerk gilt als offline, nie als „fehlt“.
 
 | Variable | Wirkung |
 |---|---|
-| `LUMEN_DATA_DIR`, `LUMEN_CONFIG_DIR`, `LUMEN_CACHE_DIR` | Lenken Daten-, Konfig- bzw. Cache-Ordner um |
+| `LUMEN_DATA_DIR`, `LUMEN_CONFIG_DIR`, `LUMEN_CACHE_DIR` | Lenken Daten-, Konfig- bzw. Cache-Ordner um; gewinnen je Wurzel über `[storage] dir`; mit einer gesetzten Wurzel ist „Lumen-Ordner verschieben“ aus |
+| `LUMEN_RESTART_VIEW` | Nach einem Neustart (Grafikfehler, Verschieben des Lumen-Ordners) wieder in der Bibliothek starten |
 | `LUMEN_CARD_ROOTS` | Pfadliste wie `PATH`, ersetzt die Kartenerkennung (Tests, Selbsttest) |
 | `LUMEN_RESTARTS`, `LUMEN_RESTART_AT` | Neustart-Zähler nach Grafikfehler, siehe [Konzepte](08-querschnittliche-konzepte.md#82-fehlerbehandlung) |
 | `LUMEN_DIAG` | `frames`, `library` (mit `LUMEN_DIAG_PHASE`) oder `loupe` (mit `LUMEN_DIAG_DIR`): Messläufe, schreiben `lumen-diag.json` |

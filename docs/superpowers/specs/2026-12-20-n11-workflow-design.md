@@ -369,3 +369,45 @@ Dasselbe Muster in `export_ui.rs` (`wartender_export_im_editor_sichtbar`) und
     weg.
   - **M3:** Ob der Kindprozess erfolgreich war, prüft das Setup zusätzlich über HKLM-`InstallLocation` ==
     Zielordner.
+- **Wurzeln und Startmodus (Task 2/3, Pre-Flight F1/F2):** Eine Wurzel aus einer Umgebungsvariable schaltet
+  `AwaitFolder` ab; kommt nur der Cache aus der Einstellung und fehlt deren Ordner, gilt `MustExist`. Den Datenordner
+  bekommen `lumen-io` und der Export nur bei `MustExist`/`AwaitFolder` erst nach `Opened`, sonst wie bisher sofort
+  (Ausweich-Begleitdateien bei gesperrtem Katalog bleiben möglich). `moved_from`/`moved_from_cache` müssen wie `dir`
+  absolut sein; ein leerer Wert gilt als nicht gesetzt.
+- **„Lumen-Ordner verschieben“ aus bei Wurzeln aus der Umgebung (Task 5, Claude-Entscheidung):** Mit gesetztem
+  `LUMEN_DATA_DIR` oder `LUMEN_CACHE_DIR` würde die Einstellung `[storage] dir` nach dem Neustart nicht gelten; der
+  Befehl ist dann aus (`CommandEnv::move_lumen_folder`), ebenso ohne offenen Katalog. Ein Neustart nach dem
+  Verschieben setzt nur `LUMEN_RESTART_VIEW=library` und nimmt `LUMEN_RESTARTS`/`LUMEN_RESTART_AT` aus der Umgebung,
+  damit er nie als Grafikfehler-Neustart zählt.
+- **Seitenzähler im Onboarding (Task 4):** Der Zähler zählt nur gezeigte Seiten („Seite 1 von 4“ mit Ordnerseite,
+  „Seite 1 von 3“ ohne); die Ordnerseite erscheint bei `AwaitFolder` auch nach einem früher abgeschlossenen
+  Onboarding, `[onboarding] done` bleibt dabei unverändert.
+- **Lupe als Bereich, Befehlstabelle (Task 6/7):** Lupe und Vergleich sind `CentralPanel`-Bereiche (AccessKit
+  `Region`). Unter ihnen gilt die Positivliste `MENU_UNDER_OVERLAY` mit 11 Befehlen (Reiter Bibliothek/Marketplace/
+  Editor, Beenden, Schärfe-Overlay aus/Kanten/Heatmap, Tastenkürzel, Über, XMP schreiben, Auto-Weiter); alle übrigen
+  der heute 38 Menübefehle und jeder Plugin-Befehl sind aus. Abweichung: Steht eine Bibliotheks-Lupe auf dem Bild der
+  ruhenden Editor-Sitzung, führt der Reiter Editor in diese Sitzung zurück (Verlauf und `Full` bleiben), statt das
+  Bild neu zu öffnen. Der frühe Ausstieg beim Zeichnen überspringt unter der Lupe Stapel-Toast, Hinweisbanner und
+  Fokuswunsch der Bibliothek; sie kommen nach dem Schließen.
+- **Schärfe-Lauf (Task 10/11):** `SHARP_EST_MS_PER_IMAGE` = 1 500 (Z6III p50 1 495 ms auf testbox, Pre-Flight F10);
+  die Rückfrage sagt deshalb „480 Bilder, etwa 12 Minuten“ (das Spec-Beispiel „etwa 16 Minuten“ gilt bei 2 000 ms und
+  ist als Test festgehalten), ab 120 Minuten „etwa N Stunden“, Anzahl mit Leerzeichen als Tausendertrenner („10 000
+  Bilder“) wie in der Jobleiste. Offline- und fehlende Kandidaten zählen sofort als „ließ sich nicht prüfen“; sind es
+  alle, erscheint nur der Abschluss-Hinweis. Das Urteil trägt Größe, mtime und Hash der Kandidatenzeile. Gültigkeit:
+  haben Urteil und Bild einen Hash, zählt nur dieser, sonst Größe + mtime (Pre-Flight F12); ein Urteil ohne
+  `sharp_size`/`sharp_mtime_ns` ist ungültig. Ein laufender Schärfe-Lauf blockiert das Verschieben des Lumen-Ordners.
+- **Rahmen und Symbol (Task 11, Pre-Flight F14/F15):** Der Farblabel-Balken ist 4 px hoch am unteren Bildrand; der
+  Schärfe-Rahmen endet 2 px darüber, damit Rot (Label) und Rot (unscharf) nie ineinanderlaufen. Abzeichen enden 24 px
+  vor dem rechten Rand, die Markierung ⚑ rückt bei Symbol nach links. Die Liste zeigt nur das Symbol, keinen Rahmen.
+- **Exit-Codes des Setups (Task 12/13):** 0 ok, 2 Lumen läuft, 3 die vorhandene Installation der anderen Art wurde
+  nicht entfernt (fehlende Rechte bei `/S /CurrentUser` gegen „für alle“, fehlender oder scheiternder alter
+  Deinstaller), es wurde nichts installiert; 4 Adminrechte fehlen bei `/S` für „für alle“ (auch `/S` ohne Schalter mit
+  nur einer Installation „für alle“, Ruling M4) und bei der stillen Deinstallation „für alle“. Kein Schalter hebt die
+  Rechte still an.
+- **VM-Test und Zeilenenden (Task 13/14):** Die golden-Platte der Windows-VM hat UAC aus (`EnableLUA=0`), der
+  VM-Benutzer läuft erhöht; die Abläufe „für alle“ sind damit geprüft, die UAC-Rückfrage nicht. `install.bat` braucht
+  CRLF (mit LF springt `cmd.exe` Sprungmarken still nicht an); `.gitattributes` erzwingt CRLF für `desktop/**/*.bat`
+  und `*.cmd`, `win_check_crlf` prüft vor jedem VM-Lauf.
+- **Windows-VM-Suite (Task 14):** Die erste VM-Suite seit N9 fand Testfehler, keine Produktfehler: Tests schrieben
+  Windows-Pfade unmaskiert in `settings.toml` (jetzt `common::toml_pfad`), drei N10-Tests fanden ihre Repo-Dateien im
+  VM-Spiegel nicht. Danach `GESAMT FAILED=0` mit 196 Testbinaries; die Installer-VM ebenso.

@@ -46,7 +46,12 @@ Lumen Desktop ist eine Lightroom-Alternative für einen Nutzer, lokal und ohne C
   und fremde melden. Crate `lumen-net`, Netz nur auf Zutun des Nutzers. Siehe
   [Spec N9](../../superpowers/specs/2026-12-18-n9-marketplace-net-design.md).
 
-Noch nicht umgesetzt (Roadmap N10): Paketierung, Update-Check und Feedback aus der App.
+- **Workflow (N11):** Katalog und Vorschaubilder in einem frei wählbaren Lumen-Ordner (auch auf
+  einer zweiten Platte, mit Verschieben), Schärfe-Prüfung als Hintergrundlauf mit Filter
+  „Schärfe“, Lupe und Vergleich unter der Menüleiste, Windows-Installer für einen oder alle Benutzer.
+  Siehe [Spec N11](../../superpowers/specs/2026-12-20-n11-workflow-design.md).
+
+Noch nicht umgesetzt: Feedback aus der App.
 
 ### Nicht-Ziele (v1)
 
@@ -85,7 +90,8 @@ liegen teils noch bei Manuel. Der neueste Stand ist der Branch `feat/n9-marketpl
 | N7 | Lupe, Vergleich, 1:1-Zoom, lokale Presets, YAML, Batch-Apply |
 | N8 | `lumen-export`: JPEG/PNG/TIFF16, Kachel-Render, Stapel |
 | N9 | `lumen-net`: Marketplace, Login, Veröffentlichen; Server nur noch Marketplace und App-Download |
-| N10 | Paketierung (offen) |
+| N10 | Paketierung (AppImage, `.deb`, NSIS-Setup, PKGBUILD), Onboarding, Update-Hinweis; Publish offen |
+| N11 | Installer „Nur für mich“/„Für alle“, frei wählbarer Lumen-Ordner (Verschieben), Lupe unter der Menüleiste, Schärfe prüfen mit Filter |
 
 ## 1.2 Qualitätsziele
 
