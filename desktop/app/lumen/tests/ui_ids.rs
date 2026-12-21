@@ -1340,9 +1340,9 @@ fn ids_verschieben() {
     std::fs::write(
         &neu_einst,
         format!(
-            "[onboarding]\ndone = true\n[storage]\ndir = \"{}\"\nmoved_from = \"{}\"\n",
-            basis.join("neu2").display(),
-            alt.display()
+            "[onboarding]\ndone = true\n[storage]\ndir = {}\nmoved_from = {}\n",
+            common::toml_pfad(&basis.join("neu2")),
+            common::toml_pfad(&alt)
         ),
     )
     .unwrap();

@@ -15,6 +15,13 @@ use egui_kittest::{Harness, Node};
 use lumen::LumenApp;
 use lumen::render::FakeRenderer;
 
+/// Pfad als TOML-Zeichenkette samt Anfuehrungszeichen (`"..."`, Backslashes
+/// maskiert). Windows-Pfade (`\\?\C:\...`) waeren mit `format!("\"{}\"")`
+/// kein gueltiges TOML (N11 Task 14, Windows-VM).
+pub fn toml_pfad(p: &std::path::Path) -> String {
+    toml::Value::String(p.display().to_string()).to_string()
+}
+
 /// Repo-Wurzel fuer Laufzeit-Pfade: `LUMEN_REPO_ROOT`, sonst relativ zum
 /// Crate (wie lumen-core `tests/common::repo_root`).
 pub fn repo_root() -> PathBuf {

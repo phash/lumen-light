@@ -203,7 +203,7 @@ fn app(name: &str) -> M {
     let mut m = app_mit(
         name,
         |b| wurzeln(&b.join("alt"), RootSource::Setting),
-        |b| format!("[storage]\ndir = \"{}\"\n", b.join("alt").display()),
+        |b| format!("[storage]\ndir = {}\n", common::toml_pfad(&b.join("alt"))),
     );
     m.oeffnen();
     m
@@ -529,10 +529,10 @@ fn nach_neustart(name: &str) -> M {
         |b| wurzeln(&b.join("neu"), RootSource::Setting),
         |b| {
             format!(
-                "[storage]\ndir = \"{}\"\nmoved_from = \"{}\"\nmoved_from_cache = \"{}\"\n",
-                b.join("neu").display(),
-                b.join("alt").display(),
-                b.join("alt/cache").display()
+                "[storage]\ndir = {}\nmoved_from = {}\nmoved_from_cache = {}\n",
+                common::toml_pfad(&b.join("neu")),
+                common::toml_pfad(&b.join("alt")),
+                common::toml_pfad(&b.join("alt/cache"))
             )
         },
     );
@@ -614,10 +614,10 @@ fn hinweis_nicht_bei_verschachtelung() {
         |b| wurzeln(&b.join("alt-cache/thumbs/Lumen"), RootSource::Setting),
         |b| {
             format!(
-                "[storage]\ndir = \"{}\"\nmoved_from = \"{}\"\nmoved_from_cache = \"{}\"\n",
-                b.join("alt-cache/thumbs/Lumen").display(),
-                b.join("alt").display(),
-                b.join("alt-cache").display()
+                "[storage]\ndir = {}\nmoved_from = {}\nmoved_from_cache = {}\n",
+                common::toml_pfad(&b.join("alt-cache/thumbs/Lumen")),
+                common::toml_pfad(&b.join("alt")),
+                common::toml_pfad(&b.join("alt-cache"))
             )
         },
     );
