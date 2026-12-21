@@ -76,6 +76,19 @@ pub enum TargetRefusal {
     ForeignCatalog,
     /// Lumen-Katalog einer neueren Version.
     NewerCatalog,
+    /// Liegt in einem Fotoordner des Katalogs (oder ist einer): Import und
+    /// Watcher saehen sonst die eigenen Dateien (Final-Review storage-1).
+    InsidePhotoRoot,
+}
+
+/// Dateien des Konfigordners, die im Ziel nicht als fremd zaehlen, wenn das
+/// Ziel der Konfigordner ist (Windows: Konfig- und Plattform-Datenordner
+/// sind `%LOCALAPPDATA%\Lumen`, Final-Review storage-4). Dazu
+/// liegengebliebene Temp-Dateien `.settings.toml.<pid>.<n>.tmp`.
+pub const CONFIG_FILES: [&str; 2] = ["settings.toml", "settings.toml.bak"];
+
+fn is_config_file(name: &str) -> bool {
+    CONFIG_FILES.contains(&name) || (name.starts_with(".settings.toml.") && name.ends_with(".tmp"))
 }
 
 /// Prueft `target` (siehe Modulkommentar). `current` = aktueller
@@ -88,6 +101,19 @@ pub fn check_target(
     vols: &[VolumeInfo],
     card_roots: &[PathBuf],
     allow_catalog: bool,
+) -> Result<TargetOk, TargetRefusal> {
+    check_target_with_config(target, current, vols, card_roots, allow_catalog, None)
+}
+
+/// Wie `check_target`; ist `target` der Konfigordner `config_dir`, zaehlen
+/// `CONFIG_FILES` nicht als fremde Dateien.
+pub fn check_target_with_config(
+    target: &Path,
+    current: Option<&Path>,
+    vols: &[VolumeInfo],
+    card_roots: &[PathBuf],
+    allow_catalog: bool,
+    config_dir: Option<&Path>,
 ) -> Result<TargetOk, TargetRefusal> {
     let resolved = resolve_lenient(target);
     if let Some(cur) = current {
@@ -106,7 +132,9 @@ pub fn check_target(
         return Err(TargetRefusal::Network);
     }
     let removable = kind == Some(VolumeKind::Removable);
-    let kind = content(target, allow_catalog)?;
+    let ist_konfig =
+        config_dir.is_some_and(|c| same_key(&resolve_lenient(c)) == same_key(&resolved));
+    let kind = content(target, allow_catalog, ist_konfig)?;
     let probe_dir = match kind {
         TargetKind::New => existing_ancestor(target)
             .ok_or_else(|| TargetRefusal::NotWritable(format!("{}", target.display())))?,
@@ -122,25 +150,46 @@ pub fn is_inside(path: &Path, root: &Path) -> bool {
     same_key(&resolve_lenient(path)).starts_with(same_key(&resolve_lenient(root)))
 }
 
-/// Ziel fuer „Lumen-Ordner verschieben …“: wie `check_target` mit dem
-/// aktuellen Datenordner als `current`, ohne vorhandenen Katalog, und
-/// zusaetzlich abgelehnt im aktuellen Cache-Ordner (Linux-Standard
+/// Ziel fuer „Lumen-Ordner verschieben …“: wie `check_target_with_config`
+/// mit dem aktuellen Datenordner als `current`, ohne vorhandenen Katalog,
+/// und zusaetzlich abgelehnt im aktuellen Cache-Ordner (Linux-Standard
 /// `~/.cache/lumen` liegt ausserhalb des Datenordners; „Alte Daten löschen“
-/// raeumt ihn spaeter ab, Review Task 5).
+/// raeumt ihn spaeter ab, Review Task 5) sowie in einer Fotowurzel des
+/// offenen Katalogs (`photo_roots`, Final-Review storage-1).
 pub fn check_move_target(
     target: &Path,
     current: &CatalogPaths,
     vols: &[VolumeInfo],
     card_roots: &[PathBuf],
+    config_dir: Option<&Path>,
+    photo_roots: &[PathBuf],
 ) -> Result<TargetOk, TargetRefusal> {
     if is_inside(target, &current.cache_dir) {
         return Err(TargetRefusal::InsideCurrent);
     }
-    check_target(target, Some(&current.data_dir), vols, card_roots, false)
+    if is_inside(target, &current.data_dir) {
+        return Err(TargetRefusal::InsideCurrent);
+    }
+    if photo_roots.iter().any(|r| is_inside(target, r)) {
+        return Err(TargetRefusal::InsidePhotoRoot);
+    }
+    check_target_with_config(
+        target,
+        Some(&current.data_dir),
+        vols,
+        card_roots,
+        false,
+        config_dir,
+    )
 }
 
-/// Inhalt des Ziels einordnen.
-fn content(target: &Path, allow_catalog: bool) -> Result<TargetKind, TargetRefusal> {
+/// Inhalt des Ziels einordnen; `is_config` = Ziel ist der Konfigordner
+/// (`CONFIG_FILES` zaehlen nicht).
+fn content(
+    target: &Path,
+    allow_catalog: bool,
+    is_config: bool,
+) -> Result<TargetKind, TargetRefusal> {
     let meta = match std::fs::metadata(target) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(TargetKind::New),
@@ -157,7 +206,7 @@ fn content(target: &Path, allow_catalog: bool) -> Result<TargetKind, TargetRefus
         let e = e.map_err(|e| TargetRefusal::NotWritable(e.to_string()))?;
         let name = e.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with(PROBE_PREFIX) {
+        if name.starts_with(PROBE_PREFIX) || (is_config && is_config_file(&name)) {
             continue;
         }
         if name == CATALOG_FILE {
@@ -295,20 +344,47 @@ pub struct MoveHooks {
 /// `catalog.sqlite` (+ `-wal`/`-shm`), `backups/**`, `sidecars/**`,
 /// Cache `thumbs.sqlite` (+ Nebendateien) und `thumbs/**` unter `cache/`.
 /// Nicht: `catalog.lock`, `.corrupt-*`, `restore-tmp`.
-fn parts(src: &CatalogPaths) -> io::Result<Vec<MoveFile>> {
+///
+/// `follow_root_links`: ein Teilordner, der selbst ein symbolischer Link ist,
+/// wird beim Kopieren verfolgt (sein Inhalt kommt mit), beim Groesse-Zaehlen
+/// und Loeschen der alten Daten nie (dort liegen womoeglich fremde Dateien,
+/// Final-Review cross-3).
+fn parts(src: &CatalogPaths, follow_root_links: bool) -> io::Result<Vec<MoveFile>> {
     let mut out = Vec::new();
     let rel_cache = Path::new(lumen_sidecar::app_dirs::CACHE_SUBDIR);
     sqlite_part(&src.data_dir, CATALOG_FILE, Path::new(""), &mut out)?;
     for d in [BACKUP_DIR, SIDECAR_DIR] {
-        tree_part(&src.data_dir.join(d), Path::new(d), &mut out)?;
+        tree_part(
+            &src.data_dir.join(d),
+            Path::new(d),
+            follow_root_links,
+            &mut out,
+        )?;
     }
     sqlite_part(&src.cache_dir, THUMBS_DB, rel_cache, &mut out)?;
     tree_part(
         &src.cache_dir.join(THUMBS_DIR),
         &rel_cache.join(THUMBS_DIR),
+        follow_root_links,
         &mut out,
     )?;
     Ok(out)
+}
+
+/// Ist `p` selbst ein symbolischer Link (bzw. unter Windows eine Junction)?
+fn is_link(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const REPARSE_POINT: u32 = 0x400;
+            m.file_type().is_symlink() || m.file_attributes() & REPARSE_POINT != 0
+        }
+        #[cfg(not(windows))]
+        {
+            m.file_type().is_symlink()
+        }
+    })
 }
 
 /// SQLite-Datei `name` samt vorhandener `-wal`/`-shm`.
@@ -337,12 +413,21 @@ fn file_part(from: &Path, rel: PathBuf, out: &mut Vec<MoveFile>) -> io::Result<(
     }
 }
 
-/// Alle Dateien unter `dir` (ohne Links zu folgen), sortiert.
-fn tree_part(dir: &Path, rel: &Path, out: &mut Vec<MoveFile>) -> io::Result<()> {
-    if !dir.is_dir() {
+/// Alle Dateien unter `dir` (ohne Links darin zu folgen), sortiert. Ist
+/// `dir` selbst ein Link, nur mit `follow_root_link`.
+fn tree_part(
+    dir: &Path,
+    rel: &Path,
+    follow_root_link: bool,
+    out: &mut Vec<MoveFile>,
+) -> io::Result<()> {
+    if !dir.is_dir() || (!follow_root_link && is_link(dir)) {
         return Ok(());
     }
-    for e in walkdir::WalkDir::new(dir).sort_by_file_name() {
+    for e in walkdir::WalkDir::new(dir)
+        .follow_root_links(follow_root_link)
+        .sort_by_file_name()
+    {
         let e = e.map_err(io::Error::other)?;
         if !e.file_type().is_file() {
             continue;
@@ -360,7 +445,7 @@ fn tree_part(dir: &Path, rel: &Path, out: &mut Vec<MoveFile>) -> io::Result<()> 
 /// Plan fuer das Verschieben von `src` nach `target`; ohne
 /// `catalog.sqlite` ein Fehler (`NotFound`).
 pub fn plan_move(src: &CatalogPaths, target: &Path) -> io::Result<MovePlan> {
-    let files = parts(src)?;
+    let files = parts(src, true)?;
     if !files.iter().any(|f| f.rel == Path::new(CATALOG_FILE)) {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -670,7 +755,7 @@ pub fn moved_parts_size_except(old: &CatalogPaths, live: &[&Path]) -> u64 {
 /// Teile am alten Ort fuer Groesse und Loeschen; nie etwas unter einer
 /// aktuellen Wurzel (`live`), auch wenn sie unter einem alten Ordner liegt.
 fn old_parts(old: &CatalogPaths, live: &[&Path]) -> Vec<MoveFile> {
-    let mut v = parts(old).unwrap_or_default();
+    let mut v = parts(old, false).unwrap_or_default();
     let _ = file_part(
         &old.data_dir.join(LOCK_FILE),
         PathBuf::from(LOCK_FILE),
@@ -730,12 +815,14 @@ pub fn delete_moved_parts_except(old: &CatalogPaths, live: &[&Path]) -> io::Resu
     }
 }
 
-/// Leere Ordner unter `dir` (und `dir` selbst) entfernen, innen zuerst.
+/// Leere Ordner unter `dir` (und `dir` selbst) entfernen, innen zuerst. Ist
+/// `dir` ein Link, bleibt alles (Final-Review cross-3).
 fn remove_empty_dirs(dir: &Path, live: &[PathBuf]) {
-    if !dir.is_dir() {
+    if !dir.is_dir() || is_link(dir) {
         return;
     }
     for e in walkdir::WalkDir::new(dir)
+        .follow_root_links(false)
         .contents_first(true)
         .into_iter()
         .flatten()

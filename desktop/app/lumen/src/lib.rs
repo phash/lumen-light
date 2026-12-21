@@ -115,17 +115,17 @@ pub fn run(args: cli::Args, env: lifecycle::StartEnv) -> eframe::Result {
             // Eine Aufloesung der Wurzeln fuer die ganze Sitzung (N11, Spec
             // „Lumen-Ordner“): Env > `[storage] dir` > Plattform je Wurzel.
             let settings_path = settings::Settings::default_path();
-            let roots = lumen_sidecar::app_dirs::storage_roots(
-                settings::Settings::load(settings_path.as_deref())
-                    .0
-                    .storage
-                    .dir
-                    .as_deref(),
-            );
+            // Defekt oder unlesbar: `[storage]` nachsichtig bzw. aus der
+            // `.bak` (`load_checked`), nie Anlegen am Standard (storage-2).
+            let (geladen, warnung, _) = settings::Settings::load_checked(settings_path.as_deref());
+            let roots = lumen_sidecar::app_dirs::storage_roots(geladen.storage.dir.as_deref());
             // N11: erst oeffnen, wenn der Ort feststeht; mit gesetzter
             // Einstellung nie anlegen (`storage::start_mode`).
             let eligible = settings_path.is_some() && env.diag.is_none();
-            let mode = roots.as_ref().map(|r| storage::start_mode(r, eligible));
+            let damaged = warnung.is_some();
+            let mode = roots
+                .as_ref()
+                .map(|r| storage::start_mode(r, eligible, damaged));
             let opener = catalog_bridge::SystemCatalogOpener {
                 ctx: cc.egui_ctx.clone(),
             };

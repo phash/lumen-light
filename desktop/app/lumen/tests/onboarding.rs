@@ -567,3 +567,42 @@ fn nicht_utf8_ordner_abgelehnt() {
 fn nicht_utf8_ordner_abgelehnt() {
     eprintln!("SKIP nicht_utf8_ordner_abgelehnt (Windows)");
 }
+
+/// Final-Review cross-4: das Onboarding siezt auf allen Seiten.
+#[test]
+fn onboarding_siezt() {
+    let du = [
+        " du ",
+        " du.",
+        "Du ",
+        "Deine",
+        "deine",
+        "Dein ",
+        "dein ",
+        "Wähle ",
+        "findest",
+        "schließt",
+    ];
+    for t in [
+        strings::ONBOARDING_P0_HINT,
+        strings::ONBOARDING_P1_WHAT,
+        strings::ONBOARDING_P1_CATALOG,
+        strings::ONBOARDING_P2_FOLDER_HINT,
+        strings::ONBOARDING_P2_CARD_HINT,
+        strings::ONBOARDING_P3_PRIVACY,
+        strings::ONBOARDING_P3_HELP,
+        strings::ONBOARDING_UPDATE_CHECK,
+    ] {
+        for w in du {
+            assert!(!t.contains(w), "{w:?} in {t:?}");
+        }
+    }
+    assert_eq!(
+        strings::ONBOARDING_P2_FOLDER_HINT,
+        "Wählen Sie einen Ordner mit Fotos. Lumen liest die Bilder dort, ohne sie zu verschieben."
+    );
+    assert_eq!(
+        strings::ONBOARDING_P3_HELP,
+        "Die Tastenkürzel zeigt die Hilfe (?). Diese Einführung finden Sie unter Hilfe."
+    );
+}

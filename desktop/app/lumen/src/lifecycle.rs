@@ -157,8 +157,9 @@ impl StartEnv {
     }
 }
 
-/// Startet `current_exe()` mit den Argumenten und der Umgebung neu; der
-/// neue Prozess laeuft unabhaengig weiter.
+/// Startet `restart_exe()` (`$APPIMAGE` bzw. `current_exe()`) mit den
+/// Argumenten und der Umgebung neu; der neue Prozess laeuft unabhaengig
+/// weiter.
 pub struct ProcessSpawner;
 
 /// Befehl fuer den Neustart. Der Kontext eines frueheren Neustarts
@@ -181,11 +182,27 @@ pub fn restart_command(
     c
 }
 
+/// Vom AppImage-Laufzeitprogramm gesetzt: Pfad der `.AppImage`-Datei.
+pub const ENV_APPIMAGE: &str = "APPIMAGE";
+
+/// Programm fuer den Neustart: im AppImage die `.AppImage`-Datei selbst
+/// (`$APPIMAGE`), denn `current_exe()` liegt im FUSE-Mount `/tmp/.mount_*`,
+/// den die Laufzeit mit dem alten Prozess aushaengt (Final-Review
+/// storage-5); sonst `current_exe()`.
+pub fn restart_exe(
+    appimage: Option<OsString>,
+    current: io::Result<std::path::PathBuf>,
+) -> io::Result<std::path::PathBuf> {
+    match appimage {
+        Some(a) if !a.is_empty() => Ok(std::path::PathBuf::from(a)),
+        _ => current,
+    }
+}
+
 impl RestartSpawner for ProcessSpawner {
     fn spawn(&self, args: &[OsString], env: &[(String, String)]) -> io::Result<()> {
-        restart_command(&std::env::current_exe()?, args, env)
-            .spawn()
-            .map(drop)
+        let exe = restart_exe(std::env::var_os(ENV_APPIMAGE), std::env::current_exe())?;
+        restart_command(&exe, args, env).spawn().map(drop)
     }
 }
 

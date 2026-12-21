@@ -631,3 +631,26 @@ fn export_fertig_waehrend_rueckfrage_beendet() {
     t.warte_befehl(&ViewportCommand::Close);
     assert!(fake.0.lock().unwrap().cancelled.is_empty());
 }
+
+/// Final-Review storage-5: im AppImage startet der Neustart die
+/// `.AppImage`-Datei (`$APPIMAGE`), nicht das Binary im FUSE-Mount.
+#[test]
+fn neustart_im_appimage_ueber_appimage_datei() {
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+    let mount = || Ok(PathBuf::from("/tmp/.mount_LumenX/usr/bin/lumen"));
+    assert_eq!(
+        lumen::lifecycle::restart_exe(Some(OsString::from("/home/x/Lumen.AppImage")), mount())
+            .unwrap(),
+        PathBuf::from("/home/x/Lumen.AppImage")
+    );
+    assert_eq!(
+        lumen::lifecycle::restart_exe(None, mount()).unwrap(),
+        PathBuf::from("/tmp/.mount_LumenX/usr/bin/lumen")
+    );
+    assert_eq!(
+        lumen::lifecycle::restart_exe(Some(OsString::new()), mount()).unwrap(),
+        PathBuf::from("/tmp/.mount_LumenX/usr/bin/lumen")
+    );
+    assert_eq!(lumen::lifecycle::ENV_APPIMAGE, "APPIMAGE");
+}

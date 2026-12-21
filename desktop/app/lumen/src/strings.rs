@@ -474,23 +474,28 @@ ui_strings! {
     FOLDER_NOT_WRITABLE = "In diesen Ordner kann Lumen nicht schreiben: ";
     FOLDER_INSIDE_CURRENT = "Der Ordner liegt im aktuellen Lumen-Ordner.";
     FOLDER_NEWER_CATALOG = "Der Katalog in diesem Ordner stammt von einer neueren Lumen-Version.";
+    /// Ziel liegt in einem Fotoordner des Katalogs (Final-Review storage-1).
+    FOLDER_INSIDE_PHOTO_ROOT = "Der Ordner liegt in einem Fotoordner des Katalogs. Bitte einen Ordner außerhalb wählen.";
+    /// `settings.toml` nicht lesbar/schreibbar: der Ort waere nach dem
+    /// Neustart vergessen (Final-Review storage-2).
+    FOLDER_SETTINGS_UNWRITABLE = "Lumen kann die Einstellungen nicht speichern und sich den Lumen-Ordner deshalb nicht merken. Bitte prüfen Sie die Datei settings.toml.";
     /// Pfad ist kein gueltiges UTF-8: `settings.toml` koennte ihn nicht
     /// speichern (Claude-Entscheidung).
     FOLDER_NOT_UTF8 = "Diesen Pfad kann Lumen sich nicht merken. Bitte einen Ordner ohne ungewöhnliche Zeichen im Namen wählen.";
     ONBOARDING_P1_HEADING = "Willkommen";
-    ONBOARDING_P1_WHAT = "Lumen entwickelt RAW-Fotos. Deine Originale bleiben unverändert: Bearbeitungen \
+    ONBOARDING_P1_WHAT = "Lumen entwickelt RAW-Fotos. Ihre Originale bleiben unverändert: Bearbeitungen \
         liegen im Katalog und in .lumen-Begleitdateien neben dem Foto.";
     ONBOARDING_P1_CATALOG = "Der Katalog liegt hier:";
     ONBOARDING_P2_HEADING = "Fotos hinzufügen";
-    ONBOARDING_P2_FOLDER_HINT = "Wähle einen Ordner mit Fotos. Lumen liest die Bilder dort, ohne sie zu verschieben.";
+    ONBOARDING_P2_FOLDER_HINT = "Wählen Sie einen Ordner mit Fotos. Lumen liest die Bilder dort, ohne sie zu verschieben.";
     ONBOARDING_ADD_FOLDER = "Ordner hinzufügen …";
     ONBOARDING_P2_CARD_HINT = "Eine Speicherkarte erkennt Lumen automatisch und bietet den Kamera-Import an. \
-        Der Import läuft im Hintergrund weiter, auch wenn du diese Einführung schließt.";
+        Der Import läuft im Hintergrund weiter, auch wenn Sie diese Einführung schließen.";
     ONBOARDING_P3_HEADING = "Neue Versionen";
     ONBOARDING_UPDATE_CHECK = "Beim Start nach neuen Versionen suchen";
     ONBOARDING_P3_PRIVACY = "Dabei ruft Lumen eine Datei von lumen.mr-development.de ab. \
-        Es werden keine Daten über deine Fotos übertragen. Ohne Haken baut Lumen keine Verbindung auf.";
-    ONBOARDING_P3_HELP = "Die Tastenkürzel zeigt die Hilfe (?). Diese Einführung findest du unter Hilfe.";
+        Es werden keine Daten über Ihre Fotos übertragen. Ohne Haken baut Lumen keine Verbindung auf.";
+    ONBOARDING_P3_HELP = "Die Tastenkürzel zeigt die Hilfe (?). Diese Einführung finden Sie unter Hilfe.";
     ONBOARDING_NEXT = "Weiter";
     ONBOARDING_BACK = "Zurück";
     ONBOARDING_SKIP = "Überspringen";

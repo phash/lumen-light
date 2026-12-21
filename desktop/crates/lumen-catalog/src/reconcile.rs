@@ -37,7 +37,7 @@ use crate::ids::{FolderId, ImageId, VolumeId};
 use crate::import::{self, NewRow, ask, sort_time_from_mtime};
 use crate::jobs::{Jobs, under};
 use crate::sidecar_sync::SidecarTask;
-use crate::walk::{Candidate, is_candidate, is_export_dir, mtime_ns};
+use crate::walk::{Candidate, in_own_dir, is_candidate, is_export_dir, mtime_ns};
 use crate::writer::CatalogCmd;
 
 /// Fokus-Abgleich hoechstens so oft (A29).
@@ -202,8 +202,9 @@ fn hidden_attr(_m: &std::fs::Metadata) -> bool {
 }
 
 /// Liest ein Verzeichnis (ohne Links zu folgen; Namen ausserhalb von UTF-8
-/// fallen weg wie im Import).
-pub(crate) fn list_dir(dir: &Path) -> std::io::Result<DirListing> {
+/// fallen weg wie im Import). Unterordner in `own` (eigener Lumen-Ordner,
+/// `walk::own_keys`) zaehlen wie der Export-Unterordner nur als vorhanden.
+pub(crate) fn list_dir(dir: &Path, own: &[PathBuf]) -> std::io::Result<DirListing> {
     let mut out = DirListing::default();
     for e in std::fs::read_dir(dir)? {
         let Ok(e) = e else {
@@ -226,7 +227,11 @@ pub(crate) fn list_dir(dir: &Path) -> std::io::Result<DirListing> {
         if ft.is_dir() {
             // Export-Unterordner (N8 I1) nie betreten; er bleibt in
             // `present`, faellt also nicht als „verschwunden“ auf.
-            if !hidden && !name.starts_with('.') && !is_export_dir(&name) {
+            if !hidden
+                && !name.starts_with('.')
+                && !is_export_dir(&name)
+                && !in_own_dir(&e.path(), own)
+            {
                 out.entries.push(ListingEntry {
                     name,
                     size: 0,
@@ -391,7 +396,7 @@ fn batch(jobs: &Arc<Jobs>, dirs: BTreeSet<PathBuf>, trees: BTreeSet<PathBuf>) {
         if !info.online || !jobs.mount_intact(&info.mount, mount_dev) {
             continue;
         }
-        let Ok(listing) = list_dir(&info.path) else {
+        let Ok(listing) = list_dir(&info.path, &jobs.own_dirs) else {
             // Nicht lesbar: nichts als „fehlt“ markieren.
             continue;
         };
@@ -1035,6 +1040,25 @@ mod tests {
         assert_eq!(parent_rel("a"), "");
     }
 
+    /// Final-Review storage-1: der eigene Lumen-Ordner ist kein neuer
+    /// Unterordner, bleibt aber vorhanden.
+    #[test]
+    fn verzeichnis_lesen_ohne_lumen_ordner() {
+        let d = std::env::temp_dir().join(format!("lumen-rec-own-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("Lumen/cache")).unwrap();
+        std::fs::create_dir_all(d.join("2026")).unwrap();
+        let d = std::fs::canonicalize(&d).unwrap();
+        let own = crate::walk::own_keys(&[&d.join("Lumen")]);
+        let l = list_dir(&d, &own).unwrap();
+        let names: Vec<&str> = l.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["2026"]);
+        assert!(l.present.contains("Lumen"));
+        let l = list_dir(&d, &[]).unwrap();
+        assert_eq!(l.entries.len(), 2);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn verzeichnis_lesen_ohne_versteckte() {
         let d = std::env::temp_dir().join(format!("lumen-rec-list-{}", std::process::id()));
@@ -1044,7 +1068,7 @@ mod tests {
         std::fs::write(d.join("A.NEF"), b"x").unwrap();
         std::fs::write(d.join("A.NEF.lumen"), b"x").unwrap();
         std::fs::write(d.join(".lumen-tmp-1-A.NEF"), b"x").unwrap();
-        let l = list_dir(&d).unwrap();
+        let l = list_dir(&d, &[]).unwrap();
         let names: Vec<(&str, bool)> = l
             .entries
             .iter()

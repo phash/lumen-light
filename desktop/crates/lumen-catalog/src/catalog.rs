@@ -138,6 +138,7 @@ impl Catalog {
             sink.clone(),
             hooks,
             paths.data_dir.clone(),
+            &paths.cache_dir,
             Arc::clone(&own),
         ));
 

@@ -603,6 +603,20 @@ impl Writer {
                 dir: self.paths.data_dir.clone(),
             });
         }
+        // Ebenso fuer den Cache: fehlt der Ordner darueber (Cache aus
+        // `[storage] dir` auf einer nicht eingehaengten Platte, Daten aus der
+        // Umgebung), entstuende `thumbs.sqlite` sonst auf dem leeren
+        // Einhaengepunkt (Final-Review storage-3).
+        if self.lock.is_none()
+            && self.mode == OpenMode::MustExist
+            && let Some(oben) = self.paths.cache_dir.parent()
+            && !oben.as_os_str().is_empty()
+            && !oben.is_dir()
+        {
+            return self.open_failed(OpenError::Missing {
+                dir: oben.to_path_buf(),
+            });
+        }
         if self.lock.is_none() {
             match CatalogLock::acquire(&self.paths.lock()) {
                 Ok(l) => self.lock = Some(l),

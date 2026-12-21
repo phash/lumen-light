@@ -519,3 +519,84 @@ fn filter_schaerfe_persistiert() {
     assert_eq!(w3, None);
     assert_eq!(s3.library.filter.sharpness, SharpnessFilter::All);
 }
+
+// Final-Review storage-2: `[storage]` ueberlebt eine defekte oder
+// unlesbare Datei (nachsichtig bzw. aus `settings.toml.bak`).
+
+#[test]
+fn storage_bleibt_bei_anderem_defekten_schluessel() {
+    let dir = TempDir::new("settings-storage-nachsichtig");
+    let p = dir.join("settings.toml");
+    let lumen_dir = dir.join("Lumen");
+    std::fs::write(
+        &p,
+        format!(
+            "single_key_shortcuts = 3\n[storage]\ndir = '{}'\nmoved_from = 7\n",
+            lumen_dir.display()
+        ),
+    )
+    .unwrap();
+    let (s, w, beschreibbar) = Settings::load_checked(Some(&p));
+    assert!(w.is_some(), "Warnung erwartet");
+    assert!(beschreibbar);
+    assert_eq!(s.storage.dir.as_deref(), Some(lumen_dir.as_path()));
+    assert_eq!(s.storage.moved_from, None);
+    assert!(s.single_key_shortcuts, "Rest Standard");
+}
+
+#[test]
+fn storage_aus_bak_wenn_kein_toml() {
+    let dir = TempDir::new("settings-storage-bak");
+    let p = dir.join("settings.toml");
+    let lumen_dir = dir.join("Lumen");
+    std::fs::write(&p, "das ist [kein toml").unwrap();
+    std::fs::write(
+        lumen::settings::backup_path(&p),
+        format!("[storage]\ndir = '{}'\n", lumen_dir.display()),
+    )
+    .unwrap();
+    let (s, w, _) = Settings::load_checked(Some(&p));
+    assert!(w.is_some());
+    assert_eq!(s.storage.dir.as_deref(), Some(lumen_dir.as_path()));
+    // Ohne `.bak`: leer.
+    std::fs::remove_file(lumen::settings::backup_path(&p)).unwrap();
+    let (s, _, _) = Settings::load_checked(Some(&p));
+    assert_eq!(s.storage.dir, None);
+}
+
+#[test]
+fn storage_aus_bak_wenn_unlesbar() {
+    let dir = TempDir::new("settings-storage-unlesbar");
+    let p = dir.join("settings.toml");
+    // Ein Ordner statt der Datei: nicht lesbar (auch unter Windows und root).
+    std::fs::create_dir_all(&p).unwrap();
+    let lumen_dir = dir.join("Lumen");
+    std::fs::write(
+        lumen::settings::backup_path(&p),
+        format!("[storage]\ndir = '{}'\n", lumen_dir.display()),
+    )
+    .unwrap();
+    let (s, w, beschreibbar) = Settings::load_checked(Some(&p));
+    assert!(w.is_some());
+    assert!(!beschreibbar);
+    assert_eq!(s.storage.dir.as_deref(), Some(lumen_dir.as_path()));
+}
+
+/// Final-Review storage-4: der Katalog-Crate kennt die Einstellungsdateien
+/// beim Namen (Zielpruefung im Konfigordner); beide Seiten bleiben gleich.
+#[test]
+fn konfigdateien_wie_settings() {
+    let p = std::path::Path::new("/x").join(lumen::settings::FILE_NAME);
+    assert_eq!(
+        lumen_catalog::lumen_dir::CONFIG_FILES,
+        [
+            lumen::settings::FILE_NAME.to_owned(),
+            lumen::settings::backup_path(&p)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        ]
+        .map(|s| Box::leak(s.into_boxed_str()) as &str)
+    );
+}

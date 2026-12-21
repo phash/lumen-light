@@ -14,6 +14,11 @@
 //!   `eligible` (echte Einstellungsdatei, keine Diagnose): `AwaitFolder`
 //!   (erster Start, der Ordner-Schritt des Onboardings legt den Ort fest).
 //! - sonst `Open(CreateIfMissing)`.
+//! - `settings.toml` da, aber defekt oder unlesbar (`settings_damaged`): nie
+//!   `AwaitFolder` und nie `CreateIfMissing` am Plattform-Standard, sondern
+//!   `Open(MustExist)` (Seite „nicht erreichbar“, wenn dort kein Katalog
+//!   liegt). `[storage] dir` kommt dann nachsichtig aus der Datei bzw. der
+//!   `.bak` (`Settings::load_checked`, Final-Review storage-2).
 //!
 //! Ordnerwahl (Task 4): `FolderPurpose` sagt, wofuer ein Ordner gewaehlt
 //! wird; die Pruefung (`lumen_catalog::lumen_dir::check_target`) laeuft auf
@@ -70,6 +75,7 @@ pub fn refusal_text(r: &TargetRefusal) -> String {
         TargetRefusal::NotWritable(grund) => format!("{}{grund}", strings::FOLDER_NOT_WRITABLE),
         TargetRefusal::InsideCurrent => strings::FOLDER_INSIDE_CURRENT.to_owned(),
         TargetRefusal::NewerCatalog => strings::FOLDER_NEWER_CATALOG.to_owned(),
+        TargetRefusal::InsidePhotoRoot => strings::FOLDER_INSIDE_PHOTO_ROOT.to_owned(),
     }
 }
 
@@ -204,14 +210,16 @@ pub enum StartMode {
 }
 
 /// Siehe Modulkommentar. `eligible` = `settings_path.is_some() &&
-/// diag.is_none()`.
-pub fn start_mode(roots: &StorageRoots, eligible: bool) -> StartMode {
+/// diag.is_none()`, `settings_damaged` = `settings.toml` defekt oder
+/// unlesbar (Warnung beim Laden).
+pub fn start_mode(roots: &StorageRoots, eligible: bool, settings_damaged: bool) -> StartMode {
     let setting_cache_missing = roots.cache_source == RootSource::Setting
         && roots.cache_dir.parent().is_some_and(|d| !d.is_dir());
     match roots.data_source {
         RootSource::Setting => StartMode::Open(OpenMode::MustExist),
         RootSource::Env if setting_cache_missing => StartMode::Open(OpenMode::MustExist),
         RootSource::Env => StartMode::Open(OpenMode::CreateIfMissing),
+        RootSource::Platform if settings_damaged => StartMode::Open(OpenMode::MustExist),
         RootSource::Platform => {
             let katalog = lumen_catalog::CatalogPaths {
                 data_dir: roots.data_dir.clone(),
@@ -302,36 +310,36 @@ mod tests {
         // Env: anlegen (auch ohne Katalog, auch nicht berechtigt).
         for e in [true, false] {
             let r = wurzeln(&leer, Env, &leer.join("cache"), Env);
-            assert_eq!(start_mode(&r, e), ANLEGEN);
+            assert_eq!(start_mode(&r, e, false), ANLEGEN);
         }
         // Einstellung: nie anlegen, egal ob Ordner/Katalog da.
         for d in [&leer, &mit, &weg] {
             for e in [true, false] {
                 let r = wurzeln(d, Setting, &d.join("cache"), Setting);
-                assert_eq!(start_mode(&r, e), MUSS, "{}", d.display());
+                assert_eq!(start_mode(&r, e, false), MUSS, "{}", d.display());
             }
         }
         // Plattform mit Katalog: anlegen (bestehende Installation).
         for e in [true, false] {
             let r = wurzeln(&mit, Platform, &mit.join("cache"), Platform);
-            assert_eq!(start_mode(&r, e), ANLEGEN);
+            assert_eq!(start_mode(&r, e, false), ANLEGEN);
         }
         // Plattform ohne Katalog, berechtigt: auf den Ordner warten.
         let r = wurzeln(&leer, Platform, &leer.join("cache"), Platform);
-        assert_eq!(start_mode(&r, true), StartMode::AwaitFolder);
+        assert_eq!(start_mode(&r, true, false), StartMode::AwaitFolder);
         let r = wurzeln(&weg, Platform, &weg.join("cache"), Platform);
-        assert_eq!(start_mode(&r, true), StartMode::AwaitFolder);
+        assert_eq!(start_mode(&r, true, false), StartMode::AwaitFolder);
         // ... nicht berechtigt (Tests, Diagnose): anlegen.
-        assert_eq!(start_mode(&r, false), ANLEGEN);
+        assert_eq!(start_mode(&r, false, false), ANLEGEN);
         // ... Cache aus der Umgebung (F2): kein erster Start, anlegen.
         let r = wurzeln(&leer, Platform, &t.0.join("c"), Env);
-        assert_eq!(start_mode(&r, true), ANLEGEN);
+        assert_eq!(start_mode(&r, true, false), ANLEGEN);
         // Daten aus Env, Cache aus der Einstellung auf fehlendem Ordner (F2).
         let r = wurzeln(&leer, Env, &weg.join("cache"), Setting);
-        assert_eq!(start_mode(&r, true), MUSS);
+        assert_eq!(start_mode(&r, true, false), MUSS);
         // ... Einstellungsordner da: anlegen.
         let r = wurzeln(&leer, Env, &mit.join("cache"), Setting);
-        assert_eq!(start_mode(&r, true), ANLEGEN);
+        assert_eq!(start_mode(&r, true, false), ANLEGEN);
     }
 
     #[test]
@@ -386,12 +394,36 @@ mod tests {
         );
     }
 
+    /// Final-Review storage-2: defekte/unlesbare Einstellungen fuehren nie
+    /// zum ersten Start oder Anlegen am Plattform-Standard.
+    #[test]
+    fn defekte_einstellungen_nie_anlegen() {
+        use RootSource::{Env, Platform, Setting};
+        let t = Tmp::new("defekt");
+        let leer = t.0.join("leer");
+        std::fs::create_dir_all(&leer).unwrap();
+        let mit = t.0.join("mit");
+        std::fs::create_dir_all(&mit).unwrap();
+        std::fs::write(mit.join("catalog.sqlite"), b"x").unwrap();
+        for d in [&leer, &mit] {
+            for e in [true, false] {
+                let r = wurzeln(d, Platform, &d.join("cache"), Platform);
+                assert_eq!(start_mode(&r, e, true), MUSS, "{}", d.display());
+                let r = wurzeln(d, Setting, &d.join("cache"), Setting);
+                assert_eq!(start_mode(&r, e, true), MUSS);
+            }
+        }
+        // Wurzeln aus der Umgebung bleiben bei ihrer Regel.
+        let r = wurzeln(&leer, Env, &leer.join("cache"), Env);
+        assert_eq!(start_mode(&r, true, true), ANLEGEN);
+    }
+
     #[test]
     fn env_nur_cache_bleibt_must_exist() {
         let t = Tmp::new("env-cache");
         let d = t.0.join("lumen");
         let r = wurzeln(&d, RootSource::Setting, &t.0.join("c"), RootSource::Env);
-        assert_eq!(start_mode(&r, true), MUSS);
-        assert_eq!(start_mode(&r, false), MUSS);
+        assert_eq!(start_mode(&r, true, false), MUSS);
+        assert_eq!(start_mode(&r, false, false), MUSS);
     }
 }

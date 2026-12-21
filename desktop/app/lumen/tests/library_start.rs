@@ -457,7 +457,12 @@ fn anderer_ordner_auf_fehlerseite() {
     std::fs::write(voll.join("x.txt"), b"x").unwrap();
     let dialog = OrdnerDialog::default();
     let dl = dialog.clone();
+    // Schreibbare Einstellungen: ohne Datei waere der neue Ort nach dem
+    // Neustart vergessen (Final-Review storage-2).
+    let datei = basis.join("settings.toml");
+    std::fs::write(&datei, "[onboarding]\ndone = true\n").unwrap();
     let (mut t, opener) = app_mit_opener_und(&weg, move |deps| {
+        deps.settings_path = Some(datei);
         deps.file_dialog = Some(Box::new(dl));
         deps.volumes = Some(Box::new(lumen_catalog::volumes::FakeVolumes::new(vec![
             lumen_catalog::VolumeInfo {
@@ -522,6 +527,69 @@ fn anderer_ordner_auf_fehlerseite() {
     // `Opened` gibt den neuen Datenordner frei (Pre-Flight F1).
     t.ereignis(geoeffnet());
     assert_eq!(t.app().__data_dir(), Some(alt.as_path()));
+}
+
+/// Final-Review storage-2: lassen sich die Einstellungen nicht schreiben
+/// (Datei unlesbar), uebernimmt „Anderen Ordner wählen …“ keinen Ort, der
+/// `[storage] dir` braucht: Hinweis statt stillem Vergessen beim Neustart.
+#[test]
+fn fehlerseite_ohne_schreibbare_einstellungen() {
+    let d = TempDir::new("missing-ohne-settings");
+    let basis = std::fs::canonicalize(d.path()).unwrap();
+    let weg = basis.join("weg");
+    let alt = basis.join("alt");
+    std::fs::create_dir_all(&alt).unwrap();
+    lumen_katalog(&alt);
+    let leer = basis.join("leer");
+    std::fs::create_dir_all(&leer).unwrap();
+    // `settings.toml` ist ein Ordner: nicht lesbar, Schreiben gesperrt.
+    let datei = basis.join("settings.toml");
+    std::fs::create_dir_all(&datei).unwrap();
+    let dialog = OrdnerDialog::default();
+    let dl = dialog.clone();
+    let (mut t, opener) = app_mit_opener_und(&weg, move |deps| {
+        deps.settings_path = Some(datei);
+        deps.file_dialog = Some(Box::new(dl));
+        deps.volumes = Some(Box::new(lumen_catalog::volumes::FakeVolumes::new(vec![
+            lumen_catalog::VolumeInfo {
+                identity: "path:/".into(),
+                kind: lumen_catalog::VolumeKind::Fixed,
+                is_card: false,
+                case_insensitive: false,
+                label: None,
+                mount_path: PathBuf::from("/"),
+            },
+        ])));
+    });
+    assert!(!t.app().settings_writer.has_path());
+    t.ereignis(fehlt(&weg.display().to_string()));
+    if t.gibt(ids::ONBOARDING_SKIP) {
+        t.klick_id(ids::ONBOARDING_SKIP);
+    }
+    // Ordner mit Katalog: nicht uebernommen.
+    dialog.0.lock().unwrap().push_back(alt.clone());
+    t.klick_id(ids::CATALOG_MISSING_CHOOSE);
+    t.warte("Hinweis", |a| a.__folder_pick().error.is_some());
+    t.step();
+    assert_eq!(
+        t.text(ids::LIBRARY_ERROR),
+        strings::FOLDER_SETTINGS_UNWRITABLE
+    );
+    assert!(opener.calls().is_empty());
+    assert!(t.gibt(ids::CATALOG_MISSING));
+    assert_eq!(t.app().settings.storage.dir, None);
+    // Leerer Ordner: auch nach „Anlegen“ nicht.
+    dialog.0.lock().unwrap().push_back(leer.clone());
+    t.klick_id(ids::CATALOG_MISSING_CHOOSE);
+    t.warte("Rueckfrage", |a| a.__new_catalog_asked());
+    t.step();
+    t.klick_id(ids::CATALOG_NEW_CONFIRM);
+    assert!(opener.calls().is_empty());
+    assert_eq!(
+        t.app().__folder_pick().error.as_deref(),
+        Some(strings::FOLDER_SETTINGS_UNWRITABLE)
+    );
+    assert!(!leer.join("catalog.sqlite").exists());
 }
 
 /// Volumes, deren `scan` wartet, bis der Test das Tor oeffnet (haelt
@@ -624,7 +692,7 @@ fn fehlender_ordner_kein_cache() {
     let d = TempDir::new("missing-echt");
     let weg = d.join("weg");
     let roots = wurzeln_einstellung(&weg);
-    let modus = lumen::storage::start_mode(&roots, true);
+    let modus = lumen::storage::start_mode(&roots, true, false);
     assert_eq!(modus, lumen::storage::StartMode::Open(OpenMode::MustExist));
     let uhr = Arc::new(FakeClock::new(1_000));
     let h = Harness::builder()

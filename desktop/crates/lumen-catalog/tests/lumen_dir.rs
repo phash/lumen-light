@@ -297,9 +297,10 @@ fn nicht_beschreibbar() {
 use std::sync::atomic::AtomicBool;
 
 use lumen_catalog::lumen_dir::{
-    __copy_and_verify_with, MOVE_TMP, MoveError, MoveHooks, MoveProgress, check_move_target,
-    check_space, copy_and_verify, delete_moved_parts, delete_moved_parts_except, discard_move,
-    finish_move, moved_parts_size, moved_parts_size_except, plan_move, space_needed,
+    __copy_and_verify_with, CONFIG_FILES, MOVE_TMP, MoveError, MoveHooks, MoveProgress,
+    check_move_target, check_space, check_target_with_config, copy_and_verify, delete_moved_parts,
+    delete_moved_parts_except, discard_move, finish_move, moved_parts_size,
+    moved_parts_size_except, plan_move, space_needed,
 };
 use lumen_catalog::{Catalog, CatalogEvent, CatalogPaths, OpenMode};
 use sha2::{Digest, Sha256};
@@ -542,7 +543,7 @@ fn ziel_im_cache_abgelehnt() {
         t.join("alt/Lumen"),
     ] {
         assert_eq!(
-            check_move_target(&innen, &alt, &vols, &[]).unwrap_err(),
+            check_move_target(&innen, &alt, &vols, &[], None, &[]).unwrap_err(),
             TargetRefusal::InsideCurrent,
             "{}",
             innen.display()
@@ -550,7 +551,7 @@ fn ziel_im_cache_abgelehnt() {
     }
     assert!(!t.join("alt-cache/thumbs/Lumen").exists());
     assert_eq!(
-        check_move_target(&t.join("neu"), &alt, &vols, &[])
+        check_move_target(&t.join("neu"), &alt, &vols, &[], None, &[])
             .unwrap()
             .kind,
         TargetKind::New
@@ -663,4 +664,141 @@ fn freier_platz_am_vorfahren() {
     // Gleiches Dateisystem; Abstand nur durch parallele Tests.
     let diff = frei.unwrap().abs_diff(vorfahr);
     assert!(diff < 1 << 30, "{diff}");
+}
+
+/// Final-Review storage-1: ein Ziel in einer Fotowurzel des Katalogs (oder
+/// die Wurzel selbst) wird abgelehnt; daneben ist erlaubt.
+#[test]
+fn ziel_in_fotowurzel_abgelehnt() {
+    let t = TempDir::new("move-fotowurzel");
+    let (alt, _) = alter_ordner(&t);
+    let fotos = t.join("Fotos");
+    std::fs::create_dir_all(fotos.join("2026")).unwrap();
+    std::fs::write(fotos.join("2026/a.jpg"), b"x").unwrap();
+    let vols = fest(&t);
+    let wurzeln = [fotos.clone()];
+    for innen in [fotos.join("Lumen"), fotos.join("2026/Lumen"), fotos.clone()] {
+        assert_eq!(
+            check_move_target(&innen, &alt, &vols, &[], None, &wurzeln).unwrap_err(),
+            TargetRefusal::InsidePhotoRoot,
+            "{}",
+            innen.display()
+        );
+    }
+    assert!(!fotos.join("Lumen").exists());
+    let ok = check_move_target(&t.join("Fotos2"), &alt, &vols, &[], None, &wurzeln).unwrap();
+    assert_eq!(ok.kind, TargetKind::New);
+}
+
+/// Final-Review storage-4: ist das Ziel der Konfigordner (Windows: gleich
+/// dem Plattform-Datenordner), zaehlen `settings.toml` und `.bak` nicht als
+/// fremde Dateien; in jedem anderen Ordner schon.
+#[test]
+fn konfigordner_mit_einstellungen_gilt_als_leer() {
+    let t = TempDir::new("ziel-konfig");
+    let konfig = t.join("Lumen");
+    std::fs::create_dir_all(&konfig).unwrap();
+    for n in CONFIG_FILES {
+        std::fs::write(konfig.join(n), b"[storage]\n").unwrap();
+    }
+    std::fs::write(konfig.join(".settings.toml.123.4.tmp"), b"x").unwrap();
+    let ok = check_target_with_config(&konfig, None, &fest(&t), &[], true, Some(&konfig)).unwrap();
+    assert_eq!(ok.kind, TargetKind::Empty);
+    // Ohne Konfigordner (oder ein anderer): fremde Dateien.
+    assert_eq!(
+        check_target(&konfig, None, &fest(&t), &[], true),
+        Err(TargetRefusal::NotEmpty)
+    );
+    assert_eq!(
+        check_target_with_config(&konfig, None, &fest(&t), &[], true, Some(&t.join("x"))),
+        Err(TargetRefusal::NotEmpty)
+    );
+    // Verschieben zurueck an den Standard (Konfigordner), alte Daten geloescht.
+    let (alt, _) = alter_ordner(&t);
+    let ok = check_move_target(&konfig, &alt, &fest(&t), &[], Some(&konfig), &[]).unwrap();
+    assert_eq!(ok.kind, TargetKind::Empty);
+    // Eine echte fremde Datei bleibt fremd.
+    std::fs::write(konfig.join("fremd.txt"), b"f").unwrap();
+    assert_eq!(
+        check_target_with_config(&konfig, None, &fest(&t), &[], true, Some(&konfig)),
+        Err(TargetRefusal::NotEmpty)
+    );
+}
+
+/// Final-Review cross-3: ist ein Teilordner (`cache/thumbs`, `sidecars`,
+/// `backups`) ein symbolischer Link, loescht „Alte Daten löschen“ nichts im
+/// Linkziel; Groesse zaehlt es nicht.
+#[cfg(unix)]
+#[test]
+fn alte_daten_loeschen_folgt_keinem_link() {
+    let t = TempDir::new("move-alt-link");
+    let (alt, _) = alter_ordner(&t);
+    let fremd = t.join("fremd-thumbs");
+    std::fs::create_dir_all(fremd.join("zz")).unwrap();
+    std::fs::write(fremd.join("zz/fremd.jpg"), b"fremd").unwrap();
+    std::fs::remove_dir_all(alt.thumbs_dir()).unwrap();
+    std::os::unix::fs::symlink(&fremd, alt.thumbs_dir()).unwrap();
+    let fremd_sc = t.join("fremd-sidecars");
+    std::fs::create_dir_all(fremd_sc.join("leer")).unwrap();
+    std::fs::write(fremd_sc.join("s.lumen"), b"s").unwrap();
+    std::fs::remove_dir_all(alt.data_dir.join("sidecars")).unwrap();
+    std::os::unix::fs::symlink(&fremd_sc, alt.data_dir.join("sidecars")).unwrap();
+    let vorher = baum(&fremd);
+    let vorher_sc = baum(&fremd_sc);
+    let groesse = moved_parts_size(&alt);
+    assert_eq!(delete_moved_parts(&alt).unwrap(), groesse);
+    assert_eq!(baum(&fremd), vorher, "Linkziel thumbs unberuehrt");
+    assert_eq!(baum(&fremd_sc), vorher_sc, "Linkziel sidecars unberuehrt");
+    assert!(
+        fremd_sc.join("leer").is_dir(),
+        "leerer Ordner im Linkziel bleibt"
+    );
+    assert!(!alt.data_dir.join("catalog.sqlite").exists());
+}
+
+#[cfg(not(unix))]
+#[test]
+fn alte_daten_loeschen_folgt_keinem_link() {
+    eprintln!("SKIP alte_daten_loeschen_folgt_keinem_link (Windows)");
+}
+
+/// Final-Review storage-3: `MustExist` mit vorhandenem Katalog, aber
+/// fehlendem Ordner ueber dem Cache (Daten aus der Umgebung, Cache aus
+/// `[storage] dir` auf einer nicht eingehaengten Platte): `Missing` mit dem
+/// Cache-Ort, nichts angelegt.
+#[test]
+fn must_exist_legt_keinen_cache_auf_fehlender_platte_an() {
+    let t = TempDir::new("must-cache");
+    let daten = t.join("daten");
+    oeffnen(
+        &CatalogPaths {
+            data_dir: daten.clone(),
+            cache_dir: t.join("c1"),
+        },
+        OpenMode::CreateIfMissing,
+    );
+    let weg = t.join("weg");
+    let paths = CatalogPaths {
+        data_dir: daten,
+        cache_dir: weg.join("cache"),
+    };
+    let cat = Catalog::open_with_mode(paths, OpenMode::MustExist, still());
+    let ende = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let fehler = 'warten: loop {
+        for ev in cat.poll() {
+            match ev {
+                CatalogEvent::OpenFailed(e) => break 'warten e,
+                CatalogEvent::Opened(_) => panic!("geoeffnet statt Missing"),
+                _ => {}
+            }
+        }
+        assert!(std::time::Instant::now() < ende, "kein Oeffnen-Ergebnis");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    };
+    cat.shutdown();
+    assert_eq!(
+        fehler,
+        lumen_catalog::OpenError::Missing { dir: weg.clone() }
+    );
+    assert!(!weg.exists(), "nichts auf der fehlenden Platte angelegt");
 }

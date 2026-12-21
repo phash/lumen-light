@@ -719,6 +719,9 @@ pub struct LumenApp<R: Renderer> {
     /// kein Diagnosemodus); einmal im ersten `logic()` ausgewertet.
     onboarding_eligible: bool,
     onboarding_checked: bool,
+    /// Konfigordner (`settings.toml`): ein Ziel dort darf die
+    /// Einstellungsdateien enthalten (Final-Review storage-4).
+    config_dir: Option<PathBuf>,
     /// Dialog „Über Lumen“ offen.
     about_open: bool,
     /// Der Blaetter-Befehl kommt von einer gehaltenen Taste (verzoegert
@@ -1141,6 +1144,9 @@ impl<R: Renderer> LumenApp<R> {
         // Defekt: vor dem Ersetzen nach `.bak` (APPEDITOR-3 r2); nicht
         // lesbar: Hinweis auch in der UI (nach dem Aufbau unten).
         let defekt = warnung.is_some() && beschreibbar;
+        // Datei defekt oder unlesbar: nie auf den Plattform-Standard
+        // ausweichen (gleiche Regel wie `lib.rs::run`, Final-Review storage-2).
+        let settings_damaged = warnung.is_some();
         let settings_hinweis = warnung.filter(|_| !beschreibbar);
         // Nicht lesbar: in dieser Sitzung nur im Speicher (APPEDITOR-10).
         let settings_path = deps.settings_path.clone().filter(|_| beschreibbar);
@@ -1159,8 +1165,11 @@ impl<R: Renderer> LumenApp<R> {
         let await_folder = deps.catalog.is_none()
             && deps.catalog_opener.is_some()
             && deps.roots.as_ref().is_some_and(|r| {
-                crate::storage::start_mode(r, deps.settings_path.is_some() && deps.diag.is_none())
-                    == crate::storage::StartMode::AwaitFolder
+                crate::storage::start_mode(
+                    r,
+                    deps.settings_path.is_some() && deps.diag.is_none(),
+                    settings_damaged,
+                ) == crate::storage::StartMode::AwaitFolder
             });
         let view = if (deps.catalog.is_some() || await_folder)
             && deps.start.paths.is_empty()
@@ -1266,6 +1275,11 @@ impl<R: Renderer> LumenApp<R> {
             onboarding: None,
             onboarding_eligible: deps.settings_path.is_some() && deps.diag.is_none(),
             onboarding_checked: false,
+            config_dir: deps
+                .settings_path
+                .as_deref()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf),
             about_open: false,
             nav_held: false,
             data_dir: deps.data_dir.clone(),
@@ -3575,16 +3589,26 @@ impl<R: Renderer> LumenApp<R> {
     /// Katalog in `roots` oeffnen. Der Ausweichordner der Begleitdateien
     /// (`data_dir` fuer `lumen-io`, Export, Beenden) folgt wie beim Start erst
     /// aus `Opened` (`release_data_dir`, Pre-Flight F1).
+    /// `false` = nicht uebernommen: der Ort braucht `[storage] dir`, die
+    /// Einstellungen lassen sich aber nicht schreiben (Text in
+    /// `folder_pick.error`, Final-Review storage-2).
     fn adopt_roots(
         &mut self,
         roots: lumen_sidecar::app_dirs::StorageRoots,
         mode: lumen_catalog::OpenMode,
-    ) {
+    ) -> bool {
         if self.catalog_opener.is_none() {
-            return;
+            return false;
         }
         let dir = crate::storage::setting_dir(&roots);
         if self.settings.storage.dir != dir {
+            if !self.settings_writer.has_path() {
+                self.folder_pick.checking = false;
+                self.folder_pick.ok = None;
+                self.folder_pick.error = Some(strings::FOLDER_SETTINGS_UNWRITABLE.to_owned());
+                self.new_catalog_ask = None;
+                return false;
+            }
             self.update_settings(|s| s.storage.dir = dir);
         }
         self.data_dir = None;
@@ -3595,11 +3619,12 @@ impl<R: Renderer> LumenApp<R> {
         self.folder_pick = crate::storage::FolderPick::default();
         self.new_catalog_ask = None;
         let Some(opener) = self.catalog_opener.as_deref() else {
-            return;
+            return false;
         };
         let port = opener.open(&roots, mode);
         self.roots = Some(roots);
         self.install_catalog(port);
+        true
     }
 
     /// Ordnerwahl „Lumen-Ordner“ (N11) auf einem eigenen Thread.
@@ -3777,7 +3802,10 @@ impl<R: Renderer> LumenApp<R> {
         };
         if yes {
             let roots = crate::storage::roots_for_dir(self.roots.as_ref(), &dir);
-            self.adopt_roots(roots, lumen_catalog::OpenMode::CreateIfMissing);
+            if !self.adopt_roots(roots, lumen_catalog::OpenMode::CreateIfMissing) {
+                // Wahl bleibt sichtbar mit dem Fehlertext (Recover-Seite).
+                self.folder_pick.chosen = Some(dir);
+            }
         } else {
             self.folder_purpose = None;
             self.folder_pick = crate::storage::FolderPick::default();
@@ -3806,7 +3834,7 @@ impl<R: Renderer> LumenApp<R> {
                     OpenMode::CreateIfMissing
                 };
                 let roots = crate::storage::roots_for_dir(self.roots.as_ref(), &p);
-                self.adopt_roots(roots, mode);
+                return self.adopt_roots(roots, mode);
             }
             (Some(_), None) => return false,
         }
@@ -3854,6 +3882,14 @@ impl<R: Renderer> LumenApp<R> {
         if self.move_view.is_some() || self.move_run.is_some() || !self.move_allowed() {
             return;
         }
+        // Ohne schreibbare Einstellungen waere der neue Ort nach dem
+        // Neustart vergessen (Final-Review storage-2).
+        if !self.settings_writer.has_path() {
+            self.move_view = Some(crate::storage::MoveView::Error(
+                strings::FOLDER_SETTINGS_UNWRITABLE.to_owned(),
+            ));
+            return;
+        }
         if self.work_in_flight() {
             self.move_view = Some(crate::storage::MoveView::Busy);
             return;
@@ -3874,6 +3910,16 @@ impl<R: Renderer> LumenApp<R> {
             data_dir: roots.data_dir.clone(),
             cache_dir: roots.cache_dir.clone(),
         };
+        // Fotowurzeln des Katalogs (Final-Review storage-1) und der
+        // Konfigordner (storage-4).
+        let fotos: Vec<PathBuf> = self
+            .library
+            .folders()
+            .iter()
+            .filter(|f| f.is_root)
+            .map(|f| f.abs_path.clone())
+            .collect();
+        let konfig = self.config_dir.clone();
         let vols = Arc::clone(&self.volumes);
         let frei = self.move_free_bytes;
         self.spawn_open_ui("lumen-dir-check", move || {
@@ -3881,17 +3927,18 @@ impl<R: Renderer> LumenApp<R> {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .scan();
-            let result = ld::check_move_target(&ziel, &paths, &vs, &karten)
-                .map_err(|r| crate::storage::refusal_text(&r))
-                .and_then(|ok| {
-                    let plan = ld::plan_move(&paths, &ziel)
-                        .map_err(|e| crate::storage::move_error_text(&e.into()))?;
-                    let free =
-                        frei.unwrap_or_else(|| lumen_catalog::card_import::free_bytes(&ziel));
-                    ld::check_space(ld::space_needed(plan.total_bytes), free)
-                        .map_err(|e| crate::storage::move_error_text(&e))?;
-                    Ok((ok, plan.total_bytes))
-                });
+            let result =
+                ld::check_move_target(&ziel, &paths, &vs, &karten, konfig.as_deref(), &fotos)
+                    .map_err(|r| crate::storage::refusal_text(&r))
+                    .and_then(|ok| {
+                        let plan = ld::plan_move(&paths, &ziel)
+                            .map_err(|e| crate::storage::move_error_text(&e.into()))?;
+                        let free =
+                            frei.unwrap_or_else(|| lumen_catalog::card_import::free_bytes(&ziel));
+                        ld::check_space(ld::space_needed(plan.total_bytes), free)
+                            .map_err(|e| crate::storage::move_error_text(&e))?;
+                        Ok((ok, plan.total_bytes))
+                    });
             OpenUiResult::MoveCheck {
                 target: ziel,
                 result,
@@ -4109,7 +4156,7 @@ impl<R: Renderer> LumenApp<R> {
             s.storage.moved_from = Some(run.roots.data_dir.clone());
             s.storage.moved_from_cache = Some(run.roots.cache_dir.clone());
         });
-        if let Err(e) = self.settings_writer.flush_now() {
+        if let Err(e) = self.settings_writer.flush_required() {
             // Der alte Ort bleibt gueltig; die fertige Kopie im Ziel bleibt
             // liegen (wie ein Absturz an dieser Stelle, Spec-Nachtrag).
             self.update_settings(|s| s.storage = vorher);
@@ -4132,7 +4179,8 @@ impl<R: Renderer> LumenApp<R> {
             }
             Err(e) => {
                 eprintln!("{e}");
-                self.adopt_roots(neu, lumen_catalog::OpenMode::MustExist);
+                // Einstellung ist geschrieben (`flush_required`).
+                let _ = self.adopt_roots(neu, lumen_catalog::OpenMode::MustExist);
                 self.move_view = Some(MoveView::Error(strings::MOVE_RESTART_FAILED.to_owned()));
             }
         }

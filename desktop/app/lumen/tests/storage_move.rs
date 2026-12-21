@@ -130,6 +130,28 @@ fn app_mit(
     roots: impl FnOnce(&Path) -> StorageRoots,
     settings_extra: impl FnOnce(&Path) -> String,
 ) -> M {
+    app_voll(
+        name,
+        roots,
+        |datei, basis| {
+            std::fs::write(
+                datei,
+                format!("[onboarding]\ndone = true\n{}", settings_extra(basis)),
+            )
+            .unwrap();
+        },
+        None,
+    )
+}
+
+/// Wie `app_mit`; `settings` legt `settings.toml` selbst an (Pfad, Basis),
+/// `volumes` ersetzt die Volume-Attrappe.
+fn app_voll(
+    name: &str,
+    roots: impl FnOnce(&Path) -> StorageRoots,
+    settings_anlegen: impl FnOnce(&Path, &Path),
+    volumes: Option<Box<dyn lumen_catalog::VolumeSource>>,
+) -> M {
     let tmp = TempDir::new(name);
     let basis = std::fs::canonicalize(tmp.path()).unwrap();
     let alt = basis.join("alt");
@@ -138,11 +160,8 @@ fn app_mit(
         cache_dir: alt.join("cache"),
     });
     let settings = alt.join("settings.toml");
-    std::fs::write(
-        &settings,
-        format!("[onboarding]\ndone = true\n{}", settings_extra(&basis)),
-    )
-    .unwrap();
+    settings_anlegen(&settings, &basis);
+    let mut volumes = volumes;
     let roots = roots(&basis);
     let uhr = Arc::new(FakeClock::new(1_000));
     let fake = FakeCatalog::new();
@@ -170,16 +189,18 @@ fn app_mit(
             deps.file_dialog = Some(Box::new(dl.clone()));
             deps.export = Some(Box::new(ex.clone()));
             deps.sharp = Some(Box::new(sh.clone()));
-            deps.volumes = Some(Box::new(lumen_catalog::volumes::FakeVolumes::new(vec![
-                lumen_catalog::VolumeInfo {
-                    identity: "path:/".into(),
-                    kind: lumen_catalog::VolumeKind::Fixed,
-                    is_card: false,
-                    case_insensitive: false,
-                    label: None,
-                    mount_path: PathBuf::from("/"),
-                },
-            ])));
+            deps.volumes = Some(volumes.take().unwrap_or_else(|| {
+                Box::new(lumen_catalog::volumes::FakeVolumes::new(vec![
+                    lumen_catalog::VolumeInfo {
+                        identity: "path:/".into(),
+                        kind: lumen_catalog::VolumeKind::Fixed,
+                        is_card: false,
+                        case_insensitive: false,
+                        label: None,
+                        mount_path: PathBuf::from("/"),
+                    },
+                ]))
+            }));
             LumenApp::new(cc, deps)
         });
     let mut m = M {
@@ -681,4 +702,71 @@ fn fenster_schliessen_bricht_kopieren_ab() {
     assert!(!ziel.exists());
     let alt = m.alt.clone();
     assert_eq!(m.app().settings.storage.dir, Some(alt));
+}
+
+// ----- Final-Review N11 -----
+
+/// Final-Review storage-1: ein Ziel in einer Fotowurzel des Katalogs wird
+/// abgelehnt (Import und Watcher saehen sonst die eigenen Vorschaubilder).
+#[test]
+fn ziel_in_fotowurzel_abgelehnt() {
+    let mut m = app("move-fotowurzel");
+    let fotos = m.basis.join("Fotos");
+    std::fs::create_dir_all(&fotos).unwrap();
+    m.fake
+        .push(CatalogEvent::Folders(vec![lumen_catalog::FolderNode {
+            id: lumen_catalog::FolderId(1),
+            parent: None,
+            volume_id: lumen_catalog::VolumeId(1),
+            rel_path: "Fotos".into(),
+            abs_path: fotos.clone(),
+            name: "Fotos".into(),
+            count_recursive: 0,
+            is_root: true,
+            offline: false,
+        }]));
+    m.h.step();
+    m.h.step();
+    let ziel = fotos.join("Lumen");
+    m.verschieben_nach(&ziel);
+    m.warte_id(ids::MOVE_ERROR);
+    assert_eq!(m.text(ids::MOVE_ERROR), strings::FOLDER_INSIDE_PHOTO_ROOT);
+    assert!(!ziel.exists());
+    assert!(m.opener.calls().is_empty());
+    assert!(!m.app().__catalog_is_none());
+}
+
+/// Final-Review storage-2: ist `settings.toml` nicht lesbar (hier ein
+/// Ordner), schreibt Lumen in dieser Sitzung nichts; Verschieben wird mit
+/// Hinweis abgelehnt, statt nach dem Neustart den alten Ort zu oeffnen.
+#[test]
+fn einstellungen_unlesbar_sperren_verschieben() {
+    let mut m = app_voll(
+        "move-settings-unlesbar",
+        |b| wurzeln(&b.join("alt"), RootSource::Setting),
+        |datei, _| std::fs::create_dir_all(datei).unwrap(),
+        None,
+    );
+    m.oeffnen();
+    if m.gibt(ids::ONBOARDING_SKIP) {
+        m.klick(ids::ONBOARDING_SKIP);
+    }
+    assert!(!m.app().settings_writer.has_path());
+    let ziel = m.basis.join("neu");
+    m.verschieben_nach(&ziel);
+    assert_eq!(
+        m.app().__move_view(),
+        Some(&MoveView::Error(
+            strings::FOLDER_SETTINGS_UNWRITABLE.to_owned()
+        ))
+    );
+    m.warte_id(ids::MOVE_ERROR);
+    assert_eq!(m.text(ids::MOVE_ERROR), strings::FOLDER_SETTINGS_UNWRITABLE);
+    std::thread::sleep(Duration::from_millis(50));
+    m.h.step();
+    assert_eq!(m.dialog_aufrufe(), 0, "kein Ordnerdialog");
+    assert!(!ziel.exists());
+    assert!(m.spawns().is_empty());
+    // Ein Schreiben ohne Datei ist kein Erfolg.
+    assert!(m.app().settings_writer.flush_required().is_err());
 }

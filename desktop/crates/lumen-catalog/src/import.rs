@@ -781,83 +781,89 @@ fn phase1(
         }
     };
 
-    walk(root, &start.root_rel, cancel, |ev| match ev {
-        WalkEvent::Dir { rel, parent_rel } => {
-            let Some(&parent) = folders.get(parent_rel) else {
-                return true;
-            };
-            let reply = ask(jobs, |reply| CatalogCmd::EnsureFolder {
-                volume: start.volume,
-                rel: rel.to_owned(),
-                parent,
-                cancel: Arc::clone(cancel),
-                reply,
-            });
-            match reply {
-                Some(Ok(id)) => {
-                    folders.insert(rel.to_owned(), id);
-                    true
-                }
-                Some(Err(msg)) => {
-                    if !cancel.load(Ordering::SeqCst) {
-                        summary.push_error(root.to_path_buf(), msg);
+    walk(
+        root,
+        &start.root_rel,
+        &jobs.own_dirs,
+        cancel,
+        |ev| match ev {
+            WalkEvent::Dir { rel, parent_rel } => {
+                let Some(&parent) = folders.get(parent_rel) else {
+                    return true;
+                };
+                let reply = ask(jobs, |reply| CatalogCmd::EnsureFolder {
+                    volume: start.volume,
+                    rel: rel.to_owned(),
+                    parent,
+                    cancel: Arc::clone(cancel),
+                    reply,
+                });
+                match reply {
+                    Some(Ok(id)) => {
+                        folders.insert(rel.to_owned(), id);
+                        true
                     }
-                    aborted = true;
-                    false
-                }
-                None => {
-                    aborted = true;
-                    false
+                    Some(Err(msg)) => {
+                        if !cancel.load(Ordering::SeqCst) {
+                            summary.push_error(root.to_path_buf(), msg);
+                        }
+                        aborted = true;
+                        false
+                    }
+                    None => {
+                        aborted = true;
+                        false
+                    }
                 }
             }
-        }
-        WalkEvent::File {
-            dir_rel,
-            name,
-            path,
-            size,
-            mtime_ns,
-        } => {
-            let Some(&folder) = folders.get(dir_rel) else {
-                return true;
-            };
-            rows.push(NewRow {
-                folder,
-                name: name.to_owned(),
+            WalkEvent::File {
+                dir_rel,
+                name,
+                path,
                 size,
                 mtime_ns,
-                sort_time: sort_time_from_mtime(mtime_ns),
-            });
-            paths.push(path.to_path_buf());
-            found += 1;
-            progress.emit(1, found, 0, summary.failed, false);
-            if rows.len() >= BUNDLE && !flush(&mut rows, &mut paths, summary, &mut seen) {
-                aborted = true;
-                return false;
+            } => {
+                let Some(&folder) = folders.get(dir_rel) else {
+                    return true;
+                };
+                rows.push(NewRow {
+                    folder,
+                    name: name.to_owned(),
+                    size,
+                    mtime_ns,
+                    sort_time: sort_time_from_mtime(mtime_ns),
+                });
+                paths.push(path.to_path_buf());
+                found += 1;
+                progress.emit(1, found, 0, summary.failed, false);
+                if rows.len() >= BUNDLE && !flush(&mut rows, &mut paths, summary, &mut seen) {
+                    aborted = true;
+                    return false;
+                }
+                true
             }
-            true
-        }
-        WalkEvent::Sidecar { path } => {
-            sidecars.push(path.to_path_buf());
-            true
-        }
-        WalkEvent::NonUtf8 => {
-            summary.unsupported_names += 1;
-            true
-        }
-        WalkEvent::Skipped { rel } => {
-            unwalked.push(rel);
-            true
-        }
-        WalkEvent::Error { path, dir_rel, msg } => {
-            summary.failed += 1;
-            summary.push_error(path, msg);
-            if let Some(r) = dir_rel {
-                unwalked.push(r);
+            WalkEvent::Sidecar { path } => {
+                sidecars.push(path.to_path_buf());
+                true
             }
-            true
-        }
-    });
+            WalkEvent::NonUtf8 => {
+                summary.unsupported_names += 1;
+                true
+            }
+            WalkEvent::Skipped { rel } => {
+                unwalked.push(rel);
+                true
+            }
+            WalkEvent::Error { path, dir_rel, msg } => {
+                summary.failed += 1;
+                summary.push_error(path, msg);
+                if let Some(r) = dir_rel {
+                    unwalked.push(r);
+                }
+                true
+            }
+        },
+    );
     if !aborted
         && !cancel.load(Ordering::SeqCst)
         && !flush(&mut rows, &mut paths, summary, &mut seen)

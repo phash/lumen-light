@@ -576,6 +576,34 @@ impl StorageSettings {
     }
 }
 
+/// `[storage]` nachsichtig aus einer TOML-Tabelle: jeder Schluessel fuer
+/// sich, ein falscher Wert (kein Text, relativ) gilt als nicht gesetzt.
+fn storage_lenient(mut t: toml::Table) -> StorageSettings {
+    let Some(toml::Value::Table(mut st)) = t.remove(KEY_STORAGE) else {
+        return StorageSettings::default();
+    };
+    let mut pfad = |key: &str| take_abs_path(&mut st, key).ok().flatten();
+    let dir = pfad(KEY_DIR);
+    let moved_from = pfad(KEY_MOVED_FROM);
+    let moved_from_cache = pfad(KEY_MOVED_FROM_CACHE);
+    StorageSettings {
+        dir,
+        moved_from,
+        moved_from_cache,
+        extra: st,
+    }
+}
+
+/// `[storage]` aus `settings.toml.bak` (nachsichtig); fehlt oder ist sie
+/// unlesbar: leer.
+fn storage_from_backup(path: &Path) -> StorageSettings {
+    std::fs::read_to_string(backup_path(path))
+        .ok()
+        .and_then(|t| t.parse::<toml::Table>().ok())
+        .map(storage_lenient)
+        .unwrap_or_default()
+}
+
 /// `[storage].<key>` als absoluter Pfad; leer = `None`.
 fn take_abs_path(t: &mut toml::Table, key: &str) -> Result<Option<PathBuf>, String> {
     match take_str(t, KEY_STORAGE, key)? {
@@ -879,9 +907,19 @@ impl Settings {
     /// Ungueltiges UTF-8 (`InvalidData`) ist inhaltlich defekt, nicht
     /// unlesbar: Standardwerte, Schreiben erlaubt (Review r2 APPEDITOR-3;
     /// die App sichert vorher nach `.bak`).
+    ///
+    /// N11 (Final-Review storage-2): `[storage]` ist der einzige Verweis auf
+    /// den Lumen-Ordner. Bei defekter oder unlesbarer Datei kommt er deshalb
+    /// nachsichtig aus der Datei selbst (nur `[storage]`, andere kaputte
+    /// Schluessel stoeren nicht) bzw., wenn die Datei kein TOML ist oder
+    /// nicht lesbar, aus `settings.toml.bak`; sonst bleibt er leer.
     pub fn load_checked(path: Option<&Path>) -> (Settings, Option<String>, bool) {
         let Some(path) = path else {
             return (Settings::default(), None, true);
+        };
+        let gerettet = |storage: StorageSettings| Settings {
+            storage,
+            ..Settings::default()
         };
         let text = match std::fs::read_to_string(path) {
             Ok(t) => t,
@@ -890,19 +928,25 @@ impl Settings {
             }
             Err(e) if e.kind() == io::ErrorKind::InvalidData => {
                 return (
-                    Settings::default(),
+                    gerettet(storage_from_backup(path)),
                     Some(warning(path, &e.to_string())),
                     true,
                 );
             }
             Err(e) => {
                 let w = warning_with(strings::SETTINGS_UNREADABLE_PREFIX, path, &e.to_string());
-                return (Settings::default(), Some(w), false);
+                return (gerettet(storage_from_backup(path)), Some(w), false);
             }
         };
         match Settings::from_toml(&text) {
             Ok(s) => (s, None, true),
-            Err(e) => (Settings::default(), Some(warning(path, &e)), true),
+            Err(e) => {
+                let storage = match text.parse::<toml::Table>() {
+                    Ok(t) => storage_lenient(t),
+                    Err(_) => storage_from_backup(path),
+                };
+                (gerettet(storage), Some(warning(path, &e)), true)
+            }
         }
     }
 
@@ -1141,6 +1185,24 @@ impl SettingsWriter {
     #[doc(hidden)]
     pub fn __set_write_delay(&mut self, ms: u64) {
         sperre(&self.shared).delay_ms = ms;
+    }
+
+    /// Gibt es eine Datei, in die geschrieben wird? `false` ohne Konfigordner
+    /// oder wenn `settings.toml` beim Start nicht lesbar war (dann bleibt
+    /// alles im Speicher).
+    pub fn has_path(&self) -> bool {
+        self.path.is_some()
+    }
+
+    /// Wie `flush_now`, aber ohne Datei ein Fehler: fuer Aenderungen, die
+    /// den Neustart ueberleben muessen (`[storage] dir` nach dem
+    /// Verschieben, Final-Review storage-2). Ein Schreiben ohne Datei ist
+    /// kein Erfolg.
+    pub fn flush_required(&mut self) -> io::Result<()> {
+        if self.path.is_none() {
+            return Err(io::Error::other(strings::FOLDER_SETTINGS_UNWRITABLE));
+        }
+        self.flush_now()
     }
 
     /// Merkt den neuen Stand; geschrieben wird `DEBOUNCE_MS` nach der letzten

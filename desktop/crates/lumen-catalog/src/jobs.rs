@@ -250,6 +250,9 @@ pub(crate) struct Jobs {
     on_hash: Mutex<Option<HashHook>>,
     /// Datenordner (Ausweichordner der Begleitdateien).
     pub(crate) data_dir: PathBuf,
+    /// Eigene Lumen-Ordner (Daten- und Cache-Wurzel, `walk::own_keys`):
+    /// Import, Watcher und Abgleich betreten sie nie (Final-Review storage-1).
+    pub(crate) own_dirs: Vec<PathBuf>,
     /// Angemeldete eigene Schreibvorgaenge (A61).
     pub(crate) own: Arc<OwnWrites>,
     /// Waisen ohne passenden Hash: Fingerabdruck → `.lumen` (nur fuer diese
@@ -315,8 +318,10 @@ impl Jobs {
         sink: Sink,
         hooks: Arc<HookRegistry>,
         data_dir: PathBuf,
+        cache_dir: &Path,
         own: Arc<OwnWrites>,
     ) -> Self {
+        let own_dirs = crate::walk::own_keys(&[&data_dir, cache_dir]);
         let n = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
         Self {
             next: AtomicU64::new(1),
@@ -341,6 +346,7 @@ impl Jobs {
             order: Mutex::new(Vec::new()),
             on_hash: Mutex::new(None),
             data_dir,
+            own_dirs,
             own,
             orphans: Mutex::new(HashMap::new()),
             sidecar_tx: Mutex::new(None),
