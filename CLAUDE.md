@@ -898,12 +898,14 @@ die Playwright-E2E des Webs nicht.
     Vergleich unter der Menueleiste (`MENU_UNDER_OVERLAY`), Schaerfe pruefen (`lumen-sharp-batch`, Migration 004, Filter,
     Rahmen/Symbol): Umsetzung fertig 2026-12-21 (Plan Tasks 1–14), Branch `feat/n11`, nicht gepusht.
     Voller `ci.sh` 2026-12-21 gruen (Lauf 2; Lauf 1 rot nur am bekannten Zeit-Test `sidecar_sync::eigenes_schreiben_kein_abgleich`), Windows-VM
-    `GESAMT FAILED=0` (196 Testbinaries, Lauf 3), Installer-VM `GESAMT FAILED=0`; Bericht `sharp_batch` p50 1 476 ms, VmHWM 417 MB.
+    `GESAMT FAILED=0` (196 Testbinaries, Lauf 3), Installer-VM `GESAMT FAILED=0`; Bericht `sharp_batch` p50 1 476 ms, p95 1 507 ms, VmHWM 417 MB (`ci.sh` Lauf 2).
     Ledger `2026-12-20-n11-ledger.md`.
     Offen bei Manuel: Handabnahme Windows (UAC „Für alle“ und abgelehnte UAC, Deinstallation „für alle“ als
     Standardbenutzer, „Lumen starten“ nicht erhoeht, auch nach UAC eines anderen Admin-Kontos, Exit 4/3 ohne Rechte,
     Lumen-Ordner auf `D:` waehlen und verschieben); Kalibrierung mit 20–40 eigenen markierten Bildern oder Bestaetigung
-    des Korpus (`SHARP_MIN_BLOCKS` 4 vorlaeufig); Review der erfundenen UI-Texte; Job-Hinweis unter der Lupe.
+    des Korpus (`SHARP_MIN_BLOCKS` 4 vorlaeufig); Review der erfundenen UI-Texte; Job-Hinweis unter der Lupe; drei
+    Zeit-Flakes `sidecar_sync::eigenes_schreiben_kein_abgleich`, `catalog_threads`, `thumb_render` (WARP) annehmen oder
+    beheben (Empfehlung: `sidecar_sync` vor dem Merge beheben).
   - **N10** Paketierung (AppImage, `.deb`, NSIS-Setup, PKGBUILD `lumen-bin`, `release.sh build|publish`), Onboarding,
     Update-Hinweis (Opt-in), Fenster-Icon, Download-Seite mit `.deb`: Umsetzung fertig 2026-12-20 (Plan Tasks 1–13),
     gemergt (#94), Publish offen. Release-Lauf auf testbox gruen (PARTIAL, Branch),
