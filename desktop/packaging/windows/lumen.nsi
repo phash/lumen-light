@@ -185,6 +185,28 @@ Section "Lumen" SecMain
       Quit
     ${EndIf}
   ${EndIf}
+  ; (3b) gleiche Art an anderem Ort (Ordnerseite oder /D=): die vorhandene Kopie erst entfernen, sonst
+  ; blieben zwei Kopien, und der alte Deinstaller loeschte spaeter Schluessel und Verknuepfungen der neuen
+  ; (Spec „Nie zwei Kopien“, Final-Review install-1). Vergleich ohne Gross/Klein (LogicLib ==).
+  ${If} $Mode == all
+    ${If} $OldAll != ""
+    ${AndIf} $OldAll != $INSTDIR
+      Call RemoveOldAll
+      ${If} $0 != 0
+        MessageBox MB_OK|MB_ICONSTOP "Die vorhandene Installation für alle Benutzer ($OldAll) wurde nicht entfernt. Es wurde nichts installiert." /SD IDOK
+        SetErrorLevel 3
+        Quit
+      ${EndIf}
+    ${EndIf}
+  ${ElseIf} $OldUser != ""
+  ${AndIf} $OldUser != $INSTDIR
+    Call RemoveOldUser
+    ${If} $0 != 0
+      MessageBox MB_OK|MB_ICONSTOP "Die vorhandene Installation (Nur für mich, $OldUser) wurde nicht entfernt. Es wurde nichts installiert." /SD IDOK
+      SetErrorLevel 3
+      Quit
+    ${EndIf}
+  ${EndIf}
   ; (4) Dateien
   SetOutPath "$INSTDIR"
   !include "${SRC}/install-files.nsh"

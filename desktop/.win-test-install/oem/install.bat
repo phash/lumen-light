@@ -1,6 +1,7 @@
 @echo off
 rem N10 Task 10: Installationstest des NSIS-Setups (Muster .win-test\oem\install.bat).
 rem N11 Task 13: Schritt 0 (erhoeht?) und 10-17 (eigener Ordner, fuer alle Benutzer, Wechsel der Art).
+rem Final-Review install-1: 11b/13c gleiche Art an anderen Ort (/D=), danach genau eine Kopie.
 rem Laeuft beim ersten Boot der tb-win-Kopie. Share = \\host.lan\Data (= .win-test-install\share,
 rem gefuellt von desktop/scripts/release-windows.sh --vm-share: Setup + VERSION.txt).
 rem Jeder Schritt schreibt "EXIT <schritt> <rc>", jeder Fehler setzt FAILED=1.
@@ -24,6 +25,7 @@ set WOWKEY=HKLM\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\
 set ALNK=%ProgramData%\Microsoft\Windows\Start Menu\Programs\Lumen.lnk
 set ADESK=%PUBLIC%\Desktop\Lumen.lnk
 set EIGEN=C:\LumenEigen
+set AEIGEN=C:\LumenAlle
 set ELEV=0
 
 if exist %WORK% rmdir /s /q %WORK%
@@ -265,6 +267,23 @@ call :regval "%KEY%" DisplayVersion
 echo HKCU DisplayVersion: [!RV!] >> %LOG%
 if not "!RV!"=="%V%" call :fail "11: HKCU DisplayVersion ist [!RV!], erwartet [%V%]"
 
+rem ---------------------------------------------------------------- 11b gleiche Art, anderer Ordner
+call :schritt 11b "Setup /S /D=%INST%, Umzug Nur fuer mich"
+start "" /wait "%WORK%\%SETUP%" /S /D=%INST%
+set RC=!ERRORLEVEL!
+echo EXIT 11b !RC! >> %LOG%
+if not "!RC!"=="0" call :fail "11b: Setup /S /D=%INST% Exit !RC!"
+if not exist "%INST%\lumen.exe" call :fail "11b: %INST%\lumen.exe fehlt"
+if exist "%EIGEN%\" (
+    call :fail "11b: %EIGEN% noch da, zwei Kopien"
+    dir /s /b "%EIGEN%" >> %LOG% 2>&1
+)
+set RV=
+call :regval "%KEY%" InstallLocation
+echo HKCU InstallLocation: [!RV!] >> %LOG%
+if /i not "!RV!"=="%INST%" call :fail "11b: HKCU InstallLocation ist [!RV!], erwartet [%INST%]"
+if not exist "%LNK%" call :fail "11b: Startmenue-Verknuepfung fehlt"
+
 rem ---------------------------------------------------------------- 12 Wechsel zu fuer alle
 call :schritt 12 "Setup /AllUsers /S /Desktop"
 start "" /wait "%WORK%\%SETUP%" /AllUsers /S /Desktop
@@ -293,6 +312,7 @@ if exist "%EIGEN%\" (
     dir /s /b "%EIGEN%" >> %LOG% 2>&1
 )
 if exist "%LNK%" call :fail "12: Startmenue-Verknuepfung Nur fuer mich noch da"
+if exist "%INST%\" call :fail "12: %INST% noch da"
 
 rem ---------------------------------------------------------------- 13 Aktualisieren fuer alle
 call :schritt 13 "Setup /AllUsers /S, Aktualisieren fuer alle"
@@ -314,6 +334,37 @@ call :nur_hklm 13b
 if not "!NH_OK!"=="1" call :fail "13b: nur_hklm nicht zu Ende gelaufen"
 if exist "%INST%\lumen.exe" call :fail "13b: %INST%\lumen.exe angelegt, Art gewechselt"
 if not exist "%AINST%\lumen.exe" call :fail "13b: %AINST%\lumen.exe fehlt"
+rem Final-Review install-1: fuer alle an anderen Ort und zurueck, jeweils genau eine Kopie.
+echo --- 13c Setup /AllUsers /S /D=%AEIGEN% >> %LOG%
+if exist "%AEIGEN%" rmdir /s /q "%AEIGEN%"
+start "" /wait "%WORK%\%SETUP%" /AllUsers /S /D=%AEIGEN%
+set RC=!ERRORLEVEL!
+echo EXIT 13c !RC! >> %LOG%
+if not "!RC!"=="0" call :fail "13c: Setup /AllUsers /S /D=%AEIGEN% Exit !RC!"
+if not exist "%AEIGEN%\lumen.exe" call :fail "13c: %AEIGEN%\lumen.exe fehlt"
+if exist "%AINST%\" (
+    call :fail "13c: %AINST% noch da, zwei Kopien"
+    dir /s /b "%AINST%" >> %LOG% 2>&1
+)
+set RV=
+call :regval "%AKEY%" InstallLocation
+echo HKLM InstallLocation: [!RV!] >> %LOG%
+if /i not "!RV!"=="%AEIGEN%" call :fail "13c: HKLM InstallLocation ist [!RV!], erwartet [%AEIGEN%]"
+if not exist "%ALNK%" call :fail "13c: Startmenue-Verknuepfung fuer alle fehlt"
+echo --- 13c zurueck: Setup /AllUsers /S /D=%AINST% >> %LOG%
+start "" /wait "%WORK%\%SETUP%" /AllUsers /S /D=%AINST%
+set RC=!ERRORLEVEL!
+echo EXIT 13c zurueck !RC! >> %LOG%
+if not "!RC!"=="0" call :fail "13c: Setup /AllUsers /S /D=%AINST% Exit !RC!"
+if not exist "%AINST%\lumen.exe" call :fail "13c: %AINST%\lumen.exe fehlt"
+if exist "%AEIGEN%\" (
+    call :fail "13c: %AEIGEN% noch da, zwei Kopien"
+    dir /s /b "%AEIGEN%" >> %LOG% 2>&1
+)
+set RV=
+call :regval "%AKEY%" InstallLocation
+echo HKLM InstallLocation: [!RV!] >> %LOG%
+if /i not "!RV!"=="%AINST%" call :fail "13c: HKLM InstallLocation ist [!RV!], erwartet [%AINST%]"
 
 rem ---------------------------------------------------------------- 14 Laufpruefung fuer alle
 call :schritt 14 "Laufpruefung fuer alle"

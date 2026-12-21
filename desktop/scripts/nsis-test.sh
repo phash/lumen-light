@@ -98,6 +98,16 @@ grep -q '\$OldUser == \$INSTDIR' <<<"$R_RU" && ok "RemoveOldUser: OldUser == INS
     fail "RemoveOldUser: OldUser == INSTDIR nicht deinstallieren"
 [[ "$(grep -c 'SetErrorLevel 3' <<<"$R_MAIN")" -ge 2 ]] && ok "SecMain: Entfernen gescheitert = Exit 3" ||
     fail "SecMain: Entfernen gescheitert = Exit 3"
+# Final-Review install-1: gleiche Art an anderem Ort (Ordnerseite oder /D=) entfernt die vorhandene Kopie
+# vor dem Kopieren (Nie zwei Kopien); scheitert das: Exit 3
+R_DATEIEN="$(zeile "$R_MAIN" 'SetOutPath')"
+for v in OldUser OldAll; do
+    Z="$(zeile "$R_MAIN" "\\\$$v != \\\$INSTDIR")"
+    [[ "$Z" -gt 0 && "$Z" -lt "$R_DATEIEN" ]] && ok "SecMain: $v != INSTDIR entfernt vor den Dateien" ||
+        fail "SecMain: $v != INSTDIR entfernt vor den Dateien ($Z/$R_DATEIEN)"
+done
+[[ "$(grep -c 'SetErrorLevel 3' <<<"$R_MAIN")" -ge 4 ]] && ok "SecMain: Umzug gleicher Art gescheitert = Exit 3" ||
+    fail "SecMain: Umzug gleicher Art gescheitert = Exit 3"
 # M2: Entfernen erst im Abschnitt Install, nie beim Verlassen einer Seite
 R_COMP="$(rumpf ComponentsLeave)"
 ! grep -Eq 'ExecWait|Call RemoveOld|uninstall\.exe' <<<"$R_LEAVE" && ok "ModePageLeave entfernt nichts" ||
